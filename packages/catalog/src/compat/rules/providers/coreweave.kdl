@@ -7,6 +7,9 @@ provider "coreweave" {
 	discovery label="CoreWeave Serverless Inference"
 
 	thinking-mode "effort"
+	models "deepseek-ai/DeepSeek-V4.1-Flash-1017" {
+		tool-schema-flavor "type-array"
+	}
 	class "unknown" {
 		thinking-efforts "minimal" "low" "medium" "high" "xhigh"
 	}

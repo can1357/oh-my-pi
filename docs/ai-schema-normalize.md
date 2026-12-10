@@ -67,6 +67,7 @@ Removed in the unified-flow refactor:
 | Moonshot/Kimi native hosts using MFJS (`toolSchemaFlavor: "moonshot-mfjs"`) | `normalizeSchemaForMoonshot`                                                 |
 | Grammar-flavored OpenAI-compatible hosts (`toolSchemaFlavor: "grammar"`)    | `sanitizeSchemaForGrammar`                                                   |
 | Gemini behind an OpenAI-compatible host (`toolSchemaFlavor: "google"`, GitHub Copilot) | `normalizeSchemaForGoogle`                                     |
+| CoreWeave DeepSeek V4.1 Flash 1017, non-strict auto tool choice (`toolSchemaFlavor: "type-array"`) | `normalizeSchemaForTypeArray` |
 | `ollama-chat` (`ollama` / `ollama-cloud`) tool parameters                   | `toolWireSchema` → `sanitizeSchemaForOllama`                                 |
 | `cursor-agent` with `requiresCursorToolSchemaProjection: true`              | `toolWireSchema` → `sanitizeSchemaForCursor`                                 |
 | `google-generative-ai`, `google-vertex`                         | `normalizeSchemaForGoogle`                                                   |

@@ -1076,6 +1076,60 @@ const toolProps = (payload: WirePayload, name: string) => {
 	return { params, properties: params.properties as Record<string, Record<string, unknown> | boolean> };
 };
 
+describe("CoreWeave DeepSeek automatic tool schemas", () => {
+	const id = "deepseek-ai/DeepSeek-V4.1-Flash-1017";
+	const spec = { id, provider: "coreweave", baseUrl: "https://api.inference.wandb.ai/v1" };
+	const model = completionsModel(spec);
+	const union = { anyOf: [{ type: "string" }, { type: "array", items: { type: "string" } }], description: "tasks" };
+	const constrained = { anyOf: [{ type: "string", enum: ["one"] }, { type: "array" }] };
+	const tools: Tool[] = [
+		{
+			name: "todo",
+			description: "update tasks",
+			parameters: {
+				type: "object",
+				properties: { task: union, constrained, nested: { type: "array", items: union } },
+			},
+		},
+	];
+	const context = userContext("go", { tools });
+
+	it.each([undefined, "auto"] as const)("preserves item types for tool_choice %s", async toolChoice => {
+		const payload = await capturePayload(model, context, { toolChoice });
+		const props = toolProps(payload, "todo").properties;
+		const expected = { type: ["string", "array"], items: { type: "string" }, description: "tasks" };
+		expect(props.task).toEqual(expected);
+		expect(props.nested).toMatchObject({ items: expected });
+		expect(props.constrained).toEqual(constrained);
+		expect(payload.tools?.[0]?.function.strict).toBeUndefined();
+		expect(payload.tool_choice).toBe(toolChoice);
+	});
+
+	it.each(["required", { type: "tool", name: "todo" }] as const)(
+		"leaves forced tool schemas alone: %p",
+		async toolChoice => {
+			const payload = await capturePayload(model, context, { toolChoice });
+			expect(toolProps(payload, "todo").properties.task).toEqual(union);
+		},
+	);
+
+	it("leaves strict tool schemas alone", async () => {
+		const strict = completionsModel({ ...spec, compat: { supportsStrictMode: true } });
+		const payload = await capturePayload(strict, context);
+		expect(payload.tools?.[0]?.function.strict).toBe(true);
+		expect(toolProps(payload, "todo").properties.task).toHaveProperty("anyOf");
+	});
+
+	it.each([
+		{ ...spec, id: "openai/gpt-oss-120b" },
+		{ ...spec, provider: "custom", baseUrl: "https://example.com/v1" },
+	])("preserves the shared tool schema for $provider/$id", async other => {
+		await capturePayload(model, context);
+		const payload = await capturePayload(completionsModel(other), context);
+		expect(toolProps(payload, "todo").properties.task).toEqual(union);
+	});
+});
+
 // MCP tools (e.g. Grafana's update_dashboard) declare JSON Schema type arrays; Copilot's
 // Gemini backend answers them with a blank 400.
 describe("GitHub Copilot Gemini tool schemas (issue #20198)", () => {

@@ -73,6 +73,7 @@ import {
 	NO_STRICT,
 	normalizeSchemaForGoogle,
 	normalizeSchemaForMoonshot,
+	normalizeSchemaForTypeArray,
 	sanitizeSchemaForGrammar,
 	toolWireSchema,
 } from "../utils/schema";
@@ -2464,8 +2465,12 @@ function buildParams(
 	}
 	applyOpenAIServiceTier(params, options?.serviceTier, model);
 
+	if (options?.toolChoice && initialCompat.supportsToolChoice) {
+		params.tool_choice = mapToOpenAICompletionsToolChoice(options.toolChoice);
+	}
 	if (context.tools?.length) {
-		const builtTools = convertTools(context.tools, initialCompat, toolStrictModeOverride);
+		const autoChoice = params.tool_choice === undefined || params.tool_choice === "auto";
+		const builtTools = convertTools(context.tools, initialCompat, autoChoice, toolStrictModeOverride);
 		params.tools = builtTools.tools;
 		toolStrictMode = builtTools.toolStrictMode;
 		strictToolsApplied = builtTools.strictToolsApplied;
@@ -2480,9 +2485,6 @@ function buildParams(
 		params.tools = [];
 	}
 
-	if (options?.toolChoice && initialCompat.supportsToolChoice) {
-		params.tool_choice = mapToOpenAICompletionsToolChoice(options.toolChoice);
-	}
 	const forcedToolName =
 		typeof params.tool_choice === "object" && params.tool_choice !== null && "function" in params.tool_choice
 			? params.tool_choice.function.name
@@ -3352,6 +3354,7 @@ export function convertMessages(
 function applyToolSchemaFlavor(
 	flavor: ResolvedOpenAICompat["toolSchemaFlavor"],
 	parameters: Record<string, unknown>,
+	autoNonStrict: boolean,
 ): Record<string, unknown> {
 	switch (flavor) {
 		// Moonshot/Kimi native hosts validate against the stricter MFJS subset
@@ -3372,6 +3375,8 @@ function applyToolSchemaFlavor(
 		// `toolWireSchema` emits for open fields (issue #5914).
 		case "grammar":
 			return sanitizeSchemaForGrammar(parameters);
+		case "type-array":
+			return autoNonStrict ? normalizeSchemaForTypeArray(parameters) : parameters;
 		default:
 			return parameters;
 	}
@@ -3380,6 +3385,7 @@ function applyToolSchemaFlavor(
 function convertTools(
 	tools: Tool[],
 	compat: ResolvedOpenAICompat,
+	autoChoice: boolean,
 	toolStrictModeOverride?: ToolStrictModeOverride,
 ): BuiltOpenAICompletionTools {
 	const rejectRootObjectUnion = compat.rejectRootObjectUnion;
@@ -3420,7 +3426,11 @@ function convertTools(
 		const includeExplicitFalse =
 			!includeStrict && tool.strict === false && toolStrictMode === "mixed" && compat.supportsStrictMode !== false;
 		const wireParameters = includeStrict ? parameters : baseParameters;
-		const emittedParameters = applyToolSchemaFlavor(compat.toolSchemaFlavor, wireParameters);
+		const emittedParameters = applyToolSchemaFlavor(
+			compat.toolSchemaFlavor,
+			wireParameters,
+			autoChoice && !includeStrict,
+		);
 		const violation = findStrictToolSchemaViolation(emittedParameters, "#", { rejectRootObjectUnion });
 		if (violation) {
 			logger.warn(

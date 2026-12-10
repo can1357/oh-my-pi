@@ -571,13 +571,16 @@ export interface OpenAICompat {
 	 * keywords) for Gemini models behind an OpenAI-compatible host (GitHub
 	 * Copilot), which 400s on JSON Schema `type` arrays.
 	 *
+	 * `"type-array"` uses a type array for simple unions on non-strict auto
+	 * requests to CoreWeave's DeepSeek V4.1 Flash 1017 deployment.
+	 *
 	 * Default: auto-detected — `"moonshot-mfjs"` on Moonshot native hosts
 	 * (api.moonshot.ai / api.kimi.com) and Kimi-family model ids on any host,
 	 * since proxies (OpenRouter, custom gateways) forward schemas to Moonshot
 	 * verbatim; `"grammar"` on local OpenAI-compatible backends. Set `"none"`
 	 * to opt a host out.
 	 */
-	toolSchemaFlavor?: "moonshot-mfjs" | "grammar" | "google" | "none";
+	toolSchemaFlavor?: "moonshot-mfjs" | "grammar" | "google" | "type-array" | "none";
 	/**
 	 * Stream-watchdog first-event timeout in ms.
 	 * Set to `0` to allow unbounded prompt processing. Default: auto-detected

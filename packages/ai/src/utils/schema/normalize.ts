@@ -1005,6 +1005,55 @@ function mapValuesIfChanged(map: JsonObject, normalize: (value: unknown) => unkn
 	return changed ? output : map;
 }
 
+/** Fold distinct typed branches only when no conditional constraint or annotation is lost. */
+function collapseTypedBranches(node: JsonObject): JsonObject {
+	if (!Array.isArray(node.anyOf) || node.anyOf.length < 2) return node;
+	for (const key in node) {
+		if (key !== "anyOf" && key !== "description" && key !== "title") return node;
+	}
+	const types: string[] = [];
+	let arrayBranch: JsonObject | undefined;
+	for (const branch of node.anyOf) {
+		if (!isJsonObject(branch)) return node;
+		const type = branch.type;
+		if (typeof type !== "string" || !Object.hasOwn(TYPE_SPECIFIC_SCHEMA_KEYS, type) || types.includes(type))
+			return node;
+		for (const key in branch) {
+			if (key === "type") continue;
+			// `items` only applies to arrays, even when `type` admits other values.
+			if (type !== "array" || key !== "items") return node;
+			arrayBranch = branch;
+		}
+		types.push(type);
+	}
+	const { anyOf: _anyOf, ...rest } = node;
+	return arrayBranch ? { ...rest, type: types, items: arrayBranch.items } : { ...rest, type: types };
+}
+
+/** Rewrite schema positions only; never edit cached wire schemas or descend into instance data. */
+export function normalizeSchemaForTypeArray(schema: JsonObject): JsonObject {
+	function normalize(node: unknown): unknown {
+		if (Array.isArray(node)) return mapArrayIfChanged(node, normalize);
+		if (!isJsonObject(node)) return node;
+		let result = collapseTypedBranches(node);
+		for (const key in result) {
+			const child = result[key];
+			const kind = classifySchemaChild(key, child, false);
+			const next =
+				kind === "map" && isJsonObject(child)
+					? mapValuesIfChanged(child, normalize)
+					: kind === "schema"
+						? normalize(child)
+						: child;
+			if (next === child) continue;
+			if (result === node) result = { ...node };
+			result[key] = next;
+		}
+		return result;
+	}
+	return normalize(schema) as JsonObject;
+}
+
 /**
  * Rewrites standard JSON Schema forms that Ollama's Go `/api/chat` tool parser
  * cannot unmarshal into its object-shaped `Schema` struct.
