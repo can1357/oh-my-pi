@@ -317,6 +317,80 @@ describe.skipIf(!SHOULD_RUN)("python runner subprocess", () => {
 		expect(missing.output).toContain("%pip install <distribution-name>");
 	});
 
+	it.skipIf(process.platform === "win32")(
+		"%pip on an externally managed interpreter installs into a venv the kernel imports from",
+		async () => {
+			await using scratch = TempDir.createSync("python-pip-env-");
+			const dir = scratch.path();
+			const { env: shellEnv } = (await Settings.init()).getShellConfig();
+			const runtime = resolvePythonRuntime(dir, filterEnv(shellEnv)).pythonPath;
+			// A system interpreter, not a venv: only those can be externally managed.
+			const base = Bun.spawnSync([runtime, "-c", "import sys; print(sys._base_executable)"])
+				.stdout.toString()
+				.trim();
+			if (Bun.spawnSync([base, "-c", "import pip"]).exitCode !== 0) return;
+			const fake = path.join(dir, "fake");
+			const marker = path.join(dir, "stdlib");
+			await Bun.write(path.join(marker, "EXTERNALLY-MANAGED"), "[externally-managed]\nError=test\n");
+			// Points the PEP 668 marker lookup at `marker` for this interpreter only.
+			await Bun.write(
+				path.join(fake, "sitecustomize.py"),
+				lines(
+					"import sysconfig",
+					"_get_path = sysconfig.get_path",
+					`sysconfig.get_path = lambda name, *a, **k: ${JSON.stringify(marker)} if name == "stdlib" and not a and not k else _get_path(name, *a, **k)`,
+				),
+			);
+			const wheel = path.join(dir, "omp_pip_probe-0.1-py3-none-any.whl");
+			const built = Bun.spawnSync([
+				base,
+				"-c",
+				lines(
+					"import sys, zipfile",
+					"with zipfile.ZipFile(sys.argv[1], 'w') as z:",
+					"    z.writestr('omp_pip_probe/__init__.py', 'VALUE = 42\\n')",
+					"    z.writestr('omp_pip_probe-0.1.dist-info/METADATA', 'Metadata-Version: 2.1\\nName: omp-pip-probe\\nVersion: 0.1\\n')",
+					"    z.writestr('omp_pip_probe-0.1.dist-info/WHEEL', 'Wheel-Version: 1.0\\nGenerator: test\\nRoot-Is-Purelib: true\\nTag: py3-none-any\\n')",
+					"    z.writestr('omp_pip_probe-0.1.dist-info/RECORD', '')",
+				),
+				wheel,
+			]);
+			expect(built.exitCode).toBe(0);
+			const envs = path.join(dir, "envs");
+			const env = { PATH: path.join(dir, "bin"), PYTHONPATH: fake, PI_PYTHON_PIP_ENVS: envs };
+			const kernel = await PythonKernel.start({ cwd: dir, interpreter: base, env });
+			try {
+				const install = await executePythonWithKernel(kernel, `%pip install --no-index --no-deps ${wheel}`);
+				expect(install.displayOutputs).toContainEqual({
+					type: "status",
+					event: {
+						op: "pip",
+						args: `install --no-index --no-deps ${wheel}`,
+						installed: ["omp-pip-probe"],
+						exit_code: 0,
+					},
+				});
+				const imported = await executePythonWithKernel(
+					kernel,
+					"import omp_pip_probe; print(omp_pip_probe.VALUE, omp_pip_probe.__file__)",
+				);
+				expect(imported.output).toContain("42");
+				expect(imported.output).toContain(envs);
+			} finally {
+				await kernel.shutdown();
+			}
+			// A later kernel on the same interpreter still imports it.
+			const next = await PythonKernel.start({ cwd: dir, interpreter: base, env });
+			try {
+				const imported = await executePythonWithKernel(next, "import omp_pip_probe; print(omp_pip_probe.VALUE)");
+				expect(imported.output).toContain("42");
+			} finally {
+				await next.shutdown();
+			}
+		},
+		120_000,
+	);
+
 	it.skipIf(process.platform === "win32" || !HAS_ENSUREPIP)(
 		"%pip bootstraps pip with ensurepip when the venv has no pip",
 		async () => {

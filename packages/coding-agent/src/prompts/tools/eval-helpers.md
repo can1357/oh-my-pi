@@ -3,7 +3,7 @@ Reusable setup: write a script, run `%load <path>` in a standalone `code` cell.
 - Quoted paths and `local://` work; source is not echoed.
 - Definitions persist; edited files require another `%load`.
 {% if py %}
-Missing Python dependency: `%pip install <distribution>` (e.g. `PIL` comes from `pillow`).
+Missing Python dependency: `%pip install <distribution>` (e.g. `PIL` comes from `pillow`). On an externally managed Python (PEP 668) it installs into an omp venv the kernel imports from.
 {% endif %}
 {% if js %}
 Missing JS dependency: `%bun add <pkg>` installs into a managed per-project environment; `%environment project` selects project dependencies.

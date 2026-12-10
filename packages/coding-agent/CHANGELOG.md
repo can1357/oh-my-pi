@@ -43,6 +43,7 @@
 
 ### Fixed
 
+- `%pip install` works when the eval kernel runs an externally managed Python such as Homebrew's (PEP 668): it installs into a venv under `~/.omp/python-pip-envs` that keeps the system packages and stays importable in later kernels
 - Daemons that escaped a running background job's tree, such as Chrome's double-forked crashpad handler, are no longer listed as leftovers while that job runs; they are reported once the job ends
 - CPU profiles from `/debug` and `omp debug profile`, and `.cpuprofile` summaries in `read`, show regular expressions as `(regexp)` instead of their source, which could contain secret values from the secrets redaction pattern
 - Eval output no longer splits a printed line around a JSON tree (`print(d, "total")`, `print(a, b)` stay one line of text), values printed by one statement in a loop all show as trees or all as text, and a cell shows more than 16 trees
