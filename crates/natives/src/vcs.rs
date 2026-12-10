@@ -224,6 +224,74 @@ pub struct VcsTreeDirEntry {
 	pub name: String,
 	pub kind: VcsTreeNodeKind,
 }
+/// One stage (1 base, 2 ours, 3 theirs) of an unmerged index entry.
+#[napi(object)]
+pub struct VcsUnmergedStage {
+	pub id:   String,
+	/// Octal git mode (`100644`).
+	pub mode: String,
+}
+/// One path the index holds above stage 0.
+#[napi(object)]
+pub struct VcsUnmergedEntry {
+	pub path:   String,
+	/// `content`, `add-add`, `deleted-by-us`, `deleted-by-them`,
+	/// `both-deleted`, `added-by-us`, or `added-by-them`.
+	pub kind:   String,
+	pub stages: Vec<Option<VcsUnmergedStage>>,
+}
+/// Index-backed view of the operation in progress.
+#[napi(object)]
+pub struct VcsMergeState {
+	/// Operation kind, or `unmerged-index` for conflicts without state files.
+	pub operation: Option<String>,
+	pub ours:      Option<String>,
+	pub theirs:    Option<String>,
+	pub applied:   Option<u32>,
+	pub total:     Option<u32>,
+	pub entries:   Vec<VcsUnmergedEntry>,
+}
+/// A stage's content, bounded.
+#[napi(object)]
+pub struct VcsMergeStageContent {
+	pub bytes:     Buffer,
+	pub truncated: bool,
+	pub binary:    bool,
+}
+/// One path to resolve.
+#[napi(object)]
+pub struct VcsResolveRequest {
+	pub path:   String,
+	/// `ours`, `theirs`, `delete`, or `worktree`.
+	pub choice: String,
+}
+/// Result of one path's resolution.
+#[napi(object)]
+pub struct VcsResolveOutcome {
+	pub path:   String,
+	/// `resolved`, `not-unmerged`, or `refused`.
+	pub status: String,
+	pub reason: Option<String>,
+}
+/// Result of a resolution batch.
+#[napi(object)]
+pub struct VcsResolveReport {
+	pub outcomes:  Vec<VcsResolveOutcome>,
+	pub remaining: u32,
+}
+/// Conflicts a merge would produce, without running it.
+#[napi(object)]
+pub struct VcsMergePreview {
+	pub clean:   bool,
+	pub entries: Vec<VcsUnmergedEntry>,
+	pub notes:   Vec<String>,
+}
+/// A staged file that still holds conflict markers.
+#[napi(object)]
+pub struct VcsMarkerHit {
+	pub path:   String,
+	pub blocks: u32,
+}
 /// One same-path change between blobs already stored in the object database.
 #[napi(object)]
 pub struct VcsBlobChange {
@@ -487,6 +555,68 @@ impl From<core::NumstatEntry> for VcsNumstatEntry {
 impl From<core::ShowResult> for VcsShowResult {
 	fn from(v: core::ShowResult) -> Self {
 		Self { data: v.bytes.into(), truncated: v.truncated }
+	}
+}
+impl From<core::UnmergedStage> for VcsUnmergedStage {
+	fn from(v: core::UnmergedStage) -> Self {
+		Self { id: v.id, mode: v.mode }
+	}
+}
+impl From<core::UnmergedEntry> for VcsUnmergedEntry {
+	fn from(v: core::UnmergedEntry) -> Self {
+		Self {
+			path:   v.path,
+			kind:   v.kind.name().to_owned(),
+			stages: v
+				.stages
+				.into_iter()
+				.map(|stage| stage.map(Into::into))
+				.collect(),
+		}
+	}
+}
+impl From<core::MergeState> for VcsMergeState {
+	fn from(v: core::MergeState) -> Self {
+		Self {
+			operation: v.operation.map(str::to_owned),
+			ours:      v.ours,
+			theirs:    v.theirs,
+			applied:   v.applied.map(|count| count as u32),
+			total:     v.total.map(|count| count as u32),
+			entries:   v.entries.into_iter().map(Into::into).collect(),
+		}
+	}
+}
+impl From<core::MergeStageContent> for VcsMergeStageContent {
+	fn from(v: core::MergeStageContent) -> Self {
+		Self { bytes: v.bytes.into(), truncated: v.truncated, binary: v.binary }
+	}
+}
+impl From<core::ResolveOutcome> for VcsResolveOutcome {
+	fn from(v: core::ResolveOutcome) -> Self {
+		Self { path: v.path, status: v.status.name().to_owned(), reason: v.reason }
+	}
+}
+impl From<core::MergeResolveReport> for VcsResolveReport {
+	fn from(v: core::MergeResolveReport) -> Self {
+		Self {
+			outcomes:  v.outcomes.into_iter().map(Into::into).collect(),
+			remaining: v.remaining as u32,
+		}
+	}
+}
+impl From<core::MergePreview> for VcsMergePreview {
+	fn from(v: core::MergePreview) -> Self {
+		Self {
+			clean:   v.clean,
+			entries: v.entries.into_iter().map(Into::into).collect(),
+			notes:   v.notes,
+		}
+	}
+}
+impl From<core::MarkerHit> for VcsMarkerHit {
+	fn from(v: core::MarkerHit) -> Self {
+		Self { path: v.path, blocks: v.blocks as u32 }
 	}
 }
 impl From<VcsBlobChange> for core::BlobChange {
@@ -1684,6 +1814,81 @@ impl VcsGitRepo {
 	#[napi]
 	pub fn cherry_pick_skip(&self, signal: Option<Unknown>) -> Promise<()> {
 		blocking("vcs.cherryPickSkip", self.inner.clone(), signal, |r| r.cherry_pick_skip())
+	}
+
+	/// The unresolved paths of the operation in progress, with its kind, both
+	/// side labels, and sequenced progress.
+	#[napi]
+	pub fn merge_state(&self, signal: Option<Unknown>) -> Promise<VcsMergeState> {
+		blocking("vcs.mergeState", self.inner.clone(), signal, |r| r.merge_state().map(Into::into))
+	}
+
+	/// One stage's content for `path` (`stage` 1 base, 2 ours, 3 theirs).
+	#[napi]
+	pub fn merge_stage_content(
+		&self,
+		path: String,
+		stage: u8,
+		signal: Option<Unknown>,
+	) -> Promise<VcsMergeStageContent> {
+		blocking("vcs.mergeStageContent", self.inner.clone(), signal, move |r| {
+			if !(1..=3).contains(&stage) {
+				return Err(omp_vcs::Error::backend(
+					"git merge resolve",
+					format!("stage {stage} must be 1 (base), 2 (ours), or 3 (theirs)"),
+				));
+			}
+			r.merge_stage_content(&path, stage).map(Into::into)
+		})
+	}
+
+	/// Resolve unmerged paths and stage the results.
+	#[napi]
+	pub fn merge_resolve(
+		&self,
+		requests: Vec<VcsResolveRequest>,
+		signal: Option<Unknown>,
+	) -> Promise<VcsResolveReport> {
+		blocking("vcs.mergeResolve", self.inner.clone(), signal, move |r| {
+			let mut parsed = Vec::with_capacity(requests.len());
+			for request in &requests {
+				let choice = core::ResolveChoice::parse(&request.choice).ok_or_else(|| {
+					omp_vcs::Error::backend(
+						"git merge resolve",
+						format!(
+							"unknown choice '{}' — use ours, theirs, delete, or worktree",
+							request.choice
+						),
+					)
+				})?;
+				parsed.push(core::ResolveRequest { path: request.path.clone(), choice });
+			}
+			r.merge_resolve(&parsed).map(Into::into)
+		})
+	}
+
+	/// The conflicts merging `theirs` into `ours` (default `HEAD`) would
+	/// produce, without touching the checkout.
+	#[napi]
+	pub fn merge_preview(
+		&self,
+		theirs: String,
+		ours: Option<String>,
+		signal: Option<Unknown>,
+	) -> Promise<VcsMergePreview> {
+		blocking("vcs.mergePreview", self.inner.clone(), signal, move |r| {
+			r.merge_preview(ours.as_deref(), &theirs).map(Into::into)
+		})
+	}
+
+	/// Files staged in an in-progress operation whose content still holds
+	/// conflict markers, with the block count of each.
+	#[napi]
+	pub fn merge_marker_hits(&self, signal: Option<Unknown>) -> Promise<Vec<VcsMarkerHit>> {
+		blocking("vcs.mergeMarkerHits", self.inner.clone(), signal, |r| {
+			r.merge_marker_hits()
+				.map(|hits| hits.into_iter().map(Into::into).collect())
+		})
 	}
 
 	/// Push stash.

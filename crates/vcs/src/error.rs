@@ -55,7 +55,7 @@ pub enum Error {
 
 	/// A merge-style operation (cherry-pick, stash pop, 3-way apply) hit
 	/// conflicting changes.
-	#[error("merge conflict in {} file(s)", paths.len())]
+	#[error("merge conflict in {} file(s): {}", paths.len(), summarize_paths(paths))]
 	Conflict {
 		/// Worktree-relative paths left in a conflicted state.
 		paths: Vec<String>,
@@ -171,4 +171,22 @@ pub(crate) fn cli_message(command: &str, exit_code: i32, stdout: &str, stderr: &
 		return stdout.to_owned();
 	}
 	format!("{command} failed with exit code {exit_code}")
+}
+
+/// Render `paths` for the [`Error::Conflict`] message: up to 20
+/// comma-separated paths, then ` …(+N more)`.
+pub(crate) fn summarize_paths(paths: &[String]) -> String {
+	const LIMIT: usize = 20;
+	let mut out = paths
+		.iter()
+		.take(LIMIT)
+		.map(String::as_str)
+		.collect::<Vec<_>>()
+		.join(", ");
+	let hidden = paths.len().saturating_sub(LIMIT);
+	if hidden > 0 {
+		use std::fmt::Write as _;
+		let _ = write!(out, " …(+{hidden} more)");
+	}
+	out
 }

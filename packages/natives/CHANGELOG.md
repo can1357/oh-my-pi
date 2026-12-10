@@ -1,6 +1,9 @@
 # Changelog
 
 ## [Unreleased]
+### Added
+
+- Added `mergeState`, `mergeStageContent`, `mergeResolve`, `mergePreview` and `mergeMarkerHits` on `VcsGitRepo` ([#22402](https://github.com/can1357/oh-my-pi/pull/22402) by [@abilliontokens](https://github.com/abilliontokens))
 
 ## [19.5.1] - 2026-12-11
 

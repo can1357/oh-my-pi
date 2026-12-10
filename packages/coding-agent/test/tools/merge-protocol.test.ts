@@ -1,0 +1,241 @@
+import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import * as fs from "node:fs/promises";
+import * as os from "node:os";
+import * as path from "node:path";
+import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { createTools, type ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
+import { getConflictHistory } from "@oh-my-pi/pi-coding-agent/tools/conflict-detect";
+import { removeWithRetries } from "@oh-my-pi/pi-utils";
+
+function getText(result: { content: Array<{ type: string; text?: string }> }): string {
+	return result.content
+		.filter(entry => entry.type === "text")
+		.map(entry => entry.text ?? "")
+		.join("\n");
+}
+
+let tempDir: string;
+
+beforeEach(async () => {
+	tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "merge-proto-"));
+});
+
+afterEach(async () => {
+	await removeWithRetries(tempDir);
+});
+
+/** Runs git in `cwd`, returning stdout; a failing command throws. */
+async function runGit(cwd: string, ...args: string[]): Promise<string> {
+	const proc = Bun.spawn(["git", ...args], { cwd, stdout: "pipe", stderr: "pipe" });
+	const [stdout, stderr] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text()]);
+	const code = await proc.exited;
+	if (code !== 0) throw new Error(`git ${args.join(" ")} failed (${code}): ${stderr || stdout}`);
+	return stdout.trimEnd();
+}
+
+/** A configured empty repository on `main`. */
+async function initRepo(): Promise<string> {
+	const root = path.join(tempDir, "repo");
+	await fs.mkdir(root, { recursive: true });
+	await runGit(root, "init", "-q", "-b", "main");
+	await runGit(root, "config", "user.name", "Test");
+	await runGit(root, "config", "user.email", "test@example.com");
+	await runGit(root, "config", "core.autocrlf", "false");
+	return root;
+}
+
+/** Writes `files` (null deletes) and commits them. */
+async function commitFiles(cwd: string, message: string, files: Record<string, string | null>): Promise<void> {
+	for (const [name, content] of Object.entries(files)) {
+		const target = path.join(cwd, name);
+		if (content === null) await fs.rm(target, { force: true });
+		else await Bun.write(target, content);
+	}
+	await runGit(cwd, "add", "-A");
+	await runGit(cwd, "commit", "-qm", message);
+}
+
+/** Read/write tools of a session working in `root`. */
+async function toolsFor(root: string) {
+	const session = {
+		cwd: root,
+		hasUI: false,
+		enableLsp: false,
+		getSessionFile: () => null,
+		getSessionSpawns: () => "*",
+		settings: Settings.isolated(),
+	} as unknown as ToolSession;
+	const [readTool, writeTool] = await createTools(session, ["read", "write"]);
+	if (readTool?.name !== "read" || writeTool?.name !== "write") throw new Error("Missing read/write tools");
+	return {
+		session,
+		read: async (target: string) => getText(await readTool.execute("read", { path: target })),
+		write: async (target: string, content: string) =>
+			getText(await writeTool.execute("write", { path: target, content })),
+	};
+}
+
+/**
+ * The plan's fixture: `main` and `topic` both edit `shared.txt`, `imports.kt`
+ * and `registry.toml`, `topic` deletes `gone.txt` while `main` edits it, and
+ * both add `both.txt`; a diff3 merge of `topic` into `main` conflicts on all
+ * five paths without committing.
+ */
+async function conflictedRepo(): Promise<{
+	root: string;
+	read: (t: string) => Promise<string>;
+	write: (t: string, c: string) => Promise<string>;
+	session: ToolSession;
+}> {
+	const root = await initRepo();
+	await commitFiles(root, "base", {
+		"shared.txt": "a\nb\nc\n",
+		"imports.kt": "import a.Base\n",
+		"registry.toml": "[entries]\n",
+		"gone.txt": "old\n",
+	});
+	await runGit(root, "checkout", "-q", "-b", "topic");
+	await commitFiles(root, "topic", {
+		"shared.txt": "a\nb-topic\nc\n",
+		"imports.kt": "import a.Base\nimport a.Topic\n",
+		"registry.toml": '[entries]\nid = "topic"\n',
+		"gone.txt": null,
+		"both.txt": "topic\n",
+	});
+	await runGit(root, "checkout", "-q", "main");
+	await commitFiles(root, "main", {
+		"shared.txt": "a\nb-main\nc\n",
+		"imports.kt": "import a.Base\nimport a.Main\n",
+		"registry.toml": '[entries]\nid = "main"\n',
+		"gone.txt": "new\n",
+		"both.txt": "main\n",
+	});
+	await runGit(root, "-c", "merge.conflictStyle=diff3", "merge", "--no-commit", "topic").catch(() => "");
+	return { root, ...(await toolsFor(root)) };
+}
+
+describe("merge://", () => {
+	it("inventories every unresolved path by kind", async () => {
+		const { read } = await conflictedRepo();
+		const text = await read("merge://");
+		for (const part of [
+			"Merge in progress: ours = main",
+			"Unresolved: 5 path(s) — 3 content, 1 add/add, 1 modify/delete",
+			"1 block  imports.kt",
+			"1 block  registry.toml",
+			"add/add — both sides added the file",
+			"both.txt",
+			"modify/delete:",
+			"deleted by them",
+			"gone.txt",
+			"git merge --continue",
+		]) {
+			expect(text).toContain(part);
+		}
+	});
+
+	it("details one path with stages, side changes, and its block class", async () => {
+		const { read } = await conflictedRepo();
+		const text = await read("merge://imports.kt");
+		for (const part of [
+			"imports.kt — both sides changed lines (markers in the file)",
+			"stages: base ",
+			"ours vs base: +1 -0",
+			"theirs vs base: +1 -0",
+			"theirs added lines missing from ours: 1",
+			"+import a.Topic",
+			"· additive (@union keeps both)",
+			"merge://imports.kt/base|ours|theirs",
+		]) {
+			expect(text).toContain(part);
+		}
+	});
+
+	it("reads a present stage and refuses an absent one", async () => {
+		const { read } = await conflictedRepo();
+		await expect(read("merge://gone.txt/theirs")).rejects.toThrow(/not in the index/);
+		expect(await read("merge://gone.txt/ours")).toBe("new");
+	});
+
+	it("previews a merge before running it, per branch and per range", async () => {
+		const root = await initRepo();
+		await commitFiles(root, "base", { "shared.txt": "a\nb\nc\n" });
+		await runGit(root, "checkout", "-q", "-b", "topic");
+		await commitFiles(root, "topic", { "shared.txt": "a\nb-topic\nc\n" });
+		await runGit(root, "checkout", "-q", "main");
+		await commitFiles(root, "main", { "shared.txt": "a\nb-main\nc\n" });
+		const { read } = await toolsFor(root);
+
+		const preview = await read("merge://preview/topic");
+		expect(preview).toContain("Preview: merging topic into HEAD");
+		expect(preview).toContain("1 path(s) would conflict");
+		expect(preview).toContain("shared.txt");
+		expect(await read("merge://preview/main..topic")).toContain("1 path(s) would conflict");
+
+		await runGit(root, "checkout", "-q", "-b", "clean");
+		await commitFiles(root, "clean", { "other.txt": "other\n" });
+		expect(await read("merge://preview/clean")).toContain("is clean — no conflicts");
+	});
+
+	it("resolves paths and globs in one write", async () => {
+		const { root, read, write } = await conflictedRepo();
+		const text = await write(
+			"merge://",
+			["both.txt: @theirs", "gone.txt: @ours", "*.kt: @union", "*.toml: @union"].join("\n"),
+		);
+		expect(text).toContain("Resolved 1 path(s): @theirs");
+		expect(text).toContain("Resolved 1 path(s): @ours");
+		expect(text).toContain("Resolved 2 path(s): @union");
+		const imports = await Bun.file(path.join(root, "imports.kt")).text();
+		expect(imports).toBe("import a.Base\nimport a.Main\nimport a.Topic\n");
+		expect(await Bun.file(path.join(root, "registry.toml")).text()).toBe('[entries]\nid = "main"\nid = "topic"\n');
+		expect(await Bun.file(path.join(root, "both.txt")).text()).toBe("topic\n");
+		expect(await Bun.file(path.join(root, "gone.txt")).text()).toBe("new\n");
+		expect(await runGit(root, "diff", "--name-only", "--diff-filter=U")).toBe("shared.txt");
+	});
+
+	it("rejects an invalid directive without touching anything", async () => {
+		const { root, write } = await conflictedRepo();
+		const before = await runGit(root, "ls-files", "-s");
+		await expect(write("merge://", "shared.txt: @union\ngone.txt: @bogus")).rejects.toThrow(
+			/Invalid merge:\/\/ directive\(s\)/,
+		);
+		expect(await runGit(root, "ls-files", "-s")).toBe(before);
+	});
+
+	it("stages the last conflict block and names the continue command", async () => {
+		const { root, read, write, session } = await conflictedRepo();
+		await read("merge://");
+		await write("merge://", ["both.txt: @theirs", "gone.txt: @ours", "*.kt: @union", "*.toml: @union"].join("\n"));
+		const entry = getConflictHistory(session)
+			.entries()
+			.find(block => block.absolutePath === path.join(root, "shared.txt"));
+		expect(entry).toBeDefined();
+		const text = await write(`conflict://${entry!.id}`, "a\nresolved\nc\n");
+		expect(text).toContain("All 5 paths of this merge are resolved — continue with `git merge --continue`.");
+		expect(await runGit(root, "diff", "--name-only", "--diff-filter=U")).toBe("");
+	});
+
+	it("reports leftover markers once every path is resolved", async () => {
+		const { root, read, write } = await conflictedRepo();
+		await write(
+			"merge://",
+			["shared.txt: @ours", "both.txt: @theirs", "gone.txt: @ours", "*.kt: @union", "*.toml: @union"].join("\n"),
+		);
+		await Bun.write(
+			path.join(root, "imports.kt"),
+			"<<<<<<< HEAD\nimport a.Base\n=======\nimport a.Topic\n>>>>>>> topic\n",
+		);
+		await runGit(root, "add", "imports.kt");
+		const text = await read("merge://");
+		expect(text).toContain("All paths of this merge are resolved.");
+		expect(text).toContain("Leftover conflict markers in staged files: 1 — imports.kt");
+	});
+
+	it("requires a repository", async () => {
+		const bare = path.join(tempDir, "bare");
+		await fs.mkdir(bare, { recursive: true });
+		const { read } = await toolsFor(bare);
+		await expect(read("merge://")).rejects.toThrow(/requires a git repository/);
+	});
+});

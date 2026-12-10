@@ -148,6 +148,58 @@ impl Review {
 				.map_or(Decision::Run, |refusal| Decision::Refuse(refusal.message(ovnfs))),
 		}
 	}
+
+	/// A note for a command that would finish an in-progress operation while
+	/// staged files still hold conflict markers, if there is one to print.
+	/// Advisory only: marker-like lines in files that legitimately contain
+	/// them must stay committable. Blocks on repository I/O.
+	pub fn leftover_markers(cwd: &Path, args: &[String]) -> Option<String> {
+		let invocation = Invocation::parse(args)?;
+		let continues = match invocation.sub {
+			Sub::Commit => true,
+			Sub::Merge | Sub::Rebase | Sub::CherryPick | Sub::Revert | Sub::Am => {
+				let scanned = scan(invocation.sub, invocation.args);
+				Flags::of(invocation.sub, &scanned).on("continue")
+			},
+			_ => return None,
+		};
+		if !continues {
+			return None;
+		}
+		let dir = invocation
+			.dirs
+			.iter()
+			.fold(cwd.to_owned(), |dir, next| dir.join(next));
+		let repo = GitRepo::discover(&dir).ok()??;
+		if !matches!(
+			repo.operation_kind().ok()?,
+			Some("merge" | "rebase" | "cherry-pick" | "revert" | "am")
+		) {
+			return None;
+		}
+		let hits = repo.merge_marker_hits().ok()?;
+		if hits.is_empty() {
+			return None;
+		}
+		const LISTED: usize = 10;
+		let mut listed: Vec<String> = hits
+			.iter()
+			.take(LISTED)
+			.map(|hit| {
+				format!("{} ({} block{})", hit.path, hit.blocks, if hit.blocks == 1 { "" } else { "s" })
+			})
+			.collect();
+		let hidden = hits.len() - listed.len();
+		if hidden > 0 {
+			listed.push(format!("…(+{hidden} more)"));
+		}
+		Some(format!(
+			"{} staged file(s) still contain conflict markers: {} — resolve them before continuing \
+			 if this is unintended.",
+			hits.len(),
+			listed.join(", ")
+		))
+	}
 }
 
 /// What the guard decided, or which repository read decides it.
@@ -508,6 +560,7 @@ enum Sub {
 	CherryPick,
 	Revert,
 	Commit,
+	Am,
 	Clean,
 }
 
@@ -526,6 +579,7 @@ impl Sub {
 			"revert" => Self::Revert,
 			"commit" => Self::Commit,
 			"clean" => Self::Clean,
+			"am" => Self::Am,
 			_ => return None,
 		})
 	}
@@ -544,6 +598,7 @@ impl Sub {
 			Self::Revert => "revert",
 			Self::Commit => "commit",
 			Self::Clean => "clean",
+			Self::Am => "am",
 		}
 	}
 
@@ -617,6 +672,7 @@ impl Sub {
 				"inter-hunk-context",
 				"pathspec-from-file",
 			]),
+			Self::Am => (&[], &[]),
 			Self::Clean => (&['e'], &["exclude"]),
 		}
 	}
@@ -630,12 +686,10 @@ impl Sub {
 			Self::Merge | Self::CherryPick | Self::Revert => &['S'],
 			Self::Pull => &['r', 'S', 'j'],
 			Self::Commit => &['S', 'u'],
-			Self::Stash
-			| Self::Reset
-			| Self::Checkout
-			| Self::Switch
-			| Self::Restore
-			| Self::Clean => &[],
+			Self::Stash | Self::Reset | Self::Checkout | Self::Switch | Self::Restore | Self::Am => {
+				&[]
+			},
+			Self::Clean => &[],
 		}
 	}
 
@@ -916,6 +970,7 @@ impl Sub {
 				"verbose",
 				"verify",
 			],
+			Self::Am => &["continue", "abort", "skip", "quit"],
 			Self::Clean => &["dry-run", "exclude", "force", "interactive", "quiet"],
 		}
 	}
@@ -1182,6 +1237,7 @@ fn classify(sub: Sub, args: &[String]) -> Verdict {
 				Verdict::Clean
 			}
 		},
+		Sub::Am => Verdict::Allow,
 	}
 }
 
@@ -1948,6 +2004,60 @@ mod tests {
 		let (code, output) = guarded(&repo, "git checkout --no-guess tracked.txt").await;
 		assert_eq!(code, Some(0), "{output}");
 		assert_eq!(std::fs::read_to_string(repo.join("tracked.txt")).expect("read"), "theirs\n");
+	}
+
+	/// A commit that would finish a conflicted merge still runs, but the builtin
+	/// says which staged files kept their conflict markers; a clean staged file
+	/// and a commit outside any operation stay unnoted.
+	#[cfg(unix)]
+	#[tokio::test(flavor = "multi_thread")]
+	async fn commit_during_merge_names_staged_files_with_markers() {
+		let (_temp, repo) = fixture();
+		git(&repo, &["checkout", "-qb", "side"]);
+		std::fs::write(repo.join("a.kt"), "theirs\n").expect("write a.kt");
+		std::fs::write(repo.join("b.toml"), "theirs\n").expect("write b.toml");
+		git(&repo, &["add", "-A"]);
+		git(&repo, &["commit", "-qm", "side"]);
+		git(&repo, &["checkout", "-q", "main"]);
+		std::fs::write(repo.join("a.kt"), "ours\n").expect("edit a.kt");
+		std::fs::write(repo.join("b.toml"), "ours\n").expect("edit b.toml");
+		git(&repo, &["add", "-A"]);
+		git(&repo, &["commit", "-qm", "main"]);
+		let (code, output) = run_with(&repo, "git merge -q side", &[]).await;
+		assert_eq!(code, Some(1), "the merge conflicts: {output}");
+
+		// Both files "resolved" but still holding their markers, and staged.
+		let marker = "<<<<<<< HEAD\nours\n=======\ntheirs\n>>>>>>> side\n";
+		std::fs::write(repo.join("a.kt"), marker).expect("write a.kt");
+		std::fs::write(repo.join("b.toml"), marker).expect("write b.toml");
+		git(&repo, &["add", "a.kt", "b.toml"]);
+		let (code, output) = run_with(&repo, "git commit -m merged", &[]).await;
+		assert_eq!(code, Some(0), "{output}");
+		assert!(output.contains("omp: 2 staged file(s) still contain conflict markers"), "{output}");
+		assert!(output.contains("a.kt (1 block)"), "{output}");
+		assert!(output.contains("b.toml (1 block)"), "{output}");
+
+		// Outside any operation, no note.
+		let (code, output) = run_with(&repo, "git commit -q --allow-empty -m second", &[]).await;
+		assert_eq!(code, Some(0), "{output}");
+		assert!(!output.contains("omp: "), "{output}");
+
+		// A clean staged file during another conflicted merge stays unnoted.
+		git(&repo, &["checkout", "-qb", "side2"]);
+		std::fs::write(repo.join("c.txt"), "theirs\n").expect("write c.txt");
+		git(&repo, &["add", "-A"]);
+		git(&repo, &["commit", "-qm", "side2"]);
+		git(&repo, &["checkout", "-q", "main"]);
+		std::fs::write(repo.join("c.txt"), "ours\n").expect("edit c.txt");
+		git(&repo, &["add", "-A"]);
+		git(&repo, &["commit", "-qm", "main again"]);
+		let (code, output) = run_with(&repo, "git merge -q side2", &[]).await;
+		assert_eq!(code, Some(1), "the merge conflicts: {output}");
+		std::fs::write(repo.join("c.txt"), "resolved\n").expect("resolve c.txt");
+		git(&repo, &["add", "c.txt"]);
+		let (code, output) = run_with(&repo, "git commit -m merged2", &[]).await;
+		assert_eq!(code, Some(0), "{output}");
+		assert!(!output.contains("omp: "), "{output}");
 	}
 
 	/// git keeps `REBASE_HEAD` after a rebase that stopped on a conflict

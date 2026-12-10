@@ -1,0 +1,504 @@
+/**
+ * Protocol handler for `merge://` URLs: the git index's view of an in-progress
+ * merge, rebase, cherry-pick, revert, or `git am`.
+ *
+ * - `merge://` — every unresolved path grouped by conflict kind, with the
+ *   operation's sides and progress; blocks registered as `conflict://<N>`.
+ * - `merge://preview/<rev>` / `merge://preview/<ours>..<theirs>` — the
+ *   conflicts a merge would produce, before running it.
+ * - `merge://<path>` — one path's kind, stages, and per-side changes.
+ * - `merge://<path>/base|ours|theirs` — one stage's full content.
+ * - `write merge://` — resolve whole paths (or globs) with directives
+ *   (`<path>: @ours|@theirs|@delete|@worktree|@union`).
+ */
+import * as path from "node:path";
+import type {
+	VcsGitRepo,
+	VcsMarkerHit,
+	VcsMergePreview,
+	VcsMergeState,
+	VcsUnmergedEntry,
+	VcsUnmergedStage,
+} from "@oh-my-pi/pi-natives";
+import { diffLines } from "@oh-my-pi/pi-natives";
+import * as vcs from "@oh-my-pi/pi-natives/vcs";
+import type { ToolSession } from "../tools";
+import { classifyConflict, getConflictHistory } from "../tools/conflict-detect";
+import {
+	type ConflictEntry,
+	continueCommand,
+	describeKind,
+	describeOperation,
+	kindOptions,
+	type ResolveChoice,
+	type UnmergedKind,
+} from "../tools/conflict-region";
+import { parseMergeDirectives, registerUnmergedConflicts, resolveWithUnion } from "../tools/merge-conflicts";
+import { ToolError } from "../tools/tool-errors";
+import { formatPathRelativeToCwd } from "../tools/path-utils";
+import { withRepoLock } from "../utils/repo-lock";
+import { resolveCwd } from "./forge-diff";
+import { decodeTargetPath } from "./git-protocol";
+import mergeDoc from "../prompts/internal-urls/merge.md" with { type: "text" };
+import type {
+	InternalResource,
+	InternalUrl,
+	InternalWriteResult,
+	ProtocolHandler,
+	ResolveContext,
+	SchemeSpec,
+	UrlCompletion,
+	WriteContext,
+} from "./types";
+
+/** The unresolved paths of the checkout `context` addresses, or an error. */
+function requireRepo(context: ResolveContext | WriteContext | undefined): { repo: VcsGitRepo; cwd: string } {
+	const cwd = resolveCwd(context);
+	const repo = vcs.git(cwd);
+	if (!repo) {
+		throw new Error(`merge:// requires a git repository (not found from '${cwd}')`);
+	}
+	return { repo, cwd };
+}
+
+/** The URL's target: `host/path` joined, decoded, without a trailing slash. */
+function targetOf(url: InternalUrl): string {
+	const host = url.rawHost;
+	const tail = decodeTargetPath(url, "merge");
+	return host ? (tail ? `${host}/${tail}` : host) : "";
+}
+
+function buildResource(url: InternalUrl, content: string, immutable?: boolean): InternalResource {
+	const normalized = content.endsWith("\n") ? content : `${content}\n`;
+	return {
+		url: url.rawHref ?? url.href,
+		content: normalized,
+		contentType: "text/markdown",
+		size: Buffer.byteLength(normalized, "utf-8"),
+		immutable,
+	};
+}
+
+const KIND_ORDER: readonly UnmergedKind[] = [
+	"content",
+	"add-add",
+	"deleted-by-us",
+	"deleted-by-them",
+	"both-deleted",
+	"added-by-us",
+	"added-by-them",
+];
+
+/** Count of each kind, in inventory order. */
+function kindCounts(entries: readonly VcsUnmergedEntry[]): Map<UnmergedKind, number> {
+	const counts = new Map<UnmergedKind, number>();
+	for (const entry of entries) {
+		const kind = entry.kind as UnmergedKind;
+		counts.set(kind, (counts.get(kind) ?? 0) + 1);
+	}
+	return new Map([...counts.entries()].sort((a, b) => KIND_ORDER.indexOf(a[0]) - KIND_ORDER.indexOf(b[0])));
+}
+
+/** The inventory's summary names, with the modify/delete kinds merged. */
+function summaryParts(counts: ReadonlyMap<UnmergedKind, number>): string[] {
+	const parts: string[] = [];
+	const push = (label: string, kinds: readonly UnmergedKind[]) => {
+		const total = kinds.reduce((sum, kind) => sum + (counts.get(kind) ?? 0), 0);
+		if (total > 0) parts.push(`${total} ${label}`);
+	};
+	push("content", ["content"]);
+	push("add/add", ["add-add"]);
+	push("modify/delete", ["deleted-by-us", "deleted-by-them"]);
+	push("both deleted", ["both-deleted"]);
+	push("added by us", ["added-by-us"]);
+	push("added by them", ["added-by-them"]);
+	return parts;
+}
+
+/** A row's registered block count, `0` when it has none. */
+function registeredBlocks(row: { registered?: unknown }): number {
+	const registered = row.registered as { blocks: number | null } | undefined;
+	return registered?.blocks ?? 0;
+}
+
+/** One grouped listing of unresolved paths; content/add-add rows first. */
+function groupLines(
+	rows: ReadonlyArray<{ path: string; kind: UnmergedKind; registered?: unknown }>,
+	withIds: boolean,
+): string[] {
+	const lines: string[] = [];
+	for (const kind of ["content", "add-add"] as const) {
+		const group = rows.filter(row => row.kind === kind);
+		if (group.length === 0) continue;
+		lines.push(`${kind === "content" ? "content" : "add/add"} — ${describeKind(kind)}`);
+		const ordered = [...group].sort((a, b) =>
+			withIds
+				? registeredBlocks(b) - registeredBlocks(a) || a.path.localeCompare(b.path)
+				: a.path.localeCompare(b.path),
+		);
+		for (const row of ordered) lines.push(rowLines(row, withIds));
+	}
+	lines.push(...modifyDeleteLines(rows));
+	for (const kind of ["both-deleted", "added-by-us", "added-by-them"] as const) {
+		const group = rows.filter(row => row.kind === kind);
+		if (group.length === 0) continue;
+		lines.push(describeKind(kind));
+		for (const row of [...group].sort((a, b) => a.path.localeCompare(b.path))) lines.push(`  ${row.path}`);
+	}
+	return lines;
+}
+
+function modifyDeleteLines(rows: ReadonlyArray<{ path: string; kind: UnmergedKind }>): string[] {
+	const lines: string[] = [];
+	let opened = false;
+	for (const [kind, side] of [
+		["deleted-by-us", "deleted by us"],
+		["deleted-by-them", "deleted by them"],
+	] as const) {
+		const group = rows.filter(row => row.kind === kind);
+		if (group.length === 0) continue;
+		if (!opened) {
+			lines.push("modify/delete:");
+			opened = true;
+		}
+		lines.push(`  ${side}`);
+		for (const row of [...group].sort((a, b) => a.path.localeCompare(b.path))) lines.push(`    ${row.path}`);
+	}
+	return lines;
+}
+
+function rowLines(row: { path: string; registered?: unknown }, withIds: boolean): string {
+	const registered = row.registered as
+		| { blocks: number | null; firstId?: number; lastId?: number; overCap?: boolean }
+		| undefined;
+	if (!withIds || !registered) return `  ${row.path}`;
+	if (registered.blocks === null) {
+		return `  ${row.path}  (no blocks registered: ${registered.overCap ? "over the scan cap" : "blocks too large to register"})`;
+	}
+	if (registered.blocks === 0) return `  ${row.path}  (no conflict markers — binary or side-picked)`;
+	const ids =
+		registered.firstId !== undefined && registered.lastId !== undefined && registered.firstId !== registered.lastId
+			? `(#${registered.firstId}-#${registered.lastId})`
+			: registered.firstId !== undefined
+				? `(#${registered.firstId})`
+				: "";
+	return `  ${registered.blocks} block${registered.blocks === 1 ? "" : "s"}  ${row.path}  ${ids}`;
+}
+
+/** The inventory of an in-progress operation. */
+async function inventoryText(
+	session: ToolSession | undefined,
+	repo: VcsGitRepo,
+	state: VcsMergeState,
+	signal: AbortSignal | undefined,
+): Promise<string> {
+	const lines: string[] = [];
+	const operation = describeOperation(state.operation);
+	if (state.entries.length === 0) {
+		if (!state.operation) {
+			return "No merge, rebase, cherry-pick, revert or git am is in progress. Preview a merge before running it: merge://preview/<branch>.";
+		}
+		lines.push(`All paths of this ${operation} are resolved.`);
+		const hits: VcsMarkerHit[] = await repo.mergeMarkerHits(signal).catch(() => []);
+		if (hits.length > 0) {
+			const shown = hits.slice(0, 10).map(hit => `${hit.path} (${hit.blocks} block${hit.blocks === 1 ? "" : "s"})`);
+			const more = hits.length > 10 ? `, …(+${hits.length - 10} more)` : "";
+			lines.push(
+				`Leftover conflict markers in staged files: ${hits.length} — ${shown.join(", ")}${more}. Resolve them (read <path>:conflicts), restage, then continue.`,
+			);
+		} else {
+			const command = continueCommand(state.operation);
+			lines.push(
+				command
+					? `No conflict markers remain in staged files. Continue with \`${command}\`.`
+					: "No conflict markers remain in staged files.",
+			);
+		}
+		return lines.join("\n");
+	}
+	lines.push(
+		`Merge in progress: ours = ${state.ours ?? "?"}, theirs = ${state.theirs ?? "?"}` +
+			(state.applied !== undefined && state.total !== undefined
+				? `, commit ${state.applied} of ${state.total}`
+				: "") +
+			".",
+	);
+	lines.push(`Unresolved: ${state.entries.length} path(s) — ${summaryParts(kindCounts(state.entries)).join(", ")}`);
+	const command = continueCommand(state.operation);
+	lines.push(
+		'Resolve blocks with `conflict://<N>` writes, whole paths with `write({ path: "merge://", content: "<path or glob>: @ours|@theirs|@delete|@worktree|@union" })`; when nothing remains run the continue command named below.',
+	);
+	const registered = session
+		? await registerUnmergedConflicts(session, repo.info().repoRoot, state.entries, signal)
+		: [];
+	const byPath = new Map(registered.map(row => [row.path, row]));
+	const rows = state.entries.map(entry => ({
+		path: entry.path,
+		kind: entry.kind as UnmergedKind,
+		registered: byPath.get(entry.path),
+	}));
+	lines.push("", ...groupLines(rows, true));
+	if (command) {
+		lines.push(`When nothing remains, run \`${command}\` (undo: \`git ${state.operation} --abort\`).`);
+	}
+	if (registered.some(row => row.noBase)) {
+		lines.push(
+			'Blocks carry no base section (merge.conflictStyle is "merge"); set merge.conflictStyle = zdiff3 for base sections and additive/competing classification.',
+		);
+	}
+	return lines.join("\n");
+}
+
+/** `+added -removed` of one stage against the base, via a line diff. */
+function sideChanges(base: readonly string[], side: readonly string[]): string {
+	let added = 0;
+	let removed = 0;
+	for (const change of diffLines(`${base.join("\n")}\n`, `${side.join("\n")}\n`)) {
+		if (change.added) added += change.count;
+		if (change.removed) removed += change.count;
+	}
+	return `+${added} -${removed}`;
+}
+
+/** One unresolved path's detail, including its per-side stage changes. */
+async function pathDetailText(
+	repo: VcsGitRepo,
+	entry: VcsUnmergedEntry,
+	blocks: readonly ConflictEntry[],
+	signal: AbortSignal | undefined,
+): Promise<string> {
+	const kind = entry.kind as UnmergedKind;
+	const lines = [`${entry.path} — ${describeKind(kind)}`];
+	const describe = (stage: VcsUnmergedStage | null | undefined) =>
+		stage ? `${stage.id.slice(0, 7)} (${stage.mode})` : "(absent: deleted on that side)";
+	lines.push(
+		`stages: base ${describe(entry.stages[0])}, ours ${describe(entry.stages[1])}, theirs ${describe(entry.stages[2])}`,
+	);
+	if ((kind === "content" || kind === "add-add") && entry.stages[0] && entry.stages[1] && entry.stages[2]) {
+		const stageText = async (stage: number) => {
+			const content = await repo.mergeStageContent(entry.path, stage, signal);
+			return content.binary ? null : new TextDecoder().decode(content.bytes).split("\n").slice(0, -1);
+		};
+		const [base, ours, theirs] = await Promise.all([stageText(1), stageText(2), stageText(3)]);
+		if (base && ours && theirs) {
+			lines.push(`ours vs base: ${sideChanges(base, ours)}`);
+			lines.push(`theirs vs base: ${sideChanges(base, theirs)}`);
+			const oursSet = new Set(ours);
+			const missing = theirs.filter(line => line.trim() !== "" && !oursSet.has(line));
+			lines.push(`theirs added lines missing from ours: ${missing.length}`);
+			for (const line of missing.slice(0, 40)) lines.push(`+${line}`);
+		}
+	}
+	const history = blocks.length
+		? blocks
+				.map(block => {
+					const range =
+						block.startLine === block.endLine ? `L${block.startLine}` : `L${block.startLine}-${block.endLine}`;
+					const cls = classifyConflict(block);
+					const suffix =
+						cls === "additive" ? " · additive (@union keeps both)" : cls === "competing" ? " · competing" : "";
+					return `#${block.id} ${range}${suffix}`;
+				})
+				.join(", ")
+		: "none registered — read this file or merge:// to register them";
+	lines.push(`conflict blocks: ${history}`);
+	const options = kindOptions(kind)
+		.map(choice => `@${choice}`)
+		.join("|");
+	lines.push(
+		`Read a side with \`merge://${entry.path}/base|ours|theirs\`; resolve this path with \`write({ path: "merge://", content: "${entry.path}: ${options}" })\` or a block with \`write({ path: "conflict://<N>", content })\`.`,
+	);
+	return lines.join("\n");
+}
+
+/** The `merge://preview/<rev>` (or `<ours>..<theirs>`) read body. */
+async function previewText(repo: VcsGitRepo, rev: string, signal: AbortSignal | undefined): Promise<string> {
+	const [ours, theirs] = rev.includes("..") ? rev.split("..", 2) : [undefined, rev];
+	const preview: VcsMergePreview = await repo.mergePreview(theirs, ours, signal);
+	const oursLabel = ours ?? "HEAD";
+	const base = await repo.mergeBase(ours ?? "HEAD", theirs, signal).catch(() => null);
+	const baseLabel = base ? base.slice(0, 7) : "none";
+	if (preview.clean) {
+		return `Preview: merging ${theirs} into ${oursLabel} (merge base ${baseLabel}) is clean — no conflicts.`;
+	}
+	const lines = [
+		`Preview: merging ${theirs} into ${oursLabel} (merge base ${baseLabel}) — ${preview.entries.length} path(s) would conflict.`,
+	];
+	const rows = preview.entries.map(entry => ({ path: entry.path, kind: entry.kind as UnmergedKind }));
+	lines.push("", ...groupLines(rows, false));
+	if (preview.notes.length > 0) {
+		lines.push("notes:");
+		for (const note of preview.notes) lines.push(`  ${note}`);
+	}
+	return lines.join("\n");
+}
+
+/**
+ * Handler for `merge://` URLs: an index-backed inventory of the operation in
+ * progress, per-path and per-stage reads, a pre-merge preview, and
+ * whole-path resolution through write directives.
+ */
+export class MergeProtocolHandler implements ProtocolHandler {
+	readonly scheme = "merge";
+	readonly spec: SchemeSpec = {
+		backing: "virtual",
+		selectors: "lines",
+		immutable: false,
+		write: {
+			via: "handler",
+			payload: "text",
+			scope: "workspace",
+			tier: () => "write",
+			rewrites: () => undefined,
+		},
+	};
+
+	promptDoc(): string {
+		return mergeDoc.trim();
+	}
+
+	async resolve(url: InternalUrl, context?: ResolveContext): Promise<InternalResource> {
+		const { repo } = requireRepo(context);
+		const signal = context?.signal;
+		const target = targetOf(url);
+		const session = context?.session;
+
+		if (!target) {
+			return buildResource(url, await inventoryText(session, repo, await repo.mergeState(signal), signal));
+		}
+		if (target === "preview") {
+			throw new ToolError("expected merge://preview/<rev> or merge://preview/<ours>..<theirs>");
+		}
+		if (target.startsWith("preview/")) {
+			return buildResource(url, await previewText(repo, target.slice("preview/".length), signal));
+		}
+
+		const state = await repo.mergeState(signal);
+		const slash = target.lastIndexOf("/");
+		const tail = slash === -1 ? "" : target.slice(slash + 1);
+		const entryPath = slash === -1 ? target : target.slice(0, slash);
+		const entry = state.entries.find(candidate => candidate.path === entryPath);
+		if (!entry) throw new ToolError(`${entryPath} is not unresolved`);
+		if (tail === "base" || tail === "ours" || tail === "theirs") {
+			const stage = tail === "base" ? 1 : tail === "ours" ? 2 : 3;
+			const content = await repo.mergeStageContent(entryPath, stage, signal);
+			if (content.binary) return buildResource(url, `(binary: ${content.bytes.length} bytes)`, true);
+			const text = new TextDecoder().decode(content.bytes).replace(/\n$/, "");
+			return buildResource(url, content.truncated ? `${text}\n[stage content truncated at 8 MiB]` : text, true);
+		}
+		if (tail) throw new ToolError(`${target} is not unresolved`);
+		if (session && (entry.kind === "content" || entry.kind === "add-add")) {
+			await registerUnmergedConflicts(session, repo.info().repoRoot, [entry], signal);
+		}
+		const blocks = session
+			? getConflictHistory(session)
+					.entries()
+					.filter(block => block.absolutePath === path.join(repo.info().repoRoot, entry.path))
+			: [];
+		return buildResource(url, await pathDetailText(repo, entry, blocks, signal));
+	}
+
+	async write(_url: InternalUrl, content: string, context?: WriteContext): Promise<InternalWriteResult> {
+		const { repo, cwd } = requireRepo(context);
+		const signal = context?.signal;
+		const session = context?.session;
+		const state = await repo.mergeState(signal);
+		if (state.entries.length === 0) {
+			throw new ToolError("merge:// has nothing to resolve — no path is unresolved in this checkout.");
+		}
+		const kinds = new Map(state.entries.map(entry => [entry.path, entry.kind as UnmergedKind]));
+		const plan = parseMergeDirectives(content, kinds);
+		if (plan.length === 0) throw new ToolError("merge:// write carried no directive.");
+
+		const root = repo.info().repoRoot;
+		const failures: Array<{ path: string; reason: string }> = [];
+		const requests: Array<{ path: string; choice: Exclude<ResolveChoice, "union"> }> = [];
+		await withRepoLock(
+			session?.cwd ?? cwd,
+			async () => {
+				for (const directive of plan) {
+					if (directive.choice !== "union") {
+						requests.push({ path: directive.path, choice: directive.choice });
+						continue;
+					}
+					const absolutePath = path.join(root, directive.path);
+					try {
+						await resolveWithUnion(
+							session ?? ({ cwd } as ToolSession),
+							absolutePath,
+							formatPathRelativeToCwd(absolutePath, cwd),
+							signal,
+						);
+						requests.push({ path: directive.path, choice: "worktree" });
+					} catch (error) {
+						failures.push({
+							path: directive.path,
+							reason: error instanceof ToolError ? error.message : String(error),
+						});
+					}
+				}
+				if (requests.length > 0) {
+					const report = await repo.mergeResolve(requests, signal);
+					for (const outcome of report.outcomes) {
+						if (outcome.status === "refused") {
+							failures.push({ path: outcome.path, reason: outcome.reason ?? "refused" });
+						} else if (outcome.status === "not-unmerged") {
+							failures.push({ path: outcome.path, reason: "not unresolved" });
+						}
+					}
+				}
+			},
+			signal,
+		);
+		const failedPaths = new Set(failures.map(failure => failure.path));
+		for (const directive of plan) {
+			if (failedPaths.has(directive.path)) continue;
+			const absolutePath = path.join(root, directive.path);
+			session?.bumpFileMutationVersion?.(absolutePath);
+			if (session) getConflictHistory(session).invalidatePath(absolutePath);
+		}
+		const counts = new Map<string, number>();
+		for (const directive of plan) {
+			if (failedPaths.has(directive.path)) continue;
+			counts.set(directive.choice, (counts.get(directive.choice) ?? 0) + 1);
+		}
+		const remaining = await repo.mergeState(signal);
+		const lines: string[] = [];
+		for (const [choice, count] of counts) lines.push(`Resolved ${count} path(s): @${choice}`);
+		if (failures.length > 0) {
+			lines.push("Not resolved:");
+			for (const failure of failures) lines.push(`  ${failure.path}: ${failure.reason}`);
+		}
+		const operation = describeOperation(state.operation);
+		if (remaining.entries.length === 0) {
+			const command = continueCommand(state.operation);
+			lines.push(
+				command
+					? `All paths of this ${operation} are resolved — continue with \`${command}\`.`
+					: "All paths are resolved; no git operation is waiting.",
+			);
+		} else {
+			lines.push(`${remaining.entries.length} unmerged path(s) left in this ${operation}.`);
+		}
+		return { content: [{ type: "text", text: lines.join("\n") }], details: {} };
+	}
+
+	async complete(query = "", context?: ResolveContext): Promise<UrlCompletion[]> {
+		try {
+			const { repo } = requireRepo(context);
+			const state = await repo.mergeState(context?.signal);
+			const candidates: UrlCompletion[] = [
+				{ value: "preview/", label: "preview/", description: "conflicts a merge would produce" },
+			];
+			for (const entry of state.entries) {
+				candidates.push({ value: entry.path, label: entry.path, description: entry.kind });
+			}
+			const normalized = query.trim().toLowerCase();
+			return normalized
+				? candidates.filter(candidate => candidate.value.toLowerCase().includes(normalized))
+				: candidates;
+		} catch {
+			return [];
+		}
+	}
+}

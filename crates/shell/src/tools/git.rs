@@ -137,7 +137,7 @@ fn finished(prepared: Prepared) -> flume::Receiver<Prepared> {
 fn prepare(call: &ToolCall, config: &ToolConfig, waker: Waker) -> flume::Receiver<Prepared> {
 	let env = &call.env;
 	let layers = GitLayers::from_env(|name| env.get(name.as_bytes()).and_then(|v| v.to_str().ok()));
-	if !layers.any() {
+	if !layers.any() && !may_commit_during_merge(&call.argv[1..]) {
 		return finished(Prepared {
 			out:  Vec::new(),
 			next: Next::Git { args: call.argv[1..].to_vec(), to_stderr: false },
@@ -191,6 +191,9 @@ fn run_layers(
 			},
 		}
 	}
+	if let Some(note) = Review::leftover_markers(cwd, args) {
+		out.push((2, format!("omp: {note}\n").into_bytes()));
+	}
 	let plain = |out| Prepared { out, next: Next::Git { args: args_of(args), to_stderr: false } };
 	if !layers.smart_worktree || env_redirected(exported) {
 		return plain(out);
@@ -219,6 +222,18 @@ fn run_layers(
 
 fn args_of(args: &[String]) -> Vec<BString> {
 	args.iter().map(|a| BString::from(a.as_str())).collect()
+}
+
+/// Whether the command might finish an operation mid-conflict: a git
+/// subcommand that commits. Over-matches on purpose (a branch named
+/// `commit`); [`Review::leftover_markers`] returns `None` for those.
+fn may_commit_during_merge(args: &[BString]) -> bool {
+	args.iter().any(|arg| {
+		matches!(
+			arg.as_slice(),
+			b"commit" | b"merge" | b"rebase" | b"cherry-pick" | b"revert" | b"am"
+		)
+	})
 }
 
 /// The git binary on the command's `PATH` (as an absolute path, so running

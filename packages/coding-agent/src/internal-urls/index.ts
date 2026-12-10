@@ -14,7 +14,7 @@ export * from "./cfg-protocol";
 export * from "./conflict-protocol";
 export * from "./context";
 export * from "./git-protocol";
-export * from "./help-protocol";
+export * from "./merge-protocol";
 export * from "./history-protocol";
 export * from "./issue-pr-protocol";
 export * from "./local-protocol";

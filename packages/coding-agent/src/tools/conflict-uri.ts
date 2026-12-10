@@ -4,7 +4,10 @@
  * file line numbers, and splicing replacement content over registered blocks.
  */
 import * as fs from "node:fs/promises";
-import { type ConflictEntry, renderConflictRegion } from "./conflict-region";
+import * as path from "node:path";
+import type { VcsGitRepo } from "@oh-my-pi/pi-natives";
+import * as vcs from "@oh-my-pi/pi-natives/vcs";
+import { type ConflictEntry, continueCommand, describeOperation, renderConflictRegion } from "./conflict-region";
 import { PREVIEW_LIMITS } from "../utils/render-utils";
 import { ToolError } from "./tool-errors";
 import { stripBom } from "../edit/normalize";
@@ -22,6 +25,7 @@ import {
 import type { ToolSession } from "./index";
 import { formatPathRelativeToCwd } from "./path-utils";
 import { maybeWriteSnapshotHeader, stripWriteContent } from "./write-content";
+import { withRepoLock } from "../utils/repo-lock";
 
 /** Raw `conflict://<N>[/<scope>]` content for the shared read selector pipeline. */
 export interface ConflictRegionRead {
@@ -177,6 +181,8 @@ async function resolveConflict(
 	if (echoTrimmed > 0) {
 		resultText += `\nNote: dropped ${echoTrimmed} content line(s) that duplicated the code adjacent to the conflict region — writes replace only the marker block; surrounding lines stay in place.`;
 	}
+	const staging = await stageResolvedFiles(session, [{ absolutePath, text: newContent }], signal);
+	if (staging) resultText += `\n${staging}`;
 
 	return {
 		content: [{ type: "text", text: resultText }],
@@ -189,7 +195,7 @@ async function resolveConflict(
  * why the resolution did not land (the content reproduces the marker block, or another writer replaced the file
  * between this write and its read-back), or `undefined` once it has.
  */
-async function commitResolution(
+export async function commitResolution(
 	absolutePath: string,
 	before: string,
 	after: string,
@@ -205,8 +211,92 @@ async function commitResolution(
 	return undefined;
 }
 
+/**
+ * Stage files whose conflicts a resolution just rewrote, when the checkout is
+ * in a merge operation. Files that are not unmerged are skipped silently;
+ * files that still hold a conflict block stay unstaged with a note; the rest
+ * are staged through one `mergeResolve(worktree)` call, so resolving a file's
+ * last block is enough to mark the path resolved. Returns `""` outside a git
+ * repository or when nothing is unmerged.
+ */
+export async function stageResolvedFiles(
+	session: ToolSession,
+	files: ReadonlyArray<{ absolutePath: string; text: string }>,
+	signal: AbortSignal | undefined,
+): Promise<string> {
+	const repo = vcs.git(session.cwd);
+	if (!repo) return "";
+	const state = await repo.mergeState(signal);
+	if (state.entries.length === 0) return "";
+	const unmergedPaths = new Set(state.entries.map(entry => entry.path));
+	const root = repo.info().repoRoot;
+	const lines: string[] = [];
+	const stageable: Array<{ repoPath: string; absolutePath: string }> = [];
+	for (const file of files) {
+		const repoPath = path.relative(root, file.absolutePath).split(path.sep).join("/");
+		if (!unmergedPaths.has(repoPath)) continue;
+		const blocks = scanConflictLines(file.text.split("\n"), 1).length;
+		if (blocks > 0) {
+			const display = formatPathRelativeToCwd(file.absolutePath, session.cwd);
+			lines.push(`Left unstaged: ${blocks} conflict block(s) remain in ${display} — read \`${display}:conflicts\``);
+			continue;
+		}
+		stageable.push({ repoPath, absolutePath: file.absolutePath });
+	}
+	if (stageable.length === 0) return lines.join("\n");
+	const report = await withRepoLock(
+		session.cwd,
+		() =>
+			repo.mergeResolve(
+				stageable.map(file => ({ path: file.repoPath, choice: "worktree" })),
+				signal,
+			),
+		signal,
+	);
+	const absoluteOf = new Map(stageable.map(file => [file.repoPath, file.absolutePath]));
+	for (const outcome of report.outcomes) {
+		if (outcome.status === "refused") {
+			lines.push(`Left unstaged: ${outcome.reason}`);
+		} else if (outcome.status === "resolved") {
+			const absolutePath = absoluteOf.get(outcome.path)!;
+			lines.push(`Staged ${formatPathRelativeToCwd(absolutePath, session.cwd)}.`);
+		}
+	}
+	const totalPaths = (await recordedConflictCount(repo)) ?? state.entries.length;
+	if (report.remaining === 0) {
+		const command = continueCommand(state.operation);
+		lines.push(
+			command
+				? `All ${totalPaths} paths of this ${describeOperation(state.operation)} are resolved — continue with \`${command}\`.`
+				: "All conflicted paths are resolved; no git operation is waiting.",
+		);
+	} else {
+		lines.push(`${report.remaining} unmerged path(s) left in this ${describeOperation(state.operation)}.`);
+	}
+	return lines.join("\n");
+}
+
+/** Paths git recorded as this merge's conflicts (`# Conflicts:` in
+ * `MERGE_MSG`), when it wrote them: the operation's total, which the index
+ * stops knowing as paths resolve. */
+async function recordedConflictCount(repo: VcsGitRepo): Promise<number | undefined> {
+	try {
+		const lines = (await fs.readFile(path.join(repo.info().gitDir, "MERGE_MSG"), "utf8")).split("\n");
+		const at = lines.findIndex(line => line.trim() === "# Conflicts:");
+		if (at === -1) return undefined;
+		let count = 0;
+		for (const line of lines.slice(at + 1)) {
+			if (!line.startsWith("#")) break;
+			if (line.startsWith("#\t") && line.slice(2).trim() !== "") count++;
+		}
+		return count > 0 ? count : undefined;
+	} catch {
+		return undefined;
+	}
+}
+
 /** `<id>: @side`, optionally behind a copied `LINE:` display prefix (`40:#4 = @ours`). */
-const BULK_DIRECTIVE_RE = /^(?:\d+:)?#?(\d+)\s*[:=]\s*(@ours|@theirs|@base|@both)$/;
+const BULK_DIRECTIVE_RE = /^(?:\d+:)?#?(\d+)\s*[:=]\s*(@ours|@theirs|@base|@both|@union)$/;
 /**
  * The head of a per-id directive line — `<id>:` / `<id>=` (optionally `#`-prefixed,
  * and optionally behind a copied `LINE:` prefix like `BULK_DIRECTIVE_RE`),
@@ -275,7 +365,7 @@ function parseBulkDirectives(content: string, registeredIds: ReadonlySet<number>
 	if (stray.length > 0) {
 		const sample = stray[0]!;
 		const tokenHint = BULK_DIRECTIVE_HEAD_RE.test(sample)
-			? `Per-id bulk only accepts the tokens @ours/@theirs/@base/@both — one side per id, single line. `
+			? `Per-id bulk only accepts the tokens @ours/@theirs/@base/@both/@union — one side per id, single line. `
 			: "";
 		throw new ToolError(
 			`Malformed \`conflict://*\` per-id block: ${stray.length} line(s) are not \`<id>: @side\` directives (first: \`${truncateDirectiveLine(sample)}\`). ` +
@@ -382,6 +472,7 @@ async function resolveAllConflicts(
 	const succeededFiles: { displayPath: string; count: number; header?: string }[] = [];
 	const failedFiles: { displayPath: string; count: number; error: string }[] = [];
 	let totalResolvedIds = 0;
+	const stagedTexts: Array<{ absolutePath: string; text: string }> = [];
 	let totalEchoTrimmed = 0;
 
 	for (const [absolutePath, fileEntries] of byFile) {
@@ -450,6 +541,7 @@ async function resolveAllConflicts(
 		history.reconcilePath(absolutePath, { blocks: scanConflictLines(text.split("\n"), 1) });
 		const header = maybeWriteSnapshotHeader(session, absolutePath, text);
 		succeededFiles.push({ displayPath: sample.displayPath, count: resolvedEntries.length, header });
+		stagedTexts.push({ absolutePath, text: bom + text });
 		totalResolvedIds += resolvedEntries.length;
 	}
 
@@ -498,8 +590,9 @@ async function resolveAllConflicts(
 	if (stripped && !directives) {
 		summaryLines.push(STRIPPED_NOTE);
 	}
+	const staging = await stageResolvedFiles(session, stagedTexts, signal);
+	if (staging) summaryLines.push(staging);
 	const resultText = summaryLines.join("\n");
-
 	if (failedFiles.length > 0 && succeededFiles.length === 0) {
 		throw new ToolError(resultText);
 	}

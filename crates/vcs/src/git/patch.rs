@@ -397,7 +397,7 @@ impl GitRepo {
 			.merge_trees(parent_tree, head_tree, picked_tree, labels, options)
 			.map_err(|err| Error::backend("git cherry-pick merge", err))?;
 		if outcome.has_unresolved_conflicts(TreatAsUnresolved::default()) {
-			return Err(Error::Conflict { paths: Vec::new() });
+			return Err(Error::Conflict { paths: conflicting_paths(&outcome) });
 		}
 		let merged_tree = outcome
 			.tree
@@ -1701,6 +1701,26 @@ fn merge_tree_maps(
 		.detach();
 	Ok(Some(tree_map(repo, tree)?))
 }
+/// The unresolved paths of a failed tree merge: the current location of every
+/// conflict counted unresolved by the default criterion, sorted and
+/// deduplicated.
+fn conflicting_paths(outcome: &gix::merge::tree::Outcome<'_>) -> Vec<String> {
+	let mut paths = BTreeSet::new();
+	for conflict in &outcome.conflicts {
+		if conflict.is_unresolved(TreatAsUnresolved::default()) {
+			paths.insert(
+				conflict
+					.changes_in_resolution()
+					.0
+					.location()
+					.to_str_lossy()
+					.into_owned(),
+			);
+		}
+	}
+	paths.into_iter().collect()
+}
+
 fn drop_stash(
 	repo: &GitRepo,
 	gix_repo: &gix::Repository,
