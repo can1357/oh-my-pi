@@ -231,15 +231,21 @@ describe("memory thread service", () => {
 				memoryRead: "build on 9100 <- mem-0",
 				missingStatus: 404,
 			});
-			// Delivery runs in the background and the drain retries it, so dedupe and ignore order.
-			const sent = new Set(requests.map(request => `${request.method} ${request.path}`));
-			expect([...sent].sort()).toEqual([
+			// Document delivery runs in the background and the drain retries it; every other request is sent once.
+			const documentPath = "/ns/omp-global/document";
+			const delivered = requests.filter(request => request.method === "POST" && request.path === documentPath);
+			expect(delivered.length).toBeGreaterThan(0);
+			const once = requests.filter(request => !delivered.includes(request));
+			expect(once.map(request => `${request.method} ${request.path}`).sort()).toEqual([
 				"DELETE /ns/omp-global/memories",
 				"DELETE /ns/omp-global/memories/semantic",
 				"GET /ns/omp-global/memories/mem-1",
 				"GET /ns/omp-global/memories/missing",
-				"POST /ns/omp-global/document",
 			]);
+			// The failed correction upload forgets nothing: only the explicit forget of `missing` deletes by id.
+			expect(
+				once.filter(request => request.path === "/ns/omp-global/memories").map(request => request.body),
+			).toEqual([{ ids: ["missing"] }]);
 			expect(requests.find(request => request.path.endsWith("/semantic"))?.body).toEqual({
 				query: "old build",
 				dryRun: true,
