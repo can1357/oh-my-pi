@@ -2,9 +2,11 @@
 //!
 //! `NSWorkspace` carries everything `open` documents except what Launch
 //! Services only takes through its private interface: `-F`, the header search
-//! (`-h`, `-H`, `-s`), `--stdin`/`--stdout`/`--stderr` and `--arch`. A request
-//! using one of those runs `/usr/bin/open`, with the operands this shell
-//! resolved.
+//! (`-h`, `-H`, `-s`), `--stdin`/`--stdout`/`--stderr` and `--arch`. `-R` also
+//! goes elsewhere: `activateFileViewerSelectingURLs` sends its request only
+//! when the main thread runs a `CFRunLoop`, and in omp that thread runs Bun's
+//! loop instead, so a reveal made here never reaches Finder. A request using
+//! any of these runs `/usr/bin/open`, with the operands this shell resolved.
 //!
 //! An application launched here gets the shell's exported environment, as one
 //! launched by `open` gets its caller's.
@@ -52,6 +54,7 @@ const LS_ROLES_ALL: u32 = u32::MAX;
 pub(super) fn run(request: &Request, host: &mut Host) -> i32 {
 	if request.header.is_some()
 		|| request.fresh
+		|| request.reveal
 		|| request.arch.is_some()
 		|| request.stdio.iter().any(Option::is_some)
 	{
@@ -72,10 +75,6 @@ fn workspace_open(request: &Request, host: &mut Host) -> i32 {
 			return super::fail(host, format!("Unable to interpret '{target}' as a URL"), 1);
 		};
 		urls.push(url);
-	}
-	if request.reveal {
-		workspace.activateFileViewerSelectingURLs(&NSArray::from_retained_slice(&urls));
-		return 0;
 	}
 	let configuration = configuration(request, host);
 	let mut pids = Vec::new();

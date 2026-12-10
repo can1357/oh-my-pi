@@ -13,6 +13,7 @@ import { createOpenAICodexCompactionRequestContext } from "@oh-my-pi/pi-ai/provi
 import {
 	applyCodexResponsesLiteShape,
 	moveCodexInstructionsToInput,
+	resolveCodexResponsesLite,
 	withCodexRoutingFieldsFirst,
 } from "@oh-my-pi/pi-ai/providers/openai-codex/request-transformer";
 import type {
@@ -138,7 +139,7 @@ export function shouldUseCompactionV2Streaming(
 }
 
 /** Effective compaction request adapter: the `remoteCompaction.api` override, else the model's own API. Always defined — `Model.api` is required. */
-function compactionV2Api(model: Model): Api {
+export function compactionV2Api(model: Model): Api {
 	return model.remoteCompaction?.api ?? model.api;
 }
 
@@ -205,38 +206,41 @@ export function resolveCompactionV2RetainedMessageBudget(value: number | undefin
 	return Math.min(V2_RETAINED_MESSAGE_TOKEN_BUDGET, Math.max(1, Math.floor(value)));
 }
 
-/** Build a V2 streaming compaction request from Responses-native history. */
+/**
+ * Whether compaction to `model` takes the Responses Lite shape. It follows the
+ * normal Codex turn, not the model's discovered `useResponsesLite` flag: the
+ * backend caches the two requests together only when their shapes match.
+ */
+export function compactionUsesResponsesLite(model: Model): boolean {
+	return model.api === "openai-codex-responses" && resolveCodexResponsesLite();
+}
+
+/**
+ * Build a V2 streaming compaction request from the body a normal turn sends
+ * for the same context, so the request shares that turn's cached prefix. The
+ * Codex compaction wire contract is applied on every adapter: top-level
+ * `instructions` become the tagged base-instructions item (measured to read the
+ * same cached prefix as top-level instructions on GPT Luna), and Responses Lite
+ * reshapes tools. The compaction trigger is appended at send time.
+ */
 export function buildCompactionV2Request(
 	model: Model,
-	input: unknown[],
-	instructions: string,
+	turnBody: OpenAICodexCompactionBody,
 	options?: {
-		tools?: unknown[];
-		reasoning?: { effort: string; summary: string };
 		sessionId?: string;
 		promptCacheKey?: string;
 		retainedMessageBudget?: number;
 		retainedUserItems?: unknown[];
 	},
 ): CompactionV2Request {
-	const cacheOptions = { sessionId: options?.sessionId, promptCacheKey: options?.promptCacheKey };
-	const promptCacheKey = getOpenAIPromptCacheKey(cacheOptions);
-	const body: OpenAICodexCompactionBody = {
-		model: resolveCompactionV2Model(model),
-		input,
-		instructions,
-		stream: true,
-		store: false,
-		...(options?.reasoning || model.useResponsesLite
-			? {
-					reasoning: model.useResponsesLite ? { ...options?.reasoning, context: "all_turns" } : options?.reasoning,
-					include: ["reasoning.encrypted_content"],
-				}
-			: {}),
-		...(promptCacheKey ? { prompt_cache_key: promptCacheKey } : {}),
-		...(options?.tools && options.tools.length > 0 ? { tools: options.tools, tool_choice: "auto" } : {}),
-	};
-	if (model.useResponsesLite) {
+	const body: OpenAICodexCompactionBody = { ...turnBody };
+	if (compactionUsesResponsesLite(model)) {
+		const reasoning = isRecord(body.reasoning) ? body.reasoning : {};
+		body.reasoning = { ...reasoning, context: "all_turns" };
+		const include = Array.isArray(body.include) ? body.include : [];
+		body.include = include.includes("reasoning.encrypted_content")
+			? include
+			: [...include, "reasoning.encrypted_content"];
 		applyCodexResponsesLiteShape(body);
 	} else {
 		moveCodexInstructionsToInput(body);
@@ -391,7 +395,7 @@ async function attemptCompactionV2Streaming(
 			providerSessionState: options.providerSessionState,
 			preferWebsockets: options.preferWebsockets,
 			codexAccessPrograms: options.codexAccessPrograms,
-			responsesLite: model.useResponsesLite,
+			responsesLite: compactionUsesResponsesLite(model),
 			codexCompaction: createOpenAICodexCompactionRequestContext({
 				context: options.codexCompaction,
 				implementation: "responses_compaction_v2",
@@ -484,7 +488,7 @@ function buildCompactionV2Headers(
 		headers[OPENAI_HEADERS.ORIGINATOR] = OPENAI_HEADER_VALUES.ORIGINATOR_CODEX;
 		headers[OPENAI_HEADERS.CODEX_BETA_FEATURES] = OPENAI_HEADER_VALUES.REMOTE_COMPACTION_V2;
 		headers[OPENAI_HEADERS.ROUTING_HINT] = codexRoutingHint(request.body.model, undefined);
-		if (model.useResponsesLite) {
+		if (compactionUsesResponsesLite(model)) {
 			headers[OPENAI_HEADERS.RESPONSES_LITE] = "true";
 		}
 	}

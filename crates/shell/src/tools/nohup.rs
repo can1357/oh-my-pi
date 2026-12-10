@@ -10,7 +10,7 @@
 
 use bstr::BString;
 
-use super::{Child, Out, Turn};
+use super::{Child, Out, Placement, Turn};
 use crate::bash::{CallOutcome, ShellApi, ToolCall};
 
 /// coreutils' exit status for `nohup`'s own failures.
@@ -90,7 +90,9 @@ impl Nohup {
 		turn: &mut Turn<'_>,
 	) -> Option<CallOutcome> {
 		if let Some(command) = self.command.take() {
-			self.child.start(api, turn, &self.call, command, true, "");
+			self
+				.child
+				.start(api, turn, &self.call, command, Placement::Exec, "");
 		}
 		let code = self.exit.or(self.child.status)?;
 		self.out.flush(api).then_some(CallOutcome::Exit(code))

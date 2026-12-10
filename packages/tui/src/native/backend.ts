@@ -7,6 +7,10 @@
  * before and the terminal lists `adopt`. A `gone` or the first unknown-surface
  * error reopens it fresh; another rejection before an ack pauses frames until
  * `gone` or restart. {@link NativeBackend.stop} closes a known surface (`x`).
+ * An `error` naming no surface is a message the terminal could not take whole
+ * (a corrupted frame, a dropped chunk sequence): the next frame deletes the
+ * regions and describes the surface again in place, at most once per
+ * {@link RESYNC_INTERVAL_MS}.
  *
  * Frames: large reconciliations go out as ordered, byte-bounded batches.
  * Each batch spends a credit and gets its own sequence number. Changes made
@@ -26,13 +30,15 @@
  * terminal and reports `edit` events), then to `options.onKey`.
  */
 import { logger } from "@oh-my-pi/pi-utils";
-import type { TspEvent, TspFrame, TspOp, TspOpen } from "@oh-my-pi/pi-wire";
+import type { TspEvent, TspFrame, TspOp, TspOpen, TspStylesheet } from "@oh-my-pi/pi-wire";
 import { bubbleEvent, bubbleKey, bubblePaste, keypathOf, pathTo } from "../dispatch";
 import type { InputEvent } from "../driver/contract";
 import type { KeyEvent, UiEvent } from "../events";
 import type { UiNode } from "../node";
 import { batch } from "../reactive";
 import type { Surface } from "../surface";
+import { stringifyTspJson } from "./apc";
+import { nativeStylesheets } from "./stylesheets";
 import { type WidgetContext, widgetContext, widgetFor } from "../term/widgets";
 // The widgets register with their painters.
 import "../term/painters";
@@ -48,6 +54,8 @@ export const INPUT_STALLED_ACK_MS = 250;
 
 // APC chunking is separate: Tern still applies and draws each reassembled frame as one unit.
 const MAX_FRAME_BYTES = 24 * 1024 * 1024;
+/** The least time between two resends of the whole surface after lost messages ({@link NativeBackend}'s resync). */
+export const RESYNC_INTERVAL_MS = 1000;
 
 interface PendingOps {
 	readonly ops: TspOp[];
@@ -173,12 +181,17 @@ export class NativeBackend {
 	#cancelFrame: (() => void) | undefined;
 	#cancelStall: (() => void) | undefined;
 	#stalledSince: number | undefined;
+	/** When the surface was last described again after a lost message. */
+	#resyncAt = Number.NEGATIVE_INFINITY;
+	#cancelResync: (() => void) | undefined;
 	#stallResets = 0;
 	/** Unsent changes echo user input (the next frame may overdraw the credits). */
 	#inputPending = false;
 	/** Input is being routed: whatever it changes is an echo. */
 	#echoing = false;
 	#unsubscribe: (() => void)[] = [];
+	/** Program stylesheets this surface has, as last sent: the open surface keeps them. */
+	#sheets = new Map<string, string>();
 
 	constructor(options: NativeBackendOptions) {
 		this.#options = options;
@@ -205,6 +218,11 @@ export class NativeBackend {
 	/** Describe again the settled block holding `node` (see {@link Host.redescribe}). */
 	redescribe(node: UiNode): void {
 		this.#reconciler?.redescribe(node);
+	}
+
+	/** `main` shows another document from the next frame on (see {@link Host.renew}). */
+	renew(): void {
+		this.#reconciler?.renew();
 	}
 
 	/** Open (or adopt) the surface on `connection` and send the first frame. */
@@ -299,6 +317,8 @@ export class NativeBackend {
 		this.#unacked = [];
 		this.#stalledSince = undefined;
 		this.#stallResets = 0;
+		this.#cancelResync?.();
+		this.#cancelResync = undefined;
 	}
 
 	#open(adopt: boolean): void {
@@ -311,7 +331,42 @@ export class NativeBackend {
 		};
 		this.#openedAfter = this.#seq;
 		this.#opened = true;
+		if (!adopt) this.#sheets.clear();
 		this.#connection!.sendJson("o", open);
+	}
+
+	/** Send the registered program stylesheets the surface lacks, ahead of a frame whose `el` nodes use them. */
+	#sendStylesheets(connection: TspConnection): void {
+		if (!connection.hasFeature("styles")) return;
+		for (const [name, css] of nativeStylesheets()) {
+			if (this.#sheets.get(name) === css) continue;
+			connection.sendJson("s", { sf: this.id, name, css } satisfies TspStylesheet);
+			this.#sheets.set(name, css);
+		}
+	}
+
+	/**
+	 * Describe the whole surface again in place: the terminal lost a message (a frame it could not
+	 * parse, a chunk sequence it dropped), and whatever a lost frame carried is missing from its
+	 * document for good, since later frames only send changes. At most once per
+	 * {@link RESYNC_INTERVAL_MS}; losses in between wait for the next one.
+	 */
+	#resync(): void {
+		if (!this.#running || !this.#opened || this.#surfaceState !== "open" || this.#cancelResync) return;
+		const clock = this.#clock!;
+		const wait = this.#resyncAt + RESYNC_INTERVAL_MS - clock.now();
+		if (wait > 0) {
+			this.#cancelResync = clock.setTimeout(() => {
+				this.#cancelResync = undefined;
+				this.#resync();
+			}, wait);
+			return;
+		}
+		this.#resyncAt = clock.now();
+		logger.warn("TSP: the terminal lost a message; describing the surface again", { sf: this.id });
+		this.#pending = undefined;
+		this.#reconciler!.resync();
+		this.requestFrame();
 	}
 
 	#reopen(): void {
@@ -349,6 +404,7 @@ export class NativeBackend {
 				connection.ensureBlobs(blobs);
 				if (!this.#pending) break; // Input on the write stack can invalidate the batch.
 			}
+			this.#sendStylesheets(connection);
 			this.#writeFrame(connection, this.#pending);
 			sent = true;
 		} while (
@@ -372,7 +428,7 @@ export class NativeBackend {
 		let bytes = Buffer.byteLength(body) + 2; // Closing `]}`.
 		let end = start;
 		for (; end < ops.length; end++) {
-			const json = pending.overflow?.json ?? JSON.stringify(ops[end]!);
+			const json = pending.overflow?.json ?? stringifyTspJson(ops[end]!);
 			const size = pending.overflow?.bytes ?? Buffer.byteLength(json);
 			const separator = end === start ? "" : ",";
 			// A wire op is indivisible; send an oversized op by itself.
@@ -501,8 +557,13 @@ export class NativeBackend {
 				this.#reopen();
 				return;
 			case "error":
+				// A message the terminal could not take whole names no surface: it may have been our frame.
+				if (event.sf === undefined) {
+					this.#resync();
+					return;
+				}
 				if (
-					(event.sf !== undefined && event.sf !== this.id) ||
+					event.sf !== this.id ||
 					event.msg !== `unknown surface ${this.id}` ||
 					(event.s !== undefined && !this.#isCurrentFrame(event.s))
 				)

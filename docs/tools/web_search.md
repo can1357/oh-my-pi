@@ -149,10 +149,10 @@ Each provider search transport receives a hard timeout from `providers.webSearch
       - `num_search_results` controls upstream API breadth only in API-key mode. `limit` is preserved separately as `num_results` and slices returned `sources` after parsing in both auth modes.
       - Output may include `answer`, `sources`, `citations`, `usage`, `model`, `requestId`, `authMode`.
    - **Gemini** — `packages/coding-agent/src/web/search/providers/gemini.ts`
-      - Availability: a Google Developer API key.
-      - Querying: SSE `streamGenerateContent` with Google Search grounding at the selected model's endpoint. Auth uses the model-registry resolver. HTTP retries use up to four attempts with exponential/server-provided delays capped at five minutes, bounded by the transport signal.
-      - Model: the selected `web` candidate (`google/…` chat model).
-      - `max_tokens` and `temperature` pass through as `generationConfig.maxOutputTokens` / `generationConfig.temperature`.
+      - Availability: a Google Developer API key, or a Google AI Ultra plan login (`google-ai-ultra`).
+      - Querying: SSE `streamGenerateContent` with Google Search grounding at the selected model's endpoint. Google AI Ultra models instead stream `interactions:createPerUserQuota` with the `google_search` tool, billed to the plan's monthly allowance; their `url_citation` annotations become sources and citations (offsets are UTF-8 bytes), and refusals carry the plan's own error copy. Auth uses the model-registry resolver. HTTP retries use up to four attempts with exponential/server-provided delays capped at five minutes, bounded by the transport signal; on the plan, a 429 for a spent allowance is not retried.
+      - Model: the selected `web` candidate (`google/…` chat model). A `google-ai-ultra` session searches on its `webSearchModel`, Gemini 3.5 Flash-Lite.
+      - `max_tokens` and `temperature` pass through as `generationConfig.maxOutputTokens` / `generationConfig.temperature`. On the plan, `max_tokens` becomes `generation_config.max_output_tokens`; `temperature` is not sent because the Interactions API has no such field.
       - `limit` and `num_search_results` are collapsed together before dispatch.
       - Output may include `answer`, `sources`, `citations`, `searchQueries`, `usage`, `model`.
    - **Anthropic** — `packages/coding-agent/src/web/search/providers/anthropic.ts`
@@ -198,9 +198,9 @@ Each provider search transport receives a hard timeout from `providers.webSearch
       - Output may include parsed free-text `answer`, `sources`, `requestId`.
    - **Exa** — `packages/coding-agent/src/web/search/providers/exa.ts`
       - Availability: available unless `exa.enabled=false`. `EXA_API_KEY` or a stored credential for `exa` selects the API; otherwise search uses the public MCP, which counts as keyless. A configured credential that fails to resolve errors instead of downgrading to the MCP.
-      - Querying: POST `https://api.exa.ai/search` with the resolved Exa API key, otherwise JSON-RPC `tools/call` against `https://mcp.exa.ai/mcp` for remote MCP tool `web_search_exa`.
+      - Querying: POST `https://api.exa.ai/search` with the resolved Exa API key, otherwise JSON-RPC `tools/call` against `https://mcp.exa.ai/mcp` for remote MCP tool `web_search_exa`. With a key, `exa.searchMode` picks the request: `lite` (default) sends `type: "lite"` with `contents.highlights` capped at 500 characters per result; `full` sends `type: "auto"` with per-result `contents.summary`, which Exa bills per page.
       - `limit` and `num_search_results` are collapsed together before dispatch.
-      - Output: synthesized `answer` from up to 3 result summaries, `sources`, `requestId`.
+      - Output: `sources` (snippets from highlights, else summary or text), `requestId`, and in `full` mode a synthesized `answer` from up to 3 result summaries.
    - **TinyFish** — `packages/coding-agent/src/web/search/providers/tinyfish.ts`
       - Availability: `TINYFISH_API_KEY` or `agent.db` credential for `tinyfish`.
       - Querying: GET `https://api.search.tinyfish.ai` with `X-API-Key` and `query`; `recency` maps to `recency_minutes`.
@@ -258,7 +258,7 @@ Each provider search transport receives a hard timeout from `providers.webSearch
       - Output: `sources`, `requestId`.
    - **Parallel** — `packages/coding-agent/src/web/search/providers/parallel.ts`, `packages/coding-agent/src/web/parallel.ts`
       - Availability: always available and first in the automatic chain, using authenticated search when configured and the credential-free MCP otherwise. A configured credential that fails to resolve errors instead of downgrading to the MCP.
-      - Querying: authenticated requests POST `https://api.parallel.ai/v1beta/search` with `objective`, one search query, `mode:"fast"`, `excerpts.max_chars_per_result:10000`, and beta header `search-extract-2025-10-10`. Domain filters and `after:`/recency map to `source_policy`; explicit `after:` wins. Keyless requests call `web_search` at `https://search.parallel.ai/mcp` with only `objective` and `search_queries`, retaining query operators and a recency-derived date hint; no session or model identifiers are sent. The client identifies as `omp/<version>`.
+      - Querying: authenticated requests POST `https://api.parallel.ai/v1/search` with `objective`, one required search query, `mode:"fast"`, and `max_chars_total:100000`. Domain filters and `after:`/recency map to `advanced_settings.source_policy`; explicit `after:` wins. Keyless requests call `web_search` at `https://mcp.parallel.ai/mcp` with only `objective` and `search_queries`, retaining query operators and a recency-derived date hint; no session or model identifiers are sent. The client identifies as `omp/<version>`.
       - There is no provider fan-out here despite the name; the current adapter always sends a one-element `search_queries` array.
       - `limit` and `num_search_results` are collapsed together before dispatch, clamped to `1..40`, default `10`.
       - Output: `sources`, `requestId`.
@@ -336,7 +336,7 @@ Each provider search transport receives a hard timeout from `providers.webSearch
 - Tavily result count: default `5`, max `20` (`packages/coding-agent/src/web/search/providers/tavily.ts`).
 - Firecrawl result count: default `10`, max `100`; the Developer Index uses the same bounds, with 2 passages per result and a 2,000-character snippet cap (`packages/coding-agent/src/web/search/providers/firecrawl.ts`).
 - Kimi result count: default `10`, max `20`; request timeout field fixed to `30` seconds (`packages/coding-agent/src/web/search/providers/kimi.ts`).
-- Parallel result count: default `10`, max `40`; per-result excerpt cap `10_000` chars (`packages/coding-agent/src/web/search/providers/parallel.ts`, `packages/coding-agent/src/web/parallel.ts`).
+- Parallel result count: default `10`, max `40`; excerpt budget `100_000` chars across all results (`packages/coding-agent/src/web/search/providers/parallel.ts`, `packages/coding-agent/src/web/parallel.ts`).
 - Kagi result count: default `10`, max `40` (`packages/coding-agent/src/web/search/providers/kagi.ts`).
 - SearXNG result count: default `10`, max `20` (`packages/coding-agent/src/web/search/providers/searxng.ts`).
 - OpenAI API local sources/citations cap: `num_search_results` before `limit`, default `10`, max `100`; the count is not sent upstream (`packages/coding-agent/src/web/search/providers/openai.ts`).
