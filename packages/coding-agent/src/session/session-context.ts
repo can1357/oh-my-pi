@@ -78,6 +78,34 @@ function isRolloverInterjection(entry: SessionEntry): boolean {
 	);
 }
 
+// shortcut: the initiating request is kept whole even when it alone exceeds the budget; split it when a single request can be larger than the retained-message budget.
+function fitRolloverReplay(
+	request: SessionEntry | undefined,
+	interjectionsOldestFirst: readonly SessionEntry[],
+	maxTokens: number,
+): SessionEntry[] {
+	const tokens = (entry: SessionEntry) => {
+		const message =
+			entry.type === "message"
+				? entry.message
+				: entry.type === "custom_message"
+					? customMessageEntryMessage(entry)
+					: undefined;
+		const text = message ? userWrittenText(message)?.trim() : undefined;
+		return text ? Math.ceil(text.length / 4) : 0;
+	};
+	const kept: SessionEntry[] = [];
+	let remaining = maxTokens - (request ? tokens(request) : 0);
+	for (let i = interjectionsOldestFirst.length - 1; i >= 0 && remaining > 0; i--) {
+		const cost = tokens(interjectionsOldestFirst[i]);
+		if (cost > remaining) break;
+		kept.push(interjectionsOldestFirst[i]);
+		remaining -= cost;
+	}
+	kept.reverse();
+	return request ? [request, ...kept] : kept;
+}
+
 function hasLegacySnapcompactFrames(archive: snapcompact.Archive): boolean {
 	return archive.frames.some(frame => frame.font === undefined && frame.variant === undefined);
 }
@@ -816,29 +844,31 @@ export function buildBranchContext(
 		}
 
 		// A notebook does not summarize the discarded prefix of the current
-		// request. Retain the initiating request and its interjections, including
-		// amendments and cancellations, in journal order and without replaying
-		// any that already survived in the tail.
+		// request. Retain the initiating request and the newest interjections
+		// that fit the retained-message budget, in journal order. A replacement
+		// payload already carries that prefix; replaying it would send it twice.
+		// An interjection that does not fit drops every older one with it, so a
+		// cancellation is never omitted while an earlier permission remains.
 		if (
 			!options?.transcript &&
+			!replaced &&
 			isRecord(compaction.details) &&
 			compaction.details.kind === "experimental-context-rollover"
 		) {
-			let droppedInterjections: SessionEntry[] | undefined;
+			const interjections: SessionEntry[] = [];
+			let request: SessionEntry | undefined;
 			for (let i = compactionIdx - 1; i > resetBoundaryIdx; i--) {
 				const entry = path[i];
 				if (!isRolloverRequestEntry(entry)) continue;
 				if (!isRolloverInterjection(entry)) {
-					if (i < retainedStart) appendMessage(entry);
+					if (i < retainedStart) request = entry;
 					break;
 				}
-				if (i < retainedStart) (droppedInterjections ??= []).push(entry);
+				if (i < retainedStart) interjections.push(entry);
 			}
-			if (droppedInterjections) {
-				for (let i = droppedInterjections.length - 1; i >= 0; i--) {
-					appendMessage(droppedInterjections[i]);
-				}
-			}
+			interjections.reverse();
+			const budget = options?.retainedMessageTokenBudget ?? V2_RETAINED_MESSAGE_TOKEN_BUDGET;
+			for (const entry of fitRolloverReplay(request, interjections, budget)) appendMessage(entry);
 		}
 
 		// The remote replacement payload (OpenAI remote compaction) carries the
