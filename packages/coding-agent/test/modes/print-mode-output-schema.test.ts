@@ -169,7 +169,7 @@ describe("print mode with an output schema", () => {
 		const mock = createMockModel({ handler: () => yieldCall({ other: 1 }) });
 		expect(await run(mock, { schemaMode: "strict" })).toBe(1);
 		expect(stdout.join("")).toBe("");
-		expect(stderr.join("")).toContain("schema_violation");
+		expect(stderr.join("")).toContain("does not match schema");
 	});
 
 	it("accepts the overridden data in permissive mode, exiting 0 with a warning on stderr", async () => {
