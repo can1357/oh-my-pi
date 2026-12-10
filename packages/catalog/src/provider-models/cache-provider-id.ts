@@ -57,6 +57,7 @@ const CREDENTIAL_SCOPED_MODEL_CACHE_PROVIDERS: Readonly<Record<string, true>> = 
 	// A Refuseless key lists its account's private models and bills its
 	// account rates, and discovery is authoritative.
 	refuseless: true,
+	jarbird: true,
 	verda: true,
 };
 
@@ -231,6 +232,7 @@ export function resolveModelCacheProviderId(providerId: string, options: ModelCa
 		// either re-runs discovery.
 		case "muse-code":
 		case "otari":
+		case "jarbird":
 		case "arkanecloud":
 		case "bifrost":
 		case "refuseless":

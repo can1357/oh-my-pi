@@ -1,0 +1,8 @@
+provider "jarbird" {
+	default-model "anthropic/claude-sonnet-5.5"
+	base-url "https://jarbird.com/api/v1"
+	env "JARBIRD_API_KEY"
+	dynamic-models-authoritative #true
+	skip-cross-provider-reference-fills #true
+	discovery label="Jarbird"
+}

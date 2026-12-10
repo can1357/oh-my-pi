@@ -1,0 +1,11 @@
+auth "jarbird" {
+	name "Jarbird"
+	login "api-key" {
+		auth-url "https://jarbird.com/app/keys"
+		instructions "Create or copy an API key from the Jarbird dashboard."
+		prompt "Paste your Jarbird API key" placeholder="sk-jb-v1-..."
+		normalize "strip-bearer"
+		// The catalog is public. GET /key checks the supplied key without running inference.
+		validate "models-endpoint" label="Jarbird" url="https://jarbird.com/api/v1/key"
+	}
+}
