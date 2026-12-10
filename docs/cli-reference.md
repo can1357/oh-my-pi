@@ -281,8 +281,8 @@ omp -p --no-tools --output-schema schema.json "Classify this change: $(git diff)
   `tool_execution_end` with `toolName: "yield"`, `isError: false` and
   `details.status: "success"`, valid only at exit status `0`. When that yield has
   no `data`, or is itself a section (its `type` is a list, as the forced last
-  reminder may send), the result is the prompt's sections merged by their `type`
-  labels.
+  reminder may send), the result is the sections sent since the prompt (or since
+  the last `async-result` message after a yield), merged by their `type` labels.
 - A model that stops without calling `yield` gets up to three reminders; the last
   one forces the tool.
 
