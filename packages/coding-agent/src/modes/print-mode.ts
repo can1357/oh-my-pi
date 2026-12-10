@@ -703,7 +703,7 @@ async function runPrintModeCore(
 				})
 			: undefined;
 		if (finalized?.abortedViaYield) {
-			// The model's own stated blocker is the result; background work cannot supersede an abort it chose.
+			// With printWake off nothing waits for the background work, so the model's own stated blocker is the report.
 			schemaFailed = true;
 			writeStderrLine(`Error: ${singleLine(finalized.stderr)}`);
 		} else if (!printWake && session.isRunActive) {
