@@ -16,6 +16,7 @@
 
 - On macOS, importing Antigravity CLI sessions while `agy` is not running keeps their titles and hides subagents, workflow agents, and side questions as agy does, instead of reading none of agy's conversation index ([#22434](https://github.com/can1357/oh-my-pi/pull/22434) by [@wolfiesch](https://github.com/wolfiesch))
 - `omp mv` on a large session store finishes in seconds instead of minutes
+- The task tool's agent list names the model each agent runs on when it has an override or frontmatter model (`reviewer` shows `@slow = <model>`), so an agent no longer assumes a reviewer runs on the model its own role uses
 
 ## [19.4.11] - 2026-12-10
 
