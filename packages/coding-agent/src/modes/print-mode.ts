@@ -411,26 +411,30 @@ async function runPrintModeCore(
 
 	// An --output-schema run's result is the yield that ended its last prompt.
 	const schemaRun = options.outputSchema !== undefined;
-	const yieldHandler = subprocessToolRegistry.getHandler("yield");
 	const yieldItems: YieldItem[] = [];
 	let yielded = false;
+	if (schemaRun) {
+		const yieldHandler = subprocessToolRegistry.getHandler("yield");
+		session.subscribe(event => {
+			if (event.type === "message_start" && yielded && supersedesYield(event.message)) {
+				yielded = false;
+			} else if (event.type === "tool_execution_end" && event.toolName === "yield") {
+				const item = yieldHandler?.extractData?.({
+					toolName: event.toolName,
+					toolCallId: event.toolCallId,
+					result: event.result,
+					isError: event.isError,
+				});
+				if (isYieldItem(item)) {
+					yieldItems.push(item);
+					yielded = endsRunOnYield(item, session.forcedFinalYield);
+				}
+			}
+		});
+	}
 
 	// Always subscribe to enable session persistence via _handleAgentEvent
 	session.subscribe(event => {
-		if (schemaRun && event.type === "message_start" && yielded && supersedesYield(event.message)) {
-			yielded = false;
-		} else if (schemaRun && event.type === "tool_execution_end" && event.toolName === "yield") {
-			const item = yieldHandler?.extractData?.({
-				toolName: event.toolName,
-				toolCallId: event.toolCallId,
-				result: event.result,
-				isError: event.isError,
-			});
-			if (isYieldItem(item)) {
-				yieldItems.push(item);
-				yielded = endsRunOnYield(item, session.forcedFinalYield);
-			}
-		}
 		// In JSON mode, output all events
 		if (mode === "json") {
 			stdout.writeLine(`${stringifyJsonLine(printableEvent(event))}\n`);
@@ -525,12 +529,6 @@ async function runPrintModeCore(
 			reportStrictFailure();
 			return false;
 		}
-		if (schemaRun) {
-			// Each prompt owes its own result.
-			yieldItems.length = 0;
-			yielded = false;
-			resetYieldTurnState(session.getToolByName("yield"));
-		}
 		writeTextWorkingIndicator();
 		if (mode === "text") session.setTextOutputCommitted(false);
 		return true;
@@ -558,6 +556,12 @@ async function runPrintModeCore(
 		if (!(await prepareAgentTurn())) return;
 		admittedAgentTurn = true;
 		costCapRefusalBeforeTurn = session.costCapRefusal;
+		if (schemaRun) {
+			// Each prompt owes its own result; a `/retry` goes on with the same prompt.
+			yieldItems.length = 0;
+			yielded = false;
+			resetYieldTurnState(session.getToolByName("yield"));
+		}
 		await logger.time("print:prompt", () => submitCliPrompt(cliPromptHost, text, { images, commandStart }));
 	};
 
@@ -641,8 +645,7 @@ async function runPrintModeCore(
 				signalTeardownActive() ||
 				session.costCapRefusal !== costCapRefusalBeforeTurn ||
 				(options.deadline !== undefined && Date.now() >= options.deadline),
-			send: async (reminder, promptOptions, final) => {
-				if (final) session.forcedFinalYield = true;
+			send: async (reminder, promptOptions) => {
 				await session.prompt(reminder, { ...promptOptions, runCommands: false });
 				await waitForRunEnd();
 			},
@@ -677,43 +680,37 @@ async function runPrintModeCore(
 		(assistantMsg.stopReason === "error" || assistantMsg.stopReason === "aborted") &&
 		!isSilentAbort(assistantMsg) &&
 		!signalTeardownActive();
+	const answered = !terminalFailure && !strictMCPFailure && !asyncWaitExpired && !costCapped;
 
 	// An --output-schema run reports its yield, never the assistant's prose.
 	let schemaResult: string | undefined;
 	let schemaFailed = false;
-	if (
-		schemaRun &&
-		!terminalFailure &&
-		!strictMCPFailure &&
-		!asyncWaitExpired &&
-		!costCapped &&
-		!signalTeardownActive()
-	) {
-		const finalized = yielded
-			? finalizeSubprocessOutput({
-					rawOutput: "",
-					exitCode: 0,
-					stderr: "",
-					doneAborted: false,
-					signalAborted: false,
-					yieldItems,
-					outputSchema: options.outputSchema,
-					outputSchemaMode: options.outputSchemaMode,
-				})
-			: undefined;
-		const structured = finalized?.structuredOutput;
-		if (!finalized) {
+	if (schemaRun && answered && !signalTeardownActive()) {
+		if (!yielded) {
 			schemaFailed = true;
 			writeStderrLine("Error: the run ended without a yield result.");
-		} else if (finalized.abortedViaYield || finalized.exitCode !== 0) {
-			schemaFailed = true;
-			writeStderrLine(`Error: ${singleLine(finalized.stderr)}`);
 		} else {
-			schemaResult = JSON.stringify(structured?.data);
-			if (structured?.status === "invalid") {
-				writeStderrLine(
-					`Warning: the result does not match --output-schema: ${singleLine(structured.error ?? "")}`,
-				);
+			const finalized = finalizeSubprocessOutput({
+				rawOutput: "",
+				exitCode: 0,
+				stderr: "",
+				doneAborted: false,
+				signalAborted: false,
+				yieldItems,
+				outputSchema: options.outputSchema,
+				outputSchemaMode: options.outputSchemaMode,
+			});
+			const structured = finalized.structuredOutput;
+			if (finalized.abortedViaYield || finalized.exitCode !== 0) {
+				schemaFailed = true;
+				writeStderrLine(`Error: ${singleLine(finalized.stderr)}`);
+			} else {
+				schemaResult = JSON.stringify(structured?.data);
+				if (structured?.status === "invalid") {
+					writeStderrLine(
+						`Warning: the result does not match --output-schema: ${singleLine(structured.error ?? "")}`,
+					);
+				}
 			}
 		}
 	}
@@ -721,7 +718,7 @@ async function runPrintModeCore(
 	// In text mode, output the final response. A terminal failure prints only
 	// the error line below; JSON mode already emitted the assistant message and
 	// stop reason through the event subscription.
-	if (mode === "text" && !terminalFailure && !strictMCPFailure && !asyncWaitExpired && !costCapped) {
+	if (mode === "text" && answered) {
 		if (assistantMsg) {
 			if (
 				assistantMsg.errorMessage &&

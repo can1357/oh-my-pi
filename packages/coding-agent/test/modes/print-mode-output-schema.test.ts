@@ -275,6 +275,14 @@ describe("print mode with an output schema", () => {
 		expect(mock.calls).toHaveLength(5);
 	});
 
+	it("keeps the prompt's result when a later /retry has nothing to retry", async () => {
+		const mock = createMockModel({ handler: () => yieldCall({ answer: "first" }) });
+		// The refused command still fails the run, as it does without a schema.
+		expect(await run(mock, { messages: ["/retry"] })).toBe(1);
+		expect(stdout.join("")).toBe('{"answer":"first"}\n');
+		expect(mock.calls).toHaveLength(1);
+	});
+
 	/** Run a schema session whose first model turn starts background jobs, then answers with `first`. */
 	async function runWithJobs(
 		start: (session: AgentSession) => void,

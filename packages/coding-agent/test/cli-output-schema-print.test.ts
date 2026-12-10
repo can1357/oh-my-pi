@@ -42,15 +42,13 @@ function yieldingProvider(data: unknown) {
 }
 
 interface CliLaunch {
+	/** The loopback provider; without it requests go to a closed port. */
+	baseUrl?: URL;
 	/** Text piped to stdin; without it stdin is closed. */
 	stdin?: string;
 }
 
-function runCli(temp: TempDir, baseUrl: URL | undefined, ...args: string[]) {
-	return runCliWith(temp, baseUrl, {}, ...args);
-}
-
-async function runCliWith(temp: TempDir, baseUrl: URL | undefined, launch: CliLaunch, ...args: string[]) {
+async function runCli(temp: TempDir, launch: CliLaunch, ...args: string[]) {
 	const home = temp.join("home");
 	const agent = path.join(home, ".omp", "agent");
 	await Bun.write(
@@ -58,7 +56,7 @@ async function runCliWith(temp: TempDir, baseUrl: URL | undefined, launch: CliLa
 		JSON.stringify({
 			providers: {
 				loopback: {
-					baseUrl: `${baseUrl?.origin ?? "http://127.0.0.1:9"}/v1`,
+					baseUrl: `${launch.baseUrl?.origin ?? "http://127.0.0.1:9"}/v1`,
 					api: "openai-completions",
 					auth: "none",
 					models: [
@@ -114,7 +112,7 @@ describe("omp -p --no-tools --output-schema", () => {
 		using temp = TempDir.createSync("omp-output-schema-e2e-");
 		const { server, requests } = yieldingProvider({ answer: "42" });
 		try {
-			const result = await runCli(temp, server.url, "-p", "--output-schema", SCHEMA, "Answer in JSON.");
+			const result = await runCli(temp, { baseUrl: server.url }, "-p", "--output-schema", SCHEMA, "Answer in JSON.");
 			expect(result).toMatchObject({ exitCode: 0, stdout: '{"answer":"42"}\n' });
 			// `--no-tools` leaves the model exactly one tool: the one that returns the result.
 			const sent: { tools?: { function: { name: string } }[] } = JSON.parse(requests[0]);
@@ -128,7 +126,12 @@ describe("omp -p --no-tools --output-schema", () => {
 		using temp = TempDir.createSync("omp-output-schema-e2e-stdin-");
 		const { server } = yieldingProvider({ answer: "42" });
 		try {
-			const result = await runCliWith(temp, server.url, { stdin: "Answer in JSON." }, "--output-schema", SCHEMA);
+			const result = await runCli(
+				temp,
+				{ baseUrl: server.url, stdin: "Answer in JSON." },
+				"--output-schema",
+				SCHEMA,
+			);
 			expect(result, result.stderr).toMatchObject({ exitCode: 0, stdout: '{"answer":"42"}\n' });
 		} finally {
 			server.stop(true);
@@ -137,7 +140,7 @@ describe("omp -p --no-tools --output-schema", () => {
 
 	test("refuses --mode acp with exit status 2", async () => {
 		using temp = TempDir.createSync("omp-output-schema-e2e-acp-");
-		const result = await runCli(temp, undefined, "--mode", "acp", "--output-schema", SCHEMA);
+		const result = await runCli(temp, {}, "--mode", "acp", "--output-schema", SCHEMA);
 		expect(result.exitCode).toBe(2);
 		expect(result.stderr).toContain("--output-schema requires a headless run");
 		expect(result.stdout).toBe("");
@@ -157,7 +160,7 @@ describe("omp -p --no-tools --output-schema", () => {
 		await Bun.write(source, `${JSON.stringify(header)}\n`);
 		const result = await runCli(
 			temp,
-			undefined,
+			{},
 			"--session-dir",
 			sessions,
 			"--fork",
