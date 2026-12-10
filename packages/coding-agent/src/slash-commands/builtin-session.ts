@@ -571,8 +571,7 @@ export const BUILTIN_SESSION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 			const { verb, rest } = parseSubcommand(command.args);
 			if (verb === "kill") ctx.showStatus(jobsKillReply(rest, ctx.session));
 			else if (rest || (verb && verb !== "full")) ctx.showStatus(JOBS_USAGE);
-			// A tray host shows the jobs in its glance: the keys go there.
-			else if (verb || !ctx.focusFleet()) await ctx.handleJobsCommand({ full: verb === "full" });
+			else await ctx.handleJobsCommand({ full: verb === "full" });
 		}),
 	},
 	{

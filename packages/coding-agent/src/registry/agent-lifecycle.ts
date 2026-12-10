@@ -92,8 +92,14 @@ export interface PersistedReviveRefusal {
 }
 
 export interface AdoptOptions {
-	/** TTL before an idle agent is parked. <= 0 disables parking. */
+	/** TTL before an idle agent is parked. <= 0 disables TTL parking (the idle-agent cap still applies). */
 	idleTtlMs: number;
+	/**
+	 * Process-wide cap on adopted agents kept idle with a live session; when
+	 * exceeded, the longest-idle ones are parked at once regardless of TTL.
+	 * The latest adoption that supplies it sets the cap; <= 0 disables it.
+	 */
+	maxIdleAgents?: number;
 	/** Recreates a live AgentSession from the ref's sessionFile after parking. */
 	revive?: AgentReviver;
 	/** Releases resources that must survive parking but end with the agent lifecycle. */
@@ -109,6 +115,8 @@ export interface AdoptOptions {
 interface AdoptedAgent {
 	ref: AgentRef;
 	idleTtlMs: number;
+	/** Idle-clock tick of the agent's latest transition to idle; lower = idle longer. */
+	idleSince: number;
 	revive?: AgentReviver;
 	onRelease?: () => Promise<void>;
 	onReviverDropped?: () => void;
@@ -265,6 +273,10 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 	#persistedReviveTtlMs: () => number = () => 0;
 	/** Set once {@link dispose} runs; blocks late revivals from adopting into a torn-down manager. */
 	#disposed = false;
+	/** Cap on idle adopted agents holding a live session (see {@link AdoptOptions.maxIdleAgents}); <= 0 disables. */
+	#maxIdleAgents = 0;
+	/** Monotonic tick stamped on each idle transition, ordering agents by how long they have been idle. */
+	#idleClock = 0;
 
 	constructor(registry: AgentRegistryApi = AgentRegistry.global()) {
 		this.#registry = registry;
@@ -305,13 +317,16 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 		const adopted: AdoptedAgent = {
 			ref,
 			idleTtlMs: opts.idleTtlMs,
+			idleSince: ++this.#idleClock,
 			revive: opts.revive,
 			onRelease: opts.onRelease,
 			onReviverDropped: opts.onReviverDropped,
 		};
 		dropReviver(existing);
 		this.#adopted.set(id, adopted);
+		if (opts.maxIdleAgents !== undefined) this.#maxIdleAgents = opts.maxIdleAgents;
 		this.#armTimer(id, adopted);
+		this.#enforceIdleCap();
 	}
 
 	/**
@@ -656,6 +671,8 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 				adoption = {
 					ref,
 					idleTtlMs: prior?.idleTtlMs ?? this.#persistedReviveTtlMs(),
+					// Restamped when the revived session goes idle.
+					idleSince: ++this.#idleClock,
 					revive,
 					onRelease: prior?.onRelease,
 				};
@@ -901,8 +918,32 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 		} else if (event.ref.status === "idle") {
 			// Don't re-arm while a park is in flight — the park owns the transition.
 			if (this.#parks.has(event.ref.id)) return;
+			adopted.idleSince = ++this.#idleClock;
 			this.#armTimer(event.ref.id, adopted);
+			this.#enforceIdleCap();
 		}
+	}
+
+	/**
+	 * Park the longest-idle agents until at most {@link #maxIdleAgents} adopted
+	 * agents remain idle with a live session. Agents already parking or still
+	 * owing IRC turns (parking would drop them) neither count nor get parked.
+	 */
+	#enforceIdleCap(): void {
+		const cap = this.#maxIdleAgents;
+		if (cap <= 0 || this.#adopted.size <= cap) return;
+		const idle: [id: string, adopted: AdoptedAgent][] = [];
+		for (const entry of this.#adopted) {
+			const [id, adopted] = entry;
+			const ref = adopted.ref;
+			if (ref.status !== "idle" || !ref.session || ref.session.ircWakesPending) continue;
+			if (this.#parks.has(id) || this.#registry.get(id) !== ref) continue;
+			idle.push(entry);
+		}
+		const excess = idle.length - cap;
+		if (excess <= 0) return;
+		idle.sort((a, b) => a[1].idleSince - b[1].idleSince);
+		for (let i = 0; i < excess; i++) void this.park(idle[i][0]);
 	}
 }
 

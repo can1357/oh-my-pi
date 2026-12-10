@@ -13,12 +13,13 @@ import {
 } from "../secrets/message-transform";
 import type { SecretObfuscator } from "../secrets/obfuscator";
 import { SecretValueSet } from "../secrets/placeholder";
+import { secretToolIOTransform } from "../secrets/tool-io-transform";
 import {
 	formatExecutionSourcePreview,
 	formatSessionHistoryMarkdown,
 	PRIMARY_CONTEXT_CUSTOM_TYPES,
 } from "../session/session-history-format";
-import { ADVISOR_RENDER_OPTIONS, advisorToolIOTransform, renderAdvisorDeltaChunks } from "./delta-split";
+import { ADVISOR_RENDER_OPTIONS, renderAdvisorDeltaChunks } from "./delta-split";
 import { fingerprintMessage } from "./message-fingerprint";
 
 /** Upper bound for one advisor retry sleep, including a provider `Retry-After` hint. */
@@ -601,20 +602,7 @@ export class AdvisorRuntime {
 		options?: { waitThroughRecovery?: boolean },
 	): Promise<boolean> {
 		const waitThroughRecovery = options?.waitThroughRecovery === true;
-		if (
-			this.disposed ||
-			signal?.aborted ||
-			this.#backlog < threshold ||
-			this.#quotaExhausted ||
-			this.#halted ||
-			// A paused runtime cannot drain until the transition resumes; release
-			// every waiter, as `pauseForSessionTransition` does for existing ones.
-			this.#sessionTransitionPaused ||
-			// An advisor mid-failure/retry must NEVER gate the primary agent:
-			// its backlog cannot drain until the retry cycle resolves, and the
-			// primary would otherwise park for the full catch-up budget.
-			(this.#failing && !waitThroughRecovery)
-		)
+		if (!this.#parksCatchup(threshold, signal, waitThroughRecovery))
 			return Promise.resolve(this.#backlog < threshold);
 		const { promise, resolve } = Promise.withResolvers<boolean>();
 		const finish = (caughtUp: boolean): void => {
@@ -636,6 +624,28 @@ export class AdvisorRuntime {
 			abort();
 		}
 		return promise;
+	}
+
+	/** Whether {@link waitForCatchup} with these arguments would park its caller instead of returning at once. */
+	parksCatchup(threshold: number, signal?: AbortSignal): boolean {
+		return this.#parksCatchup(threshold, signal, false);
+	}
+
+	#parksCatchup(threshold: number, signal: AbortSignal | undefined, waitThroughRecovery: boolean): boolean {
+		return !(
+			this.disposed ||
+			signal?.aborted ||
+			this.#backlog < threshold ||
+			this.#quotaExhausted ||
+			this.#halted ||
+			// A paused runtime cannot drain until the transition resumes; release
+			// every waiter, as `pauseForSessionTransition` does for existing ones.
+			this.#sessionTransitionPaused ||
+			// An advisor mid-failure/retry must NEVER gate the primary agent:
+			// its backlog cannot drain until the retry cycle resolves, and the
+			// primary would otherwise park for the full catch-up budget.
+			(this.#failing && !waitThroughRecovery)
+		);
 	}
 
 	dispose(): void {
@@ -1039,7 +1049,7 @@ export class AdvisorRuntime {
 			md = formatSessionHistoryMarkdown(this.#obfuscatePrimaryContextMessages(obfuscator, delta), {
 				...ADVISOR_RENDER_OPTIONS,
 				includeThinking,
-				transformExpandedToolIO: advisorToolIOTransform(obfuscator, this.#advisorRegexSecretValues),
+				transformExpandedToolIO: secretToolIOTransform(obfuscator, this.#advisorRegexSecretValues),
 			});
 			md = obfuscator.obfuscate(md, this.#advisorRegexSecretValues);
 		}
@@ -1973,7 +1983,7 @@ function obfuscateAdvisorMessage(
 			const msg = message as AgentMessage & { command: string };
 			const command = formatExecutionSourcePreview(
 				msg.command,
-				advisorToolIOTransform(obfuscator, sharedRegexSecretValues),
+				secretToolIOTransform(obfuscator, sharedRegexSecretValues),
 			);
 			return command === msg.command ? message : ({ ...(message as object), command } as AgentMessage);
 		}
@@ -1981,7 +1991,7 @@ function obfuscateAdvisorMessage(
 			const msg = message as AgentMessage & { code: string };
 			const code = formatExecutionSourcePreview(
 				msg.code,
-				advisorToolIOTransform(obfuscator, sharedRegexSecretValues),
+				secretToolIOTransform(obfuscator, sharedRegexSecretValues),
 			);
 			return code === msg.code ? message : ({ ...(message as object), code } as AgentMessage);
 		}

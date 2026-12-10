@@ -221,11 +221,16 @@ function visitStructures(root: DomNs.Element | null, record: (key: string) => vo
 		if (isHidden(node)) return;
 		const tag = node.tagName.toUpperCase();
 		if (
-			tag === "MATH" || tag === "MJX-CONTAINER" || MATH_CLASS.test(node.getAttribute("class") ?? "") ||
+			tag === "MATH" ||
+			tag === "MJX-CONTAINER" ||
+			MATH_CLASS.test(node.getAttribute("class") ?? "") ||
 			(tag === "SCRIPT" && node.getAttribute("type")?.startsWith("math/tex"))
 		) {
-			const source = node.querySelector('annotation[encoding="application/x-tex"]')?.textContent ||
-				node.getAttribute("aria-label") || (node.querySelector("math") ?? node).textContent || "";
+			const source =
+				node.querySelector('annotation[encoding="application/x-tex"]')?.textContent ||
+				node.getAttribute("aria-label") ||
+				(node.querySelector("math") ?? node).textContent ||
+				"";
 			record(`math:${source.replace(/\s+/g, "")}`);
 			return; // A KaTeX/MathJax wrapper and its MathML are one formula.
 		}

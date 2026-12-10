@@ -1840,7 +1840,10 @@ impl UnixProc {
 }
 
 impl ExtProc for UnixProc {
-	fn take_custody(&mut self) { self.detached = false; }
+	fn take_custody(&mut self) {
+		self.detached = false;
+	}
+
 	fn pid(&self) -> u32 {
 		self.pid as u32
 	}

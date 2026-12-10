@@ -346,6 +346,7 @@ impl FdRef {
 			_ => None,
 		}
 	}
+
 	/// The output slot installed by a tracked unit, as opposed to a run stream.
 	pub(crate) fn unit_output(&self) -> Option<StdFd> {
 		self.0.state.lock().file_ref().and_then(File::unit_output)

@@ -1320,6 +1320,20 @@ class AdvisorYieldedEvent:
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
+class AdvisorCatchupStartEvent:
+    """The primary loop is parked at a turn boundary until its advisors catch up on review."""
+    type: Literal["advisor_catchup_start"] = "advisor_catchup_start"
+    advisors: tuple[str, ...]
+    """Named advisors being waited on; the default advisor is not listed."""
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
+class AdvisorCatchupEndEvent:
+    """The wait announced by the matching `advisor_catchup_start` ended."""
+    type: Literal["advisor_catchup_end"] = "advisor_catchup_end"
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
 class TtsrTriggeredEvent:
     """Rule injection: a TTSR rule matched the stream and its text was injected. Each rule carries at least `name`, `path`, and `content`."""
     type: Literal["ttsr_triggered"] = "ttsr_triggered"
@@ -1869,7 +1883,7 @@ UsageLimitState: TypeAlias = UsageLimitLowPriority | UsageLimitWrapUp
 """Provider-neutral state of an account past its usage limit, discriminated by `stage`."""
 
 
-RpcAgentEvent: TypeAlias = AgentStartEvent | AgentEndEvent | TurnStartEvent | TurnEndEvent | MessageStartEvent | MessageUpdateEvent | MessageEndEvent | ToolExecutionStartEvent | ToolExecutionUpdateEvent | ToolStreamUpdateEvent | ToolExecutionEndEvent | AutoCompactionStartEvent | AutoCompactionEndEvent | ManualCompactionStartEvent | ManualCompactionEndEvent | AutoRetryStartEvent | AutoRetryEndEvent | CacheWarmingStartEvent | CacheWarmingEndEvent | RetryFallbackAppliedEvent | RetryFallbackSucceededEvent | ModelChangedEvent | ConfigWarningsChangedEvent | AdvisorCostChangedEvent | AdvisorYieldedEvent | TtsrTriggeredEvent | TodoReminderEvent | TodoAutoClearEvent | IrcMessageEvent | NoticeEvent | ThinkingLevelChangedEvent | GoalUpdatedEvent | QueueUpdateEvent
+RpcAgentEvent: TypeAlias = AgentStartEvent | AgentEndEvent | TurnStartEvent | TurnEndEvent | MessageStartEvent | MessageUpdateEvent | MessageEndEvent | ToolExecutionStartEvent | ToolExecutionUpdateEvent | ToolStreamUpdateEvent | ToolExecutionEndEvent | AutoCompactionStartEvent | AutoCompactionEndEvent | ManualCompactionStartEvent | ManualCompactionEndEvent | AutoRetryStartEvent | AutoRetryEndEvent | CacheWarmingStartEvent | CacheWarmingEndEvent | RetryFallbackAppliedEvent | RetryFallbackSucceededEvent | ModelChangedEvent | ConfigWarningsChangedEvent | AdvisorCostChangedEvent | AdvisorYieldedEvent | AdvisorCatchupStartEvent | AdvisorCatchupEndEvent | TtsrTriggeredEvent | TodoReminderEvent | TodoAutoClearEvent | IrcMessageEvent | NoticeEvent | ThinkingLevelChangedEvent | GoalUpdatedEvent | QueueUpdateEvent
 """A session event, discriminated by `type`; `set_event_filter` selects which are sent."""
 
 
@@ -2895,6 +2909,21 @@ def parse_advisor_yielded_event(value: object, path: str = "AdvisorYieldedEvent"
     )
 
 
+def parse_advisor_catchup_start_event(value: object, path: str = "AdvisorCatchupStartEvent") -> AdvisorCatchupStartEvent:
+    payload = expect_object(value, path)
+    required(payload, "type", cast('Decoder[Literal["advisor_catchup_start"]]', literal(frozenset({"advisor_catchup_start"}))), path)
+    return AdvisorCatchupStartEvent(
+        advisors=required(payload, "advisors", array(decode_str), path),
+    )
+
+
+def parse_advisor_catchup_end_event(value: object, path: str = "AdvisorCatchupEndEvent") -> AdvisorCatchupEndEvent:
+    payload = expect_object(value, path)
+    required(payload, "type", cast('Decoder[Literal["advisor_catchup_end"]]', literal(frozenset({"advisor_catchup_end"}))), path)
+    return AdvisorCatchupEndEvent(
+    )
+
+
 def parse_ttsr_triggered_event(value: object, path: str = "TtsrTriggeredEvent") -> TtsrTriggeredEvent:
     payload = expect_object(value, path)
     required(payload, "type", cast('Decoder[Literal["ttsr_triggered"]]', literal(frozenset({"ttsr_triggered"}))), path)
@@ -3541,6 +3570,8 @@ _RPC_AGENT_EVENT_CASES: Final[dict[str, Decoder[RpcAgentEvent]]] = {
         "config_warnings_changed": parse_config_warnings_changed_event,
         "advisor_cost_changed": parse_advisor_cost_changed_event,
         "advisor_yielded": parse_advisor_yielded_event,
+        "advisor_catchup_start": parse_advisor_catchup_start_event,
+        "advisor_catchup_end": parse_advisor_catchup_end_event,
         "ttsr_triggered": parse_ttsr_triggered_event,
         "todo_reminder": parse_todo_reminder_event,
         "todo_auto_clear": parse_todo_auto_clear_event,
@@ -3600,6 +3631,8 @@ _RPC_NOTIFICATION_CASES: Final[dict[str, Decoder[RpcNotification]]] = {
         "config_warnings_changed": parse_rpc_agent_event,
         "advisor_cost_changed": parse_rpc_agent_event,
         "advisor_yielded": parse_rpc_agent_event,
+        "advisor_catchup_start": parse_rpc_agent_event,
+        "advisor_catchup_end": parse_rpc_agent_event,
         "ttsr_triggered": parse_rpc_agent_event,
         "todo_reminder": parse_rpc_agent_event,
         "todo_auto_clear": parse_rpc_agent_event,
@@ -4290,6 +4323,14 @@ class WireClient:
         """Subscribe to `advisor_yielded` frames."""
         return self._listen("advisor_yielded", listener)
 
+    def on_advisor_catchup_start(self, listener: Callable[[AdvisorCatchupStartEvent], None]) -> Callable[[], None]:
+        """Subscribe to `advisor_catchup_start`: The primary loop is parked at a turn boundary until its advisors catch up on review."""
+        return self._listen("advisor_catchup_start", listener)
+
+    def on_advisor_catchup_end(self, listener: Callable[[AdvisorCatchupEndEvent], None]) -> Callable[[], None]:
+        """Subscribe to `advisor_catchup_end`: The wait announced by the matching `advisor_catchup_start` ended."""
+        return self._listen("advisor_catchup_end", listener)
+
     def on_ttsr_triggered(self, listener: Callable[[TtsrTriggeredEvent], None]) -> Callable[[], None]:
         """Subscribe to `ttsr_triggered`: Rule injection: a TTSR rule matched the stream and its text was injected. Each rule carries at least `name`, `path`, and `content`."""
         return self._listen("ttsr_triggered", listener)
@@ -4326,6 +4367,8 @@ class WireClient:
 __all__ = [
     "AbortAndDeliverQueueResult",
     "AbortAndRestoreQueueResult",
+    "AdvisorCatchupEndEvent",
+    "AdvisorCatchupStartEvent",
     "AdvisorCostChangedEvent",
     "AdvisorYieldedEvent",
     "AgentEndEvent",
@@ -4540,6 +4583,8 @@ __all__ = [
     "WidgetPlacement",
     "parse_abort_and_deliver_queue_result",
     "parse_abort_and_restore_queue_result",
+    "parse_advisor_catchup_end_event",
+    "parse_advisor_catchup_start_event",
     "parse_advisor_cost_changed_event",
     "parse_advisor_yielded_event",
     "parse_agent_end_event",

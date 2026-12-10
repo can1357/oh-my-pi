@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [19.4.10] - 2026-12-09
+
 ### Added
 
 - Added the google-ai-ultra provider with Gemini 4 Hydrogen, Gemini 4 Neon, Gemini 4 Carbon, and Gemini 3.5 Flash-Lite included in the signed-in Google AI Ultra plan
@@ -13,18 +15,25 @@
 - Added the `qianwenai` provider for 千问AI平台 (Alibaba Cloud Model Studio's China platform, `https://maas.qianwenaiapi.com/compatible-mode/v1`): `/login qianwenai` or `QIANWENAI_API_KEY`, with Qwen4-Max and Qwen4-35B-A3B seeds (text, image and video input; `low`/`high`/`xhigh` effort from a `high` default) and live `/models` discovery ([#22287](https://github.com/can1357/oh-my-pi/pull/22287) by [@iacore](https://github.com/iacore))
 - Added `video` as a model input modality, with Qwen4 rows on QwenCloud Token Plan and 千问AI平台 declaring text, image and video input ([#22287](https://github.com/can1357/oh-my-pi/pull/22287) by [@iacore](https://github.com/iacore))
 - OpenRouter's Qwen4 rows (`qwen/qwen4-max`, `qwen/qwen4-35b-a3b`) now report the video input their `architecture.input_modalities` advertises ([#22287](https://github.com/can1357/oh-my-pi/pull/22287) by [@iacore](https://github.com/iacore))
+- Added the `google-ai-ultra` provider for signed-in Google AI Ultra subscribers, with Gemini 4 Hydrogen, Neon, and Carbon and Gemini 3.5 Flash-Lite. These models support Google Search grounding and each model’s available thinking levels; thinking is always on for Flash-Lite. Flash-Lite is the final fast-tier fallback, keeping background work within the plan allowance. Usage shows the equivalent pay-as-you-go cost at Gemini API list prices.
+- Added Nano Banana 3 image generation through Google (`google/gemini-nano-banana-3`), OpenRouter (`openrouter/google/gemini-nano-banana-3`), and Antigravity CLI (`antigravity-cli/gemini-nano-banana-3`).
+- Added `opencode-go/muse-ember-1.1-free` to the bundled OpenCode Go catalog.
 
 ### Changed
 
-- `/login` lists Google (Google AI Ultra plan first, then Gemini API key) at the top
-- The default Gemini image model is now Nano Banana 3 instead of Nano Banana Pro
-- Devin's Gemini 4 Carbon and Hydrogen draw snapcompact frames at Gemini's 2048px again, like every other Gemini 4 model
+- The `/login` menu now lists Google first, with Google AI Ultra sign-in ahead of Gemini API key setup.
+- Nano Banana 3 replaces Nano Banana Pro as the default Gemini image model, including for OpenCode Go’s `gemini-4-argon` and `gemini-4-argon-contributor` models.
+- Restored 2048-pixel snapcompact frames for Devin’s Gemini 4 Carbon and Hydrogen, matching other Gemini 4 models.
 
 ### Fixed
 
 - The `qianwenai` roster no longer drops models the platform serves but `/models` omits: `qwen4-max` and `qwen4-35b-a3b` stay listed ([#22287](https://github.com/can1357/oh-my-pi/pull/22287) by [@iacore](https://github.com/iacore))
 - Models that declare video input are no longer rejected by the model cache and by discovery-spec validation, which silently dropped every video-capable row from the persisted roster ([#22287](https://github.com/can1357/oh-my-pi/pull/22287) by [@iacore](https://github.com/iacore))
 - SubQ Savant 1.4 on OpenCode Go now uses the Responses API, so tool calls no longer fail with a 400 validation error ([#22137](https://github.com/can1357/oh-my-pi/pull/22137) by [@evilmash](https://github.com/evilmash))
+- Muse Ember 1.1 can now recover from reworded thinking loops before exhausting its output budget ([#22357](https://github.com/can1357/oh-my-pi/pull/22357) by [@kaiserproger](https://github.com/kaiserproger))
+- Muse Ember models on OpenCode Go and Zen now use the Responses API with the `minimal` to `max` reasoning effort ladder, preventing early stops on multi-turn tool calls ([#22339](https://github.com/can1357/oh-my-pi/pull/22339) by [@beefsack](https://github.com/beefsack))
+- Fixed HTTP 400 validation errors on tool calls from OpenCode Go’s SubQ Savant 1.4 by switching it to the Responses API ([#22137](https://github.com/can1357/oh-my-pi/pull/22137) by [@evilmash](https://github.com/evilmash)).
+- The free SubQ Savant 1.4 model on OpenCode Go now supports `low`, `high`, and `max` reasoning effort, with `high` as the default. Selecting `max` no longer silently uses a lower level ([#22272](https://github.com/can1357/oh-my-pi/issues/22272), [#22326](https://github.com/can1357/oh-my-pi/pull/22326) by [@thekitaev](https://github.com/thekitaev)).
 
 ## [19.4.9] - 2026-12-08
 

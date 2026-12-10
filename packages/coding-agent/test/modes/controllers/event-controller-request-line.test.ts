@@ -85,4 +85,66 @@ describe("EventController pending replies", () => {
 		expect(views).toHaveLength(2);
 		expect(views[1]!.request.peek()).toBe(trace);
 	});
+
+	it("keeps a pending reply below a displayed custom message whose event arrived after the request went out", async () => {
+		const { requests, ctx, controller, views, remove, settle } = await fixture();
+		const trace = requests.begin(model);
+		await settle();
+		await controller.handleEvent({
+			type: "message_start",
+			message: {
+				role: "custom",
+				customType: "voice-prompt",
+				content: "go",
+				display: true,
+				attribution: "user",
+				timestamp: Date.now(),
+			},
+		});
+
+		expect(remove).toHaveBeenCalledWith(views[0]!.block);
+		expect(views).toHaveLength(2);
+		expect(views[1]!.request.peek()).toBe(trace);
+
+		await controller.handleEvent({ type: "message_start", message: assistantMessage([]) });
+		expect(views).toHaveLength(2);
+		expect(ctx.streaming).toBe(views[1]);
+	});
+
+	it("does not remount a pending reply for a hidden custom message", async () => {
+		const { requests, controller, views, remove, settle } = await fixture();
+		requests.begin(model);
+		await settle();
+		await controller.handleEvent({
+			type: "message_start",
+			message: {
+				role: "custom",
+				customType: "hidden-note",
+				content: "quiet",
+				display: false,
+				timestamp: Date.now(),
+			},
+		});
+
+		expect(remove).not.toHaveBeenCalled();
+		expect(views).toHaveLength(1);
+	});
+
+	it("keeps a pending reply below a fileMention whose event arrived after the request went out", async () => {
+		const { requests, controller, views, remove, settle } = await fixture();
+		const trace = requests.begin(model);
+		await settle();
+		await controller.handleEvent({
+			type: "message_start",
+			message: {
+				role: "fileMention",
+				files: [{ path: "foo.ts", content: "export {};" }],
+				timestamp: Date.now(),
+			},
+		});
+
+		expect(remove).toHaveBeenCalledWith(views[0]!.block);
+		expect(views).toHaveLength(2);
+		expect(views[1]!.request.peek()).toBe(trace);
+	});
 });

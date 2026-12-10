@@ -14,6 +14,7 @@ import { replaceTabs, truncate } from "@oh-my-pi/pi-tui/text/width";
 import { sanitizeText } from "@oh-my-pi/pi-utils";
 import { splitAroundViews } from "@oh-my-pi/pi-utils/view-split";
 import type { TspSpan } from "@oh-my-pi/pi-wire";
+import { formatChangesOmitted } from "../../tools/details/bash";
 import {
 	type EvalCellResult,
 	type EvalLanguage,
@@ -80,6 +81,8 @@ export interface EvalTerm {
 	readonly previewLines?: number;
 	readonly timeout?: number;
 	readonly notice?: string;
+	/** Changed files the call lists no card for (`details.changesOmitted`). */
+	readonly changesOmitted?: number;
 	/** A backgrounded job's id. */
 	readonly jobId?: string;
 	readonly meta?: OutputMeta;
@@ -361,15 +364,17 @@ function resultView(result: ToolResult<EvalToolDetails>, state: ToolViewState, a
 	const frozen = cancelled || context?.frozen === true;
 	const expanded = context?.expanded ?? state.expanded;
 	const previewLines = context?.previewLines ?? DEFAULT_PREVIEW_LINES;
-	const callFacts = {
-		facts: details?.notice ? [details.notice] : [],
-		meta: details?.meta,
-	};
+	const changesOmitted =
+		typeof details?.changesOmitted === "number" && details.changesOmitted > 0 ? details.changesOmitted : undefined;
+	const facts = details?.notice ? [details.notice] : [];
+	if (changesOmitted) facts.push(formatChangesOmitted(changesOmitted));
+	const callFacts = { facts, meta: details?.meta };
 	const shared = {
 		cellsExpanded: expanded,
 		previewLines,
 		...(typeof context?.timeout === "number" ? { timeout: context.timeout } : {}),
 		...(details?.notice ? { notice: details.notice } : {}),
+		...(changesOmitted ? { changesOmitted } : {}),
 		...(!frozen && details?.async?.state === "running" ? { jobId: details.async.jobId } : {}),
 		...(details?.meta ? { meta: details.meta } : {}),
 	};

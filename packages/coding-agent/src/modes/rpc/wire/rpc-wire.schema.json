@@ -4582,6 +4582,38 @@
 				"type"
 			]
 		},
+		"AdvisorCatchupStartEvent": {
+			"type": "object",
+			"properties": {
+				"type": {
+					"const": "advisor_catchup_start"
+				},
+				"advisors": {
+					"type": "array",
+					"items": {
+						"type": "string"
+					},
+					"description": "Named advisors being waited on; the default advisor is not listed."
+				}
+			},
+			"required": [
+				"type",
+				"advisors"
+			],
+			"description": "The primary loop is parked at a turn boundary until its advisors catch up on review."
+		},
+		"AdvisorCatchupEndEvent": {
+			"type": "object",
+			"properties": {
+				"type": {
+					"const": "advisor_catchup_end"
+				}
+			},
+			"required": [
+				"type"
+			],
+			"description": "The wait announced by the matching `advisor_catchup_start` ended."
+		},
 		"TtsrTriggeredEvent": {
 			"type": "object",
 			"properties": {
@@ -4833,6 +4865,12 @@
 				},
 				{
 					"$ref": "#/$defs/AdvisorYieldedEvent"
+				},
+				{
+					"$ref": "#/$defs/AdvisorCatchupStartEvent"
+				},
+				{
+					"$ref": "#/$defs/AdvisorCatchupEndEvent"
 				},
 				{
 					"$ref": "#/$defs/TtsrTriggeredEvent"
