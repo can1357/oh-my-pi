@@ -25,7 +25,6 @@ import {
 } from "./messages";
 import type { OutputMeta } from "../tools/output-meta-format";
 import { truncateMiddle } from "../tools/streaming-output";
-import { reportLine } from "../utils/render-utils";
 
 /**
  * `customType` of the injected async-result follow-up message. The task
@@ -143,12 +142,14 @@ export function commandIdentity(command: string): string {
  * its owner's session, which never ran that work: a breadcrumb the user sees,
  * kept out of the model's context, and a hidden record linking the clone's
  * output. Neither asks the owner to act, and the record carries no report
- * body, so the owner neither resumes the tangent nor follows its next steps.
+ * body, so the owner neither resumes the tangent nor follows its next steps;
+ * the breadcrumb carries the report in full, and `usage` (the clone's spend).
  */
 export function buildTanResultMessages(
 	jobId: string,
 	job: AsyncJob,
 	request: string,
+	usage?: Pick<TanResultDetails, "cost" | "tokens">,
 ): {
 	breadcrumb: NormalizedCustomMessagePayload<TanResultDetails>;
 	record: NormalizedCustomMessagePayload<TanResultDetails>;
@@ -161,7 +162,6 @@ export function buildTanResultMessages(
 		work: request,
 		failed,
 		durationMs: Math.max(0, (job.endTime ?? Date.now()) - job.startTime),
-		summary: reportLine(((failed ? job.errorText : job.resultText) ?? "").split("\n")),
 	};
 	const record = prompt.render(tanResultTemplate, {
 		agentId,
@@ -176,7 +176,7 @@ export function buildTanResultMessages(
 			display: true,
 			excludeFromContext: true,
 			attribution: "agent",
-			details,
+			details: { ...details, report: (failed ? job.errorText : job.resultText) ?? "", ...usage },
 		},
 		record: { customType: TAN_RESULT_MESSAGE_TYPE, content: record, display: false, attribution: "agent", details },
 	};

@@ -20,6 +20,7 @@ import { AgentLifecycleManager } from "../registry/agent-lifecycle";
 import { sendOperatorMessage } from "../registry/agent-chat";
 import { collectTrayInput, runsInlineAgent, TrayFeed, TrayMainActivity } from "./tray";
 import { type FleetRow, FleetThreads } from "./fleet-threads";
+import { TangentFeed } from "./tangents";
 import { FLEET_SENT_MESSAGE_TYPE, type FleetSentDetails } from "../ui/fleet/types";
 import type { JobWidgetRegistry } from "../job-widgets/types";
 import { type TrackSegment } from "./view-model/chrome/segment-track";
@@ -128,7 +129,11 @@ import {
 import { type AiuTotals, sessionAiu } from "../session/aiu-billing";
 import { formatScheduledStatus, scheduledStatusRefreshMs } from "../session/scheduled-prompts";
 import type { TranscriptEntryLike } from "../session/transcript/transcript-entry";
-import type { BashExecutionMessage, PythonExecutionMessage } from "../session/transcript/messages";
+import {
+	type BashExecutionMessage,
+	type PythonExecutionMessage,
+	TAN_RESULT_MESSAGE_TYPE,
+} from "../session/transcript/messages";
 import type { CompactMode, ShakeMode } from "../session/compaction";
 import type { ForeignSessionSource } from "../session/foreign-session-store";
 import { HistoryStorage } from "../session/history-storage";
@@ -435,6 +440,7 @@ import {
 import { followTerminal, getThemeLoadError, onThemeChange, setSymbolPreset } from "../ui/theme/service";
 import {
 	type Accessor,
+	actionRef,
 	batch,
 	createRoot,
 	effect,
@@ -1105,9 +1111,7 @@ export class InteractiveMode implements InteractiveModeContext {
 	 * sends `act=value` in one string.
 	 */
 	#onFleetAction(act: string, value: string | undefined): void {
-		const split = value === undefined ? act.indexOf("=") : -1;
-		const name = split < 0 ? act : act.slice(0, split);
-		const ref = split < 0 ? (value ?? "") : act.slice(split + 1);
+		const { name, ref } = actionRef(act, value);
 		if (!ref) return;
 		switch (name) {
 			case "fleet.thread":
@@ -1164,6 +1168,7 @@ export class InteractiveMode implements InteractiveModeContext {
 	}
 	#syncTray(): void {
 		this.#tray.refresh();
+		this.#tangents.refresh();
 		this.#watchTraySessions();
 		const status = this.hud.status;
 		status.traySeat.set(this.#tray.items.length > 0);
@@ -1656,6 +1661,8 @@ export class InteractiveMode implements InteractiveModeContext {
 	readonly #tray: TrayFeed;
 	/** The fleet's threads in the transcript: unfolded agents and job cards, mention states, receipts. */
 	readonly #fleet: FleetThreads;
+	/** Running tangents' cards at the transcript's end, and the tangent the composer talks to. */
+	readonly #tangents: TangentFeed;
 	/** Agents being opened for viewing; see `TrayInput.reviving`. */
 	readonly #trayReviving = new Set<string>();
 	readonly #trayMain = new TrayMainActivity(false);
@@ -1812,6 +1819,9 @@ export class InteractiveMode implements InteractiveModeContext {
 			onUserAction: (act, prompt) => this.#onPromptAction(act, prompt),
 			get fleet() {
 				return host.#fleet;
+			},
+			get tangents() {
+				return host.#tangents.view;
 			},
 		};
 		this.#presenter = new TranscriptPresenter({
@@ -1975,9 +1985,30 @@ export class InteractiveMode implements InteractiveModeContext {
 			record: row => this.#recordFleetRow(row),
 			openableMentions: (refs, canOpenThread) => this.#tray.openableMentions(refs, canOpenThread),
 			act: (act, ref) => this.#tray.act(act, ref),
+			isTangent: id => this.#tangents.knows(id),
 			now: () => Date.now(),
 		});
 		this.#eventBusUnsubscribers.push(() => this.#fleet.dispose());
+		this.#tangents = new TangentFeed(
+			{
+				jobs: () => this.session.asyncJobManager,
+				observers,
+				revive: id => AgentLifecycleManager.global().ensureLive(id),
+				send: (id, text, images, richText) => this.sendToAgent(id, text, images, richText),
+				open: id => void this.focusAgentSession(id),
+				cancelJob: id => this.session.cancelAsyncJob(id),
+				trayAct: (act, id) => this.#tray.act(act, id),
+				record: details =>
+					this.#recordFleetRow({ customType: TAN_RESULT_MESSAGE_TYPE, content: details.work, details }),
+				copy: text =>
+					void copyToClipboard(replaceTabs(text).trim()).then(
+						() => this.showStatus("Copied the tangent's report to clipboard"),
+						(error: unknown) => this.showError(error instanceof Error ? error.message : String(error)),
+					),
+			},
+			this.hud.tangents,
+		);
+		this.#eventBusUnsubscribers.push(() => this.#tangents.dispose());
 		// A draft that starts with an agent's mention shows (and goes to) that agent.
 		this.composer.setAddressee(id => (this.isAddressable(id) ? this.#fleet.addressee(id) : undefined));
 		this.#effect(() => this.composer.setPlaceholder(this.#composerHint()));
@@ -1985,6 +2016,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		// A `/btw` note or a draft skipping the waiting ask changes the composer's role and chip.
 		this.#effect(() => {
 			this.#btwController.isFocused();
+			this.#tangents.focused();
 			this.#extensionUiController.composerAsk();
 			untrack(() => this.#syncComposerState());
 		});
@@ -3957,6 +3989,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#composerHintRevision.set(this.#composerHintRevision.peek() + 1);
 		const draft = untrack(this.composer.text).trimStart();
 		const viewing = this.#viewingLineage();
+		const tangent = untrack(this.#tangents.focused);
 		this.composer.setState({
 			running: this.#working.kind !== undefined || this.session.isStreaming,
 			...(this.isBashMode
@@ -3967,6 +4000,7 @@ export class InteractiveMode implements InteractiveModeContext {
 						? { shell: { kind: "btw", excluded: false } }
 						: {}),
 			...(untrack(() => this.isBtwFocused) ? { btw: true } : {}),
+			...(tangent !== undefined ? { tangent } : {}),
 			...(viewing ? { viewing } : {}),
 			...(untrack(() => this.#extensionUiController.composerAsk()) === "skip" ? { skipsAsk: true } : {}),
 		});
@@ -4049,6 +4083,8 @@ export class InteractiveMode implements InteractiveModeContext {
 	#nativeComposerPlaceholder(): TspText | undefined {
 		this.#composerHintRevision();
 		if (this.isBtwFocused) return "Ask about this…";
+		const tangent = this.#tangents.focused();
+		if (tangent !== undefined) return `Message ${tangent}`;
 		if (this.#extensionUiController.composerAsk()) return NATIVE_ASK_PLACEHOLDER;
 		const agent = this.focusedAgentId;
 		if (agent !== undefined) return `Message ${agent}`;
@@ -7840,6 +7876,18 @@ export class InteractiveMode implements InteractiveModeContext {
 
 	get isBtwFocused(): boolean {
 		return this.#btwController.isFocused();
+	}
+
+	get tangentFocus(): string | undefined {
+		return this.#tangents.focused();
+	}
+
+	submitTangentMessage(text: string, images?: ImageContent[], richText?: readonly RichTextPart[]): Promise<void> {
+		return this.#tangents.submit(text, images, richText);
+	}
+
+	handleTangentEscape(): boolean {
+		return this.#tangents.handleEscape();
 	}
 
 	submitBtwFollowUp(question: string, images?: ImageContent[]): Promise<boolean> {

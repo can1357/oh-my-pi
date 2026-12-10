@@ -18,6 +18,7 @@ import type { TspSpan, TspTrayStatus } from "@oh-my-pi/pi-wire";
 import { sanitizeText } from "@oh-my-pi/pi-utils";
 import type { AsyncJob, AsyncJobManagerApi } from "../async/job-manager";
 import { MAIN_AGENT_ID } from "../registry/agent-hub-types";
+import type { TanResultDetails } from "../session/transcript/messages";
 import { magicKeywordRanges } from "../session/magic-keywords";
 import type { ObservableSession } from "../task/session-observer-registry";
 import { isTaskToolDetails, type TaskToolDetails } from "../task/task-details";
@@ -51,7 +52,7 @@ interface Known {
 export interface FleetRow {
 	readonly customType: string;
 	readonly content: string;
-	readonly details: Receipt | FleetSentDetails;
+	readonly details: Receipt | FleetSentDetails | TanResultDetails;
 }
 
 /** What the fleet's threads need from the interactive mode. */
@@ -82,6 +83,8 @@ export interface FleetThreadsHost {
 	openableMentions(refs: Iterable<string>, canOpenThread: (ref: string) => boolean): ReadonlySet<string>;
 	/** Run a tray act (`tray.thread`, `tray.stop`, `tray.kill`, …) on item `ref`, as the tray feed does. */
 	act(act: string, ref: string): void;
+	/** Whether agent `id` is a `/tan` tangent: its runs end in cards of their own, not receipts. */
+	isTangent(id: string): boolean;
 	now(): number;
 }
 
@@ -463,7 +466,8 @@ export class FleetThreads implements FleetView {
 		for (const job of jobs.getAllJobs()) {
 			const agent = job.agentId;
 			ids += `${job.id} ${agent ?? ""} ${job.status}\n`;
-			if (job.foreground || job.request !== undefined || agent === undefined) continue;
+			if (job.foreground || job.request !== undefined || agent === undefined || this.#host.isTangent(agent))
+				continue;
 			if (job.ownerId !== undefined && job.ownerId !== MAIN_AGENT_ID) continue;
 			if (job.status === "running") this.#running.add(job.id);
 			else if (this.#running.delete(job.id)) settled.push([job, agent]);

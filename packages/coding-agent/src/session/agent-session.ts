@@ -504,6 +504,8 @@ import {
 	type HookMessage,
 	INTERRUPTED_THINKING_MESSAGE_TYPE,
 	type InterruptedThinkingDetails,
+	BACKGROUND_TAN_DISPATCH_MESSAGE_TYPE,
+	TAN_RESULT_MESSAGE_TYPE,
 	RESTORED_SUBAGENTS_MESSAGE_TYPE,
 	isEmptyErrorTurn,
 	isInterruptReason,
@@ -4686,6 +4688,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			await this.#deliverTanResult(jobId, job, tanRequest);
 			return;
 		}
+		// A tangent's later turns answer messages the user sent it, in its card: never this agent.
+		if (job?.agentId !== undefined && this.#isTangent(job.agentId)) return;
 		// Snapshot the generation before the async format step: a `/new` during it
 		// bumps the epoch, so this delivery belongs to the replaced session and
 		// must not enqueue — the suppression marker alone is unreliable because
@@ -4719,13 +4723,36 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/**
+	 * Whether agent `id` is a `/tan` clone of this session: a `/tan` job ran it, or the shown
+	 * branch records its dispatch or its result.
+	 */
+	#isTangent(id: string): boolean {
+		if (this.#asyncJobManager?.getAllJobs().some(job => job.request !== undefined && job.agentId === id)) return true;
+		return this.sessionManager
+			.getBranch()
+			.some(
+				entry =>
+					entry.type === "custom_message" &&
+					(entry.customType === TAN_RESULT_MESSAGE_TYPE ||
+						entry.customType === BACKGROUND_TAN_DISPATCH_MESSAGE_TYPE) &&
+					isRecord(entry.details) &&
+					entry.details.agentId === id,
+			);
+	}
+
+	/**
 	 * A finished `/tan` never starts or extends a turn: the tangent was the user's
 	 * work, not this agent's. The user sees its breadcrumb now; the model gets a
 	 * hidden record linking the clone's output, appended now when idle, else with
 	 * the next prompt (see {@link buildTanResultMessages}).
 	 */
 	async #deliverTanResult(jobId: string, job: AsyncJob, request: string): Promise<void> {
-		const { breadcrumb, record } = buildTanResultMessages(jobId, job, request);
+		// The clone's spend as its observer last reported it: the card's head shows it.
+		const progress = this.#subagentObservers?.getSession(job.agentId ?? jobId)?.progress;
+		const { breadcrumb, record } = buildTanResultMessages(jobId, job, request, {
+			...(progress?.cost ? { cost: progress.cost } : {}),
+			...(progress?.tokens ? { tokens: progress.tokens } : {}),
+		});
 		await this.sendCustomMessage(breadcrumb);
 		await this.sendCustomMessage(record, { deliverAs: "nextTurn" });
 	}
