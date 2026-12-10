@@ -2974,6 +2974,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				return session ? session.prewalkOwnsTodo : prewalk !== undefined || deferredPrewalk !== undefined;
 			},
 			taskDepth: options.taskDepth ?? 0,
+			hasParentSupermemoryState: options.parentSupermemorySessionState !== undefined,
 			tanFork: options.tanFork === true,
 			getSessionFile: () => sessionManager.getSessionFile() ?? null,
 			sessionManager,
@@ -4822,6 +4823,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 						session,
 						taskDepth,
 						sessionManager,
+						toolSession.hasParentSupermemoryState,
 					)
 				: undefined;
 			// Advisors get the same memory block (sharpshooter decisions, mnemopi/

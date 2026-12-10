@@ -1,5 +1,6 @@
 /** Backend plumbing shared by the long-term memory tools (retain, recall, reflect, memory_edit). */
 import { logger, toError } from "@oh-my-pi/pi-utils";
+import type { Settings } from "../config/settings";
 import { isHindsightConfigured, loadHindsightConfig } from "../hindsight/config";
 import type { HindsightSessionState } from "../hindsight/state";
 import { cfgMemoryBackend } from "../memory-backend/settings";
@@ -15,8 +16,28 @@ import type { ToolSession } from "./registry";
 export function hasRecallBackend(session: ToolSession): boolean {
 	const backend = cfgMemoryBackend.get(session.settings);
 	if (backend === "mnemopi") return true;
-	if (backend === "supermemory") return isSupermemoryConfigured(loadSupermemoryConfig(session.settings));
+	if (backend === "supermemory") return hasSupermemoryToolState(session);
 	return backend === "hindsight" && isHindsightConfigured(loadHindsightConfig(session.settings));
+}
+
+/**
+ * Whether a Supermemory state will back this session's tools. A restricted session never starts a
+ * memory backend; otherwise this mirrors {@link willHaveSupermemoryState}.
+ */
+export function hasSupermemoryToolState(session: ToolSession): boolean {
+	return (
+		session.restrictToolNames !== true &&
+		willHaveSupermemoryState(session.settings, session.taskDepth ?? 0, session.hasParentSupermemoryState === true)
+	);
+}
+
+/**
+ * Whether `supermemoryBackend.start` installs a state: a subagent aliases its parent's; otherwise only a
+ * main-thread session with a configured backend owns one. A worker without a parent state stays inert.
+ */
+export function willHaveSupermemoryState(settings: Settings, taskDepth: number, hasParentState: boolean): boolean {
+	if (taskDepth > 0 && hasParentState) return true;
+	return Bun.isMainThread && isSupermemoryConfigured(loadSupermemoryConfig(settings));
 }
 
 /** Whether the session's memory backend serves reflect: Mnemopi, or a configured Hindsight. */

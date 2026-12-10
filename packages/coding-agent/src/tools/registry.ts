@@ -327,6 +327,8 @@ export interface ToolSession {
 	allowRestrictedExtensionTools?: boolean;
 	/** Task recursion depth (0 = top-level, 1 = first child, etc.) */
 	taskDepth?: number;
+	/** A subagent started with a parent Supermemory state to alias; a worker has no other. */
+	hasParentSupermemoryState?: boolean;
 	/**
 	 * This session is a `/tan` fork. Its wait guidance keeps waiting while the
 	 * assignment is blocked on a job or service, instead of steering it away

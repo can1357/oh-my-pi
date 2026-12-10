@@ -1,5 +1,5 @@
 import { type } from "@oh-my-pi/omptype";
-import { prompt, sanitizeText } from "@oh-my-pi/pi-utils";
+import { errorMessage, prompt, sanitizeText } from "@oh-my-pi/pi-utils";
 import type { AgentTool, AgentToolResult } from "@oh-my-pi/pi-agent-core";
 import memoryEditDescription from "../prompts/tools/memory-edit.md" with { type: "text" };
 import type { ToolSession } from ".";
@@ -7,8 +7,7 @@ import { formatMemories } from "../hindsight/content";
 import { memoryNoticeErrorText } from "../memory-backend/messages";
 import { cfgMemoryBackend } from "../memory-backend/settings";
 import type { SupermemoryForgetResult } from "../supermemory/client";
-import { isSupermemoryConfigured, loadSupermemoryConfig } from "../supermemory/config";
-import { requireMnemopi, requireSupermemory } from "./memory-tool-support";
+import { hasSupermemoryToolState, requireMnemopi, requireSupermemory } from "./memory-tool-support";
 
 /**
  * Whether memory `id` is forgotten after a forget: `already` when an earlier forget did it (a
@@ -58,10 +57,7 @@ export class MemoryEditTool implements AgentTool<typeof memoryEditSchema> {
 	static createIf(session: ToolSession): MemoryEditTool | null {
 		const backend = cfgMemoryBackend.get(session.settings);
 		if (backend === "mnemopi") return new MemoryEditTool(session);
-		if (backend === "supermemory" && isSupermemoryConfigured(loadSupermemoryConfig(session.settings))) {
-			return new MemoryEditTool(session);
-		}
-		return null;
+		return backend === "supermemory" && hasSupermemoryToolState(session) ? new MemoryEditTool(session) : null;
 	}
 
 	async execute(_id: string, params: MemoryEditParams, signal?: AbortSignal): Promise<AgentToolResult> {
@@ -136,10 +132,15 @@ export class MemoryEditTool implements AgentTool<typeof memoryEditSchema> {
 		}
 		const { id } = params;
 		if (params.op === "update") {
+			const content = params.content ?? "";
+			// Cancelled before the billed upload starts: nothing to finish.
+			signal?.throwIfAborted();
+			// A retry of the same correction (its reply lost) updates the same document instead of adding one.
+			const documentId = `omp-edit-${new Bun.CryptoHasher("sha256").update(`${namespace}\u0000${id}\u0000${content}`).digest("hex")}`;
 			const document = await state.save(
-				params.content ?? "",
+				content,
 				{ source: "coding-agent-memory-edit", replaces: id },
-				undefined,
+				documentId,
 				"instant",
 			);
 			const pending =
@@ -150,7 +151,7 @@ export class MemoryEditTool implements AgentTool<typeof memoryEditSchema> {
 				// aborted; otherwise both the old and the new memory stay. Bounded by the client timeout.
 				outcome = forgetOutcome(id, await state.forgetMemory(id), location);
 			} catch (error) {
-				outcome = { failure: error instanceof Error ? error.message : String(error) };
+				outcome = { failure: errorMessage(error) };
 			}
 			if ("failure" in outcome) {
 				throw new Error(

@@ -131,6 +131,7 @@ export interface MemoryBackend {
 	 * differ for a subagent reads it here, not from its own session state.
 	 * `sessionManager` is passed by the first rebuild, which runs before `session` exists, so a
 	 * backend that records per-session state can resume it from the session file.
+	 * `hasParentSupermemoryState` marks a subagent started with a parent Supermemory state to alias.
 	 */
 	buildDeveloperInstructions(
 		agentDir: string,
@@ -139,6 +140,7 @@ export interface MemoryBackend {
 		session?: AgentSession,
 		taskDepth?: number,
 		sessionManager?: SessionManager,
+		hasParentSupermemoryState?: boolean,
 	): Promise<string | undefined>;
 
 	/** Wipe all persisted state for this backend (slash `/memory clear`). */

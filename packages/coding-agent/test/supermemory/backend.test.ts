@@ -24,6 +24,7 @@ import type { SupermemorySessionState } from "@oh-my-pi/pi-coding-agent/supermem
 import { MemoryEditTool } from "@oh-my-pi/pi-coding-agent/tools/memory-edit";
 import { MemoryRecallTool } from "@oh-my-pi/pi-coding-agent/tools/memory-recall";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import { asGlobalFetch } from "../helpers/fetch-mock";
 
 const CONFIGURED = { "memory.backend": "supermemory" };
 
@@ -193,15 +194,13 @@ const savedEnv = new Map(ENV.map(name => [name, Bun.env[name]]));
 /** Answers requests with `[status, body]` pairs in order (the last repeats) and records method, URL and JSON body. */
 function serve(...responses: Array<[number, unknown]>) {
 	const requests: Array<{ url: string; method?: string; body: unknown }> = [];
-	const fetchMock: typeof globalThis.fetch = Object.assign(
-		async (input: string | URL | Request, init?: RequestInit | BunFetchRequestInit): Promise<Response> => {
+	vi.spyOn(globalThis, "fetch").mockImplementation(
+		asGlobalFetch((input, init) => {
 			requests.push({ url: String(input), method: init?.method, body: JSON.parse(String(init?.body ?? "null")) });
 			const [status, body] = responses[Math.min(requests.length, responses.length) - 1];
 			return Response.json(body, { status });
-		},
-		{ preconnect: globalThis.fetch.preconnect },
+		}),
 	);
-	vi.spyOn(globalThis, "fetch").mockImplementation(fetchMock);
 	return requests;
 }
 
@@ -221,13 +220,11 @@ function text(result: { content: Array<{ type: string; text?: string }> }): stri
 
 /** Any request a test did not script is a bug: fail it instead of reaching the network. */
 function denyNetwork() {
-	const deny: typeof globalThis.fetch = Object.assign(
-		(): Promise<Response> => {
+	return vi.spyOn(globalThis, "fetch").mockImplementation(
+		asGlobalFetch(() => {
 			throw new Error("network in test");
-		},
-		{ preconnect: globalThis.fetch.preconnect },
+		}),
 	);
-	return vi.spyOn(globalThis, "fetch").mockImplementation(deny);
 }
 
 describe("supermemoryBackend", () => {
@@ -279,7 +276,15 @@ describe("supermemoryBackend", () => {
 	});
 
 	it("exposes memory ids but no chunk ids through the structured search", async () => {
-		serve([200, { results: [{ id: "m1", memory: "uses bun" }, { id: "c1", chunk: "doc excerpt" }] }]);
+		serve([
+			200,
+			{
+				results: [
+					{ id: "m1", memory: "uses bun" },
+					{ id: "c1", chunk: "doc excerpt" },
+				],
+			},
+		]);
 		const session = makeSession();
 		await start(session);
 		const result = await supermemoryBackend.search!({ session } as never, "bun");
@@ -362,8 +367,20 @@ describe("supermemoryBackend", () => {
 			const messages = [
 				...compacted,
 				{ role: "assistant", content: [{ type: "text", text: "build answer" }] },
-				{ role: "custom", customType: "skill-prompt", attribution: "user", display: true, content: "review the deploy script" },
-				{ role: "custom", customType: "skill-prompt", attribution: "agent", display: true, content: "agent redirect" },
+				{
+					role: "custom",
+					customType: "skill-prompt",
+					attribution: "user",
+					display: true,
+					content: "review the deploy script",
+				},
+				{
+					role: "custom",
+					customType: "skill-prompt",
+					attribution: "agent",
+					display: true,
+					content: "agent redirect",
+				},
 			];
 			await supermemoryBackend.preCompactionContext!(messages as never, session.settings, session as never);
 			expect(search.mock.calls[0]?.[1]?.query).toBe("review the deploy script");
@@ -2413,6 +2430,7 @@ describe("supermemoryBackend", () => {
 				method: "POST",
 				body: {
 					content: "uses bun; key [REDACTED]",
+					id: expect.stringMatching(/^omp-edit-[0-9a-f]{64}$/),
 					metadata: { source: "coding-agent-memory-edit", replaces: "m1" },
 					dreaming: "instant",
 				},
@@ -2424,28 +2442,58 @@ describe("supermemoryBackend", () => {
 		expect(output).toContain("no importance; it was ignored");
 	});
 
-	it("memory_edit update forgets nothing when storing the corrected text fails", async () => {
+	it("memory_edit update forgets nothing when storing the corrected text fails, and a retry reuses its document id", async () => {
 		const requests = serve([503, {}]);
 		const { edit } = await startedTools();
-		await expect(edit.execute("call", { op: "update", id: "m1", content: "x" })).rejects.toThrow("HTTP 503");
-		expect(requests.map(request => request.method)).toEqual(["POST"]);
+		for (let attempt = 0; attempt < 2; attempt++) {
+			await expect(edit.execute("call", { op: "update", id: "m1", content: "x" })).rejects.toThrow("HTTP 503");
+		}
+		expect(requests.map(request => request.method)).toEqual(["POST", "POST"]);
+		const [first, retry] = requests.map(request => (request.body as { id?: string }).id);
+		expect(first).toBeString();
+		expect(retry).toBe(first);
+	});
+
+	it("offers memory tools and instructions exactly where a state will back them", async () => {
+		const restricted = { ...makeSession(), restrictToolNames: true };
+		expect(MemoryRecallTool.createIf(restricted as never)).toBeNull();
+		expect(MemoryEditTool.createIf(restricted as never)).toBeNull();
+
+		// A subagent aliasing its parent's state needs no key of its own.
+		delete Bun.env.SUPERMEMORY_API_KEY;
+		const child = { ...makeSession(), taskDepth: 1, hasParentSupermemoryState: true };
+		expect(MemoryRecallTool.createIf(child as never)).not.toBeNull();
+		expect(MemoryEditTool.createIf(child as never)).not.toBeNull();
+		const settings = child.settings;
+		expect(
+			await supermemoryBackend.buildDeveloperInstructions("/tmp", "/tmp", settings, undefined, 1, undefined, true),
+		).toBeString();
+		expect(
+			await supermemoryBackend.buildDeveloperInstructions("/tmp", "/tmp", settings, undefined, 1),
+		).toBeUndefined();
+	});
+
+	it("memory_edit update starts no upload when the call was already cancelled", async () => {
+		const requests = serve([200, { id: "d2", status: "queued" }]);
+		const { edit } = await startedTools();
+		await expect(
+			edit.execute("call", { op: "update", id: "m1", content: "x" }, AbortSignal.abort()),
+		).rejects.toThrow();
+		expect(requests).toEqual([]);
 	});
 
 	it("memory_edit update still forgets the old memory when the call is aborted after the correction was stored", async () => {
 		const controller = new AbortController();
 		const methods: Array<string | undefined> = [];
 		vi.spyOn(globalThis, "fetch").mockImplementation(
-			Object.assign(
-				async (_input: string | URL | Request, init?: RequestInit | BunFetchRequestInit): Promise<Response> => {
-					methods.push(init?.method);
-					if (init?.method === "POST") {
-						controller.abort();
-						return Response.json({ id: "d2", status: "queued" });
-					}
-					return Response.json({ count: 1, matches: [{ id: "m1" }], errors: [] });
-				},
-				{ preconnect: globalThis.fetch.preconnect },
-			),
+			asGlobalFetch((_input, init) => {
+				methods.push(init?.method);
+				if (init?.method === "POST") {
+					controller.abort();
+					return Response.json({ id: "d2", status: "queued" });
+				}
+				return Response.json({ count: 1, matches: [{ id: "m1" }], errors: [] });
+			}),
 		);
 		const { edit } = await startedTools();
 		const output = text(await edit.execute("call", { op: "update", id: "m1", content: "x" }, controller.signal));
