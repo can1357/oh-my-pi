@@ -310,11 +310,16 @@ export function reviewVerdict(records: readonly YieldRecord[]): ReviewVerdict | 
 }
 
 /**
- * The yields that make up the standing result: those after the last complete result, or that result
- * itself when nothing was sent after it. Yields before it were replaced and are not shown.
+ * The yields that make up the standing result, by the rule `assembleYieldResult` applies: the sections sent
+ * after the last complete result when any counts (a non-aborted section with a label), else that result alone.
+ * Yields before it were replaced; a data-less finalize or an aborted section after it changes nothing.
  */
 export function standingYields(records: readonly YieldRecord[]): readonly YieldRecord[] {
 	const complete = lastCompleteResultIndex(records);
 	if (complete < 0) return records;
-	return records.slice(complete === records.length - 1 ? complete : complete + 1);
+	const later = records.slice(complete + 1);
+	const replaces = later.some(
+		item => item.status !== "aborted" && Array.isArray(item.type) && yieldLabels(item.type).length > 0,
+	);
+	return replaces ? later : [records[complete]];
 }
