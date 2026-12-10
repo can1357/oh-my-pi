@@ -384,4 +384,48 @@ describe("ensureRuntimeInstalled install lock", () => {
 		expect(await installed.exists()).toBe(true);
 		expect(await Bun.file(path.join(runtimeDir, "node_modules", secondProbe, "package.json")).exists()).toBe(true);
 	}, 20_000);
+
+	test("invalidates partially extracted node_modules when install times out during postinstall", async () => {
+		const root = await tempDir();
+		const runtimeDir = path.join(root, "runtime");
+		const hangingName = "omp-runtime-hanging-postinstall";
+		const hangingSrc = path.join(root, "hanging-pkg");
+		await Bun.write(
+			path.join(hangingSrc, "package.json"),
+			JSON.stringify({
+				name: hangingName,
+				version: "1.0.0",
+				scripts: {
+					postinstall: `${JSON.stringify(process.execPath)} -e "setInterval(() => {}, 1000)"`,
+				},
+			}),
+		);
+
+		await expect(
+			ensureRuntimeInstalled({
+				runtimeDir,
+				install: {
+					dependencies: { [hangingName]: `file:${hangingSrc}` },
+					trustedDependencies: [hangingName],
+				},
+				probePackage: hangingName,
+				timeoutMs: 1_500,
+			}),
+		).rejects.toThrow(/Timed out installing runtime/);
+
+		const probeManifest = Bun.file(path.join(runtimeDir, "node_modules", hangingName, "package.json"));
+		expect(await probeManifest.exists()).toBe(false);
+
+		// A subsequent install with a healthy package must run download and succeed.
+		await Bun.write(path.join(hangingSrc, "package.json"), JSON.stringify({ name: hangingName, version: "1.0.0" }));
+		const phases: string[] = [];
+		await ensureRuntimeInstalled({
+			runtimeDir,
+			install: { dependencies: { [hangingName]: `file:${hangingSrc}` } },
+			probePackage: hangingName,
+			onPhase: phase => phases.push(phase),
+		});
+		expect(phases).toContain("download");
+		expect(await probeManifest.exists()).toBe(true);
+	}, 20_000);
 });
