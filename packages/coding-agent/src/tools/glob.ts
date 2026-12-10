@@ -1,12 +1,13 @@
 import { type GlobToolDetails, globSearchPath } from "./details/glob";
-import { earlierCalls, OBSERVED_BY } from "./earlier-calls";
+import { earlierCalls, fileOrder, OBSERVED_BY } from "./earlier-calls";
 import * as fs from "node:fs";
 import { type } from "@oh-my-pi/omptype";
 import type { AgentTool, AgentToolContext, AgentToolResult, AgentToolUpdateCallback } from "@oh-my-pi/pi-agent-core";
 import * as natives from "@oh-my-pi/pi-natives";
 import { formatGroupedPaths, hasFsCode, isEnoent, prompt, untilAborted } from "@oh-my-pi/pi-utils";
 import { InternalUrlRouter, sessionResolveContext } from "../internal-urls";
-import { InternalUrlFilesystem, type UrlFileStat } from "../internal-urls/url-filesystem";
+import { InternalUrlFilesystem, type UrlFileStat, UrlFsError } from "../internal-urls/url-filesystem";
+import { rejectNonLocalPathsForRev, resolveGitRev } from "./git-rev";
 import globDescription from "../prompts/tools/glob.md" with { type: "text" };
 import { truncateHead } from "./streaming-output";
 import { sessionDelegationBias } from "../task/prompt-policy";
@@ -40,12 +41,13 @@ const findSchema = type({
 	"hidden?": "boolean",
 	"gitignore?": "boolean",
 	"limit?": "number.integer >= 1",
+	"rev?": "string",
 });
 
 export type GlobToolInput = typeof findSchema.infer;
 
 /** Every `glob` argument, plus the `pattern` models pass for the glob itself; any other key is refused, not dropped unread. */
-const GLOB_ARGUMENTS: ReadonlySet<string> = new Set(["path", "hidden", "gitignore", "limit", "pattern"]);
+const GLOB_ARGUMENTS: ReadonlySet<string> = new Set(["path", "hidden", "gitignore", "limit", "pattern", "rev"]);
 
 const DEFAULT_LIMIT = 200;
 /** Most paths one call returns; a larger `limit` is clamped to it. */
@@ -136,6 +138,8 @@ export class GlobTool implements AgentTool<typeof findSchema, GlobToolDetails> {
 	 * costs a single stat; see {@link searchApprovalCacheTargets}.
 	 */
 	readonly approvalCacheTargets = (args: unknown): readonly string[] | undefined => {
+		const a = args as { rev?: string } | null | undefined;
+		const forGitRev = typeof a?.rev === "string" && a.rev.trim().length > 0;
 		return searchApprovalCacheTargets(
 			toPathList(globSearchPath(args)),
 			this.session.cwd,
@@ -146,10 +150,14 @@ export class GlobTool implements AgentTool<typeof findSchema, GlobToolDetails> {
 				// under an explicit base (`dir/*.ts`) stays inside the folder's own entries.
 				return globPattern === "" || globPattern.includes("**");
 			},
+			undefined,
+			forGitRev,
 		);
 	};
-	readonly formatApprovalDetails = (args: unknown): string[] =>
-		searchApprovalDetails(this.session.cwd, toPathList(globSearchPath(args)));
+	readonly formatApprovalDetails = (args: unknown): string[] => {
+		const a = args as { rev?: string } | null | undefined;
+		return searchApprovalDetails(this.session.cwd, toPathList(globSearchPath(args)), undefined, a?.rev);
+	};
 	readonly loadMode = "essential";
 	readonly label = "Glob";
 	get description(): string {
@@ -206,7 +214,10 @@ export class GlobTool implements AgentTool<typeof findSchema, GlobToolDetails> {
 		onUpdate?: AgentToolUpdateCallback<GlobToolDetails>,
 		context?: AgentToolContext,
 	): Promise<AgentToolResult<GlobToolDetails>> {
-		const earlier = earlierCalls(context, signal, OBSERVED_BY.read);
+		const earlier =
+			"rev" in params && params.rev !== undefined
+				? earlierCalls(context, signal, fileOrder("read", []))
+				: earlierCalls(context, signal, OBSERVED_BY.read);
 		if (earlier) await earlier;
 		const undeclared = Object.keys(params).filter(key => !GLOB_ARGUMENTS.has(key));
 		if (undeclared.length > 0) {
@@ -217,9 +228,11 @@ export class GlobTool implements AgentTool<typeof findSchema, GlobToolDetails> {
 		if (pattern !== undefined && typeof pattern !== "string") throw new ToolError("`pattern` must be a string glob");
 		const validated = findSchema(declared);
 		if (validated instanceof type.errors) throw new ToolError(validated.summary);
-		const { limit, hidden, gitignore } = validated;
+		const { limit, hidden, gitignore, rev } = validated;
 		const pathInput = globSearchPath(params);
-
+		if (rev !== undefined && this.#customOps?.glob) {
+			throw new ToolError("Cannot combine `rev` with custom glob operations.");
+		}
 		throwIfAborted(signal);
 		// Preparation still rejects immediately on caller abort. Once every
 		// filesystem stat has settled, detach this proxy before launching native
@@ -237,16 +250,20 @@ export class GlobTool implements AgentTool<typeof findSchema, GlobToolDetails> {
 			const scopedPaths = toPathList(pathInput);
 			const effectivePaths = scopedPaths.length > 0 ? scopedPaths : ["."];
 			const internalRouter = InternalUrlRouter.instance();
+			const gitRev = rev !== undefined ? await resolveGitRev(this.session, rev, signal) : undefined;
 			// Internal URLs resolve inside the native walk, bounded by the tier this call was approved at.
-			const urlFilesystem = new InternalUrlFilesystem({
-				context: sessionResolveContext(this.session, { signal, containSkillPaths: true }),
-				tier: resolveToolTier(this, params),
-			});
+			const urlFilesystem = gitRev
+				? undefined
+				: new InternalUrlFilesystem({
+						context: sessionResolveContext(this.session, { signal, containSkillPaths: true }),
+						tier: resolveToolTier(this, params),
+					});
 			const rawPatternInputs = this.#customOps
 				? effectivePaths
 				: await expandDelimitedPathEntries(effectivePaths, this.session.cwd, {
 						splitter: parseFindPattern,
 						mixedLocalPaths: urlFilesystem,
+						statFs: gitRev?.scopeFs,
 					});
 			const rawPatterns = rawPatternInputs.map(input => normalizePathLikeInput(input).replace(/\\/g, "/"));
 			const aliasResolvedPatterns = this.#rootPathAlias
@@ -258,6 +275,9 @@ export class GlobTool implements AgentTool<typeof findSchema, GlobToolDetails> {
 			const normalizedPatterns = aliasResolvedPatterns.map(pattern => internalRouter.normalize(pattern));
 			if (normalizedPatterns.some(pattern => pattern.length === 0)) {
 				throw new ToolError("`path` must contain non-empty globs or paths");
+			}
+			if (gitRev) {
+				rejectNonLocalPathsForRev(normalizedPatterns);
 			}
 
 			// Tolerate missing entries in a multi-path call: skip ones whose base
@@ -271,7 +291,7 @@ export class GlobTool implements AgentTool<typeof findSchema, GlobToolDetails> {
 					normalizedPatterns,
 					this.session.cwd,
 					parseFindPattern,
-					urlFilesystem,
+					gitRev ? gitRev.scopeFs : urlFilesystem!,
 				);
 				if (partition.valid.length === 0) {
 					throw new ToolError(
@@ -345,6 +365,7 @@ export class GlobTool implements AgentTool<typeof findSchema, GlobToolDetails> {
 						timedOut: opts?.timedOut || undefined,
 						cwd: this.session.cwd,
 						missingPaths: missingPaths.length > 0 ? missingPaths : undefined,
+						...(gitRev ? { rev: gitRev.rev } : {}),
 					};
 					// A timed-out empty result is an incomplete scan, not a verified
 					// absence — never emit the definitive "No files found" claim next
@@ -378,6 +399,7 @@ export class GlobTool implements AgentTool<typeof findSchema, GlobToolDetails> {
 					truncation: truncation.truncated ? truncation : undefined,
 					cwd: this.session.cwd,
 					missingPaths: missingPaths.length > 0 ? missingPaths : undefined,
+					...(gitRev ? { rev: gitRev.rev } : {}),
 				};
 
 				// Cap the doubled suggestion at MAX_LIMIT; once the reached count
@@ -501,9 +523,20 @@ export class GlobTool implements AgentTool<typeof findSchema, GlobToolDetails> {
 				targets.map(async target => {
 					throwIfAborted(signal);
 					let stat: UrlFileStat;
-					if (internalRouter.canHandle(target.searchPath)) {
+					if (gitRev) {
+						try {
+							const revStat = await gitRev.scopeFs.stat(target.searchPath);
+							stat = { type: revStat.type, size: revStat.size, mtimeMs: 0 };
+						} catch (err) {
+							if (err instanceof UrlFsError && err.code === "ENOENT") {
+								if (isSingle) throw new ToolError(`Path not found: ${scopePath}`);
+								return { target, result: [] };
+							}
+							throw err;
+						}
+					} else if (internalRouter.canHandle(target.searchPath)) {
 						// A URL failure carries its handler's diagnosis (a missing `local://` file, a `skill://` URL without a name).
-						stat = await urlFilesystem.stat(target.searchPath).catch((err: unknown) => {
+						stat = await urlFilesystem!.stat(target.searchPath).catch((err: unknown) => {
 							throw new ToolError(
 								`Cannot glob ${target.searchPath}: ${err instanceof Error ? err.message : String(err)}`,
 							);
@@ -602,7 +635,7 @@ export class GlobTool implements AgentTool<typeof findSchema, GlobToolDetails> {
 							fileType: target.directoryOnly ? natives.FileType.Dir : undefined,
 							hidden: includeHidden,
 							maxResults: effectiveLimit,
-							sortByMtime: true,
+							sortByMtime: !gitRev,
 							gitignore: useGitignore,
 							// parseFindPattern explicitly prepends "**/" when the user's
 							// pattern begins with a glob (so `*.ts` becomes `**/*.ts`).
@@ -617,7 +650,8 @@ export class GlobTool implements AgentTool<typeof findSchema, GlobToolDetails> {
 							includeNodeModules: target.searchPath.split(/[\\/]/).includes("node_modules") || undefined,
 							signal: combinedSignal,
 							timeoutMs,
-							filesystem: urlFilesystem.shellFilesystem(),
+							filesystem: gitRev ? undefined : urlFilesystem!.shellFilesystem(),
+							gitTree: gitRev?.gitTree,
 						},
 						makeOnMatch(formatTargetMatch),
 					);

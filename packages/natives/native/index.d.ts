@@ -1516,6 +1516,11 @@ export interface AstFindOptions {
    * when absent).
    */
   filesystem?: ShellFilesystem
+  /**
+   * Read-only git tree target (`repoRoot` + `rev`) used instead of host or
+   * shell filesystems when searching historical revisions.
+   */
+  gitTree?: GitTreeTarget
 }
 
 /** Aggregated search statistics and any parse or compile diagnostics. */
@@ -2864,6 +2869,15 @@ export declare function getWindowsShortPath(path: string): string
 export declare function getWorkProfile(lastSeconds: number): WorkProfile
 
 /**
+ * Git repository root and revision target passed by search tools when `rev`
+ * is set.
+ */
+export interface GitTreeTarget {
+  repoRoot: string
+  rev: string
+}
+
+/**
  * Find filesystem entries matching a glob pattern.
  *
  * Resolves the search root, runs the glob search, and optionally streams each
@@ -2930,6 +2944,11 @@ export interface GlobOptions {
    * absent).
    */
   filesystem?: ShellFilesystem
+  /**
+   * Read-only git tree target (`repoRoot` + `rev`) used instead of host or
+   * shell filesystems when globbing historical revisions.
+   */
+  gitTree?: GitTreeTarget
 }
 
 /** Result payload returned by a glob operation. */
@@ -3043,6 +3062,11 @@ export interface GrepOptions {
    * absent).
    */
   filesystem?: ShellFilesystem
+  /**
+   * Read-only git tree target (`repoRoot` + `rev`) used instead of host or
+   * shell filesystems when searching historical revisions.
+   */
+  gitTree?: GitTreeTarget
   /**
    * Stream results instead of returning them: called on the JS thread with
    * batches (at most 1024 entries, files in no particular order) of what
