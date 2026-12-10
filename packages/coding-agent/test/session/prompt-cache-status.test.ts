@@ -285,10 +285,21 @@ describe("AgentSession prompt-cache status", () => {
 		it("keeps a logged-in Codex entry warm across any gap", async () => {
 			createSession(getBundledModel("openai-codex", "gpt-5.6-sol") as Model);
 			session.setCacheWarmingMode("off");
-			expectStatus(send() + 24 * 3_600_000, { state: "warm", ttlMs: undefined });
+			const status = session.getPromptCacheStatus(send() + 24 * 3_600_000);
+			expect(status?.state).toBe("warm");
+			expect(status?.expiresAt).toBeUndefined();
 		});
 
-		it("shows nothing for a model without a cache lifetime, another session's entry, or after /clear", async () => {
+		it("assumes a five-minute lifetime for a model that declares none", () => {
+			model = { ...model, promptCache: undefined } as Model;
+			session.agent.setModel(model);
+			session.setCacheWarmingMode("off");
+			const sentAt = send();
+			expectStatus(sentAt + SHORT_TTL_MS - 1, { state: "warm", expiresAt: sentAt + SHORT_TTL_MS });
+			expectStatus(sentAt + SHORT_TTL_MS, expired(sentAt + SHORT_TTL_MS));
+		});
+
+		it("shows nothing for another session's entry or after /clear", async () => {
 			session.setCacheWarmingMode("off");
 			user();
 			const sentAt = send();
@@ -298,11 +309,6 @@ describe("AgentSession prompt-cache status", () => {
 
 			send();
 			await session.sessionManager.newSession();
-			expect(session.getPromptCacheStatus(Date.now())).toBeUndefined();
-
-			model = { ...model, promptCache: undefined } as Model;
-			session.agent.setModel(model);
-			send();
 			expect(session.getPromptCacheStatus(Date.now())).toBeUndefined();
 		});
 	});
