@@ -1,5 +1,6 @@
 import type { Model } from "@oh-my-pi/pi-ai";
 import type { Effort } from "@oh-my-pi/pi-catalog/effort";
+import { formatWireXmlTag, modelAgentRefNumber } from "../atoms/wire-reference";
 import { type ModelSpeed, parseModelSpeed } from "../config/service-tier";
 import { AUTO_THINKING, parseEffort } from "../thinking/levels";
 
@@ -30,8 +31,8 @@ export function resolveModelMentionToken<T>(
 	return undefined;
 }
 
-/** Submitted mention; groups are agent pseudonym and display name. */
-export const MODEL_MENTION_TAG_RE = /<model agent="(m\d+)" name="([^"]*)"\/>/g;
+/** Submitted mention; groups are agent pseudonym and display name (accepts `<MDL id="1" …/>` and legacy `<model …/>`). */
+export const MODEL_MENTION_TAG_RE = /<(?:MDL|model)(?:\s+id="[1-9]\d*")?\s+agent="(m\d+)"\s+name="([^"]*)"\/>/g;
 
 /** Effort and speed a mention tags onto its model. */
 export interface ModelMentionModifiers {
@@ -88,7 +89,12 @@ export function modelMentionSelector(token: string): string {
 
 /** Encode a registered mention for the user message sent to the model. */
 export function modelMentionTag(mention: ModelMention): string {
-	return `<model agent="${mention.agent}" name="${mention.name}"/>`;
+	const n = modelAgentRefNumber(mention.agent);
+	return formatWireXmlTag("MDL", {
+		id: n !== undefined ? String(n) : undefined,
+		agent: mention.agent,
+		name: mention.name,
+	});
 }
 
 /** Use the catalog display name, without quotes, or the id when the name is empty. */

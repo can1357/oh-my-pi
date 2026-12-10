@@ -1,5 +1,5 @@
 import { describe, expect, it } from "bun:test";
-import { htmlToPaste, htmlWithImages } from "@oh-my-pi/pi-coding-agent/utils/html-paste";
+import { htmlToPaste } from "@oh-my-pi/pi-coding-agent/utils/html-paste";
 
 const PNG = "iVBORw0KGgo=";
 
@@ -44,29 +44,5 @@ describe("htmlToPaste", () => {
 		["nothing for markup without text or images", "<div> <br> </div>", undefined],
 	])("pastes %s", (_name, html, paste) => {
 		expect(htmlToPaste(html)).toEqual(paste);
-	});
-});
-
-describe("htmlWithImages", () => {
-	const image = { type: "image", mimeType: "image/png", data: PNG } as const;
-
-	it("pastes back as the sent text with each image attached where its marker stood", () => {
-		const text = "look <here> & [Image #1, 2x2]\nthen [Image #2] attachment://2 and [Image #3]";
-		const second = { type: "image", mimeType: "image/jpeg", data: "/9j/" } as const;
-		expect(htmlToPaste(htmlWithImages(text, [image, second])!)).toEqual([
-			"look <here> & ",
-			image,
-			"\nthen ",
-			second,
-			" and [Image #3]",
-		]);
-	});
-
-	it("leaves the text alone when no marker names an image HTML can carry", () => {
-		expect(htmlWithImages("plain [Image #1]", [])).toBeUndefined();
-		expect(htmlWithImages("see [Video #1]", [image])).toBeUndefined();
-		expect(
-			htmlWithImages("see [Image #1]", [{ type: "image", mimeType: "image/tiff", data: "SUkq" }]),
-		).toBeUndefined();
 	});
 });

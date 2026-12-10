@@ -35,7 +35,8 @@ export interface StatusLineSegmentOptions {
 		display?: "name" | "id" | "full";
 		maxLength?: number;
 	};
-	path?: { abbreviate?: boolean; maxLength?: number; stripWorkPrefix?: boolean };
+	/** `truncate` picks the end cut past `maxLength`: `start` (default) keeps the tail, `end` keeps the head. */
+	path?: { abbreviate?: boolean; maxLength?: number; stripWorkPrefix?: boolean; truncate?: "start" | "end" };
 	git?: { showBranch?: boolean; showStaged?: boolean; showUnstaged?: boolean; showUntracked?: boolean };
 	time?: { format?: "12h" | "24h"; showSeconds?: boolean };
 	/** `showResetCredits: false` drops the saved-reset badge (`✦ 2 exp 12d 5h`), keeping the quota windows. */

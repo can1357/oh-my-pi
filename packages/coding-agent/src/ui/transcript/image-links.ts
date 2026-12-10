@@ -8,6 +8,7 @@
  */
 import { getBlob } from "@oh-my-pi/pi-tui/native/blobs";
 import { logger } from "@oh-my-pi/pi-utils";
+import type { RichTextPart } from "@oh-my-pi/pi-wire";
 import { blobExtensionForImageMimeType } from "../../utils/image-format";
 
 /**
@@ -18,6 +19,19 @@ export const RESULT_IMAGE_ROLE = "omp.tool.image";
 
 /** Wire role of the fallback image in a file read's body. */
 export const READ_IMAGE_ROLE = "omp.tool.read.image";
+
+/** Resolve attachment links for this view without writing relocated artifact paths into copied prompts. */
+export function attachmentLinks(
+	richText: readonly RichTextPart[],
+	links: readonly (string | undefined)[] | undefined,
+): readonly RichTextPart[] {
+	if (!links?.some(link => link !== undefined)) return richText;
+	return richText.map(part => {
+		if (typeof part === "string" || (part.type !== "image" && part.type !== "video")) return part;
+		const link = links[part.n - 1];
+		return link && link !== part.link ? { ...part, link } : part;
+	});
+}
 
 /** Writes `data` to the host's blob store; `hash` is its SHA-256 hex when known. */
 export type ImageBlobWriter = (

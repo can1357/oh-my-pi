@@ -23,7 +23,7 @@ function credential(suffix: string) {
 
 test("broker clients rotate an Anthropic model 404 without blocking the account for other models", async () => {
 	await withEnv({ ANTHROPIC_API_KEY: undefined, ANTHROPIC_OAUTH_TOKEN: undefined }, async () => {
-		await using temp = await TempDir.create("@auth-broker-model-policy-");
+		await using temp = await TempDir.create("auth-broker-model-policy-");
 		const store = await SqliteAuthCredentialStore.open(temp.join("agent.db"));
 		const brokerStorage = new AuthStorage(store, { usageProviderResolver: () => undefined });
 		await brokerStorage.credentials.set("anthropic", [credential("a"), credential("b")]);

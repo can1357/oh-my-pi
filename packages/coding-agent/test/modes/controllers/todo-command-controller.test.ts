@@ -13,7 +13,7 @@ afterEach(async () => {
 
 /** A controller over `phases` whose session cwd is a fresh temp dir. */
 function setup(phases: TodoPhase[] = []) {
-	const dir = TempDir.createSync("@omp-todo-");
+	const dir = TempDir.createSync("omp-todo-");
 	dirs.push(dir);
 	const ctx = {
 		agent: { appendMessage: vi.fn() },

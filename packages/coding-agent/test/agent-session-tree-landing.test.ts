@@ -1,0 +1,60 @@
+/**
+ * Where `navigateTree` lands a non-user pick, the move behind Esc Esc, `/branch`, and `/tree`:
+ * a notice stays on the branch (its text never becomes a draft), and a tool-call batch keeps
+ * the results it already recorded.
+ */
+import { expect, it } from "bun:test";
+import { assistantMsg, createTestSession, userMsg } from "./utilities";
+
+it("keeps a picked notice on the branch without drafting its text", async () => {
+	const ctx = await createTestSession({ inMemory: true });
+	try {
+		const { session, sessionManager } = ctx;
+		sessionManager.appendMessage(userMsg("hello"));
+		sessionManager.appendMessage(assistantMsg("working on it"));
+		const notice = sessionManager.appendCustomMessageEntry("async-result", "Background job bg_1 completed", true);
+		sessionManager.appendMessage(userMsg("after the notice"));
+		sessionManager.appendMessage(assistantMsg("second reply"));
+
+		const result = await session.navigateTree(notice);
+
+		expect(result).toMatchObject({ cancelled: false, editorText: undefined });
+		expect(sessionManager.getLeafId()).toBe(notice);
+	} finally {
+		await ctx.cleanup();
+	}
+});
+
+it("lands a picked tool-call message past the results its batch recorded", async () => {
+	const ctx = await createTestSession({ inMemory: true });
+	try {
+		const { session, sessionManager } = ctx;
+		const toolResult = (toolCallId: string) => ({
+			role: "toolResult" as const,
+			toolCallId,
+			toolName: "read",
+			content: [{ type: "text" as const, text: `result ${toolCallId}` }],
+			isError: false,
+			timestamp: Date.now(),
+		});
+		sessionManager.appendMessage(userMsg("read both"));
+		const batch = sessionManager.appendMessage({
+			...assistantMsg("reading"),
+			content: [
+				{ type: "toolCall", id: "call-a", name: "read", arguments: { path: "a" } },
+				{ type: "toolCall", id: "call-b", name: "read", arguments: { path: "b" } },
+			],
+			stopReason: "toolUse",
+		});
+		sessionManager.appendMessage(toolResult("call-a"));
+		const lastResult = sessionManager.appendMessage(toolResult("call-b"));
+		sessionManager.appendMessage(assistantMsg("both read"));
+
+		expect(await session.navigateTree(batch)).toMatchObject({ cancelled: false });
+
+		expect(sessionManager.getLeafId()).toBe(lastResult);
+		expect(session.messages.at(-1)).toMatchObject({ role: "toolResult", toolCallId: "call-b" });
+	} finally {
+		await ctx.cleanup();
+	}
+});

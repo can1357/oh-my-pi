@@ -83,6 +83,7 @@ export class EvalRunner {
 				kernelOwnerId: this.#kernelOwnerId,
 				kernelMode: cfgPythonKernelMode.get(this.#host.settings),
 				interpreter: cfgPythonInterpreter.get(this.#host.settings)?.trim() || undefined,
+				settings: this.#host.settings,
 				onChunk,
 				signal: abortController.signal,
 				toolSession: this.#host.evalToolSession,

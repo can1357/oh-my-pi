@@ -26,7 +26,7 @@ import {
 } from "@oh-my-pi/pi-coding-agent/session/codex-auto-reset";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { resetWindowModes } from "@oh-my-pi/pi-coding-agent/session/settings";
-import { __resetDirsFromEnvForTests, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
+import { __resetDirsFromEnvForTests, logger, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
 import { mockSchedulerWaitWithClock } from "./helpers/mock-scheduler-clock";
 
 const ACCOUNT_ID = "claude-account";
@@ -148,7 +148,7 @@ describe("Claude saved-reset trigger integration", () => {
 		vi.spyOn(envApiKey, "getEnvApiKey").mockReturnValue(undefined);
 		sessions = [];
 		managers = [];
-		tempDir = TempDir.createSync("@pi-claude-reset-");
+		tempDir = TempDir.createSync("pi-claude-reset-");
 	});
 
 	afterEach(async () => {
@@ -367,6 +367,7 @@ describe("Claude saved-reset trigger integration", () => {
 	it("redeems the exact live Cedar grant on a blocked retry and immediately recovers", async () => {
 		const { session, targets, run } = buildSession({ report: claudeReport(1) });
 		mockSchedulerWaitWithClock();
+		const info = vi.spyOn(logger, "info");
 
 		await run("trigger a Claude usage limit");
 
@@ -376,6 +377,17 @@ describe("Claude saved-reset trigger integration", () => {
 			stopReason: "stop",
 			content: [{ type: "text", text: "recovered after Claude reset" }],
 		});
+		expect(info).toHaveBeenCalledWith(
+			"reset spend",
+			expect.objectContaining({
+				provider: "anthropic",
+				credentialId: CREDENTIAL_ID,
+				creditId: "cedar-grant-1",
+				trigger: "blocked",
+				reason: "blocked-account",
+				code: "reset",
+			}),
+		);
 	});
 
 	it("tells the user why it held the account's wider reset while it restores another account", async () => {
@@ -659,9 +671,14 @@ describe("Claude saved-reset trigger integration", () => {
 				stdout += String(chunk);
 				return true;
 			});
+			const info = vi.spyOn(logger, "info");
 			await runUsageCommand({ action: "reset", target: `claude/${CREDENTIAL_ID}`, noExtensions: true });
 			expect(stdout).toContain("Reset applied");
 			expect(targets).toHaveLength(1);
+			expect(info).toHaveBeenCalledWith(
+				"reset spend",
+				expect.objectContaining({ credentialId: CREDENTIAL_ID, trigger: "manual", code: "reset" }),
+			);
 
 			Object.assign(status, { availableCount: 0, redeemableCount: 0, eligible: false });
 			const revalidate = vi.spyOn(authStorage.credentials, "revalidate");

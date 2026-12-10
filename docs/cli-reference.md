@@ -90,12 +90,13 @@ Argument handling:
 | `--session-id <uuid>`                   | Open the saved session with this ID (a lowercase UUID) as `--resume <uuid>` does, or start a new session under it when none exists, so a launcher can pass the same ID every time. With `--session-dir`, it looks only there. `--fork` and `--no-session` always start a session under the ID, which must then be unused. Fails beside `--continue`, `--resume` or `--restore`, or when the ID is unused where it looked but taken elsewhere. The provider session ID follows it unless `--provider-session-id` is set. |
 | `--from-claude`                         | Import a Claude Code session into OMP.                                                                                                                                                                                                                                                                        |
 | `--from-codex`                          | Import a Codex session into OMP.                                                                                                                                                                                                                                                                              |
+| `--from-agy`                            | Import an Antigravity CLI (`agy`) session into OMP.                                                                                                                                                                                                                                                           |
 | `--export <session>`                    | Export a session file to HTML and exit.                                                                                                                                                                                                                                                                       |
 | `--no-title`                            | Disable title auto-generation (equivalent to the `PI_NO_TITLE` [environment variable](./environment-variables.md)).                                                                                                                                                                                           |
 
 `--continue`, `--resume`, `--restore`, `--fork`, and foreign-session imports require
-persistence and cannot use `--no-session`. `--from-claude` and `--from-codex`
-are mutually exclusive and cannot be combined with `--continue`, `--resume`,
+persistence and cannot use `--no-session`. `--from-claude`, `--from-codex`, and
+`--from-agy` are mutually exclusive and cannot be combined with `--continue`, `--resume`,
 or `--fork`.
 
 #### Model selection
@@ -150,7 +151,7 @@ See [providers](./providers.md) and [models](./models.md) for model resolution.
 | `--approval-mode <mode>`   | Override `tools.approvalMode` for this session (`always-ask`, `always-ask-cached`, `write`, or `yolo`). See [approval mode](./approval-mode.md).                                                     |
 | `--auto-approve`, `--yolo` | Force yolo tier approval; explicit tool/user policies and provider safety checks still apply.                                                                                                        |
 | `--advisor`                | Enable the advisor runtime (passively reviews each turn and injects notes). See [advisor / watchdog](./advisor-watchdog.md).                                                                         |
-| `--wait-async`             | Print mode: wait for this run's background jobs and start another turn in the same session with each result, even when `async.printWake` is off (the default is on). See [Headless / print mode](#headless--print-mode). |
+| `--wait-async` | Print mode: keep the run open for ordinary backgrounded calls and subagent results, even when `async.printWake` is off. See [Headless / print mode](#headless--print-mode). |
 | `--max-time <duration>`    | Stop the session after this duration (e.g. `600`, `10m`, `1h`).                                                                                                                                      |
 | `--motion <mode>`          | Animation preset: `full` (default), `reduced` (250 ms spinners, no shimmer or blink/fade) or `none` (static spinners and title). Streaming text is unaffected; see `--max-fps`. Overrides `tui.motion` and `PI_MOTION` for this run.                  |
 | `--spinner-interval <ms>`  | Milliseconds between spinner frames, terminal title included (default `80`, terminal title `250`; `0` = static). Overrides `tui.spinnerInterval` and `PI_SPINNER_INTERVAL` for this run.                                                                                  |
@@ -169,6 +170,8 @@ See [providers](./providers.md) and [models](./models.md) for model resolution.
 | `--plugin-dir <dir>`              | Add a local plugin directory to discovery (repeatable).                                                                                                                                   |
 | `--no-extensions`                 | Disable extension, custom tool, and custom command module discovery (explicit `-e` paths still work).                                                                                                                             |
 | `--skills <globs>`                | Comma-separated glob patterns to filter [skills](./skills.md) (e.g. `git-*,docker`).                                                                                                      |
+| `--skill <path>`                  | Load a skill directory, `SKILL.md` file, or skills root outside discovery (repeatable); works under `--no-skills` and replaces a discovered skill of the same name. |
+| `--only-mcp <names>`              | Comma-separated MCP server names; load only these and skip every other discovered server. Overrides `mcp.allowedServers` for this run; see [Scoping a session to named servers](./mcp-config.md#scoping-a-session-to-named-servers). |
 | `--no-skills`                     | Disable skills discovery and loading.                                                                                                                                                     |
 | `--no-rules`                      | Disable rules discovery and loading. See [context files](./context-files.md).                                                                                                             |
 | `--no-context-files`              | Disable [context files](./context-files.md) (`AGENTS.md`, `CLAUDE.md`, ...) for the working directory and every `--add-dir` root. Subagents inherit it.                                   |
@@ -179,6 +182,7 @@ See [providers](./providers.md) and [models](./models.md) for model resolution.
 | ------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | `--system-prompt <text\|file>`        | Plain-text system prompt override (default: coding assistant prompt). See [system prompt customization](./system-prompt-customization.md).                                     |
 | `--system-prompt-template <path>`     | Strictly read `<path>` as a system-prompt template; mutually exclusive with `--system-prompt`. See [system prompt customization](./system-prompt-customization.md). |
+| `--agent-name <name>` | Agent name that rule `agents` frontmatter is matched against (default `main`), so a standalone `--mode rpc` or `-p` process can load the rules scoped to a named agent such as `implementer`. Only rule scoping changes: tools, model, prompt and main-session behaviour stay the same. |
 | `--append-system-prompt <text\|file>` | Append plain text or file contents to the system prompt.                                                                                                                       |
 
 #### Output mode
@@ -223,27 +227,32 @@ Related flags for headless runs:
 - `--mode json` — emit structured events instead of rendered text.
 - `--no-title` — skip title auto-generation (also `PI_NO_TITLE`).
 - `--max-time <duration>` — bound the run.
-- `--wait-async` — keep the run alive for its background jobs even when `async.printWake` is off (below).
+- `--wait-async` — keep the run open for ordinary backgrounded calls and subagent results even when `async.printWake` is off (below).
 - `--warn-cost <usd>` / `--max-cost <usd>` — warn at, or stop sending model requests from, a spend.
 
-Print mode does not exit while the run's background jobs (`bash` or `task`
-calls run asynchronously, or slow calls auto-backgrounded) are still running:
-each job's result is delivered to the same session as it is in the TUI,
-starting another turn, and a turn may start further jobs (or child agents that
-message back). The process exits once the run ends — nothing streaming and
-nothing left that could resume it — and text mode prints the answer of the
-last turn. Bound unattended runs with `--max-time`.
+By default, print and JSON runs stay open for ordinary commands and eval cells
+that move to the background, and for background subagents. A result can start
+another turn in the same session. Text mode prints the answer of the last turn.
+Use `--max-time` to bound unattended runs.
 
-With `async.printWake: false`, print mode is single-shot: once its prompts are
-answered it disposes the session, which cancels background jobs the run
-started. Because no job result could reach the model, slow `bash` and `eval`
-calls are then not auto-backgrounded (`bash.autoBackground.enabled` and
-`eval.autoBackground.enabled` are forced off); they run in the foreground until
-their own timeout. `--wait-async` restores the waiting behavior for one run.
+With `async.printWake: false`, print and JSON runs return once their prompts are
+answered. Slow `bash` and `eval` calls stay in the foreground instead of moving
+to the background on a timer. `--wait-async` restores the default behavior for
+one run.
+
+When a shell command returns, any jobs it leaves running (such as `cmd &` or
+`nohup cmd &`) get their own job IDs. They do not keep a non-interactive run
+open, even with `--wait-async`. Use `wait` before answering if you need their results.
+
+Interactive sessions stop unregistered background work at session end, even
+with `nohup` or `disown`. Print, JSON, RPC, and ACP do not perform this cleanup
+and do not offer `o2ctl services`. Shell builtins still running in the background
+end when omp exits. Named services launched with bash's `name` option are
+available in every mode when `launch.enabled` is on.
 
 ```sh
-# Start a long build in the background, then react to its result in the same session
-omp -p --max-time 2h "Run the integration suite in the background and fix what fails"
+# Run a long command directly and use its result in the same session
+omp -p --max-time 2h "Run the integration suite and fix what fails"
 ```
 
 `--mode json` emits a session header followed by events as JSON lines.
@@ -255,6 +264,9 @@ stderr (a `cost-gate` notice in JSON mode) and no answer is printed.
 
 `plan.defaultOnStartup` is ignored in print mode because there is no plan-review
 UI. Use `--plan-yolo` for unattended planning and implementation.
+
+In print mode the system prompt omits TUI-only guidance (visuals, LaTeX/color
+formatting, emoji reactions, personality).
 
 The [advisor / watchdog](./advisor-watchdog.md#headless-runs) doc describes
 print-mode disposal semantics when the advisor runtime is enabled.
@@ -326,12 +338,62 @@ Run `omp <command> --help` for each command's own flags and examples.
 | `toks`                      | Count file or text tokens with the embedded offline tokenizers.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |                                                                                                                                                      |
 | `ttsr`                      | Inspect and test Time-Traveling Stream Rules (TTSR). (Covers the CLI command; the [TTSR feature](./ttsr-injection-lifecycle.md) is documented separately.)                                                                                                                                                                                                                                                                                                                                                                                                                                                             |                                                                                                                                                      |
 | `worktree`, `wt`            | Add, list, or clear git worktrees; uses clone-first behavior when enabled.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |                                                                                                                                                      |
+| `wm-bench`                  | Estimate reliable working-memory span by filtering and sorting shuffled lists of Korean and Chinese names. | [Working-memory benchmark](#working-memory-benchmark) |
+| `size-bench`                | Estimate model parameter count and parametric memory profile via incompressible Wikidata facts and public-domain text memorization. | [Parameter-size benchmark](#parameter-size-benchmark) |
 | `search`, `q`, `web-search` | Test web search providers from the CLI.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                | [web_search tool](./tools/web_search.md)                                                                                                             |
 
 > `install`, `join`, `browser-relay`, `auth-gateway`, and `tiny-models` are also
 > reachable through related mechanisms (the `plugin` command, the `/join` slash
 > command, and so on). The table lists each as it is registered in
 > `packages/coding-agent/src/cli-commands.ts`.
+
+### Working-memory benchmark
+
+```bash
+omp wm-bench opus:off sonnet:off --seed 42
+```
+
+Each model or effort gets the same seeded lists in fresh requests, starting at
+`--start` (default: 8) and doubling until the first non-pass or `--max`
+(default: 6,000 names), then bisecting between the last pass and first task
+failure (`--refine`, default: 2 steps) to narrow the cutoff. Each list mixes
+Korean names in Hangul and Chinese names in Hanzi in `[N] Name` form; the task
+is to copy only the Korean entries, sorted by their original numeric labels.
+
+The output reports the estimated reliable working-memory span (`~N` items),
+whether the model solved it via direct attention (`direct`) or chain-of-thought
+(`CoT`), the failure's set-match fidelity or ordering breakdown, and where the
+span lands relative to calibrated open-weight reference models in the same mode.
+Token-limit and provider errors report a lower bound (`≥N`) rather than a
+measured upper cutoff. `--json` includes attempted fixtures, replies, span
+estimates, and token counts.
+
+### Parameter-size benchmark
+
+```bash
+omp size-bench opus sonnet haiku
+```
+
+Estimates total parameter count from two deterministic, zero-judge probe sets
+grounded in incompressible knowledge capacity scaling (Allen-Zhu & Li 2024;
+arXiv:2604.24827; arXiv:2605.29223):
+
+1. **Wikidata founding years** (96 probes stratified across 6 Wikipedia
+   sitelink tiers, from globally famous institutions to 1–2 sitelink long-tail
+   entities).
+2. **Public-domain text memorization** (96 unique mid-text next-word probes
+   across 16 Project Gutenberg classics).
+
+Reasoning is disabled by default so scores measure static weight capacity
+rather than test-time compute (pass an explicit suffix such as `opus:high` to
+override). The calibration curve was fit on 30 open-weight models (3B–1T across
+7 vendors: combined LOO $R^2 = 0.87$, 1.41× median fold error; dense LOO
+$R^2 = 0.88$, 100% within 2×). Alongside the estimated parameter band and
+dense/MoE equivalents, output reports epistemic refusal deflation (flagging
+heavy refusers as lower bounds with a refusal-immune verbatim-only estimate),
+median year miss on wrong guesses, encyclopedic-vs-verbatim corpus skew, and
+the `T1→T6` frequency-tier recall curve. Use `--probes 48` for a faster
+stratified half-run.
 
 `__complete` is an internal, hidden subcommand used by shell completion scripts.
 

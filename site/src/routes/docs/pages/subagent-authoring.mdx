@@ -1,0 +1,215 @@
+---
+group: Build & integrate
+slug: subagent-authoring
+title: Authoring subagents
+lede: Define a named specialist in one Markdown file, give it the tools and model it needs, and have omp delegate to it by name.
+---
+
+A subagent definition is a Markdown file: frontmatter that names the agent and sets its tools and model, and a body that becomes its system prompt. Write one when you keep delegating the same kind of work, such as reviewing API changes or checking migrations.
+
+A definition gives the work a name, fixed instructions, and a fixed set of tools. For instructions that the main session should follow itself, write a [skill](/docs/skills) instead. For how delegation works and how to watch running agents, see [Subagents](/docs/subagents).
+
+## Create your first agent
+
+Save this as `.omp/agents/api-reviewer.md` in your project:
+
+```md
+---
+name: api-reviewer
+description: Review API changes for compatibility, missing tests, and contract drift.
+tools: read, grep, glob
+---
+
+Review the assigned API change.
+
+Check exported types, HTTP behavior, tests, and documented contracts.
+Report only concrete findings with file and line references. Do not edit files.
+```
+
+Then ask for it by name:
+
+> Use the api-reviewer subagent to review the current branch.
+
+omp reads agent files again before each delegation. You do not need to restart after you add or edit one.
+
+To check that omp found the file, run `/agents`. Press `Ctrl+R` there to reload the list, and `Space` to enable or disable the selected agent.
+
+## Choose where it lives
+
+| Scope | Location | Use it for |
+|---|---|---|
+| Project | `.omp/agents/<name>.md` | Agents that belong to the repository and travel with it. |
+| User | `~/.omp/agent/agents/<name>.md` | Your own agents, in every project. |
+| Plugin | `agents/<name>.md` inside the plugin | Agents you distribute. See [Authoring extensions](/docs/extension-authoring#package-an-extension-as-a-plugin). |
+
+With a named profile, the user folder is `~/.omp/profiles/<name>/agent/agents/`. For the project folder, omp uses the nearest `.omp/agents` directory at or above the current directory.
+
+When two definitions share a name, the first one in this order wins:
+
+1. Project
+2. User
+3. Extension packages, then marketplace plugins
+4. The agents that ship with omp
+
+Names are case-sensitive. A project or user agent with the same name as a bundled one replaces it.
+
+omp does not read `.claude/agents` or `.codex/agents`. Their file formats differ.
+
+## Frontmatter fields
+
+Only `name` and `description` are required. Keys can be written in kebab-case or camelCase.
+
+| Field | Default | What it does |
+|---|---|---|
+| `name` | required | The name you and the model use to pick the agent. `main` and `sub` are reserved. |
+| `description` | required | When to use the agent. The main model reads this to decide whether to delegate. |
+| `tools` | omp's default tools | The built-in tools the agent may use, as a comma-separated string or a list. |
+| `model` | the parent session's model | One model, or several tried in order. A value such as `"@smol"` points at a [model role](/docs/roles). |
+| `thinking-level` | the model's own setting | `off`, `auto`, `minimal`, `low`, `medium`, `high`, `xhigh`, or `max`. |
+| `spawns` | none | Agents this agent may delegate to: names, or `*` for any. |
+| `autoload-skills` | none | Names of [skills](/docs/skills) to load before the first prompt. Unknown names are ignored. |
+| `blocking` | `false` | `true` makes the parent wait for this agent even when delegation runs in the background. |
+| `output` | none | A schema for a structured result. Needs `structured: true` or the `task.structured` setting. |
+| `structured` | `false` | `true` makes the agent return a result checked against `output`. |
+| `read-summarize` | inherited | `false` makes the `read` tool return files verbatim instead of structural summaries. |
+| `prewalk` | off | `true` starts on the agent's model and hands off to a cheaper one at the first edit. A string picks the target. See [Prewalk](/docs/prewalk). |
+| `advisor` | off | `true` pairs the agent with the model in the `advisor` role. A string picks the model. See [Advisor](/docs/advisor). |
+
+## Write the instructions
+
+The Markdown body is the agent's system prompt. Keep it about the role, and put the changing work in your request. "Review API compatibility" belongs in the file. "Review the pagination change on this branch" belongs in the prompt.
+
+State these things:
+
+- What the agent owns, and what it must not do.
+- The checks or steps to follow.
+- What its answer must contain, such as file and line references.
+- Whether it may edit files.
+
+Write the `description` for the model that decides when to delegate. "Review database migrations for unsafe locks and missing rollbacks" works. "A helpful database expert" does not.
+
+## Give it the right tools
+
+`tools` is an allowlist of built-in tools. Start with the smallest set that does the job:
+
+| The agent needs to | Give it |
+|---|---|
+| Read and search code | `read`, `grep`, `glob`, `find` |
+| Navigate by symbol | add `lsp` or `ast_grep` |
+| Change files | add `edit` and `write` |
+| Run commands | add `bash`. A shell can also change files. |
+| Look things up online | add `web_search` |
+| Delegate further | set `spawns` |
+
+Things to know:
+
+- Leave `tools` out and the agent gets omp's default tools. That suits a general worker, not a reviewer.
+- `tools: []` gives the agent no built-in tools.
+- Tools from MCP servers and extensions are added on top of the list.
+- You do not list the tool an agent uses to hand back a structured result. omp adds it.
+
+For the exact tool names, see [Built-in tools](/docs/tools).
+
+## Pick the model
+
+Point `model` at a role, and map the role in your settings. The agent file stays the same when you change models:
+
+```md
+---
+name: api-reviewer
+description: Review API changes for compatibility, missing tests, and contract drift.
+tools: read, grep, glob
+model: "@review"
+thinking-level: high
+---
+```
+
+```yaml
+modelRoles:
+  review: openai/gpt-5.4:high
+```
+
+`model` also accepts a concrete model such as `openai/gpt-5-mini`, or a list. omp tries the entries in order and uses the first one that is available.
+
+You can override an agent's model without editing its file. In `/agents`, select the agent and set its model, prewalk, or advisor. These choices are stored in `task.agentModelOverrides`, `task.agentPrewalk`, and `task.agentAdvisor`, and they win over the frontmatter.
+
+## Let an agent delegate
+
+An agent can start other agents only when `spawns` names them:
+
+```md
+---
+name: release-lead
+description: Coordinate a release check across reviewers.
+spawns: api-reviewer, scout
+---
+```
+
+`spawns: "*"` allows any agent. How deep delegation can go is a setting:
+
+| Setting | Default | What it does |
+|---|---|---|
+| `task.maxRecursionDepth` | `1` | Generations of subagents allowed. `1` lets the main session delegate, but not its subagents. `0` turns subagents off. `-1` is unlimited. |
+| `task.disabledAgents` | none | Agent names omp refuses to start. |
+
+With the default depth, an agent's `spawns` has no effect. Raise `task.maxRecursionDepth` to `2` to let your agents delegate.
+
+## Return a structured result
+
+Give the agent an `output` schema when a script or another agent consumes its answer:
+
+```md
+---
+name: api-reviewer
+description: Review API changes for compatibility, missing tests, and contract drift.
+tools: read, grep, glob
+structured: true
+output:
+  properties:
+    verdict:
+      enum: [compatible, breaking]
+    summary:
+      type: string
+  optionalProperties:
+    findings:
+      elements:
+        properties:
+          file_path:
+            type: string
+          body:
+            type: string
+---
+```
+
+The agent then returns an object that omp checks against the schema, instead of a prose message. Without `structured: true`, the schema applies only when the `task.structured` setting is on.
+
+## Start from a bundled agent
+
+omp ships with `task`, `sonic`, `scout`, `reviewer`, and `security-reviewer`. To copy their definitions to disk as a starting point:
+
+```sh
+omp agents unpack            # into ~/.omp/agent/agents
+omp agents unpack --project  # into .omp/agents
+```
+
+Add `--force` to overwrite files that exist. Delete the copies you do not change. Each one you keep replaces the bundled agent of the same name, and stops receiving updates.
+
+## Troubleshooting
+
+| Symptom | Fix |
+|---|---|
+| The agent is missing from `/agents` | Press `Ctrl+R`. Check that the file ends in `.md`, sits directly in an `agents` folder, and has both `name` and `description`. A file with broken frontmatter is skipped. |
+| **Unknown agent "name". Available: ...** | The name does not match exactly. Names are case-sensitive. |
+| The wrong definition runs | `/agents` shows the file that won. Look for the same `name` in a project or user folder. |
+| omp does not pick the agent on its own | Ask for it by name, and make the `description` say what sets it apart. Check that it is enabled in `/agents`. |
+| The model does not resolve | Check that the model or the role in `model` is set up and signed in. List more than one model for a fallback. |
+| The agent cannot use a tool | Add the tool's exact name to `tools`. |
+| The agent cannot delegate | Set `spawns`, and raise `task.maxRecursionDepth` above `1`. |
+| A plugin's agent does not appear | Run `/reload-plugins`. |
+
+## Related
+
+- [Subagents](/docs/subagents): delegate work and watch agents run.
+- [Models & roles](/docs/roles): define the roles that `model` points at.
+- [Skills](/docs/skills): instructions an agent can load with `autoload-skills`.
+- [Built-in tools](/docs/tools): the names you can put in `tools`.
