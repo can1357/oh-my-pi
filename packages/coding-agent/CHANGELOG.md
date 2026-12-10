@@ -167,6 +167,7 @@
 - A structured subagent that the user, its parent or an extension stops is no longer reminded or notified into running again: it ends aborted ([#22397](https://github.com/can1357/oh-my-pi/pull/22397) by [@Dangerboi](https://github.com/Dangerboi))
 - A structured subagent's string result that looks like JSON but already fits a string schema is kept as written instead of being decoded into a schema violation ([#22397](https://github.com/can1357/oh-my-pi/pull/22397) by [@Dangerboi](https://github.com/Dangerboi))
 - A structured subagent's string result that looks like JSON is kept as written when it already fits the schema, such as a string schema or one accepting strings and arrays, instead of being decoded into a violation or an array ([#22397](https://github.com/can1357/oh-my-pi/pull/22397) by [@Dangerboi](https://github.com/Dangerboi))
+- Sections a subagent `yield`s after a complete result (once a steer, a message or a background result reopened the run) now replace that result instead of being dropped, and a data-less finalize no longer folds in sections sent before it ([#22458](https://github.com/can1357/oh-my-pi/pull/22458) by [@Dangerboi](https://github.com/Dangerboi))
 
 ## [19.4.11] - 2026-12-10
 
