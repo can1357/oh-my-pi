@@ -229,10 +229,11 @@ identified by `purpose`.
 
 - `duration` / `ttft`: request wall time and time to first token, in ms.
 - `judgment`: a native judge query (TypeSafe jev and other judgment APIs).
-  `state` is the `sha256` of the canonical state, which is `states.id` in the
-  judgment answer cache (`~/.omp/cache/judgment-cache.db`): that database holds
-  the state text once and, under `oracle(state, model, name)`, each question's
-  rendered instructions, criteria, and full answer. `answers` keeps the headline
+  `state` is the `sha256` of the canonical state. The judgment answer cache
+  (`~/.omp/cache/judgment-cache.db`) stores its compressed text once under
+  `judgment_state.hash`. Each `judgment_answer` links that state to the model,
+  the rendered `judgment_question` (instructions and criteria), and its full answer.
+  `answers` keeps the headline
   of each answer the request produced, by question id: a noul's probability of
   yes, `[label, confidence]` for a choice, `[score, confidence]` for a score,
   `[top, bottom, left, right, confidence]` for a box. `cached` counts questions
