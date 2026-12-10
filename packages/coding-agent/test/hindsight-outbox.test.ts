@@ -63,7 +63,7 @@ afterEach(async () => {
 	await temp.remove();
 });
 
-function fixture(overrides: Record<string, unknown> = {}, sessionId = "session-a") {
+function fixture(overrides: Record<string, unknown> = {}, sessionId = "session-a", entries: unknown[] = []) {
 	const settings = Settings.isolated({
 		"memory.backend": "hindsight",
 		"hindsight.apiUrl": server.url.origin,
@@ -80,7 +80,7 @@ function fixture(overrides: Record<string, unknown> = {}, sessionId = "session-a
 	const session = {
 		sessionId,
 		settings,
-		sessionManager: { getCwd: () => "/projects/alpha", getEntries: () => [] },
+		sessionManager: { getCwd: () => "/projects/alpha", getEntries: () => entries },
 		getHindsightSessionState: () => current,
 		setHindsightSessionState: (next: HindsightSessionState | undefined) => {
 			const previous = current;
@@ -155,6 +155,16 @@ function eventWithContent(pending: OutboxEvent[], content: string): OutboxEvent 
 
 const quarantined = (event: OutboxEvent) => path.join(quarantineDir(), `${event.id}.json`);
 
+/** A session-end transcript snapshot of `documentId`, as `retainSession` persists it. */
+const snapshot = (documentId: string, content: string) => ({
+	sessionId: "session-a",
+	documentId,
+	content,
+	context: "omp",
+	tags: [],
+	timestamp: new Date(),
+});
+
 async function refusals(...contents: string[]) {
 	status = 400;
 	const host = fixture();
@@ -210,6 +220,170 @@ describe("Hindsight retain outbox", () => {
 		expect(accepted[0].update_mode).toBe("replace");
 		expect(Date.parse(accepted[0].timestamp)).toBe(Date.parse(original.timestamp));
 		expect(await events()).toEqual([]);
+	});
+
+	it("drains a remaining-turn transcript kept by a shutdown abort from the next session, once", async () => {
+		const entries: unknown[] = [
+			{ type: "message", message: { role: "user", content: "question 1" } },
+			{ type: "message", message: { role: "assistant", content: [{ type: "text", text: "answer 1" }] } },
+		];
+		// The state starts tracking before the turn lands, then the turn arrives.
+		const tracked: unknown[] = [];
+		const first = fixture({ "hindsight.autoRetain": true, "hindsight.retainEveryNTurns": 1 }, "session-a", tracked);
+		tracked.push(...entries);
+
+		// Stall the direct send at the server, then abort it as the shutdown budget does.
+		const requested = Promise.withResolvers<void>();
+		gate = Promise.withResolvers<void>().promise;
+		onRequest = () => requested.resolve();
+		const cancel = new AbortController();
+		const retaining = first.state.retainRemainingTurns(cancel.signal);
+		await requested.promise;
+		cancel.abort();
+		await retaining;
+		onRequest = undefined;
+		gate = undefined;
+
+		const [persisted] = await events();
+		expect(persisted.documentId).toBe("session-a");
+		expect(persisted.content).toContain("question 1");
+		expect(persisted.content).toContain("answer 1");
+		first.state.dispose();
+
+		// A fresh session with the same transcript adds no turn; startup drains the kept payload.
+		const next = fixture({ "hindsight.autoRetain": true, "hindsight.retainEveryNTurns": 1 }, "session-a", entries);
+		await hindsightBackend.start({
+			session: next.session as unknown as AgentSession,
+			settings: next.settings,
+			modelRegistry: undefined!,
+			agentDir: temp.path(),
+			taskDepth: 0,
+		});
+		const resumed = next.session.getHindsightSessionState()!;
+		await resumed.flushRetainQueue();
+		expect(accepted).toHaveLength(1);
+		expect(accepted[0].document_id).toBe("session-a");
+		expect(accepted[0].content).toContain("question 1");
+		expect(accepted[0].update_mode).toBe("replace");
+		expect(await events()).toEqual([]);
+
+		const sent = requests.length;
+		await resumed.flushRetainQueue();
+		expect(requests).toHaveLength(sent);
+	});
+
+	it("re-drains a shutdown snapshot persisted while a flush already snapshotted the outbox", async () => {
+		const host = fixture({ "hindsight.autoRetain": true, "hindsight.retainEveryNTurns": 1 });
+		await host.retain("before-flush", "written before the snapshot");
+
+		const stall = Promise.withResolvers<void>();
+		const requested = Promise.withResolvers<void>();
+		gate = stall.promise;
+		onRequest = () => requested.resolve();
+		const flushing = host.state.flushRetainQueue();
+		await requested.promise;
+
+		// The direct send is still in flight, but the durable copy lands after the drain's snapshot.
+		await host.state.retainQueue.persistTranscript(snapshot("session-a", "shutdown snapshot"));
+		stall.resolve();
+		onRequest = undefined;
+		gate = undefined;
+		await flushing;
+
+		expect(accepted.map(item => item.content)).toEqual(["written before the snapshot", "shutdown snapshot"]);
+		expect(new Set(accepted.map(item => item.document_id)).size).toBe(2);
+		expect(accepted.map(item => item.document_id)).toContain("session-a");
+		expect(await events()).toEqual([]);
+	});
+
+	it("drains queued last-turn snapshots for different ranges in publication order", async () => {
+		const host = fixture();
+		await host.state.retainQueue.persistTranscript(snapshot("session-a-1-1", "first range"));
+		await host.state.retainQueue.persistTranscript(snapshot("session-a-1-2", "second range"));
+
+		await host.state.flushRetainQueue();
+		expect(accepted.map(item => item.content)).toEqual(["first range", "second range"]);
+		expect(accepted.map(item => item.document_id)).toEqual(["session-a-1-1", "session-a-1-2"]);
+		expect(await events()).toEqual([]);
+	});
+
+	it("replaces a pending stale snapshot with a newer one for the same document", async () => {
+		const host = fixture();
+		await host.state.retainQueue.persistTranscript(snapshot("session-a", "stale snapshot"));
+		await host.state.retainQueue.persistTranscript(snapshot("session-a", "newer snapshot"));
+		expect((await events()).map(event => event.content)).toEqual(["newer snapshot"]);
+
+		await host.state.flushRetainQueue();
+		expect(accepted.map(item => item.content)).toEqual(["newer snapshot"]);
+		expect(accepted[0].document_id).toBe("session-a");
+		expect(await events()).toEqual([]);
+	});
+
+	it("keeps a newer snapshot that replaced the one a drain was delivering, and sends it", async () => {
+		const host = fixture();
+		await host.state.retainQueue.persistTranscript(snapshot("session-a", "stale snapshot"));
+
+		const stall = Promise.withResolvers<void>();
+		const requested = Promise.withResolvers<void>();
+		gate = stall.promise;
+		onRequest = () => requested.resolve();
+		const flushing = host.state.flushRetainQueue();
+		await requested.promise;
+		await host.state.retainQueue.persistTranscript(snapshot("session-a", "newer snapshot"));
+		stall.resolve();
+		onRequest = undefined;
+		gate = undefined;
+		await flushing;
+
+		// Acknowledging the stale send must not delete its replacement, which the re-drain delivers.
+		expect(accepted.map(item => item.content)).toEqual(["stale snapshot", "newer snapshot"]);
+		expect(await events()).toEqual([]);
+	});
+
+	it("makes a concurrent flush wait for the re-drain the in-flight flush starts", async () => {
+		const host = fixture();
+		await host.retain("before-flush", "written before the snapshot");
+
+		const stall = Promise.withResolvers<void>();
+		const requested = Promise.withResolvers<void>();
+		gate = stall.promise;
+		onRequest = () => requested.resolve();
+		const owner = host.state.flushRetainQueue();
+		await requested.promise;
+		await host.state.retainQueue.persistTranscript(snapshot("session-a", "shutdown snapshot"));
+		const waiter = host.state.flushRetainQueue();
+		stall.resolve();
+		onRequest = undefined;
+		gate = undefined;
+
+		// The waiter resolves only after the owner's re-drain delivered the late snapshot.
+		await waiter;
+		expect(accepted.map(item => item.content)).toEqual(["written before the snapshot", "shutdown snapshot"]);
+		expect(await events()).toEqual([]);
+		await owner;
+	});
+
+	it("does not re-drain right after a failed drain, for the owner or a waiter", async () => {
+		const host = fixture();
+		await host.retain("before-flush", "written before the snapshot");
+
+		status = 503;
+		const stall = Promise.withResolvers<void>();
+		const requested = Promise.withResolvers<void>();
+		gate = stall.promise;
+		onRequest = () => requested.resolve();
+		const owner = host.state.flushRetainQueue();
+		await requested.promise;
+		// Published mid-drain: an immediate re-drain would retry the outage before its backoff.
+		await host.state.retainQueue.persistTranscript(snapshot("session-a", "shutdown snapshot"));
+		const waiter = host.state.flushRetainQueue();
+		stall.resolve();
+		onRequest = undefined;
+		gate = undefined;
+		await Promise.all([owner, waiter]);
+
+		expect(requests).toHaveLength(1);
+		expect(await events()).toHaveLength(2);
 	});
 
 	it("deduplicates a retried call, but not a distinct call or a reused call id with new content", async () => {
