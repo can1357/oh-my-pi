@@ -243,6 +243,12 @@ interface TextScan {
 	output: string | undefined;
 }
 
+/** History and short-lived tool/stream batches age their scans independently. */
+interface BatchScans {
+	entries: Map<string, TextScan>;
+	generation: number;
+}
+
 interface RegexScanMemo {
 	text: string;
 	revision: number;
@@ -354,12 +360,9 @@ export class SecretObfuscator {
 	readonly #rawProbeDetector: RegExp | undefined;
 	readonly #caselessProbeDetector: RegExp | undefined;
 
-	/** Per-string results kept across batches; only read and written while a {@link batch} is open. */
-	readonly #scans = new Map<string, TextScan>();
-	/** Whether a {@link batch} is open. */
-	#inBatch = false;
-	/** Outermost batches started so far; stamps {@link TextScan.batch}. */
-	#batchCount = 0;
+	readonly #historyScans: BatchScans = { entries: new Map(), generation: 0 };
+	readonly #transientScans: BatchScans = { entries: new Map(), generation: 0 };
+	#batchScans: BatchScans | undefined;
 	/** Shared-values {@link SecretValueSet.contentKey} → epoch, so equal sets from different batches share memoized outputs. */
 	readonly #epochByContent = new Map<string, number>();
 	#epochCount = 0;
@@ -901,17 +904,18 @@ export class SecretObfuscator {
 	obfuscate(text: string, sharedRegexSecretValues?: ReadonlySet<string>): string {
 		if (!this.obfuscates()) return text;
 		const sharedValues = sharedRegexSecretValues ?? EMPTY_SECRET_VALUES;
-		if (!this.#inBatch) return this.#obfuscateNow(text, sharedValues);
+		const batch = this.#batchScans;
+		if (!batch) return this.#obfuscateNow(text, sharedValues);
 		const epoch = this.#sharedEpoch(sharedValues);
 		const revision = this.#revision.value;
-		const memo = this.#scans.get(text);
+		const memo = batch.entries.get(text);
 		if (memo !== undefined && memo.outputRevision === revision && memo.outputEpoch === epoch) {
-			memo.batch = this.#batchCount;
+			memo.batch = batch.generation;
 			return memo.output!;
 		}
 		const result = this.#obfuscateNow(text, sharedValues);
 		// A call that minted is recomputed next time: its result may differ once the mint is known.
-		const scan = this.#scans.get(text);
+		const scan = batch.entries.get(text);
 		if (scan !== undefined && epoch !== undefined && this.#revision.value === revision) {
 			scan.output = result;
 			scan.outputRevision = revision;
@@ -1022,20 +1026,23 @@ export class SecretObfuscator {
 	 * list) so each string is scanned once for both. Per-string scans and
 	 * outputs carry to later batches, so history re-sent every request is not
 	 * rescanned; strings no batch read for {@link SCAN_RETENTION_BATCHES}
-	 * batches are dropped. Nested calls join the outer batch.
+	 * batches of their own kind are dropped. In particular, tool and stream
+	 * batches between provider requests cannot evict the history. Nested calls
+	 * join the outer batch (including a single settled assistant stream turn).
 	 */
-	batch<T>(run: () => T): T {
-		if (this.#inBatch) return run();
-		this.#inBatch = true;
-		this.#batchCount++;
+	batch<T>(run: () => T, kind: "history" | "transient" = "transient"): T {
+		if (this.#batchScans) return run();
+		const batch = kind === "history" ? this.#historyScans : this.#transientScans;
+		this.#batchScans = batch;
+		batch.generation++;
 		try {
 			return run();
 		} finally {
-			this.#inBatch = false;
-			if (this.#batchCount % SCAN_RETENTION_BATCHES === 0) {
-				const oldest = this.#batchCount - SCAN_RETENTION_BATCHES;
-				for (const [text, scan] of this.#scans) {
-					if (scan.batch <= oldest) this.#scans.delete(text);
+			this.#batchScans = undefined;
+			if (batch.generation % SCAN_RETENTION_BATCHES === 0) {
+				const oldest = batch.generation - SCAN_RETENTION_BATCHES;
+				for (const [text, scan] of batch.entries) {
+					if (scan.batch <= oldest) batch.entries.delete(text);
 				}
 			}
 		}
@@ -1646,15 +1653,23 @@ export class SecretObfuscator {
 		return this.#collectStandalone(text).values;
 	}
 
+	/** Collect shared values and report whether this text could change at the current revision. */
+	collectTextForObfuscation(text: string, shared: SecretValueSet): boolean {
+		const { values, literalFree } = this.#collectStandalone(text);
+		for (const value of values) shared.add(value);
+		return values.size !== 0 || !literalFree;
+	}
+
 	/**
 	 * Raw regex scan and literal check for `text`, shared by every collection
 	 * and redaction of the same string within a {@link batch}.
 	 */
 	#scanText(text: string): TextScan {
 		const literalVersion = this.#literalVersion;
-		const cached = this.#inBatch ? this.#scans.get(text) : undefined;
-		if (cached !== undefined) {
-			cached.batch = this.#batchCount;
+		const batch = this.#batchScans;
+		const cached = batch?.entries.get(text);
+		if (batch && cached !== undefined) {
+			cached.batch = batch.generation;
 			if (cached.literalVersion !== literalVersion) {
 				cached.literalVersion = literalVersion;
 				cached.literalFree = this.#isLiteralFree(text);
@@ -1665,7 +1680,7 @@ export class SecretObfuscator {
 		const mayNeedRedaction = this.#mayNeedRedaction(text);
 		const rawValues = this.#collectRegexSecretValues(text, mayNeedRedaction);
 		const scan: TextScan = {
-			batch: this.#batchCount,
+			batch: batch?.generation ?? 0,
 			initialValues: rawValues.size === 0 ? NO_VALUES : [...rawValues],
 			literalVersion,
 			literalFree: !mayNeedRedaction || this.#isLiteralFree(text),
@@ -1675,7 +1690,7 @@ export class SecretObfuscator {
 			outputEpoch: -1,
 			output: undefined,
 		};
-		if (this.#inBatch) this.#scans.set(text, scan);
+		batch?.entries.set(text, scan);
 		return scan;
 	}
 
@@ -1689,13 +1704,15 @@ export class SecretObfuscator {
 		const scan = this.#scanText(text);
 		if (scan.initialValues.length === 0 && scan.literalFree)
 			return { values: EMPTY_SECRET_VALUES, literalFree: true };
-		const values = new Set(scan.initialValues);
 		const reusable =
-			this.#inBatch && this.#currentRegexSecretValues.size === 0 && this.#sharedRegexSecretValues.size === 0;
+			this.#batchScans !== undefined &&
+			this.#currentRegexSecretValues.size === 0 &&
+			this.#sharedRegexSecretValues.size === 0;
 		if (reusable && scan.collectedValues !== undefined && scan.collectedRevision === this.#revision.value) {
 			return { values: new Set(scan.collectedValues), literalFree: scan.literalFree };
 		}
 		const revision = this.#revision.value;
+		const values = new Set(scan.initialValues);
 		// Add regex values that only appear once replace-mode literals and regexes are applied.
 		this.#applyReplaceLiteralsCollectingRegexValues(text, values);
 		if (reusable && this.#revision.value === revision) {
