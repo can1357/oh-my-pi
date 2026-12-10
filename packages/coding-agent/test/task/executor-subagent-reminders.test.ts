@@ -21,7 +21,8 @@ import {
 import type { AgentDefinition } from "@oh-my-pi/pi-coding-agent/task/types";
 import { YieldTool } from "@oh-my-pi/pi-coding-agent/tools/yield";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
-import { logger } from "@oh-my-pi/pi-utils";
+import submitReminderTemplate from "../../src/prompts/system/subagent-yield-reminder.md" with { type: "text" };
+import { logger, prompt } from "@oh-my-pi/pi-utils";
 import { createSessionDefaults } from "../helpers/session-defaults";
 
 interface PromptCtx {
@@ -581,7 +582,28 @@ describe("runSubprocess", () => {
 			expect(reminder).not.toContain("**Yield success**");
 			expect(reminder).not.toContain("incremental section");
 		}
+		expect(texts[1]).toContain("**Yield an item**");
 		expect(texts[3]).toContain("This is the last reminder");
+		expect(texts[3]).toContain("Only one more `yield` is accepted");
+		expect(texts[3]).toContain("numbered `key`");
+		expect(texts[3]).not.toContain("every remaining");
+		expect(texts[3]).not.toContain("per item not yet submitted");
+	});
+
+	it("tells a workpool worker at a budget stop that one keyed yield is accepted, and others a terminal one", () => {
+		const render = (workPool: boolean) =>
+			prompt.render(submitReminderTemplate, {
+				retryCount: 3,
+				maxRetries: 3,
+				budgetStop: true,
+				structured: true,
+				workPool,
+			});
+		const pooled = render(true);
+		expect(pooled).toContain("numbered `key`");
+		expect(pooled).toContain("only one more `yield` is accepted");
+		expect(pooled).not.toContain("Terminal `yield` only");
+		expect(render(false)).toContain("Terminal `yield` only: report in `data`, `type` omitted.");
 	});
 
 	it("surfaces abort reason when yield reports aborted status", async () => {
