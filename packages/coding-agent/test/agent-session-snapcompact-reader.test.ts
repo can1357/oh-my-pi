@@ -7,6 +7,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import type { AssistantMessage, Message, Model } from "@oh-my-pi/pi-ai";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
+import { setRuntimeProviderRule } from "@oh-my-pi/pi-catalog/compat/cascade";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
@@ -349,6 +350,17 @@ describe("snapcompact archive read by another model", () => {
 		const geminiText = requestContent(mock.calls.at(-1)?.context.messages).text;
 		expect(geminiText).toContain("up to 93 rows tall");
 		expect(geminiText).not.toContain("128 rows tall");
+		// Updating the cascade cutoff for a custom provider must invalidate `#shapedViewKey` for the same reader.
+		await session.setModel(gemma);
+		setRuntimeProviderRule("google-custom", { "snapcompact-dense-max-frame-size": 1568 });
+		try {
+			await session.prompt("After cutoff.");
+			const updatedGemmaText = requestContent(mock.calls.at(-1)?.context.messages).text;
+			expect(updatedGemmaText).toContain("up to 93 rows tall");
+			expect(updatedGemmaText).not.toContain("128 rows tall");
+		} finally {
+			setRuntimeProviderRule("google-custom", undefined);
+		}
 	});
 
 	it("keeps reasoning from an alias that newly points at Claude after a side request warmed it under GPT", async () => {
