@@ -876,6 +876,22 @@ describe("YieldTool", () => {
 			);
 		});
 
+		it("tells a strict run that data past its schema retries fails the run", async () => {
+			const tool = makeTool(TOKEN_SCHEMA, { outputSchemaMode: "strict" });
+			await expectRetryLadder(
+				() => tool.execute("call-short", { data: { token: "ab" } }),
+				"before the run is set to fail with a schema violation",
+			);
+			const recorded = await tool.execute("call-over", { data: { token: "ab" } });
+			expect(recorded.details).toMatchObject({ data: { token: "ab" }, status: "success", schemaOverridden: true });
+			expect(recorded.content).toEqual([
+				{
+					type: "text",
+					text: "Result recorded after 4 failed attempt(s), but it fails the schema: unless a later yield replaces it, the run fails with a schema violation.",
+				},
+			]);
+		});
+
 		it("inlines $defs/$ref output schemas and still validates the original at runtime", async () => {
 			const tool = makeTool({
 				$defs: {
