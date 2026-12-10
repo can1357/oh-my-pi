@@ -173,6 +173,11 @@ export class LiveCommandController {
 					this.#finish(session, error);
 					notifyRemote(() => remote?.onEnd?.(error));
 				},
+				onReferenceError: error => {
+					if (this.#visualizer !== visualizer) return;
+					// `warn` flattens the message to one sanitized line.
+					visualizer.warn(`Could not add the pasted text: ${error.message}`);
+				},
 			},
 		};
 		let session: LiveSessionController;
@@ -255,6 +260,11 @@ export class LiveCommandController {
 					void this.stop().catch(cause => this.#ctx.showError(toError(cause).message));
 				},
 				onToggleMute: () => this.#session?.toggleMute(),
+				onReference: text => {
+					if (this.#session?.addReference(text)) return true;
+					visualizer.warn("Not connected yet: nothing was added to the call");
+					return false;
+				},
 				stopKeys,
 			}),
 		);

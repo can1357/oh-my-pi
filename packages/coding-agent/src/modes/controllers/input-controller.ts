@@ -20,7 +20,7 @@ import {
 	shiftImageAtoms,
 } from "../../atoms";
 import { type DetectedSecretSpan, detectPastedSecrets, isUnsafeSecretName } from "../../secrets/detect";
-import { generateEphemeralSecretId, normalizeSecretId } from "../../secrets/id";
+import { allocateEphemeralSecretId, normalizeSecretId } from "../../secrets/id";
 import { cfgSecretsEnabled, isSecretsPasteEnabled } from "../../secrets/settings";
 import type { AutocompleteProvider, SlashCommand } from "../../autocomplete/autocomplete";
 import { expandEmoticons } from "../../autocomplete/emoji";
@@ -579,13 +579,8 @@ export class InputController {
 						atom = { type: "secret", id };
 						this.ctx.showStatus(`Saved secret @s:${id}`);
 					} else {
-						let ephemeralId = generateEphemeralSecretId(activeIds);
-						while (store?.has(ephemeralId)) {
-							activeIds.add(ephemeralId);
-							ephemeralId = generateEphemeralSecretId(activeIds);
-						}
+						const ephemeralId = allocateEphemeralSecretId(activeIds, store);
 						const { n } = await session.registerNamedSecret(ephemeralId, span.value, { ephemeral: true });
-						activeIds.add(ephemeralId);
 						atom = { type: "secret", id: ephemeralId, n, ephemeral: true };
 						this.ctx.showStatus(`Protected as ephemeral ${numberedChipLabel(lock, n ?? 1)} (this session only)`);
 					}

@@ -242,36 +242,48 @@ function formField(
 	return { rows, controlAt };
 }
 
-/** A single-line text field: prompt, the text around an inverted caret cell, scrolled to keep the caret shown. */
+/**
+ * A single-line text field: prompt, the text around an inverted caret cell, scrolled to keep the caret shown.
+ * Graphemes are found around the caret only, so a paint costs the visible width, not the text's length.
+ */
 export function inputLine(text: string, cursor: number, width: number, prompt = "> "): string {
 	const room = width - visibleWidth(prompt);
 	if (room <= 0) return sliceCells(prompt, 0, width).text;
 	const at = Math.max(0, Math.min(cursor, text.length));
-	const atEnd = at >= text.length;
-	const shown = atEnd ? `${text} ` : text;
-	// Keep the caret inside the window: drop leading cells until it fits.
-	const graphemes = [...segmentGraphemes(shown)];
-	let caret = graphemes.findIndex(g => g.index >= at);
-	if (caret < 0) caret = graphemes.length - 1;
-	let start = 0;
-	const widthOf = (from: number, to: number): number => {
-		let cells = 0;
-		for (let i = from; i < to; i++) cells += visibleWidth(graphemes[i]!.segment);
-		return cells;
-	};
-	while (start < caret && widthOf(start, caret + 1) > room) start++;
-	const before = graphemes
-		.slice(start, caret)
-		.map(g => g.segment)
-		.join("");
-	const under = graphemes[caret]?.segment ?? " ";
-	const after = graphemes
-		.slice(caret + 1)
-		.map(g => g.segment)
-		.join("");
-	const beforeWidth = visibleWidth(before);
+	const shown = at >= text.length ? `${text} ` : text;
+	const graphemes = segmentGraphemes(shown);
+	// The caret sits on the first grapheme starting at or after `at` (the last one when none does).
+	const holding = graphemes.containing(at)!;
+	const caret =
+		holding.index === at ? holding : (graphemes.containing(holding.index + holding.segment.length) ?? holding);
+	const under = caret.segment;
 	const underWidth = visibleWidth(under);
-	const tail = sliceCells(after, 0, Math.max(0, room - beforeWidth - underWidth), true).text;
+	// Keep the caret inside the window: take graphemes before it while they fit.
+	let start = caret.index;
+	let cells = underWidth;
+	while (start > 0) {
+		const previous = graphemes.containing(start - 1)!;
+		const previousWidth = visibleWidth(previous.segment);
+		if (cells + previousWidth > room) break;
+		cells += previousWidth;
+		start = previous.index;
+	}
+	const before = shown.slice(start, caret.index);
+	const beforeWidth = visibleWidth(before);
+	const tailRoom = Math.max(0, room - beforeWidth - underWidth);
+	const tailStart = caret.index + under.length;
+	// The tail needs the text up to the first grapheme that overflows; slicing keeps escape
+	// sequences from past the cut, so text holding any after the caret is sliced whole.
+	let tailEnd = shown.length;
+	if (!shown.includes("\x1b", tailStart)) {
+		tailEnd = tailStart;
+		for (let seen = 0; tailEnd < shown.length && seen <= tailRoom;) {
+			const next = graphemes.containing(tailEnd)!;
+			seen += visibleWidth(next.segment);
+			tailEnd = next.index + next.segment.length;
+		}
+	}
+	const tail = sliceCells(shown.slice(tailStart, tailEnd), 0, tailRoom, true).text;
 	const line = `${before}\x1b[7m${under}\x1b[27m${tail}`;
 	return prompt + line + spaces(Math.max(0, room - (beforeWidth + underWidth + visibleWidth(tail))));
 }

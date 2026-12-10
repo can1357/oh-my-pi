@@ -13,6 +13,7 @@ import {
 	type CustomMessage,
 	LIVE_DELEGATION_MESSAGE_TYPE,
 	LIVE_ENDED_MESSAGE_TYPE,
+	LIVE_REFERENCE_MESSAGE_TYPE,
 	type HookMessage,
 	type FileMentionMessage,
 	isUserInvokedSkillPrompt,
@@ -30,6 +31,7 @@ export {
 	DEFAULT_CUSTOM_MESSAGE_TYPE,
 	LIVE_DELEGATION_MESSAGE_TYPE,
 	LIVE_ENDED_MESSAGE_TYPE,
+	LIVE_REFERENCE_MESSAGE_TYPE,
 	type CustomMessageContent,
 	type CustomMessagePayload,
 	type NormalizedCustomMessagePayload,
@@ -64,12 +66,13 @@ import {
 import { convertMessageToLlm } from "@oh-my-pi/pi-agent-core/compaction/messages";
 import type { AssistantMessage, ImageContent, Message, Model, TextContent, UserMessage } from "@oh-my-pi/pi-ai";
 import { copyPerCallContextMessage } from "@oh-my-pi/pi-ai/utils/block-symbols";
-import { isRecord, logger, prompt } from "@oh-my-pi/pi-utils";
+import { escapeXmlText, isRecord, logger, prompt } from "@oh-my-pi/pi-utils";
 import { COLLAB_PROMPT_MESSAGE_TYPE, type RichText } from "@oh-my-pi/pi-wire";
 import { readerIncludesThinking } from "@oh-my-pi/snapcompact";
 import { richTextToLlmText } from "../atoms/format";
 import type { SecretObfuscator } from "../secrets/obfuscator";
 import liveEndedTemplate from "../live/prompts/live-ended.md" with { type: "text" };
+import liveReferenceAgentTemplate from "../live/prompts/live-reference-agent.md" with { type: "text" };
 import voiceRequestTemplate from "../live/prompts/voice-request.md" with { type: "text" };
 import userInterjectionTemplate from "../prompts/steering/user-interjection.md" with { type: "text" };
 import { cleanTinyMessage, formatTitleConversationContext, type TitleConversationTurn } from "../tiny/message-preproc";
@@ -1307,6 +1310,12 @@ function convertOne(m: AgentMessage, interruptedNext: boolean, obfuscator?: Secr
 					content: prompt.render(voiceRequestTemplate, { request: m.content }),
 				});
 				return converted ? [converted] : [];
+			}
+			// Pasted text is someone else's words, like an IRC message: a user turn, never developer or system
+			// authority, escaped so it cannot close its container or mimic harness tags.
+			if (m.customType === LIVE_REFERENCE_MESSAGE_TYPE && typeof m.content === "string") {
+				const text = prompt.render(liveReferenceAgentTemplate, { text: escapeXmlText(m.content) });
+				return [{ role: "user", content: [{ type: "text", text }], attribution: "agent", timestamp: m.timestamp }];
 			}
 			const split = convertImageBearingCustomMessage(m);
 			if (split) return split;

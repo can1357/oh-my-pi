@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Single-line input fields stay responsive with very long text, such as a large paste, instead of slowing down on every redraw ([#22241](https://github.com/can1357/oh-my-pi/pull/22241) by [@brotherlymite](https://github.com/brotherlymite))
 ## [19.4.11] - 2026-12-10
 
 ### Fixed

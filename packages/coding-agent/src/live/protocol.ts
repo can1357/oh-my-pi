@@ -225,8 +225,8 @@ function utf8ByteLength(codePoint: number): number {
 	return 4;
 }
 
-/** Split context into character-safe chunks of at most 500 UTF-8 bytes. */
-export function chunkLiveContext(text: string): string[] {
+/** Split context into character-safe chunks of at most `maxBytes` UTF-8 bytes (by default the 500-byte limit). */
+export function chunkLiveContext(text: string, maxBytes = CONTEXT_CHUNK_BYTES): string[] {
 	if (text.length === 0) return [""];
 
 	const chunks: string[] = [];
@@ -238,7 +238,7 @@ export function chunkLiveContext(text: string): string[] {
 		if (codePoint === undefined) break;
 		const characterLength = codePoint > 0xffff ? 2 : 1;
 		const characterBytes = utf8ByteLength(codePoint);
-		if (chunkBytes + characterBytes > CONTEXT_CHUNK_BYTES) {
+		if (chunkBytes + characterBytes > maxBytes) {
 			chunks.push(text.slice(chunkStart, index));
 			chunkStart = index;
 			chunkBytes = 0;
@@ -248,4 +248,20 @@ export function chunkLiveContext(text: string): string[] {
 	}
 	chunks.push(text.slice(chunkStart));
 	return chunks;
+}
+
+/**
+ * Split `body` into appends that each open with `label(part, parts)` and a newline, within 500 UTF-8 bytes,
+ * so no append can begin with text from `body`. `label` must not grow while its numbers keep their digit count.
+ */
+export function chunkLabeledLiveContext(body: string, label: (part: number, parts: number) => string): string[] {
+	const budget = (parts: number) => CONTEXT_CHUNK_BYTES - Buffer.byteLength(label(parts, parts)) - 1;
+	let parts = 1;
+	let chunks = chunkLiveContext(body, budget(parts));
+	// Re-split until the last part's label, the widest, was the one budgeted for.
+	while (chunks.length > parts && (parts === 1 || String(chunks.length).length > String(parts).length)) {
+		parts = chunks.length;
+		chunks = chunkLiveContext(body, budget(parts));
+	}
+	return chunks.map((chunk, index) => `${label(index + 1, chunks.length)}\n${chunk}`);
 }
