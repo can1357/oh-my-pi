@@ -283,7 +283,7 @@ omp -p --no-tools --output-schema schema.json "Classify this change: $(git diff)
   `yield` event (`tool_execution_end` with `toolName: "yield"`, `isError: false`
   and `details.status: "success"`), valid only at exit status `0`. When that event
   is a section (`type` is a list) or carries no `data`, the model answered in
-  sections, and the result is their assembly, which text mode prints.
+  sections: the result is their assembly, which only text mode prints.
 - A model that stops without calling `yield` gets up to three reminders; the last
   one forces the tool.
 
