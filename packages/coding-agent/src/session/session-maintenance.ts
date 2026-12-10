@@ -73,6 +73,7 @@ import { transcriptDigest } from "@oh-my-pi/pi-ai/providers/antigravity-cli/reco
 import { replaysNativeResponsesHistory } from "@oh-my-pi/pi-ai/providers/openai-shared";
 import { openAIResponsesReplaysNativeHistory } from "@oh-my-pi/pi-ai/providers/openai-responses-state";
 import { sendsImageInputOnWire } from "@oh-my-pi/pi-ai/providers/vision-guard";
+import { resolveSnapcompactDenseMaxFrameSize } from "@oh-my-pi/pi-catalog/compat/image-tokenization";
 import { resolvePromptCacheLookback } from "@oh-my-pi/pi-catalog/compat/prompt-cache-lookback";
 import { modelsAreEqual, routedModelsAreEqual } from "@oh-my-pi/pi-catalog/models";
 import type { CatalogPolicyInputs } from "@oh-my-pi/pi-catalog/types";
@@ -6439,10 +6440,10 @@ export class SessionMaintenance {
 	}
 
 	/** What decides `model`'s re-shaped views: its wire, identity, reasoning policy, configured shape, the shape
-	 *  setting and its budgets. */
+	 *  setting, its dense-foveation cutoff and its budgets. */
 	#shapedViewKey(model: Model): string {
 		const shapeSetting = cfgSnapcompactShape.get(this.#host.settings);
-		return `reader|${model.api}|${model.provider}/${model.id}|${snapcompact.readerIncludesThinking(model)}|${JSON.stringify(model.snapcompactShape ?? null)}|${shapeSetting}|${this.#archiveTextBudget(model)}|${snapcompact.frameDataBytesBudget(model)}|${snapcompact.providerFrameBudget(model)}`;
+		return `reader|${model.api}|${model.provider}/${model.id}|${snapcompact.readerIncludesThinking(model)}|${JSON.stringify(model.snapcompactShape ?? null)}|${shapeSetting}|${resolveSnapcompactDenseMaxFrameSize(model) ?? ""}|${this.#archiveTextBudget(model)}|${snapcompact.frameDataBytesBudget(model)}|${snapcompact.providerFrameBudget(model)}`;
 	}
 
 	/**
