@@ -122,7 +122,7 @@ describe("omp -p --no-tools --output-schema", () => {
 		}
 	}, 60_000);
 
-	test("reads a relative schema path from the --cwd directory, like --system-prompt", async () => {
+	test("reads a relative schema path from the --cwd directory", async () => {
 		using temp = TempDir.createSync("omp-output-schema-e2e-cwd-");
 		await Bun.write(temp.join("work", "schema.json"), SCHEMA);
 		const { server } = yieldingProvider({ answer: "42" });
