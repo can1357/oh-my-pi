@@ -3,6 +3,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { fuzzyFind } from "@oh-my-pi/pi-natives";
 import { getProjectDir } from "@oh-my-pi/pi-utils";
+import { isOsJunkName } from "./os-junk";
 
 import {
 	extractAtFilePrefix,
@@ -973,9 +974,11 @@ export class CombinedAutocompleteProvider implements AutocompleteProvider {
 			const suggestions: AutocompleteItem[] = [];
 
 			const lowerSearchPrefix = searchPrefix.toLowerCase();
-			// Skip .git directory
 			const matched = entries.filter(
-				entry => entry.name !== ".git" && entry.name.toLowerCase().startsWith(lowerSearchPrefix),
+				entry =>
+					entry.name !== ".git" &&
+					!isOsJunkName(entry.name) &&
+					entry.name.toLowerCase().startsWith(lowerSearchPrefix),
 			);
 			// Directory flag per match; symlinks are stat'ed concurrently to learn whether
 			// they point at a directory. `null` drops a broken symlink, a file deleted
