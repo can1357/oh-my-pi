@@ -64,14 +64,17 @@ describe("task description agent tool grants", () => {
 		});
 		const line = await agentLines(createSession("/tmp/omp-agent-list-models", settings));
 
-		// Every configured candidate in spawn order: a later one runs when an earlier one is unavailable.
-		expect(line("reviewer")).toContain("(runs on `@slow` = `vendor-a/deep-model:high`, else `vendor-c/backup`)");
-		expect(line("auditor")).toContain("(runs on `@plan` = `vendor-b/planner`)");
+		// Every configured candidate in spawn order: a later one runs when an earlier one is unavailable,
+		// and the caller's own model when none of them is.
+		expect(line("reviewer")).toContain(
+			"(configured models: `@slow` = `vendor-a/deep-model:high`, else `vendor-c/backup`; your model if none is usable)",
+		);
+		expect(line("auditor")).toContain("(configured models: `@plan` = `vendor-b/planner`;");
 		// A selector list is not one role, so no alias label.
-		expect(line("mixer")).toContain("(runs on `vendor-b/planner`, else `vendor-d/direct`)");
+		expect(line("mixer")).toContain("(configured models: `vendor-b/planner`, else `vendor-d/direct`;");
 		// The list does not advertise a `model` override the preflight may reject.
 		expect(line("reviewer")).not.toContain("unless");
 		// An agent without a configured model follows the caller's model: nothing to name.
-		expect(line("task")).not.toContain("runs on");
+		expect(line("task")).not.toContain("configured models");
 	});
 });
