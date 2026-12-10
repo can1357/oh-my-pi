@@ -154,6 +154,25 @@ pub struct VcsCommitDetails {
 	pub author:  VcsCommitAuthor,
 	pub message: String,
 }
+/// Commit log query options.
+#[napi(object)]
+#[derive(Default)]
+pub struct VcsLogOptions {
+	pub rev:   Option<String>,
+	pub base:  Option<String>,
+	pub path:  Option<String>,
+	pub grep:  Option<String>,
+	pub limit: Option<u32>,
+}
+/// Commit log entry.
+#[napi(object)]
+pub struct VcsLogEntry {
+	pub sha:         String,
+	pub short_sha:   String,
+	pub author_name: String,
+	pub date:        String,
+	pub subject:     String,
+}
 /// Per-file line counts.
 #[napi(object)]
 pub struct VcsNumstatEntry {
@@ -381,6 +400,28 @@ impl From<VcsCommitAuthor> for core::CommitAuthor {
 impl From<core::CommitDetails> for VcsCommitDetails {
 	fn from(v: core::CommitDetails) -> Self {
 		Self { sha: v.sha, parents: v.parents, author: v.author.into(), message: v.message }
+	}
+}
+impl From<core::LogEntry> for VcsLogEntry {
+	fn from(v: core::LogEntry) -> Self {
+		Self {
+			sha:         v.sha,
+			short_sha:   v.short_sha,
+			author_name: v.author_name,
+			date:        v.date,
+			subject:     v.subject,
+		}
+	}
+}
+impl From<VcsLogOptions> for core::LogOptions {
+	fn from(v: VcsLogOptions) -> Self {
+		Self {
+			rev:   v.rev,
+			base:  v.base,
+			path:  v.path,
+			grep:  v.grep,
+			limit: v.limit.map_or(30, |n| n as usize),
+		}
 	}
 }
 impl From<core::TreeEntry> for VcsTreeEntry {
@@ -1057,6 +1098,20 @@ impl VcsGitRepo {
 	pub fn log_onelines(&self, count: u32, signal: Option<Unknown>) -> Promise<Vec<String>> {
 		blocking("vcs.logOnelines", self.inner.clone(), signal, move |r| {
 			r.log_onelines(count as usize)
+		})
+	}
+
+	/// Structured commit log with optional range, path, and grep filters.
+	#[napi]
+	pub fn log_commits(
+		&self,
+		options: VcsLogOptions,
+		signal: Option<Unknown>,
+	) -> Promise<Vec<VcsLogEntry>> {
+		let options = options.into();
+		blocking("vcs.logCommits", self.inner.clone(), signal, move |r| {
+			r.log_commits(&options)
+				.map(|v| v.into_iter().map(Into::into).collect())
 		})
 	}
 
