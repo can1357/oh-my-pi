@@ -1275,9 +1275,12 @@ process.stdout.write(JSON.stringify(await github.run(process.cwd(), ["--version"
 
 		it("records the marker and starts no hook when the call is aborted while the worktree add runs, so the next call runs it", async () => {
 			const controller = new AbortController();
-			const repo = Object.getPrototypeOf(vcs.requireGit(fixture.repoRoot));
+			const repo: VcsGitRepo = Object.getPrototypeOf(vcs.requireGit(fixture.repoRoot));
 			const worktreeAdd = repo.worktreeAdd;
-			vi.spyOn(repo, "worktreeAdd").mockImplementation(function (this: unknown, ...args: unknown[]) {
+			vi.spyOn(repo, "worktreeAdd").mockImplementation(function (
+				this: VcsGitRepo,
+				...args: Parameters<VcsGitRepo["worktreeAdd"]>
+			) {
 				controller.abort();
 				return worktreeAdd.apply(this, args);
 			});
@@ -1339,7 +1342,7 @@ process.stdout.write(JSON.stringify(await github.run(process.cwd(), ["--version"
 			});
 			const result = await checkout(319);
 			expect(textOf(result)).toContain(
-				"Warning: post-checkout hook not run (will retry on next pr_checkout): git found no hooks directory",
+				"Warning: post-checkout hook not run (will retry on next pr_checkout): git could not resolve the hooks path",
 			);
 			expect(await readHookLines()).toEqual([]);
 			expect(await pathExists(await markerOf(result))).toBe(true);

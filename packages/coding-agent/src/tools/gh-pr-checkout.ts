@@ -542,7 +542,7 @@ async function settleOwedHook(options: {
 	const hooksDir = isFork ? undefined : await resolveHooksDir(worktreePath, signal);
 	// Git failing to answer says nothing about the PR's hooks: keep the marker so the next call asks again.
 	if (!isFork && !hooksDir) {
-		warnings.push(`post-checkout hook not run${retry}: git found no hooks directory`);
+		warnings.push(`post-checkout hook not run${retry}: git could not resolve the hooks path`);
 		return;
 	}
 	const skipped = isFork
