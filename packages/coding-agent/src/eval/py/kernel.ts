@@ -30,8 +30,9 @@ import {
 	type KernelStartOptions,
 } from "../kernel-base";
 import { type BackendProbeOptions, probeCandidates } from "../probe";
-import { stageRunnerScript } from "../runner-cache";
+import { stageRunnerFiles } from "../runner-cache";
 import { indexPreludeSnippets, samePreludeSnippet } from "../prelude-sync";
+import PIP_TARGET_SCRIPT from "./_omp_pip_target.py" with { type: "text" };
 import { PYTHON_PRELUDE } from "./prelude";
 import RUNNER_SCRIPT from "./runner.py" with { type: "text" };
 import { touchHookEnv } from "../touch-hook/env";
@@ -429,7 +430,7 @@ export class PythonKernel extends BaseKernel {
 		// Logs what each cell, and the Python, Node and Bun it starts, change once the cell names a touch channel
 		// (`PI_TOUCH_SOCK` / `PI_TOUCH_ID`; see ../touch-hook/env.ts).
 		Object.assign(spawnEnv, touchHookEnv(await touchHookDir(), spawnEnv));
-		// Where `%pip` installs when the interpreter refuses installs of its own (PEP 668); see runner.py.
+		// Where `%pip` creates a venv for externally managed interpreters (PEP 668).
 		spawnEnv.PI_PYTHON_PIP_ENVS ??= getPythonPipEnvsDir();
 		spawnEnv.PYTHONUNBUFFERED = "1";
 		spawnEnv.PYTHONIOENCODING = "utf-8";
@@ -440,7 +441,11 @@ export class PythonKernel extends BaseKernel {
 		// memory release would shrink the footprint; an explicit setting in the environment wins.
 		if (process.platform === "darwin") spawnEnv.MallocLargeCache ??= "0";
 
-		const scriptPath = await stageRunnerScript("omp-python-runner", "py", RUNNER_SCRIPT);
+		const runnerDir = await stageRunnerFiles("omp-python-runner", {
+			"runner.py": RUNNER_SCRIPT,
+			"_omp_pip_target.py": PIP_TARGET_SCRIPT,
+		});
+		const scriptPath = path.join(runnerDir, "runner.py");
 		const kernel = new PythonKernel(Snowflake.next(), runtime.pythonPath);
 		const interruptEvent =
 			process.platform === "win32"

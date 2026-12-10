@@ -27,7 +27,7 @@ Wrapper -> host:
   {"type": "done",        "id": ..., "status": "ok"|"error",
                               "executionCount": int, "cancelled": bool}
 
-The runner is intentionally self-contained: no third-party imports, no IPython.
+The runner uses only the standard library, no IPython.
 Magics are translated by a small line-scanner before AST parsing. `print` and
 the trailing-expression echo write plain text to stdout; for images, data
 frames, Markdown objects and large structures they also emit `image`/`view`
@@ -48,7 +48,6 @@ import inspect
 import io
 import itertools
 import json
-import hashlib
 import linecache
 import locale
 import math
@@ -66,6 +65,8 @@ import traceback
 import tokenize
 from pathlib import Path
 from typing import Any, Callable
+
+from _omp_pip_target import PipTarget
 
 # ---------------------------------------------------------------------------
 # Frame writer
@@ -727,16 +728,6 @@ def _magic_pip(args: str) -> None:
         _emit_status("timeout-resume")
 
 
-def _has_pip() -> bool:
-    import importlib.util
-
-    importlib.invalidate_caches()
-    try:
-        return importlib.util.find_spec("pip") is not None
-    except (ImportError, ValueError):
-        return False
-
-
 def _procfs_usable() -> bool:
     # /proc can be missing, unreadable or an empty unmounted directory (some
     # containers and chroots); a mounted procfs lists this process. One
@@ -899,124 +890,11 @@ def _run_guarded_installer(
             proc.wait()
 
 
-def _bootstrap_pip(python: str) -> int:
-    # Environments made by `uv venv` ship without pip. Install it from the
-    # stdlib wheel; where ensurepip is missing or disabled (Debian's system
-    # Python), have uv install it into `python` instead.
-    code = _run_installer([python, "-m", "ensurepip"])
-    uv = shutil.which("uv")
-    if code == 0 or uv is None:
-        return code
-    return _run_installer(
-        [uv, "pip", "install", "pip"],
-        env={**os.environ, "UV_PYTHON": python},
-    )
-
-
-def _pip_env_dir() -> str | None:
-    """The venv `%pip` installs into when this interpreter refuses installs (PEP 668), else None."""
-    root = os.environ.get("PI_PYTHON_PIP_ENVS")
-    if not root or sys.prefix != sys.base_prefix:
-        return None
-    import sysconfig
-
-    if not os.path.isfile(os.path.join(sysconfig.get_path("stdlib"), "EXTERNALLY-MANAGED")):
-        return None
-    # Keyed by the base install, which survives patch upgrades of the same minor version.
-    key = hashlib.sha256(os.path.realpath(sys.base_prefix).encode()).hexdigest()[:12]
-    return os.path.join(root, f"py{sys.version_info[0]}.{sys.version_info[1]}-{key}")
-
-
-def _venv_python(env_dir: str) -> str:
-    if os.name == "nt":
-        return os.path.join(env_dir, "Scripts", "python.exe")
-    return os.path.join(env_dir, "bin", "python")
-
-
-def _activate_pip_env(env_dir: str) -> None:
-    # Puts the venv's site-packages ahead of the system's (and the user site), as
-    # running inside a `--system-site-packages` venv would, so packages it
-    # installs or upgrades win while everything already installed stays importable.
-    import site
-
-    if os.name == "nt":
-        lib = os.path.join(env_dir, "Lib", "site-packages")
-    else:
-        lib = os.path.join(
-            env_dir, "lib", f"python{sys.version_info[0]}.{sys.version_info[1]}", "site-packages"
-        )
-    if lib in sys.path or not os.path.isdir(lib):
-        return
-    start = len(sys.path)
-    site.addsitedir(lib)
-    added = sys.path[start:]
-    del sys.path[start:]
-    system = set(site.getsitepackages())
-    if site.ENABLE_USER_SITE:
-        system.add(site.getusersitepackages())
-    at = next((i for i, entry in enumerate(sys.path) if entry in system), len(sys.path))
-    sys.path[at:at] = added
-
-
-def _create_pip_env(env_dir: str) -> int:
-    # Built beside its final path and renamed into place, so a concurrent kernel
-    # never sees a half-made venv.
-    staging = f"{env_dir}.{os.getpid()}.tmp"
-    shutil.rmtree(staging, ignore_errors=True)
-    os.makedirs(os.path.dirname(env_dir), exist_ok=True)
-    code = _run_installer(
-        [sys.executable, "-m", "venv", "--system-site-packages", "--without-pip", staging]
-    )
-    uv = shutil.which("uv")
-    if code != 0 and uv is not None:
-        # No `venv` module (Debian without python3-venv).
-        shutil.rmtree(staging, ignore_errors=True)
-        code = _run_installer(
-            [uv, "venv", "--quiet", "--system-site-packages", "--python", sys.executable, staging]
-        )
-    if code == 0:
-        try:
-            os.rename(staging, env_dir)
-        except OSError:
-            if not os.path.exists(_venv_python(env_dir)):
-                raise
-    shutil.rmtree(staging, ignore_errors=True)
-    return code
-
-
-def _pip_python(args: str) -> str | None:
-    """The interpreter whose pip `%pip` runs; None after reporting a failure."""
-    env_dir = _pip_env_dir()
-    if env_dir is None:
-        return sys.executable
-    if not os.path.exists(_venv_python(env_dir)):
-        code = _create_pip_env(env_dir)
-        if code != 0:
-            sys.stderr.write(
-                f"%pip: {sys.executable} is externally managed (PEP 668) and the venv for"
-                f" installs could not be created at {env_dir}. Install `uv`, or your"
-                " distribution's python3-venv package, then retry.\n"
-            )
-            _emit_status("pip", args=args, installed=[], exit_code=code)
-            return None
-    _activate_pip_env(env_dir)
-    return _venv_python(env_dir)
+_PIP_TARGET = PipTarget()
+_PIP_TARGET.activate_existing()
 
 
 def _run_pip(argv: list[str], args: str) -> None:
-    python = _pip_python(args)
-    if python is None:
-        return
-    if not _has_pip():
-        code = _bootstrap_pip(python)
-        if code != 0:
-            sys.stderr.write(
-                f"%pip: {python} has no pip and it could not be bootstrapped"
-                " (ensurepip failed and `uv` is not on PATH). Install `uv`, or your distribution's"
-                " python3-pip/python3-venv package, then retry.\n"
-            )
-            _emit_status("pip", args=args, installed=[], exit_code=code)
-            return
     installed_packages: list[str] = []
 
     def scan_pip_line(raw_line: str) -> None:
@@ -1028,7 +906,7 @@ def _run_pip(argv: list[str], args: str) -> None:
                 installed_packages.append(pkg.replace("_", "-"))
 
     scanner = _BoundedLineScanner(_PIP_LINE_SCAN_CHARS, scan_pip_line)
-    returncode = _run_installer([python, "-m", "pip", *argv], scanner.add)
+    returncode = _PIP_TARGET.run(argv, _run_installer, scanner.add)
     scanner.finish()
     if installed_packages:
         import importlib
@@ -1042,13 +920,6 @@ def _run_pip(argv: list[str], args: str) -> None:
     _emit_status(
         "pip", args=args, installed=installed_packages, exit_code=returncode
     )
-
-
-# Packages an earlier kernel installed for this interpreter stay importable.
-_existing_pip_env = _pip_env_dir()
-if _existing_pip_env is not None:
-    _activate_pip_env(_existing_pip_env)
-del _existing_pip_env
 
 
 @line_magic("cd")
