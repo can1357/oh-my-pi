@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [19.4.11] - 2026-12-10
+
 ### Breaking Changes
 
 - A `disabledExtensions` list in a project config or a `--config` file now adds to the global list instead of replacing it, so an extension disabled globally stays disabled there unless that layer lists it in `enabledExtensions`; `disabledExtensions: []` still clears it ([#22389](https://github.com/can1357/oh-my-pi/pull/22389) by [@H4vC](https://github.com/H4vC))
