@@ -737,6 +737,9 @@ fn run_boundary(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>) -> bool {
 		return false;
 	}
 	run.started = true;
+	if vp.parent.is_none() {
+		vp.lineage.set(*vp.lineage, run.id);
+	}
 	if run.explicit_mode {
 		run.restore_mode = Some(vp.mode);
 		let mode = run.mode;
@@ -4090,6 +4093,9 @@ fn retarget_bang(k: &mut Kernel, job_vproc: Vpid, unit: &Unit, stages: &[(Vpid, 
 	}
 	match lone(last_entry) {
 		Some(stage) => {
+			if let Some(unit) = k.units.get_mut(&job_vproc) {
+				unit.pipeline = true;
+			}
 			let bang = &mut k.bangs[i];
 			bang.vproc = last;
 			bang.stage = stage;
@@ -4165,10 +4171,71 @@ fn spawn(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, unit: &Arc<Unit>, op: 
 					// A job of its own: its processes get their own group.
 					super::jobctl::own_job(k, child.vpid);
 				}
-				children.push(child.vpid);
 				let vpid = child.vpid;
-				k.spawned.push(Box::new(child));
 				if info.kind == SpawnKind::Background {
+					use crate::bash::{StdFd, UnitAdmission, UnitStart};
+					let job = k.job_id(cx.store);
+					let text = job_text(k, cx, vp, unit, op.node);
+					let run = k
+						.units
+						.get(&vp.vpid)
+						.map_or_else(|| vp.lineage.run(), |u| u.run);
+					let admission = cx.host.unit_started(&UnitStart {
+						parent: vp.lineage.unit,
+						run,
+						vpid,
+						job,
+						text: BStr::new(&text),
+						detached: child.lineage.detached,
+						std_out: child
+							.fds
+							.iter()
+							.any(|(_, f)| f.std_output() == Some(StdFd::Stdout)),
+						std_err: child
+							.fds
+							.iter()
+							.any(|(_, f)| f.std_output() == Some(StdFd::Stderr)),
+					});
+					match admission {
+						UnitAdmission::Untracked => {},
+						UnitAdmission::Tracked { token, io } => {
+							let stdout = io.stdout.map(FdRef::from_file);
+							let stderr = io.stderr.map(FdRef::from_file);
+							let slots: Vec<_> = child
+								.fds
+								.iter()
+								.filter_map(|(fd, f)| {
+									let replacement = match f.std_output()? {
+										StdFd::Stdout => stdout.as_ref(),
+										StdFd::Stderr => stderr.as_ref(),
+										StdFd::Stdin => None,
+									}?;
+									Some((fd, replacement.clone()))
+								})
+								.collect();
+							for (fd, replacement) in slots {
+								child.fds.set(fd, Some(replacement));
+							}
+							child
+								.lineage
+								.set(crate::bash::Lineage { unit: Some(token), ..*child.lineage }, run);
+							k.units.insert(vpid, super::BackgroundUnit {
+								token,
+								job,
+								parent: vp.lineage.unit,
+								run,
+								pipeline: false,
+							});
+						},
+						UnitAdmission::Refused { mut message } => {
+							message.push(b'\n');
+							vp.out
+								.push_back(PendingWrite { fd: 2, bytes: message, off: 0 });
+							super::jobctl::forget_vproc(k, vpid);
+							vp.status = 1;
+							return Flow::Jump(info.end);
+						},
+					}
 					vp.last_bg = LastBg::new(vpid);
 					// Known by its program's OS pid if the first command it runs
 					// spawns it (bash's subshell `exec`s a lone simple command):
@@ -4179,20 +4246,25 @@ fn spawn(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, unit: &Arc<Unit>, op: 
 						}
 						k.bangs.push(Bang { vproc: vpid, job: vpid, stage });
 					}
-					let job = k.job_id(cx.store);
 					// zsh `&|` / `&!`: disowned at once (no job entry).
 					if op.flags & Op::DISOWN == 0 {
-						let text = job_text(k, cx, vp, unit, op.node);
 						let cwd = vp.cwd.clone();
 						let number = vp.jobs.add(job, vpid, text, control, cwd);
+						if let Some(unit) = k.units.get(&vpid) {
+							cx.host
+								.unit_identified(unit.token, Some(number), None, false);
+						}
 						if vp.parent.is_none() {
 							super::jobctl::started(k, cx, vpid, number);
 						}
 					}
+					k.spawned.push(Box::new(child));
 					k.emit_op(cx, vp, op.node, EventData::Background { job, pid: vpid });
 					vp.status = 0;
 					return Flow::Jump(info.end);
 				}
+				children.push(vpid);
+				k.spawned.push(Box::new(child));
 				k.emit_op(cx, vp, op.node, EventData::Subshell {
 					child:       vpid,
 					script_file: false,
@@ -4205,7 +4277,7 @@ fn spawn(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, unit: &Arc<Unit>, op: 
 			},
 			SpawnKind::Pipeline => {
 				let n = info.stages.len();
-				let tap = cx.host.pipe_tap();
+				let tap = cx.host.pipe_tap(vp.lineage.unit);
 				// `lastpipe` without job control: the last stage runs here. zsh
 				// runs it in the current shell but under sh emulation
 				// (`execcmd_exec`'s `last1 == 2 && input &&

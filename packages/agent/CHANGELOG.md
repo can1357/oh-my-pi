@@ -2,6 +2,23 @@
 
 ## [Unreleased]
 
+## [19.4.10] - 2026-12-09
+
+### Added
+
+- Set `ShakeConfig.thinkingSavings` to let context reduction drop whole assistant thinking blocks rather than compact them. `ProgressiveShakePlan.thinkingBlocksDropped` reports how many blocks were dropped.
+
+### Fixed
+
+- Agent turns now report `errorInternal` when an exception has neither an HTTP status nor an error kind.
+
+## [19.4.9] - 2026-12-08
+
+### Fixed
+
+- Fixed an issue where background job completions and other notifications could be lost if a queued follow-up failed to load just before the agent stopped ([#22050](https://github.com/can1357/oh-my-pi/pull/22050) by [@jorgoose](https://github.com/jorgoose)).
+- Fixed V2 remote compaction for GPT-6.2 Sol and Azure OpenAI so it reuses the prompt cache from normal conversation turns ([#22097](https://github.com/can1357/oh-my-pi/pull/22097) by [@mrpops2ko](https://github.com/mrpops2ko)).
+
 ## [19.4.8] - 2026-12-07
 
 ### Fixed

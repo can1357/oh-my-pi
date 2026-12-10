@@ -9,6 +9,9 @@ provider "moonshot" {
 	env "MOONSHOT_API_KEY"
 	// Web Search Pro (`/v1/tools/search_pro`) bills to the same Open Platform key.
 	web-search "moonshot"
+	// Image parts must be inline data URLs on both the OpenAI and the
+	// Anthropic-format transport; remote URLs 400 ("unsupported image url").
+	remote-image-urls #false
 	discovery label="Moonshot"
 	// Moonshot's China platform, selected with MOONSHOT_BASE_URL (#2883).
 	endpoint-hosts "api.moonshot.cn"

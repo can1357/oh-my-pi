@@ -10,6 +10,7 @@ import {
 	hashPath,
 	relativePathWithinNormalizedRoot,
 	resolveEquivalentPath,
+	isTestOnRealAgentDir,
 	stripWindowsExtendedLengthPrefix,
 } from "@oh-my-pi/pi-utils/dirs";
 import { isEnoent } from "@oh-my-pi/pi-utils/fs-error";
@@ -560,6 +561,9 @@ function isFoundByManagedScan(file: string): boolean {
  */
 function recordCustomSessionFile(cwd: string, sessionFile: string, scope: CustomSessionFileScope | undefined): void {
 	if (scope?.remoteStorage) return;
+	// Suites' temp transcripts would otherwise pile up as dangling markers in the real registry,
+	// which `omp mv` and gc scan in full.
+	if (isTestOnRealAgentDir()) return;
 	try {
 		const resolvedSessionFile = path.resolve(cwd, sessionFile);
 		if (isFoundByManagedScan(resolvedSessionFile)) return;
