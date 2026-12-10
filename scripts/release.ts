@@ -7,9 +7,9 @@
  *                                                        Full release (preflight, version, changelog, commit,
  *                                                        push, watch); --signing writes a `Signing:` line into
  *                                                        the release commit, which CI's release_metadata reads:
- *                                                        best-effort (its default) ships a file unsigned when
- *                                                        signing it fails, required fails the release instead,
- *                                                        skip signs nothing
+ *                                                        required (its default) fails the release when signing
+ *                                                        fails, best-effort ships the file unsigned instead,
+ *                                                        skip signs nothing; the update manifest is signed always
  *   bun scripts/release.ts watch                         Watch CI for current commit
  *   bun scripts/release.ts deps                          Full third-party dependency refresh (bun.lock + Cargo.lock);
  *                                                        land it via PR/main CI before the next release

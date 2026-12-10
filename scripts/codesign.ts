@@ -100,6 +100,15 @@ export class CodeSigner {
 		return this.#sign(files, options, ".p7s", (_file, bytes) => prepareDetached(bytes));
 	}
 
+	/** The key's bare signature over SHA-256 of `message` (no CMS, no timestamp), checked against the certificate's key. */
+	async signMessage(message: Buffer): Promise<Buffer> {
+		const signature = await this.#signDigest(sha256(message));
+		if (!verify("sha256", message, this.#certificate.publicKey, signature)) {
+			throw new Error(`the signature ${this.#keyVersion} made does not verify with the certificate's key`);
+		}
+		return signature;
+	}
+
 	/** Signs every file's signed attributes, builds and checks every output in memory, then replaces each target atomically. */
 	async #sign(
 		files: readonly string[],
@@ -750,6 +759,18 @@ const USAGE = `usage: codesign.ts sign [--program-name NAME] [--output-dir DIR] 
 Signs as Stencil Labs, Inc. through Cloud KMS: under GitHub Actions with the job's OIDC token (the job needs
 \`permissions: id-token: write\`), elsewhere as gcloud's active account.`;
 
+/** A {@link CodeSigner} for Stencil Labs, Inc.: GitHub Actions' OIDC token under Actions, else gcloud's account. */
+export async function stencilSigner(): Promise<CodeSigner> {
+	return new CodeSigner({
+		keyVersion: STENCIL.keyVersion,
+		certificates: await readCertificates(STENCIL.chain),
+		accessToken: () =>
+			process.env.GITHUB_ACTIONS === "true"
+				? githubActionsAccessToken(STENCIL.workloadIdentityProvider, STENCIL.serviceAccount)
+				: gcloudAccessToken(),
+	});
+}
+
 async function main(argv: string[]): Promise<void> {
 	const { values, positionals } = parseArgs({
 		args: argv,
@@ -761,14 +782,7 @@ async function main(argv: string[]): Promise<void> {
 	});
 	const [command, ...files] = positionals;
 	if (!((command === "sign" || command === "sign-detached") && files.length)) throw new Error(USAGE);
-	const signer = new CodeSigner({
-		keyVersion: STENCIL.keyVersion,
-		certificates: await readCertificates(STENCIL.chain),
-		accessToken: () =>
-			process.env.GITHUB_ACTIONS === "true"
-				? githubActionsAccessToken(STENCIL.workloadIdentityProvider, STENCIL.serviceAccount)
-				: gcloudAccessToken(),
-	});
+	const signer = await stencilSigner();
 	const options = { outputDir: values["output-dir"], programName: values["program-name"] };
 	const signed =
 		command === "sign" ? await signer.signFiles(files, options) : await signer.signDetached(files, options);
