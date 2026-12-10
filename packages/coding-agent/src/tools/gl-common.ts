@@ -5,7 +5,7 @@ import type { AgentToolResult } from "@oh-my-pi/pi-agent-core";
 import type { GlToolDetails } from "./details/gitlab";
 import { ToolError } from "./tool-errors";
 import { logger } from "@oh-my-pi/pi-utils";
-import { gitlab } from "../utils/gitlab";
+import { GITLAB_HOST_PATTERN, gitlab, gitlabHostFromEnv, isGitlabHostSegment } from "../utils/gitlab";
 import {
 	appendArtifactReference,
 	normalizeOptionalString,
@@ -14,9 +14,7 @@ import {
 } from "./gh-common";
 import {
 	assertGitlabHostTrustedForEnvToken,
-	GITLAB_HOST_PATTERN,
 	GITLAB_PATH_SEGMENT_PATTERN,
-	isGitlabHostSegment,
 	resolveDefaultGitlabProjectMemoized,
 } from "./glab-mr";
 import type { GlMrApi, GlUserApi } from "./gl-types";
@@ -28,8 +26,6 @@ export interface GitlabProjectRef {
 	path: string;
 	full: string;
 }
-
-const DEFAULT_GITLAB_HOST_ENV_VARS = ["GITLAB_HOST", "GITLAB_URI", "GITLAB_URL", "GL_HOST"] as const;
 
 export function encodeProjectPath(projectPath: string): string {
 	return encodeURIComponent(projectPath);
@@ -55,18 +51,8 @@ export function formatGlLabels(labels: readonly string[] | undefined): string | 
 }
 
 export async function defaultGitlabHost(cwd: string, signal?: AbortSignal): Promise<string> {
-	for (const name of DEFAULT_GITLAB_HOST_ENV_VARS) {
-		const value = process.env[name]?.trim();
-		if (!value) continue;
-		try {
-			const parsed = new URL(value.includes("://") ? value : `https://${value}`);
-			if (!parsed.username && !parsed.password && GITLAB_HOST_PATTERN.test(parsed.host)) {
-				return parsed.host.toLowerCase();
-			}
-		} catch {
-			logger.debug("gl: ignoring unparseable default host env var", { name, value });
-		}
-	}
+	const envHost = gitlabHostFromEnv();
+	if (envHost) return envHost;
 	try {
 		const ownProject = await resolveDefaultGitlabProjectMemoized(cwd, signal);
 		const host = ownProject.split("/")[0];

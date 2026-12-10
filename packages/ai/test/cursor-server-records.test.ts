@@ -1,7 +1,8 @@
 import { describe, expect, it } from "bun:test";
 import * as http2 from "node:http2";
 import { type CursorOptions, buildGrpcRequest, streamCursor } from "@oh-my-pi/pi-ai/providers/cursor";
-import type { AssistantMessage, Message, Model, ToolResultMessage } from "@oh-my-pi/pi-ai/types";
+import { streamSimple } from "@oh-my-pi/pi-ai/stream";
+import type { AssistantMessage, Message, Model, SimpleStreamOptions, ToolResultMessage } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import {
 	type AgentClientMessage,
@@ -9,6 +10,8 @@ import {
 	type AgentServerMessage,
 	AgentServerMessageSchema,
 	ConversationStateStructureSchema,
+	ConversationStepSchema,
+	ConversationTurnStructureSchema,
 	ExecServerMessageSchema,
 	GetBlobArgsSchema,
 	type InteractionUpdate,
@@ -28,6 +31,7 @@ import {
 	ToolCallStartedUpdateSchema,
 	TurnEndedUpdateSchema,
 } from "@oh-my-pi/pi-catalog/discovery/cursor-proto";
+import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { create, fromBinary, toBinary } from "@oh-my-pi/pi-catalog/discovery/protobuf";
 
 type RunRequest = Extract<AgentClientMessage["message"], { case: "runRequest" }>["value"];
@@ -335,7 +339,16 @@ async function buildRequest(target: Model<"cursor-agent">, messages: Message[], 
 	if (message.case !== "runRequest") throw new Error("expected a run request");
 	const ids = (message.value.conversationState?.rootPromptMessagesJson ?? []).map(hex);
 	const records = ids.map(id => new TextDecoder().decode(blobStore.get(id)));
-	return { ids, records, run: message.value };
+	return { ids, records, run: message.value, blobStore };
+}
+
+/** The steps of each history turn `buildRequest` sent, decoded from its blob store. */
+function turnSteps({ run, blobStore }: { run: RunRequest; blobStore: Map<string, Uint8Array> }) {
+	return (run.conversationState?.turns ?? []).map(id => {
+		const { turn } = fromBinary(ConversationTurnStructureSchema, blobStore.get(hex(id))!);
+		const steps = turn.case === "agentConversationTurn" ? turn.value.steps : [];
+		return steps.map(stepId => fromBinary(ConversationStepSchema, blobStore.get(hex(stepId))!));
+	});
 }
 
 const roles = (records: string[]) => records.slice(2).map(record => JSON.parse(record).role);
@@ -901,6 +914,82 @@ describe("Cursor server records", () => {
 		expect(assistant.stopReason).toBe("stop");
 		expect(assistant.providerPayload).toBeUndefined();
 		expect(records.filter(record => written.includes(record))).toEqual([]);
+	});
+
+	describe("with hideThinkingSummary", () => {
+		const reasoned = assistantRecord("done", "Plan the answer.");
+		const reasonedTurn = onRun(requestId => [
+			thinkingFrame("Plan the answer."),
+			textFrame("done"),
+			...settle(requestId, [reasoned]),
+		]);
+
+		/** Streams one turn the way the agent does (`streamSimple`, with its stream healing and watchdog). */
+		async function streamHidden(
+			handler: FixtureStream,
+			modelId: string,
+			options: Pick<SimpleStreamOptions, "cursorOnToolResult"> = {},
+		): Promise<AssistantMessage> {
+			const assistant = await withCursorServer([handler], async baseUrl => {
+				const response = streamSimple(
+					model(modelId, baseUrl),
+					{ messages: [firstUser] },
+					{
+						...options,
+						apiKey: "test-token",
+						sessionId: `records-${crypto.randomUUID()}`,
+						reasoning: Effort.High,
+						hideThinkingSummary: true,
+					},
+				);
+				return await response.result();
+			});
+			return structuredClone(assistant);
+		}
+
+		it("keeps Claude thinking blocks empty and replays the server's reasoning record in their place", async () => {
+			const assistant = await streamHidden(reasonedTurn, "claude-opus-5-5");
+			const next = await buildRequest(model("claude-opus-5-5"), [firstUser, assistant, secondUser]);
+			const steps = turnSteps(next).flat();
+
+			expect(assistant.content).toEqual([
+				expect.objectContaining({ type: "thinking", thinking: "" }),
+				{ type: "text", text: "done" },
+			]);
+			expect(next.records.slice(2)).toEqual([reasoned]);
+			expect(steps.map(step => step.message.case)).toEqual(["assistantMessage"]);
+		});
+
+		it("keeps the tool round a hidden thinking block ends when no server record replays the turn", async () => {
+			const twoRounds = onRun(() => [
+				todoStarted("todo-1"),
+				todoCompleted("todo-1"),
+				thinkingFrame("Now read them again."),
+				todoStarted("todo-2"),
+				todoCompleted("todo-2"),
+				textFrame("done"),
+				turnEndedFrame(),
+			]);
+			const results: ToolResultMessage[] = [];
+			const assistant = await streamHidden(twoRounds, "claude-opus-5-5", {
+				cursorOnToolResult: result => {
+					results.push(result);
+					return result;
+				},
+			});
+			const next = await buildRequest(model("claude-opus-5-5"), [firstUser, assistant, ...results, secondUser]);
+
+			expect(assistant.providerPayload).toBeUndefined();
+			expect(roles(next.records)).toEqual(["assistant", "tool", "assistant", "tool", "assistant"]);
+		});
+
+		it("keeps Kimi K3 thinking, which its history replays from content", async () => {
+			const assistant = await streamHidden(reasonedTurn, "kimi-k3");
+
+			expect(assistant.content.filter(block => block.type === "thinking")).toEqual([
+				expect.objectContaining({ thinking: "Plan the answer." }),
+			]);
+		});
 	});
 });
 
