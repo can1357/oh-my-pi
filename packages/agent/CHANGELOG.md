@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- `Agent.continue()` accepts `firstRequestEffort` to use a different supported effort for one inference without changing the configured effort for subsequent tool rounds.
+
 ### Fixed
 
 - Shake planning no longer counts the history before the latest compaction's kept point, which it never shakes; on long sessions that count was most of the planning time.

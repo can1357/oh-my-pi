@@ -64,6 +64,7 @@ import {
 	type SessionContext,
 	snapcompactHistoryBlockOptions,
 } from "./session-context";
+import { isToolArchive } from "./diagnostic-transcript";
 import {
 	type BranchSummaryEntry,
 	type CompactionEntry,
@@ -4932,6 +4933,8 @@ export class SessionManager {
 		return buildSessionContext(this.#entries, this.#index.leafId(), this.#index.entriesById(), {
 			resolveFrameData: data => this.resolveFrameData(data),
 			...options,
+			diagnosticTranscript:
+				options?.diagnosticTranscript || (options?.transcript && isToolArchive(this.#sessionFile)),
 		});
 	}
 

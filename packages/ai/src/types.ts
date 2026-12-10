@@ -607,13 +607,6 @@ export interface StreamOptions {
 	 */
 	omitDemotedReasoning?: boolean;
 	/**
-	 * On models whose classifier refuses quoted reasoning (Claude), move the
-	 * structured items of other models' reasoning (code blocks, technical notes)
-	 * into the following tool result instead of leaving that reasoning out.
-	 * {@link omitDemotedReasoning} wins.
-	 */
-	relocateDemotedReasoning?: boolean;
-	/**
 	 * Save each refused request, with the reply streamed before the refusal, to
 	 * the rejected-request dumps (`~/.omp/logs/http-400-requests/`). Also attach
 	 * the payload-free refusalTimeline to that reply. Anthropic Messages only.

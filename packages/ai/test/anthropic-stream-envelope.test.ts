@@ -1141,31 +1141,9 @@ describe("anthropic stream envelope handling", () => {
 			return JSON.stringify(calls[0]?.params);
 		};
 
-		it("reports relocated foreign reasoning blocks on a refused request", async () => {
+		it("leaves foreign reasoning out and keeps a turn's own", async () => {
 			const { client, calls } = refusingClient();
-			const result = await streamAnthropic(model, reasoningContext, {
-				client,
-				relocateDemotedReasoning: true,
-			}).result();
-
-			const sent = sentBody(calls);
-			for (const reasoning of [GEMINI_SPEC, KIMI_SPEC, "opus unsigned note"]) {
-				expect(sent).toContain(reasoning);
-			}
-			expect(sent).not.toContain("WHOA");
-			expect(result.errorMessage).toBe("Refusal (reasoning_extraction)");
-			expect(result.demotedReasoningBlocks).toBe(2);
-		});
-
-		it.each([
-			["by default", {}],
-			[
-				"under omitDemotedReasoning despite relocation",
-				{ relocateDemotedReasoning: true, omitDemotedReasoning: true },
-			],
-		])("leaves foreign reasoning out %s and keeps a turn's own", async (_, options) => {
-			const { client, calls } = refusingClient();
-			const result = await streamAnthropic(model, reasoningContext, { client, ...options }).result();
+			const result = await streamAnthropic(model, reasoningContext, { client }).result();
 
 			const sent = sentBody(calls);
 			expect(sent).not.toContain(GEMINI_SPEC);
@@ -1184,7 +1162,7 @@ describe("anthropic stream envelope handling", () => {
 			expect(result.demotedReasoningBlocks).toBeUndefined();
 		});
 
-		it("counts and omits structured reasoning a Codex model wrote as <think> text", async () => {
+		it("omits structured reasoning a Codex model wrote as <think> text", async () => {
 			// Official Codex streams are not healed, so a GPT turn that wrote its reasoning
 			// inline is stored as one text block.
 			const thinkTextContext: Context = {
@@ -1204,14 +1182,6 @@ describe("anthropic stream envelope handling", () => {
 					{ role: "user", content: "Ship it", timestamp: 0 },
 				],
 			};
-
-			const sent = refusingClient();
-			const refused = await streamAnthropic(model, thinkTextContext, {
-				client: sent.client,
-				relocateDemotedReasoning: true,
-			}).result();
-			expect(sentBody(sent.calls)).toContain(CODEX_SPEC);
-			expect(refused.demotedReasoningBlocks).toBe(1);
 
 			const omitted = refusingClient();
 			await streamAnthropic(model, thinkTextContext, { client: omitted.client }).result();
@@ -1253,30 +1223,6 @@ describe("anthropic stream envelope handling", () => {
 			}).result();
 			expect(sentBody(calls)).toContain(JSON.stringify(text).slice(1, -1));
 			expect(result.demotedReasoningBlocks).toBeUndefined();
-		});
-
-		it("keeps the refused request's demoted reasoning count through a fallback-credit redemption", async () => {
-			const refusing = refusingClient({
-				category: "cyber",
-				explanation: null,
-				fallback_credit_token: "fct_carried",
-			});
-			const refused = await streamAnthropic(model, reasoningContext, {
-				client: refusing.client,
-				relocateDemotedReasoning: true,
-			}).result();
-			expect(refused.fallbackCreditHandle?.demotedReasoningBlocks).toBe(2);
-
-			// The fallback model replays the frozen body, which carries the same reasoning.
-			const redeeming = refusingClient();
-			const redeemed = await streamAnthropic(fallbackModel, reasoningContext, {
-				client: redeeming.client,
-				fallbackCreditRedemption: refused.fallbackCreditHandle,
-			}).result();
-
-			expect(sentBody(redeeming.calls)).toContain("fct_carried");
-			expect(redeemed.errorMessage).toBe("Refusal (reasoning_extraction)");
-			expect(redeemed.demotedReasoningBlocks).toBe(2);
 		});
 	});
 
