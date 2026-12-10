@@ -182,8 +182,7 @@ pub fn request(backend: &Backend, target: &Url) -> Option<Request> {
 	}
 }
 
-/// Ask Parallel for excerpts matching a site-specific extraction objective;
-/// `/v1/extract` returns excerpts and no full content by default.
+/// Ask Parallel for excerpts matching a site-specific extraction objective.
 pub fn parallel_request(backend: &Backend, target: &Url, objective: &str) -> Option<Request> {
 	if backend.kind != Kind::Parallel || !plain_target(target) {
 		return None;
@@ -192,7 +191,13 @@ pub fn parallel_request(backend: &Backend, target: &Url, objective: &str) -> Opt
 	Some(json_request(
 		format!("{}/v1/extract", base(backend, PARALLEL_DEFAULT_BASE)),
 		vec![("x-api-key".to_owned(), key.to_owned())],
-		&json!({ "urls": [target.as_str()], "objective": objective }),
+		&json!({
+			"urls": [target.as_str()],
+			"objective": objective,
+			"advanced_settings": {
+				"full_content": false,
+			},
+		}),
 		Retry::None,
 	))
 }
@@ -321,7 +326,11 @@ mod tests {
 		let body: Value = serde_json::from_slice(parallel.body.as_deref().unwrap()).unwrap();
 		assert_eq!(
 			body,
-			json!({ "urls": ["https://x.test/post"], "objective": "Extract the main content" })
+			json!({
+				"urls": ["https://x.test/post"],
+				"objective": "Extract the main content",
+				"advanced_settings": { "full_content": false },
+			})
 		);
 		assert!(
 			request(&backend(Kind::Jina, None, None), &Url::parse("https://u:p@x.test/").unwrap())

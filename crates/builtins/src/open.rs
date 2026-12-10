@@ -6,7 +6,8 @@
 //!
 //! - macOS ([`macos`]): `NSWorkspace`. The options only Launch Services'
 //!   private interface offers (`-F`, `-h`/`-H`/`-s`, `--stdin`, `--stdout`,
-//!   `--stderr`, `--arch`) go to `/usr/bin/open`, with the resolved operands.
+//!   `--stderr`, `--arch`), and `-R`, go to `/usr/bin/open`, with the
+//!   resolved operands.
 //! - Linux ([`linux`]): the default handler from `mimeapps.list` and the
 //!   desktop entries ([`xdg`]), else the desktop portal.
 //! - Windows ([`windows`]): `ShellExecuteExW`.

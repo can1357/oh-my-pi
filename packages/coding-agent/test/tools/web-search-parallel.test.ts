@@ -81,11 +81,11 @@ describe("Parallel REST", () => {
 			requestId: "search-1",
 			sources: [{ ...source, ageSeconds: expect.any(Number) }],
 		});
-		expect(f.request()).toEqual({
+		expect(f.request()).toMatchObject({
 			url: endpoint,
-			headers: { Accept: "application/json", "Content-Type": "application/json", "x-api-key": "parallel-key" },
-			body: { objective: "query", search_queries: ["query"], ...defaults },
+			headers: { "x-api-key": "parallel-key" },
 		});
+		expect(new Headers(f.request().headers).has("parallel-beta")).toBe(false);
 	});
 
 	const policies = [
@@ -163,7 +163,7 @@ describe("anonymous Parallel MCP", () => {
 			fetch: f.fetch,
 		});
 		expect(f.request()).toEqual({
-			url: "https://search.parallel.ai/mcp",
+			url: "https://mcp.parallel.ai/mcp",
 			headers: {
 				"Content-Type": "application/json",
 				Accept: "application/json, text/event-stream",

@@ -2,6 +2,8 @@
 import { signal } from "@oh-my-pi/pi-tui";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { errorMessage, getMCPConfigPath, getProjectDir } from "@oh-my-pi/pi-utils";
+import { sanitizeMcpStatusText } from "../../mcp/startup-events";
+import { TRUNCATE_LENGTHS } from "../../utils/render-utils";
 import { actionKey, formatKeyHint } from "../../ui/keys/hints";
 import type { SourceMeta } from "../../capability/types";
 import {
@@ -33,6 +35,7 @@ import type { McpUpstreamStatus } from "../../mcp/host/contract";
 import {
 	addMCPServer,
 	readDisabledServers,
+	readEnabledServers,
 	readMCPConfigFile,
 	removeMCPServer,
 	setServerDisabled,
@@ -65,7 +68,7 @@ import { parseCommandArgs } from "../../utils/command-args";
 import type { InteractiveModeContext } from "../types";
 import { groupBySource, readScopeFlag, type ScopeValue, showCommandMessage } from "./command-controller-shared";
 import { mcpConnectingBlock, mcpNoteBlock, mcpOAuthBlock, mcpTestHintBlock } from "./mcp-blocks";
-import { cfgMcpEnableProjectConfig } from "../../mcp/settings";
+import { cfgMcpAllowedServers, cfgMcpEnableProjectConfig } from "../../mcp/settings";
 
 const MCP_MANUAL_INPUT_PROVIDER_ID = "mcp";
 const MCP_TEST_ESCAPE_GRACE_MS = 5_000;
@@ -554,8 +557,9 @@ export class MCPCommandController {
 		const manager = this.#ctx.mcpManager;
 		if (!manager) return "disconnected";
 
+		const safeName = sanitizeMcpStatusText(name, TRUNCATE_LENGTHS.SHORT);
 		const status = signal<string | undefined>(undefined);
-		const block = this.#ctx.present(() => mcpConnectingBlock(name, status), { live: true });
+		const block = this.#ctx.present(() => mcpConnectingBlock(safeName, status), { live: true });
 		try {
 			try {
 				await withTimeout(manager.waitForConnection(name), 10_000, "Connection still pending");
@@ -565,16 +569,33 @@ export class MCPCommandController {
 			const state = manager.getConnectionStatus(name);
 			if (state === "connected") {
 				// Connection may complete after initial reload; rebind runtime MCP tools now.
-				await this.#ctx.session.refreshMCPTools(manager.getTools());
-				status.set(fg("success", `${sym("status.enabled")} Connected to "${name}"`));
+				try {
+					await this.#ctx.session.refreshMCPTools(manager.getTools());
+					status.set(fg("success", `${sym("status.enabled")} Connected to "${safeName}"`));
+				} catch (error) {
+					const safeError = sanitizeMcpStatusText(errorMessage(error), TRUNCATE_LENGTHS.CONTENT);
+					status.set(
+						fg(
+							"error",
+							`${sym("status.error")} Connected to "${safeName}", but failed to refresh tools: ${safeError}`,
+						),
+					);
+					throw error;
+				}
 			} else if (state === "connecting") {
-				status.set(fg("muted", `◌ "${name}" is still connecting...`));
+				status.set(fg("muted", `◌ "${safeName}" is still connecting...`));
 			} else if (suppressDisconnectedWarning) {
-				status.set(fg("muted", `◌ Connection check complete for "${name}"`));
+				status.set(fg("muted", `◌ Connection check complete for "${safeName}"`));
 			} else {
-				status.set(fg("warning", `${sym("status.warning")} Could not connect to "${name}" yet`));
+				status.set(fg("warning", `${sym("status.warning")} Could not connect to "${safeName}" yet`));
 			}
 			return state;
+		} catch (error) {
+			if (status.peek() === undefined) {
+				const safeError = sanitizeMcpStatusText(errorMessage(error), TRUNCATE_LENGTHS.CONTENT);
+				status.set(fg("error", `${sym("status.error")} Failed to connect to "${safeName}": ${safeError}`));
+			}
+			throw error;
 		} finally {
 			this.#ctx.shell.transcript.settle(block);
 		}
@@ -747,14 +768,17 @@ export class MCPCommandController {
 			.filter(name => !configServerNames.has(name))
 			.map(name => `  ${fg("accent", name)}${fg("warning", " ◌ disabled")}`);
 		section("Disabled", " (discovered servers):", disabledRows);
-		// Servers a built-in transform left unconnected, with the way back
-		const replacedRows = builtinDrops
-			? [...builtinDrops].map(([name, drop]) => {
-					const detail = `${drop.reason} (${shortenPath(drop.source.path)})`;
-					return `  ${fg("accent", name)}${fg("warning", " ◌ replaced:")} ${fg("dim", detail)}`;
-				})
-			: [];
+		// Servers discovery left unconnected, with the way back
+		const replacedRows: string[] = [];
+		const platformRows: string[] = [];
+		for (const [name, drop] of builtinDrops ?? []) {
+			const detail = fg("dim", `${drop.reason} (${shortenPath(drop.source.path)})`);
+			if (drop.kind === "platform")
+				platformRows.push(`  ${fg("accent", name)}${fg("warning", " ◌ skipped:")} ${detail}`);
+			else replacedRows.push(`  ${fg("accent", name)}${fg("warning", " ◌ replaced:")} ${detail}`);
+		}
 		section("Replaced by built-ins", " (/mcp enable <name> connects one anyway):", replacedRows);
+		section("Other platforms", " (/mcp enable <name> connects one anyway):", platformRows);
 		this.#showReport("Configured MCP Servers", lines.join("\n"));
 	}
 
@@ -889,8 +913,17 @@ export class MCPCommandController {
 		const dropped = this.#ctx.mcpManager?.getBuiltinDrops().get(name);
 		const found = await this.#findServer(name);
 		let scopeSuffix = "";
-		if (found) {
-			if ((found.config.enabled ?? true) === enabled && !(enabled && dropped)) return showAlready();
+		// The entry's own `enabled: true` does not outrank its `platforms`; only the user allowlist does.
+		if (found && !(enabled && dropped?.kind === "platform")) {
+			// An earlier `/mcp enable` past `platforms` left an allowlist entry that outranks `enabled: false`;
+			// drop it first so the disable sticks, including for a config already stuck in that state.
+			let forced = false;
+			if (!enabled) {
+				const userConfigPath = getMCPConfigPath("user", getProjectDir());
+				forced = (await readEnabledServers(userConfigPath)).includes(name);
+				if (forced) await setServerForceEnabled(userConfigPath, name, false);
+			}
+			if ((found.config.enabled ?? true) === enabled && !(enabled && dropped) && !forced) return showAlready();
 			await updateMCPServer(found.filePath, name, { ...found.config, enabled });
 			scopeSuffix = ` (${found.scope} config)`;
 		} else {
@@ -1060,6 +1093,7 @@ export class MCPCommandController {
 		if (!manager) return;
 		const { configs, sources } = await loadAllMCPConfigs(getProjectDir(), {
 			extensionRoots: this.#ctx.session.effectiveExtensionRoots,
+			allowedServers: cfgMcpAllowedServers.get(this.#ctx.settings),
 		});
 		const config = configs[name];
 		if (!config) {
@@ -1098,6 +1132,7 @@ export class MCPCommandController {
 				evalActive: session.getActiveToolNames().includes("eval"),
 			}),
 			extensionRoots: session.effectiveExtensionRoots,
+			allowedServers: cfgMcpAllowedServers.get(this.#ctx.settings),
 		});
 		this.#showMCPConnectionErrors(result.errors);
 	}

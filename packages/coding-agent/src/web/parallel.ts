@@ -4,8 +4,6 @@ import { findCredential } from "./search/providers/utils";
 
 const PARALLEL_API_URL = "https://api.parallel.ai";
 export const PARALLEL_SEARCH_URL = `${PARALLEL_API_URL}/v1/search`;
-/** Excerpt budget across all results: the beta per-result cap of 10,000 chars over its default 10 results. */
-export const PARALLEL_MAX_CHARS_TOTAL = 100_000;
 
 export interface ParallelUsageItem {
 	name?: string;

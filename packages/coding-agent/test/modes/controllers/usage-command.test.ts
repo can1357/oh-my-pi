@@ -1,6 +1,7 @@
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "bun:test";
 import { stripVTControlCharacters } from "node:util";
 import { AuthStorage, type OAuthAccountIdentity, type UsageReport } from "@oh-my-pi/pi-ai";
+import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { CommandController, renderUsageReports } from "@oh-my-pi/pi-coding-agent/modes/controllers/command-controller";
 import { SelectorController } from "@oh-my-pi/pi-coding-agent/modes/controllers/selector-controller";
 import type { UnavailableUsageAccount } from "@oh-my-pi/pi-coding-agent/modes/view-model/overlays/usage-dashboard";
@@ -38,6 +39,50 @@ const codexWorkspaces = (fields: (id: string, index: number) => Partial<UsageRep
 	}));
 
 describe("renderUsageReports content", () => {
+	it("reports no free quota on windows an account's exhausted longer window strands (#20085)", () => {
+		const now = 1_790_000_000_000;
+		const hour = 3_600_000;
+		const limit = (id: string, usedFraction: number, resetsInHours: number): Limit => ({
+			id,
+			label: `${id} limit`,
+			scope: { provider: "opencode-go", windowId: id },
+			window: { id, label: id, resetsAt: now + resetsInHours * hour },
+			amount: { usedFraction, unit: "percent" },
+			status: usedFraction >= 1 ? "exhausted" : "ok",
+		});
+		const account = (email: string, limits: Limit[]): UsageReport => ({
+			provider: "opencode-go",
+			fetchedAt: now,
+			limits,
+			metadata: { email },
+		});
+		const output = render(
+			[
+				// Weekly spent; its monthly headroom frees up when the week rolls over.
+				account("weekly-spent@example.test", [
+					limit("rolling", 0, 2),
+					limit("weekly", 1, 72),
+					limit("monthly", 0.5, 480),
+				]),
+				// Monthly spent: its rolling and weekly windows roll over before it frees up.
+				account("monthly-spent@example.test", [
+					limit("rolling", 0, 2),
+					limit("weekly", 0.2, 72),
+					limit("monthly", 1, 480),
+				]),
+			],
+			now,
+		);
+		const rowAfter = (title: string) => {
+			const lines = output.split("\n");
+			const index = lines.findIndex(line => line.endsWith(` ${title}`));
+			return lines.slice(index, index + 3).join("\n");
+		};
+		expect(rowAfter("rolling limit")).toContain("0% free");
+		expect(rowAfter("weekly limit")).toContain("0% free");
+		expect(rowAfter("monthly limit")).toContain("25% free");
+	});
+
 	it("renders bars and free percentage for limits that only report remainingFraction", () => {
 		const output = render([
 			{
@@ -347,6 +392,7 @@ describe("interactive /usage account visibility", () => {
 			session: {
 				sessionId,
 				model: { provider: "anthropic" },
+				settings: Settings.isolated(),
 				modelRegistry: { authStorage },
 				fetchUsageReports,
 				getUsageReportingModelSelectors: () => [],
