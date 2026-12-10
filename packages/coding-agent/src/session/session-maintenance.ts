@@ -78,7 +78,7 @@ import { replaysNativeResponsesHistory } from "@oh-my-pi/pi-ai/providers/openai-
 import { openAIResponsesReplaysNativeHistory } from "@oh-my-pi/pi-ai/providers/openai-responses-state";
 import { sendsImageInputOnWire } from "@oh-my-pi/pi-ai/providers/vision-guard";
 import { resolvePromptCacheLookback } from "@oh-my-pi/pi-catalog/compat/prompt-cache-lookback";
-import { modelsAreEqual } from "@oh-my-pi/pi-catalog/models";
+import { modelsAreEqual, routedModelsAreEqual } from "@oh-my-pi/pi-catalog/models";
 import type { CatalogPolicyInputs } from "@oh-my-pi/pi-catalog/types";
 import { isRecord, logger, prompt, toError, withLoopPhase } from "@oh-my-pi/pi-utils";
 import { createSpotlightClient } from "../spotlight/access";
@@ -119,6 +119,7 @@ import {
 	formatShakeSummary,
 	type HandoffGenerationOptions,
 	isCompactionMethodUsable,
+	type PendingColdCompaction,
 	rankShakeRegionsWithSpotlight,
 	resolveCompactionMethodOrder,
 	resolveMethodSettings,
@@ -1175,6 +1176,9 @@ export class SessionMaintenance {
 		}
 		this.#host.recordAnchoredHistoryRewrite(anchoredTokensRemoved);
 		await this.#host.sessionManager.rewriteEntries();
+		// History was just reduced explicitly or automatically; clear any queued switch/suppression state.
+		this.#modelBeforeSwitch = undefined;
+		this.#coldCompactionSuppressed = undefined;
 		const sessionContext = this.#host.buildDisplaySessionContext();
 		this.#host.replaceMessagesFromSessionContext(sessionContext.messages);
 		this.#host.resetAdvisorRuntimes("drop-images");
@@ -3401,6 +3405,8 @@ export class SessionMaintenance {
 		if (evalStateContext) this.#host.sessionManager.appendMessage(evalStateContext);
 		// A committed compaction starts a new cycle; remote compaction gets a fresh try.
 		this.#failedRemoteSpeculation = undefined;
+		this.#modelBeforeSwitch = undefined;
+		this.#coldCompactionSuppressed = undefined;
 		const newEntries = this.#host.sessionManager.getEntries();
 		const sessionContext = this.#host.buildDisplaySessionContext();
 		this.#host.replaceMessagesFromSessionContext(sessionContext.messages);
@@ -3577,11 +3583,118 @@ export class SessionMaintenance {
 		return !previousArchive || previousArchive.frames.length === 0 || previousArchive.text !== undefined;
 	}
 
+	/** Original model of an outstanding switch. A → B → A before submission owes no pass. */
+	#modelBeforeSwitch?: { sessionId: string; model: Model };
+	/** User explicitly cancelled the pending cold-resume/model-switch compaction for this branch state. */
+	#coldCompactionSuppressed?: { sessionId: string; leafId: string | null };
+
+	noteModelSwitch(previous: Model): void {
+		const sessionId = this.#host.sessionManager.getSessionId();
+		if (this.#modelBeforeSwitch?.sessionId !== sessionId) {
+			this.#modelBeforeSwitch = { sessionId, model: previous };
+		}
+		this.#coldCompactionSuppressed = undefined;
+	}
+
+	/** Reset transient model-switch and cancellation state after a session or branch switch. */
+	resetColdCompactionState(): void {
+		this.#modelBeforeSwitch = undefined;
+		this.#coldCompactionSuppressed = undefined;
+	}
+
+	/** Cancel any pending cold-resume or model-switch compaction for the next user turn. */
+	cancelPendingColdCompaction(): boolean {
+		const pending = this.getPendingColdCompaction();
+		const hadSwitch = this.#modelBeforeSwitch !== undefined;
+		this.#modelBeforeSwitch = undefined;
+		if (!pending) return hadSwitch;
+		this.#coldCompactionSuppressed = {
+			sessionId: this.#host.sessionManager.getSessionId(),
+			leafId: this.#host.sessionManager.getLeafId(),
+		};
+		return true;
+	}
+
+	/** Whether an unsubmitted model switch currently owes a prefix-free compaction pass. */
+	#hasOutstandingModelSwitch(model: Model | undefined): boolean {
+		const pending = this.#modelBeforeSwitch;
+		return (
+			pending !== undefined &&
+			pending.sessionId === this.#host.sessionManager.getSessionId() &&
+			!routedModelsAreEqual(pending.model, model)
+		);
+	}
+
+	#isColdCompactionSuppressed(): boolean {
+		const suppressed = this.#coldCompactionSuppressed;
+		if (!suppressed) return false;
+		if (
+			suppressed.sessionId !== this.#host.sessionManager.getSessionId() ||
+			suppressed.leafId !== this.#host.sessionManager.getLeafId()
+		) {
+			this.#coldCompactionSuppressed = undefined;
+			return false;
+		}
+		return true;
+	}
+
+	/** Preview the deferred cold-resume or model-switch compaction queued for the next user turn, if any. */
+	getPendingColdCompaction(): PendingColdCompaction | undefined {
+		const model = this.#model;
+		if (!model) return undefined;
+		const contextWindow = model.contextWindow ?? 0;
+		if (contextWindow <= 0) return undefined;
+		const compactionSettings = this.#compactionSettings;
+		if (!compactionSettings.idleEnabled) return undefined;
+		if (this.#isColdCompactionSuppressed()) return undefined;
+		const modelSwitched = this.#hasOutstandingModelSwitch(model);
+		const storedTokens = this.#estimateStoredContextTokens();
+		const currentTokens = Math.max(storedTokens, this.#host.getContextUsage({ contextWindow })?.tokens ?? 0);
+		const decision = evaluateIdleCompactionGate({
+			mode: "cold-resume",
+			model,
+			settings: compactionSettings,
+			contextTokens: currentTokens,
+			spotlightAvailable: this.#isSpotlightAvailable(),
+			isUserTurn: true,
+			modelSwitched,
+			promptCacheStatus: this.#host.getPromptCacheStatus(),
+			lastAssistantTimestamp: this.#host.findLastAssistantMessage()?.timestamp,
+		});
+		if (!decision.shouldRun || decision.mode !== "cold-resume") {
+			return undefined;
+		}
+		const method = decision.methods[0];
+		if (!method) return undefined;
+		const targetTokens =
+			method === "spotlight" || method === "shake" || method === "smolscan"
+				? (compactionSettings.spotlightTargetTokens ?? DEFAULT_SPOTLIGHT_COMPACT_TARGET_TOKENS)
+				: undefined;
+		return {
+			method,
+			methods: decision.methods,
+			reason: decision.coldReason,
+			...(targetTokens !== undefined ? { targetTokens } : {}),
+			contextTokens: decision.contextTokens,
+			thresholdTokens: decision.thresholdTokens,
+		};
+	}
+
 	async runPrePromptCompactionIfNeeded(
 		messages: AgentMessage[],
 		options?: { followupQuery?: string; isUserTurn?: boolean },
 	): Promise<void> {
 		const model = this.#model;
+		let modelSwitched = false;
+		let suppressed = false;
+		if (options?.isUserTurn) {
+			if (this.#modelBeforeSwitch) {
+				modelSwitched = this.#hasOutstandingModelSwitch(model);
+				this.#modelBeforeSwitch = undefined;
+			}
+			suppressed = this.#isColdCompactionSuppressed();
+			this.#coldCompactionSuppressed = undefined;
+		}
 		if (!model) return;
 		const contextWindow = model.contextWindow ?? 0;
 		if (contextWindow <= 0) return;
@@ -3589,9 +3702,9 @@ export class SessionMaintenance {
 
 		// Deferred prefix-free idle compaction (`spotlight`, `shake`, `smolscan`,
 		// `snapcompact`) shares the exact same trigger-point & threshold gate as
-		// the immediate idle timer, running here on cold resumption with the user's
-		// actual followup query before the cold request goes out.
-		if (compactionSettings.idleEnabled) {
+		// the immediate idle timer, running here on cold resumption or a model
+		// switch with the user's actual followup query before the request goes out.
+		if (compactionSettings.idleEnabled && options?.isUserTurn && !suppressed) {
 			const storedTokens = this.#estimateStoredContextTokens();
 			const currentTokens = Math.max(storedTokens, this.#host.getContextUsage({ contextWindow })?.tokens ?? 0);
 			const idleDecision = evaluateIdleCompactionGate({
@@ -3600,7 +3713,8 @@ export class SessionMaintenance {
 				settings: compactionSettings,
 				contextTokens: currentTokens,
 				spotlightAvailable: this.#isSpotlightAvailable(),
-				isUserTurn: options?.isUserTurn === true,
+				isUserTurn: true,
+				modelSwitched,
 				promptCacheStatus: this.#host.getPromptCacheStatus(),
 				lastAssistantTimestamp: this.#host.findLastAssistantMessage()?.timestamp,
 			});
@@ -3617,7 +3731,7 @@ export class SessionMaintenance {
 					methodsOverride: idleDecision.methods,
 					followupQuery: options?.followupQuery,
 					triggerContextTokens: idleDecision.contextTokens,
-					idleTrigger: "cold-resume",
+					idleTrigger: idleDecision.coldReason === "model-switch" ? "model-switch" : "cold-resume",
 				});
 			}
 		}

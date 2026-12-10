@@ -56,7 +56,7 @@ import { type AttachmentLoad, collapsesPaste } from "../../ui/composer/attachmen
 import { enabledMagicKeywords, magicKeywordDecorator } from "../../ui/composer/magic-keywords";
 import { attachQueueShorthand } from "../../ui/composer/queue-shorthand";
 import { draftAddress } from "../../ui/composer/address";
-import { FOCUS_ACTION } from "../../ui/composer/composer";
+import { CANCEL_COMPACTION_ACTION, FOCUS_ACTION } from "../../ui/composer/composer";
 import { getSkillSlashCommandName } from "../../extensibility/skills";
 import { attachSpelling } from "../../ui/composer/spelling";
 import { MacOSSpellingProvider } from "../view-model/prompt/macos-spelling";
@@ -898,6 +898,11 @@ export class InputController {
 		if (act === "interrupt") {
 			// The stop control is an explicit stop: it skips `input.confirmInterrupt`.
 			this.handleInterrupt({ confirmed: true });
+			return true;
+		}
+		if (act === CANCEL_COMPACTION_ACTION) {
+			if (!this.ctx.viewSession.cancelPendingColdCompaction?.()) return false;
+			this.ctx.syncComposerState();
 			return true;
 		}
 		// The viewing header: an ancestor crumb, or back to main.
