@@ -28,7 +28,7 @@ export interface BashInteractiveResult extends OutputSummary {
  * unattended-command guard (`CI`, `NO_COLOR`, dumb `TERM`, pagers off, …) still at its guard value, so
  * the command inherits omp's own value instead. A value the session set itself stays.
  */
-function terminalEnv(exports: Record<string, string>): Record<string, string> {
+export function terminalEnv(exports: Record<string, string>): Record<string, string> {
 	const env = { ...exports };
 	const guards = buildNonInteractiveEnv();
 	for (const name in guards) {
@@ -91,6 +91,32 @@ function watchInputWait(command: string, settings: Settings, session: PtySession
 	};
 }
 
+/**
+ * A terminal the card drives, whose shell outlives the call: the session's
+ * privileged-command terminal (`bash-auth-terminal.ts`).
+ */
+export interface InteractivePtyRun {
+	/** The terminal; the card writes its stdin, resizes it, and reads its output. */
+	readonly session: PtySession;
+	/** Run one command on the terminal and resolve when it settled. */
+	start(onChunk: (chunk: string) => void): Promise<PtyRunResult>;
+	/** Kill what the terminal runs. */
+	kill(): void;
+}
+
+interface TerminalCardOptions {
+	command: string;
+	session: PtySession;
+	kill: () => void;
+	/** Starts the run; the card has already sized the terminal for its grid. */
+	start: (onChunk: (chunk: string) => void, onStart: (pid: number) => void) => Promise<PtyRunResult>;
+	timeoutMs?: number;
+	signal?: AbortSignal;
+	allocateArtifact?: ArtifactAllocator;
+	sanitizeOutput?: (text: string) => string;
+	onStart?: (pid: number) => void;
+}
+
 /** Run `application` with `args` on a pseudo-terminal the user drives through an overlay showing `command`. */
 export async function runInteractiveBashPty(
 	ui: Pick<NonNullable<AgentToolContext["ui"]>, "custom">,
@@ -109,6 +135,76 @@ export async function runInteractiveBashPty(
 		onStart?: (pid: number) => void;
 	},
 ): Promise<BashInteractiveResult> {
+	const session = new PtySession();
+	return runTerminalCard(ui, {
+		command: options.command,
+		session,
+		kill: () => {
+			try {
+				session.kill();
+			} catch {
+				// ignore
+			}
+		},
+		start: (onChunk, onStart) =>
+			session.startArgv(
+				{
+					application: options.application,
+					args: options.args,
+					cwd: options.cwd,
+					timeoutMs: options.timeoutMs,
+					env: terminalEnv(options.env),
+					signal: options.signal,
+					cols: 120,
+					rows: 40,
+				},
+				(err, chunk) => {
+					if (!err && chunk) onChunk(chunk);
+				},
+				(err, pid) => {
+					if (!err) onStart(pid);
+				},
+			),
+		timeoutMs: options.timeoutMs,
+		signal: options.signal,
+		allocateArtifact: options.allocateArtifact,
+		sanitizeOutput: options.sanitizeOutput,
+		onStart: options.onStart,
+	});
+}
+
+/**
+ * Run one privileged command on the session's auth terminal, which outlives the
+ * call so the auth command's own password cache applies across calls.
+ */
+export async function runAuthTerminalBashPty(
+	ui: Pick<NonNullable<AgentToolContext["ui"]>, "custom">,
+	options: {
+		command: string;
+		run: InteractivePtyRun;
+		timeoutMs?: number;
+		signal?: AbortSignal;
+		allocateArtifact?: ArtifactAllocator;
+		sanitizeOutput?: (text: string) => string;
+	},
+): Promise<BashInteractiveResult> {
+	return runTerminalCard(ui, {
+		command: options.command,
+		session: options.run.session,
+		kill: () => options.run.kill(),
+		// The shell is already running: its tty size follows the card from the resize below.
+		start: onChunk => options.run.start(onChunk),
+		timeoutMs: options.timeoutMs,
+		signal: options.signal,
+		allocateArtifact: options.allocateArtifact,
+		sanitizeOutput: options.sanitizeOutput,
+	});
+}
+
+async function runTerminalCard(
+	ui: Pick<NonNullable<AgentToolContext["ui"]>, "custom">,
+	options: TerminalCardOptions,
+): Promise<BashInteractiveResult> {
 	const settings = await Settings.init();
 	const graphics = new TerminalGraphicsDecoder();
 	const newlines = new StreamNewlineNormalizer();
@@ -123,7 +219,7 @@ export async function runInteractiveBashPty(
 	try {
 		return await ui.custom<BashInteractiveResult>(
 			(host, _theme, _keybindings, done) => {
-				const session = new PtySession();
+				const session = options.session;
 				const size = untrack(() => host.size());
 				const grid = PtyConsoleModel.gridFor(size.columns, size.rows);
 				const model = new PtyConsoleModel(options.command, grid, {
@@ -135,13 +231,7 @@ export async function runInteractiveBashPty(
 							// ignore writes after command exits
 						}
 					},
-					onKill: () => {
-						try {
-							session.kill();
-						} catch {
-							// ignore
-						}
-					},
+					onKill: options.kill,
 					onResize: (cols, rows) => session.resize(cols, rows),
 				});
 				const stopFitting = createRoot(dispose => {
@@ -179,28 +269,22 @@ export async function runInteractiveBashPty(
 						});
 					})();
 				};
-				void session
-					.startArgv(
-						{
-							application: options.application,
-							args: options.args,
-							cwd: options.cwd,
-							timeoutMs: options.timeoutMs,
-							env: terminalEnv(options.env),
-							signal: options.signal,
-							cols: grid.cols,
-							rows: grid.rows,
-						},
-						(err, chunk) => {
-							if (finished || err || !chunk) return;
+				// A shell started before this card keeps running: give it the card's size before its next command.
+				try {
+					session.resize(grid.cols, grid.rows);
+				} catch {
+					// A terminal whose child already exited refuses the resize.
+				}
+				void options
+					.start(
+						chunk => {
+							if (finished) return;
 							inputWatch.output();
 							model.append(chunk);
 							const clean = graphics.push(chunk);
 							if (clean) sink.push(newlines.push(clean));
 						},
-						(err, pid) => {
-							if (!err) options.onStart?.(pid);
-						},
+						pid => options.onStart?.(pid),
 					)
 					.then(finalize)
 					.catch(error => {

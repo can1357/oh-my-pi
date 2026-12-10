@@ -84,13 +84,19 @@ import { quotePosixArgument } from "../utils/shell-quote";
 import type { ToolSession } from ".";
 import { owningSessionId } from "./session-id";
 import { canToolAllowAvoidPrompt, truncateForPrompt } from "./approval";
-import { type BashInteractiveResult, runInteractiveBashPty } from "./bash-interactive";
+import {
+	type BashInteractiveResult,
+	runAuthTerminalBashPty,
+	runInteractiveBashPty,
+	terminalEnv,
+} from "./bash-interactive";
 import type { ShellTrace } from "@oh-my-pi/pi-wire";
 import { applyPatchShellInput } from "./bash-apply-patch";
 import { hostCommandUrls, urlBacking } from "./bash-host-urls";
 import { bashInterception } from "./bash-interceptor";
 import { rewriteGitWorktreeAdd } from "./bash-worktree-rewrite";
-import { canUseInteractiveBashPty } from "./bash-pty-selection";
+import { authPromptRequired, bashNeedsAuthTerminal, canUseInteractiveBashPty } from "./bash-pty-selection";
+import { authTerminalFor, persistableAuthArgv } from "./bash-auth-terminal";
 import { invalidateGithubCacheForBashCommand, invalidateGithubCacheForBashResult } from "./gh-cache-invalidation";
 import { serviceLogs, startService, type ServiceReady } from "../launch/services";
 import { O2CTL_COMMAND, runO2ctlCommand } from "../o2ctl";
@@ -1382,6 +1388,43 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			board.entry?.dispose();
 			if (source !== undefined) await fs.promises.rm(source, { force: true });
 		}
+	}
+
+	/**
+	 * Run one privileged command on the session's auth terminal.
+	 *
+	 * `doas` and `sudo` key the password they cache on the asking process's
+	 * parent, its session and its tty, so a terminal per call never lets that
+	 * cache apply and every privileged call asks again. The shell behind this
+	 * one is started once per agent session and kept, so the cache does apply.
+	 */
+	async #runOnAuthTerminal(
+		ui: Pick<NonNullable<AgentToolContext["ui"]>, "custom">,
+		run: {
+			command: string;
+			argv: readonly string[];
+			hostCwd: string;
+			sessionId: string | undefined;
+			sessionEnv: Record<string, string>;
+			timeoutMs: number | undefined;
+			signal: AbortSignal | undefined;
+			sanitizeOutput?: (text: string) => string;
+		},
+	): Promise<BashInteractiveResult> {
+		const terminal = authTerminalFor(run.sessionId ?? `process-${process.pid}`, () => ({
+			cwd: run.hostCwd,
+			env: terminalEnv(run.sessionEnv),
+			cols: 120,
+			rows: 40,
+		}));
+		return runAuthTerminalBashPty(ui, {
+			command: run.sanitizeOutput?.(run.command) ?? run.command,
+			run: terminal.begin({ argv: run.argv, cwd: run.hostCwd, timeoutMs: run.timeoutMs, signal: run.signal }),
+			timeoutMs: run.timeoutMs,
+			signal: run.signal,
+			allocateArtifact: this.session.allocateOutputArtifact,
+			sanitizeOutput: run.sanitizeOutput,
+		});
 	}
 
 	/** Service launch mode: live `launch.enabled` while `bash` itself is an active tool. */
@@ -2715,9 +2758,23 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			}
 		}
 
-		const interactiveUi = canUseInteractiveBashPty(pty === true, ctx) ? ctx?.ui : undefined;
-		if (pty && !interactiveUi) {
-			pendingNotices.push("[pty unavailable; ran without]");
+		// A command that reads its password from the controlling terminal
+		// (`doas systemctl restart x`) has none in the plain executor, where it
+		// fails with `Authentication failed` instead of prompting. Give it the
+		// interactive PTY an explicit `pty: true` call gets — and, when the whole
+		// line is one privileged command, the session's own auth terminal, whose
+		// parent, session and tty stay the same so `doas`/`sudo` reuse the
+		// password they were already given.
+		const authPty = pty === undefined && bashNeedsAuthTerminal(command);
+		const authArgv = authPty ? persistableAuthArgv(command) : undefined;
+		const authPrompt = authPty && (await authPromptRequired(command, { cwd: commandCwd, env: sessionEnv }));
+		const interactiveUi = canUseInteractiveBashPty(pty === true || authPrompt, ctx) ? ctx?.ui : undefined;
+		if ((pty === true || authPrompt) && !interactiveUi) {
+			pendingNotices.push(
+				authPrompt
+					? "This command reads its password from the terminal, and no interactive terminal is available here (no UI, PI_NO_PTY, or headless); it ran without one and cannot authenticate. Ask the user to run it."
+					: "[pty unavailable; ran without]",
+			);
 		}
 		const wallTimeStart = performance.now();
 		// The call is the run here: a verdict wait needs no foreground hold, only the deadline paused.
@@ -2742,17 +2799,28 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 					})
 			: undefined;
 		const result: BashResult | BashInteractiveResult = interactiveUi
-			? await this.#runOnTerminal(interactiveUi, {
-					command,
-					hostCwd,
-					urlCwd: virtualCwd,
-					sessionId,
-					sessionEnv,
-					timeoutMs,
-					signal,
-					mounts: await shellMounts(sessionResolveContext(this.session, { signal }), approvalTier),
-					sanitizeOutput,
-				})
+			? authArgv !== undefined
+				? await this.#runOnAuthTerminal(interactiveUi, {
+						command,
+						argv: authArgv,
+						hostCwd,
+						sessionId,
+						sessionEnv,
+						timeoutMs,
+						signal,
+						sanitizeOutput,
+					})
+				: await this.#runOnTerminal(interactiveUi, {
+						command,
+						hostCwd,
+						urlCwd: virtualCwd,
+						sessionId,
+						sessionEnv,
+						timeoutMs,
+						signal,
+						mounts: await shellMounts(sessionResolveContext(this.session, { signal }), approvalTier),
+						sanitizeOutput,
+					})
 			: // executeBash runs its OWN direnv preflight internally — pass the RAW
 				// command here so the unset prefix is not applied twice.
 				await executeBash(command, {

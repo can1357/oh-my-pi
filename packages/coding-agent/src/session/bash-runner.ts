@@ -12,6 +12,7 @@ import {
 } from "../exec/bash-executor";
 import type { ExtensionRunner } from "../extensibility/extensions";
 import { outputMeta } from "../tools/output-meta";
+import { disposeAuthTerminal } from "../tools/bash-auth-terminal";
 import { clampTimeout } from "../tools/tool-timeouts";
 import type { BashExecutionMessage } from "./messages";
 import type { SessionManager } from "./session-manager";
@@ -294,6 +295,7 @@ export class BashRunner {
 		// them as dispose does, rather than holding each one until process exit.
 		if (success && transition.oldSessionId !== manager.getSessionId()) {
 			releaseShellSessions(transition.oldSessionId);
+			disposeAuthTerminal(transition.oldSessionId);
 		}
 		if (transition.detachedManager && (oldDestination.kind !== "detached" || transition.oldTarget.refs === 0)) {
 			void transition.detachedManager.close().catch(error => {
