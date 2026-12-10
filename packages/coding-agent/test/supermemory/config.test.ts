@@ -281,4 +281,19 @@ describe("resolveSupermemoryNamespace", () => {
 		expect(resolveSupermemoryNamespace(dir.path(), perProject)).not.toBe(tag);
 		expect(resolveSupermemoryNamespace(repo, { namespace: undefined, scoping: "global" })).toBe("omp-global");
 	});
+
+	it.skipIf(process.platform === "win32")(
+		"keeps a POSIX path containing `\\` apart from its `/` look-alike",
+		async () => {
+			dir = TempDir.createSync("@supermemory-tag-");
+			const backslashed = path.join(dir.path(), "a\\b");
+			const nested = path.join(dir.path(), "a", "b");
+			await fs.mkdir(backslashed);
+			await fs.mkdir(nested, { recursive: true });
+			const perProject = { namespace: undefined, scoping: "per-project" } as const;
+			expect(resolveSupermemoryNamespace(backslashed, perProject)).not.toBe(
+				resolveSupermemoryNamespace(nested, perProject),
+			);
+		},
+	);
 });

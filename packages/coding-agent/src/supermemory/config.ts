@@ -118,7 +118,9 @@ export function resolveSupermemoryNamespace(
 ): string {
 	if (config.namespace) return config.namespace;
 	if (config.scoping === "global") return "omp-global";
-	const identity = resolveEquivalentPath(vcs.repo(cwd)?.primaryRoot() ?? cwd).replace(/\\/g, "/");
+	// Only Windows paths use `\` as a separator; elsewhere it is a valid file-name character.
+	const root = resolveEquivalentPath(vcs.repo(cwd)?.primaryRoot() ?? cwd);
+	const identity = process.platform === "win32" ? root.replace(/\\/g, "/") : root;
 	const digest = new Bun.CryptoHasher("sha256").update(identity).digest("hex");
 	return `omp-project-${digest.slice(0, 24)}`;
 }
