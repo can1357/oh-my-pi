@@ -657,6 +657,9 @@ const ARG_SCHEMAS: Record<string, ArgSchema> = {
 	todo: argSchema("op items task phase list reason tasks content status phase_note"),
 	wait: argSchema("ids timeout#"),
 	web_search: argSchema("query limit# recency num_search_results# max_tokens# temperature#"),
+	lookup: argSchema(
+		"kind query location origin destination depart return checkin checkout guests# limit# entity_type provider",
+	),
 	ask: argSchema("html"),
 	ast_grep: argSchema("pat path lang skip# limit#"),
 	ast_edit: argSchema("pat out ops paths path lang"),
