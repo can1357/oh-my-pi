@@ -51,6 +51,7 @@
 - In Tern, ⌫ at the start of a `?`, `!` or `$` draft removes its btw, bash or python chip instead of doing nothing
 - Table charts read a score column like `24/24` the same in every row, so a table whose row names contain ` / ` gets the same scorecard as one without, instead of a panel per row
 - Table charts no longer draw a panel per row that puts different quantities (total tokens beside a count of writes) on one axis
+- A session whose account keeps answering `503 … high demand` moves to another stored account on the second refusal instead of retrying the same account until the retry budget runs out
 - On macOS, importing Antigravity CLI sessions while `agy` is not running keeps their titles and hides subagents, workflow agents, and side questions as agy does, instead of reading none of agy's conversation index ([#22434](https://github.com/can1357/oh-my-pi/pull/22434) by [@wolfiesch](https://github.com/wolfiesch))
 - `omp mv` on a large session store finishes in seconds instead of minutes
 - Template and shell interpolations like `${a}-${b}` in chat text stay text instead of rendering as LaTeX math

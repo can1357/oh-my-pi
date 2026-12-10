@@ -122,6 +122,11 @@ const MALFORMED_FUNCTION_CALL_MAX_RETRIES = 3;
 const STREAM_STALL_CONTINUE_MAX_RETRIES = 3;
 const GENERIC_ABORT_MAX_RETRIES = 2;
 const SIBLING_UNBLOCK_BUFFER_MS = 1_000;
+/** Capacity refusals in one retry saga on the same account and model before it rotates to a sibling. */
+const CAPACITY_ROTATE_AFTER = 2;
+/** How long a sibling stays preferred over an account that kept refusing for capacity. */
+const CAPACITY_BLOCK_MS = 10 * 60_000;
+const CAPACITY_REFUSAL_RE = /\b503\b|\bservice[_ ]unavailable\b|\bhigh demand\b/i;
 /** Bounds best-effort usage-limit bookkeeping so a stalled report or sibling probe cannot hold the terminal agent_end event. */
 const USAGE_LIMIT_BOOKKEEPING_TIMEOUT_MS = 3_000;
 const NON_WHITESPACE_RE = /\S/;
@@ -465,6 +470,8 @@ export class TurnRecovery {
 	readonly #refusalWalkTried = new Set<string>();
 	/** Per-model account walk allowance, snapshotted once and cleared when the retry saga ends. */
 	readonly #accountPolicyRotationsRemaining = new Map<string, number>();
+	/** Per-model capacity refusals on the current account, cleared when the retry saga ends. */
+	readonly #capacityRefusals = new Map<string, number>();
 	#requestBodyReadTimeoutRecoveryPromptSequence: number | undefined;
 	#retryPromise: Promise<void> | undefined;
 	#retryResolve: (() => void) | undefined;
@@ -1061,6 +1068,7 @@ export class TurnRecovery {
 		this.#refusalWalkTried.clear();
 		this.#reasoningRefusalRetriedModel = undefined;
 		this.#accountPolicyRotationsRemaining.clear();
+		this.#capacityRefusals.clear();
 		if (this.#retryResolve) {
 			this.#retryResolve();
 			this.#retryResolve = undefined;
@@ -3218,6 +3226,36 @@ export class TurnRecovery {
 				if (this.#retryAbortController === rotateAbortController) this.#retryAbortController = undefined;
 			}
 			if (switchedCredential) delayMs = 0;
+		}
+		// One account in a pool can keep answering 503 "high demand" while its siblings serve
+		// (Google AI Ultra throttles per account). Backing off on the same account only spends
+		// the budget, so the second capacity refusal in a saga moves the session to a sibling.
+		if (
+			!switchedCredential &&
+			!accountPolicyDenial &&
+			currentModel &&
+			!AIError.is(id, AIError.Flag.UsageLimit) &&
+			message.errorStatus !== 429 &&
+			(message.errorStatus === 503 || CAPACITY_REFUSAL_RE.test(errorMessage))
+		) {
+			const capacityKey = `${currentModel.provider}/${currentModel.id}`;
+			const refusals = (this.#capacityRefusals.get(capacityKey) ?? 0) + 1;
+			this.#capacityRefusals.set(capacityKey, refusals);
+			if (
+				refusals >= CAPACITY_ROTATE_AFTER &&
+				this.#host.modelRegistry.authStorage.credentials.list(currentModel.provider).length > 1
+			) {
+				this.#capacityRefusals.delete(capacityKey);
+				const mark = await this.#host.modelRegistry.authStorage.limits.markReached(
+					currentModel.provider,
+					this.#host.sessionId(),
+					{ retryAfterMs: CAPACITY_BLOCK_MS, modelScoped: true, modelId: currentModel.id },
+				);
+				if (mark.switched) {
+					switchedCredential = true;
+					delayMs = 0;
+				}
+			}
 		}
 		// A thinking-loop failure is not a provider failure: the model looped even
 		// after pi-ai's loop guard cut it and continued. Walking `fallbackChains`
