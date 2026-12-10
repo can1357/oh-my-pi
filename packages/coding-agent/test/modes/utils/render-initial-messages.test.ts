@@ -369,7 +369,7 @@ describe("UiHelpers.renderInitialMessages — image replay", () => {
 	});
 
 	it("replays reopened session image blocks through the cold-start rebuild path", async () => {
-		using tempDir = TempDir.createSync("@pi-render-initial-image-replay-");
+		using tempDir = TempDir.createSync("pi-render-initial-image-replay-");
 		const session = SessionManager.create(tempDir.path(), tempDir.path());
 		for (const message of [
 			...readImage("read-reopened", "reopened.png"),
