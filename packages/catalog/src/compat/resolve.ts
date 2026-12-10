@@ -1170,7 +1170,6 @@ interface RuleThinking {
 	suppressWhenOff?: boolean;
 	supportsDisplay?: boolean;
 	prefixBinding?: boolean;
-	upgradeNeutral?: boolean;
 	unverified?: boolean;
 }
 
@@ -1191,7 +1190,6 @@ function readRuleThinking(axes: ResolvedAxes): RuleThinking {
 	if (typeof raw.suppressWhenOff === "boolean") out.suppressWhenOff = raw.suppressWhenOff;
 	if (typeof raw.supportsDisplay === "boolean") out.supportsDisplay = raw.supportsDisplay;
 	if (typeof raw.prefixBinding === "boolean") out.prefixBinding = raw.prefixBinding;
-	if (typeof raw.upgradeNeutral === "boolean") out.upgradeNeutral = raw.upgradeNeutral;
 	if (typeof raw.unverified === "boolean") out.unverified = raw.unverified;
 	return out;
 }
@@ -1200,11 +1198,13 @@ function readRuleThinking(axes: ResolvedAxes): RuleThinking {
  * Compat-time reasoning capability. `axes.reasoning` also promotes targets on
  * reviewed effort corrections (the cascade's thinking-axis gate), but compat
  * repairs missing or stale capability evidence only where the matching contract
- * opted in with `thinking-upgrade-neutral`. Otherwise explicit false is authoritative.
+ * opted in with `thinking-upgrade-neutral`. The `"missing"` mode of an exact-model
+ * ladder preserves a reported false and only fills absent capability metadata.
  */
 function compatReasoning<TApi extends Api>(spec: ModelSpec<TApi>, axes: ResolvedAxes): boolean {
 	if (spec.reasoning === true) return true;
-	return axes.reasoning && readRuleThinking(axes).upgradeNeutral === true;
+	const upgrade = axes.thinking.upgradeNeutral;
+	return axes.reasoning && (upgrade === true || (upgrade === "missing" && spec.reasoning === undefined));
 }
 
 /** Identity-derived `requiresEffort` default (mandatory-reasoning lineages). */

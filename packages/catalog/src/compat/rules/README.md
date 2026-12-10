@@ -330,6 +330,8 @@ The highest-ranked matching assignment wins for that axis. Two distinct rules th
 
 Wire axes are considered for every matching target. Thinking axes require `reasoning`, except that an exact model selector declaring `thinking-efforts` opens the gate for reviewed corrections. A winning `thinking-upgrade-neutral #true` scoped to a recognized class, family, revision, or model selector also opens it when a matching effort ladder exists; provider-wide opt-in alone does not. Materializing a neutral spec as reasoning-capable requires that opt-in and no explicit thinking vocabulary. A winning `thinking-unverified #true` (scoped `class "unknown"` on hosts whose model list carries no capability metadata) instead offers an unclassified neutral spec its ladder as `ThinkingConfig.unverified`: off until the user picks an effort, and sent as non-reasoning without one; it never changes compat. Family and revision selectors never match targets missing that rank. An unmatched target resolves to empty maps; the cascade does not infer negative capabilities from absence.
 
+An exact-model effort ladder can use `thinking-upgrade-neutral "missing"` to infer support only when the spec omits `reasoning`. A reported `reasoning: false` keeps thinking disabled.
+
 ## Runtime behavior grammar
 
 `runtime/behavior.kdl` has one root `behavior` node. Child node kinds (all optional, strict shapes):

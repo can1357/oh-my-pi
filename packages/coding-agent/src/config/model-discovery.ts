@@ -1312,7 +1312,11 @@ export async function discoverOpenAIModelsList(
 						headers = { ...baseHeaders, "x-goog-api-key": key };
 						// Fetch only strips standard auth headers on cross-origin redirects.
 						redirect = "manual";
-						return fetchDiscoveryJson(ctx, modelsUrl, headers, signal, redirect);
+						return fetchDiscoveryJson(ctx, modelsUrl, headers, signal, redirect).catch(() => {
+							signal.throwIfAborted();
+							// The bearer rejection is what drives credential refresh or rotation.
+							throw error;
+						});
 					});
 					if (nativeGemini && isRecord(payload) && !Array.isArray(payload.data) && Array.isArray(payload.models)) {
 						const gemini = await collectGeminiModelPages(async pageToken => {
