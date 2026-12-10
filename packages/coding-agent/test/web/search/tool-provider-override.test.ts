@@ -1,36 +1,26 @@
 /**
- * `web_search` exposes a per-request `provider` override: an explicit provider
- * is terminal, so it bypasses the configured web chain and fails instead of
- * falling back to another engine. `providers.webSearchExclude` and
- * `providers.webKeyless` outrank the override: a barred engine is refused,
- * never queried, including inside the Public Web fan-out.
+ * `web_search`'s opt-in `provider` argument (`providers.webSearchProviderChoice`):
+ * the model picks one search family of the configured `web` chain, which runs only
+ * that family's entries and never falls back to another engine. Off, the argument is
+ * neither advertised nor honored.
  */
-import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
-import { type } from "@oh-my-pi/omptype";
+import { afterEach, beforeEach, describe, expect, it, setSystemTime, vi } from "bun:test";
 import type { AuthStorage } from "@oh-my-pi/pi-ai";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import {
 	cfgProvidersWebKeyless,
-	cfgProvidersWebSearchExclude,
+	cfgProvidersWebSearchProviderChoice,
 	cfgRetryFallbackChains,
 } from "@oh-my-pi/pi-coding-agent/session/settings";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
-import {
-	runSearchQuery,
-	type SearchToolParams,
-	webSearchSchema,
-	WebSearchTool,
-} from "@oh-my-pi/pi-coding-agent/web/search";
+import { runSearchQuery, type SearchToolParams, WebSearchTool } from "@oh-my-pi/pi-coding-agent/web/search";
 import * as provider from "@oh-my-pi/pi-coding-agent/web/search/provider";
 import type { SearchParams } from "@oh-my-pi/pi-coding-agent/web/search/providers/base";
-import type { SearchResponse } from "@oh-my-pi/pi-coding-agent/web/search/types";
+import { SearchProviderError, type SearchResponse } from "@oh-my-pi/pi-coding-agent/web/search/types";
 import { createInMemoryAuthStorage } from "../../helpers/agent-session-setup";
 
-/** The real engine loader, captured before any test replaces it. */
-const loadSearchProvider = provider.getSearchProvider;
-
-describe("web_search provider parameter", () => {
+describe("web_search provider choice", () => {
 	let settings: Settings;
 	let authStorage: AuthStorage;
 	let modelRegistry: ModelRegistry;
@@ -45,16 +35,24 @@ describe("web_search provider parameter", () => {
 		};
 	};
 
-	function engine(available = true, keyless = false): provider.SearchProvider {
+	function engine(
+		search: (params: SearchParams) => Promise<SearchResponse> = recordAndAnswer,
+		{ available = true, keyless = false } = {},
+	): provider.SearchProvider {
 		return {
 			id: "brave",
 			label: "Engine",
 			isAvailable: () => available,
 			isExplicitlyAvailable: () => available,
 			isKeyless: () => keyless,
-			search: recordAndAnswer,
+			search,
 		};
 	}
+
+	const tool = () => new WebSearchTool({ authStorage, modelRegistry, settings } as unknown as ToolSession);
+	const run = (params: SearchToolParams) => runSearchQuery(params, { authStorage, modelRegistry, settings });
+	const advertised = () =>
+		(tool().parameters.toJsonSchema() as { properties: { provider?: { enum?: string[] } } }).properties.provider;
 
 	beforeEach(async () => {
 		settings = await Settings.init({ inMemory: true });
@@ -64,124 +62,128 @@ describe("web_search provider parameter", () => {
 		attempted = [];
 		settings.setModelRole("web", "web/brave");
 		cfgRetryFallbackChains.set(settings, { web: ["web/kagi"] });
+		cfgProvidersWebSearchProviderChoice.set(settings, true);
 		vi.spyOn(provider, "getSearchProvider").mockResolvedValue(engine());
 		vi.spyOn(provider, "getGroundedSearchProvider").mockResolvedValue(engine());
 	});
 
 	afterEach(() => {
 		vi.restoreAllMocks();
+		setSystemTime();
 		resetSettingsForTest();
 		authStorage.close();
 	});
 
-	const run = (query: { query: string; provider?: "auto" | "kagi" | "mojeek" | "brave" | "public" }) =>
-		runSearchQuery(query, { authStorage, modelRegistry, settings });
+	it("neither advertises nor honors provider while the setting is off", async () => {
+		cfgProvidersWebSearchProviderChoice.set(settings, false);
+		expect(advertised()).toBeUndefined();
 
-	it("advertises the optional provider choice and rejects unknown engines", () => {
-		const advertised = webSearchSchema.toJsonSchema() as {
-			properties: { provider?: { enum?: string[] } };
-			required?: string[];
-		};
-		expect(advertised.properties.provider?.enum).toContain("public");
-		expect(advertised.properties.provider?.enum).toContain("auto");
-		expect(advertised.required ?? []).not.toContain("provider");
-		expect(webSearchSchema({ query: "q", provider: "not-a-provider" }) instanceof type.errors).toBe(true);
+		const result = await tool().execute("call", { query: "anything", provider: "kagi" });
+		expect(attempted).toEqual(["web/brave"]);
+		expect(result.details?.error).toBeUndefined();
 	});
 
-	it("queries only the requested provider, ahead of the configured chain", async () => {
+	it("offers auto plus the configured chain's families, nothing else", () => {
+		expect(advertised()?.enum?.toSorted()).toEqual(["auto", "brave", "kagi"]);
+	});
+
+	it("queries only the picked family, ahead of the chain's primary", async () => {
 		const result = await run({ query: "anything", provider: "kagi" });
 		expect(attempted).toEqual(["web/kagi"]);
 		expect(result.details.error).toBeUndefined();
 	});
 
-	it("reaches an engine the configured chain does not list", async () => {
-		await run({ query: "anything", provider: "mojeek" });
-		expect(attempted).toEqual(["web/mojeek"]);
+	it("walks the whole chain for auto", async () => {
+		vi.spyOn(provider, "getSearchProvider").mockImplementation(async id =>
+			engine(
+				id === "brave"
+					? async params => {
+							attempted.push(`${params.model.provider}/${params.model.id}`);
+							throw new Error("down");
+						}
+					: recordAndAnswer,
+			),
+		);
+		await run({ query: "anything", provider: "auto" });
+		expect(attempted).toEqual(["web/brave", "web/kagi"]);
 	});
 
-	it("fails instead of falling back when the requested provider is unavailable", async () => {
+	it("refuses a family outside the chain without querying anything", async () => {
+		const result = await run({ query: "anything", provider: "mojeek" });
+		expect(attempted).toEqual([]);
+		expect(result.details.error).toContain("not in the configured web search chain");
+	});
+
+	it("fails instead of falling back when the picked family fails", async () => {
 		vi.spyOn(provider, "getSearchProvider").mockImplementation(async id =>
-			id === "kagi" ? engine(false) : engine(),
+			engine(
+				id === "kagi"
+					? async params => {
+							attempted.push(`${params.model.provider}/${params.model.id}`);
+							throw new Error("kagi is down");
+						}
+					: recordAndAnswer,
+			),
 		);
 		const result = await run({ query: "anything", provider: "kagi" });
-		expect(attempted).toEqual([]);
-		expect(result.details.error).toContain("unavailable");
-	});
-
-	it("refuses an excluded provider instead of querying it", async () => {
-		cfgProvidersWebSearchExclude.set(settings, ["mojeek"]);
-		const result = await new WebSearchTool({
-			authStorage,
-			modelRegistry,
-			settings,
-		} as unknown as ToolSession).execute("call", { query: "anything", provider: "mojeek" });
-		expect(attempted).toEqual([]);
-		expect(result.details?.error).toContain("providers.webSearchExclude");
-		expect(result.content.map(part => (part.type === "text" ? part.text : "")).join("")).toStartWith("Error:");
-	});
-
-	it("walks the configured chain for auto, skipping an excluded engine", async () => {
-		cfgProvidersWebSearchExclude.set(settings, ["brave"]);
-		await run({ query: "anything", provider: "auto" });
 		expect(attempted).toEqual(["web/kagi"]);
+		expect(result.details.error).toContain("kagi is down");
 	});
 
-	it("ignores a model selector smuggled into tool arguments", async () => {
-		cfgProvidersWebSearchExclude.set(settings, ["mojeek"]);
-		const smuggled = { query: "anything", model: "web/mojeek" } as SearchToolParams;
-		await new WebSearchTool({ authStorage, modelRegistry, settings } as unknown as ToolSession).execute(
-			"call",
-			smuggled,
+	it("falls back within a family across its chain entries", async () => {
+		for (const xai of ["xai", "xai-oauth"]) authStorage.keys.setRuntime(xai, `test-${xai}-key`);
+		cfgRetryFallbackChains.set(settings, { web: ["xai/grok-4.6", "xai-oauth/grok-4.6", "web/kagi"] });
+		let first = true;
+		vi.spyOn(provider, "getGroundedSearchProvider").mockResolvedValue(
+			engine(async params => {
+				if (first) {
+					first = false;
+					attempted.push(`${params.model.provider}/${params.model.id}`);
+					throw new Error("first transport down");
+				}
+				return recordAndAnswer(params);
+			}),
 		);
-		expect(attempted).toEqual(["web/brave"]);
+		expect(advertised()?.enum?.toSorted()).toEqual(["auto", "brave", "kagi", "xai"]);
+
+		const result = await run({ query: "anything", provider: "xai" });
+		expect(result.details.error).toBeUndefined();
+		expect(attempted.toSorted()).toEqual(["xai-oauth/grok-4.6", "xai/grok-4.6"]);
 	});
 
-	it("refuses an excluded engine named by a one-shot CLI selector", async () => {
-		cfgProvidersWebSearchExclude.set(settings, ["mojeek"]);
-		const result = await runSearchQuery(
-			{ query: "anything", model: "web/mojeek" },
-			{ authStorage, modelRegistry, settings },
+	it("keeps a picked engine inside its rate-limit cooldown", async () => {
+		setSystemTime(new Date("2026-01-01T00:00:00Z"));
+		let limited = true;
+		vi.spyOn(provider, "getSearchProvider").mockResolvedValue(
+			engine(async params => {
+				attempted.push(`${params.model.provider}/${params.model.id}`);
+				if (limited) throw new SearchProviderError("kagi", "slow down", 429);
+				return recordAndAnswer(params);
+			}),
 		);
-		expect(attempted).toEqual([]);
-		expect(result.details.error).toContain("providers.webSearchExclude");
+		await run({ query: "anything", provider: "kagi" });
+		limited = false;
+		const skipped = await run({ query: "anything", provider: "kagi" });
+		expect(attempted).toEqual(["web/kagi"]);
+		expect(skipped.details.error).toContain("rate-limited");
+
+		// Past the cooldown the engine runs again (and its entry clears for later tests).
+		setSystemTime(new Date("2026-01-01T00:06:00Z"));
+		const resumed = await run({ query: "anything", provider: "kagi" });
+		expect(resumed.details.error).toBeUndefined();
 	});
 
-	it.each(["xai", "xai-oauth"])(
-		"grounds a forced provider on the %s session transport under --offline",
-		async sessionProvider => {
-			for (const xai of ["xai", "xai-oauth"]) authStorage.keys.setRuntime(xai, `test-${xai}-key`);
-			const offline = Settings.isolated({ "models.offline": true });
-			offline.setModelRole("web", "web/brave");
-			cfgRetryFallbackChains.set(offline, { web: ["web/kagi"] });
-			const registry = new ModelRegistry(authStorage, undefined, { settings: offline });
-			const sessionModel = registry.find(sessionProvider, "grok-4.6")!;
-			const result = await runSearchQuery(
-				{ query: "anything", provider: "xai" },
-				{ authStorage, modelRegistry: registry, settings: offline, sessionModel },
-			);
-			expect(result.details.error).toBeUndefined();
-			expect(attempted).toEqual([`${sessionProvider}/grok-4.6`]);
-		},
-	);
-
-	it("keeps a keyless provider behind providers.webKeyless", async () => {
+	it("keeps a keyless family behind providers.webKeyless", async () => {
 		cfgProvidersWebKeyless.set(settings, false);
-		vi.spyOn(provider, "getSearchProvider").mockResolvedValue(engine(true, true));
-		const result = await run({ query: "anything", provider: "public" });
+		vi.spyOn(provider, "getSearchProvider").mockResolvedValue(engine(recordAndAnswer, { keyless: true }));
+		const result = await run({ query: "anything", provider: "kagi" });
 		expect(attempted).toEqual([]);
 		expect(result.details.error).toContain("providers.webKeyless is off");
 	});
 
-	it("keeps an excluded engine out of the Public Web fan-out", async () => {
-		cfgProvidersWebSearchExclude.set(settings, ["mojeek"]);
-		const fannedOut: string[] = [];
-		vi.spyOn(provider, "getSearchProvider").mockImplementation(async id => {
-			if (id === "public") return loadSearchProvider(id);
-			fannedOut.push(id);
-			return engine();
-		});
-		const result = await run({ query: "anything", provider: "public" });
-		expect(result.details.error).toBeUndefined();
-		expect(fannedOut.toSorted()).toEqual(["duckduckgo", "ecosia", "google", "startpage"]);
+	it("ignores a model selector smuggled into tool arguments", async () => {
+		const smuggled = { query: "anything", model: "web/mojeek" } as SearchToolParams;
+		await tool().execute("call", smuggled);
+		expect(attempted).toEqual(["web/brave"]);
 	});
 });

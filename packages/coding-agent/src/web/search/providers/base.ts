@@ -74,11 +74,6 @@ export interface SearchParams {
 	/** Whether the selected model came from an explicit role-chain entry. */
 	explicit?: boolean;
 	/**
-	 * Search provider ids `providers.webSearchExclude` bars. Aggregates that fan
-	 * out to other engines MUST skip these.
-	 */
-	excludedEngines?: readonly string[];
-	/**
 	 * Optional session id used as the round-robin / sticky key when selecting
 	 * among multiple credentials for the same provider. Pass through from the
 	 * caller's agent session when available; otherwise omit.
