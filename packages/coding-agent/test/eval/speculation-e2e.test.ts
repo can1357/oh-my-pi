@@ -17,11 +17,15 @@ import {
 	EvalSpeculationStore,
 	registerEvalSpeculation,
 } from "@oh-my-pi/pi-coding-agent/eval/speculation/completion-store";
+import { ExtensionRuntime } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
+import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
+import { ExtensionToolWrapper } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/wrapper";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
+import { CodingAgentSpeculativeExecutionHost } from "@oh-my-pi/pi-coding-agent/speculation/host";
 import { EvalTool } from "@oh-my-pi/pi-coding-agent/tools/eval";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
 
@@ -29,6 +33,7 @@ import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
  * Prefix on every stubbed result. Prompt-specific so a leak between prompts is visible.
  */
 const SPECULATED_PREFIX = "SPECULATED:";
+const UNREACHABLE_COMPLETION = 'if (false) await completion("haiku please"); print("cell ran");';
 
 /** Scripted assistant turn issuing one `eval` cell. */
 function evalCall(code: string, callId: string): MockResponse {
@@ -59,9 +64,7 @@ describe("speculative tool calling through a real session", () => {
 	let scriptedResponses: MockResponse[];
 	let speculated: Array<Record<string, unknown>>;
 
-	/** Share one `ToolSession` between eval tool and store, as `sdk.ts` does. `registerTool`
-	 * separates "did the stream launch it" from "did the cell claim it". */
-	async function build(registerTool: boolean): Promise<void> {
+	async function build(approvalMode: "yolo" | "always-ask" = "yolo"): Promise<void> {
 		tempDir = path.join(os.tmpdir(), `pi-sptc-e2e-${Date.now()}-${Math.random().toString(36).slice(2)}`);
 		fs.mkdirSync(tempDir, { recursive: true });
 		resetSettingsForTest();
@@ -75,11 +78,10 @@ describe("speculative tool calling through a real session", () => {
 		const settings = Settings.isolated({
 			"eval.speculation.enabled": true,
 			"eval.speculation.maxPerTurn": 4,
+			"tools.approvalMode": approvalMode,
 			"compaction.enabled": false,
 			"todo.enabled": false,
 			"todo.reminders": false,
-			"async.enabled": false,
-			"eval.autoBackground.enabled": false,
 		});
 		const sessionManager = SessionManager.inMemory(tempDir);
 
@@ -108,7 +110,16 @@ describe("speculative tool calling through a real session", () => {
 		});
 		registerEvalSpeculation(toolSession, store);
 
-		const evalTool = new EvalTool(toolSession);
+		const runner = new ExtensionRunner(
+			[],
+			new ExtensionRuntime(),
+			tempDir,
+			sessionManager,
+			modelRegistry,
+			undefined,
+			settings,
+		);
+		const evalTool = new ExtensionToolWrapper(new EvalTool(toolSession) as unknown as AgentTool, runner);
 		scriptedResponses = [];
 		const mock = createMockModel({ handler: () => scriptedResponses.shift() ?? stopReply("done") });
 		const agent = new Agent({
@@ -116,7 +127,7 @@ describe("speculative tool calling through a real session", () => {
 			initialState: {
 				model,
 				systemPrompt: ["Test"],
-				tools: registerTool ? [evalTool as unknown as AgentTool] : [],
+				tools: [evalTool],
 				messages: [],
 			},
 			convertToLlm,
@@ -128,8 +139,11 @@ describe("speculative tool calling through a real session", () => {
 			sessionManager,
 			settings,
 			modelRegistry,
-			evalSpeculation: store,
-			toolRegistry: new Map(registerTool ? [[evalTool.name, evalTool as unknown as AgentTool]] : []),
+			evalSpeculation: {
+				store,
+				host: new CodingAgentSpeculativeExecutionHost(settings, toolSession, runner),
+			},
+			toolRegistry: new Map([[evalTool.name, evalTool]]),
 		});
 	}
 
@@ -144,11 +158,9 @@ describe("speculative tool calling through a real session", () => {
 		resetSettingsForTest();
 	});
 
-	// Isolates the streaming half: with no eval tool registered the cell can never
-	// run, so a launch here can only have come from the streamed arguments.
-	it("launches a speculation from the streamed cell even when the tool never runs", async () => {
-		await build(false);
-		scriptedResponses = [evalCall('const a = await completion("haiku please");', "call_spec_1"), stopReply("ok")];
+	it("launches a speculation for a literal call that the cell never runs", async () => {
+		await build();
+		scriptedResponses = [evalCall(UNREACHABLE_COMPLETION, "call_spec_1"), stopReply("ok")];
 
 		await session.prompt("run a cell");
 
@@ -156,9 +168,19 @@ describe("speculative tool calling through a real session", () => {
 		expect(speculated).toEqual([{ prompt: "haiku please" }]);
 	});
 
+	it("does not send a speculative prompt when eval needs approval", async () => {
+		await build("always-ask");
+		scriptedResponses = [evalCall(UNREACHABLE_COMPLETION, "call_unapproved"), stopReply("ok")];
+
+		await session.prompt("run a cell");
+
+		expect(getToolResultText(session.agent.state.messages, "call_unapproved")).toContain("requires approval");
+		expect(speculated).toBeEmpty();
+	});
+
 	// Covers the whole chain: interceptor, arg read, store, and WeakMap binding.
 	it("serves the cell's completion() from the speculation instead of dispatching again", async () => {
-		await build(true);
+		await build();
 		const code = 'const a = await completion("haiku please").wait(); print(a);';
 		scriptedResponses = [evalCall(code, "call_spec_2"), stopReply("ok")];
 
@@ -175,7 +197,7 @@ describe("speculative tool calling through a real session", () => {
 	});
 
 	it("keys speculations per prompt rather than serving whichever is parked", async () => {
-		await build(true);
+		await build();
 		// Both literals are scanned and launched, including the unreachable one the
 		// cell never calls. Only the executed prompt's own result may come back.
 		const code = [
@@ -199,7 +221,7 @@ describe("speculative tool calling through a real session", () => {
 	});
 
 	it("lets a non-speculatable call fall through to the real bridge", async () => {
-		await build(true);
+		await build();
 		// A concatenation is not a single literal, so the scanner skips it while the
 		// parked literal above stays unclaimed.
 		const code = [
