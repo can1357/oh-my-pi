@@ -292,9 +292,9 @@ describe("task spawn validation", () => {
 	});
 
 	it.each([
-		["a default", undefined, "`schemaMode`: default permissive warns after retries; strict fails."],
-		["a strict", "strict", "`schemaMode`: default strict fails after retries; permissive warns."],
-	] as const)("tells the model that subagents of %s session default to its schemaMode", async (_label, mode, line) => {
+		["permissive (default)", undefined, "`schemaMode`: default permissive warns after retries; strict fails."],
+		["strict", "strict", "`schemaMode`: default strict fails after retries; permissive warns."],
+	] as const)("tells the model that subagents of a %s session inherit its schemaMode", async (_label, mode, line) => {
 		mockDiscovery([]);
 		const session = createSession({ "task.structured": true });
 		session.outputSchemaMode = mode;
