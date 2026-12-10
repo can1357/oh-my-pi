@@ -179,6 +179,8 @@
 - Expanded `git://` with `git://status`, `git://log`, `..`/`...` diff ranges, and `?stat=1`/`?path=` filters.
 - `read` accepts a `rev` parameter to inspect files and directories at any git revision without checking it out.
 - `read` accepts a `rev` parameter to inspect files and directories at any git revision without checking it out ([#22475](https://github.com/can1357/oh-my-pi/pull/22475) by [@asuffield](https://github.com/asuffield)).
+- Expanded `git://` with `git://status`, `git://log`, `..`/`...` diff ranges, and `?stat=1`/`?path=` filters.
+- `read` accepts a `rev` parameter to inspect files and directories at any git revision without checking it out.
 
 ### Changed
 
