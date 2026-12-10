@@ -42,7 +42,7 @@ export const cfgSupermemoryAutoRecall = register({
 		tab: "memory",
 		group: "Supermemory",
 		label: "Supermemory Auto Recall",
-		description: "Recall profile and memories on the first turn of each session",
+		description: "Recall on the first turn and when preparing compaction summaries",
 		condition: "supermemoryActive",
 	},
 });

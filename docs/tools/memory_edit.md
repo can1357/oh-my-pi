@@ -11,10 +11,10 @@
 ## Registration / Visibility
 
 - Tool metadata: `approval = "read"`, `strict = true`, `loadMode = "discoverable"`, even though successful calls mutate local memory.
-- Registration requires `memory.backend = "mnemopi"`, or `"supermemory"` with an API key, an accepted base URL and no invalid `SUPERMEMORY_NAMESPACE` (`isSupermemoryConfigured(...)`, the same gate as `recall`/`retain`); the tool is absent for `"off"`, `"local"`, `"hindsight"`, and an unconfigured Supermemory.
+- Registration requires `memory.backend = "mnemopi"`, or `"supermemory"` where a Supermemory state will back the tool (`hasSupermemoryToolState(...)`, the same gate as `recall`/`retain`): a subagent aliasing its parent's state, or a main-thread session with an API key, an accepted base URL and no invalid `SUPERMEMORY_NAMESPACE`. The tool is absent for `"off"`, `"local"`, `"hindsight"`, an unconfigured Supermemory, a worker-thread subagent without a parent state, and a restricted session (which starts no memory backend).
 - In an unrestricted session with an explicit tool list, registration auto-includes `memory_edit` for Mnemopi and Supermemory. Restricted lists are not widened.
 - In an ordinary `tools.commands` session with `bash` active, discoverable built-ins are presented as tool commands (`memory_edit --help`, `memory_edit <args>` in `bash`); an explicitly requested tool remains top-level.
-- Mnemopi execution is synchronous and single-shot. Supermemory `forget`/`invalidate` is one HTTP request and `update` is two (add, then forget); `forget`/`invalidate` honour the tool call's abort signal, and an `update` whose corrected document was stored always completes its forget.
+- Mnemopi execution is synchronous and single-shot. Supermemory `forget`/`invalidate` is one HTTP request and `update` is two (add, then forget); `forget`/`invalidate` honour the tool call's abort signal, an `update` already cancelled starts no upload, and an `update` whose corrected document was stored always attempts its forget.
 
 ## Inputs
 
@@ -30,7 +30,8 @@
 ## Outputs
 
 - `content[0].type = "text"`
-- Successful mutations render `Memory <id> updated|deleted|invalidated in bank <bank> (<store>).`
+- The rest of this section is Mnemopi's; Supermemory's outputs are under Flow.
+- Mnemopi: successful mutations render `Memory <id> updated|deleted|invalidated in bank <bank> (<store>).`
 - Unknown or operation-ineligible ids render `Memory <id> was not found...`; this is a normal result with status `not_found`.
 - Fact ids render `Memory <id> is a read-only fact...; it cannot be edited. Read it with memory://<id>.`; this is a normal result with status `not_editable`.
 - `details` is `{ status, bank?, store? }`, where status is `"updated" | "deleted" | "invalidated" | "not_found" | "not_editable"` and store is `"working" | "episodic" | "fact"` when a row was resolved.
@@ -52,7 +53,7 @@
 1. `execute(...)` fetches `session.getSupermemorySessionState()` and fails if the backend is not initialized.
 2. Every request goes to the session's namespace (`/ns/{namespace}/…`), the same one recall and retain use.
 3. `forget` and `invalidate` → `DELETE /ns/{namespace}/memories` `{ ids: [id] }`. HTTP success does not mean the id changed: the tool succeeds when the id is in the response's `matches`, or when its per-id `errors` entry says it is already forgotten (a retried forget reached the desired state; the output says so), and otherwise maps that entry (see Errors). v5 has no forget reason, so `replacement_id` is accepted but not recorded.
-4. `update`: v5 has no memory update. The tool first stores `content` (required, secret-redacted like other Supermemory writes) as a new document with instant processing (one extra billed Supermemory operation), `POST /ns/{namespace}/document` `{ content, metadata: { source: "coding-agent-memory-edit", replaces: <id> }, dreaming: "instant" }`, then forgets the old id as in step 3 (already forgotten counts as done). If the add fails nothing changed and the tool throws; if the forget fails after it, the tool throws saying the corrected text was stored (naming the document id) but the memory could not be forgotten, with the reason. Supermemory forms the new memory from the document asynchronously, so it may take a moment and may be worded differently. Only `update` sends `dreaming: "instant"`; retention, `retain` and `learn` keep the server default. `importance` has no Supermemory equivalent: alone it is rejected; next to `content` it is ignored and the output says so. Both requests are tracked by the state's pending-write barrier (`/memory clear` and dispose wait for them).
+4. `update`: v5 has no memory update. The tool first stores `content` (required, secret-redacted like other Supermemory writes) as a new document with instant processing (one extra billed Supermemory operation), `POST /ns/{namespace}/document` `{ content, id: "omp-edit-<sha256 of namespace, old id and content>", metadata: { source: "coding-agent-memory-edit", replaces: <id> }, dreaming: "instant" }`, then forgets the old id as in step 3 (already forgotten counts as done). If the add fails the tool throws and forgets nothing, but the outcome is unknown: the service may have accepted the document before the connection dropped. Retrying the same correction is safe, since it reuses the same document id and so updates that document instead of adding a second one. After an accepted add the forget is attempted even if the call is aborted, but it can still fail: the tool then throws saying the corrected text was stored (naming the document id) but the memory could not be forgotten, with the reason; retry only an exact-id `forget` of the old memory, not the `update`. Supermemory forms the new memory from the document asynchronously, so it may take a moment and may be worded differently. Only `update` sends `dreaming: "instant"`; retention, `retain` and `learn` keep the server default. `importance` has no Supermemory equivalent: alone it is rejected; next to `content` it is ignored and the output says so. Both requests are tracked by the state's pending-write barrier (`/memory clear` and dispose wait for them).
 5. `preview_forget` → `DELETE /ns/{namespace}/memories/semantic` `{ query, dryRun: true }`; `dryRun: false` is never sent, so it changes nothing. The query is secret-redacted, then cut to 2,000 characters; the server returns at most 100 matches. The output lists them as `- <memory> (id: <id>)` (terminal controls stripped) and tells the model to `forget` the ones it is sure about, one call per id (the guide's drift-free preview-then-exact-id flow); `details` is `{ status: "previewed", namespace, matches }`. It is a read, so it is not tracked in the pending-write barrier, but a disposed state still refuses it.
 6. Output: `Memory <id> forgotten|invalidated in namespace <ns>.` (or `Memory <id> was already forgotten in namespace <ns>.`), or for `update` `Stored the corrected text as document <docId> in namespace <ns> and forgot memory <id>. Supermemory forms the new memory from the document asynchronously (instant processing), so it may take a moment and may be worded differently.`; `details` is `{ status, namespace, documentId? }`.
 
@@ -76,8 +77,7 @@
 - Availability requires `memory.backend = "mnemopi"` or a configured `"supermemory"`; Hindsight and local file-backed memory do not expose this tool.
 - `id` must be supplied directly; the tool does not search by content (Supermemory `preview_forget` only lists candidates).
 - Mnemopi recall previews are capped at 500 characters by default. Always fetch `read memory://<id>` before `update`; the URL resolves the full row from the calling session's scoped banks. Supermemory recall shows full memory content; `read memory://<id>` adds its versions, linked memories and source document.
-- `update` with neither `content` nor `importance` is rejected before any backend write.
-- `importance` values outside `0..1` are clamped rather than rejected.
+- Mnemopi: `update` with neither `content` nor `importance` is rejected before any backend write; `importance` values outside `0..1` are clamped rather than rejected. Bank, status and importance rules do not apply to Supermemory.
 
 ## Errors
 
