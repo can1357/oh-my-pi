@@ -278,11 +278,12 @@ omp -p --no-tools --output-schema schema.json "Classify this change: $(git diff)
 ```
 
 - Text mode prints only the result as JSON and a newline on stdout.
-- `--mode json` adds no event. The result is the `data` of the last
-  `tool_execution_end` with `toolName: "yield"`, `isError: false` and
-  `details.status: "success"`, valid only at exit status `0`. A model may answer
-  in sections (`type` labels): text mode prints them merged, json mode leaves
-  them as separate events.
+- `--mode json` adds no event. The result is the `data` of the last successful
+  `yield` event (`tool_execution_end` with `toolName: "yield"`, `isError: false`
+  and `details.status: "success"`), valid only at exit status `0`. If the model
+  answers in sections (`type` labels), that event is a section or carries no
+  `data`, and the result is the answer's sections merged by label, as text mode
+  prints it.
 - A model that stops without calling `yield` gets up to three reminders; the last
   one forces the tool.
 
