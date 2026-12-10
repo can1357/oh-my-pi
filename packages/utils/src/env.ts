@@ -286,10 +286,36 @@ export function parseEnvFile(filePath: string): Record<string, string> {
 	return result;
 }
 
-// Eagerly parse the user's $HOME/.env and the launch project's .env
-const homeEnv = parseEnvFile(path.join(homeDir, ".env"));
-const piEnv = parseEnvFile(path.join(getConfigRootDir(), ".env"));
-const agentEnv = parseEnvFile(path.join(getAgentDir(), ".env"));
+const TRUTHY: Dict<boolean> = {
+	"1": true,
+	Y: true,
+	y: true,
+	TRUE: true,
+	true: true,
+	YES: true,
+	yes: true,
+	ON: true,
+	on: true,
+};
+/** Parse a boolean-ish env value ("1", "yes", "on", …); `def` when unset/empty. */
+export function parseFlag(value: string | undefined, def = false): boolean {
+	if (!value) return def;
+	return TRUTHY[value] === true;
+}
+
+// Eagerly parse the user's $HOME/.env, the config root's and the agent dir's .env, and the launch
+// project's .env. A `bun test` run reads only the project's: the other three are the developer's own
+// (provider keys, an auth broker, a telemetry collector), which a test must not depend on. A live
+// provider test run (`E2E` set, as `$flag` reads it) reads them as omp does: its keys and the settings
+// beside them live there, and here they arrive before any provider module that reads a setting when it
+// loads. A test run also sets the marker that each package's `bun test` preload and scripts/ci-test-ts.ts
+// give it, so a child started with this process's `process.env` is a test process too.
+const isTestRun = isBunTestRuntime();
+if (isTestRun) Bun.env.PI_TEST_RUNTIME = "1";
+const readsOwnEnvFiles = !isTestRun || parseFlag(Bun.env.E2E);
+const homeEnv = readsOwnEnvFiles ? parseEnvFile(path.join(homeDir, ".env")) : {};
+const piEnv = readsOwnEnvFiles ? parseEnvFile(path.join(getConfigRootDir(), ".env")) : {};
+const agentEnv = readsOwnEnvFiles ? parseEnvFile(path.join(getAgentDir(), ".env")) : {};
 const projectEnv = parseEnvFile(path.join(launchProjectDir, ".env"));
 
 for (const key of Object.keys(Bun.env)) {
@@ -543,23 +569,6 @@ export function isCompiledBinary(): boolean {
 	if (process.env.PI_COMPILED || Bun.env.PI_COMPILED) return true;
 	const url = import.meta.url;
 	return url.includes("$bunfs") || url.includes("~BUN") || url.includes("%7EBUN");
-}
-
-const TRUTHY: Dict<boolean> = {
-	"1": true,
-	Y: true,
-	y: true,
-	TRUE: true,
-	true: true,
-	YES: true,
-	yes: true,
-	ON: true,
-	on: true,
-};
-/** Parse a boolean-ish env value ("1", "yes", "on", …); `def` when unset/empty. */
-export function parseFlag(value: string | undefined, def = false): boolean {
-	if (!value) return def;
-	return TRUTHY[value] === true;
 }
 
 export function $flag(name: string, def: boolean = false): boolean {

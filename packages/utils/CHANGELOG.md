@@ -68,6 +68,10 @@
 
 - A rate limit stated as hours and minutes ("will reset in 9 hours 45 minutes", as Devin words its per-model limits) now blocks the model or login, and sets the retry wait, for the minutes too instead of only the whole hours ([#21471](https://github.com/can1357/oh-my-pi/pull/21471) by [@will-bogusz](https://github.com/will-bogusz))
 
+### Fixed
+
+- Fixed `bun test` processes reading your `~/.env`, `~/.omp/.env` and agent-dir `.env` ([#21480](https://github.com/can1357/oh-my-pi/pull/21480) by [@sjawhar](https://github.com/sjawhar)).
+
 ## [19.4.1] - 2026-12-01
 
 ### Fixed

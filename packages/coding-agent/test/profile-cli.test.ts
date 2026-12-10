@@ -14,6 +14,7 @@ import {
 	VERSION,
 } from "@oh-my-pi/pi-utils/dirs";
 import { Snowflake } from "@oh-my-pi/pi-utils/snowflake";
+import { createProductionChildEnv } from "../../../scripts/test-env";
 import { runCli } from "../src/cli";
 import * as profileAliasCli from "../src/cli/profile-alias";
 
@@ -31,12 +32,14 @@ async function runProbe(args: string[], marker: string, env: Record<string, stri
 		].join("\n"),
 	);
 	const home = path.join(cwd, "home");
+	using production = createProductionChildEnv();
 	const proc = Bun.spawn([process.execPath, probe], {
 		cwd: repoRoot,
 		stdout: "pipe",
 		stderr: "pipe",
+		// As production: a test process reads no agent dir's .env.
 		env: {
-			...process.env,
+			...production.env,
 			HOME: home,
 			USERPROFILE: home,
 			PI_CONFIG_DIR: ".test-config",
@@ -49,7 +52,8 @@ async function runProbe(args: string[], marker: string, env: Record<string, stri
 			...env,
 		},
 	});
-	return Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited]);
+	// Awaited here, so the child has exited before its home is removed.
+	return await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited]);
 }
 
 const ENV_KEYS = ["PI_CONFIG_DIR", "OMP_PROFILE", "PI_PROFILE", "PI_CODING_AGENT_DIR"] as const;

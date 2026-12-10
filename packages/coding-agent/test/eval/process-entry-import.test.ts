@@ -2,6 +2,7 @@ import { expect, it } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import { createProductionChildEnv } from "../../../../scripts/test-env";
 
 /** Spawns `cmd` and collects its exit code and output. */
 async function spawnCollect(cmd: string[], options: { env?: Record<string, string>; cwd?: string } = {}) {
@@ -17,11 +18,10 @@ async function spawnCollect(cmd: string[], options: { env?: Record<string, strin
 it("imports the CLI entry graph without loading dotenv before profile bootstrap", async () => {
 	using tempDir = TempDir.createSync("omp-js-process-import-");
 	await Bun.write(path.join(tempDir.path(), ".env"), "OMP_PROCESS_ENTRY_ENV_PROBE=loaded-too-early\n");
-	const env = Object.fromEntries(
-		Object.entries(process.env).filter((entry): entry is [string, string] => typeof entry[1] === "string"),
-	);
-	delete env.OMP_PROCESS_ENTRY_ENV_PROBE;
-	env.HOME = tempDir.path();
+	// As production, with the probe's `.env` in its home: a test child reads no home `.env`, so with
+	// the test-runtime marker this test would pass whatever the entry graph loads.
+	using production = createProductionChildEnv();
+	const env = { ...production.env, HOME: tempDir.path(), USERPROFILE: tempDir.path() };
 	const fixture = path.resolve(import.meta.dir, "../fixtures/js-process-entry-import.ts");
 	expect(await spawnCollect([process.execPath, fixture], { env })).toEqual({ exitCode: 0, stdout: "", stderr: "" });
 });

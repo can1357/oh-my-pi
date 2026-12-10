@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, spyOn, vi } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { createWorkerSubprocess, type SpawnedSubprocess } from "@oh-my-pi/pi-coding-agent/subprocess/worker-client";
+import { createProductionChildEnv } from "../../../scripts/test-env";
 
 interface FakeWorkerOutbound {
 	type: "pong";
@@ -138,11 +139,13 @@ describe("malformed worker IPC frame does not terminate the parent", () => {
 			const err = await errored;
 			process.stdout.write("FAULTED:" + err.message);
 		`;
+		using production = createProductionChildEnv();
 		const proc = Bun.spawn([process.execPath, "-e", wrapperScript], {
 			cwd: repoRoot,
 			stdout: "pipe",
 			stderr: "pipe",
-			env: { ...process.env, PI_TEST_RUNTIME: "0" },
+			// The parent runs as the CLI does, as production, in a home of its own.
+			env: production.env,
 		});
 		const [stdout, exitCode] = await Promise.all([new Response(proc.stdout).text(), proc.exited]);
 		expect(exitCode).toBe(0);
@@ -162,11 +165,12 @@ describe("malformed worker IPC frame does not terminate the parent", () => {
 			process.stdout.write("BEFORE_THROW");
 			queueMicrotask(() => { throw new TypeError("Unable to deserialize data."); });
 		`;
+		using production = createProductionChildEnv();
 		const proc = Bun.spawn([process.execPath, "-e", wrapperScript], {
 			cwd: repoRoot,
 			stdout: "pipe",
 			stderr: "pipe",
-			env: { ...process.env, PI_TEST_RUNTIME: "0" },
+			env: production.env,
 		});
 		const [stdout, exitCode] = await Promise.all([new Response(proc.stdout).text(), proc.exited]);
 		expect(exitCode).toBe(1);
