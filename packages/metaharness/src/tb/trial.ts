@@ -37,6 +37,30 @@ async function writeArtifact(dir: string, name: string, content: string): Promis
 	await Bun.write(path.join(dir, name), content);
 }
 
+/** A reward in [0, 1], or null when out of range or unparseable. */
+function validReward(value: number): number | null {
+	return Number.isFinite(value) && value >= 0 && value <= 1 ? value : null;
+}
+
+/**
+ * The verifier's reward: `reward.txt` (Terminal-Bench), else the `reward` field of
+ * `reward.json` (Harbor tasks such as DeepSWE write only that), saved as an artifact.
+ */
+async function readReward(vm: TrialVm, trialDir: string): Promise<number | null> {
+	const text = await vm.readFile("/logs/verifier/reward.txt");
+	if (text !== null) return validReward(Number.parseFloat(text.trim()));
+	const json = await vm.readFile("/logs/verifier/reward.json");
+	if (json === null) return null;
+	await writeArtifact(trialDir, "reward.json", json);
+	try {
+		const parsed: unknown = JSON.parse(json);
+		const value = typeof parsed === "object" && parsed !== null && "reward" in parsed ? parsed.reward : undefined;
+		return typeof value === "number" ? validReward(value) : null;
+	} catch {
+		return null;
+	}
+}
+
 function modelParts(value: string): { provider: string; model: string } {
 	const slash = value.indexOf("/");
 	if (slash <= 0 || slash === value.length - 1) throw new Error(`Model must be provider/model, got ${value}`);
@@ -233,9 +257,7 @@ export async function runTrial(opts: {
 		}
 		checkDeadline();
 
-		const rewardText = await vm.readFile("/logs/verifier/reward.txt");
-		const parsedReward = rewardText === null ? Number.NaN : Number.parseFloat(rewardText.trim());
-		const reward = Number.isFinite(parsedReward) && parsedReward >= 0 && parsedReward <= 1 ? parsedReward : null;
+		const reward = await readReward(vm, opts.trialDir);
 		const verifierOutput = (await vm.readFile("/logs/verifier/test-stdout.txt")) ?? "";
 		await writeArtifact(opts.trialDir, "test-stdout.txt", verifierOutput);
 		const ctrf = await vm.readFile("/logs/verifier/ctrf.json");

@@ -1,5 +1,4 @@
 /** Maps omp's per-step transcript onto one stateful agy turn. */
-import { createHash } from "node:crypto";
 import { prompt, stableStringifyJson } from "@oh-my-pi/pi-utils";
 import type { ContentBlock } from "@oh-my-pi/pi-utils/acp";
 import { matchesShakenText } from "@oh-my-pi/pi-utils/shake-text";
@@ -93,7 +92,7 @@ export function planTurn(messages: readonly Message[], ledger: Ledger | undefine
 
 /** Fingerprint model-visible ordered content, excluding timestamps, usage and presentation metadata. */
 export function transcriptDigest(messages: readonly Message[]): string {
-	const hash = createHash("sha256");
+	const hash = new Bun.SHA256();
 	for (const message of messages) {
 		hash.update(stableStringifyJson(messageContent(message)));
 		hash.update("\n");
@@ -327,7 +326,7 @@ function ledgerParts(message: Message): LedgerPart[] {
 			case "image":
 				parts.push({
 					type: "image",
-					value: createHash("sha256").update(part.mimeType).update("\n").update(part.data).digest("hex"),
+					value: new Bun.SHA256().update(part.mimeType).update("\n").update(part.data).digest("hex"),
 				});
 				break;
 			case "toolCall":

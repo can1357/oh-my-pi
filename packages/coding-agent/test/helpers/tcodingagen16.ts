@@ -11,6 +11,7 @@ import type { KeybindingsConfig } from "@oh-my-pi/pi-coding-agent/config/keybind
 import { KeybindingsManager } from "@oh-my-pi/pi-coding-agent/config/keybindings/keybindings";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
+import { RequestMonitor } from "@oh-my-pi/pi-coding-agent/session/request-trace";
 import type { KeyEvent, UiNode } from "@oh-my-pi/pi-tui";
 import type { InputEvent } from "@oh-my-pi/pi-tui/driver/index";
 import type { RichTextPart } from "@oh-my-pi/pi-wire";
@@ -106,6 +107,7 @@ function stubSession() {
 		steer: vi.fn(async (_text: string, _images?: ImageContent[]) => {}),
 		abort: vi.fn(async (_options?: unknown) => {}),
 		retry: vi.fn(async () => true),
+		requests: new RequestMonitor(),
 		abortBash: vi.fn(),
 		abortEval: vi.fn(),
 		abortCompaction: vi.fn(),

@@ -635,7 +635,8 @@ export declare class PhononTts {
 }
 
 /**
- * Captured streams of a run or tracked background job, during and after execution.
+ * Captured streams of a run or tracked background job, during and after
+ * execution.
  *
  * For `cargo build 2>&1 | tail -5`, stream 1 holds what `cargo` has written
  * so far while `tail` still holds it back; for `cargo build > build.log`,
@@ -655,7 +656,7 @@ export declare class PipeStreams {
    * keeps.
    */
   read(id: number, from?: number | undefined | null): PipeStreamChunk | null
-  /** list() after indexing redirected files' new bytes. */
+  /** `list()` after indexing redirected files' new bytes. */
   scan(): Promise<Array<PipeStreamInfo>>
   /** Read complete lines by absolute line number. */
   readLines(id: number, request: PipeStreamLineRequest): Promise<PipeStreamLines | null>
@@ -918,13 +919,26 @@ export declare class Shell {
    * it. Empty once the session is gone.
    */
   heldProcesses(): Array<HeldProcess>
-  /** Receives every tracked unit's settle and (when watched) output events, from any run of this shell and later sessions. The callback never keeps the process alive. `null` removes it. */
+  /**
+   * Receives every tracked unit's settle and (when watched) output events,
+   * from any run of this shell and later sessions. The callback never keeps
+   * the process alive. `null` removes it.
+   */
   onJobEvent(callback?: ((error: Error | null, event: ShellJobEvent) => void) | undefined | null): void
-  /** The settle of a tracked unit, kept until `releaseJob`; null while live or unknown. Sync, never waits for a running command. */
+  /**
+   * The settle of a tracked unit, kept until `releaseJob`; null while live or
+   * unknown. Sync, never waits for a running command.
+   */
   jobExit(token: number): ShellJobExit | null
-  /** TERM, then KILL after 1 s, to the unit's whole tree, `nohup` included. False when unknown or already settled. Works during another run. */
+  /**
+   * TERM, then KILL after 1 s, to the unit's whole tree, `nohup` included.
+   * False when unknown or already settled. Works during another run.
+   */
   cancelJob(token: number): boolean
-  /** Stop observing the unit (a live one keeps running) and free its tombstone and streams. */
+  /**
+   * Stop observing the unit (a live one keeps running) and free its tombstone
+   * and streams.
+   */
   releaseJob(token: number): void
   /** The unit's streams (0 = its own output); null when unknown or released. */
   jobStreams(token: number): PipeStreams | null
@@ -1400,9 +1414,10 @@ export interface ApplicationQuery {
  *
  * Accepts HDIFFSF20 patches, zstd-compressed or uncompressed; `outPath` is
  * created or truncated. Resolves to the result's size in bytes. Rejects on I/O
- * failure, a damaged or unsupported patch, or a patch made for other old data.
+ * failure, a damaged or unsupported patch, a patch made for other old data, or
+ * one whose result would not be `expectedSize` bytes (checked before writing).
  */
-export declare function applyBinaryPatch(oldPath: string, patchPath: string, outPath: string): Promise<number>
+export declare function applyBinaryPatch(oldPath: string, patchPath: string, outPath: string, expectedSize: number): Promise<number>
 
 export interface ApprovalAndClause {
   text: string
@@ -3913,7 +3928,10 @@ export interface PipeStreamChunk {
 
 /** A tapped pipe or redirected file of a run. */
 export interface PipeStreamInfo {
-  /** Stream number: 0 = a job's own stdout+stderr, then pipes and redirected files from 1. */
+  /**
+   * Stream number: 0 = a job's own stdout+stderr, then pipes and redirected
+   * files from 1.
+   */
   id: number
   kind: 'output' | 'pipe' | 'file'
   /**
@@ -3945,7 +3963,10 @@ export interface PipeStreamInfo {
    * unreadable).
    */
   modified: number
-  /** Complete LF-terminated lines so far (absolute; for a file, as of the last scan). */
+  /**
+   * Complete LF-terminated lines so far (absolute; for a file, as of the last
+   * scan).
+   */
   lines: number
   /** Bytes after the last LF are pending. */
   partial: boolean
@@ -3962,7 +3983,10 @@ export interface PipeStreamLineRequest {
   /** First wanted absolute line number (≥ 1). */
   from: number
   max: number
-  /** Return the newest `max` complete lines numbered ≥ `from` instead of the first. */
+  /**
+   * Return the newest `max` complete lines numbered ≥ `from` instead of the
+   * first.
+   */
   newest?: boolean
   /** Per-line byte cut; default 4096. */
   maxLineBytes?: number
@@ -5045,9 +5069,15 @@ export interface ShellRunOptions {
   streams?: PipeStreams
   /** Folds the run's engine events into a live model of the command. */
   trace?: RunTrace
-  /** Track background units (`cmd &`) this run leaves: capture their output, report them in `ShellRunResult.jobs`, settle them through `onJobEvent`. */
+  /**
+   * Track background units (`cmd &`) this run leaves: capture their output,
+   * report them in `ShellRunResult.jobs`, settle them through `onJobEvent`.
+   */
   observeJobs?: boolean
-  /** With `observeJobs`: most simultaneously-live tracked units this run may create (nested included); one more fails in the shell with status 1. */
+  /**
+   * With `observeJobs`: most simultaneously-live tracked units this run may
+   * create (nested included); one more fails in the shell with status 1.
+   */
   jobLimit?: number
 }
 
@@ -5090,7 +5120,10 @@ export interface ShellRunResult {
    * wedge. The exit status is still the command's own.
    */
   outputIncomplete: boolean
-  /** With `observeJobs`: tracked units still live at the run's end. Empty otherwise. */
+  /**
+   * With `observeJobs`: tracked units still live at the run's end. Empty
+   * otherwise.
+   */
   jobs: Array<ShellJobInfo>
 }
 

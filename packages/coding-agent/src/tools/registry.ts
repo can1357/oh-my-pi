@@ -172,6 +172,8 @@ export interface FileChangeReport {
 export interface ToolSession {
 	/** Current working directory */
 	cwd: string;
+	/** Child checkout selected for this cwd at the last system-prompt build. Never starts discovery. */
+	getActiveRepoRoot?: () => string | undefined;
 	/** Agent-owned database references, released independently from other sessions. */
 	[DSM_REFERENCES]?: DsmReferenceOwner;
 	/** Cost gate of the session tree, forwarded to subagents. */
@@ -350,6 +352,7 @@ export interface ToolSession {
 				| "appendModelUsage"
 				| "getArtifactsDir"
 				| "getSessionStorageDirs"
+				| "getStorage"
 				| "branchNavigationRevision"
 				| "getRecapJournalPath"
 			>

@@ -40,6 +40,17 @@ describe("browser readable extraction", () => {
 		`<p>Paragraph ${n} explains the fare rules in enough words that Readability scores this block as article prose rather than page chrome.</p>`;
 	const hiddenLeaks = ["Closed details body", "Hidden attribute", "Display none", "Visibility hidden", "Aria hidden"];
 
+	it("does not discard the only inline code when a high-coverage article omits it", async () => {
+		const article = `<article><h1>Fares</h1>${Array.from({ length: 10 }, (_, index) => prose(index)).join("")}</article>`;
+		const page = (aside: string) =>
+			`<!doctype html><html><head><title>Fares</title></head><body>${article}<aside class="sidebar">${aside}</aside></body></html>`;
+		const url = "https://example.com/fares";
+		const html = page("<p>Use <code>farectl</code> to check.</p>");
+		expect((await extractReadableFromHtml(html, url, "markdown"))?.markdown).toContain("`farectl`");
+		const copyControl = page("<p>Copy <code>https://example.com/fare.pdf</code></p>");
+		expect((await extractReadableFromHtml(copyControl, url, "markdown"))?.markdown).not.toContain("fare.pdf");
+	});
+
 	it.each(["text", "markdown"] as const)(
 		"keeps visible page content outside a low-coverage article in %s",
 		async format => {

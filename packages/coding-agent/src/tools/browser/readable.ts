@@ -178,10 +178,92 @@ function articleCoverage(pageText: string, articleText: string): number {
 	return matched / total;
 }
 
+/** Preserve long code spans individually, and never let an article lose all code. */
+const SIGNIFICANT_CODE_CHARS = 200;
+const MATH_CLASS = /(?:^|\s)(?:katex(?:-display)?|mathjax(?:_(?:display|chtml|svg|mathml))?)(?:\s|$)/i;
+
+function isDataTable(table: DomNs.Element): boolean {
+	let rows = 0;
+	let hasColumns = false;
+	for (let group = table.firstElementChild; group; group = group.nextElementSibling) {
+		const tag = group.tagName.toUpperCase();
+		if (tag !== "TR" && tag !== "THEAD" && tag !== "TBODY" && tag !== "TFOOT") continue;
+		if (isHidden(group)) continue;
+		for (let row = tag === "TR" ? group : group.firstElementChild; row; row = row.nextElementSibling) {
+			if (row.tagName.toUpperCase() === "TR" && !isHidden(row)) {
+				rows++;
+				if (!hasColumns) {
+					let columns = 0;
+					for (let cell = row.firstElementChild; cell; cell = cell.nextElementSibling) {
+						const cellTag = cell.tagName.toUpperCase();
+						if ((cellTag === "TD" || cellTag === "TH") && !isHidden(cell) && ++columns > 1) {
+							hasColumns = true;
+							break;
+						}
+					}
+				}
+				if (rows > 1 && hasColumns) return true;
+			}
+			if (tag === "TR") break;
+		}
+	}
+	return false;
+}
+
+/**
+ * Compare structures by their kind and content, not just by counts: losing one block
+ * must not be hidden by keeping a different block of similar length. Canonicalizing
+ * math whitespace tolerates changes to its wrappers; code keeps its line breaks.
+ */
+function visitStructures(root: DomNs.Element | null, record: (key: string) => void): boolean {
+	let hasCode = false;
+	function visit(node: DomNs.Element): void {
+		if (isHidden(node)) return;
+		const tag = node.tagName.toUpperCase();
+		if (
+			tag === "MATH" ||
+			tag === "MJX-CONTAINER" ||
+			MATH_CLASS.test(node.getAttribute("class") ?? "") ||
+			(tag === "SCRIPT" && node.getAttribute("type")?.startsWith("math/tex"))
+		) {
+			const source =
+				node.querySelector('annotation[encoding="application/x-tex"]')?.textContent ||
+				node.getAttribute("aria-label") ||
+				(node.querySelector("math") ?? node).textContent ||
+				"";
+			record(`math:${source.replace(/\s+/g, "")}`);
+			return; // A KaTeX/MathJax wrapper and its MathML are one formula.
+		}
+		if (SKIP_TAGS.has(tag)) return;
+		if (tag === "PRE" || tag === "CODE") {
+			const code = blockText(node).trim();
+			// A bare URL is often shown in monospace in reference/copy controls.
+			// It is not a source example that should force the whole page.
+			if (tag === "CODE" && /^https?:\/\/\S+$/i.test(code)) return;
+			hasCode ||= code.length > 0;
+			if (code.length >= (tag === "PRE" ? 1 : SIGNIFICANT_CODE_CHARS)) record(`${tag}:${code}`);
+			return; // A code element inside pre is not a second block.
+		}
+		if (tag === "TABLE" && isDataTable(node)) record(`table:${blockText(node)}`);
+		if (tag === "DETAILS" && !node.hasAttribute("open")) {
+			for (let child = node.firstElementChild; child; child = child.nextElementSibling) {
+				if (child.tagName.toUpperCase() === "SUMMARY") {
+					visit(child);
+					break;
+				}
+			}
+			return;
+		}
+		for (let child = node.firstElementChild; child; child = child.nextElementSibling) visit(child);
+	}
+	if (root) visit(root);
+	return hasCode;
+}
+
 /**
  * Extract readable content from raw HTML. By default, keep the article if it retains most
- * visible text, otherwise render the whole page. Selectors, filters and outlines keep their
- * existing extraction paths. Returns null when there is no usable content.
+ * visible text and the page's significant structures, otherwise render the whole page.
+ * Selectors, filters and outlines keep their existing extraction paths.
  */
 export async function extractReadableFromHtml(
 	html: string,
@@ -189,33 +271,51 @@ export async function extractReadableFromHtml(
 	format: ReadableFormat,
 	options: ReadableExtractOptions = {},
 ): Promise<ReadableResult | null> {
+	const renderOptions = { mode: "full", hidden: "drop", baseUrl: url } as const;
+	const pageMarkdown =
+		options.selector || options.filter || options.outline ? undefined : await renderHtml(html, renderOptions);
+	// An article cannot retain any visible text when the whole-page rendering is empty.
+	if (pageMarkdown !== undefined && !/\S/.test(pageMarkdown)) return null;
+
 	modules ??= Promise.all([import("@oh-my-pi/pi-utils/dom"), import("@oh-my-pi/pi-utils/readability")]);
 	const [{ parseHTML, Element }, { Readability }] = await modules;
 	const { document } = parseHTML(html);
 	const selected = options.selector ? document.querySelector(options.selector) : null;
 	if (options.selector && !selected) return null;
 
-	if (!options.selector && !options.filter && !options.outline) {
-		const renderOptions = { mode: "full", hidden: "drop", baseUrl: url } as const;
-		const pageMarkdown = await renderHtml(html, renderOptions);
-		const pageText = markdownToPlainText(pageMarkdown);
+	if (pageMarkdown !== undefined) {
+		let pageText: string | undefined;
 		const title = document.title;
-		// Readability consumes the parsed document; whole-page output uses the original HTML.
+		// Readability consumes the parsed document, so record the original structures first.
+		const structures = new Map<string, number>();
+		const pageHasCode = visitStructures(document.documentElement, key =>
+			structures.set(key, (structures.get(key) ?? 0) + 1),
+		);
 		const article = new Readability(document, {
 			serializer: node => (node instanceof Element ? node : null),
 		}).parse();
 		const content = article?.content;
-		if (article && content) {
+		const articleHasCode =
+			(pageHasCode || structures.size > 0) &&
+			visitStructures(content ?? null, key => {
+				const count = structures.get(key);
+				if (count === 1) structures.delete(key);
+				else if (count) structures.set(key, count - 1);
+			});
+		if (article && content && structures.size === 0 && (!pageHasCode || articleHasCode)) {
 			const fragment = content.innerHTML;
 			const articleMarkdown = await renderHtml(fragment, renderOptions);
 			const articleText = markdownToPlainText(articleMarkdown);
-			if (articleText.trim() && articleCoverage(pageText, articleText) >= MIN_ARTICLE_COVERAGE) {
+			if (
+				articleText.trim() &&
+				articleCoverage((pageText ??= markdownToPlainText(pageMarkdown)), articleText) >= MIN_ARTICLE_COVERAGE
+			) {
 				const output = format === "text" ? blockText(content).trimEnd() : articleMarkdown.trim();
 				return buildReadableResult(url, format, output, article);
 			}
 		}
 
-		const output = format === "text" ? pageText : pageMarkdown;
+		const output = format === "text" ? (pageText ?? markdownToPlainText(pageMarkdown)) : pageMarkdown;
 		return buildReadableResult(url, format, /\S/.test(output) ? output : undefined, { title });
 	}
 

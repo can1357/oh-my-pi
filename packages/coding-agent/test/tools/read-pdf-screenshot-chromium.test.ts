@@ -10,7 +10,7 @@ import {
 	holdBrowser,
 	releaseBrowser,
 } from "@oh-my-pi/pi-coding-agent/tools/browser/registry";
-import { decodePng } from "@oh-my-pi/pi-coding-agent/tools/browser/screenshot";
+import { readRgba } from "@oh-my-pi/pi-coding-agent/utils/image-resize";
 import { releaseAllTabs } from "@oh-my-pi/pi-coding-agent/tools/browser/tab-supervisor";
 import { renderPdfPageScreenshot } from "@oh-my-pi/pi-coding-agent/tools/read-pdf";
 import { removeWithRetries } from "@oh-my-pi/pi-utils";
@@ -91,8 +91,7 @@ function imageOnlyPdf(): Buffer {
 
 /** Near-white (page) and near-black (square) pixel counts of a screenshot. */
 async function countPagePixels(file: string): Promise<{ light: number; dark: number }> {
-	const png = await new Bun.Image(await fs.readFile(file)).png().bytes();
-	const { width, height, pixels } = decodePng(png);
+	const { width, height, pixels } = (await readRgba(new Bun.Image(file)))!;
 	let light = 0;
 	let dark = 0;
 	for (let i = 0; i < width * height * 4; i += 4) {
