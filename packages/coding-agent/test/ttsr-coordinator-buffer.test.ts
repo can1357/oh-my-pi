@@ -521,7 +521,12 @@ describe("TTSR stream buffers", () => {
 			update(message, { type: "toolcall_end", contentIndex: 0, partial: message as never, toolCall }),
 		);
 		await coordinator.checkMessageUpdate(
-			update(message, { type: "text_delta", contentIndex: 1, delta: CONDITION, partial: message as AssistantMessage }),
+			update(message, {
+				type: "text_delta",
+				contentIndex: 1,
+				delta: CONDITION,
+				partial: message as AssistantMessage,
+			}),
 		);
 
 		expect(host.agent.abort).toHaveBeenCalled();
@@ -563,6 +568,43 @@ describe("TTSR stream buffers", () => {
 			expect(followUp).toHaveBeenCalledTimes(1);
 		});
 	}
+
+	it("delivers the prose match of a response whose matched tool call is abandoned", async () => {
+		const { host, followUp } = makeHost();
+		const manager = new TtsrManager({
+			enabled: true,
+			contextMode: "discard",
+			interruptMode: "never",
+			repeatMode: "once",
+		});
+		expect(manager.addRule({ ...makeRule("text"), scope: ["text", "tool:bash"] })).toBe(true);
+		const coordinator = new TtsrCoordinator(host, manager);
+		const toolCall: ToolCall = {
+			type: "toolCall",
+			id: "call-1",
+			name: "bash",
+			arguments: { command: `echo ${CONDITION}` },
+		};
+		const message = assistantMessage([toolCall, { type: "text", text: CONDITION }]);
+
+		coordinator.onAssistantMessageStart();
+		await coordinator.checkMessageUpdate(
+			update(message, { type: "toolcall_end", contentIndex: 0, partial: message as never, toolCall }),
+		);
+		await coordinator.checkMessageUpdate(
+			update(message, {
+				type: "text_delta",
+				contentIndex: 1,
+				delta: CONDITION,
+				partial: message as AssistantMessage,
+			}),
+		);
+		// A `length` stop abandons the call, so only the prose path can deliver the rule.
+		coordinator.onAssistantMessageEnd({ ...message, stopReason: "length" } as AssistantMessage);
+
+		expect(followUp).toHaveBeenCalledTimes(1);
+		expect(coordinator.afterToolCall({ toolCall } as AfterToolCallContext)).toBeUndefined();
+	});
 });
 
 /**
