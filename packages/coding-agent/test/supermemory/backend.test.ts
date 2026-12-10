@@ -91,7 +91,10 @@ function makeSession(options: { settings?: Record<string, unknown>; cwd?: string
 			runStateListeners.add(listener);
 			return () => runStateListeners.delete(listener);
 		},
-		/** An in-place `/clear`: the boundary lands before memory resets its tracking, as `AgentSession` orders it. */
+		/**
+		 * An in-place `/clear`: the boundary lands before memory resets its tracking, the order
+		 * `AgentSession.resetSessionContext` keeps (pinned in `agent-session-new-session-boundary.test.ts`).
+		 */
 		resetInPlace() {
 			append({ type: "reset_boundary", id: `r${entries.length}`, timestamp: "" });
 			state?.resetConversationTracking();

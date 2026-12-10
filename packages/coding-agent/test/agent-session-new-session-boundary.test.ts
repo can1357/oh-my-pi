@@ -12,6 +12,7 @@ import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { SessionMemory } from "@oh-my-pi/pi-coding-agent/session/session-memory";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
+import type { SupermemorySessionState } from "@oh-my-pi/pi-coding-agent/supermemory/state";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { assistantMsg } from "./utilities";
 
@@ -42,9 +43,10 @@ function gate(): Gate {
 	return created;
 }
 
-/** Session on a fresh on-disk session dir, optionally with one extension registered via `on`. */
+/** Session on a fresh on-disk session dir, optionally with one extension registered via `on` and settings overrides. */
 async function createHarness(
 	on?: (pi: ExtensionAPI) => void,
+	settings: Record<string, unknown> = {},
 ): Promise<{ agent: Agent; session: AgentSession; sessionManager: SessionManager }> {
 	const tempDir = TempDir.createSync("pi-new-session-boundary-");
 	const cwd = tempDir.path();
@@ -59,7 +61,7 @@ async function createHarness(
 	const session = new AgentSession({
 		agent,
 		sessionManager,
-		settings: Settings.isolated(),
+		settings: Settings.isolated(settings),
 		modelRegistry,
 		extensionRunner,
 	});
@@ -274,6 +276,20 @@ describe("AgentSession.newSession boundary", () => {
 			}),
 		);
 		await expectHeldUntilOpened(session, hook, session.newSession());
+	});
+
+	it("records the reset boundary before Supermemory re-derives its retention start from the branch", async () => {
+		const { session, sessionManager } = await createHarness(undefined, { "memory.backend": "supermemory" });
+		sessionManager.appendMessage({ role: "user", content: "discard", timestamp: 1 });
+		const leafAtReset: Array<string | undefined> = [];
+		session.setSupermemorySessionState({
+			automatic: true,
+			resetConversationTracking: () => leafAtReset.push(sessionManager.getBranch().at(-1)?.type),
+			dispose: async () => {},
+		} as unknown as SupermemorySessionState);
+
+		expect(await session.resetSessionContext()).toBeDefined();
+		expect(leafAtReset).toEqual(["reset_boundary"]);
 	});
 
 	it("keeps an in-place reset unavailable until system-prompt refresh finishes", async () => {
