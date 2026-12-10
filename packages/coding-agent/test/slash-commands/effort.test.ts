@@ -3,6 +3,7 @@ import { ThinkingLevel } from "@oh-my-pi/pi-agent-core/thinking";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import type { Model } from "@oh-my-pi/pi-catalog/types";
 import { CombinedAutocompleteProvider } from "@oh-my-pi/pi-coding-agent/autocomplete/autocomplete";
+import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { ModelControls, type ModelControlsHost } from "@oh-my-pi/pi-coding-agent/session/model-controls";
@@ -17,7 +18,7 @@ import type { TuiSlashCommandRuntime } from "@oh-my-pi/pi-coding-agent/slash-com
 import { AUTO_THINKING } from "@oh-my-pi/pi-coding-agent/thinking/levels";
 import type { ConfiguredThinkingLevel } from "@oh-my-pi/pi-coding-agent/utils/render-utils";
 
-function harness(options: { reasoning?: boolean; efforts?: readonly Effort[]; ceiling?: Effort } = {}) {
+function harness(options: { reasoning?: boolean; efforts?: readonly Effort[]; ceiling?: Effort; floor?: "high" } = {}) {
 	const outputs: string[] = [];
 	const events: string[] = [];
 	let configured: ConfiguredThinkingLevel | undefined;
@@ -26,13 +27,14 @@ function harness(options: { reasoning?: boolean; efforts?: readonly Effort[]; ce
 		provider: "test",
 		id: "test-model",
 		reasoning: options.reasoning ?? true,
-		thinking: { efforts: options.efforts ?? [Effort.Low, Effort.Medium, Effort.High] },
+		thinking: { defaultLevel: Effort.Low, efforts: options.efforts ?? [Effort.Low, Effort.Medium, Effort.High] },
 	} as unknown as Model;
 	// Real ModelControls: the selector list under test is the production one.
 	const controls = new ModelControls(
 		{
 			agent: { setThinkingLevel: () => {}, setDisableReasoning: () => {} },
 			model: () => model,
+			settings: Settings.isolated(options.floor ? { "providers.autoThinkingMinEffort": options.floor } : {}),
 			promptGeneration: () => 0,
 			sessionManager: { appendThinkingLevelChange: () => Promise.resolve() },
 			clearInheritedProviderPromptCacheKey: () => {},
@@ -81,6 +83,21 @@ function harness(options: { reasoning?: boolean; efforts?: readonly Effort[]; ce
 		tui: (input: string) => executeBuiltinSlashCommand(input, { ctx, draftDetached: true }),
 	};
 }
+
+describe("auto effort floor", () => {
+	it.each([
+		[[Effort.Low, Effort.High], undefined, Effort.High],
+		[[Effort.Low, Effort.XHigh], undefined, Effort.XHigh],
+		[[Effort.Low, Effort.Medium], undefined, Effort.Medium],
+		[[Effort.Low, Effort.Medium, Effort.High], Effort.Medium, Effort.Medium],
+	] as const)("bounds provisional auto for %j with ceiling %s", (efforts, ceiling, expected) => {
+		const { controls } = harness({ efforts, ceiling, floor: "high" });
+		controls.setThinkingLevel(AUTO_THINKING);
+		expect(controls.thinkingLevel).toBe(expected);
+		controls.setThinkingLevel(ThinkingLevel.Low);
+		expect(controls.thinkingLevel).toBe(ThinkingLevel.Low);
+	});
+});
 
 describe("/effort slash command", () => {
 	it("is found by thinking and intelligence without registering a thinking alias", async () => {

@@ -65,7 +65,12 @@ import { formatRoleModelValue, resolveRoleModelFull } from "./role-models";
 import { EPHEMERAL_MODEL_CHANGE_ROLE, PREWALK_MODEL_CHANGE_ROLE, TEMPORARY_MODEL_CHANGE_ROLE } from "./session-entries";
 import type { SessionManager } from "./session-manager";
 
-import { cfgDefaultThinkingLevel, cfgProvidersFireworksTier, cfgTiers } from "./settings";
+import {
+	cfgDefaultThinkingLevel,
+	cfgProvidersAutoThinkingMinEffort,
+	cfgProvidersFireworksTier,
+	cfgTiers,
+} from "./settings";
 import { cfgDisabledProviders, cfgEnabledModels } from "../config/model-settings";
 
 /**
@@ -184,11 +189,7 @@ export class ModelControls {
 		if (options.thinkingLevel === AUTO_THINKING) {
 			// Keep auto pending until the first turn while exposing a valid wire effort.
 			this.#autoThinking = true;
-			this.#thinkingLevel = clampThinkingLevelToCeiling(
-				this.#model,
-				resolveProvisionalAutoLevel(this.#model),
-				this.thinkingLevelCeilingFor(this.#model),
-			);
+			this.#thinkingLevel = this.#boundedAutoEffort(this.#model);
 		} else {
 			this.#thinkingLevel = clampThinkingLevelToCeiling(
 				this.#model,
@@ -256,11 +257,7 @@ export class ModelControls {
 		this.#autoResolvedLevel = undefined;
 		this.#thinkingLevel =
 			level === AUTO_THINKING
-				? clampThinkingLevelToCeiling(
-						this.#model,
-						resolveProvisionalAutoLevel(this.#model),
-						this.thinkingLevelCeilingFor(this.#model),
-					)
+				? this.#boundedAutoEffort(this.#model)
 				: resolveThinkingLevelForModel(
 						this.#model,
 						clampThinkingLevelToCeiling(this.#model, level, this.thinkingLevelCeilingFor(this.#model)),
@@ -631,11 +628,7 @@ export class ModelControls {
 	 */
 	setThinkingLevel(level: ConfiguredThinkingLevel | undefined, persist: boolean = false): void {
 		if (level === AUTO_THINKING) {
-			const provisional = clampThinkingLevelToCeiling(
-				this.#model,
-				resolveProvisionalAutoLevel(this.#model),
-				this.thinkingLevelCeilingFor(this.#model),
-			);
+			const provisional = this.#boundedAutoEffort(this.#model);
 			const wasAuto = this.#autoThinking;
 			const previousLevel = this.#thinkingLevel;
 			this.#autoThinking = true;
@@ -788,13 +781,25 @@ export class ModelControls {
 			return;
 		}
 
-		const effort = clampThinkingLevelToCeiling(
-			model,
-			resolved ?? this.#autoResolvedLevel ?? resolveProvisionalAutoLevel(model),
-			this.thinkingLevelCeilingFor(model),
-		);
+		const effort = this.#boundedAutoEffort(model, resolved ?? this.#autoResolvedLevel);
 		if (effort === undefined) return;
 		this.#resolveAutoThinkingLevel(effort);
+	}
+
+	#boundedAutoEffort(model: Model | undefined, resolved?: Effort): Effort | undefined {
+		let effort = resolved ?? resolveProvisionalAutoLevel(model);
+		const floor = cfgProvidersAutoThinkingMinEffort.get(this.#host.settings);
+		const floorIndex = THINKING_EFFORTS.indexOf(floor);
+		if (floor !== Effort.Low && model && effort !== undefined && THINKING_EFFORTS.indexOf(effort) < floorIndex) {
+			const supported = getSupportedEfforts(model);
+			const candidate = supported.find(level => THINKING_EFFORTS.indexOf(level) >= floorIndex);
+			// The floor must never promote an auto turn into Max.
+			effort =
+				candidate !== undefined && candidate !== Effort.Max
+					? candidate
+					: (supported.findLast(level => level !== Effort.Max) ?? effort);
+		}
+		return clampThinkingLevelToCeiling(model, effort, this.thinkingLevelCeilingFor(model));
 	}
 
 	/**
