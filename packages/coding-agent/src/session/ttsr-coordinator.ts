@@ -156,15 +156,15 @@ export class TtsrCoordinator {
 		this.#manager?.resetBuffer();
 		this.#endedToolCalls.clear();
 		this.#toolStreams.clear();
-		// Buckets belong to the previous message's tool calls, which have all run or been skipped
-		// by now; one never delivered must not keep claiming its rules.
-		this.#perToolInjections.clear();
 	}
 
 	/** Advances repeat-gap tracking at turn end. */
 	onTurnEnd(): void {
 		this.#manager?.incrementMessageCount();
 		this.#emittedTriggerRules.clear();
+		// The turn's tool calls have all run or been skipped; a bucket never delivered must not keep
+		// claiming its rules. Not at the next message start: a final-only response is preflighted first.
+		this.#perToolInjections.clear();
 	}
 	/** Checks one streamed message update and reports whether TTSR consumed it by aborting. */
 	async checkMessageUpdate(event: AgentEvent): Promise<boolean> {
