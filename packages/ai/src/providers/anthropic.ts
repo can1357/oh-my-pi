@@ -141,7 +141,6 @@ import {
 	type AnthropicStreamEvent,
 	type RawMessagePingEvent,
 	type RawMessageStreamEvent,
-	RESUMPTION_BETA,
 	THINKING_BINDING_CONTROLS_BETA,
 	THINKING_DISPLAY_UPDATES_BETA,
 	type ThinkingDisplay,
@@ -232,7 +231,6 @@ import {
 	settleClaudeCacheKeepalive,
 	stopClaudeCacheKeepalive,
 } from "./anthropic-cache-keepalive";
-import { isResumptionRejection, spliceResumedReplies } from "./anthropic-resumption";
 import {
 	type ClaudeCodeTurn,
 	claudeCodeBillingFields,
@@ -338,8 +336,6 @@ const LEARNED_FLAGS = [
 	"cacheControlUnsupported",
 	/** The endpoint refused only the breakpoint `ttl`/`scope` options: keep breakpoints without them. */
 	"cacheControlOptionsUnsupported",
-	/** The endpoint refused the resumption beta or field: replies are not opted in. */
-	"resumptionDisabled",
 ] as const;
 
 type AnthropicProviderSessionState = ProviderSessionState & { [K in (typeof LEARNED_FLAGS)[number]]: boolean } & {
@@ -678,8 +674,6 @@ export type AnthropicClientOptionsArgs = {
 	claudeCodeTurn?: ClaudeCodeTurn;
 	/** Betas the endpoint refused (see {@link rejectedAnthropicBetas}): stripped from every `anthropic-beta` header. */
 	rejectedBetas?: ReadonlySet<string>;
-	/** The reply opts into resumption tokens (OAuth profile beta). */
-	resumption?: boolean;
 	/** The request advertises the cache-keepalive beta (OAuth profile). */
 	cacheKeepalive?: boolean;
 	fetch?: FetchImpl;
@@ -1619,13 +1613,8 @@ const streamAnthropicOnce = (
 			let clientDefaultHeaders: Record<string, string> | undefined;
 			// Claude Code attribution of this request; OAuth clients only.
 			let claudeCodeTurn: ClaudeCodeTurn | undefined;
-			// Agent-loop OAuth replies to the first-party API opt into resumption tokens.
-			let replyResumption = false;
-			let resumptionRejected = providerSessionState?.resumptionDisabled ?? false;
 			// Betas the endpoint named as unexpected; the session keeps them withheld.
 			const rejectedBetas = providerSessionState?.rejectedBetas ?? new Set<string>();
-			// A continuation answered: the reply is not one stored thread message.
-			let resumedReply = false;
 			// The request advertised the cache-keepalive beta.
 			let cacheKeepalive = false;
 			// Rebuilt when a retry changes the advertised beta set.
@@ -1715,13 +1704,6 @@ const streamAnthropicOnce = (
 							sessionId: options?.sessionId,
 						})
 					: undefined;
-				replyResumption =
-					claudeCodeTurn?.requestClass === "main" &&
-					!resumptionRejected &&
-					!rejectedBetas.has(RESUMPTION_BETA) &&
-					!options?.prewarm &&
-					!options?.fallbackCreditRedemption &&
-					isOfficialAnthropicApiUrl(baseUrl);
 				// Claude Code keeps only subscriber 1-hour caches alive, per session.
 				cacheKeepalive =
 					options?.anthropicCacheKeepalive === true &&
@@ -1746,7 +1728,6 @@ const streamAnthropicOnce = (
 						context.tools?.some(tool => ANTHROPIC_BUFFERED_INPUT_TOOLS.has(tool.name)) ?? false,
 					extendedCacheTtl,
 					claudeCodeTurn,
-					resumption: replyResumption,
 					cacheKeepalive,
 					thinkingEnabled: options?.thinkingEnabled,
 					thinkingDisplay: options?.thinkingDisplay,
@@ -1844,13 +1825,6 @@ const streamAnthropicOnce = (
 				if (dropFastMode) delete nextParams.speed;
 				// `diagnostics` rides with its beta.
 				if (rejectedBetas.has(cacheDiagnosisBeta)) delete nextParams.diagnostics;
-				// An assistant prefill already continues a reply; Claude Code opts those out.
-				if (
-					replyResumption &&
-					nextParams.messages.findLast(message => message.role !== "system")?.role !== "assistant"
-				) {
-					nextParams.resumption = { type: "enabled" };
-				}
 				// Pre-hook snapshot: the empty-request diagnosis names which side emptied the conversation.
 				const encodedMessageCount = Array.isArray(nextParams.messages) ? nextParams.messages.length : 0;
 				const replacementPayload = transport ? undefined : await options?.onPayload?.(nextParams, model);
@@ -2270,51 +2244,7 @@ const streamAnthropicOnce = (
 						idleTimeoutMs !== undefined && idleTimeoutMs > 0
 							? idleTimeoutMs * PING_PROGRESS_MAX_IDLE_MULTIPLIER
 							: undefined;
-					// An opted-in reply the server pauses continues here: the full body (never the
-					// thread shape), the completed blocks as prefill, and the pause's token.
-					const replyEvents = wireParams.resumption
-						? spliceResumedReplies(streamResponse.events, {
-								resume: async ({ token, content }) => {
-									const body: MessageCreateParamsStreaming = {
-										...params,
-										messages:
-											content.length > 0
-												? [...params.messages, { role: "assistant", content }]
-												: params.messages,
-										resumption: { type: "enabled", token },
-									};
-									try {
-										const continuation = await getAnthropicStreamResponse(
-											createMessage(body),
-											requestSignal,
-											rawSseObserver,
-										);
-										output.requestId = continuation.requestId ?? output.requestId;
-										await notifyProviderResponse(
-											options,
-											continuation.response,
-											sourceModel,
-											continuation.requestId,
-										);
-										return continuation.events;
-									} catch (error) {
-										if (activeAbortTracker.wasCallerAbort() || activeAbortTracker.getLocalAbortReason())
-											throw error;
-										logger.warn("anthropic: reply resumption failed, keeping the paused reply", {
-											provider: model.provider,
-											model: model.id,
-											error: error instanceof Error ? error.message : String(error),
-										});
-										return undefined;
-									}
-								},
-								onContinued: message => {
-									resumedReply = true;
-									if (message.id) output.responseId = message.id;
-								},
-							})
-						: streamResponse.events;
-					const timedAnthropicStream = iterateWithIdleTimeout(replyEvents, {
+					const timedAnthropicStream = iterateWithIdleTimeout(streamResponse.events, {
 						idleTimeoutMs,
 						firstItemTimeoutMs: firstEventTimeoutMs,
 						errorMessage: idleTimeoutAbortError.message,
@@ -2847,14 +2777,6 @@ const streamAnthropicOnce = (
 						await replay("fresh", "keepTransformations");
 						continue;
 					}
-					if (replyResumption && beforeContent && isResumptionRejection(streamFailure)) {
-						logger.warn("anthropic: endpoint rejected reply resumption, retrying without it", modelError);
-						if (providerSessionState) providerSessionState.resumptionDisabled = true;
-						resumptionRejected = true;
-						({ client, isOAuthToken } = resolveClient());
-						await replay("fresh", "keepTransformations");
-						continue;
-					}
 					if (
 						!dropFastMode &&
 						wantsAnthropicFastMode(model, options) &&
@@ -2986,7 +2908,6 @@ const streamAnthropicOnce = (
 				// The server keeps a finished turn from the requested model. A paused or
 				// truncated turn, or one a fallback model wrote, starts a new thread next.
 				const continuable =
-					!resumedReply &&
 					(output.stopReason === "stop" || output.stopReason === "toolUse") &&
 					output.stopDetails?.type !== "pause_turn" &&
 					output.model === sourceModel.id &&
@@ -3221,7 +3142,6 @@ export function buildAnthropicClientOptions(args: AnthropicClientOptionsArgs): A
 		hasBufferedInputTools = false,
 		extendedCacheTtl = false,
 		claudeCodeTurn,
-		resumption = false,
 		cacheKeepalive = false,
 		thinkingEnabled = false,
 		isOAuth,
@@ -3337,7 +3257,6 @@ export function buildAnthropicClientOptions(args: AnthropicClientOptionsArgs): A
 					supportsMidConversationToolChanges: compat.supportsMidConversationToolChanges,
 					supportsTurnScopedSystem: compat.supportsTurnScopedSystem,
 					supportsThinkingBindingControls: compat.supportsThinkingBindingControls,
-					resumption,
 					cacheKeepalive,
 					extendedCacheTtl,
 					dropPromptCacheBetas,
@@ -5350,7 +5269,7 @@ const ANTHROPIC_STOP_REASONS: Record<string, StopReason> = {
 	model_context_window_exceeded: "length",
 	tool_use: "toolUse",
 	refusal: "error",
-	// Stop is good enough -> resubmit.
+	// A pause ends the turn without discarding its partial reply.
 	pause_turn: "stop",
 	// The server's generation time limit cut the reply: valid content, truncated.
 	server_timeout: "length",
