@@ -1835,7 +1835,7 @@ const streamAnthropicOnce = (
 				// Counted by the encoder before `onPayload`: on the wire a demoted block is plain text.
 				demotedReasoningBlocks = built.demotedReasoningBlocks;
 				if (disableStrictTools) {
-					for (const tool of nextParams.tools ?? []) delete tool.strict;
+					for (const tool of nextParams.tools ?? []) if ("strict" in tool) delete tool.strict;
 				}
 				if (dropFastMode) delete nextParams.speed;
 				// `diagnostics` rides with its beta.
@@ -2697,7 +2697,7 @@ const streamAnthropicOnce = (
 					if (
 						!disableStrictTools &&
 						beforeContent &&
-						params.tools?.some(tool => tool.strict === true) &&
+						params.tools?.some(tool => "strict" in tool && tool.strict === true) &&
 						AIError.isGrammarError(streamFailure)
 					) {
 						// Log-only: a retried turn carrying an errorMessage would read as failed.
@@ -4115,6 +4115,9 @@ function buildParams(
 				model.compat.supportsMidConversationToolChanges === true,
 				!compactionRequest,
 			);
+	// Native async tools need both the compat flag and a declared `wait` tool.
+	const nativeAsyncTools =
+		model.compat.supportsAsyncTools === true && toolPlan.tools?.some(tool => tool.name === "wait") === true;
 	const tools = suppressToolsForNone
 		? undefined
 		: toolPlan.tools
@@ -4125,6 +4128,7 @@ function buildParams(
 					supportsEagerToolInputStreaming,
 					model.compat.escapeBuiltinToolNames,
 					useUmansGatewayWebSearch,
+					nativeAsyncTools,
 				)
 			: isOAuthToken
 				? []
@@ -4223,6 +4227,7 @@ function buildParams(
 		credentialId: options?.credentialId,
 		omitToolChanges: suppressToolsForNone,
 		compactionRequest,
+		nativeAsyncTools,
 	};
 	const { messages: wireMessages, demotedReasoningBlocks } = encodeAnthropicMessages(
 		insertAnthropicControlMarkers(context.messages, [...toolPlan.inserts, ...effortPlan.inserts]),
@@ -4410,6 +4415,7 @@ function buildToolResultBlock(
 ): { block: ContentBlockParam; demotedBlocks: number } {
 	let demotedBlocks = 0;
 	let sourceContent = msg.content;
+	const isError = msg.isError || msg.status === "failed";
 	if (msg.content.some(part => part.type === "text" && isDemotedThinking(part))) {
 		if (options?.omitDemotedReasoning) {
 			sourceContent = msg.content.filter(part => !(part.type === "text" && isDemotedThinking(part)));
@@ -4422,7 +4428,7 @@ function buildToolResultBlock(
 	let content = convertContentBlocks(sourceContent, { supportsImages: model.input.includes("image") });
 	// Anthropic rejects images inside error tool results: keep the text and hoist
 	// the images after the message's tool_result run.
-	if (msg.isError && typeof content !== "string" && content.some(block => block.type === "image")) {
+	if (isError && typeof content !== "string" && content.some(block => block.type === "image")) {
 		for (const block of content) {
 			if (block.type === "image") hoistedImages.push(block);
 		}
@@ -4430,14 +4436,12 @@ function buildToolResultBlock(
 	}
 	// Strict compatible endpoints (Z.AI GLM: 400 code 1213) reject an empty array; "" works everywhere.
 	if (Array.isArray(content) && content.length === 0) content = "";
-	if (msg.isError && typeof content === "string" && content.trim().length === 0)
-		content = EMPTY_ERROR_TOOL_RESULT_TEXT;
-	const block: ContentBlockParam = {
-		type: "tool_result",
-		tool_use_id: msg.toolCallId,
-		content,
-		is_error: msg.isError,
-	};
+	if (isError && typeof content === "string" && content.trim().length === 0) content = EMPTY_ERROR_TOOL_RESULT_TEXT;
+	// Async results carry `status` in place of `is_error`.
+	const block: ContentBlockParam =
+		msg.status === undefined
+			? { type: "tool_result", tool_use_id: msg.toolCallId, content, is_error: isError }
+			: { type: "tool_result", tool_use_id: msg.toolCallId, content, status: msg.status };
 	// Z.AI workaround (issue #814): include `id` aliased to `tool_use_id`.
 	if (model.compat.requiresToolResultId) (block as unknown as Record<string, unknown>).id = msg.toolCallId;
 	return { block, demotedBlocks };
@@ -4510,6 +4514,8 @@ export type AnthropicConversionOptions = DemotedReasoningOptions & {
 	credentialId?: number;
 	/** On-demand compaction request: it ends inside the conversation, so it gets nothing live requests lack there. */
 	compactionRequest?: AnthropicCompactionRequest;
+	/** Async tools are native on this request: `status` results and the `wait_20261101` tool. */
+	nativeAsyncTools?: boolean;
 };
 
 /** Serialize omp {@link Message}s to Anthropic wire messages. */
@@ -4571,6 +4577,7 @@ function encodeAnthropicMessages(
 			)
 		: messages;
 	const transformedMessages = transformMessages(inputMessages, model, id => normalizeToolCallId(id), {
+		nativeAsyncTools: opts?.nativeAsyncTools,
 		targetCredentialId: opts?.credentialId,
 		omitDemotedReasoning: opts?.omitDemotedReasoning,
 		relocateDemotedReasoning: opts?.relocateDemotedReasoning,
@@ -5288,6 +5295,7 @@ function convertTools(
 	supportsEagerToolInputStreaming: boolean,
 	escapeBuiltinToolNames: boolean,
 	useUmansGatewayWebSearch: boolean,
+	nativeAsyncTools: boolean,
 ): AnthropicWireTool[] {
 	const plans = tools.map(tool => {
 		const jsonSchema = toolWireSchema(tool);
@@ -5326,16 +5334,20 @@ function convertTools(
 			budget.unionCount += toolBudget.unionCount;
 		}
 	}
-	return tools.map((tool, index) => ({
-		name: encodeAnthropicToolName(tool.name, isOAuthToken, escapeBuiltinToolNames, useUmansGatewayWebSearch),
-		description: tool.description || "",
-		input_schema: plans[index].inputSchema as AnthropicToolInputSchema,
-		...(supportsEagerToolInputStreaming
-			? { eager_input_streaming: !ANTHROPIC_BUFFERED_INPUT_TOOLS.has(tool.name) }
-			: {}),
-		...(plans[index].strict ? { strict: true } : {}),
-		...(tool.deferLoading ? { defer_loading: true } : {}),
-	}));
+	return tools.map((tool, index): AnthropicWireTool => {
+		// The native `wait` keeps its name so Claude's tool_use maps back to omp's `wait` tool.
+		if (nativeAsyncTools && tool.name === "wait") return { type: "wait_20261101", name: "wait" };
+		return {
+			name: encodeAnthropicToolName(tool.name, isOAuthToken, escapeBuiltinToolNames, useUmansGatewayWebSearch),
+			description: tool.description || "",
+			input_schema: plans[index].inputSchema as AnthropicToolInputSchema,
+			...(supportsEagerToolInputStreaming
+				? { eager_input_streaming: !ANTHROPIC_BUFFERED_INPUT_TOOLS.has(tool.name) }
+				: {}),
+			...(plans[index].strict ? { strict: true } : {}),
+			...(tool.deferLoading ? { defer_loading: true } : {}),
+		};
+	});
 }
 
 const ANTHROPIC_STOP_REASONS: Record<string, StopReason> = {

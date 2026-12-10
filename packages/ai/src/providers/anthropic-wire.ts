@@ -69,6 +69,8 @@ export type ToolResultBlockParam = {
 	type: "tool_result";
 	tool_use_id: string;
 	content?: string | Array<TextBlockParam | ImageBlockParam>;
+	/** Async-call state; present means `is_error` is omitted. */
+	status?: "running" | "completed" | "failed";
 	is_error?: boolean;
 	cache_control?: CacheControlEphemeral | null;
 };
@@ -231,7 +233,7 @@ export type ToolInputSchema = {
 	[k: string]: unknown;
 };
 
-export type Tool = {
+export type CustomTool = {
 	name: string;
 	description?: string;
 	input_schema: ToolInputSchema;
@@ -243,6 +245,18 @@ export type Tool = {
 	/** Withhold this tool until a later `tool_addition` block references it. */
 	defer_loading?: boolean;
 };
+
+/** Native async `wait` tool (`wait_20261101`): replaces a custom `wait` definition. */
+export type WaitTool = {
+	type: "wait_20261101";
+	name: "wait";
+	/** Upper bound on one wait, 1..86400 seconds. */
+	max_wait_seconds?: number;
+	cache_control?: CacheControlEphemeral | null;
+	defer_loading?: undefined;
+};
+
+export type Tool = CustomTool | WaitTool;
 
 export type ToolChoiceAuto = { type: "auto"; disable_parallel_tool_use?: boolean };
 export type ToolChoiceAny = { type: "any"; disable_parallel_tool_use?: boolean };

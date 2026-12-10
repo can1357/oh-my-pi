@@ -120,7 +120,7 @@ import { toolResult } from "./tool-result";
 import { clampTimeout, TOOL_TIMEOUTS } from "./tool-timeouts";
 import type { ToolCommandDispatch } from "./tool-commands";
 
-import { cfgToolsMaxTimeout } from "./settings";
+import { cfgToolsMaxTimeout, nativeAsyncToolsEnabled } from "./settings";
 import {
 	type BashApprovalPatternRule,
 	type BashPatternApproval,
@@ -1445,6 +1445,8 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			replies?: readonly string[];
 			/** The call the result answers; shapes the output under the session's Spotlight experiment. */
 			toolCallId?: string;
+			/** Native async tools: spawned background jobs settle as this call's late results. */
+			native?: boolean;
 			/** Tool command dispatches of the run, in invocation order. */
 			toolCommands?: readonly ToolCommandDispatch[];
 			/** What the run did through the embedded shell's filesystem. */
@@ -1571,7 +1573,9 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		// Output shaped from the whole spilled artifact no longer matches the sink's line ranges.
 		if (!shaped?.whole) resultBuilder.truncationFromSummary(result, { direction: "tail" });
 		if (failedExit) resultBuilder.error();
-		return resultBuilder.done();
+		const built = resultBuilder.done();
+		// Native: the children's settlements are this call's late results, so the call stays open.
+		return published?.length && options.native ? { ...built, status: "running" as const } : built;
 	}
 
 	/**
@@ -1635,6 +1639,8 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			replies?: readonly string[];
 			trace?: ShellTrace;
 			toolCommands?: readonly ToolCommandDispatch[];
+			/** Native async tools: the call stays open; its settlement arrives as a late tool result. */
+			native?: boolean;
 		} = {},
 	): AgentToolResult<BashToolDetails> {
 		const details: BashToolDetails = {
@@ -1664,6 +1670,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		return {
 			content: [{ type: "text", text: lines.join("\n") }],
 			details,
+			...(options.native ? { status: "running" as const } : {}),
 		};
 	}
 
@@ -1835,6 +1842,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 						backgroundJobs: shellJobLaunch(this.session, {
 							sessionId: options.sessionId,
 							toolCallId: options.toolCallId,
+							native: nativeAsyncToolsEnabled(this.session.settings, this.session.getActiveModel?.()),
 							cwd: options.commandCwd,
 							parentJobId: jobId,
 							seconds: options.seconds,
@@ -1922,6 +1930,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 						wallTimeMs,
 						replies: backgrounded ? undefined : replies,
 						toolCallId: options.toolCallId,
+						native: nativeAsyncToolsEnabled(this.session.settings, this.session.getActiveModel?.()),
 						toolCommands: toolCommandRecorder.list(),
 						access,
 					});
@@ -1963,6 +1972,10 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			},
 			{
 				ownerId: this.session.getAgentId?.() ?? undefined,
+				// Only native calls carry a toolCallId: its presence marks the job for late-result delivery.
+				toolCallId: nativeAsyncToolsEnabled(this.session.settings, this.session.getActiveModel?.())
+					? options.toolCallId
+					: undefined,
 				foreground: true,
 				origin: "command",
 				outputs: runJobOutputs(journal, streams, sanitizeOutput),
@@ -2048,6 +2061,8 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		// shell, nor hand it the new session's identity.
 		const sessionId = this.session.getSessionId?.() ?? undefined;
 		const sessionEnv = this.#sessionEnv(toolCallId);
+		// Native async tools: a call that spawns background jobs stays open until they settle.
+		const native = nativeAsyncToolsEnabled(this.session.settings, this.session.getActiveModel?.());
 		// Commands run beside the batch's other commands and reads (the executor isolates overlapping runs on one
 		// shell session) but after its earlier writes (edits, writes, a `wait`). A pty takes over the terminal UI,
 		// so it follows every earlier call, an earlier `ask` or pty included.
@@ -2383,6 +2398,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 						? "awaiting approval"
 						: undefined;
 			return this.#buildBackgroundStartResult(job.jobId, job.getLatestText(), timeoutSec, {
+				native: nativeAsyncToolsEnabled(this.session.settings, this.session.getActiveModel?.()),
 				requestedTimeoutSec,
 				// `job.notices` also carries the notices the run added so far.
 				notices: notifyNotice ? [...job.notices, notifyNotice] : job.notices,
@@ -2767,6 +2783,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 					backgroundJobs: shellJobLaunch(this.session, {
 						sessionId,
 						toolCallId,
+						native,
 						cwd: commandCwd,
 						seconds: rawTimeout,
 						maxTimeout,
@@ -2852,6 +2869,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			replies,
 			toolCommands: toolCommandRecorder.list(),
 			toolCallId,
+			native,
 			sanitizeOutput,
 			access,
 		});

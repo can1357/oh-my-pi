@@ -36,6 +36,11 @@ export interface ShellJobLaunch {
 	openAsyncNotify?: ToolSession["openAsyncNotify"];
 	sanitize?: (text: string) => string;
 	parentJobId?: string;
+	/**
+	 * Native async tools: the launching call stays open while these jobs run, and each job's
+	 * settlement is a late result for `toolCallId`. Set only by the call that returns `status: "running"`.
+	 */
+	native?: boolean;
 }
 
 export function validateShellJobTimeout(session: ToolSession, seconds: number | undefined, maxTimeout: number): void {
@@ -50,7 +55,7 @@ export function shellJobLaunch(
 	session: ToolSession,
 	options: Pick<
 		ShellJobLaunch,
-		"toolCallId" | "sessionId" | "cwd" | "sanitize" | "notify" | "notifyAllowance" | "parentJobId"
+		"toolCallId" | "sessionId" | "cwd" | "sanitize" | "notify" | "notifyAllowance" | "parentJobId" | "native"
 	> & {
 		seconds?: number;
 		maxTimeout: number;
@@ -332,6 +337,7 @@ export class ShellJobController {
 			{
 				origin: "shellChild",
 				ownerId,
+				...(launch.native ? { toolCallId: launch.toolCallId } : {}),
 				startTime: info.startedAt,
 				admitted: true,
 				holdsRun,

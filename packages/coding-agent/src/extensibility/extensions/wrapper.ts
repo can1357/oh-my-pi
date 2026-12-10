@@ -703,6 +703,7 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 					...(effectiveError ? { isError: true } : {}),
 					...(result.useless ? { useless: true } : {}),
 					...(result.noop ? { noop: true } : {}),
+					...(result.status !== undefined ? { status: result.status } : {}),
 				};
 			}
 		}

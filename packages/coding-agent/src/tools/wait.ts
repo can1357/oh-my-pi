@@ -34,7 +34,7 @@ import { earlierCalls, everyCall } from "./earlier-calls";
 import type { CoordinationDetails } from "./details/wait";
 import { throwIfAborted } from "./tool-errors";
 
-import { cfgLaunchEnabled, type WaitIdleTimeout, waitIdleTimeout } from "./settings";
+import { cfgLaunchEnabled, nativeAsyncToolsEnabled, type WaitIdleTimeout, waitIdleTimeout } from "./settings";
 
 const waitSchema = type({});
 /**
@@ -384,11 +384,15 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 
 	async execute(
 		_toolCallId: string,
-		_params: typeof waitSchema.infer,
+		params: typeof waitSchema.infer,
 		signal?: AbortSignal,
 		onUpdate?: AgentToolUpdateCallback<CoordinationDetails>,
 		context?: AgentToolContext,
 	): Promise<AgentToolResult<CoordinationDetails>> {
+		// Native async tools: Claude's `wait_20261101` call may pass `timeout_seconds`.
+		const native = nativeAsyncToolsEnabled(this.session.settings, this.session.getActiveModel?.());
+		const requestedSec: unknown = "timeout_seconds" in params ? params.timeout_seconds : undefined;
+		const timeoutSec = native && typeof requestedSec === "number" && requestedSec > 0 ? requestedSec : undefined;
 		// The earlier `task`/`bash`/`eval` calls of the batch register the jobs this call waits on.
 		try {
 			const earlier = earlierCalls(context, signal, everyCall);
@@ -493,6 +497,13 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 			const replies: PendingReplies = messaging
 				? pendingReplies(messaging)
 				: { from: [], blocked: [], onUser: [], stalled: [], stopped: [], elsewhere: [] };
+			if (native && replies.from.length === 0) {
+				return {
+					content: [{ type: "text", text: "No call is running." }],
+					details: { op: "wait", jobs: [] },
+					useless: true,
+				};
+			}
 			if (replies.from.length === 0) {
 				// An idle poll, not a failure: flagged so the loop guard keeps counting
 				// across it, unless an interrupt (news for the model) landed meanwhile,
@@ -533,6 +544,8 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 			onUpdate,
 			startedAtMs: callStartedAt,
 			settledAtEntry,
+			native,
+			timeoutSec,
 		});
 	}
 
@@ -552,10 +565,16 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 		startedAtMs: number;
 		/** Jobs already settled when this call started; see {@link JobResultOptions.settledAtEntry}. */
 		settledAtEntry: ReadonlySet<string> | undefined;
+		/** Native async tools on: the wait's timeout text and no watch suppression for native calls. */
+		native: boolean;
+		/** Native `timeout_seconds`: the window replaces the idle span. */
+		timeoutSec: number | undefined;
 	}): Promise<AgentToolResult<CoordinationDetails>> {
 		const { jobs, manager, messaging, serviceRunning, idle, signal, onUpdate, startedAtMs, settledAtEntry } = args;
+		const { native, timeoutSec } = args;
 		const streak = idle && Date.now() - idle.endedAt < WAIT_LADDER_RESET_MS ? idle : undefined;
-		const watchedIds = jobs.map(job => job.id);
+		// A native call's settlement is delivered as its late result: watching it would suppress that delivery.
+		const watchedIds = jobs.filter(job => !(native && job.toolCallId !== undefined)).map(job => job.id);
 		const reader = this.session.getAgentId?.() ?? undefined;
 		const watchedJobs = () =>
 			jobs.flatMap(watched => {
@@ -564,7 +583,10 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 			});
 		manager?.watchJobs(watchedIds);
 		const replyWait = messaging !== undefined && jobs.length === 0 && !serviceRunning;
-		const span = this.#idleSpan(replyWait, streak, jobs);
+		const span: IdleSpan | undefined =
+			timeoutSec !== undefined
+				? { ms: timeoutSec * 1000, topMs: timeoutSec * 1000, kind: "fixed" }
+				: this.#idleSpan(replyWait, streak, jobs);
 		const serviceAbort = new AbortController();
 		const serviceLeg = serviceRunning ? waitForOwnedServiceCompletion(this.session, serviceAbort.signal) : undefined;
 		const initialReplies = replyWait ? pendingReplies(messaging) : undefined;
@@ -788,14 +810,16 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 			}
 			if (wake === "timeout" && span) {
 				const blocking = this.#blockedOnIdleCaller(messaging, jobs, serviceRunning);
-				const text = replyWait
-					? elapsedReport(
-							parentOnly ? `No message from \`${asked[0]}\`` : "No reply",
-							span,
-							this.#endTurn,
-							blocking,
-						)
-					: `${elapsedReport("No service finished", span, this.#endTurn, blocking, this.session.backgroundLifecycle !== "interactive")} Read ${idList(liveOwnedServiceNames(this.session).map(name => `proc://${name}`)) || "proc://"} for status and logs.`;
+				const text = native
+					? `No news. The wait ended after ${Math.round(span.ms / 1000)} seconds.`
+					: replyWait
+						? elapsedReport(
+								parentOnly ? `No message from \`${asked[0]}\`` : "No reply",
+								span,
+								this.#endTurn,
+								blocking,
+							)
+						: `${elapsedReport("No service finished", span, this.#endTurn, blocking, this.session.backgroundLifecycle !== "interactive")} Read ${idList(liveOwnedServiceNames(this.session).map(name => `proc://${name}`)) || "proc://"} for status and logs.`;
 				// A wait that ran out with nothing to report is an idle poll.
 				const result: AgentToolResult<CoordinationDetails> = {
 					content: [{ type: "text", text }],

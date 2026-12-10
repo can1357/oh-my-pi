@@ -120,6 +120,7 @@ export class HookToolWrapper<TParameters extends TSchema = TSchema, TDetails = u
 					...(result.isError === true ? { isError: true } : {}),
 					...(result.useless ? { useless: true } : {}),
 					...(result.noop ? { noop: true } : {}),
+					...(result.status !== undefined ? { status: result.status } : {}),
 				};
 			}
 

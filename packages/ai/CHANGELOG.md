@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Tool results take an optional `status` (`running`, `completed`, `failed`). On models whose compat sets `supportsAsyncTools`, the Anthropic provider declares the native `wait_20261101` tool in place of the `wait` tool and sends `status` on `tool_result` blocks, so a call can return `running` now and its result later under the same `tool_use_id`. Other providers get late results as `<late-result>` user text
+
 ### Fixed
 
 - On macOS, resuming, forking, rewinding, or running `/btw` on an Antigravity CLI conversation whose `agy` process has exited now restores the saved conversation instead of replaying the whole transcript, which failed outright once the transcript passed the replay size limit ([#22434](https://github.com/can1357/oh-my-pi/pull/22434) by [@wolfiesch](https://github.com/wolfiesch))

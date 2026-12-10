@@ -320,7 +320,9 @@ function normalizeToolResult<TDetails>(result: RpcClientToolResult<TDetails>): A
 			content: [{ type: "text", text: result }],
 		};
 	}
-	return result;
+	// Host tools never run as native async calls: `status` is not part of the host-tool wire payload.
+	const { status: _status, ...payload } = result;
+	return payload;
 }
 
 /** Failed RPC command; `code` mirrors the server's machine-readable error code when present. */

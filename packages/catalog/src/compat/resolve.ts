@@ -958,6 +958,7 @@ function resolveAnthropicPolicy(
 		supportsMidConversationSystem: official && !facts.family("sonnet") && facts.anthropicAdaptiveGenAtLeast("4.8"),
 		supportsTurnScopedSystem: false,
 		supportsMidConversationToolChanges: false,
+		supportsAsyncTools: false,
 		supportsPerMessageEffort: false,
 		supportsThinkingDisplayUpdates: false,
 		supportsThinkingBindingControls: false,

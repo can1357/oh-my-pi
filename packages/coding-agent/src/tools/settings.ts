@@ -1371,6 +1371,37 @@ export const cfgAsyncPrintWake = register({
 	},
 });
 
+// Native Anthropic async tools: a backgrounded call returns `status: "running"` and its settlement
+// arrives as a late tool result with the same tool_use id. Takes effect only on models whose compat
+// reports `supportsAsyncTools`; everything else keeps the plain async-result follow-up.
+export const cfgAsyncNativeTools = register({
+	id: "async.nativeTools",
+	type: "boolean",
+	default: false,
+	ui: {
+		tab: "tools",
+		group: "Execution",
+		label: "Native Async Tool Results",
+		description:
+			"On models that support Anthropic native async tools, a bash call that leaves background jobs (cmd &, or a command backgrounded after the foreground window) stays open as a running tool result, and its completion arrives as a late tool result for that call, not as a separate follow-up message",
+	},
+});
+
+/** Native async tool results are on only when the setting AND the active model's compat allow them. */
+export function nativeAsyncToolsEnabled(
+	settings: Parameters<typeof cfgAsyncNativeTools.get>[0],
+	model: { compat?: unknown } | undefined,
+): boolean {
+	const compat = model?.compat;
+	return (
+		cfgAsyncNativeTools.get(settings) &&
+		typeof compat === "object" &&
+		compat !== null &&
+		"supportsAsyncTools" in compat &&
+		compat.supportsAsyncTools === true
+	);
+}
+
 export const cfgAsyncWidgets = register({
 	id: "async.widgets",
 	type: "boolean",

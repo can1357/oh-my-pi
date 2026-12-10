@@ -1020,6 +1020,11 @@ export interface AgentToolResult<T = any, _TInput = unknown> {
 	useless?: boolean;
 	/** Marks a poll with nothing to wait for. The loop guard counts it like any other call, exemption or not. Ignored when isError is set. */
 	noop?: boolean;
+	/**
+	 * `"running"` on the first result of a call that went async: the call stays open and its settlement
+	 * arrives later as a late ToolResultMessage with the same toolCallId. Only set on native async tools.
+	 */
+	status?: "running" | "completed" | "failed";
 }
 
 // Callback for streaming tool execution updates
