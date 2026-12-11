@@ -73,6 +73,7 @@ import { MemoryEditTool } from "./memory-edit";
 import { MemoryRecallTool } from "./memory-recall";
 import { MemoryReflectTool } from "./memory-reflect";
 import { MemoryRetainTool } from "./memory-retain";
+import { hasMentalModelBackend, SearchMentalModelsTool } from "./memory-search-mental-models";
 import { wrapToolWithMetaNotice } from "./output-meta";
 import { ReadTool } from "./read";
 import { type PlanProposalHandler, specialToolCommands } from "./resolve";
@@ -651,6 +652,7 @@ export const BUILTIN_TOOLS: Record<BuiltinToolName, ToolFactory> = {
 	retain: MemoryRetainTool.createIf,
 	recall: MemoryRecallTool.createIf,
 	reflect: MemoryReflectTool.createIf,
+	search_mental_models: SearchMentalModelsTool.createIf,
 	learn: LearnTool.createIf,
 	manage_skill: ManageSkillTool.createIf,
 };
@@ -803,6 +805,9 @@ async function buildBuiltinToolPlan(
 				if (!requestedTools.includes(name)) requestedTools.push(name);
 			}
 		}
+		if (hasMentalModelBackend(session) && !requestedTools.includes("search_mental_models")) {
+			requestedTools.push("search_mental_models");
+		}
 		if (cfgMemoryBackend.get(session.settings) === "mnemopi" && !requestedTools.includes("memory_edit")) {
 			requestedTools.push("memory_edit");
 		}
@@ -866,6 +871,7 @@ async function buildBuiltinToolPlan(
 		if (name === "retain" || name === "recall" || name === "reflect") {
 			return ["hindsight", "mnemopi"].includes(cfgMemoryBackend.get(session.settings));
 		}
+		if (name === "search_mental_models") return hasMentalModelBackend(session);
 		if (name === "memory_edit") return cfgMemoryBackend.get(session.settings) === "mnemopi";
 		if (name === "manage_skill")
 			return (

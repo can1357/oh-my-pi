@@ -6,7 +6,7 @@ import { findPersistedRecall, persistRecall } from "../memory-backend/recall-ent
 import type { MemoryPromptPreparation } from "../memory-backend/types";
 import type { AgentSession } from "../session/agent-session";
 import { type BankScope, ensureBankExists, type HindsightBankSet } from "./bank";
-import type { HindsightClientApi } from "./client";
+import { type HindsightClientApi, MENTAL_MODEL_SEARCH_MAX_LIMIT } from "./client";
 import type { HindsightConfig } from "./config";
 import {
 	composeRecallQuery,
@@ -798,6 +798,32 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 		const previousSnippet = this.mentalModelsSnippet;
 		await this.#loadAndPublishMentalModels(generation, previousSnippet, "MM reload");
 		return generation === this.#mentalModelsLoadGeneration;
+	}
+
+	/**
+	 * Hybrid search over this session's bank mental models, scoped by the same
+	 * tag filter as recall/reflect. `content` is the server's `snippet` (the
+	 * model's opening text), not the full body; read the full model via the
+	 * mental-models list/get surfaces.
+	 */
+	async searchMentalModels(
+		query: string,
+		limit?: number,
+		signal?: AbortSignal,
+	): Promise<{ id: string; name: string; content: string; score: number }[]> {
+		if (!this.config.mentalModelsEnabled) {
+			throw new Error("Hindsight mental models are disabled (hindsight.mentalModelsEnabled).");
+		}
+		const trimmed = query.trim();
+		if (!trimmed) throw new Error("Mental model search query must not be empty.");
+		const response = await this.client.searchMentalModels(this.bankId, trimmed, {
+			limit:
+				limit === undefined ? undefined : Math.min(Math.max(Math.trunc(limit), 1), MENTAL_MODEL_SEARCH_MAX_LIMIT),
+			tags: this.recallTags,
+			tagsMatch: this.recallTagsMatch,
+			signal,
+		});
+		return response.results.map(r => ({ id: r.id, name: r.name, content: r.snippet, score: r.score }));
 	}
 
 	attachSessionListeners(): void {

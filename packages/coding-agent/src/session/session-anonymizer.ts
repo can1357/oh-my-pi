@@ -671,6 +671,7 @@ const ARG_SCHEMAS: Record<string, ArgSchema> = {
 	retain: argSchema("items content context scope"),
 	recall: argSchema("query"),
 	reflect: argSchema("query context"),
+	search_mental_models: argSchema("query limit#"),
 };
 
 /** Tool-call argument keys holding search text: always a placeholder, never path-mapped. */

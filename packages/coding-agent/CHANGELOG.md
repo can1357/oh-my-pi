@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Search your Hindsight bank's curated mental models with the new `search_mental_models` tool, available when `memory.backend` is `hindsight`.
+
 ## [19.5.0] - 2026-12-11
 
 ### Breaking Changes

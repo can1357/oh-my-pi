@@ -27,6 +27,7 @@ import { MemoryEditTool } from "@oh-my-pi/pi-coding-agent/tools/memory-edit";
 import { MemoryRecallTool } from "@oh-my-pi/pi-coding-agent/tools/memory-recall";
 import { MemoryReflectTool } from "@oh-my-pi/pi-coding-agent/tools/memory-reflect";
 import { MemoryRetainTool } from "@oh-my-pi/pi-coding-agent/tools/memory-retain";
+import { SearchMentalModelsTool } from "@oh-my-pi/pi-coding-agent/tools/memory-search-mental-models";
 import { resetMemoryForTests } from "@oh-my-pi/pi-mnemopi";
 import { currentLoopPhase, isEnoent, logger, TempDir } from "@oh-my-pi/pi-utils";
 import { getAgentDir, setAgentDir } from "@oh-my-pi/pi-utils/dirs";
@@ -279,6 +280,34 @@ describe("memory tool factories", () => {
 			MemoryReflectTool.createIf(session) instanceof MemoryReflectTool,
 			MemoryEditTool.createIf(session) instanceof MemoryEditTool,
 		]).toEqual(expected);
+	});
+
+	it.each([
+		[{ "memory.backend": "hindsight", "hindsight.apiUrl": "http://localhost:8888" }, true],
+		[{ "memory.backend": "mnemopi" }, false],
+		[{ "memory.backend": "local", "memories.enabled": false }, false],
+		[{ "memory.backend": "off", "memories.enabled": false }, false],
+	])("search_mental_models is Hindsight-only for %j", (overrides, expected) => {
+		const session = makeSession(Settings.isolated(overrides));
+		expect(SearchMentalModelsTool.createIf(session) instanceof SearchMentalModelsTool).toBe(expected);
+	});
+
+	it("search_mental_models forwards query and limit, and formats models or an empty result", async () => {
+		const session = hindsightSession({ "hindsight.apiUrl": "http://localhost:8888" });
+		const tool = SearchMentalModelsTool.createIf(session)!;
+		await expect(tool.execute("call", { query: "x" })).rejects.toThrow(/not initialised/i);
+		const state = registerState();
+		const search = vi.spyOn(state, "searchMentalModels").mockResolvedValueOnce([
+			{ id: "mm-1", name: "Preferences", content: "  Prefers Bun.  ", score: 0.9 },
+			{ id: "mm-2", name: "Conventions", content: "Use oxfmt.", score: 0.5 },
+		]);
+		const found = await tool.execute("call", { query: "bun", limit: 2 });
+		expect(search).toHaveBeenCalledWith("bun", 2);
+		expect(textOf(found)).toBe(
+			"Found 2 mental models:\n\n1. [0.90] Preferences (mm-1)\nPrefers Bun.\n\n2. [0.50] Conventions (mm-2)\nUse oxfmt.",
+		);
+		search.mockResolvedValueOnce([]);
+		expect(textOf(await tool.execute("call", { query: "none" }))).toBe("No mental models matched.");
 	});
 
 	it("every memory tool throws when no per-session state is registered", async () => {

@@ -29,6 +29,7 @@ export const BUILTIN_TOOL_NAMES = [
 	"retain",
 	"recall",
 	"reflect",
+	"search_mental_models",
 	"learn",
 	"manage_skill",
 ] as const;
@@ -72,6 +73,7 @@ export const BUILTIN_TOOL_HELP: Record<BuiltinToolName, BuiltinToolHelp> = {
 	retain: { summary: "Store facts in long-term memory", defaultState: "off" },
 	recall: { summary: "Search long-term memory", defaultState: "off" },
 	reflect: { summary: "Synthesize an answer from long-term memory", defaultState: "off" },
+	search_mental_models: { summary: "Search curated mental models in long-term memory", defaultState: "off" },
 	memory_edit: { summary: "Edit or forget long-term memories", defaultState: "off" },
 	learn: { summary: "Capture reusable lessons in long-term memory", defaultState: "off" },
 	manage_skill: { summary: "Create, update, or delete managed skills", defaultState: "off" },

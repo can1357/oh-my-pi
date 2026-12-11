@@ -17,6 +17,7 @@ export const READ_ONLY_TOOL_NAMES: ReadonlySet<string> = new Set([
 	"todo",
 	"recall",
 	"reflect",
+	"search_mental_models",
 	"retain",
 	"memory_edit",
 	"checkpoint",

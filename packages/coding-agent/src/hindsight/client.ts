@@ -228,6 +228,33 @@ export interface GetMentalModelOptions extends HindsightRequestOptions {
 	detail?: MentalModelDetail;
 }
 
+/** Server-side cap on `GET /mental-models/search` results; larger limits are trimmed. */
+export const MENTAL_MODEL_SEARCH_MAX_LIMIT = 50;
+
+export interface SearchMentalModelsOptions extends HindsightRequestOptions {
+	/** Max results (1..50); server default 10. */
+	limit?: number;
+	tags?: string[];
+	tagsMatch?: "any" | "all" | "any_strict" | "all_strict" | "exact";
+}
+
+/** One hit from `GET /mental-models/search` (BM25 + vector, RRF-fused). */
+export interface MentalModelSearchResult {
+	id: string;
+	name: string;
+	source_query?: string | null;
+	/** Opening text of the model; "No content yet." when its body is empty. */
+	snippet: string;
+	/** Rank-fusion score in 0..1, comparable only within one result set. */
+	score: number;
+	updated_at?: string | null;
+}
+
+export interface MentalModelSearchResponse {
+	results: MentalModelSearchResult[];
+	total: number;
+}
+
 export class HindsightError extends Error {
 	statusCode?: number;
 	details?: unknown;
@@ -277,6 +304,11 @@ export interface HindsightClientApi {
 	refreshMentalModel(bankId: string, mentalModelId: string): Promise<RefreshMentalModelResponse>;
 	deleteMentalModel(bankId: string, mentalModelId: string): Promise<boolean>;
 	getMentalModelHistory(bankId: string, mentalModelId: string): Promise<MentalModelHistoryEntry[]>;
+	searchMentalModels(
+		bankId: string,
+		query: string,
+		options?: SearchMentalModelsOptions,
+	): Promise<MentalModelSearchResponse>;
 }
 
 export class HindsightApi implements HindsightClientApi {
@@ -581,6 +613,34 @@ export class HindsightApi implements HindsightClientApi {
 		);
 		if (Array.isArray(response)) return response;
 		return response.items ?? [];
+	}
+
+	/**
+	 * Hybrid (BM25 + vector) search over a bank's mental models.
+	 * Endpoint: `GET /v1/default/banks/{bank_id}/mental-models/search` (Hindsight >= 1.3.2).
+	 */
+	async searchMentalModels(
+		bankId: string,
+		query: string,
+		options?: SearchMentalModelsOptions,
+	): Promise<MentalModelSearchResponse> {
+		const response = await this.#request<MentalModelSearchResponse>(
+			"GET",
+			`/v1/default/banks/${encodeURIComponent(bankId)}/mental-models/search`,
+			"searchMentalModels",
+			{
+				query: {
+					q: query,
+					limit: options?.limit,
+					tags: options?.tags,
+					tags_match: options?.tags && options.tags.length > 0 ? options.tagsMatch : undefined,
+				},
+				signal: options?.signal,
+				timeoutMs: this.#recallTimeoutMs,
+			},
+		);
+		const results = response.results ?? [];
+		return { results, total: response.total ?? results.length };
 	}
 
 	async #request<T>(method: string, path: string, operation: string, opts?: RequestOptions): Promise<T> {
