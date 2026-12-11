@@ -1454,7 +1454,6 @@ describe("AuthStorage codex oauth ranking", () => {
 
 	test.each([
 		["gpt-5.6-sol", "free", "plus"],
-		["gpt-5.6-luna", "go", "business"],
 		["gpt-5.6-sol-pro", "free", "team"],
 	])("%s routes away from a less-used %s account to an eligible %s account", async (modelId, freePlan, paidPlan) => {
 		await planPool("acct-free", freePlan, "acct-paid", paidPlan);
@@ -1464,6 +1463,8 @@ describe("AuthStorage codex oauth ranking", () => {
 	test.each([
 		["gpt-5.6-terra", "free", "enterprise"],
 		["gpt-5.6-terra-pro", "go", "pro"],
+		["gpt-5.6-luna", "go", "business"],
+		["gpt-5.6-luna-pro", "free", "team"],
 		// No account is confirmed paid, so Sol falls back to ordinary usage ranking.
 		["gpt-5.6-sol", "go", "free"],
 	])("%s keeps a less-used %s account in ordinary ranking ahead of %s", async (modelId, lowPlan, highPlan) => {
