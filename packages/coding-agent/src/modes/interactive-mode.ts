@@ -5509,15 +5509,20 @@ export class InteractiveMode implements InteractiveModeContext {
 		// restored focus could let keystrokes submit ahead of it. The owner-bound hide is idempotent.
 		this.#hidePlanReview(options.reviewOwner);
 		// A turn queued during compaction may already run: queue the directive behind it as a follow-up.
-		if (this.session.isStreaming) {
-			await this.session.followUp(planModePrompt, undefined, { synthetic: true });
-		} else {
-			try {
-				await this.session.prompt(planModePrompt, { synthetic: true });
-			} catch (error) {
-				if (!(error instanceof AgentBusyError)) throw error;
+		const activity = this.trackSubmission();
+		try {
+			if (this.session.isStreaming) {
 				await this.session.followUp(planModePrompt, undefined, { synthetic: true });
+			} else {
+				try {
+					await this.session.prompt(planModePrompt, { synthetic: true, onPromptAdmitted: activity.settle });
+				} catch (error) {
+					if (!(error instanceof AgentBusyError)) throw error;
+					await this.session.followUp(planModePrompt, undefined, { synthetic: true });
+				}
 			}
+		} finally {
+			activity.settle();
 		}
 		return true;
 	}
@@ -5530,7 +5535,11 @@ export class InteractiveMode implements InteractiveModeContext {
 		}
 	}
 
-	async handlePlanModeCommand(initialPrompt?: string, input?: ModePromptInput): Promise<boolean> {
+	async handlePlanModeCommand(
+		initialPrompt?: string,
+		input?: ModePromptInput,
+		onPromptAdmitted?: () => void,
+	): Promise<boolean> {
 		if (this.goalModeEnabled || this.goalModePaused) {
 			this.showWarning("Exit goal mode first.");
 			return false;
@@ -5542,6 +5551,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		if (this.planModeEnabled) {
 			const planFilePath = this.planModePlanFilePath ?? (await this.#getPlanFilePath());
 			if (await this.#hasPlanModeDraftContent(planFilePath)) {
+				onPromptAdmitted?.();
 				const confirmed = await this.showHookConfirm(
 					"Exit plan mode?",
 					"This exits plan mode without approving a plan.",
@@ -5563,16 +5573,21 @@ export class InteractiveMode implements InteractiveModeContext {
 				images: input?.images,
 				richText: input?.richText,
 				propagateErrors: true,
+				onPromptAdmitted,
 			});
 			return true;
 		}
-		return this.#dispatchModePrompt(text, input);
+		return this.#dispatchModePrompt(text, input, onPromptAdmitted);
 	}
 
 	/** Submit a mode command's prompt: steered into a streaming turn, else through the input waiter. */
-	async #dispatchModePrompt(text: string, input: ModePromptInput | undefined): Promise<boolean> {
+	async #dispatchModePrompt(
+		text: string,
+		input: ModePromptInput | undefined,
+		onPromptAdmitted?: () => void,
+	): Promise<boolean> {
 		if (!this.session.isStreaming) return this.#submitViaWaiter(text, input);
-		await this.#steerPrompt(text, input);
+		await this.#steerPrompt(text, input, onPromptAdmitted);
 		return true;
 	}
 
@@ -5583,7 +5598,7 @@ export class InteractiveMode implements InteractiveModeContext {
 	}
 
 	/** Steer `text` into the session as a locally submitted prompt. */
-	async #steerPrompt(text: string, input: ModePromptInput | undefined): Promise<void> {
+	async #steerPrompt(text: string, input: ModePromptInput | undefined, onPromptAdmitted?: () => void): Promise<void> {
 		await this.withLocalSubmission(
 			text,
 			() =>
@@ -5591,6 +5606,7 @@ export class InteractiveMode implements InteractiveModeContext {
 					streamingBehavior: "steer",
 					images: input?.images?.length ? input.images : undefined,
 					...(input?.richText ? { richText: input.richText } : {}),
+					onPromptAdmitted,
 				}),
 			{ imageCount: input?.images?.length ?? 0, richText: input?.richText },
 		);
@@ -5600,7 +5616,11 @@ export class InteractiveMode implements InteractiveModeContext {
 	 * `/vibe` toggle. Entering reduces the toolset to `read`, optional `todo` and the vibe tools with the director
 	 * context; exiting restores the previous toolset and kills every worker session.
 	 */
-	async handleVibeModeCommand(initialPrompt?: string, input?: ModePromptInput): Promise<boolean> {
+	async handleVibeModeCommand(
+		initialPrompt?: string,
+		input?: ModePromptInput,
+		onPromptAdmitted?: () => void,
+	): Promise<boolean> {
 		if (this.vibeModeEnabled) {
 			await this.#exitVibeMode();
 			return false;
@@ -5628,6 +5648,7 @@ export class InteractiveMode implements InteractiveModeContext {
 						images: input?.images,
 						richText: input?.richText,
 						propagateErrors: true,
+						onPromptAdmitted,
 					});
 				} finally {
 					this.#vibeSkillInFlight--;
@@ -5649,7 +5670,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			if (dispatchViaWaiter()) return true;
 			// Still no waiter: steer directly rather than swallow the prompt.
 		}
-		await this.#steerPrompt(text, input);
+		await this.#steerPrompt(text, input, onPromptAdmitted);
 		return true;
 	}
 
@@ -5774,7 +5795,11 @@ export class InteractiveMode implements InteractiveModeContext {
 		)?.trim();
 	}
 
-	async handleGoalModeCommand(rest?: string, input?: ModePromptInput): Promise<boolean> {
+	async handleGoalModeCommand(
+		rest?: string,
+		input?: ModePromptInput,
+		onPromptAdmitted?: () => void,
+	): Promise<boolean> {
 		if (this.#goalCommandBlocked()) return false;
 		const { sub, rest: subRest } = parseGoalSubcommand(rest ?? "");
 		if (sub) {
@@ -5782,27 +5807,48 @@ export class InteractiveMode implements InteractiveModeContext {
 				sub,
 				subRest,
 				input ? { ...input, richText: stripDraftPrefix(input.richText, sub.length) } : undefined,
+				onPromptAdmitted,
 			);
 		}
 		if (this.goalModeEnabled) {
 			if (subRest) this.showStatus(GOAL_ALREADY_ACTIVE);
-			else await this.#openGoalMenu("active");
+			else {
+				onPromptAdmitted?.();
+				await this.#openGoalMenu("active");
+			}
 			return false;
 		}
 		if (this.#getPausedGoalState()) {
 			if (subRest) this.showWarning(GOAL_RESUME_FIRST);
-			else await this.#openGoalMenu("paused");
+			else {
+				onPromptAdmitted?.();
+				await this.#openGoalMenu("paused");
+			}
 			return false;
 		}
-		const objective = subRest || (await this.#promptGoalObjective());
+		if (subRest) {
+			return await this.#startGoalFromObjective(subRest, input, onPromptAdmitted);
+		}
+		onPromptAdmitted?.();
+		const objective = await this.#promptGoalObjective();
 		if (!objective) return false;
-		return await this.#startGoalFromObjective(
-			objective,
-			subRest || !input ? input : { ...input, richText: undefined },
-		);
+		const submission = this.trackSubmission();
+		try {
+			return await this.#startGoalFromObjective(
+				objective,
+				input ? { ...input, richText: undefined } : undefined,
+				submission.settle,
+			);
+		} finally {
+			submission.settle();
+		}
 	}
 
-	async handleGuidedGoalCommand(rest?: string, input?: ModePromptInput): Promise<boolean> {
+	async handleGuidedGoalCommand(
+		rest?: string,
+		input?: ModePromptInput,
+		onPromptAdmitted?: () => void,
+	): Promise<boolean> {
 		try {
 			if (this.#goalCommandBlocked()) return false;
 			if (this.goalModeEnabled) {
@@ -5839,7 +5885,10 @@ export class InteractiveMode implements InteractiveModeContext {
 				await this.session.followUp(kickoff, images, options);
 			} else {
 				try {
-					await this.session.prompt(kickoff, images ? { ...options, images } : options);
+					await this.session.prompt(
+						kickoff,
+						images ? { ...options, images, onPromptAdmitted } : { ...options, onPromptAdmitted },
+					);
 				} catch (error) {
 					if (!(error instanceof AgentBusyError)) throw error;
 					await this.session.followUp(kickoff, images, options);
@@ -5853,8 +5902,14 @@ export class InteractiveMode implements InteractiveModeContext {
 		}
 	}
 
-	async #dispatchGoalSubcommand(sub: GoalSubcommand, rest: string, input?: ModePromptInput): Promise<boolean> {
-		if (sub === "set") return await this.#handleGoalSetSubcommand(rest, input);
+	async #dispatchGoalSubcommand(
+		sub: GoalSubcommand,
+		rest: string,
+		input?: ModePromptInput,
+		onPromptAdmitted?: () => void,
+	): Promise<boolean> {
+		if (sub === "set") return await this.#handleGoalSetSubcommand(rest, input, onPromptAdmitted);
+		onPromptAdmitted?.();
 		if (sub !== "budget") await this.#goalActions[sub]();
 		else if (!this.goalModeEnabled) {
 			this.showWarning(
@@ -5973,13 +6028,21 @@ export class InteractiveMode implements InteractiveModeContext {
 		settleStartupRun();
 	}
 
-	async #startGoalFromObjective(objective: string, input?: ModePromptInput): Promise<boolean> {
+	async #startGoalFromObjective(
+		objective: string,
+		input?: ModePromptInput,
+		onPromptAdmitted?: () => void,
+	): Promise<boolean> {
 		await this.#enterGoalMode({ objective, silent: true });
 		this.#resetGoalContinuationSuppression();
-		return this.#dispatchModePrompt(objective, input);
+		return this.#dispatchModePrompt(objective, input, onPromptAdmitted);
 	}
 
-	async #replaceGoalFromObjective(objective: string, input?: ModePromptInput): Promise<boolean> {
+	async #replaceGoalFromObjective(
+		objective: string,
+		input?: ModePromptInput,
+		onPromptAdmitted?: () => void,
+	): Promise<boolean> {
 		const state = await this.session.goalRuntime.replaceGoal({ objective });
 		this.session.setGoalModeState(state);
 		this.goalModeEnabled = true;
@@ -5988,21 +6051,35 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#updateGoalModeStatus();
 		if (!this.session.isStreaming) return this.#submitViaWaiter(objective, input);
 		await this.session.sendGoalModeContext({ deliverAs: "steer" });
-		await this.#steerPrompt(objective, input);
+		await this.#steerPrompt(objective, input, onPromptAdmitted);
 		return true;
 	}
 
-	async #handleGoalSetSubcommand(rest: string, input?: ModePromptInput): Promise<boolean> {
+	async #handleGoalSetSubcommand(
+		rest: string,
+		input?: ModePromptInput,
+		onPromptAdmitted?: () => void,
+	): Promise<boolean> {
 		if (!this.goalModeEnabled && this.#getPausedGoalState()) {
 			this.showWarning(GOAL_RESUME_FIRST);
 			return false;
 		}
 		const inline = rest.trim();
-		const objective = inline || (await this.#promptGoalObjective());
+		if (inline) {
+			if (this.goalModeEnabled) return await this.#replaceGoalFromObjective(inline, input, onPromptAdmitted);
+			return await this.#startGoalFromObjective(inline, input, onPromptAdmitted);
+		}
+		onPromptAdmitted?.();
+		const objective = await this.#promptGoalObjective();
 		if (!objective) return false;
-		const draft = inline || !input ? input : { ...input, richText: undefined };
-		if (this.goalModeEnabled) return await this.#replaceGoalFromObjective(objective, draft);
-		return await this.#startGoalFromObjective(objective, draft);
+		const draft = input ? { ...input, richText: undefined } : undefined;
+		const submission = this.trackSubmission();
+		try {
+			if (this.goalModeEnabled) return await this.#replaceGoalFromObjective(objective, draft, submission.settle);
+			return await this.#startGoalFromObjective(objective, draft, submission.settle);
+		} finally {
+			submission.settle();
+		}
 	}
 
 	/**
@@ -6832,8 +6909,12 @@ export class InteractiveMode implements InteractiveModeContext {
 					this.#extensionUiController.hasActiveDialog(),
 				hasDraft: this.composer.text().length > 0 || this.composer.pendingImages.length > 0,
 				// A pending submission counts until `submitInteractiveInput` picks it up
-				// and tracks its own dispatch.
-				submitting: this.#inputController.isPreparingSubmission || (pending !== undefined && !pending.started),
+				// and tracks its own dispatch; a send held on loading attachments counts
+				// until the attachments settle or a replacement draft drops it.
+				submitting:
+					this.#inputController.isPreparingSubmission ||
+					this.composer.waitingForAttachments() ||
+					(pending !== undefined && !pending.started),
 			};
 		});
 	}
@@ -7938,8 +8019,9 @@ export class InteractiveMode implements InteractiveModeContext {
 	handleQueueCommand(
 		message: string,
 		detached?: Pick<SubmittedUserInput, "text" | "richText" | "images" | "imageLinks">,
+		onPromptAdmitted?: () => void,
 	): Promise<void> {
-		return this.#inputController.handleQueueCommand(message, detached);
+		return this.#inputController.handleQueueCommand(message, detached, onPromptAdmitted);
 	}
 
 	handleBtwCommand(question: string, images?: ImageContent[], title?: string): Promise<boolean> {

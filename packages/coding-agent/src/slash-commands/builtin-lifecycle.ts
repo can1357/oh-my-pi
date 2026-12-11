@@ -146,12 +146,14 @@ async function handleCompactTui(command: ParsedSlashCommand, runtime: TuiSlashCo
 		return;
 	}
 	if (command.name === "handoff" && command.args.trim() === "--local") {
+		runtime.onSubmissionAdmitted?.();
 		const viewed = ctx.viewSession.sessionManager;
 		ctx.showStatus(await saveLocalHandoff(viewed.getBranch(), viewed.getCwd(), ctx.sessionManager));
 		return;
 	}
 	if (parsed.mode && findCompactMode(parsed.mode)?.background) {
 		// Background compaction doesn't hold the submission slot or its follow-ups.
+		runtime.onSubmissionAdmitted?.();
 		void ctx.handleCompactCommand(parsed.instructions, parsed.mode);
 	} else if (origin && ctx.session.isStreaming) {
 		ctx.yieldCompaction = {
@@ -167,6 +169,7 @@ async function handleCompactTui(command: ParsedSlashCommand, runtime: TuiSlashCo
 		);
 		ctx.runYieldCompaction();
 	} else {
+		runtime.onSubmissionAdmitted?.();
 		await ctx.handleCompactCommand(parsed.instructions, parsed.mode);
 	}
 }
@@ -214,6 +217,7 @@ function relocateHandler(
 	return async (command, runtime) => {
 		runtime.ctx.composer.addToHistory(command.text, runtime.input?.richText);
 		clearSubmittedText(runtime);
+		runtime.onSubmissionAdmitted?.();
 		await run(runtime.ctx, command.args || undefined);
 	};
 }
@@ -593,7 +597,7 @@ export const BUILTIN_LIFECYCLE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> =
 		description: "Resume a different session",
 		inlineHint: "[session id|@claude|@codex|@agy]",
 		allowArgs: true,
-		handleTui: clearThen(async (ctx, command) => {
+		handleTui: clearThen(async (ctx, command, runtime) => {
 			const sessionArg = command.args.trim();
 			if (sessionArg === "@claude" || sessionArg === "@codex" || sessionArg === "@agy") {
 				ctx.showSessionSelector(sessionArg === "@claude" ? "claude" : sessionArg === "@codex" ? "codex" : "agy");
@@ -603,6 +607,7 @@ export const BUILTIN_LIFECYCLE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> =
 				ctx.showSessionSelector();
 				return;
 			}
+			runtime.onSubmissionAdmitted?.();
 			const target = await resolveResumeTarget(
 				sessionArg,
 				ctx.sessionManager.getCwd(),
@@ -747,7 +752,10 @@ export const BUILTIN_LIFECYCLE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> =
 		}),
 		allowArgs: true,
 		handle: handleMemory,
-		handleTui: clearThen((ctx, command) => ctx.handleMemoryCommand(command.text)),
+		handleTui: clearThen((ctx, command, runtime) => {
+			runtime.onSubmissionAdmitted?.();
+			return ctx.handleMemoryCommand(command.text);
+		}),
 	},
 	{
 		name: "rename",
@@ -756,7 +764,8 @@ export const BUILTIN_LIFECYCLE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> =
 		inlineHint: "[title]",
 		allowArgs: true,
 		handle: handleRename,
-		handleTui: clearThen(async (ctx, command) => {
+		handleTui: clearThen(async (ctx, command, runtime) => {
+			runtime.onSubmissionAdmitted?.();
 			const { session, sessionManager } = ctx;
 			const sessionId = sessionManager.getSessionId();
 			// `renameTitle` resolves undefined for a generated title an interrupt cancelled.

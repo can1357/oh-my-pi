@@ -673,7 +673,21 @@ function localModel(session: AgentSession, model: Model): Model {
 
 /** Worker-side implementation of {@link SessionHostProtocol}; commands flush state before their result posts. */
 export const SESSION_HOST_SERVE: RpcServe<SessionPublisher, SessionHostProtocol> = {
-	prompt: async (publisher, text, options) => settle(publisher, publisher.session.prompt(text, options)),
+	prompt: async (publisher, text, options) =>
+		settle(
+			publisher,
+			publisher.session.prompt(
+				text,
+				options?.onPromptAdmitted
+					? {
+							...options,
+							onPromptAdmitted: () => {
+								void Promise.resolve(options.onPromptAdmitted?.()).catch(() => {});
+							},
+						}
+					: options,
+			),
+		),
 	steer: async (publisher, text, images, options) => settle(publisher, publisher.session.steer(text, images, options)),
 	abort: async (publisher, options) => settle(publisher, publisher.session.abort(options)),
 	dispose: async (publisher, options) => settle(publisher, publisher.session.dispose(options)),
@@ -714,7 +728,19 @@ export const SESSION_HOST_SERVE: RpcServe<SessionPublisher, SessionHostProtocol>
 	flushSession: async publisher => settle(publisher, publisher.session.sessionManager.flush()),
 	ensureOnDisk: async publisher => settle(publisher, publisher.session.sessionManager.ensureOnDisk()),
 	getArtifactPath: (publisher, id) => publisher.session.sessionManager.getArtifactPath(id),
-	resume: async publisher => settle(publisher, publisher.session.resume()),
+	resume: async (publisher, options) =>
+		settle(
+			publisher,
+			publisher.session.resume(
+				options?.onAdmitted
+					? {
+							onAdmitted: () => {
+								void Promise.resolve(options.onAdmitted?.()).catch(() => {});
+							},
+						}
+					: undefined,
+			),
+		),
 	retry: async publisher => settle(publisher, publisher.session.retry()),
 	abortRetry: publisher => {
 		publisher.session.abortRetry();

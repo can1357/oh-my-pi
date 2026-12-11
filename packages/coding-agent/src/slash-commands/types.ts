@@ -118,6 +118,13 @@ export interface TuiSlashCommandRuntime {
 	draftDetached?: boolean;
 	/** Submitted with the follow-up key from this conversation position: queue behind the active run. */
 	followUp?: ConversationPosition;
+	/**
+	 * Settles the submission-in-progress state (`getInputActivity().submitting`)
+	 * once a TUI handler hands work off to the session (`PromptOptions.onPromptAdmitted`)
+	 * or enters a local dialog / non-submitting operation. Callers settle once the
+	 * handler returns without `{ prompt }`.
+	 */
+	onSubmissionAdmitted?: () => void;
 }
 
 // Handlers are unions of a result-returning and a void-returning function type so a bare
@@ -132,12 +139,6 @@ export interface SlashCommandSpec extends BuiltinSlashCommand {
 	inline?: true;
 	/** Inline choices not supplied by `subcommands[].inline` (e.g. live reasoning levels). */
 	inlineArgumentCompleter?: (runtime: TuiSlashCommandRuntime) => (prefix: string) => AutocompleteItem[] | null;
-	/**
-	 * True when the command may return `{ prompt }` for immediate submission rather than
-	 * consuming the turn locally. Keeps submission activity armed across resolution so
-	 * extensions do not observe an idle gap before the prompt reaches the session.
-	 */
-	mayReturnPrompt?: boolean;
 	/** ACP-specific override for `description` in `available_commands_update`. */
 	acpDescription?: string;
 	/** ACP-specific override for the advertised input hint. */

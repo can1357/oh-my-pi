@@ -187,17 +187,15 @@ export const BUILTIN_SLASH_COMMANDS_INTERNAL: ReadonlyArray<SlashCommandSpec> = 
  *
  * Returns `false` when no builtin matched. Returns `true` when a command
  * consumed the input entirely. Returns a `string` when the command was handled
- * but remaining text should be sent as a prompt. `options.onDispatch` runs
- * once a builtin matched, right before its handler starts.
+ * but remaining text should be sent as a prompt.
  */
 export async function executeBuiltinSlashCommand(
 	text: string,
 	runtime: BuiltinSlashCommandRuntime,
 	target: "main" | "focused" = "main",
-	options?: { onDispatch?: () => void },
 ): Promise<string | boolean> {
 	const parsed = parseSlashCommand(text);
-	return parsed ? dispatchBuiltinSlashCommand(parsed, runtime, target, options) : false;
+	return parsed ? dispatchBuiltinSlashCommand(parsed, runtime, target) : false;
 }
 
 /** Dispatch a picked command without interpreting an editor string as an invocation. */
@@ -218,7 +216,6 @@ async function dispatchBuiltinSlashCommand(
 	parsed: ParsedSlashCommand,
 	runtime: BuiltinSlashCommandRuntime,
 	target: "main" | "focused",
-	options?: { onDispatch?: () => void },
 ): Promise<string | boolean> {
 	const command = BUILTIN_SLASH_COMMAND_LOOKUP.get(parsed.name);
 	if (!command) return false;
@@ -253,17 +250,12 @@ async function dispatchBuiltinSlashCommand(
 		const { ctx } = runtime;
 		const session = ctx.viewSession;
 		if (!command.handle || !isLocalAgentSession(session)) return false;
-		if (!command.mayReturnPrompt) options?.onDispatch?.();
 		const { sessionManager, settings } = session;
 		const facts = { session, sessionManager, settings, cwd: sessionManager.getCwd() };
 		return promptOrConsumed(await command.handle(parsed, buildTuiSlashCommandRuntime(ctx, facts, command, true)));
 	}
-	if (command.handleTui) {
-		if (!command.mayReturnPrompt) options?.onDispatch?.();
-		return promptOrConsumed(await command.handleTui(parsed, runtime));
-	}
+	if (command.handleTui) return promptOrConsumed(await command.handleTui(parsed, runtime));
 	if (command.handle) {
-		if (!command.mayReturnPrompt) options?.onDispatch?.();
 		// No TUI-specific override: adapt the text-mode `handle`, routing output
 		// through `ctx.showStatus` and clearing the editor after the call.
 		const ctx = runtime.ctx;

@@ -98,7 +98,6 @@ export const BUILTIN_CONTROL_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 		aliases: ["force:"],
 		inlineHint: "<tool-name> [prompt]",
 		allowArgs: true,
-		mayReturnPrompt: true,
 		getTuiAutocompleteDescription: runtime => {
 			const count = runtime.ctx.session.getActiveToolNames().length;
 			return count === 0 ? "Force: no active tools" : `Force: ${count} active tools`;
@@ -166,6 +165,7 @@ export const BUILTIN_CONTROL_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 		description: "Freeze all agents (main, subagents, advisor) until resumed",
 		handleTui: async (_command, runtime) => {
 			clearSubmittedText(runtime);
+			runtime.onSubmissionAdmitted?.();
 			await runPauseScreen(runtime.ctx);
 		},
 	},

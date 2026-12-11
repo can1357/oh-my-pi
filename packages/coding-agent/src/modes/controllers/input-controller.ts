@@ -1755,9 +1755,11 @@ export class InputController {
 				const input = { richText, images: inputImages, imageLinks: inputImageLinks };
 				let slashResult: string | boolean;
 				try {
-					slashResult = await executeBuiltinSlashCommand(text, { ctx: this.ctx, input, draftDetached }, "main", {
-						onDispatch: activity.settle,
-					});
+					slashResult = await executeBuiltinSlashCommand(
+						text,
+						{ ctx: this.ctx, input, draftDetached, onSubmissionAdmitted: activity.settle },
+						"main",
+					);
 				} catch (error) {
 					// Detached mode commands (plan/vibe/goal/guided-goal) rethrow so
 					// this caller — the one that took the draft's images out of the
@@ -2196,9 +2198,11 @@ export class InputController {
 		}
 		if (text?.startsWith("/")) {
 			const input = { richText, images, imageLinks };
-			const result = await executeBuiltinSlashCommand(text, { ctx: this.ctx, input }, "focused", {
-				onDispatch: activity.settle,
-			});
+			const result = await executeBuiltinSlashCommand(
+				text,
+				{ ctx: this.ctx, input, onSubmissionAdmitted: activity.settle },
+				"focused",
+			);
 			if (result !== false) {
 				this.#recordSlashCommandUsage(text);
 				if (result === true) {
@@ -2618,6 +2622,7 @@ export class InputController {
 	async handleQueueCommand(
 		text: string,
 		detached?: Pick<SubmittedUserInput, "text" | "richText" | "images" | "imageLinks">,
+		onPromptAdmitted?: () => void,
 	): Promise<void> {
 		const composer = this.ctx.composer;
 		const original = detached?.richText ?? (detached ? undefined : composer.richText());
@@ -2625,17 +2630,17 @@ export class InputController {
 		const textPrefix = detached
 			? detached.text.length - text.length
 			: composer.expandedText().trim().length - text.length;
-		const activity = this.trackSubmission();
+		const activity = onPromptAdmitted ? undefined : this.trackSubmission();
 		try {
 			await this.#queueForYield(text, {
 				richText: stripDraftPrefix(original, Math.max(0, textPrefix)),
 				images: source.images?.length ? source.images : undefined,
 				imageLinks: source.imageLinks?.length ? source.imageLinks : undefined,
 				original: detached ? { text: detached.text, richText: original } : undefined,
-				onPromptAdmitted: activity.settle,
+				onPromptAdmitted: onPromptAdmitted ?? activity!.settle,
 			});
 		} finally {
-			activity.settle();
+			activity?.settle();
 		}
 	}
 
@@ -2902,9 +2907,9 @@ export class InputController {
 						input,
 						draftDetached: true,
 						followUp: origin,
+						onSubmissionAdmitted: activity.settle,
 					},
 					"main",
-					{ onDispatch: activity.settle },
 				);
 				const remaining = this.#settleSlashCommand(text, slashResult, richText);
 				if (remaining === undefined) return;

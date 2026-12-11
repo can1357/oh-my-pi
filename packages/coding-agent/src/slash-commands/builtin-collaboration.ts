@@ -512,6 +512,7 @@ export const BUILTIN_COLLABORATION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpe
 			const arg = command.args.trim().toLowerCase();
 			if (!arg) {
 				clearSubmittedText(runtime);
+				runtime.onSubmissionAdmitted?.();
 				await ctx.showCopySelector();
 				return;
 			}

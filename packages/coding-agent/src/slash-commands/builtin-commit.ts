@@ -17,7 +17,6 @@ export const BUILTIN_COMMIT_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 		description: "Commit only the changes this agent and its subagents made",
 		inlineHint: "[instructions]",
 		allowArgs: true,
-		mayReturnPrompt: true,
 		handle: async (command, runtime) => {
 			if (!runtime.session.getAdvertisedEvalPreludes().some(prelude => prelude.name === "commit")) {
 				return usage("/commit needs the eval tool and the `commit.enabled` setting.", runtime);
