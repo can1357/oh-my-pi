@@ -2503,15 +2503,8 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 					endsRun =
 						event.toolName === "yield" &&
 						!event.isError &&
-						endsRunOnYield(
-							// The item `yieldCalled` came from; raw details only when extraction produced none.
-							isRecord(extracted)
-								? extracted
-								: isRecord(event.result?.details)
-									? event.result.details
-									: undefined,
-							forcedFinalYield,
-						);
+						// The item `yieldCalled` came from: one input decides both.
+						endsRunOnYield(isRecord(extracted) ? extracted : undefined, forcedFinalYield);
 					if (
 						endsRun &&
 						event.toolName === "yield" &&
@@ -2519,11 +2512,7 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 						// An aborting run injects nothing more: keep the yield it already delivered.
 						!abortSignal.aborted &&
 						// A completed work pool has no item left to submit after a steer.
-						!(
-							isRecord(event.result) &&
-							isRecord(event.result.details) &&
-							event.result.details.complete === true
-						) &&
+						!(isRecord(extracted) && extracted.complete === true) &&
 						activeSession?.hasQueuedSteering() === true
 					) {
 						// A steer queued behind this yield is input the model has not seen. Ending the run would

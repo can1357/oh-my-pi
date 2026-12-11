@@ -341,6 +341,7 @@ import { isRegisteredLocalSession, registerLocalSession } from "../thread/sessio
 import { prewarmSubagentWorker } from "../thread/subagent-worker";
 import { SubagentSpawnSignal } from "../thread/subagent-spawn-signal";
 import type { WorkPoolYieldItem } from "../task/workpool-yield";
+import { type SubprocessToolEvent, subprocessToolRegistry } from "../task/subprocess-tool-registry";
 import { endsRunOnYield } from "../task/yield-sections";
 import type { AgentDefinition } from "../task/types";
 import type { AgentOutputManager } from "../task/output-manager";
@@ -15342,10 +15343,20 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#branchSummaryAbortController?.abort();
 	}
 
-	#isTerminalYieldToolResult(event: { toolName: string; isError?: boolean; result?: { details?: unknown } }): boolean {
+	#isTerminalYieldToolResult(event: {
+		toolName: string;
+		isError?: boolean;
+		result?: SubprocessToolEvent["result"];
+	}): boolean {
 		if (event.toolName !== "yield" || event.isError) return false;
-		const details = event.result?.details;
-		return endsRunOnYield(isRecord(details) ? details : undefined, this.forcedFinalYield);
+		// Decide from the item the yield handler extracts, as the executor and print mode do.
+		const item = subprocessToolRegistry.getHandler("yield")?.extractData?.({
+			toolName: event.toolName,
+			toolCallId: "",
+			result: event.result,
+			isError: event.isError,
+		});
+		return endsRunOnYield(isRecord(item) ? item : undefined, this.forcedFinalYield);
 	}
 
 	#markTerminalYieldToolCall(toolCallId: string): void {
