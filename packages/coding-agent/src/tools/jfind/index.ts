@@ -85,15 +85,8 @@ export class FindTool implements AgentTool<typeof findSchema, FindToolDetails> {
 	readonly approvalCacheTargets = (args: unknown): readonly string[] | undefined => {
 		const a = args as { path?: string; rev?: unknown } | null | undefined;
 		const root = a?.path;
-		const forGitRev = typeof a?.rev === "string" && a.rev.trim().length > 0;
-		return searchApprovalCacheTargets(
-			root ? [root] : [],
-			this.session.cwd,
-			entry => entry,
-			undefined,
-			undefined,
-			forGitRev,
-		);
+		const rev = typeof a?.rev === "string" && a.rev.trim().length > 0 ? a.rev.trim() : undefined;
+		return searchApprovalCacheTargets(root ? [root] : [], this.session.cwd, entry => entry, { rev });
 	};
 	readonly formatApprovalDetails = (args: unknown): string[] => {
 		const a = args as { query?: unknown; path?: unknown; rev?: unknown } | null | undefined;
