@@ -409,7 +409,9 @@ describe("edit on a remote handler-written URL", () => {
 		const path = `/tmp/${unique}.txt`;
 		const url = `remotetest://host${path}`;
 		remote.files.set(path, "before\n");
-		const args = { input: `*** Edit File: ${url}\n*** Find\nbefore\n*** Replace\n@@:open ${url}\n@@:find\nbefore\n@@:rep\nafter` };
+		const args = {
+			input: `*** Edit File: ${url}\n*** Find\nbefore\n*** Replace\n@@:open ${url}\n@@:find\nbefore\n@@:rep\nafter`,
+		};
 		const tool = edit("sloppy");
 		expect(tool.matcherPaths(args)).toBeUndefined();
 		expect((await tool.execute("retired", args)).isError).toBe(true);

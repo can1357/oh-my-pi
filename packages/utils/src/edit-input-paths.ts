@@ -3,7 +3,8 @@ export type PatchInputDialect = "sloppy" | "historical_sloppy" | "apply_patch";
 
 // Only the first section selects a dialect. Later markers of other dialects can be literal source.
 const COLON_START = /^(?:[ \t]*\r?\n)*@@:(?:begin(?=\r?\n|$)|open(?= |\r?\n|$))/;
-const STARRED_START = /^(?:[ \t]*\r?\n)*(?:\*{3}[ \t]+Begin Patch[ \t]*\r?\n(?:[ \t]*\r?\n)*)?\*{3}[ \t]+(Edit|Add|Update|Delete)[ \t]+File:/i;
+const STARRED_START =
+	/^(?:[ \t]*\r?\n)*(?:\*{3}[ \t]+Begin Patch[ \t]*\r?\n(?:[ \t]*\r?\n)*)?\*{3}[ \t]+(Edit|Add|Update|Delete)[ \t]+File:/i;
 
 export function patchInputDialect(input: string): PatchInputDialect | undefined {
 	if (COLON_START.test(input)) return "sloppy";
