@@ -312,7 +312,7 @@ function nativeJudgeCredentialKey(api: Api, credential: { token: string; account
 
 /**
  * Send one test judgment through a drafted native route, authenticated as the saved route would be: the
- * provider's resolved key and headers, or — for Ctrl+N — the typed token when no key source outranks it.
+ * provider's resolved key and headers, or, for Ctrl+N, the typed token when no key source outranks it.
  * Nothing is saved or stored, and the judge chain (cooldowns, cache, usage ledger) is bypassed.
  */
 async function testNativeJudgeRoute(

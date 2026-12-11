@@ -127,8 +127,8 @@ export interface NativeJudgeRootDefault {
 
 /**
  * The endpoint root to propose for `api` under `provider`: the model's own root when it already speaks `api`,
- * else the catalog's seed root for that provider and protocol, else — for protocols on an OpenAI-compatible
- * root — the `baseUrl` of one of the provider's OpenAI-compatible chat models (`model` first, then `models`).
+ * else the catalog's seed root for that provider and protocol, else (for protocols on an OpenAI-compatible
+ * root) the `baseUrl` of one of the provider's OpenAI-compatible chat models (`model` first, then `models`).
  * Only roots {@link validateNativeJudgeEndpointRoot} accepts are proposed.
  */
 export function nativeJudgeRootDefault(

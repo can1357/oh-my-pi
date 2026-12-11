@@ -914,7 +914,7 @@ export class ModelHubState {
 
 	/**
 	 * Native-route feedback for the Judge model in focus: a refusal or unfinished save first, then an invalid
-	 * native route (error), else how the model judges — natively at its endpoint, or through prompts.
+	 * native route (error), else how the model judges: natively at its endpoint, or through prompts.
 	 */
 	judgeStatus(): { text: string; error: boolean } | undefined {
 		if (this.#judgeNotice) return { text: sanitizeDisplayWarning(this.#judgeNotice), error: true };
