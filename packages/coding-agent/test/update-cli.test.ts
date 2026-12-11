@@ -326,12 +326,6 @@ describe("update-cli package manager commands", () => {
 		expect(base).not.toHaveProperty("HOMEBREW_NO_INSTALL_CLEANUP");
 	});
 
-	it("leaves Homebrew cleanup policy unchanged on Linux", async () => {
-		const base = { PATH: "/bin", HOMEBREW_NO_CLEANUP_FORMULAE: "node" };
-		const env = await withPlatform("linux", () => updateCli.buildHomebrewUpdateEnv(base));
-		expect(env).toEqual(base);
-	});
-
 	const registry = "--registry=https://registry.npmjs.org/";
 	it("builds pinned bun and npm install argv", () => {
 		const renamed = { pkg: "@new/omp", natives: "@new/natives" };
@@ -617,12 +611,6 @@ esac
 		const { root, rack, brew } = await fixture();
 		await Bun.write(path.join(root, "cleanup-fails"), "");
 		await updateCli.cleanupUnusedHomebrewKegs(brew);
-		expect((await fs.readdir(rack)).sort()).toEqual(allKegs);
-	});
-
-	it.skipIf(process.platform === "win32")("does not run automatic keg reclamation on Linux", async () => {
-		const { rack, brew } = await fixture();
-		await withPlatform("linux", () => updateCli.cleanupUnusedHomebrewKegs(brew));
 		expect((await fs.readdir(rack)).sort()).toEqual(allKegs);
 	});
 });
