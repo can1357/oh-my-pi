@@ -23,6 +23,7 @@ import {
 	resolveApproval,
 	resolveApprovalFromContext,
 	sessionApprovalScope,
+	sessionApprovalOverrideFor,
 	truncateForPrompt,
 } from "../../tools/approval";
 import { getApprovalGrants } from "../../tools/approval-cache";
@@ -535,6 +536,10 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 			// The broker reports the approval to handlers and the journal and settles it; this applies the answer.
 			// Named secrets never reach the prompt, an extension or the journal: the prompt renders the observable
 			// arguments and is redacted, `approvalCheck.reason` already is, and so is any resolution reason.
+			const sessionOverride =
+				sessionScope !== undefined && !sessionApproved
+					? sessionApprovalOverrideFor(this.tool, resolvedArgs)
+					: undefined;
 			let outcome: ApprovalOutcome;
 			let releaseApprovalWait: (() => void) | undefined;
 			try {
@@ -547,7 +552,8 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 							appendix: safetyChecks
 								? ["Provider safety checks:", ...safetyCheckLines(pendingSafetyChecks, secrets?.sanitizeText)]
 								: [],
-							sessionSubject: sessionScope?.subject,
+							sessionSubject: sessionOverride ? undefined : sessionScope?.subject,
+							sessionLabel: sessionOverride?.label,
 							grants: cacheTargets,
 						}),
 					{
@@ -607,7 +613,10 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 				cancelPreflight();
 				throw new Error(`Tool call denied by ${by === "extension" ? "extension" : "user"}: ${this.tool.name}`);
 			}
-			if (answer === "session" && sessionScope) this.runner.grantSessionApproval(sessionScope.key);
+			if (answer === "session") {
+				if (sessionOverride) sessionOverride.onApprove();
+				else if (sessionScope) this.runner.grantSessionApproval(sessionScope.key);
+			}
 			if (typeof answer === "object" && approvalGrants) {
 				recordApprovalGrant(this.tool, resolvedArgs, approvalGrants, resolved.tier, answer);
 			}

@@ -21,6 +21,9 @@
 - Viewing a subagent shows the shared context its batch was spawned with above its assignment, folded until you expand it (subagents spawned from now on)
 - **Live tangents in Tern**: a running `/tan` shows as a card at the end of the chat while you keep talking to the main agent: the call it is running, or the last lines it thinks or writes. Once it finishes, the card shows its report in full with its time, tokens and cost. Click the card's header to message the tangent from the composer; its answer lands as a card of its own.
 
+- `bash.patterns` allow rules now auto-approve commands prefixed with `cd <path> &&` when `<path>` is inside the workspace, an operator `path`-scoped rule, or a directory approved via the new `Trust <dir> for this session` prompt option; `tools.restrictedFolders` also checks leading `cd` targets ([#22284](https://github.com/can1357/oh-my-pi/pull/22284) by [@asuffield](https://github.com/asuffield)).
+- `bash.patterns` allow rules now auto-approve commands prefixed with `cd <path> &&` when `<path>` is inside the workspace, a worktree created during the session (including `/wt`), an operator `path`-scoped rule, or a directory approved via the new `Trust <dir> for this session` prompt option; `tools.restrictedFolders` also checks leading `cd` targets ([#22284](https://github.com/can1357/oh-my-pi/pull/22284), [#22305](https://github.com/can1357/oh-my-pi/pull/22305) by [@asuffield](https://github.com/asuffield)).
+
 ### Changed
 
 - In Tern, pictures in a reply (`<img>`) appear at their final size as soon as their tag streams in, instead of full width until the reply finishes, and pictures one after another sit side by side

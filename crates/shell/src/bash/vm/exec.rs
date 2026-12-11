@@ -4170,6 +4170,7 @@ fn spawn(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, unit: &Arc<Unit>, op: 
 					super::set_subshell_depth(&mut child, super::subshell_depth(vp) + level);
 					// A job of its own: its processes get their own group.
 					super::jobctl::own_job(k, child.vpid);
+					child.fg_run = None;
 				}
 				let vpid = child.vpid;
 				if info.kind == SpawnKind::Background {
@@ -4587,6 +4588,7 @@ fn start_coproc(
 	}
 	// A job of its own under job control (never in the foreground).
 	super::jobctl::own_job(k, child.vpid);
+	child.fg_run = None;
 	let vpid = child.vpid;
 	k.spawned.push(Box::new(child));
 	vp.fds.set(read, Some(FdRef::mem(out_r)));
