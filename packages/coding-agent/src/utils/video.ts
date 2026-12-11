@@ -412,8 +412,9 @@ const INLINE_VIDEO_HEIGHTS = [720, 480, 360] as const;
  * Re-encode `absolutePath` (optionally cut to `range`) into `out`, an MP4 of at
  * most `maxBytes`. Each pass trades height for size at 1 fps with mono
  * speech-grade audio; the first pass that fits stays at `out`, or a `VideoError`
- * is thrown when even the smallest does not. Nothing is read into memory, so an
- * upload can stream `out` as a file-backed Blob.
+ * is thrown when even the smallest does not. FFmpeg stops a pass once its output
+ * passes `maxBytes`, so no pass writes more than the limit to disk. Nothing is
+ * read into memory, so an upload can stream `out` as a file-backed Blob.
  */
 export async function transcodeVideoToFile(
 	absolutePath: string,
@@ -425,7 +426,6 @@ export async function transcodeVideoToFile(
 	const cut = range
 		? ["-ss", String(range.start), ...(range.end === undefined ? [] : ["-to", String(range.end)])]
 		: [];
-	let smallest = Number.POSITIVE_INFINITY;
 	for (const height of INLINE_VIDEO_HEIGHTS) {
 		await runFfmpeg(
 			[
@@ -452,6 +452,10 @@ export async function transcodeVideoToFile(
 				"1",
 				"-movflags",
 				"+faststart",
+				// Stop the pass once it has written past the limit: a pass cut there ends above `maxBytes`, so it is
+				// retried smaller like one that finished too large, and never fills the temp volume first.
+				"-fs",
+				String(maxBytes + 1),
 				out,
 			],
 			signal,
@@ -460,10 +464,9 @@ export async function transcodeVideoToFile(
 		const size = Bun.file(out).size;
 		if (size === 0) throw new VideoError("ffmpeg produced an empty clip; is the range past the end?");
 		if (size <= maxBytes) return;
-		smallest = Math.min(smallest, size);
 	}
 	throw new VideoError(
-		`Video is too large to send inline even at ${INLINE_VIDEO_HEIGHTS.at(-1)}p and 1 fps (${formatByteSize(smallest)} > ${formatByteSize(maxBytes)}). Ask about a shorter clip range (e.g. :10m-15m).`,
+		`Video is too large to send inline even at ${INLINE_VIDEO_HEIGHTS.at(-1)}p and 1 fps (over ${formatByteSize(maxBytes)}). Ask about a shorter clip range (e.g. :10m-15m).`,
 	);
 }
 
