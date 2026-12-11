@@ -73,6 +73,26 @@ const messages = [
 ];
 
 describe("formatSessionHistoryMarkdown", () => {
+	it("shows structured display-only compaction markers to readers without changing advisor input", () => {
+		const history = [
+			{ role: "compactionSummary", summary: "resume point", method: "remote", tokensBefore: 720, timestamp: 1 },
+			{
+				role: "custom",
+				customType: "idle-compaction-marker",
+				content: "\uF017 stale label",
+				display: true,
+				excludeFromContext: true,
+				details: { method: "spotlight", trigger: "cold-resume", tokensBefore: 720, tokensAfter: 320 },
+				timestamp: 2,
+			},
+		];
+		const display = formatSessionHistoryMarkdown(history, { audience: "human" });
+		expect(display).toContain("[☁️ Server compacted] resume point");
+		expect(display).toContain("🔦 Spotlighted ❄️ · 720 → 320 tokens");
+		expect(display).not.toContain("stale label");
+		expect(formatSessionHistoryMarkdown(history).trim()).toBe("[compaction] resume point");
+	});
+
 	it("renders role headers, collapses tool pairs to one line, and elides thinking", () => {
 		const output = formatSessionHistoryMarkdown(messages);
 
