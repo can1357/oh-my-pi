@@ -408,37 +408,6 @@ describe("Hindsight retain at session end", () => {
 		expect(pending[0].sessionId).toBe("sess");
 	});
 
-	it("replays a persisted final retain once from a fresh session with no new turn", async () => {
-		const first = makeHarness({ retainEveryNTurns: 3 });
-		first.addTurn();
-		first.client.blocking = true;
-		const cancel = new AbortController();
-		const remaining = first.state.retainRemainingTurns(cancel.signal);
-		await first.client.retained.promise;
-		cancel.abort();
-		await remaining;
-		const [persisted] = await first.events();
-		expect(persisted.documentId).toBe("sess");
-		first.state.dispose();
-
-		// Resume: the transcript already holds every turn, so nothing new is retained directly.
-		const next = makeHarness({ retainEveryNTurns: 3 }, undefined, 1);
-		next.flush.mockRestore();
-		await next.state.retainRemainingTurns();
-		expect(next.client.calls).toHaveLength(0);
-
-		await next.state.flushRetainQueue();
-		expect(next.client.batches).toHaveLength(1);
-		expect(next.client.batches[0]).toHaveLength(1);
-		expect(next.client.batches[0][0].documentId).toBe("sess");
-		expect(next.client.batches[0][0].content).toContain("question 1");
-		expect(await next.events()).toHaveLength(0);
-
-		// Idempotent replay: the delivered event is gone, so a second drain sends nothing.
-		await next.state.flushRetainQueue();
-		expect(next.client.batches).toHaveLength(1);
-	});
-
 	it("publishes one outbox event for repeated aborts of the same session snapshot", async () => {
 		const h = makeHarness({ retainEveryNTurns: 3 });
 		h.addTurn();

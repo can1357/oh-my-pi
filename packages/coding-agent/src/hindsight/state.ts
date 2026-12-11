@@ -177,6 +177,11 @@ export class HindsightRetainQueue {
 		return this.#getOutbox().discardDocument(sessionId, documentId);
 	}
 
+	/** Runs a direct send that supersedes a pending snapshot apart from this process's drains of the destination. */
+	deliverExclusively<T>(deliver: () => Promise<T>): Promise<T> {
+		return this.#getOutbox().deliverExclusively(deliver);
+	}
+
 	#schedule(delay: number): void {
 		if (!this.#closed && !this.#timer) {
 			this.#timer = setTimeout(() => {
@@ -241,8 +246,8 @@ export class HindsightRetainQueue {
 		}
 		if (result.error === undefined) {
 			this.#failures = 0;
-			// Another holder owns this destination (draining it, or enqueueing a batch
-			// that may still roll back); events it did not list wait for us.
+			// Another holder owns this destination (draining it, sending a transcript directly, or
+			// enqueueing a batch that may still roll back); events it did not list wait for us.
 			if (result.busy) {
 				this.#schedule(RETAIN_FLUSH_INTERVAL_MS);
 				return false;
@@ -553,34 +558,40 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 
 		options.signal?.throwIfAborted();
 		await ensureBankExists(this.client, this.bankId, this.config, this.banksSet);
-		options.signal?.throwIfAborted();
-		await this.client.retain(this.bankId, transcript, {
-			documentId,
-			context: this.config.retainContext,
-			metadata: { session_id: this.sessionId },
-			tags,
-			timestamp: sourceTimestamp,
-			async: true,
-			// Same mode as an outbox replay, so both paths overwrite the document identically.
-			updateMode: "replace",
-			signal: options.signal,
-		});
-		try {
-			if (retainFullWindow) {
-				// The live transcript holds every turn a pending snapshot of this document does, whoever
-				// wrote it: replaying that snapshot later would replace this send with older content.
-				await this.retainQueue.discardDocument(this.sessionId, documentId);
-			} else if (persisted) {
-				// Delivered directly: the durable copy is no longer needed. One a concurrent drain
-				// already sent is simply gone; one a newer snapshot replaced stays for delivery.
-				await this.retainQueue.discardTranscript(persisted);
-			}
-		} catch (err) {
-			logger.warn("Hindsight: could not discard the outbox copy of a delivered transcript", {
-				bankId: this.bankId,
-				error: String(err),
+		const send = async () => {
+			options.signal?.throwIfAborted();
+			await this.client.retain(this.bankId, transcript, {
+				documentId,
+				context: this.config.retainContext,
+				metadata: { session_id: this.sessionId },
+				tags,
+				timestamp: sourceTimestamp,
+				async: true,
+				// Same mode as an outbox replay, so both paths overwrite the document identically.
+				updateMode: "replace",
+				signal: options.signal,
 			});
-		}
+			try {
+				if (retainFullWindow) {
+					// The live transcript holds every turn a pending snapshot of this document does, whoever
+					// wrote it: replaying that snapshot later would replace this send with older content.
+					await this.retainQueue.discardDocument(this.sessionId, documentId);
+				} else if (persisted) {
+					// Delivered directly: the durable copy is no longer needed. One a concurrent drain
+					// already sent is simply gone; one a newer snapshot replaced stays for delivery.
+					await this.retainQueue.discardTranscript(persisted);
+				}
+			} catch (err) {
+				logger.warn("Hindsight: could not discard the outbox copy of a delivered transcript", {
+					bankId: this.bankId,
+					error: String(err),
+				});
+			}
+		};
+		// A drain sending an older snapshot of this document must not land after the live transcript,
+		// nor start before the discard; until then its drains defer.
+		if (retainFullWindow) await this.retainQueue.deliverExclusively(send);
+		else await send();
 		if (nextCachedTranscript !== undefined) {
 			this.#cachedTranscript = nextCachedTranscript;
 			// prefixKey hashes [0, hashedThrough) of this same snapshot; extend it instead of rehashing from 0.

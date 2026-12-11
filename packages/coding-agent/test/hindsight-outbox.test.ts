@@ -375,6 +375,48 @@ describe("Hindsight retain outbox", () => {
 		expect(await events()).toEqual([]);
 	});
 
+	it("sends a full-session transcript after a drain delivering an older snapshot of it, not before", async () => {
+		const tracked: unknown[] = [];
+		const host = fixture(
+			{ "hindsight.autoRetain": true, "hindsight.retainEveryNTurns": 1, "hindsight.retainMode": "full-session" },
+			"session-a",
+			tracked,
+		);
+		await host.state.retainQueue.persistTranscript(snapshot("session-a", "stale snapshot"));
+		tracked.push(
+			{ type: "message", message: { role: "user", content: "question 1" } },
+			{ type: "message", message: { role: "assistant", content: [{ type: "text", text: "answer 1" }] } },
+		);
+
+		// Stall only the drain's request; the direct send would otherwise be answered at once.
+		const stall = Promise.withResolvers<void>();
+		const requested = Promise.withResolvers<void>();
+		gate = stall.promise;
+		onRequest = () => requested.resolve();
+		const flushing = host.drain();
+		await requested.promise;
+		gate = undefined;
+		// Release the drain once the direct send either queues behind it or reaches the server first.
+		const ready = Promise.withResolvers<void>();
+		onRequest = () => ready.resolve();
+		const queue = host.state.retainQueue;
+		const deliverExclusively = queue.deliverExclusively.bind(queue);
+		vi.spyOn(queue, "deliverExclusively").mockImplementation(deliver => {
+			ready.resolve();
+			return deliverExclusively(deliver);
+		});
+		const retaining = host.state.retainRemainingTurns();
+		await ready.promise;
+		onRequest = undefined;
+		stall.resolve();
+		await Promise.all([flushing, retaining]);
+
+		expect(accepted.map(item => item.document_id)).toEqual(["session-a", "session-a"]);
+		expect(accepted[0].content).toBe("stale snapshot");
+		expect(accepted[1].content).toContain("question 1");
+		expect(await events()).toEqual([]);
+	});
+
 	it("makes a concurrent flush wait for the re-drain the in-flight flush starts", async () => {
 		const host = fixture();
 		await host.retain("before-flush", "written before the snapshot");
@@ -502,7 +544,10 @@ describe("Hindsight retain outbox", () => {
 		const [file] = await eventFiles();
 		const event = (await Bun.file(file).json()) as OutboxEvent;
 		await Bun.write(file, JSON.stringify({ ...event, sequence: Number.MAX_SAFE_INTEGER - 1 }));
-		await Bun.write(path.join(path.dirname(file), "sequence"), String(Number.MAX_SAFE_INTEGER));
+		await Bun.write(
+			path.join(path.dirname(file), "sequence"),
+			JSON.stringify({ next: Number.MAX_SAFE_INTEGER, events: [path.basename(file)] }),
+		);
 
 		await expect(retain("crosses", "one", "two")).rejects.toThrow(/NOT queued/);
 		expect(await eventFiles()).toEqual([file]);
@@ -513,6 +558,29 @@ describe("Hindsight retain outbox", () => {
 		await drain();
 		expect(accepted.map(item => item.content)).toEqual(["last but one", "last"]);
 		expect(await events()).toEqual([]);
+	});
+
+	it("numbers a call after events an older, scan-numbering release published beside this one", async () => {
+		const { retain, drain } = fixture();
+		await retain("first", "first");
+		const [file] = await eventFiles();
+		const first = (await Bun.file(file).json()) as OutboxEvent;
+		// That release numbers each call one past the pending events and leaves the sequence record alone.
+		for (const [index, content] of ["older release one", "older release two"].entries()) {
+			const id = `omp-retain-${String(index).repeat(32)}`;
+			const older = { ...first, id, content, sequence: first.sequence! + 1 + index };
+			await Bun.write(path.join(path.dirname(file), `${id}.json`), JSON.stringify(older));
+		}
+		await retain("after", "after");
+		// The last call gets the oldest mtime, so only its sequence can put it after the older release's.
+		for (const pending of await eventFiles()) {
+			if (((await Bun.file(pending).json()) as OutboxEvent).content !== "after") continue;
+			const at = new Date(Date.now() - 3_000);
+			await fs.utimes(pending, at, at);
+		}
+
+		await drain();
+		expect(accepted.map(item => item.content)).toEqual(["first", "older release one", "older release two", "after"]);
 	});
 
 	it("rejects a call that would overflow the outbox without writing any of it", async () => {
