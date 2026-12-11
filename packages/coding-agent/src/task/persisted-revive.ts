@@ -61,7 +61,7 @@ import {
 	PerCallModelUnavailableError,
 	type PerCallModelGrants,
 } from "./model-approval";
-import { cfgTaskAgentAccountPools, taskEffortCeiling } from "./settings";
+import { cfgTaskAgentAccountPools, perCallModelFallbacksEnabled, taskEffortCeiling } from "./settings";
 import type { AgentDefinition } from "./types";
 
 /**
@@ -322,6 +322,7 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 				);
 			}
 			await spec.modelRegistry.awaitBackgroundRefresh();
+			// A runtime fallback lasts only for the session that took it: revival starts on the spawn's model.
 			perCallModel = resolveExactModelIdentity(init.perCallModelIdentity, spec.modelRegistry);
 			if (!perCallModel) {
 				throw new PerCallModelError(
@@ -506,11 +507,15 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 			// so a later level change or retry fallback stops there, as before the revive. Older files carry no mark.
 			...(init.taskEffortCeiling ? { thinkingLevelCeiling: taskEffortCeiling(spec.settings) } : {}),
 			// A per-call model is held to the operator's current grants, not the transcript's,
-			// never switches models, and keeps the live task.maxEffort / task.maxEffortByModel ceiling the spawn ran under.
+			// switches models only through its own approved runtime fallbacks, never promotes context,
+			// and keeps the live task.maxEffort / task.maxEffortByModel ceiling the spawn ran under.
 			...(assertApprovedModel
 				? {
 						thinkingLevelCeiling: taskEffortCeiling(spec.settings),
-						disableModelFallback: true,
+						// A file from before per-call chains were model-owned may hold the inherited `default` chain.
+						disableModelFallback: !(init.perCallOwnFallbackChain && perCallModelFallbacksEnabled(spec.settings)),
+						disableContextPromotion: true,
+						exclusiveRetryFallbackRole: subagentRetryFallbackRole(ref.id),
 						disableServerSideFallback: true,
 						assertDispatchModel: (model: Model) => {
 							assertApprovedModel(model);

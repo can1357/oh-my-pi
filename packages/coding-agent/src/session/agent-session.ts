@@ -1585,6 +1585,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** Creation-time permission for switchSession to keep the current model when a target's saved model is unrestorable. */
 	readonly #allowSessionModelFallback: boolean;
 	readonly #disableModelFallback: boolean;
+	readonly #disableContextPromotion: boolean;
+	readonly #exclusiveRetryFallbackRole: string | undefined;
 	/** Creation-time: false when the extension UI context cannot reach a human (ACP without form elicitation). */
 	readonly #interactivePrompts: boolean;
 	/** Newest usage reports, cached by fetchUsageReports. */
@@ -2673,6 +2675,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#modelRegistry = config.modelRegistry;
 		this.#allowSessionModelFallback = config.allowSessionModelFallback === true;
 		this.#disableModelFallback = config.disableModelFallback === true;
+		this.#disableContextPromotion = this.#disableModelFallback || config.disableContextPromotion === true;
+		this.#exclusiveRetryFallbackRole = config.exclusiveRetryFallbackRole;
 		this.#interactivePrompts = config.interactivePrompts !== false;
 		this.#extensionRoots =
 			config.extensionRoots ??
@@ -2940,6 +2944,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			setThinkingLevel: level => this.#models.setThinkingLevel(level),
 			thinkingLevelCeiling: model => this.#models.thinkingLevelCeilingFor(model),
 			modelFallbackDisabled: () => this.#disableModelFallback,
+			exclusiveRetryFallbackRole: () => this.#exclusiveRetryFallbackRole,
+			assertDispatchModel: config.assertDispatchModel,
 			isDisposed: () => this.#isDisposed,
 			isStreaming: () => this.isStreaming,
 			isCompacting: () => this.isCompacting,
@@ -3600,7 +3606,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			model: () => this.model,
 			thinkingLevel: () => this.thinkingLevel,
 			isDisposed: () => this.#isDisposed,
-			modelFallbackDisabled: () => this.#disableModelFallback,
+			contextPromotionDisabled: () => this.#disableContextPromotion,
 			retryFallbackPrimary: () => this.#recovery.retryFallbackPrimary(),
 			isStreaming: () => this.isStreaming,
 			isSessionTransitioning: () => this.isSessionTransitioning,

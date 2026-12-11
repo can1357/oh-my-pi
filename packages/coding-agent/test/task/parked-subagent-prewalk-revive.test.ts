@@ -4,7 +4,7 @@
  * consumed handoff.
  */
 import { expect, it, vi } from "bun:test";
-import { Effort } from "@oh-my-pi/pi-ai";
+import { type Context, Effort } from "@oh-my-pi/pi-ai";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
@@ -182,6 +182,77 @@ it("revives a parked per-call worker on its exact model, not on a session-local 
 
 		expect(revived.model?.id).toBe(prewalkPlanner);
 		expect(revived.configuredThinkingLevel()).toBe(Effort.Medium);
+	} finally {
+		authStorage.close();
+	}
+}, 30_000);
+
+it("revives a parked per-call worker on its spawn model after a runtime fallback, even once the backup is gone", async () => {
+	const cwd = workspace.join("home", "work");
+	const artifactsDir = workspace.join("artifacts");
+
+	const authStorage = createInMemoryAuthStorage();
+	authStorage.keys.setRuntime("mock", "test-key");
+	const modelRegistry = new ModelRegistry(authStorage);
+	let primaryFails = true;
+	const answer = (context: Context) =>
+		(context.tools ?? []).some(tool => tool.name === "yield")
+			? { content: [{ type: "toolCall" as const, name: "yield", arguments: { type: "result", data: "done" } }] }
+			: { content: ["label"] };
+	const primary = createMockModel({
+		id: "primary",
+		handler: context => (primaryFails ? { throw: "overloaded_error: provider returned error 503" } : answer(context)),
+	});
+	const backup = createMockModel({ id: "backup", handler: answer });
+	let backupListed = true;
+	const catalogAvailable = modelRegistry.getAvailable.bind(modelRegistry);
+	vi.spyOn(modelRegistry, "getAvailable").mockImplementation(kind => [
+		primary,
+		...(backupListed ? [backup] : []),
+		...catalogAvailable(kind),
+	]);
+	vi.spyOn(modelRegistry, "awaitBackgroundRefresh").mockResolvedValue(undefined);
+	const settings = quietWorkerSettings({
+		"task.perCallModel": "on",
+		"task.perCallModelFallbacks": "runtime",
+		"retry.enabled": true,
+		"retry.baseDelayMs": 1,
+		"retry.maxRetries": 1,
+		"retry.fallbackChains": { "mock/primary": ["mock/backup"] },
+		modelRoles: { default: "mock/primary", review: "mock/primary", smol: "mock/backup" },
+	});
+
+	try {
+		const result = await runSubprocess({
+			outputSchema: {},
+			cwd,
+			artifactsDir,
+			agent: { name: "task", description: "test", systemPrompt: "test", tools: ["read"], source: "bundled" },
+			task: "answer",
+			index: 0,
+			id: AGENT_ID,
+			modelOverride: "mock/primary",
+			perCallModelGrants: { settings, agentName: "task", agentSource: "bundled" },
+			authStorage,
+			modelRegistry,
+			settings,
+			enableLsp: false,
+			enableMCP: false,
+			enableIrc: false,
+		});
+		expect(result.exitCode, JSON.stringify(result)).toBe(0);
+
+		const handle = AgentRegistry.global().get(AGENT_ID)?.session;
+		if (!handle) throw new Error("Expected a kept-alive subagent session");
+		expect(localSession(handle).model?.id).toBe("backup");
+
+		await AgentLifecycleManager.global().park(AGENT_ID);
+		// The backup leaves the catalog while the spawn model is available and approved again.
+		backupListed = false;
+		primaryFails = false;
+		const revived = localSession(await AgentLifecycleManager.global().ensureLive(AGENT_ID));
+
+		expect(revived.model?.id).toBe("primary");
 	} finally {
 		authStorage.close();
 	}

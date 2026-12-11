@@ -40,7 +40,11 @@ import {
 	type RetryFallbackResolutionContext,
 	resolveRetryFallbackChainKey,
 } from "@oh-my-pi/pi-coding-agent/session/retry-fallback-chains";
-import type { SessionEntryBase, SessionInitEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
+import {
+	EPHEMERAL_MODEL_CHANGE_ROLE,
+	type SessionEntryBase,
+	type SessionInitEntry,
+} from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import * as discoveryModule from "@oh-my-pi/pi-coding-agent/task/discovery";
@@ -722,6 +726,48 @@ describe("persisted subagent revival", () => {
 		const revived = await reviver(ref);
 		expect(`${revived.model?.provider}/${revived.model?.id}`).toBe(identity);
 		expect(revived.thinkingLevel).toBe(level);
+	});
+
+	it("walks a saved per-call chain under runtime fallbacks only when the spawn recorded it as model-owned", async () => {
+		const identity = "mock/coding-router";
+		const model = mockModel("coding-router");
+		const settings = Settings.isolated({ "task.perCallModelFallbacks": "runtime", modelRoles: { review: identity } });
+		// An older spawn persisted the main loop's inherited `default` chain for its exact model.
+		const retryFallback = { primary: identity, chain: ["mock/backup"] };
+		const revive = async (extra: InitContract) => {
+			const created = stubCreate(options => ({ model: options?.model }));
+			await revivePersisted(perCall(identity, Effort.Low, { resolvedModel: identity, retryFallback, ...extra }), {
+				settings,
+				modelRegistry: stubRegistry([model]),
+			});
+			return created.options?.disableModelFallback;
+		};
+
+		expect(await revive({})).toBe(true);
+		expect(await revive({ perCallOwnFallbackChain: true })).toBe(false);
+	});
+
+	it("cold-revives a per-call worker on its spawn model after a runtime fallback the catalog no longer lists", async () => {
+		const identity = "mock/coding-router";
+		const model = mockModel("coding-router");
+		stubCreate(options => ({ model: options?.model, thinkingLevel: options?.thinkingLevel }));
+		const cwd = makeTempDir();
+		const sessionFile = await createPersistedSession(cwd, perCall(identity, Effort.Low, { resolvedModel: identity }));
+		const manager = await SessionManager.open(sessionFile);
+		manager.appendModelChange("mock/backup", EPHEMERAL_MODEL_CHANGE_ROLE);
+		await manager.close();
+		const ref = createRef(sessionFile);
+		const reviver = await reviverFor(cwd, ref, {
+			settings: Settings.isolated({
+				"task.perCallModelFallbacks": "runtime",
+				modelRoles: { review: identity, smol: "mock/backup" },
+			}),
+			modelRegistry: stubRegistry([model]),
+		});
+
+		const revived = await reviver(ref);
+		expect(`${revived.model?.provider}/${revived.model?.id}`).toBe(identity);
+		expect(revived.thinkingLevel).toBe(Effort.Low);
 	});
 
 	it("waits for pending background discovery before looking up a per-call worker's model", async () => {

@@ -761,9 +761,18 @@ export interface CreateAgentSessionOptions {
 	/**
 	 * Disable retry fallback, context promotion and usage-aware fallback: the turn retries on, or fails
 	 * with, its own model instead. Startup model selection, and the return to the primary after a
-	 * startup fallback, are not affected. Per-call `model` subagents set it.
+	 * startup fallback, are not affected. Per-call `model` subagents set it unless
+	 * `task.perCallModelFallbacks` is `runtime`.
 	 */
 	disableModelFallback?: boolean;
+	/** Never promote to a larger-context model; implied by {@link disableModelFallback}. Per-call `model` subagents set it. */
+	disableContextPromotion?: boolean;
+	/**
+	 * The only retry fallback chain the session walks, instead of the chains its model, role or
+	 * provider would select, and only after a failed request: usage-aware and missing-credential
+	 * fallback stay off. Per-call `model` subagents pin their `subagent:<id>` chain.
+	 */
+	exclusiveRetryFallbackRole?: string;
 	/** Never opt requests into a provider's optional server-side model fallback. Per-call `model` subagents set it. */
 	disableServerSideFallback?: boolean;
 	/** Thinking selector. Default: from settings, else unset */
@@ -5965,6 +5974,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			thinkingLevelCeiling: options.thinkingLevelCeiling,
 			assertDispatchModel: options.assertDispatchModel,
 			disableModelFallback: options.disableModelFallback,
+			disableContextPromotion: options.disableContextPromotion,
+			exclusiveRetryFallbackRole: options.exclusiveRetryFallbackRole,
 			initialRetryFallback,
 			deferRetryFallbackValidation: options.deferRetryFallbackValidation,
 			prewalk,

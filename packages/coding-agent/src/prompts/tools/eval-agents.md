@@ -20,7 +20,7 @@ await agent(prompt, { agent?, label?, schema?, schemaMode?, isolated?, apply?, m
 {% endif %}
     - An agent's `task.agentModelOverrides` entry or user-chosen effort conflicts with it.
     - Unavailable → stop and report; NEVER substitute another.
-    - Every request requires an approved model; retry fallback, context promotion and prewalk are off.
+    - Every request requires an approved model; context promotion and prewalk are off, and retry fallback only reaches approved models the operator chained to it.
 {% endif %}
   - `schema` overrides agent/session schemas.
   - `{% if py %}schema_mode{% else %}schemaMode{% endif %}`: "permissive" warns after retries, "strict" fails; omitted → session setting, else "permissive".
