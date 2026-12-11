@@ -1,13 +1,22 @@
 import { afterEach, beforeEach, expect, it } from "bun:test";
 import * as fs from "node:fs/promises";
+import { Agent, type AgentTool } from "@oh-my-pi/pi-agent-core";
+import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
+import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { AsyncJobManager } from "../src/async";
 import { Settings } from "../src/config/settings";
+import { ModelRegistry } from "../src/config/model-registry";
 import type { ToolSession } from "../src/tools";
 import { BashTool } from "../src/tools/bash";
 import { releaseShellSessions } from "../src/exec/bash-executor";
 import { runEvalShell } from "../src/eval/shell-bridge";
+import { AgentSession } from "../src/session/agent-session";
+import { AuthStorage } from "../src/session/auth-storage";
+import { convertToLlm, type CustomMessage } from "../src/session/messages";
+import { SessionManager } from "../src/session/session-manager";
 import { WriteTool } from "../src/tools/write";
+import { toolCallResponse } from "./helpers/agent-session-8";
 
 let dir: TempDir;
 let manager: AsyncJobManager;
@@ -141,6 +150,71 @@ it("in an external host, a finite-timeout `&` child holds the run (#22422)", asy
 	await job.promise;
 	expect(job.status).toBe("completed");
 	expect(await Bun.file(dir.join("marker")).exists()).toBe(true);
+});
+
+it("delivers a finite-timeout `&` job's result through AgentSession in an external host (#22422)", async () => {
+	// The reported failure: in `-p --wait-async`/RPC the job's result registered as a
+	// passive delivery and was cleared at idle, never reaching the model. A finite
+	// deadline holds the run, so the async-result wakes a follow-up turn instead.
+	const MODEL = getBundledModel("anthropic", "claude-sonnet-4-5");
+	if (!MODEL) throw new Error("expected bundled anthropic/claude-sonnet-4-5");
+	const authStorage = await AuthStorage.create(":memory:");
+	try {
+		authStorage.keys.setRuntime("anthropic", "test-key");
+		const settings = Settings.isolated({ "compaction.enabled": false, "retry.enabled": false });
+		const modelRegistry = new ModelRegistry(authStorage, undefined, { settings });
+		let calls = 0;
+		const mock = createMockModel({
+			handler: () => {
+				calls++;
+				if (calls === 1) {
+					return toolCallResponse("bash", { command: "(echo delivered > marker; sleep 0.8) & sleep 0.2", timeout: 5 }, "call_bash");
+				}
+				return { content: ["ack"] };
+			},
+		});
+		const toolSession: ToolSession = { ...session(), getAgentId: () => "Main" };
+		const bash = new BashTool(toolSession) as unknown as AgentTool;
+		const agentSession = new AgentSession({
+			agent: new Agent({
+				getApiKey: () => "test-key",
+				initialState: { model: MODEL, systemPrompt: ["Test"], tools: [bash] },
+				convertToLlm,
+				streamFn: mock.stream,
+			}),
+			sessionManager: SessionManager.inMemory(dir.path()),
+			settings,
+			modelRegistry,
+			agentId: "Main",
+			toolRegistry: new Map([["bash", bash]]),
+			asyncJobManager: manager,
+		});
+		try {
+			await agentSession.prompt("start the background job");
+			// The turn ends while the child still runs; its completion must wake the
+			// run rather than be dropped. Wait out delivery and the resumed run.
+			await manager.waitForOwnerJobs("Main", { excludeSuppressed: true });
+			await manager.drainDeliveries({ filter: { ownerId: "Main" } });
+			await agentSession.waitForRunEnd();
+			expect(mock.calls.length).toBeGreaterThanOrEqual(2);
+			const followUpText = mock.calls
+				.slice(1)
+				.flatMap(call => call.context.messages)
+				.map(message => (typeof message.content === "string" ? message.content : ""))
+				.join("\n");
+			expect(followUpText).toContain("delivered");
+			const delivery = agentSession.agent.state.messages.find(
+				(message): message is CustomMessage => message.role === "custom" && message.customType === "async-result",
+			);
+			expect(delivery).toBeDefined();
+			expect(JSON.stringify(delivery)).toContain("delivered");
+			expect(await Bun.file(dir.join("marker")).exists()).toBe(true);
+		} finally {
+			await agentSession.dispose();
+		}
+	} finally {
+		authStorage.close();
+	}
 });
 
 it("publishes children of eval sh without substituting their status for the root's", async () => {
