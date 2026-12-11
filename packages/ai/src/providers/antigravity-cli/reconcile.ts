@@ -190,12 +190,9 @@ export function replayPrompt(replay: readonly Message[]): ContentBlock[] {
 			break;
 		}
 	}
-	let latestActiveInput = -1;
-	let activeTask = -1;
+	// The agent loop accumulates a running turn's task and steering, so each still constrains it.
 	for (let index = activeRangeStart; index < split; index++) {
-		const message = history[index]!;
-		if (isInputMessage(message) && !isHistorySummary(message)) latestActiveInput = index;
-		if (activeTask < 0 && message.role === "user" && !isHistorySummary(message)) activeTask = index;
+		if (isInputMessage(history[index]!) && !isHistorySummary(history[index]!)) pinned.add(index);
 	}
 	// Without a new user message, the latest user task is still the request. Compaction may have
 	// replaced it with a summary, which then holds the only copy.
@@ -208,8 +205,6 @@ export function replayPrompt(replay: readonly Message[]): ContentBlock[] {
 	if (input.length > 0 && activeRangeStart === split) {
 		pinned.add(split - 1);
 	}
-	if (latestActiveInput >= 0) pinned.add(latestActiveInput);
-	if (activeTask >= 0) pinned.add(activeTask);
 
 	const callOwner = new Map<string, number>();
 	const resultIndices = new Map<number, number[]>();
