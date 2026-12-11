@@ -13,7 +13,7 @@
 - Opt-in `providers.webSearchProviderChoice` lets the model pick one search engine from your configured web chain per `web_search` call; a picked engine fails instead of falling back ([#21775](https://github.com/can1357/oh-my-pi/pull/21775) by [@Xytronix](https://github.com/Xytronix))
 - Viewing a subagent shows the shared context its batch was spawned with above its assignment, folded until you expand it (subagents spawned from now on)
 - **Live tangents in Tern**: a running `/tan` shows as a card at the end of the chat while you keep talking to the main agent: the call it is running, or the last lines it thinks or writes. Once it finishes, the card shows its report in full with its time, tokens and cost. Click the card's header to message the tangent from the composer; its answer lands as a card of its own.
-- New `disabledModels` deny-list setting hides individual models from the picker and blocks them from role, fallback, and CLI selection, complementing the `enabledModels` allow-list. Patterns use the same selector syntax, evaluate in order (`!` re-enables exceptions), and take precedence over `enabledModels`.
+- New `disabledModels` deny-list setting hides individual models from the picker and blocks them from role, fallback, and CLI selection, complementing the `enabledModels` allow-list. Patterns use the same selector syntax, evaluate in order (`!` re-enables exceptions), and take precedence over `enabledModels` ([#22533](https://github.com/can1357/oh-my-pi/pull/22533) by [@Golden0Voyager](https://github.com/Golden0Voyager))
 
 ### Changed
 
