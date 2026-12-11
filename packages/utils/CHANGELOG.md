@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- `.editorconfig` files that set `indent_style`, `indent_size` or `tab_width` to `unset` now clear the inherited value instead of keeping it ([#22590](https://github.com/can1357/oh-my-pi/pull/22590) by [@sarankumar1325](https://github.com/sarankumar1325)).
+
 ## [19.5.1] - 2026-12-11
 
 ### Fixed
