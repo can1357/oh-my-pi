@@ -26,6 +26,9 @@ export interface CompiledFamily {
 	priority: number;
 }
 
+/** One compiled tier rule (glob pre-lowercased), e.g. a GPT tier inside a revision. Same shape as a family. */
+export type CompiledTier = CompiledFamily;
+
 /** One compiled revision-extraction prefix (pre-lowercased). */
 export interface CompiledRevisionPrefix {
 	prefix: string;
@@ -62,11 +65,12 @@ export type CompiledIdentityOverride = CompiledIdentityOverrideFields &
 		  }
 	);
 
-/** One compiled model class: matchers, families, revision rules, overrides. */
+/** One compiled model class: matchers, families, tiers, revision rules, overrides. */
 export interface CompiledClass {
 	id: string;
 	matchers: CompiledMatcher[];
 	families: CompiledFamily[];
+	tiers: CompiledTier[];
 	revisionPrefixes: CompiledRevisionPrefix[];
 	skipBare: string[];
 	overrides: CompiledIdentityOverride[];
@@ -856,6 +860,8 @@ export interface ModelIdentity {
 	class: string;
 	/** Product family within the class, when classified. */
 	family?: string;
+	/** Tier inside the family's revision, when the class declares tier rules (GPT `luna`, `sol`, `astra`, `terra`). */
+	tier?: string;
 	/** Canonical `major.minor.patch`, when extracted. */
 	revision?: string;
 	/** Effort tier collapsed out of the id, when the id was an effort variant. */

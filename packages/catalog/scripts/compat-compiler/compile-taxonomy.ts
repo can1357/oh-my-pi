@@ -61,7 +61,8 @@ function parseMatcher(node: KdlNodeView): CompiledMatcher {
 	return matcher;
 }
 
-function parseFamily(node: KdlNodeView): CompiledFamily {
+/** A `family` or `tier` rule: one id, a glob, and an optional priority. */
+function parseGlobRule(node: KdlNodeView): CompiledFamily {
 	validateProps(node, ["glob", "priority"]);
 	const args = positionalStrings(node);
 	const glob = propString(node, "glob");
@@ -157,13 +158,15 @@ function parseClass(node: KdlNodeView): CompiledClass {
 		id: args[0],
 		matchers: [],
 		families: [],
+		tiers: [],
 		revisionPrefixes: [],
 		skipBare: [],
 		overrides: [],
 	};
 	for (const child of node.children) {
 		if (MATCHER_KINDS[child.name]) cls.matchers.push(parseMatcher(child));
-		else if (child.name === "family") cls.families.push(parseFamily(child));
+		else if (child.name === "family") cls.families.push(parseGlobRule(child));
+		else if (child.name === "tier") cls.tiers.push(parseGlobRule(child));
 		else if (child.name === "revision") parseRevisionRule(child, cls);
 		else if (child.name === "override") cls.overrides.push(parseOverride(child));
 		else unexpected(child, "class");

@@ -32,6 +32,38 @@ class "openai" {
 	// Spark is its own Codex lane (independent meter, own context budget).
 	family "codex-spark" glob="*codex-spark*" priority=20
 
+	// GPT tiers name a product tier by its token after a `-` or `.`. Globs match the bare id (routing prefixes such as `team-sol/` are already stripped), and they do not require a `gpt-` start, so `chatgpt-` and `openai.gpt-` ids keep their tier.
+	tier "luna" glob="*-luna"
+	tier "luna" glob="*-luna-*"
+	tier "luna" glob="*-luna.*"
+	tier "luna" glob="*.luna"
+	tier "luna" glob="*.luna-*"
+	tier "luna" glob="*.luna.*"
+	tier "sol" glob="*-sol"
+	tier "sol" glob="*-sol-*"
+	tier "sol" glob="*-sol.*"
+	tier "sol" glob="*.sol"
+	tier "sol" glob="*.sol-*"
+	tier "sol" glob="*.sol.*"
+	tier "astra" glob="*-astra"
+	tier "astra" glob="*-astra-*"
+	tier "astra" glob="*-astra.*"
+	tier "astra" glob="*.astra"
+	tier "astra" glob="*.astra-*"
+	tier "astra" glob="*.astra.*"
+	tier "terra" glob="*-terra"
+	tier "terra" glob="*-terra-*"
+	tier "terra" glob="*-terra.*"
+	tier "terra" glob="*.terra"
+	tier "terra" glob="*.terra-*"
+	tier "terra" glob="*.terra.*"
+	tier "cyber" glob="*-cyber"
+	tier "cyber" glob="*-cyber-*"
+	tier "cyber" glob="*-cyber.*"
+	tier "cyber" glob="*.cyber"
+	tier "cyber" glob="*.cyber-*"
+	tier "cyber" glob="*.cyber.*"
+
 	revision prefix="chatgpt-"
 	revision prefix="gpt-" anywhere=#true
 	revision prefix="o"

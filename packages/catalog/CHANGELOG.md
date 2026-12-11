@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Gemini 4 Argon now reports the `argon` family from `classifyModel()` instead of no family ([#16849](https://github.com/can1357/oh-my-pi/issues/16849), [#21391](https://github.com/can1357/oh-my-pi/pull/21391) by [@JamieJ5926](https://github.com/JamieJ5926))
+
 ### Fixed
 
 - Google AI Ultra sessions now keep up to 200 images per request and full 80-frame snapcompact archives at their measured 1,089-token per-image billing rate ([#22388](https://github.com/can1357/oh-my-pi/pull/22388) by [@will-bogusz](https://github.com/will-bogusz))
