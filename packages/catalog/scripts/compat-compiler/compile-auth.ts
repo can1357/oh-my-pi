@@ -395,6 +395,14 @@ function validation(node: KdlNodeView): CompiledAuthValidation {
 			if (propString(node, "headers-hook") !== undefined) result.headersHook = hookName(node, "headers-hook");
 			return result;
 		}
+		case "systemone":
+			leaf(node, ["url", "model", "label", "optional", "trust-forbidden"]);
+			return {
+				kind,
+				...common,
+				url: requiredProp(node, "url"),
+				model: requiredProp(node, "model"),
+			};
 		default:
 			return malformed(node);
 	}

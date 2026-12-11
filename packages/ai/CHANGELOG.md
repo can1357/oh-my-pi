@@ -10,6 +10,8 @@
 
 - Google AI Ultra usage now reports one shared monthly allowance per account, with each model's share of usage.
 - `resolveModelServiceTier` degrades an `ultrafast` family selection to `priority` on a model that cannot send Ultrafast but realizes Fast
+- Set `StreamOptions.dumpRefusals` to save each request Anthropic refuses, with the reply streamed before the refusal (stop details and request id included), to `~/.omp/logs/http-400-requests/`; the error message gives the file's path. The refused message and its dump include a payload-free timeline of the events observed for that response, even on long streams. The request dump itself still contains private request and reply content.
+- Added the `subq-systemone` judgment API for SubQ Snap, encoding images as `{ mediaType, base64 }` objects, and a `systemone` API-key validation probe for providers whose model listing is public ([#21959](https://github.com/can1357/oh-my-pi/pull/21959) by [@pbondoer](https://github.com/pbondoer))
 
 ### Fixed
 

@@ -2613,6 +2613,24 @@ Provider-specific overrides in `packages/catalog/src/compat/rules/providers/zhip
 - **Discovery replacement**: Successful authoritative discovery replaces fallback provider rows rather than retaining retired seed models.
 - Runtime manager: `singularityApiTechModelManagerOptions` in `packages/catalog/src/provider-models/openai-compat.ts`.
 
+## SubQ (`subq`)
+
+### Special casings
+
+- Savant chat models use `openai-completions` at `https://api.subq.ai/v1`. The host fixes temperature at 1, always reasons, returns its trace on `message.reasoning`, and takes `reasoning_effort` values `low`, `high`, and `max` (`minimal`/`medium`/`xhigh` are aliases). Sampling controls and forced tool choice are off.
+- Snap decision models use `subq-systemone` at `POST https://api.subq.ai/v1/systemone`: the System One body with top-level images as `{ mediaType, base64 }` objects. Snap 1.3 and later take 16 images and 256 questions; the retired ids it routes keep 4 images and 128 questions.
+
+### Auth & usage
+
+- Login kind `api-key` is declared in `packages/catalog/src/compat/rules/auth/subq.kdl`. Environment keys: `SUBQ_API_KEY`. Validation uses `systemone` against `subq-snap-latest` because `GET /v1/models` is public and a models-endpoint probe would accept any string.
+
+### Catalog model handling
+
+- **Provider entry (`subq`)**: `packages/catalog/src/compat/rules/providers/subq.kdl` declares default model `subq-savant-1.4`. Environment keys: `SUBQ_API_KEY`.
+- **Authored seeds**: `subq-savant-1.4`, `subq-savant-latest`, `subq-snap-1.3`, `subq-snap-latest`; bundle policy `always`. Snap rows carry no output budget because decisions return typed answers, not completion tokens.
+- **Discovery**: `GET /v1/models` lists the key-scoped roster. `api-routes provider="subq"` in `runtime/behavior.kdl` sends `subq-snap-*` to `subq-systemone`; a successful keyed fetch is authoritative. A configured `providers.subq.baseUrl` moves discovery and every row, with Snap rooted beside the chat endpoint's `/v1`.
+- Runtime manager: `subqModelManagerOptions` in `packages/catalog/src/provider-models/special.ts`.
+
 ## TypeSafe (`typesafe`)
 
 ### Special casings
