@@ -8,7 +8,7 @@
 
 ### Fixed
 
-- HTML session exports now show Python code and output in the transcript and let you preview and search the code in the sidebar.
+- HTML session exports now show Python code and output in the transcript and let you preview and search the code in the sidebar ([#22531](https://github.com/can1357/oh-my-pi/pull/22531) by [@Epiphany-Leave](https://github.com/Epiphany-Leave)).
 
 ## [19.4.11] - 2026-12-10
 
