@@ -207,6 +207,13 @@ export type SystemPromptRebuilder = (
 	toolCommands: ToolCommandState | undefined,
 ) => Promise<BuildSystemPromptResult>;
 
+/** Session-local skill visibility retained across a warm park/revive. */
+export interface SkillVisibilitySnapshot {
+	readonly hiddenNames: ReadonlySet<string>;
+	/** May lag behind live visibility until the base prompt is rebuilt. */
+	readonly promptHiddenNames: ReadonlySet<string>;
+}
+
 interface SessionToolsOptions {
 	autoApprove?: boolean;
 	toolRegistry?: Map<string, AgentTool>;
@@ -245,6 +252,7 @@ interface SessionToolsOptions {
 	/** Tool catalog the initial base prompt renders ({@link BuildSystemPromptResult.toolCatalog}). */
 	systemPromptToolCatalog?: RenderedToolCatalog;
 	skills?: Skill[];
+	initialSkillVisibility?: SkillVisibilitySnapshot;
 	explicitSkills?: Skill[];
 	skillWarnings?: SkillWarning[];
 	skillsSettings?: SkillsSettings;
@@ -663,9 +671,9 @@ export class SessionTools {
 	/** Explicit `skillPaths` skills, re-added to every discovery so a reload keeps them. */
 	#explicitSkills: Skill[];
 	/** Skill names extensions hid from the listing (`ctx.hideSkill`); replaced, never mutated, on change. */
-	#hiddenSkillNames: ReadonlySet<string> = new Set();
+	#hiddenSkillNames: ReadonlySet<string>;
 	/** {@link #hiddenSkillNames} as the last committed system prompt rendered it. */
-	#promptHiddenSkillNames: ReadonlySet<string> = this.#hiddenSkillNames;
+	#promptHiddenSkillNames: ReadonlySet<string>;
 	/** The skill rediscovery in flight, shared by concurrent misses (see {@link shareSkillRediscovery}). */
 	#skillsRediscovery: Promise<readonly Skill[]> | undefined;
 	/** Earliest time (ms since epoch) a name no loaded skill owns may start another rediscovery. */
@@ -724,6 +732,8 @@ export class SessionTools {
 				: undefined;
 		this.#skills = options.skills ?? [];
 		this.#promptSkills = this.#skills;
+		this.#hiddenSkillNames = options.initialSkillVisibility?.hiddenNames ?? new Set();
+		this.#promptHiddenSkillNames = options.initialSkillVisibility?.promptHiddenNames ?? this.#hiddenSkillNames;
 		this.#skillWarnings = options.skillWarnings ?? [];
 		this.#skillsSettings = options.skillsSettings;
 		this.#skillsReloadable = options.skillsReloadable ?? true;
@@ -838,6 +848,11 @@ export class SessionTools {
 	/** Skill names extensions hid from the `<skills>` listing and skill notices; still loadable. */
 	get hiddenSkillNames(): ReadonlySet<string> {
 		return this.#hiddenSkillNames;
+	}
+
+	snapshotSkillVisibility(): SkillVisibilitySnapshot | undefined {
+		if (this.#hiddenSkillNames.size === 0 && this.#promptHiddenSkillNames.size === 0) return undefined;
+		return { hiddenNames: this.#hiddenSkillNames, promptHiddenNames: this.#promptHiddenSkillNames };
 	}
 
 	/**

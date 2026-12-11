@@ -13,6 +13,7 @@
 
 ### Fixed
 
+- Waking a parked subagent in the same process no longer brings hidden skills back into its prompt.
 - `/ultrafast` and a configured `ultrafast` tier now fall back to Fast on models such as GPT-6.3 Astra. `/ultrafast` reports the fallback instead of saying Ultrafast is enabled.
 - rejected `/fast` and `/ultrafast` commands now fail instead of reporting success to ACP hosts
 - Removed `KEY=value` environment-assignment guessing from pasted secret detection; pasting now flags only known credential patterns, connection-URL passwords, and standalone high-entropy tokens.

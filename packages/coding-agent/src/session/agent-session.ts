@@ -649,7 +649,12 @@ import { sessionTreeAiu, sumSubagentTreeCost } from "../modes/agent-hub-runtime"
 import type { AgentCostSnapshot, AgentTreeSpend } from "../modes/view-model/overlays/agent-hub-projection";
 import { registerPersistedSubagents } from "../registry/persisted-agents";
 import type { SessionObserverRegistry } from "../task/session-observer-registry";
-import { promptDigestOfEntry, SessionTools, type SessionToolsHost } from "./session-tools";
+import {
+	promptDigestOfEntry,
+	SessionTools,
+	type SessionToolsHost,
+	type SkillVisibilitySnapshot,
+} from "./session-tools";
 import { resolveWebsocketPreference } from "./settings-stream-fn";
 import { ToolChoiceQueue } from "./tool-choice-queue";
 import { planTurnPersistence, sameMessageContent, sessionMessagePersistenceKey } from "./turn-persistence";
@@ -3307,6 +3312,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			systemPromptSources: config.systemPromptSources,
 			systemPromptToolCatalog: config.systemPromptToolCatalog,
 			skills: config.skills,
+			initialSkillVisibility: config.initialSkillVisibility,
 			explicitSkills: config.explicitSkills,
 			skillWarnings: config.skillWarnings,
 			skillsSettings: config.skillsSettings,
@@ -13635,6 +13641,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** Skill names extensions hid from the `<skills>` listing and skill notices; still loadable. */
 	get hiddenSkillNames(): ReadonlySet<string> {
 		return this.#tools.hiddenSkillNames;
+	}
+
+	/** @internal Carries skill visibility into a warm revival of this session. */
+	snapshotSkillVisibility(): SkillVisibilitySnapshot | undefined {
+		return this.#tools.snapshotSkillVisibility();
 	}
 
 	/** Hide (`hidden`) or show skill `name` in the listing, for this session only (`ctx.hideSkill`). */
