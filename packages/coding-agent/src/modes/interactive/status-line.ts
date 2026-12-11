@@ -47,7 +47,7 @@ import {
 	type CodexResetUsageSnapshot,
 	detectCodexResetFireworks,
 } from "../view-model/overlays/codex-reset-fireworks";
-import { codexResetSnapshot, quotaFromReports } from "./status-quota";
+import { advisorUsageFromReports, codexResetSnapshot, quotaFromReports } from "./status-quota";
 
 /** Least time between the starts of two git/jj reads asked for by run starts, turn ends and user commands. */
 const VCS_READ_INTERVAL_MS = 5_000;
@@ -145,6 +145,7 @@ export class SessionStatusLine implements StatusLineModel {
 	readonly #autoCompact = signal(true);
 	readonly #vcs = signal<VcsSnapshot | undefined>(undefined);
 	readonly #quota = signal<StatusFacts["quota"]>(undefined);
+	readonly #advisorUsage = signal<StatusFacts["advisorUsage"]>(undefined);
 
 	#session: StatusSession;
 	#focusedAgentId: string | undefined;
@@ -631,6 +632,7 @@ export class SessionStatusLine implements StatusLineModel {
 			unsubscribeEvents();
 		};
 		this.#quota.set(undefined);
+		this.#advisorUsage.set(undefined);
 		this.#usageKey = "";
 	}
 
@@ -822,6 +824,7 @@ export class SessionStatusLine implements StatusLineModel {
 			...(this.#awaiting() ? { awaitingAnswer: true } : {}),
 			...(this.#focusedAgentId === undefined ? { treePosition: this.#treePosition() } : {}),
 			...(this.#quota() ? { quota: this.#quota() } : {}),
+			...(this.#advisorUsage() ? { advisorUsage: this.#advisorUsage() } : {}),
 			hooks: [...this.#hooks()].sort(([a], [b]) => a.localeCompare(b)).map(([, text]) => text),
 		};
 	}
@@ -996,11 +999,16 @@ export class SessionStatusLine implements StatusLineModel {
 		const session = this.#session;
 		if (this.#disposed || !provider || !statusLineHost.canFetchUsageReports(session)) return;
 		const identity = statusLineHost.activeAccount(session, provider);
-		const key = [provider, modelId ?? "", JSON.stringify(identity ?? {})].join("\0");
+		const advisors = statusLineHost.getAdvisorUsageAccounts(session).map(account => ({
+			provider: account.provider,
+			identity: statusLineHost.activeAccount(session, account.provider),
+		}));
+		const key = [provider, modelId ?? "", JSON.stringify(identity ?? {}), JSON.stringify(advisors)].join("\0");
 		if (key !== this.#usageKey) {
 			this.#usageKey = key;
 			this.#usageFetchedAt = 0;
 			if (this.#quota.peek() !== undefined) queueMicrotask(() => this.#quota.set(undefined));
+			if (this.#advisorUsage.peek() !== undefined) queueMicrotask(() => this.#advisorUsage.set(undefined));
 		}
 		// A failed turn may have just recorded a usage limit (a retry-after block): refresh now, not at the TTL.
 		if (failedAt !== undefined && failedAt !== this.#usageFailedAt) {
@@ -1011,7 +1019,7 @@ export class SessionStatusLine implements StatusLineModel {
 		if (this.#usageInFlight || (this.#usageFetchedAt > 0 && Date.now() - this.#usageFetchedAt < ttl)) return;
 		this.#usageInFlight = true;
 		this.#usageTimer = setTimeout(
-			() => void this.#fetchUsage(session, key, { provider, modelId, identity }),
+			() => void this.#fetchUsage(session, key, { provider, modelId, identity }, advisors),
 			USAGE_START_DELAY_MS,
 		);
 		this.#usageTimer.unref?.();
@@ -1021,6 +1029,7 @@ export class SessionStatusLine implements StatusLineModel {
 		session: StatusSession,
 		key: string,
 		context: Parameters<typeof quotaFromReports>[1],
+		advisors: Parameters<typeof advisorUsageFromReports>[1],
 	): Promise<void> {
 		const sequence = ++this.#usageSequence;
 		const controller = new AbortController();
@@ -1042,6 +1051,7 @@ export class SessionStatusLine implements StatusLineModel {
 			if (sequence < this.#usageApplied) return;
 			this.#usageApplied = sequence;
 			this.#quota.set(quotaFromReports(reports, context, statusLineHost, Date.now()));
+			this.#advisorUsage.set(advisorUsageFromReports(reports, advisors, statusLineHost, Date.now()));
 			if (this.#focusedAgentId === undefined && Array.isArray(reports) && this.#onResetExpiryNotice) {
 				const notice = statusLineHost.resetExpiryNotice?.(session, reports, Date.now());
 				if (notice) this.#onResetExpiryNotice(notice);

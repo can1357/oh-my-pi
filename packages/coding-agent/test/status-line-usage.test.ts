@@ -1,7 +1,7 @@
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "bun:test";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { SessionStatusLine } from "@oh-my-pi/pi-coding-agent/modes/interactive/status-line";
-import { quotaFromReports } from "@oh-my-pi/pi-coding-agent/modes/interactive/status-quota";
+import { advisorUsageFromReports, quotaFromReports } from "@oh-my-pi/pi-coding-agent/modes/interactive/status-quota";
 import { statusLineHost } from "@oh-my-pi/pi-coding-agent/modes/status-line-host";
 import type { StatusQuota } from "@oh-my-pi/pi-coding-agent/ui/status/facts";
 import { effectiveStatusSettings, segmentView } from "@oh-my-pi/pi-coding-agent/ui/status/segments";
@@ -108,6 +108,59 @@ function opencodeGoReport(credentialId: number, weekly: number, monthly: number)
 		],
 	};
 }
+
+/** The `cost` segment for advisors on `providers`, whose usage is `reports`. */
+function advisorCostText(reports: object[], providers: string[], cost: number): string {
+	const accounts = providers.map(provider => ({ provider }));
+	const advisorUsage = advisorUsageFromReports(reports, accounts, statusLineHost, Date.now());
+	const advisorCost = cost > 0 ? { cost, usingSubscription: false } : undefined;
+	return (
+		segmentText(
+			"cost",
+			statusFacts({ ...(advisorUsage ? { advisorUsage } : {}), ...(advisorCost ? { advisorCost } : {}) }),
+		) ?? ""
+	);
+}
+
+describe("advisor usage in the cost segment", () => {
+	const reset = (ms: number) => ({ window: { resetsAt: Date.now() + ms } });
+	const reports = [
+		{
+			provider: "anthropic",
+			limits: [lim("5h", 0.42, {}, reset(HOUR / 2)), lim("7d", 0.63, {}, reset(141 * HOUR))],
+		},
+		{ provider: "openai-codex", limits: [lim("5h", 0.9)] },
+	];
+
+	it.each([
+		{ name: "instead of the imputed dollar amount", cost: 250.86 },
+		{ name: "when the imputed cost is zero", cost: 0 },
+	])("shows advisor 5h/7d limits $name", ({ cost }) => {
+		const content = advisorCostText(reports, ["anthropic"], cost);
+		for (const part of ["5h 42% (30m)", "7d 63% (5d 21h)", "(adv)"]) expect(content).toContain(part);
+		for (const part of ["$", "90%"]) expect(content).not.toContain(part);
+	});
+
+	it("falls back to the dollar amount for advisors with no quota endpoint", () => {
+		expect(advisorCostText([], ["openai"], 42.5)).toContain("$42.50 (adv)");
+	});
+
+	it("applies the session's usage reports to its advisors' own providers", async () => {
+		vi.useFakeTimers();
+		const line = statusLine(
+			statusSession({
+				model: { id: "gpt-5.6", provider: "openai-codex" },
+				fetchUsageReports: async () => reports,
+				getAdvisorUsageAccounts: () => [{ provider: "anthropic" }],
+			}),
+		);
+		line.facts();
+		vi.advanceTimersByTime(2_000);
+		await flushStatus();
+		expect(line.facts().quota?.fiveHour?.percent).toBe(90);
+		expect(line.facts().advisorUsage?.fiveHour?.percent).toBe(42);
+	});
+});
 
 describe("usage status-line segment", () => {
 	it("renders untiered five-hour and seven-day limits with their reset times", () => {

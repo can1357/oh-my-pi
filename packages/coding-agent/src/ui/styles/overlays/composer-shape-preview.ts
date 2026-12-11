@@ -68,6 +68,8 @@ export function composerShapePreviewRows(theme: Theme, id: string, width: number
 	const rows: string[] = [];
 	const top = shape.top?.(chrome);
 	if (top !== undefined) rows.push(top);
+	const statusOverflow = shape.overflow?.(chrome);
+	if (statusOverflow !== undefined) rows.push(statusOverflow);
 	rows.push(
 		...composerRowLines(shape, {
 			...chrome,

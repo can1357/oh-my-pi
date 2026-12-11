@@ -168,6 +168,12 @@ export interface StatusLineHost<TSession extends StatusLineSession = StatusLineS
 	activeAccount(session: TSession, provider: string): StatusAccountIdentity | undefined;
 	/** Usage refresh interval in milliseconds (`usage.refreshInterval`); `null` when polling is off. */
 	usageRefreshIntervalMs(): number | null;
+	/**
+	 * Advisor roster whose provider usage windows the cost segment may show
+	 * instead of the token-imputed dollar amount: one entry per live advisor.
+	 * Empty when no advisors run.
+	 */
+	getAdvisorUsageAccounts(session: TSession): readonly { provider: string; providerSessionId?: string }[];
 	canFetchUsageReports(session: TSession): boolean;
 	fetchUsageReports(session: TSession, signal: AbortSignal): Promise<unknown>;
 	resolveActiveRepo(cwd: string): ActiveRepoContext | null;

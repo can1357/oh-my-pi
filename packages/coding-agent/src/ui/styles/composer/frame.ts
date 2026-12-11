@@ -93,6 +93,8 @@ function paintComposer(node: UiNode, cx: PaintContext): Block {
 	const rows: string[] = [];
 	const top = shape.top?.(chrome);
 	if (top !== undefined) rows.push(top);
+	const statusOverflow = shape.overflow?.(chrome);
+	if (statusOverflow !== undefined) rows.push(statusOverflow);
 	let cursor: Cell | undefined;
 	const fieldRows = block.rows.length > 0 ? block.rows : [""];
 	const imeSafeCursorTail = term.imeSafeCursor === true && shape.sideBorders;

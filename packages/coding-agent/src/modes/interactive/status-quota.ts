@@ -9,7 +9,7 @@
  */
 import { RETRY_AFTER_WINDOW_ID, type UsageReport, usageSubscriptionPlan } from "@oh-my-pi/pi-ai";
 import { summarizeUsageResetCredits } from "../../session/usage-display";
-import type { StatusQuota } from "../../ui/status/facts";
+import type { StatusAdvisorUsage, StatusQuota } from "../../ui/status/facts";
 import type { CodexResetUsageSnapshot } from "../view-model/overlays/codex-reset-fireworks";
 import type { StatusAccountIdentity, StatusLineHost } from "../view-model/status-line/host";
 
@@ -244,6 +244,60 @@ function limitedAccountsOf(
 	return firstFreeAt === undefined
 		? { count, total }
 		: { count, total, resetMinutes: Math.round((firstFreeAt - now) / 60_000) };
+}
+
+/**
+ * The advisors' 5h/7d windows, the worst across their accounts. Untiered
+ * windows win over tiered ones; each advisor provider's own active account
+ * filters the reports.
+ */
+export function advisorUsageFromReports(
+	reports: unknown,
+	accounts: readonly { readonly provider: string; readonly identity?: StatusAccountIdentity }[],
+	host: Pick<StatusLineHost, "limitMatchesActiveAccount">,
+	now: number,
+): StatusAdvisorUsage | undefined {
+	if (!Array.isArray(reports) || accounts.length === 0) return undefined;
+	const identities = new Map(accounts.map(account => [account.provider, account.identity]));
+	const windows: Record<"5h" | "7d", WindowCandidate[]> = { "5h": [], "7d": [] };
+	const untiered: Record<"5h" | "7d", WindowCandidate[]> = { "5h": [], "7d": [] };
+	for (const report of reports) {
+		if (!isUsageReport(report) || !identities.has(report.provider)) continue;
+		const identity = identities.get(report.provider);
+		for (const limit of report.limits) {
+			if (!limit?.scope || !limit.amount) continue;
+			if (identity && !host.limitMatchesActiveAccount(report, limit, identity)) continue;
+			const fraction = limit.amount.usedFraction;
+			if (typeof fraction !== "number") continue;
+			const durationMs = typeof limit.window?.durationMs === "number" ? limit.window.durationMs : undefined;
+			const windowClass = windowClassOf(limit.scope.windowId, durationMs, false);
+			if (windowClass !== "5h" && windowClass !== "7d") continue;
+			const resetsAt = typeof limit.window?.resetsAt === "number" ? limit.window.resetsAt : undefined;
+			const candidate: WindowCandidate = { windowClass, fraction, resetsAt };
+			windows[windowClass].push(candidate);
+			if (!limit.scope.tier) untiered[windowClass].push(candidate);
+		}
+	}
+	const worst = (windowClass: "5h" | "7d"): WindowCandidate | undefined => {
+		const pool = untiered[windowClass].length > 0 ? untiered[windowClass] : windows[windowClass];
+		return pool.reduce<WindowCandidate | undefined>(
+			(max, candidate) => (max && max.fraction >= candidate.fraction ? max : candidate),
+			undefined,
+		);
+	};
+	const until = (at: number | undefined, unitMs: number): number | undefined =>
+		at === undefined ? undefined : Math.max(0, Math.round((at - now) / unitMs));
+	const fiveHour = worst("5h");
+	const sevenDay = worst("7d");
+	if (!fiveHour && !sevenDay) return undefined;
+	return {
+		...(fiveHour
+			? { fiveHour: withReset(fiveHour.fraction * 100, "resetMinutes", until(fiveHour.resetsAt, 60_000)) }
+			: {}),
+		...(sevenDay
+			? { sevenDay: withReset(sevenDay.fraction * 100, "resetHours", until(sevenDay.resetsAt, 3_600_000)) }
+			: {}),
+	};
 }
 
 function withReset<K extends "resetMinutes" | "resetHours">(
