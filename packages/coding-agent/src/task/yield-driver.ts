@@ -34,19 +34,6 @@ export function isYieldItem(value: unknown): value is YieldItem {
 }
 
 /**
- * Whether a recorded yield ends the run. Once the last reminder has pinned `toolChoice` to `yield`
- * (`forcedFinal`), an incremental section satisfies the pin without terminating the run, so
- * re-prompting would loop forever: take the section as the final report it was asked for.
- */
-export function endsRunOnYield(
-	item: { type?: unknown; complete?: unknown; status?: unknown } | undefined,
-	forcedFinal: boolean,
-): boolean {
-	const incremental = Array.isArray(item?.type) && item.type.length > 0;
-	return !incremental || forcedFinal || item?.complete === true || item?.status === "aborted";
-}
-
-/**
  * Whether `message` is a background result that makes a `yield` recorded before it stale: the
  * session-injected async-result follow-up of at least one job that holds the run. A delivery of only
  * passive (observe-only) jobs, which never hold the run open, leaves the yield alone.

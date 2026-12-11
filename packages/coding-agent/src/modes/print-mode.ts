@@ -29,13 +29,13 @@ import { subprocessToolRegistry } from "../task/subprocess-tool-registry";
 import type { StructuredSubagentSchemaMode, YieldItem } from "../task/task-details";
 import {
 	endedByDeliberateStop,
-	endsRunOnYield,
 	isYieldItem,
 	MAX_YIELD_TOOL_ERRORS,
 	remindUntilYield,
 	supersedesYield,
 	toolResultText,
 } from "../task/yield-driver";
+import { endsRunOnYield } from "../task/yield-sections";
 import { resetYieldTurnState } from "../tools/yield";
 import { reconnectMcpManagerServer } from "../mcp/oauth-reauth";
 import {

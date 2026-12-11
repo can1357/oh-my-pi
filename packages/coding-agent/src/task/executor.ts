@@ -154,13 +154,7 @@ import { formatTaskResultSummary } from "./result-summary";
 import { subprocessToolRegistry } from "./subprocess-tool-registry";
 import { recordStepsSent, type StepProgress, type StepReportRoute, sendStepReport } from "./steps";
 import type { WorkPoolYieldItem } from "./workpool-yield";
-import {
-	endsRunOnYield,
-	MAX_YIELD_TOOL_ERRORS,
-	remindUntilYield,
-	supersedesYield,
-	toolResultText,
-} from "./yield-driver";
+import { MAX_YIELD_TOOL_ERRORS, remindUntilYield, supersedesYield, toolResultText } from "./yield-driver";
 import {
 	type AgentDefinition,
 	MAX_OUTPUT_BYTES,
@@ -183,7 +177,7 @@ import {
 } from "./task-details";
 import { yieldSectionShapes } from "./yield-assembly";
 import { assertPerCallModelApproved, PerCallModelError, type PerCallModelGrants } from "./model-approval";
-import { assembleYieldResult } from "./yield-sections";
+import { assembleYieldResult, endsRunOnYield } from "./yield-sections";
 import {
 	cfgTaskPrewalk,
 	cfgTaskAgentMcp,
@@ -2501,21 +2495,13 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 						}
 					}
 
-					// Check if the handler wants to terminate the session. A forced
-					// final yield terminates too: it was accepted as terminal above,
-					// and leaving the turn running would let the pinned model answer
-					// with another incremental section instead of finishing.
-					const wantsTerminate =
-						handler.shouldTerminate?.({
-							toolName: event.toolName,
-							toolCallId: event.toolCallId,
-							args: eventArgs,
-							result: event.result,
-							isError: event.isError,
-						}) === true;
-					const forcedFinalYield =
-						event.toolName === "yield" && yieldCalled && activeSession !== null && activeSession.forcedFinalYield;
-					endsRun = wantsTerminate || forcedFinalYield;
+					// A forced final yield ends the run too: leaving the turn running would let the
+					// pinned model answer with another incremental section instead of finishing.
+					const forcedFinalYield = activeSession !== null && activeSession.forcedFinalYield;
+					endsRun =
+						event.toolName === "yield" &&
+						!event.isError &&
+						endsRunOnYield(isRecord(event.result?.details) ? event.result.details : undefined, forcedFinalYield);
 					if (
 						endsRun &&
 						event.toolName === "yield" &&

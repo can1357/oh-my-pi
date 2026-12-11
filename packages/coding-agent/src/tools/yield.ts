@@ -21,6 +21,7 @@ import yieldSchemaRetryHint from "../prompts/tools/yield-schema-retry-hint.md" w
 import { isLocalAgentSession } from "../session/agent-session-handle";
 import { subprocessToolRegistry } from "../task/subprocess-tool-registry";
 import type { WorkPoolYieldItem } from "../task/workpool-yield";
+import { endsRunOnYield } from "../task/yield-sections";
 import type { ToolSession } from ".";
 import { earlierCalls, everyCall } from "./earlier-calls";
 import { buildOutputValidator, formatAllValidationIssues } from "./output-schema-validator";
@@ -502,9 +503,8 @@ export class YieldTool implements AgentTool<TSchema, YieldDetails> {
 	): Promise<AgentToolResult<YieldDetails>> {
 		signal?.throwIfAborted();
 		const result = this.#submit(params);
-		const { status, type, complete } = result.details;
-		const forcedFinalYield = this.#runEndsOnForcedYield();
-		if (status === "aborted" || !Array.isArray(type) || complete || forcedFinalYield) {
+		const { status, type } = result.details;
+		if (endsRunOnYield(result.details, this.#runEndsOnForcedYield())) {
 			// Returning this result can synchronously abort the batch in afterToolCall.
 			const earlier = earlierCalls(context, signal, everyCall);
 			if (earlier) {
@@ -826,18 +826,5 @@ subprocessToolRegistry.register<YieldDetails>("yield", {
 			complete: record.complete === true ? true : undefined,
 			schemaOverridden: record.schemaOverridden === true ? true : undefined,
 		};
-	},
-	shouldTerminate: event => {
-		if (event.isError) return false;
-		const details = event.result?.details;
-		if (!details || typeof details !== "object") return true;
-		const record = details as Record<string, unknown>;
-		if (record.complete === true) return true;
-		return !(
-			record.status === "success" &&
-			Array.isArray(record.type) &&
-			record.type.length > 0 &&
-			record.type.every(item => typeof item === "string")
-		);
 	},
 });

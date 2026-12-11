@@ -1,5 +1,6 @@
 import { expect, it } from "bun:test";
 import "@oh-my-pi/pi-coding-agent/tools/yield";
+import { endsRunOnYield } from "@oh-my-pi/pi-coding-agent/task/yield-sections";
 import { subprocessToolRegistry } from "@oh-my-pi/pi-coding-agent/task/subprocess-tool-registry";
 
 const handler = subprocessToolRegistry.getHandler("yield");
@@ -28,14 +29,12 @@ it("ignores a failed yield event even when its details look like a success", () 
 });
 
 it.each([
-	["untyped", { data: { ok: true } }, true],
-	["string-typed", { type: "summary" }, true],
-	["incremental (array type)", { data: { ok: true }, type: ["notes"] }, false],
-	["workpool-complete", { data: { ok: true }, type: ["review#2"], complete: true }, true],
-])("classifies a %s success completion as terminal=%p", (_label, details, terminal) => {
-	expect(handler?.shouldTerminate?.(yieldEvent({ status: "success", ...details }))).toBe(terminal);
-});
-
-it("does not terminate on a tool error without a result", () => {
-	expect(handler?.shouldTerminate?.({ toolName: "yield", toolCallId: "call", isError: true })).toBe(false);
+	["an untyped yield", { data: { ok: true } }, false, true],
+	["a string-typed yield", { type: "summary" }, false, true],
+	["an incremental yield", { type: ["notes"] }, false, false],
+	["an incremental yield under a forced final", { type: ["notes"] }, true, true],
+	["a workpool-completing incremental yield", { type: ["review#2"], complete: true }, false, true],
+	["an aborted incremental yield", { type: ["notes"], status: "aborted" }, false, true],
+])("%s", (_label, details, forcedFinal, ends) => {
+	expect(endsRunOnYield({ status: "success", ...details }, forcedFinal)).toBe(ends);
 });

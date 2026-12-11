@@ -341,6 +341,7 @@ import { isRegisteredLocalSession, registerLocalSession } from "../thread/sessio
 import { prewarmSubagentWorker } from "../thread/subagent-worker";
 import { SubagentSpawnSignal } from "../thread/subagent-spawn-signal";
 import type { WorkPoolYieldItem } from "../task/workpool-yield";
+import { endsRunOnYield } from "../task/yield-sections";
 import type { AgentDefinition } from "../task/types";
 import type { AgentOutputManager } from "../task/output-manager";
 import { spawnRootSessionId } from "../task/root-session";
@@ -15343,17 +15344,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	#isTerminalYieldToolResult(event: { toolName: string; isError?: boolean; result?: { details?: unknown } }): boolean {
 		if (event.toolName !== "yield" || event.isError) return false;
-		// The final reminder is outstanding: a section must end the run, or a pinned `toolChoice` repeats it.
-		if (this.forcedFinalYield) return true;
 		const details = event.result?.details;
-		if (!details || typeof details !== "object") return true;
-		const record = details as Record<string, unknown>;
-		return !(
-			record.status === "success" &&
-			Array.isArray(record.type) &&
-			record.type.length > 0 &&
-			record.type.every(item => typeof item === "string")
-		);
+		return endsRunOnYield(isRecord(details) ? details : undefined, this.forcedFinalYield);
 	}
 
 	#markTerminalYieldToolCall(toolCallId: string): void {

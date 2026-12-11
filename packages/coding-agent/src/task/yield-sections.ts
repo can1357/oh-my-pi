@@ -1,6 +1,19 @@
 import type { YieldItem } from "./task-details";
 
 /**
+ * Whether a recorded yield ends the run: a terminal yield, an abort, a section that completes a
+ * workpool batch, or any section once the last reminder has pinned `toolChoice` to `yield`
+ * (`forcedFinal`).
+ */
+export function endsRunOnYield(
+	item: { type?: unknown; complete?: unknown; status?: unknown } | undefined,
+	forcedFinal: boolean,
+): boolean {
+	const incremental = Array.isArray(item?.type) && item.type.length > 0;
+	return !incremental || forcedFinal || item?.complete === true || item?.status === "aborted";
+}
+
+/**
  * Output-schema shape of each declared top-level property, keyed by incremental yield label.
  * `array` sections accumulate into a list (even a lone yield); `scalar` sections keep the
  * latest yield, since the schema admits exactly one value. Undeclared labels accumulate

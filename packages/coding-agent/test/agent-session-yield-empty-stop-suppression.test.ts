@@ -97,4 +97,23 @@ describe("AgentSession yield empty-stop suppression", () => {
 		expect(JSON.stringify(session.agent.state.messages.at(-1))).toContain("recovered");
 		expect(observerEvents).toEqual(["started", "agent_end:3", "finished:3"]);
 	});
+
+	it("ends the run on a yield that completes a workpool batch", async () => {
+		const { session, mock } = harness.create({
+			mock: { responses: [toolCallResponse("yield"), { content: ["trailing turn"] }] },
+			tools: [
+				stubTool("yield", async () => ({
+					content: [{ type: "text", text: "ok" }],
+					details: { status: "success", type: ["review#2"], complete: true },
+				})),
+			],
+			agent: { convertToLlm },
+			settings: { "retry.enabled": false, "todo.enabled": false },
+		});
+
+		await session.prompt("submit the last item");
+		await session.waitForIdle();
+
+		expect(mock.calls).toHaveLength(1);
+	});
 });
