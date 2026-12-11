@@ -57,6 +57,13 @@ describe("tool schema normalization", () => {
 		);
 	});
 
+	it("keeps the property map of a field named `properties` (#22536)", () => {
+		const closed = object({}, { additionalProperties: false });
+		const schema = object({ properties: closed, $defs: object({ properties: {} }) });
+		normalizeEmptySchemas(schema);
+		expect(schema).toEqual(object({ properties: closed, $defs: object({ properties: true }) }));
+	});
+
 	it("normalizes raw schemas while retaining defaults and integer bounds (#1179)", () => {
 		const range = { type: "integer", minimum: Number.MIN_SAFE_INTEGER, maximum: Number.MAX_SAFE_INTEGER };
 		const required = ["limit", "skip"];
