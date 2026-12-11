@@ -6,6 +6,8 @@ import { CliUsageError } from "./usage-error";
 /** Exit status of an `--output-schema` run that ended without a valid result. */
 export const OUTPUT_SCHEMA_NO_RESULT_EXIT_CODE = 4;
 
+export const OUTPUT_SCHEMA_MODE_REQUIRES_SCHEMA = "--output-schema-mode requires --output-schema.";
+
 /**
  * The `--output-schema` declaration (JTD or JSON Schema) of a launch, or undefined without the flag. A
  * value starting with `{` is inline JSON; anything else is a file path. Print mode delivers the result,
@@ -15,7 +17,7 @@ export const OUTPUT_SCHEMA_NO_RESULT_EXIT_CODE = 4;
 export async function resolveOutputSchema(args: Args, interactive: boolean, protocolMode: boolean): Promise<unknown> {
 	if (args.outputSchema === undefined) {
 		if (args.outputSchemaMode !== undefined) {
-			throw new CliUsageError("--output-schema-mode requires --output-schema.");
+			throw new CliUsageError(OUTPUT_SCHEMA_MODE_REQUIRES_SCHEMA);
 		}
 		return undefined;
 	}

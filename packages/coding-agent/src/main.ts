@@ -155,7 +155,11 @@ import type { LspStartupServerInfo } from "./tools";
 import { getChangelogPath, readLastChangelogVersion, resolveStartupChangelogForDisplay } from "./utils/changelog";
 import { EventBus } from "./utils/event-bus";
 import { resolveFirstLaunchPythonEvalWarning } from "./eval/startup-warning";
-import { OUTPUT_SCHEMA_NO_RESULT_EXIT_CODE, resolveOutputSchema } from "./cli/output-schema";
+import {
+	OUTPUT_SCHEMA_MODE_REQUIRES_SCHEMA,
+	OUTPUT_SCHEMA_NO_RESULT_EXIT_CODE,
+	resolveOutputSchema,
+} from "./cli/output-schema";
 import { CliUsageError } from "./cli/usage-error";
 import type * as GcAutoCompress from "./cli/gc-auto-compress";
 import { cfgGcAutoCompress } from "./cli/gc-settings";
@@ -1881,7 +1885,7 @@ export async function runRootCommand(
 		// Built-in schema flags are judged on the startup parse, as --goal and --restore are, so a bad schema exits
 		// before --fork or an import writes anything. An extension that registers the flag owns it: once extensions
 		// load, that takes the run out of schema mode (or, for the mode flag alone, back to the default mode).
-		let outputSchema = await resolveOutputSchema(parsedArgs, isInteractive, isProtocolMode);
+		const outputSchema = await resolveOutputSchema(parsedArgs, isInteractive, isProtocolMode);
 		// An argv prompt is settled only by the post-extension reparse; fail early only when unambiguous.
 		const autoPrintNeedsArgPrompt = autoPrint && pipedInput === undefined;
 		if (
@@ -2343,15 +2347,15 @@ export async function runRootCommand(
 		{
 			const ownedFlags = extensionFlagSink.getFlags();
 			if (ownedFlags.has("output-schema")) {
-				outputSchema = undefined;
-				parsedArgs.outputSchema = undefined;
-				parsedArgs.outputSchemaMode = undefined;
+				// Without the schema the built-in mode flag has nothing to qualify, as on a launch without extensions.
+				if (initialArgs.outputSchemaMode !== undefined && !ownedFlags.has("output-schema-mode")) {
+					throw new CliUsageError(OUTPUT_SCHEMA_MODE_REQUIRES_SCHEMA);
+				}
 				delete sessionOptions.outputSchema;
 				delete sessionOptions.outputSchemaMode;
 				delete sessionOptions.requireYieldTool;
-			} else if (ownedFlags.has("output-schema-mode")) {
-				parsedArgs.outputSchemaMode = undefined;
-				if (sessionOptions.outputSchema !== undefined) sessionOptions.outputSchemaMode = "strict";
+			} else if (ownedFlags.has("output-schema-mode") && sessionOptions.outputSchema !== undefined) {
+				sessionOptions.outputSchemaMode = "strict";
 			}
 		}
 		normalizeContinueSessionArgs(initialArgs, rawArgs);
