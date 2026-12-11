@@ -11,7 +11,7 @@
 - Google AI Ultra usage now reports one shared monthly allowance per account, with each model's share of usage.
 - `resolveModelServiceTier` degrades an `ultrafast` family selection to `priority` on a model that cannot send Ultrafast but realizes Fast
 - Set `StreamOptions.dumpRefusals` to save each request Anthropic refuses, with the reply streamed before the refusal (stop details and request id included), to `~/.omp/logs/http-400-requests/`; the error message gives the file's path. The refused message and its dump include a payload-free timeline of the events observed for that response, even on long streams. The request dump itself still contains private request and reply content.
-- Added the `subq-systemone` judgment API for SubQ Snap, encoding images as `{ mediaType, base64 }` objects, and a `systemone` API-key validation probe for providers whose model listing is public ([#21959](https://github.com/can1357/oh-my-pi/pull/21959) by [@pbondoer](https://github.com/pbondoer))
+- Added the `subq-systemone` judgment API for SubQ Snap, encoding images as `{ mediaType, base64 }` objects, and a `systemone` API-key validation probe for providers whose model listing is public ([#21959](https://github.com/can1357/oh-my-pi/pull/21959) by [@pbondoer](https://github.com/pbondoer), continued in [#22535](https://github.com/can1357/oh-my-pi/pull/22535) by [@abilliontokens](https://github.com/abilliontokens))
 
 ### Fixed
 
@@ -48,7 +48,7 @@
 - On macOS, resuming, forking, rewinding, or running `/btw` after Antigravity CLI exits now restores the saved conversation, even if it exceeds the transcript replay limit ([#22434](https://github.com/can1357/oh-my-pi/pull/22434) by [@wolfiesch](https://github.com/wolfiesch)).
 - Fixed an invalid schema for MCP tools with a parameter named `properties` that caused OpenAI Codex to reject every turn ([#22536](https://github.com/can1357/oh-my-pi/issues/22536)).
 - On macOS, resuming, forking, rewinding, or running `/btw` on an Antigravity CLI conversation whose `agy` process has exited now restores the saved conversation instead of replaying the whole transcript, which failed outright once the transcript passed the replay size limit ([#22434](https://github.com/can1357/oh-my-pi/pull/22434) by [@wolfiesch](https://github.com/wolfiesch))
-- SubQ Savant's encrypted reasoning traces (`rt1.…`) are no longer shown as thinking text: omp stores them as redacted thinking and replays them on the reasoning field, which SubQ decrypts back into its prompt
+- SubQ Savant's encrypted reasoning traces (`rt1.…`) are no longer shown as thinking text: omp stores them as redacted thinking and replays them on the reasoning field, which SubQ decrypts back into its prompt ([#22535](https://github.com/can1357/oh-my-pi/pull/22535) by [@abilliontokens](https://github.com/abilliontokens))
 
 ### Removed
 

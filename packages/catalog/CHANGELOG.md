@@ -12,6 +12,7 @@
 
 - Removed OpenRouter models that OpenRouter no longer serves: `openai/o3`, `openai/o3-pro`, `openai/gpt-5-pro`, `openai/gpt-5-nano:batch`, `tencent/hy3`, `tencent/hy4-preview` (use `tencent/hy4` or `tencent/hy4-flash`), and `particle-ai/particle-1:free` (use `particle-ai/particle-1`)
 - Added the native `subq` provider: Savant chat models on OpenAI Chat Completions, Snap decision models on the new `subq-systemone` judgment wire, key-scoped roster discovery, and `/login subq` API-key validation against the Decisions endpoint ([#21959](https://github.com/can1357/oh-my-pi/pull/21959) by [@pbondoer](https://github.com/pbondoer))
+- Added the native `subq` provider: Savant chat models on OpenAI Chat Completions, Snap decision models on the new `subq-systemone` judgment wire, key-scoped roster discovery, and `/login subq` API-key validation against the Decisions endpoint ([#21959](https://github.com/can1357/oh-my-pi/pull/21959) by [@pbondoer](https://github.com/pbondoer), continued in [#22535](https://github.com/can1357/oh-my-pi/pull/22535) by [@abilliontokens](https://github.com/abilliontokens))
 
 ### Fixed
 
