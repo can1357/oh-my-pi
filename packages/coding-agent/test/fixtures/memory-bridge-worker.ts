@@ -44,6 +44,8 @@ export interface MnemopiChildReport {
 /** Worker-side operations the test drives; each crosses to main as an async function. */
 export interface MemoryProbe {
 	hindsightChild(parent: HindsightSessionStateApi, fact: string, query: string): Promise<HindsightChildReport>;
+	/** Runs the alias's mental model search under `signal`, resolving to the failure message when it rejects. */
+	searchMentalModels(parent: HindsightSessionStateApi, query: string, signal: AbortSignal): Promise<string>;
 	mnemopiChild(parent: MnemopiSessionStateApi, fact: string): Promise<MnemopiChildReport>;
 	mnemopiForget(id: string): Promise<string>;
 }
@@ -70,26 +72,44 @@ function childSession(settings: Settings): AgentSession {
 	});
 }
 
+/** A Hindsight child session whose state aliases `parent`, started with its outbox under `agentDir`. */
+async function startHindsightAlias(parent: HindsightSessionStateApi, agentDir: string) {
+	const settings = Settings.isolated({
+		"memory.backend": "hindsight",
+		"hindsight.apiUrl": "http://hindsight.invalid",
+	});
+	const session = childSession(settings);
+	await hindsightBackend.start({
+		session,
+		settings,
+		modelRegistry,
+		agentDir,
+		taskDepth: 1,
+		parentHindsightSessionState: parent,
+	});
+	const alias = session.getHindsightSessionState();
+	if (!alias) throw new Error("hindsight alias was not installed");
+	return { session, settings, alias };
+}
+
 function buildProbe(): MemoryProbe {
 	let mnemopiChild: AgentSession | undefined;
 	return {
+		searchMentalModels: async (parent, query, signal) => {
+			await using outboxDir = await TempDir.create("memory-bridge-outbox-");
+			const { session, alias } = await startHindsightAlias(parent, outboxDir.path());
+			try {
+				await alias.searchMentalModels(query, undefined, signal);
+				return "resolved";
+			} catch (error) {
+				return error instanceof Error ? error.message : String(error);
+			} finally {
+				await session.dispose();
+			}
+		},
 		hindsightChild: async (parent, fact, query) => {
 			await using outboxDir = await TempDir.create("memory-bridge-outbox-");
-			const settings = Settings.isolated({
-				"memory.backend": "hindsight",
-				"hindsight.apiUrl": "http://hindsight.invalid",
-			});
-			const session = childSession(settings);
-			await hindsightBackend.start({
-				session,
-				settings,
-				modelRegistry,
-				agentDir: outboxDir.path(),
-				taskDepth: 1,
-				parentHindsightSessionState: parent,
-			});
-			const alias = session.getHindsightSessionState();
-			if (!alias) throw new Error("hindsight alias was not installed");
+			const { session, settings, alias } = await startHindsightAlias(parent, outboxDir.path());
 			// The retain/recall tools act on the session's own (alias) state.
 			await alias.enqueueRetain("worker-retain", [{ content: fact, context: "from worker" }]);
 			await alias.flushRetainQueue();

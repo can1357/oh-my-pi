@@ -5093,6 +5093,16 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				: requestedActiveToolNames.filter(name => !defaultInactiveToolNames.has(name))
 		).filter(name => !SPECIAL_TOOL_NAMES.has(name));
 		let initialToolNames = [...initialRequestedActiveToolNames];
+		// Match createTools' auto-inclusion, without treating the search as explicitly requested
+		// (which would pin it top-level instead of mounting it under bash).
+		if (
+			!restrictToolNames &&
+			explicitlyRequestedToolNames &&
+			builtInRegistryToolNames.has("search_mental_models") &&
+			!initialToolNames.includes("search_mental_models")
+		) {
+			initialToolNames.push("search_mental_models");
+		}
 
 		// Custom tools and extension-registered tools are always included
 		// unless the effective registry winner is hidden / defaultInactive. Restricted callers own the list.

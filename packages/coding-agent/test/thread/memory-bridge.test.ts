@@ -128,6 +128,42 @@ describe("memory thread service", () => {
 		parent.dispose();
 	});
 
+	it("aborts main's mental model search request when the worker alias's caller aborts", async () => {
+		const client = new HindsightApi({ baseUrl: "http://hindsight.invalid" });
+		const started = Promise.withResolvers<AbortSignal>();
+		const mainAborted = Promise.withResolvers<void>();
+		vi.spyOn(client, "searchMentalModels").mockImplementation((_bankId, _query, options) => {
+			const hang = Promise.withResolvers<never>();
+			const signal = options?.signal;
+			if (!signal) throw new Error("main received no abort signal");
+			signal.addEventListener("abort", () => {
+				mainAborted.resolve();
+				hang.reject(new Error("main search aborted"));
+			});
+			started.resolve(signal);
+			return hang.promise;
+		});
+		const parent = new HindsightSessionState({
+			sessionId: "parent-session",
+			client,
+			bankId: "main-bank",
+			recallTags: ["project:alpha"],
+			recallTagsMatch: "any",
+			config: loadHindsightConfig(Settings.isolated({ "hindsight.apiUrl": "http://hindsight.invalid" })),
+			session: parentSession,
+			banksSet: new Set(),
+		});
+		const controller = new AbortController();
+		const outcome = probe.searchMentalModels(parent, "deploy", controller.signal);
+		const seen = await started.promise;
+		expect(seen.aborted).toBe(false);
+		controller.abort();
+		await mainAborted.promise;
+		expect(seen.aborted).toBe(true);
+		expect(await outcome).toEqual(expect.any(String));
+		parent.dispose();
+	});
+
 	it("lands a worker Mnemopi alias's writes in main's live banks and reads them back", async () => {
 		await Promise.all([loadMnemopi(), loadMnemopiCore()]);
 		const parent = new MnemopiSessionState({

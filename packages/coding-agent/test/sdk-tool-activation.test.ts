@@ -944,6 +944,22 @@ describe("createAgentSession defaultInactive tool activation", () => {
 		expect(listed.getActiveToolNames()).toContain(hiddenTool.name);
 	});
 
+	it.each(["hidden", "defaultInactive"] as const)(
+		"does not auto-activate a %s mental-model search override",
+		async flag => {
+			const name = "search_mental_models";
+			const replacement = def(name, { label: "Replacement search", [flag]: true });
+			const session = await open({
+				settings: Settings.isolated({ "memory.backend": "hindsight", "hindsight.apiUrl": "http://127.0.0.1:1" }),
+				toolNames: ["bash"],
+				...(flag === "hidden" ? { customTools: [replacement] } : { extensions: [staticExt(replacement)] }),
+			});
+			expect(session.getToolByName(name)?.label).toBe(replacement.label);
+			expect(session.getEnabledToolNames()).not.toContain(name);
+			expect(mountedNames(session)).not.toContain(name);
+		},
+	);
+
 	it("keeps a hidden custom-tool winner inactive after a visible extension name collision", async () => {
 		const hiddenTool = def("colliding_hidden_tool", { label: "Hidden SDK Winner", hidden: true });
 		const session = await open({

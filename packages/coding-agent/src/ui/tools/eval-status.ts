@@ -106,6 +106,7 @@ const OP_ICONS: Readonly<Record<string, string>> = {
 	resolve: "tool.resolve",
 	recall: "tool.memory",
 	reflect: "tool.memory",
+	search_mental_models: "tool.memory",
 	retain: "tool.memory",
 	eval: "tool.eval",
 };
