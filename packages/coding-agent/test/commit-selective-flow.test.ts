@@ -1365,7 +1365,7 @@ describe("selective commit flow", () => {
 		draft.drop({ path: "a.ts" });
 
 		// A pathless grep reads the unread notes.txt first, so both changed files match and are selected.
-		expect(await draft.take({ grep: "marker" })).toBe("Selected 2 change line(s).");
+		expect(await draft.take({ grep: "marker" })).toBe("Selected 4 change line(s).");
 		expect(paths(draft)).toEqual(["a.ts", "notes.txt"]);
 	});
 
@@ -1378,7 +1378,9 @@ describe("selective commit flow", () => {
 		await fs.rm(repo.at("a[1].txt"));
 
 		// Read as a glob, `a[1].txt` matches a1.txt: resolving the name again after the read selected that file.
-		await expect(draft.take({ path: "a[1].txt" })).rejects.toThrow(/No changed path matches/);
+		await expect(draft.take({ path: "a[1].txt" })).rejects.toThrow(
+			/changed from file to absent since the draft was made; redraft/,
+		);
 		expect(draft.selection()).toEqual([]);
 	});
 
