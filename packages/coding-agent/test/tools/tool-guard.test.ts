@@ -588,7 +588,7 @@ describe("tool guard", () => {
 			hasUI: false,
 			skills: [],
 			getSessionFile: () => null,
-			settings: Settings.isolated({ "async.enabled": false, "bashInterceptor.enabled": false }),
+			settings: Settings.isolated({ "bashInterceptor.enabled": false }),
 			getClientBridge: () => undefined,
 		} as unknown as ToolSession);
 		// `execute` takes the bash tool's own input type; the guard never runs it, it reads its name and directory.
