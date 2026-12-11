@@ -200,4 +200,38 @@ describe("read summary", () => {
 		expect(gapRows).toHaveLength(20);
 		expect(text).not.toContain("\n…\n");
 	});
+
+	it("gives every brace-merged row a recovery range in unnumbered output, including a third body (#17041)", async () => {
+		const source = [
+			"fn alpha(value: &str) -> String {",
+			"    let clean = value.trim();",
+			"    clean.to_uppercase()",
+			"}",
+			"",
+			"fn beta(count: u32) -> u32 {",
+			"    let one = 1;",
+			"    count + one",
+			"}",
+			"",
+			"fn gamma(flag: bool) -> bool {",
+			"    let inverted = !flag;",
+			"    inverted && flag",
+			"}",
+			"",
+		].join("\n");
+		await Bun.write(temp.join("bodies.rs"), source);
+		const unnumbered = { "edit.mode": "replace", readLineNumbers: false };
+		const { text, details } = await read("bodies.rs", unnumbered);
+		const merged = text.split("\n").filter(line => line.endsWith(" { … }"));
+		expect(details?.rowPrefixes).toBe(false);
+		expect(details?.summary?.elidedSpans).toBe(3);
+		expect(merged).toHaveLength(3);
+		expect(merged.filter(line => /^\d+-\d+:fn /.test(line))).toHaveLength(3);
+		const gammaRow = merged.find(line => line.includes("fn gamma(flag: bool) -> bool"));
+		const span = /^(\d+-\d+):/.exec(gammaRow ?? "")?.[1];
+		expect(span).toBeDefined();
+		const reread = await read(`bodies.rs:${span}`, unnumbered);
+		expect(reread.text).toContain("let inverted = !flag;");
+		expect(reread.text).toContain("inverted && flag");
+	});
 });
