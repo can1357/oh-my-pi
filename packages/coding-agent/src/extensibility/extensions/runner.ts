@@ -1148,10 +1148,13 @@ export class ExtensionRunner {
 		});
 
 		// Replay the last MCP tool refresh that ran before initialize, with the same ordering.
-		const pendingMcpToolNames = this.#pendingMcpToolsRefreshed;
-		this.#pendingMcpToolsRefreshed = undefined;
-		if (pendingMcpToolNames) {
+		// The snapshot stays in the field until the microtask runs: a newer refresh emitted
+		// before then clears it, so the older tool names never reach handlers last.
+		if (this.#pendingMcpToolsRefreshed) {
 			queueMicrotask(() => {
+				const pendingMcpToolNames = this.#pendingMcpToolsRefreshed;
+				this.#pendingMcpToolsRefreshed = undefined;
+				if (!pendingMcpToolNames) return;
 				this.emit({ type: "mcp_tools_refreshed", toolNames: pendingMcpToolNames }).catch((error: unknown) => {
 					logger.warn("mcp_tools_refreshed handler threw during initialize flush", {
 						error: error instanceof Error ? error.message : String(error),
@@ -1224,6 +1227,7 @@ export class ExtensionRunner {
 			this.#pendingMcpToolsRefreshed = [...toolNames];
 			return;
 		}
+		this.#pendingMcpToolsRefreshed = undefined;
 		await this.emit({ type: "mcp_tools_refreshed", toolNames: [...toolNames] });
 	}
 
