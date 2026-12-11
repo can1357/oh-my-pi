@@ -426,10 +426,12 @@ export class WorkerCore {
 		const id = `tc-${active.runId}-${crypto.randomUUID()}`;
 		const { promise, resolve, reject } = Promise.withResolvers<unknown>();
 		this.#pendingTools.set(id, { resolve, reject });
-		// The cell's own abort signal for this call (e.g. a codemode script ending or timing out) cancels the
-		// host-side call: the host aborts that call's controller and the reply then settles `promise`.
+		// The cell's own abort signal for this call (e.g. a codemode script ending or timing out) settles it at
+		// once with the signal's reason and cancels the host-side call; a tool that ignores its cancel cannot
+		// hold the cell's await, and its late reply finds no pending call.
 		const cancel = (): void => {
-			if (!this.#pendingTools.has(id)) return;
+			if (!this.#pendingTools.delete(id)) return;
+			reject(signal!.reason);
 			try {
 				this.#transport.send({ type: "tool-cancel", id, runId: active.runId });
 			} catch {
@@ -452,7 +454,8 @@ export class WorkerCore {
 			// Bridge errors are constructed outside the cell, so retain its origin
 			// even when the call rejects after the run has finished.
 			this.#rememberCellFile(active.filename);
-			if (error instanceof Error) {
+			// The signal's reason belongs to the cell and may be shared by other calls: rethrow it untouched.
+			if (error instanceof Error && error !== signal?.reason) {
 				let call = name;
 				if (name === "__prelude__" && isRecord(args) && typeof args.name === "string") {
 					call = args.name;
