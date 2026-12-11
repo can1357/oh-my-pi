@@ -1,4 +1,4 @@
-import { Database, type Statement } from "bun:sqlite";
+import { Database, type SQLQueryBindings, type Statement } from "bun:sqlite";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import {
@@ -164,7 +164,7 @@ export type UsageKind = (typeof USAGE_KINDS)[number];
 const USAGE_KINDS = ["command", "hint"] as const;
 
 /** Prepared statements for one `<kind>_usage` table. */
-type UsageStatements = { record: (name: string, nowSec: number) => void; list: Statement };
+type UsageStatements = { record: (name: string, nowSec: number) => void; list: Statement<{ name: string } & UsageRow, []> };
 
 /**
  * Persisted `<kind>_usage` row. `frecency` is the decayed use count as of `frecency_at`;
@@ -200,18 +200,26 @@ function rowFrecency(row: UsageRow, nowSec: number): number {
 	return decayFrecency(row.frecency, row.frecency_at, nowSec) + legacy;
 }
 
+/**
+ * A `prepare()` that tracks its statement for finalize: same calling convention as
+ * `db.prepare()`, so typed calls declare their row shape and untyped calls behave as before.
+ */
+type TrackedPrepare = <Row, Params extends SQLQueryBindings[]>(
+	sql: string,
+) => Statement<Row, Params extends any[] ? Params : [Params]>;
+
 type AgentConnection = {
 	db: Database;
 	identity: SqliteFileIdentity;
 	releaseRegistration: () => void;
 	statements: Statement[];
-	settings: Statement;
+	settings: Statement<SettingsRow, []>;
 	getCache: Statement;
 	setCache: Statement;
 	upsertModelUsage: Statement;
-	listModelUsage: Statement;
+	listModelUsage: Statement<ModelUsageRow, []>;
 	upsertModelPerf: Statement;
-	listModelPerf: Statement;
+	listModelPerf: Statement<ModelPerfRow, []>;
 	usage: Record<UsageKind, UsageStatements>;
 	authStore?: SqliteAuthCredentialStore;
 };
@@ -304,8 +312,8 @@ export class AgentStorage implements AgentStorageApi {
 		this.#hardenPermissions(this.#dbPath);
 
 		const statements: Statement[] = [];
-		const prepare = (sql: string) => {
-			const stmt = db.prepare(sql);
+		const prepare: TrackedPrepare = <Row, Params extends SQLQueryBindings[]>(sql: string) => {
+			const stmt = db.prepare<Row, Params>(sql);
 			statements.push(stmt);
 			return stmt;
 		};
@@ -322,7 +330,7 @@ export class AgentStorage implements AgentStorageApi {
 				identity: sqliteFileIdentity(this.#dbPath),
 				statements,
 				authStore,
-				settings: prepare("SELECT key, value FROM settings"),
+				settings: prepare<SettingsRow, []>("SELECT key, value FROM settings"),
 				getCache: prepare(`SELECT value FROM cache WHERE key = ? AND expires_at > ${SQLITE_NOW_EPOCH}`),
 				setCache: prepare(
 					"INSERT INTO cache (key, value, expires_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value, expires_at = excluded.expires_at",
@@ -330,7 +338,7 @@ export class AgentStorage implements AgentStorageApi {
 				upsertModelUsage: prepare(
 					`INSERT INTO model_usage (model_key, last_used_at) VALUES (?, ${SQLITE_NOW_EPOCH}) ON CONFLICT(model_key) DO UPDATE SET last_used_at = ${SQLITE_NOW_EPOCH}`,
 				),
-				listModelUsage: prepare("SELECT model_key FROM model_usage ORDER BY last_used_at DESC"),
+				listModelUsage: prepare<ModelUsageRow, []>("SELECT model_key FROM model_usage ORDER BY last_used_at DESC"),
 				// Halve the aggregates after MODEL_PERF_DECAY_AT samples so old measurements fade.
 				upsertModelPerf: prepare(
 					`INSERT INTO model_perf (model_key, samples, output_tokens, gen_ms, ttft_samples, ttft_ms, updated_at)
@@ -344,7 +352,7 @@ ON CONFLICT(model_key) DO UPDATE SET
 	updated_at = ${SQLITE_NOW_EPOCH}`,
 				),
 				// SQLite rowid tables allow NULL in TEXT PRIMARY KEY columns.
-				listModelPerf: prepare(
+				listModelPerf: prepare<ModelPerfRow, []>(
 					"SELECT model_key, samples, output_tokens, gen_ms, ttft_samples, ttft_ms FROM model_perf WHERE model_key IS NOT NULL",
 				),
 				usage: {
@@ -364,10 +372,10 @@ ON CONFLICT(model_key) DO UPDATE SET
 		}
 	};
 
-	#prepareUsageStatements(db: Database, prepare: (sql: string) => Statement, kind: UsageKind): UsageStatements {
+	#prepareUsageStatements(db: Database, prepare: TrackedPrepare, kind: UsageKind): UsageStatements {
 		const table = `${kind}_usage`;
 		const columns = "count, last_used_at, frecency, frecency_at, frecency_count";
-		const select = prepare(`SELECT ${columns} FROM ${table} WHERE name = ?`);
+		const select = prepare<UsageRow, [string]>(`SELECT ${columns} FROM ${table} WHERE name = ?`);
 		const upsert = prepare(
 			`INSERT INTO ${table} (name, count, last_used_at, frecency, frecency_at, frecency_count) VALUES (?1, 1, ?2, ?3, ?2, 1)
 ON CONFLICT(name) DO UPDATE SET count = ${table}.count + 1, last_used_at = excluded.last_used_at, frecency = excluded.frecency, frecency_at = excluded.frecency_at, frecency_count = ${table}.count + 1`,
@@ -375,12 +383,12 @@ ON CONFLICT(name) DO UPDATE SET count = ${table}.count + 1, last_used_at = exclu
 		// Read-decay-write in one immediate transaction: concurrent windows never lose a use,
 		// and uses from pre-v7 writers are folded in before `last_used_at` moves past them.
 		const record = db.transaction((name: string, nowSec: number) => {
-			const row = select.get(name) as UsageRow | null;
+			const row = select.get(name);
 			upsert.run(name, nowSec, (row ? rowFrecency(row, nowSec) : 0) + 1);
 		});
 		return {
 			record: (name, nowSec) => record.immediate(name, nowSec),
-			list: prepare(`SELECT name, ${columns} FROM ${table}`),
+			list: prepare<{ name: string } & UsageRow, []>(`SELECT name, ${columns} FROM ${table}`),
 		};
 	}
 
@@ -444,8 +452,8 @@ CREATE TABLE IF NOT EXISTS schema_version (version INTEGER PRIMARY KEY);
 
 		// One-off statements are scoped with `using`: an unfinalized statement keeps the SQLite
 		// connection (and agent.db) open after close() until GC collects it.
-		using settingsInfoStmt = db.prepare("PRAGMA table_info(settings)");
-		const settingsInfo = settingsInfoStmt.all() as Array<{ name?: string }>;
+		using settingsInfoStmt = db.prepare<{ name: string }, []>("PRAGMA table_info(settings)");
+		const settingsInfo = settingsInfoStmt.all();
 		const hasSettingsTable = settingsInfo.length > 0;
 		const hasKey = settingsInfo.some(column => column.name === "key");
 		const hasValue = settingsInfo.some(column => column.name === "value");
@@ -461,8 +469,8 @@ CREATE TABLE settings (
 		} else if (!hasKey || !hasValue) {
 			// Migrate v1 schema: single JSON blob in `data` column → per-key rows
 			let legacySettings: Record<string, unknown> | null = null;
-			using legacyRowStmt = db.prepare("SELECT data FROM settings WHERE id = 1");
-			const row = legacyRowStmt.get() as { data?: string } | undefined;
+			using legacyRowStmt = db.prepare<{ data: string }, []>("SELECT data FROM settings WHERE id = 1");
+			const row = legacyRowStmt.get();
 			if (row?.data) {
 				try {
 					const parsed = JSON.parse(row.data);
@@ -501,8 +509,10 @@ CREATE TABLE settings (
 			migrate(legacySettings);
 		}
 
-		using versionStmt = db.prepare("SELECT version FROM schema_version ORDER BY version DESC LIMIT 1");
-		const versionRow = versionStmt.get() as { version?: number } | undefined;
+		using versionStmt = db.prepare<{ version: number }, []>(
+			"SELECT version FROM schema_version ORDER BY version DESC LIMIT 1",
+		);
+		const versionRow = versionStmt.get();
 		const schemaVersion = typeof versionRow?.version === "number" ? versionRow.version : 0;
 		if (versionRow?.version !== undefined && versionRow.version !== SCHEMA_VERSION) {
 			logger.warn("AgentStorage schema version mismatch", {
@@ -716,7 +726,7 @@ FROM model_usage_legacy
 	 * @returns Settings object, or null if no settings are stored
 	 */
 	getSettings(): Settings | null {
-		const rows = (this.#connection.settings.all() as SettingsRow[]) ?? [];
+		const rows = this.#connection.settings.all();
 		if (rows.length === 0) return null;
 		const settings: Record<string, unknown> = {};
 		for (const row of rows) {
@@ -764,7 +774,7 @@ FROM model_usage_legacy
 			return this.#modelUsageCache;
 		}
 		try {
-			const rows = this.#connection.listModelUsage.all() as ModelUsageRow[];
+			const rows = this.#connection.listModelUsage.all();
 			this.#modelUsageCache = rows.map(row => row.model_key);
 			return this.#modelUsageCache;
 		} catch (error) {
@@ -810,7 +820,7 @@ FROM model_usage_legacy
 	 */
 	listUsage(kind: UsageKind): Map<string, UsageStat> {
 		try {
-			const rows = this.#connection.usage[kind].list.all() as Array<{ name: string } & UsageRow>;
+			const rows = this.#connection.usage[kind].list.all();
 			const nowSec = Math.floor(Date.now() / 1000);
 			const stats = new Map<string, UsageStat>();
 			for (const row of rows) {
@@ -874,7 +884,7 @@ FROM model_usage_legacy
 		this.#kickModelPerfBackfill();
 		const stats = new Map<string, ModelPerfStats>();
 		try {
-			for (const row of this.#connection.listModelPerf.all() as ModelPerfRow[]) {
+			for (const row of this.#connection.listModelPerf.all()) {
 				if (row.gen_ms <= 0 || row.output_tokens <= 0) continue;
 				stats.set(row.model_key, {
 					samples: row.samples,
@@ -902,7 +912,7 @@ FROM model_usage_legacy
 		if (!this.#autoPerfBackfill || this.#perfBackfillChecked) return;
 		this.#perfBackfillChecked = true;
 		try {
-			using markerStmt = this.#db.prepare("SELECT value FROM meta WHERE key = ?");
+			using markerStmt = this.#db.prepare<{ value: string }, [string]>("SELECT value FROM meta WHERE key = ?");
 			const marker = markerStmt.get(MODEL_PERF_BACKFILL_KEY);
 			if (marker) return;
 			// The v1 import already folded the stats history into the bare rows, and no
@@ -952,10 +962,9 @@ FROM model_usage_legacy
 			// Stats databases written before the served-tier column existed cannot
 			// separate a fast serving path's samples from standard ones; those rows
 			// import as standard-tier history.
-			const hasTier = (statsDb.prepare("PRAGMA table_info(messages)").all() as { name: string }[]).some(
-				column => column.name === "service_tier",
-			);
-			using select = statsDb.prepare(
+			using tierInfoStmt = statsDb.prepare<{ name: string }, []>("PRAGMA table_info(messages)");
+			const hasTier = tierInfoStmt.all().some(column => column.name === "service_tier");
+			using select = statsDb.prepare<StatsMessageRow, [number, number, number, number]>(
 				`SELECT rowid, timestamp, provider, model, output_tokens, duration, ttft${hasTier ? ", service_tier" : ""}
 FROM messages
 WHERE (timestamp < ?1 OR (timestamp = ?1 AND rowid < ?2))
@@ -972,7 +981,7 @@ LIMIT ?4`,
 			let imported = 0;
 			while (scanned < MODEL_PERF_BACKFILL_MAX_ROWS) {
 				const chunk = Math.min(MODEL_PERF_BACKFILL_CHUNK, MODEL_PERF_BACKFILL_MAX_ROWS - scanned);
-				const rows = select.all(cursorTimestamp, cursorRowid, cutoff, chunk) as StatsMessageRow[];
+				const rows = select.all(cursorTimestamp, cursorRowid, cutoff, chunk);
 				if (rows.length === 0) break;
 				scanned += rows.length;
 				const last = rows[rows.length - 1];
