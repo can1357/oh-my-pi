@@ -3486,7 +3486,7 @@ export class SessionAdvisors {
 		if (this.#advisors.length === 0) return null;
 		const dump = (a: ActiveAdvisor): string =>
 			options?.compact
-				? formatSessionHistoryMarkdown(a.agent.state.messages)
+				? formatSessionHistoryMarkdown(a.agent.state.messages, { audience: "human" })
 				: formatSessionDumpText({
 						messages: a.agent.state.messages,
 						systemPrompt: a.agent.state.systemPrompt,
