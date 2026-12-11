@@ -16,7 +16,7 @@
 - TEE models (OpenRouter and Kilo `:tee`, Chutes and NanoGPT `-TEE`) now show the intelligence score of the model they serve ([#22431](https://github.com/can1357/oh-my-pi/pull/22431) by [@wolfiesch](https://github.com/wolfiesch)).
 - Google Vertex AI `-maas` open models now show the intelligence score of the model they serve ([#22431](https://github.com/can1357/oh-my-pi/pull/22431) by [@wolfiesch](https://github.com/wolfiesch)).
 - A model id that two providers classify as different models no longer shows the other provider's score ([#22431](https://github.com/can1357/oh-my-pi/pull/22431) by [@wolfiesch](https://github.com/wolfiesch)).
-- Gemini 4 Hydrogen now defaults to 1568px snapcompact frames across providers for substantially higher recall on compacted archives and tool output.
+- Gemini 4 Hydrogen now defaults to 1568px snapcompact frames across providers for substantially higher recall on compacted archives and tool output ([#22549](https://github.com/can1357/oh-my-pi/pull/22549) by [@will-bogusz](https://github.com/will-bogusz))
 
 ## [19.5.0] - 2026-12-11
 
