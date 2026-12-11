@@ -851,13 +851,13 @@ describe("AgentSession advisor context maintenance", () => {
 
 	describe("during a running review", () => {
 		// The first call reads and reports `cacheRead` context; the loop then continues.
-		function openReview(cacheRead: number) {
+		function openReview(cacheRead: number, readPath = "missing.ts") {
 			const advisorMock = createMockModel({
 				provider: "anthropic",
 				contextWindow: CONTEXT_WINDOW,
 				responses: [
 					{
-						content: [{ type: "toolCall", name: "read", arguments: { path: "missing.ts" } }],
+						content: [{ type: "toolCall", name: "read", arguments: { path: readPath } }],
 						usage: { input: 200, output: 150, cacheRead, totalTokens: cacheRead + 350 },
 					},
 					{ content: ["review finished"] },
@@ -900,6 +900,20 @@ describe("AgentSession advisor context maintenance", () => {
 
 			expect(advisorMock.calls).toHaveLength(1);
 			expect(session.getAdvisorStats().advisors[0]?.status).toBe("running");
+		});
+
+		it("does not compact mid-review on the local floor alone when the provider anchor is below threshold", async () => {
+			// The review's own tool call carries a large argument: the local floor counts it, but the
+			// provider anchor (the same message's usage, 350 tokens) does not.
+			const { advisorMock, settings } = openReview(0, `missing-${"x".repeat(400_000)}.ts`);
+			cfgCompactionKeepRecentTokens.set(settings, 1);
+			cfgCompactionThresholdTokens.set(settings, 20_000);
+			const compactSpy = mockCompactResult("mid-review local-floor summary");
+
+			await session.prompt("current update");
+
+			expect(advisorMock.calls).toHaveLength(2);
+			expect(compactSpy).not.toHaveBeenCalled();
 		});
 	});
 
