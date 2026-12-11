@@ -28,7 +28,7 @@ import { Effort, THINKING_EFFORTS } from "../effort";
 import { FIREWORKS_FAST_SUFFIX, toFireworksPublicModelId } from "../fireworks-model-id";
 import { getBundledModelReferenceIndex } from "../identity/bundled";
 import { bareModelId } from "../identity/id";
-import { resolveModelReference } from "../identity/reference";
+import { costReference, resolveModelReference } from "../identity/reference";
 import type { ModelManagerOptions, ModelsDevFallback } from "../model-manager";
 import { type GeneratedProvider, getBundledModel, getBundledModels, getBundledProviders } from "../models";
 import { datedCost } from "../pricing";
@@ -1870,15 +1870,16 @@ function buildClinePassSubscriptionModel(
 	const baseLimitsAreFallback =
 		base.contextWindow === CLINEPASS_FALLBACK_CONTEXT_WINDOW && base.maxTokens === CLINEPASS_FALLBACK_MAX_TOKENS;
 	if (upstream) {
+		const cost = costReference(id, upstream)?.cost ?? base.cost;
 		// Known to the bundle with real limits: overlay the list price only; otherwise enrich fully.
 		return references.has(id) && !baseLimitsAreFallback
-			? { ...base, cost: upstream.cost }
+			? { ...base, cost }
 			: {
 					...base,
 					name: references.has(id) ? base.name : upstream.name,
 					reasoning: upstream.reasoning,
 					input: upstream.input,
-					cost: upstream.cost,
+					cost,
 					contextWindow: upstream.contextWindow,
 					maxTokens: upstream.maxTokens,
 					...(upstream.reasoning ? {} : { thinking: undefined }),
@@ -4019,7 +4020,7 @@ function mapLiteLLMRichEntry<TApi extends Api>(
 			thinking: reference?.thinking,
 			cost:
 				reportedCost.input === undefined && reportedCost.output === undefined
-					? (reference?.cost ?? UNKNOWN_PROXY_COST)
+					? (costReference(id, reference)?.cost ?? UNKNOWN_PROXY_COST)
 					: { ...UNKNOWN_PROXY_COST, ...reportedCost },
 			...(supportsTools !== undefined ? { supportsTools } : {}),
 			compat: compat as ModelSpec<TApi>["compat"],
