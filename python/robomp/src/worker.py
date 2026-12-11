@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import grp
+import json
 import logging
 import os
 import shutil
@@ -30,6 +31,7 @@ from omp_rpc import (
     RpcError,
     RpcProcessExitError,
     ToolExecutionEndEvent,
+    ToolExecutionStartEvent,
 )
 
 from robomp import host_tools, persona, pragmas
@@ -551,6 +553,31 @@ def _build_prompt(
     raise ValueError(f"unknown task kind: {task_kind!r}")
 
 
+_AUDIT_ARGS_MAX_CHARS = 4000
+
+
+def _audit_args(args: Any) -> dict[str, Any]:
+    """Shape captured tool-start arguments for a `tool_calls` row, truncating large payloads."""
+    if args is None:
+        return {}
+    encoded = json.dumps(args, separators=(",", ":"), default=str)
+    if len(encoded) > _AUDIT_ARGS_MAX_CHARS:
+        return {"truncated": encoded[:_AUDIT_ARGS_MAX_CHARS]}
+    return args if isinstance(args, dict) else {"value": args}
+
+
+def _tool_result_text(result: Any) -> str:
+    """Join the text blocks of a tool result; empty when it carries none."""
+    content = result.get("content") if isinstance(result, dict) else None
+    if not isinstance(content, list):
+        return ""
+    return "\n".join(
+        str(block["text"])
+        for block in content
+        if isinstance(block, dict) and block.get("type") == "text" and block.get("text")
+    )
+
+
 def _run_rpc_blocking(
     inputs: TaskInputs,
     *,
@@ -564,9 +591,30 @@ def _run_rpc_blocking(
     settings = inputs.settings
 
     tools_called: set[str] = set()
+    custom_tools = host_tools.build(bindings)
+    host_tool_names = {tool.name for tool in custom_tools}
+    # Arguments of in-flight calls, keyed by tool call id; each entry is dropped
+    # on the call's end event.
+    pending_tool_args: dict[str, Any] = {}
+
+    def _on_tool_start(event: ToolExecutionStartEvent) -> None:
+        pending_tool_args[event.tool_call_id] = event.args
 
     def _on_tool_end(event: ToolExecutionEndEvent) -> None:
         tool_name = event.tool_name
+        args = pending_tool_args.pop(event.tool_call_id, None)
+        entered = event.tool_call_id in bindings.entered_tool_calls
+        bindings.entered_tool_calls.discard(event.tool_call_id)
+        if event.is_error and not entered and tool_name in host_tool_names:
+            # Rejected before `execute()` (schema validation, argument
+            # decoding): the tool never audited itself, so record the
+            # rejection here. Failures inside `execute()` audit themselves.
+            bindings.db.log_tool_call(
+                issue_key=bindings.issue_key,
+                tool=tool_name,
+                args=_audit_args(args),
+                error=_tool_result_text(event.result) or "rejected before execute",
+            )
         # `tool_name` is transport-normalized by omp_rpc for top-level calls and
         # tool commands run inside a `bash` call, but an eval-bridged host tool
         # only surfaces as the enclosing `eval`; terminal-action detection
@@ -673,10 +721,10 @@ def _run_rpc_blocking(
         provider=settings.provider,
         thinking=chosen_thinking if chosen_thinking != "off" else None,
         append_system_prompt=append_system_prompt,
-        custom_tools=host_tools.build(bindings),
+        custom_tools=custom_tools,
         request_timeout=settings.request_timeout_seconds,
         startup_timeout=60.0,
-        max_event_history=50_000,
+        max_event_history=settings.max_event_history,
         extra_args=extra_args,
         user=inputs.slot_uid,
         group=inputs.slot_uid if inputs.slot_uid is not None else None,
@@ -709,6 +757,7 @@ def _run_rpc_blocking(
         register_cancel_hook(_cancel_hook)
         try:
             client.install_headless_ui()
+            client.on_tool_execution_start(_on_tool_start)
             client.on_tool_execution_end(_on_tool_end)
             client.on_host_tool_completed(_on_host_tool_completed)
             client.on_message_update(_on_msg)

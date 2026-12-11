@@ -19,11 +19,12 @@
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import { type TranscriptRecord, TranscriptRecordKind } from "@oh-my-pi/pi-natives";
 import { formatCount, formatNumber, isRecord } from "@oh-my-pi/pi-utils";
-import { cleanTinyMessage, stripAnsi, truncateTinyMessage } from "../tiny/message-preproc";
+import { cleanTinyMessage, truncateTinyMessage } from "../tiny/message-preproc";
 import { flattenLine } from "@oh-my-pi/pi-tui/text/sanitize";
 import { previewLine } from "../utils/render-utils";
 import { contentToText, formatHistoryEventLine, formatToolCallPrimaryArg } from "./session-history-format";
 import { localMinute, overlapsWindow, type TimeWindow } from "./time-window";
+import { diagnosticTranscriptMessage } from "./diagnostic-transcript";
 
 /** A kind of transcript record. */
 export type TranscriptKind = "user" | "assistant" | "thinking" | "call" | "result";
@@ -49,6 +50,16 @@ export type TranscriptDetailRequest =
 	| TranscriptDetail
 	| "auto"
 	| Partial<Record<TranscriptKind, TranscriptDetail | "auto">>;
+
+/** Preserve the requested detail for public records without rendering archived reasoning. */
+export function withoutThinkingDetail(detail: TranscriptDetailRequest): TranscriptDetailRequest {
+	return typeof detail === "string"
+		? { user: detail, assistant: detail, thinking: "omit", call: detail, result: detail }
+		: { ...detail, thinking: "omit" };
+}
+
+/** Native transcript record kinds safe to fetch for readers that cannot receive quoted reasoning. */
+export const PUBLIC_TRANSCRIPT_KINDS = ["user", "assistant", "call", "result"] as const;
 
 /** A rendered transcript. */
 export interface TranscriptView {
@@ -222,6 +233,8 @@ export function renderTranscriptMessages(
 	options: TranscriptViewOptions,
 ): TranscriptView {
 	const builder = new TurnBuilder();
+	const omitThinking =
+		options.detail === "omit" || (typeof options.detail === "object" && options.detail.thinking === "omit");
 	for (const message of messages) {
 		const at = message.timestamp;
 		switch (message.role) {
@@ -240,7 +253,7 @@ export function renderTranscriptMessages(
 				const thinking: string[] = [];
 				const replies: string[] = [];
 				for (const block of message.content) {
-					if (block.type === "thinking") thinking.push(block.thinking);
+					if (block.type === "thinking" && !omitThinking) thinking.push(block.thinking);
 					else if (block.type === "text") replies.push(block.text);
 				}
 				const thought = thinking.join("\n\n").trim();
@@ -256,7 +269,7 @@ export function renderTranscriptMessages(
 				builder.result(at, message.toolName, message.toolCallId, contentToText(message.content), message.isError);
 				break;
 			default: {
-				const line = formatHistoryEventLine(message);
+				const line = formatHistoryEventLine(omitThinking ? diagnosticTranscriptMessage(message) : message);
 				if (line !== undefined) builder.note(at, line);
 			}
 		}
@@ -445,7 +458,7 @@ function callBlock(item: CallItem, detail: TranscriptDetails): Block {
 	if (item.result && detail.result !== "omit") {
 		const output = item.result.text;
 		// Tool output keeps its code: it is what the tool returned, not prose around it.
-		text += `\nresult: ${detail.result === "full" ? indent(output) : cut(stripAnsi(output), detail.result)}`;
+		text += `\nresult: ${detail.result === "full" ? indent(output) : cut(Bun.stripANSI(output), detail.result)}`;
 	}
 	return { text, records: itemRecords(item), prompt: undefined };
 }

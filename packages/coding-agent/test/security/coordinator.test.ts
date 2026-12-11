@@ -15,6 +15,8 @@ import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { $ } from "bun";
 import { ModelRegistry } from "../../src/config/model-registry";
 import { Settings } from "../../src/config/settings";
+import { createAgentHubRuntime } from "../../src/modes/agent-hub-runtime";
+import { AgentRegistry } from "../../src/registry/agent-registry";
 import {
 	createNativeSecurityProvenance,
 	DEFAULT_SECURITY_GIT_ADAPTER,
@@ -125,7 +127,7 @@ function coordinator(
 	host: Partial<SecurityCoordinatorHost> = {},
 ) {
 	return new SecurityCoordinator(
-		{ cwd: repositoryRoot, settings, authStorage, modelRegistry, activeModel, ...host },
+		{ cwd: repositoryRoot, settings, authStorage, modelRegistry, activeModel, rootSessionId: undefined, ...host },
 		{ openStore: storeFactory, gitAdapter, ...deps },
 	);
 }
@@ -154,7 +156,7 @@ async function runScan(subject: SecurityCoordinator, mock: { model: Model }, tar
 	return { started, terminal: await subject.wait(started.operationId) };
 }
 
-const MAIN = { sessionId: "parent-session", agentId: "Main" };
+const MAIN = { sessionId: "parent-session", rootSessionId: "parent-session", agentId: "Main" };
 const publishCall = { type: "toolCall", name: "security_publish", arguments: FIXTURE_PUBLICATION } as const;
 
 describe("native security coordinator", () => {
@@ -179,7 +181,21 @@ describe("native security coordinator", () => {
 		expect(reopened.getSessionId()).toBeTruthy();
 	});
 
-	test("waits for background security-reviewer workers before ending the scan", async () => {
+	test("keeps background reviewers in the caller's main Agent Hub and waits for their results", async () => {
+		const caller = { sessionId: "nested-session", rootSessionId: MAIN.sessionId, agentId: "NestedCaller" };
+		const registry = AgentRegistry.global();
+		const { inSession } = createAgentHubRuntime({
+			registry,
+			sessionFile: path.join(temporaryRoot, "parent.jsonl"),
+			sessionId: MAIN.sessionId,
+		});
+		let visibleScanKinds: string[] = [];
+		const unsubscribe = registry.onChange(event => {
+			if (event.type !== "registered" || event.ref.kind !== "sub" || !event.ref.parentId) return;
+			const scan = registry.get(event.ref.parentId);
+			if (scan?.kind !== "main" || scan.parentId !== caller.agentId) return;
+			visibleScanKinds = [scan, event.ref].filter(ref => inSession?.(ref)).map(ref => ref.kind);
+		});
 		// The coordinator delegates, ends its turn while the worker runs as a background job, and publishes only once
 		// the worker's result is delivered back.
 		const mock = mockModel([], context => {
@@ -204,8 +220,13 @@ describe("native security coordinator", () => {
 			}
 			return { content: [publishCall] };
 		});
-		const { terminal } = await runScan(coordinator(mock.model, {}, MAIN), mock);
-		expect(terminal).toMatchObject({ phase: "completed", findingCount: 1 });
+		try {
+			const { terminal } = await runScan(coordinator(mock.model, {}, caller), mock);
+			expect(terminal).toMatchObject({ phase: "completed", findingCount: 1 });
+			expect(visibleScanKinds).toEqual(["main", "sub"]);
+		} finally {
+			unsubscribe();
+		}
 	});
 
 	test("records a terminal failure when initial scan persistence fails", async () => {

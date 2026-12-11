@@ -136,6 +136,12 @@ describe("speculatively closed spans", () => {
 		expect(speculativeStreamingSource("> Quote $x^\n>\n> Next $y^")).toBe("> Quote $x^\n>\n> Next $y$");
 		expect(speculativeStreamingSource("Value $x^")).toBe("Value $x$");
 	});
+
+	it("closes no span around words, streaming or closed", () => {
+		for (const text of ["only with $$ ig, and unlike", "only with $$ ig, and on $$ closure"]) {
+			expect(speculativeStreamingSource(text)).toBe(text);
+		}
+	});
 });
 
 describe("holdPartialTableRow", () => {
