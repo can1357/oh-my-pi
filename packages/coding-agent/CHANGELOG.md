@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- An `eval` cell that moved to the background no longer keeps its spinner turning, and the terminal repainting, after the call returns; finished tool cards always draw still.
+
 ## [19.5.1] - 2026-12-11
 
 ### Added
