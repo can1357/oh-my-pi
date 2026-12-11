@@ -102,11 +102,18 @@ export function createCommitPrelude(session: ToolSession): HostEvalPreludeDefini
 	const drafts = new Map<string, { draft: Draft; scope: ScopeSpec }>();
 	const remember = (draft: Draft, scope: ScopeSpec) => {
 		drafts.set(draft.id, { draft, scope });
+		trim(draft.id);
+	};
+	/**
+	 * Expire oldest drafts over the count or character budget; `keepId` (the draft just made or
+	 * read into) stays even when it alone is over budget. Reads after creation grow a draft's
+	 * text, so show/take re-run this too.
+	 */
+	const trim = (keepId: string) => {
 		let chars = 0;
 		for (const entry of drafts.values()) chars += entry.draft.textChars;
-		// Oldest first, up to the draft just made: it stays even when it alone is over the budget.
 		for (const [id, entry] of drafts) {
-			if (id === draft.id || (drafts.size <= MAX_DRAFTS && chars <= MAX_DRAFT_CHARS)) break;
+			if (id === keepId || (drafts.size <= MAX_DRAFTS && chars <= MAX_DRAFT_CHARS)) break;
 			drafts.delete(id);
 			chars -= entry.draft.textChars;
 		}
@@ -136,8 +143,11 @@ export function createCommitPrelude(session: ToolSession): HostEvalPreludeDefini
 		}
 		const { draft, scope } = lookup(params.draft);
 		switch (params.action) {
-			case "show":
-				return { text: await draft.show(params.path, signal), details: undefined };
+			case "show": {
+				const text = await draft.show(params.path, signal);
+				trim(draft.id);
+				return { text, details: undefined };
+			}
 			case "diff": {
 				const patch = draft.diff();
 				// Printed for reading; the caller still gets the patch itself.
@@ -150,6 +160,7 @@ export function createCommitPrelude(session: ToolSession): HostEvalPreludeDefini
 			case "drop": {
 				const target = { path: params.path, units: params.units, grep: params.grep };
 				const message = params.action === "take" ? await draft.take(target, signal) : draft.drop(target);
+				trim(draft.id);
 				return { text: `${message}\n${draft.summary()}`, details: undefined };
 			}
 			case "commit": {
