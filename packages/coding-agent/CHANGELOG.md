@@ -2,13 +2,22 @@
 
 ## [Unreleased]
 
+### Added
+
+- `omp -p --output-schema <json|path>` ends a headless run with a `yield` shaped by your schema, also under `--no-tools`: text mode prints only the JSON, the mode is `strict` unless you pass `--output-schema-mode permissive`, and a run without a valid result exits 4 ([#22397](https://github.com/can1357/oh-my-pi/pull/22397) by [@Dangerboi](https://github.com/Dangerboi))
+
+### Fixed
+
+- A structured subagent's string result that looks like JSON is kept as written when it already fits the schema, such as a string schema or one accepting strings and arrays, instead of being decoded into a violation or an array ([#22397](https://github.com/can1357/oh-my-pi/pull/22397) by [@Dangerboi](https://github.com/Dangerboi))
+
+## [19.5.0] - 2026-12-11
+
 ### Breaking Changes
 
 - Use `@int:` (Integrations) in place of `@mcp:` and rename the theme symbol `mention.mcp` to `mention.integration`.
 
 ### Added
 
-- `omp -p --output-schema <json|path>` ends a headless run with a `yield` shaped by your schema, also under `--no-tools`: text mode prints only the JSON, the mode is `strict` unless you pass `--output-schema-mode permissive`, and a run without a valid result exits 4 ([#22397](https://github.com/can1357/oh-my-pi/pull/22397) by [@Dangerboi](https://github.com/Dangerboi))
 - Select Computer use or Browser via `@computer`, `@browser`, or `@int:` and send your prompt to enable it for the session.
 - Right-click a running or queued job in Tern’s working row to view its details or cancel it individually.
 - Recover from repeated reasoning-only refusals by trying configured fallbacks, then retrying once at a lower reasoning effort when available, without sharing tool output with another model. The next tool round uses the original effort.
@@ -67,9 +76,6 @@
 - OMP no longer freezes when another process locks the judgment cache.
 - Syntax highlighting no longer freezes the UI on large Git diffs.
 - `/force` reports when the current model cannot force a tool (including Claude Opus 5.5 and Sonnet 5.5), and eager todos use a reminder instead of claiming a forced call ([#22468](https://github.com/can1357/oh-my-pi/issues/22468)).
-- On macOS, importing Antigravity CLI sessions while `agy` is not running keeps their titles and hides subagents, workflow agents, and side questions as agy does, instead of reading none of agy's conversation index ([#22434](https://github.com/can1357/oh-my-pi/pull/22434) by [@wolfiesch](https://github.com/wolfiesch))
-- `omp mv` on a large session store finishes in seconds instead of minutes
-- A structured subagent's string result that looks like JSON is kept as written when it already fits the schema, such as a string schema or one accepting strings and arrays, instead of being decoded into a violation or an array ([#22397](https://github.com/can1357/oh-my-pi/pull/22397) by [@Dangerboi](https://github.com/Dangerboi))
 - On Windows, headed managed Chromium (`headed: true`) opens a visible desktop window instead of a hidden one ([#22459](https://github.com/can1357/oh-my-pi/issues/22459))
 
 ## [19.4.11] - 2026-12-10

@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [19.5.0] - 2026-12-11
+
 ### Breaking Changes
 
 - Replaced the boolean `prompt-cache-prewarm` compatibility axis and `isPromptCachePrewarmSupported` helper with the `prompt-cache-refresh` axis (`"prewarm"` or `"replay"`) and the `promptCacheRefresh` helper from `compat/prompt-cache-refresh`. Amazon Bedrock Converse declares `"replay"`.
