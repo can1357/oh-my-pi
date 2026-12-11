@@ -23,6 +23,7 @@
 
 ### Changed
 
+- In Tern, pictures in a reply (`<img>`) appear at their final size as soon as their tag streams in, instead of full width until the reply finishes, and pictures one after another sit side by side
 - Prompt-cache warming now refreshes only where the provider's endpoint has a known cheap refresh: first-party Anthropic pre-warms (`max_tokens: 0`) and Amazon Bedrock Converse replays under a one-token cap. OpenRouter (which bills a cancelled replay in full), gateways and proxies, Factory Droid, and Bedrock's Anthropic Messages routes now let the entry expire, and an Anthropic endpoint that rejects the pre-warm stops warming instead of replaying.
 - A model with no declared prompt-cache lifetime is now assumed to keep entries for 5 minutes: the `cache` status marker shows when they expire, and a cold resume compacts once that has passed.
 - Anthropic cache keepalive (`providers.anthropic.cacheKeepalive`) is now on by default for Claude subscriptions. While it renews the cache, the `cache` marker shows it warm, omp sends no refreshes of its own, and returning to the session does not compact a cache it kept alive.
