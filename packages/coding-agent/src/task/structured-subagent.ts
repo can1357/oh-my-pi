@@ -513,7 +513,21 @@ async function preflightPerCallModel(
 	// patterns exactly. Build the registry the executor would create now and hand it to the child.
 	let ownRegistry: ModelRegistry | undefined;
 	if (!modelRegistry && roles.some(Boolean)) {
-		ownRegistry = new ModelRegistry(request.session.authStorage ?? (await discoverAuthStorage()));
+		let authStorage = request.session.authStorage;
+		if (!authStorage) {
+			// Discovery can wait on an unreachable auth broker; a canceled call stops waiting and closes what it opens.
+			const discovery = discoverAuthStorage();
+			try {
+				authStorage = await untilAborted(request.signal, discovery);
+			} catch (error) {
+				void discovery.then(
+					storage => storage.close(),
+					() => {},
+				);
+				throw error;
+			}
+		}
+		ownRegistry = new ModelRegistry(authStorage);
 		ownRegistry.refreshInBackground();
 		modelRegistry = ownRegistry;
 	}

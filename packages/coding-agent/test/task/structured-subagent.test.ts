@@ -996,6 +996,30 @@ describe("per-call model preflight", () => {
 		).rejects.toThrow(/No available approved model matches/);
 	});
 
+	it("settles a canceled role call while auth storage discovery is still running", async () => {
+		mockDiscovery();
+		const discovery = Promise.withResolvers<AuthStorage>();
+		vi.spyOn(sdkModule, "discoverAuthStorage").mockReturnValue(discovery.promise);
+		const noRegistry = Object.assign(perCallSession({ config: REVIEW }), {
+			modelRegistry: undefined,
+			authStorage: undefined,
+		});
+		const controller = new AbortController();
+		const pending = resolveEffectiveSubagentPolicy(
+			request({ session: noRegistry, perCallModel: "@review", signal: controller.signal }),
+		);
+		controller.abort();
+		// Bounded: before the fix the call waited on discovery forever.
+		await expect(Promise.race([pending, Bun.sleep(1000).then(() => "still pending")])).rejects.toThrow();
+
+		// Storage that discovery opens after the cancel is closed, not leaked.
+		const late = createInMemoryAuthStorage();
+		const close = vi.spyOn(late, "close");
+		discovery.resolve(late);
+		await Bun.sleep(0);
+		expect(close).toHaveBeenCalledTimes(1);
+	});
+
 	it("resolves a fuzzy role value against a registry built for a session without one", async () => {
 		mockDiscovery();
 		const authStorage = createInMemoryAuthStorage();
