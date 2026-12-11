@@ -52,6 +52,9 @@ test("ignores code that reads a credential variable while still matching shell w
 	const code = [
 		'API_KEY = os.environ.get("OPENAI_API_KEY", "local")',
 		"API_TOKEN = os.environ['OPENAI_API_KEY']",
+		"const API_KEY = process.env.API_KEY;",
+		"export const AUTH_TOKEN = import.meta.env.VITE_AUTH_TOKEN!;",
+		"API_SECRET=config?.apiSecret ?? fallback",
 	].join("\n");
 	expect(detectPastedSecrets(code)).toEqual([]);
 	expect(detectPastedSecrets("run `export AUTH_TOKEN=bare-secret-value` first").map(({ value }) => value)).toEqual([

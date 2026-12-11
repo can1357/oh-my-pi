@@ -21,6 +21,8 @@ const URL_PASSWORD_RE = new RegExp(CONNECTION_URL_PASSWORD_RE.source.slice(1), "
 // An unquoted value must end where a shell word ends; one running into a quote is code (`os.environ.get("…")`).
 const ENV_ASSIGNMENT_RE =
 	/(?:^|[\s;,])(?:export\s+)?([A-Z][A-Z0-9_]*)\s*=\s*(?:"([^"\n]{8,})"|'([^'\n]{8,})'|([^\s"'`;#]{8,})(?=[\s`;#]|$))/dg;
+// A property path (`process.env.API_KEY`, `config?.token!`) reads a credential in code instead of holding one.
+const MEMBER_ACCESS_RE = /^[A-Za-z_$][\w$]*(?:\??\.[A-Za-z_$][\w$]*)+!?$/;
 const PLACEHOLDER_RE = /^\$\$[\s\S]*\$\$$/;
 const ENV_REFERENCE_RE = /^\$(?:[a-z_]\w*|\{[a-z_]\w*\})$/i;
 const DUMMY_VALUE_RE = /^(?:change[-_ ]?me|your[-_ ](?:api[-_ ]?key|token|password)|replace[-_ ]?me|<[^>]*>|(.)\1*)$/iu;
@@ -79,7 +81,14 @@ export function detectPastedSecrets(text: string): DetectedSecretSpan[] {
 		if (!SECRET_ENV_PATTERNS.test(key)) continue;
 		const group = match[2] !== undefined ? 2 : match[3] !== undefined ? 3 : 4;
 		const value = match[group];
-		if (PLACEHOLDER_RE.test(value) || ENV_REFERENCE_RE.test(value) || DUMMY_VALUE_RE.test(value)) continue;
+		if (
+			PLACEHOLDER_RE.test(value) ||
+			ENV_REFERENCE_RE.test(value) ||
+			DUMMY_VALUE_RE.test(value) ||
+			(group === 4 && MEMBER_ACCESS_RE.test(value))
+		) {
+			continue;
+		}
 		const [start, end] = match.indices![group]!;
 		spans.push({
 			start,
