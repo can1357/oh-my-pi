@@ -7,6 +7,10 @@
 - Added Muse Ember 1.1 to Muse Code and corrected its Meta Model API limits, image input, and pricing ([#22576](https://github.com/can1357/oh-my-pi/pull/22576) by [@iliaal](https://github.com/iliaal))
 - Added GPT-6.3 Astra to the bundled `openai`, `opencode-zen`, `openrouter`, and `vercel-ai-gateway` models with its long-context pricing above 272K input, plus Codex pricing, 922K max input, and paid-plan gating once Codex discovery lists it
 
+### Removed
+
+- Removed OpenRouter models that OpenRouter no longer serves: `openai/o3`, `openai/o3-pro`, `openai/gpt-5-pro`, `openai/gpt-5-nano:batch`, `tencent/hy3`, `tencent/hy4-preview` (use `tencent/hy4` or `tencent/hy4-flash`), and `particle-ai/particle-1:free` (use `particle-ai/particle-1`)
+
 ## [19.5.1] - 2026-12-11
 
 ### Added
