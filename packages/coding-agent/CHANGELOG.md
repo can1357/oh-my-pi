@@ -96,6 +96,10 @@
 - A generated session title made of a leaked model control token, such as `<|open|>response`, is now discarded and retried on the next turn instead of naming the session ([#22502](https://github.com/can1357/oh-my-pi/pull/22502) by [@Xytronix](https://github.com/Xytronix))
 - URL reads no longer launch a headless browser when `browser.enabled` is off ([#22403](https://github.com/can1357/oh-my-pi/issues/22403), [#22427](https://github.com/can1357/oh-my-pi/pull/22427) by [@Yahiro025](https://github.com/Yahiro025))
 
+### Fixed
+
+- HTML session exports now show Python code and output in the transcript and let you preview and search the code in the sidebar.
+
 ## [19.4.11] - 2026-12-10
 
 ### Breaking Changes
