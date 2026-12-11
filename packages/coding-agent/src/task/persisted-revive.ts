@@ -16,13 +16,14 @@ import {
 import { formatModelRoleAlias } from "../config/model-roles";
 import type { Settings } from "../config/settings";
 import { MCPManager } from "../mcp/manager";
+import { scopeMCPManager } from "../mcp/server-scope";
 import { initializeExtensions } from "../modes/runtime-init";
 import type { AsyncJobManagerApi } from "../async";
 import type { PreparedExtension } from "../extensibility/extensions/types";
 import { cfgDisabledExtensions, cfgSkills } from "../extensibility/settings";
 import { loadSkills, type Skill } from "../extensibility/skills";
 import type { PersistedSubagentReviverFactory } from "../registry/agent-lifecycle";
-import { type AgentRef, AgentRegistry, MAIN_AGENT_ID } from "../registry/agent-registry";
+import { type AgentRef, AgentRegistry, agentTranscriptStorage, MAIN_AGENT_ID } from "../registry/agent-registry";
 import { createAgentSession } from "../sdk";
 import type { AgentSession } from "../session/agent-session";
 import type { AgentSessionHandle } from "../session/agent-session-handle";
@@ -35,9 +36,11 @@ import { rpcSync } from "../thread/rpc";
 import { subagentWorkerPool } from "../thread/subagent-worker";
 import type { PersistedSessionInit } from "../session/session-entries";
 import { extractSessionInit, hasConversationalHistory, SessionManager } from "../session/session-manager";
+import { customSessionStorage, type SessionStorage } from "../session/session-storage";
 import type { EventBus } from "../utils/event-bus";
 import {
 	attachIrcWakeTurnMonitor,
+	cacheRetentionSettings,
 	compactionThresholdSettings,
 	createSubagentSettings,
 	followMCPTools,
@@ -94,8 +97,12 @@ export interface PersistedReviveSpec {
 	readonly displayName: string;
 	readonly parentId: string | undefined;
 	readonly sessionFile: string;
+	/** Backend that supplied the child's persisted session contract. */
+	readonly sessionStorage?: SessionStorage;
 	/** Depth derived from the persisted parent chain (drives capability gating). */
 	readonly taskDepth: number;
+	readonly backgroundLifecycle?: AgentSession["backgroundLifecycle"];
+	readonly timedPromotion?: boolean;
 	/** The live top-level session revived agents join (cwd, extension roots, parent grants). */
 	readonly root: AgentSessionHandle;
 	/** Registry id of {@link root}. */
@@ -180,7 +187,10 @@ export function createPersistedSubagentReviverFactory(
 	return async ref => {
 		const sessionFile = ref.sessionFile;
 		if (!sessionFile) return undefined;
-		const peek = await SessionManager.peekSessionInit(sessionFile);
+		const sessionStorage = ctx.session.sessionFile ? ctx.session.sessionManager.getStorage() : undefined;
+		// Revive only through the backend holding the transcript; the same path in another one is a different file.
+		if (agentTranscriptStorage(ref) !== customSessionStorage(sessionStorage)) return undefined;
+		const peek = await SessionManager.peekSessionInit(sessionFile, sessionStorage);
 		// No persisted contract (pre-session_init file) or the recorded workspace
 		// is gone (isolated/merged worktree, moved dir): leave it transcript-only
 		// (history://) rather than resurrect a wrong or broken session.
@@ -216,8 +226,11 @@ export function createPersistedSubagentReviverFactory(
 				displayName: ref.displayName,
 				parentId: ref.parentId,
 				sessionFile,
+				sessionStorage,
 				taskDepth,
 				root,
+				backgroundLifecycle: root.backgroundLifecycle,
+				timedPromotion: root.timedPromotion,
 				rootAgentId: ctx.session.getAgentId?.() ?? MAIN_AGENT_ID,
 				extensionRoots: rpcSync(() => root.effectiveExtensionRoots),
 				rootSessionId: expectedRef.history?.rootSessionId ?? ctx.session.sessionManager.getSessionId(),
@@ -278,7 +291,7 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 	const registry = AgentRegistry.global();
 	// Re-open fresh on every revive: park closes the writer, so this takes
 	// the single-writer lock cleanly and restores the full message history.
-	const reopened = await SessionManager.open(sessionFile, undefined, undefined, {
+	const reopened = await SessionManager.open(sessionFile, undefined, spec.sessionStorage, {
 		suppressBreadcrumb: true,
 		throwIfMissing: true,
 	});
@@ -408,6 +421,7 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 				}
 			: undefined),
 		...compactionThresholdSettings(init.compactionThreshold),
+		...cacheRetentionSettings(init.cacheRetention),
 	});
 	// Restore the `subagent:<id>` fallback chain the spawn installed; the
 	// transcript alone cannot rebuild it (multi-model agent patterns and
@@ -438,12 +452,14 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 	// A restricted persisted contract must not consult process-global MCP
 	// state: same-name MCP tools are untrusted capability sources.
 	const restrictToolNames = init.restrictToolNames === true;
-	const mcpManager = restrictToolNames ? undefined : MCPManager.instance();
+	// A subagent limited to no MCP server revives without one, as it spawned.
+	const mcpServers = init.mcpServers;
+	const mcpManager = restrictToolNames || mcpServers?.length === 0 ? undefined : MCPManager.instance();
 	// Subscribe before minting proxies so a manager change during startup is replayed on bind.
 	// The revived session reopens its own view from the grants its record kept. A record restored from
 	// its transcript has none, so that view opens from the owner's, as in a new process.
 	const mcpFollower = mcpManager
-		? followMCPTools(mcpManager, {
+		? followMCPTools(scopeMCPManager(mcpManager, mcpServers), {
 				scope: reopened.getSessionId(),
 				grants: expectedRef.history?.mcpToolGrants,
 				onClose: recordMCPToolGrants(ref.id),
@@ -481,6 +497,8 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 			agentName: persistedAgentName(ref.displayName, init),
 			parentTaskPrefix: ref.id,
 			asyncJobManager: spec.asyncJobManager,
+			backgroundLifecycle: spec.backgroundLifecycle,
+			timedPromotion: spec.timedPromotion,
 			parentAgentId: ref.parentId,
 			rootSessionId: spec.rootSessionId,
 			oauthAccountPools,
@@ -531,8 +549,10 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 						preloadedCustomToolPaths: [],
 					}
 				: {
-						enableMCP: !mcpManager,
+						// Own discovery would connect every configured server; a scoped subagent only reuses the process manager.
+						enableMCP: !mcpManager && mcpServers === undefined,
 						mcpManager,
+						mcpServers,
 						mcpTools: mcpProxyTools.length > 0 ? mcpProxyTools : undefined,
 						mcpToolScope: mcpFollower?.scope,
 						syncMCPTools: mcpFollower ? () => mcpFollower.sync() : undefined,

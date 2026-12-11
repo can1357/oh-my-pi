@@ -69,6 +69,8 @@ export interface NativeBackendOptions {
 	/** Surface id. Default `s:<n>`, unique in the process. */
 	readonly id?: string;
 	readonly mode?: TspOpen["mode"];
+	/** A `screen` surface the terminal draws in place of the live inline one ({@link TspOpen.inline}). */
+	readonly inline?: boolean;
 	readonly title?: string;
 	readonly role?: string;
 	/** Keys nothing on the focus path consumed (global shortcuts). Return true when handled. */
@@ -220,6 +222,11 @@ export class NativeBackend {
 		this.#reconciler?.redescribe(node);
 	}
 
+	/** `main` shows another document from the next frame on (see {@link Host.renew}). */
+	renew(): void {
+		this.#reconciler?.renew();
+	}
+
 	/** Open (or adopt) the surface on `connection` and send the first frame. */
 	start(connection: TspConnection): void {
 		if (this.#running) return;
@@ -323,6 +330,7 @@ export class NativeBackend {
 			...(this.#options.title === undefined ? {} : { title: this.#options.title }),
 			...(this.#options.role === undefined ? {} : { role: this.#options.role }),
 			...(adopt ? { adopt: true } : {}),
+			...(this.#options.inline ? { inline: true } : {}),
 		};
 		this.#openedAfter = this.#seq;
 		this.#opened = true;
@@ -582,7 +590,7 @@ export class NativeBackend {
 			case "checkout":
 				return;
 		}
-		if (event.sf !== this.id) return;
+		if (event.sf !== this.id || this.#options.active?.() === false) return;
 		const resolved = this.#reconciler!.resolve(event);
 		if (!resolved) {
 			logger.debug("TSP: event for an unknown node", { ev: event.ev, id: event.id });

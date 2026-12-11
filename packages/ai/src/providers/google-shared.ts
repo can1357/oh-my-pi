@@ -28,11 +28,13 @@ import { shouldSendServiceTier } from "../types";
 import { normalizeSystemPrompts, normalizeToolCallId } from "../utils";
 import { transportExhaustedMessages, withReplaySafeStreamRetry } from "../utils/empty-completion-retry";
 import { AssistantMessageEventStream } from "../utils/event-stream";
+import { rawSseEvent } from "../utils/sse-debug";
 import type { RawHttpRequestDump } from "../utils/http-inspector";
 import { armPreResponseTimeout, getStreamFirstEventTimeoutMs, getStreamIdleTimeoutMs } from "../utils/idle-iterator";
 import { notifyProviderResponse } from "../utils/provider-response";
 import { getShouldRetryFromHeaders } from "../utils/retry-after";
 import { normalizeSchemaForGoogle, toolWireSchema } from "../utils/schema";
+import { notifyProviderRetry } from "../utils/retry-wait";
 import type {
 	Content,
 	FinishReason,
@@ -1215,6 +1217,7 @@ function streamGoogleGenAIOnce<T extends "google-generative-ai" | "google-vertex
 						headers: { ...plan.headers, "Content-Type": "application/json", Accept: "text/event-stream" },
 						body: requestBody,
 						signal: options?.signal,
+						onRetry: retry => notifyProviderRetry(options, model, retry),
 						prepareInit: () => {
 							clearWatchdog?.();
 							const watchdog = armPreResponseTimeout(options?.signal, firstEventTimeoutMs);
@@ -1283,7 +1286,7 @@ function streamGoogleGenAIOnce<T extends "google-generative-ai" | "google-vertex
 			// observer turns on per-line raw capture in `readSseJson`.
 			const onSseEvent = options?.onSseEvent;
 			const sseObserver: SseEventObserver | undefined = onSseEvent
-				? event => onSseEvent({ event: event.event, data: event.data, raw: [...event.raw] }, model)
+				? event => onSseEvent(rawSseEvent(event), model)
 				: undefined;
 			// Gemini occasionally finishes with `finishReason: STOP` while emitting only an empty
 			// text part and no tool call. Delivered as-is the agent receives a blank message and

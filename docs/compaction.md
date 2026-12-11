@@ -157,6 +157,7 @@ The automatic paths are intentionally different:
    - Short-tier trade-off (deliberate): the fallback delay counts from the moment the turn settles while the cache lifetime counts from the request send, so with the default 300s delay an idle summary after a 5-minute entry always runs on an expired cache and pays a cold full-prefix read. This is accepted so a short break never triggers compaction; shorter `compaction.idleTimeoutSeconds` values (minimum 60s) can still land inside the entry's lifetime.
    - While the pass rewrites history, prompts, turn-starting custom messages, IRC wakes and background-result deliveries wait for it to finish and then run on the compacted context.
    - Uses `reason: "idle"` and does not auto-continue afterward.
+   - Methods that do not need a warm prefix (`spotlight`, `shake`, `smolscan`, `snapcompact`) run before a returning user's next submission, not on the timer. Switching models also checks these methods at the next user submission without waiting for the idle timeout. The idle threshold still applies; switching back before submitting cancels the switch trigger.
 
 ### Payload-rejection guard
 
@@ -216,11 +217,13 @@ store.[^experimental-context-history]
 
 ### Shake method
 
-Including `shake` in `compaction.methodOrder` performs an inline, local reduction instead of calling a summarization model. It replaces eligible tool results and large fenced/XML blocks with recoverable `local://N.log` spill references, using a protected recent-token window and minimum-savings threshold. Automatic shake emits the normal auto-compaction events with `action: "shake"`.
+Including `shake` in `compaction.methodOrder` performs an inline, local reduction instead of calling a summarization model. It replaces eligible tool results and large fenced/XML blocks with recoverable `local://N.log` spill references and drops older reasoning blocks (their text goes to the same spill), using a protected recent-token window and minimum-savings threshold. Reasoning the current provider still replays natively is kept, as with `/shake thinking`. Automatic shake emits the normal auto-compaction events with `action: "shake"`.
 
 Threshold, incomplete-output, and overflow recovery advance to the next configured method when shake cannot reclaim enough context to get below the recovery band; this prevents repeated no-op shake loops. Idle shake does not use that fallback because the idle timer rechecks usage before running again. Manual `/shake` is a separate, more aggressive command that can target all eligible history.
 
-`/shake thinking` removes reasoning blocks and hidden notes that quote interrupted reasoning from the active branch. It preserves blocks the current provider still replays natively and reports them as kept. Even without a shake, models that reject quoted reasoning do not receive those notes when resuming a session.
+Manual and automatic shakes append edits to the current branch. Future model requests replay those edits, including after a restart. The transcript keeps the original messages and shows a compaction divider; a fork from before the divider keeps its original context. This is context reduction, not deletion from the session file.
+
+`/shake thinking` excludes reasoning blocks and hidden notes that quote interrupted reasoning from the model context. It preserves blocks the current provider still replays natively and reports them as kept. Even without a shake, models that reject quoted reasoning do not receive those notes when resuming a session.
 
 ### Snapcompact method
 
@@ -555,7 +558,7 @@ Defined in `packages/coding-agent/src/session/context-settings.ts`:
 - `compaction.thresholdPercent` = `-1` and `compaction.thresholdTokens` = `-1`; a positive fixed token limit takes precedence over percentage, and otherwise the reserve-based threshold is used: the window less its reserve, at most `DEFAULT_THRESHOLD_CEILING_TOKENS` (690,000), so 1M-class windows compact at 690K.
 - `compaction.modelThresholds` = `{}`; `provider/model-id` or `provider/…*` prefix → a token base the threshold policy scales in place of the window (dropping a global `thresholdTokens`), a fixed trigger (`"f90000"`), or a percentage replacing both thresholds, while that model is active. Editable from the `/models` Roles view (`k`). See [Settings](./settings.md#context-compaction-and-memory).
 - `task.agentCompactionThresholdOverrides` = `{}`; exact-name task/eval agent → token count (`90000`) or percentage (`"80%"`) replacing both thresholds for that agent only. See [Settings](./settings.md#context-compaction-and-memory).
-- `compaction.idleEnabled` = `false`
+- `compaction.idleEnabled` = `true`
 - `compaction.idleThresholdTokens` = `200000`
 - `compaction.idleTimeoutSeconds` = `300` (fallback unless a confirmed 1h prompt-cache entry sets the timing)
 - `compaction.supersedeReads` = `true`

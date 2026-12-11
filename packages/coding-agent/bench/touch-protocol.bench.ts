@@ -136,7 +136,7 @@ async function measure(
 	);
 }
 
-await using temp = await TempDir.create("@otp-");
+await using temp = await TempDir.create("otp-");
 const { cwd: repo } = await initWorktreeFixture(temp, []);
 const command = [binary, "--state", temp.join("state"), "--mount", temp.join("mnt")];
 const restore = await isolateDaemonForSmokeTest();

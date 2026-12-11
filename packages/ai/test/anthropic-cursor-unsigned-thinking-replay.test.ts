@@ -146,32 +146,45 @@ describe("Cursor → Claude unsigned thinking replay (#21933)", () => {
 		expect(JSON.stringify(wire)).toContain("Non-Claude foreign reasoning.");
 	});
 
-	it("preserves unclassified direct-API reasoning as demoted text on official Claude targets", () => {
+	it("omits unclassified direct-API reasoning from replay on official Claude targets", () => {
 		const claudeTarget = testModel("anthropic-messages", "anthropic", "claude-opus-5-5", {
 			baseUrl: "https://api.anthropic.com",
 		});
+		const note = "- `src/finetune.py:12`: `batch_size = 32`";
 		const messages: Message[] = [
 			{ role: "user", content: "Summarize", timestamp: 1 },
 			assistantMessage(
 				[
-					{ type: "thinking", thinking: "Local custom model reasoning." },
-					{ type: "text", text: "Done." },
+					{ type: "thinking", thinking: note },
+					{ type: "text", text: "Checking config." },
+					{ type: "toolCall", id: "call_local_1", name: "read", arguments: { path: "finetune.py" } },
 				],
 				{
 					api: "openai-completions",
 					provider: "local-vllm",
 					model: "my-custom-finetune-7b",
-					stopReason: "stop",
+					stopReason: "toolUse",
 					timestamp: 2,
 				},
 			),
+			toolResultMessage("call_local_1", "batch_size = 32"),
 			{ role: "user", content: "Next", timestamp: 3 },
 		];
 
-		const [wire] = assistantMessagesOnWire(messages, claudeTarget);
-		expect(wire).toBeDefined();
-		expect(wire!.filter(b => b.type === "thinking")).toEqual([]);
-		expect(JSON.stringify(wire)).toContain("Local custom model reasoning.");
+		const wireMessages = convertAnthropicMessages(messages, claudeTarget, false);
+		const [assistantWire] = wireMessages
+			.filter(param => param.role === "assistant")
+			.map(param => param.content as WireBlock[]);
+		expect(assistantWire).toBeDefined();
+		expect(assistantWire!.filter(b => b.type === "thinking")).toEqual([]);
+		expect(assistantWire!.filter(b => b.type === "text")).toEqual([{ type: "text", text: "Checking config." }]);
+		const toolResultUser = wireMessages.find(
+			param =>
+				param.role === "user" &&
+				Array.isArray(param.content) &&
+				(param.content as Array<{ type?: string }>).some(b => b.type === "tool_result"),
+		);
+		expect(JSON.stringify(toolResultUser)).not.toContain(note);
 	});
 
 	it("converts narration thinking blocks to plain text when filtering cross-wire Claude thinking", () => {

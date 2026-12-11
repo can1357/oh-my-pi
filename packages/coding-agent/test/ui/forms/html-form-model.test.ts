@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "bun:test";
-import type { HtmlFormData, OptionNote } from "../../../src/tools/html-form/data";
+import type { ImageContent } from "@oh-my-pi/pi-ai";
+import type { HtmlFormResult } from "../../../src/tools/html-form/data";
 import { parseHtmlForm } from "../../../src/tools/html-form/parse";
 import type { DialogVim } from "../../../src/ui/composer/vim-editor";
 import { type HtmlFormCallbacks, HtmlFormModel } from "../../../src/ui/forms/html-form";
@@ -15,7 +16,7 @@ const DB_FORM = `<form>
 const ONE_FIELD = `<form><label>Answer <input name="answer"></label></form>`;
 
 function dialog(html: string, callbacks: Partial<HtmlFormCallbacks> = {}, vim?: DialogVim) {
-	const onSubmit = vi.fn<(data: HtmlFormData, notes: OptionNote[]) => void>();
+	const onSubmit = vi.fn<(result: HtmlFormResult) => void>();
 	const onCancel = vi.fn();
 	const model = new HtmlFormModel(parseHtmlForm(html), { onSubmit, onCancel, ...callbacks }, vim ? { vim } : {});
 	/** Press keys by id (`enter`, `ctrl+v`), or type each character of a `"text"`. */
@@ -53,7 +54,7 @@ describe("html form model", () => {
 		function onSubmitRow() {
 			const onAction = vi.fn();
 			const onCancel = vi.fn();
-			const onSubmit = vi.fn<(data: HtmlFormData, notes: OptionNote[]) => void>();
+			const onSubmit = vi.fn<(result: HtmlFormResult) => void>();
 			const model = new HtmlFormModel(
 				parseHtmlForm(`<form><label>Name <input name="name" required></label></form>`),
 				{ onSubmit, onCancel, onAction },
@@ -82,7 +83,7 @@ describe("html form model", () => {
 		it("forgets the pick when focus leaves the Submit row, so Enter there submits again", () => {
 			const { press, onAction, onSubmit } = onSubmitRow();
 			press("right", "shift+tab", ..."ada", "tab", "enter");
-			expect(onSubmit).toHaveBeenCalledWith({ name: "ada" }, []);
+			expect(onSubmit).toHaveBeenCalledWith({ data: { name: "ada" } });
 			expect(onAction).not.toHaveBeenCalled();
 		});
 	});
@@ -97,7 +98,7 @@ describe("html form model", () => {
 		expect(model.error(0)).toBe("Required");
 		expect(model.error(1)).toBe("Must match [A-Z]{3}");
 		press("enter", "enter");
-		expect(onSubmit).toHaveBeenCalledWith({ name: "", code: "abc" }, []);
+		expect(onSubmit).toHaveBeenCalledWith({ data: { name: "", code: "abc" } });
 	});
 
 	describe("text paste", () => {
@@ -149,7 +150,7 @@ describe("html form model", () => {
 				expect(onSubmit).not.toHaveBeenCalled();
 				press("enter");
 			}
-			expect(onSubmit).toHaveBeenCalledWith({ answer: text ?? "" }, []);
+			expect(onSubmit).toHaveBeenCalledWith({ data: { answer: text ?? "" } });
 		});
 
 		it("delivers paste reserved before hiding while refusing new ones", async () => {
@@ -161,6 +162,75 @@ describe("html form model", () => {
 			expect(model.data()).toEqual({ answer: "clipboard" });
 			model.paste("later");
 			expect(model.data()).toEqual({ answer: "clipboard" });
+		});
+	});
+
+	describe("free-text images", () => {
+		const image = (data: string): ImageContent => ({ type: "image", data, mimeType: "image/png" });
+
+		it("marks an image at the caret of a text field and submits it with that field's images", () => {
+			const { model, press } = dialog(ONE_FIELD, { onPasteImage: () => {} });
+			press('"see "');
+			expect(model.attachImage(image("a"), { width: 4, height: 2 })).toBe(true);
+			expect(model.data()).toEqual({ answer: "see [Image #1, 4x2]" });
+			expect(model.images().get("answer")).toEqual([image("a")]);
+		});
+
+		it("renumbers markers by appearance and reorders their images to match", () => {
+			const { model } = dialog(ONE_FIELD, { onPasteImage: () => {} });
+			model.attachImage(image("a"));
+			model.key(keyEvent("home"));
+			model.attachImage(image("b"));
+			expect(model.data()).toEqual({ answer: "[Image #1][Image #2]" });
+			expect(model.images().get("answer")).toEqual([image("b"), image("a")]);
+		});
+
+		it("moves across and deletes a whole image without consuming identical plain text", () => {
+			const { model, press } = dialog(ONE_FIELD, { onPasteImage: () => {} });
+			model.attachImage(image("a"));
+			const label = model.answer(0).text.text;
+			model.paste(label);
+			press("home", "right");
+			expect(model.answer(0).text.cursor).toBe(label.length);
+			press("backspace");
+			expect(model.result()).toEqual({ data: { answer: label } });
+		});
+
+		it("restores image ownership when a Vim deletion in a textarea is undone", () => {
+			const { model, press } = dialog(textarea, { onPasteImage: () => {} }, {});
+			model.attachImage(image("a"));
+			press("escape", "0", "x");
+			expect(model.result()).toEqual({ data: { notes: "" } });
+			press("u");
+			expect(model.result()).toEqual({ data: { notes: "[Image #1]" }, images: new Map([["notes", [image("a")]]]) });
+		});
+
+		it("attaches to a choice's Other answer, and drops the image with the answer", () => {
+			const { model, press } = dialog(DB_FORM, { onPasteImage: () => {} });
+			press("down", "down");
+			expect(model.attachImage(image("a"))).toBe(true);
+			expect(model.data()).toEqual({ db: "[Image #1]" });
+			press("up", "space");
+			expect(model.data()).toEqual({ db: "pg" });
+			expect(model.images().size).toBe(0);
+		});
+
+		it("refuses an image on an option row and in a form that takes no images", () => {
+			const onOptionRow = dialog(DB_FORM, { onPasteImage: () => {} });
+			expect(onOptionRow.model.attachImage(image("a"))).toBe(false);
+			const noImages = dialog(ONE_FIELD);
+			expect(noImages.model.imagesTaken()).toBe(false);
+			expect(noImages.model.attachImage(image("a"))).toBe(false);
+			expect(dialog(ONE_FIELD, { onPasteImage: () => {} }).model.imagesTaken()).toBe(true);
+		});
+
+		it("routes the paste key to the image paste on a box that takes images, else to the clipboard text", () => {
+			const images = clipboardDialog(ONE_FIELD, { onPasteImage: vi.fn() });
+			images.press("ctrl+v");
+			expect(images.onPasteClipboard).not.toHaveBeenCalled();
+			const textOnly = clipboardDialog(ONE_FIELD);
+			textOnly.press("ctrl+v");
+			expect(textOnly.onPasteClipboard).toHaveBeenCalledTimes(1);
 		});
 	});
 

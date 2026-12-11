@@ -275,6 +275,35 @@ fs.closeSync(fs.openSync("loose/plain/inside", "w"));`;
 	}
 
 	for (const runtime of ["python3", "python2.7"]) {
+		it.skipIf(!Bun.which(runtime))(
+			`${runtime}: keeps the agent's PYTHONUNBUFFERED from the processes a program starts`,
+			async () => {
+				const hook = touchHookEnv(await touchHookDir(), process.env);
+				const code = String.raw`import subprocess, sys
+probe = "import os; print(os.environ.get('PYTHONUNBUFFERED'))"
+sys.stdout.write(subprocess.check_output([sys.executable, "-c", probe]).decode())`;
+				const child = async (value: string) => {
+					const proc = Bun.spawn([runtime, "-c", code], {
+						env: { ...process.env, ...hook, PYTHONUNBUFFERED: value, PYTHONDONTWRITEBYTECODE: "1" },
+						stdout: "pipe",
+					});
+					return (await new Response(proc.stdout).text()).trim();
+				};
+				expect(await child("2")).toBe("None");
+				expect(await child("1")).toBe("1");
+			},
+		);
+
+		it.skipIf(!Bun.which(runtime))(`${runtime}: hides the hook module and still reports writes`, async () => {
+			const code = String.raw`import gc, sys
+assert "_omp_pyhook" not in sys.modules, sys.modules["_omp_pyhook"]
+gc.collect()
+with open(u"\u00e9.txt", "wb") as f: f.write(b"after")`;
+			const { cwd, frames, after } = await runHook(runtime, "-c", code);
+			expect(frames).toEqual([{ body: touchFrame(cwd, targetName), connection: 1, before: "before" }]);
+			expect(after).toBe("after");
+		});
+
 		it.skipIf(!Bun.which(runtime))(`${runtime}: retries an interrupted write on a fresh connection`, async () => {
 			const code = String.raw`p = u"\u00e9.txt"
 try:
@@ -312,7 +341,7 @@ with open(rooted, "wb") as f: f.write(b"written")`;
 it.skipIf(process.platform !== "linux" && process.platform !== "darwin")(
 	"writes the touch hook preload into the XDG cache",
 	async () => {
-		using temp = TempDir.createSync("@omp-touch-hook-xdg-");
+		using temp = TempDir.createSync("omp-touch-hook-xdg-");
 		const xdg = temp.join("xdg-cache");
 		await fs.promises.mkdir(path.join(xdg, "omp"), { recursive: true });
 		const child = Bun.spawn(
@@ -350,7 +379,7 @@ console.log(await touchHookDir());`,
 
 // Windows refuses to rename over a file another process holds open (#21819).
 it("keeps the hook file a concurrent call published when the rename over it is refused", async () => {
-	const temp = TempDir.createSync("@omp-touch-hook-stage-");
+	const temp = TempDir.createSync("omp-touch-hook-stage-");
 	const previousAgentDir = getAgentDir();
 	setAgentDir(temp.path());
 	const rename = vi.spyOn(fs.promises, "rename").mockImplementation(async (_staging, target) => {
