@@ -993,7 +993,7 @@ describe("GitLab Duo Workflow WebSocket state machine", () => {
 		});
 	});
 
-	it("uses project path for REST bodies and numeric project id for WebSocket", async () => {
+	it("sends exact client capabilities and routes REST by project path and WebSocket by numeric id", async () => {
 		const rest = duoFetch();
 		const sockets = socketFactory();
 		const result = streamDuo(rest.fetch, sockets.factory, {
