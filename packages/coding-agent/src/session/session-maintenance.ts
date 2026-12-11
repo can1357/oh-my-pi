@@ -2287,7 +2287,12 @@ export class SessionMaintenance {
 					throw fallbackError;
 				}
 			}
-			options?.onError?.(err);
+			try {
+				options?.onError?.(err);
+			} catch (callbackError) {
+				if (!memoryRefusal.refusal) throw callbackError;
+				logger.warn("Manual compaction onError callback failed", { error: callbackError });
+			}
 			throw error;
 		} finally {
 			if (ownsCompactionController) {
@@ -6569,7 +6574,7 @@ export class SessionMaintenance {
 			memoryRefusal?: DispatchRefusalRecord;
 		} = {},
 	): Promise<CompactionCheckResult> {
-		const memoryRefusal = options.memoryRefusal ?? createDispatchRefusalRecord();
+		let memoryRefusal = options.memoryRefusal ?? createDispatchRefusalRecord();
 		options = { ...options, memoryRefusal };
 		const compactionSettings = this.#compactionSettings;
 		// An explicit model-requested rollover bypasses the Auto-Compact toggle;
@@ -6950,14 +6955,13 @@ export class SessionMaintenance {
 							terminalTextAnswer,
 							suppressContinuation,
 						});
-					} else if (!suppressContinuation && this.#host.agent.hasDeliverableQueuedMessages()) {
-						this.#host.scheduleAgentContinue({
-							source: "frame-rescue-queued-message",
-							delayMs: 100,
+					} else {
+						continuationScheduled = this.#host.scheduleCompactionContinuation({
 							generation,
-							shouldContinue: () => this.#host.agent.hasDeliverableQueuedMessages(),
+							autoContinue: false,
+							terminalTextAnswer,
+							suppressContinuation,
 						});
-						continuationScheduled = true;
 					}
 					if (deadEndWarning) {
 						this.#host.emitNotice("warning", deadEndWarning, "compaction");
@@ -7572,9 +7576,14 @@ export class SessionMaintenance {
 					options.detachPostCommit === true,
 				);
 				if (laterUsable) {
+					// Every primary request has settled before compact() resolves (split siblings are joined).
+					// Only its optional display summary can leave a refusal on this resolved method's record.
+					// That discarded display request does not own the next method or its genuine errors.
+					if (memoryRefusal.refusal) memoryRefusal = createDispatchRefusalRecord();
 					return await this.runAutoCompaction(reason, willRetry, {
 						...options,
 						methodIndex: methodIndex + 1,
+						memoryRefusal,
 					});
 				}
 				return reason === "threshold" ? COMPACTION_CHECK_BLOCK_AUTOMATIC_CONTINUATION : COMPACTION_CHECK_NONE;
@@ -7658,17 +7667,23 @@ export class SessionMaintenance {
 					methodIndex: methodIndex + 1,
 				});
 			}
-			await this.#emitLifecycleEvent(
-				{
-					type: "auto_compaction_end",
-					action,
-					result: undefined,
-					aborted: false,
-					willRetry: false,
-					errorMessage: contextErrorMessage,
-				},
-				options.detachPostCommit === true,
-			);
+			try {
+				await this.#emitLifecycleEvent(
+					{
+						type: "auto_compaction_end",
+						action,
+						result: undefined,
+						aborted: false,
+						willRetry: false,
+						errorMessage: contextErrorMessage,
+					},
+					options.detachPostCommit === true,
+				);
+			} catch (notificationError) {
+				if (!memoryRefusal.refusal) throw notificationError;
+				logger.warn("Refused automatic compaction notification failed", { error: notificationError });
+				memoryRefusal.throwIfRefused();
+			}
 		} finally {
 			if (this.#autoCompactionAbortController === autoCompactionAbortController) {
 				this.#autoCompactionAbortController = undefined;

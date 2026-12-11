@@ -7,6 +7,7 @@ import { createMockModel, type MockResponse } from "@oh-my-pi/pi-ai/providers/mo
 import { type Context, streamSimple } from "@oh-my-pi/pi-ai";
 import { requestBodyText } from "@oh-my-pi/pi-ai/utils/request-body";
 import { CompactionCancelledError, shouldUseAnthropicNativeCompaction } from "@oh-my-pi/pi-agent-core/compaction";
+import * as compactionModule from "@oh-my-pi/pi-agent-core/compaction";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { ExtensionFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
@@ -32,13 +33,13 @@ import type { DroppedPrompt } from "@oh-my-pi/pi-coding-agent/session/agent-sess
 import { SessionAdvisors } from "@oh-my-pi/pi-coding-agent/session/session-advisors";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { sharpshooterMemoryFilePath } from "@oh-my-pi/pi-coding-agent/sharpshooter/paths";
-import { getAgentDir, setAgentDir, TempDir, withTimeout } from "@oh-my-pi/pi-utils";
+import { getAgentDir, logger, setAgentDir, TempDir, withTimeout } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
 import { LEAN_STARTUP } from "./helpers/sdk-lean-session";
 import { asGlobalFetch } from "./helpers/fetch-mock";
 import { useSessionHarness } from "./helpers/agent-session-9";
 import { writeLocalUrl } from "./helpers/agent-session-8";
-import { hold as testHold } from "./helpers/queued-message-fixtures";
+import { hold as testHold, recordedUserMessages } from "./helpers/queued-message-fixtures";
 import { createUserMessage } from "../../agent/test/helpers";
 import { sse as anthropicSse } from "../../ai/test/helpers/tai10-copilot";
 
@@ -167,8 +168,8 @@ function captureMemoryRequests(
 	return requests;
 }
 
-/** One Anthropic Messages SSE answer that says "ok". */
-function anthropicAnswer(): Response {
+/** One Anthropic Messages SSE text answer. */
+function anthropicAnswer(text = "ok"): Response {
 	return anthropicSse([
 		{
 			type: "message_start",
@@ -184,7 +185,7 @@ function anthropicAnswer(): Response {
 			},
 		},
 		{ type: "content_block_start", index: 0, content_block: { type: "text", text: "" } },
-		{ type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "ok" } },
+		{ type: "content_block_delta", index: 0, delta: { type: "text_delta", text } },
 		{ type: "content_block_stop", index: 0 },
 		{ type: "message_delta", delta: { stop_reason: "end_turn", stop_sequence: null }, usage: { output_tokens: 1 } },
 		{ type: "message_stop" },
@@ -2048,6 +2049,323 @@ describe("advisor memory context", () => {
 			const sent = [...requests.slice(2), ...wire];
 			expect(sent.length).toBeGreaterThan(0);
 			for (const request of sent) expect(request).not.toContain("CLEARED-COMPACTION-MEMORY");
+		},
+		30_000,
+	);
+
+	it.each([true, false])(
+		"keeps automatic notification errors subordinate only to an accepted refusal (refused: %s)",
+		async refused => {
+			tempDir = TempDir.createSync("pi-memory-auto-notification-");
+			const repair = failingRepair();
+			let failing = false;
+			const requests = captureMemoryRequests({
+				respond: async () => (failing ? { throw: "ordinary handoff primary failure" } : undefined),
+			});
+			vi.spyOn(localBackend, "start").mockImplementation(() => {});
+			await Bun.write(summaryFile(), "AUTO-NOTIFICATION-MEMORY");
+			let notify = true;
+			const handlerFailure = new Error("automatic handler failed");
+			const observerFailure = new Error("automatic error listener failed");
+			const { session: advised } = await startAdvised("local", {
+				inMemory: true,
+				overrides: {
+					"compaction.keepRecentTokens": 1,
+					"compaction.autoContinue": false,
+					"compaction.idleMethodOrder": ["handoff"],
+					"compaction.handoffSaveToDisk": false,
+				},
+				extensions: [
+					pi => {
+						pi.on("auto_compaction_end", () => {
+							if (notify) throw handlerFailure;
+						});
+					},
+				],
+			});
+			advised.setAdvisorEnabled(false);
+			const runner = advised.extensionRunner;
+			if (!runner) throw new Error("Expected the real extension runner");
+			const observed: string[] = [];
+			const unsubscribe = runner.onError(event => {
+				if (event.event !== "auto_compaction_end") return;
+				observed.push(event.error);
+				throw observerFailure;
+			});
+			const produced: Error[] = [];
+			const refuse = publication.refuseMemoryRequest;
+			vi.spyOn(publication, "refuseMemoryRequest").mockImplementation(onRefusal => {
+				const error = refuse(onRefusal);
+				produced.push(error);
+				return error;
+			});
+			const warnings = vi.spyOn(logger, "warn");
+			try {
+				await advised.prompt("First turn to compact.");
+				await advised.prompt("A retained second turn.");
+				if (refused) {
+					await localBackend.clear(tempDir.path(), tempDir.path(), advised);
+					repair.failing = true;
+				} else {
+					failing = true;
+				}
+				const outcome = await advised.runIdleCompaction().then(
+					() => ({ rejected: false, reason: undefined }),
+					reason => ({ rejected: true, reason }),
+				);
+				expect(observed).toEqual([handlerFailure.message]);
+				expect(outcome.rejected).toBe(true);
+				expect(produced).toHaveLength(refused ? 1 : 0);
+				expect(outcome.reason).toBe(refused ? produced[0] : observerFailure);
+				if (refused) {
+					expect(requests).toHaveLength(2);
+					expect(
+						warnings.mock.calls.some(
+							([, data]) => data !== undefined && Object.hasOwn(data, "error") && data.error === observerFailure,
+						),
+					).toBe(true);
+				}
+				expect(advised.isCompacting).toBe(false);
+				notify = false;
+				failing = false;
+				repair.failing = false;
+				await advised.prompt("Usable after automatic notification failure.");
+				await advised.waitForIdle();
+				expect(
+					recordedUserMessages(
+						advised.sessionManager.buildSessionContext().messages,
+						"Usable after automatic notification failure.",
+					),
+				).toBe(1);
+			} finally {
+				unsubscribe();
+			}
+		},
+	);
+
+	it.each([
+		{ label: "Error", failure: new Error("onError observer failed") },
+		{ label: "string", failure: "onError observer failed" },
+		{ label: "undefined", failure: undefined },
+	])(
+		"keeps the real manual refusal when onError throws $label, completes cleanup and accepts later input",
+		async ({ failure }) => {
+			tempDir = TempDir.createSync("pi-memory-manual-on-error-");
+			const repair = failingRepair();
+			const requests = captureMemoryRequests();
+			vi.spyOn(localBackend, "start").mockImplementation(() => {});
+			await Bun.write(summaryFile(), "MANUAL-ON-ERROR-MEMORY");
+			const { session: advised } = await startAdvised("local", {
+				inMemory: true,
+				overrides: {
+					"compaction.enabled": true,
+					"compaction.asyncEnabled": false,
+					"compaction.keepRecentTokens": 1,
+					"compaction.autoContinue": false,
+					"compaction.methodOrder": ["handoff", "soft"],
+				},
+			});
+			advised.setAdvisorEnabled(false);
+			await advised.prompt("First turn to compact.");
+			await advised.prompt("A retained second turn.");
+			const produced: Error[] = [];
+			const refuse = publication.refuseMemoryRequest;
+			vi.spyOn(publication, "refuseMemoryRequest").mockImplementation(onRefusal => {
+				const error = refuse(onRefusal);
+				produced.push(error);
+				return error;
+			});
+			const warnings = vi.spyOn(logger, "warn");
+			const reported: Error[] = [];
+			const ends: { aborted: boolean; errorMessage?: string }[] = [];
+			advised.subscribe(event => {
+				if (event.type === "manual_compaction_end") ends.push(event);
+			});
+			await localBackend.clear(tempDir.path(), tempDir.path(), advised);
+			repair.failing = true;
+
+			const outcome = await advised
+				.compact(undefined, {
+					mode: "handoff",
+					onError: error => {
+						reported.push(error);
+						throw failure;
+					},
+				})
+				.then(
+					() => ({ rejected: false, reason: undefined }),
+					reason => ({ rejected: true, reason }),
+				);
+
+			expect(produced).toHaveLength(1);
+			expect(outcome.rejected).toBe(true);
+			expect(outcome.reason).toBe(produced[0]);
+			expect(reported).toEqual([produced[0]]);
+			expect(
+				warnings.mock.calls.some(
+					([, data]) => data !== undefined && Object.hasOwn(data, "error") && data.error === failure,
+				),
+			).toBe(true);
+			expect(ends).toMatchObject([{ aborted: false, errorMessage: produced[0].message }]);
+			expect(repair.refused).toBe(1);
+			expect(requests).toHaveLength(2);
+			expect(advised.isCompacting).toBe(false);
+			repair.failing = false;
+			await advised.prompt("Usable after the refused manual callback.");
+			await advised.waitForIdle();
+			expect(requests).toHaveLength(3);
+			expect(
+				recordedUserMessages(
+					advised.sessionManager.buildSessionContext().messages,
+					"Usable after the refused manual callback.",
+				),
+			).toBe(1);
+		},
+	);
+
+	it.each([
+		{ label: "ordinary Error", failure: new Error("ordinary callback failure") },
+		{ label: "unprintable callback value", failure: Object.create(null) as object },
+	])("still propagates an $label thrown by manual onError without a refusal", async ({ failure }) => {
+		tempDir = TempDir.createSync("pi-memory-manual-on-error-control-");
+		let invalid = false;
+		const requests = captureMemoryRequests({
+			respond: async () => (invalid ? { content: ["Not a handoff document."] } : undefined),
+		});
+		vi.spyOn(localBackend, "start").mockImplementation(() => {});
+		const { session: advised } = await startAdvised("local", {
+			inMemory: true,
+			overrides: { "compaction.keepRecentTokens": 1, "compaction.autoContinue": false },
+		});
+		advised.setAdvisorEnabled(false);
+		await advised.prompt("First turn to compact.");
+		await advised.prompt("A retained second turn.");
+		invalid = true;
+		const reported: Error[] = [];
+		const outcome = await advised
+			.compact(undefined, {
+				mode: "handoff",
+				onError: error => {
+					reported.push(error);
+					throw failure;
+				},
+			})
+			.then(
+				() => ({ rejected: false, reason: undefined }),
+				reason => ({ rejected: true, reason }),
+			);
+		expect(outcome.rejected).toBe(true);
+		expect(outcome.reason).toBe(failure);
+		expect(reported).toMatchObject([{ message: "Handoff generation produced an invalid document" }]);
+		expect(advised.isCompacting).toBe(false);
+		invalid = false;
+		await advised.prompt("Usable after the ordinary callback failure.");
+		await advised.waitForIdle();
+		expect(requests).toHaveLength(4);
+		expect(
+			recordedUserMessages(
+				advised.sessionManager.buildSessionContext().messages,
+				"Usable after the ordinary callback failure.",
+			),
+		).toBe(1);
+	});
+
+	it.each(["valid handoff", "failed handoff then remote"] as const)(
+		"does not let an optional-only summary refusal own a later %s after no reduction",
+		async lane => {
+			tempDir = TempDir.createSync("pi-memory-optional-summary-next-method-");
+			vi.spyOn(localBackend, "start").mockImplementation(() => {});
+			await Bun.write(summaryFile(), "OPTIONAL-SUMMARY-MEMORY");
+			let summarizing = false;
+			let initialTurns = 0;
+			captureMemoryRequests({
+				respond: async () => {
+					if (!summarizing)
+						return { content: [++initialTurns === 1 ? "old answer ".repeat(4_000) : "retained answer"] };
+					if (lane === "failed handoff then remote") return { throw: "handoff primary failed for itself" };
+					return undefined;
+				},
+			});
+			const { session: advised } = await startAdvised("local", {
+				inMemory: true,
+				overrides: {
+					"compaction.enabled": true,
+					"compaction.asyncEnabled": false,
+					"compaction.keepRecentTokens": 1_000,
+					"compaction.autoContinue": false,
+					"compaction.handoffSaveToDisk": false,
+					"compaction.methodOrder": ["soft", "handoff", "remote"],
+					"compaction.idleMethodOrder": ["soft", "handoff", "remote"],
+					"compaction.remoteEndpoint": "https://memory-compaction.invalid/summary",
+					"retry.enabled": false,
+					modelRoles: { smol: "anthropic/claude-haiku-4-5" },
+				},
+			});
+			advised.setAdvisorEnabled(false);
+			await advised.prompt("First turn to compact.");
+			await advised.prompt("A retained second turn.");
+			const requests: string[] = [];
+			const remoteBudgets: number[] = [];
+			const fetch = asGlobalFetch(async (input, init) => {
+				requests.push(String(input));
+				if (String(input) === "https://memory-compaction.invalid/summary") {
+					const body = JSON.parse(requestBodyText(init) ?? "{}") as { maxTokens: number };
+					remoteBudgets.push(body.maxTokens);
+					return Response.json({ summary: "A compact remote summary." });
+				}
+				if (!String(input).startsWith("https://api.anthropic.com/")) {
+					throw new Error(`Unexpected compaction provider: ${String(input)}`);
+				}
+				// The full primary was admitted and sent. Clear before its response returns, so only the
+				// subsequent display-only request is refused by the captured send fence.
+				await localBackend.clear(tempDir.path(), tempDir.path(), advised);
+				return anthropicAnswer("inflated summary ".repeat(20_000));
+			});
+			const compact = compactionModule.compact;
+			// The Anthropic cowork transport is not global fetch. Inject the existing fetch option into
+			// the real engine so the real provider, all admissions and the optional request still run.
+			vi.spyOn(compactionModule, "compact").mockImplementation(
+				(preparation, candidate, apiKey, instructions, signal, options) =>
+					compact(preparation, candidate, apiKey, instructions, signal, { ...options, fetch }),
+			);
+			const produced: Error[] = [];
+			const refuse = publication.refuseMemoryRequest;
+			vi.spyOn(publication, "refuseMemoryRequest").mockImplementation(onRefusal => {
+				const error = refuse(onRefusal);
+				produced.push(error);
+				return error;
+			});
+			const ends: { action: string; errorMessage?: string; committed: boolean }[] = [];
+			advised.subscribe(event => {
+				if (event.type === "auto_compaction_end")
+					ends.push({
+						action: event.action,
+						errorMessage: event.errorMessage,
+						committed: event.result !== undefined,
+					});
+			});
+			summarizing = true;
+			await advised.runIdleCompaction();
+			await advised.waitForIdle();
+
+			expect(produced).toHaveLength(1);
+			expect(ends[0]).toMatchObject({ action: "context-full", committed: false });
+			expect(ends[0]?.errorMessage).toContain("would not reduce context");
+			expect(ends.at(-1)).toMatchObject({
+				action: lane === "valid handoff" ? "handoff" : "remote",
+				committed: true,
+			});
+			expect(ends.some(event => event.errorMessage?.includes(MEMORY_REFUSAL))).toBe(false);
+			if (lane === "failed handoff then remote") {
+				expect(ends[1]?.errorMessage).toContain("handoff primary failed for itself");
+				// The configured summary endpoint serves both the primary and its optional 512-token display summary.
+				expect(requests.filter(url => url === "https://memory-compaction.invalid/summary")).toHaveLength(2);
+				expect(remoteBudgets[0]).toBeGreaterThan(512);
+				expect(remoteBudgets[1]).toBe(512);
+			} else {
+				expect(requests).toHaveLength(1);
+			}
+			expect(advised.sessionManager.getBranch().filter(entry => entry.type === "compaction")).toHaveLength(1);
 		},
 		30_000,
 	);

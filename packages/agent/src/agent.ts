@@ -25,7 +25,7 @@ import {
 } from "@oh-my-pi/pi-ai";
 import type { Dialect } from "@oh-my-pi/pi-ai/dialect";
 import * as AIError from "@oh-my-pi/pi-ai/error";
-import { createDispatchRefusalRecord, type DispatchRefusalRecord } from "@oh-my-pi/pi-ai/utils/transport-fetch";
+import { createDispatchRefusalRecord } from "@oh-my-pi/pi-ai/utils/transport-fetch";
 import { openAIResponsesReplaysNativeHistory } from "@oh-my-pi/pi-ai/providers/openai-responses-state";
 import type { HarmonyAuditEvent } from "@oh-my-pi/pi-ai/utils/harmony-leak";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
@@ -1142,7 +1142,7 @@ export class Agent {
 	async #dequeueAfterHooks(
 		queue: QueuedMessageQueue,
 		signal: AbortSignal,
-		record?: DispatchRefusalRecord,
+		record?: AgentRunRefusal,
 	): Promise<AgentMessage[]> {
 		record?.throwIfRefused();
 		const pending = queue === "steering" ? this.#steeringQueue : this.#followUpQueue;
@@ -1168,7 +1168,7 @@ export class Agent {
 	async #prepareQueuedMessageBatch(
 		queue: QueuedMessageQueue,
 		signal: AbortSignal,
-		record?: DispatchRefusalRecord,
+		record?: AgentRunRefusal,
 	): Promise<AgentMessage[]> {
 		if (this.#queuedMessageClaims[queue]) return [];
 		const messages = queue === "steering" ? this.#dequeueSteeringMessages() : this.#dequeueFollowUpMessages();
@@ -1183,7 +1183,9 @@ export class Agent {
 
 		const claim: QueuedMessageClaim = { messages, controller: new AbortController() };
 		this.#queuedMessageClaims[queue] = claim;
-		const preparationSignal = AbortSignal.any([signal, claim.controller.signal]);
+		const preparationSignal = AbortSignal.any(
+			record ? [signal, claim.controller.signal, record.refusalSignal] : [signal, claim.controller.signal],
+		);
 		// The batch's own record. A refusal is accepted only while this claim still owns the batch and its preparation was
 		// not cancelled first; accepted, it withholds the batch from every later automatic dequeue and reaches the run's
 		// record at once, never later in a catch.
@@ -1224,6 +1226,7 @@ export class Agent {
 			// The recorded decision is restored before cancellation is read; the finally below restores the refused
 			// batch to its queue, withheld since its refusal.
 			preparationRefusal.throwIfRefused();
+			record?.throwIfRefused();
 			if (signal.aborted) throw error;
 			if (preparationSignal.aborted || this.#queuedMessageClaims[queue] !== claim) return [];
 			throw error;

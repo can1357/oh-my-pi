@@ -11172,6 +11172,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const generation = this.#promptGeneration;
 		const laps = new Laps();
 		await this.#prewalk.beginAutoTask(message);
+		if (signal.aborted || this.#promptGeneration !== generation) return { commit: () => undefined };
 		laps.lap("beginTaskMs");
 		// Past the cap, the before-model-call gate refuses this task's first request and reports it; judging it, or
 		// moving it to an `escalate` planner, would only spend and switch for a request that is never sent.

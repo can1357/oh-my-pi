@@ -1134,6 +1134,50 @@ describe("AgentSession cohort release ownership", () => {
 		expect(target.getQueuedMessages()).toMatchObject(EMPTY);
 	});
 
+	it("keeps a usage-held cohort queued through the no-preparation frame-rescue continuation until explicit input", async () => {
+		const { session: target, mock } = createTestSession({
+			mock: { handler: { content: ["answered"] } },
+			settings: {
+				"retry.usageAwareFallback": true,
+				"compaction.enabled": true,
+				"compaction.asyncEnabled": false,
+				"compaction.autoContinue": false,
+				"compaction.methodOrder": ["soft"],
+				"compaction.idleMethodOrder": ["soft"],
+			},
+		});
+		await target.prompt("seed");
+		const refusal = new RangeError("usage denied before Agent owns a run");
+		vi.spyOn(TurnRecovery.prototype, "maybeApplyUsageAwareFallback").mockImplementationOnce(
+			async (_signal, _confirmer, onDenial) => {
+				onDenial?.(refusal);
+				throw refusal;
+			},
+		);
+		await target.followUp(RETAINED);
+		await target.waitForIdle();
+		// This cohort belongs to the session's preflight hold, not Agent's withheld set.
+		expect(target.agent.hasDeliverableQueuedMessages()).toBe(true);
+		expect(recordedUserMessages(target.messages, RETAINED)).toBe(0);
+		const ends: boolean[] = [];
+		target.subscribe(event => {
+			if (event.type === "auto_compaction_end") ends.push(event.skipped === true);
+		});
+
+		await target.runIdleCompaction();
+		await target.waitForIdle();
+
+		expect(ends).toEqual([true]);
+		expect(mock.calls).toHaveLength(1);
+		expect(recordedUserMessages(target.messages, RETAINED)).toBe(0);
+		expect(target.getQueuedMessages()).toMatchObject({ followUp: [RETAINED] });
+		await target.followUp(EXPLICIT);
+		await target.waitForIdle();
+		expect(recordedUserMessages(target.messages, RETAINED)).toBe(1);
+		expect(recordedUserMessages(target.messages, EXPLICIT)).toBe(1);
+		expect(target.getQueuedMessages()).toMatchObject(EMPTY);
+	});
+
 	const ORDINARY_ERRORS = [
 		{ label: "Error", value: new RangeError("newer ordinary usage failure") },
 		{ label: "string", value: "newer ordinary usage failure" },

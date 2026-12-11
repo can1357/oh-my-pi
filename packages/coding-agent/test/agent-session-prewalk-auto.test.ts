@@ -13,8 +13,9 @@ import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/typ
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { PromptOptions } from "@oh-my-pi/pi-coding-agent/session/agent-session-types";
 import type { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
-import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
+import { convertToLlm, USER_INTERRUPT_LABEL } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { PrewalkCoordinator } from "@oh-my-pi/pi-coding-agent/session/prewalk";
 import {
 	cfgPrewalkAuto,
 	cfgPrewalkAutoTarget,
@@ -26,10 +27,12 @@ import {
 } from "@oh-my-pi/pi-coding-agent/session/settings";
 import { EAGER_TODO_PRELUDE_MESSAGE_TYPE } from "@oh-my-pi/pi-coding-agent/session/todo-tracker";
 import { executeBuiltinSlashCommand } from "@oh-my-pi/pi-coding-agent/slash-commands/builtin-registry";
-import { TempDir } from "@oh-my-pi/pi-utils";
+import { logger, TempDir } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
 import { asGlobalFetch } from "./helpers/fetch-mock";
 import { mockSchedulerWaitWithClock } from "./helpers/mock-scheduler-clock";
+import { hold, recordedUserMessages } from "./helpers/queued-message-fixtures";
+import { refusalRows } from "../../ai/test/helpers/refusing-admission";
 
 /**
  * `prewalk.auto`: the native judge decides per user task whether to arm the
@@ -195,6 +198,7 @@ describe("AgentSession auto-prewalk", () => {
 		/** `todo.eager`, which adds a first-turn reminder before the judge answers. */
 		todoEager?: "preferred" | "always";
 		beforeStream?: (context: Context, options?: SimpleStreamOptions) => Promise<void>;
+		autoParallel?: boolean;
 	}
 
 	function createFixture(responses: MockResponse[], options: FixtureOptions = {}) {
@@ -218,6 +222,7 @@ describe("AgentSession auto-prewalk", () => {
 			modelRoles: { judge: "typesafe/jev-1.14.0" },
 			...(options.auto ? { "prewalk.auto": options.auto } : {}),
 			...(options.todoEager ? { "todo.eager": options.todoEager } : {}),
+			...(options.autoParallel ? { "task.autoParallel": "suggest" } : {}),
 		});
 		settings.setModelRole("smol", `${target.provider}/${target.id}:low`);
 		const mock = createMockModel({ responses });
@@ -227,12 +232,13 @@ describe("AgentSession auto-prewalk", () => {
 		const [nudges, customs]: string[][][] = [[], []];
 		const contexts: string[] = [];
 		let requestCustoms: string[] = [];
+		const fixtureTools = options.autoParallel ? [...tools, { ...tools[0], name: "task", label: "task" }] : tools;
 		const agent = new Agent({
 			getApiKey: () => "test-key",
 			initialState: {
 				model: primary,
 				systemPrompt: ["Test"],
-				tools,
+				tools: fixtureTools,
 				messages: [],
 				thinkingLevel: Effort.High,
 			},
@@ -256,7 +262,7 @@ describe("AgentSession auto-prewalk", () => {
 			sessionManager: SessionManager.inMemory(tempDir.path()),
 			settings,
 			modelRegistry,
-			toolRegistry,
+			toolRegistry: options.autoParallel ? new Map(fixtureTools.map(tool => [tool.name, tool])) : toolRegistry,
 			thinkingLevel: Effort.High,
 			prewalk: options.startupArm && { target: options.startupArm, thinkingLevel: Effort.Low },
 			agentKind: options.agentKind,
@@ -550,6 +556,154 @@ describe("AgentSession auto-prewalk", () => {
 			expect(f.nudges[1]).toEqual([]);
 			expect(f.nudges[2]).toContain("prewalk-plan");
 			expect(f.requested).toEqual([f.primary.id, f.primary.id, f.primary.id, f.target.id]);
+		});
+
+		it.each(refusalRows())(
+			"starts no new judge or request when a live queued preparation refuses with %s while the next task resets",
+			async (_label, refusal) => {
+				const calls = stubJudge([DIRECT]);
+				const preparing = hold();
+				const resetting = hold();
+				const opened = Promise.withResolvers<void>();
+				let claiming: Promise<unknown> | undefined;
+				let first = true;
+				const f = createFixture([done("first"), done("recovered"), done("released")], {
+					auto: "on",
+					autoParallel: true,
+					beforeStream: async (_context, options) => {
+						if (!first) return;
+						first = false;
+						const { liveSteering: live, signal } = options ?? {};
+						if (!live || !signal) throw new Error("Expected live queued steering");
+						opened.resolve();
+						await live.wait(signal);
+						claiming = live.claim(signal);
+						await preparing.reached;
+					},
+				});
+				const prepare = f.session.agent.prepareQueuedMessages;
+				let refuseSteering = true;
+				f.session.agent.prepareQueuedMessages = async (messages, signal, queue, onRefusal) => {
+					if (queue !== "steering" || !refuseSteering) return prepare?.(messages, signal, queue, onRefusal);
+					refuseSteering = false;
+					await preparing.wait();
+					onRefusal?.(refusal);
+					throw refusal;
+				};
+				const begin = PrewalkCoordinator.prototype.beginAutoTask;
+				let resetNext = true;
+				vi.spyOn(PrewalkCoordinator.prototype, "beginAutoTask").mockImplementation(async function (
+					this: PrewalkCoordinator,
+					task,
+				) {
+					await begin.call(this, task);
+					if (!resetNext || !JSON.stringify(task).includes("inspect sync")) return;
+					resetNext = false;
+					await resetting.wait();
+				});
+				const warnings = vi.spyOn(logger, "warn");
+				const running = f.session.prompt("explain the engine");
+				try {
+					await opened.promise;
+					await f.session.steer("use tabs");
+					await f.session.followUp("1. inspect sync\n2. fix cursor");
+					await resetting.reached;
+					const judgedBeforeRefusal = calls.length;
+					preparing.release();
+					await claiming;
+					resetting.release();
+					await running;
+					await f.session.waitForIdle();
+
+					expect(calls).toHaveLength(judgedBeforeRefusal);
+					expect(f.requested).toHaveLength(1);
+					expect(f.session.messages.at(-1)).toMatchObject({ role: "assistant", errorDispatchRefused: true });
+					expect(
+						warnings.mock.calls.some(
+							([message, data]) => message === "Agent run threw" && data?.error === refusal,
+						),
+					).toBe(true);
+					expect(recordedUserMessages(f.session.messages, "use tabs")).toBe(0);
+					expect(recordedUserMessages(f.session.messages, "inspect sync")).toBe(0);
+					expect(f.session.getQueuedMessages()).toMatchObject({
+						steering: ["use tabs"],
+						followUp: ["1. inspect sync\n2. fix cursor"],
+					});
+
+					await f.session.prompt("release the retained tasks");
+					await f.session.waitForIdle();
+					expect(asked(calls).find(call => call.state.request.includes("inspect sync"))?.state.request).toContain(
+						"fix cursor",
+					);
+					expect(f.contexts.find(context => context.includes("release the retained tasks"))).toContain("use tabs");
+					expect(f.contexts.at(-1)).toContain("inspect sync");
+					expect(f.contexts.at(-1)).toContain("fix cursor");
+					expect(f.session.messages.at(-1)).toMatchObject({
+						role: "assistant",
+						content: [{ type: "text", text: "done released" }],
+						stopReason: "stop",
+					});
+					expect(recordedUserMessages(f.session.messages, "use tabs")).toBe(1);
+					expect(recordedUserMessages(f.session.messages, "inspect sync")).toBe(1);
+				} finally {
+					preparing.release();
+					resetting.release();
+					await running;
+				}
+			},
+		);
+
+		it("starts no new judge after an interrupt during a queued task reset and accepts the next explicit task", async () => {
+			const calls = stubJudge([DIRECT]);
+			const resetting = hold();
+			const f = createFixture([done("first"), done("recovered"), done("released")], {
+				auto: "on",
+				autoParallel: true,
+			});
+			followUpOnce(f.session, "1. inspect sync\n2. fix cursor");
+			const begin = PrewalkCoordinator.prototype.beginAutoTask;
+			let resetNext = true;
+			vi.spyOn(PrewalkCoordinator.prototype, "beginAutoTask").mockImplementation(async function (
+				this: PrewalkCoordinator,
+				task,
+			) {
+				await begin.call(this, task);
+				if (!resetNext || !JSON.stringify(task).includes("inspect sync")) return;
+				resetNext = false;
+				await resetting.wait();
+			});
+			const running = f.session.prompt("explain the engine");
+			try {
+				await resetting.reached;
+				const judgedBeforeAbort = calls.length;
+				const aborting = f.session.abort({ reason: USER_INTERRUPT_LABEL });
+				resetting.release();
+				await aborting;
+				await running;
+				await f.session.waitForIdle();
+				expect(calls).toHaveLength(judgedBeforeAbort);
+				expect(f.requested).toHaveLength(1);
+				expect(recordedUserMessages(f.session.messages, "inspect sync")).toBe(0);
+				expect(
+					f.session.messages.some(message => message.role === "assistant" && message.errorDispatchRefused),
+				).toBe(false);
+				await f.session.prompt("release the retained task");
+				await f.session.waitForIdle();
+				expect(asked(calls).find(call => call.state.request.includes("inspect sync"))?.state.request).toContain(
+					"fix cursor",
+				);
+				expect(f.contexts.at(-1)).toContain("inspect sync");
+				expect(f.contexts.at(-1)).toContain("fix cursor");
+				expect(f.session.messages.at(-1)).toMatchObject({
+					role: "assistant",
+					content: [{ type: "text", text: "done released" }],
+					stopReason: "stop",
+				});
+				expect(recordedUserMessages(f.session.messages, "inspect sync")).toBe(1);
+			} finally {
+				resetting.release();
+				await running;
+			}
 		});
 	});
 
