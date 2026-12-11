@@ -64,7 +64,7 @@ it.each([
 	['@@:begin\n@@:open "src/two words.ts"\n@@:find\nold\n@@:rep\n*** Edit File: phantom.ts', "Edited `two words.ts`"],
 	["*** Edit File: src/legacy.ts all\n*** Find\nold\n*** Replace\nnew", "Edited `legacy.ts`"],
 	["\\@@:open quoted.ts\n @@:open indented.ts\n@@:OPEN uppercase.ts", "Edited files"],
-	['@@:begin\nexample\u2028@@:open not-a-row.ts\n@@:end\n@@:open after-end.ts', "Edited files"],
+	["@@:begin\nexample\u2028@@:open not-a-row.ts\n@@:end\n@@:open after-end.ts", "Edited files"],
 ])("names only an edit target in the panel for %s", (input, caption) => {
 	expect(describeStep("edit", { input }, undefined).done).toBe(caption);
 });

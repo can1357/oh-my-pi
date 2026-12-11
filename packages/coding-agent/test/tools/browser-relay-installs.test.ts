@@ -284,6 +284,40 @@ describe("Chrome native host install", () => {
 			expect(await launcher.exited).toBe(0);
 		},
 	);
+
+	it.skipIf(process.platform === "win32")(
+		"hands the installing omp's path variables to a host Chrome starts without them, even after a bare-env refresh",
+		async () => {
+			const dir = home.join("relay");
+			const source = home.join("print-env.ts");
+			await Bun.write(
+				source,
+				"process.stdout.write(JSON.stringify({ natives: process.env.PI_NATIVES_DIR ?? null, data: process.env.XDG_DATA_HOME ?? null, config: process.env.PI_CONFIG_DIR ?? null }));\n",
+			);
+			const options = { platform: "linux" as const, home: home.path(), dir, command: [process.execPath, source] };
+			// Chrome's environment: none of the shell profile's variables.
+			const runHost = async () => {
+				const host = Bun.spawn([path.join(dir, "native-host")], {
+					cwd: home.path(),
+					env: { HOME: home.path(), PATH: process.env.PATH },
+					stdout: "pipe",
+				});
+				const printed = await new Response(host.stdout).json();
+				expect(await host.exited).toBe(0);
+				return printed;
+			};
+			const natives = home.join("omp's natives");
+			await writeRelayNativeHost([], { ...options, env: { PI_NATIVES_DIR: natives, XDG_DATA_HOME: "/xdg/data" } });
+			expect(await runHost()).toEqual({ natives, data: "/xdg/data", config: null });
+			// A startup refresh from an omp without the profile keeps them; one that sets a value updates it.
+			await refreshRelayNativeHost([], { ...options, env: {} });
+			await refreshRelayNativeHost([], { ...options, env: { PI_CONFIG_DIR: ".omp-work", XDG_DATA_HOME: "/xdg/2" } });
+			expect(await runHost()).toEqual({ natives, data: "/xdg/2", config: ".omp-work" });
+			// An explicit install writes exactly the installing environment, so unsetting a variable takes effect.
+			await writeRelayNativeHost([], { ...options, env: {} });
+			expect(await runHost()).toEqual({ natives: null, data: null, config: null });
+		},
+	);
 });
 
 it.skipIf(process.platform === "win32")(
