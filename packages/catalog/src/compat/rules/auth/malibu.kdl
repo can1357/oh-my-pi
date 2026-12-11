@@ -1,0 +1,10 @@
+auth "malibu" {
+	name "Malibu"
+	login "api-key" {
+		auth-url "https://malibu.tech/console/keys"
+		instructions "Create an API key in the Malibu console and paste it here"
+		prompt "Paste your Malibu API key" placeholder="mp_..."
+		// `/v1/models` rejects an invalid Bearer key with 401 while leaving valid keys free of token spend.
+		validate "models-endpoint" label="Malibu" url="https://api.malibu.tech/v1/models"
+	}
+}

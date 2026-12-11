@@ -5951,3 +5951,218 @@ export function arkaneCloudModelManagerOptions(config?: ModelManagerConfig): Mod
 		mapModel: mapArkaneCloudModel,
 	});
 }
+
+const MALIBU_DEFAULT_BASE_URL = "https://api.malibu.tech/v1";
+const MALIBU_RATE_CARD_TIMEOUT_MS = 2_500;
+
+interface MalibuRateCardRow {
+	prompt_rate_per_mtok?: unknown;
+	completion_rate_per_mtok?: unknown;
+	prompt_cache_hit_rate_per_mtok?: unknown;
+}
+
+interface MalibuRateCardLookup {
+	usdPerMillionCredits: number;
+	rows: Record<string, MalibuRateCardRow>;
+}
+
+function resolveMalibuCost(
+	entry: OpenAICompatibleModelRecord,
+	rateCard: MalibuRateCardLookup | undefined,
+	fallback?: TokenCost,
+): TokenCost {
+	if (!rateCard) return fallback ?? { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
+	const id = typeof entry.id === "string" ? entry.id : "";
+	const aliases = Array.isArray(entry.aliases) ? entry.aliases.filter((v): v is string => typeof v === "string") : [];
+	let row: MalibuRateCardRow | undefined;
+	for (const key of [id, ...aliases]) {
+		const candidate = rateCard.rows[key];
+		if (isRecord(candidate)) {
+			row = candidate;
+			break;
+		}
+	}
+	if (!row) return fallback ?? { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
+	const scale = rateCard.usdPerMillionCredits / 1_000_000;
+	const roundUsd = (raw: number): number => Math.round(raw * 1_000_000_000) / 1_000_000_000;
+	return {
+		input: roundUsd(toPositiveNumber(row.prompt_rate_per_mtok, 0) * scale),
+		output: roundUsd(toPositiveNumber(row.completion_rate_per_mtok, 0) * scale),
+		cacheRead: roundUsd(toPositiveNumber(row.prompt_cache_hit_rate_per_mtok, 0) * scale),
+		cacheWrite: 0,
+	};
+}
+
+function mapMalibuModel(
+	entry: OpenAICompatibleModelRecord,
+	baseUrl: string,
+	reference: ModelSpec<"openai-completions"> | undefined,
+	rateCard: MalibuRateCardLookup | undefined,
+): ModelSpec<"openai-completions"> | null {
+	if (entry.available === false) return null;
+	const id = typeof entry.id === "string" ? entry.id.trim() : "";
+	if (!id || isExcludedModel("malibu", id)) return null;
+	const caps = isRecord(entry.capabilities) ? entry.capabilities : {};
+	const { kind: _inheritedKind, ...chatReference } = reference ?? {};
+	const hasReasoning = typeof caps.reasoning === "boolean";
+	const reasoning = hasReasoning ? caps.reasoning === true : (reference?.reasoning ?? false);
+	const rawEfforts = caps.supported_reasoning_efforts;
+	const acceptsNone = Array.isArray(rawEfforts) && rawEfforts.includes("none");
+	const efforts = knownEffortLadder(rawEfforts);
+	const baseSpec: ModelSpec<"openai-completions"> = {
+		...chatReference,
+		id,
+		name: toModelName(entry.name, reference?.name ?? id),
+		api: "openai-completions",
+		provider: "malibu",
+		baseUrl,
+		reasoning,
+		input:
+			typeof caps.vision === "boolean"
+				? caps.vision
+					? ["text", "image"]
+					: ["text"]
+				: (reference?.input ?? ["text"]),
+		...(typeof caps.tools === "boolean" ? { supportsTools: caps.tools } : {}),
+		cost: resolveMalibuCost(entry, rateCard, reference?.cost),
+		contextWindow: toPositiveNumber(
+			caps.context_length ?? entry.context_length ?? caps.max_context_tokens ?? entry.max_context_tokens,
+			reference?.contextWindow ?? null,
+		),
+		maxTokens: toPositiveNumber(
+			caps.max_output_tokens ?? entry.max_output_tokens ?? entry.max_completion_tokens,
+			reference?.maxTokens ?? null,
+		),
+	};
+	let advertised: AdvertisedReasoning | undefined;
+	if (!reasoning) {
+		if (hasReasoning || Array.isArray(rawEfforts)) advertised = { kind: "none" };
+	} else if (efforts) {
+		advertised = { kind: "ladder", efforts, acceptsNone, requiresEffort: !acceptsNone };
+	} else if (hasReasoning) {
+		advertised = { kind: "native" };
+	}
+	const mapped = withAdvertisedEfforts(baseSpec, advertised, false) as ModelSpec<"openai-completions">;
+	if (advertised !== undefined && mapped.reasoning && efforts && !acceptsNone) {
+		return {
+			...mapped,
+			compat: {
+				...mapped.compat,
+				reasoningDisableMode: "lowest-effort" as const,
+			},
+		};
+	}
+	return mapped;
+}
+
+async function fetchMalibuRateCard(
+	baseUrl: string,
+	headers: Record<string, string>,
+	fetchImpl: FetchImpl,
+	parentSignal: AbortSignal,
+	timeoutMs = MALIBU_RATE_CARD_TIMEOUT_MS,
+): Promise<MalibuRateCardLookup | undefined> {
+	if (parentSignal.aborted) return undefined;
+	const controller = new AbortController();
+	let timer: ReturnType<typeof setTimeout> | undefined;
+	let onParentAbort: (() => void) | undefined;
+	try {
+		const timeoutPromise = new Promise<undefined>(resolve => {
+			onParentAbort = () => {
+				controller.abort(parentSignal.reason);
+				resolve(undefined);
+			};
+			parentSignal.addEventListener("abort", onParentAbort, { once: true });
+			timer = setTimeout(() => {
+				controller.abort(new DOMException("The operation timed out.", "TimeoutError"));
+				resolve(undefined);
+			}, timeoutMs);
+		});
+		const requestPromise = (async (): Promise<MalibuRateCardLookup | undefined> => {
+			try {
+				const response = await fetchImpl(`${baseUrl}/rate-card`, {
+					method: "GET",
+					headers,
+					signal: controller.signal,
+				});
+				if (!response.ok) return undefined;
+				const payload: unknown = await response.json();
+				if (!isRecord(payload) || !isRecord(payload.rows)) return undefined;
+				return {
+					usdPerMillionCredits: toPositiveNumber(payload.usd_per_million_credits, 1),
+					rows: payload.rows as Record<string, MalibuRateCardRow>,
+				};
+			} catch {
+				return undefined;
+			}
+		})();
+		return await Promise.race([requestPromise, timeoutPromise]);
+	} finally {
+		if (timer !== undefined) clearTimeout(timer);
+		if (onParentAbort) parentSignal.removeEventListener("abort", onParentAbort);
+	}
+}
+
+async function fetchMalibuModels(
+	baseUrl: string,
+	references: Map<string, ModelSpec<"openai-completions">>,
+	apiKey: string | undefined,
+	fetch?: FetchImpl,
+): Promise<ModelSpec<"openai-completions">[] | null> {
+	const headers: Record<string, string> = { Accept: "application/json" };
+	if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
+	const fetchImpl = discoveryFetch(fetch);
+	const rateCardCancel = new AbortController();
+	const rateCardPromise = fetchMalibuRateCard(baseUrl, headers, fetchImpl, rateCardCancel.signal);
+	let modelsPayload: unknown;
+	try {
+		const loadedModels = await withOpenAICompatibleDiscoveryTimeout(
+			DEFAULT_OPENAI_COMPATIBLE_DISCOVERY_TIMEOUT_MS,
+			async signal => {
+				const modelsResponse = await fetchImpl(`${baseUrl}/models`, { method: "GET", headers, signal });
+				if (!modelsResponse.ok) return null;
+				return (await modelsResponse.json()) as unknown;
+			},
+		);
+		if (!loadedModels) {
+			rateCardCancel.abort();
+			return null;
+		}
+		modelsPayload = loadedModels;
+	} catch {
+		rateCardCancel.abort();
+		return null;
+	}
+	if (!isRecord(modelsPayload) || !Array.isArray(modelsPayload.data)) {
+		rateCardCancel.abort();
+		return null;
+	}
+	const rateCard = await rateCardPromise;
+	const models = new Map<string, ModelSpec<"openai-completions">>();
+	for (const entry of modelsPayload.data) {
+		if (!isRecord(entry)) continue;
+		const reference = typeof entry.id === "string" ? references.get(entry.id) : undefined;
+		const mapped = mapMalibuModel(entry, baseUrl, reference, rateCard);
+		if (mapped && !models.has(mapped.id)) models.set(mapped.id, mapped);
+	}
+	return [...models.values()];
+}
+
+/** Malibu: `/v1/models` and `/v1/rate-card` are public and authoritative; optional keys validate against `/v1/models`. */
+export function malibuModelManagerOptions(config?: ModelManagerConfig): ModelManagerOptions<"openai-completions"> {
+	const apiKey = config?.apiKey;
+	const baseUrl = (config?.baseUrl ?? getDefaultModelDiscoveryBaseUrl("malibu") ?? MALIBU_DEFAULT_BASE_URL).replace(
+		/\/+$/,
+		"",
+	);
+	const references = createBundledReferenceMap<"openai-completions">("malibu");
+	return {
+		providerId: "malibu",
+		cacheProviderId: resolveModelCacheProviderId("malibu", { baseUrl }),
+		dynamicModelsAuthoritative: true,
+		dynamicCostAuthoritative: true,
+		dynamicInputAuthoritative: true,
+		dynamicReasoningAuthoritative: true,
+		fetchDynamicModels: () => fetchMalibuModels(baseUrl, references, apiKey, config?.fetch),
+	};
+}

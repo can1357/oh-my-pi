@@ -1,0 +1,54 @@
+// Malibu (malibu.tech): OpenAI-compatible router at api.malibu.tech/v1 with
+// public `/v1/models` capability metadata and `/v1/rate-card` pricing.
+
+provider "malibu" {
+	default-model "deepseek/deepseek-v4.1-flash"
+	env "MALIBU_API_KEY"
+	base-url "https://api.malibu.tech/v1"
+	dynamic-models-authoritative #true
+	skip-cross-provider-reference-fills #true
+	discovery label="Malibu" allow-unauthenticated=#true
+
+	// Malibu exposes every upstream model behind OpenAI Chat Completions with
+	// top-level `reasoning_effort` and `reasoning_content`.
+	thinking-format "openai"
+	trust-explicit-thinking-only #true
+
+	seed api="openai-completions" base-url="https://api.malibu.tech/v1" bundle="fallback" {
+		model "deepseek/deepseek-v4.1-flash" name="DeepSeek V4.1 Flash" {
+			reasoning #true
+			input "text" "image"
+			cost input=0.02 output=0.12 cache-read=0.004 cache-write=0
+			limits context=1048576 max-tokens=131072
+			thinking-mode "effort"
+			thinking-efforts "low" "medium" "high"
+			thinking-requires-effort #true
+		}
+		model "Solstice-AI/GLM-5.3-Flash-UNCENSORED-mlx-oQ4e-DFlash2" name="GLM 5.3 Flash Uncensored" {
+			reasoning #true
+			input "text"
+			cost input=0.096 output=0.32 cache-read=0.024 cache-write=0
+			limits context=200000 max-tokens=65536
+			thinking-mode "effort"
+			thinking-efforts "low" "medium" "high" "max"
+		}
+		model "deepseek/deepseek-v4.1-flash-uncensored" name="DeepSeek V4.1 Flash Uncensored" {
+			reasoning #true
+			input "text" "image"
+			cost input=0.12 output=0.48 cache-read=0.03 cache-write=0
+			limits context=1048576 max-tokens=131072
+			thinking-mode "effort"
+			thinking-efforts "low" "medium" "high"
+			thinking-requires-effort #true
+		}
+		model "google/gemini-4-neon" name="Gemini 4 Neon" {
+			reasoning #true
+			input "text" "image"
+			cost input=1.85 output=9.25 cache-read=0.12 cache-write=0
+			limits context=1000000 max-tokens=65536
+			thinking-mode "effort"
+			thinking-efforts "low" "medium" "high"
+			thinking-requires-effort #true
+		}
+	}
+}
