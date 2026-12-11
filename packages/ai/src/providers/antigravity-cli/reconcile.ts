@@ -149,10 +149,11 @@ function holds(entry: LedgerEntry, message: Message): boolean {
 /**
  * Build the replay prompt for a new agy conversation. A replay without new input was rebuilt
  * mid-turn, so it ends by asking agy to resume that turn. When the replay is too large, it keeps
- * every user and developer message, the tool call whose result the turn continues from, and the
- * answer new input follows, then the newest earlier assistant messages and tool calls that fit,
- * and tells the model how many messages were left out. Reject when that required context alone is
- * too large: dropping any of it could lose the request or a constraint on it.
+ * every user and developer message except background job results, the tool call whose result the
+ * turn continues from, and the answer new input follows. It then adds the newest earlier replies,
+ * tool calls and job results that fit, and tells the model how many messages were left out.
+ * Reject when that required context alone is too large: dropping any of it could lose the request
+ * or a constraint on it.
  */
 export function replayPrompt(replay: readonly Message[]): ContentBlock[] {
 	const split = trailingInputStart(replay);
@@ -170,10 +171,12 @@ export function replayPrompt(replay: readonly Message[]): ContentBlock[] {
 	const hasInput = split < replay.length;
 	const trailing = hasInput ? input : [resumeTurnBlock()];
 
-	// Tasks, steering, continue directives, summaries and system-frame carriers all constrain the work.
+	// Tasks, steering, continue directives, summaries, rules and system-frame carriers all constrain the work.
+	// Background job results are context, like tool results.
 	const pinned = new Set<number>();
 	for (let index = 0; index < split; index++) {
-		if (isInputMessage(history[index]!)) pinned.add(index);
+		const message = history[index]!;
+		if (message.role === "user" || (message.role === "developer" && !message.jobResult)) pinned.add(index);
 	}
 	// Each tool-call message travels with the results it owns; a result without its call answers nothing.
 	const units = new Map<number, number[]>();

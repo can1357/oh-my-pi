@@ -445,11 +445,11 @@ export class AppendOnlyContextManager {
 		return bound;
 	}
 
-	/** Deterministic digest over every field the provider may serialize — role,
+	/** Deterministic digest over every field the provider may serialize or replay by — role,
 	 * content, provider-native replay payloads, tool calls (both `toolCalls` and
 	 * OpenAI-wire `tool_calls`), tool-result ids/names/error flags (both internal
-	 * camelCase and wire snake_case), and assistant `id` — so an in-place rewrite
-	 * of *any* of these fields is visible to {@link #longestStablePrefix}. */
+	 * camelCase and wire snake_case), assistant `id` and the background job-result
+	 * marker — so an in-place rewrite of *any* of these fields is visible to {@link #longestStablePrefix}. */
 	#messageDigest(msg: unknown): number {
 		if (!msg || typeof msg !== "object") return 0;
 		const m = msg as Record<string, unknown>;
@@ -465,6 +465,7 @@ export class AppendOnlyContextManager {
 			tn: m.toolName ?? m.name ?? null,
 			err: m.isError ?? null,
 			id: m.id ?? null,
+			jr: m.jobResult ?? null,
 		});
 		let hash = 0;
 		for (let j = 0; j < payload.length; j++) {
