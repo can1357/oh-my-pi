@@ -15,6 +15,7 @@ import {
 	type Message,
 } from "@oh-my-pi/pi-ai";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
+import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { ExtensionRuntime, loadExtensionFromFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
 import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
@@ -58,6 +59,7 @@ import { type } from "@oh-my-pi/omptype";
 import { Agent, type AgentTool } from "@oh-my-pi/pi-agent-core";
 import * as compactionModule from "@oh-my-pi/pi-agent-core/compaction";
 import { buildParams } from "@oh-my-pi/pi-ai/providers/openai-responses";
+import { createCodexProviderStreamError } from "@oh-my-pi/pi-ai/providers/openai-codex-responses";
 import type { AgentSession, AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { type MockResponse, createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { mockSchedulerWaitWithClock } from "./helpers/mock-scheduler-clock";
@@ -75,7 +77,7 @@ import { resolveModelCacheProviderId } from "@oh-my-pi/pi-catalog/provider-model
 import type { ModelSpec } from "@oh-my-pi/pi-catalog/types";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
-import { TempDir, withTimeout, setAgentDir } from "@oh-my-pi/pi-utils";
+import { TempDir, withTimeout } from "@oh-my-pi/pi-utils";
 import { restoreEnvValue } from "./helpers/settings-test-state";
 
 const OVERLOADED_503 = "overloaded_error: provider returned error 503";
@@ -419,7 +421,7 @@ function nextSessionEvent(session: AgentSession, type: AgentSessionEvent["type"]
 
 /** Runs `run` against a throwaway dir and auth DB, isolated from the shared fixture's keys and caches. */
 async function withScratchAuth(run: (dir: TempDir, auth: AuthStorage) => Promise<void>): Promise<void> {
-	using dir = TempDir.createSync("@omp-fallback-scratch-");
+	using dir = TempDir.createSync("omp-fallback-scratch-");
 	const auth = await AuthStorage.create(path.join(dir.path(), "auth.db"));
 	try {
 		await run(dir, auth);
@@ -468,8 +470,8 @@ function copilotLongContextPair(baseId: string): [Model<Api>, Model<Api>] {
  * an id the online refresh supplies; `publishVariant` stands in for that refresh writing the row.
  */
 async function hydrateCopilotCacheWithoutVariant(dir: TempDir, auth: AuthStorage) {
-	const cachedPair = copilotLongContextPair("claude-opus-5");
-	const laterPair = copilotLongContextPair("gpt-5.6-terra");
+	const cachedPair = copilotLongContextPair("claude-opus-5.5");
+	const laterPair = copilotLongContextPair("gpt-5.3-codex");
 	auth.keys.setRuntime("github-copilot", "ghp_startup_validation_token");
 	const cacheDbPath = path.join(dir.path(), "models.db");
 	const cacheProviderId = resolveModelCacheProviderId("github-copilot", { apiKey: "ghp_startup_validation_token" });
@@ -607,6 +609,54 @@ describe("AgentSession retry fallback", () => {
 		expect(events("retry_fallback_succeeded")).toEqual([
 			{ type: "retry_fallback_succeeded", model: GPT4O, role: "default" },
 		]);
+	});
+
+	it("retries a Codex quota failure on a background result without waiting for speculative handoff", async () => {
+		const codex = bundled("openai-codex/gpt-6.2-sol");
+		const opus = "anthropic/claude-opus-5-5";
+		const failure = await AIError.finalize(
+			createCodexProviderStreamError({
+				type: "error",
+				error: { code: "usage_limit_reached", message: "The usage limit has been reached" },
+			}),
+			{ api: codex.api, provider: codex.provider, model: codex.id },
+		);
+		const handoff = Promise.withResolvers<string>();
+		vi.spyOn(compactionModule, "generateHandoffFromContext").mockImplementation(() => handoff.promise);
+		const jobs = new AsyncJobManager({});
+		const { session, requested, contexts, events } = h.fallback({
+			model: codex,
+			chains: [opus],
+			settings: {
+				"compaction.enabled": true,
+				"compaction.thresholdTokens": 268_000,
+				"compaction.keepRecentTokens": 1,
+				"compaction.methodOrder": ["handoff"],
+			},
+			agent: { convertToLlm },
+			session: { agentId: "Main", asyncJobManager: jobs },
+			respond: {
+				[sel(codex)]: [
+					{ content: ["Initial answer"], usage: { input: 256_500, output: 100 } },
+					finalizedErrorStream(codex, failure),
+				],
+			},
+		});
+		try {
+			await turn(session, "Start the lead session");
+			expect(session.compactionSpeculation).toBe("running");
+
+			jobs.register("task", "Background analysis", async () => "Background analysis finished", { ownerId: "Main" });
+			await jobs.waitForOwnerJobs("Main");
+			await jobs.drainDeliveries({ filter: { ownerId: "Main" } });
+			await session.waitForIdle();
+
+			expect(requested).toEqual([sel(codex), sel(codex), opus]);
+			expect(JSON.stringify(contexts.at(-1)?.messages)).toContain("Background analysis finished");
+			expect(events("auto_retry_end")).toMatchObject([{ success: true }]);
+		} finally {
+			handoff.resolve("## Goal\nHandle the background result");
+		}
 	});
 
 	const SOFT_TOOL_ABORT =
@@ -2108,6 +2158,75 @@ describe("AgentSession retry fallback", () => {
 			demotedReasoningBlocks,
 		});
 
+		it("recovers a repeatedly refused thinking-only turn with one lower-effort call, preserving results and restoring effort", async () => {
+			const model = bundled("anthropic/claude-opus-5-5");
+			const schema = type({});
+			const executed: string[] = [];
+			const tool: AgentTool<typeof schema> = {
+				name: "measure",
+				label: "Measure",
+				description: "Measure the current state",
+				parameters: schema,
+				async execute(id) {
+					executed.push(id);
+					return { content: [{ type: "text", text: `measured ${id}` }], details: {} };
+				},
+			};
+			const run = h.fallback({
+				model,
+				chains: [],
+				settings: { "retry.maxRetries": 3 },
+				session: { thinkingLevel: Effort.Medium },
+				agent: { state: { tools: [tool], thinkingLevel: Effort.Medium } },
+				respond: (_, { attempt }) => {
+					if (attempt === 1 || attempt === 2) return reasoningRefusal(undefined);
+					if (attempt === 0 || attempt === 3)
+						return { content: [{ type: "toolCall", id: `m${attempt}`, name: "measure", arguments: {} }] };
+					return { content: ["Finished"] };
+				},
+			});
+			const send = run.agent.streamFn;
+			const efforts: (Effort | undefined)[] = [];
+			run.agent.streamFn = (target, context, opts) => {
+				efforts.push(opts?.reasoning);
+				return send(target, context, opts);
+			};
+			await turn(run.session, "Measure the state");
+			expect(efforts).toEqual([
+				Effort.Medium,
+				Effort.Medium,
+				Effort.Medium,
+				model.thinking!.efforts[0],
+				Effort.Medium,
+			]);
+			expect(executed).toEqual(["m0", "m3"]);
+			expect(run.contexts[3].messages.find(m => m.role === "toolResult")).toMatchObject({
+				toolCallId: "m0",
+				content: [{ type: "text", text: "measured m0" }],
+			});
+			expect(lastAssistant(run.session).content).toEqual([{ type: "text", text: "Finished" }]);
+		});
+
+		it.each([
+			{ effort: Effort.Medium, attempts: 3 },
+			{ effort: Effort.Low, attempts: 2 },
+		])(
+			"stops a repeated refusal at $effort without looping or retrying an equivalent wire effort",
+			async ({ effort, attempts }) => {
+				const run = h.fallback({
+					model: "anthropic/claude-opus-5-5",
+					chains: [],
+					settings: { "retry.maxRetries": 5 },
+					session: { thinkingLevel: effort },
+					agent: { state: { thinkingLevel: effort } },
+					respond: () => reasoningRefusal(undefined),
+				});
+				await turn(run.session);
+				expect(run.requested).toHaveLength(attempts);
+				expect(run.events("auto_retry_end").at(-1)?.success).toBe(false);
+			},
+		);
+
 		it.each([
 			{
 				name: "retries once on the same model without the reasoning, before the fallback chain, and keeps it out",
@@ -2184,8 +2303,6 @@ describe("AgentSession retry fallback", () => {
 
 		it("keeps the reasoning out after a restart of a session that recorded the refusal", async () => {
 			const dir = path.join(h.tempDir.path(), "omit-restart");
-			// Keep the transcript registration out of the real custom-session-files registry.
-			setAgentDir(path.join(dir, "agent"));
 			const omits: string[] = [];
 			const first: FallbackRun = h.fallback({
 				chains: [MINI],
@@ -2525,8 +2642,7 @@ describe("AgentSession retry fallback", () => {
 	});
 
 	it("starts a fresh refusal walk on the next turn after an abort cut the previous one short", async () => {
-		// An abort during the fallback's request ends the turn without closing the retry saga, and an
-		// extension-started turn skips prompt()'s reset; the aborted turn's walk must still not carry over.
+		// An extension-started turn skips prompt()'s reset, so abort must clear the fallback's refusal walk.
 		const fallbackRequestStarted = Promise.withResolvers<void>();
 		const run: FallbackRun = h.fallback({
 			chains: { [SONNET]: [MINI], [MINI]: [SONNET] },
@@ -2976,6 +3092,51 @@ describe("AgentSession retry fallback", () => {
 		expect(sel(session.model!)).toBe(expected.at(-1)!);
 	});
 
+	it("names the fallback skipped for context fit when the provider's wait ends the saga (#21531)", async () => {
+		// The only candidate cannot hold the live prompt, so it is never sent. The saga must say so,
+		// not only report the provider's wait.
+		const windowed = await useWindowedRegistry(h);
+		const { session, requested, events } = h.fallback({
+			model: windowed(SONNET),
+			chains: [MINI],
+			settings: { ...COMPACTING, "retry.maxDelayMs": 100 },
+			respond: { [SONNET]: [{ throw: "rate limit exceeded retry-after-ms=200000" }] },
+		});
+
+		await turn(session, BIG_TEXT);
+
+		expect(requested).toEqual([SONNET]);
+		expect(events("auto_retry_end")).toEqual([
+			expect.objectContaining({
+				success: false,
+				finalError: expect.stringContaining(
+					`exceeds retry.maxDelayMs (100ms). Fallback skipped for context fit: ${MINI}.`,
+				),
+			}),
+		]);
+	});
+
+	it("names the fallback skipped for context fit when the retry budget ends the saga", async () => {
+		const windowed = await useWindowedRegistry(h);
+		const { session, requested, events } = h.fallback({
+			model: windowed(SONNET),
+			chains: [MINI],
+			settings: { ...COMPACTING, "retry.maxRetries": 1, "retry.baseDelayMs": 1 },
+			respond: model =>
+				sel(model) === SONNET ? { throw: "overloaded_error: provider returned error 503" } : { content: ["ok"] },
+		});
+
+		await turn(session, BIG_TEXT);
+
+		expect(requested).not.toContain(MINI);
+		expect(events("auto_retry_end")).toEqual([
+			expect.objectContaining({
+				success: false,
+				finalError: expect.stringContaining(`Fallback skipped for context fit: ${MINI}.`),
+			}),
+		]);
+	});
+
 	it.each<{
 		name: string;
 		primary: ConfiguredThinkingLevel;
@@ -3066,7 +3227,7 @@ describe("AgentSession retry fallback", () => {
 		withScratchAuth(async (dir, auth) => {
 			const { registry, variantSelector, publishVariant } = await hydrateCopilotCacheWithoutVariant(dir, auth);
 			expect(registry.getProviderDiscoveryState("github-copilot")?.status).toBe("cached");
-			expect(registry.find("github-copilot", "gpt-5.6-terra-1m")).toBeUndefined();
+			expect(registry.find("github-copilot", "gpt-5.3-codex-1m")).toBeUndefined();
 			const unknown = chainWarning("github-copilot/no-such-model");
 			// An embedder managing discovery itself never starts a background refresh, so nothing would lift a deferral.
 			expect(chainSession(h, registry, ["github-copilot/no-such-model"]).configWarnings).toContain(unknown);
@@ -3078,7 +3239,7 @@ describe("AgentSession retry fallback", () => {
 			expect(session.configWarnings).not.toContain(unknown);
 			await warningsChanged;
 
-			expect(registry.find("github-copilot", "gpt-5.6-terra-1m")).toBeDefined();
+			expect(registry.find("github-copilot", "gpt-5.3-codex-1m")).toBeDefined();
 			expect(session.configWarnings).not.toContain(chainWarning(variantSelector));
 			expect(session.configWarnings.filter(message => message === unknown)).toHaveLength(1);
 		}));
@@ -3508,8 +3669,6 @@ describe("AgentSession retry fallback", () => {
 
 	it("reports the fallback selector once the target serves a turn and carries it across a fork", async () => {
 		const dir = path.join(h.tempDir.path(), "fork");
-		// Keep the fork's transcript registration out of the real custom-session-files registry.
-		setAgentDir(path.join(dir, "agent"));
 		const { session, sessionManager } = h.fallback({
 			chains: [MINI],
 			respond: { [SONNET]: [{ throw: "rate limit exceeded retry-after-ms=60000" }] },

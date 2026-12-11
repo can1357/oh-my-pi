@@ -95,7 +95,7 @@ function onTerminal(
 
 describe("shell process on pipes", () => {
 	it("runs omp's utilities and tools ahead of PATH on its own stdin, and exits with the command's status", async () => {
-		using tempDir = TempDir.createSync("@omp-shell-process-");
+		using tempDir = TempDir.createSync("omp-shell-process-");
 		// No directory on the search path has any of them.
 		const lookup = `PATH='${tempDir.path()}'`;
 
@@ -225,7 +225,7 @@ describe.skipIf(process.platform === "win32")("shell process URL paths", () => {
 	let local: string;
 	let skill: string;
 	beforeEach(async () => {
-		tempDir = TempDir.createSync("@omp-shell-process-urls-");
+		tempDir = TempDir.createSync("omp-shell-process-urls-");
 		root = await fs.realpath(tempDir.path());
 		({ source, local, skill } = await fixture(root));
 	});
@@ -382,15 +382,22 @@ describe.skipIf(process.platform === "win32")("shell process on a pseudo-termina
 	}, 60_000);
 
 	it("goes on after an interrupt its foreground program handles", async () => {
-		// The program takes the interrupt itself, as a REPL or an editor does, and outlives by
-		// its own clock the moment a killed program would have ended the command.
-		const handler = `/bin/sh -c 'trap "echo caught; got=1" INT; echo ready; while [ -z "$got" ]; do sleep 0.05; done; sleep 0.6; echo finished'`;
+		// The program takes the interrupt itself, as a REPL or an editor does, and ends only once the
+		// test lets it: an interrupt that ended the command would end it first (status 130). A shell
+		// that went on is still running whenever it judged the interrupt, so the list runs on to
+		// `after`. The program's report a second after it caught the interrupt only gives a shell that
+		// wrongly stopped time to show it; it cannot change the outcome for one that went on.
+		using tempDir = TempDir.createSync("omp-shell-process-interrupt-");
+		const gate = path.join(tempDir.path(), "gate");
+		const handler = `/bin/sh -c 'trap "echo caught; got=1" INT; echo ready; while [ -z "$got" ]; do sleep 0.05; done; sleep 1; echo outlived; while [ ! -e "${gate}" ]; do sleep 0.05; done'`;
 		const shell = onTerminal(`${handler}; echo after`, os.tmpdir());
 		await shell.seen("ready");
 
 		shell.session.write("\x03");
+		await Promise.race([shell.seen("outlived"), shell.done]);
+		if (shell.output().includes("outlived")) await Bun.write(gate, "");
 
 		expect(await shell.done).toBe(0);
-		expect(shell.output()).toContain("caught\nfinished\nafter\n");
+		expect(shell.output()).toContain("caught\noutlived\nafter\n");
 	}, 60_000);
 });

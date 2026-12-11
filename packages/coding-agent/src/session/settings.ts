@@ -1,5 +1,6 @@
 import * as path from "node:path";
 import { isRecord } from "@oh-my-pi/pi-utils";
+import { CACHE_RETENTION_SETTING_VALUES } from "../config/cache-retention";
 import { combine, effect, register, type ScopeLike, type Setting, type SettingValueOf } from "../config/registry";
 import {
 	buildServiceTierByFamily,
@@ -536,19 +537,6 @@ export const cfgIncludeWorkspaceTree = register({
 		label: "Include Workspace Tree",
 		description:
 			"Render the workspace directory tree in the system prompt. WARNING: This can bust prompt caching across sessions when files are modified.",
-	},
-});
-
-/** Whether the system prompt carries a critical rule making `edit` mandatory for file edits; off omits edit guidance. */
-export const cfgEncourageEdits = register({
-	id: "encourageEdits",
-	type: "boolean",
-	default: true,
-	ui: {
-		tab: "model",
-		group: "Prompt",
-		label: "Encourage Edits",
-		description: "Require the edit tool for file edits and forbid sed/perl/python edits",
 	},
 });
 
@@ -1089,6 +1077,19 @@ export const cfgProvidersAnthropicServerSideFallback = register({
 	},
 });
 
+export const cfgProvidersAnthropicDumpRefusals = register({
+	id: "providers.anthropic.dumpRefusals",
+	type: "boolean",
+	default: false,
+	ui: {
+		tab: "providers",
+		group: "Privacy",
+		label: "Save Refused Requests",
+		description:
+			"When Claude refuses a request, save the request and the reply streamed before the refusal to ~/.omp/logs/http-400-requests/ (kept 7 days, 64 MB total); the error names the file",
+	},
+});
+
 export const cfgProvidersAnthropicCacheKeepalive = register({
 	id: "providers.anthropic.cacheKeepalive",
 	type: "boolean",
@@ -1369,7 +1370,7 @@ effect(cfgProvidersOpenaiCodexDaybreak, enabled => configureCodexAccessPrograms(
 export const cfgProvidersCacheRetention = register({
 	id: "providers.cacheRetention",
 	type: "enum",
-	values: ["auto", "short", "long", "none"] as const,
+	values: CACHE_RETENTION_SETTING_VALUES,
 	default: "auto",
 	ui: {
 		tab: "providers",
@@ -1582,6 +1583,24 @@ export const cfgProvidersFetch = register({
 			{ value: "firecrawl", label: "Firecrawl", description: "Requires FIRECRAWL_API_KEY" },
 			{ value: "jina", label: "Jina", description: "Uses r.jina.ai reader (JINA_API_KEY optional)" },
 		],
+	},
+});
+
+/**
+ * Whether `web_search` offers the model a per-request `provider` argument. Its
+ * choices are the search families of the configured `web` chain; a named family
+ * runs only its own chain entries and never falls back to another engine.
+ */
+export const cfgProvidersWebSearchProviderChoice = register({
+	id: "providers.webSearchProviderChoice",
+	type: "boolean",
+	default: false,
+	ui: {
+		tab: "providers",
+		group: "Services",
+		label: "Model Picks Search Engine",
+		description:
+			"Let the model pick one engine from your web search chain per request. A picked engine does not fall back to the rest of the chain.",
 	},
 });
 
