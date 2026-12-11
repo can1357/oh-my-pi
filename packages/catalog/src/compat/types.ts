@@ -404,6 +404,8 @@ export type CompiledAuthValidation =
 			kind: "models-endpoint";
 			label?: string;
 			url: string;
+			/** Model id the response roster must list; proves plan entitlement, not just key validity. */
+			model?: string;
 			/** Env var holding an alternate base URL; `baseUrlPath` is appended to it. */
 			baseUrlEnv?: string;
 			/** Path segment ensured on the `baseUrlEnv` value (appended when absent) before `baseUrlPath` is applied — e.g. `/v1` for bases that may be bare origins. */
@@ -612,6 +614,14 @@ export interface CompiledAuthProvider {
 	allowsMissingApiKey?: boolean;
 	/** Login-sourced API keys use the provider's subscription quota rather than metered billing. */
 	loginSubscription?: boolean;
+	/**
+	 * Concurrent LLM request ceiling for this provider's plan, per credential:
+	 * requests queue in a credential-scoped lane through the slot broker on
+	 * the same best-effort path as ordinary limits (with no broker, or a lost
+	 * one, the request still dispatches under this process's own lane). A
+	 * settings entry may lower it, never raise it.
+	 */
+	maxInFlight?: number;
 	/** Qualify credential and usage-report identity by org when an email may have multiple subscriptions. */
 	orgScopedIdentity?: boolean;
 	/** Environment variables carrying this provider's own OAuth bearer, excluding borrowed API-key aliases. */
