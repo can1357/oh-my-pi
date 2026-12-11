@@ -47,11 +47,14 @@ export function endsRunOnYield(
 }
 
 /**
- * Whether `message` is the session-injected async-result follow-up: a background job outcome that
- * landed after whatever the model said before it, so a yield recorded earlier is stale.
+ * Whether `message` is a background result that makes a `yield` recorded before it stale: the
+ * session-injected async-result follow-up of at least one job that holds the run. A delivery of only
+ * passive (observe-only) jobs, which never hold the run open, leaves the yield alone.
  */
 export function supersedesYield(message: AgentMessage | undefined): boolean {
-	return message?.role === "custom" && message.customType === ASYNC_RESULT_MESSAGE_TYPE;
+	if (message?.role !== "custom" || message.customType !== ASYNC_RESULT_MESSAGE_TYPE) return false;
+	const jobs = isRecord(message.details) && Array.isArray(message.details.jobs) ? message.details.jobs : [];
+	return !(jobs.length > 0 && jobs.every(job => isRecord(job) && job.holdsRun === false));
 }
 
 /**
@@ -110,6 +113,7 @@ export async function remindUntilYield(loop: YieldReminderLoop): Promise<void> {
 			maxRetries: MAX_YIELD_RETRIES,
 			budgetStop,
 			structured,
+			workPool: session.getWorkPoolYieldItems().length > 0,
 		});
 		if (final) session.forcedFinalYield = true;
 		try {
