@@ -127,9 +127,10 @@ export class BiomeClient implements LinterClient {
 				if ((await snapshotState(target)) !== state) {
 					throw reportError("cancelled: target was superseded before analysis");
 				}
-				// An explicit path excluded by configuration or VCS ignores is an empty report, not a failure.
+				// `--no-errors-on-unmatched` keeps a target that configuration leaves unprocessed from failing.
+				// `--verbose` makes Biome report why it did not process a target, so the report can be classified.
 				const result = await runBiome(
-					["lint", "--reporter=json", "--no-errors-on-unmatched", ...this.#args, target],
+					["lint", "--reporter=json", "--no-errors-on-unmatched", "--verbose", ...this.#args, target],
 					this.cwd,
 					this.#command,
 					scanSignal,
@@ -160,6 +161,9 @@ export class BiomeClient implements LinterClient {
 		if (!isRecord(parsed) || !Array.isArray(parsed.diagnostics))
 			throw reportError("missing diagnostics array", stderr);
 		const diagnostics: Diagnostic[] = [];
+		const summary = parsed.summary;
+		const unprocessed = isRecord(summary) && summary.changed === 0 && summary.unchanged === 0;
+		let protectedNotes = 0;
 		for (const entry of parsed.diagnostics) {
 			if (!isRecord(entry) || typeof entry.message !== "string" || typeof entry.severity !== "string") {
 				throw reportError("unusable diagnostic in JSON report", stderr);
@@ -169,6 +173,24 @@ export class BiomeClient implements LinterClient {
 				throw reportError(`diagnostic without a target location: ${entry.message}`, stderr);
 			}
 			if (path.resolve(resolvedCwd, location.path) !== target) continue;
+			if (entry.category === "files/missingHandler") {
+				throw reportError(`unsupported file type: ${entry.message}`, stderr);
+			}
+			if (
+				entry.category === "project" &&
+				parseSeverity(entry.severity) === 3 &&
+				unprocessed &&
+				isRecord(location.start) &&
+				location.start.line === 0 &&
+				location.start.column === 0 &&
+				isRecord(location.end) &&
+				location.end.line === 0 &&
+				location.end.column === 0
+			) {
+				// Biome's protected-file note has no span and leaves the target unprocessed: alone, an empty report.
+				protectedNotes++;
+				continue;
+			}
 			const start = position(location.start);
 			const end = location.end === undefined ? start : position(location.end);
 			if (!start || !end || end.line < start.line || (end.line === start.line && end.character < start.character)) {
@@ -186,7 +208,7 @@ export class BiomeClient implements LinterClient {
 				code: typeof entry.category === "string" ? entry.category : undefined,
 			});
 		}
-		if (parsed.diagnostics.length > 0 && diagnostics.length === 0) {
+		if (parsed.diagnostics.length > protectedNotes && diagnostics.length === 0) {
 			throw reportError("report has no diagnostics attributable to the requested target", stderr);
 		}
 		return diagnostics;

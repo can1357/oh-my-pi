@@ -104,7 +104,7 @@
 - Workspace mode: `Workspace diagnostics (<detected descriptions>):\n<command output>`. An empty successful checker reports `No issues found`; a non-zero empty result reports that the workspace was not verified.
 - A successful explicit refresh invalidates older pending and queued automatic reports, even if only a dependency changed. A failed or cancelled explicit consumer does not invalidate a surviving automatic consumer.
 - Automatic inline and late reports carry `incomplete: [{ server, reason }]` separately from valid empty success. Status-only outcomes remain visible after deduplication and in model notices, terminal/native cards, shared sessions and HTML exports.
-- Unusable Biome reports retain CLI stderr in the incomplete reason, normalized and limited to 1,000 characters.
+- Unusable Biome reports retain CLI stderr in the incomplete reason, normalized and limited to 1,000 characters. A target that Biome's effective configuration excludes, ignores, or turns off, or that Biome protects, has an empty report; a target whose file type Biome cannot handle is incomplete, with Biome's reason.
 
 ### `definition`
 

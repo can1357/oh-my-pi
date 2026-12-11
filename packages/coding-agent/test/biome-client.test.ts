@@ -172,4 +172,233 @@ process.stderr.write("schema version mismatch\\n");
 			}
 		},
 	);
+
+	test.skipIf(repoBiome === null)(
+		"reports a file type Biome cannot handle as incomplete with a real Biome",
+		async () => {
+			await Bun.write(
+				path.join(dir, "biome.json"),
+				JSON.stringify({ linter: { enabled: true, rules: { recommended: true } } }),
+			);
+			const target = path.join(dir, "notes.txt");
+			await Bun.write(target, "plain notes\n");
+			const biome = client(repoBiome!);
+			try {
+				await expect(biome.lint(target)).rejects.toThrow(
+					/unsupported file type: Biome could not determine the language/,
+				);
+			} finally {
+				await biome.dispose();
+			}
+		},
+	);
+
+	test.skipIf(repoBiome === null)(
+		"ignores an unknown file type Biome is configured to ignore with a real Biome",
+		async () => {
+			await Bun.write(
+				path.join(dir, "biome.json"),
+				JSON.stringify({
+					linter: { enabled: true, rules: { recommended: true } },
+					files: { ignoreUnknown: true },
+				}),
+			);
+			const target = path.join(dir, "notes.txt");
+			await Bun.write(target, "plain notes\n");
+			const biome = client(repoBiome!);
+			try {
+				await expect(biome.lint(target)).resolves.toEqual([]);
+			} finally {
+				await biome.dispose();
+			}
+		},
+	);
+
+	test.skipIf(repoBiome === null)(
+		"ignores a Biome-protected file but reports included findings with a real Biome",
+		async () => {
+			await Bun.write(
+				path.join(dir, "biome.json"),
+				JSON.stringify({ linter: { enabled: true, rules: { recommended: true } } }),
+			);
+			const protectedTarget = path.join(dir, "package-lock.json");
+			const includedTarget = path.join(dir, "included.json");
+			const content = '{"a":1,"a":2}\n';
+			await Bun.write(protectedTarget, content);
+			await Bun.write(includedTarget, content);
+			const biome = client(repoBiome!);
+			try {
+				await expect(biome.lint(protectedTarget)).resolves.toEqual([]);
+				const diagnostics = await biome.lint(includedTarget);
+				expect(diagnostics.find(d => d.code === "lint/suspicious/noDuplicateObjectKeys")).toBeDefined();
+			} finally {
+				await biome.dispose();
+			}
+		},
+	);
+
+	test.each([
+		{
+			name: "a foreign-target finding",
+			finding: {
+				category: "lint/suspicious/noDoubleEquals",
+				severity: "error",
+				message: "Use strict equality",
+				location: { path: "other.ts", start: { line: 1, column: 1 }, end: { line: 1, column: 3 } },
+			},
+			reason: /no diagnostics attributable to the requested target.*native diagnostic context/,
+		},
+		{
+			name: "a target finding without a start",
+			finding: {
+				category: "lint/suspicious/noDoubleEquals",
+				severity: "error",
+				message: "Use strict equality",
+				location: { path: "target.ts", end: { line: 1, column: 3 } },
+			},
+			reason: /unusable diagnostic location.*native diagnostic context/,
+		},
+		{
+			name: "a target finding with an invalid severity",
+			finding: {
+				category: "lint/suspicious/noDoubleEquals",
+				severity: "bogus",
+				message: "Use strict equality",
+				location: { path: "target.ts", start: { line: 1, column: 1 }, end: { line: 1, column: 3 } },
+			},
+			reason: /unrecognized diagnostic severity: bogus.*native diagnostic context/,
+		},
+		{
+			name: "a target missing-handler diagnostic",
+			finding: {
+				category: "files/missingHandler",
+				severity: "warning",
+				message: "Biome could not determine the language of the file.",
+				location: { path: "target.ts", start: { line: 0, column: 0 }, end: { line: 0, column: 0 } },
+			},
+			reason: /unsupported file type: Biome could not determine the language.*native diagnostic context/,
+		},
+	])("does not let a protection note hide $name", async ({ finding, reason }) => {
+		const target = path.join(dir, "target.ts");
+		await Bun.write(target, "export const value = 1;\n");
+		const command = writeFakeExecutable(
+			dir,
+			"biome-protected-mixed",
+			`
+const target = process.argv.at(-1);
+console.log(JSON.stringify({
+	summary: { changed: 0, unchanged: 0 },
+	diagnostics: [{
+		category: "project", severity: "info", message: "Protected by Biome",
+		location: { path: target, start: { line: 0, column: 0 }, end: { line: 0, column: 0 } }
+	}, ${JSON.stringify(finding)}]
+}));
+process.stderr.write("native diagnostic context\\n");
+`,
+		);
+		const biome = client(command);
+		try {
+			await expect(biome.lint(target)).rejects.toThrow(reason);
+		} finally {
+			await biome.dispose();
+		}
+	});
+
+	test("returns a located target error alongside a protection note", async () => {
+		const target = path.join(dir, "target.ts");
+		await Bun.write(target, "export const value = 1;\n");
+		const command = writeFakeExecutable(
+			dir,
+			"biome-protected-finding",
+			`
+const target = process.argv.at(-1);
+console.log(JSON.stringify({
+	summary: { changed: 0, unchanged: 0 },
+	diagnostics: [{
+		category: "project", severity: "info", message: "Protected by Biome",
+		location: { path: target, start: { line: 0, column: 0 }, end: { line: 0, column: 0 } }
+	}, {
+		category: "lint/suspicious/noDoubleEquals", severity: "error", message: "Use strict equality",
+		location: { path: target, start: { line: 2, column: 3 }, end: { line: 2, column: 5 } }
+	}]
+}));
+`,
+		);
+		const biome = client(command);
+		try {
+			expect(await biome.lint(target)).toEqual([
+				{
+					range: { start: { line: 1, character: 2 }, end: { line: 1, character: 4 } },
+					severity: 1,
+					source: "biome",
+					code: "lint/suspicious/noDoubleEquals",
+					message: "Use strict equality",
+				},
+			]);
+		} finally {
+			await biome.dispose();
+		}
+	});
+
+	test("keeps a located project info diagnostic when no files were processed", async () => {
+		const target = path.join(dir, "target.ts");
+		await Bun.write(target, "export const value = 1;\n");
+		const command = writeFakeExecutable(
+			dir,
+			"biome-located-project",
+			`
+const target = process.argv.at(-1);
+console.log(JSON.stringify({
+	summary: { changed: 0, unchanged: 0 },
+	diagnostics: [{
+		category: "project", severity: "info", message: "Located project information",
+		location: { path: target, start: { line: 2, column: 3 }, end: { line: 2, column: 5 } }
+	}]
+}));
+`,
+		);
+		const biome = client(command);
+		try {
+			expect(await biome.lint(target)).toEqual([
+				{
+					range: { start: { line: 1, character: 2 }, end: { line: 1, character: 4 } },
+					severity: 3,
+					source: "biome",
+					code: "project",
+					message: "Located project information",
+				},
+			]);
+		} finally {
+			await biome.dispose();
+		}
+	});
+
+	test.each([
+		{ name: "missing", summary: undefined },
+		{ name: "changed-file", summary: { changed: 1, unchanged: 0 } },
+		{ name: "unchanged-file", summary: { changed: 0, unchanged: 1 } },
+	])("rejects a protection-shaped note with a $name summary", async ({ summary }) => {
+		const target = path.join(dir, "target.ts");
+		await Bun.write(target, "export const value = 1;\n");
+		const command = writeFakeExecutable(
+			dir,
+			"biome-protected-summary",
+			`
+const target = process.argv.at(-1);
+console.log(JSON.stringify({
+	summary: ${JSON.stringify(summary)},
+	diagnostics: [{
+		category: "project", severity: "info", message: "Protected by Biome",
+		location: { path: target, start: { line: 0, column: 0 }, end: { line: 0, column: 0 } }
+	}]
+}));
+`,
+		);
+		const biome = client(command);
+		try {
+			await expect(biome.lint(target)).rejects.toThrow(/unusable diagnostic location/);
+		} finally {
+			await biome.dispose();
+		}
+	});
 });
