@@ -2877,17 +2877,11 @@ export class TurnRecovery {
 			resolvedPrimary.model ?? this.#host.modelRegistry.find(originalSelector.provider, originalSelector.id);
 		if (!primaryModel) return false;
 		if (cfgOffline.get(this.#host.settings) && primaryModel.provider !== currentModel.provider) return false;
-		const sessionId = this.#host.sessionManager.getSessionId();
 		// The run's abort cancels the lookup; a lookup it rejects ends the turn as that abort.
 		const apiKey = await this.#host.modelRegistry.getApiKey(primaryModel, this.#host.sessionId(), { signal });
 		if (!apiKey) return false;
-		// The lookup awaited: an abort, an explicit model choice or a session change since then wins.
-		if (
-			signal?.aborted ||
-			this.#activeRetryFallback !== active ||
-			this.#host.model() !== currentModel ||
-			this.#host.sessionManager.getSessionId() !== sessionId
-		) {
+		// The lookup awaited: an abort, or an explicit model choice since then wins.
+		if (signal?.aborted || this.#activeRetryFallback !== active || this.#host.model() !== currentModel) {
 			return false;
 		}
 
