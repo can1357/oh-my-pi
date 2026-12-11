@@ -1,5 +1,16 @@
 import { clearSubmittedText, refuseImages, restoreDetachedDraft } from "./helpers/draft";
-import { reportTextView } from "../modes/controllers/command-views";
+import { markdownView, reportTextView } from "../modes/controllers/command-views";
+import {
+	emptyPerfReportText,
+	PERF_REPORT_USAGE,
+	parsePerfReportDays,
+	perfSummaryLine,
+	readPerfReport,
+	renderPerfReportMarkdown,
+} from "../perf/report";
+import { cfgDevPerfSampling } from "../perf/settings";
+import { PerfReportView } from "../ui/overlays/panels/perf-report";
+import { nativeRendering } from "@oh-my-pi/pi-tui";
 import { numberedChipLabel } from "../atoms/format";
 import { isUnsafeSecretName } from "../secrets/detect";
 import { normalizeSecretId } from "../secrets/id";
@@ -53,7 +64,8 @@ import { StatsNotice } from "../ui/overlays/panels/stats-notice";
 
 const SESSION_INPUT_HINT = "[info|delete|pin [account]|unpin]";
 const SESSION_USAGE = `Usage: /session ${SESSION_INPUT_HINT}`;
-const SECRETS_USAGE = "Usage: /secrets [list | add [name] | rm <name>]. Enter values only in the hidden prompt.";
+const SECRETS_USAGE =
+	"Usage: /secrets [list | add [name] | rm <name> | rm #<n>]. Enter values only in the hidden prompt.";
 const JOBS_USAGE = "Usage: /jobs [full|kill <id>|kill all]";
 const USAGE_USAGE = "Usage: /usage [show|reset [provider/credential-id|provider/active]]";
 const SCHEDULE_INPUT_HINT = "<2h30m|14:05|reset> <prompt>";
@@ -319,6 +331,21 @@ async function handleSecretsTui(command: ParsedSlashCommand, runtime: TuiSlashCo
 		}
 
 		if (action === "rm") {
+			// `#<n>` is how `list` and the prompt's chips show a session-only secret.
+			const sessionOnly = /^#(\d+)$/.exec(name!);
+			if (sessionOnly) {
+				const n = Number(sessionOnly[1]);
+				const obfuscator = ctx.session.obfuscator;
+				const entry = obfuscator?.getNamedSecrets().find(secret => secret.ephemeral && secret.n === n);
+				if (!obfuscator || !entry) {
+					ctx.showWarning(`Session-only secret #${n} not found.`);
+					return;
+				}
+				obfuscator.removeNamedSecret(entry.id);
+				ctx.invalidateSecretsAutocomplete();
+				ctx.showStatus(`Removed ${numberedChipLabel(currentTheme().symbols.symbol("chip.secret"), n)}`);
+				return;
+			}
 			const id = normalizeSecretId(name!);
 			if (!id || isUnsafeSecretName(name!, "")) {
 				ctx.showWarning("Invalid or unsafe secret name.");
@@ -339,14 +366,16 @@ async function handleSecretsTui(command: ParsedSlashCommand, runtime: TuiSlashCo
 			ctx.showWarning("Secret protection is disabled. Change secrets.enabled to add a secret.");
 			return;
 		}
-		const rawName = name ?? (await ctx.showHookInput("Name for the secret", "e.g. stripe-api-key", { secret: true }));
+		const rawName =
+			name ??
+			(await ctx.showHookInput("Name for the secret", "e.g. stripe-api-key", { secret: true }, { kind: "user" }));
 		if (rawName === undefined) return;
 		const id = normalizeSecretId(rawName);
 		if (!id || isUnsafeSecretName(rawName, "")) {
 			ctx.showWarning("Invalid or unsafe secret name.");
 			return;
 		}
-		const value = await ctx.showHookInput("Secret value", undefined, { secret: true });
+		const value = await ctx.showHookInput("Secret value", undefined, { secret: true }, { kind: "user" });
 		if (value === undefined) return;
 		if (!value) {
 			ctx.showWarning("A secret value cannot be empty.");
@@ -383,7 +412,7 @@ export const BUILTIN_SESSION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 		subcommands: subcommands({
 			list: "List saved and session-only secrets",
 			add: "Save a secret using hidden input",
-			rm: "Remove a saved secret",
+			rm: ["Remove a saved secret, or a session-only one by its number", "<name>|#<n>"],
 		}),
 		subcommandOptional: true,
 		allowArgs: true,
@@ -542,8 +571,7 @@ export const BUILTIN_SESSION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 			const { verb, rest } = parseSubcommand(command.args);
 			if (verb === "kill") ctx.showStatus(jobsKillReply(rest, ctx.session));
 			else if (rest || (verb && verb !== "full")) ctx.showStatus(JOBS_USAGE);
-			// A tray host shows the jobs in its glance: the keys go there.
-			else if (verb || !ctx.focusFleet()) await ctx.handleJobsCommand({ full: verb === "full" });
+			else await ctx.handleJobsCommand({ full: verb === "full" });
 		}),
 	},
 	{
@@ -605,6 +633,37 @@ export const BUILTIN_SESSION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 				ctx.showError(`Stats dashboard failed: ${errorMessage(error)}`);
 			}
 		},
+	},
+	{
+		name: "perf",
+		icon: "gauge",
+		description: "Show the CPU sampling report: top CPU eaters and worst stalls",
+		inlineHint: "[days]",
+		allowArgs: true,
+		handle: async (command, runtime) => {
+			const days = parsePerfReportDays(command.args);
+			if (days === undefined) return usage(PERF_REPORT_USAGE, runtime);
+			const report = await readPerfReport(days);
+			await runtime.output(renderPerfReportMarkdown(report, cfgDevPerfSampling.get(runtime.settings)));
+		},
+		handleTui: thenClear(async (ctx, command) => {
+			const days = parsePerfReportDays(command.args);
+			if (days === undefined) {
+				ctx.showStatus(PERF_REPORT_USAGE);
+				return;
+			}
+			const report = await readPerfReport(days);
+			if (!report) {
+				ctx.showStatus(emptyPerfReportText(cfgDevPerfSampling.get(ctx.settings)));
+				return;
+			}
+			const markdown = renderPerfReportMarkdown(report, true);
+			ctx.showCommandReport({
+				title: "CPU sampling",
+				head: perfSummaryLine(report),
+				body: () => () => (nativeRendering() ? PerfReportView({ report }) : markdownView(markdown)),
+			});
+		}),
 	},
 	{
 		name: "changelog",
@@ -728,7 +787,7 @@ export const BUILTIN_SESSION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 		name: "branch",
 		aliases: ["rewind"],
 		icon: "branch",
-		description: "Rewind to a previous message in a new session, keeping this one unchanged",
+		description: "Rewind to a previous message, keeping the old path as a branch",
 		handleTui: clearThen(ctx => ctx.showUserMessageSelector()),
 	},
 	{

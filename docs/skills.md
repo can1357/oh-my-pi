@@ -167,7 +167,7 @@ With `decision.skills.variant: progressive` (and skill decisions in `suggest` or
 
 `hide: true` does not disable the skill. Hidden skills are still loaded and remain reachable through `skill://<name>` and `/skill:<name>` when skill commands are enabled.
 
-Task tool subagents receive the session's discovered/provided skills list via normal session creation; there is no per-task skill pinning override.
+Task tool subagents receive the session's discovered/provided skills list via normal session creation, filtered by the agent definition's `skills` allowlist if it declares one (see [Task agent discovery](./task-agent-discovery.md#agent-definition-shape)); there is no per-task skill pinning override.
 
 ### Interactive `/skill:<name>` commands
 

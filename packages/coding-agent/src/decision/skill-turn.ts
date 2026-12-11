@@ -25,6 +25,8 @@ export const SKILL_AUTOLOAD_LIMITS = { bytes: DECISION_CONTEXT_BYTES, skills: 32
 export interface SkillTurnInput {
 	settings: Settings;
 	skills: readonly Skill[];
+	/** Skill names an extension hid from the session (`ctx.hideSkill`); never autoloaded or suggested. */
+	hiddenSkillNames?: ReadonlySet<string>;
 	/** The request as the agent will act on it. */
 	request: string;
 	/** Transcript before the request. */
@@ -119,15 +121,16 @@ function record(input: SkillTurnInput, selection: SkillSelection, started: numbe
  * selected bodies, then the hint. `shadow` evaluates after returning and only records the result.
  */
 export async function prepareSkillTurn(input: SkillTurnInput): Promise<AgentMessage[]> {
-	const { settings, skills, request, history, isCurrent } = input;
+	const { settings, skills, hiddenSkillNames, request, history, isCurrent } = input;
 	const config = resolveDecisionFeature(settings, "skills");
 	if (config.mode === "off" || config.backend === "off" || skills.length === 0) return [];
-	const projection = progressiveSkillProjection(settings, skills);
+	const projection = progressiveSkillProjection(settings, skills, hiddenSkillNames);
 	const messages = projection ? await loadSkillBodies(projection.mandatory, history, isCurrent, input.source) : [];
 	if (!isCurrent() || isGreeting(request)) return messages;
 	const started = performance.now();
 	const selectionInput = {
 		skills,
+		hiddenSkillNames,
 		request,
 		taskContext: buildTaskContext(request, history),
 		backend: config.backend,
@@ -144,7 +147,7 @@ export async function prepareSkillTurn(input: SkillTurnInput): Promise<AgentMess
 	if (!isCurrent()) return [];
 	input.onRecord(record(input, selection, started));
 	if (config.mode === "automatic" && selection.ids.length > 0) {
-		const closure = skillDependencyClosure(skills, selection.ids);
+		const closure = skillDependencyClosure(skills, selection.ids, hiddenSkillNames);
 		if (closure.diagnostics.length === 0) {
 			messages.push(...(await loadSkillBodies(closure.skills, [...history, ...messages], isCurrent, input.source)));
 			if (!isCurrent()) return [];

@@ -107,6 +107,7 @@ describe("error-id classification", () => {
 
 	it.each([
 		"ETIMEDOUT",
+		"EPROTO",
 		"ECONNRESET",
 		"ECONNREFUSED",
 		"ECONNABORTED",
@@ -134,11 +135,19 @@ describe("error-id classification", () => {
 		"Upstream response stream was interrupted",
 		"Upstream stream ended before terminal chunk",
 		"Client network socket disconnected before secure TLS connection was established",
+		"EPROTO: The TLS handshake failed. Does the server speak TLS on this port?",
 	])("classifies statusless stream-drop families as transient + retryable on both paths: %s", errorMessage => {
 		const id = AIError.classifyMessage(message({ errorMessage }));
 		expect(AIError.is(id, AIError.Flag.Transient)).toBe(true);
 		expect(AIError.retriable(id)).toBe(true);
 		expect(AIError.isProviderRetryableError(new Error(errorMessage))).toBe(true);
+	});
+
+	it("does not retry a TLS handshake that completed without negotiating HTTP/2", () => {
+		const errorMessage =
+			'Cursor run transport could not negotiate HTTP/2 with https://api2.cursor.sh: "h2 is not supported". The TLS handshake did not negotiate h2 via ALPN, typically because a TLS-intercepting proxy stripped ALPN.';
+		expect(AIError.retriable(AIError.classifyMessage(message({ errorMessage })))).toBe(false);
+		expect(AIError.isProviderRetryableError(new Error(errorMessage))).toBe(false);
 	});
 
 	it("retries a statusless gateway stream interruption but not a 400 rejection with the same wording", () => {
@@ -431,5 +440,30 @@ describe("error-id classification", () => {
 		);
 		expect(AIError.is(clientDenied, AIError.Flag.Timeout)).toBe(false);
 		expect(AIError.retriable(clientDenied)).toBe(false);
+	});
+});
+
+describe("gateway read-body-failed classification (#22302)", () => {
+	const gateway400 =
+		"The request is invalid: read body failed. Please check the request body, required fields, and request format. (type=invalid_request_error param=400001)";
+
+	it("classifies a 400 read body failed as context overflow", () => {
+		const id = classifyMessage(gateway400, { errorStatus: 400 });
+		expect(AIError.is(id, AIError.Flag.ContextOverflow)).toBe(true);
+		expect(AIError.retriable(id)).toBe(false);
+	});
+
+	it("reports a persisted read-body-failed 400 as overflow from its text and in-band status", () => {
+		// An assistant error stored before this classification carries no overflow flag in its id.
+		const message = { stopReason: "error" as const, errorMessage: `400 ${gateway400}` };
+		expect(AIError.isContextOverflow(message)).toBe(true);
+		expect(AIError.isContextOverflow({ ...message, errorMessage: `500 ${gateway400}` })).toBe(false);
+	});
+
+	it("does not flag non-400 statuses carrying the same phrase", () => {
+		for (const errorStatus of [408, 429, 500]) {
+			const id = classifyMessage(gateway400, { errorStatus });
+			expect(AIError.is(id, AIError.Flag.ContextOverflow)).toBe(false);
+		}
 	});
 });

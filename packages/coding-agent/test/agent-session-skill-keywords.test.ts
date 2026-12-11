@@ -134,6 +134,7 @@ it("injects magic keyword notices and turn budgets from user-authored skill args
 	const request = JSON.stringify(mock.calls[0].context.messages);
 	expect(request).toContain(JSON.stringify(content));
 	const notice = renderWorkflowNotice({
+		tools: ["task", "eval"],
 		scoutAvailable: true,
 		evalTools: true,
 		py: false,

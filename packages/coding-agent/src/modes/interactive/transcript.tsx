@@ -39,6 +39,7 @@ import type {
 } from "../../extensibility/extensions/render-types";
 import { buildWireReferenceResolver, type WireReferenceResolver } from "../../atoms";
 import { type AgentViewSession, isLocalAgentSession } from "../../session/agent-session-handle";
+import type { RequestTrace } from "../../session/request-trace";
 import type { BashExecutionMessage, PythonExecutionMessage } from "../../session/transcript/messages";
 import type { ToolActivityMode } from "../settings";
 import { isReplyWrite, replyDisplayMessage } from "../../session/transcript/reply-write";
@@ -341,6 +342,7 @@ export class TranscriptPresenter {
 			rewound: signal(false),
 			errorPinned: signal(false),
 			errorExpanded: signal(false),
+			request: signal<RequestTrace | undefined>(undefined),
 		};
 		const thinkingRate = signal(0);
 		const sessionManager = this.#host.viewSession.sessionManager;
@@ -370,6 +372,8 @@ export class TranscriptPresenter {
 			servedModelMismatch: signals.servedModelMismatch,
 			turnUsage: signals.turnUsage,
 			rewound: signals.rewound,
+			request: signals.request,
+			requestExpanded: display.toolOutputExpanded,
 			thinkingRate,
 			...(this.#host.fleet ? { fleet: this.#host.fleet } : {}),
 			actions: this.#host.onAssistantAction !== undefined,
@@ -563,6 +567,8 @@ export class TranscriptPresenter {
 		const striking = spec.name === "todo" ? signal(false) : undefined;
 		let strikeEnd: Timer | undefined;
 		const factory = () => {
+			// The call is made outside the block's scope: it goes when the block does.
+			onCleanup(() => call.dispose());
 			if (striking) {
 				const facts = call.facts;
 				holdSettle(() => striking() && facts.activityVisible() && facts.presentation() === "full");
@@ -634,7 +640,7 @@ export class TranscriptPresenter {
 			},
 			setArgsComplete: () => call.setArgsComplete(),
 			setExecutionStarted: (_toolCallId, at) => call.setExecutionStarted(at),
-			parkAsBackground: () => {},
+			parkAsBackground: () => call.parkAsBackground(),
 			seal: () => {
 				call.seal();
 				this.#settle(block);
@@ -647,11 +653,21 @@ export class TranscriptPresenter {
 	 * Mount the files a settled `toolName` call changed outside the edit tools (`details.changes`:
 	 * `sed -i` in a bash run, the Python an eval cell ran), each as the settled card of the edit or
 	 * write call that would have made the change, after what the transcript holds. `at` dates them
-	 * (a replayed result's time; default now).
+	 * (a replayed result's time; default now). A change whose card the transcript already holds is
+	 * not drawn again: a focus rebuild draws a settled job's changes from its recorded frame, then
+	 * replays that frame as the job's latest update.
 	 */
 	presentFileChanges(toolCallId: string, toolName: string, details: unknown, at?: number): void {
-		const { viewSession } = this.#host;
-		for (const change of fileChangeCalls(toolCallId, toolName, details)) {
+		const changes = fileChangeCalls(toolCallId, toolName, details);
+		if (changes.length === 0) return;
+		const { viewSession, shell } = this.#host;
+		const drawn = new Set<string>();
+		for (const block of untrack(shell.transcript.blocks)) {
+			const entry = this.transcriptEntry(block);
+			if (entry?.kind === "tool" && entry.tool.call) drawn.add(entry.tool.call.id);
+		}
+		for (const change of changes) {
+			if (drawn.has(change.id)) continue;
 			const spec: ToolCallSpec = {
 				name: change.name,
 				args: change.args,
