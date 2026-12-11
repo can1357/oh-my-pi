@@ -68,6 +68,16 @@
 - OMP no longer freezes when another process locks the judgment cache.
 - Syntax highlighting no longer freezes the UI on large Git diffs.
 - `/force` reports when the current model cannot force a tool (including Claude Opus 5.5 and Sonnet 5.5), and eager todos use a reminder instead of claiming a forced call ([#22468](https://github.com/can1357/oh-my-pi/issues/22468)).
+- The status line draws the auto thinking marker and the resolved level icon with a space between them instead of touching as one glyph ([#22512](https://github.com/can1357/oh-my-pi/pull/22512) by [@akainth015](https://github.com/akainth015))
+- `find` keeps source indentation in unranked keyword matches. In Tern, selecting a fallback snippet copies its tabs as tabs, even when semantic search is unavailable.
+- `--from-codex` imports sessions whose rollouts Codex has compressed (`.jsonl.zst`) instead of failing to read them
+- The auto-compaction row shows as soon as compaction starts instead of after its first pass, and auto-shake on a long session that was compacted before no longer freezes the terminal for a second before your prompt is sent.
+- Local text prediction no longer crashes while compiling Metal shaders on macOS 27.
+- In Tern, ⌫ at the start of a `?`, `!` or `$` draft removes its btw, bash or python chip instead of doing nothing
+- Table charts read a score column like `24/24` the same in every row, so a table whose row names contain ` / ` gets the same scorecard as one without, instead of a panel per row
+- Table charts no longer draw a panel per row that puts different quantities (total tokens beside a count of writes) on one axis
+- On macOS, importing Antigravity CLI sessions while `agy` is not running keeps their titles and hides subagents, workflow agents, and side questions as agy does, instead of reading none of agy's conversation index ([#22434](https://github.com/can1357/oh-my-pi/pull/22434) by [@wolfiesch](https://github.com/wolfiesch))
+- `omp mv` on a large session store finishes in seconds instead of minutes
 - On Windows, headed managed Chromium (`headed: true`) opens a visible desktop window instead of a hidden one ([#22459](https://github.com/can1357/oh-my-pi/issues/22459))
 - Template and shell interpolations like `${a}-${b}` in chat text stay text instead of rendering as LaTeX math
 - Fixed UI hitches before every model request and context estimate while browser tools are enabled: the judge gate no longer re-resolves the judge role each time
