@@ -44,7 +44,7 @@
 
 ### Fixed
 
-- On macOS, omp-initiated Homebrew upgrades skip automatic cleanup to preserve desktop access for running sessions ([#22529](https://github.com/can1357/oh-my-pi/pull/22529) by [@AbyssSkb](https://github.com/AbyssSkb)).
+- On macOS, omp-initiated Homebrew upgrades keep older versions so running sessions retain desktop access. To reclaim disk space, run `brew cleanup can1357/tap/omp` after closing all sessions using older versions ([#22529](https://github.com/can1357/oh-my-pi/pull/22529) by [@AbyssSkb](https://github.com/AbyssSkb)).
 - `find` keeps source indentation in unranked keyword matches. In Tern, selecting a fallback snippet copies its tabs as tabs, even when semantic search is unavailable.
 - `--from-codex` imports sessions whose rollouts Codex has compressed (`.jsonl.zst`) instead of failing to read them
 - The auto-compaction row shows as soon as compaction starts instead of after its first pass, and auto-shake on a long session that was compacted before no longer freezes the terminal for a second before your prompt is sent.
