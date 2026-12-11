@@ -3,7 +3,7 @@ import type { AgentTool, AgentToolContext, AgentToolResult, AgentToolUpdateCallb
 import type { ToolExample } from "@oh-my-pi/pi-ai";
 import { type AstFindMatch, type AstFindOptions, type AstFindResult, astGrep } from "@oh-my-pi/pi-natives";
 import { prompt, untilAborted } from "@oh-my-pi/pi-utils";
-import { earlierCalls, OBSERVED_BY } from "./earlier-calls";
+import { earlierCalls, fileOrder, OBSERVED_BY } from "./earlier-calls";
 import { getEditStore } from "../edit/store";
 import { sessionResolveContext } from "../internal-urls/context";
 import { InternalUrlFilesystem } from "../internal-urls/url-filesystem";
@@ -22,7 +22,9 @@ import { materializeReadUrlToFile, parseReadUrlTarget } from "./fetch";
 import { formatResultPath, resultSnapshotPath } from "./file-recorder";
 import { type FileMatchSection, formatFileMatches } from "./grouped-file-output";
 import { formatMatchLine } from "./match-line-format";
+import { rejectNonLocalPathsForRev, resolveGitRev } from "./git-rev";
 import {
+	expandDelimitedPathEntries,
 	parseSearchPath,
 	relativeSearchResultPath,
 	resolveTargetResultPath,
@@ -41,6 +43,7 @@ const astGrepSchema = type({
 	),
 	"lang?": type("string").describe("language override, e.g. cpp for ambiguous .h files"),
 	"skip?": type("number").describe("matches to skip"),
+	"rev?": type("string").describe("Git revision (branch, tag, or commit SHA) to search instead of the working tree."),
 });
 
 const DEFAULT_AST_LIMIT = 50;
@@ -119,15 +122,21 @@ export class AstGrepTool implements AgentTool<typeof astGrepSchema, AstGrepToolD
 	readonly name = "ast_grep";
 	readonly approval = searchPathTier;
 	/** `always-ask-cached` keys: the tree (or file) of every root it searches, as `grep` reports them. */
-	readonly approvalCacheTargets = (args: unknown): readonly string[] | undefined =>
-		searchApprovalCacheTargets(
-			toPathList((args as { path?: string } | null | undefined)?.path),
+	readonly approvalCacheTargets = (args: unknown): readonly string[] | undefined => {
+		const a = args as { path?: string; rev?: string } | null | undefined;
+		const rev = typeof a?.rev === "string" && a.rev.trim().length > 0 ? a.rev.trim() : undefined;
+		return searchApprovalCacheTargets(
+			toPathList(a?.path),
 			this.session.cwd,
 			entry => parseSearchPath(entry).basePath,
+			{
+				rev,
+			},
 		);
+	};
 	readonly formatApprovalDetails = (args: unknown): string[] => {
-		const a = args as { pat?: unknown; path?: string } | null | undefined;
-		return searchApprovalDetails(this.session.cwd, toPathList(a?.path), { label: "Pattern", value: a?.pat });
+		const a = args as { pat?: unknown; path?: string; rev?: string } | null | undefined;
+		return searchApprovalDetails(this.session.cwd, toPathList(a?.path), { label: "Pattern", value: a?.pat }, a?.rev);
 	};
 	readonly label = "AST Grep";
 	readonly summary = "Search code with AST patterns (SHOULD be preferred for structural search)";
@@ -180,7 +189,10 @@ export class AstGrepTool implements AgentTool<typeof astGrepSchema, AstGrepToolD
 		_onUpdate?: AgentToolUpdateCallback<AstGrepToolDetails>,
 		context?: AgentToolContext,
 	): Promise<AgentToolResult<AstGrepToolDetails>> {
-		const earlier = earlierCalls(context, signal, OBSERVED_BY.read);
+		const earlier =
+			params.rev !== undefined
+				? earlierCalls(context, signal, fileOrder("read", []))
+				: earlierCalls(context, signal, OBSERVED_BY.read);
 		if (earlier) await earlier;
 		return untilAborted(signal, async () => {
 			const pattern = params.pat.trim();
@@ -188,32 +200,52 @@ export class AstGrepTool implements AgentTool<typeof astGrepSchema, AstGrepToolD
 			const skip = params.skip === undefined ? 0 : Math.floor(params.skip);
 			if (!Number.isFinite(skip) || skip < 0) throw new ToolError("skip must be a non-negative number");
 			const scopedPaths = toPathList(params.path);
+			const gitRev = params.rev !== undefined ? await resolveGitRev(this.session, params.rev, signal) : undefined;
+			const rawInputs = scopedPaths.length > 0 ? scopedPaths : ["."];
+			let effectiveInputs = rawInputs;
+			if (gitRev) {
+				effectiveInputs = await expandDelimitedPathEntries(rawInputs, this.session.cwd, {
+					statFs: gitRev.scopeFs,
+				});
+				rejectNonLocalPathsForRev(effectiveInputs);
+			}
 			const resolveContext = sessionResolveContext(this.session, { signal });
 			// Internal URLs resolve inside the native search, bounded by the tier this call was approved at.
-			const urlFilesystem = new InternalUrlFilesystem({
-				context: resolveContext,
-				tier: resolveToolTier(this, params),
-			});
-			const filesystem = urlFilesystem.shellFilesystem();
+			const urlFilesystem = gitRev
+				? undefined
+				: new InternalUrlFilesystem({
+						context: resolveContext,
+						tier: resolveToolTier(this, params),
+					});
+			const filesystem = gitRev ? undefined : urlFilesystem!.shellFilesystem();
 			const { searchPath, scopePath, isDirectory, multiTargets, globFilter } = await resolveToolSearchScope({
-				rawPaths: scopedPaths.length > 0 ? scopedPaths : ["."],
+				rawPaths: effectiveInputs,
 				cwd: this.session.cwd,
 				internalUrlAction: "search",
-				filesystem: urlFilesystem,
-				resolveExternalUrl: async rawPath => {
-					const target = parseReadUrlTarget(rawPath);
-					if (!target) return undefined;
-					const materialized = await materializeReadUrlToFile(
-						this.session,
-						{ path: target.path, raw: isRawSelector(target.sel) },
-						signal,
-					);
-					return { sourcePath: materialized.path, immutable: true };
-				},
+				filesystem: gitRev ? gitRev.scopeFs : urlFilesystem!,
+				resolveExternalUrl: gitRev
+					? undefined
+					: async rawPath => {
+							const target = parseReadUrlTarget(rawPath);
+							if (!target) return undefined;
+							const materialized = await materializeReadUrlToFile(
+								this.session,
+								{ path: target.path, raw: isRawSelector(target.sel) },
+								signal,
+							);
+							return { sourcePath: materialized.path, immutable: true };
+						},
 			});
 
 			if (params.lang) await ensureGrammar({ lang: params.lang });
-			const base: AstFindOptions = { patterns: [pattern], lang: params.lang, includeMeta: true, signal, filesystem };
+			const base: AstFindOptions = {
+				patterns: [pattern],
+				lang: params.lang,
+				includeMeta: true,
+				signal,
+				filesystem,
+				gitTree: gitRev?.gitTree,
+			};
 			const result = await rerunWithGrammars(() =>
 				multiTargets
 					? runMultiTargetAstGrep(multiTargets, base, searchPath, skip)
@@ -240,6 +272,7 @@ export class AstGrepTool implements AgentTool<typeof astGrepSchema, AstGrepToolD
 				cwd: this.session.cwd,
 				files: fileList,
 				fileMatches: [],
+				...(gitRev ? { rev: gitRev.rev } : {}),
 			};
 			const notes: string[] = [];
 			if (cappedParseErrors.length) notes.push(formatParseErrors(cappedParseErrors, parseErrorsTotal).join("\n"));
@@ -258,7 +291,7 @@ export class AstGrepTool implements AgentTool<typeof astGrepSchema, AstGrepToolD
 			}
 
 			const hashContexts = new Map<string, { tag: string; path: string }>();
-			if (resolveFileDisplayMode(this.session).hashLines) {
+			if (!gitRev && resolveFileDisplayMode(this.session).hashLines) {
 				// Immutable schemes get no host file; mutable URLs (`local://`) bind to their backing file.
 				const snapshotPaths = await Promise.all(
 					fileList.map(relativePath => resultSnapshotPath(relativePath, this.session.cwd, resolveContext)),
