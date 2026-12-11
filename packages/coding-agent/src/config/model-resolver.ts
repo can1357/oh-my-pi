@@ -2053,7 +2053,7 @@ export async function resolveModelOverrideWithAuthFallback(
 }> {
 	const disabledProviders = disabledProviderIds(settings);
 	const availableModels = modelRegistry.getAvailable();
-	const disabledModels = resolveDisabledModelKeys(availableModels, disabledModelPatterns(settings), settings);
+	const disabledModels = resolveDisabledModelKeys(availableModels, disabledModelPatterns(settings));
 	let lookupRegistry: ModelLookupRegistry = modelRegistry;
 	if (disabledProviders.size > 0 || disabledModels.size > 0 || options?.allowedProvider !== undefined) {
 		const enabledModels = availableModels.filter(
@@ -2112,7 +2112,7 @@ export function resolveRoleSelection(
 	availableModels: Model<Api>[],
 ): { role: string; model: Model<Api>; thinkingLevel?: ConfiguredThinkingLevel } | undefined {
 	const matchPreferences = getModelMatchPreferences(settings);
-	const pool = filterAvailableModelsByDisabledPatterns(availableModels, disabledModelPatterns(settings), settings);
+	const pool = filterAvailableModelsByDisabledPatterns(availableModels, disabledModelPatterns(settings));
 	for (const role of roles) {
 		const resolved = resolveModelRoleValue(settings.getModelRole(role), pool, {
 			settings,
@@ -2137,7 +2137,7 @@ export function resolveAdvisorRoleSelection(
 	settings: Settings,
 	availableModels: Model<Api>[],
 ): { model: Model<Api>; thinkingLevel?: ConfiguredThinkingLevel } | undefined {
-	const pool = filterAvailableModelsByDisabledPatterns(availableModels, disabledModelPatterns(settings), settings);
+	const pool = filterAvailableModelsByDisabledPatterns(availableModels, disabledModelPatterns(settings));
 	const resolved = resolveModelRoleValue(formatModelRoleAlias("advisor"), pool, {
 		settings,
 		matchPreferences: getModelMatchPreferences(settings),
@@ -2271,12 +2271,8 @@ function isGlobPattern(pattern: string): boolean {
 	return pattern.includes("*") || pattern.includes("?") || pattern.includes("[");
 }
 
-/**
- * Models a denylist glob matches when `*` may cross `/`. Aggregator ids embed slashes
- * (`kilo/meta/muse-ember-1.1:free`), which Bun.Glob segment matching cannot express as
- * `kilo/*:free`; selectors are not paths, so `*` matches any characters here.
- */
-function matchingCrossingGlobModels(pattern: string, available: readonly Model<Api>[]): Model<Api>[] {
+/** Models whose selector or bare id the slash-crossing glob regex matches. */
+function crossingGlobMatches(pattern: string, available: readonly Model<Api>[]): Model<Api>[] {
 	const regex = globToRegExp(pattern.toLowerCase(), { starCrossesSlash: true });
 	return available.filter(model => {
 		const fullId = `${model.provider}/${model.id}`.toLowerCase();
@@ -2284,63 +2280,76 @@ function matchingCrossingGlobModels(pattern: string, available: readonly Model<A
 	});
 }
 
-/** Shared matching inputs for denylist patterns, built once per {@link resolveDisabledModelKeys} call. */
-interface DisabledPatternMatchContext {
-	preferenceContext: ModelPreferenceContext;
-	settings?: Settings;
-	roleLookup?: ModelRoleLookup;
-}
-
-/** Concrete models matched by one denylist pattern, through the same matchers as an enabledModels scope. */
-function disabledPatternMatches(
-	pattern: string,
-	available: Model<Api>[],
-	matchContext: DisabledPatternMatchContext,
-): Model<Api>[] {
-	if (isGlobPattern(pattern)) {
-		const byKey = new Map<string, Model<Api>>();
-		for (const model of resolveGlobScopePattern(pattern, available).models) {
-			byKey.set(formatModelString(model), model);
-		}
-		for (const model of matchingCrossingGlobModels(pattern, available)) {
-			byKey.set(formatModelString(model), model);
-		}
-		return [...byKey.values()];
-	}
-	const { preferenceContext, settings, roleLookup } = matchContext;
-	if ((roleLookup || settings) && modelRoleAliasPrefixLength(pattern) !== undefined) {
-		const { model } = resolveModelRoleValue(pattern, available, { settings, roleLookup });
-		return model ? [model] : [];
-	}
-	const { model } = matchPatternWithContext(pattern, available, preferenceContext);
-	return model ? [model] : [];
+/**
+ * Models a denylist glob matches when `*` may cross `/`. Aggregator ids embed slashes
+ * (`kilo/meta/muse-ember-1.1:free`), which Bun.Glob segment matching cannot express as
+ * `kilo/*:free`; selectors are not paths, so `*` matches any characters here. A trailing
+ * `:thinkingLevel` suffix is normalized the same way as for segment globs (see
+ * {@link resolveGlobScopePattern}): literal matches win first, then the stripped base —
+ * so `kilo/*:high` denies every kilo model while literal `:free` ids still match literally.
+ */
+function matchingCrossingGlobModels(pattern: string, available: readonly Model<Api>[]): Model<Api>[] {
+	const strict = splitThinkingSuffix(pattern);
+	if (strict.level !== undefined) return crossingGlobMatches(strict.base, available);
+	const literal = crossingGlobMatches(pattern, available);
+	if (literal.length > 0) return literal;
+	const maxSuffix = splitThinkingSuffix(pattern, -1, MAX_THINKING_SUFFIX_OPTIONS);
+	return maxSuffix.level !== undefined ? crossingGlobMatches(maxSuffix.base, available) : [];
 }
 
 /**
- * `provider/modelId` keys the denylist disables in `available`. Patterns use the same selector
- * syntax as `enabledModels` and evaluate in order: a plain pattern disables its matches, a
- * `!`-prefixed pattern re-enables its matches, so the last match wins:
- * `["kilo/*:free", "!kilo/meta/muse-ember-1.1:free"]` hides every free variant except one.
+ * Models an exact denylist selector matches. A provider-qualified selector matches only that
+ * provider's id; a bare selector matches that exact id on any provider. No fuzzy substring or
+ * preference-ranked matching: a rule's meaning must not depend on catalog composition, so the
+ * same rule decides identically against any pool (picker, CLI fast path, startup).
  */
-export function resolveDisabledModelKeys(
-	available: readonly Model<Api>[],
-	patterns: readonly string[],
-	settings?: Settings,
-	roleLookup?: ModelRoleLookup,
-): Set<string> {
+function exactSelectorModels(pattern: string, available: readonly Model<Api>[]): Model<Api>[] {
+	const slash = pattern.indexOf("/");
+	const provider = slash > 0 ? pattern.slice(0, slash).toLowerCase() : undefined;
+	const qualified = provider !== undefined && available.some(model => model.provider.toLowerCase() === provider);
+	const idPart = qualified ? pattern.slice(slash + 1) : pattern;
+	const matchesId = (id: string) =>
+		available.filter(
+			model =>
+				(!qualified || model.provider.toLowerCase() === provider) && model.id.toLowerCase() === id.toLowerCase(),
+		);
+	const literal = matchesId(idPart);
+	if (literal.length > 0) return literal;
+	const strict = splitThinkingSuffix(idPart);
+	if (strict.level !== undefined) return matchesId(strict.base);
+	const maxSuffix = splitThinkingSuffix(idPart, -1, MAX_THINKING_SUFFIX_OPTIONS);
+	return maxSuffix.level !== undefined ? matchesId(maxSuffix.base) : [];
+}
+
+/** Concrete models matched by one denylist pattern: glob matchers for globs, exact match otherwise. */
+function disabledPatternMatches(pattern: string, available: Model<Api>[]): Model<Api>[] {
+	if (!isGlobPattern(pattern)) return exactSelectorModels(pattern, available);
+	const byKey = new Map<string, Model<Api>>();
+	for (const model of resolveGlobScopePattern(pattern, available).models) {
+		byKey.set(formatModelString(model), model);
+	}
+	for (const model of matchingCrossingGlobModels(pattern, available)) {
+		byKey.set(formatModelString(model), model);
+	}
+	return [...byKey.values()];
+}
+
+/**
+ * `provider/modelId` keys the denylist disables in `available`. Patterns are exact selectors
+ * or globs (no fuzzy substrings or role aliases) and evaluate in order: a plain pattern
+ * disables its matches, a `!`-prefixed pattern re-enables its matches, so the last match
+ * wins: `["kilo/*:free", "!kilo/meta/muse-ember-1.1:free"]` hides every free variant
+ * except one.
+ */
+export function resolveDisabledModelKeys(available: readonly Model<Api>[], patterns: readonly string[]): Set<string> {
 	const disabled = new Set<string>();
 	if (patterns.length === 0) return disabled;
 	const models = [...available];
-	const matchContext: DisabledPatternMatchContext = {
-		preferenceContext: buildPreferenceContext(models, getModelMatchPreferences(settings)),
-		settings,
-		roleLookup,
-	};
 	for (const rawPattern of patterns) {
 		const negated = rawPattern.startsWith("!");
 		const pattern = negated ? rawPattern.slice(1) : rawPattern;
 		if (!pattern) continue;
-		for (const model of disabledPatternMatches(pattern, models, matchContext)) {
+		for (const model of disabledPatternMatches(pattern, models)) {
 			const key = formatModelString(model);
 			if (negated) disabled.delete(key);
 			else disabled.add(key);
@@ -2351,16 +2360,14 @@ export function resolveDisabledModelKeys(
 
 /**
  * Remove models the `disabledModels` denylist disables, preserving catalog order. A model is
- * disabled when its last matching pattern (glob, exact selector, or role alias) is not negated.
+ * disabled when its last matching pattern (exact selector or glob) is not negated.
  */
 export function filterAvailableModelsByDisabledPatterns(
 	available: Model<Api>[],
 	patterns: readonly string[],
-	settings?: Settings,
-	roleLookup?: ModelRoleLookup,
 ): Model<Api>[] {
 	if (patterns.length === 0) return available;
-	const disabled = resolveDisabledModelKeys(available, patterns, settings, roleLookup);
+	const disabled = resolveDisabledModelKeys(available, patterns);
 	if (disabled.size === 0) return available;
 	return available.filter(model => !disabled.has(formatModelString(model)));
 }
@@ -2391,7 +2398,7 @@ export async function resolveAllowedModels(
 		return available;
 	}
 	if (!patterns || patterns.length === 0) {
-		return filterAvailableModelsByDisabledPatterns(available, disabledPatterns, settings);
+		return filterAvailableModelsByDisabledPatterns(available, disabledPatterns);
 	}
 	const scoped = await resolveModelScope(patterns, modelRegistry, preferences, settings);
 	if (scoped.length === 0) {
@@ -2401,7 +2408,7 @@ export async function resolveAllowedModels(
 		available,
 		scoped.map(entry => entry.model),
 	);
-	const filtered = filterAvailableModelsByDisabledPatterns(allowed, disabledPatterns, settings);
+	const filtered = filterAvailableModelsByDisabledPatterns(allowed, disabledPatterns);
 	return filtered.length === 0 ? [] : markAllowList(filtered);
 }
 
@@ -2431,7 +2438,7 @@ export function filterAvailableModelsByEnabledPatterns(
 ): Model<Api>[] {
 	const disabledPatterns = disabledModelPatterns(settings);
 	if (patterns.length === 0) {
-		return filterAvailableModelsByDisabledPatterns(available, disabledPatterns, settings, roleLookup);
+		return filterAvailableModelsByDisabledPatterns(available, disabledPatterns);
 	}
 
 	const context = buildPreferenceContext(available, getModelMatchPreferences(settings));
@@ -2462,7 +2469,7 @@ export function filterAvailableModelsByEnabledPatterns(
 	}
 
 	const allowed = includeSyntheticAllowedModels(available, allowedModels);
-	const filtered = filterAvailableModelsByDisabledPatterns(allowed, disabledPatterns, settings, roleLookup);
+	const filtered = filterAvailableModelsByDisabledPatterns(allowed, disabledPatterns);
 	return markAllowList(filtered);
 }
 function findExactCliModel(
@@ -2603,7 +2610,7 @@ export function resolveCliModel(options: CliModelOptions): ResolveCliModelResult
 		all: modelRegistry.getAll(),
 		available: available ?? modelRegistry.getAvailable(),
 	};
-	const disabledModels = resolveDisabledModelKeys(scope.all, disabledPatterns, settings);
+	const disabledModels = resolveDisabledModelKeys(scope.all, disabledPatterns);
 	const isDisabledModel = (model: Model<Api>) => disabledModels.has(formatModelString(model));
 	if (disabled.size === 0 && disabledModels.size === 0) return resolveCliModelInScope(scoped, scope);
 

@@ -74,6 +74,6 @@ export function createModelBrowserSource(
 		resolveRoleValue: (value, models, roleLookup) => resolveModelRoleValue(value, models, { settings, roleLookup }),
 		getModelPresets: () => ({ names: getModelPresetNames(settings), active: findActiveModelPreset(settings) }),
 		compactionPointFor: model => describeModelCompactionPoint(settings, model),
-		disabledModelKeys: models => resolveDisabledModelKeys(models, cfgDisabledModels.get(settings), settings),
+		disabledModelKeys: models => resolveDisabledModelKeys(models, cfgDisabledModels.get(settings)),
 	};
 }

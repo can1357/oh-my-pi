@@ -1495,10 +1495,22 @@ describe("disabledModels filtering", () => {
 		]);
 	});
 
-	test("resolves role aliases through settings", () => {
-		expect(routesOf(filterAvailableModelsByDisabledPatterns(mockModels, ["@slow"], roles({ slow: SONNET })))).toEqual(
-			["openai/gpt-4o"],
-		);
+	test("role aliases are not honored by the denylist (exact/glob-only contract)", () => {
+		expect(routesOf(filterAvailableModelsByDisabledPatterns(mockModels, ["@slow"]))).toEqual([
+			SONNET,
+			"openai/gpt-4o",
+		]);
+	});
+
+	test("fuzzy substrings are not honored by the denylist", () => {
+		expect(routesOf(filterAvailableModelsByDisabledPatterns(mockModels, ["sonnet"]))).toEqual([
+			SONNET,
+			"openai/gpt-4o",
+		]);
+	});
+
+	test("a thinking-level suffix on a glob is stripped before slash-crossing matching", () => {
+		expect(filterAvailableModelsByDisabledPatterns(kiloFree, ["kilo/*:high"])).toEqual([]);
 	});
 
 	test("returns nothing when every model is disabled", () => {

@@ -1183,11 +1183,7 @@ async function resolveScope(
 		getModelMatchPreferences(activeSettings),
 		activeSettings,
 	);
-	const disabled = resolveDisabledModelKeys(
-		modelRegistry.getAvailable(),
-		disabledModelPatterns(activeSettings),
-		activeSettings,
-	);
+	const disabled = resolveDisabledModelKeys(modelRegistry.getAvailable(), disabledModelPatterns(activeSettings));
 	return disabled.size === 0 ? scoped : scoped.filter(entry => !disabled.has(formatModelString(entry.model)));
 }
 
@@ -1285,7 +1281,8 @@ export function watchScopedModelSettings(
 ): void {
 	const stop = cfgScopedModelInputs.listen(activeSettings, async (next, previous) => {
 		const providersChanged = !Bun.deepEquals(next.disabledProviders, previous.disabledProviders);
-		if (parsed.models && !providersChanged) return;
+		const disabledModelsChanged = !Bun.deepEquals(next.disabledModels, previous.disabledModels);
+		if (parsed.models && !providersChanged && !disabledModelsChanged) return;
 		if (providersChanged) await modelRegistry.reapplyModelPolicies();
 		if (session.isDisposed) return;
 		const patterns = parsed.models ?? cfgEnabledModels.get(activeSettings);
@@ -1615,7 +1612,7 @@ export async function buildSessionOptions(
 		// The explicit fast path bypasses resolveCliModel's denylist check; refuse a disabled pin here too.
 		if (
 			exact?.model &&
-			resolveDisabledModelKeys([exact.model], disabledModelPatterns(activeSettings), activeSettings).has(
+			resolveDisabledModelKeys([exact.model], disabledModelPatterns(activeSettings)).has(
 				formatModelString(exact.model),
 			)
 		) {

@@ -447,7 +447,6 @@ export class ModelControls {
 		const availableModels = filterAvailableModelsByDisabledPatterns(
 			this.#host.modelRegistry.getAvailable(),
 			disabledModelPatterns(this.#host.settings),
-			this.#host.settings,
 		);
 		if (availableModels.length === 0 || !this.#model) return undefined;
 		return resolveRoleModelCycle(
@@ -544,7 +543,6 @@ export class ModelControls {
 		const availableModels = filterAvailableModelsByDisabledPatterns(
 			this.#host.modelRegistry.getAvailable(),
 			disabledModelPatterns(this.#host.settings),
-			this.#host.settings,
 		);
 		if (availableModels.length <= 1) return undefined;
 

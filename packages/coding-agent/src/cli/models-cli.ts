@@ -12,7 +12,12 @@ import { formatNumber, getProjectDir, isRecord } from "@oh-my-pi/pi-utils";
 import chalk from "@oh-my-pi/pi-utils/chalk";
 import type { ConfigError } from "../config/config-file";
 import { ModelRegistry } from "../config/model-registry";
-import { disabledModelPatterns, filterAvailableModelsByDisabledPatterns } from "../config/model-resolver";
+import {
+	disabledModelPatterns,
+	filterAvailableModelsByDisabledPatterns,
+	formatModelString,
+	resolveDisabledModelKeys,
+} from "../config/model-resolver";
 import { SKIPPED_MODELS_CONFIG_ENTRIES_STAGE } from "../config/models-config";
 import { setCommandConfigValuesEnabled } from "../config/resolve-config-value";
 import { Settings } from "../config/settings";
@@ -282,12 +287,16 @@ export async function runModelsListing(options: RunModelsListingOptions): Promis
 		const listingSource: ModelsListingSource = {
 			getAvailable: (kind?: ModelKind | "all") => {
 				const models = modelRegistry.getAvailable(kind);
+				const disabledPatterns = disabledModelPatterns(options.settings);
+				if (disabledPatterns.length === 0) return models;
+				if (kind === "all") {
+					const disabled = resolveDisabledModelKeys(models, disabledPatterns);
+					return disabled.size === 0
+						? models
+						: models.filter(model => modelKind(model) !== "chat" || !disabled.has(formatModelString(model)));
+				}
 				return kind === undefined || kind === "chat"
-					? filterAvailableModelsByDisabledPatterns(
-							models,
-							disabledModelPatterns(options.settings),
-							options.settings,
-						)
+					? filterAvailableModelsByDisabledPatterns(models, disabledPatterns)
 					: models;
 			},
 			getError: () => modelRegistry.getError(),

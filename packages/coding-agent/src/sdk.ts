@@ -2536,7 +2536,12 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			: undefined;
 		// A path-scoped allow-list can change during hydration. A narrow
 		// match was made in an open pool, so it cannot decide the restricted role.
-		if (scoped && cfgEnabledModels.get(settings).length === 0) {
+		// The denylist gates the fast path the same way: a disabled result falls
+		// through to the allowed-models resolution, which names the refusal.
+		const scopedDisabled =
+			scoped?.model &&
+			resolveDisabledModelKeys([scoped.model], disabledModelPatterns(settings)).has(formatModelString(scoped.model));
+		if (scoped && !scopedDisabled && cfgEnabledModels.get(settings).length === 0) {
 			defaultRoleSpec = scoped;
 		} else {
 			const allowedModels = await logger.time("resolveAllowedModels", async () => {
@@ -3692,14 +3697,22 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					modelRegistry.refresh("online-if-uncached"),
 				);
 			}
-			const allEnabledModels =
+			const disabledKeys = resolveDisabledModelKeys(modelRegistry.getAll(), disabledModelPatterns(settings));
+			const hideDisabled = (models: Model[]) =>
+				disabledKeys.size === 0
+					? models
+					: models.filter(candidate => !disabledKeys.has(formatModelString(candidate)));
+			const allEnabledModels = hideDisabled(
 				disabledProviders.size === 0
 					? modelRegistry.getAll()
-					: modelRegistry.getAll().filter(candidate => !disabledProviders.has(candidate.provider));
-			const availableModels =
+					: modelRegistry.getAll().filter(candidate => !disabledProviders.has(candidate.provider)),
+			);
+			const availableModels = hideDisabled(
 				disabledProviders.size === 0
 					? modelRegistry.getAvailable()
-					: modelRegistry.getAvailable().filter(candidate => !disabledProviders.has(candidate.provider));
+					: modelRegistry.getAvailable().filter(candidate => !disabledProviders.has(candidate.provider)),
+			);
+			let disabledDeferredSelector: string | undefined;
 			const expandedModelPatterns = deferredModelPatterns.flatMap(pattern =>
 				pattern.split(",").flatMap(selector => {
 					const trimmedSelector = selector.trim();
@@ -3710,6 +3723,10 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 						settings,
 						preferences: matchPreferences,
 					});
+					if (resolved.disabledModel) {
+						disabledDeferredSelector ??= resolved.disabledModel;
+						return [];
+					}
 					if (resolved.configuredPatterns && resolved.configuredPatterns.length > 0) {
 						const primaryPatterns: Array<{
 							pattern: string;
@@ -3929,7 +3946,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				model = selectedModel;
 				initialRetryFallback =
 					retryFallback && usageFallbackTriggered ? { ...retryFallback, pinned: true } : retryFallback;
-				modelFallbackMessage = undefined;
+				modelFallbackMessage = disabledDeferredSelector
+					? `Skipped disabled model ${disabledDeferredSelector} (disabledModels)`
+					: undefined;
 				if (selectedExplicitThinkingLevel) {
 					restoredSessionThinkingLevel = selectedThinkingLevel;
 				}
@@ -3953,7 +3972,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				// hint `resolveCliModel` gives before the selector was deferred here.
 				const hint =
 					deferredModelPatterns.length === 1 ? providerModelHint(deferredModelPatterns[0], allEnabledModels) : "";
-				modelFallbackMessage = `Model ${requested} not found${hint ? `.${hint}` : ""}`;
+				modelFallbackMessage = disabledDeferredSelector
+					? `Model "${disabledDeferredSelector}" is disabled by disabledModels`
+					: `Model ${requested} not found${hint ? `.${hint}` : ""}`;
 				// A subagent whose own patterns match nothing runs on its parent's model
 				// rather than starting with none; the message names the substitution.
 				const parentFallback = options.modelPatternParentFallback
@@ -4071,16 +4092,16 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					}
 					if (!resolved.model || !hasModelAuth(resolved.model)) continue;
 					if (
-						resolveDisabledModelKeys([resolved.model], disabledPatterns, settings).has(
-							formatModelString(resolved.model),
-						)
+						resolveDisabledModelKeys([resolved.model], disabledPatterns).has(formatModelString(resolved.model))
 					) {
 						disabledCandidate ??= formatModelString(resolved.model);
 						continue;
 					}
 					model = resolved.model;
 					initialRetryFallback = retryFallback;
-					modelFallbackMessage = undefined;
+					modelFallbackMessage = disabledCandidate
+						? `Fallback model ${disabledCandidate} is disabled by disabledModels`
+						: undefined;
 					if (resolved.explicitThinkingLevel) {
 						restoredSessionThinkingLevel = resolved.thinkingLevel;
 					} else if (retryFallback.originalThinkingLevel !== undefined) {
@@ -4142,7 +4163,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 						}).model;
 						const defaultDisabled =
 							inCatalog &&
-							resolveDisabledModelKeys([inCatalog], disabledModelPatterns(settings), settings).has(
+							resolveDisabledModelKeys([inCatalog], disabledModelPatterns(settings)).has(
 								formatModelString(inCatalog),
 							);
 						const defaultReason = defaultDisabled
@@ -4163,7 +4184,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				}
 			} else {
 				const patterns = cfgEnabledModels.get(settings);
-				modelFallbackMessage =
+				modelFallbackMessage ??=
 					patterns && patterns.length > 0
 						? `No model available matching enabledModels (${patterns.join(", ")}) with usable credentials. Configure auth for an allowed provider or adjust enabledModels.`
 						: "No default model selected. Use /login, set an API key environment variable, or select a local model with /model or --model.";

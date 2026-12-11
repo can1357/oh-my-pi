@@ -611,7 +611,14 @@ function* scopeFromInputs(
 	inputs: SessionModelScopeKey,
 ): Generator<void, SessionModelScope, undefined> {
 	const { allModels, roleModels, scoped, mruOrder, error } = inputs;
-	const roles = yield* roleAssignmentsWork(settings, allModels, roleModels);
+	const disabledKeysAll = settings.disabledModelKeys?.(allModels);
+	const roleCatalog =
+		disabledKeysAll && disabledKeysAll.size > 0
+			? allModels.filter(
+					model => modelKind(model) !== "chat" || !disabledKeysAll.has(`${model.provider}/${model.id}`),
+				)
+			: allModels;
+	const roles = yield* roleAssignmentsWork(settings, roleCatalog, roleModels);
 	const availableItems = buildBrowserItems(roleModels);
 	yield;
 	sortModelItems(availableItems, { roles, mruOrder });
