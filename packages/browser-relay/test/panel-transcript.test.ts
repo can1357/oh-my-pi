@@ -64,7 +64,7 @@ it.each([
 	['@@:begin\n@@:open "src/two words.ts"\n@@:find\nold\n@@:rep\n*** Edit File: phantom.ts', "Edited `two words.ts`"],
 	["*** Edit File: src/legacy.ts all\n*** Find\nold\n*** Replace\nnew", "Edited `legacy.ts`"],
 	["\\@@:open quoted.ts\n @@:open indented.ts\n@@:OPEN uppercase.ts", "Edited files"],
-	['@@:begin\nexample\u2028@@:open not-a-row.ts\n@@:end\n@@:open after-end.ts', "Edited files"],
+	["@@:begin\nexample\u2028@@:open not-a-row.ts\n@@:end\n@@:open after-end.ts", "Edited files"],
 ])("names only an edit target in the panel for %s", (input, caption) => {
 	expect(describeStep("edit", { input }, undefined).done).toBe(caption);
 });
@@ -93,6 +93,46 @@ function build(entries: SessionEntry[], extra: Partial<Parameters<typeof buildTi
 	const snapshot = { entries, activeTools: new Map(), stream: null, streamDone: false, ...extra };
 	return buildTimeline(buildCommitted(snapshot), snapshot);
 }
+
+it("reconstructs compaction dividers from stored facts and skips bookkeeping deltas", () => {
+	const base = { parentId: null, timestamp: "2026-01-01T00:00:00Z" };
+	const marker = { method: "spotlight", trigger: "cold-resume", tokensBefore: 800, tokensAfter: 500 };
+	const rows = build([
+		{ ...base, id: "ignored", type: "custom", customType: "shake-delta-v1", data: {} },
+		{
+			...base,
+			id: "cold",
+			type: "custom_message",
+			customType: "idle-compaction-marker",
+			content: "old marker text",
+			details: marker,
+			display: true,
+		},
+		{
+			...base,
+			id: "delta",
+			type: "custom",
+			customType: "shake-delta-v1",
+			data: { marker: { method: "shake", trigger: "shake", tokensBefore: 600, tokensFreed: 200 } },
+		},
+		{
+			...base,
+			id: "summary",
+			type: "compaction",
+			method: "smolscan",
+			summary: "Notes",
+			firstKeptEntryId: "cold",
+			tokensBefore: 900,
+			tokensAfter: 300,
+			warning: "retry needed",
+		},
+	]);
+	expect(rows).toMatchObject([
+		{ kind: "divider", label: "🔦 Spotlighted ❄️ · 800 → 500 tokens" },
+		{ kind: "divider", label: "🫨 Shaken · 200 tokens freed" },
+		{ kind: "divider", label: "🤌 Smolscanned · 900 → 300 tokens · retry needed", detail: "Notes" },
+	]);
+});
 
 it("groups steps across messages and thoughts, without duplicating a streamed step when it lands", () => {
 	const entries = [

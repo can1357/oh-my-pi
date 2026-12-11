@@ -18,7 +18,7 @@ The Eval `browser` facade opens, reuses, scripts, and closes named Chromium, Ele
 - Public helper types and options: the `TabApi` interface in `packages/coding-agent/src/tools/browser/tab-worker.ts`
 - Browser settings: `packages/coding-agent/src/tools/browser/settings.ts`
 
-The prelude exists only while Eval and `browser.enabled` are enabled (`browser.enabled` defaults to `true`). It is not an AgentTool.
+The prelude exists only while Eval and `browser.enabled` are enabled (`browser.enabled` defaults to `true`). It is not an AgentTool. With it turned off, mentioning `@browser` (or picking **Browser** under `@int:`) inserts `help://eval/browser`; sending that prompt turns the browser on for the session without writing config.
 All browser host operations request exec-tier approval, including inspection helpers.
 
 After a conversation first calls the browser prelude, the session sends a short core of the browser guide as a hidden typed message at its next delivery point: after the tool batch or alongside a background job's result. The `firstCallDocumentation` property supplies the core; the Eval description keeps its one-line browser entry, and the full guide stays readable at `help://eval/browser`. Every helper, option and parameter the core names must also appear in the full guide (`packages/coding-agent/test/tools/browser-prelude-documentation.test.ts`).

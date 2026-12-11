@@ -912,7 +912,7 @@ export interface StreamOptions {
 	 * and that usage. Ends in an `error` event, sending nothing, when the
 	 * request has budget thinking, a forced `tool_choice`, or structured
 	 * output, which the endpoint rejects. Other providers ignore the flag and generate normally,
-	 * so callers gate it on `isPromptCachePrewarmSupported`.
+	 * so callers gate it on `promptCacheRefresh` returning "prewarm".
 	 */
 	prewarm?: boolean;
 }

@@ -1893,6 +1893,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.hud.pills.onOpenAgents = () => this.showAgentHub();
 		this.hud.pills.onOpenJobs = () => this.showJobsSheet();
 		this.hud.jobs.onOpen = id => this.showJobsSheet(id);
+		this.hud.jobs.onCancel = id => this.session.cancelAsyncJob(id);
 		this.hud.subagents.onFocus = id => this.#focusSubagentFromHud(id);
 		this.hud.subagents.onToggle = () => this.#togglePinnedHudExpanded();
 		this.hud.queue.onEdit = () => this.handleDequeue();

@@ -45,6 +45,7 @@ import {
 } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { schemaDefinesProperty } from "@oh-my-pi/pi-ai/utils/schema/json-schema-validator";
 import { stamp } from "@oh-my-pi/pi-ai/utils/schema/stamps";
+import { allowsForcedToolChoice } from "@oh-my-pi/pi-ai/utils/tool-choice";
 import {
 	createHarmonyAuditEvent,
 	detectHarmonyLeakInAssistantMessage,
@@ -1603,7 +1604,9 @@ async function runLoopBody(
 						streamFn,
 						harmonyRetryAttempt,
 						hostToolChoice,
-						softRequirementState.forcedToolChoice,
+						softRequirementState.forcedToolChoice && allowsForcedToolChoice(preparedProviderCall.model)
+							? softRequirementState.forcedToolChoice
+							: undefined,
 						preparedProviderCall,
 						() => {
 							if (config.isUndeliveredQueuedMessage) signal?.throwIfAborted();
@@ -1802,10 +1805,9 @@ async function runLoopBody(
 					SpeculativeOperationCoordinator.discardForMessage(message, "soft tool requirement deferred execution");
 					// A soft-required tool is pending but the model called something else
 					// (or yielded). Do NOT execute the detour — pair each call with a
-					// skipped result and force the required tool next turn. This is the
-					// only turn that changes toolChoice; a model that complies with the
-					// reminder pays no message-cache invalidation. Re-engage so the loop
-					// never yields while the requirement is unmet.
+					// skipped result and retry with a forced choice when supported. A model
+					// that complies with the reminder pays no message-cache invalidation.
+					// Re-engage so the loop never yields while the requirement is unmet.
 					for (const toolCall of toolCalls) {
 						// A call to the required tool that fails `satisfies` already did what the
 						// generic notice asks; give it the host's notice naming the invocation needed.
@@ -1835,7 +1837,7 @@ async function runLoopBody(
 					// tail, which would run the calls the gate just refused.
 					if (softRequirementState.escalations >= MAX_SOFT_TOOL_ESCALATIONS) {
 						throw new AgentLoopError(
-							`Soft tool requirement '${softRequiredTool}' was not satisfied after ${MAX_SOFT_TOOL_ESCALATIONS} forced turns; aborting to avoid an unbounded force loop.`,
+							`Soft tool requirement '${softRequiredTool}' was not satisfied after ${MAX_SOFT_TOOL_ESCALATIONS} retries; aborting to avoid an unbounded retry loop.`,
 						);
 					}
 					softRequirementState.forcedToolChoice = { type: "tool", name: softRequiredTool };

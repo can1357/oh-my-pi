@@ -4,7 +4,7 @@ import { getBrowserRelayInstallRegistryFile, isEnoent } from "@oh-my-pi/pi-utils
 import { $ } from "bun";
 import { resolveCliEntryCmd } from "../../../subprocess/worker-client";
 import { writeFileAtomically } from "../../../utils/atomic-file";
-import { quotePosixArgv } from "../../../utils/shell-quote";
+import { quotePosixArgument, quotePosixArgv } from "../../../utils/shell-quote";
 import { chromiumUserDataDirs } from "./chromium-profiles";
 import { NATIVE_HOST } from "./protocol";
 
@@ -17,6 +17,46 @@ export interface RelayNativeHostOptions {
 	configHome?: string;
 	dir?: string;
 	command?: readonly string[];
+	/** Environment whose {@link LAUNCHER_ENV} values the launcher exports; defaults to this process's. */
+	env?: Record<string, string | undefined>;
+}
+
+/**
+ * Variables that relocate omp's config root, agent dir, natives and stores. Chrome starts the launcher with the
+ * desktop session's environment, not the user's shell profile, so the launcher pins the installing omp's values:
+ * otherwise the host unpacks a second addon and runs panel sessions against another agent dir.
+ */
+const LAUNCHER_ENV = [
+	"PI_CONFIG_DIR",
+	"PI_NATIVES_DIR",
+	"XDG_CONFIG_HOME",
+	"XDG_DATA_HOME",
+	"XDG_STATE_HOME",
+	"XDG_CACHE_HOME",
+] as const;
+
+type LauncherEnv = Partial<Record<(typeof LAUNCHER_ENV)[number], string>>;
+
+function pickLauncherEnv(env: Record<string, string | undefined>): LauncherEnv {
+	const picked: LauncherEnv = {};
+	for (const name of LAUNCHER_ENV) {
+		const value = env[name];
+		if (value) picked[name] = value;
+	}
+	return picked;
+}
+
+/** The variables a launcher written by {@link launcherText} exports. */
+function parseLauncherEnv(script: string, platform: NodeJS.Platform): LauncherEnv {
+	const values: Record<string, string> = {};
+	if (platform === "win32") {
+		for (const [, name, value] of script.matchAll(/^set "(\w+)=(.*)"\r$/gm)) values[name] = value.replace(/%%/g, "%");
+	} else {
+		for (const [, name, value] of script.matchAll(/^export (\w+)=((?:'[^']*'|\\')+)$/gm)) {
+			values[name] = value.replace(/'([^']*)'|\\'/g, (_, quoted: string | undefined) => quoted ?? "'");
+		}
+	}
+	return pickLauncherEnv(values);
 }
 
 function hostDir(): string {
@@ -42,22 +82,41 @@ function manifestPaths(platform: NodeJS.Platform, options: RelayNativeHostOption
 	}).map(browser => path.join(browser.dir, "NativeMessagingHosts", file));
 }
 
-function launcherText(platform: NodeJS.Platform, command: readonly string[]): string {
+function launcherText(platform: NodeJS.Platform, command: readonly string[], env: LauncherEnv): string {
 	const argv = [...command, "browser-relay", "native-host"];
+	const vars = LAUNCHER_ENV.flatMap(name => {
+		const value = env[name];
+		return value === undefined ? [] : [[name, value] as const];
+	});
 	// Chrome passes origin/window metadata to the launcher, not to the omp CLI.
-	if (platform !== "win32") return `#!/bin/sh\nexec ${quotePosixArgv(argv)}\n`;
+	if (platform !== "win32") {
+		const exports = vars.map(([name, value]) => `export ${name}=${quotePosixArgument(value)}\n`).join("");
+		return `#!/bin/sh\n${exports}exec ${quotePosixArgv(argv)}\n`;
+	}
+	const sets = vars.map(([name, value]) => `set "${name}=${value.replace(/%/g, "%%")}"\r\n`).join("");
 	const line = argv.map(arg => `"${arg.replace(/%/g, "%%")}"`).join(" ");
-	return `@echo off\r\nsetlocal DisableDelayedExpansion\r\n${line}\r\nexit /b %errorlevel%\r\n`;
+	return `@echo off\r\nsetlocal DisableDelayedExpansion\r\n${sets}${line}\r\nexit /b %errorlevel%\r\n`;
 }
 
-async function writeLauncher(file: string, platform: NodeJS.Platform, command: readonly string[]): Promise<void> {
-	const script = launcherText(platform, command);
+/**
+ * Write the launcher exporting `options.env`'s {@link LAUNCHER_ENV} values. With `keepEnv`, values already in the
+ * launcher survive unless `options.env` sets them: a startup refresh may run from an omp without the user's profile.
+ */
+async function writeLauncher(
+	file: string,
+	platform: NodeJS.Platform,
+	options: RelayNativeHostOptions,
+	{ keepEnv }: { keepEnv: boolean },
+): Promise<void> {
 	const prior = await Bun.file(file)
 		.text()
 		.catch(error => {
 			if (!isEnoent(error)) throw error;
 			return null;
 		});
+	const current = pickLauncherEnv(options.env ?? process.env);
+	const env = keepEnv && prior !== null ? { ...parseLauncherEnv(prior, platform), ...current } : current;
+	const script = launcherText(platform, options.command ?? resolveCliEntryCmd(), env);
 	if (prior !== script) await writeFileAtomically(file, script, 0o700);
 }
 
@@ -110,7 +169,7 @@ export async function writeRelayNativeHost(
 	const { platform, dir, launcher, targets } = resolveHost(options);
 	if (targets.length === 0) return targets;
 	await fs.mkdir(dir, { recursive: true });
-	await writeLauncher(launcher, platform, options.command ?? resolveCliEntryCmd());
+	await writeLauncher(launcher, platform, options, { keepEnv: false });
 	// An explicit install also repairs a current launcher Chrome can no longer run; startup refreshes leave its mode.
 	if (!(await canRunRelayNativeHostLauncher(launcher, platform))) await fs.chmod(launcher, 0o700);
 	const content = manifestText(launcher, extensionIds);
@@ -143,7 +202,7 @@ export async function refreshRelayNativeHost(
 ): Promise<void> {
 	const { platform, launcher, targets } = resolveHost(options);
 	if (!(await Bun.file(launcher).exists())) return;
-	await writeLauncher(launcher, platform, options.command ?? resolveCliEntryCmd());
+	await writeLauncher(launcher, platform, options, { keepEnv: true });
 	const content = manifestText(launcher, extensionIds);
 	await Promise.all(
 		targets.map(async target => {
