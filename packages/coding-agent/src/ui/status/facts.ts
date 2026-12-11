@@ -59,7 +59,7 @@ export interface StatusUsage {
 	readonly cacheRead: number;
 	readonly cacheWrite: number;
 	/** Own assistant prompt-cache counters since the latest compaction or reset boundary (used by `cache_hit`). */
-	readonly agentCache?: StatusCacheUsage;
+	readonly agentCache: StatusCacheUsage;
 	readonly orchestrationInput?: number;
 	readonly orchestrationOutput?: number;
 	readonly premiumRequests: number;
