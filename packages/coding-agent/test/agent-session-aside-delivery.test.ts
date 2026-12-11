@@ -144,7 +144,7 @@ describe("AgentSession aside delivery", () => {
 	let session: AgentSession | undefined;
 
 	beforeEach(async () => {
-		tempDir = TempDir.createSync("@pi-aside-delivery-");
+		tempDir = TempDir.createSync("pi-aside-delivery-");
 		authStorage = await AuthStorage.create(path.join(tempDir.path(), "auth.db"));
 		authStorage.keys.setRuntime("openai", "openai-test-key");
 		modelRegistry = new ModelRegistry(authStorage);
@@ -673,6 +673,36 @@ describe("AgentSession aside delivery", () => {
 
 		expect(await dispatched).toBe(false);
 		expect(transcriptCount(session, "IDLE_GENERATION_ASIDE")).toBe(0);
+	});
+
+	it("rejects a queued custom aside with throwOnDrop when newSession replaces its transcript", async () => {
+		const sessionManager = SessionManager.create(tempDir.path(), path.join(tempDir.path(), "sessions"));
+		const { session } = createSession({ config: { sessionManager } });
+		await session.prompt("original session");
+		await session.waitForIdle();
+		await sessionManager.ensureOnDisk();
+		const originalFile = sessionManager.getSessionFile();
+		if (!originalFile) throw new Error("Expected original session file");
+
+		const marker = "DROPPED_CUSTOM_ASIDE";
+		const normalize = holdNormalize();
+		const image: ImageContent = { type: "image", data: "aW1hZ2U=", mimeType: "image/png" };
+		const aside = session.promptCustomMessage(
+			{ ...extAside(marker, true), content: [{ type: "text", text: marker }, image] },
+			{ streamingBehavior: "aside", queueOnly: true, throwOnDrop: true },
+		);
+		try {
+			await normalize.started.promise;
+			expect(await session.newSession()).toBe(true);
+		} finally {
+			normalize.release.resolve();
+		}
+
+		await expect(aside).rejects.toBeInstanceOf(PromptDroppedError);
+		await session.waitForIdle();
+		expect(await Bun.file(originalFile).text()).not.toContain(marker);
+		expect(JSON.stringify(sessionManager.getEntries())).not.toContain(marker);
+		expect(transcriptCount(session, marker)).toBe(0);
 	});
 
 	it("does not wake a stranded aside into an agent disconnected by an in-flight newSession()", async () => {

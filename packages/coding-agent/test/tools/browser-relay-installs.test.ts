@@ -36,7 +36,7 @@ let relay: RelayServer | undefined;
 const sockets: WebSocket[] = [];
 
 beforeEach(async () => {
-	home = await TempDir.create("@omp-relay-installs-");
+	home = await TempDir.create("omp-relay-installs-");
 	registryFile = home.join("state", "installs.json");
 });
 
@@ -218,6 +218,7 @@ describe("Chrome native host install", () => {
 				"Google/Chrome Canary",
 				"Chromium",
 				"BraveSoftware/Brave-Browser",
+				"net.imput.helium",
 			].map(browser => `Library/Application Support/${browser}/NativeMessagingHosts`),
 		},
 		{
@@ -229,6 +230,7 @@ describe("Chrome native host install", () => {
 				"google-chrome-canary",
 				"chromium",
 				"BraveSoftware/Brave-Browser",
+				"net.imput.helium",
 			].map(browser => `.config/${browser}/NativeMessagingHosts`),
 		},
 		{ platform: "win32", roots: [".omp/browser-relay"] },

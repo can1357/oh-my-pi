@@ -146,10 +146,14 @@ async function launchRelayFixture(
 	extensions: string[] = [],
 ): Promise<RelayFixture> {
 	const root = await fs.mkdtemp(path.join(os.tmpdir(), "omp-relay-isolation-"));
+	const hello = Promise.withResolvers<void>();
 	const server = startRelayServer({
 		port: 0,
 		group: false,
-		log,
+		log(message, data) {
+			if (message === "extension connected") hello.resolve();
+			log?.(message, data);
+		},
 		installRegistryFile: path.join(root, "omp", "installs.json"),
 	});
 	let install: FixtureRelayExtension;
@@ -258,7 +262,13 @@ async function launchRelayFixture(
 		await Bun.write(backgroundPath, TEST_BACKGROUND + (await Bun.file(backgroundPath).text()));
 		const { browser, inExtension } = await launchBrowser();
 		const cdpUrl = `http://127.0.0.1:${server.port}`;
-		// Finish the extension hello before the native CDP client attaches to the sentinel.
+		// The relay logs only after processing the hello; avoid polling while Chrome starts the extension.
+		const timer = setTimeout(() => hello.reject(new Error("Relay fixture extension did not connect")), 10_000);
+		try {
+			await hello.promise;
+		} finally {
+			clearTimeout(timer);
+		}
 		const outcome = await waitForRelayExtension(cdpUrl);
 		if (outcome !== "ready") throw new Error(`Relay fixture handshake failed: ${outcome}`);
 		return {
@@ -841,12 +851,28 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("relay tab ownership", () => {
 
 	it("saves a PDF a link opens in the tab as the tab's download", async () => {
 		await withRelay(async ({ fixture, open }) => {
-			const { name } = await open("pdf", { url: "/download" });
+			const { name, tab } = await open("pdf", { url: "/download" });
+			const pdfUrl = `${fixture.origin}/statement.pdf`;
 			// Chrome detaches omp as the tab opens its PDF viewer, which may fail this call.
 			const clicked = await run(name, "await tab.click('#pdf');", 20_000).then(shown, (error: unknown) =>
 				String(error),
 			);
-			expect(clicked).toContain(`${fixture.origin}/statement.pdf`);
+			expect(clicked).toContain(pdfUrl);
+			// The call can end on the PDF's response, before the viewer commits; leaving then would cancel it, and the
+			// tab would never have shown the PDF.
+			await fixture.inExtension(`(() => {
+	const { promise, resolve } = Promise.withResolvers();
+	const tabId = ${chromeTabId(tab.targetId)};
+	const settle = tab => {
+		if (tab.url !== ${JSON.stringify(pdfUrl)}) return;
+		chrome.tabs.onUpdated.removeListener(updated);
+		resolve(true);
+	};
+	const updated = (id, _change, tab) => id === tabId && settle(tab);
+	chrome.tabs.onUpdated.addListener(updated);
+	chrome.tabs.get(tabId).then(settle);
+	return promise;
+})()`);
 			await run(name, `await tab.goto(${JSON.stringify(`${fixture.origin}/download`)});`, 20_000);
 			const result = await run(name, "return await tab.waitForDownload({ timeout: 10000 });", 20_000);
 			const saved = result.returnValue as BrowserDownload;

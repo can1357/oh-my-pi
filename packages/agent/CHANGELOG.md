@@ -5,6 +5,44 @@
 ### Added
 
 - With telemetry enabled, each provider request now carries the W3C trace context of the active `chat` span, so provider-gateway spans join omp's trace ([#21852](https://github.com/can1357/oh-my-pi/pull/21852))
+- `Agent.continue()` accepts `firstRequestEffort` to use a different supported effort for one inference without changing the configured effort for subsequent tool rounds.
+
+### Fixed
+
+- Shake planning no longer counts the history before the latest compaction's kept point, which it never shakes; on long sessions that count was most of the planning time.
+
+## [19.4.10] - 2026-12-09
+
+### Added
+
+- Set `ShakeConfig.thinkingSavings` to let context reduction drop whole assistant thinking blocks rather than compact them. `ProgressiveShakePlan.thinkingBlocksDropped` reports how many blocks were dropped.
+
+### Fixed
+
+- Agent turns now report `errorInternal` when an exception has neither an HTTP status nor an error kind.
+
+## [19.4.9] - 2026-12-08
+
+### Fixed
+
+- Fixed an issue where background job completions and other notifications could be lost if a queued follow-up failed to load just before the agent stopped ([#22050](https://github.com/can1357/oh-my-pi/pull/22050) by [@jorgoose](https://github.com/jorgoose)).
+- Fixed V2 remote compaction for GPT-6.2 Sol and Azure OpenAI so it reuses the prompt cache from normal conversation turns ([#22097](https://github.com/can1357/oh-my-pi/pull/22097) by [@mrpops2ko](https://github.com/mrpops2ko)).
+
+## [19.4.8] - 2026-12-07
+
+### Fixed
+
+- Fixed an issue where background job completion notifications and other updates could be lost if a queued follow-up failed to load or was canceled as the agent was stopping ([#22050](https://github.com/can1357/oh-my-pi/pull/22050) by [@jorgoose](https://github.com/jorgoose)).
+
+## [19.4.7] - 2026-12-06
+
+### Added
+
+- Added support for a W3C `TRACEPARENT` environment variable: root telemetry spans now join the launching process's trace instead of starting a separate one ([#18494](https://github.com/can1357/oh-my-pi/pull/18494) by [@AlexShum22](https://github.com/AlexShum22))
+
+### Fixed
+
+- Fixed OpenAI remote compaction missing the prompt cache: it now sends the same history and system prompt as a normal turn, including the date/working-directory note, no forced `tool_choice`, and replayed history cleaned the same way ([#14923](https://github.com/can1357/oh-my-pi/issues/14923), [#22025](https://github.com/can1357/oh-my-pi/pull/22025) by [@H4vC](https://github.com/H4vC))
 
 ## [19.4.4] - 2026-12-04
 

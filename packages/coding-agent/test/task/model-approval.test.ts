@@ -483,7 +483,7 @@ describe("per-call model grants", () => {
 	});
 
 	it("rejects a non-string task.perCallModelAllow entry from a config file and a runtime write", async () => {
-		const tempDir = TempDir.createSync("@pi-per-call-allow-");
+		const tempDir = TempDir.createSync("pi-per-call-allow-");
 		try {
 			const overlay = tempDir.join("overlay.yml");
 			await Bun.write(overlay, "task:\n  perCallModelAllow:\n    - mock/target\n    - 42\n");
@@ -508,7 +508,7 @@ describe("project settings and per-call grants", () => {
 
 	beforeEach(() => {
 		state = beginSettingsTest();
-		tempDir = TempDir.createSync("@pi-per-call-project-");
+		tempDir = TempDir.createSync("pi-per-call-project-");
 		agentDir = tempDir.join("agent");
 		project = tempDir.join("repo");
 		for (const dir of [agentDir, project]) fs.mkdirSync(dir, { recursive: true });

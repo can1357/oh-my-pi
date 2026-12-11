@@ -44,7 +44,11 @@ describe("login dialog", () => {
 		} finally {
 			providers.mockRestore();
 		}
-		const url = "https://accounts.example.com/authorize?client_id=test";
+		// #22259: the real provider URL is far longer than the dialog width, so the
+		// display has to keep every wrapped row and copy back the complete URL.
+		const url =
+			"https://accounts.example.com/authorize?client_id=test&response_type=code&redirect_uri=http%3A%2F%2Flocalhost%3A1455%2Fcallback&scope=openid+profile+email+offline_access&state=" +
+			"c".repeat(96);
 		const prompt = "Paste the address from your browser (or the code it shows):";
 		state.showAuth(url);
 		const answer = state.showManualInput(prompt);
@@ -58,9 +62,23 @@ describe("login dialog", () => {
 			const screen = term.screen().join("\n");
 			expect(screen).toContain(title);
 			expect(screen).not.toContain(`Login to ${title}`);
-			expect(screen).not.toContain("client_id");
+			expect(screen).toContain("accounts.example.com");
 			expect(screen).toContain(prompt);
-			expect(cellGrid(term.rows()).some(row => row.some(cell => cell.link === url))).toBe(true);
+			// The grouped label must not replace the URL: every row links to it and the
+			// rows join back into the exact URL a terminal selection copies.
+			const grid = cellGrid(term.rows());
+			const urlRows = grid
+				.filter(row => row[0]?.link === url)
+				.map(row =>
+					row
+						.filter(cell => cell.link === url)
+						.map(cell => cell.ch)
+						.join(""),
+				);
+			expect(urlRows.length).toBeGreaterThan(1);
+			expect(urlRows.map(text => text.trim()).join("")).toBe(url);
+			// The grouped label must not take a row of its own either.
+			expect(term.screen().some(row => row.trim() === "Open sign-in page")).toBe(false);
 			expect(opened).toEqual([url]);
 
 			const pastedAddress = "http://127.0.0.1:3210/oauth2callback?code=example";
@@ -136,6 +154,65 @@ describe("login dialog", () => {
 			expect(copied).toBe(authorizationUrl);
 		} finally {
 			term.dispose();
+		}
+	});
+
+	it("keeps the wrapped URL whole or drops it entirely when the dialog is height-capped", async () => {
+		const providers = spyOn(oauth, "getOAuthProviders").mockReturnValue([
+			{
+				id: "kimi-code-global",
+				name: "Kimi Code (Global)",
+				available: true,
+				loginGroup: { title: "Kimi", label: "Choose", order: 1 },
+			},
+		]);
+		const host = fakeHost();
+		const url = `https://auth.kimi.com/authorize?client_id=abc&redirect_uri=http%3A%2F%2Flocalhost%3A1455%2Fcallback&state=${"d".repeat(160)}`;
+		const login = spyOn(host.authStorage.oauth, "login").mockImplementation(async (_provider, callbacks) => {
+			callbacks.onAuth({ url });
+			await callbacks.onManualCodeInput!(callbacks.signal);
+			return undefined;
+		});
+		// Eight rows still hold the box plus every wrapped URL row; six cannot, and must
+		// show no URL at all rather than a truncated one a selection would copy.
+		const budget = signal(8);
+		const view = signInScene.mount({ ...sceneContext(host, undefined), maxLines: budget });
+		const term = createTestTerminal(() => ({ layer: view.body }), {
+			columns: 80,
+			rows: 24,
+			theme: loadThemeSync("dark"),
+		});
+		const focus = () => term.focus(view.focusTarget?.(term.surface.layer()[0]!) ?? null);
+		try {
+			focus();
+			term.press("enter");
+			focus();
+			term.press("enter");
+			await Promise.resolve();
+			await Promise.resolve();
+
+			const rowsOf = () =>
+				cellGrid(term.rows())
+					.filter(row => row[0]?.link === url)
+					.map(row =>
+						row
+							.filter(cell => cell.link === url)
+							.map(cell => cell.ch)
+							.join(""),
+					);
+			const whole = rowsOf();
+			expect(whole.length).toBeGreaterThan(1);
+			expect(whole.map(text => text.trim()).join("")).toBe(url);
+
+			budget.set(6);
+			term.render();
+			expect(rowsOf()).toEqual([]);
+			expect(term.screen().join("\n")).not.toContain("auth.kimi.com");
+		} finally {
+			term.dispose();
+			view.dispose?.();
+			login.mockRestore();
+			providers.mockRestore();
 		}
 	});
 

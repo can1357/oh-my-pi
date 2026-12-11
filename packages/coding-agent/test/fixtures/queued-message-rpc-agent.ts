@@ -60,6 +60,9 @@ const agent = new Agent({
 	initialState: { model: getBundledModel("anthropic", "claude-sonnet-4-5")!, systemPrompt: ["Test"], tools: [] },
 	streamFn: mock.stream,
 });
+// The reviewer skill backs the queued `/skill:` row.
+const skillPath = path.join(process.cwd(), "skills", "reviewer", "SKILL.md");
+await Bun.write(skillPath, "---\nname: reviewer\ndescription: Review code\n---\n\nReview the supplied code.\n");
 // A model turn with a pending owned job yields without ending the run.
 const jobs = Bun.env.QUEUED_RPC_SCRIPT === "paused-job" ? new AsyncJobManager({}) : undefined;
 const session = new AgentSession({
@@ -68,6 +71,16 @@ const session = new AgentSession({
 	settings: Settings.isolated({ "compaction.enabled": false }),
 	modelRegistry,
 	...(jobs ? { agentId: "Main", ownedAsyncJobManager: jobs } : {}),
+	skills: [
+		{
+			name: "reviewer",
+			description: "Review code",
+			filePath: skillPath,
+			baseDir: path.dirname(skillPath),
+			source: "project",
+		},
+	],
+	skillsSettings: { enableSkillCommands: true },
 });
 jobs?.register("bash", "wake the run", ({ signal }) => delay(600_000, "job finished", { signal }), { ownerId: "Main" });
 await runRpcMode(session);

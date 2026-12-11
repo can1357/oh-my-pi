@@ -37,7 +37,9 @@ import { truncate } from "@oh-my-pi/pi-utils/format";
 import * as postmortem from "@oh-my-pi/pi-utils/postmortem";
 import { Snowflake } from "@oh-my-pi/pi-utils/snowflake";
 import * as prompt from "@oh-my-pi/pi-utils/prompt";
+import { sanitizeText } from "@oh-my-pi/pi-utils/sanitize-text";
 import backgroundMoveNote from "../../prompts/tools/computer-background-move.md" with { type: "text" };
+import openInFrontNote from "../../prompts/tools/computer-open-in-front.md" with { type: "text" };
 import { JsRuntime, type RuntimeHooks } from "../../eval/js/shared/runtime";
 import { cloneSafe, RunOutput } from "../browser/run-output";
 import {
@@ -1908,7 +1910,7 @@ export class ComputerWorkerCore {
 				open: async (
 					id: string,
 					options?: ApplicationOpenOptions,
-				): Promise<Application & { window: Win | null }> => {
+				): Promise<Omit<OpenedApplication, "window"> & { window: Win | null }> => {
 					strictOptions(options, applicationOpenKeys, "apps.open");
 					const context = getContext();
 					guardRun(context, "apps.open");
@@ -1942,6 +1944,12 @@ export class ComputerWorkerCore {
 					const { window: shown, ...application } = await nativeCall(context.signal, () =>
 						session.openApplication(target, open),
 					);
+					if (application.inFrontOf) {
+						const [app, user] = [application.name, application.inFrontOf.name].map(name =>
+							sanitizeText(name).replace(/[\t\n`]/g, " "),
+						);
+						context.output.push({ type: "text", text: prompt.render(openInFrontNote, { app, user }).trim() });
+					}
 					return { ...application, window: shown ? makeWin(shown) : null };
 				},
 			},
