@@ -91,6 +91,16 @@ provider "meta" {
 			supports-reasoning-effort #true
 			include-encrypted-reasoning #true
 		}
+		model "muse-ember-1.1" name="Muse Ember 1.1" {
+			reasoning #true
+			input "text" "image"
+			cost input=0.07 output=0.35 cache-read=0.002 cache-write=0
+			limits context=1048576 max-tokens=524288
+			thinking-mode "effort"
+			thinking-efforts "minimal" "low" "medium" "high" "xhigh" "max"
+			supports-reasoning-effort #true
+			include-encrypted-reasoning #true
+		}
 	}
 
 	include-encrypted-reasoning #true
