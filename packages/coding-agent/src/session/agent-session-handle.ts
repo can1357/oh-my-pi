@@ -167,6 +167,8 @@ export interface AgentSessionHandle {
 	emitIrcRelayObservation(record: CustomMessage): void;
 	/** Deliver an IRC message into this recipient session. */
 	deliverIrcMessage(msg: IrcMessage): Promise<"injected" | "woken">;
+	/** Whether this session is a collab guest replica, which must not run IRC turns locally. Absent on proxies and test doubles. */
+	isCollabReplica?(): boolean;
 	/** Wait for any in-flight IRC wake-turn relays. */
 	waitForIrcReplies(): Promise<void>;
 	/** Send a prompt (or steer/follow up while streaming, per `options.streamingBehavior`). */
