@@ -336,6 +336,11 @@ behavior {
 	api-routes provider="zenmux" default="openai-completions" {
 		route "anthropic-messages" prefix="anthropic/"
 	}
+	// SubQ Snap ids answer typed decisions on the System One route; Savant ids
+	// stay on chat completions.
+	api-routes provider="subq" default="openai-completions" {
+		route "subq-systemone" prefix="subq-snap-"
+	}
 	// GLM-5.3-Flash is available on Z.AI's native chat-completions API but
 	// not its Anthropic-compatible coding endpoint (#10539).
 	api-routes provider="zai" default="anthropic-messages" {

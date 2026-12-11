@@ -6,6 +6,7 @@ import { type CodexModelDiscoveryResult, fetchCodexModels } from "../discovery/c
 import type { DevinModelDiscoveryOptions } from "../discovery/devin";
 import { fetchKiroModels } from "../discovery/kiro";
 import { fetchPiNativeModels, type PiNativeModelDiscoveryOptions } from "../discovery/pi-native";
+import { fetchSubqModels, normalizeSubqBaseUrl, normalizeSubqSystemOneBaseUrl } from "../discovery/subq";
 import { decodeKiroCredential } from "../wire/kiro";
 
 import {
@@ -16,6 +17,7 @@ import {
 import { fetchTypeSafeModels, TYPESAFE_DEFAULT_BASE_URL } from "../discovery/typesafe";
 import { buildGitLabDuoWorkflowFallbackModel, fetchGitLabDuoWorkflowModels } from "../discovery/gitlab-duo-workflow";
 import type { ModelManagerOptions } from "../model-manager";
+import type { ModelManagerConfig } from "./descriptor-types";
 import { getBundledModel } from "../models";
 import type { Api, FetchImpl, Model, ModelSpec } from "../types";
 import { DEVIN_DEFAULT_BASE_URL } from "../wire/devin";
@@ -461,6 +463,33 @@ export function naceModelManagerOptions(): ModelManagerOptions<"nace-systemone">
 		providerId: "nace",
 		cacheProviderId: resolveModelCacheProviderId("nace"),
 		staticModels: seedModels<"nace-systemone">("nace"),
+	};
+}
+
+/**
+ * SubQ serves both chat Savant rows and judge Snap rows. `api-routes` selects
+ * the wire; the authored rows keep the picker populated before a key resolves
+ * and after `/v1/models` is unreachable. A configured base URL moves every row
+ * and the discovery probe to the proxy.
+ */
+export function subqModelManagerOptions(config: ModelManagerConfig = {}): ModelManagerOptions<Api> {
+	const { apiKey, fetch } = config;
+	const baseUrl = normalizeSubqBaseUrl(config.baseUrl);
+	const systemOneBaseUrl = normalizeSubqSystemOneBaseUrl(baseUrl);
+	const staticModels = seedModels<Api>("subq").map(model => ({
+		...model,
+		baseUrl: model.api === "subq-systemone" ? systemOneBaseUrl : baseUrl,
+	}));
+	return {
+		providerId: "subq",
+		cacheProviderId: resolveModelCacheProviderId("subq", { apiKey, baseUrl }),
+		staticModels,
+		...(apiKey
+			? {
+					dynamicModelsAuthoritative: true,
+					fetchDynamicModels: signal => fetchSubqModels({ apiKey, baseUrl, signal, fetch }),
+				}
+			: undefined),
 	};
 }
 
