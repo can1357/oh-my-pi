@@ -469,16 +469,26 @@ export function naceModelManagerOptions(): ModelManagerOptions<"nace-systemone">
 /**
  * SubQ serves both chat Savant rows and judge Snap rows. `api-routes` selects
  * the wire; the authored rows keep the picker populated before a key resolves
- * and after `/v1/models` is unreachable. A configured base URL moves every row
- * and the discovery probe to the proxy.
+ * and after `/v1/models` is unreachable. A configured base URL moves the rows
+ * and the discovery probe to the proxy — except on APIs a scoped override
+ * excludes, whose rows keep their authored endpoint.
  */
 export function subqModelManagerOptions(config: ModelManagerConfig = {}): ModelManagerOptions<Api> {
 	const { apiKey, fetch } = config;
 	const baseUrl = normalizeSubqBaseUrl(config.baseUrl);
 	const systemOneBaseUrl = normalizeSubqSystemOneBaseUrl(baseUrl);
+	const chatCovered = config.baseUrlApis === undefined || config.baseUrlApis.includes("openai-completions");
+	const snapCovered = config.baseUrlApis === undefined || config.baseUrlApis.includes("subq-systemone");
 	const staticModels = seedModels<Api>("subq").map(model => ({
 		...model,
-		baseUrl: model.api === "subq-systemone" ? systemOneBaseUrl : baseUrl,
+		baseUrl:
+			model.api === "subq-systemone"
+				? snapCovered
+					? systemOneBaseUrl
+					: model.baseUrl
+				: chatCovered
+					? baseUrl
+					: model.baseUrl,
 	}));
 	return {
 		providerId: "subq",
@@ -487,7 +497,14 @@ export function subqModelManagerOptions(config: ModelManagerConfig = {}): ModelM
 		...(apiKey
 			? {
 					dynamicModelsAuthoritative: true,
-					fetchDynamicModels: signal => fetchSubqModels({ apiKey, baseUrl, signal, fetch }),
+					fetchDynamicModels: signal =>
+						fetchSubqModels({
+							apiKey,
+							baseUrl: chatCovered ? baseUrl : undefined,
+							baseUrlApis: config.baseUrlApis,
+							signal,
+							fetch,
+						}),
 				}
 			: undefined),
 	};
