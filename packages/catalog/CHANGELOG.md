@@ -6,9 +6,15 @@
 
 - Added the AMD Token Lab provider with DeepSeek V4.1 Flash, DeepSeek V4 Flash, Qwen3.8 27B, Gemma 4 31B, and MiniCPM models. Sign in with `/login amd-tokenlab` or set `AMD_TOKENLAB_API_KEY` ([#22450](https://github.com/can1357/oh-my-pi/pull/22450) by [@matrived](https://github.com/matrived))
 
+## [19.5.0] - 2026-12-11
+
+### Breaking Changes
+
+- Replaced the boolean `prompt-cache-prewarm` compatibility axis and `isPromptCachePrewarmSupported` helper with the `prompt-cache-refresh` axis (`"prewarm"` or `"replay"`) and the `promptCacheRefresh` helper from `compat/prompt-cache-refresh`. Amazon Bedrock Converse declares `"replay"`.
+
 ### Fixed
 
-- Google AI Ultra sessions now keep up to 200 images per request and full 80-frame snapcompact archives at their measured 1,089-token per-image billing rate ([#22388](https://github.com/can1357/oh-my-pi/pull/22388) by [@will-bogusz](https://github.com/will-bogusz))
+- Google AI Ultra sessions now retain up to 200 images per request and preserve full 80-frame snapcompact archives, accounting for images at the measured billing rate of 1,089 tokens each ([#22388](https://github.com/can1357/oh-my-pi/pull/22388) by [@will-bogusz](https://github.com/will-bogusz)).
 
 ## [19.4.10] - 2026-12-09
 
