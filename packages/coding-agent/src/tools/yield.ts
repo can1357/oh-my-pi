@@ -808,7 +808,7 @@ export function resetYieldTurnState(tool: AgentTool | undefined): void {
 	if (tool && canResetTurnState(tool)) tool.resetTurnState();
 }
 
-// Register subprocess tool handler for extraction + termination.
+// Register subprocess tool handler for extraction.
 subprocessToolRegistry.register<YieldDetails>("yield", {
 	extractData: event => {
 		// An extension's tool_result handler can reject a call yet leave success-shaped details.

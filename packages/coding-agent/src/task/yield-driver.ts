@@ -1,6 +1,6 @@
 /**
- * The `yield` rules a subagent run and a headless `--output-schema` run share: which calls end the run,
- * which background results supersede a recorded yield, and the reminder ladder that asks a model for the
+ * The `yield` rules a subagent run and a headless `--output-schema` run share: which background
+ * results supersede a recorded yield, and the reminder ladder that asks a model for the
  * yield it skipped.
  */
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";

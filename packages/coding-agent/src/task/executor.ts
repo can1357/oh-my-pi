@@ -2470,6 +2470,7 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 				const eventRecord: unknown = event;
 				const eventArgs = isRecord(eventRecord) && isRecord(eventRecord.args) ? eventRecord.args : {};
 				let endsRun = false;
+				let extracted: unknown;
 				if (handler) {
 					// Extract data using handler
 					if (handler.extractData) {
@@ -2481,6 +2482,7 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 							isError: event.isError,
 						});
 						if (data !== undefined) {
+							extracted = data;
 							recordExtractedToolData(event.toolName, data);
 						}
 					}
@@ -2501,11 +2503,19 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 					endsRun =
 						event.toolName === "yield" &&
 						!event.isError &&
-						endsRunOnYield(isRecord(event.result?.details) ? event.result.details : undefined, forcedFinalYield);
+						endsRunOnYield(
+							// The item `yieldCalled` came from; raw details only when extraction produced none.
+							isRecord(extracted)
+								? extracted
+								: isRecord(event.result?.details)
+									? event.result.details
+									: undefined,
+							forcedFinalYield,
+						);
 					if (
 						endsRun &&
 						event.toolName === "yield" &&
-						!forcedFinalYield &&
+						!(yieldCalled && forcedFinalYield) &&
 						// An aborting run injects nothing more: keep the yield it already delivered.
 						!abortSignal.aborted &&
 						// A completed work pool has no item left to submit after a steer.

@@ -116,4 +116,22 @@ describe("AgentSession yield empty-stop suppression", () => {
 
 		expect(mock.calls).toHaveLength(1);
 	});
+
+	it("keeps running after a yield tool call that failed", async () => {
+		const { session, mock } = harness.create({
+			mock: { responses: [toolCallResponse("yield"), { content: ["carried on"] }] },
+			tools: [
+				stubTool("yield", async () => {
+					throw new Error("schema mismatch");
+				}),
+			],
+			agent: { convertToLlm },
+			settings: { "retry.enabled": false, "todo.enabled": false },
+		});
+
+		await session.prompt("submit a bad result");
+		await session.waitForIdle();
+
+		expect(mock.calls).toHaveLength(2);
+	});
 });
