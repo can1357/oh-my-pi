@@ -2,18 +2,14 @@
 
 ## [Unreleased]
 
+### Added
+
+- RPC tool-approval `select` requests now include `approval: true` and, when known, `toolCallId`, so RPC clients can correlate them with `tool_approval_requested` journal entries ([#22046](https://github.com/can1357/oh-my-pi/issues/22046), [#22135](https://github.com/can1357/oh-my-pi/pull/22135) by [@kvnloo](https://github.com/kvnloo))
+
 ## [19.5.1] - 2026-12-11
 
 ### Added
 
-- RPC tool-approval `select` requests now include `toolCallId`, when known, so RPC clients can correlate them with `tool_approval_requested` journal entries ([#22046](https://github.com/can1357/oh-my-pi/issues/22046), [#22135](https://github.com/can1357/oh-my-pi/pull/22135) by [@kvnloo](https://github.com/kvnloo)).
-- `omp -p --output-schema <json|path>` ends a headless run with a `yield` shaped by your schema, also under `--no-tools`: text mode prints only the JSON, the mode is `strict` unless you pass `--output-schema-mode permissive`, and a run without a valid result exits 4 ([#22397](https://github.com/can1357/oh-my-pi/pull/22397) by [@Dangerboi](https://github.com/Dangerboi))
-- Escape on a turn that has not produced any output yet (no text, reasoning, or tool call) withdraws it and returns the prompt to the editor, instead of leaving an empty interrupted turn
-- Large `read` tool results on Google AI Ultra Gemini 4 Carbon now render as snapcompact frames on the direct Google Interactions endpoint when `snapcompact.toolResults` is on ([#22401](https://github.com/can1357/oh-my-pi/pull/22401) by [@will-bogusz](https://github.com/will-bogusz))
-- `mnemopi.denseMinCosine` sets the cosine a memory needs to count as a vector-only recall hit, overriding the per-model default and `MNEMOPI_DENSE_MIN_COSINE` ([#21805](https://github.com/can1357/oh-my-pi/issues/21805))
-- JS eval cells can cancel a single tool call: `tool.<name>(args, { signal })` aborts that call on the host (a running `bash` command is killed) while the cell and its other calls keep running. The call settles as the tool does when aborted, and an already-aborted signal rejects without starting it ([#22369](https://github.com/can1357/oh-my-pi/pull/22369) by [@gregheerkens](https://github.com/gregheerkens)).
-- Expanded `git://` with `git://status`, `git://log`, `..`/`...` diff ranges, and `?stat=1`/`?path=` filters ([#22495](https://github.com/can1357/oh-my-pi/pull/22495) by [@asuffield](https://github.com/asuffield)).
-- `read` accepts a `rev` parameter to inspect files and directories at any git revision without checking it out ([#22497](https://github.com/can1357/oh-my-pi/pull/22497) by [@asuffield](https://github.com/asuffield)).
 - Added the CoralBricks subscription provider (`coralbricks-subscription`) for DeepSeek V4.1 Flash Value, DeepSeek V4.1 Flash Abliterated, and Amazon Ergo 1.0 Value. Its one-at-a-time plan limit defaults per subscription credential across omp processes in a config root, best-effort when the shared slot broker is unavailable ([#22493](https://github.com/can1357/oh-my-pi/pull/22493) by [@iamtimmy](https://github.com/iamtimmy))
 - Use `omp -p --output-schema <json|path>` to return a schema-valid result from a headless run, even with `--no-tools`. Text mode prints only the result JSON. Validation is strict by default; use `--output-schema-mode permissive` to opt out of strict mode. The run exits with code 4 if it produces no valid result ([#22397](https://github.com/can1357/oh-my-pi/pull/22397) by [@Dangerboi](https://github.com/Dangerboi)).
 - Press Escape before a turn produces any output to withdraw it and restore the prompt to the editor without leaving an empty interrupted turn.
