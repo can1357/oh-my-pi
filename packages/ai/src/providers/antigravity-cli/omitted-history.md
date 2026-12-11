@@ -1,0 +1,1 @@
+<omitted-history messages="{{ count }}">Earlier messages of this conversation were left out to fit agy's replay size limit. The included messages remain in their original order. Do not assume that omitted details are available.</omitted-history>

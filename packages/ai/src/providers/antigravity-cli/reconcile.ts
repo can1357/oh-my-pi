@@ -1,5 +1,5 @@
 /** Maps omp's per-step transcript onto one stateful agy turn. */
-import { prompt, stableStringifyJson } from "@oh-my-pi/pi-utils";
+import { logger, prompt, stableStringifyJson } from "@oh-my-pi/pi-utils";
 import type { ContentBlock } from "@oh-my-pi/pi-utils/acp";
 import { matchesShakenText } from "@oh-my-pi/pi-utils/shake-text";
 import { PROVIDER_IMAGE_OMISSION_TEXT, parseProviderImageOmission } from "../../images/shared";
@@ -17,6 +17,7 @@ import lateToolResultTemplate from "./late-tool-result.md" with { type: "text" }
 import resumeTurnTemplate from "./resume-turn.md" with { type: "text" };
 import toolResultBlockTemplate from "./tool-result-block.md" with { type: "text" };
 import toolResultReferenceTemplate from "./tool-result-reference.md" with { type: "text" };
+import omittedHistoryTemplate from "./omitted-history.md" with { type: "text" };
 import transcriptTemplate from "./transcript.md" with { type: "text" };
 
 type LedgerPart = { type: "text"; text: string } | { type: "thinking" | "image" | "toolCall"; value: string };
@@ -146,62 +147,282 @@ function holds(entry: LedgerEntry, message: Message): boolean {
 }
 
 /**
- * Replay earlier turns as labelled history, then send trailing input directly. A replay without
- * trailing input was rebuilt mid-turn (e.g. by compaction), so it asks agy to resume that turn.
- * Reject oversized replay instead of letting agy silently truncate its tail.
+ * Build the replay prompt for a new agy conversation. A replay without new input was rebuilt
+ * mid-turn, so it ends by asking agy to resume that turn. When the replay is too large, keep the
+ * original task, the active request and its latest completed tool group, then the newest earlier
+ * messages that fit, and tell the model how many messages were left out. Reject when the required
+ * context alone is too large: dropping it would lose the request.
  */
 export function replayPrompt(replay: readonly Message[]): ContentBlock[] {
+	const originalSplit = trailingInputStart(replay, false);
+	const originalBlocks = replayBlocks(replay, originalSplit);
+	if (textBytes(originalBlocks) <= REPLAY_TEXT_LIMIT) {
+		return originalBlocks;
+	}
+
+	const split = trailingInputStart(replay, true);
+	const input = replay.slice(split).flatMap(message => (isInputMessage(message) ? inputBlocks(message) : []));
+	const inputBytes = textBytes(input);
+	if (inputBytes > REPLAY_TEXT_LIMIT) throw oversizedInput(inputBytes);
+	const history = replay.slice(0, split);
+	const open: ContentBlock = { type: "text", text: prompt.render(transcriptTemplate, {}) };
+	const close: ContentBlock = { type: "text", text: "</conversation-checkpoint>" };
+	const trailing = input.length > 0 ? input : [resumeTurnBlock()];
+
+	const firstTask = history.findIndex(message => message.role === "user" && !isHistorySummary(message));
+	const firstUser = history.findIndex(message => message.role === "user");
+	const systemCarrier =
+		firstUser >= 0 &&
+		Array.isArray(history[firstUser]!.content) &&
+		history[firstUser]!.content.some(part => part.type === "image")
+			? firstUser
+			: -1;
+	const pinned = new Set<number>();
+	if (firstTask >= 0) pinned.add(firstTask);
+	if (systemCarrier >= 0) pinned.add(systemCarrier);
+
+	let activeRangeStart = 0;
+	for (let index = split - 1; index >= 0; index--) {
+		const message = history[index]!;
+		if (
+			message.role === "assistant" &&
+			message.stopReason !== "toolUse" &&
+			(message.stopReason !== "stop" || !message.content.some(part => part.type === "toolCall"))
+		) {
+			activeRangeStart = index + 1;
+			break;
+		}
+	}
+	let latestActiveInput = -1;
+	let activeTask = -1;
+	for (let index = activeRangeStart; index < split; index++) {
+		const message = history[index]!;
+		if (isInputMessage(message) && !isHistorySummary(message)) latestActiveInput = index;
+		if (activeTask < 0 && message.role === "user" && !isHistorySummary(message)) activeTask = index;
+	}
+	if (input.length > 0 && activeRangeStart === split) {
+		pinned.add(split - 1);
+	}
+	if (latestActiveInput >= 0) pinned.add(latestActiveInput);
+	if (activeTask >= 0) pinned.add(activeTask);
+
+	const callOwner = new Map<string, number>();
+	const resultIndices = new Map<number, number[]>();
+	for (let index = 0; index < split; index++) {
+		const message = history[index]!;
+		if (message.role === "assistant") {
+			for (const part of message.content) {
+				if (part.type === "toolCall") callOwner.set(part.id, index);
+			}
+		} else if (message.role === "toolResult") {
+			const owner = callOwner.get(message.toolCallId);
+			if (owner !== undefined) {
+				const matches = resultIndices.get(owner) ?? [];
+				matches.push(index);
+				resultIndices.set(owner, matches);
+			}
+		}
+	}
+	const groups: { start: number; end: number }[] = [];
+	for (let index = 0; index < split; index++) {
+		const message = history[index]!;
+		if (message.role !== "assistant") continue;
+		if (!message.content.some(part => part.type === "toolCall")) continue;
+		const results = resultIndices.get(index) ?? [];
+		groups.push({ start: index, end: results.at(-1) ?? index });
+	}
+	const mergedGroups: { start: number; end: number }[] = [];
+	for (const group of groups) {
+		const previous = mergedGroups.at(-1);
+		if (previous && group.start <= previous.end) previous.end = Math.max(previous.end, group.end);
+		else mergedGroups.push({ ...group });
+	}
+	const groupAt = new Map<number, { start: number; end: number }>();
+	for (const group of mergedGroups) {
+		for (let member = group.start; member <= group.end; member++) groupAt.set(member, group);
+	}
+	// A pending call has no result to show; a side question asks about the completed work before it.
+	const latestActiveGroup = mergedGroups
+		.filter(group => group.end >= activeRangeStart && history[group.end]!.role === "toolResult")
+		.at(-1);
+	if (latestActiveGroup) {
+		for (let index = latestActiveGroup.start; index <= latestActiveGroup.end; index++) pinned.add(index);
+	}
+
+	const leadingSummary = history[0] && isHistorySummary(history[0]) ? 0 : -1;
+	const historyBlocksByMessage = history.map(historyBlocks);
+	const historyBytes = historyBlocksByMessage.map(textBytes);
+	const fixedBytes = textBytes([open, close, ...trailing]);
+	const selected = new Set<number>(pinned);
+	const calls = new Set<string>();
+	let keptHistoryBytes = 0;
+	for (const index of selected) {
+		const message = history[index]!;
+		keptHistoryBytes += historyBytes[index]!;
+		if (message.role === "assistant") {
+			for (const part of message.content) if (part.type === "toolCall") calls.add(part.id);
+		}
+	}
+	for (const index of selected) {
+		const message = history[index]!;
+		if (message.role === "toolResult" && !calls.has(message.toolCallId)) {
+			throw oversizedActiveReplay(fixedBytes + keptHistoryBytes);
+		}
+	}
+	const omittedCount = () => split - selected.size;
+	const omissionBytes = (count: number) => (count > 0 ? textBytes([omissionBlock(count)]) : 0);
+	const currentBytes = () => fixedBytes + keptHistoryBytes + omissionBytes(omittedCount());
+	if (currentBytes() > REPLAY_TEXT_LIMIT) throw oversizedActiveReplay(currentBytes());
+
+	if (leadingSummary >= 0 && !selected.has(leadingSummary)) {
+		const omittedAfterAdd = omittedCount() - 1;
+		const candidateBytes =
+			fixedBytes + keptHistoryBytes + historyBytes[leadingSummary]! + omissionBytes(omittedAfterAdd);
+		if (candidateBytes <= REPLAY_TEXT_LIMIT) {
+			selected.add(leadingSummary);
+			keptHistoryBytes += historyBytes[leadingSummary]!;
+		}
+	}
+	let candidateIndex = split - 1;
+	while (candidateIndex >= 0) {
+		if (selected.has(candidateIndex)) {
+			candidateIndex--;
+			continue;
+		}
+		const group = groupAt.get(candidateIndex);
+		const start = group?.start ?? candidateIndex;
+		const end = group?.end ?? candidateIndex;
+		if (history[candidateIndex]!.role === "toolResult" && !group) {
+			candidateIndex--;
+			continue;
+		}
+		const additions: number[] = [];
+		let addedBytes = 0;
+		for (let member = start; member <= end; member++) {
+			if (selected.has(member)) continue;
+			additions.push(member);
+			addedBytes += historyBytes[member]!;
+		}
+		const omittedAfterAdd = omittedCount() - additions.length;
+		const candidateBytes = fixedBytes + keptHistoryBytes + addedBytes + omissionBytes(omittedAfterAdd);
+		if (candidateBytes <= REPLAY_TEXT_LIMIT) {
+			for (const member of additions) selected.add(member);
+			keptHistoryBytes += addedBytes;
+		}
+		candidateIndex = start - 1;
+	}
+
+	const omitted = split - selected.size;
+	const note = omitted > 0 ? omissionBlock(omitted) : undefined;
+	const blocks: ContentBlock[] = [open];
+	let noteWritten = false;
+	for (let index = 0; index < split; index++) {
+		if (selected.has(index)) blocks.push(...historyBlocksByMessage[index]!);
+		else if (!noteWritten && note) {
+			blocks.push(note);
+			noteWritten = true;
+		}
+	}
+	blocks.push(close, ...trailing);
+	const finalBytes = textBytes(blocks);
+	if (finalBytes > REPLAY_TEXT_LIMIT) throw oversizedActiveReplay(finalBytes);
+	logger.debug("Antigravity CLI replay left out earlier messages to fit its size limit", {
+		omitted,
+		kept: selected.size,
+	});
+	return blocks;
+}
+
+function oversizedInput(bytes: number): Error {
+	return new Error(
+		`Antigravity CLI input is ${bytes} bytes, over the ${REPLAY_TEXT_LIMIT}-byte replay limit. Shorten it or use another model; the prompt was not sent.`,
+	);
+}
+
+function trailingInputStart(replay: readonly Message[], summariesAreHistory: boolean): number {
 	let split = replay.length;
-	while (split > 0 && isInputMessage(replay[split - 1]!)) split--;
+	while (
+		split > 0 &&
+		isInputMessage(replay[split - 1]!) &&
+		!(summariesAreHistory && isHistorySummary(replay[split - 1]!))
+	)
+		split--;
+	return split;
+}
+
+function replayBlocks(replay: readonly Message[], split: number): ContentBlock[] {
 	const blocks: ContentBlock[] = [];
 	if (split > 0) {
 		blocks.push({ type: "text", text: prompt.render(transcriptTemplate, {}) });
-		for (const message of replay.slice(0, split)) {
-			const tag = message.role === "toolResult" ? "tool_result" : message.role;
-			const attrs =
-				message.role === "toolResult"
-					? ` id=${JSON.stringify(message.toolCallId)} name=${JSON.stringify(message.toolName)} error=${message.isError}`
-					: "";
-			blocks.push({ type: "text", text: `<${tag}${attrs}>` });
-			if (typeof message.content === "string") blocks.push({ type: "text", text: message.content });
-			else
-				for (const part of message.content) {
-					switch (part.type) {
-						case "text":
-							blocks.push({ type: "text", text: part.text });
-							break;
-						case "image":
-							blocks.push({ type: "image", data: part.data, mimeType: part.mimeType });
-							break;
-						case "thinking":
-							blocks.push({ type: "text", text: `<thinking>${part.thinking}</thinking>` });
-							break;
-						case "toolCall":
-							blocks.push({
-								type: "text",
-								text: `<tool_call id=${JSON.stringify(part.id)} name=${JSON.stringify(part.name)}>${stableStringifyJson(part.arguments)}</tool_call>`,
-							});
-							break;
-					}
-				}
-			blocks.push({ type: "text", text: `</${tag}>` });
-		}
+		for (const message of replay.slice(0, split)) blocks.push(...historyBlocks(message));
 		blocks.push({ type: "text", text: "</conversation-checkpoint>" });
-		if (split === replay.length) blocks.push({ type: "text", text: prompt.render(resumeTurnTemplate, {}) });
+		if (split === replay.length) blocks.push(resumeTurnBlock());
 	}
 	for (const message of replay.slice(split)) {
 		if (isInputMessage(message)) blocks.push(...inputBlocks(message));
 	}
+	return blocks;
+}
+
+function resumeTurnBlock(): ContentBlock {
+	return { type: "text", text: prompt.render(resumeTurnTemplate, {}) };
+}
+
+function omissionBlock(count: number): ContentBlock {
+	return { type: "text", text: prompt.render(omittedHistoryTemplate, { count }) };
+}
+
+function oversizedActiveReplay(bytes: number): Error {
+	return new Error(
+		`Antigravity CLI required context is ${bytes} bytes, over the ${REPLAY_TEXT_LIMIT}-byte replay limit. Use another model; the prompt was not sent.`,
+	);
+}
+
+/** One earlier message as labelled replay history. */
+function historyBlocks(message: Message): ContentBlock[] {
+	const tag = message.role === "toolResult" ? "tool_result" : message.role;
+	const attrs =
+		message.role === "toolResult"
+			? ` id=${JSON.stringify(message.toolCallId)} name=${JSON.stringify(message.toolName)} error=${message.isError}`
+			: "";
+	const blocks: ContentBlock[] = [{ type: "text", text: `<${tag}${attrs}>` }];
+	if (typeof message.content === "string") blocks.push({ type: "text", text: message.content });
+	else
+		for (const part of message.content) {
+			switch (part.type) {
+				case "text":
+					blocks.push({ type: "text", text: part.text });
+					break;
+				case "image":
+					blocks.push({ type: "image", data: part.data, mimeType: part.mimeType });
+					break;
+				case "thinking":
+					blocks.push({ type: "text", text: `<thinking>${part.thinking}</thinking>` });
+					break;
+				case "toolCall":
+					blocks.push({
+						type: "text",
+						text: `<tool_call id=${JSON.stringify(part.id)} name=${JSON.stringify(part.name)}>${stableStringifyJson(part.arguments)}</tool_call>`,
+					});
+					break;
+			}
+		}
+	blocks.push({ type: "text", text: `</${tag}>` });
+	return blocks;
+}
+
+/** UTF-8 text bytes agy counts against its replay limit, with room for its per-block framing. */
+function textBytes(blocks: readonly ContentBlock[]): number {
 	let bytes = 0;
 	for (const block of blocks) {
 		if (block.type === "text") bytes += Buffer.byteLength(block.text, "utf8") + 2;
 	}
-	if (bytes > REPLAY_TEXT_LIMIT) {
-		throw new Error(
-			`Antigravity CLI conversation replay is ${bytes} bytes, above the ${REPLAY_TEXT_LIMIT}-byte limit. Compact the conversation or start a new session; the prompt was not sent.`,
-		);
-	}
-	return blocks;
+	return bytes;
+}
+
+/** A compaction or branch summary standing in for older history. */
+function isHistorySummary(message: Message): boolean {
+	return message.role === "user" && message.attribution === "agent" && message.historyRewriteAt !== undefined;
 }
 
 /** Supply the actual delayed result only after agy's old prompt has confirmed cancellation. */
