@@ -2,7 +2,7 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { getBrowserRelayInstallRegistryFile, isEnoent } from "@oh-my-pi/pi-utils";
 import { $ } from "bun";
-import { resolveCliEntryCmd } from "../../../subprocess/worker-client";
+import { resolveRestartCmd } from "../../../subprocess/worker-client";
 import { writeFileAtomically } from "../../../utils/atomic-file";
 import { quotePosixArgument, quotePosixArgv } from "../../../utils/shell-quote";
 import { chromiumUserDataDirs } from "./chromium-profiles";
@@ -116,7 +116,7 @@ async function writeLauncher(
 		});
 	const current = pickLauncherEnv(options.env ?? process.env);
 	const env = keepEnv && prior !== null ? { ...parseLauncherEnv(prior, platform), ...current } : current;
-	const script = launcherText(platform, options.command ?? resolveCliEntryCmd(), env);
+	const script = launcherText(platform, options.command ?? resolveRestartCmd(), env);
 	if (prior !== script) await writeFileAtomically(file, script, 0o700);
 }
 
