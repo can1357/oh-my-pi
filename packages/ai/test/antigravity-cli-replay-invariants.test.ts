@@ -1,17 +1,11 @@
 import { expect, it } from "bun:test";
 import { replayPrompt } from "@oh-my-pi/pi-ai/providers/antigravity-cli/reconcile";
-import type { AssistantMessage, DeveloperMessage, Message, StopReason, UserMessage } from "@oh-my-pi/pi-ai/types";
+import type { AssistantMessage, Message, StopReason } from "@oh-my-pi/pi-ai/types";
 import type { ContentBlock } from "@oh-my-pi/pi-utils/acp";
 import { assistantMessage, toolResultMessage } from "./helpers/uai2";
 
 const LIMIT = 150_000;
 const SIZES = [10, 2_000, 6_000, 30_000, 80_000, 140_000];
-
-/** A transcript and the messages every replay of it must send: its request and all input added to it. */
-interface Case {
-	messages: Message[];
-	required: Set<number>;
-}
 
 function random(seed: number): () => number {
 	let state = seed;
@@ -21,77 +15,79 @@ function random(seed: number): () => number {
 	};
 }
 
-function generate(seed: number): Case {
+/** A transcript mixing the shapes omp's agent loop, compaction, resume, `!cmd` and `/btw` produce. */
+function generate(seed: number): Message[] {
 	const next = random(seed);
 	const pick = <T>(items: readonly T[]): T => items[Math.floor(next() * items.length)]!;
 	const text = (label: string) => `${label}-${seed}-${messages.length} `.padEnd(pick(SIZES), "x");
 	const messages: Message[] = [];
-	let required = new Set<number>();
-	// Whether the agent loop is still running the current turn, so new input steers it.
-	let running = false;
-	const push = (message: Message) => messages.push(message) - 1;
-	const task = (message: UserMessage) => {
-		required = new Set([push(message)]);
-	};
-	const addition = (message: UserMessage | DeveloperMessage) => {
-		required.add(push(message));
+	const input = (): Message => {
+		const timestamp = 0;
+		switch (pick(["task", "steer", "summary", "bash", "continue", "developer"] as const)) {
+			case "task":
+				return { role: "user", content: text("task"), timestamp };
+			case "steer":
+				return { role: "user", content: text("steer"), steering: true, timestamp };
+			case "summary":
+				return { role: "user", content: text("summary"), attribution: "agent", historyRewriteAt: 1, timestamp };
+			case "bash":
+				return { role: "user", content: text("bash"), attribution: "user", timestamp };
+			case "continue":
+				return { role: "developer", content: text("continue"), synthetic: true, timestamp };
+			case "developer":
+				return { role: "developer", content: text("developer"), timestamp };
+		}
 	};
 
 	let id = 0;
-	const turns = 1 + Math.floor(next() * 6);
-	for (let turn = 0; turn < turns; turn++) {
-		const opener = pick(turn === 0 ? (["task", "summary"] as const) : (["task", "continue"] as const));
-		if (opener === "summary") task({ ...user(text("summary")), attribution: "agent", historyRewriteAt: 1 });
-		else if (opener === "continue") addition(developer(text("continue")));
-		else if (running) addition(user(text("steer")));
-		else task(user(text("task")));
-
-		const steps = Math.floor(next() * 4);
-		for (let step = 0; step < steps; step++) {
-			const callId = `call-${id++}`;
-			messages.push(
-				assistantMessage([{ type: "toolCall", id: callId, name: "read", arguments: { body: text("args") } }], {
-					stopReason: pick<StopReason>(["toolUse", "stop", "length", "error", "aborted"]),
-				}),
-			);
-			if (next() < 0.85) messages.push(toolResultMessage(callId, text(`result-${callId}`)));
-			if (next() < 0.3) addition(next() < 0.5 ? user(text("steer")) : developer(text("steer")));
+	const events = 1 + Math.floor(next() * 16);
+	for (let event = 0; event < events; event++) {
+		switch (pick(["input", "input", "tools", "tools", "reply"] as const)) {
+			case "input":
+				messages.push(input());
+				break;
+			case "tools": {
+				const calls = Array.from({ length: 1 + Math.floor(next() * 2) }, () => `call-${id++}`);
+				messages.push(
+					assistantMessage(
+						calls.map(callId => ({
+							type: "toolCall",
+							id: callId,
+							name: "read",
+							arguments: { body: text("args") },
+						})),
+						{ stopReason: pick<StopReason>(["toolUse", "stop", "length", "error", "aborted"]) },
+					),
+				);
+				for (const callId of calls) {
+					if (next() < 0.85) messages.push(toolResultMessage(callId, text(`result-${callId}`)));
+				}
+				if (next() < 0.1) messages.push(toolResultMessage(`orphan-${id++}`, text("orphan")));
+				break;
+			}
+			case "reply": {
+				const ending = pick(["stop", "pause", "error", "aborted"] as const);
+				const reply: Partial<AssistantMessage> =
+					ending === "pause"
+						? { stopReason: "stop", stopDetails: { type: "pause_turn" } }
+						: { stopReason: ending };
+				messages.push(assistantMessage([{ type: "text", text: text("answer") }], reply));
+				break;
+			}
 		}
-		// Inputs before the assistant's first reply open the turn together, so a user message there is a task.
-		if (steps > 0) running = true;
-		const ending = pick(["stop", "pause", "error", "none"] as const);
-		if (ending === "none") continue;
-		const reply: Partial<AssistantMessage> =
-			ending === "pause"
-				? { stopReason: "stop", stopDetails: { type: "pause_turn" } }
-				: { stopReason: ending === "error" ? "error" : "stop" };
-		messages.push(assistantMessage([{ type: "text", text: text("answer") }], reply));
-		running = ending === "pause";
 	}
-	const input = pick(["none", "user", "developer"] as const);
-	if (input === "user" && running) addition(user(text("steer")));
-	else if (input === "user") task(user(text("input")));
-	else if (input === "developer") addition(developer("Continue."));
-	return { messages, required };
-}
-
-function user(content: string): UserMessage {
-	return { role: "user", content, timestamp: 0 };
-}
-
-function developer(content: string): DeveloperMessage {
-	return { role: "developer", content, timestamp: 0 };
+	return messages;
 }
 
 function texts(blocks: readonly ContentBlock[]): string[] {
 	return blocks.flatMap(block => (block.type === "text" ? [block.text] : []));
 }
 
-it("keeps the request, its additions and complete tool groups in every bounded replay, or rejects it", () => {
+it("keeps every user and developer message and complete tool groups in each bounded replay, or rejects it", () => {
 	let bounded = 0;
 	let rejected = 0;
 	for (let seed = 1; seed <= 5_000; seed++) {
-		const { messages, required } = generate(seed);
+		const messages = generate(seed);
 		let blocks: ContentBlock[];
 		try {
 			blocks = replayPrompt(messages);
@@ -103,13 +99,18 @@ it("keeps the request, its additions and complete tool groups in every bounded r
 		const sent = texts(blocks);
 		const bytes = sent.reduce((sum, value) => sum + Buffer.byteLength(value, "utf8") + 2, 0);
 		expect(bytes, `seed ${seed} size`).toBeLessThanOrEqual(LIMIT);
-		if (sent.some(value => value.startsWith("<omitted-history"))) bounded++;
+		// A replay that fits is sent unchanged; bounding must not create new orphans.
+		if (!sent.some(value => value.startsWith("<omitted-history"))) continue;
+		bounded++;
 
-		for (const index of required) {
-			const message = messages[index]!;
+		for (const [index, message] of messages.entries()) {
 			if (message.role === "user" || message.role === "developer") {
-				expect(sent, `seed ${seed} required message ${index}`).toContain(message.content as string);
+				expect(sent, `seed ${seed} input ${index}`).toContain(message.content as string);
 			}
+		}
+		const last = messages.at(-1);
+		if ((last?.role === "user" || last?.role === "developer") && typeof last.content === "string") {
+			expect(sent.at(-1), `seed ${seed} last`).toBe(last.content);
 		}
 
 		const calls = new Set<string>();

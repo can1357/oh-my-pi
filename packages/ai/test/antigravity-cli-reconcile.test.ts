@@ -349,11 +349,8 @@ describe("antigravity-cli replayPrompt", () => {
 		expect(sent.filter(text => text.startsWith("<omitted-history")).length).toBe(2);
 	});
 
-	it("leaves out a compaction summary over the limit instead of rejecting the new input", () => {
-		const blocks = replayPrompt([summary("s".repeat(160_000)), user("latest request")]);
-		expect(bytes(blocks)).toBeLessThanOrEqual(LIMIT);
-		expect(omittedCount(blocks)).toBe(1);
-		expect(texts(blocks).at(-1)).toBe("latest request");
+	it("rejects a compaction summary too large to replay instead of dropping it", () => {
+		expect(() => replayPrompt([summary("s".repeat(160_000)), user("latest request")])).toThrow(/prompt was not sent/);
 	});
 
 	it("sends input at the limit alone and rejects input over it", () => {
@@ -548,6 +545,177 @@ describe("antigravity-cli replayPrompt", () => {
 		expect(sent).toContain("current task current task");
 		expect(sent).toContain("Also run the tests");
 	});
+
+	const constraint = "constraint ".repeat(550);
+	const big = "r".repeat(146_000);
+	it.each<[string, Message[]]>([
+		[
+			"a steer that opens the turn kept after compaction",
+			[
+				summary(constraint),
+				{ ...user("Also run the tests"), steering: true },
+				assistantMessage([{ type: "toolCall", id: "a", name: "read", arguments: {} }]),
+				toolResultMessage("a", big),
+			],
+		],
+		[
+			"a bash card before a continue directive",
+			[
+				user("original task"),
+				assistantMessage([{ type: "text", text: "finished" }], { stopReason: "stop" }),
+				user(constraint),
+				assistantMessage([{ type: "toolCall", id: "a", name: "read", arguments: {} }]),
+				toolResultMessage("a", "r".repeat(144_500)),
+				assistantMessage([{ type: "text", text: "short reply" }], { stopReason: "stop" }),
+				{ ...user("Ran `npm test`"), attribution: "user" },
+				{ role: "developer", content: "Continue.", synthetic: true, timestamp: 0 },
+			],
+		],
+		[
+			"a branch summary after a tool result",
+			[
+				user("original task"),
+				assistantMessage([{ type: "toolCall", id: "a", name: "read", arguments: {} }]),
+				toolResultMessage("a", big),
+				summary(constraint),
+				{ role: "developer", content: "Continue.", timestamp: 0 },
+			],
+		],
+		[
+			"a steer during a resampled text reply",
+			[
+				user("original task"),
+				assistantMessage([{ type: "text", text: "done" }], { stopReason: "stop" }),
+				user(constraint),
+				assistantMessage([{ type: "text", text: "Let me know if anything else is needed." }], {
+					stopReason: "stop",
+				}),
+				user(`steer ${"s".repeat(146_000)}`),
+			],
+		],
+		[
+			"a side question after a partial reply",
+			[
+				user("original task"),
+				assistantMessage([{ type: "text", text: "finished" }], { stopReason: "stop" }),
+				user(constraint),
+				assistantMessage([{ type: "toolCall", id: "a", name: "read", arguments: {} }]),
+				toolResultMessage("a", big),
+				assistantMessage([{ type: "text", text: "I am checking." }], { stopReason: "stop" }),
+				user("What am I asking you to do?"),
+			],
+		],
+		[
+			"an assignment whose system frames were retracted",
+			[
+				{ ...user(constraint), attribution: "agent", historyRewriteAt: 1 },
+				assistantMessage([{ type: "text", text: "finished" }], { stopReason: "stop" }),
+				user([{ type: "text", text: "look" }, img("aW1hZ2U=")]),
+				assistantMessage([{ type: "text", text: "seen" }], { stopReason: "stop" }),
+				user(`new task ${"n".repeat(146_000)}`),
+			],
+		],
+		[
+			"a developer restriction before a continue directive",
+			[
+				user("task"),
+				{ role: "developer", content: constraint, timestamp: 0 },
+				assistantMessage([{ type: "toolCall", id: "a", name: "read", arguments: {} }]),
+				toolResultMessage("a", big),
+				assistantMessage([{ type: "text", text: "short reply" }], { stopReason: "stop" }),
+				{ role: "developer", content: "Continue.", synthetic: true, timestamp: 0 },
+			],
+		],
+	])("keeps every user and developer message, or rejects, for %s", (_shape, history) => {
+		let sent: string[];
+		try {
+			sent = texts(replayPrompt(history));
+		} catch (error) {
+			expect(String(error)).toMatch(/required context.*prompt was not sent/);
+			return;
+		}
+		for (const message of history) {
+			if (message.role !== "user" && message.role !== "developer") continue;
+			for (const part of typeof message.content === "string" ? [message.content] : message.content) {
+				if (typeof part === "string") expect(sent).toContain(part);
+				else if (part.type === "text") expect(sent).toContain(part.text);
+			}
+		}
+	});
+
+	it("does not send a result without its call inside a backfilled tool group", () => {
+		const sent = texts(
+			replayPrompt([
+				user("original task"),
+				assistantMessage([{ type: "toolCall", id: "a", name: "read", arguments: {} }]),
+				toolResultMessage("orphan", "ORPHAN"),
+				toolResultMessage("a", "OK"),
+				assistantMessage([{ type: "text", text: "old".repeat(50_000) }], { stopReason: "stop" }),
+				user("intermediate"),
+				assistantMessage([{ type: "text", text: "done" }], { stopReason: "stop" }),
+				user("latest"),
+			]),
+		);
+		expect(sent).toContain("OK");
+		expect(sent).not.toContain("ORPHAN");
+	});
+
+	it("treats an empty developer card as new input after a finished answer", () => {
+		expect(() =>
+			replayPrompt([
+				user("task"),
+				assistantMessage([{ type: "text", text: "a".repeat(150_000) }], { stopReason: "stop" }),
+				{ role: "developer", content: [], timestamp: 0 },
+			]),
+		).toThrow(/required context.*prompt was not sent/);
+	});
+
+	it("sends input that fits on its own when no history is required", () => {
+		const input = "u".repeat(149_990);
+		const blocks = replayPrompt([
+			assistantMessage([{ type: "toolCall", id: "c", name: "read", arguments: {} }], { stopReason: "aborted" }),
+			toolResultMessage("c", "r".repeat(160_000)),
+			user(input),
+		]);
+		expect(blocks).toEqual([{ type: "text", text: input }]);
+	});
+
+	it("keeps the newer of two interleaved tool calls that fit on their own", () => {
+		const sent = texts(
+			replayPrompt([
+				user("task"),
+				assistantMessage([{ type: "toolCall", id: "slow", name: "read", arguments: {} }]),
+				assistantMessage([{ type: "text", text: "I will also check the other file." }], { stopReason: "stop" }),
+				assistantMessage([{ type: "toolCall", id: "fast", name: "read", arguments: {} }]),
+				toolResultMessage("slow", `SLOW ${"s".repeat(79_000)}`),
+				toolResultMessage("fast", `FAST ${"f".repeat(79_000)}`),
+				user("what did fast find?"),
+			]),
+		).join("\n");
+		expect(sent).toContain("FAST ");
+		expect(sent).not.toContain("SLOW ");
+	});
+
+	it.each(["error", "aborted"] as const)(
+		"does not require a %s tool call before an independent request",
+		stopReason => {
+			const blocks = replayPrompt([
+				user("original task"),
+				assistantMessage([{ type: "text", text: "done" }], { stopReason: "stop" }),
+				user("old task ".repeat(700)),
+				assistantMessage(
+					[{ type: "toolCall", id: "failed", name: "write", arguments: { body: "b".repeat(146_000) } }],
+					{
+						stopReason,
+					},
+				),
+				toolResultMessage("failed", "Tool call was not executed"),
+				user("New independent task"),
+			]);
+			expect(texts(blocks).at(-1)).toBe("New independent task");
+			expect(bytes(blocks)).toBeLessThanOrEqual(LIMIT);
+		},
+	);
 
 	it("resumes the running turn when a mid-turn transcript ends in a tool result", () => {
 		const blocks = replayPrompt(turn().slice(0, 3));
