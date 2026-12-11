@@ -113,6 +113,7 @@ import { LiveImageUrlService } from "./blob-broker/live-service";
 import { resolveProviderFileCredential } from "./blob-broker/provider-file-credential";
 import { wrapStreamFnWithBlobUrlFallback } from "./blob-broker/stream-fallback";
 import { initializeWithSettings } from "./discovery";
+import { progressiveSkillProjection } from "./decision/skill-projection";
 import { setInvocationConfiguredExtensions, withOmpExtensionRootScope } from "./discovery/omp-extension-roots";
 import { disposeVmContextsByOwner } from "./eval/js/context-manager";
 import { getEnabledEvalPreludes, type EvalPreludeDefinition } from "./eval/preludes";
@@ -4962,6 +4963,12 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				systemPromptTemplate: options.systemPromptTemplate,
 				modelSystemPromptTemplates: systemPromptTemplatePatterns.get(settings),
 				skills: cfgSkillful.get(settings) ? (session?.promptSkills ?? skills) : [],
+				// Only the main agent receives per-turn skill hints, so only it may list fewer skills.
+				progressiveSkills:
+					agentKind === "main"
+						? promptSkills =>
+								progressiveSkillProjection(settings, promptSkills, session?.hiddenSkillNames)?.mandatory
+						: undefined,
 				hiddenSkills: session?.hiddenSkillNames,
 				contextFiles,
 				tools: promptTools,
