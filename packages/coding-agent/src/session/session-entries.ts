@@ -463,6 +463,12 @@ export interface PersistedSessionInit {
 	/** Configured thinking selector, or null when unset; required for per-call revival. */
 	perCallThinkingLevel?: ConfiguredThinkingLevel | null;
 	/**
+	 * True when `retryFallback` holds only the chain keyed to the per-call model. Older per-call spawns persisted the
+	 * inherited `default` chain, so cold revival walks a saved chain under `task.perCallModelFallbacks: runtime`
+	 * only when this is set.
+	 */
+	perCallOwnFallbackChain?: boolean;
+	/**
 	 * True when an `effort` hint held the spawn to `task.maxEffort` / `task.maxEffortByModel`; cold revival holds
 	 * the session to the live ceiling again. Absent on per-call workers (their revival applies it) and on older files.
 	 */

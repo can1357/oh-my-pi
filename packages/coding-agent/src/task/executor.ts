@@ -6391,6 +6391,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 							// Display selectors can conflate literal :level ids with effort, so revival records each separately.
 							perCallModelIdentity: formatModelStringWithRouting(session.model!),
 							perCallThinkingLevel: session.configuredThinkingLevel() ?? null,
+							perCallOwnFallbackChain: true,
 						}
 					: {}),
 				// An `effort` hint's ceiling must survive a cold revive; a per-call worker's revival applies its own.

@@ -728,6 +728,25 @@ describe("persisted subagent revival", () => {
 		expect(revived.thinkingLevel).toBe(level);
 	});
 
+	it("walks a saved per-call chain under runtime fallbacks only when the spawn recorded it as model-owned", async () => {
+		const identity = "mock/coding-router";
+		const model = mockModel("coding-router");
+		const settings = Settings.isolated({ "task.perCallModelFallbacks": "runtime", modelRoles: { review: identity } });
+		// An older spawn persisted the main loop's inherited `default` chain for its exact model.
+		const retryFallback = { primary: identity, chain: ["mock/backup"] };
+		const revive = async (extra: InitContract) => {
+			const created = stubCreate(options => ({ model: options?.model }));
+			await revivePersisted(perCall(identity, Effort.Low, { resolvedModel: identity, retryFallback, ...extra }), {
+				settings,
+				modelRegistry: stubRegistry([model]),
+			});
+			return created.options?.disableModelFallback;
+		};
+
+		expect(await revive({})).toBe(true);
+		expect(await revive({ perCallOwnFallbackChain: true })).toBe(false);
+	});
+
 	it("cold-revives a per-call worker on its spawn model after a runtime fallback the catalog no longer lists", async () => {
 		const identity = "mock/coding-router";
 		const model = mockModel("coding-router");

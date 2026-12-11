@@ -240,6 +240,7 @@ describe("per-call exact selection after background discovery", () => {
 			perCallModel: true,
 			perCallModelIdentity: identity,
 			perCallThinkingLevel: level,
+			perCallOwnFallbackChain: true,
 		});
 	});
 });

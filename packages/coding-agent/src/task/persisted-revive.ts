@@ -512,7 +512,8 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 			...(assertApprovedModel
 				? {
 						thinkingLevelCeiling: taskEffortCeiling(spec.settings),
-						disableModelFallback: !perCallModelFallbacksEnabled(spec.settings),
+						// A file from before per-call chains were model-owned may hold the inherited `default` chain.
+						disableModelFallback: !(init.perCallOwnFallbackChain && perCallModelFallbacksEnabled(spec.settings)),
 						disableContextPromotion: true,
 						exclusiveRetryFallbackRole: subagentRetryFallbackRole(ref.id),
 						disableServerSideFallback: true,
