@@ -2555,7 +2555,9 @@ async function streamAssistantResponse(
 				cwd: effectiveCwd,
 				signal: finalRequestSignal,
 				onResponse: captureOnResponse,
-				onDispatchRefusal: record.refuse,
+				onDispatchRefusal: error => {
+					if (owner.canStart()) record.refuse(error);
+				},
 				cursorOnToolResult: collectCursorToolResult,
 				liveSteering: providerCall.liveSteering,
 			});

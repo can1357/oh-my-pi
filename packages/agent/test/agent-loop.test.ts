@@ -3855,6 +3855,80 @@ describe("speculative tool execution", () => {
 	});
 });
 
+describe("direct-loop StreamFn refusal ownership", () => {
+	const refusals = refusalRows(new RangeError("custom stream refused"), ["Error", "string", "undefined"]);
+
+	for (const cancellation of ["external cancellation", "deadline expiry"] as const) {
+		describe(cancellation, () => {
+			async function cancelDuringStream(report: "before" | "after" | "none", refusal?: unknown) {
+				const settlement = gate();
+				const controller = new AbortController();
+				const cleanupError = new Error("custom stream cleanup failed");
+				const notifications: unknown[] = [];
+				let now = Date.now();
+				const deadline = now + 60_000;
+				const timers = cancellation === "deadline expiry" ? vi.spyOn(globalThis, "setTimeout") : undefined;
+				if (timers) vi.spyOn(Date, "now").mockImplementation(() => now);
+				const streamFn: StreamFn = async (_model, _context, options) => {
+					if (report === "before") options?.onDispatchRefusal?.(refusal);
+					await settlement.wait();
+					if (report === "after") options?.onDispatchRefusal?.(refusal);
+					throw cleanupError;
+				};
+				const loop = startLoop({
+					signal: controller.signal,
+					...(timers ? { deadline } : {}),
+					onDispatchRefusal: error => notifications.push(error),
+					streamFn,
+				});
+				const finished = settleOutcome(Array.fromAsync(loop.stream));
+				try {
+					await settlement.entered;
+					if (timers) {
+						const expire = timers.mock.calls[0]?.[0];
+						if (typeof expire !== "function") throw new Error("deadline timer was not armed");
+						now = deadline;
+						expire();
+					} else {
+						controller.abort(new Error("external cancellation"));
+					}
+					settlement.release();
+					return { outcome: await finished, notifications, cleanupError };
+				} finally {
+					settlement.release();
+					await finished;
+					vi.restoreAllMocks();
+				}
+			}
+
+			it.each(refusals)("ignores a late %s refusal from an async StreamFn", async (_, refusal) => {
+				const { outcome, notifications, cleanupError } = await cancelDuringStream("after", refusal);
+
+				expect(notifications).toHaveLength(0);
+				expect(outcome.rejected).toBe(true);
+				expect(outcome.error).toBe(cleanupError);
+			});
+
+			it("keeps an async StreamFn cleanup error with no refusal report", async () => {
+				const { outcome, notifications, cleanupError } = await cancelDuringStream("none");
+
+				expect(notifications).toHaveLength(0);
+				expect(outcome.rejected).toBe(true);
+				expect(outcome.error).toBe(cleanupError);
+			});
+
+			it.each(refusals)("keeps the %s refusal accepted before cancellation", async (_, refusal) => {
+				const { outcome, notifications } = await cancelDuringStream("before", refusal);
+
+				expect(notifications).toHaveLength(1);
+				expect(notifications).toEqual([refusal]);
+				expect(outcome.rejected).toBe(true);
+				expect(outcome.error).toBe(refusal);
+			});
+		});
+	}
+});
+
 describe("tool starts owned by a refused run", () => {
 	const refusals = refusalRows(new RangeError("tool owner refused"), ["Error", "string", "undefined"]);
 
