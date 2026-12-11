@@ -282,13 +282,20 @@ export class ModelControls {
 	restoreServiceTiers(tiers: ServiceTierByFamily): void {
 		this.#serviceTierByFamily = tiers;
 	}
+	/** Available models minus `disabledModels` denials (the chat selection pool). */
+	#availableModels(): Model[] {
+		return filterAvailableModelsByDisabledPatterns(
+			this.#host.modelRegistry.getAvailable(),
+			disabledModelPatterns(this.#host.settings),
+		);
+	}
+
 	resolveRoleModel(role: string): Model | undefined {
-		return resolveRoleModelFull(this.#host.settings, role, this.#host.modelRegistry.getAvailable(), this.#model)
-			.model;
+		return resolveRoleModelFull(this.#host.settings, role, this.#availableModels(), this.#model).model;
 	}
 
 	resolveRoleModelWithThinking(role: string): ResolvedModelRoleValue {
-		return resolveRoleModelFull(this.#host.settings, role, this.#host.modelRegistry.getAvailable(), this.#model);
+		return resolveRoleModelFull(this.#host.settings, role, this.#availableModels(), this.#model);
 	}
 
 	async setModel(
@@ -444,10 +451,7 @@ export class ModelControls {
 	 * still guard on `models.length`).
 	 */
 	getRoleModelCycle(roleOrder: readonly string[]): RoleModelCycle | undefined {
-		const availableModels = filterAvailableModelsByDisabledPatterns(
-			this.#host.modelRegistry.getAvailable(),
-			disabledModelPatterns(this.#host.settings),
-		);
+		const availableModels = this.#availableModels();
 		if (availableModels.length === 0 || !this.#model) return undefined;
 		return resolveRoleModelCycle(
 			this.#host.settings,
@@ -540,10 +544,7 @@ export class ModelControls {
 
 	async #cycleAvailableModel(direction: "forward" | "backward"): Promise<ModelCycleResult | undefined> {
 		const previousEditMode = this.#host.resolveActiveEditMode();
-		const availableModels = filterAvailableModelsByDisabledPatterns(
-			this.#host.modelRegistry.getAvailable(),
-			disabledModelPatterns(this.#host.settings),
-		);
+		const availableModels = this.#availableModels();
 		if (availableModels.length <= 1) return undefined;
 
 		const currentModel = this.#model;

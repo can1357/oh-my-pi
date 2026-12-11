@@ -2359,6 +2359,13 @@ export class TurnRecovery {
 				const resolved = resolveModelOverride([candidate.raw], this.#host.modelRegistry, this.#host.settings);
 				const candidateModel = resolved.model ?? this.#host.modelRegistry.find(candidate.provider, candidate.id);
 				if (!candidateModel || !this.#host.modelRegistry.hasConfiguredAuth(candidateModel)) continue;
+				if (
+					resolveDisabledModelKeys([candidateModel], disabledModelPatterns(this.#host.settings)).has(
+						formatModelString(candidateModel),
+					)
+				) {
+					continue;
+				}
 				if (cfgOffline.get(this.#host.settings) && candidateModel.provider !== currentModel.provider) continue;
 				const ceiling = this.#host.thinkingLevelCeiling(candidateModel);
 				if (ceiling !== undefined && !modelSupportsEffortCeiling(candidateModel, ceiling)) continue;

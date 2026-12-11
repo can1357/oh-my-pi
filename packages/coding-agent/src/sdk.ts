@@ -2562,21 +2562,27 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 	let modelPatternRetryFallbackRole: string | undefined;
 	let restoredSessionModelIndex = -1;
 	let restoredSessionThinkingLevel: ConfiguredThinkingLevel | undefined;
+	const isDisabledModel = (candidate: Model) =>
+		resolveDisabledModelKeys([candidate], disabledModelPatterns(settings)).has(formatModelString(candidate));
 	if (!hasExplicitModel && !model && sessionModelStrings.length > 0) {
 		logger.time("restoreSessionModel", () => {
 			let failedSessionModel: string | undefined;
+			let disabledSessionModel: string | undefined;
 			for (let i = 0; i < sessionModelStrings.length; i++) {
 				const sessionModelStr = sessionModelStrings[i];
 				const restored = resolveSessionModelSelector(modelRegistry, sessionModelStr);
-				if (restored) {
+				if (restored && !isDisabledModel(restored.model)) {
 					model = restored.model;
 					restoredSessionModelIndex = i;
 					restoredSessionThinkingLevel = restored.thinkingLevel;
 					break;
 				}
+				if (restored) disabledSessionModel ??= formatModelString(restored.model);
 				failedSessionModel ??= sessionModelStr;
 			}
-			if (failedSessionModel) {
+			if (disabledSessionModel) {
+				modelFallbackMessage = `Could not restore model ${disabledSessionModel} (disabled by disabledModels)`;
+			} else if (failedSessionModel) {
 				modelFallbackMessage = `Could not restore model ${failedSessionModel}`;
 			}
 		});
@@ -3601,7 +3607,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			const restoreSessionModel = (): boolean => {
 				for (let i = 0; i < sessionRetryLimit; i++) {
 					const restored = resolveSessionModelSelector(modelRegistry, sessionModelStrings[i]);
-					if (restored) {
+					if (restored && !isDisabledModel(restored.model)) {
 						const restoredModel = restored.model;
 						model = restoredModel;
 						modelFallbackMessage = undefined;

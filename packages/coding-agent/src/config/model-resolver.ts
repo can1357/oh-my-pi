@@ -2276,7 +2276,13 @@ function crossingGlobMatches(pattern: string, available: readonly Model<Api>[]):
 	const regex = globToRegExp(pattern.toLowerCase(), { starCrossesSlash: true });
 	return available.filter(model => {
 		const fullId = `${model.provider}/${model.id}`.toLowerCase();
-		return regex.test(fullId) || regex.test(model.id.toLowerCase());
+		// Routed variants share the base id; their `:nitro`/`@pin` suffix lives in compat, so
+		// match the routed selector too or synthesized variants slip past suffix rules.
+		return (
+			regex.test(fullId) ||
+			regex.test(model.id.toLowerCase()) ||
+			regex.test(formatModelStringWithRouting(model).toLowerCase())
+		);
 	});
 }
 
@@ -2309,10 +2315,12 @@ function exactSelectorModels(pattern: string, available: readonly Model<Api>[]):
 	const qualified = provider !== undefined && available.some(model => model.provider.toLowerCase() === provider);
 	const idPart = qualified ? pattern.slice(slash + 1) : pattern;
 	const matchesId = (id: string) =>
-		available.filter(
-			model =>
-				(!qualified || model.provider.toLowerCase() === provider) && model.id.toLowerCase() === id.toLowerCase(),
-		);
+		available.filter(model => {
+			if (qualified && model.provider.toLowerCase() !== provider) return false;
+			if (model.id.toLowerCase() === id.toLowerCase()) return true;
+			const routed = formatModelStringWithRouting(model);
+			return routed.slice(routed.indexOf("/") + 1).toLowerCase() === id.toLowerCase();
+		});
 	const literal = matchesId(idPart);
 	if (literal.length > 0) return literal;
 	const strict = splitThinkingSuffix(idPart);
@@ -2612,21 +2620,13 @@ export function resolveCliModel(options: CliModelOptions): ResolveCliModelResult
 	};
 	const disabledModels = resolveDisabledModelKeys(scope.all, disabledPatterns);
 	const isDisabledModel = (model: Model<Api>) => disabledModels.has(formatModelString(model));
-	if (disabled.size === 0 && disabledModels.size === 0) return resolveCliModelInScope(scoped, scope);
-
-	const enabled = resolveCliModelInScope(scoped, {
-		all: scope.all.filter(model => !disabled.has(model.provider) && !isDisabledModel(model)),
-		available: scope.available.filter(model => !disabled.has(model.provider) && !isDisabledModel(model)),
-	});
-	if (enabled.model) return enabled;
-
-	// Nothing enabled matched. An explicit `--provider` names its target
-	// directly; otherwise re-resolve unfiltered to see what the selector was
-	// aiming at, so the refusal names the provider instead of reading as a typo.
-	const unfiltered = resolveCliModelInScope(scoped, scope).model;
-	const blocked = cliProvider
-		? scope.all.find(model => model.provider.toLowerCase() === cliProvider.toLowerCase())?.provider
-		: unfiltered?.provider;
+	// Catalog keys miss synthesized variants (e.g. a `:nitro` route with no catalog row);
+	// judge a resolved model itself against the same rules so it cannot slip through.
+	const isDenied = (model: Model<Api>) =>
+		isDisabledModel(model) ||
+		(disabledPatterns.length > 0 &&
+			resolveDisabledModelKeys([model], disabledPatterns).has(formatModelString(model)));
+	if (disabled.size === 0 && disabledPatterns.length === 0) return resolveCliModelInScope(scoped, scope);
 	const refusal = (
 		error: string,
 		denied: { disabledProvider?: string; disabledModel?: string },
@@ -2638,13 +2638,36 @@ export function resolveCliModel(options: CliModelOptions): ResolveCliModelResult
 		error,
 		...denied,
 	});
+
+	const enabled = resolveCliModelInScope(scoped, {
+		all: scope.all.filter(model => !disabled.has(model.provider) && !isDisabledModel(model)),
+		available: scope.available.filter(model => !disabled.has(model.provider) && !isDisabledModel(model)),
+	});
+	if (enabled.model) {
+		if (isDenied(enabled.model)) {
+			const selector = formatModelString(enabled.model);
+			return refusal(
+				`Model "${selector}" is disabled by disabledModels. Remove the matching pattern from disabledModels to use "${cliModel.trim()}".`,
+				{ disabledModel: selector },
+			);
+		}
+		return enabled;
+	}
+
+	// Nothing enabled matched. An explicit `--provider` names its target
+	// directly; otherwise re-resolve unfiltered to see what the selector was
+	// aiming at, so the refusal names the provider instead of reading as a typo.
+	const unfiltered = resolveCliModelInScope(scoped, scope).model;
+	const blocked = cliProvider
+		? scope.all.find(model => model.provider.toLowerCase() === cliProvider.toLowerCase())?.provider
+		: unfiltered?.provider;
 	if (blocked !== undefined && disabled.has(blocked)) {
 		return refusal(
 			`Provider "${blocked}" is disabled. Remove "${blocked}" from disabledProviders to use "${cliModel.trim()}".`,
 			{ disabledProvider: blocked },
 		);
 	}
-	if (unfiltered && isDisabledModel(unfiltered)) {
+	if (unfiltered && isDenied(unfiltered)) {
 		const selector = formatModelString(unfiltered);
 		return refusal(
 			`Model "${selector}" is disabled by disabledModels. Remove the matching pattern from disabledModels to use "${cliModel.trim()}".`,

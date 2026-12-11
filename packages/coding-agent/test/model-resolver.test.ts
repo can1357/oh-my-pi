@@ -1561,6 +1561,19 @@ describe("disabledModels filtering", () => {
 		expect(resolved?.role).toBe("default");
 		expect(route(resolved?.model)).toBe("openai/gpt-4o");
 	});
+
+	test("a synthesized route variant denied by pattern is refused though absent from the catalog", () => {
+		const base = mk("openrouter", "vendor/model", { api: "openai-completions" });
+		const settings = Settings.isolated({ disabledModels: ["openrouter/*:nitro"] });
+		const result = resolveCliModel({
+			cliModel: "openrouter/vendor/model:nitro",
+			modelRegistry: registryOf([base]),
+			settings,
+		});
+		expect(result.model).toBeUndefined();
+		expect(result.disabledModel).toBe("openrouter/vendor/model:nitro");
+		expect(result.error).toContain("disabledModels");
+	});
 });
 
 describe("effort-tier variant aliases", () => {
