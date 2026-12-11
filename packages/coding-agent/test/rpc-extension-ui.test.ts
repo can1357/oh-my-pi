@@ -677,6 +677,76 @@ export default function (pi) {
 		}
 		expect(requestedIds).toEqual(["call-approve-1", "call-deny-2"]);
 	}, 60_000);
+
+	it("marks a tool approval's select prompt as an approval on the wire", async () => {
+		await using temp = await TempDir.create("rpc-tool-approval-");
+		const extensionPath = temp.join("scripted-bash.ts");
+		// Scripted model: a user message becomes one bash call; its tool result ends the turn.
+		await Bun.write(
+			extensionPath,
+			`
+import { createAssistantMessageEventStream } from "@oh-my-pi/pi-ai";
+export default function (pi) {
+	pi.registerProvider("scripted", {
+		baseUrl: "http://127.0.0.1:9/v1",
+		apiKey: "scripted-key",
+		api: "scripted-bash",
+		models: [{ id: "bash", name: "Scripted bash", reasoning: false, input: ["text"], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: 32768, maxTokens: 1024 }],
+		streamSimple: (model, context) => {
+			const stream = createAssistantMessageEventStream();
+			const last = context.messages.findLast(entry => entry.role === "user" || entry.role === "toolResult");
+			const message = {
+				role: "assistant", api: model.api, provider: model.provider, model: model.id,
+				usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+				timestamp: Date.now(), content: [{ type: "text", text: "done" }], stopReason: "stop",
+			};
+			stream.push({ type: "start", partial: message });
+			if (last?.role === "user") {
+				const toolCall = { type: "toolCall", id: "bash-" + context.messages.length, name: "bash", arguments: { command: "echo approval-probe" } };
+				message.content = [toolCall];
+				message.stopReason = "toolUse";
+				stream.push({ type: "toolcall_start", contentIndex: 0, partial: message });
+				stream.push({ type: "toolcall_end", contentIndex: 0, toolCall, partial: message });
+			}
+			stream.push({ type: "done", reason: message.stopReason, message });
+			return stream;
+		},
+	});
+}
+`,
+		);
+		const child = spawnChild(
+			temp,
+			[
+				CLI,
+				"--trusted-extension",
+				extensionPath,
+				"--mode",
+				"rpc-ui",
+				"--approval-mode",
+				"always-ask",
+				"--no-session",
+			],
+			30_000,
+		);
+		// Denied, so the probe command never runs.
+		const rpc = rpcClient(child, frame => (frame.method === "select" ? { value: "Deny" } : undefined));
+		try {
+			expect(
+				await rpc.request({
+					type: "set_model",
+					id: "model",
+					provider: "scripted",
+					modelId: "bash",
+				}),
+			).toMatchObject({ success: true });
+			await rpc.request({ type: "prompt", id: "run", message: "run the probe" }, "prompt_result");
+		} finally {
+			await rpc.close();
+		}
+		const selects = rpc.frames.filter(frame => frame.type === "extension_ui_request" && frame.method === "select");
+		expect(selects).toEqual([expect.objectContaining({ options: expect.arrayContaining(["Deny"]), approval: true })]);
+	}, 60_000);
 });
 
 describe("RPC select, input, and dialog requests", () => {
@@ -722,8 +792,27 @@ describe("RPC select, input, and dialog requests", () => {
 			options: options.map(option => (typeof option === "string" ? option : option.label)),
 			...extra,
 		});
+		// A plain select is not a permission prompt: hosts must not see an approval key at all.
+		expect(Object.hasOwn(dialog.frame(), "approval")).toBe(false);
 		dialog.respond({ value: "Deploy" });
 		expect(await result).toBe("Deploy");
+	});
+
+	it("select carries approval=true when set", async () => {
+		const dialog = dialogHarness();
+		const result = requestRpcSelect(dialog.pendingRequests, dialog.output, "Action", ["Approve", "Deny"], {
+			approval: true,
+		});
+		expect(dialog.wire()).toEqual({
+			type: "extension_ui_request",
+			id: dialog.frame().id,
+			method: "select",
+			title: "Action",
+			options: ["Approve", "Deny"],
+			approval: true,
+		});
+		dialog.respond({ value: "Approve" });
+		expect(await result).toBe("Approve");
 	});
 
 	it.each([

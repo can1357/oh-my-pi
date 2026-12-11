@@ -5597,12 +5597,12 @@
 					"type": "integer",
 					"description": "Leading options that get a marker; trailing ones are actions. Defaults to all options when `selectionMarker` is set."
 				},
-				"timeout": {
-					"type": "integer"
-				},
 				"approval": {
 					"type": "boolean",
-					"description": "True when the select asks for a tool approval rather than a regular user choice."
+					"description": "The select asks for a permission (such as a tool approval), not an answer. Omitted otherwise."
+				},
+				"timeout": {
+					"type": "integer"
 				},
 				"toolCallId": {
 					"type": "string",

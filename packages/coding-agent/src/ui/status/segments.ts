@@ -198,7 +198,10 @@ function modelSeg(input: SegInput): SegView {
 	const pieces: LookPiece[] = [];
 	if (thinking.length > 0 && compact) {
 		const resolved = facts.autoThinking ? facts.autoResolvedLevel : undefined;
-		pieces.push({ ...thinking[0], lead: true, space: resolved ? "none" : "after" });
+		// `thinkingPieces` marks a pinned level `space: "none"` for the separate
+		// suffix; here the icon leads the model name, so it — and the auto marker
+		// beside it — keep the usual separator instead of touching.
+		pieces.push({ ...thinking[0], lead: true, space: "after" });
 		if (resolved) {
 			pieces.push({
 				icon: resolved === "off" ? "status.disabled" : `thinking.${resolved}`,
@@ -784,8 +787,11 @@ export function segmentView(
 		case "cache_write":
 			return statSeg(input, usage.cacheWrite, "cache", "statusLineOutput");
 		case "cache_hit": {
-			if (!usage.cacheRead) return null;
-			const rate = `${((usage.cacheRead / (usage.cacheRead + usage.cacheWrite + usage.input)) * 100).toFixed(2)}%`;
+			const cache = usage.agentCache ?? usage;
+			if (!cache.cacheRead) return null;
+			const denominator = cache.cacheRead + cache.cacheWrite + cache.input;
+			if (!denominator) return null;
+			const rate = `${((cache.cacheRead / denominator) * 100).toFixed(2)}%`;
 			return view(
 				input,
 				[span(rate, "statusLineSpend")],

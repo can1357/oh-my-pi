@@ -128,6 +128,50 @@ it("keeps the absolute finite deadline after the root spent part of it in the fo
 	expect(job.errorText).toContain("timed out");
 });
 
+it("in an external host, a finite-timeout `&` child holds the run only when the host waits (#22422)", async () => {
+	const command = "(echo done > marker; sleep 1) & sleep 0.3";
+	const observed = await new BashTool({ ...session(), timedPromotion: false }).execute("observed-child", {
+		command,
+		timeout: 2,
+	});
+	const observedChild = observed.details?.backgroundJobs?.[0];
+	if (!observedChild) throw new Error("expected a published child");
+	expect(manager.getJob(observedChild.id)?.holdsRun).toBe(false);
+	manager.cancel(observedChild.id);
+
+	const tool = new BashTool({ ...session(), timedPromotion: false, waitShellJobs: true });
+	const result = await tool.execute("timed-child", { command, timeout: 2 });
+	const child = result.details?.backgroundJobs?.[0];
+	if (!child) throw new Error("expected a published child");
+	const job = manager.getJob(child.id);
+	if (!job) throw new Error("expected a registered job");
+	expect(job.holdsRun).toBe(true);
+	await job.promise;
+	expect(job.status).toBe("completed");
+	expect(await Bun.file(dir.join("marker")).exists()).toBe(true);
+});
+
+it("in an external host, a strict-scope `&` child holds the run only when the host waits", async () => {
+	const command = "sleep 5 & echo started";
+	const observed = await new BashTool({ ...session(), timedPromotion: false, strictJobScope: true }).execute(
+		"strict-observed",
+		{ command },
+	);
+	const observedChild = observed.details?.backgroundJobs?.[0];
+	if (!observedChild) throw new Error("expected a published child");
+	expect(manager.getJob(observedChild.id)?.holdsRun).toBe(false);
+
+	const waiting = await new BashTool({
+		...session(),
+		timedPromotion: false,
+		strictJobScope: true,
+		waitShellJobs: true,
+	}).execute("strict-held", { command });
+	const heldChild = waiting.details?.backgroundJobs?.[0];
+	if (!heldChild) throw new Error("expected a published child");
+	expect(manager.getJob(heldChild.id)?.holdsRun).toBe(true);
+});
+
 it("publishes children of eval sh without substituting their status for the root's", async () => {
 	const result = await runEvalShell({ command: "sleep 30 & exit 6" }, { session: session() });
 	expect(result.exitCode).toBe(6);

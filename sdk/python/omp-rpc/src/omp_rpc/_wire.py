@@ -1647,9 +1647,9 @@ class SelectUiRequest:
     """For `checkbox`: indices into `options` currently checked. Authoritative; hosts render it per option."""
     markable_count: int | None = None
     """Leading options that get a marker; trailing ones are actions. Defaults to all options when `selectionMarker` is set."""
-    timeout: int | None = None
     approval: bool | None = None
-    """True when the select asks for a tool approval rather than a regular user choice."""
+    """The select asks for a permission (such as a tool approval), not an answer. Omitted otherwise."""
+    timeout: int | None = None
     tool_call_id: str | None = None
     """Tool call awaiting approval, matching the session's `tool_approval_requested` entry when known."""
 
@@ -1786,9 +1786,9 @@ class ExtensionUiRequest(ExtensionUiRequestMixin):
     """For `checkbox`: indices into `options` currently checked. Authoritative; hosts render it per option."""
     markable_count: int | None = None
     """Leading options that get a marker; trailing ones are actions. Defaults to all options when `selectionMarker` is set."""
-    timeout: int | None = None
     approval: bool | None = None
-    """True when the select asks for a tool approval rather than a regular user choice."""
+    """The select asks for a permission (such as a tool approval), not an answer. Omitted otherwise."""
+    timeout: int | None = None
     tool_call_id: str | None = None
     """Tool call awaiting approval, matching the session's `tool_approval_requested` entry when known."""
     message: str | None = None
@@ -3277,8 +3277,8 @@ def parse_select_ui_request(value: object, path: str = "SelectUiRequest") -> Sel
         selection_marker=optional(payload, "selectionMarker", cast('Decoder[Literal["radio", "checkbox"]]', literal(frozenset({"radio", "checkbox"}))), path),
         checked_indices=optional(payload, "checkedIndices", array(decode_int), path),
         markable_count=optional(payload, "markableCount", decode_int, path),
-        timeout=optional(payload, "timeout", decode_int, path),
         approval=optional(payload, "approval", decode_bool, path),
+        timeout=optional(payload, "timeout", decode_int, path),
         tool_call_id=optional(payload, "toolCallId", decode_str, path),
     )
 
@@ -3431,8 +3431,8 @@ def parse_extension_ui_request(value: object, path: str = "ExtensionUiRequest") 
         selection_marker=optional(payload, "selectionMarker", cast('Decoder[Literal["radio", "checkbox"]]', literal(frozenset({"radio", "checkbox"}))), path),
         checked_indices=optional(payload, "checkedIndices", array(decode_int), path),
         markable_count=optional(payload, "markableCount", decode_int, path),
-        timeout=optional(payload, "timeout", decode_int, path),
         approval=optional(payload, "approval", decode_bool, path),
+        timeout=optional(payload, "timeout", decode_int, path),
         tool_call_id=optional(payload, "toolCallId", decode_str, path),
         message=optional(payload, "message", decode_str, path),
         placeholder=optional(payload, "placeholder", decode_str, path),
