@@ -35,7 +35,7 @@ test("maps Novita catalog metadata, keeping only live serverless chat rows with 
 			name: "Kimi K2.7 Code",
 			reasoning: true,
 			supportsTools: true,
-			input: ["text", "image"],
+			input: ["text", "image", "video"],
 			cost: { input: 0.95, output: 4, cacheRead: 0.19, cacheWrite: 0 },
 			contextWindow: 262144,
 			maxTokens: 131072,

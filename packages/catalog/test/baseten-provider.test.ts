@@ -113,4 +113,15 @@ describe("Baseten provider discovery", () => {
 			}
 		});
 	});
+
+	test("preserves reported audio and video input modalities", async () => {
+		const { models } = await discover(
+			row("Qwen/Qwen3-Omni-30B-A3B", { input_modalities: ["text", "image", "audio", "video"] }),
+			row("Qwen/Qwen2.5-VL-72B-Instruct", { input_modalities: ["text", "image"] }),
+			row("audio-only-model", { input_modalities: ["text", "audio"] }),
+		);
+		expect(models?.find(m => m.id === "Qwen/Qwen3-Omni-30B-A3B")?.input).toEqual(["text", "image", "audio", "video"]);
+		expect(models?.find(m => m.id === "Qwen/Qwen2.5-VL-72B-Instruct")?.input).toEqual(["text", "image"]);
+		expect(models?.find(m => m.id === "audio-only-model")?.input).toEqual(["text", "audio"]);
+	});
 });
