@@ -10,7 +10,7 @@ import {
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { MAX_YIELD_TOOL_ERRORS } from "@oh-my-pi/pi-coding-agent/task/yield-driver";
-import { runPrintMode } from "@oh-my-pi/pi-coding-agent/modes/print-mode";
+import { type PrintModeOptions, runPrintMode } from "@oh-my-pi/pi-coding-agent/modes/print-mode";
 import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
@@ -57,8 +57,8 @@ interface RunOptions {
 	messages?: string[];
 	maxCost?: number;
 	printWake?: boolean;
-	/** `--max-time`, held by print mode alone, so a slow session start or turn is not cut short. */
-	deadline?: number;
+	/** `--max-time` in ms, armed when the first model response starts so session startup cannot spend it. */
+	maxTimeMs?: number;
 	/** Sees the session before the run starts. */
 	onSession?: (session: AgentSession) => void;
 }
@@ -122,14 +122,23 @@ describe("print mode with an output schema", () => {
 			requireYieldTool: true,
 		});
 		options.onSession?.(session);
-		return runPrintMode(session, {
+		const printOptions: PrintModeOptions = {
 			mode: options.mode ?? "text",
 			initialMessage: "answer with the schema",
 			messages: options.messages,
 			outputSchema: schema,
 			outputSchemaMode: schemaMode,
-			deadline: options.deadline,
-		});
+		};
+		const { maxTimeMs } = options;
+		if (maxTimeMs !== undefined) {
+			// Print mode reads the deadline when it checks it, so arming it later still applies.
+			const unsubscribe = session.subscribe(event => {
+				if (event.type !== "message_start" || event.message.role !== "assistant") return;
+				unsubscribe();
+				printOptions.deadline = Date.now() + maxTimeMs;
+			});
+		}
+		return runPrintMode(session, printOptions);
 	}
 
 	it.each([
@@ -278,8 +287,8 @@ describe("print mode with an output schema", () => {
 	});
 
 	it("sends no reminder once --max-time has passed between turns", async () => {
-		const mock = createMockModel({ handler: () => ({ ...prose("slow prose"), delayMs: 60 }) });
-		expect(await run(mock, { deadline: Date.now() + 20 })).toBe(4);
+		const mock = createMockModel({ handler: () => prose("no yield") });
+		expect(await run(mock, { maxTimeMs: 0 })).toBe(4);
 		expect(mock.calls).toHaveLength(1);
 	});
 
@@ -309,31 +318,6 @@ describe("print mode with an output schema", () => {
 		expect(mock.calls).toHaveLength(3 + MAX_YIELD_TOOL_ERRORS);
 	});
 
-	it("does not print a yield outdated by an extension's steer queued before the yield completes", async () => {
-		let session: AgentSession | undefined;
-		const replies: Array<() => MockResponse> = [
-			() => {
-				// Queued while the model's turn is streaming, so it is waiting when the yield completes.
-				void session!.sendCustomMessage(
-					{ customType: "ext-note", content: "new input from an extension", display: false },
-					{ deliverAs: "steer" },
-				);
-				return yieldCall({ answer: "stale" });
-			},
-			() => prose("on it, in prose"),
-			() => yieldCall({ answer: "fresh" }),
-		];
-		const mock = createMockModel({ handler: () => replies.shift()?.() ?? prose("done") });
-		const code = await run(mock, {
-			onSession: opened => {
-				session = opened;
-			},
-		});
-		expect(code).toBe(0);
-		expect(stdout.join("")).toBe('{"answer":"fresh"}\n');
-		expect(mock.calls).toHaveLength(3);
-	});
-
 	/** Queues an extension-style custom message the moment the yield's tool result is recorded. */
 	const queueOnYieldResult = (session: AgentSession, deliverAs: "steer" | "followUp"): void => {
 		let queued = false;
@@ -347,21 +331,37 @@ describe("print mode with an output schema", () => {
 		});
 	};
 
-	it.each(["steer", "followUp"] as const)(
-		"does not print a yield outdated by a %s queued after the yield's end",
-		async deliverAs => {
-			const replies: Array<() => MockResponse> = [
-				() => yieldCall({ answer: "stale" }),
-				() => prose("on it, in prose"),
-				() => yieldCall({ answer: "fresh" }),
-			];
-			const mock = createMockModel({ handler: () => replies.shift()?.() ?? prose("done") });
-			const code = await run(mock, { onSession: session => queueOnYieldResult(session, deliverAs) });
-			expect(code).toBe(0);
-			expect(stdout.join("")).toBe('{"answer":"fresh"}\n');
-			expect(mock.calls).toHaveLength(3);
-		},
-	);
+	it.each([
+		{ deliverAs: "steer", queuedAt: "while the yield streams" },
+		{ deliverAs: "steer", queuedAt: "after the yield's end" },
+		{ deliverAs: "followUp", queuedAt: "after the yield's end" },
+	] as const)("does not print a yield outdated by a $deliverAs queued $queuedAt", async ({ deliverAs, queuedAt }) => {
+		let session: AgentSession | undefined;
+		const replies: Array<() => MockResponse> = [
+			() => {
+				// Queued while the model's turn is streaming, so it is waiting when the yield completes.
+				if (queuedAt === "while the yield streams") {
+					void session!.sendCustomMessage(
+						{ customType: "ext-note", content: "new input", display: false },
+						{ deliverAs },
+					);
+				}
+				return yieldCall({ answer: "stale" });
+			},
+			() => prose("on it, in prose"),
+			() => yieldCall({ answer: "fresh" }),
+		];
+		const mock = createMockModel({ handler: () => replies.shift()?.() ?? prose("done") });
+		const code = await run(mock, {
+			onSession: opened => {
+				session = opened;
+				if (queuedAt === "after the yield's end") queueOnYieldResult(opened, deliverAs);
+			},
+		});
+		expect(code).toBe(0);
+		expect(stdout.join("")).toBe('{"answer":"fresh"}\n');
+		expect(mock.calls).toHaveLength(3);
+	});
 
 	it("keeps the forced last reminder's yield though a steer runs a loop after it", async () => {
 		let session: AgentSession | undefined;
@@ -509,7 +509,7 @@ describe("print mode with an output schema", () => {
 		const code = await run(mock, {
 			messages: ["second question"],
 			// A wait on the held job would reach this and report --max-time instead of the stop.
-			deadline: Date.now() + 2000,
+			maxTimeMs: 2000,
 			onSession: registerHoldingJob,
 		});
 		expect(code).toBe(4);
@@ -599,7 +599,7 @@ describe("print mode with an output schema", () => {
 	/** Runs a session whose first model turn starts a background job and answers with `first`; later turns answer with `later`. */
 	async function runWithJob(
 		startJob: (session: AgentSession) => void,
-		options: { first?: MockResponse; later?: MockHandler; printWake?: boolean; deadline?: number } = {},
+		options: { first?: MockResponse; later?: MockHandler; printWake?: boolean; maxTimeMs?: number } = {},
 	): Promise<{ code: number; mock: MockModel }> {
 		let session: AgentSession | undefined;
 		let call = 0;
@@ -613,7 +613,7 @@ describe("print mode with an output schema", () => {
 		});
 		const code = await run(mock, {
 			printWake: options.printWake,
-			deadline: options.deadline,
+			maxTimeMs: options.maxTimeMs,
 			onSession: opened => {
 				session = opened;
 			},
@@ -686,7 +686,7 @@ describe("print mode with an output schema", () => {
 	});
 
 	it("exits 1 without a result when --max-time ends the wait on a job that holds the run after a yield", async () => {
-		const { code } = await runWithJob(holdUntilCancelled, { deadline: Date.now() + 300 });
+		const { code } = await runWithJob(holdUntilCancelled, { maxTimeMs: 300 });
 		expect(code).toBe(1);
 		expect(stdout.join("")).toBe("");
 		expect(stderr.join("")).toContain("--max-time reached before the run ended");

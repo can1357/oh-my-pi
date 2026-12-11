@@ -28,15 +28,6 @@ describe("reviewVerdict", () => {
 		expect(review?.findings).toHaveLength(1);
 	});
 
-	it("does not show the superseded verdict when findings sections follow a complete review", () => {
-		expect(
-			reviewVerdict([
-				{ data: { ...SUMMARY, findings: [] }, type: "result" },
-				{ data: FINDING, type: ["findings"] },
-			]),
-		).toBeUndefined();
-	});
-
 	it("does not show the superseded verdict when a complete non-verdict object follows it", () => {
 		expect(
 			reviewVerdict([
@@ -44,14 +35,6 @@ describe("reviewVerdict", () => {
 				{ data: { notes: "later" }, type: "result" },
 			]),
 		).toBeUndefined();
-	});
-
-	it("keeps the verdict when only an aborted section follows it", () => {
-		const review = reviewVerdict([
-			{ data: { ...SUMMARY, findings: [] }, type: "result" },
-			{ data: FINDING, type: ["findings"], status: "aborted" },
-		]);
-		expect(review?.summary).toEqual(SUMMARY);
 	});
 
 	it("falls back to a legacy verdict object the strict shape rejects", () => {

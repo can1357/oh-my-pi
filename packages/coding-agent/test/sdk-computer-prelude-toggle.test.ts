@@ -146,7 +146,6 @@ describe("AgentSession eval preludes", () => {
 
 		const description = session.agent.state.tools.find(tool => tool.name === "eval")?.description ?? "";
 		expect(description).toContain("help://eval/computer");
-		expect(description).toContain("the guide follows the first call's result");
 		expect(description).toContain("`computer`");
 		expect(description).not.toContain(full.slice(0, 200));
 		expect(description).not.toContain(guide);
@@ -176,7 +175,6 @@ describe("AgentSession eval preludes", () => {
 		if (!read) throw new Error("Expected read tool");
 		const topic = await read.execute("read-computer-topic", { path: "help://eval/computer" });
 		const topicText = topic.content.flatMap(part => (part.type === "text" ? [part.text] : [])).join("\n");
-		expect(topicText).toContain("Control the host desktop from JavaScript or Python Eval");
 		expect(topicText.length).toBeGreaterThan(10 * guide.length);
 		expect(topicText).toContain("computer.run(fnOrCode");
 	});

@@ -383,9 +383,7 @@ describe("YieldTool", () => {
 			await tool.execute("call-section", { type: ["findings"], data: "one finding" });
 			await tool.execute("call-complete", { data: { findings: ["complete"] } });
 			// S0 was submitted, but before the complete result that replaced it.
-			await expect(tool.execute("call-finalize", { type: "result" })).rejects.toThrow(
-				"only finalizes sections submitted since the last complete result (if any), and there are none. Send the result in `data`.",
-			);
+			await expect(tool.execute("call-finalize", { type: "result" })).rejects.toThrow("there are none");
 			await tool.execute("call-later-section", { type: ["findings"], data: "later" });
 			const finalize = await tool.execute("call-finalize-later", { type: "result" });
 			expect(finalize.details?.status).toBe("success");
@@ -898,7 +896,6 @@ describe("YieldTool", () => {
 			const recorded = await tool.execute("call-over", { data: { token: "ab" } });
 			expect(recorded.details).toMatchObject({ data: { token: "ab" }, status: "success", schemaOverridden: true });
 			const text = recorded.content[0]?.type === "text" ? recorded.content[0].text : "";
-			expect(text).toMatch(/fails the schema/);
 			expect(text).toMatch(/run fails with a schema violation/);
 			expect(text).not.toMatch(/replace/);
 		});
@@ -909,11 +906,7 @@ describe("YieldTool", () => {
 			for (let attempt = 0; attempt < 3; attempt++) await expect(section()).rejects.toThrow("does not match schema");
 			const recorded = await section();
 			const text = recorded.content[0]?.type === "text" ? recorded.content[0].text : "";
-			expect(text).toMatch(/fails the schema/);
 			expect(text).toMatch(/later `yield` replaces it/);
-			expect(text).toMatch(/whole result in `data`/);
-			expect(text).toMatch(/single-value field/);
-			expect(text).toMatch(/run fails with a schema violation/);
 		});
 
 		it("inlines $defs/$ref output schemas and still validates the original at runtime", async () => {

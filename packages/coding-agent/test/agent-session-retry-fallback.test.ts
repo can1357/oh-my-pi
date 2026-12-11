@@ -3180,7 +3180,7 @@ describe("AgentSession retry fallback", () => {
 		expect(events("retry_fallback_applied")).toHaveLength(1);
 	});
 
-	it("fits the history to a smaller-window primary before a tool loop returns to it", async () => {
+	it("promotes a tool loop's return to a primary whose window the history outgrew to the large-window model", async () => {
 		const windowed = await useWindowedRegistry(h);
 		const advance = frozenClock();
 		const { tool } = clockTool(advance);
@@ -3378,14 +3378,12 @@ describe("AgentSession retry fallback", () => {
 			const switching = run.session.newSession();
 			run.release.resolve();
 			expect(await switching).toBe(true);
-			await run.prompting;
 			expect(run.session.sessionId).not.toBe(priorId);
+			const modelAtSwitch = sel(run.session.model!);
+			await run.prompting;
 
-			await run.session.setModel(bundled(GPT4O));
-			await turn(run.session, "Answer after the session replacement");
-
-			expect(run.requested.at(-1)).toBe(GPT4O);
-			expect(sel(run.session.model!)).toBe(GPT4O);
+			expect(modelAtSwitch).not.toBe(SONNET);
+			expect(sel(run.session.model!)).toBe(modelAtSwitch);
 		});
 
 		it.each([
