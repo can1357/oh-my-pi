@@ -50,7 +50,7 @@ export interface EvalCellResult {
 	title?: string;
 	code: string;
 	language?: EvalLanguage;
-	/** What the model saw: the cell's printed text plus image notes. */
+	/** The cell's printed text plus image notes; the model's result adds the `log()` lines of `statusEvents`. */
 	output: string;
 	/** Pretty views of spans of `output`, in print order. */
 	views?: EvalViewEntry[];

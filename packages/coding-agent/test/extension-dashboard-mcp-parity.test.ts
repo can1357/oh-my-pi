@@ -42,7 +42,9 @@ describe("MCP dashboard state", () => {
 
 	async function row(name: string, dropped = false) {
 		const source = { provider: "native", providerName: "OMP", path: cwd, level: "project" } as const;
-		const drops = dropped ? new Map([[name, { reason: "replaced by a built-in", source }]]) : undefined;
+		const drops = dropped
+			? new Map([[name, { kind: "builtin" as const, reason: "replaced by a built-in", source }]])
+			: undefined;
 		const extensions = await loadAllExtensions(cwd, [], undefined, drops);
 		return extensions.find(entry => entry.id === `mcp:${name}`);
 	}

@@ -527,7 +527,12 @@ mod scan {
 		Ok(Vec::new())
 	}
 
-	pub const fn output_file(_pid: i32, _fd: i32) -> Option<String> {
+	#[allow(
+		clippy::missing_const_for_fn,
+		reason = "the Unix version reads /proc; const here would make the #[napi] caller const off \
+		          Unix only"
+	)]
+	pub fn output_file(_pid: i32, _fd: i32) -> Option<String> {
 		None
 	}
 

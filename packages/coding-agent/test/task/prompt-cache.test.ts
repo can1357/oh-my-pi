@@ -527,8 +527,10 @@ describe("task sibling prompt-cache routing", () => {
 		await alt.prompt("Warm the alternate session.");
 		const altFile = alt.sessionManager.getSessionFile();
 		if (!altFile) throw new Error("Expected a persisted alternate session");
-		// Release the file so the switched child can claim it.
-		await alt.dispose();
+		// Release the file so the switched child can claim it. Closing only the manager keeps
+		// the alternate session alive: disposing a main session tears down the global agent
+		// lifecycle, which disposes the adopted Task child under test.
+		await alt.sessionManager.close();
 
 		expect(await child.switchSession(altFile, { onCwdChange: async () => false })).toBe(false);
 		expect(child.sessionManager.getSessionFile()).toBe(childFile);

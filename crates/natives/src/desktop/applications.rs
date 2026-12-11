@@ -125,7 +125,20 @@ fn resolve_by<'a>(
 		return unique(first, exact.next(), input).map(Some);
 	}
 	let folded = input.to_lowercase();
-	let mut names = apps.iter().filter(|app| app.name.to_lowercase() == folded);
+	let mut named: Vec<&Application> = apps
+		.iter()
+		.filter(|app| app.name.to_lowercase() == folded)
+		.collect();
+	// Only when no name matches as given does one that differs by invisible
+	// direction marks alone.
+	if named.is_empty() {
+		let unmarked = unmarked_lowercase(input);
+		named = apps
+			.iter()
+			.filter(|app| unmarked_lowercase(&app.name) == unmarked)
+			.collect();
+	}
+	let mut names = named.into_iter();
 	let Some(first) = names.next() else {
 		return Ok(None);
 	};
@@ -143,6 +156,27 @@ fn resolve_by<'a>(
 		(Some(one), Some(other)) => unique(one, Some(other), input).map(Some),
 		(None, _) => unique(first, Some(second), input).map(Some),
 	}
+}
+
+/// `name` without the invisible direction marks and byte order mark some
+/// bundles put in their display names (one chat app's starts with U+200E, a
+/// left-to-right mark), which no one types, then lowercased.
+fn unmarked_lowercase(name: &str) -> String {
+	name
+		.chars()
+		.filter(|char| {
+			!matches!(
+				char,
+				'\u{061C}'
+					| '\u{200E}'
+					| '\u{200F}'
+					| '\u{202A}'..='\u{202E}'
+					| '\u{2066}'..='\u{2069}'
+					| '\u{FEFF}'
+			)
+		})
+		.collect::<String>()
+		.to_lowercase()
 }
 
 /// Whether `app` is a helper rather than an application a user opens: an
@@ -361,6 +395,32 @@ mod tests {
 		assert_eq!(resolve(&apps, "org.example.Editor").unwrap().unwrap().path, "/A.app");
 		assert_eq!(resolve(&apps, "eDiT").unwrap().unwrap().id, "org.example.Editor");
 		assert!(resolve(&apps, "missing").unwrap().is_none());
+	}
+
+	#[test]
+	fn names_match_without_their_invisible_direction_marks() {
+		// WhatsApp's display name starts with a left-to-right mark.
+		let apps = [
+			app("net.whatsapp.WhatsApp", "\u{200E}WhatsApp", "/W.app"),
+			app("greek", "\u{200F}ΟΣ", "/G.app"),
+			app("joined", "Ed\u{200D}it", "/J.app"),
+		];
+		for (input, path) in [
+			("WhatsApp", "/W.app"),
+			("\u{FEFF}whatsapp\u{202C}", "/W.app"),
+			// A final sigma lowercases as the whole name does.
+			("ος", "/G.app"),
+		] {
+			assert_eq!(resolve(&apps, input).unwrap().unwrap().path, path, "{input:?}");
+		}
+		// A zero-width joiner is part of a name's spelling.
+		assert!(resolve(&apps, "Edit").unwrap().is_none());
+		// A name that matches as given wins over one that differs by marks.
+		let apps = [app("plain", "Editor", "/A.app"), app("marked", "\u{200E}Editor", "/B.app")];
+		assert_eq!(resolve(&apps, "editor").unwrap().unwrap().path, "/A.app");
+		assert_eq!(resolve(&apps, "\u{200E}Editor").unwrap().unwrap().path, "/B.app");
+		// Two names that match only once marks are removed still need a path.
+		assert!(resolve(&apps, "\u{200F}Editor").is_err());
 	}
 
 	#[test]

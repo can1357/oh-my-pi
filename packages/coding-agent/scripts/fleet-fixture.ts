@@ -25,7 +25,6 @@ import type { ObservableSession } from "../src/task/session-observer-registry";
 import type { AgentProgress } from "../src/task/task-details";
 import type { JobWidgetView } from "../src/tools/details/job-widget";
 import { Composer } from "../src/ui/composer/composer";
-import { mentionChipAtomizer } from "../src/ui/composer/mention-chips";
 import { isActive, Tape, Tray, TrayModel } from "../src/ui/dock";
 import { FleetReceipt, FleetSent } from "../src/ui/fleet/thread";
 import type { AgentThread, FleetView } from "../src/ui/fleet/types";
@@ -433,7 +432,7 @@ function fleetView(model: TrayModel, open: ReadonlySet<string>): FleetView {
 	);
 	return {
 		status: id => known.get(id)?.status,
-		marks: text => fleetMarks(text, known),
+		marks: (text, taken) => fleetMarks(text, known, taken),
 		openMention: () => {},
 		job: () => undefined,
 		thread: (id): AgentThread | undefined => {
@@ -677,8 +676,10 @@ async function main(): Promise<void> {
 		id === "UxDialogs" ? { status: "running", doing: "running · Edit prefs.css" } : undefined,
 	);
 	// As the live composer: the leading mention is a chip.
-	composer.setAtomizer(mentionChipAtomizer({ localAgentLabel: id => id }));
-	composer.setCollapsedText("agent://UxDialogs tighten the footer gap to 8px");
+	composer.setRichText([
+		{ type: "mention", url: "agent://UxDialogs", category: "chat", label: "UxDialogs", agent: "UxDialogs" },
+		" tighten the footer gap to 8px",
+	]);
 	written.push(
 		write(
 			dir,

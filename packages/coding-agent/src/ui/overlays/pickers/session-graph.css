@@ -1,0 +1,447 @@
+/*
+ * The resume picker's fork graph in Tern (`el` rows): one 16px lane per branch, a 2px line in the lane's
+ * color, a ringed node per session, and a fork's curve out of its parent's node into the lane it opens.
+ * Colors are Tern's git graph palette (`--lane-N`), with its values as fallbacks.
+ */
+.sg {
+	display: flex;
+	flex-direction: column;
+	padding: 4px 0;
+	font-size: 13px;
+}
+.sg-row {
+	position: relative;
+	height: 26px;
+	display: flex;
+	align-items: center;
+	gap: 8px;
+	padding: 0 10px;
+	border-radius: 6px;
+	cursor: pointer;
+	min-width: 0;
+	overflow: hidden;
+}
+.sg-row:hover {
+	background: var(--l1, rgb(127 127 127 / 8%));
+}
+.sg-row.sel {
+	background: rgb(from var(--accent, #5b8dff) r g b / 14%);
+}
+.sg-lanes {
+	position: relative;
+	flex: none;
+	align-self: stretch;
+}
+.sg-bar,
+.sg-top,
+.sg-bot,
+.sg-fork,
+.sg-node {
+	position: absolute;
+	box-sizing: border-box;
+}
+/*
+ * Every stroke is a border, so lines and curves snap to device pixels alike (a background width does not), and
+ * a lane's line is its box's right border, anchored on the same edge as a fork's curve coming down into it.
+ */
+.sg-bar {
+	top: 0;
+	bottom: 0;
+	width: 2px;
+	border-right: 2px solid var(--lc);
+}
+.sg-top {
+	top: 0;
+	height: calc(50% - 7px);
+	width: 2px;
+	border-right: 2px solid var(--lc);
+}
+.sg-bot {
+	top: calc(50% + 7px);
+	bottom: 0;
+	width: 2px;
+	border-right: 2px solid var(--lc);
+}
+/* From the node's right edge to the opened lane: the box's right border lands on that lane's line. */
+.sg-fork {
+	top: calc(50% - 1px);
+	bottom: 0;
+	border-top: 2px solid var(--lc);
+	border-right: 2px solid var(--lc);
+	border-top-right-radius: 9px;
+}
+/* Branches leaving a split that the graph leaves out: the fork's curve, cut short and dashed. */
+.sg-fork.stub {
+	bottom: auto;
+	height: 9px;
+	border-right-style: dashed;
+	opacity: 0.8;
+}
+.sg-node {
+	top: calc(50% - 7px);
+	width: 14px;
+	height: 14px;
+	border: 2px solid var(--lc);
+	border-radius: 50%;
+	z-index: 1;
+}
+.sg-node.cur {
+	background: var(--lc);
+}
+/* A split is context, not a session: a smaller ring centered where a session's node sits, and no hover or pick. */
+.sg-node.split {
+	top: calc(50% - 4px);
+	width: 8px;
+	height: 8px;
+	margin-left: 3px;
+}
+.sg-row.split {
+	cursor: default;
+}
+.sg-row.split:hover {
+	background: none;
+}
+.sg-row.split.pick {
+	cursor: pointer;
+}
+.sg-row.split.pick:hover {
+	background: var(--l1, rgb(127 127 127 / 8%));
+}
+.sg-row.split.sel {
+	background: rgb(from var(--accent, #5b8dff) r g b / 14%);
+}
+.sg-row.split .sg-name {
+	font-weight: 400;
+	color: var(--t2, inherit);
+}
+.sg-badge {
+	flex: none;
+	padding: 1px 6px;
+	border-radius: 6px;
+	font-size: 11px;
+	background: rgb(from var(--lc) r g b / 22%);
+	color: var(--lc);
+}
+.sg-sum {
+	flex: 1 1 0;
+	min-width: 0;
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+}
+.sg-name {
+	margin-right: 6px;
+	font-weight: 550;
+	color: var(--t1, inherit);
+}
+.sg-last {
+	color: var(--t3, inherit);
+}
+.sg-when {
+	flex: none;
+	font-size: 12px;
+	color: var(--t3, inherit);
+}
+
+.sg-lanes.n1 {
+	width: 16px;
+}
+.sg-lanes.n2 {
+	width: 32px;
+}
+.sg-lanes.n3 {
+	width: 48px;
+}
+.sg-lanes.n4 {
+	width: 64px;
+}
+.sg-lanes.n5 {
+	width: 80px;
+}
+.sg-lanes.n6 {
+	width: 96px;
+}
+.sg-lanes.n7 {
+	width: 112px;
+}
+.sg-lanes.n8 {
+	width: 128px;
+}
+.sg-lanes.n9 {
+	width: 144px;
+}
+.sg-lanes.n10 {
+	width: 160px;
+}
+.sg-lanes.n11 {
+	width: 176px;
+}
+.sg-lanes.n12 {
+	width: 192px;
+}
+.sg-lanes.n13 {
+	width: 208px;
+}
+.sg-lanes.n14 {
+	width: 224px;
+}
+.sg-lanes.n15 {
+	width: 240px;
+}
+.sg-lanes.n16 {
+	width: 256px;
+}
+.sg-bar.l0,
+.sg-top.l0,
+.sg-bot.l0 {
+	left: 7px;
+}
+.sg-fork.l0 {
+	left: 15px;
+}
+.sg-node.l0 {
+	left: 1px;
+}
+.sg-fork.w1 {
+	width: 10px;
+}
+.sg-bar.l1,
+.sg-top.l1,
+.sg-bot.l1 {
+	left: 23px;
+}
+.sg-fork.l1 {
+	left: 31px;
+}
+.sg-node.l1 {
+	left: 17px;
+}
+.sg-fork.w2 {
+	width: 26px;
+}
+.sg-bar.l2,
+.sg-top.l2,
+.sg-bot.l2 {
+	left: 39px;
+}
+.sg-fork.l2 {
+	left: 47px;
+}
+.sg-node.l2 {
+	left: 33px;
+}
+.sg-fork.w3 {
+	width: 42px;
+}
+.sg-bar.l3,
+.sg-top.l3,
+.sg-bot.l3 {
+	left: 55px;
+}
+.sg-fork.l3 {
+	left: 63px;
+}
+.sg-node.l3 {
+	left: 49px;
+}
+.sg-fork.w4 {
+	width: 58px;
+}
+.sg-bar.l4,
+.sg-top.l4,
+.sg-bot.l4 {
+	left: 71px;
+}
+.sg-fork.l4 {
+	left: 79px;
+}
+.sg-node.l4 {
+	left: 65px;
+}
+.sg-fork.w5 {
+	width: 74px;
+}
+.sg-bar.l5,
+.sg-top.l5,
+.sg-bot.l5 {
+	left: 87px;
+}
+.sg-fork.l5 {
+	left: 95px;
+}
+.sg-node.l5 {
+	left: 81px;
+}
+.sg-fork.w6 {
+	width: 90px;
+}
+.sg-bar.l6,
+.sg-top.l6,
+.sg-bot.l6 {
+	left: 103px;
+}
+.sg-fork.l6 {
+	left: 111px;
+}
+.sg-node.l6 {
+	left: 97px;
+}
+.sg-fork.w7 {
+	width: 106px;
+}
+.sg-bar.l7,
+.sg-top.l7,
+.sg-bot.l7 {
+	left: 119px;
+}
+.sg-fork.l7 {
+	left: 127px;
+}
+.sg-node.l7 {
+	left: 113px;
+}
+.sg-fork.w8 {
+	width: 122px;
+}
+.sg-bar.l8,
+.sg-top.l8,
+.sg-bot.l8 {
+	left: 135px;
+}
+.sg-fork.l8 {
+	left: 143px;
+}
+.sg-node.l8 {
+	left: 129px;
+}
+.sg-fork.w9 {
+	width: 138px;
+}
+.sg-bar.l9,
+.sg-top.l9,
+.sg-bot.l9 {
+	left: 151px;
+}
+.sg-fork.l9 {
+	left: 159px;
+}
+.sg-node.l9 {
+	left: 145px;
+}
+.sg-fork.w10 {
+	width: 154px;
+}
+.sg-bar.l10,
+.sg-top.l10,
+.sg-bot.l10 {
+	left: 167px;
+}
+.sg-fork.l10 {
+	left: 175px;
+}
+.sg-node.l10 {
+	left: 161px;
+}
+.sg-fork.w11 {
+	width: 170px;
+}
+.sg-bar.l11,
+.sg-top.l11,
+.sg-bot.l11 {
+	left: 183px;
+}
+.sg-fork.l11 {
+	left: 191px;
+}
+.sg-node.l11 {
+	left: 177px;
+}
+.sg-fork.w12 {
+	width: 186px;
+}
+.sg-bar.l12,
+.sg-top.l12,
+.sg-bot.l12 {
+	left: 199px;
+}
+.sg-fork.l12 {
+	left: 207px;
+}
+.sg-node.l12 {
+	left: 193px;
+}
+.sg-fork.w13 {
+	width: 202px;
+}
+.sg-bar.l13,
+.sg-top.l13,
+.sg-bot.l13 {
+	left: 215px;
+}
+.sg-fork.l13 {
+	left: 223px;
+}
+.sg-node.l13 {
+	left: 209px;
+}
+.sg-fork.w14 {
+	width: 218px;
+}
+.sg-bar.l14,
+.sg-top.l14,
+.sg-bot.l14 {
+	left: 231px;
+}
+.sg-fork.l14 {
+	left: 239px;
+}
+.sg-node.l14 {
+	left: 225px;
+}
+.sg-fork.w15 {
+	width: 234px;
+}
+.sg-bar.l15,
+.sg-top.l15,
+.sg-bot.l15 {
+	left: 247px;
+}
+.sg-fork.l15 {
+	left: 255px;
+}
+.sg-node.l15 {
+	left: 241px;
+}
+.sg-fork.w16 {
+	width: 250px;
+}
+.c0 {
+	--lc: var(--lane-0, light-dark(#3d6fff, #5b8dff));
+}
+.c1 {
+	--lc: var(--lane-1, light-dark(#a86af4, #b98cff));
+}
+.c2 {
+	--lc: var(--lane-2, light-dark(#2fae74, #3ecf8e));
+}
+.c3 {
+	--lc: var(--lane-3, light-dark(#e8552d, #ff7a4d));
+}
+.c4 {
+	--lc: var(--lane-4, light-dark(#16a3c4, #35c7e6));
+}
+.c5 {
+	--lc: var(--lane-5, light-dark(#d98a0b, #f5b13d));
+}
+.c6 {
+	--lc: var(--lane-6, light-dark(#e0457b, #ff6b9e));
+}
+.c7 {
+	--lc: var(--lane-7, light-dark(#5b8c2a, #8fcf4f));
+}
+.c8 {
+	--lc: var(--lane-8, light-dark(#7c5cff, #9d86ff));
+}
+.c9 {
+	--lc: var(--lane-9, light-dark(#b0703a, #d99a62));
+}

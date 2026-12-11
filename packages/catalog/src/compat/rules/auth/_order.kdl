@@ -32,6 +32,6 @@ login-group "firepass" "fireworks" title="Fireworks" label="Fireworks (Fire Pass
 login-group "muse-code" "meta" title="Meta" label="Meta (Muse Code or Model API)"
 login-group "siliconflow" "siliconflow-cn" title="SiliconFlow" label="SiliconFlow (Global or China)"
 login-group "cloudflare-ai-gateway" "cloudflare-workers-ai" title="Cloudflare" label="Cloudflare (AI Gateway or Workers AI)"
-login-group "opencode-zen" "opencode-go" title="OpenCode" label="OpenCode (Zen or Go)"
+login-group "opencode-zen" "opencode-go" title="OpenCode" label="OpenCode (Console or Go)"
 login-group "ollama" "ollama-cloud" title="Ollama" label="Ollama (local or Cloud)"
 login-group "singularityapi-dev" "singularityapi-tech" title="SingularityAPI" label="SingularityAPI (gateway or Reserved Lanes)"

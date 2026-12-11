@@ -280,8 +280,8 @@ describe("RPC queued-message editing", () => {
 			await client.followUp("queued follow-up");
 
 			expect(await client.abortAndRestoreQueue()).toEqual({
-				steering: [{ text: "queued steer" }],
-				followUp: [{ text: "queued follow-up" }],
+				steering: [{ text: "queued steer", richText: ["queued steer"] }],
+				followUp: [{ text: "queued follow-up", richText: ["queued follow-up"] }],
 			});
 			expect((await client.getState()).queuedMessageCount).toBe(0);
 			const messages = await transcriptAfterNextPrompt();
@@ -295,7 +295,10 @@ describe("RPC queued-message editing", () => {
 			await untilState(state => state.queuedMessageCount === 1, "Internal steer was never queued");
 			await client.steer("queued steer");
 
-			expect(await client.abortAndRestoreQueue()).toEqual({ steering: [{ text: "queued steer" }], followUp: [] });
+			expect(await client.abortAndRestoreQueue()).toEqual({
+				steering: [{ text: "queued steer", richText: ["queued steer"] }],
+				followUp: [],
+			});
 			expect((await client.getState()).queuedMessageCount).toBe(0);
 			const messages = await transcriptAfterNextPrompt();
 			// Not handed back for the editor and not lost: recorded once after the aborted reply,
@@ -322,7 +325,10 @@ describe("RPC queued-message editing", () => {
 				"Provider never claimed the steer",
 			);
 
-			expect(await client.abortAndRestoreQueue()).toEqual({ steering: [{ text: "live steer" }], followUp: [] });
+			expect(await client.abortAndRestoreQueue()).toEqual({
+				steering: [{ text: "live steer", richText: ["live steer"] }],
+				followUp: [],
+			});
 			expect(userTexts(await transcriptAfterNextPrompt())).toEqual(expectedUserTurns);
 		}, 30_000);
 

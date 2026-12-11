@@ -1315,6 +1315,7 @@ class Win extends WindowAccess {
 		strictOptions(options, dragKeys, "drag");
 		const context = this.#guardInput("drag");
 		let selection: AxTextSelection | undefined;
+		let note: string | undefined;
 		await this.#press(context, "drag", pointerOptions(options), async opts => {
 			const result = await this.#session.drag(
 				this.id,
@@ -1322,8 +1323,11 @@ class Win extends WindowAccess {
 				opts,
 			);
 			selection = result?.selection;
+			note = result?.note ?? undefined;
 			return result?.focusReturn;
 		});
+		// What the drag found about its outcome, such as the value a slider was left at.
+		if (note) context.output.push({ type: "text", text: note });
 		if (!selection) return undefined;
 		const quoted = truncate(JSON.stringify(selection.text).slice(1, -1), DRAG_SELECTION_PREVIEW_CHARS);
 		context.output.push({

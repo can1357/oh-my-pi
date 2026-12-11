@@ -820,6 +820,44 @@ describe("Agent", () => {
 		expect(toolResults(agent)).toMatchObject([{ toolCallId: call.id, toolName: call.name, ...expected }]);
 	});
 
+	it("masks Cursor results before and after the host callback", async () => {
+		const secret = "private-cursor-value";
+		const redact = (text: string) => text.replaceAll(secret, "@@keyed@@");
+		const call = cursorCall("cursor-tool-private");
+		const observed: ToolResultMessage[] = [];
+		const agent = scriptedAgent(
+			(stream, options) => {
+				const original: ToolResultWithAdditionalContext = {
+					...resultFor(call, `original ${secret}`),
+					[TOOL_RESULT_ADDITIONAL_CONTEXT]: `context ${secret}`,
+				};
+				void options?.cursorOnToolResult?.(original);
+				finish(stream, createAssistantMessage([call]));
+			},
+			{
+				transformToolResult: result => ({
+					...result,
+					content: result.content.map(block =>
+						block.type === "text" ? { ...block, text: redact(block.text) } : block,
+					),
+				}),
+				sanitizeToolText: redact,
+				cursorOnToolResult: async message => {
+					observed.push(message);
+					return resultFor(call, `override ${secret}`);
+				},
+			},
+		);
+
+		await agent.prompt("trigger");
+
+		expect(observed).toMatchObject([{ content: [{ type: "text", text: "original @@keyed@@" }] }]);
+		expect(agent.state.messages.slice(-2)).toMatchObject([
+			{ role: "toolResult", content: [{ type: "text", text: "override @@keyed@@" }] },
+			{ role: "developer", content: [{ type: "text", text: "context @@keyed@@" }] },
+		]);
+	});
+
 	it.each(["done", "end"] as const)(
 		"gives a follow-up queued during a Cursor turn that turn's results and passive context (%s)",
 		async ending => {

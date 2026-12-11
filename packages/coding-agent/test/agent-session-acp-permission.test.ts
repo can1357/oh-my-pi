@@ -25,6 +25,7 @@ import type {
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
+import { ApprovalBroker } from "@oh-my-pi/pi-coding-agent/tools/approval";
 import { BashTool } from "@oh-my-pi/pi-coding-agent/tools/bash";
 import { computerTurnInFlight, registerComputerController } from "@oh-my-pi/pi-coding-agent/tools/computer/supervisor";
 import { EvalTool } from "@oh-my-pi/pi-coding-agent/tools/eval";
@@ -123,6 +124,11 @@ function dialogBridge() {
 function wrapWithoutUi(tool: AgentTool): AgentTool {
 	const runner = {
 		hasHandlers: () => false,
+		approvalBroker: new ApprovalBroker({
+			hasHandlers: () => false,
+			emit: async () => {},
+			records: () => SessionManager.inMemory(),
+		}),
 		consumeToolCallEmitted: () => false,
 		hasUI: () => false,
 		hasSessionApproval: () => false,
@@ -413,6 +419,44 @@ it("emits approval events to extensions while an ACP permission request waits, w
 	expect(events).toEqual([{ type: "tool_approval_requested" }, { type: "tool_approval_resolved", approved: true }]);
 	requestedHeld.resolve();
 });
+
+it.each<[string, ClientBridgePermissionOutcome, boolean, RegExp | undefined]>([
+	["approves", selected("allow_once"), true, undefined],
+	["rejects", selected("reject_once"), false, /rejected by user/],
+	["cancels", { outcome: "cancelled" }, false, /Permission request cancelled/],
+	[
+		"answers with an unknown option quoting a secret",
+		{ outcome: "selected", optionId: "opt-hunter2", kind: "allow_once" } as ClientBridgePermissionOutcome,
+		false,
+		/unknown option ID: opt-<redacted>/,
+	],
+])(
+	"journals one requested and one resolved record when the ACP client %s",
+	async (_case, outcome, approved, reason) => {
+		const bashTool = makeFakeTool("bash");
+		await gate([bashTool], makeBridge(outcome));
+		const ctx = {
+			toolSecrets: { sanitizeText: (text: string) => text.replaceAll("hunter2", "<redacted>") },
+		} as never;
+
+		const call = run("bash", { command: "echo hi" }, { ctx });
+		if (approved) await call;
+		else await expect(call).rejects.toThrow();
+
+		const records = session!.sessionManager
+			.getEntries()
+			.flatMap(entry =>
+				entry.type === "custom" && entry.customType.startsWith("tool_approval_")
+					? [{ type: entry.customType, ...(entry.data as Record<string, unknown>) }]
+					: [],
+			);
+		expect(records.map(record => record.type)).toEqual(["tool_approval_requested", "tool_approval_resolved"]);
+		expect(records[1]).toMatchObject({ toolName: "bash", approved, by: "local" });
+		if (reason) expect(records[1]).toMatchObject({ reason: expect.stringMatching(reason) });
+		expect(JSON.stringify(records)).not.toContain("hunter2");
+		expect(bashTool.executeCalls).toBe(approved ? 1 : 0);
+	},
+);
 
 it("rejects intercepted bash command before invoking ACP requestPermission", async () => {
 	const bridge = makeBridge();

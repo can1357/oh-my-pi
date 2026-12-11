@@ -3,6 +3,7 @@ import type { ImageContent } from "@oh-my-pi/pi-ai";
 import { InputController } from "@oh-my-pi/pi-coding-agent/modes/controllers/input-controller";
 import type { InteractiveModeContext, SubmittedUserInput } from "@oh-my-pi/pi-coding-agent/modes/types";
 import { draftComposer } from "../helpers/input-harness";
+import { draftParts, submitDraft } from "../helpers/tcodingagen16";
 
 type Attachments = Pick<SubmittedUserInput, "images" | "imageLinks">;
 type InputResult = { images?: ImageContent[]; text?: string };
@@ -23,7 +24,6 @@ function createHarness(inputResult: InputResult | Promise<InputResult>) {
 	const ctx = {
 		composer: editor,
 		planModeEnabled: false,
-		planModePaused: false,
 		vibeModeEnabled: false,
 		goalModeEnabled: false,
 		goalModePaused: false,
@@ -53,15 +53,15 @@ function createHarness(inputResult: InputResult | Promise<InputResult>) {
 	} as unknown as InteractiveModeContext;
 	new InputController(ctx).setupEditorSubmitHandler();
 	const submit = (text: string) => {
-		const submission = editor.onSubmit?.(text);
+		const submission = submitDraft(editor, text);
 		if (!submission) throw new Error("expected editor submit handler");
 		return submission;
 	};
 	/** Simulates the user starting a new draft with its own image while the submission is in flight. */
 	const typeLaterDraft = (text: string) => {
-		editor.setText(text);
 		editor.pendingImages.push(laterImage);
 		editor.pendingImageLinks.push("file:///later.png");
+		editor.setRichText(draftParts(editor, text));
 	};
 	const attachments = () => [editor.pendingImages, editor.pendingImageLinks];
 	return { editor, showError, submit, typeLaterDraft, attachments, ...handlers };
@@ -79,9 +79,12 @@ describe("mode command attachments", () => {
 	});
 
 	it("does not submit images removed by an extension", async () => {
-		const h = createHarness({ images: [] });
-		await h.submit("/goal keep this private");
-		expect(h.handleGoalModeCommand).toHaveBeenCalledWith("keep this private", undefined);
+		const h = createHarness({ text: "/goal keep this private", images: [] });
+		await h.submit("/goal keep this private [Image #1]");
+		expect(h.handleGoalModeCommand).toHaveBeenCalledWith(
+			"keep this private",
+			expect.objectContaining({ images: [] }),
+		);
 		expect(h.attachments()).toEqual([[], []]);
 	});
 
@@ -127,7 +130,7 @@ describe("mode command attachments", () => {
 		const h = createHarness({});
 		h.handlePlanModeCommand.mockRejectedValueOnce(new Error("plan setup failed"));
 		await h.submit("/plan inspect this [Image #1]");
-		expect(h.editor.expandedText()).toBe("/plan inspect this [Image #1]");
+		expect(h.editor.expandedText()).toBe(`/plan inspect this <IMG id="1" path="file:///old.png"/>`);
 		expect(h.editor.pendingImages).toHaveLength(1);
 		expect(h.editor.pendingImageLinks).toEqual(["file:///old.png"]);
 		expect(h.showError).toHaveBeenCalledWith("plan setup failed");
@@ -145,7 +148,9 @@ describe("mode command attachments", () => {
 			throw new Error("setup failed");
 		});
 		await h.submit(`${command} inspect this [Image #1]`);
-		expect(h.editor.expandedText()).toBe(`${command} inspect this [Image #2]\n\nlater [Image #1]`);
+		expect(h.editor.expandedText()).toBe(
+			`${command} inspect this <IMG id="2" path="file:///old.png"/>\n\nlater <IMG id="1" path="file:///later.png"/>`,
+		);
 		expect(h.editor.pendingImages).toHaveLength(2);
 		expect(h.editor.pendingImages[0]).toBe(laterImage);
 		expect(h.editor.pendingImageLinks).toEqual(["file:///later.png", "file:///old.png"]);

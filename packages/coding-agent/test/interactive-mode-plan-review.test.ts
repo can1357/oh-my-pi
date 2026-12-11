@@ -361,7 +361,6 @@ describe("InteractiveMode plan review rendering", () => {
 			confirms ? [["Exit plan mode?", "This exits plan mode without approving a plan."]] : [],
 		);
 		expect(mode.planModeEnabled).toBe(confirms);
-		expect(mode.planModePaused).toBe(!confirms);
 	});
 
 	it("forwards each submitted plan to the review overlay", async () => {
@@ -675,7 +674,7 @@ describe("InteractiveMode plan review rendering", () => {
 		await secondApproval;
 	});
 
-	it("pausing plan mode closes an open review so it cannot approve the paused plan", async () => {
+	it("exiting plan mode closes an open review and keeps the unapproved draft", async () => {
 		await enterPlanMode({}, "# Plan\n\nEdit files.");
 		const prompt = stubPrompt();
 		vi.spyOn(mode, "showHookConfirm").mockResolvedValue(true);
@@ -686,12 +685,13 @@ describe("InteractiveMode plan review rendering", () => {
 		term.press("enter");
 		await settled;
 
-		expect(mode.planModePaused).toBe(true);
+		expect(session.getPlanModeState()).toBeUndefined();
+		expect(await Bun.file(localPath(PLAN)).text()).toBe("# Plan\n\nEdit files.");
 		expect(mode.shell.overlays.open()).toBe(false);
 		expect(prompt).not.toHaveBeenCalled();
 	});
 
-	it("a dismissed review cannot inject an approved plan after /plan pauses", async () => {
+	it("a dismissed review cannot inject an approved plan after /plan exits", async () => {
 		mode.stop();
 		await mode.shell.stop();
 		term.dispose();
@@ -731,7 +731,7 @@ describe("InteractiveMode plan review rendering", () => {
 		await mode.handlePlanModeCommand();
 		await session.prompt("What does the second step mean?");
 
-		expect(session.sessionManager.buildSessionContext().mode).toBe("plan_paused");
+		expect(session.sessionManager.buildSessionContext().mode).toBe("none");
 		expect(messageCounts).toEqual([1]);
 	});
 

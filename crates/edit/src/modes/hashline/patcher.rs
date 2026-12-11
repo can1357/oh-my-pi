@@ -21,7 +21,7 @@ use super::{
 		MismatchDetails, format_header_only_message, mismatch_context_lines, mismatch_error,
 		tag_from_other_file_error, tag_path_missing_error,
 	},
-	parser::{ParseFailure, parse_patch},
+	parser::ParseFailure,
 	recovery::{RecoveryArgs, Relocation, current_line_map, relocate_lines, try_recover},
 	types::{ApplyResult, BlockOpKind, BlockResolution, Edit, FileOp},
 };
@@ -44,7 +44,7 @@ fn parse_with_range_diagnostics(
 	section: &PatchSection,
 	files: &mut dyn FileSource,
 ) -> Result<Parsed, EditError> {
-	match parse_patch(&section.diff) {
+	match section.parse_body(false) {
 		Ok(parsed) => Ok(parsed),
 		Err(ParseFailure::InvalidAbsoluteRange(error)) => {
 			let enriched = files.read(&section.path).ok().and_then(|read| {
@@ -563,6 +563,9 @@ fn assert_seen_lines(
 	}
 	let source = snapshot.text.split('\n').collect::<Vec<_>>();
 	let mut revealed = Vec::new();
+	// Some display cut a line the reply cannot reveal whole: a plain re-read
+	// cuts it again, so the reply asks for `:raw`.
+	let mut cut = false;
 	for &line in &unseen {
 		let Some(value) = usize::try_from(line)
 			.ok()
@@ -571,6 +574,7 @@ fn assert_seen_lines(
 		else {
 			continue;
 		};
+		cut |= max_columns != 0 && value.len() > max_columns;
 		if value.chars().count() > SEEN_LINE_REVEAL_MAX_COLUMNS {
 			if let Some(current) = current {
 				return Err(stale_unseen_rejection(
@@ -596,7 +600,7 @@ fn assert_seen_lines(
 	let truncated = unseen.len() > revealed.len();
 	if truncated && let Some(current) = current {
 		return Err(stale_unseen_rejection(
-			section, &unseen, &guarded, expected, canonical, store, text, current, false,
+			section, &unseen, &guarded, expected, canonical, store, text, current, cut,
 		));
 	}
 	if !truncated {
@@ -608,10 +612,13 @@ fn assert_seen_lines(
 	}
 	Err(EditError::rejected(
 		Rejection::UnseenLines,
-		unseen_lines_message(section.path.as_str(), &unseen, expected, &UnseenLinesReveal {
-			lines: revealed,
-			truncated,
-		}),
+		unseen_lines_message(
+			section.path.as_str(),
+			&unseen,
+			expected,
+			&UnseenLinesReveal { lines: revealed, truncated },
+			cut,
+		),
 	))
 }
 

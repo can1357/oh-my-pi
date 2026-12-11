@@ -25,6 +25,7 @@ import { isEvalBridgeToolCallable } from "../eval/tool-bridge-policy";
 import { ExtensionToolWrapper } from "../extensibility/extensions/wrapper";
 import {
 	getActiveSkills,
+	isSkillListed,
 	type LoadSkillsResult,
 	loadSkills,
 	type Skill,
@@ -81,6 +82,7 @@ import {
 	PERMISSION_REQUIRED_TOOLS,
 } from "./acp-permission-gate";
 import type { ClientBridge, ClientBridgePermissionOutcome } from "./client-bridge";
+import { recordToolApprovalRequested, recordToolApprovalResolved } from "./tool-approval-records";
 import { matchModelPattern } from "../utils/model-patterns";
 import { resolveToolWireName } from "../utils/tool-wire-name";
 import type { CustomMessage } from "./messages";
@@ -603,6 +605,10 @@ export class SessionTools {
 	#skillWarnings: SkillWarning[];
 	#skillsSettings: SkillsSettings | undefined;
 	#skillsReloadable: boolean;
+	/** Skill names extensions hid from the listing (`ctx.hideSkill`); replaced, never mutated, on change. */
+	#hiddenSkillNames: ReadonlySet<string> = new Set();
+	/** {@link #hiddenSkillNames} as the last committed system prompt rendered it. */
+	#promptHiddenSkillNames: ReadonlySet<string> = this.#hiddenSkillNames;
 	/** The skill rediscovery in flight, shared by concurrent misses (see {@link shareSkillRediscovery}). */
 	#skillsRediscovery: Promise<readonly Skill[]> | undefined;
 	/** Earliest time (ms since epoch) a name no loaded skill owns may start another rediscovery. */
@@ -751,6 +757,37 @@ export class SessionTools {
 		return this.#promptSkills;
 	}
 
+	/** Skill names extensions hid from the `<skills>` listing and skill notices; still loadable. */
+	get hiddenSkillNames(): ReadonlySet<string> {
+		return this.#hiddenSkillNames;
+	}
+
+	/**
+	 * Hides (or shows again) skill `name` in the `<skills>` listing and skill notices, for this session
+	 * only. Before the first message the system prompt is rebuilt at once; mid-session the prompt stays
+	 * byte-stable until its next rebuild, and a skill shown again is announced by the skill notice.
+	 */
+	setSkillHidden(name: string, hidden: boolean): Promise<void> {
+		return this.runToolRegistryMutation(async () => {
+			if (this.#hiddenSkillNames.has(name) === hidden) return;
+			const next = new Set(this.#hiddenSkillNames);
+			if (hidden) next.add(name);
+			else next.delete(name);
+			this.#hiddenSkillNames = next;
+			if (this.#host.agent.state.messages.length === 0) await this.refreshBaseSystemPrompt();
+		});
+	}
+
+	/**
+	 * Forgets every skill hidden in the previous logical session (`/new`, session switch, tree navigation).
+	 * The prompt's snapshot is left alone: a path that rebuilds the prompt syncs it, and one that does not
+	 * (a branch) announces the re-shown skills through the skill notice.
+	 */
+	clearHiddenSkills(): void {
+		if (this.#hiddenSkillNames.size === 0) return;
+		this.#hiddenSkillNames = new Set();
+	}
+
 	/** Whether {@link refreshSkills} rediscovers the list; false when it was fixed at creation (a subagent's). */
 	get skillsReloadable(): boolean {
 		return this.#skillsReloadable;
@@ -792,8 +829,10 @@ export class SessionTools {
 	/**
 	 * Discovers this session's skills again and adopts them when they differ from the list (a skill
 	 * added, or one removed, which a stale-skill miss joining this pass must see gone); otherwise the
-	 * list, the prompt and the process snapshot stay as they were. The process snapshot follows only
-	 * while it is this session's list, so another session's stays published.
+	 * list and the process snapshot stay as they were. The base prompt is not rebuilt here: a rebuild
+	 * re-reads rules and context files, and a read-only miss must not invalidate the prompt cache.
+	 * The process snapshot follows only while it is this session's list, so another session's stays
+	 * published.
 	 */
 	#adoptNewSkills(): Promise<readonly Skill[]> {
 		return this.runToolRegistryMutation(async () => {
@@ -812,7 +851,6 @@ export class SessionTools {
 			this.#skillWarnings = discovered.warnings;
 			this.#skillsSettings = skillsSettings;
 			if (published) setActiveSkills(this.#skills);
-			await this.refreshBaseSystemPrompt();
 			this.#host.notifyCommandMetadataChanged();
 			return this.#skills;
 		});
@@ -1514,7 +1552,14 @@ export class SessionTools {
 					} else {
 						arrivalSignal.addEventListener("abort", onArrival);
 					}
-					const settleApproval = this.#announceAcpApproval(toolCallId, target.name, mode, acpResolved.reason);
+					const settleApproval = await this.#announceAcpApproval(
+						toolCallId,
+						target.name,
+						mode,
+						acpResolved.reason,
+						permissionIntent.title,
+						ctx,
+					);
 					try {
 						let raced: PermissionRaceResult;
 						try {
@@ -1578,10 +1623,10 @@ export class SessionTools {
 							throw new ToolError(`Tool call rejected by user (${target.name})`);
 						}
 					} catch (error) {
-						settleApproval(false, error instanceof Error ? error.message : String(error));
+						await settleApproval(false, error instanceof Error ? error.message : String(error));
 						throw error;
 					}
-					settleApproval(true);
+					await settleApproval(true);
 					const promptedCtx = (ctx ? { ...(approvedCtx as object), acpPrompted: true } : ctx) as never;
 					return await target.execute(toolCallId, args as never, signal, onUpdate, promptedCtx);
 				};
@@ -1598,23 +1643,51 @@ export class SessionTools {
 	}
 
 	/**
-	 * Reports an ACP permission wait to extensions as `tool_approval_requested` and returns the
-	 * reporter for its `tool_approval_resolved`, so status/hook extensions see the wait the same way
-	 * they see the interactive gate in `ExtensionToolWrapper`. Neither emission is awaited: a handler
-	 * that holds its turn must not delay the client's dialog or the approved call. The runner's
-	 * per-extension delivery order still hands each extension the resolution after the request.
+	 * Records an ACP permission wait in the session journal and reports it to extensions as
+	 * `tool_approval_requested`, returning the reporter for its resolution, so journal readers and
+	 * status/hook extensions see the wait the same way they see the interactive gate in
+	 * `ExtensionToolWrapper`. The requested record is on disk before this returns, so before the
+	 * client's dialog opens; journal reasons are redacted like the interactive gate's. Neither event
+	 * emission is awaited: a handler that holds its turn must not delay the client's dialog or the
+	 * approved call. The runner's per-extension delivery order still hands each extension the
+	 * resolution after the request. The ACP client owns the dialog, so the event is not `answerable`
+	 * and its prompt is the client's title.
 	 */
-	#announceAcpApproval(
+	async #announceAcpApproval(
 		toolCallId: string,
 		toolName: string,
 		approvalMode: ApprovalMode,
 		reason: string | undefined,
-	): (approved: boolean, reason?: string) => void {
+		title: string,
+		ctx: AgentToolContext | undefined,
+	): Promise<(approved: boolean, reason?: string) => Promise<void>> {
+		const records = this.#host.sessionManager;
+		const secrets = ctx?.toolSecrets;
+		const requestedReason = reason === undefined ? undefined : (secrets?.sanitizeText(reason) ?? reason);
+		await recordToolApprovalRequested(records, {
+			toolCallId,
+			...(ctx?.parentToolCallId !== undefined && { parentToolCallId: ctx.parentToolCallId }),
+			toolName,
+			approvalMode,
+			...(requestedReason ? { reason: requestedReason } : {}),
+		});
+		const recordResolved = async (approved: boolean, resolvedReason: string | undefined): Promise<void> => {
+			const journalReason =
+				resolvedReason === undefined ? undefined : (secrets?.sanitizeText(resolvedReason) ?? resolvedReason);
+			await recordToolApprovalResolved(records, {
+				toolCallId,
+				toolName,
+				approved,
+				...(journalReason ? { reason: journalReason } : {}),
+				by: "local",
+			});
+		};
 		const runner = this.#host.extensionRunner();
 		if (!runner?.hasHandlers("tool_approval_requested") && !runner?.hasHandlers("tool_approval_resolved")) {
-			return () => {};
+			return recordResolved;
 		}
 		const sessionId = this.#host.sessionManager.getSessionId();
+		const approvalId = crypto.randomUUID();
 		const report = (event: ToolApprovalRequestedEvent | ToolApprovalResolvedEvent): void => {
 			runner.emit(event).catch(error => {
 				logger.warn("Failed to emit ACP approval event", { type: event.type, toolCallId, error: String(error) });
@@ -1623,20 +1696,28 @@ export class SessionTools {
 		report({
 			type: "tool_approval_requested",
 			sessionId,
+			approvalId,
 			toolCallId,
 			toolName,
 			...(reason ? { reason } : {}),
 			approvalMode,
+			prompt: { full: title, compact: title },
+			safetyChecks: false,
+			answerable: false,
 		});
-		return (approved, resolvedReason) =>
+		return async (approved, resolvedReason) => {
 			report({
 				type: "tool_approval_resolved",
 				sessionId,
+				approvalId,
 				toolCallId,
 				toolName,
 				approved,
 				...(resolvedReason ? { reason: resolvedReason } : {}),
+				by: "local",
 			});
+			await recordResolved(approved, resolvedReason);
+		};
 	}
 
 	/** Applies an enabled tool set and reconciles its tool command partition. */
@@ -1842,6 +1923,7 @@ export class SessionTools {
 			this.#lastAppliedToolSignature = rebuiltSignature;
 			this.#recordPromptRoster(validToolNames);
 			this.#promptModelKey = this.#currentPromptModelKey();
+			this.#promptHiddenSkillNames = this.#hiddenSkillNames;
 			this.#promptInlineDescriptors = this.#currentInlineDescriptors();
 			this.#promptTemplate = this.#currentPromptTemplate();
 			this.#setBasePromptToolCommandNames(rebuiltToolCommandCatalogNames);
@@ -2434,8 +2516,12 @@ export class SessionTools {
 	takeSkillNotice(): CustomMessage<SkillNoticeDetails> | undefined {
 		if (cfgSkillful.get(this.#host.settings) !== true) return undefined;
 		if (!this.getEnabledToolNames().some(name => toolReadsSkillUris(this.getToolByName(name)))) return undefined;
-		const listed = (skills: readonly Skill[]) => skills.filter(skill => skill.hide !== true);
-		const known = new Map(listed(this.#promptSkills).map(skill => [skill.name, skill.description]));
+		const promptHidden = this.#promptHiddenSkillNames;
+		const known = new Map(
+			this.#promptSkills
+				.filter(skill => isSkillListed(skill, promptHidden))
+				.map(skill => [skill.name, skill.description]),
+		);
 		for (const message of this.#host.agent.state.messages) {
 			if (message.role !== "custom" || message.customType !== SKILL_NOTICE_MESSAGE_TYPE) continue;
 			const details = message.details;
@@ -2447,11 +2533,15 @@ export class SessionTools {
 			}
 			for (const name of details.removed) if (typeof name === "string") known.delete(name);
 		}
-		const live = listed(this.#skills);
+		const live = this.#skills.filter(skill => isSkillListed(skill, this.#hiddenSkillNames));
 		const liveNames = new Set(live.map(skill => skill.name));
 		const added = live.filter(skill => !known.has(skill.name));
 		const updated = live.filter(skill => known.has(skill.name) && known.get(skill.name) !== skill.description);
-		const removed = [...known.keys()].filter(name => !liveNames.has(name));
+		// A skill an extension hid is still loadable: hiding it never tells the model it is gone.
+		const stillLoadable = new Set(
+			this.#skills.filter(skill => this.#hiddenSkillNames.has(skill.name)).map(skill => skill.name),
+		);
+		const removed = [...known.keys()].filter(name => !liveNames.has(name) && !stillLoadable.has(name));
 		if (added.length === 0 && updated.length === 0 && removed.length === 0) return undefined;
 		return {
 			role: "custom",
@@ -2917,6 +3007,7 @@ export class SessionTools {
 				this.#basePromptReflectsRosterDelta = true;
 				this.#pendingToolRosterDeltaAfterBase = undefined;
 				this.#promptModelKey = this.#currentPromptModelKey();
+				this.#promptHiddenSkillNames = this.#hiddenSkillNames;
 				this.#promptInlineDescriptors = this.#currentInlineDescriptors();
 				this.#promptTemplate = this.#currentPromptTemplate();
 				this.#lastAppliedToolSignature = signature;
@@ -2962,6 +3053,7 @@ export class SessionTools {
 				this.#applyAgentSystemPrompt(this.#baseSystemPrompt);
 				invalidateToolSchemaMetadata(this.#host.agent.state.tools);
 				this.#promptModelKey = this.#currentPromptModelKey();
+				this.#promptHiddenSkillNames = this.#hiddenSkillNames;
 				this.#promptInlineDescriptors = this.#currentInlineDescriptors();
 				return true;
 			},

@@ -1,4 +1,4 @@
-import { resolveModelPolicy } from "@oh-my-pi/pi-catalog/compat/resolve";
+import { resolveModelPolicy, resolveOpenAISamplingParameters } from "@oh-my-pi/pi-catalog/compat/resolve";
 import { isKimiCodeEndpoint } from "@oh-my-pi/pi-catalog/compat/kimi-code";
 import type { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { resolveWireModelId } from "@oh-my-pi/pi-catalog/model-thinking";
@@ -2352,14 +2352,12 @@ function buildParams(
 	// OpenAI proprietary reasoning models (o-series, gpt-5+) reject explicit
 	// sampling params with a 400 on every serving host (#5606).
 	if (initialCompat.supportsSamplingParams) {
-		if (options?.temperature !== undefined) {
-			params.temperature = options.temperature;
-		}
-		if (options?.topP !== undefined) {
-			params.top_p = options.topP;
-		}
-		if (options?.topK !== undefined) {
-			params.top_k = options.topK;
+		if (options?.temperature !== undefined || options?.topP !== undefined || options?.topK !== undefined) {
+			const allowed = resolveOpenAISamplingParameters(model, initialCompat.samplingParameters);
+			if (options.temperature !== undefined && allowed.includes("temperature"))
+				params.temperature = options.temperature;
+			if (options.topP !== undefined && allowed.includes("top_p")) params.top_p = options.topP;
+			if (options.topK !== undefined && allowed.includes("top_k")) params.top_k = options.topK;
 		}
 		if (options?.minP !== undefined) {
 			params.min_p = options.minP;

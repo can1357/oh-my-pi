@@ -66,7 +66,7 @@ test("assistant prose, search and read share a left edge in both layouts, withou
 	createRoot(dispose => {
 		try {
 			const assistant = single(<AssistantMessageBlock model={{ message: reply, finalized: true }} />);
-			const user = single(<UserMessage model={{ text: TEXT, liveSteered: true, reaction: "👍" }} />);
+			const user = single(<UserMessage model={{ richText: [TEXT], liveSteered: true, reaction: "👍" }} />);
 			const call = new ToolCall({ id: "glob", name: "glob", args: { path: "src" }, presenter: globPresenter });
 			const search = single(<ToolBlock call={call} />);
 			const group = new ReadGroup();

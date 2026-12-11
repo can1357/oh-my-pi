@@ -16,9 +16,11 @@ import {
 	type UiEvent,
 	type UiNode,
 } from "@oh-my-pi/pi-tui";
+import { CONPTY_CHUNK_BYTES } from "@oh-my-pi/pi-tui/driver/output/sink";
 import { parseTspApc } from "@oh-my-pi/pi-tui/native/apc";
-import { NativeBackend } from "@oh-my-pi/pi-tui/native/backend";
+import { NativeBackend, RESYNC_INTERVAL_MS } from "@oh-my-pi/pi-tui/native/backend";
 import { registerBlob } from "@oh-my-pi/pi-tui/native/blobs";
+import { installNativeStylesheet } from "@oh-my-pi/pi-tui/native/stylesheets";
 import { BLOB_REPLY_MS, TspConnection } from "@oh-my-pi/pi-tui/native/connection";
 import type { TspEvent, TspOp } from "@oh-my-pi/pi-wire";
 import { FakeTern, type FakeTernOptions, ManualClock, type ModelDocument, sha256 } from "./fake-tern";
@@ -168,6 +170,20 @@ describe("native handshake", () => {
 			false,
 			true,
 		]);
+		connection.close();
+	});
+
+	it("chunks messages to fit one output write even when the terminal allows longer APC strings", async () => {
+		const tern = new FakeTern({ apc: 1 << 20 });
+		const pending = TspConnection.connect(tern, { clock: new ManualClock() });
+		tern.pump();
+		const connection = (await pending)!;
+		const sent = tern.apc.length;
+		connection.sendJson("f", { sf: "s:x", s: 1, ops: [["text", "t", "replace", "é".repeat(64 * 1024)]] });
+		const chunks = tern.apc.slice(sent);
+		expect(chunks.length).toBeGreaterThan(1);
+		// `ESC _` and `ESC \` frame each chunk on the wire.
+		for (const chunk of chunks) expect(Buffer.byteLength(chunk) + 4).toBeLessThanOrEqual(CONPTY_CHUNK_BYTES);
 		connection.close();
 	});
 
@@ -992,6 +1008,26 @@ describe("native pacing and transport", () => {
 		expect(h.doc().shape("dock")).toEqual([{ k: "editor", p: { text: "h" } }]);
 	});
 
+	it("describes the surface again in place when the terminal loses a frame, at most once an interval", async () => {
+		const text = signal("streamed");
+		const h = await mount(() => ({ main: <text>{text}</text> }));
+		const doc = h.doc();
+		// The lost frame carried an append: without a resync every later append lands on the wrong text.
+		h.tern.lose = 1;
+		h.run(() => text.set("streamed, then lost"));
+		h.run(() => text.set("streamed, then lost, then more"));
+		expect(h.doc()).toBe(doc);
+		expect(h.tern.received.filter(message => message.verb === "o")).toHaveLength(1);
+		expect(doc.shape("main")).toEqual([{ k: "text", p: { text: "streamed, then lost, then more" } }]);
+
+		h.tern.lose = 1;
+		h.run(() => text.set("again"));
+		expect(doc.shape("main")).toEqual([{ k: "text", p: { text: "streamed, then lost, then more" } }]);
+		h.clock.advance(RESYNC_INTERVAL_MS);
+		h.settle();
+		expect(doc.shape("main")).toEqual([{ k: "text", p: { text: "again" } }]);
+	});
+
 	it("reopens a lost surface and redraws it, ignoring late errors for frames from the old surface", async () => {
 		const text = signal("before");
 		const h = await mount(() => ({ main: <text>{text}</text> }));
@@ -1167,6 +1203,36 @@ describe("native blobs", () => {
 		expect(h.tern.sent("b")).toEqual([]);
 		h.clock.advance(1);
 		expect(h.tern.sent("b")).toHaveLength(1);
+	});
+});
+
+describe("native stylesheets", () => {
+	it("sends a registered sheet once ahead of the frame using it, again on change and on a reopened surface", async () => {
+		installNativeStylesheet("test-graph", ".g{color:red}");
+		const shown = signal(false);
+		const h = await mount(() => ({ main: () => (shown() ? <el tag="div" class="g" /> : null) }), {
+			features: ["blobs", "styles"],
+		});
+		const sheets = () =>
+			(h.tern.sent("s") as { sf: string; name: string; css: string }[]).filter(sheet => sheet.name === "test-graph");
+		expect(sheets()).toEqual([{ sf: "s:t", name: "test-graph", css: ".g{color:red}" }]);
+		h.run(() => shown.set(true));
+		expect(sheets()).toHaveLength(1);
+
+		installNativeStylesheet("test-graph", ".g{color:blue}");
+		h.run(() => shown.set(false));
+		expect(h.tern.received.map(m => m.verb).slice(-2)).toEqual(["s", "f"]);
+		expect(sheets().at(-1)).toEqual({ sf: "s:t", name: "test-graph", css: ".g{color:blue}" });
+
+		// A surface the terminal dropped opens fresh, without the sheets it had.
+		h.fire({ ev: "gone", ids: ["s:t"] });
+		expect(sheets()).toHaveLength(3);
+	});
+
+	it("sends no sheet to a terminal without the styles feature", async () => {
+		installNativeStylesheet("test-plain", ".p{}");
+		const h = await mount(() => ({ main: <text text="x" /> }), { features: ["blobs"] });
+		expect(h.tern.sent("s")).toEqual([]);
 	});
 });
 

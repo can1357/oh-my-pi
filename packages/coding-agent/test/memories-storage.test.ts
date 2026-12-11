@@ -156,6 +156,8 @@ describe("memories/storage", () => {
 				getSessionDir: () => sessionDir,
 				getSessionId: () => "current-thread",
 				getCwd: () => PROJECT_CWD,
+				getBranch: () => [],
+				appendCustomEntry: () => "",
 			},
 			settings,
 			model,

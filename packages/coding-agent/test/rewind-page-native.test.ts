@@ -119,8 +119,8 @@ describe("native rewind page and session reset", () => {
 			"col:omp.assistant [pick]",
 		]);
 		expect(textOf(ui, page!.main[3]!)).toContain("Continue from here · nothing below to drop");
-		expect(page?.dock.map(sig)).toEqual(["row:omp.rewind.bar"]);
-		expect(textOf(ui, page!.dock[0]!)).toContain("4/4");
+		expect(page?.dock.map(sig)).toEqual(["row:omp.rewind.map", "row:omp.rewind.bar"]);
+		expect(textOf(ui, page!.dock.at(-1)!)).toContain("4/4");
 		// The page is no sheet of the fixture.session.
 		expect(ui.surface("inline")?.layer).toEqual([]);
 	});
@@ -140,7 +140,7 @@ describe("native rewind page and session reset", () => {
 		expect(textOf(ui, page.main[2]!)).toContain(
 			"Rewind to here · the prompt returns to the editor · 1 turn below dropped",
 		);
-		expect(textOf(ui, page.dock[0]!)).toContain("3/4");
+		expect(textOf(ui, page!.dock.at(-1)!)).toContain("3/4");
 	});
 
 	it("outlines the turn Tern clicks", async () => {
@@ -157,7 +157,7 @@ describe("native rewind page and session reset", () => {
 			"card:omp.user [drop]",
 			"col:omp.assistant [drop]",
 		]);
-		expect(textOf(ui, page.dock[0]!)).toContain("1/4");
+		expect(textOf(ui, page!.dock.at(-1)!)).toContain("1/4");
 	});
 
 	it("filters the page to the matching turns and Escape leaves the filter, then the page", async () => {
@@ -169,14 +169,14 @@ describe("native rewind page and session reset", () => {
 
 		let page = ui.surface("screen")!;
 		expect(page.main.map(sig)).toEqual(["card:omp.user", "text:omp.rewind.here", "col:omp.assistant [pick]"]);
-		expect(textOf(ui, page.dock[0]!)).toContain("2/2");
-		expect(textOf(ui, page.dock[0]!)).toContain("Show all");
+		expect(textOf(ui, page!.dock.at(-1)!)).toContain("2/2");
+		expect(textOf(ui, page!.dock.at(-1)!)).toContain("Show all");
 
 		ui.send({ ev: "edit", sf: ui.sf, id: field.id, from: 6, to: 6, text: " zzz", cursor: 10, len: 6 });
 		page = ui.surface("screen")!;
 		expect(page.main.map(sig)).toEqual(["text:omp.rewind.empty"]);
 		expect(textOf(ui, page.main[0]!)).toBe('No turns match "second zzz"');
-		expect(textOf(ui, page.dock[0]!)).toContain("no matches");
+		expect(textOf(ui, page!.dock.at(-1)!)).toContain("no matches");
 
 		ui.type(ESCAPE);
 		page = ui.surface("screen")!;
@@ -196,15 +196,15 @@ describe("native rewind page and session reset", () => {
 		let page = ui.surface("screen")!;
 		expect(sig(page.main[0]!)).toBe("row:omp.rewind.earlier");
 		expect(textOf(ui, page.main[0]!)).toBe("load earlier turns");
-		expect(textOf(ui, page.dock[0]!)).toContain("600/600");
-		expect(textOf(ui, page.dock[0]!)).toContain("earlier turns");
+		expect(textOf(ui, page!.dock.at(-1)!)).toContain("600/600");
+		expect(textOf(ui, page!.dock.at(-1)!)).toContain("earlier turns");
 
 		ui.type("a");
 		page = ui.surface("screen")!;
 		expect(sig(page.main[0]!)).toBe("card:omp.user");
 		expect(textOf(ui, page.main[0]!)).toContain("first prompt");
 		// The outline stays on the turn it was on.
-		expect(textOf(ui, page.dock[0]!)).toContain("644/644");
+		expect(textOf(ui, page!.dock.at(-1)!)).toContain("644/644");
 		expect(sig(page.main.at(-1)!)).toBe("card:omp.user [pick]");
 	});
 

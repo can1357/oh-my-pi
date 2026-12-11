@@ -656,12 +656,11 @@ async function resolveMnemopiProviderOptions(
 										reasoning: clampThinkingLevelForModel(model, toReasoningEffort(level)),
 										disableReasoning: shouldDisableReasoning(level) ? true : undefined,
 										signal,
-										onAttempt: message => journal?.(message, request.prompt),
 									},
 								),
 							);
 						},
-						{ provider: model.provider, signal },
+						{ provider: model.provider, signal, onAttempt: message => journal?.(message, request.prompt) },
 					);
 					if (message.stopReason === "aborted" || signal?.aborted) return null;
 					if (message.stopReason === "error") {

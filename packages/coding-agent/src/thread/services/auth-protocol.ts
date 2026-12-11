@@ -268,6 +268,7 @@ export type AuthStorageProtocol = {
 		string[]
 	>;
 	"usage.setProvider": RpcMethod<[provider: Provider, usageProvider: UsageProvider, apiKey?: string], void>;
+	"usage.setRefreshInterval": RpcMethod<[intervalMs: number | null], void>;
 	"usage.removeProvider": RpcMethod<[provider: Provider], void>;
 	"usage.replaceConfiguredProviders": RpcMethod<[providers: [Provider, UsageProvider][]], void>;
 

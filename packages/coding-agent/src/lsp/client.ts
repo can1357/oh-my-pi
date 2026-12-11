@@ -16,7 +16,7 @@ import { encodeMessageFrame, readFramedMessages } from "../jsonrpc/message-frami
 import { ToolAbortError, ToolError, throwIfAborted } from "../tools/tool-errors";
 import { resolveSyscallTarget } from "../tools/path-utils";
 import { findRepoRoot } from "../capability/fs";
-import { getConfig } from "./config";
+import { getIdleTimeoutMs } from "./config";
 import { applyWorkspaceEdit, type ExecutedWorkspaceChange } from "./edits";
 import { getLspmuxCommand, isLspmuxSupported } from "./lspmux";
 import { daemonClient } from "../daemon/client";
@@ -30,6 +30,7 @@ import {
 	LSP_STARTUP_MAX_MS,
 	LSP_UNRESERVE_METHOD,
 	type LspAcquireResult,
+	type LspIdentitySplit,
 	type LspUnitParams,
 	MUX_RESTART_METHOD,
 	MUX_SERVER_EXIT_STDERR_BYTES,
@@ -45,6 +46,7 @@ import {
 	type LspJsonRpcRequest,
 	type LspJsonRpcResponse,
 	type LspTransport,
+	type LspWorkProgress,
 	type LspWriteSink,
 	type PublishDiagnosticsParams,
 	type ServerConfig,
@@ -192,7 +194,11 @@ const EXIT_TAIL_BYTES = 4 * MUX_SERVER_EXIT_STDERR_BYTES;
  * when the final frame reports them, else code 0 (the daemon went away).
  * `release` drops the unit lease once the tunnel is gone.
  */
-function tunnelTransport(tunnel: DaemonTunnel, release: () => void): LspTransport {
+function tunnelTransport(
+	tunnel: DaemonTunnel,
+	release: () => void,
+	identitySplit: LspIdentitySplit | undefined,
+): LspTransport {
 	const exited = Promise.withResolvers<number>();
 	let exitCode: number | null = null;
 	let serverExit: MuxServerExit | undefined;
@@ -248,6 +254,7 @@ function tunnelTransport(tunnel: DaemonTunnel, release: () => void): LspTranspor
 		},
 		pid: tunnel.unit.pids[0],
 		sharedMux: true,
+		identitySplit,
 		kill() {
 			tunnel.close();
 		},
@@ -285,7 +292,7 @@ async function connectSharedLspTransport(opts: {
 		// `acquire` and `open` are quick and not abortable: an abandoned answer would leave a
 		// reservation or lease this process can never drop. Abort is checked between steps.
 		const reservation = await daemon.call<LspAcquireResult>(LSP_MODULE_KIND, LSP_ACQUIRE_METHOD, params);
-		const { scope, key, token } = reservation;
+		const { scope, key, token, identitySplit } = reservation;
 		let lease: string | undefined;
 		const release = () => {
 			if (lease) void daemon.release(lease).catch(() => {});
@@ -296,7 +303,7 @@ async function connectSharedLspTransport(opts: {
 			const opened = await daemon.open({ kind: LSP_MODULE_KIND, scope, key, params });
 			lease = opened.lease;
 			opts.signal?.throwIfAborted();
-			return tunnelTransport(await daemon.attach(opened.unit.id, token, opts.signal), release);
+			return tunnelTransport(await daemon.attach(opened.unit.id, token, opts.signal), release, identitySplit);
 		} catch (error) {
 			release();
 			// Without this the instance stays reserved and the next acquire starts a duplicate server.
@@ -316,7 +323,7 @@ async function connectSharedLspTransport(opts: {
 
 /**
  * Configure the global fallback idle timeout for LSP clients (used in tests/overrides).
- * When unset, each client evaluates against its workspace config (`getConfig(client.cwd).idleTimeoutMs`).
+ * When unset, each client evaluates against its workspace config (`getIdleTimeoutMs(client.cwd)`).
  * @param ms - Timeout in milliseconds, or null/undefined to disable global override
  */
 export function setIdleTimeout(ms: number | null | undefined): void {
@@ -346,11 +353,11 @@ export function isIdleClient(client: LspClient, now: number, timeoutMs: number):
 function hasConfiguredIdleTimeout(client?: LspClient): boolean {
 	if (idleTimeoutMs && idleTimeoutMs > 0) return true;
 	if (client) {
-		const timeoutMs = getConfig(client.cwd).idleTimeoutMs;
+		const timeoutMs = getIdleTimeoutMs(client.cwd);
 		if (timeoutMs && timeoutMs > 0) return true;
 	}
 	for (const c of clients.values()) {
-		const timeoutMs = getConfig(c.cwd).idleTimeoutMs;
+		const timeoutMs = getIdleTimeoutMs(c.cwd);
 		if (timeoutMs && timeoutMs > 0) return true;
 	}
 	return false;
@@ -388,7 +395,7 @@ function maybeStopIdleChecker(): void {
 export async function checkIdleClients(): Promise<void> {
 	const now = Date.now();
 	for (const [key, client] of Array.from(clients.entries())) {
-		const timeoutMs = idleTimeoutMs ?? getConfig(client.cwd).idleTimeoutMs;
+		const timeoutMs = idleTimeoutMs ?? getIdleTimeoutMs(client.cwd);
 		if (timeoutMs && timeoutMs > 0 && isIdleClient(client, now, timeoutMs)) {
 			await shutdownClient(key);
 		}
@@ -724,12 +731,22 @@ async function startMessageReader(client: LspClient): Promise<void> {
 							client.diagnosticsVersion += 1;
 							if (typeof params.version === "number") client.publishesDocumentVersions = true;
 						} else if (message.method === "$/progress" && message.params) {
-							const params = message.params as { token: string | number; value?: { kind?: string } };
+							const params = message.params as {
+								token: string | number;
+								value?: { kind?: string; title?: unknown; message?: unknown; percentage?: unknown };
+							};
 							if (params.value?.kind === "begin") {
 								progressReportingClients.add(client);
-								client.activeProgressTokens.add(params.token);
+								const progress: LspWorkProgress = {
+									title: typeof params.value.title === "string" ? params.value.title : "",
+								};
+								updateWorkProgress(progress, params.value);
+								client.activeProgressTokens.set(params.token, progress);
 								clearTimeout(projectQuietTimers.get(client));
 								countFolderLoad(client, -1);
+							} else if (params.value?.kind === "report") {
+								const progress = client.activeProgressTokens.get(params.token);
+								if (progress) updateWorkProgress(progress, params.value);
 							} else if (params.value?.kind === "end") {
 								client.activeProgressTokens.delete(params.token);
 								if (client.activeProgressTokens.size === 0) settleProjectLoadWhenQuiet(client);
@@ -817,6 +834,26 @@ async function startMessageReader(client: LspClient): Promise<void> {
 			client.proc.kill();
 		}
 	}
+}
+
+function updateWorkProgress(progress: LspWorkProgress, value: { message?: unknown; percentage?: unknown }): void {
+	if (typeof value.message === "string") progress.message = value.message;
+	if (typeof value.percentage === "number") progress.percentage = value.percentage;
+}
+
+/**
+ * Describe the server's open work-done progress (project import, indexing), e.g.
+ * `importing Gradle project (45%)`; `undefined` when the server reports none.
+ */
+export function describeActiveProgress(client: LspClient): string | undefined {
+	if (client.activeProgressTokens.size === 0) return undefined;
+	const parts: string[] = [];
+	for (const { title, message, percentage } of client.activeProgressTokens.values()) {
+		let text = [title, message].filter(Boolean).join(": ") || "working";
+		if (percentage !== undefined) text += ` (${Math.round(percentage)}%)`;
+		parts.push(text);
+	}
+	return parts.join("; ");
 }
 
 /** Workspace folders a client gained after `initialize`. */
@@ -923,9 +960,13 @@ export async function realPathOf(filePath: string): Promise<string> {
  * references there), nested worktrees and checkouts included. Only servers that
  * accept `workspace/didChangeWorkspaceFolders` get one.
  */
-async function workspaceFolderToAdd(client: LspClient, filePath: string): Promise<string | undefined> {
+async function workspaceFolderToAdd(
+	client: LspClient,
+	filePath: string,
+	canonical = false,
+): Promise<string | undefined> {
 	if (!client.serverCapabilities?.workspace?.workspaceFolders?.changeNotifications) return undefined;
-	return foreignCheckout(client, filePath);
+	return canonical ? foreignCheckoutForRealPath(client.cwd, filePath) : foreignCheckout(client, filePath);
 }
 
 /**
@@ -970,11 +1011,12 @@ export async function ensureWorkspaceFolders(
 	client: LspClient,
 	filePaths: readonly string[],
 	signal?: AbortSignal,
+	options?: { canonical?: boolean },
 ): Promise<void> {
 	const wanted = new Set<string>();
 	for (const filePath of filePaths) {
 		throwIfAborted(signal);
-		const folder = await workspaceFolderToAdd(client, filePath);
+		const folder = await workspaceFolderToAdd(client, filePath, options?.canonical);
 		if (folder) wanted.add(folder);
 	}
 	if (wanted.size === 0) return;
@@ -1743,7 +1785,7 @@ export async function getOrCreateClient(
 			lastActivity: Date.now(),
 			startedAt: Date.now(),
 			writeQueue: Promise.resolve(),
-			activeProgressTokens: new Set(),
+			activeProgressTokens: new Map(),
 			...projectLoad.signal,
 		};
 		projectLoadExtenders.set(client, projectLoad.extend);
@@ -2884,6 +2926,10 @@ export interface LspServerStatus {
 	status: "connecting" | "ready" | "error";
 	fileTypes: string[];
 	error?: string;
+	/** Open work-done progress (import, indexing) while the server is still analyzing; see {@link describeActiveProgress}. */
+	progress?: string;
+	/** Daemon-shared server started under a new identity although one of the same command ran; see {@link LspIdentitySplit}. */
+	identitySplit?: LspIdentitySplit;
 }
 
 /**
@@ -2894,6 +2940,8 @@ export function getActiveClients(): LspServerStatus[] {
 		name: client.config.command,
 		status: client.status,
 		fileTypes: client.config.fileTypes,
+		progress: describeActiveProgress(client),
+		identitySplit: client.proc.identitySplit,
 	}));
 }
 

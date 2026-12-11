@@ -112,6 +112,8 @@ it.each([
 	["Your limit will reset in 13 minutes", 13 * minute],
 	["429 5-hour usage limit reached. Resets in 45min.", 45 * minute],
 	["429 5-hour usage limit reached. Resets in 2hr 15min.", 2 * hour + 15 * minute],
+	["429 usage limit reached. Resets in 2h15m.", 2 * hour + 15 * minute],
+	["429 usage limit reached. Resets in 2h0m.", 2 * hour],
 	["429 Weekly usage limit reached. Resets in 3 days.", 3 * 24 * hour],
 	["API error (429): Individual quota reached. Resets in 71h48m47s.", 71 * hour + 48 * minute + 47_000],
 	['{"metadata":{"quotaResetDelay":"17h48m25.5s"}}', 64_105_500],

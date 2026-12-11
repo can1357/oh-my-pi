@@ -1,4 +1,5 @@
 import { clearSubmittedText, runWithDetachedDraft } from "./helpers/draft";
+import { stripDraftPrefix } from "../modes/view-model/prompt/queue-input";
 import * as path from "node:path";
 import type { Api, Model } from "@oh-my-pi/pi-ai";
 import { AgentBusyError } from "@oh-my-pi/pi-agent-core";
@@ -29,10 +30,11 @@ import type { InteractiveModeContext } from "../modes/types";
 import ratchetKickoffPrompt from "../prompts/ratchet-kickoff.md" with { type: "text" };
 import type { AgentSession } from "../session/agent-session";
 import { modelMentionSelector } from "../session/model-mention-syntax";
+import type { SamplingParameter } from "../session/session-entries";
 import { CLI_THINKING_LEVELS } from "../thinking/cli-levels";
 import { getConfiguredThinkingLevelMetadata } from "../thinking/levels";
 import { noThinkingMessage, resolveThinkingArgument } from "./helpers/effort";
-import { usage } from "./helpers/parse";
+import { parseSubcommand, usage } from "./helpers/parse";
 import { handleSecurityCommand } from "./helpers/security";
 import { replyHandlers, subcommands, thenClear, toggleTarget } from "./helpers/spec-handlers";
 import type { SlashCommandResult, SlashCommandRuntime, SlashCommandSpec, TuiSlashCommandRuntime } from "./types";
@@ -135,7 +137,19 @@ function draftModeHandler(
 	) => Promise<boolean>,
 ): SlashCommandSpec["handleTui"] {
 	return (command, runtime) =>
-		runWithDetachedDraft(command, runtime, () => run(runtime.ctx, command.args || undefined, runtime.input));
+		runWithDetachedDraft(command, runtime, () => {
+			const input = runtime.input;
+			const richText = stripDraftPrefix(input?.richText, command.text.length - command.args.length);
+			return run(runtime.ctx, command.args || undefined, input && { ...input, richText });
+		});
+}
+
+/** Whether the session runs on the Ultrafast tier (`ultra`) or on Fast without Ultrafast, as `/fast` and `/ultrafast` report it. */
+function speedTierEnabled(
+	session: { isUltrafastModeEnabled(): boolean; isFastModeEnabled(): boolean },
+	ultra: boolean,
+): boolean {
+	return ultra ? session.isUltrafastModeEnabled() : !session.isUltrafastModeEnabled() && session.isFastModeEnabled();
 }
 
 /** Fast and Ultrafast toggle their own tier; the legacy `/fast ultra` always enables Ultrafast. */
@@ -145,13 +159,17 @@ function speedToggle(name: "fast" | "ultrafast", description: string): SlashComm
 		icon: name === "ultrafast" ? "rocket" : "fast",
 		description,
 		allowArgs: true,
+		getTuiAutocompleteDescription: runtime => {
+			const ultra = name === "ultrafast";
+			return `${ultra ? "Ultrafast" : "Fast"}: ${speedTierEnabled(runtime.ctx.session, ultra) ? "on" : "off"}`;
+		},
 		...replyHandlers(`Usage: /${name} [on|off]\nCheck status with /session info.`, (args, session) => {
 			const arg = args.toLowerCase();
 			const legacyUltra = name === "fast" && arg === "ultra";
 			const ultra = name === "ultrafast" || legacyUltra;
 			const label = ultra ? "Ultrafast" : "Fast";
 			const ultrafastEnabled = session.isUltrafastModeEnabled();
-			const enabled = ultra ? ultrafastEnabled : !ultrafastEnabled && session.isFastModeEnabled();
+			const enabled = speedTierEnabled(session, ultra);
 			const enable = toggleTarget(legacyUltra ? "on" : arg, enabled);
 			if (enable === undefined) return undefined;
 			const applied = ultra
@@ -211,6 +229,28 @@ function shortDetail(value: string, limit = 48): string {
 	const singleLine = value.replace(/\s+/g, " ").trim();
 	return singleLine.length <= limit ? singleLine : `${singleLine.slice(0, limit - 1)}…`;
 }
+
+const DECIMAL = /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?$/i;
+const SAMPLING_PARAMETERS = [
+	{
+		name: "temperature",
+		key: "temperature",
+		description: "a finite non-negative number",
+		accepts: value => Number.isFinite(value) && value >= 0,
+	},
+	{ name: "top_p", key: "topP", description: "a number from 0 to 1", accepts: value => value >= 0 && value <= 1 },
+	{
+		name: "top_k",
+		key: "topK",
+		description: "a non-negative integer",
+		accepts: value => Number.isSafeInteger(value) && value >= 0,
+	},
+] satisfies ReadonlyArray<{
+	name: string;
+	key: SamplingParameter;
+	description: string;
+	accepts: (value: number) => boolean;
+}>;
 
 export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 	{
@@ -665,6 +705,44 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 		},
 	},
 	{
+		name: "sampling",
+		icon: "gauge",
+		description: "Show or set sampling overrides for this session (provider support varies)",
+		inlineHint: "[parameter] [value|default]",
+		allowArgs: true,
+		subcommandOptional: true,
+		subcommands: SAMPLING_PARAMETERS.map(({ name, description }) => ({
+			name,
+			description,
+			usage: "[value|default]",
+		})),
+		handle: async (command, runtime) => {
+			const { verb, rest } = parseSubcommand(command.args);
+			const { session } = runtime;
+			if (!verb) {
+				await runtime.output(
+					SAMPLING_PARAMETERS.map(({ name, key }) => formatSamplingParameter(name, session.agent[key])).join(", "),
+				);
+				return;
+			}
+			const parameter = SAMPLING_PARAMETERS.find(({ name }) => name === verb);
+			if (!parameter) return usage("Usage: /sampling [temperature|top_p|top_k] [value|default]", runtime);
+
+			if (rest) {
+				if (rest.toLowerCase() === "default") {
+					await session.setSamplingOverride(parameter.key, undefined);
+				} else {
+					const value = Number(rest);
+					if (!DECIMAL.test(rest) || !parameter.accepts(value)) {
+						return usage(`${parameter.name} expects ${parameter.description}, or default.`, runtime);
+					}
+					await session.setSamplingOverride(parameter.key, value);
+				}
+			}
+			await runtime.output(formatSamplingParameter(parameter.name, session.agent[parameter.key]));
+		},
+	},
+	{
 		name: "effort",
 		icon: "gauge",
 		get description() {
@@ -718,6 +796,10 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 		},
 	},
 ];
+
+function formatSamplingParameter(name: string, value: number | undefined): string {
+	return `${name}: ${value ?? "provider default"}`;
+}
 
 const NO_PRESETS_MESSAGE = "No model presets saved. Use /modelpreset save <name> to create one.";
 

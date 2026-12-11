@@ -1,0 +1,175 @@
+import type { RichTextAtom, RichTextPart } from "@oh-my-pi/pi-wire";
+import { allowsSkillTokens, isLocalExecutionDraft, SKILL_TOKEN_RE } from "../extensibility/skill-tokens";
+import { MODEL_MENTION_RE, resolveModelMentionToken } from "../session/model-mention-syntax";
+import { splitCardTitle } from "../utils/title-card";
+
+type SecretAtom = Extract<RichTextAtom, { type: "secret" }>;
+type ModelAtom = Extract<RichTextAtom, { type: "model" }>;
+type MentionAtom = Extract<RichTextAtom, { type: "mention" }>;
+
+export const SECRET_MENTION_RE = /(^|[\s"'`(<=])@s:([a-z0-9][a-z0-9._-]{0,63})(?![a-z0-9._-])/g;
+const MENTION_URL_RE = /(^|[\s"'`(<=])((?:agent|session|git|pr|issue|mcp|ssh):\/\/[^\s"'`()<>\p{Cc}]+)/gu;
+const SKILL_TOKEN_SCAN = new RegExp(SKILL_TOKEN_RE);
+const SECRET_MENTION_SCAN = new RegExp(SECRET_MENTION_RE);
+
+export interface MentionChipHost {
+	readonly localAgentLabel?: (id: string) => string | undefined;
+	readonly peerLabel?: (pid: number, id?: string) => string | undefined;
+	readonly sessionTitle?: (id: string) => string | undefined;
+}
+
+export interface ParseTypedRichTextOptions {
+	readonly resolveSecret?: (id: string) => SecretAtom | boolean | undefined;
+	readonly resolveModel?: (selector: string) => Omit<ModelAtom, "type"> | undefined;
+	readonly resolveSkill?: (name: string) => string | undefined;
+	readonly mentionHost?: MentionChipHost;
+	/** If provided, resolve URLs against the host rather than the built-in mention grammar. */
+	readonly resolveMention?: (url: string) => MentionAtom | undefined;
+}
+
+export interface RichTextAtomRange {
+	readonly from: number;
+	readonly to: number;
+	readonly matchEnd: number;
+	readonly atom: RichTextAtom;
+}
+
+function mentionAtom(url: string, host: MentionChipHost): MentionAtom | undefined {
+	const sep = url.indexOf("://");
+	const scheme = url.slice(0, sep);
+	const rest = url.slice(sep + 3);
+	if (!rest) return undefined;
+	const make = (category: string, label: string, fallbackLabel?: string, agent?: string): MentionAtom => ({
+		type: "mention",
+		url,
+		category,
+		label,
+		...(fallbackLabel ? { fallbackLabel } : {}),
+		...(agent ? { agent } : {}),
+	});
+	switch (scheme) {
+		case "agent": {
+			if (rest === "all") return undefined;
+			const [head, id, extra] = rest.split("/");
+			if (!head || extra !== undefined) return undefined;
+			if (!/^\d+$/.test(head))
+				return id === undefined ? make("chat", host.localAgentLabel?.(head) || head, undefined, head) : undefined;
+			const pid = Number(head);
+			if (!Number.isSafeInteger(pid)) return undefined;
+			const resolved = host.peerLabel?.(pid, id || undefined);
+			return make(
+				"chat",
+				resolved || `pid ${pid}${id ? `/${id}` : ""}`,
+				resolved ? `${resolved} #${pid}` : undefined,
+			);
+		}
+		case "session": {
+			if (rest.includes("/")) return undefined;
+			const title = host.sessionTitle?.(rest)?.replace(/\s+/g, " ").trim();
+			const card = title && splitCardTitle(title);
+			const label = card ? `${card.code}: ${card.title}` : title || rest.slice(0, 8);
+			const short = label.length > 32 ? `${label.slice(0, 31)}…` : label;
+			const display = card ? `${card.icon} ${short}` : short;
+			return make("chat", display, title ? `${display} (${rest.slice(0, 6)})` : undefined);
+		}
+		case "git": {
+			const slash = rest.indexOf("/");
+			const ref = slash === -1 ? "" : rest.slice(slash + 1);
+			const kind = slash === -1 ? rest : rest.slice(0, slash);
+			if (kind === "diff")
+				return make("vcs", !ref ? "uncommitted" : ref === "staged" || ref === "unstaged" ? ref : `vs ${ref}`);
+			if (ref && (kind === "branch" || kind === "tag" || kind === "commit"))
+				return make("vcs", kind === "commit" ? ref.slice(0, 7) : ref);
+			return undefined;
+		}
+		case "pr":
+		case "issue":
+			return /^[1-9]\d*$/.test(rest) ? make("vcs", `#${rest}`) : undefined;
+		case "mcp": {
+			const tail = rest.replace(/\/+$/, "").split("/").at(-1) || rest;
+			return make("mcp", tail, tail === rest ? undefined : rest);
+		}
+		case "ssh": {
+			const slash = rest.indexOf("/");
+			let remote = slash === -1 ? rest : rest.slice(0, slash);
+			try {
+				const decoded = decodeURIComponent(remote);
+				if (!/[\s\p{Cc}]/u.test(decoded)) remote = decoded;
+			} catch {
+				// Leave a malformed or non-printing escape literal.
+			}
+			const path = slash === -1 ? "" : rest.slice(slash + 1);
+			return remote ? make("ssh", `${remote}${path ? `:${path}` : ""}`) : undefined;
+		}
+		default:
+			return undefined;
+	}
+}
+
+export function mentionAtomRanges(
+	text: string,
+	host: MentionChipHost = {},
+	resolve?: ParseTypedRichTextOptions["resolveMention"],
+): RichTextAtomRange[] {
+	const ranges: RichTextAtomRange[] = [];
+	if (!text.includes("://") || isLocalExecutionDraft(text)) return ranges;
+	for (const match of text.matchAll(MENTION_URL_RE)) {
+		const url = match[2]!.replace(/[.,;:!?]+$/, "");
+		const atom = resolve ? resolve(url) : mentionAtom(url, host);
+		if (!atom) continue;
+		const from = match.index + match[1]!.length;
+		ranges.push({ from, to: from + url.length, matchEnd: match.index + match[0].length, atom });
+	}
+	return ranges;
+}
+
+export function typedRichTextRanges(text: string, options: ParseTypedRichTextOptions = {}): RichTextAtomRange[] {
+	const ranges = mentionAtomRanges(text, options.mentionHost, options.resolveMention);
+	const add = (match: RegExpExecArray, atom: RichTextAtom, suffix = "") => {
+		const matchEnd = match.index + match[0].length;
+		ranges.push({ from: match.index + match[1]!.length, to: matchEnd - suffix.length, matchEnd, atom });
+	};
+	if (options.resolveSecret && text.includes("@s:")) {
+		for (const match of text.matchAll(SECRET_MENTION_SCAN)) {
+			const id = match[2]!;
+			const result = options.resolveSecret(id);
+			if (result) add(match, result === true ? { type: "secret", id } : result);
+		}
+	}
+	if (options.resolveSkill && text.includes("/skill:") && allowsSkillTokens(text)) {
+		for (const match of text.matchAll(SKILL_TOKEN_SCAN)) {
+			const name = match[2]!;
+			const path = options.resolveSkill(name);
+			if (path) add(match, { type: "skill", name, path });
+		}
+	}
+	if (options.resolveModel && text.includes("^") && !isLocalExecutionDraft(text)) {
+		for (const match of text.matchAll(MODEL_MENTION_RE)) {
+			const model = resolveModelMentionToken(match[2]!, options.resolveModel);
+			if (model) add(match, { type: "model", ...model.value }, model.suffix);
+		}
+	}
+	// Prefer the earliest complete token, including when a URL contains another trigger.
+	ranges.sort((a, b) => a.from - b.from || b.to - a.to);
+	let count = 0;
+	for (const range of ranges) if (count === 0 || range.from >= ranges[count - 1]!.to) ranges[count++] = range;
+	ranges.length = count;
+	return ranges;
+}
+
+export function richTextFromRanges(text: string, ranges: readonly RichTextAtomRange[]): readonly RichTextPart[] {
+	const parts: RichTextPart[] = [];
+	let at = 0;
+	for (const { from, to, atom } of ranges) {
+		if (from < at) continue;
+		if (at < from) parts.push(text.slice(at, from));
+		parts.push(atom);
+		at = to;
+	}
+	if (at < text.length) parts.push(text.slice(at));
+	return parts;
+}
+
+export function parseTypedRichText(text: string, options?: ParseTypedRichTextOptions): readonly RichTextPart[] {
+	return richTextFromRanges(text, typedRichTextRanges(text, options));
+}

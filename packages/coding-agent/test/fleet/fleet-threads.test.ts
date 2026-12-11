@@ -21,7 +21,7 @@ import type { InteractiveModeContext } from "../../src/modes/types";
 import type { ObservableSession } from "../../src/task/session-observer-registry";
 import type { AgentProgress, TaskToolDetails } from "../../src/task/task-details";
 import type { AgentActivitySnapshot, CoordinationDetails, JobSnapshot } from "../../src/tools/details/wait";
-import { addressTo, draftAddress } from "../../src/ui/composer/address";
+import { draftAddress } from "../../src/ui/composer/address";
 import { Composer } from "../../src/ui/composer/composer";
 import type { TrayAgentItem, TrayItem } from "../../src/ui/dock/tray";
 import { FleetReceipt } from "../../src/ui/fleet/thread";
@@ -339,10 +339,43 @@ describe("mention marks", () => {
 
 	it("mark whole-word names of known agents and jobs, never Main or a short id", () => {
 		expect(fleetMarks("UxDialogs is editing; bg_4 failed. Main and Ux wait.", known)).toEqual([
-			{ t: "UxDialogs", href: "agent://UxDialogs", status: "running" },
-			{ t: "bg_4", href: "job://bg_4", status: "failed" },
+			{ t: "UxDialogs", from: 0, to: 9, href: "agent://UxDialogs", status: "running" },
+			{ t: "bg_4", from: 22, to: 26, href: "job://bg_4", status: "failed" },
 		]);
 		expect(fleetMarks("UxDialogsX and xbg_4 and bg_40", known)).toBeUndefined();
+	});
+
+	it("range each whole-word mention so a longer word holding the id stays prose", () => {
+		const jobs = new Map([["run", { kind: "job" as const, status: "done" as const }]]);
+		expect(fleetMarks("Still running; run finished, nothing left running.", jobs)).toEqual([
+			{ t: "run", from: 15, to: 18, href: "job://run", status: "done" },
+		]);
+	});
+
+	it("leave mentions in code, paths, URLs and links unmarked", () => {
+		const jobs = new Map([["run", { kind: "job" as const, status: "done" as const }]]);
+		const text = "`run`, npm/run, https://x.dev/run/, [run](agent://run) and\n```sh\nrun\n```\nrun ends.";
+		expect(fleetMarks(text, jobs)).toEqual([
+			{
+				t: "run",
+				from: text.lastIndexOf("run ends"),
+				to: text.lastIndexOf("run ends") + 3,
+				href: "job://run",
+				status: "done",
+			},
+		]);
+	});
+
+	it("mark a nested id once, as the longer id, and skip ranges another mark holds", () => {
+		const agents = new Map([
+			["Parent", { kind: "agent" as const, status: "running" as const }],
+			["Parent.Child", { kind: "agent" as const, status: "done" as const }],
+		]);
+		expect(fleetMarks("Parent.Child reported to Parent.", agents)).toEqual([
+			{ t: "Parent.Child", from: 0, to: 12, href: "agent://Parent.Child", status: "done" },
+			{ t: "Parent", from: 25, to: 31, href: "agent://Parent", status: "running" },
+		]);
+		expect(fleetMarks("see Parent.Child", agents, [{ t: "Parent.Child", from: 4, to: 16 }])).toBeUndefined();
 	});
 
 	it("follow the item's state, and keep a card that went at how its run ended", () => {
@@ -351,7 +384,7 @@ describe("mention marks", () => {
 		items.set([agentItem("UxSettings", "running")]);
 		createRoot(dispose => {
 			const marks = computed(() => threads.marks("UxSettings finished the page"));
-			expect(marks()).toEqual([{ t: "UxSettings", href: "agent://UxSettings", status: "running" }]);
+			expect(marks()).toEqual([{ t: "UxSettings", from: 0, to: 10, href: "agent://UxSettings", status: "running" }]);
 			sessions.set("UxSettings", {
 				id: "UxSettings",
 				kind: "subagent",
@@ -361,7 +394,7 @@ describe("mention marks", () => {
 			});
 			// Its result reached the parent: the card goes, the chip reads done.
 			items.set([]);
-			expect(marks()).toEqual([{ t: "UxSettings", href: "agent://UxSettings", status: "done" }]);
+			expect(marks()).toEqual([{ t: "UxSettings", from: 0, to: 10, href: "agent://UxSettings", status: "done" }]);
 			dispose();
 		});
 	});
@@ -510,14 +543,12 @@ describe("receipts", () => {
 });
 
 describe("composer address", () => {
-	it("read a leading local agent mention as the address, and re-address a draft", () => {
+	it("reads only a leading local agent mention as the address", () => {
 		expect(draftAddress("agent://UxDialogs tighten the radius")).toEqual({ id: "UxDialogs", bodyFrom: 18 });
 		expect(draftAddress("  agent://UxDialogs")).toEqual({ id: "UxDialogs", bodyFrom: 19 });
 		expect(draftAddress("ask agent://UxDialogs")).toBeUndefined();
 		expect(draftAddress("agent://4242/Worker hi")).toBeUndefined();
 		expect(draftAddress("agent://all hi")).toBeUndefined();
-		expect(addressTo("agent://UxMenus fix it", "UxDialogs")).toBe("agent://UxDialogs fix it");
-		expect(addressTo("  fix it", "UxDialogs")).toBe("agent://UxDialogs fix it");
 	});
 
 	it("show the addressee's state and drop the address, keeping the message", () => {
@@ -537,32 +568,43 @@ describe("composer address", () => {
 		expect(composer.clearAddress()).toBe(false);
 	});
 
-	it("send an addressed draft to the agent without touching the viewed session", async () => {
-		const prompt = vi.fn(async () => true);
-		const sendToAgent = vi.fn(async () => {});
-		const ctx = {
-			composer: new Composer(),
-			session: { isStreaming: false, isCompacting: false, prompt, extensionRunner: undefined },
-			viewSession: { isStreaming: false, prompt },
-			approvalOwnsComposer: false,
-			isAddressable: (id: string) => id === "UxDialogs",
-			sendToAgent,
-			showError: vi.fn(),
-			sessionManager: { putBlob: vi.fn(), getSessionId: () => "s" },
-			locallySubmittedUserSignatures: new Set<string>(),
-		} as unknown as InteractiveModeContext;
-		const controller = new InputController(ctx);
-		controller.setupEditorSubmitHandler();
+	it.each(["typed address", "address chip"])(
+		"sends a %s to the agent without touching the viewed session",
+		async kind => {
+			const prompt = vi.fn(async () => true);
+			const sendToAgent = vi.fn(async () => {});
+			const ctx = {
+				composer: new Composer(),
+				session: { isStreaming: false, isCompacting: false, prompt, extensionRunner: undefined },
+				viewSession: { isStreaming: false, prompt },
+				approvalOwnsComposer: false,
+				isAddressable: (id: string) => id === "UxDialogs",
+				sendToAgent,
+				showError: vi.fn(),
+				sessionManager: { putBlob: vi.fn(), getSessionId: () => "s" },
+				locallySubmittedUserSignatures: new Set<string>(),
+			} as unknown as InteractiveModeContext;
+			const controller = new InputController(ctx);
+			controller.setupEditorSubmitHandler();
 
-		ctx.composer.onSubmit?.("agent://UxDialogs tighten the radius");
-		await controller.waitForSubmissionDispatches();
-		expect(sendToAgent).toHaveBeenCalledWith("UxDialogs", "tighten the radius", undefined);
-		expect(prompt).not.toHaveBeenCalled();
+			if (kind === "typed address") ctx.composer.setText("agent://UxDialogs tighten the radius");
+			else {
+				ctx.composer.addressTo("UxDialogs");
+				ctx.composer.insertText("tighten the radius");
+			}
+			ctx.composer.submit();
+			await controller.waitForSubmissionDispatches();
+			expect(sendToAgent).toHaveBeenCalledWith("UxDialogs", "tighten the radius", undefined, [
+				expect.stringMatching(/^\s*tighten the radius$/),
+			]);
+			expect(prompt).not.toHaveBeenCalled();
 
-		// A bare address sends nothing and stays for the message.
-		ctx.composer.onSubmit?.("agent://UxDialogs ");
-		await controller.waitForSubmissionDispatches();
-		expect(sendToAgent).toHaveBeenCalledTimes(1);
-		expect(ctx.composer.text()).toBe("agent://UxDialogs ");
-	});
+			// A bare address sends nothing and stays for the message.
+			ctx.composer.addressTo("UxDialogs");
+			ctx.composer.submit();
+			await controller.waitForSubmissionDispatches();
+			expect(sendToAgent).toHaveBeenCalledTimes(1);
+			expect(ctx.composer.expandedText()).toBe("agent://UxDialogs ");
+		},
+	);
 });

@@ -3,7 +3,7 @@
  * run's builtins and redirections and the Python it ran, an eval cell's own file I/O, `sh()` and
  * `write()`. The transcript draws each as the card of the edit or write call that would have made it.
  */
-import { editDiffString } from "@oh-my-pi/pi-natives";
+import { editDiffPreview } from "@oh-my-pi/pi-natives";
 import { normalizeToLF, stripBom } from "../edit/normalize";
 import type { EditToolDetails } from "./details/edit";
 import type { WriteToolDetails } from "./details/write";
@@ -17,8 +17,10 @@ export interface FileChange {
 	after: string | null;
 }
 
-/** Cap on inline text a card persists in `details.changes` (UTF-16 code units), keeping session JSONL bounded. */
-const MAX_CHANGE_CARD_BYTES = 64 * 1024;
+/** Inline text limits in UTF-16 code units, before computing a diff and before persisting a card. */
+const MAX_DIFF_INPUT_CHARS = 256 * 1024;
+const MAX_CHANGE_CARD_CHARS = 64 * 1024;
+const MAX_DIFF_LINE_EDITS = 256;
 
 /** Text as the edit tool compares it: LF line ends, no BOM; returned as is when already so. */
 function normalizeText(text: string): string {
@@ -26,15 +28,11 @@ function normalizeText(text: string): string {
 	return normalizeToLF(stripBom(text).text);
 }
 
-/** `text` cut at a line end within {@link MAX_CHANGE_CARD_BYTES}, noting how many lines were omitted. */
+/** Cut the card at a line end when possible, without scanning the omitted text. */
 function boundCardText(text: string): string {
-	if (text.length <= MAX_CHANGE_CARD_BYTES) return text;
-	const cut = text.lastIndexOf("\n", MAX_CHANGE_CARD_BYTES);
-	const end = cut > 0 ? cut : MAX_CHANGE_CARD_BYTES;
-	let omittedLines = 0;
-	for (let i = text.indexOf("\n", end + 1); i !== -1; i = text.indexOf("\n", i + 1)) omittedLines++;
-	if (!text.endsWith("\n")) omittedLines++;
-	return `${text.slice(0, end)}\n… (truncated, ${omittedLines} more ${omittedLines === 1 ? "line" : "lines"})`;
+	if (text.length <= MAX_CHANGE_CARD_CHARS) return text;
+	const cut = text.lastIndexOf("\n", MAX_CHANGE_CARD_CHARS);
+	return `${text.slice(0, cut > 0 ? cut : MAX_CHANGE_CARD_CHARS)}\n… (truncated)`;
 }
 
 /**
@@ -42,7 +40,7 @@ function boundCardText(text: string): string {
  * file did not exist) is a `write` of `after`; otherwise an `edit` with the diff from `before` to
  * `after`, a delete when `after` is `null`.
  */
-function fileChangeDispatch({ path, before, after }: FileChange): ToolCommandDispatch {
+async function fileChangeDispatch({ path, before, after }: FileChange): Promise<ToolCommandDispatch> {
 	if (before === null) {
 		const inner: WriteToolDetails = { resolvedPath: path };
 		return {
@@ -53,14 +51,14 @@ function fileChangeDispatch({ path, before, after }: FileChange): ToolCommandDis
 			inner,
 		};
 	}
-	// Compared as the edit tool compares: LF line ends, no BOM.
-	const { diff, firstChangedLine } = editDiffString(
-		normalizeText(before),
-		after === null ? "" : normalizeText(after),
-		path,
-	);
+	const preview =
+		before.length + (after?.length ?? 0) <= MAX_DIFF_INPUT_CHARS
+			? await editDiffPreview(normalizeText(before), normalizeText(after ?? ""), path, MAX_DIFF_LINE_EDITS)
+			: null;
 	const deleted = after === null ? ({ op: "delete" } as const) : {};
-	const inner: EditToolDetails = { diff: boundCardText(diff), firstChangedLine, path, ...deleted };
+	const inner: EditToolDetails = preview
+		? { diff: boundCardText(preview.diff), firstChangedLine: preview.firstChangedLine, path, ...deleted }
+		: { diff: "", diffOmitted: true, path, ...deleted };
 	return { tool: "edit", mode: "execute", exitCode: 0, args: { path, ...deleted }, inner };
 }
 
@@ -75,11 +73,11 @@ export class FileChanges {
 	}
 
 	/** `details.changes`: each changed file's card, in the order first changed; `undefined` for none. */
-	dispatches(): ToolCommandDispatch[] | undefined {
+	async dispatches(): Promise<ToolCommandDispatch[] | undefined> {
 		const changes: ToolCommandDispatch[] = [];
 		for (const [path, { before, after }] of this.#files) {
 			// Changed and changed back within the call: nothing to show.
-			if (before !== after) changes.push(fileChangeDispatch({ path, before, after }));
+			if (before !== after) changes.push(await fileChangeDispatch({ path, before, after }));
 		}
 		return changes.length > 0 ? changes : undefined;
 	}

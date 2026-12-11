@@ -91,6 +91,7 @@ function guardOver(coordinator: TtsrCoordinator, settings: Settings, stops: stri
 			stops.push(reason);
 		},
 		gate: (call, signal) => coordinator.gateToolCall(call, signal),
+		isBuiltInTool: () => true,
 	});
 }
 

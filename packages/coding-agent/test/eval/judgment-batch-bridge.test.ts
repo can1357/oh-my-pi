@@ -72,7 +72,7 @@ function makeSession(opts: { agentId?: string; jobs?: boolean; vision?: boolean;
 
 /** Route each completion by the state text embedded in the prompt; gated states block until released. */
 function mockJudge(answers: Record<string, string | Promise<string>>): void {
-	vi.spyOn(ai, "completeSimple").mockImplementation(async (_model, context, options) => {
+	vi.spyOn(ai, "completeSimple").mockImplementation(async (_model, context) => {
 		const { prompt } = userPrompt(context);
 		let text = "tests: no";
 		for (const state in answers) {
@@ -82,7 +82,6 @@ function mockJudge(answers: Record<string, string | Promise<string>>): void {
 			}
 		}
 		const message = assistant({ text, cost: REPLY_COST });
-		options?.onAttempt?.(message);
 		return message;
 	});
 }
@@ -450,6 +449,7 @@ vi.spyOn(ai, "completeSimple").mockImplementation(async (_model, context) => {
 		provider: "p",
 		model: "smol",
 		stopReason: "stop",
+		usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
 		content: [{ type: "text", text: prompt.includes("tests") || prompt.includes("image-") ? "tests: yes" : "tests: no" }],
 	};
 });

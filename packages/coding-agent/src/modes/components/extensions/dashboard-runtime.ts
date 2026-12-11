@@ -14,7 +14,7 @@ import { applyMcpToggleRuntime } from "./mcp-runtime";
 import { loadAllExtensions, toggleProvider } from "./state-manager";
 
 import { cfgDisabledExtensions } from "../../../extensibility/settings";
-import { cfgMcpEnableProjectConfig } from "../../../mcp/settings";
+import { cfgMcpAllowedServers, cfgMcpEnableProjectConfig } from "../../../mcp/settings";
 
 /** Bind the dashboard's display-only contract to the live application. */
 export function createExtensionDashboardRuntime(options: {
@@ -55,6 +55,7 @@ export function createExtensionDashboardRuntime(options: {
 					enableProjectConfig: cfgMcpEnableProjectConfig.get(settings),
 					filterExa: true,
 					filterBrowser: browserMcpFilterEnabled?.() ?? false,
+					allowedServers: cfgMcpAllowedServers.get(settings),
 				},
 				onStatus: event => eventBus?.emit(MCP_CONNECTION_STATUS_EVENT_CHANNEL, event),
 			}),

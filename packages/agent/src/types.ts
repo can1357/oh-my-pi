@@ -203,10 +203,20 @@ export interface SteeringQueueState {
  */
 export interface AgentToolCallingOptions {
 	/**
-	 * Optional transform applied to tool call arguments before execution.
-	 * Use for deobfuscating secrets or rewriting arguments.
+	 * Optional argument rewrite before execution and speculation reconciliation.
+	 * The result can be observed by callbacks and must not contain expanded secrets.
 	 */
 	transformToolCallArguments?: (args: Record<string, unknown>, toolName: string) => Record<string, unknown>;
+	/** Prepare private arguments consumed only by `tool.execute`, e.g. expand secret placeholders. */
+	prepareToolExecutionArguments?: (
+		args: Record<string, unknown>,
+		toolName: string,
+		tool?: AgentTool,
+	) => Record<string, unknown>;
+	/** Sanitize partial and final results before they reach hooks, events, telemetry or history. */
+	transformToolResult?: (result: AgentToolResult<unknown>, toolName: string) => AgentToolResult<unknown>;
+	/** Sanitize free-form tool context and telemetry exception fields. */
+	sanitizeToolText?: (text: string) => string;
 	/**
 	 * Opt-in tool-owned stream speculation: tools with a `speculation.stream`
 	 * policy may start work (e.g. subagents) while their call still streams.
@@ -618,6 +628,13 @@ export interface AgentLoopConfig extends SimpleStreamOptions, AgentToolCallingOp
 	getDisableReasoning?: () => boolean | undefined;
 
 	/**
+	 * Per-call description-pruning resolver, read together with {@link getModel}.
+	 * When set, it overrides the static {@link pruneToolDescriptions}, so a mid-run
+	 * model switch (prewalk handoff) sends the next call the new model's tool descriptions.
+	 */
+	getPruneToolDescriptions?: () => boolean;
+
+	/**
 	 * Per-call effective service-tier resolver. Unlike {@link getReasoning},
 	 * this is *authoritative*: when set, its return value (including
 	 * `undefined`) fully replaces the static `serviceTier` for the request and
@@ -915,8 +932,7 @@ export interface BeforeToolCallContext {
 	/** The resolved tool the call dispatches to. */
 	tool: AgentTool;
 	/**
-	 * Validated tool arguments. The same reference is forwarded to `tool.execute`
-	 * (after any `transformToolCallArguments` pass), so in-place mutations stick;
+	 * Validated tool arguments. In-place mutations feed the dispatch pipeline;
 	 * a returned `BeforeToolCallResult.args` replaces them entirely.
 	 */
 	args: Record<string, unknown>;
@@ -930,9 +946,9 @@ export interface AfterToolCallContext {
 	assistantMessage: AssistantMessage;
 	/** The raw tool call block from `assistantMessage.content`. */
 	toolCall: AgentToolCall;
-	/** Validated tool arguments used for execution (post `beforeToolCall` mutations). */
+	/** Validated and rewritten tool arguments, before any private execution-only preparation. */
 	args: Record<string, unknown>;
-	/** The executed tool result before any `afterToolCall` overrides are applied. */
+	/** The sanitized execution result before any `afterToolCall` overrides are applied. */
 	result: AgentToolResult<any>;
 	/** Whether the executed tool result is currently treated as an error. */
 	isError: boolean;
@@ -1233,6 +1249,12 @@ export interface AgentTool<
 	 * approving the call can record them. Omit it (or return `undefined`) and the call prompts by tier.
 	 */
 	approvalCacheTargets?: (args: unknown) => readonly string[] | undefined;
+
+	/**
+	 * The host directory a call's process would start in, as the tool itself resolves it (e.g. a leading `cd` bash
+	 * hoists into its working directory). Omit it (or return `undefined`) when the call starts in the session's.
+	 */
+	processDirectory?(args: unknown): Promise<string | undefined>;
 
 	/**
 	 * Capture per-invocation targets after extension preflight, before final approval and execution.

@@ -81,16 +81,13 @@ describe("listGitTags", () => {
 		const repo = vcs.requireGit(repoDir);
 		// Pack existing refs (creates packed-refs with comments and ^ peeled lines for annotated v0.15).
 		git(repoDir, "pack-refs", "--all");
-		// Add a fresh loose tag and a duplicate loose tag alongside packed-refs.
+		// Mix fresh loose tags (including a numeric tie) with a loose override of a packed tag.
 		git(repoDir, "tag", "v0.16");
+		git(repoDir, "tag", "v0.02");
 		await Bun.write(path.join(repo.info().commonDir, "refs", "tags", "v0.15"), `${initialSha}\n`);
 
 		const tags = await listGitTags(repo);
-		expect(tags).toContain("release/v1.0");
-		expect(tags.filter(t => t === "v0.15")).toHaveLength(1);
-		expect(tags.indexOf("v0.16")).toBeLessThan(tags.indexOf("v0.15"));
-		expect(tags.indexOf("v0.15")).toBeLessThan(tags.indexOf("v0.2"));
-		expect(tags.indexOf("v0.2")).toBeLessThan(tags.indexOf("v0.1"));
+		expect(tags).toEqual(["v0.16", "v0.15", "v0.2", "v0.02", "v0.1", "release/v1.0"]);
 	});
 
 	it("falls back to repo.tagsAt('HEAD') for reftable repositories", async () => {

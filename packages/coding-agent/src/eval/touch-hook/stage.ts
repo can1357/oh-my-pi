@@ -53,7 +53,14 @@ export async function touchHookDir(): Promise<string> {
 		// Write aside and rename: a concurrent call or starting program never sees a partial file.
 		const staging = `${target}.${process.pid}.${crypto.randomUUID()}.tmp`;
 		await Bun.write(staging, HOOK_FILES[name]);
-		await fs.promises.rename(staging, target);
+		try {
+			await fs.promises.rename(staging, target);
+		} catch (error) {
+			// Windows refuses to replace a file another process holds open. `dir` is named by the files'
+			// content, so a target that exists now is the same file a concurrent call published.
+			await fs.promises.rm(staging, { force: true });
+			if (!fs.existsSync(target)) throw error;
+		}
 	}
 	return dir;
 }

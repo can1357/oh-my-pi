@@ -120,6 +120,11 @@ export class Shell {
 	readonly #globalKeys: ((key: KeyEvent) => boolean)[] = [];
 	#home: UiNode | null = null;
 	#host: Host | undefined;
+	/** Bumped by every start and stop; a start whose generation moved on was cancelled by a later stop. */
+	#generation = 0;
+	/** The latest start until it settles; a stop that cancels it waits for it to hand back its late host. */
+	#starting: Promise<void> | undefined;
+	#stopping: Promise<void> | undefined;
 	#theme: Accessor<Theme> | undefined;
 
 	constructor() {
@@ -183,7 +188,21 @@ export class Shell {
 	}
 
 	/** Start rendering on the process terminal. */
-	async start(options: ShellStartOptions): Promise<void> {
+	start(options: ShellStartOptions): Promise<void> {
+		const starting = this.#start(options, ++this.#generation).finally(() => {
+			if (this.#starting === starting) this.#starting = undefined;
+		});
+		this.#starting = starting;
+		return starting;
+	}
+
+	async #start(options: ShellStartOptions, generation: number): Promise<void> {
+		// Wait out a hand-back in progress; a failed one already rejected its own stop() callers and must not
+		// block the next host. Without one, start the driver in this tick: a reply to its probe can arrive next.
+		if (this.#stopping) {
+			await this.#stopping.catch(() => {});
+			if (generation !== this.#generation) return;
+		}
 		const host = await startHost({
 			surface: this.surface,
 			theme: options.theme,
@@ -214,6 +233,8 @@ export class Shell {
 			...(options.clear ? { clear: true } : {}),
 			beforeTerminalRenderer: ensureTerminalStylesLoaded,
 		});
+		// A stop() issued while the host started must not find it installed afterwards: hand it straight back.
+		if (generation !== this.#generation) return this.#handBack(host);
 		this.#host = host;
 		this.#unwatchMouse = createRoot(dispose => {
 			effect(() => {
@@ -267,6 +288,8 @@ export class Shell {
 
 	/** Stop rendering and restore the terminal; the surface stays mounted. */
 	async stop(): Promise<void> {
+		// Cancels a start still awaiting its host; detaching stays synchronous for callers that do not await.
+		this.#generation++;
 		const host = this.#host;
 		this.#host = undefined;
 		this.#unwatchResize?.();
@@ -276,7 +299,19 @@ export class Shell {
 		this.#unwatchMouse?.();
 		this.#unwatchMouse = undefined;
 		this.transcript.attach(undefined);
-		await host?.stop();
+		const handingBack = host ? this.#handBack(host) : this.#stopping;
+		// A start cancelled above may still be starting its host and hands that host back itself; its own failure
+		// belongs to its caller.
+		await Promise.all([handingBack, this.#starting?.catch(() => {})]);
+	}
+
+	/** Stop `host`, recording the hand-back so the next start waits for the terminal. */
+	#handBack(host: Host): Promise<void> {
+		const stopping = host.stop().finally(() => {
+			if (this.#stopping === stopping) this.#stopping = undefined;
+		});
+		this.#stopping = stopping;
+		return stopping;
 	}
 
 	/** See every input event before the focused node (see {@link InputInterceptor}). Newest first; returns its removal. */

@@ -15,7 +15,11 @@ import {
 import * as direnvModule from "@oh-my-pi/pi-coding-agent/exec/direnv";
 import { cfgBashDirenvLoadTimeoutMs, cfgShellPath } from "@oh-my-pi/pi-coding-agent/exec/settings";
 import { evaluateLoopCondition } from "@oh-my-pi/pi-coding-agent/modes/loop-condition";
-import { defaultShellVizPreferences, readShellPresentation } from "@oh-my-pi/pi-coding-agent/tools/shell-viz";
+import {
+	defaultShellVizPreferences,
+	persistedShellTrace,
+	readShellPresentation,
+} from "@oh-my-pi/pi-coding-agent/tools/shell-viz";
 import { DEFAULT_MAX_BYTES } from "@oh-my-pi/pi-coding-agent/tools/streaming-output";
 import { saveImagesToTemp } from "@oh-my-pi/pi-coding-agent/utils/image-temp";
 import * as shellSnapshot from "@oh-my-pi/pi-coding-agent/utils/shell-snapshot";
@@ -119,6 +123,7 @@ const nativeResult = (over: Partial<ShellRunResult> = {}): ShellRunResult => ({
 	movedCwd: false,
 	errexit: false,
 	exited: false,
+	outputIncomplete: false,
 	...over,
 });
 
@@ -177,6 +182,68 @@ describe("executeBash", () => {
 		const source = new piNatives.ShellVisualization(JSON.stringify(restored));
 		const presentation = readShellPresentation(source, defaultShellVizPreferences(), restored);
 		expect(presentation.watches?.some(watch => watch.name === "v")).toBe(true);
+	});
+
+	it.each([
+		["argv", 'v=$(cat token.txt); printf %s "$v" | wc -c'],
+		["a here-string redirect target", 'v=$(cat token.txt); wc -c <<< "$v"'],
+	])("persists a trace without the values the run expanded into %s, still restorable", async (_, command) => {
+		const token = "sk-test-0123456789abcdef";
+		fs.writeFileSync(path.join(tempDir, "token.txt"), token);
+		const result = await run(command, { onTrace: () => {} });
+		expect(Number(result.output.trim())).toBeGreaterThanOrEqual(token.length);
+		expect(JSON.stringify(result.trace)).toContain(token);
+		const persisted = result.trace && persistedShellTrace(result.trace);
+		const json = JSON.stringify(persisted);
+		expect(json).not.toContain(token);
+		const restored: unknown = JSON.parse(json);
+		if (!isShellTrace(restored)) throw new Error("Expected the persisted trace to validate");
+		const source = new piNatives.ShellVisualization(json);
+		const presentation = readShellPresentation(source, defaultShellVizPreferences(), restored);
+		expect(presentation.executing).toBe(false);
+		expect(presentation.rows.some(row => row.state === "ok")).toBe(true);
+		expect(JSON.stringify(presentation)).not.toContain(token);
+	});
+
+	it("does not persist a trace that ran script text read at run time", async () => {
+		const token = "sk-test-0123456789abcdef";
+		fs.writeFileSync(path.join(tempDir, "token.txt"), token);
+		const result = await run('v=$(cat token.txt); eval "printf %s $v" | wc -c', { onTrace: () => {} });
+		expect(result.output.trim()).toBe(String(token.length));
+		expect(result.trace && persistedShellTrace(result.trace)).toBeUndefined();
+	});
+
+	it("bounds the replay history a persisted trace keeps", async () => {
+		const result = await run("for i in $(seq 1 3000); do true; done; echo done", { onTrace: () => {} });
+		expect(result.output.trim()).toBe("done");
+		const trace = result.trace;
+		if (!trace) throw new Error("Expected a trace");
+		const persisted = persistedShellTrace(trace);
+		if (!persisted?.history) throw new Error("Expected a persisted history");
+		// Each record's JSON counts against the budget; the array adds only its brackets and commas.
+		expect(Buffer.byteLength(JSON.stringify(persisted.history))).toBeLessThanOrEqual(
+			256 * 1024 + persisted.history.length + 1,
+		);
+		expect(persisted.historyTruncated).toBe(true);
+		// The newest records survive, so the run's end replays.
+		expect(persisted.history.at(-1)?.seq).toBe(trace.history?.at(-1)?.seq);
+		const json = JSON.stringify(persisted);
+		const source = new piNatives.ShellVisualization(json);
+		const presentation = readShellPresentation(source, defaultShellVizPreferences(), JSON.parse(json));
+		expect(presentation.timeline.trimmed).toBe(true);
+		expect(presentation.executing).toBe(false);
+	});
+
+	it("marks a run whose output stream stopped early incomplete, keeping its exit status", async () => {
+		vi.spyOn(piNatives.Shell.prototype, "run").mockImplementation(async (_options, onChunk) => {
+			onChunk?.(null, "first\n");
+			return nativeResult({ exitCode: 0, cancelled: false, outputIncomplete: true });
+		});
+		const result = await run("printf 'first\\n'; sleep 1; printf 'last\\n'");
+		expect(result.exitCode).toBe(0);
+		expect(result.outputIncomplete).toBe(true);
+		expect(result.output).toStartWith("[output incomplete:");
+		expect(result.output).toContain("first");
 	});
 
 	it("omits minimizer options when the feature is disabled", () => {

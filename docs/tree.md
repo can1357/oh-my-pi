@@ -76,16 +76,22 @@ The selector recenters around current selection and shows up to:
 - `Ctrl+O`: cycle filter forward
 - `Shift+Ctrl+O`: cycle filter backward
 - `Alt+D/T/U/L/A`: jump directly to a filter
+- `app.tree.graph` (default `Alt+B`): swap between the Branches graph and the entry list; the selected entry's branch row takes the selection into the graph, and the list comes back under its last filter
 
 ## Filters and search semantics
 
-Initial mode comes from `treeFilterMode` (default `default`). Modes cycle in this order:
+Initial mode comes from `treeFilterMode` (default `branches`; a session that never branched opens on `default` instead). Modes cycle in this order:
 
-1. `default`
-2. `no-tools`
-3. `user-only`
-4. `labeled-only`
-5. `all`
+1. `branches`
+2. `default`
+3. `no-tools`
+4. `user-only`
+5. `labeled-only`
+6. `all`
+
+### `branches`
+
+The conversation's branches as a lane graph: one row per split (where branches part, after the prompt above it) and per branch end (named by the prompt it went on with, and where it ended). Enter on a split switches to it; on an end, to that branch's last entry. Search matches the row text and labels. In Tern the same graph also stands above the preview on every tab, following the selection.
 
 ### `default`
 
@@ -228,12 +234,12 @@ Label edits in tree UI call `appendLabelChange(targetId, label)`.
 
 ## `/tree` vs adjacent operations
 
-| Operation                   | Scope                 | Result                                                                            |
-| --------------------------- | --------------------- | --------------------------------------------------------------------------------- |
-| `/tree`                     | Current session file  | Moves leaf to selected point (same file)                                          |
+| Operation                   | Scope                 | Result                                                                                                                             |
+| --------------------------- | --------------------- | ---------------------------------------------------------------------------------------------------------------------------------- |
+| `/tree`                     | Current session file  | Moves leaf to selected point (same file)                                                                                           |
 | `/branch` (alias `/rewind`) | New session file      | Opens transcript rewind (also Esc Esc); branches the conversation up to the pick into a new session, restoring user-request drafts |
-| `/fork`                     | Whole current session | Duplicates session into a new persisted session file                              |
-| `/resume`                   | Session list          | Switches to another session file                                                  |
+| `/fork`                     | Whole current session | Duplicates session into a new persisted session file                                                                               |
+| `/resume`                   | Session list          | Switches to another session file                                                                                                   |
 
 Key distinction: `/tree` navigates inside one session file. `/branch` moves onto a new file holding the path up to the pick and leaves the current file unchanged; `/fork` duplicates the file; `/resume` switches files.
 

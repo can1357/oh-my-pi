@@ -54,6 +54,15 @@ const PROFILE_ENV_KEYS = ["OMP_PROFILE", "PI_PROFILE"] as const;
 const WINDOWS_RESERVED_BASENAME_RE = /^(?:CON|PRN|AUX|NUL|COM[0-9]|LPT[0-9])(?:\..*)?$/i;
 
 /**
+ * Whether `name` is a Windows reserved device name (`CON`, `PRN`, `AUX`, `NUL`,
+ * `COM0`-`COM9`, `LPT0`-`LPT9`). Windows reserves these in any letter case, also
+ * with an extension (`con.txt`), so no file or folder can take such a name.
+ */
+export function isWindowsReservedBasename(name: string): boolean {
+	return WINDOWS_RESERVED_BASENAME_RE.test(name);
+}
+
+/**
  * Normalize and validate a profile name. Returns `undefined` for the implicit
  * default (empty string, whitespace, or the explicit "default" sentinel) and
  * throws for syntactically invalid or platform-reserved names.
@@ -69,7 +78,7 @@ export function normalizeProfileName(profile: string | undefined): string | unde
 		normalized === ".." ||
 		normalized.endsWith(".") ||
 		!PROFILE_NAME_RE.test(normalized) ||
-		WINDOWS_RESERVED_BASENAME_RE.test(normalized)
+		isWindowsReservedBasename(normalized)
 	) {
 		throw new Error(
 			`Invalid OMP profile "${profile}". Profile names must match ${PROFILE_NAME_RE.source}, ` +
@@ -169,8 +178,20 @@ export interface EquivalentPathOptions {
 	throughMissing?: boolean;
 }
 
+/**
+ * Drop the Windows extended-length prefix (`\\?\C:\x` → `C:\x`, `\\?\UNC\host\share` → `\\host\share`),
+ * so prefixed and plain spellings of one path agree. Other device paths (`\\?\Volume{…}\x`) have no plain
+ * spelling and stay as they are. Identity off Windows, where the prefix means nothing.
+ */
+export function stripWindowsExtendedLengthPrefix(inputPath: string): string {
+	if (process.platform !== "win32" || !inputPath.startsWith("\\\\?\\")) return inputPath;
+	const rest = inputPath.slice(4);
+	if (/^[a-z]:/i.test(rest)) return rest;
+	return /^unc\\/i.test(rest) ? `\\\\${rest.slice(4)}` : inputPath;
+}
+
 export function resolveEquivalentPath(inputPath: string, options?: EquivalentPathOptions): string {
-	const resolvedPath = path.resolve(inputPath);
+	const resolvedPath = path.resolve(stripWindowsExtendedLengthPrefix(inputPath));
 	// Windows 8.3 aliases survive `realpathSync`; expand them so short and long spellings agree.
 	// Only an existing path can be expanded, so a missing suffix is joined after its ancestor's expansion.
 	try {

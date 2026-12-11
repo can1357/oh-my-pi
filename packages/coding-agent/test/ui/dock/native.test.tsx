@@ -147,6 +147,15 @@ test.each([
 	);
 });
 
+test("queued secret atoms render as styled chips without exposing their reference token", () => {
+	const model = new QueueModel();
+	model.groups.set([{ kind: "steering", messages: [["use ", { type: "secret", id: "", ref: "opaque-token" }]] }]);
+	const tree = described(() => <QueuedMessages model={model} />);
+	const text = tree.c?.[0]?.c?.find(child => child.key === "text");
+	expect(text?.p?.spans).toEqual([{ t: "use " }, { t: expect.any(String), s: "warning strong" }]);
+	expect(JSON.stringify(tree)).not.toContain("opaque-token");
+});
+
 test("model cycle track", () => {
 	const model = new ModelCycleModel();
 	model.track.set({ segments: ["smol", "default", "slow"], active: 2 });

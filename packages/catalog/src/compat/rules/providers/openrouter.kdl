@@ -1,8 +1,15 @@
 // Provider-wire compat for "openrouter"; regenerated from the frozen census using deployment contract selectors.
 
 provider "openrouter" {
+	endpoint-type "gateway" {
+		// OpenRouter-schema listings; relays copying the schema serve its wire.
+		detect entry-has="architecture pricing top_provider"
+	}
 	default-model "openai/gpt-5.5"
 	env "OPENROUTER_API_KEY"
+	on-api "openrouter" "openai-completions" {
+		sampling-parameters "temperature" "top_p" "top_k"
+	}
 	// A keyed `/models` call is filtered by workspace guardrails (model and
 	// provider allow-lists); an anonymous call returns the public roster. A
 	// successful fetch therefore replaces bundled chat rows.

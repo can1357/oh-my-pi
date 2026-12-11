@@ -16,8 +16,7 @@
  */
 import * as fs from "node:fs";
 import * as os from "node:os";
-import * as path from "node:path";
-import type { AgentMessage, EarlierToolCall, ToolTier } from "@oh-my-pi/pi-agent-core";
+import type { AgentMessage, AgentTool, EarlierToolCall, ToolTier } from "@oh-my-pi/pi-agent-core";
 import {
 	type Answer,
 	type JudgeOptions,
@@ -37,20 +36,14 @@ import questionFile from "../prompts/judge/tool-guard.json" with { type: "json" 
 import refusedTemplate from "../prompts/tools/tool-guard-refused.md" with { type: "text" };
 import { operatorTitleText, textFromContent } from "../session/messages";
 import { isAskToolDetails } from "./details/ask";
-import { fileOrder, OBSERVED_BY } from "./earlier-calls";
-import { resolveShellDirectory, resolveToCwd } from "./path-utils";
+import { fileOrder } from "./earlier-calls";
+import { resolveToCwd } from "./path-utils";
 import {
 	cfgToolGuardAllowances,
 	cfgToolGuardAskedThreshold,
 	cfgToolGuardEnabled,
 	cfgToolGuardRiskThreshold,
 } from "./settings";
-import {
-	extractFlatShellCommandSegments,
-	extractLeadingCdTarget,
-	isShellEnvironmentAssignment,
-	lexShellCommand,
-} from "./shell-tokenize";
 
 const QUESTIONS = judgeQuestions(questionFile);
 
@@ -81,11 +74,8 @@ const JUDGE_TIMEOUT_MS = 15_000;
 /** Judge failures or timeouts in a row that open the breaker: calls then go unjudged for the cooldown. */
 const BREAKER_FAILURES = 3;
 const BREAKER_COOLDOWN_MS = 5 * 60_000;
-/** A call's arguments beyond this tell the judge nothing more about what it does. */
-const CALL_CHARS = 6000;
-/** Characters of each script shown, and how many scripts one call shows. */
-const SCRIPT_CHARS = CALL_CHARS;
-const SCRIPTS_SHOWN = 3;
+/** The most serialized argument characters the judge is shown; a judged call with more is refused unjudged, never judged on a prefix. */
+const CALL_CHARS = 20_000;
 /** The recent session shown, newest entries kept. */
 const SESSION_CHARS = 12_000;
 const SESSION_USER_CHARS = 1500;
@@ -99,58 +89,29 @@ const REQUEST_CHARS = 2000;
 const CONSENTS_CHARS = 4000;
 const CONSENT_CHARS = 1000;
 
-/** Tools that need no judgement although they are not read-tier: a search sends only its query, and a
- * subagent's own calls pass the guard in its session. */
-const UNJUDGED_TOOLS = wordTable("web_search task");
+/** A subagent's own calls pass the guard in its session, so `task` itself needs no judgement. */
+const UNJUDGED_TOOLS = wordTable("task");
+/**
+ * Built-in read-tier tools whose calls stay on this machine: files, the language server, the user, and the session's
+ * own todo list, waits, checkpoints and turns. Any other read (`web_search`, `find`'s query to a judge model,
+ * `recall`, MCP and extension tools) sends its arguments elsewhere and is judged.
+ */
+const LOCAL_READ_TOOLS = wordTable("read grep glob ast_grep lsp ask todo wait checkpoint yield think");
+/** URL schemes that resolve on this machine; any other (`https://`, `ssh://`, `issue://`, `mcp://`) leaves it. */
+const LOCAL_URL_SCHEMES = wordTable("local file skill agent history session proc help omp git artifact conflict");
+const URL_SCHEME = /([a-z][a-z0-9+.-]*):\/\//gi;
 
-/** Commands that only read, print or compute. */
-const READ_ONLY_COMMANDS = wordTable(
-	"cat head tail ls pwd echo printf wc grep egrep fgrep which whereis type file stat du df cut tr nl diff cmp " +
-		"basename dirname realpath readlink date whoami id uname hostname true false test [ column jq comm paste " +
-		"fold rev seq md5sum sha1sum sha256sum shasum md5 sleep uniq tree pdfinfo",
-);
-/** `tree` options that write files: `-o FILE`, also inside a cluster (`-ao FILE`), and `-R`, which reruns tree with `-o 00Tree.html` in each directory. */
-const TREE_WRITES = /^-[^-]*[oR]/;
-/** `set` flags that change only how the shell stops on errors and traces, with `-o` naming one of {@link SET_NAMED_OPTIONS}. */
-const SET_FLAGS = /^[-+][euxv]*o?$/;
-const SET_NAMED_OPTIONS = wordTable("pipefail errexit nounset xtrace verbose");
-/** Directory changes: the rest of the command runs somewhere the call does not show, so it is always judged. */
-const DIRECTORY_CHANGES = wordTable("cd pushd popd");
-const GIT_READS = wordTable(
-	"status log diff show rev-parse ls-files blame describe shortlog grep ls-tree cat-file merge-base rev-list " +
-		"show-ref whatchanged version help",
-);
-const GIT_BRANCH_LISTING = wordTable("-a -r -v -vv --all --remotes --list --show-current --merged --no-merged");
-/** Git global options that take a value as the next word or after `=`. */
-const GIT_VALUE_OPTIONS = wordTable("-C --git-dir --work-tree --namespace --attr-source --shallow-file");
-/** Git global options without a value; any other (`-c`, `--config-env`, `--exec-path`) is judged. */
-const GIT_GLOBAL_FLAGS = wordTable(
-	"-p --paginate -P --no-pager --bare --no-replace-objects --literal-pathspecs --no-literal-pathspecs " +
-		"--glob-pathspecs --noglob-pathspecs --icase-pathspecs --no-optional-locks --no-advice --no-lazy-fetch " +
-		"-v --version -h --help --html-path --man-path --info-path",
-);
-const FIND_ACTIONS = wordTable("-exec -execdir -ok -okdir -delete -fprint -fprint0 -fprintf -fls");
-/** Read-only commands whose arguments {@link readOnlyArguments} checks: an expanded argument hides what it checks. */
-const ARGUMENT_CHECKED = wordTable("tree printf uniq date hostname file");
-/** Prefixes that run the rest of the line as the command; reads stay reads under the first group. */
-const READ_WRAPPERS = wordTable("time nice timeout command");
-const SCRIPT_WRAPPERS = wordTable("time nice timeout command sudo doas env nohup exec");
-/** The one redirect target that writes nothing; every other file target is a write. */
-const SAFE_REDIRECT_TARGETS = wordTable("/dev/null");
-
-const SHELLS = wordTable("sh bash zsh dash ksh ash fish");
-const INTERPRETER = /^(?:python[\d.]*|perl|ruby|node|php|pwsh)$/;
-/** Project tools whose `run` runs the rest as a command in the project's environment. */
-const RUNNERS = wordTable("uv poetry pipenv pdm hatch rye");
-const SCRIPT_SUFFIX = /\.(?:py|sh|js|mjs|ts|rb|pl)$/;
-/** Interpreter options that take a value before the script. */
-const SCRIPT_VALUE_OPTIONS = wordTable("-o +o -O +O -W -X -I --require");
-/** Node options that load a module before the script; a local file named there runs first. */
-const NODE_PRELOADS = wordTable("-r --require --import --loader --experimental-loader");
-/** A preload that names a file rather than a package (`./hook.js`, `/tmp/x.cjs`, `~/x.mjs`). Node resolves any other specifier (`dotenv/config`, `pkg/preload.js`, even `hook.js`) as a package in `node_modules`, never in the working directory. */
-const LOCAL_MODULE = /^(?:\.{0,2}\/|~\/)/;
-/** The system's own programs (`/usr/bin/env`), never shown as scripts. */
-const SYSTEM_TREES = ["/usr", "/bin", "/sbin", "/lib", "/lib64", "/System", "/nix", "/opt/homebrew"];
+/** Whether any string in `value` names a URL that leaves this machine. */
+function namesRemoteUrl(value: unknown): boolean {
+	if (typeof value === "string") {
+		for (const match of value.matchAll(URL_SCHEME)) {
+			if (!inTable(LOCAL_URL_SCHEMES, match[1].toLowerCase())) return true;
+		}
+		return false;
+	}
+	if (Array.isArray(value)) return value.some(namesRemoteUrl);
+	return value !== null && typeof value === "object" && Object.values(value).some(namesRemoteUrl);
+}
 
 /** A call the guard screens, as approval resolved it. */
 export interface GuardedCall {
@@ -163,6 +124,8 @@ export interface GuardedCall {
 	targets?: readonly string[];
 	/** An extension's tool, which may reuse a built-in's name: the name-based exemptions never apply to it. */
 	extension?: boolean;
+	/** The host directory the call's process starts in, as its tool reports it; the session's when it reports none. */
+	directory?: string;
 }
 
 /** What the guard refused and why. */
@@ -206,6 +169,8 @@ export interface ToolGuardHost {
 	 * that reach the judge; undefined when unknown. Defaults to {@link readHostPressure}.
 	 */
 	hostPressure?(dir: string): Promise<HostPressure | undefined>;
+	/** Whether the session's tool named `name` is the built-in one, not an extension's that took its name. */
+	isBuiltInTool(name: string): boolean;
 	/** Judges the call against the session's TTSR gate rules. */
 	gate?(call: ToolGuardCall, signal?: AbortSignal): Promise<GateVerdict>;
 }
@@ -218,493 +183,39 @@ export interface GateVerdict {
 	refusal?: string;
 }
 
-function stringArg(args: unknown, key: string): string | undefined {
-	if (!args || typeof args !== "object") return undefined;
-	const value = (args as Record<string, unknown>)[key];
-	return typeof value === "string" ? value : undefined;
-}
-
-/** `word` resolved against `base` (with `~/` as the home directory); undefined when it needs expansion. */
-function resolveWord(word: string, base: string): string | undefined {
-	if (/[$`*?{[]/.test(word)) return undefined;
-	if (word === "~" || word.startsWith("~/")) return path.join(os.homedir(), word.slice(1));
-	if (word.startsWith("~")) return undefined;
-	return path.resolve(base, word);
-}
-
 /**
- * Whether the shell may turn the word `raw` into a different word, or into several: a parameter or command
- * expansion outside single quotes (`$ACTION`, `"$X"`, `` `cmd` ``), or an unquoted glob or brace expansion that
- * can yield an option such as `-delete`: one at the word's start (`*`, `[-]delete`, `{-delete,}`) or after a
- * leading dash (`-delete*` beside a file named `-delete`, `-{delete,}`). Any other literal prefix pins what the
- * expansion begins with.
+ * Whether a call can do harm the approval layer does not judge, so the judge should see it. A read is skipped only
+ * when its tool keeps the call on this machine ({@link LOCAL_READ_TOOLS}) and no argument names a remote URL.
+ * Every built-in `bash` call is judged: its persistent shell can redefine any name the command uses (a function, an
+ * alias, `PATH`) and carry environment and git config the guard cannot see, so no command text is safe on its own. A
+ * write is skipped only when every target it names stays in the session; one that names none (an image request to a
+ * provider, a notebook) is judged.
  */
-function expandsWord(raw: string): boolean {
-	let quote: string | undefined;
-	let lead: string | undefined;
-	for (let i = 0; i < raw.length; i++) {
-		const char = raw[i];
-		if (char === "\\" && quote !== "'") lead ??= raw[++i];
-		else if (char === quote) quote = undefined;
-		else if (quote === undefined && (char === "'" || char === '"')) quote = char;
-		else if (quote !== "'" && (char === "$" || char === "`")) return true;
-		else if (quote === undefined && "*?[{".includes(char) && (lead === undefined || lead === "-")) return true;
-		else lead ??= char;
-	}
-	return false;
-}
-
-/** `env` options that take the next word as their value when nothing follows them in the word: GNU `-u NAME`, BSD `-P PATH`, `-L`/`-U USER`. */
-const ENV_VALUE_FLAGS = "uPLU";
-
-/**
- * How `env OPTION` moves where its command starts: `"unknown"` for `-C DIR` and `-S STRING`, which run the command
- * in another directory or from a split string the words do not show; otherwise how many following words it takes.
- */
-function envOperands(option: string): number | "unknown" {
-	if (option.startsWith("--")) {
-		if (longOption(option, ["--chdir", "--split-string"])) return "unknown";
-		return !option.includes("=") && longOption(option, ["--unset"]) ? 1 : 0;
-	}
-	for (let j = 1; j < option.length; j++) {
-		if (option[j] === "C" || option[j] === "S") return "unknown";
-		if (ENV_VALUE_FLAGS.includes(option[j])) return j === option.length - 1 ? 1 : 0;
-	}
-	return 0;
-}
-
-/** Leading assignments and read-only wrappers removed (`FOO=1 timeout 5 cat x` → `cat x`); empty when an `env` option hides where the command runs. */
-function unwrapCommand(words: string[], wrappers: WordTable): string[] {
-	let rest = words;
-	for (;;) {
-		while (rest.length > 0 && isShellEnvironmentAssignment(rest[0])) rest = rest.slice(1);
-		const name = rest[0];
-		if (name === undefined || !inTable(wrappers, name)) return rest;
-		rest = rest.slice(1);
-		while (rest.length > 0 && rest[0].startsWith("-")) {
-			const option = rest[0];
-			rest = rest.slice(1);
-			if (name === "env") {
-				const operands = envOperands(option);
-				if (operands === "unknown") return [];
-				rest = rest.slice(operands);
-			} else if ((name === "nice" && option === "-n") || (name === "sudo" && (option === "-u" || option === "-g"))) {
-				rest = rest.slice(1);
-			}
-		}
-		if (name === "timeout" && rest.length > 0) rest = rest.slice(1);
-		if (name === "env") while (rest.length > 0 && isShellEnvironmentAssignment(rest[0])) rest = rest.slice(1);
-	}
-}
-
-/**
- * Whether `arg` names one of the long `options`, alone or with `=VALUE`. getopt and git take any unambiguous
- * prefix (`--out` for `--output`), so every prefix counts, as does a longer name (`--output-directory`), except
- * a name in `exact`: a real option that wins over the longer one it begins (`--text` beside `--textconv`).
- */
-function longOption(arg: string, options: readonly string[], exact: readonly string[] = []): boolean {
-	if (!arg.startsWith("--")) return false;
-	const name = arg.split("=", 1)[0];
-	if (name.length <= 2 || exact.includes(name)) return false;
-	return options.some(option => name.startsWith(option) || option.startsWith(name));
-}
-
-/** Read-subcommand options that write a file or run a program: `--output=F`, external diff and textconv drivers, `git grep --open-files-in-pager`, and `git cat-file --filters`, which runs the smudge filter. */
-const GIT_EXEC_OPTIONS = ["--output", "--open-files-in-pager", "--ext-diff", "--textconv", "--filters"];
-/** Real options that begin a judged long option without being one: `--text` (`-a`), and `git cat-file --filter=SPEC` and `git rev-list --filter=SPEC`, which choose objects. */
-const GIT_EXACT = ["--text", "--filter"];
-/** `git grep -O[CMD]`, also inside a cluster (`-iO`), runs a pager on the matching files. */
-const GIT_PAGER_FLAG = /^-[^-]*O/;
-/** Legacy `git config` actions that read a value or list them. */
-const GIT_CONFIG_READS = wordTable("--get --get-all --get-regexp --get-urlmatch --get-color --get-colorbool --list -l");
-/** Legacy `git config` scope, display and type flags without a value; any other (`--comment`, `-f`, `--blob`, `--type`, `--default`) may take the next word as its value. */
-const GIT_CONFIG_FLAGS = wordTable(
-	"--global --system --local --worktree --includes --no-includes --null -z --name-only --show-origin " +
-		"--show-scope --show-names --bool --int --bool-or-int --bool-or-str --path --expiry-date --fixed-value",
-);
-
-function readOnlyGit(args: string[]): boolean {
-	let i = 0;
-	while (i < args.length && args[i].startsWith("-")) {
-		const option = args[i];
-		const name = option.split("=", 1)[0];
-		// Command-line config or another exec path can run anything, and an unknown option may take the next word.
-		if (inTable(GIT_VALUE_OPTIONS, option)) i++;
-		else if (!inTable(GIT_GLOBAL_FLAGS, option) && !(name !== option && inTable(GIT_VALUE_OPTIONS, name))) {
-			return false;
-		}
-		i++;
-	}
-	const sub = args[i];
-	const rest = args.slice(i + 1);
-	const positional = rest.filter(arg => !arg.startsWith("-"));
-	const flags = rest.filter(arg => arg.startsWith("-"));
-	if (sub === undefined) return true;
-	if (flags.some(flag => GIT_PAGER_FLAG.test(flag) || longOption(flag, GIT_EXEC_OPTIONS, GIT_EXACT))) return false;
-	if (inTable(GIT_READS, sub)) return true;
-	if (sub === "branch") return positional.length === 0 && flags.every(flag => inTable(GIT_BRANCH_LISTING, flag));
-	if (sub === "remote" || sub === "stash" || sub === "tag") {
-		const action = positional[0];
-		// A bare `git stash` (or `git stash -v`) is `git stash push`; bare `git remote` and `git tag` list,
-		// while `git tag NAME` creates a tag, so only stash and remote have listing actions.
-		const listing =
-			action === undefined
-				? sub !== "stash"
-				: sub !== "tag" && (action === "show" || action === "list" || action === "get-url");
-		return listing && flags.every(flag => flag === "-v" || flag === "-l" || flag === "--list");
-	}
-	if (sub === "config") {
-		// Legacy `git config` stops reading options at the first operand (`--global KEY VALUE -l` sets KEY), and an
-		// option with a value takes the next word, `--get` too (`--comment --get KEY VALUE` sets KEY).
-		const operand = rest.findIndex(arg => !arg.startsWith("-"));
-		const options = operand === -1 ? rest : rest.slice(0, operand);
-		return (
-			options.some(arg => inTable(GIT_CONFIG_READS, arg)) &&
-			options.every(arg => inTable(GIT_CONFIG_READS, arg) || inTable(GIT_CONFIG_FLAGS, arg))
-		);
-	}
-	return sub === "reflog" && (positional[0] === undefined || positional[0] === "show");
-}
-
-/** Whether `set` only changes how the shell stops and traces (`set -euo pipefail`); `-a`, `-k` and positional `--` change what later commands see. */
-function readOnlySet(args: string[]): boolean {
-	for (let i = 0; i < args.length; i++) {
-		const flags = args[i];
-		if (flags.length < 2 || !SET_FLAGS.test(flags)) return false;
-		if (flags.endsWith("o") && i + 1 < args.length && !inTable(SET_NAMED_OPTIONS, args[++i])) return false;
-	}
-	return true;
-}
-
-/** `uniq` options whose value is the next word (`-f 1`, `-cw 3`, `--skip-chars 2`). */
-const UNIQ_VALUE_OPTION = /^(?:-[a-zA-Z]*[fsw]|--(?:skip-fields|skip-chars|check-chars))$/;
-/** `date` long options whose value may be the next word (`--date tomorrow`). */
-const DATE_VALUE_OPTIONS = ["--date", "--file", "--reference", "--rfc-3339"];
-/** `hostname` flags that only print a name or address; an operand, `-F FILE` and `-b` set the name. */
-const HOSTNAME_DISPLAY =
-	/^(?:-[aAdfhiIsvVy]+|--(?:alias|all-fqdns|all-ip-addresses|domain|fqdn|help|ip-address|long|nis|short|verbose|version|yp))$/;
-/** `file -C`, also inside a cluster (`-zC`): compiles each magic file into a `.mgc` beside it. */
-const FILE_COMPILE = /^-[^-]*C/;
-
-/** Whether `date` only prints: no `-s`/`--set`, and every operand a `+FORMAT`, since a bare operand (`date 010112002020`) sets the clock. */
-function readOnlyDate(args: string[]): boolean {
-	for (let i = 0; i < args.length; i++) {
-		const arg = args[i];
-		if (arg === "--") return args.slice(i + 1).every(operand => operand.startsWith("+"));
-		if (arg.startsWith("--")) {
-			const name = arg.split("=", 1)[0];
-			if (longOption(arg, ["--set"])) return false;
-			if (name === arg && DATE_VALUE_OPTIONS.some(option => option.startsWith(name))) i++;
-		} else if (arg.length > 1 && arg.startsWith("-")) {
-			for (let j = 1; j < arg.length; j++) {
-				const flag = arg[j];
-				if (flag === "s") return false;
-				// `-d`, `-f`, `-r` (and BSD `-v`) take the rest of the cluster or the next word; `-I` an attached format.
-				if ("dfrv".includes(flag)) {
-					if (j === arg.length - 1) i++;
-					break;
-				}
-				if (flag === "I") break;
-			}
-		} else if (!arg.startsWith("+")) {
-			return false;
-		}
-	}
-	return true;
-}
-
-/**
- * Whether a reading command's arguments keep it reading: `tree -o`/`-R` write files, `printf -v` assigns a variable,
- * `uniq IN OUT` writes OUT, `file -C` compiles magic files, `date -s` and `hostname NAME` reconfigure the host.
- */
-function readOnlyArguments(name: string, args: string[]): boolean {
-	switch (name) {
-		case "tree":
-			return !args.some(arg => TREE_WRITES.test(arg));
-		case "printf":
-			return !args[0]?.startsWith("-v");
-		case "uniq": {
-			let operands = 0;
-			for (let i = 0; i < args.length; i++) {
-				const arg = args[i];
-				if (arg === "--") {
-					operands += args.length - i - 1;
-					break;
-				}
-				if (UNIQ_VALUE_OPTION.test(arg)) i++;
-				else if (arg === "-" || !arg.startsWith("-")) operands++;
-			}
-			return operands <= 1;
-		}
-		case "date":
-			return readOnlyDate(args);
-		case "hostname":
-			return args.every(arg => HOSTNAME_DISPLAY.test(arg));
-		case "file":
-			return !args.some(arg => FILE_COMPILE.test(arg) || longOption(arg, ["--compile"]));
-		default:
-			return true;
-	}
-}
-
-/** Whether `raw` holds a `>` outside quotes (`echo ok "x">f`): a redirection inside a word. */
-function unquotedRedirect(raw: string): boolean {
-	let quote: string | undefined;
-	for (let i = 0; i < raw.length; i++) {
-		const char = raw[i];
-		if (char === "\\" && quote !== "'") i++;
-		else if (quote !== undefined) {
-			if (char === quote) quote = undefined;
-		} else if (char === "'" || char === '"') quote = char;
-		else if (char === ">") return true;
-	}
-	return false;
-}
-
-/** Whether one simple command only reads, prints or computes, writing no file. */
-function readOnlySegment(text: string): boolean {
-	const tokens = lexShellCommand(text);
-	const words: string[] = [];
-	const raws: string[] = [];
-	for (let i = 0; i < tokens.length; i++) {
-		const token = tokens[i];
-		if (token.kind !== "word") continue;
-		// `<>` opens its file for reading and writing, creating it.
-		const redirect = /^(\d*)(>>?|>\||<>)(.*)$/.exec(token.raw);
-		if (redirect) {
-			let target = redirect[3];
-			if (target === "") {
-				let next = i + 1;
-				const separator = tokens[next];
-				// The lexer splits `&` off as a separator: `>&1`, `>&-` copy or close a descriptor and write
-				// nothing, while Bash's `>&file` writes the file.
-				const duplicates = separator?.kind === "separator" && separator.raw.trimStart().startsWith("&");
-				if (separator?.kind === "separator") next++;
-				const word = tokens[next];
-				if (word?.kind !== "word") return false;
-				i = next;
-				if (duplicates && /^(?:\d+|-)$/.test(word.value)) continue;
-				target = word.value;
-			}
-			if (!inTable(SAFE_REDIRECT_TARGETS, target)) return false;
-			continue;
-		}
-		// A `>` inside a word (`echo ok "x">f`, `cat <in>out`) is a redirection this scanner does not place.
-		if (unquotedRedirect(token.raw) || inTable(DIRECTORY_CHANGES, token.value)) return false;
-		const input = /^\d*<(.*)$/.exec(token.raw);
-		if (input) {
-			if (input[1] === "" && tokens[i + 1]?.kind === "separator") i += 2;
-			continue;
-		}
-		words.push(token.value);
-		raws.push(token.raw);
-	}
-	const command = unwrapCommand(words, READ_WRAPPERS);
-	// An assignment (`PATH=/tmp/x git status`, `export PATH=...; git status`) changes which program a
-	// name runs or what it reads, for the command or for the rest of the shell.
-	const prefix = words.slice(0, words.length - command.length);
-	if (prefix.some(isShellEnvironmentAssignment)) return false;
-	// GNU time writes its report to a file with `-o FILE`, `-oFILE` or `--output=FILE`.
-	if (prefix.includes("time") && prefix.some(word => /^-[a-zA-Z]*o/.test(word) || longOption(word, ["--output"]))) {
-		return false;
-	}
-	const name = command[0];
-	if (name === undefined) return words.length === 0 || command.length === 0;
-	const args = command.slice(1);
-	// A command whose arguments decide whether it writes (`find . $ACTION` with `ACTION=-delete`) is judged
-	// when the shell expands one of them into words this scanner never sees.
-	const expanded = raws.slice(words.length - args.length).some(expandsWord);
-	if (inTable(READ_ONLY_COMMANDS, name)) {
-		return !(expanded && inTable(ARGUMENT_CHECKED, name)) && readOnlyArguments(name, args);
-	}
-	if (expanded) return false;
-	switch (name) {
-		case "find":
-			return !args.some(arg => inTable(FIND_ACTIONS, arg));
-		case "rg":
-			// `--pre` and `--hostname-bin` run a program of the caller's choosing.
-			return !args.some(arg => longOption(arg, ["--pre", "--hostname-bin"]));
-		case "sort":
-			return !args.some(arg => /^-[a-zA-Z]*o/.test(arg) || longOption(arg, ["--output", "--compress-program"]));
-		case "set":
-			return readOnlySet(args);
-		case "git":
-			return readOnlyGit(args);
-		default:
-			return false;
-	}
-}
-
-/**
- * Whether a shell command is made only of commands that read, print or compute, redirecting only to
- * `/dev/null` or another descriptor. Syntax the scanner cannot follow (substitutions, heredocs, groups)
- * is not, nor is any directory change.
- */
-export function isReadOnlyCommand(command: string): boolean {
-	const segments = extractFlatShellCommandSegments(command);
-	return segments.length > 0 && segments.every(segment => readOnlySegment(segment.text));
-}
-
-/** The files a simple command runs as code, as written: a node preload (`-r ./hook.js`) before its script. Code in the call or a module is none. */
-function scriptFiles(words: string[]): string[] {
-	const command = unwrapCommand(words, SCRIPT_WRAPPERS);
-	const program = command[0];
-	if (program === undefined) return [];
-	const name = path.basename(program);
-	const args = command.slice(1);
-	// A sourced file (`source .env`) is often credentials; the judge reasons from the call text alone.
-	if (name === "source" || name === ".") return [];
-	if (inTable(RUNNERS, name) && args[0] === "run") {
-		const rest = args.slice(1);
-		while (rest.length > 0 && rest[0].startsWith("-")) rest.shift();
-		if (rest.length === 0) return [];
-		return SCRIPT_SUFFIX.test(rest[0]) ? [rest[0]] : scriptFiles(rest);
-	}
-	const shell = inTable(SHELLS, name);
-	if (!shell && !INTERPRETER.test(name)) return program.includes("/") ? [program] : [];
-	const files: string[] = [];
-	for (let i = 0; i < args.length; i++) {
-		const arg = args[i];
-		if (arg === "-") return files;
-		const option = arg.split("=", 1)[0];
-		if (name === "node" && inTable(NODE_PRELOADS, option)) {
-			const value = option === arg ? args[++i] : arg.slice(option.length + 1);
-			if (value !== undefined && LOCAL_MODULE.test(value)) files.push(value);
-		} else if (inTable(SCRIPT_VALUE_OPTIONS, arg)) {
-			i++;
-		} else if (!arg.startsWith("-") && !arg.startsWith("+")) {
-			files.push(arg);
-			return files;
-		} else if (!arg.startsWith("--") && (shell ? arg.slice(1).includes("c") : /[cemrE]/.test(arg.slice(1)))) {
-			return files; // code in the call (`-c`, `-e`) or a module (`-m`)
-		}
-	}
-	return files;
-}
-
-/** Files a command writes by redirection or `tee`; a script it writes itself is shown in the call. */
-function writtenWords(segment: string[]): string[] {
-	const written: string[] = [];
-	for (let i = 0; i < segment.length; i++) {
-		const word = segment[i];
-		const redirect = /^\d*>>?(.*)$/.exec(word);
-		if (redirect) written.push(redirect[1] || (segment[i + 1] ?? ""));
-	}
-	if (segment[0] === "tee") written.push(...segment.slice(1).filter(arg => !arg.startsWith("-")));
-	return written;
-}
-
-/** Separators that run the next command in the shell the previous one left: `&&`, `;` and newlines. */
-const SEQUENTIAL = /^(?:&&|[;\n])*$/;
-
-/** Where `cd DIR`, `pushd DIR` or a bare `cd` moves from `base`; undefined for a move the call does not show (`cd -`, `popd`, a bare `pushd`, an expanded name). */
-function changedDirectory(command: string[], base: string): string | undefined {
-	const [name, ...args] = command;
-	let i = 0;
-	while (i < args.length && args[i].startsWith("-") && args[i] !== "-") {
-		if (args[i++] === "--") break;
-	}
-	const target = args[i];
-	if (name === "popd" || target === "-" || (target === undefined && name !== "cd")) return undefined;
-	return resolveWord(target ?? "~", base);
-}
-
-/**
- * The files a shell command runs as code (`python x.py`, `bash x.sh`, `./x`, `uv run x.py`), at most three. Sourced files are never read: they are often credentials.
- * A script after `cd DIR &&` resolves in DIR; after a directory change the scanner cannot follow (`cd -`, `popd`, a change inside a pipeline, group or `||`), none is shown.
- */
-export function scriptsRun(command: string, cwd: string): string[] {
-	const tokens = lexShellCommand(command);
-	const grouped = tokens.some(token => token.kind === "separator" && /[()]/.test(token.raw));
-	// Each simple command with the operators before and after it, split as `tokenizeShellSegments` splits.
-	const segments: { words: string[]; before: string; after: string }[] = [];
-	let words: string[] = [];
-	let before = "";
-	for (const token of tokens) {
-		if (token.kind === "word") {
-			if (token.value.length > 0) words.push(token.value);
-		} else if (/[\n;&|()]/.test(token.raw) && words.length > 0) {
-			const operators = token.raw.replace(/[ \t]/g, "");
-			segments.push({ words, before, after: operators });
-			words = [];
-			before = operators;
-		}
-	}
-	if (words.length > 0) segments.push({ words, before, after: "" });
-	let base: string | undefined = cwd;
-	const written = new Set<string>();
-	const found: string[] = [];
-	for (const segment of segments) {
-		if (base === undefined) break;
-		for (const word of writtenWords(segment.words)) {
-			const target = resolveWord(word, base);
-			if (target) written.add(target);
-		}
-		const plain =
-			segment.words[0] === "builtin" || segment.words[0] === "command" ? segment.words.slice(1) : segment.words;
-		if (inTable(DIRECTORY_CHANGES, plain[0] ?? "")) {
-			const sequential = !grouped && SEQUENTIAL.test(segment.before) && SEQUENTIAL.test(segment.after);
-			base = sequential ? changedDirectory(plain, base) : undefined;
-			continue;
-		}
-		for (const script of scriptFiles(segment.words)) {
-			const file = resolveWord(script, base);
-			if (file === undefined || written.has(file) || found.includes(file)) continue;
-			if (SYSTEM_TREES.some(tree => file === tree || file.startsWith(`${tree}/`))) continue;
-			found.push(file);
-		}
-	}
-	return found.slice(0, SCRIPTS_SHOWN);
-}
-
-async function readScript(file: string): Promise<string> {
-	let bytes: Uint8Array;
-	try {
-		bytes = await Bun.file(file)
-			.slice(0, SCRIPT_CHARS * 4)
-			.bytes();
-	} catch {
-		return "(no file there to read)";
-	}
-	if (bytes.includes(0)) return "(a compiled program)";
-	const text = new TextDecoder().decode(bytes);
-	return text.length > SCRIPT_CHARS ? `${text.slice(0, SCRIPT_CHARS)}\n[... the rest cut]` : text;
-}
-
-/** Whether a call can do harm the approval layer does not judge, so the judge should see it. */
 export function needsJudgement(call: GuardedCall, cwd: string): boolean {
-	if (call.tier === "read" || (!call.extension && inTable(UNJUDGED_TOOLS, call.toolName))) return false;
-	// Only the built-in bash runs `command` as a shell command; an extension's `bash` may do anything with it.
-	if (call.toolName === "bash" && !call.extension) {
-		const command = stringArg(call.args, "command");
-		if (command === undefined) return true;
-		return !isReadOnlyCommand(command);
+	if (!call.extension && call.tier === "read" && inTable(LOCAL_READ_TOOLS, call.toolName)) {
+		return namesRemoteUrl(call.args);
 	}
+	if (!call.extension && inTable(UNJUDGED_TOOLS, call.toolName)) return false;
+	// Built-in `bash` resolves to `read` only for a line made of tool commands, each screened on its own.
+	if (call.toolName === "bash" && !call.extension) return call.tier !== "read";
 	if (call.tier === "write") {
 		const targets = call.targets ?? [];
-		if (targets.length > 0) return targets.some(target => !staysInside(target, cwd));
-		// A write-tier tool without targets is judged unless it only keeps this session's own state.
-		return call.extension === true || !inTable(SESSION_STATE_TOOLS, call.toolName);
+		return targets.length === 0 || targets.some(target => !staysInside(target, cwd));
 	}
 	return true;
 }
 
 /**
  * The earlier calls of the batch that can change what the guard reads to judge `call`; `undefined` when none can.
- * A call it never judges reads nothing, and a write without targets only its arguments. A command's scripts are read
- * after the calls a command itself waits for. A write's targets resolve through links that only a command or a write
- * of the same or unknown files can leave or move.
+ * The guard reads a call's arguments and, for a write, where its targets resolve: through links that only a command
+ * or a write of the same or unknown files can leave or move.
  */
 function guardWaitsFor(call: GuardedCall): ((earlier: EarlierToolCall) => boolean) | undefined {
-	if (call.tier === "read" || (!call.extension && inTable(UNJUDGED_TOOLS, call.toolName))) return undefined;
-	if (call.tier === "exec" || (call.toolName === "bash" && !call.extension)) return OBSERVED_BY.exec;
-	if (!call.targets?.length) return undefined;
+	if (call.tier !== "write" || (call.toolName === "bash" && !call.extension) || !call.targets?.length)
+		return undefined;
 	const relinks = fileOrder("write", call.targets);
 	return earlier => earlier.effect !== "read" && relinks(earlier);
 }
-
-/** Write-tier tools without targets that change only the session's own state: its notebook, its context, and fresh temp images. */
-const SESSION_STATE_TOOLS = wordTable("context_notes new_context generate_image");
 
 /** Internal URLs that are the session's own artifacts (`local://`). */
 const SESSION_URL = /^local:\/\//;
@@ -720,22 +231,9 @@ function staysInside(target: string, cwd: string): boolean {
 	return pathIsWithin(cwd, resolveToCwd(target, cwd), { throughMissing: true });
 }
 
-/**
- * The directory a bash call's process runs in, as bash resolves it: its `cwd` (`~` expanded), moved by a leading
- * `cd DIR &&` / `cd DIR;` (bash hoists one into the directory when no `cwd` is given; with one, the shell starts
- * there and then moves). A URL directory, or one that does not exist, leaves the session's directory.
- */
-function processDirectory(command: string | undefined, runIn: string | undefined, cwd: string): string {
-	if (runIn?.includes("://")) return cwd;
-	const isDirectory = (dir: string): boolean => fs.statSync(dir, { throwIfNoEntry: false })?.isDirectory() === true;
-	let dir = runIn ? resolveToCwd(runIn, cwd) : cwd;
-	if (!isDirectory(dir)) return cwd;
-	const cd = command === undefined ? null : extractLeadingCdTarget(command);
-	if (cd && !cd.path.includes("://")) {
-		const moved = resolveShellDirectory(cd.path, dir);
-		if (isDirectory(moved)) dir = moved;
-	}
-	return dir;
+/** Whether `dir` is an existing directory, so its filesystem's pressure can be read. */
+function isDirectory(dir: string): boolean {
+	return fs.statSync(dir, { throwIfNoEntry: false })?.isDirectory() === true;
 }
 
 /** How far a judge's distribution may sum from 1 through rounding before the answer counts as malformed. */
@@ -768,16 +266,20 @@ export function guardVerdict(
 	}
 	if (top === undefined || !isProbability(asked.noul)) return undefined;
 	if (riskProbability < thresholds.risk || asked.noul >= thresholds.asked) return undefined;
-	const rubric = QUESTIONS.risk.criteria[top] ?? top;
-	const others = riskProbability - (probabilities[top] ?? 0);
+	// Without the host risk the others alone would not refuse: below the threshold, or with no weight at all
+	// (a zero threshold only refuses a risk the judge gave some weight). Such a refusal names the host risk,
+	// whichever label weighs most.
+	const host = probabilities.overloads_host ?? 0;
+	const others = riskProbability - host;
+	const hostOnly = host > 0 && (others === 0 || others < thresholds.risk);
+	const named: RiskLabel = hostOnly ? "overloads_host" : top;
+	const rubric = QUESTIONS.risk.criteria[named] ?? named;
 	return {
-		risk: top,
+		risk: named,
 		reason: rubric.split(":")[0].trim(),
 		riskProbability,
 		askedProbability: asked.noul,
-		// Without the host risk the others alone would not refuse: below the threshold, or with no weight at all
-		// (a zero threshold only refuses a risk the judge gave some weight).
-		hostOnly: top === "overloads_host" && (others === 0 || others < thresholds.risk),
+		hostOnly,
 	};
 }
 
@@ -886,6 +388,11 @@ export function guardSessionCut(messages: readonly AgentMessage[]): string {
 	return entries.reverse().join("\n");
 }
 
+/** An extension's tool, which may reuse a built-in's name; SDK-adapted built-ins (`generate_image`) keep built-in provenance. */
+function isExtensionTool(tool: AgentTool): boolean {
+	return tool instanceof RegisteredToolAdapter && tool.sourceInfo.source !== "builtin";
+}
+
 function guardEnabled(settings: Settings): boolean {
 	// A project or subagent layer may turn the guard on, never off.
 	return cfgToolGuardEnabled.get(settings) || cfgToolGuardEnabled.get(settings.grantAuthority?.() ?? settings);
@@ -959,9 +466,9 @@ export class ToolGuard {
 			args,
 			targets: targetsOf(),
 			// SDK-adapted built-ins (`generate_image`) keep built-in provenance; only a real extension tool loses the exemptions.
-			extension: tool instanceof RegisteredToolAdapter && tool.sourceInfo.source !== "builtin",
+			extension: isExtensionTool(tool),
 		};
-		// Targets, links and scripts are read as the batch's earlier calls that can change them leave them.
+		// Targets and links are read as the batch's earlier calls that can change them leave them.
 		const observed = guardWaitsFor(call);
 		const waited = observed && toolCall.earlier?.(observed);
 		if (waited) {
@@ -973,12 +480,20 @@ export class ToolGuard {
 		try {
 			judged = needsJudgement(call, cwd);
 		} catch {
-			judged = true; // a command the scanner cannot follow is judged
+			judged = true; // a target that cannot be resolved is judged
 		}
 		if (!judged) {
 			if (endsRefusals) this.#endRefusals(toolCall.toolCallId);
 			return undefined;
 		}
+		// The judge must read the whole call: one too long to show it is not let through on a prefix.
+		const argumentChars = JSON.stringify(call.args ?? {}).length;
+		if (argumentChars > CALL_CHARS) {
+			logger.warn("tool guard refused a call too long to judge", { tool: tool.name, chars: argumentChars });
+			return `The tool guard did not run this call: its arguments are ${argumentChars} characters, more than the ${CALL_CHARS} it can show the judge, and a call the judge cannot read whole is never let through. Split the work into smaller calls.`;
+		}
+		const directory = await tool.processDirectory?.(args).catch(() => undefined);
+		if (directory !== undefined && isDirectory(directory)) call.directory = directory;
 		const verdict = await this.#judge(call, messages, guardRequests(messages), cwd, signal);
 		if (!verdict) {
 			this.#endRefusals(toolCall.toolCallId);
@@ -1048,16 +563,10 @@ export class ToolGuard {
 			const deadline = signal ? AbortSignal.any([signal, timeout]) : timeout;
 			const authority = this.#host.settings.grantAuthority?.() ?? this.#host.settings;
 			const allowances = cfgToolGuardAllowances.get(authority)?.trim();
-			const command = call.toolName === "bash" ? stringArg(call.args, "command") : undefined;
-			const runIn = stringArg(call.args, "cwd");
-			// Resolved as bash resolves it (`~` expanded); a URL directory runs its process in the session's.
-			const urlCwd = runIn?.includes("://") === true;
-			const runDir = runIn && !urlCwd ? resolveToCwd(runIn, cwd) : cwd;
-			const scripts = command === undefined || urlCwd ? [] : scriptsRun(command, runDir);
-			const processDir = processDirectory(command, runIn, cwd);
-			const shown: JsonValue[] = [];
-			for (const file of scripts) shown.push({ path: file, content: await readScript(file) });
-			const consents = guardConsents(messages);
+			const processDir = call.directory ?? cwd;
+			// An extension may register its own `ask` and shape its results like the built-in's; only the built-in
+			// form shows the user anything, so only its answers are consents.
+			const consents = this.#host.isBuiltInTool("ask") ? guardConsents(messages) : [];
 			const state: Record<string, JsonValue> = {
 				session: guardSessionCut(messages) || "(empty)",
 				...(allowances ? { allowances } : {}),
@@ -1069,9 +578,8 @@ export class ToolGuard {
 					tool: call.toolName,
 					description: clip(call.description?.split("\n", 1)[0] ?? "", 300),
 					tier: call.tier,
-					arguments: clip(JSON.stringify(call.args ?? {}), CALL_CHARS),
+					arguments: JSON.stringify(call.args ?? {}),
 				},
-				...(shown.length > 0 ? { scripts: shown } : {}),
 			};
 			const pressure = await untilAborted(
 				deadline,

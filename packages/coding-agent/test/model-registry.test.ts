@@ -10,6 +10,7 @@ import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { resolveMaxContextWindow } from "@oh-my-pi/pi-catalog/compat/context-window";
 import { factoryDroidRegistry, resolveFactoryDroidPolicy } from "@oh-my-pi/pi-catalog/compat/factory-droid";
 import { toPiNativeModelSpec } from "@oh-my-pi/pi-catalog/discovery/pi-native";
+import { getBundledModelReferenceIndex, resolveModelReference } from "@oh-my-pi/pi-catalog/identity";
 import { writeModelCache } from "@oh-my-pi/pi-catalog/model-cache";
 import { fingerprintStaticModels } from "@oh-my-pi/pi-catalog/model-manager";
 import { resolveWireModelId } from "@oh-my-pi/pi-catalog/model-thinking";
@@ -1025,14 +1026,14 @@ describe("ModelRegistry", () => {
 				for (const id of ids) {
 					const model = initial.find("custom-thinking", id);
 					if (!model) throw new Error(`Expected custom-thinking/${id}`);
-					const capability = {
+					const enable = {
 						checkedAt: Date.now(),
 						format: "openai" as const,
 						efforts: [Effort.Medium],
 						observed: false,
 						attempts,
 					};
-					writeThinkingCapability(model, capability, dbPath);
+					writeThinkingCapability(model, { enable }, dbPath);
 				}
 
 				const restored = create(undefined, options);
@@ -1043,14 +1044,55 @@ describe("ModelRegistry", () => {
 				const plain = restored.find("custom-thinking", "authored-plain");
 				expect(plain?.reasoning).toBe(false);
 				expect(plain?.thinking).toBeUndefined();
+				// Known ladders on this unknown host keep their tiers, narrowed to the ones the host accepted.
 				expect(restored.find("custom-thinking", "authored-ladder")?.thinking?.efforts).toEqual(
 					ladder.thinking.efforts,
 				);
-				expect(restored.find("custom-thinking", "gpt-5")?.thinking).toEqual(
-					initial.find("custom-thinking", "gpt-5")?.thinking,
-				);
+				const gpt5 = initial.find("custom-thinking", "gpt-5")?.thinking;
+				if (!gpt5) throw new Error("Expected the catalog gpt-5 ladder");
+				expect(restored.find("custom-thinking", "gpt-5")?.thinking).toEqual({ ...gpt5, efforts: [Effort.Medium] });
 			},
 		);
+
+		test("probes thinking controls only for untyped custom hosts and projects a learned off switch", () => {
+			const deepseek = "deepseek-ai/DeepSeek-V4.1-Flash";
+			writeConfig({
+				"hosted-deepseek": customProvider("openai-completions", "https://hosted-app.example/v1", deepseek),
+				"hosted-typed": {
+					...customProvider("openai-completions", "https://hosted-app.example/v1", deepseek),
+					type: "sglang",
+				},
+				"hosted-configured": customProvider("openai-completions", "https://hosted-app.example/v1", {
+					id: deepseek,
+					compat: { reasoningDisableMode: "none-effort" },
+				}),
+			});
+			const initial = create();
+			const unknown = initial.find("hosted-deepseek", deepseek);
+			if (!unknown) throw new Error(`Expected hosted-deepseek/${deepseek}`);
+			expect(unknown.thinking).toMatchObject({
+				efforts: [Effort.Low, Effort.High, Effort.Max],
+				dialectUnverified: true,
+			});
+			expect(resolvedCompat(unknown)?.reasoningDisableMode).toBe("lowest-effort");
+			expect(initial.find("hosted-typed", deepseek)?.thinking?.dialectUnverified).toBeUndefined();
+			expect(initial.find("hosted-configured", deepseek)?.thinking?.dialectUnverified).toBeUndefined();
+
+			writeThinkingCapability(
+				unknown,
+				{
+					disable: {
+						checkedAt: Date.now(),
+						mode: "chat-template-thinking-false",
+						attempts: [{ mode: "chat-template-thinking-false", accepted: true, observed: false }],
+					},
+				},
+				cacheDb,
+			);
+			const learned = create().find("hosted-deepseek", deepseek);
+			expect(resolvedCompat(learned)?.reasoningDisableMode).toBe("chat-template-thinking-false");
+			expect(learned?.thinking).toEqual(unknown.thinking);
+		});
 
 		test("custom rows keep explicit thinking verbatim; overrides replace it but keep catalog prefix binding", () => {
 			const customThinking: ThinkingConfig = { mode: "anthropic-adaptive", efforts: [Effort.Minimal, Effort.High] };
@@ -1247,6 +1289,28 @@ describe("ModelRegistry", () => {
 			expect(builtin?.omitMaxOutputTokens).toBe(true);
 			expect(builtin?.maxTokens).toBeGreaterThan(0);
 			expect(registry.find("ollama", glm.id)).toMatchObject({ omitMaxOutputTokens: true, maxTokens: 202752 });
+		});
+
+		test("custom models borrow reasoning-effort pins only from a same-provider reference", () => {
+			const id = "kimi-k2.7-code";
+			const reference = resolveModelReference(id, getBundledModelReferenceIndex());
+			expect(reference?.provider).toBe("fireworks");
+			expect(reference?.compatConfig).toMatchObject({ supportsReasoningEffort: false });
+			const custom = (provider: string) =>
+				finalizeCustomModel(
+					{
+						id,
+						provider,
+						api: "openai-completions",
+						baseUrl: "https://gw.example/v1",
+						reasoning: true,
+						compat: { thinkingFormat: "openai" },
+					},
+					{ useDefaults: true },
+				).compatConfig;
+			// A gateway serving the same id decides for itself whether it accepts `reasoning_effort`.
+			expect(custom("my-gateway")).not.toHaveProperty("supportsReasoningEffort");
+			expect(custom("fireworks")).toMatchObject({ supportsReasoningEffort: false });
 		});
 
 		test("an api change moves a custom model to a kind the new api serves and keeps one it still serves", () => {
@@ -1912,7 +1976,14 @@ describe("ModelRegistry", () => {
 				model: "provider-compact",
 			};
 			const cached = row("cached-compact-proxy", "cached-compact-model", "openai-responses", base);
-			writeModelCache("cached-compact-proxy:openai-models-list-context-v9", Date.now(), [cached], true, "", cacheDb);
+			writeModelCache(
+				"cached-compact-proxy:openai-models-list-context-v10",
+				Date.now(),
+				[cached],
+				true,
+				"",
+				cacheDb,
+			);
 			const provider = { ...discoveryProvider("openai-models-list", base, "openai-responses"), remoteCompaction };
 			const registry = create({ "cached-compact-proxy": provider });
 			expect(registry.find("cached-compact-proxy", cached.id)?.remoteCompaction).toEqual(remoteCompaction);
@@ -1944,10 +2015,10 @@ describe("ModelRegistry", () => {
 			expect(providerModels(registry, provider)).toHaveLength(0);
 		});
 
-		test("restores LiteLLM backend session policy from rich-v10 alias rows without changing their API", () => {
+		test("restores LiteLLM backend session policy from rich-v11 alias rows without changing their API", () => {
 			const baseUrl = "http://litellm-proxy.example:4000/v1";
 			const cached = row("litellm-proxy", "minimax/minimax-m3", "openai-responses", baseUrl, { name: "MiniMax-M3" });
-			writeModelCache("litellm-proxy:litellm-rich-v10", Date.now(), [cached], true, "", cacheDb);
+			writeModelCache("litellm-proxy:litellm-rich-v11", Date.now(), [cached], true, "", cacheDb);
 			const registry = create({ "litellm-proxy": discoveryProvider("litellm", baseUrl) });
 			const model = registry.find("litellm-proxy", cached.id);
 			expect(model).toMatchObject({ name: "MiniMax-M3", api: "openai-responses", providerType: "litellm" });

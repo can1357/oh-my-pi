@@ -90,8 +90,8 @@ export function transcriptFocus(root: UiNode): UiNode {
 	return editor === root ? layerContent(root) : editor;
 }
 
-/** Tern's rewind page: the replayed turns are its `main`, the bar (the last child) docks under them. */
-export const REWIND_PAGE: PageProps = { role: "omp.rewind", dock: 1 };
+/** Tern's rewind page: the replayed turns are its `main`; the branch map and the bar (the last child) dock under them. */
+export const REWIND_PAGE: PageProps = { role: "omp.rewind", dock: 2 };
 
 /** The bar a page layer docks (its last child), else the layer. */
 export function layerDock(root: UiNode): UiNode {

@@ -142,6 +142,17 @@ describe("discoverAgents", () => {
 			expect(await warm.load(file, "project")).toEqual(original);
 			expect(parse).not.toHaveBeenCalled();
 
+			// The cache signature includes ctimeNs. The same-size edit only shows up
+			// through ctime, so wait until the clock has ticked past the ctime baked
+			// into the persisted signature before making the edit.
+			const signedStat = await fs.stat(file, { bigint: true });
+			for (let i = 0; i < 500; i++) {
+				await fs.utimes(file, mtime, mtime);
+				if ((await fs.stat(file, { bigint: true })).ctimeNs !== signedStat.ctimeNs) break;
+				await Bun.sleep(2);
+			}
+			expect((await fs.stat(file, { bigint: true })).ctimeNs).not.toBe(signedStat.ctimeNs);
+
 			await Bun.write(file, OMP_AGENT_MD.replace("You are", "You use"));
 			await fs.utimes(file, mtime, mtime);
 			const edited = createAgentFileCache(snapshot);

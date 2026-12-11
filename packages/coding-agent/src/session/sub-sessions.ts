@@ -112,6 +112,22 @@ export async function listSubSessionFiles(sessionFile: string, scope: SubSession
 	return found;
 }
 
+/**
+ * Whether a file name in the folder of a session or subagent names a child transcript that
+ * {@link listSubSessionFiles} reads under `scope`: a `.jsonl` name (or `.jsonl.gz` with
+ * `includeCompressed`) that holds no `.bak` and, unless `includeAdvisors`, is no advisor transcript.
+ */
+export function isSubSessionTranscriptName(name: string, scope: SubSessionScope = {}): boolean {
+	const compressed = name.endsWith(".jsonl.gz");
+	if (compressed && !scope.includeCompressed) return false;
+	const transcriptName = compressed ? name.slice(0, -3) : name;
+	return (
+		transcriptName.endsWith(".jsonl") &&
+		!name.includes(".bak") &&
+		(scope.includeAdvisors === true || !isAdvisorTranscriptName(transcriptName))
+	);
+}
+
 /** Decompress archives before handing their JSONL to the central session parser. */
 async function loadCollectedSession(file: string): Promise<SessionLoadResult | null> {
 	if (!file.endsWith(".jsonl.gz")) return loadSessionFile(file);
@@ -144,15 +160,9 @@ async function listSubSessionDir(
 		else if (dirent.isDirectory()) childDirectories.add(dirent.name);
 	}
 	for (const name of [...fileNames].sort()) {
+		if (!isSubSessionTranscriptName(name, scope)) continue;
 		const compressed = name.endsWith(".jsonl.gz");
-		if (compressed && !scope.includeCompressed) continue;
 		const transcriptName = compressed ? name.slice(0, -3) : name;
-		if (
-			!transcriptName.endsWith(".jsonl") ||
-			name.includes(".bak") ||
-			(!scope.includeAdvisors && isAdvisorTranscriptName(transcriptName))
-		)
-			continue;
 		// A live transcript wins over an archive of the same session during gc.
 		if (compressed && fileNames.has(transcriptName)) continue;
 		const agentId = transcriptName.slice(0, -6);

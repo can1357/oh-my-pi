@@ -144,30 +144,15 @@ provider "xai-oauth" {
 		family "grok" {
 			// SuperGrok shares the paid /v1/responses dialect: encrypted reasoning
 			// is requested and replayed, and history keeps native reasoning items.
+			// Which rows take the effort dial is Grok lineage (classes/xai.kdl).
 			filter-reasoning-history #false
 			include-encrypted-reasoning #true
-			reasoning-effort-map {
-				minimal "low"
-				xhigh "high"
-				max "high"
-			}
 			supports-image-detail-original #false
 			supports-reasoning-summary #false
 			thinking-mode "effort"
-			revision ">=0.1 <4.3" {
-				omit-reasoning-effort #true
-			}
-			revision ">=4.3 <4.20" {
-				omit-reasoning-effort #false
-				supports-reasoning-effort #true
-			}
 		}
 	}
-	// residue: taxonomy ranks and exact globs do not isolate these models.
-	models "*reasoning" "grok-build" {
-		omit-reasoning-effort #true
-		supports-reasoning-effort #false
-	}
+	// OAuth probes accept the full ladder on Composer, unlike the rest of Grok.
 	models "grok-composer-2.5-fast" {
 		omit-reasoning-effort #false
 		supports-reasoning-effort #true
@@ -176,16 +161,5 @@ provider "xai-oauth" {
 			minimal "minimal"
 			xhigh "xhigh"
 		}
-	}
-	// xhigh-capable SKUs keep xhigh unmapped.
-	models "grok-4.6*" "grok-4.7*" "grok-4.20-multi-agent*" priority=1 {
-		reasoning-effort-map {
-			minimal "low"
-		}
-	}
-	// residue: taxonomy ranks and exact globs do not isolate these models.
-	models "grok-4.20-multi-agent-0309" {
-		omit-reasoning-effort #false
-		supports-reasoning-effort #true
 	}
 }

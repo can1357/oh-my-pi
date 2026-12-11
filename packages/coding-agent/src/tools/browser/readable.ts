@@ -42,12 +42,38 @@ const ELEMENT_NODE = 1;
 const TEXT_NODE = 3;
 
 /**
+ * Whether an element is hidden by its own attributes, as `renderHtml` (`hidden: "drop"`) judges it:
+ * `hidden`, `aria-hidden="true"`, or an inline `display: none` / `visibility: hidden`.
+ */
+function isHidden(el: DomNs.Element): boolean {
+	if (el.hasAttribute("hidden") || el.getAttribute("aria-hidden")?.trim().toLowerCase() === "true") return true;
+	const style = el.getAttribute("style");
+	if (!style) return false;
+	for (const declaration of style.split(";")) {
+		const colon = declaration.indexOf(":");
+		if (colon < 0) continue;
+		const property = declaration.slice(0, colon).trim().toLowerCase();
+		const value = declaration
+			.slice(colon + 1)
+			.split("!", 1)[0]!
+			.trim()
+			.toLowerCase();
+		if ((property === "display" && value === "none") || (property === "visibility" && value === "hidden")) {
+			return true;
+		}
+	}
+	return false;
+}
+
+/**
  * Text of a subtree with line breaks where the document has block boundaries. As in
  * `innerText`, `<p>` also leaves a blank line, `<br>` is one line break, and table cells
  * are tab-separated. Whitespace outside `<pre>` is collapsed the way a renderer collapses it;
  * `<pre>` keeps its indentation and blank lines. A raw-text root (`<script>`,
  * `<template>`, …) returns its text as is. Only trailing whitespace is trimmed,
- * so a leading empty-cell tab keeps the first row's columns aligned.
+ * so a leading empty-cell tab keeps the first row's columns aligned. Below the root,
+ * hidden content is dropped the way `renderHtml` drops it: hidden elements, and all
+ * but the first `<summary>` of a closed `<details>`.
  */
 function blockText(root: DomNs.Element): string {
 	if (SKIP_TAGS.has(root.tagName.toUpperCase())) return (root.textContent ?? "").trimEnd();
@@ -85,7 +111,7 @@ function blockText(root: DomNs.Element): string {
 		}
 		if (node.nodeType !== ELEMENT_NODE) return;
 		const tag = (node as DomNs.Element).tagName.toUpperCase();
-		if (node !== root && SKIP_TAGS.has(tag)) return;
+		if (node !== root && (SKIP_TAGS.has(tag) || isHidden(node as DomNs.Element))) return;
 		if (tag === "BR") {
 			if (parts.length > 0) pendingBreaks++;
 			return;
@@ -98,7 +124,20 @@ function blockText(root: DomNs.Element): string {
 		}
 		const breaks = tag === "P" ? 2 : BLOCK_TAGS.has(tag) ? 1 : 0;
 		pendingBreaks = Math.max(pendingBreaks, breaks);
-		for (const child of node.childNodes) walk(child, pre || tag === "PRE");
+		const closedDetails = node !== root && tag === "DETAILS" && !(node as DomNs.Element).hasAttribute("open");
+		let summary = false;
+		for (const child of node.childNodes) {
+			if (closedDetails) {
+				// A closed `<details>` shows only its first summary.
+				const isSummary =
+					!summary &&
+					child.nodeType === ELEMENT_NODE &&
+					(child as DomNs.Element).tagName.toUpperCase() === "SUMMARY";
+				if (!isSummary) continue;
+				summary = true;
+			}
+			walk(child, pre || tag === "PRE");
+		}
 		pendingBreaks = Math.max(pendingBreaks, breaks);
 	};
 	walk(root, root.parentElement?.closest("pre") != null);
@@ -107,9 +146,9 @@ function blockText(root: DomNs.Element): string {
 
 /**
  * Extract readable content from raw HTML.
- * Tries Readability (article-isolation scoring) first, then falls back to a
- * CSS selector chain over the same pre-parsed DOM. Returns null if neither
- * path yields usable content.
+ * Tries Readability (article-isolation scoring) first. A page it finds no article in is rendered whole;
+ * otherwise, and for a `selector`, a CSS selector chain over the same pre-parsed DOM is the fallback.
+ * Returns null if no path yields usable content.
  */
 export async function extractReadableFromHtml(
 	html: string,
@@ -141,6 +180,13 @@ export async function extractReadableFromHtml(
 				options,
 			);
 			if (result) return result;
+		} else {
+			// Readability consumes the document it parses and, finding no article, leaves its body empty. The
+			// page's visible content then comes from the HTML renderer, whose hidden-content policy it applies;
+			// a filter or outline renders it in `toReadableResult` instead.
+			const plain = format === "text" && !options.filter && !options.outline;
+			const text = plain ? markdownToPlainText(await renderHtml(html, { mode: "full" })) : undefined;
+			return await toReadableResult(url, format, text, () => html, { title: document.title }, options);
 		}
 	}
 
@@ -156,7 +202,8 @@ export async function extractReadableFromHtml(
 	for (const el of candidates) {
 		if (!el) continue;
 		const innerHTML = el.innerHTML?.trim();
-		const textContent = format === "text" ? blockText(el) : el.textContent?.trim();
+		// Block text for markdown too: it is the emptiness check and excerpt, so hidden content must not count.
+		const textContent = blockText(el);
 		if (!innerHTML || !textContent) continue;
 		const meta = { title: document.title, excerpt: textContent.slice(0, 240) };
 		const result = await toReadableResult(url, format, textContent, () => innerHTML, meta, options);
@@ -222,7 +269,7 @@ async function toReadableResult(
 	let content = text;
 	// Unfiltered plain text is `text` itself; rendering Markdown would only repeat its emptiness check.
 	if (format === "markdown" || options.filter || options.outline) {
-		content = normalize(await renderHtml(htmlContent() ?? "", { mode: "full" })) ?? text;
+		content = normalize(await renderHtml(htmlContent() ?? "", { mode: "full" }));
 		if (content && options.filter) content = normalize(filterMarkdownSections(content, options.filter));
 		if (content && options.outline) {
 			// Keep only heading lines, preserving their levels.
