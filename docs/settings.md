@@ -371,7 +371,7 @@ Overlay paths are resolved relative to the process working directory (and `~` is
 
 ## Path-scoped arrays
 
-Five array settings — `enabledModels`, `disabledProviders`, `bash.patterns`, `bashInterceptor.patterns`, and `toolInterceptor.rules` — accept path-scoped entries in addition to unscoped entries, so a single global config can behave differently per directory without maintaining separate `<repo>/.omp/config.yml` files:
+Six array settings — `enabledModels`, `disabledModels`, `disabledProviders`, `bash.patterns`, `bashInterceptor.patterns`, and `toolInterceptor.rules` — accept path-scoped entries in addition to unscoped entries, so a single global config can behave differently per directory without maintaining separate `<repo>/.omp/config.yml` files:
 
 ```yaml
 enabledModels:
@@ -407,7 +407,7 @@ Accepted **path** keys (any of them, combined): `path`, `paths`, `pathPrefix`, `
 
 Accepted **value** keys:
 
-- `models` (for `enabledModels`), `providers` (for `disabledProviders`), `patterns` (for `bash.patterns` and `bashInterceptor.patterns`), or `rules` (for `toolInterceptor.rules`)
+- `models` (for `enabledModels`/`disabledModels`), `providers` (for `disabledProviders`), `patterns` (for `bash.patterns` and `bashInterceptor.patterns`), or `rules` (for `toolInterceptor.rules`)
 - `values` or `items` (for any path-scoped setting)
 
 For `bash.patterns`, `bashInterceptor.patterns`, and `toolInterceptor.rules`, a scoped entry may wrap a list under `patterns` (for `bash.patterns` and `bashInterceptor.patterns`), `rules` (for `toolInterceptor.rules`), `values`, or `items`, carry the rule fields itself (`{ path, match, approval }` or `{ path, tools, pattern, message }`), or both; inside its scope it contributes its own rule first, then the listed rules in order. Listed rules may be path-scoped themselves, narrowing the outer scope. An entry whose path keys hold no string (for example `path: ~`, which YAML reads as null; quote it as `"~"` for your home directory) is not scoped and applies everywhere. When `bashInterceptor.patterns` or `toolInterceptor.rules` contains only path-scoped entries, the built-in rules still apply after any matching scoped rules; one unscoped rule in that list makes it replace the built-ins, but rules a project or `--config` overlay prepends onto it do not. Malformed `toolInterceptor.rules` entries (including nested-list containers without a usable path scope) fail settings validation; for the other settings, malformed scoped entries are ignored. Path scoping is resolved **after** the layer merge, so it reads the final effective array for the active working directory.
@@ -558,6 +558,7 @@ Existing configs are migrated automatically when loaded. Retired backend selecto
 | `modelProviderOrder`   | array   | `[]`                        | Preferred provider order when a model id is ambiguous.                                                                                                                                                                                                                                                                                                  |
 | `cycleOrder`           | array   | `["smol","default","slow"]` | Chat roles cycled by the model switcher.                                                                                                                                                                                                                                                                                                                |
 | `enabledModels`        | array   | `[]`                        | Allow-list of models; supports [path-scoped entries](#path-scoped-arrays). Empty means all available models.                                                                                                                                                                                                                                            |
+| `disabledModels`       | array   | `[]`                        | Deny-list of models; supports [path-scoped entries](#path-scoped-arrays). Same selector syntax as `enabledModels`, evaluated in order — a `!`-prefixed pattern re-enables. Takes precedence over `enabledModels`. |
 | `disabledProviders`    | array   | `[]`                        | Disabled model/discovery providers; supports [path-scoped entries](#path-scoped-arrays). See [above](#provider-and-source-disabling).                                                                                                                                                                                                                   |
 | `includeModelInPrompt` | boolean | `true`                      | Include the active model name in the system prompt.                                                                                                                                                                                                                                                                                                     |
 

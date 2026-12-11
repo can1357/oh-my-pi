@@ -53,13 +53,16 @@ import { formatModelSelectorValue, MAX_THINKING_SUFFIX_OPTIONS, splitThinkingSuf
 import { registerDebugSignal } from "./debug/debug-request";
 import { type ConfiguredThinkingLevel, sanitizeDisplayWarnings } from "./utils/render-utils";
 import {
+	disabledModelPatterns,
 	disabledProviderIds,
 	expandRoleAlias,
+	formatModelString,
 	formatModelStringWithRouting,
 	getModelMatchPreferences,
 	modelSelectorProviderHint,
 	resolveCliModel,
 	resolveConfiguredModelPatterns,
+	resolveDisabledModelKeys,
 	resolveModelRoleValue,
 	resolveModelScope,
 	type ScopedModel,
@@ -1592,6 +1595,17 @@ export async function buildSessionOptions(
 		const exact = provider
 			? tryResolveExplicitProviderCliModel(parsed.provider, selector, modelRegistry, disabledProviders)
 			: undefined;
+		// The explicit fast path bypasses resolveCliModel's denylist check; refuse a disabled pin here too.
+		if (
+			exact?.model &&
+			resolveDisabledModelKeys([exact.model], disabledModelPatterns(activeSettings), activeSettings).has(
+				formatModelString(exact.model),
+			)
+		) {
+			exitWithError(
+				`Model "${formatModelString(exact.model)}" is disabled by disabledModels. Remove the matching pattern from disabledModels to use "${selector}".`,
+			);
+		}
 		// A slash can also belong to a flat id (an aggregator roster): only an exact provider-local winner skips the fallback.
 		if (!exact) await hydrateModelCaches();
 		const resolved =
@@ -1607,6 +1621,9 @@ export async function buildSessionOptions(
 		// Deferring a disabled pin to post-extension resolution would let it through (#13079).
 		if (resolved.disabledProvider !== undefined) {
 			exitWithError(resolved.error ?? `Provider "${resolved.disabledProvider}" is disabled.`);
+		}
+		if (resolved.disabledModel !== undefined) {
+			exitWithError(resolved.error ?? `Model "${resolved.disabledModel}" is disabled by disabledModels.`);
 		}
 		if ((resolved.configuredPatternIndex ?? 0) > 0) {
 			// Extensions may register an earlier configured role candidate.

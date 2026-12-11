@@ -10,6 +10,7 @@ import { parseModelString } from "@oh-my-pi/pi-coding-agent/config/model-selecto
 import {
 	expandRoleAlias,
 	extractExplicitThinkingSelector,
+	filterAvailableModelsByDisabledPatterns,
 	filterAvailableModelsByEnabledPatterns,
 	type ModelLookupRegistry,
 	parseModelPattern,
@@ -1449,6 +1450,88 @@ describe("filterAvailableModelsByEnabledPatterns", () => {
 		expect(resolveModelRoleValue(`amazon-bedrock/${PROFILE_ARN}`, scope).model?.id).toBe(PROFILE_ARN);
 		const haiku = "arn:aws:bedrock:us-east-2:123456789012:inference-profile/global.anthropic.claude-haiku-5-5";
 		expect(resolveModelRoleValue(`amazon-bedrock/${haiku}:max`, scope).model?.id).toBe(haiku);
+	});
+});
+
+describe("disabledModels filtering", () => {
+	const kiloFree = [
+		mk("kilo", "meta/muse-ember-1.1:free", { api: "openai-completions" }),
+		mk("kilo", "deepseek/deepseek-v4-flash:free", { api: "openai-completions" }),
+		mk("kilo", "deepseek/deepseek-v4-flash", { api: "openai-completions" }),
+	];
+	const routesOf = (models: Model<Api>[]) => models.map(model => route(model));
+	const MUSE_FREE = "kilo/meta/muse-ember-1.1:free";
+	const DEEPSEEK_PAID = "kilo/deepseek/deepseek-v4-flash";
+
+	test("returns every model when patterns is empty", () => {
+		expect(routesOf(filterAvailableModelsByDisabledPatterns(mockModels, []))).toEqual([SONNET, "openai/gpt-4o"]);
+	});
+
+	test("hides an exact model and keeps the rest in catalog order", () => {
+		expect(routesOf(filterAvailableModelsByDisabledPatterns(mockModels, [SONNET]))).toEqual(["openai/gpt-4o"]);
+	});
+
+	test("strips a :thinkingLevel suffix before matching", () => {
+		expect(routesOf(filterAvailableModelsByDisabledPatterns(mockModels, [`${SONNET}:high`]))).toEqual([
+			"openai/gpt-4o",
+		]);
+	});
+
+	test("hides every model matching a glob, keeps non-matching siblings", () => {
+		expect(routesOf(filterAvailableModelsByDisabledPatterns(kiloFree, ["kilo/*:free"]))).toEqual([DEEPSEEK_PAID]);
+	});
+
+	test("a negation re-enables an exact model hidden by an earlier glob", () => {
+		expect(routesOf(filterAvailableModelsByDisabledPatterns(kiloFree, ["kilo/*:free", `!${MUSE_FREE}`]))).toEqual([
+			MUSE_FREE,
+			DEEPSEEK_PAID,
+		]);
+	});
+
+	test("patterns are ordered: a later glob overrides an earlier negation", () => {
+		expect(routesOf(filterAvailableModelsByDisabledPatterns(kiloFree, [`!${MUSE_FREE}`, "kilo/*:free"]))).toEqual([
+			DEEPSEEK_PAID,
+		]);
+	});
+
+	test("resolves role aliases through settings", () => {
+		expect(routesOf(filterAvailableModelsByDisabledPatterns(mockModels, ["@slow"], roles({ slow: SONNET })))).toEqual(
+			["openai/gpt-4o"],
+		);
+	});
+
+	test("returns nothing when every model is disabled", () => {
+		expect(filterAvailableModelsByDisabledPatterns(mockModels, ["anthropic/*", "openai/*"])).toEqual([]);
+	});
+
+	test("disabledModels takes precedence over the enabledModels scope in the sync filter", () => {
+		const settings = Settings.isolated({ disabledModels: [SONNET] });
+		expect(routesOf(filterAvailableModelsByEnabledPatterns(mockModels, [SONNET, "openai/gpt-4o"], settings))).toEqual(
+			["openai/gpt-4o"],
+		);
+	});
+
+	test("resolveAllowedModels applies disabledModels with and without an enabledModels scope", async () => {
+		const disabledOnly = Settings.isolated({ disabledModels: ["kilo/*:free", `!${MUSE_FREE}`] });
+		expect(routesOf(await resolveAllowedModels(lookup(kiloFree), disabledOnly))).toEqual([MUSE_FREE, DEEPSEEK_PAID]);
+
+		const both = Settings.isolated({ enabledModels: ["kilo/**"], disabledModels: ["kilo/*:free"] });
+		expect(routesOf(await resolveAllowedModels(lookup(kiloFree), both))).toEqual([DEEPSEEK_PAID]);
+	});
+
+	test("an explicit CLI selector naming a disabled model is refused with a diagnostic", () => {
+		const settings = Settings.isolated({ disabledModels: [SONNET] });
+		const result = cli(SONNET, { settings });
+		expect(result.model).toBeUndefined();
+		expect(result.disabledModel).toBe(SONNET);
+		expect(result.error).toContain("disabledModels");
+	});
+
+	test("an explicit CLI selector re-enabled by a later negation still resolves", () => {
+		const settings = Settings.isolated({ disabledModels: ["anthropic/*", `!${SONNET}`] });
+		const result = cli(SONNET, { settings });
+		expect(route(result.model)).toBe(SONNET);
+		expect(result.error).toBeUndefined();
 	});
 });
 

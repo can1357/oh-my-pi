@@ -12,6 +12,7 @@ import { formatNumber, getProjectDir, isRecord } from "@oh-my-pi/pi-utils";
 import chalk from "@oh-my-pi/pi-utils/chalk";
 import type { ConfigError } from "../config/config-file";
 import { ModelRegistry } from "../config/model-registry";
+import { disabledModelPatterns, filterAvailableModelsByDisabledPatterns } from "../config/model-resolver";
 import { SKIPPED_MODELS_CONFIG_ENTRIES_STAGE } from "../config/models-config";
 import { setCommandConfigValuesEnabled } from "../config/resolve-config-value";
 import { Settings } from "../config/settings";
@@ -231,6 +232,8 @@ export interface RunModelsListingOptions {
 	disabledExtensionIds?: string[];
 	/** When true, exclude ambient factories and resolve only `additionalExtensionPaths`. */
 	disableExtensionDiscovery?: boolean;
+	/** Settings carrying `disabledModels`; the chat listing hides denied models like the picker does. */
+	settings?: Settings;
 }
 
 export async function runModelsListing(options: RunModelsListingOptions): Promise<void> {
@@ -276,7 +279,20 @@ export async function runModelsListing(options: RunModelsListingOptions): Promis
 				`${chalk.yellow(`Warning: ${provider} model discovery failed (${status}): ${detail}`)}\n`,
 			);
 		}
-		renderProviderModels(modelRegistry, action, options.pattern, options.json ?? false, options.kind ?? "chat");
+		const listingSource: ModelsListingSource = {
+			getAvailable: (kind?: ModelKind | "all") => {
+				const models = modelRegistry.getAvailable(kind);
+				return kind === undefined || kind === "chat"
+					? filterAvailableModelsByDisabledPatterns(
+							models,
+							disabledModelPatterns(options.settings),
+							options.settings,
+						)
+					: models;
+			},
+			getError: () => modelRegistry.getError(),
+		};
+		renderProviderModels(listingSource, action, options.pattern, options.json ?? false, options.kind ?? "chat");
 	} finally {
 		await emitSessionShutdownEvent(extensionRunner);
 	}
@@ -319,6 +335,7 @@ export async function runModelsCommand({ action, pattern, flags }: ModelsCommand
 			additionalExtensionPaths: flags.extensions ?? [],
 			settingsExtensions: cfgExtensions.get(settings),
 			disabledExtensionIds: cfgDisabledExtensions.get(settings),
+			settings,
 			disableExtensionDiscovery: Boolean(flags.noExtensions),
 		});
 	} finally {
