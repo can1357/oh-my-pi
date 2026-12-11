@@ -15,6 +15,10 @@ provider "subq" {
 	default-model "subq-savant-1.4"
 	env "SUBQ_API_KEY"
 	base-url "https://api.subq.ai/v1"
+	// Chat Completions takes images as inline base64 data URLs only; an
+	// http(s) `image_url` returns 400 `validation_error`. Keep mirror URLs off
+	// so the blob broker never swaps the inline payload for a remote link.
+	remote-image-urls #false
 	discovery label="SubQ"
 	// GET /v1/models lists the models the key can use. A successful fetch
 	// prunes the authored rows a key cannot call.

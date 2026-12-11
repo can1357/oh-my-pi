@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
+import { rejectsRemoteImageUrls } from "@oh-my-pi/pi-catalog/compat/remote-image-urls";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { resolveModelCacheProviderId, subqModelManagerOptions } from "@oh-my-pi/pi-catalog/provider-models";
@@ -121,6 +122,13 @@ describe("SubQ native provider", () => {
 			"subq-snap-1.3",
 			"subq-snap-latest",
 		]);
+	});
+
+	test("keeps image payloads inline instead of attaching a remote mirror URL", () => {
+		// SubQ Chat Completions returns 400 for an http(s) image_url; the blob
+		// broker must not replace the inline data URL.
+		expect(rejectsRemoteImageUrls(getBundledModel("subq", "subq-savant-1.4")!)).toBe(true);
+		expect(rejectsRemoteImageUrls(getBundledModel("subq", "subq-snap-1.3")!)).toBe(true);
 	});
 
 	test("bundles both current families and classifies Snap as the judge role", () => {
