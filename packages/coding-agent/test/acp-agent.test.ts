@@ -20,6 +20,7 @@ import { ExtensionRuntime } from "@oh-my-pi/pi-coding-agent/extensibility/extens
 import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
 import { buildSkillPromptMessage } from "@oh-my-pi/pi-coding-agent/extensibility/skills";
 import { resolveLocalUrlToPath } from "@oh-my-pi/pi-coding-agent/internal-urls";
+import { disposeLocalMcpHost } from "@oh-my-pi/pi-coding-agent/mcp/host/local";
 import * as oauthFlowModule from "@oh-my-pi/pi-coding-agent/mcp/oauth-flow";
 import {
 	ACP_BOOTSTRAP_RACE_GUARD_MS,
@@ -551,11 +552,13 @@ const fallbackAgentDir = path.join(getConfigRootDir(), "agent");
 
 afterEach(async () => {
 	vi.useRealTimers();
-	// Aborting the connection starts the agent's dispose; await it so MCP server children
-	// started in a test's cwd have exited: Windows cannot delete a directory a live process uses.
+	// Aborting the connection starts the agent's dispose; await it, then the in-process MCP host:
+	// a session's disconnect only releases its unit lease, and the host stops that unit's server
+	// (and any era probe) in the background. Windows cannot delete a directory a live process uses as cwd.
 	const closing = harnesses.splice(0);
 	for (const harness of closing) harness.abortController.abort();
 	await Promise.all(closing.map(harness => harness.agent.dispose()));
+	await disposeLocalMcpHost();
 	if (originalAgentDir) {
 		setAgentDir(originalAgentDir);
 	} else {
