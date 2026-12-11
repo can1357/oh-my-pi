@@ -912,7 +912,7 @@ export interface StreamOptions {
 	 * and that usage. Ends in an `error` event, sending nothing, when the
 	 * request has budget thinking, a forced `tool_choice`, or structured
 	 * output, which the endpoint rejects. Other providers ignore the flag and generate normally,
-	 * so callers gate it on `isPromptCachePrewarmSupported`.
+	 * so callers gate it on `promptCacheRefresh` returning "prewarm".
 	 */
 	prewarm?: boolean;
 }
@@ -1682,6 +1682,14 @@ export interface ToolResultMessage<TDetails = unknown> {
 	 * omitted from provider requests and token counts.
 	 */
 	collapsedAt?: number;
+	/**
+	 * Set when this result is the stub left behind by collapsing a paired
+	 * `toolCall` exchange: the call keeps an empty argument object and this
+	 * result carries a one-line note. Unlike `collapsedAt`, a stub still reaches
+	 * the provider — dropping it would orphan the kept `toolCall` — so it is
+	 * excluded from collapse planning without being hidden from the request.
+	 */
+	collapsedStub?: boolean;
 	/** Provider-native metadata required to faithfully replay this result. */
 	providerMetadata?: ToolResultProviderMetadata;
 	/**

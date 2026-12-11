@@ -104,6 +104,7 @@ import {
 } from "../eval/judgment-batch-events";
 import { onDownloadActivity } from "../downloads/activity";
 import { autosaveApprovedPlan, planSaveFileName } from "../plan-mode/plan-autosave";
+import { prePlanJournalData, readPrePlanJournalData } from "../plan-mode/journal";
 import { resolvePlanModelTransition } from "../plan-mode/model-transition";
 import planFilenamePrompt from "../prompts/system/plan-filename.md" with { type: "text" };
 import planModeApprovedPrompt from "../prompts/system/plan-mode-approved.md" with { type: "text" };
@@ -239,6 +240,7 @@ import {
 
 import type { VersionUpdate } from "./view-model/prompt/welcome";
 import type { HookSelectorSlider } from "./view-model/overlays/hook-selector";
+import type { RewindOpen } from "./view-model/overlays/rewind-selector";
 import {
 	type PlanReviewAnnotationState,
 	type PlanReviewOverlayChoice,
@@ -1893,6 +1895,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.hud.pills.onOpenAgents = () => this.showAgentHub();
 		this.hud.pills.onOpenJobs = () => this.showJobsSheet();
 		this.hud.jobs.onOpen = id => this.showJobsSheet(id);
+		this.hud.jobs.onCancel = id => this.session.cancelAsyncJob(id);
 		this.hud.subagents.onFocus = id => this.#focusSubagentFromHud(id);
 		this.hud.subagents.onToggle = () => this.#togglePinnedHudExpanded();
 		this.hud.queue.onEdit = () => this.handleDequeue();
@@ -3590,6 +3593,46 @@ export class InteractiveMode implements InteractiveModeContext {
 		return true;
 	}
 
+	/**
+	 * Esc on a turn whose model has not answered yet — no text, reasoning, or tool call:
+	 * withdraw it like a cancelled submission so its prompt returns to the editor. False once
+	 * any output exists, leaving the press to stop the turn the ordinary way.
+	 */
+	restoreUnstartedTurn(beforeAbort?: () => void): boolean {
+		if (this.focusedAgentId || this.collabGuest) return false;
+		if (!this.session.isStreaming || this.#turnProducedOutput()) return false;
+		beforeAbort?.();
+		void this.#selectorController.restoreUnstartedTurn();
+		return true;
+	}
+
+	/** Whether the running turn emitted any assistant content yet: text, reasoning, a tool call, an image. */
+	#turnProducedOutput(): boolean {
+		const hasOutput = (message: AgentMessage | null): boolean =>
+			message?.role === "assistant" &&
+			message.content.some(block => {
+				switch (block.type) {
+					case "text":
+						return block.text.trim().length > 0;
+					case "thinking":
+						return block.thinking.trim().length > 0;
+					case "fallback":
+						return false;
+					default:
+						return true;
+				}
+			});
+		const state = this.session.state;
+		if (hasOutput(state.streamMessage)) return true;
+		for (let i = state.messages.length - 1; i >= 0; i--) {
+			const message = state.messages[i]!;
+			if (message.role === "assistant") return hasOutput(message);
+			if (message.role === "toolResult") return true;
+			if (message.role === "user") return false;
+		}
+		return false;
+	}
+
 	/** Hand a prompt the session dropped before dispatch (never persisted) back to the editor. */
 	restoreDroppedPrompt(prompt: DroppedPrompt): void {
 		this.clearOptimisticUserMessage();
@@ -4634,27 +4677,20 @@ export class InteractiveMode implements InteractiveModeContext {
 		}
 		if (sessionContext.mode === "plan") {
 			const planFilePath = sessionContext.modeData?.planFilePath as string | undefined;
-			const prePlanModelIdentity = sessionContext.modeData?.prePlanModelIdentity;
-			const previousModel =
-				typeof prePlanModelIdentity === "string"
-					? resolveExactModelIdentity(prePlanModelIdentity, this.session.modelRegistry)
-					: undefined;
-			const prePlanThinkingLevel = parseConfiguredThinkingLevel(
-				typeof sessionContext.modeData?.prePlanThinkingLevel === "string"
-					? sessionContext.modeData.prePlanThinkingLevel
-					: undefined,
-			);
+			const prePlan = readPrePlanJournalData(sessionContext.modeData);
+			const previousModel = prePlan
+				? resolveExactModelIdentity(prePlan.identity, this.session.modelRegistry)
+				: undefined;
 			await this.#enterPlanMode({
 				planFilePath,
 				preserveRestoredModel: true,
-				previousModelState:
-					typeof prePlanModelIdentity === "string"
-						? {
-								...(previousModel ? { model: previousModel } : {}),
-								identity: prePlanModelIdentity,
-								thinkingLevel: prePlanThinkingLevel,
-							}
-						: undefined,
+				previousModelState: prePlan
+					? {
+							...(previousModel ? { model: previousModel } : {}),
+							identity: prePlan.identity,
+							thinkingLevel: prePlan.thinkingLevel,
+						}
+					: undefined,
 			});
 		}
 	}
@@ -4735,12 +4771,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			previous?.identity ?? (previous?.model ? formatModelStringWithRouting(previous.model) : undefined);
 		return {
 			planFilePath,
-			...(identity
-				? {
-						prePlanModelIdentity: identity,
-						...(previous?.thinkingLevel !== undefined ? { prePlanThinkingLevel: previous.thinkingLevel } : {}),
-					}
-				: {}),
+			...prePlanJournalData(identity ? { identity, thinkingLevel: previous?.thinkingLevel } : undefined),
 		};
 	}
 
@@ -4758,21 +4789,6 @@ export class InteractiveMode implements InteractiveModeContext {
 		} else {
 			await this.session.setModelTemporary(prev.model, prev.thinkingLevel);
 		}
-	}
-
-	/**
-	 * Idempotent post-compaction model transition for the plan-approval compact path (the deferred state is
-	 * consumed once). A failed compaction stays on the plan model: the context is intact.
-	 */
-	async #applyDeferredPlanModelTransition(
-		outcome: CompactionOutcome | undefined,
-		executionModel: ResolvedRoleModel | undefined,
-	): Promise<void> {
-		const deferredPrev = this.#planModePreviousModelState;
-		if (deferredPrev === undefined || outcome === "failed") return;
-		this.#planModePreviousModelState = undefined;
-		if (executionModel) await this.#applyPlanExecutionModel(executionModel);
-		else await this.#restorePlanPreviousModel(deferredPrev);
 	}
 
 	async #restorePrePlanToolPresentation(): Promise<void> {
@@ -5383,6 +5399,18 @@ export class InteractiveMode implements InteractiveModeContext {
 		// Silence the abort the compaction transition raises; the `finally` clears the flag on every outcome.
 		if (options.compactBeforeExecute) this.session.markPlanInternalAbortPending();
 		let compactOutcome: CompactionOutcome | undefined;
+		// One-shot post-compaction model transition: the picked tier, else the deferred pre-plan restore. A failed
+		// compaction stays on the plan model (the context is intact). The tier applies even when plan mode
+		// recorded no pre-plan model, e.g. without a plan role (#22392).
+		let modelTransitioned = false;
+		const transitionModel = async (outcome: CompactionOutcome | undefined): Promise<void> => {
+			if (modelTransitioned || outcome === "failed") return;
+			modelTransitioned = true;
+			const deferredPrev = this.#planModePreviousModelState;
+			this.#planModePreviousModelState = undefined;
+			if (options.executionModel) await this.#applyPlanExecutionModel(options.executionModel);
+			else if (deferredPrev) await this.#restorePlanPreviousModel(deferredPrev);
+		};
 		try {
 			await this.#tearDownPlanMode({ deferModelRestore: options.compactBeforeExecute === true });
 
@@ -5404,12 +5432,10 @@ export class InteractiveMode implements InteractiveModeContext {
 				// `internalGuidance`, not `customInstructions`, which extensions read as user focus (#4359).
 				const readerModel =
 					options.executionModel?.model ?? this.#planModePreviousModelState?.model ?? this.session.model;
-				compactOutcome = await this.handleCompactCommand(
-					undefined,
-					undefined,
-					outcome => this.#applyDeferredPlanModelTransition(outcome, options.executionModel),
-					{ internalGuidance: compactionPrompt, readerModel },
-				);
+				compactOutcome = await this.handleCompactCommand(undefined, undefined, transitionModel, {
+					internalGuidance: compactionPrompt,
+					readerModel,
+				});
 			}
 		} finally {
 			this.session.clearPlanInternalAbortPending();
@@ -5452,7 +5478,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		// Idempotent re-run of the compact path's before-flush transition (covers compaction never running); a
 		// cancelled compaction still leaves the plan model, only the approval stands.
 		if (options.compactBeforeExecute) {
-			await this.#applyDeferredPlanModelTransition(compactOutcome, options.executionModel);
+			await transitionModel(compactOutcome);
 		} else {
 			await this.#applyPlanExecutionModel(options.executionModel);
 		}
@@ -7793,8 +7819,8 @@ export class InteractiveMode implements InteractiveModeContext {
 		return this.#selectorController.showPluginSelector(mode);
 	}
 
-	showUserMessageSelector(startAt?: string): Promise<void> {
-		return this.#selectorController.showUserMessageSelector(startAt);
+	showUserMessageSelector(options?: RewindOpen): Promise<void> {
+		return this.#selectorController.showUserMessageSelector(options);
 	}
 
 	showCopySelector(): Promise<void> {

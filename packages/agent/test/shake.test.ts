@@ -12,7 +12,7 @@ import {
 	shakeRegionKey,
 } from "@oh-my-pi/pi-agent-core/compaction";
 import { matchesShakenText } from "@oh-my-pi/pi-utils/shake-text";
-import type { AssistantMessage, ImageContent, TextContent } from "@oh-my-pi/pi-ai";
+import type { AssistantMessage, ImageContent, TextContent, ToolResultMessage } from "@oh-my-pi/pi-ai";
 import { convertMessageToLlm } from "../src/compaction/messages";
 import { createAssistantMessage } from "./helpers";
 import { messageEntry, toolResult } from "./helpers/uagent2";
@@ -207,7 +207,9 @@ describe("planProgressiveShake", () => {
 				type: "toolCall",
 				id: "e1",
 				name: "edit",
-				arguments: { input: '@@:open "src/app.ts"\n@@:find\nold\n@@:rep\n*** Edit File: src/other.ts\n\\@@:open src/other.ts' },
+				arguments: {
+					input: '@@:open "src/app.ts"\n@@:find\nold\n@@:rep\n*** Edit File: src/other.ts\n\\@@:open src/other.ts',
+				},
 			},
 		]);
 		const editRes = toolResult("edit", multilineOutput("edit-ok", 60), { toolCallId: "e1" });
@@ -348,8 +350,11 @@ describe("planProgressiveShake", () => {
 			]),
 		);
 		const criticalTokens = tokenizer.countMessage(entries[0].message) + tokenizer.countMessage(entries[1].message);
-		// Tight target fits the critical turn verbatim + collapsed 1-line stubs, but NOT 11 uncollapsed pairs.
-		const targetTokens = criticalTokens + 150;
+		// Headroom for the critical turn plus the stub pairs a collapse leaves
+		// behind: the emptied `toolCall` and the one-line note in its result. Below
+		// this the plan cannot reach the target without eating the critical turn,
+		// which is exactly what the pricing fix prevents.
+		const targetTokens = criticalTokens + 200;
 		const plan = planProgressiveShake(entries, tokenizer, cfg({ targetTokens }), { scores, artifactId: "8" });
 
 		expect(plan.items.some(i => i.region.kind === "toolExchange" && i.level === "collapse")).toBe(true);
@@ -357,19 +362,46 @@ describe("planProgressiveShake", () => {
 		expect(plan.items.some(i => i.region.entry === entries[1])).toBe(false);
 
 		applyShakeRegions(plan.items);
-		// Every collapsed toolResult drops out of convertMessageToLlm and counts as 0 tokens,
-		// and its paired toolCall block was removed from the assistant message.
+		// Every collapsed exchange becomes a stub pair: the toolCall block stays
+		// (arguments elided), the tool result carries the note in harness voice,
+		// and no `[collapsed ...]` text lands in the assistant message (#22412).
 		const collapsedItems = plan.items.filter(i => i.region.kind === "toolExchange");
 		expect(collapsedItems.length).toBeGreaterThan(0);
 		for (const item of collapsedItems) {
 			const region = item.region;
 			if (region.kind !== "toolExchange") continue;
-			const tr = region.entry.message;
-			expect(convertMessageToLlm(tr)).toBeUndefined();
-			expect(tokenizer.countMessage(tr)).toBe(0);
+			const tr = region.entry.message as ToolResultMessage;
+			const llm = convertMessageToLlm(tr);
+			expect(llm).toBeDefined();
+			expect(tr.collapsedStub).toBe(true);
+			const trText = (tr.content.find(b => b.type === "text") as TextContent | undefined)?.text ?? "";
+			expect(trText).toContain(`[collapsed 1 tool call (${region.toolName})`);
 			const asst = region.assistantEntry.message as AssistantMessage;
-			expect(asst.content.some(b => b.type === "toolCall" && b.id === region.toolCallId)).toBe(false);
-			expect(asst.content.some(b => b.type === "text" && b.text.includes("[collapsed "))).toBe(true);
+			const callBlock = asst.content.find(b => b.type === "toolCall" && b.id === region.toolCallId);
+			expect(callBlock).toBeDefined();
+			if (callBlock?.type === "toolCall") {
+				expect(Object.keys(callBlock.arguments)).toHaveLength(0);
+			}
+			expect(asst.content.some(b => b.type === "text" && b.text.includes("[collapsed "))).toBe(false);
 		}
+
+		// The stub pair survives the collapse, so the plan must still fit the budget
+		// it was priced against. One collapse's survivor cost is the tolerance:
+		// the planner prices a call at an estimate (`+14` on top of the rendered
+		// arguments), not at the provider's count of the real block.
+		let measured = 0;
+		for (const entry of entries) measured += tokenizer.countMessage(entry.message);
+		expect(measured).toBeLessThanOrEqual(targetTokens + 30);
+		expect(plan.tokensAfter).toBeLessThanOrEqual(targetTokens);
+
+		// A second pass must treat the stubs as already collapsed instead of
+		// re-collapsing them for phantom savings: none of the pairs collapsed above
+		// may come back as a candidate.
+		const collapsedIds = new Set(collapsedItems.map(i => (i.region as { toolCallId: string }).toolCallId));
+		const secondPass = collectAllShakeRegions(entries, tokenizer, cfg({ targetTokens: 1 }));
+		const reappeared = secondPass.filter(
+			region => region.kind === "toolExchange" && collapsedIds.has(region.toolCallId),
+		);
+		expect(reappeared).toHaveLength(0);
 	});
 });

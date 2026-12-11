@@ -45,6 +45,7 @@ import {
 } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { schemaDefinesProperty } from "@oh-my-pi/pi-ai/utils/schema/json-schema-validator";
 import { stamp } from "@oh-my-pi/pi-ai/utils/schema/stamps";
+import { allowsForcedToolChoice } from "@oh-my-pi/pi-ai/utils/tool-choice";
 import {
 	createHarmonyAuditEvent,
 	detectHarmonyLeakInAssistantMessage,
@@ -856,6 +857,7 @@ async function emitTurnEnd(
 		toolResults,
 		additionalMessages: [],
 		willContinue: false,
+		continuesTurn: false,
 		...context,
 	});
 }
@@ -1603,7 +1605,9 @@ async function runLoopBody(
 						streamFn,
 						harmonyRetryAttempt,
 						hostToolChoice,
-						softRequirementState.forcedToolChoice,
+						softRequirementState.forcedToolChoice && allowsForcedToolChoice(preparedProviderCall.model)
+							? softRequirementState.forcedToolChoice
+							: undefined,
 						preparedProviderCall,
 						() => {
 							if (config.isUndeliveredQueuedMessage) signal?.throwIfAborted();
@@ -1798,14 +1802,17 @@ async function runLoopBody(
 				const toolResults: ToolResultMessage[] = [];
 				const additionalMessages: AgentMessage[] = [];
 				let unresolvedToolCallIds: string[] | undefined;
+				// Whether the next request is the rest of this turn, not a new one: the forced call of a soft
+				// tool requirement, the continuation of a tool call cut at the output limit, a `pause_turn`
+				// reply (with or without tool calls that ran), or the nudge after a tool call leaked as text.
+				let continuesTurn = false;
 				if (softNonCompliant && softRequiredTool !== undefined) {
 					SpeculativeOperationCoordinator.discardForMessage(message, "soft tool requirement deferred execution");
 					// A soft-required tool is pending but the model called something else
 					// (or yielded). Do NOT execute the detour — pair each call with a
-					// skipped result and force the required tool next turn. This is the
-					// only turn that changes toolChoice; a model that complies with the
-					// reminder pays no message-cache invalidation. Re-engage so the loop
-					// never yields while the requirement is unmet.
+					// skipped result and retry with a forced choice when supported. A model
+					// that complies with the reminder pays no message-cache invalidation.
+					// Re-engage so the loop never yields while the requirement is unmet.
 					for (const toolCall of toolCalls) {
 						// A call to the required tool that fails `satisfies` already did what the
 						// generic notice asks; give it the host's notice naming the invocation needed.
@@ -1835,12 +1842,13 @@ async function runLoopBody(
 					// tail, which would run the calls the gate just refused.
 					if (softRequirementState.escalations >= MAX_SOFT_TOOL_ESCALATIONS) {
 						throw new AgentLoopError(
-							`Soft tool requirement '${softRequiredTool}' was not satisfied after ${MAX_SOFT_TOOL_ESCALATIONS} forced turns; aborting to avoid an unbounded force loop.`,
+							`Soft tool requirement '${softRequiredTool}' was not satisfied after ${MAX_SOFT_TOOL_ESCALATIONS} retries; aborting to avoid an unbounded retry loop.`,
 						);
 					}
 					softRequirementState.forcedToolChoice = { type: "tool", name: softRequiredTool };
 					softRequirementState.escalations++;
 					hasMoreToolCalls = true;
+					continuesTurn = true;
 				} else if (hasMoreToolCalls) {
 					const executionResult = await executeToolCalls(
 						currentContext,
@@ -1894,6 +1902,7 @@ async function runLoopBody(
 					}
 					if (message.stopReason === "length" && toolResults.length > 0 && !deadlinePassed) {
 						hasMoreToolCalls = true;
+						continuesTurn = true;
 					}
 				}
 
@@ -1906,6 +1915,8 @@ async function runLoopBody(
 				if (toolCalls.length > 0) {
 					pausedTurnContinuations = 0;
 					dsmlLeakNudges = 0;
+					// The calls ran, but a paused reply leaves its turn open: the next request continues it.
+					if (hasMoreToolCalls && message.stopDetails?.type === "pause_turn") continuesTurn = true;
 				} else if (
 					!hasMoreToolCalls &&
 					message.stopReason === "stop" &&
@@ -1919,6 +1930,7 @@ async function runLoopBody(
 					// mid-work turn.
 					pausedTurnContinuations++;
 					hasMoreToolCalls = true;
+					continuesTurn = true;
 				} else if (
 					!hasMoreToolCalls &&
 					message.stopReason === "stop" &&
@@ -1938,12 +1950,14 @@ async function runLoopBody(
 					if (nudge) additionalMessages.push(nudge);
 					dsmlLeakNudges++;
 					hasMoreToolCalls = true;
+					continuesTurn = true;
 				}
 
 				await emitTurnEnd(stream, currentContext, message, toolResults, config, signal, {
 					additionalMessages,
 					willContinue: hasMoreToolCalls && !isDeadlineExceeded(config.deadline),
 					unresolvedToolCallIds,
+					continuesTurn,
 				});
 				turnOpen = false;
 
@@ -2540,10 +2554,22 @@ async function streamAssistantResponse(
 
 					const event = next.value;
 					if (event.type === "done" || event.type === "error") {
-						let finalMessage = recoverTransientErrorToolTurn(
-							retainCompletedToolCalls(await response.result(), completedToolCallIds),
-							context.tools ?? [],
-						);
+						const result = await response.result();
+						const streamedContent = turnSnapshot?.content;
+						// The shared watchdog can finish with an empty error after the UI
+						// received output. Preserve the last snapshot so recovery sees it.
+						const timedOutAfterOutput =
+							result.stopReason === "error" &&
+							result.content.length === 0 &&
+							AIError.is(result.errorId, AIError.Flag.Timeout) &&
+							streamedContent !== undefined &&
+							streamedContent.length > 0;
+						let finalMessage = timedOutAfterOutput
+							? retainCompletedToolCalls({ ...result, content: streamedContent }, completedToolCallIds)
+							: recoverTransientErrorToolTurn(
+									retainCompletedToolCalls(result, completedToolCallIds),
+									context.tools ?? [],
+								);
 						if (harmonyMitigationEnabled) {
 							const detection = detectHarmonyLeakInAssistantMessage(finalMessage);
 							if (detection) {

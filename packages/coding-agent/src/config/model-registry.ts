@@ -795,7 +795,9 @@ export class ModelRegistry {
 
 	#recordCatalogMetricRows(scored: readonly Model<Api>[]): void {
 		const fresh = scored.filter(model => {
-			const key = `${model.id.toLowerCase()}\u0000${model.int}\u0000${model.tps}`;
+			// The metrics index keeps one entry per classified identity, so two models sharing an id and metrics both survive.
+			const { class: kind, family, revision, effort, thinkingVariant } = model.identity;
+			const key = `${model.id.toLowerCase()}\u0000${model.int}\u0000${model.tps}\u0000${kind}\u0000${family}\u0000${revision}\u0000${effort}\u0000${thinkingVariant ?? false}`;
 			if (this.#catalogMetricRowKeys.has(key)) return false;
 			this.#catalogMetricRowKeys.add(key);
 			return true;
