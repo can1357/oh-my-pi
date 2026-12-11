@@ -1,11 +1,17 @@
 import { expect, it } from "bun:test";
 import { replayPrompt } from "@oh-my-pi/pi-ai/providers/antigravity-cli/reconcile";
-import type { AssistantMessage, Message, StopReason, UserMessage } from "@oh-my-pi/pi-ai/types";
+import type { AssistantMessage, DeveloperMessage, Message, StopReason, UserMessage } from "@oh-my-pi/pi-ai/types";
 import type { ContentBlock } from "@oh-my-pi/pi-utils/acp";
 import { assistantMessage, toolResultMessage } from "./helpers/uai2";
 
 const LIMIT = 150_000;
-const SIZES = [10, 2_000, 30_000, 80_000, 140_000];
+const SIZES = [10, 2_000, 6_000, 30_000, 80_000, 140_000];
+
+/** A transcript and the messages every replay of it must send: its request and all input added to it. */
+interface Case {
+	messages: Message[];
+	required: Set<number>;
+}
 
 function random(seed: number): () => number {
 	let state = seed;
@@ -15,66 +21,77 @@ function random(seed: number): () => number {
 	};
 }
 
-function transcript(seed: number): Message[] {
+function generate(seed: number): Case {
 	const next = random(seed);
 	const pick = <T>(items: readonly T[]): T => items[Math.floor(next() * items.length)]!;
-	const text = (label: string) => `${label} `.padEnd(pick(SIZES), "x");
+	const text = (label: string) => `${label}-${seed}-${messages.length} `.padEnd(pick(SIZES), "x");
 	const messages: Message[] = [];
+	let required = new Set<number>();
+	// Whether the agent loop is still running the current turn, so new input steers it.
+	let running = false;
+	const push = (message: Message) => messages.push(message) - 1;
+	const task = (message: UserMessage) => {
+		required = new Set([push(message)]);
+	};
+	const addition = (message: UserMessage | DeveloperMessage) => {
+		required.add(push(message));
+	};
+
 	let id = 0;
 	const turns = 1 + Math.floor(next() * 6);
 	for (let turn = 0; turn < turns; turn++) {
-		const opener = pick(["user", "user", "summary", "developer"] as const);
-		if (opener === "summary") {
-			messages.push({ ...userMessage(text(`summary-${seed}-${turn}`)), attribution: "agent", historyRewriteAt: 1 });
-		} else if (opener === "developer") {
-			messages.push({ role: "developer", content: text(`developer-${seed}-${turn}`), timestamp: 0 });
-		} else {
-			messages.push(userMessage(text(`task-${seed}-${turn}`)));
-		}
+		const opener = pick(turn === 0 ? (["task", "summary"] as const) : (["task", "continue"] as const));
+		if (opener === "summary") task({ ...user(text("summary")), attribution: "agent", historyRewriteAt: 1 });
+		else if (opener === "continue") addition(developer(text("continue")));
+		else if (running) addition(user(text("steer")));
+		else task(user(text("task")));
+
 		const steps = Math.floor(next() * 4);
 		for (let step = 0; step < steps; step++) {
 			const callId = `call-${id++}`;
-			const stopReason = pick<StopReason>(["toolUse", "stop", "length", "error", "aborted"]);
 			messages.push(
 				assistantMessage([{ type: "toolCall", id: callId, name: "read", arguments: { body: text("args") } }], {
-					stopReason,
+					stopReason: pick<StopReason>(["toolUse", "stop", "length", "error", "aborted"]),
 				}),
 			);
 			if (next() < 0.85) messages.push(toolResultMessage(callId, text(`result-${callId}`)));
-			if (next() < 0.3) messages.push({ role: "developer", content: text(`steer-${callId}`), timestamp: 0 });
+			if (next() < 0.3) addition(next() < 0.5 ? user(text("steer")) : developer(text("steer")));
 		}
+		// Inputs before the assistant's first reply open the turn together, so a user message there is a task.
+		if (steps > 0) running = true;
 		const ending = pick(["stop", "pause", "error", "none"] as const);
-		if (ending !== "none") {
-			const reply: Partial<AssistantMessage> =
-				ending === "pause"
-					? { stopReason: "stop", stopDetails: { type: "pause_turn" } }
-					: { stopReason: ending === "error" ? "error" : "stop" };
-			messages.push(assistantMessage([{ type: "text", text: text("answer") }], reply));
-		}
+		if (ending === "none") continue;
+		const reply: Partial<AssistantMessage> =
+			ending === "pause"
+				? { stopReason: "stop", stopDetails: { type: "pause_turn" } }
+				: { stopReason: ending === "error" ? "error" : "stop" };
+		messages.push(assistantMessage([{ type: "text", text: text("answer") }], reply));
+		running = ending === "pause";
 	}
 	const input = pick(["none", "user", "developer"] as const);
-	if (input === "user") messages.push(userMessage(text(`input-${seed}`)));
-	if (input === "developer") messages.push({ role: "developer", content: "Continue.", timestamp: 0 });
-	return messages;
+	if (input === "user" && running) addition(user(text("steer")));
+	else if (input === "user") task(user(text("input")));
+	else if (input === "developer") addition(developer("Continue."));
+	return { messages, required };
 }
 
-function userMessage(content: string): UserMessage {
+function user(content: string): UserMessage {
 	return { role: "user", content, timestamp: 0 };
+}
+
+function developer(content: string): DeveloperMessage {
+	return { role: "developer", content, timestamp: 0 };
 }
 
 function texts(blocks: readonly ContentBlock[]): string[] {
 	return blocks.flatMap(block => (block.type === "text" ? [block.text] : []));
 }
 
-function isSummary(message: Message): boolean {
-	return message.role === "user" && message.attribution === "agent" && message.historyRewriteAt !== undefined;
-}
-
-it("keeps the request and complete tool groups in every bounded replay, or rejects it", () => {
+it("keeps the request, its additions and complete tool groups in every bounded replay, or rejects it", () => {
 	let bounded = 0;
 	let rejected = 0;
-	for (let seed = 1; seed <= 3_000; seed++) {
-		const messages = transcript(seed);
+	for (let seed = 1; seed <= 5_000; seed++) {
+		const { messages, required } = generate(seed);
 		let blocks: ContentBlock[];
 		try {
 			blocks = replayPrompt(messages);
@@ -88,37 +105,10 @@ it("keeps the request and complete tool groups in every bounded replay, or rejec
 		expect(bytes, `seed ${seed} size`).toBeLessThanOrEqual(LIMIT);
 		if (sent.some(value => value.startsWith("<omitted-history"))) bounded++;
 
-		const last = messages.at(-1)!;
-		if (
-			((last.role === "user" && !isSummary(last)) || last.role === "developer") &&
-			typeof last.content === "string"
-		) {
-			expect(sent.at(-1), `seed ${seed} input`).toBe(last.content);
-		}
-		const turnEnd = messages.findLastIndex(
-			message =>
-				message.role === "assistant" &&
-				message.stopReason !== "toolUse" &&
-				message.stopDetails?.type !== "pause_turn" &&
-				!message.content.some(part => part.type === "toolCall"),
-		);
-		const turn = messages.slice(turnEnd + 1);
-		for (const message of turn) {
-			if ((message.role === "user" && !isSummary(message)) || message.role === "developer") {
-				expect(sent, `seed ${seed} active input`).toContain(message.content as string);
-			}
-		}
-		let opening = 0;
-		while (opening < turn.length && (turn[opening]!.role === "user" || turn[opening]!.role === "developer"))
-			opening++;
-		if (!turn.slice(0, opening).some(message => message.role === "user" && !isSummary(message))) {
-			const latestTask = messages.findLastIndex(
-				(message, index) => index <= turnEnd && message.role === "user" && !isSummary(message),
-			);
-			const latestSummary = messages.findLastIndex(isSummary);
-			for (const index of [latestTask, latestSummary > latestTask ? latestSummary : -1]) {
-				const request = messages[index];
-				if (request?.role === "user") expect(sent, `seed ${seed} request`).toContain(request.content as string);
+		for (const index of required) {
+			const message = messages[index]!;
+			if (message.role === "user" || message.role === "developer") {
+				expect(sent, `seed ${seed} required message ${index}`).toContain(message.content as string);
 			}
 		}
 

@@ -527,6 +527,28 @@ describe("antigravity-cli replayPrompt", () => {
 		expect(() => replayPrompt(history)).toThrow(/required context.*prompt was not sent/);
 	});
 
+	it("keeps the task when a continue directive follows a steered, finished turn", () => {
+		const history: Message[] = [
+			user("original task"),
+			assistantMessage([{ type: "text", text: "finished the original task" }], { stopReason: "stop" }),
+			user("current task ".repeat(500)),
+			assistantMessage([{ type: "toolCall", id: "big", name: "read", arguments: {} }]),
+			toolResultMessage("big", "r".repeat(146_000)),
+			user("Also run the tests"),
+			assistantMessage([{ type: "text", text: "short reply" }], { stopReason: "stop" }),
+			{ role: "developer", content: "Continue.", timestamp: 0 },
+		];
+		let sent: string;
+		try {
+			sent = texts(replayPrompt(history)).join("\n");
+		} catch (error) {
+			expect(String(error)).toMatch(/required context.*prompt was not sent/);
+			return;
+		}
+		expect(sent).toContain("current task current task");
+		expect(sent).toContain("Also run the tests");
+	});
+
 	it("resumes the running turn when a mid-turn transcript ends in a tool result", () => {
 		const blocks = replayPrompt(turn().slice(0, 3));
 		const last = blocks.at(-1);
