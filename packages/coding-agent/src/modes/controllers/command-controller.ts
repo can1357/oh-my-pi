@@ -48,6 +48,8 @@ import { moveDirectorySource } from "../move-directory-source";
 import type { InteractiveModeContext } from "../../modes/types";
 import type { WorkingSpec } from "../../ui/dock";
 import { continuesConversation } from "../utils/conversation-position";
+import { compactionLabel } from "../../session/compaction/labels";
+import { completedCompactionMethod } from "../../session/compaction/presentation";
 import { computeSessionContextBreakdown, estimateSessionSnapcompactSavings } from "../../session/context-usage-runtime";
 import { buildSessionContextView } from "../../session/context-view";
 import { USER_INTERRUPT_LABEL } from "../../session/messages";
@@ -59,6 +61,7 @@ import { buildJobTree, jobTreeGuide, jobTreeIndent } from "../view-model/overlay
 import type { AuthStorage, OAuthAccountIdentity } from "../../session/auth-storage";
 import {
 	type CompactMode,
+	countShakenItems,
 	findCompactMode,
 	formatShakeSummary,
 	type ShakeMode,
@@ -2262,7 +2265,8 @@ export class CommandController {
 		this.ctx.updatePendingMessagesDisplay();
 		if (session.isCompacting) {
 			// Another pass (auto, or an extension's `ctx.compact()`) already compacts.
-			this.ctx.showStatus("Skipped queued compaction: context is already compacting");
+			const label = compactionLabel(request.mode, "pending", currentTheme().symbols);
+			this.ctx.showStatus(`${label} skipped: context is already compacting`);
 			while (session.isCompacting) {
 				await Bun.sleep(10);
 			}
@@ -2282,36 +2286,25 @@ export class CommandController {
 	 * TUI handler for `/shake`. `elide` drops heavy structural content,
 	 * `images` strips image blocks, and `thinking` drops the thinking blocks the
 	 * request rebuilds and clears interrupted-thinking notes, keeping the turns
-	 * it replays natively. Rebuilds the chat and reports counts.
+	 * it replays natively. Reports counts without changing visible history.
 	 */
 	async handleShakeCommand(mode: ShakeMode): Promise<void> {
 		let result: ShakeResult;
 		try {
 			result = await this.ctx.session.shake(mode);
 		} catch (error) {
-			this.ctx.showError(`Shake failed: ${error instanceof Error ? error.message : String(error)}`);
+			const label = compactionLabel("shake", "pending", currentTheme().symbols);
+			this.ctx.showError(`${label} failed: ${error instanceof Error ? error.message : String(error)}`);
 			return;
 		}
 
-		const dropped =
-			result.toolResultsDropped +
-			(result.toolResultsCompacted ?? 0) +
-			result.blocksDropped +
-			(result.blocksCompacted ?? 0) +
-			(result.proseDropped ?? 0) +
-			(result.proseCompacted ?? 0) +
-			(result.imagesDropped ?? 0) +
-			(result.thinkingBlocksDropped ?? 0) +
-			(result.interruptedThinkingNotesDropped ?? 0);
-		if (dropped === 0) {
-			// Replayed thinking was left in place: nothing to rebuild, but say so.
-			this.ctx.showStatus((result.thinkingBlocksKept ?? 0) > 0 ? formatShakeSummary(result) : "Nothing to shake.");
+		if (!countShakenItems(result)) {
+			this.ctx.showStatus(formatShakeSummary(result));
 			return;
 		}
-		this.ctx.rebuildChatFromMessages();
 		this.ctx.statusLine.refresh();
-		this.ctx.shell.host?.replayHistory();
-		this.ctx.showStatus(formatShakeSummary(result));
+		const label = compactionLabel(result.usedSpotlight ? "spotlight" : "shake", "done", currentTheme().symbols);
+		this.ctx.showStatus(formatShakeSummary(result, label));
 	}
 
 	async executeCompaction(
@@ -2344,8 +2337,8 @@ export class CommandController {
 		const inView = () =>
 			this.ctx.viewSession === session && (!background || this.ctx.sessionManager.getSessionId() === sessionId);
 
-		const verb = isAuto ? "Auto-compacting context" : "Compacting context";
-		const label = background ? `${verb} in the background` : verb;
+		const verb = compactionLabel(effectiveMode, "running", currentTheme().symbols);
+		const label = `${verb}${isAuto ? " automatically" : ""}${background ? " in the background" : ""}`;
 		const startedAt = Date.now();
 		let manualSpec: WorkingSpec | undefined;
 		if (background) {
@@ -2370,8 +2363,9 @@ export class CommandController {
 
 		let outcome: CompactionOutcome = "ok";
 		try {
+			let result;
 			try {
-				await session.compact(instructions, options);
+				result = await session.compact(instructions, options);
 			} finally {
 				if (background) {
 					this.ctx.hud.status.background.run.set(undefined);
@@ -2383,12 +2377,14 @@ export class CommandController {
 				}
 			}
 			if (inView()) {
-				this.ctx.rebuildChatFromMessages();
+				const method = completedCompactionMethod(result, effectiveMode);
+				if (method !== "shake" && method !== "spotlight") {
+					this.ctx.rebuildChatFromMessages();
+					// Rebuilding resets the transcript's emission ledger (#12140).
+					this.ctx.shell.host?.replayHistory({ preserveDock: true });
+				}
 				this.ctx.statusLine.refresh();
-				if (background) this.ctx.showStatus("Compaction complete");
-				// Rebuilding resets the transcript's emission ledger. Clear terminal
-				// scrollback before re-emitting its blocks (#12140).
-				this.ctx.shell.host?.replayHistory({ preserveDock: true });
+				this.ctx.showStatus(compactionLabel(method, "done", currentTheme().symbols));
 			}
 		} catch (error) {
 			if (error instanceof ManualCompactionNoOpError) {
@@ -2396,12 +2392,22 @@ export class CommandController {
 				if (inView()) this.ctx.showWarning(error.message);
 			} else if (error instanceof CompactionCancelledError) {
 				outcome = "cancelled";
-				if (inView()) this.ctx.showError("Compaction cancelled");
+				if (inView()) {
+					const label = compactionLabel(effectiveMode, "pending", currentTheme().symbols);
+					this.ctx.showError(
+						error.message === "Compaction cancelled"
+							? `${label} cancelled`
+							: `${label} cancelled: ${error.message}`,
+					);
+				}
 			} else {
 				outcome = "failed";
 				const message = error instanceof Error ? error.message : String(error);
 				logger.error("Compaction failed", { error: message });
-				if (inView()) this.ctx.showError(`Compaction failed: ${message}`);
+				if (inView()) {
+					const label = compactionLabel(effectiveMode, "pending", currentTheme().symbols);
+					this.ctx.showError(`${label} failed: ${message}`);
+				}
 			}
 		}
 		// A plan approval may switch models before queued input can dispatch.
