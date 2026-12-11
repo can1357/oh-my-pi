@@ -22,6 +22,8 @@
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, Model } from "@oh-my-pi/pi-ai";
 import { LRUCache } from "@oh-my-pi/pi-utils/lru";
+import { isRecord } from "@oh-my-pi/pi-utils";
+import { PROVIDER_REFUSAL_CUSTOM_TYPE } from "../session/provider-refusal";
 import { readerIncludesThinking, textWithoutThinking } from "@oh-my-pi/snapcompact";
 import type { AgentRef } from "../registry/agent-registry";
 import { AgentRegistry } from "../registry/agent-registry";
@@ -37,6 +39,7 @@ import {
 } from "../session/transcript-view";
 import {
 	bashExecutionToText,
+	INTERRUPTED_THINKING_MESSAGE_TYPE,
 	pythonExecutionToText,
 	type BashExecutionMessage,
 	type BranchSummaryMessage,
@@ -111,7 +114,7 @@ const MIN_BUDGET = 500;
  *
  * @throws {Error} when a parameter is malformed.
  */
-function historyViewOptions(url: InternalUrl, title: string, reader?: Model): TranscriptViewOptions {
+function historyViewOptions(url: InternalUrl, title: string, reader?: Model | null): TranscriptViewOptions {
 	const detail = url.searchParams.get("detail");
 	const budget = url.searchParams.get("budget");
 	const turns = url.searchParams.get("turns");
@@ -120,7 +123,7 @@ function historyViewOptions(url: InternalUrl, title: string, reader?: Model): Tr
 	return {
 		budget: budget === null ? Number.POSITIVE_INFINITY : parseBudget(budget),
 		detail:
-			requested.thinking !== "omit" && reader && !readerIncludesThinking(reader)
+			requested.thinking !== "omit" && reader !== undefined && (!reader || !readerIncludesThinking(reader))
 				? { ...requested, thinking: "omit" }
 				: requested,
 		turns: turns === null ? undefined : parseTurns(turns),
@@ -321,7 +324,8 @@ function appendRawMessage(lines: string[], message: AgentMessage, includeThinkin
 		case "hookMessage": {
 			const customMessage = message as CustomMessage | HookMessage;
 			lines.push(`### ${customMessage.role} (${customMessage.customType})`);
-			appendTextContent(lines, customMessage.content);
+			if (includeThinking || customMessage.customType !== INTERRUPTED_THINKING_MESSAGE_TYPE)
+				appendTextContent(lines, customMessage.content);
 			return;
 		}
 		case "branchSummary": {
@@ -386,6 +390,32 @@ function renderRawEntry(lines: string[], entry: SessionEntry, includeThinking: b
 	}
 	if (entry.type === "branch_summary") {
 		lines.push(`From entry: ${entry.fromId}`, "", summaryText(entry.summary, includeThinking));
+		return;
+	}
+	if (!includeThinking && entry.type === "custom_message" && entry.customType === INTERRUPTED_THINKING_MESSAGE_TYPE) {
+		lines.push("[archived reasoning omitted]");
+		return;
+	}
+	if (!includeThinking && entry.type === "custom" && entry.customType === PROVIDER_REFUSAL_CUSTOM_TYPE) {
+		// This diagnostic record stores even the private partial response that never became a message.
+		const data = isRecord(entry.data) ? entry.data : {};
+		lines.push(
+			jsonFence(
+				JSON.stringify(
+					{
+						customType: entry.customType,
+						provider: data.provider,
+						model: data.model,
+						stopType: data.stopType,
+						category: data.category,
+						requestId: data.requestId,
+						usage: data.usage,
+					},
+					null,
+					2,
+				),
+			),
+		);
 		return;
 	}
 	lines.push(jsonFence(JSON.stringify(entry, null, 2) ?? "null"));
@@ -526,7 +556,7 @@ export class HistoryProtocolHandler implements ProtocolHandler {
 		}
 
 		const { ref, visible, root, storage } = await this.#lookup(agentId, context);
-		const reader = context?.session?.getActiveModel?.();
+		const reader = context?.session ? (context.session.getActiveModel?.() ?? null) : undefined;
 		// No agent is named `current`: the caller means its own session's history.
 		if (!ref && current === "bare") return this.#resolveCurrentFull(url, context);
 		if (!ref) {
@@ -596,7 +626,7 @@ export class HistoryProtocolHandler implements ProtocolHandler {
 		agentId: string,
 		root: string | undefined,
 		storage: SessionStorage | undefined,
-		reader: Model | undefined,
+		reader: Model | null | undefined,
 	): Promise<InternalResource | undefined> {
 		const match = await this.#findTranscript(agentId, root, storage);
 		if (!match) return undefined;
