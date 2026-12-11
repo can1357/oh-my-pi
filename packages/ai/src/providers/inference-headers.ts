@@ -83,12 +83,18 @@ export function resolveOpenCodeGoCacheAffinity(
 	return resolveCatalogPolicy(model).sharedPromptCache === true ? promptCacheKey : undefined;
 }
 
-/** Set a header unless the map already contains that field under any casing. */
-export function setHeaderIfAbsent(headers: Record<string, string>, name: string, value: string): void {
+/** Whether a plain header record names `name` under any casing. */
+export function hasHeaderField(headers: Record<string, string>, name: string): boolean {
 	const normalizedName = name.toLowerCase();
 	for (const existingName in headers) {
-		if (existingName.toLowerCase() === normalizedName) return;
+		if (existingName.toLowerCase() === normalizedName) return true;
 	}
+	return false;
+}
+
+/** Set a header unless the map already contains that field under any casing. */
+export function setHeaderIfAbsent(headers: Record<string, string>, name: string, value: string): void {
+	if (hasHeaderField(headers, name)) return;
 	headers[name] = value;
 }
 
@@ -184,7 +190,7 @@ export function applyInferenceHeaders(headers: Record<string, string>, options: 
 	}
 }
 
-function isHeaderRecord(headers: RequestInit["headers"]): headers is Record<string, string> {
+export function isHeaderRecord(headers: RequestInit["headers"]): headers is Record<string, string> {
 	return headers !== undefined && !(headers instanceof Headers) && !Array.isArray(headers);
 }
 

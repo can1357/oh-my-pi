@@ -4,6 +4,7 @@
 
 ### Added
 
+- With OTLP trace export enabled, every request to a model provider now carries a W3C `traceparent`, so a provider gateway, relay, or mock sharing your collector stitches its server-side span into omp's `chat` span trace ([#21852](https://github.com/can1357/oh-my-pi/pull/21852))
 - Repeated thinking-only reasoning-extraction refusals can recover without sharing tool output with another model: omp tries configured fallbacks first, then one lower-effort request when available. The next tool round uses the original effort.
 - `/handoff --local` saves a reviewable brief for a fresh session in the same workspace, even if the provider refuses or is offline. It includes the task, tool outcomes and paths named by calls, not assistant reasoning or raw tool output.
 - Turn on `providers.anthropic.dumpRefusals` (Settings → Providers → Privacy → Save Refused Requests) to save each request Claude refuses, with the reply streamed before the refusal, to `~/.omp/logs/http-400-requests/`

@@ -103,6 +103,13 @@ it("does not send OTLP for explicit console exporters", async () => {
 	});
 }, 10_000);
 
+it("propagates the active chat span's traceparent onto a provider request", async () => {
+	expect(await runProbe("./otel-traceparent-propagation-probe.ts", await cleanProbeEnv(), true)).toEqual({
+		code: 0,
+		output: "PROBE: PROPAGATED",
+	});
+}, 20_000);
+
 it("exports traces, logs, metrics and merged resource attributes", async () => {
 	const probes = ["./otel-export-probe.ts", "./otel-signals-probe.ts", "./otel-resource-probe.ts"];
 	const results = await Promise.all(probes.map(async probe => (await runProbe(probe, await cleanProbeEnv())).code));

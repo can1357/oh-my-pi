@@ -4,6 +4,7 @@
 
 ### Added
 
+- With telemetry enabled, each provider request now carries the W3C trace context of the active `chat` span, so provider-gateway spans join omp's trace ([#21852](https://github.com/can1357/oh-my-pi/pull/21852))
 - `Agent.continue()` accepts `firstRequestEffort` to use a different supported effort for one inference without changing the configured effort for subsequent tool rounds.
 
 ### Fixed

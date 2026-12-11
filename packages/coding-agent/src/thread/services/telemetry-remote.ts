@@ -18,6 +18,7 @@ import type {
 	Tracer,
 } from "@opentelemetry/api";
 import type * as OtelContextAsyncHooks from "@opentelemetry/context-async-hooks";
+import type * as OtelCore from "@opentelemetry/core";
 
 // Lazy loaders: this module is reachable from main-thread startup via thread
 // services, but only workers bridging telemetry actually need OTEL at runtime.
@@ -25,6 +26,12 @@ let otelApiCache: typeof OtelApi | undefined;
 function otelApi(): typeof OtelApi {
 	if (!otelApiCache) otelApiCache = require("@opentelemetry/api") as typeof OtelApi;
 	return otelApiCache;
+}
+
+let otelCoreCache: typeof OtelCore | undefined;
+function otelCore(): typeof OtelCore {
+	if (!otelCoreCache) otelCoreCache = require("@opentelemetry/core") as typeof OtelCore;
+	return otelCoreCache;
 }
 
 let otelAsyncHooksCache: typeof OtelContextAsyncHooks | undefined;
@@ -48,7 +55,10 @@ let contextManagerChecked = false;
 
 /**
  * Give this thread an async-local OTEL context manager unless one is already
- * registered, so `context.with(span)` nests the worker's spans. Idempotent.
+ * registered, so `context.with(span)` nests the worker's spans. Installs the
+ * W3C trace-context propagator alongside it: a worker's `chat` span must
+ * serialize the same `traceparent` a main-thread one does, because the worker's
+ * provider requests go through its own `transportFetch` instance. Idempotent.
  */
 export function ensureWorkerContextManager(): void {
 	if (contextManagerChecked) return;
@@ -56,6 +66,8 @@ export function ensureWorkerContextManager(): void {
 	const { AsyncLocalStorageContextManager } = otelAsyncHooks();
 	const manager = new AsyncLocalStorageContextManager().enable();
 	if (!otelApi().context.setGlobalContextManager(manager)) manager.disable();
+	const { W3CTraceContextPropagator } = otelCore();
+	otelApi().propagation.setGlobalPropagator(new W3CTraceContextPropagator());
 }
 
 /**

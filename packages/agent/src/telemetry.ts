@@ -40,6 +40,7 @@ import {
 	type Usage,
 } from "@oh-my-pi/pi-ai";
 import { $otelEnv } from "@oh-my-pi/pi-utils";
+import { setTracePropagationInjector } from "@oh-my-pi/pi-ai/utils/trace-propagation";
 import type * as OtelApi from "@opentelemetry/api";
 import type {
 	Attributes,
@@ -452,6 +453,7 @@ export function resolveTelemetry(
 	sessionId: string | undefined,
 ): AgentTelemetry | undefined {
 	if (!config) return undefined;
+	installTracePropagation();
 	const tracer = config.tracer ?? otelApi().trace.getTracer(config.tracerName ?? DEFAULT_TRACER_NAME);
 	const contentCapture = resolveContentCapture(config.captureMessageContent);
 	return {
@@ -463,6 +465,30 @@ export function resolveTelemetry(
 		agent: config.agent,
 		collector: new AgentRunCollector(),
 	};
+}
+
+/**
+ * The W3C trace-context injector {@link resolveTelemetry} installs on the
+ * inference transport: the `traceparent` a provider gateway sees for a request
+ * is the one the global propagator serializes for the `chat` span active when
+ * the request is dispatched, so provider-side and omp-side spans join into one
+ * trace.
+ */
+function injectTraceContext(set: (key: string, value: string) => void): void {
+	const { context, propagation } = otelApi();
+	propagation.inject(context.active(), {}, { set: (_carrier, key, value) => set(key, value) });
+}
+
+/**
+ * Propagate the active span's trace context onto outbound provider requests.
+ *
+ * Called from {@link resolveTelemetry}, so a process that never enables
+ * telemetry never asks the transport to inject anything. The global
+ * `TextMapPropagator` is read at request time, not here: a host that installs a
+ * custom propagator after telemetry started is honored. Idempotent.
+ */
+export function installTracePropagation(): void {
+	setTracePropagationInjector(injectTraceContext);
 }
 
 let contentCaptureEnvCache: ResolvedTelemetryContentCapture | undefined;

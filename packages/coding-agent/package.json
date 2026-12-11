@@ -587,6 +587,7 @@
 		"@oh-my-pi/pi-wire": "catalog:",
 		"@oh-my-pi/snapcompact": "catalog:",
 		"@opentelemetry/api": "catalog:",
+		"@opentelemetry/core": "catalog:",
 		"@opentelemetry/context-async-hooks": "catalog:",
 		"@opentelemetry/exporter-logs-otlp-proto": "catalog:",
 		"@opentelemetry/exporter-metrics-otlp-proto": "catalog:",

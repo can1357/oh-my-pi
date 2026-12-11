@@ -764,6 +764,14 @@ OMP initializes OTLP export only when at least one signal has an endpoint. Set `
 | `OTEL_SERVICE_NAME`, `OTEL_RESOURCE_ATTRIBUTES`                                                                 | OpenTelemetry resource metadata                                                                 |
 | `OTEL_LOG_LEVEL`                                                                                                | Minimum exported OMP log level                                                                  |
 
+With trace export active, omp also propagates W3C trace context outward: every
+HTTP request to a model provider carries the `traceparent` of the `chat` span
+covering that call, so a gateway, relay, or mock sharing your collector joins its
+server-side span to omp's trace. Nothing is sent while trace export is disabled,
+and only the two W3C trace fields are added: `tracestate` accompanies a trace
+that carries vendor trace state, and no other propagator output (such as
+`baggage`) is forwarded to a provider.
+
 `OTEL_*` entries in OMP's own `.env` files (agent dir, config root, home `.env`) configure OMP's exporter only. OMP keeps them in a private map instead of `Bun.env`/`process.env`, so they are absent from the process environment of the programs omp launches (bash and PTY commands, subagent shells, JS eval and tab workers, LSP/DAP/MCP servers, installers) and from `process.env` seen by extensions and hooks. This is isolation from inheritance, not confidentiality: the files remain readable on disk, and in-process code that imports `$otelEnv` from `@oh-my-pi/pi-utils` can read the values. While omp constructs its OpenTelemetry exporters at startup, the values are placed in `process.env` for the duration of that synchronous step only. A variable exported in the launching shell wins over the file and stays visible to children, and the project `.env` is unchanged. One limitation: when omp starts in a directory whose `.env` is itself one of omp's own files (for example `$HOME`), that file is applied to the environment before omp's loader runs (by Bun's dotenv autoload, or by omp's own loader when autoload is off), so its values are treated like project `.env` values and stay visible; start omp from a project directory, or keep `OTEL_*` in the agent-dir file (`~/.omp/agent/.env`), which Bun does not auto-load unless that directory is the working directory. Because these values are not in `process.env`, secret masking, which collects secrets from `process.env`, does not see a credential embedded in such a value, such as the password in `scheme://user:pass@host`. An extension that needs its own OpenTelemetry configuration should get it from the shell environment. A child `omp` process re-reads the same files and exports with its own configuration.
 
 Header values are percent-decoded, so encode spaces and the `,`/`=` delimiters:
