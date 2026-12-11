@@ -226,7 +226,9 @@ fn tap_file(vp: &Vproc, cx: &mut Cx<'_>, unit: &Unit, r: &RedirIr, target: &BStr
 }
 
 /// Node of the command redirection target word `w` belongs to: the smallest
-/// statement around the word.
+/// statement around the word. A simple command shares its span with the
+/// pipeline and list around it; ids number parents first, so the last of
+/// equal spans is the command itself, the execution node a step selects.
 fn command_node(unit: &Unit, w: usize) -> Option<u32> {
 	let word = unit
 		.words
@@ -236,6 +238,7 @@ fn command_node(unit: &Unit, w: usize) -> Option<u32> {
 		.nodes
 		.iter()
 		.enumerate()
+		.rev()
 		.filter(|(_, n)| {
 			!matches!(n.kind, NodeKind::Word | NodeKind::Assign) && n.lo <= word.lo && word.hi <= n.hi
 		})

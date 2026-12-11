@@ -229,6 +229,16 @@ crate.annotation(
     crate = "tree-sitter",
 )
 
+# cargo-bazel drops edges from registry crates to workspace-local patches.
+[
+    crate.annotation(
+        crate = name,
+        deps = ["@@//crates/vendor/candle-metal-kernels:candle-metal-kernels"],
+        version = "0.9.2",
+    )
+    for name in ["candle-core", "candle-nn"]
+]
+
 # cargo-bazel omits workspace-local dependencies from generated registry
 # crates: grep-printer's edge to the vendored grep-searcher (a workspace
 # member via [patch.crates-io]) is dropped, so its rustc invocation has no

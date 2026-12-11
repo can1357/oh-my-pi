@@ -185,6 +185,11 @@ export interface Host {
 	 */
 	requestFrame(): void;
 	/**
+	 * Present the frame pending changes scheduled now instead of at its timer, so they show before
+	 * synchronous work that would hold the timer back. Nothing when no change is pending.
+	 */
+	presentNow(): void;
+	/**
 	 * Set the terminal's mouse reporting (the driver's `setMouse`). Turning it off also forgets
 	 * the hovered hit, whose band no report would clear anymore.
 	 */
@@ -292,6 +297,7 @@ type Renderer = Pick<
 	| "extendSelection"
 	| "suspend"
 	| "requestFrame"
+	| "presentNow"
 > & {
 	/** Stop rendering and release the renderer (not the driver). */
 	stop(): void;
@@ -431,6 +437,7 @@ export async function startHost(options: HostOptions): Promise<Host> {
 			copySelection: () => false,
 			extendSelection: () => false,
 			requestFrame: () => {},
+			presentNow: () => backend.flush(),
 			async suspend(run) {
 				backend.stop(false);
 				await driver.stop();
@@ -501,6 +508,7 @@ export async function startHost(options: HostOptions): Promise<Host> {
 			feature: () => false,
 			checkoutShown: () => false,
 			requestFrame: () => backend.requestRender(),
+			presentNow: () => backend.presentPending(),
 			setMouse(tracking) {
 				mouse = tracking;
 				driver.setMouse(tracking, options.screen?.() === "fullscreen");
@@ -558,6 +566,7 @@ export async function startHost(options: HostOptions): Promise<Host> {
 		checkoutShown: () => renderer.checkoutShown(),
 		suspend: run => renderer.suspend(run),
 		requestFrame: () => renderer.requestFrame(),
+		presentNow: () => renderer.presentNow(),
 		onFrame(listener) {
 			frameListeners.add(listener);
 			return () => frameListeners.delete(listener);

@@ -13,6 +13,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { fuzzyFind } from "@oh-my-pi/pi-natives";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
+import { isOsJunkName } from "../../os-junk";
 import { subsequenceMatch } from "../../tokens";
 import {
 	bestMatchTier,
@@ -212,7 +213,7 @@ export class FilesMentionSource implements MentionSource {
 			const entries: { name: string; isDirectory: boolean }[] = [];
 			const symlinks: fs.Dirent[] = [];
 			for (const entry of raw) {
-				if (entry.name === ".git") continue;
+				if (entry.name === ".git" || isOsJunkName(entry.name)) continue;
 				if (entry.isSymbolicLink()) symlinks.push(entry);
 				else entries.push({ name: entry.name, isDirectory: entry.isDirectory() });
 			}
@@ -316,9 +317,10 @@ export class FilesMentionSource implements MentionSource {
 			for (const relPath of prioritized) {
 				const normalized = relPath.replaceAll("\\", "/");
 				if (seen.has(normalized)) continue;
+				const baseName = path.posix.basename(normalized);
+				if (isOsJunkName(baseName)) continue;
 				if (lowerQuery && !subsequenceMatch(lowerQuery, normalized.toLowerCase())) continue;
 				seen.add(normalized);
-				const baseName = path.posix.basename(normalized);
 				items.push(
 					buildFileItem(normalized, {
 						isDirectory: false,
