@@ -666,25 +666,33 @@ describe("createAgentSession defaultInactive tool activation", () => {
 		testSetExtensionHandlerTimeoutMs(timeoutMs);
 		const pinned = mcpDef("mcp__start_pinned", "start", "pinned");
 		const other = mcpDef("mcp__start_other", "start", "other");
-		const gate = Promise.withResolvers<void>();
+		// Armed only for the session_start under test: initialize emits its own session_start first.
+		let gate = Promise.resolve();
 		const session = await open({
 			extensions: [
 				pi => {
 					const dropOther = () => pi.setActiveTools(pi.getActiveTools().filter(name => name !== other.name));
 					pi.on("session_start", async () => {
-						await gate.promise;
+						await gate;
 						await dropOther();
 					});
 					pi.on("mcp_tools_refreshed", dropOther);
 				},
 			],
 		});
-		await initExtensions(session);
+		const errors: unknown[] = [];
+		await initializeExtensions(session, {
+			reportSendError: vi.fn(),
+			reportRuntimeError: error => errors.push(error),
+		});
+		const release = Promise.withResolvers<void>();
+		gate = release.promise;
 		const startedAt = performance.now();
 		const start = emitStart(session);
 		const refresh = session.refreshMCPTools([pinned, other]);
-		gate.resolve();
+		release.resolve();
 		await Promise.all([start, refresh]);
+		expect(errors).toEqual([]);
 		expect(performance.now() - startedAt).toBeLessThan(timeoutMs);
 		expect(session.getEnabledToolNames()).toContain(pinned.name);
 		expect(session.getEnabledToolNames()).not.toContain(other.name);
