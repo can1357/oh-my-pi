@@ -61,7 +61,9 @@ describe("tool schema normalization", () => {
 		const closed = object({}, { additionalProperties: false });
 		const schema = object({ properties: closed, $defs: object({ properties: {} }) });
 		normalizeEmptySchemas(schema);
-		expect(schema).toEqual(object({ properties: closed, $defs: object({ properties: true }) }));
+		expect(schema).toEqual(
+			object({ properties: object({}, { additionalProperties: false }), $defs: object({ properties: true }) }),
+		);
 	});
 
 	it("normalizes raw schemas while retaining defaults and integer bounds (#1179)", () => {
