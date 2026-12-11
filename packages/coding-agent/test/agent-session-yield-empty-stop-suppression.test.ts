@@ -134,4 +134,23 @@ describe("AgentSession yield empty-stop suppression", () => {
 
 		expect(mock.calls).toHaveLength(2);
 	});
+
+	it("ends the run on a yield whose type is not a valid label list", async () => {
+		const { session, mock } = harness.create({
+			mock: { responses: [toolCallResponse("yield"), { content: ["trailing turn"] }] },
+			tools: [
+				stubTool("yield", async () => ({
+					content: [{ type: "text", text: "ok" }],
+					details: { status: "success", type: [1] },
+				})),
+			],
+			agent: { convertToLlm },
+			settings: { "retry.enabled": false, "todo.enabled": false },
+		});
+
+		await session.prompt("submit a malformed section");
+		await session.waitForIdle();
+
+		expect(mock.calls).toHaveLength(1);
+	});
 });

@@ -177,7 +177,7 @@ import {
 } from "./task-details";
 import { yieldSectionShapes } from "./yield-assembly";
 import { assertPerCallModelApproved, PerCallModelError, type PerCallModelGrants } from "./model-approval";
-import { assembleYieldResult, endsRunOnYield } from "./yield-sections";
+import { assembleYieldResult, endsRunOnYield, yieldItem } from "./yield-sections";
 import {
 	cfgTaskPrewalk,
 	cfgTaskAgentMcp,
@@ -2470,7 +2470,6 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 				const eventRecord: unknown = event;
 				const eventArgs = isRecord(eventRecord) && isRecord(eventRecord.args) ? eventRecord.args : {};
 				let endsRun = false;
-				let extracted: unknown;
 				if (handler) {
 					// Extract data using handler
 					if (handler.extractData) {
@@ -2482,7 +2481,6 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 							isError: event.isError,
 						});
 						if (data !== undefined) {
-							extracted = data;
 							recordExtractedToolData(event.toolName, data);
 						}
 					}
@@ -2500,11 +2498,13 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 					// A forced final yield ends the run too: leaving the turn running would let the
 					// pinned model answer with another incremental section instead of finishing.
 					const forcedFinalYield = activeSession !== null && activeSession.forcedFinalYield;
+					const item = yieldItem(event.result?.details);
 					endsRun =
 						event.toolName === "yield" &&
 						!event.isError &&
-						// The item `yieldCalled` came from: one input decides both.
-						endsRunOnYield(isRecord(extracted) ? extracted : undefined, forcedFinalYield);
+						// The item `yieldCalled` comes from. Details with no item (an extension rewrote them) end the
+						// run without recording a yield, and leave `yieldCalled` as it was.
+						endsRunOnYield(item, forcedFinalYield);
 					if (
 						endsRun &&
 						event.toolName === "yield" &&
@@ -2512,7 +2512,7 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 						// An aborting run injects nothing more: keep the yield it already delivered.
 						!abortSignal.aborted &&
 						// A completed work pool has no item left to submit after a steer.
-						!(isRecord(extracted) && extracted.complete === true) &&
+						!(item?.complete === true) &&
 						activeSession?.hasQueuedSteering() === true
 					) {
 						// A steer queued behind this yield is input the model has not seen. Ending the run would

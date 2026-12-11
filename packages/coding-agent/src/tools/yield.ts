@@ -21,7 +21,8 @@ import yieldSchemaRetryHint from "../prompts/tools/yield-schema-retry-hint.md" w
 import { isLocalAgentSession } from "../session/agent-session-handle";
 import { subprocessToolRegistry } from "../task/subprocess-tool-registry";
 import type { WorkPoolYieldItem } from "../task/workpool-yield";
-import { endsRunOnYield } from "../task/yield-sections";
+import type { YieldItem } from "../task/task-details";
+import { endsRunOnYield, isYieldType, yieldItem } from "../task/yield-sections";
 import type { ToolSession } from ".";
 import { earlierCalls, everyCall } from "./earlier-calls";
 import { buildOutputValidator, formatAllValidationIssues } from "./output-schema-validator";
@@ -95,13 +96,6 @@ const yieldTypeSchema: Record<string, unknown> = {
 	description:
 		"Optional result type. A non-empty string array labels an incremental section; a string is terminal and, without data, finalizes the submitted sections.",
 };
-
-function isYieldType(value: unknown): value is string | string[] {
-	return (
-		typeof value === "string" ||
-		(Array.isArray(value) && value.length > 0 && value.every(item => typeof item === "string"))
-	);
-}
 
 function parseYieldType(value: unknown): string | string[] | undefined {
 	// Strict-mode providers (OpenAI/Codex) make the optional `type` property
@@ -809,22 +803,10 @@ export function resetYieldTurnState(tool: AgentTool | undefined): void {
 }
 
 // Register subprocess tool handler for extraction.
-subprocessToolRegistry.register<YieldDetails>("yield", {
+subprocessToolRegistry.register<YieldItem>("yield", {
 	extractData: event => {
 		// An extension's tool_result handler can reject a call yet leave success-shaped details.
 		if (event.isError) return undefined;
-		const details = event.result?.details;
-		if (!details || typeof details !== "object") return undefined;
-		const record = details as Record<string, unknown>;
-		const status = record.status;
-		if (status !== "success" && status !== "aborted") return undefined;
-		return {
-			data: record.data,
-			status,
-			error: typeof record.error === "string" ? record.error : undefined,
-			type: isYieldType(record.type) ? record.type : undefined,
-			complete: record.complete === true ? true : undefined,
-			schemaOverridden: record.schemaOverridden === true ? true : undefined,
-		};
+		return yieldItem(event.result?.details);
 	},
 });

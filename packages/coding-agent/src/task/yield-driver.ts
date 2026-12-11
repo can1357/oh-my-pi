@@ -28,11 +28,6 @@ export function toolResultText(result: { content?: unknown } | undefined): strin
 	return parts.join("\n").trim();
 }
 
-/** Whether `value` is what the `yield` tool's extractor returns for an accepted or aborted call. */
-export function isYieldItem(value: unknown): value is YieldItem {
-	return isRecord(value) && (value.status === "success" || value.status === "aborted");
-}
-
 /**
  * Whether `message` is a background result that makes a `yield` recorded before it stale: the
  * session-injected async-result follow-up of at least one job that holds the run. A delivery of only
