@@ -2528,10 +2528,4 @@
 
 - Updated addon filename resolution to include default filename fallback in both modern and baseline variant paths
 
-## [12.8.2] - 2026-02-17
-
-### Breaking Changes
-
-- Removed `getSystemInfo()` and `SystemInfo` from package exports, breaking consumers that imported system info APIs from this package
-
-Older entries are archived in [packages/natives/CHANGELOG.md@7286dd118da6](https://github.com/can1357/oh-my-pi/blob/7286dd118da660447ab7a79ac34f489752dc6c18/packages/natives/CHANGELOG.md).
+Older entries are archived in [packages/natives/CHANGELOG.md@94fbf2c7320b](https://github.com/can1357/oh-my-pi/blob/94fbf2c7320ba90ba377387f5263388a89307d7c/packages/natives/CHANGELOG.md).
