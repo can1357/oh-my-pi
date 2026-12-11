@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Compact numbers and byte sizes just under a unit boundary now show the next unit (`1M`, `1.0MB`) instead of `1000K` or `1024.0KB` ([#22587](https://github.com/can1357/oh-my-pi/pull/22587) by [@sarankumar1325](https://github.com/sarankumar1325)).
+
 ## [19.5.1] - 2026-12-11
 
 ### Fixed
