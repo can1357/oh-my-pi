@@ -301,8 +301,10 @@ export const imageGenTool: CustomTool<typeof imageGenSchema, ImageGenToolDetails
 						inputImages.push(await resolveInputImage(input, ctx.sessionManager.getCwd()));
 					}
 				}
+				const rawPrompt = assemblePrompt(params);
+				const sanitize = ctx.toolSecrets?.sanitizeText;
 				const request: ImageGenerationRequest = {
-					prompt: assemblePrompt(params),
+					prompt: sanitize ? sanitize(rawPrompt) : rawPrompt,
 					inputImages,
 					aspectRatio: params.aspect_ratio,
 					imageSize: params.image_size,
@@ -345,9 +347,11 @@ export const imageGenTool: CustomTool<typeof imageGenSchema, ImageGenToolDetails
 
 			const attempted = candidates.map(model => `${model.provider}/${model.id}`).join(", ");
 			// 压平空白并截断每条 provider 错误；去掉句末句号，避免与统一补的标点叠成 `..`。
-			const reasons = failures.map(error =>
-				truncate(error.message.replace(/\s+/g, " ").trim(), MAX_FAILURE_REASON_CHARS).replace(/\.$/, ""),
-			);
+			const sanitize = ctx.toolSecrets?.sanitizeText;
+			const reasons = failures.map(error => {
+				const msg = sanitize ? sanitize(error.message) : error.message;
+				return truncate(msg.replace(/\s+/g, " ").trim(), MAX_FAILURE_REASON_CHARS).replace(/\.$/, "");
+			});
 			const failed = failures.length > 0 ? ` Failures: ${reasons.join("; ")}.` : "";
 			const suffix = skipped.length > 0 ? ` Skipped: ${skipped.join(", ")}.` : "";
 			throw new AggregateError(

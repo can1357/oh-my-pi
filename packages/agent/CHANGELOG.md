@@ -31,6 +31,9 @@
 ### Fixed
 
 - Agent turns now report `errorInternal` when an exception has neither an HTTP status nor an error kind.
+### Fixed
+
+- Fixed remote OpenAI and Anthropic compaction instructions bypassing transport credential redaction ([#21859](https://github.com/can1357/oh-my-pi/pull/21859) by [@asuffield](https://github.com/asuffield))
 
 ## [19.4.9] - 2026-12-08
 

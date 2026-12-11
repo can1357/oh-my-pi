@@ -5,6 +5,9 @@ import { completeSimple, retryTransientCompletion, validateToolCall } from "@oh-
 import { prompt } from "@oh-my-pi/pi-utils";
 import changelogSystemPrompt from "../../commit/prompts/changelog-system.md" with { type: "text" };
 import changelogUserPrompt from "../../commit/prompts/changelog-user.md" with { type: "text" };
+import { settings as defaultSettings, type Settings } from "../../config/settings";
+import type { SecretObfuscator } from "../../secrets/obfuscator";
+import { completeWithSecretBoundary } from "../../secrets/side-completion";
 import type { ChangelogGenerationResult } from "../../commit/types";
 import { toReasoningEffort } from "../../thinking/levels";
 import { extractTextContent, extractToolCall, parseJsonPayload } from "../utils";
@@ -37,6 +40,8 @@ export interface ChangelogPromptInput {
 	existingEntries?: string;
 	stat: string;
 	diff: string;
+	obfuscator?: SecretObfuscator;
+	settings?: Settings;
 }
 
 export async function generateChangelogEntries({
@@ -49,6 +54,8 @@ export async function generateChangelogEntries({
 	existingEntries,
 	stat,
 	diff,
+	obfuscator,
+	settings,
 }: ChangelogPromptInput): Promise<ChangelogGenerationResult> {
 	const userContent = prompt.render(changelogUserPrompt, {
 		changelog_path: changelogPath,
@@ -59,14 +66,20 @@ export async function generateChangelogEntries({
 	});
 	const response = await retryTransientCompletion(
 		() =>
-			completeSimple(
-				model,
+			completeWithSecretBoundary(
 				{
 					systemPrompt: [prompt.render(changelogSystemPrompt)],
 					messages: [{ role: "user", content: userContent, timestamp: Date.now() }],
 					tools: [changelogTool],
 				},
-				{ apiKey, sessionId, maxTokens: 1200, reasoning: toReasoningEffort(thinkingLevel) },
+				{ obfuscator, settings: settings ?? defaultSettings, obfuscateSystemPrompt: true },
+				safeContext =>
+					completeSimple(model, safeContext, {
+						apiKey,
+						sessionId,
+						maxTokens: 1200,
+						reasoning: toReasoningEffort(thinkingLevel),
+					}),
 			),
 		{ provider: model.provider },
 	);

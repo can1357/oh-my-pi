@@ -1,5 +1,6 @@
 import type {
 	Agent,
+	AgentOptions,
 	AgentMessage,
 	AgentTool,
 	AgentToolContext,
@@ -476,6 +477,11 @@ export interface AgentSessionConfig {
 	advisorConfigWarnings?: string[];
 	/** User configuration directory used to rediscover the advisor roster. */
 	advisorConfigDir?: string;
+	/** Tool secret-boundary hooks shared with advisor agents. */
+	transformToolCallArguments?: AgentOptions["transformToolCallArguments"];
+	prepareToolExecutionArguments?: AgentOptions["prepareToolExecutionArguments"];
+	transformToolResult?: AgentOptions["transformToolResult"];
+	sanitizeToolText?: AgentOptions["sanitizeToolText"];
 	/** Disconnect the MCP manager owned by this session during disposal. */
 	disconnectOwnedMcpManager?: () => Promise<void>;
 	/**

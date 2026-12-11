@@ -23,6 +23,7 @@ import {
 	type BoxEdges,
 	chatTextBackend,
 	checkBoxQuestions,
+	type ChoiceQuestion,
 	createNativeJudge,
 	idMap,
 	type ImageContent,
@@ -33,6 +34,7 @@ import {
 	nativeJudgmentSupportsBoxes,
 	nativeJudgmentSupportsImages,
 	type Judge,
+	type JudgmentState,
 	type JudgeOptions,
 	type JudgmentGatewayRoute,
 	type JudgmentRequest,
@@ -41,6 +43,7 @@ import {
 	type NativeJudge,
 	type Question,
 	type Questions,
+	type ScoreQuestion,
 	type TextBackend,
 	type TextCompletion,
 	type TextPrompt,
@@ -54,6 +57,7 @@ import { isEmbeddedImageContent } from "@oh-my-pi/pi-ai/images/shared";
 import { sendsImageInputOnWire } from "@oh-my-pi/pi-ai/providers/vision-guard";
 import { cascadeRulesRevision } from "@oh-my-pi/pi-catalog/compat/cascade";
 import { collapsedVariantAliasRevision } from "@oh-my-pi/pi-catalog/compat/collapse";
+import { withCredentialRedaction } from "@oh-my-pi/pi-ai/providers/transform-messages";
 import type { JudgmentImageInput } from "@oh-my-pi/pi-catalog/compat/judgment-images";
 import { calculateCost, getModelPricingStatus } from "@oh-my-pi/pi-catalog/models";
 import { logger, prompt, untilAborted } from "@oh-my-pi/pi-utils";
@@ -76,6 +80,11 @@ import { isModelUsageLedger, type ModelUsageLedger } from "../session/model-usag
 import { getTinyLocalModelSpec } from "../tiny/models";
 import localPromptTemplate from "../prompts/system/judgment-local.md" with { type: "text" };
 import { tinyModelClient } from "../tiny/title-client";
+import { type JsonValue as SecretJsonValue, type SecretObfuscator } from "../secrets/obfuscator";
+import { SecretValueSet } from "../secrets/placeholder";
+import { collectJsonKeysAndStringsRegexSecretValues, mapJsonKeysAndStrings } from "../secrets/placeholder-scan";
+import { obfuscateProviderError } from "../secrets/provider-stream";
+import { cfgSecretsEnabled, isSecretsScannerEnabled } from "../secrets/settings";
 import { type JudgmentCache, judgmentStateId, sharedJudgmentCache } from "./cache";
 
 export * from "./cache";
@@ -125,6 +134,8 @@ export interface JudgeDeps {
 	 * with role-value syntax; a selector matching nothing is logged once and ignored.
 	 */
 	leadModel?: string;
+	/** Optional secret obfuscator applied to judgment requests and thrown provider errors. */
+	obfuscator?: SecretObfuscator | (() => SecretObfuscator | undefined);
 }
 
 /**
@@ -137,6 +148,11 @@ interface JudgmentAttempt extends Omit<JudgmentUsage, "purpose"> {
 	responseModel?: string;
 	questions?: number;
 	cachedQuestions?: number;
+}
+
+interface ObfuscationSnapshot {
+	readonly obfuscator: SecretObfuscator | undefined;
+	readonly wasObfuscating: boolean;
 }
 
 interface PreparedImages {
@@ -561,6 +577,7 @@ export interface NativeJudgmentDeps {
 	signal?: AbortSignal;
 	onUsage?: (usage: JudgmentUsage) => void;
 	telemetry?: AgentTelemetryConfig;
+	obfuscator?: SecretObfuscator | (() => SecretObfuscator | undefined);
 }
 
 /**
@@ -585,6 +602,7 @@ export async function judgeNatively<Q extends Questions>(
 		onUsage: deps.onUsage,
 		telemetry: deps.telemetry,
 		cache: sharedJudgmentCache(),
+		obfuscator: deps.obfuscator,
 	});
 	const timeout = AbortSignal.timeout(timeoutMs);
 	const options = { signal: deps.signal ? AbortSignal.any([deps.signal, timeout]) : timeout };
@@ -635,25 +653,32 @@ export class ChainJudge implements Judge {
 			}
 		}
 		checkBoxQuestions(request);
+		const sendSnapshot = this.#snapshotObfuscator();
+		const safeRequest =
+			sendSnapshot.wasObfuscating && sendSnapshot.obfuscator
+				? obfuscateJudgmentRequest(sendSnapshot.obfuscator, request)
+				: request;
 		return this.#withCandidate(
 			async (candidateJudge, _kind, _model, prepared) => {
-				if (!prepared) return candidateJudge.judge(request, options);
-				const result = await candidateJudge.judge({ ...request, images: prepared.images }, options);
-				return prepared.fitted ? sourceBoxes(request.questions, result, prepared.fitted) : result;
+				if (!prepared) return candidateJudge.judge(safeRequest, options);
+				const result = await candidateJudge.judge({ ...safeRequest, images: prepared.images }, options);
+				return prepared.fitted ? sourceBoxes(safeRequest.questions, result, prepared.fitted) : result;
 			},
 			options,
-			request,
-			requestImages.length === 0
+			safeRequest,
+			(safeRequest.images?.length ?? 0) === 0
 				? undefined
 				: async (model, kind) => {
 						if (kind === "local") return undefined;
-						const fitted = kind === "native" ? await fitNativeImages(model, requestImages) : undefined;
+						const safeImages = safeRequest.images ?? [];
+						const fitted = kind === "native" ? await fitNativeImages(model, safeImages) : undefined;
 						// Judge images are not user attachments, so they keep the cap.
 						const images = fitted
 							? fitted.map(fit => fit.image)
-							: ((await normalizeModelContextImages([...requestImages], { model, autoResize: true })) ?? []);
+							: ((await normalizeModelContextImages([...safeImages], { model, autoResize: true })) ?? []);
 						return { images, fitted };
 					},
+			sendSnapshot,
 		);
 	}
 
@@ -676,6 +701,7 @@ export class ChainJudge implements Judge {
 		options: JudgeOptions,
 		request?: JudgmentRequest,
 		prepare?: (model: Model, kind: JudgeKind) => Promise<PreparedImages | undefined>,
+		sendSnapshot?: ObfuscationSnapshot,
 	): Promise<T> {
 		const requiresImages = (request?.images?.length ?? 0) > 0;
 		const signal = options.signal;
@@ -717,12 +743,16 @@ export class ChainJudge implements Judge {
 			this.#deps.costGate?.admit();
 			const kind = kindOf(candidate);
 			let timeout: AbortSignal | undefined;
+			const snapshot = sendSnapshot ?? this.#snapshotObfuscator();
+			const { obfuscator, wasObfuscating } = snapshot;
 			try {
 				// Image fitting is local work, not evidence that a provider route has stalled.
 				const prepared = prepare ? await untilAborted(signal, () => prepare(candidate.model, kind)) : undefined;
 				timeout = kind === "native" && configuredFallbackRemains ? AbortSignal.timeout(timeoutMs) : undefined;
 				const candidateSignal = timeout ? (signal ? AbortSignal.any([signal, timeout]) : timeout) : signal;
-				const judge = await untilAborted(candidateSignal, () => this.#createJudge(candidate, candidateSignal));
+				const judge = await untilAborted(candidateSignal, () =>
+					this.#createJudge(candidate, candidateSignal, snapshot),
+				);
 				if (!judge) {
 					lastUnavailable = `no API key for ${candidate.model.provider}/${candidate.model.id}`;
 					continue;
@@ -733,7 +763,18 @@ export class ChainJudge implements Judge {
 					continue;
 				}
 				compatibleCandidate = true;
-				return await untilAborted(candidateSignal, () => run(judge, kind, candidate.model, prepared));
+				const wrappedJudge: Judge =
+					request === undefined && wasObfuscating && obfuscator
+						? {
+								supportsImages: judge.supportsImages,
+								label: judge.label,
+								judge: (req, opts) => judge.judge(obfuscateJudgmentRequest(obfuscator, req), opts),
+							}
+						: judge;
+				return await withCredentialRedaction(
+					isSecretsScannerEnabled(cfgSecretsEnabled.get(this.#deps.settings)),
+					() => untilAborted(candidateSignal, () => run(wrappedJudge, kind, candidate.model, prepared)),
+				);
 			} catch (error) {
 				if (signal?.aborted) {
 					throw signal.reason instanceof Error ? signal.reason : new AIError.AbortError("judgment aborted");
@@ -751,10 +792,14 @@ export class ChainJudge implements Judge {
 					timeouts.set(timeoutKey, Date.now() + CANDIDATE_TIMEOUT_COOLDOWN_MS);
 					timedOutBefore = true;
 				}
-				lastFailure = error instanceof Error ? error.message : String(error);
+				const safeError =
+					wasObfuscating && obfuscator
+						? obfuscator.withOutputRedaction(() => obfuscateProviderError(obfuscator, error))
+						: error;
+				lastFailure = safeError instanceof Error ? safeError.message : String(safeError);
 				logger.warn("judgment candidate failed", {
 					candidate: identity,
-					status: AIError.status(error),
+					status: AIError.status(safeError),
 					error: lastFailure,
 					skippedForMs: rejected
 						? Number.isFinite(rejected.cooldownMs)
@@ -779,10 +824,25 @@ export class ChainJudge implements Judge {
 		throw new Error(`judgment: every judge candidate failed: ${lastFailure ?? lastUnavailable ?? "unknown error"}`);
 	}
 
+	#resolveObfuscator(): SecretObfuscator | undefined {
+		const source = this.#deps.obfuscator;
+		return typeof source === "function" ? source() : source;
+	}
+
+	#snapshotObfuscator(): ObfuscationSnapshot {
+		const obfuscator = this.#resolveObfuscator();
+		return { obfuscator, wasObfuscating: obfuscator?.obfuscates() === true };
+	}
+
 	/** Attribute one attempt: the ledger unless answered wholly from cache, and one telemetry span. */
-	#report(attempt: JudgmentAttempt): void {
-		const { startedAt, responseModel, questions, cachedQuestions, ...rest } = attempt;
-		const usage: JudgmentUsage = { purpose: this.#deps.purpose, ...rest };
+	#report(attempt: JudgmentAttempt, snapshot: ObfuscationSnapshot): void {
+		const { startedAt, responseModel, questions, cachedQuestions, errorMessage, ...rest } = attempt;
+		const { obfuscator, wasObfuscating } = snapshot;
+		const safeErrorMessage =
+			errorMessage !== undefined && wasObfuscating && obfuscator?.hasSecrets()
+				? obfuscator.withOutputRedaction(() => obfuscator.obfuscate(errorMessage))
+				: errorMessage;
+		const usage: JudgmentUsage = { purpose: this.#deps.purpose, ...rest, errorMessage: safeErrorMessage };
 		if (questions === undefined || cachedQuestions !== questions) {
 			this.#deps.costGate?.record(usage.usage.cost.total);
 			this.#deps.onUsage?.(usage);
@@ -875,10 +935,14 @@ export class ChainJudge implements Judge {
 		return list;
 	}
 
-	async #createJudge(candidate: RoleChainCandidate, signal: AbortSignal | undefined): Promise<Judge | undefined> {
+	async #createJudge(
+		candidate: RoleChainCandidate,
+		signal: AbortSignal | undefined,
+		snapshot: ObfuscationSnapshot,
+	): Promise<Judge | undefined> {
 		const model = candidate.model;
 		if (model.api === "local-inference") {
-			return new TextJudge(new LocalTextBackend(model.id, attempt => this.#report(attempt)));
+			return new TextJudge(new LocalTextBackend(model.id, attempt => this.#report(attempt, snapshot)));
 		}
 		if (!(await this.#deps.registry.getApiKey(model, this.#deps.sessionId, { signal }))) return undefined;
 		const apiKey = this.#deps.registry.resolver(model, this.#deps.sessionId);
@@ -891,7 +955,7 @@ export class ChainJudge implements Judge {
 					judge,
 					model,
 					this.#deps.cache,
-					attempt => this.#report(attempt),
+					attempt => this.#report(attempt, snapshot),
 					route => servedCatalogModel(registry, model, route),
 				),
 				signal,
@@ -906,17 +970,20 @@ export class ChainJudge implements Judge {
 			// Sole attribution point for prompted judgments: TextJudge's result.usage
 			// aggregates these same attempts and must never be billed again.
 			onAttempt: attempt =>
-				this.#report({
-					role: "judge",
-					api: attempt.api,
-					provider: attempt.provider,
-					model: attempt.model,
-					usage: attempt.usage,
-					stopReason: attempt.stopReason,
-					errorMessage: attempt.errorMessage,
-					duration: attempt.duration,
-					startedAt: attempt.timestamp,
-				}),
+				this.#report(
+					{
+						role: "judge",
+						api: attempt.api,
+						provider: attempt.provider,
+						model: attempt.model,
+						usage: attempt.usage,
+						stopReason: attempt.stopReason,
+						errorMessage: attempt.errorMessage,
+						duration: attempt.duration,
+						startedAt: attempt.timestamp,
+					},
+					snapshot,
+				),
 		});
 		return new TextJudge(backend);
 	}
@@ -1192,4 +1259,136 @@ function rejectionOf(error: unknown): { reason: string; cooldownMs: number } | u
 function isAbortOrTimeout(error: unknown): boolean {
 	if (error instanceof Error && (error.name === "AbortError" || error.name === "TimeoutError")) return true;
 	return AIError.is(AIError.classify(error), AIError.Flag.Abort);
+}
+
+function obfuscateJudgmentRequest<Q extends Questions>(
+	obfuscator: SecretObfuscator,
+	request: JudgmentRequest<Q>,
+): JudgmentRequest<Q> {
+	if (!obfuscator.obfuscates()) return request;
+	return obfuscator.batch(() => {
+		const sharedRegexSecretValues = new SecretValueSet();
+		const collect = (text: string): string => {
+			for (const value of obfuscator.collectRegexSecretValuesForObfuscation(text)) {
+				sharedRegexSecretValues.add(value);
+			}
+			return text;
+		};
+		if (typeof request.state === "string") collect(request.state);
+		else {
+			for (const value of collectJsonKeysAndStringsRegexSecretValues(obfuscator, request.state as SecretJsonValue)) {
+				sharedRegexSecretValues.add(value);
+			}
+		}
+		for (const q of Object.values(request.questions)) {
+			collect(q.instructions);
+			if (q.type === "choice") {
+				for (const rubric of Object.values(q.criteria)) {
+					if (typeof rubric === "string") collect(rubric);
+				}
+			} else if (q.type === "noul" && q.criteria) {
+				if (typeof q.criteria.true === "string") collect(q.criteria.true);
+				if (typeof q.criteria.false === "string") collect(q.criteria.false);
+			} else if (q.type === "score") {
+				for (const item of q.criteria) collect(item);
+			}
+		}
+		for (const image of request.images ?? []) {
+			if (typeof image.url === "string" && !image.url.startsWith("data:")) collect(image.url);
+			if (typeof image.providerFile?.id === "string") collect(image.providerFile.id);
+			if (typeof image.providerFile?.uri === "string") collect(image.providerFile.uri);
+		}
+
+		const redact = (text: string): string => obfuscator.obfuscate(text, sharedRegexSecretValues);
+		const state: JudgmentState =
+			typeof request.state === "string"
+				? redact(request.state)
+				: (mapJsonKeysAndStrings(request.state as SecretJsonValue, redact) as JudgmentState);
+
+		let questionsChanged = false;
+		const mappedQuestions: Record<string, Question> = {};
+		for (const [id, q] of Object.entries(request.questions)) {
+			if (redact(id) !== id) {
+				throw new Error("Judgment question IDs cannot contain secrets.");
+			}
+			const instructions = redact(q.instructions);
+			let mapped: Question = q;
+			if (q.type === "choice") {
+				for (const label of Object.keys(q.criteria)) {
+					if (redact(label) !== label) {
+						throw new Error("Judgment choice labels cannot contain secrets.");
+					}
+				}
+				let criteriaChanged = false;
+				const criteria: Record<string, string | null> = {};
+				for (const [label, rubric] of Object.entries(q.criteria)) {
+					const nextRubric = typeof rubric === "string" ? redact(rubric) : rubric;
+					if (nextRubric !== rubric) criteriaChanged = true;
+					criteria[label] = nextRubric;
+				}
+				if (instructions !== q.instructions || criteriaChanged) {
+					mapped = {
+						...q,
+						instructions,
+						criteria: criteriaChanged ? (criteria as ChoiceQuestion["criteria"]) : q.criteria,
+					};
+				}
+			} else if (q.type === "noul") {
+				let criteria = q.criteria;
+				if (criteria) {
+					const t = typeof criteria.true === "string" ? redact(criteria.true) : criteria.true;
+					const f = typeof criteria.false === "string" ? redact(criteria.false) : criteria.false;
+					if (t !== criteria.true || f !== criteria.false) criteria = { ...criteria, true: t, false: f };
+				}
+				if (instructions !== q.instructions || criteria !== q.criteria) {
+					mapped = { ...q, instructions, criteria };
+				}
+			} else if (q.type === "score") {
+				const [first, second, ...rest] = q.criteria;
+				const nextFirst = redact(first);
+				const nextSecond = redact(second);
+				let criteriaChanged = nextFirst !== first || nextSecond !== second;
+				const nextRest = rest.map(item => {
+					const next = redact(item);
+					if (next !== item) criteriaChanged = true;
+					return next;
+				});
+				if (instructions !== q.instructions || criteriaChanged) {
+					const nextCriteria: ScoreQuestion["criteria"] = [nextFirst, nextSecond, ...nextRest];
+					mapped = {
+						...q,
+						instructions,
+						criteria: criteriaChanged ? nextCriteria : q.criteria,
+					};
+				}
+			} else if (instructions !== q.instructions) {
+				mapped = { ...q, instructions };
+			}
+			if (mapped !== q) questionsChanged = true;
+			mappedQuestions[id] = mapped;
+		}
+		const questions = questionsChanged ? (mappedQuestions as Q) : request.questions;
+
+		let imagesChanged = false;
+		const mappedImages = request.images?.map(image => {
+			const url = typeof image.url === "string" && !image.url.startsWith("data:") ? redact(image.url) : image.url;
+			let providerFile = image.providerFile;
+			if (providerFile) {
+				const id = typeof providerFile.id === "string" ? redact(providerFile.id) : providerFile.id;
+				const uri = typeof providerFile.uri === "string" ? redact(providerFile.uri) : providerFile.uri;
+				if (id !== providerFile.id || uri !== providerFile.uri) providerFile = { ...providerFile, id, uri };
+			}
+			if (url !== image.url || providerFile !== image.providerFile) {
+				imagesChanged = true;
+				return { ...image, url, providerFile };
+			}
+			return image;
+		});
+		const images = imagesChanged ? mappedImages : request.images;
+
+		if (state === request.state && questions === request.questions && images === request.images) {
+			return request;
+		}
+		return { ...request, state, questions, images };
+	});
 }

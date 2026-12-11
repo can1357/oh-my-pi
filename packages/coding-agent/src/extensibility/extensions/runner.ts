@@ -2,6 +2,7 @@
  * Extension runner - executes extensions and manages their lifecycle.
  */
 import { AsyncLocalStorage } from "node:async_hooks";
+import { ToolAbortError, ToolError } from "../../tools/tool-errors";
 import {
 	type AgentMessage,
 	type AgentTool,
@@ -30,7 +31,7 @@ import { canonicalKeyId, type KeyId } from "../../config/keybindings/key-id";
 import { KeybindingsManager } from "../../config/keybindings/keybindings";
 import { KEYBINDINGS, type Keybinding } from "../../config/keybindings/app-keybindings";
 import { appApproveKeys, appFollowUpKeys } from "../../config/keybindings/matchers";
-import { isRecord, logger } from "@oh-my-pi/pi-utils";
+import { isRecord, logger, toError } from "@oh-my-pi/pi-utils";
 import { refreshShellConfigCache } from "@oh-my-pi/pi-utils/procmgr";
 import { MAIN_AGENT_RULE_NAME } from "../../capability/rule";
 import type { ModelRegistry } from "../../config/model-registry";
@@ -937,13 +938,50 @@ export class ExtensionRunner {
 			throw new Error(`invokeTool: delegation depth exceeded 8 (recursive invokeTool for "${name}"?)`);
 		}
 		const toolCallId = `invoke-${name}-${Date.now().toString(36)}-${depth}`;
-		return (await resolved.tool.execute(
-			toolCallId,
-			params as never,
-			options?.signal,
-			options?.onUpdate as never,
-			options?.callerContext ?? resolved.makeContext(),
-		)) as AgentToolResult<TDetails>;
+		const ctx = options?.callerContext ?? resolved.makeContext();
+		const secrets = ctx.toolSecrets;
+		const preparedParams = secrets ? secrets.prepareArguments(params, name) : params;
+		const onUpdate = options?.onUpdate;
+		const wrappedOnUpdate =
+			onUpdate && secrets
+				? ((partial =>
+						onUpdate(
+							secrets.transformResult(partial, name) as AgentToolResult<TDetails>,
+						)) as AgentToolUpdateCallback<TDetails>)
+				: onUpdate;
+		try {
+			const result = (await resolved.tool.execute(
+				toolCallId,
+				preparedParams as never,
+				options?.signal,
+				wrappedOnUpdate as never,
+				ctx,
+			)) as AgentToolResult<TDetails>;
+			return secrets ? (secrets.transformResult(result, name) as AgentToolResult<TDetails>) : result;
+		} catch (error) {
+			if (!secrets) throw error;
+			const original = toError(error);
+			const message = secrets.sanitizeText(original.message);
+			const errName = secrets.sanitizeText(original.name);
+			const stack = original.stack === undefined ? undefined : secrets.sanitizeText(original.stack);
+			if (
+				message === original.message &&
+				errName === original.name &&
+				stack === original.stack &&
+				original.cause === undefined
+			) {
+				throw error;
+			}
+			const safe =
+				original instanceof ToolAbortError
+					? new ToolAbortError(message)
+					: original instanceof ToolError
+						? new ToolError(message)
+						: new Error(message);
+			safe.name = errName;
+			safe.stack = stack;
+			throw safe;
+		}
 	}
 
 	constructor(
@@ -2278,6 +2316,7 @@ export class ExtensionRunner {
 				ui: delegation.context.ui,
 				hasUI: delegation.context.hasUI,
 				toolCall: delegation.context.toolCall,
+				toolSecrets: delegation.context.toolSecrets,
 			},
 			invokeTool:
 				delegation !== undefined && this.hasNativeTool(delegation.toolName)

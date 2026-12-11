@@ -25,6 +25,9 @@ import {
 import { formatOutputNotice, type OutputMeta } from "../tools/output-meta-format";
 import { isRecord, logger } from "@oh-my-pi/pi-utils";
 import type { ToolSession } from "../tools";
+import type { SecretObfuscator } from "../secrets/obfuscator";
+import { SecretValueSet } from "../secrets/placeholder";
+import { obfuscateTextWithBoundary } from "../secrets/side-completion";
 import { buildCallContext, callCommand, callSummary } from "./context";
 import { RecordingScorer, SCORE_FREE_SCORER } from "./scorer";
 import { SpotlightExperiment } from "./session";
@@ -142,6 +145,220 @@ export interface ShapedBlocks {
  * trace points at. One block's original names its window by `start`/`path`; several blocks' name theirs in
  * `windows`, each with its own rank.
  */
+function alignRedactedLines(origLines: readonly string[], redactedJoined: string): string[] {
+	const redactedLines = redactedJoined.split("\n");
+	if (redactedLines.length === origLines.length) return redactedLines;
+
+	const origLen = origLines.length;
+	const redLen = redactedLines.length;
+	let prefix = 0;
+	while (prefix < origLen && prefix < redLen && origLines[prefix] === redactedLines[prefix]) prefix++;
+
+	let suffix = 0;
+	while (
+		suffix < origLen - prefix &&
+		suffix < redLen - prefix &&
+		origLines[origLen - 1 - suffix] === redactedLines[redLen - 1 - suffix]
+	) {
+		suffix++;
+	}
+
+	const out = origLines.slice();
+	const origMidStart = prefix;
+	const origMidEnd = origLen - suffix;
+	const redMidStart = prefix;
+	const redMidEnd = redLen - suffix;
+
+	// Anchor only on lines that appear uniquely in both middle slices so repeated lines (e.g. "" or "}")
+	// inside multiline secrets cannot hijack synchronization.
+	const origCount = new Map<string, number>();
+	for (let o = origMidStart; o < origMidEnd; o++) {
+		const line = origLines[o]!;
+		origCount.set(line, (origCount.get(line) ?? 0) + 1);
+	}
+	const redUniqueIndex = new Map<string, number>();
+	for (let r = redMidStart; r < redMidEnd; r++) {
+		const line = redactedLines[r]!;
+		redUniqueIndex.set(line, redUniqueIndex.has(line) ? -1 : r);
+	}
+
+	const mapSpan = (oStart: number, oEnd: number, rStart: number, rEnd: number): void => {
+		const oCount = oEnd - oStart;
+		const rCount = rEnd - rStart;
+		if (oCount <= 0) return;
+		if (rCount <= 0) {
+			for (let i = oStart; i < oEnd; i++) out[i] = "";
+			return;
+		}
+		if (oCount === rCount) {
+			for (let k = 0; k < oCount; k++) out[oStart + k] = redactedLines[rStart + k]!;
+			return;
+		}
+		if (rCount < oCount) {
+			for (let k = 0; k < oCount; k++) {
+				out[oStart + k] = k < rCount ? redactedLines[rStart + k]! : "";
+			}
+			return;
+		}
+		for (let k = 0; k < oCount - 1; k++) out[oStart + k] = redactedLines[rStart + k]!;
+		out[oEnd - 1] = redactedLines.slice(rStart + oCount - 1, rEnd).join(" ");
+	};
+
+	let oCursor = origMidStart;
+	let rCursor = redMidStart;
+	for (let o = origMidStart; o < origMidEnd; o++) {
+		const line = origLines[o]!;
+		if (origCount.get(line) !== 1) continue;
+		const matchR = redUniqueIndex.get(line);
+		if (matchR === undefined || matchR < rCursor) continue;
+		mapSpan(oCursor, o, rCursor, matchR);
+		out[o] = line;
+		oCursor = o + 1;
+		rCursor = matchR + 1;
+	}
+	mapSpan(oCursor, origMidEnd, rCursor, redMidEnd);
+	return out;
+}
+
+const LINE_PREFIX_RE = /^\s*\d+(?:(?:#[A-Z0-9]+)?[|:]|\t)/;
+
+function projectLinePrefixed(
+	shown: readonly string[],
+	origLines: readonly string[],
+	safeLines: readonly string[],
+): string[] {
+	return shown.map((line, i) => {
+		const orig = origLines[i] ?? "";
+		const safe = safeLines[i] ?? "";
+		if (safe === orig) return line;
+		if (orig.length > 0 && line.endsWith(orig)) {
+			return `${line.slice(0, line.length - orig.length)}${safe}`;
+		}
+		const prefix = LINE_PREFIX_RE.exec(line)?.[0] ?? "";
+		return `${prefix}${safe}`;
+	});
+}
+
+function redactBlockTextWithWindow(
+	text: string,
+	obfuscator: SecretObfuscator,
+	sharedRegexValues: ReadonlySet<string>,
+	origShownJoined?: string,
+	safeShownJoined?: string,
+): string {
+	let nextText = text;
+	if (origShownJoined && safeShownJoined !== undefined && nextText.includes(origShownJoined)) {
+		nextText = nextText.replace(origShownJoined, () => safeShownJoined);
+	} else {
+		const lines = nextText.split("\n");
+		const hasPrefixedLines = lines.some(line => LINE_PREFIX_RE.test(line));
+		if (hasPrefixedLines) {
+			let idx = 0;
+			while (idx < lines.length) {
+				if (!LINE_PREFIX_RE.test(lines[idx]!)) {
+					idx++;
+					continue;
+				}
+				const start = idx;
+				const prefixes: string[] = [];
+				const bodies: string[] = [];
+				while (idx < lines.length) {
+					const match = LINE_PREFIX_RE.exec(lines[idx]!);
+					if (!match) break;
+					prefixes.push(match[0]);
+					bodies.push(lines[idx]!.slice(match[0].length));
+					idx++;
+				}
+				const joinedBodies = bodies.join("\n");
+				const redactedBodies = obfuscator.obfuscate(joinedBodies, sharedRegexValues);
+				if (redactedBodies !== joinedBodies) {
+					const aligned = alignRedactedLines(bodies, redactedBodies);
+					for (let k = 0; k < aligned.length; k++) {
+						lines[start + k] = `${prefixes[k]!}${aligned[k]!}`;
+					}
+				}
+			}
+			nextText = lines.join("\n");
+		}
+	}
+	return obfuscator.obfuscate(nextText, sharedRegexValues);
+}
+
+function obfuscateShapeBlocks(
+	obfuscator: SecretObfuscator,
+	blocks: readonly ShapeBlockRequest[],
+): readonly ShapeBlockRequest[] {
+	return obfuscator.withOutputRedaction(() =>
+		obfuscator.batch(() => {
+			const sharedRegexValues = new SecretValueSet();
+			const collectText = (value: string | undefined): void => {
+				if (value === undefined) return;
+				for (const secret of obfuscator.collectRegexSecretValuesForObfuscation(value)) {
+					sharedRegexValues.add(secret);
+				}
+			};
+			for (const block of blocks) {
+				collectText(block.text);
+				collectText(block.plain);
+				collectText(block.path);
+				if (block.read) {
+					collectText(block.read.path);
+					collectText(block.read.lines.join("\n"));
+					collectText(block.read.shown.join("\n"));
+				}
+			}
+			return blocks.map(block => {
+				let safeRead = block.read;
+				let origShownJoined: string | undefined;
+				let safeShownJoined: string | undefined;
+				if (block.read) {
+					const origLines = block.read.lines;
+					const origJoined = origLines.join("\n");
+					const redactedSource = obfuscator.obfuscate(origJoined, sharedRegexValues);
+					const safeLines =
+						redactedSource === origJoined ? origLines : alignRedactedLines(origLines, redactedSource);
+					const rawSafeShown =
+						safeLines === origLines
+							? block.read.shown
+							: projectLinePrefixed(block.read.shown, origLines, safeLines);
+					const safeShown = rawSafeShown.map(line => obfuscator.obfuscate(line, sharedRegexValues));
+					origShownJoined = block.read.shown.join("\n");
+					safeShownJoined = safeShown.join("\n");
+					safeRead = {
+						...block.read,
+						path: obfuscator.obfuscate(block.read.path, sharedRegexValues),
+						lines: safeLines,
+						shown: safeShown,
+					};
+				}
+				const safeText = redactBlockTextWithWindow(
+					block.text,
+					obfuscator,
+					sharedRegexValues,
+					origShownJoined,
+					safeShownJoined,
+				);
+				const safePlain =
+					block.plain === undefined
+						? undefined
+						: redactBlockTextWithWindow(
+								block.plain,
+								obfuscator,
+								sharedRegexValues,
+								origShownJoined,
+								safeShownJoined,
+							);
+				return {
+					...block,
+					text: safeText,
+					...(safePlain !== undefined ? { plain: safePlain } : {}),
+					...(block.path !== undefined ? { path: obfuscator.obfuscate(block.path, sharedRegexValues) } : {}),
+					...(safeRead !== undefined ? { read: safeRead } : {}),
+				};
+			});
+		}),
+	);
+}
 export async function shapeToolBlocks(
 	session: ToolSession,
 	toolCallId: string,
@@ -154,38 +371,67 @@ export async function shapeToolBlocks(
 	const experiment = shapingExperiment(session);
 	if (!experiment?.shapesTool(call.tool)) return { texts };
 	experiment.claimCall(toolCallId);
+	const obfuscator = session.getObfuscator?.();
+	const safeCall: ShapeCall = obfuscator?.obfuscates()
+		? obfuscator.withOutputRedaction(() =>
+				obfuscator.batch(() => ({
+					tool: call.tool,
+					source: obfuscator.obfuscate(call.source),
+					...(call.command !== undefined ? { command: obfuscator.obfuscate(call.command) } : {}),
+				})),
+			)
+		: call;
+	const safeBlocks: readonly ShapeBlockRequest[] = obfuscator?.obfuscates()
+		? obfuscateShapeBlocks(obfuscator, blocks)
+		: blocks;
+	const safeLayout: ShapeLayout = obfuscator?.obfuscates()
+		? obfuscator.withOutputRedaction(() =>
+				obfuscator.batch(() =>
+					layout.map(entry => (typeof entry === "string" ? obfuscator.obfuscate(entry) : entry)),
+				),
+			)
+		: layout;
 	// Drawn before shaping, so held-out and score-free results are random shares of the results shaping would cut.
 	const coins = experiment.drawCoins();
 	const scorer = new RecordingScorer(experiment.client, experiment.thinking);
 	const state = experiment.shapeState;
 	const started = performance.now();
-	const single = blocks.length === 1;
-	const plains = blocks.map(block => block.plain ?? block.text);
-	const plainTokens = blocks.map((block, i) => (plains[i] !== block.text ? countTokens(plains[i]) : undefined));
-	const inputs: ShapeInput[] = blocks.map(({ plain: _plain, plainWidthCut: _widthCut, ...block }) => ({
+	const single = safeBlocks.length === 1;
+	const plains = safeBlocks.map(block => block.plain ?? block.text);
+	const plainTokens = safeBlocks.map((block, i) => (plains[i] !== block.text ? countTokens(plains[i]) : undefined));
+	const inputs: ShapeInput[] = safeBlocks.map(({ plain: _plain, plainWidthCut: _widthCut, ...block }) => ({
 		...block,
-		tool: call.tool,
-		...(call.command !== undefined ? { command: call.command } : {}),
+		tool: safeCall.tool,
+		...(safeCall.command !== undefined ? { command: safeCall.command } : {}),
 		cwd: session.cwd,
 		toolCallId,
 	}));
-	const outcomes: (ShapeOutcome | undefined)[] = blocks.map(() => undefined);
+	const outcomes: (ShapeOutcome | undefined)[] = safeBlocks.map(() => undefined);
 	const errors: string[] = [];
 	const failed = (caught: unknown) => {
-		const error = caught instanceof Error ? caught.message : String(caught);
+		const rawError = caught instanceof Error ? caught.message : String(caught);
+		const error = obfuscateTextWithBoundary(obfuscator, rawError);
 		errors.push(error);
-		logger.warn("spotlight: shaping failed; keeping the unshaped result", { tool: call.tool, error });
+		logger.warn("spotlight: shaping failed; keeping the unshaped result", { tool: safeCall.tool, error });
 	};
 	try {
 		const ctx =
-			session.getCallContext?.(toolCallId, call.source) ??
-			buildCallContext([], toolCallId, call.source, session.getToolCallIntent?.(toolCallId));
+			session.getCallContext?.(toolCallId, safeCall.source) ??
+			buildCallContext(
+				[],
+				toolCallId,
+				safeCall.source,
+				(() => {
+					const rawIntent = session.getToolCallIntent?.(toolCallId);
+					return rawIntent !== undefined ? obfuscateTextWithBoundary(obfuscator, rawIntent) : undefined;
+				})(),
+			);
 		// What counts as seen is what is in the model's context now, whatever left it since the last result.
 		const context = session.getContextMessages?.();
 		if (context) syncSeen(state, context);
-		const cuts = noteCall(state, ctx, call.tool, call.command ?? "", toolCallId);
+		const cuts = noteCall(state, ctx, safeCall.tool, safeCall.command ?? "", toolCallId);
 		const shapedBlocks: ShapedBlock[] = [];
-		for (const [i, block] of blocks.entries()) {
+		for (const [i, block] of safeBlocks.entries()) {
 			const tokens = plainTokens[i];
 			try {
 				const shaped = await shapeBlock(
@@ -210,16 +456,16 @@ export async function shapeToolBlocks(
 		failed(caught);
 	}
 	const join = (parts: readonly string[]) =>
-		layout.map(piece => (typeof piece === "number" ? parts[piece] : piece)).join("");
-	const shapedTexts = blocks.map((block, i) => outcomes[i]?.text ?? block.text);
+		safeLayout.map(piece => (typeof piece === "number" ? parts[piece] : piece)).join("");
+	const shapedTexts = safeBlocks.map((block, i) => outcomes[i]?.text ?? block.text);
 	const capped = outcomes.map(outcome => outcome?.capped === true);
-	const cutAt = blocks.map((block, i) => shapedTexts[i] !== block.text && !capped[i]);
+	const cutAt = safeBlocks.map((block, i) => shapedTexts[i] !== block.text && !capped[i]);
 	const cut = cutAt.includes(true);
 	const holdout = coins.holdout && cut;
-	const inText = join(blocks.map(block => block.text));
+	const inText = join(safeBlocks.map(block => block.text));
 	const plainText = join(plains);
 	// What the model gets, or would get when held out: each cut block's cut beside the other blocks' plain text.
-	const cutText = join(blocks.map((_, i) => (cutAt[i] ? shapedTexts[i] : plains[i])));
+	const cutText = join(safeBlocks.map((_, i) => (cutAt[i] ? shapedTexts[i] : plains[i])));
 	const first = single ? outcomes[0] : undefined;
 	const inTokens = first?.inTokens ?? countTokens(inText);
 	const plainTokensOrIn = single
@@ -282,7 +528,7 @@ export async function shapeToolBlocks(
 		if (traces.every(trace => trace !== undefined)) {
 			try {
 				const shapedUrl = holdout ? await experiment.sink.save(cutText, call.tool) : undefined;
-				spotlight.original = await originalOf(experiment, inputs, traces, outcomes, layout, shapedUrl);
+				spotlight.original = await originalOf(experiment, inputs, traces, outcomes, safeLayout, shapedUrl);
 				if (scorer.params) spotlight.request = scorer.params;
 			} catch (caught) {
 				logger.debug("spotlight: original not saved", { tool: call.tool, error: String(caught) });

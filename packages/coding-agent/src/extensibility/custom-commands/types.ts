@@ -11,6 +11,8 @@ import type * as zod from "@oh-my-pi/omptype/zod";
 import type { ExtensionUIContext } from "../extensions/types";
 import type { ExecOptions, ExecResult, HookCommandContext } from "../../extensibility/hooks/types";
 import type { AutocompleteItem } from "../../autocomplete/autocomplete";
+import type { Settings } from "../../config/settings";
+import type { SecretObfuscator } from "../../secrets/obfuscator";
 import type * as PiCodingAgent from "../../index";
 
 // Re-export for custom commands to use
@@ -21,6 +23,8 @@ export interface CustomCommandContext extends HookCommandContext {
 	ui: ExtensionUIContext;
 	/** Aborts when the session is aborted while the command runs; pass it to work the command waits on. */
 	signal?: AbortSignal;
+	obfuscator?: SecretObfuscator;
+	settings?: Settings;
 }
 
 /**
