@@ -449,8 +449,11 @@ describe("ModelRegistry runtime provider registration", () => {
 			const model = target.find("deepseek", "deepseek-v4-flash");
 			return [model?.identity.revision, model?.int, model?.tps];
 		};
-		expect(metrics(owner)[0]).toBe("4.1.0");
-		expect(metrics(mirror)).toEqual(metrics(owner));
+		const [revision, int, tps] = metrics(owner);
+		expect(revision).toBe("4.1.0");
+		expect(int).toBeDefined();
+		expect(tps).toBeDefined();
+		expect(metrics(mirror)).toEqual([revision, int, tps]);
 	});
 
 	test("static fallback models combine with dynamic discovery, which retryUnavailableDiscovery recovers", async () => {

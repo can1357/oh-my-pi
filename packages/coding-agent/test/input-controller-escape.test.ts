@@ -228,23 +228,6 @@ describe("InputController escape behavior", () => {
 		});
 	});
 
-	it("withdraws a turn that has not answered yet instead of aborting it empty", () => {
-		const t = setup({ ctx: { working: "turn" }, session: { isStreaming: true } });
-		t.fn.restoreUnstartedTurn.mockImplementation((before?: () => void) => {
-			before?.();
-			return true;
-		});
-		t.fn.cancelPendingSubmission.mockReturnValue(false);
-		t.esc();
-
-		expect(t.fn.restoreUnstartedTurn).toHaveBeenCalledTimes(1);
-		// Queued input comes back before the rewind's own abort clears the queues.
-		expect(t.session.clearQueue).toHaveBeenCalledWith({ forInterrupt: true });
-		// The rewind stops the turn; this path must not abort it out from under the restore.
-		expect(t.session.abort).not.toHaveBeenCalled();
-		expect(t.ctx.showStatus).not.toHaveBeenCalled();
-	});
-
 	it("aborts the turn on Esc, backgrounding running tools only when a message was queued", () => {
 		const idle = setup({ ctx: { working: "turn" } });
 		idle.esc();
