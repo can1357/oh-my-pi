@@ -10,9 +10,9 @@ import { getConfigDirs } from "../config";
 import type { ModelRegistry } from "../config/model-registry";
 import {
 	resolveAgentAdvisorSelection,
-	resolveAgentModelPatterns,
 	resolveAgentPrewalkPattern,
 	resolveConfiguredModelPatterns,
+	resolveEffectiveAgentModelSelection,
 	resolveModelOverride,
 } from "../config/model-resolver";
 import type { Settings } from "../config/settings";
@@ -82,8 +82,8 @@ export function createAgentsHubDeps(
 			});
 		},
 		getAvailableModels: () => modelRegistry.getAvailable(),
-		effectiveModelPatterns: agent =>
-			resolveAgentModelPatterns({
+		effectiveModelSelection: agent =>
+			resolveEffectiveAgentModelSelection({
 				settingsOverride: agent.overrideModel,
 				agentModel: agent.model,
 				settings,

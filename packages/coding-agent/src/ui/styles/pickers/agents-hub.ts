@@ -53,8 +53,8 @@ export type AgentsHubBody =
 			/** The selected agent's summary. */
 			readonly detail?: {
 				readonly description: string;
-				/** Effective model patterns, comma-joined ("" for the session model). */
-				readonly patterns: string;
+				/** Configured selector before role expansion; omitted for the session model. */
+				readonly selector?: string;
 				readonly resolved?: string;
 				readonly prewalk?: string;
 				readonly advisor?: string;
@@ -180,7 +180,7 @@ function listRows(
 	if (!detail) lines.push(theme.style("dim", " Select an agent to inspect"), "", "");
 	else {
 		lines.push(truncate(` ${theme.style("dim", replaceTabs(detail.description))}`, width));
-		const model = detail.patterns ? replaceTabs(detail.patterns) : theme.style("dim", "(session model)");
+		const model = detail.selector ? replaceTabs(detail.selector) : theme.style("dim", "(session model)");
 		const resolved = detail.resolved ? ` ${theme.style("dim", "→")} ${theme.style("success", detail.resolved)}` : "";
 		lines.push(truncate(` ${theme.style("muted", "model:")} ${model}${resolved}`, width));
 		const flag = (label: string, value: string | undefined): string =>
