@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- Fixed asides being lost and the original error being masked when a queued follow-up or aside failed with a value that cannot be converted to a string
+- Fixed asides being lost and the original error being masked when a queued follow-up or aside failed with a value that cannot be converted to a string ([#22598](https://github.com/can1357/oh-my-pi/pull/22598) by [@jorgoose](https://github.com/jorgoose))
 
 ## [19.5.1] - 2026-12-11
 
