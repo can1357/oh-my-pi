@@ -379,6 +379,14 @@ describe("message sync", () => {
 		expect(mgr.build(makeContext(), OPTS).messages[0]).toBe(reverted);
 	});
 
+	it("replaces a background job notice with a same-text required note", () => {
+		const mgr = syncedManager();
+		mgr.syncMessages([msg("developer", "note", { jobResult: true })]);
+		const required = msg("developer", "note");
+		mgr.syncMessages([required]);
+		expect(mgr.build(makeContext(), OPTS).messages[0]).toBe(required);
+	});
+
 	it("treats fresh-object clones with identical bytes as stable and still detects real rewrites", () => {
 		const mgr = syncedManager();
 		const originals = [msg("user", "q1"), msg("assistant", "a1")];

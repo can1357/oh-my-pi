@@ -23,7 +23,7 @@ function generate(seed: number): Message[] {
 	const messages: Message[] = [];
 	const input = (): Message => {
 		const timestamp = 0;
-		switch (pick(["task", "steer", "summary", "bash", "continue", "developer"] as const)) {
+		switch (pick(["task", "steer", "summary", "bash", "continue", "developer", "notice", "notice"] as const)) {
 			case "task":
 				return { role: "user", content: text("task"), timestamp };
 			case "steer":
@@ -35,7 +35,14 @@ function generate(seed: number): Message[] {
 			case "continue":
 				return { role: "developer", content: text("continue"), synthetic: true, timestamp };
 			case "developer":
-				return { role: "developer", content: text("developer"), timestamp };
+				return {
+					role: "developer",
+					content: text("developer"),
+					attribution: pick(["agent", "user"] as const),
+					timestamp,
+				};
+			case "notice":
+				return { role: "developer", content: text("notice"), attribution: "agent", jobResult: true, timestamp };
 		}
 	};
 
@@ -103,8 +110,12 @@ it("keeps every user and developer message and complete tool groups in each boun
 		if (!sent.some(value => value.startsWith("<omitted-history"))) continue;
 		bounded++;
 
+		let split = messages.length;
+		while (split > 0 && (messages[split - 1]!.role === "user" || messages[split - 1]!.role === "developer")) split--;
 		for (const [index, message] of messages.entries()) {
-			if (message.role === "user" || message.role === "developer") {
+			// Background job results before the new input are context, like tool results; every other input is required.
+			const jobResult = message.role === "developer" && message.jobResult === true && index < split;
+			if ((message.role === "user" || message.role === "developer") && !jobResult) {
 				expect(sent, `seed ${seed} input ${index}`).toContain(message.content as string);
 			}
 		}

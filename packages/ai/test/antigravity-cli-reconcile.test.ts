@@ -660,6 +660,52 @@ describe("antigravity-cli replayPrompt", () => {
 		expect(sent).not.toContain("ORPHAN");
 	});
 
+	it("drops old background job results, oldest first, but keeps other agent notices", () => {
+		const notice = (index: number): Message => ({
+			role: "developer",
+			content: `<system-notice> job ${index} finished ${"n".repeat(6_000)}`,
+			attribution: "agent",
+			jobResult: true,
+			timestamp: 0,
+		});
+		const blocks = replayPrompt([
+			user("original task"),
+			{ role: "developer", content: "<system-reminder> plan mode is read-only", attribution: "agent", timestamp: 0 },
+			...Array.from({ length: 30 }, (_, index) => notice(index)),
+			assistantMessage([{ type: "text", text: "progress so far" }], { stopReason: "stop" }),
+			user("latest request"),
+		]);
+		const sent = texts(blocks).join("\n");
+		expect(sent).toContain("original task");
+		expect(sent).toContain("plan mode is read-only");
+		expect(sent).toContain("progress so far");
+		expect(sent).toContain("job 29 finished");
+		expect(sent).not.toContain("job 0 finished");
+		expect(texts(blocks).at(-1)).toBe("latest request");
+		expect(bytes(blocks)).toBeLessThanOrEqual(LIMIT);
+	});
+
+	it("keeps a job result's image carrier and anything attached to it when its caption is dropped", () => {
+		const preview = img("cHJldmlldw==");
+		const systemFrame = img("c3lzdGVtLWZyYW1l");
+		const blocks = replayPrompt([
+			{
+				role: "developer",
+				content: [{ type: "text", text: `job-37 rendered a preview ${"c".repeat(20_000)}` }],
+				attribution: "agent",
+				jobResult: true,
+				timestamp: 0,
+			},
+			user([{ type: "text", text: "Images attached to async-result." }, systemFrame, preview]),
+			assistantMessage([{ type: "text", text: "a".repeat(135_000) }], { stopReason: "stop" }),
+			user("latest request"),
+		]);
+		expect(blocks).toContainEqual(systemFrame);
+		expect(blocks).toContainEqual(preview);
+		expect(texts(blocks).some(text => text.startsWith("job-37 rendered a preview"))).toBe(false);
+		expect(bytes(blocks)).toBeLessThanOrEqual(LIMIT);
+	});
+
 	it("treats an empty developer card as new input after a finished answer", () => {
 		expect(() =>
 			replayPrompt([
