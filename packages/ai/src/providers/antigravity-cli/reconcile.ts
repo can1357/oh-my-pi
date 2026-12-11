@@ -5,7 +5,6 @@ import { matchesShakenText } from "@oh-my-pi/pi-utils/shake-text";
 import { PROVIDER_IMAGE_OMISSION_TEXT, parseProviderImageOmission } from "../../images/shared";
 import type {
 	AntigravityCliCheckpoint,
-	AssistantMessage,
 	DeveloperMessage,
 	ImageContent,
 	Message,
@@ -149,175 +148,90 @@ function holds(entry: LedgerEntry, message: Message): boolean {
 
 /**
  * Build the replay prompt for a new agy conversation. A replay without new input was rebuilt
- * mid-turn, so it ends by asking agy to resume that turn. When the replay is too large, keep the
- * original task, the active request and its latest completed tool group, then the newest earlier
- * messages that fit, and tell the model how many messages were left out. Reject when the required
- * context alone is too large: dropping it would lose the request.
+ * mid-turn, so it ends by asking agy to resume that turn. When the replay is too large, it keeps
+ * every user and developer message, the tool call whose result the turn continues from, and the
+ * answer new input follows, then the newest earlier assistant messages and tool calls that fit,
+ * and tells the model how many messages were left out. Reject when that required context alone is
+ * too large: dropping any of it could lose the request or a constraint on it.
  */
 export function replayPrompt(replay: readonly Message[]): ContentBlock[] {
-	const originalSplit = trailingInputStart(replay, false);
-	const originalBlocks = replayBlocks(replay, originalSplit);
+	const split = trailingInputStart(replay);
+	const originalBlocks = replayBlocks(replay, split);
 	if (textBytes(originalBlocks) <= REPLAY_TEXT_LIMIT) {
 		return originalBlocks;
 	}
 
-	const split = trailingInputStart(replay, true);
 	const input = replay.slice(split).flatMap(message => (isInputMessage(message) ? inputBlocks(message) : []));
 	const inputBytes = textBytes(input);
 	if (inputBytes > REPLAY_TEXT_LIMIT) throw oversizedInput(inputBytes);
 	const history = replay.slice(0, split);
 	const open: ContentBlock = { type: "text", text: prompt.render(transcriptTemplate, {}) };
 	const close: ContentBlock = { type: "text", text: "</conversation-checkpoint>" };
-	const trailing = input.length > 0 ? input : [resumeTurnBlock()];
+	const hasInput = split < replay.length;
+	const trailing = hasInput ? input : [resumeTurnBlock()];
 
-	const firstTask = history.findIndex(message => message.role === "user" && !isHistorySummary(message));
-	const firstUser = history.findIndex(message => message.role === "user");
-	const systemCarrier =
-		firstUser >= 0 &&
-		Array.isArray(history[firstUser]!.content) &&
-		history[firstUser]!.content.some(part => part.type === "image")
-			? firstUser
-			: -1;
+	// Tasks, steering, continue directives, summaries and system-frame carriers all constrain the work.
 	const pinned = new Set<number>();
-	if (firstTask >= 0) pinned.add(firstTask);
-	if (systemCarrier >= 0) pinned.add(systemCarrier);
-
-	let activeRangeStart = 0;
-	for (let index = split - 1; index >= 0; index--) {
+	for (let index = 0; index < split; index++) {
+		if (isInputMessage(history[index]!)) pinned.add(index);
+	}
+	// Each tool-call message travels with the results it owns; a result without its call answers nothing.
+	const units = new Map<number, number[]>();
+	const unitOf = new Map<number, number>();
+	const callOwner = new Map<string, number>();
+	for (let index = 0; index < split; index++) {
 		const message = history[index]!;
-		if (message.role === "assistant" && !continuesTurn(message)) {
-			activeRangeStart = index + 1;
-			break;
+		if (message.role === "assistant" && message.content.some(part => part.type === "toolCall")) {
+			units.set(index, [index]);
+			for (const part of message.content) if (part.type === "toolCall") callOwner.set(part.id, index);
+		} else if (message.role === "toolResult") {
+			const owner = callOwner.get(message.toolCallId);
+			if (owner === undefined) continue;
+			units.get(owner)!.push(index);
+			unitOf.set(index, owner);
 		}
 	}
-	// The request is the latest turn opened by a user task or a compaction summary. A turn opened only
-	// by a continue directive, and every later user or developer message, adds to that request.
-	let requestStart = activeRangeStart;
-	for (let start = replay.length; start >= 0; start--) {
-		const previous = replay[start - 1];
-		if (start > 0 && (previous?.role !== "assistant" || continuesTurn(previous))) continue;
-		let summary = -1;
-		let task = false;
-		for (let index = start; index < replay.length && isInputMessage(replay[index]!); index++) {
-			if (isHistorySummary(replay[index]!)) summary = index;
-			else if (replay[index]!.role === "user") task = true;
-		}
-		if (!task && summary < 0) continue;
-		requestStart = Math.min(start, activeRangeStart);
-		if (!task && summary < split) pinned.add(summary);
-		break;
-	}
-	for (let index = requestStart; index < split; index++) {
-		if (isInputMessage(history[index]!) && !isHistorySummary(history[index]!)) pinned.add(index);
-	}
-	if (input.length > 0 && activeRangeStart === split) {
+	const last = history.at(-1);
+	const continuedFrom = last?.role === "toolResult" ? unitOf.get(split - 1) : undefined;
+	const continuedCall = continuedFrom === undefined ? undefined : history[continuedFrom];
+	if (
+		continuedCall?.role === "assistant" &&
+		continuedCall.stopReason !== "error" &&
+		continuedCall.stopReason !== "aborted"
+	) {
+		for (const member of units.get(continuedFrom!)!) pinned.add(member);
+	} else if (hasInput && last?.role === "assistant" && !units.has(split - 1)) {
+		// New input may refer to the answer it follows.
 		pinned.add(split - 1);
 	}
 
-	const callOwner = new Map<string, number>();
-	const resultIndices = new Map<number, number[]>();
-	for (let index = 0; index < split; index++) {
-		const message = history[index]!;
-		if (message.role === "assistant") {
-			for (const part of message.content) {
-				if (part.type === "toolCall") callOwner.set(part.id, index);
-			}
-		} else if (message.role === "toolResult") {
-			const owner = callOwner.get(message.toolCallId);
-			if (owner !== undefined) {
-				const matches = resultIndices.get(owner) ?? [];
-				matches.push(index);
-				resultIndices.set(owner, matches);
-			}
-		}
-	}
-	const groups: { start: number; end: number }[] = [];
-	for (let index = 0; index < split; index++) {
-		const message = history[index]!;
-		if (message.role !== "assistant") continue;
-		if (!message.content.some(part => part.type === "toolCall")) continue;
-		const results = resultIndices.get(index) ?? [];
-		groups.push({ start: index, end: results.at(-1) ?? index });
-	}
-	const mergedGroups: { start: number; end: number }[] = [];
-	for (const group of groups) {
-		const previous = mergedGroups.at(-1);
-		if (previous && group.start <= previous.end) previous.end = Math.max(previous.end, group.end);
-		else mergedGroups.push({ ...group });
-	}
-	const groupAt = new Map<number, { start: number; end: number }>();
-	for (const group of mergedGroups) {
-		for (let member = group.start; member <= group.end; member++) groupAt.set(member, group);
-	}
-	// A pending call has no result to show; a side question asks about the completed work before it.
-	const latestActiveGroup = mergedGroups
-		.filter(group => group.end >= activeRangeStart && history[group.end]!.role === "toolResult")
-		.at(-1);
-	if (latestActiveGroup) {
-		for (let index = latestActiveGroup.start; index <= latestActiveGroup.end; index++) pinned.add(index);
-	}
-
-	const leadingSummary = history[0] && isHistorySummary(history[0]) ? 0 : -1;
 	const historyBlocksByMessage = history.map(historyBlocks);
 	const historyBytes = historyBlocksByMessage.map(textBytes);
 	const fixedBytes = textBytes([open, close, ...trailing]);
 	const selected = new Set<number>(pinned);
-	const calls = new Set<string>();
 	let keptHistoryBytes = 0;
-	for (const index of selected) {
-		const message = history[index]!;
-		keptHistoryBytes += historyBytes[index]!;
-		if (message.role === "assistant") {
-			for (const part of message.content) if (part.type === "toolCall") calls.add(part.id);
-		}
-	}
-	for (const index of selected) {
-		const message = history[index]!;
-		if (message.role === "toolResult" && !calls.has(message.toolCallId)) {
-			throw oversizedActiveReplay(fixedBytes + keptHistoryBytes);
-		}
-	}
+	for (const index of selected) keptHistoryBytes += historyBytes[index]!;
 	const omittedCount = () => split - selected.size;
 	const omissionBytes = (count: number) => (count > 0 ? textBytes([omissionBlock(count)]) : 0);
 	const currentBytes = () => fixedBytes + keptHistoryBytes + omissionBytes(omittedCount());
-	if (currentBytes() > REPLAY_TEXT_LIMIT) throw oversizedActiveReplay(currentBytes());
-
-	if (leadingSummary >= 0 && !selected.has(leadingSummary)) {
-		const omittedAfterAdd = omittedCount() - 1;
-		const candidateBytes =
-			fixedBytes + keptHistoryBytes + historyBytes[leadingSummary]! + omissionBytes(omittedAfterAdd);
-		if (candidateBytes <= REPLAY_TEXT_LIMIT) {
-			selected.add(leadingSummary);
-			keptHistoryBytes += historyBytes[leadingSummary]!;
-		}
+	if (currentBytes() > REPLAY_TEXT_LIMIT) {
+		// Only the checkpoint framing overflows, so no history could fit beside the input anyway.
+		if (pinned.size === 0 && hasInput) return input;
+		throw oversizedActiveReplay(currentBytes());
 	}
-	let candidateIndex = split - 1;
-	while (candidateIndex >= 0) {
-		if (selected.has(candidateIndex)) {
-			candidateIndex--;
-			continue;
-		}
-		const group = groupAt.get(candidateIndex);
-		const start = group?.start ?? candidateIndex;
-		const end = group?.end ?? candidateIndex;
-		if (history[candidateIndex]!.role === "toolResult" && !group) {
-			candidateIndex--;
-			continue;
-		}
-		const additions: number[] = [];
-		let addedBytes = 0;
-		for (let member = start; member <= end; member++) {
-			if (selected.has(member)) continue;
-			additions.push(member);
-			addedBytes += historyBytes[member]!;
-		}
-		const omittedAfterAdd = omittedCount() - additions.length;
-		const candidateBytes = fixedBytes + keptHistoryBytes + addedBytes + omissionBytes(omittedAfterAdd);
-		if (candidateBytes <= REPLAY_TEXT_LIMIT) {
-			for (const member of additions) selected.add(member);
-			keptHistoryBytes += addedBytes;
-		}
-		candidateIndex = start - 1;
+
+	for (let index = split - 1; index >= 0; index--) {
+		if (selected.has(index) || history[index]!.role === "toolResult") continue;
+		const unit = units.get(index) ?? [index];
+		// A call that has no result yet shows nothing agy can use.
+		if (units.has(index) && unit.length === 1) continue;
+		const additions = unit.filter(member => !selected.has(member));
+		const addedBytes = additions.reduce((sum, member) => sum + historyBytes[member]!, 0);
+		const candidateBytes =
+			fixedBytes + keptHistoryBytes + addedBytes + omissionBytes(omittedCount() - additions.length);
+		if (candidateBytes > REPLAY_TEXT_LIMIT) continue;
+		for (const member of additions) selected.add(member);
+		keptHistoryBytes += addedBytes;
 	}
 
 	const omitted = split - selected.size;
@@ -347,14 +261,9 @@ function oversizedInput(bytes: number): Error {
 	);
 }
 
-function trailingInputStart(replay: readonly Message[], summariesAreHistory: boolean): number {
+function trailingInputStart(replay: readonly Message[]): number {
 	let split = replay.length;
-	while (
-		split > 0 &&
-		isInputMessage(replay[split - 1]!) &&
-		!(summariesAreHistory && isHistorySummary(replay[split - 1]!))
-	)
-		split--;
+	while (split > 0 && isInputMessage(replay[split - 1]!)) split--;
 	return split;
 }
 
@@ -426,20 +335,6 @@ function textBytes(blocks: readonly ContentBlock[]): number {
 		if (block.type === "text") bytes += Buffer.byteLength(block.text, "utf8") + 2;
 	}
 	return bytes;
-}
-
-/** A compaction or branch summary standing in for older history. */
-function isHistorySummary(message: Message): boolean {
-	return message.role === "user" && message.attribution === "agent" && message.historyRewriteAt !== undefined;
-}
-
-/** The agent loop continues this reply's turn: its tool calls get results, or the provider paused it. */
-function continuesTurn(message: AssistantMessage): boolean {
-	return (
-		message.stopReason === "toolUse" ||
-		message.stopDetails?.type === "pause_turn" ||
-		message.content.some(part => part.type === "toolCall")
-	);
 }
 
 /** Supply the actual delayed result only after agy's old prompt has confirmed cancellation. */
