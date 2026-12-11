@@ -450,6 +450,42 @@ describe("antigravity-cli replayPrompt", () => {
 		expect(bytes(blocks)).toBeLessThanOrEqual(LIMIT);
 	});
 
+	it("rejects a mid-turn replay when the summary holding its request cannot fit", () => {
+		const history: Message[] = [
+			summary("SUMMARY: the current request ".padEnd(60_000, "s")),
+			assistantMessage([{ type: "toolCall", id: "active", name: "read", arguments: {} }]),
+			toolResultMessage("active", "r".repeat(100_000)),
+		];
+		expect(() => replayPrompt(history)).toThrow(/required context.*prompt was not sent/);
+	});
+
+	it("rejects a truncated tool call continuation that would drop its current task", () => {
+		const history: Message[] = [
+			user("original task"),
+			assistantMessage([{ type: "text", text: "finished the original task" }], { stopReason: "stop" }),
+			user("current task ".repeat(500)),
+			assistantMessage([{ type: "toolCall", id: "cut", name: "write", arguments: { body: "b".repeat(146_000) } }], {
+				stopReason: "length",
+			}),
+			toolResultMessage("cut", "skipped"),
+		];
+		expect(() => replayPrompt(history)).toThrow(/required context.*prompt was not sent/);
+	});
+
+	it("keeps the current task when a paused reply continues the turn", () => {
+		const blocks = replayPrompt([
+			user("original task"),
+			assistantMessage([{ type: "text", text: "finished the original task" }], { stopReason: "stop" }),
+			user("current task ".repeat(500)),
+			assistantMessage([{ type: "text", text: "p".repeat(146_000) }], {
+				stopReason: "stop",
+				stopDetails: { type: "pause_turn" },
+			}),
+		]);
+		expect(texts(blocks).join("\n")).toContain("current task current task");
+		expect(bytes(blocks)).toBeLessThanOrEqual(LIMIT);
+	});
+
 	it("resumes the running turn when a mid-turn transcript ends in a tool result", () => {
 		const blocks = replayPrompt(turn().slice(0, 3));
 		const last = blocks.at(-1);
