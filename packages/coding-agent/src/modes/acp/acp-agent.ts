@@ -113,6 +113,7 @@ import {
 import type { ConfiguredThinkingLevel } from "../../utils/render-utils";
 import { canonicalizeMessage } from "../../session/transcript/thinking-display";
 import { createAcpClientBridge } from "./acp-client-bridge";
+import { acpLoop } from "./acp-loop";
 import {
 	extractAssistantMessageText,
 	mapAgentSessionEventToAcpSessionUpdates,
@@ -173,6 +174,11 @@ export const ACP_BOOTSTRAP_RACE_GUARD_MS = 50;
 const ACP_CANCEL_CLEANUP_TIMEOUT_MS = PYTHON_KERNEL_CANCEL_BUDGET_MS + 1_000;
 const ACP_ASYNC_DELIVERY_DRAIN_TIMEOUT_MS = 250;
 const ACP_ASYNC_DELIVERY_DRAIN_MAX_PASSES = 3;
+/**
+ * Delay between loop iterations before re-submitting the loop prompt
+ * (mirrors the TUI loop's 800ms gap so a cancel can slip in between turns).
+ */
+const ACP_LOOP_ITERATION_DELAY_MS = 800;
 
 /**
  * `<agentDir>/acp-session-handles.json` maps ACP handles whose durable session an
@@ -433,6 +439,8 @@ type ManagedSessionRecord = {
 	closedError: RequestError | undefined;
 	promptEventHandlers: Set<Promise<void>>;
 	extensionUserMessageTasks: Set<Promise<void>>;
+	// Pending loop-mode auto-resubmit timer (see `#scheduleLoopIteration`).
+	loopTimer: NodeJS.Timeout | undefined;
 };
 
 type ReplayableMessage = {
@@ -1274,6 +1282,15 @@ export class AcpAgent implements Agent {
 	async prompt(params: PromptRequest): Promise<PromptResponse> {
 		const record = this.#getSessionRecord(params.sessionId);
 		this.#activateLifetimeUpdates(record);
+		// While loop mode is armed, a plain client prompt takes over the loop: it
+		// becomes the new loop prompt. The ACP protocol cannot steer the running
+		// iteration, and an incoming prompt implicitly cancels it anyway, so
+		// takeover (not steering) is the closest equivalent of the TUI rules.
+		const loopWasActive = acpLoop.isEnabled(record.session);
+		const converted = this.#convertPromptBlocks(params.prompt);
+		if (loopWasActive) {
+			acpLoop.setLoopPrompt(record.session, converted.text);
+		}
 		const activeTurn = record.promptTurn;
 		// A `_session/steering` refusal (`promptRequired`) now only ever
 		// happens while no client prompt owns the turn (idle, or an
@@ -1301,6 +1318,17 @@ export class AcpAgent implements Agent {
 				});
 				await this.#closeManagedSession(params.sessionId, record);
 			});
+		} else if (loopWasActive && activeTurn && !activeTurn.settled) {
+			// Loop gap (between iterations): the loop turn holds the prompt slot
+			// open while waiting to re-submit. Settle it now so the queued prompt
+			// below can take over as the new loop iteration owner.
+			this.#finishPrompt(record, {
+				stopReason: "end_turn",
+				usage: this.#buildTurnUsage(
+					activeTurn.usageBaseline,
+					record.session.sessionManager.getUsageStatistics(),
+				),
+			});
 		}
 		// A cancel that lands between this prompt's wire acceptance and its
 		// turn slot creation must still stop it (the client believes it stopped
@@ -1322,7 +1350,6 @@ export class AcpAgent implements Agent {
 				if (record.planModelSync) await record.planModelSync;
 				this.#throwIfRecordClosed(record);
 
-				const converted = this.#convertPromptBlocks(params.prompt);
 				const pendingPrompt = Promise.withResolvers<PromptResponse>();
 				record.promptTurn = {
 					abortController: new AbortController(),
@@ -1523,6 +1550,9 @@ export class AcpAgent implements Agent {
 		if (promptTurn?.cancelRequested) return;
 		if (builtinResult !== false) {
 			if ("prompt" in builtinResult) {
+				// A residual prompt with a mode command (e.g. `/loop fix the bug` or
+				// `/loop <new prompt>` on an active loop) becomes the loop prompt.
+				acpLoop.setLoopPrompt(record.session, builtinResult.prompt);
 				const residualBaseline = new Set(record.extensionUserMessageTasks);
 				const residualAgentInvoked = await record.session.prompt(builtinResult.prompt, { images });
 				// A residual prompt can itself resolve locally (extension command,
@@ -1599,6 +1629,15 @@ export class AcpAgent implements Agent {
 		// AgentSession.abort() there can reset or interrupt a replacement
 		// prompt that started after the first cleanup.
 		if (promptTurn && (!promptTurn.settled || promptTurn.cleanup)) {
+			// Cancel pauses the loop (TUI Esc semantics): drop the loop prompt so no
+			// further iteration runs, but keep the mode armed — the next client
+			// prompt becomes the new loop prompt and resumes the loop.
+			if (acpLoop.pause(record.session)) {
+				this.#emitCommandOutput(
+					record,
+					"Loop paused. Send a prompt to resume the loop; /loop to disable it.",
+				).catch(() => {});
+			}
 			const cleanup = this.#beginCancelCleanup(record, promptTurn);
 			try {
 				await cleanup;
@@ -2067,6 +2106,7 @@ export class AcpAgent implements Agent {
 			promptEventHandlers: new Set(),
 			pendingPromptDispatches: [],
 			extensionUserMessageTasks: new Set(),
+			loopTimer: undefined,
 			lifetimeUnsubscribe: undefined,
 			commandMetadataUnsubscribe: undefined,
 			lifetimeUpdatesReady: false,
@@ -2270,11 +2310,101 @@ export class AcpAgent implements Agent {
 			record.liveMessageProgress = undefined;
 			const outcome = this.#resolvePromptOutcome(event, promptTurn.cancelRequested);
 			if (outcome instanceof RequestError) {
+				// A provider failure ends the loop: pause it so the client's next
+				// prompt can decide whether to resume, instead of hammering a broken
+				// provider turn after turn.
+				acpLoop.pause(record.session);
 				this.#finishPrompt(record, undefined, outcome);
 				return;
 			}
+
+			const continuation = await acpLoop.planContinuation(record.session, {
+				signal: promptTurn.abortController.signal,
+			});
+			for (const message of continuation?.messages ?? []) {
+				await this.#emitCommandOutput(record, message);
+			}
+			if (continuation?.kind === "continue") {
+				// Keep the ACP prompt request open and re-submit the loop prompt
+				// after a short gap, so the client sees one continuous busy turn
+				// while the loop runs. The request resolves when the loop stops.
+				this.#scheduleLoopIteration(record, continuation.prompt);
+				return;
+			}
+
 			this.#finishPrompt(record, {
 				stopReason: outcome,
+				usage: this.#buildTurnUsage(promptTurn.usageBaseline, record.session.sessionManager.getUsageStatistics()),
+			});
+		}
+	}
+
+	/**
+	 * Schedule the next loop iteration after the inter-iteration gap. The turn
+	 * captured at scheduling time must still own the prompt slot when the timer
+	 * fires — a client prompt takeover or cancel settles it in the meantime and
+	 * the iteration is dropped.
+	 */
+	#scheduleLoopIteration(record: ManagedSessionRecord, prompt: string): void {
+		const promptTurn = record.promptTurn;
+		if (!promptTurn || promptTurn.settled) {
+			return;
+		}
+		if (record.loopTimer) {
+			clearTimeout(record.loopTimer);
+		}
+		record.loopTimer = setTimeout(() => {
+			record.loopTimer = undefined;
+			void this.#runLoopIteration(record, promptTurn, prompt).catch((error: unknown) => {
+				acpLoop.disable(record.session);
+				this.#finishPrompt(record, undefined, error);
+			});
+		}, ACP_LOOP_ITERATION_DELAY_MS);
+	}
+
+	async #runLoopIteration(
+		record: ManagedSessionRecord,
+		promptTurn: PromptTurnState,
+		prompt: string,
+	): Promise<void> {
+		// The turn may have settled while the delay ran (client prompt takeover,
+		// explicit cancel, loop disable) — never resurrect it.
+		if (record.promptTurn !== promptTurn || promptTurn.settled || promptTurn.cancelRequested) {
+			return;
+		}
+		if (
+			record.session.isStreaming ||
+			record.session.isCompacting ||
+			record.session.hasPostPromptWork ||
+			record.session.isRunActive
+		) {
+			// Still busy (background job, queued drain): defer like the TUI loop
+			// does instead of failing the iteration.
+			this.#scheduleLoopIteration(record, prompt);
+			return;
+		}
+		let invoked: boolean;
+		try {
+			invoked = await record.session.prompt(prompt, { images: [] });
+		} catch (error) {
+			// A structural busy race (background job grabbed the agent between the
+			// checks and the call) defers; anything else fails the loop turn.
+			if (error instanceof AgentBusyError) {
+				this.#scheduleLoopIteration(record, prompt);
+				return;
+			}
+			throw error;
+		}
+		if (record.promptTurn !== promptTurn || promptTurn.settled) {
+			return;
+		}
+		if (!invoked) {
+			// The prompt was consumed locally (extension/custom command) and no
+			// turn will run: stop the loop instead of spinning on a no-op.
+			await this.#waitForPromptEventHandlers(record);
+			acpLoop.disable(record.session);
+			this.#finishPrompt(record, {
+				stopReason: "end_turn",
 				usage: this.#buildTurnUsage(promptTurn.usageBaseline, record.session.sessionManager.getUsageStatistics()),
 			});
 		}
@@ -3692,6 +3822,10 @@ export class AcpAgent implements Agent {
 	}
 
 	async #disposeSessionRecord(record: ManagedSessionRecord, reason?: postmortem.Reason): Promise<void> {
+		if (record.loopTimer) {
+			clearTimeout(record.loopTimer);
+			record.loopTimer = undefined;
+		}
 		record.lifetimeUnsubscribe?.();
 		record.commandMetadataUnsubscribe?.();
 		record.pendingLifetimeNotifications = undefined;
