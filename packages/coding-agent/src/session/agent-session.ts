@@ -529,6 +529,7 @@ import {
 	REWIND_REPORT_MESSAGE_TYPE,
 	SILENT_ABORT_MARKER,
 	SKILL_PROMPT_MESSAGE_TYPE,
+	skillPromptUserText,
 	sanitizeAssistantForReparentedHistory,
 	USER_INTERRUPT_LABEL,
 	VIBE_MODE_CONTEXT_MESSAGE_TYPE,
@@ -11122,6 +11123,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			(!this.#isDisposed || alreadyDisposing) &&
 			!signal?.aborted;
 		const cancelled = { toolCommandDelivery: { catalog: false, routes: false }, commit: () => undefined };
+		// Memory recall searches what the user typed; a skill prompt's text is mostly the injected skill body.
+		const recallText =
+			(message.role === "custom" && isUserInvokedSkillPrompt(message) && skillPromptUserText(message.details)) ||
+			prompt;
 		const laps = new Laps();
 		if (this.hasPendingDeferredExtensions) await this.loadDeferredExtensions();
 		laps.lap("extensionsMs");
@@ -11143,7 +11148,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			laps.lap("memoryMs");
 			if (!isCurrent()) return cancelled;
 			const sourceBase = this.#tools.baseSystemPrompt;
-			const basePreparation = await this.#tools.buildSystemPromptForAgentStart(prompt, isCurrent, signal);
+			const basePreparation = await this.#tools.buildSystemPromptForAgentStart(recallText, isCurrent, signal);
 			laps.lap("systemPromptMs");
 			if (!isCurrent()) return cancelled;
 			const result = await this.#extensionRunner?.emitBeforeAgentStart(prompt, images, basePreparation.systemPrompt);
