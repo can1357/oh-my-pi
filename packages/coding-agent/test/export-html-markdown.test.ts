@@ -13,6 +13,62 @@ function renderMarkdown(source: string): Element {
 }
 
 describe("HTML export Markdown", () => {
+	test("relabels stored compactions, handoffs and legacy idle markers in both the tree and transcript", () => {
+		const details = { method: "spotlight", trigger: "cold-resume", tokensBefore: 900, tokensAfter: 500 };
+		const timestamp = "2026-01-01T00:00:00.000Z";
+		const entries = [
+			{ type: "compaction", id: "legacy", parentId: null, timestamp, summary: "Old summary", tokensBefore: 1024 },
+			{
+				type: "compaction",
+				id: "server",
+				parentId: "legacy",
+				timestamp,
+				method: "remote",
+				summary: "Server summary",
+				tokensBefore: 2048,
+			},
+			{
+				type: "custom_message",
+				id: "handoff",
+				parentId: "server",
+				timestamp,
+				customType: "handoff",
+				display: true,
+				content: "Continue here",
+			},
+			{
+				type: "custom_message",
+				id: "marker",
+				parentId: "handoff",
+				timestamp,
+				customType: "idle-compaction-marker",
+				display: true,
+				content: "\uF017 stale label",
+				details,
+			},
+			{
+				type: "custom",
+				id: "delta",
+				parentId: "marker",
+				timestamp,
+				customType: "shake-delta-v1",
+				data: { marker: { ...details, method: "shake", trigger: "idle-timer" } },
+			},
+		];
+		const { document } = renderExportViewer(entries, "delta");
+		for (const selector of ["#messages", "#tree-container"]) {
+			const text = document.querySelector(selector)?.textContent;
+			expect(text).toContain("📦 Compacted");
+			expect(text).toContain("☁️ Server compacted");
+			expect(text).toContain("🤝 Handed off");
+			expect(text).toContain("Continue here");
+			expect(text).toContain("🔦 Spotlighted ❄️ · 900 → 500 tokens");
+			expect(text).toContain("🫨 Shaken · while idle · 900 → 500 tokens");
+			expect(text).not.toContain("stale label");
+		}
+		expect(document.querySelector("#messages")?.textContent).toContain("Server summary");
+	});
+
 	test("renders inline Markdown in ordered, unordered, and nested list items", () => {
 		const rendered = renderMarkdown("**outside**\n\n- **bold** and *italic* and `code`\n  1. **nested**");
 		expect(rendered.querySelector("p strong")?.textContent).toBe("outside");

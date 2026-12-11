@@ -323,6 +323,21 @@ describe("parseModelPattern", () => {
 			}
 		});
 
+		test("a refreshed pool picks replacement rows and uses the new order to break substring ties", () => {
+			const anchor = mk("proxy", "unrelated");
+			const left = mk("proxy", "shared-left");
+			const right = mk("proxy", "shared-right");
+			const initial = [anchor, left, right];
+			expect(parseModelPattern("proxy/shared-left", initial).model).toBe(left);
+			expect(parseModelPattern("shared", initial).model).toBe(left);
+
+			const replacement = mk("proxy", left.id, { contextWindow: 16384 });
+			const refreshed = [anchor, replacement, right];
+			expect(parseModelPattern("proxy/shared-left", refreshed).model).toBe(replacement);
+			expect(parseModelPattern("shared", refreshed).model).toBe(replacement);
+			expect(parseModelPattern("shared", [anchor, right, replacement]).model).toBe(right);
+		});
+
 		test("ids differing only by case on one provider each resolve their exact selector (#17580)", () => {
 			const bundled = opus("xiaomi", "mimo-v2.6-pro");
 			const custom = opus("xiaomi", "MiMo-V2.6-Pro");
