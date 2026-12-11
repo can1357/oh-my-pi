@@ -6,6 +6,7 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { InternalUrlRouter } from "../internal-urls";
 import type { Tool, ToolSession } from "../tools";
+import { programmaticMCPErrorText } from "../tools/details/mcp";
 import { mcpCommandTools, resolveMCPCommand } from "../tools/mcp-commands";
 import { specialToolCommands } from "../tools/resolve";
 import {
@@ -162,7 +163,7 @@ async function renderToolResult(result: AgentToolResult<unknown>): Promise<Shell
 		else if (block.type === "audio") text = appendLine(text, `[audio: ${block.mimeType}]`);
 		else if (block.type === "video") text = appendLine(text, `[video: ${block.videoId}]`);
 	}
-	if (result.isError) return { stdout: images, stderr: text, exitCode: 1 };
+	if (result.isError) return { stdout: images, stderr: programmaticMCPErrorText(result, text), exitCode: 1 };
 	return { stdout: text + images, stderr: "", exitCode: 0 };
 }
 

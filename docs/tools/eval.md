@@ -206,10 +206,10 @@ absent when the server supplies no structured result; OMP does not infer it from
 JSON-looking text. Error results can also carry structured data, so check
 `hasError` before treating a payload as a successful result.
 
-If the error text is a single JSON object or array, `text` keeps the JSON without an `Error:` prefix.
-Check `hasError` even when the JSON parses successfully.
+If an MCP error contains only a JSON object or array, `text` preserves the
+original JSON. For direct tool calls, the model still sees the `Error:` prefix.
 
-`text` remains the model-facing rendering, including any JSON echo and output
+Otherwise, `text` matches what the model sees, including any JSON echo and output
 truncation notices. Truncation does not trim `details.structuredContent`: code
 receives the complete server-supplied object even when the rendering spills. Use
 server-side pagination/bounds for large data and print only the fields needed

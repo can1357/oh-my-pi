@@ -5,13 +5,16 @@ import { currentTheme, setCurrentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { resetSettingsForTest, Settings } from "../../src/config/settings";
 import { bridgeValueFromToolResult } from "../../src/eval/js/tool-bridge";
+import { createToolCommandHandler } from "../../src/exec/tool-command-host";
 import type { CustomToolContext, CustomToolResult } from "../../src/extensibility/custom-tools/types";
 import { CustomToolAdapter } from "../../src/extensibility/custom-tools/wrapper";
 import { MCPTool } from "../../src/mcp/tool-bridge";
 import type { MCPServerConnection, MCPToolCallParams, MCPToolCallResult } from "../../src/mcp/types";
 import { SessionManager } from "../../src/session/session-manager";
 import { wrapToolWithMetaNotice } from "../../src/tools/output-meta";
+import { createToolCommandState } from "../../src/tools/registry";
 import { toolText } from "../helpers/tool-text";
+import { fileToolSession } from "../helpers/Ucodingagen26";
 
 const restoreTheme = currentTheme();
 afterAll(() => setCurrentTheme(restoreTheme));
@@ -73,24 +76,37 @@ async function spillSession(prefix: string, settings: Record<string, unknown>) {
 const wrapMcp = (result: MCPToolCallResult) =>
 	wrapToolWithMetaNotice(CustomToolAdapter.wrap(toolFor(result), () => ({}) as CustomToolContext));
 
-describe("MCP bridge structuredContent", () => {
-	it("keeps JSON refusals parseable without reporting success to eval", async () => {
-		const payload = '  {"error":"CONFLICT","id":9007199254740993}';
-		const result = await build({ isError: true, content: [text(payload)] });
-		const { value } = evalDetails("mcp__rhizome-mcp_list_issues", {}, result);
-		expect(result.isError).toBe(true);
-		expect(value.hasError).toBe(true);
-		expect(value.text).toBe(payload);
-	});
+function shellResult(result: MCPToolCallResult) {
+	const tool = wrapMcp(result);
+	const session = fileToolSession(process.cwd(), { isToolActive: name => name === "bash" });
+	const tools = new Map([[tool.name, tool]]);
+	session.toolCommands = createToolCommandState(session, tools, new Set(), new Set(tools.keys()));
+	const handler = createToolCommandHandler({ session, toolCallId: "shell" });
+	return handler({ name: tool.name, argv: [], cwd: session.cwd, stdin: "" });
+}
 
-	it("distinguishes a JSON error list from a bracketed diagnostic or a mixed reply", async () => {
-		const list = '[{"error":"invalid field"}]';
-		const rendered = await modelText({ isError: true, content: [text(list)] });
-		expect(JSON.parse(rendered)).toEqual([{ error: "invalid field" }]);
-		const diagnostic = "[invalid field]";
-		expect(await modelText({ isError: true, content: [text(diagnostic)] })).toBe(`Error: ${diagnostic}`);
-		const mixed = await build({ isError: true, content: [text(list)], structuredContent: { retry: false } });
-		expect(mixed.content[0]).toEqual(text(`Error: ${list}`));
+describe("MCP bridge structuredContent", () => {
+	it.each(['  {"error":"CONFLICT","id":9007199254740993}', '[{"error":"invalid field"}]'])(
+		"marks the refusal for the model but preserves %s for shell and eval",
+		async payload => {
+			const refusal = { isError: true, content: [text(payload)] };
+			const result = await build(refusal);
+			const { value } = evalDetails("mcp__rhizome-mcp_list_issues", {}, result);
+			expect(result.isError).toBe(true);
+			expect(result.content).toEqual([text(`Error: ${payload}`)]);
+			expect(value.hasError).toBe(true);
+			expect(value.text).toBe(payload);
+			expect(await shellResult(refusal)).toEqual({ stdout: "", stderr: `${payload}\n`, exitCode: 1 });
+		},
+	);
+
+	it("keeps the error marker on bracketed diagnostics and mixed replies", async () => {
+		const diagnostic = { isError: true, content: [text("[invalid field]")] };
+		expect((await shellResult(diagnostic)).stderr).toBe("Error: [invalid field]\n");
+		const mixed = { isError: true, content: [text("[]")], structuredContent: { retry: false } };
+		const { value } = evalDetails("mcp__rhizome-mcp_list_issues", {}, await build(mixed));
+		expect(value.text).toStartWith("Error: []");
+		expect(value.text).toContain('"retry": false');
 	});
 
 	it("accepts structured content that is not an object", async () => {

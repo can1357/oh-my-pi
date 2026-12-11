@@ -10,7 +10,7 @@ import { nameParts, sanitizeMCPToolNamePart } from "./tool-names";
 import type { AgentToolUpdateCallback } from "@oh-my-pi/pi-agent-core";
 import type { ImageContent, TextContent, TSchema } from "@oh-my-pi/pi-ai";
 import { isJsonSchemaValueValid, normalizeSchemaForMCP } from "@oh-my-pi/pi-ai/utils/schema";
-import { isRecord, logger, tryParseJson, untilAborted } from "@oh-my-pi/pi-utils";
+import { isRecord, logger, untilAborted } from "@oh-my-pi/pi-utils";
 import { INTENT_FIELD } from "@oh-my-pi/pi-wire";
 import type { CustomTool, CustomToolContext, CustomToolResult } from "../extensibility/custom-tools/types";
 import { extractUriScheme } from "../internal-urls/parse";
@@ -448,6 +448,13 @@ async function buildResult(
 		provider,
 		providerName,
 	};
+	if (result.isError) {
+		if (content[0]?.type === "text") {
+			content[0] = { type: "text", text: `Error: ${content[0].text}` };
+		} else {
+			content.unshift({ type: "text", text: "Error:" });
+		}
+	}
 	// Any JSON value is allowed. Details carry the object form their consumers
 	// expect; other values reach them through the rendered text, and `null`
 	// says nothing worth rendering.
@@ -461,16 +468,6 @@ async function buildResult(
 	}
 	const toolResult: CustomToolResult<MCPToolDetails> = { content, details };
 	if (result.isError) {
-		// Shell and eval callers parse single JSON refusals. Keep the error signal out of the payload.
-		const first = content[0];
-		if (first?.type !== "text") {
-			content.unshift({ type: "text", text: "Error:" });
-		} else {
-			const start = first.text.trimStart()[0];
-			if (content.length !== 1 || (start !== "{" && start !== "[") || tryParseJson(first.text) === null) {
-				content[0] = { type: "text", text: `Error: ${first.text}` };
-			}
-		}
 		toolResult.isError = true;
 	}
 	return toolResult;
