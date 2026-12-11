@@ -427,9 +427,11 @@ describe("wait and todo displacement", () => {
 		const settled = await run(fixture, "t1", "wait", {}, pollResult(["completed", "running"]));
 		const next = await run(fixture, "t2", "wait", {}, pollResult(["running", "running"]));
 
-		// A poll that carried real results is kept as history.
-		expect(shown(fixture, settled)).toBe(true);
+		// A poll that carried real results is kept as history: folded under the wait loop's row
+		// while the newest poll draws, and back in the list once the row opens.
 		expect(shown(fixture, next)).toBe(true);
+		fixture.ctx.toolOutputExpanded = true;
+		expect(shown(fixture, settled)).toBe(true);
 	});
 });
 

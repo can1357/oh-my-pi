@@ -767,6 +767,12 @@ export class UiHelpers {
 				if (assistantHasVisibleContent(message)) sealReadGroup();
 				const errorPresentation = resolveAssistantErrorPresentation(message, ctx.viewSession.retryAttempt);
 				const errorMessage = errorPresentation.kind === "full" ? errorPresentation.text : null;
+				// The error answers the turn's calls as the request ended: the result's wire time.
+				const errorResult = errorMessage && {
+					content: [{ type: "text", text: errorMessage }],
+					isError: true,
+					timestamp: message.completedAt ?? message.timestamp + (message.duration ?? 0),
+				};
 				// The turn's footer goes under the last answer drawn, as live.
 				let lastSegment: AssistantView | undefined;
 				// Only the final visible segment carries the completed turn's usage.
@@ -793,14 +799,10 @@ export class UiHelpers {
 					resolveWaitingPoll(renderToolName);
 
 					if (renderToolName === "read" && readArgsCollapseIntoGroup(content.arguments)) {
-						if (errorMessage) {
+						if (errorResult) {
 							const group = ensureReadGroup(content.id);
 							group.updateArgs(content.arguments, content.id, message.timestamp);
-							group.updateResult(
-								{ content: [{ type: "text", text: errorMessage }], isError: true },
-								false,
-								content.id,
-							);
+							group.updateResult(errorResult, false, content.id);
 							erroredCalls.set(content.id, group);
 						} else {
 							if (afterToolSegment) {
@@ -842,16 +844,13 @@ export class UiHelpers {
 						id: content.id,
 						cwd: ctx.viewSession.sessionManager.getCwd(),
 						timestamp: message.timestamp,
+						replayed: true,
 						replayResult: errorMessage ? undefined : results?.get(content.id),
 					});
 					// Persisted args are final: settle a reply's text now. Cards keep their own args-complete timing.
 					if (!partialJson && pending.reply) pending.setArgsComplete(content.id);
-					if (errorMessage) {
-						pending.updateResult(
-							{ content: [{ type: "text", text: errorMessage }], isError: true },
-							false,
-							content.id,
-						);
+					if (errorResult) {
+						pending.updateResult(errorResult, false, content.id);
 						erroredCalls.set(content.id, pending);
 					} else {
 						ctx.pendingTools.set(content.id, pending);
@@ -964,7 +963,9 @@ export class UiHelpers {
 					// A background job call's persisted result is only its "still running"
 					// snapshot; the job's latest frame supersedes it. Until that frame
 					// settles, keep the card parked and in `pendingTools` so later live
-					// progress frames land on it (#10447).
+					// progress frames land on it (#10447). The call itself returned with that snapshot:
+					// its span ends there, not at the job's last frame or this rebuild.
+					if (isBackground) pending.parkAsBackground(message.timestamp);
 					if (settled) {
 						settleWithJobFrame(pending, frame, message.toolCallId);
 					} else if (frame && isBackground) {
@@ -977,7 +978,6 @@ export class UiHelpers {
 						pending.updateResult(message, partial, message.toolCallId, message.timestamp);
 					}
 					if (isBackground && !settled) {
-						pending.parkAsBackground();
 						// The call has returned; only the job is still running.
 						transcript.settle(pending.block);
 						backgroundCallIds.add(message.toolCallId);

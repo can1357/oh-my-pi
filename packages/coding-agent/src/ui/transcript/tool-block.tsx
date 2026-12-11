@@ -93,6 +93,11 @@ export interface CompactRow {
  */
 export type ToolPresentation = "full" | "compact" | "concise" | "hidden" | { readonly compact: CompactRow };
 
+/** How a tucked call draws ({@link ToolCall.tuck}): one compact row, unless presenters already shrink or hide it. */
+export function tuckedPresentation(presentation: ToolPresentation): ToolPresentation {
+	return presentation === "full" ? "compact" : presentation;
+}
+
 /** A tool result as the transcript receives it (images included). */
 export interface ToolCallResult extends ToolResult {
 	readonly content: readonly {
@@ -101,6 +106,12 @@ export interface ToolCallResult extends ToolResult {
 		readonly data?: string;
 		readonly mimeType?: string;
 	}[];
+	/**
+	 * When the result was recorded (wire ms), on a replayed result; live results
+	 * carry none and settle on the clock. A fold group's span time reads it, so a
+	 * rebuilt transcript keeps the span's original end instead of the rebuild's.
+	 */
+	readonly timestamp?: number;
 }
 
 /** Compare the raw result facts, not their obfuscated presentation or a live/persisted message envelope. */
@@ -218,6 +229,8 @@ export class ToolCall {
 	readonly #obfuscator: ToolCallOptions["obfuscator"];
 	readonly #argsComplete = signal(false);
 	readonly #startedAt = signal<number | undefined>(undefined);
+	/** When the card's block mounted: the start of what the elapsed rows display (a thinking or queue gap before execution belongs to the call's visible lifetime). */
+	readonly #mountRecordedAt = signal<number | undefined>(undefined);
 	readonly #settledAt = signal<number | undefined>(undefined);
 	readonly #result = signal<ToolCallResult | undefined>(undefined);
 	#rawResult: ToolCallResult | undefined;
@@ -225,6 +238,8 @@ export class ToolCall {
 	readonly #expanded = signal(false);
 	/** A native fold/unfold since the last expand change. */
 	readonly #fold = signal<boolean | undefined>(undefined);
+	/** Tucked into one compact row (see {@link ToolCall.tuck}). */
+	readonly #tucked = signal(false);
 	readonly #sealed = signal(false);
 	readonly #backgroundParked = signal(false);
 	readonly #activityVisible = signal(true);
@@ -345,7 +360,7 @@ export class ToolCall {
 		const startedAt = this.#startedAt();
 		const result = this.#result();
 		const elapsedMs =
-			startedAt === undefined ? undefined : (this.#settledAt() ?? untrack(() => this.#now())) - startedAt;
+			startedAt === undefined ? undefined : (this.#settledAt() ?? untrack(() => this.#now())) - this.mountTime();
 		const cancelled = this.#sealed() && (result === undefined || this.#partial());
 		return {
 			// A native fold wins over the transcript's expand state until it changes.
@@ -396,6 +411,16 @@ export class ToolCall {
 			tool: this.name,
 			error: error instanceof Error ? error.message : String(error),
 		});
+	}
+
+	/** Start of the elapsed the card displays: its block's mount once recorded, else the execution start. */
+	mountTime(): number {
+		return this.#mountRecordedAt.peek() ?? this.#startedAt.peek() ?? this.#now();
+	}
+
+	/** The card's block mounted (the transcript calls it once); the display elapsed measures from here. */
+	recordMount(): void {
+		if (this.#mountRecordedAt.peek() === undefined) this.#mountRecordedAt.set(this.#now());
 	}
 
 	get id(): string {
@@ -477,7 +502,8 @@ export class ToolCall {
 			if (!partial && (shown.details as { async?: { state?: string } } | undefined)?.async?.state !== "running") {
 				this.#backgroundParked.set(false);
 			}
-			if (!partial && this.#settledAt.peek() === undefined) this.#settledAt.set(at ?? this.#now());
+			if (!partial && this.#settledAt.peek() === undefined)
+				this.#settledAt.set(at ?? result.timestamp ?? this.#now());
 		});
 	}
 
@@ -490,6 +516,28 @@ export class ToolCall {
 	/** A native fold toggle. */
 	toggle(collapsed: boolean): void {
 		this.#fold.set(collapsed);
+	}
+
+	/**
+	 * Tuck the settled card into one compact row (collapse older activity). It stays tucked while
+	 * it is not open: an unfold or Ctrl+O draws it in full again, folding it tucks it back. `force`
+	 * (the user's collapse action) also folds a card the user opened; without it (the automatic
+	 * rule) an opened card stays open. A card still running is left alone. Returns whether the
+	 * card's display changed.
+	 */
+	tuck(force: boolean): boolean {
+		if (untrack(this.facts.running)) return false;
+		const before = untrack(this.facts.presentation);
+		const fold = this.#fold.peek();
+		if (force) this.#fold.set(true);
+		this.#tucked.set(true);
+		return untrack(this.facts.presentation) !== before || this.#fold.peek() !== fold;
+	}
+
+	/** Whether the card draws open: a native fold wins over the transcript's expand state until it changes. */
+	#open(): boolean {
+		const fold = this.#fold();
+		return fold === undefined ? this.#expanded() : !fold;
 	}
 
 	/** Marks this tool call as parked in the background (live viewport-only card). */
@@ -715,6 +763,7 @@ export class ToolCall {
 			showImages: this.#showImages,
 			presentation: () => {
 				const presentation = this.#presentation();
+				if (this.#tucked() && !this.#open()) return tuckedPresentation(presentation);
 				// A concise row the user unfolds (Ctrl+O, or natively) opens into its full card.
 				if (this.#expanded() || (presentation === "concise" && this.#fold() === false)) return "full";
 				return presentation;
@@ -858,7 +907,7 @@ export interface ToolNodeInput {
 	/** A native fold override. */
 	readonly fold?: boolean;
 	readonly startedAt?: number;
-	/** Ms the call has been running (running) or ran (settled); undefined before it started. */
+	/** Ms the call has been on screen (running) or was (settled), mount to now/settle; undefined before it started. */
 	readonly elapsedMs?: number;
 	readonly sealedWithoutResult?: boolean;
 	readonly interruptSkip?: boolean;
@@ -878,6 +927,8 @@ export interface ToolNodeInput {
 	readonly showImages?: boolean;
 	/** The result's image placeholders and the images they link to. */
 	readonly imageLinks?: readonly ImagePlaceholderLink[];
+	/** Where the ticking compact rows count from (the block's mount): the queue/thinking gap before execution counts. */
+	readonly elapsedFrom?: number;
 }
 
 /** An image placeholder (`[Image: [image/png] 1x1]`) a look may draw, and the image it opens. */
@@ -995,14 +1046,14 @@ export function toolNodeProps(input: ToolNodeInput): ToolNodeProps {
 		tone,
 		hidden: input.hidden || presentation === "hidden" ? true : undefined,
 		tools: view?.tools,
-		intent: callIntent(input.args),
+		intent: view?.intent ?? callIntent(input.args),
 		access: view?.access,
 		term: {
 			args: input.args,
 			...view?.term,
 			label: input.label,
 			expanded: input.expanded,
-			...(input.startedAt !== undefined ? { startedAt: input.startedAt } : {}),
+			...(input.startedAt !== undefined ? { startedAt: input.elapsedFrom ?? input.startedAt } : {}),
 			...(compact ? { compact: compactSpec ? "label" : presentation === "concise" ? "concise" : "bare" } : {}),
 			...(input.activity ? { activity: input.activity } : {}),
 			...(input.activityLine ? { activityLine: input.activityLine } : {}),
@@ -1094,6 +1145,7 @@ export function ToolBlock(props: { readonly call: ToolCall }): JSXNode {
 			expanded: state.expanded,
 			fold: facts.fold(),
 			startedAt: facts.startedAt(),
+			elapsedFrom: call.mountTime(),
 			elapsedMs: state.elapsedMs,
 			sealedWithoutResult: facts.sealed() && (result === undefined || facts.partial()),
 			interruptSkip: result !== undefined && !facts.partial() && isInterruptSkip(result),
@@ -1235,7 +1287,7 @@ function conciseLine(call: ToolCall): HubRecentLine {
 }
 
 /** The call's intent line (`i` arg), if it gave one: its brief label (`README` of `README: reflow the intro`). */
-function callIntent(args: unknown): string | undefined {
+export function callIntent(args: unknown): string | undefined {
 	if (!isRecord(args)) return undefined;
 	const intent = args[INTENT_FIELD];
 	return typeof intent === "string" ? toolIntentLabel(intent).trim() || undefined : undefined;

@@ -274,7 +274,15 @@ export const waitPresenter: ToolPresenter<Record<string, unknown>, CoordinationD
 	merge: true,
 	activity: () => ({ label: "Wait", detail: "Background work or peer message" }),
 	call: () => ({ label: waitHead(), term: { look: "wait" } }),
-	result: (result, state) => resultView(result, state),
+	result(result, state) {
+		const view = resultView(result, state);
+		// Tern's work fold reads the step as what it waited for: the jobs' and agents' names.
+		const names = [
+			...(result.details?.jobs ?? []).map(jobDisplayLabel),
+			...(result.details?.agents ?? []).map(agent => agent.id),
+		];
+		return names.length > 0 ? { ...view, intent: plainText(names.join(", ")) } : view;
+	},
 };
 
 registerToolPresenter("wait", waitPresenter);

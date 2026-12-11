@@ -966,6 +966,19 @@ export const cfgDisplayToolActivity = register({
 	},
 });
 
+export const cfgDisplayAutoCollapseToolActivity = register({
+	id: "display.autoCollapseToolActivity",
+	type: "boolean",
+	default: false,
+	ui: {
+		tab: "appearance",
+		group: "Display",
+		label: "Auto-Collapse Older Activity",
+		description:
+			"Fold finished tool activity above each new prompt into one row per span (cards and spans you opened stay open; the collapse-older key does it on demand)",
+	},
+});
+
 /** {@link cfgDisplayToolActivity}'s value. */
 export type ToolActivityMode = (typeof TOOL_ACTIVITY_MODES)[number];
 

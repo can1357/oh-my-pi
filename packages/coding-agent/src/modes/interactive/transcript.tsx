@@ -24,6 +24,7 @@ import {
 	getOwner,
 	type Host,
 	type JSXNode,
+	nativeRendering,
 	onCleanup,
 	Owner,
 	runWithOwner,
@@ -32,7 +33,7 @@ import {
 	untrack,
 } from "@oh-my-pi/pi-tui";
 import { stripEscapes } from "@oh-my-pi/pi-tui/text/ansi";
-import { isRecord } from "@oh-my-pi/pi-utils";
+import { formatCount, isRecord } from "@oh-my-pi/pi-utils";
 import type { TspText } from "@oh-my-pi/pi-wire";
 import type {
 	TranscriptBlock as PresentedTranscriptBlock,
@@ -46,6 +47,7 @@ import type { RequestTrace } from "../../session/request-trace";
 import type { BashExecutionMessage, PythonExecutionMessage } from "../../session/transcript/messages";
 import type { ToolActivityMode } from "../settings";
 import { isReplyWrite, replyDisplayMessage } from "../../session/transcript/reply-write";
+import { canonicalizeMessage } from "../../session/transcript/thinking-display";
 import { messageBlock, readTranscriptPresentation } from "../../session/transcript/transcript-presentation";
 import { capturePage } from "../../tools/browser/page-shot";
 import { type SpotlightDetails, spotlightDetails } from "../../tools/details/spotlight";
@@ -57,6 +59,7 @@ import "../../ui/tools";
 import "../../ui/styles/messages";
 import "../../ui/styles/tools";
 import "../../ui/styles/transcript/exec-run";
+import "../../ui/styles/transcript/fold-group";
 import "../../ui/styles/transcript/read-group";
 import { defaultPresenter } from "../../ui/tools/default";
 import { toolEditMode } from "../../ui/tools/edit";
@@ -67,7 +70,9 @@ import type { BlockOptions, Shell, TranscriptBlock, ViewList } from "../../ui/sh
 import { holdSettle, mountNode } from "../../ui/shell";
 import { type ExecRun, ExecRunBlock } from "../../ui/transcript/exec-run";
 import type { FleetView } from "../../ui/fleet/types";
-import { cardExpansion } from "../../ui/transcript/expansion";
+import { type CardExpansion, cardExpansion } from "../../ui/transcript/expansion";
+import { foldGroupBlock, type FoldGroupHandle, type FoldMember } from "../../ui/transcript/fold-group";
+import { olderBlocks } from "./collapse-older";
 import { PresentedBlock, presentedMode } from "../../ui/transcript/figures/presented-block";
 import { SpotlightNotice } from "../../ui/transcript/figures/spotlight";
 import type { FigureCell } from "../../ui/transcript/figures/svg";
@@ -94,6 +99,16 @@ import {
 import { fileChangeCalls } from "../../session/transcript/file-change-calls";
 import { TodoReminder, TtsrNotice } from "../../ui/transcript/messages/notices";
 import { type MessageFace, type MessageFaceEnv, type MessageFaceOptions, messageFace } from "./messages";
+import {
+	ircRecipient,
+	type ToolRunKind,
+	type ToolRunLink,
+	toolRunCallSucceeded,
+	toolRunKind,
+	toolRunRange,
+	toolRunRowAbove,
+	toolRunTitle,
+} from "./tool-runs";
 import type {
 	AssistantView,
 	ExecRunPresentation,
@@ -130,6 +145,8 @@ export interface DisplayFlags {
 	readonly mcpMarkdown: Signal<boolean>;
 	/** `read.toolResultPreview`. */
 	readonly readPreview: Signal<boolean>;
+	/** `display.autoCollapseToolActivity`: a new prompt tucks the activity above it (see {@link TranscriptPresenter.collapseOlder}). */
+	readonly autoCollapseOlder: Signal<boolean>;
 }
 
 /** What the presenter needs from the interactive mode. */
@@ -161,6 +178,8 @@ const kToolMatch = Symbol("omp.toolMatch");
 const kToolStrike = Symbol("omp.toolStrike");
 
 const kEntry = Symbol("omp.transcriptEntry");
+const kTuck = Symbol("omp.transcriptTuck");
+const kSpan = Symbol("omp.transcriptSpan");
 const kMessageFace = Symbol("omp.messageFace");
 const kAssistantReaction = Symbol("omp.assistantReaction");
 const kExecRun = Symbol("omp.execRun");
@@ -168,6 +187,10 @@ const kExecRun = Symbol("omp.execRun");
 /** A block tagged with what it shows. */
 interface EntryTagged extends TranscriptBlock {
 	[kEntry]?: TranscriptEntry;
+	/** Tucks the block for collapse-older; returns whether its display changed (see {@link TranscriptPresenter.collapseOlder}). */
+	[kTuck]?: (force: boolean) => boolean;
+	/** Mount and settle wall times of what the block shows; a fold group's span time measures over them. */
+	[kSpan]?: { readonly mountedAt: number; readonly settledAt?: number };
 	[kToolMatch]?: {
 		readonly kind: "tool" | "file-change";
 		readonly pending: PendingTool;
@@ -177,6 +200,15 @@ interface EntryTagged extends TranscriptBlock {
 	[kMessageFace]?: MessageFace;
 	[kAssistantReaction]?: { target: PromptReaction; emoji: string | undefined };
 	[kExecRun]?: PendingRun;
+}
+
+/** A tool run's row: its group, the run's kind, and the calls the row stows. */
+interface ToolRunRow {
+	readonly group: FoldGroupHandle;
+	readonly kind: ToolRunKind;
+	/** The calls' kind label (`Wait`, `Write`), for a span row's breakdown. */
+	readonly label: string;
+	readonly calls: number;
 }
 
 function messageKey(message: AgentMessage): string {
@@ -217,6 +249,10 @@ export class TranscriptPresenter {
 	#replayOwed = false;
 	/** The host whose frames clear {@link #replayOwed}, and how to stop watching them. */
 	#frameWatch: { readonly host: Host; readonly unwatch: () => void } | undefined;
+	/** The fold groups standing in the transcript, in formation order. */
+	readonly #foldGroups: FoldGroupHandle[] = [];
+	/** The tool-run rows among {@link #foldGroups} (`Waited for 19m 00s`, `Sent 4 messages`), by row block. */
+	readonly #toolRuns = new Map<TranscriptBlock, ToolRunRow>();
 	#pendingRuns: PendingRun[] = [];
 	/** The last prompt drawn with no reply after it yet: the next reply's opening emoji reacts on it. */
 	#pendingReaction: { block: TranscriptBlock; index: number; target: PromptReaction } | undefined;
@@ -254,6 +290,15 @@ export class TranscriptPresenter {
 
 	constructor(host: PresenterHost) {
 		this.#host = host;
+		// Anything about to drop a group row (a rebuild, a rewind, a session clear) first hands
+		// its folded members back to the list, so they drop or stay with the transcript instead
+		// of leaking; the group ends either way. A member about to go (a displaced todo or wait
+		// card, even stowed) leaves its group, so the removal disposes it.
+		host.shell.transcript.setDropHandler(block => {
+			const group = this.#foldGroups.find(candidate => candidate.block === block);
+			if (group) this.#dissolveGroup(group);
+			else for (const candidate of this.#foldGroups.slice()) if (candidate.release(block)) break;
+		});
 	}
 
 	readonly #obfuscator = (): SecretObfuscator | undefined => {
@@ -367,6 +412,397 @@ export class TranscriptPresenter {
 		(block as EntryTagged)[kEntry] = entry;
 	}
 
+	/** How collapse-older tucks `block` (a block without one is left as it is). */
+	#tuckable(block: TranscriptBlock, tuck: (force: boolean) => boolean): void {
+		(block as EntryTagged)[kTuck] = tuck;
+	}
+
+	/**
+	 * Collapse older activity: every settled tool card, read group, `!`/`$` run, collapsible notice
+	 * and reply thinking above the most recent prompt folds into its compact form, and each
+	 * inter-prompt span that holds folded activity collapses into one fold-group row in the terminal
+	 * (Tern's native surface keeps the blocks and folds them in its own work fold; the prompt
+	 * rows, assistant replies and the turn under the latest prompt stay as they are, and nothing
+	 * still running hides). `force` (the user's action) also folds blocks the user opened and
+	 * groups the user expanded; without it (`display.autoCollapseToolActivity`, run on each new
+	 * prompt over the turn that just became older) an opened block or group stays open, and a span
+	 * where nothing folded forms no group. Ctrl+O opens everything, groups and tucked blocks
+	 * included. Blocks with rows in terminal scrollback rebuild it once. Returns how many display
+	 * units changed (folded blocks plus group rows).
+	 */
+	collapseOlder(force: boolean, options?: { readonly lastTurnOnly?: boolean }): number {
+		const transcript = this.#host.shell.transcript;
+		const isPrompt = (block: TranscriptBlock): boolean => {
+			const entry = this.transcriptEntry(block);
+			return entry?.kind === "message" && isUserPrompt(entry.message);
+		};
+		const older = olderBlocks(transcript.blocks(), isPrompt, options);
+		const changed = new Set<TranscriptBlock>();
+		transcript.redraw(older, block => {
+			const moved = untrack(() => (block as EntryTagged)[kTuck]?.(force) ?? false);
+			if (moved) changed.add(block);
+			return moved;
+		});
+		// The user's collapse action also closes groups they expanded; the automatic rule
+		// leaves an expanded group open like an opened card. Tool runs close first, so their
+		// rows ride into the span's group like the calls they stand for. Only groups above
+		// the latest prompt close: the turn under it stays as the user left it.
+		const olderSet = new Set<TranscriptBlock>(older);
+		let refolded = 0;
+		// Copies: a group whose members all dropped while open dissolves in refold, which
+		// unregisters it mid-pass.
+		if (force)
+			for (const group of this.#foldGroups.slice())
+				if (olderSet.has(group.block) && this.#toolRuns.has(group.block)) refolded += this.#refold(group);
+		// Display units folded: the groups' members and rows, plus anything the tuck pass
+		// folded that no group stowed (a reply's thinking in a span with no tool activity).
+		const grouped = this.#foldsRuns() ? this.#groupSpans(older, isPrompt) : 0;
+		if (force)
+			for (const group of this.#foldGroups.slice()) if (olderSet.has(group.block)) refolded += this.#refold(group);
+		const shown = new Set<TranscriptBlock>(transcript.blocks());
+		let loose = 0;
+		for (const block of changed) if (shown.has(block)) loose++;
+		return grouped + loose + refolded;
+	}
+
+	/**
+	 * Whether this presenter folds runs of blocks under rows of its own (`omp.fold-group`: a span's work, a
+	 * wait or IRC run).
+	 * The terminal does. Tern's native surface folds the raw blocks itself (its work fold), so there every
+	 * block stays drawn as it is, carrying what that fold reads.
+	 */
+	#foldsRuns(): boolean {
+		return !nativeRendering();
+	}
+
+	/**
+	 * Fold every maximal run of `older` (split at prompts and at blocks left visible) that holds
+	 * folded activity into one group row. Returns the display units the groups added.
+	 */
+	#groupSpans(older: readonly TranscriptBlock[], isPrompt: (block: TranscriptBlock) => boolean): number {
+		const transcript = this.#host.shell.transcript;
+		// Position in the drawn list: runs partition in one pass over it. Prompts, rows already
+		// grouped and blocks still visible break a run; everything else of the span joins it.
+		// Members of a group still standing never join a new run: expanded ones draw under their
+		// row, folded ones are stowed out of this list anyway: the span belongs to its toggle.
+		const shown = transcript.blocks();
+		const olderSet = new Set<TranscriptBlock>(older);
+		const groupedRows = new Set<TranscriptBlock>();
+		const groupedMembers = new Set<TranscriptBlock>();
+		for (const group of this.#foldGroups) {
+			if (!group.live()) continue;
+			// A folded tool run's row is the span's activity, like the calls it stands for.
+			if (!this.#toolRuns.has(group.block) || !group.folded()) groupedRows.add(group.block);
+			for (const member of group.members) groupedMembers.add(member.block);
+		}
+		let units = 0;
+		let run: TranscriptBlock[] = [];
+		const finish = (): void => {
+			// A run folds only when it holds folded activity: a member the pass tucked (now
+			// compact) or one already compact. Pure prose spans stay as they are.
+			if (run.some(block => untrack(block.compact))) units += this.#foldRun(run);
+			run = [];
+		};
+		for (const block of shown) {
+			if (!olderSet.has(block)) {
+				finish();
+				continue;
+			}
+			if (isPrompt(block) || groupedRows.has(block) || groupedMembers.has(block) || this.#staysVisible(block)) {
+				finish();
+				continue;
+			}
+			run.push(block);
+		}
+		finish();
+		return units;
+	}
+
+	/**
+	 * Whether `block` breaks a fold run and keeps its rows: an assistant reply (the prose
+	 * the user reads is never hidden; its thinking still folds inside it), a block still
+	 * running (the tuck pass left it alone), or a card or reads the automatic rule left
+	 * open because the user opened them. Notices, `!`/`$` runs and static blocks ride
+	 * into the group with the span's activity.
+	 */
+	#staysVisible(block: TranscriptBlock): boolean {
+		const entry = this.transcriptEntry(block);
+		// A finished reply that draws nothing of its own (a tool-only request, or thinking
+		// alone, which folds) is no break: one agent run folds into one row, not one per request.
+		// The turn's usage line is its own: the reply carrying it stays.
+		if (entry?.kind === "assistant") {
+			const { finalized, message, turnUsage } = entry.view;
+			if (!untrack(finalized) || untrack(turnUsage) !== undefined) return true;
+			const reply = untrack(message);
+			return (
+				reply?.errorMessage !== undefined ||
+				(reply?.content ?? []).some(
+					part => part.type === "image" || (part.type === "text" && canonicalizeMessage(part.text) !== ""),
+				)
+			);
+		}
+		if (entry?.kind === "exec") return entry.run.status() === "running";
+		if (entry?.kind !== "tool") return false;
+		const tool = entry.tool;
+		if (tool.call && untrack(tool.call.facts.running)) return true;
+		if (
+			tool.group &&
+			!untrack(tool.group.sealed) &&
+			untrack(tool.group.entries).some(read => read.status === "pending")
+		)
+			return true;
+		// Settled but still full-width: the user opened it and the automatic rule kept it open
+		// (under `force` every settled card tucks, so nothing but running work lands here).
+		return !untrack(block.compact);
+	}
+
+	/**
+	 * Collapse one run of folded blocks into a single group row at the run's position. Returns
+	 * the display units it stands for (its members plus the row itself), 0 when the run is empty.
+	 */
+	#foldRun(run: readonly TranscriptBlock[]): number {
+		if (run.length === 0) return 0;
+		const transcript = this.#host.shell.transcript;
+		const index = transcript.indexOf(run[0]!);
+		if (index < 0) return 0;
+		const members: FoldMember[] = run.map(block => {
+			const time = (block as EntryTagged)[kSpan];
+			const summary = this.#foldSummary(block);
+			return {
+				block,
+				...(time?.settledAt !== undefined
+					? { time: { mountedAt: time.mountedAt, settledAt: time.settledAt } }
+					: {}),
+				...(summary?.label !== undefined ? { label: summary.label } : {}),
+				...(summary?.count !== undefined ? { count: summary.count } : {}),
+			};
+		});
+		// The span's true wall time: the earliest member start to the latest member settle
+		// (the extremes, not the positions: an early untimed member never truncates them).
+		const timed = members.flatMap(member => (member.time ? [member.time] : []));
+		let elapsed: number | undefined;
+		if (timed.length > 0) {
+			const start = Math.min(...timed.map(time => time.mountedAt));
+			const end = Math.max(...timed.map(time => time.settledAt));
+			elapsed = Math.max(0, end - start);
+		}
+		const group = foldGroupBlock(transcript, index, members, elapsed, () => this.#host.shell.host?.replayHistory());
+		this.#foldGroups.push(group);
+		// The row's fold toggle expands the span, or folds it again.
+		group.display.onToggleRequest = collapsed => {
+			if (collapsed) this.#refold(group);
+			else group.expand();
+		};
+		// A group that stowed members with rows in scrollback changes what history shows.
+		if (members.some(member => transcript.retired(member.block)) || transcript.retired(group.block))
+			this.#host.shell.host?.replayHistory();
+		return members.length + 1;
+	}
+
+	/**
+	 * The row's breakdown fact for one member block: its kind label (the tool's
+	 * name, `read`, `eval`, `IRC` for a parent's message) and, for a tool run's row, how many
+	 * calls it stands for. Entries without one (notices, custom messages) fold unnamed.
+	 */
+	#foldSummary(block: TranscriptBlock): { readonly label: string; readonly count?: number } | undefined {
+		const run = this.#toolRuns.get(block);
+		if (run !== undefined) return { label: run.label, count: run.calls };
+		const entry = this.transcriptEntry(block);
+		if (entry === undefined) return undefined;
+		if (entry.kind === "tool") {
+			const { call, group } = entry.tool;
+			if (call !== undefined) return { label: call.label };
+			if (group !== undefined) return { label: "read" };
+			return undefined;
+		}
+		if (entry.kind === "exec") return { label: entry.run.kind };
+		if (entry.kind === "message" && entry.message.role === "user" && entry.message.parentIrc) return { label: "IRC" };
+		return undefined;
+	}
+
+	/**
+	 * Fold `group` again, a tool run's row among its members first: the run's calls stow
+	 * with the span instead of staying drawn without their row. Returns the display units
+	 * folded.
+	 */
+	#refold(group: FoldGroupHandle): number {
+		let units = 0;
+		for (const member of group.members) {
+			const run = this.#toolRuns.get(member.block);
+			if (run !== undefined) units += this.#refold(run.group);
+		}
+		if (!group.live() || group.folded()) return units;
+		group.refold();
+		return group.folded() ? units + group.members.length : units;
+	}
+
+	/**
+	 * End one group (its row is dropping): folded members return to the list so the
+	 * drop takes them too, expanded ones are already in it. A tool run's row among the
+	 * members a folded span returns lands after the drop read the list: its run ends
+	 * here too, so its own calls return to go with it.
+	 */
+	#dissolveGroup(group: FoldGroupHandle): void {
+		const at = this.#foldGroups.indexOf(group);
+		if (at >= 0) this.#foldGroups.splice(at, 1);
+		this.#toolRuns.delete(group.block);
+		const stowed = untrack(group.folded);
+		group.dissolve();
+		if (!stowed) return;
+		for (const member of group.members) {
+			const run = this.#toolRuns.get(member.block);
+			if (run !== undefined) this.#dissolveGroup(run.group);
+		}
+	}
+
+	/**
+	 * Take down the tool run row `block`: its calls return where it stood, and those before
+	 * its newest fold again under a row of their own.
+	 */
+	#withdrawToolRun(block: TranscriptBlock): void {
+		const { group } = this.#toolRuns.get(block)!;
+		// The drop handler dissolves the group: its calls return in place.
+		this.#host.shell.transcript.remove(block);
+		const newest = group.members.findLast(member => this.#toolRunCall(member.block) !== undefined);
+		if (newest !== undefined) this.#foldToolRun(newest.block);
+	}
+
+	/**
+	 * Fold the settled calls of the tool run around `block` (a `wait` poll or an IRC send)
+	 * under one row, the run's newest call left drawn under it. A row the run already has
+	 * gives way to one standing for all of it, and to its calls alone when the newest call
+	 * it counted fails. A call or row already in scrollback ends the run: it stays as
+	 * history. Nothing folds while Ctrl+O holds everything open.
+	 */
+	#foldToolRun(block: TranscriptBlock): void {
+		untrack(() => {
+			const kind = this.#toolRunCall(block)?.kind;
+			if (kind === undefined || this.#host.display.toolOutputExpanded() || !this.#foldsRuns()) return;
+			const transcript = this.#host.shell.transcript;
+			const shown = transcript.blocks();
+			const anchor = shown.indexOf(block);
+			if (anchor < 0) return;
+			// The calls of a group the user opened draw under its row: they end the run.
+			const opened = new Set<TranscriptBlock>();
+			for (const group of this.#foldGroups) {
+				if (group.live() && !group.folded()) for (const member of group.members) opened.add(member.block);
+			}
+			const link = (index: number): ToolRunLink => this.#toolRunLink(shown[index]!, kind, opened);
+			if (link(anchor) === undefined) {
+				// The call failed (or ended without a result) under the row that counted it as
+				// the run's newest: the row gives way and the calls it stood for fold without it.
+				const above = toolRunRowAbove(anchor, link);
+				if (above !== undefined) this.#withdrawToolRun(shown[above]!);
+				return;
+			}
+			const range = toolRunRange(anchor, shown.length, link);
+			if (range === undefined) return;
+			const latest = shown[range.latest]!;
+			// An earlier row of the run drops (its calls return to the list) and they join this fold.
+			const blocks: TranscriptBlock[] = [];
+			for (const member of shown.slice(range.first, range.last + 1)) {
+				const row = this.#toolRuns.get(member);
+				if (row === undefined) {
+					blocks.push(member);
+					continue;
+				}
+				transcript.remove(member);
+				for (const stowed of row.group.members) {
+					if (transcript.indexOf(stowed.block) >= 0) blocks.push(stowed.block);
+				}
+			}
+			const index = transcript.indexOf(blocks[0]!);
+			if (index < 0) return;
+			const calls = blocks.flatMap(member => {
+				const call = this.#toolRunCall(member)?.call;
+				return call ? [call] : [];
+			});
+			const latestCall = this.#toolRunCall(latest)?.call;
+			const members: FoldMember[] = blocks.map(member => {
+				const time = (member as EntryTagged)[kSpan];
+				return time?.settledAt !== undefined
+					? { block: member, time: { mountedAt: time.mountedAt, settledAt: time.settledAt } }
+					: { block: member };
+			});
+			const start = (blocks[0] as EntryTagged)[kSpan]?.mountedAt;
+			const settles = members.flatMap(member => (member.time ? [member.time.settledAt] : []));
+			let waitedMs: number | undefined;
+			let detail: string | undefined;
+			if (kind === "wait") {
+				// The loop's wall time so far: the first poll to the newest one's start.
+				const end = (latest as EntryTagged)[kSpan]?.mountedAt;
+				if (start !== undefined && end !== undefined) waitedMs = Math.max(0, end - start);
+				detail = formatCount("call", calls.length + 1);
+			} else {
+				const recipients = new Set<string>();
+				for (const call of latestCall ? [...calls, latestCall] : calls) {
+					const to = ircRecipient(call.facts.args(), call.facts.result()?.details);
+					if (to !== undefined) recipients.add(to);
+				}
+				if (recipients.size > 0) detail = [...recipients].join(", ");
+			}
+			const group = foldGroupBlock(transcript, index, members, undefined, () => this.#oweReplay(), {
+				title: toolRunTitle(kind, calls.length + 1, waitedMs),
+				...(detail !== undefined ? { detail } : {}),
+				// Like the calls it stands for, the row goes with the tool activity setting.
+				hidden: () => this.#host.display.toolActivity() === "hidden",
+			});
+			// The row stands for its calls' time when a span folds it.
+			if (start !== undefined)
+				(group.block as EntryTagged)[kSpan] =
+					settles.length > 0 ? { mountedAt: start, settledAt: Math.max(...settles) } : { mountedAt: start };
+			this.#foldGroups.push(group);
+			this.#toolRuns.set(group.block, { group, kind, label: calls[0]!.label, calls: calls.length });
+			group.display.onToggleRequest = collapsed => {
+				if (collapsed) this.#refold(group);
+				else group.expand();
+			};
+		});
+	}
+
+	/** The `wait` poll or IRC send `block` shows, with its run's kind. */
+	#toolRunCall(block: TranscriptBlock): { readonly call: ToolCall; readonly kind: ToolRunKind } | undefined {
+		const entry = this.transcriptEntry(block);
+		const call = entry?.kind === "tool" ? entry.tool.call : undefined;
+		if (call === undefined) return undefined;
+		const kind = toolRunKind(call.name, call.facts.args(), call.facts.result()?.details);
+		return kind === undefined ? undefined : { call, kind };
+	}
+
+	/** How `block` relates to a tool run of `kind`; see {@link toolRunRange}. */
+	#toolRunLink(block: TranscriptBlock, kind: ToolRunKind, opened: ReadonlySet<TranscriptBlock>): ToolRunLink {
+		// Rows already in scrollback are immutable history: folding them would rewrite all of it.
+		if (opened.has(block) || this.#host.shell.transcript.retired(block)) return undefined;
+		const row = this.#toolRuns.get(block);
+		if (row !== undefined) return row.kind === kind && row.group.folded() ? { kind: "row" } : undefined;
+		if (this.transcriptEntry(block)?.kind === "assistant")
+			return this.#staysVisible(block) ? undefined : { kind: "filler" };
+		const run = this.#toolRunCall(block);
+		if (run?.kind !== kind) return undefined;
+		const { call } = run;
+		const result = call.facts.result();
+		const final = result !== undefined && !call.facts.partial();
+		// A call that failed, or ended without a result, ends the run on both sides.
+		if (final ? !toolRunCallSucceeded(result) : call.facts.sealed()) return undefined;
+		// An IRC send joins once it landed: its result tells whether it did, and whom it reached.
+		if (kind === "irc" && !final) return undefined;
+		// A poll still waiting on running jobs gives way to the next one (or seals when it stays).
+		const waiting = call.name === "wait" && !call.facts.sealed() && isWaitingPollDetails(result?.details);
+		return { kind: "call", foldable: final && !call.facts.running() && !waiting };
+	}
+
+	/**
+	 * Open every fold group (Ctrl+O): the members of each return under its row. Returns
+	 * how many groups unfolded.
+	 */
+	expandFoldGroups(): number {
+		const groups = this.#foldGroups.filter(group => group.live() && group.folded());
+		// Spans first: a tool run's row stowed in a span draws again before its calls return under it.
+		groups.sort((a, b) => Number(this.#toolRuns.has(a.block)) - Number(this.#toolRuns.has(b.block)));
+		for (const group of groups) group.expand();
+		return groups.length;
+	}
+
 	// ─── Assistant replies ──────────────────────────────────────────────────
 
 	get #reactionTarget(): PromptReaction | undefined {
@@ -464,6 +900,8 @@ export class TranscriptPresenter {
 			request: signal<RequestTrace | undefined>(undefined),
 		};
 		const thinkingRate = signal(0);
+		/** Collapse-older folded the reply's finished thinking (see {@link AssistantMessageModel.thinkingFold}). */
+		const thinkingFold = signal<{ readonly force: boolean } | undefined>(undefined);
 		const sessionManager = this.#host.viewSession.sessionManager;
 		const model: AssistantMessageModel = {
 			message: signals.message,
@@ -473,6 +911,7 @@ export class TranscriptPresenter {
 			finalized: signals.finalized,
 			hideThinking: display.hideThinking,
 			expandThinking: display.expandThinkingBlocks,
+			thinkingFold,
 			proseOnlyThinking: display.proseOnlyThinking.peek(),
 			showImages: display.showImages,
 			renderSvg: display.renderSvg,
@@ -533,6 +972,8 @@ export class TranscriptPresenter {
 					sawFinal = true;
 					finalRecovery = signals.message.peek()?.retryRecovery;
 				}
+				// Lazy like the settle: the block is not assigned while its factory runs.
+				queueMicrotask(() => noteSpanSettle(block, () => Date.now()));
 				this.#settleSoon(() => view.block);
 			});
 			// The live thinking speed: sampled from streamed updates while the reply's tail is thinking
@@ -560,6 +1001,16 @@ export class TranscriptPresenter {
 			return <AssistantMessageBlock model={model} />;
 		};
 		const block = this.#mount(factory, { before: options?.before });
+		// The reply's span runs from its mount to its final streamed update; a replayed one
+		// (drawn whole from its record) runs over the request it records: to its local
+		// completion stamp, else its start plus the provider's duration, else its start.
+		(block as EntryTagged)[kSpan] =
+			message !== undefined && message.timestamp > 0
+				? {
+						mountedAt: message.timestamp,
+						settledAt: message.completedAt ?? message.timestamp + (message.duration ?? 0),
+					}
+				: { mountedAt: Date.now() };
 		const view: AssistantView = {
 			block,
 			model,
@@ -570,6 +1021,15 @@ export class TranscriptPresenter {
 				),
 		};
 		this.register(block, { kind: "assistant", view });
+		this.#tuckable(block, force => {
+			// A reply still streaming keeps its thinking as it is.
+			if (!signals.finalized.peek()) return false;
+			const before = thinkingFold.peek();
+			// Without `expandThinkingBlocks` finished thinking is folded already: only a forced fold changes it.
+			if (!force && (before !== undefined || !display.expandThinkingBlocks.peek())) return false;
+			thinkingFold.set({ force });
+			return true;
+		});
 		if (reaction) (block as EntryTagged)[kAssistantReaction] = reaction;
 		// Streaming placeholders have no identity until the final message is known.
 		transcript.remember(block, () => {
@@ -618,22 +1078,24 @@ export class TranscriptPresenter {
 		if (!face) return undefined;
 		const { display } = this.#host;
 		const presented = face.presented;
+		let fold: CardExpansion | undefined;
 		const packed = signal(false);
 		const factory = presented
 			? () => {
-					const fold = cardExpansion(display.toolOutputExpanded);
+					fold = cardExpansion(display.toolOutputExpanded);
+					const { expanded, toggle } = fold;
 					const presentation = computed(() => this.presentationOf(messageBlock(presented)));
 					this.#watchPresentation(() => block, presentation);
 					return (
 						<PresentedBlockNode
 							block={() => messageBlock(presented)}
 							presentation={presentation}
-							expanded={fold.expanded}
-							onToggle={fold.toggle}
+							expanded={expanded}
+							onToggle={toggle}
 							activityVisible={() => display.toolActivity() !== "hidden"}
 							packed={packed}
 						>
-							{face.face({ expanded: fold.expanded, onToggle: expanded => fold.toggle(!expanded) })}
+							{face.face({ expanded, onToggle: open => toggle(!open) })}
 						</PresentedBlockNode>
 					);
 				}
@@ -642,16 +1104,21 @@ export class TranscriptPresenter {
 		const compact = presented ? (own ? () => packed() || own() : packed) : own;
 		const block = this.#mount(factory, {
 			before: options?.before,
-			prompt: message.role === "user" && !message.synthetic && !message.parentIrc,
+			prompt: isUserPrompt(message),
 			...(compact ? { compact } : {}),
 		});
 		this.register(block, { kind: "message", message });
+		// A collapsible notice (advisor, skill, diagnostics) the user opened folds when forced.
+		if (presented) this.#tuckable(block, force => tuckFold(force, fold));
 		if (face.reaction) this.#trackPrompt(block, face.reaction);
 		if (!options?.live) {
 			(block as EntryTagged)[kMessageFace] = face;
 			transcript.remember(block, () => messageKey(message));
 			this.#settle(block);
 		}
+		// The automatic rule: the turn this prompt ends becomes older (a replay folds turn by turn too).
+		// A parent's IRC message or a synthetic turn continues the work: no turn ends there.
+		if (isUserPrompt(message) && display.autoCollapseOlder.peek()) this.collapseOlder(false, { lastTurnOnly: true });
 		return block;
 	}
 
@@ -667,8 +1134,9 @@ export class TranscriptPresenter {
 		const id = `${untrack(event).type}:${++nextEventId}`;
 		const presented = computed((): PresentedTranscriptBlock => ({ type: "event", id, event: event() }));
 		const packed = signal(false);
+		let fold: CardExpansion | undefined;
 		const factory = () => {
-			const fold = cardExpansion(display.toolOutputExpanded);
+			fold = cardExpansion(display.toolOutputExpanded);
 			const presentation = computed(() => this.presentationOf(presented()));
 			this.#watchPresentation(() => block, presentation);
 			const visible = () => display.toolActivity() !== "hidden";
@@ -687,13 +1155,23 @@ export class TranscriptPresenter {
 		};
 		const block = this.#mount(factory, { compact: packed });
 		this.#settle(block);
+		// A notice the user opened folds when forced, like a message notice.
+		this.#tuckable(block, force => tuckFold(force, fold));
 		return block;
 	}
 
 	// ─── Tool calls ─────────────────────────────────────────────────────────
 
 	presentToolCall(spec: ToolCallSpec, options?: { readonly before?: TranscriptBlock }): PendingTool {
-		return this.#presentTool(spec, this.#host.viewSession.hasBuiltInTool(spec.name), "tool", options?.before);
+		const pending = this.#presentTool(
+			spec,
+			this.#host.viewSession.hasBuiltInTool(spec.name),
+			"tool",
+			options?.before,
+		);
+		const call = pending.call;
+		if (call) this.#tuckable(pending.block, force => call.tuck(force));
+		return pending;
 	}
 
 	#presentTool(
@@ -916,10 +1394,19 @@ export class TranscriptPresenter {
 			return [<ToolBlock call={call} />, notice];
 		};
 		const block = this.#mount(factory, { before, compact: () => call.facts.presentation() !== "full" });
+		// A live card's elapsed counts from its mount; a replayed one keeps its persisted execution start.
+		if (!spec.replayed) call.recordMount();
+		// The span time settles with the card's final result (seal without one counts as cancelled then).
+		(block as EntryTagged)[kSpan] = { mountedAt: spec.timestamp ?? call.calledAt };
+		// A replayed card (stamped with its wire time) that never got a result has no known end:
+		// it stays untimed rather than ending at the rebuild.
+		const sealedAt = (): number | undefined =>
+			untrack(call.facts.settledAt) ?? (spec.timestamp === undefined ? Date.now() : undefined);
 		if (striking) (block as EntryTagged)[kToolStrike] = striking.peek;
 		const settleIfFinal = (result: ToolCallResult, partial: boolean): void => {
 			if (partial) return;
 			if (spec.name === "wait" && result.isError !== true && isWaitingPollDetails(result.details)) return;
+			noteSpanSettle(block, () => untrack(call.facts.settledAt) ?? Date.now());
 			this.#settle(block);
 		};
 		return {
@@ -941,13 +1428,23 @@ export class TranscriptPresenter {
 					strikeEnd = setTimeout(() => striking.set(false), TODO_STRIKE_HOLD_MS);
 				}
 				settleIfFinal(result, partial);
+				if (!partial) this.#foldToolRun(block);
 			},
 			setArgsComplete: () => call.setArgsComplete(),
-			setExecutionStarted: (_toolCallId, at) => call.setExecutionStarted(at),
-			parkAsBackground: () => call.parkAsBackground(),
+			setExecutionStarted: (_toolCallId, at) => {
+				call.setExecutionStarted(at);
+				this.#foldToolRun(block);
+			},
+			// The call returned: the span the card stands for ends here, not when its background job does.
+			parkAsBackground: at => {
+				call.parkAsBackground();
+				noteSpanSettle(block, () => at ?? Date.now());
+			},
 			seal: () => {
 				call.seal();
+				noteSpanSettle(block, sealedAt);
 				this.#settle(block);
+				this.#foldToolRun(block);
 			},
 			rename: newId => call.rename(newId),
 		};
@@ -979,7 +1476,7 @@ export class TranscriptPresenter {
 				id: change.id,
 				replayResult: change.result,
 				cwd: viewSession.sessionManager.getCwd(),
-				...(at !== undefined ? { timestamp: at } : {}),
+				...(at !== undefined ? { timestamp: at, replayed: true } : {}),
 			};
 			// The built-in presenter: the change carries the built-in's details.
 			const previous = drawn.get(change.id);
@@ -1151,22 +1648,45 @@ export class TranscriptPresenter {
 			return [ReadGroupBlock({ group }), notices];
 		};
 		const block = this.#mount(factory, { before: options?.before, compact: group.compact });
+		// The group's span runs from its first read's time to the seal (its reads settle
+		// through their results); a live group without a stamped read yet measures from now.
+		const span = { mountedAt: Date.now() };
+		(block as EntryTagged)[kSpan] = span;
+		// The group ends at its last read's result: a replayed result carries its wire time, a
+		// live one lands now. A replayed group (its reads stamped) without one has no known end.
+		let lastResultAt: number | undefined;
+		let replayed = false;
 		const pending: PendingTool = {
 			block,
 			group,
-			updateArgs: (args, id, timestamp) => group.updateArgs(isRecord(args) ? args : {}, id, timestamp),
+			updateArgs: (args, id, timestamp) => {
+				// Replay stamps the read with the original wire time: the span's start survives
+				// a rebuild instead of collapsing into the replay burst.
+				if (timestamp !== undefined) {
+					replayed = true;
+					if (timestamp < span.mountedAt) span.mountedAt = timestamp;
+				}
+				group.updateArgs(isRecord(args) ? args : {}, id, timestamp);
+			},
 			updateStreamPreview: () => {},
-			updateResult: (result, partial, id) => group.updateResult(result, partial, id),
+			updateResult: (result, partial, id) => {
+				group.updateResult(result, partial, id);
+				if (!partial) lastResultAt = Math.max(lastResultAt ?? 0, result.timestamp ?? Date.now());
+			},
 			// A group shows each read's state through its result.
 			setArgsComplete: () => {},
 			setExecutionStarted: () => {},
 			parkAsBackground: () => {},
 			seal: () => {
+				// A live seal with a read still pending is its abort: that ends the group now.
+				const aborted = !replayed && untrack(group.entries).some(read => read.status === "pending");
+				noteSpanSettle(block, () => (aborted ? Date.now() : lastResultAt));
 				group.seal();
 				if (!group.repairing) this.#settle(block);
 			},
 		};
 		this.register(block, { kind: "tool", tool: pending });
+		this.#tuckable(block, force => group.tuck(force));
 		transcript.remember(block, () => {
 			const keys = group.entries().map(read => `read-group:${read.id}`);
 			const unattached = group.unattached();
@@ -1237,7 +1757,7 @@ export class TranscriptPresenter {
 				),
 			);
 		} else {
-			block = this.#mountRun(pending);
+			block = this.#mountRun(pending, recorded !== undefined);
 		}
 		return { block, record: recorded => message.set(recorded) };
 	}
@@ -1247,7 +1767,7 @@ export class TranscriptPresenter {
 		const runs = this.#pendingRuns;
 		this.#pendingRuns = [];
 		this.#host.pendingShellRuns.clear();
-		for (const pending of runs) this.#mountRun(pending);
+		for (const pending of runs) this.#mountRun(pending, false);
 	}
 
 	/** Drop the deferred runs (a session switch). */
@@ -1256,17 +1776,26 @@ export class TranscriptPresenter {
 		this.#host.pendingShellRuns.clear();
 	}
 
-	#mountRun(pending: PendingRun): TranscriptBlock {
+	#mountRun(pending: PendingRun, recorded: boolean): TranscriptBlock {
 		const { run, message } = pending;
 		const packed = signal(false);
 		const factory = () => {
 			effect(() => {
-				if (run.status() !== "running") this.#settleSoon(() => block);
+				if (run.status() !== "running") {
+					// Lazy like the settle: the block is not assigned while its factory runs.
+					queueMicrotask(() => noteSpanSettle(block, () => Date.now()));
+					this.#settleSoon(() => block);
+				}
 			});
 			return this.#runFace(run, message, () => block, packed);
 		};
 		const block = this.#mount(factory, { compact: packed });
 		this.register(block, { kind: "exec", run });
+		// A live run spans its mount to its end. A replayed one is known only by its record,
+		// stamped as it finished: a point at that time, not a run ending at the rebuild.
+		const at = message.peek().timestamp;
+		(block as EntryTagged)[kSpan] = recorded ? { mountedAt: at, settledAt: at } : { mountedAt: at };
+		this.#tuckable(block, force => run.tuck(force));
 		(block as EntryTagged)[kExecRun] = pending;
 		this.#host.shell.transcript.remember(block, () =>
 			message.peek() !== pending.provisional && run.status() !== "running" ? messageKey(message.peek()) : undefined,
@@ -1406,6 +1935,28 @@ function plainText(text: TspText): TspText {
 	return typeof text === "string" ? stripEscapes(text) : text;
 }
 
+/** Collapse-older on a notice's own fold: only a forced pass closes one the user opened. */
+function tuckFold(force: boolean, fold: CardExpansion | undefined): boolean {
+	if (!force || !fold || !untrack(fold.expanded)) return false;
+	fold.toggle(true);
+	return true;
+}
+
+/** A prompt the user sent: a synthetic turn or a parent's IRC message only continues the work. */
+function isUserPrompt(message: AgentMessage): boolean {
+	return message.role === "user" && !message.synthetic && !message.parentIrc;
+}
+
+/**
+ * Close a block's span time once (the first final result, the call's return into the
+ * background or the seal wins; a later frame of a parked card does not move it).
+ */
+function noteSpanSettle(block: TranscriptBlock, settledAt: () => number | undefined): void {
+	const time = (block as EntryTagged)[kSpan];
+	if (!time || time.settledAt !== undefined) return;
+	const at = settledAt();
+	if (at !== undefined) (block as EntryTagged)[kSpan] = { mountedAt: time.mountedAt, settledAt: at };
+}
 /**
  * How long a live `todo` result keeps its card live for its completion strike: at most the strike's
  * frames plus one from the list's first paint, which lands a frame later.

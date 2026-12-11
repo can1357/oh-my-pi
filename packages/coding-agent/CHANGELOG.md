@@ -13,6 +13,8 @@
 - Opt-in `providers.webSearchProviderChoice` lets the model pick one search engine from your configured web chain per `web_search` call; a picked engine fails instead of falling back ([#21775](https://github.com/can1357/oh-my-pi/pull/21775) by [@Xytronix](https://github.com/Xytronix))
 - Viewing a subagent shows the shared context its batch was spawned with above its assignment, folded until you expand it (subagents spawned from now on)
 - **Live tangents in Tern**: a running `/tan` shows as a card at the end of the chat while you keep talking to the main agent: the call it is running, or the last lines it thinks or writes. Once it finishes, the card shows its report in full with its time, tokens and cost. Click the card's header to message the tangent from the composer; its answer lands as a card of its own.
+- `Alt+Z` (`app.tools.collapseOlder`) folds each finished span of tool activity above the latest prompt into one `Worked for 4m 05s · 5 steps` row in the terminal, while Tern keeps the cards for its own work fold; `display.autoCollapseToolActivity` does it on each new prompt ([#21071](https://github.com/can1357/oh-my-pi/pull/21071) by [@Xytronix](https://github.com/Xytronix))
+- Back-to-back `wait` polls fold under one `Waited for 19m 00s · N calls` row and back-to-back IRC sends under one `Sent N messages` row naming the recipients, the newest call shown under it, in the terminal; Tern keeps each call for its own work fold ([#21510](https://github.com/can1357/oh-my-pi/pull/21510) by [@Xytronix](https://github.com/Xytronix))
 
 ### Changed
 
@@ -41,6 +43,7 @@
 - The judgment answer cache keeps the newest 10,000 answers of each question (across judge models) instead of growing without bound; older answers and states no longer referenced are pruned in the background, and `find` answers cached before this release count toward their question
 - The judgment answer cache (`~/.omp/cache/judgment-cache.db`) stores each model and question once and compresses judged states, so it takes about a third of the disk space; the daemon migrates an existing cache in the background and reclaims the freed space
 - The jobs sheet's output follows the file or pipe a background command writes into while its own output stays quiet (`just e2e > e2e.log 2>&1` shows `e2e.log` as it grows); picking a source from the menu holds it until Follow live
+- Tool cards report elapsed time from when the card first appeared, so thinking or queue time before execution counts ([#21071](https://github.com/can1357/oh-my-pi/pull/21071) by [@Xytronix](https://github.com/Xytronix))
 
 ### Fixed
 
@@ -64,6 +67,7 @@
 - Fixed UI freezes when another omp process holds the judgment answer cache locked
 - Fixed UI freezes while syntax-highlighting large Git diffs
 - Fixed UI freezes when opening large sessions
+- In Tern, compact tool calls (tucked by `Alt+Z`, or drawn as one row) are no longer packed with their compact neighbours into one column, so Tern's own work fold can fold them ([#21071](https://github.com/can1357/oh-my-pi/pull/21071) by [@Xytronix](https://github.com/Xytronix))
 
 ## [19.4.11] - 2026-12-10
 

@@ -272,6 +272,8 @@ export const astEditPresenter: ToolPresenter<AstEditArgs, AstEditDetails> = {
 				meta: [...(stats.length > 0 ? [stats.join(" ")] : []), countText(replacements, "replacement")],
 				...(details?.applied ? {} : { badges: [{ text: "proposed", tone: "warning" as const }] }),
 			},
+			// A proposal is staged, not applied: no file changed until `resolve` applies it.
+			...(details?.applied ? { access: "write" as const } : {}),
 			...(limitReached ? { tone: "warning" as const } : {}),
 			body: [
 				pattern !== undefined && (

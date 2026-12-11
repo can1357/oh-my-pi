@@ -19,6 +19,7 @@ interface AppKeybindings {
 	"app.model.selectTemporary": true;
 	"app.tools.expand": true;
 	"app.tools.toggleVisibility": true;
+	"app.tools.collapseOlder": true;
 	"app.ask.hide": true;
 	"app.ask.note": true;
 	"app.approval.approve": true;
@@ -144,6 +145,11 @@ export const KEYBINDINGS = {
 	"app.tools.toggleVisibility": {
 		defaultKeys: "ctrl+shift+o",
 		description: "Cycle tool activity: detailed, concise, hidden",
+	},
+	"app.tools.collapseOlder": {
+		// Not Alt+C (copy selection) or Alt+Shift+O: legacy terminals send the latter as a bare `ESC O`, the SS3 introducer.
+		defaultKeys: "alt+z",
+		description: "Collapse tool activity above the latest prompt",
 	},
 	"app.ask.hide": {
 		defaultKeys: "alt+h",

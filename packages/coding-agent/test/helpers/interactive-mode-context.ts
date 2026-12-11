@@ -341,6 +341,7 @@ export function createInteractiveModeContext(overrides: ContextOverrides = {}): 
 		transcriptEntry: vi.fn((...args: Parameters<TranscriptPresenter["transcriptEntry"]>) =>
 			presenter().transcriptEntry(...args),
 		),
+		collapseOlderToolActivity: vi.fn(() => presenter().collapseOlder(true)),
 		presentMessage: vi.fn((...args: Parameters<TranscriptPresenter["presentMessage"]>) =>
 			presenter().presentMessage(...args),
 		),
@@ -384,6 +385,8 @@ export function createInteractiveModeContext(overrides: ContextOverrides = {}): 
 		},
 		set toolOutputExpanded(value: boolean) {
 			display.toolOutputExpanded.set(value);
+			// Mirroring the mode: expanding opens every fold group's span too.
+			if (value) transcriptPresenter?.expandFoldGroups();
 		},
 		get toolActivity() {
 			return display.toolActivity();
@@ -516,6 +519,7 @@ export function createInteractiveModeContext(overrides: ContextOverrides = {}): 
 				shellVisualization: signal(true),
 				mcpMarkdown: signal(false),
 				readPreview: signal(false),
+				autoCollapseOlder: display.autoCollapseOlder,
 			},
 			pendingShellRuns: new ViewList(),
 			linkTargets: () => getAssistantMessageLinkTargets(built),
@@ -546,6 +550,7 @@ export interface ContextDisplay {
 	readonly hideThinkingBlock: Signal<boolean>;
 	readonly proseOnlyThinking: Signal<boolean>;
 	readonly expandThinkingBlocks: Signal<boolean>;
+	readonly autoCollapseOlder: Signal<boolean>;
 }
 
 const displays = new WeakMap<object, ContextDisplay>();
@@ -557,6 +562,7 @@ function createDisplay(): ContextDisplay {
 		hideThinkingBlock: signal(false),
 		proseOnlyThinking: signal(true),
 		expandThinkingBlocks: signal(false),
+		autoCollapseOlder: signal(false),
 	};
 }
 

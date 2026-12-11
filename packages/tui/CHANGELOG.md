@@ -7,6 +7,10 @@
 - `Host.presentNow()` presents pending changes at once instead of at the frame timer, so they show before synchronous work that would hold the timer back.
 - Set `SurfaceTemplate.coverInline` to show another view in Tern without discarding the inline transcript underneath.
 
+### Changed
+
+- Terminal `elapsed` timers read like Tern's: tenths rounded down under a minute (`0.9s`), then padded `4m 05s` and `1h 02m`, the same as the fold row ([#21071](https://github.com/can1357/oh-my-pi/pull/21071) by [@Xytronix](https://github.com/Xytronix))
+
 ### Fixed
 
 - Fixed streamed Markdown showing a stray `$` or `$$` after text that only looks like the start of a formula
