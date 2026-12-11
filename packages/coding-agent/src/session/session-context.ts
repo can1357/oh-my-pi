@@ -1,6 +1,7 @@
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import { customMessageEntryMessage, isUserRequestEntry, textContent } from "./transcript/transcript-entry";
 import { titleTextFromSkillPrompt } from "./transcript/skill-title-input";
+import { diagnosticTranscriptMessage } from "./diagnostic-transcript";
 import {
 	canReplayRemoteCompaction,
 	getAnthropicCompactionPayload,
@@ -31,6 +32,9 @@ import {
 	VIBE_MODE_CONTEXT_MESSAGE_TYPE,
 } from "./messages";
 import { CONTEXT_NOTES_ENTRY_TYPE, getContextNotes, renderContextNotes } from "./context-notes";
+import { projectShakeBranch, SHAKE_DELTA_TYPE } from "./shake-delta";
+import { isIdleCompactionMarkerInfo } from "./compaction/labels";
+import { createCompactionMarker } from "./transcript/idle-compaction-marker";
 import retainedPromptsTemplate from "../prompts/system/retained-prompts.md" with { type: "text" };
 import {
 	type CompactionEntry,
@@ -185,6 +189,8 @@ export interface BuildSessionContextOptions {
 	 * latest compacted tail.
 	 */
 	transcript?: boolean;
+	/** In transcript mode, return public display copies for inspection instead of provider-private reasoning. */
+	diagnosticTranscript?: boolean;
 	/** In transcript mode, elide entries replaced by the latest compaction. */
 	collapseCompactedHistory?: boolean;
 	/**
@@ -431,7 +437,14 @@ export function buildSessionContext(
 		current = current.parentId ? byId.get(current.parentId) : undefined;
 	}
 	path.reverse();
+	return buildBranchContext(options?.transcript ? path : projectShakeBranch(path), options);
+}
 
+/** Build messages from an ordered branch: original entries for a transcript, projected entries for model context. */
+export function buildBranchContext(
+	path: readonly SessionEntry[],
+	options?: BuildSessionContextOptions,
+): SessionContext {
 	// Extract settings and find compaction
 	let thinkingLevel: string | undefined = "off";
 	let configuredThinkingLevel: string | undefined;
@@ -610,6 +623,14 @@ export function buildSessionContext(
 			}
 			const message = customMessageEntryMessage(entry);
 			if (message) pushMessage(message);
+		} else if (
+			options?.transcript &&
+			entry.type === "custom" &&
+			entry.customType === SHAKE_DELTA_TYPE &&
+			isRecord(entry.data) &&
+			isIdleCompactionMarkerInfo(entry.data.marker)
+		) {
+			pushMessage(createCompactionMarker(entry.data.marker, entry.timestamp));
 		} else if (entry.type === "branch_summary" && entry.summary && !rewindSummaryIds.has(entry.id)) {
 			pushMessage(createBranchSummaryMessage(entry.summary, entry.fromId, entry.timestamp));
 		}
@@ -992,7 +1013,8 @@ export function buildSessionContext(
 	}
 
 	return {
-		messages,
+		messages:
+			options?.transcript && options.diagnosticTranscript ? messages.map(diagnosticTranscriptMessage) : messages,
 		cacheMissExplainedAt: options?.transcript ? cacheMissExplainedAt : undefined,
 		nextCacheMissExplained: options?.transcript ? pendingReset : undefined,
 		thinkingLevel,

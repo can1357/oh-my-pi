@@ -1630,6 +1630,8 @@ export interface TspOpen {
 	title?: string;
 	role?: string;
 	adopt?: boolean;
+	/** A `screen` surface Tern draws in place of the live inline one (terminal feature `inline`). */
+	inline?: boolean;
 }
 
 /** Verb `x`: close a surface. */

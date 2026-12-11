@@ -508,9 +508,9 @@ export class TanCommandController {
 			display: true,
 			excludeFromContext: true,
 			attribution: "agent",
-			details: { jobId, work: trimmedWork, sessionFile: cloneFile },
+			details: { jobId, agentId: cloneId, work: trimmedWork, sessionFile: cloneFile },
 		});
-		this.ctx.showStatus(`Dispatched background tan ${jobId}`);
+		this.ctx.showStatus(`Dispatched background tan ${cloneId}`);
 		return true;
 	}
 }

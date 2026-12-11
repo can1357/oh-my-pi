@@ -102,11 +102,11 @@ function freeCount(browser: ModelBrowserState): number {
 	return visibleCount(browser);
 }
 
-/** The compact preview of the selected model, as text. */
-function previewText(browser: ModelBrowserState): string {
+/** The selected model's preview as text. */
+function previewText(browser: ModelBrowserState, mode: "compact" | "full" = "compact"): string {
 	const item = browser.selected();
 	if (!item) return "";
-	return Bun.stripANSI(printRows(() => modelPreview(browser, item, "compact", undefined), 160).join("\n"));
+	return Bun.stripANSI(printRows(() => modelPreview(browser, item, mode, undefined), 160).join("\n"));
 }
 
 /** Headless ranking of `models` for `query`, as selectors. */
@@ -439,6 +439,22 @@ describe("ModelBrowser native model metadata", () => {
 		expect(renderLines(browser, 160).at(-1)).toContain("price varies");
 		// A router priced per request is not free, so the `free` filter skips it.
 		expect(freeCount(browser)).toBe(0);
+	});
+
+	test("shows unpriced Cursor snapshots as unknown and keeps them out of free search", () => {
+		const cursor = { api: "cursor-agent", baseUrl: "https://api2.cursor.sh" } satisfies Partial<ModelSpec>;
+		const unpriced = makeModel("cursor/gpt-6-astra", cursor);
+		delete unpriced.pricingStatus; // A cached row saved before the catalog declared this state.
+		const browser = makeBrowser([unpriced]);
+		expect(firstRow(browser, 160)).toContain("unknown");
+		expect(renderLines(browser, 160).at(-1)).toContain("pricing unknown");
+		const fullPreview = previewText(browser, "full");
+		expect(fullPreview).toContain("pricing unknown");
+		expect(fullPreview).not.toContain("per M");
+		expect(freeCount(browser)).toBe(0);
+
+		const metered = makeModel("cursor/deepseek-v41-flash-1017-high", cursor);
+		expect(firstRow(makeBrowser([metered]), 160)).toContain("$0.3/1.2");
 	});
 
 	test("shows the rate card in force, not the one current when the row was built", () => {

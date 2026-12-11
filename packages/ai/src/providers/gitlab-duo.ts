@@ -160,7 +160,6 @@ export function streamGitLabDuo(
 								signal: options.signal,
 								cacheRetention: options.cacheRetention,
 								omitDemotedReasoning: options.omitDemotedReasoning,
-								relocateDemotedReasoning: options.relocateDemotedReasoning,
 								headers,
 								maxRetryDelayMs: options.maxRetryDelayMs,
 								metadata: options.metadata,
