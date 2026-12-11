@@ -650,8 +650,8 @@ const CDP_ERROR_SERVER = -32000;
  * its host never opens again (a chat port, {@link RelaySocket.relinks}) is not closed: the events it holds are dropped
  * and counted, the tab ids of its dropped removals are kept, and a new buffer starts with the event that hit the
  * bound. Its hello then records the dropped removals and skips its count minus the dropped tab events, and the relay
- * logs each drop and each event the drop lost. The kept removals grow by one tab id per dropped removal, the same
- * per-run growth `removedTabIds` already has, so they add no new bound.
+ * logs each drop, and at the hello how many of the dropped events `tabs` does not show. The kept removals grow by one
+ * tab id per dropped removal, the same per-run growth `removedTabIds` already has, so they add no new bound.
  */
 const EARLY_EVENTS_MAX = 1_000;
 /**
@@ -835,7 +835,8 @@ export class RelayBridge {
 	#socketInstance = new Map<RelaySocket, string>();
 	/**
 	 * Events each extension socket sent before its hello, applied right after it, but for the tab events the hello's
-	 * `tabs` already shows ({@link EARLY_EVENTS_MAX}). `null` marks a socket closed for sending too many: the relay
+	 * `tabs` already shows ({@link EARLY_EVENTS_MAX}). After a drop, only events since that drop remain here, with
+	 * {@link #earlyDropped} recording what was discarded. `null` marks a socket closed for sending too many: the relay
 	 * ignores all it sends after that, its hello included, until the socket closes.
 	 */
 	#earlyEvents = new Map<RelaySocket, EarlyEvent[] | null>();
