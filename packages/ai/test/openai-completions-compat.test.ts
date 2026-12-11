@@ -1116,6 +1116,46 @@ describe("GitHub Copilot Gemini tool schemas (issue #20198)", () => {
 	});
 });
 
+describe("Venice Gemini tool schemas (issue #12269)", () => {
+	// Gemini 3.8 Flash on Venice 400s on a JSON Schema `type` array:
+	// `Unknown name "type" at 'tools[0].function_declarations[6]...': Proto field is not repeating`.
+	const mcpTool: Tool = {
+		name: "mcp__grafana_update_dashboard",
+		description: "update a dashboard",
+		parameters: {
+			type: "object",
+			properties: {
+				value: { type: ["string", "number", "integer", "boolean", "object", "array", "null"] },
+				folder: { type: ["string", "null"] },
+			},
+		},
+	};
+
+	const wireProperties = async (id: string) =>
+		toolProps(
+			await capturePayload(
+				fromGpt4oMini({
+					provider: "venice",
+					baseUrl: "https://api.venice.ai/api/v1",
+					id,
+					name: id,
+				}),
+				userContext("go", { tools: [mcpTool] }),
+			),
+			mcpTool.name,
+		).properties;
+
+	it("scalarizes type arrays for Gemini models", async () => {
+		const properties = await wireProperties("gemini-3.8-flash");
+		expect(JSON.stringify(properties)).not.toContain('"type":[');
+		expect(properties.folder).toEqual({ type: "string", nullable: true });
+	});
+
+	it("keeps standard JSON Schema for non-Gemini Venice models", async () => {
+		expect((await wireProperties("llama-3.3-70b")).folder).toEqual({ type: ["string", "null"] });
+	});
+});
+
 describe("grammar tool-schema normalization (issue #5914)", () => {
 	const primitiveUnion = { anyOf: ["string", "number", "boolean", "object", "array", "null"].map(type => ({ type })) };
 	// An open field (`{}`) becomes a bare boolean `true` after empty-schema normalization
