@@ -4,10 +4,12 @@ import { buildSessionTraceFromSnapshots } from "@oh-my-pi/omp-stats/trace";
 import type { SessionTrace } from "@oh-my-pi/omp-stats/types";
 import type { AgentState } from "@oh-my-pi/pi-agent-core";
 import { APP_NAME, isCompiledBinary, isEnoent, VERSION } from "@oh-my-pi/pi-utils";
+import type { SecretObfuscator } from "../../secrets/obfuscator";
 import type { SessionEntry, SessionHeader } from "../../session/session-entries";
 import { SessionManager } from "../../session/session-manager";
 import type { SessionStorage } from "../../session/session-storage";
 import { collectSubSessions, type SubSession } from "../../session/sub-sessions";
+import { redactSessionDataForShare } from "../share";
 import type { ExportThemeNames } from "./args";
 import { writeBase64Json } from "./payload";
 import templateHtml from "./template.html.txt" with { type: "text" };
@@ -69,6 +71,8 @@ export interface ExportOptions {
 	themeNames?: ExportThemeNames;
 	/** Embed subagent session transcripts found next to the session file (default true). */
 	includeSubSessions?: boolean;
+	/** Opt-in secret obfuscator (used by customShare; local /export leaves transcripts unredacted). */
+	obfuscator?: SecretObfuscator;
 }
 
 /** Parse a color string to RGB values. */
@@ -254,6 +258,9 @@ async function exportSessionData(
 	if (opts.includeSubSessions !== false) {
 		const subSessions = await collectExportSubSessions(sessionFile, storage);
 		if (Object.keys(subSessions).length > 0) sessionData.subSessions = subSessions;
+	}
+	if (opts.obfuscator?.hasSecrets()) {
+		sessionData = redactSessionDataForShare(opts.obfuscator, sessionData);
 	}
 	sessionData.trace = buildSessionTraceFromSnapshots(sessionData, sessionData.subSessions);
 

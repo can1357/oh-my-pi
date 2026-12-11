@@ -4,7 +4,6 @@ import {
 	PLACEHOLDER_RE,
 	type RegexScanSegment,
 	type ReplaceRegexScan,
-	resumePlaceholderScanAfterRejectedCandidate,
 	SecretValueSet,
 } from "./placeholder";
 
@@ -25,15 +24,16 @@ export function transformOutsidePlaceholdersTracked(
 	transform: (chunk: string) => string,
 	preservePlaceholder?: (placeholder: string) => string,
 ): { text: string; origin: string } {
-	PLACEHOLDER_RE.lastIndex = 0;
+	// Own cursor: callbacks can call into obfuscator methods that mutate shared `PLACEHOLDER_RE`.
+	const placeholderRe = new RegExp(PLACEHOLDER_RE.source, "g");
 	let result = "";
 	let resultOrigin = "";
 	let pendingIndex = 0;
 	for (;;) {
-		const match = PLACEHOLDER_RE.exec(text);
+		const match = placeholderRe.exec(text);
 		if (match === null) break;
 		if (!shouldSkipPlaceholder(match[0])) {
-			resumePlaceholderScanAfterRejectedCandidate(match);
+			placeholderRe.lastIndex = match.index + match[0].length - 2;
 			continue;
 		}
 		const transformed = transform(text.slice(pendingIndex, match.index));
@@ -54,14 +54,14 @@ export function trailingOutsidePreservedPlaceholderChunk(
 	text: string,
 	shouldPreservePlaceholder: (placeholder: string) => boolean,
 ): string {
-	PLACEHOLDER_RE.lastIndex = 0;
+	const placeholderRe = new RegExp(PLACEHOLDER_RE.source, "g");
 	let pendingIndex = 0;
 	let sawPlaceholder = false;
 	for (;;) {
-		const match = PLACEHOLDER_RE.exec(text);
+		const match = placeholderRe.exec(text);
 		if (match === null) break;
 		if (!shouldPreservePlaceholder(match[0])) {
-			resumePlaceholderScanAfterRejectedCandidate(match);
+			placeholderRe.lastIndex = match.index + match[0].length - 2;
 			continue;
 		}
 		sawPlaceholder = true;
@@ -474,6 +474,37 @@ export function collectJsonRegexSecretValues(obfuscator: SecretObfuscator, value
 	collect(value);
 	return values;
 }
+export function collectJsonKeysAndStringsRegexSecretValues(
+	obfuscator: SecretObfuscator,
+	value: JsonValue,
+): SecretValueSet {
+	const values = new SecretValueSet();
+	const collectString = (text: string): void => {
+		for (const secretValue of obfuscator.collectRegexSecretValuesForObfuscation(text)) {
+			values.add(secretValue);
+		}
+	};
+	const collect = (item: JsonValue): void => {
+		if (typeof item === "string") {
+			collectString(item);
+			return;
+		}
+		if (Array.isArray(item)) {
+			for (const child of item) collect(child);
+			return;
+		}
+		if (item !== null && typeof item === "object") {
+			for (const key in item) {
+				if (!Object.hasOwn(item, key)) continue;
+				collectString(key);
+				const child = item[key];
+				if (child !== undefined) collect(child);
+			}
+		}
+	};
+	collect(value);
+	return values;
+}
 
 /**
  * Map string values in schema-designated JSON data: tool arguments, discovery
@@ -505,6 +536,52 @@ export function mapJsonStrings(value: JsonValue, fn: (s: string) => string): Jso
 			out[key] = next;
 		}
 		return out ?? value;
+	}
+	return value;
+}
+
+/**
+ * Map both object keys and string values in untyped JSON data (such as judgment
+ * state rendered as XML fields / YAML keys).
+ */
+export function mapJsonKeysAndStrings(value: JsonValue, fn: (s: string) => string): JsonValue {
+	if (typeof value === "string") return fn(value);
+	if (Array.isArray(value)) {
+		let out: JsonValue[] | undefined;
+		for (let index = 0; index < value.length; index++) {
+			const item = value[index]!;
+			const next = mapJsonKeysAndStrings(item, fn);
+			if (next === item) continue;
+			out ??= value.slice();
+			out[index] = next;
+		}
+		return out ?? value;
+	}
+	if (value !== null && typeof value === "object") {
+		let changed = false;
+		const out: JsonRecord = {};
+		for (const key in value) {
+			if (!Object.hasOwn(value, key)) continue;
+			const item = value[key];
+			if (item === undefined) continue;
+			const nextKey = fn(key);
+			const nextVal = mapJsonKeysAndStrings(item, fn);
+			if (nextKey !== key || nextVal !== item) changed = true;
+			let uniqueKey = nextKey;
+			if (Object.hasOwn(out, uniqueKey)) {
+				let suffix = 2;
+				while (Object.hasOwn(out, `${nextKey}_${suffix}`)) suffix++;
+				uniqueKey = `${nextKey}_${suffix}`;
+				changed = true;
+			}
+			Object.defineProperty(out, uniqueKey, {
+				value: nextVal,
+				enumerable: true,
+				configurable: true,
+				writable: true,
+			});
+		}
+		return changed ? out : value;
 	}
 	return value;
 }
