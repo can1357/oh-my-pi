@@ -1,5 +1,6 @@
 import { expect, it } from "bun:test";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { refusalDisplayRows } from "../../agent/test/helpers";
 import { useSessionHarness } from "./helpers/agent-session-9";
 
 /**
@@ -65,3 +66,28 @@ it("reports the streaming-edit recovery run as running, not idle", async () => {
 	expect(reports.filter(report => report.state === "idle" && report.streaming)).toEqual([]);
 	expect(reports.at(-1)).toEqual({ state: "idle", streaming: false });
 });
+
+it.each(refusalDisplayRows())(
+	"notifies later run-state listeners when a %s listener throws",
+	async (_label, failure) => {
+		const { session } = h.create();
+		const reports: string[] = [];
+		const first = session.subscribeRunState(state => {
+			if (state === "running") throw failure;
+		});
+		const second = session.subscribeRunState(state => reports.push(state));
+		try {
+			const outcome = await session.prompt("Complete this turn.").then(
+				() => ({ rejected: false }),
+				() => ({ rejected: true }),
+			);
+			await session.waitForIdle();
+			expect(reports).toEqual(["running", "idle"]);
+			expect(outcome).toEqual({ rejected: false });
+			expect(session.messages.at(-1)).toMatchObject({ role: "assistant", stopReason: "stop" });
+		} finally {
+			first();
+			second();
+		}
+	},
+);

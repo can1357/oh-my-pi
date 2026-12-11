@@ -2284,7 +2284,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					}
 					this.#startIrcWake(wakeRecords);
 				})
-				.catch(error => logger.warn("IRC wake after compaction failed", { error: String(error) }))
+				.catch(error => logger.warn("IRC wake after compaction failed", { error }))
 				.finally(() => {
 					this.#ircWakesAwaitingCompaction--;
 					this.#notifyWakeState();
@@ -2373,7 +2373,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					return;
 				}
 				turnError = error;
-				logger.warn("IRC wake turn failed", { error: String(error) });
+				logger.warn("IRC wake turn failed", { error });
 			})
 			.finally(async () => {
 				try {
@@ -2422,7 +2422,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		try {
 			finish = this.#ircWakeTurnObserver?.(records);
 		} catch (error) {
-			logger.warn("Turn observer failed to start", { error: String(error) });
+			logger.warn("Turn observer failed to start", { error });
 		}
 		if (!finish) return undefined;
 		const observation: TurnObservation = {
@@ -2472,7 +2472,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		try {
 			await observation.finish(observation.turnError);
 		} catch (error) {
-			logger.warn("Turn observer failed to finish", { error: String(error) });
+			logger.warn("Turn observer failed to finish", { error });
 		}
 		this.#unsettledTurnObservations.delete(observation.settled.promise);
 		observation.settled.resolve();
@@ -3899,7 +3899,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			if (path === "browser.enabled" && enabled && cfgBrowserEnabled.get(this.settings)) {
 				cfgBrowserEnabled.override(this.settings, false);
 			}
-			logger.warn("Failed to reconcile eval prelude setting change", { path, error: String(error) });
+			logger.warn("Failed to reconcile eval prelude setting change", { path, error });
 		}
 	}
 
@@ -4218,7 +4218,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		} catch (error) {
 			logger.warn("Failed to reconcile session mode after session transition", {
 				sessionFile: this.sessionFile,
-				error: String(error),
+				error,
 			});
 		}
 	}
@@ -4870,13 +4870,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				if (isPromise(result)) {
 					result.catch(err => {
 						logger.warn("AgentSession listener rejected", {
-							error: err instanceof Error ? err.message : String(err),
+							error: err,
 						});
 					});
 				}
 			} catch (err) {
 				logger.warn("AgentSession listener threw", {
-					error: err instanceof Error ? err.message : String(err),
+					error: err,
 				});
 			}
 		}
@@ -4890,7 +4890,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				listener(state);
 			} catch (error) {
 				logger.warn("AgentSession run-state listener threw", {
-					error: error instanceof Error ? error.message : String(error),
+					error,
 				});
 			}
 		}
@@ -4902,7 +4902,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				listener();
 			} catch (error) {
 				logger.warn("AgentSession speculation listener threw", {
-					error: error instanceof Error ? error.message : String(error),
+					error,
 				});
 			}
 		}
@@ -5136,7 +5136,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			void extensionEmit.catch(error => {
 				logger.warn("Detached session event extension emit failed", {
 					type: event.type,
-					error: error instanceof Error ? error.message : String(error),
+					error,
 				});
 			});
 		} else {
@@ -5285,8 +5285,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// Post-turn maintenance (compaction, pruning rewrites, hooks) threw before
 			// publishing the settle. Without it the run never reports idle and every
 			// surface keeps showing a working turn that will never finish.
+			logger.error("agent_end maintenance failed", { error });
 			const message = toError(error).message;
-			logger.error("agent_end maintenance failed", { error: message });
 			this.emitNotice("warning", `Post-turn maintenance failed: ${message}`, "agent-end");
 			if (this.#settledAgentEnd !== event) this.#endLoop(event, [...this.agent.state.messages], loopEpoch);
 		} finally {
@@ -6681,7 +6681,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				source: request.options.source,
 				schedulerToken: request.schedulerToken,
 				coalescedSources: [...coalescedSources].filter(source => source !== request.options.source),
-				error: error instanceof Error ? error.message : String(error),
+				error,
 				stack: error instanceof Error ? error.stack : undefined,
 			});
 			return { status: "failed", error };
@@ -7123,7 +7123,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				...(pause?.awaiting ? { awaitingAsyncWork: true } : {}),
 			});
 		} catch (error) {
-			logger.error("Agent end extension notification failed", { error: String(error) });
+			logger.error("Agent end extension notification failed", { error });
 		}
 	}
 
@@ -7874,7 +7874,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			try {
 				callback();
 			} catch (error) {
-				logger.warn("Session change callback failed", { error: String(error) });
+				logger.warn("Session change callback failed", { error });
 			}
 		}
 	}
@@ -8117,7 +8117,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				"Timed out disconnecting owned MCP manager during dispose",
 			);
 		} catch (error) {
-			logger.warn("Failed to disconnect owned MCP manager during dispose", { error: String(error) });
+			logger.warn("Failed to disconnect owned MCP manager during dispose", { error });
 		}
 	}
 
@@ -8180,12 +8180,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		try {
 			await this.#extensionRunner?.closeTodoBackend();
 		} catch (error) {
-			logger.warn("Failed to close the todo backend", { error: String(error) });
+			logger.warn("Failed to close the todo backend", { error });
 		}
 		try {
 			await emitSessionShutdownEvent(this.#extensionRunner);
 		} catch (error) {
-			logger.warn("Failed to emit session_shutdown event", { error: String(error) });
+			logger.warn("Failed to emit session_shutdown event", { error });
 		}
 
 		// Stop fallback extension timers before aborting deferred work they could enqueue.
@@ -8339,7 +8339,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				await this.#drainInFlightEventHandlers();
 				this.#releaseRetainedSessionMemory();
 				this.#accountPoolScope?.release();
-			})().catch(error => logger.warn("Deferred dispose finalization failed", { error: String(error) }));
+			})().catch(error => logger.warn("Deferred dispose finalization failed", { error }));
 		}
 	}
 
@@ -9390,7 +9390,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					() => this.#notifyCommandMetadataChanged(),
 					(error: unknown) => {
 						logger.error("Deferred extension load failed", {
-							error: error instanceof Error ? error.message : String(error),
+							error,
 						});
 					},
 				)
@@ -9749,7 +9749,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		try {
 			await this.#scopedModelsRefresher?.();
 		} catch (error) {
-			logger.warn("Scoped model refresh failed", { error: String(error) });
+			logger.warn("Scoped model refresh failed", { error });
 		}
 	}
 
@@ -11908,8 +11908,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					error: err instanceof Error ? err.message : String(err),
 				});
 			} else {
-				const message = err instanceof Error ? err.message : String(err);
-				logger.error("Custom command failed", { commandName, error: message });
+				logger.error("Custom command failed", { commandName, error: err });
 			}
 			return ""; // Command was handled (with error)
 		} finally {
@@ -13823,7 +13822,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 						await this.refreshBaseSystemPrompt();
 					} catch (republishError) {
 						logger.warn("WorkPool yield contract republish failed", {
-							error: republishError instanceof Error ? republishError.message : String(republishError),
+							error: republishError,
 						});
 						throw error;
 					}
@@ -14041,7 +14040,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					logger.debug("title-generator: fork failed", {
 						sessionId,
 						ms: Math.round(performance.now() - started),
-						error: err instanceof Error ? err.message : String(err),
+						error: err,
 					});
 					if (this.#titleGenerationInFlightFor === sessionId) this.#titleGenerationInFlightFor = undefined;
 					this.#fallBackFromTitleFork(input, signal);
@@ -14672,7 +14671,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			try {
 				await this.#memory.resetContextForNewTranscript();
 			} catch (error) {
-				logger.warn("Failed to reset the memory context for the new session", { error: String(error) });
+				logger.warn("Failed to reset the memory context for the new session", { error });
 			}
 			this.#pendingNextTurnMessages = [];
 			this.#pendingExcludedRows = [];
@@ -15613,7 +15612,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				await this.#setModelWithProviderSessionReset(updated);
 			}
 		} catch (error) {
-			logger.warn("context-window policy reapply failed", { error: String(error) });
+			logger.warn("context-window policy reapply failed", { error });
 		}
 	}
 
@@ -15670,7 +15669,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		try {
 			await this.#tools.reconcileThinkTool();
 		} catch (error) {
-			logger.warn("think tool reconcile after model change failed", { error: String(error) });
+			logger.warn("think tool reconcile after model change failed", { error });
 		}
 	}
 
@@ -16322,7 +16321,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				usageReporter?.(message);
 			} catch (error) {
 				logger.debug("ephemeral-turn: usage reporter failed", {
-					error: error instanceof Error ? error.message : String(error),
+					error,
 				});
 			}
 		};
@@ -16827,7 +16826,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			} catch (error) {
 				logger.warn("Failed to reconcile session mode after switch", {
 					targetSessionFile: sessionPath,
-					error: String(error),
+					error,
 				});
 			}
 			// Refresh the workspace-roots block to match the resumed session's directory set.
@@ -16838,7 +16837,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			} catch (refreshErr) {
 				logger.warn("Failed to refresh system prompt after session switch", {
 					targetSessionFile: sessionPath,
-					error: String(refreshErr),
+					error: refreshErr,
 				});
 			}
 			// Hand the ledger over to the session that just took over, and only once the
@@ -16966,7 +16965,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			} catch (reconcileError) {
 				logger.warn("Failed to reconcile session mode after switch rollback", {
 					targetSessionFile: sessionPath,
-					error: String(reconcileError),
+					error: reconcileError,
 				});
 			}
 			if (cwdChangeTarget && error !== SESSION_CWD_CHANGE_REJECTED && options?.onCwdChange) {
@@ -18153,7 +18152,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			}
 			if (choice === "Redeem once" || choice === "Always redeem") return actions;
 		} catch (error) {
-			logger.warn(`${source} prompt failed`, { error: String(error) });
+			logger.warn(`${source} prompt failed`, { error });
 		}
 		return [];
 	}
@@ -18724,7 +18723,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			entries.push(["llm-request.json", await this.#formatLlmRequestJson(messages)]);
 		} catch (error) {
 			// Best-effort like the `/dump` sidecar: the transcripts are still archived.
-			logger.warn("Failed to build LLM request JSON for dump", { error: String(error) });
+			logger.warn("Failed to build LLM request JSON for dump", { error });
 		}
 		const sessionFile = this.sessionManager.getSessionFile();
 		const storage = customSessionStorage(this.sessionManager.getStorage());

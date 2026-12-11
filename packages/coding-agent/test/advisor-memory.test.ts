@@ -41,7 +41,7 @@ import { asGlobalFetch } from "./helpers/fetch-mock";
 import { useSessionHarness } from "./helpers/agent-session-9";
 import { writeLocalUrl } from "./helpers/agent-session-8";
 import { hold as testHold, recordedUserMessages } from "./helpers/queued-message-fixtures";
-import { createUserMessage } from "../../agent/test/helpers";
+import { createUserMessage, refusalDisplayRows } from "../../agent/test/helpers";
 import { sse as anthropicSse } from "../../ai/test/helpers/tai10-copilot";
 
 const authStorage = createInMemoryAuthStorage();
@@ -3148,4 +3148,145 @@ describe("compaction refusal settlement and display", () => {
 		expect(errors).toEqual(["Auto-compaction failed: compaction failed"]);
 		expect(advised.isCompacting).toBe(false);
 	});
+
+	// Failure mode: a manual_compaction_end subscriber throws an unprintable value during a memory-refused manual
+	// compaction; #emit's catch converts it with String() and throws, replacing the refusal, skipping later
+	// subscribers and aborting the finally block before isCompacting and agent reconnect finish.
+	it.each(refusalDisplayRows())(
+		"keeps a memory-refused manual compaction's refusal, later subscriber and cleanup when a %s subscriber throws",
+		async (_label, failure) => {
+			tempDir = TempDir.createSync("pi-memory-manual-subscriber-");
+			const repair = failingRepair();
+			const requests = captureMemoryRequests();
+			vi.spyOn(localBackend, "start").mockImplementation(() => {});
+			await Bun.write(summaryFile(), "CLEARED-MANUAL-SUBSCRIBER-MEMORY");
+			const { session: advised } = await startAdvised("local", {
+				inMemory: true,
+				overrides: {
+					"compaction.enabled": true,
+					"compaction.asyncEnabled": false,
+					"compaction.keepRecentTokens": 1,
+					"compaction.autoContinue": false,
+					"compaction.methodOrder": ["soft"],
+					"retry.enabled": false,
+				},
+			});
+			advised.setAdvisorEnabled(false);
+			await advised.prompt("First turn to compact.");
+			await advised.prompt("A retained second turn.");
+			await localBackend.clear(tempDir.path(), tempDir.path(), advised);
+			repair.failing = true;
+			const produced = recordProducedRefusals();
+			const laterEnds: Array<{ aborted: boolean; errorMessage?: string }> = [];
+			const first = advised.subscribe(event => {
+				if (event.type === "manual_compaction_end") throw failure;
+			});
+			const second = advised.subscribe(event => {
+				if (event.type === "manual_compaction_end") laterEnds.push(event);
+			});
+			try {
+				const outcome = await advised.compact().then(
+					() => ({ rejected: false, reason: undefined as unknown }),
+					reason => ({ rejected: true, reason }),
+				);
+				expect(produced).toHaveLength(1);
+				expect({
+					originalRefusal: outcome.rejected && outcome.reason === produced[0],
+					laterEndCount: laterEnds.length,
+					isCompacting: advised.isCompacting,
+				}).toEqual({
+					originalRefusal: true,
+					laterEndCount: 1,
+					isCompacting: false,
+				});
+				expect(laterEnds[0]).toMatchObject({
+					aborted: false,
+					errorMessage: expect.stringContaining(MEMORY_REFUSAL),
+				});
+				expect(requests).toHaveLength(2);
+				repair.failing = false;
+				await advised.prompt("Usable after refused compaction subscriber failure.");
+				await advised.waitForIdle();
+				expect(recordedUserMessages(advised.messages, "Usable after refused compaction subscriber failure.")).toBe(
+					1,
+				);
+			} finally {
+				first();
+				second();
+				repair.failing = false;
+			}
+		},
+	);
+
+	it.each(refusalDisplayRows())(
+		"notifies later speculation listeners when a %s listener throws",
+		async (_label, failure) => {
+			tempDir = TempDir.createSync("pi-memory-speculation-listener-");
+			vi.spyOn(localBackend, "start").mockImplementation(() => {});
+			captureMemoryRequests();
+			const speculationStarted = testHold();
+			const captured = configureMaintenance(host => ({
+				...host,
+				prepareMemoryRequest: async (signal, onRefusal) => {
+					const ready = await host.prepareMemoryRequest(signal, onRefusal);
+					return () => {
+						ready();
+					};
+				},
+				sideStreamFn: async (requestModel, context, options) => {
+					await speculationStarted.wait();
+					return host.sideStreamFn(requestModel, context, options);
+				},
+			}));
+			const { session: advised } = await startAdvised("local", {
+				inMemory: true,
+				overrides: {
+					"compaction.enabled": true,
+					"compaction.asyncEnabled": true,
+					"compaction.thresholdTokens": 20_000,
+					"compaction.keepRecentTokens": 1,
+					"compaction.autoContinue": false,
+					"compaction.methodOrder": ["soft"],
+					"retry.enabled": false,
+				},
+			});
+			advised.setAdvisorEnabled(false);
+			await advised.prompt("First turn.");
+			await advised.prompt("Second turn.");
+			const maintenance = captured.maintenance;
+			if (!maintenance) throw new Error("Expected the real session maintenance");
+			if (model.contextWindow === null) throw new Error("Expected the model context window");
+			const laterStates: string[] = [];
+			const first = advised.subscribeSpeculationState(() => {
+				throw failure;
+			});
+			const second = advised.subscribeSpeculationState(() => {
+				laterStates.push(advised.compactionSpeculation);
+			});
+			let threw = false;
+			try {
+				try {
+					maintenance.maybeStartSpeculativeCompaction(19_000, model.contextWindow);
+				} catch {
+					threw = true;
+				}
+				expect(laterStates).toEqual(["running"]);
+				expect(threw).toBe(false);
+				expect(advised.compactionSpeculation).toBe("running");
+				try {
+					advised.abortCompaction();
+				} catch {
+					threw = true;
+				}
+				expect(laterStates).toEqual(["running", "idle"]);
+				expect(threw).toBe(false);
+				expect(advised.compactionSpeculation).toBe("idle");
+			} finally {
+				first();
+				second();
+				speculationStarted.release();
+				advised.abortCompaction();
+			}
+		},
+	);
 });

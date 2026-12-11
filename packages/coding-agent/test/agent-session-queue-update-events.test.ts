@@ -24,7 +24,7 @@ import { convertToLlm, USER_INTERRUPT_LABEL } from "@oh-my-pi/pi-coding-agent/se
 import { SessionMemory } from "@oh-my-pi/pi-coding-agent/session/session-memory";
 import { TurnRecovery } from "@oh-my-pi/pi-coding-agent/session/turn-recovery";
 import { createTestSession, disposeTestSessions } from "./helpers/t-agent-session-7";
-import { refusedTurns, refuseFirstPreparation } from "../../agent/test/helpers";
+import { refusedTurns, refuseFirstPreparation, refusalDisplayRows } from "../../agent/test/helpers";
 import { refusalRows, refusingAdmission } from "../../ai/test/helpers/refusing-admission";
 import {
 	hold,
@@ -232,6 +232,97 @@ describe("AgentSession queue_update events", () => {
 		expect(target.getQueuedMessages()).toMatchObject(EMPTY);
 		expect(recordedWhenUnlisted).toEqual([true]);
 	});
+});
+
+describe("AgentSession listener failure containment", () => {
+	it.each(refusalDisplayRows())("notifies later subscribers when a %s subscriber throws", (_label, failure) => {
+		const { session } = createTestSession();
+		const received: string[] = [];
+		const first = session.subscribe(event => {
+			if (event.type === "notice") throw failure;
+		});
+		const second = session.subscribe(event => {
+			if (event.type === "notice") received.push(event.message);
+		});
+		let threw = false;
+		try {
+			try {
+				session.emitNotice("info", "Subscriber containment.");
+			} catch {
+				threw = true;
+			}
+			expect(received).toEqual(["Subscriber containment."]);
+			expect(threw).toBe(false);
+		} finally {
+			first();
+			second();
+		}
+	});
+
+	it.each(refusalDisplayRows())(
+		"contains a %s subscriber rejection without an escaping listener-handler rejection",
+		async (_label, failure) => {
+			const { session } = createTestSession();
+			const rejection = Promise.withResolvers<void>();
+			const settlement = Promise.withResolvers<{ rejected: boolean }>();
+			const originalCatch = rejection.promise.catch.bind(rejection.promise);
+			// Observe only this subscriber-owned promise. The real catch runs unchanged; consume its child immediately.
+			const catchSpy = vi.spyOn(rejection.promise, "catch").mockImplementation(onRejected => {
+				const child = originalCatch(onRejected);
+				void child.then(
+					() => settlement.resolve({ rejected: false }),
+					() => settlement.resolve({ rejected: true }),
+				);
+				return child;
+			});
+			const received: string[] = [];
+			const first = session.subscribe(event => {
+				if (event.type === "notice") return rejection.promise;
+			});
+			const second = session.subscribe(event => {
+				if (event.type === "notice") received.push(event.message);
+			});
+			try {
+				session.emitNotice("info", "Rejected subscriber containment.");
+				rejection.reject(failure);
+				expect(await settlement.promise, "No rejection may escape the listener's containment handler").toEqual({
+					rejected: false,
+				});
+				expect(received).toEqual(["Rejected subscriber containment."]);
+			} finally {
+				first();
+				second();
+				catchSpy.mockRestore();
+			}
+		},
+	);
+
+	it.each(refusalDisplayRows())(
+		"notifies later session-change callbacks when a %s callback throws",
+		async (_label, failure) => {
+			const { session } = createTestSession({ responses: [{ content: ["ok"] }] });
+			const previousId = session.sessionId;
+			const received: string[] = [];
+			const first = session.registerSessionChangeCallback(() => {
+				throw failure;
+			});
+			const second = session.registerSessionChangeCallback(() => received.push(session.sessionId));
+			try {
+				const outcome = await session.newSession().then(
+					started => ({ started }),
+					() => ({ started: false }),
+				);
+				expect(received).toEqual([session.sessionId]);
+				expect(outcome).toEqual({ started: true });
+				expect(session.sessionId).not.toBe(previousId);
+				await session.prompt("Usable after the session change.");
+				expect(session.messages.at(-1)).toMatchObject({ role: "assistant", stopReason: "stop" });
+			} finally {
+				first();
+				second();
+			}
+		},
+	);
 });
 
 describe("AgentSession live steering a refused request touched", () => {
