@@ -2,12 +2,21 @@
 
 ## [Unreleased]
 
+## [19.5.1] - 2026-12-11
+
+### Changed
+
+- Providers with a plan-imposed request cap now default to that cap in a per-credential lane; different credentials do not block each other, and requests still dispatch when no shared slot broker is configured ([#22493](https://github.com/can1357/oh-my-pi/pull/22493) by [@iamtimmy](https://github.com/iamtimmy))
+
 ### Fixed
 
 - Fixed a Cowork HTTPS request that is rejected before it is sent throwing an uncaught ReferenceError when its caller later aborts ([#22421](https://github.com/can1357/oh-my-pi/pull/22421) by [@sjawhar](https://github.com/sjawhar))
 - An Antigravity CLI turn compacted while it was still running now keeps working on the latest request instead of treating the whole conversation as finished history and asking what to work on ([#22492](https://github.com/can1357/oh-my-pi/pull/22492) by [@Dvitash](https://github.com/Dvitash))
 - An Antigravity CLI conversation too long to replay into a new `agy` conversation now keeps every user and developer message except background job results, and the tool results the turn continues from. It fills the rest with the newest earlier replies, tool results and job results that fit, and tells the model how many messages were left out. These conversations no longer fail with a replay size error. When that required context alone exceeds the replay limit, the prompt is not sent and the error reports its size
 - Qwen-Coder models on Ollama no longer leak their chat-template `<tool_call><function=…><parameter=…>` markup into visible text: the qwen scanner heals it into a real tool call, keeps string-typed parameter values verbatim instead of decoding them as JSON, keeps HTML inside parameter values from becoming phantom calls, and parses the hermes-JSON `<tool_call>` shape natively ([#22285](https://github.com/can1357/oh-my-pi/issues/22285), [#22359](https://github.com/can1357/oh-my-pi/pull/22359) by [@koeria](https://github.com/koeria))
+- Fixed an uncaught error when aborting a Cowork HTTPS request that had already been rejected before it was sent ([#22421](https://github.com/can1357/oh-my-pi/pull/22421) by [@sjawhar](https://github.com/sjawhar)).
+- Fixed Antigravity CLI losing track of the active request when conversation history is compacted mid-turn ([#22492](https://github.com/can1357/oh-my-pi/pull/22492) by [@Dvitash](https://github.com/Dvitash)).
+- Fixed Qwen-Coder models on Ollama showing tool-call markup as chat text. Tool calls now preserve string arguments verbatim, handle embedded HTML without triggering spurious calls, and support Hermes-style JSON ([#22285](https://github.com/can1357/oh-my-pi/issues/22285), [#22359](https://github.com/can1357/oh-my-pi/pull/22359) by [@koeria](https://github.com/koeria)).
 
 ## [19.5.0] - 2026-12-11
 
@@ -2299,21 +2308,4 @@
 - Fixed Anthropic OAuth (Claude Pro/Max subscription) requests hard-429ing (`Usage credits are required for long context requests`) on every beta-gated 1M model — e.g. `claude-sonnet-4-6`, which the default `task`/`smol`/`scout` subagent roles resolve to — regardless of prompt size, breaking all subagents. The 17.2.1 cowork request profile reintroduced the `context-1m-2025-08-07` beta for any model with a 1M catalog window, but subscription credentials have no long-context credit balance so Anthropic rejects the request outright. The beta is no longer advertised on OAuth requests; subscription accounts transparently get the standard 200k window. ([#7238](https://github.com/can1357/oh-my-pi/issues/7238))
 - Fixed OpenAI Codex Responses ignoring disabled cache retention when deriving `prompt_cache_key`, while preserving transport session identity ([#7219](https://github.com/can1357/oh-my-pi/issues/7219)).
 
-## [17.2.2] - 2026-07-31
-
-### Added
-
-- Added support for the `gmi-cloud` provider registry, including API-key paste login validation and integration with `@oh-my-pi/pi-catalog`.
-
-### Changed
-
-- Updated `AuthStorage.redeemResetCredit` to prioritize spending the soonest-expiring available saved reset credit, and improved error handling to distinguish between transport failures (`credit_list_failed`) and a genuine lack of credits.
-- Exported `SENSITIVE_TOKEN_RE` from `providers/transform-messages` to allow hosts to route credential shapes through reversible obfuscation instead of irreversible redaction.
-
-### Fixed
-
-- Fixed an issue where Cursor conversation checkpoints were incorrectly recorded as billable output tokens, ensuring accurate usage totals.
-- Fixed an issue in `AuthStorage.refreshStoredOAuthCredential` where expired OAuth credentials were returned without being refreshed when a credential mismatch occurred, which previously resulted in misleading "No API key found" errors.
-- Fixed Cursor history replay issues by preserving structured message order for assistant tool calls/results, retaining Kimi K3 thinking blocks, and preventing unsafe mid-session switches to K3.
-
-Older entries are archived in [packages/ai/CHANGELOG.md@44738b3fa5d2](https://github.com/can1357/oh-my-pi/blob/44738b3fa5d2e15d5c0f4bf688091c3c64ec7ca3/packages/ai/CHANGELOG.md).
+Older entries are archived in [packages/ai/CHANGELOG.md@3b53a5c6228a](https://github.com/can1357/oh-my-pi/blob/3b53a5c6228a1836f3c9b0b70ac9930be12f0d81/packages/ai/CHANGELOG.md).

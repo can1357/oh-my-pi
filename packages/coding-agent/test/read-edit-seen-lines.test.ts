@@ -23,8 +23,8 @@ let cwd: string;
 let session: ToolSession;
 let editTool: EditTool;
 
-beforeEach(async () => {
-	cwd = await fs.mkdtemp(path.join(os.tmpdir(), "omp-seen-lines-"));
+/** Starts a session with an empty edit store over `cwd`. */
+function openSession(): void {
 	session = {
 		cwd,
 		hasUI: false,
@@ -34,6 +34,11 @@ beforeEach(async () => {
 		settings: Settings.isolated({ "edit.mode": "hashline" }),
 	} as unknown as ToolSession;
 	editTool = new EditTool(session, "hashline");
+}
+
+beforeEach(async () => {
+	cwd = await fs.mkdtemp(path.join(os.tmpdir(), "omp-seen-lines-"));
+	openSession();
 });
 
 afterEach(async () => {
@@ -141,8 +146,11 @@ describe("grep → edit seen-line guard", () => {
 		expect(lastShown).toBeGreaterThan(2);
 		expect(lastShown).toBeLessThanOrEqual(lines.length - 3);
 		// The three lines after the last shown row cover a first row, a continuation row, and a `--` context row.
+		// A rejection reveals the rows around its anchor, so each line is probed from a fresh session's grep.
 		for (const line of [lastShown + 1, lastShown + 2, lastShown + 3]) {
-			expect(await put(headerOf(output), line, "cut")).toContain(NEVER_DISPLAYED);
+			openSession();
+			const fresh = await grep("a\\d+ = x+\\n  b\\d+", "pairs.txt");
+			expect(await put(headerOf(fresh), line, "cut")).toContain(NEVER_DISPLAYED);
 		}
 		expect(await Bun.file(file).text()).toBe(source);
 		await put(headerOf(output), 2, "  b0 = 0");
