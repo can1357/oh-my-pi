@@ -5,6 +5,8 @@ import type { ImageContent } from "@oh-my-pi/pi-ai";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { getEditStore } from "@oh-my-pi/pi-coding-agent/edit/store";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
+import { resolveApproval } from "@oh-my-pi/pi-coding-agent/tools/approval";
+import { approvalGrantKey, getApprovalGrants } from "@oh-my-pi/pi-coding-agent/tools/approval-cache";
 import { ReadTool } from "@oh-my-pi/pi-coding-agent/tools/read";
 import { TempDir } from "@oh-my-pi/pi-utils";
 const TINY_PNG_BASE64 =
@@ -35,6 +37,15 @@ it("resolves registered image attachments and lists their URIs for unknown ids",
 
 function runGit(cwd: string, ...args: string[]): string {
 	const proc = Bun.spawnSync(["git", ...args], { cwd, stdout: "pipe", stderr: "pipe" });
+	if (proc.exitCode !== 0) {
+		throw new Error(`git ${args.join(" ")} failed: ${proc.stderr.toString("utf8")}`);
+	}
+	return proc.stdout.toString("utf8").trim();
+}
+
+/** `git` with `input` on stdin, for plumbing that builds trees no worktree can hold. */
+function runGitWithInput(cwd: string, input: string, ...args: string[]): string {
+	const proc = Bun.spawnSync(["git", ...args], { cwd, stdin: Buffer.from(input), stdout: "pipe", stderr: "pipe" });
 	if (proc.exitCode !== 0) {
 		throw new Error(`git ${args.join(" ")} failed: ${proc.stderr.toString("utf8")}`);
 	}
@@ -144,5 +155,29 @@ describe("ReadTool with rev", () => {
 		expect(hashImage.content.some(c => c.type === "image")).toBe(true);
 		expect(hashImage.details?.rev).toBe("feat/unified-selector");
 		expect(hashImage.details?.resolvedPath).toBeUndefined();
+	});
+
+	it("reads a tree entry literally named like an archive member", async () => {
+		const blob = runGitWithInput(repoDir, "member text\n", "hash-object", "-w", "--stdin");
+		const tree = runGitWithInput(repoDir, `100644 blob ${blob}\tbackup.zip:notes\n`, "mktree");
+		const commit = runGit(repoDir, "commit-tree", tree, "-m", "archive-like literal name");
+
+		const result = await new ReadTool(makeSession()).execute("read-literal", {
+			path: "backup.zip:notes",
+			rev: commit,
+		});
+		expect(result.content.map(c => (c.type === "text" ? c.text : "")).join("\n")).toContain("member text");
+	});
+
+	it("never lets a grant for `notes` at a revision cover a read of `notes:1` there", () => {
+		const tool = new ReadTool(makeSession());
+		// The revision may hold a literal `notes:1` entry, which execution would read instead.
+		const grants = getApprovalGrants(dir.join("agent"), "s1");
+		for (const key of tool.approvalCacheTargets({ path: "notes", rev: "HEAD" }) ?? []) {
+			grants.record(approvalGrantKey("read", key), "read", "session");
+		}
+		const resolve = (args: object) => resolveApproval(tool, args, "always-ask-cached", {}, grants).policy;
+		expect(resolve({ path: "notes", rev: "HEAD" })).toBe("allow");
+		expect(resolve({ path: "notes:1", rev: "HEAD" })).toBe("prompt");
 	});
 });
