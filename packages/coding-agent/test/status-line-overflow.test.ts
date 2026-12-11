@@ -75,6 +75,90 @@ describe("status line segments under pressure", () => {
 		expect(pathText("start")).toBe(tail);
 	});
 
+	it("collapseDirs shortens every directory component to its first letter, fish-style", () => {
+		const cwd = "/home/user/projects/saforem2/torchtitan";
+		const pathText = (collapseDirs?: boolean) =>
+			segmentText("path", statusFacts({ cwd, home: "/home/user" }), {
+				preset: "custom",
+				segmentOptions: { path: { collapseDirs } },
+			}) ?? "";
+		expect(pathText(undefined)).toBe("~/projects/saforem2/torchtitan");
+		expect(pathText(false)).toBe("~/projects/saforem2/torchtitan");
+		expect(pathText(true)).toBe("~/p/s/torchtitan");
+	});
+
+	it("collapseDirs applies after the home shortening and before maxLength", () => {
+		const cwd = "/home/user/projects/saforem2/torchtitan";
+		expect(
+			segmentText("path", statusFacts({ cwd, home: "/home/user" }), {
+				preset: "custom",
+				segmentOptions: { path: { abbreviate: false, collapseDirs: true } },
+			}),
+		).toBe("/h/u/p/s/torchtitan");
+		expect(
+			segmentText("path", statusFacts({ cwd, home: "/home/user" }), {
+				preset: "custom",
+				segmentOptions: { path: { collapseDirs: true, maxLength: 14 } },
+			}),
+		).toBe("…/s/torchtitan");
+	});
+
+	it("collapseDirs collapses repeated separators, dot segments and a bare leaf", () => {
+		const pathText = (cwd: string) =>
+			segmentText("path", statusFacts({ cwd, home: "/home/user" }), {
+				preset: "custom",
+				segmentOptions: { path: { abbreviate: false, collapseDirs: true } },
+			}) ?? "";
+		expect(pathText("/")).toBe("/");
+		expect(pathText("/leaf")).toBe("/leaf");
+		expect(pathText("/home//user/projects")).toBe("/h/u/projects");
+		expect(pathText("/home/user/.config/app")).toBe("/h/u/.c/app");
+		expect(pathText("/home/user/.cache/app")).toBe("/h/u/.c/app");
+		expect(pathText("/home/user/a/../torchtitan")).toBe("/h/u/a/../torchtitan");
+		expect(pathText("/home/user/..cache/app")).toBe("/h/u/..c/app");
+	});
+
+	it("collapseDirs keeps backslashes as separators for Windows-shaped paths stripped of their root", () => {
+		const pathText = (cwd: string, home = "/Users/me") =>
+			segmentText("path", statusFacts({ cwd, home }), {
+				preset: "custom",
+				segmentOptions: { path: { abbreviate: false, collapseDirs: true, stripWorkPrefix: false } },
+			}) ?? "";
+		expect(pathText("C:\\repo\\packages\\leaf")).toBe("C:\\r\\p\\leaf");
+		// Extended-length prefixes are normalized back to the server/share root.
+		expect(pathText("\\\\?\\UNC\\server\\share\\nested\\leaf")).toBe("\\\\server\\share\\n\\leaf");
+		expect(pathText("\\\\?\\C:\\Users\\sam\\projects\\leaf")).toBe("C:\\U\\s\\p\\leaf");
+	});
+
+	it("collapseDirs keeps UNC server and share intact", () => {
+		const pathText = (cwd: string) =>
+			segmentText("path", statusFacts({ cwd, home: "/home/user" }), {
+				preset: "custom",
+				segmentOptions: { path: { abbreviate: false, collapseDirs: true, stripWorkPrefix: false } },
+			}) ?? "";
+		expect(pathText("\\\\server\\share\\nested\\leaf")).toBe("\\\\server\\share\\n\\leaf");
+		expect(pathText("\\\\server\\share")).toBe("\\\\server\\share");
+	});
+
+	it("collapseDirs treats backslashes as filename characters on POSIX-shaped paths", () => {
+		const pathText = (cwd: string) =>
+			segmentText("path", statusFacts({ cwd, home: "/home/user" }), {
+				preset: "custom",
+				segmentOptions: { path: { abbreviate: false, collapseDirs: true } },
+			}) ?? "";
+		expect(pathText("/srv/my\\repo")).toBe("/s/my\\repo");
+	});
+
+	it("collapseDirs keeps whole graphemes when a component starts with a non-BMP character", () => {
+		const pathText = (cwd: string) =>
+			segmentText("path", statusFacts({ cwd, home: "/home/user" }), {
+				preset: "custom",
+				segmentOptions: { path: { abbreviate: false, collapseDirs: true } },
+			}) ?? "";
+		expect(pathText("/\u{1F680}projects/leaf")).toBe("/\u{1F680}/leaf");
+		expect(pathText("/.\u{1F680}config/leaf")).toBe("/.\u{1F680}/leaf");
+	});
+
 	it("drops the model segment before the cwd path when both cannot fit", () => {
 		const modelName = `MODEL_SHOULD_DROP_${"x".repeat(24)}`;
 		const settings: StatusLineSettings = {

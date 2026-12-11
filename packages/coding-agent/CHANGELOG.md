@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Set `statusLine.segmentOptions.path.collapseDirs` to `true` to collapse every directory component in the `path` segment to its first character, fish-style (`~/p/s/torchtitan`). The leaf, the leading `~`, drive letters, and UNC server and share keep their spelling ([#22577](https://github.com/can1357/oh-my-pi/pull/22577) by [@saforem2](https://github.com/saforem2)).
+
 ## [19.5.1] - 2026-12-11
 
 ### Added

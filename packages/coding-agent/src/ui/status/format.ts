@@ -5,7 +5,8 @@
 import * as os from "node:os";
 import * as path from "node:path";
 import type { SymbolSet } from "@oh-my-pi/pi-tui/theme/contract";
-import { formatNumber, normalizePremiumRequests } from "@oh-my-pi/pi-utils";
+import { formatNumber, normalizePremiumRequests, stripWindowsExtendedLengthPathPrefix } from "@oh-my-pi/pi-utils";
+import { segmentGraphemes } from "@oh-my-pi/pi-utils/graphemes";
 import type { TspTone } from "@oh-my-pi/pi-wire";
 import { shortenPath } from "../../utils/render-utils";
 import { type AiuTotals, formatAiuCredits } from "../../session/aiu-billing";
@@ -142,6 +143,46 @@ function within(root: string, dir: string): string | null {
 	return dir.startsWith(prefix) ? dir.slice(prefix.length) : null;
 }
 
+/**
+ * Collapse one directory component: leading dots are kept (`..` stays `..`, `..cache` becomes `..c`, `.` stays `.`),
+ * then the first grapheme of the remainder.
+ */
+function collapseSegment(segment: string): string {
+	const firstGrapheme = (text: string): string => segmentGraphemes(text).containing(0)?.segment ?? text;
+	if (segment === "~" || /^[A-Za-z]:$/.test(segment)) return segment;
+	let dots = 0;
+	while (segment.charCodeAt(dots) === 46 /* . */) dots++;
+	if (dots === 0) return firstGrapheme(segment);
+	if (dots === segment.length) return segment;
+	return segment.slice(0, dots) + firstGrapheme(segment.slice(dots));
+}
+
+/**
+ * Collapse every directory component but the last to its first grapheme: a fish-style `~/p/s/torchtitan`.
+ * The leaf, a leading `~`, drive letters (`C:`), the UNC server and share, and leading dot runs keep their spelling.
+ * Extended-length prefixes (`\\?\`, `\\?\UNC\`) are normalized first so the UNC server and share survive collapsing.
+ * `\\` is a separator only in a Windows-shaped path (drive letter, UNC root, or `style: "windows"`); on POSIX it is an ordinary filename character.
+ * `style` overrides the flavor inferred from `text`; pass it for prefix-stripped Windows paths so they keep their separator after collapsing.
+ * Separators render as `\\` for Windows-shaped paths and `/` otherwise.
+ */
+export function collapsePathSegments(text: string, style?: "windows" | "posix"): string {
+	const source = stripWindowsExtendedLengthPathPrefix(text, "win32");
+	const unc = /^[\\/]{2}[^\\/]+[\\/][^\\/]+/.exec(source)?.[0];
+	const drive = unc ? undefined : /^[A-Za-z]:/.exec(source)?.[0];
+	const windows = style ? style === "windows" : unc !== undefined || drive !== undefined;
+	const separator = windows ? "\\" : "/";
+	const rooted = source.startsWith("/") || source.startsWith("\\");
+	const anchored = unc ?? drive;
+	const prefix = unc ? `${unc}${separator}` : drive ? `${drive}${separator}` : rooted ? separator : "";
+	const body = source
+		.slice((anchored?.length ?? 0) + (anchored === undefined && rooted ? 1 : 0))
+		.split(windows ? /[\\/]+/ : /\/+/)
+		.filter(segment => segment.length > 0);
+	if (body.length === 0) return source;
+	const collapsed = body.map((segment, index) => (index === body.length - 1 ? segment : collapseSegment(segment)));
+	return prefix + collapsed.join(separator);
+}
+
 /** Directories whose children are throwaway (shown with the scratch icon, relative to the root). */
 function scratchRoots(home: string): string[] {
 	const roots = [os.tmpdir(), path.join(home, "tmp"), "/tmp", "/var/tmp"];
@@ -152,11 +193,11 @@ function scratchRoots(home: string): string[] {
 /**
  * The working directory as the path segment shows it: relative to a scratch
  * root (flagged `scratch`) or to a project root (`~/Projects`, `~/repos`,
- * `/work`) when `strip`, then `~`-shortened when `abbreviate`.
+ * `/work`) when `strip`, then `~`-shortened when `abbreviate`, then fish-style collapsed when `collapse`.
  */
 export function displayCwd(
 	cwd: string,
-	options: { home?: string; strip: boolean; abbreviate: boolean },
+	options: { home?: string; strip: boolean; abbreviate: boolean; collapse?: boolean },
 ): { text: string; scratch: boolean } {
 	const home = options.home ?? os.homedir();
 	const dir = path.resolve(cwd);
@@ -181,7 +222,9 @@ export function displayCwd(
 			}
 		}
 	}
-	return { text: options.abbreviate ? shortenPath(text, home) : text, scratch };
+	const shown = options.abbreviate ? shortenPath(text, home) : text;
+	const windows = /^[A-Za-z]:[\\/]|^[\\/]{2}/.test(stripWindowsExtendedLengthPathPrefix(cwd, "win32"));
+	return { text: options.collapse ? collapsePathSegments(shown, windows ? "windows" : "posix") : shown, scratch };
 }
 
 /** `text` kept to `max` characters from its end, led by `…` when cut. */

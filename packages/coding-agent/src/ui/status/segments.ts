@@ -382,7 +382,12 @@ function pathSeg(input: SegInput): SegView {
 		);
 		return { ...out, look: { ...out.look, truncate } };
 	}
-	const shown = displayCwd(facts.cwd, { home: facts.home, strip, abbreviate: opts.abbreviate !== false });
+	const shown = displayCwd(facts.cwd, {
+		home: facts.home,
+		strip,
+		abbreviate: opts.abbreviate !== false,
+		collapse: opts.collapseDirs === true,
+	});
 	const repo = facts.activeRepoRoot !== undefined ? ` ↳ ${facts.activeRepoRoot}` : "";
 	const spans = pathSpans(opts.maxLength !== undefined ? clamp(shown.text, opts.maxLength) : shown.text);
 	if (repo) spans.push(span(repo, "statusLinePath dim"));
