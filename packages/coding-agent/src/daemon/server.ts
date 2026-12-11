@@ -421,6 +421,7 @@ class Daemon {
 		const hello = state.hello;
 		if (!hello || hello.client.exe.length === 0) return { reexec: false, reason: "no-exe" };
 		if (compareDaemonBuilds(hello.client.build, daemonBuildId()) <= 0) return { reexec: false, reason: "not-newer" };
+		if (this.#units.blocksUpgrade()) return { reexec: false, reason: "busy" };
 		if (this.#touch && !this.#touch.stopIfIdle()) {
 			// Open routes belong to running tool steps; the client asks again once they may have closed.
 			logger.warn("Daemon upgrade deferred: touch routes are open", {

@@ -314,6 +314,25 @@ describe("history:// protocol", () => {
 		expect(resource.content).toContain("named current transcript");
 	});
 
+	it("exposes the provider request id but not the refused partial response in restricted full history", () => {
+		const entries = journalEntries([
+			{
+				type: "custom" as const,
+				id: "refused",
+				customType: "provider_refusal",
+				data: {
+					category: "reasoning_extraction",
+					requestId: "req_support",
+					content: [{ type: "thinking", thinking: "private archived fragment", thinkingSignature: "opaque-data" }],
+				},
+			},
+		]);
+		const view = formatCurrentBranchFullHistory(entries, { includeThinking: false });
+		expect(view).toContain("req_support");
+		expect(view).not.toContain("private archived fragment");
+		expect(view).not.toContain("opaque-data");
+	});
+
 	it("renders full execution output and metadata in current-branch history", () => {
 		const content = formatCurrentBranchFullHistory(
 			journalEntries([

@@ -6,20 +6,66 @@
 
 - Added the `lookup` tool (`lookup.enabled`): places, shopping, flights, hotels, images and companies or people as structured results with prices, ratings and links, served by Parallel ([#22072](https://github.com/can1357/oh-my-pi/pull/22072) by [@Xytronix](https://github.com/Xytronix))
 - Added an OpenStreetMap backend (`osm`) for `lookup` places: Nominatim, then an Overpass tag search. `auto` uses it only with a self-hosted Nominatim (`NOMINATIM_URL`); the public instance is used only when `providers.lookup` is set to `osm` ([#22078](https://github.com/can1357/oh-my-pi/pull/22078) by [@Xytronix](https://github.com/Xytronix))
-- Added the `input.continueShortcuts` setting to choose which of the `.` and `c` continue shortcuts are active; set it to `[]` to send both as normal messages ([#22034](https://github.com/can1357/oh-my-pi/issues/22034))
-- Added `continueShortcuts` to the RPC `get_state` response ([#22034](https://github.com/can1357/oh-my-pi/issues/22034))
+- Repeated thinking-only reasoning-extraction refusals can recover without sharing tool output with another model: omp tries configured fallbacks first, then one lower-effort request when available. The next tool round uses the original effort.
+- `/handoff --local` saves a reviewable brief for a fresh session in the same workspace, even if the provider refuses or is offline. It includes the task, tool outcomes and paths named by calls, not assistant reasoning or raw tool output.
+- Turn on `providers.anthropic.dumpRefusals` (Settings → Providers → Privacy → Save Refused Requests) to save each request Claude refuses, with the reply streamed before the refusal, to `~/.omp/logs/http-400-requests/`
+- With Save Refused Requests on, `refusal-<request id>.txt` lists each response event in arrival order, with timing, block changes and token counts. Raw payloads stay in a separate private log.
+- Run a command without sending your draft: Enter on `/ultrafas` toggles Ultrafast, and picking `status` after `/advisor ` runs `/advisor status`. Tab completes a command name or runs the highlighted subcommand.
 - Tern can move the session from the folder in its composer bar: the directory picked there runs through `/move`
+- Opt-in `providers.webSearchProviderChoice` lets the model pick one search engine from your configured web chain per `web_search` call; a picked engine fails instead of falling back ([#21775](https://github.com/can1357/oh-my-pi/pull/21775) by [@Xytronix](https://github.com/Xytronix))
+- Viewing a subagent shows the shared context its batch was spawned with above its assignment, folded until you expand it (subagents spawned from now on)
+- **Live tangents in Tern**: a running `/tan` shows as a card at the end of the chat while you keep talking to the main agent: the call it is running, or the last lines it thinks or writes. Once it finishes, the card shows its report in full with its time, tokens and cost. Click the card's header to message the tangent from the composer; its answer lands as a card of its own.
 
 ### Changed
 
+- Removed the “Carry Foreign Reasoning to Claude” setting. Tool results no longer include notes taken from another model’s reasoning.
+- Archived reasoning stays out of Claude's history and archive tools, and out of recorded-session display snapshots built by tool-run SDK profilers. The saved transcript and native reasoning replay are unchanged.
+- Returning from a subagent draws only new messages when main’s history grew. If a reply, retry, or tool completion was mid-update, unchanged transcript rows stay mounted while the affected rows are repaired.
+- Idle compaction is now on by default (`compaction.idleEnabled`): sessions over 200K tokens are compacted with Spotlight, or shake without Spotlight access, before your first prompt after the prompt cache goes cold. Turn it off in Settings → Context → Idle Compaction.
+- File autocomplete (`@` mentions and path completion) no longer offers OS metadata files such as `.DS_Store`, `._*` AppleDouble sidecars, `Thumbs.db`, and `desktop.ini`
+- The default edit mode is now `sloppy`: edits start with `@@:open path`. Pair `@@:find` with `@@:rep` for one match, `@@:repn` for all matches, or `@@:before` / `@@:after` for insertion. Bodies use raw source text; escape a literal header row with a leading backslash.
+- `/tan` lines name the tangent instead of its job id
+- Sessions imported with `--from-claude`, `--from-codex`, `--from-agy` (and their `/import` pickers) use omp's tools: commands, reads, writes, edits, searches, plans, subagents and MCP calls show as omp's `bash`, `read`, `write`, `edit`, `grep`, `glob`, `web_search`, `todo` and `task` cards with exit codes, numbered file lines and edit diffs, and the imported plan becomes the session's todo list
+- The import pickers look and behave like `--resume`: they list the sessions recorded in the current folder, and Tab switches to every project's
+- `--from-codex` reads newer Codex sessions: a code-mode script shows as a JS `eval` card listing the commands, MCP calls and web searches it ran, and replies Codex logged only as turn items are imported
+- Imported Codex sessions no longer show the context Codex injects as user messages (`<environment_context>`, app state) as your prompts; the model still sees it
+- Imported Claude Code sessions no longer show the reminders, task notifications, IDE notes and slash-command records Claude Code adds to user turns as your prompts; a command run with arguments shows as `/name args`, and the model still sees all of it
+- Claude Code `!` commands import as native bash executions with their recorded output instead of separate prompts for the command and its output
+- Messaging a tangent no longer wakes the main agent with its answer
 - `/move` in a session with no messages yet moves without a word: no "Moved to" line and no notice in the transcript, as if the session had started there
+- Eval cells show each helper call as one line in Tern too: an icon, what it acted on (a file links to it; commands and calls in code colors, commit hunks and env keys as chips), failures in red and its outcome (sizes, match counts, exit codes, timings) instead of raw `key=value` fields. Expanded, a line lists the names it returned (env keys, glob matches, installed packages), `phase()` titles head the lines after them, and the agents a cell waits on show as agent rows. The terminal's status tree names the same facts for every helper
 - `omp mv` moves a folder to another filesystem (e.g. from `/tmp` to a separate volume) by copying it there and deleting the original, instead of refusing
+- `omp mv` pauses live sessions through the daemon and resumes them at the new location without killing their processes. If an older daemon lacks session leases, OMP requests a handoff first. Without a compatible daemon, saving and moving still work without cross-process coordination.
 - The install scripts and the automatic WebKit install accept a release only when its signed build manifest verifies against Stencil's release key, taking the download's checksum from it; the install scripts now need `openssl` on macOS and Linux ([#22419](https://github.com/can1357/oh-my-pi/pull/22419) by [@H4vC](https://github.com/H4vC))
+- `find` states the search once per judge request instead of repeating it, and each file's name, in every file and passage question, so judge requests carry fewer input tokens
+- Table charts state the table's framing once per judge request instead of in every question, so their judge requests carry fewer input tokens
+- Parallel-task planning and memory recall state their judging guidance once per judge request instead of in every question, so those requests carry fewer input tokens
+- The judgment answer cache keeps the newest 10,000 answers of each question (across judge models) instead of growing without bound; older answers and states no longer referenced are pruned in the background, and `find` answers cached before this release count toward their question
+- The judgment answer cache (`~/.omp/cache/judgment-cache.db`) stores each model and question once and compresses judged states, so it takes about a third of the disk space; the daemon migrates an existing cache in the background and reclaims the freed space
+- The jobs sheet's output follows the file or pipe a background command writes into while its own output stays quiet (`just e2e > e2e.log 2>&1` shows `e2e.log` as it grows); picking a source from the menu holds it until Follow live
 
 ### Fixed
 
+- `find` keeps source indentation in unranked keyword matches. In Tern, selecting a fallback snippet copies its tabs as tabs, even when semantic search is unavailable.
+- `--from-codex` imports sessions whose rollouts Codex has compressed (`.jsonl.zst`) instead of failing to read them
+- The auto-compaction row shows as soon as compaction starts instead of after its first pass, and auto-shake on a long session that was compacted before no longer freezes the terminal for a second before your prompt is sent.
+- Local text prediction no longer crashes while compiling Metal shaders on macOS 27.
+- In Tern, ⌫ at the start of a `?`, `!` or `$` draft removes its btw, bash or python chip instead of doing nothing
+- Table charts read a score column like `24/24` the same in every row, so a table whose row names contain ` / ` gets the same scorecard as one without, instead of a panel per row
+- Table charts no longer draw a panel per row that puts different quantities (total tokens beside a count of writes) on one axis
 - On macOS, importing Antigravity CLI sessions while `agy` is not running keeps their titles and hides subagents, workflow agents, and side questions as agy does, instead of reading none of agy's conversation index ([#22434](https://github.com/can1357/oh-my-pi/pull/22434) by [@wolfiesch](https://github.com/wolfiesch))
 - `omp mv` on a large session store finishes in seconds instead of minutes
+- Template and shell interpolations like `${a}-${b}` in chat text stay text instead of rendering as LaTeX math
+- Fixed UI hitches before every model request and context estimate while browser tools are enabled: the judge gate no longer re-resolves the judge role each time
+- Fixed UI hitches when resolving models for judges, job widgets and side requests
+- Fixed UI hitches during repeated model selection, and freezes while syncing extension providers to worker sessions
+- Clicking a step of a background job's command that redirects into a file (`cmd > build.log 2>&1`) shows that file's output live in the jobs sheet instead of "No output yet"
+- Fixed UI hitches when checking long conversations and tool output for secrets
+- Fixed UI hitches when Spotlight shapes tool output in long sessions
+- Fixed multi-second UI freezes when resuming long sessions with background agents
+- Fixed UI freezes when another omp process holds the judgment answer cache locked
+- Fixed UI freezes while syntax-highlighting large Git diffs
+- Fixed UI freezes when opening large sessions
 
 ## [19.4.11] - 2026-12-10
 
