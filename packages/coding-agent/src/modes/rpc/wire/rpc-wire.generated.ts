@@ -1419,6 +1419,8 @@ export interface SelectUiRequest {
 	checkedIndices?: number[];
 	/** Leading options that get a marker; trailing ones are actions. Defaults to all options when `selectionMarker` is set. */
 	markableCount?: number;
+	/** The select asks for a permission (such as a tool approval), not an answer. Omitted otherwise. */
+	approval?: boolean;
 	timeout?: number;
 }
 

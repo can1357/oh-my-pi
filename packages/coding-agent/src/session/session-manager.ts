@@ -60,12 +60,14 @@ import {
 } from "./exit-diagnostics";
 import {
 	type BuildSessionContextOptions,
-	buildSessionContext,
+	buildBranchContext,
 	type SessionContext,
 	snapcompactHistoryBlockOptions,
 } from "./session-context";
+import { projectShakeBranch, SHAKE_DELTA_TYPE, type ShakeDelta } from "./shake-delta";
 import { isToolArchive } from "./diagnostic-transcript";
 import {
+	type AssistantCacheStatistics,
 	type BranchSummaryEntry,
 	type CompactionEntry,
 	type CredentialPinEntry,
@@ -683,7 +685,14 @@ export class SessionEntryIndex {
 	// read-only and live: it grows when such an insert lands, while a leaf
 	// change or rebuild starts a fresh array (the old one is never mutated).
 	#generation = 0;
-	#branchCache: { leaf: string | null | undefined; generation: number; branch: SessionEntry[] } | undefined;
+	#branchCache:
+		| {
+				leaf: string | null | undefined;
+				generation: number;
+				branch: SessionEntry[];
+				model?: { revision: number; scanned: number; projected?: SessionEntry[] };
+		  }
+		| undefined;
 	/**
 	 * Ids of the entries whose subtree holds a user turn ({@link isUserRequestEntry}): the
 	 * branches a fork counts. Recovery paths that drop a failed reply branch the
@@ -693,6 +702,10 @@ export class SessionEntryIndex {
 	#treePositionMemo: { generation: number; position: SessionTreePosition | undefined } | undefined;
 	/** Compactions counted over `branch` (a branch memo) up to `scanned`: an append to the leaf scans one entry. */
 	#compactionMemo: { branch: readonly SessionEntry[]; scanned: number; count: number } | undefined;
+	/** Own assistant prompt-cache counters on `branch` since the latest compaction or reset boundary. */
+	#assistantCacheMemo:
+		| { branch: readonly SessionEntry[]; scanned: number; input: number; cacheRead: number; cacheWrite: number }
+		| undefined;
 
 	clear(): void {
 		this.#entriesById.clear();
@@ -704,6 +717,7 @@ export class SessionEntryIndex {
 		this.#generation++;
 		this.#branchCache = undefined;
 		this.#compactionMemo = undefined;
+		this.#assistantCacheMemo = undefined;
 	}
 
 	rebuild(entries: readonly SessionEntry[]): void {
@@ -845,6 +859,35 @@ export class SessionEntryIndex {
 		return memo.count;
 	}
 
+	/**
+	 * Prompt-cache token counters for this session's own assistant turns on the
+	 * active branch since the latest compaction or reset boundary. Excludes
+	 * auxiliary `model_usage` calls, subagent `task` rollups, and pre-compaction
+	 * or off-branch history so `cache_hit` reflects current agent cache health.
+	 */
+	assistantCacheUsage(): AssistantCacheStatistics {
+		const branch = this.branchView();
+		let memo = this.#assistantCacheMemo;
+		if (memo?.branch !== branch) {
+			memo = this.#assistantCacheMemo = { branch, scanned: 0, input: 0, cacheRead: 0, cacheWrite: 0 };
+		}
+		for (; memo.scanned < branch.length; memo.scanned++) {
+			const entry = branch[memo.scanned]!;
+			if (entry.type === "compaction" || entry.type === "reset_boundary") {
+				memo.input = 0;
+				memo.cacheRead = 0;
+				memo.cacheWrite = 0;
+				continue;
+			}
+			if (entry.type === "message" && entry.message.role === "assistant" && entry.message.usage) {
+				memo.input += entry.message.usage.input;
+				memo.cacheRead += entry.message.usage.cacheRead;
+				memo.cacheWrite += entry.message.usage.cacheWrite;
+			}
+		}
+		return { input: memo.input, cacheRead: memo.cacheRead, cacheWrite: memo.cacheWrite };
+	}
+
 	#computeTreePosition(): SessionTreePosition | undefined {
 		const path = this.branchView();
 		let branch: SessionTreePosition["branch"];
@@ -916,6 +959,24 @@ export class SessionEntryIndex {
 		const branch = this.#walk(this.#leaf);
 		this.#branchCache = { leaf: this.#leaf, generation: this.#generation, branch };
 		return branch;
+	}
+
+	/** Active branch with its model-only edits applied; ordinary appends extend the cached projection. */
+	modelBranchView(revision: number): readonly SessionEntry[] {
+		this.branchView();
+		const cache = this.#branchCache!;
+		const branch = cache.branch;
+		let memo = cache.model;
+		if (!memo || memo.revision !== revision) cache.model = memo = { revision, scanned: 0 };
+		let needsProjection = false;
+		for (let i = memo.scanned; i < branch.length; i++) {
+			const entry = branch[i];
+			memo.projected?.push(entry);
+			if (entry.type === "custom" && entry.customType === SHAKE_DELTA_TYPE) needsProjection = true;
+		}
+		if (needsProjection) memo.projected = projectShakeBranch(memo.projected ?? branch);
+		memo.scanned = branch.length;
+		return memo.projected ?? branch;
 	}
 
 	#walk(leaf: string | null): SessionEntry[] {
@@ -1044,6 +1105,8 @@ interface DiskQueueOptions {
 }
 
 interface AtomicEntryBatch {
+	/** A single journal record needs no atomic file replacement. */
+	appendOnly: boolean;
 	collecting: boolean;
 	entryIds: Set<string>;
 	deferredNotifications: SessionEntry[];
@@ -2337,7 +2400,7 @@ export class SessionManager {
 
 	#appendToSessionFile(entry: SessionEntry): void {
 		if (this.#released || !this.#persist || !this.#sessionFile) return;
-		if (this.#atomicEntryBatch) {
+		if (this.#atomicEntryBatch && !this.#atomicEntryBatch.appendOnly) {
 			this.#fileIsCurrent = false;
 			this.#rewriteRequired = true;
 			this.#atomicRewriteDirty = true;
@@ -3613,8 +3676,24 @@ export class SessionManager {
 		return this.#withAtomicPersistenceLock(() => this.#appendEntriesAtomicallyLocked(append));
 	}
 
-	async #appendEntriesAtomicallyLocked<T>(append: () => T): Promise<T> {
-		if (!this.#persist || !this.#sessionFile) return append();
+	/** Append a shake as one durable record; a failed write leaves the previous model context in effect. */
+	appendShakeDelta(delta: ShakeDelta, assertCurrent?: () => void): Promise<string> {
+		return this.#withAtomicPersistenceLock(() =>
+			this.#appendEntriesAtomicallyLocked(() => this.appendCustomEntry(SHAKE_DELTA_TYPE, delta), {
+				appendOnly: true,
+				assertCurrent,
+			}),
+		);
+	}
+
+	async #appendEntriesAtomicallyLocked<T>(
+		append: () => T,
+		options?: { appendOnly: true; assertCurrent?: () => void },
+	): Promise<T> {
+		if (!this.#persist || !this.#sessionFile) {
+			options?.assertCurrent?.();
+			return append();
+		}
 		if (this.#atomicEntryBatch) throw new Error("Atomic persistence lock ownership was violated.");
 		try {
 			await this.ensureOnDisk();
@@ -3626,7 +3705,11 @@ export class SessionManager {
 			throw error;
 		}
 
+		options?.assertCurrent?.();
+		const file = this.#sessionFile;
+		const appendStart = this.#expectedDiskSize;
 		const batch: AtomicEntryBatch = {
+			appendOnly: options?.appendOnly === true,
 			collecting: true,
 			entryIds: new Set(),
 			deferredNotifications: [],
@@ -3642,7 +3725,8 @@ export class SessionManager {
 			} finally {
 				batch.collecting = false;
 			}
-			await this.#rewriteAtomically();
+			if (batch.appendOnly) await this.flush();
+			else await this.#rewriteAtomically();
 			if (!this.#fileIsCurrent || this.#rewriteRequired) {
 				throw new Error("Atomic session batch was superseded before commit.");
 			}
@@ -3652,8 +3736,25 @@ export class SessionManager {
 		} catch (error) {
 			batch.collecting = false;
 			const operationError = toError(error);
+			const uncertain = batch.appendOnly && file === this.#sessionFile && appendStart !== null;
+			batch.appendOnly = false;
+			const submitted = uncertain ? batch.deferredNotifications.slice() : undefined;
 			this.#rollbackAtomicEntryBatch(batch);
 			try {
+				// An append can land before its acknowledgement fails. If the extra bytes belong
+				// to this batch, repair this file rather than treating our own tail as a foreign edit.
+				if (submitted && appendStart !== null && this.#storage.existsSync(file)) {
+					const size = this.#storage.statSync(file).size;
+					if (size > (this.#expectedDiskSize ?? appendStart)) {
+						const attempted = submitted.map(entry => this.#lineFor(entry)).join("");
+						const length = size - appendStart;
+						if (length > 0 && length <= Buffer.byteLength(attempted)) {
+							const [, tail] = await this.#storage.readTextSlices(file, 0, length);
+							if (Buffer.byteLength(tail) === length && attempted.startsWith(tail))
+								this.#recordFullRewrite(size);
+						}
+					}
+				}
 				await this.#authoritativelyRewriteCurrentStateLocked(operationError);
 			} catch (repairError) {
 				const retainedNotifications = batch.deferredNotifications.filter(entry => !batch.entryIds.has(entry.id));
@@ -4035,6 +4136,11 @@ export class SessionManager {
 
 	getUsageStatistics(): UsageStatistics {
 		return this.#index.usageSnapshot();
+	}
+
+	/** Prompt-cache counters for this session's own assistant turns since the latest compaction or reset. */
+	getAssistantCacheStatistics(): AssistantCacheStatistics {
+		return this.#index.assistantCacheUsage();
 	}
 
 	/** Spend this session held when it was forked; its counters start from zero above it. */
@@ -4674,7 +4780,7 @@ export class SessionManager {
 		this.#bodyRevision++;
 		if (!this.#persist || !this.#sessionFile) return;
 		await this.#rewriteAtomically();
-		// A history rewrite (shake, image drop) reads and loads back the fields it walks.
+		// Readers that edited the journal in place may have loaded stowed fields.
 		this.#stowColdEntries();
 	}
 
@@ -4924,13 +5030,22 @@ export class SessionManager {
 	getBranchView(): readonly SessionEntry[] {
 		return this.#index.branchView();
 	}
+	/** Snapshot of the branch as the model reads it; history inspectors use {@link getBranch} instead. */
+	getModelBranch(): SessionEntry[] {
+		return this.getModelBranchView().slice();
+	}
+
+	/** Read-only model branch for synchronous accounting and context assembly. */
+	getModelBranchView(): readonly SessionEntry[] {
+		return this.#index.modelBranchView(this.#bodyRevision);
+	}
 
 	/**
 	 * Build the session context (LLM messages), or — with `{ transcript: true }` —
 	 * the full-history display transcript, from the current leaf path.
 	 */
 	buildSessionContext(options?: BuildSessionContextOptions): SessionContext {
-		return buildSessionContext(this.#entries, this.#index.leafId(), this.#index.entriesById(), {
+		return buildBranchContext(options?.transcript ? this.getBranchView() : this.getModelBranchView(), {
 			resolveFrameData: data => this.resolveFrameData(data),
 			...options,
 			diagnosticTranscript:

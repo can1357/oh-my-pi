@@ -8,6 +8,9 @@ import { resolveToCwd } from "./path-utils";
 /** Key prefix for a recursive search of a tree: opaque, so no folder or file grant matches it. */
 const APPROVAL_TREE_SEARCH_PREFIX = "tree\0";
 
+/** Key prefix for a read at a git revision: no working-tree grant matches it. */
+const APPROVAL_REV_PREFIX = "git-rev://";
+
 /** Private IPv4 ranges as `[first octet, second octet low, high]`; 224+ (multicast, reserved) is private too. */
 const PRIVATE_IPV4: readonly (readonly [number, number, number])[] = [
 	[0, 0, 255],
@@ -30,6 +33,19 @@ export function approvalTreeSearchKey(directoryKey: string): string {
 /** The folder key a tree key was minted from, or `undefined` when the key is not a tree key. */
 export function approvalTreeSearchFolderKey(key: string): string | undefined {
 	return key.startsWith(APPROVAL_TREE_SEARCH_PREFIX) ? key.slice(APPROVAL_TREE_SEARCH_PREFIX.length) : undefined;
+}
+
+/** Cache key for reading a path's key at `rev`: a grant covers that path at that revision only. */
+export function approvalRevKey(rev: string, key: string): string {
+	return `${APPROVAL_REV_PREFIX}${encodeURIComponent(rev)}/${key}`;
+}
+
+/** The path key a revision key was minted from, or `undefined` when the key is not a revision key. */
+export function approvalRevPathKey(key: string): string | undefined {
+	if (!key.startsWith(APPROVAL_REV_PREFIX)) return undefined;
+	// The revision is URI-encoded, so the first `/` after the prefix ends it.
+	const slash = key.indexOf("/", APPROVAL_REV_PREFIX.length);
+	return slash === -1 ? undefined : key.slice(slash + 1);
 }
 
 /** Whether a readable URL's host is public, so Ask and remember can leave it ungated. */

@@ -12,11 +12,13 @@ import {
 	cfgCompactionIdleThresholdTokens,
 	cfgCompactionSpotlightTargetTokens,
 } from "@oh-my-pi/pi-coding-agent/session/context-settings";
+import { compactionLabel } from "@oh-my-pi/pi-coding-agent/session/compaction/labels";
 import { cfgHideThinkingBlock } from "@oh-my-pi/pi-coding-agent/session/settings";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import { paintNode, staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
 import { stripEscapes } from "@oh-my-pi/pi-tui/text/ansi";
 import { loadThemeSync } from "@oh-my-pi/pi-tui/theme/loader";
+import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 
 import { nativeShell } from "../helpers/native-shell";
 import { useModeHarness } from "../helpers/tcodingagen19";
@@ -225,12 +227,12 @@ describe("turn states", () => {
 		expect(initialChip.p).toMatchObject({
 			role: "omp.composer.mode",
 			tone: "accent",
-			title: "Shake compaction to <80k tokens on send (cold resume) · ⌫ at start or click to cancel",
+			title: "Shake to <80k tokens on send (cold resume) · ⌫ at start or click to cancel",
 			actions: { click: "compaction.cancel" },
 		});
-		expect(ui.get(initialChip.c[0]!).k).toBe("icon");
-		expect(ui.get(initialChip.c[0]!).p).toMatchObject({ name: "vibrate" });
-		expect(ui.get(initialChip.c[1]!).p.spans).toEqual([{ s: "accent strong", t: "<80k" }]);
+		const symbols = currentTheme().symbols;
+		const cold = compactionLabel("shake", "pending", symbols, "cold-resume");
+		expect(ui.get(initialChip.c[0]!).p.spans).toEqual([{ s: "accent strong", t: `${cold} <80k` }]);
 
 		// Pressing Backspace at offset 0 cancels the pending cold-resume compaction and clears the chip.
 		mode.composer.field.handlers.onKey?.({ id: "backspace", kind: "press", raw: "\x7f" });
@@ -246,6 +248,8 @@ describe("turn states", () => {
 			reason: "model-switch",
 			targetTokens: 80_000,
 		});
-		expect(line().c).toHaveLength(2);
+		const switchedChip = ui.get(line().c[0]!);
+		const switched = compactionLabel("shake", "pending", symbols);
+		expect(ui.get(switchedChip.c[0]!).p.spans).toEqual([{ s: "accent strong", t: `${switched} <80k` }]);
 	});
 });
