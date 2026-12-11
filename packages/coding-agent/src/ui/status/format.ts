@@ -6,6 +6,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import type { SymbolSet } from "@oh-my-pi/pi-tui/theme/contract";
 import { formatNumber, normalizePremiumRequests } from "@oh-my-pi/pi-utils";
+import { segmentGraphemes } from "@oh-my-pi/pi-utils/graphemes";
 import type { TspTone } from "@oh-my-pi/pi-wire";
 import { shortenPath } from "../../utils/render-utils";
 import { type AiuTotals, formatAiuCredits } from "../../session/aiu-billing";
@@ -143,27 +144,39 @@ function within(root: string, dir: string): string | null {
 }
 
 /**
- * Collapse every directory component but the last to its first character: a fish-style `~/p/s/torchtitan`.
- * The leaf, a leading `~`, drive letters (`C:`) and dot segments keep their meaning (`.` and `..` stay, `.config` becomes `.c`).
- * Separators normalize to `/`; a leading UNC prefix stays as backslashes.
+ * Collapse one directory component: leading dots are kept (`..` stays `..`, `..cache` becomes `..c`, `.` stays `.`),
+ * then the first grapheme of the remainder.
+ */
+function collapseSegment(segment: string): string {
+	const firstGrapheme = (text: string): string => segmentGraphemes(text).containing(0)?.segment ?? text;
+	if (segment === "~" || /^[A-Za-z]:$/.test(segment)) return segment;
+	let dots = 0;
+	while (segment.charCodeAt(dots) === 46 /* . */) dots++;
+	if (dots === 0) return firstGrapheme(segment);
+	if (dots === segment.length) return segment;
+	return segment.slice(0, dots) + firstGrapheme(segment.slice(dots));
+}
+
+/**
+ * Collapse every directory component but the last to its first grapheme: a fish-style `~/p/s/torchtitan`.
+ * The leaf, a leading `~`, drive letters (`C:`), the UNC server and share, and leading dot runs keep their spelling.
+ * `\\` is a separator only in a Windows-shaped path (drive letter or UNC root); on POSIX it is an ordinary filename character.
+ * Separators render as `\\` for Windows-shaped paths and `/` otherwise.
  */
 export function collapsePathSegments(text: string): string {
-	const unc = /^[\\/]{2}/.exec(text)?.[0];
+	const unc = /^[\\/]{2}[^\\/]+[\\/][^\\/]+/.exec(text)?.[0];
 	const drive = unc ? undefined : /^[A-Za-z]:/.exec(text)?.[0];
-	const rooted = unc !== undefined || drive !== undefined || text.startsWith("/");
-	const body = (unc ? text.slice(2) : drive ? text.slice(drive.length) : text)
-		.split(/[\\/]+/)
+	const windows = unc !== undefined || drive !== undefined;
+	const separator = windows ? "\\" : "/";
+	const rooted = text.startsWith("/") || text.startsWith("\\");
+	const prefix = unc ? `${unc}${separator}` : drive ? `${drive}${separator}` : rooted ? separator : "";
+	const body = text
+		.slice((unc ?? drive ?? "").length + (unc || drive ? 0 : rooted ? 1 : 0))
+		.split(windows ? /[\\/]+/ : /\/+/)
 		.filter(s => s.length > 0);
-	const last = body.length - 1;
-	const collapsed = body.map((segment, index) => {
-		if (index === last || segment === "~" || /^[A-Za-z]:$/.test(segment)) return segment;
-		if (segment.startsWith("..")) return "..";
-		if (segment.startsWith(".")) return segment.slice(0, 2);
-		return segment.slice(0, 1);
-	});
-	if (collapsed.length === 0) return text;
-	const prefix = unc ? "\\\\" : drive ? `${drive}/` : rooted ? "/" : "";
-	return prefix + collapsed.join("/");
+	if (body.length === 0) return text;
+	const collapsed = body.map((segment, index) => (index === body.length - 1 ? segment : collapseSegment(segment)));
+	return prefix + collapsed.join(separator);
 }
 
 /** Directories whose children are throwaway (shown with the scratch icon, relative to the root). */

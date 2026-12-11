@@ -113,7 +113,38 @@ describe("status line segments under pressure", () => {
 		expect(pathText("/leaf")).toBe("/leaf");
 		expect(pathText("/home//user/projects")).toBe("/h/u/projects");
 		expect(pathText("/home/user/.config/app")).toBe("/h/u/.c/app");
+		expect(pathText("/home/user/.cache/app")).toBe("/h/u/.c/app");
 		expect(pathText("/home/user/a/../torchtitan")).toBe("/h/u/a/../torchtitan");
+		expect(pathText("/home/user/..cache/app")).toBe("/h/u/..c/app");
+	});
+
+	it("collapseDirs keeps UNC server and share intact", () => {
+		const pathText = (cwd: string) =>
+			segmentText("path", statusFacts({ cwd, home: "/home/user" }), {
+				preset: "custom",
+				segmentOptions: { path: { abbreviate: false, collapseDirs: true, stripWorkPrefix: false } },
+			}) ?? "";
+		expect(pathText("\\\\server\\share\\nested\\leaf")).toBe("\\\\server\\share\\n\\leaf");
+		expect(pathText("\\\\server\\share")).toBe("\\\\server\\share");
+	});
+
+	it("collapseDirs treats backslashes as filename characters on POSIX-shaped paths", () => {
+		const pathText = (cwd: string) =>
+			segmentText("path", statusFacts({ cwd, home: "/home/user" }), {
+				preset: "custom",
+				segmentOptions: { path: { abbreviate: false, collapseDirs: true } },
+			}) ?? "";
+		expect(pathText("/srv/my\\repo")).toBe("/s/my\\repo");
+	});
+
+	it("collapseDirs keeps whole graphemes when a component starts with a non-BMP character", () => {
+		const pathText = (cwd: string) =>
+			segmentText("path", statusFacts({ cwd, home: "/home/user" }), {
+				preset: "custom",
+				segmentOptions: { path: { abbreviate: false, collapseDirs: true } },
+			}) ?? "";
+		expect(pathText("/\u{1F680}projects/leaf")).toBe("/\u{1F680}/leaf");
+		expect(pathText("/.\u{1F680}config/leaf")).toBe("/.\u{1F680}/leaf");
 	});
 
 	it("drops the model segment before the cwd path when both cannot fit", () => {
