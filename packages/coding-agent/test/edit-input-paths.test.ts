@@ -14,7 +14,8 @@ it("keeps only sloppy targets when the replacement quotes apply-patch headers", 
 });
 
 it("displays a retired file header without promoting colon or indented headers inside its source", () => {
-	const input = '*** Begin Patch\n*** Edit File: "src/legacy all" all\n*** Find\nold\n*** Replace\n@@:open phantom.ts\n *** Edit File: indented.ts\n*** End Patch';
+	const input =
+		'*** Begin Patch\n*** Edit File: "src/legacy all" all\n*** Find\nold\n*** Replace\n@@:open phantom.ts\n *** Edit File: indented.ts\n*** End Patch';
 	expect(getEditInputPaths(input)).toEqual(["src/legacy all"]);
 });
 

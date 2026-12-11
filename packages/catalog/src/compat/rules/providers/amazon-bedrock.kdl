@@ -4,6 +4,15 @@ provider "amazon-bedrock" {
 	default-model "us.anthropic.claude-opus-5-5"
 	image-count-budget 90
 
+	on-api "bedrock-converse-stream" {
+		// Converse enforces `maxTokens: 1` as a true total-generation cap (the
+		// warmer zeroes adaptive thinking budgets) and the replay runs to
+		// terminal usage, so a refresh bills one output token. Models that do
+		// not cache never confirm an entry, so the warmer stops on their first
+		// response.
+		prompt-cache-refresh "replay"
+	}
+
 	// The Converse assembler positions content blocks by wire index
 	// (`amazon-bedrock.ts`), so a block can land above text already rendered.
 	stream-revision "possible"

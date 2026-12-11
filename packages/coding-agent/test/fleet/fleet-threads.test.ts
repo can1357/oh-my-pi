@@ -296,7 +296,12 @@ describe("wait cards", () => {
 		const { threads } = fleet({ jobs: () => jobs.manager });
 		const card = waitCall(
 			[
-				snapshot("bg_1", "bash", "completed", { label: "cargo test", resultText: "test result: ok", exitCode: 0 }),
+				snapshot("bg_1", "bash", "completed", {
+					label: "cargo nextest run ...",
+					step: "just tern-shots",
+					resultText: "test result: ok",
+					exitCode: 0,
+				}),
 				snapshot("bg_2", "bash", "running", { label: "cargo build" }),
 				snapshot("Charts-2", "task", "running", { agentUrlId: "Charts" }),
 			],
@@ -307,6 +312,7 @@ describe("wait cards", () => {
 			const body = () => card.view()?.body;
 			const tile = (id: string) => byRole(body(), "omp.job.tile").find(node => tileId(node) === id)!;
 			const output = () => byRole(body(), "omp.wait.output").map(node => propsOf(node).text);
+			const command = () => byRole(body(), "omp.wait.command").map(node => propsOf(node).text);
 
 			// A subagent's tile and an agent row go on to the transcript, which opens the agent's chat.
 			expect(act(tile("Charts-2"))).toBe("fleet.open=Charts");
@@ -317,11 +323,13 @@ describe("wait cards", () => {
 			expect(output()).toEqual([]);
 			click(tile("bg_1"));
 			expect(output()).toEqual(["test result: ok"]);
+			expect(command()).toEqual(["just tern-shots"]);
 			expect(propsOf(tile("bg_1")).mark).toBe("pick");
 
 			// Another tile moves the console; a running job's output follows the manager.
 			click(tile("bg_2"));
 			expect(output()).toEqual(["compiling 3/9"]);
+			expect(command()).toEqual([]);
 			expect(propsOf(tile("bg_1")).mark).toBeUndefined();
 			jobs.set([job("bg_2", "running", { progressText: "compiling 3/9\ncompiling 9/9" })]);
 			expect(output()).toEqual(["compiling 3/9\ncompiling 9/9"]);
