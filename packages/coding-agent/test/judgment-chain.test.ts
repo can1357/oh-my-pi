@@ -1095,6 +1095,9 @@ describe("ChainJudge", () => {
 			expect(second.usage.input).toBe(10);
 			expect(third.answers.a.noul).toBe(0.9);
 			expect(third.usage.cost.total).toBe(0);
+			// Only the judgment the cache answered whole says so; one that sent a question does not.
+			expect(third.cached).toBe(true);
+			expect(second.cached).toBeUndefined();
 			// The fully cached request never reaches the ledger.
 			expect(onUsage.mock.calls.map(([usage]) => usage.usage.cost.total)).toEqual([0.02, 0.01, 0.01]);
 
@@ -1111,6 +1114,35 @@ describe("ChainJudge", () => {
 				{ names: "a", price: 0.01 },
 			]);
 			expect(db.query<{ n: number }, []>("SELECT count(*) AS n FROM judgment_state").get()?.n).toBe(1);
+		});
+
+		it("does not mark an answer cache-only when a candidate tried before it reached its provider", async () => {
+			using tempDir = TempDir.createSync("@omp-judgment-cache-fallback-");
+			using cache = openCache(tempDir);
+			const { judge } = setup([JEV_PREVIEW, OPENROUTER_JEV]);
+			let leadStatus = 400;
+			const { urls } = mockFetch(url =>
+				url === TYPESAFE_URL ? new Response("rejected", { status: leadStatus }) : undefined,
+			);
+			const chain = judge({ cache });
+
+			// The lead fails and the fallback answers, filling the cache under the fallback's model.
+			const fresh = await chain.judge(LEVEL_REQUEST);
+			// The lead is sent the request again and rejects the account; the fallback answers from the cache.
+			leadStatus = 402;
+			const afterLead = await chain.judge(LEVEL_REQUEST);
+			// The rejected lead is skipped, so nothing reaches a provider.
+			const cacheOnly = await chain.judge(LEVEL_REQUEST);
+
+			expect(urls).toEqual([TYPESAFE_URL, OPENROUTER_DECISIONS_URL, TYPESAFE_URL]);
+			expect([fresh, afterLead, cacheOnly].map(result => result.answers.level.choice)).toEqual([
+				"high",
+				"high",
+				"high",
+			]);
+			expect(fresh.cached).toBeUndefined();
+			expect(afterLead.cached).toBeUndefined();
+			expect(cacheOnly.cached).toBe(true);
 		});
 
 		it("keeps a __proto__ question id as an own answer through a cache miss and a cache hit", async () => {

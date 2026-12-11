@@ -9,6 +9,7 @@
 ### Added
 
 - Set `StreamOptions.dumpRefusals` to save each request Anthropic refuses, with the reply streamed before the refusal (stop details and request id included), to `~/.omp/logs/http-400-requests/`; the error message gives the file's path. The refused message and its dump include a payload-free timeline of the events observed for that response, even on long streams. The request dump itself still contains private request and reply content.
+- Added `JudgmentResult.cached`, set when every answer came from an answer cache and no provider request was made ([#19907](https://github.com/can1357/oh-my-pi/pull/19907) by [@Xytronix](https://github.com/Xytronix))
 
 ### Fixed
 

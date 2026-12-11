@@ -136,6 +136,8 @@ export interface JudgmentResult<Q extends Questions = Questions> {
 	model: string;
 	answers: { [K in keyof Q]: AnswerFor<Q[K]> };
 	usage: Usage;
+	/** Every answer came from an answer cache: no provider request was made. */
+	cached?: boolean;
 	/**
 	 * Provider and model a Bifrost gateway reports serving the judgment with in place of the one
 	 * requested (a routing rule rewrote it, or a fallback to another model answered). For a split

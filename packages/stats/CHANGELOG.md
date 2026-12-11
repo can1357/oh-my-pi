@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed the Spotlight page counting cuts the `auto` ranker's judge reranked as unranked, and leaving out the judge's cost ([#19906](https://github.com/can1357/oh-my-pi/pull/19906) by [@Xytronix](https://github.com/Xytronix))
+
 ## [19.4.10] - 2026-12-09
 
 ### Fixed
