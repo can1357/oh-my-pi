@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- Fixed tab changes and side panel requests arriving out of order after a reconnect, and reuse of debugger attachments Chrome already ended.
+- Fixed tab changes and side panel requests arriving out of order after a reconnect, and reuse of debugger attachments Chrome already ended ([#22534](https://github.com/can1357/oh-my-pi/pull/22534) by [@sjawhar](https://github.com/sjawhar)).
 
 ## [19.4.9] - 2026-12-08
 

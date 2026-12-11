@@ -64,7 +64,7 @@
 - Fixed UI freezes when another omp process holds the judgment answer cache locked
 - Fixed UI freezes while syntax-highlighting large Git diffs
 - Fixed UI freezes when opening large sessions
-- Browser relay reconnects no longer list duplicate or closed tabs, and late replies cannot affect replacement tabs or sessions
+- Browser relay reconnects no longer list duplicate or closed tabs, and late replies cannot affect replacement tabs or sessions ([#22534](https://github.com/can1357/oh-my-pi/pull/22534) by [@sjawhar](https://github.com/sjawhar))
 
 ## [19.4.11] - 2026-12-10
 
