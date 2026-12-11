@@ -12,6 +12,7 @@ import type {
 	ToolResultMessage,
 	UserMessage,
 } from "../../types";
+import { isResponsesFamilyApi, responsesCallComponent } from "../transform-messages";
 import type { McpContent, McpToolOutput } from "./mcp-bridge";
 import lateToolResultTemplate from "./late-tool-result.md" with { type: "text" };
 import resumeTurnTemplate from "./resume-turn.md" with { type: "text" };
@@ -182,13 +183,22 @@ export function replayPrompt(replay: readonly Message[]): ContentBlock[] {
 	const units = new Map<number, number[]>();
 	const unitOf = new Map<number, number>();
 	const callOwner = new Map<string, number>();
+	// Codex/Responses results may carry `call_id|item_id` while their call carries another form of the
+	// same `call_id`. Pair with the nearest earlier exact id, else an earlier Responses call's `call_id`.
+	const responsesCallOwner = new Map<string, number>();
 	for (let index = 0; index < split; index++) {
 		const message = history[index]!;
 		if (message.role === "assistant" && message.content.some(part => part.type === "toolCall")) {
 			units.set(index, [index]);
-			for (const part of message.content) if (part.type === "toolCall") callOwner.set(part.id, index);
-		} else if (message.role === "toolResult") {
-			const owner = callOwner.get(message.toolCallId);
+			const responses = isResponsesFamilyApi(message.api);
+			for (const part of message.content) {
+				if (part.type !== "toolCall" || typeof part.id !== "string") continue;
+				callOwner.set(part.id, index);
+				if (responses) responsesCallOwner.set(responsesCallComponent(part.id), index);
+			}
+		} else if (message.role === "toolResult" && typeof message.toolCallId === "string") {
+			const owner =
+				callOwner.get(message.toolCallId) ?? responsesCallOwner.get(responsesCallComponent(message.toolCallId));
 			if (owner === undefined) continue;
 			units.get(owner)!.push(index);
 			unitOf.set(index, owner);
