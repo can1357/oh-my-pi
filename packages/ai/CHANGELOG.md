@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Reduced the work done while a response streams, so long streaming replies no longer stutter as chunks arrive ([#15207](https://github.com/can1357/oh-my-pi/pull/15207) by [@yuzu-octopus](https://github.com/yuzu-octopus))
+
 ### Fixed
 
 - Fixed a Cowork HTTPS request that is rejected before it is sent throwing an uncaught ReferenceError when its caller later aborts ([#22421](https://github.com/can1357/oh-my-pi/pull/22421) by [@sjawhar](https://github.com/sjawhar))
