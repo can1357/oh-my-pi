@@ -1307,12 +1307,15 @@ describe('AgentSession deliver: "idle" results', () => {
 		manager.register("bash", "held job", async () => "HELD-RESULT", { id: "held", ownerId: "Lead", deliver: "idle" });
 		await queued;
 
-		const waitSession = {
+		const waitSession: ToolSession = {
 			cwd: process.cwd(),
+			hasUI: false,
+			getSessionFile: () => null,
+			getSessionSpawns: () => null,
 			settings: Settings.isolated(),
 			asyncJobManager: manager,
 			getAgentId: () => "Lead",
-		} as unknown as ToolSession;
+		};
 		const result = await new WaitTool(waitSession).execute("wait", {});
 		expect(textOf(result.content)).toContain("HELD-RESULT");
 
