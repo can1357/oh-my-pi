@@ -64,6 +64,7 @@
 - Fixed UI freezes when another omp process holds the judgment answer cache locked
 - Fixed UI freezes while syntax-highlighting large Git diffs
 - Fixed UI freezes when opening large sessions
+- Thinking blocks no longer show while streaming when the hide thinking blocks setting is on ([#22414](https://github.com/can1357/oh-my-pi/issues/22414))
 
 ## [19.4.11] - 2026-12-10
 
