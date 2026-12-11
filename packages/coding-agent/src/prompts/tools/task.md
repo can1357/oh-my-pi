@@ -1,4 +1,3 @@
-{% if asyncEnabled %}
 {% if batchEnabled %}
 Spawn `tasks[]` concurrently; IDs return immediately.
 {% else %}
@@ -7,14 +6,6 @@ Spawn one agent; ID returns immediately.
 {% if hasBlockingAgents %}
 BLOCKING agents return inline.
 {% endif %}
-{% else %}
-{% if batchEnabled %}
-Run `tasks[]` synchronously.
-{% else %}
-Run one agent synchronously.
-{% endif %}
-{% endif %}
-{% if asyncEnabled %}
 {% if structured or hasStructuredAgents %}
 
 # Results
@@ -22,7 +13,6 @@ Run one agent synchronously.
 {% endif %}
 
 {{asyncGuidance}}
-{% endif %}
 
 # Inputs
 - `agent`: most specific{% if batchEnabled %}, inside each `tasks[]` item, NEVER at the top level{% endif %}.
@@ -33,9 +23,7 @@ Run one agent synchronously.
   - Prefer one agent to investigate + edit.
 {% if batchEnabled %}
 - `context`: shared (`# Goal`, `# Contract` interfaces); NEVER repeat per task.
-{% if asyncEnabled %}
 - `wake`: `"each"` (default) delivers each result as it lands; `"all"` holds the call's results until the last settles, then delivers them as one follow-up, and `wait` blocks for all of them. Use `"all"` for a fan-out you only act on jointly. Top level sets the call default; a `tasks[]` item's `wake` overrides it.
-{% endif %}
 {% endif %}
 {% if idleDelivery %}
 - `deliver`: `"now"` (default) wakes you for each result (or wave); `"idle"` never wakes you: results ride along your next turn (the user's next prompt, another wake), or `wait` returns them. Use `"idle"` for work nobody needs before the user is back.

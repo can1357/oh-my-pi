@@ -102,10 +102,11 @@ export interface RequestBody {
 /**
  * Resolve whether a Codex request explicitly opts into Responses Lite.
  *
- * Provider-native compaction passes the model's `useResponsesLite` flag as an
- * explicit option; normal inference defaults to the full Responses contract.
+ * Normal inference defaults to the full Responses contract unless
+ * `PI_CODEX_RESPONSES_LITE` opts in; provider-native compaction resolves the
+ * same way so its request shares the normal turn's cached prefix.
  */
-export function resolveCodexResponsesLite(requested: boolean | undefined): boolean {
+export function resolveCodexResponsesLite(requested?: boolean): boolean {
 	if (requested !== undefined) return requested;
 	const env = $env.PI_CODEX_RESPONSES_LITE?.trim().toLowerCase();
 	if (env === "1" || env === "true") return true;

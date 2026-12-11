@@ -14,10 +14,12 @@ import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
 import { extensionTheme } from "../../ui/extensions/render-output";
 import nativeDelegationTemplate from "../../prompts/tools/native-delegation.md" with { type: "text" };
 import {
+	type ApprovalOutcome,
 	approvalRestrictions,
 	denyError,
+	extensionAnswerable,
 	recordApprovalGrant,
-	requestApproval,
+	buildApprovalPrompt,
 	resolveApproval,
 	resolveApprovalFromContext,
 	sessionApprovalScope,
@@ -32,7 +34,6 @@ import type { InterceptionResult } from "../../tools/bash-interceptor";
 import { checkToolInterception, formatInterceptionDenyReason } from "../../tools/tool-interceptor";
 import { cfgToolInterceptorEnabled, cfgToolInterceptorRules } from "../../tools/settings";
 import { applyToolCallResult, normalizeToolEventInput, resolveToolEventInput } from "../tool-event-input";
-import { recordToolApprovalRequested, recordToolApprovalResolved } from "../../session/tool-approval-records";
 import { applyToolProxy } from "../tool-proxy";
 import type { ExtensionRunner } from "./runner";
 import type { ExtensionAgentIdentity, RegisteredTool, ToolCallEventResult } from "./types";
@@ -108,7 +109,12 @@ export class RegisteredToolAdapter implements AgentTool<any, any, any> {
 			this.renderResult = (result: any, options: any, theme: Theme, args?: any) =>
 				registeredTool.definition.renderResult!(
 					result,
-					{ expanded: options.expanded, isPartial: options.isPartial, spinnerFrame: options.spinnerFrame },
+					{
+						expanded: options.expanded,
+						isPartial: options.isPartial,
+						spinnerFrame: options.spinnerFrame,
+						cancelled: options.cancelled,
+					},
 					extensionTheme(theme),
 					args,
 				);
@@ -524,53 +530,58 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 				await untilAborted(signal, () => this.runner.waitForToolApprovalPreview(toolCallId));
 			}
 
-			const hasApprovalHandlers =
-				this.runner.hasHandlers("tool_approval_requested") || this.runner.hasHandlers("tool_approval_resolved");
-			const sessionId = context?.sessionManager?.getSessionId() ?? "";
-			await recordToolApprovalRequested(this.runner.approvalRecords, {
-				toolCallId,
-				...(context?.parentToolCallId !== undefined && { parentToolCallId: context.parentToolCallId }),
-				toolName: this.tool.name,
-				approvalMode,
-				...(approvalCheck.reason ? { reason: approvalCheck.reason } : {}),
-			});
-			if (hasApprovalHandlers) {
-				await this.runner.emit({
-					type: "tool_approval_requested",
-					sessionId,
-					toolName: this.tool.name,
-					toolCallId,
-					...(approvalCheck.reason ? { reason: approvalCheck.reason } : {}),
-					approvalMode,
-				});
+			const hasUI = this.runner.hasUI();
+			const safetyChecks = pendingSafetyChecks.length > 0;
+			// The broker reports the approval to handlers and the journal and settles it; this applies the answer.
+			// Named secrets never reach the prompt, an extension or the journal: the prompt renders the observable
+			// arguments and is redacted, `approvalCheck.reason` already is, and so is any resolution reason.
+			let outcome: ApprovalOutcome;
+			let releaseApprovalWait: (() => void) | undefined;
+			try {
+				outcome = await this.runner.approvalBroker.request(
+					hasUI ? this.runner.getUIContext() : undefined,
+					() =>
+						buildApprovalPrompt(this.tool, privateApproval ? observableArgs : resolvedArgs, {
+							reason: approvalCheck.reason,
+							sanitizeText: secrets?.sanitizeText,
+							appendix: safetyChecks
+								? ["Provider safety checks:", ...safetyCheckLines(pendingSafetyChecks, secrets?.sanitizeText)]
+								: [],
+							sessionSubject: sessionScope?.subject,
+							grants: cacheTargets,
+						}),
+					{
+						subject: {
+							sessionId: context?.sessionManager?.getSessionId() ?? "",
+							approvalId: crypto.randomUUID(),
+							toolName: this.tool.name,
+							toolCallId,
+							...(context?.parentToolCallId !== undefined && { parentToolCallId: context.parentToolCallId }),
+							...(approvalCheck.reason ? { reason: approvalCheck.reason } : {}),
+							approvalMode,
+							safetyChecks,
+						},
+						answerable: extensionAnswerable(resolved, { hasUI, safetyChecks }),
+						...(signal ? { signal } : {}),
+						...(secrets && { sanitizeText: secrets.sanitizeText }),
+						onDialog: () => {
+							context?.onApprovalPrompt?.();
+							releaseApprovalWait = context?.awaitingApproval?.();
+						},
+					},
+				);
+			} catch (err) {
+				cancelPreflight();
+				throw err;
+			} finally {
+				releaseApprovalWait?.();
 			}
 
-			const emitApprovalResolved = async (approved: boolean, reason?: string) => {
-				if (reason !== undefined && secrets) reason = secrets.sanitizeText(reason);
-				await recordToolApprovalResolved(this.runner.approvalRecords, {
-					toolCallId,
-					toolName: this.tool.name,
-					approved,
-					...(reason ? { reason } : {}),
-				});
-				if (!hasApprovalHandlers) return;
-				await this.runner.emit({
-					type: "tool_approval_resolved",
-					sessionId,
-					toolName: this.tool.name,
-					toolCallId,
-					approved,
-					...(reason ? { reason } : {}),
-				});
-			};
-
 			// Provider safety checks fail closed without an interactive prompt. Unlike
-			// ordinary tier approval, no setting or yolo mode may bypass this gate.
-			if (!this.runner.hasUI()) {
-				const reason = "no interactive UI available";
-				await emitApprovalResolved(false, reason);
+			// ordinary tier approval, no setting, yolo mode or extension may bypass this gate.
+			if (!hasUI) {
 				cancelPreflight();
-				if (pendingSafetyChecks.length > 0) {
+				if (safetyChecks) {
 					throw new Error(
 						`Tool "${this.tool.name}" has pending provider safety checks but no interactive UI is available.`,
 					);
@@ -591,40 +602,14 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 				);
 			}
 
-			const uiContext = this.runner.getUIContext();
-			const safetyAppendix =
-				pendingSafetyChecks.length > 0
-					? ["Provider safety checks:", ...safetyCheckLines(pendingSafetyChecks, secrets?.sanitizeText)]
-					: [];
-			let approved: boolean;
-			try {
-				context?.onApprovalPrompt?.();
-				// The call's signal closes the prompt: aborting the turn (Esc, a session switch) must not
-				// wait on an approval the user can no longer see or answer.
-				const answer = await untilAborted(signal, () =>
-					requestApproval(uiContext, this.tool, privateApproval ? observableArgs : resolvedArgs, {
-						reason: approvalCheck.reason,
-						sanitizeText: secrets?.sanitizeText,
-						appendix: safetyAppendix,
-						sessionSubject: sessionScope?.subject,
-						grants: cacheTargets,
-						signal,
-					}),
-				);
-				approved = answer !== "deny";
-				if (answer === "session" && sessionScope) this.runner.grantSessionApproval(sessionScope.key);
-				if (typeof answer === "object" && approvalGrants) {
-					recordApprovalGrant(this.tool, resolvedArgs, approvalGrants, resolved.tier, answer);
-				}
-			} catch (err) {
-				await emitApprovalResolved(false, err instanceof Error ? err.message : "approval aborted");
+			const { answer, by } = outcome;
+			if (answer === "deny") {
 				cancelPreflight();
-				throw err;
+				throw new Error(`Tool call denied by ${by === "extension" ? "extension" : "user"}: ${this.tool.name}`);
 			}
-			await emitApprovalResolved(approved, approved ? undefined : "denied by user");
-			if (!approved) {
-				cancelPreflight();
-				throw new Error(`Tool call denied by user: ${this.tool.name}`);
+			if (answer === "session" && sessionScope) this.runner.grantSessionApproval(sessionScope.key);
+			if (typeof answer === "object" && approvalGrants) {
+				recordApprovalGrant(this.tool, resolvedArgs, approvalGrants, resolved.tier, answer);
 			}
 			if (pendingSafetyChecks.length > 0) {
 				if (!context) {

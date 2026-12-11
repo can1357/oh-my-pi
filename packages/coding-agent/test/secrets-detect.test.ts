@@ -53,7 +53,25 @@ test("accepts high entropy only for a standalone token and preserves its trimmed
 		{ value: highEntropy, kind: "high-entropy", label: "High-entropy token", start: 2, end: 2 + highEntropy.length },
 	]);
 	expect(detectPastedSecrets(`unstructured text ${highEntropy}`)).toEqual([]);
+	for (const token of [
+		"Xk3pQ9aZ_m2Rt7Lw-8vNc4Hy",
+		"Xk3-pQ9-aZ2-mRt-7Lw-vNc-4Hy",
+		"mRt-vNc-kLw-pQz-aZb-xYc-qWe",
+		"ABCD-1234-EFGH-5678-IJKL",
+		`@${highEntropy}`,
+	]) {
+		expect(detectPastedSecrets(token).map(({ kind, value }) => [kind, value])).toEqual([["high-entropy", token]]);
+	}
 });
+
+test.each([`${highEntropy}.com`, "Xk3.pQ9.aZ2.mRt.7Lw.vNc.key"])(
+	"protects the entire credential with a filename-like suffix: %s",
+	value => {
+		expect(detectPastedSecrets(value)).toEqual([
+			{ value, kind: "high-entropy", label: "High-entropy token", start: 0, end: value.length },
+		]);
+	},
+);
 
 test.each([
 	"b171dfad5291605864ea5ab6d0fd85e226b0bc3b",
@@ -61,11 +79,28 @@ test.each([
 	"/usr/local/bin/file.ts",
 	"relative8/path3/to/lib17/File33.ts",
 	"C:\\Users\\a1B2c3D4e5F6g7H8\\file.txt",
+	'"C:\\Users\\me\\Downloads\\Report_2026Q4.pdf"',
+	"notes\\mem\\feedback\\Check2.md",
+	"@C:\\Users\\me\\AppData\\Local\\Temp\\orca-paste-1796548749317-f3e10884-f161-4a8d-a4c7-c0581db5c487.jpg",
+	"@Screenshot_2026-12-03_11-49-51.png",
 	"https://example.com/foo/bar",
 	"RandomA5b6C7d8E9f0@example.com",
 	"camelCaseLongIdentifierName",
 	"a-long-but-readable-kebab-identifier",
 	"a_long_but_readable_snake_identifier",
+	"PrayStation_POEM_6_DOME_v2.mp4",
+	"PrayStation_POEM_6_DOME_v2",
+	"getUserId_fromSessionToken",
+	"XMLHttpRequest_polyfill_test",
+	"fooBar_bazQux_isOkToRun",
+	"__builtin_ia32_pmovmskb128",
+	"EVP_sha256_digest_init",
+	"XMLHttpRequest2_onload",
+	"std::collections::HashMap",
+	"Screenshot_2026-12-03_11-49-51.png",
+	"report-Q4_FINAL_v3.docx",
+	"PrayStation_POEM_6_DOME_1080p.mp4",
+	"d41d8cd98f00b204e9800998ecf8427e.JPG",
 	"@s:random-a1B2c3D4e5F6g7h8",
 	"$$CREDENTIAL_UCJ4FX2TWKQ6490:AA$$",
 	"API_KEY=changeme",
@@ -75,11 +110,12 @@ test.each([
 	"API_KEY='🔒🔒🔒🔒🔒🔒🔒🔒'",
 	"API_KEY=<your-api-key>",
 	"API_KEY=$MY_SECRET_VALUE",
-	"API_KEY=\x24{MY_SECRET_VALUE}",
+	`API_KEY=\${MY_SECRET_VALUE}`,
 	"API_KEY=$$CREDENTIAL_UCJ4FX2TWKQ6490:AA$$",
 	"0123456789abcdef0123456789abcdef",
 	"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
 	"Ab1Ab1Ab1Ab1Ab1Ab1Ab1Ab1",
+	"为什么我的Docker容器启动之后马上就退出了",
 ])("ignores non-secret input %s", text => {
 	expect(detectPastedSecrets(text)).toEqual([]);
 });

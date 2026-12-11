@@ -15,29 +15,30 @@ import {
 } from "../tools/tool-commands";
 import { throwIfAborted } from "../tools/tool-errors";
 import { encodeTerminalImage } from "../utils/terminal-graphics";
-import { runToolCli, type ToolCliHost } from "./tool-cli";
+import { requestsToolHelp, runToolCli, type ToolCliHost } from "./tool-cli";
 
 /** Argument names whose values are filesystem paths (`path`, `paths`, `file_path`, `filePath`, `cwd`, …). */
 const PATH_ARGUMENT = /(?:^|_)(?:paths?|files?|dirs?|directory|cwd)$|[a-z](?:Paths?|Files?|Dirs?|Directory|Cwd)$/;
 
 /**
- * The first path argument a tool would resolve against the session cwd: a relative value, or a
- * path parameter of `schema` left out (tools default it to the cwd). Values with a scheme or
- * `host:` prefix (URLs, URNs, `localhost:8080/`) are not filesystem paths.
+ * The first argument that may resolve against the session cwd, including omitted path parameters
+ * whose defaults may use it. Explicitly non-local paths and values with a scheme or host are exempt.
  */
 function cwdRelativePathArgument(
 	args: Record<string, unknown>,
-	schema: unknown,
-): { key: string; value?: string } | undefined {
-	const declared = isRecord(schema) && isRecord(schema.properties) ? Object.keys(schema.properties) : [];
-	for (const key of new Set([...declared, ...Object.keys(args)])) {
+	properties: Record<string, unknown> | undefined,
+): string | undefined {
+	const keys = properties ? new Set([...Object.keys(properties), ...Object.keys(args)]) : Object.keys(args);
+	for (const key of keys) {
 		if (!PATH_ARGUMENT.test(key)) continue;
+		const property = properties?.[key];
+		if (isRecord(property) && property["x-omp-path"] === false) continue;
 		const value = args[key];
-		if (value === undefined) return { key };
+		if (value === undefined) return `--${key} (omitted)`;
 		for (const item of Array.isArray(value) ? value : [value]) {
 			if (typeof item !== "string" || item === "" || path.isAbsolute(item) || item.startsWith("~")) continue;
 			if (/^[^/\\]*:/.test(item) || InternalUrlRouter.instance().canHandle(item)) continue;
-			return { key, value: item };
+			return `--${key} ${item}`;
 		}
 	}
 	return undefined;
@@ -50,6 +51,37 @@ async function shellCwdDiffers(shellCwd: string, sessionCwd: string): Promise<bo
 	const real = (dir: string) => fs.realpath(dir).catch(() => dir);
 	const [shell, session] = await Promise.all([real(shellCwd), real(sessionCwd)]);
 	return shell !== session;
+}
+
+/**
+ * Forward the shell cwd into the parameter a tool marks `"x-omp-path": "cwd"` (it resolves its relative paths
+ * against that parameter); otherwise identify a path that would use the wrong cwd. Opt-in, not inferred from a
+ * parameter named `cwd`: a tool may take one and still resolve other paths against the session.
+ */
+async function applyShellCwd(
+	args: Record<string, unknown>,
+	schema: Record<string, unknown>,
+	shellCwd: string,
+	sessionCwd: string,
+): Promise<string | undefined> {
+	if (shellCwd === sessionCwd) return;
+	const properties = isRecord(schema.properties) ? schema.properties : undefined;
+	const cwdKey =
+		properties &&
+		Object.keys(properties).find(key => {
+			const property = properties[key];
+			return isRecord(property) && property["x-omp-path"] === "cwd";
+		});
+	if (cwdKey !== undefined) {
+		const value = args[cwdKey];
+		if (value === undefined) {
+			if (await shellCwdDiffers(shellCwd, sessionCwd)) args[cwdKey] = shellCwd;
+			return;
+		}
+		if (typeof value === "string" && path.isAbsolute(value)) return;
+	}
+	const found = cwdRelativePathArgument(args, properties);
+	if (found !== undefined && (await shellCwdDiffers(shellCwd, sessionCwd))) return found;
 }
 
 /** Whether the session runs tool commands: tool-command state exists and the `bash` tool is active. */
@@ -125,10 +157,7 @@ export function createToolCommandHandler(options: {
 		const name = request.name;
 		const fallback: ToolCommandDispatch = {
 			tool: name,
-			mode:
-				request.argv.length === 1 && (request.argv[0] === "-h" || request.argv[0] === "--help")
-					? "help"
-					: "execute",
+			mode: requestsToolHelp(request.argv) ? "help" : "execute",
 			exitCode: 1,
 		};
 
@@ -150,10 +179,8 @@ export function createToolCommandHandler(options: {
 			},
 			async call(_name, args) {
 				throwIfAborted(signal);
-				// Tools resolve relative paths against the session cwd, not the shell's after a `cd` (#20271).
-				const found = cwdRelativePathArgument(args, toolWireSchema(tool));
-				if (found !== undefined && (await shellCwdDiffers(request.cwd, session.cwd))) {
-					const what = found.value === undefined ? `--${found.key} (omitted)` : `--${found.key} ${found.value}`;
+				const what = await applyShellCwd(args, toolWireSchema(tool), request.cwd, session.cwd);
+				if (what !== undefined) {
 					return {
 						stdout: "",
 						stderr: `${name}: \`${what}\` would resolve against the session directory \`${session.cwd}\`, not the shell's \`${request.cwd}\`; pass an absolute path or cd back first\n`,

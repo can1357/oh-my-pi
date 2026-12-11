@@ -6,6 +6,7 @@
  */
 import { describe, expect, it, vi } from "bun:test";
 import type { TspPickerProps } from "@oh-my-pi/pi-wire";
+import { DEBUG_TOOLS } from "../src/debug/menu";
 import { executeBuiltinSlashCommand } from "../src/slash-commands/builtin-registry";
 import { HistorySearch } from "../src/ui/overlays/pickers/history-search";
 import { ResetUsageSelector } from "../src/ui/overlays/pickers/reset-usage-selector";
@@ -68,7 +69,7 @@ describe("inline selectors in a Tern terminal", () => {
 		expect(has(ui, "editor")).toBe(false);
 		const list = () => ui.node("list", "list");
 		expect(list().p).toMatchObject({ empty: "No items", max: { lines: 7 } });
-		expect(list().c).toHaveLength(13);
+		expect(list().c).toHaveLength(DEBUG_TOOLS.length);
 		expect(list().p.selected).toBe(ui.node("item", "open-artifacts").id);
 		expect(ui.node("text", "status").p.spans).toEqual([{ s: "muted", t: "Type to search" }]);
 
@@ -77,7 +78,7 @@ describe("inline selectors in a Tern terminal", () => {
 		ui.type("log");
 		expect(list().p.filter).toBe("log");
 		expect(ui.node("text", "status").p.spans).toEqual([{ s: "muted", t: "Search: log" }]);
-		expect(list().c.length).toBeLessThan(13);
+		expect(list().c.length).toBeLessThan(DEBUG_TOOLS.length);
 		expect(list().c).toContain(ui.node("item", "logs").id);
 
 		ui.type(ESCAPE);
@@ -148,6 +149,23 @@ describe("inline selectors in a Tern terminal", () => {
 		expect(
 			h.authStorage.oauth.accounts("anthropic", h.session.sessionId).find(account => account.active)?.orgId,
 		).toBe("org-b");
+	});
+
+	it("/session unpin releases the pinned account so selection is automatic again", async () => {
+		await signInTwoAccounts();
+		const status = vi.spyOn(h.mode, "showStatus");
+		const runtime = { ctx: h.mode, draftDetached: true };
+		const pinned = h.authStorage.oauth.accounts("anthropic", h.session.sessionId).find(a => a.orgId === "org-b");
+		expect(h.session.pinCurrentProviderOAuthAccount(pinned!.credentialId)).toBe(true);
+
+		await executeBuiltinSlashCommand("/session unpin", runtime);
+		expect(status.mock.lastCall?.[0]).toBe(
+			"Unpinned org-b@example.test (org-b); Anthropic (Claude Pro/Max) account selection is automatic again.",
+		);
+		expect(h.authStorage.oauth.accounts("anthropic", h.session.sessionId).some(a => a.active)).toBe(false);
+
+		await executeBuiltinSlashCommand("/session unpin", runtime);
+		expect(status.mock.lastCall?.[0]).toBe("No Anthropic (Claude Pro/Max) account is pinned to this session.");
 	});
 
 	it("/effort is a hoisted picker whose row click highlights and whose confirm applies the level", async () => {
@@ -289,7 +307,7 @@ describe("inline selectors in a Tern terminal", () => {
 		const runtime = { ctx: h.mode, draftDetached: true };
 		await executeBuiltinSlashCommand("/secrets add name misplaced-value", runtime);
 		expect(warn.mock.lastCall?.[0]).toBe(
-			"Usage: /secrets [list | add [name] | rm <name>]. Enter values only in the hidden prompt.",
+			"Usage: /secrets [list | add [name] | rm <name> | rm #<n>]. Enter values only in the hidden prompt.",
 		);
 		expect(has(ui, "input")).toBe(false);
 

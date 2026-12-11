@@ -126,7 +126,7 @@ describe("convertToLlm", () => {
 			COLLAB_IMAGE,
 		]);
 		expect(JSON.stringify(first).match(/<system-notice>/g)).toHaveLength(1);
-		expect(JSON.stringify(first)).toContain(JSON.stringify('<model agent="m1" name="Example"/>').slice(1, -1));
+		expect(JSON.stringify(first)).toContain(JSON.stringify('<MDL id="1" agent="m1" name="Example"/>').slice(1, -1));
 		const newToken = registry.registerNamedSecret(id, "synthetic-new-build-key-21");
 		const replay = JSON.stringify(convertToLlm(messages, undefined, registry)[0].content);
 		expect(replay).toContain(newToken);

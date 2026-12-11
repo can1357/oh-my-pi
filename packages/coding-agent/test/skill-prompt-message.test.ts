@@ -21,7 +21,7 @@ async function skillFile(dir: TempDir, content: string): Promise<Skill> {
 
 describe("buildSkillPromptMessage", () => {
 	test("renders default user guidance without leaking the raw slash command to the model", async () => {
-		await using dir = await TempDir.create("@omp-skill-prompt-");
+		await using dir = await TempDir.create("omp-skill-prompt-");
 		const skill = await skillFile(dir, `${header}\n\nReview code carefully.`);
 		const args = "focus on risks";
 		const prompt = `/skill:reviewer ${args}`;
@@ -34,7 +34,7 @@ describe("buildSkillPromptMessage", () => {
 	});
 
 	test("ignores skill selectors inside collapsed pastes and preserves the surrounding draft atoms", async () => {
-		await using dir = await TempDir.create("@omp-skill-prompt-");
+		await using dir = await TempDir.create("omp-skill-prompt-");
 		const skill = await skillFile(dir, `${header}\n\nReview code carefully.`);
 		const pasted: RichTextAtom = {
 			type: "paste",
@@ -109,7 +109,7 @@ describe("buildSkillPromptMessage", () => {
 	test.each(["user", "autoload"] as const)(
 		"strips CRLF frontmatter but retains body comments in %s mode",
 		async mode => {
-			await using dir = await TempDir.create("@omp-skill-prompt-");
+			await using dir = await TempDir.create("omp-skill-prompt-");
 			const body = "Review code carefully.\n<!-- Never skip tests. -->";
 			const skill = await skillFile(dir, `${header}\n\n${body}\n`.replaceAll("\n", "\r\n"));
 			const built = await buildSkillPromptMessage(skill, { args: "" }, mode);
@@ -128,7 +128,7 @@ describe("buildSkillPromptMessage", () => {
 		[header, "", 0],
 		["Plain skill body.\n", "Plain skill body.\n\n---\n", 1],
 	] as const)("accepts frontmatter-only and frontmatter-free input", async (raw, prefix, lines) => {
-		await using dir = await TempDir.create("@omp-skill-prompt-");
+		await using dir = await TempDir.create("omp-skill-prompt-");
 		const built = await buildSkillPromptMessage(await skillFile(dir, raw), { args: "" }, "autoload");
 		expect(built.message).not.toContain("name: reviewer");
 		if (prefix) expect(built.message.startsWith(prefix)).toBe(true);

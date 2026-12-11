@@ -117,6 +117,10 @@ export const stateDefs = {
 		steeringMode: absentAs("QueueMode", "one-at-a-time"),
 		followUpMode: absentAs("QueueMode", "one-at-a-time"),
 		interruptMode: absentAs("InterruptMode", "immediate"),
+		"continueShortcuts?": doc(
+			"string[]",
+			"Texts that, submitted alone, are omp's continue shortcut: clients send `resume` instead of a prompt. Absent from hosts that predate it, where they are `.` and `c`.",
+		),
 		"sessionFile?": "string",
 		sessionId: "string",
 		"sessionName?": "string",
@@ -155,11 +159,25 @@ export const stateDefs = {
 		goal: absentAs(doc("GoalModeState | null", "Current goal mode; null when the session has no goal."), null),
 	},
 
+	PublishedShellJob: {
+		id: "string",
+		token: "number.integer",
+		label: "string",
+		"pid?": "number.integer",
+		"deadlineAt?": "number",
+		observeOnly: "boolean",
+		streams: "boolean",
+	},
 	BashResult: {
+		"backgroundJobs?": doc("PublishedShellJob[]", "Jobs the command left running, independent of its own exit code."),
 		output: "string",
 		"exitCode?": "number.integer",
 		cancelled: "boolean",
 		"timedOut?": "boolean",
+		"outputIncomplete?": doc(
+			"boolean",
+			"The shell stopped delivering output before the command's output ended, so `output` lacks its tail; `exitCode` is still the command's own.",
+		),
 		truncated: "boolean",
 		totalLines: "number.integer",
 		totalBytes: "number.integer",
@@ -337,6 +355,10 @@ export const stateDefs = {
 		premiumRequests: "number",
 		cost: "number",
 		"credits?": "SessionCredits",
+		"tokensMissingCalls?": doc(
+			"number.integer",
+			"Calls whose provider reported no token counts: `tokens` and `cost` undercount them.",
+		),
 		"aiu?": doc("SessionAiu", "Server-reported AI credits of the session and its subagent tree."),
 		"routedModels?": "Record<string, number>",
 		"editRejections?": doc("Record<string, number>", "Failed edits by the engine's `errorKind`."),

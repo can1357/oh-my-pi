@@ -661,9 +661,9 @@ function isRetryableUpstreamError(
 	// A signed-content rejection replays identically on any credential, whatever quota wording rides along.
 	if (AIError.isSignedContentRejection(model.api, { errorStatus: status, errorMessage: message })) return false;
 	if (AIError.isAuthRetryableError(error)) return true;
+	if (AIError.isClientAccessDisabledMessage(message)) return false;
 	// Zen's free tier serves only the OpenCode app: every key 403s identically (#12306).
 	if (AIError.isOpenCodeFreeTierGateMessage(message)) return false;
-	if (AIError.isClientAccessDisabledMessage(message)) return false;
 	// 401 means the credential is bad; 403 is its valid-token twin (access
 	// denied by plan, model policy, or org restriction — a sibling account may
 	// not share it). Explicit account-scoped policy errors such as Codex
@@ -1429,6 +1429,8 @@ function mapOptionsForApi<TApi extends Api>(
 		onPayload: options?.onPayload,
 		onResponse: options?.onResponse,
 		onSseEvent: options?.onSseEvent,
+		onProviderRetry: options?.onProviderRetry,
+		stallSignal: options?.stallSignal,
 		execHandlers: options?.execHandlers,
 		fetch: options?.fetch,
 		fallbacks: options?.fallbacks,
@@ -1436,8 +1438,10 @@ function mapOptionsForApi<TApi extends Api>(
 		onDiscardedAttempt: options?.onDiscardedAttempt,
 		anthropicPrefixMismatchBehavior: options?.anthropicPrefixMismatchBehavior,
 		omitDemotedReasoning: options?.omitDemotedReasoning,
+		dumpRefusals: options?.dumpRefusals,
 		anthropicCompaction: options?.anthropicCompaction,
 		anthropicSlowMode: options?.anthropicSlowMode,
+		anthropicCacheKeepalive: options?.anthropicCacheKeepalive,
 		userProfileId: options?.userProfileId,
 		prewarm: options?.prewarm,
 		...simpleProviderOptions,
@@ -1445,6 +1449,12 @@ function mapOptionsForApi<TApi extends Api>(
 
 	switch (model.api) {
 		case "anthropic-messages": {
+			// Omitted summaries win; progress updates replace them where the model writes them.
+			const thinkingDisplay = options?.hideThinkingSummary
+				? "omitted"
+				: options?.thinkingProgressUpdates
+					? "updates"
+					: undefined;
 			// Explicitly disable thinking when reasoning is not specified, the caller
 			// disabled it, an external scratchpad replaces it, or the model doesn't
 			// support it. These SimpleStreamOptions flags never reach AnthropicOptions
@@ -1457,7 +1467,7 @@ function mapOptionsForApi<TApi extends Api>(
 					requestModelId: resolveWireModelId(model, undefined),
 					thinkingEnabled: false,
 					toolChoice: mapAnthropicToolChoice(options?.toolChoice),
-					thinkingDisplay: options?.hideThinkingSummary ? "omitted" : undefined,
+					thinkingDisplay,
 					serviceTier: options?.serviceTier,
 				});
 			}
@@ -1469,7 +1479,7 @@ function mapOptionsForApi<TApi extends Api>(
 					requestModelId: resolveWireModelId(model, undefined),
 					thinkingEnabled: false,
 					toolChoice: mapAnthropicToolChoice(options?.toolChoice),
-					thinkingDisplay: options?.hideThinkingSummary ? "omitted" : undefined,
+					thinkingDisplay,
 					serviceTier: options?.serviceTier,
 				});
 			}
@@ -1499,7 +1509,7 @@ function mapOptionsForApi<TApi extends Api>(
 					thinkingEnabled: true,
 					effort,
 					toolChoice: mapAnthropicToolChoice(options?.toolChoice),
-					thinkingDisplay: options?.hideThinkingSummary ? "omitted" : undefined,
+					thinkingDisplay,
 					serviceTier: options?.serviceTier,
 				});
 			}
@@ -1521,7 +1531,7 @@ function mapOptionsForApi<TApi extends Api>(
 						thinkingBudgetTokens: thinkingBudget,
 						effort,
 						toolChoice: mapAnthropicToolChoice(options?.toolChoice),
-						thinkingDisplay: options?.hideThinkingSummary ? "omitted" : undefined,
+						thinkingDisplay,
 						serviceTier: options?.serviceTier,
 					});
 				}
@@ -1543,7 +1553,7 @@ function mapOptionsForApi<TApi extends Api>(
 					requestModelId: resolveWireModelId(model, undefined),
 					thinkingEnabled: false,
 					toolChoice: mapAnthropicToolChoice(options?.toolChoice),
-					thinkingDisplay: options?.hideThinkingSummary ? "omitted" : undefined,
+					thinkingDisplay,
 					serviceTier: options?.serviceTier,
 				});
 			} else {
@@ -1555,7 +1565,7 @@ function mapOptionsForApi<TApi extends Api>(
 					thinkingBudgetTokens: thinkingBudget,
 					effort,
 					toolChoice: mapAnthropicToolChoice(options?.toolChoice),
-					thinkingDisplay: options?.hideThinkingSummary ? "omitted" : undefined,
+					thinkingDisplay,
 					serviceTier: options?.serviceTier,
 				});
 			}
@@ -1572,6 +1582,7 @@ function mapOptionsForApi<TApi extends Api>(
 				thinkingBudgets: options?.thinkingBudgets,
 				toolChoice: mapAnthropicToolChoice(options?.toolChoice),
 				thinkingDisplay: options?.hideThinkingSummary ? "omitted" : undefined,
+				reasoningSummary: options?.hideThinkingSummary ? null : undefined,
 				guardrailIdentifier: model.guardrailIdentifier ?? options?.guardrailIdentifier,
 				guardrailVersion: model.guardrailVersion ?? options?.guardrailVersion,
 				guardrailTrace: model.guardrailTrace ?? options?.guardrailTrace,
@@ -1889,6 +1900,7 @@ function mapOptionsForApi<TApi extends Api>(
 				onToolResult,
 				externalToolExecutor: options?.cursorExternalToolExecutor,
 				wireModelId: resolveWireModelId(cursorModel, effort),
+				hideThinkingSummary: options?.hideThinkingSummary,
 			});
 		}
 

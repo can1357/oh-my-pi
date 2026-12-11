@@ -1,5 +1,16 @@
 import { clearSubmittedText, refuseImages, restoreDetachedDraft } from "./helpers/draft";
-import { reportTextView } from "../modes/controllers/command-views";
+import { markdownView, reportTextView } from "../modes/controllers/command-views";
+import {
+	emptyPerfReportText,
+	PERF_REPORT_USAGE,
+	parsePerfReportDays,
+	perfSummaryLine,
+	readPerfReport,
+	renderPerfReportMarkdown,
+} from "../perf/report";
+import { cfgDevPerfSampling } from "../perf/settings";
+import { PerfReportView } from "../ui/overlays/panels/perf-report";
+import { nativeRendering } from "@oh-my-pi/pi-tui";
 import { numberedChipLabel } from "../atoms/format";
 import { isUnsafeSecretName } from "../secrets/detect";
 import { normalizeSecretId } from "../secrets/id";
@@ -43,7 +54,7 @@ import {
 	toResetUsageAccounts,
 } from "./helpers/reset-usage";
 import { matchSessionPinAccounts, toSessionPinAccounts } from "./helpers/session-pin";
-import { clearThen, subcommands, thenClear } from "./helpers/spec-handlers";
+import { clearThen, inlineChoice, subcommands, thenClear } from "./helpers/spec-handlers";
 import { launchStatsDashboard, parseStatsDashboardArgs, type StatsDashboardArgs } from "./helpers/stats-dashboard";
 import { handleTodoAcp } from "./helpers/todo";
 import { buildUsageReportText } from "./helpers/usage-report";
@@ -51,9 +62,10 @@ import type { ParsedSlashCommand, SlashCommandRuntime, SlashCommandSpec, TuiSlas
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { StatsNotice } from "../ui/overlays/panels/stats-notice";
 
-const SESSION_INPUT_HINT = "[info|delete|pin [account]]";
+const SESSION_INPUT_HINT = "[info|delete|pin [account]|unpin]";
 const SESSION_USAGE = `Usage: /session ${SESSION_INPUT_HINT}`;
-const SECRETS_USAGE = "Usage: /secrets [list | add [name] | rm <name>]. Enter values only in the hidden prompt.";
+const SECRETS_USAGE =
+	"Usage: /secrets [list | add [name] | rm <name> | rm #<n>]. Enter values only in the hidden prompt.";
 const JOBS_USAGE = "Usage: /jobs [full|kill <id>|kill all]";
 const USAGE_USAGE = "Usage: /usage [show|reset [provider/credential-id|provider/active]]";
 const SCHEDULE_INPUT_HINT = "<2h30m|14:05|reset> <prompt>";
@@ -206,6 +218,25 @@ async function sessionPinReply(arg: string, session: AgentSession): Promise<stri
 	return `Pinned ${account.label} to this session for ${providerName}.`;
 }
 
+/** `/session unpin`: drop this session's pinned OAuth account so OMP picks the provider account again. */
+async function sessionUnpinReply(session: AgentSession): Promise<string> {
+	if (session.isStreaming) return "Cannot unpin an account while the session is streaming.";
+	let accountList: SessionOAuthAccountList | undefined;
+	try {
+		accountList = await session.listCurrentProviderOAuthAccounts();
+	} catch (error) {
+		return `Could not load provider accounts: ${errorMessage(error)}`;
+	}
+	if (!accountList) return "Select a model before unpinning a provider account.";
+	const { provider } = accountList;
+	const providerName = getOAuthProviders().find(candidate => candidate.id === provider)?.name ?? provider;
+	const pinned = toSessionPinAccounts(accountList.accounts).find(account => account.active);
+	if (!session.unpinCurrentProviderOAuthAccount()) return `No ${providerName} account is pinned to this session.`;
+	return pinned
+		? `Unpinned ${pinned.label}; ${providerName} account selection is automatic again.`
+		: `Unpinned the ${providerName} account; selection is automatic again.`;
+}
+
 /**
  * Start (or reuse) the stats dashboard for this session. The Frustration page
  * judges through this session's settings and registry; its cost lands on this
@@ -300,6 +331,21 @@ async function handleSecretsTui(command: ParsedSlashCommand, runtime: TuiSlashCo
 		}
 
 		if (action === "rm") {
+			// `#<n>` is how `list` and the prompt's chips show a session-only secret.
+			const sessionOnly = /^#(\d+)$/.exec(name!);
+			if (sessionOnly) {
+				const n = Number(sessionOnly[1]);
+				const obfuscator = ctx.session.obfuscator;
+				const entry = obfuscator?.getNamedSecrets().find(secret => secret.ephemeral && secret.n === n);
+				if (!obfuscator || !entry) {
+					ctx.showWarning(`Session-only secret #${n} not found.`);
+					return;
+				}
+				obfuscator.removeNamedSecret(entry.id);
+				ctx.invalidateSecretsAutocomplete();
+				ctx.showStatus(`Removed ${numberedChipLabel(currentTheme().symbols.symbol("chip.secret"), n)}`);
+				return;
+			}
 			const id = normalizeSecretId(name!);
 			if (!id || isUnsafeSecretName(name!, "")) {
 				ctx.showWarning("Invalid or unsafe secret name.");
@@ -320,14 +366,16 @@ async function handleSecretsTui(command: ParsedSlashCommand, runtime: TuiSlashCo
 			ctx.showWarning("Secret protection is disabled. Change secrets.enabled to add a secret.");
 			return;
 		}
-		const rawName = name ?? (await ctx.showHookInput("Name for the secret", "e.g. stripe-api-key", { secret: true }));
+		const rawName =
+			name ??
+			(await ctx.showHookInput("Name for the secret", "e.g. stripe-api-key", { secret: true }, { kind: "user" }));
 		if (rawName === undefined) return;
 		const id = normalizeSecretId(rawName);
 		if (!id || isUnsafeSecretName(rawName, "")) {
 			ctx.showWarning("Invalid or unsafe secret name.");
 			return;
 		}
-		const value = await ctx.showHookInput("Secret value", undefined, { secret: true });
+		const value = await ctx.showHookInput("Secret value", undefined, { secret: true }, { kind: "user" });
 		if (value === undefined) return;
 		if (!value) {
 			ctx.showWarning("A secret value cannot be empty.");
@@ -364,7 +412,7 @@ export const BUILTIN_SESSION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 		subcommands: subcommands({
 			list: "List saved and session-only secrets",
 			add: "Save a secret using hidden input",
-			rm: "Remove a saved secret",
+			rm: ["Remove a saved secret, or a session-only one by its number", "<name>|#<n>"],
 		}),
 		subcommandOptional: true,
 		allowArgs: true,
@@ -388,15 +436,16 @@ export const BUILTIN_SESSION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 	},
 	{
 		name: "todo",
+		inline: true,
 		icon: "todo",
 		description: "View or modify the agent's todo list",
 		acpDescription: "Manage todos",
 		acpInputHint: "<subcommand>",
 		subcommands: subcommands({
 			edit: "Open todos in $EDITOR (Markdown round-trip)",
-			copy: "Copy todos as Markdown to clipboard",
-			expand: "Show every phase and task in the HUD",
-			collapse: "Restore the bounded HUD preview",
+			copy: inlineChoice("Copy todos as Markdown to clipboard"),
+			expand: inlineChoice("Show every phase and task in the HUD"),
+			collapse: inlineChoice("Restore the bounded HUD preview"),
 			export: ["Write todos as Markdown to a file (default: TODO.md)", "[<path>]"],
 			import: ["Replace todos from a Markdown file (default: TODO.md)", "[<path>]"],
 			append: ["Append a task; phase fuzzy-matched or auto-created", "[<phase>] <task...>"],
@@ -418,14 +467,16 @@ export const BUILTIN_SESSION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 	},
 	{
 		name: "session",
+		inline: true,
 		icon: "session",
 		description: "Session management commands",
 		acpDescription: "Show or configure the current session",
 		acpInputHint: SESSION_INPUT_HINT,
 		subcommands: subcommands({
-			info: "Show session info and stats",
+			info: inlineChoice("Show session info and stats"),
 			delete: "Delete current session and return to selector",
 			pin: ["Pin a stored OAuth account to the current provider for this session", "[account]"],
+			unpin: "Unpin the current provider's account so it is selected automatically again",
 		}),
 		allowArgs: true,
 		handle: async (command, runtime) => {
@@ -444,6 +495,10 @@ export const BUILTIN_SESSION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 			}
 			if (verb === "pin") {
 				await runtime.output(await sessionPinReply(rest, session));
+				return;
+			}
+			if (verb === "unpin" && !rest) {
+				await runtime.output(await sessionUnpinReply(session));
 				return;
 			}
 			if (verb !== "delete" || rest) return usage(SESSION_USAGE, runtime);
@@ -484,19 +539,23 @@ export const BUILTIN_SESSION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 				ctx.showStatus(await sessionPinReply(rest, ctx.session));
 				ctx.statusLine.refresh();
 			} else if (verb === "pin") await ctx.showSessionPinSelector();
-			else if (!verb || (verb === "info" && !rest)) await ctx.handleSessionCommand();
+			else if (verb === "unpin" && !rest) {
+				ctx.showStatus(await sessionUnpinReply(ctx.session));
+				ctx.statusLine.refresh();
+			} else if (!verb || (verb === "info" && !rest)) await ctx.handleSessionCommand();
 			else ctx.showStatus(SESSION_USAGE);
 			clearSubmittedText(runtime);
 		},
 	},
 	{
 		name: "jobs",
+		inline: true,
 		icon: "jobs",
 		description: "Show async background jobs status",
 		acpDescription: "Show background jobs",
 		acpInputHint: "[full|kill <id>|kill all]",
 		subcommands: subcommands({
-			full: "Show full, untruncated command lines",
+			full: inlineChoice("Show full, untruncated command lines"),
 			kill: ["Cancel a running background job", "<id>|all"],
 		}),
 		allowArgs: true,
@@ -515,18 +574,18 @@ export const BUILTIN_SESSION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 			const { verb, rest } = parseSubcommand(command.args);
 			if (verb === "kill") ctx.showStatus(jobsKillReply(rest, ctx.session));
 			else if (rest || (verb && verb !== "full")) ctx.showStatus(JOBS_USAGE);
-			// A tray host shows the jobs in its glance: the keys go there.
-			else if (verb || !ctx.focusFleet()) await ctx.handleJobsCommand({ full: verb === "full" });
+			else await ctx.handleJobsCommand({ full: verb === "full" });
 		}),
 	},
 	{
 		name: "usage",
+		inline: true,
 		icon: "gauge",
 		description: "Show provider usage and limits",
 		acpDescription: "Show token usage",
 		acpInputHint: "[show|reset [provider/credential-id|provider/active]]",
 		subcommands: subcommands({
-			show: "Show provider usage and limits",
+			show: inlineChoice("Show provider usage and limits"),
 			reset: ["Spend a saved provider rate-limit reset", "[provider/credential-id|provider/active]"],
 		}),
 		allowArgs: true,
@@ -580,14 +639,47 @@ export const BUILTIN_SESSION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 		},
 	},
 	{
+		name: "perf",
+		inline: true,
+		icon: "gauge",
+		description: "Show the CPU sampling report: top CPU eaters and worst stalls",
+		inlineHint: "[days]",
+		allowArgs: true,
+		handle: async (command, runtime) => {
+			const days = parsePerfReportDays(command.args);
+			if (days === undefined) return usage(PERF_REPORT_USAGE, runtime);
+			const report = await readPerfReport(days);
+			await runtime.output(renderPerfReportMarkdown(report, cfgDevPerfSampling.get(runtime.settings)));
+		},
+		handleTui: thenClear(async (ctx, command) => {
+			const days = parsePerfReportDays(command.args);
+			if (days === undefined) {
+				ctx.showStatus(PERF_REPORT_USAGE);
+				return;
+			}
+			const report = await readPerfReport(days);
+			if (!report) {
+				ctx.showStatus(emptyPerfReportText(cfgDevPerfSampling.get(ctx.settings)));
+				return;
+			}
+			const markdown = renderPerfReportMarkdown(report, true);
+			ctx.showCommandReport({
+				title: "CPU sampling",
+				head: perfSummaryLine(report),
+				body: () => () => (nativeRendering() ? PerfReportView({ report }) : markdownView(markdown)),
+			});
+		}),
+	},
+	{
 		name: "changelog",
+		inline: true,
 		icon: "news",
 		description: "Show changelog entries",
 		acpDescription: "Show changelog",
 		acpInputHint: "[full|last [N]]",
 		subcommands: subcommands({
-			full: "Show complete changelog",
-			last: ["Show the last N releases (default 1)", "[N]"],
+			full: inlineChoice("Show complete changelog"),
+			last: inlineChoice("Show the last N releases (default 1)", "[N]"),
 		}),
 		allowArgs: true,
 		handle: async (command, runtime) => {
@@ -602,12 +694,14 @@ export const BUILTIN_SESSION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 	},
 	{
 		name: "hotkeys",
+		inline: true,
 		icon: "keyboard",
 		description: "Show all keyboard shortcuts",
 		handleTui: thenClear(ctx => ctx.handleHotkeysCommand()),
 	},
 	{
 		name: "tools",
+		inline: true,
 		icon: "tools",
 		description: "Show tools currently visible to the agent",
 		acpDescription: "Show available tools",
@@ -631,6 +725,7 @@ export const BUILTIN_SESSION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 	},
 	{
 		name: "context",
+		inline: true,
 		icon: "context",
 		description: "Browse context usage and detailed content",
 		acpDescription: "Show context usage",
@@ -687,7 +782,7 @@ export const BUILTIN_SESSION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 		name: "branch",
 		aliases: ["rewind"],
 		icon: "branch",
-		description: "Rewind to a previous message in a new session, keeping this one unchanged",
+		description: "Rewind to a previous message, keeping the old path as a branch",
 		handleTui: clearThen(ctx => ctx.showUserMessageSelector()),
 	},
 	{

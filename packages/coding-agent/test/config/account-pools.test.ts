@@ -33,7 +33,7 @@ describe("task.agentAccountPools", () => {
 
 	it("keeps an agent named __proto__ restricted across settings layers", async () => {
 		// YAML parses `__proto__` as an own key; layer merging and validation must keep it one.
-		const tempDir = TempDir.createSync("@pi-account-pools-");
+		const tempDir = TempDir.createSync("pi-account-pools-");
 		try {
 			const overlay = tempDir.join("overlay.yml");
 			await Bun.write(overlay, "task:\n  agentAccountPools:\n    __proto__:\n      anthropic: []\n");
