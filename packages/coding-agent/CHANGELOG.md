@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Composer predictions, idle recaps, and other OpenRouter side-channel requests reuse the main request's `session_id`, so sticky routing keeps them on the provider holding the conversation's prompt cache.
+
 ## [19.5.1] - 2026-12-11
 
 ### Added

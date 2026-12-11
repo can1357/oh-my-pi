@@ -1,7 +1,7 @@
 import { beforeAll, describe, expect, it } from "bun:test";
 import { type } from "@oh-my-pi/omptype";
 import { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
-import type { FetchImpl, Message, Model, ProviderSessionState } from "@oh-my-pi/pi-ai";
+import type { FetchImpl, Message, Model, ProviderSessionState, SimpleStreamOptions } from "@oh-my-pi/pi-ai";
 import { streamOpenAIResponses } from "@oh-my-pi/pi-ai/providers/openai-responses";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { userMessage, useSessionHarness } from "./helpers/agent-session-8";
@@ -38,6 +38,7 @@ const requestBody = type({
 	"tools?": type({ "strict?": "boolean" }).array(),
 	"previous_response_id?": "string",
 	"prompt_cache_key?": "string",
+	"session_id?": "string",
 });
 type RequestBody = typeof requestBody.infer;
 const userContent = type({ text: "string" }).array();
@@ -52,12 +53,14 @@ describe("one-shot side request state", () => {
 	const harness = useSessionHarness();
 	beforeAll(() => {
 		harness.authStorage.keys.setRuntime("openai", "test-key");
+		harness.authStorage.keys.setRuntime("openrouter", "test-key");
 	});
 
 	/** A session whose side requests and `main` turns share one recording Responses `fetch`. */
 	function rig(respond?: Respond, model = getBundledModel("openai", "gpt-5-mini"), statefulResponses = true) {
 		const responsesModel = model as Model<"openai-responses">;
 		const bodies: RequestBody[] = [];
+		const sideOptions: SimpleStreamOptions[] = [];
 		const fetch: FetchImpl = async (_url, init) => {
 			bodies.push(requestBody.assert(JSON.parse(String(init?.body))));
 			return (await respond?.(bodies.length, init)) ?? response(`resp_${bodies.length}`);
@@ -68,8 +71,10 @@ describe("one-shot side request state", () => {
 			messages: [userMessage("Main question")],
 			agent: { promptCacheKey: "main-cache" },
 			config: {
-				sideStreamFn: (_model, context, options) =>
-					streamOpenAIResponses(responsesModel, context, { ...options, ...streamOptions }),
+				sideStreamFn: (_model, context, options) => {
+					if (options) sideOptions.push({ ...options });
+					return streamOpenAIResponses(responsesModel, context, { ...options, ...streamOptions });
+				},
 			},
 		});
 		const { sessionId, providerSessionState } = session;
@@ -80,7 +85,7 @@ describe("one-shot side request state", () => {
 				{ ...streamOptions, sessionId, providerSessionState, reasoning },
 			).result();
 		const chains = () => (session.providerSessionState.get("openai-responses:openai") as ResponsesState).chains.size;
-		return { session, bodies, main, chains };
+		return { session, bodies, main, chains, sideOptions };
 	}
 
 	it("releases completed one-shot histories while preserving main and reusable side response chains", async () => {
@@ -101,6 +106,57 @@ describe("one-shot side request state", () => {
 		expect(bodies[2].prompt_cache_key).toBe("main-cache");
 		expect(bodies[3].previous_response_id).toBe("resp_2");
 		expect(bodies[4].previous_response_id).toBe("resp_1");
+	});
+
+	it("routes OpenRouter side requests on the main provider session", async () => {
+		const openRouterModel = getBundledModel("openrouter", "z-ai/glm-4.7");
+		if (!openRouterModel) throw new Error("Expected bundled openrouter/z-ai/glm-4.7");
+		const { session, bodies, main, sideOptions } = rig(undefined, openRouterModel, false);
+		const released = new Set<string>();
+		session.providerSessionState.set("release-spy", { close() {}, releaseSession: id => released.add(id) });
+		await main(session.messages as Message[]);
+		await session.runEphemeralTurn({
+			promptText: "Predict.",
+			conversationKey: "composer-prediction",
+			minimizeEffort: true,
+		});
+		await session.runEphemeralTurn({ promptText: "Recap.", purpose: "recap" });
+
+		expect(sideOptions).toHaveLength(2);
+		for (const options of sideOptions) {
+			expect(options.sessionId).toBe(session.sessionId);
+			expect(options.promptCacheKey).toBe("main-cache");
+			expect(options.parentSessionId).toBe(session.sessionId);
+		}
+		expect(sideOptions[0].sessionId).not.toContain(":side:");
+		// The wire field OpenRouter routes on matches the preceding main request.
+		expect(bodies.map(body => body.session_id)).toEqual([session.sessionId, session.sessionId, session.sessionId]);
+		expect(bodies[1].prompt_cache_key).toBe("main-cache");
+		// The shared id is the main route's state; a side turn must not release it.
+		expect(released.size).toBe(0);
+	});
+
+	it("keeps unique provider session ids on non-OpenRouter side requests", async () => {
+		const { session, sideOptions } = rig();
+		const released = new Set<string>();
+		session.providerSessionState.set("release-spy", { close() {}, releaseSession: id => released.add(id) });
+		await session.runEphemeralTurn({ promptText: "One-shot question" });
+		await session.runEphemeralTurn({ promptText: "Topic question", conversationKey: "topic" });
+
+		expect(sideOptions).toHaveLength(2);
+		const [oneShot, topic] = sideOptions;
+		const oneShotId = oneShot.sessionId;
+		const topicId = topic.sessionId;
+		if (oneShotId === undefined || topicId === undefined) throw new Error("Expected side request session ids");
+		expect(oneShotId).toContain(":side:");
+		expect(topicId).toContain(":side:conversation:topic");
+		expect(oneShotId).not.toBe(session.sessionId);
+		expect(topicId).not.toBe(session.sessionId);
+		expect(oneShotId).not.toBe(topicId);
+		expect(oneShot.parentSessionId).toBe(session.sessionId);
+		expect(topic.parentSessionId).toBe(session.sessionId);
+		expect(released.size).toBe(1);
+		expect([...released][0]).toBe(oneShotId);
 	});
 
 	it("keeps an overlapping one-shot request alive when another finishes", async () => {
