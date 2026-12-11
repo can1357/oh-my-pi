@@ -114,6 +114,7 @@ export function guestContext(over: object = {}): InteractiveModeContext {
 			messages: [],
 			switchSession: async () => true,
 			newSession: resolved,
+			setCollabGuestTenure: noop,
 			agent: { state: { model: undefined }, setModel: noop, setThinkingLevel: noop, setDisableReasoning: noop },
 		},
 		clearTransientSessionUi: noop,
