@@ -64,7 +64,10 @@ import {
 	formatThinkingForDisplay,
 	hasDisplayableThinking,
 } from "../../../session/transcript/thinking-display";
-import { resolveAssistantErrorPresentation } from "../../../session/transcript/transcript-render-helpers";
+import {
+	assistantShowsError,
+	resolveAssistantErrorPresentation,
+} from "../../../session/transcript/transcript-render-helpers";
 import type { AssistantTextRenderer, AssistantThinkingRenderer } from "../../../extensibility/extensions/render-types";
 import { extensionTheme, renderExtension } from "../../extensions/render-output";
 import type { WireReferenceResolver } from "../../../atoms";
@@ -768,7 +771,7 @@ function errorPart(message: AssistantMessage, model: AssistantMessageModel): Err
 			note: providerDisplayText(text, obfuscator),
 		};
 	}
-	if (presentation.kind !== "full" || message.content.some(content => content.type === "toolCall")) return undefined;
+	if (presentation.kind !== "full" || !assistantShowsError(message)) return undefined;
 	const preview = providerDisplayText(presentation.text, obfuscator);
 	if (message.stopReason === "aborted") return { kind: "abort", text: preview };
 	const { code, detail } = errorParts(preview);
