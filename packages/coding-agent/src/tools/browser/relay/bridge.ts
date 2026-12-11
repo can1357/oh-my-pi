@@ -1800,7 +1800,8 @@ export class RelayBridge {
 			const pageRefusal = tab.refusal !== undefined && tab.refusalByPage;
 			if (pageRefusal) {
 				tab.refusal = undefined;
-				// An attach answer already in flight is about the tab unclaimed: it sets no refusal again.
+				// Every lift of a refusal advances the generation, so no answer of an earlier one sets it again. Today no
+				// attach answer of the tab is in flight at a claim, because attempts join, so this changes no outcome.
 				tab.attachGeneration++;
 			}
 			this.#claimTab(conn, tab.tabKey);
