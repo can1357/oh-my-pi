@@ -133,7 +133,7 @@ interface UnreadFile {
 
 /** Reads changed paths against the draft's HEAD; `skipped` are submodules and other directories. */
 type ReadFiles = (
-	entries: ReadonlyArray<{ path: string }>,
+	entries: ReadonlyArray<UnreadFile>,
 	signal?: AbortSignal,
 ) => Promise<{ files: FileChange[]; skipped: string[] }>;
 
@@ -543,6 +543,7 @@ async function loadFile(
 	root: string,
 	head: { sha: string | null; mode: string | null; recent: readonly RecentCommit[] },
 	file: string,
+	recordedMode: string | null,
 	records: readonly ChangeRecord[],
 	journal: ChangeJournal | null,
 	signal?: AbortSignal,
@@ -583,7 +584,8 @@ async function loadFile(
 		workBytes =
 			mode === SYMLINK_MODE ? await fs.readlink(absolute, { encoding: "buffer" }) : await fs.readFile(absolute);
 	} catch (error) {
-		if (!isEnoent(error)) throw error;
+		// A recorded deletion whose parent became a file is still absent; a recorded file keeps the error.
+		if (!isEnoent(error) && !(recordedMode === null && isAbsent(error))) throw error;
 	}
 	if (head.mode === null && mode === null) return undefined;
 	const base = {
@@ -688,12 +690,13 @@ function readerOf(
 	return async (entries, signal) => {
 		const files: FileChange[] = [];
 		const skipped: string[] = [];
-		const load = (entry: { path: string }) =>
+		const load = (entry: UnreadFile) =>
 			loadFile(
 				repo,
 				root,
 				{ sha: head, mode: headModes.get(entry.path) ?? null, recent },
 				entry.path,
+				entry.mode,
 				byPath.get(entry.path) ?? [],
 				journal,
 				signal,
@@ -932,12 +935,10 @@ export class Draft {
 	 * @throws on an unmatched path or unit.
 	 */
 	async take(target: SelectionTarget, signal?: AbortSignal): Promise<string> {
+		// A bad request, including an invalid grep, is refused before any unread path is loaded.
+		targetPattern(target);
 		if (target.path !== undefined) return this.#select(target, true, await this.#read(target.path, signal));
-		if (target.grep !== undefined) {
-			// A bad request is refused before every unread path is loaded.
-			targetPattern(target);
-			await this.#readAll(signal);
-		}
+		if (target.grep !== undefined) await this.#readAll(signal);
 		return this.#select(target, true, undefined);
 	}
 
