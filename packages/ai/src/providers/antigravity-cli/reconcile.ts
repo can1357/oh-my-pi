@@ -197,10 +197,13 @@ export function replayPrompt(replay: readonly Message[]): ContentBlock[] {
 		if (isInputMessage(message) && !isHistorySummary(message)) latestActiveInput = index;
 		if (activeTask < 0 && message.role === "user" && !isHistorySummary(message)) activeTask = index;
 	}
-	// Compaction can summarize the turn's start, leaving the summary as the only copy of its request.
-	if (activeTask < 0 && !replay.slice(split).some(message => message.role === "user")) {
-		const summary = history.findLastIndex(isHistorySummary);
-		if (summary >= 0) pinned.add(summary);
+	// Without a new user message, the latest user task is still the request. Compaction may have
+	// replaced it with a summary, which then holds the only copy.
+	if (!replay.slice(split).some(message => message.role === "user")) {
+		const latestTask = history.findLastIndex(message => message.role === "user" && !isHistorySummary(message));
+		const latestSummary = history.findLastIndex(isHistorySummary);
+		if (latestTask >= 0) pinned.add(latestTask);
+		if (latestSummary > latestTask) pinned.add(latestSummary);
 	}
 	if (input.length > 0 && activeRangeStart === split) {
 		pinned.add(split - 1);
