@@ -114,6 +114,8 @@ export interface ParkedAnchors {
 	/** Read calls retained in the prefix, including reads whose group is deferred until the result. */
 	readonly readArgs: Map<string, Record<string, unknown>>;
 	readonly readAssistants: Map<string, AssistantView>;
+	/** Folded `advisor.syncEnd` drafts retained in the prefix, by draft timestamp: a failed rewrite unfolds them. */
+	readonly foldedDrafts: ReadonlyMap<number, AssistantView>;
 }
 
 /** A compaction working row: `maintenance` for a foreground `/compact`, `compaction` for auto-compaction. */
@@ -2399,6 +2401,10 @@ export class EventController {
 		const turnUsage = this.#turnUsage;
 		this.#turnUsage = new TurnUsageTally();
 		this.#streamBlocks = new Set();
+		const foldedDrafts = new Map<number, AssistantView>();
+		for (const [timestamp, view] of this.#foldedDrafts) {
+			if (!transientBlocks.has(view.block)) foldedDrafts.set(timestamp, view);
+		}
 		return {
 			todo,
 			turnUsage,
@@ -2406,6 +2412,7 @@ export class EventController {
 			transientBlocks,
 			readArgs,
 			readAssistants,
+			foldedDrafts,
 		};
 	}
 
@@ -2419,6 +2426,8 @@ export class EventController {
 			this.inheritDisplaceableTodo(anchors.todo);
 			this.#readToolCallArgs = anchors.readArgs;
 			this.#readToolCallAssistantComponents = anchors.readAssistants;
+			// A kept folded row is not replayed, so nothing registers it again; its run may still unfold it.
+			for (const [timestamp, view] of anchors.foldedDrafts) this.#foldedDrafts.set(timestamp, view);
 		} else {
 			// An idle view hands no clock on to the next run, as an idle replay does.
 			anchors.turnUsage.dropStaleStart(Number.POSITIVE_INFINITY);
