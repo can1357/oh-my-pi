@@ -174,6 +174,7 @@ The variables below supply credentials after runtime/config overrides and stored
 | `scaleway`                       | `SCW_SECRET_KEY`, then `SCW_API_KEY`                                                |
 | `otari`                          | `OTARI_API_KEY`                                                                     |
 | `verda`                          | `VERDA_INFERENCE_API_KEY`                                                           |
+| `malibu`                         | `MALIBU_API_KEY`                                                                    |
 | `aimlapi`                        | `AIMLAPI_API_KEY`                                                                   |
 | `gitlab-duo`, `gitlab-duo-agent` | `GITLAB_TOKEN`                                                                      |
 | `opencode-zen`, `opencode-go`    | `OPENCODE_API_KEY`                                                                  |

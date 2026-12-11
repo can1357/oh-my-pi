@@ -212,6 +212,20 @@ export function resolveModelCacheProviderId(providerId: string, options: ModelCa
 			// `/v1`-suffixed one; both must land on one namespace.
 			return `charm-hyper:models-v1:${Bun.hash(normalizeCharmHyperBaseUrl(options.baseUrl)).toString(36)}`;
 		}
+		case "malibu": {
+			// Discovery is authoritative for Malibu's public `/v1/models` and
+			// `/v1/rate-card` endpoints, so a warm cache is served for its full TTL.
+			// Scoping the namespace by normalized `baseUrl` ensures a custom proxy or
+			// staging endpoint never serves the canonical host's roster or prices.
+			// Endpoint-only scope is deliberate: `/v1/models` is public and `malibu`
+			// is absent from CREDENTIAL_SCOPED_MODEL_CACHE_PROVIDERS.
+			const baseUrl = (
+				options.baseUrl?.trim() ||
+				getDefaultModelDiscoveryBaseUrl("malibu") ||
+				"https://api.malibu.tech/v1"
+			).replace(/\/+$/, "");
+			return `malibu:models-v1:${Bun.hash(baseUrl).toString(36)}`;
+		}
 		case "kimi-code":
 		case "kimi-code-global": {
 			// The `/coding/v1/models` roster depends on the subscription plan behind

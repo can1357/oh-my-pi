@@ -134,6 +134,7 @@ Plain provider credential names come from `env` entries in `packages/catalog/src
 | `OTARI_API_KEY`                       | Otari gateway auth                                 | Using `otari` provider                                         | Workspace key (plain, no region); `/login otari` asks for the region (US, EU, or custom) instead |
 | `OTARI_BASE_URL`                      | Otari API root override                            | Using `otari` provider                                         | API root including its prefix (`https://eu.api.otari.ai/api/v1` for EU, `https://host.example.com/api/v1` self-hosted); skips the `/login otari` region prompt and redirects discovery and requests for credentials that store no region |
 | `VERDA_INFERENCE_API_KEY`             | Verda Inference auth                               | Using `verda` provider                                         | Project-scoped key; validated against `https://inference.verda.com/v1/models` |
+| `MALIBU_API_KEY`                      | Malibu auth                                        | Using `malibu` provider                                        | Validated against `https://api.malibu.tech/v1/models`; key from [malibu.tech/console/keys](https://malibu.tech/console/keys) |
 
 ### GitHub/Copilot tokens
 
