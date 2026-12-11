@@ -3,6 +3,9 @@ import { buildOutputValidator } from "../tools/output-schema-validator";
 import type { Args } from "./args";
 import { CliUsageError } from "./usage-error";
 
+/** Exit status of an `--output-schema` run that ended without a valid result. */
+export const OUTPUT_SCHEMA_NO_RESULT_EXIT_CODE = 4;
+
 /**
  * The `--output-schema` declaration (JTD or JSON Schema) of a launch, or undefined without the flag. A
  * value starting with `{` is inline JSON; anything else is a file path. Print mode delivers the result,

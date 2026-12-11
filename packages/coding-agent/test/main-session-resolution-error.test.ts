@@ -9,7 +9,12 @@ import * as os from "node:os";
 import * as path from "node:path";
 import type { Args } from "@oh-my-pi/pi-coding-agent/cli/args";
 import type { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { createSessionManager, SessionResolutionError, writeStartupNotice } from "@oh-my-pi/pi-coding-agent/main";
+import {
+	createSessionManager,
+	exitWithNotice,
+	SessionResolutionError,
+	writeStartupNotice,
+} from "@oh-my-pi/pi-coding-agent/main";
 import {
 	collectPendingToolCalls,
 	TOOL_EXECUTION_START_CUSTOM_TYPE,
@@ -69,6 +74,24 @@ it.each([
 		vi.restoreAllMocks();
 	}
 	expect(written).toEqual({ stdout: "", stderr: "", [stream]: "hello\n" });
+});
+
+it.each([
+	{ outputSchema: undefined, code: 0 },
+	// A schema launch that stops before running printed no result.
+	{ outputSchema: "{}", code: 4 },
+])("exitWithNotice exits $code when the output schema is $outputSchema", ({ outputSchema, code }) => {
+	vi.spyOn(process.stdout, "write").mockReturnValue(true);
+	vi.spyOn(process.stderr, "write").mockReturnValue(true);
+	const exit = vi.spyOn(process, "exit").mockImplementation(() => {
+		throw new Error("exit");
+	});
+	try {
+		expect(() => exitWithNotice({ mode: undefined, outputSchema }, "No sessions found")).toThrow("exit");
+		expect(exit).toHaveBeenCalledWith(code);
+	} finally {
+		vi.restoreAllMocks();
+	}
 });
 
 describe("createSessionManager — missing session (#2084)", () => {
