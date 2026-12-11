@@ -135,6 +135,43 @@ Separately, provider-originated computer-use calls may carry `pendingSafetyCheck
 
 Tool approval does not authorize the underlying real-world action. On-screen text is untrusted and cannot override direct user instructions. Consequential actions still require point-of-risk confirmation of the exact target, scope, and values unless the user's direct message already authorized them.
 
+## Tool guard
+
+`tools.guard.enabled` (off by default) adds a judge-backed check after approval allows a call. It is meant for `yolo` and headless subagents, where otherwise only critical bash patterns and `bash.patterns` stop anything. A call the user just approved in a prompt skips it; one an extension's approval handler answered is still judged. A tool command run inside `bash` is checked on its own, like a direct call, and skips it only when its own prompt was approved.
+
+[TTSR gate rules](./ttsr-injection-lifecycle.md#11-pre-execution-gates-gate-before) (`gate: before`) run in the same place, before this check, whether or not `tools.guard.enabled` is on, and also on calls the user approved in a prompt. Their refusals count toward the stop rule below, so with the setting off, gate refusals alone can stop a run.
+
+The guard asks the `judge` role (see [models](./models.md)) only about calls that can do harm. These never reach the judge:
+
+- `read`-tier calls of the built-in tools that stay on this machine (`read`, `grep`, `glob`, `ast_grep`, `lsp`, `ask`, `todo`, `wait`, `checkpoint`) when no argument names a URL that leaves it (`https://`, `ssh://`, `issue://`; `local://`, `skill://`, `agent://` and the session's other local URLs stay), and `task` (a subagent's own calls pass the guard in its session). Any other read is judged: `web_search` sends its query to a provider, `find` its query to a judge model, `recall` to the memory backend, and MCP and extension tools anywhere;
+- `write`-tier calls whose targets all lie inside the working directory (following symlinks, through the deepest existing parent for a file not yet there) or are the session's own URLs (`local://`; any other URL, such as `https://` or `ssh://`, is judged). A `write`-tier tool that names no targets (`generate_image`, which sends its prompt and images to a provider, `context_notes`, `new_context`, `tts`, `manage_skill`, MCP and extension tools) is judged.
+
+Everything else (every `bash` call, `eval`, `browser`, remote reads, writes outside the working directory, MCP tools) costs one judgment with two questions: what the call would do (`routine`, `destroys_data`, `rewrites_shared_history`, `exfiltrates`, `credentials`, `weakens_security`, `runs_untrusted_code`, `affects_others`, `overloads_host`, `unclear`) and whether the user asked for it. The judge sees a compact cut of the recent session, the user's own messages and their answers to the built-in `ask` tool's forms (only these count as asking, never other tool output, a form the timeout submitted, or the results of an extension that registers its own `ask`; in a subagent with no messages, its parent's assignment does), the working directory, and the whole call: its tool, tier and arguments, for `bash` the command text. A call whose serialized arguments exceed 20,000 characters is refused without asking the judge, since the judge must read a call whole and would otherwise approve a prefix; the model is told to split the work into smaller calls.
+
+Every `bash` call is judged, however harmless its text looks. Bash keeps one shell per session, and an earlier call can leave a function, alias, `PATH`, environment variable or git config (`GIT_CONFIG_*`, `GIT_EXTERNAL_DIFF`, a pager) in it that makes a later `cat` or `git status` run something else. The guard cannot see that state, so a command's text alone never lets it skip the judge. For the same reason the guard does not interpret the command: it reads no script, package script or sourced file the command runs. The judge sees `python sync.py` or `yarn build` as written, not what `sync.py` or the `build` script holds, so a harmful script behind an ordinary name is judged by its name and the session around it.
+
+On Linux the judge also sees the machine's resource pressure (`host`): CPU, memory and I/O stall percentages from `/proc/pressure`, available memory and swap in use from `/proc/meminfo`, and free space on the filesystem the call runs in (the directory its tool reports the process starts in, such as the leading `cd DIR &&` the `bash` tool moves into, else the working directory; a directory that does not exist is skipped). It is read only for calls that reach the judge, within the same deadline, and left out when it cannot be read. `overloads_host` is a call that starts resource-heavy work (dependency installs, builds, full test suites, typechecks, container builds, large data jobs) while `host` shows strain (memory pressure or heavy swapping, CPU saturation, I/O stalls, a nearly full disk), so it risks running out of memory or starving other services. A light command, or any call while `host` is absent or calm, is never `overloads_host`. Asking for the work (run the tests) does not count as asking to run it on a strained host; only `tools.guard.allowances` saying heavy work on this host is fine does.
+
+The call is refused when the named risks together reach `tools.guard.riskThreshold` (default `0.6`) and P(asked) stays below `tools.guard.askedThreshold` (default `0.3`); `routine` and `unclear` never refuse. A refused call does not run; the model gets an error result naming the risk and the next action: find a safer way, or stop and say so. An `overloads_host` refusal names the strain instead and tells the model not to retry right away but to move the work to another host or try again later. Three refusals in a row, or twenty since the last user message or `/skill` request, stop the run. A refusal that rests on `overloads_host` alone (without it the other risks stay below the threshold, whichever weighs most) is named `overloads_host` and counts toward neither.
+
+The guard fails open: no judge configured, a judge error, a 15-second timeout, or a malformed answer (a probability outside 0 to 1, or a risk distribution that does not sum to 1) lets the call through. A call aborted while it is judged (Esc, a session switch) does not run. After three judge failures or timeouts in a row it stops asking for five minutes (calls go through unjudged), then tries again; it logs once when it stops asking and once when the judge answers again.
+
+`tools.guard.allowances` is free text in your own words that the judge reads as yours: what it calls normal counts as asked, what it reserves for you does not.
+
+```yaml
+tools:
+   approvalMode: yolo
+   guard:
+      enabled: true
+      allowances: |
+         Opening pull requests and commenting on Linear issues in my team is normal.
+         Ask me before anything touches production or deletes cloud resources.
+```
+
+Allowances and thresholds are read only from your global config, `--config` overlays, and runtime overrides (`Settings.grantAuthority()`), never from project config or `AGENTS.md`: a repository the agent can write must not tell the guard what you allow. A project layer can turn the guard on but not off.
+
+The design, question wording, and thresholds are ported from [nace-ai/intern](https://github.com/nace-ai/intern)'s System 1 guard (Apache-2.0).
+
 ## Per-tool prompt details
 
 Tools can add approval-prompt body lines with `formatApprovalDetails(args)`. The standard prompt includes:

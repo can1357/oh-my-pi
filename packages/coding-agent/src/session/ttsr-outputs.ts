@@ -7,13 +7,31 @@
 import * as path from "node:path";
 import type { AgentTool } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, ToolCall } from "@oh-my-pi/pi-ai";
-import { isRecord } from "@oh-my-pi/pi-utils";
+import { isRecord, logger } from "@oh-my-pi/pi-utils";
 import type { TtsrMatchContext, TtsrOutput } from "../export/ttsr";
 
 /** Tool surface TTSR reads: identity plus the optional matcher hooks. */
-export type TtsrTool = Pick<AgentTool, "name" | "customWireName" | "matcherPaths" | "matcherDigest" | "matcherEntries">;
+export type TtsrTool = Pick<
+	AgentTool,
+	"name" | "customWireName" | "matcherPaths" | "matcherDigest" | "matcherEntries" | "matcherSections"
+>;
 
 type MatcherEntries = readonly { path: string; digest: string }[];
+
+/** Hooks {@link TtsrToolInspector} calls on a tool; a throw from one is isolated, see {@link TtsrToolInspector}. */
+export type TtsrMatcherHook = "matcherPaths" | "matcherDigest" | "matcherEntries" | "matcherSections";
+
+/** Told once per tool and hook that threw, with what it threw. */
+export type TtsrHookErrorHandler = (toolName: string, hook: TtsrMatcherHook, error: unknown) => void;
+
+/** What each matcher hook answers. */
+interface MatcherHookResults {
+	matcherPaths: readonly string[] | undefined;
+	matcherDigest: string | undefined;
+	matcherEntries: MatcherEntries | undefined;
+	matcherSections: readonly { path: string; text: string }[] | undefined;
+}
+type MatcherHookResult<H extends TtsrMatcherHook> = MatcherHookResults[H];
 
 /** Hook results and context for one arguments object; each `{ value }` is set once computed. */
 interface ArgumentsInspection {
@@ -67,10 +85,20 @@ function sameLeaves(a: readonly unknown[], b: readonly unknown[]): boolean {
 	return true;
 }
 
-/** Resolves tool calls against live tool definitions and the session cwd. */
+/**
+ * Resolves tool calls against live tool definitions and the session cwd.
+ *
+ * Matcher hooks are optional precision: a hook that throws (a native addon that predates a field
+ * the hook reads, say) counts as absent, so its call is still matched and gated, on its serialized
+ * arguments and the paths they name, instead of the throw escaping into the stream or the gate and
+ * failing the tool call. That coarser view can miss a file-globbed rule, so each failure goes to
+ * `onHookError` once per tool and hook, for the session to report loudly.
+ */
 export class TtsrToolInspector {
 	readonly #tools: () => readonly TtsrTool[];
 	readonly #cwd: () => string;
+	readonly #onHookError: TtsrHookErrorHandler | undefined;
+	readonly #reportedHookErrors = new Set<string>();
 	/**
 	 * Streaming providers re-parse a call's arguments only as its JSON grows, so one
 	 * arguments object spans many deltas; hooks are pure in their arguments, so
@@ -80,9 +108,10 @@ export class TtsrToolInspector {
 	/** Per-file contexts derived from one (immutable) base context. */
 	readonly #perFileContexts = new WeakMap<TtsrMatchContext, { cwd: string; byPath: Map<string, TtsrMatchContext> }>();
 
-	constructor(tools: () => readonly TtsrTool[], cwd: () => string) {
+	constructor(tools: () => readonly TtsrTool[], cwd: () => string, onHookError?: TtsrHookErrorHandler) {
 		this.#tools = tools;
 		this.#cwd = cwd;
+		this.#onHookError = onHookError;
 	}
 
 	/** Match context for a (possibly still streaming) tool call. */
@@ -109,7 +138,7 @@ export class TtsrToolInspector {
 	digest(toolCall: ToolCall | undefined): string | undefined {
 		if (!toolCall) return undefined;
 		const inspection = this.#inspect(toolCall);
-		inspection.digest ??= { value: inspection.tool?.matcherDigest?.(toolCall.arguments ?? {}) };
+		inspection.digest ??= { value: this.#callHook(inspection.tool, "matcherDigest", toolCall.arguments ?? {}) };
 		return inspection.digest.value;
 	}
 
@@ -118,7 +147,7 @@ export class TtsrToolInspector {
 		if (!toolCall) return undefined;
 		const inspection = this.#inspect(toolCall);
 		if (!inspection.entries) {
-			const entries = inspection.tool?.matcherEntries?.(toolCall.arguments ?? {});
+			const entries = this.#callHook(inspection.tool, "matcherEntries", toolCall.arguments ?? {});
 			inspection.entries = { value: entries && entries.length > 0 ? entries : undefined };
 		}
 		return inspection.entries.value;
@@ -168,6 +197,41 @@ export class TtsrToolInspector {
 		return outputs;
 	}
 
+	/**
+	 * What a gate judges about one tool call before it runs. A tool reporting per-file sections
+	 * (multi-file edits) is judged per file: each added-line digest and each file's section of the
+	 * call, under that file alone, so a file-scoped gate sees what the call deletes, moves or removes
+	 * there and nothing of the other files. Else its outputs as above and, when those are per-file
+	 * digests, the whole call once more under every file it touches.
+	 */
+	gateOutputs(toolCall: ToolCall): TtsrOutput[] {
+		const entries = this.entries(toolCall);
+		const context = this.matchContext(toolCall, 0);
+		const sections = this.#callHook(this.#inspect(toolCall).tool, "matcherSections", toolCall.arguments ?? {});
+		if (sections && sections.length > 0) {
+			const outputs = entries ? this.#toolCallOutputs(toolCall, 0) : [];
+			for (const section of sections) {
+				// A section that is only added lines was judged as its digest.
+				if (entries?.some(entry => entry.path === section.path && entry.digest === section.text)) continue;
+				outputs.push({
+					content: section.text,
+					context: this.perFileContext(context, section.path),
+					subject: `\`${toolCall.name}\` call on \`${section.path}\``,
+				});
+			}
+			return outputs;
+		}
+		const outputs = this.#toolCallOutputs(toolCall, 0);
+		if (!entries) return outputs;
+		const args = toolCall.arguments;
+		outputs.push({
+			content: typeof args === "string" ? args : JSON.stringify(args ?? {}),
+			context,
+			subject: `\`${toolCall.name}\` call`,
+		});
+		return outputs;
+	}
+
 	#toolCallOutputs(toolCall: ToolCall, contentIndex: number): TtsrOutput[] {
 		const context = this.matchContext(toolCall, contentIndex);
 		const entries = this.entries(toolCall);
@@ -200,9 +264,29 @@ export class TtsrToolInspector {
 		return inspection;
 	}
 
+	#callHook<H extends TtsrMatcherHook>(tool: TtsrTool | undefined, hook: H, args: unknown): MatcherHookResult<H> {
+		const fn = tool?.[hook] as ((args: unknown) => MatcherHookResult<H>) | undefined;
+		if (!tool || !fn) return undefined;
+		try {
+			return fn.call(tool, args);
+		} catch (error) {
+			const key = `${tool.name}\0${hook}`;
+			if (!this.#reportedHookErrors.has(key)) {
+				this.#reportedHookErrors.add(key);
+				logger.warn("TTSR matcher hook threw; matching the call on its arguments instead", {
+					tool: tool.name,
+					hook,
+					error: error instanceof Error ? error.message : String(error),
+				});
+				this.#onHookError?.(tool.name, hook, error);
+			}
+			return undefined;
+		}
+	}
+
 	#filePaths(toolCall: ToolCall, tool: TtsrTool | undefined): string[] | undefined {
 		const args = toolCall.arguments ?? {};
-		const toolPaths = tool?.matcherPaths?.(args);
+		const toolPaths = this.#callHook(tool, "matcherPaths", args);
 		if (toolPaths && toolPaths.length > 0) {
 			const normalized = toolPaths.flatMap(filePath => this.#normalizePathCandidates(filePath));
 			if (normalized.length > 0) return Array.from(new Set(normalized));

@@ -5,6 +5,7 @@
 ### Added
 
 - `Agent.continue()` accepts `firstRequestEffort` to use a different supported effort for one inference without changing the configured effort for subsequent tool rounds.
+- `AgentTool.matcherSections(args)` returns each touched file's section of a multi-file payload, so pre-execution TTSR gates judge each file on its own ([#19893](https://github.com/can1357/oh-my-pi/pull/19893) by [@Xytronix](https://github.com/Xytronix)).
 
 ### Fixed
 

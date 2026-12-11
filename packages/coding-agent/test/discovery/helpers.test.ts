@@ -1,7 +1,8 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import * as path from "node:path";
 import { clearCache } from "@oh-my-pi/pi-coding-agent/capability/fs";
-import { loadFilesFromDir } from "@oh-my-pi/pi-coding-agent/discovery/helpers";
+import { buildRuleFromMarkdown, createSourceMeta, loadFilesFromDir } from "@oh-my-pi/pi-coding-agent/discovery/helpers";
+import { TtsrManager } from "@oh-my-pi/pi-coding-agent/export/ttsr";
 import { parseFrontmatter, TempDir } from "@oh-my-pi/pi-utils";
 import { writeFiles } from "../helpers/tcodingagen30-discovery-context";
 
@@ -40,6 +41,39 @@ Body content`,
 			frontmatter,
 			body: "Body content",
 		});
+	});
+});
+
+describe("rule gate frontmatter", () => {
+	test("a rule file with gate: before registers as a gate that blocks when unjudged", () => {
+		const rule = buildRuleFromMarkdown(
+			"no-rm.md",
+			"---\nquestion: Does the command delete files?\ngate: before\nonJudgeError: block\n---\nNever delete files.",
+			"no-rm.md",
+			createSourceMeta("test", "no-rm.md", "project"),
+		);
+		const manager = new TtsrManager({});
+
+		expect(rule).toMatchObject({ gate: "before", onJudgeError: "block" });
+		expect(manager.addRule(rule)).toBe(true);
+		expect(manager.hasGateRules()).toBe(true);
+		expect(manager.hasJudgedRules()).toBe(false);
+	});
+
+	test("unsupported gate and onJudgeError values leave an after-output judged rule", () => {
+		const rule = buildRuleFromMarkdown(
+			"no-rm.md",
+			"---\nquestion: Does the command delete files?\ngate: after\nonJudgeError: maybe\n---\nNever delete files.",
+			"no-rm.md",
+			createSourceMeta("test", "no-rm.md", "project"),
+		);
+		const manager = new TtsrManager({});
+
+		expect(rule.gate).toBeUndefined();
+		expect(rule.onJudgeError).toBeUndefined();
+		expect(manager.addRule(rule)).toBe(true);
+		expect(manager.hasGateRules()).toBe(false);
+		expect(manager.hasJudgedRules()).toBe(true);
 	});
 });
 
