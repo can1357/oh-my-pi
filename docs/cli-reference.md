@@ -290,10 +290,10 @@ omp -p --no-tools --output-schema schema.json "Classify this change: $(git diff)
 | Status | Meaning |
 | ------ | ------- |
 | `0` | A valid result was printed (in `permissive` mode it may still violate the schema; stderr says so). |
-| `1` | `--max-time` stopped a turn or the wait for background jobs, or a turn failed, as for any print run; also a refused command or a persistence failure after a valid result, which is still printed. |
+| `1` | `--max-time` stopped a turn or the wait for background jobs, a turn failed, or a deliberate stop (Esc, an extension's `ctx.abort()`), as for any print run; also a refused command or a persistence failure after a valid result, which is still printed. |
 | `2` | Usage error, including an unreadable or invalid schema. |
 | `3` | `--max-cost` stopped the run. |
-| `4` | The run ended without a valid result, even if a command was refused or persistence failed too: no `yield` in time, a `yield` with an error, a result that fails the schema (`permissive` accepts only what the `yield` tool let through after its retries), a `yield` outdated by a later background result or any new input after it (a steer, a follow-up) and never replaced, a model whose `yield` calls are rejected 6 times in a row, a startup that ends without running (no session to resume, a cancelled picker, a declined move), or a run that still has background work (jobs, subagents or pending results) with `async.printWake` off. |
+| `4` | The run ended without a valid result, even if a command was refused or persistence failed too: no `yield` in time, a `yield` with an error, a result that fails the schema (`permissive` accepts only what the `yield` tool let through after its retries), a `yield` outdated by a later background result or any new input after it (a steer, a follow-up) and never replaced, a model whose `yield` calls are rejected 6 times in a row, a startup that ends without running (bare `--resume` with no sessions, a cancelled picker, a declined move), or a run that still has background work (jobs, subagents or pending results) with `async.printWake` off. |
 
 `plan.defaultOnStartup` is ignored in print mode because there is no plan-review
 UI. Use `--plan-yolo` for unattended planning and implementation.
