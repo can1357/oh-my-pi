@@ -1104,6 +1104,44 @@ inventory(
 	APPEND_ONLY_TARGETS,
 );
 
+// A payload hook that puts an item first on every request, the first one included, only shifts the system prompt
+// blocks: the first request keeps the prefix, and a prompt change before the next goes as one appended item. A
+// chained platform request sends only the input after its anchor, which already starts with the hook's item.
+for (const role of ["user", "developer"] as const) {
+	inventory(
+		`${role} item a payload hook puts first from the first request`,
+		() => {
+			const front = { role, content: `A ${role} item the hook puts first.` };
+			const extension: ExtensionFactory = pi => {
+				pi.on("before_provider_request", event => {
+					const payload = event.payload;
+					if (!isRecord(payload) || !Array.isArray(payload.input)) return undefined;
+					if (payload.previous_response_id) return undefined;
+					return { ...payload, input: [front, ...payload.input] };
+				});
+			};
+			return {
+				count: 2,
+				customPrefix: true,
+				options: { extensions: [extension] },
+				async drive(fixture) {
+					await fixture.session.prompt("First turn.");
+					await changePersonality(fixture);
+					await fixture.session.prompt("After the setting changes.");
+				},
+				assert(requests, { session }) {
+					const [first, changed] = logical(requests);
+					expect(first!.input?.[0], "the first request's first item").toEqual(front);
+					expect(responsePrefixRecords(session), "the prefix records").toHaveLength(1);
+					expectPromptChange(first!, changed!, session, PRAGMATIC);
+					expectSequence([first!, changed!]);
+				},
+			};
+		},
+		APPEND_ONLY_TARGETS,
+	);
+}
+
 // A session whose every request keeps no prefix still binds its system prompt and every item it sent: even the idle
 // flush, which prunes a superseded read once the provider cache is cold, leaves it.
 inventory(

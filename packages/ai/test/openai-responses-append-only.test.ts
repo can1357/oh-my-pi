@@ -648,5 +648,38 @@ for (const baseUrl of [OPENAI, GATEWAY]) {
 				expect(records, "the next request starts the record").toMatchObject([{ systemPrompt: [SYSTEM] }]);
 			});
 		}
+
+		// A hook that inserts a developer item in front of every request, the exceptional ones included: each request,
+		// before and after the conversation keeps its prefix, sends the kept system items once and repeats the input.
+		for (const kind of ["MCP credentials", "a forced tool the host cannot name"] as const) {
+			test(`a hook's developer item in front: requests with ${kind} send the kept system items once`, async () => {
+				const credentials = kind === "MCP credentials";
+				const { sent, records, prompts, run } = harness(boundModel(baseUrl, true, credentials), undefined, [
+					tool(false),
+					INSPECT,
+				]);
+				const inserted = { role: "developer", content: "A developer item the hook inserts." };
+				const onPayload = (payload: unknown) => ({
+					...(payload as Body),
+					input: [inserted, ...inputOf(payload as Body)],
+				});
+				const exceptional: AppendOnlyOptions = credentials
+					? { onPayload, extraBody: { tools: [{ ...MCP_SERVER, authorization: "Bearer mcp-token" }] } }
+					: { onPayload, toolChoice: { type: "tool", name: INSPECT.name } };
+				const firstUser = user(FIRST, 1);
+				const nextUser = user(NEXT, 3);
+				const thirdUser = user("Third turn", 5);
+				const first = await run([firstUser], exceptional);
+				const second = await run([firstUser, first, nextUser], { onPayload });
+				const third = await run([firstUser, first, nextUser, second, thirdUser], exceptional);
+				await run([firstUser, first, nextUser, second, thirdUser, third, user("Fourth turn", 7)], { onPayload });
+				for (const [index, body] of sent.entries()) {
+					expect(copiesOf(body, SYSTEM), `request ${index + 1}'s kept system items`).toHaveLength(1);
+					if (index > 0) expectAppendedInput(sent[index - 1], body);
+				}
+				expect(prompts, "the system prompt the first request kept").toEqual([{ systemPrompt: [SYSTEM] }]);
+				expect(records, "the second request starts the record; the exceptional ones add none").toHaveLength(1);
+			});
+		}
 	});
 }
