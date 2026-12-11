@@ -16,7 +16,7 @@ import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-sessi
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { USER_INTERRUPT_LABEL } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { TempDir } from "@oh-my-pi/pi-utils";
+import { isRecord, TempDir } from "@oh-my-pi/pi-utils";
 import * as telemetryExport from "../../src/telemetry-export";
 import * as toolChoice from "../../src/utils/tool-choice";
 import { bareSessionOptions } from "../helpers/sdk-bare-session";
@@ -28,19 +28,9 @@ const SECTIONS_SCHEMA = {
 	required: ["a", "b"],
 };
 
-interface PrintedEvent {
-	type?: unknown;
-	toolName?: string;
-	data?: unknown;
-	result?: { details?: { data?: unknown } };
-}
-
-function printedEvents(stdout: string[]): PrintedEvent[] {
-	return stdout
-		.join("")
-		.split("\n")
-		.filter(line => line.length > 0)
-		.map((line): PrintedEvent => JSON.parse(line));
+/** The `output_schema_result` events among the JSON lines print mode wrote. */
+function resultEvents(stdout: string[]): unknown[] {
+	return Bun.JSONL.parse(stdout.join("")).filter(line => isRecord(line) && line.type === "output_schema_result");
 }
 
 const FORCED_YIELD: ToolChoice = { type: "function", name: "yield" };
@@ -156,11 +146,13 @@ describe("print mode with an output schema", () => {
 	])("streams only events in json mode and exits by the yield for %s", async (_name, data, code, results) => {
 		const mock = createMockModel({ handler: () => yieldCall(data) });
 		expect(await run(mock, { mode: "json" })).toBe(code);
-		const events = printedEvents(stdout);
-		expect(events.every(event => typeof event.type === "string")).toBe(true);
-		const yielded = events.findLast(event => event.type === "tool_execution_end" && event.toolName === "yield");
-		expect(yielded?.result?.details?.data).toEqual(data);
-		expect(events.filter(event => event.type === "output_schema_result")).toEqual(results);
+		const lines = Bun.JSONL.parse(stdout.join(""));
+		expect(lines.every(line => isRecord(line) && typeof line.type === "string")).toBe(true);
+		const yielded = lines.findLast(
+			line => isRecord(line) && line.type === "tool_execution_end" && line.toolName === "yield",
+		);
+		expect(yielded).toMatchObject({ result: { details: { data } } });
+		expect(resultEvents(stdout)).toEqual(results);
 	});
 
 	it("reports a result sent in sections as one assembled event in json mode", async () => {
@@ -173,10 +165,7 @@ describe("print mode with an output schema", () => {
 			],
 		});
 		expect(await run(mock, { mode: "json", schema: SECTIONS_SCHEMA })).toBe(0);
-		const events = printedEvents(stdout);
-		expect(events.filter(event => event.type === "output_schema_result")).toEqual([
-			{ type: "output_schema_result", data: { a: "1", b: "2" } },
-		]);
+		expect(resultEvents(stdout)).toEqual([{ type: "output_schema_result", data: { a: "1", b: "2" } }]);
 	});
 
 	it.each([
@@ -621,9 +610,7 @@ describe("print mode with an output schema", () => {
 	it("reports the result in json mode though a later /retry with nothing to retry exits 1", async () => {
 		const mock = createMockModel({ handler: () => yieldCall({ answer: "first" }) });
 		expect(await run(mock, { mode: "json", messages: ["/retry"] })).toBe(1);
-		expect(printedEvents(stdout).filter(event => event.type === "output_schema_result")).toEqual([
-			{ type: "output_schema_result", data: { answer: "first" } },
-		]);
+		expect(resultEvents(stdout)).toEqual([{ type: "output_schema_result", data: { answer: "first" } }]);
 	});
 
 	/** Runs a session whose first model turn starts a background job and answers with `first`; later turns answer with `later`. */
