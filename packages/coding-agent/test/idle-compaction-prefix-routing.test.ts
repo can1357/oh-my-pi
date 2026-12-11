@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
+import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import { convertMessageToLlm } from "@oh-my-pi/pi-agent-core/compaction";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -9,10 +10,11 @@ import {
 import { cfgCompaction } from "@oh-my-pi/pi-coding-agent/session/context-settings";
 import { IdleMaintenance } from "@oh-my-pi/pi-coding-agent/session/idle-maintenance";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { SHAKE_DELTA_TYPE } from "@oh-my-pi/pi-coding-agent/session/shake-delta";
 import {
 	IDLE_COMPACTION_MARKER_MESSAGE_TYPE,
 	isIdleCompactionMarkerInfo,
-} from "@oh-my-pi/pi-coding-agent/session/transcript/idle-compaction-marker";
+} from "@oh-my-pi/pi-coding-agent/session/compaction/labels";
 import { spotlightSessionAccess } from "@oh-my-pi/pi-coding-agent/spotlight/access";
 import { SpotlightClient } from "@oh-my-pi/pi-coding-agent/spotlight/client";
 import { assistantMessage, useSessionHarness, userMessage } from "./helpers/agent-session-8";
@@ -28,6 +30,7 @@ describe("prefix-aware idle compaction routing", () => {
 	const harness = useSessionHarness();
 	afterEach(() => {
 		harness.modelRegistry.authStorage.keys.removeRuntime("stencil");
+		harness.modelRegistry.authStorage.keys.removeRuntime("openai");
 		vi.useRealTimers();
 	});
 
@@ -100,10 +103,176 @@ describe("prefix-aware idle compaction routing", () => {
 		}
 	});
 
+	it("defers a cross-provider switch until the next user submission and cancels a switch back before submission", async () => {
+		const sessionManager = SessionManager.inMemory(harness.cwd);
+		sessionManager.appendMessage(userMessage("recent task"));
+		sessionManager.appendMessage(assistantMessage());
+		const { session } = harness.create({
+			sessionManager,
+			settings: {
+				"compaction.idleEnabled": true,
+				"compaction.idleMethodOrder": ["soft", "spotlight"],
+				"compaction.idleThresholdTokens": 1,
+				"compaction.idleTimeoutSeconds": 3600,
+			},
+		});
+		session.agent.replaceMessages(session.buildDisplaySessionContext().messages);
+		harness.modelRegistry.authStorage.keys.setRuntime("openai", "test-key");
+		harness.modelRegistry.authStorage.keys.setRuntime("stencil", "test-stencil-token");
+		vi.spyOn(session.agent, "prompt").mockResolvedValue(undefined);
+		const shake = vi.spyOn(session, "shake").mockResolvedValue({
+			mode: "elide",
+			toolResultsDropped: 1,
+			blocksDropped: 0,
+			tokensFreed: 100,
+			usedSpotlight: true,
+		});
+		const original = session.model!;
+		const other = getBundledModel("openai", "gpt-4o-mini")!;
+		await session.setModel(other);
+		await session.setModel(original);
+		await session.prompt("still on the original model");
+		expect(shake).not.toHaveBeenCalled();
+
+		await session.setModel(other);
+		await session.promptCustomMessage({ customType: "agent-notice", content: "system update", display: false });
+		await session.prompt("delegated continuation", { attribution: "agent" });
+		expect(shake).not.toHaveBeenCalled();
+		await session.prompt("new model followup");
+		expect(shake).toHaveBeenCalledTimes(1);
+		expect(shake).toHaveBeenCalledWith(
+			"elide",
+			expect.objectContaining({ useSpotlight: true, query: "new model followup" }),
+		);
+		await session.setModel(other);
+		await session.prompt("same model again");
+		expect(shake).toHaveBeenCalledTimes(1);
+	});
+
+	it("exposes and cancels pending cold-resume and model-switch compaction before submission", async () => {
+		const sessionManager = SessionManager.inMemory(harness.cwd);
+		sessionManager.appendMessage(userMessage("recent task"));
+		sessionManager.appendMessage(assistantMessage());
+		const { session } = harness.create({
+			sessionManager,
+			settings: {
+				"compaction.idleEnabled": true,
+				"compaction.idleMethodOrder": ["spotlight", "shake"],
+				"compaction.idleThresholdTokens": 1,
+				"compaction.idleTimeoutSeconds": 3600,
+				"compaction.spotlightTargetTokens": 80_000,
+			},
+		});
+		session.agent.replaceMessages(session.buildDisplaySessionContext().messages);
+		harness.modelRegistry.authStorage.keys.setRuntime("openai", "test-key");
+		harness.modelRegistry.authStorage.keys.setRuntime("stencil", "test-stencil-token");
+		vi.spyOn(session.agent, "prompt").mockResolvedValue(undefined);
+		const shake = vi.spyOn(session, "shake").mockResolvedValue({
+			mode: "elide",
+			toolResultsDropped: 1,
+			blocksDropped: 0,
+			tokensFreed: 100,
+			usedSpotlight: true,
+		});
+
+		const original = session.model!;
+		const other = getBundledModel("openai", "gpt-4o-mini")!;
+		expect(session.getPendingColdCompaction()).toBeUndefined();
+		expect(session.cancelPendingColdCompaction()).toBe(false);
+
+		// Switching to another model exposes spotlight with the configured target.
+		await session.setModel(other);
+		expect(session.getPendingColdCompaction()).toMatchObject({
+			method: "spotlight",
+			methods: ["spotlight", "shake"],
+			reason: "model-switch",
+			targetTokens: 80_000,
+		});
+
+		// Switching back to the original model clears the pending preview.
+		await session.setModel(original);
+		expect(session.getPendingColdCompaction()).toBeUndefined();
+
+		// Without Spotlight access, the preview falls back to shake.
+		vi.spyOn(session, "isSpotlightCompactionAvailable").mockReturnValue(false);
+		await session.setModel(other);
+		expect(session.getPendingColdCompaction()).toMatchObject({
+			method: "shake",
+			methods: ["shake"],
+			reason: "model-switch",
+			targetTokens: 80_000,
+		});
+
+		// Cancelling clears the pending preview and prevents the next user turn from compacting.
+		expect(session.cancelPendingColdCompaction()).toBe(true);
+		expect(session.getPendingColdCompaction()).toBeUndefined();
+		expect(session.cancelPendingColdCompaction()).toBe(false);
+		await session.prompt("send without shaking");
+		expect(shake).not.toHaveBeenCalled();
+
+		// A fresh switch afterwards arms it again and runs when left uncancelled.
+		await session.setModel(original);
+		expect(session.getPendingColdCompaction()).toMatchObject({
+			method: "shake",
+			reason: "model-switch",
+			targetTokens: 80_000,
+		});
+		await session.prompt("run shake on this switch");
+		expect(shake).toHaveBeenCalledTimes(1);
+		expect(session.getPendingColdCompaction()).toBeUndefined();
+	});
+
+	it("surfaces and cancels pending cold-resume compaction on a resumed old session without any model switch", async () => {
+		const tenDaysAgo = Date.now() - 10 * 24 * 60 * 60_000;
+		const sessionManager = SessionManager.inMemory(harness.cwd);
+		sessionManager.appendMessage({ ...userMessage("old task"), timestamp: tenDaysAgo });
+		sessionManager.appendMessage(assistantMessage("old reply", { timestamp: tenDaysAgo + 1_000 }));
+		const { session } = harness.create({
+			sessionManager,
+			settings: {
+				"compaction.idleEnabled": true,
+				"compaction.idleMethodOrder": ["spotlight", "shake"],
+				"compaction.idleThresholdTokens": 1,
+				"compaction.idleTimeoutSeconds": 300,
+				"compaction.spotlightTargetTokens": 64_000,
+			},
+		});
+		session.agent.replaceMessages(session.buildDisplaySessionContext().messages);
+		harness.modelRegistry.authStorage.keys.setRuntime("stencil", "test-stencil-token");
+		vi.spyOn(session.agent, "prompt").mockResolvedValue(undefined);
+		const shake = vi.spyOn(session, "shake").mockResolvedValue({
+			mode: "elide",
+			toolResultsDropped: 1,
+			blocksDropped: 0,
+			tokensFreed: 100,
+			usedSpotlight: true,
+		});
+
+		// Immediately pending on the resumed old session before switching models.
+		expect(session.getPendingColdCompaction()).toMatchObject({
+			method: "spotlight",
+			methods: ["spotlight", "shake"],
+			reason: "idle-timeout",
+			targetTokens: 64_000,
+		});
+
+		// Cancelling suppresses the cold-resume pass on the next user turn.
+		expect(session.cancelPendingColdCompaction()).toBe(true);
+		expect(session.getPendingColdCompaction()).toBeUndefined();
+		await session.prompt("continue without compacting");
+		expect(shake).not.toHaveBeenCalled();
+	});
+
 	it("runs prefix-free idle compaction on cold resumption (passing followup query) and skips when cache is warm", async () => {
 		const twoHoursAgo = Date.now() - 2 * 60 * 60_000;
 		const sessionManager = SessionManager.inMemory(harness.cwd);
 		sessionManager.appendMessage({ ...userMessage("old task"), timestamp: twoHoursAgo });
+		sessionManager.appendMessage(
+			assistantMessage([{ type: "toolCall", id: "tc-1", name: "bash", arguments: { command: "list" } }], {
+				timestamp: twoHoursAgo + 500,
+				stopReason: "toolUse",
+			}),
+		);
 		sessionManager.appendMessage({
 			role: "toolResult",
 			toolCallId: "tc-1",
@@ -113,6 +282,7 @@ describe("prefix-aware idle compaction routing", () => {
 			timestamp: twoHoursAgo + 1_000,
 		});
 		sessionManager.appendMessage(assistantMessage("done with old task", { timestamp: twoHoursAgo + 2_000 }));
+		sessionManager.appendMessage({ ...userMessage("protected tail ".repeat(3_000)), timestamp: twoHoursAgo + 3_000 });
 
 		const { session } = harness.create({
 			sessionManager,
@@ -133,12 +303,23 @@ describe("prefix-aware idle compaction routing", () => {
 			throw new Error("stop-before-network");
 		};
 
-		const shakeSpy = vi.spyOn(session, "shake").mockResolvedValue({
-			mode: "elide",
-			toolResultsDropped: 1,
-			blocksDropped: 0,
-			tokensFreed: 400,
-			usedSpotlight: true,
+		const shakeSpy = vi.spyOn(session, "shake");
+		vi.spyOn(SpotlightClient.prototype, "rank").mockImplementation(async req => ({
+			scores: { followup: req.items.map(() => 0.1), state: req.items.map(() => 0.1) },
+			inputTokens: 100,
+			costUsd: 0,
+			ms: 1,
+			requestId: "cold-resume",
+		}));
+		const rendered: AgentMessage[] = [];
+		session.subscribe(event => {
+			if (
+				event.type === "message_start" &&
+				event.message.role === "custom" &&
+				event.message.customType === IDLE_COMPACTION_MARKER_MESSAGE_TYPE
+			) {
+				rendered.push(event.message);
+			}
 		});
 
 		const runUntilNetwork = async (text: string) => {
@@ -184,25 +365,29 @@ describe("prefix-aware idle compaction routing", () => {
 			}),
 		);
 
-		const markerEntry = sessionManager
+		const deltas = sessionManager
 			.getBranch()
-			.find(entry => entry.type === "custom_message" && entry.customType === IDLE_COMPACTION_MARKER_MESSAGE_TYPE);
-		expect(markerEntry).toBeDefined();
-		if (markerEntry?.type !== "custom_message") throw new Error("expected custom_message marker");
-		expect(markerEntry.display).toBe(true);
-		expect(markerEntry.excludeFromContext).toBe(true);
-		expect(isIdleCompactionMarkerInfo(markerEntry.details)).toBe(true);
-		if (isIdleCompactionMarkerInfo(markerEntry.details)) {
-			expect(markerEntry.details.method).toBe("spotlight");
-			expect(markerEntry.details.trigger).toBe("cold-resume");
-			expect(markerEntry.details.tokensFreed).toBe(400);
+			.filter(entry => entry.type === "custom" && entry.customType === SHAKE_DELTA_TYPE);
+		expect(deltas).toHaveLength(1);
+		const markers = session
+			.buildTranscriptSessionContext()
+			.messages.filter(m => m.role === "custom" && m.customType === IDLE_COMPACTION_MARKER_MESSAGE_TYPE);
+		expect(markers).toHaveLength(1);
+		const marker = markers[0]!;
+		if (marker.role !== "custom" || !isIdleCompactionMarkerInfo(marker.details)) {
+			throw new Error("expected shake marker");
 		}
-		// Display-only marker must never leak into provider LLM messages.
-		const liveMarker = session.messages.find(
-			m => m.role === "custom" && m.customType === IDLE_COMPACTION_MARKER_MESSAGE_TYPE,
-		);
-		expect(liveMarker).toBeDefined();
-		expect(convertMessageToLlm(liveMarker!)).toBeUndefined();
+		expect(marker).toMatchObject({
+			display: true,
+			excludeFromContext: true,
+			details: { method: "spotlight", trigger: "cold-resume" },
+		});
+		expect(marker.details.tokensFreed).toBeGreaterThan(0);
+		expect(rendered).toEqual([marker]);
+		expect(convertMessageToLlm(marker)).toBeUndefined();
+		expect(
+			session.messages.some(m => m.role === "custom" && m.customType === IDLE_COMPACTION_MARKER_MESSAGE_TYPE),
+		).toBe(false);
 	});
 
 	it("skips spotlight when Stencil auth or Spotlight privileges (403 waitlisted) are absent and advances cleanly to the next method", async () => {
