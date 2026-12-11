@@ -21,6 +21,13 @@ const SEQUENCE_FILE = "sequence";
 /** Statuses that refuse the request body itself; every other failure is retried. */
 const REJECTED_PAYLOAD_STATUSES = new Set([400, 413, 422]);
 
+/**
+ * Per destination directory, this process's delivery in flight (a drain's, or a direct send's that
+ * supersedes a snapshot); it settles without throwing. Shared by every outbox, since subagents'
+ * queues drain the destination their parent sends to.
+ */
+const deliveries = new Map<string, Promise<void>>();
+
 export interface RetainInput {
 	content: string;
 	context?: string;
@@ -217,7 +224,13 @@ export class HindsightOutbox {
 			const bodies: string[] = [];
 			try {
 				// The queue lock serializes publication, so this call's events follow every pending one, in item order.
-				let sequence = fresh.length > 0 ? await this.#reserveSequences(names, fresh.length) : 0;
+				let sequence =
+					fresh.length > 0
+						? await this.#reserveSequences(
+								names,
+								fresh.map(event => eventFile(event.id)),
+							)
+						: 0;
 				for (const event of fresh) {
 					const name = eventFile(event.id);
 					const file = path.join(this.#dir, name);
@@ -237,19 +250,28 @@ export class HindsightOutbox {
 	}
 
 	/**
-	 * Reserves `count` sequences, under the queue lock, by advancing the destination's record before any
-	 * event carrying them is written: a write that fails afterwards leaves a gap, never a reused number.
-	 * A missing or damaged record, or one with no room left, is rebuilt from the pending events.
+	 * Reserves sequences for the events named `added`, under the queue lock, by advancing the destination's
+	 * record before any of them is written: a write that fails afterwards leaves a gap, never a reused number.
+	 * The record also lists the events it numbered. A release before it numbers by scanning the pending
+	 * events and may share the outbox, so the pending events the record does not list are read; a missing
+	 * or damaged record, or one with no room left, is rebuilt from every pending event.
 	 */
-	async #reserveSequences(names: string[], count: number): Promise<number> {
-		const record = path.join(this.#dir, SEQUENCE_FILE);
+	async #reserveSequences(names: string[], added: string[]): Promise<number> {
+		const file = path.join(this.#dir, SEQUENCE_FILE);
+		const count = added.length;
 		const fits = (next: number) => isSequence(next) && next <= Number.MAX_SAFE_INTEGER - (count - 1);
-		let next = await readSequence(record);
+		const record = await readSequenceRecord(file);
+		let next: number;
 		// Only a damaged event holds a sequence this high; once a drain sends it, the rebuilt sequence starts over.
 		// The bound is checked without adding to `next`, which past 2^53 would round back into range.
-		if (next === undefined || !fits(next)) next = await scanSequence(this.#dir, names);
+		if (record === undefined || !fits(record.next)) next = await scanSequence(this.#dir, names);
+		else {
+			const unlisted = names.filter(name => !record.events.has(name));
+			next = Math.max(record.next, await scanSequence(this.#dir, unlisted));
+		}
 		if (!fits(next)) throw new Error("no safe integer sequence is left for this call's events");
-		await writeFileAtomically(record, String(next + count));
+		const events = [...new Set([...names, ...added])];
+		await writeFileAtomically(file, JSON.stringify({ next: next + count, events } satisfies SequenceRecord));
 		return next;
 	}
 
@@ -270,13 +292,14 @@ export class HindsightOutbox {
 			throw error;
 		}
 		for (const dir of destinations) {
-			const lease = tryAcquireFileLock(path.join(dir, "drain"));
+			const own = dir === this.#dir;
+			const lease = own && deliveries.has(dir) ? null : tryAcquireFileLock(path.join(dir, "drain"));
 			if (!lease) {
-				if (dir === this.#dir) result.busy = true;
+				if (own) result.busy = true;
 				continue;
 			}
 			try {
-				if (dir === this.#dir) await this.#deliver(result);
+				if (own) await this.deliverExclusively(() => this.#deliver(result));
 				else await this.#expire(dir, result);
 			} finally {
 				lease.release();
@@ -290,6 +313,27 @@ export class HindsightOutbox {
 			});
 		}
 		return result;
+	}
+
+	/**
+	 * Runs `deliver` once this process's delivery to the destination settles; drains starting meanwhile
+	 * defer as if contended. A direct send of a document a pending snapshot may also hold goes through
+	 * here: a drain in flight could otherwise overwrite it with that older snapshot. Another process's
+	 * drain stays best-effort (see {@link #current}).
+	 */
+	async deliverExclusively<T>(deliver: () => Promise<T>): Promise<T> {
+		for (let prior = deliveries.get(this.#dir); prior; prior = deliveries.get(this.#dir)) await prior;
+		const run = deliver();
+		const settled = run.then(
+			() => {},
+			() => {},
+		);
+		deliveries.set(this.#dir, settled);
+		try {
+			return await run;
+		} finally {
+			if (deliveries.get(this.#dir) === settled) deliveries.delete(this.#dir);
+		}
 	}
 
 	#event(call: RetainCall, item: RetainInput, index: number): OutboxEvent {
@@ -377,8 +421,7 @@ export class HindsightOutbox {
 		await this.#options.ensureBank();
 		for (const group of groups.values()) {
 			for (let start = 0; start < group.length; start += BATCH_SIZE) {
-				const batch = await this.#current(group.slice(start, start + BATCH_SIZE));
-				if (batch.length > 0 && !(await this.#deliverBatch(batch, result))) {
+				if (!(await this.#deliverBatch(group.slice(start, start + BATCH_SIZE), result))) {
 					result.kept = (await eventFiles(this.#dir)).length;
 					return;
 				}
@@ -390,6 +433,8 @@ export class HindsightOutbox {
 	 * Drops the transcript snapshots in `batch` that changed since this drain read them: a direct send
 	 * discarded one it delivered or superseded, or a newer snapshot replaced it. Sending it now would
 	 * overwrite that newer document with older turns; a replacement goes out with the next drain.
+	 * The lock is released before the request, so a direct send in another process can still land
+	 * first and be overwritten; in this process, {@link deliverExclusively} keeps them apart.
 	 */
 	async #current(batch: Pending[]): Promise<Pending[]> {
 		if (batch.every(({ event }) => event.documentId === undefined)) return batch;
@@ -401,8 +446,10 @@ export class HindsightOutbox {
 		return batch.filter((_, index) => unchanged[index]);
 	}
 
-	/** Returns false when a retryable failure should stop this drain. */
-	async #deliverBatch(batch: Pending[], result: DrainResult): Promise<boolean> {
+	/** Sends the still-current events of `batch`; returns false when a retryable failure should stop this drain. */
+	async #deliverBatch(read: Pending[], result: DrainResult): Promise<boolean> {
+		const batch = await this.#current(read);
+		if (batch.length === 0) return true;
 		const outcome = await this.#send(batch);
 		if (outcome === "accepted") {
 			await this.#acknowledge(batch);
@@ -541,16 +588,32 @@ async function removeIfUnchanged(file: string, body: string): Promise<void> {
 	if (await holds(file, body)) await fs.rm(file, { force: true });
 }
 
-/** The recorded next sequence, or undefined when the record is missing or not a decimal integer. */
-async function readSequence(record: string): Promise<number | undefined> {
+/** The destination's next sequence and the pending events numbered from the record. */
+interface SequenceRecord {
+	next: number;
+	events: string[];
+}
+
+/** The sequence record, or undefined when it is missing or damaged. */
+async function readSequenceRecord(file: string): Promise<{ next: number; events: Set<string> } | undefined> {
 	let text: string;
 	try {
-		text = await fs.readFile(record, "utf8");
+		text = await fs.readFile(file, "utf8");
 	} catch (error) {
 		if (isEnoent(error)) return undefined;
 		throw error;
 	}
-	return /^\d+$/.test(text) ? Number(text) : undefined;
+	let record: Partial<SequenceRecord> | null;
+	try {
+		record = JSON.parse(text);
+	} catch {
+		return undefined;
+	}
+	const events = record?.events;
+	if (!isSequence(record?.next) || !Array.isArray(events) || !events.every(name => typeof name === "string")) {
+		return undefined;
+	}
+	return { next: record.next, events: new Set(events) };
 }
 
 /**
