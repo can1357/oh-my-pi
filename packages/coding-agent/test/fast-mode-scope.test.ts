@@ -1,7 +1,7 @@
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "bun:test";
 import * as path from "node:path";
 import { Agent } from "@oh-my-pi/pi-agent-core";
-import type { Api, Model, ModelSpec, ProviderSessionState } from "@oh-my-pi/pi-ai";
+import type { Api, Model, ModelSpec, ProviderSessionState, ServiceTierByFamily } from "@oh-my-pi/pi-ai";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
@@ -45,7 +45,11 @@ describe("/fast targets the current model's service-tier family", () => {
 		return model;
 	}
 
-	function createSession(model: Model<Api>): AgentSession {
+	function createSession(
+		model: Model<Api>,
+		settings = Settings.isolated(),
+		serviceTierByFamily?: ServiceTierByFamily,
+	): AgentSession {
 		const agent = new Agent({
 			initialState: { model, systemPrompt: ["Test"], tools: [], messages: [] },
 		});
@@ -53,7 +57,8 @@ describe("/fast targets the current model's service-tier family", () => {
 		session = new AgentSession({
 			agent,
 			sessionManager: SessionManager.inMemory(),
-			settings: Settings.isolated(),
+			settings,
+			serviceTierByFamily,
 			modelRegistry,
 		});
 		session.subscribe(() => {});
@@ -167,11 +172,27 @@ describe("/fast targets the current model's service-tier family", () => {
 			serviceTiers,
 		});
 
-	it("refuses Ultrafast on a Codex model that does not advertise it", async () => {
+	it("falls back to Fast on a Codex model that advertises priority but not Ultrafast", () => {
 		const session = createSession(codexModel(["priority"]));
-		expect(session.setUltrafastMode(true)).toBe(false);
-		expect(session.serviceTierByFamily).toEqual({});
-		expect(session.isUltrafastModeEnabled()).toBe(false);
+		expect(session.setUltrafastMode(true)).toBe(true);
+		expect(session.serviceTierByFamily).toEqual({ openai: "ultrafast" });
+		expect(session.isUltrafastModeEnabled()).toBe(true);
+		const model = session.model;
+		expect(model && session.effectiveServiceTier(model)).toBe("priority");
+		expect(session.isFastModeActive()).toBe(true);
+	});
+
+	it("starts on Fast when the configured tier is Ultrafast but the model only offers Fast", () => {
+		// What the CLI seeds from `cfgTiers` for `tier.openai: ultrafast`.
+		const session = createSession(
+			codexModel(["priority"], "gpt-6.3-astra"),
+			Settings.isolated({ "tier.openai": "ultrafast" }),
+			{ openai: "ultrafast" },
+		);
+		expect(session.isFastModeEnabled()).toBe(true);
+		expect(session.isFastModeActive()).toBe(true);
+		const model = session.model;
+		expect(model && session.effectiveServiceTier(model)).toBe("priority");
 	});
 
 	it("refuses /fast on a Codex model whose discovered tiers omit priority", async () => {
@@ -186,7 +207,9 @@ describe("/fast targets the current model's service-tier family", () => {
 		expect(session.setFastMode(true)).toBe(true);
 		expect(session.serviceTierByFamily).toEqual({ openai: "priority" });
 		expect(session.isFastModeActive()).toBe(true);
-		expect(session.setUltrafastMode(true)).toBe(false);
+		// An empty list is "not reported": Ultrafast is never sent, so the selection degrades to Fast.
+		expect(session.setUltrafastMode(true)).toBe(true);
+		expect(session.serviceTierByFamily).toEqual({ openai: "ultrafast" });
 	});
 
 	it("clears Ultrafast when the session API disables fast service", async () => {
@@ -223,20 +246,29 @@ describe("/fast targets the current model's service-tier family", () => {
 		expect(session.serviceTierByFamily).toEqual({});
 	});
 
-	it("suggests Fast on priority-only Astra without silently selecting it", async () => {
+	it("drops /ultrafast to Fast on priority-only Astra instead of leaving the session untiered", async () => {
 		const session = createSession(codexModel(["priority"], "gpt-6.3-astra"));
 		const { result, outputs } = await runCommand(session, "/ultrafast");
+		expect(result).not.toMatchObject({ failed: true });
+		expect(outputs[0]).toBe("Ultrafast mode enabled.");
+		// The family keeps the stronger selection; the request carries the Fast fallback.
+		expect(session.serviceTierByFamily).toEqual({ openai: "ultrafast" });
+		expect(session.isFastModeActive()).toBe(true);
+		const model = session.model;
+		expect(model && session.effectiveServiceTier(model)).toBe("priority");
+
+		const legacy = await runCommand(session, "/fast ultra");
+		expect(legacy.result).not.toMatchObject({ failed: true });
+		expect(session.serviceTierByFamily).toEqual({ openai: "ultrafast" });
+	});
+
+	it("suggests /fast for /ultrafast on a family that only has Fast", async () => {
+		const session = createSession(claude);
+		const { result, outputs } = await runCommand(session, "/ultrafast");
 		expect(result).toMatchObject({ failed: true });
-		expect(outputs[0]).toContain("gpt-6.3-astra");
+		expect(outputs[0]).toContain("claude-sonnet-4-5");
 		expect(outputs[0]).toContain("/fast on");
 		expect(session.serviceTierByFamily).toEqual({});
-
-		await runCommand(session, "/fast on");
-		expect(session.isFastModeActive()).toBe(true);
-		const legacy = await runCommand(session, "/fast ultra");
-		expect(legacy.result).toMatchObject({ failed: true });
-		expect(legacy.outputs[0]).not.toContain("/fast on");
-		expect(session.serviceTierByFamily).toEqual({ openai: "priority" });
 	});
 
 	it("switches between distinct Fast and Ultrafast tiers and toggles each off", async () => {

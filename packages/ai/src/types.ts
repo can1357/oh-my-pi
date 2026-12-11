@@ -228,6 +228,12 @@ export function serviceTierFamily(model: ServiceTierModel): ServiceTierFamily | 
 /**
  * Reduce a per-family tier map to the single wire tier for `model` — the entry
  * for the model's family, or `undefined` when the model has no family.
+ *
+ * An `ultrafast` selection a model cannot send degrades to `priority` when that
+ * model realizes Fast (Codex models whose discovered tier list omits Ultrafast,
+ * GPT-6.3 Astra, a relay that advertises only Fast): a selection made on a
+ * supporting model keeps Fast when the session switches to one that lacks it,
+ * instead of leaving the turn untiered.
  */
 export function resolveModelServiceTier(
 	tiers: ServiceTierByFamily | null | undefined,
@@ -235,7 +241,10 @@ export function resolveModelServiceTier(
 ): ServiceTier | undefined {
 	if (!tiers) return undefined;
 	const family = serviceTierFamily(model);
-	return family ? tiers[family] : undefined;
+	if (!family) return undefined;
+	const tier = tiers[family];
+	if (tier !== "ultrafast" || shouldSendServiceTier(tier, model)) return tier;
+	return realizesPriorityServiceTier("priority", model) ? "priority" : tier;
 }
 
 /**

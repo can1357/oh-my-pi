@@ -8,6 +8,7 @@
 
 ### Fixed
 
+- `/ultrafast` and a configured `ultrafast` tier now fall back to Fast on a model that does not offer Ultrafast (such as GPT-6.3 Astra) instead of leaving the session untiered
 - rejected `/fast` and `/ultrafast` commands now fail instead of reporting success to ACP hosts
 - `/fast` and `/ultrafast` now update the model indicator in Tern without a redundant popup. Unsupported speeds show a warning instead, with `/fast on` suggested when available.
 

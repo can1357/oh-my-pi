@@ -995,9 +995,10 @@ export class ModelControls {
 	}
 
 	/**
-	 * Sets the OpenAI family to `ultrafast`. Enabling requires the
-	 * active model to realize it (first-party OpenAI, or a Codex model whose
-	 * discovery advertises the tier); otherwise the tier is left unchanged and
+	 * Sets the OpenAI family to `ultrafast`. Enabling requires the active model
+	 * to realize the tier (first-party OpenAI, or a Codex model whose discovery
+	 * advertises it) or at least the `priority` fallback the selection resolves
+	 * to on a model without Ultrafast; otherwise the tier is left unchanged and
 	 * `false` is returned. Disabling clears only an `ultrafast` selection.
 	 */
 	setUltrafastMode(enabled: boolean): boolean {
@@ -1006,10 +1007,10 @@ export class ModelControls {
 			if (this.#serviceTierByFamily.openai === "ultrafast") this.setServiceTierFamily("openai", undefined);
 			return true;
 		}
-		if (!model || serviceTierFamily(model) !== "openai" || !shouldSendServiceTier("ultrafast", model)) {
-			return false;
-		}
-		this.#rearmServiceTier(model, "ultrafast");
+		if (!model || serviceTierFamily(model) !== "openai") return false;
+		const realizesUltrafast = shouldSendServiceTier("ultrafast", model);
+		if (!realizesUltrafast && !realizesPriorityServiceTier("priority", model)) return false;
+		this.#rearmServiceTier(model, realizesUltrafast ? "ultrafast" : "priority");
 		this.setServiceTierFamily("openai", "ultrafast");
 		return true;
 	}
