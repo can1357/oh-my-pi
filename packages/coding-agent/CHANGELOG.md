@@ -17,6 +17,10 @@
 - When a hashline edit anchors on lines no read showed, the rejection prints the rows around them too and every shown row counts as read, so an edit off by a row or two applies on the resend; a header with no ops now names the op forms to put under it
 - `git://diff` and `git://commit` no longer drop patches on large files and automatically spill patches over 64 KiB to `local://<N>.log` ([#22496](https://github.com/can1357/oh-my-pi/pull/22496) by [@asuffield](https://github.com/asuffield)).
 
+### Changed
+
+- In npm installs, named services, JS eval kernels and the omp daemon each use 60–260 MB less committed memory and 70–230 MB less resident memory; sessions use the same as before ([#20121](https://github.com/can1357/oh-my-pi/pull/20121) by [@JustasMasiulis](https://github.com/JustasMasiulis))
+
 ### Fixed
 
 - The status line draws the auto thinking marker and the resolved level icon with a space between them instead of touching as one glyph ([#22512](https://github.com/can1357/oh-my-pi/pull/22512) by [@akainth015](https://github.com/akainth015))
