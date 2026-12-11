@@ -54,6 +54,11 @@ describe("reviewVerdict", () => {
 		expect(review?.summary).toEqual(SUMMARY);
 	});
 
+	it("falls back to a legacy verdict object the strict shape rejects", () => {
+		const legacy = { overall_correctness: "patch is correct", explanation: "fine", confidence: "high" };
+		expect(reviewVerdict([{ data: legacy }])?.summary).toBe(legacy as never);
+	});
+
 	it("shows no verdict for sections that omit the explanation and confidence", () => {
 		expect(
 			reviewVerdict([
