@@ -748,6 +748,7 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 		}
 		if (!this.#cipher && (encrypt || sealedRows)) {
 			this.#cipher = await loadCredentialCipher({ create: encrypt });
+			if (this.#cipher && sealedRows) this.#backfillCredentialIdentityKeys("sealed");
 		}
 		this.#encrypt = encrypt && this.#cipher !== undefined;
 		if (options.encrypt === false && sealedRows && this.#cipher) this.#unseal(this.#cipher);
@@ -1175,7 +1176,8 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 			this.#createAuthCredentialBlockCompatibilityObjects();
 		}
 		this.#createAuthChangeTrackingObjects();
-		this.#backfillCredentialIdentityKeys();
+		// Sealed rows wait for `unlock()`: before it loads the key they would read as unopenable.
+		this.#backfillCredentialIdentityKeys(this.#cipher ? "all" : "plaintext");
 		// Rewriting an already-current version row is a no-op write transaction
 		// on every boot; only persist when the recorded version actually changes.
 		if (recordedVersion !== AUTH_SCHEMA_VERSION && schemaVersion <= AUTH_SCHEMA_VERSION) {
@@ -1740,21 +1742,22 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 		}
 	}
 
-	#backfillCredentialIdentityKeys(): void {
+	#backfillCredentialIdentityKeys(rows: "plaintext" | "sealed" | "all"): void {
+		const saltFilter = { plaintext: " AND salt IS NULL", sealed: " AND salt IS NOT NULL", all: "" }[rows];
 		const selectRowsStmt = this.#db.prepare(
-			"SELECT id, provider, credential_type, data, salt, disabled_cause, identity_key FROM auth_credentials WHERE credential_type = 'oauth' AND identity_key IS NULL ORDER BY id ASC",
+			`SELECT id, provider, credential_type, data, salt, disabled_cause, identity_key FROM auth_credentials WHERE credential_type = 'oauth' AND identity_key IS NULL${saltFilter} ORDER BY id ASC`,
 		);
-		let rows: AuthRow[];
+		let pending: AuthRow[];
 		try {
-			rows = (selectRowsStmt.all() as AuthRow[]).map(row => this.#reveal(row));
+			pending = (selectRowsStmt.all() as AuthRow[]).map(row => this.#reveal(row));
 		} finally {
 			selectRowsStmt.finalize();
 		}
-		if (rows.length === 0) return;
+		if (pending.length === 0) return;
 
 		let updateIdentity: Statement | null = null;
 		try {
-			for (const row of rows) {
+			for (const row of pending) {
 				const identityKey = resolveRowCredentialIdentityKey(row.provider, row);
 				// Rows whose identity cannot be derived stay NULL; writing NULL over
 				// NULL would just burn a write transaction on every boot.
