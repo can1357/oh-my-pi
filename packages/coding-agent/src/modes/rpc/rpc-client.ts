@@ -355,7 +355,7 @@ export class RpcClient {
 	#subagentEventListeners = new Set<RpcSubagentEventListener>();
 	#availableCommandsUpdateListeners = new Set<RpcAvailableCommandsUpdateListener>();
 	#btwDeltaListeners = new Set<(frame: RpcBtwDeltaFrame) => void>();
-	#btwRecordListeners = new Set<(record: RpcBtwHistoryRecord) => void>();
+	#btwRecordListeners = new Set<(record: RpcBtwHistoryRecord, inject?: string) => void>();
 	#promptResultListeners = new Set<RpcPromptResultListener>();
 	#sessionSettledListeners = new Set<RpcSessionSettledListener>();
 	#liveListeners = new Set<RpcLiveListener>();
@@ -680,8 +680,11 @@ export class RpcClient {
 		return () => this.#btwDeltaListeners.delete(listener);
 	}
 
-	/** Subscribe to `btw_record` frames: a side question's full record on every lifecycle change. */
-	onBtwRecord(listener: (record: RpcBtwHistoryRecord) => void): () => void {
+	/**
+	 * Subscribe to `btw_record` frames: a side question's full record on every lifecycle change,
+	 * plus the steering prompt parsed from a completed `inject` turn's `<inject>` block.
+	 */
+	onBtwRecord(listener: (record: RpcBtwHistoryRecord, inject?: string) => void): () => void {
 		this.#btwRecordListeners.add(listener);
 		return () => this.#btwRecordListeners.delete(listener);
 	}
@@ -1213,9 +1216,15 @@ export class RpcClient {
 	/**
 	 * Ask a side question (`/btw`), or a follow-up in topic `recordId`. Resolves with the
 	 * running record; the answer streams via {@link onBtwDelta} and {@link onBtwRecord}.
+	 * With `inject`, the turn drafts a steering prompt for the main session in an `<inject>` block.
 	 */
-	async btw(question: string, recordId?: string): Promise<RpcBtwHistoryRecord> {
-		const response = await this.#send({ type: "btw", question, ...(recordId === undefined ? {} : { recordId }) });
+	async btw(question: string, recordId?: string, inject?: boolean): Promise<RpcBtwHistoryRecord> {
+		const response = await this.#send({
+			type: "btw",
+			question,
+			...(recordId === undefined ? {} : { recordId }),
+			...(inject === undefined ? {} : { inject }),
+		});
 		return this.#getData<{ record: RpcBtwHistoryRecord }>(response).record;
 	}
 
@@ -1705,7 +1714,7 @@ export class RpcClient {
 		}
 
 		if (isRpcBtwRecordFrame(data)) {
-			for (const listener of this.#btwRecordListeners) listener(data.record);
+			for (const listener of this.#btwRecordListeners) listener(data.record, data.inject);
 			return;
 		}
 

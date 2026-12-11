@@ -1,4 +1,4 @@
-import { describe, expect, it } from "bun:test";
+import { describe, expect, it, vi } from "bun:test";
 import { once } from "node:events";
 import * as fs from "node:fs";
 import * as net from "node:net";
@@ -6,6 +6,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { touchHookEnv } from "@oh-my-pi/pi-coding-agent/eval/touch-hook/env";
 import { touchHookDir } from "@oh-my-pi/pi-coding-agent/eval/touch-hook/stage";
+import { getAgentDir, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
 
 // Probe a missing byte name: even Unix filesystems that forbid non-UTF-8 names can run this.
 const js = `const fs = require("node:fs");
@@ -307,3 +308,24 @@ with open(rooted, "wb") as f: f.write(b"written")`;
 		expect(after).toBe("written");
 	},
 );
+
+// Windows refuses to rename over a file another process holds open (#21819).
+it("keeps the hook file a concurrent call published when the rename over it is refused", async () => {
+	const temp = TempDir.createSync("@omp-touch-hook-stage-");
+	const previousAgentDir = getAgentDir();
+	setAgentDir(temp.path());
+	const rename = vi.spyOn(fs.promises, "rename").mockImplementation(async (_staging, target) => {
+		await Bun.write(String(target), "published by a concurrent call");
+		throw Object.assign(new Error("EPERM: operation not permitted, rename"), { code: "EPERM" });
+	});
+	try {
+		const dir = await touchHookDir();
+		expect(rename).toHaveBeenCalled();
+		expect(fs.readdirSync(dir).filter(name => name.endsWith(".tmp"))).toEqual([]);
+		expect(fs.readFileSync(path.join(dir, "sitecustomize.py"), "utf8")).toBe("published by a concurrent call");
+	} finally {
+		rename.mockRestore();
+		setAgentDir(previousAgentDir);
+		temp.removeSync();
+	}
+});

@@ -85,9 +85,11 @@ import type { KeyId } from "../../config/keybindings/key-id";
 import type { logger as PiLogger } from "@oh-my-pi/pi-utils";
 import type { KeybindingsManager } from "../../config/keybindings/keybindings";
 import type { ComposerDecorator, SubmitTransform } from "../../ui/composer/composer";
+import type { VimMode } from "../../ui/composer/vim";
 import type { ComposerShape } from "../../ui/styles/composer/shapes";
 import type { CodeReviewAnnotation, TextReviewAnnotation } from "../custom-commands/bundled/annotate/annotation-types";
 export type { ComposerDecoration, ComposerDecorator, SubmitTransform } from "../../ui/composer/composer";
+export type { VimMode } from "../../ui/composer/vim";
 export type {
 	ComposerChromeContext,
 	ComposerRowContext,
@@ -158,6 +160,7 @@ import type {
 	TurnStartEvent,
 } from "../shared-events";
 import type { SessionControlContext } from "../session-handler-types";
+import type { Skill } from "../skills";
 import type { SlashCommandInfo } from "../slash-commands";
 import type { TerminalLaunchRequest, TerminalLaunchResult } from "../../subprocess/terminal-launch";
 
@@ -328,6 +331,16 @@ export type ExtensionCustomFactory<T> = (
 /** A key handler on the built-in composer: true takes the key before the composer's own bindings. */
 export type ExtensionComposerKeyHandler = (key: KeyEvent) => boolean;
 
+/** The composer's Vim state, the inputs of the built-in `vim` status-line segment. */
+export interface ExtensionComposerVimState {
+	/** The Vim mode; null when Vim is off (`tui.vimMode`). */
+	mode: VimMode | null;
+	/** The half-typed Vim command (`2d`, `"a`); empty when none or without Vim. */
+	pending: string;
+	/** Lines the Visual selection spans; 0 outside Visual modes. */
+	selectedLines: number;
+}
+
 /**
  * Hooks on the built-in composer (the prompt editor). They replace the old custom editor
  * components: extensions shape, decorate and intercept the one composer instead of replacing it.
@@ -344,6 +357,13 @@ export interface ExtensionComposerHooks {
 	 * `undefined` restores the user's configured shape.
 	 */
 	setShape(id: string | undefined, paddingX?: number): void;
+	/** The current Vim state (mode null when Vim is off). */
+	vimState(): ExtensionComposerVimState;
+	/**
+	 * Call `listener` with the new state whenever the Vim mode, pending command or Visual selection
+	 * changes (Vim toggled off reports mode null); not called for the current state. Returns its removal.
+	 */
+	onVimChange(listener: (state: ExtensionComposerVimState) => void): () => void;
 }
 
 /** Wrap the current autocomplete provider with additional behavior (pi-compatible). */
@@ -911,6 +931,22 @@ export interface ExtensionContext {
 	 */
 	getPendingPlanReview(): PlanReviewRequestedEvent | undefined;
 	/**
+	 * Answer a pending tool approval (see `tool_approval_requested`) as if the user picked `answer` in
+	 * its dialog; the host's dialog closes and the user is told an extension answered. `session` and
+	 * grant answers apply exactly as from the dialog (session approval, `always-ask-cached` grants).
+	 * First answer wins: false when the call is not pending (unknown, already answered, aborted, or not
+	 * `answerable`) or the prompt does not offer `answer` (no `session` label, or a grant scope it does not list).
+	 * An answer given while the call's turn is being aborted is discarded and the call fails closed, even when
+	 * this returned true. Once `tool_approval_resolved` has reported an approval, a later abort does not rewrite
+	 * it: `approved` reports the answer, and the call's tool result shows the abort.
+	 */
+	resolveToolApproval(approvalId: string, answer: ExtensionApprovalAnswer): boolean;
+	/**
+	 * Tool approvals still awaiting an answer, oldest first, as `tool_approval_requested` reported them,
+	 * including the live `signal`: an extension that connects mid-prompt can still cancel its remote work.
+	 */
+	getPendingToolApprovals(): ToolApprovalRequestedEvent[];
+	/**
 	 * Open the interactive plan review on the newest plan file, like `/plan-review`, while the
 	 * session is idle. True once a review is awaiting an answer (an already-open review is kept,
 	 * not replaced), without waiting for a choice. False, without aborting anything or showing
@@ -939,6 +975,21 @@ export interface ExtensionContext {
 	isProjectTrusted(): boolean;
 	/** Get the current effective system prompt. */
 	getSystemPrompt(): string[];
+	/**
+	 * The session's skills, read-only and live: reflects reloads and re-pointing. Skills hidden from
+	 * the listing (frontmatter `hide`, `skills.manualSkills`, {@link hideSkill}) are included.
+	 */
+	readonly skills: readonly Readonly<Skill>[];
+	/**
+	 * Hide skill `name` (exact name) from the system prompt's `<skills>` listing and the skill notices,
+	 * for this session only (not persisted). The skill stays loadable: `/skill:<name>` and
+	 * `skill://<name>` still work. Subagents spawned afterwards inherit it as hidden. Before the
+	 * first message the system prompt is rebuilt at once; mid-session the prompt stays byte-stable
+	 * (cache-safe) and the change shows from its next rebuild.
+	 */
+	hideSkill(name: string): Promise<void>;
+	/** Undo {@link hideSkill}; mid-session the skill notice announces the skill again. */
+	unhideSkill(name: string): Promise<void>;
 
 	/** Run a /btw-style side turn without appending to history or executing tool calls.
 	 * Pass tools: false to omit tool definitions; existing context/provider hooks still run.
@@ -1496,22 +1547,54 @@ export interface InputEvent {
 // Tool Events
 // ============================================================================
 
+/**
+ * A tool call is waiting for approval. `prompt` is the approval dialog's own text and choices, so an
+ * extension can relay it elsewhere (another device, a chat) and answer with `ctx.resolveToolApproval(event.approvalId, answer)`.
+ * The prompt stays open until the first answer: the host's dialog or an extension, whichever comes first.
+ * `tool_approval_resolved` and the host dialog wait until every handler of this event returns, so
+ * handlers should hand long work (a remote round-trip) off rather than await it; a resolve made inside
+ * a handler answers the call before any dialog opens. Only `answerable` calls take an extension's answer.
+ */
 export interface ToolApprovalRequestedEvent {
 	type: "tool_approval_requested";
 	sessionId: string;
+	/**
+	 * Unique to this approval within the runner; pass it to `ctx.resolveToolApproval`. Unlike `toolCallId`
+	 * (the provider's), it never repeats across concurrent agent loops sharing the runner.
+	 */
+	approvalId: string;
 	toolCallId: string;
 	toolName: string;
 	reason?: string;
 	approvalMode: ApprovalMode;
+	/** The rendered prompt: `session` and `grants` list the answers besides `once`/`deny` that this call accepts. */
+	prompt: ExtensionApprovalPrompt;
+	/** True when the call carries provider safety checks (listed at the end of `prompt.full`). */
+	safetyChecks: boolean;
+	/**
+	 * Aborts when the call is aborted (Esc, a session switch). The call then stops waiting on handlers and the
+	 * approval closes: hand it to remote work so it stops too. Absent when the call has no abort signal.
+	 */
+	signal?: AbortSignal;
+	/**
+	 * Whether `ctx.resolveToolApproval` can answer this call. False when only the host can: a host without a
+	 * UI (the call fails closed), provider safety checks, or a prompt raised by `tools.restrictedFolders`.
+	 */
+	answerable: boolean;
 }
 
 export interface ToolApprovalResolvedEvent {
 	type: "tool_approval_resolved";
 	sessionId: string;
+	/** The `approvalId` of the `tool_approval_requested` event this resolves. */
+	approvalId: string;
 	toolCallId: string;
 	toolName: string;
+	/** The answer: true when approved. A call aborted after an approval still reports `true`; its tool result shows the abort. */
 	approved: boolean;
 	reason?: string;
+	/** `extension` when `ctx.resolveToolApproval` gave the answer; `local` for the host's dialog, an abort or a headless refusal. */
+	by: "local" | "extension";
 }
 
 /** Stable ids for the interactive plan review's choices; labels may change (keep's label carries a token count). */
@@ -1577,9 +1660,9 @@ export type SessionModeRequest =
 	| { mode: "loop"; action: "enter"; prompt?: string; limit?: LoopLimitConfig; condition?: LoopConditionConfig }
 	| { mode: "loop"; action: "exit" };
 
-/** Detached snapshot of the built-in session modes. `paused` states come from the slash commands or a goal pause. */
+/** Detached snapshot of the built-in session modes. */
 export interface SessionModeState {
-	plan: { status: "inactive" | "active" | "paused"; planFilePath?: string };
+	plan: { status: "inactive" | "active"; planFilePath?: string };
 	vibe: { status: "inactive" | "active" };
 	goal: { status: "inactive" | "active" | "paused"; objective?: string; tokenBudget?: number };
 	loop: { status: "inactive" | "active" | "paused" };
@@ -2436,7 +2519,8 @@ export interface ProviderConfig extends Pick<
 	/**
 	 * Async factory that fetches the live model list from the provider endpoint.
 	 * Runs through the same SQLite model-cache as built-in providers (keyed by
-	 * provider name, default 24 h TTL). Receives the resolved API key (undefined
+	 * provider name): a successful roster is reused for two hours, a failed or partial
+	 * one is retried after five minutes. Receives the resolved API key (undefined
 	 * when unauthenticated). When combined with `models`, the static models remain as fallbacks
 	 * alongside the live catalog.
 	 */
@@ -2612,6 +2696,8 @@ export interface ExtensionContextActions {
 	getContextUsage: () => ContextUsage | undefined;
 	compact: (instructionsOrOptions?: string | CompactOptions) => Promise<void>;
 	getSystemPrompt: () => string[];
+	getSkills: () => readonly Skill[];
+	setSkillHidden: (name: string, hidden: boolean) => Promise<void>;
 	runEphemeralTurn?: (options: EphemeralTurnOptions) => Promise<EphemeralTurnResult>;
 	startLive?: (options: ExtensionLiveStartOptions) => Promise<ExtensionLiveSession>;
 }

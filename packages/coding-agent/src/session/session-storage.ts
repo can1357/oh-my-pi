@@ -581,6 +581,9 @@ const sessionLeases = new Map<string, { lease: FileLockHandle; holders: number; 
 
 const TEST_SESSION_OWNERS_DIR_ENV = "PI_TEST_SESSION_OWNERS_DIR";
 
+/** Suffix of the draft marker written beside a claimed session's lease. */
+const DRAFT_MARKER_SUFFIX = ".draft.json";
+
 /**
  * A test run never touches the real state dir for session ownership leases:
  * bun test processes use one per-user directory in the OS temp dir. It is
@@ -719,8 +722,15 @@ export function findActiveSessionDraft(affected: (cwd: string) => boolean): stri
 		throw error;
 	}
 	for (const name of names) {
-		if (!name.endsWith(".draft.json")) continue;
+		if (!name.endsWith(DRAFT_MARKER_SUFFIX)) continue;
 		const file = path.join(dir, name);
+		try {
+			// The marker's basename is the lease path's basename, including hashed IDs.
+			// A dead owner can leave a stale or partially written marker; don't open it.
+			if (!isFileLockHeld(file.slice(0, -DRAFT_MARKER_SUFFIX.length))) continue;
+		} catch {
+			// An indeterminate probe must not let a move proceed past a live draft.
+		}
 		try {
 			const draft: { id?: unknown; cwd?: unknown; directories?: unknown } = JSON.parse(
 				fs.readFileSync(file, "utf-8"),
@@ -1438,7 +1448,7 @@ export class FileSessionStorage implements SessionStorage {
 			try {
 				lease = tryAcquireSessionLease(sessionId);
 				if (lease && draftCwd !== undefined) {
-					const marker = `${sessionLeasePath(sessionId, true)}.draft.json`;
+					const marker = `${sessionLeasePath(sessionId, true)}${DRAFT_MARKER_SUFFIX}`;
 					fs.mkdirSync(path.dirname(marker), { recursive: true, mode: 0o700 });
 					try {
 						fs.writeFileSync(

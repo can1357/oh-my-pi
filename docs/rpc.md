@@ -79,9 +79,9 @@ For an oversized `agent_end` in either version, the encoder first removes the le
 
 Legacy clients may ignore the added ready fields and remain on v1. In v1, an oversized response becomes `success: false` with `error: "RPC response exceeded the transport limit"`; oversized events may have strings, arrays, or object fields elided. If a v2 logical frame exceeds 64 MiB after terminal-frame compaction, responses receive the same overflow error, other events produce `rpc_frame_error`, and `agent_end` falls back to an empty `messages` array plus `messageCount`. Large history APIs should use pagination rather than depending on arbitrarily large logical frames.
 
-Output goes directly to stdout while the reader keeps up. Under backpressure, the server spills pending bytes to a private temporary file and drains it in 64 KiB blocks, preserving frame order. This limits queued output memory at the cost of disk I/O and temporary disk usage, which can grow until the reader catches up. The file is removed when the backlog drains or the process shuts down. Output or spool failures are logged, dispose the session, and exit with code `1`.
+Output goes directly to stdout while the reader keeps up. Under backpressure, the server spills pending bytes to private temporary files and drains them in 64 KiB blocks, preserving frame order. At most **128 MiB** of undelivered output is spooled; a reader that keeps draining is never cut off however much output passes through, because each spool file stops taking appends at 16 MiB and is removed once delivered. A frame that would take the undelivered backlog past the limit is not written: the spool is removed and output fails instead of silently dropping protocol events. While the backlog lasts, consecutive `text_delta`, `thinking_delta`, and `toolcall_delta` updates of the same content block (in the session's `message_update` frames and in `subagent_event` payloads) are merged into one `message_update` whose `delta` is their concatenation and whose `message`/`partial` snapshots are the latest, so the spool does not store a full snapshot per token. Merging never crosses another frame of the same stream or any non-delta frame; updates of different streams (the session's message, each subagent) may arrive reordered relative to each other. The files are also removed when the process shuts down. Output or spool failures are logged, dispose the session, and exit with code `1`.
 
-Clients MUST continue reading stdout after closing stdin. Normal EOF and extension-requested shutdown wait for pending output delivery; a client that keeps its stdout pipe open without reading can delay exit indefinitely.
+Clients MUST keep reading stdout, including after closing stdin. Normal EOF and extension-requested shutdown wait for pending output delivery as long as the reader keeps accepting it; once no write completes for **30 seconds**, delivery fails (exit code `1`). The deadline applies only to output delivery at shutdown, not to active output, accepted commands or session disposal.
 
 ### Outbound frame categories (stdout)
 
@@ -330,7 +330,7 @@ they typed past it. Feedback tunes the engine's learned state.
 
 ### Side questions
 
-- `{ id?, type: "btw", question: string, recordId?: string }` → `data: { record: BtwHistoryRecord }`
+- `{ id?, type: "btw", question: string, recordId?: string, inject?: boolean }` → `data: { record: BtwHistoryRecord }`
 - `{ id?, type: "btw_cancel", recordId?: string }` → `data: { cancelled: boolean }`
 - `{ id?, type: "get_btw_history" }` → `data: { records: BtwHistoryRecord[] }`
 
@@ -1195,6 +1195,18 @@ text with no tool use. The question and answer are never added to the
 transcript; they are checkpointed in the session's BTW history sidecar, which
 the TUI `/btw` history reads too. With `recordId`, the question is a follow-up
 in that topic and its earlier turns are replayed as context.
+
+With `inject: true`, the turn asks the model, like the TUI's `btw.inject`
+setting, to draft a steering prompt for the main session in one
+`<inject>…</inject>` block when the question calls for one. The flag applies
+to that `btw` call only; set it on each follow-up that should keep asking.
+When such a turn completes with a closed, non-blank block, its `btw_record`
+frame carries the block's text in `inject`, formatted exactly as the TUI sends
+it; send it to the main session with `prompt` or `steer`.
+
+```json
+{ "type": "btw_record", "record": { "id": "1596…", "answer": "Fix the build first.\n<inject>Pause the refactor and fix the failing build first.</inject>", "status": "complete", … }, "inject": "Pause the refactor and fix the failing build first." }
+```
 
 ```ts
 type BtwStatus = "running" | "complete" | "cancelled" | "error" | "interrupted";

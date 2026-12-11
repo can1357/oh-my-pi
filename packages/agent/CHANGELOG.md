@@ -2,6 +2,18 @@
 
 ## [Unreleased]
 
+## [19.4.4] - 2026-12-04
+
+### Added
+
+- `AgentLoopConfig.getPruneToolDescriptions` resolves description pruning for each provider call ([#21651](https://github.com/can1357/oh-my-pi/pull/21651) by [@akhosravian](https://github.com/akhosravian))
+
+### Fixed
+
+- Setting `Agent.pruneToolDescriptions` during a run applies to the next provider call, so a mid-run model switch sends that model's tool descriptions ([#21651](https://github.com/can1357/oh-my-pi/pull/21651) by [@akhosravian](https://github.com/akhosravian))
+
+## [19.4.2] - 2026-12-03
+
 ### Breaking Changes
 
 - Tool calls in the same assistant message now start concurrently. `AgentTool.concurrency` and `resolveToolConcurrency` have been removed. Tools that depend on earlier calls should replace `ctx.toolCall.earlierEffectsSettled` with `ctx.toolCall.earlierSettled(matches)`. It waits for all matching earlier calls to finish, never rejects, and returns `undefined` if none match.

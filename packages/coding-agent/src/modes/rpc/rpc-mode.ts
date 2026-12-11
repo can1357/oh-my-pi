@@ -15,6 +15,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { ImageContent, Model } from "@oh-my-pi/pi-ai";
+import { OAuthError } from "@oh-my-pi/pi-ai/error";
 import { getOAuthProviders, isLoginListed } from "@oh-my-pi/pi-ai/oauth";
 import { toolWireSchema } from "@oh-my-pi/pi-ai/utils/schema";
 import { routedModelsAreEqual } from "@oh-my-pi/pi-catalog/models";
@@ -73,7 +74,8 @@ import {
 	resolveResumeTarget,
 } from "../../session/session-listing";
 import { probeSessionLeases } from "../../session/session-storage";
-import { SKILL_PROMPT_MESSAGE_TYPE, USER_INTERRUPT_LABEL } from "../../session/messages";
+import { USER_INTERRUPT_LABEL } from "../../session/messages";
+import { createSkillPromptMessage } from "../skill-command";
 import { executeAcpBuiltinSlashCommand } from "../../slash-commands/acp-builtins";
 import { buildAvailableSlashCommands } from "../../slash-commands/available-commands";
 import { listLogoutAccounts, logoutCredential } from "../../slash-commands/helpers/logout";
@@ -100,7 +102,7 @@ import { RpcGoalController } from "./rpc-goal";
 import { DEFAULT_MODEL_PICKER_LIMIT, RpcModelPicker } from "./rpc-model-picker";
 import { RpcDictationBridge, type RpcDictationControllerFactory } from "./rpc-dictation";
 import { RpcLiveBridge, type RpcLiveSessionFactory } from "./rpc-live";
-import { RpcOutputWriter } from "./rpc-output";
+import { RpcOutputWriter, streamDeltaOf } from "./rpc-output";
 import {
 	RpcExtensionUserMessageTracker,
 	RpcPromptResults,
@@ -283,7 +285,6 @@ export type RpcSkillCommandResult = { agentInvoked: true };
 
 export interface RpcSkillInvocation extends SkillPromptInput {
 	skill: Skill;
-	queueChipText: string;
 }
 
 /**
@@ -293,11 +294,11 @@ export interface RpcSkillInvocation extends SkillPromptInput {
  */
 export function resolveRpcSkillInvocation(session: RpcSkillCommandSession, text: string): RpcSkillInvocation | null {
 	if (!session.skillsSettings?.enableSkillCommands) return null;
-	const parsed = parseSkillInvocation(text);
+	const parsed = parseSkillInvocation(text, [text]);
 	if (!parsed) return null;
-	const skill = session.skills.find(candidate => candidate.name === parsed.name);
-	if (!skill) return null;
-	return { skill, args: parsed.args, prompt: parsed.prompt, queueChipText: text };
+	const { name, ...input } = parsed;
+	const skill = session.skills.find(candidate => candidate.name === name);
+	return skill ? { skill, ...input } : null;
 }
 
 /**
@@ -316,16 +317,11 @@ export async function runRpcSkillCommand(
 	images?: ImageContent[],
 ): Promise<boolean> {
 	const built = prebuilt ?? (await session.buildUserSkillPrompt(invocation.skill, invocation));
-	return session.promptCustomMessage(
-		{
-			customType: SKILL_PROMPT_MESSAGE_TYPE,
-			content: images?.length ? [{ type: "text", text: built.message }, ...images] : built.message,
-			display: true,
-			details: built.details,
-			attribution: "user",
-		},
-		{ streamingBehavior, queueChipText: invocation.queueChipText, onPromptAdmitted },
-	);
+	return session.promptCustomMessage(createSkillPromptMessage(built, images), {
+		streamingBehavior,
+		queueChipText: built.details.prompt,
+		onPromptAdmitted,
+	});
 }
 
 /**
@@ -359,7 +355,8 @@ export async function dispatchRpcSkillPrompt(input: {
 	// only after the in-flight submission survives the currentness check.
 	const loaded = await loadSkillPrompt(invocation.skill, input.session);
 	if (input.isCurrent && !(await input.isCurrent())) return "cancelled";
-	const built = input.session.renderUserSkillPrompt(loaded.skill, invocation, loaded.body);
+	const built = await input.session.renderUserSkillPrompt(loaded.skill, invocation, loaded.body);
+	if (input.isCurrent && !(await input.isCurrent())) return "cancelled";
 	// A failure before admission still resolves this wait (without rejecting this
 	// call) — reportPromptResult already routed it to onError and a failed prompt_result.
 	await watchAndReportPromptResult({
@@ -1720,8 +1717,11 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			supportsBashExcludeFromContext: true,
 		}),
 	);
+	const encodeFrames = (frame: object) => frameEncoder.encodeFrames(frame);
 	const output = (obj: RpcResponse | RpcExtensionUIRequest | object) => {
-		outputWriter.write(frameEncoder.encodeFrames(obj));
+		const delta = streamDeltaOf(obj, encodeFrames);
+		if (delta) outputWriter.writeDelta(delta);
+		else outputWriter.write(frameEncoder.encodeFrames(obj));
 		if (isRecord(obj) && obj.type === "response" && obj.command === "negotiate_protocol" && obj.success === true)
 			frameEncoder.setProtocolVersion(2);
 	};
@@ -3158,9 +3158,10 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 						},
 						onPrompt: async prompt => {
 							if (prompt.secret) {
-								throw new Error(
+								throw new OAuthError(
 									`Provider '${command.providerId}' requires secret input, ` +
 										"which is not supported in RPC mode. Use the terminal UI to log in.",
+									{ kind: "configuration", provider: command.providerId },
 								);
 							}
 							if (!authEmitted && !prompt.riskAcknowledgement) {
@@ -3216,7 +3217,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			// =================================================================
 
 			case "btw": {
-				const record = await btw.ask(command.question, command.recordId);
+				const record = await btw.ask(command.question, command.recordId, command.inject === true);
 				return success(id, "btw", { record });
 			}
 

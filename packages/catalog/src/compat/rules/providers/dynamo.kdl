@@ -1,0 +1,20 @@
+// Provider-wire compat for the "dynamo" serving frontend (NVIDIA Dynamo's
+// OpenAI frontend). Rules-only: custom providers select it with models.yml
+// `type: dynamo`.
+
+provider "dynamo" {
+	endpoint-type "engine" {
+		// The frontend's liveness body; it fronts other engines, so this beats their cards.
+		detect get="/live" json-key="message" json-equals="Service is live"
+		// `context_window` is optional on frontend cards; `/live` covers the rest.
+		detect owned-by="nvidia" entry-has="context_window"
+	}
+	on-api "openai-completions" {
+		sampling-parameters "temperature" "top_p" "top_k"
+		// The frontend renders the chat template itself and accepts the
+		// `thinking`, `enable_thinking`, and `reasoning_effort` template kwargs;
+		// unknown top-level fields fail with HTTP 501, so every switch rides
+		// `chat_template_kwargs`.
+		thinking-format "chat-template"
+	}
+}

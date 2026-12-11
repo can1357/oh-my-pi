@@ -1,12 +1,21 @@
-import { describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { streamAnthropic } from "@oh-my-pi/pi-ai/providers/anthropic";
 import { parseCopilotUsageFrame } from "@oh-my-pi/pi-ai/providers/github-copilot-billing";
 import { streamOpenAICompletions } from "@oh-my-pi/pi-ai/providers/openai-completions";
 import { streamOpenAIResponses } from "@oh-my-pi/pi-ai/providers/openai-responses";
 import { resolveOpenAIRequestSetup } from "@oh-my-pi/pi-ai/providers/openai-shared";
 import type { Context } from "@oh-my-pi/pi-ai/types";
-import { rememberCopilotTokenBilling } from "@oh-my-pi/pi-catalog/wire/github-copilot";
+import {
+	rememberCopilotTokenBilling,
+	resetCopilotTokenBillingForTesting,
+} from "@oh-my-pi/pi-catalog/wire/github-copilot";
 import { captureFetch, copilotModel, jsonResponse, sse } from "./helpers/tai10-copilot";
+
+// The billing-mode map is process-wide and other files write to it. Forget only the tokens this file uses,
+// so each test starts and ends without their learned modes and other files' entries stay put.
+const COPILOT_TOKENS_USED_HERE = ["ghu_credits_test_token", "ghu_bare_env_token"];
+beforeEach(() => resetCopilotTokenBillingForTesting(...COPILOT_TOKENS_USED_HERE));
+afterEach(() => resetCopilotTokenBillingForTesting(...COPILOT_TOKENS_USED_HERE));
 
 const row = (token_type: string, token_count: number, cost_per_batch: number) => ({
 	batch_size: 1_000_000,
@@ -60,7 +69,7 @@ describe("parseCopilotUsageFrame", () => {
 describe("Responses: copilot_usage on response.completed", () => {
 	const completed = (provider: string, terminal: Record<string, unknown>) =>
 		streamOpenAIResponses(responsesModel(provider), context, {
-			apiKey: "ghu_test",
+			apiKey: "ghu_credits_test_token",
 			fetch: respond(() =>
 				sse([
 					{
@@ -99,7 +108,7 @@ describe("Responses: copilot_usage on response.completed", () => {
 		// Responses reports tokens only on the terminal event, so the dropped reply carries none.
 		const ids = { item_id: "msg_1", output_index: 0, content_index: 0 };
 		const result = await streamOpenAIResponses(responsesModel(), context, {
-			apiKey: "ghu_test",
+			apiKey: "ghu_credits_test_token",
 			fetch: respond(() =>
 				sse([
 					{
@@ -145,7 +154,7 @@ function messagesStream(messageDelta: Record<string, unknown>): Response {
 }
 
 const endTurn = { type: "message_delta", delta: { stop_reason: "end_turn" }, usage: { output_tokens: 103 } };
-const claudeReply = (response: () => Response, apiKey = "ghu_test") =>
+const claudeReply = (response: () => Response, apiKey = "ghu_credits_test_token") =>
 	streamAnthropic(copilotModel({ api: "anthropic-messages", id: "claude-sonnet-5.5" }), context, {
 		apiKey,
 		fetch: respond(response),
@@ -183,7 +192,7 @@ describe("premium-request estimate follows the account's billing mode", () => {
 		["keeps it on a request-billed account even when the reply carries a frame", false, true, 1],
 		["keeps it while the billing mode is unknown", undefined, true, 1],
 	] as const)("%s", async (_name, tokenBasedBilling, framed, premium) => {
-		const apiKey = JSON.stringify({ token: "ghu_test", tokenBasedBilling });
+		const apiKey = JSON.stringify({ token: "ghu_credits_test_token", tokenBasedBilling });
 		const result = await claudeReply(
 			() => messagesStream(framed ? { ...endTurn, copilot_usage: COPILOT_USAGE } : endTurn),
 			apiKey,
@@ -197,7 +206,7 @@ describe("premium-request estimate follows the account's billing mode", () => {
 		for (const model of [responsesModel(), completionsModel()]) {
 			const estimate = (tokenBasedBilling: boolean) =>
 				resolveOpenAIRequestSetup(model, {
-					apiKey: JSON.stringify({ token: "ghu_test", tokenBasedBilling }),
+					apiKey: JSON.stringify({ token: "ghu_credits_test_token", tokenBasedBilling }),
 					messages: context.messages,
 				}).copilotPremiumRequests;
 			expect(estimate(true)).toBeUndefined();
@@ -230,7 +239,7 @@ describe("Chat Completions on Copilot (endpoint never captured, not marked repor
 			{ id, choices: [], copilot_usage: COPILOT_USAGE },
 		];
 		const output = await streamOpenAICompletions(completionsModel(), context, {
-			apiKey: "ghu_test",
+			apiKey: "ghu_credits_test_token",
 			fetch: respond(() => sse(chunks, true)),
 		}).result();
 

@@ -4035,7 +4035,7 @@ mod tests {
 			(&["-A0", "b", "-", "abc"], "(standard input):b\n--\nabc:b\n", "(standard input)"),
 		] {
 			let fs = omp_vfs::Fs::native().mount_file(root.join(failed), failing());
-			let argv = std::iter::once("grep").chain(args.iter().copied()).map(str::to_owned);
+			let argv = std::iter::once("grep").chain(args.iter().copied()).map(OsString::from);
 			let mut invocation = Invocation::new(argv.collect(), root.clone(), fs);
 			let (mut out, mut err) = (tempfile::tempfile().unwrap(), tempfile::tempfile().unwrap());
 			invocation.stdio = [

@@ -287,8 +287,10 @@ export function convertMessageToLlm(message: AgentMessage): Message | undefined 
 	}
 
 	switch (message.role) {
-		case "user":
-			return { ...message, attribution: message.attribution ?? "user" };
+		case "user": {
+			const { richText: _richText, ...user } = message;
+			return { ...user, attribution: user.attribution ?? "user" };
+		}
 		case "developer":
 			return { ...message, attribution: message.attribution ?? "agent" };
 		case "assistant":

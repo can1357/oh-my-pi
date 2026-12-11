@@ -24,7 +24,19 @@ const direct = { platform: "darwin" as const, wsl: false, tmuxPassthrough: true 
 
 describe("terminal identity", () => {
 	it.each([
-		[{ KITTY_WINDOW_ID: "1", TERM_PROGRAM: "WezTerm" }, "kitty"],
+		// Kitty started from a WezTerm shell keeps WezTerm's TERM_PROGRAM; Zed started from Kitty resets TERM.
+		[{ KITTY_WINDOW_ID: "1", TERM: "xterm-kitty", TERM_PROGRAM: "WezTerm" }, "kitty"],
+		[{ KITTY_WINDOW_ID: "1", TERM: "xterm-256color", TERM_PROGRAM: "zed" }, "alacritty"],
+		[{ KITTY_WINDOW_ID: "1", TERM: "xterm-256color" }, "kitty"],
+		[{ KITTY_WINDOW_ID: "1", TERM_PROGRAM: "tmux", TMUX: "/tmp/t,1,0", TERM: "tmux-256color" }, "kitty"],
+		// An unrecognized TERM_PROGRAM owns the PTY; markers leaked from the launching emulator don't count.
+		[{ TERM_PROGRAM: "Hyper", GHOSTTY_RESOURCES_DIR: "/x", TERM: "xterm-256color" }, "base"],
+		[{ TERM_PROGRAM: "Apple_Terminal", WEZTERM_PANE: "0", TERM: "xterm-256color" }, "base"],
+		[{ TERM_PROGRAM: "Tabby", ITERM_SESSION_ID: "w0", TERM: "xterm-256color" }, "base"],
+		[{ TERM_PROGRAM: "mintty", VSCODE_PID: "1", TERM: "xterm-256color" }, "base"],
+		[{ TERM_PROGRAM: "Hyper", KITTY_WINDOW_ID: "1", TERM: "xterm-256color" }, "base"],
+		[{ TERM_PROGRAM: "tmux", TMUX: "/tmp/t,1,0", GHOSTTY_RESOURCES_DIR: "/x" }, "ghostty"],
+		[{ TERM: "screen-256color", STY: "1.pts", WEZTERM_PANE: "0" }, "wezterm"],
 		[{ GHOSTTY_RESOURCES_DIR: "/x" }, "ghostty"],
 		[{ WEZTERM_PANE: "0" }, "wezterm"],
 		[{ ITERM_SESSION_ID: "w0" }, "iterm2"],
@@ -35,6 +47,12 @@ describe("terminal identity", () => {
 		[{ TERM_PROGRAM: "rio", COLORTERM: "truecolor" }, "rio"],
 		[{ TERM_PROGRAM: "tern", TERM: "xterm-256color" }, "tern"],
 		[{ TERM_PROGRAM: "otty" }, "otty"],
+		[{ TERM_PROGRAM: "zed", TERM: "xterm-256color" }, "alacritty"],
+		[{ TERM_PROGRAM: "zed", GHOSTTY_RESOURCES_DIR: "/x" }, "alacritty"],
+		// Alacritty started from an iTerm2 shell keeps iTerm2's TERM_PROGRAM; iTerm2 started from Alacritty resets TERM.
+		[{ ALACRITTY_WINDOW_ID: "1", TERM: "alacritty", TERM_PROGRAM: "iTerm.app", ITERM_SESSION_ID: "w0" }, "alacritty"],
+		[{ ALACRITTY_WINDOW_ID: "1", TERM: "xterm-256color", TERM_PROGRAM: "iTerm.app" }, "iterm2"],
+		[{ TERM_PROGRAM: "WarpTerminal", WEZTERM_PANE: "0", VSCODE_PID: "1" }, "warp"],
 		[{ TERM: "monstar", COLORTERM: "truecolor" }, "monstar"],
 		[{ TERM: "xterm-rex", SSH_CONNECTION: "a 1 b 22" }, "rex"],
 		[{ TERM: "xterm-ghostty" }, "ghostty"],
@@ -63,6 +81,11 @@ describe("terminal identity", () => {
 		const caps = capabilitiesFromEnv(env, { ...direct, platform: "win32", id: detectTerminalId(env) });
 		expect(caps).toMatchObject({ truecolor: true, synchronizedOutput: true, hyperlinks: false, images: null });
 		expect(caps.emoji).toEqual({ vs16Wide: true, bareFits: false });
+	});
+
+	it("draws no images in a Zed terminal that inherited Ghostty's marker from the launching shell", () => {
+		const env = { TERM_PROGRAM: "zed", TERM: "xterm-256color", COLORTERM: "truecolor", GHOSTTY_RESOURCES_DIR: "/x" };
+		expect(capabilitiesFromEnv(env, { ...direct, id: detectTerminalId(env) }).images).toBeNull();
 	});
 
 	it("uses the attached tmux client's identity when the pane says tmux", () => {

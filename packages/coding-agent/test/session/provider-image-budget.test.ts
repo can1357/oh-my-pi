@@ -57,6 +57,8 @@ const XAI_OAUTH_MODEL = getBundledModel("xai-oauth", "grok-4.7");
 const CURSOR_CLAUDE_MODEL = getBundledModel("cursor", "claude-opus-5-high");
 const CURSOR_GPT_MODEL = getBundledModel("cursor", "gpt-5.5");
 const DEEPSEEK_MODEL = getBundledModel("deepseek", "deepseek-flash");
+const MINIMAX_M4_MODEL = getBundledModel("minimax", "MiniMax-M4");
+const MINIMAX_CN_M4_MODEL = getBundledModel("minimax-cn", "MiniMax-M4");
 const OPENROUTER_MUSE_MODEL = testModel(
 	"openrouter",
 	"openrouter",
@@ -268,6 +270,9 @@ describe("provider context image budgets", () => {
 		["Cursor's default route", getBundledModel("cursor", "default"), 20],
 		["the official DeepSeek API", DEEPSEEK_MODEL, 600],
 		["a DeepSeek proxy", rebase(DEEPSEEK_MODEL, "https://deepseek-proxy.example/v1"), 5],
+		["the official MiniMax API", MINIMAX_M4_MODEL, 200],
+		["MiniMax China via api.minimax.cn", rebase(MINIMAX_CN_M4_MODEL, "https://api.minimax.cn/anthropic"), 200],
+		["a MiniMax proxy", rebase(MINIMAX_M4_MODEL, "https://minimax-proxy.example/anthropic"), 5],
 		["Gemini on Devin", DEVIN_GEMINI_MODEL, 60],
 		["Gemini through a Devin gateway", DEVIN_GATEWAY_GEMINI_MODEL, 40],
 		["Claude on Devin", devinModel("claude-haiku-5-5"), 20],
@@ -282,6 +287,19 @@ describe("provider context image budgets", () => {
 		const clamped = clampProviderContextImageBytes(context, DEEPSEEK_MODEL);
 		expect(imageData(clamped)).toEqual([fourteenMegabytes, fourteenMegabytes]);
 		expect(textData(clamped)).toEqual(["image-0", omitted(), "image-1", "image-2"]);
+	});
+	it("drops the oldest images over MiniMax's 120 MB inline-image / 128 MB body budget on official endpoints only", () => {
+		const fiftyMegabytes = "A".repeat(50_000_000);
+		const context = ctx(seq(3, i => user([text(`image-${i}`), image(fiftyMegabytes)], i)));
+		const clamped = clampProviderContextImageBytes(context, MINIMAX_M4_MODEL);
+		expect(imageData(clamped)).toEqual([fiftyMegabytes, fiftyMegabytes]);
+		expect(textData(clamped)).toEqual(["image-0", omitted(), "image-1", "image-2"]);
+
+		const cnAlias = rebase(MINIMAX_CN_M4_MODEL, "https://api.minimax.cn/anthropic");
+		expect(imageData(clampProviderContextImageBytes(context, cnAlias))).toEqual([fiftyMegabytes, fiftyMegabytes]);
+
+		const proxied = rebase(MINIMAX_M4_MODEL, "https://minimax-proxy.example/anthropic");
+		expect(clampProviderContextImageBytes(context, proxied)).toBe(context);
 	});
 
 	it.each([

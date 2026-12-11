@@ -13,7 +13,7 @@ use super::{
 		ABORT_MARKER, BEGIN_PATCH_MARKER, CLIPBOARD_INTERLEAVED_SECTIONS, END_PATCH_MARKER,
 		json_quote,
 	},
-	parser::{is_unified_hunk_header, parse_patch},
+	parser::{ParseFailure, is_unified_hunk_header, parse_section_body},
 	tokenizer::{Token, Tokenizer, header_path_has_orphan_bracket},
 	types::{Cursor, Edit, FileOp, PasteTarget},
 };
@@ -98,6 +98,8 @@ struct RawSection {
 	interleaved: bool,
 	/// Some authored header for this path held a placeholder instead of a tag.
 	placeholder: bool,
+	/// First `diff` row (1-indexed) of each same-path section merged in.
+	boundaries:  Vec<u32>,
 }
 
 /// One target file section with a lazily memoized parsed body.
@@ -108,11 +110,19 @@ pub struct PatchSection {
 	pub diff:      String,
 	parsed:        OnceCell<Result<Parsed, String>>,
 	interleaved:   bool,
+	boundaries:    Vec<u32>,
 }
 impl PatchSection {
 	/// Construct a section from its authored path, optional tag, and body.
 	pub const fn new(path: String, file_hash: Option<String>, diff: String) -> Self {
-		Self { path, file_hash, diff, parsed: OnceCell::new(), interleaved: false }
+		Self {
+			path,
+			file_hash,
+			diff,
+			parsed: OnceCell::new(),
+			interleaved: false,
+			boundaries: Vec::new(),
+		}
 	}
 
 	fn from_raw(raw: RawSection) -> Self {
@@ -122,13 +132,20 @@ impl PatchSection {
 			diff:        raw.diff,
 			parsed:      OnceCell::new(),
 			interleaved: raw.interleaved,
+			boundaries:  raw.boundaries,
 		}
+	}
+
+	/// Parse this section's body without memoizing; a merged same-path
+	/// section's rows never continue the previous section's hunk.
+	pub fn parse_body(&self, streaming: bool) -> Result<Parsed, ParseFailure> {
+		parse_section_body(&self.diff, &self.boundaries, streaming)
 	}
 
 	/// Parse and memoize this section's body.
 	pub fn parse(&self) -> Result<&Parsed, EditError> {
 		let result = self.parsed.get_or_init(|| {
-			let mut parsed = parse_patch(&self.diff).map_err(|error| error.to_string())?;
+			let mut parsed = self.parse_body(false).map_err(|error| error.to_string())?;
 			if self.interleaved && has_clipboard_edit(&parsed.edits) {
 				return Err(CLIPBOARD_INTERLEAVED_SECTIONS.to_string());
 			}
@@ -199,6 +216,7 @@ impl PatchSection {
 			diff:        self.diff.clone(),
 			parsed:      OnceCell::new(),
 			interleaved: self.interleaved,
+			boundaries:  self.boundaries.clone(),
 		};
 		if let Some(parsed) = self.parsed.get() {
 			let _ = next.parsed.set(parsed.clone());
@@ -350,6 +368,7 @@ fn parse_header_line(line: &str, cwd: Option<&Path>) -> Result<Option<RawSection
 			diff: String::new(),
 			interleaved: false,
 			placeholder: false,
+			boundaries: Vec::new(),
 		}));
 	}
 	if let Some(recovered) = recover_header(trimmed, cwd) {
@@ -386,6 +405,7 @@ fn recover_header(line: &str, cwd: Option<&Path>) -> Option<RawSection> {
 		diff: String::new(),
 		interleaved: false,
 		placeholder,
+		boundaries: Vec::new(),
 	})
 }
 
@@ -545,6 +565,12 @@ fn merge_same_path_sections(sections: Vec<RawSection>) -> Result<Vec<RawSection>
 			if previous.as_deref() != Some(&section.path) {
 				existing.interleaved = true;
 			}
+			// Merging drops this section's header; the boundary keeps the
+			// parser from reading its rows as the previous hunk's body.
+			let boundary = existing.diff.matches('\n').count() + 2;
+			existing
+				.boundaries
+				.push(u32::try_from(boundary).unwrap_or(u32::MAX));
 			existing.diff.push('\n');
 			existing.diff.push_str(&section.diff);
 			previous = Some(section.path);

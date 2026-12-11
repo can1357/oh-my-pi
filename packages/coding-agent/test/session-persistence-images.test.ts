@@ -7,7 +7,7 @@ import { BlobStore, isBlobRef, lazyImageDataSync, parseBlobRef } from "@oh-my-pi
 import type { CompactionEntry, SessionMessageEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { resolveBlobRefsInEntries } from "@oh-my-pi/pi-coding-agent/session/session-loader";
 import {
-	forgetExternalizedImages,
+	forgetExternalizedBlobs,
 	prepareEntryForPersistence,
 } from "@oh-my-pi/pi-coding-agent/session/session-persistence";
 import { TempDir } from "@oh-my-pi/pi-utils";
@@ -127,7 +127,7 @@ describe("session image persistence", () => {
 		expect(second.getSync(hash)?.toString("base64")).toBe(image.data);
 
 		fs.rmSync(path.join(first.dir, hash));
-		forgetExternalizedImages(first);
+		forgetExternalizedBlobs(first);
 		expect(persistedRef(first)).toBe(ref);
 		expect(first.getSync(hash)?.toString("base64")).toBe(image.data);
 

@@ -161,6 +161,16 @@ export const commands: CommandEntry[] = [
 		help: commandHelp.ifBenchHelp,
 	},
 	{
+		name: "wm-bench",
+		load: () => import("./commands/wm-bench").then(m => m.default),
+		help: commandHelp.wmBenchHelp,
+	},
+	{
+		name: "size-bench",
+		load: () => import("./commands/size-bench").then(m => m.default),
+		help: commandHelp.sizeBenchHelp,
+	},
+	{
 		name: "install",
 		load: () => import("./commands/install").then(m => m.default),
 		help: commandHelp.installHelp,
@@ -220,6 +230,11 @@ export const commands: CommandEntry[] = [
 		name: "share",
 		load: () => import("./commands/share").then(m => m.default),
 		help: commandHelp.shareHelp,
+	},
+	{
+		name: "secrets",
+		load: () => import("./commands/secrets").then(m => m.default),
+		help: commandHelp.secretsHelp,
 	},
 	{
 		name: "session",

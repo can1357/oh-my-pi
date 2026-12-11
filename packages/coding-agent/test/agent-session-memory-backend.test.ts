@@ -88,9 +88,8 @@ function memoryReply(model: Model<Api>, stopReason: AssistantMessage["stopReason
 
 /** Answers every remote memory call with `reply(candidate)`, reporting it as a billed attempt. */
 function answerRemote(reply: (candidate: Model<Api>) => AssistantMessage) {
-	return spyOn(ai, "completeSimple").mockImplementation(async (candidate, _context, options) => {
+	return spyOn(ai, "completeSimple").mockImplementation(async (candidate, _context) => {
 		const response = reply(candidate);
-		options?.onAttempt?.(response);
 		return response;
 	});
 }
@@ -347,10 +346,9 @@ describe("AgentSession memory backend lifecycle", () => {
 		const model = sonnet();
 		const started = Promise.withResolvers<void>();
 		const response = Promise.withResolvers<AssistantMessage>();
-		spyOn(ai, "completeSimple").mockImplementation(async (_model, _context, options) => {
+		spyOn(ai, "completeSimple").mockImplementation(async (_model, _context) => {
 			started.resolve();
 			const message = await response.promise;
-			options?.onAttempt?.(message);
 			return message;
 		});
 		const { current, complete, usage } = await startMemoryCompletion([model]);

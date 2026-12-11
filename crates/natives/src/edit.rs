@@ -42,7 +42,7 @@ use napi::{
 use napi_derive::napi;
 use omp_edit::{
 	EditError, EditMode, EditResult, Location, PathPolicy, Resolved, Session, UrlAnswer,
-	diff_string::{BlockContextSource, generate_diff_string},
+	diff_string::{BlockContextSource, LineDiff, generate_diff_string},
 	modes::{hashline, sloppy},
 	path_policy::{RecoveryGlob, canonical_key},
 	session::{ApplyRequest, EditWriter, PreviewBatch, SessionConfig, WriteRequest, WriteResponse},
@@ -973,6 +973,29 @@ pub fn edit_diff_string(
 		streaming: false,
 	});
 	EditDiffResult { diff: output.diff, first_changed_line: output.first_changed_line }
+}
+
+/// Render a numbered diff on the blocking pool, or `null` if it exceeds the
+/// line edit budget.
+#[napi]
+pub async fn edit_diff_preview(
+	old_text: String,
+	new_text: String,
+	path: String,
+	max_edits: u32,
+) -> Result<Option<EditDiffResult>> {
+	napi::bindgen_prelude::spawn_blocking(move || {
+		let _work = native_work();
+		let diff = LineDiff::within(&old_text, &new_text, max_edits as usize)?;
+		let output =
+			diff.numbered(None, &BlockContextSource { path: Some(&path), ..Default::default() });
+		Some(EditDiffResult {
+			diff:               output.diff,
+			first_changed_line: output.first_changed_line,
+		})
+	})
+	.await
+	.map_err(reason)
 }
 
 /// Tool description markdown for `mode`.

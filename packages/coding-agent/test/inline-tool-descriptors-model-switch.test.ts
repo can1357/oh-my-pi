@@ -88,4 +88,36 @@ describe("inline tool descriptors across model switches", () => {
 		expect(sent.at(-1)?.[0]).toBe(glm.id);
 		expect(sent.at(-1)?.[1]).not.toBe("");
 	});
+
+	// A prewalk handoff switches models between turns of one run, without a new prompt. The request after the
+	// switch must follow the new model's pruning, or Bedrock rejects the tools for empty descriptions.
+	it("sends required tool descriptions to the model a prewalk handoff lands on mid-run", async () => {
+		const session = await start(Settings.isolated({ inlineToolDescriptors: "auto", "compaction.enabled": false }), {
+			toolNames: ["read", "write"],
+		});
+		const mock = createMockModel();
+		const sent: Array<[string, string | undefined]> = [];
+		session.agent.streamFn = (model, context, options) => {
+			sent.push([model.id, context.tools?.find(tool => tool.name === "read")?.description]);
+			mock.push(
+				model.id === gemini.id
+					? {
+							content: [
+								{ type: "toolCall", id: "w1", name: "write", arguments: { path: "note.txt", content: "x" } },
+							],
+						}
+					: { content: ["Done on the handoff target"] },
+			);
+			return mock.stream(model, context, options);
+		};
+
+		expect(session.armPrewalk(glm)).toBe(true);
+		await session.prompt("Write a note");
+		await session.waitForIdle();
+
+		expect(sent.map(([id, description]) => [id, description === ""])).toEqual([
+			[gemini.id, true],
+			[glm.id, false],
+		]);
+	});
 });

@@ -248,6 +248,8 @@ export interface MCPDiscoverOptions {
 	extensionRoots?: EffectiveExtensionRoots;
 	/** What the session offers natively, for built-in transforms; omitted: none applies. */
 	builtinTransforms?: MCPTransformContext;
+	/** The session's server allow-list (`mcp.allowedServers`, `--only-mcp`); omitted or empty: none applies. */
+	allowedServers?: readonly string[];
 	/** Called when MCP server connection state changes. */
 	onStatus?: (event: McpConnectionStatusEvent) => void;
 	/** Non-blocking discovery window in milliseconds; environment override wins. */
@@ -894,6 +896,7 @@ export class MCPManager implements MCPManagerApi {
 				filterBrowser: options?.filterBrowser,
 				extensionRoots: options?.extensionRoots,
 				builtinTransforms: options?.builtinTransforms,
+				allowedServers: options?.allowedServers,
 			});
 		} catch (error) {
 			const message = error instanceof Error ? error.message : String(error);
@@ -980,6 +983,7 @@ export class MCPManager implements MCPManagerApi {
 			filterBrowser: options.filterBrowser,
 			extensionRoots: options.extensionRoots,
 			builtinTransforms: options.builtinTransforms,
+			allowedServers: options.allowedServers,
 		});
 		// Every server whose resolution depends on the flag: project-level ones
 		// known now, plus project-level ones the enabled load resolves.
@@ -1016,6 +1020,7 @@ export class MCPManager implements MCPManagerApi {
 			filterBrowser: false,
 			extensionRoots: options?.extensionRoots,
 			builtinTransforms: options?.builtinTransforms,
+			allowedServers: options?.allowedServers,
 		});
 		const browserConfigs: Record<string, MCPServerConfig> = {};
 		const browserSources: Record<string, SourceMeta> = {};
@@ -1609,7 +1614,7 @@ export class MCPManager implements MCPManagerApi {
 
 	/**
 	 * Servers the newest config load left unconnected because a built-in
-	 * transform dropped them, by name. `/mcp list` and the extensions dashboard
+	 * transform dropped them or their `platforms` omit this OS, by name. `/mcp list` and the extensions dashboard
 	 * report them; connecting one by name removes it.
 	 */
 	getBuiltinDrops(): ReadonlyMap<string, MCPDroppedServer> {
@@ -1877,6 +1882,7 @@ export class MCPManager implements MCPManagerApi {
 			filterBrowser: false,
 			extensionRoots: options?.extensionRoots,
 			builtinTransforms: options?.builtinTransforms,
+			allowedServers: options?.allowedServers,
 			activate: name,
 		});
 		const config = loaded.configs[name];

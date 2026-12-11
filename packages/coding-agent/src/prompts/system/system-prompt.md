@@ -103,7 +103,8 @@ Every turn costs seconds: batch independent reads, searches, and edits into the 
 # Tool I/O
 - Prefer relative paths.
 {% if intentTracing %}- Most tools take `{{intentField}}`: {% if intentGuidance %}{{intentGuidance}}{% else %}capitalized 2–6-word present-participle intent (e.g. "Reading model role settings").{% endif %}{% endif %}
-{% if secretsEnabled %}- `$$HASH$$`, `$$HASH:CASE$$`, `$$NAME_HASH:CASE$$` output tokens: opaque strings.{% endif %}
+- Inline references: user-tagged `<TAG id="N" …/>` (`IMG`, `VID`, `ATT`, `MDL`, `SEC`) becomes `$$<TAG><N>$$` (e.g. `<IMG id="1" …/>` → `$$IMG1$$`, `<MDL id="1" …/>` → `$$MDL1$$`). Cite by bare `$$<TAG><N>$$` token only.
+{% if secretsEnabled %}- Secrets: pass `$$SEC<N>$$` (or older keyed placeholders) verbatim to tools; substituted at tool execution — NEVER guess, inspect, or decode them.{% endif %}
 {% if resultShaping %}
 {{resultShaping}}
 {% endif %}

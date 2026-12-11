@@ -126,12 +126,19 @@ const WRAP_ROW = 30;
 const MAX_WRAP_ROWS = 12;
 /** Widest a category name sets on one line; a longer one wraps, or clips where names do not wrap. */
 const WIDE_LABEL_WIDTH = 260;
+/** Share of the viewport available for row labels, badges and the status matrix. */
+const MAX_LABEL_COLUMN = WIDTH / 2;
+/** Horizontal gap after the group name and after the label column. */
+const LABEL_GAP = 10;
 /** Longest group name in a label column; its members beside it keep {@link MAX_LABEL_CHARS}. */
 const MAX_GROUP_CHARS = 20;
 /** Vertical space parting consecutive groups of category rows. */
 const GROUP_GAP = 8;
-/** Semibold text sets this much wider than {@link measure} estimates for regular text. */
-const SEMIBOLD_WIDTH = 1.06;
+/**
+ * Bound on how much wider semibold text sets than {@link measure} estimates for regular text: DejaVu Sans
+ * Bold over the Book advances {@link ASCII_ADVANCE} holds reaches 1.24 (`I`, `J`), so no bold label outgrows it.
+ */
+const SEMIBOLD_WIDTH = 1.25;
 /** Opacity of marks beside an emphasized one. */
 const RECEDE = 0.4;
 /** Categories beyond which grouped bars pack tighter ({@link barMetrics}). */
@@ -177,7 +184,7 @@ const BEST_WIDTH = 34;
 const FIGURE_SHARE = 0.48;
 /** Least share of an even small-multiples column its bars keep before `best` tags go, then factors ({@link barColumns}). */
 const MIN_BAR_SHARE = 0.4;
-/** Least length a small-multiples column's bars keep: headings wrap or clip first, then the widest figures. */
+/** Least plot width to leave when fitting labels or small-multiples columns. */
 const MIN_BAR_ROOM = 16;
 /** Width a small-multiples column takes past its bars and figure: the bars' inset, the figure's offset from its bar, and a gap before the next column's rule. */
 const FIGURE_GAP = 18;
@@ -199,6 +206,8 @@ interface Layer {
 	readonly ramp?: RampKey;
 	/** How the chart encodes its data where that is not obvious (`log scale`); the derived subtitle. */
 	readonly notes?: readonly string[];
+	/** Label width after fitting the bar chart against its figure and callout gutters. */
+	readonly labelWidth?: number;
 }
 
 /** A legend entry: a name beside a filled dot of `color`, or a hollow ring for a transition's start. */
@@ -246,7 +255,7 @@ interface Tier {
 export function renderChartSvg(spec: ChartSpec): string {
 	const layer = drawChart(spec);
 	const header = drawHeader(spec, layer);
-	const head = matrixHead(spec);
+	const head = matrixHead(spec, layer.labelWidth);
 	const top = PAD + header.height + head.height;
 	let height = top + layer.height;
 	// The badges' key: one dot per status shown, then the column they come from.
@@ -505,7 +514,6 @@ function drawBars(spec: ChartSpec): Layer {
 								: [point.value],
 				),
 			);
-	const labelWidth = labelColumnWidth(spec);
 	// Single bars beside a reference row print their change from it (`49.5k · −52%`).
 	const referenced = kind === "bar" && spec.reference ? spec.reference : [];
 	const versus = (at: number) => {
@@ -563,14 +571,18 @@ function drawBars(spec: ChartSpec): Layer {
 				: Math.min(
 						// A transition's move closes its figures (`243–424 ms → 3154–3648 ms  13× more`); long ones
 						// take up to {@link FIGURE_SHARE} of the room right of the labels before the start figure clips.
-						moves ? Math.max(MAX_MOVE_COLUMN, (WIDTH - 2 * PAD - labelWidth - 10) * FIGURE_SHARE) : 180,
+						moves
+							? Math.max(MAX_MOVE_COLUMN, (WIDTH - 2 * PAD - labelColumnWidth(spec) - LABEL_GAP) * FIGURE_SHARE)
+							: 180,
 						widest(
 							categories.map((_, at) => valueText(at)),
 							TICK_SIZE,
 						) + 8,
 					)) + (paired ? 0 : tagged);
-	const left = PAD + labelWidth + 10 + leftRoom;
+	const strong = strongCategories(spec);
 	const right = WIDTH - PAD - valueWidth - calloutWidth;
+	const labels = categoryLayout(spec, strong, right - PAD - LABEL_GAP - leftRoom - MIN_BAR_ROOM);
+	const left = PAD + labels.width + LABEL_GAP + leftRoom;
 	// Signed changes beside one far larger (`−$158k` beside ±$7k): the axis ends past the rest, the outlier's
 	// bar runs to that end through a break and keeps its figure.
 	const tier = diverging ? outlierTier(values.map(Math.abs), Number.POSITIVE_INFINITY) : undefined;
@@ -594,10 +606,9 @@ function drawBars(spec: ChartSpec): Layer {
 	const tops = rowTops(spec, top, rowHeight);
 	const gridTop = top;
 	const gridBottom = tops.at(-1)!;
-	const strong = strongCategories(spec);
 	for (const at of highlighted(spec)) parts.push(band(PAD - 4, tops[at]!, WIDTH - 2 * PAD + 8, rowHeight));
 	parts.push(drawValueAxis(scale, series[0]!, gridTop, gridBottom));
-	parts.push(categoryLabels(spec, tops, rowHeight, strong));
+	parts.push(categoryLabels(spec, tops, rowHeight, strong, labels));
 	// Reference rules run under the marks and their figures; their labels sit above the plot.
 	parts.push(referenceLines(references, scale, left, right, gridTop, gridBottom));
 
@@ -832,6 +843,7 @@ function drawBars(spec: ChartSpec): Layer {
 	return {
 		height: gridBottom + 20,
 		body: parts.join(""),
+		labelWidth: labels.width,
 		legend,
 		notes: [
 			...(toned ? [`${polarity} is better`] : []),
@@ -1968,7 +1980,8 @@ function drawWaterfall(spec: ChartSpec): Layer {
 	// The total's row sets semibold.
 	const strong = strongCategories(spec);
 	strong.add(categories.length);
-	const left = PAD + labelColumnWidth(view, strong) + 10;
+	const labels = categoryLayout(view, strong);
+	const left = PAD + labels.width + LABEL_GAP;
 	const right = WIDTH - PAD - valueWidth;
 	const scale = valueScale(
 		[0, ...starts, ...ends, total.point.value, ...references.map(mark => mark.value)],
@@ -1983,7 +1996,7 @@ function drawWaterfall(spec: ChartSpec): Layer {
 	const { tops, bottom, parts } = rowFrame(spec, top, rowHeight, view);
 	const barTop = (at: number) => tops[at]! + (rowHeight - barHeight) / 2;
 	parts.push(drawValueAxis(scale, entry, top, bottom));
-	parts.push(categoryLabels(view, tops, rowHeight, strong));
+	parts.push(categoryLabels(view, tops, rowHeight, strong, labels));
 	parts.push(referenceLines(references, scale, left, WIDTH - PAD, top, bottom));
 	const emphasized = entry.points.some(point => point?.emphasis);
 	const fall = moveTone(entry.polarity, 0.5) ?? SERIES[1];
@@ -4176,28 +4189,24 @@ function labelText(x: number, y: number, lines: readonly string[], style: TextSt
 
 /**
  * Category names down the label column, centred on their rows from `tops`;
- * a group's name once, semibold, beside its first member. Names start at the
- * column's left, so one set wider than {@link measure} estimates (another
- * font, a larger size) runs toward the plot instead of off the canvas. Long
- * names wrap to two lines ({@link categoryLines}); the renderer grows its rows
- * to hold them ({@link labelRow}).
+ * a group's name once, semibold, beside its first member. Long names wrap
+ * where {@link labelRow} can make room, then clip to the column's width.
  */
 function categoryLabels(
 	spec: ChartSpec,
 	tops: readonly number[],
 	rowHeight: number,
 	strong: ReadonlySet<number> = new Set(),
+	layout = categoryLayout(spec, strong),
 ): string {
 	const middle = (at: number) => tops[at]! + rowHeight / 2;
 	const { groups, status } = spec;
-	const matrix = matrixDots(spec, middle);
-	// A status badge leads the name: a dot in the status color.
-	const badges = status?.some(Boolean) ? STATUS_WIDTH : 0;
+	const { lines, heads, badges, memberOffset } = layout;
+	const matrix = matrixDots(spec, middle, layout.width);
 	const badge = (x: number, at: number) => {
 		const state = status?.[at];
 		return state ? dot(x + 4, middle(at), 4, STATUS_COLORS[state]) : "";
 	};
-	const lines = categoryLines(spec);
 	if (!groups)
 		return (
 			matrix +
@@ -4212,11 +4221,7 @@ function categoryLabels(
 				)
 				.join("")
 		);
-	const memberX = PAD + groupNameWidth(groups) + 10;
-	const heads = clipNames(
-		groups.map(group => group.name),
-		groupChars(groups),
-	);
+	const memberX = PAD + memberOffset;
 	const parts: string[] = [matrix];
 	let at = 0;
 	groups.forEach((group, index) => {
@@ -4253,8 +4258,8 @@ function matrixColumns(spec: ChartSpec): MatrixColumn[] {
 }
 
 /** Each matrix column's centre; the matrix closes the label column. */
-function matrixCentres(spec: ChartSpec, columns: readonly MatrixColumn[]): number[] {
-	let x = PAD + labelColumnWidth(spec) - columns.reduce((sum, column) => sum + column.width, 0);
+function matrixCentres(labelWidth: number, columns: readonly MatrixColumn[]): number[] {
+	let x = PAD + labelWidth - columns.reduce((sum, column) => sum + column.width, 0);
 	return columns.map(column => {
 		x += column.width;
 		return x - column.width / 2;
@@ -4267,11 +4272,12 @@ function matrixCentres(spec: ChartSpec, columns: readonly MatrixColumn[]): numbe
  * single plotted series is headed too, at the plot's start, so the bars read
  * as the matrix's last column (no legend names it).
  */
-function matrixHead(spec: ChartSpec): { height: number; body: string } {
+function matrixHead(spec: ChartSpec, fittedWidth?: number): { height: number; body: string } {
 	const columns = matrixColumns(spec);
 	if (columns.length === 0) return { height: 0, body: "" };
 	const lines = Math.max(...columns.map(column => column.lines.length));
-	const centres = matrixCentres(spec, columns);
+	const labelWidth = fittedWidth ?? labelColumnWidth(spec);
+	const centres = matrixCentres(labelWidth, columns);
 	const body = columns.flatMap((column, index) =>
 		column.lines.map((line, at) =>
 			text(centres[index]!, (lines - column.lines.length + at) * MATRIX_LINE + 6, line, {
@@ -4283,7 +4289,7 @@ function matrixHead(spec: ChartSpec): { height: number; body: string } {
 	);
 	if (spec.series.length === 1)
 		body.push(
-			text(PAD + labelColumnWidth(spec) + 10, (lines - 1) * MATRIX_LINE + 6, clip(spec.series[0]!.name, 40), {
+			text(PAD + labelWidth + LABEL_GAP, (lines - 1) * MATRIX_LINE + 6, clip(spec.series[0]!.name, 40), {
 				size: TICK_SIZE,
 				fill: "muted",
 			}),
@@ -4292,9 +4298,9 @@ function matrixHead(spec: ChartSpec): { height: number; body: string } {
 }
 
 /** The matrix's dots, closing the label column: a status color per cell, a faint speck where a cell says none. */
-function matrixDots(spec: ChartSpec, middle: (at: number) => number): string {
+function matrixDots(spec: ChartSpec, middle: (at: number) => number, labelWidth: number): string {
 	const columns = matrixColumns(spec);
-	const centres = matrixCentres(spec, columns);
+	const centres = matrixCentres(labelWidth, columns);
 	return (spec.matrix ?? [])
 		.flatMap((column, index) =>
 			spec.categories.map((_, at) => {
@@ -4348,33 +4354,73 @@ function rowTops(spec: ChartSpec, top: number, rowHeight: number): number[] {
 	return tops;
 }
 
-/**
- * Width of the category label column: the widest name, or the widest group name beside the widest member;
- * `strong` names ({@link categoryLabels}) set semibold.
- */
-function labelColumnWidth(spec: ChartSpec, strong: ReadonlySet<number> = strongCategories(spec)): number {
-	// One line sets at the label size, a wrapped pair a step smaller.
-	const widest = Math.max(
-		0,
-		...categoryLines(spec).flatMap((lines, at) =>
-			lines.map(
-				line => measure(line, lines.length > 1 ? WRAP_SIZE : LABEL_SIZE) * (strong.has(at) ? SEMIBOLD_WIDTH : 1),
-			),
-		),
-	);
-	const { groups } = spec;
-	const width = groups ? groupNameWidth(groups) + 10 + widest : widest;
-	const matrix = matrixColumns(spec).reduce((sum, column) => sum + column.width, 0);
-	return Math.max(4 * LABEL_SIZE * ADVANCE, width) + (spec.status?.some(Boolean) ? STATUS_WIDTH : 0) + matrix;
+/** Fitted labels and their offsets, shared by the plot and label renderers. */
+interface CategoryLayout {
+	readonly width: number;
+	readonly lines: readonly (readonly string[])[];
+	readonly heads: readonly string[];
+	readonly badges: number;
+	readonly memberOffset: number;
 }
 
-/** Width of the widest semibold group name. */
-function groupNameWidth(groups: readonly ChartGroup[]): number {
-	const heads = clipNames(
-		groups.map(group => group.name),
-		groupChars(groups),
-	);
-	return Math.max(0, ...heads.map(name => measure(name, LABEL_SIZE) * SEMIBOLD_WIDTH));
+/** Fit the group and member names before sizing the label column, so neither can crowd out the plot. */
+function categoryLayout(spec: ChartSpec, strong: ReadonlySet<number>, maxWidth = MAX_LABEL_COLUMN): CategoryLayout {
+	const { groups, status } = spec;
+	const badges = status?.some(Boolean) ? STATUS_WIDTH : 0;
+	const matrix = matrixColumns(spec).reduce((sum, column) => sum + column.width, 0);
+	const budget = Math.max(0, Math.min(MAX_LABEL_COLUMN, maxWidth) - badges - matrix);
+	const gap = groups ? Math.min(LABEL_GAP, budget) : 0;
+	const lines = categoryLines(spec);
+	const sizeAt = (at: number) =>
+		(lines[at]!.length > 1 ? WRAP_SIZE : LABEL_SIZE) * (strong.has(at) ? SEMIBOLD_WIDTH : 1);
+	let widest = 0;
+	for (const [at, name] of lines.entries()) {
+		const size = sizeAt(at);
+		for (const line of name) widest = Math.max(widest, measure(line, size));
+	}
+
+	let heads = groups
+		? clipNames(
+				groups.map(group => group.name),
+				groupChars(groups),
+			)
+		: [];
+	const headSize = LABEL_SIZE * SEMIBOLD_WIDTH;
+	let headWidth = Math.max(0, ...heads.map(name => measure(name, headSize)));
+	if (headWidth + gap + widest > budget) {
+		// Split the available width when both sides are wide; let headings use space short members leave.
+		const headRoom = Math.max((budget - gap) / 2, budget - gap - widest);
+		if (headWidth > headRoom) {
+			heads = heads.map(name => fitCategoryText(name, headRoom, headSize));
+			headWidth = Math.max(0, ...heads.map(name => measure(name, headSize)));
+		}
+		const memberRoom = budget - gap - headWidth;
+		if (widest > memberRoom) {
+			widest = 0;
+			for (const [at, name] of lines.entries()) {
+				const size = sizeAt(at);
+				for (let line = 0; line < name.length; line++) {
+					const fitted = fitCategoryText(name[line]!, memberRoom, size);
+					name[line] = fitted;
+					widest = Math.max(widest, measure(fitted, size));
+				}
+			}
+		}
+	}
+	const memberOffset = headWidth + gap;
+	const width = Math.min(budget, Math.max(4 * LABEL_SIZE * ADVANCE, memberOffset + widest)) + badges + matrix;
+	return { width, lines, heads, badges, memberOffset };
+}
+
+/** Fit a label, omitting it if its column cannot even fit an ellipsis. */
+function fitCategoryText(name: string, width: number, size: number): string {
+	const fitted = fitText(name, width, size);
+	return measure(fitted, size) <= width ? fitted : width >= size ? "…" : "";
+}
+
+/** Width of the fitted category column, including badges and the status matrix. */
+function labelColumnWidth(spec: ChartSpec): number {
+	return categoryLayout(spec, strongCategories(spec)).width;
 }
 
 /**
@@ -4513,20 +4559,29 @@ function trim(value: number): string {
 	return Number(value.toFixed(digits)).toString();
 }
 
-/** Narrow and wide glyphs of a UI sans (Geist, SF Pro, Helvetica Neue), for {@link measure}. */
-const NARROW = "iljtfrI.,:;'!|()[] ";
-const WIDE = "mwMW%@—";
+/**
+ * Advance per em of each printable ASCII character, space through `~`, in DejaVu Sans: the widest face
+ * {@link FONT} lists, and the one Linux hosts without the faces before it set the chart in. Estimating
+ * from it keeps text inside the room {@link measure} sizes for it on every face of the stack.
+ */
+const ASCII_ADVANCE = [
+	0.32, 0.41, 0.46, 0.84, 0.64, 0.96, 0.78, 0.28, 0.4, 0.4, 0.5, 0.84, 0.32, 0.37, 0.32, 0.34, 0.64, 0.64, 0.64, 0.64,
+	0.64, 0.64, 0.64, 0.64, 0.64, 0.64, 0.34, 0.34, 0.84, 0.84, 0.84, 0.54, 1, 0.69, 0.69, 0.7, 0.78, 0.64, 0.58, 0.78,
+	0.76, 0.3, 0.3, 0.66, 0.56, 0.87, 0.75, 0.79, 0.61, 0.79, 0.7, 0.64, 0.62, 0.74, 0.69, 0.99, 0.69, 0.62, 0.69, 0.4,
+	0.34, 0.4, 0.84, 0.5, 0.5, 0.62, 0.64, 0.55, 0.64, 0.62, 0.36, 0.64, 0.64, 0.28, 0.28, 0.58, 0.28, 0.98, 0.64, 0.62,
+	0.64, 0.64, 0.42, 0.53, 0.4, 0.64, 0.6, 0.82, 0.6, 0.6, 0.53, 0.64, 0.34, 0.64, 0.84,
+];
 
-/** Estimated width of `content` set in the chart's sans at `size`. */
+/**
+ * Estimated width of `content` set in the chart's sans at `size`: ASCII at DejaVu Sans' advances
+ * ({@link ASCII_ADVANCE}), wide characters (CJK, arrows, dashes) at a full em, other letters
+ * (accented, Greek, Cyrillic) at a capital's.
+ */
 function measure(content: string, size: number): number {
 	let em = 0;
 	for (const char of content) {
-		if (NARROW.includes(char)) em += 0.3;
-		else if (WIDE.includes(char)) em += 0.85;
-		else if (char >= "0" && char <= "9") em += 0.58;
-		else if (char >= "A" && char <= "Z") em += 0.66;
-		else if (char.codePointAt(0)! >= 0x1100) em += 1;
-		else em += 0.53;
+		const code = char.codePointAt(0)!;
+		em += ASCII_ADVANCE[code - 0x20] ?? (code >= 0x1100 ? 1 : 0.7);
 	}
 	return em * size;
 }

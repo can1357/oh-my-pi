@@ -158,7 +158,8 @@ export function useSessionHarness(keys: Record<string, string> = { anthropic: "t
 			const agent = new Agent({
 				getApiKey: () => "test-key",
 				initialState: { model, systemPrompt, tools, messages },
-				convertToLlm,
+				convertToLlm: (messages, model) =>
+					convertToLlm(messages, model, options.secrets?.obfuscator ?? options.obfuscator),
 				streamFn: streamFn ?? mock.stream,
 				...agentOptions,
 			});

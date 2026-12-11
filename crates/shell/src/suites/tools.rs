@@ -18,6 +18,7 @@ use crate::session::{RunOptions, RunStdio, Session, SessionConfig};
 fn session() -> Session {
 	let env = std::env::vars_os()
 		.filter(|(name, _)| name != "PI_DISABLE_NOHUP_BUILTIN")
+		.filter(|(name, _)| name != "PI_DISABLE_TIMEOUT_BUILTIN")
 		.map(|(k, v)| (BString::from(k.as_bytes()), BString::from(v.as_bytes())))
 		.collect();
 	let cwd = std::env::current_dir().unwrap();

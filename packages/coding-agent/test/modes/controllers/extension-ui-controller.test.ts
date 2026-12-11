@@ -9,6 +9,7 @@ import { setTerminalHeadless } from "@oh-my-pi/pi-utils";
 import { isSettingsInitialized, Settings } from "../../../src/config/settings";
 import type {
 	ExtensionAskDialogQuestion,
+	ExtensionComposerVimState,
 	ExtensionOverlayHandle,
 	ExtensionUIContext,
 } from "../../../src/extensibility/extensions";
@@ -368,6 +369,53 @@ describe("ExtensionUiController editor UI", () => {
 		remove();
 		h.term.type("x");
 		expect(seen).toEqual(["x", "y"]);
+	});
+
+	it("reports the composer's Vim mode, pending command and Visual selection to extensions (#20861)", async () => {
+		const h = makeHarness();
+		const ui = await h.init();
+		expect(ui.composer!.vimState()).toEqual({ mode: null, pending: "", selectedLines: 0 });
+		const seen: ExtensionComposerVimState[] = [];
+		const remove = ui.composer!.onVimChange(state => seen.push(state));
+		expect(seen).toEqual([]);
+		h.composer.setVim(true);
+		h.composer.setText("one\ntwo");
+		h.term.press("escape");
+		expect(ui.composer!.vimState().mode).toBe("normal");
+		h.term.type("2");
+		expect(ui.composer!.vimState().pending).toBe("2");
+		h.term.press("escape");
+		h.term.type("gg");
+		h.term.type("V");
+		h.term.type("j");
+		expect(ui.composer!.vimState()).toEqual({ mode: "visual-line", pending: "", selectedLines: 2 });
+		expect(seen.at(-1)).toEqual({ mode: "visual-line", pending: "", selectedLines: 2 });
+		expect(seen.some(state => state.pending === "2")).toBe(true);
+		h.composer.setVim(false);
+		expect(seen.at(-1)).toEqual({ mode: null, pending: "", selectedLines: 0 });
+		const count = seen.length;
+		remove();
+		h.composer.setVim(true);
+		expect(seen).toHaveLength(count);
+	});
+
+	it("keeps keys working when a Vim listener throws, and drops listeners on session teardown (#20861)", async () => {
+		const h = makeHarness();
+		const ui = await h.init();
+		let calls = 0;
+		ui.composer!.onVimChange(() => {
+			calls += 1;
+			throw new Error("listener bug");
+		});
+		h.composer.setVim(true);
+		h.composer.setText("one");
+		h.term.press("escape");
+		expect(ui.composer!.vimState().mode).toBe("normal");
+		expect(calls).toBeGreaterThan(0);
+		const seen = calls;
+		h.controller.clearExtensionTerminalInputListeners();
+		h.composer.setVim(false);
+		expect(calls).toBe(seen);
 	});
 
 	it("shows line and view widgets above and below the composer", async () => {

@@ -35,7 +35,7 @@ export interface TerminalIdentity {
 	readonly richNotifications: boolean;
 }
 
-/** Bytes the writer must emit around alternate-screen switches so key reporting survives them. */
+/** Bytes the writer must emit around alternate-screen switches so key reporting and alternate scroll survive them. */
 export interface KeyboardScreenModes {
 	/** Append right after `CSI ? 1049 h`. */
 	readonly enterAlt: string;

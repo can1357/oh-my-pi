@@ -12,6 +12,7 @@ import { InteractiveMode } from "@oh-my-pi/pi-coding-agent/modes/interactive-mod
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { resolveRestartCmd } from "@oh-my-pi/pi-coding-agent/subprocess/worker-client";
 import * as natives from "@oh-my-pi/pi-natives";
 import { getProjectDir, postmortem, setProjectDir, TempDir } from "@oh-my-pi/pi-utils";
 import { initTheme } from "../src/ui/theme/service";
@@ -56,7 +57,7 @@ describe("InteractiveMode restart", () => {
 		return { file, id: sessionManager.getSessionId() };
 	}
 
-	/** Restart with `argv` and parse the replacement command's arguments from `--model` on. */
+	/** Restart with `argv` and parse the replacement command's arguments after its launcher. */
 	async function restart(argv: string[], beforeRestart?: (mode: InteractiveMode) => Promise<void>) {
 		const modelRegistry = new ModelRegistry(authStorage);
 		const model = modelRegistry.find("anthropic", "claude-sonnet-4-5");
@@ -88,7 +89,7 @@ describe("InteractiveMode restart", () => {
 		const command = process.platform === "win32" ? spawn.mock.calls[0]?.[0] : exec.mock.calls[0]?.[1];
 		if (!Array.isArray(command)) throw new Error("expected replacement command");
 		relaunch = command;
-		return parseArgs(command.slice(command.indexOf("--model")));
+		return parseArgs(command.slice(resolveRestartCmd().length));
 	}
 
 	/** Open what the restarted process would resume and check it is the journal `file`/`id` with `messages`. */

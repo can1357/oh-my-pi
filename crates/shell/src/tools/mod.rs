@@ -73,12 +73,15 @@ const URLMAP: ToolRef = ToolRef(5);
 const TIME: ToolRef = ToolRef(6);
 
 /// pi's tools other than the extras, by name; [`ToolConfig::lookup`] offers
-/// `nohup` and `git` only when the session's switches turn them on.
+/// `timeout`, `nohup` and `git` only when the session's switches turn them on.
 const TOOLS: [(&str, ToolRef); 5] =
 	[("time", TIME), ("timeout", TIMEOUT), ("urlmap", URLMAP), ("nohup", NOHUP), ("git", GIT)];
 
 /// The switch that hands `nohup` to the system binary.
 const NOHUP_OFF: &str = "PI_DISABLE_NOHUP_BUILTIN";
+
+/// The switch that hands `timeout` to the system binary.
+const TIMEOUT_OFF: &str = "PI_DISABLE_TIMEOUT_BUILTIN";
 
 /// The commands pi adds to bash's own builtins, sorted.
 ///
@@ -92,7 +95,8 @@ pub fn builtins(on: impl Fn(&str) -> bool) -> Vec<&'static str> {
 	let mut names: Vec<&'static str> = omp_builtins::extras::extras()
 		.filter(|&(name, kind)| extras.allows(name, kind))
 		.map(|(name, _)| name)
-		.chain(["time", "timeout", "urlmap"])
+		.chain(["time", "urlmap"])
+		.chain((!on(TIMEOUT_OFF)).then_some("timeout"))
 		.chain((!on(NOHUP_OFF)).then_some("nohup"))
 		.collect();
 	names.sort_unstable();
@@ -123,6 +127,9 @@ pub struct ToolConfig {
 	/// `nohup` is the tool (off with `PI_DISABLE_NOHUP_BUILTIN`: the system
 	/// binary runs).
 	pub nohup:          bool,
+	/// `timeout` is the tool (off with `PI_DISABLE_TIMEOUT_BUILTIN`: the
+	/// system binary runs).
+	pub timeout:        bool,
 	/// The `git` layers on at the start; `git` is the binary when none is.
 	/// Each call reads the layers again from its own environment, so a
 	/// command can turn one off (`PI_GIT_GUARD=0 git …`).
@@ -161,6 +168,7 @@ impl ToolConfig {
 		let on = |name: &str| flag_on(var(name));
 		Self {
 			nohup: !on(NOHUP_OFF),
+			timeout: !on(TIMEOUT_OFF),
 			git: GitLayers::from_env(var),
 			vfs,
 			extras: ExtrasGate::from_switches(on),
@@ -179,6 +187,7 @@ impl ToolConfig {
 			.map(|&(_, tool)| tool);
 		match tool {
 			Some(NOHUP) => self.nohup.then_some(NOHUP),
+			Some(TIMEOUT) => self.timeout.then_some(TIMEOUT),
 			Some(GIT) => self.git.any().then_some(GIT),
 			Some(tool) => Some(tool),
 			None => self.extra(name),
@@ -379,7 +388,13 @@ impl SpawnLog {
 
 	/// Off Unix externals are not watched ([`running`]).
 	#[cfg(not(unix))]
-	const fn sweep(&self, _labels: &[u32]) {}
+	#[allow(
+		clippy::unused_self,
+		clippy::missing_const_for_fn,
+		reason = "the same method as the Unix one, which reads the log; const here would make \
+		          callers const off Unix only"
+	)]
+	fn sweep(&self, _labels: &[u32]) {}
 
 	/// Measure the externals of `label`, and of the labels started below it.
 	fn measure(&self, label: u32) {
@@ -897,15 +912,18 @@ mod tests {
 		assert_eq!(plain.lookup("xargs".into()), Some(EXTRA));
 		assert_eq!(plain.lookup("sort".into()), None);
 		assert!(plain.native_extra("sort".into()).is_some());
-		let layered = config(&[("PI_GIT_GUARD", "1"), ("PI_DISABLE_NOHUP_BUILTIN", "true")]);
+		let layered = config(&[("PI_GIT_GUARD", "1"), (NOHUP_OFF, "true"), (TIMEOUT_OFF, "true")]);
 		assert_eq!(layered.lookup("git".into()), Some(GIT));
 		assert_eq!(layered.lookup("nohup".into()), None);
+		assert_eq!(layered.lookup("timeout".into()), None);
 		let off = config(&[("PI_SMART_GIT", "false"), ("PI_GIT_GUARD", "0")]);
 		assert_eq!(off.lookup("git".into()), None);
 		let no_utils = config(&[("PI_DISABLE_UUTILS_BUILTINS", "1")]);
 		assert_eq!(no_utils.lookup("xargs".into()), None);
 		assert!(no_utils.native_extra("sort".into()).is_none());
 		assert_eq!(no_utils.lookup("timeout".into()), Some(TIMEOUT));
+		let no_timeout = config(&[(TIMEOUT_OFF, "1")]);
+		assert_eq!(no_timeout.lookup("timeout".into()), None);
 	}
 
 	/// `builtins` lists exactly the names a session started with the same
@@ -920,10 +938,11 @@ mod tests {
 			.map(|(name, _)| name)
 			.chain(["time", "timeout", "nohup", "urlmap"])
 			.collect();
-		for pairs in [&[][..], &[("PI_DISABLE_UUTILS_BUILTINS", "1"), (NOHUP_OFF, "true")], &[
-			("PI_DISABLE_UUTILS_DESTRUCTIVE", "1"),
-			("PI_DISABLE_MV_BUILTIN", "0"),
-		]] {
+		for pairs in [
+			&[][..],
+			&[("PI_DISABLE_UUTILS_BUILTINS", "1"), (NOHUP_OFF, "true"), (TIMEOUT_OFF, "true")],
+			&[("PI_DISABLE_UUTILS_DESTRUCTIVE", "1"), ("PI_DISABLE_MV_BUILTIN", "0")],
+		] {
 			let env: Vec<(BString, BString)> =
 				pairs.iter().map(|&(k, v)| (k.into(), v.into())).collect();
 			let config = ToolConfig::from_env(&env, None, runtime.handle().clone());

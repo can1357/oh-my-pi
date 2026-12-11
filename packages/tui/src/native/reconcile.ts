@@ -164,18 +164,31 @@ function longestIncreasing(values: readonly number[]): Set<number> {
 	return out;
 }
 
-/** Collect blob ids referenced by `props` (an image's `blob`, editor decorations, picker item and scope marks). */
+function collectPropNodeBlobs(value: unknown, out: Set<string>): void {
+	if (typeof value !== "object" || value === null || Array.isArray(value)) return;
+	const node = value as { p?: unknown; c?: unknown };
+	if (typeof node.p === "object" && node.p !== null && !Array.isArray(node.p)) {
+		collectBlobs(node.p as Props, out);
+	}
+	if (Array.isArray(node.c)) {
+		for (const child of node.c) collectPropNodeBlobs(child, out);
+	}
+}
+
+/** Collect blob ids referenced by `props` (an image's `blob`, hovercards, editor decorations, picker/mark items). */
 function collectBlobs(props: Props, out: Set<string>): void {
 	for (const name in props) {
 		const value = props[name];
 		if (name === "blob" && typeof value === "string") out.add(value);
+		else if (name === "hovercard") collectPropNodeBlobs(value, out);
 		else if (Array.isArray(value)) {
 			for (const item of value) {
-				const entry = item as { blob?: unknown; mark?: { blob?: unknown } | null } | null;
+				const entry = item as { blob?: unknown; mark?: { blob?: unknown } | null; hovercard?: unknown } | null;
 				const blob = entry?.blob;
 				if (typeof blob === "string") out.add(blob);
 				const markBlob = entry?.mark?.blob;
 				if (typeof markBlob === "string") out.add(markBlob);
+				if (entry?.hovercard !== undefined) collectPropNodeBlobs(entry.hovercard, out);
 			}
 		}
 	}
@@ -226,6 +239,8 @@ export class Reconciler {
 	#layer!: Rec;
 	/** Regions the terminal's document lacks: the next frame adds them first (a fresh open, a keep-close). */
 	#missingRegions: readonly RegionId[] = REGION_IDS;
+	/** Regions the terminal holds in a state no longer known ({@link Reconciler.resync}): the next frame deletes them first. */
+	#staleRegions: readonly RegionId[] = [];
 	#layerHoists: readonly Hoist[] = NO_HOISTS;
 	#focusDirty = true;
 	#sentFocus: string | null = null;
@@ -250,7 +265,7 @@ export class Reconciler {
 	/** Whether a frame would have something to send. */
 	get dirty(): boolean {
 		for (const region of [this.#main, this.#dock, this.#layer]) if (region.dirty || region.childDirty) return true;
-		return this.#focusDirty || this.#missingRegions.length > 0;
+		return this.#focusDirty || this.#missingRegions.length > 0 || this.#staleRegions.length > 0;
 	}
 
 	/** The wire id `node` is described under, if it is. */
@@ -269,6 +284,8 @@ export class Reconciler {
 		this.#late = [];
 		this.#removed = [];
 		this.#blobs = new Set();
+		for (const id of this.#staleRegions) this.#ops.push(["del", id]);
+		this.#staleRegions = [];
 		// A document starts as its root alone; the regions are the program's to add.
 		for (const id of this.#missingRegions) this.#ops.push(["add", id, this.#root, null, { id, k: "col" }]);
 		this.#missingRegions = [];
@@ -327,7 +344,17 @@ export class Reconciler {
 		this.#layerHoists = NO_HOISTS;
 		this.#sentFocus = null;
 		this.#missingRegions = REGION_IDS;
+		this.#staleRegions = [];
 		this.#init();
+	}
+
+	/**
+	 * Describe the whole surface again over a document the terminal still holds but that may lack
+	 * what a lost frame carried: the next frame deletes the regions, then adds them anew.
+	 */
+	resync(): void {
+		this.reset();
+		this.#staleRegions = REGION_IDS;
 	}
 
 	/**

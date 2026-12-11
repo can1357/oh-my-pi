@@ -82,8 +82,8 @@ A requested unavailable runtime raises `ToolError` with the bounded, sanitized p
 
 `execute()` returns one text content block plus any image blocks. `onUpdate` streams the active cell's output and details while it runs, coalesced at 50 ms intervals.
 
-- Text is stdout/stderr (exactly what `print` and the trailing-expression echo wrote) plus image dimension notes.
-- Image-only success reports `(displayed N image(s); no text output)`; a cell with no visible output reports `(no output)`.
+- Text is stdout/stderr (exactly what `print` and the trailing-expression echo wrote) plus image dimension notes, then the newest of the cell's `log()` lines under `log():` (failed and cancelled cells included), held to the inline output budget the rest of the result left. When the budget or the cell's bounded status-event list left lines out, the block keeps the newest that fit after a line saying earlier ones were not shown; when not even that line fits, the block is left out.
+- Image-only success reports `(displayed N image(s); no text output)`; a cell with neither text nor `log()` lines reports `(no output)`.
 - A nonzero backend exit appends `[exit code N]`, marks the cell `error`, and sets `details.isError`.
 - Cancellation returns the captured output or `[aborted]`, with `details.isError=true`.
 
@@ -247,9 +247,9 @@ Registers one background subagent job and returns an `AgentHandle` immediately:
 
 ### `workpool()`
 
-`workpool(agent=None, name=None, context=None, tools=None, model=None)` creates a pool of keep-alive subagents bounded by the live `task.maxConcurrency`:
+`workpool(agent=None, name=None, context=None, tools=None, model=None, fresh_agents=None)` (JS: `freshAgents`) creates a pool of keep-alive subagents bounded by the live `task.maxConcurrency`:
 
-- `.push(*items)` returns item ids (`<pool>#<seq>`). An item goes to the idle worker with the lowest context usage, spawns a new worker while the pool has room, or is queued round-robin onto a busy worker and handed over as one batch when that worker's turn ends. `eval.workpool.freshAgents=true` instead queues for a fresh agent whenever capacity frees, so every item gets a new context and no follow-up batching occurs.
+- `.push(*items)` returns item ids (`<pool>#<seq>`). An item goes to the idle worker with the lowest context usage, spawns a new worker while the pool has room, or is queued round-robin onto a busy worker and handed over as one batch when that worker's turn ends. `eval.workpool.freshAgents=true` instead queues for a fresh agent whenever capacity frees, so every item gets a new context and no follow-up batching occurs. `fresh_agents` (JS `freshAgents`) overrides that setting for one pool; omitted, the pool reads the setting at creation and keeps that policy for its lifetime.
 - A worker submits each batch item separately through `yield({ key: <1-based number>, data: {...} })` or `yield({ key, error })`; each response names the remaining keys, and the final key ends the turn automatically.
 - The pool name is both its aggregate async-job id and label. Its first full drain settles and closes the pool; create a new named pool for another phase. The aggregate result auto-delivers once, while internal batch jobs are consumed.
 - Completely blocked? Leave eval and call the zero-argument `wait` tool. Results auto-deliver; never poll. There is no `pool.wait()`, so the kernel remains free to serve `@tool` calls.

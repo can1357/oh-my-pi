@@ -54,9 +54,11 @@ import type { AgentSessionConfig } from "@oh-my-pi/pi-coding-agent/session/agent
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { convertToLlm, INTERRUPTED_THINKING_MESSAGE_TYPE } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { cfgTemperature, cfgTopP } from "@oh-my-pi/pi-coding-agent/session/settings";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { createAssistantMessage } from "./helpers/agent-session-setup";
+import { acpSlash, tuiSlash } from "./helpers/codingagen-29";
 import { createTestImageDescriptions } from "./helpers/image-description";
 
 const MINI = getBundledModel("openai", "gpt-4o-mini");
@@ -299,6 +301,71 @@ describe("AgentSession message pipeline", () => {
 		return { session, sessionManager };
 	}
 
+	it("restores saved /sampling overrides on switch and startup without carrying them into /new", async () => {
+		using tempDir = TempDir.createSync("@pi-sampling-");
+		const sessionDir = tempDir.join("sessions");
+		const manager = SessionManager.create(tempDir.path(), sessionDir);
+		const scripted = scriptedApi();
+		const model = localModel(scripted.api);
+		const settings = isolated({ temperature: 0.3, topP: 0.7, topK: 16 });
+		const { session } = await sdkSession(model, { sessionManager: manager, cwd: tempDir.path(), settings });
+		const command = acpSlash(session);
+		const file = session.sessionFile!;
+		const before = manager.getLeafId();
+		await command.run("/sampling temperature 0");
+		await command.run("/sampling top_p 1");
+		await command.run("/sampling top_k 32");
+		expect(manager.getLeafId()).toBe(before);
+
+		// Configure before the first prompt: /new must leave an actually resumable file behind.
+		expect(await session.newSession()).toBe(true);
+		await session.sendUserMessage("Fresh session");
+		expect(scripted.options.at(-1)).toMatchObject({ temperature: 0.3, topP: 0.7, topK: 16 });
+		expect(await session.switchSession(file, { keepModel: true })).toBe(true);
+		await session.sendUserMessage("Switched back");
+		expect(scripted.options.at(-1)).toMatchObject({ temperature: 0, topP: 1, topK: 32 });
+
+		await command.run("/sampling top_p default");
+		expect(await session.newSession()).toBe(true);
+		const reopened = await SessionManager.open(file, sessionDir, undefined, { throwIfMissing: true });
+		const resumed = await sdkSession(model, { sessionManager: reopened, cwd: tempDir.path(), settings });
+		await resumed.session.sendUserMessage("Resumed from disk");
+		expect(scripted.options.at(-1)).toMatchObject({ temperature: 0, topP: 0.7, topK: 32 });
+	});
+
+	it("keeps /sampling overrides across settings changes and rejects invalid values without changing requests", async () => {
+		const scripted = scriptedApi();
+		const settings = isolated({ temperature: 0.3, topP: 0.7 });
+		const { session, sessionManager } = await sdkSession(localModel(scripted.api), { settings });
+		const tui = tuiSlash({ session, sessionManager, settings });
+		expect(await tui.run("/sampling temperature .5")).toBe(true);
+		expect(await tui.run("/sampling top_p 0")).toBe(true);
+		expect(await tui.run("/sampling top_k 10")).toBe(true);
+		cfgTemperature.override(settings, 0.8);
+		cfgTopP.override(settings, 0.9);
+
+		const command = acpSlash(session);
+		for (const input of [
+			"/sampling temperature Infinity",
+			"/sampling temperature 0x1",
+			"/sampling top_p 1.01",
+			"/sampling top_k 1.5",
+			"/sampling top_k -1",
+			"/sampling top_k 20 extra",
+			"/sampling min_p 0.5",
+		]) {
+			expect(await command.run(input)).toEqual({ consumed: true, failed: true });
+		}
+		await session.sendUserMessage("Use the overrides");
+		expect(scripted.options.at(-1)).toMatchObject({ temperature: 0.5, topP: 0, topK: 10 });
+
+		expect(await tui.run("/sampling temperature default")).toBe(true);
+		expect(await tui.run("/sampling")).toBe(true);
+		expect(tui.showStatus).toHaveBeenLastCalledWith("temperature: 0.8, top_p: 0, top_k: 10");
+		await session.sendUserMessage("Use the configured temperature");
+		expect(scripted.options.at(-1)).toMatchObject({ temperature: 0.8, topP: 0, topK: 10 });
+	});
+
 	/** An SDK session whose only tool is `tool`; the first request calls it, later ones finish. */
 	function toolTurnSession(tool: string, args: Record<string, unknown>, options: Partial<CreateAgentSessionOptions>) {
 		const scripted = scriptedApi(call => (call === 1 ? toolUse(tool, args) : "done"));
@@ -311,9 +378,9 @@ describe("AgentSession message pipeline", () => {
 		return { ...scripted, sdk: sdkSession(localModel(scripted.api), { settings, toolNames: [tool], ...options }) };
 	}
 
-	function sideSession(chunks: string[], finalFlush = false): AgentSession {
+	function sideSession(chunks: string[], obfuscator?: SecretObfuscator): AgentSession {
 		return makeSession({
-			obfuscator: finalFlush ? new SecretObfuscator([{ type: "plain", content: "test-secret" }]) : undefined,
+			obfuscator,
 			sideStreamFn: () => {
 				const stream = new AssistantMessageEventStream();
 				const message = createAssistantMessage(chunks.join(""));
@@ -323,6 +390,26 @@ describe("AgentSession message pipeline", () => {
 			},
 		});
 	}
+
+	const sideSecret = "EPHEMERAL_DISPLAY_SECRET";
+	const makeSideObfuscator = () => new SecretObfuscator([{ type: "plain", content: sideSecret }]);
+
+	it("keeps a split secret placeholder masked in side-turn deltas and final content", async () => {
+		const obfuscator = makeSideObfuscator();
+		const placeholder = obfuscator.obfuscate(sideSecret);
+		const session = sideSession(["Echo ", placeholder.slice(0, -1), placeholder.slice(-1)], obfuscator);
+		const deltas: string[] = [];
+
+		const result = await session.runEphemeralTurn({
+			promptText: "Question?",
+			onTextDelta: delta => void deltas.push(delta),
+		});
+
+		expect(deltas.join("")).toBe(`Echo ${placeholder}`);
+		expect(result.replyText).toBe(`Echo ${placeholder}`);
+		expect(result.assistantMessage.content).toEqual([{ type: "text", text: `Echo ${placeholder}` }]);
+		expect(JSON.stringify({ result, deltas })).not.toContain(sideSecret);
+	});
 
 	/** Records an abortable side stream; abort ends it with an `aborted` error. */
 	function abortableSideStream() {
@@ -348,7 +435,7 @@ describe("AgentSession message pipeline", () => {
 
 	it.each([false, true])("awaits ordered async delivery, final flush=%s", async finalFlush => {
 		const chunks = ["A", finalFlush ? "$" : "B"];
-		const session = sideSession(chunks, finalFlush);
+		const session = sideSession(chunks, finalFlush ? makeSideObfuscator() : undefined);
 		const gates = [Promise.withResolvers<void>(), Promise.withResolvers<void>()];
 		const entered = [Promise.withResolvers<void>(), Promise.withResolvers<void>()];
 		const delivered: string[] = [];
@@ -380,7 +467,7 @@ describe("AgentSession message pipeline", () => {
 	});
 
 	it.each([false, true])("propagates async delivery failure, final flush=%s", async finalFlush => {
-		const session = sideSession(["A", finalFlush ? "$" : "B"], finalFlush);
+		const session = sideSession(["A", finalFlush ? "$" : "B"], finalFlush ? makeSideObfuscator() : undefined);
 		await expect(
 			session.runEphemeralTurn({
 				promptText: "Question?",
@@ -1290,6 +1377,23 @@ describe("AgentSession message pipeline", () => {
 		expect(requestOnSseEvent).toHaveBeenCalledWith(event, undefined);
 	});
 
+	it("records raw SSE frames masked while secrets are obfuscated", () => {
+		const secret = "PIPELINE_SSE_SECRET_VALUE";
+		const obfuscator = new SecretObfuscator([{ type: "plain", content: secret }]);
+		const requestOnSseEvent = vi.fn();
+		const session = bareSession({ obfuscator, onSseEvent: requestOnSseEvent });
+		const data = JSON.stringify({ type: "text_delta", text: `echo ${secret}` });
+		session.prepareSimpleStreamOptions({}).onSseEvent?.({
+			event: "content_block_delta",
+			data,
+			raw: ["event: content_block_delta", `data: ${data}`],
+		});
+		const captured = session.rawSseDebugBuffer.toRawText();
+		expect(captured).toContain(`echo ${obfuscator.obfuscate(secret)}`);
+		expect(captured).not.toContain(secret);
+		expect(JSON.stringify(requestOnSseEvent.mock.calls)).not.toContain(secret);
+	});
+
 	it("emits message_update to session listeners before slow extension handlers finish", async () => {
 		const { promise, resolve } = Promise.withResolvers<void>();
 		const extensionEmit = vi.fn(async (event: { type: string }) => {
@@ -1593,6 +1697,10 @@ describe("AgentSession message pipeline", () => {
 
 		await session.sendUserMessage("run it");
 
+		expect(session.agent.state.messages.find(message => message.role === "toolResult")).toMatchObject({
+			isError: false,
+			content: [expect.objectContaining({ type: "text", text: expect.stringContaining("output") })],
+		});
 		expect(contexts).toHaveLength(2);
 		const expected: TextContent[] = [
 			{

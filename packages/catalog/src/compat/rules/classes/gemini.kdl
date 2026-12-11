@@ -223,3 +223,11 @@ class "gemini" {
 		}
 	}
 }
+
+// Snapcompact frames: an 8px advance on a 22px pitch (`8on22-bw`). Gemini 3.x
+// bills a fixed 1,120-token budget per image regardless of pixels: 2048px packs
+// more chars per frame at the same bill.
+class "gemini" {
+	snapcompact-variant "8on22-bw"
+	snapcompact-frame-size 2048
+}

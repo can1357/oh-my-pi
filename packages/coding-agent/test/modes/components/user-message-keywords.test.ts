@@ -6,7 +6,7 @@ import { imageLinksForMessage } from "@oh-my-pi/pi-coding-agent/modes/utils/ui-h
 import { loadThemeSync } from "@oh-my-pi/pi-tui/theme/loader";
 import { currentTheme, setCurrentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { presetSymbols } from "@oh-my-pi/pi-tui/theme/symbols";
-import { chipLabel } from "../../../src/ui/composer/attachments";
+import { formatAtomChip, legacyTextToRichText } from "../../../src/atoms";
 import { enabledMagicKeywords } from "../../../src/ui/composer/magic-keywords";
 import { printRows } from "../../../src/ui/print-rows";
 import "../../../src/ui/styles/messages";
@@ -26,13 +26,18 @@ afterAll(() => {
 });
 
 /** The sent bubble's rows at 80 columns, styled; the keywords the settings enable glow. */
-function bubbleRaw(model: UserMessageModel): string {
-	const glowing = { magicKeywords: () => enabledMagicKeywords(Settings.instance), ...model };
+function bubbleRaw(model: Omit<UserMessageModel, "richText"> & { text: string }): string {
+	const { text, ...options } = model;
+	const glowing = {
+		richText: legacyTextToRichText(text),
+		magicKeywords: () => enabledMagicKeywords(Settings.instance),
+		...options,
+	};
 	return printRows(() => UserMessage({ model: glowing }), 80).join("\n");
 }
 
 /** The sent bubble's rows at 80 columns, ANSI stripped. */
-function bubbleText(model: UserMessageModel): string {
+function bubbleText(model: Parameters<typeof bubbleRaw>[0]): string {
 	return Bun.stripANSI(bubbleRaw(model));
 }
 
@@ -55,6 +60,16 @@ describe("user message magic-keyword highlighting", () => {
 });
 
 describe("user message bubble", () => {
+	it("renders structured secret atoms without reparsing literal legacy markers", () => {
+		const secret = { type: "secret", id: "", ref: "opaque-token" } as const;
+		const raw = printRows(
+			() => UserMessage({ model: { richText: ["Keep [Image #7] literal and use ", secret] } }),
+			80,
+		).join("\n");
+		expect(Bun.stripANSI(raw)).toContain(`Keep [Image #7] literal and use ${formatAtomChip(secret).label}`);
+		expect(raw).not.toContain("opaque-token");
+	});
+
 	it("collapses model tags to the model's visible label", () => {
 		const text = bubbleText({ text: 'ask <model agent="m1" name="Claude (Fast)"/> then continue' });
 		expect(text).toContain("Claude (Fast) then continue");
@@ -63,7 +78,7 @@ describe("user message bubble", () => {
 
 	it("collapses image markers to chips", () => {
 		const text = bubbleText({ text: "please inspect [Image #1, 800x600] before continuing" });
-		expect(text).toContain(`${chipLabel("image", 1)} before continuing`);
+		expect(text).toContain(`${formatAtomChip({ type: "image", n: 1 }).label} before continuing`);
 		expect(text).not.toContain("[Image #1");
 	});
 
@@ -87,9 +102,9 @@ describe("user message bubble", () => {
 			const text = bubbleText({
 				text: 'ask <model agent="m1" name="Fast"/> about [Image #1, 800x600] and [Video #2]',
 			});
-			expect(text).toContain(
-				`${nerd["mention.model"]} Fast about ${nerd["chip.image"]} #1 and ${nerd["chip.video"]} #2`,
-			);
+			const image = formatAtomChip({ type: "image", n: 1 }, key => nerd[key as keyof typeof nerd]);
+			const video = formatAtomChip({ type: "video", n: 2 }, key => nerd[key as keyof typeof nerd]);
+			expect(text).toContain(`${nerd["mention.model"]} Fast about ${image.label} and ${video.label}`);
 		} finally {
 			setCurrentTheme(restoreTheme);
 		}

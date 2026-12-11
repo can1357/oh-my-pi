@@ -247,7 +247,7 @@ describe("LiteLLM provider discovery", () => {
 	test("does not inherit a colliding bundled model's provider-specific wire transport (#9938)", async () => {
 		// A custom endpoint exposing `kimi-k3` must not inherit the bundled Fireworks
 		// `wireModelIdMode: "fireworks"` (the proxy rejects `accounts/fireworks/models/kimi-k3`).
-		// Only provider-independent reasoning hints may cross the provider boundary.
+		// Only the effort map may cross the provider boundary; effort support is a host contract.
 		const reference = {
 			id: "kimi-k3",
 			api: "openai-completions",
@@ -279,7 +279,8 @@ describe("LiteLLM provider discovery", () => {
 		expect(spec?.provider).toBe("e-infra");
 		expect(spec?.compat).not.toHaveProperty("wireModelIdMode");
 		expect(spec?.compat).not.toHaveProperty("toolSchemaFlavor");
-		expect(spec?.compat).toMatchObject({ supportsReasoningEffort: true, reasoningEffortMap: { max: "max" } });
+		expect(spec?.compat).not.toHaveProperty("supportsReasoningEffort");
+		expect(spec?.compat).toMatchObject({ reasoningEffortMap: { max: "max" } });
 		expect(buildModel(spec as ModelSpec<"openai-completions">).compat.wireModelIdMode).toBe("raw");
 	});
 

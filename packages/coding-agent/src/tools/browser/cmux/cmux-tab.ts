@@ -53,11 +53,13 @@ import type {
 	NetworkRouteOptions,
 } from "../network";
 import { matchesRequest, normalizeLimit, redactCredentialHeaders, urlMatcher } from "../network";
-import { extractReadableFromHtml, type ReadableExtractOptions, type ReadableFormat } from "../readable";
+import { extractReadableFromHtml, type ReadableFormat } from "../readable";
 import { FORM_SUMMARY_SOURCE, type FormSummary } from "../forms";
 import { normalizeSelectOptions, type SelectOptionInput, type SelectResult } from "../select-options";
 import { readStorageInPage } from "../storage-state";
 import {
+	type ExtractOptions,
+	extractArgs,
 	optionalSelectorArgs,
 	type PendingElement,
 	pendingElement,
@@ -1088,8 +1090,8 @@ export class CmuxTab implements InProcessRunTab {
 		return await this.evaluateOnSelector<FormSummary>(selector, FORM_SUMMARY_SOURCE, []);
 	}
 
-	async extract(formatArg?: ReadableFormat | null, opts?: ReadableExtractOptions): Promise<string> {
-		const format = formatArg ?? "markdown";
+	async extract(formatArg?: ReadableFormat | ExtractOptions | null, optsArg?: ExtractOptions): Promise<string> {
+		const { format, opts } = extractArgs(formatArg, optsArg);
 		const result = (await this.#request("browser.snapshot", { interactive: false })) as CmuxSnapshotResult;
 		const html = typeof result.page?.html === "string" ? result.page.html : "";
 		const url =

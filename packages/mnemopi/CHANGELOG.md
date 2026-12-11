@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+## [19.4.4] - 2026-12-04
+
+### Fixed
+
+- Fixed the on-demand fastembed runtime install failing permanently on Linux x64 when the onnxruntime-node CUDA postinstall download 404s: the fastembed runtime install now skips the CUDA download unless explicitly opted in, detects an incomplete install via a missing `onnxruntime-node` and retries it, and reports runtime-install failures at warn level (#21731) ([#21740](https://github.com/can1357/oh-my-pi/pull/21740) by [@koeria](https://github.com/koeria)).
+
+## [19.4.2] - 2026-12-03
+
 ### Fixed
 
 - Fixed an issue where a single memory rejected by a hosted embedding provider could prevent other memories in the batch from being embedded and block switching embedding models. Rejected memories remain searchable by keyword and are retried only when their text or the embedding model changes ([#21162](https://github.com/can1357/oh-my-pi/issues/21162)).

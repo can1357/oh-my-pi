@@ -90,9 +90,11 @@ export function buildResumeArgv(
 	const dropped = new Map<string, string>();
 	const cmd = [
 		...(options?.baseCmd ?? resolveRestartCmd()),
+		// `--restore <file>` goes directly after the base command so trust rules can match
+		// `<base> --restore <under-pattern>` with kept launch flags following (OSC 7577).
+		...(sessionFile ? ["--restore", path.resolve(sessionFile)] : []),
 		...restartArgv(
 			launchArgs,
-			sessionFile ? path.resolve(sessionFile) : undefined,
 			{
 				"--cwd": true,
 				...(activeProfile ? { "--profile": true } : undefined),

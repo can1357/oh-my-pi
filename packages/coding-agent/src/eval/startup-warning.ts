@@ -23,7 +23,7 @@ export async function resolvePythonEvalWarning({
 	if (!cfgEvalPy.get(settings)) return undefined;
 	const interpreter = cfgPythonInterpreter.get(settings)?.trim() || undefined;
 	const { checkPythonKernelAvailability } = require("./py/kernel") as typeof PythonKernel;
-	const availability = await checkPythonKernelAvailability(cwd, interpreter, { signal });
+	const availability = await checkPythonKernelAvailability(cwd, interpreter, { signal, settings });
 	if (availability.ok || signal?.aborted) return undefined;
 	// The reason embeds interpreter paths and spawn errors: shorten home, strip controls, bound length.
 	const [reason] = sanitizeDisplayWarnings([availability.reason ?? "no working Python interpreter"]);

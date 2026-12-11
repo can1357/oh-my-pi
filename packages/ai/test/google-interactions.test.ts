@@ -11,7 +11,6 @@ import { Type } from "@sinclair/typebox";
 // the live endpoint (signatures truncated, still valid base64).
 
 const SIG_CALL = "Et4CCtsCAWkUfROH5SxXBgsP";
-const SIG_ANSWER = "EsMBCsABAWkUfRNJH9c/xHGI";
 const SIG_SUMMARY = "Es8KCswKAWkUfRNkTU24eSaE";
 const PNG = "iVBORw0KGgo=";
 

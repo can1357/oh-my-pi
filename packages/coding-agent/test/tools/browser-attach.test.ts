@@ -39,7 +39,12 @@ import {
 	type PuppeteerBrowserHandle,
 	releaseBrowser,
 } from "@oh-my-pi/pi-coding-agent/tools/browser/registry";
-import { acquireTab, getTab, listTabs } from "@oh-my-pi/pi-coding-agent/tools/browser/tab-supervisor";
+import {
+	acquireTab,
+	getTab,
+	listTabs,
+	releaseTabsForOwner,
+} from "@oh-my-pi/pi-coding-agent/tools/browser/tab-supervisor";
 import { Process, ProcessStatus } from "@oh-my-pi/pi-natives";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import {
@@ -671,6 +676,41 @@ describe("pickElectronTarget", () => {
 			expect(await run(borrowedName, TITLE)).toMatchObject({ value: borrowedName });
 			await invoke({ action: "close", name: borrowedName, kill: true });
 			expect(await probeCdpStatus(`${chromium.cdpUrl}/json/version`, { timeoutMs: 1500 })).toBe(200);
+		},
+		30_000,
+	);
+
+	test.skipIf(!CHROMIUM_AVAILABLE)(
+		"keeps a spawned app owned after a non-kill close, reattaches to it, and kills it when its session ends",
+		async () => {
+			const exe = await ensureChromiumExecutable();
+			if (!exe) throw new Error("Expected a Chromium executable");
+			await using root = await TempDir.create("@omp-browser-spawned-owner-");
+			await using prelude = makePrelude("spawned-owner");
+			const ownerId = `owner-${crypto.randomUUID()}`;
+			prelude.session.getEvalKernelOwnerId = () => ownerId;
+			const argv = [...CHROME_FLAGS, `--user-data-dir=${root.join("profile")}`];
+			const name = uniqueName("spawned-owner");
+			const url = "data:text/html,<title>Spawned owner</title>";
+			const openTab = async () => {
+				await prelude.invoke({ action: "open", name, app: exe, argv, url });
+				const tab = getTab(name);
+				if (tab?.backend !== "worker" || !("subprocess" in tab.browser)) throw new Error("Expected a spawned tab");
+				const { subprocess } = tab.browser;
+				if (!subprocess) throw new Error("Expected omp to own the spawned app");
+				return subprocess;
+			};
+			const spawned = await openTab();
+			await prelude.invoke({ action: "close", name });
+			expect(spawned.exitCode).toBeNull();
+			// Reopening adopts the still-running app as omp's, not as a borrowed CDP endpoint.
+			expect(await openTab()).toBe(spawned);
+			await prelude.invoke({ action: "close", name });
+			expect(spawned.exitCode).toBeNull();
+			await releaseTabsForOwner(ownerId, { kill: true });
+			await spawned.exited;
+			// POSIX reports a signal kill as a null exitCode with a signalCode.
+			expect(spawned.exitCode ?? spawned.signalCode).not.toBeNull();
 		},
 		30_000,
 	);

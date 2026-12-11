@@ -11,22 +11,34 @@
 import {
 	batch,
 	computed,
+	effect,
 	type JSXNode,
 	type KeyEvent,
+	nativeFeature,
+	nativeRendering,
+	nativeSupports,
 	onCleanup,
 	type Reactive,
 	read,
 	signal,
 	structural,
 	type UiNode,
+	untrack,
 } from "@oh-my-pi/pi-tui";
-import { formatBytes, sanitizeText } from "@oh-my-pi/pi-utils";
+import type { OverlayHandle, OverlayOptions } from "../../shell/overlays";
+import { formatBytes, logger, sanitizeText } from "@oh-my-pi/pi-utils";
 import { flattenLine } from "@oh-my-pi/pi-tui/text/sanitize";
 import * as path from "node:path";
 import type { TspPickerAction, TspPickerItem, TspSpan } from "@oh-my-pi/pi-wire";
 import { excerptAround, wordQuery } from "../../../session/search-query";
+import type { SessionForkTrigger } from "../../../session/session-entries";
+import { type FamilyTreeLeafRow, foldSessionFamilies } from "../../../modes/view-model/overlays/session-families";
+import type { ConversationNode } from "../../../session/conversation-tree";
+import { conversationLeafText, conversationSplitText } from "../../../modes/view-model/overlays/conversation-rows";
+import { SessionGraph, type SessionGraphRow } from "./session-graph";
 import {
 	SessionSearch,
+	type SessionFamilyTreeLoader,
 	type SessionHistoryMatcher,
 	type SessionListing,
 	type SessionSelectorEntry,
@@ -35,7 +47,7 @@ import { tokenHits } from "../../styles/pickers/common";
 import "../../styles/pickers/sessions";
 import type { SessionsLookTerm } from "../../styles/pickers/sessions";
 import { findNode } from "../../node-tree";
-import { applyEdit } from "../panels/common";
+import { ActionButton, applyEdit } from "../panels/common";
 import { editLine, type LineState } from "../settings/line-edit";
 import { pickerAge, pickerDate } from "./format";
 import { getKeybindings } from "../../../config/keybindings/keybindings";
@@ -58,8 +70,15 @@ export interface SessionSelectorProps {
 	onDelete?(session: SessionSelectorEntry): Promise<boolean>;
 	onRename?(session: SessionSelectorEntry, title: string): Promise<string | undefined>;
 	onSetPinned?(session: SessionSelectorEntry, pinned: boolean): Promise<void>;
+	/**
+	 * Opens a view above the picker (the shell's overlay stack): where given and Tern draws `el` rows with
+	 * program stylesheets, a family's fork graph opens as a popover over the picker; else it unfolds in the list.
+	 */
+	showOverlay?(view: () => JSXNode, options: OverlayOptions): OverlayHandle;
 	/** Every project's sessions (Tab); absent: no scope switch. */
 	loadAllSessions?(): Promise<SessionListing>;
+	/** Reads the prompts an unfolded family's forks branched with, which name them in its tree and graph. */
+	readonly loadFamilyTree?: SessionFamilyTreeLoader;
 	/** The complete folder listing replacing the preliminary `sessions` once it settles. */
 	readonly completeSessions?: Promise<readonly SessionSelectorEntry[]>;
 	/** The matching passage from each session's newest recorded prompt, in prompt-recency order. */
@@ -151,6 +170,26 @@ function sessionFolder(session: SessionSelectorEntry): string {
 	return shortenPath(session.cwd || path.dirname(session.path));
 }
 
+/** A fork's badge: what created it from its parent; an unrecorded trigger shows as `fork`. */
+const FORK_BADGES: Readonly<Record<SessionForkTrigger, string>> = {
+	rewind: "Rewind",
+	edit: "Edit",
+	retry: "Retry",
+	fork: "Fork",
+	btw: "/btw",
+	tan: "Tan",
+	transfer: "Transfer",
+	collab: "Collab",
+	task: "Task",
+	linked: "Linked",
+};
+
+/** No family unfolds in the list. */
+const NO_FAMILIES: ReadonlySet<string> = new Set();
+
+/** Separates a session's last prompt from its reply on the detail line. */
+const EXCHANGE_SEPARATOR = " → ";
+
 /** Separates a session's folder from its matching passage on the detail line. */
 const FOLDER_SEPARATOR = " · ";
 
@@ -170,6 +209,17 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 	const titles = signal(new Map<string, string>());
 	const deleted = signal(new Set<string>());
 	const pins = signal<ReadonlySet<string>>(props.pinnedIds ?? new Set());
+	/** Root paths of the automatic-fork families shown as fork trees instead of their newest session. */
+	const openFamilies = signal<ReadonlySet<string>>(new Set());
+	/**
+	 * Tern draws `el` rows with program stylesheets and the picker can open a popover: the list keeps each family
+	 * folded onto its newest session, and the family's fork graph opens over it instead of unfolding into the list.
+	 */
+	const graphMode = computed(() => props.showOverlay !== undefined && nativeSupports("el") && nativeFeature("styles"));
+	/** The fork graph of the selected session's family is open (Tern). */
+	const graphOpen = signal(false);
+	/** The graph row last clicked, by family root: Enter resumes it while its family's graph shows. */
+	const graphPick = signal<{ root: string; path: string } | undefined>(undefined);
 	const scope = signal<"folder" | "all">("folder");
 	const global = signal<readonly SessionSelectorEntry[] | undefined>(undefined);
 	const message = signal<{ kind: "loading" | "error"; text: string } | undefined>(undefined);
@@ -235,9 +285,40 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 		const found = history();
 		return found?.query === query() ? found.excerpts : undefined;
 	});
+	/** Conversation trees of unfolded families, by root path, as {@link SessionSelectorProps.loadFamilyTree} read them. */
+	const familyTrees = signal<ReadonlyMap<string, ConversationNode>>(new Map());
+	/** The unsearched list with its automatic-fork families folded; a search lists every session on its own. */
+	const families = structural(() =>
+		query()
+			? undefined
+			: foldSessionFamilies(
+					pinnedFirst(all()),
+					graphMode() ? NO_FAMILIES : openFamilies(),
+					session => pins().has(session.id),
+					props.currentSessionPath,
+					familyTrees(),
+				),
+	);
+	/** An unfolded family's row as it reads folded: its title and `N branches · latest …`, by root path. */
+	const familyHeadings = structural(() => {
+		const view = families();
+		const out = new Map<string, { count: number; newest: SessionSelectorEntry }>();
+		if (!view) return out;
+		for (const [member, root] of view.familyOf) {
+			const session = byPath()(member);
+			if (!session) continue;
+			const known = out.get(root);
+			if (!known) out.set(root, { count: 1, newest: session });
+			else {
+				known.count++;
+				if (session.modified > known.newest.modified) known.newest = session;
+			}
+		}
+		return out;
+	});
 	const visible = structural(() => {
 		const plan = matches();
-		if (!plan) return pinnedFirst(all());
+		if (!plan) return families()?.rows ?? pinnedFirst(all());
 		const late = fuzzy();
 		return pinnedFirst(plan.rank(Array.from(promptExcerpts()?.keys() ?? []), late?.search === plan ? late.rows : []));
 	});
@@ -388,7 +469,9 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 		});
 	};
 	const resume = (): void => {
-		const session = selected();
+		const pick = graphShown() ? graphPick() : undefined;
+		const picked = pick?.root === graphRoot() ? all().find(row => row.path === pick?.path) : undefined;
+		const session = picked ?? selected();
 		if (session) props.onSelect(session);
 	};
 	const requestDelete = (): void => {
@@ -416,6 +499,44 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 		} catch (err) {
 			showError(err);
 		}
+	};
+	/** Whether the selected session's family shows its forks: its graph (Tern) or its unfolded tree. */
+	const familyShown = (root: string): boolean => (graphMode() ? graphOpen() : openFamilies().has(root));
+	/**
+	 * Opens or closes the fork graph of the selected session's family (Tern), else unfolds the family into its
+	 * fork tree in the list, or folds it back onto its newest session.
+	 */
+	const toggleFamily = (): void => {
+		const view = families();
+		const session = selected();
+		const root = session && view?.familyOf.get(session.path);
+		if (!view || !root) return;
+		if (graphMode()) {
+			batch(() => {
+				graphOpen.set(!graphOpen());
+				graphPick.set(undefined);
+			});
+			return;
+		}
+		const open = new Set(openFamilies());
+		batch(() => {
+			if (open.delete(root)) {
+				openFamilies.set(open);
+				// Stay on the session while it is still listed (pinned, or the family's row); else land on the row
+				// the family folded onto, not a pinned member above it.
+				const view = families();
+				const shown = visible().some(row => row.path === session.path)
+					? -1
+					: visible().findIndex(row => view?.folded.has(row.path) && view.familyOf.get(row.path) === root);
+				if (shown >= 0) {
+					ensureWindow(shown);
+					selectedPath.set(visible()[shown]!.path);
+				}
+			} else {
+				openFamilies.set(open.add(root));
+				ensureWindow(selectedIndex());
+			}
+		});
 	};
 	const showError = (err: unknown): void =>
 		batch(() => {
@@ -510,6 +631,10 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 		errorOpen.set(false);
 		const dialog = rename();
 		const keybindings = getKeybindings();
+		if (graphShown()) {
+			onGraphKey(key);
+			return true;
+		}
 		if (dialog) {
 			if (matchesSelectCancel(key, keybindings)) rename.set(undefined);
 			else if (keybindings.matches(key, "tui.input.submit")) void submitRename();
@@ -545,6 +670,10 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 		}
 		if (keybindings.matches(key, "app.session.unpin")) {
 			void setPinned(false);
+			return true;
+		}
+		if (keybindings.matches(key, "app.session.family")) {
+			toggleFamily();
 			return true;
 		}
 		if (matchesAppInterrupt(key, keybindings)) {
@@ -666,6 +795,45 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 			return passage;
 		};
 	});
+	/**
+	 * A fork's or family member's last prompt and the start of its reply, the detail line outside a search:
+	 * its title repeats its parent's, and sibling branches differ there. A retry asks its parent's last prompt
+	 * again, so only its reply tells them apart: it leads alone, the prompt dropped where narrow rows cut it.
+	 */
+	const exchangePassage = (session: SessionSelectorEntry): Passage | undefined => {
+		if (!session.lastPrompt) return undefined;
+		if (session.parentSessionPath === undefined && !families()?.familyOf.has(session.path)) return undefined;
+		const reply = session.lastReply ? sanitizeText(session.lastReply) : undefined;
+		const parent = session.parentSessionPath === undefined ? undefined : byPath()(session.parentSessionPath);
+		if (reply && parent?.lastPrompt === session.lastPrompt) {
+			const text = `${EXCHANGE_SEPARATOR.trimStart()}${reply}`;
+			return { text, hits: [], spans: [{ t: EXCHANGE_SEPARATOR.trimStart(), s: "dim" }, { t: reply }] };
+		}
+		const prompt = sanitizeText(session.lastPrompt);
+		if (!reply) return { text: prompt, hits: [], spans: [{ t: prompt }] };
+		return {
+			text: `${prompt}${EXCHANGE_SEPARATOR}${reply}`,
+			hits: [],
+			spans: [{ t: prompt }, { t: EXCHANGE_SEPARATOR, s: "dim" }, { t: reply, s: "dim" }],
+		};
+	};
+	/** One line of transcript text, as excerpts reach a row. */
+	const line = (text: string): string => flattenLine(sanitizeText(text));
+	const leafText = (row: FamilyTreeLeafRow): { name: string; detail: string } =>
+		conversationLeafText(row.leaf, row.siblings, row.copies);
+	/** The first row of each unfolded family in the list, which carries the family's heading. */
+	const familyFirstRows = structural(() => {
+		const view = families();
+		const out = new Set<string>();
+		if (!view) return out;
+		let previous: string | undefined;
+		for (const row of view.rows) {
+			const root = view.shapes.has(row.path) ? view.familyOf.get(row.path) : undefined;
+			if (root !== undefined && root !== previous) out.add(row.path);
+			previous = root;
+		}
+		return out;
+	});
 	/** The window over the list as it is now: a list that shrank under it (deletes) slides it back. */
 	const slice = structural(() => {
 		const list = visible();
@@ -679,9 +847,21 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 		const withFolder = showFolder();
 		const pinned = pins();
 		const lookupPassage = passageFor();
+		const view = families();
 		return nativeRows().map(session => {
-			const label = truncateToWidth(sessionLabel(session), TRUNCATE_LENGTHS.LINE);
-			const passage = lookupPassage(session, label);
+			const tree = view?.treeRows.get(session.path);
+			const leaf = tree ? leafText(tree) : undefined;
+			const label = truncateToWidth(leaf?.name ?? sessionLabel(session), TRUNCATE_LENGTHS.LINE);
+			const hidden = view?.folded.get(session.path);
+			const passage =
+				lookupPassage(session, label) ??
+				(leaf
+					? leaf.detail
+						? { text: leaf.detail, hits: [], spans: [{ t: leaf.detail }] }
+						: undefined
+					: hidden
+						? familyPassage(session, hidden, at)
+						: exchangePassage(session));
 			const folder = withFolder ? folderSpans(sessionFolder(session)) : undefined;
 			const detail =
 				folder && passage
@@ -693,13 +873,23 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 			if (session.status === "interrupted") badges.push({ text: "Interrupted", tone: "warning" });
 			if (session.status === "error") badges.push({ text: "Error", tone: "error" });
 			if (session.status === "aborted") badges.push({ text: "Aborted", tone: "muted" });
-			if (session.parentSessionPath)
-				badges.push({ text: "Fork", title: `Forked from “${parentLabel(session.parentSessionPath)}”` });
+			// A folded family's row stands for the family, not the fork it resumes.
+			if (session.parentSessionPath && !hidden)
+				badges.push({
+					text: FORK_BADGES[session.forkTrigger ?? "fork"],
+					title: `Forked from “${parentLabel(session.parentSessionPath)}”`,
+				});
+			const shape = view?.shapes.get(session.path);
 			return {
 				id: session.path,
 				label,
 				...(detail ? { detail } : {}),
 				...(badges.length ? { badges } : {}),
+				...(shape
+					? { depth: shape.depth, ...(shape.parent ? { open: true } : {}) }
+					: hidden
+						? { open: false }
+						: {}),
 				facts: {
 					when: pickerAge(session.modified.getTime(), at),
 					size: formatBytes(session.size),
@@ -709,6 +899,209 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 			};
 		});
 	});
+	/** The family whose graph shows (Tern): the selected session's, while the graph is open. */
+	const graphRoot = structural((): string | undefined => {
+		if (!graphMode() || !graphOpen()) return undefined;
+		const focus = selected();
+		return focus ? families()?.familyOf.get(focus.path) : undefined;
+	});
+	/** The fork graph's rows (Tern): the family of {@link graphRoot} unfolded, top to bottom. */
+	const graphRows = structural((): SessionGraphRow[] | undefined => {
+		const root = graphRoot();
+		if (root === undefined) return undefined;
+		// The graph shows the whole family, pinned members in it.
+		const view = foldSessionFamilies(
+			pinnedFirst(all()),
+			new Set([root]),
+			() => false,
+			props.currentSessionPath,
+			familyTrees(),
+		);
+		const at = now();
+		return view.rows.flatMap((row): SessionGraphRow[] => {
+			const shape = view.shapes.get(row.path);
+			if (!shape || view.familyOf.get(row.path) !== root) return [];
+			const badge =
+				row.forkTrigger && row.parentSessionPath !== undefined ? { badge: FORK_BADGES[row.forkTrigger] } : {};
+			const session = {
+				id: row.id,
+				path: row.path,
+				shape,
+				...badge,
+				age: pickerAge(row.modified.getTime(), at),
+				current: row.path === props.currentSessionPath,
+			};
+			const tree = view.treeRows.get(row.path);
+			if (!tree) {
+				// The session tree, until the family's conversation tree is read: each row's own last exchange.
+				const parent = row.parentSessionPath === undefined ? undefined : byPath()(row.parentSessionPath);
+				const prompt = row.lastPrompt && parent?.lastPrompt !== row.lastPrompt ? line(row.lastPrompt) : undefined;
+				const reply = row.lastReply ? `→ ${line(row.lastReply)}` : undefined;
+				const detail = [prompt, reply].filter(Boolean).join(" ");
+				return [
+					{
+						...session,
+						title: truncateToWidth(sessionLabel(row), TRUNCATE_LENGTHS.LINE),
+						...(detail ? { detail } : {}),
+					},
+				];
+			}
+			const leaf = leafText(tree);
+			return [
+				...tree.splits.map(({ split, shape: splitShape }, index): SessionGraphRow => {
+					const text = conversationSplitText(split);
+					return {
+						id: `${row.id}:split${index}`,
+						path: `${row.path}#split${index}`,
+						split: true,
+						shape: splitShape,
+						title: text.label,
+						...(text.detail ? { detail: text.detail } : {}),
+						age: "",
+						current: false,
+					};
+				}),
+				{ ...session, title: truncateToWidth(leaf.name, TRUNCATE_LENGTHS.LINE), detail: leaf.detail },
+			];
+		});
+	});
+	/**
+	 * Reads the conversation trees of the families now unfolded (the list's, or the graph's family in Tern), again
+	 * when a family gains members; until one arrives its rows show the session tree.
+	 */
+	/** The member set last requested per family root: only that request's tree is kept. */
+	const latestTrees = new Map<string, string>();
+	effect(() => {
+		const load = props.loadFamilyTree;
+		const view = families();
+		// A native list without the graph draws no split rows: it keeps the session tree.
+		const roots = graphMode() ? [graphRoot()] : nativeRendering() ? [] : [...openFamilies()];
+		if (!load || !view) return;
+		untrack(() => {
+			for (const root of roots) {
+				if (root === undefined) continue;
+				const created = (session: SessionSelectorEntry): number =>
+					session.path === root ? -Infinity : (session.created ?? session.modified).getTime();
+				const paths = [...view.familyOf]
+					.filter(([, family]) => family === root)
+					.flatMap(([path]) => byPath()(path) ?? [])
+					.sort((a, b) => created(a) - created(b))
+					.map(member => member.path);
+				const key = paths.join("\0");
+				if (latestTrees.get(root) === key) continue;
+				latestTrees.set(root, key);
+				load(paths).then(
+					tree => {
+						// A family that changed meanwhile has a newer request in flight; this tree would not cover it.
+						if (tree && latestTrees.get(root) === key)
+							familyTrees.set(new Map(familyTrees.peek()).set(root, tree));
+					},
+					err => logger.debug("Family tree unavailable", { root, error: String(err) }),
+				);
+			}
+		});
+	});
+	const graphShown = computed(() => graphRoot() !== undefined);
+	/** The graph row drawn selected: the one last picked in this family, else the family's row in the list. */
+	const graphSelected = (): string | undefined => {
+		const pick = graphPick();
+		return pick?.root === graphRoot() ? pick?.path : selected()?.path;
+	};
+	const closeGraph = (): void =>
+		batch(() => {
+			graphOpen.set(false);
+			graphPick.set(undefined);
+		});
+	/** Keys of the graph view: ↑/↓ walk the family's sessions, Enter resumes one, Esc or the toggle goes back. */
+	const onGraphKey = (key: KeyEvent): void => {
+		const keybindings = getKeybindings();
+		if (keybindings.matches(key, "app.session.family") || matchesAppInterrupt(key, keybindings)) {
+			closeGraph();
+			return;
+		}
+		const id = selectKeyId(key, keybindings);
+		if (id === "enter") resume();
+		else if (id === "ctrl+c") (props.onExit ?? props.onCancel)();
+		else if (id === "up" || id === "down") {
+			const rows = (graphRows() ?? []).filter(row => !row.split);
+			const root = graphRoot();
+			if (!rows.length || root === undefined) return;
+			const at = rows.findIndex(row => row.path === graphSelected());
+			const next = Math.max(0, Math.min(rows.length - 1, at + (id === "up" ? -1 : 1)));
+			graphPick.set({ root, path: rows[next]!.path });
+		}
+	};
+	/**
+	 * The fork graph of the selected session's family, a popover over the picker (Tern). The picker keeps the
+	 * keyboard: its key handler walks the graph while it shows.
+	 */
+	const graphView = (): JSXNode => (
+		<overlay
+			key="session-forks"
+			anchor="center"
+			size="lg"
+			modal
+			role="omp.overlay.sessions.graph"
+			head={() => {
+				const focus = selected();
+				return focus ? `Forks of “${sessionLabel(focus)}”` : "Forks";
+			}}
+			actions={{ outside: "back" }}
+			onAction={act => {
+				if (act === "back") closeGraph();
+				else if (act === "resume" && !props.locked?.()) resume();
+			}}
+		>
+			<SessionGraph
+				rows={() => graphRows() ?? []}
+				selected={graphSelected}
+				onPick={(path, activate) => {
+					const root = graphRoot();
+					if (props.locked?.() || root === undefined) return;
+					graphPick.set({ root, path });
+					if (activate) resume();
+				}}
+			/>
+			<row key="graph-actions" gap="sm" justify="end">
+				<ActionButton id="back" label="Back" keys={actionKbd("app.session.family", "alt+e")} />
+				<ActionButton id="resume" label="Resume" keys={confirmKbd()} tone="accent" />
+			</row>
+		</overlay>
+	);
+	// The graph's popover lives in the shell's overlay stack, opened and closed as the graph shows.
+	let popover: OverlayHandle | undefined;
+	const dropPopover = (): void => {
+		const open = popover;
+		popover = undefined;
+		open?.close();
+	};
+	effect(() => {
+		const shown = graphShown();
+		untrack(() => {
+			if (!shown) dropPopover();
+			else
+				popover ??= props.showOverlay?.(graphView, {
+					focus: false,
+					onClose: () => {
+						popover = undefined;
+						closeGraph();
+					},
+				});
+		});
+	});
+	onCleanup(dropPopover);
+	/**
+	 * A folded family's detail: how many branches it holds and when the newest moved (`6 branches · latest 1m
+	 * ago`). The row stands for the family; Enter resumes that newest branch.
+	 */
+	const familyPassage = (session: SessionSelectorEntry, hidden: number, at: number): Passage => {
+		// The row may stand for an older member (the current session): `latest` is the family's newest.
+		const root = families()?.familyOf.get(session.path);
+		const newest = (root === undefined ? undefined : familyHeadings().get(root)?.newest) ?? session;
+		const age = pickerAge(newest.modified.getTime(), at);
+		const text = `${hidden + 1} branches · latest ${age === "now" ? "just now" : `${age} ago`}`;
+		return { text, hits: [], spans: [{ t: text }] };
+	};
 	const order = structural(() => nativeRows().map(row => row.path));
 	const hits = structural((): Record<string, [number, number][]> | undefined => {
 		const tokens = matches()?.tokens;
@@ -721,6 +1114,9 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 		}
 		return out;
 	});
+	/** The family toggle's name for the family rooted at `root`. */
+	const familyLabel = (root: string): string =>
+		graphMode() ? (familyShown(root) ? "Hide graph" : "Show graph") : familyShown(root) ? "Fold forks" : "Show forks";
 	const actions = (): TspPickerAction[] => {
 		const out = [pickerAction("resume", "Resume", confirmKbd(), { primary: true })];
 		const [deleteKey] = getKeybindings().keysFor("app.session.delete");
@@ -737,6 +1133,8 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 				),
 			);
 		}
+		const root = session && families()?.familyOf.get(session.path);
+		if (root) out.push(pickerAction("family", familyLabel(root), actionKbd("app.session.family", "alt+e")));
 		if (props.loadAllSessions)
 			out.push(pickerAction("scope", scope() === "all" ? "This folder" : "All projects", "tab"));
 		out.push(pickerAction("close", "Close", interruptKbd(), { end: true }));
@@ -764,6 +1162,10 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 			const [pinKey] = keybindings.keysFor(pinned ? "app.session.unpin" : "app.session.pin");
 			if (pinKey) parts.push(`${formatKeyHint(pinKey)} ${pinned ? "unpin" : "pin"}`);
 		}
+		const focused = selected();
+		const root = focused && families()?.familyOf.get(focused.path);
+		const [familyKey] = keybindings.keysFor("app.session.family");
+		if (root && familyKey) parts.push(`${formatKeyHint(familyKey)} ${familyLabel(root).toLowerCase()}`);
 		parts.push(`${formatKeyHint("enter")} select`);
 		parts.push(`${formatKeyHint("tab")} ${scope() === "all" ? "current folder" : "all projects"}`);
 		parts.push(`${formatKeyHint(appInterruptKeys(keybindings)[0] ?? "escape")} cancel`);
@@ -776,6 +1178,7 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 		const choice = confirmDelete();
 		const dialog = rename();
 		const pinned = pins();
+		const view = families();
 		return {
 			look: "omp.sessions",
 			title:
@@ -785,8 +1188,25 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 			sessions: visible(),
 			tokens: matches()?.tokens ?? [],
 			describe: session => {
-				const title = replaceTabs(sessionLabel(session));
-				const passage = lookupPassage(session, title);
+				const hidden = view?.folded.get(session.path);
+				const shape = view?.shapes.get(session.path);
+				// In an unfolded family's conversation tree every member shares the family's title: a leaf goes by
+				// its branch, under the splits it leads out of.
+				const tree = view?.treeRows.get(session.path);
+				const leaf = tree ? leafText(tree) : undefined;
+				const title = replaceTabs(leaf?.name ?? sessionLabel(session));
+				const passage =
+					lookupPassage(session, title) ??
+					(leaf
+						? leaf.detail
+							? { text: leaf.detail, hits: [], spans: [] }
+							: undefined
+						: hidden
+							? familyPassage(session, hidden, at)
+							: exchangePassage(session));
+				const rootPath = familyFirstRows().has(session.path) ? view?.familyOf.get(session.path) : undefined;
+				const root = rootPath === undefined ? undefined : byPath()(rootPath);
+				const members = rootPath === undefined ? undefined : familyHeadings().get(rootPath);
 				const folder = withFolder ? sessionFolder(session) : "";
 				// The passage follows the folder, its hits moved along with it.
 				const shift = folder && passage ? folder.length + FOLDER_SEPARATOR.length : 0;
@@ -802,7 +1222,27 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 					pinned: pinned.has(session.id),
 					status: session.status,
 					model: session.model ?? "",
-					fork: session.parentSessionPath !== undefined,
+					fork:
+						session.parentSessionPath === undefined || hidden
+							? undefined
+							: FORK_BADGES[session.forkTrigger ?? "fork"],
+					shape,
+					...(root && members
+						? {
+								heading: {
+									title: replaceTabs(sessionLabel(root)),
+									detail: familyPassage(session, members.count - 1, at).text,
+								},
+							}
+						: {}),
+					...(tree?.splits.length
+						? {
+								splits: tree.splits.map(({ split, shape: splitShape }) => ({
+									shape: splitShape,
+									...conversationSplitText(split),
+								})),
+							}
+						: {}),
 				};
 			},
 			message: message(),
@@ -835,6 +1275,7 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 		else if (act === "delete") requestDelete();
 		else if (act === "rename") requestRename();
 		else if (act === "pin") void setPinned();
+		else if (act === "family") toggleFamily();
 		else if (act === "scope") {
 			if (props.loadAllSessions) void toggleScope();
 		} else if (act === "clear") setQuery({ text: "", cursor: 0 });
@@ -907,7 +1348,7 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 				noun="sessions"
 				size={props.standalone ? "screen" : "lg"}
 				role="omp.picker.sessions"
-				layout="cards"
+				layout={() => (families()?.shapes.size ? "tree" : "cards")}
 				density="snug"
 				preview="none"
 				query={() => search().text}

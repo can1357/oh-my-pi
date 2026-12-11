@@ -42,6 +42,7 @@ use std::{
 	borrow::Cow,
 	cell::OnceCell,
 	collections::{HashMap, HashSet},
+	ffi::OsString,
 	fmt::Write as _,
 	io::{self, Write as _},
 	net::{IpAddr, ToSocketAddrs},
@@ -52,7 +53,7 @@ use clap::Parser;
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-	host::{INTERRUPTED_EXIT_CODE, ProcContext, Process, ShellPaths, strip_errno},
+	host::{INTERRUPTED_EXIT_CODE, LossyString, ProcContext, Process, ShellPaths, strip_errno},
 	proc_snapshot::ProcInfo,
 };
 
@@ -73,7 +74,7 @@ use windows as platform;
 #[derive(Parser)]
 #[command(disable_help_flag = true, disable_version_flag = true)]
 pub(crate) struct LsofCommand {
-	#[arg(num_args = 0.., trailing_var_arg = true, allow_hyphen_values = true)]
+	#[arg(num_args = 0.., trailing_var_arg = true, allow_hyphen_values = true, value_parser = LossyString)]
 	argv: Vec<String>,
 }
 
@@ -82,9 +83,9 @@ impl Process for LsofCommand {
 
 	/// Puts a `--` ahead of the arguments so clap hands every one through,
 	/// including a later `--` that ends lsof's own option scan.
-	fn rewrite_argv(mut argv: Vec<String>) -> Vec<String> {
+	fn rewrite_argv(mut argv: Vec<OsString>) -> Vec<OsString> {
 		if !argv.is_empty() {
-			argv.insert(1, "--".to_owned());
+			argv.insert(1, OsString::from("--"));
 		}
 		argv
 	}
@@ -2108,7 +2109,7 @@ mod tests {
 
 		#[tokio::test]
 		async fn command_prefix_and_exclusion() {
-			let mut child = std::process::Command::new("sleep").arg("30").spawn().expect("spawn sleep");
+			let mut child = crate::host::sleeper("30");
 			let pid = child.id().to_string();
 			let (code, out, _) = lsof(&["-c", "slee", "-a", "-p", &pid, "-d", "cwd", "-t"]).await;
 			let (excluded_code, excluded_out, _) = lsof(&["-c", "^sleep", "-a", "-p", &pid, "-d", "cwd", "-t"]).await;

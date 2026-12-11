@@ -116,7 +116,7 @@ export function applyOpenAIReasoningEffortFallback(params: unknown, fallback: Op
 		if (!isRecord(kwargs) || typeof kwargs.reasoning_effort !== "string") return false;
 		const effort = kwargs.reasoning_effort;
 		deleteTemplateKwargReasoningEffort(kwargs, params);
-		// The `qwen-chat-template` dialect rides kwargs alone; keep the effort
+		// The kwargs dialects (`qwen-chat-template`, `chat-template`) ride kwargs alone; keep the effort
 		// selection alive on the standard OpenAI field (Ninfer-style servers
 		// accept it, vLLM-style renderers ignore it).
 		if (typeof params.reasoning_effort !== "string") params.reasoning_effort = effort;

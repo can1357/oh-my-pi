@@ -91,6 +91,15 @@ export interface SessionHeader {
 	 */
 	additionalDirectories?: string[];
 	parentSession?: string;
+	/** What created this session from `parentSession`. Absent on sessions written before it was recorded. */
+	forkTrigger?: SessionForkTrigger;
+	/** A rewind, edit or retry: the last entry it kept from `parentSession` (null: none, it went back to the start). */
+	forkedAt?: string | null;
+	/**
+	 * A rewind, edit or retry: the session whose own turns it went back into, the one it branches off in the
+	 * conversation. `parentSession` is the session it was made from, which itself may have gone back past there.
+	 */
+	branchOf?: string;
 	/**
 	 * Set, to the `parentSession` id, when this session is that same conversation
 	 * continued in a new file because it could not keep writing its own (another
@@ -121,8 +130,51 @@ export interface SessionSpend {
 	aiu?: AiuTotals;
 }
 
+/**
+ * What created a session from its {@link SessionHeader.parentSession}.
+ *
+ * Automatic, made by going back in a conversation:
+ * - `rewind`: Esc Esc, `/branch`, the rewind selector, or the `branch` API (extensions, RPC, ACP)
+ * - `edit`, `retry`: a turn's Edit or Retry action
+ *
+ * Deliberate:
+ * - `fork`: `/fork`, a turn's Fork, `--fork` (also Tern's fork pane), or the `fork` API (RPC, ACP)
+ * - `btw`: a `/btw` answer taken into the conversation
+ * - `tan`: a `/tan` background agent's copy of the conversation
+ * - `transfer`: an arriving session transfer that diverged from the local copy
+ * - `collab`: a collab guest's replica of the host's session
+ * - `task`: a Task subagent's session
+ * - `linked`: a fresh session naming a parent without copying it (an extension, RPC, or ACP `newSession`)
+ */
+export type SessionForkTrigger = (typeof SESSION_FORK_TRIGGERS)[number];
+
+const SESSION_FORK_TRIGGERS = [
+	"rewind",
+	"edit",
+	"retry",
+	"fork",
+	"btw",
+	"tan",
+	"transfer",
+	"collab",
+	"task",
+	"linked",
+] as const;
+
+/** Forks made by going back in a conversation (rewind, edit, retry), as opposed to deliberate ones. */
+export function isAutomaticForkTrigger(trigger: SessionForkTrigger | undefined): boolean {
+	return trigger === "rewind" || trigger === "edit" || trigger === "retry";
+}
+
+/** A header's `forkTrigger`; undefined when it is absent or names no known trigger. */
+export function parseSessionForkTrigger(value: unknown): SessionForkTrigger | undefined {
+	return SESSION_FORK_TRIGGERS.find(trigger => trigger === value);
+}
+
 export interface NewSessionOptions {
 	parentSession?: string;
+	/** What created the session from `parentSession`; defaults to `linked`. Ignored without `parentSession`. */
+	forkTrigger?: SessionForkTrigger;
 	/** Provider prompt-cache identity to seed on the new session header. */
 	providerPromptCacheKey?: string;
 	taskPromptCacheKey?: string;
@@ -277,6 +329,18 @@ export interface ModelChangeEntry extends SessionEntryBase {
 	fallback?: ModelFallbackCause;
 }
 
+/** Agent sampling knobs that users can override for one session. */
+export type SamplingParameter = "temperature" | "topP" | "topK";
+
+/** A snapshot of session sampling overrides; omitted parameters inherit settings. */
+export type SamplingOverrides = Readonly<Partial<Record<SamplingParameter, number>>>;
+
+/** Session-wide sampling state, recorded without moving the conversation leaf. */
+export interface SamplingChangeEntry extends SessionEntryBase {
+	type: "sampling_change";
+	sampling: SamplingOverrides;
+}
+
 export interface ServiceTierChangeEntry extends SessionEntryBase {
 	type: "service_tier_change";
 	serviceTier: ServiceTierByFamily | null;
@@ -343,6 +407,7 @@ declare module "@oh-my-pi/pi-agent-core/compaction/entries" {
 		titleChange: TitleChangeEntry;
 		credentialPin: CredentialPinEntry;
 		modelUsage: ModelUsageEntry;
+		samplingChange: SamplingChangeEntry;
 	}
 }
 
@@ -410,6 +475,8 @@ export interface PersistedSessionInit {
 	spawns?: string;
 	/** The agent's `readSummarize` setting (`false` = read summarization disabled); absent uses the session default. */
 	readSummarize?: boolean;
+	/** The agent's `memory` setting (`false` = memory backend and autolearn off); absent uses the session default. */
+	memory?: boolean;
 	/** Effective advisor for this subagent: `"on"` = advisor-role model, else an explicit model pattern; absent = unadvised. */
 	advisor?: string;
 	/** Effective thresholds for a child with an explicit compaction override. */
@@ -472,6 +539,7 @@ export type SessionEntry =
 	| ThinkingLevelChangeEntry
 	| ModelChangeEntry
 	| ServiceTierChangeEntry
+	| SamplingChangeEntry
 	| CompactionEntry
 	| BranchSummaryEntry
 	| CustomEntry

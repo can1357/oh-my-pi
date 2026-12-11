@@ -40,7 +40,7 @@ function skillSession(
 ): RpcSkillCommandSession {
 	return {
 		buildUserSkillPrompt: buildSkillPromptMessage,
-		renderUserSkillPrompt: renderSkillPromptMessage,
+		renderUserSkillPrompt: async (skill, input, body) => renderSkillPromptMessage(skill, input, body),
 		skillsSettings: { enableSkillCommands: true },
 		skills,
 		promptCustomMessage,
@@ -106,6 +106,7 @@ describe("dispatchRpcSkillPrompt", () => {
 			frames?: object[];
 			onError?: (error: Error) => void;
 			images?: (typeof image)[];
+			isCurrent?: () => boolean;
 		} = {},
 	) {
 		const results = new RpcPromptResults(
@@ -121,6 +122,7 @@ describe("dispatchRpcSkillPrompt", () => {
 			onError: options.onError ?? (() => {}),
 			extensionUserMessageTracker: new RpcExtensionUserMessageTracker(),
 			images: options.images,
+			isCurrent: options.isCurrent,
 		});
 	}
 
@@ -163,6 +165,26 @@ describe("dispatchRpcSkillPrompt", () => {
 		expect(settled).toBe(false);
 		admissionGate.resolve();
 		expect(await resultPromise).toEqual({ agentInvoked: true });
+	});
+
+	test("does not dispatch after a submission is cancelled during skill argument authorization", async () => {
+		const { session, calls } = recordingSession();
+		const rendering = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const render = session.renderUserSkillPrompt;
+		session.renderUserSkillPrompt = async (skill, input, body) => {
+			rendering.resolve();
+			await release.promise;
+			return render(skill, input, body);
+		};
+		let current = true;
+		const response = dispatch(session, { isCurrent: () => current });
+		await rendering.promise;
+		current = false;
+		release.resolve();
+
+		expect(await response).toBe("cancelled");
+		expect(calls).toHaveLength(0);
 	});
 
 	test("returns null for non-skill messages", async () => {

@@ -245,6 +245,15 @@ export function nativeSupports(kind: string): boolean {
 }
 
 /**
+ * Whether the terminal drawing this process's surface natively lists feature
+ * `name` (reactive), such as `styles` for program stylesheets. False while a
+ * host renders terminal rows, and until the terminal's `hello` reply names it.
+ */
+export function nativeFeature(name: string): boolean {
+	return nativeSurface() && (nativeConnection?.hasFeature(name) ?? false);
+}
+
+/**
  * How long an optimistic native start (a Tern pane) waits for the terminal's
  * `hello` reply before it falls back to the terminal renderer.
  */

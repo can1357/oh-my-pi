@@ -555,7 +555,7 @@ fn rejects_header_shaped_bare_rows_instead_of_writing_them() {
 	] {
 		let error = parse_patch(input).unwrap_err().to_string();
 		assert!(error.starts_with(row), "{input:?}: {error}");
-		assert!(error.contains("prefix it with `+`"), "{input:?}: {error}");
+		assert!(error.contains("prefix the row with `+`"), "{input:?}: {error}");
 	}
 	assert_eq!(parse_patch("PUT >2:\nnew\nrow").unwrap().edits.len(), 2);
 }
@@ -844,4 +844,32 @@ fn recognizes_operations_and_emits_canonical_labels() {
 		"REM",
 		"MV"
 	]);
+}
+
+#[test]
+fn malformed_op_header_at_section_top_is_reported_as_one() {
+	let err = parse_patch("PUT 184*=192:\n+x").unwrap_err().to_string();
+	assert!(err.contains("is not a valid op or file header"), "{err}");
+	assert!(err.contains("`PUT N*:`"), "{err}");
+	assert!(!err.contains("prefix the row with `+`"), "{err}");
+}
+
+#[test]
+fn malformed_op_header_atop_a_repeated_section_is_reported_as_one() {
+	let patch =
+		Patch::parse("[a.ts]\nPUT 1.=1:\n+x\n[a.ts]\nPUT 184*=192:\n+y", &options()).unwrap();
+	let err = patch.sections[0].parse().unwrap_err().to_string();
+	assert!(err.contains("line 3: "), "{err}");
+	assert!(err.contains("is not a valid op or file header"), "{err}");
+	assert!(!err.contains("prefix the row with `+`"), "{err}");
+}
+
+#[test]
+fn repeated_section_rows_do_not_continue_the_previous_sections_hunk() {
+	let patch = Patch::parse("[a.ts]\nPUT 1.=1:\n+x\n[a.ts]\n+y", &options()).unwrap();
+	let err = patch.sections[0].parse().unwrap_err().to_string();
+	assert!(err.contains("line 3: payload line has no preceding hunk header"), "{err}");
+
+	let patch = Patch::parse("[a.ts]\nPUT 1.=1:\n+x\n[a.ts]\nPUT 3.=3:\n+y", &options()).unwrap();
+	assert_eq!(patch.sections[0].parse().unwrap().edits.len(), 4);
 }

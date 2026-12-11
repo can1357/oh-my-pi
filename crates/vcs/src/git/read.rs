@@ -9,6 +9,7 @@ use gix::bstr::ByteSlice;
 
 use super::{
 	GitRepo,
+	filter::WorktreeFilter,
 	open::{load_index_or_empty, status_with_fresh_index},
 };
 use crate::{
@@ -1031,6 +1032,99 @@ impl GitRepo {
 		))
 	}
 
+	/// Whether a change of repo-relative `path` (`/`-separated) from `before`
+	/// to `after` (`None`: no file) is exactly what HEAD's latest move did to
+	/// it, as `checkout`, `switch`, `reset`, `merge`, `pull`, `clone` and
+	/// `worktree add` record it in HEAD's reflog:
+	/// - `before` is the blob the previous HEAD recorded there, or no file where
+	///   it recorded none (a new HEAD has no previous one);
+	/// - `after` is the blob HEAD records, or, for a deletion, neither HEAD nor
+	///   the index has the path.
+	///
+	/// A latest entry made by a commit never matches, so content written and
+	/// committed in one run counts as a change. Restoring HEAD's content over
+	/// uncommitted work (`git checkout -- path`, `git reset --hard`, an edit)
+	/// replaces content no previous HEAD recorded, so it counts too. Content
+	/// is compared as `git add` would stage it (clean filters, line endings).
+	/// `false` without a HEAD reflog, for an unborn HEAD, and for reftable
+	/// repositories, which cannot be read in-process.
+	///
+	/// # Errors
+	///
+	/// Fails when the repository, the HEAD reflog, a commit or tree, the
+	/// index, or a clean filter cannot be read.
+	pub fn checked_out(
+		&self,
+		path: &str,
+		before: Option<&[u8]>,
+		after: Option<&[u8]>,
+	) -> Result<bool> {
+		const OP: &str = "git ls-tree";
+		if self.is_reftable() {
+			return Ok(false);
+		}
+		let repo = self.gix()?;
+		let mut head = repo.head().map_err(|e| Error::backend(OP, e))?;
+		if head.is_unborn() {
+			return Ok(false);
+		}
+		let latest = match head.log_iter().rev() {
+			Ok(Some(mut lines)) => lines
+				.next()
+				.transpose()
+				.map_err(|e| Error::backend(OP, e))?,
+			Ok(None) => None,
+			Err(e) => return Err(Error::backend(OP, e)),
+		};
+		let Some(latest) = latest else {
+			return Ok(false);
+		};
+		if latest.message.starts_with(b"commit") {
+			return Ok(false);
+		}
+		let blob_at = |tree: &gix::Tree<'_>| -> Result<Option<gix::ObjectId>> {
+			Ok(tree
+				.lookup_entry_by_path(path)
+				.map_err(|e| Error::backend(OP, e))?
+				.filter(|entry| entry.mode().is_blob())
+				.map(|entry| entry.object_id()))
+		};
+		let tree_of = |id: gix::ObjectId| {
+			repo
+				.find_commit(id)
+				.map_err(|e| Error::backend(OP, e))?
+				.tree()
+				.map_err(|e| Error::backend(OP, e))
+		};
+		let previous = if latest.previous_oid.is_null() {
+			None
+		} else {
+			blob_at(&tree_of(latest.previous_oid)?)?
+		};
+		let replaced = match (before, previous) {
+			(None, None) => true,
+			(Some(data), Some(id)) => staged_blob_is(&repo, path, data, |staged| staged == id)?,
+			_ => false,
+		};
+		if !replaced {
+			return Ok(false);
+		}
+		let current = blob_at(
+			&head
+				.peel_to_commit()
+				.map_err(|e| Error::backend(OP, e))?
+				.tree()
+				.map_err(|e| Error::backend(OP, e))?,
+		)?;
+		match (after, current) {
+			(Some(data), Some(id)) => staged_blob_is(&repo, path, data, |staged| staged == id),
+			(None, None) => Ok(load_index_or_empty(&repo, OP)?
+				.entry_by_path(path.as_bytes().as_bstr())
+				.is_none()),
+			_ => Ok(false),
+		}
+	}
+
 	/// Resolve Git LFS's local object directory.
 	pub fn lfs_media_dir(&self) -> Result<Option<PathBuf>> {
 		let base = self.info().common_dir.clone();
@@ -1131,6 +1225,27 @@ impl GitRepo {
 			})
 			.collect()
 	}
+}
+
+/// Whether `matches` accepts the blob id of worktree `data` at `path`. Content
+/// Git wrote without conversion matches byte for byte; only a miss pays for
+/// the clean pipeline.
+fn staged_blob_is(
+	repo: &gix::Repository,
+	path: &str,
+	data: &[u8],
+	matches: impl Fn(gix::ObjectId) -> bool,
+) -> Result<bool> {
+	const OP: &str = "git hash-object";
+	let blob_id = |data: &[u8]| {
+		gix::objs::compute_hash(repo.object_hash(), gix::objs::Kind::Blob, data)
+			.map_err(|e| Error::backend(OP, e))
+	};
+	if matches(blob_id(data)?) {
+		return Ok(true);
+	}
+	let staged = WorktreeFilter::renormalizing(repo, OP)?.worktree_to_git(path, data.to_vec())?;
+	Ok(matches(blob_id(&staged)?))
 }
 
 fn nonempty(value: &str) -> Option<String> {
@@ -1502,6 +1617,44 @@ mod tests {
 		fs::write(cwd.join(name), contents)?;
 		git(cwd, &["add", name])?;
 		git(cwd, &["commit", "-m", subject])?;
+		Ok(())
+	}
+
+	#[test]
+	fn checked_out_matches_only_what_heads_latest_move_wrote() -> TestResult {
+		let (dir, repo) = repo()?;
+		let root = dir.path();
+		commit(root, "f.txt", "one\n", "one")?;
+		commit(root, "gone.txt", "gone\n", "gone")?;
+		commit(root, "f.txt", "two\n", "two")?;
+		let one = Some(b"one\n".as_slice());
+		let two = Some(b"two\n".as_slice());
+
+		// A commit wrote f.txt: content written and committed in one run is a
+		// change.
+		assert!(!repo.checked_out("f.txt", one, two)?);
+
+		// A checkout rewrote f.txt and removed gone.txt, exactly as the move did.
+		git(root, &["checkout", "-q", "--detach", "HEAD~2"])?;
+		assert!(repo.checked_out("f.txt", two, one)?);
+		assert!(repo.checked_out("gone.txt", Some(b"gone\n"), None)?);
+		// Restoring HEAD's content over other content is not what the move did.
+		assert!(!repo.checked_out("f.txt", Some(b"uncommitted\n"), one)?);
+		// Deleting an untracked file is never Git's.
+		assert!(!repo.checked_out("draft.txt", Some(b"gone\n"), None)?);
+
+		// `reset --hard` over uncommitted work does not move HEAD: the discard
+		// counts.
+		git(root, &["reset", "-q", "--hard"])?;
+		assert!(!repo.checked_out("f.txt", Some(b"uncommitted\n"), one)?);
+
+		// A new worktree's files are its HEAD's, created where no previous HEAD
+		// was.
+		let added = root.join("added");
+		git(root, &["worktree", "add", "-q", "--detach", "added", "main"])?;
+		let worktree = GitRepo::require(&added)?;
+		assert!(worktree.checked_out("f.txt", None, two)?);
+		assert!(!worktree.checked_out("f.txt", None, one)?);
 		Ok(())
 	}
 

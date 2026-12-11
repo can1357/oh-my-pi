@@ -25,7 +25,7 @@ import {
 	type EditWriteRequest,
 	type EditWriteResponse,
 } from "@oh-my-pi/pi-natives";
-import { isEnoent, logger, prompt } from "@oh-my-pi/pi-utils";
+import { isEnoent, isRecord, logger, prompt } from "@oh-my-pi/pi-utils";
 import { type FileSnapshot, readSnapshot } from "../commit/selective/journal";
 import {
 	extractUriScheme,
@@ -105,6 +105,7 @@ import {
 	cfgLspEnabled,
 	cfgLspFormatOnWrite,
 	cfgLspRequestTimeout,
+	cfgOperatorLspSources,
 } from "../lsp/settings";
 
 export type {
@@ -218,6 +219,7 @@ function createEditWritethrough(session: ToolSession): WritethroughCallback {
 					? (filePath, result) => getDiagnosticsLedger(session).reduce(filePath, result)
 					: undefined,
 				requestTimeoutSec: cfgLspRequestTimeout.get(session.settings),
+				sourcePolicy: cfgOperatorLspSources.get(session.settings),
 			})
 		: writethroughNoop;
 }
@@ -423,6 +425,8 @@ interface OpenEditSession {
 	resolveContext: ResolveContext;
 	/** The arguments as far as they are known (partial while streaming), as JSON for {@link editInspect}. */
 	argsJson: () => string;
+	/** The authoritative arguments the native session finished with, used to detect pre-execution rewrites. */
+	finalArgsJson?: string;
 	/** Bumped whenever {@link argsJson} would return something new; keys {@link argsView}. */
 	argsVersion: number;
 	/** {@link argsJson} inspected and parsed once per {@link argsVersion} (`#callArgs`). */
@@ -549,7 +553,6 @@ export class EditTool implements AgentTool<TInput>, FileTouchingTool {
 	readonly #editMode?: EditMode;
 	readonly #deferredDiagnostics: DeferredDiagnostics;
 	readonly #sessions = new Map<string, OpenEditSession>();
-	readonly #streamedArgs = new Map<string, string>();
 
 	constructor(
 		private readonly session: ToolSession,
@@ -687,37 +690,34 @@ export class EditTool implements AgentTool<TInput>, FileTouchingTool {
 
 	openArgStream(init: AgentToolArgStreamInit): AgentToolArgStream {
 		this.#sessions.get(init.toolCallId)?.native.close();
-		this.#streamedArgs.delete(init.toolCallId);
-		// A call that arrived through the custom-tool wire streams the payload
-		// verbatim; JSON function calls stream JSON text.
 		const rawInput = init.customWireName !== undefined;
 		let settled: Promise<void> = Promise.resolve();
-		const open = this.#openSession(rawInput, undefined, (error, batch) => {
-			if (error) {
-				logger.debug("Native edit preview failed", { error: error.message, toolCallId: init.toolCallId });
-				return;
-			}
-			// Batches arrive in generation order; settling keeps that order. A batch is
-			// always emitted: one whose settling fails goes out as the engine produced it
-			// (deferred entries still shown as placeholders), so the approval it gates
-			// never waits on a lost preview.
-			settled = settled
-				.then(async () => {
-					let settledBatch: SettledPreviewBatch = batch;
-					try {
-						settledBatch = await this.#settlePreview(batch, open);
-					} catch (settleError) {
-						logger.debug("Edit preview settling failed", { error: String(settleError) });
-						settledBatch = { ...batch, files: this.#markDeferred(batch.files, open) };
-					}
-					init.emit(settledBatch);
-				})
-				.catch(emitError => logger.debug("Edit preview emit failed", { error: String(emitError) }));
-		});
-		const editSession = open.native;
+		const startPreview = (raw: boolean): OpenEditSession => {
+			const call = this.#openSession(raw, undefined, (error, batch) => {
+				if (error) {
+					logger.debug("Native edit preview failed", { error: error.message, toolCallId: init.toolCallId });
+					return;
+				}
+				// Settle batches in order. A failed deferral still emits placeholders so approval never waits on it.
+				settled = settled
+					.then(async () => {
+						if (call !== open) return;
+						let settledBatch: SettledPreviewBatch;
+						try {
+							settledBatch = await this.#settlePreview(batch, call);
+						} catch (settleError) {
+							logger.debug("Edit preview settling failed", { error: String(settleError) });
+							settledBatch = { ...batch, files: this.#markDeferred(batch.files, call) };
+						}
+						if (call === open) init.emit(settledBatch);
+					})
+					.catch(emitError => logger.debug("Edit preview emit failed", { error: String(emitError) }));
+			});
+			return call;
+		};
+		let open = startPreview(rawInput);
 		let streamed = "";
 		open.argsJson = () => (rawInput ? JSON.stringify({ input: streamed }) : streamed);
-		open.argsVersion++;
 		this.#sessions.delete(init.toolCallId);
 		this.#sessions.set(init.toolCallId, open);
 		while (this.#sessions.size > 32) {
@@ -725,22 +725,34 @@ export class EditTool implements AgentTool<TInput>, FileTouchingTool {
 			if (oldestId === undefined) break;
 			this.#sessions.get(oldestId)?.native.close();
 			this.#sessions.delete(oldestId);
-			this.#streamedArgs.delete(oldestId);
 		}
 		return {
 			push: delta => {
 				streamed += delta;
 				open.argsVersion++;
-				editSession.push(delta);
+				open.native.push(delta);
 			},
 			end: args => {
-				editSession.finish();
-				this.#streamedArgs.set(init.toolCallId, JSON.stringify(args));
+				if (this.#sessions.get(init.toolCallId) !== open) return;
+				const json = JSON.stringify(args);
+				const matches = rawInput ? isRecord(args) && args.input === streamed : json === streamed;
+				if (!matches) {
+					// Providers can omit or revise deltas. A raw session would treat JSON as patch text.
+					if (rawInput) {
+						open.native.close();
+						open = startPreview(false);
+						this.#sessions.set(init.toolCallId, open);
+					}
+					open.native.setArgsJson(json);
+				}
+				open.finalArgsJson = json;
+				open.argsJson = () => json;
+				open.argsVersion++;
+				open.native.finish();
 			},
 			cancel: () => {
-				editSession.close();
+				open.native.close();
 				if (this.#sessions.get(init.toolCallId) === open) this.#sessions.delete(init.toolCallId);
-				this.#streamedArgs.delete(init.toolCallId);
 			},
 		};
 	}
@@ -778,12 +790,11 @@ export class EditTool implements AgentTool<TInput>, FileTouchingTool {
 	): Promise<AgentToolResult<EditToolDetails, TInput>> {
 		let open = this.#sessions.get(toolCallId);
 		const argsJson = JSON.stringify(params);
-		if (open && this.#streamedArgs.get(toolCallId) !== argsJson) {
+		if (open && open.finalArgsJson !== argsJson) {
 			open.native.close();
 			this.#sessions.delete(toolCallId);
 			open = undefined;
 		}
-		this.#streamedArgs.delete(toolCallId);
 		if (open) {
 			// The streamed session was opened before any signal existed; URL targets
 			// resolved during apply honor this call's abort.
@@ -835,7 +846,6 @@ export class EditTool implements AgentTool<TInput>, FileTouchingTool {
 		} finally {
 			editSession.close();
 			if (this.#sessions.get(toolCallId) === open) this.#sessions.delete(toolCallId);
-			this.#streamedArgs.delete(toolCallId);
 		}
 
 		if (outcome.isError) {
