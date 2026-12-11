@@ -128,11 +128,19 @@ it("keeps the absolute finite deadline after the root spent part of it in the fo
 	expect(job.errorText).toContain("timed out");
 });
 
-it("in an external host, a finite-timeout `&` child holds the run (#22422)", async () => {
-	// Non-interactive lifecycles (session() defaults to externalHost): an explicit `&`
-	// job with a finite `timeout` holds the run so its result reaches the model.
-	const tool = new BashTool({ ...session(), timedPromotion: false });
-	const result = await tool.execute("timed-child", { command: "(echo done > marker; sleep 1) & sleep 0.3", timeout: 2 });
+it("in an external host, a finite-timeout `&` child holds the run only when the host waits (#22422)", async () => {
+	const command = "(echo done > marker; sleep 1) & sleep 0.3";
+	const observed = await new BashTool({ ...session(), timedPromotion: false }).execute("observed-child", {
+		command,
+		timeout: 2,
+	});
+	const observedChild = observed.details?.backgroundJobs?.[0];
+	if (!observedChild) throw new Error("expected a published child");
+	expect(manager.getJob(observedChild.id)?.holdsRun).toBe(false);
+	manager.cancel(observedChild.id);
+
+	const tool = new BashTool({ ...session(), timedPromotion: false, waitShellJobs: true });
+	const result = await tool.execute("timed-child", { command, timeout: 2 });
 	const child = result.details?.backgroundJobs?.[0];
 	if (!child) throw new Error("expected a published child");
 	const job = manager.getJob(child.id);
