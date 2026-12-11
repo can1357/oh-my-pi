@@ -2252,8 +2252,8 @@ function recordAcceptedSystemPrompt(
 /**
  * The system prompt an accepted request kept. A request that started from a kept one sent it as kept
  * (`restoreResponsesSystemPrompt`), and a chained request sent it with the response it continues. Otherwise it is
- * the leading developer items as sent, beside the blocks they were built from when a payload hook changed them;
- * undefined when the hook removed or reordered them, so the items no longer stand for the blocks.
+ * the developer items that stand for the blocks as sent (`sentSystemPrompt`), beside the blocks they were built from
+ * when a payload hook changed them; undefined when the hook removed or reordered them.
  */
 function acceptedSystemPrompt(
 	built: OpenAIResponsesSystemPrompt,
@@ -2316,21 +2316,28 @@ function developerItemText(item: ResponseInput[number]): string | undefined {
 }
 
 /**
- * The system prompt blocks a full request sent as its leading developer items; undefined when a payload hook
- * removed or reordered the blocks of `built`, so the items no longer stand for them.
+ * The system prompt blocks a full request sent, found with the search `restoreResponsesSystemPrompt` makes: the run
+ * of developer items that holds a built block, wherever a payload hook moved it, or with none, the leading run of
+ * blocks the hook edited. An item the hook put in front only shifts the blocks. Undefined when it removed blocks of
+ * `built` or put them out of order, so the items no longer stand for them.
  */
 function sentSystemPrompt(
 	input: OpenAIResponsesSamplingParams["input"],
 	built: readonly string[],
 ): string[] | undefined {
-	const sent: string[] = [];
-	for (const item of Array.isArray(input) ? input : []) {
-		const text = developerItemText(item);
-		if (text === undefined) break;
-		sent.push(text);
+	const texts = (Array.isArray(input) ? input : []).map(developerItemText);
+	const found = texts.findIndex(text => text !== undefined && built.includes(text));
+	let start = Math.max(found, 0);
+	while (start > 0 && texts[start - 1] !== undefined) start--;
+	let end = start;
+	while (end < texts.length && texts[end] !== undefined) end++;
+	const run = texts.slice(start, end).filter((text): text is string => text !== undefined);
+	const blocks = run.filter(text => built.includes(text));
+	if (blocks.some((text, index) => index > 0 && built.indexOf(text) <= built.indexOf(blocks[index - 1]!))) {
+		return undefined;
 	}
-	if (sent.length !== built.length) return undefined;
-	return sent.some((text, index) => text !== built[index] && built.includes(text)) ? undefined : sent;
+	if (blocks.length === built.length) return blocks;
+	return run.length === built.length ? run : undefined;
 }
 
 /**
