@@ -1312,11 +1312,19 @@ function mapCoralbricksModel(
 	};
 }
 
-/** CoralBricks: `/v1/models` is key-protected; with a key, live rows are authoritative over the bundle. */
-export function coralbricksModelManagerOptions(config?: ProviderConfig): ModelManagerOptions<"openai-completions"> {
+/**
+ * CoralBricks: `/v1/models` is key-protected; with a key, live rows are
+ * authoritative over the bundle. The subscription plan shares the gateway and
+ * mapping, so it reuses this manager under its own provider id and cache
+ * namespace.
+ */
+export function coralbricksModelManagerOptions(
+	config?: ProviderConfig,
+	providerId: "coralbricks" | "coralbricks-subscription" = "coralbricks",
+): ModelManagerOptions<"openai-completions"> {
 	return createOpenAICompatibleModelManagerOptions({
 		api: "openai-completions",
-		providerId: "coralbricks",
+		providerId,
 		defaultBaseUrl: CORALBRICKS_BASE_URL,
 		config,
 		requireApiKey: true,

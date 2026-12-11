@@ -344,13 +344,27 @@ it("collapses paired exchanges together and never collapses a result without its
 	);
 	const mark = event("collapse", "2", delta);
 	const view = projectShakeBranch([assistant, ...results, mark]);
+	// Collapsed exchanges are stub pairs (#22412): calls keep their ids with elided
+	// arguments, and each result carries the note instead of the assistant text.
 	expect(view[0]).toMatchObject({
 		message: {
-			content: [{ type: "text", text: "answer\n[collapsed 2 tool calls (read×2) — recover: local://1.log]" }],
-			elidedOutputTokens: 30,
+			content: [
+				{ type: "text", text: "answer" },
+				{ type: "toolCall", id: "1", arguments: {} },
+				{ type: "toolCall", id: "2", arguments: {} },
+			],
+			elidedOutputTokens: 16,
 		},
 	});
-	for (const result of view.slice(1, 3)) expect(result).toMatchObject({ message: { collapsedAt: delta.at } });
+	for (const result of view.slice(1, 3)) {
+		expect(result).toMatchObject({
+			message: {
+				collapsedStub: true,
+				content: [{ type: "text", text: "[collapsed 1 tool call (read) — recover: local://1.log]" }],
+			},
+		});
+		expect(result).not.toHaveProperty("message.collapsedAt");
+	}
 	expect(projectShakeBranch([...results, mark])[0]).toBe(results[0]);
 	expect(assistant.message).toMatchObject({ content: [{ type: "text", text: "answer" }, { id: "1" }, { id: "2" }] });
 });
