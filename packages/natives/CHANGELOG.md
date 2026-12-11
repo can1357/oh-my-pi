@@ -4,18 +4,19 @@
 
 ### Added
 
-- Added `VcsGitRepo.logCommits` for structured commit history queries with range, path, and message filters ([#22495](https://github.com/can1357/oh-my-pi/pull/22495) by [@asuffield](https://github.com/asuffield)).
-- Added `VcsGitRepo.treeEntryInfo`, `readTreeDir`, and `readTreeBlob` for in-process git tree inspection ([#22497](https://github.com/can1357/oh-my-pi/pull/22497) by [@asuffield](https://github.com/asuffield)).
+- Added `VcsGitRepo.logCommits` for structured Git history queries with commit range, path, and message filters ([#22495](https://github.com/can1357/oh-my-pi/pull/22495) by [@asuffield](https://github.com/asuffield)).
+- Added `VcsGitRepo.treeEntryInfo`, `readTreeDir`, and `readTreeBlob` to inspect Git tree entries, list directories, and read file contents without checking out a revision ([#22497](https://github.com/can1357/oh-my-pi/pull/22497) by [@asuffield](https://github.com/asuffield)).
 
 ### Changed
 
-- Separated `VcsDiffOptions.maxBytes` (rendered patch cap) from `maxInputBytes` (pre-render blob guard), added `skipLargeFiles`, and fixed reftable `numstat`/`hasDiff` fallbacks ([#22496](https://github.com/can1357/oh-my-pi/pull/22496) by [@asuffield](https://github.com/asuffield)).
+- `VcsDiffOptions.maxBytes` now limits the rendered patch, while `maxInputBytes` limits the size of file contents before rendering. Use `skipLargeFiles` to omit oversized files from the diff ([#22496](https://github.com/can1357/oh-my-pi/pull/22496) by [@asuffield](https://github.com/asuffield)).
 
 ### Fixed
 
-- Fixed an X11 background click that could land at the user's own pointer instead of the target window when udev re-registered input devices (a `change` uevent) while a session that had added its own master pair was running, a regression in 19.4.8 ([#22379](https://github.com/can1357/oh-my-pi/pull/22379) by [@will-bogusz](https://github.com/will-bogusz))
-- Fixed snapcompact frames drawing wrong glyphs for Latin-1 characters (`»`, `·`, `é`, `ü`, and other `U+0080`–`U+00FF` code points) on macOS Menlo and similar fonts ([#22390](https://github.com/can1357/oh-my-pi/pull/22390) by [@will-bogusz](https://github.com/will-bogusz))
-- On Windows, a WPF `scroll` with both `dx` and `dy` no longer throws `InputFailed` when one axis is at its end and the other has no UI Automation scroll container under the point: nothing is sent and it throws `BackgroundUnavailable`, so by default the scroll reruns with a real wheel in takeover ([#22377](https://github.com/can1357/oh-my-pi/pull/22377) by [@will-bogusz](https://github.com/will-bogusz))
+- Fixed Git diff statistics (`numstat`) and change detection (`hasDiff`) for repositories that use reftable ([#22496](https://github.com/can1357/oh-my-pi/pull/22496) by [@asuffield](https://github.com/asuffield)).
+- Fixed a regression in 19.4.8 where X11 background clicks could land at the user's pointer instead of in the target window after an input device was re-registered ([#22379](https://github.com/can1357/oh-my-pi/pull/22379) by [@will-bogusz](https://github.com/will-bogusz)).
+- Fixed incorrect Latin-1 glyphs in snapcompact frames rendered with Menlo on macOS and similar fonts ([#22390](https://github.com/can1357/oh-my-pi/pull/22390) by [@will-bogusz](https://github.com/will-bogusz)).
+- Fixed Windows WPF scrolling with both `dx` and `dy`: when one axis is at its limit and the other has no scrollable container at the target, background scrolling now reports `BackgroundUnavailable` instead of `InputFailed`, allowing the default takeover fallback to retry with a real wheel event ([#22377](https://github.com/can1357/oh-my-pi/pull/22377) by [@will-bogusz](https://github.com/will-bogusz)).
 
 ## [19.4.11] - 2026-12-10
 
@@ -2533,39 +2534,4 @@
 
 - Removed `getSystemInfo()` and `SystemInfo` from package exports, breaking consumers that imported system info APIs from this package
 
-## [12.8.0] - 2026-02-16
-
-### Added
-
-- Added support for x64 CPU variant selection with `TARGET_VARIANT` environment variable (modern/baseline) during build to optimize for specific ISA levels
-- Added automatic AVX2 detection on Linux, macOS, and Windows to select optimal native addon variant at runtime
-- Added `PI_NATIVE_VARIANT` environment variable to override CPU variant selection at runtime
-- Added support for multiple native addon variants per platform (modern with AVX2, baseline without AVX2) for improved performance portability
-
-### Changed
-
-- Changed native addon filename scheme to include CPU variant suffix for x64 builds (e.g., `pi_natives.linux-x64-modern.node`)
-- Changed embedded addon structure to support multiple variant files per platform instead of single file
-- Changed native addon loader to automatically select appropriate variant based on CPU capabilities or explicit override
-- Changed build output to include variant information in console messages
-
-### Removed
-
-- Removed fallback untagged `pi_natives.node` binary creation for native builds; platform-tagged variants are now required
-
-### Fixed
-
-- Fixed regex patterns containing literal braces (e.g. `${platform}`) failing with "repetition quantifier expects a valid decimal" by escaping `{`/`}` that don't form valid repetition quantifiers
-
-## [12.5.0] - 2026-02-15
-
-### Added
-
-- Added `recursive` option to `GlobOptions` to control whether simple patterns match recursively (defaults to true)
-
-### Changed
-
-- Changed default glob pattern behavior to always use recursive matching for simple patterns instead of requiring explicit `**/` prefix
-- Updated `fileType` filter documentation to clarify that symlinks match file/dir filters based on their target type
-
-Older entries are archived in [packages/natives/CHANGELOG.md@9aaa2a220882](https://github.com/can1357/oh-my-pi/blob/9aaa2a220882a7d1f7edfb7f4ab3f4ffc90e7028/packages/natives/CHANGELOG.md).
+Older entries are archived in [packages/natives/CHANGELOG.md@7286dd118da6](https://github.com/can1357/oh-my-pi/blob/7286dd118da660447ab7a79ac34f489752dc6c18/packages/natives/CHANGELOG.md).

@@ -4,7 +4,7 @@
 
 ### Added
 
-- Added support for `TERN_TSP=0`, Tern's per-run switch for native surfaces: omp skips the Tern Surface Protocol probe and draws its text interface (as with `PI_TUI_NATIVE=0`), even when `PI_TUI_NATIVE=1` is set
+- Set `TERN_TSP=0` to use omp’s text interface instead of Tern’s native surfaces for a single run, even when `PI_TUI_NATIVE=1` is set. This has the same effect as setting `PI_TUI_NATIVE=0`.
 
 ## [19.5.0] - 2026-12-11
 
