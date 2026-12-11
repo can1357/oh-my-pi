@@ -6,6 +6,8 @@ import { InputController } from "@oh-my-pi/pi-coding-agent/modes/controllers/inp
 import type { ComposerOwner, InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
 import { RequestMonitor } from "@oh-my-pi/pi-coding-agent/session/request-trace";
 import { imageAttachmentSource } from "@oh-my-pi/pi-coding-agent/utils/image-source";
+import { MAX_AUTO_READ_TEXT_BYTES } from "@oh-my-pi/pi-coding-agent/utils/file-mentions";
+import * as markit from "@oh-my-pi/pi-coding-agent/utils/markit";
 import type { KeyEvent, UiNode } from "@oh-my-pi/pi-tui";
 import type { InputEvent } from "@oh-my-pi/pi-tui/driver/index";
 import { TempDir } from "@oh-my-pi/pi-utils";
@@ -700,6 +702,109 @@ describe("InputController image paste into an image-accepting prompt", () => {
 		expect(t.insertText).toHaveBeenCalledWith(videoPath);
 		expect(t.fn.shell.paste).not.toHaveBeenCalled();
 		expect(t.attachImage).not.toHaveBeenCalled();
+	});
+
+	describe("document path paste (#9931)", () => {
+		async function writeDoc(name: string, bytes: string | Uint8Array = "%PDF-stub"): Promise<string> {
+			const file = tempDir.join(name);
+			await Bun.write(file, bytes);
+			return file;
+		}
+		/** The focused main composer, resolving paths under the temp dir. */
+		function createComposer() {
+			const t = wired();
+			Object.assign(t.fn.sessionManager, { getCwd: () => tempDir.path(), getArtifactsDir: () => tempDir.path() });
+			return t;
+		}
+
+		it("converts a pasted document path into a wrapped markdown chip", async () => {
+			const docPath = await writeDoc("report.pdf");
+			const t = createComposer();
+			const converted = vi
+				.spyOn(markit, "convertFileWithMarkit")
+				.mockResolvedValue({ ok: true, content: "# Quarterly report\n\nRevenue is up." });
+			await t.controller.handleImagePathPaste(docPath);
+
+			expect(converted).toHaveBeenCalledWith(docPath);
+			expect(t.editor.richText()[0]).toMatchObject({
+				type: "paste",
+				wrapped: true,
+				content: "# Quarterly report\n\nRevenue is up.",
+			});
+			expect(t.editor.text()).not.toContain(docPath);
+			expect(t.ctx.showStatus).toHaveBeenLastCalledWith("Attached report.pdf as markdown text");
+		});
+
+		it("pastes the path back with the reason when conversion fails", async () => {
+			const docPath = await writeDoc("broken.docx");
+			const t = createComposer();
+			vi.spyOn(markit, "convertFileWithMarkit").mockResolvedValue({
+				ok: false,
+				content: "",
+				error: "corrupt archive",
+			});
+			await t.controller.handleImagePathPaste(docPath);
+
+			expect(t.editor.text()).toContain(docPath);
+			expect(t.ctx.showStatus).toHaveBeenLastCalledWith("Document paste failed: corrupt archive");
+		});
+
+		it("pastes the path back without converting a missing or oversized document", async () => {
+			const big = await writeDoc("huge.pdf", new Uint8Array(MAX_AUTO_READ_TEXT_BYTES + 1));
+			const missing = tempDir.join("gone.pdf");
+			const t = createComposer();
+			const converted = vi.spyOn(markit, "convertFileWithMarkit");
+			await t.controller.handleImagePathPaste(missing);
+			expect(t.ctx.showStatus).toHaveBeenLastCalledWith("Document paste failed: gone.pdf not found");
+			await t.controller.handleImagePathPaste(big);
+			expect(t.ctx.showStatus).toHaveBeenLastCalledWith(
+				expect.stringMatching(/^Document paste failed: huge\.pdf is .+ paste limit$/),
+			);
+
+			expect(converted).not.toHaveBeenCalled();
+			expect(t.editor.text()).toContain(missing);
+			expect(t.editor.text()).toContain(big);
+		});
+
+		it("keeps a pasted document path as text and says why in an image-accepting prompt", async () => {
+			const t = createPrompt({ acceptImages: true });
+			const docPath = await writeDoc("notes.pdf");
+			const converted = vi.spyOn(markit, "convertFileWithMarkit");
+			await new InputController(t.ctx).handleImagePathPaste(docPath);
+
+			expect(t.ctx.showStatus).toHaveBeenCalledWith("Document paste is not supported in this prompt");
+			expect(t.insertText).toHaveBeenCalledWith(docPath);
+			expect(converted).not.toHaveBeenCalled();
+			expect(t.attachImage).not.toHaveBeenCalled();
+		});
+
+		it("routes only all-attachable composer pastes to the path handler", () => {
+			const t = createComposer();
+			const attach = vi.spyOn(t.controller, "handleImagePathPaste").mockResolvedValue();
+			t.paste("/tmp/reports/q3.pdf");
+			expect(attach).toHaveBeenCalledWith("/tmp/reports/q3.pdf");
+
+			attach.mockClear();
+			for (const verbatim of ["/tmp/notes.txt", "/tmp/projects", "/tmp/q3.pdf /tmp/notes.txt"]) {
+				t.editor.setText("");
+				t.paste(verbatim);
+				expect(t.editor.text()).toBe(verbatim);
+			}
+			expect(attach).not.toHaveBeenCalled();
+		});
+
+		it("attaches a document and an image pasted together", async () => {
+			const docPath = await writeDoc("q3.pdf");
+			const imagePath = await writePng("shot.png");
+			const t = createComposer();
+			const converted = vi.spyOn(markit, "convertFileWithMarkit").mockResolvedValue({ ok: true, content: "Q3" });
+			t.paste(`${docPath} ${imagePath}`);
+			for (let i = 0; i < 100 && t.editor.pendingImages.length === 0; i++) await Bun.sleep(10);
+
+			expect(converted).toHaveBeenCalledWith(docPath);
+			expect(t.editor.richText()[0]).toMatchObject({ type: "paste", wrapped: true, content: "Q3" });
+			expect(t.editor.pendingImages).toHaveLength(1);
+		});
 	});
 
 	it("refuses path and enhanced image pastes in a prompt that did not opt in", async () => {
