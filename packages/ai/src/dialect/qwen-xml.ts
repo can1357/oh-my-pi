@@ -14,10 +14,16 @@ const FUNCTION_BLOCK = /<function=([^<>=\s]+)>([\s\S]*?)<\/function(?:=[^>]*)?>/
 const PARAMETER_BLOCK = /<parameter=([^<>=\s]+)>([\s\S]*?)<\/parameter>/g;
 
 export class QwenXmlInbandScanner implements InbandScanner {
+	/** String-typed parameters of each tool: kept verbatim, never JSON-decoded. */
+	readonly #stringArgs: (toolName: string) => ReadonlySet<string>;
 	#buffer = "";
 	#insideSection = false;
 	#sectionClose = PLURAL_CLOSE;
 	readonly #closeWait = new TerminatorWait();
+
+	constructor(stringArgs: (toolName: string) => ReadonlySet<string> = () => new Set()) {
+		this.#stringArgs = stringArgs;
+	}
 
 	feed(chunk: string): InbandScanEvent[] {
 		if (this.#closeWait.absorb(chunk)) return [];
@@ -86,7 +92,7 @@ export class QwenXmlInbandScanner implements InbandScanner {
 			let sawFunctionBlock = false;
 			for (const block of section.matchAll(FUNCTION_BLOCK)) {
 				sawFunctionBlock = true;
-				const call = parseFunctionBlock(block[1]!, block[2] ?? "");
+				const call = parseFunctionBlock(block[1]!, block[2] ?? "", this.#stringArgs(block[1]!));
 				const id = `call_${crypto.randomUUID().replace(/-/g, "").slice(0, 24)}`;
 				events.push({ type: "toolStart", id, name: call.name });
 				events.push({ type: "toolEnd", id, name: call.name, arguments: call.arguments, rawBlock: block[0] });
@@ -119,25 +125,23 @@ function parseToolElement(element: string): { name: string; arguments: Record<st
  * Parse a Qwen-Coder chat-template call block:
  * `<function=name>` … `<parameter=key>value</parameter>` … `</function>`
  * (the closing tag may spell the name back, `</function=name>`). Parameter
- * bodies are read literally by delimiter matching — never HTML-escaped — and
- * scalar values arrive as JSON while string values arrive verbatim, so each is
- * JSON-parsed with the raw text kept when parsing fails.
+ * bodies are read literally by delimiter matching — never HTML-escaped. A
+ * string-typed parameter (`stringArgs`) is kept verbatim, so `123` or a JSON
+ * file's content stays text; any other value is JSON-decoded when it parses.
  */
-function parseFunctionBlock(name: string, body: string): { name: string; arguments: Record<string, unknown> } {
+function parseFunctionBlock(
+	name: string,
+	body: string,
+	stringArgs: ReadonlySet<string>,
+): { name: string; arguments: Record<string, unknown> } {
 	const args: Record<string, unknown> = {};
-	for (const parameter of body.matchAll(PARAMETER_BLOCK)) {
-		const key = parameter[1]!;
-		const raw = parameter[2] ?? "";
-		args[key] = coerceParameterValue(raw);
+	for (const [, key, raw = ""] of body.matchAll(PARAMETER_BLOCK)) {
+		// The template writes the value on its own lines between the tags; strip one
+		// boundary newline from each edge so the value matches what the model meant.
+		const value = raw.replace(/^\r?\n/, "").replace(/\r?\n$/, "");
+		args[key!] = stringArgs.has(key!) ? value : decodeValue(value);
 	}
 	return { name, arguments: args };
-}
-
-function coerceParameterValue(raw: string): unknown {
-	// The template writes the value on its own lines between the tags; strip one
-	// boundary newline from each edge so the value matches what the model meant.
-	const value = raw.replace(/^\r?\n/, "").replace(/\r?\n$/, "");
-	return decodeValue(value);
 }
 
 function longestSuffixPrefix(text: string, target: string): number {

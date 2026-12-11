@@ -492,6 +492,25 @@ describe("StreamMarkupHealing Qwen-Coder function-call leak pattern", () => {
 		});
 	});
 
+	it("keeps a string-typed parameter verbatim even when it parses as JSON", () => {
+		const tools = [
+			{
+				name: "write",
+				description: "",
+				parameters: {
+					type: "object",
+					properties: { path: { type: "string" }, content: { type: "string" }, mode: { type: "number" } },
+				},
+			},
+		] as unknown as Tool[];
+		const call =
+			'<tool_call>\n<function=write>\n<parameter=path>\n123\n</parameter>\n<parameter=content>\n{"a": 1}\n</parameter>\n<parameter=mode>420</parameter>\n</function>\n</tool_call>';
+		const events = new StreamMarkupHealing({ pattern: "qwen", tools }).feedEvents(call);
+		expect(callArgs(events.flatMap(event => (event.type === "toolCall" ? [event.call] : [])))).toEqual([
+			["write", { path: "123", content: '{"a": 1}', mode: 420 }],
+		]);
+	});
+
 	// A parameter value may carry self-closing HTML. Scanning the singular
 	// section for `<tag/>` elements would mint phantom calls from `<br/>`/`<img …/>`.
 	it("keeps self-closing HTML inside a parameter value from becoming a phantom call", () => {
