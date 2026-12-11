@@ -1257,6 +1257,12 @@ export interface AgentTool<
 	approvalCacheTargets?: (args: unknown) => readonly string[] | undefined;
 
 	/**
+	 * The host directory a call's process would start in, as the tool itself resolves it (e.g. a leading `cd` bash
+	 * hoists into its working directory). Omit it (or return `undefined`) when the call starts in the session's.
+	 */
+	processDirectory?(args: unknown): Promise<string | undefined>;
+
+	/**
 	 * Capture per-invocation targets after extension preflight, before final approval and execution.
 	 * The coding-agent wrapper calls this once with the final approval args, even without a prompt
 	 * or restricted folders. Restriction queries and approval details may then read the binding.

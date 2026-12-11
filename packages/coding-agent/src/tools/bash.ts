@@ -110,6 +110,7 @@ import {
 } from "./bash-approval-policy";
 import {
 	extractLeadingCdTarget,
+	type LeadingCd,
 	isShellEnvironmentAssignment,
 	lexShellCommand,
 	tokenizeShellSegments,
@@ -2028,6 +2029,33 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		return { ...result, details: stamp(result.details) };
 	}
 
+	/**
+	 * A leading `cd <path> && ...` / `cd <path>; ...` this tool moves into the call's working directory instead of
+	 * running it. The scanner captures only a single path token and defers to the shell for anything else
+	 * (redirects, extra args, shell expansion), so it never absorbs shell syntax like `cd /tmp 2>/dev/null && ...`.
+	 * `&&` always hoists: a missing directory fails early, as the shell would short-circuit. `;` runs the rest even
+	 * when `cd` fails, so it hoists only onto an existing host directory; anything else (URL targets included) stays
+	 * with the shell. The target is a shell path: `/` is the filesystem root.
+	 */
+	async #hoistedCd(command: string): Promise<LeadingCd | undefined> {
+		const cd = extractLeadingCdTarget(command);
+		if (!cd) return undefined;
+		if (cd.separator === "&&") return cd;
+		if (InternalUrlRouter.instance().canHandle(cd.path)) return undefined;
+		const stat = await fs.promises.stat(resolveShellDirectory(cd.path, this.session.cwd)).catch(() => null);
+		return stat?.isDirectory() ? cd : undefined;
+	}
+
+	/** The host directory this call's process starts in: a leading `cd` it hoists, else the session's; a URL has none. */
+	async processDirectory(args: unknown): Promise<string | undefined> {
+		if (!args || typeof args !== "object" || !("command" in args) || typeof args.command !== "string")
+			return undefined;
+		const command = args.command;
+		const cd = await this.#hoistedCd(command);
+		if (!cd || InternalUrlRouter.instance().canHandle(cd.path)) return undefined;
+		return resolveShellDirectory(cd.path, this.session.cwd);
+	}
+
 	async #execute(
 		toolCallId: string,
 		{
@@ -2055,22 +2083,9 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		const earlier = earlierCalls(ctx, signal, pty === true ? everyCall : OBSERVED_BY.exec);
 		if (earlier) await earlier;
 
-		// Extract a leading `cd <path> && ...` / `cd <path>; ...` into the working
-		// directory. The scanner captures only a single path token and defers to the
-		// shell for anything else (redirects, extra args, shell expansion), so it
-		// never absorbs shell syntax like `cd /tmp 2>/dev/null && ...`. `&&` always
-		// hoists: a missing directory fails early, as the shell would short-circuit.
-		// `;` runs the rest even when `cd` fails, so it hoists only onto an existing
-		// host directory; anything else (URL targets included) stays with the shell.
-		// The target is a shell path: `/` is the filesystem root.
 		let cwd: string | undefined;
-		const cd = extractLeadingCdTarget(command);
-		const virtualTarget = cd !== null && InternalUrlRouter.instance().canHandle(cd.path);
-		const semicolonDirectory =
-			cd?.separator === ";" &&
-			!virtualTarget &&
-			(await fs.promises.stat(resolveShellDirectory(cd.path, this.session.cwd)).catch(() => null))?.isDirectory();
-		if (cd && (cd.separator === "&&" || semicolonDirectory === true)) {
+		const cd = await this.#hoistedCd(command);
+		if (cd) {
 			cwd = cd.path;
 			command = cd.rest;
 			if (cd.separator === ";") ran.cdSeparator = ";";

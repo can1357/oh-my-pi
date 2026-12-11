@@ -1709,7 +1709,8 @@ export class SessionTools {
 						throw error;
 					}
 					await settleApproval(true);
-					return await target.execute(toolCallId, args as never, signal, onUpdate, approvedCtx);
+					const promptedCtx = (ctx ? { ...(approvedCtx as object), acpPrompted: true } : ctx) as never;
+					return await target.execute(toolCallId, args as never, signal, onUpdate, promptedCtx);
 				};
 			},
 		}) as T;
