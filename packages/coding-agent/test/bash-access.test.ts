@@ -101,12 +101,45 @@ describe.skipIf(process.platform === "win32")("bash access", () => {
 		changes.add({ path: "rewrite.txt", before: "old\n".repeat(130), after: "new\n".repeat(130) });
 		changes.add({ path: "small.txt", before: "a\nb\n", after: "a\nc\n" });
 
-		expect(await changes.dispatches()).toEqual([
+		expect((await changes.details()).changes).toEqual([
 			expect.objectContaining({ inner: { path: "long-line.txt", op: "delete", diff: "", diffOmitted: true } }),
 			expect.objectContaining({ inner: { path: "rewrite.txt", diff: "", diffOmitted: true } }),
 			expect.objectContaining({
 				inner: { path: "small.txt", firstChangedLine: 2, diff: " 1|a\n-2|b\n+2|c" },
 			}),
 		]);
+	});
+
+	it("lists cards for the first 32 changed files and counts the rest", async () => {
+		const changes = new FileChanges();
+		changes.add({ path: "restored.txt", before: "same\n", after: "other\n" });
+		changes.add({ path: "restored.txt", before: "other\n", after: "same\n" });
+		for (let i = 0; i < 2000; i++) changes.add({ path: `f${i}.txt`, before: `line ${i}\n`, after: null });
+
+		const { changes: cards, changesOmitted } = await changes.details();
+
+		expect(cards?.map(card => card.args?.path)).toEqual(Array.from({ length: 32 }, (_, i) => `f${i}.txt`));
+		expect(changesOmitted).toBe(2000 - 32);
+	});
+
+	it("stops listing cards once their text would pass 256 KiB", async () => {
+		const changes = new FileChanges();
+		for (let i = 0; i < 10; i++) changes.add({ path: `big${i}.txt`, before: null, after: "x".repeat(60 * 1024) });
+		changes.add({ path: "small.txt", before: null, after: "tiny\n" });
+
+		const { changes: cards, changesOmitted } = await changes.details();
+
+		expect(cards?.map(card => card.args?.path)).toEqual(["big0.txt", "big1.txt", "big2.txt", "big3.txt"]);
+		const text = cards?.reduce((sum, card) => sum + String(card.args?.content ?? "").length, 0) ?? 0;
+		expect(text).toBeLessThanOrEqual(256 * 1024);
+		expect(changesOmitted).toBe(7);
+	});
+
+	it("reports nothing for files changed and changed back", async () => {
+		const changes = new FileChanges();
+		changes.add({ path: "a.txt", before: "one\n", after: "two\n" });
+		changes.add({ path: "a.txt", before: "two\n", after: "one\n" });
+
+		expect(await changes.details()).toEqual({});
 	});
 });

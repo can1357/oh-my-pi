@@ -198,7 +198,7 @@ describe("headless MCP readiness", () => {
 	}, 3_000);
 
 	it("waits through a timed-out handshake's reconnect before reporting readiness", async () => {
-		using tempDir = TempDir.createSync("@omp-mcp-reconnect-readiness-");
+		using tempDir = TempDir.createSync("omp-mcp-reconnect-readiness-");
 		const manager = makeManager(tempDir.path());
 		// The first launch never answers; the reconnect's handshake, process start included, must fit this
 		// timeout even on a CPU-starved runner.

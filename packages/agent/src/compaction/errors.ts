@@ -28,8 +28,16 @@ export class CompactionCancelledError extends Error {
  */
 export class NativeCompactionError extends Error {
 	override readonly name = "NativeCompactionError" as const;
-
-	constructor(cause: unknown) {
+	/**
+	 * @param transportRetried The failing protocol's transport already retried
+	 * transient failures (Anthropic Messages provider loop, V2 stream), so
+	 * replaying the request multiplies that budget; a single-shot transport (V1
+	 * `/responses/compact`) leaves retrying to the caller.
+	 */
+	constructor(
+		cause: unknown,
+		readonly transportRetried = false,
+	) {
 		super(cause instanceof Error ? cause.message : String(cause), { cause });
 	}
 }

@@ -44,9 +44,10 @@ async function editAnnotationDraft(
 }
 
 /**
- * Only sources whose full text reaches the prompt may be edited: a file (written back in
- * place) or a typed prompt. Session messages are omitted or summarized in the prompt, so
- * notes on edited session text would quote lines the model never sees.
+ * Only sources the model sees as edited may be edited: a file (written back in place, so its
+ * `path:line` references read the edit) or a typed prompt (pasted whole). Session messages are
+ * omitted or summarized in the prompt, so notes on edited session text would quote lines the
+ * model never sees.
  */
 type EditableProvenance = Extract<TextReviewSourceProvenance, { kind: "file" } | { kind: "prompt" }>;
 

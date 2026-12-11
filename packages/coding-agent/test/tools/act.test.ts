@@ -1,4 +1,7 @@
 import { afterEach, describe, expect, it, mock, spyOn } from "bun:test";
+import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
+import { cfgModelRoles } from "@oh-my-pi/pi-coding-agent/config/model-settings";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import * as judgmentBridge from "@oh-my-pi/pi-coding-agent/eval/judgment-bridge";
 import type { ChainJudge } from "@oh-my-pi/pi-coding-agent/judgment";
@@ -17,6 +20,7 @@ import {
 } from "@oh-my-pi/pi-coding-agent/tools/act/decide";
 import { snapshotCandidates } from "@oh-my-pi/pi-coding-agent/tools/browser/act";
 import { axCandidates } from "@oh-my-pi/pi-coding-agent/tools/computer/act";
+import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
 
 /** A Wolt-style "Your orders" panel: three "Order again" buttons, two of them told apart only by their card. */
 const ORDERS = `- dialog "Your orders" [ref=e1]:
@@ -353,6 +357,75 @@ describe("act gating", () => {
 		expect(isActEnabled(session("on"))).toBe(true);
 		expect(isActEnabled(session("off"))).toBe(false);
 		expect(isActEnabled(session("auto"))).toBe(false);
+	});
+
+	it.each([false, true])("tracks judge, catalog, credential and active provider changes (full catalog: %s)", full => {
+		const provider = "act-gate-test";
+		const selector = `${provider}/decision`;
+		const local = getBundledModel("local", "qwen2.5-1.5b")!;
+		const settings = Settings.isolated({
+			modelRoles: { judge: selector },
+			"retry.fallbackChains": { judge: [] },
+			"act.enabled": "auto",
+			"models.noJudge": true,
+		});
+		const auth = createInMemoryAuthStorage();
+		const registry = new ModelRegistry(auth, "/nonexistent/act-gate-models.yml", { settings });
+		const source = `ext://${provider}`;
+		const register = (api: "typesafe" | "openai-completions") =>
+			registry.registerProvider(
+				provider,
+				{
+					api,
+					apiKey: "test-key",
+					baseUrl: "https://example.invalid",
+					models: [
+						{
+							id: "decision",
+							name: "Decision",
+							kind: api === "typesafe" ? "judge" : "chat",
+							reasoning: false,
+							input: ["text"],
+							cost: local.cost,
+							contextWindow: 8192,
+							maxTokens: 1024,
+						},
+					],
+				},
+				source,
+			);
+		try {
+			register("typesafe");
+			if (full) registry.getAll("all");
+			const native = registry.find(provider, "decision")!;
+			let active = native;
+			const toolSession: ToolSession = {
+				settings,
+				modelRegistry: registry,
+				cwd: process.cwd(),
+				hasUI: false,
+				getActiveModel: () => active,
+				getSessionFile: () => null,
+				getSessionSpawns: () => null,
+			};
+			expect(isActEnabled(toolSession)).toBe(true);
+			active = local;
+			expect(isActEnabled(toolSession)).toBe(false);
+			active = native;
+			auth.keys.removeConfig(provider);
+			expect(isActEnabled(toolSession)).toBe(false);
+			auth.keys.setRuntime(provider, "test-key");
+			expect(isActEnabled(toolSession)).toBe(true);
+			cfgModelRoles.override(settings, { judge: `${local.provider}/${local.id}` });
+			expect(isActEnabled(toolSession)).toBe(false);
+			cfgModelRoles.override(settings, { judge: selector });
+			expect(isActEnabled(toolSession)).toBe(true);
+			register("openai-completions");
+			expect(isActEnabled(toolSession)).toBe(false);
+		} finally {
+			registry.clearSourceRegistrations(source);
+			auth.close();
+		}
 	});
 
 	it("refuses a call while off, naming why", () => {

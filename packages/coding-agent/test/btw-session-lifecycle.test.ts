@@ -56,7 +56,7 @@ describe("BTW session boundaries", () => {
 		// The app installs its keymap before any picker opens; picker delete runs through `app.session.delete`.
 		previousKeybindings = getKeybindings();
 		setKeybindings(KeybindingsManager.inMemory());
-		directory = TempDir.createSync("@omp-btw-session-lifecycle-");
+		directory = TempDir.createSync("omp-btw-session-lifecycle-");
 		await Settings.init({ inMemory: true, cwd: directory.path() });
 		auth = await AuthStorage.create(path.join(directory.path(), "auth.db"));
 		const registry = new ModelRegistry(auth);
