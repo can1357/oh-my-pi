@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import type { Args } from "@oh-my-pi/pi-coding-agent/cli/args";
@@ -17,6 +17,7 @@ import { SessionManager, type SessionPersistenceNotice } from "@oh-my-pi/pi-codi
 import { writeTerminalBreadcrumb } from "@oh-my-pi/pi-coding-agent/session/session-paths";
 import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { __resetDirsFromEnvForTests, getTerminalSessionsDir, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
+import { IsolatedDaemon } from "../fixtures/daemon-harness";
 
 const SESSION_MANAGER_MODULE = path.join(import.meta.dir, "../../src/session/session-manager.ts");
 const EXIT_DIAGNOSTICS_MODULE = path.join(import.meta.dir, "../../src/session/exit-diagnostics.ts");
@@ -57,6 +58,12 @@ const stubSettings = { get: () => undefined } as unknown as Settings;
 const originalAgentDir = process.env.PI_CODING_AGENT_DIR;
 let agentDir: TempDir;
 let tempDir: TempDir;
+// Session ownership is a daemon lease; this process and every holder share one isolated daemon.
+let daemon: IsolatedDaemon;
+beforeAll(async () => {
+	daemon = await IsolatedDaemon.running();
+});
+afterAll(() => daemon.dispose());
 
 beforeEach(() => {
 	agentDir = TempDir.createSync("omp-resume-continuation-agent-");

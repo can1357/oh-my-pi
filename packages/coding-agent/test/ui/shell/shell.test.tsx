@@ -26,6 +26,50 @@ function attachedTranscript() {
 }
 
 describe("Transcript", () => {
+	it("keeps borrowed rows alive on aborted repairs and disposes displaced rows only on commit", () => {
+		const transcript = new Transcript();
+		const a = transcript.append(() => <text text="a" />);
+		const b = transcript.append(() => <text text="b" />);
+		transcript.remember(a, () => "same-key");
+		transcript.remember(b, () => "same-key");
+		transcript.stage();
+		const worker = transcript.append(() => <text text="worker" />);
+		transcript.commit({ parkExcept: new Set() });
+
+		const committed: string[] = [];
+		const cancelled: string[] = [];
+		transcript.stageRepair();
+		expect(transcript.reuse("same-key", block => block === b)).toBe(b);
+		transcript.onRepairCommit(
+			b,
+			() => committed.push("discarded"),
+			() => cancelled.push("b"),
+		);
+		const draft = transcript.append(() => <text text="draft" />);
+		transcript.abort();
+		expect(draft.node.disposed).toBe(true);
+		expect(b.node.disposed).toBe(false);
+		expect(transcript.shownBlocks()).toEqual([worker]);
+
+		transcript.stageRepair();
+		transcript.reuse("same-key", block => block === a);
+		transcript.onRepairCommit(
+			a,
+			() => committed.push("removed"),
+			() => cancelled.push("a"),
+		);
+		transcript.remove(a);
+		transcript.reuse("same-key", block => block === b);
+		transcript.onRepairCommit(b, () => committed.push("kept"));
+		transcript.commit();
+		expect(transcript.shownBlocks()).toEqual([b]);
+		expect(a.node.disposed).toBe(true);
+		expect(worker.node.disposed).toBe(true);
+		expect(cancelled).toEqual(["b", "a"]);
+		expect(committed).toEqual(["kept"]);
+		transcript.clear();
+	});
+
 	it("wraps runs of compact blocks for Tern and packs them in the terminal", () => {
 		const transcript = new Transcript();
 		const a = transcript.append(() => <text text="a" />);
@@ -73,6 +117,22 @@ describe("Transcript", () => {
 		createRoot(() => {
 			expect(transcript.nativeNodes().map(node => node.kind)).toEqual(["spacer", "card", "spacer"]);
 		});
+	});
+
+	it("keeps a reader's ordered snapshot intact across append, insert and removal", () => {
+		const transcript = new Transcript();
+		const last = transcript.append(() => <text text="tail" />);
+		const snapshot = transcript.blocks();
+		transcript.setInsertionPoint(last);
+		const first = transcript.append(() => <text text="first" />);
+		transcript.setInsertionPoint(undefined);
+		const next = transcript.append(() => <text text="next" />);
+		const ordered = transcript.blocks();
+		transcript.remove(last);
+		expect(snapshot).toEqual([last]);
+		expect(ordered).toEqual([first, last, next]);
+		expect(transcript.blocks()).toEqual([first, next]);
+		transcript.clear();
 	});
 
 	it("leaves a lone compact block bare and follows compactness changes", () => {

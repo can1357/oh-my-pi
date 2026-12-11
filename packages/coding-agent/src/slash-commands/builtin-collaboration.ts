@@ -19,7 +19,7 @@ import { openPath } from "../utils/open";
 import { copyToClipboard } from "../utils/clipboard";
 import { CollabQrCode } from "../ui/transcript/figures/collab";
 import { parseSubcommand, usage } from "./helpers/parse";
-import { clearThen, subcommands, thenClear } from "./helpers/spec-handlers";
+import { clearThen, inlineChoice, subcommands, thenClear } from "./helpers/spec-handlers";
 import { formatDumpArchiveReport } from "../session/session-dump-format";
 import type { SlashCommandSpec } from "./types";
 
@@ -155,16 +155,17 @@ function copyTarget(arg: string, ctx: InteractiveModeContext): { text: string; s
 export const BUILTIN_COLLABORATION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 	{
 		name: "advisor",
+		inline: true,
 		icon: "advisor",
 		description: "Toggle the advisor (a second model that reviews each turn and injects notes)",
 		acpDescription: "Toggle advisor",
 		acpInputHint: "[on|off|status|dump [raw]|configure]",
 		subcommands: subcommands({
-			on: "Enable the advisor",
-			off: "Disable the advisor",
-			status: "Show advisor status",
-			dump: ["Copy the advisor's transcript to clipboard", "[raw]"],
-			configure: "Open the advisor configuration editor (TUI)",
+			on: inlineChoice("Enable the advisor"),
+			off: inlineChoice("Disable the advisor"),
+			status: inlineChoice("Show advisor status"),
+			dump: inlineChoice("Copy the advisor's transcript to clipboard", "[raw]"),
+			configure: inlineChoice("Open the advisor configuration editor (TUI)"),
 		}),
 		allowArgs: true,
 		getTuiAutocompleteDescription: runtime => {

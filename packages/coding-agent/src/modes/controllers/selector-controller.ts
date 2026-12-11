@@ -5,8 +5,9 @@ import { LoginCancelledError } from "@oh-my-pi/pi-ai/error";
 import { serviceTierFamily } from "@oh-my-pi/pi-ai/types";
 import * as path from "node:path";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
-import { type Accessor, type JSXNode, type KeyEvent, signal, type UiNode, untrack } from "@oh-my-pi/pi-tui";
+import { type JSXNode, type KeyEvent, signal, type UiNode, untrack } from "@oh-my-pi/pi-tui";
 import type { RichTextPart, TspSpan } from "@oh-my-pi/pi-wire";
+import { legacyTextToRichText, shiftImageAtoms } from "../../atoms";
 import { actionKey, formatKeyHint } from "../../ui/keys/hints";
 import {
 	errorMessage,
@@ -62,7 +63,7 @@ import type { ResetCreditAccountStatus, ResetCreditRedeemOutcome } from "../../s
 import { credentialStoreLabel } from "../../session/auth-broker-config";
 import {
 	createForeignSessionStore,
-	foreignSessionInfoToSessionInfo,
+	foreignSessionListings,
 	foreignSessionSourceName,
 	persistForeignSession,
 } from "../../session/foreign-session-import";
@@ -75,21 +76,11 @@ import type { TurnAct, TurnMessage } from "../../session/transcript/transcript-a
 import type { SessionEntry, SessionTreeNode } from "../../session/session-entries";
 import {
 	findSessionContinuation,
-	listSessionsReadOnly,
 	readFamilyTree,
 	readSessionInfo,
-	readSessionPaths,
 	type SessionInfo,
 } from "../../session/session-listing";
-import {
-	buildConversationTree,
-	type ConversationNode,
-	type ConversationPath,
-	sessionConversationPaths,
-	sessionLeafCounts,
-} from "../../session/conversation-tree";
-import { conversationGraphShown } from "../../ui/overlays/pickers/conversation-graph";
-import { foldSessionFamilies } from "../view-model/overlays/session-families";
+import { sessionLeafCounts } from "../../session/conversation-tree";
 import { SessionManager } from "../../session/session-manager";
 import { loadPinnedSessionIds, setSessionPinned } from "../../session/session-pins";
 import { FileSessionStorage } from "../../session/session-storage";
@@ -132,7 +123,7 @@ import { type ModelRoleSelectionScope } from "../view-model/overlays/model-hub";
 import { createModelBrowserSource } from "../model-browser-source";
 import { formatSessionContinuationNotice } from "../persistence-failure";
 import { type ResetUsageAccount } from "../view-model/overlays/reset-usage-selector";
-import { type BranchVariantPath } from "../view-model/overlays/rewind-selector";
+import type { BranchVariantPath, RewindOpen } from "../view-model/overlays/rewind-selector";
 import type { SubmenuOption } from "../../config/settings-defs";
 import { renderUsageReports } from "./command-controller";
 import type { SessionObserverRegistry } from "../../task/session-observer-registry";
@@ -234,6 +225,70 @@ const SLOW_TRANSCRIPT_PICKER_ENTRIES = 300;
 const SLOW_TREE_PICKER_ENTRIES = 20_000;
 
 /** The entries under `roots`, counted without recursion: a long session nests thousands deep. */
+/** The session forest indexed for the rewind selector's fork questions. */
+interface BranchIndex {
+	readonly roots: readonly SessionTreeNode[];
+	readonly byId: ReadonlyMap<string, SessionTreeNode>;
+	/** The nodes with a transcript entry at or under them. */
+	readonly carries: ReadonlySet<SessionTreeNode>;
+}
+
+function indexBranches(roots: readonly SessionTreeNode[]): BranchIndex {
+	const byId = new Map<string, SessionTreeNode>();
+	const order: SessionTreeNode[] = [];
+	const stack = [...roots];
+	while (stack.length > 0) {
+		const node = stack.pop()!;
+		byId.set(node.entry.id, node);
+		order.push(node);
+		stack.push(...node.children);
+	}
+	// Children before parents. A usage record journaled after the turn that goes on is a newer child, yet no
+	// continuation.
+	const carries = new Set<SessionTreeNode>();
+	for (let index = order.length - 1; index >= 0; index--) {
+		const node = order[index]!;
+		if (isTranscriptEntry(node.entry) || node.children.some(child => carries.has(child))) carries.add(node);
+	}
+	return { roots, byId, carries };
+}
+
+/**
+ * The branches parting from `entryId`'s turn: walking up from the entry through the entries journaled between
+ * turns (reminders, model changes) to the previous transcript entry, every other child at each step that leads
+ * to a transcript entry. Nearest first.
+ */
+function forkSiblings(index: BranchIndex, entryId: string): SessionTreeNode[] {
+	const siblings: SessionTreeNode[] = [];
+	let node = index.byId.get(entryId);
+	while (node) {
+		const parentId = node.entry.parentId;
+		const parent = parentId === null ? undefined : index.byId.get(parentId);
+		const level = parentId === null ? index.roots : (parent?.children ?? []);
+		for (const child of level) if (child !== node && index.carries.has(child)) siblings.push(child);
+		if (!parent || isTranscriptEntry(parent.entry)) break;
+		node = parent;
+	}
+	return siblings;
+}
+
+/**
+ * Alternate branches of `entryId`'s turn for the rewind selector's strip ({@link forkSiblings}), each unrolled
+ * along its newest child that leads to a transcript entry (children are timestamp-ordered; a usage record
+ * journaled after the turn went on is no continuation) and filtered to message entries.
+ */
+function siblingBranchPaths(index: BranchIndex, entryId: string): BranchVariantPath[] {
+	return forkSiblings(index, entryId).map(sibling => {
+		const entries: TranscriptEntry[] = [];
+		let node: SessionTreeNode | undefined = sibling;
+		while (node) {
+			if (isTranscriptEntry(node.entry)) entries.push(node.entry);
+			node = node.children.findLast(child => index.carries.has(child));
+		}
+		return { rootId: sibling.entry.id, entries };
+	});
+}
+
 function treeSize(roots: readonly SessionTreeNode[]): number {
 	let size = 0;
 	const pending = [...roots];
@@ -1558,7 +1613,7 @@ export class SelectorController {
 	}
 
 	/** The rewind selector (Esc Esc), its outline on the latest turn, or on entry `startAt` (a turn's Rewind to here…). */
-	async showUserMessageSelector(startAt?: string): Promise<void> {
+	async showUserMessageSelector(options?: RewindOpen): Promise<void> {
 		const entries = this.ctx.sessionManager.getBranch().filter(isTranscriptEntry);
 		if (!hasRewindPoint(entries)) {
 			this.ctx.showStatus("No messages to branch from");
@@ -1566,27 +1621,14 @@ export class SelectorController {
 		}
 		const sessionManager = this.ctx.sessionManager;
 		const forest = sessionManager.getTree();
-		// The map of branches, only where Tern draws it: the session's own at once, then the sessions forked from
-		// it once read from disk.
-		let closed = false;
-		let conversation: Accessor<ConversationNode | undefined> | undefined;
-		if (this.ctx.shell.native() && conversationGraphShown()) {
-			const ownPaths = sessionConversationPaths(forest, sessionManager.getLeafId());
-			const tree = signal(buildConversationTree(ownPaths));
-			conversation = tree;
-			void this.#forkFamilyPaths(() => closed).then(
-				family => {
-					if (!closed && family.length > 0) tree.set(buildConversationTree([...ownPaths, ...family]));
-				},
-				err => logger.debug("Rewind map: fork family unavailable", { error: String(err) }),
-			);
-		}
 		// Fork column heads count the branches under their turn: counted on the first head drawn.
 		let leavesUnder: Map<string, number> | undefined;
+		// Where branches part, indexed once on the first question: the page asks for every turn.
+		let branches: BranchIndex | undefined;
+		const branchIndex = (): BranchIndex => (branches ??= indexBranches(forest));
 
 		return this.#openHistoryPicker(entries.length >= SLOW_TRANSCRIPT_PICKER_ENTRIES, () => {
 			const done = () => {
-				closed = true;
 				overlay?.close();
 			};
 			// Fullscreen alternate-screen overlay: the replica draws over the live
@@ -1600,21 +1642,20 @@ export class SelectorController {
 						RewindSelector({
 							entries,
 							jobResults: jobResults(sessionManager.getEntries()),
-							siblingPaths: entryId => this.#siblingBranchPaths(entryId),
-							...(conversation ? { conversation } : {}),
-							leafId: sessionManager.getLeafId() ?? undefined,
-							parentOf: entryId => sessionManager.getEntry(entryId)?.parentId,
+							siblingPaths: entryId => siblingBranchPaths(branchIndex(), entryId),
+							branchesAt: entryId => forkSiblings(branchIndex(), entryId).length + 1,
 							branchCount: entryId =>
 								(leavesUnder ??= sessionLeafCounts(forest, sessionManager.getLeafId())).get(entryId) ?? 1,
-							startAt,
+							...options,
 							terminalRows: () => this.ctx.shell.size().rows,
 							...(native
 								? { replica: (turns, clipped) => this.ctx.createTranscriptReplica(turns, clipped) }
 								: {}),
-							onSelect: entryId =>
+							onSelect: (entryId, part) =>
 								void this.#rewindTo(entryId, {
 									done,
-									reopen: () => void this.showUserMessageSelector(entryId),
+									reopen: () => void this.showUserMessageSelector({ startAt: entryId }),
+									part,
 								}),
 							onCancel: done,
 						}),
@@ -1627,72 +1668,22 @@ export class SelectorController {
 	}
 
 	/**
-	 * The current paths of the other sessions in this session's fork family (the rewinds, edits and retries made
-	 * from it or that it was made from, as `/resume` folds them), root first, then oldest first; none outside one.
+	 * Esc on a turn with no assistant output yet (see `InteractiveMode.restoreUnstartedTurn`):
+	 * take its prompt back the way Edit does on an aborted turn. Moving the leaf past the prompt
+	 * withdraws it from the branch and hands its draft to the editor; the abort that settles the
+	 * run is `#rewindTo`'s own, and it waited for idle before the move.
 	 */
-	async #forkFamilyPaths(closed: () => boolean): Promise<ConversationPath[]> {
-		const sessionFile = this.ctx.sessionManager.getSessionFile();
-		if (!sessionFile) return [];
-		// A fork family lives in its session's own directory (forks keep the cwd): read only that, without repairs.
-		const storage = new FileSessionStorage();
-		const sessions = await listSessionsReadOnly(this.ctx.sessionManager.getSessionDir(), storage);
-		if (closed()) return [];
-		const families = foldSessionFamilies(sessions, new Set(), () => false, sessionFile);
-		const root = families.familyOf.get(sessionFile);
-		if (root === undefined) return [];
-		const created = (session: SessionInfo): number =>
-			session.path === root ? Number.NEGATIVE_INFINITY : (session.created ?? session.modified).getTime();
-		const members = sessions
-			.filter(session => session.path !== sessionFile && families.familyOf.get(session.path) === root)
-			.sort((a, b) => created(a) - created(b));
-		return readSessionPaths(
-			members.map(session => session.path),
-			storage,
-		);
-	}
-
-	/**
-	 * Alternate branches of `entryId`'s turn for the rewind selector's strip:
-	 * every other child of its parent, each unrolled along its newest child that
-	 * leads to a transcript entry (children are timestamp-ordered; a usage record
-	 * journaled after the turn went on is no continuation) and filtered to
-	 * message entries.
-	 */
-	#siblingBranchPaths(entryId: string): BranchVariantPath[] {
-		const entry = this.ctx.sessionManager.getEntry(entryId);
-		if (!entry) return [];
-		const forest = this.ctx.sessionManager.getTree();
-		const byId = new Map<string, SessionTreeNode>();
-		const order: SessionTreeNode[] = [];
-		const stack = [...forest];
-		while (stack.length > 0) {
-			const node = stack.pop()!;
-			byId.set(node.entry.id, node);
-			order.push(node);
-			stack.push(...node.children);
+	async restoreUnstartedTurn(): Promise<void> {
+		const prompt = this.ctx.sessionManager
+			.getBranch()
+			.findLast(entry => isTranscriptEntry(entry) && isUserRequestEntry(entry));
+		if (prompt) {
+			await this.#rewindTo(prompt.id, { turn: "edit", silent: true, mergeDraft: true });
+			return;
 		}
-		// Children before parents: the nodes with a transcript entry at or under them. A usage record journaled
-		// after the turn that goes on is a newer child, yet no continuation.
-		const carries = new Set<SessionTreeNode>();
-		for (let index = order.length - 1; index >= 0; index--) {
-			const node = order[index]!;
-			if (isTranscriptEntry(node.entry) || node.children.some(child => carries.has(child))) carries.add(node);
-		}
-		const siblings =
-			entry.parentId === null
-				? forest.filter(node => node.entry.id !== entryId)
-				: (byId.get(entry.parentId)?.children ?? []).filter(node => node.entry.id !== entryId);
-		const paths: BranchVariantPath[] = [];
-		for (const sibling of siblings) {
-			const entries: TranscriptEntry[] = [];
-			let node: SessionTreeNode | undefined = sibling;
-			while (node) {
-				if (isTranscriptEntry(node.entry)) entries.push(node.entry);
-				node = node.children.findLast(child => carries.has(child));
-			}
-			if (entries.length > 0) paths.push({ rootId: sibling.entry.id, entries });
-		}
-		return paths;
+		// No user request on the branch (a continue shortcut): still stop the unstarted turn.
+		await this.ctx.session.abortForRewind();
+		await this.#rebuildEditedTranscript();
 	}
 
 	/**
@@ -1706,11 +1697,22 @@ export class SelectorController {
 	 * summary, shows the picker again through `reopen`. `done` closes the picker once the transcript is
 	 * rebuilt (so a fullscreen picker never flashes a stale transcript), or before a prompt or summary
 	 * run needs the screen. Retry submits the prompt; otherwise the status toast offers Undo
-	 * ({@link #undoRewind}).
+	 * ({@link #undoRewind}). `part`: an assistant message target is kept only up to and including that
+	 * content part, on a new branch holding the cut copy and the results of the calls it keeps.
 	 */
 	async #rewindTo(
 		target: string | SubmittedUserInput,
-		options: { done?: () => void; reopen?: () => void; summarize?: boolean; turn?: "edit" | "retry" },
+		options: {
+			done?: () => void;
+			reopen?: () => void;
+			summarize?: boolean;
+			turn?: "edit" | "retry";
+			part?: number;
+			/** No status toast: the move is the feedback (an Esc restore). */
+			silent?: boolean;
+			/** Keep what the user typed since Enter behind the restored prompt instead of replacing it. */
+			mergeDraft?: boolean;
+		},
 	): Promise<void> {
 		const { reopen, turn } = options;
 		let open = true;
@@ -1768,7 +1770,7 @@ export class SelectorController {
 				entry.type === "message" && entry.message.role === "toolResult" && entry.message.toolName === "ask";
 			// Undo must return to the settled leaf, including any interrupted tool result or partial answer.
 			const realLeafId = this.ctx.sessionManager.getLeafId();
-			if (entryId === realLeafId && !isUserTarget && !isAskResult) {
+			if (entryId === realLeafId && !isUserTarget && !isAskResult && options.part === undefined) {
 				done();
 				this.ctx.showStatus("Already at this point");
 				return;
@@ -1802,7 +1804,9 @@ export class SelectorController {
 				}
 			}
 
-			const treeRewind = turn ? undefined : this.#treeRewindBoundary(entryId, realLeafId);
+			// A cut copy lands on a new entry: the transcript is drawn again, not truncated in place.
+			const treeRewind =
+				turn || options.part !== undefined ? undefined : this.#treeRewindBoundary(entryId, realLeafId);
 			const branch = this.ctx.sessionManager.getBranch();
 			const at = branch.findIndex(e => e.id === entryId);
 			const dropped =
@@ -1827,6 +1831,7 @@ export class SelectorController {
 				customInstructions,
 				allowAskReopen: true,
 				requireIdle: true,
+				keepPart: options.part,
 			});
 			// A past `ask` answer is not landed on: its form opens again, and the fresh answer
 			// becomes a sibling branch (issue #5642).
@@ -1870,7 +1875,22 @@ export class SelectorController {
 			}
 			this.ctx.statusLine.refresh();
 			if (isUserTarget) {
-				if (result.editorRichText) composer.setRichText(result.editorRichText, result.editorImages ?? []);
+				const restoredRich =
+					result.editorRichText ??
+					(result.editorText !== undefined ? legacyTextToRichText(result.editorText) : undefined);
+				const restoredImages = result.editorImages ?? [];
+				const later =
+					options.mergeDraft && (draft.richText.length > 0 || draft.images.length > 0) ? draft : undefined;
+				if (later && restoredRich) {
+					// The prompt the turn took, then whatever was typed or attached since Enter.
+					composer.setRichText(
+						later.richText.length > 0
+							? [restoredRich, "\n", shiftImageAtoms(later.richText, restoredImages.length)]
+							: restoredRich,
+						[...restoredImages, ...later.images],
+						[...restoredImages.map(() => undefined), ...later.links],
+					);
+				} else if (restoredRich) composer.setRichText(restoredRich, restoredImages);
 				else composer.setDraft(result.editorText ?? "", result.editorImages);
 				if (turn === "retry") composer.submit();
 			}
@@ -1892,18 +1912,20 @@ export class SelectorController {
 					: dropped > 0
 						? `Rewound ${dropped} turn${dropped === 1 ? "" : "s"}`
 						: "Rewound to selected point";
-			this.ctx.showStatus(
-				moved,
-				realLeafId
-					? {
-							action: {
-								act: "undo",
-								label: "Undo",
-								run: () => void this.#undoRewind(realLeafId, isUserTarget ? draft : undefined),
-							},
-						}
-					: undefined,
-			);
+			if (!options.silent) {
+				this.ctx.showStatus(
+					moved,
+					realLeafId
+						? {
+								action: {
+									act: "undo",
+									label: "Undo",
+									run: () => void this.#undoRewind(realLeafId, isUserTarget ? draft : undefined),
+								},
+							}
+						: undefined,
+				);
+			}
 		} catch (error) {
 			done();
 			this.ctx.showError(error instanceof Error ? error.message : String(error));
@@ -1969,7 +1991,7 @@ export class SelectorController {
 			return;
 		}
 		if (turn === "rewind") {
-			await this.showUserMessageSelector(entry.id);
+			await this.showUserMessageSelector({ startAt: entry.id });
 			return;
 		}
 		if (turn === "fork") {
@@ -2176,7 +2198,9 @@ export class SelectorController {
 				return;
 			}
 			const foreignByPath = new Map(foreignSessions.map(session => [session.path, session]));
-			sessions = foreignSessions.map(foreignSessionInfoToSessionInfo);
+			// As `/resume`: this folder's sessions, Tab for every project's.
+			const { folder, all } = foreignSessionListings(foreignSessions, this.ctx.sessionManager.getCwd());
+			sessions = folder;
 			onSelectSession = async session => {
 				try {
 					await this.ctx.settings.flush();
@@ -2199,7 +2223,8 @@ export class SelectorController {
 			};
 			selectorOptions = {
 				title: `Import ${sourceName} Session`,
-				showCwd: true,
+				projectName: path.basename(getProjectDir()),
+				loadAllSessions: async () => ({ sessions: all }),
 			};
 		} else {
 			const [listing, pinnedIds] = await Promise.all([
