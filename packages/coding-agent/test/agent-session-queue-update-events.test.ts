@@ -1,90 +1,91 @@
 /**
- * Contract: `AgentSession` emits a `queue_update` session event — the RPC-facing
- * `{ steering, followUp }` snapshot mirrored by `getQueuedMessages()` — whenever
- * the displayable steering/follow-up queue actually changes, and never repeats
- * an unchanged snapshot. The agent's queue mutators (enqueue, dequeue on
- * delivery, remove, clear/restore) all funnel through one internal signal;
- * these tests prove the externally observable coalescing contract that signal
- * produces, not the internal wiring.
+ * Contract: `AgentSession` emits `queue_update` (the RPC-facing snapshot mirrored by `getQueuedMessages()`)
+ * whenever the displayable steering/follow-up queue actually changes, and never repeats an unchanged snapshot.
  */
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
-import * as fs from "node:fs";
-import * as os from "node:os";
-import * as path from "node:path";
-import { Agent } from "@oh-my-pi/pi-agent-core";
-import { createMockModel, type MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
-import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
-import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
-import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
-import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
+import { afterEach, describe, expect, it } from "bun:test";
+import type { Context, SimpleStreamOptions } from "@oh-my-pi/pi-ai";
+import type { MockHandler, MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
+import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
-import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { removeSyncWithRetries, Snowflake } from "@oh-my-pi/pi-utils";
+import { createTestSession, disposeTestSessions } from "./helpers/t-agent-session-7";
 
 interface QueueSnapshot {
 	steering: readonly string[];
 	followUp: readonly string[];
+	liveSteered: number;
+}
+
+const EMPTY: QueueSnapshot = { steering: [], followUp: [], liveSteered: 0 };
+
+afterEach(disposeTestSessions);
+
+function create(responses: MockHandler[], followUpMode: "all" | "one-at-a-time" = "one-at-a-time") {
+	const { session } = createTestSession({ responses, agent: { convertToLlm, followUpMode } });
+	const updates: QueueSnapshot[] = [];
+	session.subscribe(event => {
+		if (event.type !== "queue_update") return;
+		updates.push({ steering: [...event.steering], followUp: [...event.followUp], liveSteered: event.liveSteered });
+	});
+	return { target: session, updates };
+}
+
+/** One-shot gate: `wait()` (or the mock `response`) signals `reached`, then blocks until `release()`. */
+function hold() {
+	const reached = Promise.withResolvers<void>();
+	const gate = Promise.withResolvers<void>();
+	const wait = () => {
+		reached.resolve();
+		return gate.promise;
+	};
+	const response = async (): Promise<MockResponse> => {
+		await wait();
+		return { content: ["held"] };
+	};
+	return { reached: reached.promise, release: () => gate.resolve(), wait, response };
+}
+
+/** Run `fn` at the first turn's yield boundary, while the session is still streaming. */
+function onFirstYield(target: AgentSession, fn: () => Promise<void>): void {
+	let ran = false;
+	target.agent.setOnBeforeYield(async () => {
+		if (ran) return;
+		ran = true;
+		await fn();
+	});
+}
+
+/**
+ * The first response stays open and claims a steer through live steering (like OpenAI Responses `response.steer`);
+ * `finish` then ends it without recording the steer, else it stays open until aborted.
+ */
+async function claimLiveSteer(finish: boolean) {
+	const streaming = Promise.withResolvers<void>();
+	const claimed = Promise.withResolvers<void>();
+	const liveResponse = async (_context: Context, options?: SimpleStreamOptions): Promise<MockResponse> => {
+		const { liveSteering: live, signal } = options ?? {};
+		if (!live || !signal) throw new Error("live steering was not offered");
+		streaming.resolve();
+		await live.wait(signal);
+		if (!(await live.claim(signal))) throw new Error("steer was not claimed");
+		claimed.resolve();
+		if (!finish) await new Promise(resolve => signal.addEventListener("abort", resolve, { once: true }));
+		return { content: ["ok"] };
+	};
+	const { target, updates } = create([liveResponse, { content: ["answered"] }], finish ? "all" : "one-at-a-time");
+	const running = target.prompt("start");
+	await streaming.promise;
+	await target.steer("use tabs");
+	await claimed.promise;
+	expect(target.getQueuedMessages()).toMatchObject({ steering: ["use tabs"], followUp: [], liveSteered: 1 });
+	return { target, updates, running };
 }
 
 describe("AgentSession queue_update events", () => {
-	let tempDir: string;
-	let authStorage: AuthStorage;
-	let modelRegistry: ModelRegistry;
-	let session: AgentSession;
-
-	beforeEach(async () => {
-		tempDir = path.join(os.tmpdir(), `pi-queue-update-${Snowflake.next()}`);
-		fs.mkdirSync(tempDir, { recursive: true });
-		authStorage = await AuthStorage.create(path.join(tempDir, "auth.db"));
-		authStorage.keys.setRuntime("anthropic", "test-key");
-		modelRegistry = new ModelRegistry(authStorage, path.join(tempDir, "models.yml"));
-	});
-
-	afterEach(async () => {
-		await session?.dispose();
-		authStorage.close();
-		removeSyncWithRetries(tempDir);
-	});
-
-	function createSession(responses: MockResponse[], followUpMode: "all" | "one-at-a-time" = "one-at-a-time") {
-		const model = getBundledModel("anthropic", "claude-sonnet-4-5")!;
-		const mock = createMockModel({ responses });
-		const agent = new Agent({
-			getApiKey: () => "test-key",
-			initialState: { model, systemPrompt: ["Test"], tools: [] },
-			convertToLlm,
-			streamFn: mock.stream,
-			followUpMode,
-		});
-		session = new AgentSession({
-			agent,
-			sessionManager: SessionManager.inMemory(),
-			settings: Settings.isolated({ "compaction.enabled": false }),
-			modelRegistry,
-		});
-		return session;
-	}
-
-	function collectQueueUpdates(target: AgentSession): QueueSnapshot[] {
-		const updates: QueueSnapshot[] = [];
-		target.subscribe(event => {
-			if (event.type === "queue_update")
-				updates.push({ steering: [...event.steering], followUp: [...event.followUp] });
-		});
-		return updates;
-	}
-
 	it("shows both queued follow-ups, then one after removal, then empty after delivery", async () => {
-		const target = createSession([{ content: ["turn one"] }, { content: ["turn two"] }], "all");
-		const updates = collectQueueUpdates(target);
-
+		const { target, updates } = create([{ content: ["turn one"] }, { content: ["turn two"] }], "all");
 		let streamingAtInject: boolean | undefined;
 		let removedFirst: boolean | undefined;
-		target.agent.setOnBeforeYield(async () => {
-			if (streamingAtInject !== undefined) return;
-			// The session is still mid-prompt here (the yield boundary of the first
-			// turn), so both follow-ups are queued while genuinely streaming.
+		onFirstYield(target, async () => {
 			streamingAtInject = target.isStreaming;
 			await target.followUp("first");
 			await target.followUp("second");
@@ -93,58 +94,133 @@ describe("AgentSession queue_update events", () => {
 
 		await target.prompt("hello");
 
-		expect(streamingAtInject).toBe(true);
-		expect(removedFirst).toBe(true);
-		// Enqueue both, then the removal, then the forced continuation turn
-		// dequeuing "second" for delivery — each step is one distinct snapshot.
+		expect({ streamingAtInject, removedFirst }).toEqual({ streamingAtInject: true, removedFirst: true });
+		// Enqueue both, the removal, then the continuation turn dequeuing "second" — one distinct snapshot each.
 		expect(updates.map(update => update.followUp)).toEqual([["first"], ["first", "second"], ["second"], []]);
 		expect(updates.every(update => update.steering.length === 0)).toBe(true);
-
-		// get_state's RPC-facing snapshot is exactly the last emitted event.
-		expect(target.getQueuedMessages()).toEqual(updates.at(-1)!);
-
-		// No duplicate identical consecutive events.
-		for (let i = 1; i < updates.length; i++) {
-			expect(updates[i]).not.toEqual(updates[i - 1]);
-		}
+		expect(target.getQueuedMessages()).toMatchObject(updates.at(-1)!);
 	});
 
 	it("never re-emits when a mutation leaves the displayable queue unchanged", async () => {
-		const target = createSession([{ content: ["turn one"] }]);
-		const updates = collectQueueUpdates(target);
-
+		const { target, updates } = create([{ content: ["turn one"] }]);
 		await target.steer("kept");
-		// Clearing an already-empty follow-up queue does not touch the
-		// displayable snapshot (steering still holds "kept"); it must not emit.
 		target.agent.clearFollowUpQueue();
-
-		expect(updates).toEqual([{ steering: ["kept"], followUp: [] }]);
+		expect(updates).toEqual([{ steering: ["kept"], followUp: [], liveSteered: 0 }]);
 	});
 
 	it("satisfies the snapshot-string-removal invariant for every queued chip", async () => {
-		const target = createSession([{ content: ["turn one"] }, { content: ["turn two"] }]);
-
-		let snapshot: QueueSnapshot | undefined;
-		const removed: boolean[] = [];
-		let remaining: QueueSnapshot | undefined;
-		target.agent.setOnBeforeYield(async () => {
-			if (snapshot) return;
-			// Queue while the turn is still running: an idle session delivers a
-			// steer immediately, so nothing would stay queued to snapshot.
+		const { target } = create([{ content: ["turn one"] }, { content: ["turn two"] }]);
+		let result: unknown;
+		onFirstYield(target, async () => {
 			await target.steer("steer one");
 			await target.followUp("follow one");
 			await target.followUp("follow two");
-			const current = target.getQueuedMessages();
-			snapshot = current;
-			for (const text of current.steering) removed.push(target.removeQueuedMessage(text, "steering"));
-			for (const text of current.followUp) removed.push(target.removeQueuedMessage(text, "followUp"));
-			remaining = target.getQueuedMessages();
+			const snapshot = target.getQueuedMessages();
+			const removed = [
+				...snapshot.steering.map(text => target.removeQueuedMessage(text, "steering")),
+				...snapshot.followUp.map(text => target.removeQueuedMessage(text, "followUp")),
+			];
+			result = { snapshot, removed, remaining: target.getQueuedMessages() };
 		});
 
 		await target.prompt("hello");
 
-		expect(snapshot).toEqual({ steering: ["steer one"], followUp: ["follow one", "follow two"] });
-		expect(removed).toEqual([true, true, true]);
-		expect(remaining).toEqual({ steering: [], followUp: [] });
+		const snapshot = { steering: ["steer one"], followUp: ["follow one", "follow two"], liveSteered: 0 };
+		expect(result).toMatchObject({ snapshot, removed: [true, true, true], remaining: EMPTY });
+	});
+
+	it("announces a live steer claim and its withdrawal by the interrupt path", async () => {
+		const { target, updates, running } = await claimLiveSteer(false);
+		expect(updates.at(-1)).toEqual({ steering: ["use tabs"], followUp: [], liveSteered: 1 });
+
+		expect(target.clearQueue({ forInterrupt: true }).steering.map(message => message.text)).toEqual(["use tabs"]);
+		expect(updates.at(-1)).toEqual(EMPTY);
+		await target.abort();
+		await running;
+	});
+
+	it("keeps a live-steered message listed until the run restores it", async () => {
+		const { target, updates, running } = await claimLiveSteer(true);
+		await running;
+
+		// The run ends without recording the steer, so it is restored to the steering queue: it never drops out
+		// of the snapshot meanwhile, and the restore is announced (liveSteered 0).
+		expect(updates.every(update => update.steering.includes("use tabs"))).toBe(true);
+		expect(updates.at(-1)).toEqual({ steering: ["use tabs"], followUp: [], liveSteered: 0 });
+		expect(target.getQueuedMessages()).toMatchObject(updates.at(-1)!);
+	});
+
+	it("drops a claimed custom steer from queue_update once the transcript records it", async () => {
+		const [firstCall, secondCall, prepare] = [hold(), hold(), hold()];
+		const { target, updates } = create([
+			firstCall.response,
+			secondCall.response,
+			{ content: ["answered follow-up"] },
+		]);
+		// Hold the steering preparation after its claim is installed and before it commits.
+		const prepareQueued = target.agent.prepareQueuedMessages!;
+		target.agent.prepareQueuedMessages = async (messages, signal, queue) => {
+			if (queue === "steering") await prepare.wait();
+			return prepareQueued(messages, signal, queue);
+		};
+		const custom = (text: string) => ({
+			customType: "q",
+			content: text,
+			display: true,
+			attribution: "user" as const,
+		});
+		const running = target.prompt("start");
+
+		await firstCall.reached;
+		await target.promptCustomMessage(custom("STEER_CUSTOM"), { streamingBehavior: "steer" });
+		firstCall.release();
+		await prepare.reached;
+		// The claim counts as pending input during preparation, never the transient empty queue before it.
+		expect(target.getQueuedMessages()).toMatchObject({ steering: ["STEER_CUSTOM"], followUp: [], liveSteered: 0 });
+		expect(target.getQueuedMessages()).toMatchObject(updates.at(-1)!);
+
+		// A different queue arriving mid-preparation must not freeze the claimed steer into later snapshots.
+		await target.promptCustomMessage(custom("FOLLOW_CUSTOM"), { streamingBehavior: "followUp" });
+		expect(updates.at(-1)).toEqual({ steering: ["STEER_CUSTOM"], followUp: ["FOLLOW_CUSTOM"], liveSteered: 0 });
+
+		const steerCleared = Promise.withResolvers<void>();
+		target.subscribe(event => event.type === "queue_update" && !event.steering.length && steerCleared.resolve());
+		prepare.release();
+		await secondCall.reached;
+		await steerCleared.promise;
+		const steerRecorded = { steering: [], followUp: ["FOLLOW_CUSTOM"], liveSteered: 0 };
+		expect(target.getQueuedMessages()).toMatchObject(steerRecorded);
+		expect(updates.at(-1)).toEqual(steerRecorded);
+
+		secondCall.release();
+		await running;
+		expect(target.getQueuedMessages()).toMatchObject(EMPTY);
+		expect(updates.at(-1)).toEqual(EMPTY);
+		const customs = target.sessionManager.getBranch().flatMap(e => (e.type === "custom_message" ? [e.content] : []));
+		expect(customs).toEqual(["STEER_CUSTOM", "FOLLOW_CUSTOM"]);
+	});
+
+	it("keeps a delivered follow-up listed until the transcript records it", async () => {
+		const { target } = create([{ content: ["turn one"] }, { content: ["turn two"] }], "all");
+		const recorded = () =>
+			target.agent.state.messages.some(m => m.role === "user" && JSON.stringify(m.content).includes("later"));
+		const recordedWhenUnlisted: boolean[] = [];
+		target.subscribe(event => {
+			if (event.type === "queue_update" && !event.followUp.includes("later")) recordedWhenUnlisted.push(recorded());
+		});
+		const request = hold();
+		target.agent.addBeforeModelCallHook(async () => {
+			if (target.agent.peekDeliveringMessages("followUp").length) await request.wait();
+		});
+		onFirstYield(target, () => target.followUp("later"));
+
+		const running = target.prompt("hello");
+		await request.reached;
+		expect(recorded()).toBe(false);
+		expect(target.getQueuedMessages()).toMatchObject({ steering: [], followUp: ["later"], liveSteered: 0 });
+		request.release();
+		await running;
+		expect(target.getQueuedMessages()).toMatchObject(EMPTY);
+		expect(recordedWhenUnlisted).toEqual([true]);
 	});
 });

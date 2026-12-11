@@ -63,11 +63,18 @@ type BabelFunctionDeclaration = {
 /** Top-level declarations whose bindings must survive the cell (demoted and/or published). */
 type BabelPublishableDecl = BabelLexicalDecl | BabelFunctionDeclaration;
 
+type BabelCellExpression = {
+	type?: string;
+	extra?: { parenthesized?: boolean };
+	left?: { type?: string };
+	expressions?: BabelCellExpression[];
+};
+
 type BabelExpressionStatement = {
 	type: "ExpressionStatement";
 	start: number;
 	end: number;
-	expression?: { type?: string };
+	expression?: BabelCellExpression;
 	directive?: string;
 };
 
@@ -104,10 +111,17 @@ export async function loadBabelParser(): Promise<typeof BabelParser> {
 	return babelParser;
 }
 
-async function parseProgram(code: string): Promise<{ program: { body: ReadonlyArray<BabelProgramNode> } } | null> {
+type ParsedProgram = {
+	program: { body: ReadonlyArray<BabelProgramNode>; directives?: ReadonlyArray<{ start: number; end: number }> };
+};
+
+async function tryParseProgram(
+	code: string,
+	errorRecovery = true,
+): Promise<{ ast: ParsedProgram; recovered: readonly unknown[] } | { error: unknown }> {
 	const { parse } = await loadBabelParser();
 	try {
-		return parse(code, {
+		const file = parse(code, {
 			sourceType: "module",
 			allowAwaitOutsideFunction: true,
 			allowReturnOutsideFunction: true,
@@ -115,12 +129,144 @@ async function parseProgram(code: string): Promise<{ program: { body: ReadonlyAr
 			allowNewTargetOutsideFunction: true,
 			allowSuperOutsideMethod: true,
 			allowUndeclaredExports: true,
-			errorRecovery: true,
+			errorRecovery,
 			plugins: ["typescript"],
-		}) as unknown as { program: { body: ReadonlyArray<BabelProgramNode> } };
-	} catch {
-		return null;
+		});
+		return { ast: file as unknown as ParsedProgram, recovered: file.errors ?? [] };
+	} catch (error) {
+		return { error };
 	}
+}
+
+async function parseProgram(code: string): Promise<ParsedProgram | null> {
+	const result = await tryParseProgram(code);
+	return "ast" in result ? result.ast : null;
+}
+
+const FRAME_CONTEXT_LINES = 2;
+const FRAME_MAX_LINE_WIDTH = 120;
+
+// Babel's reason when the cell ends inside a template literal, so no closing backtick follows.
+const UNTERMINATED_TEMPLATE = "UnterminatedTemplate";
+// Followers Babel parses as operators after a template: its error lands on the token after them.
+const ACCEPTED_FOLLOWERS = new Set(["in", "instanceof", "as", "satisfies"]);
+// A name Babel may read after the backtick, unicode escapes included.
+const IDENTIFIER_NAME =
+	/(?:[\p{ID_Start}$_]|\\u(?:\{[0-9a-fA-F]+\}|[0-9a-fA-F]{4}))(?:[\p{ID_Continue}$]|\\u(?:\{[0-9a-fA-F]+\}|[0-9a-fA-F]{4}))*/uy;
+// Whitespace between an accepted follower and the token after it.
+const WHITESPACE = /\s*/y;
+
+/**
+ * Babel's first syntax error in `code`, without error recovery: its index and reason code.
+ * Returns `undefined` when Babel accepts the cell.
+ */
+async function firstSyntaxError(code: string): Promise<{ index: number; reasonCode: string } | undefined> {
+	const result = await tryParseProgram(code, false);
+	if (!("error" in result)) return undefined;
+	const { error } = result;
+	if (!(error instanceof Error) || !("loc" in error) || !("reasonCode" in error)) return undefined;
+	const { loc, reasonCode } = error;
+	if (typeof loc !== "object" || loc === null || !("index" in loc) || typeof loc.index !== "number") return undefined;
+	if (typeof reasonCode !== "string") return undefined;
+	return { index: loc.index, reasonCode };
+}
+
+/**
+ * Index of the backtick that closes a template literal early, when a name is written directly after
+ * it. Babel decides which backticks delimit templates, so the cell needs no lexer of its own. The
+ * backtick before Babel's first error is the early close when escaping it makes the cell parse past
+ * that error, with its template closed by a later backtick. A follower Babel accepts, such as `in`,
+ * `instanceof`, `as` or `satisfies`, puts its error on the token after it, past any whitespace. When
+ * escaping the backtick still leaves the cell failing on that token, the follower is the error: no hint.
+ */
+async function earlyTemplateClose(code: string): Promise<number | undefined> {
+	const first = await firstSyntaxError(code);
+	if (first === undefined) return undefined;
+	const at = code.lastIndexOf("`", first.index - 1);
+	if (at < 0 || at >= first.index) return undefined;
+	IDENTIFIER_NAME.lastIndex = at + 1;
+	const name = IDENTIFIER_NAME.exec(code)?.[0];
+	if (name === undefined) return undefined;
+	// The early close's own error sits in the name it glues to the backtick. A stray backslash ends
+	// the name, and Babel reports the character after that backslash.
+	const nameEnd = at + 1 + name.length;
+	const errorEnd = code[nameEnd] === "\\" ? nameEnd + 2 : nameEnd;
+	// An accepted follower's error sits on the token after it, past any whitespace before that token.
+	WHITESPACE.lastIndex = errorEnd;
+	const operandAt = ACCEPTED_FOLLOWERS.has(name) ? errorEnd + (WHITESPACE.exec(code)?.[0].length ?? 0) : errorEnd;
+	if (first.index > operandAt) return undefined;
+	const repaired = await firstSyntaxError(`${code.slice(0, at)}\\${code.slice(at)}`);
+	if (repaired === undefined) return at;
+	// The inserted backslash moves every later position by one.
+	if (repaired.index - 1 <= first.index || repaired.reasonCode === UNTERMINATED_TEMPLATE) return undefined;
+	// An accepted follower whose escaped cell still fails on the token after it is a missing operand, not an early close.
+	return first.index === operandAt && ACCEPTED_FOLLOWERS.has(name) ? undefined : at;
+}
+
+/**
+ * Builds a `SyntaxError` for a Babel parse failure on the user's cell source. `line` is
+ * 1-based and `column` is shown 1-based (Babel reports it 0-based). The message carries the
+ * position plus a short code frame with a caret under the offending column. When `closeAt` (from
+ * `earlyTemplateClose`) is set, it also names the escaping rule for that backtick.
+ */
+function buildCellSyntaxError(code: string, error: unknown, closeAt: number | undefined): SyntaxError | undefined {
+	if (!(error instanceof Error) || !("loc" in error)) return undefined;
+	const { loc } = error;
+	if (typeof loc !== "object" || loc === null || !("line" in loc) || !("column" in loc)) return undefined;
+	const { line, column } = loc;
+	if (typeof line !== "number" || typeof column !== "number") return undefined;
+	const reason = error.message.replace(/ \(\d+:\d+\)$/, "");
+	const lines = code.split(/\r\n|[\n\r\u2028\u2029]/);
+	if (line < 1 || line > lines.length) return undefined;
+	const first = Math.max(1, line - FRAME_CONTEXT_LINES);
+	const gutterWidth = String(line).length;
+	const frame: string[] = [];
+	for (let n = first; n <= line; n++) {
+		let text = lines[n - 1];
+		let caretColumn = column;
+		if (n === line && text.length > FRAME_MAX_LINE_WIDTH) {
+			const start = Math.min(Math.max(0, column - FRAME_MAX_LINE_WIDTH / 2), text.length - FRAME_MAX_LINE_WIDTH);
+			const end = start + FRAME_MAX_LINE_WIDTH;
+			const cutAfter = end < text.length;
+			text = text.slice(start, end);
+			caretColumn = column - start;
+			if (start > 0) {
+				text = `…${text}`;
+				caretColumn += 1;
+			}
+			if (cutAfter) text += "…";
+		} else if (text.length > FRAME_MAX_LINE_WIDTH) {
+			text = `${text.slice(0, FRAME_MAX_LINE_WIDTH)}…`;
+		}
+		frame.push(`${String(n).padStart(gutterWidth)} | ${text}`);
+		if (n === line) {
+			// Keep tabs so the caret lines up with the source line above it.
+			let pad = "";
+			for (const char of text.slice(0, caretColumn)) {
+				pad += char === "\t" ? char : " ".repeat(Bun.stringWidth(char));
+			}
+			frame.push(`${" ".repeat(gutterWidth)} | ${pad}^`);
+		}
+	}
+	const message = `${reason} (line ${line}, column ${column + 1})\n${frame.join("\n")}`;
+	if (closeAt === undefined) return new SyntaxError(message);
+	const before = code.slice(0, closeAt).split(/\r\n|[\n\r\u2028\u2029]/);
+	const hint = `The backtick at line ${before.length}, column ${before[before.length - 1].length + 1} closes the template literal before it; escape a backtick inside the template as \\\`.`;
+	return new SyntaxError(`${message}\n${hint}`);
+}
+
+/**
+ * Re-parses the original cell source after the engine rejected it with a `SyntaxError`, and returns
+ * a position-carrying replacement when Babel also fails, whether it throws or recovers with
+ * reported errors. Returns `undefined` when Babel accepts the
+ * cell (the engine error is then the better signal). Runs only on the failure path.
+ */
+export async function diagnoseCellSyntaxError(code: string): Promise<SyntaxError | undefined> {
+	const parsed = await tryParseProgram(code);
+	// Babel recovers from some errors (e.g. `break;` outside a loop) and reports them on the AST.
+	const error = "error" in parsed ? parsed.error : parsed.recovered[0];
+	if (error === undefined) return undefined;
+	return buildCellSyntaxError(code, error, await earlyTemplateClose(code));
 }
 
 // Callee substituted for dynamic `import(...)` calls. Functions handed to puppeteer
@@ -157,6 +303,17 @@ function walkNodes(root: unknown, visit: (node: BabelNode) => void): void {
 			if (value && typeof value === "object") stack.push(value);
 		}
 	}
+}
+
+const IMPORT_KEYWORD = "import";
+
+/**
+ * Source range of the `import` keyword of a dynamic `import(...)`. Babel parses it as an
+ * `ImportExpression` spanning the whole call, which always opens with the keyword.
+ */
+function dynamicImportKeywordRange(node: BabelNode): { start: number; end: number } | undefined {
+	if (node.type !== "ImportExpression") return undefined;
+	return { start: node.start, end: node.start + IMPORT_KEYWORD.length };
 }
 
 function buildOptionsLiteral(node: BabelImportDeclaration): string | undefined {
@@ -203,167 +360,33 @@ function rewriteImportNode(node: BabelImportDeclaration): string {
 	return `await ${importCall};`;
 }
 
-function runtimeCallKind(node: BabelNode): "read" | undefined {
-	if (node.type !== "CallExpression") return undefined;
-	const callee = node.callee;
-	if (!callee || typeof callee !== "object") return undefined;
-	const calleeNode = callee as Record<string, unknown>;
-	if (calleeNode.type !== "MemberExpression" || calleeNode.computed === true) return undefined;
-	const object = calleeNode.object;
-	const property = calleeNode.property;
-	if (!object || typeof object !== "object" || !property || typeof property !== "object") return undefined;
-	const objectNode = object as Record<string, unknown>;
-	const propertyNode = property as Record<string, unknown>;
-	return objectNode.type === "Identifier" &&
-		objectNode.name === "tool" &&
-		propertyNode.type === "Identifier" &&
-		propertyNode.name === "read"
-		? "read"
-		: undefined;
-}
-function containsCallSiteUnsafeSyntax(value: unknown, root = true): boolean {
-	if (!value || typeof value !== "object") return false;
-	if (Array.isArray(value)) return value.some(item => containsCallSiteUnsafeSyntax(item, false));
-	const node = value as Record<string, unknown>;
-	const type = node.type;
-	if (!root && typeof type === "string" && isExecutionBoundary(type)) return false;
-	if (
-		type === "CallExpression" &&
-		typeof node.callee === "object" &&
-		node.callee !== null &&
-		(node.callee as Record<string, unknown>).type === "Identifier" &&
-		(node.callee as Record<string, unknown>).name === "eval"
-	) {
-		return true;
-	}
-	if (type === "AwaitExpression" || type === "YieldExpression") return true;
-	for (const key in node) {
-		if (key === "loc" || key === "extra" || key === "range") continue;
-		if (key === "leadingComments" || key === "trailingComments" || key === "innerComments") continue;
-		if (containsCallSiteUnsafeSyntax(node[key], false)) return true;
-	}
-	return false;
+/** A source replacement: `[start, end)` becomes `text`. */
+interface SourceEdit {
+	start: number;
+	end: number;
+	text: string;
 }
 
-const CALL_SITE_HELPER = "__omp_with_call_site__";
-
-function patternBindsCallSiteHelper(pattern: unknown): boolean {
-	const names: string[] = [];
-	collectBindingNames(pattern, names);
-	return names.includes(CALL_SITE_HELPER);
-}
-
-function isCallSiteHelperIdentifier(value: unknown): boolean {
-	if (!value || typeof value !== "object") return false;
-	const node = value as Record<string, unknown>;
-	return node.type === "Identifier" && node.name === CALL_SITE_HELPER;
-}
-
-// A bare textual mention of the helper (comment, string literal) must not suppress
-// instrumentation — comments never reach the walker and string contents are not
-// Identifier nodes. Only a real `__omp_with_call_site__(...)` call (already
-// instrumented code, where wrapping again would double-count the site) or a real
-// binding of the name (which would shadow the worker-injected helper, so fail
-// closed) skips instrumentation.
-export function containsCallSiteHelperSyntax(root: unknown): boolean {
-	let found = false;
-	walkNodes(root, node => {
-		if (found) return;
-		switch (node.type) {
-			case "CallExpression":
-				if (isCallSiteHelperIdentifier(node.callee)) found = true;
-				break;
-			case "VariableDeclarator":
-				if (patternBindsCallSiteHelper(node.id)) found = true;
-				break;
-			case "FunctionDeclaration":
-			case "FunctionExpression":
-			case "ArrowFunctionExpression":
-			case "ObjectMethod":
-			case "ClassMethod":
-			case "ClassPrivateMethod": {
-				if (isCallSiteHelperIdentifier(node.id)) {
-					found = true;
-				} else if (Array.isArray(node.params)) {
-					for (const param of node.params) {
-						if (patternBindsCallSiteHelper(param)) {
-							found = true;
-							break;
-						}
-					}
-				}
-				break;
-			}
-			case "ClassDeclaration":
-			case "ClassExpression":
-			case "TSEnumDeclaration":
-				if (isCallSiteHelperIdentifier(node.id)) found = true;
-				break;
-			case "ImportSpecifier":
-			case "ImportDefaultSpecifier":
-			case "ImportNamespaceSpecifier":
-				if (isCallSiteHelperIdentifier(node.local)) found = true;
-				break;
-			case "CatchClause":
-				if (patternBindsCallSiteHelper(node.param)) found = true;
-				break;
-			case "AssignmentExpression":
-				if (patternBindsCallSiteHelper(node.left)) found = true;
-				break;
-			case "UpdateExpression":
-				if (isCallSiteHelperIdentifier(node.argument)) found = true;
-				break;
-			case "ForInStatement":
-			case "ForOfStatement": {
-				const left = node.left;
-				if (left && typeof left === "object" && "type" in left && left.type === "VariableDeclaration") {
-					if ("declarations" in left && Array.isArray(left.declarations)) {
-						for (const declaration of left.declarations) {
-							if (
-								declaration &&
-								typeof declaration === "object" &&
-								"id" in declaration &&
-								patternBindsCallSiteHelper(declaration.id)
-							) {
-								found = true;
-								break;
-							}
-						}
-					}
-				} else if (patternBindsCallSiteHelper(left)) {
-					found = true;
-				}
-				break;
-			}
-			default:
-				break;
-		}
-	});
-	return found;
-}
-
-async function instrumentRuntimeCallSites(code: string): Promise<string> {
-	if (!code.includes("tool")) return code;
-	const ast = await parseProgram(code);
-	if (!ast) return code;
-	if (code.includes(CALL_SITE_HELPER) && containsCallSiteHelperSyntax(ast)) return code;
-	const edits: Array<{ offset: number; text: string; closing: boolean }> = [];
-	walkNodes(ast, node => {
-		if (!runtimeCallKind(node)) return;
-		if (containsCallSiteUnsafeSyntax(node)) return;
-		edits.push({
-			offset: node.start,
-			text: `__omp_with_call_site__(${JSON.stringify(`js:${node.start}`)}, () => `,
-			closing: false,
-		});
-		edits.push({ offset: node.end, text: ")", closing: true });
-	});
-	edits.sort((left, right) => right.offset - left.offset || Number(right.closing) - Number(left.closing));
+/** `code` with every edit applied, spliced from the back so earlier offsets stay valid. */
+function applySourceEdits(code: string, edits: SourceEdit[]): string {
+	edits.sort((a, b) => b.start - a.start);
 	let result = code;
 	for (const edit of edits) {
-		result = result.slice(0, edit.offset) + edit.text + result.slice(edit.offset);
+		result = result.slice(0, edit.start) + edit.text + result.slice(edit.end);
 	}
 	return result;
+}
+
+/** `text` on its own line after the program's leading directives (`"use strict"`), which must stay first to take effect. */
+function insertAfterDirectives(code: string, body: ReadonlyArray<BabelProgramNode>, text: string): string {
+	let directiveEnd = 0;
+	for (const node of body) {
+		if (node.type !== "ExpressionStatement" || typeof (node as BabelExpressionStatement).directive !== "string")
+			break;
+		directiveEnd = (node as BabelExpressionStatement).end;
+	}
+	const separator = directiveEnd > 0 ? "\n" : "";
+	return `${code.slice(0, directiveEnd)}${separator}${text}\n${code.slice(directiveEnd)}`;
 }
 
 export async function rewriteImports(code: string): Promise<string> {
@@ -375,8 +398,7 @@ export async function rewriteImports(code: string): Promise<string> {
 		return code;
 	}
 
-	type Edit = { start: number; end: number; text: string };
-	const edits: Edit[] = [];
+	const edits: SourceEdit[] = [];
 
 	// Top-level static `import` declarations become `await __omp_import__(...)` calls.
 	for (const node of ast.program.body) {
@@ -385,25 +407,15 @@ export async function rewriteImports(code: string): Promise<string> {
 		edits.push({ start: decl.start, end: decl.end, text: rewriteImportNode(decl) });
 	}
 
-	// Dynamic `import(...)` expressions (anywhere) get their callee swapped for `__omp_import__`
-	// so the specifier resolves against the session cwd instead of the worker module's URL.
+	// Dynamic `import(...)` expressions (anywhere) get their `import` keyword swapped for
+	// `__omp_import__` so the specifier resolves against the session cwd instead of the worker
+	// module's URL.
 	walkNodes(ast, node => {
-		if (node.type !== "CallExpression") return;
-		const call = node as unknown as { callee?: { type?: string; start?: number; end?: number } };
-		const callee = call.callee;
-		if (callee?.type !== "Import" || typeof callee.start !== "number" || typeof callee.end !== "number") return;
-		edits.push({ start: callee.start, end: callee.end, text: DYNAMIC_IMPORT_CALLEE });
+		const keyword = dynamicImportKeywordRange(node);
+		if (keyword) edits.push({ ...keyword, text: DYNAMIC_IMPORT_CALLEE });
 	});
 
-	if (edits.length === 0) return code;
-
-	// Splice from the back so earlier offsets stay valid.
-	edits.sort((a, b) => b.start - a.start);
-	let result = code;
-	for (const edit of edits) {
-		result = result.slice(0, edit.start) + edit.text + result.slice(edit.end);
-	}
-	return result;
+	return applySourceEdits(code, edits);
 }
 export async function collectModuleSourceSpecifiers(code: string): Promise<string[]> {
 	const ast = await parseProgram(code);
@@ -420,66 +432,6 @@ export async function collectModuleSourceSpecifiers(code: string): Promise<strin
 		}
 	}
 	return sources;
-}
-
-export async function rewriteModuleSourceSpecifiers(
-	code: string,
-	replacer: (source: string) => string,
-): Promise<string> {
-	const ast = await parseProgram(code);
-	if (!ast) return code;
-
-	type Edit = { start: number; end: number; text: string };
-	const edits: Edit[] = [];
-
-	for (const node of ast.program.body) {
-		if (
-			node.type !== "ImportDeclaration" &&
-			node.type !== "ExportNamedDeclaration" &&
-			node.type !== "ExportAllDeclaration"
-		) {
-			continue;
-		}
-		const source = (node as BabelModuleSourceDeclaration).source;
-		if (!source || typeof source.value !== "string") continue;
-		const next = replacer(source.value);
-		if (next === source.value) continue;
-		edits.push({ start: source.start, end: source.end, text: JSON.stringify(next) });
-	}
-
-	if (edits.length === 0) return code;
-	edits.sort((a, b) => b.start - a.start);
-	let result = code;
-	for (const edit of edits) {
-		result = result.slice(0, edit.start) + edit.text + result.slice(edit.end);
-	}
-	return result;
-}
-
-export async function rewriteDynamicImports(code: string, callee = "__omp_import__"): Promise<string> {
-	if (!code.includes("import")) return code;
-	const ast = await parseProgram(code);
-	if (!ast) return code;
-
-	type Edit = { start: number; end: number; text: string };
-	const edits: Edit[] = [];
-	walkNodes(ast, node => {
-		if (node.type !== "CallExpression") return;
-		const call = node as unknown as { callee?: { type?: string; start?: number; end?: number } };
-		const callCallee = call.callee;
-		if (callCallee?.type !== "Import" || typeof callCallee.start !== "number" || typeof callCallee.end !== "number") {
-			return;
-		}
-		edits.push({ start: callCallee.start, end: callCallee.end, text: callee });
-	});
-
-	if (edits.length === 0) return code;
-	edits.sort((a, b) => b.start - a.start);
-	let result = code;
-	for (const edit of edits) {
-		result = result.slice(0, edit.start) + edit.text + result.slice(edit.end);
-	}
-	return result;
 }
 
 function collectBindingNames(pattern: unknown, names: string[]): void {
@@ -523,36 +475,110 @@ function getLexicalBindingNames(node: BabelPublishableDecl): string[] {
 	return names;
 }
 
-function renderGlobalVariableDeclaration(code: string, node: BabelVariableDeclaration): string {
-	const statements: string[] = [];
+/** `var` declaration nested in top-level control flow, with the simple catch parameters enclosing it. */
+type NestedVarDeclaration = {
+	node: BabelVariableDeclaration;
+	parentType: string;
+	catchParams: ReadonlySet<string>;
+};
+
+function collectNestedVarDeclarations(
+	value: unknown,
+	targets: NestedVarDeclaration[],
+	parentType = "Program",
+	catchParams: ReadonlySet<string> = new Set(),
+): void {
+	if (!value || typeof value !== "object") return;
+	if (Array.isArray(value)) {
+		for (const item of value) collectNestedVarDeclarations(item, targets, parentType, catchParams);
+		return;
+	}
+	const node = value as Record<string, unknown>;
+	if (
+		typeof node.type !== "string" ||
+		isExecutionBoundary(node.type) ||
+		node.type.startsWith("Class") ||
+		node.type === "StaticBlock"
+	)
+		return;
+	if (node.type === "VariableDeclaration") {
+		if (node.kind === "var") {
+			targets.push({ node: node as BabelVariableDeclaration, parentType, catchParams });
+		}
+		return;
+	}
+	if (node.type === "CatchClause") {
+		// Annex B lets `var e = v` redeclare a simple catch parameter `e`; the initializer
+		// assigns the catch binding while the function-scoped `e` stays undefined.
+		const param = node.param as BabelBindingPattern | null | undefined;
+		const bodyCatchParams =
+			param?.type === "Identifier" && typeof param.name === "string"
+				? new Set([...catchParams, param.name])
+				: catchParams;
+		collectNestedVarDeclarations(node.body, targets, node.type, bodyCatchParams);
+		return;
+	}
+	for (const key in node) {
+		if (key === "loc" || key === "extra" || key === "range") continue;
+		if (key === "leadingComments" || key === "trailingComments" || key === "innerComments") continue;
+		collectNestedVarDeclarations(node[key], targets, node.type, catchParams);
+	}
+}
+
+function renderNestedVarDeclaration(code: string, { node, parentType, catchParams }: NestedVarDeclaration): string {
+	if (parentType === "ForInStatement" || parentType === "ForOfStatement") {
+		const id = node.declarations?.[0]?.id;
+		return id ? code.slice(id.start, id.end) : "";
+	}
+	const inForInit = parentType === "ForStatement";
+	const statements = renderGlobalVariableDeclaration(code, node, { inForInit, catchParams });
+	if (inForInit) return statements;
+	if (!statements) return ";";
+	return (node.declarations?.filter(declaration => declaration.init).length ?? 0) > 1
+		? `{ ${statements} }`
+		: statements;
+}
+
+/**
+ * Renders a `var` declaration as assignments that publish its bindings on the worker global.
+ * Names in `catchParams` assign the enclosing catch binding instead, matching Annex B semantics.
+ */
+function renderGlobalVariableDeclaration(
+	code: string,
+	node: BabelVariableDeclaration,
+	options: { inForInit?: boolean; catchParams?: ReadonlySet<string> } = {},
+): string {
+	const assignments: string[] = [];
 	for (const declaration of node.declarations ?? []) {
 		if (!declaration.init) continue;
 		const target = code.slice(declaration.id.start, declaration.id.end);
 		const value = code.slice(declaration.init.start, declaration.init.end);
-		if (declaration.id.type === "Identifier" && typeof declaration.id.name === "string") {
-			statements.push(`this[${JSON.stringify(declaration.id.name)}] = (${value});`);
+		const name = declaration.id.type === "Identifier" ? declaration.id.name : undefined;
+		if (typeof name === "string" && !options.catchParams?.has(name)) {
+			assignments.push(`this[${JSON.stringify(name)}] = (${value})`);
 		} else {
-			statements.push(`(${target} = (${value}));`);
+			assignments.push(`(${target} = (${value}))`);
 		}
 	}
-	return statements.join("\n");
+	return options.inForInit ? assignments.join(", ") : assignments.map(assignment => `${assignment};`).join("\n");
 }
 
 function globalizeTopLevelDeclarations(
 	code: string,
 	ast: { program: { body: ReadonlyArray<BabelProgramNode> } },
 	targets: ReadonlyArray<{ node: BabelPublishableDecl }>,
+	nestedVars: readonly NestedVarDeclaration[],
 	bindingNames: readonly string[],
 ): string {
 	const prelude = bindingNames.map(
 		name => `if (!(${JSON.stringify(name)} in this)) this[${JSON.stringify(name)}] = undefined;`,
 	);
 	const functions: string[] = [];
-	const edits: Array<{ start: number; end: number; replacement: string }> = [];
+	const edits: SourceEdit[] = [];
 	for (const { node } of targets) {
 		const segment = code.slice(node.start, node.end);
 		if (node.type === "VariableDeclaration") {
-			edits.push({ start: node.start, end: node.end, replacement: renderGlobalVariableDeclaration(code, node) });
+			edits.push({ start: node.start, end: node.end, text: renderGlobalVariableDeclaration(code, node) });
 			continue;
 		}
 		if (!node.id) continue;
@@ -561,32 +587,26 @@ function globalizeTopLevelDeclarations(
 			const idEnd = node.id.end - node.start;
 			const expression = segment.slice(0, idStart) + segment.slice(idEnd);
 			functions.push(`this[${JSON.stringify(node.id.name)}] = (${expression});`);
-			edits.push({ start: node.start, end: node.end, replacement: "" });
+			edits.push({ start: node.start, end: node.end, text: "" });
 			continue;
 		}
 		edits.push({
 			start: node.start,
 			end: node.end,
-			replacement: `this[${JSON.stringify(node.id.name)}] = (${segment});`,
+			text: `this[${JSON.stringify(node.id.name)}] = (${segment});`,
+		});
+	}
+	for (const nested of nestedVars) {
+		edits.push({
+			start: nested.node.start,
+			end: nested.node.end,
+			text: renderNestedVarDeclaration(code, nested),
 		});
 	}
 
-	edits.sort((left, right) => right.start - left.start);
-	let result = code;
-	for (const edit of edits) {
-		result = result.slice(0, edit.start) + edit.replacement + result.slice(edit.end);
-	}
-
-	let directiveEnd = 0;
-	for (const node of ast.program.body) {
-		if (node.type !== "ExpressionStatement" || typeof (node as BabelExpressionStatement).directive !== "string")
-			break;
-		directiveEnd = (node as BabelExpressionStatement).end;
-	}
+	const result = applySourceEdits(code, edits);
 	const initialization = [...prelude, ...functions].join("\n");
-	if (!initialization) return result;
-	const separator = directiveEnd > 0 ? "\n" : "";
-	return `${result.slice(0, directiveEnd)}${separator}${initialization}\n${result.slice(directiveEnd)}`;
+	return initialization ? insertAfterDirectives(result, ast.program.body, initialization) : result;
 }
 
 function addBindingNames(pattern: unknown, names: Set<string>): void {
@@ -808,22 +828,15 @@ function instrumentBindingAssignments(
 	const used = new Set<string>();
 	const valueName = uniqueInternalName(ast, "__omp_assignment_value__", used);
 	const globalName = uniqueInternalName(ast, "__omp_assignment_global__", used);
-	edits.sort((left, right) => right.start - left.start);
-	let result = code;
-	for (const assignment of edits) {
-		const replacement = renderBindingAssignmentEdit(code, assignment, valueName, globalName);
-		result = result.slice(0, assignment.start) + replacement + result.slice(assignment.end);
-	}
-
-	let directiveEnd = 0;
-	for (const node of ast.program.body) {
-		if (node.type !== "ExpressionStatement" || typeof (node as BabelExpressionStatement).directive !== "string")
-			break;
-		directiveEnd = (node as BabelExpressionStatement).end;
-	}
-	const declaration = `var ${valueName}, ${globalName} = this;`;
-	const separator = directiveEnd > 0 ? "\n" : "";
-	return `${result.slice(0, directiveEnd)}${separator}${declaration}\n${result.slice(directiveEnd)}`;
+	const result = applySourceEdits(
+		code,
+		edits.map(assignment => ({
+			start: assignment.start,
+			end: assignment.end,
+			text: renderBindingAssignmentEdit(code, assignment, valueName, globalName),
+		})),
+	);
+	return insertAfterDirectives(result, ast.program.body, `var ${valueName}, ${globalName} = this;`);
 }
 
 /**
@@ -843,8 +856,8 @@ function instrumentBindingAssignments(
  * preserve hoisting. Bare references — including references captured by persisted functions —
  * then resolve the same retained global binding that later cells update.
  *
- * Nested declarations (inside functions, blocks, classes) are left alone — they're
- * scoped to their enclosing function/block regardless of `var` vs `let`/`const`.
+ * `var` inside top-level control flow belongs to the cell's function scope and is
+ * published too; function-local variables and block-scoped `let`/`const` stay local.
  */
 async function demoteTopLevelLexicals(code: string, options: { publishGlobals?: boolean } = {}): Promise<string> {
 	const publishGlobals = options.publishGlobals === true;
@@ -870,11 +883,24 @@ async function demoteTopLevelLexicals(code: string, options: { publishGlobals?: 
 			if (decl.id) targets.push({ node: decl, demote: false });
 		}
 	}
-	if (targets.length === 0) return code;
-
-	const bindingNames = publishGlobals ? [...new Set(targets.flatMap(({ node }) => getLexicalBindingNames(node)))] : [];
+	const nestedVars: NestedVarDeclaration[] = [];
 	if (publishGlobals) {
-		const globalized = globalizeTopLevelDeclarations(code, ast, targets, bindingNames);
+		for (const node of ast.program.body) {
+			if (
+				node.type !== "VariableDeclaration" &&
+				node.type !== "FunctionDeclaration" &&
+				node.type !== "ClassDeclaration"
+			)
+				collectNestedVarDeclarations(node, nestedVars);
+		}
+	}
+	if (targets.length === 0 && nestedVars.length === 0) return code;
+
+	const bindingNames = publishGlobals
+		? [...new Set([...targets, ...nestedVars].flatMap(({ node }) => getLexicalBindingNames(node)))]
+		: [];
+	if (publishGlobals) {
+		const globalized = globalizeTopLevelDeclarations(code, ast, targets, nestedVars, bindingNames);
 		const globalizedAst = await parseProgram(globalized);
 		return globalizedAst ? instrumentBindingAssignments(globalized, globalizedAst, bindingNames) : globalized;
 	}
@@ -901,21 +927,45 @@ async function demoteTopLevelLexicals(code: string, options: { publishGlobals?: 
 	return result;
 }
 
-async function returnFinalExpression(code: string): Promise<{ source: string; returned: boolean }> {
+async function returnFinalExpression(
+	code: string,
+): Promise<{ source: string; returned: boolean | null; suppressed?: boolean }> {
 	const ast = await parseProgram(code);
-	const body = ast?.program.body;
-	if (!body) return { source: code, returned: false };
+	const program = ast?.program;
+	if (!program) return { source: code, returned: null };
+	const body = program.body;
+	const asCellResult = (node: { start: number; end: number }, suppressed = false) => {
+		const statement = code.slice(node.start, node.end);
+		const semicolonMatch = statement.match(/;\s*$/);
+		const trimmedStatement = semicolonMatch ? statement.slice(0, semicolonMatch.index) : statement;
+		return {
+			source: `${code.slice(0, node.start)}__omp_set_final_expr__((${trimmedStatement}));${code.slice(node.end)}`,
+			returned: true,
+			suppressed,
+		};
+	};
 	let lastIndex = body.length - 1;
 	while (lastIndex >= 0 && body[lastIndex]?.type === "EmptyStatement") lastIndex--;
 	const last = lastIndex >= 0 ? body[lastIndex] : undefined;
+	// A cell of only string literals (`"hello"`) parses as directives with an empty body.
+	const directive = program.directives?.at(-1);
+	if (!last && directive) return asCellResult(directive);
 	if (last?.type === "ExpressionStatement") {
 		const expression = last as BabelExpressionStatement;
-		const prefix = code.slice(0, expression.start);
-		const statement = code.slice(expression.start, expression.end);
-		const suffix = code.slice(expression.end);
-		const semicolonMatch = statement.match(/;\s*$/);
-		const trimmedStatement = semicolonMatch ? statement.slice(0, semicolonMatch.index) : statement;
-		return { source: `${prefix}__omp_set_final_expr__((${trimmedStatement}));${suffix}`, returned: true };
+		// `x = value` is a statement, as in Python: only a bare or parenthesized expression is the
+		// cell's result, so a trailing `globalThis.items = items` does not print the whole array.
+		// `({ a, b } = obj)` needs its parentheses to parse, so they do not ask for the value.
+		let assigned = expression.expression;
+		while (assigned?.type === "SequenceExpression" && !assigned.extra?.parenthesized) {
+			assigned = assigned.expressions?.at(-1);
+		}
+		if (
+			assigned?.type === "AssignmentExpression" &&
+			(!assigned.extra?.parenthesized || assigned.left?.type === "ObjectPattern")
+		) {
+			return asCellResult(expression, true);
+		}
+		return asCellResult(expression);
 	}
 	if (last?.type === "ReturnStatement") {
 		// Top-level `return value;` is otherwise swallowed: it forces the cell into an async IIFE
@@ -1014,11 +1064,13 @@ export function stripTypeScriptSyntax(
 const LOOKS_LIKE_TS =
 	/(?:\bimport\s+type\b|\bexport\s+type\b|\b(?:import|export)\s*\{[^}\n]*\btype\s+\w|\binterface\s+\w|\btype\s+\w+\s*=|\b(?:as|satisfies)\s+(?:[A-Z]|\bconst\b)|:\s*(?:string|number|boolean|any|unknown|void|never|object|[A-Z]\w*)\b|<\s*[A-Z]\w*\s*[,>])/;
 
-export async function wrapCode(
-	code: string,
-): Promise<{ source: string; asyncWrapped: boolean; finalExpressionReturned: boolean }> {
-	const instrumented = await instrumentRuntimeCallSites(code);
-	const finalExpression = await returnFinalExpression(instrumented);
+export async function wrapCode(code: string): Promise<{
+	source: string;
+	asyncWrapped: boolean;
+	finalExpressionReturned: boolean | null;
+	finalExpressionSuppressed?: boolean;
+}> {
+	const finalExpression = await returnFinalExpression(code);
 	const stripped = stripTypeScript(finalExpression.source);
 	const importsRewritten = await rewriteImports(stripped);
 	const needsAsyncWrapper = await requiresAsyncWrapper(importsRewritten);
@@ -1027,11 +1079,17 @@ export async function wrapCode(
 		returned: finalExpression.returned,
 	};
 	if (!needsAsyncWrapper) {
-		return { source: rewritten.source, asyncWrapped: false, finalExpressionReturned: rewritten.returned };
+		return {
+			source: rewritten.source,
+			asyncWrapped: false,
+			finalExpressionReturned: rewritten.returned,
+			finalExpressionSuppressed: finalExpression.suppressed,
+		};
 	}
 	return {
 		source: `(async () => {\n${rewritten.source}\n})()`,
 		asyncWrapped: true,
 		finalExpressionReturned: rewritten.returned,
+		finalExpressionSuppressed: finalExpression.suppressed,
 	};
 }

@@ -1,6 +1,4 @@
 import { afterEach, beforeEach, describe, expect, test, vi } from "bun:test";
-import * as fs from "node:fs";
-import * as os from "node:os";
 import * as path from "node:path";
 import { handleRpcSteerSubagent } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-mode";
 import { RpcSubagentRegistry } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-subagents";
@@ -9,25 +7,18 @@ import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry
 import { PromptDroppedError } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { type SubagentLifecyclePayload, TASK_SUBAGENT_LIFECYCLE_CHANNEL } from "@oh-my-pi/pi-coding-agent/task/types";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
-import { removeSyncWithRetries } from "@oh-my-pi/pi-utils";
+import { TempDir } from "@oh-my-pi/pi-utils";
 
-interface SentMessage {
-	id: string;
-	text: unknown;
-	streamingBehavior: unknown;
-}
+type SentMessage = { id: string; text: unknown; streamingBehavior: unknown };
 
-/**
- * How the fake session answers `prompt`. `dropped` mirrors AgentSession: a
- * prompt dropped before dispatch (abort, disposal, usage preflight denial)
- * resolves `true` unless `throwOnDrop` asks for a {@link PromptDroppedError}.
- */
+/** How the fake session answers `prompt`; `dropped` resolves `true` unless `throwOnDrop` asks for a {@link PromptDroppedError}, as AgentSession does. */
 type Delivery = "queued" | "turn-started" | "dropped";
 
 describe("handleRpcSteerSubagent", () => {
 	let registry: RpcSubagentRegistry;
 	let eventBus: EventBus;
 	let sent: SentMessage[];
+	let tmp: TempDir;
 	let sessionDir: string;
 	let ownSessionFile: string;
 
@@ -35,7 +26,8 @@ describe("handleRpcSteerSubagent", () => {
 		AgentRegistry.resetGlobalForTests();
 		AgentLifecycleManager.resetGlobalForTests();
 		sent = [];
-		sessionDir = fs.mkdtempSync(path.join(os.tmpdir(), "omp-rpc-steer-"));
+		tmp = TempDir.createSync("omp-rpc-steer-");
+		sessionDir = tmp.path();
 		ownSessionFile = path.join(sessionDir, "SubagentA.jsonl");
 		eventBus = new EventBus();
 		registry = new RpcSubagentRegistry(eventBus, () => {});
@@ -46,7 +38,7 @@ describe("handleRpcSteerSubagent", () => {
 		registry.dispose();
 		AgentLifecycleManager.resetGlobalForTests();
 		AgentRegistry.resetGlobalForTests();
-		removeSyncWithRetries(sessionDir);
+		tmp.removeSync();
 	});
 
 	function emitLifecycle(id: string, status: SubagentLifecyclePayload["status"]): void {
@@ -60,11 +52,7 @@ describe("handleRpcSteerSubagent", () => {
 		} satisfies SubagentLifecyclePayload);
 	}
 
-	/**
-	 * Register a live subagent whose session records `prompt` calls.
-	 * `queued` resolves as a mid-turn steer does; `turn-started` emits
-	 * `agent_start` and never settles, like a whole new turn.
-	 */
+	/** A live subagent recording `prompt` calls; `turn-started` emits `agent_start` and never settles, like a new turn. */
 	function registerLiveAgent(id: string, sessionFile = ownSessionFile, delivery: Delivery = "queued"): void {
 		const listeners: Array<(event: { type: string }) => void> = [];
 		AgentRegistry.global().register({
@@ -91,85 +79,72 @@ describe("handleRpcSteerSubagent", () => {
 		});
 	}
 
+	const steer = (id = "SubagentA", message = "go") => handleRpcSteerSubagent(registry, id, message);
+	const otherSessionFile = () => path.join(sessionDir, "other-session", "SubagentA.jsonl");
+
 	test("steers the subagent's own session with the message untrimmed", async () => {
 		emitLifecycle("SubagentA", "started");
 		registerLiveAgent("SubagentA");
 		const message = "  fn main() {\n      todo!()\n  }\n";
-
-		await expect(handleRpcSteerSubagent(registry, "SubagentA", message)).resolves.toBeUndefined();
-
+		await expect(steer("SubagentA", message)).resolves.toBeUndefined();
 		expect(sent).toEqual([{ id: "SubagentA", text: message, streamingBehavior: "steer" }]);
 	});
 
-	test("accepts once a new turn starts, without waiting for the turn", async () => {
-		emitLifecycle("SubagentA", "started");
-		registerLiveAgent("SubagentA", ownSessionFile, "turn-started");
-
-		await expect(handleRpcSteerSubagent(registry, "SubagentA", "go")).resolves.toBeUndefined();
-	});
-
-	test("reports a prompt the subagent dropped before dispatch as refused", async () => {
-		emitLifecycle("SubagentA", "started");
-		registerLiveAgent("SubagentA", ownSessionFile, "dropped");
-
-		await expect(handleRpcSteerSubagent(registry, "SubagentA", "go")).resolves.toBe(
+	test.each<[string, Delivery, string | undefined]>([
+		["accepts once a new turn starts, without waiting for the turn", "turn-started", undefined],
+		[
+			"reports a prompt the subagent dropped before dispatch as refused",
+			"dropped",
 			`Subagent refused the message: ${new PromptDroppedError().message}`,
-		);
-	});
-
-	test("does not deliver when the id changes owner while the subagent is brought live", async () => {
+		],
+	])("%s", async (_label, delivery, expected) => {
 		emitLifecycle("SubagentA", "started");
-		registerLiveAgent("SubagentA");
-		const original = AgentRegistry.global().get("SubagentA")?.session;
-		vi.spyOn(AgentLifecycleManager.global(), "ensureLive").mockImplementation(async () => {
-			// Another session's same-name agent replaces the ref during the await.
-			registerLiveAgent("SubagentA", path.join(sessionDir, "other-session", "SubagentA.jsonl"));
-			return original as never;
-		});
-
-		await expect(handleRpcSteerSubagent(registry, "SubagentA", "hi")).resolves.toBe(
-			"Subagent not running: SubagentA",
-		);
-		expect(sent).toEqual([]);
+		registerLiveAgent("SubagentA", ownSessionFile, delivery);
+		await expect(steer()).resolves.toBe(expected);
 	});
 
-	test("does not reach another session's same-name subagent", async () => {
-		emitLifecycle("SubagentA", "started");
-		registerLiveAgent("SubagentA", path.join(sessionDir, "other-session", "SubagentA.jsonl"));
-
-		await expect(handleRpcSteerSubagent(registry, "SubagentA", "hi")).resolves.toBe(
-			"Subagent not running: SubagentA",
-		);
-		expect(sent).toEqual([]);
-	});
-
-	test("does not reach a live agent this session never reported", async () => {
-		registerLiveAgent("Stranger");
-
-		await expect(handleRpcSteerSubagent(registry, "Stranger", "hi")).resolves.toBe("Subagent not running: Stranger");
-		expect(sent).toEqual([]);
-	});
-
-	test("does not reach a subagent that already finished", async () => {
-		emitLifecycle("SubagentA", "started");
-		registerLiveAgent("SubagentA");
-		emitLifecycle("SubagentA", "completed");
-
-		await expect(handleRpcSteerSubagent(registry, "SubagentA", "hello")).resolves.toBe(
-			"Subagent not running: SubagentA",
-		);
-		expect(sent).toEqual([]);
-	});
-
-	test("does not start a turn on a subagent whose result was accepted before its terminal frame", async () => {
-		emitLifecycle("SubagentA", "started");
-		registerLiveAgent("SubagentA");
-		// Yield acceptance flips the ref to idle while the roster still lists it.
-		AgentRegistry.global().markResultAccepted("SubagentA");
-
-		await expect(handleRpcSteerSubagent(registry, "SubagentA", "hello")).resolves.toBe(
-			"Subagent not running: SubagentA",
-		);
+	test.each<[string, () => void]>([
+		[
+			"when the id changes owner while the subagent is brought live",
+			() => {
+				emitLifecycle("SubagentA", "started");
+				registerLiveAgent("SubagentA");
+				const original = AgentRegistry.global().get("SubagentA")?.session;
+				vi.spyOn(AgentLifecycleManager.global(), "ensureLive").mockImplementation(async () => {
+					// Another session's same-name agent replaces the ref during the await.
+					registerLiveAgent("SubagentA", otherSessionFile());
+					return original as never;
+				});
+			},
+		],
+		[
+			"to another session's same-name subagent",
+			() => {
+				emitLifecycle("SubagentA", "started");
+				registerLiveAgent("SubagentA", otherSessionFile());
+			},
+		],
+		["to a live agent this session never reported", () => registerLiveAgent("SubagentA")],
+		[
+			"to a subagent that already finished",
+			() => {
+				emitLifecycle("SubagentA", "started");
+				registerLiveAgent("SubagentA");
+				emitLifecycle("SubagentA", "completed");
+			},
+		],
+		[
+			"to a subagent whose result was accepted before its terminal frame",
+			() => {
+				emitLifecycle("SubagentA", "started");
+				registerLiveAgent("SubagentA");
+				// Yield acceptance flips the ref to idle while the roster still lists it.
+				AgentRegistry.global().markResultAccepted("SubagentA");
+			},
+		],
+	])("does not deliver %s", async (_label, arrange) => {
+		arrange();
+		await expect(steer()).resolves.toBe("Subagent not running: SubagentA");
 		expect(sent).toEqual([]);
 	});
 });

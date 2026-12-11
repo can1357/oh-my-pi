@@ -2,7 +2,8 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { getLogsDir, isBunTestRuntime, isEnoent, isRecord, logger } from "@oh-my-pi/pi-utils";
 import * as AIError from "../error/flags";
-import { formatErrorMessageWithRetryAfter } from "./retry-after.js";
+import type { AssistantMessage } from "../types";
+import { appendRetryAfterHint, errorMessageText, getHeadersFromError } from "./retry-after.js";
 
 export type RawHttpRequestDump = {
 	provider: string;
@@ -64,19 +65,29 @@ const RAW_HTTP_REQUEST_LINE = "raw-http-request=";
 const RAW_HTTP_REQUEST_SAVE_FAILED_LINE = "raw-http-request-save-failed=";
 
 /**
- * Remove the local request-dump lines {@link appendRawHttpRequestDumpFor400} appends,
- * leaving only the provider-facing error text. Hosts that relay provider errors
- * (RPC `prompt_result`) must not leak OMP-local file paths.
+ * Remove the local request-dump lines {@link appendRawHttpRequestDumpFor400} and
+ * {@link appendRawHttpRequestDumpForRefusal} append,
+ * including when later context such as a retry fallback explanation follows them.
  */
 export function stripRawHttpRequestDiagnostics(message: string): string {
-	const lines = message.split("\n");
-	let end = lines.length;
-	while (
-		end > 0 &&
-		(lines[end - 1].startsWith(RAW_HTTP_REQUEST_LINE) || lines[end - 1].startsWith(RAW_HTTP_REQUEST_SAVE_FAILED_LINE))
-	)
-		end--;
-	return end === lines.length ? message : lines.slice(0, end).join("\n");
+	return message
+		.split("\n")
+		.filter(line => !line.startsWith(RAW_HTTP_REQUEST_LINE) && !line.startsWith(RAW_HTTP_REQUEST_SAVE_FAILED_LINE))
+		.join("\n");
+}
+
+/**
+ * Path of the rejected-request dump an error message references, for callers
+ * that keep their own record of the refusal and want to point at the request
+ * body that produced it. Undefined when the message carries no dump line.
+ */
+export function rawHttpRequestDumpPath(message: string): string | undefined {
+	for (const line of message.split("\n")) {
+		if (!line.startsWith(RAW_HTTP_REQUEST_LINE)) continue;
+		const filePath = line.slice(RAW_HTTP_REQUEST_LINE.length).trim();
+		if (filePath.length > 0) return filePath;
+	}
+	return undefined;
 }
 
 export async function appendRawHttpRequestDumpFor400(
@@ -84,18 +95,46 @@ export async function appendRawHttpRequestDumpFor400(
 	error: unknown,
 	dump: RawHttpRequestDump | undefined,
 ): Promise<string> {
-	// Never persist dumps under the test runner: providers exercise the 400 path
-	if (!dump || isBunTestRuntime() || !shouldDumpRejectedRequest(error)) {
-		return message;
-	}
+	if (!dump || !shouldDumpRejectedRequest(error)) return message;
+	return writeRequestDump(message, buildHttp400DumpPayload(dump, error, message));
+}
 
-	const payload = buildHttp400DumpPayload(dump, error, message);
-	const fileName = `${Date.now()}-${Bun.hash(JSON.stringify(payload)).toString(36)}.json`;
+/**
+ * Persist a refused request with the reply streamed before the refusal, and
+ * reference the dump in `message` as {@link appendRawHttpRequestDumpFor400} does.
+ * Providers call it only when `StreamOptions.dumpRefusals` opts in.
+ * A refusal ends a successful stream, so it has no status for the 400 path to
+ * gate on, and refused turns never reach the session: the dump is the only
+ * record of what was refused.
+ */
+export async function appendRawHttpRequestDumpForRefusal(
+	message: string,
+	dump: RawHttpRequestDump | undefined,
+	reply: AssistantMessage,
+): Promise<string> {
+	if (!dump) return message;
+	const { requestId, stopDetails, content, refusalTimeline } = reply;
+	return writeRequestDump(message, {
+		...sanitizeDump(dump),
+		errorResponse: { message },
+		reply: { requestId, stopDetails, content, refusalTimeline },
+	});
+}
+
+/**
+ * Write `payload` into the dump directory, then reference the file (or the
+ * write failure) on a line after `message`. Never persists under the test
+ * runner: providers exercise the dump paths.
+ */
+async function writeRequestDump(message: string, payload: object): Promise<string> {
+	if (isBunTestRuntime()) return message;
+	const json = `${JSON.stringify(payload, null, 2)}\n`;
+	const fileName = `${Date.now()}-${Bun.hash(json).toString(36)}.json`;
 	const dumpDir = path.join(getLogsDir(), HTTP_DUMP_DIR_NAME);
 	const filePath = path.join(dumpDir, fileName);
 
 	try {
-		await Bun.write(filePath, `${JSON.stringify(payload, null, 2)}\n`);
+		await Bun.write(filePath, json);
 		// Dumps are rare; bound the directory right after adding to it.
 		pruneHttpRequestDumps(dumpDir, { keep: fileName }).catch(err => {
 			logger.warn("Failed to prune HTTP request dumps", { dir: dumpDir, err });
@@ -166,16 +205,36 @@ export async function finalizeErrorMessage(
 	rawRequestDump: RawHttpRequestDump | undefined,
 	capturedErrorResponse?: CapturedHttpErrorResponse,
 ): Promise<string> {
-	let message = formatErrorMessageWithRetryAfter(error, capturedErrorResponse?.headers);
-	const capturedMessage = formatCapturedHttpError(capturedErrorResponse);
-	if (capturedMessage) {
-		if (/\bstatus code\s*\(no body\)/i.test(message)) {
-			message = `${capturedErrorResponse?.status ?? "HTTP"} status code: ${capturedMessage}`;
-		} else if (!message.includes(capturedMessage)) {
-			message = `${message}\n${capturedMessage}`;
-		}
-	}
+	const captured = formatCapturedHttpErrorParts(capturedErrorResponse);
+	const body = captured
+		? mergeCapturedBody(errorMessageText(error), captured, capturedErrorResponse?.status)
+		: errorMessageText(error);
+	const message = appendRetryAfterHint(body, capturedErrorResponse?.headers ?? getHeadersFromError(error));
 	return appendRawHttpRequestDumpFor400(message, error, rawRequestDump);
+}
+
+const STATUS_PREFIX_PATTERN = /^\s*\d{3}\s+/;
+
+/**
+ * Fold the captured provider body into the thrown message so it prints once.
+ * Works on the message before any retry hint is appended: OpenAI-family errors
+ * cap the body they interpolate, so the thrown message may hold only a prefix
+ * of the captured body, which the captured copy then replaces.
+ */
+function mergeCapturedBody(message: string, captured: CapturedHttpErrorText, status: number | undefined): string {
+	if (/\bstatus code\s*\(no body\)/i.test(message)) {
+		return `${status ?? "HTTP"} status code: ${captured.text}`;
+	}
+	const statusPrefix = STATUS_PREFIX_PATTERN.exec(message)?.[0] ?? "";
+	const body = message.slice(statusPrefix.length).trimEnd();
+	const carriesTruncatedBody = body.length > 0 && body.length < captured.core.length && captured.core.startsWith(body);
+	if (carriesTruncatedBody) return withSuffix(`${statusPrefix}${captured.core}`, captured);
+	if (message.includes(captured.core)) return withSuffix(message, captured);
+	return message ? `${message}\n${captured.text}` : captured.text;
+}
+
+function withSuffix(message: string, captured: CapturedHttpErrorText): string {
+	return captured.suffix && !message.includes(captured.suffix) ? `${message}${captured.suffix}` : message;
 }
 
 /**
@@ -268,12 +327,13 @@ function redactUrlQuery(url: string | undefined): string | undefined {
 	}
 }
 
-function redactHeaders(headers: Record<string, string> | undefined): Record<string, string> | undefined {
+/** Copy of `headers` with every credential value replaced by `[redacted]`; shared by every persisted dump. */
+export function redactHeaders<T>(headers: Record<string, T> | undefined): Record<string, T | string> | undefined {
 	if (!headers) {
 		return undefined;
 	}
 
-	const redacted: Record<string, string> = {};
+	const redacted: Record<string, T | string> = {};
 	for (const [key, value] of Object.entries(headers)) {
 		if (SENSITIVE_HEADER_PATTERN.test(key)) {
 			redacted[key] = "[redacted]";
@@ -284,18 +344,29 @@ function redactHeaders(headers: Record<string, string> | undefined): Record<stri
 	return redacted;
 }
 
-function formatCapturedHttpError(captured: CapturedHttpErrorResponse | undefined): string | undefined {
+interface CapturedHttpErrorText {
+	/** Provider-supplied message with the envelope's structured fields removed. */
+	core: string;
+	/** `core` followed by the `(type=… param=… code=…)` suffix when the payload carries one. */
+	text: string;
+	/** Suffix alone, leading space included; absent when the payload has no type/param/code. */
+	suffix?: string;
+}
+
+function formatCapturedHttpErrorParts(
+	captured: CapturedHttpErrorResponse | undefined,
+): CapturedHttpErrorText | undefined {
 	if (!captured) return undefined;
 	const bodyText = captured.bodyText?.trim();
 	if (!bodyText) return undefined;
 	const payload = parseCapturedErrorPayload(captured);
-	if (!payload) return bodyText;
+	if (!payload) return { core: bodyText, text: bodyText };
 
 	const errorPayload = getObjectProperty(payload, "error") ?? payload;
 	// {"error": "string"} — the error value is a plain string, not a nested object.
 	// Fall back to it when the structured fields ("message", etc.) are absent.
 	const stringError = errorPayload === payload ? getStringProperty(payload, "error") : undefined;
-	const message =
+	const core =
 		getStringProperty(errorPayload, "message") ?? getStringProperty(payload, "message") ?? stringError ?? bodyText;
 	const extras = [
 		getStringProperty(errorPayload, "type") ?? getStringProperty(payload, "type"),
@@ -308,7 +379,9 @@ function formatCapturedHttpError(captured: CapturedHttpErrorResponse | undefined
 			if (index === 1) return `param=${value}`;
 			return `code=${value}`;
 		});
-	return extras.length > 0 ? `${message} (${extras.join(" ")})` : message;
+	if (extras.length === 0) return { core, text: core };
+	const suffix = ` (${extras.join(" ")})`;
+	return { core, text: `${core}${suffix}`, suffix };
 }
 
 function parseCapturedErrorPayload(captured: CapturedHttpErrorResponse): Record<string, unknown> | undefined {

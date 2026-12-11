@@ -7,68 +7,49 @@ import type { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage
 import { getSearchProvider } from "@oh-my-pi/pi-coding-agent/web/search/provider";
 import { createInMemoryAuthStorage } from "../../helpers/agent-session-setup";
 
-const originalPerplexityApiKey = process.env.PERPLEXITY_API_KEY;
-const originalPerplexityCookies = process.env.PERPLEXITY_COOKIES;
+const savedEnv = {
+	PERPLEXITY_API_KEY: process.env.PERPLEXITY_API_KEY,
+	PERPLEXITY_COOKIES: process.env.PERPLEXITY_COOKIES,
+};
 const storages = new Set<AuthStorage>();
 
-function restoreEnv(key: string, value: string | undefined): void {
-	if (value === undefined) delete process.env[key];
-	else process.env[key] = value;
-}
-
-function createRuntime(overrides: Parameters<typeof Settings.isolated>[0] = {}) {
+/** A web role candidate pool over isolated settings; `keys` are stored runtime credentials. */
+function createRuntime(overrides: Parameters<typeof Settings.isolated>[0] = {}, keys: Record<string, string> = {}) {
 	const authStorage = createInMemoryAuthStorage();
 	storages.add(authStorage);
+	for (const provider in keys) authStorage.keys.setRuntime(provider, keys[provider]!);
 	const settings = Settings.isolated(overrides);
 	const modelRegistry = new ModelRegistry(authStorage, undefined, { settings });
-	const pool = roleCandidatePool("web", settings, modelRegistry);
-	return { authStorage, settings, modelRegistry, pool };
+	return { authStorage, settings, pool: roleCandidatePool("web", settings, modelRegistry) };
 }
 
 afterEach(() => {
 	for (const authStorage of storages) authStorage.close();
 	storages.clear();
-	restoreEnv("PERPLEXITY_API_KEY", originalPerplexityApiKey);
-	restoreEnv("PERPLEXITY_COOKIES", originalPerplexityCookies);
+	for (const key in savedEnv) {
+		const value = savedEnv[key as keyof typeof savedEnv];
+		if (value === undefined) delete process.env[key];
+		else process.env[key] = value;
+	}
 });
 
 describe("web model role resolution", () => {
-	it("resolves an arbitrary pure-engine selector from the catalog pool", () => {
-		const { pool, settings } = createRuntime();
-
-		const resolved = resolveModelRoleValue("web/duckduckgo", pool, { settings });
-
-		expect(resolved.model).toMatchObject({ provider: "web", id: "duckduckgo", kind: "search" });
-	});
-
-	it("resolves authenticated OpenRouter chat models with web grounding", () => {
-		const authStorage = createInMemoryAuthStorage();
-		storages.add(authStorage);
-		authStorage.keys.setRuntime("openrouter", "test-openrouter-key");
-		const settings = Settings.isolated();
-		const modelRegistry = new ModelRegistry(authStorage, undefined, { settings });
-		const pool = roleCandidatePool("web", settings, modelRegistry);
-
-		const resolved = resolveModelRoleValue("openrouter/google/gemini-2.5-flash", pool, { settings });
-
-		expect(resolved.model).toMatchObject({
-			provider: "openrouter",
-			id: "google/gemini-2.5-flash",
-			webSearch: "openrouter",
-		});
+	it.each<{ selector: string; keys: Record<string, string>; model: object }>([
+		{ selector: "web/duckduckgo", keys: {}, model: { provider: "web", id: "duckduckgo", kind: "search" } },
+		{
+			selector: "openrouter/google/gemini-3.5-flash",
+			keys: { openrouter: "test-openrouter-key" },
+			model: { provider: "openrouter", id: "google/gemini-3.5-flash", webSearch: "openrouter" },
+		},
+	])("resolves $selector from the catalog pool", ({ selector, keys, model }) => {
+		const { pool, settings } = createRuntime({}, keys);
+		expect(resolveModelRoleValue(selector, pool, { settings }).model).toMatchObject(model);
 	});
 
 	it("admits supported direct OpenAI web models but excludes realtime from candidates", () => {
-		const authStorage = createInMemoryAuthStorage();
-		storages.add(authStorage);
-		authStorage.keys.setRuntime("openai", "test-openai-key");
-		const settings = Settings.isolated();
-		const modelRegistry = new ModelRegistry(authStorage, undefined, { settings });
-		const openAiCandidates = roleCandidatePool("web", settings, modelRegistry).filter(
-			model => model.provider === "openai",
-		);
-		expect(openAiCandidates.some(model => model.id === "gpt-6-luna")).toBe(true);
-		expect(openAiCandidates.some(model => model.id === "gpt-realtime-2.1")).toBe(false);
+		const openAi = createRuntime({}, { openai: "test-openai-key" }).pool.filter(model => model.provider === "openai");
+		expect(openAi.some(model => model.id === "gpt-6-luna")).toBe(true);
+		expect(openAi.some(model => model.id === "gpt-realtime-2.1")).toBe(false);
 	});
 
 	it("marks configured primaries and configured fallbacks explicit", () => {
@@ -76,10 +57,9 @@ describe("web model role resolution", () => {
 			modelRoles: { web: "web/perplexity" },
 			"retry.fallbackChains": { web: ["web/duckduckgo"] },
 		});
-
-		const candidates = resolveRoleChain("web", settings, pool);
-
-		expect(candidates.map(candidate => [candidate.model.id, candidate.explicit])).toEqual([
+		expect(
+			resolveRoleChain("web", settings, pool).map(candidate => [candidate.model.id, candidate.explicit]),
+		).toEqual([
 			["perplexity", true],
 			["duckduckgo", true],
 		]);
@@ -87,27 +67,18 @@ describe("web model role resolution", () => {
 });
 
 describe("web model candidate availability", () => {
-	it("skips anonymous explicit-only engines in the default chain", async () => {
+	it("skips anonymous explicit-only engines in the default chain but admits a configured one explicitly", async () => {
 		delete process.env.PERPLEXITY_API_KEY;
 		delete process.env.PERPLEXITY_COOKIES;
 		const { authStorage, pool } = createRuntime();
-		const model = pool.find(candidate => candidate.provider === "web" && candidate.id === "perplexity");
-		if (!model) throw new Error("Bundled Perplexity search model missing");
+		const model = pool.find(candidate => candidate.provider === "web" && candidate.id === "perplexity")!;
 		const provider = await getSearchProvider(model.id);
-
 		expect(await provider.isAvailable(authStorage, model)).toBe(false);
 		expect(await provider.isExplicitlyAvailable(authStorage, model)).toBe(true);
-	});
 
-	it("admits a configured anonymous engine through explicit availability", async () => {
-		delete process.env.PERPLEXITY_API_KEY;
-		delete process.env.PERPLEXITY_COOKIES;
-		const { authStorage, pool, settings } = createRuntime({ modelRoles: { web: "web/perplexity" } });
-		const [candidate] = resolveRoleChain("web", settings, pool);
-		if (!candidate) throw new Error("Configured Perplexity candidate missing");
-		const provider = await getSearchProvider(candidate.model.id);
-
-		expect(candidate.explicit).toBe(true);
-		expect(await provider.isExplicitlyAvailable(authStorage, candidate.model)).toBe(true);
+		const configured = createRuntime({ modelRoles: { web: "web/perplexity" } });
+		const [candidate] = resolveRoleChain("web", configured.settings, configured.pool);
+		expect(candidate?.explicit).toBe(true);
+		expect(await provider.isExplicitlyAvailable(configured.authStorage, candidate!.model)).toBe(true);
 	});
 });

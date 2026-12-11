@@ -1,742 +1,572 @@
-import { afterEach, beforeAll, beforeEach, describe, expect, it, type Mock, vi } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, type Mock, vi } from "bun:test";
 import type { ImageContent } from "@oh-my-pi/pi-ai";
-import { AskDialogComponent } from "@oh-my-pi/pi-tui/overlays/ask-dialog";
-import { HookEditorComponent } from "@oh-my-pi/pi-tui/overlays/hook-editor";
-import { TreeSelectorComponent } from "@oh-my-pi/pi-tui/overlays/tree-selector";
+import type { KeybindingsConfig } from "@oh-my-pi/pi-coding-agent/config/keybindings/config-file";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { InputController } from "@oh-my-pi/pi-coding-agent/modes/controllers/input-controller";
-import { SpaceHoldGesture } from "@oh-my-pi/pi-tui/space-hold";
-import { initTheme } from "@oh-my-pi/pi-tui/theme";
-import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
-import type { SessionTreeNode } from "@oh-my-pi/pi-coding-agent/session/session-entries";
-import { type KeyId, matchesKey } from "@oh-my-pi/pi-tui";
+import type { ComposerOwner, InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
+import { RequestMonitor } from "@oh-my-pi/pi-coding-agent/session/request-trace";
+import { imageAttachmentSource } from "@oh-my-pi/pi-coding-agent/utils/image-source";
+import type { KeyEvent, UiNode } from "@oh-my-pi/pi-tui";
+import type { InputEvent } from "@oh-my-pi/pi-tui/driver/index";
 import { TempDir } from "@oh-my-pi/pi-utils";
-import manualContinuePrompt from "../src/prompts/system/manual-continue.md" with { type: "text" };
-import { imageAttachmentSource } from "@oh-my-pi/pi-tui/prompt/image-source";
+import type { HtmlFormData, HtmlFormResult } from "../src/tools/html-form/data";
+import { parseHtmlForm } from "../src/tools/html-form/parse";
+import type { Composer } from "../src/ui/composer/composer";
+import { HtmlFormModel } from "../src/ui/forms/html-form";
+import type { OverlayHandle } from "../src/ui/shell";
+import type { InputHarness } from "./helpers/input-harness";
+import { trackUnhandled } from "./helpers/rejection";
 import { beginSettingsTest, restoreSettingsTestState, type SettingsTestState } from "./helpers/settings-test-state";
+import {
+	createInputContext,
+	fakeNode,
+	gate,
+	type InputContextOptions,
+	nextCall,
+	submitDraft,
+} from "./helpers/tcodingagen16";
+import { key, sendKey } from "./ui/composer/harness";
 
-type FakeEditor = {
-	onEscape?: () => void;
-	onClear?: () => void;
-	onExit?: () => void;
-	onDisplayReset?: () => void;
-	onSuspend?: () => void;
-	onCycleThinkingLevel?: () => void;
-	onCycleModelForward?: () => void;
-	onCycleModelBackward?: () => void;
-	onSelectModelTemporary?: () => void;
-	onSelectModel?: () => void;
-	onPasteImage?: () => Promise<boolean>;
-	onCopyPrompt?: () => void;
-	onRetry?: () => void;
-	onChange?: (text: string) => void;
-	onSubmit?: (text: string) => Promise<void>;
-	setText(text: string): void;
-	getText(): string;
-	getExpandedText(): string;
-	setCollapsedText(text: string): void;
-	composerChips(): unknown[];
-	addToHistory(text: string): void;
-	setActionKeys(action: string, keys: string[]): void;
-	setCustomKeyHandler(key: string, handler: () => void): void;
-	clearCustomKeyHandlers(): void;
-	spaceHold: SpaceHoldGesture;
-	pasteText(text: string): void;
-	imageLinks?: (string | undefined)[];
-	pendingImages: ImageContent[];
-	pendingImageLinks: (string | undefined)[];
-	clearDraft(historyText?: string): void;
+const KEYS: KeybindingsConfig = {
+	"app.display.reset": "alt+l",
+	"app.stt.pushToTalk": "space",
+	"app.thinking.toggle": "ctrl+t",
+	"app.history.search": "ctrl+r",
+	"app.editor.external": "ctrl+g",
+	"app.local.open": "alt+g",
+	"app.model.selectTemporary": "ctrl+y",
+	"app.model.select": "alt+m",
+	"app.retry": "alt+r",
+	"app.clipboard.pasteImage": "ctrl+v",
+	"app.tools.toggleVisibility": "ctrl+shift+o",
+	"app.tools.expand": "ctrl+o",
 };
 
-type InputListenerResult = { consume: boolean } | undefined;
-type InputListener = (data: string) => InputListenerResult;
-
-function dispatchInput(listeners: InputListener[], data: string): InputListenerResult {
-	for (const listener of listeners) {
-		const result = listener(data);
-		if (result) return result;
-	}
-	return undefined;
+function createContext(options: InputContextOptions = {}) {
+	return createInputContext({ keys: KEYS, ...options });
 }
 
-function registeredInputListeners(addInputListener: Mock<(listener: InputListener) => void>): InputListener[] {
-	return addInputListener.mock.calls.map(call => call[0]);
+/** A context with the controller's key handlers installed. */
+function wired(options: InputContextOptions = {}, clipboard?: ConstructorParameters<typeof InputController>[1]) {
+	const t = createContext(options);
+	const controller = new InputController(t.ctx, clipboard);
+	controller.setupKeyHandlers();
+	return { ...t, controller };
 }
 
-async function createContext() {
-	let editorText = "";
-	const keyMap: Record<string, KeyId[]> = {
-		"app.display.reset": ["alt+l"],
-		"app.stt.pushToTalk": ["space"],
-		"app.thinking.toggle": ["ctrl+t"],
-		"app.history.search": ["ctrl+r"],
-		"app.editor.external": ["ctrl+g"],
-		"app.model.selectTemporary": ["ctrl+y"],
-		"app.model.select": ["alt+m"],
-		"app.retry": ["alt+r"],
-		"app.clipboard.pasteImage": ["ctrl+v"],
-		"app.tools.toggleVisibility": ["ctrl+shift+o"],
-		"app.tools.expand": ["ctrl+o"],
-	};
-	const customHandlers = new Map<string, () => void>();
-	const setActionKeys = vi.fn();
-	const setCustomKeyHandler = vi.fn((key: string, handler: () => void) => {
-		customHandlers.set(key, handler);
-	});
-	const clearCustomKeyHandlers = vi.fn(() => {
-		customHandlers.clear();
-	});
-	const resetDisplay = vi.fn();
-	const clearInlineImages = vi.fn();
-	const showModelSelector = vi.fn();
-	const requestRender = vi.fn();
-	const showError = vi.fn();
-	let focused: unknown;
-	let overlayVisible = false;
-	const addInputListener = vi.fn((listener: InputListener) => {
-		void listener;
-	});
-	const addStartListener = vi.fn();
-	const terminalWrite = vi.fn();
-	const refreshAppearance = vi.fn();
-	const resetDisplayAfterAppearanceRefresh = vi.fn(() => {
-		refreshAppearance();
-		resetDisplay();
-	});
-	const prompt = vi.fn(async () => {});
-	const retry = vi.fn(async () => true);
-	const abort = vi.fn(async () => {});
-	const session = {
-		isStreaming: false,
-		isCompacting: false,
-		isGeneratingHandoff: false,
-		isBashRunning: false,
-		isEvalRunning: false,
-		extensionRunner: undefined,
-		prompt,
-		queuedMessageCount: 0,
-		abort,
-		retry,
-	};
-	const updatePendingMessagesDisplay = vi.fn();
-	const handleBtwBranchKey = vi.fn(async () => true);
-	const handleBtwCopyKey = vi.fn(async () => true);
-	const canBranchBtw = vi.fn(() => false);
-	const canCopyBtw = vi.fn(() => false);
-	const canFollowUpBtw = vi.fn(() => false);
-	const handleBtwFollowUpKey = vi.fn(() => true);
-	const hasActiveBtw = vi.fn(() => false);
-	const handlesBtwBranchKey = vi.fn(() => false);
-	const isGuidedGoalInterviewActive = vi.fn(() => false);
-	const editor: FakeEditor = {
-		setText(text: string) {
-			editorText = text;
-		},
-		getText() {
-			return editorText;
-		},
-		getExpandedText() {
-			return editorText;
-		},
-		setCollapsedText(text: string) {
-			editorText = text;
-		},
-		composerChips() {
-			return [];
-		},
-		addToHistory: vi.fn(),
-		pasteText(text: string) {
-			editorText += text;
-		},
-		setActionKeys,
-		setCustomKeyHandler,
-		clearCustomKeyHandlers,
-		spaceHold: new SpaceHoldGesture(() => {}),
-		pendingImages: [],
-		pendingImageLinks: [],
-		clearDraft(historyText?: string) {
-			if (historyText !== undefined) this.addToHistory(historyText);
-			this.setText("");
-			this.imageLinks = undefined;
-			this.pendingImages = [];
-			this.pendingImageLinks = [];
-		},
-	};
-	focused = editor;
-	const ctx = {
-		editor: editor as unknown as InteractiveModeContext["editor"],
-		resetDisplayAfterAppearanceRefresh,
-		ui: {
-			requestRender,
-			resetDisplay,
-			clearInlineImages,
-			addInputListener,
-			addStartListener,
-			getFocused: vi.fn(() => focused),
-			hasOverlay: vi.fn(() => overlayVisible),
-			terminal: { write: terminalWrite, refreshAppearance },
-		} as unknown as InteractiveModeContext["ui"],
-		loadingAnimation: undefined,
-		autoCompactionLoader: undefined,
-		retryLoader: undefined,
-		autoCompactionEscapeHandler: undefined,
-		retryEscapeHandler: undefined,
-		session: session as unknown as InteractiveModeContext["session"],
-		viewSession: session as unknown as InteractiveModeContext["viewSession"],
-		keybindings: {
-			getKeys(action: string) {
-				return keyMap[action] ? [...keyMap[action]] : [];
-			},
-			matches(data: string, action: string) {
-				return keyMap[action]?.some(key => matchesKey(data, key)) ?? false;
-			},
-		} as InteractiveModeContext["keybindings"],
-		locallySubmittedUserSignatures: new Set<string>(),
-		isKnownSlashCommand: () => false,
-		recordLocalSubmission(this: InteractiveModeContext, text: string, imageCount = 0) {
-			if (this.isKnownSlashCommand(text)) return () => {};
-			const sig = `${text}\u0000${imageCount}`;
-			this.locallySubmittedUserSignatures.add(sig);
-			let disposed = false;
-			return () => {
-				if (disposed) return;
-				disposed = true;
-				this.locallySubmittedUserSignatures.delete(sig);
-			};
-		},
-		async withLocalSubmission<T>(
-			this: InteractiveModeContext,
-			text: string,
-			fn: () => Promise<T>,
-			options?: { imageCount?: number },
-		): Promise<T> {
-			const dispose = this.recordLocalSubmission(text, options?.imageCount ?? 0);
-			try {
-				return await fn();
-			} catch (err) {
-				dispose();
-				throw err;
-			}
-		},
-		updatePendingMessagesDisplay,
-		isBashMode: false,
-		isPythonMode: false,
-		hideToolActivity: false,
-		toolOutputExpanded: false,
-		settings: Settings.isolated(),
-		chatContainer: { children: [], setToolActivityVisible: vi.fn() },
-		handleHotkeysCommand: vi.fn(),
-		handlePlanModeCommand: vi.fn(),
-		handleClearCommand: vi.fn(),
-		showTreeSelector: vi.fn(),
-		showUserMessageSelector: vi.fn(),
-		showSessionSelector: vi.fn(),
-		handleSTTToggle: vi.fn(),
-		dictationSpaceHold: vi.fn(),
-		showDebugSelector: vi.fn(),
-		showHistorySearch: vi.fn(),
-		toggleThinkingBlockVisibility: vi.fn(),
-		showModelSelector,
-		updateEditorBorderColor: vi.fn(),
-		hasActiveBtw,
-		handlesBtwBranchKey,
-		handleBtwBranchKey,
-		canBranchBtw,
-		canCopyBtw,
-		handleBtwCopyKey,
-		canFollowUpBtw,
-		handleBtwFollowUpKey,
-		showError,
-		showStatus: vi.fn(),
-		isGuidedGoalInterviewActive,
-	} as unknown as InteractiveModeContext;
-
-	return {
-		InputController,
-		ctx,
-		editor,
-		customHandlers,
-		setFocused(target: unknown) {
-			focused = target;
-		},
-		setOverlayVisible(visible: boolean) {
-			overlayVisible = visible;
-		},
-		setKeybinding(action: string, keys: KeyId[]) {
-			keyMap[action] = keys;
-		},
-		spies: {
-			setActionKeys,
-			showModelSelector,
-			prompt,
-			updatePendingMessagesDisplay,
-			requestRender,
-			retry,
-			abort,
-			resetDisplay,
-			clearInlineImages,
-			refreshAppearance,
-			resetDisplayAfterAppearanceRefresh,
-			handleBtwBranchKey,
-			addStartListener,
-			addInputListener,
-			canBranchBtw,
-			hasActiveBtw,
-			handlesBtwBranchKey,
-			handleBtwCopyKey,
-			canCopyBtw,
-			canFollowUpBtw,
-			handleBtwFollowUpKey,
-			showError,
-			isGuidedGoalInterviewActive,
-		},
-	};
-}
+type Target = { ctx: InteractiveModeContext; input: InputHarness };
 
 // 1x1 PNG.
 const TINY_PNG = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jD3sAAAAASUVORK5CYII=";
+const PNG_BYTES = Buffer.from(TINY_PNG, "base64");
+const PNG_CLIPBOARD = {
+	readImage: async () => ({ data: PNG_BYTES, mimeType: "image/png" }),
+	readText: async () => "",
+	readMacFileUrls: async (): Promise<string[]> => [],
+};
 
-/** Replay a kitty OSC 5522 enhanced paste that offers text and PNG and delivers `png` bytes. */
-function dispatchEnhancedImagePaste(listeners: InputListener[], png: Uint8Array): void {
-	const packet = (metadata: string, payload?: string) =>
-		`\x1b]5522;${metadata}${payload === undefined ? "" : `;${payload}`}\x1b\\`;
-	const imageMime = Buffer.from("image/png").toString("base64");
-	const textMime = Buffer.from("text/plain").toString("base64");
-	for (const input of [
-		packet("type=read:status=OK:pw=secret"),
-		packet(`type=read:status=DATA:mime=${textMime}`),
-		packet(`type=read:status=DATA:mime=${imageMime}`),
-		packet("type=read:status=DONE"),
-		packet("type=read:status=OK"),
-		packet(`type=read:status=DATA:mime=${imageMime}`, Buffer.from(png).toString("base64")),
-		packet("type=read:status=DONE"),
-	]) {
-		dispatchInput(listeners, input);
-	}
+const base64 = (value: string) => Buffer.from(value).toString("base64");
+/** Replay kitty OSC 5522 clipboard packets: `[metadata, payload?]` each. */
+function osc(t: Target, ...packets: [string, string?][]): void {
+	for (const [metadata, payload] of packets)
+		t.input.dispatch(t.ctx, {
+			type: "osc",
+			raw: `\x1b]5522;${metadata}${payload === undefined ? "" : `;${payload}`}\x1b\\`,
+		});
+}
+const DATA = (mime: string, payload?: string): [string, string?] => [
+	`type=read:status=DATA:mime=${base64(mime)}`,
+	payload,
+];
+
+/** An enhanced paste that offers `mimes` and then delivers `body` as the last of them. */
+function enhancedPaste(t: Target, mimes: string[], body: string): void {
+	const last = mimes[mimes.length - 1]!;
+	osc(t, ["type=read:status=OK:pw=secret"], ...mimes.map(mime => DATA(mime)), ["type=read:status=DONE"]);
+	osc(t, ["type=read:status=OK"], DATA(last, body), ["type=read:status=DONE"]);
+}
+const enhancedImagePaste = (t: Target) => enhancedPaste(t, ["text/plain", "image/png"], TINY_PNG);
+const enhancedTextPaste = (t: Target, text: string) => enhancedPaste(t, ["text/plain"], base64(text));
+
+/** Make shell pastes reach the focused composer as the shell does: past the interceptors, to its field. */
+function deliverPastesToComposer(t: { fn: { shell: { paste: Mock<(text: string) => boolean> } }; editor: Composer }) {
+	t.fn.shell.paste.mockImplementation(text => t.editor.field.handlers.onPaste?.({ text }) ?? false);
 }
 
+/** An extension runner whose `input` hook awaits `hook` for each text. */
+function inputHookRunner(hook: (text: string) => Promise<void> | void) {
+	return {
+		hasHandlers: (event: string) => event === "input",
+		emitInput: async (text: string) => {
+			await hook(text);
+			return undefined;
+		},
+	};
+}
+
+afterEach(() => {
+	vi.restoreAllMocks();
+});
+
 describe("InputController keybinding setup", () => {
-	it("registers model selector and display reset actions separately", async () => {
-		const { InputController, ctx, editor, spies } = await createContext();
-		const controller = new InputController(ctx);
-
-		controller.setupKeyHandlers();
-
-		expect(spies.setActionKeys).toHaveBeenCalledWith("app.display.reset", ["alt+l"]);
-		expect(spies.setActionKeys).toHaveBeenCalledWith("app.model.selectTemporary", ["ctrl+y"]);
-		expect(spies.setActionKeys).toHaveBeenCalledWith("app.model.select", ["alt+m"]);
-		expect(editor.onDisplayReset).toBeDefined();
-		expect(editor.onSelectModelTemporary).toBeDefined();
-		expect(editor.onSelectModel).toBeDefined();
-		expect(editor.onSelectModelTemporary).not.toBe(editor.onSelectModel);
-
-		editor.onDisplayReset?.();
-		editor.onSelectModelTemporary?.();
-		editor.onSelectModel?.();
-
-		expect(spies.showModelSelector).toHaveBeenNthCalledWith(1, { temporaryOnly: true });
-		expect(spies.showModelSelector).toHaveBeenNthCalledWith(2);
-		expect(spies.resetDisplayAfterAppearanceRefresh).toHaveBeenCalledTimes(1);
+	it("an exit key that also deletes edits even whitespace, before a lower-priority submit binding", () => {
+		const { ctx, editor } = createContext();
+		ctx.keybindings.setUserBindings({ "app.exit": "enter", "tui.editor.deleteCharForward": "enter" });
+		new InputController(ctx).setupKeyHandlers();
+		for (const [draft, after] of [
+			[" draft", "draft"],
+			[" ", ""],
+		]) {
+			editor.setText(draft);
+			sendKey(editor.node, editor.field, key("\x01"));
+			sendKey(editor.node, editor.field, key("\r"));
+			expect(editor.text()).toBe(after);
+		}
 	});
 
-	it("enters Python mode only once whitespace follows a typed sigil", async () => {
-		const { InputController, ctx, editor } = await createContext();
-		const controller = new InputController(ctx);
+	it("routes model selector and display reset keys to separate actions", () => {
+		const { fn, press } = wired();
+		expect(press("alt+l")).toBe("composer");
+		expect(press("ctrl+y")).toBe("composer");
+		expect(press("alt+m")).toBe("composer");
+		expect(fn.showModelSelector).toHaveBeenNthCalledWith(1, { temporaryOnly: true });
+		expect(fn.showModelSelector).toHaveBeenNthCalledWith(2);
+		expect(fn.resetDisplayAfterAppearanceRefresh).toHaveBeenCalledTimes(1);
+	});
 
-		controller.setupKeyHandlers();
-
-		for (const draft of ["$", "$H", "$$", "$$a"]) {
-			editor.onChange?.(draft);
+	it("enters Python mode once whitespace follows a typed sigil, but not for pasted shell prompts", () => {
+		const { ctx, editor } = wired();
+		for (const draft of ["$", "$H", "$$", "$$a", "$ cd ~/project && sudo ./build.sh 2>&1 | tail -4"]) {
+			editor.setText(draft);
 			expect(ctx.isPythonMode).toBe(false);
 		}
 		expect(ctx.updateEditorBorderColor).not.toHaveBeenCalled();
-
-		editor.onChange?.("$$ ");
-		expect(ctx.isPythonMode).toBe(true);
-		editor.onChange?.("$$ a");
-		expect(ctx.isPythonMode).toBe(true);
+		for (const draft of ["$$ ", "$$ a", "$ print(1)"]) {
+			editor.setText(draft);
+			expect(ctx.isPythonMode).toBe(true);
+		}
 		expect(ctx.updateEditorBorderColor).toHaveBeenCalledTimes(1);
 	});
 
-	it("does not mark pasted shell prompts as Python mode while editing", async () => {
-		const { InputController, ctx, editor } = await createContext();
-		const controller = new InputController(ctx);
-
-		controller.setupKeyHandlers();
-
-		editor.onChange?.("$ cd ~/project && sudo ./build-and-push.sh o5.7 2>&1 | tail -4");
-
-		expect(ctx.isPythonMode).toBe(false);
-		expect(ctx.updateEditorBorderColor).not.toHaveBeenCalled();
-
-		editor.onChange?.("$ print(1)");
-
-		expect(ctx.isPythonMode).toBe(true);
-		expect(ctx.updateEditorBorderColor).toHaveBeenCalledTimes(1);
-	});
-
-	it("registers retry as an editor action and retries the failed turn", async () => {
-		const { InputController, ctx, editor, spies } = await createContext();
-		const controller = new InputController(ctx);
-
-		controller.setupKeyHandlers();
-
-		expect(spies.setActionKeys).toHaveBeenCalledWith("app.retry", ["alt+r"]);
-		expect(editor.onRetry).toBeDefined();
-
-		editor.setText("draft that should clear after retry");
-		editor.onRetry?.();
-		await Promise.resolve();
-
-		expect(spies.retry).toHaveBeenCalledTimes(1);
-		expect(editor.getText()).toBe("");
-	});
-
-	it("retries the focused view session instead of the main session", async () => {
-		const { InputController, ctx, editor, spies } = await createContext();
-		const focusedRetry = vi.fn(async () => true);
-		(ctx as unknown as { focusedAgentId: string; viewSession: { retry: typeof focusedRetry } }).focusedAgentId =
-			"worker";
-		(ctx as unknown as { viewSession: { retry: typeof focusedRetry } }).viewSession = { retry: focusedRetry };
-		const controller = new InputController(ctx);
-
-		controller.setupKeyHandlers();
-		editor.onRetry?.();
-		await Promise.resolve();
-
-		expect(focusedRetry).toHaveBeenCalledTimes(1);
-		expect(spies.retry).not.toHaveBeenCalled();
-	});
-
-	it("keeps retry host-only for collab guests", async () => {
-		const { InputController, ctx, editor, spies } = await createContext();
-		const showStatus = ctx.showStatus as unknown as Mock<(message: string) => void>;
-		(ctx as unknown as { collabGuest: { readOnly: boolean } }).collabGuest = { readOnly: true };
-		const controller = new InputController(ctx);
-
-		controller.setupKeyHandlers();
-		editor.setText("guest draft");
-		editor.onRetry?.();
-		await Promise.resolve();
-
-		expect(spies.retry).not.toHaveBeenCalled();
-		expect(showStatus).toHaveBeenCalledWith("/retry is host-only during a collab session");
-		expect(editor.getText()).toBe("guest draft");
-	});
-
-	it("keeps the draft when there is nothing to retry", async () => {
-		const { InputController, ctx, editor, spies } = await createContext();
-		spies.retry.mockResolvedValueOnce(false);
-		const showStatus = ctx.showStatus as unknown as Mock<(message: string) => void>;
-		const controller = new InputController(ctx);
-
-		controller.setupKeyHandlers();
-		editor.setText("draft that should survive");
-		editor.onRetry?.();
-		await Promise.resolve();
-
-		expect(showStatus).toHaveBeenCalledWith("Nothing to retry");
-		expect(editor.getText()).toBe("draft that should survive");
-	});
-
-	it("clears retry draft attachments only after retry starts", async () => {
-		const { InputController, ctx, editor } = await createContext();
-		const image: ImageContent = { type: "image", mimeType: "image/png", data: "abc" };
-		const controller = new InputController(ctx);
-
-		controller.setupKeyHandlers();
-		ctx.editor.pendingImages = [image];
-		ctx.editor.pendingImageLinks = ["local://draft.png"];
-		editor.imageLinks = ctx.editor.pendingImageLinks;
-		editor.setText("draft with image");
-		editor.onRetry?.();
-		await Promise.resolve();
-
-		expect(ctx.editor.pendingImages).toEqual([]);
-		expect(ctx.editor.pendingImageLinks).toEqual([]);
-		expect(editor.imageLinks).toBeUndefined();
-		expect(editor.getText()).toBe("");
-	});
-
-	it("routes b to branch a branchable /btw panel", async () => {
-		const { InputController, ctx, spies } = await createContext();
-		spies.handlesBtwBranchKey.mockReturnValue(true);
-		const controller = new InputController(ctx);
-
-		controller.setupKeyHandlers();
-		const listener = spies.addInputListener.mock.calls[1]?.[0];
-		expect(listener).toBeDefined();
-		const result = listener?.("b");
-
-		expect(result).toEqual({ consume: true });
-		expect(spies.handleBtwBranchKey).toHaveBeenCalledTimes(1);
-	});
-
-	it("lets b fall through while the editor has draft text", async () => {
-		const { InputController, ctx, editor, spies } = await createContext();
-		spies.handlesBtwBranchKey.mockReturnValue(true);
-		editor.setText("build a branch");
-		const controller = new InputController(ctx);
-
-		controller.setupKeyHandlers();
-		const listener = spies.addInputListener.mock.calls[1]?.[0];
-		expect(listener).toBeDefined();
-		const result = listener?.("b");
-
-		expect(result).toBeUndefined();
-		expect(spies.handleBtwBranchKey).not.toHaveBeenCalled();
-	});
-
-	it("lets b reach the composer before an active /btw answer is branchable", async () => {
-		const { InputController, ctx, spies } = await createContext();
-		spies.hasActiveBtw.mockReturnValue(true);
-		const controller = new InputController(ctx);
-
-		controller.setupKeyHandlers();
-		const listener = spies.addInputListener.mock.calls[1]?.[0];
-		expect(listener).toBeDefined();
-		const result = listener?.("b");
-
-		expect(result).toBeUndefined();
-		expect(spies.handleBtwBranchKey).not.toHaveBeenCalled();
-	});
-
-	it("lets b fall through while another input is focused", async () => {
-		const { InputController, ctx, setFocused, spies } = await createContext();
-		spies.handlesBtwBranchKey.mockReturnValue(true);
-		setFocused({ pasteText: vi.fn() });
-		const controller = new InputController(ctx);
-
-		controller.setupKeyHandlers();
-		const result = dispatchInput(registeredInputListeners(spies.addInputListener), "b");
-
-		expect(result).toBeUndefined();
-		expect(spies.handleBtwBranchKey).not.toHaveBeenCalled();
-	});
-
-	it("routes the smart-paste shortcut to a focused login input", async () => {
-		const { promise: pasted, resolve: resolvePaste } = Promise.withResolvers<string>();
-		const focusedPasteText = vi.fn((text: string) => {
-			resolvePaste(text);
-		});
-		const { InputController, ctx, setFocused, spies } = await createContext();
-		setFocused({ pasteText: focusedPasteText });
-		const controller = new InputController(ctx, {
-			readImage: async () => null,
-			readText: async () => "sk-test-key",
-		});
-
-		controller.setupKeyHandlers();
-		const result = dispatchInput(registeredInputListeners(spies.addInputListener), "\x16");
-
-		expect(result).toEqual({ consume: true });
-		expect(await pasted).toBe("sk-test-key");
-		expect(focusedPasteText).toHaveBeenCalledWith("sk-test-key");
-	});
-
-	it("rejects image smart-paste while a login input is focused instead of mutating the hidden editor", async () => {
-		const focusedPasteText = vi.fn();
-		const { InputController, ctx, editor, setFocused, spies } = await createContext();
-		setFocused({ pasteText: focusedPasteText });
-		const { promise: rejected, resolve: resolveRejected } = Promise.withResolvers<string>();
-		(ctx.showStatus as unknown as Mock<(message: string) => void>).mockImplementation(message => {
-			resolveRejected(message);
-		});
-		const controller = new InputController(ctx, {
-			readImage: async () => ({ data: new Uint8Array([0x89, 0x50]), mimeType: "image/png" }),
-			readText: async () => "sk-test-key",
-		});
-
-		controller.setupKeyHandlers();
-		const result = dispatchInput(registeredInputListeners(spies.addInputListener), "\x16");
-
-		expect(result).toEqual({ consume: true });
-		expect(await rejected).toBe("Image paste is not supported in this prompt");
-		expect(focusedPasteText).not.toHaveBeenCalled();
-		expect(editor.pendingImages).toHaveLength(0);
-		expect(editor.getText()).toBe("");
-	});
-
-	it("opens inline follow-up only with an empty focused editor and a ready BTW answer", async () => {
-		const { InputController, ctx, editor, setFocused, spies } = await createContext();
-		const controller = new InputController(ctx);
-		controller.setupKeyHandlers();
-		const listeners = registeredInputListeners(spies.addInputListener);
-
-		expect(dispatchInput(listeners, "f")).toBeUndefined();
-		spies.canFollowUpBtw.mockReturnValue(true);
-		editor.setText("finish this draft");
-		expect(dispatchInput(listeners, "f")).toBeUndefined();
-		editor.setText("");
-		setFocused({ pasteText: vi.fn() });
-		expect(dispatchInput(listeners, "f")).toBeUndefined();
-		expect(spies.handleBtwFollowUpKey).not.toHaveBeenCalled();
-
-		setFocused(ctx.editor);
-		expect(dispatchInput(listeners, "f")).toEqual({ consume: true });
-		expect(spies.handleBtwFollowUpKey).toHaveBeenCalledTimes(1);
-	});
-
-	it("leaves x as ordinary input while a BTW panel is active", async () => {
-		const { InputController, ctx, spies } = await createContext();
-		spies.hasActiveBtw.mockReturnValue(true);
-		const controller = new InputController(ctx);
-		controller.setupKeyHandlers();
-		expect(dispatchInput(registeredInputListeners(spies.addInputListener), "x")).toBeUndefined();
-	});
-
-	it("routes c to copy a copyable /btw panel when the editor is empty", async () => {
-		const { InputController, ctx, spies } = await createContext();
-		(ctx.canCopyBtw as unknown as { mockReturnValue(value: boolean): void }).mockReturnValue(true);
-		const controller = new InputController(ctx);
-
-		controller.setupKeyHandlers();
-		const result = dispatchInput(registeredInputListeners(spies.addInputListener), "c");
-
-		expect(result).toEqual({ consume: true });
-		expect(spies.handleBtwCopyKey).toHaveBeenCalledTimes(1);
-	});
-
-	it("lets c fall through while the editor has draft text", async () => {
-		const { InputController, ctx, editor, spies } = await createContext();
-		(ctx.canCopyBtw as unknown as { mockReturnValue(value: boolean): void }).mockReturnValue(true);
-		editor.setText("continue this draft");
-		const controller = new InputController(ctx);
-
-		controller.setupKeyHandlers();
-		const result = dispatchInput(registeredInputListeners(spies.addInputListener), "c");
-
-		expect(result).toBeUndefined();
-		expect(spies.handleBtwCopyKey).not.toHaveBeenCalled();
-	});
-
-	it("lets c fall through when /btw is not copyable", async () => {
-		const { InputController, ctx, spies } = await createContext();
-		const controller = new InputController(ctx);
-
-		controller.setupKeyHandlers();
-		const result = dispatchInput(registeredInputListeners(spies.addInputListener), "c");
-
-		expect(result).toBeUndefined();
-		expect(spies.handleBtwCopyKey).not.toHaveBeenCalled();
-	});
-
-	it("lets c fall through while another input is focused", async () => {
-		const { InputController, ctx, setFocused, spies } = await createContext();
-		(ctx.canCopyBtw as unknown as { mockReturnValue(value: boolean): void }).mockReturnValue(true);
-		setFocused({ pasteText: vi.fn() });
-		const controller = new InputController(ctx);
-
-		controller.setupKeyHandlers();
-		const result = dispatchInput(registeredInputListeners(spies.addInputListener), "c");
-
-		expect(result).toBeUndefined();
-		expect(spies.handleBtwCopyKey).not.toHaveBeenCalled();
-	});
-
-	it("marks streaming follow-up submissions as local", async () => {
-		const { InputController, ctx, editor, spies } = await createContext();
-		const session = ctx.session as unknown as { isStreaming: boolean };
-		session.isStreaming = true;
-		editor.setText("follow up after current response");
-		const controller = new InputController(ctx);
-
-		await controller.handleFollowUp();
-
-		expect(ctx.locallySubmittedUserSignatures.has("follow up after current response\u00000")).toBe(true);
-		expect(spies.prompt).toHaveBeenCalledWith("follow up after current response", {
-			streamingBehavior: "followUp",
-		});
-		expect(spies.updatePendingMessagesDisplay).toHaveBeenCalledTimes(1);
-	});
-
-	it("marks idle follow-up submissions as local", async () => {
-		const { InputController, ctx, editor, spies } = await createContext();
-		// Default fake session is idle.
-		editor.setText("plain idle submit");
-		const controller = new InputController(ctx);
-
-		await controller.handleFollowUp();
-
-		expect(ctx.locallySubmittedUserSignatures.has("plain idle submit\u00000")).toBe(true);
-		// Idle submit calls prompt() with no streamingBehavior (images forwarded, undefined here).
-		expect(spies.prompt).toHaveBeenCalledWith("plain idle submit", { images: undefined });
-	});
-
-	it("surfaces and recovers from an idle follow-up dispatch failure", async () => {
-		const { InputController, ctx, editor, spies } = await createContext();
-		spies.prompt.mockImplementationOnce(async () => {
-			throw new Error("boom");
-		});
-		editor.setText("doomed submit");
-		const controller = new InputController(ctx);
-
-		// Dispatch failures are caught and surfaced (mirroring the main/focused
-		// submit paths), not rethrown, so the keybinding's fire-and-forget call
-		// never raises an unhandled rejection.
-		await controller.handleFollowUp();
-
-		expect(spies.showError).toHaveBeenCalledWith("boom");
-		// Draft handed back so the user can retry.
-		expect(editor.getText()).toBe("doomed submit");
-		// Contract: a failed delivery must not leave a stale signature behind,
-		// otherwise the next attempt with the same text would silently suppress
-		// the editor-clear protection that was meant for the failed call.
-		expect(ctx.locallySubmittedUserSignatures.has("doomed submit\u00000")).toBe(false);
-	});
-
-	it("surfaces and recovers from a streaming follow-up dispatch failure", async () => {
-		const { InputController, ctx, editor, spies } = await createContext();
-		const session = ctx.session as unknown as { isStreaming: boolean };
-		session.isStreaming = true;
-		spies.prompt.mockImplementationOnce(async () => {
-			throw new Error("queue full");
-		});
-		editor.setText("queued during stream");
-		const controller = new InputController(ctx);
-
-		await controller.handleFollowUp();
-
-		expect(spies.showError).toHaveBeenCalledWith("queue full");
-		expect(editor.getText()).toBe("queued during stream");
-		expect(ctx.locallySubmittedUserSignatures.has("queued during stream\u00000")).toBe(false);
-	});
-
-	it("continue shortcuts submit a hidden synthetic developer directive", async () => {
-		for (const shortcut of [".", "c"]) {
-			const { InputController, ctx, editor } = await createContext();
-			const onInput = vi.fn();
-			ctx.onInputCallback = onInput;
-			const controller = new InputController(ctx);
-
-			controller.setupEditorSubmitHandler();
-			await editor.onSubmit?.(shortcut);
-
-			expect(onInput, `shortcut ${shortcut}`).toHaveBeenCalledWith({
-				text: manualContinuePrompt,
-				cancelled: false,
-				started: true,
-				synthetic: true,
-				userInitiated: true,
+	it.each([
+		["retries the failed turn", {}, true, undefined],
+		["retries the focused view session instead of the main one", { focusedAgentId: "worker" }, true, undefined],
+		[
+			"keeps retry host-only for collab guests",
+			{ collabGuest: { readOnly: true } },
+			false,
+			"/retry is host-only during a collab session",
+		],
+		["reports nothing to retry", {}, false, "Nothing to retry"],
+	] as const)(
+		"%s on the retry key, keeping the draft and its attachments",
+		async (_name, overrides, retried, status) => {
+			const target = { retry: vi.fn(async () => status !== "Nothing to retry"), requests: new RequestMonitor() };
+			const focused = "focusedAgentId" in overrides;
+			const { ctx, editor, press, session } = wired({
+				ctx: focused ? { ...overrides, viewSession: target } : overrides,
 			});
+			if (!focused) Object.assign(session, target);
+			const image: ImageContent = { type: "image", mimeType: "image/png", data: "abc" };
+			editor.pendingImages.push(image);
+			editor.pendingImageLinks.push("local://draft.png");
+			editor.setText("draft with image");
+			expect(press("alt+r")).toBe("composer");
+			await Promise.resolve();
+
+			expect(target.retry).toHaveBeenCalledTimes(retried || status === "Nothing to retry" ? 1 : 0);
+			if (focused) expect(session.retry).not.toHaveBeenCalled();
+			if (status) expect(ctx.showStatus).toHaveBeenCalledWith(status);
+			expect(session.prompt).not.toHaveBeenCalled();
+			expect(editor.pendingImages).toEqual([image]);
+			expect(editor.pendingImageLinks).toEqual(["local://draft.png"]);
+			expect(editor.text()).toBe("draft with image");
+		},
+	);
+
+	it.each([
+		["b", "handlesBtwBranchKey", "", false, "composer"],
+		["b", "handlesBtwBranchKey", "build", false, "unhandled"],
+		["b", "hasActiveBtw", "", false, "unhandled"],
+		["b", "handlesBtwBranchKey", "", true, "unhandled"],
+		["c", "canCopyBtw", "", false, "composer"],
+		["c", "canCopyBtw", "continue", false, "unhandled"],
+		["c", undefined, "", false, "unhandled"],
+		["c", "canCopyBtw", "", true, "unhandled"],
+		["x", "hasActiveBtw", "", false, "unhandled"],
+	] as const)("/btw key %s with %s, draft %p, input focused %p → %s", (id, enable, draft, focusInput, stage) => {
+		const t = createContext();
+		if (enable) t.fn[enable].mockReturnValue(true);
+		t.editor.setText(draft);
+		if (focusInput) t.setFocused(fakeNode("input"));
+		new InputController(t.ctx).setupKeyHandlers();
+		expect(t.press(id)).toBe(stage);
+		const handled = t.fn.handleBtwBranchKey.mock.calls.length + t.fn.handleBtwCopyKey.mock.calls.length;
+		expect(handled).toBe(stage === "composer" ? 1 : 0);
+	});
+
+	it("opens inline follow-up only with an empty focused editor and a ready BTW answer", () => {
+		const { editor, fn, press, setFocused } = wired();
+		expect(press("f")).toBe("unhandled");
+		fn.canFollowUpBtw.mockReturnValue(true);
+		editor.setText("finish this draft");
+		expect(press("f")).toBe("unhandled");
+		editor.setText("");
+		setFocused(fakeNode("input"));
+		expect(press("f")).toBe("unhandled");
+		expect(fn.handleBtwFollowUpKey).not.toHaveBeenCalled();
+
+		setFocused(editor.field);
+		expect(press("f")).toBe("composer");
+		expect(fn.handleBtwFollowUpKey).toHaveBeenCalledTimes(1);
+	});
+
+	it("leaves ← to an overlay open over a focused subagent's view", () => {
+		const { press, setFocused } = wired({ ctx: { focusedAgentId: "Worker", lastLeftTapTime: 0 } });
+		// The empty composer owns the ←← back-to-main gesture.
+		expect(press("left")).toBe("composer");
+		// The model picker's thinking slider steps on ←; the gesture must not swallow it.
+		const slider = vi.fn((key: KeyEvent) => key.id === "left");
+		setFocused(fakeNode("list", slider));
+		expect(press("left")).toBe("focused");
+		expect(slider).toHaveBeenCalledTimes(1);
+	});
+
+	it("enables enhanced paste and delivers an enhanced text paste to a focused dialog as a bracketed paste", async () => {
+		const t = wired();
+		expect(t.fn.shell.host.driver.writeRaw).toHaveBeenCalledWith("\x1b[?5522h");
+		const pasted = nextCall(t.fn.shell.paste);
+		t.setFocused(fakeNode("list"));
+		enhancedTextPaste(t, "sk-test-key");
+		await pasted;
+		expect(t.fn.shell.paste).toHaveBeenCalledWith("sk-test-key");
+		expect(t.editor.text()).toBe("");
+	});
+
+	it("attaches an image path an enhanced text paste delivers to the composer", async () => {
+		const t = createContext();
+		deliverPastesToComposer(t);
+		const pasted = nextCall(t.fn.shell.paste);
+		const controller = new InputController(t.ctx);
+		const attach = vi.spyOn(controller, "handleImagePathPaste").mockResolvedValue();
+		controller.setupKeyHandlers();
+
+		enhancedTextPaste(t, "/tmp/Screenshot\\ 2026-10-19\\ at\\ 14.25.32.png");
+		await pasted;
+		expect(attach).toHaveBeenCalledWith("/tmp/Screenshot 2026-10-19 at 14.25.32.png");
+		expect(t.editor.text()).toBe("");
+	});
+
+	it("collapses a large enhanced text paste into the chip a bracketed paste makes", async () => {
+		const text = Array.from({ length: 12 }, (_, i) => `line ${i}`).join("\n");
+		const bracketed = wired();
+		bracketed.paste(text);
+
+		const enhanced = createContext();
+		deliverPastesToComposer(enhanced);
+		const pasted = nextCall(enhanced.fn.shell.paste);
+		new InputController(enhanced.ctx).setupKeyHandlers();
+		enhancedTextPaste(enhanced, text);
+		await pasted;
+
+		expect(enhanced.editor.richText()).toEqual(bracketed.editor.richText());
+		expect(enhanced.editor.richText()[0]).toMatchObject({ type: "paste" });
+		expect(enhanced.editor.expandedText()).toBe(`${text} `);
+	});
+
+	it("routes smart-paste text to a focused login input, refusing an image instead of mutating the hidden editor", async () => {
+		for (const image of [null, { data: new Uint8Array([0x89, 0x50]), mimeType: "image/png" }]) {
+			const t = createContext();
+			t.setFocused(fakeNode("input"));
+			const settled = nextCall(image ? t.fn.showStatus : t.fn.shell.paste);
+			new InputController(t.ctx, {
+				readImage: async () => image,
+				readText: async () => "sk-test-key",
+			}).setupKeyHandlers();
+
+			expect(t.press("ctrl+v")).toBe("global");
+			await settled;
+			if (image) {
+				expect(t.fn.showStatus).toHaveBeenCalledWith("Image paste is not supported in this prompt");
+				expect(t.fn.shell.paste).not.toHaveBeenCalled();
+			} else expect(t.fn.shell.paste).toHaveBeenCalledWith("sk-test-key");
+			expect(t.editor.pendingImages).toHaveLength(0);
+			expect(t.editor.text()).toBe("");
+		}
+	});
+	it("routes extension shortcuts by their canonical key id", () => {
+		const handler = vi.fn();
+		const extensionRunner = {
+			getShortcuts: () => new Map([["shift+ctrl+k", { extensionPath: "ext", handler }]]),
+			isExtensionActive: () => true,
+			createCommandContext: () => ({}),
+			runScoped: (run: () => void) => run(),
+			emitError: vi.fn(),
+		};
+		const { press } = wired({ session: { extensionRunner } });
+		expect(press("ctrl+shift+k")).toBe("composer");
+		expect(handler).toHaveBeenCalledTimes(1);
+	});
+	it.each([
+		[
+			"async rejection",
+			async () => {
+				throw new Error("boom");
+			},
+		],
+		[
+			"sync throw",
+			() => {
+				throw new Error("boom");
+			},
+		],
+	] as const)(
+		"reports an extension shortcut %s through emitError instead of an unhandled rejection",
+		async (_name, handler) => {
+			const emitError = vi.fn();
+			const extensionRunner = {
+				getShortcuts: () => new Map([["ctrl+shift+k", { extensionPath: "/ext/fail.ts", handler }]]),
+				isExtensionActive: () => true,
+				createCommandContext: () => ({}),
+				runScoped: <T>(run: () => T) => run(),
+				emitError,
+			};
+			const { press } = wired({ session: { extensionRunner } });
+			const tracker = trackUnhandled();
+			try {
+				expect(press("ctrl+shift+k")).toBe("composer");
+				// Let the event loop report any unhandled rejection before checking.
+				const { promise, resolve } = Promise.withResolvers<void>();
+				setImmediate(resolve);
+				await promise;
+				expect(tracker.capture()).toEqual([]);
+			} finally {
+				tracker.release();
+			}
+			expect(emitError).toHaveBeenCalledTimes(1);
+			expect(emitError).toHaveBeenCalledWith(
+				expect.objectContaining({ extensionPath: "/ext/fail.ts", event: "shortcut", error: "boom" }),
+			);
+		},
+	);
+
+	function withCompactionQueue(options: InputContextOptions = {}) {
+		const t = createContext(options);
+		const handleCompactCommand = vi.fn(async (_instructions?: string, _mode?: string) => "ok" as const);
+		const queueCompactionMessage = vi.fn((text: string, mode: string, _images?: unknown, _options?: unknown) => {
+			t.ctx.compactionQueuedMessages.push({ text, mode: mode as "steer" | "followUp" });
+		});
+		Object.assign(t.ctx, {
+			yieldCompaction: undefined,
+			handleCompactCommand,
+			queueCompactionMessage,
+			runYieldCompaction: vi.fn(),
+			sessionManager: {
+				getSessionId: () => "session-1",
+				getLeafId: () => "entry-7",
+				getBranch: () => [{ id: "entry-7" }],
+			},
+		});
+		return { ...t, handleCompactCommand, queueCompactionMessage };
+	}
+
+	it("queues a follow-up /compact for the next yield instead of interrupting the run", async () => {
+		// Session queues popped like `AgentSession.popLastQueuedMessage`: steering first, then follow-ups.
+		const steering: string[] = [];
+		const followUp = ["sent before the compaction"];
+		const { ctx, editor, session, handleCompactCommand, queueCompactionMessage } = withCompactionQueue({
+			session: {
+				isStreaming: true,
+				getQueuedMessages: () => ({ steering: [...steering], followUp: [...followUp], liveSteered: 0 }),
+				popLastQueuedMessage: () => {
+					const text = steering.pop() ?? followUp.pop();
+					return text === undefined ? undefined : { text };
+				},
+			},
+		});
+		const controller = new InputController(ctx);
+
+		editor.setText("/compact keep the API notes");
+		await controller.handleFollowUp();
+		expect(handleCompactCommand).not.toHaveBeenCalled();
+		expect(ctx.showError).not.toHaveBeenCalled();
+		expect(ctx.yieldCompaction).toMatchObject({
+			richText: ["/compact keep the API notes"],
+			text: "/compact keep the API notes",
+			sessionId: "session-1",
+			leafId: "entry-7",
+			instructions: "keep the API notes",
+			mode: undefined,
+		});
+
+		// A follow-up sent after the queued compaction waits for it.
+		editor.setText("now continue");
+		await controller.handleFollowUp();
+		expect(session.prompt).not.toHaveBeenCalled();
+		expect(queueCompactionMessage).toHaveBeenCalledWith("now continue", "followUp", undefined, {
+			preserveDraft: true,
+			richText: ["now continue"],
+		});
+
+		// A steer sent after the compaction lands before the yield.
+		steering.push("steer mid-run");
+
+		// Dequeue: the steer, then the held follow-up (as queue shorthand), then the request (as typed),
+		// then what was queued before it.
+		const restored: string[] = [];
+		for (let i = 0; i < 4; i++) {
+			editor.setText("");
+			controller.handleDequeue();
+			restored.push(editor.text());
+		}
+		expect(restored).toEqual([
+			"steer mid-run",
+			"=> now continue",
+			"/compact keep the API notes",
+			"sent before the compaction",
+		]);
+		expect(ctx.yieldCompaction).toBeUndefined();
+	});
+
+	it("still compacts at once for a follow-up /compact while idle", async () => {
+		const { ctx, editor, handleCompactCommand } = withCompactionQueue();
+		editor.setText("/compact");
+		await new InputController(ctx).handleFollowUp();
+		expect(handleCompactCommand).toHaveBeenCalledWith(undefined, undefined);
+		expect(ctx.yieldCompaction).toBeUndefined();
+	});
+
+	it("keeps submission order when an input hook delays a follow-up /compact (Ctrl+Enter and Enter)", async () => {
+		for (const viaEnter of [false, true]) {
+			const hook = gate();
+			const { ctx, editor, session, queueCompactionMessage } = withCompactionQueue({
+				session: {
+					isStreaming: true,
+					extensionRunner: inputHookRunner(text => (text.startsWith("/compact") ? hook.hold() : undefined)),
+				},
+			});
+			const controller = new InputController(ctx);
+			controller.setupEditorSubmitHandler();
+
+			editor.setText("/compact");
+			const compact = controller.handleFollowUp();
+			let message: unknown;
+			if (viaEnter) message = submitDraft(editor, "=> after the compaction");
+			else {
+				editor.setText("after the compaction");
+				message = controller.handleFollowUp();
+			}
+			hook.release();
+			await Promise.all([compact, message]);
+
+			expect(ctx.yieldCompaction?.text).toBe("/compact");
+			expect(session.prompt).not.toHaveBeenCalled();
+			expect(session.followUp).not.toHaveBeenCalled();
+			if (viaEnter) expect(ctx.compactionQueuedMessages.map(entry => entry.text)).toEqual(["after the compaction"]);
+			else
+				expect(queueCompactionMessage).toHaveBeenCalledWith("after the compaction", "followUp", undefined, {
+					preserveDraft: true,
+					richText: ["after the compaction"],
+				});
 		}
 	});
 
+	it("returns a follow-up /compact to the editor when the conversation changed during its input hook", async () => {
+		const sessionManager = {
+			sessionId: "session-1",
+			getSessionId: () => sessionManager.sessionId,
+			getLeafId: () => null,
+		};
+		const { ctx, editor, handleCompactCommand } = withCompactionQueue({
+			// The user resumes another session while the hook runs.
+			session: {
+				isStreaming: true,
+				extensionRunner: inputHookRunner(() => void (sessionManager.sessionId = "session-2")),
+			},
+		});
+		Object.assign(ctx, { sessionManager });
+
+		editor.setText("/compact");
+		await new InputController(ctx).handleFollowUp();
+
+		expect(handleCompactCommand).not.toHaveBeenCalled();
+		expect(ctx.yieldCompaction).toBeUndefined();
+		expect(editor.text()).toBe("/compact");
+		expect(ctx.showWarning).toHaveBeenCalledTimes(1);
+	});
+
+	it("hands input queued during a compaction back to the editor on a session reset", () => {
+		const { ctx, editor } = withCompactionQueue();
+		ctx.compactionQueuedMessages.push({ text: "typed while compacting", mode: "followUp" });
+		new InputController(ctx).restoreCompactionQueueToEditor();
+		expect(editor.text()).toBe("typed while compacting");
+		expect(ctx.compactionQueuedMessages).toEqual([]);
+	});
+
+	it("counts a follow-up as dispatched once the session admits it", async () => {
+		const { ctx, editor, session } = createContext({ session: { isStreaming: true } });
+		// Queued follow-ups resolve with the run; admission is what a queued `/compact` waits for.
+		session.prompt.mockImplementation(() => new Promise(() => {}));
+		const controller = new InputController(ctx);
+		editor.setText("sent before the compaction");
+		void controller.handleFollowUp();
+		await controller.waitForSubmissionDispatches();
+		expect(session.prompt).toHaveBeenCalledTimes(1);
+	});
+
+	it("tracks an Enter submission until it reaches the session", async () => {
+		const hook = gate();
+		const { ctx, editor } = withCompactionQueue({
+			session: { isStreaming: true, extensionRunner: inputHookRunner(hook.hold) },
+		});
+		const controller = new InputController(ctx);
+		controller.setupEditorSubmitHandler();
+
+		const submitted = submitDraft(editor, "=> sent with Enter");
+		let dispatched = false;
+		const waiting = controller.waitForSubmissionDispatches().then(() => {
+			dispatched = true;
+		});
+		for (let i = 0; i < 20; i++) await Promise.resolve();
+		expect(dispatched).toBe(false);
+
+		hook.release();
+		await Promise.all([submitted, waiting]);
+		expect(dispatched).toBe(true);
+	});
+
+	it("returns a request stranded by a switch to the editor before routing new input", async () => {
+		const { ctx, editor, session } = withCompactionQueue({
+			session: { isStreaming: true, isSessionTransitioning: false },
+		});
+		// Queued in another conversation; an extension switch replayed nothing to release it.
+		ctx.yieldCompaction = { text: "/compact", sessionId: "previous-session", leafId: null };
+
+		editor.setText("for the new conversation");
+		await new InputController(ctx).handleFollowUp();
+
+		expect(ctx.yieldCompaction).toBeUndefined();
+		expect(session.prompt).toHaveBeenCalledWith("for the new conversation", {
+			richText: ["for the new conversation"],
+			streamingBehavior: "followUp",
+			images: undefined,
+		});
+		expect(editor.text()).toBe("/compact");
+	});
+
 	it("sends a bare 'c' as a normal reply during a guided-goal interview", async () => {
-		const { InputController, ctx, editor, spies } = await createContext();
-		spies.isGuidedGoalInterviewActive.mockReturnValue(true);
-		// Streaming path: dispatches straight through session.prompt as a steer.
-		const session: { isStreaming: boolean } = ctx.session;
-		session.isStreaming = true;
+		const { ctx, editor, fn, session } = createContext({ session: { isStreaming: true } });
+		fn.isGuidedGoalInterviewActive.mockReturnValue(true);
 		const onInput = vi.fn();
 		ctx.onInputCallback = onInput;
-		const controller = new InputController(ctx);
-
-		controller.setupEditorSubmitHandler();
-		await editor.onSubmit?.("c");
-
+		new InputController(ctx).setupEditorSubmitHandler();
+		await submitDraft(editor, "c");
 		expect(onInput).not.toHaveBeenCalled();
-		expect(spies.prompt).toHaveBeenCalledWith("c", { streamingBehavior: "steer", images: undefined });
+		expect(session.prompt).toHaveBeenCalledWith("c", {
+			streamingBehavior: "steer",
+			images: undefined,
+			richText: ["c"],
+		});
 	});
 });
 
@@ -744,14 +574,10 @@ describe("InputController image paste into an image-accepting prompt", () => {
 	let settingsState: SettingsTestState | undefined;
 	let tempDir: TempDir;
 
-	beforeAll(async () => {
-		await initTheme(false);
-	});
-
 	beforeEach(async () => {
 		settingsState = beginSettingsTest();
 		await Settings.init({ inMemory: true });
-		tempDir = await TempDir.create("@omp-prompt-image-");
+		tempDir = await TempDir.create("omp-prompt-image-");
 	});
 
 	afterEach(async () => {
@@ -760,177 +586,95 @@ describe("InputController image paste into an image-accepting prompt", () => {
 		await tempDir.remove();
 	});
 
-	/** Controller context whose session commits pasted images under the test's temp dir. */
-	async function createPromptContext() {
-		const context = await createContext();
-		Object.assign(context.ctx, {
-			sessionManager: {
-				getCwd: () => tempDir.path(),
-				getArtifactsDir: () => tempDir.path(),
-				getSessionId: () => "session",
-			},
-		});
-		return context;
+	/** Context whose session commits pasted images under the temp dir, focused on a prompt that may accept images. */
+	function createPrompt(options: { acceptImages?: boolean } = {}) {
+		const t = createContext();
+		Object.assign(t.fn.sessionManager, { getCwd: () => tempDir.path(), getArtifactsDir: () => tempDir.path() });
+		const node = fakeNode("editor");
+		const attachImage = vi.fn<(image: ImageContent) => void>();
+		const insertText = vi.fn<(text: string) => void>();
+		if (options.acceptImages)
+			Object.assign(t.ctx, { promptPasteTarget: { node, attachImage, setText: vi.fn(), insertText } });
+		t.setFocused(node);
+		/** The source path of the single image the prompt received. */
+		const attachedSource = () => {
+			expect(attachImage).toHaveBeenCalledTimes(1);
+			return imageAttachmentSource(attachImage.mock.calls[0]![0])?.path;
+		};
+		return { ...t, attachImage, insertText, attachedSource };
 	}
 
-	/** A real ask-style prompt editor; `acceptImages` is the opt-in under test. */
-	function createPrompt(
-		context: { ctx: InteractiveModeContext; setFocused(target: unknown): void },
-		options: { acceptImages?: boolean; prefill?: string } = {},
-	) {
-		const onSubmit = vi.fn<(text: string, images?: ImageContent[]) => void>();
-		const prompt = new HookEditorComponent(context.ctx.ui, "Answer", options.prefill, onSubmit, vi.fn(), {
-			promptStyle: true,
-			acceptImages: options.acceptImages,
-		});
-		context.setFocused(prompt);
-		return { prompt, onSubmit };
-	}
-
-	/** The single image the prompt submitted, with its marker text. */
-	function submittedImage(onSubmit: Mock<(text: string, images?: ImageContent[]) => void>) {
-		expect(onSubmit).toHaveBeenCalledTimes(1);
-		const [text, images] = onSubmit.mock.calls[0] ?? [];
-		const image = images?.[0];
-		if (text === undefined || !image || images.length !== 1) throw new Error("prompt did not submit one image");
-		return { text, source: imageAttachmentSource(image)?.path };
-	}
-
-	async function writePng(name: string, data = TINY_PNG): Promise<string> {
+	async function writePng(name: string): Promise<string> {
 		const file = tempDir.join(name);
-		await Bun.write(file, Buffer.from(data, "base64"));
+		await Bun.write(file, PNG_BYTES);
 		return file;
 	}
 
-	it("submits a smart-pasted clipboard image after Enter arrives mid-paste", async () => {
-		const context = await createPromptContext();
-		const { prompt, onSubmit } = createPrompt(context, { acceptImages: true, prefill: "see " });
-		const controller = new InputController(context.ctx, {
-			readImage: async () => ({ data: Buffer.from(TINY_PNG, "base64"), mimeType: "image/png" }),
-			readText: async () => "",
-			readMacFileUrls: async () => [],
-		});
+	it("attaches clipboard images, pasted paths and enhanced pastes to the prompt", async () => {
+		const clip = createPrompt({ acceptImages: true });
+		expect(await new InputController(clip.ctx, PNG_CLIPBOARD).handleImagePaste()).toBe(true);
+		expect(clip.attachedSource()).toMatch(/^local:\/\/pasted-image-[0-9a-f]+\.png$/);
 
-		const paste = controller.handleImagePaste();
-		prompt.handleInput("\r");
-		expect(onSubmit).not.toHaveBeenCalled();
-		expect(await paste).toBe(true);
-
-		const submitted = submittedImage(onSubmit);
-		expect(submitted.text).toMatch(/^see \[Image #1, \d+x\d+\]$/);
-		expect(submitted.source).toMatch(/^local:\/\/pasted-image-[0-9a-f]+\.png$/);
-		expect(context.editor.pendingImages).toHaveLength(0);
-		expect(context.editor.getText()).toBe("");
-	});
-
-	it("submits a bracketed image-path paste after Enter arrives mid-paste", async () => {
 		const imagePath = await writePng("shot.png");
-		const context = await createPromptContext();
-		const controller = new InputController(context.ctx);
-		const pasted: Promise<void>[] = [];
-		const onSubmit = vi.fn<(text: string, images?: ImageContent[]) => void>();
-		const prompt = new HookEditorComponent(context.ctx.ui, "Answer", "see ", onSubmit, vi.fn(), {
-			promptStyle: true,
-			acceptImages: true,
-			onPasteImagePath: pastedPath => {
-				const paste = controller.handleImagePathPaste(pastedPath);
-				pasted.push(paste);
-				return paste;
-			},
-		});
-		context.setFocused(prompt);
+		const byPath = createPrompt({ acceptImages: true });
+		await new InputController(byPath.ctx).handleImagePathPaste(imagePath);
+		expect(byPath.attachedSource()).toBe(imagePath);
 
-		prompt.handleInput(`\x1b[200~${imagePath}\x1b[201~\r`);
-		expect(onSubmit).not.toHaveBeenCalled();
-		await Promise.all(pasted);
+		const enhanced = createPrompt({ acceptImages: true });
+		const attached = nextCall(enhanced.attachImage);
+		new InputController(enhanced.ctx).setupKeyHandlers();
+		enhancedImagePaste(enhanced);
+		await attached;
 
-		const submitted = submittedImage(onSubmit);
-		expect(submitted.text).toMatch(/^see \[Image #1, \d+x\d+\]$/);
-		expect(submitted.source).toBe(imagePath);
-		expect(context.editor.pendingImages).toHaveLength(0);
+		for (const t of [clip, byPath, enhanced]) {
+			expect(t.editor.pendingImages).toHaveLength(0);
+			expect(t.editor.text()).toBe("");
+		}
 	});
 
-	it("submits an enhanced (OSC 5522) image paste after Enter arrives mid-paste", async () => {
-		const context = await createPromptContext();
-		const submittedOnce = Promise.withResolvers<void>();
-		const onSubmit = vi.fn<(text: string, images?: ImageContent[]) => void>(() => submittedOnce.resolve());
-		const prompt = new HookEditorComponent(context.ctx.ui, "Answer", "see ", onSubmit, vi.fn(), {
-			promptStyle: true,
-			acceptImages: true,
-		});
-		context.setFocused(prompt);
-		new InputController(context.ctx).setupKeyHandlers();
-		const listeners = registeredInputListeners(context.spies.addInputListener);
-		context.spies.addStartListener.mock.calls[0]?.[0]();
+	it("pastes a TIFF-only enhanced (OSC 5522) listing through the native clipboard reader (#17696)", async () => {
+		const t = createPrompt({ acceptImages: true });
+		const attached = nextCall(t.attachImage);
+		const readImage = vi.fn(PNG_CLIPBOARD.readImage);
+		new InputController(t.ctx, { ...PNG_CLIPBOARD, readImage }).setupKeyHandlers();
 
-		dispatchEnhancedImagePaste(listeners, Buffer.from(TINY_PNG, "base64"));
-		prompt.handleInput("\r");
-		expect(onSubmit).not.toHaveBeenCalled();
-		await submittedOnce.promise;
+		// macOS `⌃⌘⇧4` screenshots reach the pasteboard as TIFF only.
+		osc(t, ["type=read:status=OK:pw=secret"], DATA("image/tiff"), ["type=read:status=DONE"]);
+		await attached;
 
-		const submitted = submittedImage(onSubmit);
-		expect(submitted.text).toMatch(/^see \[Image #1, \d+x\d+\]$/);
-		expect(submitted.source).toMatch(/^local:\/\/pasted-image-[0-9a-f]+\.png$/);
-		expect(context.editor.pendingImages).toHaveLength(0);
+		expect(readImage).toHaveBeenCalledTimes(1);
+		expect(t.ctx.showStatus).not.toHaveBeenCalledWith("Clipboard paste has no supported text or image data");
 	});
 
-	it("prefers a Finder file URL over the co-advertised icon bitmap (#8769)", async () => {
-		const imagePath = await writePng("finder.png");
-		const context = await createPromptContext();
-		const { prompt, onSubmit } = createPrompt(context, { acceptImages: true });
-		const readImage = vi.fn(async () => ({ data: Buffer.from(TINY_PNG, "base64"), mimeType: "image/png" }));
-		const controller = new InputController(context.ctx, {
+	it("prefers a Finder file URL over the co-advertised icon bitmap (#8769), and a path in clipboard text (#3506)", async () => {
+		const finderPath = await writePng("finder.png");
+		const finder = createPrompt({ acceptImages: true });
+		const readImage = vi.fn(PNG_CLIPBOARD.readImage);
+		const finderPaste = new InputController(finder.ctx, {
 			readImage,
 			readText: async () => "",
-			readMacFileUrls: async () => [imagePath],
+			readMacFileUrls: async () => [finderPath],
 		});
-
-		expect(await controller.handleImagePaste()).toBe(true);
-		prompt.handleInput("\r");
-
-		expect(submittedImage(onSubmit).source).toBe(imagePath);
+		expect(await finderPaste.handleImagePaste()).toBe(true);
+		expect(finder.attachedSource()).toBe(finderPath);
 		expect(readImage).not.toHaveBeenCalled();
-		expect(context.editor.pendingImages).toHaveLength(0);
-	});
 
-	it("attaches the image file named by smart-pasted clipboard text (#3506)", async () => {
-		const imagePath = await writePng("clipboard-image.png");
-		const context = await createPromptContext();
-		const { prompt, onSubmit } = createPrompt(context, { acceptImages: true });
-		const controller = new InputController(context.ctx, {
+		const textPath = await writePng("clipboard-image.png");
+		const text = createPrompt({ acceptImages: true });
+		const textPaste = new InputController(text.ctx, {
 			readImage: async () => null,
-			readText: async () => imagePath,
+			readText: async () => textPath,
 			readMacFileUrls: async () => [],
 		});
-
-		expect(await controller.handleImagePaste()).toBe(true);
-		prompt.handleInput("\r");
-
-		expect(submittedImage(onSubmit).source).toBe(imagePath);
-		expect(context.editor.getText()).toBe("");
+		expect(await textPaste.handleImagePaste()).toBe(true);
+		expect(text.attachedSource()).toBe(textPath);
+		expect(text.editor.text()).toBe("");
 	});
 
 	it("recovers the clipboard bitmap for a vanished path and reports a missing one like the main editor (#2375)", async () => {
-		const context = await createPromptContext();
-		const delivered: (string | undefined)[] = [];
-		const attached: ImageContent[] = [];
-		context.setFocused({
-			pasteText: vi.fn(),
-			acceptsImages: true,
-			attachImage: (image: ImageContent) => {
-				attached.push(image);
-				return `[Image #${attached.length}]`;
-			},
-			beginPaste: () => (text: string | undefined) => {
-				delivered.push(text);
-				return true;
-			},
-		});
-		let clipboardImage: { data: Uint8Array; mimeType: string } | null = {
-			data: Buffer.from(TINY_PNG, "base64"),
-			mimeType: "image/png",
-		};
-		const controller = new InputController(context.ctx, {
+		const t = createPrompt({ acceptImages: true });
+		let clipboardImage: { data: Uint8Array; mimeType: string } | null = { data: PNG_BYTES, mimeType: "image/png" };
+		const controller = new InputController(t.ctx, {
 			readImage: async () => clipboardImage,
 			readText: async () => "",
 		});
@@ -940,328 +684,318 @@ describe("InputController image paste into an image-accepting prompt", () => {
 		clipboardImage = null;
 		await controller.handleImagePathPaste(tempDir.join("missing.png"));
 
-		expect(delivered).toEqual(["[Image #1]"]);
-		expect(attached.map(image => imageAttachmentSource(image)?.path)).toEqual([
-			expect.stringMatching(/^local:\/\/pasted-image-[0-9a-f]+\.png$/),
-		]);
-		// The status shortens and truncates the path; the missing path is never pasted as text.
-		expect(context.ctx.showStatus).toHaveBeenCalledWith(expect.stringMatching(/^Image not found at /));
-		expect(context.editor.pendingImages).toHaveLength(0);
+		expect(t.attachedSource()).toMatch(/^local:\/\/pasted-image-[0-9a-f]+\.png$/);
+		// The missing path is never pasted as text.
+		expect(t.ctx.showStatus).toHaveBeenCalledWith(expect.stringMatching(/^Image not found at /));
+		expect(t.fn.shell.paste).not.toHaveBeenCalled();
+		expect(t.editor.pendingImages).toHaveLength(0);
 	});
 
 	it("keeps a pasted video path as text and says why in an image-accepting prompt", async () => {
-		const context = await createPromptContext();
-		const { prompt, onSubmit } = createPrompt(context, { acceptImages: true });
+		const t = createPrompt({ acceptImages: true });
 		const videoPath = tempDir.join("clip.mp4");
-
-		await new InputController(context.ctx).handleImagePathPaste(videoPath);
-		prompt.handleInput("\r");
-
-		expect(context.ctx.showStatus).toHaveBeenCalledWith("Video paste is not supported in this prompt");
-		expect(onSubmit).toHaveBeenCalledWith(videoPath);
+		await new InputController(t.ctx).handleImagePathPaste(videoPath);
+		expect(t.ctx.showStatus).toHaveBeenCalledWith("Video paste is not supported in this prompt");
+		// Typed into the prompt, never pasted again: the prompt would read the path as a path paste, forever.
+		expect(t.insertText).toHaveBeenCalledWith(videoPath);
+		expect(t.fn.shell.paste).not.toHaveBeenCalled();
+		expect(t.attachImage).not.toHaveBeenCalled();
 	});
 
-	it("refuses a clipboard image in a prompt that did not opt in", async () => {
-		const context = await createPromptContext();
-		const { prompt, onSubmit } = createPrompt(context);
-		const controller = new InputController(context.ctx, {
-			readImage: async () => ({ data: Buffer.from(TINY_PNG, "base64"), mimeType: "image/png" }),
-			readText: async () => "",
-		});
-
-		expect(await controller.handleImagePaste()).toBe(false);
-		prompt.handleInput("\r");
-
-		expect(context.ctx.showStatus).toHaveBeenCalledWith("Image paste is not supported in this prompt");
-		expect(onSubmit).toHaveBeenCalledWith("");
-		expect(context.editor.pendingImages).toHaveLength(0);
-	});
-
-	it("refuses an image-path paste in a prompt that did not opt in", async () => {
+	it("refuses path and enhanced image pastes in a prompt that did not opt in", async () => {
 		const imagePath = await writePng("shot.png");
-		const context = await createPromptContext();
-		const { prompt, onSubmit } = createPrompt(context);
+		const byPath = createPrompt();
+		await new InputController(byPath.ctx).handleImagePathPaste(imagePath);
+		const enhanced = createPrompt();
+		const refused = nextCall(enhanced.fn.showStatus);
+		new InputController(enhanced.ctx).setupKeyHandlers();
+		enhancedImagePaste(enhanced);
+		await refused;
 
-		await new InputController(context.ctx).handleImagePathPaste(imagePath);
-		prompt.handleInput("\r");
-
-		expect(context.ctx.showStatus).toHaveBeenCalledWith("Image paste is not supported in this prompt");
-		expect(onSubmit).toHaveBeenCalledWith("");
-		expect(context.editor.pendingImages).toHaveLength(0);
-		expect(context.editor.getText()).toBe("");
+		for (const t of [byPath, enhanced]) {
+			expect(t.ctx.showStatus).toHaveBeenCalledWith("Image paste is not supported in this prompt");
+			expect(t.editor.pendingImages).toHaveLength(0);
+			expect(t.editor.text()).toBe("");
+		}
 	});
 
-	it("refuses an enhanced (OSC 5522) image paste in a prompt that did not opt in", async () => {
-		const context = await createPromptContext();
-		createPrompt(context);
-		new InputController(context.ctx).setupKeyHandlers();
-		const listeners = registeredInputListeners(context.spies.addInputListener);
-		context.spies.addStartListener.mock.calls[0]?.[0]();
+	/** A focused dialog with `owner` registered as the composer owner. */
+	function ownedDialog(owner?: (dialog: UiNode) => ComposerOwner) {
+		const t = createPrompt();
+		const attachImage = vi.spyOn(t.editor, "attachImage");
+		const dialog = fakeNode();
+		Object.assign(t.ctx, { composerOwner: owner?.(dialog) });
+		t.setFocused(dialog);
+		return { ...t, attachImage };
+	}
 
-		dispatchEnhancedImagePaste(listeners, Buffer.from(TINY_PNG, "base64"));
+	it("sends an enhanced image paste to the main editor only for the dialog the composer owner owns", async () => {
+		const rows: { name: string; owner?: (dialog: UiNode) => ComposerOwner; toEditor: boolean }[] = [
+			{ name: "owned", owner: node => ({ node, owns: () => true }), toEditor: true },
+			{ name: "no owner registered", toEditor: false },
+			{ name: "owner declines", owner: node => ({ node, owns: () => false }), toEditor: false },
+			{ name: "owner of another node", owner: () => ({ node: fakeNode(), owns: () => true }), toEditor: false },
+		];
+		for (const row of rows) {
+			const t = ownedDialog(row.owner);
+			new InputController(t.ctx).setupKeyHandlers();
+			const settled = Promise.race([nextCall(t.attachImage), nextCall(t.fn.showStatus)]);
+			enhancedImagePaste(t);
+			await settled;
+			expect(
+				t.editor.richText().some(part => typeof part !== "string" && part.type === "image"),
+				row.name,
+			).toBe(row.toEditor);
+			expect(t.fn.showStatus.mock.calls.length > 0, row.name).toBe(!row.toEditor);
+		}
+	});
 
-		expect(context.ctx.showStatus).toHaveBeenCalledWith("Image paste is not supported in this prompt");
-		expect(context.editor.pendingImages).toHaveLength(0);
-		expect(context.editor.getText()).toBe("");
+	it("reads an HTML clipboard paste only for a dialog the composer owner owns", async () => {
+		const html = `<p>see</p><img src="data:image/png;base64,${TINY_PNG}">`;
+		for (const owns of [true, false]) {
+			const t = ownedDialog(node => ({ node, owns: () => owns }));
+			new InputController(t.ctx).setupKeyHandlers();
+			const mime = owns ? "text/html" : "text/plain";
+
+			osc(t, ["type=read:status=OK"], DATA(".", base64("text/plain text/html")), ["type=read:status=DONE"]);
+			expect(
+				t.fn.shell.host.driver.writeRaw.mock.calls.some(([data]) => data.includes(`type=read;${base64(mime)}`)),
+				`requests ${mime}`,
+			).toBe(true);
+
+			const attached = owns ? nextCall(t.attachImage) : undefined;
+			osc(t, ["type=read:status=OK"], DATA(mime, base64(owns ? html : "see")), ["type=read:status=DONE"]);
+			await attached;
+			if (owns) expect(t.editor.richText()).toContainEqual(expect.objectContaining({ type: "image", n: 1 }));
+			else expect(t.fn.shell.paste).toHaveBeenCalledWith("see");
+		}
+	});
+
+	it("attaches a clipboard image to the main editor only when the composer owns the focused dialog", async () => {
+		const owned = ownedDialog(node => ({ node, owns: () => true }));
+		expect(await new InputController(owned.ctx, PNG_CLIPBOARD).handleImagePaste()).toBe(true);
+		expect(owned.editor.pendingImages).toHaveLength(1);
+		expect(owned.fn.shell.paste).not.toHaveBeenCalled();
+
+		// Not owned: a Finder file URL must not attach either.
+		const imagePath = await writePng("finder.png");
+		const foreign = ownedDialog();
+		const controller = new InputController(foreign.ctx, {
+			...PNG_CLIPBOARD,
+			readMacFileUrls: async () => [`file://${imagePath}`],
+		});
+		expect(await controller.handleImagePaste()).toBe(false);
+		expect(foreign.ctx.showStatus).toHaveBeenCalledWith("Image paste is not supported in this prompt");
+		expect(foreign.fn.shell.paste).not.toHaveBeenCalled();
+		expect(foreign.editor.pendingImages).toHaveLength(0);
+	});
+});
+
+describe("InputController paste into an ask form", () => {
+	let settingsState: SettingsTestState | undefined;
+
+	beforeEach(async () => {
+		settingsState = beginSettingsTest();
+		await Settings.init({ inMemory: true });
+	});
+
+	afterEach(() => {
+		restoreSettingsTestState(settingsState);
+		settingsState = undefined;
+	});
+
+	/** A focused one-field form wired like the extension UI controller's, its pastes routed through the shell. */
+	function mountForm(
+		clipboard: { image?: { data: Uint8Array; mimeType: string }; text?: string },
+		onSubmit: (result: HtmlFormResult) => void = () => {},
+	) {
+		const t = createContext();
+		const controller = new InputController(t.ctx, {
+			readImage: async () => clipboard.image ?? null,
+			readText: async () => clipboard.text ?? "",
+			readMacFileUrls: async () => [],
+		});
+		const model = new HtmlFormModel(parseHtmlForm(`<form><label>Answer <input name="answer"></label></form>`), {
+			onSubmit,
+			onCancel: () => {},
+			onPasteClipboard: () => controller.handleImagePaste(),
+		});
+		const onPaste = (paste: { text: string }) => {
+			model.paste(paste.text);
+			return true;
+		};
+		const node = {
+			kind: "col",
+			handlers: { onKey: (key: KeyEvent) => model.key(key), onPaste },
+			children: () => [],
+		} as unknown as UiNode;
+		t.setFocused(node);
+		t.fn.shell.paste.mockImplementation(text => onPaste({ text }));
+		// Held input replays through the shell, as the real one does.
+		Object.assign(t.fn.shell, { input: (event: InputEvent) => t.input.dispatch(t.ctx, event) });
+		controller.setupKeyHandlers();
+		return { ...t, model };
+	}
+
+	it("pastes clipboard text with Ctrl+V into the focused field", async () => {
+		const t = mountForm({ text: "from clipboard" });
+		const pasted = nextCall(t.fn.shell.paste);
+		expect(t.press("ctrl+v")).toBe("focused");
+		await pasted;
+		expect(t.model.data()).toEqual({ answer: "from clipboard" });
+		expect(t.editor.text()).toBe("");
+	});
+
+	it("holds Ctrl+V followed by Enter until the clipboard text arrives", async () => {
+		const submitted = Promise.withResolvers<HtmlFormData>();
+		const t = mountForm({ text: "from clipboard" }, result => submitted.resolve(result.data));
+		t.press("ctrl+v");
+		t.press("enter");
+		expect(await submitted.promise).toEqual({ answer: "from clipboard" });
+		expect(t.editor.text()).toBe("");
+	});
+
+	it("refuses a Ctrl+V image where the form takes no image pastes", async () => {
+		const t = mountForm({ image: { data: PNG_BYTES, mimeType: "image/png" } });
+		const refused = nextCall(t.fn.showStatus);
+		t.press("ctrl+v");
+		await refused;
+		expect(t.fn.showStatus).toHaveBeenCalledWith("Image paste is not supported in this prompt");
+		expect(t.editor.pendingImages).toHaveLength(0);
+		expect(t.model.data()).toEqual({ answer: "" });
+	});
+
+	it("types a video path dropped into a field that takes images, never pasting it again", async () => {
+		const t = createContext();
+		const controller = new InputController(t.ctx);
+		let dropped: Promise<void> | undefined;
+		const model = new HtmlFormModel(parseHtmlForm(`<form><label>Answer <input name="answer"></label></form>`), {
+			onSubmit: () => {},
+			onCancel: () => {},
+			onPasteImage: () => void controller.handleImagePaste(),
+			onPasteImagePath: path => {
+				dropped = controller.handleImagePathPaste(path);
+			},
+		});
+		const node = fakeNode();
+		const target = {
+			node,
+			attachImage: vi.fn(),
+			setText: vi.fn(),
+			insertText: (text: string) => model.insertText(text),
+		};
+		Object.assign(t.ctx, { promptPasteTarget: target });
+		t.setFocused(node);
+		// A re-paste would reach the form as a fresh path paste and loop without yielding (the shell mock does not forward it).
+		const path = "/Users/me/Videos/Screen Recording 2026-12-09 at 12.01.37.mov";
+		model.paste(path);
+		await dropped;
+		expect(t.fn.showStatus).toHaveBeenCalledWith("Video paste is not supported in this prompt");
+		expect(t.fn.shell.paste).not.toHaveBeenCalled();
+		expect(model.data()).toEqual({ answer: path });
 	});
 });
 
 describe("InputController global editor actions", () => {
-	const CTRL_T = "\x14";
-	const CTRL_R = "\x12";
-	const CTRL_G = "\x07";
-	const CTRL_SHIFT_O = "\x1b[111;6u";
-	const ALT_L = "\x1bl";
-
-	beforeAll(async () => {
-		await initTheme(false);
-	});
-
-	it("routes shortcuts while an ask dialog holds focus", async () => {
-		const context = await createContext();
-		const controller = new context.InputController(context.ctx);
+	it("routes shortcuts while a dialog that does not bind them holds focus, and transcript actions from the composer", () => {
+		const t = createContext();
+		const controller = new InputController(t.ctx);
 		const openExternalEditor = vi.spyOn(controller, "openExternalEditor").mockResolvedValue();
+		const toggleThinking = vi.spyOn(controller, "toggleThinkingBlockVisibility").mockImplementation(() => {});
 		controller.setupKeyHandlers();
-		const listeners = registeredInputListeners(context.spies.addInputListener);
-		const dialog = new AskDialogComponent([{ id: "q1", question: "Choose one?", options: [{ label: "Option A" }] }], {
-			onSubmit: () => {},
-			onCancel: () => {},
-			onPrompt: async () => undefined,
-		});
-		context.setFocused(dialog);
 
-		expect(dispatchInput(listeners, CTRL_T)).toEqual({ consume: true });
-		expect(context.ctx.toggleThinkingBlockVisibility).toHaveBeenCalledTimes(1);
-		expect(dispatchInput(listeners, CTRL_R)).toEqual({ consume: true });
-		expect(context.ctx.showHistorySearch).toHaveBeenCalledTimes(1);
-		expect(dispatchInput(listeners, CTRL_G)).toEqual({ consume: true });
+		expect(t.press("ctrl+t")).toBe("global");
+		t.setFocused(fakeNode("list", () => false));
+		expect(t.press("ctrl+t")).toBe("global");
+		expect(toggleThinking).toHaveBeenCalledTimes(2);
+		expect(t.press("ctrl+r")).toBe("global");
+		expect(t.ctx.showHistorySearch).toHaveBeenCalledTimes(1);
+		expect(t.press("ctrl+g")).toBe("global");
 		expect(openExternalEditor).toHaveBeenCalledTimes(1);
-		expect(dispatchInput(listeners, CTRL_SHIFT_O)).toEqual({ consume: true });
-		expect(context.ctx.hideToolActivity).toBe(true);
-		expect(dispatchInput(listeners, ALT_L)).toEqual({ consume: true });
-		expect(context.spies.resetDisplayAfterAppearanceRefresh).toHaveBeenCalledTimes(1);
+		expect(t.press("ctrl+shift+o")).toBe("global");
+		expect(t.ctx.toolActivity).toBe("concise");
+		expect(t.press("alt+l")).toBe("global");
+		expect(t.ctx.resetDisplayAfterAppearanceRefresh).toHaveBeenCalledTimes(1);
+		expect(t.press("ctrl+shift+d")).toBe("global");
+		expect(t.ctx.showDebugSelector).toHaveBeenCalledTimes(1);
 	});
 
-	it("still routes transcript actions when the main editor holds focus", async () => {
-		const context = await createContext();
-		const controller = new context.InputController(context.ctx);
+	it("defers while an overlay owns the active surface", () => {
+		const t = createContext();
+		const controller = new InputController(t.ctx);
+		const toggle = vi.spyOn(controller, "toggleThinkingBlockVisibility").mockImplementation(() => {});
 		controller.setupKeyHandlers();
-		const listeners = registeredInputListeners(context.spies.addInputListener);
+		t.setOverlayVisible(true);
+		t.setFocused(fakeNode());
 
-		expect(dispatchInput(listeners, CTRL_T)).toEqual({ consume: true });
-		expect(context.ctx.toggleThinkingBlockVisibility).toHaveBeenCalledTimes(1);
+		for (const id of ["ctrl+t", "alt+l", "ctrl+o"]) expect(t.press(id)).toBe("unhandled");
+		expect(toggle).not.toHaveBeenCalled();
+		expect(t.ctx.resetDisplayAfterAppearanceRefresh).not.toHaveBeenCalled();
+		expect(t.ctx.toolOutputExpanded).toBe(false);
 	});
 
-	it("defers while an overlay owns the active surface", async () => {
-		const context = await createContext();
-		const controller = new context.InputController(context.ctx);
-		controller.setupKeyHandlers();
-		context.setOverlayVisible(true);
-		const listeners = registeredInputListeners(context.spies.addInputListener);
+	it("leaves keys a focused view binds itself (the tree selector's Alt+L, Ctrl+Shift+O) to it", () => {
+		const t = wired();
+		t.setFocused(fakeNode("list", key => key.id === "alt+l" || key.id === "ctrl+shift+o"));
 
-		expect(dispatchInput(listeners, CTRL_T)).toBeUndefined();
-		expect(context.ctx.toggleThinkingBlockVisibility).not.toHaveBeenCalled();
-		expect(dispatchInput(listeners, ALT_L)).toBeUndefined();
-		expect(context.spies.resetDisplayAfterAppearanceRefresh).not.toHaveBeenCalled();
+		expect(t.press("alt+l")).toBe("focused");
+		expect(t.press("ctrl+shift+o")).toBe("focused");
+		expect(t.ctx.resetDisplayAfterAppearanceRefresh).not.toHaveBeenCalled();
+		expect(t.ctx.toolActivity).toBe("detailed");
+
+		// A remapped display reset reaches the app again.
+		t.setKeys({ "app.display.reset": ["ctrl+l"] });
+		expect(t.press("ctrl+l")).toBe("global");
+		expect(t.ctx.resetDisplayAfterAppearanceRefresh).toHaveBeenCalledTimes(1);
 	});
 
-	it("defers display reset to the tree selector's own Alt+L labeled-only filter", async () => {
-		const context = await createContext();
-		const controller = new context.InputController(context.ctx);
-		controller.setupKeyHandlers();
-		const listeners = registeredInputListeners(context.spies.addInputListener);
-		const tree = [
-			{
-				entry: { id: "root", type: "message", parentId: null, message: { role: "user", content: "hi" } },
-				children: [],
-			},
-		] as unknown as SessionTreeNode[];
-		context.setFocused(
-			new TreeSelectorComponent(
-				tree,
-				"root",
-				20,
-				() => {},
-				() => {},
-			),
-		);
-
-		expect(dispatchInput(listeners, ALT_L)).toBeUndefined();
-		expect(context.spies.resetDisplayAfterAppearanceRefresh).not.toHaveBeenCalled();
-		context.setKeybinding("app.display.reset", ["ctrl+l"]);
-		expect(dispatchInput(listeners, "\x0c")).toEqual({ consume: true });
-		expect(context.spies.resetDisplayAfterAppearanceRefresh).toHaveBeenCalledTimes(1);
-	});
-
-	it("defers external editing to a focused ask-dialog prompt editor untracked by ctx.hookEditor", async () => {
-		const context = await createContext();
-		const controller = new context.InputController(context.ctx);
+	it("defers external editing and the local picker while an extension dialog holds focus", () => {
+		const t = createContext();
+		const controller = new InputController(t.ctx);
 		const openExternalEditor = vi.spyOn(controller, "openExternalEditor").mockResolvedValue();
+		const openLocalFilePicker = vi.spyOn(controller, "openLocalFilePicker").mockResolvedValue();
 		controller.setupKeyHandlers();
-		const hookEditor = new HookEditorComponent(
-			context.ctx.ui,
-			"Edit",
-			undefined,
-			() => {},
-			() => {},
-		);
-		// The ask dialog's "Other" prompt focuses a HookEditorComponent without
-		// assigning ctx.hookEditor; the defer must recognize it structurally.
-		context.setFocused(hookEditor);
-		const listeners = registeredInputListeners(context.spies.addInputListener);
 
-		expect(dispatchInput(listeners, CTRL_G)).toBeUndefined();
+		expect(t.press("alt+g")).toBe("global");
+		expect(openLocalFilePicker).toHaveBeenCalledTimes(1);
+
+		// A second Alt+G while the picker is up must not stack another picker.
+		const field = fakeNode("input");
+		const dialog = { kind: "col", handlers: {}, children: () => [field] } as unknown as UiNode;
+		const handle: OverlayHandle = { node: dialog, closed: false, close: vi.fn() };
+		Object.assign(t.ctx, { hookSelector: handle });
+		t.setFocused(field);
+		expect(t.press("alt+g")).toBe("unhandled");
+		expect(t.press("ctrl+g")).toBe("unhandled");
+		expect(openLocalFilePicker).toHaveBeenCalledTimes(1);
 		expect(openExternalEditor).not.toHaveBeenCalled();
 	});
 
-	it("defers the tree selector's Ctrl+Shift+O filter binding", async () => {
-		const context = await createContext();
-		const controller = new context.InputController(context.ctx);
-		controller.setupKeyHandlers();
-		const tree = [
-			{
-				entry: { id: "root", type: "message", parentId: null, message: { role: "user", content: "hi" } },
-				children: [],
-			},
-		] as unknown as SessionTreeNode[];
-		context.setFocused(
-			new TreeSelectorComponent(
-				tree,
-				"root",
-				20,
-				() => {},
-				() => {},
-			),
-		);
-		const listeners = registeredInputListeners(context.spies.addInputListener);
-
-		expect(dispatchInput(listeners, CTRL_SHIFT_O)).toBeUndefined();
-		expect(context.ctx.hideToolActivity).toBe(false);
+	it("refuses Alt+G when collabGuest is active", async () => {
+		const t = wired({ ctx: { collabGuest: {} } });
+		expect(t.press("alt+g")).toBe("global");
+		await Promise.resolve();
+		expect(t.ctx.showStatus).toHaveBeenCalledWith("/local is host-only during a collab session");
 	});
 });
 
 describe("InputController global tool-output expand (ctrl+o)", () => {
-	const CTRL_O = "\x0f";
-
-	beforeAll(async () => {
-		await initTheme(false);
-	});
-
-	async function setup() {
-		const context = await createContext();
-		const controller = new context.InputController(context.ctx);
-		controller.setupKeyHandlers();
-		return { ...context, listeners: registeredInputListeners(context.spies.addInputListener) };
-	}
-
-	it("toggles tool-output expansion when a non-editor prompt holds focus (#7837)", async () => {
-		const { ctx, listeners, setFocused } = await setup();
+	it("toggles tool-output expansion from the editor and when a non-editor prompt holds focus (#7837)", () => {
+		const t = wired();
+		expect(t.press("ctrl+o")).toBe("global");
+		expect(t.ctx.toolOutputExpanded).toBe(true);
 		// An approval / select prompt owns keyboard focus, not the editor.
-		setFocused({ handleInput() {} });
-		expect(ctx.toolOutputExpanded).toBe(false);
-
-		expect(dispatchInput(listeners, CTRL_O)).toEqual({ consume: true });
-		expect(ctx.toolOutputExpanded).toBe(true);
+		t.setFocused(fakeNode());
+		expect(t.press("ctrl+o")).toBe("global");
+		expect(t.ctx.toolOutputExpanded).toBe(false);
 	});
 
-	it("still toggles when the editor holds focus", async () => {
-		const { ctx, listeners } = await setup();
-		// The editor is the default focus target in the harness.
-		expect(dispatchInput(listeners, CTRL_O)).toEqual({ consume: true });
-		expect(ctx.toolOutputExpanded).toBe(true);
-	});
-
-	it("defers while a fullscreen/anchored overlay owns the surface", async () => {
-		const { ctx, listeners, setOverlayVisible } = await setup();
-		setOverlayVisible(true);
-
-		expect(dispatchInput(listeners, CTRL_O)).toBeUndefined();
-		expect(ctx.toolOutputExpanded).toBe(false);
-	});
-
-	it("defers to the tree selector's own ctrl+o filter cycle", async () => {
-		const { ctx, listeners, setFocused } = await setup();
-		const tree = [
-			{
-				entry: { id: "root", type: "message", parentId: null, message: { role: "user", content: "hi" } },
-				children: [],
-			},
-		] as unknown as SessionTreeNode[];
-		setFocused(
-			new TreeSelectorComponent(
-				tree,
-				"root",
-				20,
-				() => {},
-				() => {},
-			),
-		);
-
-		expect(dispatchInput(listeners, CTRL_O)).toBeUndefined();
-		expect(ctx.toolOutputExpanded).toBe(false);
-	});
-
-	it("honors a remapped expand key while the tree selector has focus", async () => {
-		const context = await createContext();
-		context.setKeybinding("app.tools.expand", ["ctrl+x"]);
-		const controller = new context.InputController(context.ctx);
-		controller.setupKeyHandlers();
-		const listeners = registeredInputListeners(context.spies.addInputListener);
-		const tree = [
-			{
-				entry: { id: "root", type: "message", parentId: null, message: { role: "user", content: "hi" } },
-				children: [],
-			},
-		] as unknown as SessionTreeNode[];
-		context.setFocused(
-			new TreeSelectorComponent(
-				tree,
-				"root",
-				20,
-				() => {},
-				() => {},
-			),
-		);
-
-		expect(dispatchInput(listeners, "\x18")).toEqual({ consume: true });
-		expect(context.ctx.toolOutputExpanded).toBe(true);
-	});
-
-	it("expands a truncated ask question instead of tool output when the ask dialog is focused", async () => {
-		const { ctx, listeners, setFocused } = await setup();
-		const dialog = new AskDialogComponent(
-			[
-				{
-					id: "q1",
-					question: "This is a very long question ".repeat(30),
-					options: [{ label: "Option A" }, { label: "Option B" }],
-				},
-			],
-			{ onSubmit: () => {}, onCancel: () => {}, onPrompt: async () => undefined },
-		);
-		const collapsed = dialog.render(80).join("\n");
-		setFocused(dialog);
-
-		expect(dispatchInput(listeners, "\x0f")).toEqual({ consume: true });
-		expect(ctx.toolOutputExpanded).toBe(false);
-		const expanded = dialog.render(80).join("\n");
-		const collapsedCount = collapsed.match(/This is a very long question/g)?.length ?? 0;
-		const expandedCount = expanded.match(/This is a very long question/g)?.length ?? 0;
-		expect(collapsedCount).toBeLessThan(10);
-		expect(expandedCount).toBeGreaterThan(collapsedCount);
-	});
-
-	it("still expands tool output when a short ask question has nothing to reveal", async () => {
-		const { ctx, listeners, setFocused } = await setup();
-		const dialog = new AskDialogComponent([{ id: "q1", question: "Choose one?", options: [{ label: "Option A" }] }], {
-			onSubmit: () => {},
-			onCancel: () => {},
-			onPrompt: async () => undefined,
-		});
-		dialog.render(80);
-		setFocused(dialog);
-
-		expect(dispatchInput(listeners, "\x0f")).toEqual({ consume: true });
-		expect(ctx.toolOutputExpanded).toBe(true);
+	it("lets a focused prompt that reveals details take ctrl+o, but honors a remapped expand key", () => {
+		const t = wired({ keys: { ...KEYS, "app.tools.expand": ["ctrl+x"] } });
+		t.setFocused(fakeNode("col", key => key.id === "ctrl+o"));
+		expect(t.press("ctrl+o")).toBe("focused");
+		expect(t.ctx.toolOutputExpanded).toBe(false);
+		expect(t.press("ctrl+x")).toBe("global");
+		expect(t.ctx.toolOutputExpanded).toBe(true);
 	});
 });

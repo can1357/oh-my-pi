@@ -3,6 +3,13 @@ import * as fsPromises from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 
+/**
+ * Owned temporary directory, removed via `remove()` or `using`/`await using`.
+ *
+ * Relative prefixes create under the OS temp dir, never the process cwd; an
+ * absolute prefix picks the parent, e.g. `path.join(os.homedir(), ".omp-x-")`.
+ * No prefix means `"pi-temp-"`.
+ */
 export class TempDir {
 	#path: string;
 	private constructor(path: string) {
@@ -66,15 +73,10 @@ export class TempDir {
 	}
 }
 
-const kTempDir = os.tmpdir();
+let tempDir: string | undefined;
 
-function normalizePrefix(prefix?: string): string {
-	if (!prefix) {
-		return `${kTempDir}${path.sep}pi-temp-`;
-	} else if (prefix.startsWith("@")) {
-		return path.join(kTempDir, prefix.slice(1));
-	}
-	return prefix;
+function normalizePrefix(prefix = "pi-temp-"): string {
+	return path.isAbsolute(prefix) ? prefix : path.join((tempDir ??= os.tmpdir()), prefix);
 }
 
 const kRemoveOptions = { recursive: true, force: true } as const;

@@ -26,162 +26,117 @@ function makeSession(testDir: string, textOnlyModel = false): ToolSession {
 		getArtifactsDir: () => sessionFile.slice(0, -6),
 		getSessionSpawns: () => null,
 		getActiveModel: () => model,
-		settings: Settings.isolated({ "images.autoResize": false }),
+		settings: Settings.isolated({ "images.noAutoResize": true }),
 	} as unknown as ToolSession;
 }
 
 function textOf(result: { content: Array<{ type: string; text?: string }> }): string {
-	return result.content
-		.filter(c => c.type === "text")
-		.map(c => c.text ?? "")
-		.join("\n");
+	return result.content.flatMap(c => (c.type === "text" ? [c.text ?? ""] : [])).join("\n");
+}
+
+const hasImage = (result: { content: Array<{ type: string }> }) => result.content.some(c => c.type === "image");
+const errorOf = (promise: Promise<unknown>) =>
+	promise.then(
+		() => "",
+		(error: unknown) => String(error),
+	);
+
+/** Runs ffmpeg with `args` (space-separated), returning its stdout. */
+async function ffmpeg(args: string): Promise<Buffer> {
+	const child = Bun.spawn(["ffmpeg", "-hide_banner", "-loglevel", "error", ...args.split(" ")], { stdout: "pipe" });
+	const [stdout, exit] = await Promise.all([new Response(child.stdout).arrayBuffer(), child.exited]);
+	expect(exit).toBe(0);
+	return Buffer.from(stdout);
 }
 
 describe.skipIf(!hasFfmpeg)("read video", () => {
 	let testDir: string;
 	let clipPath: string;
+	let tool: ReadTool;
 
 	beforeEach(async () => {
 		testDir = await fs.mkdtemp(path.join(os.tmpdir(), "read-video-"));
 		clipPath = path.join(testDir, "clip.mp4");
-		const proc = Bun.spawn([
-			"ffmpeg",
-			"-hide_banner",
-			"-loglevel",
-			"error",
-			"-y",
-			"-f",
-			"lavfi",
-			"-i",
-			"testsrc=duration=12:size=320x240:rate=30",
-			"-pix_fmt",
-			"yuv420p",
-			"-c:v",
-			"libx264",
-			clipPath,
-		]);
-		const exit = await proc.exited;
-		expect(exit).toBe(0);
+		await ffmpeg(`-y -f lavfi -i testsrc=duration=12:size=320x240:rate=30 -pix_fmt yuv420p -c:v libx264 ${clipPath}`);
+		tool = new ReadTool(makeSession(testDir));
 	});
 
 	afterEach(async () => {
 		await removeWithRetries(testDir);
 	});
 
-	it("returns a preview grid plus metadata for a bare read", async () => {
-		const tool = new ReadTool(makeSession(testDir));
-
-		const result = await tool.execute("call", { path: clipPath });
-
+	it("returns a preview grid tiling every extracted frame plus metadata for a bare read", async () => {
+		// A live, non-aborted signal must not stop the preview from finishing.
+		const result = await tool.execute("call", { path: clipPath }, new AbortController().signal);
 		const text = textOf(result);
-		expect(text).toContain("Video preview grid");
-		expect(text).toContain("320x240");
-		expect(text).toContain("h264");
-		expect(text).toContain("FPS");
+		for (const part of ["Video preview grid", "320x240", "h264", "FPS"]) expect(text).toContain(part);
 		const image = result.content.find(c => c.type === "image");
-		expect(image).toBeDefined();
-		expect(image && "mimeType" in image ? image.mimeType : undefined).toBe("image/png");
-		const png = image?.type === "image" ? Buffer.from(image.data, "base64") : Buffer.alloc(0);
-		expect(png.subarray(0, 8)).toEqual(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]));
-	});
-
-	it("finishes a preview read with an active, non-aborted tool signal", async () => {
-		const tool = new ReadTool(makeSession(testDir));
-		const controller = new AbortController();
-
-		const result = await tool.execute("call", { path: clipPath }, controller.signal);
-
-		expect(result.content.find(c => c.type === "image")).toBeDefined();
-	}, 5000);
-
-	it("tiles every extracted frame into the preview grid", async () => {
-		const tool = new ReadTool(makeSession(testDir));
-
-		const result = await tool.execute("call", { path: clipPath });
-		const image = result.content.find(c => c.type === "image");
-		expect(image?.type).toBe("image");
-		if (image?.type !== "image") return;
+		if (image?.type !== "image") throw new Error("expected a preview image");
+		expect(image.mimeType).toBe("image/png");
 		const sheetPath = path.join(testDir, "sheet.png");
 		await Bun.write(sheetPath, Buffer.from(image.data, "base64"));
-		// The second cell of the top row must hold a real frame, not tile
-		// padding: feeding still inputs straight to `tile` fills only the
-		// first cell and leaves the rest black.
-		const child = Bun.spawn(
-			[
-				"ffmpeg",
-				"-hide_banner",
-				"-loglevel",
-				"error",
-				"-i",
-				sheetPath,
-				"-vf",
-				"crop=320:240:320:0",
-				"-frames:v",
-				"1",
-				"-f",
-				"rawvideo",
-				"-pix_fmt",
-				"gray",
-				"pipe:1",
-			],
-			{ stdout: "pipe", stderr: "pipe" },
+		// The second cell of the top row must hold a real frame, not tile padding: feeding still inputs straight to
+		// `tile` fills only the first cell and leaves the rest black.
+		const pixels = await ffmpeg(
+			`-i ${sheetPath} -vf crop=320:240:320:0 -frames:v 1 -f rawvideo -pix_fmt gray pipe:1`,
 		);
-		const reader = (child.stdout as ReadableStream<Uint8Array>).getReader();
-		const chunks: Uint8Array[] = [];
-		for (;;) {
-			const { done, value } = await reader.read();
-			if (done) break;
-			if (value) chunks.push(value);
-		}
-		const exit = await child.exited;
-		expect(exit).toBe(0);
-		const pixels = Buffer.concat(chunks);
 		expect(pixels.length).toBe(320 * 240);
-		const mean = pixels.reduce((sum, pixel) => sum + pixel, 0) / pixels.length;
-		expect(mean).toBeGreaterThan(5);
+		expect(pixels.reduce((sum, pixel) => sum + pixel, 0) / pixels.length).toBeGreaterThan(5);
 	});
 
-	it("extracts a single frame for a timestamp selector", async () => {
-		const tool = new ReadTool(makeSession(testDir));
+	it("extracts a single frame for a timestamp, a bare frame index, or a unique workspace suffix", async () => {
+		const timestamp = await tool.execute("call", { path: `${clipPath}:0:05` });
+		expect(textOf(timestamp)).toContain("Video frame");
+		expect(textOf(timestamp)).toContain("320x240");
+		expect(hasImage(timestamp)).toBe(true);
 
-		const result = await tool.execute("call", { path: `${clipPath}:0:05` });
+		const frame = await tool.execute("call", { path: `${clipPath}:100` });
+		expect(textOf(frame)).toContain("frame 100");
+		expect(hasImage(frame)).toBe(true);
 
-		expect(textOf(result)).toContain("Video frame");
-		expect(textOf(result)).toContain("320x240");
-		const image = result.content.find(c => c.type === "image");
-		expect(image?.type).toBe("image");
+		await fs.mkdir(path.join(testDir, "assets"));
+		await fs.copyFile(clipPath, path.join(testDir, "assets", "nested-clip.mp4"));
+		const suffixed = await tool.execute("call", { path: "nested-clip.mp4:2s" });
+		expect(textOf(suffixed)).toContain("Video frame");
+		expect(textOf(suffixed)).toContain("via suffix match");
+		expect(hasImage(suffixed)).toBe(true);
 	});
 
-	it("extracts a single frame for a bare frame index", async () => {
-		const tool = new ReadTool(makeSession(testDir));
-
-		const result = await tool.execute("call", { path: `${clipPath}:100` });
-
-		expect(textOf(result)).toContain("frame 100");
-		expect(result.content.find(c => c.type === "image")).toBeDefined();
-	});
-
-	it("rejects line-range selectors with a video-specific hint", async () => {
-		const tool = new ReadTool(makeSession(testDir));
-
-		const error = await tool.execute("call", { path: `${clipPath}:50-200` }).catch(e => e);
-		expect(String(error?.message ?? error)).toContain(":<frame>");
+	it("rejects line ranges with a video-specific hint, and image questions", async () => {
+		expect(await errorOf(tool.execute("call", { path: `${clipPath}:50-200` }))).toContain(":<frame>");
+		expect(await errorOf(tool.execute("call", { path: `${clipPath}?q=Describe this video` }))).toContain(
+			"The ?q= selector only supports images",
+		);
 	});
 
 	it("returns metadata without pixels for text-only models", async () => {
-		const tool = new ReadTool(makeSession(testDir, true));
-
-		const result = await tool.execute("call", { path: clipPath });
-
+		const result = await new ReadTool(makeSession(testDir, true)).execute("call", { path: clipPath });
 		expect(textOf(result)).toContain("320x240");
-		expect(result.content.find(c => c.type === "image")).toBeUndefined();
+		expect(hasImage(result)).toBe(false);
+	});
+});
+
+// Routing errors surface before any ffmpeg/ffprobe call, so these run everywhere.
+describe("read video target routing", () => {
+	let testDir: string;
+
+	beforeEach(async () => {
+		testDir = await fs.mkdtemp(path.join(os.tmpdir(), "read-video-routing-"));
 	});
 
-	it("rejects image questions for videos", async () => {
-		const tool = new ReadTool(makeSession(testDir));
+	afterEach(async () => {
+		await removeWithRetries(testDir);
+	});
 
-		await expect(tool.execute("call", { path: `${clipPath}?q=Describe this video` })).rejects.toThrow(
-			"The ?q= selector only supports images",
-		);
+	it("names the video path, not a colon-mangled one, when a timestamp target is missing or not a video", async () => {
+		const tool = new ReadTool(makeSession(testDir));
+		const missing = await errorOf(tool.execute("call", { path: "missing.mp4:01:23" }));
+		expect(missing).toContain("missing.mp4");
+		expect(missing).not.toContain("missing.mp4:01");
+
+		await Bun.write(path.join(testDir, "assets", "nested-clip.mp4"), "not a video");
+		const notVideo = await errorOf(tool.execute("call", { path: "nested-clip.mp4:2s" }));
+		expect(notVideo).not.toContain(":2s");
+		expect(notVideo).toMatch(/ffprobe|nested-clip\.mp4/);
 	});
 });

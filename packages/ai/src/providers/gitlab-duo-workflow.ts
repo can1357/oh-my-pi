@@ -7,7 +7,6 @@ import {
 import * as AIError from "../error";
 import { parseToolCallArguments } from "../utils/tool-call-arguments";
 import type {
-	Api,
 	AssistantMessage,
 	Context,
 	FetchImpl,
@@ -26,6 +25,7 @@ import { AssistantMessageEventStream } from "../utils/event-stream";
 import { toolWireSchema } from "../utils/schema/wire";
 import chatmlHistoryNote from "./gitlab-duo-workflow-chatml-note.md" with { type: "text" };
 import { redactSensitiveCredentials } from "./transform-messages";
+import { createInitialAssistantMessage } from "./assistant-stream";
 
 export const GITLAB_DUO_WORKFLOW_PROVIDER_ID = "gitlab-duo-agent";
 export const GITLAB_DUO_WORKFLOW_API = "gitlab-duo-agent";
@@ -427,7 +427,7 @@ export const streamGitLabDuoWorkflow: StreamFunction<"gitlab-duo-agent"> = (
 	options: GitLabDuoWorkflowOptions,
 ): AssistantMessageEventStream => {
 	const stream = new AssistantMessageEventStream();
-	const output = createAssistantMessage(model);
+	const output = createInitialAssistantMessage(model.api, model.provider, model.id);
 	stream.push({ type: "start", partial: output });
 	const state: GitLabDuoWorkflowStreamState = { stream, output, started: true };
 
@@ -583,10 +583,72 @@ export function buildGitLabDuoWorkflowInlineFlowConfig(systemPrompt: string): Gi
 				name: GITLAB_DUO_WORKFLOW_INLINE_PROMPT_ID,
 				prompt_id: GITLAB_DUO_WORKFLOW_INLINE_PROMPT_ID,
 				unit_primitives: ["duo_agent_platform"],
-				prompt_template: { system: systemPrompt, user: "{{goal}}", placeholder: "history" },
+				prompt_template: {
+					system: sanitizeGitLabDuoWorkflowFlowPrompt(systemPrompt),
+					user: "{{goal}}",
+					placeholder: "history",
+				},
 			},
 		],
 	};
+}
+
+const GITLAB_DUO_WORKFLOW_MARKDOWN_COMMENT =
+	/(^|\\n|\n)\s*\[(?:\/\/|comment)\]:\s*(?:<[^>]*>|#|\S*)\s*\((?:[^)\\]|\\.)*\)/gi;
+// Python `\s` on `str` patterns also covers \x1c-\x1f and \x85; `re.IGNORECASE` folds ſ→s and ı/İ→i.
+const GITLAB_DUO_WORKFLOW_TAG_WS = String.raw`[\s\x1c-\x1f\x85]`;
+const GITLAB_DUO_WORKFLOW_DANGEROUS_TAGS = ["goal", "system", "truncated_tool_output", "truncation_notice"] as const;
+const GITLAB_DUO_WORKFLOW_TAG_PATTERNS = GITLAB_DUO_WORKFLOW_DANGEROUS_TAGS.map(tag => {
+	const name = tag.replace(/s/g, "[sſ]").replace(/i/g, "[iıİ]");
+	return {
+		tag,
+		plain: new RegExp(
+			String.raw`<${GITLAB_DUO_WORKFLOW_TAG_WS}*(\/?)${GITLAB_DUO_WORKFLOW_TAG_WS}*${name}${GITLAB_DUO_WORKFLOW_TAG_WS}*>`,
+			"giu",
+		),
+		escaped: new RegExp(
+			String.raw`\\{1,2}u003c${GITLAB_DUO_WORKFLOW_TAG_WS}*(\/?)${GITLAB_DUO_WORKFLOW_TAG_WS}*${name}${GITLAB_DUO_WORKFLOW_TAG_WS}*\\{1,2}u003e`,
+			"giu",
+		),
+	};
+});
+
+/**
+ * The Duo Workflow Service refuses an inline flow whose prompt text its
+ * `flow_config_prompts` sanitizers would change (ai-assist
+ * `duo_workflow_service/workflows/registry.py` runs `PromptSecurity` validate-only):
+ * the WebSocket closes with 4400 "Flow configuration failed security validation".
+ * The system prompt carries context files verbatim, so one HTML comment in an
+ * AGENTS.md fails every request — and any `<!--` also switches on a bleach pass that
+ * would escape every other tag in the prompt. Apply the service's rewrites first
+ * (removals before tag encoding, iterated to a fixed point) so its validator finds
+ * nothing to change.
+ */
+function sanitizeGitLabDuoWorkflowFlowPrompt(prompt: string): string {
+	let text = prompt.toWellFormed();
+	const maxPasses = text.length + 2;
+	for (let pass = 0; pass < maxPasses; pass++) {
+		let next = text
+			// Unicode tag characters (U+E0000–U+E007F) and Variation Selectors Supplement (U+E0100–U+E01EF), as UTF-16 surrogate pairs.
+			.replace(/\uDB40[\uDC00-\uDC7F\uDD00-\uDDEF]/g, "")
+			.replace(/\\udb40\\ud[c-f][0-9a-f]{2}/gi, "")
+			.replace(/<!--[\s\S]*?-->/g, "")
+			.replace(/\\+u003c!--|<!--/gi, "&lt;!--");
+		if (/\[(?:\/\/|comment)\]:/i.test(next)) {
+			// A marker left mid-line still makes the service decode `\u003c` escapes; a
+			// zero-width space keeps it readable but out of the service's pattern.
+			next = next
+				.replace(GITLAB_DUO_WORKFLOW_MARKDOWN_COMMENT, "$1")
+				.replace(/\[(\/\/|comment)\]:/gi, "[$1]\u200b:");
+		}
+		for (const { tag, plain, escaped } of GITLAB_DUO_WORKFLOW_TAG_PATTERNS) {
+			next = next.replace(plain, (_m, slash: string) => `&lt;${slash}${tag}&gt;`);
+			next = next.replace(escaped, (_m, slash: string) => `&lt;${slash}${tag}&gt;`);
+		}
+		if (next === text) return text;
+		text = next;
+	}
+	throw new Error("GitLab Duo flow prompt sanitization did not converge");
 }
 
 function buildGitLabDuoWorkflowStartMetadata(
@@ -1291,6 +1353,21 @@ async function runGitLabDuoWorkflow(
 	let genericErrorRetries = 0;
 	let stallRestarts = 0;
 	let settledNormally = false;
+	/** Stop the current server-side workflow and continue on a fresh one (new id, no checkpoint replay). */
+	const restartOnFreshWorkflow = async (): Promise<void> => {
+		await stopGitLabDuoWorkflow(fetchImpl, baseUrl, apiKey, workflowId);
+		workflowId = await createGitLabDuoWorkflow(
+			fetchImpl,
+			baseUrl,
+			apiKey,
+			createNamespaceId,
+			goal,
+			restProjectId,
+			workflowDefinition,
+			options.signal,
+		);
+		startPayload = { ...startPayload, workflowID: workflowId };
+	};
 	try {
 		for (let attempt = 0; attempt < 12; attempt++) {
 			const ws = openGitLabDuoWorkflowSocket(workflowConnection.baseUrl ?? baseUrl, {
@@ -1341,18 +1418,7 @@ async function runGitLabDuoWorkflow(
 			if (lastSocketResult === "timeout" && !timeoutReconnected) {
 				timeoutReconnected = true;
 				traceGitLabDuoWorkflow("websocket.idle_restart", { workflowId });
-				await stopGitLabDuoWorkflow(fetchImpl, baseUrl, apiKey, workflowId);
-				workflowId = await createGitLabDuoWorkflow(
-					fetchImpl,
-					baseUrl,
-					apiKey,
-					createNamespaceId,
-					goal,
-					restProjectId,
-					workflowDefinition,
-					options.signal,
-				);
-				startPayload = { ...startPayload, workflowID: workflowId };
+				await restartOnFreshWorkflow();
 				continue;
 			}
 			// The server caps each workflow at a fixed step (graph-recursion) limit.
@@ -1369,18 +1435,7 @@ async function runGitLabDuoWorkflow(
 				stepLimitRestarts++;
 				state.stepLimitRequested = false;
 				traceGitLabDuoWorkflow("websocket.step_limit_restart", { workflowId, restart: stepLimitRestarts });
-				await stopGitLabDuoWorkflow(fetchImpl, baseUrl, apiKey, workflowId);
-				workflowId = await createGitLabDuoWorkflow(
-					fetchImpl,
-					baseUrl,
-					apiKey,
-					createNamespaceId,
-					goal,
-					restProjectId,
-					workflowDefinition,
-					options.signal,
-				);
-				startPayload = { ...startPayload, workflowID: workflowId };
+				await restartOnFreshWorkflow();
 				continue;
 			}
 			// The server emitted a fresh tool-call boundary whose `ui_chat_log` total did
@@ -1396,18 +1451,7 @@ async function runGitLabDuoWorkflow(
 				stallRestarts++;
 				state.stalledRequested = false;
 				traceGitLabDuoWorkflow("websocket.stall_restart", { workflowId, restart: stallRestarts });
-				await stopGitLabDuoWorkflow(fetchImpl, baseUrl, apiKey, workflowId);
-				workflowId = await createGitLabDuoWorkflow(
-					fetchImpl,
-					baseUrl,
-					apiKey,
-					createNamespaceId,
-					goal,
-					restProjectId,
-					workflowDefinition,
-					options.signal,
-				);
-				startPayload = { ...startPayload, workflowID: workflowId };
+				await restartOnFreshWorkflow();
 				continue;
 			}
 			// The server returned its de-identified catch-all FAILED — a wrapper over a
@@ -1424,18 +1468,7 @@ async function runGitLabDuoWorkflow(
 				// Clear the stashed message: it only surfaces if the retry also fails.
 				state.output.errorMessage = undefined;
 				traceGitLabDuoWorkflow("websocket.generic_error_retry", { workflowId, retry: genericErrorRetries });
-				await stopGitLabDuoWorkflow(fetchImpl, baseUrl, apiKey, workflowId);
-				workflowId = await createGitLabDuoWorkflow(
-					fetchImpl,
-					baseUrl,
-					apiKey,
-					createNamespaceId,
-					goal,
-					restProjectId,
-					workflowDefinition,
-					options.signal,
-				);
-				startPayload = { ...startPayload, workflowID: workflowId };
+				await restartOnFreshWorkflow();
 				continue;
 			}
 			// A retryable error that exhausted its retries must surface as a real error;
@@ -1944,6 +1977,25 @@ export function runGitLabDuoWorkflowSocket(
 	};
 	ws.onclose = event => {
 		traceGitLabDuoWorkflow("websocket.close", { code: event.code, reason: event.reason });
+		// GitLab closes with 4000 + an HTTP-like status when it rejects the session
+		// (4400 "Flow configuration failed security validation"); without this the
+		// rejection ended the turn as an empty stop and the agent retried it blindly.
+		if (event.code >= 4000 && event.code < 5000) {
+			const httpStatus = event.code - 4000;
+			const reasonSuffix = event.reason ? `: ${event.reason}` : "";
+			const error =
+				httpStatus >= 100 && httpStatus <= 599
+					? new AIError.ProviderHttpError(
+							`GitLab Duo Workflow closed the session with HTTP ${httpStatus} (WebSocket ${event.code})${reasonSuffix}`,
+							httpStatus,
+						)
+					: new AIError.ProviderResponseError(
+							`GitLab Duo Workflow closed the session (WebSocket ${event.code})${reasonSuffix}`,
+							{ provider: "gitlab-duo-agent", kind: "runtime" },
+						);
+			settle("closed", error);
+			return;
+		}
 		settle(state.lastApprovalStatus ? "approval" : "closed");
 	};
 	ws.onmessage = event => {
@@ -2230,26 +2282,6 @@ function buildGitLabMcpToolDefinition(tool: Tool): GitLabMcpToolDefinition {
 			schema && typeof schema === "object" ? schema : { type: "object", properties: {}, required: [] },
 		),
 		isApproved: true,
-	};
-}
-
-function createAssistantMessage(model: Model<Api>): AssistantMessage {
-	return {
-		role: "assistant",
-		content: [],
-		api: model.api,
-		provider: model.provider,
-		model: model.id,
-		usage: {
-			input: 0,
-			output: 0,
-			cacheRead: 0,
-			cacheWrite: 0,
-			totalTokens: 0,
-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-		},
-		stopReason: "stop",
-		timestamp: Date.now(),
 	};
 }
 

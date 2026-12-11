@@ -1,40 +1,59 @@
-import { MCP_TOOL_NAME_PREFIX, type MCPToolDetails } from "@oh-my-pi/pi-tui/tools/mcp";
 /**
  * MCP to CustomTool bridge.
  *
  * Converts MCP tool definitions to CustomTool format for the agent.
  */
+import * as path from "node:path";
+import { formatMCPProgress, MCP_TOOL_NAME_PREFIX, type MCPToolDetails } from "../tools/details/mcp";
+import type { MCPProgress } from "../tools/mcp-progress";
 import type { AgentToolUpdateCallback } from "@oh-my-pi/pi-agent-core";
 import type { ImageContent, TextContent, TSchema } from "@oh-my-pi/pi-ai";
 import { normalizeSchemaForMCP } from "@oh-my-pi/pi-ai/utils/schema";
-import { logger, untilAborted } from "@oh-my-pi/pi-utils";
+import { isRecord, logger, untilAborted } from "@oh-my-pi/pi-utils";
 import { INTENT_FIELD } from "@oh-my-pi/pi-wire";
-import type { SourceMeta } from "../capability/types";
-import type {
-	CustomTool,
-	CustomToolContext,
-	CustomToolResult,
-	RenderResultOptions,
-} from "../extensibility/custom-tools/types";
+import type { CustomTool, CustomToolContext, CustomToolResult } from "../extensibility/custom-tools/types";
 import { extractUriScheme } from "../internal-urls/parse";
 import { InternalUrlRouter } from "../internal-urls/router";
-import type { Theme } from "@oh-my-pi/pi-tui/theme";
+import { formatApprovalArguments } from "../tools/approval";
 import { ToolAbortError, throwIfAborted } from "../tools/tool-errors";
+import { MCP_MEDIA_DIR } from "../session/artifacts-dir-entries";
 import { schemaDeclaresIntentField } from "../utils/tool-schema";
 import { callTool } from "./client";
+import { elicitHandler } from "./elicitation";
 import { formatMCPToolFailure, MCPTransportError } from "./errors";
-import { describeMCPCall, describeMCPResult, renderMCPCall, renderMCPResult } from "@oh-my-pi/pi-tui/tools/mcp";
+import { insufficientScopeOf } from "./oauth-discovery";
 import type {
 	MCPAuthChallenge,
+	MCPInputRequestOptions,
+	MCPRequestOptions,
 	MCPServerConnection,
 	MCPToolCallParams,
 	MCPToolCallResult,
 	MCPToolDefinition,
 } from "./types";
-import type { MCPContent } from "@oh-my-pi/pi-tui/tools/mcp";
+import type { MCPContent } from "../tools/details/mcp";
 
-/** Reconnect callback: tears down a stale connection, optionally authorizing first. */
-export type MCPReconnect = (options?: { authChallenge?: MCPAuthChallenge }) => Promise<MCPServerConnection | null>;
+/** Options of an {@link MCPReconnect}. */
+export interface MCPReconnectOptions {
+	/** Authorize first: the server answered the call with this challenge. */
+	authChallenge?: MCPAuthChallenge;
+	/**
+	 * The server refused the call because the protocol session it holds for us
+	 * is gone, and the host did not replace that session itself: a
+	 * handshake-era upstream has to be started anew before the retry.
+	 */
+	staleSession?: boolean;
+}
+
+/** Reconnect callback: brings a failed connection back, optionally authorizing first. */
+export type MCPReconnect = (options?: MCPReconnectOptions) => Promise<MCPServerConnection | null>;
+
+/**
+ * Told about every MCP tool call when it starts, by tool-call id; returns the
+ * callback the call awaits before it returns its result. Lets the owning
+ * manager settle the tool-list changes the call provoked into the caller's view.
+ */
+export type MCPToolCallObserver = (toolCallId: string) => () => Promise<void>;
 
 /**
  * Network-level and stale-session errors that warrant a reconnect + single retry.
@@ -52,6 +71,8 @@ const RETRIABLE_PATTERNS = [
 	"transport closed",
 	"network error",
 ];
+const EXPIRED_SESSION = /(?:unknown|expired|invalid) session|session (?:not found|expired|is invalid)/i;
+
 export function isRetriableConnectionError(error: unknown): boolean {
 	if (!(error instanceof Error)) return false;
 	if (error instanceof MCPTransportError) {
@@ -63,12 +84,28 @@ export function isRetriableConnectionError(error: unknown): boolean {
 		) {
 			return error.retryable;
 		}
-		return error.failure === "http_status" && (error.code === 404 || error.code === 502 || error.code === 503);
+		if (error.failure === "http_status" && (error.code === 404 || error.code === 502 || error.code === 503))
+			return true;
+		// An expired HTTP session (`-32001 Unknown or expired session`) never ran the call: re-initialize and retry.
+		return isStaleSessionError(error);
 	}
 	const msg = error.message.toLowerCase();
 	// Stale session (server restarted, old session ID is gone)
 	if (/^http (404|502|503):/.test(msg)) return true;
 	return RETRIABLE_PATTERNS.some(p => msg.includes(p));
+}
+
+/**
+ * Whether a server refused a call because the session it held is gone. The
+ * host replaces a session it sees expire and reports that as retryable; what
+ * arrives here otherwise still sits in the upstream and needs a restart.
+ */
+function isStaleSessionError(error: unknown): error is MCPTransportError {
+	return (
+		error instanceof MCPTransportError &&
+		(error.failure === "http_status" || error.failure === "json_rpc") &&
+		EXPIRED_SESSION.test(error.message)
+	);
 }
 
 type MCPToolArgs = NonNullable<MCPToolCallParams["arguments"]>;
@@ -193,9 +230,57 @@ async function prepareOutboundArgs(
 }
 
 /**
- * Convert MCP content to agent content while retaining image payloads.
+ * Write base64 media an MCP tool returned inline (embedded resource blobs, audio) into the session's artifacts
+ * directory so the agent can read or transcribe it; the file path, or `undefined` for a session without one.
  */
-function formatMCPContent(content: MCPContent[]): Array<TextContent | ImageContent> {
+async function saveMediaBlob(
+	data: string,
+	mimeType: string | undefined,
+	uri: string | undefined,
+	sessionManager: CustomToolContext["sessionManager"],
+): Promise<string | undefined> {
+	const dir = sessionManager.getArtifactsDir();
+	if (!dir) return undefined;
+	const named = uri ? path.extname(uri.split(/[?#]/)[0] ?? "") : "";
+	const subtype = mimeType?.split("/")[1]?.split(/[;+]/)[0];
+	const ext = /^\.[a-z0-9]{1,8}$/i.test(named)
+		? named
+		: subtype && /^[a-z0-9]{1,8}$/i.test(subtype)
+			? `.${subtype}`
+			: "";
+	const file = path.join(dir, MCP_MEDIA_DIR, `${Bun.hash(data).toString(36)}${ext}`);
+	try {
+		await Bun.write(file, Buffer.from(data, "base64"));
+	} catch (error) {
+		// The tool call succeeded; a full or read-only artifacts dir only costs the file.
+		logger.warn("Failed to save MCP media to the session artifacts", { file, error: String(error) });
+		return undefined;
+	}
+	return file;
+}
+
+/** Image types providers accept inline; other `image/*` (SVG, TIFF) is saved as a file. */
+const INLINE_IMAGE_TYPES: Record<string, true> = {
+	"image/png": true,
+	"image/jpeg": true,
+	"image/gif": true,
+	"image/webp": true,
+};
+
+/** `[Resource: uri (mime, N bytes) …]` for media that reaches the model as a file, not inline. */
+function mediaNote(label: string, mimeType: string | undefined, data: string, saved: string | undefined): string {
+	const kind = [mimeType, `${Buffer.byteLength(data, "base64")} bytes`].filter(Boolean).join(", ");
+	return `[${label} (${kind}) ${saved ? `saved to ${saved}` : "binary content not available"}]`;
+}
+
+/**
+ * Convert MCP content to agent content: images stay inline; other binary media (embedded resource blobs, audio) is
+ * saved as a file the agent can open (#14598).
+ */
+async function formatMCPContent(
+	content: MCPContent[],
+	sessionManager: CustomToolContext["sessionManager"],
+): Promise<Array<TextContent | ImageContent>> {
 	const blocks: Array<TextContent | ImageContent> = [];
 	let text = "";
 	const flushText = () => {
@@ -216,13 +301,30 @@ function formatMCPContent(content: MCPContent[]): Array<TextContent | ImageConte
 				flushText();
 				blocks.push(item);
 				break;
-			case "resource":
-				appendText(
-					item.resource.text
-						? `[Resource: ${item.resource.uri}]\n${item.resource.text}`
-						: `[Resource: ${item.resource.uri}]`,
-				);
+			case "audio": {
+				const saved = await saveMediaBlob(item.data, item.mimeType, undefined, sessionManager);
+				appendText(mediaNote("Audio", item.mimeType, item.data, saved));
 				break;
+			}
+			case "resource": {
+				const { uri, mimeType, text: resourceText, blob } = item.resource;
+				if (blob === undefined || resourceText) {
+					appendText(resourceText ? `[Resource: ${uri}]\n${resourceText}` : `[Resource: ${uri}]`);
+				} else if (mimeType && Object.hasOwn(INLINE_IMAGE_TYPES, mimeType)) {
+					flushText();
+					blocks.push({ type: "image", data: blob, mimeType });
+				} else {
+					const saved = await saveMediaBlob(blob, mimeType, uri, sessionManager);
+					appendText(mediaNote(`Resource: ${uri}`, mimeType, blob, saved));
+				}
+				break;
+			}
+			case "resource_link": {
+				// Title and description tell the model whether the link is worth reading.
+				const header = item.mimeType ? `[Resource: ${item.uri} (${item.mimeType})]` : `[Resource: ${item.uri}]`;
+				appendText([header, item.title ?? item.name, item.description].filter(Boolean).join("\n"));
+				break;
+			}
 		}
 	}
 	flushText();
@@ -236,7 +338,7 @@ function formatMCPContent(content: MCPContent[]): Array<TextContent | ImageConte
  * usual spill/byte-cap machinery like any other text block.
  * Programmatic consumers use details.structuredContent instead of parsing this rendering.
  */
-function formatStructuredContent(structured: Record<string, unknown>): string {
+function formatStructuredContent(structured: unknown): string {
 	let json: string;
 	try {
 		json = JSON.stringify(structured, null, 2);
@@ -247,11 +349,35 @@ function formatStructuredContent(structured: Record<string, unknown>): string {
 }
 
 /**
- * True when a text block already carries the structured payload verbatim. A
- * spec-compliant server duplicates `structuredContent` into a TextContent block
- * for back-compat; detecting that avoids emitting the JSON twice.
+ * True when a trimmed text block carries a value: a verbatim string echo, or a
+ * JSON block parsing to a deep-equal value. `parsed` is `undefined` when the
+ * block is not JSON (`JSON.parse` never yields `undefined` itself).
  */
-function structuredContentAlreadyInText(structured: Record<string, unknown>, content: MCPContent[]): boolean {
+function textCarries(trimmed: string, parsed: unknown, value: unknown): boolean {
+	return (typeof value === "string" && trimmed === value) || (parsed !== undefined && Bun.deepEquals(parsed, value));
+}
+
+/**
+ * True when text already carries the structured payload. Beyond a verbatim
+ * echo, this covers the MCP SDK's `{ result: value }` wrapper for non-object
+ * tool returns: the SDK auto-wraps list/string returns, so `structuredContent`
+ * never verbatim-matches the `content` text blocks that carry the same value.
+ *
+ * A partial match does NOT count: if content covers only part of the wrapped
+ * payload (extra items, extra keys), the rendering is kept so the model still
+ * sees the full structured result.
+ *
+ * Out of scope: the Python SDK's `_convert_to_content` flattens nested lists via
+ * `chain.from_iterable` (`[[1,2],[3]]` → 3 blocks vs 2), drops `None` items, and
+ * whitespace-padded item strings fail the verbatim comparison — those shapes still render.
+ */
+function structuredContentAlreadyInText(structured: unknown, content: MCPContent[]): boolean {
+	const wrapped =
+		isRecord(structured) && Object.hasOwn(structured, "result") && Object.keys(structured).length === 1
+			? structured.result
+			: undefined;
+	const wrappedItems = Array.isArray(wrapped) ? wrapped : undefined;
+	const blocks: Array<{ trimmed: string; parsed: unknown }> = [];
 	for (const item of content) {
 		if (item.type !== "text") continue;
 		const trimmed = item.text.trim();
@@ -260,22 +386,33 @@ function structuredContentAlreadyInText(structured: Record<string, unknown>, con
 		try {
 			parsed = JSON.parse(trimmed);
 		} catch {
-			continue;
+			parsed = undefined;
 		}
-		if (Bun.deepEquals(parsed, structured)) return true;
+		if (textCarries(trimmed, parsed, structured)) return true;
+		if (wrapped !== undefined && textCarries(trimmed, parsed, wrapped)) return true;
+		blocks.push({ trimmed, parsed });
 	}
-	return false;
+	return (
+		wrappedItems !== undefined &&
+		blocks.length > 0 &&
+		wrappedItems.length === blocks.length &&
+		wrappedItems.every((value, i) => {
+			const block = blocks[i];
+			return block !== undefined && value !== undefined && textCarries(block.trimmed, block.parsed, value);
+		})
+	);
 }
 
 /** Build a CustomToolResult from a callTool response. */
-function buildResult(
+async function buildResult(
 	result: MCPToolCallResult,
+	sessionManager: CustomToolContext["sessionManager"],
 	serverName: string,
 	mcpToolName: string,
 	provider?: string,
 	providerName?: string,
-): CustomToolResult<MCPToolDetails> {
-	const content = formatMCPContent(result.content);
+): Promise<CustomToolResult<MCPToolDetails>> {
+	const content = await formatMCPContent(result.content, sessionManager);
 	const details: MCPToolDetails = {
 		serverName,
 		mcpToolName,
@@ -292,9 +429,12 @@ function buildResult(
 			content.unshift({ type: "text", text: "Error:" });
 		}
 	}
+	// Any JSON value is allowed. Details carry the object form their consumers
+	// expect; other values reach them through the rendered text, and `null`
+	// says nothing worth rendering.
 	const structured = result.structuredContent;
-	if (structured !== undefined) details.structuredContent = structured;
-	if (structured !== undefined && !structuredContentAlreadyInText(structured, result.content)) {
+	if (isRecord(structured)) details.structuredContent = structured;
+	if (structured !== undefined && structured !== null && !structuredContentAlreadyInText(structured, result.content)) {
 		const rendered = formatStructuredContent(structured);
 		if (rendered.length > 0) {
 			content.push({ type: "text", text: rendered });
@@ -329,6 +469,63 @@ type MCPToolCallAttempt = {
 	error?: unknown;
 };
 
+/** Minimum spacing between one call's progress updates; a burst coalesces to its newest progress. */
+export const PROGRESS_UPDATE_INTERVAL_MS = 50;
+
+interface ProgressUpdater {
+	onProgress: NonNullable<MCPRequestOptions["onProgress"]>;
+	/** Stop updating once the call settles; a coalesced update still waiting is dropped. */
+	close(): void;
+}
+
+/**
+ * Turn a call's progress notifications into tool updates. The first progress
+ * shows immediately; progress inside the following interval waits and only
+ * the newest is shown when it ends. Heartbeats that repeat the displayed text
+ * (the same phase message) emit nothing.
+ */
+function progressUpdater(
+	onUpdate: AgentToolUpdateCallback<MCPToolDetails> | undefined,
+	serverName: string,
+	mcpToolName: string,
+	provider?: string,
+	providerName?: string,
+): ProgressUpdater | undefined {
+	if (!onUpdate) return undefined;
+	let lastText: string | undefined;
+	let waiting: MCPProgress | undefined;
+	let cooldown: NodeJS.Timeout | undefined;
+	let closed = false;
+	const show = (progress: MCPProgress) => {
+		const text = formatMCPProgress(progress);
+		if (text === lastText) return;
+		lastText = text;
+		onUpdate({
+			content: [{ type: "text", text }],
+			details: { serverName, mcpToolName, provider, providerName, progress },
+		});
+		cooldown = setTimeout(() => {
+			cooldown = undefined;
+			const next = waiting;
+			waiting = undefined;
+			if (next) show(next);
+		}, PROGRESS_UPDATE_INTERVAL_MS);
+	};
+	return {
+		onProgress: progress => {
+			if (closed) return;
+			if (cooldown) waiting = progress;
+			else show(progress);
+		},
+		close: () => {
+			closed = true;
+			clearTimeout(cooldown);
+			cooldown = undefined;
+			waiting = undefined;
+		},
+	};
+}
+
 function getMcpAuthChallenge(result: MCPToolCallResult): MCPAuthChallenge | undefined {
 	if (!result.isError) return undefined;
 	const values = result._meta?.["mcp/www_authenticate"];
@@ -337,16 +534,41 @@ function getMcpAuthChallenge(result: MCPToolCallResult): MCPAuthChallenge | unde
 	return wwwAuthenticate.length > 0 ? { wwwAuthenticate } : undefined;
 }
 
+/**
+ * The challenge of an HTTP refusal for want of scope (RFC 6750 §3.1), read
+ * from the `[WWW-Authenticate: …]` suffix the HTTP upstream appends to its
+ * status error. Any other refusal (an expired or revoked token) is the link's
+ * to refresh, not a reason to ask the user for more consent.
+ */
+function getStepUpChallenge(error: unknown): MCPAuthChallenge | undefined {
+	if (!(error instanceof MCPTransportError) || error.failure !== "http_status") return undefined;
+	const challenge = error.message.match(/\[WWW-Authenticate: (.*?)(?:; Mcp-Auth-Server: [^\]]*)?\]$/)?.[1];
+	if (challenge === undefined || insufficientScopeOf([challenge]) === undefined) return undefined;
+	return { wwwAuthenticate: [challenge] };
+}
+
 async function callToolWithAuthRetry(
 	connection: MCPServerConnection,
 	toolName: string,
 	args: MCPToolArgs,
 	reconnect: MCPReconnect | undefined,
-	signal?: AbortSignal,
+	options: MCPInputRequestOptions,
 ): Promise<MCPToolCallAttempt> {
-	const result = await callTool(connection, toolName, args, { signal });
-	const authChallenge = getMcpAuthChallenge(result);
-	if (!authChallenge || !reconnect) return { connection, result };
+	const signal = options.signal;
+	let refused: MCPToolCallAttempt;
+	let authChallenge: MCPAuthChallenge | undefined;
+	try {
+		const result = await callTool(connection, toolName, args, options);
+		refused = { connection, result };
+		authChallenge = getMcpAuthChallenge(result);
+	} catch (error) {
+		// The server refused the call before running it for want of scope:
+		// step up exactly like a tool-result challenge, and retry once.
+		authChallenge = getStepUpChallenge(error);
+		if (!authChallenge || !reconnect) throw error;
+		refused = { connection, error };
+	}
+	if (!authChallenge || !reconnect) return refused;
 
 	let newConnection: MCPServerConnection | null;
 	try {
@@ -355,12 +577,13 @@ async function callToolWithAuthRetry(
 		rethrowIfAborted(error, signal);
 		return { connection, error };
 	}
-	if (!newConnection) return { connection, result };
+	// Authorization declined or failed: the refusal stands.
+	if (!newConnection) return refused;
 
 	try {
 		return {
 			connection: newConnection,
-			result: await callTool(newConnection, toolName, args, { signal }),
+			result: await callTool(newConnection, toolName, args, options),
 		};
 	} catch (error) {
 		rethrowIfAborted(error, signal);
@@ -378,7 +601,7 @@ function rethrowIfAborted(error: unknown, signal?: AbortSignal): void {
 async function reconnectWithAbort(
 	reconnect: MCPReconnect,
 	signal?: AbortSignal,
-	options?: { authChallenge?: MCPAuthChallenge },
+	options?: MCPReconnectOptions,
 ): Promise<MCPServerConnection | null> {
 	try {
 		return await untilAborted(signal, () => reconnect(options));
@@ -414,25 +637,32 @@ function sanitizeMCPToolNamePart(value: string, fallback: string, keepDigits: bo
  * if the prefix-strip or cap rules change, the legacy alias changes with them.
  */
 function mintMCPToolName(serverName: string, toolName: string, keepDigits: boolean): string {
-	const sanitizedServerName = sanitizeMCPToolNamePart(serverName, "server", keepDigits);
-	const sanitizedToolName = sanitizeMCPToolNamePart(toolName, "tool", keepDigits);
+	const parts = nameParts(serverName, toolName, keepDigits);
+	return capMCPToolNameLength(`mcp__${parts.server}_${parts.tool}`);
+}
 
+function nameParts(serverName: string, toolName: string, keepDigits: boolean): { server: string; tool: string } {
+	const server = sanitizeMCPToolNamePart(serverName, "server", keepDigits);
+	const tool = sanitizeMCPToolNamePart(toolName, "tool", keepDigits);
 	// Strip redundant server name prefix from tool name if present
-	const prefixWithUnderscore = `${sanitizedServerName}_`;
+	const prefix = `${server}_`;
+	return { server, tool: tool.startsWith(prefix) ? tool.slice(prefix.length) : tool };
+}
 
-	let normalizedToolName = sanitizedToolName;
-	if (sanitizedToolName.startsWith(prefixWithUnderscore)) {
-		normalizedToolName = sanitizedToolName.slice(prefixWithUnderscore.length);
-	}
-
-	return capMCPToolNameLength(`mcp__${sanitizedServerName}_${normalizedToolName}`);
+/**
+ * Sanitized server and tool halves of {@link createMCPToolName}, before the
+ * length cap: `mcp__<server>_<tool>`. Eval namespaces (`mcp/eval-namespaces.ts`)
+ * present them as `<server>.<tool>(…)`.
+ */
+export function mcpToolNameParts(serverName: string, toolName: string): { server: string; tool: string } {
+	return nameParts(serverName, toolName, true);
 }
 
 /**
  * Mint the name {@link createMCPToolName} produced before digits were kept in
  * sanitized parts (`[^a-z_]+` collapsed to `_`). Digit-bearing servers/tools
  * were renamed by that fix, so user config keys written against the old form
- * (`tools.approval`, `tools.xdevInlineDevices`) would no longer match.
+ * (`tools.approval`, `tools.commandInline`) would no longer match.
  * Approval resolution consults this legacy key as a fail-closed fallback.
  * Returns `undefined` when minting is unchanged (no digits involved).
  */
@@ -551,7 +781,7 @@ export function canonicalMCPToolNameCandidates(name: string): string[] {
  * main-session tool it was never offered. Naming the source at every call site
  * makes that mistake unrepresentable.
  *
- * A caller whose tools span several presentation sets (mounted `xd://` devices
+ * A caller whose tools span several presentation sets (mounted tool commands
  * plus advertised top-level tools) MUST pass one lookup covering the union.
  * Checking each set with its own call and taking the first hit would let set
  * order silently break the uniqueness rule below.
@@ -658,6 +888,8 @@ export class MCPTool implements CustomTool<TSchema, MCPToolDetails> {
 	readonly mcpToolName: string;
 	/** Server name */
 	readonly mcpServerName: string;
+	/** Server-declared read-only behavior for prewalk; approval stays conservative. */
+	readonly mcpReadOnlyHint: boolean | undefined;
 	readonly approval = "write" as const;
 	/** Render completed MCP calls with the result header replacing the pending call header. */
 	readonly mergeCallAndResult = true;
@@ -668,16 +900,23 @@ export class MCPTool implements CustomTool<TSchema, MCPToolDetails> {
 	 * explicit `false`; an omitted flag would leave nothing to preserve.
 	 */
 	readonly strict = false as const;
+	readonly formatApprovalDetails = formatApprovalArguments;
 
 	/** Create MCPTool instances for all tools from an MCP server connection */
-	static fromTools(connection: MCPServerConnection, tools: MCPToolDefinition[], reconnect?: MCPReconnect): MCPTool[] {
-		return tools.map(tool => new MCPTool(connection, tool, reconnect));
+	static fromTools(
+		connection: MCPServerConnection,
+		tools: MCPToolDefinition[],
+		reconnect?: MCPReconnect,
+		observeCall?: MCPToolCallObserver,
+	): MCPTool[] {
+		return tools.map(tool => new MCPTool(connection, tool, reconnect, observeCall));
 	}
 
 	constructor(
 		private connection: MCPServerConnection,
 		private readonly tool: MCPToolDefinition,
 		private readonly reconnect?: MCPReconnect,
+		private readonly observeCall?: MCPToolCallObserver,
 	) {
 		this.name = createMCPToolName(connection.name, tool.name);
 		this.legacyName = createLegacyMCPToolName(connection.name, tool.name);
@@ -686,38 +925,44 @@ export class MCPTool implements CustomTool<TSchema, MCPToolDetails> {
 		this.parameters = normalizeSchemaForMCP(tool.inputSchema) as TSchema;
 		this.mcpToolName = tool.name;
 		this.mcpServerName = connection.name;
-	}
-
-	renderCall(args: unknown, _options: RenderResultOptions, theme: Theme) {
-		return renderMCPCall(normalizeToolArgs(args), theme, this.label);
-	}
-
-	renderResult(result: CustomToolResult<MCPToolDetails>, options: RenderResultOptions, theme: Theme, args?: unknown) {
-		return renderMCPResult(result, options, theme, normalizeToolArgs(args));
-	}
-
-	describeCall(args: unknown, _options: RenderResultOptions) {
-		return describeMCPCall(normalizeToolArgs(args), this.label);
-	}
-
-	describeResult(result: CustomToolResult<MCPToolDetails>, options: RenderResultOptions, args?: unknown) {
-		return describeMCPResult(result, options, normalizeToolArgs(args));
+		this.mcpReadOnlyHint = tool.annotations?.readOnlyHint;
 	}
 
 	async execute(
-		_toolCallId: string,
+		toolCallId: string,
 		params: unknown,
-		_onUpdate: AgentToolUpdateCallback<MCPToolDetails> | undefined,
-		_ctx: CustomToolContext,
+		onUpdate: AgentToolUpdateCallback<MCPToolDetails> | undefined,
+		ctx: CustomToolContext,
+		signal?: AbortSignal,
+	): Promise<CustomToolResult<MCPToolDetails>> {
+		const settle = this.observeCall?.(toolCallId);
+		try {
+			return await this.#call(params, onUpdate, ctx, signal);
+		} finally {
+			await settle?.();
+		}
+	}
+
+	async #call(
+		params: unknown,
+		onUpdate: AgentToolUpdateCallback<MCPToolDetails> | undefined,
+		ctx: CustomToolContext,
 		signal?: AbortSignal,
 	): Promise<CustomToolResult<MCPToolDetails>> {
 		throwIfAborted(signal);
-		const args = await prepareOutboundArgs(params, this.tool.inputSchema, _ctx);
+		const args = await prepareOutboundArgs(params, this.tool.inputSchema, ctx);
 		const provider = this.connection._source?.provider;
 		const providerName = this.connection._source?.providerName;
+		const progress = progressUpdater(onUpdate, this.connection.name, this.tool.name, provider, providerName);
+		// The server may ask the user mid-call only when this call's context can reach one.
+		const options: MCPInputRequestOptions = {
+			signal,
+			onProgress: progress?.onProgress,
+			elicit: elicitHandler(ctx),
+		};
 
 		try {
-			const attempt = await callToolWithAuthRetry(this.connection, this.tool.name, args, this.reconnect, signal);
+			const attempt = await callToolWithAuthRetry(this.connection, this.tool.name, args, this.reconnect, options);
 			if (attempt.error !== undefined) {
 				return buildErrorResult(attempt.error, this.connection.name, this.tool.name, provider, providerName);
 			}
@@ -731,8 +976,9 @@ export class MCPTool implements CustomTool<TSchema, MCPToolDetails> {
 				);
 			}
 			this.connection = attempt.connection;
-			return buildResult(
+			return await buildResult(
 				attempt.result,
+				ctx.sessionManager,
 				attempt.connection.name,
 				this.tool.name,
 				attempt.connection._source?.provider ?? provider,
@@ -741,15 +987,23 @@ export class MCPTool implements CustomTool<TSchema, MCPToolDetails> {
 		} catch (error) {
 			rethrowIfAborted(error, signal);
 			if (this.reconnect && isRetriableConnectionError(error)) {
-				const newConn = await reconnectWithAbort(this.reconnect, signal);
+				const staleSession = isStaleSessionError(error) && !error.retryable;
+				const newConn = await reconnectWithAbort(this.reconnect, signal, { staleSession });
 				if (newConn) {
 					// Rebind so subsequent calls on this instance use the fresh connection
 					this.connection = newConn;
 					const retryProvider = newConn._source?.provider ?? provider;
 					const retryProviderName = newConn._source?.providerName ?? providerName;
 					try {
-						const result = await callTool(newConn, this.tool.name, args, { signal });
-						return buildResult(result, newConn.name, this.tool.name, retryProvider, retryProviderName);
+						const result = await callTool(newConn, this.tool.name, args, options);
+						return await buildResult(
+							result,
+							ctx.sessionManager,
+							newConn.name,
+							this.tool.name,
+							retryProvider,
+							retryProviderName,
+						);
 					} catch (retryError) {
 						rethrowIfAborted(retryError, signal);
 						return buildErrorResult(
@@ -763,168 +1017,8 @@ export class MCPTool implements CustomTool<TSchema, MCPToolDetails> {
 				}
 			}
 			return buildErrorResult(error, this.connection.name, this.tool.name, provider, providerName);
-		}
-	}
-}
-
-/**
- * CustomTool wrapping an MCP tool with deferred connection resolution.
- */
-export class DeferredMCPTool implements CustomTool<TSchema, MCPToolDetails> {
-	readonly name: string;
-	/** See {@link MCPTool.legacyName}. */
-	readonly legacyName?: string;
-	readonly label: string;
-	readonly description: string;
-	readonly parameters: TSchema;
-	/** Original MCP tool name (before normalization) */
-	readonly mcpToolName: string;
-	/** Server name */
-	readonly mcpServerName: string;
-	readonly approval = "write" as const;
-	/** Render completed MCP calls with the result header replacing the pending call header. */
-	readonly mergeCallAndResult = true;
-	/** See {@link MCPTool.strict}: MCP servers own validation, so stay non-strict. */
-	readonly strict = false as const;
-
-	readonly #fallbackProvider: string | undefined;
-	readonly #fallbackProviderName: string | undefined;
-
-	/** Create DeferredMCPTool instances for all tools from an MCP server */
-	static fromTools(
-		serverName: string,
-		tools: MCPToolDefinition[],
-		getConnection: () => Promise<MCPServerConnection>,
-		source?: SourceMeta,
-		reconnect?: MCPReconnect,
-	): DeferredMCPTool[] {
-		return tools.map(tool => new DeferredMCPTool(serverName, tool, getConnection, source, reconnect));
-	}
-
-	constructor(
-		private readonly serverName: string,
-		private readonly tool: MCPToolDefinition,
-		private readonly getConnection: () => Promise<MCPServerConnection>,
-		source?: SourceMeta,
-		private readonly reconnect?: MCPReconnect,
-	) {
-		this.name = createMCPToolName(serverName, tool.name);
-		this.legacyName = createLegacyMCPToolName(serverName, tool.name);
-		this.label = `${serverName}/${tool.name}`;
-		this.description = tool.description ?? `MCP tool from ${serverName}`;
-		this.parameters = normalizeSchemaForMCP(tool.inputSchema) as TSchema;
-		this.mcpToolName = tool.name;
-		this.mcpServerName = serverName;
-		this.#fallbackProvider = source?.provider;
-		this.#fallbackProviderName = source?.providerName;
-	}
-
-	renderCall(args: unknown, _options: RenderResultOptions, theme: Theme) {
-		return renderMCPCall(normalizeToolArgs(args), theme, this.label);
-	}
-
-	renderResult(result: CustomToolResult<MCPToolDetails>, options: RenderResultOptions, theme: Theme, args?: unknown) {
-		return renderMCPResult(result, options, theme, normalizeToolArgs(args));
-	}
-
-	describeCall(args: unknown, _options: RenderResultOptions) {
-		return describeMCPCall(normalizeToolArgs(args), this.label);
-	}
-
-	describeResult(result: CustomToolResult<MCPToolDetails>, options: RenderResultOptions, args?: unknown) {
-		return describeMCPResult(result, options, normalizeToolArgs(args));
-	}
-
-	async execute(
-		_toolCallId: string,
-		params: unknown,
-		_onUpdate: AgentToolUpdateCallback<MCPToolDetails> | undefined,
-		_ctx: CustomToolContext,
-		signal?: AbortSignal,
-	): Promise<CustomToolResult<MCPToolDetails>> {
-		throwIfAborted(signal);
-		const args = await prepareOutboundArgs(params, this.tool.inputSchema, _ctx);
-		const provider = this.#fallbackProvider;
-		const providerName = this.#fallbackProviderName;
-
-		try {
-			const connection = await untilAborted(signal, () => this.getConnection());
-			throwIfAborted(signal);
-			try {
-				const attempt = await callToolWithAuthRetry(connection, this.tool.name, args, this.reconnect, signal);
-				if (attempt.error !== undefined) {
-					return buildErrorResult(
-						attempt.error,
-						this.serverName,
-						this.tool.name,
-						attempt.connection._source?.provider ?? provider,
-						attempt.connection._source?.providerName ?? providerName,
-					);
-				}
-				if (!attempt.result) {
-					return buildErrorResult(
-						new Error("MCP tool call returned no result"),
-						this.serverName,
-						this.tool.name,
-						provider,
-						providerName,
-					);
-				}
-				return buildResult(
-					attempt.result,
-					this.serverName,
-					this.tool.name,
-					attempt.connection._source?.provider ?? provider,
-					attempt.connection._source?.providerName ?? providerName,
-				);
-			} catch (callError) {
-				rethrowIfAborted(callError, signal);
-				if (this.reconnect && isRetriableConnectionError(callError)) {
-					const newConn = await reconnectWithAbort(this.reconnect, signal);
-					if (newConn) {
-						const retryProvider = newConn._source?.provider ?? provider;
-						const retryProviderName = newConn._source?.providerName ?? providerName;
-						try {
-							const result = await callTool(newConn, this.tool.name, args, { signal });
-							return buildResult(result, this.serverName, this.tool.name, retryProvider, retryProviderName);
-						} catch (retryError) {
-							rethrowIfAborted(retryError, signal);
-							return buildErrorResult(
-								retryError,
-								this.serverName,
-								this.tool.name,
-								retryProvider,
-								retryProviderName,
-							);
-						}
-					}
-				}
-				return buildErrorResult(callError, this.serverName, this.tool.name, provider, providerName);
-			}
-		} catch (connError) {
-			// getConnection() failed — server never connected or connection lost.
-			// This is always worth a reconnect attempt for deferred tools, since the
-			// error ("MCP server not connected") isn't a network error from callTool.
-			rethrowIfAborted(connError, signal);
-			if (this.reconnect) {
-				const newConn = await reconnectWithAbort(this.reconnect, signal);
-				if (newConn) {
-					try {
-						const result = await callTool(newConn, this.tool.name, args, { signal });
-						return buildResult(
-							result,
-							this.serverName,
-							this.tool.name,
-							newConn._source?.provider ?? provider,
-							newConn._source?.providerName ?? providerName,
-						);
-					} catch (retryError) {
-						rethrowIfAborted(retryError, signal);
-						return buildErrorResult(retryError, this.serverName, this.tool.name, provider, providerName);
-					}
-				}
-			}
-			return buildErrorResult(connError, this.serverName, this.tool.name, provider, providerName);
+		} finally {
+			progress?.close();
 		}
 	}
 }

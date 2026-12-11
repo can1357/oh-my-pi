@@ -9,18 +9,14 @@ export function isRemoteMountPath(absolutePath: string): boolean {
 	return absolutePath.startsWith(REMOTE_MOUNT_PREFIX);
 }
 export function isNotFoundError(error: unknown): boolean {
-	if (!error || typeof error !== "object") return false;
-	const code = (error as { code?: string }).code;
+	const code = (error as { code?: string } | null | undefined)?.code;
 	return code === "ENOENT" || code === "ENOTDIR";
 }
 /** Per-execute memo of suffix-glob lookups; `null` records a confirmed miss. */
 export type SuffixMatchCache = Map<string, { absolutePath: string; displayPath: string } | null>;
 /**
- * Memoized {@link findUniqueWorkspaceSuffix} for a single read call. A missing
- * path with archive/sqlite extensions probes the workspace once per stage
- * (archive candidates, sqlite candidates, plain path) — each glob carries a
- * 5s timeout, so repeated lookups of the same string stack into a long
- * stall before erroring. The cache collapses repeats within one execute().
+ * Memoized {@link findUniqueWorkspaceSuffix} for a single read call: a missing path probes the workspace once
+ * per stage (archive, sqlite, plain), and each glob carries a 5s timeout, so repeats would stack into a stall.
  */
 export async function findSuffixMatchCached(
 	session: ToolSession,

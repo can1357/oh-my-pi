@@ -1,3 +1,4 @@
+import { segmentGraphemes } from "../graphemes";
 import {
 	BufferLine,
 	type BufferState,
@@ -8,13 +9,13 @@ import {
 	sharedBlankCell,
 } from "./buffer";
 
-const segmenter = new Intl.Segmenter();
-
 /** Construction options supported by the headless virtual terminal. */
 export interface TerminalOptions {
 	cols?: number;
 	rows?: number;
 	scrollback?: number;
+	/** Treat `\n` as `\r\n`, as xterm does: output that no PTY line discipline translated starts each line at column 0. */
+	convertEol?: boolean;
 	allowProposedApi?: boolean;
 	disableStdin?: boolean;
 }
@@ -96,6 +97,7 @@ export class Terminal {
 	readonly modes: TerminalModes = { applicationCursorKeysMode: false };
 
 	#scrollback: number;
+	readonly #convertEol: boolean;
 	#normal: BufferState;
 	#alternate: BufferState;
 	#active: BufferState;
@@ -125,6 +127,7 @@ export class Terminal {
 		this.cols = Math.max(2, Math.floor(options.cols ?? 80));
 		this.rows = Math.max(1, Math.floor(options.rows ?? 24));
 		this.#scrollback = Math.max(0, Math.floor(options.scrollback ?? 1_000));
+		this.#convertEol = options.convertEol ?? false;
 		this.#scrollBottom = this.rows - 1;
 		this.#normal = createState(this.cols, this.rows);
 		this.#alternate = createState(this.cols, this.rows);
@@ -147,6 +150,19 @@ export class Terminal {
 		const text = typeof data === "string" ? data : this.#decoder.decode(data, { stream: true });
 		this.#parse(text);
 		if (callback) queueMicrotask(callback);
+	}
+
+	/**
+	 * Drops the normal buffer's scrollback rows, leaving the screen, the cursor and the parser
+	 * mid-sequence as they are. Not in xterm: a reader that copies rows out as they scroll off the
+	 * screen calls it to keep the buffer from trimming rows it has not read.
+	 */
+	discardScrollback(): void {
+		const normal = this.#normal;
+		if (normal.baseY === 0) return;
+		normal.lines = normal.lines.slice(normal.baseY);
+		normal.baseY = 0;
+		normal.viewportY = 0;
 	}
 
 	/** Changes the terminal grid and reflows wrapped normal-buffer lines. */
@@ -254,7 +270,7 @@ export class Terminal {
 			while (clusterEnd < end && !(text.charCodeAt(clusterEnd) < 0x80 && text.charCodeAt(clusterEnd - 1) < 0x80)) {
 				clusterEnd++;
 			}
-			for (const part of segmenter.segment(text.slice(index, clusterEnd))) this.#print(part.segment);
+			for (const part of segmentGraphemes(text.slice(index, clusterEnd))) this.#print(part.segment);
 			index = clusterEnd;
 		}
 	}
@@ -274,6 +290,7 @@ export class Terminal {
 			case "\n":
 			case "\v":
 			case "\f":
+				if (this.#convertEol) this.#active.cursorX = 0;
 				this.#lineFeed(false);
 				break;
 			case "\r":
@@ -319,17 +336,38 @@ export class Terminal {
 		}
 	}
 
+	/**
+	 * Dispatches a CSI sequence on its whole identifier (private prefix,
+	 * intermediates, final), dropping the ones without a handler as xterm does:
+	 * `CSI < u` pops the kitty keyboard stack rather than restoring the cursor,
+	 * `CSI > 4;1 m` sets modifyOtherKeys rather than SGR, and `CSI 0 SP q` sets
+	 * the cursor shape rather than anything this buffer models.
+	 */
 	#handleCsi(raw: string, final: string): void {
-		const privateMode = raw.startsWith("?");
-		const greater = raw.startsWith(">");
-		const body = privateMode || greater ? raw.slice(1) : raw;
-		const params =
-			parseCsiParams(body) ??
-			body
-				.replaceAll(":", ";")
-				.split(";")
-				.map(value => (value === "" ? 0 : Number(value)));
+		const marker = raw.charCodeAt(0);
+		// `<`, `=`, `>`, `?` open a private sequence family.
+		const prefixed = marker >= 0x3c && marker <= 0x3f;
+		// Null when intermediates or a misplaced private marker follow the parameters.
+		const params = parseCsiParams(prefixed ? raw.slice(1) : raw);
+		if (!params) return;
 		const first = params[0] ?? 0;
+		if (prefixed) {
+			if (marker !== 0x3f) return;
+			switch (final) {
+				case "h":
+				case "l":
+					this.#setModes(params, true, final === "h");
+					break;
+				// DECSED/DECSEL: no cell is ever protected, so selective erase is plain erase.
+				case "J":
+					this.#eraseDisplay(first);
+					break;
+				case "K":
+					this.#eraseLine(first);
+					break;
+			}
+			return;
+		}
 		const amount = Math.max(1, first);
 		switch (final) {
 			case "A":
@@ -399,7 +437,7 @@ export class Terminal {
 				this.#setRendition(params);
 				break;
 			case "r":
-				if (!privateMode) this.#setScrollRegion(params);
+				this.#setScrollRegion(params);
 				break;
 			case "s":
 				this.#saveCursor();
@@ -409,14 +447,13 @@ export class Terminal {
 				break;
 			case "h":
 			case "l":
-				this.#setModes(params, privateMode, final === "h");
+				this.#setModes(params, false, final === "h");
 				break;
 			case "n":
-				if (!privateMode && first === 6)
-					this.#emitData(`\x1b[${this.#active.cursorY + 1};${this.#active.cursorX + 1}R`);
+				if (first === 6) this.#emitData(`\x1b[${this.#active.cursorY + 1};${this.#active.cursorX + 1}R`);
 				break;
 			case "c":
-				if (!greater) this.#emitData("\x1b[?1;2c");
+				this.#emitData("\x1b[?1;2c");
 				break;
 		}
 	}

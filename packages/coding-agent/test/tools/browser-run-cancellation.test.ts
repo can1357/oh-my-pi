@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
-import * as fs from "node:fs/promises";
 import { postmortem, TempDir } from "@oh-my-pi/pi-utils";
+import { indirectEval } from "../../src/eval/js/shared/indirect-eval";
 import { JsRuntime, type RuntimeHooks } from "../../src/eval/js/shared/runtime";
 import {
 	bindRunFacade,
@@ -12,6 +12,8 @@ import {
 	withBrowserPromiseCombinatorTracking,
 } from "../../src/tools/run-scope";
 import { ToolAbortError } from "../../src/tools/tool-errors";
+import { rejectionOf } from "../helpers/rejection";
+import { pendingElement } from "../../src/tools/browser/tab-arguments";
 
 const runScopeModuleUrl = new URL("../../src/tools/run-scope.ts", import.meta.url).href;
 
@@ -31,110 +33,112 @@ async function collectUnhandledRejections(action: () => void | Promise<void>): P
 	}
 }
 
-describe("browser run cancellation", () => {
-	beforeEach(() => {
-		vi.useFakeTimers();
-	});
+function runFixture() {
+	const owner = {};
+	const controller = new AbortController();
+	const failure = new Error("browser failure");
+	const ended = postmortem.markExpectedCleanupError(new Error("browser run ended"));
+	const reports: unknown[] = [];
+	const report = (reason: unknown) => {
+		reports.push(reason);
+	};
+	const bind = <T extends object>(facade: T, onRejection = report) =>
+		bindRunFacade(facade, controller.signal, owner, onRejection);
+	return {
+		owner,
+		ended,
+		failure,
+		signal: controller.signal,
+		abort: () => controller.abort(ended),
+		bind,
+		reports,
+		facade: bind({
+			async fail() {
+				throw failure;
+			},
+			async ok() {
+				return "ok";
+			},
+		}),
+		track: (action: () => Promise<void>, onRejection = report) =>
+			withBrowserPromiseCombinatorTracking(owner, onRejection, action),
+	};
+}
 
-	afterEach(() => {
-		vi.useRealTimers();
-	});
+function element(pending: Promise<string>) {
+	return {
+		// oxlint-disable-next-line unicorn/no-thenable -- models Puppeteer's awaitable element handle
+		then: pending.then.bind(pending),
+		click: async () => "clicked",
+	};
+}
+
+function combine(name: "all" | "race" | "any", values: Iterable<unknown>): Promise<unknown> {
+	const method: (values: Iterable<unknown>) => Promise<unknown> = Promise[name];
+	return method.call(Promise, values);
+}
+
+async function subprocess(script: string) {
+	const proc = Bun.spawn([process.execPath, "-e", script], { cwd: process.cwd(), stdout: "pipe", stderr: "pipe" });
+	const [exit, stdout, stderr] = await Promise.all([
+		proc.exited,
+		new Response(proc.stdout).text(),
+		new Response(proc.stderr).text(),
+	]);
+	return { exit, stdout, stderr };
+}
+
+describe("browser run cancellation", () => {
+	beforeEach(() => vi.useFakeTimers());
+	afterEach(() => vi.useRealTimers());
 
 	it("returns the same promise while preserving awaited rejection", async () => {
-		const rejection = new Error("browser run ended");
-		const promise = Promise.reject(rejection);
-
-		const handled = markHandled(promise);
-
-		expect(handled).toBe(promise);
-		await expect(handled).rejects.toBe(rejection);
+		const reason = new Error("browser run ended");
+		const promise = Promise.reject(reason);
+		expect(markHandled(promise)).toBe(promise);
+		await expect(promise).rejects.toBe(reason);
 	});
 
-	it("resolves run-scoped wait when the run is not aborted", async () => {
-		const controller = new AbortController();
-
-		const wait = waitForRun(25, controller.signal);
+	it("resolves a run-scoped delay and rejects an invalid wait input", async () => {
+		const { signal } = runFixture();
+		const wait = waitForRun(25, signal);
 		vi.advanceTimersByTime(25);
-
 		await expect(wait).resolves.toBeUndefined();
-	});
-
-	it("rejects run-scoped wait when the run aborts mid-sleep", async () => {
-		const controller = new AbortController();
-		const wait = waitForRun(1000, controller.signal);
-
-		controller.abort(new Error("browser run ended"));
-
-		await expect(wait).rejects.toThrow("browser run ended");
-	});
-
-	it("resolves wait(predicate) with the first truthy value", async () => {
-		vi.useRealTimers();
-		const controller = new AbortController();
-		let calls = 0;
-
-		const wait = waitForRun(() => (++calls >= 3 ? "ready" : null), controller.signal, { interval: 10 });
-
-		await expect(wait).resolves.toBe("ready");
-		expect(calls).toBe(3);
-	});
-
-	it("fails wait(predicate) with a named timeout error instead of stalling", async () => {
-		vi.useRealTimers();
-		const controller = new AbortController();
-
-		const wait = waitForRun(() => false, controller.signal, { timeout: 50, interval: 10 });
-
-		await expect(wait).rejects.toThrow("wait(predicate) timed out after 50ms");
-	});
-
-	it("rejects wait(predicate) when the run aborts mid-poll", async () => {
-		vi.useRealTimers();
-		const controller = new AbortController();
-
-		const wait = waitForRun(() => false, controller.signal, { timeout: 5000 });
-		controller.abort(new Error("browser run ended"));
-
-		await expect(wait).rejects.toThrow("browser run ended");
-	});
-
-	it("rejects wait() input that is neither milliseconds nor a predicate", async () => {
-		const controller = new AbortController();
-
-		await expect(waitForRun("soon" as never, controller.signal)).rejects.toThrow(
+		await expect(waitForRun("soon" as never, signal)).rejects.toThrow(
 			"wait(...) expects milliseconds (number) or a predicate function to poll",
 		);
 	});
 
-	it("does not emit unhandledRejection for an unawaited wait aborted by run teardown", async () => {
-		const controller = new AbortController();
-
-		const reasons = await collectUnhandledRejections(async () => {
-			void waitForRun(1000, controller.signal);
-			controller.abort(postmortem.markExpectedCleanupError(new Error("browser run ended")));
-		});
-
-		expect(reasons).toEqual([]);
+	it.each(["delay", "predicate"])("rejects wait mid-%s when cancelled", async what => {
+		vi.useRealTimers();
+		const run = runFixture();
+		const wait = waitForRun(what === "delay" ? 1000 : () => false, run.signal);
+		run.abort();
+		await expect(wait).rejects.toThrow("browser run ended");
 	});
 
-	it("does not emit unhandledRejection when an unawaited facade method settles after abort", async () => {
-		const controller = new AbortController();
-		const deferred = Promise.withResolvers<string>();
-		const facade = bindRunFacade(
-			{
-				readTitle(): Promise<string> {
-					return deferred.promise;
-				},
-			},
-			controller.signal,
-		);
-
-		const reasons = await collectUnhandledRejections(async () => {
-			void facade.readTitle();
-			controller.abort(postmortem.markExpectedCleanupError(new Error("browser run ended")));
-			deferred.resolve("late title");
+	it("wait(predicate) polls for the first truthy value and times out with a named error otherwise", async () => {
+		vi.useRealTimers();
+		const { signal } = runFixture();
+		let polls = 0;
+		const result = await waitForRun(() => ++polls === 3 && "ready", signal, { interval: 10 });
+		expect(result).toBe("ready");
+		expect(polls).toBe(3);
+		expect(await rejectionOf(waitForRun(() => false, signal, { timeout: 50, interval: 10 }))).toMatchObject({
+			message: expect.stringContaining("wait(predicate) timed out after 50ms"),
 		});
+	});
 
+	it("never emits unhandledRejection for floated work aborted by teardown", async () => {
+		const run = runFixture();
+		const title = Promise.withResolvers<string>();
+		const facade = run.bind({ title: () => title.promise });
+		const reasons = await collectUnhandledRejections(() => {
+			void waitForRun(1000, run.signal);
+			void facade.title();
+			run.abort();
+			title.resolve("late title");
+		});
 		expect(reasons).toEqual([]);
 	});
 
@@ -162,314 +166,286 @@ describe("browser run cancellation", () => {
 		).toBe(true);
 	});
 
+	it("claims a non-Error rejection, which has no stack to attribute, for the active run", () => {
+		// Before: left unclaimed, it ended the tab worker or the host process.
+		expect(isBrowserRunOwnedRejection({ message: "m" }, {}, "browser-run-run-1.js")).toBe(true);
+	});
+
 	it("keeps a later cause-wrapped rejection on the fatal path", async () => {
 		vi.useRealTimers();
-		const script = `
+		const { exit, stderr } = await subprocess(`
+			import { postmortem } from "@oh-my-pi/pi-utils";
 			import { markBrowserRunRejection } from ${JSON.stringify(runScopeModuleUrl)};
-
+			postmortem.installProcessHandlers();
 			const browserFailure = new Error("browser failure");
 			markBrowserRunRejection(browserFailure, {});
 			Promise.reject(new Error("unrelated fatal", { cause: browserFailure }));
-			await Promise.resolve();
-		`;
-		const proc = Bun.spawn([process.execPath, "-e", script], {
-			cwd: process.cwd(),
-			stdout: "pipe",
-			stderr: "pipe",
-		});
-		const [exitCode, stderr] = await Promise.all([proc.exited, new Response(proc.stderr).text()]);
-
-		expect(exitCode).toBe(1);
+		`);
+		expect(exit).toBe(1);
 		expect(stderr).toContain("[Unhandled Rejection] Error: unrelated fatal");
 	});
 
-	it("preserves a browser rejection marker through native await", async () => {
-		const owner = {};
-		const browserFailure = new Error("browser failed");
-		const facade = bindRunFacade(
-			{
-				fail(): Promise<never> {
-					return Promise.reject(browserFailure);
-				},
-			},
-			new AbortController().signal,
-			owner,
-		);
+	it.each(["native", "async facade", "combinator"])(
+		"keeps the browser rejection marker through %s await",
+		async kind => {
+			vi.useRealTimers();
+			const run = runFixture();
+			const plain = run.bind({ fail: () => Promise.reject(run.failure) });
+			const check = async () => {
+				const job =
+					kind === "combinator"
+						? Promise.all([plain.fail()]) // oxlint-disable-line unicorn/no-single-promise-in-promise-methods -- exercises tracked Promise.all
+						: kind === "async facade"
+							? run.facade.fail()
+							: plain.fail();
+				const reason = await rejectionOf(job);
+				expect(reason).toBe(run.failure);
+				expect(isBrowserRunRejection(reason, run.owner)).toBe(true);
+			};
+			if (kind === "native") await check();
+			else await run.track(check);
+			await Bun.sleep(0);
+			expect(run.reports).toEqual([]);
+		},
+	);
 
-		let caught: unknown;
-		try {
-			await (async () => await facade.fail())();
-		} catch (error) {
-			caught = error;
-		}
-
-		expect(caught).toBe(browserFailure);
-		expect(isBrowserRunRejection(caught, owner)).toBe(true);
+	it("keeps awaitable handle methods and cancels a pending await on teardown", async () => {
+		const run = runFixture();
+		const delayed = Promise.withResolvers<string>();
+		const facade = run.bind({ ref: () => element(delayed.promise) });
+		expect(await facade.ref().click()).toBe("clicked");
+		const received: unknown[] = [];
+		const pending = facade.ref().then(value => received.push(value));
+		run.abort();
+		delayed.resolve("element");
+		await expect(pending).rejects.toThrow();
+		expect(received).toEqual([]);
 	});
 
-	it("reports user rethrows from native browser-promise combinators", async () => {
-		vi.useRealTimers();
-		for (const name of ["all", "race", "allSettled", "any"] as const) {
-			const owner = {};
-			const browserFailure = new Error(`${name} browser failure`);
-			const floatingRejections: unknown[] = [];
-			const facade = bindRunFacade(
-				{
-					fail(): Promise<never> {
-						return Promise.reject(browserFailure);
-					},
-				},
-				new AbortController().signal,
-				owner,
-				reason => floatingRejections.push(reason),
-			);
-			const originalCombinator = Promise[name];
-
-			await withBrowserPromiseCombinatorTracking(
-				owner,
-				reason => floatingRejections.push(reason),
-				async () => {
-					// oxlint-disable unicorn/no-single-promise-in-promise-methods -- the combinators themselves are under test
-					const combined =
-						name === "all"
-							? Promise.all([facade.fail()])
-							: name === "race"
-								? Promise.race([facade.fail()])
-								: name === "allSettled"
-									? Promise.allSettled([facade.fail()]).then(results => {
-											const [first] = results;
-											if (first?.status === "rejected") throw first.reason;
-										})
-									: Promise.any([facade.fail()]);
-					void combined.catch(reason => {
-						throw reason;
-					});
-					// oxlint-enable unicorn/no-single-promise-in-promise-methods
-					await Bun.sleep(20);
-				},
-			);
-
-			if (name === "any") {
-				expect(floatingRejections).toHaveLength(1);
-				expect(floatingRejections[0]).toBeInstanceOf(AggregateError);
-				expect((floatingRejections[0] as AggregateError).errors).toEqual([browserFailure]);
-			} else {
-				expect(floatingRejections).toEqual([browserFailure]);
-			}
-			expect(Promise[name]).toBe(originalCombinator);
-		}
+	it("keeps a pending tab.id(n) element's methods on the run's tab (issue #22073)", async () => {
+		const run = runFixture();
+		const button = { click: async () => "clicked" };
+		const tab = run.bind({ id: (_n: number) => pendingElement(Promise.resolve(button)) });
+		expect(await tab.id(1).click()).toBe("clicked");
+		expect(await tab.id(1)).toBe(button);
 	});
 
-	it("preserves native await through a tracked browser-promise combinator", async () => {
-		vi.useRealTimers();
-		const owner = {};
-		const browserFailure = new Error("browser failed");
-		const floatingRejections: unknown[] = [];
-		const facade = bindRunFacade(
-			{
-				fail(): Promise<never> {
-					return Promise.reject(browserFailure);
-				},
-			},
-			new AbortController().signal,
-			owner,
-			reason => floatingRejections.push(reason),
-		);
-
-		let caught: unknown;
-		await withBrowserPromiseCombinatorTracking(
-			owner,
-			reason => floatingRejections.push(reason),
-			async () => {
-				try {
-					// oxlint-disable-next-line unicorn/no-single-promise-in-promise-methods -- the tracked combinator is under test
-					await Promise.all([facade.fail()]);
-				} catch (error) {
-					caught = error;
-				}
-				await Bun.sleep(10);
-			},
-		);
-
-		expect(caught).toBe(browserFailure);
-		expect(floatingRejections).toEqual([]);
-	});
-
-	it("keeps a real worker alive after floating browser and continuation rejections", async () => {
-		vi.useRealTimers();
-		using workerDir = TempDir.createSync("@omp-browser-rejections-");
-		const workerPath = workerDir.join("worker.ts");
-		await Bun.write(
-			workerPath,
-			`
-				import {
-					bindRunFacade,
-					installBrowserWorkerRejectionGuard,
-				} from ${JSON.stringify(runScopeModuleUrl)};
-
-				const failures = [];
-				const uninstall = installBrowserWorkerRejectionGuard(reason => {
-					failures.push(reason instanceof Error ? reason.message : String(reason));
-					return true;
-				});
-				const facade = bindRunFacade(
-					{
-						waitForResponse() {
-							return Promise.reject(new Error("browser timeout"));
-						},
-						title() {
-							return Promise.resolve("ready");
-						},
-					},
-					new AbortController().signal,
-					{},
-				);
-				void (async () => {
-					await facade.waitForResponse();
-				})();
-				void facade.title().then(() => {
-					throw new Error("continuation failed");
-				});
-				setTimeout(() => {
-					uninstall();
-					postMessage({ alive: true, failures });
-				}, 50);
-			`,
-		);
-		try {
-			const script = `
-				const worker = new Worker(${JSON.stringify(workerPath)}, { type: "module" });
-				const done = Promise.withResolvers();
-				worker.onmessage = event => done.resolve(event.data);
-				worker.onerror = event => done.reject(new Error(event.message));
-				try {
-					const result = await Promise.race([
-						done.promise,
-						Bun.sleep(1000).then(() => {
-							throw new Error("worker timed out");
-						}),
-					]);
-					console.log(JSON.stringify(result));
-				} finally {
-					await worker.terminate();
-				}
-			`;
-			const proc = Bun.spawn([process.execPath, "-e", script], {
-				cwd: process.cwd(),
-				stdout: "pipe",
-				stderr: "pipe",
-			});
-			const [exitCode, stdout, stderr] = await Promise.all([
-				proc.exited,
-				new Response(proc.stdout).text(),
-				new Response(proc.stderr).text(),
-			]);
-
-			expect(exitCode, stderr).toBe(0);
-			expect(stdout).toContain("browser timeout");
-			expect(stdout).toContain("continuation failed");
-		} finally {
-			await fs.rm(workerPath, { force: true });
-		}
-	});
-
-	it("does not mark errors thrown by user continuations", async () => {
-		const owner = {};
-		const continuationFailure = new Error("continuation failed");
-		const floatingRejections: unknown[] = [];
-		const facade = bindRunFacade(
-			{
-				ok: async (): Promise<string> => "ok",
-			},
-			new AbortController().signal,
-			owner,
-			reason => floatingRejections.push(reason),
-		);
-
-		const root = facade.ok();
-		expect(root).toBeInstanceOf(Promise);
-		expect(Object.getPrototypeOf(root)).toBe(Promise.prototype);
-		const continuation = root.then(() => {
-			throw continuationFailure;
+	it("keeps native promises recognizable without exposing a frozen browser constructor to a sibling", async () => {
+		const release = Promise.withResolvers<void>();
+		const work = (async () => "complete")();
+		const browserRun = runFixture().track(async () => {
+			class BrowserSubclass<T> extends Promise<T> {}
+			Object.freeze(Promise);
+			expect(work instanceof Promise).toBe(true);
+			expect(work instanceof BrowserSubclass).toBe(false);
+			await release.promise;
 		});
-
-		await expect(continuation).rejects.toBe(continuationFailure);
-		expect(isBrowserRunRejection(continuationFailure, owner)).toBe(false);
-		expect(floatingRejections).toEqual([]);
+		try {
+			expect(Object.isFrozen(Promise)).toBe(false);
+			expect(Promise.resolve(work)).toBe(work);
+		} finally {
+			release.resolve();
+			await browserRun;
+		}
 	});
 
-	it("reports unhandled errors from then, catch, and finally continuations", async () => {
-		vi.useRealTimers();
-		const owner = {};
-		const floatingRejections: unknown[] = [];
-		const facade = bindRunFacade(
-			{
-				fail: async (): Promise<never> => {
-					throw new Error("browser failure");
-				},
-				ok: async (): Promise<string> => "ok",
-			},
-			new AbortController().signal,
-			owner,
-			reason => floatingRejections.push(reason),
-		);
+	it("gives an object that inherits from the global its own Promise during a browser run", async () => {
+		const NativePromise = Promise;
+		class LocalPromise<T> extends NativePromise<T> {}
+		const release = Promise.withResolvers<void>();
+		let insideRun: object = {};
+		const browserRun = runFixture().track(async () => {
+			const own = Promise;
+			insideRun = Object.assign(Object.create(globalThis), { Promise: LocalPromise });
+			expect(Promise).toBe(own);
+			await release.promise;
+		});
+		try {
+			const outsideRun = Object.assign(Object.create(globalThis), { Promise: LocalPromise });
+			expect(Promise).toBe(NativePromise);
+			for (const local of [insideRun, outsideRun]) {
+				expect(Object.getOwnPropertyDescriptor(local, "Promise")?.value).toBe(LocalPromise);
+			}
+		} finally {
+			release.resolve();
+			await browserRun;
+		}
+		expect(Promise).toBe(NativePromise);
+	});
 
+	it("keeps a second browser run on its own Promise while an earlier run that froze and replaced its own is open", async () => {
+		vi.useRealTimers();
+		const NativePromise = Promise;
+		const first = runFixture();
+		const second = runFixture();
+		const firstConstructors = Promise.withResolvers<PromiseConstructor[]>();
+		const releaseFirst = Promise.withResolvers<void>();
+		const firstRun = first.track(async () => {
+			const own = Promise;
+			Object.freeze(Promise);
+			// Guest cells run through indirect eval, where a bare assignment reaches the global's setter.
+			indirectEval("Promise = class Replaced extends Promise {}");
+			firstConstructors.resolve([own, Promise]);
+			await releaseFirst.promise;
+		});
+		const reported = Promise.withResolvers<unknown>();
+		const facade = second.bind({ fail: () => Promise.reject(second.failure) }, reported.resolve);
+		try {
+			const [firstOwn, firstReplaced] = await firstConstructors.promise;
+			expect(firstReplaced).not.toBe(firstOwn);
+			await second.track(async () => {
+				expect([firstOwn, firstReplaced, NativePromise]).not.toContain(Promise);
+				expect(Object.isFrozen(Promise)).toBe(false);
+				// oxlint-disable-next-line unicorn/no-single-promise-in-promise-methods -- the run's own Promise.all is under test
+				void Promise.all([facade.fail()]).catch(reason => {
+					throw reason;
+				});
+				expect(await reported.promise).toBe(second.failure);
+			}, reported.resolve);
+		} finally {
+			releaseFirst.resolve();
+			await firstRun;
+		}
+		expect(first.reports).toEqual([]);
+		expect(Promise).toBe(NativePromise);
+		expect(Object.isFrozen(Promise)).toBe(false);
+	});
+
+	it.each(["all", "race", "allSettled", "any"] as const)(
+		"reports browser errors rethrown through Promise.%s",
+		async name => {
+			vi.useRealTimers();
+			const tracked = Promise.withResolvers<unknown>();
+			const run = runFixture();
+			const facade = run.bind({ fail: () => Promise.reject(run.failure) }, tracked.resolve);
+			const original = Promise[name];
+			await run.track(async () => {
+				const failed = [facade.fail()];
+				const combined =
+					name === "allSettled"
+						? Promise.allSettled(failed).then(([outcome]) => {
+								if (outcome?.status === "rejected") throw outcome.reason;
+							})
+						: combine(name, failed);
+				void combined.catch(reason => {
+					throw reason;
+				});
+				const reason = await tracked.promise;
+				if (name === "any") {
+					expect(reason).toBeInstanceOf(AggregateError);
+					expect((reason as AggregateError).errors).toEqual([run.failure]);
+				} else expect(reason).toBe(run.failure);
+			}, tracked.resolve);
+			expect(Promise[name]).toBe(original);
+		},
+	);
+
+	it.each(["all", "race"] as const)("reports a user rethrow from Promise.%s over an awaitable handle", async name => {
+		vi.useRealTimers();
+		const run = runFixture();
+		const failure = new Error("continuation failure");
+		const reported = Promise.withResolvers<unknown>();
+		const facade = run.bind({ ref: () => element(Promise.resolve("element")) }, reported.resolve);
+		await run.track(async () => {
+			void combine(name, [facade.ref()]).then(() => {
+				throw failure;
+			});
+			expect(await reported.promise).toBe(failure);
+		}, reported.resolve);
+	});
+
+	it("keeps a real worker alive through floated browser and continuation rejections", async () => {
+		vi.useRealTimers();
+		using directory = TempDir.createSync("omp-browser-rejections-");
+		const worker = directory.join("worker.ts");
+		await Bun.write(
+			worker,
+			`
+			import { bindRunFacade, installBrowserWorkerRejectionGuard } from ${JSON.stringify(runScopeModuleUrl)};
+			const failures = [];
+			installBrowserWorkerRejectionGuard(reason => {
+				failures.push(reason.message);
+				if (failures.length === 2) postMessage(failures.sort());
+				return true;
+			});
+			const facade = bindRunFacade({
+				async fail() { throw new Error("browser timeout"); },
+				async title() { return "ready"; },
+			}, new AbortController().signal, {});
+			void (async () => { await facade.fail(); })();
+			void facade.title().then(() => { throw new Error("continuation failed"); });
+		`,
+		);
+		const { exit, stdout, stderr } = await subprocess(`
+			const worker = new Worker(${JSON.stringify(worker)}, { type: "module" });
+			const done = Promise.withResolvers();
+			worker.onmessage = event => done.resolve(event.data);
+			worker.onerror = event => done.reject(new Error(event.message));
+			try {
+				const failures = await Promise.race([done.promise, Bun.sleep(1000).then(() => { throw new Error("worker timed out"); })]);
+				console.log(JSON.stringify(failures));
+			} finally { await worker.terminate(); }
+		`);
+		expect(exit, stderr).toBe(0);
+		expect(JSON.parse(stdout)).toEqual(["browser timeout", "continuation failed"]);
+	});
+
+	it("keeps an awaited continuation's error distinct from a browser rejection", async () => {
+		const run = runFixture();
+		const failure = new Error("continuation failed");
+		const root = run.facade.ok();
+		expect(Object.getPrototypeOf(root)).toBe(Promise.prototype);
+		await expect(
+			root.then(() => {
+				throw failure;
+			}),
+		).rejects.toBe(failure);
+		expect(isBrowserRunRejection(failure, run.owner)).toBe(false);
+		expect(run.reports).toEqual([]);
+	});
+
+	it("reports unhandled errors from then, catch, and finally continuations, including browser rethrows", async () => {
+		vi.useRealTimers();
+		const run = runFixture();
+		const failures = ["catch", "finally", "then"].map(kind => new Error(`${kind} failed`));
+		const done = Promise.withResolvers<void>();
+		const facade = run.bind(
+			{
+				async ok() {
+					return "ok";
+				},
+				async fail() {
+					throw run.failure;
+				},
+			},
+			reason => {
+				run.reports.push(reason);
+				if (run.reports.length === 4) done.resolve();
+			},
+		);
 		void facade.ok().then(() => {
-			throw new Error("then failed");
+			throw failures[2];
 		});
 		void facade.fail().catch(() => {
-			throw new Error("catch failed");
+			throw failures[0];
 		});
 		void facade.ok().finally(() => {
-			throw new Error("finally failed");
+			throw failures[1];
 		});
-		await Bun.sleep(20);
-
-		const messages = floatingRejections
-			.map(reason => (reason instanceof Error ? reason.message : String(reason)))
-			.sort();
-		expect(messages).toEqual(["catch failed", "finally failed", "then failed"]);
-	});
-
-	it("reports a browser error rethrown by a user rejection continuation", async () => {
-		vi.useRealTimers();
-		const owner = {};
-		const browserFailure = new Error("browser failure");
-		const floatingRejections: unknown[] = [];
-		const facade = bindRunFacade(
-			{
-				fail: (): Promise<never> => Promise.reject(browserFailure),
-			},
-			new AbortController().signal,
-			owner,
-			reason => floatingRejections.push(reason),
-		);
-
 		void facade.fail().catch(reason => {
 			throw reason;
 		});
-		await Bun.sleep(20);
-
-		expect(isBrowserRunRejection(browserFailure, owner)).toBe(true);
-		expect(floatingRejections).toEqual([browserFailure]);
+		await done.promise;
+		expect(isBrowserRunRejection(run.failure, run.owner)).toBe(true);
+		expect(new Set(run.reports)).toEqual(new Set([...failures, run.failure]));
 	});
 
-	it("rejects awaited facade method calls that settle after abort", async () => {
-		const controller = new AbortController();
-		const deferred = Promise.withResolvers<string>();
-		const facade = bindRunFacade(
-			{
-				readTitle(): Promise<string> {
-					return deferred.promise;
-				},
-			},
-			controller.signal,
-		);
-
-		const pending = facade.readTitle();
-		controller.abort(new Error("browser run ended"));
-		deferred.resolve("late title");
-
+	it("rejects an awaited facade call even if it settles successfully after cancellation", async () => {
+		const run = runFixture();
+		const title = Promise.withResolvers<string>();
+		const pending = run.bind({ title: () => title.promise }).title();
+		run.abort();
+		title.resolve("late title");
 		await expect(pending).rejects.toBeInstanceOf(ToolAbortError);
 	});
 
@@ -502,7 +478,7 @@ describe("browser run cancellation", () => {
 
 		const run = Promise.race([
 			runtime.run(
-				'try { await wait(60); } catch {} await tab.goto("https://late.example"); display("late display");',
+				'try { await wait(60); } catch {} await tab.goto("https://late.example"); print("late print");',
 				"browser-run-cancellation-test.js",
 				hooks,
 			),

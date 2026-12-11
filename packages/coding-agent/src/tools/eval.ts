@@ -1,77 +1,82 @@
 import { type } from "@oh-my-pi/omptype";
-import type {
-	AgentTool,
-	AgentToolContext,
-	AgentToolResult,
-	AgentToolUpdateCallback,
-	ToolSpeculationPolicy,
-} from "@oh-my-pi/pi-agent-core";
+import type { AgentTool, AgentToolContext, AgentToolResult, AgentToolUpdateCallback } from "@oh-my-pi/pi-agent-core";
 import type { ImageContent, ToolExample } from "@oh-my-pi/pi-ai";
-import { formatBackgroundNotice } from "@oh-my-pi/pi-tui/tools/bash";
-import { parseConfiguredThinkingLevel } from "@oh-my-pi/pi-tui/thinking";
-import { isRecord, prompt } from "@oh-my-pi/pi-utils";
-import { raceJobSettlement, resolveAutoBackgroundWaitMs } from "../async";
+import { formatBackgroundNotice, formatExitCodeNotice, formatTimeoutClampNotice } from "./details/bash";
+import { replaceTabs, truncateToWidth } from "../utils/text-width";
+import { earlierCalls, OBSERVED_BY } from "./earlier-calls";
+import { shortenEmbeddedPaths, TRUNCATE_LENGTHS } from "../utils/render-utils";
+import { parseConfiguredThinkingLevel } from "../thinking/levels";
+import { isRecord, prompt, sanitizeText } from "@oh-my-pi/pi-utils";
+import { deriveEvalJobSlug, raceJobSettlement, resolveAutoBackgroundWaitMs } from "../async";
+import { LineJournal, runJobOutputs } from "../async/job-output";
 import { jsBackend, pythonBackend } from "../eval";
 import type { ExecutorBackend, ExecutorBackendResult } from "../eval/backend";
+import type { EvalDisplayOutput } from "../eval/types";
 import { EVAL_TIMEOUT_PAUSE_OP, EVAL_TIMEOUT_RESUME_OP } from "../eval/bridge-timeout";
 import { IdleTimeout } from "../eval/idle-timeout";
-import { type EvalPreludeDefinition, evalPreludeSummary, getEnabledEvalPreludes } from "../eval/preludes";
-import { prepareEvalSource } from "../eval/input";
+import {
+	evalPreludeSummary,
+	getEnabledEvalPreludes,
+	hasEvalPreludeGuide,
+	noteEvalPreludesNamed,
+} from "../eval/preludes";
+import { type PreparedEvalSource, prepareEvalSource } from "../eval/input";
 import type { BackendProbeOptions } from "../eval/probe";
 import { defaultEvalSessionId } from "../eval/session-id";
-import { EvalShadowCellSession } from "../eval/speculation/cell-session";
-import { runWithEvalShadowCell } from "../eval/speculation/runtime-context";
-import type { EvalCellResult, EvalLanguage, EvalStatusEvent, EvalToolDetails } from "@oh-my-pi/pi-tui/tools/eval";
+import {
+	type EvalCellResult,
+	type EvalLanguage,
+	type EvalStatusEvent,
+	type EvalToolDetails,
+	type EvalViewEntry,
+	recordStatusEvent,
+	type StatusEventLog,
+} from "./details/eval";
 import evalDescription from "../prompts/tools/eval.md" with { type: "text" };
-import evalAgentsTopic from "../prompts/tools/eval-agents.md" with { type: "text" };
-import evalJudgeTopic from "../prompts/tools/eval-judge.md" with { type: "text" };
-import evalHelpersTopic from "../prompts/tools/eval-helpers.md" with { type: "text" };
-import evalCodeModeDescription from "../prompts/tools/eval-code-mode.md" with { type: "text" };
+import evalLogOmittedNotice from "../prompts/tools/eval-log-omitted.md" with { type: "text" };
+import { type EvalToolDescriptionOptions, evalTemplateContext, getEvalDocTopics } from "./eval-doc-topics";
 import {
 	DEFAULT_MAX_BYTES,
+	findColumnCapped,
 	OutputSink,
 	type OutputSummary,
 	TailBuffer,
-	truncateHeadBytes,
-} from "@oh-my-pi/pi-tui/tools/streaming-output";
+	truncateTail,
+} from "./streaming-output";
 import { sessionDelegationBias } from "../task/prompt-policy";
-import { resolveSpawnPolicy } from "../task/spawn-policy";
 import { canSpawnAtDepth } from "../task/types";
-import { webpExclusionForModel } from "@oh-my-pi/pi-tui/chat/image-loading";
+import { webpExclusionForModel } from "../utils/image-input";
 import { formatDimensionNote, resizeImage } from "../utils/image-resize";
 import type { ToolSession } from ".";
 import { truncateForPrompt } from "./approval";
-import { type EvalBackendsAllowance, resolveEvalBackends } from "./eval-backends";
-import { generateCodeModeDeclarations } from "@oh-my-pi/pi-tui/tools/eval-format/code-mode-declarations";
-import { upsertStatusEvent } from "@oh-my-pi/pi-tui/tools/eval";
-import { formatOutputNotice } from "@oh-my-pi/pi-tui/tools/output-meta";
+import { resolveAdvertisedEvalBackends, resolveEvalBackends } from "./eval-backends";
+import { formatOutputNotice } from "./output-meta-format";
 import { resolveOutputMaxColumns, resolveOutputSinkArtifactMaxBytes, resolveOutputSinkHeadBytes } from "./output-meta";
-import { ToolAbortError, throwIfAborted } from "./tool-errors";
+import { ToolAbortError, ToolError, throwIfAborted } from "./tool-errors";
 import { hasWaitTool } from "./wait";
-import { ToolError } from "@oh-my-pi/pi-tui/tools/tool-errors";
 import { toolResult } from "./tool-result";
-import { clampTimeout } from "./tool-timeouts";
+import { clampTimeout, TOOL_TIMEOUTS } from "./tool-timeouts";
+import { docTopicsReadable } from "./doc-topics";
+import { FileChanges } from "./file-changes";
 
-import {
-	cfgEvalAutoBackgroundEnabled,
-	cfgEvalAutoBackgroundThresholdMs,
-	cfgEvalAutoProvision,
-	cfgEvalToolsEnabled,
-} from "../eval/settings";
-import { cfgTaskMaxRecursionDepth } from "../task/settings";
-import { cfgToolsMaxTimeout, cfgToolsSpeculativeExecutionEnabled } from "./settings";
+import { cfgEvalAutoProvision, cfgEvalToolsEnabled } from "../eval/settings";
+import { cfgTaskMaxRecursionDepth, perCallModelEnabled } from "../task/settings";
+import { getPerCallModelAdvertisement } from "../task/model-approval";
+import { shapeToolResult } from "../spotlight";
+import { cfgToolsMaxTimeout } from "./settings";
 
 /** Language tokens the eval tool accepts, in stable display order. */
-export type EvalLanguageToken = "py" | "js";
+type EvalLanguageToken = "py" | "js";
 const EVAL_LANGUAGE_ORDER: readonly EvalLanguageToken[] = ["py", "js"];
-const EVAL_LANGUAGE_RUNTIME: Record<EvalLanguageToken, string> = {
-	py: '"py": Python with IPython-style magics (not IPython)',
-	js: '"js": Bun',
+const EVAL_LANGUAGES: Record<EvalLanguageToken, { runtime: string; name: string }> = {
+	py: { runtime: '"py": Python', name: "Python" },
+	js: { runtime: '"js": Bun', name: "JavaScript" },
 };
-const EVAL_LANGUAGE_NAME: Record<EvalLanguageToken, string> = {
-	py: "Python",
-	js: "JavaScript",
-};
+
+/** Whether a cell of the call read the session archive: the `archive` prelude leaves a status event per call. */
+function readsArchive(details: EvalToolDetails | undefined): boolean {
+	return details?.cells?.some(cell => cell.statusEvents?.some(event => event.op === "archive")) ?? false;
+}
 
 /** Join names as an English "or" list: ["A"]→"A", ["A","B"]→"A or B", 3+→"A, B, or C". */
 function joinWithOr(items: readonly string[]): string {
@@ -81,272 +86,148 @@ function joinWithOr(items: readonly string[]): string {
 }
 
 function describeLanguageField(langs: readonly EvalLanguageToken[]): string {
-	return langs.map(lang => EVAL_LANGUAGE_RUNTIME[lang]).join("; ");
-}
-
-/** One-line discovery summary listing the runtimes available this session. */
-function summarizeEvalLanguages(langs: readonly EvalLanguageToken[]): string {
-	const names = langs.map(lang => EVAL_LANGUAGE_NAME[lang]);
-	const list = names.length > 0 ? joinWithOr(names) : "Python or JavaScript";
-	return `Execute ${list} in persistent kernels; load scripts or install packages`;
-}
-
-/** Resolved-allowance → enabled language tokens, preserving display order. */
-function enabledEvalLanguages(backends: EvalBackendsAllowance): EvalLanguageToken[] {
-	const allowed: Record<EvalLanguageToken, boolean> = {
-		py: backends.python,
-		js: backends.js,
-	};
-	return EVAL_LANGUAGE_ORDER.filter(lang => allowed[lang]);
+	return langs.map(lang => EVAL_LANGUAGES[lang].runtime).join("; ");
 }
 
 const evalCellCommonFields = {
-	code: type("string").describe("Code or standalone % command; top-level await works."),
+	code: type("string").describe("Code or standalone % command."),
 	"title?": type("string").describe("Short transcript label."),
-	"timeout?": type("number").describe("Cell deadline in seconds; 0 disables it."),
+	"timeout?": evalTimeoutSchema(),
 	"reset?": type("boolean").describe("Wipe only this kernel."),
 };
 
-/**
- * Per-call input: a single cell. State persists within a language across
- * separate eval calls and across tool calls, so each call is one logical step
- * and later calls reuse what earlier ones defined. This static schema carries
- * the full language union for typing; {@link buildEvalSchema} narrows the wire
- * copy per session so disabled backends are never advertised to the model.
- */
-export const evalSchema = type({
+function evalTimeoutSchema(maxTimeout?: number) {
+	const { min, max } = TOOL_TIMEOUTS.eval;
+	// The deadline an omitted `timeout` resolves to, after any configured ceiling.
+	const defaultTimeout = clampTimeout("eval", undefined, maxTimeout);
+	const disabled =
+		maxTimeout !== undefined && maxTimeout > 0
+			? `0 means the ceiling. Configured tools.maxTimeout: ${maxTimeout}s (effective ceiling ${clampTimeout("eval", max, maxTimeout)}s).`
+			: "0 disables it.";
+	return type("number").describe(
+		`Cell deadline in seconds (default ${defaultTimeout}); nonzero values clamp to ${min}–${max}; ${disabled}`,
+	);
+}
+
+/** Static schema with the full language union; {@link EvalTool.parameters} narrows the wire copy per session. */
+const evalSchema = type({
 	language: type("'py' | 'js'").describe(describeLanguageField(EVAL_LANGUAGE_ORDER)),
 	...evalCellCommonFields,
 });
 export type EvalToolParams = typeof evalSchema.infer;
-export type EvalCellInput = EvalToolParams;
 
-/**
- * Build a session-scoped copy of the eval schema whose `language` enum and field
- * descriptions advertise only the runtimes enabled for this session. Disabled
- * backends never reach the model: the wire schema, BM25 discovery corpus, and
- * tool description stay in lockstep with {@link resolveEvalBackends}. The static
- * {@link evalSchema} (full union) remains the type-level source of truth.
- */
-function buildEvalSchema(langs: readonly EvalLanguageToken[]): typeof evalSchema {
-	const schema = type({
-		language: type.enumerated(...langs).describe(describeLanguageField(langs)),
-		...evalCellCommonFields,
-	});
-	return schema;
-}
+type EvalProxyExecutor = (
+	params: EvalToolParams,
+	signal?: AbortSignal,
+) => Promise<AgentToolResult<EvalToolDetails | undefined>>;
 
-export type EvalToolResult = {
-	content: Array<{ type: "text"; text: string }>;
-	details: EvalToolDetails | undefined;
-};
-
-export type EvalProxyExecutor = (params: EvalToolParams, signal?: AbortSignal) => Promise<EvalToolResult>;
-
-/** Shared cap for each structured `display()` preview returned by eval. */
-const MAX_DISPLAY_TEXT_BYTES = 8000;
-const DISPLAY_ELISION_RESERVE_BYTES = 64;
+/** Largest pretty view (by `JSON.stringify` length) kept in a cell's details; bigger ones show as text only. */
+const MAX_VIEW_JSON_CHARS = 32 * 1024;
+/** Pretty views' total `JSON.stringify` length kept per cell; the views past it show as text only. */
+const MAX_CELL_VIEW_JSON_CHARS = 256 * 1024;
 /** Minimum spacing between live eval updates; bursts coalesce to one trailing snapshot. */
 const LIVE_UPDATE_INTERVAL_MS = 50;
 
-interface FormattedDisplayJson {
-	fullText: string;
-	previewText: string;
-	detailsValue: unknown;
-	/** Full value must be mirrored to the output artifact; `detailsValue` holds only a preview. */
-	spillFullValue: boolean;
-}
-
-/**
- * Format one structured `display()` value for the model text and the tool
- * `details`. The model-visible preview is always capped at
- * {@link MAX_DISPLAY_TEXT_BYTES}. When the value exceeds that cap, the full
- * value is retained in `details` only if `canSpill` is false (no persistence,
- * so nothing to bloat); otherwise `details` keeps a bounded metadata object and
- * the caller mirrors the full value to the session output artifact.
- */
-function formatDisplayJson(value: unknown, canSpill: boolean): FormattedDisplayJson {
-	let fullText: string;
-	try {
-		fullText = JSON.stringify(value, null, 2) ?? String(value);
-	} catch {
-		fullText = String(value);
-	}
-	const totalBytes = Buffer.byteLength(fullText, "utf-8");
-	if (totalBytes <= MAX_DISPLAY_TEXT_BYTES) {
-		return { fullText, previewText: fullText, detailsValue: value, spillFullValue: false };
-	}
-
-	const head = truncateHeadBytes(fullText, MAX_DISPLAY_TEXT_BYTES - DISPLAY_ELISION_RESERVE_BYTES);
-	const previewText = `${head.text}\n[…${fullText.length - head.text.length}ch elided…]`;
-	// Without an artifact to mirror into, keep the full value in details: there
-	// is no session JSONL to bloat, and discarding it would strand large
-	// displays from SDK consumers that read `details.jsonOutputs`.
-	if (!canSpill) {
-		return { fullText, previewText, detailsValue: value, spillFullValue: false };
-	}
-	return {
-		fullText,
-		previewText,
-		detailsValue: {
-			preview: previewText,
-			truncated: true,
-			totalBytes,
-		},
-		spillFullValue: true,
-	};
-}
-
-export interface EvalToolDescriptionOptions {
-	py?: boolean;
-	js?: boolean;
-	/**
-	 * Parent spawn policy (`getSessionSpawns`). `true`/omitted means unrestricted,
-	 * `false`/`""` hides `agent()`, and a comma list drives the advertised default.
-	 */
-	spawns?: boolean | string | null;
-	/** Advertise auto-backgrounding of long-running cells in the tool prompt. */
-	autoBackgroundEnabled?: boolean;
-	/** Advertise `@tool` / `tool(fn)` and the `tools` spawn option (`eval.tools.enabled`). */
-	evalTools?: boolean;
-	/** Push `workpool()` as the default for independent items (model delegation bias `eager`). Default: true. */
-	eagerDelegation?: boolean;
-	/** Point blocked callers at the `wait` tool; false when the session lacks it (subagents). Default: true. */
-	waitTool?: boolean;
-	/** Enabled preludes; each becomes an `xd://eval/<name>` doc topic. */
-	preludes?: readonly Pick<EvalPreludeDefinition, "name" | "documentation">[];
-	/**
-	 * Inline every doc topic instead of linking `xd://eval/<topic>`. Required
-	 * when the session cannot `read` (the only transport for topic docs).
-	 */
-	inlineTopics?: boolean;
-	/** Whether missing runtimes and environments may be provisioned automatically. */
-	autoProvision?: boolean;
-}
-
-function evalTemplateContext(options: EvalToolDescriptionOptions) {
-	const spawnPolicy = resolveSpawnPolicy(options.spawns ?? true);
-	return {
-		py: options.py ?? true,
-		js: options.js ?? true,
-		evalTools: options.evalTools ?? true,
-		eagerDelegation: options.eagerDelegation ?? true,
-		waitTool: options.waitTool ?? true,
-		autoBackgroundEnabled: options.autoBackgroundEnabled ?? false,
-		spawns: spawnPolicy.enabled,
-		spawnDefaultAgent: spawnPolicy.defaultAgent,
-		spawnAllowedAgentsText: spawnPolicy.allowedPromptText,
-		autoProvision: options.autoProvision ?? true,
-	};
-}
-
-/**
- * On-demand eval docs (`topic → markdown`) served at `xd://eval/<topic>`:
- * `judge` (including completion), `helpers`, `agents` (when spawning is allowed),
- * and one per enabled prelude.
- */
-export function getEvalDocTopics(options: EvalToolDescriptionOptions = {}): Record<string, string> {
-	const context = evalTemplateContext(options);
-	const topics: Record<string, string> = {
-		judge: prompt.render(evalJudgeTopic, context),
-		helpers: prompt.render(evalHelpersTopic, context),
-	};
-	if (context.spawns) topics.agents = prompt.render(evalAgentsTopic, context);
-	for (const prelude of options.preludes ?? []) {
-		const doc = prelude.documentation.trim();
-		if (doc) topics[prelude.name] = doc;
-	}
-	return topics;
-}
-
-/** Model-facing eval description: core kernel surface plus one pointer per doc topic. */
+/** Model-facing eval description: core kernel surface plus one pointer per linked doc topic. */
 export function getEvalToolDescription(options: EvalToolDescriptionOptions = {}): string {
 	const preludes: { name: string; summary: string }[] = [];
-	for (const prelude of options.preludes ?? []) {
+	const firstCallPreludes: { name: string; summary: string }[] = [];
+	// An inline listing needs both each summary and its full topic. Read live documentation
+	// (e.g. computer's act helpers) once, not separately for the two render paths.
+	const definitions: EvalToolDescriptionOptions["preludes"] = options.inlineTopics
+		? options.preludes?.map(({ name, documentation, summary }) => ({ name, documentation, summary }))
+		: options.preludes;
+	for (const prelude of definitions ?? []) {
 		const summary = evalPreludeSummary(prelude);
-		if (summary) preludes.push({ name: prelude.name, summary });
+		if (summary === undefined) continue;
+		// Without `read` every topic is inlined in full, so a first-call guide changes nothing there.
+		const firstCall = options.firstCallGuides && !options.inlineTopics && hasEvalPreludeGuide(prelude);
+		(firstCall ? firstCallPreludes : preludes).push({ name: prelude.name, summary });
 	}
-	return prompt.render(evalDescription, {
+	const inlineTopics = options.inlineTopics ? getEvalDocTopics({ ...options, preludes: definitions }) : undefined;
+	const description = prompt.doc(evalDescription, {
 		...evalTemplateContext(options),
 		preludes,
-		inlineTopics: options.inlineTopics ? Object.values(getEvalDocTopics(options)).join("\n\n") : undefined,
+		firstCallPreludes: firstCallPreludes.length > 0 ? firstCallPreludes : undefined,
+		toolNames: options.toolNames,
+		inlineTopics: inlineTopics !== undefined,
 	});
+	for (const name in inlineTopics) description.block("inlineTopics").append(inlineTopics[name]);
+	return description.render();
 }
 
-export interface EvalToolOptions {
-	proxyExecutor?: EvalProxyExecutor;
-}
-
-interface ResolvedBackend {
-	backend: ExecutorBackend;
-	notice?: string;
-}
-
-interface ResolvedEvalCell {
-	index: number;
+/** The single cell an eval call runs, resolved against its backend. */
+interface ResolvedEvalCell extends PreparedEvalSource {
+	toolCallId: string;
 	title?: string;
-	code: string;
 	displayCode: string;
-	environmentChange?: boolean;
-	filename?: string;
-	packages?: string[];
-	environment?: "managed" | "project";
+	/** The cell selects an environment (`%environment` etc.), committed only after success. */
+	environmentChange: boolean;
 	timeoutMs: number;
 	reset: boolean;
-	resolved: ResolvedBackend;
+	backend: ExecutorBackend;
+	/** Timeout-clamp notice prefixed to every frame and the result. */
+	notice: string | undefined;
+	excludeWebP: boolean | undefined;
+	/** Aborts the run when the session tears down its eval executions. */
+	sessionAbort: AbortController;
 }
+
+type JobFrameState = "running" | "completed" | "failed" | "cancelled";
+type EmitUpdate = (text: string, details: EvalToolDetails) => void;
 
 /** Settlement handed from a managed eval job to its foreground waiter. */
 type ManagedEvalJobCompletion =
 	| { kind: "completed"; result: AgentToolResult<EvalToolDetails | undefined> }
 	| { kind: "failed"; error: unknown };
 
-function uniqueEvalLanguages(cells: ResolvedEvalCell[]): EvalLanguage[] {
-	return [...new Set(cells.map(cell => cell.resolved.backend.id))];
-}
-
-function detailsNotice(cells: ResolvedEvalCell[]): string | undefined {
-	const notices = [
-		...new Set(cells.map(cell => cell.resolved.notice).filter((notice): notice is string => Boolean(notice))),
-	];
-	return notices.length > 0 ? notices.join(" ") : undefined;
-}
-
 async function resolveBackend(
 	session: ToolSession,
 	language: EvalLanguage,
-	probeOpts?: BackendProbeOptions,
-): Promise<ResolvedBackend> {
+	probeOpts: BackendProbeOptions,
+): Promise<ExecutorBackend> {
 	const backends = resolveEvalBackends(session);
-	const allowPy = backends.python;
-	const allowJs = backends.js;
-
-	if (language === "python") {
-		if (!allowPy) throw new ToolError("Python backend is disabled (PI_PY=0 or eval.py = false).");
-		const available = await pythonBackend.isAvailable(session, probeOpts);
-		throwIfAborted(probeOpts?.signal);
-		if (!available) {
-			throw new ToolError(
-				allowJs
-					? 'Python backend is unavailable in this session. Pass language: "js" or install the python kernel.'
-					: 'Python backend is unavailable in this session. Install the python kernel to use language: "py".',
-			);
-		}
-		return { backend: pythonBackend };
+	if (language === "js") {
+		if (!backends.js) throw new ToolError("JavaScript backend is disabled (PI_JS=0 or eval.js = false).");
+		return jsBackend;
 	}
-	if (language !== "js") throw new ToolError(`Unsupported eval language: ${String(language)}`);
-	if (!allowJs) throw new ToolError("JavaScript backend is disabled (PI_JS=0 or eval.js = false).");
-	return { backend: jsBackend };
+	if (!backends.python) throw new ToolError("Python backend is disabled (PI_PY=0 or eval.py = false).");
+	const availability = await pythonBackend.checkAvailability(session, probeOpts);
+	throwIfAborted(probeOpts.signal);
+	if (availability.ok) return pythonBackend;
+	const remedy = backends.js
+		? 'Python backend is unavailable in this session. Pass language: "js", or provide a working Python 3.8+ on PATH (or set python.interpreter).'
+		: 'Python backend is unavailable in this session. Provide a working Python 3.8+ on PATH (or set python.interpreter) to use language: "py".';
+	if (!availability.reason) throw new ToolError(remedy);
+	const reason = truncateToWidth(
+		replaceTabs(sanitizeText(shortenEmbeddedPaths(availability.reason))).replaceAll("\n", " "),
+		TRUNCATE_LENGTHS.RECAP,
+	);
+	throw new ToolError(`${remedy}\n${reason}`);
 }
+
 function formatEvalInputLanguage(value: string): string {
 	if (value === "py" || value === "python") return "python";
 	if (value === "js" || value === "javascript") return "javascript";
 	return value;
 }
 
+/** A backend status event with its configured thinking level resolved. */
+function resolveStatusEvent(event: EvalStatusEvent): EvalStatusEvent {
+	const level = event.resolvedThinkingLevel;
+	return {
+		...event,
+		resolvedThinkingLevel: parseConfiguredThinkingLevel(typeof level === "string" ? level : undefined),
+	};
+}
+
 export class EvalTool implements AgentTool<typeof evalSchema> {
 	readonly name = "eval";
 	readonly approval = "exec" as const;
+	readonly loadMode = "essential";
+	readonly label = "Eval";
+	readonly strict = true;
+
 	readonly formatApprovalDetails = (args: unknown): string[] => {
 		const params = isRecord(args) ? args : {};
 		const language =
@@ -354,24 +235,26 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 		const code = typeof params.code === "string" ? params.code : "";
 		return [`Language: ${language}`, `Code:\n${truncateForPrompt(code)}`];
 	};
+
+	readonly intent = (args: Partial<typeof evalSchema.infer>): string | undefined => {
+		const title = typeof args.title === "string" ? args.title : undefined;
+		const language = typeof args.language === "string" ? formatEvalInputLanguage(args.language) : "javascript";
+		return title || `running ${language}`;
+	};
+
+	/** One-line discovery summary listing the runtimes available this session. */
 	get summary(): string {
-		return summarizeEvalLanguages(this.#enabledLanguages());
+		const names = this.#enabledLanguages().map(lang => EVAL_LANGUAGES[lang].name);
+		return names.length > 0
+			? `Execute ${joinWithOr(names)} in persistent kernels; load scripts or install packages`
+			: "No eval runtimes are currently available";
 	}
 
-	supportsCodeModeTransport(): boolean {
-		return this.#enabledLanguages().includes("js");
-	}
-	readonly loadMode = "essential";
-	readonly label = "Eval";
 	get description(): string {
-		const base = getEvalToolDescription(this.#descriptionOptions());
-		return this.#codeModeDescription(base) ?? base;
+		return getEvalToolDescription(this.#descriptionOptions());
 	}
 
-	/**
-	 * `xd://eval/<topic>` docs follow the live prelude set so a prelude announced
-	 * by the mid-session notice is readable before the description catches up.
-	 */
+	/** `help://eval/<topic>` docs follow the live prelude set, so a newly announced prelude is readable at once. */
 	docTopics(): Record<string, string> {
 		return getEvalDocTopics({
 			...this.#descriptionOptions(),
@@ -379,61 +262,40 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 		});
 	}
 
-	/**
-	 * Session state feeding the description. Preludes come from the advertised
-	 * snapshot, not the live set, so toggles never rewrite the cached tool prefix.
-	 */
+	/** Description inputs; preludes come from the advertised snapshot so toggles never rewrite the cached tool prefix. */
 	#descriptionOptions(): EvalToolDescriptionOptions {
 		const session = this.session;
 		if (!session) return {};
-		const backends = resolveEvalBackends(session);
+		const backends = resolveAdvertisedEvalBackends(session);
 		const depthAllowsSpawning = canSpawnAtDepth(
 			cfgTaskMaxRecursionDepth.get(session.settings),
 			session.taskDepth ?? 0,
 		);
+		const perCallModel = perCallModelEnabled(session.settings, "eval");
+		const perCallModelAdvertisement =
+			session.advertisedPerCallModel?.() ??
+			(perCallModel
+				? getPerCallModelAdvertisement(session.settings, session.getActiveModel?.(), session.modelRegistry)
+				: undefined);
 		return {
 			py: backends.python,
 			js: backends.js,
 			spawns: depthAllowsSpawning ? (session.getSessionSpawns?.() ?? "*") : false,
-			autoBackgroundEnabled: cfgEvalAutoBackgroundEnabled.get(session.settings),
+			timedPromotion: session.timedPromotion !== false,
 			evalTools: cfgEvalToolsEnabled.get(session.settings),
 			eagerDelegation: sessionDelegationBias(session) === "eager",
 			waitTool: hasWaitTool(session),
-			preludes: this.#advertisedPreludes(session),
-			inlineTopics: session.isToolActive?.("read") === false,
+			preludes: session.getAdvertisedEvalPreludes?.() ?? getEnabledEvalPreludes(session.getEvalPreludes?.() ?? []),
+			inlineTopics: !docTopicsReadable(session),
+			firstCallGuides: session.noteEvalPreludeCall !== undefined,
 			autoProvision: cfgEvalAutoProvision.get(session.settings),
+			perCallModel,
+			perCallModelAdvertisement,
+			toolNames: session.getAdvertisedEvalToolNames?.(),
+			maxTimeout: cfgToolsMaxTimeout.get(session.settings),
 		};
 	}
 
-	/** Frozen advertised snapshot; sessions without a snapshot owner advertise the live set. */
-	#advertisedPreludes(session: ToolSession): readonly EvalPreludeDefinition[] {
-		return session.getAdvertisedEvalPreludes?.() ?? getEnabledEvalPreludes(session.getEvalPreludes?.() ?? []);
-	}
-
-	/**
-	 * Codex Code Mode advertisement, pulled from the session's applied direct
-	 * partition on every read so the declarations can never advertise a tool the
-	 * model can already call directly (a plan-mode transport `write`), nor drift
-	 * from the active model or tool registry.
-	 */
-	#codeModeDescription(baseDescription: string): string | undefined {
-		const session = this.session;
-		const directToolNames = session?.getCodeModeDirectToolNames?.();
-		if (!session || !directToolNames) return undefined;
-		const direct = new Set(directToolNames);
-		const declarations = generateCodeModeDeclarations(
-			(session.getEvalBridgeToolNames?.() ?? [...(session.toolRegistry?.keys() ?? [])]).flatMap(name => {
-				if (direct.has(name)) return [];
-				const tool = session.toolRegistry?.get(name);
-				return tool ? [{ name, parameters: (tool as { parameters?: unknown }).parameters }] : [];
-			}),
-		);
-		const preludeDeclarations = this.#advertisedPreludes(session)
-			.map(definition => definition.codeModeDeclarations?.trim())
-			.filter((declaration): declaration is string => Boolean(declaration))
-			.join("\n\n");
-		return prompt.render(evalCodeModeDescription, { baseDescription, declarations, preludeDeclarations });
-	}
 	/** Only syntax not obvious from the field schema; filtered by enabled language. */
 	static readonly #examples: readonly ToolExample<typeof evalSchema.infer>[] = [
 		{
@@ -445,731 +307,614 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 		const langs = new Set(this.#enabledLanguages());
 		return EvalTool.#examples.filter(ex => "call" in ex && langs.has(ex.call.language));
 	}
+
+	/** Session-scoped schema advertising only the enabled runtimes and the configured timeout ceiling. */
 	get parameters(): typeof evalSchema {
 		const langs = this.#enabledLanguages();
-		if (langs.length === 0 || langs.length === EVAL_LANGUAGE_ORDER.length) return evalSchema;
-		const key = langs.join(",");
-		if (this.#paramsKey !== key) {
-			this.#cachedParams = buildEvalSchema(langs);
+		const maxTimeout = this.session ? cfgToolsMaxTimeout.get(this.session.settings) : undefined;
+		if (langs.length === EVAL_LANGUAGE_ORDER.length && !maxTimeout) return evalSchema;
+		const key = `${langs.join(",")}:${maxTimeout ?? 0}`;
+		if (this.#paramsKey !== key || !this.#cachedParams) {
+			this.#cachedParams = type({
+				language: type.enumerated(...langs).describe(describeLanguageField(langs)),
+				...evalCellCommonFields,
+				"timeout?": evalTimeoutSchema(maxTimeout),
+			});
 			this.#paramsKey = key;
 		}
-		return this.#cachedParams ?? evalSchema;
+		return this.#cachedParams;
 	}
-	readonly concurrency = "exclusive";
-	readonly strict = true;
-	readonly intent = (args: Partial<typeof evalSchema.infer>): string | undefined => {
-		const title = typeof args.title === "string" ? args.title : undefined;
-		const language = typeof args.language === "string" ? formatEvalInputLanguage(args.language) : "javascript";
-		return title || `running ${language}`;
-	};
 
-	readonly speculation: ToolSpeculationPolicy = {
-		stream: {
-			open: async context => {
-				if (!this.session) return undefined;
-				// The coordinator also exists for `task.speculativeLaunch`; eval shadows
-				// belong to the read/eval speculation slice only.
-				if (!cfgToolsSpeculativeExecutionEnabled.get(this.session.settings)) return undefined;
-				if (cfgEvalAutoBackgroundEnabled.get(this.session.settings)) return undefined;
-				const parentToolCallId = context.parentToolCallId;
-				const cell = new EvalShadowCellSession({
-					coordinator: context.coordinator,
-					parentToolCallId,
-					session: this.session,
-					cwd: this.session.cwd,
-					sessionId: this.session.getEvalSessionId?.() ?? defaultEvalSessionId(this.session),
-					kernelOwnerId: this.session.getEvalKernelOwnerId?.() ?? undefined,
-					onDiscard: () => {
-						if (this.#shadowCells.get(parentToolCallId) === cell) this.#shadowCells.delete(parentToolCallId);
-					},
-				});
-				this.#shadowCells.set(parentToolCallId, cell);
-				return cell;
-			},
-		},
-	};
 	readonly #proxyExecutor?: EvalProxyExecutor;
-
 	#paramsKey?: string;
 	#cachedParams?: typeof evalSchema;
-	readonly #shadowCells = new Map<string, EvalShadowCellSession>();
 	readonly #environmentModes: Partial<Record<EvalLanguage, "managed" | "project">> = {};
 
 	/**
 	 * Languages enabled for this session, in display order. Detached tools (no
-	 * session) fall back to the shipped defaults (py/js; rb/jl are opt-in).
+	 * session) fall back to the shipped defaults (py/js). Synchronous reads use
+	 * only definitive memoized probes, never blocking runtime discovery.
 	 */
 	#enabledLanguages(): EvalLanguageToken[] {
-		return this.session ? enabledEvalLanguages(resolveEvalBackends(this.session)) : ["py", "js"];
+		if (!this.session) return ["py", "js"];
+		const backends = resolveAdvertisedEvalBackends(this.session);
+		return EVAL_LANGUAGE_ORDER.filter(lang => (lang === "py" ? backends.python : backends.js));
 	}
 
 	constructor(
 		private readonly session: ToolSession | null,
-		options?: EvalToolOptions,
+		options?: { proxyExecutor?: EvalProxyExecutor },
 	) {
 		this.#proxyExecutor = options?.proxyExecutor;
 	}
 
 	async execute(
-		_toolCallId: string,
+		toolCallId: string,
 		params: typeof evalSchema.infer,
 		signal?: AbortSignal,
 		onUpdate?: AgentToolUpdateCallback,
 		ctx?: AgentToolContext,
 	): Promise<AgentToolResult<EvalToolDetails | undefined>> {
-		const validated = evalSchema(params);
-		if (validated instanceof type.errors) {
-			throw new ToolError(`Validation failed for tool "eval": ${validated.summary}`);
-		}
-		params = validated;
-
-		const shadowCell = this.#shadowCells.get(_toolCallId);
-		this.#shadowCells.delete(_toolCallId);
-		if (this.#proxyExecutor) {
-			return this.#proxyExecutor(params, signal);
-		}
-
-		if (!this.session) {
-			throw new ToolError("Eval tool requires a session when not using proxy executor");
-		}
-		const session = this.session;
-		const excludeWebP = webpExclusionForModel(session.getActiveModel?.());
-
-		const cellLanguage: EvalLanguage = params.language === "py" ? "python" : params.language;
-		// Bound backend discovery by the eval cell's own timeout and abort signal:
-		// the cell IdleTimeout is armed only later in #runCells, so a hung runtime
-		// probe would otherwise wedge the whole turn (issue #9466).
-		const cellTimeoutMs =
-			params.timeout === 0
-				? 0
-				: clampTimeout("eval", params.timeout, cfgToolsMaxTimeout.get(session.settings)) * 1000;
-		const resolved = await resolveBackend(session, cellLanguage, { signal, timeoutMs: cellTimeoutMs });
-		const source = await prepareEvalSource(params, session, signal);
-		if (shadowCell && (source.filename || source.packages?.length || source.environment)) {
-			await shadowCell.discard("file-backed or environment-changing eval requires authoritative execution");
-		}
-		const cells: ResolvedEvalCell[] = [
+		// Like a shell command, a cell follows the batch's earlier writes; it also follows earlier cells, since one
+		// kernel runs one foreground cell at a time in the order the model wrote them.
+		const earlier = earlierCalls(ctx, signal, call => call.name === "eval" || OBSERVED_BY.exec(call));
+		if (earlier) await earlier;
+		const result = await this.#execute(toolCallId, params, signal, onUpdate, ctx);
+		if (!this.session) return result;
+		// Output shaped by the session's Spotlight experiment no longer matches the sink's line ranges.
+		return shapeToolResult(
+			this.session,
+			toolCallId,
 			{
-				index: 0,
-				title: params.title,
-				...source,
-				displayCode: params.code,
-				environmentChange: source.environment !== undefined,
-				environment:
-					source.environment ?? (this.#environmentModes[cellLanguage] === "project" ? "project" : undefined),
-				timeoutMs: cellTimeoutMs,
-				reset: params.reset ?? false,
-				resolved,
+				tool: "eval",
+				command: params.code,
+				source: params.code,
+				exitCode: result.isError ? 1 : 0,
+				archive: readsArchive(result.details),
 			},
-		];
-		const languages = uniqueEvalLanguages(cells);
-		const notice = detailsNotice(cells);
+			result,
+			signal,
+			{ dropTruncation: true },
+		);
+	}
+
+	async #execute(
+		toolCallId: string,
+		input: typeof evalSchema.infer,
+		signal?: AbortSignal,
+		onUpdate?: AgentToolUpdateCallback,
+		ctx?: AgentToolContext,
+	): Promise<AgentToolResult<EvalToolDetails | undefined>> {
+		const params = evalSchema(input);
+		if (params instanceof type.errors) {
+			throw new ToolError(`Validation failed for tool "eval": ${params.summary}`);
+		}
+		if (this.#proxyExecutor) return this.#proxyExecutor(params, signal);
+		const session = this.session;
+		if (!session) throw new ToolError("Eval tool requires a session when not using proxy executor");
+
+		noteEvalPreludesNamed(params.code, params.language, session);
+		const excludeWebP = webpExclusionForModel(session.getActiveModel?.());
+		const language: EvalLanguage = params.language === "py" ? "python" : params.language;
+		// Bound backend discovery by the cell timeout too: a hung probe would otherwise wedge the turn (#9466).
+		// `timeout: 0` disables the deadline unless a positive `tools.maxTimeout` caps it (#21164).
+		const maxTimeout = cfgToolsMaxTimeout.get(session.settings);
+		const timeoutSec =
+			params.timeout === 0 && !(maxTimeout > 0)
+				? 0
+				: clampTimeout("eval", params.timeout === 0 ? maxTimeout : params.timeout, maxTimeout);
+		const notice =
+			params.timeout !== undefined && params.timeout !== timeoutSec
+				? formatTimeoutClampNotice(params.timeout, timeoutSec)
+				: undefined;
+		if (notice) {
+			onUpdate?.({
+				content: [{ type: "text", text: notice }],
+				details: { language, languages: [language], notice },
+			});
+		}
+		const backend = await resolveBackend(session, language, { signal, timeoutMs: timeoutSec * 1000 });
+		const source = await prepareEvalSource(params, session, signal);
 		const sessionAbortController = new AbortController();
-		const emitToolUpdate = onUpdate
-			? (text: string, details: EvalToolDetails): void => {
-					onUpdate({ content: [{ type: "text", text }], details });
-				}
+		const cell: ResolvedEvalCell = {
+			toolCallId,
+			title: params.title,
+			...source,
+			displayCode: params.code,
+			environmentChange: source.environment !== undefined,
+			environment: source.environment ?? (this.#environmentModes[language] === "project" ? "project" : undefined),
+			timeoutMs: timeoutSec * 1000,
+			reset: params.reset ?? false,
+			backend,
+			notice,
+			excludeWebP,
+			sessionAbort: sessionAbortController,
+		};
+		const emitToolUpdate: EmitUpdate | undefined = onUpdate
+			? (text, details) => onUpdate({ content: [{ type: "text", text }], details })
 			: undefined;
-		const run = async (
+		const run = (
 			runSignal: AbortSignal | undefined,
-			emitUpdate: ((text: string, details: EvalToolDetails) => void) | undefined,
+			emitUpdate: EmitUpdate | undefined,
+			foreground: () => boolean,
+			journal?: LineJournal,
 		): Promise<AgentToolResult<EvalToolDetails | undefined>> => {
-			// Re-check the retained namespace against the streamed planning snapshot:
-			// timers, background work, or concurrent session users may have changed
-			// it after the speculative children started. On mismatch the children
-			// were projected from stale state, so discard the session and run the
-			// cell without it (claims then miss and execution is ordinary).
-			let activeShadowCell = shadowCell;
-			const snapshotToken = shadowCell?.snapshotToken;
-			if (shadowCell && snapshotToken) {
-				const tokenIsPython = snapshotToken.language === "py";
-				let current = tokenIsPython === (cellLanguage === "python");
-				if (current) {
-					current = await shadowCell.verifySnapshotCurrent().catch(() => false);
-				}
-				if (!current) {
-					await shadowCell.discard("retained eval state changed after shadow planning").catch(() => undefined);
-					activeShadowCell = undefined;
-				}
-			}
-			const execution = runWithEvalShadowCell(activeShadowCell, () =>
-				this.#runCells({
-					session,
-					cells,
-					languages,
-					notice,
-					excludeWebP,
-					signal: runSignal,
-					sessionAbortController,
-					emitUpdate,
-				}),
-			);
+			const execution = this.#runCell(session, cell, runSignal, emitUpdate, foreground, journal);
 			return session.trackEvalExecution?.(execution, sessionAbortController) ?? execution;
 		};
 
 		const autoBgManager = session.asyncJobManager;
-		// At the running-job cap, fall through to direct foreground execution
-		// instead of failing every eval call until a slot frees up.
-		if (!cfgEvalAutoBackgroundEnabled.get(session.settings) || !autoBgManager || autoBgManager.atCapacity) {
-			return await run(signal, emitToolUpdate);
+		// At the running-job cap, run in the foreground instead of failing until a slot frees up.
+		if (!autoBgManager || autoBgManager.atCapacity) {
+			return await run(signal, emitToolUpdate, () => true);
 		}
 
-		const thresholdMs = Math.max(0, Math.floor(cfgEvalAutoBackgroundThresholdMs.get(session.settings)));
-		// The wait budget mirrors #runCells' clamped cell timeout. The cell budget
-		// is runtime work (it pauses across agent()/tool bridge calls), so a cell
-		// can legitimately outlive it in wall time — exactly the case
-		// backgrounding exists for.
-		const clampedCellTimeoutSec =
-			cells[0].timeoutMs === 0
-				? undefined
-				: clampTimeout("eval", cells[0].timeoutMs / 1000, cfgToolsMaxTimeout.get(session.settings));
-		const autoBackgroundWaitMs = resolveAutoBackgroundWaitMs(
-			thresholdMs,
-			clampedCellTimeoutSec === undefined ? undefined : clampedCellTimeoutSec * 1000,
-		);
-		const startBackgrounded = autoBackgroundWaitMs === 0;
+		// The cell budget pauses across bridge calls, so a cell may outlive it in wall time.
+		const deadlineSec = timeoutSec === 0 ? undefined : timeoutSec;
+		const foregroundWaitMs =
+			session.timedPromotion !== false
+				? resolveAutoBackgroundWaitMs(deadlineSec === undefined ? undefined : deadlineSec * 1000)
+				: undefined;
 
 		const rawLabel = params.title?.trim() || params.code.trim().split("\n", 1)[0] || "eval cell";
 		const label = rawLabel.length > 120 ? `${rawLabel.slice(0, 117)}...` : rawLabel;
 
-		let latestText = "";
+		let latestText = notice ?? "";
 		let latestDetails: EvalToolDetails | undefined;
-		let forwardUpdates = !startBackgrounded;
+		let backgrounded = false;
 		const completion = Promise.withResolvers<ManagedEvalJobCompletion>();
+		const journal = new LineJournal();
 
 		const jobId = autoBgManager.register(
 			"eval",
 			label,
 			async ({ jobId, signal: runSignal, reportProgress }) => {
+				const asyncState = (state: JobFrameState) => ({ state, jobId, type: "eval" }) as const;
+				// Backgrounded frames carry `details.async` and omit replies (the call already drew them).
+				const showJobFrame = (text: string, details: EvalToolDetails | undefined, state: JobFrameState) => {
+					if (backgrounded) emitToolUpdate?.(text, { ...details, replies: undefined, async: asyncState(state) });
+				};
 				try {
-					const result = await run(runSignal, (text, details) => {
-						latestText = text;
-						latestDetails = details;
-						void reportProgress(text, { async: { state: "running", jobId, type: "eval" } });
-						if (forwardUpdates) emitToolUpdate?.(text, details);
-					});
+					const result = await run(
+						runSignal,
+						(text, details) => {
+							latestText = text;
+							latestDetails = details;
+							void reportProgress(text, { async: asyncState("running") });
+							if (backgrounded) showJobFrame(text, details, "running");
+							else emitToolUpdate?.(text, details);
+						},
+						() => !backgrounded,
+						journal,
+					);
 					const finalText =
 						(result.content.find(block => block.type === "text")?.text ?? "") +
 						formatOutputNotice(result.details?.meta);
 					latestText = finalText;
 					latestDetails = result.details;
-					// Hand the full result (images included) to the foreground waiter
-					// before deciding the job's terminal state.
+					// Hand the full result (images included) to the foreground waiter first.
 					completion.resolve({ kind: "completed", result });
-					if (result.isError === true) {
-						// A failed, cancelled, or timed-out cell is a completed execution
-						// that errored. Re-enter the failure path so the job manager
-						// records it as failed and delivers the error text.
-						throw new ToolError(finalText || "Eval cell failed");
-					}
-					await reportProgress(finalText, {
-						...result.details,
-						async: { state: "completed", jobId, type: "eval" },
-					});
+					// An errored cell re-enters the failure path so the job manager records it as failed.
+					if (result.isError === true) throw new ToolError(finalText || "Eval cell failed");
+					showJobFrame(finalText, result.details, "completed");
+					await reportProgress(finalText, { ...result.details, async: asyncState("completed") });
 					return finalText;
 				} catch (error) {
 					const message = error instanceof Error ? error.message : String(error);
 					latestText = message;
+					const settledCellStatus = runSignal.aborted ? ("pending" as const) : ("error" as const);
+					const failedDetails = latestDetails?.cells?.some(cell => cell.status === "running")
+						? {
+								...latestDetails,
+								cells: latestDetails.cells.map(cell =>
+									cell.status === "running" ? { ...cell, status: settledCellStatus } : cell,
+								),
+							}
+						: latestDetails;
+					latestDetails = failedDetails;
 					completion.resolve({ kind: "failed", error });
-					await reportProgress(message, {
-						...latestDetails,
-						async: { state: "failed", jobId, type: "eval" },
-					});
+					showJobFrame(message, failedDetails, runSignal.aborted ? "cancelled" : "failed");
+					await reportProgress(message, { ...failedDetails, async: asyncState("failed") });
 					throw error;
+				} finally {
+					journal.end();
 				}
 			},
-			{ ownerId: session.getAgentId?.() ?? undefined, foreground: !startBackgrounded },
+			{
+				slug: deriveEvalJobSlug(params.title, language),
+				origin: "eval",
+				outputs: runJobOutputs(journal, undefined, ctx?.toolSecrets?.sanitizeText),
+				ownerId: session.getAgentId?.() ?? undefined,
+				foreground: true,
+				intent: session.getToolCallIntent?.(toolCallId),
+			},
 		);
 
-		const backgroundStartResult = (extraNotice?: string) =>
-			this.#buildBackgroundStartResult(
-				jobId,
-				cells,
-				languages,
-				notice,
-				latestText,
-				latestDetails,
-				clampedCellTimeoutSec,
-				extraNotice,
-			);
-		if (startBackgrounded) {
-			return backgroundStartResult();
-		}
-		// The job was registered as foreground-backed: hidden from listings and
-		// delivery-suppressed until backgroundJob() promotes it, so a cell
-		// finishing within the wait never surfaces as a background job.
+		const backgroundStartResult = (reason?: string) =>
+			buildBackgroundStartResult(jobId, cell, latestText, latestDetails, deadlineSec, reason);
+		// Foreground-backed jobs stay hidden and undelivered until backgroundJob() promotes them.
 		const waitResult = await raceJobSettlement(
 			completion.promise,
-			autoBackgroundWaitMs,
+			foregroundWaitMs,
 			signal,
 			ctx?.toolCall?.steeringSignal,
 		);
-		if (waitResult.kind === "completed") {
-			autoBgManager.releaseForegroundJob(jobId);
-			return waitResult.result;
+		// A detaching interrupt (`detachTools`) asks a backgroundable cell to keep
+		// running: the detach and the hard abort land in the same tick, so the wait can
+		// still report the abort. The request decides, not which signal won the race.
+		const detachRequested = ctx?.toolCall?.detachSignal?.aborted === true;
+		switch (waitResult.kind) {
+			case "completed":
+				autoBgManager.releaseForegroundJob(jobId);
+				return waitResult.result;
+			case "failed":
+				autoBgManager.releaseForegroundJob(jobId);
+				throw waitResult.error;
+			case "aborted":
+				if (!detachRequested) {
+					autoBgManager.cancel(jobId);
+					autoBgManager.releaseForegroundJob(jobId);
+					throw new ToolAbortError(latestText || "Eval cell aborted");
+				}
 		}
-		if (waitResult.kind === "failed") {
-			autoBgManager.releaseForegroundJob(jobId);
-			throw waitResult.error;
-		}
-		if (waitResult.kind === "aborted") {
-			autoBgManager.cancel(jobId);
-			autoBgManager.releaseForegroundJob(jobId);
-			throw new ToolAbortError(latestText || "Eval cell aborted");
-		}
-		forwardUpdates = false;
-		autoBgManager.backgroundJob(jobId);
-		// "steer": a queued user/peer message arrived mid-wait — background the
-		// cell (it keeps running) so the message injects promptly.
-		const steerNotice =
-			waitResult.kind === "steer"
-				? "Backgrounded early to handle an incoming message; the cell keeps running."
-				: undefined;
-		return backgroundStartResult(steerNotice);
+		backgrounded = true;
+		autoBgManager.backgroundJob(jobId, { foregroundWindowSpent: waitResult.kind === "elapsed" && !detachRequested });
+		// "steer": a queued message arrived mid-wait; background the cell so it injects promptly.
+		return backgroundStartResult(waitResult.kind === "steer" || detachRequested ? "incoming message" : undefined);
 	}
 
 	/**
-	 * Tool result returned when a cell converts into a background job: the live
-	 * output tail plus the background notice stating the cell's deadline
-	 * (`timeoutSec`, `undefined` when disabled), with details carrying the running
-	 * cell snapshot and the async job marker the transcript renderer keys on.
+	 * Execute the resolved cell against its backend, streaming tail/detail updates through
+	 * `emitUpdate`. Runs identically in the foreground path and inside a managed background job
+	 * (which passes the job's own signal).
 	 */
-	#buildBackgroundStartResult(
-		jobId: string,
-		cells: ResolvedEvalCell[],
-		languages: EvalLanguage[],
-		notice: string | undefined,
-		previewText: string,
-		latestDetails: EvalToolDetails | undefined,
-		timeoutSec: number | undefined,
-		extraNotice?: string,
-	): AgentToolResult<EvalToolDetails> {
-		// latestDetails snapshots are per-update copies (buildUpdateDetails), so
-		// tagging the async marker on cannot leak into later job progress.
-		const details: EvalToolDetails = latestDetails ?? {
-			language: languages[0],
-			languages,
-			cells: cells.map(cell => ({
-				index: cell.index,
-				title: cell.title,
-				code: cell.displayCode,
-				language: cell.resolved.backend.id,
-				output: previewText,
-				status: "running" as const,
-			})),
+	async #runCell(
+		session: ToolSession,
+		cell: ResolvedEvalCell,
+		signal: AbortSignal | undefined,
+		emitUpdate: EmitUpdate | undefined,
+		/** Whether the call still waits on the cell; `out://` replies are drawn only then. */
+		foreground: () => boolean,
+		journal?: LineJournal,
+	): Promise<AgentToolResult<EvalToolDetails | undefined>> {
+		const { backend, notice, excludeWebP } = cell;
+		if (signal?.aborted) throw new ToolAbortError();
+		session.assertEvalExecutionAllowed?.();
+
+		const languages = [backend.id];
+		const tailBuffer = new TailBuffer(DEFAULT_MAX_BYTES * 2);
+		const shellNotices: string[] = [];
+		const images: ImageContent[] = [];
+		const replies: string[] = [];
+		const cellResult: EvalCellResult = {
+			index: 0,
+			title: cell.title,
+			code: cell.displayCode,
+			language: backend.id,
+			output: "",
+			status: "running",
 		};
-		if (notice) details.notice ??= notice;
-		details.async = { state: "running", jobId, type: "eval" };
-		const lines: string[] = [];
-		const trimmedPreview = previewText.trimEnd();
-		if (trimmedPreview.length > 0) {
-			lines.push(trimmedPreview, "");
-		}
-		if (extraNotice) {
-			lines.push(extraNotice, "");
-		}
-		lines.push(formatBackgroundNotice(jobId, timeoutSec));
-		return { content: [{ type: "text", text: lines.join("\n") }], details };
-	}
-
-	/**
-	 * Execute the resolved cells against their backends, streaming tail/detail
-	 * updates through `emitUpdate`. Runs identically in the foreground path and
-	 * inside a managed background job (which passes the job's own signal).
-	 */
-	async #runCells(options: {
-		session: ToolSession;
-		cells: ResolvedEvalCell[];
-		languages: EvalLanguage[];
-		notice: string | undefined;
-		excludeWebP: boolean | undefined;
-		signal: AbortSignal | undefined;
-		sessionAbortController: AbortController;
-		emitUpdate?: (text: string, details: EvalToolDetails) => void;
-	}): Promise<AgentToolResult<EvalToolDetails | undefined>> {
-		const { session, cells, languages, notice, excludeWebP, signal, sessionAbortController, emitUpdate } = options;
-		let outputSink: OutputSink | undefined;
-		let outputSummary: OutputSummary | undefined;
-		let outputDumped = false;
+		// Live output of the running cell: the last `liveChars` UTF-16 units of `tailBuffer`, sliced on emit.
+		let liveChars: number | undefined = 0;
 		let updateTimer: NodeJS.Timeout | undefined;
-		const finalizeOutput = async (): Promise<OutputSummary | undefined> => {
-			if (outputDumped || !outputSink) return outputSummary;
-			outputSummary = await outputSink.dump();
-			outputDumped = true;
-			return outputSummary;
-		};
-		try {
-			if (signal?.aborted) {
-				throw new ToolAbortError();
-			}
-			session.assertEvalExecutionAllowed?.();
 
-			const tailBuffer = new TailBuffer(DEFAULT_MAX_BYTES * 2);
-			const jsonOutputs: unknown[] = [];
-			const images: ImageContent[] = [];
-			const statusEvents: EvalStatusEvent[] = [];
-			// Oversized displays land in `jsonOutputs` as bounded previews and stream
-			// their full value to the output artifact. Until the artifact write is
-			// confirmed (see `commitDisplaySpills`), the full value is kept here so a
-			// silently failed spill can restore it instead of stranding it.
-			const spilledDisplays: Array<{ index: number; fullValue: unknown }> = [];
-			const commitDisplaySpills = (summary: OutputSummary | undefined): void => {
-				if (spilledDisplays.length === 0) return;
-				// Artifact persistence confirmed: keep the bounded preview. Otherwise
-				// restore the full value so `details` never points at an artifact that
-				// was never (fully) written — including one the size cap cut, whose
-				// elided middle may have held the spilled value.
-				if (summary?.artifactId !== undefined && !summary.artifactElidedBytes) {
-					spilledDisplays.length = 0;
-					return;
-				}
-				for (const spill of spilledDisplays) {
-					jsonOutputs[spill.index] = spill.fullValue;
-				}
-				spilledDisplays.length = 0;
-			};
-
-			const cellResults: EvalCellResult[] = cells.map(cell => ({
-				index: cell.index,
-				title: cell.title,
-				code: cell.displayCode,
-				language: cell.resolved.backend.id,
-				output: "",
-				status: "pending",
-			}));
-			const cellOutputs: string[] = [];
-			// The cell currently inside backend.execute(). Streamed stdout is
-			// appended to its rendered `output` live so a long-running cell (e.g. a
-			// sleep loop) shows progress instead of nothing until it returns. Its
-			// live output is the suffix of the aggregate `tailBuffer` streamed since
-			// the cell started (`chars` UTF-16 units), sliced only when an update is
-			// emitted; on completion the authoritative `cellResult.output` (below)
-			// overwrites this live tail.
-			let activeLiveCell: { result: EvalCellResult; chars: number } | undefined;
-
-			const buildUpdateDetails = (): EvalToolDetails => {
-				const details: EvalToolDetails = {
-					language: languages[0],
-					languages,
-					cells: cellResults.map(cell => ({
-						...cell,
-						statusEvents: cell.statusEvents ? [...cell.statusEvents] : undefined,
-					})),
-				};
-				if (jsonOutputs.length > 0) {
-					details.jsonOutputs = jsonOutputs;
-				}
-				if (images.length > 0) {
-					details.images = images;
-				}
-				if (statusEvents.length > 0) {
-					details.statusEvents = statusEvents;
-				}
-				if (notice) {
-					details.notice = notice;
-				}
-				return details;
-			};
-
-			// Stdout chunks and status events can arrive hundreds of times per
-			// second; each emitted update rebuilds details and re-renders the card.
-			// Coalesce to one trailing update per interval — the snapshot is taken
-			// at flush time, so the newest state wins.
-			const flushUpdate = () => {
-				if (!updateTimer) return;
-				clearTimeout(updateTimer);
-				updateTimer = undefined;
-				const text = tailBuffer.text();
-				if (activeLiveCell) {
-					const { chars } = activeLiveCell;
-					activeLiveCell.result.output = chars >= text.length ? text : text.slice(text.length - chars);
-				}
-				emitUpdate?.(text, buildUpdateDetails());
-			};
-			const pushUpdate = () => {
-				if (!emitUpdate || updateTimer) return;
-				updateTimer = setTimeout(flushUpdate, LIVE_UPDATE_INTERVAL_MS);
-			};
-
-			const sessionFile = session.getSessionFile?.() ?? undefined;
-			const kernelOwnerId = session.getEvalKernelOwnerId?.() ?? undefined;
-			const { path: artifactPath, id: artifactId } = (await session.allocateOutputArtifact?.("eval")) ?? {};
-			session.assertEvalExecutionAllowed?.();
-			outputSink = new OutputSink({
-				artifactPath,
-				artifactId,
-				headBytes: resolveOutputSinkHeadBytes(session.settings),
-				artifactMaxBytes: resolveOutputSinkArtifactMaxBytes(session.settings),
-				maxColumns: resolveOutputMaxColumns(session.settings),
-				onChunk: chunk => {
-					tailBuffer.append(chunk);
-					if (activeLiveCell) activeLiveCell.chars += chunk.length;
-					pushUpdate();
-				},
-			});
-			const sessionId = session.getEvalSessionId?.() ?? defaultEvalSessionId(session);
-
-			for (let i = 0; i < cells.length; i++) {
-				const cell = cells[i];
-				const backend = cell.resolved.backend;
-				// The per-cell `timeout` is a budget on the cell runtime's *own*
-				// work. Host-side waits on `agent()`/`completion()` handles suspend
-				// that budget entirely and restart a fresh timeout window when control
-				// returns to the active backend runtime. Compute, stdout, `log()`/`phase()`, and
-				// ordinary tool calls all count against the budget. The watchdog drives
-				// `combinedSignal`; we pass no wall-clock deadline downstream so the
-				// backends never arm a competing fixed timer.
-				const idleTimeoutMs =
-					cell.timeoutMs === 0
-						? undefined
-						: clampTimeout("eval", cell.timeoutMs / 1000, cfgToolsMaxTimeout.get(session.settings)) * 1000;
-				const idle = idleTimeoutMs === undefined ? undefined : new IdleTimeout(idleTimeoutMs);
-				const combinedSignal =
-					signal && idle
-						? AbortSignal.any([signal, idle.signal, sessionAbortController.signal])
-						: signal
-							? AbortSignal.any([signal, sessionAbortController.signal])
-							: idle
-								? AbortSignal.any([idle.signal, sessionAbortController.signal])
-								: sessionAbortController.signal;
-
-				const cellResult = cellResults[i];
-				cellResult.status = "running";
-				cellResult.output = "";
-				cellResult.statusEvents = undefined;
-				cellResult.exitCode = undefined;
-				cellResult.durationMs = undefined;
-				activeLiveCell = { result: cellResult, chars: 0 };
-				pushUpdate();
-
-				const startTime = Date.now();
-				let result: ExecutorBackendResult;
-				try {
-					result = await backend.execute(cell.code, {
-						cwd: session.cwd,
-						sessionId,
-						sessionFile: sessionFile ?? undefined,
-						kernelOwnerId,
-						signal: combinedSignal,
-						session,
-						idleTimeoutMs,
-						reset: cell.reset,
-						filename: cell.filename,
-						packages: cell.packages,
-						environment: cell.environment,
-						onChunk: chunk => {
-							outputSink!.push(chunk);
-						},
-						onStatus: event => {
-							if (event.op === EVAL_TIMEOUT_PAUSE_OP) {
-								idle?.pause();
-								return;
-							}
-							if (event.op === EVAL_TIMEOUT_RESUME_OP) {
-								idle?.resume();
-								return;
-							}
-							cellResult.statusEvents ??= [];
-							upsertStatusEvent(cellResult.statusEvents, {
-								...event,
-								resolvedThinkingLevel: parseConfiguredThinkingLevel(
-									typeof event.resolvedThinkingLevel === "string" ? event.resolvedThinkingLevel : undefined,
-								),
-							});
-							pushUpdate();
-						},
-					});
-				} finally {
-					idle?.dispose();
-					// Publish the cell's last live state before its final output replaces it.
-					flushUpdate();
-					activeLiveCell = undefined;
-				}
-				const durationMs = Date.now() - startTime;
-
-				const cellStatusEvents: EvalStatusEvent[] = [];
-				const cellDisplayTexts: string[] = [];
-				const cellImageNotes: string[] = [];
-				let cellHasMarkdown = false;
-				for (const output of result.displayOutputs) {
-					if (output.type === "json") {
-						const formatted = formatDisplayJson(output.data, artifactPath !== undefined);
-						const label = `display[${cellDisplayTexts.length + 1}]:\n`;
-						jsonOutputs.push(formatted.detailsValue);
-						cellDisplayTexts.push(`${label}${formatted.previewText}`);
-						if (formatted.spillFullValue) {
-							spilledDisplays.push({ index: jsonOutputs.length - 1, fullValue: output.data });
-							outputSink.push(`${label}${formatted.fullText}\n`, {
-								inline: `${label}${formatted.previewText}\n`,
-								emitInline: false,
-							});
-						}
-					}
-					if (output.type === "image") {
-						// Computer frames have a matching native input coordinate space. Generic
-						// display resizing must not change it; provider-boundary safety still applies.
-						if (output.detail === "original") {
-							images.push(output);
-							continue;
-						}
-						const resized = await resizeImage(output, { excludeWebP });
-						const data = resized.data;
-						const image: ImageContent = {
-							type: "image",
-							data,
-							mimeType: resized.mimeType,
-							...(output.detail === undefined ? {} : { detail: output.detail }),
-							// Remote references are valid only while the bytes remain unchanged.
-							...(data === output.data && resized.mimeType === output.mimeType
-								? { url: output.url, providerFile: output.providerFile }
-								: {}),
-						};
-						images.push(image);
-						const dimensionNote = formatDimensionNote(resized);
-						if (dimensionNote) {
-							cellImageNotes.push(`display image ${cellImageNotes.length + 1}: ${dimensionNote}`);
-						}
-					}
-					if (output.type === "status") {
-						const event: EvalStatusEvent = {
-							...output.event,
-							resolvedThinkingLevel: parseConfiguredThinkingLevel(
-								typeof output.event.resolvedThinkingLevel === "string"
-									? output.event.resolvedThinkingLevel
-									: undefined,
-							),
-						};
-						upsertStatusEvent(statusEvents, event);
-						upsertStatusEvent(cellStatusEvents, event);
-					}
-					if (output.type === "markdown") {
-						cellHasMarkdown = true;
-					}
-				}
-
-				const runtimeOutput = result.output.trim();
-				const stdoutTrimmed =
-					cell.environmentChange && result.exitCode === 0
-						? `${runtimeOutput ? `${runtimeOutput}\n` : ""}Eval environment: ${cell.environment}.`
-						: runtimeOutput;
-				const imageText = cellImageNotes.join("\n");
-				const displayText = cellDisplayTexts.join("\n\n");
-				const visibleDisplayText =
-					displayText && imageText ? `${displayText}\n\n${imageText}` : displayText || imageText;
-				const cellOutput =
-					stdoutTrimmed && visibleDisplayText
-						? `${stdoutTrimmed}\n\n${visibleDisplayText}`
-						: stdoutTrimmed || visibleDisplayText;
-				cellResult.output = cellOutput;
-				cellResult.exitCode = result.exitCode;
-				cellResult.durationMs = durationMs;
-				cellResult.statusEvents = cellStatusEvents.length > 0 ? cellStatusEvents : undefined;
-				cellResult.hasMarkdown = cellHasMarkdown || undefined;
-
-				if (cellOutput) {
-					cellOutputs.push(cellOutput);
-					tailBuffer.append(cellOutput);
-				}
-
-				if (result.cancelled || (result.exitCode !== 0 && result.exitCode !== undefined)) {
-					cellResult.status = "error";
-					pushUpdate();
-					const combinedOutput = cellOutputs.join("\n\n");
-					const exitLine = `Command exited with code ${result.exitCode}`;
-					const outputText = result.cancelled
-						? combinedOutput || result.output || "Command aborted"
-						: combinedOutput
-							? `${combinedOutput}\n\n${exitLine}`
-							: exitLine;
-
-					const summaryForMeta = await summarizeFinal(combinedOutput, finalizeOutput);
-					commitDisplaySpills(summaryForMeta);
-					const details: EvalToolDetails = {
-						language: languages[0],
-						languages,
-						cells: cellResults,
-						jsonOutputs: jsonOutputs.length > 0 ? jsonOutputs : undefined,
-						statusEvents: statusEvents.length > 0 ? statusEvents : undefined,
-						isError: true,
-					};
-					if (notice) details.notice = notice;
-
-					return toolResult(details)
-						.content([{ type: "text", text: outputText }, ...images])
-						.truncationFromSummary(summaryForMeta, { direction: "tail" })
-						.error()
-						.done();
-				}
-
-				if (cell.environmentChange && cell.environment) {
-					this.#environmentModes[backend.id] = cell.environment;
-				}
-				cellResult.status = "complete";
-				pushUpdate();
-			}
-
-			const combinedOutput = cellOutputs.join("\n\n");
-			const hasImages = images.length > 0;
-			const outputText =
-				combinedOutput ||
-				(hasImages
-					? `(displayed ${images.length} image${images.length === 1 ? "" : "s"}; no text output)`
-					: "(no output)");
-			const summaryForMeta = await summarizeFinal(combinedOutput, finalizeOutput);
-			commitDisplaySpills(summaryForMeta);
-
+		const changes = new FileChanges();
+		/** Live snapshots copy the mutable parts; the final details hand them over. */
+		const buildDetails = (live: boolean): EvalToolDetails => {
 			const details: EvalToolDetails = {
-				language: languages[0],
+				language: backend.id,
 				languages,
-				cells: cellResults,
-				jsonOutputs: jsonOutputs.length > 0 ? jsonOutputs : undefined,
-				statusEvents: statusEvents.length > 0 ? statusEvents : undefined,
+				cells: [
+					live
+						? { ...cellResult, statusEvents: cellResult.statusEvents && [...cellResult.statusEvents] }
+						: cellResult,
+				],
 			};
+			if (live && images.length > 0) details.images = images;
+			if (replies.length > 0) details.replies = live ? [...replies] : replies;
 			if (notice) details.notice = notice;
+			return details;
+		};
 
+		// Chunks and status events can be very frequent: coalesce to one trailing snapshot per interval.
+		const flushUpdate = () => {
+			if (!updateTimer) return;
+			clearTimeout(updateTimer);
+			updateTimer = undefined;
+			const text = tailBuffer.text();
+			if (liveChars !== undefined) {
+				cellResult.output = liveChars >= text.length ? text : text.slice(text.length - liveChars);
+			}
+			emitUpdate?.(notice ? `${notice}\n\n${text}` : text, buildDetails(true));
+		};
+		const pushUpdate = () => {
+			if (!emitUpdate || updateTimer) return;
+			updateTimer = setTimeout(flushUpdate, LIVE_UPDATE_INTERVAL_MS);
+		};
+
+		const outputSink = new OutputSink({
+			allocateArtifact: session.allocateOutputArtifact,
+			headBytes: resolveOutputSinkHeadBytes(session.settings),
+			artifactMaxBytes: resolveOutputSinkArtifactMaxBytes(session.settings),
+			maxColumns: resolveOutputMaxColumns(session.settings),
+			onChunk: chunk => {
+				tailBuffer.append(chunk);
+				journal?.push(chunk);
+				if (liveChars !== undefined) liveChars += chunk.length;
+				pushUpdate();
+			},
+		});
+		let dumped: Promise<OutputSummary> | undefined;
+		const finalizeOutput = () => (dumped ??= outputSink.dump());
+
+		try {
+			// The timeout budgets the runtime's own work; bridge waits pause it (EVAL_TIMEOUT_PAUSE_OP/RESUME_OP), and
+			// no wall-clock deadline goes downstream so backends never arm a competing timer.
+			const idleTimeoutMs = cell.timeoutMs === 0 ? undefined : cell.timeoutMs;
+			const idle = idleTimeoutMs === undefined ? undefined : new IdleTimeout(idleTimeoutMs);
+			const signals = [signal, idle?.signal, cell.sessionAbort.signal].filter(s => s !== undefined);
+			pushUpdate();
+
+			const startTime = Date.now();
+			let result: ExecutorBackendResult;
+			try {
+				result = await backend.execute(cell.code, {
+					cwd: session.cwd,
+					sessionId: session.getEvalSessionId?.() ?? defaultEvalSessionId(session),
+					parentToolCallId: cell.toolCallId,
+					sessionFile: session.getSessionFile?.() ?? undefined,
+					kernelOwnerId: session.getEvalKernelOwnerId?.() ?? undefined,
+					signal: AbortSignal.any(signals),
+					session,
+					idleTimeoutMs,
+					reset: cell.reset,
+					filename: cell.filename,
+					packages: cell.packages,
+					environment: cell.environment,
+					onChunk: chunk => outputSink.push(chunk),
+					// `out://` writes from bridged calls; nothing draws them once the call has returned.
+					onReply: text => {
+						if (!foreground()) {
+							throw new ToolError(
+								"out:// replies reach the user only while the eval cell runs in the foreground.",
+							);
+						}
+						replies.push(text);
+						// Publish now rather than on the timer, so a cell backgrounded right after still carries it.
+						pushUpdate();
+						flushUpdate();
+					},
+					onFileChange: change => changes.add(change),
+					onStatus: event => {
+						if (event.op === EVAL_TIMEOUT_PAUSE_OP) return idle?.pause();
+						if (event.op === EVAL_TIMEOUT_RESUME_OP) return idle?.resume();
+						if (event.op === "run" && typeof event.shellJobNotice === "string")
+							shellNotices.push(event.shellJobNotice);
+						if (event.op === "log" && journal) journal.push(`${String(event.message ?? "")}\n`);
+						recordStatusEvent(cellResult, resolveStatusEvent(event));
+						pushUpdate();
+					},
+				});
+			} finally {
+				idle?.dispose();
+				// Publish the cell's last live state before its final output replaces it.
+				flushUpdate();
+				liveChars = undefined;
+			}
+			const durationMs = Date.now() - startTime;
+
+			const cellStatus: StatusEventLog = {};
+			const cellViews = keptViews(result.displayOutputs);
+			const imageNotes: string[] = [];
+			let loggedLines = 0;
+			for (const output of result.displayOutputs) {
+				if (output.type === "image") {
+					// Computer frames keep their native input coordinate space: no display resizing.
+					if (output.detail === "original") {
+						images.push(output);
+						continue;
+					}
+					const resized = await resizeImage(output, { excludeWebP });
+					images.push({
+						type: "image",
+						data: resized.data,
+						mimeType: resized.mimeType,
+						...(output.detail === undefined ? {} : { detail: output.detail }),
+						// Remote references are valid only while the bytes remain unchanged.
+						...(resized.data === output.data && resized.mimeType === output.mimeType
+							? { url: output.url, providerFile: output.providerFile }
+							: {}),
+					});
+					const dimensionNote = formatDimensionNote(resized);
+					if (dimensionNote) imageNotes.push(`image ${imageNotes.length + 1}: ${dimensionNote}`);
+				} else if (output.type === "status") {
+					if (output.event.op === "log") loggedLines++;
+					// Kept on the cell only: a call-level copy doubled every persisted event.
+					recordStatusEvent(cellStatus, resolveStatusEvent(output.event));
+				}
+			}
+
+			const runtimeOutput = result.output.trim();
+			const stdoutTrimmed =
+				cell.environmentChange && result.exitCode === 0
+					? `${runtimeOutput ? `${runtimeOutput}\n` : ""}Eval environment: ${cell.environment}.`
+					: runtimeOutput;
+			const cellOutput = [stdoutTrimmed, imageNotes.join("\n")].filter(Boolean).join("\n\n");
+			Object.assign(cellResult, {
+				output: cellOutput,
+				views: cellViews.length > 0 ? placeViews(cellOutput, cellViews) : undefined,
+				exitCode: result.exitCode,
+				durationMs,
+				statusEvents: cellStatus.statusEvents,
+				statusEventsElided: cellStatus.statusEventsElided,
+			});
+			if (cellOutput) tailBuffer.append(cellOutput);
+
+			const { exitCode } = result;
+			const failed = result.cancelled || (exitCode !== 0 && exitCode !== undefined);
+			const aborted = failed && (result.cancelled || exitCode === undefined);
+			// The text around the log block: the timeout clamp notice and a cancelled cell's raw output (or "[aborted]")
+			// open the result, a nonzero exit's notice closes it.
+			const leading = aborted ? cellOutput || result.output || "[aborted]" : cellOutput;
+			const trailing = failed && !aborted && exitCode !== undefined ? formatExitCodeNotice(exitCode) : "";
+			// The log block gets what that text, and the blank line joining it to each side, leaves of the inline budget.
+			const logText =
+				loggedLines > 0
+					? formatLogLines(
+							cellStatus.statusEvents ?? [],
+							loggedLines,
+							DEFAULT_MAX_BYTES -
+								(notice ? Buffer.byteLength(notice, "utf-8") + 2 : 0) -
+								(leading ? Buffer.byteLength(leading, "utf-8") + 2 : 0) -
+								(trailing ? Buffer.byteLength(trailing, "utf-8") + 2 : 0),
+						)
+					: "";
+			let outputText: string;
+			if (failed) {
+				cellResult.status = "error";
+				outputText = [leading, logText, trailing].filter(Boolean).join("\n\n");
+			} else {
+				if (cell.environmentChange && cell.environment) this.#environmentModes[backend.id] = cell.environment;
+				cellResult.status = "complete";
+				outputText =
+					[cellOutput, logText].filter(Boolean).join("\n\n") ||
+					(images.length > 0
+						? `(${images.length} image${images.length === 1 ? "" : "s"}; no text output)`
+						: "(no output)");
+			}
+			pushUpdate();
+
+			// A cell need not print sh()'s return value. Its new jobs must still be addressable
+			// from the cell result, without repeating a notice the caller did print.
+			for (const promoted of shellNotices) {
+				if (!outputText.includes(promoted)) outputText += `\n\n${promoted}`;
+			}
+			const summary = summarizeFinal(cellOutput, await finalizeOutput());
+			const details = buildDetails(false);
+			// Transcripts draw changed files only after the settled cell.
+			Object.assign(details, await changes.details());
+			if (failed) details.isError = true;
 			return toolResult(details)
-				.content([{ type: "text", text: outputText }, ...images])
-				.truncationFromSummary(summaryForMeta, { direction: "tail" })
+				.content([{ type: "text", text: notice ? `${notice}\n\n${outputText}` : outputText }, ...images])
+				.truncationFromSummary(summary, { direction: "tail" })
+				.error(failed)
 				.done();
 		} finally {
 			clearTimeout(updateTimer);
-			if (!outputDumped) {
-				try {
-					await finalizeOutput();
-				} catch {}
-			}
+			if (!dumped) await finalizeOutput().catch(() => {});
 		}
 	}
 }
 
-async function summarizeFinal(
-	combinedOutput: string,
-	finalizeOutput: () => Promise<OutputSummary | undefined>,
-): Promise<OutputSummary> {
-	const rawSummary = (await finalizeOutput()) ?? {
-		output: "",
-		truncated: false,
-		totalLines: 0,
-		totalBytes: 0,
-		outputLines: 0,
-		outputBytes: 0,
+/** Result when the cell converts into a background job: the live tail plus the background notice. */
+function buildBackgroundStartResult(
+	jobId: string,
+	cell: ResolvedEvalCell,
+	previewText: string,
+	latestDetails: EvalToolDetails | undefined,
+	timeoutSec: number | undefined,
+	reason?: string,
+): AgentToolResult<EvalToolDetails> {
+	// latestDetails is a per-update copy, so tagging the async marker cannot leak into later progress.
+	const { notice, backend } = cell;
+	const language = backend.id;
+	const details: EvalToolDetails = latestDetails ?? {
+		language,
+		languages: [language],
+		cells: [
+			{ index: 0, title: cell.title, code: cell.displayCode, language, output: previewText, status: "running" },
+		],
 	};
-	const outputLines = combinedOutput.length > 0 ? combinedOutput.split("\n").length : 0;
-	const outputBytes = Buffer.byteLength(combinedOutput, "utf-8");
-	const missingLines = Math.max(0, rawSummary.totalLines - rawSummary.outputLines);
-	const missingBytes = Math.max(0, rawSummary.totalBytes - rawSummary.outputBytes);
+	if (notice) details.notice ??= notice;
+	details.async = { state: "running", jobId, type: "eval" };
+	const lines: string[] = [];
+	const trimmedPreview = previewText.trimEnd();
+	if (notice && !trimmedPreview.startsWith(notice)) lines.push(notice, "");
+	if (trimmedPreview.length > 0) lines.push(trimmedPreview, "");
+	lines.push(formatBackgroundNotice(jobId, timeoutSec, reason));
+	return { content: [{ type: "text", text: lines.join("\n") }], details };
+}
+
+/**
+ * The pretty views a cell keeps, in print order. Views only restyle text already in stdout, so a
+ * dropped one still shows as that text: one over {@link MAX_VIEW_JSON_CHARS}, every one past
+ * {@link MAX_CELL_VIEW_JSON_CHARS}, and a `small` one unless a full-size view of its print site is
+ * kept too, so a loop's values render alike.
+ */
+function keptViews(outputs: readonly EvalDisplayOutput[]): EvalViewEntry[] {
+	const sized: { entry: EvalViewEntry; small: boolean; site?: string; chars: number }[] = [];
+	const sites = new Set<string>();
+	for (const output of outputs) {
+		if (output.type !== "view") continue;
+		const chars = JSON.stringify(output.view).length;
+		if (chars > MAX_VIEW_JSON_CHARS) continue;
+		const text = sanitizeText(output.text).trim();
+		if (!text) continue;
+		const small = output.small === true;
+		sized.push({ entry: { text, view: output.view }, small, site: output.site, chars });
+		if (!small && output.site !== undefined) sites.add(output.site);
+	}
+	const kept: EvalViewEntry[] = [];
+	let budget = MAX_CELL_VIEW_JSON_CHARS;
+	for (const { entry, small, site, chars } of sized) {
+		if (small && (site === undefined || !sites.has(site))) continue;
+		budget -= chars;
+		if (budget < 0) break;
+		kept.push(entry);
+	}
+	return kept;
+}
+
+/** `views` with each `text` replaced by the span of `output` showing it (the column cap may have cut it). */
+function placeViews(output: string, views: readonly EvalViewEntry[]): EvalViewEntry[] {
+	let cursor = 0;
+	return views.map(entry => {
+		const span = findColumnCapped(output, entry.text, cursor);
+		if (!span) return entry;
+		cursor = span.end;
+		return { text: output.slice(span.start, span.end), view: entry.view };
+	});
+}
+
+/** The sink's summary re-based on the cell output the model sees, keeping what the sink dropped. */
+function summarizeFinal(output: string, raw: OutputSummary): OutputSummary {
+	const outputLines = output.length > 0 ? output.split("\n").length : 0;
+	const outputBytes = Buffer.byteLength(output, "utf-8");
 	return {
-		output: combinedOutput,
-		truncated: rawSummary.truncated,
-		totalLines: outputLines + missingLines,
-		totalBytes: outputBytes + missingBytes,
+		output,
+		truncated: raw.truncated,
+		totalLines: outputLines + Math.max(0, raw.totalLines - raw.outputLines),
+		totalBytes: outputBytes + Math.max(0, raw.totalBytes - raw.outputBytes),
 		outputLines,
 		outputBytes,
-		artifactId: rawSummary.artifactId,
-		artifactElidedBytes: rawSummary.artifactElidedBytes,
-		artifactError: rawSummary.artifactError,
-		columnDroppedBytes: rawSummary.columnDroppedBytes,
-		columnTruncatedLines: rawSummary.columnTruncatedLines,
-		columnMax: rawSummary.columnMax,
+		artifactId: raw.artifactId,
+		artifactElidedBytes: raw.artifactElidedBytes,
+		artifactError: raw.artifactError,
+		columnDroppedBytes: raw.columnDroppedBytes,
+		columnTruncatedLines: raw.columnTruncatedLines,
+		columnTruncatedRange: raw.columnTruncatedRange,
+		columnMax: raw.columnMax,
 	};
+}
+
+const LOG_BLOCK_HEADER = "log():";
+const LOG_BLOCK_OMITTED = prompt.render(evalLogOmittedNotice);
+
+/**
+ * The cell's `log()` lines, so the model reads what the user's status display shows, held to `budgetBytes`. When the
+ * budget or the bounded status log ({@link recordStatusEvent}) left lines out, the block keeps the newest that fit
+ * and says so. Printed text that leaves no room for that line leaves the lines on the user's display only, as on
+ * `main`.
+ */
+function formatLogLines(events: readonly EvalStatusEvent[], logged: number, budgetBytes: number): string {
+	const messages = events.filter(event => event.op === "log").map(event => sanitizeText(String(event.message ?? "")));
+	const body = messages.join("\n");
+	const whole = `${LOG_BLOCK_HEADER}\n${body}`;
+	if (messages.length === logged && Buffer.byteLength(whole, "utf-8") <= budgetBytes) return whole;
+	const marked = `${LOG_BLOCK_HEADER}\n${LOG_BLOCK_OMITTED}`;
+	// Room for kept lines after the newline that would precede them.
+	const room = budgetBytes - Buffer.byteLength(marked, "utf-8") - 1;
+	if (room < -1) return "";
+	const content = room > 0 ? truncateTail(body, { maxBytes: room, maxLines: Number.MAX_SAFE_INTEGER }).content : "";
+	return content ? `${marked}\n${content}` : marked;
 }

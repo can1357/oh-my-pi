@@ -1,7 +1,8 @@
 import { Database } from "bun:sqlite";
 import { afterEach, describe, expect, test, vi } from "bun:test";
 import { AuthStorage, SqliteAuthCredentialStore } from "@oh-my-pi/pi-ai/auth-storage";
-import type { FetchImpl } from "@oh-my-pi/pi-ai/types";
+import type { UsageFetchContext, UsageReport } from "@oh-my-pi/pi-ai/usage";
+import { mockFetch } from "./helpers/fetch-mock";
 import { museCodeUsageProvider } from "@oh-my-pi/pi-ai/usage/muse-code";
 
 const credential = {
@@ -11,79 +12,123 @@ const credential = {
 	email: "stored@example.com",
 };
 
+const hour = 3_600_000;
+const day = 24 * hour;
+const week = 7 * day;
+const startedAt = 1_800_000_000_000;
+const active = { is_subs_active: true };
+const rolling = (percent: number, reset?: number) => ({
+	used_percent: percent,
+	resets_at: reset,
+	window_duration_mins: 300,
+});
+
+function fetchUsage(body: unknown, previousReport?: UsageReport) {
+	return museCodeUsageProvider.fetchUsage(
+		{ provider: "muse-code", credential },
+		{
+			fetch: mockFetch(() => Response.json(body)),
+			previousReport,
+		},
+	);
+}
+
+function previousWeek(now: number, resetsAt?: number): UsageReport {
+	return {
+		provider: "muse-code",
+		fetchedAt: now - hour,
+		limits: [
+			{
+				id: "1w",
+				label: "Weekly",
+				scope: { provider: "muse-code" },
+				window: { id: "1w", label: "Weekly", durationMs: week, resetsAt },
+				amount: { usedFraction: 0.4, unit: "percent" },
+			},
+		],
+	};
+}
+
+async function storageFor(respond: (request: number) => Response) {
+	let requests = 0;
+	let now = startedAt;
+	vi.spyOn(Date, "now").mockImplementation(() => now);
+	vi.spyOn(Math, "random").mockReturnValue(0.5);
+	const storage = new AuthStorage(new SqliteAuthCredentialStore(new Database(":memory:")), {
+		usageFetch: Object.assign(
+			mockFetch(input => {
+				const url = input instanceof Request ? input.url : String(input);
+				// Storage also fetches quota from providers configured in the environment.
+				return url.includes("/muse-code/key") ? respond(++requests) : new Response(null, { status: 503 });
+			}),
+			{ preconnect: fetch.preconnect },
+		),
+	});
+	await storage.credentials.reload();
+	await storage.credentials.set("muse-code", {
+		type: "oauth",
+		access: credential.accessToken,
+		refresh: "meta-refresh",
+		expires: startedAt + day,
+	});
+	return {
+		storage,
+		advance(ms: number) {
+			now += ms;
+			return now;
+		},
+		requests: () => requests,
+		[Symbol.dispose]: () => storage.close(),
+	};
+}
+
 afterEach(() => {
 	vi.restoreAllMocks();
 });
 
 describe("Muse Code subscription usage", () => {
-	test("maps quota from a durable key even when legacy metadata marks the account token expired", async () => {
-		let authorization = "";
-		let requestBody: RequestInit["body"];
-		const fetchImpl: FetchImpl = (_input, init) => {
-			authorization = new Headers(init?.headers).get("Authorization") ?? "";
-			requestBody = init?.body;
-			return Promise.resolve(
-				Response.json({
-					api_key: "LLM|subscription-key",
-					user_email: "Muse@Example.com",
-					is_subs_active: true,
-					subs_tier_name: "Power Usage",
-					subs_usage: {
-						window: { used_percent: 42, resets_at: 1_800_000_000, window_duration_mins: 300 },
-						weekly: { used_percent: 75, resets_at: "2030-01-08T00:00:00.000Z" },
-					},
-				}),
-			);
-		};
-
-		const report = await museCodeUsageProvider.fetchUsage(
-			{ provider: "muse-code", credential },
-			{ fetch: fetchImpl },
-		);
-
-		expect(authorization).toBe("Bearer meta-account-access");
-		expect(requestBody).toBe("{}");
-		expect(report?.provider).toBe("muse-code");
-		expect(report?.metadata).toMatchObject({ email: "muse@example.com", tier: "Power Usage" });
+	test.each(["Power Usage", null])("maps quota from durable credentials with tier=%s", async tier => {
+		let headers: Headers | undefined;
+		let body: RequestInit["body"];
+		const fetch: UsageFetchContext["fetch"] = mockFetch((_input, init) => {
+			headers = new Headers(init?.headers);
+			body = init?.body;
+			return Response.json({
+				...active,
+				api_key: "LLM|subscription-key",
+				user_email: "Muse@Example.com",
+				subs_tier_name: tier,
+				subs_tier_id: null,
+				subs_usage: {
+					window: rolling(42, 1_800_000_000),
+					...(tier ? { weekly: { used_percent: 75, resets_at: "2030-01-08T00:00:00.000Z" } } : {}),
+				},
+			});
+		});
+		const report = await museCodeUsageProvider.fetchUsage({ provider: "muse-code", credential }, { fetch });
+		expect(headers?.get("Authorization")).toBe("Bearer meta-account-access");
+		expect(body).toBe("{}");
+		expect(report?.metadata?.email).toBe("muse@example.com");
 		expect(report?.raw).not.toHaveProperty("api_key");
-		expect(report?.limits).toHaveLength(2);
+		expect(report?.limits).toHaveLength(tier ? 2 : 1);
 		expect(report?.limits[0]).toMatchObject({
 			id: "300m",
 			label: "5 Hours",
 			amount: { used: 42, usedFraction: 0.42 },
-			window: { durationMs: 18_000_000, resetsAt: 1_800_000_000_000 },
+			window: { durationMs: 5 * hour, resetsAt: startedAt },
 		});
-		expect(report?.limits[1]).toMatchObject({
-			id: "1w",
-			label: "Weekly",
-			amount: { used: 75, usedFraction: 0.75 },
-			window: { durationMs: 604_800_000, resetsAt: Date.parse("2030-01-08T00:00:00.000Z") },
-		});
-	});
-
-	test("reports quota without a tier when Meta returns null subscription tier fields", async () => {
-		const fetchImpl: FetchImpl = () =>
-			Promise.resolve(
-				Response.json({
-					api_key: "LLM|subscription-key",
-					user_email: "Muse@Example.com",
-					is_subs_active: true,
-					subs_tier_id: null,
-					subs_tier_name: null,
-					subs_usage: {
-						window: { used_percent: 42, resets_at: 1_800_000_000, window_duration_mins: 300 },
-					},
-				}),
-			);
-
-		const report = await museCodeUsageProvider.fetchUsage(
-			{ provider: "muse-code", credential },
-			{ fetch: fetchImpl },
-		);
-
-		expect(report?.limits).toHaveLength(1);
-		expect(report?.limits[0]?.scope.tier).toBeUndefined();
-		expect(report?.metadata).not.toHaveProperty("tier");
+		if (tier) {
+			expect(report?.metadata?.tier).toBe(tier);
+			expect(report?.limits[1]).toMatchObject({
+				id: "1w",
+				label: "Weekly",
+				amount: { used: 75, usedFraction: 0.75 },
+				window: { durationMs: week, resetsAt: Date.parse("2030-01-08T00:00:00.000Z") },
+			});
+		} else {
+			expect(report?.metadata).not.toHaveProperty("tier");
+			expect(report?.limits[0]?.scope.tier).toBeUndefined();
+		}
 	});
 
 	test("does not report Meta PAYG credentials as Muse subscription quota", () => {
@@ -96,77 +141,73 @@ describe("Muse Code subscription usage", () => {
 	});
 
 	test("backs off after Meta rate-limits a quota refresh", async () => {
-		const startedAt = 1_800_000_000_000;
-		let now = startedAt;
-		vi.spyOn(Date, "now").mockImplementation(() => now);
-		vi.spyOn(Math, "random").mockReturnValue(0.5);
-		// Count only Muse key-endpoint calls: `fetchUsageReports` also fans out to
-		// every provider with an ambient env key (ZAI_API_KEY, SYNTHETIC_API_KEY…),
-		// and those hit the same mock.
-		let requests = 0;
-		const storage = new AuthStorage(new SqliteAuthCredentialStore(new Database(":memory:")), {
-			usageFetch: Object.assign(
-				(input: string | URL | Request) => {
-					const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
-					if (!url.includes("/muse-code/key")) return Promise.resolve(new Response(null, { status: 503 }));
-					requests += 1;
-					return Promise.resolve(
-						requests === 1
-							? Response.json({ status: 429 }, { status: 429 })
-							: Response.json({
-									is_subs_active: true,
-									subs_usage: {
-										window: { used_percent: 3, window_duration_mins: 300 },
-									},
-								}),
-					);
-				},
-				{ preconnect: fetch.preconnect },
-			),
-		});
-		try {
-			await storage.credentials.reload();
-			await storage.credentials.set("muse-code", {
-				type: "oauth",
-				access: credential.accessToken,
-				refresh: "meta-refresh",
-				expires: startedAt + 3_600_000,
-			});
+		using test = await storageFor(n =>
+			n === 1
+				? Response.json({ status: 429 }, { status: 429 })
+				: Response.json({ ...active, subs_usage: { window: rolling(3) } }),
+		);
+		expect(await test.storage.usage.reports()).toEqual([]);
+		test.advance(30_000);
+		expect(await test.storage.usage.reports()).toEqual([]);
+		expect(test.requests()).toBe(1);
+		test.advance(5 * 60_000);
+		expect(await test.storage.usage.reports()).toHaveLength(1);
+		expect(test.requests()).toBe(2);
+	});
 
-			expect(await storage.usage.reports()).toEqual([]);
-			now += 30_000;
-			expect(await storage.usage.reports()).toEqual([]);
-			expect(requests).toBe(1);
-			now += 5 * 60_000;
-			expect(await storage.usage.reports()).toHaveLength(1);
-			expect(requests).toBe(2);
-		} finally {
-			storage.close();
+	test("keeps quota current while Meta omits usage for an idle window", async () => {
+		const weeklyResetsAt = startedAt + 2 * day;
+		using test = await storageFor(n =>
+			Response.json(
+				n === 1
+					? {
+							...active,
+							subs_usage: {
+								window: rolling(7, startedAt + hour),
+								weekly: { used_percent: 2, resets_at: weeklyResetsAt },
+							},
+						}
+					: active,
+			),
+		);
+		await test.storage.usage.reports();
+		const now = test.advance(6 * hour);
+		const report = (await test.storage.usage.reports())?.find(entry => entry.provider === "muse-code");
+		expect(test.requests()).toBe(2);
+		expect(report?.fetchedAt).toBe(now);
+		expect(report?.limits).toMatchObject([
+			{ id: "300m", amount: { usedFraction: 0 }, window: { durationMs: 5 * hour } },
+			{ id: "1w", amount: { usedFraction: 0.02 }, window: { resetsAt: weeklyResetsAt } },
+		]);
+		expect(report?.limits[0]?.window?.resetsAt).toBeUndefined();
+	});
+
+	test("zeroes carried weekly usage after reset and does not invent an unbounded window", async () => {
+		vi.spyOn(Date, "now").mockReturnValue(startedAt);
+		const passedReset = startedAt - hour;
+		const rolled = await fetchUsage(active, previousWeek(startedAt, passedReset));
+		expect(rolled?.limits.find(limit => limit.id === "1w")).toMatchObject({
+			amount: { usedFraction: 0 },
+			window: { resetsAt: passedReset + week },
+		});
+		for (const previous of [undefined, previousWeek(startedAt)]) {
+			const report = await fetchUsage(active, previous);
+			expect(report?.limits.map(limit => limit.id)).toEqual(["300m"]);
 		}
 	});
 
-	test("reports inactive subscriptions through credential validation", async () => {
-		const storage = new AuthStorage(new SqliteAuthCredentialStore(new Database(":memory:")), {
-			usageFetch: Object.assign(() => Promise.resolve(Response.json({ is_subs_active: false }, { status: 200 })), {
-				preconnect: fetch.preconnect,
-			}),
-		});
-		try {
-			await storage.credentials.reload();
-			await storage.credentials.set("muse-code", [
-				{
-					type: "oauth",
-					access: credential.accessToken,
-					refresh: "meta-refresh",
-					expires: Date.now() + 3_600_000,
-				},
-			]);
+	test.each([
+		{ require_payment: true, require_payment_action_url: "https://dev.meta.ai/subscribe" },
+		{ ...active, require_payment: true },
+		{ ...active, action_url: "https://dev.meta.ai/subscribe" },
+	])("reports no idle quota for a non-paid subscription: %j", async body => {
+		expect(await fetchUsage(body, previousWeek(Date.now(), Date.now() + day))).toBeNull();
+	});
 
-			const [result] = await storage.health.check();
-			expect(result.ok).toBe(false);
-			expect(result.reason).toContain("inactive");
-		} finally {
-			storage.close();
-		}
+	test("reports inactive subscriptions through credential validation", async () => {
+		using test = await storageFor(() => Response.json({ is_subs_active: false }));
+		const [result] = await test.storage.health.check();
+		expect(result.ok).toBe(false);
+		expect(result.reason).toContain("inactive");
 	});
 });

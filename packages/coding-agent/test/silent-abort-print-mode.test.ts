@@ -1,10 +1,4 @@
-/**
- * Regression: print-mode must not write SILENT_ABORT_MARKER to stderr.
- *
- * Codex review flagged that `print-mode.ts` renders `errorMessage` verbatim
- * when stopReason is "aborted", which would surface the sentinel to stderr
- * (and exit with code 1). This test verifies the guard skips silent-abort.
- */
+/** Print-mode exit status: silent aborts stay off stderr and exit 0; real final errors print and return 1. */
 import { afterEach, beforeEach, describe, expect, it, type Mock, vi } from "bun:test";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
@@ -16,36 +10,25 @@ import {
 	SHUTDOWN_CONSOLIDATE_BUDGET_MS,
 } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { SILENT_ABORT_MARKER } from "@oh-my-pi/pi-coding-agent/session/messages";
+import * as telemetryExport from "../src/telemetry-export";
+import { createAssistantMessage } from "./helpers/agent-session-setup";
 
-function makeAssistantMessage(overrides: Partial<AssistantMessage> = {}): AssistantMessage {
-	return {
-		role: "assistant",
-		content: [{ type: "text", text: "draft" }],
-		api: "anthropic-messages",
-		provider: "anthropic",
-		model: "claude-sonnet-4-5",
-		stopReason: "stop",
-		usage: {
-			input: 0,
-			output: 0,
-			cacheRead: 0,
-			cacheWrite: 0,
-			totalTokens: 0,
-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-		},
-		timestamp: Date.now(),
-		...overrides,
-	};
-}
+const message = (overrides: Partial<AssistantMessage>): AssistantMessage => ({
+	...createAssistantMessage(""),
+	content: [],
+	...overrides,
+});
 
-/** Minimal mock of AgentSession for print-mode text output path */
-function createMockSession(
-	messages: AssistantMessage[],
-	dispose: (options?: AgentSessionDisposeOptions) => Promise<void> = async () => {},
-): AgentSession {
-	return {
+/**
+ * Minimal AgentSession for the text output path. With `settledAs`, the last assistant message is
+ * `messages[0]` until the session goes idle, then `settledAs` (a recovery that finished after the run).
+ */
+function mockSession(messages: AssistantMessage[], settledAs?: AssistantMessage) {
+	const disposed: Array<AgentSessionDisposeOptions | undefined> = [];
+	let settled = false;
+	const session = {
 		state: { messages },
-		getLastAssistantMessage: () => messages.findLast(message => message.role === "assistant"),
+		getLastAssistantMessage: () => (settled && settledAs ? settledAs : messages.at(-1)),
 		settings: Settings.isolated(),
 		sessionManager: {
 			getHeader: () => undefined,
@@ -57,31 +40,39 @@ function createMockSession(
 		extensionRunner: undefined,
 		subscribe: () => () => {},
 		prompt: async () => {},
+		disableStopTimeTodoReminders: () => {},
+		waitForRunEnd: async () => {},
 		prepareForHeadlessAdvisorDrain: () => {},
 		setTextOutputCommitted: () => {},
 		waitForAdvisorCatchup: async () => true,
-		dispose,
+		waitForIdle: async () => {
+			await Promise.resolve();
+			settled = true;
+		},
+		dispose: async (options?: AgentSessionDisposeOptions) => {
+			disposed.push(options);
+		},
 	} as unknown as AgentSession;
+	return { session, disposed };
 }
 
-describe("Print-mode silent-abort regression", () => {
+describe("Print-mode exit status", () => {
 	let exitSpy: Mock<typeof process.exit>;
-	let stderrOutput: string[];
-	let stdoutOutput: string[];
+	let stderr: string[];
+	let stdout: string[];
 
 	beforeEach(() => {
-		stderrOutput = [];
-		stdoutOutput = [];
+		vi.spyOn(telemetryExport, "flushTelemetryExport").mockResolvedValue();
+		stderr = [];
+		stdout = [];
 		vi.spyOn(process.stderr, "write").mockImplementation((chunk: unknown) => {
-			stderrOutput.push(String(chunk));
+			stderr.push(String(chunk));
 			return true;
 		});
 		exitSpy = vi.spyOn(process, "exit").mockImplementation(() => undefined as never);
 		vi.spyOn(process.stdout, "write").mockImplementation((...args: unknown[]) => {
-			const chunk = args[0];
-			if (typeof chunk === "string") stdoutOutput.push(chunk);
-			// Invoke callback if present (runPrintMode flushes stdout before returning)
-			const last = args[args.length - 1];
+			if (typeof args[0] === "string") stdout.push(args[0]);
+			const last = args.at(-1);
 			if (typeof last === "function") last();
 			return true;
 		});
@@ -91,85 +82,53 @@ describe("Print-mode silent-abort regression", () => {
 		vi.restoreAllMocks();
 	});
 
-	it("does not write silent-abort marker to stderr or exit non-zero", async () => {
-		const silentAbortMsg = makeAssistantMessage({
-			stopReason: "aborted",
-			errorMessage: SILENT_ABORT_MARKER,
-			content: [],
-		});
-
-		const session = createMockSession([silentAbortMsg]);
-		const exitCode = await runPrintMode(session, { mode: "text" });
-
-		// The silent-abort marker MUST NOT appear in stderr
-		const stderrText = stderrOutput.join("");
-		expect(stderrText).not.toContain(SILENT_ABORT_MARKER);
-		// A silent abort reports success and never terminates the process itself
-		expect(exitCode).toBe(0);
-		expect(exitSpy).not.toHaveBeenCalled();
-	});
-
-	it("bounds final memory consolidation so print mode can exit", async () => {
-		let disposeOptions: AgentSessionDisposeOptions | undefined;
-		const session = createMockSession([makeAssistantMessage()], async options => {
-			disposeOptions = options;
-		});
-
-		await runPrintMode(session, { mode: "text" });
-
-		expect(disposeOptions?.mnemopiConsolidateTimeoutMs).toBe(SHUTDOWN_CONSOLIDATE_BUDGET_MS);
-	});
-
-	it("does not write bit-classified silent aborts to stderr or exit non-zero", async () => {
-		const silentAbortMsg = makeAssistantMessage({
-			stopReason: "aborted",
-			errorId: AIError.create(AIError.Flag.SilentAbort),
-			errorMessage: undefined,
-			content: [],
-		});
-
-		const session = createMockSession([silentAbortMsg]);
-
+	it.each([
+		["marker text", { errorMessage: SILENT_ABORT_MARKER }],
+		["error bit", { errorId: AIError.create(AIError.Flag.SilentAbort) }],
+	] as const)("a silent abort classified by %s writes nothing to stderr and returns 0", async (_label, fields) => {
+		const { session } = mockSession([message({ stopReason: "aborted", ...fields })]);
 		expect(await runPrintMode(session, { mode: "text" })).toBe(0);
-		expect(stderrOutput.join("")).toBe("");
+		expect(stderr.join("")).toBe("");
 		expect(exitSpy).not.toHaveBeenCalled();
 	});
 
-	it("writes real error messages to stderr and returns a non-zero code", async () => {
-		const errorMsg = makeAssistantMessage({
-			stopReason: "error",
-			errorMessage: "Rate limit exceeded",
-			content: [],
-		});
-
-		let disposeOptions: AgentSessionDisposeOptions | undefined;
-		const session = createMockSession([errorMsg], async options => {
-			disposeOptions = options;
-		});
-		const exitCode = await runPrintMode(session, { mode: "text" });
-
-		// A real error SHOULD be written to stderr
-		const stderrText = stderrOutput.join("");
-		expect(stderrText).toContain("Rate limit exceeded");
-		// The caller terminates with the returned code; runPrintMode never exits itself
-		expect(exitCode).toBe(1);
+	it("writes a real error to stderr, returns 1 without exiting, and bounds final consolidation", async () => {
+		const { session, disposed } = mockSession([
+			message({ stopReason: "error", errorMessage: "Rate limit exceeded" }),
+		]);
+		expect(await runPrintMode(session, { mode: "text", messages: ["hello"] })).toBe(1);
+		expect(stderr.join("")).toContain("Rate limit exceeded");
 		expect(exitSpy).not.toHaveBeenCalled();
-		expect(disposeOptions?.mnemopiConsolidateTimeoutMs).toBe(SHUTDOWN_CONSOLIDATE_BUDGET_MS);
+		expect(disposed[0]?.mnemopiConsolidateTimeoutMs).toBe(SHUTDOWN_CONSOLIDATE_BUDGET_MS);
+	});
+
+	it("returns 1 for the terminal error a length-stop recovery leaves behind", async () => {
+		const failure = message({ stopReason: "error", errorMessage: "Length-stop recovery gave up" });
+		const { session } = mockSession([message({ stopReason: "length" })], failure);
+		expect(await runPrintMode(session, { mode: "text", messages: ["hello"] })).toBe(1);
+		expect(stderr.join("")).toContain("Length-stop recovery gave up");
+	});
+
+	it("keeps a recovered mid-run API error from failing the one-shot exit", async () => {
+		const retryError = message({ stopReason: "error", errorMessage: "Temporary API failure" });
+		const { session } = mockSession([retryError], createAssistantMessage("Recovered"));
+		expect(await runPrintMode(session, { mode: "text", messages: ["hello"] })).toBe(0);
+		expect(stdout.join("")).toBe("Recovered\n");
+		expect(stderr.join("")).not.toContain("Temporary API failure");
 	});
 
 	it("prints thinking blocks only when printThoughts is enabled", async () => {
-		const message = makeAssistantMessage({
+		const reply = message({
 			content: [
 				{ type: "thinking", thinking: "inspect hidden branch" },
 				{ type: "text", text: "final answer" },
 			],
 		});
+		await runPrintMode(mockSession([reply]).session, { mode: "text", messages: ["hello"] });
+		expect(stdout.join("")).toBe("final answer\n");
 
-		await runPrintMode(createMockSession([message]), { mode: "text" });
-		expect(stdoutOutput.join("")).toBe("final answer\n");
-
-		stdoutOutput = [];
-		await runPrintMode(createMockSession([message]), { mode: "text", printThoughts: true });
-		expect(stdoutOutput.join("")).toBe("inspect hidden branch\nfinal answer\n");
+		stdout = [];
+		await runPrintMode(mockSession([reply]).session, { mode: "text", printThoughts: true, messages: ["hello"] });
+		expect(stdout.join("")).toBe("inspect hidden branch\nfinal answer\n");
 	});
 });

@@ -40,7 +40,7 @@ import {
 	type Tool,
 	type ToolCall,
 } from "@oh-my-pi/pi-ai";
-import { type GeneratedProvider, getBundledModel } from "@oh-my-pi/pi-catalog/models";
+import { resolveBundledModelSpec } from "@oh-my-pi/pi-catalog/models";
 import { getAgentDbPath, isEnoent } from "@oh-my-pi/pi-utils";
 import SYSTEM_PROMPT from "./audit-prompt.md" with { type: "text" };
 
@@ -67,7 +67,7 @@ interface CliOptions {
 	noCache: boolean;
 }
 
-export function parseSince(raw: string): number {
+function parseSince(raw: string): number {
 	const m = /^(\d+)?\s*(h|d|w|mo|m)$/.exec(raw.trim());
 	if (!m) throw new Error(`invalid --since "${raw}" (use e.g. 12h, 3d, 1w, 1mo)`);
 	const n = m[1] ? Number.parseInt(m[1], 10) : 1;
@@ -244,7 +244,7 @@ const TRUNCATED_RESULT_RE = /\[Output truncated - (\d+) tokens?\]/;
 
 /** Group key for repeated-read detection: keep `scheme://` URLs intact and
  * strip trailing line/raw selectors (`:50-200`, `:raw`, `:2-4:raw`, …). */
-export function normalizeReadPath(p: string): string {
+function normalizeReadPath(p: string): string {
 	let out = p;
 	for (;;) {
 		const next = out.replace(/:(?:raw|conflicts|[0-9][0-9+\-,]*)$/i, "");
@@ -307,7 +307,7 @@ interface PendingCall {
 	requestIndex: number;
 }
 
-export async function scanFile(filePath: string): Promise<FileScan | undefined> {
+async function scanFile(filePath: string): Promise<FileScan | undefined> {
 	let text: string;
 	try {
 		text = await Bun.file(filePath).text();
@@ -999,12 +999,7 @@ interface Classifier {
 }
 
 async function openClassifier(modelSpec: string): Promise<Classifier> {
-	const slash = modelSpec.indexOf("/");
-	if (slash <= 0) throw new Error(`--model must be <provider>/<model-id>, got "${modelSpec}"`);
-	const provider = modelSpec.slice(0, slash);
-	const modelId = modelSpec.slice(slash + 1);
-	const model = getBundledModel(provider as GeneratedProvider, modelId);
-	if (!model) throw new Error(`unknown model "${modelSpec}" (not in bundled catalog)`);
+	const { provider, model } = resolveBundledModelSpec(modelSpec, "--model");
 	const store = await SqliteAuthCredentialStore.open(getAgentDbPath());
 	const storage = new AuthStorage(store);
 	await storage.credentials.reload();

@@ -9,6 +9,7 @@
 import { type ApiKey, type AuthStorage, type FetchImpl, getEnvApiKey, withAuth } from "@oh-my-pi/pi-ai";
 import { $env, asRecord } from "@oh-my-pi/pi-utils";
 import { settings } from "../../../config/settings";
+import { normalizeMcpToolPayload } from "../../../exa/mcp-client";
 import { readMcpJsonRpcResponse } from "../../../mcp/json-rpc";
 import type { SearchResponse, SearchSource } from "../types";
 import { SearchProviderError } from "../../../web/search/types";
@@ -18,7 +19,7 @@ import type { SearchParams } from "./base";
 import { SearchProvider } from "./base";
 import { classifyProviderHttpError, withHardTimeout } from "./utils";
 
-import { cfgExaEnabled, cfgExaSearchDelayMs } from "../../settings";
+import { cfgExaEnabled, cfgExaSearchDelayMs, cfgExaSearchMode } from "../../settings";
 
 const EXA_API_URL = "https://api.exa.ai/search";
 const EXA_MCP_URL = "https://mcp.exa.ai/mcp";
@@ -107,14 +108,11 @@ export function resetExaSearchThrottleForTest(): void {
 	exaSearchThrottle = Promise.resolve();
 }
 
-type ExaSearchType = "neural" | "fast" | "auto" | "deep";
-
-type ExaSearchParamType = ExaSearchType | "keyword";
-
 export interface ExaSearchParams {
 	query: string;
 	num_results?: number;
-	type?: ExaSearchParamType;
+	/** `lite` (default): low-latency search, highlights as snippets. `full`: `auto` with billed per-result summaries. */
+	mode?: "lite" | "full";
 	include_domains?: string[];
 	exclude_domains?: string[];
 	start_published_date?: string;
@@ -154,49 +152,6 @@ function isSearchResponse(data: unknown): data is ExaSearchResponse {
 		data !== null &&
 		("results" in data || "statuses" in data || "costDollars" in data || "searchTime" in data)
 	);
-}
-
-function parseJsonContent(text: string): unknown | null {
-	try {
-		const parsed: unknown = JSON.parse(text);
-		return parsed;
-	} catch {
-		return null;
-	}
-}
-
-function normalizeExaMcpPayload(payload: unknown): unknown {
-	const candidates: unknown[] = [];
-	const root = asRecord(payload);
-
-	if (root) {
-		if (root.structuredContent !== undefined) candidates.push(root.structuredContent);
-		if (root.data !== undefined) candidates.push(root.data);
-		if (root.result !== undefined) candidates.push(root.result);
-		candidates.push(root);
-
-		const content = root.content;
-		if (Array.isArray(content)) {
-			for (const item of content) {
-				const part = asRecord(item);
-				if (!part) continue;
-				const text = part.text;
-				if (typeof text !== "string" || text.trim().length === 0) continue;
-				const parsed = parseJsonContent(text);
-				if (parsed !== null) candidates.push(parsed);
-			}
-		}
-	} else {
-		candidates.push(payload);
-	}
-
-	for (const candidate of candidates) {
-		if (isSearchResponse(candidate)) {
-			return candidate;
-		}
-	}
-
-	return payload;
 }
 
 function parseOptionalField(section: string, label: string): string | null | undefined {
@@ -260,12 +215,6 @@ function parseExaMcpTextPayload(payload: unknown): ExaSearchResponse | null {
 	return { results };
 }
 
-export function normalizeSearchType(type: ExaSearchParamType | undefined): ExaSearchType {
-	if (!type) return "auto";
-	if (type === "keyword") return "fast";
-	return type;
-}
-
 /** Maximum number of per-result summaries to include in the synthesized answer. */
 const MAX_ANSWER_SUMMARIES = 3;
 
@@ -291,10 +240,9 @@ export function buildExaRequestBody(params: ExaSearchParams): Record<string, unk
 	const body: Record<string, unknown> = {
 		query: params.query,
 		numResults: params.num_results ?? 10,
-		type: normalizeSearchType(params.type),
-		contents: {
-			summary: { query: params.query },
-		},
+		...(params.mode === "full"
+			? { type: "auto", contents: { summary: { query: params.query } } }
+			: { type: "lite", contents: { highlights: { maxCharacters: MAX_EXA_SNIPPET_CHARS } } }),
 	};
 
 	if (params.include_domains?.length) {
@@ -418,7 +366,7 @@ async function callExaMcpSearch(params: ExaSearchParams): Promise<ExaSearchRespo
 		}
 		throw new SearchProviderError("exa", message || "Exa MCP returned an error");
 	}
-	const responsePayload = normalizeExaMcpPayload(mcpResponse.result);
+	const responsePayload = normalizeMcpToolPayload(mcpResponse.result);
 	if (isSearchResponse(responsePayload)) {
 		return responsePayload;
 	}
@@ -443,6 +391,13 @@ export async function searchExa(params: ExaSearchParams): Promise<SearchResponse
 		storedKey && params.authStorage
 			? params.authStorage.keys.resolver("exa", { sessionId: params.sessionId })
 			: getEnvApiKey("exa");
+	// A failed credential lookup must not downgrade a configured user to the anonymous MCP.
+	if (!keyOrResolver && params.authStorage?.keys.source("exa") !== undefined) {
+		throw new SearchProviderError(
+			"exa",
+			"Exa credentials could not be resolved. Check your configured API key or credential helper.",
+		);
+	}
 	const response = keyOrResolver
 		? await withAuth(keyOrResolver, key => callExaSearch(key, params), { signal: params.signal })
 		: await callExaMcpSearch(params);
@@ -456,7 +411,7 @@ export async function searchExa(params: ExaSearchParams): Promise<SearchResponse
 			sources.push({
 				title: result.title ?? result.url,
 				url: result.url,
-				snippet: (result.summary || result.text || result.highlights?.join(" ") || undefined)?.slice(
+				snippet: (result.highlights?.join(" ") || result.summary || result.text || undefined)?.slice(
 					0,
 					MAX_EXA_SNIPPET_CHARS,
 				),
@@ -501,11 +456,16 @@ export class ExaProvider extends SearchProvider {
 		return true;
 	}
 
+	override isKeyless(authStorage: AuthStorage): boolean {
+		return authStorage.keys.source("exa") === undefined;
+	}
+
 	search(params: SearchParams): Promise<SearchResponse> {
 		const parsed = params.parsedQuery ?? parseSearchQuery(params.query);
 		return searchExa({
 			...directiveParams(parsed),
 			num_results: params.numSearchResults ?? params.limit,
+			mode: cfgExaSearchMode.get(settings),
 			signal: params.signal,
 			timeoutMs: params.timeoutMs,
 			authStorage: params.authStorage,

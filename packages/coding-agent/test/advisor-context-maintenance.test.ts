@@ -3,42 +3,96 @@ import { Agent, type AgentMessage, type CompactionSummaryMessage } from "@oh-my-
 import * as compactionModule from "@oh-my-pi/pi-agent-core/compaction";
 import { calculateContextTokens, resolveThresholdTokens } from "@oh-my-pi/pi-agent-core/compaction";
 import { buildOpenAiNativeHistory } from "@oh-my-pi/pi-agent-core/compaction/openai";
-import type { AssistantMessage, Model, OpenAIResponsesHistoryPayload } from "@oh-my-pi/pi-ai";
+import type { AssistantMessage, Context, Model, OpenAIResponsesHistoryPayload } from "@oh-my-pi/pi-ai";
 import { convertAnthropicMessages } from "@oh-my-pi/pi-ai/providers/anthropic";
 import { createMockModel, type MockModel, registerMockApi } from "@oh-my-pi/pi-ai/providers/mock";
 import { buildParams } from "@oh-my-pi/pi-ai/providers/openai-responses";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { estimateToolSchemaTokens } from "@oh-my-pi/pi-tui/status-line/context-usage";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
+import {
+	cfgCompaction,
+	cfgCompactionEnabled,
+	cfgCompactionKeepRecentTokens,
+	cfgCompactionThresholdTokens,
+} from "@oh-my-pi/pi-coding-agent/session/context-settings";
+import { estimateToolSchemaTokens } from "@oh-my-pi/pi-coding-agent/session/context-usage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
 import { asGlobalFetch } from "./helpers/fetch-mock";
 
-import {
-	cfgCompaction,
-	cfgCompactionKeepRecentTokens,
-	cfgCompactionThresholdTokens,
-} from "@oh-my-pi/pi-coding-agent/session/context-settings";
-
 const CONTEXT_WINDOW = 372_000;
-const CACHE_READ_TOKENS = 371_200;
-const INPUT_TOKENS = 200;
-const OUTPUT_TOKENS = 150;
-
-interface MaintenanceHarness {
-	advisor: Agent;
-	advisorMock: MockModel;
-	modelRegistry: ModelRegistry;
-	settings: Settings;
-}
+const ANCHOR_TOKENS = 371_200 + 200 + 150;
 
 interface AdvisorCompactionSummaryFixture extends CompactionSummaryMessage {
 	advisorUsageAnchorStartIndex?: number;
 	preserveData?: compactionModule.CompactionResult["preserveData"];
+}
+
+const key = (model: Model) => `${model.provider}/${model.id}`;
+const count = (text: string, needle: string) => text.split(needle).length - 1;
+const responsesWire = (model: Model, context: Context) =>
+	JSON.stringify(buildParams(model as Model<"openai-responses">, context, undefined, undefined).params.input);
+
+function usageAnchor(
+	advisorMock: MockModel,
+	timestamp: number,
+	cost = 0,
+	text = "prior advisor output",
+): AssistantMessage {
+	return {
+		role: "assistant",
+		content: [{ type: "text", text }],
+		api: advisorMock.api,
+		provider: advisorMock.provider,
+		model: advisorMock.id,
+		usage: {
+			input: 200,
+			output: 150,
+			cacheRead: 371_200,
+			cacheWrite: 0,
+			totalTokens: ANCHOR_TOKENS,
+			cost: { input: 0, output: cost, cacheRead: 0, cacheWrite: 0, total: cost },
+		},
+		stopReason: "stop",
+		timestamp,
+	};
+}
+
+function compactionSummary(timestamp: number): AdvisorCompactionSummaryFixture {
+	// `[summary, retained]` is the compacted array; index 2 is the first
+	// position eligible for a newly appended provider-usage anchor.
+	return {
+		role: "compactionSummary",
+		summary: "bounded advisor summary",
+		tokensBefore: ANCHOR_TOKENS,
+		timestamp,
+		advisorUsageAnchorStartIndex: 2,
+	};
+}
+
+function nativeSummary(provider: string): AdvisorCompactionSummaryFixture & {
+	providerPayload: OpenAIResponsesHistoryPayload;
+} {
+	const compactionItem = { type: "compaction", encrypted_content: "advisor-native-state" };
+	const replacementHistory = [
+		{ type: "message", role: "user", content: [{ type: "input_text", text: "native-retained-decision" }] },
+		compactionItem,
+	];
+	return {
+		...compactionSummary(Date.now() - 3_000),
+		advisorUsageAnchorStartIndex: 1,
+		providerPayload: { type: "openaiResponsesHistory", provider, items: replacementHistory },
+		preserveData: { openaiRemoteCompaction: { provider, replacementHistory, compactionItem } },
+	};
+}
+
+function expectNativeReplay(wire: string): void {
+	expect(count(wire, "native-retained-decision")).toBe(1);
+	expect(count(wire, "advisor-native-state")).toBe(1);
 }
 
 describe("AgentSession advisor context maintenance", () => {
@@ -47,7 +101,7 @@ describe("AgentSession advisor context maintenance", () => {
 	let session: AgentSession;
 
 	beforeAll(() => {
-		tempDir = TempDir.createSync("@pi-advisor-context-maintenance-");
+		tempDir = TempDir.createSync("pi-advisor-context-maintenance-");
 		authStorage = createInMemoryAuthStorage();
 		authStorage.keys.setRuntime("anthropic", "test-key");
 	});
@@ -62,24 +116,18 @@ describe("AgentSession advisor context maintenance", () => {
 		await tempDir.remove();
 	});
 
-	function createHarness(contextPromotionTarget?: string, contextPromotionEnabled = false): MaintenanceHarness {
-		const primaryMock = createMockModel({
-			provider: "anthropic",
-			responses: [{ content: ["primary complete"] }],
-		});
-		const advisorMock = createMockModel({
-			provider: "anthropic",
-			contextWindow: CONTEXT_WINDOW,
-			responses: [{ content: ["advisor reviewed current update"] }],
-		});
-		Object.assign(advisorMock, { contextPromotionTarget });
+	function openSession(
+		advisorMock: MockModel,
+		overrides: Record<string, unknown>,
+		primaryMock = createMockModel({ provider: "anthropic", responses: [{ content: ["primary complete"] }] }),
+	) {
 		const modelRegistry = new ModelRegistry(authStorage, tempDir.join("models.yml"));
 		const settings = Settings.isolated({
 			"advisor.syncBacklog": "1",
 			"compaction.enabled": true,
 			"compaction.methodOrder": ["soft"],
-			"contextPromotion.enabled": contextPromotionEnabled,
-			modelRoles: { advisor: "anthropic/claude-sonnet-4-5" },
+			"contextPromotion.enabled": false,
+			...overrides,
 		});
 		const agent = new Agent({
 			getApiKey: () => "test-key",
@@ -91,72 +139,32 @@ describe("AgentSession advisor context maintenance", () => {
 			sessionManager: SessionManager.inMemory(),
 			settings,
 			modelRegistry,
-			advisorTools: [],
 			advisorStreamFn: advisorMock.stream,
 		});
 		expect(session.setAdvisorEnabled(true)).toBe(true);
 		const advisor = session.getAdvisorAgent();
 		if (!advisor) throw new Error("Expected advisor agent to be active");
-		advisor.setModel(advisorMock);
+		return { advisor, modelRegistry, settings, primaryMock };
+	}
 
+	function createHarness(contextPromotionTarget?: string, contextPromotionEnabled = false) {
+		const advisorMock = createMockModel({
+			provider: "anthropic",
+			contextWindow: CONTEXT_WINDOW,
+			responses: [{ content: ["advisor reviewed current update"] }],
+		});
+		Object.assign(advisorMock, { contextPromotionTarget });
+		const opened = openSession(advisorMock, {
+			"contextPromotion.enabled": contextPromotionEnabled,
+			modelRoles: { advisor: "anthropic/claude-sonnet-4-5" },
+		});
+		opened.advisor.setModel(advisorMock);
 		// Keep maintenance on the no-summary recovery branch without blocking the
 		// primary prompt's own credential preflight.
-		vi.spyOn(modelRegistry, "getApiKey").mockImplementation(async model =>
-			model === primaryMock ? "test-key" : undefined,
+		vi.spyOn(opened.modelRegistry, "getApiKey").mockImplementation(async model =>
+			model === opened.primaryMock ? "test-key" : undefined,
 		);
-		return { advisor, advisorMock, modelRegistry, settings };
-	}
-
-	function usageAnchor(advisorMock: MockModel, timestamp: number, cost = 0): AssistantMessage {
-		return {
-			role: "assistant",
-			content: [{ type: "text", text: "prior advisor output" }],
-			api: advisorMock.api,
-			provider: advisorMock.provider,
-			model: advisorMock.id,
-			usage: {
-				input: INPUT_TOKENS,
-				output: OUTPUT_TOKENS,
-				cacheRead: CACHE_READ_TOKENS,
-				cacheWrite: 0,
-				totalTokens: CACHE_READ_TOKENS + INPUT_TOKENS + OUTPUT_TOKENS,
-				cost: { input: 0, output: cost, cacheRead: 0, cacheWrite: 0, total: cost },
-			},
-			stopReason: "stop",
-			timestamp,
-		};
-	}
-
-	function compactionSummary(timestamp: number): AdvisorCompactionSummaryFixture {
-		return {
-			role: "compactionSummary",
-			summary: "bounded advisor summary",
-			tokensBefore: CACHE_READ_TOKENS + INPUT_TOKENS + OUTPUT_TOKENS,
-			timestamp,
-			// `[summary, retained]` is the compacted array; index 2 is the first
-			// position eligible for a newly appended provider-usage anchor.
-			advisorUsageAnchorStartIndex: 2,
-		};
-	}
-
-	function nativeSummary(provider: string): AdvisorCompactionSummaryFixture & {
-		providerPayload: OpenAIResponsesHistoryPayload;
-	} {
-		const compactionItem = { type: "compaction", encrypted_content: "advisor-native-state" };
-		const replacementHistory = [
-			{
-				type: "message",
-				role: "user",
-				content: [{ type: "input_text", text: "native-retained-decision" }],
-			},
-			compactionItem,
-		];
-		return {
-			...compactionSummary(Date.now() - 3_000),
-			advisorUsageAnchorStartIndex: 1,
-			providerPayload: { type: "openaiResponsesHistory", provider, items: replacementHistory },
-			preserveData: { openaiRemoteCompaction: { provider, replacementHistory, compactionItem } },
-		};
+		return { ...opened, advisorMock };
 	}
 
 	function createAdvisorFallbackHarness(options?: {
@@ -164,10 +172,6 @@ describe("AgentSession advisor context maintenance", () => {
 		contextPromotionEnabled?: boolean;
 		remoteEnabled?: boolean;
 	}) {
-		const primaryMock = createMockModel({
-			provider: "anthropic",
-			responses: [{ content: ["primary complete"] }],
-		});
 		const advisorMock = createMockModel({
 			provider: "openai",
 			responses: [{ content: ["advisor reviewed current update"] }],
@@ -182,34 +186,13 @@ describe("AgentSession advisor context maintenance", () => {
 		if (!nativeModel || !sameProviderModel || !crossProviderModel) {
 			throw new Error("Expected bundled compaction models");
 		}
-
 		authStorage.keys.setRuntime(nativeModel.provider, "openai-key");
-		const modelRegistry = new ModelRegistry(authStorage, tempDir.join("models.yml"));
-		const settings = Settings.isolated({
-			"advisor.syncBacklog": "1",
-			"compaction.enabled": true,
+		const opened = openSession(advisorMock, {
 			"compaction.methodOrder": options?.remoteEnabled === false ? ["soft"] : ["remote", "soft"],
 			"contextPromotion.enabled": options?.contextPromotionEnabled ?? false,
+			modelRoles: { advisor: key(nativeModel), smol: key(sameProviderModel), slow: key(crossProviderModel) },
 		});
-		settings.setModelRole("advisor", `${nativeModel.provider}/${nativeModel.id}`);
-		settings.setModelRole("smol", `${sameProviderModel.provider}/${sameProviderModel.id}`);
-		settings.setModelRole("slow", `${crossProviderModel.provider}/${crossProviderModel.id}`);
-		const agent = new Agent({
-			getApiKey: () => "test-key",
-			initialState: { model: primaryMock, systemPrompt: [], tools: [] },
-			streamFn: primaryMock.stream,
-		});
-		session = new AgentSession({
-			agent,
-			sessionManager: SessionManager.inMemory(),
-			settings,
-			modelRegistry,
-			advisorTools: [],
-			advisorStreamFn: advisorMock.stream,
-		});
-		expect(session.setAdvisorEnabled(true)).toBe(true);
-		const advisor = session.getAdvisorAgent();
-		if (!advisor) throw new Error("Expected advisor agent to be active");
+		const { advisor, modelRegistry } = opened;
 		advisor.setModel(nativeModel);
 		const apiKeySpy = vi.spyOn(modelRegistry, "getApiKey").mockResolvedValue("test-key");
 		vi.spyOn(modelRegistry, "getAvailable").mockReturnValue([nativeModel, sameProviderModel, crossProviderModel]);
@@ -217,16 +200,25 @@ describe("AgentSession advisor context maintenance", () => {
 			usageAnchor(advisorMock, Date.now() - 2_000),
 			usageAnchor(advisorMock, Date.now() - 1_000),
 		);
-		return {
-			advisor,
-			advisorMock,
-			primaryMock,
-			apiKeySpy,
-			crossProviderModel,
-			nativeModel,
-			sameProviderModel,
-			settings,
-		};
+		return { ...opened, advisorMock, apiKeySpy, crossProviderModel, nativeModel, sameProviderModel };
+	}
+
+	function seedNativeHistory(advisor: Agent, advisorMock: MockModel, provider: string): AgentMessage[] {
+		advisor.replaceMessages([
+			nativeSummary(provider),
+			usageAnchor(advisorMock, Date.now() - 1_000),
+			usageAnchor(advisorMock, Date.now()),
+		]);
+		return [...advisor.state.messages];
+	}
+
+	function mockCompactResult(summary: string, extra: Partial<compactionModule.CompactionResult> = {}) {
+		return vi.spyOn(compactionModule, "compact").mockImplementation(async preparation => ({
+			summary,
+			firstKeptEntryId: preparation.firstKeptEntryId,
+			tokensBefore: 42,
+			...extra,
+		}));
 	}
 
 	it("maintains a 371,200-token cached advisor context before the 372,000-token window", async () => {
@@ -242,11 +234,8 @@ describe("AgentSession advisor context maintenance", () => {
 		const update = advisorCall.context.messages.find(message => message.role === "user");
 		if (!update) throw new Error("Expected the advisor's incremental update");
 		const threshold = resolveThresholdTokens(CONTEXT_WINDOW, cfgCompaction.get(settings));
-		const providerAndUpdateTokens =
-			calculateContextTokens(anchor.usage) + advisor.tokenizer.countMessage(update as AgentMessage);
-		expect(calculateContextTokens(anchor.usage)).toBe(CACHE_READ_TOKENS + INPUT_TOKENS + OUTPUT_TOKENS);
-		expect(providerAndUpdateTokens).toBeGreaterThan(threshold);
-
+		expect(calculateContextTokens(anchor.usage)).toBe(ANCHOR_TOKENS);
+		expect(ANCHOR_TOKENS + advisor.tokenizer.countMessage(update as AgentMessage)).toBeGreaterThan(threshold);
 		// Provider usage triggers maintenance, but recovery sends only the bounded
 		// current update into the reset advisor context.
 		expect(JSON.stringify(advisorCall.context.messages)).toContain("small current update");
@@ -260,7 +249,7 @@ describe("AgentSession advisor context maintenance", () => {
 			provider: "anthropic",
 			contextWindow: CONTEXT_WINDOW + 1,
 		});
-		const { advisor, advisorMock, modelRegistry } = createHarness(`${promotion.provider}/${promotion.id}`, true);
+		const { advisor, advisorMock, modelRegistry } = createHarness(key(promotion), true);
 		vi.spyOn(modelRegistry, "getAvailable").mockReturnValue([advisor.state.model, promotion]);
 		const credentialStarted = Promise.withResolvers<void>();
 		const releaseCredential = Promise.withResolvers<void>();
@@ -275,10 +264,7 @@ describe("AgentSession advisor context maintenance", () => {
 			}
 			return "test-key";
 		});
-		advisor.emitExternalEvent({
-			type: "message_end",
-			message: usageAnchor(advisorMock, Date.now() - 1_000),
-		});
+		advisor.emitExternalEvent({ type: "message_end", message: usageAnchor(advisorMock, Date.now() - 1_000) });
 
 		const prompt = session.prompt("trigger advisor context promotion");
 		await credentialStarted.promise;
@@ -290,86 +276,89 @@ describe("AgentSession advisor context maintenance", () => {
 		expect(session.getAdvisorAgent()?.state.model.id).toBe(advisorMock.id);
 	});
 
-	it("includes advisor system prompt and tool schemas in the local maintenance floor", async () => {
-		const { advisor, advisorMock, settings } = createHarness();
-		const seed: AgentMessage = { role: "user", content: "small stored advisor message", timestamp: 1 };
-		advisor.state.messages.push(seed);
-		const storedTokens = advisor.tokenizer.countMessage(seed, { excludeEncryptedReasoning: true });
-		const fixedPrefixTokens =
-			advisor.tokenizer.countTokens(advisor.state.systemPrompt) +
-			estimateToolSchemaTokens(advisor.state.tools, advisor.tokenizer);
-		const threshold = storedTokens + Math.floor(fixedPrefixTokens / 2);
-		cfgCompactionThresholdTokens.set(settings, threshold);
+	it.each([false, true])(
+		"counts advisor system prompt and tool schemas in the local floor (promoted to deferred schemas: %s)",
+		async promote => {
+			const promotion = {
+				...createMockModel({
+					id: "deferred-schema-promotion",
+					provider: "anthropic",
+					contextWindow: CONTEXT_WINDOW + 1,
+				}),
+				toolSchemasInContext: false,
+			};
+			const { advisor, advisorMock, modelRegistry, settings } = promote
+				? createHarness(key(promotion), true)
+				: createHarness();
+			if (promote) {
+				vi.spyOn(modelRegistry, "getAvailable").mockReturnValue([advisor.state.model, promotion]);
+				vi.spyOn(modelRegistry, "getApiKey").mockResolvedValue("test-key");
+			}
+			const seed: AgentMessage = { role: "user", content: "small stored advisor message", timestamp: 1 };
+			advisor.state.messages.push(seed);
+			const storedTokens = advisor.tokenizer.countMessage(seed, { excludeEncryptedReasoning: true });
+			const promptTokens = advisor.tokenizer.countTokens(advisor.state.systemPrompt);
+			const schemaTokens = estimateToolSchemaTokens(advisor.state.tools, advisor.tokenizer);
+			const threshold = promote
+				? storedTokens + promptTokens + Math.floor(schemaTokens / 2)
+				: storedTokens + Math.floor((promptTokens + schemaTokens) / 2);
+			cfgCompactionThresholdTokens.set(settings, threshold);
 
-		await session.prompt("tiny local-floor update");
+			await session.prompt("tiny local-floor update");
 
-		const advisorCall = advisorMock.calls[0];
-		const update = advisorCall.context.messages.find(message => message.role === "user");
-		if (!update) throw new Error("Expected the advisor's incremental update");
-		const messagesOnlyTokens = storedTokens + advisor.tokenizer.countMessage(update as AgentMessage);
-		expect(messagesOnlyTokens).toBeLessThan(threshold);
-		expect(messagesOnlyTokens + fixedPrefixTokens).toBeGreaterThan(threshold);
-		expect(JSON.stringify(advisor.state.messages)).not.toContain("small stored advisor message");
-	});
+			expect(advisorMock.calls).toHaveLength(1);
+			if (promote) {
+				// Re-evaluated against the promoted model, which no longer counts schemas.
+				expect(advisor.state.model.id).toBe(promotion.id);
+				expect(JSON.stringify(advisorMock.calls[0].context.messages)).toContain("small stored advisor message");
+				return;
+			}
+			const update = advisorMock.calls[0].context.messages.find(message => message.role === "user");
+			if (!update) throw new Error("Expected the advisor's incremental update");
+			const messagesOnlyTokens = storedTokens + advisor.tokenizer.countMessage(update as AgentMessage);
+			expect(messagesOnlyTokens).toBeLessThan(threshold);
+			expect(messagesOnlyTokens + promptTokens + schemaTokens).toBeGreaterThan(threshold);
+			expect(JSON.stringify(advisor.state.messages)).not.toContain("small stored advisor message");
+		},
+	);
 
-	it("ignores retained provider usage that predates the latest advisor compaction", async () => {
+	it.each([
+		{ fresh: false, retainedSent: true },
+		{ fresh: true, retainedSent: false },
+	])("compaction boundary: fresh equal-timestamp usage after it=$fresh", async ({ fresh, retainedSent }) => {
+		// Retained usage predating the compaction is ignored; usage appended after the
+		// explicit boundary counts even with an equal timestamp.
 		const { advisor, advisorMock } = createHarness();
 		const compactedAt = Date.now();
-		const summary = compactionSummary(compactedAt);
-		const retained = usageAnchor(advisorMock, compactedAt);
-		retained.content = [{ type: "text", text: "retained pre-compaction output" }];
-		advisor.state.messages.push(summary, retained);
+		advisor.state.messages.push(
+			compactionSummary(compactedAt),
+			usageAnchor(advisorMock, compactedAt, 0, "retained pre-compaction output"),
+		);
+		if (fresh) advisor.state.messages.push(usageAnchor(advisorMock, compactedAt, 0, "fresh post-compaction output"));
 
 		await session.prompt("post-compaction update");
 
 		expect(advisorMock.calls).toHaveLength(1);
 		const sentContext = JSON.stringify(advisorMock.calls[0].context.messages);
-		expect(sentContext).toContain("retained pre-compaction output");
 		expect(sentContext).toContain("post-compaction update");
-	});
-
-	it("accepts equal-timestamp usage appended after the explicit compaction boundary", async () => {
-		const { advisor, advisorMock } = createHarness();
-		const compactedAt = Date.now();
-		const summary = compactionSummary(compactedAt);
-		const retained = usageAnchor(advisorMock, compactedAt);
-		retained.content = [{ type: "text", text: "retained pre-compaction output" }];
-		const fresh = usageAnchor(advisorMock, compactedAt);
-		fresh.content = [{ type: "text", text: "fresh post-compaction output" }];
-		advisor.state.messages.push(summary, retained, fresh);
-
-		await session.prompt("equal-timestamp post-compaction update");
-
-		expect(advisorMock.calls).toHaveLength(1);
-		const sentContext = JSON.stringify(advisorMock.calls[0].context.messages);
-		expect(sentContext).toContain("equal-timestamp post-compaction update");
-		expect(sentContext).not.toContain("retained pre-compaction output");
+		expect(sentContext.includes("retained pre-compaction output")).toBe(retainedSent);
 		expect(sentContext).not.toContain("fresh post-compaction output");
 	});
 
 	it("forwards compaction metadata and aborts transitions without fallback or re-prime", async () => {
 		// Regression for #6625 review: advisor overflow compaction issues a direct
-		// `compact(...)` request that bypasses the advisor `Agent`, so the metadata
-		// resolver installed on the agent never runs for it. The direct call must
-		// still emit the advisor's `metadata.user_id` session identity.
-		// The advisor model is the first compaction candidate; registering the mock
-		// API lets the compaction one-shot's `completeSimple` route to it so the
-		// summarization request actually reaches the mock (and its recorded calls).
+		// `compact(...)` request that bypasses the advisor `Agent`; it must still emit
+		// the advisor's `metadata.user_id` session identity.
 		registerMockApi();
 		const compactionStarted = Promise.withResolvers<void>();
 		const releaseCompaction = Promise.withResolvers<void>();
 		let fallbackCalls = 0;
-		const primaryMock = createMockModel({
-			provider: "anthropic",
-			responses: [{ content: ["primary complete"] }],
-		});
+		const isCompaction = (messages: unknown) => JSON.stringify(messages).includes("<conversation>");
 		const advisorMock = createMockModel({
 			provider: "anthropic",
 			contextWindow: CONTEXT_WINDOW,
 			handler: async (context, options) => {
-				if (!JSON.stringify(context.messages).includes("<conversation>")) {
-					return { content: ["advisor reviewed current update"] };
-				}
+				if (!isCompaction(context.messages)) return { content: ["advisor reviewed current update"] };
 				compactionStarted.resolve();
 				const signal = options?.signal;
 				if (!signal) throw new Error("Expected compaction abort signal");
@@ -389,39 +378,14 @@ describe("AgentSession advisor context maintenance", () => {
 				return { content: ["unexpected fallback"] };
 			},
 		});
-		const modelRegistry = new ModelRegistry(authStorage, tempDir.join("models.yml"));
-		const settings = Settings.isolated({
-			"advisor.syncBacklog": "1",
-			"compaction.enabled": true,
-			"compaction.methodOrder": ["soft"],
-			"contextPromotion.enabled": false,
+		const { advisor, modelRegistry } = openSession(advisorMock, {
 			modelRoles: { advisor: "anthropic/claude-sonnet-4-5" },
 		});
-		const agent = new Agent({
-			getApiKey: () => "test-key",
-			initialState: { model: primaryMock, systemPrompt: [], tools: [] },
-			streamFn: primaryMock.stream,
-		});
-		session = new AgentSession({
-			agent,
-			sessionManager: SessionManager.inMemory(),
-			settings,
-			modelRegistry,
-			advisorTools: [],
-			advisorStreamFn: advisorMock.stream,
-		});
-		expect(session.setAdvisorEnabled(true)).toBe(true);
-		const advisor = session.getAdvisorAgent();
-		if (!advisor?.sessionId) throw new Error("Expected advisor agent with a provider session id");
+		if (!advisor.sessionId) throw new Error("Expected advisor provider session id");
 		advisor.setModel(advisorMock);
 		vi.spyOn(modelRegistry, "getAvailable").mockReturnValue([advisorMock, fallbackMock]);
-		// Unlike the recovery-branch harness, the advisor holds usable credentials
-		// so maintenance runs the LLM summarization compaction path.
 		const getApiKey = vi.spyOn(modelRegistry, "getApiKey").mockResolvedValue("test-key");
-
-		// Two accumulated turns so compaction has older history to summarize while
-		// retaining the most recent one (a single message would be fully retained,
-		// making compaction a no-op).
+		// Two turns so compaction summarizes older history while retaining the newest.
 		advisor.state.messages.push(
 			usageAnchor(advisorMock, Date.now() - 2_000),
 			usageAnchor(advisorMock, Date.now() - 1_000),
@@ -432,29 +396,19 @@ describe("AgentSession advisor context maintenance", () => {
 		await compactionStarted.promise;
 		const failure = new Error("new session failed");
 		vi.spyOn(session.sessionManager, "newSession").mockRejectedValue(failure);
-		const transition = session.newSession();
 		try {
-			await expect(transition).rejects.toThrow(failure);
+			await expect(session.newSession()).rejects.toThrow(failure);
 			expect(fallbackCalls).toBe(0);
 			expect(advisor.state.messages).toEqual(previousAdvisorMessages);
-			expect(getApiKey).toHaveBeenCalledWith(advisorMock, advisor.sessionId, {
-				signal: expect.any(AbortSignal),
-			});
+			expect(getApiKey).toHaveBeenCalledWith(advisorMock, advisor.sessionId, { signal: expect.any(AbortSignal) });
 		} finally {
 			releaseCompaction.resolve();
 			await prompt;
 		}
 
-		// A summarization compaction one-shot actually ran (its prompt wraps the
-		// conversation in <conversation> tags).
-		const compactionCalls = advisorMock.calls.filter(call =>
-			JSON.stringify(call.context.messages).includes("<conversation>"),
-		);
+		const compactionCalls = advisorMock.calls.filter(call => isCompaction(call.context.messages));
 		expect(compactionCalls.length).toBeGreaterThan(0);
 		expect(compactionCalls.every(call => call.options?.signal instanceof AbortSignal)).toBe(true);
-
-		// Every advisor request — the compaction one-shot and the advisor turn —
-		// carries the advisor's own provider session id via metadata.user_id.
 		for (const call of advisorMock.calls) {
 			const userId = call.options?.metadata?.user_id;
 			if (typeof userId !== "string") throw new Error("Expected advisor metadata.user_id");
@@ -478,7 +432,7 @@ describe("AgentSession advisor context maintenance", () => {
 					enabled: readerNativeEnabled,
 					v2StreamingEnabled: false,
 				},
-				compactionModel: `${writer.provider}/${writer.id}`,
+				compactionModel: key(writer),
 			});
 			vi.spyOn(session.modelRegistry, "getAvailable").mockReturnValue([advisor.state.model, writer]);
 			cfgCompactionKeepRecentTokens.set(settings, 1);
@@ -486,80 +440,64 @@ describe("AgentSession advisor context maintenance", () => {
 			if (retained?.role !== "assistant") throw new Error("Expected retained advisor output");
 			retained.content = [{ type: "text", text: "retained-advisor-boundary" }];
 			const requests: Array<{ input: Array<Record<string, unknown>> }> = [];
-			const fetchFixture = asGlobalFetch(async (_url, init) => {
-				requests.push(JSON.parse(String(init?.body)) as (typeof requests)[number]);
-				const output =
-					requests.length === 1
-						? [
-								{
-									type: "message",
-									role: "user",
-									content: [{ type: "input_text", text: "archived-advisor-decision" }],
-								},
-								{
-									type: "message",
-									role: "assistant",
-									content: [{ type: "output_text", text: "retained-advisor-boundary" }],
-								},
-								{ type: "compaction", encrypted_content: "advisor-replay-1" },
-							]
-						: [{ type: "compaction", encrypted_content: "advisor-replay-2" }];
-				return new Response(JSON.stringify({ output }));
+			const message = (role: string, type: string, text: string) => ({
+				type: "message",
+				role,
+				content: [{ type, text }],
 			});
-			vi.spyOn(globalThis, "fetch").mockImplementation(fetchFixture);
+			vi.spyOn(globalThis, "fetch").mockImplementation(
+				asGlobalFetch(async (_url, init) => {
+					requests.push(JSON.parse(String(init?.body)) as (typeof requests)[number]);
+					const output =
+						requests.length === 1
+							? [
+									message("user", "input_text", "archived-advisor-decision"),
+									message("assistant", "output_text", "retained-advisor-boundary"),
+									{ type: "compaction", encrypted_content: "advisor-replay-1" },
+								]
+							: [{ type: "compaction", encrypted_content: "advisor-replay-2" }];
+					return new Response(JSON.stringify({ output }));
+				}),
+			);
+			const expectFirstReplay = (wire: string) => {
+				expect(wire).toContain("archived-advisor-decision");
+				expect(count(wire, "retained-advisor-boundary")).toBe(1);
+				expect(count(wire, "advisor-replay-1")).toBe(1);
+			};
 
 			await session.prompt("first update after native maintenance");
-			const firstInput = JSON.stringify(
-				buildParams(
-					advisor.state.model as Model<"openai-responses">,
-					advisorMock.calls[0].context,
-					undefined,
-					undefined,
-				).params.input,
-			);
-			expect(firstInput).toContain("archived-advisor-decision");
-			expect(firstInput.match(/retained-advisor-boundary/g)).toHaveLength(1);
-			expect(firstInput.match(/advisor-replay-1/g)).toHaveLength(1);
+			expectFirstReplay(responsesWire(advisor.state.model, advisorMock.calls[0].context));
 
 			primaryMock.push({ content: ["second primary update complete"] });
 			advisorMock.push({ content: ["second advisor review complete"] });
 			advisor.state.messages.push(usageAnchor(advisorMock, Date.now()));
 			await session.prompt("second update after native maintenance");
 			expect(requests).toHaveLength(2);
-			const secondCompactionInput = JSON.stringify(requests[1].input);
-			expect(secondCompactionInput).toContain("archived-advisor-decision");
-			expect(secondCompactionInput.match(/retained-advisor-boundary/g)).toHaveLength(1);
-			expect(secondCompactionInput.match(/advisor-replay-1/g)).toHaveLength(1);
-			const secondInput = JSON.stringify(
-				buildParams(
-					advisor.state.model as Model<"openai-responses">,
-					advisorMock.calls[1].context,
-					undefined,
-					undefined,
-				).params.input,
-			);
-			expect(secondInput.match(/advisor-replay-2/g)).toHaveLength(1);
+			expectFirstReplay(JSON.stringify(requests[1].input));
+			const secondInput = responsesWire(advisor.state.model, advisorMock.calls[1].context);
+			expect(count(secondInput, "advisor-replay-2")).toBe(1);
 			expect(secondInput).not.toContain("advisor-replay-1");
 			expect(secondInput).not.toContain("prior advisor output");
 		},
 	);
+
+	function portableSummarizer(id: string, text: string): MockModel {
+		const summarizer = createMockModel({ id, provider: "openai", handler: () => ({ content: [text] }) });
+		Object.assign(summarizer, { remoteCompaction: { enabled: true, v2StreamingEnabled: false } });
+		return summarizer;
+	}
 
 	it.each(["anthropic", "openai"])(
 		"uses a portable summary when an %s Anthropic-API advisor targets native OpenAI compaction",
 		async provider => {
 			registerMockApi();
 			const { advisor, advisorMock, modelRegistry, settings } = createHarness();
-			const summarizer = createMockModel({
-				id: "foreign-native-summarizer",
-				provider: "openai",
-				handler: () => ({ content: ["portable archived decision"] }),
-			});
-			Object.assign(summarizer, { remoteCompaction: { enabled: true, v2StreamingEnabled: false } });
+			const summarizer = portableSummarizer("foreign-native-summarizer", "portable archived decision");
 			const active: Model<"anthropic-messages"> = {
 				...getBundledModel<"anthropic-messages">("anthropic", "claude-sonnet-4-5"),
 				provider,
 				contextWindow: CONTEXT_WINDOW,
-				compactionModel: `${summarizer.provider}/${summarizer.id}`,
+				compactionModel: key(summarizer),
 			};
 			advisor.setModel(active);
 			cfgCompactionKeepRecentTokens.set(settings, 1);
@@ -589,7 +527,7 @@ describe("AgentSession advisor context maintenance", () => {
 
 			const wire = JSON.stringify(convertAnthropicMessages(advisorMock.calls[0].context.messages, active, false));
 			expect(wire).toContain("portable archived decision");
-			expect(wire.match(/retained-readable-tail/g)).toHaveLength(1);
+			expect(count(wire, "retained-readable-tail")).toBe(1);
 			expect(JSON.stringify(summarizer.calls[0].context.messages)).toContain("archived readable decision");
 			expect(advisor.state.model.id).toBe(active.id);
 		},
@@ -597,28 +535,19 @@ describe("AgentSession advisor context maintenance", () => {
 
 	it("chooses compaction for the effective model after a promotion still overflows", async () => {
 		registerMockApi();
-		const { advisor, advisorMock, nativeModel, crossProviderModel, settings, apiKeySpy } =
-			createAdvisorFallbackHarness({ contextPromotionEnabled: true });
-		const summarizer = createMockModel({
-			id: "promoted-model-summarizer",
-			provider: "openai",
-			handler: () => ({ content: ["portable promoted-model summary"] }),
+		const { advisor, advisorMock, nativeModel, crossProviderModel, settings } = createAdvisorFallbackHarness({
+			contextPromotionEnabled: true,
 		});
-		Object.assign(summarizer, { remoteCompaction: { enabled: true, v2StreamingEnabled: false } });
-		const promoted = {
-			...crossProviderModel,
-			contextWindow: 200_000,
-			compactionModel: `${summarizer.provider}/${summarizer.id}`,
-		};
+		const summarizer = portableSummarizer("promoted-model-summarizer", "portable promoted-model summary");
+		const promoted = { ...crossProviderModel, contextWindow: 200_000, compactionModel: key(summarizer) };
 		const active = {
 			...nativeModel,
 			contextWindow: 100_000,
-			contextPromotionTarget: `${promoted.provider}/${promoted.id}`,
+			contextPromotionTarget: key(promoted),
 			remoteCompaction: { ...nativeModel.remoteCompaction, v2StreamingEnabled: false },
 		};
 		advisor.setModel(active);
 		cfgCompactionKeepRecentTokens.set(settings, 1);
-		apiKeySpy.mockResolvedValue("test-key");
 		vi.spyOn(session.modelRegistry, "getAvailable").mockReturnValue([active, promoted, summarizer]);
 		advisor.state.messages.push({ role: "user", content: "post-promotion-retained-tail", timestamp: Date.now() });
 		vi.spyOn(globalThis, "fetch").mockImplementation(
@@ -632,7 +561,7 @@ describe("AgentSession advisor context maintenance", () => {
 		expect(advisor.state.model.id).toBe(promoted.id);
 		const wire = JSON.stringify(convertAnthropicMessages(advisorMock.calls[0].context.messages, promoted, false));
 		expect(wire).toContain("portable promoted-model summary");
-		expect(wire.match(/post-promotion-retained-tail/g)).toHaveLength(1);
+		expect(count(wire, "post-promotion-retained-tail")).toBe(1);
 	});
 
 	it.each(["foreign", "enabled", "remote-disabled", "model-disabled"])(
@@ -648,16 +577,12 @@ describe("AgentSession advisor context maintenance", () => {
 			const target = { ...(compatible ? sameProviderModel : crossProviderModel), contextWindow: 1_000_000 };
 			const active = {
 				...nativeModel,
-				contextPromotionTarget: `${target.provider}/${target.id}`,
+				contextPromotionTarget: key(target),
 				remoteCompaction: { ...nativeModel.remoteCompaction, v2StreamingEnabled: false },
-				compactionModel: `${target.provider}/${target.id}`,
+				compactionModel: key(target),
 			};
 			advisor.setModel(active);
-			advisor.replaceMessages([
-				nativeSummary(nativeModel.provider),
-				usageAnchor(advisorMock, Date.now() - 1_000),
-				usageAnchor(advisorMock, Date.now()),
-			]);
+			seedNativeHistory(advisor, advisorMock, nativeModel.provider);
 			vi.spyOn(session.modelRegistry, "getAvailable").mockReturnValue([active, target]);
 			const compactionRequests: string[] = [];
 			vi.spyOn(globalThis, "fetch").mockImplementation(
@@ -670,48 +595,24 @@ describe("AgentSession advisor context maintenance", () => {
 			await session.prompt("review after native context promotion");
 
 			expect(advisor.state.model.id).toBe(compatible ? target.id : active.id);
-			const wire = JSON.stringify(
-				buildParams(
-					advisor.state.model as Model<"openai-responses">,
-					advisorMock.calls[0].context,
-					undefined,
-					undefined,
-				).params.input,
-			);
-			expect(wire.match(/native-retained-decision/g)).toHaveLength(1);
-			expect(wire.match(/advisor-native-state/g)).toHaveLength(1);
-			if (!compatible) {
-				expect(compactionRequests).toHaveLength(1);
-				expect(compactionRequests[0].match(/advisor-native-state/g)).toHaveLength(1);
-			} else {
-				expect(compactionRequests).toHaveLength(0);
-			}
+			expectNativeReplay(responsesWire(advisor.state.model, advisorMock.calls[0].context));
+			expect(compactionRequests).toHaveLength(compatible ? 0 : 1);
+			if (!compatible) expect(count(compactionRequests[0], "advisor-native-state")).toBe(1);
 		},
 	);
 
 	it("keeps native history when only an incompatible summarizer has credentials", async () => {
 		const { advisor, advisorMock, nativeModel, crossProviderModel, settings, apiKeySpy } =
 			createAdvisorFallbackHarness();
-		advisor.replaceMessages([
-			nativeSummary(nativeModel.provider),
-			usageAnchor(advisorMock, Date.now() - 1_000),
-			usageAnchor(advisorMock, Date.now()),
-		]);
-		const previousMessages = [...advisor.state.messages];
-		settings.setModelRole("smol", `${crossProviderModel.provider}/${crossProviderModel.id}`);
+		const previousMessages = seedNativeHistory(advisor, advisorMock, nativeModel.provider);
+		settings.setModelRole("smol", key(crossProviderModel));
 		apiKeySpy.mockImplementation(async model => (model.provider === "openai" ? undefined : "test-key"));
-		const compactSpy = vi.spyOn(compactionModule, "compact").mockImplementation(async preparation => ({
-			summary: "unreadable history was discarded",
-			firstKeptEntryId: preparation.firstKeptEntryId,
-			tokensBefore: 42,
-		}));
+		const compactSpy = mockCompactResult("unreadable history was discarded");
 
 		await session.prompt("attempt maintenance with no native credentials");
 
 		expect(advisor.state.messages.slice(0, previousMessages.length)).toEqual(previousMessages);
-		const wire = JSON.stringify(buildOpenAiNativeHistory(advisorMock.calls[0].context.messages, nativeModel));
-		expect(wire.match(/native-retained-decision/g)).toHaveLength(1);
-		expect(wire.match(/advisor-native-state/g)).toHaveLength(1);
+		expectNativeReplay(JSON.stringify(buildOpenAiNativeHistory(advisorMock.calls[0].context.messages, nativeModel)));
 		expect(compactSpy).not.toHaveBeenCalled();
 	});
 
@@ -728,32 +629,15 @@ describe("AgentSession advisor context maintenance", () => {
 			};
 			advisor.setModel(active);
 			vi.spyOn(session.modelRegistry, "getAvailable").mockReturnValue([active, sameProviderModel]);
-			advisor.replaceMessages([
-				nativeSummary(active.provider),
-				usageAnchor(advisorMock, Date.now() - 1_000),
-				usageAnchor(advisorMock, Date.now()),
-			]);
-			const originalMessages = [...advisor.state.messages];
-			const compactSpy = vi.spyOn(compactionModule, "compact").mockImplementation(async preparation => ({
-				summary: "placeholder-only summary discarded the native history",
-				firstKeptEntryId: preparation.firstKeptEntryId,
-				tokensBefore: preparation.tokensBefore,
-			}));
+			const originalMessages = seedNativeHistory(advisor, advisorMock, active.provider);
+			const compactSpy = mockCompactResult("placeholder-only summary discarded the native history");
 
 			await session.prompt("review despite unavailable native maintenance");
 
-			if (policy === "missing-native-result") {
-				expect(compactSpy).toHaveBeenCalledTimes(1);
-			} else {
-				expect(compactSpy).not.toHaveBeenCalled();
-			}
+			expect(compactSpy).toHaveBeenCalledTimes(policy === "missing-native-result" ? 1 : 0);
 			expect(advisor.state.messages.slice(0, originalMessages.length)).toEqual(originalMessages);
-			const wire = JSON.stringify(
-				buildParams(active as Model<"openai-responses">, advisorMock.calls[0].context, undefined, undefined).params
-					.input,
-			);
-			expect(wire.match(/native-retained-decision/g)).toHaveLength(1);
-			expect(wire.match(/advisor-native-state/g)).toHaveLength(1);
+			const wire = responsesWire(active, advisorMock.calls[0].context);
+			expectNativeReplay(wire);
 			expect(wire).not.toContain("placeholder-only summary");
 		},
 	);
@@ -767,268 +651,192 @@ describe("AgentSession advisor context maintenance", () => {
 			usageAnchor(advisorMock, Date.now() - 1_000),
 		);
 		const previousMessages = [...advisor.state.messages];
-		vi.spyOn(compactionModule, "compact").mockImplementation(async preparation => ({
-			summary: "unusable replacement",
-			firstKeptEntryId: preparation.firstKeptEntryId,
-			tokensBefore: 42,
-			preserveData: nativeSummary("openai").preserveData,
-		}));
+		mockCompactResult("unusable replacement", { preserveData: nativeSummary("openai").preserveData });
 
 		await session.prompt("review despite an incompatible compaction result");
 
 		expect(advisor.state.messages.slice(0, previousMessages.length)).toEqual(previousMessages);
-		const wire = JSON.stringify(
-			convertAnthropicMessages(
-				advisorMock.calls[0].context.messages,
-				getBundledModel<"anthropic-messages">("anthropic", "claude-sonnet-4-5"),
-				false,
-			),
-		);
-		expect(wire.match(/original-private-advisor-decision/g)).toHaveLength(1);
+		const sonnet = getBundledModel<"anthropic-messages">("anthropic", "claude-sonnet-4-5");
+		const wire = JSON.stringify(convertAnthropicMessages(advisorMock.calls[0].context.messages, sonnet, false));
+		expect(count(wire, "original-private-advisor-decision")).toBe(1);
 		expect(wire).not.toContain("unusable replacement");
 	});
 
-	it("continues same-provider advisor candidates but stops before crossing providers on non-auth failure", async () => {
-		const { advisor, crossProviderModel, nativeModel, sameProviderModel } = createAdvisorFallbackHarness();
-		const compactSpy = vi.spyOn(compactionModule, "compact").mockImplementation(async (preparation, model) => {
-			if (model.provider === nativeModel.provider || model.provider === sameProviderModel.provider) {
-				throw new compactionModule.NativeCompactionError(new Error("V2 native compaction transport failed"));
-			}
-			if (model.provider !== crossProviderModel.provider || model.id !== crossProviderModel.id) {
-				throw new Error(`Unexpected compaction model ${model.provider}/${model.id}`);
-			}
-			return {
-				summary: "cross-provider summary",
-				shortSummary: "cross-provider",
-				firstKeptEntryId: preparation.firstKeptEntryId,
-				tokensBefore: 42,
+	type Candidate = "native" | "same" | "cross";
+	it.each<{
+		name: string;
+		failing: Candidate[];
+		status?: number;
+		swapRoles?: boolean;
+		sameNativeDisabled?: boolean;
+		expected: Candidate[];
+		applied: boolean;
+	}>([
+		{
+			name: "stops before crossing providers on non-auth failure",
+			failing: ["native", "same"],
+			expected: ["native", "same"],
+			applied: false,
+		},
+		{
+			name: "applies a successful same-provider native fallback",
+			failing: ["native"],
+			expected: ["native", "same"],
+			applied: true,
+		},
+		{
+			name: "skips unauthenticated candidates before the native boundary",
+			failing: ["native"],
+			swapRoles: true,
+			expected: ["native", "same"],
+			applied: true,
+		},
+		{
+			name: "stops before a same-provider candidate with native compaction disabled",
+			failing: ["native"],
+			sameNativeDisabled: true,
+			expected: ["native"],
+			applied: false,
+		},
+		{
+			name: "crosses providers after auth-classified native failures",
+			failing: ["native", "same"],
+			status: 401,
+			expected: ["native", "same", "cross"],
+			applied: true,
+		},
+	])(
+		"advisor compaction candidates: $name",
+		async ({ failing, status, swapRoles, sameNativeDisabled, expected, applied }) => {
+			const h = createAdvisorFallbackHarness({ sameProviderNativeEnabled: sameNativeDisabled ? false : undefined });
+			const models: Record<Candidate, Model> = {
+				native: h.nativeModel,
+				same: h.sameProviderModel,
+				cross: h.crossProviderModel,
 			};
-		});
-
-		await session.prompt("small current update");
-
-		expect(compactSpy.mock.calls.map(([, model]) => `${model.provider}/${model.id}`)).toEqual([
-			`${nativeModel.provider}/${nativeModel.id}`,
-			`${sameProviderModel.provider}/${sameProviderModel.id}`,
-		]);
-		expect(JSON.stringify(advisor.state.messages)).toContain("prior advisor output");
-	});
-
-	it("applies a successful same-provider native advisor fallback", async () => {
-		const { advisor, crossProviderModel, nativeModel, sameProviderModel } = createAdvisorFallbackHarness();
-		const compactSpy = vi.spyOn(compactionModule, "compact").mockImplementation(async (preparation, model) => {
-			if (model.provider === nativeModel.provider && model.id === nativeModel.id) {
-				throw new compactionModule.NativeCompactionError(new Error("V2 native compaction transport failed"));
-			}
-			if (model.provider === sameProviderModel.provider && model.id === sameProviderModel.id) {
-				return {
-					summary: "same-provider native summary",
-					shortSummary: "same-provider native",
-					firstKeptEntryId: preparation.firstKeptEntryId,
-					tokensBefore: 42,
-				};
-			}
-			throw new Error(
-				`Unexpected cross-provider compaction ${crossProviderModel.provider}/${crossProviderModel.id}`,
-			);
-		});
-
-		await session.prompt("small current update");
-
-		expect(compactSpy.mock.calls.map(([, model]) => `${model.provider}/${model.id}`)).toEqual([
-			`${nativeModel.provider}/${nativeModel.id}`,
-			`${sameProviderModel.provider}/${sameProviderModel.id}`,
-		]);
-		// Provider-native compaction re-issues the advisor's own request, so
-		// every candidate receives the advisor's live system prompt.
-		expect(advisor.state.systemPrompt.length).toBeGreaterThan(0);
-		for (const call of compactSpy.mock.calls) {
-			expect(call[5]?.remoteSystemPrompt).toEqual(advisor.state.systemPrompt);
-		}
-		expect(JSON.stringify(advisor.state.messages)).toContain("same-provider native summary");
-	});
-
-	it("skips unauthenticated advisor candidates before enforcing the native boundary", async () => {
-		const { advisor, apiKeySpy, crossProviderModel, nativeModel, sameProviderModel, settings } =
-			createAdvisorFallbackHarness();
-		settings.setModelRole("smol", `${crossProviderModel.provider}/${crossProviderModel.id}`);
-		settings.setModelRole("slow", `${sameProviderModel.provider}/${sameProviderModel.id}`);
-		apiKeySpy.mockImplementation(async model =>
-			model.provider === crossProviderModel.provider && model.id === crossProviderModel.id ? undefined : "test-key",
-		);
-		const compactSpy = vi.spyOn(compactionModule, "compact").mockImplementation(async (preparation, model) => {
-			if (model.provider === nativeModel.provider && model.id === nativeModel.id) {
-				throw new compactionModule.NativeCompactionError(new Error("V2 native compaction transport failed"));
-			}
-			if (model.provider === sameProviderModel.provider && model.id === sameProviderModel.id) {
-				return {
-					summary: "authenticated same-provider advisor summary",
-					shortSummary: "authenticated same-provider advisor",
-					firstKeptEntryId: preparation.firstKeptEntryId,
-					tokensBefore: 42,
-				};
-			}
-			throw new Error(`Unexpected advisor compaction model ${model.provider}/${model.id}`);
-		});
-
-		await session.prompt("small current update");
-
-		expect(compactSpy.mock.calls.map(([, model]) => `${model.provider}/${model.id}`)).toEqual([
-			`${nativeModel.provider}/${nativeModel.id}`,
-			`${sameProviderModel.provider}/${sameProviderModel.id}`,
-		]);
-		expect(JSON.stringify(advisor.state.messages)).toContain("authenticated same-provider advisor summary");
-	});
-
-	it("stops before a same-provider advisor candidate with native compaction disabled", async () => {
-		const { advisor, nativeModel, sameProviderModel } = createAdvisorFallbackHarness({
-			sameProviderNativeEnabled: false,
-		});
-		const compactSpy = vi.spyOn(compactionModule, "compact").mockImplementation(async (preparation, model) => {
-			if (model.provider === nativeModel.provider && model.id === nativeModel.id) {
-				throw new compactionModule.NativeCompactionError(new Error("V2 native compaction transport failed"));
-			}
-			return {
-				summary: "generic same-provider summary",
-				shortSummary: "generic same-provider",
-				firstKeptEntryId: preparation.firstKeptEntryId,
-				tokensBefore: 42,
-			};
-		});
-
-		await session.prompt("small current update");
-
-		expect(compactSpy.mock.calls.map(([, model]) => `${model.provider}/${model.id}`)).toEqual([
-			`${nativeModel.provider}/${nativeModel.id}`,
-		]);
-		expect(JSON.stringify(advisor.state.messages)).not.toContain("generic same-provider summary");
-		expect(sameProviderModel.remoteCompaction?.enabled).toBe(false);
-	});
-
-	it("allows advisor compaction to cross providers after auth-classified native failures", async () => {
-		const { advisor, crossProviderModel, nativeModel, sameProviderModel } = createAdvisorFallbackHarness();
-		const compactSpy = vi.spyOn(compactionModule, "compact").mockImplementation(async (preparation, model) => {
-			if (model.provider === nativeModel.provider || model.provider === sameProviderModel.provider) {
-				throw new compactionModule.NativeCompactionError(
-					Object.assign(new Error("native compaction authentication failed"), { status: 401 }),
+			if (swapRoles) {
+				h.settings.setModelRole("smol", key(h.crossProviderModel));
+				h.settings.setModelRole("slow", key(h.sameProviderModel));
+				h.apiKeySpy.mockImplementation(async model =>
+					key(model) === key(h.crossProviderModel) ? undefined : "test-key",
 				);
 			}
-			if (model.provider !== crossProviderModel.provider || model.id !== crossProviderModel.id) {
-				throw new Error(`Unexpected compaction model ${model.provider}/${model.id}`);
+			const failingKeys = new Set(failing.map(name => key(models[name])));
+			const compactSpy = vi.spyOn(compactionModule, "compact").mockImplementation(async (preparation, model) => {
+				if (failingKeys.has(key(model))) {
+					const cause = Object.assign(new Error("native compaction failed"), status ? { status } : {});
+					throw new compactionModule.NativeCompactionError(cause);
+				}
+				return {
+					summary: "fallback summary",
+					shortSummary: "fallback",
+					firstKeptEntryId: preparation.firstKeptEntryId,
+					tokensBefore: 42,
+				};
+			});
+
+			await session.prompt("small current update");
+
+			expect(compactSpy.mock.calls.map(([, model]) => key(model))).toEqual(expected.map(name => key(models[name])));
+			const stored = JSON.stringify(h.advisor.state.messages);
+			expect(stored.includes("fallback summary")).toBe(applied);
+			if (!applied) expect(stored).toContain("prior advisor output");
+			// Provider-native compaction re-issues the advisor's own request with its live system prompt.
+			expect(h.advisor.state.systemPrompt.length).toBeGreaterThan(0);
+			for (const call of compactSpy.mock.calls) {
+				if (call[1].provider === h.nativeModel.provider)
+					expect(call[5]?.remoteSystemPrompt).toEqual(h.advisor.state.systemPrompt);
 			}
-			return {
-				summary: "authenticated fallback summary",
-				shortSummary: "authenticated fallback",
-				firstKeptEntryId: preparation.firstKeptEntryId,
-				tokensBefore: 42,
-			};
-		});
+		},
+	);
+
+	it("replays the kept tail after a native compaction that stopped before it", async () => {
+		const { advisor, nativeModel } = createAdvisorFallbackHarness();
+		const compactionItem = { type: "compaction", encrypted_content: "prefix-only-state" };
+		const compactSpy = vi.spyOn(compactionModule, "compact").mockImplementation(async preparation => ({
+			summary: "prefix-only native summary",
+			firstKeptEntryId: preparation.firstKeptEntryId,
+			tokensBefore: 42,
+			preserveData: {
+				openaiRemoteCompaction: {
+					provider: nativeModel.provider,
+					replacementHistory: [compactionItem],
+					compactionItem,
+				},
+			},
+			// The kept tail did not fit, so the native payload covers history only through the entry before it.
+			providerReplayThroughEntryId: preparation.lastSummarizedEntryId,
+		}));
 
 		await session.prompt("small current update");
 
-		expect(compactSpy.mock.calls.map(([, model]) => `${model.provider}/${model.id}`)).toEqual([
-			`${nativeModel.provider}/${nativeModel.id}`,
-			`${sameProviderModel.provider}/${sameProviderModel.id}`,
-			`${crossProviderModel.provider}/${crossProviderModel.id}`,
-		]);
-		expect(JSON.stringify(advisor.state.messages)).toContain("authenticated fallback summary");
+		expect(compactSpy).toHaveBeenCalledTimes(1);
+		const preparation = compactSpy.mock.calls[0]![0];
+		expect(preparation.recentMessages.length).toBeGreaterThan(0);
+		const [summary, ...rest] = advisor.state.messages;
+		expect(summary?.role).toBe("compactionSummary");
+		expect(rest.slice(0, preparation.recentMessages.length)).toEqual(preparation.recentMessages);
 	});
 
 	it("preserves native compaction state across advisor compactions", async () => {
 		const opus46 = getBundledModel("anthropic", "claude-opus-4-6");
 		if (!opus46) throw new Error("Expected bundled opus model");
-		const primaryMock = createMockModel({
-			provider: "anthropic",
-			responses: [{ content: ["primary complete"] }, { content: ["primary complete again"] }],
-		});
 		const advisorMock = createMockModel({
 			provider: "anthropic",
 			contextWindow: CONTEXT_WINDOW,
-			responses: [
-				{ content: ["advisor reviewed current update"] },
-				{ content: ["advisor reviewed second update"] },
-				{ content: ["advisor reviewed third update"] },
-			],
+			responses: ["current", "second", "third"].map(n => ({ content: [`advisor reviewed ${n} update`] })),
 		});
-		const modelRegistry = new ModelRegistry(authStorage, tempDir.join("models.yml"));
-		const settings = Settings.isolated({
-			"advisor.syncBacklog": "1",
-			"compaction.enabled": true,
-			"compaction.methodOrder": ["soft"],
-			"contextPromotion.enabled": false,
+		const primary = createMockModel({
+			provider: "anthropic",
+			responses: [{ content: ["primary complete"] }, { content: ["primary complete again"] }],
 		});
-		settings.setModelRole("advisor", `${opus46.provider}/${opus46.id}`);
-		const agent = new Agent({
-			getApiKey: () => "test-key",
-			initialState: { model: primaryMock, systemPrompt: [], tools: [] },
-			streamFn: primaryMock.stream,
-		});
-		session = new AgentSession({
-			agent,
-			sessionManager: SessionManager.inMemory(),
-			settings,
-			modelRegistry,
-			advisorTools: [],
-			advisorStreamFn: advisorMock.stream,
-		});
-		expect(session.setAdvisorEnabled(true)).toBe(true);
-		const advisor = session.getAdvisorAgent();
-		if (!advisor) throw new Error("Expected advisor agent to be active");
+		const { advisor, modelRegistry } = openSession(advisorMock, { modelRoles: { advisor: key(opus46) } }, primary);
 		advisor.setModel(opus46);
 		vi.spyOn(modelRegistry, "getApiKey").mockResolvedValue("test-key");
 		vi.spyOn(modelRegistry, "getAvailable").mockReturnValue([opus46]);
-		// Opus 4-6 has a 1M-token window against a reserve-based threshold, and
-		// only the newest usage report anchors the estimate — so the anchors
-		// themselves must each clear ~850k, where the shared helper's 371k
-		// suffices for the fallback harness's 400k windows.
-		const hugeAnchor = (timestamp: number): AssistantMessage => {
-			const anchor = usageAnchor(advisorMock, timestamp);
-			const usage = { ...anchor.usage, cacheRead: 950_000 };
-			return { ...anchor, usage: { ...usage, totalTokens: usage.input + usage.output + usage.cacheRead } };
-		};
+		// Opus 4-6's 1M window thresholds at 690k and only the newest usage report
+		// anchors the estimate, so each anchor must clear 690k on its own.
 		const seedOverflow = (base: number): void => {
-			for (let i = 0; i < 2; i++) advisor.state.messages.push(hugeAnchor(base + i));
+			for (let i = 0; i < 2; i++) {
+				const anchor = usageAnchor(advisorMock, base + i);
+				advisor.state.messages.push({
+					...anchor,
+					usage: { ...anchor.usage, cacheRead: 950_000, totalTokens: 950_350 },
+				});
+			}
 		};
 		seedOverflow(Date.now() - 4_000);
-		const nativePreserveData = {
-			anthropicCompaction: {
-				provider: "anthropic",
-				content: "native advisor summary",
-				encryptedContent: "enc_advisor_0",
-				filesText: "<files>\n# /repo/\nold.ts (Read)\n</files>",
-				model: "claude-opus-4-6",
-				usedTokens: 60_000,
-			},
+		const nativePayload = {
+			provider: "anthropic",
+			content: "native advisor summary",
+			encryptedContent: "enc_advisor_0",
+			filesText: "<files>\n# /repo/\nold.ts (Read)\n</files>",
 		};
-		const compactSpy = vi.spyOn(compactionModule, "compact").mockImplementation(async preparation => ({
-			summary: "native advisor summary",
+		const nativePreserveData = {
+			anthropicCompaction: { ...nativePayload, model: "claude-opus-4-6", usedTokens: 60_000 },
+		};
+		const compactSpy = mockCompactResult("native advisor summary", {
 			shortSummary: "native advisor",
-			firstKeptEntryId: preparation.firstKeptEntryId,
 			tokensBefore: 60_000,
 			preserveData: nativePreserveData,
-		}));
+		});
+		const summaryAt = (index: number) => {
+			const message = advisor.state.messages[index];
+			if (message?.role !== "compactionSummary") throw new Error("Expected advisor compaction summary");
+			return message;
+		};
 
 		await session.prompt("small current update");
 
 		// The in-memory summary replays the native block on later requests...
 		expect(compactSpy.mock.calls).toHaveLength(1);
-		const [summaryMessage] = advisor.state.messages;
-		expect(summaryMessage?.role).toBe("compactionSummary");
-		if (summaryMessage?.role !== "compactionSummary") throw new Error("Expected advisor compaction summary");
-		expect(summaryMessage.providerPayload).toEqual({
-			type: "anthropicCompaction",
-			provider: "anthropic",
-			content: "native advisor summary",
-			encryptedContent: "enc_advisor_0",
-			filesText: "<files>\n# /repo/\nold.ts (Read)\n</files>",
-		});
-		expect((summaryMessage as unknown as { preserveData?: unknown }).preserveData).toEqual(nativePreserveData);
-		// The native summary's rewrite marker predates the retained tail, so
-		// the next request keeps the tail's bound thinking and cached prefix.
-		const retainedTail = advisor.state.messages[1];
-		if (!retainedTail) throw new Error("Expected retained advisor tail");
-		expect(summaryMessage.historyRewriteAt).toBeLessThan(retainedTail.timestamp);
-		const firstRewriteMarker = summaryMessage.historyRewriteAt;
+		const first = summaryAt(0);
+		expect(first.providerPayload).toEqual({ type: "anthropicCompaction", ...nativePayload });
+		expect("preserveData" in first && first.preserveData).toEqual(nativePreserveData);
+		// The rewrite marker predates the retained tail, keeping its bound thinking and cached prefix.
+		expect(first.historyRewriteAt).toBeLessThan(advisor.state.messages[1]!.timestamp);
+		const firstRewriteMarker = first.historyRewriteAt;
+
 		// ...and the next maintenance round feeds it back into preparation.
 		seedOverflow(Date.now());
 		await session.prompt("second update");
@@ -1037,17 +845,66 @@ describe("AgentSession advisor context maintenance", () => {
 		const secondPreparation = compactSpy.mock.calls[1]?.[0];
 		expect(secondPreparation?.previousSummary).toBe("native advisor summary");
 		expect(secondPreparation?.previousPreserveData).toEqual(nativePreserveData);
-		// The second summary reuses the first round's marker instead of minting
-		// a fresh one, keeping one stable rewrite point across compactions.
-		const [secondSummary] = advisor.state.messages;
-		expect(secondSummary?.role).toBe("compactionSummary");
-		if (secondSummary?.role !== "compactionSummary") throw new Error("Expected second advisor summary");
-		expect(secondSummary.historyRewriteAt).toBe(firstRewriteMarker);
+		// One stable rewrite point across compactions.
+		expect(summaryAt(0).historyRewriteAt).toBe(firstRewriteMarker);
+	});
+
+	describe("during a running review", () => {
+		// The first call reads and reports `cacheRead` context; the loop then continues.
+		function openReview(cacheRead: number) {
+			const advisorMock = createMockModel({
+				provider: "anthropic",
+				contextWindow: CONTEXT_WINDOW,
+				responses: [
+					{
+						content: [{ type: "toolCall", name: "read", arguments: { path: "missing.ts" } }],
+						usage: { input: 200, output: 150, cacheRead, totalTokens: cacheRead + 350 },
+					},
+					{ content: ["review finished"] },
+				],
+			});
+			const opened = openSession(advisorMock, { modelRoles: { advisor: "anthropic/claude-sonnet-4-5" } });
+			opened.advisor.setModel(advisorMock);
+			vi.spyOn(opened.modelRegistry, "getApiKey").mockResolvedValue("test-key");
+			vi.spyOn(opened.modelRegistry, "getAvailable").mockReturnValue([advisorMock]);
+			const small = usageAnchor(advisorMock, Date.now() - 1_000);
+			opened.advisor.state.messages.push(
+				{ role: "user", content: "earlier-review-delta", timestamp: Date.now() - 3_000 },
+				{ ...small, timestamp: Date.now() - 2_000, usage: { ...small.usage, cacheRead: 0, totalTokens: 350 } },
+				{ ...small, usage: { ...small.usage, cacheRead: 0, totalTokens: 350 } },
+			);
+			return { ...opened, advisorMock };
+		}
+
+		it("summarizes earlier reviews before the next call once the review crosses the threshold", async () => {
+			const { advisorMock, settings } = openReview(371_200);
+			cfgCompactionKeepRecentTokens.set(settings, 1);
+			mockCompactResult("mid-review summary");
+
+			await session.prompt("current update");
+
+			expect(advisorMock.calls).toHaveLength(2);
+			const next = JSON.stringify(advisorMock.calls[1].context.messages);
+			expect(next).toContain("mid-review summary");
+			expect(next).not.toContain("earlier-review-delta");
+			// The running review stays verbatim: its update and its read are still sent.
+			expect(next).toContain("current update");
+			expect(next).toContain("missing.ts");
+		});
+
+		it("stops the review at its window when compaction cannot shrink it", async () => {
+			const { advisorMock, settings } = openReview(CONTEXT_WINDOW);
+			cfgCompactionEnabled.set(settings, false);
+
+			await session.prompt("current update");
+
+			expect(advisorMock.calls).toHaveLength(1);
+			expect(session.getAdvisorStats().advisors[0]?.status).toBe("running");
+		});
 	});
 
 	it("ignores usage reported before the newest prune and anchors again on a later report", () => {
 		const { advisor, advisorMock } = createHarness();
-		const anchored = CACHE_READ_TOKENS + INPUT_TOKENS + OUTPUT_TOKENS;
 		const prunedAt = Date.now() - 500;
 		const pruned = {
 			role: "toolResult",
@@ -1058,12 +915,10 @@ describe("AgentSession advisor context maintenance", () => {
 			timestamp: Date.now() - 2_000,
 			prunedAt,
 		} as AgentMessage;
-		// This report was made before the rewrite, so it still counts the removed bytes.
+		// This report predates the rewrite, so it still counts the removed bytes.
 		advisor.state.messages.push(pruned, usageAnchor(advisorMock, prunedAt - 500));
-		expect(session.getAdvisorStats().contextTokens).toBeLessThan(anchored);
-
-		// A report made after the rewrite describes the context as it is now.
+		expect(session.getAdvisorStats().contextTokens).toBeLessThan(ANCHOR_TOKENS);
 		advisor.state.messages.push(usageAnchor(advisorMock, prunedAt + 500));
-		expect(session.getAdvisorStats().contextTokens).toBeGreaterThanOrEqual(anchored);
+		expect(session.getAdvisorStats().contextTokens).toBeGreaterThanOrEqual(ANCHOR_TOKENS);
 	});
 });

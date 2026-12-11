@@ -120,10 +120,26 @@ export interface CredentialBlockStore {
 
 /** Durable fencing for a single OAuth refresh owner. */
 export interface CredentialRefreshLeaseStore {
+	/** Mixed stores can limit durable leases to rows they refresh locally. */
+	supportsCredentialRefreshLease?(credentialId: number): boolean;
 	tryAcquireCredentialRefreshLease(credentialId: number, owner: string, expiresAtMs: number): boolean;
 	getCredentialRefreshLeaseExpiresAt(credentialId: number): number | undefined;
 	releaseCredentialRefreshLease(credentialId: number, owner: string): void;
 	renewCredentialRefreshLease(credentialId: number, owner: string, expiresAtMs: number): boolean;
+	/** The lease row as stored, expired or not; `undefined` when no lease row exists. */
+	getCredentialRefreshLeaseHolder?(credentialId: number): CredentialRefreshLeaseHolder | undefined;
+	/**
+	 * Give a lease this owner took back to the holder it replaced, with that
+	 * holder's own expiry, so the holder can still renew it and save the token
+	 * it may have exchanged. Returns false when `owner` no longer holds it.
+	 */
+	handBackCredentialRefreshLease?(credentialId: number, owner: string, holder: CredentialRefreshLeaseHolder): boolean;
+}
+
+/** Owner and expiry of a stored refresh lease row. */
+export interface CredentialRefreshLeaseHolder {
+	owner: string;
+	expiresAtMs: number;
 }
 
 /** Usage history and client-observed request accounting. */
@@ -175,6 +191,13 @@ export interface CredentialUpstream {
 		reason?: OAuthRefreshReason,
 	): Promise<OAuthCredentials>;
 	/**
+	 * Whether {@link refreshOAuthCredential} exchanges `credentialId`'s refresh
+	 * token in this process, so a refresh mints a token `AuthStorage` may reuse
+	 * for auth recovery. Absent, every row refreshed through the hook counts as
+	 * delegated (a broker refresh may hand back a cached token).
+	 */
+	refreshMintsLocally(credentialId: number): boolean;
+	/**
 	 * Optional async pre-read hook invoked after AuthStorage selects a stored
 	 * credential but before it returns that credential for an outbound request.
 	 * Remote broker stores use this to wait out imminent rotations and refresh
@@ -191,7 +214,7 @@ export interface CredentialUpstream {
 	 *
 	 * `signal` propagates the agent's cancel down to the broker fetch.
 	 */
-	fetchUsageReports(signal?: AbortSignal): Promise<UsageReport[] | null>;
+	fetchUsageReports(signal?: AbortSignal, provider?: Provider): Promise<UsageReport[] | null>;
 	/**
 	 * Optional store-supplied per-credential usage report lookup. When present,
 	 * `AuthStorage` consults this before its own per-credential upstream fetch
@@ -208,6 +231,19 @@ export interface CredentialUpstream {
 	 * `signal` propagates the agent's cancel down to the broker fetch.
 	 */
 	getUsageReport(provider: Provider, credential: OAuthCredential, signal?: AbortSignal): Promise<UsageReport | null>;
+	/**
+	 * Whether {@link getUsageReport}, {@link fetchUsageReports}, and
+	 * {@link ingestUsageReport} answer for `credential`. A login lent by a
+	 * `CredentialSource` is not the upstream's: `AuthStorage` probes and caches
+	 * its usage on this machine. Absent, the hooks cover every credential.
+	 */
+	coversUsage(provider: Provider, credential: OAuthCredential): boolean;
+	/**
+	 * Providers whose usage {@link fetchUsageReports} and {@link getUsageReport}
+	 * do not cover, because the store keeps their logins on this machine.
+	 * `AuthStorage` probes them locally, as it would without those hooks.
+	 */
+	localUsageProviders(): ReadonlySet<Provider>;
 	/**
 	 * Optional store hook to ingest a parsed provider usage report for one OAuth
 	 * credential. Remote broker stores use this to overlay header-derived limits
@@ -239,14 +275,16 @@ export interface AuthCredentialStore
 		Partial<UsageLedgerStore>,
 		Partial<CredentialUpstream> {}
 
-/** Narrow stores that implement the complete durable refresh-lease concern. */
+/** Narrow stores that can durably lease the specified credential. */
 export function hasRefreshLeases(
 	store: AuthCredentialStore,
+	credentialId: number,
 ): store is AuthCredentialStore & CredentialRefreshLeaseStore {
 	return (
 		typeof store.tryAcquireCredentialRefreshLease === "function" &&
 		typeof store.getCredentialRefreshLeaseExpiresAt === "function" &&
 		typeof store.releaseCredentialRefreshLease === "function" &&
-		typeof store.renewCredentialRefreshLease === "function"
+		typeof store.renewCredentialRefreshLease === "function" &&
+		(store.supportsCredentialRefreshLease?.(credentialId) ?? true)
 	);
 }

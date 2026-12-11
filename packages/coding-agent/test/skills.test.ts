@@ -2,70 +2,75 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it, spyOn } from "bu
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import { disableUserSource, enableUserSource } from "@oh-my-pi/pi-coding-agent/capability";
-import { type Skill as CapabilitySkill, skillCapability } from "@oh-my-pi/pi-coding-agent/capability/skill";
-import { getCapability } from "@oh-my-pi/pi-coding-agent/discovery";
+import "@oh-my-pi/pi-coding-agent/discovery";
+import { CombinedAutocompleteProvider } from "@oh-my-pi/pi-coding-agent/autocomplete/autocomplete";
 import { getWslWindowsHomeCandidate, runHostProbe } from "@oh-my-pi/pi-coding-agent/discovery/agents";
 import {
-	type LoadSkillsResult,
+	type LoadSkillsOptions,
 	loadSkills,
 	loadSkillsFromDir,
 	parseSkillInvocation,
+	type Skill,
 } from "@oh-my-pi/pi-coding-agent/extensibility/skills";
 import { parseInternalUrl } from "@oh-my-pi/pi-coding-agent/internal-urls/parse";
 import { SkillProtocolHandler } from "@oh-my-pi/pi-coding-agent/internal-urls/skill-protocol";
-import { CombinedAutocompleteProvider } from "@oh-my-pi/pi-tui/autocomplete";
-import { __resetDirsFromEnvForTests, removeWithRetries, setAgentDir } from "@oh-my-pi/pi-utils";
+import { buildSystemPrompt } from "@oh-my-pi/pi-coding-agent/system-prompt";
+import { __resetDirsFromEnvForTests, removeWithRetries, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
 import { restoreEnvValue } from "./helpers/settings-test-state";
+
 const fixturesDir = path.resolve(import.meta.dirname, "fixtures/skills");
 const collisionFixturesDir = path.resolve(import.meta.dirname, "fixtures/skills-collision");
+const first = path.join(collisionFixturesDir, "first");
+const second = path.join(collisionFixturesDir, "second");
+const mirror = path.join(collisionFixturesDir, "mirror");
+const nested = path.join(collisionFixturesDir, "nested", "second");
+const skillFile = (root: string, name = "calendar") => path.join(root, name, "SKILL.md");
 
-const longSkillName = "this-is-a-very-long-skill-name-that-exceeds-the-sixty-four-character-limit-set-by-the-standard";
-const expectedFixtureSkillOrder: string[] = [
-	"bad--name",
-	"different-name",
-	"Invalid_Name",
-	longSkillName,
-	"unknown-field",
-	"valid-skill",
-];
-
-/**
- * Disable every named built-in skill source. Used by `loadSkills` option tests
- * that need to isolate a custom directory or assert "no built-in leakage".
- * Plugin providers (`omp-plugins`, `claude-plugins`, `agent-plugins`) have no
- * toggle; the file-wide isolated home below keeps the developer's real plugin
- * installs out of every assertion.
- */
+/** Every named built-in skill source off; plugin providers stay out via the isolated home below. */
 const DISABLE_ALL_BUILTIN_SKILLS = {
-	enableCodexUser: false,
-	enableClaudeUser: false,
 	enableClaudeProject: false,
 	enablePiUser: false,
 	enablePiProject: false,
 	enableAgentsUser: false,
 	enableAgentsProject: false,
 };
+/** Third-party toggles off, OMP-native agents toggles left at their default (on). */
+const THIRD_PARTY_OFF = { enableClaudeProject: false, enablePiUser: false, enablePiProject: false };
 
-// Every provider resolves user-level roots from `os.homedir()` (HOME on POSIX,
-// USERPROFILE on Windows) and the agent dir; point both at an empty temp home
-// so real `~/.omp/plugins`, `~/.claude/plugins`, and `~/.agents/skills`
-// installs never leak into these tests. On POSIX, Bun fixes `os.homedir()` at
-// process start, so setting HOME alone is not enough; spy on it as well.
-const isolatedEnvKeys = [
-	"HOME",
-	"USERPROFILE",
-	"CLAUDE_CONFIG_DIR",
-	"PI_CODING_AGENT_DIR",
-	"OMP_PROFILE",
-	"PI_PROFILE",
-] as const;
+/** Loads only `customDirectories`, with every built-in source off. */
+const loadCustom = (customDirectories: string[], options: LoadSkillsOptions = {}) =>
+	loadSkills({ ...DISABLE_ALL_BUILTIN_SKILLS, customDirectories, ...options });
+
+const names = (skills: Skill[]) => skills.map(skill => skill.name).sort();
+const fileOf = (skills: Skill[], name: string) => skills.find(skill => skill.name === name)?.filePath;
+const collisions = (warnings: Array<{ message: string }>) =>
+	warnings.filter(warning => warning.message.includes("name collision"));
+
+/** Writes `<root>/<dir>/SKILL.md` for each entry: extra frontmatter lines, or a full file when it starts with `---`. */
+async function writeSkills(root: string, skills: Record<string, string>): Promise<void> {
+	for (const dir in skills) {
+		const body = skills[dir]!;
+		await Bun.write(
+			skillFile(root, dir),
+			body.startsWith("---") ? body : `---\nname: ${dir}\n${body}\n---\n\n# ${dir}\n`,
+		);
+	}
+}
+
+async function copySkill(from: string, to: string): Promise<void> {
+	await fs.mkdir(path.dirname(to), { recursive: true });
+	await fs.copyFile(from, to);
+}
+
+// Every provider resolves user-level roots from `os.homedir()` and the agent dir; point both at an
+// empty temp home so real `~/.omp/plugins` and `~/.agents/skills` installs never leak in. Bun fixes
+// `os.homedir()` at process start on POSIX, so HOME alone is not enough.
+const isolatedEnvKeys = ["HOME", "USERPROFILE", "PI_CODING_AGENT_DIR", "OMP_PROFILE", "PI_PROFILE"] as const;
 const originalEnv: Record<string, string | undefined> = Object.fromEntries(
 	isolatedEnvKeys.map(key => [key, process.env[key]]),
 );
 let isolatedHome = "";
-// Re-armed before every test: an inner test's `mockRestore()` on its own
-// `os.homedir` spy restores the real function, not this one.
+// Re-armed before every test: an inner `mockRestore()` restores the real function, not this spy.
 const isolateHomedir = () => spyOn(os, "homedir").mockReturnValue(isolatedHome);
 
 beforeAll(async () => {
@@ -75,15 +80,11 @@ beforeAll(async () => {
 		process.env[key] = isolatedHome;
 		Bun.env[key] = isolatedHome;
 	}
-	delete process.env.CLAUDE_CONFIG_DIR;
-	delete Bun.env.CLAUDE_CONFIG_DIR;
 	setAgentDir(path.join(isolatedHome, ".omp", "agent"));
 });
-
 beforeEach(() => {
 	isolateHomedir();
 });
-
 afterAll(async () => {
 	for (const key of isolatedEnvKeys) restoreEnvValue(key, originalEnv[key]);
 	isolateHomedir().mockRestore();
@@ -91,928 +92,516 @@ afterAll(async () => {
 	await removeWithRetries(isolatedHome);
 });
 
-describe("skills", () => {
-	describe("loadSkillsFromDir", () => {
-		let fixtureRoot: LoadSkillsResult;
+describe("skill discovery", () => {
+	const expectedFixtureSkillOrder = [
+		"bad--name",
+		"different-name",
+		"Invalid_Name",
+		"this-is-a-very-long-skill-name-that-exceeds-the-sixty-four-character-limit-set-by-the-standard",
+		"unknown-field",
+		"valid-skill",
+	];
 
-		beforeAll(async () => {
-			fixtureRoot = await loadSkillsFromDir({ dir: fixturesDir, source: "test" });
+	it("loadSkillsFromDir loads a skills root sorted case-insensitively, and nothing from a missing dir or a skill dir", async () => {
+		const { skills, warnings } = await loadSkillsFromDir({ dir: fixturesDir, source: "test" });
+		expect(skills.map(skill => skill.name)).toEqual(expectedFixtureSkillOrder);
+		expect(skills.find(skill => skill.name === "valid-skill")).toMatchObject({
+			description: "A valid skill for testing purposes.",
+			source: "test",
 		});
+		expect(warnings).toHaveLength(0);
 
-		const loadFixtureRoot = async () => fixtureRoot;
-		it("should load a valid skill from a skills root", async () => {
-			const { skills, warnings } = await loadFixtureRoot();
-			const validSkill = skills.find(skill => skill.name === "valid-skill");
-
-			expect(validSkill).toBeDefined();
-			expect(validSkill?.description).toBe("A valid skill for testing purposes.");
-			expect(validSkill?.source).toBe("test");
-			expect(warnings).toHaveLength(0);
+		expect(await loadSkillsFromDir({ dir: "/non/existent/path", source: "test" })).toEqual({
+			skills: [],
+			warnings: [],
 		});
-
-		it("should return skills sorted by name (case-insensitive)", async () => {
-			const { skills } = await loadFixtureRoot();
-			const names = skills.map(skill => skill.name);
-
-			expect(names).toEqual(expectedFixtureSkillOrder);
-		});
-
-		it("should return empty for non-existent directory", async () => {
-			const { skills, warnings } = await loadSkillsFromDir({
-				dir: "/non/existent/path",
-				source: "test",
-			});
-			expect(skills).toHaveLength(0);
-			expect(warnings).toHaveLength(0);
-		});
-
-		it("should return empty when scanning a single skill directory directly", async () => {
-			const { skills } = await loadSkillsFromDir({
-				dir: path.join(fixturesDir, "valid-skill"),
-				source: "test",
-			});
-
-			expect(skills).toHaveLength(0);
-		});
+		expect((await loadSkillsFromDir({ dir: path.join(fixturesDir, "valid-skill"), source: "test" })).skills).toEqual(
+			[],
+		);
+		// Reserved (namespaced) raw names are rejected too.
+		expect(
+			(await loadSkillsFromDir({ dir: path.join(collisionFixturesDir, "squatter"), source: "custom:project" }))
+				.skills,
+		).toEqual([]);
 	});
 
-	describe("loadSkills with options", () => {
-		let customDirectorySkills: LoadSkillsResult;
-
-		beforeAll(async () => {
-			customDirectorySkills = await loadSkills({
-				...DISABLE_ALL_BUILTIN_SKILLS,
-				customDirectories: [fixturesDir],
-			});
-		});
-		it("should load from customDirectories only when built-ins disabled", async () => {
-			const { skills } = customDirectorySkills;
-			expect(skills.length).toBeGreaterThan(0);
-			// Custom directory skills have source "custom:user"
-			expect(skills.every(s => s.source.startsWith("custom"))).toBe(true);
-		});
-
-		it("should return customDirectory skills sorted by name (case-insensitive)", async () => {
-			const { skills } = customDirectorySkills;
-
-			expect(skills.map(s => s.name)).toEqual(expectedFixtureSkillOrder);
-		});
-
-		it("should keep user Claude skills when project .claude/skills is missing", async () => {
-			const originalClaudeConfigDir = process.env.CLAUDE_CONFIG_DIR;
-			delete process.env.CLAUDE_CONFIG_DIR;
-			delete Bun.env.CLAUDE_CONFIG_DIR;
-			const tempHomeDir = await fs.mkdtemp(path.join(os.tmpdir(), "pi-claude-home-"));
-			const tempProjectDir = await fs.mkdtemp(path.join(os.tmpdir(), "pi-claude-project-"));
-			enableUserSource("claude");
-
-			try {
-				const userSkillDir = path.join(tempHomeDir, ".claude", "skills", "user-only-skill");
-				await fs.mkdir(userSkillDir, { recursive: true });
-				await fs.writeFile(
-					path.join(userSkillDir, "SKILL.md"),
-					[
-						"---",
-						"name: user-only-skill",
-						"description: User-only Claude skill",
-						"---",
-						"",
-						"# User-only skill",
-					].join("\n"),
-				);
-
-				const capability = getCapability<CapabilitySkill>(skillCapability.id);
-				expect(capability).toBeDefined();
-				const claudeProvider = capability?.providers.find(provider => provider.id === "claude");
-				expect(claudeProvider).toBeDefined();
-
-				const result = await claudeProvider!.load({ cwd: tempProjectDir, home: tempHomeDir, repoRoot: null });
-				expect(result.items.some(skill => skill.name === "user-only-skill" && skill.level === "user")).toBe(true);
-			} finally {
-				disableUserSource("claude");
-				restoreEnvValue("CLAUDE_CONFIG_DIR", originalClaudeConfigDir);
-				await removeWithRetries(tempProjectDir);
-				await removeWithRetries(tempHomeDir);
-			}
-		});
-
-		// Regression for issue #2401: a user who disables the named third-party
-		// CLI toggles (codex/claude/native) MUST still see skills from the
-		// canonical OMP-native `~/.agent[s]/skills` (the `agents` provider).
-		// Pre-fix `loadSkills` gated `agents` on `anyBuiltInSkillSourceEnabled`,
-		// so flipping the five third-party toggles off silently disabled it.
-		it("should still load ~/.agents/skills when codex/claude/native toggles are off (#2401)", async () => {
-			const tempHome = await fs.mkdtemp(path.join(os.tmpdir(), "pi-agents-home-"));
-			const tempCwd = await fs.mkdtemp(path.join(os.tmpdir(), "pi-agents-cwd-"));
-			const skillDir = path.join(tempHome, ".agents", "skills", "user-agents-skill");
-			await fs.mkdir(skillDir, { recursive: true });
-			await fs.writeFile(
-				path.join(skillDir, "SKILL.md"),
-				["---", "description: Loaded from ~/.agents/skills", "---", "", "# user-agents-skill"].join("\n"),
-			);
-			const homedirSpy = spyOn(os, "homedir").mockReturnValue(tempHome);
-			try {
-				const { skills } = await loadSkills({
-					enableCodexUser: false,
-					enableClaudeUser: false,
-					enableClaudeProject: false,
-					enablePiUser: false,
-					enablePiProject: false,
-					// enableAgentsUser/enableAgentsProject left at their default-true value
-					cwd: tempCwd,
-				});
-				expect(skills.some(s => s.name === "user-agents-skill" && s.source === "agents:user")).toBe(true);
-			} finally {
-				homedirSpy.mockRestore();
-				await removeWithRetries(tempHome);
-				await removeWithRetries(tempCwd);
-			}
-		});
-
-		// The WSL candidate maps USERPROFILE to `/mnt/<drive>/...`, which a Windows
-		// host cannot resolve; the pure mapping is covered by the tests below.
-		it.skipIf(process.platform === "win32")(
-			"should load Windows host ~/.agents/skills when running under WSL (#3779)",
-			async () => {
-				const tempHostHome = await fs.mkdtemp(path.join(os.tmpdir(), "pi-agents-wsl-host-"));
-				const tempCwd = await fs.mkdtemp(path.join(os.tmpdir(), "pi-agents-wsl-cwd-"));
-				const skillDir = path.join(tempHostHome, ".agents", "skills", "wsl-host-skill");
-				await fs.mkdir(skillDir, { recursive: true });
-				await fs.writeFile(
-					path.join(skillDir, "SKILL.md"),
-					["---", "description: Loaded from WSL host USERPROFILE", "---", "", "# wsl-host-skill"].join("\n"),
-				);
-				const previousWslDistroName = process.env.WSL_DISTRO_NAME;
-				const previousWslInterop = process.env.WSL_INTEROP;
-				const previousUserProfile = process.env.USERPROFILE;
-				const previousPlatform = process.platform;
-				Object.defineProperty(process, "platform", { value: "linux" });
-				process.env.WSL_DISTRO_NAME = "Ubuntu";
-				delete process.env.WSL_INTEROP;
-				process.env.USERPROFILE = tempHostHome;
-				try {
-					const { skills } = await loadSkills({
-						enableCodexUser: false,
-						enableClaudeUser: false,
-						enableClaudeProject: false,
-						enablePiUser: false,
-						enablePiProject: false,
-						cwd: tempCwd,
-					});
-					const skill = skills.find(s => s.name === "wsl-host-skill");
-					expect(skill?.source).toBe("agents:user");
-					expect(skill?.filePath).toBe(path.join(skillDir, "SKILL.md"));
-				} finally {
-					if (previousWslDistroName === undefined) delete process.env.WSL_DISTRO_NAME;
-					else process.env.WSL_DISTRO_NAME = previousWslDistroName;
-					if (previousWslInterop === undefined) delete process.env.WSL_INTEROP;
-					else process.env.WSL_INTEROP = previousWslInterop;
-					if (previousUserProfile === undefined) delete process.env.USERPROFILE;
-					else process.env.USERPROFILE = previousUserProfile;
-					Object.defineProperty(process, "platform", { value: previousPlatform });
-					await removeWithRetries(tempHostHome);
-					await removeWithRetries(tempCwd);
-				}
-			},
-		);
-
-		it("converts Windows USERPROFILE paths to the default WSL mount (#3779)", () => {
-			const resolved = getWslWindowsHomeCandidate({
-				platform: "linux",
-				env: { WSL_DISTRO_NAME: "Ubuntu", USERPROFILE: "C:\\Users\\alice" },
-				wslPath: () => undefined,
-			});
-
-			expect(resolved).toBe("/mnt/c/Users/alice");
-		});
-
-		it("resolves the Windows profile through interop when USERPROFILE is not exported (#3779)", () => {
-			const resolved = getWslWindowsHomeCandidate({
-				platform: "linux",
-				env: { WSL_DISTRO_NAME: "Ubuntu" },
-				windowsUserProfile: () => "C:\\Users\\alice",
-				wslPath: () => "/mnt/c/Users/alice",
-			});
-
-			expect(resolved).toBe("/mnt/c/Users/alice");
-		});
-
-		it("kills a host probe that never exits instead of blocking startup (#8402)", () => {
-			// Integration test against real OS timer behavior: the contract is that
-			// runHostProbe's spawnSync `timeout` actually kills a genuinely blocked
-			// child. Injecting a short deadline preserves that native lifecycle
-			// coverage without paying the production discovery budget.
-			const start = performance.now();
-			const result = runHostProbe([process.execPath, "-e", "await Bun.sleep(60_000)"], 25);
-			const elapsed = performance.now() - start;
-			expect(result).toBeUndefined();
-			// Loose bound proves the probe returned via its timeout, not the child.
-			expect(elapsed).toBeLessThan(1_000);
-		});
-
-		it("returns trimmed stdout for a host probe that succeeds (#8402)", () => {
-			const result = runHostProbe([process.execPath, "-e", "process.stdout.write('  host-home  ')"]);
-			expect(result).toBe("host-home");
-		});
-
-		it("respects an explicit enableAgentsUser: false (#2401)", async () => {
-			const tempHome = await fs.mkdtemp(path.join(os.tmpdir(), "pi-agents-home-off-"));
-			const tempCwd = await fs.mkdtemp(path.join(os.tmpdir(), "pi-agents-cwd-off-"));
-			const skillDir = path.join(tempHome, ".agents", "skills", "opted-out");
-			await fs.mkdir(skillDir, { recursive: true });
-			await fs.writeFile(
-				path.join(skillDir, "SKILL.md"),
-				["---", "description: Should be filtered out", "---", "", "# opted-out"].join("\n"),
-			);
-			const homedirSpy = spyOn(os, "homedir").mockReturnValue(tempHome);
-			try {
-				const { skills } = await loadSkills({
-					...DISABLE_ALL_BUILTIN_SKILLS,
-					enableAgentsUser: false,
-					cwd: tempCwd,
-				});
-				expect(skills.some(s => s.name === "opted-out")).toBe(false);
-			} finally {
-				homedirSpy.mockRestore();
-				await removeWithRetries(tempHome);
-				await removeWithRetries(tempCwd);
-			}
-		});
-
-		// Regression for PR #2405 review: the fall-through gate used by
-		// unknown third-party providers (opencode/github/claude-plugins/...)
-		// MUST NOT consider the OMP-native `enableAgentsUser`/`...Project`
-		// toggles. Otherwise a user who disables Codex/Claude/Pi to silence
-		// third-party CLI noise but keeps the default agents toggles on still
-		// sees opencode skills resurface via the fallback branch.
-		it("does not re-enable third-party providers via the agents toggles (PR #2405)", async () => {
-			const tempHome = await fs.mkdtemp(path.join(os.tmpdir(), "pi-opencode-home-"));
-			const tempCwd = await fs.mkdtemp(path.join(os.tmpdir(), "pi-opencode-cwd-"));
-			const opencodeSkillDir = path.join(tempHome, ".config", "opencode", "skills", "leaked-opencode");
-			await fs.mkdir(opencodeSkillDir, { recursive: true });
-			await fs.writeFile(
-				path.join(opencodeSkillDir, "SKILL.md"),
-				["---", "description: Should be filtered by third-party gate", "---", "", "# leaked-opencode"].join("\n"),
-			);
-			const homedirSpy = spyOn(os, "homedir").mockReturnValue(tempHome);
-			try {
-				const { skills } = await loadSkills({
-					enableCodexUser: false,
-					enableClaudeUser: false,
-					enableClaudeProject: false,
-					enablePiUser: false,
-					enablePiProject: false,
-					// enableAgentsUser / enableAgentsProject default true
-					cwd: tempCwd,
-				});
-				expect(skills.some(s => s.name === "leaked-opencode")).toBe(false);
-			} finally {
-				homedirSpy.mockRestore();
-				await removeWithRetries(tempHome);
-				await removeWithRetries(tempCwd);
-			}
-		});
-
-		it("should filter out ignoredSkills", async () => {
-			const { skills } = await loadSkills({
-				...DISABLE_ALL_BUILTIN_SKILLS,
-				customDirectories: [fixturesDir],
-				ignoredSkills: ["valid-skill"],
-			});
-			expect(skills.some(s => s.name === "valid-skill")).toBe(false);
-		});
-
-		it("should support glob patterns in ignoredSkills", async () => {
-			const { skills } = await loadSkills({
-				...DISABLE_ALL_BUILTIN_SKILLS,
-				customDirectories: [fixturesDir],
-				ignoredSkills: ["valid-*"],
-			});
-			expect(skills.every(s => !s.name.startsWith("valid-"))).toBe(true);
-		});
-
-		it("should skip skills disabled via frontmatter", async () => {
-			const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-disabled-skill-"));
-			const skillDir = path.join(tempDir, "disabled-skill");
-			await fs.mkdir(skillDir, { recursive: true });
-			await fs.writeFile(
-				path.join(skillDir, "SKILL.md"),
-				`---
-name: disabled-skill
-description: Should not be discovered.
-enabled: false
----
-
-# Disabled Skill
-`,
-			);
-
-			try {
-				const { skills } = await loadSkills({ ...DISABLE_ALL_BUILTIN_SKILLS, customDirectories: [tempDir] });
-				expect(skills.some(s => s.name === "disabled-skill")).toBe(false);
-			} finally {
-				await removeWithRetries(tempDir);
-			}
-		});
-
-		it("should hide skills with disable-model-invocation frontmatter (Agent Skills spec)", async () => {
-			const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-dmi-skill-"));
-			const skillDir = path.join(tempDir, "hidden-by-spec");
-			await fs.mkdir(skillDir, { recursive: true });
-			await fs.writeFile(
-				path.join(skillDir, "SKILL.md"),
-				`---\nname: hidden-by-spec\ndescription: Should be hidden via Agent Skills standard field.\ndisable-model-invocation: true\n---\n\n# Hidden Skill\n`,
-			);
-
-			try {
-				const { skills } = await loadSkills({ ...DISABLE_ALL_BUILTIN_SKILLS, customDirectories: [tempDir] });
-				const skill = skills.find(s => s.name === "hidden-by-spec");
-				expect(skill).toBeDefined();
-				expect(skill!.hide).toBe(true);
-			} finally {
-				await removeWithRetries(tempDir);
-			}
-		});
-
-		it("should let ignoredSkills override includeSkills", async () => {
-			const { skills } = await loadSkills({
-				...DISABLE_ALL_BUILTIN_SKILLS,
-				customDirectories: [fixturesDir],
-				includeSkills: ["valid-*"],
-				ignoredSkills: ["valid-skill"],
-			});
-			expect(skills.every(s => s.name !== "valid-skill")).toBe(true);
-		});
+	it("loads customDirectories sorted, with no built-in leakage when built-ins are disabled", async () => {
+		const { skills } = await loadCustom([fixturesDir]);
+		expect(skills.map(skill => skill.name)).toEqual(expectedFixtureSkillOrder);
+		expect(skills.every(skill => skill.source.startsWith("custom"))).toBe(true);
+		expect((await loadSkills(DISABLE_ALL_BUILTIN_SKILLS)).skills).toHaveLength(0);
 	});
 
-	it("should expand ~ in customDirectories", async () => {
-		const fakeHome = await fs.mkdtemp(path.join(os.tmpdir(), "pi-skills-home-"));
-		const homedirSpy = spyOn(os, "homedir").mockReturnValue(fakeHome);
-		const tempHomeSkillsDir = await fs.mkdtemp(path.join(fakeHome, ".pi-skills-test-"));
-		const relativeToHome = path.relative(fakeHome, tempHomeSkillsDir);
-		const tildeDir = `~/${relativeToHome.split(path.sep).join("/")}`;
-		const skillDir = path.join(tempHomeSkillsDir, "tilde-skill");
-		const skillPath = path.join(skillDir, "SKILL.md");
-		await fs.mkdir(skillDir, { recursive: true });
-		await fs.writeFile(
-			skillPath,
-			`---
-name: tilde-skill
-description: Skill loaded from a tilde-expanded custom directory.
----
+	it.each<{ name: string; options: LoadSkillsOptions; expected?: string[]; drops?: string }>([
+		{ name: "includeSkills exact name", options: { includeSkills: ["valid-skill"] }, expected: ["valid-skill"] },
+		{ name: "includeSkills glob", options: { includeSkills: ["valid-*"] }, expected: ["valid-skill"] },
+		{ name: "empty includeSkills", options: { includeSkills: [] }, expected: undefined },
+		{ name: "ignoredSkills exact name", options: { ignoredSkills: ["valid-skill"] }, drops: "valid-skill" },
+		{ name: "ignoredSkills glob", options: { ignoredSkills: ["valid-*"] }, drops: "valid-skill" },
+		{
+			name: "ignoredSkills overriding includeSkills",
+			options: { includeSkills: ["valid-*"], ignoredSkills: ["valid-skill"] },
+			expected: [],
+		},
+	])("filters by $name", async ({ options, expected, drops }) => {
+		const all = names((await loadCustom([fixturesDir])).skills);
+		const filtered = names((await loadCustom([fixturesDir], options)).skills);
+		expect(filtered).toEqual(expected ?? all.filter(name => name !== drops));
+	});
 
-# Tilde Skill
-`,
-		);
+	it("skips enabled:false skills and hides disable-model-invocation skills (Agent Skills spec)", async () => {
+		await using temp = await TempDir.create("omp-skill-frontmatter-");
+		await writeSkills(temp.path(), {
+			"disabled-skill": "description: Should not be discovered.\nenabled: false",
+			"hidden-by-spec": "description: Hidden via the standard field.\ndisable-model-invocation: true",
+		});
+		const { skills } = await loadCustom([temp.path()]);
+		expect(skills.map(skill => [skill.name, skill.hide])).toEqual([["hidden-by-spec", true]]);
+	});
 
+	it("expands ~ in customDirectories", async () => {
+		await using home = await TempDir.create("pi-skills-tilde-home-");
+		const homedirSpy = spyOn(os, "homedir").mockReturnValue(home.path());
+		await writeSkills(home.join("skills-dir"), { "tilde-skill": "description: From a tilde directory." });
 		try {
-			const { skills: withTilde } = await loadSkills({
-				...DISABLE_ALL_BUILTIN_SKILLS,
-				customDirectories: [tildeDir],
-			});
-			const { skills: withoutTilde } = await loadSkills({
-				...DISABLE_ALL_BUILTIN_SKILLS,
-				customDirectories: [tempHomeSkillsDir],
-			});
-			expect(withTilde.length).toBe(withoutTilde.length);
-			expect(withTilde.some(skill => skill.name === "tilde-skill")).toBe(true);
+			expect(names((await loadCustom(["~/skills-dir"])).skills)).toEqual(["tilde-skill"]);
 		} finally {
 			homedirSpy.mockRestore();
-			await removeWithRetries(fakeHome);
 		}
 	});
 
-	it("should return empty when all sources disabled and no custom dirs", async () => {
-		const { skills } = await loadSkills({ ...DISABLE_ALL_BUILTIN_SKILLS });
-		expect(skills).toHaveLength(0);
+	describe("~/.agents/skills", () => {
+		/** Loads with `home` as the user home and a skill written under `home/<relative>/<name>`. */
+		async function loadWithHomeSkill(relative: string, name: string, options: LoadSkillsOptions) {
+			await using home = await TempDir.create("pi-agents-home-");
+			await using cwd = await TempDir.create("pi-agents-cwd-");
+			await writeSkills(home.join(relative), { [name]: "description: A home skill." });
+			const homedirSpy = spyOn(os, "homedir").mockReturnValue(home.path());
+			try {
+				return (await loadSkills({ ...options, cwd: cwd.path() })).skills;
+			} finally {
+				homedirSpy.mockRestore();
+			}
+		}
+
+		it("still loads with the third-party toggles off, unless enableAgentsUser is false (#2401)", async () => {
+			const on = await loadWithHomeSkill(".agents/skills", "user-agents-skill", THIRD_PARTY_OFF);
+			expect(on.some(skill => skill.name === "user-agents-skill" && skill.source === "agents:user")).toBe(true);
+			const off = await loadWithHomeSkill(".agents/skills", "opted-out", {
+				...DISABLE_ALL_BUILTIN_SKILLS,
+				enableAgentsUser: false,
+			});
+			expect(off.some(skill => skill.name === "opted-out")).toBe(false);
+		});
+
+		it("does not re-enable third-party providers via the agents toggles (PR #2405)", async () => {
+			const skills = await loadWithHomeSkill(".config/opencode/skills", "leaked-opencode", THIRD_PARTY_OFF);
+			expect(skills.some(skill => skill.name === "leaked-opencode")).toBe(false);
+		});
+
+		// The WSL candidate maps USERPROFILE to `/mnt/<drive>/...`, which a Windows host cannot resolve.
+		it.skipIf(process.platform === "win32")("loads the Windows host's skills under WSL (#3779)", async () => {
+			await using hostHome = await TempDir.create("pi-agents-wsl-host-");
+			await using cwd = await TempDir.create("pi-agents-wsl-cwd-");
+			await writeSkills(hostHome.join(".agents/skills"), {
+				"wsl-host-skill": "description: From WSL host USERPROFILE",
+			});
+			const saved = {
+				WSL_DISTRO_NAME: process.env.WSL_DISTRO_NAME,
+				WSL_INTEROP: process.env.WSL_INTEROP,
+				USERPROFILE: process.env.USERPROFILE,
+			};
+			const previousPlatform = process.platform;
+			Object.defineProperty(process, "platform", { value: "linux" });
+			process.env.WSL_DISTRO_NAME = "Ubuntu";
+			delete process.env.WSL_INTEROP;
+			process.env.USERPROFILE = hostHome.path();
+			try {
+				const { skills } = await loadSkills({ ...THIRD_PARTY_OFF, cwd: cwd.path() });
+				expect(skills.find(skill => skill.name === "wsl-host-skill")).toMatchObject({
+					source: "agents:user",
+					filePath: skillFile(hostHome.join(".agents/skills"), "wsl-host-skill"),
+				});
+			} finally {
+				for (const key in saved) restoreEnvValue(key, saved[key as keyof typeof saved]);
+				Object.defineProperty(process, "platform", { value: previousPlatform });
+			}
+		});
+
+		it("maps a Windows profile to the WSL mount, from USERPROFILE or through interop (#3779)", () => {
+			const base = { platform: "linux" as const, wslPath: () => undefined };
+			expect(
+				getWslWindowsHomeCandidate({
+					...base,
+					env: { WSL_DISTRO_NAME: "Ubuntu", USERPROFILE: "C:\\Users\\alice" },
+				}),
+			).toBe("/mnt/c/Users/alice");
+			expect(
+				getWslWindowsHomeCandidate({
+					platform: "linux",
+					env: { WSL_DISTRO_NAME: "Ubuntu" },
+					windowsUserProfile: () => "C:\\Users\\alice",
+					wslPath: () => "/mnt/c/Users/alice",
+				}),
+			).toBe("/mnt/c/Users/alice");
+		});
+
+		it("kills a host probe that never exits, and returns trimmed stdout from one that succeeds (#8402)", () => {
+			// Real OS timer: spawnSync's `timeout` must actually kill a blocked child.
+			const start = performance.now();
+			expect(runHostProbe([process.execPath, "-e", "await Bun.sleep(60_000)"], 25)).toBeUndefined();
+			expect(performance.now() - start).toBeLessThan(1_000);
+			expect(runHostProbe([process.execPath, "-e", "process.stdout.write('  host-home  ')"])).toBe("host-home");
+		});
+	});
+});
+
+describe("manual skill visibility", () => {
+	it("hides exact matches without removing them, on top of frontmatter visibility, while ignored matches are removed", async () => {
+		await using temp = await TempDir.create("manual-skills-");
+		await writeSkills(temp.path(), {
+			"valid-skill": "description: Valid",
+			"other-skill": "description: Other",
+			hidden: "description: Hidden\nhide: true",
+			"explicit-false": "description: Explicitly visible\nhide: false",
+		});
+		const { skills } = await loadCustom([temp.path()], { manualSkills: ["valid-skill", "explicit-false"] });
+		expect(skills.map(skill => [skill.name, skill.hide === true])).toEqual([
+			["explicit-false", true],
+			["hidden", true],
+			["other-skill", false],
+			["valid-skill", true],
+		]);
+		const ignored = await loadCustom([temp.path()], {
+			manualSkills: ["valid-skill"],
+			ignoredSkills: ["valid-skill"],
+		});
+		expect(names(ignored.skills)).not.toContain("valid-skill");
 	});
 
-	it("should filter skills with includeSkills glob patterns", async () => {
-		// Load all skills from fixtures
-		const { skills: allSkills } = await loadSkills({
-			...DISABLE_ALL_BUILTIN_SKILLS,
-			customDirectories: [fixturesDir],
-		});
-		expect(allSkills.length).toBeGreaterThan(0);
-
-		// Filter to only include "valid-skill"
-		const { skills: filtered } = await loadSkills({
-			...DISABLE_ALL_BUILTIN_SKILLS,
-			customDirectories: [fixturesDir],
-			includeSkills: ["valid-skill"],
-		});
-		expect(filtered).toHaveLength(1);
-		expect(filtered[0].name).toBe("valid-skill");
+	it("matches raw names through namespaces and collision suffixes", async () => {
+		const pair = await loadCustom([first, second], { manualSkills: ["calendar"] });
+		expect(pair.skills).toHaveLength(2);
+		expect(pair.skills.every(skill => skill.hide === true)).toBe(true);
+		const triple = await loadCustom([first, second, nested], { manualSkills: ["calend*"] });
+		expect(names(triple.skills)).toEqual(["calendar", "second/calendar", "second/calendar~2"]);
+		expect(triple.skills.every(skill => skill.hide === true)).toBe(true);
 	});
 
-	it("should support glob patterns in includeSkills", async () => {
-		const { skills } = await loadSkills({
-			...DISABLE_ALL_BUILTIN_SKILLS,
-			customDirectories: [fixturesDir],
-			includeSkills: ["valid-*"],
+	it("matches namespaced final names and drops matches from the system prompt", async () => {
+		const { skills } = await loadCustom([first, second], { manualSkills: ["second/*"] });
+		expect(skills.map(skill => [skill.name, skill.hide === true])).toEqual([
+			["calendar", false],
+			["second/calendar", true],
+		]);
+		await using project = await TempDir.create("manual-skills-prompt-");
+		const prompt = await buildSystemPrompt({
+			cwd: project.path(),
+			contextFiles: [],
+			rules: [],
+			toolNames: ["read"],
+			skills,
 		});
-		expect(skills.length).toBeGreaterThan(0);
-		expect(skills.every(s => s.name.startsWith("valid-"))).toBe(true);
-	});
-
-	it("should return all skills when includeSkills is empty", async () => {
-		const { skills: withEmpty } = await loadSkills({
-			...DISABLE_ALL_BUILTIN_SKILLS,
-			customDirectories: [fixturesDir],
-			includeSkills: [],
-		});
-		const { skills: withoutOption } = await loadSkills({
-			...DISABLE_ALL_BUILTIN_SKILLS,
-			customDirectories: [fixturesDir],
-		});
-		expect(withEmpty.length).toBe(withoutOption.length);
+		const text = prompt.systemPrompt.join("\n");
+		expect(text).toContain("First calendar skill.");
+		expect(text).not.toContain("Second calendar skill.");
 	});
 });
 
 describe("collision handling", () => {
-	const first = path.join(collisionFixturesDir, "first");
-	const second = path.join(collisionFixturesDir, "second");
-	const mirror = path.join(collisionFixturesDir, "mirror");
+	it("keeps the first-admitted skill on its bare name and namespaces a differing later one", async () => {
+		const { skills, warnings } = await loadCustom([first, second]);
+		expect(names(skills)).toEqual(["calendar", "second/calendar"]);
+		expect(fileOf(skills, "calendar")).toBe(skillFile(first));
+		expect(fileOf(skills, "second/calendar")).toBe(skillFile(second));
+		expect(collisions(warnings).map(warning => warning.message)).toEqual([
+			expect.stringContaining('available as "second/calendar"'),
+		]);
 
-	it("keeps the first-admitted skill on its bare name and namespaces the later collision", async () => {
-		const { skills, warnings } = await loadSkills({
-			...DISABLE_ALL_BUILTIN_SKILLS,
-			customDirectories: [first, second],
-		});
-		const names = skills.map(skill => skill.name).sort();
-		expect(names).toEqual(["calendar", "second/calendar"]);
-		expect(skills.find(skill => skill.name === "calendar")?.filePath).toBe(path.join(first, "calendar", "SKILL.md"));
-		expect(skills.find(skill => skill.name === "second/calendar")?.filePath).toBe(
-			path.join(second, "calendar", "SKILL.md"),
-		);
-		const collision = warnings.filter(warning => warning.message.includes("name collision"));
-		expect(collision).toHaveLength(1);
-		expect(collision.some(w => w.message.includes('available as "second/calendar"'))).toBe(true);
-	});
-
-	it("silently collapses an identical same-name skill from another location", async () => {
-		const { skills, warnings } = await loadSkills({
-			...DISABLE_ALL_BUILTIN_SKILLS,
-			customDirectories: [first, mirror],
-		});
-		expect(skills.map(skill => skill.name)).toEqual(["calendar"]);
-		expect(skills[0].filePath).toBe(path.join(first, "calendar", "SKILL.md"));
-		expect(warnings.filter(warning => warning.message.includes("collision"))).toHaveLength(0);
-	});
-
-	it("silently collapses identical bodies across different namespaces", async () => {
-		const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-skills-mirror-"));
-		const thirdDir = path.join(tempDir, "third", "calendar");
-		await fs.mkdir(thirdDir, { recursive: true });
-		await fs.copyFile(path.join(second, "calendar", "SKILL.md"), path.join(thirdDir, "SKILL.md"));
-
-		try {
-			const { skills, warnings } = await loadSkills({
-				...DISABLE_ALL_BUILTIN_SKILLS,
-				customDirectories: [first, second, path.join(tempDir, "third")],
-			});
-			const names = skills.map(skill => skill.name).sort();
-			expect(names).toEqual(["calendar", "second/calendar"]);
-			const collision = warnings.filter(warning => warning.message.includes("name collision"));
-			expect(collision).toHaveLength(1);
-			expect(collision.some(w => w.message.includes('available as "second/calendar"'))).toBe(true);
-		} finally {
-			await removeWithRetries(tempDir);
-		}
-	});
-
-	it("resolves the bare name to the winner and the collision to its namespaced form", async () => {
-		const { skills } = await loadSkills({
-			...DISABLE_ALL_BUILTIN_SKILLS,
-			customDirectories: [first, second],
-		});
+		// skill:// resolves the bare name to the winner and the collision to its namespaced form.
 		const handler = new SkillProtocolHandler();
-		const bareSkill = await handler.resolve(parseInternalUrl("skill://calendar")!, { skills });
-		expect(bareSkill.content).toContain("Calendar (First)");
-		const namespaced = await handler.resolve(parseInternalUrl("skill://second/calendar")!, { skills });
-		expect(namespaced.content).toContain("Calendar (Second)");
-		const nested = await handler.resolve(parseInternalUrl("skill://second/calendar/SKILL.md")!, { skills });
-		expect(nested.content).toContain("Calendar (Second)");
+		const resolve = async (url: string) => (await handler.resolve(parseInternalUrl(url)!, { skills })).content;
+		expect(await resolve("skill://calendar")).toContain("Calendar (First)");
+		expect(await resolve("skill://second/calendar")).toContain("Calendar (Second)");
+		expect(await resolve("skill://second/calendar/SKILL.md")).toContain("Calendar (Second)");
 	});
 
-	/** Project with `.claude/skills/calendar` (priority 80) and `.agents/skills/calendar` (priority 70) copied from fixtures. */
-	async function projectWithProviderCopies(claudeFrom: string, agentsFrom: string | undefined) {
-		const project = await fs.mkdtemp(path.join(os.tmpdir(), "skills-provider-copies-"));
-		const claudeFile = path.join(project, ".claude", "skills", "calendar", "SKILL.md");
-		await fs.mkdir(path.dirname(claudeFile), { recursive: true });
-		await fs.copyFile(claudeFrom, claudeFile);
-		let agentsFile: string | undefined;
-		if (agentsFrom) {
-			agentsFile = path.join(project, ".agents", "skills", "calendar", "SKILL.md");
-			await fs.mkdir(path.dirname(agentsFile), { recursive: true });
-			await fs.copyFile(agentsFrom, agentsFile);
-		}
-		return { project, claudeFile, agentsFile };
-	}
-	const providerOptions = { ...DISABLE_ALL_BUILTIN_SKILLS, enableClaudeProject: true, enableAgentsProject: true };
+	it("silently collapses identical skills, same-name or across namespaces", async () => {
+		const same = await loadCustom([first, mirror]);
+		expect(same.skills.map(skill => [skill.name, skill.filePath])).toEqual([["calendar", skillFile(first)]]);
+		expect(same.warnings.filter(warning => warning.message.includes("collision"))).toHaveLength(0);
 
-	it("lets a custom override that matches a namespaced provider alias take the bare name", async () => {
-		// .claude (A) holds the bare name, .agents (B) is namespaced, and the custom
-		// override is byte-identical to B: it must still override A (#7190), and B's
-		// alias is redundant once the override carries the same content.
-		const { project, claudeFile } = await projectWithProviderCopies(
-			path.join(first, "calendar", "SKILL.md"),
-			path.join(second, "calendar", "SKILL.md"),
-		);
-		try {
-			const { skills, warnings } = await loadSkills({
-				...providerOptions,
-				cwd: project,
-				customDirectories: [second],
+		await using temp = await TempDir.create("omp-skills-mirror-");
+		await copySkill(skillFile(second), skillFile(temp.join("third")));
+		const across = await loadCustom([first, second, temp.join("third")]);
+		expect(names(across.skills)).toEqual(["calendar", "second/calendar"]);
+		expect(collisions(across.warnings)).toHaveLength(1);
+	});
+
+	it("does not collapse identical bodies with differing frontmatter", async () => {
+		await using dirA = await TempDir.create("skills-fm-a-");
+		await using dirB = await TempDir.create("skills-fm-b-");
+		const body = "# Calendar\n\nSame body text for both skills.\n";
+		for (const [dir, letter] of [
+			[dirA, "A"],
+			[dirB, "B"],
+		] as const) {
+			await writeSkills(dir.path(), {
+				calendar: `---\nname: calendar\ndescription: Description ${letter}.\n---\n\n${body}`,
 			});
-			expect(skills.map(skill => skill.name).sort()).toEqual(["calendar", "claude/calendar"]);
-			expect(skills.find(skill => skill.name === "calendar")?.filePath).toBe(
-				path.join(second, "calendar", "SKILL.md"),
-			);
-			expect(skills.find(skill => skill.name === "claude/calendar")?.filePath).toBe(claudeFile);
+		}
+		const { skills, warnings } = await loadCustom([dirA.path(), dirB.path()]);
+		const namespaced = `${path.basename(dirB.path())}/calendar`;
+		expect(skills.find(skill => skill.name === "calendar")).toMatchObject({
+			filePath: skillFile(dirA.path()),
+			description: "Description A.",
+		});
+		expect(skills.find(skill => skill.name === namespaced)).toMatchObject({
+			filePath: skillFile(dirB.path()),
+			description: "Description B.",
+		});
+		expect(collisions(warnings).length).toBeGreaterThan(0);
+	});
+
+	describe("against project provider skills", () => {
+		const providerOptions = { enableClaudeProject: true, enableAgentsProject: true };
+
+		it("lets a custom override that matches a namespaced provider alias take the bare name (#7190)", async () => {
+			// .claude holds the bare name, .agents is namespaced, and the override is byte-identical to .agents.
+			await using project = await TempDir.create("skills-provider-copies-");
+			const claudeFile = skillFile(project.join(".claude/skills"));
+			await copySkill(skillFile(first), claudeFile);
+			await copySkill(skillFile(second), skillFile(project.join(".agents/skills")));
+			const { skills, warnings } = await loadCustom([second], { ...providerOptions, cwd: project.path() });
+			expect(names(skills)).toEqual(["calendar", "claude/calendar"]);
+			expect(fileOf(skills, "calendar")).toBe(skillFile(second));
+			expect(fileOf(skills, "claude/calendar")).toBe(claudeFile);
 			// Only the displacement is reported; the dropped alias's own warning is retracted.
-			const collision = warnings.filter(warning => warning.message.includes("name collision"));
-			expect(collision).toHaveLength(1);
-			expect(collision[0].message).toContain('available as "claude/calendar"');
-		} finally {
-			await removeWithRetries(project);
-		}
-	});
+			expect(collisions(warnings).map(warning => warning.message)).toEqual([
+				expect.stringContaining('available as "claude/calendar"'),
+			]);
+		});
 
-	it("drops a provider skill identical to a custom override instead of re-admitting it", async () => {
-		const { project } = await projectWithProviderCopies(path.join(first, "calendar", "SKILL.md"), undefined);
-		try {
-			const { skills, warnings } = await loadSkills({
-				...providerOptions,
-				cwd: project,
-				customDirectories: [mirror],
-			});
-			expect(skills.map(skill => skill.name)).toEqual(["calendar"]);
-			expect(skills[0].filePath).toBe(path.join(mirror, "calendar", "SKILL.md"));
+		it("drops a provider skill identical to a custom override instead of re-admitting it", async () => {
+			await using project = await TempDir.create("skills-provider-identical-");
+			await copySkill(skillFile(first), skillFile(project.join(".claude/skills")));
+			const { skills, warnings } = await loadCustom([mirror], { ...providerOptions, cwd: project.path() });
+			expect(skills.map(skill => [skill.name, skill.filePath])).toEqual([["calendar", skillFile(mirror)]]);
 			expect(warnings.filter(warning => warning.message.includes("collision"))).toHaveLength(0);
-		} finally {
-			await removeWithRetries(project);
-		}
+		});
+
+		it("displaces a provider skill onto its namespace, suffixes a custom root taking that slot, and lets manualSkills target it", async () => {
+			// .claude/skills/calendar's dotted home falls back to the provider id "claude"; a custom root
+			// literally named "claude" derives the same namespace and collides with that taken slot.
+			await using project = await TempDir.create("skills-displaced-");
+			const providerFile = skillFile(project.join(".claude/skills"));
+			const claudeRoot = project.join("x", "claude");
+			await copySkill(skillFile(first), providerFile);
+			await copySkill(skillFile(nested), skillFile(claudeRoot));
+			const options = { enableClaudeProject: true, cwd: project.path() };
+			const { skills } = await loadCustom([second, claudeRoot], options);
+			expect(skills.map(skill => [skill.name, skill.filePath]).sort()).toEqual([
+				["calendar", skillFile(second)],
+				["claude/calendar", providerFile],
+				["claude/calendar~2", skillFile(claudeRoot)],
+			]);
+
+			const manual = await loadCustom([second, claudeRoot], { ...options, manualSkills: ["claude/calendar"] });
+			expect(manual.skills.map(skill => [skill.name, skill.hide === true]).sort()).toEqual([
+				["calendar", false],
+				["claude/calendar", true],
+				["claude/calendar~2", false],
+			]);
+		});
 	});
 
-	it("does not silently collapse identical bodies with differing frontmatter", async () => {
-		// Same markdown body, different `description` frontmatter: the two
-		// skills read differently to the model (and any other frontmatter
-		// field, e.g. allowed-tools, could differ too), so a body-only equality
-		// check must not treat them as the same skill.
-		const dirA = await fs.mkdtemp(path.join(os.tmpdir(), "skills-fm-a-"));
-		const dirB = await fs.mkdtemp(path.join(os.tmpdir(), "skills-fm-b-"));
-		try {
-			const body = "# Calendar\n\nSame body text for both skills.\n";
-			await fs.mkdir(path.join(dirA, "calendar"), { recursive: true });
-			await Bun.write(
-				path.join(dirA, "calendar", "SKILL.md"),
-				`---\nname: calendar\ndescription: Description A.\n---\n\n${body}`,
-			);
-			await fs.mkdir(path.join(dirB, "calendar"), { recursive: true });
-			await Bun.write(
-				path.join(dirB, "calendar", "SKILL.md"),
-				`---\nname: calendar\ndescription: Description B.\n---\n\n${body}`,
-			);
-
-			const { skills, warnings } = await loadSkills({
-				...DISABLE_ALL_BUILTIN_SKILLS,
-				customDirectories: [dirA, dirB],
-			});
-			const nsB = path.basename(dirB);
-			const bareEntry = skills.find(skill => skill.name === "calendar");
-			const namespacedEntry = skills.find(skill => skill.name === `${nsB}/calendar`);
-			expect(bareEntry).toBeDefined();
-			expect(namespacedEntry).toBeDefined();
-			expect(bareEntry!.filePath).toBe(path.join(dirA, "calendar", "SKILL.md"));
-			expect(namespacedEntry!.filePath).toBe(path.join(dirB, "calendar", "SKILL.md"));
-			expect(bareEntry!.description).toBe("Description A.");
-			expect(namespacedEntry!.description).toBe("Description B.");
-			expect(warnings.some(warning => warning.message.includes("name collision"))).toBe(true);
-		} finally {
-			await removeWithRetries(dirA);
-			await removeWithRetries(dirB);
-		}
-	});
-
-	it("normalizes derived namespaces to a token-safe form", async () => {
+	it("normalizes derived namespaces to a token-safe, addressable form", async () => {
 		const spaced = await fs.mkdtemp(path.join(os.tmpdir(), "My Skills-"));
 		try {
-			await fs.mkdir(path.join(spaced, "calendar"), { recursive: true });
-			await fs.copyFile(path.join(second, "calendar", "SKILL.md"), path.join(spaced, "calendar", "SKILL.md"));
-			const { skills } = await loadSkills({ ...DISABLE_ALL_BUILTIN_SKILLS, customDirectories: [first, spaced] });
-			const alias = skills.find(skill => skill.filePath.includes("My Skills"));
-			// The temp root is "My Skills-<suffix>" → sanitized to "My-Skills-<suffix>".
-			expect(alias?.name).toMatch(/^My-Skills-[^/]+\/calendar$/);
-			expect(alias?.name).not.toContain(" ");
-			const handler = new SkillProtocolHandler();
-			const resolved = await handler.resolve(parseInternalUrl(`skill://${alias!.name}`)!, { skills });
+			await copySkill(skillFile(second), skillFile(spaced));
+			const { skills } = await loadCustom([first, spaced]);
+			const alias = skills.find(skill => skill.filePath.includes("My Skills"))!.name;
+			expect(alias).toMatch(/^My-Skills-[^/]+\/calendar$/);
+			const resolved = await new SkillProtocolHandler().resolve(parseInternalUrl(`skill://${alias}`)!, { skills });
 			expect(resolved.content).toContain("Calendar (Second)");
-			expect(parseSkillInvocation(`/skill:${alias!.name}`)?.name).toBe(alias!.name);
+			expect(parseSkillInvocation(`/skill:${alias}`)?.name).toBe(alias);
 		} finally {
 			await removeWithRetries(spaced);
 		}
 	});
 
 	it("prefers an exact namespaced skill over a bare skill sharing the namespace", async () => {
-		const root = await fs.mkdtemp(path.join(os.tmpdir(), "skills-selfnamed-"));
-		try {
-			// A skills root literally named "calendar" holding a differing "calendar"
-			// skill produces the alias "calendar/calendar", distinct from the bare
-			// "calendar" winner (`first`, admitted first).
-			const selfNamed = path.join(root, "calendar");
-			await fs.mkdir(path.join(selfNamed, "calendar"), { recursive: true });
-			await fs.copyFile(path.join(second, "calendar", "SKILL.md"), path.join(selfNamed, "calendar", "SKILL.md"));
-			const { skills } = await loadSkills({ ...DISABLE_ALL_BUILTIN_SKILLS, customDirectories: [first, selfNamed] });
-			expect(skills.map(skill => skill.name).sort()).toEqual(["calendar", "calendar/calendar"]);
-			const handler = new SkillProtocolHandler();
-			const bareSkill = await handler.resolve(parseInternalUrl("skill://calendar")!, { skills });
-			expect(bareSkill.content).toContain("Calendar (First)");
-			const resolved = await handler.resolve(parseInternalUrl("skill://calendar/calendar")!, { skills });
-			expect(resolved.content).toContain("Calendar (Second)");
-		} finally {
-			await removeWithRetries(root);
-		}
+		// A root literally named "calendar" holding a differing "calendar" yields "calendar/calendar".
+		await using root = await TempDir.create("skills-selfnamed-");
+		const selfNamed = root.join("calendar");
+		await copySkill(skillFile(second), skillFile(selfNamed));
+		const { skills } = await loadCustom([first, selfNamed]);
+		expect(names(skills)).toEqual(["calendar", "calendar/calendar"]);
+		const handler = new SkillProtocolHandler();
+		expect((await handler.resolve(parseInternalUrl("skill://calendar")!, { skills })).content).toContain(
+			"Calendar (First)",
+		);
+		expect((await handler.resolve(parseInternalUrl("skill://calendar/calendar")!, { skills })).content).toContain(
+			"Calendar (Second)",
+		);
 	});
 
-	it("keeps every differing skill when two of them share a namespace", async () => {
-		const nested = path.join(collisionFixturesDir, "nested", "second");
-		const { skills, warnings } = await loadSkills({
-			...DISABLE_ALL_BUILTIN_SKILLS,
-			customDirectories: [first, second, nested],
-		});
-		expect(skills.map(skill => skill.name).sort()).toEqual(["calendar", "second/calendar", "second/calendar~2"]);
-		expect(skills.find(skill => skill.name === "calendar")?.filePath).toBe(path.join(first, "calendar", "SKILL.md"));
-		expect(skills.find(skill => skill.name === "second/calendar~2")?.filePath).toBe(
-			path.join(nested, "calendar", "SKILL.md"),
-		);
-		expect(warnings.filter(warning => warning.message.includes("name collision"))).toHaveLength(2);
+	it("keeps every differing skill when two share a namespace, suffixing the later one", async () => {
+		const { skills, warnings } = await loadCustom([first, second, nested]);
+		expect(names(skills)).toEqual(["calendar", "second/calendar", "second/calendar~2"]);
+		expect(fileOf(skills, "second/calendar~2")).toBe(skillFile(nested));
+		expect(collisions(warnings)).toHaveLength(2);
 	});
 
 	it("keeps a differing skill whose body matches a genuine ~N raw name", async () => {
-		// A legal raw name ending in `~N` must not be read as a generated
-		// collision suffix: `tilde-third/foo` differs from both `foo` (bare,
-		// tilde-main) and `tilde-second/foo`, so it keeps its own namespace
-		// rather than being folded into `tilde-second/foo~2`, whose raw name is
-		// `foo~2`, not `foo`.
-		const tildeMain = path.join(collisionFixturesDir, "tilde-main");
-		const tildeSecond = path.join(collisionFixturesDir, "tilde-second");
-		const tildeThird = path.join(collisionFixturesDir, "tilde-third");
-		const { skills, warnings } = await loadSkills({
-			...DISABLE_ALL_BUILTIN_SKILLS,
-			customDirectories: [tildeMain, tildeSecond, tildeThird],
-		});
-		expect(skills.map(skill => skill.name).sort()).toEqual([
-			"foo",
-			"foo~2",
-			"tilde-second/foo",
-			"tilde-second/foo~2",
-			"tilde-third/foo",
+		// A legal raw name ending in `~N` is not a generated suffix: `tilde-third/foo` keeps its own namespace.
+		const [main, tildeSecond, third] = ["tilde-main", "tilde-second", "tilde-third"].map(dir =>
+			path.join(collisionFixturesDir, dir),
+		);
+		const { skills, warnings } = await loadCustom([main!, tildeSecond!, third!]);
+		expect(skills.map(skill => [skill.name, skill.filePath]).sort()).toEqual([
+			["foo", skillFile(main!, "foo")],
+			["foo~2", skillFile(main!, "foo-raw")],
+			["tilde-second/foo", skillFile(tildeSecond!, "foo")],
+			["tilde-second/foo~2", skillFile(tildeSecond!, "foo-raw")],
+			["tilde-third/foo", skillFile(third!, "foo")],
 		]);
-		expect(skills.find(skill => skill.name === "foo")?.filePath).toBe(path.join(tildeMain, "foo", "SKILL.md"));
-		expect(skills.find(skill => skill.name === "foo~2")?.filePath).toBe(path.join(tildeMain, "foo-raw", "SKILL.md"));
-		expect(skills.find(skill => skill.name === "tilde-second/foo~2")?.filePath).toBe(
-			path.join(tildeSecond, "foo-raw", "SKILL.md"),
-		);
-		expect(skills.find(skill => skill.name === "tilde-third/foo")?.filePath).toBe(
-			path.join(tildeThird, "foo", "SKILL.md"),
-		);
-		expect(warnings.filter(warning => warning.message.includes("name collision"))).toHaveLength(3);
+		expect(collisions(warnings)).toHaveLength(3);
 	});
 
 	it("refuses a raw skill name that claims a namespaced address", async () => {
-		const squatter = path.join(collisionFixturesDir, "squatter");
-		const { skills, warnings } = await loadSkills({
-			...DISABLE_ALL_BUILTIN_SKILLS,
-			customDirectories: [squatter, first, second],
-		});
-		expect(skills.map(skill => skill.name).sort()).toEqual(["calendar", "second/calendar"]);
-		expect(skills.find(skill => skill.name === "second/calendar")?.filePath).toBe(
-			path.join(second, "calendar", "SKILL.md"),
-		);
+		const { skills, warnings } = await loadCustom([path.join(collisionFixturesDir, "squatter"), first, second]);
+		expect(names(skills)).toEqual(["calendar", "second/calendar"]);
+		expect(fileOf(skills, "second/calendar")).toBe(skillFile(second));
 		expect(warnings.some(warning => warning.message.includes("path separator"))).toBe(true);
 	});
 
-	it("rejects reserved names through the direct directory loader", async () => {
-		const { skills } = await loadSkillsFromDir({
-			dir: path.join(collisionFixturesDir, "squatter"),
-			source: "custom:project",
-		});
-		expect(skills).toEqual([]);
-	});
-
-	it("disables a namespaced skill by its own extension id without touching the bare one", async () => {
-		const { skills } = await loadSkills({
-			...DISABLE_ALL_BUILTIN_SKILLS,
-			customDirectories: [first, second],
-			disabledExtensions: ["skill:second/calendar"],
-		});
-		expect(skills.map(skill => skill.name)).toEqual(["calendar"]);
-	});
-
-	it("matches include patterns against the namespaced name", async () => {
-		const { skills } = await loadSkills({
-			...DISABLE_ALL_BUILTIN_SKILLS,
-			customDirectories: [first, second],
-			includeSkills: ["second/*"],
-		});
-		// The bare winner ("calendar") does not match a namespace-only pattern,
-		// so only the namespaced loser is included.
-		expect(skills.map(skill => skill.name)).toEqual(["second/calendar"]);
-		const excluded = await loadSkills({
-			...DISABLE_ALL_BUILTIN_SKILLS,
-			customDirectories: [first, second],
-			ignoredSkills: ["second/*"],
-		});
-		expect(excluded.skills.map(skill => skill.name)).toEqual(["calendar"]);
-	});
-
-	it("keeps the bare winner when includeSkills names it directly", async () => {
-		// Regression: on a differing collision, an include pattern matching the
-		// bare name must keep the winner instead of dropping it (both sides used
-		// to be namespaced, so a bare `include: ["calendar"]` matched neither).
-		const { skills } = await loadSkills({
-			...DISABLE_ALL_BUILTIN_SKILLS,
-			customDirectories: [first, second],
-			includeSkills: ["calendar"],
-		});
-		expect(skills.map(skill => skill.name)).toEqual(["calendar"]);
-		expect(skills[0].filePath).toBe(path.join(first, "calendar", "SKILL.md"));
-	});
-
-	it("lets a custom-directory skill override a provider skill and keeps a taken namespaced slot suffixed", async () => {
-		const project = await fs.mkdtemp(path.join(os.tmpdir(), "skills-displaced-"));
-		try {
-			// Project-level .claude/skills/calendar (provider "claude"; the dotted
-			// home makes its namespace fall back to the provider id) versus a custom
-			// root literally named "claude" that derives the same namespace.
-			const providerDir = path.join(project, ".claude", "skills", "calendar");
-			const claudeRoot = path.join(project, "x", "claude");
-			await fs.mkdir(providerDir, { recursive: true });
-			await fs.mkdir(path.join(claudeRoot, "calendar"), { recursive: true });
-			await fs.copyFile(path.join(first, "calendar", "SKILL.md"), path.join(providerDir, "SKILL.md"));
-			await fs.copyFile(
-				path.join(collisionFixturesDir, "nested", "second", "calendar", "SKILL.md"),
-				path.join(claudeRoot, "calendar", "SKILL.md"),
-			);
-			const { skills } = await loadSkills({
-				...DISABLE_ALL_BUILTIN_SKILLS,
-				enableClaudeProject: true,
-				cwd: project,
-				customDirectories: [second, claudeRoot],
-			});
-			const byName = new Map(skills.map(skill => [skill.name, skill]));
-			// `second` (custom) is admitted first and overrides the provider skill
-			// onto "claude/calendar" (#7190). `claudeRoot` (also custom, its own
-			// namespace happens to be "claude" too) then collides with that taken
-			// slot and falls back to the `~2` suffix.
-			expect(byName.get("calendar")?.filePath).toBe(path.join(second, "calendar", "SKILL.md"));
-			expect(byName.get("claude/calendar")?.filePath).toBe(path.join(providerDir, "SKILL.md"));
-			expect(byName.get("claude/calendar~2")?.filePath).toBe(path.join(claudeRoot, "calendar", "SKILL.md"));
-			expect(skills).toHaveLength(3);
-		} finally {
-			await removeWithRetries(project);
-		}
+	it.each<{ name: string; options: LoadSkillsOptions; expected: string[] }>([
+		{
+			name: "disables a namespaced skill by its own extension id",
+			options: { disabledExtensions: ["skill:second/calendar"] },
+			expected: ["calendar"],
+		},
+		{
+			name: "includes by namespaced pattern only the namespaced loser",
+			options: { includeSkills: ["second/*"] },
+			expected: ["second/calendar"],
+		},
+		{
+			name: "ignores by namespaced pattern only the namespaced loser",
+			options: { ignoredSkills: ["second/*"] },
+			expected: ["calendar"],
+		},
+		{
+			name: "keeps the bare winner when includeSkills names it directly",
+			options: { includeSkills: ["calendar"] },
+			expected: ["calendar"],
+		},
+	])("$name", async ({ options, expected }) => {
+		const { skills } = await loadCustom([first, second], options);
+		expect(skills.map(skill => skill.name)).toEqual(expected);
+		if (expected[0] === "calendar") expect(skills[0]!.filePath).toBe(skillFile(first));
 	});
 });
 
 describe("parseSkillInvocation", () => {
-	describe("leading `/skill:<name>` form", () => {
-		it("parses a bare leading command", () => {
-			expect(parseSkillInvocation("/skill:foo")).toEqual({ name: "foo", args: "", prompt: "/skill:foo" });
-		});
-
-		it("captures everything after the first space as args", () => {
-			expect(parseSkillInvocation("/skill:foo focus on auth")).toEqual({
-				name: "foo",
-				args: "focus on auth",
-				prompt: "/skill:foo focus on auth",
-			});
-		});
-
-		it("terminates the name at a newline so a multi-line draft still invokes the skill", () => {
-			expect(parseSkillInvocation("/skill:foo\nfocus on auth")).toEqual({
-				name: "foo",
-				args: "focus on auth",
-				prompt: "/skill:foo\nfocus on auth",
-			});
-		});
-
-		it("allows leading whitespace before the `/skill:<name>` command", () => {
-			expect(parseSkillInvocation("  /skill:foo focus on auth")).toEqual({
-				name: "foo",
-				args: "focus on auth",
-				prompt: "/skill:foo focus on auth",
-			});
-		});
-
-		it("returns undefined for the bare `/skill:` prefix", () => {
-			expect(parseSkillInvocation("/skill:")).toBeUndefined();
-		});
-	});
-
-	describe("mid-prompt `/skill:<name>` form (issue #3913)", () => {
-		it("threads surrounding prose through as args when the skill token appears after typed text", () => {
-			expect(parseSkillInvocation("fix the auth bug /skill:security-scan ")).toEqual({
-				name: "security-scan",
-				args: "fix the auth bug",
-				prompt: "fix the auth bug /skill:security-scan",
-			});
-		});
-
-		it("collapses prose on both sides of the skill token into a single args string", () => {
-			expect(parseSkillInvocation("leading /skill:foo trailing")).toEqual({
-				name: "foo",
-				args: "leading trailing",
-				prompt: "leading /skill:foo trailing",
-			});
-		});
-
-		it("preserves embedded newlines in args when the skill token spans a line break", () => {
-			expect(parseSkillInvocation("explain this\nthen use /skill:security-scan ")).toEqual({
+	const shellPath = `\${HOME}/bin`;
+	it.each([
+		["a bare leading command", "/skill:foo", { name: "foo", args: "", prompt: "/skill:foo" }],
+		[
+			"args after the first space",
+			"/skill:foo focus on auth",
+			{ name: "foo", args: "focus on auth", prompt: "/skill:foo focus on auth" },
+		],
+		[
+			"a name ended by a newline",
+			"/skill:foo\nfocus on auth",
+			{ name: "foo", args: "focus on auth", prompt: "/skill:foo\nfocus on auth" },
+		],
+		[
+			"leading whitespace",
+			"  /skill:foo focus on auth",
+			{ name: "foo", args: "focus on auth", prompt: "/skill:foo focus on auth" },
+		],
+		// Mid-prompt tokens thread the surrounding prose through as args (#3913).
+		[
+			"a mid-prompt token after typed text",
+			"fix the auth bug /skill:security-scan ",
+			{ name: "security-scan", args: "fix the auth bug", prompt: "fix the auth bug /skill:security-scan" },
+		],
+		[
+			"prose on both sides",
+			"leading /skill:foo trailing",
+			{ name: "foo", args: "leading trailing", prompt: "leading /skill:foo trailing" },
+		],
+		[
+			"embedded newlines",
+			"explain this\nthen use /skill:security-scan ",
+			{
 				name: "security-scan",
 				args: "explain this\nthen use",
 				prompt: "explain this\nthen use /skill:security-scan",
-			});
-		});
-
-		it("does not hijack another slash command whose args mention a skill", () => {
-			expect(parseSkillInvocation("/compact /skill:security-scan")).toBeUndefined();
-			expect(parseSkillInvocation("/goal set /skill:foo focus on auth")).toBeUndefined();
-		});
-
-		it("does not hijack the bash tool (`!cmd`) when the body mentions a skill", () => {
-			expect(parseSkillInvocation("!echo /skill:reviewer")).toBeUndefined();
-			expect(parseSkillInvocation("!!echo /skill:reviewer")).toBeUndefined();
-			expect(parseSkillInvocation("   !echo /skill:reviewer")).toBeUndefined();
-		});
-
-		it("does not hijack the python tool (`$ code`) when the body mentions a skill", () => {
-			expect(parseSkillInvocation("$ run.py /skill:foo")).toBeUndefined();
-			expect(parseSkillInvocation("$$ run.py /skill:foo")).toBeUndefined();
-			expect(parseSkillInvocation("$\trun /skill:foo")).toBeUndefined();
-		});
-
-		it("still matches when `$` is followed by prose, not a python whitespace sigil", () => {
-			// `$echo`, `${HOME}`, and `$200` are not python commands — `pythonCommandPrefixLength`
-			// returns 0 for them — so the mid-prompt parser must still see the embedded skill.
-			expect(parseSkillInvocation("$echo /skill:reviewer")).toEqual({
-				name: "reviewer",
-				args: "$echo",
-				prompt: "$echo /skill:reviewer",
-			});
-			// oxlint-disable-next-line no-template-curly-in-string -- testing literal string containing shell variable
-			expect(parseSkillInvocation("${HOME}/bin /skill:foo")).toEqual({
-				name: "foo",
-				// oxlint-disable-next-line no-template-curly-in-string -- testing literal string containing shell variable
-				args: "${HOME}/bin",
-				// oxlint-disable-next-line no-template-curly-in-string -- testing literal string containing shell variable
-				prompt: "${HOME}/bin /skill:foo",
-			});
-		});
-
-		it("returns undefined when no `/skill:<name>` token is present", () => {
-			expect(parseSkillInvocation("no skill token here")).toBeUndefined();
-		});
-
-		it("does not match when the slash is glued to a preceding non-whitespace character", () => {
-			expect(parseSkillInvocation("https://example.com/skill:foo")).toBeUndefined();
-		});
-
-		it("parses a collision-namespaced skill mid-prompt", () => {
-			// `<namespace>/<name>` is the address a differing same-name skill gets,
-			// and mid-prompt completion inserts it, so the token must invoke it.
-			expect(parseSkillInvocation("fix the bug /skill:superpowers/tdd focus on auth")).toEqual({
+			},
+		],
+		// `$echo`, `${HOME}`, `$200` are not python commands, so the embedded skill still counts.
+		[
+			"`$` followed by prose",
+			"$echo /skill:reviewer",
+			{ name: "reviewer", args: "$echo", prompt: "$echo /skill:reviewer" },
+		],
+		[
+			"a braced shell variable prefix",
+			`${shellPath} /skill:foo`,
+			{ name: "foo", args: shellPath, prompt: `${shellPath} /skill:foo` },
+		],
+		[
+			"a collision-namespaced skill mid-prompt",
+			"fix the bug /skill:superpowers/tdd focus on auth",
+			{
 				name: "superpowers/tdd",
 				args: "fix the bug focus on auth",
 				prompt: "fix the bug /skill:superpowers/tdd focus on auth",
-			});
-		});
+			},
+		],
+	])("parses %s", (_case, input, expected) => {
+		expect(parseSkillInvocation(input)).toEqual(expected);
+	});
 
-		it("invokes every skill that mid-prompt completion suggests, namespaced ones included", async () => {
-			const provider = new CombinedAutocompleteProvider(
-				[
-					{ name: "skill:tdd", description: "Local test-driven development" },
-					{ name: "skill:superpowers/tdd", description: "Plugin test-driven development" },
-				],
-				os.tmpdir(),
-			);
-			const before = "fix the bug /skill:";
-			const lines = [`${before} focus on auth`];
-			const suggestions = await provider.getSuggestions(lines, 0, before.length);
-			const values = suggestions?.items.map(item => item.value) ?? [];
-			expect(values).toEqual(expect.arrayContaining(["skill:tdd", "skill:superpowers/tdd"]));
+	it.each([
+		["the bare `/skill:` prefix", "/skill:"],
+		["another slash command's args", "/compact /skill:security-scan"],
+		["another slash command with args after the token", "/goal set /skill:foo focus on auth"],
+		["the bash tool", "!echo /skill:reviewer"],
+		["the bash tool (excluded)", "!!echo /skill:reviewer"],
+		["the bash tool after whitespace", "   !echo /skill:reviewer"],
+		["the python tool", "$ run.py /skill:foo"],
+		["the python tool (excluded)", "$$ run.py /skill:foo"],
+		["the python tool with a tab", "$\trun /skill:foo"],
+		["text without a token", "no skill token here"],
+		["a slash glued to a preceding character", "https://example.com/skill:foo"],
+		["more than one namespace segment", "see /skill:foo/bar/baz"],
+		["a trailing namespace slash", "see /skill:foo/"],
+	])("does not invoke a skill from %s", (_case, input) => {
+		expect(parseSkillInvocation(input)).toBeUndefined();
+	});
 
-			for (const item of suggestions?.items ?? []) {
-				const accepted = provider.applyCompletion(lines, 0, before.length, item, suggestions?.prefix ?? "");
-				expect(parseSkillInvocation(accepted.lines[0])?.name).toBe(item.value.slice("skill:".length));
-			}
-		});
-
-		it("rejects mid-prompt skill tokens with more than one namespace segment", () => {
-			// Only one `/` is a namespaced name; deeper tokens read as paths.
-			expect(parseSkillInvocation("see /skill:foo/bar/baz")).toBeUndefined();
-			expect(parseSkillInvocation("see /skill:foo/")).toBeUndefined();
-		});
+	it("invokes every skill that mid-prompt completion suggests, namespaced ones included", async () => {
+		const provider = new CombinedAutocompleteProvider(
+			[
+				{ name: "skill:tdd", description: "Local test-driven development" },
+				{ name: "skill:superpowers/tdd", description: "Plugin test-driven development" },
+			],
+			os.tmpdir(),
+		);
+		const before = "fix the bug /skill:";
+		const lines = [`${before} focus on auth`];
+		const suggestions = await provider.getSuggestions(lines, 0, before.length);
+		expect(suggestions?.items.map(item => item.value)).toEqual(
+			expect.arrayContaining(["skill:tdd", "skill:superpowers/tdd"]),
+		);
+		for (const item of suggestions?.items ?? []) {
+			const accepted = provider.applyCompletion(lines, 0, before.length, item, suggestions?.prefix ?? "");
+			expect(parseSkillInvocation(accepted.lines[0]!)?.name).toBe(item.value.slice("skill:".length));
+		}
 	});
 });

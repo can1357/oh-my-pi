@@ -1,159 +1,129 @@
 import { describe, expect, it } from "bun:test";
 import { streamAnthropic } from "@oh-my-pi/pi-ai/providers/anthropic";
-import type { AssistantMessage, Context, ImageContent, Model, TextContent, Usage } from "@oh-my-pi/pi-ai/types";
-import { buildModel } from "@oh-my-pi/pi-catalog/build";
+import type { ImageContent, Model } from "@oh-my-pi/pi-ai/types";
+import { assistantMessage, testModel, toolResultMessage } from "./helpers/uai2";
 
-const RED_1X1_PNG_BASE64 =
-	"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC";
+const RED_1X1 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC";
+const MB = 1024 * 1024;
 
-const model: Model<"anthropic-messages"> = buildModel({
-	id: "claude-sonnet-4-5",
-	name: "Claude Sonnet 4.5",
-	api: "anthropic-messages",
-	provider: "anthropic",
-	baseUrl: "https://api.anthropic.com",
-	reasoning: false,
-	input: ["text", "image"],
-	cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-	contextWindow: 200_000,
-	maxTokens: 8_192,
+const makeModel = (compat?: { maxImageDimension?: number }) =>
+	testModel("anthropic-messages", "anthropic", "claude-sonnet-4-5", {
+		baseUrl: "https://api.anthropic.com",
+		reasoning: false,
+		input: ["text", "image"],
+		compat,
+	});
+
+type ImageSource = { type: "base64"; data: string } | { type: "url"; url: string } | { type: "file"; file_id: string };
+type WireImage = { type: "image"; source: ImageSource };
+
+async function redPngBytes(width: number, height: number): Promise<Uint8Array> {
+	return new Bun.Image(Buffer.from(RED_1X1, "base64")).resize(width, height, { filter: "nearest" }).png().bytes();
+}
+const redPng = async (width: number, height: number) =>
+	Buffer.from(await redPngBytes(width, height)).toString("base64");
+const png = (data: string, extra: Partial<ImageContent> = {}): ImageContent => ({
+	type: "image",
+	data,
+	mimeType: "image/png",
+	...extra,
 });
+const dims = (data: string) => new Bun.Image(Buffer.from(data, "base64")).metadata();
 
-const emptyUsage: Usage = {
-	input: 0,
-	output: 0,
-	cacheRead: 0,
-	cacheWrite: 0,
-	totalTokens: 0,
-	cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-};
-
-type AnthropicImageBlock = {
-	type: "image";
-	source: { type: "base64"; media_type: string; data: string };
-};
-
-type AnthropicToolResultBlock = {
-	type: "tool_result";
-	content: Array<TextContent | AnthropicImageBlock> | string;
-};
-
-type AnthropicPayload = {
-	messages: Array<{
-		role: string;
-		content: string | Array<Record<string, unknown>>;
-	}>;
-};
-
-function abortedSignal(): AbortSignal {
+/** Image blocks of the tool_result carrying `images`, as sent on the wire. */
+async function sentImages(
+	images: ImageContent[],
+	model: Model<"anthropic-messages"> = makeModel(),
+): Promise<WireImage[]> {
+	const { promise, resolve } = Promise.withResolvers<{ messages: Array<{ content: unknown }> }>();
 	const controller = new AbortController();
 	controller.abort();
-	return controller.signal;
-}
-
-async function makeRedPng(width: number, height: number): Promise<string> {
-	const seed = Buffer.from(RED_1X1_PNG_BASE64, "base64");
-	const upscaled = await new Bun.Image(seed).resize(width, height, { filter: "nearest" }).png().bytes();
-	return Buffer.from(upscaled).toString("base64");
-}
-
-function makeToolResultContext(images: ImageContent[]): Context {
-	const assistant: AssistantMessage = {
-		role: "assistant",
-		api: "anthropic-messages",
-		provider: "anthropic",
-		model: model.id,
-		content: [{ type: "toolCall", id: "toolu_test", name: "plot", arguments: {} }],
-		usage: emptyUsage,
-		stopReason: "toolUse",
-		timestamp: 2,
-	};
-	return {
-		messages: [
-			{ role: "user", content: "Render plots.", timestamp: 1 },
-			assistant,
-			{
-				role: "toolResult",
-				toolCallId: "toolu_test",
-				toolName: "plot",
-				content: [{ type: "text", text: "plots" }, ...images],
-				isError: false,
-				timestamp: 3,
-			},
-		],
-	};
-}
-
-function capturePayload(context: Context): Promise<AnthropicPayload> {
-	const { promise, resolve } = Promise.withResolvers<AnthropicPayload>();
-	void streamAnthropic(model, context, {
-		apiKey: "sk-ant-test",
-		isOAuth: false,
-		signal: abortedSignal(),
-		onPayload: payload => {
-			resolve(payload as AnthropicPayload);
-			return undefined;
+	void streamAnthropic(
+		model,
+		{
+			messages: [
+				{ role: "user", content: "Render plots.", timestamp: 1 },
+				assistantMessage([{ type: "toolCall", id: "toolu_test", name: "plot", arguments: {} }]),
+				toolResultMessage("toolu_test", "plots", {
+					toolName: "plot",
+					content: [{ type: "text", text: "plots" }, ...images],
+				}),
+			],
 		},
-	});
-	return promise;
-}
-
-function isAnthropicImageBlock(value: unknown): value is AnthropicImageBlock {
-	if (!value || typeof value !== "object") return false;
-	const block = value as Record<string, unknown>;
-	if (block.type !== "image") return false;
-	const source = block.source;
-	return Boolean(
-		source &&
-		typeof source === "object" &&
-		(source as Record<string, unknown>).type === "base64" &&
-		typeof (source as Record<string, unknown>).data === "string",
+		{
+			apiKey: "sk-ant-test",
+			isOAuth: false,
+			signal: controller.signal,
+			onPayload: payload => resolve(payload as never),
+		},
 	);
+	const content = (await promise).messages.at(-1)?.content as Array<{ type: string; content: WireImage[] }>;
+	return content.find(block => block.type === "tool_result")!.content.filter(block => block.type === "image");
 }
 
-function extractToolResultImages(payload: AnthropicPayload): AnthropicImageBlock[] {
-	const lastMessage = payload.messages.at(-1);
-	expect(lastMessage).toBeDefined();
-	expect(Array.isArray(lastMessage?.content)).toBe(true);
-	const content = lastMessage?.content;
-	if (!Array.isArray(content)) throw new Error("Expected final Anthropic message content array");
-	const toolResult = content.find(block => block.type === "tool_result") as AnthropicToolResultBlock | undefined;
-	expect(toolResult).toBeDefined();
-	if (!toolResult || !Array.isArray(toolResult.content))
-		throw new Error("Expected Anthropic tool_result content array");
-	return toolResult.content.filter(isAnthropicImageBlock);
-}
+const base64 = (image: WireImage | undefined) => (image?.source.type === "base64" ? image.source.data : "");
 
 describe("Anthropic many-image payload resizing", () => {
-	it("downscales oversized tool-result images when the request crosses the many-image threshold", async () => {
-		const largeData = await makeRedPng(2400, 1200);
-		const largeImage: ImageContent = { type: "image", data: largeData, mimeType: "image/png" };
-		const smallImage: ImageContent = { type: "image", data: RED_1X1_PNG_BASE64, mimeType: "image/png" };
-		const context = makeToolResultContext([largeImage, ...Array.from({ length: 20 }, () => smallImage)]);
-
-		const payload = await capturePayload(context);
-
-		const images = extractToolResultImages(payload);
-		expect(images).toHaveLength(21);
-		expect(images[0].source.data).not.toBe(largeData);
-		expect(images[1].source.data).toBe(RED_1X1_PNG_BASE64);
-		expect(largeImage.data).toBe(largeData);
-
-		const { width, height } = await new Bun.Image(Buffer.from(images[0].source.data, "base64")).metadata();
+	it.each([
+		[20, true],
+		[19, false],
+	])("with %i extra images, downscales the oversized one: %p", async (extra, resized) => {
+		const largeData = await redPng(2400, 1200);
+		const large = png(largeData);
+		const images = await sentImages([large, ...Array.from({ length: extra }, () => png(RED_1X1))]);
+		expect(images).toHaveLength(extra + 1);
+		expect(large.data).toBe(largeData);
+		if (!resized) {
+			expect(base64(images[0])).toBe(largeData);
+			return;
+		}
+		expect(base64(images[1])).toBe(RED_1X1);
+		const { width, height } = await dims(base64(images[0]));
 		expect(width).toBeLessThanOrEqual(2000);
 		expect(height).toBeLessThanOrEqual(2000);
 	});
 
-	it("leaves oversized images untouched below the many-image threshold", async () => {
-		const largeData = await makeRedPng(2400, 1200);
-		const largeImage: ImageContent = { type: "image", data: largeData, mimeType: "image/png" };
-		const smallImage: ImageContent = { type: "image", data: RED_1X1_PNG_BASE64, mimeType: "image/png" };
-		const context = makeToolResultContext([largeImage, ...Array.from({ length: 19 }, () => smallImage)]);
+	// Reproduces the 400 "At least one of the image dimensions exceed max allowed size: 8000 pixels"
+	// from a full-page screenshot; the cap is resolved model policy (`max-image-dimension`).
+	it.each([
+		[undefined, 8000, 224],
+		[4000, 4000, 112],
+	])("clamps a tall image to maxImageDimension=%p", async (maxImageDimension, height, width) => {
+		const tallData = await redPng(240, 8570);
+		const tall = png(tallData);
+		const model = makeModel(maxImageDimension ? { maxImageDimension } : undefined);
+		const [image, ...rest] = await sentImages([tall], model);
+		expect(rest).toHaveLength(0);
+		expect(tall.data).toBe(tallData);
+		expect(await dims(base64(image))).toMatchObject({ width, height });
+	});
 
-		const payload = await capturePayload(context);
+	it("re-encodes an image past Anthropic's 10 MB payload limit", async () => {
+		// Trailing bytes after IEND stand in for a dense screenshot: inside the 8000px cap, over the byte cap.
+		const heavyData = Buffer.concat([await redPngBytes(1200, 900), Buffer.alloc(8 * MB, 7)]).toString("base64");
+		expect(heavyData.length).toBeGreaterThan(10 * MB);
+		const heavy = png(heavyData);
+		const [image] = await sentImages([heavy]);
+		expect(base64(image).length).toBeLessThanOrEqual(9 * MB);
+		expect(heavy.data).toBe(heavyData);
+		// Only the payload was over the limit, so the pixels survive intact.
+		expect(await dims(base64(image))).toMatchObject({ width: 1200, height: 900 });
+	});
 
-		const images = extractToolResultImages(payload);
-		expect(images).toHaveLength(20);
-		expect(images[0].source.data).toBe(largeData);
+	it("clamps referenced images and drops the reference when the bytes change", async () => {
+		// Anthropic validates fetched URL/file references too, so oversized ones 400 like inline bytes.
+		const tallData = await redPng(240, 8570);
+		const mirrored = png(tallData, { url: "https://blobs.test/tall.png" });
+		const referenced = png(tallData, { providerFile: { provider: "anthropic", id: "file_tall" } });
+		const images = await sentImages([mirrored, referenced]);
+		expect(images).toHaveLength(2);
+		for (const image of images) expect((await dims(base64(image))).height).toBe(8000);
+		expect(mirrored.url).toBe("https://blobs.test/tall.png");
+		expect(referenced.providerFile?.id).toBe("file_tall");
+	});
+
+	it("keeps the reference on a referenced image already inside the caps", async () => {
+		const images = await sentImages([png(RED_1X1, { url: "https://blobs.test/small.png" })]);
+		expect(images.map(block => block.source)).toEqual([{ type: "url", url: "https://blobs.test/small.png" }]);
 	});
 });

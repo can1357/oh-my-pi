@@ -6,13 +6,11 @@ import { RpcClient, RpcCommandError } from "@oh-my-pi/pi-coding-agent/modes/rpc/
 import type { BtwHistoryRecord } from "@oh-my-pi/pi-coding-agent/session/btw-history";
 import { isRecord, readJsonl, removeWithRetries } from "@oh-my-pi/pi-utils";
 
-/** Settle a request before `expect` sees it (see rpc-goal.test.ts). */
-async function rejectionOf(request: Promise<unknown>): Promise<Error> {
-	return await request.then(
-		() => new Error("expected the request to fail"),
-		(error: unknown) => error as Error,
-	);
-}
+import { rejectionOf } from "./helpers/rejection";
+
+const command = [process.execPath, path.join(import.meta.dir, "fixtures", "btw-rpc-agent.ts")];
+const historyEntry = (sessionFile: string, id: string, ext = "json") =>
+	path.join(sessionFile.replace(/\.jsonl$/, ""), "btw-history", `entry-${id}.${ext}`);
 
 describe("RPC /btw", () => {
 	let client: RpcClient | undefined;
@@ -28,13 +26,15 @@ describe("RPC /btw", () => {
 	async function start() {
 		directory = await fs.mkdtemp(path.join(os.tmpdir(), "omp-rpc-btw-"));
 		const rpc = new RpcClient({
-			command: [process.execPath, path.join(import.meta.dir, "fixtures", "btw-rpc-agent.ts")],
+			command,
 			cwd: directory,
 			env: { PI_CODING_AGENT_DIR: directory, PI_NO_TITLE: "1" },
 		});
 		client = rpc;
 		const deltas: string[] = [];
 		const records: BtwHistoryRecord[] = [];
+		/** Every `btw_record` frame's `inject`, in arrival order. */
+		const injects: Array<string | undefined> = [];
 		const waiters: Array<() => void> = [];
 		const wake = () => {
 			for (const resolve of waiters.splice(0)) resolve();
@@ -43,8 +43,9 @@ describe("RPC /btw", () => {
 			deltas.push(frame.delta);
 			wake();
 		});
-		rpc.onBtwRecord(record => {
+		rpc.onBtwRecord((record, inject) => {
 			records.push(record);
+			injects.push(inject);
 			wake();
 		});
 		rpc.onSessionEvent(wake);
@@ -67,7 +68,12 @@ describe("RPC /btw", () => {
 			return done;
 		};
 		await rpc.start();
-		return { rpc, deltas, until, settled };
+		const slow = async () => {
+			const record = await rpc.btw("slow side turn");
+			await until(() => deltas[0]);
+			return record;
+		};
+		return { rpc, deltas, injects, until, settled, slow };
 	}
 
 	test("streams a side answer into history without touching the transcript", async () => {
@@ -83,28 +89,53 @@ describe("RPC /btw", () => {
 		expect((await rpc.getState()).messageCount).toBe(0);
 	}, 30_000);
 
-	test("a follow-up replays the topic's earlier turn as context", async () => {
+	test("replays earlier turns as context without emitting the topic's TUI-only title", async () => {
 		const { rpc, settled } = await start();
-		const first = await rpc.btw("first");
+		const first = await rpc.btw("Expanded /sitrep template");
 		await settled(first.id);
+		const sessionFile = (await rpc.getState()).sessionFile!;
+		const title = historyEntry(sessionFile, first.id, "title");
+		await Bun.write(title, "/sitrep");
 
+		const [listed] = await rpc.getBtwHistory();
+		expect(listed).toMatchObject({ id: first.id, question: "Expanded /sitrep template" });
+		expect(listed).not.toHaveProperty("title");
 		const followUp = await rpc.btw("second", first.id);
 		expect(followUp.id).toBe(first.id);
+		expect(followUp).not.toHaveProperty("title");
 		const done = await settled(first.id);
-		expect(done.followUps).toHaveLength(1);
-		expect(done.followUps![0]).toMatchObject({
-			question: "second",
-			status: "complete",
-			answer: "Answer with 2 context messages.",
-		});
+		expect(done.followUps).toMatchObject([
+			{ question: "second", status: "complete", answer: "Answer with 2 context messages." },
+		]);
+		expect(done).not.toHaveProperty("title");
 		expect(await rpc.getBtwHistory()).toHaveLength(1);
+		expect(await Bun.file(title).text()).toBe("/sitrep");
+	}, 30_000);
+
+	test("an inject turn drafts a steering prompt that its completed frame carries parsed", async () => {
+		const { rpc, injects, settled } = await start();
+		const asked = await rpc.btw("what should I tell it?", undefined, true);
+		expect(await settled(asked.id)).toMatchObject({
+			status: "complete",
+			answer: "Draft below.\n<inject>\tFix the build first.  </inject>",
+		});
+		// Started frame has none; the completed frame carries the block as the TUI sends it.
+		expect(injects).toEqual([undefined, "Fix the build first."]);
+
+		// The flag is per turn: a follow-up without it neither asks for nor reports a block.
+		await rpc.btw("and then?", asked.id);
+		expect((await settled(asked.id)).followUps).toMatchObject([
+			{ question: "and then?", status: "complete", answer: "Answer with 2 context messages." },
+		]);
+		expect(injects.slice(2)).toEqual([undefined, undefined]);
 	}, 30_000);
 
 	test("one side question runs at a time and can be cancelled", async () => {
-		const { rpc, deltas, until, settled } = await start();
-		const slow = await rpc.btw("slow one");
-		await until(() => deltas[0]);
-		expect((await rejectionOf(rpc.btw("another"))).message).toContain("still running");
+		const { rpc, deltas, slow: startSlow, settled } = await start();
+		const slow = await startSlow();
+		expect(await rejectionOf(rpc.btw("another"))).toMatchObject({
+			message: expect.stringContaining("still running"),
+		});
 		// The live partial answer is visible to a late reader.
 		expect((await rpc.getBtwHistory())[0]).toMatchObject({ status: "running", answer: "Thinking" });
 
@@ -130,21 +161,22 @@ describe("RPC /btw", () => {
 
 	test("rejects blank questions and unknown topics", async () => {
 		const { rpc } = await start();
-		expect((await rejectionOf(rpc.btw("   "))).message).toContain("question");
-		expect((await rejectionOf(rpc.btw("hi", "missing"))).message).toContain("missing");
+		expect(await rejectionOf(rpc.btw("   "))).toMatchObject({ message: expect.stringContaining("question") });
+		expect(await rejectionOf(rpc.btw("hi", "missing"))).toMatchObject({
+			message: expect.stringContaining("missing"),
+		});
 	}, 30_000);
 
 	test("a session change cancels the running question; history stays with its session", async () => {
-		const { rpc, deltas, until, settled } = await start();
+		const { rpc, slow: startSlow, settled } = await start();
 		const original = (await rpc.getState()).sessionFile!;
-		const slow = await rpc.btw("slow before switching");
-		await until(() => deltas[0]);
+		const slow = await startSlow();
 
 		expect((await rpc.newSession()).cancelled).toBe(false);
 		expect(await settled(slow.id)).toMatchObject({ status: "cancelled" });
 		expect(await rpc.getBtwHistory()).toEqual([]);
 
-		expect((await rpc.switchSession(original)).cancelled).toBe(false);
+		expect((await rpc.switchSession({ sessionPath: original })).cancelled).toBe(false);
 		const history = await rpc.getBtwHistory();
 		expect(history.map(record => [record.id, record.status])).toEqual([[slow.id, "cancelled"]]);
 	}, 30_000);
@@ -157,75 +189,61 @@ describe("RPC /btw", () => {
 		expect((await rpc.getState()).isStreaming).toBe(true);
 	}, 30_000);
 
-	test("a fork refused as busy leaves the running side question alone", async () => {
-		const { rpc, deltas, until, settled } = await start();
-		await rpc.prompt("slow main turn");
-		const slow = await rpc.btw("slow beside a refused fork");
-		await until(() => deltas[0]);
-		const refusal = await rejectionOf(rpc.fork());
-		expect(refusal).toBeInstanceOf(RpcCommandError);
-		expect((refusal as RpcCommandError).code).toBe("session_busy");
-		expect((await rpc.getBtwHistory())[0]).toMatchObject({ id: slow.id, status: "running" });
-		expect(await rpc.cancelBtw()).toBe(true);
-		expect(await settled(slow.id)).toMatchObject({ status: "cancelled" });
-	}, 30_000);
+	test.each(["tree", "fork"])(
+		"a refused %s move leaves the side turn running",
+		async move => {
+			const { rpc, slow, settled } = await start();
+			if (move === "fork") await rpc.prompt("slow main turn");
+			const turn = await slow();
+			const refusal = await rejectionOf(move === "fork" ? rpc.fork() : rpc.navigateTree("no-such-entry"));
+			expect(refusal).toBeInstanceOf(RpcCommandError);
+			expect(refusal).toMatchObject({ code: move === "fork" ? "session_busy" : "entry_not_found" });
+			expect((await rpc.getBtwHistory())[0]).toMatchObject({ id: turn.id, status: "running" });
+			expect(await rpc.cancelBtw(turn.id)).toBe(true);
+			expect(await settled(turn.id)).toMatchObject({ status: "cancelled" });
+		},
+		30_000,
+	);
 
-	test("a checkpoint that fails after the response is reported, and blocks session changes until saved", async () => {
-		const { rpc, deltas, until, settled } = await start();
-		const notices: string[] = [];
-		rpc.onSessionEvent(event => {
-			if (event.type === "notice" && event.source === "btw-history") notices.push(event.message);
-		});
-		const sessionFile = (await rpc.getState()).sessionFile!;
-		const slow = await rpc.btw("slow, then unsavable");
-		await until(() => deltas[0]);
-		const entry = path.join(sessionFile.replace(/\.jsonl$/, ""), "btw-history", `entry-${slow.id}.json`);
-		const running = await fs.readFile(entry);
-		await fs.rm(entry);
-		await fs.mkdir(entry);
-		expect(await rpc.cancelBtw()).toBe(true);
-		await settled(slow.id);
-		await until(() => notices[0]);
-		expect(notices[0]).toContain("Could not save /btw history");
+	test.each([false, true])(
+		"reports a failed checkpoint and resumes after recovery (removed=%s)",
+		async removed => {
+			const { rpc, slow, until, settled } = await start();
+			const notices: string[] = [];
+			rpc.onSessionEvent(event => {
+				if (event.type === "notice" && event.source === "btw-history") notices.push(event.message);
+			});
+			const sessionFile = (await rpc.getState()).sessionFile!;
+			const turn = await slow();
+			const entry = historyEntry(sessionFile, turn.id);
+			const running = removed ? undefined : await Bun.file(entry).text();
+			await fs.rm(entry);
+			await fs.mkdir(entry);
+			expect(await rpc.cancelBtw()).toBe(true);
+			await settled(turn.id);
+			expect(await until(() => notices[0])).toContain("Could not save /btw history");
 
-		// The answer is not on disk yet: the session must not move away from it.
-		expect((await rejectionOf(rpc.newSession())).message).toContain("/btw history could not be saved");
-		expect((await rpc.getState()).sessionFile).toBe(sessionFile);
-		expect((await rpc.getBtwHistory())[0]).toMatchObject({ status: "cancelled", answer: "Thinking" });
-
-		// Storage recovers: the move retries the checkpoint, then proceeds.
-		await fs.rm(entry, { recursive: true });
-		await fs.writeFile(entry, running);
-		expect((await rpc.newSession()).cancelled).toBe(false);
-		expect(await Bun.file(entry).json()).toMatchObject({ status: "cancelled", answer: "Thinking" });
-	}, 30_000);
-
-	test("a checkpoint whose topic was removed on disk is reported lost and no longer blocks session changes", async () => {
-		const { rpc, deltas, until, settled } = await start();
-		const notices: string[] = [];
-		rpc.onSessionEvent(event => {
-			if (event.type === "notice" && event.source === "btw-history") notices.push(event.message);
-		});
-		const sessionFile = (await rpc.getState()).sessionFile!;
-		const slow = await rpc.btw("slow, then deleted");
-		await until(() => deltas[0]);
-		const entry = path.join(sessionFile.replace(/\.jsonl$/, ""), "btw-history", `entry-${slow.id}.json`);
-		await fs.rm(entry);
-		await fs.mkdir(entry);
-		expect(await rpc.cancelBtw()).toBe(true);
-		await settled(slow.id);
-		await until(() => notices[0]);
-
-		// The entry is gone for good: retrying against its old revision can never succeed.
-		await fs.rm(entry, { recursive: true });
-		expect((await rpc.newSession()).cancelled).toBe(false);
-		expect(notices[1]).toContain(`/btw answer ${slow.id} was not saved`);
-		expect((await rpc.getState()).sessionFile).not.toBe(sessionFile);
-	}, 30_000);
+			const saved = { status: "cancelled", answer: "Thinking" };
+			if (!removed) {
+				expect(await rejectionOf(rpc.newSession())).toMatchObject({
+					message: expect.stringContaining("/btw history could not be saved"),
+				});
+				expect((await rpc.getState()).sessionFile).toBe(sessionFile);
+				expect((await rpc.getBtwHistory())[0]).toMatchObject(saved);
+			}
+			await fs.rm(entry, { recursive: true });
+			if (running !== undefined) await Bun.write(entry, running);
+			expect((await rpc.newSession()).cancelled).toBe(false);
+			expect((await rpc.getState()).sessionFile).not.toBe(sessionFile);
+			if (removed) expect(notices[1]).toContain(`/btw answer ${turn.id} was not saved`);
+			else expect(await Bun.file(entry).json()).toMatchObject(saved);
+		},
+		30_000,
+	);
 
 	test("over raw stdio: the response precedes the turn's frames, and EOF saves a running question", async () => {
 		directory = await fs.mkdtemp(path.join(os.tmpdir(), "omp-rpc-btw-"));
-		const child = Bun.spawn([process.execPath, path.join(import.meta.dir, "fixtures", "btw-rpc-agent.ts")], {
+		const child = Bun.spawn(command, {
 			cwd: directory,
 			env: { ...process.env, PI_CODING_AGENT_DIR: directory, PI_NO_TITLE: "1" },
 			stdin: "pipe",
@@ -277,11 +295,7 @@ describe("RPC /btw", () => {
 		child.stdin.end();
 		await child.exited;
 		await reading;
-		const entry = path.join(
-			String(at(state, "data", "sessionFile")).replace(/\.jsonl$/, ""),
-			"btw-history",
-			`entry-${String(at(started, "data", "record", "id"))}.json`,
-		);
+		const entry = historyEntry(String(at(state, "data", "sessionFile")), String(at(started, "data", "record", "id")));
 		expect(await Bun.file(entry).json()).toMatchObject({ status: "cancelled", answer: "Thinking" });
 	}, 30_000);
 });

@@ -1,211 +1,139 @@
-import { afterEach, describe, expect, it } from "bun:test";
-import { type BeamMemoryState, initBeam } from "@oh-my-pi/pi-mnemopi/core/beam";
+import { Database } from "bun:sqlite";
+import { describe, expect, it, spyOn } from "bun:test";
+import type { BeamMemoryState } from "@oh-my-pi/pi-mnemopi/core/beam";
+import { currentEmbeddingModel } from "@oh-my-pi/pi-mnemopi/core/embeddings";
 import { PolyphonicRecallEngine, polyphonicRecall } from "@oh-my-pi/pi-mnemopi/core/polyphonic-recall";
-import { closeQuietly, openDatabase } from "@oh-my-pi/pi-mnemopi/db";
+import { currentLoopPhase } from "@oh-my-pi/pi-utils";
+import { beamState, environment } from "./helpers/Umnemopi1";
 
-function makeBeam(): BeamMemoryState {
-	const db = openDatabase(":memory:", { create: true, readwrite: true });
-	initBeam(db);
-	return {
-		db,
-		sessionId: "test-session",
-		authorId: null,
-		authorType: null,
-		channelId: "test-session",
-		useCloud: false,
-		pluginManager: null,
-		annotations: null,
-		triples: null,
-		episodicGraph: null,
-		veracityConsolidator: null,
-		caches: { timestampParse: new Map(), extractionBuffer: [] },
-		config: {
-			workingMemoryLimit: 1000,
-			workingMemoryTtlHours: 24,
-			recencyHalflifeHours: 72,
-			vecWeight: 0.5,
-			ftsWeight: 0.3,
-			importanceWeight: 0.2,
-			useCloud: false,
-			localLlmEnabled: false,
-			maxEpisodeChars: 100_000,
-		},
-	};
-}
-function insertWorking(
+const VOICE_GATES = {
+	MNEMOPI_VOICE_VECTOR: undefined,
+	MNEMOPI_VOICE_GRAPH: undefined,
+	MNEMOPI_VOICE_FACT: undefined,
+	MNEMOPI_VOICE_TEMPORAL: undefined,
+};
+const QUERY = "Alice recent";
+
+function working(
 	beam: BeamMemoryState,
 	id: string,
 	content: string,
-	importance = 0.7,
-	timestamp = new Date().toISOString(),
-	sessionId = beam.sessionId,
-	scope = "global",
+	{ timestamp = new Date().toISOString(), importance = 0.7, session = beam.sessionId, scope = "global" } = {},
 ): void {
 	beam.db.run(
-		`INSERT INTO working_memory
-			(id, content, source, timestamp, session_id, importance, metadata_json, veracity, memory_type, scope, created_at)
-			VALUES (?, ?, 'test', ?, ?, ?, '{}', 'unknown', 'unknown', ?, ?)`,
-		[id, content, timestamp, sessionId, importance, scope, timestamp],
+		"INSERT INTO working_memory (id, content, source, timestamp, session_id, importance, scope, created_at) VALUES (?, ?, 'test', ?, ?, ?, ?, ?)",
+		[id, content, timestamp, session, importance, scope, timestamp],
 	);
 }
-function seedPolyphonicFixture(beam: BeamMemoryState): PolyphonicRecallEngine {
-	const engine = new PolyphonicRecallEngine({ db: beam.db, sessionId: beam.sessionId, channelId: beam.channelId });
-	const old = new Date(Date.now() - 10 * 24 * 60 * 60 * 1000).toISOString();
-	insertWorking(beam, "m1", "Alice owns the durable launch checklist", 0.8, old);
-	insertWorking(beam, "m2", "Alice linked the graph traversal plan", 0.7, old);
-	insertWorking(beam, "m3", "Recent operational note for this week", 0.6);
-	beam.db.run("INSERT INTO memory_embeddings (memory_id, embedding_json, model) VALUES (?, ?, 'test')", [
-		"m1",
-		JSON.stringify([0.8, 0.2]),
-	]);
-	beam.db.run("INSERT INTO memory_embeddings (memory_id, embedding_json, model) VALUES (?, ?, 'test')", [
-		"m2",
-		JSON.stringify([1, 0]),
-	]);
-	beam.db.run(
-		`INSERT INTO gists (id, text, timestamp, participants_json, memory_id)
-			VALUES ('gist_m2', 'Alice graph gist', ?, ?, 'm2')`,
-		[new Date().toISOString(), JSON.stringify(["Alice"])],
-	);
+
+function fact(beam: BeamMemoryState, subject: string, predicate: string, object: string, sources: string[]): void {
+	const timestamp = new Date().toISOString();
 	beam.db.run(
 		`INSERT INTO consolidated_facts
-			(id, subject, predicate, object, confidence, mention_count, first_seen, last_seen, sources_json, veracity)
-			VALUES ('cf_alice_owns', 'Alice', 'owns', 'durable launch checklist', 0.9, 2, ?, ?, ?, 'likely_true')`,
-		[new Date().toISOString(), new Date().toISOString(), JSON.stringify(["m1"])],
+		(id, subject, predicate, object, confidence, mention_count, first_seen, last_seen, sources_json, veracity)
+		VALUES (?, ?, ?, ?, 0.9, 2, ?, ?, ?, 'likely_true')`,
+		[`fact-${subject}`, subject, predicate, object, timestamp, timestamp, JSON.stringify(sources)],
 	);
-	return engine;
 }
 
-afterEach(() => {
-	delete process.env.MNEMOPI_VOICE_VECTOR;
-	delete process.env.MNEMOPI_VOICE_GRAPH;
-	delete process.env.MNEMOPI_VOICE_FACT;
-	delete process.env.MNEMOPI_VOICE_TEMPORAL;
-});
+function vector(beam: BeamMemoryState, id: string, values: number[]): void {
+	beam.db.run("INSERT INTO memory_embeddings (memory_id, embedding_json, model) VALUES (?, ?, ?)", [
+		id,
+		JSON.stringify(values),
+		currentEmbeddingModel(),
+	]);
+}
+
+function engine(beam: BeamMemoryState): PolyphonicRecallEngine {
+	return new PolyphonicRecallEngine({ db: beam.db, sessionId: beam.sessionId, channelId: beam.channelId });
+}
+
+function seedFusion(beam: BeamMemoryState): PolyphonicRecallEngine {
+	const recall = engine(beam);
+	const timestamp = new Date(Date.now() - 10 * 86400_000).toISOString();
+	working(beam, "m1", "Alice owns the durable launch checklist", { timestamp, importance: 0.8 });
+	working(beam, "m2", "Alice linked the graph traversal plan", { timestamp });
+	working(beam, "m3", "Recent operational note for this week", { importance: 0.6 });
+	vector(beam, "m1", [0.8, 0.2]);
+	vector(beam, "m2", [1, 0]);
+	recall.graph.storeGist(recall.graph.extractGist("Alice planned the launch", "m2"), "m2");
+	fact(beam, "Alice", "owns", "durable launch checklist", ["m1"]);
+	return recall;
+}
 
 describe("PolyphonicRecallEngine", () => {
-	it("fuses the four voices with RRF and preserves voice attribution order", () => {
-		const beam = makeBeam();
+	it("fuses vector, graph, fact and temporal ranks, with gated voices omitted", () => {
+		using _settings = environment(VOICE_GATES);
+		using db = new Database(":memory:");
+		const recall = seedFusion(beamState("test-session", db));
+		const results = recall.recall(QUERY, [1, 0], 10);
+		expect(results.map(row => [row.id, row.voice_scores])).toEqual([
+			["m2", { vector: 1 / 61, graph: 1 / 61 }],
+			["m1", { vector: 1 / 62, fact: 1 / 61 }],
+			["m3", { temporal: 1 / 61 }],
+		]);
+		expect(results[0]?.score).toBeGreaterThan(results[1]?.score ?? 0);
+		using _onlyFacts = environment({
+			MNEMOPI_VOICE_VECTOR: "0",
+			MNEMOPI_VOICE_GRAPH: "0",
+			MNEMOPI_VOICE_TEMPORAL: "0",
+		});
+		expect(recall.recall(QUERY, [1, 0], 10).map(row => [row.id, row.voice_scores])).toEqual([
+			["m1", { fact: 1 / 61 }],
+		]);
+	});
+
+	it("labels synchronous fan-out and fusion with the recall loop phase", () => {
+		using _settings = environment(VOICE_GATES);
+		using db = new Database(":memory:");
+		const beam = beamState("test-session", db);
+		seedFusion(beam);
+		const original = PolyphonicRecallEngine.prototype.recall;
+		const phases: (string | undefined)[] = [];
+		const spy = spyOn(PolyphonicRecallEngine.prototype, "recall").mockImplementation(function (
+			this: PolyphonicRecallEngine,
+			...args
+		) {
+			phases.push(currentLoopPhase());
+			return original.apply(this, args);
+		});
 		try {
-			const engine = seedPolyphonicFixture(beam);
-			const results = engine.recall("Alice recent", [1, 0], 10);
-			expect(results.map(result => result.id)).toEqual(["m2", "m1", "m3"]);
-			expect(results[0]?.voice_scores).toEqual({ vector: 1 / 61, graph: 1 / 61 });
-			expect(results[1]?.voice_scores).toEqual({ vector: 1 / 62, fact: 1 / 61 });
-			expect(results[2]?.voice_scores).toEqual({ temporal: 1 / 61 });
-			expect(results[0]?.score).toBeGreaterThan(results[1]?.score ?? 0);
-			expect(results[0]?.content).toContain("graph traversal");
+			polyphonicRecall(beam, QUERY, 10, { queryEmbedding: [1, 0] });
+			expect(new Set(phases)).toEqual(new Set(["mnemopi.recall"]));
+			expect(currentLoopPhase()).toBeUndefined();
 		} finally {
-			closeQuietly(beam.db);
+			spy.mockRestore();
 		}
 	});
 
-	it("honors per-voice gates without producing fake-success results", () => {
-		const beam = makeBeam();
-		try {
-			const engine = seedPolyphonicFixture(beam);
-			process.env.MNEMOPI_VOICE_VECTOR = "0";
-			process.env.MNEMOPI_VOICE_GRAPH = "0";
-			process.env.MNEMOPI_VOICE_TEMPORAL = "0";
-			const results = engine.recall("Alice recent", [1, 0], 10);
-			expect(results.map(result => result.id)).toEqual(["m1"]);
-			expect(results[0]?.voice_scores).toEqual({ fact: 1 / 61 });
-		} finally {
-			closeQuietly(beam.db);
-		}
+	it("does not match a stopword fact subject merely because the query includes it", () => {
+		using db = new Database(":memory:");
+		const beam = beamState("test-session", db);
+		const recall = seedFusion(beam);
+		working(beam, "junk", "That is approximately one CSS pixel at the default zoom level");
+		fact(beam, "That", "related_to", "approximately one CSS pixel", ["junk"]);
+		expect(recall.factVoice("the checklist that Alice owns").map(hit => hit.memoryId)).toEqual(["m1"]);
 	});
 
-	it("filters vector and temporal voices to beam-session or global memories", () => {
-		const beam = makeBeam();
-		try {
-			const timestamp = new Date().toISOString();
-			insertWorking(
-				beam,
-				"wm-private-b",
-				"Other session private vector marker",
-				0.9,
-				timestamp,
-				"session-b",
-				"session",
-			);
-			insertWorking(
-				beam,
-				"wm-global-b",
-				"Other session global vector marker",
-				0.8,
-				timestamp,
-				"session-b",
-				"global",
-			);
-			beam.db.run("INSERT INTO memory_embeddings (memory_id, embedding_json, model) VALUES (?, ?, 'test')", [
-				"wm-private-b",
-				JSON.stringify([1, 0]),
-			]);
-			beam.db.run("INSERT INTO memory_embeddings (memory_id, embedding_json, model) VALUES (?, ?, 'test')", [
-				"wm-global-b",
-				JSON.stringify([1, 0]),
-			]);
-			process.env.MNEMOPI_VOICE_GRAPH = "0";
-			process.env.MNEMOPI_VOICE_FACT = "0";
-			process.env.MNEMOPI_VOICE_TEMPORAL = "0";
-
-			const vectorResults = polyphonicRecall(beam, "vector marker", 5, { queryEmbedding: [1, 0] });
-
-			expect(vectorResults.map(result => result.id)).toEqual(["wm-global-b"]);
-
-			process.env.MNEMOPI_VOICE_VECTOR = "0";
-			delete process.env.MNEMOPI_VOICE_TEMPORAL;
-
-			const temporalResults = polyphonicRecall(beam, "recent vector marker", 5);
-
-			expect(temporalResults.map(result => result.id)).toEqual(["wm-global-b"]);
-		} finally {
-			closeQuietly(beam.db);
-		}
-	});
-
-	it("hydrates fact voice source memories through the session/global visibility filter", () => {
-		const beam = makeBeam();
-		try {
-			const timestamp = new Date().toISOString();
-			const engine = new PolyphonicRecallEngine({
-				db: beam.db,
-				sessionId: beam.sessionId,
-				channelId: beam.channelId,
+	it.each(["vector", "temporal", "fact"] as const)(
+		"filters %s voice hydration to same-session and global memories",
+		voice => {
+			using _settings = environment({
+				MNEMOPI_VOICE_GRAPH: "0",
+				MNEMOPI_VOICE_VECTOR: voice === "vector" ? undefined : "0",
+				MNEMOPI_VOICE_FACT: voice === "fact" ? undefined : "0",
+				MNEMOPI_VOICE_TEMPORAL: voice === "temporal" ? undefined : "0",
 			});
-			insertWorking(
-				beam,
-				"wm-private-fact",
-				"Alice private source from another session",
-				0.9,
-				timestamp,
-				"session-b",
-				"session",
-			);
-			insertWorking(
-				beam,
-				"wm-global-fact",
-				"Alice global source from another session",
-				0.8,
-				timestamp,
-				"session-b",
-				"global",
-			);
-			beam.db.run(
-				`INSERT INTO consolidated_facts
-					(id, subject, predicate, object, confidence, mention_count, first_seen, last_seen, sources_json, veracity)
-					VALUES ('cf_alice_visibility', 'Alice', 'owns', 'visibility fixture', 0.9, 2, ?, ?, ?, 'likely_true')`,
-				[timestamp, timestamp, JSON.stringify(["wm-private-fact", "wm-global-fact"])],
-			);
-			process.env.MNEMOPI_VOICE_VECTOR = "0";
-			process.env.MNEMOPI_VOICE_GRAPH = "0";
-			process.env.MNEMOPI_VOICE_TEMPORAL = "0";
-
-			const results = engine.recall("Alice", null, 5);
-
-			expect(results.map(result => result.id)).toEqual(["wm-global-fact"]);
-		} finally {
-			closeQuietly(beam.db);
-		}
-	});
+			using db = new Database(":memory:");
+			const beam = beamState("test-session", db);
+			engine(beam);
+			for (const scope of ["session", "global"]) {
+				working(beam, scope, `Alice ${scope} vector marker`, { session: "other", scope });
+				vector(beam, scope, [1, 0]);
+			}
+			fact(beam, "Alice", "owns", "visibility fixture", ["session", "global"]);
+			const hits = polyphonicRecall(beam, QUERY, 5, { queryEmbedding: [1, 0] });
+			expect(hits.map(row => row.id)).toEqual(["global"]);
+		},
+	);
 });

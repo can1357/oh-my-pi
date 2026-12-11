@@ -9,9 +9,10 @@
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { ModelRegistry } from "../config/model-registry";
 import type { Settings } from "../config/settings";
-import type { HindsightSessionState } from "../hindsight/state";
-import type { MnemopiSessionState } from "../mnemopi/state";
+import type { HindsightSessionStateApi } from "../hindsight/state";
+import type { MnemopiSessionStateApi } from "../mnemopi/state";
 import type { AgentSession } from "../session/agent-session";
+import type { SessionManager } from "../session/session-manager";
 
 export type MemoryBackendId = "off" | "local" | "hindsight" | "mnemopi" | "sharpshooter";
 
@@ -88,13 +89,19 @@ export interface MemoryBackendStartOptions {
 	modelRegistry: ModelRegistry;
 	agentDir: string;
 	taskDepth: number;
-	parentHindsightSessionState?: HindsightSessionState;
-	parentMnemopiSessionState?: MnemopiSessionState;
+	parentHindsightSessionState?: HindsightSessionStateApi;
+	parentMnemopiSessionState?: MnemopiSessionStateApi;
 }
 
 /** A successful recall, including an empty result, staged until user-turn delivery. */
 export interface MemoryPromptPreparation {
 	context?: string;
+	/**
+	 * Model-facing note delivered with this turn's user message, e.g. what changed in the
+	 * memories a reused recall holds. Persisted in the transcript as a hidden custom message
+	 * whose `details` carry the backend's bookkeeping, so both land only once delivered.
+	 */
+	notice?: { content: string; details: unknown };
 	/** Commit synchronously after delivery validation; false rejects lost ownership without state writes. */
 	commit(): boolean;
 }
@@ -114,11 +121,20 @@ export interface MemoryBackend {
 	/**
 	 * Markdown injected as the system-prompt append section.
 	 * Returned on every prompt rebuild via `refreshBaseSystemPrompt()`.
+	 * `cwd` is the session's project directory and selects project-scoped memory.
+	 * `taskDepth` is the session's task recursion depth (0 or absent for a top-level
+	 * session). The first rebuild runs before `start`, so a backend whose instructions
+	 * differ for a subagent reads it here, not from its own session state.
+	 * `sessionManager` is passed by the first rebuild, which runs before `session` exists, so a
+	 * backend that records per-session state can resume it from the session file.
 	 */
 	buildDeveloperInstructions(
 		agentDir: string,
+		cwd: string,
 		settings: Settings,
 		session?: AgentSession,
+		taskDepth?: number,
+		sessionManager?: SessionManager,
 	): Promise<string | undefined>;
 
 	/** Wipe all persisted state for this backend (slash `/memory clear`). */
@@ -154,7 +170,8 @@ export interface MemoryBackend {
 	 * This is the only place a backend can affect the very first answer of a
 	 * fresh session. Context is appended to the winning base prompt at delivery;
 	 * commit publishes the cached snippet and first-turn consumption together.
-	 * Return undefined for an ineligible or failed recall, not an empty success.
+	 * Return undefined when the turn should not count as the first one (ineligible or
+	 * cancelled); a context-less preparation consumes the turn without changing the prompt.
 	 */
 	beforeAgentStartPrompt?(
 		session: AgentSession,
@@ -169,12 +186,14 @@ export interface MemoryBackend {
 	 * Returning a string appends one entry to the compaction's `extraContext`
 	 * list (which becomes part of the summarization prompt). Return `undefined`
 	 * to inject nothing — the local backend takes this branch because its
-	 * summary is already part of the system prompt.
+	 * summary is already part of the system prompt. `signal` aborts when the
+	 * compaction pass is cancelled or superseded.
 	 */
 	preCompactionContext?(
 		messages: AgentMessage[],
 		settings: Settings,
 		session?: AgentSession,
+		signal?: AbortSignal,
 	): Promise<string | undefined>;
 
 	/**

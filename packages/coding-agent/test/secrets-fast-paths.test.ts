@@ -53,32 +53,21 @@ describe("SecretObfuscator text that is only placeholders", () => {
 		{ type: "regex", content: "tok_[a-z0-9]+" },
 	];
 
-	it("leaves already-redacted text unchanged", () => {
+	it("keeps safe placeholders stable while redacting neighboring literals and regex matches", () => {
 		const obfuscator = new SecretObfuscator(entries);
 		const redacted = obfuscator.obfuscate("use OTHERSECRET now");
 		expect(redacted).toMatch(/^use \$\$TOKABC123_[A-Z0-9]+:U\$\$ now$/);
 		expect(obfuscator.obfuscate(redacted)).toBe(redacted);
+		const output = obfuscator.obfuscate(`${redacted} and OTHERSECRET with tok_abcdef12`);
+		expect(output).not.toContain("OTHERSECRET");
+		expect(output).not.toContain("tok_abcdef12");
+		expect(obfuscator.deobfuscate(output)).toBe("use OTHERSECRET now and OTHERSECRET with tok_abcdef12");
 	});
 
 	it("still strips a friendly prefix that a shared collision value makes unsafe", () => {
 		const obfuscator = new SecretObfuscator(entries);
 		const output = obfuscator.obfuscate("see $$TOKABC123_OLDHASH:L$$ here", new SecretValueSet(["tok_abc123"]));
 		expect(output).toBe("see $$OLDHASH:L$$ here");
-	});
-
-	it("still redacts a configured literal next to existing placeholders", () => {
-		const obfuscator = new SecretObfuscator(entries);
-		const redacted = obfuscator.obfuscate("use OTHERSECRET now");
-		const output = obfuscator.obfuscate(`${redacted} and OTHERSECRET again`);
-		expect(output).not.toContain("OTHERSECRET");
-	});
-
-	it("still redacts a regex match next to existing placeholders", () => {
-		const obfuscator = new SecretObfuscator(entries);
-		const redacted = obfuscator.obfuscate("use OTHERSECRET now");
-		const output = obfuscator.obfuscate(`${redacted} and tok_abcdef12`);
-		expect(output).not.toContain("tok_abcdef12");
-		expect(obfuscator.deobfuscate(output)).toBe("use OTHERSECRET now and tok_abcdef12");
 	});
 });
 

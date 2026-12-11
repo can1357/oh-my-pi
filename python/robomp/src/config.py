@@ -38,6 +38,10 @@ class Settings(BaseSettings):
     git_author_email: str = Field(..., alias="ROBOMP_GIT_AUTHOR_EMAIL")
     repo_allowlist_raw: str = Field("", alias="ROBOMP_REPO_ALLOWLIST")
     pr_review_enabled: bool = Field(True, alias="ROBOMP_PR_REVIEW_ENABLED")
+    # Bot logins (e.g. Forgejo `renovate-bot` — a plain user account with no
+    # `[bot]` suffix or `type: Bot`) whose PRs must never enter the review
+    # queue. Comma-separated; `@` prefix optional.
+    pr_review_skip_bots_raw: str = Field("", alias="ROBOMP_PR_REVIEW_SKIP_BOTS")
 
     # Release sentinel
     release_sentinel_enabled: bool = Field(False, alias="ROBOMP_RELEASE_SENTINEL_ENABLED")
@@ -74,6 +78,9 @@ class Settings(BaseSettings):
     task_timeout_seconds: float = Field(2400.0, alias="ROBOMP_TASK_TIMEOUT_SECONDS")
     task_timeout_hard_grace_seconds: float = Field(60.0, alias="ROBOMP_TASK_TIMEOUT_HARD_GRACE_SECONDS")
     request_timeout_seconds: float = Field(120.0, alias="ROBOMP_REQUEST_TIMEOUT_SECONDS")
+    # Cap on streamed agent events per RPC session. Big PRs can stream
+    # 100k+ events; raise it when reviews of very large PRs abort.
+    max_event_history: int = Field(50_000, alias="ROBOMP_MAX_EVENT_HISTORY", ge=1000)
 
     # Automatic retry of transiently-failed events. When an event handler
     # raises (and it isn't an operator cancel or a shutdown interrupt), the
@@ -149,14 +156,14 @@ class Settings(BaseSettings):
     # repo has a sync watermark.
     issue_index_sync_seconds: float = Field(900.0, alias="ROBOMP_ISSUE_INDEX_SYNC_SECONDS")
 
-    # pi-natives build-output cache. Hardlinks pre-built
+    # omp-natives build-output cache. Copies pre-built
     # `packages/natives/native/*.node` (and its companions) into new
     # workspaces keyed by the git tree-hashes of inputs that determine the
     # build output. Misses are captured automatically when a task that
     # finishes successfully has fresh artifacts. Disable to fall back to
     # per-workspace builds.
     natives_cache_enabled: bool = Field(True, alias="ROBOMP_NATIVES_CACHE_ENABLED")
-    natives_cache_root: Path = Field(Path("/data/cache/pi-natives"), alias="ROBOMP_NATIVES_CACHE_ROOT")
+    natives_cache_root: Path = Field(Path("/data/natives-cache"), alias="ROBOMP_NATIVES_CACHE_ROOT")
     natives_cache_max_entries_per_repo: int = Field(8, alias="ROBOMP_NATIVES_CACHE_MAX_ENTRIES_PER_REPO")
     natives_cache_max_bytes: int = Field(4 * 1024**3, alias="ROBOMP_NATIVES_CACHE_MAX_BYTES")
     natives_cache_gc_interval_seconds: float = Field(3600.0, alias="ROBOMP_NATIVES_CACHE_GC_INTERVAL_SECONDS")
@@ -311,6 +318,11 @@ class Settings(BaseSettings):
     @property
     def reviewer_bots(self) -> frozenset[str]:
         items = [piece.strip().lstrip("@").lower() for piece in self.reviewer_bots_raw.split(",")]
+        return frozenset(item for item in items if item)
+
+    @property
+    def pr_review_skip_bots(self) -> frozenset[str]:
+        items = [piece.strip().lstrip("@").lower() for piece in self.pr_review_skip_bots_raw.split(",")]
         return frozenset(item for item in items if item)
 
     @property

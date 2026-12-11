@@ -18,7 +18,8 @@
  * - `hasContextTokenUsage(usage)`: the report must carry usable context numbers.
  */
 
-import type { AssistantMessage, Message } from "@oh-my-pi/pi-ai";
+import type { AssistantMessage, Message, ToolCall } from "@oh-my-pi/pi-ai";
+import { isCursorExecResolved } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import type { MessageCountOptions, Tokenizer } from "../tokenizer";
 import type { AgentMessage } from "../types";
 import { calculateContextTokens, hasContextTokenUsage } from "./compaction";
@@ -61,6 +62,38 @@ function newestPrunedAt(messages: readonly AgentMessage[]): number {
 		}
 	}
 	return rewriteAt;
+}
+
+/**
+ * First index after the anchor at `anchorIndex` whose content its usage does
+ * not already cover — where a local tail count starts.
+ *
+ * Cursor runs exec-channel tools server-side within the turn and reports the
+ * whole conversation it holds (`tokenDetails.usedTokens`), their results
+ * included, yet the host stores those results after the assistant message.
+ * They are the run right after the anchor answering its own calls: live, the
+ * call carries `kCursorExecResolved`; rebuilt from disk, the result predates
+ * the turn's `completedAt`. Results the client ran for a mixed turn fail
+ * both checks and stay in the tail.
+ */
+export function usageTailStart(messages: readonly AgentMessage[], anchorIndex: number): number {
+	const anchor = messages[anchorIndex];
+	let index = anchorIndex + 1;
+	if (anchor?.role !== "assistant" || anchor.api !== "cursor-agent") return index;
+	const calls = new Map<string, ToolCall>();
+	for (const block of anchor.content) {
+		if (block.type === "toolCall") calls.set(block.id, block);
+	}
+	if (calls.size === 0) return index;
+	const completedAt = anchor.completedAt;
+	for (; index < messages.length; index++) {
+		const message = messages[index];
+		if (message.role !== "toolResult") break;
+		const call = calls.get(message.toolCallId);
+		if (call === undefined) break;
+		if (!isCursorExecResolved(call) && !(completedAt !== undefined && message.timestamp <= completedAt)) break;
+	}
+	return index;
 }
 
 /** Options for {@link findTranscriptUsageAnchor}. */
@@ -165,7 +198,8 @@ export function estimateTranscriptTokens(
 		skipPrunedAnchors: options?.skipPrunedAnchors,
 	});
 	let total = anchor?.tokens ?? 0;
-	for (let index = anchor ? anchor.index + 1 : (options?.countFromIndex ?? 0); index < messages.length; index++) {
+	const tailStart = anchor ? usageTailStart(messages, anchor.index) : (options?.countFromIndex ?? 0);
+	for (let index = tailStart; index < messages.length; index++) {
 		total += tokenizer.countMessage(messages[index], estimateOptions);
 	}
 	return total;

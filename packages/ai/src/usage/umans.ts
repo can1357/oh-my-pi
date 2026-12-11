@@ -9,7 +9,7 @@ import type {
 	UsageWindow,
 } from "../usage";
 import { isRecord } from "../utils";
-import { buildUsageAmount, HOUR_MS, usageStatus } from "./shared";
+import { buildUsageAmount, HOUR_MS, throwOnUsageAuthFailure, usageStatus } from "./shared";
 
 const UMANS_PROVIDER = "umans";
 const DEFAULT_ENDPOINT = "https://api.code.umans.ai";
@@ -182,12 +182,7 @@ async function fetchUmansUsage(params: UsageFetchParams, ctx: UsageFetchContext)
 			// Auth failures (401/403) must throw so checkCredentials flags the bad
 			// key as ok:false rather than ok:null (unknown). Other non-ok statuses
 			// are transient — return null so the probe reports "no data".
-			if (response.status === 401 || response.status === 403) {
-				throw new ProviderHttpError(
-					`Umans usage endpoint returned ${response.status} ${response.statusText}`.trim(),
-					response.status,
-				);
-			}
+			throwOnUsageAuthFailure(response, "Umans");
 			ctx.logger?.warn("Umans usage fetch failed", { status: response.status, statusText: response.statusText });
 			return null;
 		}

@@ -2,7 +2,7 @@
  * Hindsight memory backend.
  *
  * Wires the per-session lifecycle (recall on first turn, retain every Nth
- * agent_end, etc.) on top of the AgentSession event stream. Hindsight runtime
+ * finished model turn, etc.) on top of the AgentSession event stream. Hindsight runtime
  * state is owned by the AgentSession so lifetime follows the actual domain
  * owner instead of a parallel session-id registry.
  */
@@ -10,11 +10,11 @@
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import { logger, prompt } from "@oh-my-pi/pi-utils";
 import type { Settings } from "../config/settings";
-import { memoryToolRefs } from "../memory-backend/tool-names";
 import type { MemoryBackend, MemoryBackendStartOptions, MemoryPromptPreparation } from "../memory-backend/types";
 import hindsightInstructions from "../prompts/system/hindsight-instructions.md" with { type: "text" };
 import type { AgentSession } from "../session/agent-session";
-import { type BankScope, computeBankScope } from "./bank";
+import { shortenPath } from "../utils/render-utils";
+import { type BankScope, computeBankScope, type HindsightBankSet } from "./bank";
 import { createHindsightClient } from "./client";
 import { type HindsightConfig, isHindsightConfigured, loadHindsightConfig } from "./config";
 import { type HindsightMessage, hasSubstantiveContent } from "./content";
@@ -45,6 +45,7 @@ export const hindsightBackend: MemoryBackend = {
 			if (!parent) return;
 			const previous = session.setHindsightSessionState(
 				new HindsightSessionState({
+					agentDir: options.agentDir,
 					sessionId,
 					client: parent.client,
 					bankId: parent.bankId,
@@ -76,7 +77,7 @@ export const hindsightBackend: MemoryBackend = {
 		await installPrimaryState(session, settings, new Set());
 	},
 
-	async buildDeveloperInstructions(_agentDir, settings, session): Promise<string | undefined> {
+	async buildDeveloperInstructions(_agentDir, _cwd, settings, session): Promise<string | undefined> {
 		const config = loadHindsightConfig(settings);
 		if (!isHindsightConfigured(config)) return undefined;
 
@@ -88,7 +89,7 @@ export const hindsightBackend: MemoryBackend = {
 		// Order: static instructions → mental models (stable, curated) → recall
 		// (volatile per turn). Stable context first so the LLM's prior is
 		// anchored on curated knowledge.
-		const parts = [prompt.render(hindsightInstructions, { toolRefs: memoryToolRefs(session?.getXdevToolEntries()) })];
+		const parts = [prompt.render(hindsightInstructions)];
 		if (mentalModelsSnippet) parts.push(mentalModelsSnippet);
 		if (recallSnippet) parts.push(recallSnippet);
 		return parts.join("\n\n");
@@ -137,6 +138,7 @@ export const hindsightBackend: MemoryBackend = {
 		messages: AgentMessage[],
 		settings: Settings,
 		session?: AgentSession,
+		signal?: AbortSignal,
 	): Promise<string | undefined> {
 		const config = loadHindsightConfig(settings);
 		if (!isHindsightConfigured(config)) return undefined;
@@ -145,7 +147,7 @@ export const hindsightBackend: MemoryBackend = {
 		if (!state) return undefined;
 
 		const flat = flattenMessagesForRecall(messages);
-		return await state.recallForCompaction(flat);
+		return await state.recallForCompaction(flat, signal);
 	},
 
 	async applySettings(session: AgentSession): Promise<void> {
@@ -216,6 +218,33 @@ async function awaitPrimaryStateRebuild(session: AgentSession): Promise<void> {
 	}
 }
 
+/** Memory state a cwd move starts from; see {@link memoryBeforeCwdMove}. */
+export interface MemoryBeforeCwdMove {
+	/** A memory backend was running, so the move must not take it away. */
+	readonly memoryRan: boolean;
+}
+
+/**
+ * Read whether memory runs before a cwd move reloads settings for its
+ * destination: that reload can already tear the running backend down.
+ * Hindsight and Mnemopi start best-effort and stay off after a failed start;
+ * `local` and `sharpshooter` keep no state to check and count as running.
+ */
+export async function memoryBeforeCwdMove(session: AgentSession): Promise<MemoryBeforeCwdMove> {
+	if (!session.memoryEnabled) return { memoryRan: false };
+	await session.settleMemoryBackend();
+	switch (cfgMemoryBackend.get(session.settings)) {
+		case "off":
+			return { memoryRan: false };
+		case "hindsight":
+			return { memoryRan: session.getHindsightSessionState() !== undefined };
+		case "mnemopi":
+			return { memoryRan: session.getMnemopiSessionState() !== undefined };
+		default:
+			return { memoryRan: true };
+	}
+}
+
 /**
  * Finish the memory rebind that a cwd move started, before the move reports
  * success. The settings reload may already have started a backend switch or a
@@ -227,9 +256,19 @@ async function awaitPrimaryStateRebuild(session: AgentSession): Promise<void> {
  * The rebuild is also requested here rather than only awaited, because the
  * bank scope derives from the cwd itself: a move between projects with
  * identical settings changes no setting, yet must still re-route the bank.
+ *
+ * When Mnemopi does not start in the destination, a forward move fails only
+ * if memory ran before it (`before`, read by {@link memoryBeforeCwdMove}).
+ * A return to the directory a failed move left passes no `before` and never
+ * fails over Mnemopi: the memory running then belongs to the rejected destination.
+ * Otherwise the move commits without memory, as startup does, and the
+ * returned warning tells the user memory is off.
  */
-export async function rebindMemoryBackendForCwd(session: AgentSession): Promise<void> {
-	if (!session.memoryEnabled) return;
+export async function rebindMemoryBackendForCwd(
+	session: AgentSession,
+	before: MemoryBeforeCwdMove | undefined,
+): Promise<string | undefined> {
+	if (!session.memoryEnabled) return undefined;
 	await session.settleMemoryBackend();
 	// Other backends have no Hindsight rebuild path. Reapply them on an
 	// explicit cwd move, but let an in-flight Hindsight transition finish (or
@@ -243,10 +282,11 @@ export async function rebindMemoryBackendForCwd(session: AgentSession): Promise<
 
 	await awaitPrimaryStateRebuild(session);
 
-	// Startup is best-effort, but a move must not commit an unusable memory backend.
-	if (cfgMemoryBackend.get(session.settings) === "mnemopi" && !session.getMnemopiSessionState()) {
-		throw new Error("Mnemopi backend failed to initialise for the destination cwd.");
-	}
+	if (cfgMemoryBackend.get(session.settings) !== "mnemopi" || session.getMnemopiSessionState()) return undefined;
+	// Startup is best-effort, but a forward move must not take away memory that ran.
+	if (before?.memoryRan) throw new Error("Mnemopi backend failed to initialise for the destination cwd.");
+	// Memory was already off, or this returns to where the session was: the move makes nothing worse.
+	return `Memory is off: Mnemopi did not start in ${shortenPath(session.sessionManager.getCwd())}. The omp log has the cause.`;
 }
 
 /**
@@ -260,7 +300,7 @@ export async function rebindMemoryBackendForCwd(session: AgentSession): Promise<
 async function installPrimaryState(
 	session: AgentSession,
 	settings: Settings,
-	banksSet: Set<string>,
+	banksSet: HindsightBankSet,
 ): Promise<HindsightSessionState | undefined> {
 	const sessionId = session.sessionId;
 	if (!sessionId) return undefined;
@@ -289,6 +329,7 @@ async function installPrimaryState(
 	}
 
 	const state = new HindsightSessionState({
+		agentDir: settings.getAgentDir(),
 		sessionId,
 		client,
 		bankId: scope.bankId,
@@ -309,6 +350,8 @@ async function installPrimaryState(
 	}
 	previous?.dispose();
 	state.attachSessionListeners();
+	// Deliver what earlier processes left in this destination's outbox; stored tags route each event.
+	void state.retainQueue.flush();
 
 	// Kick off mental-model bootstrap. Resolves asynchronously; the first
 	// turn races and is covered in `beforeAgentStartPrompt` via

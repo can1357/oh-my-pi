@@ -2,100 +2,106 @@ import { Database } from "bun:sqlite";
 import { describe, expect, test } from "bun:test";
 import { AuthStorage, SqliteAuthCredentialStore } from "@oh-my-pi/pi-ai/auth-storage";
 import { getProviderDefinition } from "@oh-my-pi/pi-ai/registry";
-import type { OAuthController } from "@oh-my-pi/pi-ai/oauth/types";
 import { stream } from "@oh-my-pi/pi-ai/stream";
-import type { FetchImpl, Model } from "@oh-my-pi/pi-ai/types";
+import type { Model } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
-import {
-	CLOUDFLARE_AI_GATEWAY_ANTHROPIC_BASE_URL,
-	parseCloudflareAiGatewayCredential,
-	serializeCloudflareAiGatewayCredential,
-} from "@oh-my-pi/pi-catalog/wire/cloudflare-ai-gateway";
+import { parseCloudflareCredential, serializeCloudflareCredential } from "@oh-my-pi/pi-catalog/wire/cloudflare";
+import { CLOUDFLARE_AI_GATEWAY_ANTHROPIC_BASE_URL } from "@oh-my-pi/pi-catalog/wire/cloudflare-ai-gateway";
 import { withEnv } from "./helpers";
 
-const ANTHROPIC_MODEL = buildModel({
-	id: "anthropic/claude-sonnet-4.5",
-	name: "Claude Sonnet 4.5",
-	api: "anthropic-messages",
-	provider: "cloudflare-ai-gateway",
-	baseUrl: CLOUDFLARE_AI_GATEWAY_ANTHROPIC_BASE_URL,
-	reasoning: false,
-	input: ["text"],
-	cost: { input: 3, output: 15, cacheRead: 0.3, cacheWrite: 3.75 },
-	contextWindow: 200_000,
-	maxTokens: 64_000,
+const GATEWAY = "https://gateway.ai.cloudflare.com/v1/account-id/my-gateway";
+const gatewayModel = (id: string): Model =>
+	buildModel({
+		id,
+		name: id,
+		api: "anthropic-messages",
+		provider: "cloudflare-ai-gateway",
+		baseUrl: CLOUDFLARE_AI_GATEWAY_ANTHROPIC_BASE_URL,
+		reasoning: false,
+		input: ["text"],
+		cost: { input: 3, output: 15, cacheRead: 0.3, cacheWrite: 3.75 },
+		contextWindow: 200_000,
+		maxTokens: 64_000,
+	});
+const ANTHROPIC_MODEL = gatewayModel("anthropic/claude-sonnet-4.5");
+const OPENAI_MODEL = gatewayModel("openai/gpt-5.4");
+const WORKERS_MODEL = gatewayModel("workers-ai/@cf/meta/llama-4-scout-17b-16e-instruct");
+const CREDENTIAL = serializeCloudflareCredential({
+	token: "gateway-token",
+	accountId: "account-id",
+	gatewayId: "my-gateway",
 });
-
-const OPENAI_MODEL = buildModel({
-	...ANTHROPIC_MODEL,
-	id: "openai/gpt-5.4",
-	name: "GPT-5.4",
-	api: "anthropic-messages",
-	baseUrl: CLOUDFLARE_AI_GATEWAY_ANTHROPIC_BASE_URL,
-});
-
-const WORKERS_MODEL = buildModel({
-	...ANTHROPIC_MODEL,
-	id: "workers-ai/@cf/meta/llama-4-scout-17b-16e-instruct",
-	name: "Llama 4 Scout",
-});
-
-const CONTEXT = { messages: [{ role: "user" as const, content: "Say hello", timestamp: 0 }] };
-
-function registeredLogin(options: OAuthController) {
-	const login = getProviderDefinition("cloudflare-ai-gateway")?.login;
-	if (!login) throw new Error("Cloudflare AI Gateway login is not registered");
-	return login(options);
-}
-
-async function loginCloudflareAiGateway(options: OAuthController): Promise<string> {
-	const result = await registeredLogin(options);
-	if (typeof result !== "string") throw new Error("Expected Cloudflare AI Gateway API-key credential");
-	return result;
-}
-
-interface CapturedRequest {
-	url?: string;
-	headers?: Headers;
-	body?: string;
-}
-
-function captureRequest(captured: CapturedRequest): FetchImpl {
-	return Object.assign(
-		async (input: string | URL | Request, init?: RequestInit) => {
-			captured.url = String(input instanceof Request ? input.url : input);
-			captured.headers = new Headers(input instanceof Request ? input.headers : init?.headers);
-			captured.body = typeof init?.body === "string" ? init.body : undefined;
-			return Response.json({ error: { message: "captured" } }, { status: 400 });
-		},
-		{ preconnect: fetch.preconnect },
-	);
-}
+const gateway = () => getProviderDefinition("cloudflare-ai-gateway");
 
 function prepareGatewayRequest(model: Model, apiKey?: string) {
-	const provider = getProviderDefinition("cloudflare-ai-gateway");
-	const providerModel = provider?.prepareModel?.(model) ?? model;
-	return provider?.prepareRequest?.(providerModel, { apiKey });
+	return gateway()?.prepareRequest?.(gateway()?.prepareModel?.(model) ?? model, { apiKey });
+}
+
+/** Runs the provider's login answering prompts in order; returns the prompt messages and result. */
+async function login(provider: string, answers: string[]) {
+	const messages: string[] = [];
+	const result = await getProviderDefinition(provider)?.login?.({
+		onAuth: () => {},
+		onPrompt: async prompt => {
+			messages.push(prompt.message);
+			return answers.shift() ?? "";
+		},
+	});
+	return { messages, result: typeof result === "string" ? result : "" };
+}
+
+/** Logs in twice through AuthStorage with the same token; returns the one stored credential, parsed. */
+async function reloginStored(provider: string, answers: string[]) {
+	const store = new SqliteAuthCredentialStore(new Database(":memory:"));
+	try {
+		const authStorage = new AuthStorage(store);
+		const controller = { onAuth: () => {}, onPrompt: async () => answers.shift() ?? "" };
+		await authStorage.oauth.login(provider, controller);
+		await authStorage.oauth.login(provider, controller);
+		const credentials = store.listAuthCredentials(provider);
+		expect(credentials).toHaveLength(1);
+		const stored = credentials[0]?.credential;
+		return parseCloudflareCredential(stored?.type === "api_key" ? stored.key : "");
+	} finally {
+		store.close();
+	}
+}
+
+/** Streams through the gateway and returns the first request (answered with a 400). */
+async function streamedRequest(model: Model) {
+	let request: { url: string; headers: Headers; model: unknown } | undefined;
+	await stream(
+		model,
+		{ messages: [{ role: "user", content: "Say hello", timestamp: 0 }] },
+		{
+			apiKey: CREDENTIAL,
+			maxTokens: 16,
+			fetch: Object.assign(
+				async (input: string | URL | Request, init?: RequestInit) => {
+					request = {
+						url: String(input),
+						headers: new Headers(init?.headers),
+						model: JSON.parse(String(init?.body)).model,
+					};
+					return Response.json({ error: { message: "captured" } }, { status: 400 });
+				},
+				{ preconnect: fetch.preconnect },
+			),
+		},
+	).result();
+	if (!request) throw new Error("expected a request");
+	return request;
 }
 
 describe("Cloudflare AI Gateway", () => {
 	test("login collects the gateway token, account ID, and gateway ID", async () => {
-		const prompts = ["cf-gateway-token", "account-id", "default"];
-		const promptMessages: string[] = [];
-		const result = await loginCloudflareAiGateway({
-			onAuth: () => {},
-			onPrompt: async prompt => {
-				promptMessages.push(prompt.message);
-				return prompts.shift() ?? "";
-			},
-		});
-
-		expect(promptMessages).toEqual([
+		const { messages, result } = await login("cloudflare-ai-gateway", ["cf-gateway-token", "account-id", "default"]);
+		expect(messages).toEqual([
 			"Paste your Cloudflare AI Gateway token/API key",
 			"Enter your Cloudflare account ID",
 			"Enter your Cloudflare AI Gateway ID",
 		]);
-		expect(parseCloudflareAiGatewayCredential(result)).toEqual({
+		expect(parseCloudflareCredential(result)).toEqual({
 			token: "cf-gateway-token",
 			accountId: "account-id",
 			gatewayId: "default",
@@ -103,85 +109,40 @@ describe("Cloudflare AI Gateway", () => {
 	});
 
 	test("stored login metadata materializes the gateway endpoint", () => {
-		const model = ANTHROPIC_MODEL;
-		const credential = serializeCloudflareAiGatewayCredential("gateway-token", "account-id", "my-gateway");
-		const prepared = prepareGatewayRequest(model, credential);
-		expect(prepared?.model.baseUrl).toBe("https://gateway.ai.cloudflare.com/v1/account-id/my-gateway/anthropic");
+		const prepared = prepareGatewayRequest(ANTHROPIC_MODEL, CREDENTIAL);
+		expect(prepared?.model.baseUrl).toBe(`${GATEWAY}/anthropic`);
 		expect(prepared?.model.requestModelId).toBe("claude-sonnet-4-5");
 		expect(prepared?.options.apiKey).toBe("gateway-token");
 	});
 
 	test("uses gateway authorization without leaking it as OpenAI bearer auth", () => {
-		const credential = serializeCloudflareAiGatewayCredential("gateway-token", "account-id", "my-gateway");
 		const prepared = prepareGatewayRequest(
-			{
-				...OPENAI_MODEL,
-				headers: { Authorization: "Bearer upstream-token", "X-Api-Key": "upstream-key" },
-			},
-			credential,
+			{ ...OPENAI_MODEL, headers: { Authorization: "Bearer upstream-token", "X-Api-Key": "upstream-key" } },
+			CREDENTIAL,
 		);
-
-		expect(prepared?.model.headers?.["cf-aig-authorization"]).toBe("Bearer gateway-token");
-		expect(prepared?.model.api).toBe("openai-completions");
-		expect(prepared?.model.baseUrl).toBe("https://gateway.ai.cloudflare.com/v1/account-id/my-gateway/openai");
-		expect(prepared?.model.requestModelId).toBe("gpt-5.4");
-		expect(prepared?.model.headers?.Authorization).toBeUndefined();
-		expect(prepared?.model.headers?.["X-Api-Key"]).toBeUndefined();
+		expect(prepared?.model).toMatchObject({
+			api: "openai-completions",
+			baseUrl: `${GATEWAY}/openai`,
+			requestModelId: "gpt-5.4",
+		});
+		expect(prepared?.model.headers).toEqual({ "cf-aig-authorization": "Bearer gateway-token" });
 		expect(prepared?.options.apiKey).toBe("N/A");
 	});
 
-	test("keeps the Workers AI provider namespace for streamed compatibility requests", async () => {
-		const captured: CapturedRequest = {};
-		const credential = serializeCloudflareAiGatewayCredential("gateway-token", "account-id", "my-gateway");
-		await stream(WORKERS_MODEL, CONTEXT, {
-			apiKey: credential,
-			fetch: captureRequest(captured),
-			maxTokens: 16,
-		}).result();
-
-		expect(captured.url).toBe("https://gateway.ai.cloudflare.com/v1/account-id/my-gateway/compat/chat/completions");
-		expect(captured.headers?.get("cf-aig-authorization")).toBe("Bearer gateway-token");
-		expect(JSON.parse(captured.body ?? "{}").model).toBe("workers-ai/@cf/meta/llama-4-scout-17b-16e-instruct");
+	test.each([
+		// Workers AI keeps its provider namespace on the compat route.
+		[WORKERS_MODEL, `${GATEWAY}/compat/chat/completions`, "workers-ai/@cf/meta/llama-4-scout-17b-16e-instruct"],
+		[OPENAI_MODEL, `${GATEWAY}/openai/chat/completions`, "gpt-5.4"],
+	])("streams %#: gateway auth only, no upstream bearer", async (model, url, wireModel) => {
+		const request = await streamedRequest(model);
+		expect(request.url).toBe(url);
+		expect(request.headers.get("cf-aig-authorization")).toBe("Bearer gateway-token");
+		expect(request.headers.get("authorization")).toBeNull();
+		expect(request.model).toBe(wireModel);
 	});
 
-	test("sends OpenAI-format models through the gateway without upstream bearer auth", async () => {
-		const captured: CapturedRequest = {};
-		const credential = serializeCloudflareAiGatewayCredential("gateway-token", "account-id", "my-gateway");
-		await stream(OPENAI_MODEL, CONTEXT, {
-			apiKey: credential,
-			fetch: captureRequest(captured),
-			maxTokens: 16,
-		}).result();
-
-		expect(captured.url).toBe("https://gateway.ai.cloudflare.com/v1/account-id/my-gateway/openai/chat/completions");
-		expect(captured.headers?.get("cf-aig-authorization")).toBe("Bearer gateway-token");
-		expect(captured.headers?.get("authorization")).toBeNull();
-		expect(JSON.parse(captured.body ?? "{}").model).toBe("gpt-5.4");
-	});
-	test("AuthStorage persists gateway routing metadata with the token", async () => {
-		const store = new SqliteAuthCredentialStore(new Database(":memory:"));
-		const authStorage = new AuthStorage(store);
-		const prompts = ["persisted-token", "persisted-account", "persisted-gateway"];
-		try {
-			await authStorage.oauth.login("cloudflare-ai-gateway", {
-				onAuth: () => {},
-				onPrompt: async () => prompts.shift() ?? "",
-			});
-
-			expect(parseCloudflareAiGatewayCredential(store.getApiKey("cloudflare-ai-gateway") ?? "")).toEqual({
-				token: "persisted-token",
-				accountId: "persisted-account",
-				gatewayId: "persisted-gateway",
-			});
-		} finally {
-			store.close();
-		}
-	});
-
-	test("re-login replaces routing metadata for the same gateway token", async () => {
-		const store = new SqliteAuthCredentialStore(new Database(":memory:"));
-		const authStorage = new AuthStorage(store);
-		const prompts = [
+	test("re-login through AuthStorage persists and replaces routing metadata for the same gateway token", async () => {
+		const answers = [
 			"persisted-token",
 			"old-account",
 			"old-gateway",
@@ -189,67 +150,62 @@ describe("Cloudflare AI Gateway", () => {
 			"new-account",
 			"new-gateway",
 		];
-		try {
-			const controller = {
-				onAuth: () => {},
-				onPrompt: async () => prompts.shift() ?? "",
-			};
-			await authStorage.oauth.login("cloudflare-ai-gateway", controller);
-			await authStorage.oauth.login("cloudflare-ai-gateway", controller);
-
-			const credentials = store.listAuthCredentials("cloudflare-ai-gateway");
-			expect(credentials).toHaveLength(1);
-			const stored = credentials[0]?.credential;
-			expect(stored?.type).toBe("api_key");
-			expect(parseCloudflareAiGatewayCredential(stored?.type === "api_key" ? stored.key : "")).toEqual({
-				token: "persisted-token",
-				accountId: "new-account",
-				gatewayId: "new-gateway",
-			});
-		} finally {
-			store.close();
-		}
+		expect(await reloginStored("cloudflare-ai-gateway", answers)).toEqual({
+			token: "persisted-token",
+			accountId: "new-account",
+			gatewayId: "new-gateway",
+		});
 	});
+
 	test("materializes environment-only gateway configuration", async () => {
-		await withEnv(
-			{
-				CLOUDFLARE_AI_GATEWAY_API_KEY: "environment-token",
-				CLOUDFLARE_ACCOUNT_ID: "environment-account",
-				CLOUDFLARE_GATEWAY_ID: "environment-gateway",
-			},
-			async () => {
-				const prepared = prepareGatewayRequest(ANTHROPIC_MODEL);
-				expect(prepared?.model.baseUrl).toBe(
-					"https://gateway.ai.cloudflare.com/v1/environment-account/environment-gateway/anthropic",
-				);
-				expect(prepared?.options.apiKey).toBe("environment-token");
-			},
-		);
+		const env = {
+			CLOUDFLARE_AI_GATEWAY_API_KEY: "environment-token",
+			CLOUDFLARE_ACCOUNT_ID: "environment-account",
+			CLOUDFLARE_GATEWAY_ID: "environment-gateway",
+		};
+		await withEnv(env, () => {
+			const prepared = prepareGatewayRequest(ANTHROPIC_MODEL);
+			expect(prepared?.model.baseUrl).toBe(
+				"https://gateway.ai.cloudflare.com/v1/environment-account/environment-gateway/anthropic",
+			);
+			expect(prepared?.options.apiKey).toBe("environment-token");
+		});
 	});
 
 	test("keeps legacy plain tokens working with an explicit base URL", () => {
-		const model = {
-			...ANTHROPIC_MODEL,
-			baseUrl: "https://gateway.ai.cloudflare.com/v1/legacy-account/legacy-gateway/anthropic",
-		};
-		const prepared = prepareGatewayRequest(model, "legacy-token");
-
-		expect(prepared?.model.baseUrl).toBe(model.baseUrl);
+		const baseUrl = "https://gateway.ai.cloudflare.com/v1/legacy-account/legacy-gateway/anthropic";
+		const prepared = prepareGatewayRequest({ ...ANTHROPIC_MODEL, baseUrl }, "legacy-token");
+		expect(prepared?.model.baseUrl).toBe(baseUrl);
 		expect(prepared?.model.requestModelId).toBe("claude-sonnet-4-5");
 		expect(prepared?.options.apiKey).toBe("legacy-token");
 	});
 
 	test("rebuilds the OpenAI-compat route when the source model's fields are replaced", () => {
-		const provider = getProviderDefinition("cloudflare-ai-gateway");
 		const model: Model = { ...WORKERS_MODEL, headers: { "x-test": "old" } };
-		const first = provider?.prepareModel?.(model);
+		const first = gateway()?.prepareModel?.(model);
 		expect(first?.api).toBe("openai-completions");
 		expect(first?.headers).toEqual({ "x-test": "old" });
-		expect(provider?.prepareModel?.(model)).toBe(first);
+		expect(gateway()?.prepareModel?.(model)).toBe(first);
 
 		model.headers = { "x-test": "new" };
-		const second = provider?.prepareModel?.(model);
+		const second = gateway()?.prepareModel?.(model);
 		expect(second).not.toBe(first);
 		expect(second?.headers).toEqual({ "x-test": "new" });
+	});
+});
+
+describe("Cloudflare Workers AI login", () => {
+	test("collects the trimmed API token and account ID into the shared Cloudflare credential", async () => {
+		const { messages, result } = await login("cloudflare-workers-ai", [" cf-api-token ", " account-id "]);
+		expect(messages).toEqual(["Paste your Cloudflare API token", "Enter your Cloudflare account ID"]);
+		expect(result).toBe(JSON.stringify({ token: "cf-api-token", accountId: "account-id" }));
+	});
+
+	test("re-login replaces the account ID for the same token", async () => {
+		const answers = ["workers-token", "old-account", "workers-token", "new-account"];
+		expect(await reloginStored("cloudflare-workers-ai", answers)).toEqual({
+			token: "workers-token",
+			accountId: "new-account",
+		});
 	});
 });

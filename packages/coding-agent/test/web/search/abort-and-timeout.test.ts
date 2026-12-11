@@ -15,6 +15,10 @@ import { afterEach, describe, expect, it, vi } from "bun:test";
 import type { AuthStorage, FetchImpl } from "@oh-my-pi/pi-ai";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import {
+	cfgProvidersWebSearchTimeoutSeconds,
+	cfgRetryFallbackChains,
+} from "@oh-my-pi/pi-coding-agent/session/settings";
 import { ToolAbortError } from "@oh-my-pi/pi-coding-agent/tools/tool-errors";
 import { runSearchQuery } from "@oh-my-pi/pi-coding-agent/web/search";
 import * as provider from "@oh-my-pi/pi-coding-agent/web/search/provider";
@@ -22,234 +26,159 @@ import { searchAnthropic } from "@oh-my-pi/pi-coding-agent/web/search/providers/
 import type { SearchParams } from "@oh-my-pi/pi-coding-agent/web/search/providers/base";
 import { searchBrave } from "@oh-my-pi/pi-coding-agent/web/search/providers/brave";
 import { withHardTimeout } from "@oh-my-pi/pi-coding-agent/web/search/providers/utils";
-import { SearchProviderError } from "@oh-my-pi/pi-coding-agent/web/search/types";
-import { type SearchProviderId, type SearchResponse } from "@oh-my-pi/pi-coding-agent/web/search/types";
-import { createInMemoryAuthStorage } from "../../helpers/agent-session-setup";
-
 import {
-	cfgProvidersWebSearchTimeoutSeconds,
-	cfgRetryFallbackChains,
-} from "@oh-my-pi/pi-coding-agent/session/settings";
+	type SearchProviderId,
+	SearchProviderError,
+	type SearchResponse,
+} from "@oh-my-pi/pi-coding-agent/web/search/types";
+import { createInMemoryAuthStorage } from "../../helpers/agent-session-setup";
 
 const openAuthStorages: AuthStorage[] = [];
 
-function createSearchContext(modelProvider: string, modelId: string) {
-	const authStorage = createInMemoryAuthStorage();
-	openAuthStorages.push(authStorage);
-	const modelRegistry = new ModelRegistry(authStorage);
-	const model = modelRegistry.find(modelProvider, modelId);
-	if (!model) throw new Error(`Missing catalog model: ${modelProvider}/${modelId}`);
-	return { authStorage, modelRegistry, model };
+afterEach(() => {
+	vi.restoreAllMocks();
+	resetSettingsForTest();
+	for (const authStorage of openAuthStorages.splice(0)) authStorage.close();
+});
+
+function authStorage(): AuthStorage {
+	const storage = createInMemoryAuthStorage();
+	openAuthStorages.push(storage);
+	return storage;
+}
+
+/** A fetch answering `body` that records the signal it was handed. */
+function signalCapture(body: unknown) {
+	const seen: { signal?: AbortSignal | null } = {};
+	const fetch: FetchImpl = async (_input, init) => {
+		seen.signal = init?.signal;
+		return Response.json(body);
+	};
+	return { fetch, seen };
 }
 
 describe("withHardTimeout", () => {
-	it("returns a signal that aborts on the hard timeout when no caller signal is supplied", async () => {
-		const signal = withHardTimeout(undefined, 10);
+	it("aborts on the hard timeout with or without an open caller signal", async () => {
+		const caller = new AbortController();
+		const bare = withHardTimeout(undefined, 10);
+		const composed = withHardTimeout(caller.signal, 10);
 		await Bun.sleep(40);
-		expect(signal.aborted).toBe(true);
+		expect(bare.aborted).toBe(true);
+		expect(composed.aborted).toBe(true);
+		expect(caller.signal.aborted).toBe(false);
 	});
 
 	it("forwards a caller signal's abort to the composed signal", () => {
-		const ac = new AbortController();
-		const signal = withHardTimeout(ac.signal, 60_000);
-		ac.abort(new Error("user-cancel"));
+		const caller = new AbortController();
+		const signal = withHardTimeout(caller.signal, 60_000);
+		caller.abort(new Error("user-cancel"));
 		expect(signal.aborted).toBe(true);
-	});
-
-	it("fires the hard timeout even when the caller signal stays open", async () => {
-		const ac = new AbortController();
-		const signal = withHardTimeout(ac.signal, 10);
-		await Bun.sleep(40);
-		expect(signal.aborted).toBe(true);
-		expect(ac.signal.aborted).toBe(false);
 	});
 });
 
-describe("Anthropic provider hard-timeout wiring", () => {
-	afterEach(() => {
-		vi.restoreAllMocks();
-		for (const authStorage of openAuthStorages.splice(0)) authStorage.close();
-	});
-
-	it("passes a composed signal to fetch even when the caller did not supply one", async () => {
-		const context = createSearchContext("anthropic", "claude-sonnet-4-5");
-		context.authStorage.keys.setRuntime("anthropic", "sk-test");
-
-		let capturedSignal: AbortSignal | null | undefined;
-		const fetchMock: FetchImpl = async (_input, init) => {
-			capturedSignal = init?.signal;
-			return new Response(JSON.stringify({ content: [{ type: "text", text: "ok" }], usage: {} }), {
-				status: 200,
-				headers: { "Content-Type": "application/json" },
-			});
+describe("provider hard-timeout wiring", () => {
+	it("hands Anthropic's fetch a composed signal, with or without a caller signal", async () => {
+		const storage = authStorage();
+		storage.keys.setRuntime("anthropic", "sk-test");
+		const modelRegistry = new ModelRegistry(storage);
+		const context = {
+			authStorage: storage,
+			modelRegistry,
+			model: modelRegistry.find("anthropic", "claude-sonnet-4-5")!,
 		};
+		const body = { content: [{ type: "text", text: "ok" }], usage: {} };
 
-		await searchAnthropic({ query: "ping", systemPrompt: "", fetch: fetchMock, ...context });
+		// Without the wrapper, fetch would get no signal at all on a stalled WinHTTP connection.
+		const bare = signalCapture(body);
+		await searchAnthropic({ query: "ping", systemPrompt: "", fetch: bare.fetch, ...context });
+		expect(bare.seen.signal).toBeInstanceOf(AbortSignal);
+		expect(bare.seen.signal?.aborted).toBe(false);
 
-		// Without the hard-timeout wrapper, init.signal would be undefined when
-		// the caller didn't supply one — leaving fetch with no cancellation at
-		// all on a stalled WinHTTP connection.
-		expect(capturedSignal).toBeInstanceOf(AbortSignal);
-		expect(capturedSignal?.aborted).toBe(false);
-	});
-
-	it("composes the caller signal with the hard timeout instead of forwarding it directly", async () => {
-		const context = createSearchContext("anthropic", "claude-sonnet-4-5");
-		context.authStorage.keys.setRuntime("anthropic", "sk-test");
-
-		const ac = new AbortController();
-		let capturedSignal: AbortSignal | null | undefined;
-		const fetchMock: FetchImpl = async (_input, init) => {
-			capturedSignal = init?.signal;
-			return new Response(JSON.stringify({ content: [{ type: "text", text: "ok" }], usage: {} }), {
-				status: 200,
-				headers: { "Content-Type": "application/json" },
-			});
-		};
-
-		await searchAnthropic({ query: "ping", systemPrompt: "", signal: ac.signal, fetch: fetchMock, ...context });
-
-		// The signal handed to fetch must be a *composed* one, not the raw
-		// caller signal: that's what guarantees the hard timeout fires even
-		// when Bun fails to honour the caller's abort.
-		expect(capturedSignal).toBeInstanceOf(AbortSignal);
-		expect(capturedSignal).not.toBe(ac.signal);
-	});
-});
-
-describe("Brave provider hard-timeout wiring", () => {
-	afterEach(() => {
-		vi.restoreAllMocks();
-		for (const authStorage of openAuthStorages.splice(0)) authStorage.close();
-	});
-
-	it("hands fetch a composed signal even with no caller signal — confirms the rollout reaches non-Anthropic providers", async () => {
-		const context = createSearchContext("web", "brave");
-		context.authStorage.keys.setRuntime("brave", "brave-test-key");
-		let capturedSignal: AbortSignal | null | undefined;
-		const fetchMock: FetchImpl = async (_input, init) => {
-			capturedSignal = init?.signal;
-			return new Response(JSON.stringify({ web: { results: [] } }), {
-				status: 200,
-				headers: { "Content-Type": "application/json" },
-			});
-		};
-
-		await searchBrave({
+		// A composed signal, not the raw caller one, guarantees the hard timeout fires.
+		const caller = new AbortController();
+		const composed = signalCapture(body);
+		await searchAnthropic({
 			query: "ping",
-			fetch: fetchMock,
-			authStorage: context.authStorage,
+			systemPrompt: "",
+			signal: caller.signal,
+			fetch: composed.fetch,
+			...context,
 		});
+		expect(composed.seen.signal).toBeInstanceOf(AbortSignal);
+		expect(composed.seen.signal).not.toBe(caller.signal);
+	});
 
-		expect(capturedSignal).toBeInstanceOf(AbortSignal);
-		expect(capturedSignal?.aborted).toBe(false);
+	it("reaches non-Anthropic providers: Brave's fetch gets a composed signal", async () => {
+		const storage = authStorage();
+		storage.keys.setRuntime("brave", "brave-test-key");
+		const { fetch, seen } = signalCapture({ web: { results: [] } });
+		await searchBrave({ query: "ping", fetch, authStorage: storage });
+		expect(seen.signal).toBeInstanceOf(AbortSignal);
+		expect(seen.signal?.aborted).toBe(false);
 	});
 });
 
 describe("executeSearch abort propagation", () => {
-	afterEach(() => {
-		vi.restoreAllMocks();
-		resetSettingsForTest();
-		for (const authStorage of openAuthStorages.splice(0)) authStorage.close();
-	});
-
 	function fakeProvider(
 		id: SearchProviderId,
-		behaviour: (params: SearchParams) => Promise<SearchResponse>,
+		search: (params: SearchParams) => Promise<SearchResponse>,
 	): provider.SearchProvider {
 		return {
 			id,
 			label: id,
 			isAvailable: () => true,
 			isExplicitlyAvailable: () => true,
-			search: behaviour,
+			isKeyless: () => false,
+			search,
 		};
 	}
 
-	async function configureProviderChain(providers: provider.SearchProvider[]) {
-		const primary = providers[0];
-		if (!primary) throw new Error("Provider chain must contain a primary candidate");
+	const answering = (id: SearchProviderId, title = "Fallback result") =>
+		vi.fn(async (): Promise<SearchResponse> => ({
+			provider: id,
+			sources: [{ title, url: "https://example.com/fallback" }],
+		}));
+
+	const failing = (id: SearchProviderId, message: string, status?: number) => async (): Promise<SearchResponse> => {
+		throw status === undefined ? new Error(message) : new SearchProviderError(id, message, status);
+	};
+
+	/** The web role on the first provider, falling back through the rest; `getSearchProvider` resolves to them. */
+	async function chain(providers: provider.SearchProvider[], timeoutSeconds?: number) {
 		const config = await Settings.init({ inMemory: true });
-		config.setModelRole("web", `web/${primary.id}`);
+		config.setModelRole("web", `web/${providers[0]!.id}`);
 		cfgRetryFallbackChains.set(config, { web: providers.slice(1).map(candidate => `web/${candidate.id}`) });
-		const authStorage = createInMemoryAuthStorage();
-		openAuthStorages.push(authStorage);
-		const modelRegistry = new ModelRegistry(authStorage, undefined, { settings: config });
+		if (timeoutSeconds !== undefined) cfgProvidersWebSearchTimeoutSeconds.set(config, timeoutSeconds);
+		const storage = authStorage();
+		const modelRegistry = new ModelRegistry(storage, undefined, { settings: config });
 		const getProvider = vi.spyOn(provider, "getSearchProvider").mockImplementation(async id => {
 			const match = providers.find(candidate => candidate.id === id);
 			if (!match) throw new Error(`Unexpected provider: ${id}`);
 			return match;
 		});
-		return { authStorage, modelRegistry, getProvider };
+		return { authStorage: storage, modelRegistry, getProvider };
 	}
 
-	it("passes the configured provider-request timeout into the search adapter", async () => {
-		let timeoutMs: number | undefined;
-		const context = await configureProviderChain([
-			fakeProvider("brave", async params => {
-				timeoutMs = params.timeoutMs;
-				return {
-					provider: "brave",
-					sources: [{ title: "Configured result", url: "https://example.com/configured" }],
-				};
-			}),
-		]);
-		const config = await Settings.init({ inMemory: true });
-		config.setModelRole("web", "web/brave");
-		cfgRetryFallbackChains.set(config, { web: [] });
-		cfgProvidersWebSearchTimeoutSeconds.set(config, 180);
-
-		const result = await runSearchQuery({ query: "anything" }, context);
-
+	it.each([
+		{ seconds: 180, timeoutMs: 180_000 },
+		// Capped at five minutes.
+		{ seconds: 600, timeoutMs: 300_000 },
+		// A non-positive setting falls back to the default.
+		{ seconds: 0, timeoutMs: 60_000 },
+	])("passes a $seconds s provider-request timeout as $timeoutMs ms", async ({ seconds, timeoutMs }) => {
+		let seen: number | undefined;
+		const search = async (params: SearchParams): Promise<SearchResponse> => {
+			seen = params.timeoutMs;
+			return { provider: "brave", sources: [{ title: "Result", url: "https://example.com/r" }] };
+		};
+		const result = await runSearchQuery({ query: "anything" }, await chain([fakeProvider("brave", search)], seconds));
 		expect(result.details.response.provider).toBe("brave");
-		expect(timeoutMs).toBe(180_000);
-	});
-
-	it("caps the configured provider-request timeout at five minutes", async () => {
-		let timeoutMs: number | undefined;
-		const context = await configureProviderChain([
-			fakeProvider("brave", async params => {
-				timeoutMs = params.timeoutMs;
-				return {
-					provider: "brave",
-					sources: [{ title: "Capped result", url: "https://example.com/capped" }],
-				};
-			}),
-		]);
-		const config = await Settings.init({ inMemory: true });
-		config.setModelRole("web", "web/brave");
-		cfgRetryFallbackChains.set(config, { web: [] });
-		cfgProvidersWebSearchTimeoutSeconds.set(config, 600);
-
-		await runSearchQuery({ query: "anything" }, context);
-
-		expect(timeoutMs).toBe(300_000);
-	});
-
-	it("uses the default provider timeout for a non-positive setting", async () => {
-		let timeoutMs: number | undefined;
-		const context = await configureProviderChain([
-			fakeProvider("brave", async params => {
-				timeoutMs = params.timeoutMs;
-				return {
-					provider: "brave",
-					sources: [{ title: "Default result", url: "https://example.com/default" }],
-				};
-			}),
-		]);
-		const config = await Settings.init({ inMemory: true });
-		config.setModelRole("web", "web/brave");
-		cfgRetryFallbackChains.set(config, { web: [] });
-		cfgProvidersWebSearchTimeoutSeconds.set(config, 0);
-
-		await runSearchQuery({ query: "anything" }, context);
-
-		expect(timeoutMs).toBe(60_000);
+		expect(seen).toBe(timeoutMs);
 	});
 
 	it("surfaces caller cancellation instead of falling through to the next role candidate", async () => {
 		const fallbackSearch = vi.fn();
-		const context = await configureProviderChain([
+		const context = await chain([
 			fakeProvider("brave", async () => {
 				throw new DOMException("aborted", "AbortError");
 			}),
@@ -257,7 +186,6 @@ describe("executeSearch abort propagation", () => {
 		]);
 		const ac = new AbortController();
 		ac.abort();
-
 		await expect(runSearchQuery({ query: "anything" }, { ...context, signal: ac.signal })).rejects.toBeInstanceOf(
 			ToolAbortError,
 		);
@@ -265,31 +193,19 @@ describe("executeSearch abort propagation", () => {
 	});
 
 	it("still reports provider failures when the caller has not aborted", async () => {
-		const context = await configureProviderChain([
-			fakeProvider("brave", async () => {
-				throw new Error("upstream 500");
-			}),
-		]);
-
-		const result = await runSearchQuery({ query: "anything" }, context);
-
+		const result = await runSearchQuery(
+			{ query: "anything" },
+			await chain([fakeProvider("brave", failing("brave", "upstream 500"))]),
+		);
 		expect(result.content[0]?.text).toContain("upstream 500");
 		expect(result.details.error).toContain("upstream 500");
 	});
 
 	it("falls through when the configured role candidate returns no renderable content", async () => {
 		const emptySearch = vi.fn(async (): Promise<SearchResponse> => ({ provider: "searxng", sources: [] }));
-		const fallbackSearch = vi.fn(async (): Promise<SearchResponse> => ({
-			provider: "brave",
-			sources: [{ title: "Fallback result", url: "https://example.com/fallback", snippet: "fallback body" }],
-		}));
-		const context = await configureProviderChain([
-			fakeProvider("searxng", emptySearch),
-			fakeProvider("brave", fallbackSearch),
-		]);
-
+		const fallbackSearch = answering("brave");
+		const context = await chain([fakeProvider("searxng", emptySearch), fakeProvider("brave", fallbackSearch)]);
 		const result = await runSearchQuery({ query: "anything" }, context);
-
 		expect(emptySearch).toHaveBeenCalledTimes(1);
 		expect(fallbackSearch).toHaveBeenCalledTimes(1);
 		expect(result.content[0]?.text).toContain("Fallback result");
@@ -298,55 +214,71 @@ describe("executeSearch abort propagation", () => {
 
 	it("stops loading the role chain after the preferred candidate succeeds", async () => {
 		const fallbackSearch = vi.fn();
-		const context = await configureProviderChain([
-			fakeProvider("exa", async () => ({
-				provider: "exa",
-				sources: [{ title: "Preferred result", url: "https://example.com/preferred" }],
-			})),
+		const context = await chain([
+			fakeProvider("exa", answering("exa", "Preferred result")),
 			fakeProvider("duckduckgo", fallbackSearch),
 		]);
-
 		const result = await runSearchQuery({ query: "anything" }, context);
-
 		expect(result.details.response.provider).toBe("exa");
-		expect(context.getProvider).toHaveBeenCalledTimes(1);
-		expect(context.getProvider).toHaveBeenCalledWith("exa");
+		expect(context.getProvider.mock.calls).toEqual([["exa"]]);
 		expect(fallbackSearch).not.toHaveBeenCalled();
+		expect(result.content[0]?.text).not.toContain("Note: answered by");
+		expect(Object.hasOwn(result.details, "failures")).toBe(false);
 	});
 
 	it("advances through retry.fallbackChains.web after the preferred candidate fails", async () => {
-		const fallbackSearch = vi.fn(async (): Promise<SearchResponse> => ({
-			provider: "brave",
-			sources: [{ title: "Fallback result", url: "https://example.com/fallback" }],
-		}));
-		const context = await configureProviderChain([
-			fakeProvider("exa", async () => {
-				throw new SearchProviderError("exa", "Preferred provider failed.", 500);
-			}),
+		const fallbackSearch = answering("brave");
+		const context = await chain([
+			fakeProvider("exa", failing("exa", "Preferred provider failed.", 500)),
 			fakeProvider("brave", fallbackSearch),
 		]);
-
 		const result = await runSearchQuery({ query: "anything" }, context);
-
 		expect(result.details.response.provider).toBe("brave");
 		expect(context.getProvider).toHaveBeenCalledTimes(2);
 		expect(fallbackSearch).toHaveBeenCalledTimes(1);
+		expect(result.content[0]?.text).toStartWith(
+			"Note: answered by brave after exa failed (Preferred provider failed)\n",
+		);
+		expect(result.details.failures).toEqual([
+			{ provider: "exa", label: "exa", reason: "Preferred provider failed", status: 500 },
+		]);
+	});
+
+	it("records every provider in details.failures when all of them fail", async () => {
+		const context = await chain([
+			fakeProvider("exa", failing("exa", "Exa refused.", 204)),
+			fakeProvider("brave", failing("brave", "upstream 500")),
+		]);
+		const result = await runSearchQuery({ query: "anything" }, context);
+		expect(result.details.error).toContain("All web search providers failed");
+		expect(result.details.failures).toEqual([
+			{ provider: "exa", label: "exa", reason: "Exa refused", status: 204 },
+			{ provider: "brave", label: "brave", reason: "upstream 500" },
+		]);
+	});
+
+	it("flattens and caps a long multi-line failure reason in the fallback note", async () => {
+		const htmlPage = `<html>\n<head><title>502 Bad Gateway</title></head>\n<body>${"x".repeat(2_000)}</body>\n</html>`;
+		const context = await chain([
+			fakeProvider("searxng", failing("searxng", `SearXNG API error (502): ${htmlPage}`, 502)),
+			fakeProvider("brave", answering("brave")),
+		]);
+		const result = await runSearchQuery({ query: "anything" }, context);
+		const [note = ""] = (result.content[0]?.text ?? "").split("\n");
+		expect(note).toStartWith(
+			"Note: answered by brave after searxng failed (SearXNG API error (502): <html> <head><title>502 Bad Gateway",
+		);
+		expect(note).toEndWith("…)");
+		expect(note.length).toBeLessThan(320);
 	});
 
 	it("treats a request model override as a single explicit candidate", async () => {
-		const fallbackSearch = vi.fn(async (): Promise<SearchResponse> => ({
-			provider: "brave",
-			sources: [{ title: "Hidden fallback", url: "https://example.com/fallback" }],
-		}));
-		const context = await configureProviderChain([
-			fakeProvider("exa", async () => {
-				throw new SearchProviderError("exa", "Explicit Exa search failed.", 400);
-			}),
+		const fallbackSearch = answering("brave", "Hidden fallback");
+		const context = await chain([
+			fakeProvider("exa", failing("exa", "Explicit Exa search failed.", 400)),
 			fakeProvider("brave", fallbackSearch),
 		]);
-
 		const result = await runSearchQuery({ query: "anything", model: "web/exa" }, context);
-
 		expect(result.details.error).toContain("Explicit Exa search failed.");
 		expect(result.details.response.provider).toBe("exa");
 		expect(context.getProvider).toHaveBeenCalledTimes(1);

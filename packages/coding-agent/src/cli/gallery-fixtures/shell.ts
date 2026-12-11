@@ -1,5 +1,26 @@
 /** Gallery fixtures for shell and supervised-service tools. */
+import { FileChanges } from "../../tools/file-changes";
 import type { GalleryFixture } from "./types";
+
+/** What `sed -i` and a Python script changed, as a bash result lists it (`details.changes`). */
+function galleryFileChanges() {
+	const changes = new FileChanges();
+	changes.add({
+		path: "src/config.ts",
+		before: 'export const name = "omp";\nexport const retries = 3;\nexport const verbose = false;\n',
+		after: 'export const name = "omp";\nexport const retries = 5;\nexport const verbose = false;\n',
+	});
+	changes.add({ path: "src/generated/routes.ts", before: null, after: 'export const routes = ["/", "/login"];\n' });
+	return changes.details();
+}
+
+const GALLERY_DEPS = {
+	"@ai-sdk/anthropic": "^1.2.0",
+	"@oh-my-pi/pi-ai": "workspace:*",
+	"@oh-my-pi/pi-tui": "workspace:*",
+};
+const GALLERY_DEPS_TEXT =
+	"{'@ai-sdk/anthropic': '^1.2.0', '@oh-my-pi/pi-ai': 'workspace:*', '@oh-my-pi/pi-tui': 'workspace:*'}";
 
 export const shellFixtures: Record<string, GalleryFixture> = {
 	bash: {
@@ -56,6 +77,16 @@ export const shellFixtures: Record<string, GalleryFixture> = {
 		},
 	},
 
+	bash_changes: {
+		label: "Bash that changed files",
+		renderer: "bash",
+		args: { command: "sed -i 's/retries = 3/retries = 5/' src/config.ts && python3 scripts/gen_routes.py" },
+		result: {
+			content: [{ type: "text", text: "wrote src/generated/routes.ts" }],
+			details: { exitCode: 0, wallTimeMs: 212, access: "execute", ...(await galleryFileChanges()) },
+		},
+	},
+
 	bash_service: {
 		label: "Bash service",
 		renderer: "bash",
@@ -96,20 +127,19 @@ export const shellFixtures: Record<string, GalleryFixture> = {
 				'deps = data.get("dependencies", {})',
 				'print(f"{data[\\"name\\"]} v{data[\\"version\\"]}")',
 				'print(f"{len(deps)} dependencies")',
-				"display(sorted(deps)[:3])",
+				"print({k: deps[k] for k in sorted(deps)[:3]})",
 			].join("\n"),
 		},
 		result: {
 			content: [
 				{
 					type: "text",
-					text: ["@oh-my-pi/coding-agent v0.42.0", "37 dependencies"].join("\n"),
+					text: ["@oh-my-pi/coding-agent v0.42.0", "37 dependencies", GALLERY_DEPS_TEXT].join("\n"),
 				},
 			],
 			details: {
 				language: "python",
 				languages: ["python"],
-				jsonOutputs: [["@ai-sdk/anthropic", "@oh-my-pi/pi-ai", "@oh-my-pi/pi-tui"]],
 				cells: [
 					{
 						index: 0,
@@ -123,9 +153,10 @@ export const shellFixtures: Record<string, GalleryFixture> = {
 							'deps = data.get("dependencies", {})',
 							'print(f"{data[\\"name\\"]} v{data[\\"version\\"]}")',
 							'print(f"{len(deps)} dependencies")',
-							"display(sorted(deps)[:3])",
+							"print({k: deps[k] for k in sorted(deps)[:3]})",
 						].join("\n"),
-						output: ["@oh-my-pi/coding-agent v0.42.0", "37 dependencies"].join("\n"),
+						output: ["@oh-my-pi/coding-agent v0.42.0", "37 dependencies", GALLERY_DEPS_TEXT].join("\n"),
+						views: [{ text: GALLERY_DEPS_TEXT, view: { kind: "json", value: GALLERY_DEPS } }],
 						status: "complete",
 						durationMs: 64,
 						exitCode: 0,

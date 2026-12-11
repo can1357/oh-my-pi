@@ -1,5 +1,8 @@
 import { type Api, type AuthStorage, type Model, withAuth } from "@oh-my-pi/pi-ai";
+import { applySessionHeader } from "@oh-my-pi/pi-ai/providers/inference-headers";
 import { asRecord } from "@oh-my-pi/pi-utils";
+import { isSettingsInitialized, settings } from "../../../config/settings";
+import { cfgProvidersOpenaiExternalWebAccess } from "../../../session/settings";
 import {
 	type SearchCitation,
 	SearchProviderError,
@@ -11,7 +14,7 @@ import { formatQuery, GOOGLE_QUERY_SYNTAX, parseSearchQuery } from "../query";
 import { clampNumResults } from "../utils";
 import type { SearchParams } from "./base";
 import { SearchProvider } from "./base";
-import { withHardTimeout } from "./utils";
+import { searchReasoningEffort, withHardTimeout } from "./utils";
 
 const DEFAULT_NUM_RESULTS = 10;
 const MAX_NUM_RESULTS = 100;
@@ -32,6 +35,11 @@ function acceptsNamedToolChoice(model: Model<Api>): boolean {
 function buildRequestBody(params: SearchParams): Record<string, unknown> {
 	const { query, sites } = getSearchQuery(params);
 	const tool: Record<string, unknown> = { type: "web_search" };
+	// Sent only when off, since live access is OpenAI's default. One-shot
+	// callers that run before settings load keep that default.
+	if (isSettingsInitialized() && !cfgProvidersOpenaiExternalWebAccess.get(settings)) {
+		tool.external_web_access = false;
+	}
 	if (sites.length > 0) {
 		const allowedDomains = [...new Set(sites.map(site => site.split("/", 1)[0]).filter(Boolean))];
 		if (allowedDomains.length > 0) tool.filters = { allowed_domains: allowedDomains };
@@ -46,7 +54,11 @@ function buildRequestBody(params: SearchParams): Record<string, unknown> {
 		include: ["web_search_call.action.sources"],
 		store: false,
 	};
-	if (params.model.reasoningMode) body.reasoning = { mode: params.model.reasoningMode };
+	// Effort follows the web role's level; `mode` is the catalog pro alias. The
+	// fields are independent, and undefined members drop out of the JSON body.
+	const effort = searchReasoningEffort(params.model, params.thinkingLevel);
+	const mode = params.model.reasoningMode;
+	if (effort !== undefined || mode) body.reasoning = { effort, mode };
 	if (params.maxOutputTokens !== undefined) body.max_output_tokens = params.maxOutputTokens;
 	return body;
 }
@@ -232,6 +244,7 @@ export async function searchOpenAIResponses(params: SearchParams): Promise<Searc
 			const headers = new Headers(configuredHeaders);
 			headers.set("Authorization", `Bearer ${apiKey}`);
 			headers.set("Content-Type", "application/json");
+			applySessionHeader(headers, params.model.compat, params.sessionId);
 			const response = await (params.fetch ?? fetch)(responsesEndpoint(params.model.baseUrl), {
 				method: "POST",
 				headers,

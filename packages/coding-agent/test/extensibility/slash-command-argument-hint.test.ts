@@ -1,39 +1,20 @@
-import { describe, expect, test } from "bun:test";
-import * as fs from "node:fs/promises";
-import * as os from "node:os";
-import * as path from "node:path";
+import { expect, test } from "bun:test";
 import { loadSlashCommands } from "@oh-my-pi/pi-coding-agent/extensibility/slash-commands";
+import { useFixtureDirs } from "../helpers/tcodingagen27";
 
-describe("loadSlashCommands argument-hint", () => {
-	test("parses argument-hint frontmatter into FileSlashCommand.argumentHint", async () => {
-		const cwd = await fs.mkdtemp(path.join(os.tmpdir(), "omp-arg-hint-"));
-		try {
-			const commandsDir = path.join(cwd, ".agent", "commands");
-			await fs.mkdir(commandsDir, { recursive: true });
-			await Bun.write(
-				path.join(commandsDir, "git-sync-branch.md"),
-				[
-					"---",
-					"description: Rebase current branch",
-					'argument-hint: "[base-branch]"',
-					"---",
-					"Rebase onto $ARGUMENTS",
-					"",
-				].join("\n"),
-			);
-			await Bun.write(
-				path.join(commandsDir, "plain.md"),
-				["---", "description: No hint here", "---", "Body", ""].join("\n"),
-			);
+const writeCommands = useFixtureDirs("omp-slash-cmd-");
+const command = (frontmatter: string) => `---\ndescription: d\n${frontmatter}\n---\nBody $ARGUMENTS\n`;
 
-			const commands = await loadSlashCommands({ cwd });
-			const withHint = commands.find(command => command.name === "git-sync-branch");
-			const withoutHint = commands.find(command => command.name === "plain");
-
-			expect(withHint?.argumentHint).toBe("[base-branch]");
-			expect(withoutHint?.argumentHint).toBeUndefined();
-		} finally {
-			await fs.rm(cwd, { recursive: true, force: true });
-		}
+test("parses argument-hint and side frontmatter; a quoted side flag stays a main-session prompt", async () => {
+	const cwd = await writeCommands({
+		".agent/commands/git-sync-branch.md": command('argument-hint: "[base-branch]"'),
+		".agent/commands/sitrep.md": command("side: true"),
+		".agent/commands/quoted.md": command('side: "true"'),
 	});
+	const commands = await loadSlashCommands({ cwd });
+	const byName = (name: string) => commands.find(entry => entry.name === name);
+
+	expect(byName("git-sync-branch")?.argumentHint).toBe("[base-branch]");
+	expect(byName("sitrep")).toMatchObject({ side: true, argumentHint: undefined });
+	expect(byName("quoted")?.side).toBeUndefined();
 });

@@ -1,0 +1,154 @@
+%YAML 1.2
+---
+# Stencil's own x86 and x86-64 assembly grammar, for AT&T syntax (GNU as,
+# compiler output) and Intel syntax (NASM, MASM, `.intel_syntax`) alike. A
+# statement's first word, past its labels and `lock`/`rep` prefixes, is its
+# mnemonic or directive. Registers (with AT&T's `%` or without) read as
+# constants, operand sizes (`qword`) as types, labels and call or jump
+# targets as functions, relocations (`@PLT`) as modifiers. `;`, `#` and `//`
+# start comments; C preprocessor lines (`.S` files) read as in C.
+name: x86 Assembly
+file_extensions:
+  - nasm
+scope: source.asm.x86
+
+variables:
+  sym: '[A-Za-z_.$][A-Za-z0-9_.$]*'
+  register: '%?\b(?i:[re]?(?:ax|bx|cx|dx|si|di|bp|sp|ip)|[abcd][hl]|(?:si|di|bp|sp)l|r(?:[89]|1[0-5])[bdlw]?|[c-gs]s|st(?:\([0-7]\))?|mm[0-7]|[xyz]mm(?:[12]?[0-9]|3[01])|k[0-7]|[cd]r(?:1[0-5]|[0-9])|tmm[0-7]|[er]?flags)(?!\w)'
+  # NASM and MASM words that define the label before them, which then takes
+  # no colon: `msg db "hi", 10`, `main PROC`.
+  defines: '(?i:d[bwdqtoyz]|res[bwdqtoyz]|times|equ|incbin|proc|endp|macro|endm|segment|ends|struc|struct|textequ)'
+  directive: '(?i:section|global|globl|extern|extrn|externdef|public|bits|default|org|cpu|align|alignb|absolute|common|use16|use32|use64|endstruc|istruc|iend|at|end|include|includelib|option|assume|model)'
+
+contexts:
+  main:
+    - include: preprocessor
+    - include: comments
+    # NASM's preprocessor: `%define`, `%macro`, `%include`.
+    - match: '%[A-Za-z]+'
+      scope: keyword.control.directive.x86
+      push: operands
+    # Labels name the code and data other lines refer to: `main:`,
+    # `.LBB0_2:`, `1:`, MASM's `name::`.
+    - match: '({{sym}}|[0-9]+)\s*(::?)'
+      captures:
+        1: entity.name.function.x86
+        2: punctuation.separator.label.x86
+    - match: '({{sym}})\s+(?={{defines}}\b)'
+      captures:
+        1: entity.name.function.x86
+    - match: '\.[A-Za-z_][A-Za-z0-9_.]*|\b(?:{{defines}}|{{directive}})\b'
+      scope: support.macro.directive.x86
+      push: operands
+    - match: '\b(?i:lock|rep|repe|repz|repne|repnz|xacquire|xrelease|notrack|bnd|data16|data32|addr16|addr32|rex64)\b(?=\s+\w)'
+      scope: keyword.other.prefix.x86
+    - match: '\b(?i:call[lqw]?|jmp[lqw]?|j[a-z]{1,4}|loop[a-z]{0,2}|xbegin)\b'
+      scope: keyword.control.x86
+      push: branch-operands
+    # A mnemonic, or a macro that stands for one (`SYM_FUNC_START(f)`).
+    - match: '\b[A-Za-z_][A-Za-z0-9_]*\b'
+      scope: keyword.other.x86
+      push: operands
+
+  comments:
+    - match: '(?:;|#|//).*'
+      scope: comment.line.x86
+    - match: '/\*'
+      push: block-comment
+
+  block-comment:
+    - meta_scope: comment.block.x86
+    - match: '\*/'
+      pop: true
+
+  preprocessor:
+    - match: '^\s*(#\s*include)\b\s*(<[^>]*>)?'
+      captures:
+        1: keyword.control.import.include.x86
+        2: string.quoted.other.include.x86
+      push: preprocessor-line
+    - match: '^\s*(#\s*define)\s+([A-Za-z_][A-Za-z0-9_]*)'
+      captures:
+        1: keyword.control.directive.define.x86
+        2: entity.name.macro.x86
+      push: preprocessor-line
+    - match: '^\s*(#\s*(?:undef|if|ifdef|ifndef|elif|else|endif|error|warning|pragma|line))\b'
+      captures:
+        1: keyword.control.directive.x86
+      push: preprocessor-line
+
+  preprocessor-line:
+    - match: '(?=$)'
+      pop: true
+    - match: '//.*'
+      scope: comment.line.double-slash.x86
+    - match: '/\*'
+      push: block-comment
+    - include: strings
+    - include: numbers
+
+  operands:
+    - include: operand
+    - match: '{{sym}}'
+      scope: variable.other.x86
+
+  # A call or jump: its symbol is the code it goes to.
+  branch-operands:
+    # A numeric label, back or forward: `jne 1b`.
+    - match: '\b[0-9]+[bf]\b'
+      scope: variable.function.x86
+    - include: operand
+    - match: '{{sym}}'
+      scope: variable.function.x86
+
+  operand:
+    - match: '(?=$)'
+      pop: true
+    - include: comments
+    - include: strings
+    - match: '{{register}}'
+      scope: constant.language.register.x86
+    - match: '\b(?i:byte|word|dword|qword|tword|tbyte|fword|oword|xmmword|ymmword|zmmword)\b'
+      scope: support.type.size.x86
+    - match: '\b(?i:ptr|offset|rel|abs|near|far|short|flat|seg|wrt)\b'
+      scope: storage.modifier.x86
+    # Relocations (`printf@PLT`, `x@GOTPCREL`), section and symbol types
+    # (`@progbits`, `%function`).
+    - match: '[@%][A-Za-z_][A-Za-z0-9_]*'
+      scope: storage.modifier.relocation.x86
+    - include: numbers
+    - match: '<<|>>|[-+*/~!&|^]'
+      scope: keyword.operator.x86
+    - match: '[\[\]]'
+      scope: punctuation.section.brackets.x86
+    - match: '[()]'
+      scope: punctuation.section.parens.x86
+    # AVX-512 masking: `{k1}{z}`.
+    - match: '[{}]'
+      scope: punctuation.section.braces.x86
+    - match: '[,:]'
+      scope: punctuation.separator.x86
+
+  strings:
+    - match: '"'
+      push: string
+    - match: '''[^''\n]*'''
+      scope: string.quoted.single.x86
+    - match: '`(?:[^`\\\n]|\\.)*`'
+      scope: string.quoted.other.x86
+
+  string:
+    - meta_scope: string.quoted.double.x86
+    - match: '"'
+      pop: true
+    # An unterminated string ends with its line.
+    - match: '(?=$)'
+      pop: true
+    - match: '\\(?:[0-7]{1,3}|x[0-9A-Fa-f]+|.)'
+      scope: constant.character.escape.x86
+
+  numbers:
+    # AT&T immediates (`$16`, `$-1`), hex (`0x1f`, NASM's `0FFh`), binary
+    # (`0b101`, `101b`), octal (`0o17`, `17q`), decimal and float.
+    - match: '(?:\$-?)?\b(?i:0x[0-9a-f]+|0b[01]+|0o[0-7]+|[0-9][0-9a-f]*h|[01]+[by]|[0-7]+[oq]|[0-9]+(?:\.[0-9]+(?:e[-+]?[0-9]+)?)?)\b'
+      scope: constant.numeric.x86

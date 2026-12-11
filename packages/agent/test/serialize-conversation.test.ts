@@ -1,50 +1,36 @@
 import { describe, expect, test } from "bun:test";
 import { serializeConversation, serializeConversationForSummary } from "@oh-my-pi/pi-agent-core/compaction";
-import type { AssistantMessage, Message, ToolResultMessage, Usage } from "@oh-my-pi/pi-ai";
+import type { AssistantMessage, Message, ToolResultMessage } from "@oh-my-pi/pi-ai";
+import { createAssistantMessage } from "./helpers";
 
-const ZERO_USAGE: Usage = {
-	input: 0,
-	output: 0,
-	cacheRead: 0,
-	cacheWrite: 0,
-	totalTokens: 0,
-	cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-};
+const assistant = (...content: AssistantMessage["content"]): Message => createAssistantMessage(content);
+const search = (id: string, pattern: string) => ({
+	type: "toolCall" as const,
+	id,
+	name: "search",
+	arguments: { pattern },
+});
+const thinking = (text: string) => ({ type: "thinking" as const, thinking: text });
+const text = (value: string) => ({ type: "text" as const, text: value });
 
-function assistantMessage(content: AssistantMessage["content"]): Message {
-	return {
-		role: "assistant",
-		content,
-		api: "mock",
-		provider: "mock",
-		model: "mock",
-		usage: ZERO_USAGE,
-		stopReason: "stop",
-		timestamp: 0,
-	};
-}
-
-function toolResultMessage(toolCallId: string, text: string, extra: Partial<ToolResultMessage> = {}): Message {
+function toolResult(toolCallId: string, output: string, extra: Partial<ToolResultMessage> = {}): Message {
 	return {
 		role: "toolResult",
 		toolCallId,
 		toolName: "search",
-		content: [{ type: "text", text }],
+		content: [text(output)],
 		isError: false,
 		timestamp: 0,
 		...extra,
 	};
 }
 
-describe("serializeConversation — useless pairs", () => {
+describe("serializeConversation", () => {
 	test("skips a useless-flagged tool call/result pair but keeps its sibling", () => {
 		const out = serializeConversation([
-			assistantMessage([
-				{ type: "toolCall", id: "c-keep", name: "search", arguments: { pattern: "alpha" } },
-				{ type: "toolCall", id: "c-drop", name: "search", arguments: { pattern: "zzz_nothing" } },
-			]),
-			toolResultMessage("c-keep", "alpha match found in src/alpha.ts"),
-			toolResultMessage("c-drop", "No matches found", { useless: true }),
+			assistant(search("c-keep", "alpha"), search("c-drop", "zzz_nothing")),
+			toolResult("c-keep", "alpha match found in src/alpha.ts"),
+			toolResult("c-drop", "No matches found", { useless: true }),
 		]);
 
 		expect(out).toContain('search(pattern="alpha")');
@@ -55,8 +41,8 @@ describe("serializeConversation — useless pairs", () => {
 
 	test("error results stay serialized even when flagged useless", () => {
 		const out = serializeConversation([
-			assistantMessage([{ type: "toolCall", id: "c-err", name: "search", arguments: { pattern: "beta" } }]),
-			toolResultMessage("c-err", "grep crashed", { useless: true, isError: true }),
+			assistant(search("c-err", "beta")),
+			toolResult("c-err", "grep crashed", { useless: true, isError: true }),
 		]);
 
 		expect(out).toContain('search(pattern="beta")');
@@ -65,13 +51,7 @@ describe("serializeConversation — useless pairs", () => {
 
 	test("renders native dialect transcripts when a dialect is provided", () => {
 		const out = serializeConversation(
-			[
-				assistantMessage([
-					{ type: "text", text: "Searching." },
-					{ type: "toolCall", id: "c-native", name: "search", arguments: { pattern: "gamma" } },
-				]),
-				toolResultMessage("c-native", "gamma match found"),
-			],
+			[assistant(text("Searching."), search("c-native", "gamma")), toolResult("c-native", "gamma match found")],
 			"anthropic",
 		);
 
@@ -82,66 +62,38 @@ describe("serializeConversation — useless pairs", () => {
 		expect(out).not.toContain("[Assistant tool calls]:");
 	});
 
-	test("summary serialization escapes Harmony control tokens while preserving assistant thinking", () => {
-		const messages = [
-			assistantMessage([
-				{ type: "thinking", thinking: "Need to inspect the failing compaction path." },
-				{ type: "text", text: "The final answer stays visible." },
-			]),
-		];
+	test("Harmony: summary serialization escapes control tokens; native serialization keeps them", () => {
+		const messages = [assistant(thinking("Inspect the failing compaction path."), text("The final answer."))];
 
-		const out = serializeConversationForSummary(messages, "harmony");
+		const summary = serializeConversationForSummary(messages, "harmony");
+		expect(summary).not.toContain("<|channel|>analysis");
+		expect(summary).not.toContain("<|message|>");
+		expect(summary).toContain("<\\|channel\\|>analysis");
+		expect(summary).toContain("<\\|channel\\|>final");
+		expect(summary).toContain("Inspect the failing compaction path.");
+		expect(summary).toContain("The final answer.");
 
-		expect(out).not.toContain("<|channel|>analysis");
-		expect(out).not.toContain("<|message|>");
-		expect(out).toContain("<\\|channel\\|>analysis");
-		expect(out).toContain("<\\|channel\\|>final");
-		expect(out).toContain("Need to inspect the failing compaction path.");
-		expect(out).toContain("The final answer stays visible.");
-	});
-
-	test("native Harmony serialization keeps raw transcript markers", () => {
-		const out = serializeConversation(
-			[
-				assistantMessage([
-					{ type: "thinking", thinking: "Native transcript includes analysis." },
-					{ type: "text", text: "Native final text." },
-				]),
-			],
-			"harmony",
-		);
-
-		expect(out).toContain("<|channel|>analysis");
-		expect(out).toContain("<|message|>Native transcript includes analysis.");
-		expect(out).toContain("<|channel|>final");
-		expect(out).toContain("Native final text.");
+		const native = serializeConversation(messages, "harmony");
+		expect(native).toContain("<|channel|>analysis");
+		expect(native).toContain("<|message|>Inspect the failing compaction path.");
+		expect(native).toContain("<|channel|>final");
+		expect(native).toContain("The final answer.");
 	});
 
 	test("native dialect serialization drops empty assistants left by useless calls", () => {
 		const out = serializeConversation(
-			[
-				assistantMessage([
-					{ type: "toolCall", id: "c-drop", name: "search", arguments: { pattern: "zzz_nothing" } },
-				]),
-				toolResultMessage("c-drop", "No matches found", { useless: true }),
-			],
+			[assistant(search("c-drop", "zzz_nothing")), toolResult("c-drop", "No matches found", { useless: true })],
 			"harmony",
 		);
-
 		expect(out).toBe("");
 	});
 
-	test("strips assistant reasoning from Anthropic-dialect summary input but keeps text and tool calls", () => {
+	test("strips assistant reasoning when the reader's classifier refuses CoT but keeps text and tool calls", () => {
 		const reasoning = "PRIVATE chain of thought that must not be replayed to Claude";
 		const out = serializeConversation(
-			[
-				assistantMessage([
-					{ type: "thinking", thinking: reasoning },
-					{ type: "text", text: "The visible answer." },
-					{ type: "toolCall", id: "c1", name: "search", arguments: { pattern: "delta" } },
-				]),
-			],
+			[assistant(thinking(reasoning), text("The visible answer."), search("c1", "delta"))],
 			"anthropic",
+			true,
 		);
 
 		expect(out).not.toContain(reasoning);
@@ -150,19 +102,9 @@ describe("serializeConversation — useless pairs", () => {
 		expect(out).toContain("<function_calls>");
 	});
 
-	test("keeps assistant reasoning for non-Anthropic dialects", () => {
-		const reasoning = "reasoning kept for the XML transcript";
-		const out = serializeConversation(
-			[
-				assistantMessage([
-					{ type: "thinking", thinking: reasoning },
-					{ type: "text", text: "answer" },
-				]),
-			],
-			"xml",
-		);
-
-		expect(out).toContain(reasoning);
+	test("keeps assistant reasoning when the reader accepts replayed CoT", () => {
+		const out = serializeConversation([assistant(thinking("kept reasoning"), text("answer"))], "xml");
+		expect(out).toContain("kept reasoning");
 		expect(out).toContain("<thinking>");
 	});
 });

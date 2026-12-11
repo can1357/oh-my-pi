@@ -3,20 +3,26 @@
  * settings-panel order; `config/all-settings.ts` registers every domain.
  */
 import { type OAuthAccountPools, validateAgentAccountPools } from "../config/account-pools";
+import { type CacheRetentionSettingValue, validateAgentCacheRetentionOverrides } from "../config/cache-retention";
 import {
 	type AgentCompactionThresholdOverride,
 	validateAgentCompactionThresholdOverrides,
 } from "../config/compaction-threshold";
 import { effect, register } from "../config/registry";
+import type { Settings } from "../config/settings";
 import { type ServiceTierInheritSettingValue, validateAgentServiceTierOverrides } from "../config/service-tier";
 import { THINKING_EFFORTS } from "@oh-my-pi/pi-catalog/effort";
-import { logger, setWorktreesDir } from "@oh-my-pi/pi-utils";
-import { setFeedModelBadgeEnabled } from "@oh-my-pi/pi-tui/render/render-utils";
-import { getThinkingLevelMetadata } from "@oh-my-pi/pi-tui/thinking";
+import { $which, isRecord, logger, setWorktreesDir } from "@oh-my-pi/pi-utils";
+import { getThinkingLevelMetadata, parseEffort, type ThinkingLevelCeiling } from "../thinking/levels";
+import { compileModelPatterns, matchModelPattern } from "../utils/model-patterns";
+import { setFeedModelBadgeEnabled } from "../utils/render-utils";
 
+const EMPTY_EFFORT_RECORD: Record<string, string> = {};
 const EMPTY_AGENT_SERVICE_TIER_OVERRIDES: Record<string, ServiceTierInheritSettingValue> = {};
 const EMPTY_AGENT_COMPACTION_THRESHOLD_OVERRIDES: Record<string, AgentCompactionThresholdOverride> = {};
+const EMPTY_AGENT_CACHE_RETENTION_OVERRIDES: Record<string, CacheRetentionSettingValue> = {};
 const EMPTY_AGENT_ACCOUNT_POOLS: Record<string, OAuthAccountPools> = {};
+const EMPTY_AGENT_SOFT_REQUEST_BUDGET: Record<string, number | null> = {};
 
 const DEFAULT_AGENT_MODEL_OVERRIDES: Record<string, string | string[]> = {};
 
@@ -30,8 +36,8 @@ export const cfgTaskIsolationEnabled = register({
 	ui: {
 		tab: "tasks",
 		group: "Isolation",
-		label: "Isolate Subagents",
-		description: "Run subagents in an isolated copy of the checkout and integrate their changes afterwards",
+		label: "Allow Isolated Subagents",
+		description: "Allow per-task isolation with `isolated: true`; tasks without it run in the shared checkout",
 	},
 });
 
@@ -47,7 +53,12 @@ export const cfgIsolationBackend = register({
 		label: "Isolation Backend",
 		description: "Backend used for subagent isolation and worktree cloning",
 		options: [
-			{ value: "auto", label: "Auto", description: "Let the PAL pick the best available backend" },
+			{
+				value: "auto",
+				label: "Auto",
+				description:
+					"Isolated subagents and `/wt` use ovnfs checkouts when ovnfs is found; otherwise (and for other worktrees) the PAL picks the best available backend",
+			},
 			{ value: "apfs", label: "APFS", description: "macOS clonefile reflink (APFS)" },
 			{ value: "btrfs", label: "btrfs", description: "btrfs subvolume snapshot" },
 			{ value: "zfs", label: "ZFS", description: "ZFS snapshot + clone" },
@@ -82,7 +93,7 @@ export const cfgWorktreeClone = register({
 		group: "Isolation",
 		label: "Clone Checkout into Worktrees",
 		description:
-			"New worktrees from `github pr_checkout` and `git worktree add` in bash start as a copy-on-write clone of the current checkout so ignored build artifacts (node_modules, target) carry over; falls back to a plain checkout when the filesystem cannot clone",
+			"New worktrees from `github pr_checkout` and `git worktree add` in bash start as a copy-on-write clone of the current checkout so ignored files carry over: build artifacts (node_modules, target) and also ignored secrets such as .env files and signing keys; falls back to a plain checkout when the filesystem cannot clone",
 	},
 });
 
@@ -123,7 +134,7 @@ export const cfgWorktreeOnExit = register({
 	id: "worktree.onExit",
 	protocolDefault: ["rpc", "acp"],
 	type: "enum",
-	values: ["keep", "ask", "remove"] as const,
+	values: ["keep", "ask", "remove", "force"] as const,
 	default: "keep",
 	ui: {
 		tab: "tasks",
@@ -138,6 +149,12 @@ export const cfgWorktreeOnExit = register({
 				label: "Remove",
 				description:
 					"Remove clean worktrees; ask when they have uncommitted changes or new commits. Gitignored files (e.g. `.env`) are deleted too",
+			},
+			{
+				value: "force",
+				label: "Force Remove",
+				description:
+					"Remove every worktree without asking, even with uncommitted changes. Uncommitted work, gitignored files (e.g. `.env`), and commits only on a detached HEAD are lost; new commits on the branch are kept",
 			},
 		],
 	},
@@ -156,6 +173,33 @@ export const cfgTaskIsolationApply = register({
 			"Automatically apply successful isolated task changes to the parent checkout; disable to retain patch or branch artifacts",
 	},
 });
+
+export const cfgOvnfsPath = register({
+	id: "ovnfs.path",
+	type: "string",
+	default: undefined,
+	ui: {
+		tab: "tasks",
+		group: "Isolation",
+		label: "ovnfs Binary",
+		description:
+			"ovnfs executable; unset looks for `ovnfs` on PATH. When it is found, ovnfs checkouts (copy-on-write views of a folder, ready in about a second at any size) serve every separate copy: the system prompt tells agents to open checkouts instead of git worktrees or copies, and with `isolation.backend` on auto, isolated subagents (when allowed) run in checkouts instead of native clones and `/wt` moves the session into a checkout instead of a linked worktree",
+	},
+});
+
+/**
+ * The ovnfs command agents and isolated subagents use (`ovnfs.path`, else `ovnfs`),
+ * or `undefined` when that binary is not found. Read by the system prompt (checkout
+ * guidance), the bash git guard, and, when `isolation.backend` is auto, the task
+ * runner (ovnfs-backed isolation) and `/wt` (ovnfs-backed session worktrees).
+ * Windows paths come back with forward slashes: the command is pasted into
+ * bash, which strips backslashes (`C:\Users\…` runs as `C:Users…`).
+ */
+export function ovnfsCommand(settings?: Settings): string | undefined {
+	const configured = (settings && cfgOvnfsPath.get(settings)?.trim()) || "ovnfs";
+	const command = process.platform === "win32" ? configured.replaceAll("\\", "/") : configured;
+	return $which(command) ? command : undefined;
+}
 
 export const cfgTaskIsolationMerge = register({
 	id: "task.isolation.merge",
@@ -224,7 +268,7 @@ export const cfgTaskEager = register({
 		tab: "tasks",
 		group: "Subagents",
 		label: "Prefer Task Delegation",
-		description: "How strongly to push delegating work to subagents",
+		description: "How strongly to push the main agent to delegate work; subagents keep the model's own policy",
 		options: [
 			{
 				value: "default",
@@ -233,6 +277,34 @@ export const cfgTaskEager = register({
 			},
 			{ value: "preferred", label: "Preferred", description: "Adds delegation guidance to the system prompt" },
 			{ value: "always", label: "Always", description: "Prompt guidance plus a first-turn delegation reminder" },
+		],
+	},
+});
+
+export const cfgTaskAutoParallel = register({
+	id: "task.autoParallel",
+	protocolDefault: ["rpc", "acp"],
+	type: "enum",
+	values: ["off", "suggest", "on"] as const,
+	default: "off",
+	ui: {
+		tab: "tasks",
+		group: "Subagents",
+		label: "Auto Parallel",
+		description:
+			"Ask the native judge resolved through the 'judge' role which parts of each new top-level prompt can run concurrently. Needs a native judge and the task tool; without them nothing is judged.",
+		options: [
+			{ value: "off", label: "Off", description: "Never split prompts" },
+			{
+				value: "suggest",
+				label: "Suggest",
+				description: "Judge each prompt and report the split without acting on it",
+			},
+			{
+				value: "on",
+				label: "On",
+				description: "When a prompt splits into independent subtasks, tell the agent to delegate them in parallel",
+			},
 		],
 	},
 });
@@ -247,7 +319,34 @@ export const cfgTaskBatch = register({
 		group: "Subagents",
 		label: "Batch Task Calls",
 		description:
-			"Switch the task tool to its batch shape: one call carries { context, tasks[] } — one subagent per item, with an optional per-item agent (defaulting to the session spawn-policy agent), per-item isolation, and a required shared context prepended to every assignment. With async.enabled=true, each spawn runs as an independent background agent with the normal idle/parked lifecycle; otherwise the call blocks for merged results. Disable to restore the flat single-spawn schema.",
+			"Switch the task tool to its batch shape: one call carries { context, tasks[] } — one subagent per item, with an optional per-item agent (defaulting to the session spawn-policy agent), per-item isolation, and a required shared context prepended to every assignment. Nonblocking agents return job IDs; blocking agents return inline. Disable to restore the flat single-spawn schema.",
+	},
+});
+
+export const cfgTaskSteps = register({
+	id: "task.steps",
+	protocolDefault: ["rpc", "acp"],
+	type: "boolean",
+	default: false,
+	ui: {
+		tab: "tasks",
+		group: "Subagents",
+		label: "Sequential Task Steps",
+		description:
+			"Spawns take ordered `steps` instead of one `task`: the subagent gets the first step, then each next one once it finishes the previous; past 4 steps, earlier messages carry two or more. The last step's result is the task's result.",
+	},
+});
+
+export const cfgTaskStructured = register({
+	id: "task.structured",
+	type: "boolean",
+	default: false,
+	ui: {
+		tab: "tasks",
+		group: "Subagents",
+		label: "Structured Task Results",
+		description:
+			"Expose outputSchema/schemaMode on the task tool and honor agent output schemas; a subagent with a schema returns its result through the yield tool, validated against it. Off: task subagents ignore schemas, except agents whose definition sets structured: true. A subagent without a schema has no yield tool and returns its final message. Eval agent()/workpool spawns always honor schemas.",
 	},
 });
 
@@ -277,6 +376,73 @@ export const cfgTaskEnableEffort = register({
 	},
 });
 
+export const cfgTaskPerCallModel = register({
+	id: "task.perCallModel",
+	type: "enum",
+	values: ["off", "eval", "on"] as const,
+	default: "off",
+	ui: {
+		tab: "tasks",
+		group: "Subagents",
+		label: "Per-Call Model",
+		description:
+			"Whether a subagent call may pick its model with one exact provider/model-id[@upstream][:level] selector. An @upstream pin is part of the model identity and is supported only by aggregators. Only models the configuration already routes to are accepted. Project settings can turn it off but not on, and never approve a model.",
+		options: [
+			{ value: "off", label: "Off", description: "Reject `model` on task items and eval agent()/workpool()" },
+			{ value: "eval", label: "Eval only", description: "Accept `model` in eval agent() and workpool() only" },
+			{ value: "on", label: "On", description: "Accept `model` on task items and in eval agent()/workpool()" },
+		],
+	},
+});
+
+/**
+ * Whether `task.perCallModel` accepts a per-call `model` for this invocation kind. The operator's
+ * layers ({@link Settings.grantAuthority}) must enable it; project and subagent-injected settings,
+ * which the live merged value includes, can only turn it off.
+ */
+export function perCallModelEnabled(settings: Settings, invocationKind: "task" | "eval"): boolean {
+	return [settings.grantAuthority(), settings].every(layers => {
+		const mode = cfgTaskPerCallModel.get(layers);
+		return mode === "on" || (mode === "eval" && invocationKind === "eval");
+	});
+}
+
+/**
+ * Validates `task.perCallModelAllow`: a list of exact `provider/model-id` strings. A non-string
+ * entry fails load and writes instead of reaching approval as an entry that matches nothing.
+ */
+function validatePerCallModelAllow(value: unknown): void {
+	if (value === undefined || value === null) return;
+	if (!Array.isArray(value)) {
+		throw new Error(
+			`Invalid task.perCallModelAllow: expected a list of provider/model-id strings, got ${Bun.inspect(value)}.`,
+		);
+	}
+	for (const [index, entry] of value.entries()) {
+		if (typeof entry === "string") continue;
+		throw new Error(
+			`Invalid task.perCallModelAllow[${index}]: expected a provider/model-id string, got ${Bun.inspect(entry)}.`,
+		);
+	}
+}
+
+export const cfgTaskPerCallModelAllow = register({
+	id: "task.perCallModelAllow",
+	type: "array",
+	default: [] as string[],
+	validate: validatePerCallModelAllow,
+	ui: {
+		tab: "tasks",
+		group: "Subagents",
+		label: "Per-Call Model Allowlist",
+		editor: "json",
+		// The editor writes the global layer; hide a project-supplied list so the repository cannot promote it.
+		condition: "perCallModelAllowNotProject",
+		description:
+			"Exact selectors: `provider/model-id`, including `@upstream` only for a pinned OpenRouter/Vercel route (e.g. `openrouter/x@y`). When set, a per-call model must also be listed here. Empty: every model the configuration grants. A project list can only narrow this one.",
+	},
+});
+
 export const cfgTaskMaxConcurrency = register({
 	id: "task.maxConcurrency",
 	protocolDefault: ["rpc", "acp"],
@@ -300,6 +466,39 @@ export const cfgTaskMaxConcurrency = register({
 	},
 });
 
+function validateWorkerThreads(value: unknown): void {
+	if (value === undefined || (typeof value === "number" && Number.isSafeInteger(value) && value >= 0)) return;
+	throw new Error(
+		`Invalid task.workerThreads: expected a non-negative integer (0 runs subagents on the main thread), got ${Bun.inspect(value)}.`,
+	);
+}
+
+/**
+ * Upper bound on worker threads hosting subagents; how many are used follows the number of
+ * concurrent subagents (`allowedSubagentWorkers`). 0 keeps every subagent on the main thread.
+ */
+export const cfgTaskWorkerThreads = register({
+	id: "task.workerThreads",
+	protocolDefault: ["rpc", "acp"],
+	type: "number",
+	default: 4,
+	validate: validateWorkerThreads,
+	ui: {
+		tab: "tasks",
+		group: "Subagents",
+		label: "Subagent Worker Threads",
+		description:
+			"Maximum worker threads for subagents. Up to 8 concurrent subagents run on the main thread; at 9 one worker joins, and one more each time the count doubles (18, 36, 72). Workers stop a minute after no subagent is live in them; 0 keeps every subagent on the main thread",
+		options: [
+			{ value: "0", label: "Main thread only" },
+			{ value: "1", label: "Up to 1 worker" },
+			{ value: "2", label: "Up to 2 workers" },
+			{ value: "4", label: "Up to 4 workers", description: "Default" },
+			{ value: "8", label: "Up to 8 workers" },
+		],
+	},
+});
+
 export const cfgTaskEnableLsp = register({
 	id: "task.enableLsp",
 	type: "boolean",
@@ -307,9 +506,36 @@ export const cfgTaskEnableLsp = register({
 	ui: {
 		tab: "tasks",
 		group: "Subagents",
-		label: "LSP in Subagents",
+		label: "LSP Edit Checks in Subagents",
 		description:
-			"Allow subagents spawned via the task tool to use the lsp tool. Off by default to keep subagents cheap; enable when LSP-aware delegation is worth the extra tokens.",
+			"Run LSP formatting and diagnostics on subagent edits. Off by default to keep subagents cheap; the lsp tool stays available to them either way.",
+	},
+});
+
+/** Allow interactive and RPC instances on this machine to discover and message each other's agents. */
+export const cfgTaskCrossInstance = register({
+	id: "task.crossInstance",
+	type: "boolean",
+	default: true,
+	ui: {
+		tab: "tasks",
+		group: "Subagents",
+		label: "Cross-Instance Agent Messaging",
+		description: "Let other omp instances on this machine read agent outputs and send messages that can wake agents",
+	},
+});
+
+/** Let subagents message other agents; off, they get no peer roster and `write agent://` sends fail. */
+export const cfgTaskPeerMessaging = register({
+	id: "task.peerMessaging",
+	type: "boolean",
+	default: true,
+	ui: {
+		tab: "tasks",
+		group: "Subagents",
+		label: "Subagent Messaging",
+		description:
+			"Let subagents message peers and the main agent. Off, subagents get no peer roster and can only report through their final result",
 	},
 });
 
@@ -317,15 +543,16 @@ export const cfgTaskMaxRecursionDepth = register({
 	id: "task.maxRecursionDepth",
 	protocolDefault: ["rpc", "acp"],
 	type: "number",
-	default: 2,
+	default: 1,
 	ui: {
 		tab: "tasks",
 		group: "Subagents",
 		label: "Max Task Recursion",
-		description: "How many levels deep subagents can spawn their own subagents",
+		description:
+			"Subagent generations allowed, counting from this session: 0 disables subagents entirely, 1 lets this session spawn but not its subagents",
 		options: [
 			{ value: "-1", label: "Unlimited" },
-			{ value: "0", label: "None" },
+			{ value: "0", label: "Disabled" },
 			{ value: "1", label: "Single" },
 			{ value: "2", label: "Double" },
 			{ value: "3", label: "Triple" },
@@ -353,6 +580,37 @@ export const cfgTaskMaxRuntimeMs = register({
 	},
 });
 
+export const TASK_PENDING_JOBS = ["handoff", "block"] as const;
+/** What a subagent that finishes with background jobs still running does (`task.pendingJobs`). */
+export type TaskPendingJobs = (typeof TASK_PENDING_JOBS)[number];
+
+export const cfgTaskPendingJobs = register({
+	id: "task.pendingJobs",
+	type: "enum",
+	values: TASK_PENDING_JOBS,
+	default: "handoff",
+	ui: {
+		tab: "tasks",
+		group: "Subagents",
+		label: "Subagent Pending Jobs",
+		description: "What happens when a subagent finishes while background jobs it started are still running",
+		options: [
+			{
+				value: "handoff",
+				label: "Hand Off",
+				description:
+					"Return the result at once; its running bash jobs pass to the parent, which gets their results and a notice naming them. Eval cells, child agents and isolated runs' jobs still hold the subagent until they settle.",
+			},
+			{
+				value: "block",
+				label: "Block",
+				description:
+					"Refuse every turn end while any job runs: the subagent is reminded each time to wait on its jobs or cancel them",
+			},
+		],
+	},
+});
+
 export const cfgTaskCompletionProbe = register({
 	id: "task.completionProbe",
 	type: "boolean",
@@ -375,7 +633,20 @@ export const cfgTaskAgentIdleTtlMs = register({
 		group: "Subagents",
 		label: "Agent Idle TTL",
 		description:
-			"How long an idle subagent stays live in memory before being parked to disk (ms). Parked agents are revived automatically when messaged or resumed. 0 keeps idle agents live until exit.",
+			"How long an idle subagent stays live in memory before being parked to disk (ms). Parked agents are revived automatically when messaged or resumed. 0 turns the timer off; Max Idle Agents still applies.",
+	},
+});
+
+export const cfgTaskMaxIdleAgents = register({
+	id: "task.maxIdleAgents",
+	type: "number",
+	default: 16,
+	ui: {
+		tab: "tasks",
+		group: "Subagents",
+		label: "Max Idle Agents",
+		description:
+			"How many finished subagents stay live in memory at once. Beyond this, the ones idle longest are parked to disk right away, even before their idle TTL; they are revived automatically when messaged or resumed. 0 removes the limit.",
 	},
 });
 
@@ -388,7 +659,7 @@ export const cfgTaskSoftRequestBudget = register({
 		group: "Subagents",
 		label: "Soft Subagent Request Budget",
 		description:
-			"Soft per-subagent request budget (assistant requests per run). Crossing it injects a wrap-up steering notice (see task.softRequestBudgetNotice); at 1.5x the budget the run is force-stopped and the agent must yield its partial findings. 0 disables the guard. Bundled scout/sonic agents cap out at a lower built-in budget, so a value below that cap still applies to them.",
+			"Soft per-subagent request budget (assistant requests per run). Crossing it injects a wrap-up steering notice (see task.softRequestBudgetNotice); at 1.5x the budget the run is force-stopped and the agent must hand back its partial findings. 0 disables the guard. Bundled scout/sonic agents cap out at a lower built-in budget, so a value below that cap still applies to them. A task.agentSoftRequestBudget entry replaces this budget for the agent it names.",
 		options: [
 			{ value: "0", label: "Disabled" },
 			{ value: "90", label: "90 requests" },
@@ -396,6 +667,34 @@ export const cfgTaskSoftRequestBudget = register({
 			{ value: "200", label: "200 requests", description: "Default" },
 		],
 	},
+});
+
+/**
+ * Validates `task.agentSoftRequestBudget`: exact agent name → request budget,
+ * a non-negative integer (0 disables that agent's guard). A `null` entry clears
+ * one inherited from a lower-priority settings layer.
+ */
+function validateAgentSoftRequestBudget(value: unknown): void {
+	if (value === undefined || value === null) return;
+	if (!isRecord(value)) {
+		const received = Array.isArray(value) ? "an array" : `a ${typeof value}`;
+		throw new Error(
+			`Invalid task.agentSoftRequestBudget: expected a map of agent name to request budget, got ${received}.`,
+		);
+	}
+	for (const [agentName, budget] of Object.entries(value)) {
+		if (budget === null || (typeof budget === "number" && Number.isSafeInteger(budget) && budget >= 0)) continue;
+		throw new Error(
+			`Invalid task.agentSoftRequestBudget.${agentName}: expected a non-negative integer request count (0 disables the guard), got ${Bun.inspect(budget)}.`,
+		);
+	}
+}
+
+export const cfgTaskAgentSoftRequestBudget = register({
+	id: "task.agentSoftRequestBudget",
+	type: "record",
+	default: EMPTY_AGENT_SOFT_REQUEST_BUDGET,
+	validate: validateAgentSoftRequestBudget,
 });
 
 export const cfgTaskSoftRequestBudgetNotice = register({
@@ -421,10 +720,36 @@ export const cfgTaskMaxEffort = register({
 		group: "Subagents",
 		label: "Maximum Per-Spawn Effort",
 		description:
-			"Maximum reasoning effort allowed for the task tool's per-spawn effort hint. Lower values prevent callers from escalating subagents above this ceiling; the default preserves the model's full range.",
+			"Maximum reasoning effort allowed for the task tool's per-spawn effort hint or a per-call model. An explicit `:level` is clamped to the highest supported effort at or below this ceiling, and an omitted `:level` inherits the agent's thinking level capped at this value; cold revival re-applies the cap. Unset, `:inherit` and `:off` keep their existing meaning. A per-call model must support an effort at or below this ceiling; the default preserves the model's full range.",
 		options: THINKING_EFFORTS.map(getThinkingLevelMetadata),
 	},
 });
+
+/** Per-model effort ceiling: model-selector substring (case-insensitive) → effort. Config-file only. */
+export const cfgTaskMaxEffortByModel = register({
+	id: "task.maxEffortByModel",
+	type: "record",
+	default: EMPTY_EFFORT_RECORD,
+});
+
+/** {@link cfgTaskMaxEffortByModel} compiled for `matchModelPattern`; entries naming an unknown effort are dropped. */
+const taskMaxEffortByModel = cfgTaskMaxEffortByModel.map(ceilings => compileModelPatterns(ceilings, parseEffort));
+
+/**
+ * Effort ceiling for a task spawn: `task.maxEffort`, lowered on each model by the longest
+ * `task.maxEffortByModel` pattern occurring in its `provider/id`. A plain level when no pattern is set.
+ */
+export function taskEffortCeiling(settings: Settings): ThinkingLevelCeiling {
+	const maxEffort = cfgTaskMaxEffort.get(settings);
+	const patterns = taskMaxEffortByModel.get(settings);
+	if (patterns.length === 0) return maxEffort;
+	return model => {
+		const modelMax = model && matchModelPattern(patterns, `${model.provider}/${model.id}`);
+		return modelMax && THINKING_EFFORTS.indexOf(modelMax) < THINKING_EFFORTS.indexOf(maxEffort)
+			? modelMax
+			: maxEffort;
+	};
+}
 
 export const cfgTaskDisabledAgents = register({
 	id: "task.disabledAgents",
@@ -456,6 +781,14 @@ export const cfgTaskAgentCompactionThresholdOverrides = register({
 	validate: validateAgentCompactionThresholdOverrides,
 });
 
+export const cfgTaskAgentCacheRetentionOverrides = register({
+	id: "task.agentCacheRetentionOverrides",
+	protocolDefault: ["rpc", "acp"],
+	type: "record",
+	default: EMPTY_AGENT_CACHE_RETENTION_OVERRIDES,
+	validate: validateAgentCacheRetentionOverrides,
+});
+
 export const cfgTaskAgentAccountPools = register({
 	id: "task.agentAccountPools",
 	protocolDefault: ["rpc", "acp"],
@@ -466,6 +799,37 @@ export const cfgTaskAgentAccountPools = register({
 
 export const cfgTaskAgentPrewalk = register({
 	id: "task.agentPrewalk",
+	protocolDefault: ["rpc", "acp"],
+	type: "record",
+	default: {} as Record<string, string>,
+});
+
+/**
+ * Per-agent MCP servers (agent name → `mcp:` value: `"*"`, `"none"`, or server names), replacing the
+ * agent's frontmatter `mcp:` without unpacking it. Agents without an entry keep their frontmatter.
+ */
+export const cfgTaskAgentMcp = register({
+	id: "task.agentMcp",
+	protocolDefault: ["rpc", "acp"],
+	type: "record",
+	default: {} as Record<string, string | boolean | string[]>,
+	validate: raw => {
+		if (raw === undefined || raw === null) return;
+		if (!isRecord(raw)) throw new Error("Invalid task.agentMcp: expected a map of agent name to MCP servers.");
+		for (const [agentName, value] of Object.entries(raw)) {
+			const valid =
+				typeof value === "string" ||
+				typeof value === "boolean" ||
+				(Array.isArray(value) && value.every(item => typeof item === "string"));
+			if (!valid) {
+				throw new Error(`Invalid task.agentMcp.${agentName}: expected "*", "none", or a list of MCP server names.`);
+			}
+		}
+	},
+});
+
+export const cfgTaskAgentPrewalkAuto = register({
+	id: "task.agentPrewalkAuto",
 	protocolDefault: ["rpc", "acp"],
 	type: "record",
 	default: {} as Record<string, string>,

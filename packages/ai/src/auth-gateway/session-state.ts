@@ -86,6 +86,12 @@ export interface AuthGatewaySessionStateRequest {
 	 * resolves a sibling credential.
 	 */
 	account: string;
+	/**
+	 * Name of the scoped gateway client that sent the request, if any. A
+	 * client's conversations never share retained state with another client's,
+	 * or with unscoped traffic, even when their keys or histories match.
+	 */
+	client?: string;
 }
 
 interface RetainedSession {
@@ -161,6 +167,14 @@ function closeSessionState(
  * `sessionId` today.
  */
 function sessionKeys(request: AuthGatewaySessionStateRequest): string[] {
+	const keys = conversationKeys(request);
+	const { client } = request;
+	// Scoped keys get their own leading tag, so none can equal an unscoped one.
+	return client === undefined ? keys : keys.map(key => `s\u0000${client}\u0000${key}`);
+}
+
+/** {@link sessionKeys} of one conversation, before any client scope. */
+function conversationKeys(request: AuthGatewaySessionStateRequest): string[] {
 	const { model } = request;
 	const scope = `${model.provider}\u0000${model.id}`;
 	if (request.clientKey !== undefined) return [`c\u0000${scope}\u0000${request.clientKey}`];
@@ -190,7 +204,7 @@ function sessionKeys(request: AuthGatewaySessionStateRequest): string[] {
  * fields are serialized on their own, so two histories hash alike exactly when
  * their role + content serialize alike.
  */
-function hashMessage(message: Message, seed: number | bigint): number | bigint {
+function hashMessage(message: Message, seed: bigint): bigint {
 	let hash = Bun.hash(message.role, seed);
 	const { content } = message;
 	if (typeof content === "string") return Bun.hash(content, hash);
@@ -254,8 +268,8 @@ export class AuthGatewaySessionStateStore {
 	 * Keyed by provider + model + conversation (see {@link sessionKeys}). A
 	 * client is free to reuse one session id across models, and the coarsest
 	 * provider entries do not separate models themselves (`openai-responses`
-	 * keys its strict-tools / history-replay record by provider alone,
-	 * Antigravity by a single constant), so the model belongs in the key here.
+	 * keys its strict-tools / history-replay record by provider alone), so the
+	 * model belongs in the key here.
 	 * Endpoint is deliberately absent: every provider whose learning is
 	 * endpoint-specific already sub-keys it internally
 	 * (`anthropic-messages:${baseUrl}\0${modelId}`,

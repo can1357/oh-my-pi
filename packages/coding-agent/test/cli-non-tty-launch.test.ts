@@ -1,4 +1,4 @@
-import { describe, expect, it } from "bun:test";
+import { expect, it } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { TempDir } from "@oh-my-pi/pi-utils";
@@ -10,6 +10,10 @@ import { TempDir } from "@oh-my-pi/pi-utils";
 const repoRoot = path.resolve(import.meta.dir, "../../..");
 const cliEntry = path.join(repoRoot, "packages/coding-agent/src/cli.ts");
 const TTY_ERROR = "interactive mode requires a terminal";
+const NOT_A_TTY = `Error: ${TTY_ERROR}, but stdin is not a TTY.`;
+const BAD_MODE = 'Error: Invalid --mode value: "bogus"';
+const BAD_THINKING = 'Error: Invalid --thinking value: "bogus"';
+const NO_UI = "--no-ui requires --mode rpc";
 const NO_API_KEY = "No API key found for anthropic.";
 const MODEL_ARGS = ["--provider", "anthropic", "--model", "claude-sonnet-4-5"];
 
@@ -40,6 +44,8 @@ async function launchWithoutTerminal(
 		NO_COLOR: "1",
 		// CI can run on EC2 even when no credential variables are inherited.
 		AWS_EC2_METADATA_DISABLED: "true",
+		// Test runtime: keeps the child off the OS keychain.
+		PI_TEST_RUNTIME: "1",
 	};
 	const discoveryArgs = extensionDiscovery ? [] : ["--no-extensions"];
 	const proc = Bun.spawn([process.execPath, cliEntry, "--no-session", ...discoveryArgs, ...MODEL_ARGS, ...args], {
@@ -69,174 +75,143 @@ async function writeFlagExtension(
 	const extensionPath = tempDir.join(`${name}-extension.ts`);
 	await Bun.write(
 		extensionPath,
-		[
-			"export default function (pi) {",
-			`\tpi.registerFlag(${JSON.stringify(name)}, { type: ${JSON.stringify(type)} });`,
-			"\tlet reported = false;",
-			"\tconst report = () => {",
-			"\t\tif (reported) return;",
-			"\t\treported = true;",
-			`\t\tprocess.stderr.write("EXT_FLAG=" + pi.getFlag(${JSON.stringify(name)}) + "\\n");`,
-			"\t};",
-			'\tpi.on("session_start", report);',
-			'\tprocess.once("exit", report);',
-			"}",
-		].join("\n"),
+		`export default function (pi) {
+			pi.registerFlag(${JSON.stringify(name)}, { type: ${JSON.stringify(type)} });
+			let reported = false;
+			const report = () => {
+				if (reported) return;
+				reported = true;
+				process.stderr.write("EXT_FLAG=" + pi.getFlag(${JSON.stringify(name)}) + "\\n");
+			};
+			pi.on("session_start", report);
+			process.once("exit", report);
+		}`,
 	);
 	return extensionPath;
 }
 
-// Each case cold-starts the CLI graph in a child process; the budget covers that transpile.
-describe("launch without a terminal on stdin", () => {
-	it("fails a bare launch with a usage error and exit 2", async () => {
-		using tempDir = TempDir.createSync("@omp-non-tty-bare-");
-		const run = await launchWithoutTerminal(tempDir, []);
+interface LaunchCase {
+	name: string;
+	args: string[];
+	code: number;
+	includes?: string[];
+	excludes?: string[];
+	extension?: [string, ("string" | "boolean")?];
+	flagReport?: string;
+	discovery?: boolean;
+	stdout?: "empty" | "ready" | "no export";
+}
 
-		expect(run.exitCode, run.stderr).toBe(2);
-		expect(run.stderr).toContain(`Error: ${TTY_ERROR}, but stdin is not a TTY.`);
-		expect(run.stdout).toBe("");
-	}, 30_000);
+const cases: LaunchCase[] = [
+	{ name: "bare launch", args: [], code: 2, includes: [NOT_A_TTY], stdout: "empty" },
+	{ name: "prompt runs headless", args: ["say ok"], code: 1, includes: [NO_API_KEY], excludes: [TTY_ERROR] },
+	{ name: "invalid mode", args: ["--mode", "bogus"], code: 2, includes: [BAD_MODE], excludes: [TTY_ERROR] },
+	{
+		name: "extension-owned mode",
+		args: ["--mode", "compact"],
+		extension: ["mode"],
+		code: 2,
+		includes: [NOT_A_TTY],
+		excludes: ["Invalid --mode value"],
+		flagReport: "compact",
+	},
+	{
+		name: "extension flag value is not a prompt",
+		args: ["--spawn-peer", "reviewer"],
+		extension: ["spawn-peer"],
+		code: 2,
+		includes: [NOT_A_TTY],
+		excludes: [NO_API_KEY],
+		flagReport: "reviewer",
+	},
+	{
+		name: "file-looking flag stays data and binds once",
+		args: ["--spawn-peer", "@missing.md", "say ok"],
+		extension: ["spawn-peer"],
+		code: 1,
+		includes: [NO_API_KEY],
+		excludes: [TTY_ERROR],
+		flagReport: "@missing.md",
+	},
+	{
+		name: "boolean extension flag leaves a prompt",
+		args: ["--mode", "compact"],
+		extension: ["mode", "boolean"],
+		code: 1,
+		includes: [NO_API_KEY],
+		excludes: [TTY_ERROR, "Invalid --mode value"],
+		flagReport: "true",
+	},
+	{
+		name: "RPC UI accepts --no-ui",
+		args: ["--mode", "rpc-ui", "--no-ui"],
+		code: 0,
+		excludes: [NO_UI],
+		stdout: "ready",
+	},
+	{
+		name: "invalid mode precedes --no-ui guard",
+		args: ["--mode", "bogus", "--no-ui"],
+		code: 2,
+		includes: [BAD_MODE],
+		excludes: [NO_UI],
+	},
+	{ name: "JSON mode rejects --no-ui", args: ["--mode", "json", "--no-ui"], code: 1, includes: [NO_UI] },
+	{
+		name: "ACP rejects invalid thinking with discovery off",
+		args: ["--mode", "acp", "--thinking", "bogus"],
+		code: 2,
+		includes: [BAD_THINKING],
+		stdout: "empty",
+	},
+	{
+		name: "ACP does not bind explicit extensions at startup",
+		args: ["--mode", "acp", "--thinking", "bogus"],
+		extension: ["thinking"],
+		code: 0,
+		excludes: ["Invalid --thinking value", "EXT_FLAG="],
+	},
+	{
+		name: "ACP defers extension flags to session cwd discovery",
+		args: ["--mode", "acp", "--thinking", "bespoke"],
+		discovery: true,
+		code: 0,
+		excludes: ["Invalid --thinking value"],
+	},
+	{
+		name: "export validates thinking first",
+		args: ["--export", "missing.jsonl", "--thinking", "bogus"],
+		code: 2,
+		includes: [BAD_THINKING],
+		stdout: "no export",
+	},
+];
 
-	it("runs a prompt argument headless in print mode instead of the TUI", async () => {
-		using tempDir = TempDir.createSync("@omp-non-tty-prompt-");
-		const run = await launchWithoutTerminal(tempDir, ["say ok"]);
-
-		expect(run.stderr).not.toContain(TTY_ERROR);
-		expect(run.stderr).toContain(NO_API_KEY);
-		expect(run.exitCode, run.stderr).toBe(1);
-	}, 30_000);
-
-	it("reports an invalid enum value before the terminal requirement", async () => {
-		using tempDir = TempDir.createSync("@omp-non-tty-bad-mode-");
-		const run = await launchWithoutTerminal(tempDir, ["--mode", "bogus"]);
-
-		expect(run.exitCode, run.stderr).toBe(2);
-		expect(run.stderr).toContain('Error: Invalid --mode value: "bogus"');
-		expect(run.stderr).not.toContain(TTY_ERROR);
-	}, 30_000);
-
-	it("delivers an extension-owned --mode before failing on the missing terminal", async () => {
-		using tempDir = TempDir.createSync("@omp-non-tty-ext-mode-");
-		const extensionPath = await writeFlagExtension(tempDir, "mode");
-		const run = await launchWithoutTerminal(tempDir, ["-e", extensionPath, "--mode", "compact"]);
-
-		expect(run.exitCode, run.stderr).toBe(2);
-		expect(run.stderr).not.toContain("Invalid --mode value");
-		expect(run.stderr).toContain(`Error: ${TTY_ERROR}, but stdin is not a TTY.`);
-		expect(run.stderr).toContain("EXT_FLAG=compact");
-	}, 30_000);
-
-	it("treats an extension flag value as a flag value, not a prompt, on a bare launch", async () => {
-		using tempDir = TempDir.createSync("@omp-non-tty-ext-value-");
-		const extensionPath = await writeFlagExtension(tempDir, "spawn-peer");
-		const run = await launchWithoutTerminal(tempDir, ["-e", extensionPath, "--spawn-peer", "reviewer"]);
-
-		expect(run.exitCode, run.stderr).toBe(2);
-		expect(run.stderr).toContain(`Error: ${TTY_ERROR}, but stdin is not a TTY.`);
-		expect(run.stderr).not.toContain(NO_API_KEY);
-		expect(run.stderr).toContain("EXT_FLAG=reviewer");
-	}, 30_000);
-
-	it("still runs a real prompt after an extension flag value in print mode", async () => {
-		using tempDir = TempDir.createSync("@omp-non-tty-ext-prompt-");
-		const extensionPath = await writeFlagExtension(tempDir, "spawn-peer");
-		const run = await launchWithoutTerminal(tempDir, ["-e", extensionPath, "--spawn-peer", "reviewer", "say ok"]);
-
-		expect(run.stderr).not.toContain(TTY_ERROR);
-		expect(run.stderr).toContain(NO_API_KEY);
-		expect(run.exitCode, run.stderr).toBe(1);
-	}, 30_000);
-
-	it("runs the prompt a boolean extension flag shadowing --mode leaves behind", async () => {
-		// Bootstrap reads `--mode compact` as an invalid built-in mode; with the
-		// extension's boolean `mode`, `compact` is the prompt.
-		using tempDir = TempDir.createSync("@omp-non-tty-ext-bool-");
-		const extensionPath = await writeFlagExtension(tempDir, "mode", "boolean");
-		const run = await launchWithoutTerminal(tempDir, ["-e", extensionPath, "--mode", "compact"]);
-
-		expect(run.stderr).not.toContain(TTY_ERROR);
-		expect(run.stderr).not.toContain("Invalid --mode value");
-		expect(run.stderr).toContain(NO_API_KEY);
-		expect(run.stderr).toContain("EXT_FLAG=true");
-		expect(run.exitCode, run.stderr).toBe(1);
-	}, 30_000);
-});
-
-describe("mode-dependent guards defer to flag-value errors", () => {
-	it("starts rpc-ui with headless extensions instead of rejecting --no-ui", async () => {
-		using tempDir = TempDir.createSync("@omp-no-ui-rpc-ui-");
-		const run = await launchWithoutTerminal(tempDir, ["--mode", "rpc-ui", "--no-ui"]);
-
-		expect(run.stderr).not.toContain("--no-ui requires --mode rpc");
-		expect(run.exitCode, run.stderr).toBe(0);
-		expect(
-			run.stdout
-				.split("\n")
-				.filter(Boolean)
-				.map(line => JSON.parse(line)),
-		).toContainEqual(expect.objectContaining({ type: "ready" }));
-	}, 30_000);
-
-	it("reports an invalid --mode (exit 2) before judging --no-ui against it", async () => {
-		using tempDir = TempDir.createSync("@omp-no-ui-bad-mode-");
-		const run = await launchWithoutTerminal(tempDir, ["--mode", "bogus", "--no-ui"]);
-
-		expect(run.exitCode, run.stderr).toBe(2);
-		expect(run.stderr).toContain('Error: Invalid --mode value: "bogus"');
-		expect(run.stderr).not.toContain("--no-ui requires --mode rpc");
-	}, 30_000);
-
-	it("still rejects --no-ui outside rpc mode when the flags are otherwise valid", async () => {
-		using tempDir = TempDir.createSync("@omp-no-ui-text-");
-		const run = await launchWithoutTerminal(tempDir, ["--mode", "json", "--no-ui"]);
-
-		expect(run.exitCode, run.stderr).toBe(1);
-		expect(run.stderr).toContain("Error: --no-ui requires --mode rpc");
-	}, 30_000);
-});
-
-describe("ACP launch flag validation", () => {
-	it("fails an invalid --thinking before serving when no session can load an extension", async () => {
-		using tempDir = TempDir.createSync("@omp-acp-bad-thinking-");
-		const run = await launchWithoutTerminal(tempDir, ["--mode", "acp", "--thinking", "bogus"]);
-
-		expect(run.exitCode, run.stderr).toBe(2);
-		expect(run.stderr).toContain('Error: Invalid --thinking value: "bogus"');
-		expect(run.stdout).toBe("");
-	}, 30_000);
-
-	it("serves without binding an explicit extension that may own the rejected flag", async () => {
-		using tempDir = TempDir.createSync("@omp-acp-ext-thinking-");
-		const extensionPath = await writeFlagExtension(tempDir, "thinking");
-		// Closed stdin ends the ACP transport right after startup, so a served launch exits 0.
-		const run = await launchWithoutTerminal(tempDir, ["-e", extensionPath, "--mode", "acp", "--thinking", "bogus"]);
-
-		expect(run.stderr).not.toContain("Invalid --thinking value");
-		expect(run.exitCode, run.stderr).toBe(0);
-		// The extension reports at exit only if its factory ran: no session opened,
-		// so validation must not have bound it either.
-		expect(run.stderr).not.toContain("EXT_FLAG=");
-	}, 30_000);
-
-	it("leaves the verdict to each session/new when discovery can load per-cwd extensions", async () => {
-		// A session cwd's own extension may own `--thinking`; the launch cwd cannot rule it out.
-		using tempDir = TempDir.createSync("@omp-acp-discovery-thinking-");
-		const run = await launchWithoutTerminal(tempDir, ["--mode", "acp", "--thinking", "bespoke"], {
-			extensionDiscovery: true,
-		});
-
-		expect(run.stderr).not.toContain("Invalid --thinking value");
-		expect(run.exitCode, run.stderr).toBe(0);
-	}, 30_000);
-});
-
-describe("--export flag validation", () => {
-	it("reports an invalid enum value instead of exporting", async () => {
-		using tempDir = TempDir.createSync("@omp-export-bad-thinking-");
-		const run = await launchWithoutTerminal(tempDir, ["--export", "missing.jsonl", "--thinking", "bogus"]);
-
-		expect(run.exitCode, run.stderr).toBe(2);
-		expect(run.stderr).toContain('Error: Invalid --thinking value: "bogus"');
-		expect(run.stdout).not.toContain("Exported to:");
-	}, 30_000);
-});
+// Each case cold-starts the CLI graph in a child process.
+for (const fixture of cases) {
+	it(
+		fixture.name,
+		async () => {
+			using tmp = TempDir.createSync("omp-non-tty-");
+			const extension = fixture.extension ? ["-e", await writeFlagExtension(tmp, ...fixture.extension)] : [];
+			const { exitCode, stdout, stderr } = await launchWithoutTerminal(tmp, [...extension, ...fixture.args], {
+				extensionDiscovery: fixture.discovery,
+			});
+			expect(exitCode, stderr).toBe(fixture.code);
+			for (const text of fixture.includes ?? []) expect(stderr).toContain(text);
+			for (const text of fixture.excludes ?? []) expect(stderr).not.toContain(text);
+			if (fixture.flagReport !== undefined)
+				expect(stderr.match(/^EXT_FLAG=.*$/gm)).toEqual([`EXT_FLAG=${fixture.flagReport}`]);
+			if (fixture.stdout === "empty") expect(stdout).toBe("");
+			if (fixture.stdout === "no export") expect(stdout).not.toContain("Exported to:");
+			if (fixture.stdout === "ready") {
+				const records = stdout
+					.trim()
+					.split("\n")
+					.map(line => JSON.parse(line));
+				expect(records).toContainEqual(expect.objectContaining({ type: "ready" }));
+			}
+		},
+		30_000,
+	);
+}

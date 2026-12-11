@@ -1,27 +1,8 @@
-import { describe, expect, it, vi } from "bun:test";
-import { getProviderDefinition } from "@oh-my-pi/pi-ai/registry/registry";
-import type { FetchImpl } from "@oh-my-pi/pi-ai/types";
+import { expect, it } from "bun:test";
+import { expectBearerProbe, loginAttempt } from "./helpers/uai9";
 
-const loginSynthetic = getProviderDefinition("synthetic")!.login!;
-
-describe("synthetic login", () => {
-	it("validates API keys against the models endpoint instead of a deprecated model", async () => {
-		const fetchMock: FetchImpl = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
-			expect(String(input)).toBe("https://api.synthetic.new/openai/v1/models");
-			expect(init?.method).toBe("GET");
-			expect(init?.headers).toEqual({ Authorization: "Bearer sk-synthetic-test" });
-			return new Response(JSON.stringify({ data: [{ id: "hf:zai-org/GLM-5.1" }] }), {
-				status: 200,
-				headers: { "Content-Type": "application/json" },
-			});
-		});
-
-		const apiKey = await loginSynthetic({
-			onPrompt: async () => "sk-synthetic-test",
-			fetch: fetchMock,
-		});
-
-		expect(apiKey).toBe("sk-synthetic-test");
-		expect(fetchMock).toHaveBeenCalledTimes(1);
-	});
+it("validates Synthetic keys through the model listing without requiring model entitlement", async () => {
+	const { login, requests } = loginAttempt("synthetic", " sk-synthetic-test ", () => Response.json({ data: [] }));
+	expect(await login()).toBe("sk-synthetic-test");
+	expectBearerProbe(requests, "https://api.synthetic.new/openai/v1/models", "sk-synthetic-test");
 });

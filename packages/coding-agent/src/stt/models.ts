@@ -1,3 +1,5 @@
+import * as path from "node:path";
+import { getTinyModelsCacheDir } from "@oh-my-pi/pi-utils";
 import type { TinyModelDtype } from "../tiny/dtype";
 
 /**
@@ -6,9 +8,9 @@ import type { TinyModelDtype } from "../tiny/dtype";
  *
  * - `transformers` — a transformers.js / ONNX Whisper repo, loaded by the
  *   `@huggingface/transformers` `automatic-speech-recognition` pipeline.
- * - `sherpa` — a sherpa-onnx (Next-gen Kaldi) offline model, loaded by the
- *   native `sherpa-onnx-node` addon. Used for NVIDIA Parakeet, the Open ASR
- *   Leaderboard accuracy/speed leader.
+ * - `sherpa` — a sherpa-onnx (Next-gen Kaldi) offline or native streaming model,
+ *   loaded by the native `sherpa-onnx-node` addon. Used for the Parakeet-family
+ *   transducers (Fluid Speech Pro, Parakeet), GigaAM, and Nemotron.
  *
  * The worker resolves the spec by key and loads the model lazily (kept warm
  * afterwards). Both engines run inside the hard-killed subprocess worker.
@@ -38,21 +40,35 @@ export interface TransformersSttModelSpec extends SttModelBase {
 	dtype: TinyModelDtype;
 }
 
-/** A sherpa-onnx offline tier (e.g. NeMo Parakeet transducer) loaded natively. */
+/** A sherpa-onnx tier loaded natively, with offline or online recognition. */
 export interface SherpaSttModelSpec extends SttModelBase {
 	engine: "sherpa";
-	/** sherpa-onnx offline model family (e.g. `nemo_transducer`). */
+	/** Recognizer API: offline utterance decoding or native online streaming. */
+	mode: "offline" | "online";
+	/** sherpa-onnx model family (e.g. `nemo_transducer`); empty for automatic detection. */
 	modelType: string;
 	/** Model files (relative to the repo root) fetched into the local cache. */
 	files: { encoder: string; decoder: string; joiner: string; tokens: string };
+	/** ONNX external-data weight files the graphs in `files` load by relative name; fetched alongside them. */
+	externalData: readonly string[];
+	/** Hub commit the files are fetched from (`main` when omitted); pinned files cache under `<repo>/<revision>`. */
+	revision?: string;
+	/** Longest waveform the graph accepts; longer audio decodes in consecutive windows of this length. */
+	maxInputSeconds?: number;
 }
 
 export type SttModelSpec = TransformersSttModelSpec | SherpaSttModelSpec;
 
+/** Local cache directory holding a model's files. */
+export function sttModelCacheDir(spec: SttModelSpec): string {
+	const repoDir = path.join(getTinyModelsCacheDir(), spec.repo);
+	return spec.engine === "sherpa" && spec.revision ? path.join(repoDir, spec.revision) : repoDir;
+}
+
 /**
- * Speech models, ordered light → SoTA. Defaults to {@link DEFAULT_STT_MODEL_KEY}.
- * The Whisper checkpoints run on transformers.js; NVIDIA Parakeet TDT 0.6B v3
- * runs on sherpa-onnx and leads the Open ASR Leaderboard on accuracy and speed.
+ * Speech models. Defaults to the multilingual {@link DEFAULT_STT_MODEL_KEY}.
+ * Whisper uses transformers.js; the Parakeet-family transducers and native
+ * streaming Nemotron use sherpa-onnx.
  */
 export const STT_MODELS = [
 	{
@@ -86,9 +102,29 @@ export const STT_MODELS = [
 		sizeHint: "~600 MB",
 	},
 	{
-		key: "parakeet-tdt-0.6b-v3",
+		key: "fluid-speech-pro",
 		engine: "sherpa",
-		repo: "csukuangfj/sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8",
+		mode: "offline",
+		repo: "FluidVoice-Labs/fluid-speech-pro-onnx",
+		modelType: "nemo_transducer",
+		files: {
+			encoder: "encoder-model.int8.onnx",
+			decoder: "decoder.int8.onnx",
+			joiner: "joiner.int8.onnx",
+			tokens: "vocab.txt",
+		},
+		externalData: ["encoder-model.int8.onnx.data", "decoder.int8.onnx.data", "joiner.int8.onnx.data"],
+		englishOnly: false,
+		label: "Fluid Speech Pro (SoTA)",
+		description:
+			"Fluid Speech Pro 0.63B, 25 European languages. Most accurate open model under 1B; holds up with noise and music in the room. Default.",
+		sizeHint: "~800 MB",
+	},
+	{
+		key: "parakeet-tdt-0.6b-v2",
+		engine: "sherpa",
+		mode: "offline",
+		repo: "csukuangfj/sherpa-onnx-nemo-parakeet-tdt-0.6b-v2-int8",
 		modelType: "nemo_transducer",
 		files: {
 			encoder: "encoder.int8.onnx",
@@ -96,19 +132,60 @@ export const STT_MODELS = [
 			joiner: "joiner.int8.onnx",
 			tokens: "tokens.txt",
 		},
+		externalData: [],
+		englishOnly: true,
+		label: "Parakeet TDT v2 (English)",
+		description: "NVIDIA Parakeet TDT 0.6B v2, English only. Most accurate English dictation at the same speed.",
+		sizeHint: "~650 MB",
+	},
+	{
+		key: "gigaam-multilingual-v2",
+		engine: "sherpa",
+		mode: "offline",
+		repo: "mercxry/sherpa-onnx-gigaam-multilingual-v2-e2e-int8",
+		modelType: "nemo_transducer",
+		files: {
+			encoder: "encoder.int8.onnx",
+			decoder: "decoder.onnx",
+			joiner: "joiner.onnx",
+			tokens: "tokens.txt",
+		},
+		externalData: [],
+		revision: "9a5fe011966fc4a9292e800bd00522a9ebb75de0",
+		maxInputSeconds: 30,
 		englishOnly: false,
-		label: "Parakeet TDT v3 (SoTA)",
+		label: "GigaAM Multilingual v2",
 		description:
-			"NVIDIA Parakeet TDT 0.6B v3, 25 languages. Open ASR Leaderboard leader — best accuracy and far fastest decoding. Default.",
-		sizeHint: "~680 MB",
+			"GigaAM Multilingual v2, 21 languages including Russian, Kazakh, Uzbek, Tatar and other CIS languages. Punctuated, cased output.",
+		sizeHint: "~800 MB",
+	},
+	{
+		key: "nemotron-streaming-en-0.6b",
+		engine: "sherpa",
+		mode: "online",
+		repo: "csukuangfj2/sherpa-onnx-nemotron-speech-streaming-en-0.6b-160ms-int8-2026-04-25",
+		modelType: "",
+		files: {
+			encoder: "encoder.int8.onnx",
+			decoder: "decoder.int8.onnx",
+			joiner: "joiner.int8.onnx",
+			tokens: "tokens.txt",
+		},
+		externalData: [],
+		englishOnly: true,
+		label: "Nemotron 0.6B (live streaming, English)",
+		description:
+			"NVIDIA Nemotron Speech 0.6B, English only. Native streaming recognition with live words while you speak; 160 ms audio chunks.",
+		sizeHint: "~630 MB",
 	},
 ] as const satisfies readonly SttModelSpec[];
 
 /**
- * SoTA default — NVIDIA Parakeet TDT 0.6B v3 (sherpa-onnx). Tops the Open ASR
- * Leaderboard on accuracy while decoding ~20× faster than Whisper large-v3.
+ * SoTA default — Fluid Speech Pro (sherpa-onnx), a post-trained Parakeet TDT
+ * 0.6B v3: #2 open model on the Open ASR Leaderboard and the best under 1B,
+ * decoding dictation dozens of times faster than real time on a CPU.
  */
-export const DEFAULT_STT_MODEL_KEY = "parakeet-tdt-0.6b-v3";
+export const DEFAULT_STT_MODEL_KEY = "fluid-speech-pro";
 
 export type SttModelKey = (typeof STT_MODELS)[number]["key"];
 
@@ -119,7 +196,10 @@ export const STT_MODEL_VALUES = [
 	"whisper-base",
 	"whisper-small",
 	"whisper-large-v3-turbo",
-	"parakeet-tdt-0.6b-v3",
+	"fluid-speech-pro",
+	"parakeet-tdt-0.6b-v2",
+	"gigaam-multilingual-v2",
+	"nemotron-streaming-en-0.6b",
 ] as const satisfies readonly SttModelKey[];
 
 type MissingSttModelValue = Exclude<SttModelKey, (typeof STT_MODEL_VALUES)[number]>;

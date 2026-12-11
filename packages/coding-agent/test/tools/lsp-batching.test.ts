@@ -1,11 +1,18 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
+import type { AgentToolContext } from "@oh-my-pi/pi-agent-core";
+import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
+import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { createLspWritethrough } from "@oh-my-pi/pi-coding-agent/lsp";
-import { FileFormatResult } from "@oh-my-pi/pi-tui/tools/lsp";
+import { FileFormatResult } from "@oh-my-pi/pi-coding-agent/tools/details/lsp";
 import * as lspConfig from "@oh-my-pi/pi-coding-agent/lsp/config";
 import type { LinterClient, ServerConfig } from "@oh-my-pi/pi-coding-agent/lsp/types";
+import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import type { DeferredDiagnosticsEntry, ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { addFileWriteFallback } from "@oh-my-pi/pi-coding-agent/tools/file-write-fallback";
+import { WriteTool } from "@oh-my-pi/pi-coding-agent/tools/write";
 import { TempDir } from "@oh-my-pi/pi-utils";
 
 function createFormatter(format: (filePath: string, content: string) => Promise<string>): ServerConfig {
@@ -25,7 +32,7 @@ describe("createLspWritethrough batching", () => {
 	let tempDir: TempDir;
 
 	beforeEach(() => {
-		tempDir = TempDir.createSync("@omp-lsp-batch-");
+		tempDir = TempDir.createSync("omp-lsp-batch-");
 	});
 
 	afterEach(() => {
@@ -33,178 +40,83 @@ describe("createLspWritethrough batching", () => {
 		tempDir.removeSync();
 	});
 
-	it("defers LSP work until the batch flush", async () => {
-		const loadConfigSpy = vi
-			.spyOn(lspConfig, "loadConfig")
-			.mockReturnValue({ servers: {}, idleTimeoutMs: undefined });
-		const getServersSpy = vi.spyOn(lspConfig, "getServersForFile").mockReturnValue([]);
-		const writethrough = createLspWritethrough(tempDir.path(), { enableFormat: true, enableDiagnostics: true });
+	/** A writethrough over mocked LSP config; `write(name, content, flush?)` joins one batch unless `flush` is undefined. */
+	function batchWriter(servers: Array<[string, ServerConfig]> = [], enableDiagnostics = true) {
+		const loadConfig = vi.spyOn(lspConfig, "loadConfig").mockReturnValue({ servers: {}, idleTimeoutMs: undefined });
+		const getServers = vi.spyOn(lspConfig, "getServersForFile").mockReturnValue(servers);
+		const writethrough = createLspWritethrough(tempDir.path(), { enableFormat: true, enableDiagnostics });
+		const batchId = `batch-${crypto.randomUUID()}`;
+		const file = (name: string) => path.join(tempDir.path(), name);
+		const write = (name: string, content: string, flush?: boolean) =>
+			writethrough(
+				file(name),
+				content,
+				undefined,
+				undefined,
+				flush === undefined ? undefined : { id: batchId, flush },
+			);
+		return { write, file, loadConfig, getServers };
+	}
 
-		const fileA = path.join(tempDir.path(), "a.ts");
-		const fileB = path.join(tempDir.path(), "b.ts");
-		const batchId = `batch-${Date.now()}`;
+	it("defers LSP work until the batch flush, and runs it at once without a batch", async () => {
+		const { write, file, loadConfig, getServers } = batchWriter();
+		expect((await write("a.ts", "const a = 1;\n", false)).finalContent).toBe("const a = 1;\n");
+		expect(getServers).toHaveBeenCalledTimes(0);
+		expect(loadConfig).toHaveBeenCalledTimes(0);
+		expect(await Bun.file(file("a.ts")).text()).toBe("const a = 1;\n");
 
-		const firstResult = await writethrough(fileA, "const a = 1;\n", undefined, undefined, {
-			id: batchId,
-			flush: false,
-		});
+		expect((await write("b.ts", "const b = 2;\n", true)).finalContent).toBe("const b = 2;\n");
+		expect(getServers).toHaveBeenCalledTimes(2);
+		expect(loadConfig).toHaveBeenCalledTimes(1);
+		expect(await Bun.file(file("b.ts")).text()).toBe("const b = 2;\n");
 
-		expect(firstResult.finalContent).toBe("const a = 1;\n");
-		expect(getServersSpy).toHaveBeenCalledTimes(0);
-		expect(loadConfigSpy).toHaveBeenCalledTimes(0);
-		expect(await Bun.file(fileA).text()).toBe("const a = 1;\n");
-
-		const secondResult = await writethrough(fileB, "const b = 2;\n", undefined, undefined, {
-			id: batchId,
-			flush: true,
-		});
-
-		expect(secondResult.finalContent).toBe("const b = 2;\n");
-		expect(getServersSpy).toHaveBeenCalledTimes(2);
-		expect(loadConfigSpy).toHaveBeenCalledTimes(1);
-		expect(await Bun.file(fileA).text()).toBe("const a = 1;\n");
-		expect(await Bun.file(fileB).text()).toBe("const b = 2;\n");
+		expect((await write("single.ts", "const single = true;\n")).finalContent).toBe("const single = true;\n");
+		expect(getServers).toHaveBeenCalledTimes(3);
 	});
 
-	it("preserves a newer external change made before the batch flush", async () => {
-		vi.spyOn(lspConfig, "loadConfig").mockReturnValue({ servers: {}, idleTimeoutMs: undefined });
-		vi.spyOn(lspConfig, "getServersForFile").mockReturnValue([]);
-		const writethrough = createLspWritethrough(tempDir.path(), { enableFormat: true, enableDiagnostics: true });
+	it("keeps external changes and deletions made before the batch flush", async () => {
+		const { write, file } = batchWriter();
+		await write("a.ts", "const value = 'tool';\n", false);
+		await write("gone.ts", "const removed = true;\n", false);
+		await Bun.write(file("a.ts"), "const value = 'external';\n");
+		await Bun.file(file("gone.ts")).unlink();
+		await write("b.ts", "const other = true;\n", true);
 
-		const fileA = path.join(tempDir.path(), "a.ts");
-		const fileB = path.join(tempDir.path(), "b.ts");
-		const batchId = `external-change-${Date.now()}`;
-		await writethrough(fileA, "const value = 'tool';\n", undefined, undefined, {
-			id: batchId,
-			flush: false,
-		});
-
-		await Bun.write(fileA, "const value = 'external';\n");
-		await writethrough(fileB, "const other = true;\n", undefined, undefined, {
-			id: batchId,
-			flush: true,
-		});
-
-		expect(await Bun.file(fileA).text()).toBe("const value = 'external';\n");
-		expect(await Bun.file(fileB).text()).toBe("const other = true;\n");
-	});
-
-	it("does not recreate a file deleted before the batch flush", async () => {
-		vi.spyOn(lspConfig, "loadConfig").mockReturnValue({ servers: {}, idleTimeoutMs: undefined });
-		vi.spyOn(lspConfig, "getServersForFile").mockReturnValue([]);
-		const writethrough = createLspWritethrough(tempDir.path(), { enableFormat: true, enableDiagnostics: true });
-
-		const fileA = path.join(tempDir.path(), "a.ts");
-		const fileB = path.join(tempDir.path(), "b.ts");
-		const batchId = `external-delete-${Date.now()}`;
-		await writethrough(fileA, "const removed = true;\n", undefined, undefined, {
-			id: batchId,
-			flush: false,
-		});
-
-		await Bun.file(fileA).unlink();
-		await writethrough(fileB, "const survivor = true;\n", undefined, undefined, {
-			id: batchId,
-			flush: true,
-		});
-
-		expect(await Bun.file(fileA).exists()).toBe(false);
-		expect(await Bun.file(fileB).text()).toBe("const survivor = true;\n");
+		expect(await Bun.file(file("a.ts")).text()).toBe("const value = 'external';\n");
+		expect(await Bun.file(file("gone.ts")).exists()).toBe(false);
+		expect(await Bun.file(file("b.ts")).text()).toBe("const other = true;\n");
 	});
 
 	it("preserves a UTF-8 BOM when batch formatting changes content", async () => {
 		const formatter = createFormatter(async (_filePath, content) => content.replace("=1", " = 1;"));
-		vi.spyOn(lspConfig, "loadConfig").mockReturnValue({ servers: {}, idleTimeoutMs: undefined });
-		vi.spyOn(lspConfig, "getServersForFile").mockReturnValue([["formatter", formatter]]);
-		const writethrough = createLspWritethrough(tempDir.path(), {
-			enableFormat: true,
-			enableDiagnostics: false,
-		});
+		const { write, file } = batchWriter([["formatter", formatter]], false);
+		await write("a.ts", "\uFEFFconst value=1\n", false);
+		expect((await write("b.ts", "const other=1\n", true)).finalContent).toBe("const other = 1;\n");
 
-		const fileA = path.join(tempDir.path(), "a.ts");
-		const fileB = path.join(tempDir.path(), "b.ts");
-		const batchId = `bom-${Date.now()}`;
-		await writethrough(fileA, "\uFEFFconst value=1\n", undefined, undefined, {
-			id: batchId,
-			flush: false,
-		});
-		const result = await writethrough(fileB, "const other=1\n", undefined, undefined, {
-			id: batchId,
-			flush: true,
-		});
-		expect(result.finalContent).toBe("const other = 1;\n");
-
-		const bytes = new Uint8Array(await Bun.file(fileA).arrayBuffer());
+		const bytes = new Uint8Array(await Bun.file(file("a.ts")).arrayBuffer());
 		expect([...bytes.subarray(0, 3)]).toEqual([0xef, 0xbb, 0xbf]);
 		expect(Buffer.from(bytes).toString("utf8")).toBe("\uFEFFconst value = 1;\n");
 	});
+
 	it("preserves formatter failures when merging batch results", async () => {
 		const formatter = createFormatter(async () => {
 			throw new Error("formatter crashed");
 		});
-		vi.spyOn(lspConfig, "loadConfig").mockReturnValue({ servers: {}, idleTimeoutMs: undefined });
-		vi.spyOn(lspConfig, "getServersForFile").mockReturnValue([["broken-formatter", formatter]]);
-		const writethrough = createLspWritethrough(tempDir.path(), {
-			enableFormat: true,
-			enableDiagnostics: false,
-		});
-
-		const batchId = "formatter-failure";
-		await writethrough(path.join(tempDir.path(), "a.ts"), "const a=1\n", undefined, undefined, {
-			id: batchId,
-			flush: false,
-		});
-		const result = await writethrough(path.join(tempDir.path(), "b.ts"), "const b=1\n", undefined, undefined, {
-			id: batchId,
-			flush: true,
-		});
-
-		expect(result.diagnostics?.formatter).toBe(FileFormatResult.FAILED);
+		const { write } = batchWriter([["broken-formatter", formatter]], false);
+		await write("a.ts", "const a=1\n", false);
+		expect((await write("b.ts", "const b=1\n", true)).diagnostics?.formatter).toBe(FileFormatResult.FAILED);
 	});
 
 	it("flushes earlier entries when the final batch write fails", async () => {
-		const loadConfigSpy = vi
-			.spyOn(lspConfig, "loadConfig")
-			.mockReturnValue({ servers: {}, idleTimeoutMs: undefined });
-		const getServersSpy = vi.spyOn(lspConfig, "getServersForFile").mockReturnValue([]);
-		const writethrough = createLspWritethrough(tempDir.path(), { enableFormat: true, enableDiagnostics: true });
-
-		const fileA = path.join(tempDir.path(), "a.ts");
-		const fileB = path.join(tempDir.path(), "b.ts");
-		const batchId = `final-write-failure-${Date.now()}`;
-		await writethrough(fileA, "const applied = true;\n", undefined, undefined, {
-			id: batchId,
-			flush: false,
-		});
+		const { write, file, loadConfig, getServers } = batchWriter();
+		await write("a.ts", "const applied = true;\n", false);
 		vi.spyOn(Bun, "write").mockRejectedValueOnce(new Error("ENOSPC"));
+		await expect(write("b.ts", "const failed = true;\n", true)).rejects.toThrow("ENOSPC");
 
-		await expect(
-			writethrough(fileB, "const failed = true;\n", undefined, undefined, {
-				id: batchId,
-				flush: true,
-			}),
-		).rejects.toThrow("ENOSPC");
-
-		expect(getServersSpy).toHaveBeenCalledTimes(1);
-		expect(loadConfigSpy).toHaveBeenCalledTimes(1);
-		expect(await Bun.file(fileA).text()).toBe("const applied = true;\n");
-		expect(await Bun.file(fileB).exists()).toBe(false);
-	});
-
-	it("runs LSP immediately when no batch is provided", async () => {
-		const loadConfigSpy = vi
-			.spyOn(lspConfig, "loadConfig")
-			.mockReturnValue({ servers: {}, idleTimeoutMs: undefined });
-		const getServersSpy = vi.spyOn(lspConfig, "getServersForFile").mockReturnValue([]);
-		const writethrough = createLspWritethrough(tempDir.path(), { enableFormat: true, enableDiagnostics: true });
-
-		const filePath = path.join(tempDir.path(), "single.ts");
-		const result = await writethrough(filePath, "const single = true;\n");
-
-		expect(result.finalContent).toBe("const single = true;\n");
-		expect(getServersSpy).toHaveBeenCalledTimes(1);
-		expect(loadConfigSpy).toHaveBeenCalledTimes(1);
-		expect(await Bun.file(filePath).text()).toBe("const single = true;\n");
+		expect(getServers).toHaveBeenCalledTimes(1);
+		expect(loadConfig).toHaveBeenCalledTimes(1);
+		expect(await Bun.file(file("a.ts")).text()).toBe("const applied = true;\n");
+		expect(await Bun.file(file("b.ts")).exists()).toBe(false);
 	});
 });
 
@@ -217,7 +129,7 @@ describe.skipIf(process.getuid?.() === 0)("createLspWritethrough batching with a
 	const disposers: Array<() => void> = [];
 
 	beforeEach(async () => {
-		tempDir = TempDir.createSync("@omp-lsp-batch-broker-");
+		tempDir = TempDir.createSync("omp-lsp-batch-broker-");
 		// The seam hands handlers a symlink-resolved path and `os.tmpdir()` sits
 		// under `/var` — itself a link — on macOS, so a lexical fixture root would
 		// differ from the brokered path for a reason unrelated to this test.
@@ -263,5 +175,182 @@ describe.skipIf(process.getuid?.() === 0)("createLspWritethrough batching with a
 		expect(await Bun.file(sibling).text()).toBe("const other = true;\n");
 		await fs.chmod(opaque, 0o400);
 		expect(await Bun.file(opaque).text()).toBe("const after = true;\n");
+	});
+});
+
+/** A Python script whose leading shebang makes `write` add execute bits. */
+const SHEBANG_SCRIPT = "#!/usr/bin/env python3\nprint('ok')\n";
+
+/** One lint: the linted file's name and the permission bits the linter read from disk. */
+interface LintedMode {
+	file: string;
+	mode: number;
+}
+
+// POSIX execute bits: Windows accepts chmod but keeps no execute bits.
+describe.skipIf(process.platform === "win32")("write tool shebang execute bits under LSP diagnostics", () => {
+	let tempDir: TempDir;
+	let sessionManager: SessionManager;
+	let authStorage: AuthStorage;
+	let linted: LintedMode[];
+
+	beforeEach(async () => {
+		tempDir = TempDir.createSync("omp-lsp-shebang-");
+		sessionManager = SessionManager.inMemory(tempDir.path());
+		authStorage = await AuthStorage.create(":memory:");
+		linted = [];
+		vi.spyOn(lspConfig, "loadConfig").mockReturnValue({ servers: {}, idleTimeoutMs: undefined });
+	});
+
+	afterEach(async () => {
+		vi.restoreAllMocks();
+		authStorage.close();
+		await sessionManager.close();
+		tempDir.removeSync();
+	});
+
+	/**
+	 * Diagnose `.py` writes with a linter that reads the file mode when it lints, as Ruff's
+	 * EXE001 does: a file that starts with a shebang but has no execute bit is reported.
+	 * `linted` records each mode read; `format` serves `lsp.formatOnWrite`.
+	 */
+	function useModeCheckingLinter(format: LinterClient["format"] = async (_filePath, content) => content): void {
+		const linter: ServerConfig = {
+			command: "test-mode-linter",
+			fileTypes: ["py"],
+			rootMarkers: [],
+			createClient: () =>
+				({
+					format,
+					lint: async filePath => {
+						const mode = (await fs.stat(filePath)).mode & 0o777;
+						linted.push({ file: path.basename(filePath), mode });
+						if ((mode & 0o111) !== 0 || !(await Bun.file(filePath).text()).startsWith("#!")) return [];
+						return [
+							{
+								message: "Shebang is present but file is not executable",
+								code: "EXE001",
+								severity: 2,
+								range: { start: { line: 0, character: 0 }, end: { line: 0, character: 2 } },
+							},
+						];
+					},
+				}) satisfies LinterClient,
+		};
+		vi.spyOn(lspConfig, "getServersForFile").mockReturnValue([["mode-linter", linter]]);
+	}
+
+	function createSession(
+		settings: Record<string, unknown> = {},
+		queueDeferredDiagnostics?: (entry: DeferredDiagnosticsEntry) => void,
+	): ToolSession {
+		return {
+			cwd: tempDir.path(),
+			hasUI: false,
+			getSessionFile: () => null,
+			getSessionSpawns: () => "*",
+			// Deduplication drops a clean late result, which the deferred test reads.
+			settings: Settings.isolated({
+				"lsp.diagnosticsOnWrite": true,
+				"lsp.diagnosticsDeduplicate": false,
+				...settings,
+			}),
+			enableLsp: true,
+			queueDeferredDiagnostics,
+		};
+	}
+
+	/** An existing script without execute bits, which a shebang write must add. */
+	async function existingScript(name: string): Promise<string> {
+		const filePath = path.join(tempDir.path(), name);
+		await Bun.write(filePath, "print('old')\n");
+		await fs.chmod(filePath, 0o644);
+		return filePath;
+	}
+
+	it.each([
+		{ name: "plain", settings: {}, content: SHEBANG_SCRIPT },
+		{
+			name: "formatted",
+			settings: { "lsp.formatOnWrite": true },
+			content: "#!/usr/bin/env python3\nprint( 'ok' )\n",
+		},
+	])("lints a $name shebang write with the execute bits its notice reports", async ({ name, settings, content }) => {
+		useModeCheckingLinter(async (_filePath, text) => text.replace("print( 'ok' )", "print('ok')"));
+		const filePath = await existingScript(`${name}.py`);
+		const result = await new WriteTool(createSession(settings)).execute("write", { path: filePath, content });
+
+		// A lint before the chmod would report EXE001 in the same result as the chmod notice.
+		expect(await Bun.file(filePath).text()).toBe(SHEBANG_SCRIPT);
+		expect(result.details?.madeExecutable).toBe(true);
+		expect(result.content[0]).toMatchObject({
+			text: expect.stringContaining("[Notice: Made executable via chmod +x]"),
+		});
+		expect(result.details?.diagnostics?.messages).toEqual([]);
+		expect(linted).toEqual([{ file: `${name}.py`, mode: 0o755 }]);
+	});
+
+	it("lints the final write of a batch with its execute bits", async () => {
+		useModeCheckingLinter();
+		const first = await existingScript("first.py");
+		const last = await existingScript("last.py");
+		const modelRegistry = new ModelRegistry(authStorage, path.join(tempDir.path(), "models.yml"));
+		const context: AgentToolContext = {
+			sessionManager,
+			modelRegistry,
+			model: undefined,
+			isIdle: () => true,
+			hasQueuedMessages: () => false,
+			abort: () => {},
+		};
+		const batch = {
+			batchId: `shebang-batch-${Date.now()}`,
+			total: 2,
+			toolCalls: [
+				{ id: "first", name: "write" },
+				{ id: "last", name: "write" },
+			],
+		};
+		const tool = new WriteTool(createSession());
+
+		const unflushed = await tool.execute("first", { path: first, content: SHEBANG_SCRIPT }, undefined, undefined, {
+			...context,
+			toolCall: { ...batch, index: 0 },
+		});
+		const flushed = await tool.execute("last", { path: last, content: SHEBANG_SCRIPT }, undefined, undefined, {
+			...context,
+			toolCall: { ...batch, index: 1 },
+		});
+
+		// The flush lints both entries; the earlier one set its bits during its own call.
+		expect(unflushed.details?.madeExecutable).toBe(true);
+		expect(flushed.details?.madeExecutable).toBe(true);
+		expect(flushed.details?.diagnostics?.messages).toEqual([]);
+		expect(linted).toEqual([
+			{ file: "first.py", mode: 0o755 },
+			{ file: "last.py", mode: 0o755 },
+		]);
+	});
+
+	it("sets the execute bits before late diagnostics of a write that outran its budget", async () => {
+		// `runLspWritethrough`'s 5s operation budget: the formatter ends it and never answers.
+		const budget = new AbortController();
+		const realTimeout = AbortSignal.timeout.bind(AbortSignal);
+		vi.spyOn(AbortSignal, "timeout").mockImplementation(ms => (ms === 5_000 ? budget.signal : realTimeout(ms)));
+		useModeCheckingLinter(() => {
+			budget.abort();
+			return Promise.withResolvers<string>().promise;
+		});
+		const filePath = await existingScript("slow.py");
+		const late = Promise.withResolvers<DeferredDiagnosticsEntry>();
+
+		const result = await new WriteTool(
+			createSession({ "lsp.formatOnWrite": true }, entry => late.resolve(entry)),
+		).execute("write", { path: filePath, content: SHEBANG_SCRIPT });
+
+		expect(result.details?.diagnostics).toBeUndefined();
+		expect(result.details?.madeExecutable).toBe(true);
+		expect((await late.promise).messages).toEqual([]);
+		expect(linted).toEqual([{ file: "slow.py", mode: 0o755 }]);
 	});
 });

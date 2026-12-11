@@ -1,11 +1,9 @@
 import { afterEach, describe, expect, it } from "bun:test";
-import * as fs from "node:fs/promises";
-import * as os from "node:os";
-import * as path from "node:path";
 import { clearCustomApis } from "@oh-my-pi/pi-ai/api-registry";
 import { createAuthGatewayRouter, serveAuthGatewayStdio } from "@oh-my-pi/pi-ai/auth-gateway";
 import { AuthStorage } from "@oh-my-pi/pi-ai/auth-storage";
 import { createMockModel, registerMockApi } from "@oh-my-pi/pi-ai/providers/mock";
+import type { Api, Model } from "@oh-my-pi/pi-ai/types";
 
 /** Serves `lines` through `route`; the parsed output lines. */
 async function serve(lines: string[], route: (req: Request) => Promise<Response>): Promise<unknown[]> {
@@ -19,44 +17,96 @@ async function serve(lines: string[], route: (req: Request) => Promise<Response>
 	return output;
 }
 
+/** Serves chat requests for `models` through a gateway router; the parsed output lines. */
+async function serveChat(models: Record<string, Model<Api>>, keys: Record<string, string>): Promise<unknown[]> {
+	registerMockApi();
+	const storage = await AuthStorage.create(":memory:");
+	for (const provider in keys) storage.keys.setRuntime(provider, keys[provider]);
+	const router = createAuthGatewayRouter({ storage, resolveModel: id => models[id] });
+	try {
+		const requests = Object.keys(models).map((model, id) =>
+			JSON.stringify({
+				id,
+				path: "/v1/chat/completions",
+				body: { model, messages: [{ role: "user", content: "hi" }] },
+			}),
+		);
+		return await serve(requests, req => router.route(req, "test"));
+	} finally {
+		router.close();
+		storage.close();
+	}
+}
+
 afterEach(() => {
 	clearCustomApis();
 });
 
 describe("auth-gateway stdio transport", () => {
+	it.each(["zstd", "gzip"])(
+		"takes %s Spotlight bytes in a base64 frame and rejects malformed base64",
+		async encoding => {
+			const json = Buffer.from(JSON.stringify({ items: ["🔭星".repeat(190_000)] }));
+			const bytes = encoding === "zstd" ? await Bun.zstdCompress(json) : Bun.gzipSync(json);
+			const frame = { id: 1, path: "/v1/spotlight", encoding: `${encoding}+base64` };
+			const output = await serve(
+				[JSON.stringify({ ...frame, body: bytes.toBase64() }), JSON.stringify({ ...frame, id: 2, body: "%%%" })],
+				async req => {
+					expect(req.headers.get("content-encoding")).toBe(encoding);
+					expect(req.headers.get("content-type")).toBe("application/json");
+					expect(Buffer.compare(await req.bytes(), bytes)).toBe(0);
+					return Response.json({ ranked: true });
+				},
+			);
+			expect(output).toContainEqual({ id: 1, status: 200, body: { ranked: true } });
+			expect(output).toContainEqual({ id: 2, status: 400, body: { error: expect.any(Object) } });
+		},
+	);
+
 	it("answers a chat request line through the gateway routes", async () => {
-		registerMockApi();
-		const dir = await fs.mkdtemp(path.join(os.tmpdir(), "gw-stdio-"));
-		const storage = await AuthStorage.create(path.join(dir, "auth.db"));
-		storage.keys.setRuntime("openrouter", "test-key");
-		const mock = createMockModel({ provider: "openrouter", id: "mock/stdio-model" });
-		const router = createAuthGatewayRouter({ storage, resolveModel: () => mock.model });
-		try {
-			mock.push({ content: ["hello"] });
-			const request = {
-				id: "a",
-				path: "/v1/chat/completions",
-				body: { model: "mock/stdio-model", messages: [{ role: "user", content: "hi" }] },
-			};
-			const output = await serve([JSON.stringify(request)], req => router.route(req, "test"));
-			expect(output[0]).toEqual({ ready: true, version: "test" });
-			expect(output[1]).toMatchObject({
-				id: "a",
+		const mock = createMockModel({
+			provider: "openrouter",
+			id: "mock/stdio-model",
+			responses: [{ content: ["hello"] }],
+		});
+		const output = await serveChat({ "mock/stdio-model": mock }, { openrouter: "test-key" });
+		expect(output).toMatchObject([
+			{ ready: true, version: "test" },
+			{
+				id: 0,
 				status: 200,
 				body: { object: "chat.completion", choices: [{ message: { role: "assistant", content: "hello" } }] },
-			});
-		} finally {
-			router.close();
-			storage.close();
-			await fs.rm(dir, { recursive: true, force: true });
-		}
+			},
+		]);
+	});
+
+	it("serves Apple chat without a stored credential while rejecting credential-required providers", async () => {
+		const apple = createMockModel({ provider: "apple", id: "on-device", responses: [{ content: ["ok"] }] });
+		// Unregistered provider: no env-var fallback, so a host `~/.env` key cannot satisfy it.
+		const required = createMockModel({ provider: "keyed-test", id: "missing-key" });
+		const output = await serveChat({ "apple/on-device": apple, "keyed-test/missing-key": required }, {});
+		expect(output).toContainEqual(
+			expect.objectContaining({
+				id: 0,
+				status: 200,
+				body: expect.objectContaining({
+					choices: [expect.objectContaining({ message: expect.objectContaining({ content: "ok" }) })],
+				}),
+			}),
+		);
+		expect(output).toContainEqual(
+			expect.objectContaining({
+				id: 1,
+				status: 401,
+				body: { error: expect.objectContaining({ type: "authentication_error" }) },
+			}),
+		);
 	});
 
 	it("answers in completion order by id, rejects malformed lines and waits for requests in flight", async () => {
 		const fastAnswered = Promise.withResolvers<void>();
 		const route = async (req: Request): Promise<Response> => {
-			const { pathname } = new URL(req.url);
-			if (pathname === "/slow") {
+			if (new URL(req.url).pathname === "/slow") {
 				await fastAnswered.promise;
 				return Response.json({ echoed: await req.json() });
 			}
@@ -72,9 +122,10 @@ describe("auth-gateway stdio transport", () => {
 			],
 			route,
 		);
+		const invalid = { error: expect.objectContaining({ type: "invalid_request_error" }) };
 		expect(output.slice(1)).toEqual([
-			{ id: null, status: 400, body: { error: expect.objectContaining({ type: "invalid_request_error" }) } },
-			{ id: 2, status: 400, body: { error: expect.objectContaining({ type: "invalid_request_error" }) } },
+			{ id: null, status: 400, body: invalid },
+			{ id: 2, status: 400, body: invalid },
 			{ id: 3, status: 200, body: "/wB/", encoding: "base64" },
 			{ id: 1, status: 200, body: { echoed: { n: 1 } } },
 		]);

@@ -25,43 +25,20 @@ describe("getEditorCommand", () => {
 		else Bun.env.EDITOR = originalEditor;
 	});
 
-	it("prefers $VISUAL over $EDITOR and the platform default", () => {
-		Bun.env.VISUAL = "nvim";
-		Bun.env.EDITOR = "nano";
-		setPlatform("win32");
-		expect(getEditorCommand()).toBe("nvim");
-	});
-
-	it("falls back to $EDITOR when $VISUAL is unset", () => {
-		delete Bun.env.VISUAL;
-		Bun.env.EDITOR = "nano";
-		expect(getEditorCommand()).toBe("nano");
-	});
-
-	it("trims whitespace so an accidentally padded value still works", () => {
-		Bun.env.VISUAL = "  code --wait  ";
-		delete Bun.env.EDITOR;
-		expect(getEditorCommand()).toBe("code --wait");
-	});
-
-	it("treats a whitespace-only $VISUAL as unset and consults $EDITOR", () => {
-		Bun.env.VISUAL = "   ";
-		Bun.env.EDITOR = "vim";
-		expect(getEditorCommand()).toBe("vim");
-	});
-
-	it("defaults to notepad on Windows when neither variable is set", () => {
-		delete Bun.env.VISUAL;
-		delete Bun.env.EDITOR;
-		setPlatform("win32");
-		expect(getEditorCommand()).toBe("notepad");
-	});
-
-	it("returns undefined on POSIX when neither variable is set", () => {
-		delete Bun.env.VISUAL;
-		delete Bun.env.EDITOR;
-		setPlatform("linux");
-		expect(getEditorCommand()).toBeUndefined();
+	it.each([
+		["VISUAL beats EDITOR", "nvim", "nano", "win32", "nvim"],
+		["EDITOR without VISUAL", undefined, "nano", "linux", "nano"],
+		["trims a padded command", "  code --wait  ", undefined, "linux", "code --wait"],
+		["blank VISUAL falls back", "   ", "vim", "linux", "vim"],
+		["Windows default", undefined, undefined, "win32", "notepad"],
+		["no POSIX default", undefined, undefined, "linux", undefined],
+	] as const)("%s", (_name, visual, editor, platform, command) => {
+		if (visual === undefined) delete Bun.env.VISUAL;
+		else Bun.env.VISUAL = visual;
+		if (editor === undefined) delete Bun.env.EDITOR;
+		else Bun.env.EDITOR = editor;
+		setPlatform(platform);
+		expect(getEditorCommand()).toBe(command);
 	});
 });
 
@@ -103,7 +80,7 @@ describe("openInEditor", () => {
 	});
 
 	it.skipIf(process.platform === "win32")("supports quoted editor paths containing spaces", async () => {
-		const tempDir = TempDir.createSync("@external-editor-");
+		const tempDir = TempDir.createSync("external-editor-");
 		try {
 			const editorPath = path.join(tempDir.path(), "My Editor", "edit");
 			fs.mkdirSync(path.dirname(editorPath), { recursive: true });

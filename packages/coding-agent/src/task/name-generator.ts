@@ -1528,7 +1528,7 @@ function capitalize(s: string): string {
 	return s.charAt(0).toUpperCase() + s.slice(1);
 }
 
-let usedNames = new Set<string>();
+const usedNames = new Set<string>();
 
 /**
  * Generate a unique two-word identifier (e.g., "SwiftFalcon").
@@ -1569,9 +1569,11 @@ export function generateTaskName(): string {
 	}
 }
 
-/**
- * Reset name generator state (for testing).
- */
-export function resetTaskNames(): void {
-	usedNames = new Set<string>();
+/** Agent id from a user-supplied label: keeps `[A-Za-z0-9_-]`, max 48 chars; `undefined` when nothing survives. */
+export function sanitizeAgentId(value: string | undefined): string | undefined {
+	const sanitized = value
+		?.trim()
+		.replace(/[^A-Za-z0-9_-]+/g, "")
+		.slice(0, 48);
+	return sanitized || undefined;
 }

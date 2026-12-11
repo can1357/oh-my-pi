@@ -3,17 +3,26 @@
  * one noul question per entry. Nouls give absolute probabilities, so entries
  * are thresholded independently and batches are comparable with each other.
  *
- * State objects are built with alphabetically ordered keys so the wire bytes
- * match the reference implementation (which serializes through sorted maps);
- * judgment quality was benchmarked against that exact layout.
+ * State objects are built with alphabetically ordered keys, so the wire bytes
+ * are deterministic.
  */
-import type { JsonValue, NoulQuestion } from "@oh-my-pi/pi-ai";
+import { type JsonValue, judgeQuestions, type NoulQuestion, renderQuestion } from "@oh-my-pi/pi-ai";
+import { countTokens, Encoding } from "@oh-my-pi/pi-natives";
 import { prompt } from "@oh-my-pi/pi-utils";
-import nameQuestionTemplate from "../../prompts/tools/find-name-question.md" with { type: "text" };
-import passageQuestionTemplate from "../../prompts/tools/find-passage-question.md" with { type: "text" };
-import sketchQuestionTemplate from "../../prompts/tools/find-sketch-question.md" with { type: "text" };
+import { MAX_SPOTLIGHT_BODY_BYTES } from "@oh-my-pi/pi-wire";
+import questionFile from "../../prompts/judge/find.json" with { type: "json" };
+import spotlightProbe from "../../prompts/tools/find-spotlight-probe.md" with { type: "text" };
+import spotlightTask from "../../prompts/tools/find-spotlight-task.md" with { type: "text" };
+import type { SpotlightRequest } from "../../spotlight/client";
+import type { SpotlightThinking } from "../../spotlight/types";
 import { type Passage, plainContent } from "./passages";
 import { type FileEntry, renderTree } from "./tree";
+
+/** One template per request shape; its rubric rides in the state's `criteria`. */
+const QUESTIONS = judgeQuestions(questionFile);
+
+/** Spotlight appends each path right after the probe, so trailing whitespace (an editor's final newline) is trimmed. */
+const SPOTLIGHT_PROBE = spotlightProbe.trimEnd();
 
 /** A judgment request: JSON state plus noul questions keyed by entry. */
 export interface Request {
@@ -69,14 +78,10 @@ function sorted<T extends JsonValue>(record: Record<string, T>): Record<string, 
 /** One noul per file over a shared tree-rendered listing of the batch. */
 export function nameBatch(project: string, query: string, entries: readonly FileEntry[]): Request {
 	const questions: Record<string, NoulQuestion> = {};
-	entries.forEach((entry, i) => {
+	for (let i = 0; i < entries.length; i++) {
 		const key = entryKey(i);
-		const name = entry.rel.slice(entry.rel.lastIndexOf("/") + 1);
-		questions[key] = {
-			type: "noul",
-			instructions: prompt.render(nameQuestionTemplate, { key, name, query }).trim(),
-		};
-	});
+		questions[key] = renderQuestion(QUESTIONS.name, { key });
+	}
 	return {
 		state: {
 			criteria: { file: FILE_CRITERIA, folder: FOLDER_CRITERIA },
@@ -87,6 +92,74 @@ export function nameBatch(project: string, query: string, entries: readonly File
 			tree: renderTree(entries, entryKey),
 		},
 		questions,
+	};
+}
+
+/** Question id of the single Spotlight question in {@link spotlightNames}. */
+export const SPOTLIGHT_FILES = "files";
+
+/** Per-question rendered context, including the state, chat template and probe. */
+const SPOTLIGHT_CONTEXT_TOKENS = 1_048_576;
+/** Room for the system/tool template and, on the wire, the model and protocol wrappers. */
+const FRAME_HEADROOM = 4096;
+
+/**
+ * Largest lexical prefix that fits one filename ranking. For normal trees a byte per token is
+ * already safe (even 6x JSON escaping stays under 32 MiB), so don't load the tokenizer.
+ * For larger listings count Whiskers' Qwen3 tokens, allowing one newline between paths.
+ */
+export function spotlightNameCount(
+	request: SpotlightRequest,
+	ranked: readonly { node: number }[],
+	entries: readonly FileEntry[],
+): number {
+	const frameBytes = Buffer.byteLength(JSON.stringify(request));
+	let safeBytes = SPOTLIGHT_CONTEXT_TOKENS - FRAME_HEADROOM - frameBytes;
+	for (let i = 0; i < ranked.length; i++) {
+		safeBytes -= Buffer.byteLength(entries[ranked[i]!.node]!.rel) + 1;
+		if (safeBytes < 0) break;
+	}
+	if (safeBytes >= 0) return ranked.length;
+
+	const encoding = Encoding.Qwen3;
+	const stateTokens = countTokens(
+		[request.state.task!, request.state.intent!, request.source, request.questions[SPOTLIGHT_FILES]!],
+		encoding,
+	);
+	let tokens = SPOTLIGHT_CONTEXT_TOKENS - FRAME_HEADROOM - stateTokens;
+	let bytes = MAX_SPOTLIGHT_BODY_BYTES - FRAME_HEADROOM - frameBytes;
+	// Batch the native counts, stopping at the first full budget without encoding the rest of the tree.
+	for (let start = 0; start < ranked.length; start += 256) {
+		const paths: string[] = [];
+		const end = Math.min(ranked.length, start + 256);
+		for (let i = start; i < end; i++) paths.push(entries[ranked[i]!.node]!.rel);
+		const pathTokens = countTokens(paths, encoding) + paths.length;
+		const pathBytes = Buffer.byteLength(JSON.stringify(paths)) - 1; // JSON strings and their separators
+		if (pathTokens > tokens || pathBytes > bytes) {
+			for (let i = 0; i < paths.length; i++) {
+				tokens -= countTokens(paths[i]!, encoding) + 1;
+				bytes -= Buffer.byteLength(JSON.stringify(paths[i]!)) + 1;
+				if (tokens < 0 || bytes < 0) return start + i;
+			}
+		} else {
+			tokens -= pathTokens;
+			bytes -= pathBytes;
+		}
+	}
+	return ranked.length;
+}
+
+/**
+ * Spotlight's filename ranking: the candidate paths as a `git ls-files`
+ * listing, each scored in one request for its relevance to the query.
+ */
+export function spotlightNames(query: string, paths: readonly string[], thinking: SpotlightThinking): SpotlightRequest {
+	return {
+		state: { task: prompt.render(spotlightTask, { query }), intent: query },
+		source: "git ls-files",
+		items: paths,
+		questions: { [SPOTLIGHT_FILES]: SPOTLIGHT_PROBE },
+		thinking,
 	};
 }
 
@@ -110,7 +183,7 @@ export function sketchBatch(query: string, cards: readonly SketchCard[]): Reques
 		const key = passageKey(k);
 		files[card.fileKey] = card.rel;
 		passages[key] = [card.fileKey, card.sketch];
-		questions[key] = { type: "noul", instructions: prompt.render(sketchQuestionTemplate, { key }).trim() };
+		questions[key] = renderQuestion(QUESTIONS.sketch, { key });
 	});
 	return {
 		state: { criteria: SKETCH_CRITERIA, files: sorted(files), passages, search: query },
@@ -125,10 +198,7 @@ export function passageBatch(query: string, rel: string, passages: readonly Pass
 	passages.forEach((passage, k) => {
 		const key = passageKey(k);
 		entries[key] = plainContent(passage);
-		questions[key] = {
-			type: "noul",
-			instructions: prompt.render(passageQuestionTemplate, { key, query }).trim(),
-		};
+		questions[key] = renderQuestion(QUESTIONS.passage, { key });
 	});
 	return {
 		state: { criteria: PASSAGE_CRITERIA, file: rel, passages: entries, search: query },

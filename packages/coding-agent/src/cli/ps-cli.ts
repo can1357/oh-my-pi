@@ -1,261 +1,285 @@
 /**
- * CLI handler for `omp ps` — inspect and control processes supervised by the
- * daemon broker from outside the harness.
+ * CLI handler for `omp ps`: inspect and control the per-user omp daemon's units.
  *
- * A bare `omp ps` on a TTY opens the interactive alt-screen monitor
- * (`pi-tui/apps/ps-top`); `--plain`, `--json`, and non-TTY outputs use the static
- * listing. Actions (`stop`, `kill`, `restart`, `logs`, `info`) connect through
- * the regular client, which revives a dead broker so it can re-adopt detached
- * daemons before acting on them.
+ * On a TTY a bare `omp ps` opens the interactive monitor; `--plain`, `--json`,
+ * and non-TTY outputs print the static listing. Listing never starts the daemon
+ * (it reads the store when none runs); actions go through the shared client,
+ * which starts the daemon so it can re-adopt detached units before acting.
  */
 
-import { truncateToWidth } from "@oh-my-pi/pi-tui";
-import { formatDuration, getProjectDir } from "@oh-my-pi/pi-utils";
-import chalk from "@oh-my-pi/pi-utils/chalk";
+import { truncateToWidth } from "../utils/text-width";
 import {
-	closeDaemonClients,
-	type DaemonBrokerClient,
-	daemonClientForGlobal,
-	daemonClientForProject,
-} from "../launch/client";
-import type { DaemonSnapshot } from "@oh-my-pi/pi-tui/tools/daemon";
-import {
-	daemonLabel,
+	daemonHeader,
 	formatCommand,
-	type PsDaemonRow,
-	type PsScope,
+	type PsScopeReport,
 	scopeHeader,
 	TABLE_HEADER,
 	TERMINAL_STATES,
 	tableCells,
-} from "@oh-my-pi/pi-tui/apps/ps-data";
-import { runPsTop, type PsTopHost } from "@oh-my-pi/pi-tui/apps/ps-top";
-import { collectReports, KILL_GRACE_MS, scopeClient } from "./ps-data";
+	unitLabel,
+	unitName,
+} from "./ps-model";
+import { PsTop, PsTopModel } from "../ui/apps/ps-top";
+import { runStandalone } from "../ui/apps/fullscreen";
+import { type PsTopHost } from "../modes/view-model/apps/ps-top";
+import { formatDuration } from "@oh-my-pi/pi-utils";
+import chalk from "@oh-my-pi/pi-utils/chalk";
+import { closeDaemonClient, daemonClient, probeDaemon } from "../daemon/client";
+import type { DaemonClient, DaemonSignal, UnitSnapshot } from "../daemon/protocol";
+import { isSharedBrowserUnit, restartSharedBrowser } from "../tools/browser/shared-daemon";
+import { collectBoard, KILL_GRACE_MS, resolveUnit } from "./ps-data";
 
-export type PsAction = "list" | "info" | "logs" | "stop" | "kill" | "restart";
+export type PsAction = "list" | "info" | "logs" | "stop" | "kill" | "restart" | "send" | "mode";
+
+const SIGNALS: readonly DaemonSignal[] = ["SIGINT", "SIGTERM", "SIGHUP", "SIGQUIT", "SIGKILL"];
+const MODES = ["persist", "session", "detached"] as const;
 
 export interface PsCommandArgs {
 	action: PsAction;
-	/** Daemon name; required for every action except `list`. */
+	/** Unit id, key, or label; required for every action except `list`. */
 	name?: string;
+	/** send: input written to the unit's stdin; mode: `persist`, `session`, or `detached`. */
+	value?: string;
 	flags: {
-		/** list: include every project scope and exited global services (live global services always show). */
+		/** list: every scope (other projects and sessions) instead of the current project and global units. */
 		all: boolean;
 		json: boolean;
-		/** list: force the static listing instead of the interactive monitor. */
 		plain: boolean;
 		/** Target another project directory instead of the current one. */
 		dir?: string;
-		/** Target a machine-global service scope (e.g. browser-relay). */
-		global?: string;
-		/** logs: keep streaming new output. */
 		follow: boolean;
-		/** logs: read from the beginning instead of the tail. */
 		head: boolean;
-		/** logs: number of lines. */
 		lines?: number;
-		/** logs: regex filter. */
 		grep?: string;
 		/** stop: grace period in seconds before hard kill. */
 		timeout?: number;
+		/** send: signal delivered to the unit instead of (or after) stdin input. */
+		signal?: string;
 	};
 }
 
+/** Project-shared browsers restart through their profile claim so Chromium does not reopen the previous pages. */
+async function restartUnit(client: DaemonClient, unit: UnitSnapshot): Promise<UnitSnapshot> {
+	if (isSharedBrowserUnit(unit)) return restartSharedBrowser(unit);
+	return (await client.request({ op: "restart", unit: unit.id })).unit;
+}
+
+/** Stop the listed generation; the daemon leaves a newer one running, which is reported rather than printed as stopped. */
+async function stopUnit(client: DaemonClient, unit: UnitSnapshot, timeoutMs: number): Promise<UnitSnapshot> {
+	const current = (await client.request({ op: "stop", unit: unit.id, timeoutMs, generation: unit.generation })).unit;
+	if (current.generation !== unit.generation && !TERMINAL_STATES[current.state]) {
+		throw new Error(`${unitName(unit)} was restarted since it was listed and was left running; list it again`);
+	}
+	return current;
+}
+
+/** Monitor host: listing over a non-spawning probe connection, actions over the shared client. */
 function createPsTopHost(): PsTopHost {
-	const clients = new Map<string, DaemonBrokerClient>();
+	let probe: DaemonClient | undefined;
+	let unwatch: (() => void) | undefined;
+	let onChange: (() => void) | undefined;
 	let closed = false;
-	const clientFor = async (scope: PsScope): Promise<DaemonBrokerClient> => {
-		const cached = clients.get(scope.runtimeDir);
-		if (cached) return cached;
-		const client = await scopeClient(scope);
-		if (!client) throw new Error("Scope is not addressable from this machine");
+	const stopWatching = (): void => {
+		unwatch?.();
+		unwatch = undefined;
+	};
+	const dropProbe = (): void => {
+		stopWatching();
+		probe?.close();
+		probe = undefined;
+	};
+	const liveProbe = async (): Promise<DaemonClient | undefined> => {
+		if (probe) return probe;
+		const client = await probeDaemon();
+		if (!client) return undefined;
 		if (closed) {
 			client.close();
-			throw new Error("Process monitor closed");
+			return undefined;
 		}
-		clients.set(scope.runtimeDir, client);
+		probe = client;
+		if (onChange) unwatch = client.onUnit(onChange);
 		return client;
 	};
 	return {
-		collectReports,
-		async act(scope, name, verb) {
-			const client = await clientFor(scope);
-			const result = await client.request(
-				verb === "restart"
-					? { op: "restart", name }
-					: { op: "stop", name, timeoutMs: verb === "kill" ? KILL_GRACE_MS : 5_000 },
-			);
-			if (result.op !== "restart" && result.op !== "stop") throw new Error(`Unexpected response ${result.op}`);
-			return result.daemon;
+		async collectBoard(all, target) {
+			const client = await liveProbe();
+			try {
+				return await collectBoard(client, all, target);
+			} catch (error) {
+				if (!client) throw error;
+				// The daemon went away mid-query; show its stored units instead.
+				dropProbe();
+				return collectBoard(undefined, all, target);
+			}
 		},
-		async describe(scope, name) {
-			const client = await clientFor(scope);
-			const result = await client.request({ op: "describe", name });
-			if (result.op !== "describe") throw new Error(`Unexpected response ${result.op}`);
-			return { daemon: result.daemon, spec: result.spec };
+		watch(sink) {
+			onChange = sink;
+			if (probe && !unwatch) unwatch = probe.onUnit(sink);
+			return () => {
+				onChange = undefined;
+				stopWatching();
+			};
 		},
-		async logs(scope, name, lines) {
-			const client = await clientFor(scope);
+		async act(unit, verb) {
+			const client = await daemonClient();
+			if (verb === "restart") return restartUnit(client, unit);
+			return stopUnit(client, unit, verb === "kill" ? KILL_GRACE_MS : 5_000);
+		},
+		async describe(unit) {
+			return (await daemonClient()).request({ op: "describe", unit: unit.id });
+		},
+		async logs(unit, lines) {
+			const client = await daemonClient();
 			const result = await client.request({
 				op: "logs",
-				name,
+				unit: unit.id,
 				lines,
 				head: false,
 				follow: false,
-				renderTerminalRows: true,
 				timeoutMs: 10_000,
 			});
-			if (result.op !== "logs") throw new Error(`Unexpected response ${result.op}`);
-			return result;
+			return { text: result.text, terminalOutput: result.terminalOutput, state: result.unit.state };
 		},
 		close() {
 			closed = true;
-			for (const client of clients.values()) client.close();
-			clients.clear();
+			dropProbe();
 		},
 	};
 }
 
-/** Run process listing or a named broker action. */
+/** Run the board listing or a unit action. */
 export async function runPsCommand(cmd: PsCommandArgs): Promise<void> {
 	try {
 		if (cmd.action === "list") {
-			const interactive =
-				!cmd.flags.json && !cmd.flags.plain && process.stdout.isTTY === true && process.stdin.isTTY === true;
-			if (interactive) await runPsTop(cmd.flags, createPsTopHost());
-			else await runList(cmd);
+			const { flags } = cmd;
+			if (!flags.json && !flags.plain && process.stdout.isTTY === true && process.stdin.isTTY === true) {
+				const host = createPsTopHost();
+				await runStandalone({ title: "omp ps" }, screen => {
+					const done = Promise.withResolvers<void>();
+					const model = new PsTopModel(host, {
+						all: flags.all,
+						dir: flags.dir,
+						rows: screen.rows,
+						onQuit: () => done.resolve(),
+					});
+					model.run();
+					return { view: () => PsTop({ model }), done: done.promise, dispose: () => model.dispose() };
+				});
+			} else {
+				await runList(cmd);
+			}
 			return;
 		}
 		if (!cmd.name) {
-			console.error(chalk.red(`${cmd.action} requires a process name. Run \`omp ps\` to list processes.`));
+			console.error(chalk.red(`${cmd.action} requires a unit name or id. Run \`omp ps\` to list units.`));
 			process.exitCode = 1;
 			return;
 		}
 		await runAction(cmd, cmd.name);
 	} finally {
-		await closeDaemonClients();
+		await closeDaemonClient();
 	}
 }
-
-// ---------------------------------------------------------------------------
-// Static list
-// ---------------------------------------------------------------------------
 
 async function runList(cmd: PsCommandArgs): Promise<void> {
-	const reports = await collectReports(cmd.flags.all, cmd.flags);
+	const probe = await probeDaemon();
+	const board = await collectBoard(probe, cmd.flags.all, cmd.flags).finally(() => probe?.close());
 	if (cmd.flags.json) {
-		console.log(
-			JSON.stringify(
-				reports.map(({ scope, daemons }) => ({
-					kind: scope.kind,
-					projectDir: scope.projectDir,
-					service: scope.service,
-					runtimeDir: scope.runtimeDir,
-					brokerPid: scope.brokerPid,
-					daemons: daemons.map(row => ({
-						...row.snapshot,
-						command: row.command,
-						cwd: row.cwd,
-						supervised: row.supervised,
-					})),
-				})),
-				null,
-				2,
-			),
-		);
+		console.log(JSON.stringify(board, null, 2));
 		return;
 	}
-	if (reports.length === 0) {
-		console.log(chalk.dim("No daemon broker scopes found."));
-		return;
+	console.log(daemonHeader(board.daemon));
+	if (board.reports.length === 0) console.log(chalk.dim("\nNo units."));
+	for (const report of board.reports) {
+		console.log(`\n${scopeHeader(report.scope)}`);
+		printTable(report);
 	}
-	let first = true;
-	for (const report of reports) {
-		if (!first) console.log("");
-		first = false;
-		console.log(scopeHeader(report.scope));
-		if (report.daemons.length === 0) {
-			console.log(chalk.dim("  no processes"));
-			continue;
-		}
-		printTable(report.daemons);
-	}
-	if (!cmd.flags.all) {
-		console.log(chalk.dim("\nUse --all to include other projects and exited global services."));
-	}
+	if (!cmd.flags.all) console.log(chalk.dim("\nUse --all to include other projects and sessions."));
 }
 
-function printTable(rows: PsDaemonRow[]): void {
+function printTable(report: PsScopeReport): void {
 	// Truncate to the terminal on a TTY; keep full lines when piped.
-	const maxWidth = process.stdout.isTTY ? (process.stdout.columns ?? 120) : Number.POSITIVE_INFINITY;
-	const cells = rows.map(tableCells);
+	const maxWidth = process.stdout.isTTY ? (process.stdout.columns ?? 120) : undefined;
+	const cells = report.units.map(tableCells);
 	const widths = TABLE_HEADER.map((title, column) =>
 		Math.max(title.length, ...cells.map(row => Bun.stringWidth(row[column]))),
 	);
-	const render = (row: string[]): string => {
+	const render = (row: readonly string[]): string => {
 		const line =
 			`  ${row.map((cell, column) => cell + " ".repeat(Math.max(0, widths[column] - Bun.stringWidth(cell)))).join("  ")}`.trimEnd();
-		return Number.isFinite(maxWidth) ? truncateToWidth(line, maxWidth) : line;
+		return maxWidth === undefined ? line : truncateToWidth(line, maxWidth);
 	};
-	console.log(chalk.dim(render([...TABLE_HEADER])));
+	console.log(chalk.dim(render(TABLE_HEADER)));
 	for (const [index, row] of cells.entries()) {
 		const line = render(row);
-		console.log(TERMINAL_STATES[rows[index].snapshot.state] ? chalk.dim(line) : line);
+		console.log(TERMINAL_STATES[report.units[index].state] ? chalk.dim(line) : line);
 	}
 }
 
-// ---------------------------------------------------------------------------
-// Named actions
-// ---------------------------------------------------------------------------
-
-async function actionClient(flags: PsCommandArgs["flags"]): Promise<DaemonBrokerClient> {
-	if (flags.global) return daemonClientForGlobal(flags.global);
-	return daemonClientForProject(flags.dir ?? getProjectDir());
-}
-
 async function runAction(cmd: PsCommandArgs, name: string): Promise<void> {
-	const client = await actionClient(cmd.flags);
 	try {
+		const client = await daemonClient();
+		const unit = await resolveUnit(client, name, cmd.flags);
 		switch (cmd.action) {
 			case "info": {
-				const result = await client.request({ op: "describe", name });
-				if (result.op !== "describe") throw new Error(`Unexpected broker response ${result.op}`);
+				const { unit: current, proc } = await client.request({ op: "describe", unit: unit.id });
 				if (cmd.flags.json) {
-					console.log(JSON.stringify({ ...result.daemon, spec: result.spec }, null, 2));
+					console.log(JSON.stringify({ ...current, proc }, null, 2));
 					return;
 				}
-				const daemon = result.daemon;
-				console.log(daemonLabel(daemon));
-				console.log(`  command:  ${formatCommand(result.spec)}`);
-				console.log(`  cwd:      ${result.spec.cwd}`);
-				if (!TERMINAL_STATES[daemon.state])
-					console.log(`  uptime:   ${formatDuration(Date.now() - daemon.startedAt)}`);
-				if (daemon.exitReason) console.log(`  exit:     ${daemon.exitReason}`);
-				console.log(`  restarts: ${daemon.restartCount} (policy: ${result.spec.restart})`);
-				console.log(
-					`  pty: ${result.spec.pty}  persist: ${result.spec.persist}  detached: ${result.spec.detached}  owner: ${daemon.owner ?? "-"}`,
-				);
+				const { policy, idleAt } = current;
+				const field = (label: string, value: string | undefined): string | undefined =>
+					value ? `  ${`${label}:`.padEnd(10)}${value}` : undefined;
+				const lines = [
+					unitLabel(current),
+					field("id", current.id),
+					field("scope", scopeHeader(current.scope)),
+					field("command", formatCommand(proc) ?? current.command),
+					field("cwd", proc?.cwd ?? current.cwd),
+					field(
+						"uptime",
+						TERMINAL_STATES[current.state] ? undefined : formatDuration(Date.now() - current.startedAt),
+					),
+					field("exit", current.exitReason),
+					field("restarts", `${current.restartCount} (policy: ${policy.restart})`),
+					`  hold: ${policy.hold}  survive: ${policy.survive}  leases: ${current.leases}  pty: ${proc?.pty ?? false}  owner: ${current.owner ?? "-"}`,
+					field(
+						"idle",
+						idleAt === undefined ? undefined : `stops in ${formatDuration(Math.max(0, idleAt - Date.now()))}`,
+					),
+				];
+				console.log(lines.filter(line => line !== undefined).join("\n"));
 				return;
 			}
 			case "logs":
-				await runLogs(cmd, client, name);
+				await runLogs(cmd, client, unit);
 				return;
 			case "stop":
 			case "kill": {
 				const timeoutMs = cmd.action === "kill" ? KILL_GRACE_MS : Math.round((cmd.flags.timeout ?? 5) * 1000);
-				const result = await client.request({ op: "stop", name, timeoutMs });
-				if (result.op !== "stop") throw new Error(`Unexpected broker response ${result.op}`);
-				printDaemonResult(cmd, cmd.action === "kill" ? "Killed" : "Stopped", result.daemon);
+				printUnitResult(cmd, cmd.action === "kill" ? "Killed" : "Stopped", await stopUnit(client, unit, timeoutMs));
 				return;
 			}
-			case "restart": {
-				const result = await client.request({ op: "restart", name });
-				if (result.op !== "restart") throw new Error(`Unexpected broker response ${result.op}`);
-				printDaemonResult(cmd, "Restarted", result.daemon);
+			case "restart":
+				printUnitResult(cmd, "Restarted", await restartUnit(client, unit));
+				return;
+			case "send": {
+				const signalName = cmd.flags.signal?.toUpperCase();
+				const signal = SIGNALS.find(candidate => candidate === signalName);
+				if (signalName !== undefined && signal === undefined)
+					throw new Error(`Signal must be one of ${SIGNALS.join(", ")}`);
+				if (cmd.value === undefined && signal === undefined)
+					throw new Error("send requires input text or --signal");
+				const result = await client.request({ op: "send", unit: unit.id, data: cmd.value, signal });
+				printUnitResult(cmd, "Sent to", result.unit);
 				return;
 			}
-			default:
-				throw new Error(`Unhandled action ${cmd.action}`);
+			case "mode": {
+				const mode = MODES.find(candidate => candidate === cmd.value);
+				if (!mode) throw new Error(`mode requires one of ${MODES.join(", ")}`);
+				printUnitResult(cmd, `Mode ${mode}:`, (await client.request({ op: "mode", unit: unit.id, mode })).unit);
+				return;
+			}
 		}
 	} catch (error) {
 		console.error(chalk.red(error instanceof Error ? error.message : String(error)));
@@ -263,73 +287,55 @@ async function runAction(cmd: PsCommandArgs, name: string): Promise<void> {
 	}
 }
 
-function printDaemonResult(cmd: PsCommandArgs, verb: string, daemon: DaemonSnapshot): void {
-	if (cmd.flags.json) console.log(JSON.stringify(daemon, null, 2));
-	else console.log(`${verb} ${daemonLabel(daemon)}`);
+function printUnitResult(cmd: PsCommandArgs, verb: string, unit: UnitSnapshot): void {
+	console.log(cmd.flags.json ? JSON.stringify(unit, null, 2) : `${verb} ${unitLabel(unit)}`);
 }
 
-async function runLogs(cmd: PsCommandArgs, client: DaemonBrokerClient, name: string): Promise<void> {
+async function runLogs(cmd: PsCommandArgs, client: DaemonClient, unit: UnitSnapshot): Promise<void> {
+	const { follow, grep } = cmd.flags;
 	const lines = Math.max(1, Math.min(1_000, Math.floor(cmd.flags.lines ?? 100)));
 	// Follow mode reads the full 1000-line window on every request so overlap
 	// trimming sees a stable, sliding tail; the initial print is cut to `lines`.
-	const first = await client.request({
+	let result = await client.request({
 		op: "logs",
-		name,
-		lines: cmd.flags.follow ? 1_000 : lines,
+		unit: unit.id,
+		lines: follow ? 1_000 : lines,
 		head: cmd.flags.head,
-		grep: cmd.flags.grep,
+		grep,
 		follow: false,
-		renderTerminalRows: !cmd.flags.follow,
 		timeoutMs: 30_000,
 	});
-	if (first.op !== "logs") throw new Error(`Unexpected broker response ${first.op}`);
-	if (!cmd.flags.follow) {
-		const text = first.terminalRows !== undefined ? first.terminalRows.join("\n") : first.text.replace(/\n$/, "");
+	if (!follow) {
+		const text = (result.terminalOutput || result.text).replace(/\n$/, "");
 		if (text) console.log(text);
-		console.log(chalk.dim(`[${name}: ${first.state}]`));
-		return;
+	} else {
+		const initial = result.text.replace(/\n$/, "").split("\n").slice(-lines).join("\n");
+		if (initial) process.stdout.write(`${initial}\n`);
+		while (!TERMINAL_STATES[result.unit.state]) {
+			const previous = result.text;
+			result = await client.request({
+				op: "logs",
+				unit: unit.id,
+				lines: 1_000,
+				head: false,
+				grep,
+				follow: true,
+				cursor: result.cursor,
+				timeoutMs: 30_000,
+			});
+			// The daemon always returns the tail window (cursor is only a wait
+			// watermark), so trim the part we already printed.
+			const fresh = result.text.slice(overlapLength(previous, result.text));
+			if (fresh) process.stdout.write(fresh.endsWith("\n") ? fresh : `${fresh}\n`);
+		}
 	}
-	const initial = first.text.replace(/\n$/, "").split("\n").slice(-lines).join("\n");
-	if (initial) process.stdout.write(`${initial}\n`);
-	let previous = first.text;
-	let cursor = first.cursor;
-	let state = first.state;
-	while (!TERMINAL_STATES[state]) {
-		const next = await client.request({
-			op: "logs",
-			name,
-			lines: 1_000,
-			head: false,
-			grep: cmd.flags.grep,
-			follow: true,
-			cursor,
-			renderTerminalRows: false,
-			timeoutMs: 30_000,
-		});
-		if (next.op !== "logs") throw new Error(`Unexpected broker response ${next.op}`);
-		// The broker always returns the tail window (cursor is only a wait
-		// watermark), so trim the part we already printed.
-		const fresh = next.text.slice(overlapLength(previous, next.text));
-		if (fresh) process.stdout.write(fresh.endsWith("\n") ? fresh : `${fresh}\n`);
-		previous = next.text;
-		cursor = next.cursor;
-		state = next.state;
-	}
-	console.log(chalk.dim(`[${name}: ${state}]`));
+	console.log(chalk.dim(`[${unit.key}: ${result.unit.state}]`));
 }
 
 /** Longest suffix of `previous` that is a prefix of `next` — the already-printed portion of a tail window. */
 function overlapLength(previous: string, next: string): number {
 	for (let k = Math.min(previous.length, next.length); k > 0; k--) {
-		const offset = previous.length - k;
-		let match = true;
-		for (let i = 0; i < k; i++) {
-			if (previous.charCodeAt(offset + i) !== next.charCodeAt(i)) {
-				match = false;
-				break;
-			}
-		}
-		if (match) return k;
+		if (previous.endsWith(next.slice(0, k))) return k;
 	}
 	return 0;
 }

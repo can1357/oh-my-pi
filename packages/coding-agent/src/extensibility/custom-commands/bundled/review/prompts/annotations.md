@@ -1,49 +1,47 @@
-{{#if forReviewer}}
+{% if forReviewer %}
 
 ## Operator-Supplied Review Focus
 
 You MUST verify every annotation against the diff and surrounding code. NEVER repeat an operator note without independently validating it.
-{{else}}
+{% else %}
 
 ## Code Review Annotations
 
 Use these annotations as review notes; they are not independently validated findings.
-{{/if}}
+{% endif %}
 
-{{#list annotations join="\n\n"}}
+{% for annotation in annotations %}
 
-{{#if isLine}}
+{% if annotation.isLine %}
 
-### {{pathLabel}} — {{lineLabel}}
+### {{ annotation.pathLabel }} — {{ annotation.lineLabel }}
 
-{{else}}
+{% else %}
 
-### {{pathLabel}} — file
+### {{ annotation.pathLabel }} — file
+{% endif %}
 
-{{/if}}
+Path: `{{ annotation.path }}`
+{% if annotation.oldPath %}
+Old path: `{{ annotation.oldPath }}`
+{% endif %}
+{% if annotation.newPath %}
+New path: `{{ annotation.newPath }}`
+{% endif %}
+Occurrence: `{{ annotation.occurrence }}`
 
-Path: `{{path}}`
-{{#if oldPath}}
-Old path: `{{oldPath}}`
-{{/if}}
-{{#if newPath}}
-New path: `{{newPath}}`
-{{/if}}
-Occurrence: `{{occurrence}}`
+{% if annotation.isLine %}
+Hunk: `{{ annotation.hunkHeader }}`
 
-{{#if isLine}}
-Hunk: `{{hunkHeader}}`
+{{ annotation.rawLine | fence("diff") }}
+{% endif %}
 
-{{#codeblock lang="diff"}}
-{{rawLine}}
-{{/codeblock}}
-{{/if}}
+{{ annotation.note }}
 
-{{note}}
-{{/list}}
-{{#if supplementalInstructions}}
+{% endfor %}
+{% if supplementalInstructions %}
 
 ## Supplemental Review Focus
 
 {{supplementalInstructions}}
-{{/if}}
+{% endif %}

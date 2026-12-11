@@ -7,9 +7,9 @@
  *
  * Only the `http/protobuf` transport is supported — an
  * `OTEL_EXPORTER_OTLP*_PROTOCOL` of `grpc` or `http/json` declines rather than
- * misrouting protobuf payloads. The exporter line is pinned to the 0.218/2.7
- * family validated under Bun; the 1.x OTLP line deadlocks when its
- * `req.on("close")` handler fires after a successful export.
+ * misrouting protobuf payloads. The exporter line is pinned to the 0.301/3.1
+ * family validated under Bun by the real-export tests; the 1.x OTLP line
+ * deadlocks when its `req.on("close")` handler fires after a successful export.
  */
 import type {
 	AgentRunCoverage,
@@ -21,17 +21,19 @@ import type {
 	CostEstimatorContext,
 	ToolStatus,
 } from "@oh-my-pi/pi-agent-core";
-import { logger, postmortem } from "@oh-my-pi/pi-utils";
+import { $otelEnv, logger, postmortem, untilAborted, withOmpOtelEnv } from "@oh-my-pi/pi-utils";
 import {
 	type Attributes,
-	type AttributeValue,
 	type Counter,
 	context,
 	type Histogram,
+	logs,
+	type Logger as OtelLogger,
 	type Meter,
 	metrics,
+	SeverityNumber,
+	trace,
 } from "@opentelemetry/api";
-import { type LogAttributes, logs, type Logger as OtelLogger, SeverityNumber } from "@opentelemetry/api-logs";
 import { AsyncLocalStorageContextManager } from "@opentelemetry/context-async-hooks";
 import { OTLPLogExporter } from "@opentelemetry/exporter-logs-otlp-proto";
 import { OTLPMetricExporter } from "@opentelemetry/exporter-metrics-otlp-proto";
@@ -39,8 +41,7 @@ import { OTLPTraceExporter } from "@opentelemetry/exporter-trace-otlp-proto";
 import { detectResources, envDetector, resourceFromAttributes } from "@opentelemetry/resources";
 import { BatchLogRecordProcessor, LoggerProvider } from "@opentelemetry/sdk-logs";
 import { MeterProvider, PeriodicExportingMetricReader } from "@opentelemetry/sdk-metrics";
-import { BatchSpanProcessor } from "@opentelemetry/sdk-trace-base";
-import { NodeTracerProvider } from "@opentelemetry/sdk-trace-node";
+import { BatchSpanProcessor, TracerProvider } from "@opentelemetry/sdk-trace";
 import type { TelemetryModelPricingResolver, TelemetrySignalConfig } from "./telemetry-export";
 
 /**
@@ -49,6 +50,8 @@ import type { TelemetryModelPricingResolver, TelemetrySignalConfig } from "./tel
  * telemetry until a batch window elapses or the process exits.
  */
 const FLUSH_INTERVAL_MS = 30_000;
+/** OTLP delivery is best-effort at process exit; a stalled collector must not hold the terminal open. */
+const SHUTDOWN_EXPORT_BUDGET_MS = 750;
 
 const SERVICE_NAME = "oh-my-pi";
 
@@ -70,7 +73,7 @@ const LOG_LEVEL_WEIGHT: Record<logger.LogLevel, number> = {
 
 const TOOL_STATUSES = ["ok", "error", "skipped", "blocked", "timeout", "aborted"] satisfies readonly ToolStatus[];
 
-let traceProvider: NodeTracerProvider | undefined;
+let traceProvider: TracerProvider | undefined;
 let logProvider: LoggerProvider | undefined;
 let meterProvider: MeterProvider | undefined;
 let metricRecorder: AgentMetricRecorder | undefined;
@@ -146,47 +149,66 @@ export function createTelemetryExportConfig(
 	};
 }
 
-/** Register global trace/log/meter providers for the enabled signals. */
+/**
+ * Register global trace/log/meter providers for the enabled signals.
+ *
+ * The OpenTelemetry SDK reads its `OTEL_*` configuration (exporter endpoint,
+ * headers, timeouts, compression, resource attributes) from
+ * `process.env` at construction. OMP keeps the values from its own `.env` files
+ * out of the process environment, so everything that constructs SDK objects runs
+ * in one synchronous {@link withOmpOtelEnv} window. Nothing here awaits, and the
+ * SDK reads no `OTEL_*` setting at export time; `test/otel-env-window.test.ts`
+ * guards the latter.
+ */
 export async function registerProviders(signalConfig: TelemetrySignalConfig): Promise<void> {
-	// `envDetector` parses OTEL_RESOURCE_ATTRIBUTES (percent-decoded, per spec) and
-	// OTEL_SERVICE_NAME; merged last so both take precedence over the fallback
-	// service.name — with OTEL_SERVICE_NAME still winning service.name inside the
-	// detector itself.
-	const resource = resourceFromAttributes({ "service.name": SERVICE_NAME }).merge(
-		detectResources({ detectors: [envDetector] }),
-	);
+	withOmpOtelEnv(() => {
+		// `envDetector` parses OTEL_RESOURCE_ATTRIBUTES (percent-decoded, per spec) and
+		// OTEL_SERVICE_NAME; merged last so both take precedence over the fallback
+		// service.name — with OTEL_SERVICE_NAME still winning service.name inside the
+		// detector itself.
+		const resource = resourceFromAttributes({ "service.name": SERVICE_NAME }).merge(
+			detectResources({ detectors: [envDetector] }),
+		);
 
-	if (signalConfig.trace) {
-		const exporter = new OTLPTraceExporter();
-		traceProvider = new NodeTracerProvider({
-			resource,
-			spanProcessors: [new BatchSpanProcessor(exporter)],
-		});
-		traceProvider.register({ contextManager: new AsyncLocalStorageContextManager().enable() });
-	}
+		if (signalConfig.trace) {
+			const exporter = new OTLPTraceExporter();
+			traceProvider = new TracerProvider({
+				resource,
+				spanProcessors: [new BatchSpanProcessor({ exporter })],
+			});
+			trace.setGlobalTracerProvider(traceProvider);
+			context.setGlobalContextManager(new AsyncLocalStorageContextManager().enable());
+		}
 
-	if (signalConfig.metric) {
-		const exporter = new OTLPMetricExporter();
-		meterProvider = new MeterProvider({
-			resource,
-			readers: [new PeriodicExportingMetricReader({ exporter })],
-		});
-		metrics.setGlobalMeterProvider(meterProvider);
-		metricRecorder = new AgentMetricRecorder(metrics.getMeter("@oh-my-pi/pi-coding-agent"));
-	}
+		if (signalConfig.metric) {
+			const exporter = new OTLPMetricExporter();
+			meterProvider = new MeterProvider({
+				resource,
+				readers: [new PeriodicExportingMetricReader({ exporter })],
+			});
+			metrics.setGlobalMeterProvider(meterProvider);
+			metricRecorder = new AgentMetricRecorder(metrics.getMeter("@oh-my-pi/pi-coding-agent"));
+		}
 
-	if (signalConfig.log) {
-		const exporter = new OTLPLogExporter();
-		logProvider = new LoggerProvider({
-			resource,
-			processors: [new BatchLogRecordProcessor({ exporter })],
-		});
-		logs.setGlobalLoggerProvider(logProvider);
-		otelLogger = logProvider.getLogger("@oh-my-pi/pi-coding-agent");
-		unregisterLogSink = logger.registerLogSink(event => {
-			emitOtelLog(event.level, event.message, logAttributesFromContext(event.context), "omp.log", event.timestamp);
-		});
-	}
+		if (signalConfig.log) {
+			const exporter = new OTLPLogExporter();
+			logProvider = new LoggerProvider({
+				resource,
+				processors: [new BatchLogRecordProcessor({ exporter })],
+			});
+			logs.setGlobalLoggerProvider(logProvider);
+			otelLogger = logProvider.getLogger("@oh-my-pi/pi-coding-agent");
+			unregisterLogSink = logger.registerLogSink(event => {
+				emitOtelLog(
+					event.level,
+					event.message,
+					logAttributesFromContext(event.context),
+					"omp.log",
+					event.timestamp,
+				);
+			});
+		}
+	});
 
 	const flushTimer = setInterval(() => {
 		flushTelemetryExport().catch(() => {});
@@ -201,7 +223,13 @@ export async function registerProviders(signalConfig: TelemetrySignalConfig): Pr
 		if (traceProvider) shutdowns.push(traceProvider.shutdown());
 		if (logProvider) shutdowns.push(logProvider.shutdown());
 		if (meterProvider) shutdowns.push(meterProvider.shutdown());
-		await Promise.all(shutdowns);
+		const timeout = AbortSignal.timeout(SHUTDOWN_EXPORT_BUDGET_MS);
+		try {
+			await untilAborted(timeout, Promise.all(shutdowns));
+		} catch (error) {
+			if (!timeout.aborted) throw error;
+			logger.warn("OTLP export did not finish before process exit", { timeoutMs: SHUTDOWN_EXPORT_BUDGET_MS });
+		}
 	});
 }
 
@@ -377,12 +405,12 @@ function emitTelemetryWarningLog(warning: AgentTelemetryWarning): void {
 function emitOtelLog(
 	level: logger.LogLevel,
 	body: string,
-	attributes: LogAttributes,
+	attributes: Attributes,
 	eventName: string,
 	timestamp = new Date(),
 ): void {
 	if (!otelLogger) return;
-	const minLevel = parseOtelLogLevel(process.env.OTEL_LOG_LEVEL);
+	const minLevel = parseOtelLogLevel($otelEnv("OTEL_LOG_LEVEL"));
 	if (minLevel === "none") return;
 	if (LOG_LEVEL_WEIGHT[level] > LOG_LEVEL_WEIGHT[minLevel]) return;
 	otelLogger.emit({
@@ -414,8 +442,8 @@ function parseOtelLogLevel(raw: string | undefined): OtelLogLevel {
 	}
 }
 
-function logAttributesFromContext(input: Record<string, unknown> | undefined): LogAttributes {
-	const out: LogAttributes = { "process.pid": process.pid };
+function logAttributesFromContext(input: Record<string, unknown> | undefined): Attributes {
+	const out: Attributes = { "process.pid": process.pid };
 	if (!input) return out;
 	for (const key in input) {
 		const attr = logAttributeValue(input[key]);
@@ -424,7 +452,7 @@ function logAttributesFromContext(input: Record<string, unknown> | undefined): L
 	return out;
 }
 
-function logAttributeValue(value: unknown): AttributeValue | undefined {
+function logAttributeValue(value: unknown): string | number | boolean | undefined {
 	if (value === undefined || value === null) return undefined;
 	if (typeof value === "string" || typeof value === "number" || typeof value === "boolean") return value;
 	if (value instanceof Error) {

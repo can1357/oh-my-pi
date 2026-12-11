@@ -1,447 +1,95 @@
 import { describe, expect, it } from "bun:test";
-import * as fs from "node:fs/promises";
-import * as path from "node:path";
 import { type } from "@oh-my-pi/omptype";
-import type { Api, Context, Model, Tool, ToolResultMessage } from "@oh-my-pi/pi-ai";
 import { complete } from "@oh-my-pi/pi-ai";
-import type { OptionsForApi } from "@oh-my-pi/pi-ai/types";
+import type { Api, Context, Model, ToolResultMessage } from "@oh-my-pi/pi-ai";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { e2eApiKey, resolveApiKey } from "./oauth";
 
-// Resolve OAuth tokens at module level (async, runs before tests)
-const oauthTokens = await Promise.all([
+const [anthropic, copilot, codex] = await Promise.all([
 	resolveApiKey("anthropic"),
 	resolveApiKey("github-copilot"),
-	resolveApiKey("google-gemini-cli"),
-	resolveApiKey("google-antigravity"),
 	resolveApiKey("openai-codex"),
 ]);
-const [anthropicOAuthToken, githubCopilotToken, geminiCliToken, antigravityToken, openaiCodexToken] = oauthTokens;
+const keyCases = [
+	["google", "gemini-2.5-flash", "GEMINI_API_KEY"],
+	["openai", "gpt-4o-mini", "OPENAI_API_KEY"],
+	["openai", "gpt-5-mini", "OPENAI_API_KEY"],
+	["anthropic", "claude-haiku-4-5", "ANTHROPIC_API_KEY"],
+	["openrouter", "z-ai/glm-4.5v", "OPENROUTER_API_KEY"],
+	["mistral", "pixtral-12b", "MISTRAL_API_KEY"],
+] as const;
+const oauthCases = [
+	["anthropic", "claude-sonnet-4-5", anthropic],
+	["github-copilot", "gpt-4o", copilot],
+	["github-copilot", "claude-sonnet-4", copilot],
+	["openai-codex", "gpt-5.5", codex],
+] as const;
 
-/**
- * Test that tool results containing only images work correctly across all providers.
- * This verifies that:
- * 1. Tool results can contain image content blocks
- * 2. Providers correctly pass images from tool results to the LLM
- * 3. The LLM can see and describe images returned by tools
- */
-async function handleToolWithImageResult<TApi extends Api>(model: Model<TApi>, options?: OptionsForApi<TApi>) {
-	// Check if the model supports images
-	if (!model.input.includes("image")) {
-		console.log(`Skipping tool image result test - model ${model.id} doesn't support images`);
-		return;
-	}
+async function checkImageResult(model: Model<Api>, mixed: boolean, apiKey?: string) {
+	if (!model.input.includes("image")) return;
 
-	// Read the test image
-	const imagePath = path.join(import.meta.dir, "data", "red-circle.png");
-	const imageBuffer = await fs.readFile(imagePath);
-	const base64Image = imageBuffer.toBase64();
-
-	// Define a tool that returns only an image (no text)
-	const getImageSchema = type({});
-	const getImageTool: Tool<typeof getImageSchema> = {
-		name: "get_circle",
-		description: "Returns a circle image for visualization",
-		parameters: getImageSchema,
-	};
-
+	const tool = { name: "get_circle", description: "Returns an image", parameters: type({}) };
 	const context: Context = {
 		systemPrompt: ["You are a helpful assistant that uses tools when asked."],
 		messages: [
 			{
 				role: "user",
-				content: "Call the get_circle tool to get an image, and describe what you see, shapes, colors, etc.",
+				content: mixed
+					? "Call get_circle and describe what you learn from its text and image, including the picture's color and shape."
+					: "Call get_circle and describe the picture's color and shape.",
 				timestamp: Date.now(),
 			},
 		],
-		tools: [getImageTool],
+		tools: [tool],
 	};
+	const first = await complete(model, context, { apiKey });
+	expect(first.stopReason).toBe("toolUse");
+	const call = first.content.find(block => block.type === "toolCall");
+	if (!call) throw new Error("Expected tool call");
+	expect(call.name).toBe(tool.name);
 
-	// First request - LLM should call the tool
-	const firstResponse = await complete(model, context, options);
-	expect(firstResponse.stopReason).toBe("toolUse");
-
-	// Find the tool call
-	const toolCall = firstResponse.content.find(b => b.type === "toolCall");
-	expect(toolCall).toBeTruthy();
-	if (toolCall?.type !== "toolCall") {
-		throw new Error("Expected tool call");
-	}
-	expect(toolCall.name).toBe("get_circle");
-
-	// Add the tool call to context
-	context.messages.push(firstResponse);
-
-	// Create tool result with ONLY an image (no text)
-	const toolResult: ToolResultMessage = {
+	const content: ToolResultMessage["content"] = [];
+	if (mixed) content.push({ type: "text", text: "This circle has a diameter of 100 pixels." });
+	const image = Bun.file(`${import.meta.dir}/data/red-circle.png`);
+	content.push({ type: "image", data: (await image.bytes()).toBase64(), mimeType: "image/png" });
+	context.messages.push(first, {
 		role: "toolResult",
-		toolCallId: toolCall.id,
-		toolName: toolCall.name,
-		content: [
-			{
-				type: "image",
-				data: base64Image,
-				mimeType: "image/png",
-			},
-		],
+		toolCallId: call.id,
+		toolName: call.name,
+		content,
 		isError: false,
 		timestamp: Date.now(),
-	};
+	});
 
-	context.messages.push(toolResult);
+	const second = await complete(model, context, { apiKey });
+	expect(second.stopReason).toBe("stop");
+	expect(second.errorMessage).toBeFalsy();
+	const text = second.content.find(block => block.type === "text")?.text.toLowerCase();
+	expect(text).toContain("red");
+	expect(text).toContain("circle");
+	if (mixed) expect(text).toMatch(/diameter|100|pixel/);
+}
 
-	// Second request - LLM should describe the image from the tool result
-	const secondResponse = await complete(model, context, options);
-	expect(secondResponse.stopReason).toBe("stop");
-	expect(secondResponse.errorMessage).toBeFalsy();
-
-	// Verify the LLM can see and describe the image
-	const textContent = secondResponse.content.find(b => b.type === "text");
-	expect(textContent).toBeTruthy();
-	if (textContent && textContent.type === "text") {
-		const lowerContent = textContent.text.toLowerCase();
-		// Should mention red and circle since that's what the image shows
-		expect(lowerContent).toContain("red");
-		expect(lowerContent).toContain("circle");
+function checkProvider(label: string, enabled: boolean, model: () => Model<Api>, apiKey?: string) {
+	for (const mixed of [false, true]) {
+		it.skipIf(!enabled)(
+			`${label} handles ${mixed ? "text and image" : "image-only"} tool results`,
+			async () => {
+				await checkImageResult(model(), mixed, apiKey);
+			},
+			{ retry: 3, timeout: 30_000 },
+		);
 	}
 }
 
-/**
- * Test that tool results containing both text and images work correctly across all providers.
- * This verifies that:
- * 1. Tool results can contain mixed content blocks (text + images)
- * 2. Providers correctly pass both text and images from tool results to the LLM
- * 3. The LLM can see both the text and images in tool results
- */
-async function handleToolWithTextAndImageResult<TApi extends Api>(model: Model<TApi>, options?: OptionsForApi<TApi>) {
-	// Check if the model supports images
-	if (!model.input.includes("image")) {
-		console.log(`Skipping tool text+image result test - model ${model.id} doesn't support images`);
-		return;
+describe("Tool results with images", () => {
+	for (const [provider, id, key] of keyCases) {
+		checkProvider(`${provider}/${id}`, !!e2eApiKey(key), () => {
+			const model = getBundledModel(provider, id);
+			return id === "gpt-4o-mini" ? { ...model, api: "openai-completions" } : model;
+		});
 	}
-
-	// Read the test image
-	const imagePath = path.join(import.meta.dir, "data", "red-circle.png");
-	const imageBuffer = await fs.readFile(imagePath);
-	const base64Image = imageBuffer.toBase64();
-
-	// Define a tool that returns both text and an image
-	const getImageSchema = type({});
-	const getImageTool: Tool<typeof getImageSchema> = {
-		name: "get_circle_with_description",
-		description: "Returns a circle image with a text description",
-		parameters: getImageSchema,
-	};
-
-	const context: Context = {
-		systemPrompt: ["You are a helpful assistant that uses tools when asked."],
-		messages: [
-			{
-				role: "user",
-				content:
-					"Use the get_circle_with_description tool and tell me what you learned. Also say what color the shape is.",
-				timestamp: Date.now(),
-			},
-		],
-		tools: [getImageTool],
-	};
-
-	// First request - LLM should call the tool
-	const firstResponse = await complete(model, context, options);
-	expect(firstResponse.stopReason).toBe("toolUse");
-
-	// Find the tool call
-	const toolCall = firstResponse.content.find(b => b.type === "toolCall");
-	expect(toolCall).toBeTruthy();
-	if (toolCall?.type !== "toolCall") {
-		throw new Error("Expected tool call");
+	for (const [provider, id, token] of oauthCases) {
+		checkProvider(`${provider}/${id} (OAuth)`, !!token, () => getBundledModel(provider, id), token);
 	}
-	expect(toolCall.name).toBe("get_circle_with_description");
-
-	// Add the tool call to context
-	context.messages.push(firstResponse);
-
-	// Create tool result with BOTH text and image
-	const toolResult: ToolResultMessage = {
-		role: "toolResult",
-		toolCallId: toolCall.id,
-		toolName: toolCall.name,
-		content: [
-			{
-				type: "text",
-				text: "This is a geometric shape with specific properties: it has a diameter of 100 pixels.",
-			},
-			{
-				type: "image",
-				data: base64Image,
-				mimeType: "image/png",
-			},
-		],
-		isError: false,
-		timestamp: Date.now(),
-	};
-
-	context.messages.push(toolResult);
-
-	// Second request - LLM should describe both the text and image from the tool result
-	const secondResponse = await complete(model, context, options);
-	expect(secondResponse.stopReason).toBe("stop");
-	expect(secondResponse.errorMessage).toBeFalsy();
-
-	// Verify the LLM can see both text and image
-	const textContent = secondResponse.content.find(b => b.type === "text");
-	expect(textContent).toBeTruthy();
-	if (textContent && textContent.type === "text") {
-		const lowerContent = textContent.text.toLowerCase();
-		// Should mention details from the text (diameter/pixels)
-		expect(lowerContent.match(/diameter|100|pixel/)).toBeTruthy();
-		// Should also mention the visual properties (red and circle)
-		expect(lowerContent).toContain("red");
-		expect(lowerContent).toContain("circle");
-	}
-}
-
-describe("Tool Results with Images", () => {
-	describe.skipIf(!e2eApiKey("GEMINI_API_KEY"))("Google Provider (gemini-2.5-flash)", () => {
-		const llm = getBundledModel("google", "gemini-2.5-flash");
-
-		it(
-			"should handle tool result with only image",
-			async () => {
-				await handleToolWithImageResult(llm);
-			},
-			{ retry: 3, timeout: 30000 },
-		);
-
-		it(
-			"should handle tool result with text and image",
-			async () => {
-				await handleToolWithTextAndImageResult(llm);
-			},
-			{ retry: 3, timeout: 30000 },
-		);
-	});
-
-	describe.skipIf(!e2eApiKey("OPENAI_API_KEY"))("OpenAI Completions Provider (gpt-4o-mini)", () => {
-		const llm: Model<"openai-completions"> = {
-			...getBundledModel("openai", "gpt-4o-mini"),
-			api: "openai-completions",
-		};
-
-		it(
-			"should handle tool result with only image",
-			async () => {
-				await handleToolWithImageResult(llm);
-			},
-			{ retry: 3, timeout: 30000 },
-		);
-
-		it(
-			"should handle tool result with text and image",
-			async () => {
-				await handleToolWithTextAndImageResult(llm);
-			},
-			{ retry: 3, timeout: 30000 },
-		);
-	});
-
-	describe.skipIf(!e2eApiKey("OPENAI_API_KEY"))("OpenAI Responses Provider (gpt-5-mini)", () => {
-		const llm = getBundledModel("openai", "gpt-5-mini");
-
-		it(
-			"should handle tool result with only image",
-			async () => {
-				await handleToolWithImageResult(llm);
-			},
-			{ retry: 3, timeout: 30000 },
-		);
-
-		it(
-			"should handle tool result with text and image",
-			async () => {
-				await handleToolWithTextAndImageResult(llm);
-			},
-			{ retry: 3, timeout: 30000 },
-		);
-	});
-
-	describe.skipIf(!e2eApiKey("ANTHROPIC_API_KEY"))("Anthropic Provider (claude-haiku-4-5)", () => {
-		const model = getBundledModel("anthropic", "claude-haiku-4-5");
-
-		it(
-			"should handle tool result with only image",
-			async () => {
-				await handleToolWithImageResult(model);
-			},
-			{ retry: 3, timeout: 30000 },
-		);
-
-		it(
-			"should handle tool result with text and image",
-			async () => {
-				await handleToolWithTextAndImageResult(model);
-			},
-			{ retry: 3, timeout: 30000 },
-		);
-	});
-
-	describe.skipIf(!e2eApiKey("OPENROUTER_API_KEY"))("OpenRouter Provider (glm-4.5v)", () => {
-		const llm = getBundledModel("openrouter", "z-ai/glm-4.5v");
-
-		it(
-			"should handle tool result with only image",
-			async () => {
-				await handleToolWithImageResult(llm);
-			},
-			{ retry: 3, timeout: 30000 },
-		);
-
-		it(
-			"should handle tool result with text and image",
-			async () => {
-				await handleToolWithTextAndImageResult(llm);
-			},
-			{ retry: 3, timeout: 30000 },
-		);
-	});
-
-	describe.skipIf(!e2eApiKey("MISTRAL_API_KEY"))("Mistral Provider (pixtral-12b)", () => {
-		const llm = getBundledModel("mistral", "pixtral-12b");
-
-		it(
-			"should handle tool result with only image",
-			async () => {
-				await handleToolWithImageResult(llm);
-			},
-			{ retry: 3, timeout: 30000 },
-		);
-
-		it(
-			"should handle tool result with text and image",
-			async () => {
-				await handleToolWithTextAndImageResult(llm);
-			},
-			{ retry: 3, timeout: 30000 },
-		);
-	});
-
-	describe("Anthropic OAuth Provider (claude-sonnet-4-5)", () => {
-		const model = getBundledModel("anthropic", "claude-sonnet-4-5");
-
-		it.skipIf(!anthropicOAuthToken)(
-			"should handle tool result with only image",
-			async () => {
-				await handleToolWithImageResult(model, { apiKey: anthropicOAuthToken });
-			},
-			{ retry: 3, timeout: 30000 },
-		);
-
-		it.skipIf(!anthropicOAuthToken)(
-			"should handle tool result with text and image",
-			async () => {
-				await handleToolWithTextAndImageResult(model, { apiKey: anthropicOAuthToken });
-			},
-			{ retry: 3, timeout: 30000 },
-		);
-	});
-
-	describe("GitHub Copilot Provider", () => {
-		it.skipIf(!githubCopilotToken)(
-			"gpt-4o - should handle tool result with only image",
-			async () => {
-				const llm = getBundledModel("github-copilot", "gpt-4o");
-				await handleToolWithImageResult(llm, { apiKey: githubCopilotToken });
-			},
-			{ retry: 3, timeout: 30000 },
-		);
-
-		it.skipIf(!githubCopilotToken)(
-			"gpt-4o - should handle tool result with text and image",
-			async () => {
-				const llm = getBundledModel("github-copilot", "gpt-4o");
-				await handleToolWithTextAndImageResult(llm, { apiKey: githubCopilotToken });
-			},
-			{ retry: 3, timeout: 30000 },
-		);
-
-		it.skipIf(!githubCopilotToken)(
-			"claude-sonnet-4 - should handle tool result with only image",
-			async () => {
-				const llm = getBundledModel("github-copilot", "claude-sonnet-4");
-				await handleToolWithImageResult(llm, { apiKey: githubCopilotToken });
-			},
-			{ retry: 3, timeout: 30000 },
-		);
-
-		it.skipIf(!githubCopilotToken)(
-			"claude-sonnet-4 - should handle tool result with text and image",
-			async () => {
-				const llm = getBundledModel("github-copilot", "claude-sonnet-4");
-				await handleToolWithTextAndImageResult(llm, { apiKey: githubCopilotToken });
-			},
-			{ retry: 3, timeout: 30000 },
-		);
-	});
-
-	describe("Google Gemini CLI Provider", () => {
-		it.skipIf(!geminiCliToken)(
-			"gemini-2.5-flash - should handle tool result with only image",
-			async () => {
-				const llm = getBundledModel("google-gemini-cli", "gemini-2.5-flash");
-				await handleToolWithImageResult(llm, { apiKey: geminiCliToken });
-			},
-			{ retry: 3, timeout: 30000 },
-		);
-
-		it.skipIf(!geminiCliToken)(
-			"gemini-2.5-flash - should handle tool result with text and image",
-			async () => {
-				const llm = getBundledModel("google-gemini-cli", "gemini-2.5-flash");
-				await handleToolWithTextAndImageResult(llm, { apiKey: geminiCliToken });
-			},
-			{ retry: 3, timeout: 30000 },
-		);
-	});
-
-	describe("Google Antigravity Provider", () => {
-		it.skipIf(!antigravityToken)(
-			"gemini-3-flash - should handle tool result with only image",
-			async () => {
-				const llm = getBundledModel("google-antigravity", "gemini-3-flash");
-				await handleToolWithImageResult(llm, { apiKey: antigravityToken });
-			},
-			{ retry: 3, timeout: 30000 },
-		);
-
-		it.skipIf(!antigravityToken)(
-			"gemini-3-flash - should handle tool result with text and image",
-			async () => {
-				const llm = getBundledModel("google-antigravity", "gemini-3-flash");
-				await handleToolWithTextAndImageResult(llm, { apiKey: antigravityToken });
-			},
-			{ retry: 3, timeout: 30000 },
-		);
-
-		// Note: gpt-oss-120b-medium does not support images, so not tested here
-	});
-
-	describe("OpenAI Codex Provider", () => {
-		it.skipIf(!openaiCodexToken)(
-			"gpt-5.5 - should handle tool result with only image",
-			async () => {
-				const llm = getBundledModel("openai-codex", "gpt-5.5");
-				await handleToolWithImageResult(llm, { apiKey: openaiCodexToken });
-			},
-			{ retry: 3, timeout: 30000 },
-		);
-
-		it.skipIf(!openaiCodexToken)(
-			"gpt-5.5 - should handle tool result with text and image",
-			async () => {
-				const llm = getBundledModel("openai-codex", "gpt-5.5");
-				await handleToolWithTextAndImageResult(llm, { apiKey: openaiCodexToken });
-			},
-			{ retry: 3, timeout: 30000 },
-		);
-	});
 });

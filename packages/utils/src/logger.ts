@@ -7,11 +7,13 @@
  * transport so a process supervisor (pm2, journald, k8s) captures the logs.
  *
  * Each entry includes `process.pid` so concurrent omp instances stay
- * traceable. The file is created on the first record written. Records are
- * batched — one write per second or per 64 KiB — while `warn`/`error` records
- * are written at once together with everything buffered before them; exit,
- * fatal, and signal paths flush the rest. `OMP_LOG_LEVEL` optionally limits
- * the levels written to the file (default: all).
+ * traceable, and the fields of the enclosing {@link withContext} (a session's
+ * `sessionId`) so sessions sharing one process stay apart. The file is created
+ * on the first record written. Records are batched — one write per second or
+ * per 64 KiB — while `warn`/`error` records are written at once together with
+ * everything buffered before them; exit, fatal, and signal paths flush the
+ * rest. `OMP_LOG_LEVEL` optionally limits the levels written to the file and
+ * the console (default: all).
  */
 import { AsyncLocalStorage } from "node:async_hooks";
 import * as fs from "node:fs";
@@ -20,8 +22,11 @@ import * as path from "node:path";
 import { isPromise } from "node:util/types";
 import { getLogsDir, localDay } from "./dirs";
 import { RotatingFileSink } from "./logger/rotating-file";
-import { setStderrRedirectTarget } from "./stderr-guard";
-import { drainModuleLoadEvents } from "./timing-buffer";
+import { isPidAlive } from "./pid";
+import { sanitizeText } from "./sanitize-text";
+import { setTerminalOutputRedirectTarget } from "./terminal-output-guard";
+import { drainModuleLoadEvents, type ModuleLoadEvent, stopModuleLoadTiming, timingModeIncludes } from "./timing-buffer";
+import { isRecord } from "./type-guards";
 /** Severity names accepted by the centralized logger. */
 export type LogLevel = "error" | "warn" | "info" | "debug";
 
@@ -36,7 +41,102 @@ export interface LogEvent {
 /** Receives each structured log event after the local transport path runs. */
 export type LogSink = (event: LogEvent) => void;
 
+/**
+ * Destination that takes this thread's log records in place of its own
+ * transports and sinks (a worker thread routing records to the main thread's
+ * logger); see {@link setLogForwarder}.
+ */
+export interface LogForwarder {
+	/**
+	 * Take one record. Its context is already merged over the enclosing
+	 * {@link withContext} fields and reduced to plain JSON data, so it survives
+	 * a structured clone; `timestamp` is when the record was logged.
+	 */
+	emit(event: LogEvent): void;
+	/** Write every record emitted so far on the receiving side; backs {@link flush}. */
+	flush(): void;
+}
+
 const logSinks = new Set<LogSink>();
+
+/** Set by {@link setLogForwarder}: records go there instead of to local transports and sinks. */
+let logForwarder: LogForwarder | undefined;
+
+/**
+ * Route every later record logged on this thread to `forwarder` instead of the
+ * local transports and sinks, which then stay unused (no log file is opened);
+ * {@link flush} asks the forwarder to flush. `undefined` restores local logging.
+ * For worker threads, whose main thread owns the process log file.
+ */
+export function setLogForwarder(forwarder: LogForwarder | undefined): void {
+	logForwarder = forwarder;
+}
+
+/**
+ * Log a record another thread forwarded (see {@link setLogForwarder}): written
+ * to the local transports with its own timestamp, then handed to the sinks. Its
+ * context is taken as is; the caller's enclosing {@link withContext} is not
+ * merged in. On a thread that forwards itself, the record is forwarded on.
+ */
+export function emitForeign(event: LogEvent): void {
+	const forwarder = logForwarder;
+	if (forwarder) {
+		try {
+			forwarder.emit(event);
+		} catch {
+			// Forwarding is as best-effort as local writes.
+		}
+		return;
+	}
+	try {
+		emitLocally(event.level, event.message, event.context, event.timestamp);
+	} catch {
+		// Silently ignore logging failures
+	}
+	dispatchToSinks(event);
+}
+
+/** Forward one record logged on this thread; never throws. */
+function forwardRecord(
+	forwarder: LogForwarder,
+	level: LogLevel,
+	message: string,
+	context: Record<string, unknown> | undefined,
+): void {
+	try {
+		forwarder.emit({ level, message, context: forwardableContext(context), timestamp: new Date() });
+	} catch {
+		// Forwarding is as best-effort as local writes.
+	}
+}
+
+/**
+ * The call's context merged over the enclosing {@link withContext} fields (call
+ * fields win, as for sinks), as plain JSON data: errors become
+ * `{ name, message, stack, … }` exactly as in the log file. A context that
+ * cannot be serialized (a cycle, a bigint) is dropped from the record.
+ */
+function forwardableContext(context: Record<string, unknown> | undefined): Record<string, unknown> | undefined {
+	// An Error passed as the context carries its fields as non-enumerable properties.
+	let merged = context instanceof Error ? errorToRecord(context) : context;
+	const scoped = logContextStorage.getStore();
+	if (scoped) {
+		try {
+			merged = { ...scoped, ...merged };
+		} catch {
+			// A throwing getter must not turn a log call into a failure; keep the call's own fields.
+		}
+	}
+	if (merged === undefined) return undefined;
+	try {
+		const parsed: unknown = JSON.parse(
+			mayContainError(merged) ? JSON.stringify(merged, jsonReplacer) : JSON.stringify(merged),
+		);
+		return isRecord(parsed) ? parsed : undefined;
+	} catch {
+		return undefined;
+	}
+}
 
 /** Register an out-of-band log sink and return a disposer. */
 export function registerLogSink(sink: LogSink): () => void {
@@ -48,7 +148,22 @@ export function registerLogSink(sink: LogSink): () => void {
 
 function emitToSinks(level: LogLevel, message: string, context: Record<string, unknown> | undefined): void {
 	if (logSinks.size === 0) return;
-	const event: LogEvent = { level, message, context, timestamp: new Date() };
+	// The enclosing {@link withContext} fields reach sinks as they reach the file;
+	// call-site fields win, and a record outside any context keeps its own object.
+	const scoped = logContextStorage.getStore();
+	let merged = context;
+	if (scoped) {
+		try {
+			merged = { ...scoped, ...context };
+		} catch {
+			// A throwing getter must not turn a log call into a failure; sinks get the call's own fields.
+		}
+	}
+	dispatchToSinks({ level, message, context: merged, timestamp: new Date() });
+}
+
+function dispatchToSinks(event: LogEvent): void {
+	if (logSinks.size === 0) return;
 	for (const sink of logSinks) {
 		try {
 			sink(event);
@@ -68,15 +183,6 @@ const LEGACY_AUDIT_PATTERN = /^\.[0-9a-f]{8,}-audit\.json$/;
 const RETAINED_STALE_LOGS_PER_PROCESS_DAY = 1;
 const RETAINED_STALE_LOG_DAYS = 5;
 
-function processIsRunning(pid: number): boolean {
-	try {
-		process.kill(pid, 0);
-		return true;
-	} catch (error) {
-		return !(error instanceof Error && "code" in error && (error.code === "ESRCH" || error.code === "EINVAL"));
-	}
-}
-
 /**
  * Retain one newest completed-process log per process/day within the current
  * and previous four local calendar days, remove completed-process audit files
@@ -85,10 +191,10 @@ function processIsRunning(pid: number): boolean {
  * touched. The calendar-day boundary preserves daily diagnostic coverage while
  * bounding completed-process storage and scans.
  */
-function pruneStaleProcessLogs(dir: string): void {
+async function pruneStaleProcessLogs(dir: string): Promise<void> {
 	let entries: fs.Dirent[];
 	try {
-		entries = fs.readdirSync(dir, { withFileTypes: true });
+		entries = await fs.promises.readdir(dir, { withFileTypes: true });
 	} catch {
 		return;
 	}
@@ -100,53 +206,54 @@ function pruneStaleProcessLogs(dir: string): void {
 	cutoff.setHours(0, 0, 0, 0);
 	const cutoffMs = cutoff.getTime();
 
-	const staleLogsByProcessDay = new Map<string, Array<{ path: string; rollover: number }>>();
+	// A lone in-window log survives regardless of PID liveness. Only probe a PID or
+	// stat its files when there is something we might actually delete.
+	const logsByProcessDay = new Map<string, string | string[]>();
 	for (const entry of entries) {
 		if (!entry.isFile()) continue;
-		const entryPath = path.join(dir, entry.name);
-		const legacyMatch = LEGACY_LOG_PATTERN.exec(entry.name);
-		if (legacyMatch?.[1]) {
-			if (legacyMatch[1] < cutoffDate) removeBestEffort(entryPath);
+		const name = entry.name;
+		const log = PROCESS_LOG_PATTERN.exec(name);
+		if (log) {
+			const day = log[1]!;
+			if (day < cutoffDate || day > currentDate) {
+				if (!isPidAlive(Number(log[2]))) await removeBestEffort(path.join(dir, name));
+				continue;
+			}
+			const base = log[3] ? name.slice(0, -log[3].length - 1) : name;
+			const previous = logsByProcessDay.get(base);
+			if (previous === undefined) logsByProcessDay.set(base, name);
+			else if (typeof previous === "string") logsByProcessDay.set(base, [previous, name]);
+			else previous.push(name);
 			continue;
 		}
-		if (LEGACY_AUDIT_PATTERN.test(entry.name)) {
+		const audit = PROCESS_AUDIT_PATTERN.exec(name);
+		if (audit) {
+			if (!isPidAlive(Number(audit[1]))) await removeBestEffort(path.join(dir, name));
+			continue;
+		}
+		const legacy = LEGACY_LOG_PATTERN.exec(name);
+		if (legacy) {
+			if (legacy[1]! < cutoffDate) await removeBestEffort(path.join(dir, name));
+		} else if (LEGACY_AUDIT_PATTERN.test(name)) {
+			const file = path.join(dir, name);
 			try {
-				if (fs.statSync(entryPath).mtimeMs < cutoffMs) removeBestEffort(entryPath);
+				if ((await fs.promises.stat(file)).mtimeMs < cutoffMs) await removeBestEffort(file);
 			} catch {
 				// Another process may have pruned the same legacy audit.
 			}
-			continue;
 		}
-		const logMatch = PROCESS_LOG_PATTERN.exec(entry.name);
-		const auditMatch = PROCESS_AUDIT_PATTERN.exec(entry.name);
-		const pidText = logMatch?.[2] ?? auditMatch?.[1];
-		if (!pidText || processIsRunning(Number(pidText))) continue;
-
-		if (auditMatch) {
-			removeBestEffort(entryPath);
-			continue;
-		}
-		if (!logMatch?.[1]) continue;
-		if (logMatch[1] < cutoffDate || logMatch[1] > currentDate) {
-			removeBestEffort(entryPath);
-			continue;
-		}
-
-		const key = `${pidText}:${logMatch[1]}`;
-		const staleLogs = staleLogsByProcessDay.get(key) ?? [];
-		staleLogs.push({
-			path: entryPath,
-			rollover: Number(logMatch[3] ?? 0),
-		});
-		staleLogsByProcessDay.set(key, staleLogs);
 	}
 
-	for (const staleLogs of staleLogsByProcessDay.values()) {
-		if (staleLogs.length <= RETAINED_STALE_LOGS_PER_PROCESS_DAY) continue;
+	for (const [base, names] of logsByProcessDay) {
+		if (typeof names === "string" || names.length <= RETAINED_STALE_LOGS_PER_PROCESS_DAY) continue;
+		const pid = Number(PROCESS_LOG_PATTERN.exec(base)![2]);
+		if (isPidAlive(pid)) continue;
 		const ranked: Array<{ path: string; mtimeMs: number; rollover: number }> = [];
-		for (const stale of staleLogs) {
+		for (const name of names) {
+			const file = path.join(dir, name);
 			try {
-				ranked.push({ ...stale, mtimeMs: fs.statSync(stale.path).mtimeMs });
+				const { mtimeMs } = await fs.promises.stat(file);
+				ranked.push({ path: file, mtimeMs, rollover: Number(name.slice(base.length + 1)) });
 			} catch {
 				// Another process may have pruned the same stale namespace.
 			}
@@ -154,13 +261,16 @@ function pruneStaleProcessLogs(dir: string): void {
 		ranked.sort(
 			(a, b) => b.mtimeMs - a.mtimeMs || b.rollover - a.rollover || (a.path < b.path ? -1 : a.path > b.path ? 1 : 0),
 		);
-		for (const stale of ranked.slice(RETAINED_STALE_LOGS_PER_PROCESS_DAY)) removeBestEffort(stale.path);
+		for (let i = RETAINED_STALE_LOGS_PER_PROCESS_DAY; i < ranked.length; i++) {
+			if (isPidAlive(pid)) break;
+			await removeBestEffort(ranked[i]!.path);
+		}
 	}
 }
 
-function removeBestEffort(filePath: string): void {
+async function removeBestEffort(filePath: string): Promise<void> {
 	try {
-		fs.rmSync(filePath, { force: true });
+		await fs.promises.unlink(filePath);
 	} catch {
 		// Retention is best-effort; another process may have pruned the same file.
 	}
@@ -172,9 +282,12 @@ const scheduledPruneDirs = new Set<string>();
 function schedulePruneStaleProcessLogs(dir: string): void {
 	if (scheduledPruneDirs.has(dir)) return;
 	scheduledPruneDirs.add(dir);
-	const immediate = setImmediate(() => {
-		scheduledPruneDirs.delete(dir);
-		pruneStaleProcessLogs(dir);
+	const immediate = setImmediate(async () => {
+		try {
+			await pruneStaleProcessLogs(dir);
+		} finally {
+			scheduledPruneDirs.delete(dir);
+		}
 	});
 	immediate.unref();
 }
@@ -194,19 +307,21 @@ function ensureDir(dir: string): string {
  * forensic logs showed only an opaque empty object.
  */
 function jsonReplacer(_key: string, value: unknown): unknown {
-	if (value instanceof Error) {
-		const out: Record<string, unknown> = {
-			name: value.name,
-			message: value.message,
-			stack: value.stack,
-		};
-		// Preserve `.cause` and any custom enumerable fields the caller attached.
-		const errAsRecord = value as unknown as Record<string, unknown>;
-		for (const k in errAsRecord) out[k] = errAsRecord[k];
-		if (value.cause !== undefined) out.cause = value.cause;
-		return out;
-	}
-	return value;
+	return value instanceof Error ? errorToRecord(value) : value;
+}
+
+/** An Error's fields as a plain object: name, message, stack, enumerable extras, and `cause`. */
+function errorToRecord(value: Error): Record<string, unknown> {
+	const out: Record<string, unknown> = {
+		name: value.name,
+		message: value.message,
+		stack: value.stack,
+	};
+	// Preserve `.cause` and any custom enumerable fields the caller attached.
+	const errAsRecord = value as unknown as Record<string, unknown>;
+	for (const k in errAsRecord) out[k] = errAsRecord[k];
+	if (value.cause !== undefined) out.cause = value.cause;
+	return out;
 }
 
 // Values visited by the Error pre-scan before falling back to the replacer.
@@ -251,12 +366,38 @@ function formatLocalTimestamp(date: Date): string {
 
 const FORMAT_TOKEN_PATTERN = /%[scdjifoO%]/;
 
-/** Serialize one log record: timestamp, level, pid, message, then context fields. */
+const logContextStorage = new AsyncLocalStorage<Readonly<Record<string, unknown>>>();
+
+/**
+ * Run `fn` with `context`'s fields on every record logged while it runs,
+ * including from the promises, timers and callbacks it starts. A nested call
+ * replaces the enclosing context, as a subagent's session replaces its
+ * parent's; a field passed to the log call itself wins. Fields are read as each
+ * record is written, so a getter stays current.
+ */
+export function withContext<T>(context: Readonly<Record<string, unknown>>, fn: () => T): T {
+	return logContextStorage.run(context, fn);
+}
+
+/**
+ * Run `fn` outside any {@link withContext}: for process-wide work started on
+ * behalf of one caller, such as a shared server's read loop, whose later
+ * records belong to no single caller.
+ */
+export function withoutContext<T>(fn: () => T): T {
+	return logContextStorage.exit(fn);
+}
+
+/**
+ * Serialize one log record: timestamp, level, pid, message, then the `scoped`
+ * ({@link withContext}) fields and the context fields.
+ */
 function formatLogRecord(
 	level: LogLevel,
 	message: string,
 	context: Record<string, unknown> | undefined,
 	timestamp: string,
+	scoped: Readonly<Record<string, unknown>> | undefined,
 ): string {
 	const metadata =
 		!FORMAT_TOKEN_PATTERN.test(message) && context !== null && typeof context === "object" ? context : undefined;
@@ -266,6 +407,11 @@ function formatLogRecord(
 		pid: process.pid,
 		message: metadata?.message ? `${message} ${metadata.message}` : message,
 	};
+	if (scoped) {
+		for (const key of Object.keys(scoped)) {
+			if (key !== "level" && key !== "timestamp" && key !== "message") entry[key] = scoped[key];
+		}
+	}
 	if (metadata) {
 		for (const key of Object.keys(metadata)) {
 			if (key !== "level" && key !== "timestamp" && key !== "message") entry[key] = metadata[key];
@@ -309,8 +455,8 @@ function makeFileTransport(dir?: string): RotatingFileSink {
 		maxBytes: 10 * 1024 * 1024,
 		maxFiles: 5,
 		batch: { intervalMs: FILE_FLUSH_INTERVAL_MS, maxBytes: FILE_FLUSH_BYTES },
-		// Keep the stderr guard's fd 2 on the file this sink is writing.
-		onRotate: setStderrRedirectTarget,
+		// Keep the terminal output guard's redirected fds on the file this sink is writing.
+		onRotate: setTerminalOutputRedirectTarget,
 	});
 }
 
@@ -319,10 +465,11 @@ const LOG_LEVEL_RANK: Record<LogLevel, number> = { error: 0, warn: 1, info: 2, d
 const IMMEDIATE_FLUSH_RANK = LOG_LEVEL_RANK.warn;
 
 /**
- * Rank of the most verbose level the file transport persists: `OMP_LOG_LEVEL`
- * (error|warn|info|debug, case-insensitive), default `debug` (everything).
+ * Rank of the most verbose level the local transports (file and console)
+ * write: `OMP_LOG_LEVEL` (error|warn|info|debug, case-insensitive), default
+ * `debug` (everything).
  */
-function resolveFileLevelRank(): number {
+function resolveLevelRank(): number {
 	const requested = process.env.OMP_LOG_LEVEL?.trim().toLowerCase();
 	return requested && Object.hasOwn(LOG_LEVEL_RANK, requested)
 		? LOG_LEVEL_RANK[requested as LogLevel]
@@ -337,7 +484,8 @@ function resolveFileLevelRank(): number {
  */
 export function flush(): void {
 	try {
-		activeTransports?.file?.flush();
+		if (logForwarder) logForwarder.flush();
+		else activeTransports?.file?.flush();
 	} catch {
 		// Flushing diagnostics must never mask the caller's own work or failure.
 	}
@@ -352,18 +500,23 @@ let transportOpts: { console?: boolean; file?: boolean | string } = { file: true
 interface LocalTransports {
 	readonly file: RotatingFileSink | undefined;
 	readonly console: boolean;
-	/** Rank of the most verbose level written to {@link file}. */
-	readonly fileLevelRank: number;
+	/** Rank of the most verbose level written to {@link file} and the console. */
+	readonly levelRank: number;
 }
 
 /** Local transports, constructed lazily on first log emission. */
 let activeTransports: LocalTransports | undefined;
 
+/** The file holding the latest local log record; absent when file logging is inactive. */
+export function currentLogFile(): string | undefined {
+	return activeTransports?.file?.currentPath;
+}
+
 function buildTransports(opts: { console?: boolean; file?: boolean | string }): LocalTransports {
 	return {
 		file: opts.file ? makeFileTransport(typeof opts.file === "string" ? opts.file : undefined) : undefined,
 		console: opts.console === true,
-		fileLevelRank: resolveFileLevelRank(),
+		levelRank: resolveLevelRank(),
 	};
 }
 
@@ -372,14 +525,25 @@ function getLocalTransports(): LocalTransports {
 	return activeTransports;
 }
 
-function emitLocally(level: LogLevel, message: string, context: Record<string, unknown> | undefined): void {
+/**
+ * Write one record to the local transports. A `foreignTimestamp` marks a record
+ * another thread logged ({@link emitForeign}): it keeps that time and gets no
+ * {@link withContext} fields of this call stack, while the file still rotates by
+ * the current day so a late record cannot reopen an earlier day's file.
+ */
+function emitLocally(
+	level: LogLevel,
+	message: string,
+	context: Record<string, unknown> | undefined,
+	foreignTimestamp?: Date,
+): void {
 	const transports = getLocalTransports();
 	const rank = LOG_LEVEL_RANK[level];
-	const file = rank <= transports.fileLevelRank ? transports.file : undefined;
-	if (!file && !transports.console) return;
+	if (rank > transports.levelRank || (!transports.file && !transports.console)) return;
 	const now = new Date();
-	const line = formatLogRecord(level, message, context, formatLocalTimestamp(now));
-	file?.write(line, rank <= IMMEDIATE_FLUSH_RANK || exiting, localDay(now));
+	const scoped = foreignTimestamp ? undefined : logContextStorage.getStore();
+	const line = formatLogRecord(level, message, context, formatLocalTimestamp(foreignTimestamp ?? now), scoped);
+	transports.file?.write(line, rank <= IMMEDIATE_FLUSH_RANK || exiting, localDay(now));
 	if (transports.console) fs.writeSync(1, `${line}${os.EOL}`);
 }
 
@@ -388,13 +552,13 @@ function emitLocally(level: LogLevel, message: string, context: Record<string, u
  * long-running services (the auth broker, etc.) that want their structured
  * logs piped into a process supervisor instead of the rotating file.
  * The previous file transport writes its buffered records before closing, and
- * the file level (`OMP_LOG_LEVEL`) is re-read on each reconfiguration.
+ * the level (`OMP_LOG_LEVEL`) is re-read on each reconfiguration.
  */
 export function setTransports(opts: { console?: boolean; file?: boolean | string }): void {
 	transportOpts = opts;
 	if (!activeTransports) return; // applied lazily when local logging is first initialized
 	const previousTransports = activeTransports;
-	activeTransports = { file: undefined, console: false, fileLevelRank: previousTransports.fileLevelRank };
+	activeTransports = { file: undefined, console: false, levelRank: previousTransports.levelRank };
 	previousTransports.file?.close();
 	activeTransports = buildTransports(opts);
 }
@@ -405,6 +569,7 @@ export function setTransports(opts: { console?: boolean; file?: boolean | string
  * @param context - The context to log.
  */
 export function error(message: string, context?: Record<string, unknown>): void {
+	if (logForwarder) return forwardRecord(logForwarder, "error", message, context);
 	try {
 		emitLocally("error", message, context);
 	} catch {
@@ -419,6 +584,7 @@ export function error(message: string, context?: Record<string, unknown>): void 
  * @param context - The context to log.
  */
 export function warn(message: string, context?: Record<string, unknown>): void {
+	if (logForwarder) return forwardRecord(logForwarder, "warn", message, context);
 	try {
 		emitLocally("warn", message, context);
 	} catch {
@@ -433,6 +599,7 @@ export function warn(message: string, context?: Record<string, unknown>): void {
  * @param context - The context to log.
  */
 export function info(message: string, context?: Record<string, unknown>): void {
+	if (logForwarder) return forwardRecord(logForwarder, "info", message, context);
 	try {
 		emitLocally("info", message, context);
 	} catch {
@@ -447,6 +614,7 @@ export function info(message: string, context?: Record<string, unknown>): void {
  * @param context - The context to log.
  */
 export function debug(message: string, context?: Record<string, unknown>): void {
+	if (logForwarder) return forwardRecord(logForwarder, "debug", message, context);
 	try {
 		emitLocally("debug", message, context);
 	} catch {
@@ -482,31 +650,12 @@ interface Span {
 	children: Span[];
 	/** Marker / point event without a duration. */
 	point?: boolean;
-	/** Absolute module path for module-load spans. */
-	modulePath?: string;
-	/** Own top-level module body / TLA duration for module-load spans. */
-	moduleBodyMs?: number;
-	/** Resolved static imports for module-load spans. */
-	moduleImports?: string[];
 }
 const spanStorage = new AsyncLocalStorage<Span>();
 let gRootSpan: Span | undefined;
 let gRecordTimings = false;
 
-export function timingModeIncludes(option: "full" | "x"): boolean {
-	const value = process.env.PI_TIMING;
-	if (!value) return false;
-	if (value === option) return true;
-	let start = 0;
-	for (let i = 0; i <= value.length; i++) {
-		const code = i === value.length ? 44 : value.charCodeAt(i);
-		const separator = code === 44 || code === 58 || code === 59 || code === 43 || code <= 32;
-		if (!separator) continue;
-		if (i > start && value.slice(start, i) === option) return true;
-		start = i + 1;
-	}
-	return false;
-}
+let observedModules: ModuleLoadEvent[] = [];
 
 export function shouldExitAfterTimings(): boolean {
 	return timingModeIncludes("x") || timingModeIncludes("full");
@@ -514,56 +663,39 @@ export function shouldExitAfterTimings(): boolean {
 
 /**
  * Print collected timings as an indented tree.
- * Each span shows wall duration; parents with children also show "(self)" for unattributed time.
- * Sibling spans are sorted by start time. Spans whose intervals overlap with siblings ran in parallel.
+ * All offsets and the total use Bun's monotonic process clock. Overlap means overlapping
+ * wall intervals, not concurrent CPU work. Open spans are measured up to the snapshot.
  */
-export function printTimings(): void {
-	if (!gRecordTimings || !gRootSpan) {
+export function printTimings(endpoint = "report snapshot"): void {
+	const snapshot = performance.now();
+	const root = gRootSpan;
+	if (!root) {
 		console.error("\n--- Startup Timings ---\n(no markers)\n");
 		return;
 	}
 
-	gRootSpan.end = performance.now();
-	// Splice any preload-captured module-load events into the tree as root
-	// children and back-extend the root window over them, so the static-import
-	// phase that ran before the first explicit marker becomes visible (the
-	// `(modules)` summary below) instead of being lumped into the opaque
-	// `(before instrumentation)` figure.
-	spliceModuleLoadBuffer();
-	const lines: string[] = [];
-	lines.push("");
-	lines.push("--- Startup timings (hierarchical) ---");
-	// performance.now() shares the process-start origin, so the root span's start
-	// is the wall time before the first marker — runtime init plus any module
-	// loads not captured below. With the module-load preload active this shrinks
-	// to ~runtime init because the load phase is back-folded into the window.
-	if (gRootSpan.start > LOGGED_TIMING_THRESHOLD_MS) {
-		lines.push(`(before instrumentation): ${fmtMs(gRootSpan.start)} [runtime init + module load]`);
-	}
-	const work: Span[] = [];
-	const loads: Span[] = [];
-	for (const child of gRootSpan.children) {
-		if (isModuleLoadSpan(child)) loads.push(child);
-		else work.push(child);
-	}
-	for (const child of work.sort((a, b) => a.start - b.start)) {
-		printSpan(child, 0, lines);
-	}
-	if (loads.length > 0) {
-		printModuleLoadSummary(loads, 0, lines);
-	}
-	// Surface the root's own unattributed time so the gap between the visible
-	// top-level spans and Total isn't silently swallowed.
-	const rootSelf = selfTimeOf(gRootSpan);
-	if (gRootSpan.children.length > 0 && rootSelf > LOGGED_TIMING_THRESHOLD_MS) {
-		lines.push(`(unattributed self): ${fmtMs(rootSelf)}`);
-	}
-	const totalMs = (gRootSpan.end - gRootSpan.start).toFixed(1);
-	lines.push(`Total: ${totalMs}ms (since first marker)`);
-	lines.push("--------------------------------------");
-	lines.push("");
+	const lines = [
+		"",
+		"--- Startup timings (wall clock; overlapping rows are not additive) ---",
+		`Before app timing: ${fmtMs(root.start)} (not attributed)`,
+	];
+	const minimum = timingModeIncludes("full") ? 0 : LOGGED_TIMING_THRESHOLD_MS;
+	for (const child of root.children) printSpan(child, snapshot, minimum, 0, lines);
+
+	const window = snapshot - root.start;
+	const covered = descendantCoverage(root, snapshot);
+	lines.push(`App timing window: ${fmtMs(window)} (${fmtMs(covered)} in spans; ${fmtMs(window - covered)} unmarked)`);
+	const events = drainModuleLoadEvents();
+	for (const event of events) observedModules.push(event);
+	if (observedModules.length > 0) printModuleTimings(observedModules, lines);
+	else if (timingModeIncludes("modules") || timingModeIncludes("full"))
+		lines.push("Modules: no completed instrumented TS/TSX modules observed");
+	lines.push(
+		`Total: ${snapshot.toFixed(1)}ms (Bun process clock → ${endpoint})`,
+		"--------------------------------------",
+		"",
+	);
 	console.error(lines.join("\n"));
-	gRootSpan.end = undefined;
 }
 
 /**
@@ -582,58 +714,15 @@ export function startTiming(): void {
 	gRecordTimings = true;
 }
 
-/**
- * Record an externally-measured span as a leaf child of the active span (or root
- * when no span is active). Used by {@link spliceModuleLoadBuffer} to fold
- * preload-captured module windows into the tree.
- */
-export function recordModuleLoadSpan(
-	path: string,
-	start: number,
-	durationMs: number,
-	bodyMs?: number,
-	imports: string[] = [],
-): void {
-	if (!gRecordTimings || !gRootSpan) return;
-	const parent = spanStorage.getStore() ?? gRootSpan;
-	const span: Span = {
-		op: `load:${shortenLoadPath(path)}`,
-		start,
-		end: start + durationMs,
-		parent,
-		children: [],
-		modulePath: path,
-		moduleBodyMs: bodyMs,
-		moduleImports: imports,
-	};
-	parent.children.push(span);
-}
-
-/**
- * Drain the preload's module-load buffer (see module-timer.ts) into the tree as
- * `load:` children of the root, then back-extend the root window to the earliest
- * captured read so the pre-marker load phase is counted in Total rather than
- * hidden as `(before instrumentation)`. No-op when nothing was captured (e.g. no
- * `--preload`, or a compiled binary where module reads are not interceptable).
- */
-function spliceModuleLoadBuffer(): void {
-	if (!gRootSpan) return;
-	const events = drainModuleLoadEvents();
-	if (events.length === 0) return;
-	let earliest = gRootSpan.start;
-	for (const event of events) {
-		recordModuleLoadSpan(event.path, event.start, event.durationMs, event.bodyMs, event.imports);
-		if (event.start < earliest) earliest = event.start;
-	}
-	gRootSpan.start = earliest;
-}
-
-function shortenLoadPath(p: string): string {
-	const cwd = process.cwd();
-	if (p.startsWith(`${cwd}/`)) return p.slice(cwd.length + 1);
-	const home = process.env.HOME;
-	if (home && p.startsWith(`${home}/`)) return `~/${p.slice(home.length + 1)}`;
-	return p;
+/** Single-line path label for a startup span; project and home paths do not expose their absolute prefixes. */
+export function timingPath(file: string, cwd = process.cwd()): string {
+	const home = os.homedir();
+	const label = file.startsWith(`${cwd}${path.sep}`)
+		? file.slice(cwd.length + 1)
+		: file.startsWith(`${home}${path.sep}`)
+			? `~${file.slice(home.length)}`
+			: file;
+	return JSON.stringify(sanitizeText(label));
 }
 
 /**
@@ -642,6 +731,8 @@ function shortenLoadPath(p: string): string {
 export function endTiming(): void {
 	gRootSpan = undefined;
 	gRecordTimings = false;
+	observedModules = [];
+	stopModuleLoadTiming();
 }
 
 /**
@@ -667,35 +758,38 @@ export function openSpanPath(): string[] {
 	return ops;
 }
 
-function durationOf(span: Span): number {
-	if (span.point || span.end === undefined) return 0;
-	return span.end - span.start;
+interface Interval {
+	start: number;
+	end: number;
 }
 
-/** Self time = total - union of child intervals (handles parallel children correctly). */
-function selfTimeOf(span: Span): number {
-	const dur = durationOf(span);
-	if (span.children.length === 0 || span.point) return dur;
-	const intervals = span.children
-		.filter(c => !c.point && c.end !== undefined)
-		.map(c => [c.start, c.end as number] as const)
-		.sort((a, b) => a[0] - b[0]);
-	if (intervals.length === 0) return dur;
-	let union = 0;
-	let curStart = intervals[0][0];
-	let curEnd = intervals[0][1];
-	for (let i = 1; i < intervals.length; i++) {
-		const [s, e] = intervals[i];
-		if (s > curEnd) {
-			union += curEnd - curStart;
-			curStart = s;
-			curEnd = e;
-		} else if (e > curEnd) {
-			curEnd = e;
-		}
+/** Wall time covered at least once; gaps between intervals do not count. */
+function coveredWall(intervals: Interval[]): number {
+	intervals.sort((a, b) => a.start - b.start);
+	let covered = 0;
+	let until = -Infinity;
+	for (const { start, end } of intervals) {
+		if (end <= start || end <= until) continue;
+		covered += end - Math.max(start, until);
+		until = end;
 	}
-	union += curEnd - curStart;
-	return Math.max(0, dur - union);
+	return covered;
+}
+
+function descendantCoverage(span: Span, snapshot: number): number {
+	const intervals: Interval[] = [];
+	const end = span.end ?? snapshot;
+	// Detached tasks can outlive their enclosing span. Count their tails in the root
+	// window, but never charge a parent for a descendant outside the parent's lifetime.
+	const collect = (children: readonly Span[]): void => {
+		for (const child of children) {
+			if (child.point || child.start >= end) continue;
+			intervals.push({ start: Math.max(span.start, child.start), end: Math.min(end, child.end ?? snapshot) });
+			if (child.children.length) collect(child.children);
+		}
+	};
+	collect(span.children);
+	return coveredWall(intervals);
 }
 
 function fmtMs(ms: number): string {
@@ -704,178 +798,57 @@ function fmtMs(ms: number): string {
 	return `${ms.toFixed(0)}ms`;
 }
 
-const MODULE_LOAD_PREFIX = "load:";
-const MODULE_LOAD_VERBOSE_TOP = 10;
-const MODULE_TREE_MAX_DEPTH = 5;
-const MODULE_TREE_ROOT_TOP = 5;
-const MODULE_TREE_CHILD_TOP = 8;
-
-interface ModuleTimingNode {
-	span: Span;
-	children: ModuleTimingNode[];
-	parents: number;
-	body: number;
-}
-
-function isModuleLoadSpan(span: Span): boolean {
-	return span.op.startsWith(MODULE_LOAD_PREFIX);
-}
-
-function printSpan(span: Span, depth: number, lines: string[]): void {
+function printSpan(span: Span, snapshot: number, minimum: number, depth: number, lines: string[]): void {
 	const indent = "  ".repeat(depth);
 	if (span.point) {
-		lines.push(`${indent}• ${span.op}`);
+		lines.push(`${indent}• ${span.op} @${fmtMs(span.start)}`);
 		return;
 	}
-	const dur = durationOf(span);
-	if (dur < LOGGED_TIMING_THRESHOLD_MS && span.children.length === 0) return;
-	const parallel = isParallel(span);
-	const tag = parallel ? " [parallel]" : "";
-	const self = selfTimeOf(span);
-	const selfStr = span.children.length > 0 && self > LOGGED_TIMING_THRESHOLD_MS ? ` (self ${fmtMs(self)})` : "";
-	// Start offset from process origin: gaps between consecutive siblings are
-	// the parent's own (unspanned) work, which duration alone cannot locate.
-	lines.push(`${indent}${span.op}: ${fmtMs(dur)}${selfStr}${tag} @${span.start.toFixed(0)}ms`);
-
-	// Split children into work spans and module-load spans for summarization.
-	const work: Span[] = [];
-	const loads: Span[] = [];
-	for (const child of span.children) {
-		if (isModuleLoadSpan(child)) loads.push(child);
-		else work.push(child);
-	}
-	for (const child of work.sort((a, b) => a.start - b.start)) {
-		printSpan(child, depth + 1, lines);
-	}
-	if (loads.length > 0) {
-		printModuleLoadSummary(loads, depth + 1, lines);
-	}
+	const duration = (span.end ?? snapshot) - span.start;
+	if (duration < minimum && span.end !== undefined && span.children.length === 0) return;
+	const unmarked = span.children.length
+		? ` (${fmtMs(duration - descendantCoverage(span, snapshot))} outside child spans)`
+		: "";
+	const overlap = isParallel(span, snapshot) ? " [overlaps sibling]" : "";
+	const open = span.end === undefined ? " [open at snapshot]" : "";
+	lines.push(`${indent}${span.op}: ${fmtMs(duration)}${unmarked}${overlap}${open} @${fmtMs(span.start)}`);
+	for (const child of span.children) printSpan(child, snapshot, minimum, depth + 1, lines);
 }
 
-/** Render module-load spans as a dependency-aware DAG/tree. */
-function printModuleLoadSummary(loads: Span[], depth: number, lines: string[]): void {
-	const childIndent = "  ".repeat(depth);
-	const grandIndent = "  ".repeat(depth + 1);
-	let unionStart = Number.POSITIVE_INFINITY;
-	let unionEnd = 0;
-	for (const span of loads) {
-		if (span.end === undefined) continue;
-		if (span.start < unionStart) unionStart = span.start;
-		if (span.end > unionEnd) unionEnd = span.end;
-	}
-	const wall = unionEnd > unionStart ? unionEnd - unionStart : 0;
-	const nodes = buildModuleTimingGraph(loads);
-	lines.push(`${childIndent}(modules): ${loads.length} loaded, wall ${fmtMs(wall)}`);
-	if (nodes.length === 0) return;
+const MODULE_TOP = 10;
 
-	const showAll = timingModeIncludes("full");
-	const byBody = [...nodes].sort(compareModuleNodes);
-	const topBody = showAll ? byBody : byBody.slice(0, MODULE_LOAD_VERBOSE_TOP);
-	lines.push(`${grandIndent}top body/TLA:`);
-	for (const node of topBody) {
-		if (!showAll && node.body < LOGGED_TIMING_THRESHOLD_MS) break;
-		lines.push(`${grandIndent}  ${node.span.op}: body ${fmtMs(node.body)} (total ${fmtMs(durationOf(node.span))})`);
-	}
-	if (!showAll && byBody.length > MODULE_LOAD_VERBOSE_TOP) {
-		lines.push(`${grandIndent}  … ${byBody.length - MODULE_LOAD_VERBOSE_TOP} more (PI_TIMING=full to show all)`);
-	}
-
-	const roots = nodes.filter(node => node.parents === 0);
-	const treeRoots = (roots.length > 0 ? roots : nodes).sort((a, b) => durationOf(b.span) - durationOf(a.span));
-	const visibleRoots = showAll ? treeRoots : treeRoots.slice(0, MODULE_TREE_ROOT_TOP);
-	lines.push(`${grandIndent}tree:`);
-	const rendered = new Set<string>();
-	for (const node of visibleRoots) {
-		renderModuleTimingNode(node, depth + 2, lines, rendered, new Set<string>(), showAll);
-	}
-	if (!showAll && treeRoots.length > MODULE_TREE_ROOT_TOP) {
+/** Observed read and evaluation intervals, not dependency waits or an attribution of startup CPU. */
+function printModuleTimings(events: readonly ModuleLoadEvent[], lines: string[]): void {
+	const reads = coveredWall(events.map(event => ({ start: event.readStart, end: event.readEnd })));
+	const bodies = coveredWall(events.map(event => ({ start: event.bodyStart, end: event.bodyEnd })));
+	lines.push(
+		`Modules (instrumented; ${events.length} completed TS/TSX evaluations):`,
+		`  Source reads: ${fmtMs(reads)} covered; evaluation including top-level await: ${fmtMs(bodies)} covered.`,
+		"  Separate wall intervals; may overlap app spans and each other. Linking and dependency waits are not measured.",
+	);
+	const ranked = [...events].sort((a, b) => b.bodyEnd - b.bodyStart - (a.bodyEnd - a.bodyStart));
+	const limit = timingModeIncludes("full") ? ranked.length : Math.min(MODULE_TOP, ranked.length);
+	for (let i = 0; i < limit; i++) {
+		const event = ranked[i];
 		lines.push(
-			`${grandIndent}  … ${treeRoots.length - MODULE_TREE_ROOT_TOP} more roots (PI_TIMING=full to show all)`,
+			`  ${timingPath(event.path)}: eval ${fmtMs(event.bodyEnd - event.bodyStart)}, read ${fmtMs(event.readEnd - event.readStart)}`,
 		);
 	}
+	if (limit < ranked.length) lines.push(`  … ${ranked.length - limit} more (PI_TIMING=full to show all)`);
 }
 
-function buildModuleTimingGraph(loads: Span[]): ModuleTimingNode[] {
-	const nodes = new Map<string, ModuleTimingNode>();
-	for (const span of loads) {
-		if (!span.modulePath || span.end === undefined) continue;
-		nodes.set(span.modulePath, { span, children: [], parents: 0, body: span.moduleBodyMs ?? 0 });
-	}
-	for (const node of nodes.values()) {
-		for (const childPath of node.span.moduleImports ?? []) {
-			const child = nodes.get(childPath);
-			if (!child || child === node) continue;
-			node.children.push(child);
-			child.parents++;
-		}
-	}
-	for (const node of nodes.values()) {
-		node.children.sort(compareModuleNodes);
-	}
-	return [...nodes.values()];
-}
-
-function compareModuleNodes(a: ModuleTimingNode, b: ModuleTimingNode): number {
-	const bodyDiff = b.body - a.body;
-	if (Math.abs(bodyDiff) > 0.001) return bodyDiff;
-	return durationOf(b.span) - durationOf(a.span);
-}
-
-function renderModuleTimingNode(
-	node: ModuleTimingNode,
-	depth: number,
-	lines: string[],
-	rendered: Set<string>,
-	ancestors: Set<string>,
-	showAll: boolean,
-): void {
-	const path = node.span.modulePath;
-	if (!path) return;
-	const indent = "  ".repeat(depth);
-	const total = durationOf(node.span);
-	if (!showAll && total < LOGGED_TIMING_THRESHOLD_MS && node.children.length === 0) return;
-	const wait = Math.max(0, total - node.body);
-	const shared = node.parents > 1 ? " [shared]" : "";
-	const timing =
-		node.body > LOGGED_TIMING_THRESHOLD_MS || node.children.length > 0
-			? ` (body ${fmtMs(node.body)}, wait ${fmtMs(wait)})`
-			: "";
-	const alreadyRendered = rendered.has(path);
-	const cycle = ancestors.has(path);
-	const suffix = cycle ? " [cycle]" : alreadyRendered ? " [already shown]" : "";
-	lines.push(`${indent}${node.span.op}: ${fmtMs(total)}${timing}${shared}${suffix}`);
-	if (cycle || alreadyRendered) return;
-	rendered.add(path);
-	ancestors.add(path);
-	if (!showAll && ancestors.size >= MODULE_TREE_MAX_DEPTH) {
-		if (node.children.length > 0) {
-			lines.push(`${indent}  … ${node.children.length} imports deeper (PI_TIMING=full to show all)`);
-		}
-		ancestors.delete(path);
-		return;
-	}
-	const visibleChildren = showAll ? node.children : node.children.slice(0, MODULE_TREE_CHILD_TOP);
-	for (const child of visibleChildren) {
-		renderModuleTimingNode(child, depth + 1, lines, rendered, ancestors, showAll);
-	}
-	if (!showAll && node.children.length > MODULE_TREE_CHILD_TOP) {
-		lines.push(
-			`${indent}  … ${node.children.length - MODULE_TREE_CHILD_TOP} more imports (PI_TIMING=full to show all)`,
-		);
-	}
-	ancestors.delete(path);
-}
-
-/** A span is parallel if it overlaps a sibling that started before it. */
-function isParallel(span: Span): boolean {
-	const parent = span.parent;
-	if (!parent || span.end === undefined) return false;
-	for (const sibling of parent.children) {
-		if (sibling === span || sibling.end === undefined || sibling.point) continue;
-		// Overlap test: A overlaps B iff A.start < B.end && B.start < A.end
-		if (sibling.start < span.end && span.start < sibling.end) return true;
-	}
-	return false;
+/** Only other application spans at the same level can mark this row as overlapping. */
+function isParallel(span: Span, snapshot: number): boolean {
+	const end = span.end ?? snapshot;
+	if (!span.parent || span.start >= end) return false;
+	return span.parent.children.some(
+		sibling =>
+			sibling !== span &&
+			!sibling.point &&
+			sibling.start < (sibling.end ?? snapshot) &&
+			sibling.start < end &&
+			span.start < (sibling.end ?? snapshot),
+	);
 }
 
 /**

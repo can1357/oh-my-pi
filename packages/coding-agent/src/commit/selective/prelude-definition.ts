@@ -1,0 +1,219 @@
+import { type } from "@oh-my-pi/omptype";
+import { sessionShellEnv } from "../../exec/bash-executor";
+import { ToolError } from "../../tools/tool-errors";
+import type { EvalPreludeContext, HostEvalPreludeDefinition } from "../../eval/preludes";
+import commitDocumentation from "../../prompts/tools/commit.md" with { type: "text" };
+import commitGuidance from "../../prompts/tools/commit-guidance.md" with { type: "text" };
+import { AgentRegistry, MAIN_AGENT_ID } from "../../registry/agent-registry";
+import type { ToolSession } from "../../tools";
+import { resolveOutputMaxColumns } from "../../tools/output-meta";
+import { resolveToCwd } from "../../tools/path-utils";
+import { owningSessionId } from "../../tools/session-id";
+import { cfgCommitEnabled } from "../../tools/settings";
+import { commitSelection } from "./apply";
+import { createDraft, type Draft, type ScopeSpec } from "./draft";
+import { ChangeJournal } from "./journal";
+// @ts-expect-error Bun imports this JavaScript source as text instead of evaluating its module shape.
+import commitJavascript from "./prelude.js" with { type: "text" };
+import commitPython from "./prelude.py" with { type: "text" };
+import { formatPatchPreview } from "./preview";
+
+/** Drafts kept per session; older ones expire. */
+const MAX_DRAFTS = 8;
+/** File text, in characters, a session's kept drafts may hold together; past it older ones expire, never the newest. */
+const MAX_DRAFT_CHARS = 32 * 1024 * 1024;
+
+const paramsSchema = type({ action: "'draft'", "agents?": "string | string[]", "repo?": "string > 0", "+": "reject" })
+	.or({ action: "'show'", draft: "string > 0", "path?": "string > 0", "+": "reject" })
+	.or({
+		action: "'take' | 'drop'",
+		draft: "string > 0",
+		"path?": "string > 0",
+		"units?": "string[]",
+		"grep?": "string > 0",
+		"+": "reject",
+	})
+	.or({ action: "'only'", draft: "string > 0", globs: "string[]", "+": "reject" })
+	.or({ action: "'diff'", draft: "string > 0", "+": "reject" })
+	.or({
+		action: "'commit'",
+		draft: "string > 0",
+		subject: "string > 0",
+		"body?": "string | string[]",
+		"fixes?": "(number | string)[]",
+		"amend?": "boolean",
+		"noVerify?": "boolean",
+		"allowEmpty?": "boolean",
+		"+": "reject",
+	});
+
+type CommitParams = typeof paramsSchema.infer;
+
+/** Inputs shared by the eval prelude and `/commit` to draft for one session's agent. */
+export interface DraftContext {
+	cwd: string;
+	/** Session artifacts directory holding the change journal; `null` when the session keeps none. */
+	artifactsDir: string | null;
+	/** Agent drafting (root of the default scope). */
+	agent: string;
+	signal?: AbortSignal;
+}
+
+/** Draft the repository's changes for `context.agent` (see {@link createDraft}). */
+export function draftFor(context: DraftContext, scope?: ScopeSpec): Promise<Draft> {
+	const registry = AgentRegistry.global();
+	return createDraft({
+		cwd: context.cwd,
+		journal: context.artifactsDir ? ChangeJournal.at(context.artifactsDir) : null,
+		caller: context.agent,
+		agents: scope,
+		isRunning: id => {
+			const ref = registry.get(id);
+			return ref !== undefined && registry.isRunning(ref);
+		},
+		signal: context.signal,
+	});
+}
+
+/** Status-tree line for a completed call: `commit.draft()`, `commit.take(CHANGELOG.md)`. */
+function describeCall(parameters: unknown): string | undefined {
+	const parsed = paramsSchema(parameters);
+	if (parsed instanceof type.errors) return undefined;
+	switch (parsed.action) {
+		case "draft":
+			return `commit.draft(${[parsed.agents, parsed.repo && `repo=${parsed.repo}`].flat().filter(Boolean).join(", ")})`;
+		case "take":
+		case "drop":
+			return `commit.${parsed.action}(${[parsed.path, ...(parsed.units ?? []), parsed.grep && `/${parsed.grep}/`].filter(Boolean).join(" ")})`;
+		case "only":
+			return `commit.only(${parsed.globs.join(", ")})`;
+		case "commit":
+			return `commit.commit(${JSON.stringify(parsed.subject)})`;
+		default:
+			return `commit.${parsed.action}()`;
+	}
+}
+
+/**
+ * Create the `commit` eval prelude: draft the session agent tree's changes from its change
+ * journal, adjust the selection, and commit it without touching other agents' work.
+ */
+export function createCommitPrelude(session: ToolSession): HostEvalPreludeDefinition {
+	const drafts = new Map<string, { draft: Draft; scope: ScopeSpec }>();
+	const remember = (draft: Draft, scope: ScopeSpec) => {
+		drafts.set(draft.id, { draft, scope });
+		let chars = 0;
+		for (const entry of drafts.values()) chars += entry.draft.textChars;
+		// Oldest first, up to the draft just made: it stays even when it alone is over the budget.
+		for (const [id, entry] of drafts) {
+			if (id === draft.id || (drafts.size <= MAX_DRAFTS && chars <= MAX_DRAFT_CHARS)) break;
+			drafts.delete(id);
+			chars -= entry.draft.textChars;
+		}
+	};
+	/** Draft context in `cwd`: the session cwd unless a call targets another repository. */
+	const context = (signal?: AbortSignal, cwd = session.cwd): DraftContext => ({
+		cwd,
+		artifactsDir: session.getArtifactsDir?.() ?? null,
+		agent: session.getAgentId?.() ?? MAIN_AGENT_ID,
+		signal,
+	});
+	const lookup = (id: string) => {
+		const entry = drafts.get(id);
+		if (!entry) throw new ToolError(`Draft ${id} expired or was committed; call commit.draft() again.`);
+		return entry;
+	};
+
+	const describe = (draft: Draft) => ({ id: draft.id, head: draft.head, scope: [...draft.scope] });
+	const invoke = async (params: CommitParams, { signal, toolCallId, syncFileChanges }: EvalPreludeContext) => {
+		// What the calling cell wrote so far is the agent's work too: journal it before the draft reads the journal.
+		if (params.action === "draft" || params.action === "commit") await syncFileChanges?.();
+		if (params.action === "draft") {
+			const cwd = params.repo === undefined ? session.cwd : resolveToCwd(params.repo, session.cwd);
+			const draft = await draftFor(context(signal, cwd), params.agents);
+			remember(draft, params.agents);
+			return { text: draft.summary(), details: describe(draft) };
+		}
+		const { draft, scope } = lookup(params.draft);
+		switch (params.action) {
+			case "show":
+				return { text: draft.show(params.path), details: undefined };
+			case "diff": {
+				const patch = draft.diff();
+				// Printed for reading; the caller still gets the patch itself.
+				const view = formatPatchPreview(patch, resolveOutputMaxColumns(session.settings));
+				return { text: view, details: view === patch ? undefined : { patch } };
+			}
+			case "only":
+				return { text: `${draft.only(params.globs)}\n${draft.summary()}`, details: undefined };
+			case "take":
+			case "drop": {
+				const target = { path: params.path, units: params.units, grep: params.grep };
+				const message = params.action === "take" ? draft.take(target) : draft.drop(target);
+				return { text: `${message}\n${draft.summary()}`, details: undefined };
+			}
+			case "commit": {
+				const outcome = await commitSelection(
+					draft,
+					{
+						subject: params.subject,
+						body: params.body,
+						fixes: params.fixes,
+						amend: params.amend,
+						noVerify: params.noVerify,
+						allowEmpty: params.allowEmpty,
+					},
+					{
+						hookSession: {
+							...sessionShellEnv({ id: owningSessionId(session), file: session.getSessionFile() }),
+							PI_TOOL_CALL_ID: toolCallId,
+						},
+						signal,
+					},
+				);
+				drafts.delete(draft.id);
+				const remaining = await draftFor(context(signal, draft.root), scope);
+				remember(remaining, scope);
+				const lines = [`[${draft.branch ?? "HEAD"} ${outcome.sha.slice(0, 10)}] ${outcome.subject}`];
+				if (outcome.amended) {
+					lines.push(
+						`amended ${outcome.amended.slice(0, 10)} (parent ${outcome.parent?.slice(0, 10) ?? "none, root commit"})`,
+					);
+				}
+				lines.push(`${outcome.paths.length} path(s): ${outcome.paths.join(", ")}`);
+				const placedOn = outcome.amended ?? outcome.parent;
+				if (placedOn && placedOn !== draft.head) {
+					lines.push(`HEAD had moved to ${placedOn.slice(0, 10)}; the selection applied cleanly on top.`);
+				}
+				lines.push(...outcome.indexNotes, "", "Remaining:", remaining.summary());
+				return { text: lines.join("\n"), details: { ...outcome, remaining: describe(remaining) } };
+			}
+		}
+	};
+
+	return {
+		name: "commit",
+		documentation: commitDocumentation,
+		guidance: commitGuidance,
+		javascript: commitJavascript,
+		python: commitPython,
+		exports: ["commit"],
+		enabled: () => cfgCommitEnabled.get(session.settings) === true,
+		approval: parameters => {
+			const parsed = paramsSchema(parameters);
+			return parsed instanceof type.errors || parsed.action === "commit" ? "exec" : "read";
+		},
+		invoke: async (parameters, invocation) => {
+			const parsed = paramsSchema(parameters);
+			if (parsed instanceof type.errors) throw new ToolError(`commit received invalid arguments: ${parsed.summary}`);
+			try {
+				const { text, details } = await invoke(parsed, invocation);
+				return { content: [{ type: "text", text }], details };
+			} catch (error) {
+				if (error instanceof ToolError) throw error;
+				throw new ToolError(error instanceof Error ? error.message : String(error));
+			}
+		},
+		status: describeCall,
+	};
+}

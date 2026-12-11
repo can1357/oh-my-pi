@@ -10,10 +10,15 @@
  */
 
 import { logger } from "@oh-my-pi/pi-utils";
-import type { AgentSession } from "../session/agent-session";
-import { oneLineLabel } from "@oh-my-pi/pi-tui/tools/task";
-
-import { MAIN_AGENT_ID, type AgentStatus, type AgentMetricsSummary } from "@oh-my-pi/pi-tui/overlays/agent-hub-types";
+import type { MCPToolGrant } from "../mcp/manager";
+import { type AgentSessionHandle, isLocalAgentSession } from "../session/agent-session-handle";
+import type { AiuTotals } from "../session/aiu-billing";
+import { type ProjectPathMove, remapMovePath } from "../session/move-control";
+import { customSessionStorage, type SessionStorage } from "../session/session-storage";
+import { AgentAwaits, type AgentAwaitsApi } from "./agent-awaits";
+import { oneLineLabel } from "../task/task-details";
+import { type AgentMetricsSummary, type AgentStatus, MAIN_AGENT_ID } from "./agent-hub-types";
+import { noteAgentArrival } from "../ui/tools/agent-identity";
 export { MAIN_AGENT_ID };
 export type { AgentStatus, AgentMetricsSummary };
 
@@ -49,7 +54,13 @@ export interface AgentHistorySummary {
 	/** Whether the last resolved model was selected by retry fallback routing. */
 	resolvedModelIsFallback?: boolean;
 	metrics?: AgentMetricsSummary;
+	/** Cumulative own-session assistant and model_usage cost, excluding nested task results. */
+	directCost?: number;
+	/** Cumulative own-session AI credits (assistant and model_usage calls), excluding nested task results. */
+	directAiu?: AiuTotals;
 	readOnly?: boolean;
+	/** Id of the main session whose subagent tree this agent belongs to, recorded at spawn or restore. */
+	rootSessionId?: string;
 	/** Durable task output artifact, when the executor wrote one. */
 	outputPath?: string;
 	/** Captured isolated-worktree patch, when patch capture succeeded. */
@@ -58,16 +69,31 @@ export interface AgentHistorySummary {
 	branchName?: string;
 	/** Captured nested-repo patches (`<id>.nested-<n>-<path>.patch`), one per nested repository the agent changed. */
 	nestedPatchPaths?: string[];
+	/**
+	 * The MCP tools the agent's view saw when its session last closed (see `MCPManagerApi.closeToolScope`);
+	 * its revive reopens exactly that view. A view with none shares {@link NO_MCP_TOOL_GRANTS}.
+	 */
+	mcpToolGrants?: readonly MCPToolGrant[];
 }
+
+/** The grants of every record whose MCP view had none: one frozen array, not one per record. */
+const NO_MCP_TOOL_GRANTS: readonly MCPToolGrant[] = Object.freeze([]);
+
+// Keep backend instances off the wire: thread bridges serialize refs.
+const kTranscriptStorage = Symbol("agent-registry.transcript-storage");
 
 export interface AgentRef {
 	id: string;
+	/** Unique per ref object, minted by the owning registry; `register`/`reopen` mint a new one. */
+	readonly generation: number;
 	displayName: string;
 	kind: AgentKind;
 	parentId?: string;
+	/** Identity of the live spawner, independent of its registry name. */
+	parentSessionKey?: string;
 	status: AgentStatus;
 	/** Null exactly when parked/aborted. */
-	session: AgentSession | null;
+	session: AgentSessionHandle | null;
 	sessionFile: string | null;
 	createdAt: number;
 	lastActivity: number;
@@ -77,9 +103,53 @@ export interface AgentRef {
 	history?: AgentHistorySummary;
 	/** Run lifecycle milestones (launch is {@link createdAt}). */
 	lifecycle?: AgentRunLifecycle;
+	/**
+	 * Driven by an extension that runs it elsewhere (`ctx.startAgent`): it never has a local session, its `status` is
+	 * the truth about whether it runs, its transcript is `sessionFile`, and messages reach it through its bus receiver.
+	 */
+	runsElsewhere?: true;
+	[kTranscriptStorage]?: SessionStorage;
 }
 
-export type AgentRefExpectation = AgentRef | AgentSession;
+/**
+ * The custom backend owning this ref's transcript, retained after its session detaches. A ref without a
+ * transcript file has none: an unsaved session's in-memory store holds nothing another reader could open.
+ */
+export function agentTranscriptStorage(ref: AgentRef): SessionStorage | undefined {
+	return ref.sessionFile ? ref[kTranscriptStorage] : undefined;
+}
+
+function localTranscriptStorage(session: AgentSessionHandle | null): SessionStorage | undefined {
+	return session && isLocalAgentSession(session) ? session.sessionManager?.getStorage?.() : undefined;
+}
+
+function setTranscriptStorage(ref: AgentRef, storage: SessionStorage | undefined): void {
+	storage = customSessionStorage(storage);
+	if (storage) {
+		Object.defineProperty(ref, kTranscriptStorage, { value: storage, configurable: true });
+	} else if (ref[kTranscriptStorage]) {
+		delete ref[kTranscriptStorage];
+	}
+}
+
+export type AgentRefExpectation = AgentRef | AgentSessionHandle;
+
+const kMintedRef = Symbol("agent-registry.ref");
+
+/** Whether `value` is a ref object minted by an {@link AgentRegistry} on this thread (thread bridges encode these). */
+export function isMintedAgentRef(value: unknown): value is AgentRef {
+	return typeof value === "object" && value !== null && Reflect.get(value, kMintedRef) === true;
+}
+
+/**
+ * Whether messaging `ref` resumes it: a live `idle` agent, or a `parked` or
+ * killed one whose transcript is on disk. Task summaries use it to tell the
+ * parent to resume a stopped agent instead of redoing its work.
+ */
+export function isResumable(ref: AgentRef | undefined): boolean {
+	if (ref?.status === "idle") return true;
+	return (ref?.status === "parked" || ref?.status === "aborted") && ref.sessionFile !== null;
+}
 
 export type RegistryEvent =
 	| { type: "registered"; ref: AgentRef }
@@ -87,15 +157,20 @@ export type RegistryEvent =
 	| { type: "metadata_changed"; ref: AgentRef }
 	| { type: "removed"; ref: AgentRef };
 
-type RegistryListener = (event: RegistryEvent) => void;
+/** Listener for {@link AgentRegistryApi.onChange}. */
+export type RegistryListener = (event: RegistryEvent) => void;
 
 export interface RegisterInput {
 	id: string;
 	displayName: string;
 	kind: AgentKind;
 	parentId?: string;
-	session: AgentSession | null;
+	/** Live identity of the session that spawned this agent. */
+	parentSessionKey?: string;
+	session: AgentSessionHandle | null;
 	sessionFile?: string | null;
+	/** Backend of a restored transcript without an attached session. */
+	sessionStorage?: SessionStorage;
 	status?: AgentStatus;
 	/** Last persisted task summary, when restoring a historical agent. */
 	activity?: string;
@@ -107,16 +182,81 @@ export interface RegisterInput {
 	history?: AgentHistorySummary;
 	/** Run lifecycle milestones restored from persisted history, when known. */
 	lifecycle?: AgentRunLifecycle;
+	/** See {@link AgentRef.runsElsewhere}. */
+	runsElsewhere?: true;
 }
 
-export class AgentRegistry {
-	static #global: AgentRegistry | undefined;
+/** Public surface of the process-global agent registry, implemented locally on main and by a proxy in workers. */
+export interface AgentRegistryApi {
+	/** Which of these agents are blocked until others finish. */
+	readonly awaits: AgentAwaitsApi;
+	/** Register (or replace) the ref for `input.id`; always mints a new generation. */
+	register(input: RegisterInput): AgentRef;
+	/** Register an absent id, or reuse the exact detached `parked` ref `expected`. */
+	registerIfAvailable(input: RegisterInput, expected: AgentRef | null): AgentRef | undefined;
+	/** Start a fresh `parked` generation for the killed ref `expected`. */
+	reopen(id: string, expected: AgentRef): AgentRef | undefined;
+	/**
+	 * Reserve `id` for a fresh launch in one step, or confirm a reservation. Without `token`: when no launch holds a
+	 * reservation of `id` and no agent holds it, reserve it and return a new token; a parked agent without a session
+	 * lets the reservation through, since only `freeAgentIdForSpawn`, which the launch runs while it holds the
+	 * reservation, can tell a dead one it reclaims from one that is revivable (a refusal there releases the
+	 * reservation). Else `undefined`. With `token`: `token` when it holds the reservation of `id`, else `undefined`.
+	 */
+	reserveLaunch(id: string, token?: string): string | undefined;
+	/** Release the launch reservation of `id` when `token` holds it. */
+	releaseLaunch(id: string, token: string): void;
+	/** Attach transcript-derived identity and telemetry without changing lifecycle state. */
+	setHistory(id: string, history: AgentHistorySummary, expectedSessionFile?: string): boolean;
+	adoptProjectPaths(token: string, paths: readonly ProjectPathMove[]): void;
+	/** Transition `id` to `status` when it still matches `expected`. */
+	setStatus(id: string, status: AgentStatus, expected?: AgentRefExpectation): boolean;
+	/** Record that the current run handed over its final result. */
+	markResultAccepted(id: string, expected?: AgentRefExpectation, responseAt?: number): boolean;
+	/** Accepted-but-running refs whose run already finished. */
+	staleAcceptedRuns(): AgentRef[];
+	/** Record a roster heartbeat for `id` when it still matches `expected`. */
+	setActivity(id: string, activity: string, expected?: AgentRefExpectation): void;
+	/** Attach a live session to `id` when it still matches `expected`. */
+	attachSession(
+		id: string,
+		session: AgentSessionHandle,
+		sessionFile?: string | null,
+		expected?: AgentRefExpectation,
+	): boolean;
+	/** Detach the live session of `id` when it still matches `expected`. */
+	detachSession(id: string, expected?: AgentRefExpectation): boolean;
+	/** Remove `id` when it still matches `expected`. */
+	unregister(id: string, expected?: AgentRefExpectation): boolean;
+	/** The current ref for `id`. */
+	get(id: string): AgentRef | undefined;
+	/** Every registered ref, in registration order; a shared snapshot, so never mutate it. */
+	list(): readonly AgentRef[];
+	/** Every alive non-advisor agent except `id`. */
+	listVisibleTo(id: string): AgentRef[];
+	/** Whether a ref's claimed running state is corroborated by its attached live session's open run. */
+	isRunning(ref: AgentRef): boolean;
+	/** Mirror a session's run-state notifications into ref `id`; returns the unsubscribe function. */
+	syncSessionStatus(id: string, session: AgentSessionHandle): () => void;
+	/** Subscribe to registry events; returns the unsubscribe function. */
+	onChange(listener: RegistryListener): () => void;
+}
 
-	static global(): AgentRegistry {
+export class AgentRegistry implements AgentRegistryApi {
+	static #global: AgentRegistryApi | undefined;
+	#lastProjectMove?: string;
+
+	/** The installed registry; lazily a local {@link AgentRegistry} unless a worker installed a proxy. */
+	static global(): AgentRegistryApi {
 		if (!AgentRegistry.#global) {
 			AgentRegistry.#global = new AgentRegistry();
 		}
 		return AgentRegistry.#global;
+	}
+
+	/** Install the process-global registry. Worker bootstrap only. */
+	static installGlobal(registry: AgentRegistryApi): void {
+		AgentRegistry.#global = registry;
 	}
 
 	/** Reset the global registry. Test-only. */
@@ -125,7 +265,15 @@ export class AgentRegistry {
 	}
 
 	readonly #refs = new Map<string, AgentRef>();
+	/** {@link list}'s snapshot until a ref is added or removed. */
+	#snapshot: readonly AgentRef[] | undefined;
 	readonly #listeners = new Set<RegistryListener>();
+	/** Last generation minted for a ref object of this registry. */
+	#generation = 0;
+	/** Launch reservations: the token of the launch holding each reserved id. */
+	readonly #launches = new Map<string, string>();
+	/** Which of these agents are blocked until others finish. */
+	readonly awaits: AgentAwaitsApi = new AgentAwaits();
 
 	#matchesExpected(ref: AgentRef, expected?: AgentRefExpectation): boolean {
 		return expected === undefined || ref === expected || ref.session === expected;
@@ -140,9 +288,11 @@ export class AgentRegistry {
 		const now = Date.now();
 		const ref: AgentRef = {
 			id: input.id,
+			generation: ++this.#generation,
 			displayName: input.displayName,
 			kind: input.kind,
 			parentId: input.parentId,
+			parentSessionKey: input.parentSessionKey,
 			status: input.status ?? "running",
 			session: input.session,
 			sessionFile: input.sessionFile ?? null,
@@ -151,8 +301,14 @@ export class AgentRegistry {
 			activity: input.activity,
 			history: input.history,
 			lifecycle: input.lifecycle,
+			...(input.runsElsewhere ? { runsElsewhere: true as const } : {}),
 		};
+		setTranscriptStorage(ref, input.sessionStorage ?? localTranscriptStorage(input.session));
+		Object.defineProperty(ref, kMintedRef, { value: true });
 		this.#refs.set(ref.id, ref);
+		this.#snapshot = undefined;
+		// Name colours follow arrival order; a re-registered or restored ref keeps its original `createdAt`.
+		if (ref.kind === "sub") noteAgentArrival(this);
 		this.#emit({ type: "registered", ref });
 		return ref;
 	}
@@ -169,6 +325,71 @@ export class AgentRegistry {
 		return current === expected && current.status === "parked" && !current.session ? current : undefined;
 	}
 
+	reserveLaunch(id: string, token?: string): string | undefined {
+		const held = this.#launches.get(id);
+		if (token !== undefined) return held === token ? token : undefined;
+		if (held !== undefined) return undefined;
+		const current = this.#refs.get(id);
+		if (current && (current.status !== "parked" || current.session)) return undefined;
+		const reserved = crypto.randomUUID();
+		this.#launches.set(id, reserved);
+		return reserved;
+	}
+
+	releaseLaunch(id: string, token: string): void {
+		if (this.#launches.get(id) === token) this.#launches.delete(id);
+	}
+
+	/**
+	 * Start a fresh `parked` generation for a killed (`aborted`, detached) ref so
+	 * {@link AgentLifecycleManager.ensureLive} can rebuild it from its transcript.
+	 * The killed ref object is retired, not mutated, so delayed work bound to it
+	 * still fails every expected-ref check. Returns undefined when `expected` is
+	 * no longer this id's detached tombstone.
+	 */
+	reopen(id: string, expected: AgentRef): AgentRef | undefined {
+		const current = this.#refs.get(id);
+		if (current !== expected || current.status !== "aborted" || current.session) return undefined;
+		return this.register({
+			id,
+			displayName: current.displayName,
+			kind: current.kind,
+			parentId: current.parentId,
+			parentSessionKey: current.parentSessionKey,
+			session: null,
+			sessionFile: current.sessionFile,
+			sessionStorage: agentTranscriptStorage(current),
+			status: "parked",
+			createdAt: current.createdAt,
+			history: current.history,
+		});
+	}
+
+	/** File identity and history survive relocation; don't detach/re-register the agent or reset its spend. */
+	adoptProjectPaths(token: string, paths: readonly ProjectPathMove[]): void {
+		if (token === this.#lastProjectMove) return;
+		const map = (value: string): string => remapMovePath(value, paths);
+		for (const ref of this.#refs.values()) {
+			const file = ref.sessionFile && map(ref.sessionFile);
+			const history = ref.history;
+			const output = history?.outputPath && map(history.outputPath);
+			const patch = history?.patchPath && map(history.patchPath);
+			const nested = history?.nestedPatchPaths;
+			if (
+				file === ref.sessionFile &&
+				output === history?.outputPath &&
+				patch === history?.patchPath &&
+				!nested?.some(p => map(p) !== p)
+			)
+				continue;
+			ref.sessionFile = file;
+			if (history)
+				ref.history = { ...history, outputPath: output, patchPath: patch, nestedPatchPaths: nested?.map(map) };
+			this.#emit({ type: "metadata_changed", ref });
+		}
+		this.#lastProjectMove = token;
+	}
+
 	/** Attach transcript-derived identity and telemetry without changing lifecycle state. */
 	setHistory(id: string, history: AgentHistorySummary, expectedSessionFile?: string): boolean {
 		const ref = this.#refs.get(id);
@@ -176,6 +397,32 @@ export class AgentRegistry {
 		const definedHistory = Object.fromEntries(
 			Object.entries(history).filter(([, value]) => value !== undefined),
 		) as AgentHistorySummary;
+		const previousDirectCost = ref.history?.directCost;
+		const incomingDirectCost = definedHistory.directCost;
+		// Both writes are cumulative snapshots of this exact transcript. A delayed
+		// scan must not replace a newer park-time snapshot; unscoped updates retain
+		// their normal last-write semantics.
+		if (
+			expectedSessionFile !== undefined &&
+			typeof previousDirectCost === "number" &&
+			Number.isFinite(previousDirectCost) &&
+			previousDirectCost >= 0 &&
+			typeof incomingDirectCost === "number" &&
+			Number.isFinite(incomingDirectCost) &&
+			incomingDirectCost >= 0
+		) {
+			definedHistory.directCost = Math.max(previousDirectCost, incomingDirectCost);
+		}
+		const previousAiu = ref.history?.directAiu;
+		const incomingAiu = definedHistory.directAiu;
+		if (expectedSessionFile !== undefined && previousAiu && incomingAiu) {
+			definedHistory.directAiu = {
+				nano: Math.max(previousAiu.nano, incomingAiu.nano),
+				unknownCalls: Math.max(previousAiu.unknownCalls, incomingAiu.unknownCalls),
+			};
+		}
+		// Every empty grant list, a worker's copy included, becomes the one shared array.
+		if (definedHistory.mcpToolGrants?.length === 0) definedHistory.mcpToolGrants = NO_MCP_TOOL_GRANTS;
 		ref.history = { ...ref.history, ...definedHistory };
 		this.#emit({ type: "metadata_changed", ref });
 		return true;
@@ -187,8 +434,9 @@ export class AgentRegistry {
 		if (!this.#matchesExpected(ref, expected)) {
 			return this.#rejectStatusUpdate(id, status, "session-ownership-changed");
 		}
-		// `aborted` is terminal: delayed progress/revival work from the killed
-		// generation must never transition the tombstone back to a live status.
+		// `aborted` is terminal for its generation: delayed progress/revival work
+		// from the killed ref must never transition it back to a live status. A
+		// deliberate revival goes through `reopen`, which mints a new ref.
 		if (ref.status === "aborted") {
 			return status === "aborted" || this.#rejectStatusUpdate(id, status, "aborted-is-terminal");
 		}
@@ -213,12 +461,13 @@ export class AgentRegistry {
 
 	/**
 	 * Record that this agent's run produced and handed over its final result,
-	 * and terminalize the ref when no turn is in flight. Acceptance is the
-	 * executor's run boundary: the result is settled, so a ref still `running`
-	 * with nothing streaming is a missed terminal transition the parent's
-	 * `wait` would otherwise keep blocking on. A ref with a genuinely
-	 * streaming session (a wake turn started at the boundary) stays `running`
-	 * and is surfaced by {@link staleAcceptedRuns} instead.
+	 * and terminalize the ref when its session's run is closed. Acceptance is
+	 * the executor's run boundary: the result is settled, so a ref still
+	 * `running` with no open run is a missed terminal transition the parent's
+	 * `wait` would otherwise keep blocking on. A ref whose session still has a
+	 * run open (a wake turn started at the boundary, or the run is paused on
+	 * background work) stays `running`; the run's own end reports `idle`, and
+	 * {@link staleAcceptedRuns} surfaces it if that never comes.
 	 *
 	 * Milestones are run-scoped: `responseAt` is the CURRENT call's response
 	 * time (never a previous run's, which {@link setStatus} cleared when the
@@ -236,7 +485,7 @@ export class AgentRegistry {
 			responseAt: responseAt ?? now,
 			acceptedAt: now,
 		};
-		if (ref.status === "running" && ref.session?.isStreaming !== true) {
+		if (ref.status === "running" && !this.isRunning(ref)) {
 			this.setStatus(id, "idle", ref);
 		} else {
 			this.#emit({ type: "metadata_changed", ref });
@@ -246,7 +495,7 @@ export class AgentRegistry {
 
 	/**
 	 * Accepted-but-running refs: the run's final result was handed over but the
-	 * ref never left `running`, and no turn is in flight. This is the lifecycle
+	 * ref never left `running`, and its session has no run open. This is the lifecycle
 	 * leak the `proc://` running-agents roster reports so the parent can cancel it
 	 * instead of waiting on a run that already finished.
 	 */
@@ -270,10 +519,9 @@ export class AgentRegistry {
 	 * intent text can neither break the roster nor smuggle terminal escapes —
 	 * every caller is safe without sanitizing at its own call site.
 	 */
-	setActivity(id: string, activity: string): void {
+	setActivity(id: string, activity: string, expected?: AgentRefExpectation): void {
 		const ref = this.#refs.get(id);
-		if (!ref) return;
-		if (ref.status !== "running") return;
+		if (!ref || ref.status !== "running" || !this.#matchesExpected(ref, expected)) return;
 		const gist = oneLineLabel(activity);
 		ref.lastActivity = Date.now();
 		if (ref.activity === gist) return;
@@ -282,7 +530,7 @@ export class AgentRegistry {
 
 	attachSession(
 		id: string,
-		session: AgentSession,
+		session: AgentSessionHandle,
 		sessionFile?: string | null,
 		expected?: AgentRefExpectation,
 	): boolean {
@@ -292,7 +540,17 @@ export class AgentRegistry {
 		// createAgentSession after an explicit kill.
 		if (!ref || ref.status === "aborted" || !this.#matchesExpected(ref, expected)) return false;
 		ref.session = session;
-		if (sessionFile !== undefined) ref.sessionFile = sessionFile;
+		if (isLocalAgentSession(session)) setTranscriptStorage(ref, localTranscriptStorage(session));
+		if (sessionFile !== undefined) {
+			// A replacement transcript starts a new cumulative-cost identity.
+			if (
+				ref.sessionFile !== sessionFile &&
+				(ref.history?.directCost !== undefined || ref.history?.directAiu !== undefined)
+			) {
+				ref.history = { ...ref.history, directCost: undefined, directAiu: undefined };
+			}
+			ref.sessionFile = sessionFile;
+		}
 		ref.lastActivity = Date.now();
 		return true;
 	}
@@ -308,6 +566,7 @@ export class AgentRegistry {
 		const ref = this.#refs.get(id);
 		if (!ref || !this.#matchesExpected(ref, expected)) return false;
 		this.#refs.delete(id);
+		this.#snapshot = undefined;
 		this.#emit({ type: "removed", ref });
 		return true;
 	}
@@ -316,8 +575,9 @@ export class AgentRegistry {
 		return this.#refs.get(id);
 	}
 
-	list(): AgentRef[] {
-		return [...this.#refs.values()];
+	list(): readonly AgentRef[] {
+		this.#snapshot ??= Object.freeze([...this.#refs.values()]);
+		return this.#snapshot;
 	}
 
 	/**
@@ -331,14 +591,18 @@ export class AgentRegistry {
 		);
 	}
 
-	/** Whether a ref's claimed running state is corroborated by its attached live session. */
+	/**
+	 * Whether a ref's claimed running state is corroborated by its attached live session:
+	 * its run is open, streaming or paused until a job, child or peer message resumes it.
+	 */
 	isRunning(ref: AgentRef): boolean {
 		if (ref.status !== "running") return false;
-		return ref.session?.isStreaming === true;
+		// An agent run elsewhere has no local session to corroborate; its extension keeps `status` true.
+		return ref.runsElsewhere === true || ref.session?.runStartedAt !== undefined;
 	}
 
 	/** Mirror a session's authoritative run-state notifications into its owned registry ref. */
-	syncSessionStatus(id: string, session: AgentSession): () => void {
+	syncSessionStatus(id: string, session: AgentSessionHandle): () => void {
 		const unsubscribe = session.subscribeRunState(status => {
 			this.setStatus(id, status, session);
 		});

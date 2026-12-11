@@ -12,6 +12,7 @@ import { seedModels } from "../src/compat/providers";
 import { classifyModel } from "../src/compat/taxonomy";
 import { resolveCursorInput } from "../src/discovery/cursor";
 import { bareModelId, getLongestModelLikeIdSegment } from "../src/identity/id";
+import { CatalogMetricsIndex } from "../src/identity/metrics";
 import { buildModelReferenceIndex, resolveModelReference } from "../src/identity/reference";
 import { isOllamaCloudOutputCapped, OLLAMA_CLOUD_MAX_OUTPUT_TOKENS } from "../src/provider-models/ollama";
 import { providerEntry } from "../src/compat/providers";
@@ -33,7 +34,7 @@ export function hasBillableCost(cost: ModelSpec["cost"]): boolean {
 /**
  * Price zero-cost rows at their `pricing-peer` equivalents: the rule's alias
  * `peer-id` first, then the row's own id, across the peer providers in their
- * declared order (e.g. Antigravity Claude ids at Vertex before Anthropic).
+ * declared order.
  * Rows that are already billable, and ids without a billable peer, keep
  * their cost.
  */
@@ -82,7 +83,9 @@ export function rebakeModelThinking(model: ModelSpec<Api>): void {
 	if (
 		model.compat &&
 		"thinkingFormat" in model.compat &&
-		model.compat.thinkingFormat === "chat-template" &&
+		// These wire formats carry provider-authored controls that cannot be
+		// recovered from model identity (including Kimi's live effort ladder).
+		(model.compat.thinkingFormat === "chat-template" || model.compat.thinkingFormat === "kimi") &&
 		model.thinking
 	)
 		return;
@@ -94,6 +97,10 @@ export function rebakeModelThinking(model: ModelSpec<Api>): void {
 		return;
 	}
 	if (model.provider === "cline-pass" && model.thinking) return;
+	// Discovery rows that trust only their explicit thinking carry a live
+	// ladder (or deliberately none); the generic deriver would erase it.
+	if (model.compat && "trustExplicitThinkingOnly" in model.compat && model.compat.trustExplicitThinkingOnly === true)
+		return;
 	if (model.provider === "openrouter" && model.thinking?.requiresEffort === true) return;
 	const requiresProviderAuthoredEffort =
 		model.provider === "umans" && (model.thinking?.requiresEffort === true || model.id === "umans-kimi-k2.7");
@@ -242,6 +249,23 @@ export function applyOllamaCloudOutputCap(models: ModelSpec<Api>[]): void {
 	}
 }
 
+/**
+ * Scores built rows from the live stencil.so catalog (`catalog`, its rows built alike): each
+ * row's `int`/`tps` become what the catalog has for its model, or go when it has none. Rows
+ * reach the generator carrying the previous bundle's scores (snapshot fallbacks, the bundled
+ * references discovery maps through); kept, those would outlive every rescoring upstream.
+ */
+export function applyCatalogScores(models: readonly Model<Api>[], catalog: readonly Model<Api>[]): void {
+	const index = new CatalogMetricsIndex(catalog);
+	for (const model of models) {
+		const scores = index.resolve(model);
+		if (scores?.int === undefined) delete model.int;
+		else model.int = scores.int;
+		if (scores?.tps === undefined) delete model.tps;
+		else model.tps = scores.tps;
+	}
+}
+
 function applyGeneratedModelPolicy(model: ModelSpec<Api>): void {
 	if (model.provider === "cursor") {
 		model.input = resolveCursorInput(model.id, model.input);
@@ -254,9 +278,5 @@ function applyGeneratedModelPolicy(model: ModelSpec<Api>): void {
 	if (model.provider === "alibaba-token-plan") {
 		const reference = seedModels("alibaba-token-plan").find(candidate => candidate.id === model.id);
 		if (reference) model.name = reference.name;
-	}
-
-	if (model.provider === "ollama-cloud") {
-		model.omitMaxOutputTokens = true;
 	}
 }

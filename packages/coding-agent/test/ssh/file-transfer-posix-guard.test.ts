@@ -8,75 +8,40 @@ describe("ssh file-transfer POSIX guard", () => {
 		vi.restoreAllMocks();
 	});
 
-	it("rejects a confirmed Windows remote before running any POSIX command", async () => {
-		// Stub BOTH the connection and the host-info probe so the guard is reached
-		// without opening a real SSH connection and before any command is spawned.
-		const ensureConnectionSpy = vi.spyOn(connectionManager, "ensureConnection").mockResolvedValue(undefined);
-		const ensureHostInfoSpy = vi.spyOn(connectionManager, "ensureHostInfo").mockResolvedValue({
-			version: 4,
-			os: "windows",
-			shell: "powershell",
-			compatEnabled: false,
-		});
-		const target: SSHConnectionTarget = { name: "winbox", host: "winbox" };
-		await expect(readRemoteFile(target, "C:/x.txt", { maxBytes: 1024 })).rejects.toThrow(
-			/Windows host.*use `bash` with a remote SSH command/,
-		);
-		await expect(writeRemoteFile(target, "C:/x.txt", new Uint8Array([1]), {})).rejects.toThrow(
-			/Windows host.*use `bash` with a remote SSH command/,
-		);
-		// Prove the guard ran through the stubbed transport rather than failing early
-		// for an unrelated reason (e.g. a future import refactor bypassing the mocks).
-		expect(ensureConnectionSpy).toHaveBeenCalled();
-		expect(ensureHostInfoSpy).toHaveBeenCalled();
-	});
-
-	it("rejects a non-Windows remote with no verified transferShell", async () => {
-		// No transferShell means the capability probe never confirmed any of
-		// sh/bash/zsh works. The guard refuses regardless of `shell` because the
-		// real ssh:// contract is "did we verify a POSIX shell works", not
-		// "what name did the login shell self-report" (#3719).
+	const target: SSHConnectionTarget = { name: "remote", host: "remote" };
+	const read = () => readRemoteFile(target, "/tmp/x", { maxBytes: 1024 });
+	const write = () => writeRemoteFile(target, "/tmp/x", new Uint8Array([1]), {});
+	const hostInfo = (fields: { os: "windows" | "linux"; shell: "unknown" | "powershell"; transferShell?: "bash" }) => {
 		vi.spyOn(connectionManager, "ensureConnection").mockResolvedValue(undefined);
-		vi.spyOn(connectionManager, "ensureHostInfo").mockResolvedValue({
-			version: 4,
-			os: "linux",
-			shell: "unknown",
-			compatEnabled: false,
-		});
-		const target: SSHConnectionTarget = { name: "noshell", host: "noshell" };
-		await expect(readRemoteFile(target, "/etc/hosts", { maxBytes: 1024 })).rejects.toThrow(
-			/no verified POSIX shell.*use `bash` with a remote SSH command/,
-		);
-		await expect(writeRemoteFile(target, "/tmp/x", new Uint8Array([1]), {})).rejects.toThrow(
-			/no verified POSIX shell.*use `bash` with a remote SSH command/,
-		);
+		vi.spyOn(connectionManager, "ensureHostInfo").mockResolvedValue({ version: 4, compatEnabled: false, ...fields });
+	};
+
+	it.each([
+		[{ os: "windows", shell: "powershell" }, /Windows host.*use `bash` with a remote SSH command/],
+		[{ os: "linux", shell: "unknown" }, /no verified POSIX shell.*use `bash` with a remote SSH command/],
+	] as const)("rejects an unsupported remote before dispatch (%j)", async (fields, error) => {
+		hostInfo(fields);
+		const build = vi
+			.spyOn(connectionManager, "buildRemoteCommand")
+			.mockRejectedValue(new Error("unexpected dispatch"));
+		await expect(read()).rejects.toThrow(error);
+		await expect(write()).rejects.toThrow(error);
+		expect(build).not.toHaveBeenCalled();
 	});
 
 	it("dispatches transfer commands through the verified transferShell, not the login shell", async () => {
-		// The bug fix: if the login shell is fish/csh/tcsh, the legacy guard
-		// would refuse the host — but allowing it isn't enough on its own.
-		// OpenSSH still hands our snippets to `$SHELL -c`, so a fish login
-		// shell would choke on `if [ … ]; then …`. Every transfer command
-		// must be wrapped in `<transferShell> -c '…'` to force parsing
-		// under the shell we verified can run it (#3719).
-		vi.spyOn(connectionManager, "ensureConnection").mockResolvedValue(undefined);
-		vi.spyOn(connectionManager, "ensureHostInfo").mockResolvedValue({
-			version: 4,
-			os: "linux",
-			// Login shell is fish; only `transferShell` indicates a working POSIX shell.
-			shell: "unknown",
-			transferShell: "bash",
-			compatEnabled: false,
-		});
+		hostInfo({ os: "linux", shell: "unknown", transferShell: "bash" });
 		const buildSpy = vi
 			.spyOn(connectionManager, "buildRemoteCommand")
 			.mockRejectedValue(new Error("stop-before-spawn"));
-		const target: SSHConnectionTarget = { name: "fishbox", host: "fishbox" };
-
-		await expect(readRemoteFile(target, "/etc/hosts", { maxBytes: 1024 })).rejects.toThrow(/stop-before-spawn/);
-		await expect(writeRemoteFile(target, "/tmp/x", new Uint8Array([1]), {})).rejects.toThrow(/stop-before-spawn/);
-		await expect(statRemotePath(target, "/etc/hosts")).rejects.toThrow(/stop-before-spawn/);
-		await expect(listRemoteDir(target, "/etc")).rejects.toThrow(/stop-before-spawn/);
+		for (const pending of [
+			read,
+			write,
+			() => statRemotePath(target, "/tmp/x"),
+			() => listRemoteDir(target, "/tmp"),
+		]) {
+			await expect(pending()).rejects.toThrow(/stop-before-spawn/);
+		}
 
 		// Each dispatch must start with `bash -c '…'` and embed the original
 		// POSIX snippet inside the quoted command. Read also drops `-n`
@@ -86,6 +51,8 @@ describe("ssh file-transfer POSIX guard", () => {
 		expect(dispatches[1]).toMatch(/^bash -c '.*cat > /);
 		expect(buildSpy.mock.calls[1]?.[2]).toMatchObject({ allowStdin: true });
 		expect(dispatches[2]).toMatch(/^bash -c '.*if \[ -d /);
-		expect(dispatches[3]).toMatch(/^bash -c '.*LC_ALL=C ls -1Ap /);
+		// The listing script reaches the verified shell over stdin, never through the login shell's parser.
+		expect(dispatches[3]).toBe("bash -s");
+		expect(buildSpy.mock.calls[3]?.[2]).toMatchObject({ allowStdin: true });
 	});
 });

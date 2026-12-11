@@ -6,6 +6,16 @@ export const acpHelp = {
 
 export const agentsHelp = { description: "Manage bundled task agents" } satisfies CommandMetadata;
 
+export const anonymizeHelp = {
+	description:
+		"Write a shareable copy of a session and its subagents: turn contents redacted, metadata kept, paths and literals replaced by consistent mock tokens",
+} satisfies CommandMetadata;
+
+export const authHelp = {
+	description:
+		"Export or import stored provider credentials (API keys and OAuth logins) as JSON, or show or set the key that encrypts them",
+} satisfies CommandMetadata;
+
 export const authBrokerHelp = {
 	description: "Manage the omp auth-broker (credential vault)",
 } satisfies CommandMetadata;
@@ -20,8 +30,10 @@ export const benchHelp = {
 		"Benchmark models: TTFT/prefill vs decode throughput with p50/p95, across chat, prefill, generation, and prompt-cache workloads, or single-user vs parallel load (--detailed)",
 } satisfies CommandMetadata;
 
+/** Root help description for managing omp's Chrome extension and relay. */
 export const browserRelayHelp = {
-	description: "Run the local CDP relay that lets the browser prelude drive your own Chrome tabs",
+	description:
+		"Install or sync the omp Chrome extension (its native host serves the browser relay), or restart Chrome without its debugging infobar",
 } satisfies CommandMetadata;
 
 export const cleanseHelp = {
@@ -51,6 +63,11 @@ export const compressHelp = {
 
 export const configHelp = { description: "Manage configuration settings" } satisfies CommandMetadata;
 
+export const debugHelp = {
+	description:
+		"Profile, dump a report bundle, or collect memory stats of a running omp from another terminal (SIGUSR2; results in ~/.omp/reports). Signals only an omp session that advertises the handler in ~/.omp/debug/<pid>.ready. The target's main event loop must come back to answer: a wedged main thread cannot",
+} satisfies CommandMetadata;
+
 export const dryBalanceHelp = {
 	description: "Dry-run OAuth account balancing across random session ids",
 } satisfies CommandMetadata;
@@ -63,6 +80,17 @@ export const gcHelp = { description: "Run storage garbage collection" } satisfie
 export const ifBenchHelp = {
 	description:
 		"Benchmark instruction following and working memory: one cached thread of glyph array actions with a moving cat-sound directive",
+} satisfies CommandMetadata;
+/** Short help for the working-memory retrieval and sorting span benchmark. */
+export const wmBenchHelp = {
+	description:
+		"Estimate reliable working-memory span: filter and numerically sort progressively larger shuffled lists of Korean and Chinese names",
+} satisfies CommandMetadata;
+
+/** Short help for the incompressible knowledge and memorization parameter-size benchmark. */
+export const sizeBenchHelp = {
+	description:
+		"Estimate model parameter count and memory profile using incompressible Wikidata facts and public-domain text memorization",
 } satisfies CommandMetadata;
 export const gitHelp = {
 	description: "Interactive fullscreen git UI: split diff viewer, staging sidebar, and commit composer",
@@ -96,6 +124,11 @@ export const modelsHelp = { description: "List, search, and refresh available mo
 
 export const pluginHelp = { description: "Manage plugins (install, uninstall, list, etc.)" } satisfies CommandMetadata;
 
+/** Help shared by the command registry and `omp mv --help`. */
+export const mvHelp = {
+	description: "Move a folder and its OMP sessions, prompt history, and recaps",
+} satisfies CommandMetadata;
+
 export const playHelp = {
 	description: "Replay a /record session recording in the terminal (space pauses, q quits)",
 } satisfies CommandMetadata;
@@ -115,11 +148,24 @@ export const renderHelp = {
 	description: "Draw a session's entire thread through the production transcript pipeline (with repaint timing)",
 } satisfies CommandMetadata;
 
+export const renderSystemHelp = {
+	description:
+		"Print the system prompt a fresh session in the current directory sends: settings, skills, rules, context files, extensions and MCP tools included",
+} satisfies CommandMetadata;
+
 export const sayHelp = {
 	description: "Synthesize text with the local TTS engine and play it through the speakers",
 } satisfies CommandMetadata;
 
 export const searchHelp = { description: "Test web search providers" } satisfies CommandMetadata;
+
+export const secretsHelp = {
+	description: "List, add, remove, or rename encrypted named secrets",
+} satisfies CommandMetadata;
+
+export const sessionHelp = {
+	description: "Transfer, import, or check ownership of saved sessions",
+} satisfies CommandMetadata;
 
 export const shareHelp = {
 	description: "Share a saved session via an encrypted link (same as /share)",
@@ -131,13 +177,39 @@ export const setupHelp = {
 
 export const shellHelp = { description: "Interactive shell console" } satisfies CommandMetadata;
 
+const NATIVE_SHELL_DESCRIPTIONS = {
+	zsh: "Run zsh 5.9 on the built-in shell engine (all arguments go to zsh)",
+	bash: "Run bash 5.3 on the built-in shell engine (all arguments go to bash)",
+	sh: "Run a POSIX sh on the built-in shell engine (all arguments go to sh)",
+} as const;
+
+/** `omp zsh|bash|sh`: the whole command line after the word goes to the shell. */
+export function nativeShellHelp(name: keyof typeof NATIVE_SHELL_DESCRIPTIONS) {
+	return {
+		description: NATIVE_SHELL_DESCRIPTIONS[name],
+		args: {
+			args: {
+				kind: "string",
+				description: `Arguments passed to ${name} unchanged (options, -c COMMAND, a script and its arguments)`,
+				multiple: true,
+			},
+		},
+	} satisfies CommandMetadata;
+}
+
 export const skillHelp = {
 	description: "Install, search, publish, and manage skills on the Skillshare registry (skills.omp.sh)",
+} satisfies CommandMetadata;
+export const spotHelp = {
+	description:
+		"Print the first 1 MiB of a file (or stdin) heat-tinted, ranking its nonblank lines together with Stencil Spotlight",
 } satisfies CommandMetadata;
 
 export const sshHelp = { description: "Manage SSH host configurations" } satisfies CommandMetadata;
 
-export const statsHelp = { description: "View usage statistics" } satisfies CommandMetadata;
+export const statsHelp = {
+	description: "View usage statistics and composer prediction acceptance",
+} satisfies CommandMetadata;
 
 export const streamHelp = {
 	description: "Broadcast local omp session screens and chat to your public live channel",
@@ -164,5 +236,5 @@ export const usageHelp = {
 } satisfies CommandMetadata;
 
 export const worktreeHelp = {
-	description: "Add, list, or clear git worktrees (clone-first when enabled)",
+	description: "List or clear managed Git and ovnfs worktrees, or add a linked Git worktree at a path",
 } satisfies CommandMetadata;

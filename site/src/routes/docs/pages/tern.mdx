@@ -1,0 +1,143 @@
+---
+group: Using omp
+slug: tern
+title: Tern
+lede: Run omp in Tern to get live agent cards, plan comments, a microphone button, and browser tabs beside your session.
+---
+
+Tern is a native terminal from Stencil. In most terminals omp draws its interface with text. In Tern, omp hands its interface to the terminal, and Tern draws it with native controls: cards you can click, a composer with buttons, pickers with search fields, and web pages inside the window.
+
+omp itself does not change. Sessions, slash commands, settings, and keybindings work the same in Tern and in any other terminal. You can resume a session in either one.
+
+## Get started
+
+1. Get Tern: it is in early access, so join the waitlist at [stencil.so/tern](https://stencil.so/tern).
+2. Open a pane. A pane is one terminal view inside a Tern window.
+3. Run `omp`.
+
+There is nothing to configure. omp detects Tern when it starts and switches to the native interface.
+
+If Tern installed omp for you, Tern also keeps it updated. `omp update` and the `update.auto` setting leave that install alone.
+
+## What Tern adds
+
+| Area | In Tern |
+| --- | --- |
+| Subagents | Live cards in a tray, with progress and controls |
+| Plan review | Edit the plan in place and attach comments to selected text |
+| Voice | A microphone button in the composer, and a call panel for `/live` |
+| Browser | Tabs omp opens float over its pane as picture-in-picture |
+| Forks | `/fork` opens the fork in a new pane next to the current one |
+| Replies | Images show as cards and files as chips. A web page embedded in a reply is interactive: click to visit, `Esc` to return. |
+| Pickers | The model switcher and `@` mentions open above the composer with search and filters |
+| Status line | Segments are clickable: the usage segment opens `/usage`, the tree segment opens `/tree` |
+| Restarts | Open sessions come back after Tern restarts or crashes |
+
+## Watch agents and jobs
+
+When omp starts a [subagent](/docs/subagents), a card appears in the tray. Each card shows what the agent is doing, its progress, and its status. Cards are sorted by urgency, and a failed card shows why it failed.
+
+A background command is not a card. As in any terminal, it shows as one line under the working row with its latest output and how long it has run. Click the line to open the command in the jobs sheet, where you can also cancel it. The lines need a Tern that draws them: an older Tern, or a newer one with an older Tern attached to the same session (a phone not yet updated), shows none, and `/jobs` lists the commands there.
+
+Click a card to open that agent's chat. A card and its menu offer these actions:
+
+| Action | Effect |
+| --- | --- |
+| **Steer…** | Send the agent a message while it works |
+| **Stop turn** | Stop the agent's current turn |
+| **Kill** | End the agent |
+| **Retry** | Run a failed agent again |
+
+A finished background agent leaves a receipt in the conversation with its time, cost, and lines changed. A finished background command leaves a receipt with **Show** and **Re-run**.
+
+`/hub` opens the Tape, a timeline of every agent and job in the session.
+
+To send one message to a specific agent, start the draft with an `@agent` mention. The composer shows which agent you are addressing and its state. Press `Esc` to clear the address.
+
+## Review a plan with comments
+
+In [plan mode](/docs/plan), the plan review opens as a document.
+
+- Double-click the plan to edit it.
+- Select text to attach a comment to it.
+- After you add comments, the main button reads **Refine** and sends them back to the model. With no comments, it reads **Approve**.
+- **Save** writes the plan to disk and keeps the review open.
+
+The review also lets you pick the model before you approve.
+
+## Dictate and talk
+
+With `stt.enabled` on, the composer shows a microphone next to Send. Click it to dictate without holding a key.
+
+1. Click the microphone. It shows **Starting…** while the speech model loads.
+2. Speak when it shows **Recording · Stop**.
+3. Click it again to stop, and wait for **Transcribing…** to finish.
+
+Text dictated with the button stays in the draft for you to review. It is never sent automatically.
+
+`/live` opens a call panel in place of the composer, with a live wave of your voice, a caption of the transcript, and **Mute** and **End call** buttons. See [Voice](/docs/voice) for setup.
+
+## Keep browser tabs in view
+
+When omp [drives a browser](/docs/web) inside Tern, each tab opens as a picture-in-picture over omp's pane instead of in a hidden browser. You see what omp does as it does it. The tab never takes focus or keyboard input from you, and it shrinks to a corner card while you look at another Tern tab.
+
+omp can also work in a browser block you already have open in Tern. Name it by its title or URL. That page is yours, with your logins, so omp only navigates it when you ask. When omp is done, it lets go of the block and leaves it open.
+
+`/stats` opens the usage dashboard in a browser block beside omp's pane.
+
+| Setting | Default | What it does |
+| --- | --- | --- |
+| `browser.tern` | `true` | Opens browser tabs as picture-in-picture in Tern. Turn it off to use omp's own hidden browser. |
+| `browser.idleCloseSec` | `1800` | Closes a picture-in-picture tab after this many idle seconds. `0` never closes it. |
+
+Your own Chrome and a configured `browser.cdpUrl` take priority over Tern. Subagents use omp's own browser unless the task asks for a Tern tab.
+
+## Fork into a pane
+
+`/fork` copies the session into a new pane beside the current one, and omp confirms with **Session forked into a new pane**. The current session stays as it is, so you can fork while a response is still running. The running response continues in the original pane only.
+
+`/fork window` or `/fork tab` opens the fork in a new Tern tab instead.
+
+## Come back after a restart
+
+omp tells Tern which session each pane holds. When Tern restarts or recovers from a crash, it reopens those sessions with the flags you launched them with.
+
+omp also reports whether it is working, waiting on you, done, or failed, so Tern can show that state on the tab and alert you when a session needs an answer. The `terminal.programStatus` setting turns this reporting off.
+
+## Settings that behave differently
+
+| Setting | In Tern |
+| --- | --- |
+| `tui.screen` | Ignored. Tern draws the transcript and composer itself. |
+| `update.auto` | Ignored when Tern manages your omp install. |
+| `composer.providerIcon` | Shows the provider's icon on the model name in the composer. |
+| `stt.submitTrigger` | Applies to keyboard dictation only, not to the microphone button. |
+
+## Use the plain interface in Tern
+
+Set `TERN_TSP=0` to make omp draw its text interface in a Tern pane:
+
+```sh
+TERN_TSP=0 omp
+```
+
+`TERN_TSP=0` is Tern's own switch, so the same prefix runs `claude`, `codex`, `copilot` or `agy` with their own interface instead of Tern's chat. `PI_TUI_NATIVE=0` turns the native interface off for omp alone.
+
+Inside a terminal multiplexer such as zellij or screen, omp uses the text interface on its own, because the multiplexer does not pass the native interface through.
+
+## Troubleshooting
+
+| Symptom | Fix |
+| --- | --- |
+| omp looks the same as in any terminal | You are inside a multiplexer, or `TERN_TSP=0` or `PI_TUI_NATIVE=0` is set. Run omp directly in a Tern pane. |
+| No microphone in the composer | Turn on `stt.enabled`. |
+| Browser tabs do not appear over the pane | Check `browser.tern`. If `browser.relay` is on, omp uses your Chrome instead. |
+| **Tern could not open the fork** | The message names the reason. Use `/fork` again, or resume the session in a new pane yourself. |
+| The tray shows counters instead of cards | Tern's own Agents tray setting chooses between cards and counters. |
+
+## Related
+
+- [Using omp](/docs/using): the composer, the transcript, and steering, which work the same in every terminal
+- [Subagents](/docs/subagents): what the cards in the tray represent
+- [Voice](/docs/voice): set up dictation and live voice
+- [Web & browser](/docs/web): how omp chooses a browser

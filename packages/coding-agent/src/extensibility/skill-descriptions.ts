@@ -2,7 +2,8 @@ import { Database, type Statement } from "bun:sqlite";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { type AgentTelemetry, instrumentedCompleteSimple } from "@oh-my-pi/pi-agent-core";
-import type { Api, Model } from "@oh-my-pi/pi-ai";
+import type { Api, AssistantMessage, Model } from "@oh-my-pi/pi-ai";
+import { transportFetch } from "@oh-my-pi/pi-ai/utils/transport-fetch";
 import {
 	getAgentDir,
 	getSkillDescriptionsDbPath,
@@ -10,86 +11,168 @@ import {
 	isEexist,
 	logger,
 	postmortem,
-	prompt,
+	toError,
+	withFileLockSync,
 } from "@oh-my-pi/pi-utils";
+import { cfgOffline } from "../config/auxiliary-model-policy";
 import type { ModelRegistry } from "../config/model-registry";
-import { getModelMatchPreferences, parseModelPattern, resolveRoleSelection } from "../config/model-resolver";
+import {
+	resolveConfiguredModelPatterns,
+	resolveProviderModelReference,
+	resolveRoleChain,
+	resolveRoleSelection,
+} from "../config/model-resolver";
 import type { Settings } from "../config/settings";
-import MODEL_PRIO from "../priority.json" with { type: "json" };
-import compressDescriptionPrompt from "../prompts/skills/compress-description.md" with { type: "text" };
+import { trackStep } from "../downloads/activity";
+import { CostCapError, type CostGateApi } from "../session/cost-gate";
+import { journalCompletion, type ModelUsageLedger } from "../session/model-usage-journal";
 import { Semaphore } from "../task/parallel";
 import type { Skill } from "./skills";
 
 const MAX_PREVIEW_CHARS = 100;
+// A sentence or word cut shorter than this discards too much; cut at the budget instead.
+const MIN_PREVIEW_CUT = 40;
 const MAX_COMPRESSED_CHARS = 160;
-const MAX_COMPRESSED_WORDS = 12;
+// Revision of validCompression's rules, part of every unusable-answer marker: bump it whenever the
+// rules accept more, so answers an older, stricter revision rejected are asked for again.
+const VALIDATION_REVISION = 2;
+// Leave ample room for other cleanup under postmortem's 10-second deadline.
+const STORE_CLOSE_GRACE_MS = 4_000;
 const inFlight = new Map<string, Promise<void>>();
 const compressionSlots = new Semaphore(4);
 
-export type SkillDescriptionCompressor = (name: string, description: string, request: string) => Promise<string>;
+/** Background compression through a fast model; the model key scopes cached unusable answers. */
+export interface SkillDescriptionCompressor {
+	/** `provider/id` of the model the next request would use; `undefined` when none is available. */
+	modelKey(): string | undefined;
+	/** @throws on transport failures, missing models or credentials, and non-`stop` completions. */
+	compress(name: string, description: string, request: string): Promise<string>;
+}
+
+/** A completed request exhausted its output budget, rather than failing in transit. */
+class SkillDescriptionLengthError extends Error {}
 
 /**
- * Resolve the configured fast role for each background request, without using the foreground model.
- * `getTelemetry` supplies the telemetry handle for each request's chat span.
+ * Resolve the fast role for each background request the way `/models` shows it — configured `smol`,
+ * the inherited `default` when `smol` is unset, then the built-in chain — before a configured `tiny`.
+ * Never uses the session's foreground model. Offline mode (`models.offline`) keeps every request on
+ * `getSessionProvider`'s provider and sends none without one. `getCostGate` returns the session tree's
+ * gate per request, following it across new sessions and switches; each provider attempt is admitted
+ * and metered there.
+ * `usageLedger` is the session whose prompt asked for the compression; each attempt is journaled there,
+ * under `purpose` (default `skill-description`); `oneshotKind` (default `skill_description`) tags telemetry.
  */
 export function createSkillDescriptionCompressor(
 	registry: ModelRegistry,
 	settings: Settings,
-	sessionId?: string,
-	getTelemetry?: () => AgentTelemetry | undefined,
+	options: {
+		sessionId?: string;
+		getTelemetry?: () => AgentTelemetry | undefined;
+		getCostGate?: () => CostGateApi | undefined;
+		getSessionProvider?: () => string | undefined;
+		usageLedger?: Partial<ModelUsageLedger>;
+		purpose?: string;
+		oneshotKind?: string;
+	} = {},
 ): SkillDescriptionCompressor {
-	return async (_name, _description, request) => {
-		const available = registry.getAvailable();
-		const configured = resolveRoleSelection(["smol"], settings, available);
-		let preferred: Model<Api> | undefined;
-		if (!configured) {
-			const preferences = getModelMatchPreferences(settings);
-			for (const pattern of MODEL_PRIO.smol) {
-				preferred = parseModelPattern(pattern, available, preferences).model;
-				if (preferred) break;
+	const select = (): Model<Api> | undefined => {
+		let available: Model<Api>[];
+		if (cfgOffline.get(settings)) {
+			// Offline mode reads only the session provider's catalog.
+			const provider = options.getSessionProvider?.();
+			if (!provider) return undefined;
+			available = registry.getAvailableForProviders(new Set([provider]));
+		} else {
+			// The first exact provider/id match wins before every other matching phase.
+			// Resolve only that provider when possible: rendering uncached skill hints
+			// must not expand unrelated account catalogs for every background request.
+			// On a miss, use the complete pool below. A slash can instead belong to a
+			// raw aggregator id, and suffixes, aliases and fallbacks still need the
+			// ordinary resolver's full precedence rules.
+			const firstPattern = resolveConfiguredModelPatterns(
+				settings.getModelRole("smol")?.trim() || "@smol",
+				settings,
+			)[0];
+			const slash = firstPattern?.indexOf("/") ?? -1;
+			if (firstPattern && slash > 0) {
+				const provider = firstPattern.slice(0, slash).trim();
+				const id = firstPattern.slice(slash + 1).trim();
+				if (provider && id) {
+					const scoped = registry.getAvailableForProviders(new Set([provider]));
+					const exact = resolveProviderModelReference(provider, id, scoped);
+					if (exact) return exact;
+				}
 			}
+			available = registry.getAvailable();
 		}
-		const selected =
-			configured ??
-			(preferred ? { model: preferred, thinkingLevel: undefined } : undefined) ??
-			resolveRoleSelection(["tiny"], settings, available);
-		if (!selected) throw new Error("No smol or tiny model available");
-		const { model } = selected;
-		const apiKey = await registry.getApiKey(model, sessionId);
-		if (!apiKey) throw new Error(`No credential for ${model.provider}/${model.id}`);
-		const response = await instrumentedCompleteSimple(
-			model,
-			{
-				messages: [{ role: "user", content: request, timestamp: Date.now() }],
-			},
-			{
-				apiKey: registry.resolver(model, sessionId),
-				sessionId,
-				maxTokens: 1024,
-				disableReasoning: true,
-				temperature: 0,
-				signal: AbortSignal.timeout(30_000),
-			},
-			{ telemetry: getTelemetry?.(), oneshotKind: "skill_description" },
+		return (
+			resolveRoleChain("smol", settings, available)[0]?.model ??
+			resolveRoleSelection(["tiny"], settings, available)?.model
 		);
-		if (response.stopReason !== "stop") {
-			throw new Error(`Model stopped: ${response.stopReason} ${response.errorMessage ?? ""}`);
-		}
-		return response.content
-			.filter(block => block.type === "text")
-			.map(block => block.text)
-			.join("");
 	};
-}
-
-function keyFor(skill: Pick<Skill, "name" | "description">): string {
-	return new Bun.CryptoHasher("sha256")
-		.update(compressDescriptionPrompt)
-		.update("\0")
-		.update(skill.name)
-		.update("\0")
-		.update(skill.description)
-		.digest("hex");
+	return {
+		modelKey() {
+			const model = select();
+			return model ? `${model.provider}/${model.id}` : undefined;
+		},
+		async compress(_name, _description, request) {
+			const model = select();
+			if (!model) throw new Error("No smol or tiny model available");
+			const apiKey = await registry.getApiKey(model, options.sessionId);
+			if (!apiKey) throw new Error(`No credential for ${model.provider}/${model.id}`);
+			const gate = options.getCostGate?.();
+			gate?.admit();
+			// A refusal inside a provider's retry loop aborts the request, so no retry
+			// layer (`fetchWithRetry`, SDK clients) treats it as a transient network error.
+			const refused = new AbortController();
+			const refuseAttempt = (): void => {
+				const refusal = gate?.check();
+				if (!refusal) return;
+				const error = new CostCapError(refusal);
+				refused.abort(error);
+				throw error;
+			};
+			const journal = journalCompletion(options.usageLedger, { purpose: options.purpose ?? "skill-description" });
+			let response: AssistantMessage;
+			try {
+				response = await instrumentedCompleteSimple(
+					model,
+					{
+						messages: [{ role: "user", content: request, timestamp: Date.now() }],
+					},
+					{
+						apiKey: registry.resolver(model, options.sessionId),
+						sessionId: options.sessionId,
+						maxTokens: 1024,
+						disableReasoning: true,
+						temperature: 0,
+						signal: AbortSignal.any([AbortSignal.timeout(30_000), refused.signal]),
+						beforeDispatch: gate ? refuseAttempt : undefined,
+						fetch: gate ? transportFetch(model, undefined, refuseAttempt) : undefined,
+						onAttempt: message => {
+							gate?.record(message.usage.cost.total);
+							journal?.(message, request);
+						},
+					},
+					{ telemetry: options.getTelemetry?.(), oneshotKind: options.oneshotKind ?? "skill_description" },
+				);
+			} catch (error) {
+				if (refused.signal.aborted) throw refused.signal.reason;
+				throw error;
+			}
+			if (refused.signal.aborted) throw refused.signal.reason;
+			if (response.stopReason === "length") {
+				throw new SkillDescriptionLengthError("Model stopped: length");
+			}
+			if (response.stopReason !== "stop") {
+				throw new Error(`Model stopped: ${response.stopReason} ${response.errorMessage ?? ""}`);
+			}
+			return response.content
+				.filter(block => block.type === "text")
+				.map(block => block.text)
+				.join("");
+		},
+	};
 }
 
 /** A deterministic, bounded routing hint while model compression is pending. */
@@ -98,16 +181,31 @@ export function previewSkillDescription(description: string): string {
 	if (text.length <= MAX_PREVIEW_CHARS) return text;
 	const boundary = text.slice(0, MAX_PREVIEW_CHARS - 1);
 	const sentence = boundary.match(/^.*?[.!?](?=\s|$)/)?.[0];
-	if (sentence && sentence.length >= 40) return sentence;
-	const word = boundary.slice(0, boundary.lastIndexOf(" ")).trimEnd();
-	return `${word || boundary}…`;
+	if (sentence && sentence.length >= MIN_PREVIEW_CUT) return sentence;
+	// Space-free scripts (CJK) may hold only an early space before a Latin term.
+	const space = boundary.lastIndexOf(" ");
+	const cut = space >= MIN_PREVIEW_CUT ? boundary.slice(0, space).trimEnd() : boundary;
+	return `${cut}…`;
 }
 
+/**
+ * The prompt's 12-word target stays advisory: small models routinely overshoot it by a few words
+ * while staying well inside the character budget, which is what bounds the prompt.
+ */
 function validCompression(text: string): string | null {
 	const line = text.trim();
 	if (!line || /[\r\n]/.test(line) || line.length > MAX_COMPRESSED_CHARS) return null;
-	if (line.split(/\s+/).length > MAX_COMPRESSED_WORDS) return null;
 	return line;
+}
+
+/** Store key recording that `model`'s answer for the skill at `key` failed this validation revision. */
+function unusableKey(key: string, model: string): string {
+	return `${key}:v${VALIDATION_REVISION}:${model}`;
+}
+
+function pendingForStore(store: SkillDescriptionStore): Promise<void>[] {
+	const prefix = `${store.path}:`;
+	return [...inFlight].filter(([key]) => key.startsWith(prefix)).map(([, pending]) => pending);
 }
 
 let shared: SkillDescriptionStore | null | undefined;
@@ -139,7 +237,8 @@ export function sharedSkillDescriptionStore(): SkillDescriptionStore | undefined
  * Store under an SDK session's own `agentDir` when it differs from the process
  * agent dir; the caller closes it with the session. `undefined` under the test
  * runner (same isolation as {@link sharedSkillDescriptionStore}) or when it
- * cannot be opened (logged; the catalog then uses the shared store).
+ * cannot be opened (logged; the caller decides the fallback, e.g. the SDK uses
+ * {@link sharedSkillDescriptionStore}).
  */
 export function openSessionSkillDescriptionStore(agentDir: string): SkillDescriptionStore | undefined {
 	if (isBunTestRuntime()) return undefined;
@@ -197,13 +296,19 @@ function adoptLegacyDatabase(legacyPath: string, dbPath: string): void {
 	}
 }
 
-/** SQLite store of model-compressed skill descriptions, keyed by prompt + skill content hash. */
+/**
+ * SQLite store of routing hints (MCP namespace hints), keyed by a hash
+ * of the prompt and the content it condenses. A `<key>:v<revision>:<provider/id>` row records that
+ * model's unusable answer, so it is not asked again while new models and validation revisions still are.
+ */
 export class SkillDescriptionStore {
 	/** Database file; scopes in-flight compression jobs shared by catalogs on this store. */
 	readonly path: string;
 	readonly #db: Database;
 	readonly #select: Statement<{ description: string }, [string]>;
 	readonly #upsert: Statement<unknown, [string, string]>;
+	#closeCall?: Promise<void>;
+	#closed = false;
 
 	private constructor(dbPath: string, db: Database) {
 		this.path = dbPath;
@@ -218,19 +323,22 @@ export class SkillDescriptionStore {
 	 */
 	static open(dbPath: string = resolveSkillDescriptionsDbPath()): SkillDescriptionStore {
 		fs.mkdirSync(path.dirname(dbPath), { recursive: true, mode: 0o700 });
-		const db = new Database(dbPath, { create: true });
-		try {
-			// Install before any lock-taking statement (SQLite cache contention, #2421).
-			db.run("PRAGMA busy_timeout = 100");
-			db.run("PRAGMA journal_mode=WAL");
-			db.run("PRAGMA synchronous=NORMAL");
-			db.run("CREATE TABLE IF NOT EXISTS skill_descriptions (key TEXT PRIMARY KEY, description TEXT NOT NULL)");
-			if (process.platform !== "win32") fs.chmodSync(dbPath, 0o600);
-			return new SkillDescriptionStore(dbPath, db);
-		} catch (error) {
-			db.close();
-			throw error;
-		}
+		// Two connections switching a fresh database to WAL can get SQLITE_BUSY without
+		// invoking the busy handler. Serialize initialization, not subsequent reads/writes.
+		return withFileLockSync(dbPath, () => {
+			const db = new Database(dbPath, { create: true });
+			try {
+				db.run("PRAGMA busy_timeout = 100");
+				db.run("PRAGMA journal_mode=WAL");
+				db.run("PRAGMA synchronous=NORMAL");
+				db.run("CREATE TABLE IF NOT EXISTS skill_descriptions (key TEXT PRIMARY KEY, description TEXT NOT NULL)");
+				if (process.platform !== "win32") fs.chmodSync(dbPath, 0o600);
+				return new SkillDescriptionStore(dbPath, db);
+			} catch (error) {
+				db.close();
+				throw error;
+			}
+		});
 	}
 
 	/** @throws on SQLite errors. */
@@ -243,92 +351,264 @@ export class SkillDescriptionStore {
 		this.#upsert.run(key, description);
 	}
 
-	close(): void {
+	/** Whether closing has begun and no new compression work is admitted. */
+	get isClosing(): boolean {
+		return this.#closeCall !== undefined;
+	}
+
+	/** Whether the database is closed and late replies are discarded; false while draining. */
+	get isClosed(): boolean {
+		return this.#closed;
+	}
+
+	/** Stop admitting requests and give already-running compressions a bounded chance to persist. */
+	close(): Promise<void> {
+		if (!this.#closeCall) {
+			const pending = pendingForStore(this);
+			if (pending.length === 0) {
+				this.#closeDatabase();
+				this.#closeCall = Promise.resolve();
+			} else {
+				this.#closeCall = this.#closeAfterPending(pending);
+			}
+		}
+		return this.#closeCall;
+	}
+
+	async #closeAfterPending(pending: Promise<void>[]): Promise<void> {
+		const deadline = Promise.withResolvers<void>();
+		const timer = setTimeout(deadline.resolve, STORE_CLOSE_GRACE_MS);
+		try {
+			await Promise.race([Promise.all(pending), deadline.promise]);
+		} finally {
+			clearTimeout(timer);
+			this.#closeDatabase();
+		}
+	}
+
+	#closeDatabase(): void {
+		this.#closed = true;
 		// Unfinalized statements keep the file handle open on Windows.
 		this.#select.finalize();
 		this.#upsert.finalize();
 		this.#db.close();
 	}
 
+	/** Start bounded closure on disposal; await close() to wait for pending writes. */
 	[Symbol.dispose](): void {
-		this.close();
+		void this.close();
 	}
 }
 
-/** One prompt/session snapshot; completing a background job never mutates its rendered descriptions. */
-export class SkillDescriptionCatalog {
-	readonly #store: SkillDescriptionStore | undefined;
+/** One routing hint a {@link RoutingHintCatalog} serves: the cached model answer, else `placeholder`. */
+export interface RoutingHintRequest {
+	/** Store key: a digest of the prompt and everything it renders. */
+	readonly key: string;
+	/** Subject name, passed to the compressor and logged on failure. */
+	readonly name: string;
+	/** Source text the hint condenses, passed to the compressor. */
+	readonly description: string;
+	/** Hint shown until the model answer is cached, and remembered for a model whose answer is unusable. */
+	readonly placeholder: string;
+	/** Download-HUD row that counts this hint while the model condenses it (MCP namespaces show `Optimizing MCP: …`); none when omitted. */
+	readonly activity?: string;
+	/** The model request; rendered only when compression runs. */
+	render(): string;
+}
+
+/**
+ * Takes the machine-wide lock of one compression job (`<store path>:<hint key>`) and resolves with
+ * its release, so one omp process asks the model for a hint and the others read its answer from
+ * the store.
+ */
+export type RoutingHintLock = (job: string) => Promise<() => void>;
+
+/** Store, compressor, deferral and lock shared by every {@link RoutingHintCatalog}. */
+export interface RoutingHintCatalogOptions {
+	/**
+	 * Defaults to {@link sharedSkillDescriptionStore}; without one, prompts keep placeholders. A function
+	 * is called once, when the catalog first has a hint to look up, so a catalog that never serves a
+	 * hint opens (and creates) no database.
+	 */
+	store?: SkillDescriptionStore | (() => SkillDescriptionStore | undefined);
+	compress?: SkillDescriptionCompressor;
+	/**
+	 * Hold model work until {@link RoutingHintCatalog.startCompression}: until the owning session's
+	 * cost gate exists, and off a startup path (resolving the compression model composes the catalog).
+	 */
+	deferCompression?: boolean;
+	/** Without one, every omp process compresses its own misses. */
+	lock?: RoutingHintLock;
+}
+
+/**
+ * One prompt/session snapshot of model-condensed routing hints. A hint is frozen the first time the
+ * catalog renders it, so completing a background job never mutates a prompt this catalog already
+ * built; the answer reaches the next catalog through the store. MCP eval namespaces
+ * (`mcp/eval-namespaces.ts`) use it.
+ */
+export class RoutingHintCatalog {
+	/** Pending store source; `undefined` once resolved into {@link #store}. */
+	#openStore: (() => SkillDescriptionStore | undefined) | undefined;
+	#store: SkillDescriptionStore | undefined;
 	readonly #compress?: SkillDescriptionCompressor;
+	readonly #lock: RoutingHintLock | undefined;
 	readonly #snapshot = new Map<string, string>();
+	/** Misses rendered before {@link startCompression}; `undefined` once compression runs. */
+	#deferred: Map<string, RoutingHintRequest> | undefined;
 
-	/** `store` defaults to {@link sharedSkillDescriptionStore}; without one, prompts keep previews. */
-	constructor(options: { store?: SkillDescriptionStore; compress?: SkillDescriptionCompressor } = {}) {
-		this.#store = options.store ?? sharedSkillDescriptionStore();
+	constructor(options: RoutingHintCatalogOptions = {}) {
+		const store = options.store ?? sharedSkillDescriptionStore;
+		if (typeof store === "function") this.#openStore = store;
+		else this.#store = store;
 		this.#compress = options.compress;
+		this.#lock = options.lock;
+		if (options.deferCompression) this.#deferred = new Map();
 	}
 
-	/** Read the session's frozen prompt hints without starting new model work. */
-	snapshot(skills: readonly Skill[]): Array<Skill & { description: string }> {
-		return skills.map(skill => ({
-			...skill,
-			description: this.#snapshot.get(keyFor(skill)) ?? previewSkillDescription(skill.description),
-		}));
+	/** The hint this catalog froze for `key`, else `placeholder`; schedules no model work. */
+	peek(key: string, placeholder: string): string {
+		return this.#snapshot.get(key) ?? placeholder;
 	}
 
-	render(skills: readonly Skill[]): Array<Skill & { description: string }> {
-		if (skills.length === 0) return [];
-		const store = this.#store;
-		return skills.map(skill => {
-			const key = keyFor(skill);
-			let description = this.#snapshot.get(key);
-			if (description === undefined) {
-				try {
-					description = store?.get(key);
-				} catch (error) {
-					logger.warn("Skill description cache read failed", { error: String(error) });
-				}
-				if (description === undefined) {
-					description = previewSkillDescription(skill.description);
-					if (store) this.#schedule(store, key, skill);
-				}
-				this.#snapshot.set(key, description);
+	/**
+	 * Hints for `requests`, in order: the frozen one, else the cached answer, else the placeholder.
+	 * Misses schedule one compression batch (held while compression is deferred).
+	 */
+	hints(requests: readonly RoutingHintRequest[]): string[] {
+		if (requests.length === 0) return [];
+		const store = this.#resolveStore();
+		const misses = new Map<string, RoutingHintRequest>();
+		const rendered = requests.map(request => {
+			let hint = this.#snapshot.get(request.key);
+			if (hint !== undefined) return hint;
+			try {
+				hint = store?.get(request.key);
+			} catch (error) {
+				logger.warn("Routing hint cache read failed", { error: String(error) });
 			}
-			return { ...skill, description };
+			if (hint === undefined) {
+				hint = request.placeholder;
+				misses.set(request.key, request);
+			}
+			this.#snapshot.set(request.key, hint);
+			return hint;
 		});
+		if (!store || misses.size === 0) return rendered;
+		if (this.#deferred) {
+			for (const [key, request] of misses) this.#deferred.set(key, request);
+		} else {
+			this.#schedule(store, misses);
+		}
+		return rendered;
 	}
 
-	/** Await background writes already scheduled by this catalog (for shutdown or tests). */
+	/** Start compression held by `deferCompression`; later renders schedule theirs immediately. */
+	startCompression(): void {
+		const deferred = this.#deferred;
+		this.#deferred = undefined;
+		if (deferred && deferred.size > 0 && this.#store) this.#schedule(this.#store, deferred);
+	}
+
+	/** Await background writes already scheduled on this catalog's store (for shutdown or tests). */
 	async waitForPending(): Promise<void> {
 		if (!this.#store) return;
-		const prefix = `${this.#store.path}:`;
-		await Promise.all([...inFlight].filter(([key]) => key.startsWith(prefix)).map(([, pending]) => pending));
+		await Promise.all(pendingForStore(this.#store));
 	}
 
-	#schedule(store: SkillDescriptionStore, key: string, skill: Skill): void {
-		if (!this.#compress) return;
-		const job = `${store.path}:${key}`;
-		if (inFlight.has(job)) return;
-		// Defer model work until the current synchronous prompt rendering has finished.
-		const pending = Promise.resolve().then(async () => {
+	#resolveStore(): SkillDescriptionStore | undefined {
+		const open = this.#openStore;
+		if (open) {
+			this.#openStore = undefined;
+			this.#store = open();
+		}
+		return this.#store;
+	}
+
+	#schedule(store: SkillDescriptionStore, misses: ReadonlyMap<string, RoutingHintRequest>): void {
+		const compressor = this.#compress;
+		if (!compressor || store.isClosing) return;
+		// One resolution serves the whole batch: each composes the available model catalog, and a
+		// miss that model already answered unusably needs nothing more. Deferred until the current
+		// synchronous prompt rendering has finished.
+		const lock = this.#lock;
+		let batchModel: Promise<string | undefined> | undefined;
+		for (const [key, request] of misses) {
+			const job = `${store.path}:${key}`;
+			if (inFlight.has(job)) continue;
+			batchModel ??= Promise.resolve().then(() => compressor.modelKey());
+			const pending = compressHint(store, compressor, batchModel, request, lock && (() => lock(job))).finally(() =>
+				inFlight.delete(job),
+			);
+			inFlight.set(job, pending);
+		}
+	}
+}
+
+/**
+ * Skill descriptions as the system prompt lists them: the authored text, whitespace collapsed to one
+ * line. Never cut and never model-condensed, so the trigger words a description carries reach the
+ * model.
+ */
+export function renderSkillDescriptions(skills: readonly Skill[]): Skill[] {
+	return skills.map(skill => ({ ...skill, description: skill.description.replace(/\s+/g, " ").trim() }));
+}
+
+/**
+ * Compress one routing hint into `store`. `batchModel` filters out requests that model already
+ * answered unusably (and everything when no model is available) before taking a slot. `lock` makes
+ * the request wait its turn among omp processes; a hint one of them stored meanwhile is not requested.
+ */
+async function compressHint(
+	store: SkillDescriptionStore,
+	compressor: SkillDescriptionCompressor,
+	batchModel: Promise<string | undefined>,
+	request: RoutingHintRequest,
+	lock: (() => Promise<() => void>) | undefined,
+): Promise<void> {
+	const { key, name } = request;
+	// A request that goes on to the model is counted in its `activity` row until it settles.
+	let settle: ((failure?: string) => void) | undefined;
+	let failure: string | undefined;
+	try {
+		const candidate = await batchModel;
+		if (candidate === undefined || store.isClosing || store.get(unusableKey(key, candidate)) !== undefined) return;
+		if (request.activity !== undefined) settle = trackStep(request.activity);
+		await compressionSlots.acquire();
+		let unlock: (() => void) | undefined;
+		try {
+			if (store.isClosing) return;
+			unlock = await lock?.();
+			if (store.isClosing || store.get(key) !== undefined) return;
+			// Unusable answers are remembered per model: that model is not asked again, a newly selected one is.
+			// Re-resolved because the role can change while this job waits behind running requests.
+			const model = compressor.modelKey();
+			const unusable = model === undefined ? undefined : unusableKey(key, model);
+			if (unusable !== undefined && store.get(unusable) !== undefined) return;
+			let result: string | null = null;
 			try {
-				await compressionSlots.acquire();
-				try {
-					const request = prompt.render(compressDescriptionPrompt, {
-						name: skill.name,
-						description: skill.description,
-					});
-					const result = validCompression(await this.#compress!(skill.name, skill.description, request));
-					if (!result) throw new Error("Invalid single-line skill description (max 12 words, 160 chars)");
-					store.put(key, result);
-				} finally {
-					compressionSlots.release();
-				}
+				result = validCompression(await compressor.compress(name, request.description, request.render()));
 			} catch (error) {
-				logger.warn("Skill description compression failed", { skill: skill.name, error: String(error) });
-			} finally {
-				inFlight.delete(job);
+				if (!(error instanceof SkillDescriptionLengthError)) throw error;
 			}
-		});
-		inFlight.set(job, pending);
+			if (store.isClosed) return;
+			if (result !== null) {
+				store.put(key, result);
+			} else if (unusable !== undefined) {
+				logger.warn("Routing hint compression unusable; keeping the placeholder for this model", {
+					name,
+					model,
+				});
+				store.put(unusable, request.placeholder);
+			}
+		} finally {
+			unlock?.();
+			compressionSlots.release();
+		}
+	} catch (error) {
+		failure = toError(error).message;
+		logger.warn("Routing hint compression failed", { name, error: String(error) });
+	} finally {
+		settle?.(failure);
 	}
 }

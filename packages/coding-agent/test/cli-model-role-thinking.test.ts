@@ -7,8 +7,10 @@ import { parseArgs } from "@oh-my-pi/pi-coding-agent/cli/args";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { buildSessionOptions } from "@oh-my-pi/pi-coding-agent/main";
+import { type CreateAgentSessionOptions, createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { TurnRecovery, type TurnRecoveryHost } from "@oh-my-pi/pi-coding-agent/session/turn-recovery";
 import { removeSyncWithRetries, Snowflake } from "@oh-my-pi/pi-utils";
 
 // Regression: `--model` used to record the `default` role without its effort,
@@ -50,70 +52,100 @@ describe("--model role override thinking suffix", () => {
 		return settings.getModelRole("default");
 	}
 
-	test("keeps the requested effort on the default role", async () => {
-		expect(await overriddenDefaultRole(["--model", "anthropic/claude-opus-4-5:low"])).toBe(
-			"anthropic/claude-opus-4-5:low",
-		);
+	const opus = "anthropic/claude-opus-4-5";
+	test.each([
+		["suffix only", `${opus}:low`, [], `${opus}:low`],
+		["no effort", opus, [], opus],
+		["flag overrides suffix", `${opus}:low`, ["--thinking", "high"], `${opus}:high`],
+		["flag without suffix", opus, ["--thinking", "high"], `${opus}:high`],
+	] as const)("records the default-role effort: %s", async (_name, model, flags, expected) => {
+		expect(await overriddenDefaultRole(["--model", model, ...flags])).toBe(expected);
 	});
 
-	test("leaves the role effort unselected when the flag carries no suffix", async () => {
-		expect(await overriddenDefaultRole(["--model", "anthropic/claude-opus-4-5"])).toBe("anthropic/claude-opus-4-5");
-	});
-
-	test("records the explicit --thinking effort over the --model suffix", async () => {
-		expect(await overriddenDefaultRole(["--model", "anthropic/claude-opus-4-5:low", "--thinking", "high"])).toBe(
-			"anthropic/claude-opus-4-5:high",
-		);
-	});
-
-	test("records --thinking on the default role when --model carries no suffix", async () => {
-		// The only case where the flag supplies the effort and the suffix does not.
-		expect(await overriddenDefaultRole(["--model", "anthropic/claude-opus-4-5", "--thinking", "high"])).toBe(
-			"anthropic/claude-opus-4-5:high",
-		);
-	});
-
-	test("prewalk @default resolves the configured default before --model overrides the session role", async () => {
-		const startupModel = getBundledModel("anthropic", "claude-opus-4-5");
-		const configuredDefault = getBundledModel("anthropic", "claude-sonnet-4-6");
-		if (!startupModel || !configuredDefault) throw new Error("expected bundled models");
-
+	test.each(["@default", "default"])("prewalk %s uses the configured role before startup overrides it", async role => {
 		authStorage.keys.setRuntime("anthropic", "test-key");
-
 		const settings = Settings.isolated({ defaultThinkingLevel: "auto" });
-		settings.setModelRole("default", `${configuredDefault.provider}/${configuredDefault.id}`);
-
+		settings.setModelRole("default", "anthropic/claude-sonnet-4-6");
 		const options = await buildSessionOptions(
-			parseArgs(["--model", `${startupModel.provider}/${startupModel.id}`, "--prewalk-into", "@default"]),
+			parseArgs(["--model", opus, "--prewalk-into", role]),
 			[],
 			SessionManager.inMemory(),
 			modelRegistry,
 			settings,
 		);
-
-		expect(options.model?.id).toBe(startupModel.id);
-		expect(options.prewalk?.target.id).toBe(configuredDefault.id);
+		expect(options.model?.id).toBe("claude-opus-4-5");
+		expect(options.prewalk?.target.id).toBe("claude-sonnet-4-6");
 	});
 
-	test("prewalk bare default resolves the configured default before --model overrides the session role", async () => {
-		const startupModel = getBundledModel("anthropic", "claude-opus-4-5");
-		const configuredDefault = getBundledModel("anthropic", "claude-sonnet-4-6");
-		if (!startupModel || !configuredDefault) throw new Error("expected bundled models");
+	// Regression (#18389): `--model pi/<role>` recorded the session under `default`, so a
+	// retryable error walked `fallbackChains.default` instead of the role's own chain.
+	describe("role alias retry ownership", () => {
+		const lead = "anthropic/claude-opus-4-5";
+		const leadFallback = "anthropic/claude-sonnet-4-6";
 
-		authStorage.keys.setRuntime("anthropic", "test-key");
+		function roleSettings(): Settings {
+			authStorage.keys.setRuntime("anthropic", "test-key");
+			return Settings.isolated({
+				modelRoles: { lead },
+				"retry.fallbackChains": { lead: [leadFallback], default: ["anthropic/claude-haiku-4-5"] },
+			});
+		}
 
-		const settings = Settings.isolated({ defaultThinkingLevel: "auto" });
-		settings.setModelRole("default", `${configuredDefault.provider}/${configuredDefault.id}`);
+		async function retryChainOf(options: CreateAgentSessionOptions) {
+			const { session } = await createAgentSession({
+				...options,
+				cwd: tempDir,
+				agentDir: tempDir,
+				authStorage,
+				modelRegistry,
+				disableExtensionDiscovery: true,
+				skills: [],
+				contextFiles: [],
+				enableMCP: false,
+				enableLsp: false,
+			});
+			try {
+				const recovery = new TurnRecovery({
+					model: () => session.model,
+					thinkingLevel: () => undefined,
+					sessionManager: session.sessionManager,
+					settings: session.settings,
+					modelRegistry: session.modelRegistry,
+					configWarnings: [],
+				} as unknown as TurnRecoveryHost);
+				const keys = recovery.retryFallbackChainKeys(lead, session.model);
+				return keys.flatMap(key => recovery.findRetryFallbackCandidates(key, lead).map(candidate => candidate.raw));
+			} finally {
+				await session.dispose();
+			}
+		}
 
-		const options = await buildSessionOptions(
-			parseArgs(["--model", `${startupModel.provider}/${startupModel.id}`, "--prewalk-into", "default"]),
-			[],
-			SessionManager.inMemory(),
-			modelRegistry,
-			settings,
-		);
+		test.each([false, true])("walks the alias role's chain (--continue=%s)", async continuing => {
+			const settings = roleSettings();
+			const sessionManager = SessionManager.inMemory();
+			if (continuing) sessionManager.appendModelChange(lead);
+			const flags = continuing ? ["--continue"] : [];
+			const options = await buildSessionOptions(
+				parseArgs([...flags, "--model", "pi/lead"]),
+				[],
+				sessionManager,
+				modelRegistry,
+				settings,
+			);
+			expect(await retryChainOf({ ...options, settings })).toEqual([leadFallback]);
+		});
 
-		expect(options.model?.id).toBe(startupModel.id);
-		expect(options.prewalk?.target.id).toBe(configuredDefault.id);
+		test("resuming with an explicit model but no role keeps the recorded role", async () => {
+			// Subagent revival passes its model explicitly; it must not demote the run's role to
+			// `default`, which shares the model here and would claim the retry.
+			const settings = roleSettings();
+			settings.setModelRole("default", lead);
+			const sessionManager = SessionManager.inMemory();
+			sessionManager.appendModelChange(lead);
+			sessionManager.appendModelChange(lead, "lead");
+			expect(
+				await retryChainOf({ model: getBundledModel("anthropic", "claude-opus-4-5"), sessionManager, settings }),
+			).toEqual([leadFallback]);
+		});
 	});
 });

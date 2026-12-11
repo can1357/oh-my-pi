@@ -1,344 +1,111 @@
-import { describe, expect, it } from "bun:test";
-import type {
-	BankProfileResponse,
-	CreateBankOptions,
-	RetainOptions,
-	RetainResponse,
-} from "@oh-my-pi/pi-coding-agent/hindsight/client";
+import { afterEach, describe, expect, it, spyOn, vi } from "bun:test";
 import { HindsightApi } from "@oh-my-pi/pi-coding-agent/hindsight/client";
-import type { HindsightConfig } from "@oh-my-pi/pi-coding-agent/hindsight/config";
 import type { HindsightMessage } from "@oh-my-pi/pi-coding-agent/hindsight/content";
 import { HindsightSessionState } from "@oh-my-pi/pi-coding-agent/hindsight/state";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { hindsightConfig } from "./helpers/ucodingagen25";
 
-const makeConfig = (overrides: Partial<HindsightConfig> = {}): HindsightConfig => ({
-	hindsightApiUrl: "http://localhost:8888",
-	hindsightApiToken: null,
-	bankId: null,
-	bankIdPrefix: "",
-	scoping: "global",
-	bankMission: "",
-	retainMission: null,
-	autoRecall: true,
-	autoRetain: true,
-	retainMode: "full-session",
-	retainEveryNTurns: 3,
-	retainOverlapTurns: 2,
-	retainContext: "omp",
-	recallBudget: "mid",
-	recallMaxTokens: 1024,
-	recallTypes: ["world", "experience"],
-	recallContextTurns: 1,
-	recallMaxQueryChars: 800,
-	recallPromptPreamble: "preamble",
-	debug: false,
-	requestTimeoutMs: 30_000,
-	reflectTimeoutMs: 30_000,
-	recallTimeoutMs: 30_000,
-	retainTimeoutMs: 30_000,
-	mentalModelsEnabled: false,
-	mentalModelAutoSeed: false,
-	mentalModelMaxRenderChars: 16_000,
-	...overrides,
-});
+const sessionId = "test-session";
+const bankId = "test-bank";
 
-class FakeHindsightApi extends HindsightApi {
-	calls: { bankId: string; transcript: string; options?: RetainOptions }[] = [];
-
-	constructor() {
-		super({ baseUrl: "http://localhost" });
-	}
-
-	override async createBank(_bankId: string, _options?: CreateBankOptions): Promise<BankProfileResponse> {
-		return {};
-	}
-
-	override async retain(bankId: string, transcript: string, options?: RetainOptions): Promise<RetainResponse> {
-		this.calls.push({ bankId, transcript, options });
-		return {};
-	}
+function sessionState(stored: HindsightMessage[] = []) {
+	const client = new HindsightApi({ baseUrl: "http://localhost" });
+	spyOn(client, "createBank").mockResolvedValue({});
+	const retain = spyOn(client, "retain").mockResolvedValue({});
+	const session = {
+		sessionId,
+		sessionManager: {
+			getEntries: () =>
+				stored.map(({ role, content }) => ({
+					type: "message",
+					message: { role, content: role === "assistant" ? [{ type: "text", text: content }] : content },
+				})),
+		},
+	} as unknown as AgentSession;
+	const state = new HindsightSessionState({
+		sessionId,
+		client,
+		bankId,
+		session,
+		config: hindsightConfig(),
+		banksSet: new Set(),
+	});
+	return { state, retain };
 }
 
+const messages = (...parts: string[]): HindsightMessage[] =>
+	parts.map((content, index) => ({ role: index % 2 ? "assistant" : "user", content }));
+const u = (text: string) => `[role: user]\n${text}\n[user:end]`;
+const a = (text: string) => `[role: assistant]\n${text}\n[assistant:end]`;
+
+const first = messages("first question", "first answer");
+const firstBlocks = [u("first question"), a("first answer")];
+
+afterEach(() => {
+	vi.restoreAllMocks();
+});
+
 describe("Hindsight incremental full-session retention cache", () => {
-	it("Append-only growth: accumulates transcript content incrementally across successive retains", async () => {
-		const client = new FakeHindsightApi();
-		const config = makeConfig({ retainMode: "full-session" });
-		const session = {
-			sessionId: "test-session",
-		} as object as AgentSession;
-		const banksSet = new Set<string>();
-
-		const state = new HindsightSessionState({
-			sessionId: "test-session",
-			client,
-			bankId: "test-bank",
-			config,
-			session,
-			banksSet,
-		});
-
-		const messages1: HindsightMessage[] = [
-			{ role: "user", content: "hello first turn" },
-			{ role: "assistant", content: "hi there first response" },
-		];
-
-		await state.retainSession(messages1);
-		expect(client.calls.length).toBe(1);
-		expect(client.calls[0].transcript).toBe(
-			"[role: user]\nhello first turn\n[user:end]\n\n[role: assistant]\nhi there first response\n[assistant:end]",
-		);
-
-		client.calls = [];
-
-		const messages2: HindsightMessage[] = [
-			...messages1,
-			{ role: "user", content: "hello second turn" },
-			{ role: "assistant", content: "hi there second response" },
-		];
-
-		await state.retainSession(messages2);
-		expect(client.calls.length).toBe(1);
-		expect(client.calls[0].transcript).toBe(
-			"[role: user]\nhello first turn\n[user:end]\n\n[role: assistant]\nhi there first response\n[assistant:end]\n\n" +
-				"[role: user]\nhello second turn\n[user:end]\n\n[role: assistant]\nhi there second response\n[assistant:end]",
-		);
+	it.each([
+		{
+			name: "append",
+			before: first,
+			after: messages("first question", "first answer", "second question"),
+			blocks: [...firstBlocks, u("second question")],
+		},
+		{
+			name: "rewind",
+			before: messages("first question", "first answer", "obsolete"),
+			after: first,
+			blocks: firstBlocks,
+		},
+		{
+			name: "rewritten boundary",
+			before: first,
+			after: messages("first question", "replacement", "next"),
+			blocks: [firstBlocks[0], a("replacement"), u("next")],
+		},
+		{
+			name: "rewritten prefix with the same boundary",
+			before: first,
+			after: messages("changed", "first answer", "next"),
+			blocks: [u("changed"), firstBlocks[1], u("next")],
+		},
+	])("retains the current branch after $name", async ({ before, after, blocks }) => {
+		const { state, retain } = sessionState();
+		await state.retainSession(before);
+		expect(retain).toHaveBeenCalledTimes(1);
+		await state.retainSession(after);
+		expect(retain).toHaveBeenCalledTimes(2);
+		expect(retain.mock.calls[1]?.slice(0, 2)).toEqual([bankId, blocks.join("\n\n")]);
+		if (after.length < before.length) {
+			await state.retainSession([...after, ...messages("new branch")]);
+			expect(retain.mock.calls[2]?.[1]).toBe([...blocks, u("new branch")].join("\n\n"));
+		}
 	});
 
-	it("Branch shrink (rewind): self-heals when message list shrinks, rebuilding and retaining full shorter transcript", async () => {
-		const client = new FakeHindsightApi();
-		const config = makeConfig({ retainMode: "full-session" });
-		const session = {
-			sessionId: "test-session",
-		} as object as AgentSession;
-		const banksSet = new Set<string>();
-
-		const state = new HindsightSessionState({
-			sessionId: "test-session",
-			client,
-			bankId: "test-bank",
-			config,
-			session,
-			banksSet,
-		});
-
-		const messages: HindsightMessage[] = [
-			{ role: "user", content: "msg1" },
-			{ role: "assistant", content: "msg2" },
-			{ role: "user", content: "msg3" },
-			{ role: "assistant", content: "msg4" },
-		];
-
-		await state.retainSession(messages);
-		expect(client.calls.length).toBe(1);
-		expect(client.calls[0].transcript).toContain("msg1");
-		expect(client.calls[0].transcript).toContain("msg4");
-
-		client.calls = [];
-
-		// Shrink/rewind back to first 2 messages
-		const shorter = messages.slice(0, 2);
-		await state.retainSession(shorter);
-
-		expect(client.calls.length).toBe(1);
-		expect(client.calls[0].transcript).toBe(
-			"[role: user]\nmsg1\n[user:end]\n\n[role: assistant]\nmsg2\n[assistant:end]",
-		);
-
-		client.calls = [];
-
-		// Subsequent retain with append works on top of the healed shorter branch
-		const appended = [...shorter, { role: "user", content: "msg3_new" }];
-		await state.retainSession(appended);
-
-		expect(client.calls.length).toBe(1);
-		expect(client.calls[0].transcript).toBe(
-			"[role: user]\nmsg1\n[user:end]\n\n[role: assistant]\nmsg2\n[assistant:end]\n\n" +
-				"[role: user]\nmsg3_new\n[user:end]",
-		);
-	});
-
-	it("Branch rewrite at same length: self-heals when tail message is replaced, avoiding stale prefix cache", async () => {
-		const client = new FakeHindsightApi();
-		const config = makeConfig({ retainMode: "full-session" });
-		const session = {
-			sessionId: "test-session",
-		} as object as AgentSession;
-		const banksSet = new Set<string>();
-
-		const state = new HindsightSessionState({
-			sessionId: "test-session",
-			client,
-			bankId: "test-bank",
-			config,
-			session,
-			banksSet,
-		});
-
-		const originalBranch: HindsightMessage[] = [
-			{ role: "user", content: "hello" },
-			{ role: "assistant", content: "original tail" },
-		];
-
-		await state.retainSession(originalBranch);
-		expect(client.calls.length).toBe(1);
-		expect(client.calls[0].transcript).toContain("original tail");
-
-		client.calls = [];
-
-		// Rewrite the tail (same length) and add one more message
-		const rewrittenBranch: HindsightMessage[] = [
-			{ role: "user", content: "hello" },
-			{ role: "assistant", content: "rewritten tail" },
-			{ role: "user", content: "next message" },
-		];
-
-		await state.retainSession(rewrittenBranch);
-		expect(client.calls.length).toBe(1);
-
-		// The retained transcript should NOT contain the stale "original tail" prefix,
-		// and must contain "rewritten tail" and "next message"
-		const finalTranscript = client.calls[0].transcript;
-		expect(finalTranscript).not.toContain("original tail");
-		expect(finalTranscript).toContain("rewritten tail");
-		expect(finalTranscript).toContain("next message");
-		expect(finalTranscript).toBe(
-			"[role: user]\nhello\n[user:end]\n\n[role: assistant]\nrewritten tail\n[assistant:end]\n\n" +
-				"[role: user]\nnext message\n[user:end]",
-		);
-	});
-
-	it("rebuilds when an earlier retained message is rewritten but the boundary message is unchanged", async () => {
-		const client = new FakeHindsightApi();
-		const config = makeConfig({ retainMode: "full-session" });
-		const session = {
-			sessionId: "test-session",
-		} as object as AgentSession;
-		const banksSet = new Set<string>();
-
-		const state = new HindsightSessionState({
-			sessionId: "test-session",
-			client,
-			bankId: "test-bank",
-			config,
-			session,
-			banksSet,
-		});
-
-		const messages1: HindsightMessage[] = [
-			{ role: "user", content: "A" },
-			{ role: "assistant", content: "B" },
-			{ role: "user", content: "C" },
-		];
-
-		await state.retainSession(messages1);
-		expect(client.calls.length).toBe(1);
-		expect(client.calls[0].transcript).toBe(
-			"[role: user]\nA\n[user:end]\n\n[role: assistant]\nB\n[assistant:end]\n\n[role: user]\nC\n[user:end]",
-		);
-
-		client.calls = [];
-
-		// Rewrite only message A, keep B and C identical, append new message D
-		const messages2: HindsightMessage[] = [
-			{ role: "user", content: "A_rewritten" },
-			{ role: "assistant", content: "B" },
-			{ role: "user", content: "C" },
-			{ role: "assistant", content: "D" },
-		];
-
-		await state.retainSession(messages2);
-		expect(client.calls.length).toBe(1);
-
-		const finalTranscript = client.calls[0].transcript;
-		expect(finalTranscript).not.toContain("A\n");
-		expect(finalTranscript).toContain("A_rewritten");
-		expect(finalTranscript).toContain("D");
-		expect(finalTranscript).toBe(
-			"[role: user]\nA_rewritten\n[user:end]\n\n[role: assistant]\nB\n[assistant:end]\n\n" +
-				"[role: user]\nC\n[user:end]\n\n[role: assistant]\nD\n[assistant:end]",
-		);
-	});
-
-	it("forced retain resends the full transcript even when no new messages arrived", async () => {
-		const client = new FakeHindsightApi();
-		const config = makeConfig({ retainMode: "full-session" });
-		const messages: HindsightMessage[] = [
-			{ role: "user", content: "hello first turn" },
-			{ role: "assistant", content: "hi there first response" },
-		];
-		const session = {
-			sessionId: "test-session",
-			sessionManager: {
-				getEntries: () => [
-					{ type: "message", message: { role: "user", content: "hello first turn" } },
-					{
-						type: "message",
-						message: { role: "assistant", content: [{ type: "text", text: "hi there first response" }] },
-					},
-				],
-			},
-		} as object as AgentSession;
-		const banksSet = new Set<string>();
-
-		const state = new HindsightSessionState({
-			sessionId: "test-session",
-			client,
-			bankId: "test-bank",
-			config,
-			session,
-			banksSet,
-		});
-
-		const expected =
-			"[role: user]\nhello first turn\n[user:end]\n\n[role: assistant]\nhi there first response\n[assistant:end]";
-
-		await state.retainSession(messages);
-		expect(client.calls.length).toBe(1);
-		expect(client.calls[0].transcript).toBe(expected);
-
-		client.calls = [];
-
-		// No new messages since the successful auto-retain: a forced retain must
-		// still resend the full transcript (recovery path for lost upstream docs).
+	it("resends the same transcript on forced retention with no new messages", async () => {
+		const { state, retain } = sessionState(first);
+		await state.retainSession(first);
 		await state.forceRetainCurrentSession();
-		expect(client.calls.length).toBe(1);
-		expect(client.calls[0].transcript).toBe(expected);
+		expect(retain.mock.calls.map(([id, transcript]) => [id, transcript])).toEqual([
+			[bankId, firstBlocks.join("\n\n")],
+			[bankId, firstBlocks.join("\n\n")],
+		]);
 	});
 
-	it("rebuilds when only a retained prefix timestamp changes", async () => {
-		const client = new FakeHindsightApi();
-		const config = makeConfig({ retainMode: "full-session" });
-		const session = {
-			sessionId: "test-session",
-		} as object as AgentSession;
-		const banksSet = new Set<string>();
-
-		const state = new HindsightSessionState({
-			sessionId: "test-session",
-			client,
-			bankId: "test-bank",
-			config,
-			session,
-			banksSet,
-		});
-
-		const messages1: HindsightMessage[] = [
-			{ role: "user", content: "hello first turn", timestamp: "2026-08-17T10:00:00.000Z" },
-			{ role: "assistant", content: "hi there first response", timestamp: "2026-08-17T10:00:05.000Z" },
-		];
-		await state.retainSession(messages1);
-		expect(client.calls[0].transcript).toContain("[timestamp: 2026-08-17T10:00:00.000Z]");
-
-		client.calls = [];
-		const messages2: HindsightMessage[] = [
-			{ role: "user", content: "hello first turn", timestamp: "2026-08-17T09:00:00.000Z" },
-			{ role: "assistant", content: "hi there first response", timestamp: "2026-08-17T10:00:05.000Z" },
-			{ role: "user", content: "hello second turn", timestamp: "2026-08-17T11:00:00.000Z" },
-		];
-		await state.retainSession(messages2);
-		expect(client.calls.length).toBe(1);
-		expect(client.calls[0].transcript).toContain("[timestamp: 2026-08-17T09:00:00.000Z]");
-		expect(client.calls[0].transcript).not.toContain("[timestamp: 2026-08-17T10:00:00.000Z]");
-		expect(client.calls[0].transcript).toContain("hello second turn");
+	it("rebuilds when only the retained prefix timestamp changes", async () => {
+		const { state, retain } = sessionState();
+		const original = "2026-08-17T10:00:00.000Z";
+		const revised = "2026-08-17T09:00:00.000Z";
+		const [question, answer] = first;
+		await state.retainSession([{ ...question, timestamp: original }, answer]);
+		await state.retainSession([{ ...question, timestamp: revised }, answer, ...messages("next")]);
+		expect(retain).toHaveBeenCalledTimes(2);
+		expect(retain.mock.calls[0]?.[1]).toContain(`[timestamp: ${original}]`);
+		const transcript = retain.mock.calls[1]?.[1];
+		expect(transcript).toContain(`[timestamp: ${revised}]`);
+		expect(transcript).not.toContain(original);
+		expect(transcript).toEndWith(u("next"));
 	});
 });

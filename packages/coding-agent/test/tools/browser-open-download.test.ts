@@ -10,46 +10,27 @@
 
 import { afterAll, afterEach, describe, expect, it, spyOn, vi } from "bun:test";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { disposeAllVmContexts } from "@oh-my-pi/pi-coding-agent/eval/js/context-manager";
 import { createBrowserPrelude } from "@oh-my-pi/pi-coding-agent/tools/browser";
-import { releaseAllTabs } from "@oh-my-pi/pi-coding-agent/tools/browser/tab-supervisor";
 import { EvalTool } from "@oh-my-pi/pi-coding-agent/tools/eval";
 import * as launch from "@oh-my-pi/pi-coding-agent/tools/browser/launch";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools/index";
 import { ToolAbortError } from "@oh-my-pi/pi-coding-agent/tools/tool-errors";
-import { ToolError } from "@oh-my-pi/pi-tui/tools/tool-errors";
+import { ToolError } from "@oh-my-pi/pi-coding-agent/tools/tool-errors";
 import { chromiumAvailable } from "./chromium-probe";
+import { browserInvoker, cleanUpBrowser, managedChromiumSession, toolSession } from "../helpers/ucodingagen7";
 
 const CHROMIUM_AVAILABLE = await chromiumAvailable();
 const DOWNLOAD_FAILED = "sentinel: Chromium install finished after the open timeout";
 
 function createBrowserHost() {
-	const session: ToolSession = {
-		cwd: "/tmp",
-		hasUI: false,
-		getSessionFile: () => null,
-		getSessionSpawns: () => "*",
-		settings: Settings.isolated({
-			"browser.enabled": true,
-			"browser.headless": true,
-			"browser.cmux": false,
-			"browser.tern": false,
-			"tools.maxTimeout": 0,
-		}),
-	};
-	const prelude = createBrowserPrelude(session);
-	return (parameters: unknown, signal?: AbortSignal) =>
-		prelude.invoke(parameters, { session, toolCallId: "browser-open-download-test", signal });
+	return browserInvoker(managedChromiumSession("/tmp"), "browser-open-download");
 }
 
 afterEach(() => {
 	vi.restoreAllMocks();
 });
 
-afterAll(async () => {
-	await releaseAllTabs({ kill: true });
-	await disposeAllVmContexts();
-});
+afterAll(cleanUpBrowser);
 
 describe("browser open during first-use Chromium download", () => {
 	// Both the isolated Eval worker and the browser host use real deadlines;
@@ -59,15 +40,15 @@ describe("browser open during first-use Chromium download", () => {
 		"keeps the Eval kernel alive through installation and then drives a page with default browser options",
 		async () => {
 			const executable = await launch.ensureChromiumExecutable();
-			const session: ToolSession = {
-				cwd: process.cwd(),
-				hasUI: false,
-				getSessionFile: () => null,
-				getSessionSpawns: () => null,
-				settings: Settings.isolated({ "async.enabled": false, "browser.cmux": false, "browser.tern": false }),
+			const session: ToolSession = toolSession(process.cwd(), {
+				settings: Settings.isolated({
+					"browser.webkit": false,
+					"browser.cmux": false,
+					"browser.tern": false,
+				}),
 				getEvalSessionId: () => "browser-download-regression",
 				getEvalPreludes: () => [prelude],
-			};
+			});
 			const prelude = createBrowserPrelude(session);
 			const tool = new EvalTool(session);
 			await tool.execute("browser-warm-eval", { language: "js", code: "var marker = 'kernel survived';" });

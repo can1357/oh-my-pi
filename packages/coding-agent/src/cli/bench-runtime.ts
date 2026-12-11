@@ -1,16 +1,19 @@
 /**
- * Shared plumbing for the benchmark-style CLI commands (`omp bench`, `omp if-bench`).
+ * Shared plumbing for the benchmark-style CLI commands.
  *
  * Owns the three pieces every benchmark command needs before it can talk to a
  * provider: the auth/settings/model-registry runtime, selector → model
  * resolution (including the credential fallback that keeps a bare fuzzy id from
  * landing on an unauthenticated provider), and the injectable `streamSimple`
- * signature tests substitute for a synthetic stream.
+ * signature tests substitute for a synthetic stream. The injectable process
+ * output hooks live here too.
  */
 import type { ResolvedThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type {
 	Api,
 	ApiKeyResolver,
+	AssistantMessage,
+	AssistantMessageEvent,
 	AssistantMessageEventStream,
 	Context,
 	Model,
@@ -23,8 +26,138 @@ import type { ApiKeyResolverModel } from "../config/api-key-resolver";
 import { ModelRegistry } from "../config/model-registry";
 import { formatModelString, getModelMatchPreferences, resolveCliModel } from "../config/model-resolver";
 import { Settings } from "../config/settings";
+import type { LiveBoardOutput } from "../modes/view-model/chrome/live-board";
+import type { AuthStorage } from "../session/auth-storage";
 import { discoverAuthStorage, loadCliExtensionProviders } from "../sdk";
-import { concreteThinkingLevel, resolveThinkingLevelForModel } from "@oh-my-pi/pi-tui/thinking";
+import { concreteThinkingLevel, resolveThinkingLevelForModel } from "../thinking/levels";
+
+/** Process output hooks a benchmark command writes through; tests override them to capture output. */
+export interface BenchOutputDeps {
+	writeStdout?: (text: string) => void;
+	writeStderr?: (text: string) => void;
+	setExitCode?: (code: number) => void;
+}
+
+/** `deps`' output hooks, defaulting to the real stdout, stderr and `process.exitCode`. */
+export function resolveBenchOutput(deps: BenchOutputDeps): Required<BenchOutputDeps> {
+	return {
+		writeStdout: deps.writeStdout ?? ((text: string) => process.stdout.write(text)),
+		writeStderr: deps.writeStderr ?? ((text: string) => process.stderr.write(text)),
+		setExitCode:
+			deps.setExitCode ??
+			((code: number) => {
+				process.exitCode = code;
+			}),
+	};
+}
+
+/** Build stdout/stderr {@link LiveBoardOutput} adapters bound to `deps`, disabling TTY chrome in `--json` mode. */
+export function createBenchBoardOutputs(
+	deps: BenchOutputDeps & { stdoutIsTTY?: boolean },
+	json: boolean,
+): {
+	stdout: LiveBoardOutput;
+	stderr: LiveBoardOutput;
+	writeStdout: (text: string) => void;
+	writeStderr: (text: string) => void;
+	setExitCode: (code: number) => void;
+} {
+	const { writeStdout, writeStderr, setExitCode } = resolveBenchOutput(deps);
+	const interactive = deps.stdoutIsTTY ?? process.stdout.isTTY === true;
+	const stdout: LiveBoardOutput = {
+		isTTY: interactive && !json,
+		get columns() {
+			return process.stdout.columns;
+		},
+		get rows() {
+			return process.stdout.rows;
+		},
+		write(text: string): boolean {
+			writeStdout(text);
+			return true;
+		},
+	};
+	const stderr: LiveBoardOutput = {
+		write(text: string): boolean {
+			writeStderr(text);
+			return true;
+		},
+	};
+	return { stdout, stderr, writeStdout, writeStderr, setExitCode };
+}
+
+/** Compact USD cost formatter shared by benchmark boards and scoreboards. */
+export function formatBenchCost(cost: number): string {
+	return `$${cost >= 0.095 ? cost.toFixed(2) : cost.toFixed(3)}`;
+}
+
+/** Read a positive-integer benchmark flag or its default. */
+export function normalizePositiveInteger(name: string, value: number | undefined, fallback: number): number {
+	if (value === undefined) return fallback;
+	if (!Number.isInteger(value) || value <= 0) {
+		throw new Error(`Expected --${name} to be a positive integer, got ${value}`);
+	}
+	return value;
+}
+
+/** Clamp a requested output budget to the model's limit, when known. */
+export function benchMaxTokens(model: Model<Api>, maxTokens: number): number {
+	return model.maxTokens !== null && Number.isFinite(model.maxTokens) && model.maxTokens > 0
+		? Math.min(maxTokens, model.maxTokens)
+		: maxTokens;
+}
+
+/** Run indexed benchmark work with bounded concurrency, returning results in input order. */
+export async function runWithConcurrency<T>(
+	count: number,
+	concurrency: number,
+	run: (index: number) => Promise<T>,
+): Promise<T[]> {
+	// oxlint-disable-next-line unicorn/no-new-array -- length preallocation
+	const results = new Array<T>(count);
+	let next = 0;
+	const worker = async (): Promise<void> => {
+		while (next < count) {
+			const index = next++;
+			results[index] = await run(index);
+		}
+	};
+	await Promise.all(Array.from({ length: Math.min(count, concurrency) }, worker));
+	return results;
+}
+
+/** Outcome of {@link drainBenchStream}: the final message and when its first token arrived, or the error text. */
+export type DrainedBenchStream =
+	| { ok: true; message: AssistantMessage; firstTokenAt: number | undefined }
+	| { ok: false; error: string };
+
+/**
+ * Drains a benchmark stream, optionally timing the first matching event. Stream and final-message errors fail the run.
+ */
+export async function drainBenchStream(
+	stream: AssistantMessageEventStream,
+	now: () => number,
+	isFirstToken?: (event: AssistantMessageEvent) => boolean,
+): Promise<DrainedBenchStream> {
+	let firstTokenAt: number | undefined;
+	let message: AssistantMessage | undefined;
+	for await (const event of stream) {
+		if (firstTokenAt === undefined && isFirstToken?.(event)) {
+			firstTokenAt = now();
+		}
+		if (event.type === "error") {
+			return { ok: false, error: event.error.errorMessage ?? "request failed" };
+		}
+		if (event.type === "done") {
+			message = event.message;
+		}
+	}
+	message ??= await stream.result();
+	if (message.stopReason === "error" || message.errorMessage) {
+		return { ok: false, error: message.errorMessage ?? "request failed" };
+	}
+	return { ok: true, message, firstTokenAt };
+}
 
 /** Injection point for the provider call; tests pass a synthetic event stream. */
 export type StreamSimpleFn = (
@@ -53,6 +186,7 @@ export interface BenchModelRegistry {
 /** Live registry plus the settings and teardown hook backing it. */
 export interface BenchRuntime {
 	modelRegistry: BenchModelRegistry;
+	oauth?: AuthStorage["oauth"];
 	settings?: Settings;
 	close?: () => void;
 }
@@ -64,10 +198,10 @@ export interface BenchTarget {
 	thinking: ResolvedThinkingLevel | undefined;
 }
 
-/** Open the auth vault, settings, and model registry for a benchmark run. */
-export async function createDefaultBenchRuntime(): Promise<BenchRuntime> {
+/** Open the auth vault, settings (plus `configFiles` overlays), and model registry for a benchmark run. */
+export async function createDefaultBenchRuntime(configFiles?: string[]) {
 	const cwd = getProjectDir();
-	const settings = await Settings.init({ cwd });
+	const settings = await Settings.init({ cwd, configFiles });
 	const authStorage = await discoverAuthStorage(undefined, { settings });
 	try {
 		const modelRegistry = new ModelRegistry(authStorage);
@@ -75,6 +209,7 @@ export async function createDefaultBenchRuntime(): Promise<BenchRuntime> {
 		await loadCliExtensionProviders(modelRegistry, settings, cwd);
 		return {
 			modelRegistry,
+			oauth: authStorage.oauth,
 			settings,
 			close: () => authStorage.close(),
 		};

@@ -1,5 +1,5 @@
 import { toolWireSchema } from "../utils/schema";
-import type { InbandTool } from "./types";
+import type { InbandScanEvent, InbandTool } from "./types";
 
 export interface ToolArgShape {
 	stringArgs: Set<string>;
@@ -125,6 +125,48 @@ export function partialSuffixOverlapAny(text: string, tags: readonly string[]): 
 	return best;
 }
 
+/**
+ * Emits `buffer` as visible text except a trailing partial of any `tags` (held
+ * for the next chunk unless `final`); returns the held tail. Shared by the
+ * scanners' outside-of-markup state.
+ */
+export function emitTextHolding(
+	buffer: string,
+	tags: readonly string[],
+	final: boolean,
+	events: InbandScanEvent[],
+): string {
+	const keep = buffer.length - (final ? 0 : partialSuffixOverlapAny(buffer, tags));
+	if (keep > 0) events.push({ type: "text", text: buffer.slice(0, keep) });
+	return buffer.slice(keep);
+}
+
+/**
+ * Outside-of-markup step shared by the scanners: emits the text before the earliest of `openers`
+ * and returns that opener with the buffer advanced past it. With no opener present, emits the text
+ * except a trailing partial of any `hold` tag (default `openers`) and returns no opener.
+ */
+export function scanToOpener(
+	buffer: string,
+	openers: readonly string[],
+	final: boolean,
+	events: InbandScanEvent[],
+	hold: readonly string[] = openers,
+): { rest: string; opener: string | undefined } {
+	let index = -1;
+	let opener: string | undefined;
+	for (const tag of openers) {
+		const at = buffer.indexOf(tag);
+		if (at !== -1 && (index === -1 || at < index)) {
+			index = at;
+			opener = tag;
+		}
+	}
+	if (opener === undefined) return { rest: emitTextHolding(buffer, hold, final, events), opener };
+	if (index > 0) events.push({ type: "text", text: buffer.slice(0, index) });
+	return { rest: buffer.slice(index + opener.length), opener };
+}
+
 export function normalizeKimiFunctionName(rawId: string): string {
 	const beforeIndex = rawId.split(":", 1)[0] ?? rawId;
 	const parts = beforeIndex.split(".");
@@ -133,4 +175,20 @@ export function normalizeKimiFunctionName(rawId: string): string {
 
 export function asRecord(value: unknown): Record<string, unknown> {
 	return value && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : {};
+}
+
+/**
+ * Extract a COMPLETE tool name from a partial in-band JSON body.
+ * Returns undefined until the name string is fully closed, so streaming
+ * scanners never start a tool call under a truncated name.
+ */
+export function parseCompleteToolName(body: string): string | undefined {
+	const match = /^\s*\{\s*"name"\s*:\s*("(?:\\.|[^"\\])*")/.exec(body);
+	if (!match) return undefined;
+	try {
+		const name: unknown = JSON.parse(match[1]!);
+		return typeof name === "string" && name.length > 0 ? name : undefined;
+	} catch {
+		return undefined;
+	}
 }

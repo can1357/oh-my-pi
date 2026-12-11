@@ -1,255 +1,123 @@
-import { describe, expect, test, vi } from "bun:test";
+import { afterEach, describe, expect, test, vi } from "bun:test";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { createModelManager } from "@oh-my-pi/pi-catalog/model-manager";
 import * as modelsModule from "@oh-my-pi/pi-catalog/models";
 import { yoloAutoModelManagerOptions } from "@oh-my-pi/pi-catalog/provider-models/openai-compat";
-import type { FetchImpl } from "@oh-my-pi/pi-catalog/types";
+import { discoverById, listFetch, spec } from "./helpers/ucatalog2";
 
-/**
- * Fixture mirrors the live `https://yolo-auto.com/v1/models` surface: an
- * OpenAI-style `data` array of public model ids.
- */
-function yoloAutoModelsFetch(): { calls: string[]; authorizations: (string | null)[]; fetch: FetchImpl } {
-	const calls: string[] = [];
-	const authorizations: (string | null)[] = [];
-	const fetch: FetchImpl = async (input: string | URL | Request, init?: RequestInit) => {
-		calls.push(String(input));
-		authorizations.push(new Headers(init?.headers).get("authorization"));
-		return new Response(
-			JSON.stringify({
-				data: [{ id: "deepseek-flash-v4", object: "model", created: 0, owned_by: "yolo-auto" }],
-			}),
-			{ status: 200, headers: { "content-type": "application/json" } },
-		);
-	};
-	return { calls, authorizations, fetch };
-}
+const FREE = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
+// Provider-wide: flat-rate, and the documented surface rejects `store` and the developer role.
+const FLAT_RATE_SURFACE = { cost: FREE, compat: { supportsStore: false, supportsDeveloperRole: false } };
+const discover = (data: unknown[]) =>
+	discoverById(yoloAutoModelManagerOptions({ apiKey: "yolo-test-key", fetch: listFetch(data).fetch }));
+
+afterEach(() => vi.restoreAllMocks());
 
 describe("Yolo-Auto provider discovery", () => {
-	test("discovers /v1/models with the bundled reference's reasoning, vision, and compat", async () => {
-		const { calls, authorizations, fetch } = yoloAutoModelsFetch();
-		const models = await yoloAutoModelManagerOptions({ apiKey: "yolo-test-key", fetch }).fetchDynamicModels?.();
+	test("discovers /v1/models with bundled and foreign references under the flat-rate surface", async () => {
+		const { fetch, calls } = listFetch([{ id: "qwen3.8-27b" }, { id: "deepseek-v4-pro" }, { id: "gpt-4o" }]);
+		const models = await discoverById(yoloAutoModelManagerOptions({ apiKey: "yolo-test-key", fetch }));
 
-		expect(calls).toEqual(["https://yolo-auto.com/v1/models"]);
-		expect(authorizations).toEqual(["Bearer yolo-test-key"]);
-
-		const flash = models?.find(model => model.id === "deepseek-flash-v4");
-		expect(flash).toMatchObject({
+		expect(calls).toMatchObject([{ url: "https://yolo-auto.com/v1/models", authorization: "Bearer yolo-test-key" }]);
+		// The documented wire surface flows from the bundled reference: Qwen chat-template thinking and effort steering.
+		expect(models.get("qwen3.8-27b")).toMatchObject({
 			provider: "yolo-auto",
 			api: "openai-completions",
 			baseUrl: "https://yolo-auto.com/v1",
 			reasoning: true,
 			input: ["text", "image"],
-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-			contextWindow: 131072,
-			// Canonical DeepSeek Flash family cap clamped to the provider-specific contextWindow.
-			maxTokens: 131072,
+			cost: FREE,
+			compat: { ...FLAT_RATE_SURFACE.compat, supportsReasoningEffort: true, thinkingFormat: "qwen-chat-template" },
 		});
-		// The documented wire surface flows from the bundled reference into
-		// discovered models: generic chat-template thinking, effort steering, and
-		// no developer role / store param.
-		expect(flash?.compat).toMatchObject({
-			supportsDeveloperRole: false,
-			supportsStore: false,
-			supportsReasoningEffort: true,
-			thinkingFormat: "chat-template",
-		});
-		// The documented effort mapping is retained through credentialed discovery — selecting an effort must reach the request.
-		expect(flash?.thinking).toMatchObject({
-			mode: "effort",
-			efforts: ["minimal", "low", "medium", "high", "xhigh", "max"],
-			effortMap: {
-				minimal: "low",
-				low: "low",
-				medium: "high",
-				high: "high",
-				xhigh: "max",
-				max: "max",
-			},
-		});
-	});
-
-	test("inherits reasoning and context for models other providers already bundle", async () => {
-		const fetch: FetchImpl = async () =>
-			new Response(
-				JSON.stringify({
-					data: [
-						{ id: "deepseek-flash-v4", object: "model" },
-						{ id: "deepseek-v4-pro", object: "model" },
-					],
-				}),
-				{ status: 200 },
-			);
-		const models = await yoloAutoModelManagerOptions({ apiKey: "yolo-test-key", fetch }).fetchDynamicModels?.();
-		const flash = models?.find(model => model.id === "deepseek-v4-pro");
-
-		expect(flash).toMatchObject({
-			provider: "yolo-auto",
+		// Other providers' bundles supply reasoning and context.
+		expect(models.get("deepseek-v4-pro")).toMatchObject({
 			baseUrl: "https://yolo-auto.com/v1",
 			reasoning: true,
 			contextWindow: 1048576,
+			thinking: { efforts: [Effort.Low, Effort.High, Effort.Max] },
 		});
-		expect(flash?.thinking?.efforts).toEqual([Effort.Low, Effort.High, Effort.Max]);
+		// gpt-4o's global reference carries OpenAI pricing and a store-capable surface; the provider constraints win.
+		expect(models.get("gpt-4o")).toMatchObject(FLAT_RATE_SURFACE);
 	});
 
-	test("overlays flat-rate cost and no-store surface on foreign references", async () => {
-		// gpt-4o has no yolo-auto bundled reference, so the global index
-		// supplies OpenAI's token pricing and store-capable surface. The
-		// provider-wide constraints must win: Yolo is flat-rate and its
-		// documented surface rejects the `store` param.
-		const fetch: FetchImpl = async () =>
-			new Response(
-				JSON.stringify({
-					data: [
-						{ id: "deepseek-flash-v4", object: "model" },
-						{ id: "gpt-4o", object: "model" },
-					],
-				}),
-				{ status: 200 },
-			);
-		const models = await yoloAutoModelManagerOptions({ apiKey: "yolo-test-key", fetch }).fetchDynamicModels?.();
-		const gpt4o = models?.find(model => model.id === "gpt-4o");
-
-		expect(gpt4o).toMatchObject({
-			provider: "yolo-auto",
-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-			compat: { supportsStore: false, supportsDeveloperRole: false },
-		});
-	});
-
-	test("returns null when /v1/models rejects the key", async () => {
-		const fetch: FetchImpl = async () => new Response("Unauthorized", { status: 401 });
-		const models = await yoloAutoModelManagerOptions({ apiKey: "yolo-bogus", fetch }).fetchDynamicModels?.();
-		expect(models).toBeNull();
-	});
-
-	test("serves no dynamic models without an API key", () => {
+	test("returns null on a rejected key and serves no dynamic models without one", async () => {
+		const fetch = async () => new Response("Unauthorized", { status: 401 });
+		expect(await yoloAutoModelManagerOptions({ apiKey: "yolo-bogus", fetch }).fetchDynamicModels?.()).toBeNull();
 		expect(yoloAutoModelManagerOptions().fetchDynamicModels).toBeUndefined();
 	});
 
-	test("prunes the bundled id when a live catalog omits it", async () => {
-		// Regression: a provider-side retirement of deepseek-flash-v4 must not leave
-		// the bundled seed selectable. With the authoritative option the
-		// production manager replaces the static rows with the wire catalog.
-		const fetch: FetchImpl = async () =>
-			new Response(JSON.stringify({ data: [{ id: "live-only", object: "model" }] }), { status: 200 });
-		const manager = createModelManager(yoloAutoModelManagerOptions({ apiKey: "yolo-test-key", fetch }));
+	test("prunes the bundled id when a live catalog omits it, keeping the flat-rate surface on reference-less ids", async () => {
+		// A provider-side retirement must not leave the bundled seed selectable; generic compat defaults would
+		// otherwise resolve `supportsStore: true`, which the endpoint rejects.
+		const manager = createModelManager(
+			yoloAutoModelManagerOptions({ apiKey: "k", fetch: listFetch([{ id: "live-only" }]).fetch }),
+		);
 		const { models } = await manager.refresh("online");
-
-		expect(models.map(model => model.id)).toEqual(["live-only"]);
-		// Even a reference-less wire id keeps the provider-wide flat-rate cost
-		// and no-store surface — the generic compat defaults would otherwise
-		// resolve `supportsStore: true` and the endpoint rejects the field.
-		expect(models[0]).toMatchObject({
-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-			compat: { supportsStore: false, supportsDeveloperRole: false },
-		});
+		expect(models).toMatchObject([{ id: "live-only", ...FLAT_RATE_SURFACE }]);
+		expect(models).toHaveLength(1);
 	});
 
 	test("prefers curated metadata over a stale previous bundle", async () => {
-		// A credentialed `gen:models` run bakes live discovery into
-		// models.json; that previous bundle row must not shadow later
-		// corrections to the yolo-auto seed. Simulate a stale bundle row
-		// (262K context, no template dialect) and require the curated surface.
-		const originalGetBundledModels = modelsModule.getBundledModels;
-		vi.spyOn(modelsModule, "getBundledModels").mockImplementation((provider => {
-			if (provider === "yolo-auto") {
-				return [
-					buildModel({
-						id: "deepseek-flash-v4",
-						name: "DeepSeek Flash V4 (stale bundle)",
-						api: "openai-completions",
-						provider: "yolo-auto",
-						baseUrl: "https://yolo-auto.com/v1",
-						reasoning: true,
-						input: ["text", "image"],
-						cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-						contextWindow: 262_144,
-						maxTokens: null,
-					}),
-				];
-			}
-			return originalGetBundledModels(provider);
-		}) as typeof modelsModule.getBundledModels);
-		try {
-			const fetch: FetchImpl = async () =>
-				new Response(JSON.stringify({ data: [{ id: "deepseek-flash-v4", object: "model" }] }), { status: 200 });
-			const models = await yoloAutoModelManagerOptions({ apiKey: "yolo-test-key", fetch }).fetchDynamicModels?.();
-			const flash = models?.find(model => model.id === "deepseek-flash-v4");
-
-			expect(flash).toMatchObject({
-				contextWindow: 131072,
-				compat: { thinkingFormat: "chat-template" },
-			});
-		} finally {
-			vi.restoreAllMocks();
-		}
+		// A credentialed `gen:models` run bakes discovery into models.json; that row must not shadow later seed
+		// corrections. Simulate a stale bundle row (1M context, no template dialect).
+		const original = modelsModule.getBundledModels;
+		vi.spyOn(modelsModule, "getBundledModels").mockImplementation((provider =>
+			provider === "yolo-auto"
+				? [
+						buildModel(
+							spec("openai-completions", "yolo-auto", "qwen3.8-27b", {
+								baseUrl: "https://yolo-auto.com/v1",
+								reasoning: true,
+								contextWindow: 1_000_000,
+							}),
+						),
+					]
+				: original(provider)) as typeof modelsModule.getBundledModels);
+		const models = await discover([{ id: "qwen3.8-27b" }]);
+		expect(models.get("qwen3.8-27b")).toMatchObject({
+			contextWindow: 262144,
+			compat: { thinkingFormat: "qwen-chat-template" },
+		});
 	});
 
-	test("discovers qwen3.8-flash and yolo at the documented 256K deployment cap", async () => {
-		// The flat-rate /v1/models response carries bare ids with no limit
-		// fields. Without provider-local seeds the bare qwen3.8-flash slug
-		// resolved through the global reference index, which prefers the
-		// largest bundled window (1M) and misreported the deployment cap.
-		const fetch: FetchImpl = async () =>
-			new Response(JSON.stringify({ data: [{ id: "qwen3.8-flash" }, { id: "yolo" }] }), { status: 200 });
-		const models = await yoloAutoModelManagerOptions({ apiKey: "yolo-test-key", fetch }).fetchDynamicModels?.();
-
-		for (const id of ["qwen3.8-flash", "yolo"]) {
-			const spec = models?.find(candidate => candidate.id === id);
-			if (!spec) throw new Error(`yolo-auto/${id} missing from discovery`);
-			const model = buildModel(spec);
+	test("discovers qwen3.8-27b and yolo at the documented 256K deployment cap", async () => {
+		// Bare ids with no limits would otherwise resolve through the global index's largest (1M) window.
+		const models = await discover([{ id: "qwen3.8-27b" }, { id: "yolo" }]);
+		for (const id of ["qwen3.8-27b", "yolo"]) {
+			const model = buildModel(models.get(id)!);
 			expect(model).toMatchObject({
-				provider: "yolo-auto",
 				contextWindow: 262144,
 				maxTokens: 131072,
 				identity: { class: "qwen", revision: "3.8.0" },
 				compat: {
+					...FLAT_RATE_SURFACE.compat,
 					supportsReasoningEffort: true,
 					thinkingFormat: "qwen-chat-template",
-					supportsStore: false,
-					supportsDeveloperRole: false,
 				},
 			});
-			// The opaque `yolo` alias must carry the same tokenizer as the
-			// explicit Flash row or context accounting falls back to estimates.
+			// The opaque `yolo` alias carries the Qwen tokenizer or context accounting falls back to estimates.
 			expect(model.tokenizer).toBe("qwen3");
 		}
 	});
 
 	test("takes each model's effort ladder from the live `thinking` field", async () => {
-		// Live /v1/models advertises minimal..xhigh for the Qwen3.8 rows; the
-		// seed ladder previously stopped at high, hiding xhigh from the picker.
 		const ladder = ["minimal", "low", "medium", "high", "xhigh"];
-		const fetch: FetchImpl = async () =>
-			new Response(
-				JSON.stringify({
-					object: "list",
-					data: [
-						{ id: "qwen3.8-flash", context_length: 262144, thinking: ladder },
-						{ id: "yolo", context_length: 262144, thinking: ladder },
-						{ id: "qwen3.8-27b", context_length: 262144, thinking: [...ladder, "turbo"] },
-						{ id: "deepseek-flash-v4" },
-					],
-				}),
-				{ status: 200 },
-			);
-		const models = await yoloAutoModelManagerOptions({ apiKey: "yolo-test-key", fetch }).fetchDynamicModels?.();
-		const built = (id: string) => {
-			const spec = models?.find(candidate => candidate.id === id);
-			if (!spec) throw new Error(`yolo-auto/${id} missing from discovery`);
-			return buildModel(spec);
-		};
-
-		const expected = [Effort.Minimal, Effort.Low, Effort.Medium, Effort.High, Effort.XHigh];
-		for (const id of ["qwen3.8-flash", "yolo", "qwen3.8-27b"]) {
-			const model = built(id);
-			expect(model.reasoning).toBe(true);
-			// Unknown wire values ("turbo") are dropped, not surfaced as levels.
-			expect(model.thinking?.efforts).toEqual(expected);
+		const models = await discover([
+			{ id: "yolo", context_length: 262144, thinking: ladder },
+			{ id: "qwen3.8-27b", context_length: 262144, thinking: [...ladder, "turbo"] },
+			{ id: "yolo-small", context_length: 262144 },
+		]);
+		// Unknown wire values ("turbo") are dropped, not surfaced as levels.
+		for (const id of ["yolo", "qwen3.8-27b"]) {
+			expect(buildModel(models.get(id)!)).toMatchObject({
+				reasoning: true,
+				thinking: { efforts: [Effort.Minimal, Effort.Low, Effort.Medium, Effort.High, Effort.XHigh] },
+			});
 		}
-		// A row without `thinking` keeps its reference ladder and wire remap.
-		expect(built("deepseek-flash-v4").thinking?.effortMap).toMatchObject({ xhigh: "max" });
+		// A row without `thinking` keeps its reference surface: plain `yolo-small` stays non-reasoning.
+		const small = buildModel(models.get("yolo-small")!);
+		expect(small.reasoning).toBe(false);
+		expect(small.thinking).toBeUndefined();
 	});
 });

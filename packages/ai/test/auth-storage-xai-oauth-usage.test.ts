@@ -1,338 +1,138 @@
-import { describe, expect, it } from "bun:test";
-import { type AuthCredentialStore, AuthStorage, type StoredAuthCredential } from "@oh-my-pi/pi-ai/auth-storage";
-import type { UsageFetchParams, UsageProvider, UsageReport } from "@oh-my-pi/pi-ai/usage";
+import { afterEach, describe, expect, it } from "bun:test";
+import { type AuthCredential, AuthStorage } from "@oh-my-pi/pi-ai/auth-storage";
+import type { UsageFetchParams, UsageLimit, UsageProvider, UsageReport } from "@oh-my-pi/pi-ai/usage";
 import { defaultRankingStrategy } from "../src/usage/registry";
 import { withEnv } from "./helpers";
+import { oauthCredential, seededAuthStore } from "./helpers/uai1";
 
-function makeStore(credentials: StoredAuthCredential[] = []): AuthCredentialStore {
-	const cache = new Map<string, { value: string; expiresAtSec: number }>();
+const PROVIDER = "xai-oauth";
+const HOUR = 3_600_000;
+const stored = oauthCredential("stored", { access: "stored-bearer", refresh: "stored-refresh" });
+
+function limit(meter: string, usedFraction: number, scope: Partial<UsageLimit["scope"]> = {}): UsageLimit {
 	return {
-		close() {},
-		listAuthCredentials() {
-			return credentials;
-		},
-		updateAuthCredential() {},
-		async deleteAuthCredential() {
-			return false;
-		},
-		tryDisableAuthCredentialIfMatches() {
-			return false;
-		},
-		async replaceAuthCredentials() {
-			return [];
-		},
-		async upsertAuthCredential() {
-			return [];
-		},
-		async deleteAuthCredentials() {},
-		getCache(key) {
-			const entry = cache.get(key);
-			if (!entry || entry.expiresAtSec * 1000 <= Date.now()) return null;
-			return entry.value;
-		},
-		setCache(key, value, expiresAtSec) {
-			cache.set(key, { value, expiresAtSec });
-		},
-		cleanExpiredCache() {},
+		id: `${PROVIDER}:${meter}`,
+		label: meter,
+		scope: { provider: PROVIDER, ...scope },
+		amount: { usedFraction, unit: "percent" },
+		status: usedFraction >= 1 ? "exhausted" : "ok",
 	};
 }
 
-function captureUsageProvider(calls: UsageFetchParams[]): UsageProvider {
-	return {
-		id: "xai-oauth",
-		supports: params => params.credential.type === "oauth" && !!params.credential.accessToken,
-		async fetchUsage(params) {
-			calls.push(params);
-			return {
-				provider: "xai-oauth",
-				fetchedAt: Date.now(),
-				limits: [],
-			};
-		},
-	};
+function report(...limits: UsageLimit[]): UsageReport {
+	return { provider: PROVIDER, fetchedAt: Date.now(), limits };
 }
 
-describe("xAI OAuth environment usage", () => {
-	it("treats dedicated XAI_OAUTH_TOKEN as an OAuth bearer for SuperGrok usage", async () => {
-		const calls: UsageFetchParams[] = [];
-		await withEnv({ XAI_OAUTH_TOKEN: "oauth-bearer", XAI_API_KEY: undefined }, async () => {
-			const storage = new AuthStorage(makeStore(), {
-				usageProviderResolver: provider => (provider === "xai-oauth" ? captureUsageProvider(calls) : undefined),
-			});
-			await storage.credentials.reload();
-
-			await storage.usage.reports();
-		});
-
-		expect(calls).toHaveLength(1);
-		expect(calls[0]?.credential).toEqual({ type: "oauth", accessToken: "oauth-bearer" });
+describe("xAI OAuth usage", () => {
+	let storage: AuthStorage | undefined;
+	afterEach(() => {
+		storage?.close();
+		storage = undefined;
 	});
 
-	it("prefers stored OAuth credentials to XAI_OAUTH_TOKEN", async () => {
-		const calls: UsageFetchParams[] = [];
-		await withEnv({ XAI_OAUTH_TOKEN: "env-oauth-bearer" }, async () => {
-			const storage = new AuthStorage(
-				makeStore([
-					{
-						id: 1,
-						provider: "xai-oauth",
-						credential: {
-							type: "oauth",
-							access: "stored-oauth-bearer",
-							refresh: "stored-refresh-token",
-							expires: Date.now() + 3_600_000,
-						},
-						disabledCause: null,
-					},
-				]),
-				{
-					usageProviderResolver: provider => (provider === "xai-oauth" ? captureUsageProvider(calls) : undefined),
-				},
-			);
-			await storage.credentials.reload();
-
-			await storage.usage.reports();
-		});
-
-		expect(calls).toHaveLength(1);
-		expect(calls[0]?.credential).toEqual({
-			type: "oauth",
-			accessToken: "stored-oauth-bearer",
-			refreshToken: "stored-refresh-token",
-			expiresAt: expect.any(Number),
-		});
-	});
-
-	it("uses XAI_OAUTH_TOKEN when stored xAI credentials contain only an API key", async () => {
-		const calls: UsageFetchParams[] = [];
-		await withEnv({ XAI_OAUTH_TOKEN: "env-oauth-bearer" }, async () => {
-			const storage = new AuthStorage(
-				makeStore([
-					{
-						id: 1,
-						provider: "xai-oauth",
-						credential: {
-							type: "api_key",
-							key: "stored-api-key",
-						},
-						disabledCause: null,
-					},
-				]),
-				{
-					usageProviderResolver: provider => (provider === "xai-oauth" ? captureUsageProvider(calls) : undefined),
-				},
-			);
-			await storage.credentials.reload();
-
-			await storage.usage.reports();
-		});
-
-		expect(calls).toHaveLength(1);
-		expect(calls[0]?.credential).toEqual({ type: "oauth", accessToken: "env-oauth-bearer" });
-	});
-
-	it("does not send shared XAI_API_KEY to the SuperGrok usage endpoint", async () => {
-		const calls: UsageFetchParams[] = [];
-		await withEnv({ XAI_OAUTH_TOKEN: undefined, XAI_API_KEY: "paid-api-key" }, async () => {
-			const storage = new AuthStorage(makeStore(), {
-				usageProviderResolver: provider => (provider === "xai-oauth" ? captureUsageProvider(calls) : undefined),
-			});
-			await storage.credentials.reload();
-
-			await storage.usage.reports();
-		});
-
-		expect(calls).toEqual([]);
-	});
-
-	it("ranks xai-oauth accounts by weekly drain rate", async () => {
-		const now = Date.now();
-		const hourMs = 60 * 60 * 1000;
-		const strategy = defaultRankingStrategy("xai-oauth");
-		expect(strategy).toBeDefined();
-
-		const urgentReport: UsageReport = {
-			provider: "xai-oauth",
-			fetchedAt: now,
-			limits: [
-				{
-					id: "xai-oauth:credits:1w",
-					label: "SuperGrok Weekly Credits",
-					scope: { provider: "xai-oauth", windowId: "1w", shared: true },
-					window: { id: "1w", label: "Weekly", durationMs: 7 * 24 * hourMs, resetsAt: now + 12 * hourMs },
-					amount: { usedFraction: 0.2, unit: "percent" },
-					status: "ok",
-				},
-			],
+	async function open(credentials: AuthCredential[], probe: UsageProvider["fetchUsage"]): Promise<AuthStorage> {
+		const rows = credentials.map((credential, i) => ({
+			id: i + 1,
+			provider: PROVIDER,
+			credential,
+			disabledCause: null,
+		}));
+		const usage: UsageProvider = {
+			id: PROVIDER,
+			supports: ({ credential }) => credential.type === "oauth" && !!credential.accessToken,
+			fetchUsage: probe,
 		};
-
-		const relaxedReport: UsageReport = {
-			provider: "xai-oauth",
-			fetchedAt: now,
-			limits: [
-				{
-					id: "xai-oauth:credits:1w",
-					label: "SuperGrok Weekly Credits",
-					scope: { provider: "xai-oauth", windowId: "1w", shared: true },
-					window: { id: "1w", label: "Weekly", durationMs: 7 * 24 * hourMs, resetsAt: now + 4 * 24 * hourMs },
-					amount: { usedFraction: 0.2, unit: "percent" },
-					status: "ok",
-				},
-			],
-		};
-
-		const urgentWindows = strategy!.findWindowLimits(urgentReport);
-		const relaxedWindows = strategy!.findWindowLimits(relaxedReport);
-		expect(urgentWindows.secondary?.id).toBe("xai-oauth:credits:1w");
-		expect(relaxedWindows.secondary?.id).toBe("xai-oauth:credits:1w");
-
-		const storage = new AuthStorage(
-			makeStore([
-				{
-					id: 1,
-					provider: "xai-oauth",
-					credential: {
-						type: "oauth",
-						access: "token-relaxed",
-						refresh: "r2",
-						expires: now + 3600000,
-						accountId: "acct-relaxed",
-					},
-					disabledCause: null,
-				},
-				{
-					id: 2,
-					provider: "xai-oauth",
-					credential: {
-						type: "oauth",
-						access: "token-urgent",
-						refresh: "r1",
-						expires: now + 3600000,
-						accountId: "acct-urgent",
-					},
-					disabledCause: null,
-				},
-			]),
-			{
-				usageProviderResolver: () => ({
-					id: "xai-oauth",
-					supports: () => true,
-					async fetchUsage(params) {
-						if (params.credential.type === "oauth" && params.credential.accessToken === "token-urgent") {
-							return urgentReport;
-						}
-						return relaxedReport;
-					},
-				}),
-			},
-		);
+		storage = new AuthStorage(seededAuthStore(rows), {
+			usageProviderResolver: provider => (provider === PROVIDER ? usage : undefined),
+		});
 		await storage.credentials.reload();
+		return storage;
+	}
 
-		const selectedKey = await storage.keys.get("xai-oauth", "test-new-session");
-		expect(selectedKey).toBe("token-urgent");
-	});
-
-	it("isolates gating meters in scopeLimits and falls back to monthly included credits", () => {
-		const strategy = defaultRankingStrategy("xai-oauth");
-		expect(strategy).toBeDefined();
-		expect(strategy!.scopeLimits).toBeDefined();
-
-		const mixedReport: UsageReport = {
-			provider: "xai-oauth",
-			fetchedAt: Date.now(),
-			limits: [
-				{
-					id: "xai-oauth:credits:1w",
-					label: "Weekly Credits",
-					scope: { provider: "xai-oauth" },
-					amount: { usedFraction: 0.1, unit: "percent" },
-				},
-				{
-					id: "xai-oauth:product:grokbuild:1w",
-					label: "Grok Build (Weekly)",
-					scope: { provider: "xai-oauth" },
-					amount: { usedFraction: 1.0, unit: "percent" },
-					status: "exhausted",
-				},
-				{
-					id: "xai-oauth:on-demand",
-					label: "On-Demand Cap",
-					scope: { provider: "xai-oauth" },
-					amount: { usedFraction: 1.0, unit: "usd" },
-					status: "exhausted",
-				},
+	it.each([
+		{
+			label: "only an OAuth environment token",
+			env: "env-bearer",
+			credentials: [],
+			expected: [{ type: "oauth", accessToken: "env-bearer" }],
+		},
+		{
+			label: "stored OAuth outranks environment OAuth",
+			env: "env-bearer",
+			credentials: [stored],
+			expected: [
+				{ type: "oauth", accessToken: "stored-bearer", refreshToken: "stored-refresh", expiresAt: stored.expires },
 			],
-		};
-
-		const scoped = strategy!.scopeLimits!(mixedReport);
-		expect(scoped).toHaveLength(1);
-		expect(scoped[0]?.id).toBe("xai-oauth:credits:1w");
-
-		const monthlyReport: UsageReport = {
-			provider: "xai-oauth",
-			fetchedAt: Date.now(),
-			limits: [
-				{
-					id: "xai-oauth:included:1mo",
-					label: "Monthly Included",
-					scope: { provider: "xai-oauth", windowId: "1mo" },
-					amount: { usedFraction: 0.5, unit: "unknown" },
-				},
-			],
-		};
-		const windows = strategy!.findWindowLimits(monthlyReport);
-		expect(windows.secondary?.id).toBe("xai-oauth:included:1mo");
-	});
-
-	it("extends a 429 block to the billing-period end only once on-demand headroom is gone", async () => {
-		const now = Date.now();
-		const periodEnd = now + 20 * 24 * 60 * 60 * 1000;
-		const reportWithOnDemand = (onDemandUsed: number): UsageReport => ({
-			provider: "xai-oauth",
-			fetchedAt: now,
-			limits: [
-				{
-					id: "xai-oauth:included:1mo",
-					label: "SuperGrok Monthly Included",
-					scope: { provider: "xai-oauth", windowId: "1mo", shared: true },
-					window: { id: "1mo", label: "Monthly", durationMs: 30 * 24 * 60 * 60 * 1000, resetsAt: periodEnd },
-					amount: { used: 100, limit: 100, usedFraction: 1, remainingFraction: 0, unit: "unknown" },
-					status: "exhausted",
-				},
-				{
-					id: "xai-oauth:on-demand",
-					label: "On-demand",
-					scope: { provider: "xai-oauth", shared: true },
-					amount: { used: onDemandUsed, limit: 50, usedFraction: onDemandUsed / 50, unit: "unknown" },
-					status: onDemandUsed >= 50 ? "exhausted" : "ok",
-				},
-			],
+		},
+		{
+			label: "stored API key does not override environment OAuth",
+			env: "env-bearer",
+			credentials: [{ type: "api_key", key: "stored-key" }],
+			expected: [{ type: "oauth", accessToken: "env-bearer" }],
+		},
+		{ label: "shared API key is not a SuperGrok bearer", env: undefined, credentials: [], expected: [] },
+	] satisfies {
+		label: string;
+		env: string | undefined;
+		credentials: AuthCredential[];
+		expected: UsageFetchParams["credential"][];
+	}[])("uses the correct SuperGrok bearer when $label", async ({ env, credentials, expected }) => {
+		const seen: UsageFetchParams["credential"][] = [];
+		await withEnv({ XAI_OAUTH_TOKEN: env, XAI_API_KEY: env ? undefined : "paid-api-key" }, async () => {
+			const auth = await open(credentials, async ({ credential }) => {
+				seen.push(credential);
+				return report();
+			});
+			await auth.usage.reports();
 		});
-		const markReachedFor = async (report: UsageReport) => {
-			const storage = new AuthStorage(
-				makeStore([
-					{
-						id: 1,
-						provider: "xai-oauth",
-						credential: { type: "oauth", access: "token", refresh: "r", expires: now + 3600000 },
-						disabledCause: null,
-					},
-				]),
-				{
-					usageProviderResolver: () => ({ id: "xai-oauth", supports: () => true, fetchUsage: async () => report }),
-				},
-			);
-			await storage.credentials.reload();
-			await storage.keys.get("xai-oauth", "session");
-			return storage.limits.markReached("xai-oauth", "session", { retryAfterMs: 60_000 });
-		};
+		expect(seen).toEqual(expected);
+	});
 
-		const servingOnDemand = await markReachedFor(reportWithOnDemand(10));
-		expect(servingOnDemand.reportResetAtMs).toBeUndefined();
-		expect(servingOnDemand.blockedUntilMs).toBeLessThan(now + 2 * 60_000);
+	it("ranks accounts by weekly drain rate rather than tied usage fraction", async () => {
+		const now = Date.now();
+		const weekly = (hoursLeft: number) =>
+			report({
+				...limit("credits:1w", 0.2, { windowId: "1w", shared: true }),
+				window: { id: "1w", label: "Weekly", durationMs: 168 * HOUR, resetsAt: now + hoursLeft * HOUR },
+			});
+		const relaxed = oauthCredential("relaxed", { accountId: "acct-relaxed" });
+		const urgent = oauthCredential("urgent", { accountId: "acct-urgent" });
+		const reports = { [relaxed.access]: weekly(96), [urgent.access]: weekly(12) };
+		const auth = await open(
+			[relaxed, urgent],
+			async ({ credential }) => reports[credential.accessToken ?? ""] ?? null,
+		);
+		const strategy = defaultRankingStrategy(PROVIDER);
+		expect(strategy?.findWindowLimits(reports[relaxed.access]).secondary?.id).toBe(`${PROVIDER}:credits:1w`);
+		expect(await auth.keys.get(PROVIDER, "test-new-session")).toBe("access-urgent");
+	});
 
-		const onDemandSpent = await markReachedFor(reportWithOnDemand(50));
-		expect(onDemandSpent.reportResetAtMs).toBe(periodEnd);
-		expect(onDemandSpent.blockedUntilMs).toBe(periodEnd);
+	it("scopes routing to weekly credits and falls back to monthly included credits", () => {
+		const strategy = defaultRankingStrategy(PROVIDER);
+		const weekly = limit("credits:1w", 0.1);
+		const mixed = report(weekly, limit("product:grokbuild:1w", 1), limit("on-demand", 1));
+		expect(strategy?.scopeLimits?.(mixed)).toEqual([weekly]);
+		const monthly = limit("included:1mo", 0.5, { windowId: "1mo" });
+		expect(strategy?.findWindowLimits(report(monthly)).secondary).toEqual(monthly);
+	});
+
+	it.each([false, true])("uses the billing-period reset only if on-demand quota is spent (%p)", async spent => {
+		const now = Date.now();
+		const periodEnd = now + 20 * 24 * HOUR;
+		const monthly = limit("included:1mo", 1, { windowId: "1mo", shared: true });
+		monthly.window = { id: "1mo", label: "Monthly", durationMs: 30 * 24 * HOUR, resetsAt: periodEnd };
+		const onDemand = limit("on-demand", spent ? 1 : 0.2, { shared: true });
+		onDemand.amount.limit = 50;
+		onDemand.amount.used = spent ? 50 : 10;
+		const auth = await open([oauthCredential("test")], async () => report(monthly, onDemand));
+		await auth.keys.get(PROVIDER, "session");
+		const result = await auth.limits.markReached(PROVIDER, "session", { retryAfterMs: 60_000 });
+		if (spent) {
+			expect(result.reportResetAtMs).toBe(periodEnd);
+			expect(result.blockedUntilMs).toBe(periodEnd);
+		} else {
+			expect(result.reportResetAtMs).toBeUndefined();
+			expect(result.blockedUntilMs).toBeLessThan(now + 2 * 60_000);
+		}
 	});
 });

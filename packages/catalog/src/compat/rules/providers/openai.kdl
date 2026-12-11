@@ -3,6 +3,10 @@
 provider "openai" {
 	default-model "gpt-5.5"
 	env "OPENAI_API_KEY"
+	image-count-budget 200
+	on-api "openai-responses" {
+		supports-websockets #true
+	}
 	kind-apis {
 		embedding "openai-embeddings"
 		image "openai-responses"
@@ -40,6 +44,17 @@ provider "openai" {
 		// audio-input/output-token rates directly. Whisper's $0.006/min duration
 		// tariff has no token-cost representation, so it remains zero and the
 		// transcription response's provider-reported usage/cost is authoritative.
+		// GPT-Transcribe bills $0.0045 per audio minute, so it stays zero too.
+		// whisper-1 and the GPT-4o transcribers are deprecated in favor of
+		// gpt-transcribe and shut down 2027-02-26
+		// (https://developers.openai.com/api/docs/deprecations); drop them then.
+		model "gpt-transcribe" name="GPT-Transcribe" api="openai-transcriptions" base-url="https://api.openai.com/v1" {
+			reasoning #false
+			input "text"
+			cost input=0 output=0 cache-read=0 cache-write=0
+			limits
+			supports-tools #false
+		}
 		model "whisper-1" name="Whisper 1" api="openai-transcriptions" base-url="https://api.openai.com/v1" {
 			reasoning #false
 			input "text"
@@ -84,9 +99,24 @@ provider "openai" {
 			limits context=8192
 			supports-tools #false
 		}
+		// Decisions API (`POST /v1/decisions`, public beta,
+		// developers.openai.com/api/docs/guides/decisions) answers typed questions
+		// with GPT-6 Luna. The wire id is the chat row's `gpt-6-luna`, so the judge
+		// row takes its own id. Billed $0.10 per 1M input tokens, no output charge.
+		model "gpt-6-luna-decisions" name="GPT-6 Luna Decisions" api="openai-decisions" base-url="https://api.openai.com/v1" {
+			request-model-id "gpt-6-luna"
+			reasoning #false
+			input "text" "image"
+			cost input=0.1 output=0 cache-read=0 cache-write=0
+			limits context=1050000
+			supports-tools #false
+		}
 	}
 
-	models "whisper-1" "gpt-4o-transcribe" "gpt-4o-mini-transcribe" {
+	models "gpt-6-luna-decisions" {
+		kind "judge"
+	}
+	models "gpt-transcribe" "whisper-1" "gpt-4o-transcribe" "gpt-4o-mini-transcribe" {
 		kind "stt"
 	}
 	models "text-embedding-3-small" "text-embedding-3-large" "text-embedding-ada-002" {
@@ -123,6 +153,12 @@ provider "openai" {
 	models "gpt-5.6-cyber" {
 		reasoning-disable-mode "none-effort"
 	}
+	// Exact deployment contract: the official Terra API supports reasoning
+	// `none`; disabling reasoning must not fall back to its lowest `low` tier.
+	// https://developers.openai.com/api/docs/models/gpt-6.1-terra
+	models "gpt-6.1-terra" {
+		reasoning-disable-mode "none-effort"
+	}
 	// The 5.6 generation reasons through the wire `none` tier when disabled,
 	// and every first-party GPT-5 Responses SKU takes the freeform apply_patch
 	// custom tool.
@@ -136,8 +172,19 @@ provider "openai" {
 			apply-patch-tool-type "freeform"
 		}
 	}
-	// First-party GPT-5.6 whole-request long-context tiers (>272K input).
-	models "daybreak-blue-latest" "gpt-5.6" "gpt-5.6-sol*" {
+	// First-party GPT-5.6 whole-request long-context tiers (>272K input): 2x
+	// input and cache rates, 1.5x output over the standard card.
+	models "gpt-5.6" "gpt-5.6-sol*" {
+		long-context-cost {
+			input-threshold 272000
+			input 8.0
+			output 30.0
+			cache-read 0.8
+			cache-write 10.0
+		}
+	}
+	// Daybreak Blue keeps the pre-2026-08-21 $5/$30 Sol base.
+	models "daybreak-blue-latest" {
 		long-context-cost {
 			input-threshold 272000
 			input 10.0
@@ -176,10 +223,35 @@ provider "openai" {
 			cache-read 2.0
 			cache-write 25.0
 		}
-		// Ultrafast is Astra-only: $60/$6/$75/$300 per 1M short-context
-		// (6x the standard card), and the same 6x holds on the long-context tier.
+	}
+	// GPT-6 Sol, GPT-6 Luna, GPT-6.1 Terra, GPT-6.2 Astra and Sol, and the
+	// healthcare configurations use the same >272K whole-request multipliers as
+	// Astra. Derive the tier from each API card so upstream price changes carry
+	// through; the exact healthcare id also replaces the explicit `gpt-6-astra*`
+	// tier, whose cache-write rate the healthcare card does not offer.
+	// https://developers.openai.com/api/docs/pricing#healthcare-model-configurations
+	models "gpt-6-sol" "gpt-6-luna" "gpt-6.1-terra" "gpt-6.2-astra" "gpt-6.2-sol" "gpt-6-astra-healthcare" \
+		"gpt-6.1-sol-healthcare" "gpt-6.2-astra-healthcare" "gpt-6.2-sol-healthcare" {
+		long-context-cost {
+			input-threshold 272000
+			multiplier 2.0
+			output-multiplier 1.5
+		}
+	}
+	// API Ultrafast is 6x the standard card on both context tiers: GPT-6 Astra
+	// $60/$6/$75/$300 and GPT-6.1 Sol $12/$0.60/$15/$60 per 1M short-context.
+	models "gpt-6-astra*" "gpt-6.1-sol*" {
 		service-tier-cost {
 			ultrafast 6
+		}
+	}
+	// GPT-6.2 Astra and Sol bill API Ultrafast at 3x Standard through
+	// 2027-02-28 and 6x from 2027-03-01 (Pacific); `service-tier-cost` carries
+	// no dated cards, so raise this to 6 on that date. Fast stays the generic 2x.
+	// https://developers.openai.com/api/docs/models/gpt-6.2-astra
+	models "gpt-6.2-astra*" "gpt-6.2-sol*" {
+		service-tier-cost {
+			ultrafast 3
 		}
 	}
 	// residue: the bare Daybreak rolling aliases pin the documented 5.6-gen

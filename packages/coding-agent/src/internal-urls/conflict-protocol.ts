@@ -6,6 +6,7 @@
  * - `write conflict://<N>` / `write conflict://*`: splice replacement content over registered blocks
  */
 import type { ToolSession } from "../tools";
+import { parseConflictUri } from "../tools/conflict-detect";
 import { readConflictUri, writeConflictUri } from "../tools/conflict-uri";
 import type {
 	InternalResource,
@@ -23,28 +24,45 @@ function callerSession(context: ResolveContext | WriteContext | undefined): Tool
 	return session;
 }
 
+/** The file `conflict://<N>` splices; undefined for `conflict://*` (every registered file) and unknown ids. */
+function conflictFile(url: InternalUrl, session: ToolSession | undefined): string | undefined {
+	let id: number | "*" | undefined;
+	try {
+		id = parseConflictUri(url.rawHref ?? url.href)?.id;
+	} catch {
+		return undefined;
+	}
+	if (typeof id !== "number") return undefined;
+	return session?.state?.conflictHistory?.get(id)?.absolutePath;
+}
+
 /** Session-scoped merge-conflict blocks registered by `read`; writable to resolve them. */
 export class ConflictProtocolHandler implements ProtocolHandler {
 	readonly scheme = "conflict";
 	readonly spec: SchemeSpec = {
 		backing: "virtual",
-		selectors: "none",
+		selectors: "lines",
 		immutable: false,
 		// Verbatim: `conflict://*` per-id directives must be parsed before hashline
 		// stripping, so the handler strips copied prefixes itself.
-		write: { via: "handler", payload: "verbatim", scope: "workspace", tier: () => "write" },
+		write: {
+			via: "handler",
+			payload: "verbatim",
+			scope: "workspace",
+			tier: () => "write",
+			rewrites: (url, session) => conflictFile(url, session),
+		},
 	};
 
 	async resolve(url: InternalUrl, context?: ResolveContext): Promise<InternalResource> {
-		const region = readConflictUri(callerSession(context), url.rawHref ?? url.href);
+		const region = await readConflictUri(callerSession(context), url.rawHref ?? url.href);
 		return {
 			url: url.href,
 			content: region.text,
 			contentType: "text/plain",
 			size: Buffer.byteLength(region.text, "utf-8"),
 			sourcePath: region.absolutePath,
-			shape: "value",
-			details: { display: { text: region.rawText, startLine: region.startLine } },
+			sourceStartLine: region.startLine,
 		};
 	}
 

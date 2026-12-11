@@ -5,6 +5,23 @@ import { TempDir } from "@oh-my-pi/pi-utils";
 import { rejectionOf } from "./helpers/rejection";
 
 const MOCK_AGENT = path.join(import.meta.dir, "fixtures", "mock-rpc-agent.ts");
+// The bun running this test, not the one PATH finds (it can be a version manager's shim).
+const MOCK_COMMAND = [process.execPath, MOCK_AGENT];
+
+function worker(env?: Record<string, string>, terminationGraceMs?: number): RpcClient {
+	return new RpcClient({ command: MOCK_COMMAND, env, terminationGraceMs });
+}
+
+function monitoredWorker(pidFile: string, env: Record<string, string> = {}): RpcClient {
+	return worker(
+		{
+			MOCK_RPC_PID_FILE: pidFile,
+			MOCK_RPC_IGNORE_SIGTERM: process.platform === "win32" ? "0" : "1",
+			...env,
+		},
+		10,
+	);
+}
 
 function isProcessAlive(pid: number): boolean {
 	try {
@@ -17,10 +34,7 @@ function isProcessAlive(pid: number): boolean {
 
 describe("RpcClient lifecycle (issue #4079 B)", () => {
 	test("auto-negotiates protocol v2 and reassembles an oversized response", async () => {
-		using client = new RpcClient({
-			cliPath: MOCK_AGENT,
-			env: { MOCK_RPC_V2: "1" },
-		});
+		using client = worker({ MOCK_RPC_V2: "1" });
 
 		await client.start();
 		const state = (await client.getState()) as unknown as { payload: string };
@@ -32,10 +46,7 @@ describe("RpcClient lifecycle (issue #4079 B)", () => {
 	}, 20_000);
 
 	test("normalizes omitted state fields and a runtime-invalid tokensPerSecond", async () => {
-		using client = new RpcClient({
-			cliPath: MOCK_AGENT,
-			env: { MOCK_RPC_LEGACY_STATE: "1", MOCK_RPC_INVALID_TPS: "1" },
-		});
+		using client = worker({ MOCK_RPC_LEGACY_STATE: "1", MOCK_RPC_INVALID_TPS: "1" });
 
 		await client.start();
 		const state = await client.getState();
@@ -45,10 +56,7 @@ describe("RpcClient lifecycle (issue #4079 B)", () => {
 	}, 20_000);
 
 	test("preserves getMessages snapshot behavior while a v2 page walk is unavailable", async () => {
-		using client = new RpcClient({
-			cliPath: MOCK_AGENT,
-			env: { MOCK_RPC_V2: "1", MOCK_RPC_PAGE_BUSY: "1" },
-		});
+		using client = worker({ MOCK_RPC_V2: "1", MOCK_RPC_PAGE_BUSY: "1" });
 
 		await client.start();
 		expect(await rejectionOf(client.getMessagesPage())).toMatchObject({
@@ -60,10 +68,7 @@ describe("RpcClient lifecycle (issue #4079 B)", () => {
 	}, 20_000);
 
 	test("discards partial pages and falls back to get_messages when a cursor goes stale mid-walk", async () => {
-		using client = new RpcClient({
-			cliPath: MOCK_AGENT,
-			env: { MOCK_RPC_V2: "1", MOCK_RPC_PAGE_STALE: "1" },
-		});
+		using client = worker({ MOCK_RPC_V2: "1", MOCK_RPC_PAGE_STALE: "1" });
 
 		await client.start();
 		// Direct page walks stay strict: the stale cursor is surfaced to the caller.
@@ -78,34 +83,10 @@ describe("RpcClient lifecycle (issue #4079 B)", () => {
 		]);
 	}, 20_000);
 
-	test("start() succeeds a second time after stop() on the same instance", async () => {
-		using client = new RpcClient({
-			cliPath: MOCK_AGENT,
-		});
-
-		// First lifecycle: start + stop.
-		await client.start();
-		await client.stop();
-
-		// Second start on the same instance must NOT reuse the aborted
-		// controller from the previous stop(). Before the fix, this rejected
-		// with "Agent process exited before ready" because the JSONL reader
-		// short-circuited on the pre-aborted signal.
-		await client.start();
-		await client.stop();
-	}, 20000);
-
 	test("start() waits for a signal-ignoring worker to be reaped after stop()", async () => {
-		using tempDir = TempDir.createSync("@omp-rpc-stop-restart-");
+		using tempDir = TempDir.createSync("omp-rpc-stop-restart-");
 		const pidFile = tempDir.join("pid");
-		using client = new RpcClient({
-			cliPath: MOCK_AGENT,
-			env: {
-				MOCK_RPC_PID_FILE: pidFile,
-				MOCK_RPC_IGNORE_SIGTERM: process.platform === "win32" ? "0" : "1",
-			},
-			terminationGraceMs: 10,
-		});
+		using client = monitoredWorker(pidFile);
 
 		await client.start();
 		const firstPid = Number(await Bun.file(pidFile).text());
@@ -125,11 +106,7 @@ describe("RpcClient lifecycle (issue #4079 B)", () => {
 			MOCK_RPC_EXIT_BEFORE_READY: "17",
 			MOCK_RPC_EXIT_STDERR: "fixture startup failed",
 		};
-		using client = new RpcClient({
-			cliPath: MOCK_AGENT,
-			env,
-			terminationGraceMs: 10,
-		});
+		using client = worker(env, 10);
 
 		expect(await rejectionOf(client.start())).toMatchObject({
 			message: expect.stringContaining("fixture startup failed"),
@@ -144,10 +121,7 @@ describe("RpcClient lifecycle (issue #4079 B)", () => {
 	}, 10_000);
 
 	test("stop() rejects active requests instead of leaving them to time out", async () => {
-		using client = new RpcClient({
-			cliPath: MOCK_AGENT,
-			env: { MOCK_RPC_IGNORE_COMMANDS: "1" },
-		});
+		using client = worker({ MOCK_RPC_IGNORE_COMMANDS: "1" });
 		await client.start();
 
 		const pending = client.getState();
@@ -159,17 +133,9 @@ describe("RpcClient lifecycle (issue #4079 B)", () => {
 	test("rejects pending requests and reaps the worker when stdout parsing fails", async () => {
 		// This awaits the real child-process grace-to-hard-kill path; fake timers
 		// cannot drive OS signal delivery or process reaping.
-		using tempDir = TempDir.createSync("@omp-rpc-reader-failure-");
+		using tempDir = TempDir.createSync("omp-rpc-reader-failure-");
 		const pidFile = tempDir.join("pid");
-		using client = new RpcClient({
-			cliPath: MOCK_AGENT,
-			env: {
-				MOCK_RPC_PID_FILE: pidFile,
-				MOCK_RPC_INVALID_OUTPUT: "1",
-				MOCK_RPC_IGNORE_SIGTERM: process.platform === "win32" ? "0" : "1",
-			},
-			terminationGraceMs: 10,
-		});
+		using client = monitoredWorker(pidFile, { MOCK_RPC_INVALID_OUTPUT: "1" });
 
 		let pid = 0;
 		try {
@@ -187,12 +153,9 @@ describe("RpcClient lifecycle (issue #4079 B)", () => {
 	}, 10_000);
 
 	test("reports exit code and stderr when a ready worker exits", async () => {
-		using client = new RpcClient({
-			cliPath: MOCK_AGENT,
-			env: {
-				MOCK_RPC_EXIT_ON_COMMAND: "23",
-				MOCK_RPC_EXIT_STDERR: "fixture worker failed",
-			},
+		using client = worker({
+			MOCK_RPC_EXIT_ON_COMMAND: "23",
+			MOCK_RPC_EXIT_STDERR: "fixture worker failed",
 		});
 		await client.start();
 
@@ -201,14 +164,27 @@ describe("RpcClient lifecycle (issue #4079 B)", () => {
 		});
 	});
 
-	test("rejects promptAndWait when a same-id error arrives after the success ack", async () => {
-		using client = new RpcClient({
-			cliPath: MOCK_AGENT,
-			env: { MOCK_RPC_LATE_PROMPT_ERROR: "1" },
-		});
+	test.each([
+		["late same-id error", "MOCK_RPC_LATE_PROMPT_ERROR", "skill file was deleted"],
+		["closed transport", "MOCK_RPC_EXIT_AFTER_PROMPT_ACK", "Agent process exited"],
+	])(
+		"rejects promptAndWait after an ack followed by %s",
+		async (_name, env, error) => {
+			using client = worker({ [env]: "1" });
+			await client.start();
+			await expect(client.promptAndWait("prompt")).rejects.toThrow(error);
+		},
+		10_000,
+	);
+
+	test("rejects promptAndWait when the client stops after the prompt ack", async () => {
+		using client = worker();
 		await client.start();
-		expect(await rejectionOf(client.promptAndWait("deleted skill"))).toMatchObject({
-			message: expect.stringContaining("skill file was deleted"),
-		});
-	});
+		// The fixture acks the prompt but never sends prompt_result.
+		const completion = rejectionOf(client.promptAndWait("orphaned"));
+		// Commands are answered in order, so this response proves the prompt ack was handled first.
+		await client.getState();
+		await client.stop();
+		expect(await completion).toMatchObject({ message: "Client stopped" });
+	}, 10_000);
 });

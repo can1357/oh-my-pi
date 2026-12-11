@@ -1,6 +1,19 @@
-import { normalizedRecallWeights, polyphonicRecallEnabled, temporalHalflifeHours } from "../../config";
+import { popLoopPhase, pushLoopPhase, withLoopPhase } from "@oh-my-pi/pi-utils";
+import {
+	importedWeight,
+	inferredWeight,
+	normalizedRecallWeights,
+	polyphonicRecallEnabled,
+	statedWeight,
+	temporalHalflifeHours,
+	tier1Weight,
+	tier2Weight,
+	tier3Weight,
+	toolWeight,
+	unknownWeight,
+} from "../../config";
 import { hasCjk, matchesWordForm } from "../../util/regex";
-import { embedQuery } from "../embeddings";
+import { currentEmbeddingModel, effectiveDenseMinCosine, embedQuery } from "../embeddings";
 import { mmrRerank } from "../mmr";
 import { type OrchestratedRecallResult, orchestrateRecall } from "../orchestrator";
 import { POLYPHONIC_MAX_COMBINED_SCORE } from "../polyphonic-recall";
@@ -62,43 +75,166 @@ type RecallMmrItem = {
 	readonly [key: string]: unknown;
 };
 
-const VERACITY_WEIGHTS: Record<string, number> = {
-	stated: 1.0,
-	true: 1.0,
-	likely_true: 1.0,
-	unknown: 0.8,
-	inferred: 0.7,
-	imported: 0.6,
-	tool: 0.5,
-	false: 0,
-};
+/**
+ * Score multipliers for a candidate's stored `veracity` label and, for episodic
+ * rows, its degradation tier. Resolved once per {@link recall} from the
+ * `MNEMOPI_<LABEL>_WEIGHT` and `MNEMOPI_TIER<N>_WEIGHT` readers in `config.ts`,
+ * clamped at 0 like the hybrid weights so a negative value cannot rank a row
+ * below one labelled `false`; `true`, `likely_true` and `false` have no override.
+ */
+interface TrustWeights {
+	readonly veracity: Readonly<Record<string, number>> & { readonly unknown: number };
+	readonly tiers: readonly [tier1: number, tier2: number, tier3: number];
+}
+
+function resolveTrustWeights(): TrustWeights {
+	return {
+		veracity: {
+			stated: Math.max(0, statedWeight()),
+			true: 1.0,
+			likely_true: 1.0,
+			unknown: Math.max(0, unknownWeight()),
+			inferred: Math.max(0, inferredWeight()),
+			imported: Math.max(0, importedWeight()),
+			tool: Math.max(0, toolWeight()),
+			false: 0,
+		},
+		tiers: [Math.max(0, tier1Weight()), Math.max(0, tier2Weight()), Math.max(0, tier3Weight())],
+	};
+}
 
 /**
  * Default per-result content preview cap enforced by {@link recall}. Content
- * longer than this is clipped and the last character replaced with `…` so
- * callers see the truncation; the full row remains reachable via
+ * longer than this is clipped (see {@link clipRecallContent}) and each cut end
+ * marked with `…` so callers see the truncation; the full row remains reachable via
  * `Mnemopi.get()` (and, in the coding-agent, `memory://<id>`). Overridable per
  * call via {@link RecallOptions.contentPreviewChars}.
  */
 export const RECALL_CONTENT_PREVIEW_CHARS = 500;
 
 /**
- * Clip `content` to at most `limit` characters, replacing the tail with `…`
- * when truncated so agents can distinguish a preview from a full row. Returns
- * the original string (and `truncated: false`) when the limit is 0/negative or
- * the content already fits. The single `…` occupies one character of the cap,
- * so a 500-char cap yields at most 499 real characters plus the marker.
+ * Clip `content` to at most `limit` characters, marking each cut end with `…` so
+ * agents can distinguish a preview from a full row. Returns the original string
+ * (and `truncated: false`) when the limit is 0/negative or the content already
+ * fits. Each `…` occupies one character of the cap, so a 500-char cap yields at
+ * most 499 real characters plus the marker.
+ *
+ * The preview is the head of the row unless `query` is given and another
+ * stretch of the row matches more of its words: then it is the window around
+ * that stretch, so a row recalled for a passage past its head shows the passage.
  */
 export function clipRecallContent(
 	content: string,
 	limit: number = RECALL_CONTENT_PREVIEW_CHARS,
+	query?: string,
+): { content: string; truncated: boolean; fullLength: number } {
+	return clipToQueryGroups(content, limit, query ? expandedTokenGroups(query) : []);
+}
+
+function clipToQueryGroups(
+	content: string,
+	limit: number,
+	queryGroups: readonly (readonly string[])[],
 ): { content: string; truncated: boolean; fullLength: number } {
 	const fullLength = content.length;
 	if (limit <= 0 || fullLength <= limit) {
 		return { content, truncated: false, fullLength };
 	}
-	const head = content.slice(0, Math.max(0, limit - 1));
-	return { content: `${head}…`, truncated: true, fullLength };
+	const start = queryWindowStart(content, limit - 2, queryGroups);
+	if (start === 0) {
+		return { content: `${content.slice(0, Math.max(0, limit - 1))}…`, truncated: true, fullLength };
+	}
+	if (start + limit - 2 >= fullLength) {
+		const tail = codePointStart(content, fullLength - (limit - 1));
+		return { content: `…${content.slice(tail)}`, truncated: true, fullLength };
+	}
+	const from = codePointStart(content, start);
+	let to = start + limit - 2;
+	if ((content.charCodeAt(to - 1) & 0xfc00) === 0xd800) to -= 1;
+	return { content: `…${content.slice(from, to)}…`, truncated: true, fullLength };
+}
+
+/** `at`, moved past the low half of a surrogate pair so a cut never starts on half a character. */
+function codePointStart(content: string, at: number): number {
+	return (content.charCodeAt(at) & 0xfc00) === 0xdc00 ? at + 1 : at;
+}
+
+/** Where a query word starts and ends in a row, and the index of the query group it matches. */
+interface QueryWordHit {
+	start: number;
+	end: number;
+	group: number;
+}
+
+/**
+ * Start of the `width`-character window centered on the tightest stretch that covers the most
+ * query groups; 0 when no stretch covers more groups than the head of the row.
+ */
+function queryWindowStart(content: string, width: number, queryGroups: readonly (readonly string[])[]): number {
+	if (width <= 0 || queryGroups.length === 0) return 0;
+	const hits = queryWordHits(content, queryGroups);
+	const headGroups = new Set<number>();
+	for (const hit of hits) {
+		if (hit.start > width) break;
+		if (hit.end <= width + 1) headGroups.add(hit.group);
+	}
+	let best = { groups: headGroups.size, span: 0, from: -1, to: -1 };
+	const inWindow = new Map<number, number>();
+	let lo = 0;
+	for (let hi = 0; hi < hits.length; hi++) {
+		inWindow.set(hits[hi].group, (inWindow.get(hits[hi].group) ?? 0) + 1);
+		// Drop hits that leave the window, and leading repeats of a group the window still covers.
+		while (lo <= hi && (hits[hi].end - hits[lo].start > width || (inWindow.get(hits[lo].group) ?? 0) > 1)) {
+			const left = hits[lo].group;
+			const count = (inWindow.get(left) ?? 1) - 1;
+			if (count === 0) inWindow.delete(left);
+			else inWindow.set(left, count);
+			lo += 1;
+		}
+		if (lo > hi) continue;
+		const span = hits[hi].end - hits[lo].start;
+		if (inWindow.size > best.groups || (inWindow.size === best.groups && best.from >= 0 && span < best.span)) {
+			best = { groups: inWindow.size, span, from: lo, to: hi };
+		}
+	}
+	if (best.from < 0) return 0;
+	const from = hits[best.from].start;
+	let to = 0;
+	// CJK hits can nest, so the stretch ends at its furthest hit end.
+	for (let index = best.from; index <= best.to; index++) to = Math.max(to, hits[index].end);
+	const centered = from - Math.floor((width - (to - from)) / 2);
+	return Math.max(1, Math.min(centered, content.length - width));
+}
+
+/** Words of `content` that match a query group, as {@link lexicalGroupRelevance} matches them, in order. */
+function queryWordHits(content: string, queryGroups: readonly (readonly string[])[]): QueryWordHit[] {
+	const groupOf = new Map<string, number>();
+	const matchGroup = (word: string): number => {
+		let group = groupOf.get(word);
+		if (group === undefined) {
+			const forms = word.includes("_") ? [word, ...word.split("_")] : [word];
+			group = queryGroups.findIndex(tokens =>
+				tokens.some(token => !hasCjk(token) && forms.some(form => form === token || matchesWordForm(token, form))),
+			);
+			groupOf.set(word, group);
+		}
+		return group;
+	};
+	const hits: QueryWordHit[] = [];
+	for (const match of content.matchAll(CONTENT_WORD_RE)) {
+		const group = matchGroup(match[0].toLowerCase());
+		if (group >= 0) hits.push({ start: match.index, end: match.index + match[0].length, group });
+	}
+	// CJK text need not separate words with spaces.
+	queryGroups.forEach((tokens, group) => {
+		for (const token of tokens) {
+			if (!hasCjk(token)) continue;
+			for (let at = content.indexOf(token); at >= 0; at = content.indexOf(token, at + token.length)) {
+				hits.push({ start: at, end: at + token.length, group });
+			}
+		}
+	});
+	return hits.sort((left, right) => left.start - right.start);
 }
 
 const DEFAULT_LIMIT = 500;
@@ -186,9 +322,12 @@ function clamp01(value: number): number {
 	return value;
 }
 
+/** The words recall scores ({@link tokenize}) and centers previews on ({@link queryWordHits}). */
+const CONTENT_WORD_RE = /[\p{L}\p{N}_]+/gu;
+
 function tokenize(text: string): string[] {
 	const lowered = text.toLowerCase();
-	const matches = lowered.match(/[\p{L}\p{N}_]+/gu) ?? [];
+	const matches = lowered.match(CONTENT_WORD_RE) ?? [];
 	const tokens: string[] = [];
 	for (const token of matches) {
 		if (token.length === 0 || STOP_WORDS.has(token)) continue;
@@ -574,12 +713,15 @@ function vectorSimilarities(
 	) {
 		return out;
 	}
+	// Only vectors stamped with the active embedding model are comparable to the
+	// query embedding; stale-model rows stay on disk for the rebuild but must not score.
+	const model = currentEmbeddingModel();
 	for (let offset = 0; offset < memoryIds.length; offset += 500) {
 		const chunk = memoryIds.slice(offset, offset + 500);
 		const rows = queryAll(
 			beam,
-			`SELECT memory_id, embedding_json FROM memory_embeddings WHERE memory_id IN (${placeholders(chunk.length)})`,
-			chunk,
+			`SELECT memory_id, embedding_json FROM memory_embeddings WHERE model IS ? AND memory_id IN (${placeholders(chunk.length)})`,
+			[model, ...chunk],
 		);
 		for (const row of rows) {
 			const vector = parseEmbedding(row.embedding_json);
@@ -670,13 +812,15 @@ function scoreCandidate(
 	queryTokens: readonly string[],
 	queryGroups: readonly (readonly string[])[],
 	weights: readonly [number, number, number],
+	trust: TrustWeights,
 	options: RecallOptionsInternal,
+	denseFloor: number,
 ): RecallResult | null {
 	const content = asString(candidate.row.content);
 	const searchableContent = asString(candidate.row.embed_text) || content;
 	const lexical = lexicalGroupRelevance(queryGroups, searchableContent);
 	const minRel = minimumRelevance(queryTokens);
-	if (lexical < minRel && candidate.signals.dense < 0.65) return null;
+	if (lexical < minRel && candidate.signals.dense < denseFloor) return null;
 	const [vecWeight, ftsWeight, importanceWeight] = weights;
 	const importance = asNumber(candidate.row.importance, 0.5);
 	const decay =
@@ -713,14 +857,14 @@ function scoreCandidate(
 		score *= 1 + temporalWeight * temporalScore;
 	}
 	const veracity = asString(candidate.row.veracity) || "unknown";
-	const veracityWeight = VERACITY_WEIGHTS[veracity] ?? VERACITY_WEIGHTS.unknown ?? 0.8;
+	const veracityWeight = trust.veracity[veracity] ?? trust.veracity.unknown;
 	const degradationTier = candidate.tierLabel === "episodic" ? asNumber(candidate.row.tier, 1) : undefined;
 	if (candidate.tierLabel === "episodic") {
-		const tierWeight = degradationTier === 1 ? 1 : degradationTier === 2 ? 0.85 : 0.7;
-		score *= tierWeight;
+		const [tier1, tier2, tier3] = trust.tiers;
+		score *= degradationTier === 1 ? tier1 : degradationTier === 2 ? tier2 : tier3;
 	}
 	score *= veracityWeight * currentContentAdjustment(searchableContent, options.currentSensitive === true);
-	const preview = clipRecallContent(content, options.contentPreviewChars ?? RECALL_CONTENT_PREVIEW_CHARS);
+	const preview = clipToQueryGroups(content, options.contentPreviewChars ?? RECALL_CONTENT_PREVIEW_CHARS, queryGroups);
 	const result: RecallResult = {
 		...candidate.row,
 		id: asString(candidate.row.id),
@@ -923,35 +1067,39 @@ export async function recall(
 		const derived = query.length > 0 ? await embedQuery(query) : null;
 		temporalOptions.queryEmbedding = derived === null ? null : Array.from(derived);
 	}
-	let weights = normalizedRecallWeights(
-		options.vecWeight ?? beam.config.vecWeight,
-		options.ftsWeight ?? beam.config.ftsWeight,
-		options.importanceWeight ?? beam.config.importanceWeight,
-	);
-	if (options.useIntent === true) {
-		const intent = classifyIntent(query);
-		weights = adjustWeights(weights[0], weights[1], weights[2], intent);
-	}
-	const useSynonyms = options.useSynonyms !== false;
-	const tokens = expandedTokens(query, useSynonyms);
-	const tokenGroups = expandedTokenGroups(query, useSynonyms);
-	const candidates = collectMemoryCandidates(beam, query, topK, temporalOptions);
-	const scored: RecallResult[] = [];
-	for (const candidate of candidates) {
-		const result = scoreCandidate(candidate, tokens, tokenGroups, weights, temporalOptions);
-		if (result !== null) scored.push(result);
-	}
-	scored.sort((left, right) => (right.score ?? 0) - (left.score ?? 0));
-	let finalResults = dedupCrossTierSummaryLinks(beam, dedupeResults(scored));
-	if (query.length > 0 && tokens.length >= 4 && finalResults.length > topK)
-		finalResults = diversifyByCoverage(finalResults, tokens, topK);
-	if (options.useMmr === true && finalResults.length > 1) {
-		finalResults = rerankRecallResults(finalResults, options.mmrLambda ?? 0.7, topK);
-	} else {
-		finalResults = finalResults.slice(0, topK);
-	}
-	if (temporalOptions.updateRecallCounts !== false) updateRecallCounts(beam, finalResults, temporalOptions);
-	return finalResults;
+	return withLoopPhase("mnemopi.recall", () => {
+		let weights = normalizedRecallWeights(
+			options.vecWeight ?? beam.config.vecWeight,
+			options.ftsWeight ?? beam.config.ftsWeight,
+			options.importanceWeight ?? beam.config.importanceWeight,
+		);
+		if (options.useIntent === true) {
+			const intent = classifyIntent(query);
+			weights = adjustWeights(weights[0], weights[1], weights[2], intent);
+		}
+		const useSynonyms = options.useSynonyms !== false;
+		const tokens = expandedTokens(query, useSynonyms);
+		const tokenGroups = expandedTokenGroups(query, useSynonyms);
+		const candidates = collectMemoryCandidates(beam, query, topK, temporalOptions);
+		const trust = resolveTrustWeights();
+		const scored: RecallResult[] = [];
+		const denseFloor = effectiveDenseMinCosine(currentEmbeddingModel());
+		for (const candidate of candidates) {
+			const result = scoreCandidate(candidate, tokens, tokenGroups, weights, trust, temporalOptions, denseFloor);
+			if (result !== null) scored.push(result);
+		}
+		scored.sort((left, right) => (right.score ?? 0) - (left.score ?? 0));
+		let finalResults = dedupCrossTierSummaryLinks(beam, dedupeResults(scored));
+		if (query.length > 0 && tokens.length >= 4 && finalResults.length > topK)
+			finalResults = diversifyByCoverage(finalResults, tokens, topK);
+		if (options.useMmr === true && finalResults.length > 1) {
+			finalResults = rerankRecallResults(finalResults, options.mmrLambda ?? 0.7, topK);
+		} else {
+			finalResults = finalResults.slice(0, topK);
+		}
+		if (temporalOptions.updateRecallCounts !== false) updateRecallCounts(beam, finalResults, temporalOptions);
+		return finalResults;
+	});
 }
 
 function diversifyByCoverage(
@@ -1034,37 +1182,44 @@ export async function recallEnhanced(
 	let cache: QueryCache<RecallResult> | null = null;
 	let token = "";
 	let scope = "";
-	if (cacheEnabled) {
-		beam.caches.queryCache ??= new QueryCache<RecallResult>({
-			maxSize: ENHANCED_RECALL_CACHE_MAX_ENTRIES,
-			ttlSeconds: ENHANCED_RECALL_CACHE_TTL_SECONDS,
-		});
-		cache = beam.caches.queryCache;
-		// Explicit hooks invalidate on this beam's own writes; the token also catches writes
-		// no hook covers (sleep, graph ingest) and commits from other connections.
-		token = databaseWriteToken(beam);
-		if (beam.caches.queryCacheToken !== token) {
-			cache.invalidate();
-			beam.caches.queryCacheToken = token;
+	pushLoopPhase("mnemopi.recall");
+	try {
+		if (cacheEnabled) {
+			beam.caches.queryCache ??= new QueryCache<RecallResult>({
+				maxSize: ENHANCED_RECALL_CACHE_MAX_ENTRIES,
+				ttlSeconds: ENHANCED_RECALL_CACHE_TTL_SECONDS,
+			});
+			cache = beam.caches.queryCache;
+			// Explicit hooks invalidate on this beam's own writes; the token also catches writes
+			// no hook covers (sleep, graph ingest) and commits from other connections.
+			token = databaseWriteToken(beam);
+			if (beam.caches.queryCacheToken !== token) {
+				cache.invalidate();
+				beam.caches.queryCacheToken = token;
+			}
+			scope = enhancedRecallCacheScope(beam, topK, options, polyphonic);
+			const cached = cache.get(query, queryEmbedding, scope);
+			if (cached !== null) {
+				const results = structuredClone(cached) as RecallResult[];
+				if (countRecalls) countRecallsKeepingCache(beam, results, runOptions, token);
+				return results;
+			}
 		}
-		scope = enhancedRecallCacheScope(beam, topK, options, polyphonic);
-		const cached = cache.get(query, queryEmbedding, scope);
-		if (cached !== null) {
-			const results = structuredClone(cached) as RecallResult[];
-			if (countRecalls) countRecallsKeepingCache(beam, results, runOptions, token);
-			return results;
-		}
+	} finally {
+		popLoopPhase();
 	}
 
 	const results = polyphonic
 		? await polyphonicRecallEnhanced(beam, query, topK, runOptions)
 		: await linearRecallEnhanced(beam, query, topK, runOptions);
-	// A write committed while recall awaited may be missing from this ranking: skip the
-	// put and keep the stale token so the next lookup starts from an empty cache.
-	const cacheable = cache !== null && databaseWriteToken(beam) === token;
-	if (cacheable) cache?.put(query, structuredClone(results), queryEmbedding, scope);
-	if (countRecalls) countRecallsKeepingCache(beam, results, runOptions, cacheable ? token : null);
-	return results;
+	return withLoopPhase("mnemopi.recall", () => {
+		// A write committed while recall awaited may be missing from this ranking: skip the
+		// put and keep the stale token so the next lookup starts from an empty cache.
+		const cacheable = cache !== null && databaseWriteToken(beam) === token;
+		if (cacheable) cache?.put(query, structuredClone(results), queryEmbedding, scope);
+		if (countRecalls) countRecallsKeepingCache(beam, results, runOptions, cacheable ? token : null);
+		return results;
+	});
 }
 
 async function linearRecallEnhanced(
@@ -1084,14 +1239,16 @@ async function linearRecallEnhanced(
 		...enhancedOptions,
 		updateRecallCounts: false,
 	});
-	if (options.includeFacts === true) {
-		const facts = factRecall(beam, query, factRecallLimit(topK));
-		results.push(...facts);
-	}
-	results.sort((left, right) => (right.score ?? 0) - (left.score ?? 0));
-	const finalResults = rerankRecallResults(results, options.mmrLambda ?? 0.7, topK);
-	if (enhancedOptions.updateRecallCounts !== false) updateRecallCounts(beam, finalResults, enhancedOptions);
-	return finalResults;
+	return withLoopPhase("mnemopi.recall", () => {
+		if (options.includeFacts === true) {
+			const facts = factRecall(beam, query, factRecallLimit(topK));
+			results.push(...facts);
+		}
+		results.sort((left, right) => (right.score ?? 0) - (left.score ?? 0));
+		const finalResults = rerankRecallResults(results, options.mmrLambda ?? 0.7, topK);
+		if (enhancedOptions.updateRecallCounts !== false) updateRecallCounts(beam, finalResults, enhancedOptions);
+		return finalResults;
+	});
 }
 
 /**
@@ -1119,6 +1276,7 @@ async function polyphonicRecallEnhanced(
 		contextBudget: Number.POSITIVE_INFINITY,
 	});
 	const previewChars = options.contentPreviewChars ?? RECALL_CONTENT_PREVIEW_CHARS;
+	const queryGroups = expandedTokenGroups(query, options.useSynonyms !== false);
 	const results: RecallResult[] = [];
 	for (const result of fused) {
 		if (results.length >= topK) break;
@@ -1129,7 +1287,7 @@ async function polyphonicRecallEnhanced(
 		};
 		// Rows reached only through the graph/fact/temporal/vector voices are hydrated in full.
 		if (typeof mapped.truncated !== "boolean") {
-			const preview = clipRecallContent(mapped.content, previewChars);
+			const preview = clipToQueryGroups(mapped.content, previewChars, queryGroups);
 			mapped.content = preview.content;
 			mapped.truncated = preview.truncated;
 			mapped.full_length = preview.fullLength;
@@ -1205,6 +1363,7 @@ function enhancedRecallCacheScope(
 		sessionId: beam.sessionId,
 		polyphonic,
 		topK,
+		denseMinCosine: effectiveDenseMinCosine(currentEmbeddingModel()),
 	};
 	const record = options as Record<string, unknown>;
 	for (const key of Object.keys(record).sort()) {

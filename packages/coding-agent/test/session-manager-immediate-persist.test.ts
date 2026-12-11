@@ -3,446 +3,297 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { MemorySessionStorage, type WriteTextAtomicOptions } from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import {
+	FileSessionStorage,
+	MemorySessionStorage,
+	type WriteTextAtomicOptions,
+} from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { parseJsonlLenient, TempDir } from "@oh-my-pi/pi-utils";
 
 const tempDirs: TempDir[] = [];
-
-function makeTempDir(prefix: string): string {
-	const dir = TempDir.createSync(prefix);
-	tempDirs.push(dir);
-	return dir.path();
-}
 
 afterEach(async () => {
 	await Promise.all(tempDirs.splice(0).map(dir => dir.remove()));
 });
 
-function assistantMessage(text: string) {
-	const model = getBundledModel("anthropic", "claude-sonnet-4-5");
-	if (!model) throw new Error("Expected built-in anthropic model to exist");
+const model = getBundledModel("anthropic", "claude-sonnet-4-5");
+if (!model) throw new Error("Expected built-in anthropic model to exist");
+const zeroCost = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 };
+
+const user = (content: string) => ({ role: "user" as const, content, timestamp: Date.now() });
+
+function assistant(text: string) {
 	return {
 		role: "assistant" as const,
 		content: [{ type: "text" as const, text }],
 		api: model.api,
 		provider: model.provider,
 		model: model.id,
-		usage: {
-			input: 1,
-			output: 1,
-			cacheRead: 0,
-			cacheWrite: 0,
-			totalTokens: 2,
-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-		},
+		usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 2, cost: zeroCost },
 		stopReason: "stop" as const,
 		timestamp: Date.now(),
 	};
 }
 
-function toolResultMessage(toolCallId: string, toolName: string, text: string) {
-	return {
-		role: "toolResult" as const,
-		toolCallId,
-		toolName,
-		content: [{ type: "text" as const, text }],
+const TURN_KINDS = ["user", "assistant", "custom:tool_execution_start", "toolResult"];
+
+/** Appends one user → assistant → tool start → tool result turn (kinds: TURN_KINDS). */
+function appendTurn(manager: SessionManager, tag: string): void {
+	manager.appendMessage(user(`${tag}-user`));
+	manager.appendMessage(assistant(`${tag}-assistant`));
+	manager.appendCustomEntry("tool_execution_start", { toolCallId: `${tag}-call`, toolName: "bash" });
+	manager.appendMessage({
+		role: "toolResult",
+		toolCallId: `${tag}-call`,
+		toolName: "bash",
+		content: [{ type: "text", text: "hi" }],
 		isError: false,
 		timestamp: Date.now(),
-	};
+	});
 }
 
-function readJsonl(file: string): Array<Record<string, unknown>> {
-	return fs
-		.readFileSync(file, "utf8")
-		.trimEnd()
-		.split("\n")
-		.filter(Boolean)
-		.map(line => JSON.parse(line) as Record<string, unknown>)
-		.filter(entry => entry.type !== "title");
+type RawEntry = { type: string; customType?: string; message?: { role: string; content: unknown } };
+
+function parseEntries(text: string): RawEntry[] {
+	return parseJsonlLenient<RawEntry>(text).filter(entry => entry.type !== "title");
 }
 
-function messageRole(entry: Record<string, unknown>): string | undefined {
-	const message = entry.message;
-	if (!message || typeof message !== "object") return undefined;
-	if (!("role" in message) || typeof message.role !== "string") return undefined;
-	return message.role;
+const readEntries = (file: string) => parseEntries(fs.readFileSync(file, "utf8"));
+
+function entryKind(entry: RawEntry): string {
+	if (entry.type === "message") return entry.message?.role ?? "message";
+	return entry.type === "custom" ? `custom:${entry.customType}` : entry.type;
 }
 
-function messageContent(entry: Record<string, unknown>): unknown {
-	const message = entry.message;
-	if (!message || typeof message !== "object") return undefined;
-	if (!("content" in message)) return undefined;
-	return message.content;
-}
+const readKinds = (file: string) => readEntries(file).map(entryKind);
 
-function entryKind(entry: Record<string, unknown>): string {
-	if (entry.type === "message") return messageRole(entry) ?? "message";
-	if (entry.type === "custom") {
-		return `custom:${typeof entry.customType === "string" ? entry.customType : ""}`;
-	}
-	return typeof entry.type === "string" ? entry.type : "unknown";
+function createFileSession(storage?: FileSessionStorage) {
+	const dir = TempDir.createSync("pi-immediate-persist-");
+	tempDirs.push(dir);
+	const cwd = dir.path();
+	const sessionDir = path.join(cwd, "sessions");
+	const manager = SessionManager.create(cwd, sessionDir, storage);
+	const sessionFile = manager.getSessionFile();
+	if (!sessionFile) throw new Error("Expected a persisted session file path");
+	return { cwd, sessionDir, manager, sessionFile };
 }
 
 describe("SessionManager JSONL software-crash durability", () => {
-	it("makes completed entries visible on disk without a microtask or flush", () => {
-		const cwd = makeTempDir("@pi-immediate-cwd-");
-		const sessionDir = path.join(cwd, "sessions");
-		const manager = SessionManager.create(cwd, sessionDir);
-		const sessionFile = manager.getSessionFile();
-		if (!sessionFile) throw new Error("Expected a persisted session file path");
+	it("puts completed entries on disk before append returns, so a crash snapshot reopens them", async () => {
+		const { cwd, manager, sessionFile } = createFileSession();
 
-		manager.appendMessage({ role: "user", content: "queued before assistant", timestamp: Date.now() });
+		manager.appendMessage(user("queued before assistant"));
 		expect(fs.existsSync(sessionFile)).toBe(false);
+		manager.appendMessage(assistant("hello"));
+		expect(readKinds(sessionFile)).toEqual(["session", "user", "assistant"]);
 
-		// First assistant materializes the file via the synchronous rewrite path.
-		manager.appendMessage(assistantMessage("hello"));
-		expect(fs.existsSync(sessionFile)).toBe(true);
+		// No flush, await, or microtask: a SIGKILL right after append must not drop these.
+		manager.appendMessage(user("written immediately"));
+		expect(readEntries(sessionFile)[3]?.message?.content).toBe("written immediately");
+		appendTurn(manager, "post");
+		expect(readKinds(sessionFile)).toEqual(["session", "user", "assistant", "user", ...TURN_KINDS]);
 
-		let entries = readJsonl(sessionFile);
-		expect(entries).toHaveLength(3);
-		expect(messageRole(entries[1] ?? {})).toBe("user");
-		expect(messageRole(entries[2] ?? {})).toBe("assistant");
-
-		// Hot-path appends must land in the OS page cache before the call returns.
-		// A software crash (SIGKILL / OOM / hard abort) after append and before the
-		// next event-loop turn must not drop them.
-		manager.appendMessage({ role: "user", content: "written immediately", timestamp: Date.now() });
-		entries = readJsonl(sessionFile);
-		expect(entries).toHaveLength(4);
-		expect(messageRole(entries[3] ?? {})).toBe("user");
-		expect(messageContent(entries[3] ?? {})).toBe("written immediately");
-
-		manager.appendMessage(assistantMessage("second turn"));
-		manager.appendCustomEntry("tool_execution_start", {
-			toolCallId: "call-1",
-			toolName: "bash",
-			args: { command: "echo hi" },
-		});
-		manager.appendMessage(toolResultMessage("call-1", "bash", "hi"));
-
-		entries = readJsonl(sessionFile);
-		expect(entries.map(entryKind)).toEqual([
-			"session",
-			"user",
-			"assistant",
-			"user",
-			"assistant",
-			"custom:tool_execution_start",
-			"toolResult",
-		]);
-	});
-
-	it("reopens post-checkpoint user/assistant/tool events after a crash-equivalent snapshot", async () => {
-		const cwd = makeTempDir("@pi-crash-reopen-cwd-");
-		const sessionDir = path.join(cwd, "sessions");
-		const manager = SessionManager.create(cwd, sessionDir);
-		const sessionFile = manager.getSessionFile();
-		if (!sessionFile) throw new Error("Expected a persisted session file path");
-
-		// Durable checkpoint: materialize, then snapshot bytes.
-		manager.appendMessage({ role: "user", content: "checkpoint user", timestamp: Date.now() });
-		manager.appendMessage(assistantMessage("checkpoint assistant"));
-		const checkpointBytes = fs.readFileSync(sessionFile);
-		const checkpointKinds = parseJsonlLenient<Record<string, unknown>>(checkpointBytes.toString("utf8"))
-			.filter(entry => entry.type !== "title")
-			.map(entryKind);
-		expect(checkpointKinds).toEqual(["session", "user", "assistant"]);
-
-		// Completed events after the checkpoint — no flushSync, no await, no close.
-		manager.appendMessage({ role: "user", content: "post-checkpoint user", timestamp: Date.now() });
-		manager.appendMessage(assistantMessage("post-checkpoint assistant"));
-		manager.appendCustomEntry("tool_execution_start", {
-			toolCallId: "call-post",
-			toolName: "read",
-			args: { path: "README.md" },
-		});
-		manager.appendMessage(toolResultMessage("call-post", "read", "# readme"));
-
-		// Crash equivalent: only bytes already on disk survive. Copy without yielding
-		// to microtasks and reopen from that snapshot in a fresh manager.
 		const crashPath = path.join(cwd, "crashed-session.jsonl");
 		fs.writeFileSync(crashPath, fs.readFileSync(sessionFile));
-
 		const reopened = await SessionManager.open(crashPath);
-		const reopenedKinds = reopened.getEntries().map(entry => {
-			if (entry.type === "message") return entry.message.role;
-			if (entry.type === "custom") return `custom:${entry.customType}`;
-			return entry.type;
-		});
-		expect(reopenedKinds).toEqual([
-			"user",
-			"assistant",
-			"user",
-			"assistant",
-			"custom:tool_execution_start",
-			"toolResult",
-		]);
-
-		const postUser = reopened
-			.getEntries()
-			.find(
-				entry =>
-					entry.type === "message" &&
-					entry.message.role === "user" &&
-					entry.message.content === "post-checkpoint user",
-			);
-		expect(postUser).toBeDefined();
-		const toolResult = reopened
-			.getEntries()
-			.find(
-				entry =>
-					entry.type === "message" &&
-					entry.message.role === "toolResult" &&
-					entry.message.toolCallId === "call-post",
-			);
-		expect(toolResult).toBeDefined();
+		expect(
+			reopened.getEntries().map(entry => {
+				if (entry.type === "message") return entry.message.role;
+				return entry.type === "custom" ? `custom:${entry.customType}` : entry.type;
+			}),
+		).toEqual(["user", "assistant", "user", ...TURN_KINDS]);
 	});
 
 	it("rewrites a malformed resumed tail before appending another entry", async () => {
-		const cwd = makeTempDir("@pi-malformed-tail-cwd-");
-		const manager = SessionManager.create(cwd, path.join(cwd, "sessions"));
-		manager.appendMessage(assistantMessage("seed"));
-		const sessionFile = manager.getSessionFile();
-		if (!sessionFile) throw new Error("Expected session file");
+		const { manager, sessionFile } = createFileSession();
+		manager.appendMessage(assistant("seed"));
 		await manager.close();
 
 		fs.appendFileSync(sessionFile, '{"type":"message","id":"torn","message":{"role":"user","content":"lost');
 		const resumed = await SessionManager.open(sessionFile);
-		resumed.appendMessage({ role: "user", content: "after resume", timestamp: Date.now() });
+		resumed.appendMessage(user("after resume"));
 
-		const entries = readJsonl(sessionFile);
+		const entries = readEntries(sessionFile);
 		expect(entries.map(entryKind)).toEqual(["session", "assistant", "user"]);
-		expect(messageContent(entries[2] ?? {})).toBe("after resume");
+		expect(entries[2]?.message?.content).toBe("after resume");
 		await resumed.close();
 	});
 
 	it("rejects a corrupt session header without overwriting recoverable transcript bytes", async () => {
-		const cwd = makeTempDir("@pi-corrupt-header-cwd-");
+		const { cwd } = createFileSession();
 		const sessionFile = path.join(cwd, "corrupt-session.jsonl");
-		const original = [
-			"{broken header",
-			JSON.stringify({
-				type: "message",
-				id: "m1",
-				parentId: null,
-				timestamp: "2026-08-27T00:00:00.000Z",
-				message: { role: "user", content: "recover me", timestamp: 0 },
-			}),
-			"",
-		].join("\n");
+		const original = `{broken header\n${JSON.stringify({ type: "message", id: "m1", parentId: null, message: user("recover me") })}\n`;
 		fs.writeFileSync(sessionFile, original);
-		const originalBytes = fs.readFileSync(sessionFile);
 
 		await expect(SessionManager.open(sessionFile, undefined, undefined, { initialCwd: cwd })).rejects.toThrow(
 			"session header is missing or malformed",
 		);
-		expect(fs.readFileSync(sessionFile)).toEqual(originalBytes);
+		expect(fs.readFileSync(sessionFile, "utf8")).toBe(original);
 	});
 
-	it("keeps pre-assistant sessions out of history during shutdown", async () => {
-		const cwd = makeTempDir("@pi-empty-session-cwd-");
-		const sessionDir = path.join(cwd, "sessions");
-		const manager = SessionManager.create(cwd, sessionDir);
-		const sessionFile = manager.getSessionFile();
-		if (!sessionFile) throw new Error("Expected a persisted session file path");
+	it("keeps pre-assistant sessions out of history through flush and shutdown", async () => {
+		const { cwd, sessionDir, manager, sessionFile } = createFileSession();
+		const expectAbsent = async () => {
+			expect(fs.existsSync(sessionFile)).toBe(false);
+			expect(await SessionManager.list(cwd, sessionDir)).toHaveLength(0);
+		};
 
 		manager.flushSync();
 		await manager.close();
+		await expectAbsent();
 
-		expect(fs.existsSync(sessionFile)).toBe(false);
-		expect(await SessionManager.list(cwd, sessionDir)).toHaveLength(0);
-
-		manager.appendMessage({ role: "user", content: "queued before assistant", timestamp: Date.now() });
+		manager.appendMessage(user("queued before assistant"));
 		manager.flushSync();
-
-		expect(fs.existsSync(sessionFile)).toBe(false);
-		expect(await SessionManager.list(cwd, sessionDir)).toHaveLength(0);
+		await expectAbsent();
 	});
 
 	it("lets explicit rewrites materialize pre-assistant entries", async () => {
-		const cwd = makeTempDir("@pi-explicit-rewrite-cwd-");
-		const sessionDir = path.join(cwd, "sessions");
-		const manager = SessionManager.create(cwd, sessionDir);
-		const sessionFile = manager.getSessionFile();
-		if (!sessionFile) throw new Error("Expected a persisted session file path");
-
-		manager.appendMessage({ role: "user", content: "persist me", timestamp: Date.now() });
+		const { manager, sessionFile } = createFileSession();
+		manager.appendMessage(user("persist me"));
 		await manager.rewriteEntries();
 
-		expect(fs.existsSync(sessionFile)).toBe(true);
-		const entries = readJsonl(sessionFile);
-		expect(entries).toHaveLength(2);
-		expect(messageRole(entries[1] ?? {})).toBe("user");
-		expect(messageContent(entries[1] ?? {})).toBe("persist me");
+		const entries = readEntries(sessionFile);
+		expect(entries.map(entryKind)).toEqual(["session", "user"]);
+		expect(entries[1]?.message?.content).toBe("persist me");
 	});
 
 	it("makes fenced appends durable while an atomic rewrite is paused", async () => {
-		// H1: in-place atomic fence used to mark entries dirty and return without
-		// writing. A crash before the paused publish resumed lost every fenced
-		// completed event. Superseding with #rewriteSynchronously must put them
-		// on disk before append returns, and the abandoned atomic must not clobber.
+		// Regression: the in-place atomic fence once marked entries dirty without writing, so a crash before the
+		// paused publish resumed lost them; the abandoned atomic must also not clobber the superseding write.
 		class PausedRewriteStorage extends MemorySessionStorage {
 			readonly rewriteStarted = Promise.withResolvers<void>();
 			readonly allowRewrite = Promise.withResolvers<void>();
-			guardRejections = 0;
 
-			override async writeTextAtomic(
-				filePath: string,
-				content: string,
-				options?: WriteTextAtomicOptions,
-			): Promise<void> {
+			override async writeTextAtomic(filePath: string, content: string, options?: WriteTextAtomicOptions) {
 				this.rewriteStarted.resolve();
 				await this.allowRewrite.promise;
-				if (options?.commitGuard && !options.commitGuard()) {
-					this.guardRejections++;
-					return;
-				}
+				if (options?.commitGuard && !options.commitGuard()) return;
 				this.writeTextSync(filePath, content);
 			}
 		}
 
 		const storage = new PausedRewriteStorage();
 		const manager = SessionManager.create("/cwd", "/sessions", storage);
-		manager.appendMessage(assistantMessage("seed"));
+		manager.appendMessage(assistant("seed"));
 		await manager.flush();
-		manager.appendMessage({ role: "user", content: "checkpoint", timestamp: Date.now() });
+		manager.appendMessage(user("checkpoint"));
 		await manager.flush();
-
 		const sessionFile = manager.getSessionFile();
 		if (!sessionFile) throw new Error("Expected session file");
+		const storedKinds = async () => parseEntries(await storage.readText(sessionFile)).map(entryKind);
 
 		const rewrite = manager.rewriteEntries();
 		await storage.rewriteStarted.promise;
+		appendTurn(manager, "fenced");
 
-		manager.appendMessage({ role: "user", content: "fenced-user", timestamp: Date.now() });
-		manager.appendMessage(assistantMessage("fenced-assistant"));
-		manager.appendCustomEntry("tool_execution_start", {
-			toolCallId: "fenced-call",
-			toolName: "bash",
-		});
-		manager.appendMessage(toolResultMessage("fenced-call", "bash", "hi"));
-
-		// Crash-equivalent while the atomic is still paused: only storage bytes survive.
-		const crashKinds = parseJsonlLenient<Record<string, unknown>>(await storage.readText(sessionFile))
-			.filter(entry => entry.type !== "title")
-			.map(entryKind);
-		expect(crashKinds).toEqual([
-			"session",
-			"assistant",
-			"user",
-			"user",
-			"assistant",
-			"custom:tool_execution_start",
-			"toolResult",
-		]);
-
+		const expected = ["session", "assistant", "user", ...TURN_KINDS];
+		expect(await storedKinds()).toEqual(expected);
 		storage.allowRewrite.resolve();
 		await rewrite;
 		await manager.flush();
+		expect(await storedKinds()).toEqual(expected);
+	});
 
-		const afterKinds = parseJsonlLenient<Record<string, unknown>>(await storage.readText(sessionFile))
-			.filter(entry => entry.type !== "title")
-			.map(entryKind);
-		// Fenced events remain after the paused atomic settles (commitGuard may
-		// reject a stale body, or a superseding rewrite already owns the file).
-		expect(afterKinds).toEqual(crashKinds);
+	it("replaces a paused rewrite with a synchronous full write on file storage", async () => {
+		// Stores that defer publishes (SQL, Redis) wait for the rewrite instead; sql-session-storage-manager.test.ts.
+		const storage = new FileSessionStorage();
+		const { manager, sessionFile } = createFileSession(storage);
+		manager.appendMessage(assistant("seed"));
+		await manager.flush();
+
+		const rewriteStarted = Promise.withResolvers<void>();
+		const allowRewrite = Promise.withResolvers<void>();
+		const writeLinesAtomic = storage.writeLinesAtomic.bind(storage);
+		storage.writeLinesAtomic = async (filePath, lines, options) => {
+			rewriteStarted.resolve();
+			await allowRewrite.promise;
+			return writeLinesAtomic(filePath, lines, options);
+		};
+		const syncWrite = spyOn(storage, "writeLinesSync");
+
+		const rewrite = manager.rewriteEntries();
+		await rewriteStarted.promise;
+		manager.appendMessage(user("fenced-user"));
+		expect(syncWrite).toHaveBeenCalledTimes(1);
+		expect(readKinds(sessionFile)).toEqual(["session", "assistant", "user"]);
+		allowRewrite.resolve();
+		await rewrite;
+		await manager.flush();
+		expect(readKinds(sessionFile)).toEqual(["session", "assistant", "user"]);
 	});
 
 	it("alerts once and retries all in-memory entries after a transient write failure", () => {
-		const cwd = makeTempDir("@pi-write-fail-cwd-");
-		const sessionDir = path.join(cwd, "sessions");
-		const manager = SessionManager.create(cwd, sessionDir);
-		const sessionFile = manager.getSessionFile();
-		if (!sessionFile) throw new Error("Expected session file");
-
-		manager.appendMessage(assistantMessage("seed"));
-		manager.appendMessage({ role: "user", content: "ok-user", timestamp: Date.now() });
+		const { manager, sessionFile } = createFileSession();
+		manager.appendMessage(assistant("seed"));
+		manager.appendMessage(user("ok-user"));
 
 		const writeSpy = spyOn(fs, "writeSync").mockImplementation(() => {
 			throw Object.assign(new Error("ENOSPC: no space left on device"), { code: "ENOSPC" });
 		});
 		const failures: Error[] = [];
-		manager.onPersistenceError(error => {
-			failures.push(error);
-		});
-
+		manager.onPersistenceError(error => failures.push(error));
 		try {
-			expect(() =>
-				manager.appendMessage({ role: "user", content: "failed-user", timestamp: Date.now() }),
-			).not.toThrow();
+			manager.appendMessage(user("failed-user"));
 			expect(() => manager.flushSync()).toThrow("ENOSPC");
-			expect(failures).toHaveLength(1);
-
 			writeSpy.mockRestore();
-			expect(() =>
-				manager.appendMessage({ role: "user", content: "recovered-user", timestamp: Date.now() }),
-			).not.toThrow();
-			expect(() => manager.flushSync()).not.toThrow();
-
-			const users = readJsonl(sessionFile)
-				.filter(entry => entry.type === "message" && messageRole(entry) === "user")
-				.map(entry => messageContent(entry));
-			expect(users).toEqual(["ok-user", "failed-user", "recovered-user"]);
-			expect(failures).toHaveLength(1);
+			manager.appendMessage(user("recovered-user"));
+			manager.flushSync();
 		} finally {
 			writeSpy.mockRestore();
 		}
+
+		const users = readEntries(sessionFile)
+			.filter(entry => entry.message?.role === "user")
+			.map(entry => entry.message?.content);
+		expect(users).toEqual(["ok-user", "failed-user", "recovered-user"]);
+		expect(failures).toHaveLength(1);
 	});
 
-	it("reparents metadata children when durably discarding an entry", async () => {
-		const cwd = makeTempDir("@pi-discard-metadata-cwd-");
-		const sessionDir = path.join(cwd, "sessions");
-		const manager = SessionManager.create(cwd, sessionDir);
-		const sessionFile = manager.getSessionFile();
-		if (!sessionFile) throw new Error("Expected a persisted session file path");
+	describe("discardEntryDurably", () => {
+		async function discardAfter(appendChildren: (manager: SessionManager) => string) {
+			const { manager, sessionFile, sessionDir } = createFileSession();
+			const priorId = manager.appendMessage(assistant("prior turn"));
+			const discarded = assistant("");
+			const discardedId = manager.appendMessage(discarded);
+			const childId = appendChildren(manager);
+			const usageBefore = manager.getUsageStatistics();
+			await manager.discardEntryDurably(discardedId);
+			await manager.close();
+			const reloaded = await SessionManager.open(sessionFile, sessionDir);
+			const branch = reloaded.getBranch();
+			const marker = {
+				type: "branch_summary",
+				summary: "",
+				details: { kind: "discarded-entry-branch", discardedEntryId: discardedId },
+			};
+			return { reloaded, branch, priorId, discarded, discardedId, childId, usageBefore, marker };
+		}
 
-		const priorId = manager.appendMessage(assistantMessage("prior turn"));
-		const discardedId = manager.appendMessage(assistantMessage(""));
-		const serviceTierId = manager.appendServiceTierChange(null);
-		await manager.discardEntryDurably(discardedId);
-		await manager.close();
-
-		const reloaded = await SessionManager.open(sessionFile, sessionDir);
-		const branch = reloaded.getBranch();
-		expect(branch.some(entry => entry.id === discardedId)).toBe(false);
-		expect(branch).toContainEqual(expect.objectContaining({ id: serviceTierId, parentId: priorId }));
-		expect(branch.at(-1)).toMatchObject({
-			type: "branch_summary",
-			summary: "",
-			details: { kind: "discarded-entry-branch", discardedEntryId: discardedId },
-			parentId: serviceTierId,
+		it("reparents metadata children and keeps billed usage", async () => {
+			const r = await discardAfter(manager => manager.appendServiceTierChange(null));
+			expect(r.branch.some(entry => entry.id === r.discardedId || entry.type === "model_usage")).toBe(false);
+			expect(r.branch).toContainEqual(expect.objectContaining({ id: r.childId, parentId: r.priorId }));
+			expect(r.reloaded.getEntries()).toContainEqual(
+				expect.objectContaining({
+					type: "model_usage",
+					parentId: r.childId,
+					provider: r.discarded.provider,
+					model: r.discarded.model,
+					usage: r.discarded.usage,
+				}),
+			);
+			expect(r.branch.at(-1)).toMatchObject({ ...r.marker, parentId: r.childId });
+			expect(r.reloaded.getUsageStatistics()).toEqual(r.usageBefore);
+			await r.reloaded.close();
 		});
-		await reloaded.close();
-	});
 
-	it("persists a branch marker when a discarded entry has content children", async () => {
-		const cwd = makeTempDir("@pi-discard-content-cwd-");
-		const sessionDir = path.join(cwd, "sessions");
-		const manager = SessionManager.create(cwd, sessionDir);
-		const sessionFile = manager.getSessionFile();
-		if (!sessionFile) throw new Error("Expected a persisted session file path");
-
-		const priorId = manager.appendMessage(assistantMessage("prior turn"));
-		const discardedId = manager.appendMessage(assistantMessage(""));
-		const contentChildId = manager.appendMessage({
-			role: "user",
-			content: "preserve off branch",
-			timestamp: Date.now(),
+		it("keeps content children off-branch behind a branch marker", async () => {
+			const r = await discardAfter(manager => manager.appendMessage(user("preserve off branch")));
+			const ids = r.reloaded.getEntries().map(entry => entry.id);
+			expect(ids).toEqual(expect.arrayContaining([r.discardedId, r.childId]));
+			expect(r.branch.some(entry => entry.id === r.discardedId || entry.id === r.childId)).toBe(false);
+			expect(r.branch.at(-1)).toMatchObject({ ...r.marker, parentId: r.priorId });
+			await r.reloaded.close();
 		});
-		await manager.discardEntryDurably(discardedId);
-		await manager.close();
-
-		const reloaded = await SessionManager.open(sessionFile, sessionDir);
-		const branch = reloaded.getBranch();
-		expect(reloaded.getEntries()).toContainEqual(expect.objectContaining({ id: discardedId }));
-		expect(reloaded.getEntries()).toContainEqual(expect.objectContaining({ id: contentChildId }));
-		expect(branch.some(entry => entry.id === discardedId || entry.id === contentChildId)).toBe(false);
-		expect(branch.at(-1)).toMatchObject({
-			type: "branch_summary",
-			summary: "",
-			details: { kind: "discarded-entry-branch", discardedEntryId: discardedId },
-			parentId: priorId,
-		});
-		await reloaded.close();
 	});
 });

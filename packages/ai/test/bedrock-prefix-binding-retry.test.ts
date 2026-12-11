@@ -1,9 +1,16 @@
-import { describe, expect, it, vi } from "bun:test";
+import { afterEach, describe, expect, it, vi } from "bun:test";
 import { type } from "@oh-my-pi/omptype";
 import { streamBedrock } from "@oh-my-pi/pi-ai/providers/amazon-bedrock";
-import type { AssistantMessage, Context, Model, Tool } from "@oh-my-pi/pi-ai/types";
+import type { AssistantMessage, Context, FetchImpl, Model, Tool } from "@oh-my-pi/pi-ai/types";
+import { logger } from "@oh-my-pi/pi-utils";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
-import { bedrockHappyPathFrames, bedrockTestModel, withSkippedBedrockAuth } from "./helpers/bedrock-stream";
+import {
+	bedrockEvent,
+	bedrockHappyPathFrames,
+	bedrockTestModel,
+	withSkippedBedrockAuth,
+} from "./helpers/bedrock-stream";
+import { userMessage } from "./helpers/uai7";
 
 const PREFIX_BINDING_ERROR =
 	'messages.1.content.0: Invalid `signature` in `thinking` block. The block is bound to a different conversation. Remove the block, or set `thinking.block_binding.prefix_mismatch_behavior` to "drop_block". That setting requires the "thinking-binding-controls-2026-08-01" value in the "anthropic-beta" header. The "system" prompt differs from the one this block was created with.';
@@ -20,9 +27,9 @@ const target: Model<"bedrock-converse-stream"> = bedrockTestModel({
 	thinking: { mode: "anthropic-adaptive", efforts: [Effort.Medium], prefixBinding: false },
 });
 
-const boundTarget: Model<"bedrock-converse-stream"> = bedrockTestModel({
-	id: "global.anthropic.claude-opus-5-5",
-	name: "Claude Opus 5.5",
+const boundTarget = bedrockTestModel({
+	id: target.id,
+	name: target.name,
 	reasoning: true,
 	thinking: { mode: "anthropic-adaptive", efforts: [Effort.Medium], prefixBinding: true },
 });
@@ -31,7 +38,7 @@ const tools: Tool[] = [{ name: "read", description: "Read a file", parameters: t
 
 const context: Context = {
 	messages: [
-		{ role: "user", content: "Read notes.txt.", timestamp: 0 },
+		userMessage("Read notes.txt."),
 		{
 			role: "assistant",
 			content: [
@@ -61,7 +68,7 @@ const context: Context = {
 			isError: false,
 			timestamp: 2,
 		},
-		{ role: "user", content: "Summarize it.", timestamp: 3 },
+		userMessage("Summarize it.", 3),
 	],
 	tools,
 };
@@ -72,8 +79,7 @@ function readRequest(init?: RequestInit): CapturedRequest {
 	return JSON.parse(json) as CapturedRequest;
 }
 
-function eventStreamResponse(): Response {
-	const frames = bedrockHappyPathFrames();
+function eventStreamResponse(frames = bedrockHappyPathFrames()): Response {
 	let index = 0;
 	return new Response(
 		new ReadableStream<Uint8Array>({
@@ -86,30 +92,38 @@ function eventStreamResponse(): Response {
 	);
 }
 
-function mockedFetch(reply: (requestIndex: number) => Response) {
+async function run(
+	reply: (requestIndex: number) => Response,
+	model = target,
+	options: Parameters<typeof streamBedrock>[2] = {},
+) {
 	const requests: CapturedRequest[] = [];
-	const fetch = vi.fn(async (_input: string | URL | Request, init?: RequestInit) => {
+	const fetch: FetchImpl = async (_input, init) => {
 		const requestIndex = requests.length;
 		requests.push(readRequest(init));
 		return reply(requestIndex);
-	}) as unknown as typeof globalThis.fetch;
-	return { fetch, requests };
+	};
+	let result: AssistantMessage | undefined;
+	await withSkippedBedrockAuth(async () => {
+		result = await streamBedrock(model, context, {
+			fetch,
+			maxTokens: 64,
+			reasoning: Effort.Medium,
+			...options,
+		}).result();
+	});
+	return { requests, result };
 }
 
-describe("Bedrock signed-thinking prefix mismatch recovery", () => {
-	it("retries without replayed reasoning while preserving tool history", async () => {
-		const { fetch, requests } = mockedFetch(requestIndex =>
-			requestIndex === 0 ? new Response(PREFIX_BINDING_ERROR, { status: 400 }) : eventStreamResponse(),
-		);
-		let result: AssistantMessage | undefined;
+const prefixError = () => new Response(PREFIX_BINDING_ERROR, { status: 400 });
 
-		await withSkippedBedrockAuth(async () => {
-			result = await streamBedrock(target, context, {
-				fetch,
-				maxTokens: 64,
-				reasoning: Effort.Medium,
-			}).result();
-		});
+describe("Bedrock signed-thinking prefix mismatch recovery", () => {
+	afterEach(() => {
+		vi.restoreAllMocks();
+	});
+
+	it("retries without replayed reasoning while preserving tool history", async () => {
+		const { result, requests } = await run(index => (index === 0 ? prefixError() : eventStreamResponse()));
 
 		expect(requests).toHaveLength(2);
 		const firstAssistant = requests[0]?.messages.find(message => message.role === "assistant");
@@ -145,60 +159,55 @@ describe("Bedrock signed-thinking prefix mismatch recovery", () => {
 		expect(result?.stopReason).toBe("stop");
 	});
 
-	it("does not retry a different Bedrock validation error", async () => {
-		const { fetch, requests } = mockedFetch(
-			() => new Response("ValidationException: invalid request setting", { status: 400 }),
-		);
-		let result: AssistantMessage | undefined;
-
-		await withSkippedBedrockAuth(async () => {
-			result = await streamBedrock(target, context, {
-				fetch,
-				maxTokens: 64,
-				reasoning: Effort.Medium,
-			}).result();
-		});
-
-		expect(requests).toHaveLength(1);
+	it.each([
+		[
+			"does not retry an unrelated validation error",
+			"ValidationException: invalid request setting",
+			1,
+			"invalid request setting",
+		],
+		[
+			"surfaces a repeated prefix-binding error after one retry",
+			PREFIX_BINDING_ERROR,
+			2,
+			"bound to a different conversation",
+		],
+	] as const)("%s", async (_name, body, attempts, message) => {
+		const { result, requests } = await run(() => new Response(body, { status: 400 }));
+		expect(requests).toHaveLength(attempts);
 		expect(result?.stopReason).toBe("error");
-		expect(result?.errorMessage).toContain("ValidationException: invalid request setting");
+		expect(result?.errorMessage).toContain(message);
 	});
 
-	it("surfaces a repeated prefix-binding error after one retry", async () => {
-		const { fetch, requests } = mockedFetch(() => new Response(PREFIX_BINDING_ERROR, { status: 400 }));
-		let result: AssistantMessage | undefined;
-
-		await withSkippedBedrockAuth(async () => {
-			result = await streamBedrock(target, context, {
-				fetch,
-				maxTokens: 64,
-				reasoning: Effort.Medium,
-			}).result();
-		});
-
-		expect(requests).toHaveLength(2);
-		expect(result?.stopReason).toBe("error");
-		expect(result?.errorMessage).toContain("bound to a different conversation");
-	});
-
-	it("keeps the prefix-binding 400 when the caller asked mismatches to fail", async () => {
-		const { fetch, requests } = mockedFetch(() => new Response(PREFIX_BINDING_ERROR, { status: 400 }));
-		let result: AssistantMessage | undefined;
-
-		await withSkippedBedrockAuth(async () => {
-			result = await streamBedrock(boundTarget, context, {
-				fetch,
-				maxTokens: 64,
-				reasoning: Effort.Medium,
-				anthropicPrefixMismatchBehavior: "error",
-			}).result();
-		});
-
+	it("does not retry when the caller configured prefix mismatches to fail", async () => {
+		const { result, requests } = await run(prefixError, boundTarget, { anthropicPrefixMismatchBehavior: "error" });
 		expect(requests).toHaveLength(1);
 		expect(requests[0]?.additionalModelRequestFields?.thinking?.block_binding).toEqual({
 			prefix_mismatch_behavior: "error",
 		});
 		expect(result?.stopReason).toBe("error");
 		expect(result?.errorMessage).toContain("bound to a different conversation");
+	});
+
+	it("warns once with the count when the API drops several thinking blocks", async () => {
+		const dropped = ["messages.1.content.0", "messages.1.content.1"].map(path => ({
+			type: "thinking_dropped",
+			path,
+			reason: "prefix_binding_mismatch",
+		}));
+		const frames = bedrockHappyPathFrames();
+		frames[3] = bedrockEvent(
+			"messageStop",
+			JSON.stringify({ stopReason: "end_turn", additionalModelResponseFields: { input_transformations: dropped } }),
+		);
+		const warn = vi.spyOn(logger, "warn");
+		const { result } = await run(() => eventStreamResponse(frames), boundTarget);
+
+		expect(result?.inputTransformations).toEqual(dropped);
+		const dropWarnings = warn.mock.calls.filter(
+			([message]) => message === "bedrock: dropped thinking block after conversation prefix changed",
+		);
+		expect(dropWarnings).toHaveLength(1);
+		expect(dropWarnings[0]?.[1]).toMatchObject({ count: 2, path: "messages.1.content.0" });
 	});
 });

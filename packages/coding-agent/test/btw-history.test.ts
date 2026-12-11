@@ -1,78 +1,91 @@
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import { type BtwHistoryRecord, BtwHistoryStore, getBtwCopyText } from "@oh-my-pi/pi-coding-agent/session/btw-history";
+import { scheduler } from "node:timers/promises";
+import {
+	type BtwHistoryRecord,
+	BtwHistoryStore,
+	type BtwHistoryTurn,
+	getBtwCopyText,
+} from "@oh-my-pi/pi-coding-agent/session/btw-history";
 import { acquireFileLock, withFileLock } from "@oh-my-pi/pi-utils";
+
+const MAX_DATE = 8.64e15;
+const READ_FAILURE = "Failed to read BTW history";
+const CONFLICT = "BTW history conflict";
+
+function record(id: string, overrides: Partial<BtwHistoryRecord> = {}): BtwHistoryRecord {
+	return {
+		id,
+		question: `Question ${id}`,
+		answer: `Answer ${id}`,
+		status: "complete",
+		createdAt: 1,
+		updatedAt: 2,
+		leafId: "main-leaf",
+		...overrides,
+	};
+}
+
+function turn(question: string, answer: string, status: BtwHistoryTurn["status"] = "complete", at = 3): BtwHistoryTurn {
+	return { question, answer, status, createdAt: at, updatedAt: at + 1 };
+}
 
 describe("BtwHistoryStore", () => {
 	let directory: string;
 	let artifactsDir: string;
+	let historyDir: string;
+	const open = (scope?: string) => BtwHistoryStore.open(artifactsDir, scope);
+	const reopen = async (scope?: string) => (await open(scope)).getRecords();
+	const entryPath = (id: string, ext = "json") => path.join(historyDir, `entry-${id}.${ext}`);
 
 	beforeEach(async () => {
 		directory = await fs.mkdtemp(path.join(os.tmpdir(), "omp-btw-history-"));
 		artifactsDir = path.join(directory, "session");
+		historyDir = path.join(artifactsDir, "btw-history");
 	});
 
 	afterEach(async () => {
+		vi.restoreAllMocks();
 		await fs.rm(directory, { recursive: true, force: true });
 	});
 
-	function record(id: string, overrides: Partial<BtwHistoryRecord> = {}): BtwHistoryRecord {
-		return {
-			id,
-			question: `Question ${id}`,
-			answer: `Answer ${id}`,
-			status: "complete",
-			createdAt: 1,
-			updatedAt: 2,
-			leafId: "main-leaf",
-			...overrides,
-		};
-	}
-
-	it("retains every entry after reopen without changing the main journal", async () => {
+	it("retains every entry after reopen, newest first, without changing the main journal", async () => {
 		const journalPath = `${artifactsDir}.jsonl`;
 		const journal = '{"type":"session","id":"session"}\n';
 		await Bun.write(journalPath, journal);
-		const store = await BtwHistoryStore.open(artifactsDir);
+		const store = await open();
 		const first = record("first");
 		const newerB = record("newer-b", { createdAt: 10, updatedAt: 11 });
 		const newerA = record("newer-a", { createdAt: 10, updatedAt: 12, status: "error", error: "Connection lost" });
-		await store.upsert(first);
-		await store.upsert(newerB);
-		await store.upsert(newerA);
+		for (const entry of [first, newerB, newerA]) await store.upsert(entry);
 		await store.upsert({ ...first, answer: "Revised answer", updatedAt: 20 });
 		await store.flush();
-
-		const reopened = await BtwHistoryStore.open(artifactsDir);
-		expect(reopened.getRecords()).toEqual([newerA, newerB, { ...first, answer: "Revised answer", updatedAt: 20 }]);
+		expect(await reopen()).toEqual([newerA, newerB, { ...first, answer: "Revised answer", updatedAt: 20 }]);
 		expect(await Bun.file(journalPath).text()).toBe(journal);
 	});
 
 	it("does not let a recovered view steal a live turn and preserves the owner's terminal answer", async () => {
-		const writer = await BtwHistoryStore.open(artifactsDir);
+		const writer = await open();
 		const running = record("running", { status: "running", answer: "Partial answer" });
 		await writer.upsert(running);
-		const recovered = await BtwHistoryStore.open(artifactsDir);
+		const recovered = await open();
 		const recoveredView = recovered.getRecords();
 		expect(recoveredView).toEqual([{ ...running, status: "interrupted" }]);
 
-		const followUp = {
-			question: "Continue the recovered topic",
-			answer: "",
-			status: "running" as const,
-			createdAt: 4,
-			updatedAt: 4,
-		};
+		const followUp = turn("Continue the recovered topic", "", "running");
+		// The writer holds the live turn's lease throughout; skip the backoff between lock attempts.
+		const backoff = vi.spyOn(scheduler, "wait").mockResolvedValue(undefined);
 		await expect(recovered.upsert({ ...recoveredView[0]!, followUps: [followUp] })).rejects.toThrow(
 			"Failed to acquire lock",
 		);
+		backoff.mockRestore();
 		expect(recovered.getRecords()).toBe(recoveredView);
 
 		const complete = { ...running, status: "complete" as const, answer: "Final answer", updatedAt: 3 };
 		await writer.upsert(complete);
-		const reopened = await BtwHistoryStore.open(artifactsDir);
+		const reopened = await open();
 		expect(reopened.getRecords()).toEqual([complete]);
 		await reopened.upsert({ ...complete, followUps: [followUp] });
 		const finished = {
@@ -80,105 +93,110 @@ describe("BtwHistoryStore", () => {
 			followUps: [{ ...followUp, status: "complete" as const, answer: "Next answer" }],
 		};
 		await reopened.upsert(finished);
-		expect((await BtwHistoryStore.open(artifactsDir)).getRecords()).toEqual([finished]);
-	}, 10_000);
+		expect(await reopen()).toEqual([finished]);
+	});
 
 	it("does not lose independent entries written by stores opened before either write", async () => {
-		const left = await BtwHistoryStore.open(artifactsDir);
-		const right = await BtwHistoryStore.open(artifactsDir);
+		const [left, right] = [await open(), await open()];
 		const first = record("left");
 		const second = record("right", { status: "cancelled", answer: "Partial cancelled answer" });
 		await Promise.all([left.upsert({ ...first, status: "running" }), right.upsert({ ...second, status: "running" })]);
 		await Promise.all([left.upsert(first), right.upsert(second)]);
 		await Promise.all([left.flush(), right.flush()]);
-		expect((await BtwHistoryStore.open(artifactsDir)).getRecords()).toEqual([first, second]);
+		expect(await reopen()).toEqual([first, second]);
 	});
 
 	it("rejects a colliding new topic instead of replacing another store's completed turn", async () => {
-		const owner = await BtwHistoryStore.open(artifactsDir);
-		const contender = await BtwHistoryStore.open(artifactsDir);
+		const [owner, contender] = [await open(), await open()];
 		const running = record("shared", { status: "running", answer: "Owner partial" });
 		await owner.upsert(running);
 		const attempted = contender.upsert({ ...running, question: "Different question" });
 		void attempted.catch(() => {});
 		const complete = { ...running, status: "complete" as const, answer: "Owner answer" };
 		await owner.upsert(complete);
-		await expect(attempted).rejects.toThrow("BTW history conflict");
-		await expect(contender.retry({ ...running, status: "complete" })).rejects.toThrow("BTW history conflict");
-		await expect(contender.flush()).rejects.toThrow("BTW history conflict");
+		await expect(attempted).rejects.toThrow(CONFLICT);
+		await expect(contender.retry({ ...running, status: "complete" })).rejects.toThrow(CONFLICT);
+		await expect(contender.flush()).rejects.toThrow(CONFLICT);
 		expect(contender.getRecords()).toEqual([]);
-		expect((await BtwHistoryStore.open(artifactsDir)).getRecords()).toEqual([complete]);
+		expect(await reopen()).toEqual([complete]);
 	});
 
 	it("rejects causal follow-ups from a stale store after another store commits", async () => {
-		const owner = await BtwHistoryStore.open(artifactsDir);
+		const owner = await open();
 		const original = record("topic");
 		await owner.upsert(original);
-		const stale = await BtwHistoryStore.open(artifactsDir);
+		const stale = await open();
 		const staleView = stale.getRecords();
-		const followUp = {
-			question: "Owner follow-up",
-			answer: "Owner continuation",
-			status: "complete" as const,
-			createdAt: 3,
-			updatedAt: 4,
-		};
+		const followUp = turn("Owner follow-up", "Owner continuation");
 		const committed = { ...original, followUps: [followUp] };
 		await owner.upsert(committed);
 		await expect(
 			stale.upsert({ ...staleView[0]!, followUps: [{ ...followUp, question: "Stale follow-up" }] }),
-		).rejects.toThrow("BTW history conflict");
-		await expect(stale.retry({ ...original, answer: "Stale terminal answer" })).rejects.toThrow(
-			"BTW history conflict",
-		);
-		await expect(stale.flush()).rejects.toThrow("BTW history conflict");
+		).rejects.toThrow(CONFLICT);
+		await expect(stale.retry({ ...original, answer: "Stale terminal answer" })).rejects.toThrow(CONFLICT);
+		await expect(stale.flush()).rejects.toThrow(CONFLICT);
 		expect(stale.getRecords()).toBe(staleView);
-		expect((await BtwHistoryStore.open(artifactsDir)).getRecords()).toEqual([committed]);
+		expect(await reopen()).toEqual([committed]);
 	});
 
 	it("appends to a crash-recovered record using the original raw revision after ownership releases", async () => {
-		const filePath = path.join(artifactsDir, "btw-history", "entry-crashed.json");
-		await fs.mkdir(path.dirname(filePath), { recursive: true });
+		const filePath = entryPath("crashed");
+		await fs.mkdir(historyDir, { recursive: true });
 		const lease = await acquireFileLock(filePath);
 		let recovered: BtwHistoryStore;
-		const running = record("crashed", { status: "running", answer: "Crash partial" });
 		try {
-			await Bun.write(filePath, JSON.stringify(running, null, 2));
-			recovered = await BtwHistoryStore.open(artifactsDir);
+			await Bun.write(filePath, JSON.stringify(record("crashed", { status: "running" }), null, 2));
+			recovered = await open();
 			expect(recovered.getRecords()[0]?.status).toBe("interrupted");
 		} finally {
 			lease.release();
 		}
 		const continued = {
 			...recovered.getRecords()[0]!,
-			followUps: [
-				{
-					question: "Resume after the crash",
-					answer: "Recovered continuation",
-					status: "complete" as const,
-					createdAt: 3,
-					updatedAt: 4,
-				},
-			],
+			followUps: [turn("Resume after the crash", "Recovered continuation")],
 		};
 		await recovered.upsert(continued);
-		expect((await BtwHistoryStore.open(artifactsDir)).getRecords()).toEqual([continued]);
+		expect(await reopen()).toEqual([continued]);
 	});
 
 	it("does not resurrect a deleted record from a stale store", async () => {
-		const store = await BtwHistoryStore.open(artifactsDir);
+		const store = await open();
 		const saved = record("deleted");
 		await store.upsert(saved);
 		const oldView = store.getRecords();
-		const filePath = path.join(artifactsDir, "btw-history", "entry-deleted.json");
-		await withFileLock(filePath, () => fs.rm(filePath));
-		await expect(store.upsert({ ...saved, answer: "Resurrected" })).rejects.toThrow("BTW history conflict");
+		await withFileLock(entryPath("deleted"), () => fs.rm(entryPath("deleted")));
+		await expect(store.upsert({ ...saved, answer: "Resurrected" })).rejects.toThrow(CONFLICT);
 		expect(store.getRecords()).toBe(oldView);
-		expect(await Bun.file(filePath).exists()).toBe(false);
+		expect(await Bun.file(entryPath("deleted")).exists()).toBe(false);
+	});
+
+	it("keeps a titled topic's heading in a sidecar so the record JSON stays readable by older builds", async () => {
+		const store = await open();
+		const titled = record("titled", { question: "Expanded /sitrep template", title: "/sitrep the migration" });
+		await store.upsert(titled);
+		const revised = { ...titled, answer: "Revised answer", updatedAt: 3 };
+		await store.upsert(revised);
+		const { title: _title, ...fields } = revised;
+		expect(await Bun.file(entryPath("titled")).json()).toEqual(fields);
+		expect(await Bun.file(entryPath("titled", "title")).text()).toBe("/sitrep the migration");
+		expect(await reopen()).toEqual([revised]);
+	});
+
+	it("ignores orphaned, unreadable, and leftover title sidecars", async () => {
+		await fs.mkdir(entryPath("unreadable", "title"), { recursive: true });
+		await Bun.write(entryPath("unreadable"), JSON.stringify(record("unreadable")));
+		await Bun.write(entryPath("orphan", "title"), "/orphan");
+		await Bun.write(entryPath("reused", "title"), "/stale");
+		const store = await open();
+		expect(store.getRecords()).toEqual([record("unreadable")]);
+		// A new topic must not inherit a vanished record's sidecar.
+		await store.upsert(record("reused"));
+		expect(await Bun.file(entryPath("reused", "title")).exists()).toBe(false);
+		expect(await reopen()).toEqual([record("reused"), record("unreadable")]);
 	});
 
 	it("captures streaming snapshots before queued writes and keeps old views stable", async () => {
-		const store = await BtwHistoryStore.open(artifactsDir);
+		const store = await open();
 		const streaming = record("streaming", { status: "running", answer: "Captured partial" });
 		const pending = store.upsert(streaming);
 		expect(store.getRecords()).toEqual([]);
@@ -186,29 +204,22 @@ describe("BtwHistoryStore", () => {
 		streaming.status = "complete";
 		await pending;
 		const oldView = store.getRecords();
-		expect((await BtwHistoryStore.open(artifactsDir)).getRecords()[0]).toEqual({
-			...streaming,
-			answer: "Captured partial",
-			status: "interrupted",
-		});
-
+		expect((await reopen())[0]).toEqual({ ...streaming, answer: "Captured partial", status: "interrupted" });
 		await store.upsert(streaming);
-		expect(oldView[0]?.answer).toBe("Captured partial");
-		expect(oldView[0]?.status).toBe("running");
-		expect((await BtwHistoryStore.open(artifactsDir)).getRecords()).toEqual([streaming]);
+		expect(oldView[0]).toMatchObject({ answer: "Captured partial", status: "running" });
+		expect(await reopen()).toEqual([streaming]);
 	});
 
 	it("keeps the committed snapshot visible while an update waits for the topic lock", async () => {
-		const store = await BtwHistoryStore.open(artifactsDir);
+		const store = await open();
 		const saved = record("topic");
 		await store.upsert(saved);
 		const oldView = store.getRecords();
-		const filePath = path.join(artifactsDir, "btw-history", "entry-topic.json");
 		let writing: Promise<void> | undefined;
-		await withFileLock(filePath, async () => {
+		await withFileLock(entryPath("topic"), async () => {
 			writing = store.upsert({ ...saved, answer: "Committed later" });
 			expect(store.getRecords()).toBe(oldView);
-			expect(await Bun.file(filePath).json()).toEqual(saved);
+			expect(await Bun.file(entryPath("topic")).json()).toEqual(saved);
 		});
 		await writing;
 		expect(oldView).toEqual([saved]);
@@ -229,25 +240,17 @@ describe("BtwHistoryStore", () => {
 	});
 
 	it("snapshots nested follow-ups and recovers only unfinished turns", async () => {
-		const store = await BtwHistoryStore.open(artifactsDir);
-		const followUp = {
-			question: "Continue this topic",
-			answer: "Partial",
-			status: "running" as const,
-			createdAt: 3,
-			updatedAt: 4,
-		};
+		const store = await open();
+		const followUp = turn("Continue this topic", "Partial", "running");
 		const topic = record("topic", { followUps: [followUp] });
 		const writing = store.upsert(topic);
 		followUp.answer = "Uncheckpointed";
 		await writing;
 		expect(store.getRecords()[0]?.followUps?.[0]?.answer).toBe("Partial");
-		const recovered = (await BtwHistoryStore.open(artifactsDir)).getRecords()[0]!;
-		expect(recovered.status).toBe("complete");
-		expect(recovered.answer).toBe("Answer topic");
-		expect(recovered.followUps).toEqual([{ ...followUp, answer: "Partial", status: "interrupted" }]);
-		const raw = await Bun.file(path.join(artifactsDir, "btw-history", "entry-topic.json")).json();
-		expect(raw.followUps[0].status).toBe("running");
+		const [recovered] = await reopen();
+		expect(recovered).toMatchObject({ status: "complete", answer: "Answer topic" });
+		expect(recovered?.followUps).toEqual([{ ...followUp, answer: "Partial", status: "interrupted" }]);
+		expect((await Bun.file(entryPath("topic")).json()).followUps[0].status).toBe("running");
 		await store.upsert({ ...topic, followUps: [{ ...followUp, status: "complete" }] });
 	});
 
@@ -255,87 +258,67 @@ describe("BtwHistoryStore", () => {
 		const topic = record("copy", {
 			answer: "  Root answer\n",
 			followUps: [
-				{ question: "Answered", answer: "\n Follow-up answer \n", status: "complete", createdAt: 3, updatedAt: 4 },
-				{ question: "Unanswered", answer: " \t\n", status: "cancelled", createdAt: 5, updatedAt: 6 },
-				{ question: "Still running", answer: "", status: "running", createdAt: 7, updatedAt: 7 },
+				turn("Answered", "\n Follow-up answer \n"),
+				turn("Unanswered", " \t\n", "cancelled", 5),
+				turn("Still running", "", "running", 7),
 			],
 		});
+		const unanswered = topic.followUps!.slice(1);
 		expect(getBtwCopyText(topic)).toBe("\n Follow-up answer \n");
-		expect(getBtwCopyText({ ...topic, followUps: topic.followUps!.slice(1) })).toBe("  Root answer\n");
-		expect(getBtwCopyText({ ...topic, answer: "\t", followUps: topic.followUps!.slice(1) })).toBeUndefined();
+		expect(getBtwCopyText({ ...topic, followUps: unanswered })).toBe("  Root answer\n");
+		expect(getBtwCopyText({ ...topic, answer: "\t", followUps: unanswered })).toBeUndefined();
 	});
 
-	it("surfaces malformed JSON without replacing any saved bytes", async () => {
-		const store = await BtwHistoryStore.open(artifactsDir);
+	it("surfaces malformed records without replacing any saved bytes", async () => {
+		const store = await open();
 		await store.upsert(record("valid", { status: "running" }));
-		const corruptPath = path.join(artifactsDir, "btw-history", "entry-corrupt.json");
-		const invalid = '{"id":"corrupt",';
-		await Bun.write(corruptPath, invalid);
-		const validPath = path.join(artifactsDir, "btw-history", "entry-valid.json");
-		const validBefore = await Bun.file(validPath).text();
-
-		await expect(BtwHistoryStore.open(artifactsDir)).rejects.toThrow("Failed to read BTW history");
-		expect(await Bun.file(corruptPath).text()).toBe(invalid);
-		expect(await Bun.file(validPath).text()).toBe(validBefore);
-		await store.upsert(record("valid"));
-	});
-
-	it("rejects unknown fields, invalid status, nonfinite timestamps, and mismatched identities", async () => {
-		const historyDir = path.join(artifactsDir, "btw-history");
-		await fs.mkdir(historyDir, { recursive: true });
-		const filePath = path.join(historyDir, "entry-record.json");
+		const validBefore = await Bun.file(entryPath("valid")).text();
 		const malformed = [
+			'{"id":"record",',
 			JSON.stringify({ ...record("record"), injectedContext: "must not persist" }),
 			JSON.stringify({ ...record("record"), status: "queued" }),
 			JSON.stringify(record("record")).replace('"createdAt":1', '"createdAt":1e999'),
 			JSON.stringify(record("different-id")),
 		];
 		for (const content of malformed) {
-			await Bun.write(filePath, content);
-			await expect(BtwHistoryStore.open(artifactsDir)).rejects.toThrow("Failed to read BTW history");
-			expect(await Bun.file(filePath).text()).toBe(content);
+			await Bun.write(entryPath("record"), content);
+			await expect(open()).rejects.toThrow(READ_FAILURE);
+			expect(await Bun.file(entryPath("record")).text()).toBe(content);
 		}
+		expect(await Bun.file(entryPath("valid")).text()).toBe(validBefore);
+		await store.upsert(record("valid"));
 	});
 
 	it.each([
-		["root", "createdAt"],
-		["root", "updatedAt"],
-		["follow-up", "createdAt"],
-		["follow-up", "updatedAt"],
-	] as const)("rejects an out-of-range %s %s before publishing or loading history", async (scope, field) => {
+		["root createdAt", { createdAt: MAX_DATE + 1 }],
+		["root updatedAt", { updatedAt: MAX_DATE + 1 }],
+		["follow-up createdAt", { followUps: [{ ...turn("Follow-up", "Answer"), createdAt: MAX_DATE + 1 }] }],
+		["follow-up updatedAt", { followUps: [{ ...turn("Follow-up", "Answer"), updatedAt: MAX_DATE + 1 }] }],
+	])("rejects an out-of-range %s before publishing or loading history", async (_name, overrides) => {
 		const original = record("range");
-		const turn = { question: "Follow-up", answer: "Answer", status: "complete" as const, createdAt: 1, updatedAt: 2 };
-		const invalid =
-			scope === "root"
-				? { ...original, [field]: 8.64e15 + 1 }
-				: { ...original, followUps: [{ ...turn, [field]: 8.64e15 + 1 }] };
-		const store = await BtwHistoryStore.open(artifactsDir);
+		const invalid = { ...original, ...overrides };
+		const store = await open();
 		await store.upsert(original);
 		await expect(store.upsert(invalid)).rejects.toThrow("Invalid BTW history record");
-		expect((await BtwHistoryStore.open(artifactsDir)).getRecords()).toEqual([original]);
-
-		const filePath = path.join(artifactsDir, "btw-history", "entry-range.json");
+		expect(await reopen()).toEqual([original]);
 		const bytes = JSON.stringify(invalid);
-		await Bun.write(filePath, bytes);
-		await expect(BtwHistoryStore.open(artifactsDir)).rejects.toThrow("Invalid BTW history record");
-		expect(await Bun.file(filePath).text()).toBe(bytes);
+		await Bun.write(entryPath("range"), bytes);
+		await expect(open()).rejects.toThrow("Invalid BTW history record");
+		expect(await Bun.file(entryPath("range")).text()).toBe(bytes);
 	});
 
 	it("preserves the inclusive Date range boundaries across reopen", async () => {
-		const store = await BtwHistoryStore.open(artifactsDir);
 		const saved = record("range", {
 			createdAt: 0,
-			updatedAt: 8.64e15,
-			followUps: [
-				{ question: "Follow-up", answer: "Answer", status: "complete", createdAt: 8.64e15, updatedAt: 8.64e15 },
-			],
+			updatedAt: MAX_DATE,
+			followUps: [{ ...turn("Follow-up", "Answer"), createdAt: MAX_DATE, updatedAt: MAX_DATE }],
 		});
-		await store.upsert(saved);
-		expect((await BtwHistoryStore.open(artifactsDir)).getRecords()).toEqual([saved]);
+		await (await open()).upsert(saved);
+		expect(await reopen()).toEqual([saved]);
 	});
 
 	it("rejects traversal ids before creating files or accepting the record", async () => {
-		const store = await BtwHistoryStore.open(artifactsDir);
+		const store = await open();
 		await expect(store.upsert(record("../../outside"))).rejects.toThrow("Invalid BTW history record id");
 		expect(store.getRecords()).toEqual([]);
 		expect(await fs.readdir(directory)).toEqual([]);
@@ -343,22 +326,17 @@ describe("BtwHistoryStore", () => {
 
 	it("keeps unsafe scope ids inside the scoped history root and isolated from main and siblings", async () => {
 		// Unhashed, these would resolve to the sibling `worker` scope and outside the artifacts directory.
-		const unsafeScopes = ["../sessions/worker", "../../escape"];
-		for (const scope of unsafeScopes) {
-			const store = await BtwHistoryStore.open(artifactsDir, scope);
-			await store.upsert(record(`topic-${unsafeScopes.indexOf(scope)}`));
+		const scopes = ["../sessions/worker", "../../escape", "worker"];
+		const ids = ["topic-0", "topic-1", "sibling"];
+		for (const [index, scope] of scopes.entries()) {
+			const store = await open(scope);
+			await store.upsert(record(ids[index]!));
 			await store.flush();
 		}
-		const sibling = await BtwHistoryStore.open(artifactsDir, "worker");
-		await sibling.upsert(record("sibling"));
-		await sibling.flush();
+		expect(await reopen()).toEqual([]);
+		for (const [index, scope] of scopes.entries()) expect(await reopen(scope)).toEqual([record(ids[index]!)]);
 
-		expect((await BtwHistoryStore.open(artifactsDir)).getRecords()).toEqual([]);
-		expect((await BtwHistoryStore.open(artifactsDir, "worker")).getRecords()).toEqual([record("sibling")]);
-		expect((await BtwHistoryStore.open(artifactsDir, unsafeScopes[0])).getRecords()).toEqual([record("topic-0")]);
-		expect((await BtwHistoryStore.open(artifactsDir, unsafeScopes[1])).getRecords()).toEqual([record("topic-1")]);
-
-		const scopedRoot = path.join(artifactsDir, "btw-history", "sessions");
+		const scopedRoot = path.join(historyDir, "sessions");
 		const files = (await fs.readdir(directory, { recursive: true, withFileTypes: true }))
 			.filter(entry => entry.isFile())
 			.map(entry => path.relative(scopedRoot, path.join(entry.parentPath, entry.name)));
@@ -373,44 +351,36 @@ describe("BtwHistoryStore", () => {
 	});
 
 	it("retains write failures through flush and refuses to overwrite later corruption", async () => {
-		const store = await BtwHistoryStore.open(artifactsDir);
+		const store = await open();
 		const saved = record("saved", { status: "running" });
 		await store.upsert(saved);
-		const filePath = path.join(artifactsDir, "btw-history", "entry-saved.json");
+		const filePath = entryPath("saved");
 		const savedBytes = await Bun.file(filePath).text();
 		await Bun.write(filePath, "broken");
-		await expect(store.upsert({ ...saved, answer: "Replacement" })).rejects.toThrow("Failed to read BTW history");
-		await expect(store.retry({ ...saved, answer: "Replacement" })).rejects.toThrow("Failed to read BTW history");
-		await expect(store.flush()).rejects.toThrow("Failed to read BTW history");
-		await expect(store.upsert(record("later"))).rejects.toThrow("Failed to read BTW history");
-		await expect(store.flush()).rejects.toThrow("Failed to read BTW history");
+		await expect(store.upsert({ ...saved, answer: "Replacement" })).rejects.toThrow(READ_FAILURE);
+		await expect(store.retry({ ...saved, answer: "Replacement" })).rejects.toThrow(READ_FAILURE);
+		await expect(store.flush()).rejects.toThrow(READ_FAILURE);
+		await expect(store.upsert(record("later"))).rejects.toThrow(READ_FAILURE);
 		expect(await Bun.file(filePath).text()).toBe("broken");
 		expect(store.getRecords()).toEqual([saved]);
-		expect((await fs.readdir(path.dirname(filePath))).filter(name => !name.endsWith(".lock"))).toEqual([
-			"entry-saved.json",
-		]);
-		await withFileLock(
-			filePath,
-			async () => {
-				await Bun.write(filePath, savedBytes);
-			},
-			{ retries: 1 },
-		);
-		await expect(store.flush()).rejects.toThrow("Failed to read BTW history");
+		expect((await fs.readdir(historyDir)).filter(name => !name.endsWith(".lock"))).toEqual(["entry-saved.json"]);
+		await withFileLock(filePath, () => Bun.write(filePath, savedBytes), { retries: 1 });
+		// Repairing the file does not clear the sticky failure; only an explicit retry does.
+		await expect(store.flush()).rejects.toThrow(READ_FAILURE);
 		const finished = { ...saved, answer: "Recovered after error", status: "complete" as const };
-		await expect(store.upsert(finished)).rejects.toThrow("Failed to read BTW history");
+		await expect(store.upsert(finished)).rejects.toThrow(READ_FAILURE);
 		await store.retry(finished);
 		await store.flush();
 		expect(store.getRecords()).toEqual([finished]);
-		expect((await BtwHistoryStore.open(artifactsDir)).getRecords()).toEqual([finished]);
+		expect(await reopen()).toEqual([finished]);
 	});
 
 	it("retries a terminal checkpoint after repairing the filesystem without publishing a failed snapshot", async () => {
-		const store = await BtwHistoryStore.open(artifactsDir);
+		const store = await open();
 		const running = record("topic", { status: "running", answer: "Checkpointed partial" });
 		await store.upsert(running);
 		const oldView = store.getRecords();
-		const filePath = path.join(artifactsDir, "btw-history", "entry-topic.json");
+		const filePath = entryPath("topic");
 		const backupPath = path.join(directory, "checkpoint-backup");
 		const savedBytes = await Bun.file(filePath).text();
 		await fs.rename(filePath, backupPath);
@@ -441,55 +411,47 @@ describe("BtwHistoryStore", () => {
 		await store.flush();
 		const committed = { ...terminal, answer: "Retained terminal answer" };
 		expect(store.getRecords()).toEqual([committed]);
-		expect((await BtwHistoryStore.open(artifactsDir)).getRecords()).toEqual([committed]);
+		expect(await reopen()).toEqual([committed]);
 		expect(oldView).toEqual([running]);
 	});
 
 	it("keeps a later failed retry sticky after an earlier retry succeeds", async () => {
-		const store = await BtwHistoryStore.open(artifactsDir);
+		const store = await open();
 		const saved = record("topic");
 		await store.upsert(saved);
-		const filePath = path.join(artifactsDir, "btw-history", "entry-topic.json");
+		const filePath = entryPath("topic");
 		const savedBytes = await Bun.file(filePath).text();
 		await Bun.write(filePath, "broken");
-		await expect(store.upsert({ ...saved, answer: "Failed checkpoint" })).rejects.toThrow(
-			"Failed to read BTW history",
-		);
+		await expect(store.upsert({ ...saved, answer: "Failed checkpoint" })).rejects.toThrow(READ_FAILURE);
 		await Bun.write(filePath, savedBytes);
-		const collisionPath = path.join(artifactsDir, "btw-history", "entry-collision.json");
 		const collisionBytes = JSON.stringify(record("collision", { answer: "Another writer's answer" }));
-		await Bun.write(collisionPath, collisionBytes);
+		await Bun.write(entryPath("collision"), collisionBytes);
 
 		const terminal = { ...saved, answer: "Retried checkpoint" };
 		const successful = store.retry(terminal);
-		const conflicting = store.retry(record("collision"));
-		const failedRetry = expect(conflicting).rejects.toThrow("BTW history conflict");
-		const failedFlush = expect(store.flush()).rejects.toThrow("BTW history conflict");
+		const failedRetry = expect(store.retry(record("collision"))).rejects.toThrow(CONFLICT);
+		const failedFlush = expect(store.flush()).rejects.toThrow(CONFLICT);
 		await successful;
 		await failedRetry;
 		await failedFlush;
-		await expect(store.upsert({ ...terminal, answer: "Must remain blocked" })).rejects.toThrow(
-			"BTW history conflict",
-		);
+		await expect(store.upsert({ ...terminal, answer: "Must remain blocked" })).rejects.toThrow(CONFLICT);
 		expect(store.getRecords()).toEqual([terminal]);
 		expect(await Bun.file(filePath).json()).toEqual(terminal);
-		expect(await Bun.file(collisionPath).text()).toBe(collisionBytes);
+		expect(await Bun.file(entryPath("collision")).text()).toBe(collisionBytes);
 	});
 
 	it("publishes private records and removes staged files after queued writes drain", async () => {
-		const store = await BtwHistoryStore.open(artifactsDir);
-		const first = store.upsert(record("first"));
-		const second = store.upsert(record("second"));
+		const store = await open();
+		const writes = [store.upsert(record("first")), store.upsert(record("second"))];
 		await store.flush();
-		await Promise.all([first, second]);
-		const historyDir = path.join(artifactsDir, "btw-history");
+		await Promise.all(writes);
 		expect((await fs.readdir(historyDir)).filter(name => !name.endsWith(".lock")).sort()).toEqual([
 			"entry-first.json",
 			"entry-second.json",
 		]);
 		if (process.platform !== "win32") {
 			expect((await fs.stat(historyDir)).mode & 0o777).toBe(0o700);
-			expect((await fs.stat(path.join(historyDir, "entry-first.json"))).mode & 0o777).toBe(0o600);
+			expect((await fs.stat(entryPath("first"))).mode & 0o777).toBe(0o600);
 		}
 	});
 });

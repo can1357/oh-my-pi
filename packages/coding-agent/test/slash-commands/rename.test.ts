@@ -1,11 +1,14 @@
-import { afterEach, describe, expect, it, vi } from "bun:test";
+import { afterEach, describe, expect, it, type Mock, vi } from "bun:test";
 import { Agent } from "@oh-my-pi/pi-agent-core";
+import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { CommandController } from "@oh-my-pi/pi-coding-agent/modes/controllers/command-controller";
+import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
+import type { SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { MemorySessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { executeAcpBuiltinSlashCommand } from "@oh-my-pi/pi-coding-agent/slash-commands/acp-builtins";
@@ -13,6 +16,7 @@ import { executeBuiltinSlashCommand } from "@oh-my-pi/pi-coding-agent/slash-comm
 import type { SlashCommandRuntime } from "@oh-my-pi/pi-coding-agent/slash-commands/types";
 import { DEFAULT_TINY_TITLE_LOCAL_MODEL_KEY } from "@oh-my-pi/pi-coding-agent/tiny/models";
 import { tinyTitleClient } from "@oh-my-pi/pi-coding-agent/tiny/title-client";
+import { cfgTitleIcons } from "@oh-my-pi/pi-coding-agent/utils/title-settings";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
 import { createInteractiveModeContext } from "../helpers/interactive-mode-context";
 
@@ -25,14 +29,27 @@ function createRuntime(
 	sessionManager = SessionManager.inMemory(),
 ) {
 	authStorage = createInMemoryAuthStorage();
+	authStorage.keys.setRuntime("anthropic", "test-key");
+	// Plain titles keep the rename lifecycle tests to one title request; the card tests opt in.
 	const settings = Settings.isolated({
 		"compaction.enabled": false,
+		"title.icons": "boring",
 		modelRoles: { tiny: `local/${DEFAULT_TINY_TITLE_LOCAL_MODEL_KEY}` },
 	});
 	const model = getBundledModel("anthropic", "claude-sonnet-4-5");
 	if (!model) throw new Error("Expected claude-sonnet-4-5 model to exist");
-	const agent = new Agent({ initialState: { model, systemPrompt: ["Test"], tools: [], messages: [] } });
-	session = new AgentSession({ agent, sessionManager, settings, modelRegistry: new ModelRegistry(authStorage) });
+	const agent = new Agent({
+		getApiKey: () => "test-key",
+		initialState: { model, systemPrompt: ["Test"], tools: [], messages: [] },
+		streamFn: createMockModel({ handler: { content: ["Looking at the cache."] } }).stream,
+	});
+	session = new AgentSession({
+		agent,
+		sessionManager,
+		settings,
+		modelRegistry: new ModelRegistry(authStorage),
+		autoTitle: true,
+	});
 	if (topic !== null) {
 		const message = { role: "user" as const, content: topic, timestamp: 1 };
 		agent.appendMessage(message);
@@ -51,7 +68,7 @@ function createRuntime(
 		session,
 		sessionManager,
 		settings,
-		editor: { setText: () => {}, addToHistory: () => {} },
+		composer: { setText: () => {}, addToHistory: () => {} },
 		showStatus: () => {},
 		showError: () => {},
 	});
@@ -77,6 +94,44 @@ function deferTitle() {
 	return { started, response, generate };
 }
 
+/** Runs `text` with its title request held open for `body`, then always lets the command settle. */
+async function whileTitlePending(
+	execute: (text: string) => Promise<unknown>,
+	text: string,
+	body: (title: {
+		response: PromiseWithResolvers<string | null>;
+		generate: Mock<typeof tinyTitleClient.generate>;
+		pending: Promise<unknown>;
+	}) => Promise<void>,
+) {
+	const title = deferTitle();
+	const pending = execute(text);
+	try {
+		// Also settles on a path that never asks for a title, so a regression fails instead of hanging.
+		await Promise.race([title.started.promise, pending]);
+		await body({ ...title, pending });
+	} finally {
+		title.response.resolve(null);
+		await pending;
+	}
+}
+
+/**
+ * A discarded title still ran on the local title model, so the request is journaled as its
+ * session's `model_usage`; nothing else is written, so the stale title never renames the session.
+ */
+function expectOnlyTitleUsageJournaled(sessionManager: SessionManager, before: SessionEntry[], reply: string) {
+	const after = sessionManager.getEntries();
+	expect(after.slice(0, before.length)).toEqual(before);
+	expect(after.slice(before.length)).toEqual([
+		expect.objectContaining({
+			type: "model_usage",
+			purpose: "title",
+			completion: expect.objectContaining({ reply }),
+		}),
+	]);
+}
+
 afterEach(async () => {
 	try {
 		await session?.dispose();
@@ -94,24 +149,21 @@ it("cancels title inference without applying or announcing a late rename", async
 	const controller = new AbortController();
 	runtime.signal = controller.signal;
 	const output = vi.spyOn(runtime, "output");
-	const { started, response, generate } = deferTitle();
-	const pending = execute("/rename");
-	try {
-		await Promise.race([started.promise, pending]);
+	await whileTitlePending(execute, "/rename", async ({ response, generate, pending }) => {
 		controller.abort();
 		expect(generate.mock.calls[0]?.[2]?.signal?.aborted).toBe(true);
 		response.resolve("Late cancelled title");
 		await pending;
 		expect(session.sessionName).toBe("Keep this title");
 		expect(output).not.toHaveBeenCalled();
-	} finally {
-		response.resolve(null);
-		await pending;
-	}
+	});
 });
 
 for (const mode of ["TUI", "headless"] as const) {
 	describe(`/rename (${mode})`, () => {
+		const outputSpy = ({ ctx, runtime }: { ctx: InteractiveModeContext; runtime: SlashCommandRuntime }) =>
+			mode === "TUI" ? vi.spyOn(ctx, "showStatus") : vi.spyOn(runtime, "output");
+
 		it("replaces a manual title from conversation context and protects the result from automatic titles", async () => {
 			const { session, sessionManager, execute } = createRuntime(mode);
 			await sessionManager.setSessionName("Old manually chosen title", "user");
@@ -121,44 +173,89 @@ for (const mode of ["TUI", "headless"] as const) {
 
 			expect(session.sessionName).toBe("Cache invalidation repair");
 			expect(generate).toHaveBeenCalledTimes(1);
-			const context = generate.mock.calls[0]?.[1];
-			expect(context).toContain("Repair cache invalidation after writes");
+			expect(generate.mock.calls[0]?.[1]).toContain("Repair cache invalidation after writes");
 			await sessionManager.setSessionName("Later automatic title", "auto");
 			expect(session.sessionName).toBe("Cache invalidation repair");
+		});
+
+		it("keeps the current title's card on a generated title without asking for a new one", async () => {
+			const { session, sessionManager, runtime, execute } = createRuntime(mode);
+			cfgTitleIcons.override(runtime.settings, "emoji");
+			await sessionManager.setSessionName("🧪 CACHE: Fix cache writes", "auto");
+			const generate = vi.spyOn(tinyTitleClient, "generate").mockResolvedValue("Cache invalidation repair");
+
+			await execute("/rename");
+
+			expect(session.sessionName).toBe("🧪 CACHE: Cache invalidation repair");
+			expect(generate).toHaveBeenCalledTimes(1);
+		});
+
+		it("heads a typed or generated title without a card with one the title model names", async () => {
+			const { session, runtime, execute } = createRuntime(mode);
+			cfgTitleIcons.override(runtime.settings, "emoji");
+			const generate = vi
+				.spyOn(tinyTitleClient, "generate")
+				.mockImplementation(async (_model, _message, options) =>
+					options && "systemPrompt" in options ? "🗄 CACHE" : "Cache invalidation repair",
+				);
+
+			await execute("/rename");
+			expect(session.sessionName).toBe("🗄️ CACHE: Cache invalidation repair");
+			await execute("/rename Cache ownership");
+			expect(session.sessionName).toBe("🗄️ CACHE: Cache ownership");
+			expect(generate.mock.calls.at(-1)?.[1]).toBe("Cache ownership");
+			await execute("/rename 🐳 DOCKER: Docker builds");
+			expect(session.sessionName).toBe("🐳 DOCKER: Docker builds");
+			expect(generate).toHaveBeenCalledTimes(3);
+		});
+
+		it("applies a typed title without its card when an interrupt cancels the card", async () => {
+			const { session, runtime, execute } = createRuntime(mode);
+			cfgTitleIcons.override(runtime.settings, "emoji");
+			await whileTitlePending(execute, "/rename Cache ownership", async ({ response, pending }) => {
+				await session.abort();
+				response.resolve("🗄 CACHE");
+				await pending;
+				expect(session.sessionName).toBe("Cache ownership");
+			});
 		});
 
 		it("persists an explicit title without asking the model", async () => {
 			const { session, execute } = createRuntime(mode);
 			const generate = vi.spyOn(tinyTitleClient, "generate").mockResolvedValue("Unrequested generated title");
-
 			await execute("/rename   Cache ownership   ");
-
 			expect(session.sessionName).toBe("Cache ownership");
 			expect(generate).not.toHaveBeenCalled();
 		});
 
-		it("keeps the previous title without inference when there is no conversation", async () => {
-			const { session, sessionManager, execute } = createRuntime(mode, null);
-			await sessionManager.setSessionName("Keep this title", "user");
-			const entries = sessionManager.getEntries();
-			const generate = vi.spyOn(tinyTitleClient, "generate").mockResolvedValue("Invented topic");
+		// No conversation means no inference; no title or a failed generation keeps the previous title.
+		it.each(["no conversation", "no title", "failure"] as const)(
+			"keeps the previous title untouched on %s",
+			async outcome => {
+				const { session, sessionManager, execute } = createRuntime(
+					mode,
+					outcome === "no conversation" ? null : undefined,
+				);
+				await sessionManager.setSessionName("Keep this title", "user");
+				const entries = sessionManager.getEntries();
+				const generate = vi.spyOn(tinyTitleClient, "generate");
+				if (outcome === "failure") generate.mockRejectedValue(new Error("Title model unavailable"));
+				else generate.mockResolvedValue(outcome === "no title" ? null : "Invented topic");
 
-			await execute("/rename");
+				await execute("/rename");
 
-			expect(session.sessionName).toBe("Keep this title");
-			expect(sessionManager.getEntries()).toEqual(entries);
-			expect(generate).not.toHaveBeenCalled();
-		});
+				expect(generate).toHaveBeenCalledTimes(outcome === "no conversation" ? 0 : 1);
+				expect(session.sessionName).toBe("Keep this title");
+				expect(sessionManager.getEntries()).toEqual(entries);
+			},
+		);
 
 		it.each(["empty", "low-signal"] as const)(
 			"keeps a pending rename when another request has %s context",
 			async context => {
 				const { session, execute } = createRuntime(mode);
 				const messages = session.messages;
-				const { started, response, generate } = deferTitle();
-				const pending = execute("/rename");
-				try {
-					await Promise.race([started.promise, pending]);
+				await whileTitlePending(execute, "/rename", async ({ response, generate, pending }) => {
 					session.agent.replaceMessages(
 						context === "empty" ? [] : [{ role: "user", content: "hello", timestamp: 2 }],
 					);
@@ -170,36 +267,16 @@ for (const mode of ["TUI", "headless"] as const) {
 					response.resolve("Cache invalidation repair");
 					await pending;
 					expect(session.sessionName).toBe("Cache invalidation repair");
-				} finally {
-					session.agent.replaceMessages(messages);
-					response.resolve(null);
-					await pending;
-				}
+				});
 			},
 		);
-
-		for (const outcome of ["no title", "failure"] as const) {
-			it(`preserves the previous title when generation returns ${outcome}`, async () => {
-				const { session, sessionManager, execute } = createRuntime(mode);
-				await sessionManager.setSessionName("Keep this title", "user");
-				const entries = sessionManager.getEntries();
-				const generate = vi.spyOn(tinyTitleClient, "generate");
-				if (outcome === "failure") generate.mockRejectedValue(new Error("Title model unavailable"));
-				else generate.mockResolvedValue(null);
-
-				await execute("/rename");
-
-				expect(generate).toHaveBeenCalledTimes(1);
-				expect(session.sessionName).toBe("Keep this title");
-				expect(sessionManager.getEntries()).toEqual(entries);
-			});
-		}
 
 		it.each(["abort", "switch", "rename"] as const)(
 			"suppresses completion when %s occurs during title persistence",
 			async interruption => {
-				const { session, sessionManager, execute, ctx, runtime } = createRuntime(mode);
-				const output = mode === "TUI" ? vi.spyOn(ctx, "showStatus") : vi.spyOn(runtime, "output");
+				const harness = createRuntime(mode);
+				const { session, sessionManager, execute, runtime } = harness;
+				const output = outputSpy(harness);
 				const notify = vi.fn();
 				runtime.notifyTitleChanged = notify;
 				vi.spyOn(tinyTitleClient, "generate").mockResolvedValue("Generated title");
@@ -232,13 +309,10 @@ for (const mode of ["TUI", "headless"] as const) {
 		);
 
 		it("does not rename a replacement session when an earlier generation completes", async () => {
-			const { session, sessionManager, execute, ctx, runtime } = createRuntime(mode);
-			const output = mode === "TUI" ? vi.spyOn(ctx, "showStatus") : vi.spyOn(runtime, "output");
-			const { started, response, generate } = deferTitle();
-			const pending = execute("/rename");
-			try {
-				// Also settles on the old usage-only path, so a regression fails instead of hanging.
-				await Promise.race([started.promise, pending]);
+			const harness = createRuntime(mode);
+			const { session, sessionManager, execute } = harness;
+			const output = outputSpy(harness);
+			await whileTitlePending(execute, "/rename", async ({ response, generate, pending }) => {
 				expect(generate).toHaveBeenCalledTimes(1);
 				const previousSessionId = sessionManager.getSessionId();
 				expect(await session.newSession()).toBe(true);
@@ -251,17 +325,15 @@ for (const mode of ["TUI", "headless"] as const) {
 				expect(session.sessionName).toBeUndefined();
 				expect(sessionManager.getEntries()).toEqual(entries);
 				expect(output).not.toHaveBeenCalled();
-			} finally {
-				response.resolve(null);
-				await pending;
-			}
+			});
 		});
 
 		it("discards a pending rename after switching away and back to the same session", async () => {
 			const storage = new MemorySessionStorage();
 			const source = SessionManager.create("/tmp/rename-switch", "/sessions", storage);
-			const { session, sessionManager, execute, ctx, runtime } = createRuntime(mode, undefined, source);
-			const output = mode === "TUI" ? vi.spyOn(ctx, "showStatus") : vi.spyOn(runtime, "output");
+			const harness = createRuntime(mode, undefined, source);
+			const { session, sessionManager, execute } = harness;
+			const output = outputSpy(harness);
 			await source.ensureOnDisk();
 			await source.flush();
 			const sourceFile = source.getSessionFile()!;
@@ -269,44 +341,30 @@ for (const mode of ["TUI", "headless"] as const) {
 			await other.ensureOnDisk();
 			const otherFile = other.getSessionFile()!;
 			await other.close();
-			const { started, response } = deferTitle();
-			const pending = execute("/rename");
-			try {
-				await Promise.race([started.promise, pending]);
+			await whileTitlePending(execute, "/rename", async ({ response, pending }) => {
 				expect(await session.switchSession(otherFile)).toBe(true);
 				expect(await session.switchSession(sourceFile)).toBe(true);
 				const entries = sessionManager.getEntries();
 				response.resolve("Stale title from before switching");
 				await pending;
 				expect(session.sessionName).toBeUndefined();
-				expect(sessionManager.getEntries()).toEqual(entries);
+				expectOnlyTitleUsageJournaled(sessionManager, entries, "Stale title from before switching");
 				expect(output).not.toHaveBeenCalled();
-			} finally {
-				response.resolve(null);
-				await pending;
-			}
+			});
 		});
 
 		it("preserves a newer explicit rename even when it repeats the same title", async () => {
 			const { session, sessionManager, execute } = createRuntime(mode);
 			await sessionManager.setSessionName("My chosen title", "user");
-			const { started, response, generate } = deferTitle();
-			const pending = execute("/rename");
-			try {
-				await Promise.race([started.promise, pending]);
+			await whileTitlePending(execute, "/rename", async ({ response, generate, pending }) => {
 				expect(generate).toHaveBeenCalledTimes(1);
 				await execute("/rename My chosen title");
 				const entries = sessionManager.getEntries();
-
 				response.resolve("Stale generated title");
 				await pending;
-
 				expect(session.sessionName).toBe("My chosen title");
-				expect(sessionManager.getEntries()).toEqual(entries);
-			} finally {
-				response.resolve(null);
-				await pending;
-			}
+				expectOnlyTitleUsageJournaled(sessionManager, entries, "Stale generated title");
+			});
 		});
 	});
 }
@@ -356,7 +414,7 @@ it("releases the RPC command while title inference runs in the background and pr
 		await backgroundTask;
 
 		expect(session.sessionName).toBe("My newer RPC title");
-		expect(sessionManager.getEntries()).toEqual(entries);
+		expectOnlyTitleUsageJournaled(sessionManager, entries, "Stale generated title");
 	} finally {
 		response.resolve(null);
 		await dispatched;
@@ -441,7 +499,7 @@ it.each(["TUI", "headless"] as const)(
 			// A TITLE_SYSTEM.md override keeps the automatic title on the title model
 			// (no reply fork), so both titles race through `generate`.
 			session.setTitleSystemPrompt("Name the session in 3-6 words.");
-			session.maybeStartTitleGeneration("Repair cache invalidation after writes");
+			await session.prompt("Repair cache invalidation after writes");
 			pending = execute("/rename");
 			expect(generate).toHaveBeenCalledTimes(2);
 			automatic.resolve("Initial automatic title");

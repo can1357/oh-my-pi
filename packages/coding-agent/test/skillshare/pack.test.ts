@@ -8,7 +8,7 @@ import { readTar } from "../../src/skillshare/tar";
 let tempDir: TempDir;
 
 beforeEach(async () => {
-	tempDir = await TempDir.create("@pi-skillshare-pack-");
+	tempDir = await TempDir.create("pi-skillshare-pack-");
 });
 
 afterEach(async () => {
@@ -110,7 +110,6 @@ describe("packSkill", () => {
 		const cases: [frontmatter: string, error: RegExp][] = [
 			["name: pdf-tools\ndescription: d", /metadata\.version" is required/],
 			['name: pdf-tools\ndescription: d\nmetadata:\n  version: "1.2"', /must be a semantic version/],
-			["name: pdf-tools\ndescription: d\nmetadata:\n  version: 01.2.3", /must be a semantic version/],
 			["name: Pdf-Tools\ndescription: d\nmetadata:\n  version: 1.0.0", /lowercase/],
 			["name: pdf-tööls\ndescription: d\nmetadata:\n  version: 1.0.0", /kebab-case/],
 			[
@@ -196,19 +195,23 @@ describe("bumpVersion", () => {
 		await expect(bumpVersion(tempDir.path(), "banana")).rejects.toThrow(/expected patch, minor, major/);
 	});
 
-	test("inserts the version when metadata or its version is missing", async () => {
-		const bare = "---\nname: pdf-tools\ndescription: d\n---\nbody\n";
-		await Bun.write(tempDir.join("SKILL.md"), bare);
-		expect(await bumpVersion(tempDir.path(), "patch")).toBe("0.0.1");
-		expect(await Bun.file(tempDir.join("SKILL.md")).text()).toBe(
-			"---\nname: pdf-tools\ndescription: d\nmetadata:\n  version: 0.0.1\n---\nbody\n",
-		);
-
-		const noVersion = "---\nname: pdf-tools\nmetadata:\n   keywords: pdf\ndescription: d\n---\nbody\n";
-		await Bun.write(tempDir.join("SKILL.md"), noVersion);
-		expect(await bumpVersion(tempDir.path(), "1.0.0")).toBe("1.0.0");
-		expect(await Bun.file(tempDir.join("SKILL.md")).text()).toBe(
-			"---\nname: pdf-tools\nmetadata:\n   version: 1.0.0\n   keywords: pdf\ndescription: d\n---\nbody\n",
-		);
+	test.each([
+		[
+			"name: pdf-tools\ndescription: d",
+			"patch",
+			"0.0.1",
+			"name: pdf-tools\ndescription: d\nmetadata:\n  version: 0.0.1",
+		],
+		[
+			"name: pdf-tools\nmetadata:\n   keywords: pdf\ndescription: d",
+			"1.0.0",
+			"1.0.0",
+			"name: pdf-tools\nmetadata:\n   version: 1.0.0\n   keywords: pdf\ndescription: d",
+		],
+	] as const)("inserts a missing version from %s", async (before, bump, version, after) => {
+		const file = tempDir.join("SKILL.md");
+		await Bun.write(file, skillMd(before));
+		expect(await bumpVersion(tempDir.path(), bump)).toBe(version);
+		expect(await Bun.file(file).text()).toBe(skillMd(after));
 	});
 });

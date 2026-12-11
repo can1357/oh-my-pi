@@ -1,42 +1,37 @@
 import { describe, expect, it } from "bun:test";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
-import type { Api, ModelSpec } from "@oh-my-pi/pi-catalog/types";
+import type { Api, ModelSpec, WebSearchGrounding } from "@oh-my-pi/pi-catalog/types";
+import { spec } from "./helpers/ucatalog2";
 
-function proxyModel(id: string, api: Api): ModelSpec<Api> {
-	return {
-		id,
-		name: id,
-		api,
-		provider: "my-proxy",
-		baseUrl: "https://proxy.example/v1",
-		reasoning: false,
-		input: ["text"],
-		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-		contextWindow: 200_000,
-		maxTokens: 32_000,
-	};
-}
+const proxy = (id: string, api: Api, overrides: Partial<ModelSpec<Api>> = {}) =>
+	buildModel(spec(api, "my-proxy", id, { baseUrl: "https://proxy.example/v1", ...overrides }));
 
 describe("hosted web search follows model lineage and transport", () => {
-	it.each([
+	it.each<[string, Api, WebSearchGrounding | undefined]>([
 		["gpt-5.6-sol", "openai-responses", "openai"],
 		["claude-sonnet-4-5", "anthropic-messages", "anthropic"],
 		["gemini-2.5-flash", "google-generative-ai", "gemini"],
-	] as const)("grants %s on a custom %s proxy", (id, api, grounding) => {
-		expect(buildModel(proxyModel(id, api)).webSearch).toBe(grounding);
+		["gpt-5.6-sol", "openai-completions", undefined],
+		["gpt-4o", "openai-responses", undefined],
+		["claude-3-5-haiku", "anthropic-messages", undefined],
+	])("%s on a custom %s proxy grants %p", (id, api, grounding) => {
+		expect(proxy(id, api).webSearch).toBe(grounding);
 	});
 
-	it("declares same-provider swap targets and hosted image on a proxied GPT-5 model", () => {
-		const model = buildModel(proxyModel("gpt-5.6-sol", "openai-responses"));
-		expect(model).toMatchObject({ webSearchModel: "gpt-5.6-luna", hostedImage: true, imageModel: "gpt-image-2" });
-		expect(buildModel(proxyModel("claude-opus-4-5", "anthropic-messages")).webSearchModel).toBe("claude-haiku-4-5");
-	});
+	it.each(["openai-responses", "openai-codex-responses"] as const)(
+		"replaces stale proxy tool targets with the current lineage policy on %s",
+		api => {
+			const stale = { webSearchModel: "gpt-5.6-luna", hostedImage: false, imageModel: "gpt-image-1" };
+			expect(proxy("gpt-5.6-sol", api, stale)).toMatchObject({
+				webSearchModel: "gpt-6-luna",
+				hostedImage: true,
+				imageModel: "gpt-image-2",
+			});
+		},
+	);
 
-	it.each([
-		["gpt-5.6-sol", "openai-completions"],
-		["gpt-4o", "openai-responses"],
-		["claude-3-5-haiku", "anthropic-messages"],
-	] as const)("withholds it from %s over %s", (id, api) => {
-		expect(buildModel(proxyModel(id, api)).webSearch).toBeUndefined();
+	it("replaces a retired Anthropic proxy search target with the lineage target", () => {
+		const model = proxy("claude-opus-4-5", "anthropic-messages", { webSearchModel: "claude-3-5-haiku" });
+		expect(model.webSearchModel).toBe("claude-haiku-4-5");
 	});
 });

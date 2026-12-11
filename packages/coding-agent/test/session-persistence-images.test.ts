@@ -1,211 +1,124 @@
-import { describe, expect, it } from "bun:test";
+import { afterAll, describe, expect, it } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { ImageContent, TextContent } from "@oh-my-pi/pi-ai";
 import { BlobStore, isBlobRef, lazyImageDataSync, parseBlobRef } from "@oh-my-pi/pi-coding-agent/session/blob-store";
-import type {
-	CompactionEntry,
-	FileEntry,
-	SessionMessageEntry,
-} from "@oh-my-pi/pi-coding-agent/session/session-entries";
+import type { CompactionEntry, SessionMessageEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { resolveBlobRefsInEntries } from "@oh-my-pi/pi-coding-agent/session/session-loader";
 import {
-	forgetExternalizedImages,
+	forgetExternalizedBlobs,
 	prepareEntryForPersistence,
 } from "@oh-my-pi/pi-coding-agent/session/session-persistence";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import type { Archive } from "@oh-my-pi/snapcompact";
 import * as snapcompact from "@oh-my-pi/snapcompact";
+import { assistantMsg } from "./utilities";
 
-type ImagePayload = { data: string; mimeType: string; type?: "image" };
-type ToolResultMessage = Extract<AgentMessage, { role: "toolResult" }>;
-type ToolResultEntry = Omit<SessionMessageEntry, "message"> & { message: ToolResultMessage };
+type Frame = Archive["frames"][number];
+type Block = TextContent | ImageContent;
 
-const text = (value: string): TextContent => ({ type: "text", text: value });
+const MISSING_NOTICE = "archived image frame unavailable here";
+const BUDGET = snapcompact.DEFAULT_FRAME_DATA_BYTES_BUDGET;
+const root = TempDir.createSync("session-image-persistence-");
+afterAll(() => root.removeSync());
+let storeCount = 0;
+const newStore = () => new BlobStore(path.join(root.path(), String(storeCount++)));
+
 const png = (data: string): ImageContent => ({ type: "image", data, mimeType: "image/png" });
-const payload = (data: string): ImagePayload => ({ data, mimeType: "image/png" });
+const b64 = (bytes: number, fill: number): string => Buffer.alloc(bytes, fill).toString("base64");
+const frame = (data: string, chars = 100): Frame => ({ data, mimeType: "image/png", cols: 10, rows: 10, chars });
+const textOf = (blocks: Block[]) => blocks.map(block => (block.type === "text" ? block.text : "")).join("");
 
-function messageEntry(message: ToolResultMessage): ToolResultEntry {
+function messageEntry(message: AgentMessage, id = "entry-1"): SessionMessageEntry {
+	return { type: "message", id, parentId: null, timestamp: new Date(0).toISOString(), message };
+}
+
+/** Every image payload a message carries: content images, tool detail images, Responses image results. */
+function imagePayloads({ message }: SessionMessageEntry): unknown[] {
+	const content = "content" in message && Array.isArray(message.content) ? (message.content as Block[]) : [];
+	const details = message.role === "toolResult" ? (message.details as { images?: Block[] } | undefined)?.images : [];
+	const payload = message.role === "assistant" ? message.providerPayload : undefined;
+	const items = payload?.type === "openaiResponsesHistory" ? payload.items : [];
+	const images = [...content, ...(details ?? [])].flatMap(block => (block.type === "text" ? [] : [block.data]));
+	return [...images, ...items.map(item => item.result)];
+}
+
+function compaction(archive: Archive): CompactionEntry {
 	return {
-		type: "message",
-		id: "entry-1",
+		type: "compaction",
+		id: "compaction-1",
 		parentId: null,
 		timestamp: new Date(0).toISOString(),
-		message,
+		summary: "summary",
+		firstKeptEntryId: "entry-1",
+		tokensBefore: 5000,
+		preserveData: { [snapcompact.PRESERVE_KEY]: archive },
 	};
 }
 
+const toolResult = (content: Block[], details?: unknown) =>
+	messageEntry({
+		role: "toolResult",
+		toolCallId: "tc1",
+		toolName: "t",
+		content,
+		details,
+		isError: false,
+		timestamp: 0,
+	});
+
 describe("session image persistence", () => {
-	it("externalizes and resolves content images and tool detail image payloads", async () => {
-		using tempDir = TempDir.createSync("@session-image-persistence-");
-		const blobStore = new BlobStore(tempDir.path());
-		const contentImageData = Buffer.alloc(1500, 1).toString("base64");
-		const generatedImageData = Buffer.alloc(1500, 2).toString("base64");
-		const typedDetailImageData = Buffer.alloc(1500, 3).toString("base64");
-
-		const original = messageEntry({
-			role: "toolResult",
-			toolCallId: "tc1",
-			toolName: "generate_image",
-			content: [text("generated"), png(contentImageData)],
-			details: {
-				images: [payload(generatedImageData), png(typedDetailImageData)],
-			},
-			isError: false,
-			timestamp: Date.now(),
+	it("externalizes tool and native Responses images, resolving only entries that hold blob refs", async () => {
+		const store = newStore();
+		const [contentData, untypedData, typedData, nativeData] = [1, 2, 3, 4].map(fill => b64(1500, fill));
+		const tool = toolResult([{ type: "text", text: "generated" }, png(contentData)], {
+			images: [{ data: untypedData, mimeType: "image/png" }, png(typedData)],
 		});
-
-		const persisted = prepareEntryForPersistence(original, blobStore) as ToolResultEntry;
-		const persistedContentImage = persisted.message.content.find(
-			(block): block is ImageContent => block.type === "image",
-		);
-		const persistedDetails = persisted.message.details as { images: ImagePayload[] };
-
-		expect(persistedContentImage).toBeDefined();
-		expect(isBlobRef(persistedContentImage?.data ?? "")).toBe(true);
-		expect(persistedDetails.images).toHaveLength(2);
-		expect(persistedDetails.images.every(image => isBlobRef(image.data))).toBe(true);
-
-		const loaded: FileEntry[] = [structuredClone(persisted)];
-		await resolveBlobRefsInEntries(loaded, blobStore);
-		const resolved = loaded[0] as ToolResultEntry;
-		const resolvedContentImage = resolved.message.content.find(
-			(block): block is ImageContent => block.type === "image",
-		);
-		const resolvedDetails = resolved.message.details as { images: ImagePayload[] };
-
-		expect(resolvedContentImage?.data).toBe(contentImageData);
-		expect(resolvedDetails.images[0]?.data).toBe(generatedImageData);
-		expect(resolvedDetails.images[1]?.data).toBe(typedDetailImageData);
-	});
-
-	it("externalizes and restores native Responses images in assistant content and provider history", async () => {
-		using tempDir = TempDir.createSync("@session-native-image-persistence-");
-		const blobStore = new BlobStore(tempDir.path());
-		const data = Buffer.alloc(1500, 4).toString("base64");
-		const original: SessionMessageEntry = {
-			type: "message",
-			id: "entry-native-image",
-			parentId: null,
-			timestamp: new Date(0).toISOString(),
-			message: {
-				role: "assistant",
-				content: [png(data)],
-				api: "openai-responses",
+		const native = messageEntry({
+			...assistantMsg(""),
+			content: [png(nativeData)],
+			api: "openai-responses",
+			provider: "openai",
+			model: "gpt-image-test",
+			providerPayload: {
+				type: "openaiResponsesHistory",
 				provider: "openai",
-				model: "gpt-image-test",
-				usage: {
-					input: 0,
-					output: 0,
-					cacheRead: 0,
-					cacheWrite: 0,
-					totalTokens: 0,
-					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-				},
-				stopReason: "stop",
-				providerPayload: {
-					type: "openaiResponsesHistory",
-					provider: "openai",
-					items: [{ type: "image_generation_call", id: "ig_1", status: "completed", result: data }],
-				},
-				timestamp: Date.now(),
+				items: [{ type: "image_generation_call", id: "ig_1", status: "completed", result: nativeData }],
 			},
+		});
+		const persisted = [tool, native].map(entry => prepareEntryForPersistence(entry, store) as SessionMessageEntry);
+		expect(persisted.flatMap(imagePayloads).map(ref => isBlobRef(String(ref)))).toEqual(Array(5).fill(true));
+
+		const get = store.get.bind(store);
+		const gets: string[] = [];
+		store.get = async (hash: string) => {
+			gets.push(hash);
+			return get(hash);
 		};
+		const plain = [0, 1, 2].map(i =>
+			messageEntry({ role: "user", content: [{ type: "text", text: `plain ${i}` }], timestamp: 0 }, `text-${i}`),
+		);
+		const loaded: SessionMessageEntry[] = [...plain, ...persisted.map(entry => structuredClone(entry))];
+		await resolveBlobRefsInEntries(loaded, store);
 
-		const persisted = prepareEntryForPersistence(original, blobStore);
-		if (persisted.type !== "message" || persisted.message.role !== "assistant") {
-			throw new Error("expected persisted assistant message");
-		}
-		const persistedImage = persisted.message.content.find(block => block.type === "image");
-		const persistedPayload = persisted.message.providerPayload;
-		if (persistedPayload?.type !== "openaiResponsesHistory") {
-			throw new Error("expected persisted Responses history");
-		}
-		const persistedItem = persistedPayload.items[0];
-		if (!persistedItem || typeof persistedItem.result !== "string") {
-			throw new Error("expected persisted image generation item");
-		}
-		expect(isBlobRef(persistedImage?.data ?? "")).toBe(true);
-		expect(isBlobRef(persistedItem.result)).toBe(true);
-
-		const loaded: FileEntry[] = [structuredClone(persisted)];
-		await resolveBlobRefsInEntries(loaded, blobStore);
-		const resolved = loaded[0];
-		if (resolved?.type !== "message" || resolved.message.role !== "assistant") {
-			throw new Error("expected resolved assistant message");
-		}
-		const resolvedImage = resolved.message.content.find(block => block.type === "image");
-		const resolvedPayload = resolved.message.providerPayload;
-		if (resolvedPayload?.type !== "openaiResponsesHistory") {
-			throw new Error("expected resolved Responses history");
-		}
-		const resolvedItem = resolvedPayload.items[0];
-		expect(resolvedImage?.data).toBe(data);
-		expect(resolvedItem?.result).toBe(data);
-	});
-
-	it("skips the async resolver for entries without blob refs while still resolving blob-ref entries", async () => {
-		using tempDir = TempDir.createSync("@session-blob-precheck-");
-		const blobStore = new BlobStore(tempDir.path());
-		let getCalls = 0;
-		const origGet = blobStore.get.bind(blobStore);
-		blobStore.get = async (hash: string) => {
-			getCalls++;
-			return origGet(hash);
-		};
-
-		const imageData = Buffer.alloc(1500, 7).toString("base64");
-		const withImage = messageEntry({
-			role: "toolResult",
-			toolCallId: "call-1",
-			toolName: "read",
-			content: [png(imageData)],
-			isError: false,
-			timestamp: 0,
-		} as unknown as ToolResultMessage);
-		const persistedWithImage = prepareEntryForPersistence(withImage, blobStore);
-
-		const textOnly: FileEntry[] = Array.from({ length: 50 }, (_, i) => ({
-			type: "message",
-			id: `text-${i}`,
-			parentId: i === 0 ? null : `text-${i - 1}`,
-			timestamp: new Date(0).toISOString(),
-			message: { role: "user", content: [text(`plain body ${i}`)], timestamp: 0 },
-		})) as unknown as FileEntry[];
-
-		const loaded: FileEntry[] = [
-			...textOnly.map(entry => structuredClone(entry)),
-			structuredClone(persistedWithImage),
-		];
-		await resolveBlobRefsInEntries(loaded, blobStore);
-
-		// The blob-ref entry resolves through BlobStore.get exactly once; the 50 text entries never touch it.
-		expect(getCalls).toBe(1);
-		const resolved = loaded[loaded.length - 1] as ToolResultEntry;
-		const resolvedImage = resolved.message.content.find((block): block is ImageContent => block.type === "image");
-		expect(resolvedImage?.data).toBe(imageData);
+		// Only blob refs reach the async resolver; the plain text entries never do.
+		expect(gets).toHaveLength(4);
+		expect(loaded.slice(-2).flatMap(imagePayloads)).toEqual([
+			contentData,
+			untypedData,
+			typedData,
+			nativeData,
+			nativeData,
+		]);
 	});
 
 	it("re-externalizes an image mutated in place, into each blob store, and after a forgotten write", () => {
-		using firstDir = TempDir.createSync("@session-image-memo-a-");
-		using secondDir = TempDir.createSync("@session-image-memo-b-");
-		const first = new BlobStore(firstDir.path());
-		const second = new BlobStore(secondDir.path());
-		const image = png(Buffer.alloc(1500, 5).toString("base64"));
-		const entry = messageEntry({
-			role: "toolResult",
-			toolCallId: "tc1",
-			toolName: "screenshot",
-			content: [image],
-			isError: false,
-			timestamp: 0,
-		});
-		const persistedRef = (store: BlobStore): string => {
-			const persisted = prepareEntryForPersistence(entry, store) as ToolResultEntry;
-			const block = persisted.message.content[0] as ImageContent;
-			return block.data;
-		};
+		const [first, second] = [newStore(), newStore()];
+		const image = png(b64(1500, 5));
+		const entry = toolResult([image]);
+		const persistedRef = (store: BlobStore) =>
+			String(imagePayloads(prepareEntryForPersistence(entry, store) as SessionMessageEntry)[0]);
 
 		const ref = persistedRef(first);
 		const hash = parseBlobRef(ref) ?? "";
@@ -213,203 +126,104 @@ describe("session image persistence", () => {
 		expect(persistedRef(second)).toBe(ref);
 		expect(second.getSync(hash)?.toString("base64")).toBe(image.data);
 
-		fs.rmSync(path.join(firstDir.path(), hash));
-		forgetExternalizedImages(first);
+		fs.rmSync(path.join(first.dir, hash));
+		forgetExternalizedBlobs(first);
 		expect(persistedRef(first)).toBe(ref);
 		expect(first.getSync(hash)?.toString("base64")).toBe(image.data);
 
-		image.data = Buffer.alloc(1500, 6).toString("base64");
+		image.data = b64(1500, 6);
 		const mutatedRef = persistedRef(first);
 		expect(mutatedRef).not.toBe(ref);
 		expect(first.getSync(parseBlobRef(mutatedRef) ?? "")?.toString("base64")).toBe(image.data);
 	});
 });
 
-/** Strict base64 the way a provider's decoder validates it: only the base64
- *  alphabet, canonical padding, length a multiple of 4. Buffer.from is lenient
- *  and would silently accept the corrupted payload this test guards against. */
-function isStrictBase64(data: string): boolean {
-	return /^[A-Za-z0-9+/]*={0,2}$/.test(data) && data.length % 4 === 0;
-}
-
 describe("snapcompact frame persistence", () => {
 	it("externalizes oversized frame base64 to the blob store instead of truncating it", async () => {
-		using tempDir = TempDir.createSync("@snapcompact-frame-persistence-");
-		const blobStore = new BlobStore(tempDir.path());
-		// 400k bytes -> ~533k base64 chars, comfortably past the 500k persist cap
-		// that previously truncated the frame and appended the notice.
-		const frameData = Buffer.alloc(400_000, 7).toString("base64");
-		expect(isStrictBase64(frameData)).toBe(true);
+		const store = newStore();
+		// ~533k base64 chars: past the 500k persist cap that used to truncate frames.
+		const frameData = b64(400_000, 7);
 		expect(frameData.length).toBeGreaterThan(500_000);
+		const entry = compaction({ frames: [frame(frameData, 5000)], totalChars: 5000, truncatedChars: 0, text: "src" });
 
-		const archive: Archive = {
-			frames: [{ data: frameData, mimeType: "image/png", cols: 100, rows: 100, chars: 5000 }],
-			totalChars: 5000,
-			truncatedChars: 0,
-			text: "archived source text",
-		};
-		const entry: CompactionEntry = {
-			type: "compaction",
-			id: "compaction-1",
-			parentId: null,
-			timestamp: new Date(0).toISOString(),
-			summary: "summary",
-			firstKeptEntryId: "entry-1",
-			tokensBefore: 5000,
-			preserveData: { [snapcompact.PRESERVE_KEY]: archive },
-		};
+		const persisted = prepareEntryForPersistence(entry, store) as CompactionEntry;
+		expect(isBlobRef(snapcompact.getPreservedArchive(persisted.preserveData)!.frames[0]!.data)).toBe(true);
+		const loaded = [structuredClone(persisted)];
+		await resolveBlobRefsInEntries(loaded, store);
 
-		const persisted = prepareEntryForPersistence(entry, blobStore) as CompactionEntry;
-		const persistedArchive = persisted.preserveData![snapcompact.PRESERVE_KEY] as Archive;
-		expect(isBlobRef(persistedArchive.frames[0]!.data)).toBe(true);
-		expect(persistedArchive.frames[0]!.data).not.toContain("[Session persistence truncated large content]");
-
-		// The payload stays a reference after load; `historyBlocks` materializes it
-		// through the resolver. Kept from the eager version of this test so the
-		// round trip still proves a frame reaches the model as usable base64.
-		const loaded: CompactionEntry[] = [structuredClone(persisted)];
-		await resolveBlobRefsInEntries(loaded, blobStore);
 		const loadedArchive = snapcompact.getPreservedArchive(loaded[0]!.preserveData)!;
-		const blocks = snapcompact.historyBlocks(loadedArchive, {
-			maxFrameDataBytes: snapcompact.FRAME_DATA_BYTES_BUDGET,
-			resolveFrameData: data => lazyImageDataSync(blobStore, data),
-		});
-		const imageBlocks = blocks.filter((block): block is ImageContent => block.type === "image");
-		expect(imageBlocks).toHaveLength(1);
-		expect(imageBlocks[0]!.data).toBe(frameData);
-		expect(imageBlocks.every(block => isStrictBase64(block.data))).toBe(true);
-
-		// Without a resolver the reference must never leave as image data: a
-		// dropped picture is recoverable, a rejected request is not.
-		const unresolved = snapcompact
-			.historyBlocks(loadedArchive, { maxFrameDataBytes: snapcompact.FRAME_DATA_BYTES_BUDGET })
-			.filter((block): block is ImageContent => block.type === "image");
-		expect(unresolved).toHaveLength(0);
+		const images = (resolveFrameData?: snapcompact.HistoryBlockOptions["resolveFrameData"]) =>
+			snapcompact
+				.historyBlocks(loadedArchive, { maxFrameDataBytes: BUDGET, resolveFrameData })
+				.flatMap(block => (block.type === "text" ? [] : [block.data]));
+		expect(images(data => lazyImageDataSync(store, data))).toEqual([frameData]);
+		// Without a resolver a reference must never leave as image data.
+		expect(images()).toEqual([]);
 	});
 
-	it("marks a missing frame blob in place instead of claiming a budget omission", () => {
+	it("keeps archive source text whole while externalizing frames of both views", () => {
+		const frameData = b64(4_000, 7);
+		const text = "kept archive source ".repeat(30_000);
+		const view: Archive = { frames: [frame(frameData)], totalChars: text.length, truncatedChars: 0, text };
 		const archive: Archive = {
-			frames: [{ data: "blob:sha256:missing", mimeType: "image/png", cols: 100, rows: 100, chars: 5000 }],
-			totalChars: 5000,
-			truncatedChars: 0,
-			textHead: "head",
-			textTail: "tail",
+			...view,
+			textTail: text,
+			withoutThinking: { summary: "summary", archive: { ...view, frames: [frame(frameData)] } },
 		};
 
-		const text = snapcompact
-			.historyBlocks(archive, { resolveFrameData: () => undefined })
-			.filter((block): block is { type: "text"; text: string } => block.type === "text")
-			.map(block => block.text)
-			.join("");
-
-		expect(text).toContain("archived image frame unavailable here");
-		// A missing payload is not a byte-budget omission, so it must not borrow
-		// that notice: the budget notice claims the OLDEST frames were dropped.
-		expect(text).not.toContain("snapcompact image middle omitted");
-		expect(text).not.toBe("headtail");
+		const persisted = prepareEntryForPersistence(compaction(archive), newStore()) as CompactionEntry;
+		const stored = snapcompact.getPreservedArchive(persisted.preserveData)!;
+		const withoutThinking = stored.withoutThinking!.archive;
+		expect([stored.text, stored.textTail, withoutThinking.text]).toEqual([text, text, text]);
+		expect([stored.frames[0]!.data, withoutThinking.frames[0]!.data].map(isBlobRef)).toEqual([true, true]);
+		expect(archive.frames[0]!.data).toBe(frameData);
 	});
 
-	it("keeps a missing-frame gap after the older frame it follows", () => {
-		const available = Buffer.alloc(64, 3).toString("base64");
-		const archive: Archive = {
-			frames: [
-				{ data: available, mimeType: "image/png", cols: 10, rows: 10, chars: 100 },
-				{ data: "blob:sha256:missing", mimeType: "image/png", cols: 10, rows: 10, chars: 100 },
-			],
-			totalChars: 200,
-			truncatedChars: 0,
-		};
+	it("marks a malformed or missing frame blob in place instead of claiming a budget omission", () => {
+		const store = newStore();
+		const archive: Archive = { frames: [frame("blob:sha256:not-a-hash")], totalChars: 100, truncatedChars: 0 };
 
-		const blocks = snapcompact.historyBlocks(archive, {
-			resolveFrameData: data => (data === available ? { bytes: data.length, read: () => data } : undefined),
-		});
-		const shape = blocks.map(block => (block.type === "image" ? "image" : "text"));
+		const blocks = snapcompact.historyBlocks(archive, { resolveFrameData: data => lazyImageDataSync(store, data) });
 
-		// Oldest to newest: the surviving picture, then the gap where the newer
-		// one was. A leading notice would date the gap before the image.
-		expect(shape).toEqual(["image", "text"]);
-		expect(blocks[1]).toMatchObject({ type: "text" });
-		expect((blocks[1] as { text: string }).text).toContain("archived image frame unavailable here");
+		expect(blocks.filter(block => block.type === "image")).toHaveLength(0);
+		expect(textOf(blocks)).toContain(MISSING_NOTICE);
+		// The budget notice claims the OLDEST frames were dropped; a missing payload must not borrow it.
+		expect(textOf(blocks)).not.toContain("snapcompact image middle omitted");
 	});
 
 	it("keeps unavailable and budget gaps in frame chronology", () => {
-		const unavailable = "blob:sha256:missing";
-		const omitted = Buffer.alloc(80, 2).toString("base64");
-		const newest = Buffer.alloc(40, 3).toString("base64");
-		const archive: Archive = {
-			frames: [
-				{ data: unavailable, mimeType: "image/png", cols: 10, rows: 10, chars: 100 },
-				{ data: omitted, mimeType: "image/png", cols: 10, rows: 10, chars: 100 },
-				{ data: omitted, mimeType: "image/png", cols: 10, rows: 10, chars: 100 },
-				{ data: newest, mimeType: "image/png", cols: 10, rows: 10, chars: 100 },
-			],
-			totalChars: 400,
-			truncatedChars: 0,
-		};
+		const missing = "blob:sha256:missing";
+		const available = b64(40, 3);
+		const omitted = b64(80, 2);
+		const resolveFrameData = (data: string) =>
+			data === missing ? undefined : { bytes: data.length, read: () => data };
+		const history = (frames: Frame[], maxFrameDataBytes?: number) =>
+			snapcompact.historyBlocks(
+				{ frames, totalChars: 100, truncatedChars: 0 },
+				{ maxFrameDataBytes, resolveFrameData },
+			);
+		const shape = (blocks: Block[]) =>
+			blocks.map(block => {
+				if (block.type === "image") return "image";
+				return block.text.includes(MISSING_NOTICE) ? "unavailable" : "budget";
+			});
 
-		const blocks = snapcompact.historyBlocks(archive, {
-			maxFrameDataBytes: newest.length,
-			resolveFrameData: data => (data === unavailable ? undefined : { bytes: data.length, read: () => data }),
-		});
+		// A gap for a newer missing frame follows the older surviving image.
+		expect(shape(history([frame(available), frame(missing)]))).toEqual(["image", "unavailable"]);
 
-		const order = blocks.map(block => {
-			if (block.type === "image") return "image";
-			return block.text.includes("unavailable here") ? "unavailable" : "budget";
-		});
-		expect(order).toEqual(["unavailable", "budget", "image"]);
-		const budgetNotice = blocks[1];
-		if (budgetNotice?.type !== "text") throw new Error("Expected an in-place budget notice");
-		expect(budgetNotice.text).toContain("2 archived image frames");
-	});
-
-	it("drops malformed frame blob references before provider input", () => {
-		using tempDir = TempDir.createSync("@snapcompact-malformed-frame-ref-");
-		const blobStore = new BlobStore(tempDir.path());
-		const archive: Archive = {
-			frames: [{ data: "blob:sha256:not-a-hash", mimeType: "image/png", cols: 100, rows: 100, chars: 5000 }],
-			totalChars: 5000,
-			truncatedChars: 0,
-			textHead: "head",
-			textTail: "tail",
-		};
-
-		const blocks = snapcompact.historyBlocks(archive, {
-			resolveFrameData: data => lazyImageDataSync(blobStore, data),
-		});
-		expect(blocks.filter(block => block.type === "image")).toHaveLength(0);
-		expect(blocks.map(block => (block.type === "text" ? block.text : "")).join("")).toContain(
-			"archived image frame unavailable here",
-		);
+		const blocks = history([frame(missing), frame(omitted), frame(omitted), frame(available)], available.length);
+		expect(shape(blocks)).toEqual(["unavailable", "budget", "image"]);
+		expect(textOf([blocks[1]!])).toContain("2 archived image frames");
 	});
 
 	it("recovers frames corrupted by older persistence versions as retained source text", async () => {
-		using tempDir = TempDir.createSync("@snapcompact-frame-recovery-");
-		const blobStore = new BlobStore(tempDir.path());
-		const sourceText = "complete normalized archived source";
-		const corruptedData = `${Buffer.alloc(400_000, 7).toString("base64").slice(0, 499_953)}\n\n[Session persistence truncated large content]`;
-		const entry: CompactionEntry = {
-			type: "compaction",
-			id: "compaction-1",
-			parentId: null,
-			timestamp: new Date(0).toISOString(),
-			summary: "summary",
-			firstKeptEntryId: "entry-1",
-			tokensBefore: 5000,
-			preserveData: {
-				[snapcompact.PRESERVE_KEY]: {
-					frames: [{ data: corruptedData, mimeType: "image/png", cols: 100, rows: 100, chars: 5000 }],
-					totalChars: 5000,
-					truncatedChars: 0,
-					text: sourceText,
-				} satisfies Archive,
-			},
-		};
+		const text = "complete normalized archived source";
+		const corrupted = `${b64(400_000, 7).slice(0, 499_953)}\n\n[Session persistence truncated large content]`;
+		const entry = compaction({ frames: [frame(corrupted, 5000)], totalChars: 5000, truncatedChars: 0, text });
 
-		await resolveBlobRefsInEntries([entry], blobStore);
+		await resolveBlobRefsInEntries([entry], newStore());
 		const recovered = snapcompact.getPreservedArchive(entry.preserveData)!;
-		const blocks = snapcompact.historyBlocks(recovered, {
-			maxFrameDataBytes: snapcompact.FRAME_DATA_BYTES_BUDGET,
-		});
-		expect(blocks).toEqual([{ type: "text", text: sourceText }]);
+		const blocks = snapcompact.historyBlocks(recovered, { maxFrameDataBytes: BUDGET });
+		expect(blocks).toEqual([{ type: "text", text }]);
 	});
 });

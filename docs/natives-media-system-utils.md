@@ -4,48 +4,51 @@ This document covers the media/system/conversion exports in `@oh-my-pi/pi-native
 
 ## Implementation files
 
-- `crates/pi-natives/src/audio.rs`
-- `crates/pi-natives/src/live.rs`
-- `crates/pi-voice/src/audio.rs` and `crates/pi-voice/src/live.rs` (media engines behind the N-API adapters)
-- `crates/pi-natives/src/snapcompact.rs`
-- `crates/pi-natives/src/sixel.rs`
-- `crates/pi-natives/src/svg.rs`
-- `crates/pi-natives/src/pdf.rs`
-- `crates/pi-natives/src/html.rs`
-- `crates/pi-natives/src/clipboard.rs`
-- `crates/pi-natives/src/tokens.rs`
-- `crates/pi-natives/src/utok/` (embedded tokenizer implementation and vocabularies)
-- `crates/pi-natives/src/devicecheck.rs`
-- `crates/pi-natives/src/appearance.rs`
-- `crates/pi-natives/src/power.rs`
-- `crates/pi-natives/src/prof.rs`
-- `crates/pi-natives/src/task.rs`
+- `crates/natives/src/audio.rs`
+- `crates/natives/src/live.rs`
+- `crates/voice/src/audio.rs` and `crates/voice/src/live.rs` (media engines behind the N-API adapters)
+- `crates/natives/src/snapcompact.rs`
+- `crates/natives/src/sixel.rs`
+- `crates/natives/src/svg.rs`
+- `crates/natives/src/pdf.rs`
+- `crates/natives/src/web.rs`
+- `crates/web/` (the `omp-web` reader engine)
+- `crates/natives/src/clipboard.rs`
+- `crates/natives/src/tokens.rs`
+- `crates/natives/src/utok/` (embedded tokenizer implementation and vocabularies)
+- `crates/natives/src/devicecheck.rs`
+- `crates/natives/src/appearance.rs`
+- `crates/natives/src/power.rs`
+- `crates/natives/src/prof.rs`
+- `crates/natives/src/task.rs`
 - `packages/natives/native/index.d.ts`
 
 There is no native `PhotonImage` class or `image.rs` in the addon. General-purpose image processing stays in `Bun.Image`; the native image surface supplies SIXEL encoding/decoding, bounded SVG rasterization, and snapcompact frame rendering. Filesystem isolation is a separate subsystem.
 
 ## JS API ↔ Rust export/module mapping
 
-| JS export                                | Rust N-API export              | Rust module      |
-| ---------------------------------------- | ------------------------------ | ---------------- |
-| `new AudioCapture(sampleRate, cb)`       | `AudioCapture`                 | `audio.rs`       |
-| `new AudioPlayback(sampleRate)`          | `AudioPlayback`                | `audio.rs`       |
-| `new LiveWebRtcPeer(...)`                | `LiveWebRtcPeer`               | `live.rs`        |
-| `encodeSixel(bytes, width, height)`      | `encode_sixel`                 | `sixel.rs`       |
-| `decodeSixelToPng(bytes)`                | `decode_sixel_to_png`          | `sixel.rs`       |
-| `rasterizeSvg(bytes, maxWidth, maxHeight)` | `rasterize_svg`               | `svg.rs`         |
-| `pdfToMarkdown(bytes)`                   | `pdf_to_markdown`              | `pdf.rs`         |
-| `renderSnapcompactPng(text, options)`    | `render_snapcompact_png`       | `snapcompact.rs` |
-| `snapcompactSupportedChars(font, chars)` | `snapcompact_supported_chars`  | `snapcompact.rs` |
-| `htmlToMarkdown(html, options?)`         | `html_to_markdown`             | `html.rs`        |
-| `copyToClipboard(text)`                  | `copy_to_clipboard`            | `clipboard.rs`   |
-| `readImageFromClipboard()`               | `read_image_from_clipboard`    | `clipboard.rs`   |
-| `countTokens(input, encoding?)`          | `count_tokens`                 | `tokens.rs`      |
-| `detectMacOSAppearance()`                | `detect_macos_appearance`      | `appearance.rs`  |
-| `MacAppearanceObserver.start(cb)`        | `MacAppearanceObserver::start` | `appearance.rs`  |
-| `PowerAssertion.start(options?)`         | `PowerAssertion::start`        | `power.rs`       |
-| `getWorkProfile(lastSeconds)`            | `get_work_profile`             | `prof.rs`        |
-| `deviceCheckGenerateToken()`             | `device_check_generate_token`  | `devicecheck.rs` |
+| JS export                                               | Rust N-API export              | Rust module      |
+| ------------------------------------------------------- | ------------------------------ | ---------------- |
+| `new AudioCapture(sampleRate, cb)`                      | `AudioCapture`                 | `audio.rs`       |
+| `new AudioPlayback(sampleRate)`                         | `AudioPlayback`                | `audio.rs`       |
+| `new LiveWebRtcPeer(...)`                               | `LiveWebRtcPeer`               | `live.rs`        |
+| `encodeSixel(bytes, width, height, backgroundRgb)`      | `encode_sixel`                 | `sixel.rs`       |
+| `encodeSixelAsync(bytes, width, height, backgroundRgb)` | `encode_sixel_async`           | `sixel.rs`       |
+| `decodeSixelToPng(bytes)`                               | `decode_sixel_to_png`          | `sixel.rs`       |
+| `rasterizeSvg(bytes, maxWidth, maxHeight)`              | `rasterize_svg`                | `svg.rs`         |
+| `pdfToMarkdown(bytes)`                                  | `pdf_to_markdown`              | `pdf.rs`         |
+| `renderSnapcompactPng(text, options)`                   | `render_snapcompact_png`       | `snapcompact.rs` |
+| `snapcompactSupportedChars(font, chars)`                | `snapcompact_supported_chars`  | `snapcompact.rs` |
+| `renderHtml(html, options?)`                            | `render_html`                  | `web.rs`         |
+| `new Reader(options?)`                                  | `Reader`                       | `web.rs`         |
+| `copyToClipboard(text)`                                 | `copy_to_clipboard`            | `clipboard.rs`   |
+| `readImageFromClipboard()`                              | `read_image_from_clipboard`    | `clipboard.rs`   |
+| `countTokens(input, encoding?)`                         | `count_tokens`                 | `tokens.rs`      |
+| `detectMacOSAppearance()`                               | `detect_macos_appearance`      | `appearance.rs`  |
+| `MacAppearanceObserver.start(cb)`                       | `MacAppearanceObserver::start` | `appearance.rs`  |
+| `PowerAssertion.start(options?)`                        | `PowerAssertion::start`        | `power.rs`       |
+| `getWorkProfile(lastSeconds)`                           | `get_work_profile`             | `prof.rs`        |
+| `deviceCheckGenerateToken()`                            | `device_check_generate_token`  | `devicecheck.rs` |
 
 ## Data format boundaries and conversions
 
@@ -54,16 +57,18 @@ There is no native `PhotonImage` class or `image.rs` in the addon. General-purpo
 - `AudioCapture(sampleRate, callback)` opens the default microphone and delivers low-latency mono `Float32Array` PCM chunks at the requested logical rate. `stop()` immediately releases capture.
 - `AudioPlayback(sampleRate)` opens the default speaker. `write(samples)` queues mono `Float32Array` PCM in order; `setGain(gain)` changes render-time gain even for queued samples; `end()` drains and closes, while `stop()` discards queued audio immediately.
 - `LiveWebRtcPeer(onEvent, onLevel, onFailure)` owns a WebRTC peer for Codex live media. `createOffer()` returns SDP, `acceptAnswer(sdp)` applies the remote answer, and `waitForOpen(timeoutMs?)` waits for the `oai-events` data channel (default 20 seconds). `pushAudio(samples)` accepts 16 kHz mono PCM with a bounded queue; muted input and input that would overflow the queue are dropped. `setMuted()` controls transmission and discards partial muted frames; `close()` asynchronously tears down media, data channel, peer, and playback.
-- The N-API modules adapt callbacks/buffers; device discovery, conversion, playback, WebRTC, and Opus media live in `pi-voice`. The TypeScript host owns authenticated signaling and sideband protocol handling.
+- The N-API modules adapt callbacks/buffers; device discovery, conversion, playback, WebRTC, and Opus media live in `omp-voice`. The TypeScript host owns authenticated signaling and sideband protocol handling.
 
 ### SIXEL image encoding (`sixel`)
 
-- **JS input boundary**: `Uint8Array` containing encoded image bytes.
+- **JS input boundary**: `Uint8Array` containing encoded image bytes, target pixel dimensions, and a required terminal-background RGB number packed as `0xRRGGBB`.
+- **Validation boundary**: target width and height must be greater than zero; `backgroundRgb` must fit in 24 bits (`0x000000` through `0xffffff`).
 - **Rust decode boundary**: format is guessed with `ImageReader::with_guessed_format()`, then decoded to `DynamicImage`.
-- **Resize boundary**: image is resized with `resize_exact(..., FilterType::Lanczos3)` only when source dimensions differ from `targetWidthPx`/`targetHeightPx`.
-- **Output boundary**: `encodeSixel(...)` returns a SIXEL escape string synchronously.
+- **Resize boundary**: Lanczos3 resampling runs only when source dimensions differ from `targetWidthPx`/`targetHeightPx`. Alpha-bearing images are converted to RGBA8 and premultiplied in place before filtering; opaque formats retain their native-format resize path.
+- **Compositing boundary**: after resizing, premultiplied RGB is composited against `backgroundRgb` without applying alpha again. Unscaled images retain straight-alpha blending. Partially transparent output pixels become opaque before palette quantization; fully transparent pixels remain transparent.
+- **Output boundary**: `encodeSixel(...)` returns a SIXEL escape string synchronously. `encodeSixelAsync(...)` performs the same conversion on the native blocking pool and returns `Promise<string>`.
 
-The configured `image` features enable PNG, JPEG, WebP, GIF, and BMP decoding. Invalid target dimensions (`0` width or height) fail with `Target SIXEL dimensions must be greater than zero`.
+The configured `image` features enable PNG, JPEG, WebP, GIF, and BMP decoding. Invalid target dimensions (`0` width or height) fail with `Target SIXEL dimensions must be greater than zero`; an out-of-range RGB value fails with `SIXEL background must be a packed 24-bit RGB color`. Re-encode when the terminal background RGB changes.
 
 `decodeSixelToPng(bytes)` synchronously converts one SIXEL control string into PNG bytes. It preflights raster declarations, repeats, and row advances before decoding, then checks the decoded dimensions again. Limits are 20 MiB input/output, 8192 pixels per edge, and 4,194,304 decoded pixels; malformed or oversized input throws.
 
@@ -79,18 +84,47 @@ The configured `image` features enable PNG, JPEG, WebP, GIF, and BMP decoding. I
 
 `renderSnapcompactPng(text, options)` renders pre-normalized text on a bounded bitmap and asynchronously returns a **base64-encoded PNG string**. The N-API transport type is `Latin1String`, but the string contains base64 text rather than raw one-byte PNG data; base64-decode it before treating the result as PNG bytes. `options.size` is required and must be `1..16384`; optional controls include `font`, `cellWidth`, `cellHeight`, `variant`, `lineRepeat`, `stretch`, and `columns`. Fonts are `"5x8"` (default), `"6x12"`, `"8x13"`, `"8x8"`, and `"silver"`; variants are `"sent"` (default) and `"bw"`; columns are `1` (default) or `2`. Output height hugs used rows and overflowing input is ignored. `U+000E`/`U+000F` toggle dim-gray ink without consuming cells. `snapcompactSupportedChars(font, chars)` preserves supported glyphs and renderer control characters.
 
-### HTML conversion (`html`)
+### HTML conversion (`renderHtml`, `Reader`)
 
-- **JS input boundary**: HTML `string` + optional `{ cleanContent?: boolean; skipImages?: boolean }`.
-- **Rust conversion boundary**: conversion is scheduled through `task::blocking("html_to_markdown", (), ...)`; there is no timeout/abort option on this export.
-- **Output boundary**: Markdown `string` promise.
+The reader engine lives in the pure `omp-web` crate (`crates/web`) and is bound
+through `crates/natives/src/web.rs`; it performs no network access.
+
+- **JS input boundary**: `renderHtml(html, options?)` accepts an HTML `string`
+  plus optional `{ format?: "markdown" | "text"; mode?: "auto" | "full"; hidden?: "drop" | "reachable" | "all"; images?: boolean; width?: number; baseUrl?: string }`.
+- **Rust conversion boundary**: rendering is scheduled on the native blocking
+  pool through `omp-web`; there is no timeout/abort option on this export.
+- **Output boundary**: Markdown or plain text `string` promise.
 
 Conversion behavior:
 
-- `cleanContent` defaults to `false`.
-- When `cleanContent=true`, preprocessing is enabled with `PreprocessingPreset::Aggressive`, `remove_navigation=true`, and `remove_forms=true`.
-- `skipImages` defaults to `false` and is passed to `html_to_markdown_rs::ConversionOptions`.
-- Conversion explicitly selects `TierStrategy::Tier2`. A `DepthLimitExceeded` warning is promoted to a rejection instead of returning partial Markdown.
+- `format` defaults to `markdown`; `mode` defaults to `auto`, the reader that
+  selects the main content and removes boilerplate. `full` renders the whole
+  document instead.
+- `hidden` defaults to `drop`: hidden content is dropped unless `reachable` or
+  `all` are requested.
+- `images` defaults to `true`; `width` defaults to `250` for the plain-text
+  writer and is ignored by the Markdown writer.
+- `baseUrl` resolves relative links and image sources.
+
+The Markdown writer emits ATX headings, paragraphs with collapsed whitespace,
+strong/emphasis/code/del/sub/sup, links resolved against `baseUrl` (dropping
+`javascript:`), nested and ordered lists, blockquotes, `pre`/`code` with a
+class-derived language, `hr`, `br`, definition lists, and GFM tables for
+rectangular inline-cell tables; layout tables are flattened to blocks. The
+plain-text writer reproduces `lynx -dump -nolist -width <width>` layout (UTF-8,
+default styles) without embedding Lynx source or implementing its interactive
+browser, network access, alternate charsets, or style sheets.
+
+`new Reader(options?)` drives the same engine over a URL as a sans-I/O state
+machine. `open(url)` and `resolve(response)` return `fetch`, `browse`, or `done`
+steps carrying `{ url, method, headers, body, maxBytes, purpose }` requests or a
+page/blob/failed output; the TypeScript host performs the HTTP request or the
+headless-browser load and resolves each step. The engine owns user-agent
+retries, bot-wall and JavaScript-shell verdicts, charset decoding, payload
+classification, `Refresh` and meta refresh, Markdown alternates,
+`Accept: text/markdown` negotiation, llms.txt and feed candidates,
+linked-document fallback, embedded data for shells, selection, writing, and
+judging.
 
 ### Clipboard (`clipboard`)
 
@@ -107,9 +141,11 @@ There is no current `packages/natives` TS wrapper that emits OSC52, handles Term
 
 - `countTokens(input, encoding?)` accepts a single string or an array of strings.
 - Arrays return one aggregate token count. Batches of at least 16 strings use Rayon when the global pool is available; smaller batches count serially.
-- Default encoding is `O200kBase`. Other exports are `Cl100kBase`, `ClaudeV3`, `ClaudeV47`, `ClaudeV5`, `ClaudeV5Sonnet`, `Qwen3`, `DeepSeekV3`, `KimiK2`, `Glm5`, and `Jev`.
+- Default encoding is `O200kBase`. Other exports are `Cl100kBase`, `ClaudeV3`, `ClaudeV47`, `ClaudeV5`, `ClaudeV5Sonnet`, `Qwen3`, `DeepSeekV3`, `KimiK2`, `Glm5`, `Qwen2`, `MiniMax`, `Llama4`, and `Jev`.
 - `tokens.rs` dispatches to the embedded `utok` tokenizer using JS UTF-16 input directly. Vocabularies are decoded on first use and reused.
 - Counts measure content, not wire-protocol framing. BPE encodings use ordinary encoding without special-token handling; Claude counts exclude fixed per-message frames.
+
+To add a counter for a model without a published tokenizer, see [How to implement token counting for foreign models](./token-counting-for-foreign-models.md).
 
 ### DeviceCheck
 
@@ -127,33 +163,38 @@ There is no current `packages/natives` TS wrapper that emits OSC52, handles Term
 - **Collection boundary**: profiling samples are produced by `profile_region(tag)` guards, including those in `task::blocking`, `task::blocking_mapped`, and `task::future`.
 - **Storage format**: fixed-size circular buffer (`MAX_SAMPLES = 10_000`) storing stack path, duration, and timestamp.
 - **Output boundary**: `getWorkProfile(lastSeconds)` returns:
-  - `folded`: folded-stack text (flamegraph input)
-  - `summary`: markdown table summary
-  - `svg`: optional flamegraph SVG
-  - `totalMs`, `sampleCount`
+   - `folded`: folded-stack text (flamegraph input)
+   - `summary`: markdown table summary
+   - `svg`: optional flamegraph SVG
+   - `totalMs`, `sampleCount`
 
 ## Lifecycle and state transitions
 
 ### SIXEL lifecycle
 
-1. `encodeSixel(bytes, targetWidthPx, targetHeightPx)` validates target dimensions.
+1. `encodeSixel(bytes, targetWidthPx, targetHeightPx, backgroundRgb)` validates target dimensions and the packed 24-bit background RGB.
 2. Rust guesses and decodes the encoded image.
-3. Image is resized exactly to the target dimensions when needed.
-4. Pixels are converted to RGBA8 and encoded with `icy_sixel::sixel_encode`.
-5. The SIXEL escape string is returned synchronously.
+3. When resizing an alpha-bearing image, RGB is premultiplied in place in an RGBA8 buffer, including clearing hidden colors in fully transparent pixels.
+4. Lanczos3 resizes the premultiplied image to the target dimensions. Opaque formats resize without premultiplication; unscaled images skip both steps.
+5. The terminal background is composited into partial-alpha pixels without multiplying coverage twice. Fully transparent pixels remain transparent.
+6. The composited pixels are encoded with `icy_sixel::sixel_encode`, and the SIXEL escape string is returned synchronously.
 
-Failure transitions:
+`encodeSixelAsync(bytes, targetWidthPx, targetHeightPx, backgroundRgb)` runs the same lifecycle on the native blocking pool and resolves with the escape string.
 
-- Format detection/decode failure throws.
-- Invalid target dimensions throw.
-- SIXEL encoding failure throws with `Failed to encode SIXEL: ...`.
+Failure transitions (the synchronous form throws; the asynchronous form rejects):
+
+- Format detection/decode failure fails the conversion.
+- Invalid target dimensions fail the conversion.
+- Out-of-range background RGB fails with `SIXEL background must be a packed 24-bit RGB color`.
+- SIXEL encoding failure fails with `Failed to encode SIXEL: ...`.
 
 ### HTML lifecycle
 
-1. `htmlToMarkdown(html, options)` schedules a blocking conversion task.
-2. Conversion runs with defaulted options (`cleanContent=false`, `skipImages=false`) unless specified.
-3. The upstream converter owns normalization and preprocessing. Native code rejects conversion errors and `DepthLimitExceeded` warnings rather than accepting partial Markdown.
-4. Returns markdown string or rejects with `Conversion error: ...`.
+1. `renderHtml(html, options)` schedules a render on the native blocking pool.
+2. Rendering runs with defaulted options (`format=markdown`, `mode=auto`, `hidden=drop`, `images=true`, `width=250`) unless specified.
+3. `mode=auto` runs one reader behaviour: it selects the main content and removes boilerplate. `mode=full` renders everything visible.
+4. The Markdown writer owns rendering and normalization; the plain-text writer owns Lynx-style layout.
+5. Returns a Markdown or plain-text string (empty when the selected mode finds no content).
 
 ### Clipboard lifecycle
 
@@ -178,12 +219,14 @@ Failure transitions:
 
 - Unsupported or corrupted image input is a strict failure.
 - Invalid SIXEL target dimensions are a strict failure.
+- Invalid packed background RGB is a strict failure.
 - No JS fallback path is exposed by the natives package.
 
 ### HTML
 
-- Conversion errors are strict failures.
+- `renderHtml` returns the best-effort rendering for the selected mode; an empty string means the mode found no content.
 - Option omission is defaulting, not failure.
+- `Reader` reports transport failures, walls, and JavaScript shells as output steps rather than throwing.
 
 ### Clipboard
 

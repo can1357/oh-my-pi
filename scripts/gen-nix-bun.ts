@@ -7,7 +7,7 @@ import { $which } from "../packages/utils/src/which";
 const repoRoot = path.join(import.meta.dir, "..");
 
 /** Pinned npm package matching flake.lock's bun2nix revision (`0f2a1f…`). */
-export const BUN2NIX_NPM_SPEC = "bun2nix@2.1.2";
+const BUN2NIX_NPM_SPEC = "bun2nix@2.1.2";
 /**
  * Restamp a `bun.lock` whose `lockfileVersion` is 2 back to 1 so the pinned
  * bun2nix (which rejects anything but version 1) can parse it.
@@ -18,7 +18,7 @@ export const BUN2NIX_NPM_SPEC = "bun2nix@2.1.2";
  * upgrades a loaded v1 lockfile. Version 3+ (scoped override objects) does
  * change content, so it throws instead of downgrading.
  */
-export function normalizeLockfileVersion(contents: string): string {
+function normalizeLockfileVersion(contents: string): string {
 	const stamp = /^(\s*"lockfileVersion":\s*)(\d+)(,)/m.exec(contents);
 	if (!stamp) throw new Error("bun.lock is missing a lockfileVersion stamp");
 	const version = Number(stamp[2]);
@@ -32,7 +32,7 @@ export function normalizeLockfileVersion(contents: string): string {
 }
 
 /** Canonicalize generated Nix output to exactly one trailing LF. */
-export function normalizeGeneratedNix(contents: string): string {
+function normalizeGeneratedNix(contents: string): string {
 	return `${contents.replace(/[\r\n]+$/, "")}\n`;
 }
 
@@ -73,7 +73,9 @@ export async function generateNixBunDeps(generator: NixBunDepsGenerator = resolv
 			repoRoot,
 		);
 	} else {
-		await $`bunx ${generator.package} -l bun.lock -c ../ -o nix/bun.nix`.cwd(repoRoot);
+		// `bun x`, not `bunx`: on Windows `bunx.exe` installs the package by re-running itself as `bunx add …`,
+		// which it reads as another `bunx` call and never finishes.
+		await $`bun x ${generator.package} -l bun.lock -c ../ -o nix/bun.nix`.cwd(repoRoot);
 	}
 
 	const outputPath = path.join(repoRoot, "nix/bun.nix");

@@ -1,16 +1,19 @@
-import { ToolError } from "@oh-my-pi/pi-tui/tools/tool-errors";
-import { JsRuntime, type RuntimeCallIdentity, type RuntimeHooks, shadowSnapshotDigest } from "./shared/runtime";
-import type {
-	RunErrorPayload,
-	SessionSnapshot,
-	ToolReply,
-	Transport,
-	WorkerInbound,
-	WorkerOutbound,
+import { ToolError } from "../../tools/tool-errors";
+import { isRecord } from "@oh-my-pi/pi-utils";
+import { JsRuntime, type RuntimeHooks } from "./shared/runtime";
+import { trackRun } from "./shared/file-tracking";
+import {
+	errorFromRunPayload,
+	evalErrorPayload,
+	type SessionSnapshot,
+	type RunTouchLog,
+	type ToolReply,
+	type Transport,
+	type WorkerInbound,
+	type WorkerOutbound,
 } from "./worker-protocol";
 
 interface PendingTool {
-	runId: string;
 	resolve(value: unknown): void;
 	reject(error: Error): void;
 }
@@ -18,7 +21,6 @@ interface PendingTool {
 interface ActiveRun {
 	runId: string;
 	filename: string;
-	pendingTools: Map<string, PendingTool>;
 	/** Rejections floated by this run's cell code, captured before its result was sent. */
 	floatingRejections: unknown[];
 }
@@ -66,27 +68,8 @@ export type WorkerCoreOptions =
 
 /** Finished-cell filenames retained for attributing rejections that surface after the run settled. */
 const RECENT_CELL_FILES_MAX = 256;
-
-function errorPayload(error: unknown): RunErrorPayload {
-	if (error instanceof Error) {
-		return {
-			name: error.name,
-			message: error.message,
-			stack: error.stack,
-			isAbort: error.name === "AbortError" || error.name === "ToolAbortError",
-			isToolError: error.name === "ToolError" || error instanceof ToolError,
-		};
-	}
-	return { message: String(error) };
-}
-
-function errorFromPayload(payload: RunErrorPayload): Error {
-	const ctor = payload.isToolError ? ToolError : Error;
-	const error = new ctor(payload.message);
-	if (payload.name) error.name = payload.name;
-	if (payload.stack) error.stack = payload.stack;
-	return error;
-}
+/** Detailed late errors shown by the next cell before summarizing the remainder. */
+const LATE_REJECTION_NOTICES_MAX = 10;
 
 /**
  * Fold rejections floated by cell code into the run result: an otherwise
@@ -100,13 +83,26 @@ function foldFloatingRejections(active: ActiveRun, result: RunResult, hooks: Run
 	let folded = result;
 	let reported = rejections;
 	if (result.ok) {
-		const error = errorPayload(rejections[0]);
-		error.message = `Unhandled rejection (missing await?): ${error.message}`;
+		const error = evalErrorPayload(rejections[0]);
+		const message = `Unhandled rejection (missing await?): ${error.message}`;
+		if (error.stack) {
+			const name = error.name ?? "Error";
+			const header = error.message ? `${name}: ${error.message}` : name;
+			const annotatedHeader = `${name}: ${message}`;
+			// A cached/custom stack may no longer describe the current message. Keep
+			// its diagnostics intact and append the annotation; the formatter then
+			// deliberately leaves that mismatched stack unfiltered.
+			error.stack =
+				error.stack === header || error.stack.startsWith(`${header}\n`)
+					? annotatedHeader + error.stack.slice(header.length)
+					: `${error.stack}\n${annotatedHeader}`;
+		}
+		error.message = message;
 		folded = { type: "result", runId: active.runId, ok: false, error };
 		reported = rejections.slice(1);
 	}
 	for (const reason of reported) {
-		const payload = errorPayload(reason);
+		const payload = evalErrorPayload(reason);
 		hooks.onText(`[unhandled rejection] ${payload.name ?? "Error"}: ${payload.message}\n`);
 	}
 	return folded;
@@ -116,7 +112,10 @@ export class WorkerCore {
 	#transport: Transport;
 	#runtime: JsRuntime | null = null;
 	#runs = new Map<string, ActiveRun>();
+	#pendingTools = new Map<string, PendingTool>();
 	#recentCellFiles = new Set<string>();
+	#lateRejections: string[] = [];
+	#omittedLateRejections = 0;
 	#unsubscribe: () => void;
 	#uninstallRejectionGuard: () => void;
 	#options: WorkerCoreOptions;
@@ -191,11 +190,19 @@ export class WorkerCore {
 				}
 			}
 			if (recent) {
+				const payload = evalErrorPayload(reason);
+				if (this.#lateRejections.length < LATE_REJECTION_NOTICES_MAX) {
+					this.#lateRejections.push(
+						`[unhandled rejection from finished cell ${recent}; missing await?] ${payload.stack ?? `${payload.name ?? "Error"}: ${payload.message}`}\n`,
+					);
+				} else {
+					this.#omittedLateRejections++;
+				}
 				this.#transport.send({
 					type: "log",
 					level: "warn",
 					msg: "Unhandled rejection from a finished eval cell (missing await?)",
-					meta: { filename: recent, error: errorPayload(reason) },
+					meta: { filename: recent, error: payload },
 				});
 				return true;
 			}
@@ -213,7 +220,7 @@ export class WorkerCore {
 				type: "log",
 				level: "warn",
 				msg: "Unhandled rejection during concurrent eval runs; cannot attribute to a cell",
-				meta: { error: errorPayload(reason) },
+				meta: { error: evalErrorPayload(reason) },
 			});
 			return true;
 		}
@@ -230,67 +237,15 @@ export class WorkerCore {
 					// Same-realm harnesses deliver messages on a microtask. A sync throw
 					// from ensureRuntime/setCwd would otherwise become a process-fatal
 					// unhandledRejection on the main thread.
-					this.#transport.send({ type: "init-failed", error: errorPayload(error) });
+					this.#transport.send({ type: "init-failed", error: evalErrorPayload(error) });
 				}
 				return;
 			case "run":
-				void this.#runOne(msg.runId, msg.code, msg.filename, msg.snapshot);
+				void this.#runOne(msg.runId, msg.code, msg.filename, msg.snapshot, msg.touchLog);
 				return;
 			case "tool":
 				void this.#invokeTool(msg);
 				return;
-			case "shadow-snapshot": {
-				if (this.#runs.size > 0) {
-					this.#transport.send({
-						type: "shadow-snapshot",
-						id: msg.id,
-						eligible: false,
-						reason: "runtime is busy",
-					});
-					return;
-				}
-				try {
-					const runtime = this.#ensureRuntime(msg.snapshot);
-					this.#transport.send({
-						type: "shadow-snapshot",
-						id: msg.id,
-						eligible: true,
-						snapshot: runtime.snapshotUserGlobals(),
-					});
-				} catch (error) {
-					this.#transport.send({
-						type: "shadow-snapshot",
-						id: msg.id,
-						eligible: false,
-						reason: error instanceof Error ? error.message : String(error),
-					});
-				}
-				return;
-			}
-			case "run-if-snapshot-matches": {
-				if (this.#runs.size > 0) {
-					this.#transport.send({ type: "shadow-run", id: msg.id, eligible: false, reason: "runtime is busy" });
-					return;
-				}
-				try {
-					const runtime = this.#ensureRuntime(msg.snapshot);
-					const current = runtime.snapshotUserGlobals();
-					if (current.revision !== msg.expectedRevision || shadowSnapshotDigest(current) !== msg.expectedDigest) {
-						this.#transport.send({ type: "shadow-run", id: msg.id, eligible: false, reason: "snapshot changed" });
-						return;
-					}
-					this.#transport.send({ type: "shadow-run", id: msg.id, eligible: true });
-					void this.#runOne(msg.runId, msg.code, msg.filename, msg.snapshot);
-				} catch (error) {
-					this.#transport.send({
-						type: "shadow-run",
-						id: msg.id,
-						eligible: false,
-						reason: error instanceof Error ? error.message : String(error),
-					});
-				}
-				return;
-			}
 			case "tool-reply":
 				this.#deliverToolReply(msg.id, msg.reply);
 				return;
@@ -305,6 +260,7 @@ export class WorkerCore {
 		if (this.#runtime) {
 			this.#runtime.setCwd(snapshot.cwd);
 			this.#runtime.setPackageRoot(snapshot.packageRoot);
+			this.#runtime.setLocalRoots(snapshot.localRoots);
 			return this.#runtime;
 		}
 		this.#runtime = new JsRuntime({
@@ -346,29 +302,47 @@ export class WorkerCore {
 				type: "log",
 				level: "warn",
 				msg: "JS eval subprocess could not enter the session cwd",
-				meta: { cwd, error: errorPayload(error) },
+				meta: { cwd, error: evalErrorPayload(error) },
 			});
 		}
 	}
 
-	async #runOne(runId: string, code: string, filename: string, snapshot: SessionSnapshot): Promise<void> {
-		const active: ActiveRun = { runId, filename, pendingTools: new Map(), floatingRejections: [] };
+	async #runOne(
+		runId: string,
+		code: string,
+		filename: string,
+		snapshot: SessionSnapshot,
+		touchLog: RunTouchLog | undefined,
+	): Promise<void> {
+		const active: ActiveRun = { runId, filename, floatingRejections: [] };
 		this.#runs.set(runId, active);
 		const hooks: RuntimeHooks = {
 			onText: chunk => this.#transport.send({ type: "text", runId, chunk }),
 			onDisplay: output => this.#transport.send({ type: "display", runId, output }),
-			callTool: (name, args, identity) => this.#callTool(active, name, args, identity),
+			callTool: (name, args, signal) => this.#callTool(active, name, args, signal),
 		};
+		for (const notice of this.#lateRejections.splice(0)) hooks.onText(notice);
+		if (this.#omittedLateRejections > 0) {
+			hooks.onText(`[+${this.#omittedLateRejections} more late rejections]\n`);
+			this.#omittedLateRejections = 0;
+		}
 		let result: RunResult;
 		try {
 			const runtime = this.#ensureRuntime(snapshot, runId);
+			// An isolated worker owns its realm's modules; inline, the realm is the host's.
+			if (touchLog && this.#options.mode === "isolated") trackRun(touchLog, () => runtime.touchLog());
 			runtime.setCwd(snapshot.cwd);
 			runtime.syncPreludes(snapshot.preludes ?? []);
-			const value = await runtime.run(code, filename, hooks, { runId, cwd: snapshot.cwd });
-			runtime.displayValue(value, hooks);
+			const value = await runtime.run(code, filename, hooks, {
+				runId,
+				cwd: snapshot.cwd,
+				localRoots: snapshot.localRoots ?? {},
+				touchLog,
+			});
+			runtime.echo(value, hooks);
 			result = { type: "result", runId, ok: true };
 		} catch (error) {
-			result = { type: "result", runId, ok: false, error: errorPayload(error) };
+			result = { type: "result", runId, ok: false, error: evalErrorPayload(error) };
 		}
 		try {
 			// One event-loop turn so rejections the cell already floated surface
@@ -387,14 +361,13 @@ export class WorkerCore {
 		const active: ActiveRun = {
 			runId: msg.runId,
 			filename: `tool-${msg.runId}`,
-			pendingTools: new Map(),
 			floatingRejections: [],
 		};
 		this.#runs.set(msg.runId, active);
 		const hooks: RuntimeHooks = {
 			onText: chunk => this.#transport.send({ type: "text", runId: msg.runId, chunk }),
 			onDisplay: output => this.#transport.send({ type: "display", runId: msg.runId, output }),
-			callTool: (name, args) => this.#callTool(active, name, args),
+			callTool: (name, args, signal) => this.#callTool(active, name, args, signal),
 		};
 
 		try {
@@ -431,10 +404,9 @@ export class WorkerCore {
 				}
 				envelope = { ok: true, value: cloneable };
 			}
-			this.#transport.send({ type: "display", runId: msg.runId, output: { type: "json", data: envelope } });
-			this.#transport.send({ type: "result", runId: msg.runId, ok: true });
+			this.#transport.send({ type: "result", runId: msg.runId, ok: true, value: envelope });
 		} catch (error) {
-			this.#transport.send({ type: "result", runId: msg.runId, ok: false, error: errorPayload(error) });
+			this.#transport.send({ type: "result", runId: msg.runId, ok: false, error: evalErrorPayload(error) });
 		} finally {
 			this.#runs.delete(msg.runId);
 			this.#rememberCellFile(active.filename);
@@ -450,43 +422,76 @@ export class WorkerCore {
 		}
 	}
 
-	async #callTool(active: ActiveRun, name: string, args: unknown, identity?: RuntimeCallIdentity): Promise<unknown> {
+	async #callTool(active: ActiveRun, name: string, args: unknown, signal?: AbortSignal): Promise<unknown> {
 		const id = `tc-${active.runId}-${crypto.randomUUID()}`;
 		const { promise, resolve, reject } = Promise.withResolvers<unknown>();
-		active.pendingTools.set(id, { runId: active.runId, resolve, reject });
+		this.#pendingTools.set(id, { resolve, reject });
+		// The cell's own abort signal for this call (e.g. a codemode script ending or timing out) settles it at
+		// once with the signal's reason and cancels the host-side call; a tool that ignores its cancel cannot
+		// hold the cell's await, and its late reply finds no pending call.
+		const cancel = (): void => {
+			if (!this.#pendingTools.delete(id)) return;
+			reject(signal!.reason);
+			try {
+				this.#transport.send({ type: "tool-cancel", id, runId: active.runId });
+			} catch {
+				// Transport gone: the pending call is failed by close/release.
+			}
+		};
+		signal?.addEventListener("abort", cancel, { once: true });
 		try {
-			this.#transport.send({ type: "tool-call", id, runId: active.runId, name, args, identity });
+			this.#transport.send({ type: "tool-call", id, runId: active.runId, name, args });
 		} catch (error) {
 			// Non-serializable args (DataCloneError from postMessage / IPC send).
 			// No reply will ever arrive; fail this call instead of stranding a
 			// pending entry until close.
-			active.pendingTools.delete(id);
+			this.#pendingTools.delete(id);
 			reject(error);
 		}
-		return await promise;
+		try {
+			return await promise;
+		} catch (error) {
+			// Bridge errors are constructed outside the cell, so retain its origin
+			// even when the call rejects after the run has finished.
+			this.#rememberCellFile(active.filename);
+			// The signal's reason belongs to the cell and may be shared by other calls: rethrow it untouched.
+			if (error instanceof Error && error !== signal?.reason) {
+				let call = name;
+				if (name === "__prelude__" && isRecord(args) && typeof args.name === "string") {
+					call = args.name;
+					if (isRecord(args.parameters) && typeof args.parameters.action === "string") {
+						call += `.${args.parameters.action}`;
+					}
+				}
+				error.stack = `${error.stack ?? error.message}\n    at ${call} (${active.filename})`;
+			}
+			throw error;
+		} finally {
+			signal?.removeEventListener("abort", cancel);
+		}
 	}
 
 	#deliverToolReply(id: string, reply: ToolReply): void {
-		for (const active of this.#runs.values()) {
-			const pending = active.pendingTools.get(id);
-			if (!pending) continue;
-			active.pendingTools.delete(id);
-			if (reply.ok) pending.resolve(reply.value);
-			else pending.reject(errorFromPayload(reply.error));
-			return;
-		}
+		const pending = this.#pendingTools.get(id);
+		if (!pending) return;
+		this.#pendingTools.delete(id);
+		if (reply.ok) pending.resolve(reply.value);
+		else pending.reject(errorFromRunPayload(reply.error));
 	}
 
-	#close(): void {
-		for (const active of this.#runs.values()) {
-			for (const pending of active.pendingTools.values()) {
-				pending.reject(new ToolError("JS worker closed"));
-			}
-			active.pendingTools.clear();
+	/** Fails pending tool calls, forgets runs, and disposes the runtime: what closing and disposing share. */
+	#releaseRuntime(): void {
+		for (const pending of this.#pendingTools.values()) {
+			pending.reject(new ToolError("JS worker closed"));
 		}
+		this.#pendingTools.clear();
 		this.#runs.clear();
 		this.#runtime?.dispose?.();
 		this.#runtime = null;
+	}
+
+	#close(): void {
+		this.#releaseRuntime();
 		this.#transport.send({ type: "closed" });
 		this.#uninstallRejectionGuard();
 		this.#unsubscribe();
@@ -494,15 +499,7 @@ export class WorkerCore {
 	}
 
 	dispose(): void {
-		for (const active of this.#runs.values()) {
-			for (const pending of active.pendingTools.values()) {
-				pending.reject(new ToolError("JS worker closed"));
-			}
-			active.pendingTools.clear();
-		}
-		this.#runs.clear();
-		this.#runtime?.dispose?.();
-		this.#runtime = null;
+		this.#releaseRuntime();
 		this.#uninstallRejectionGuard();
 		this.#unsubscribe();
 		try {

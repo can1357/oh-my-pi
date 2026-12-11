@@ -19,27 +19,41 @@ import * as path from "node:path";
 import * as readline from "node:readline";
 import {
 	type AuthCredential,
+	type AuthCredentialSnapshotEntry,
 	AuthStorage,
 	getEnvApiKey,
 	getOAuthProviders,
+	isLoginListed,
+	isSameOAuthAccount,
 	listProvidersWithEnvKey,
+	matchesReplacementCredential,
 	type OAuthCredential,
-	type OAuthProvider,
-	PROVIDER_REGISTRY,
 	SqliteAuthCredentialStore,
 } from "@oh-my-pi/pi-ai";
-import { AuthBrokerClient, DEFAULT_AUTH_BROKER_BIND, startAuthBroker } from "@oh-my-pi/pi-ai/auth-broker";
+import {
+	AuthBrokerClient,
+	DEFAULT_AUTH_BROKER_BIND,
+	openLocalAuthCredentialStore,
+	startAuthBroker,
+} from "@oh-my-pi/pi-ai/auth-broker";
 import { refreshOAuthToken } from "@oh-my-pi/pi-ai/oauth";
 import type { OAuthCredentials } from "@oh-my-pi/pi-ai/oauth/types";
-import { $which, APP_NAME, getAgentDbPath, getConfigRootDir, logger, VERSION } from "@oh-my-pi/pi-utils";
+import { BROKER_CALLBACK_PORT_ENV, resolveCallbackPort } from "@oh-my-pi/pi-ai/registry/engine/oauth-code";
+import { authPolicyFor, providerDeviceBound } from "@oh-my-pi/pi-catalog/compat/auth";
+import { $which, APP_NAME, getAgentDbPath, getConfigRootDir, logger, postmortem, VERSION } from "@oh-my-pi/pi-utils";
 import chalk from "@oh-my-pi/pi-utils/chalk";
 import { setTransports as setLoggerTransports } from "@oh-my-pi/pi-utils/logger";
 import { $ } from "bun";
 import { refreshManagedMcpOAuthCredential } from "../mcp/oauth-credentials";
 import { isManagedMCPOAuthCredentialId, mcpOAuthServerUrlFromCredentialId } from "../mcp/oauth-flow";
-import { resolveAuthBrokerConfig } from "../session/auth-broker-config";
+import {
+	applyUnpausedProviders,
+	resolveAuthBrokerConfig,
+	resolveEffectiveSettings,
+} from "../session/auth-broker-config";
 import { pickIndex, pickOAuthProvider, runTerminalOAuthLogin } from "./oauth-terminal";
-import { generateToken, readTokenFile, writeTokenFile } from "./token-file";
+import { untilShutdownSignal } from "./shutdown-signal";
+import { generateToken, printTokenFile, readTokenFile, writeTokenFile } from "./token-file";
 
 export type AuthBrokerAction = "serve" | "token" | "login" | "logout" | "status" | "import" | "migrate" | "list";
 
@@ -76,13 +90,6 @@ const ACTIONS: readonly AuthBrokerAction[] = [
 	"status",
 	"list",
 ];
-
-/** Callback ports baked from the per-provider OAuth flow modules. */
-const CALLBACK_PORTS: Record<string, number> = Object.fromEntries(
-	PROVIDER_REGISTRY.flatMap(provider =>
-		provider.callbackPort != null ? [[provider.id, provider.callbackPort] as [string, number]] : [],
-	),
-);
 
 function getTokenFilePath(): string {
 	return path.join(getConfigRootDir(), "auth-broker.token");
@@ -121,7 +128,7 @@ export function refreshBrokerOAuthCredential(
 	}
 	// Non-MCP rows: same per-provider path AuthStorage would take by default
 	// (the serve process registers no custom OAuth providers).
-	return refreshOAuthToken(provider as OAuthProvider, credential);
+	return refreshOAuthToken(provider, credential, signal);
 }
 
 /** The `omp auth-broker serve` vault: tokens refresh in this process through {@link refreshBrokerOAuthCredential}. */
@@ -138,11 +145,14 @@ async function runServe(flags: AuthBrokerCommandArgs["flags"]): Promise<void> {
 	// stdout so a process supervisor (pm2, journald, k8s) captures them, and
 	// skip the rotating ~/.omp/logs/ file the TUI default would have used.
 	setLoggerTransports({ console: true, file: false });
+	// SIGTERM/SIGINT are a supervisor's stop or restart, not a failure: exit 0 once
+	// the cleanup pass (which saves an in-flight token refresh) finishes.
+	postmortem.exitCleanlyOnStopSignals();
 
 	const bind = flags.bind ?? DEFAULT_AUTH_BROKER_BIND;
 	const token = await ensureToken();
-	const dbPath = getAgentDbPath();
-	const store = await SqliteAuthCredentialStore.open(dbPath);
+	applyUnpausedProviders(await resolveEffectiveSettings());
+	const store = await openLocalAuthCredentialStore();
 	const storage = createBrokerAuthStorage(store);
 	await storage.credentials.reload();
 	const handle = startAuthBroker({
@@ -155,49 +165,37 @@ async function runServe(flags: AuthBrokerCommandArgs["flags"]): Promise<void> {
 	logger.info("auth-broker listening", { url: handle.url });
 	logger.info("auth-broker bearer token loaded", { path: getTokenFilePath(), mode: "0600" });
 
-	const shutdown = async (signal: NodeJS.Signals): Promise<void> => {
+	// Stopping returns from `serve` and leaves the exit to the process signal handler, which first
+	// waits for a refresh still saving a token the provider already rotated. Exiting here would
+	// drop that save and leave the store with a spent refresh token.
+	const stopped = Promise.withResolvers<void>();
+	const shutdown = (signal: NodeJS.Signals): void => {
 		logger.info("auth-broker shutting down", { signal });
-		await handle.close();
-		storage.close();
-		process.exit(0);
+		void handle
+			.close()
+			.finally(() => storage.close())
+			.then(stopped.resolve, stopped.reject);
 	};
-	process.once("SIGINT", () => void shutdown("SIGINT"));
-	process.once("SIGTERM", () => void shutdown("SIGTERM"));
-
-	// Block forever; lifecycle is signal-driven.
-	await new Promise<never>(() => {});
-}
-
-async function runToken(flags: AuthBrokerCommandArgs["flags"]): Promise<void> {
-	if (flags.regenerate) {
-		const next = generateToken();
-		await writeTokenFile(getTokenFilePath(), next);
-		if (flags.json) {
-			process.stdout.write(`${JSON.stringify({ token: next, path: getTokenFilePath() })}\n`);
-		} else {
-			process.stdout.write(`${next}\n`);
-		}
-		return;
-	}
-	const token = await ensureToken();
-	if (flags.json) {
-		process.stdout.write(`${JSON.stringify({ token, path: getTokenFilePath() })}\n`);
-	} else {
-		process.stdout.write(`${token}\n`);
-	}
+	await untilShutdownSignal(shutdown, stopped.promise);
 }
 
 async function runLogin(flags: AuthBrokerCommandArgs["flags"]): Promise<void> {
 	if (flags.via && !flags.provider) {
 		throw new Error("Usage: omp auth-broker login <provider> --via=user@host (provider required for remote login)");
 	}
+	applyUnpausedProviders(await resolveEffectiveSettings());
 	const providers = getOAuthProviders();
 	// One interface for picker + login prompts; closed before `--via` hands
 	// stdin to ssh.
 	const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
 	let providerArg: string;
 	try {
-		providerArg = flags.provider ?? (await pickOAuthProvider(rl, providers));
+		providerArg =
+			flags.provider ??
+			(await pickOAuthProvider(
+				rl,
+				providers.filter(p => isLoginListed(p)),
+			));
 		if (!providers.some(p => p.id === providerArg)) {
 			throw new Error(
 				`Unknown OAuth provider '${providerArg}'. Known: ${providers
@@ -219,7 +217,7 @@ async function runLogin(flags: AuthBrokerCommandArgs["flags"]): Promise<void> {
 async function runLocalLogin(rl: readline.Interface, provider: string): Promise<void> {
 	// Drive the per-provider OAuth dance in-process. Persists into the same
 	// SQLite store the broker uses.
-	const store = await SqliteAuthCredentialStore.open(getAgentDbPath());
+	const store = await openLocalAuthCredentialStore();
 	const storage = new AuthStorage(store);
 	await storage.credentials.reload();
 	try {
@@ -230,21 +228,32 @@ async function runLocalLogin(rl: readline.Interface, provider: string): Promise<
 	}
 }
 
-async function runRemoteLogin(provider: string, via: string, dryRun: boolean): Promise<void> {
-	const port = CALLBACK_PORTS[provider];
-	if (port === undefined) {
+/** SSH must forward the same concrete port the remote OAuth flow advertises to the browser. */
+export function remoteLoginSshArgs(provider: string, via: string): string[] {
+	const policy = authPolicyFor(provider);
+	const callback = policy?.login?.kind === "oauth-code" ? policy.login.callback : undefined;
+	const configurable = callback?.portEnv;
+	const port = callback && configurable ? resolveCallbackPort(callback, provider) : policy?.callbackPort;
+	if (configurable && port === 0) {
+		throw new Error(`${configurable}=0 cannot be forwarded over SSH; choose a fixed port or unset it.`);
+	}
+	if (!port) {
 		throw new Error(
 			`No known OAuth callback port for '${provider}'. Use device-code flow on the broker host directly.`,
 		);
 	}
-	const sshArgs = [
+	return [
 		"-L",
 		`${port}:127.0.0.1:${port}`,
 		"-o",
 		"ExitOnForwardFailure=yes",
 		via,
-		`${APP_NAME} auth-broker login ${provider}`,
+		`env ${BROKER_CALLBACK_PORT_ENV}=${port} ${APP_NAME} auth-broker login ${provider}`,
 	];
+}
+
+async function runRemoteLogin(provider: string, via: string, dryRun: boolean): Promise<void> {
+	const sshArgs = remoteLoginSshArgs(provider, via);
 	if (dryRun) {
 		process.stdout.write(`ssh ${sshArgs.map(a => (a.includes(" ") ? `'${a}'` : a)).join(" ")}\n`);
 		return;
@@ -290,7 +299,8 @@ async function runLogout(flags: AuthBrokerCommandArgs["flags"]): Promise<void> {
 }
 
 async function runList(flags: AuthBrokerCommandArgs["flags"]): Promise<void> {
-	const providers = getOAuthProviders();
+	applyUnpausedProviders(await resolveEffectiveSettings());
+	const providers = getOAuthProviders().filter(p => isLoginListed(p));
 	if (flags.json) {
 		process.stdout.write(`${JSON.stringify(providers.map(p => ({ id: p.id, name: p.name })))}\n`);
 		return;
@@ -311,9 +321,6 @@ async function runList(flags: AuthBrokerCommandArgs["flags"]): Promise<void> {
 const CLIPROXY_TYPE_TO_PROVIDER: Record<string, string> = {
 	claude: "anthropic",
 	codex: "openai-codex",
-	gemini: "google-gemini-cli",
-	antigravity: "google-antigravity",
-	"gemini-cli": "google-gemini-cli",
 };
 
 interface CliProxyCredentialJson {
@@ -512,7 +519,7 @@ async function runImport(flags: AuthBrokerCommandArgs["flags"]): Promise<void> {
 		return;
 	}
 
-	const store = await SqliteAuthCredentialStore.open(getAgentDbPath());
+	const store = await openLocalAuthCredentialStore();
 	try {
 		for (const entry of entries) {
 			await store.upsertAuthCredential(entry.provider, entry.credential);
@@ -546,58 +553,26 @@ function credentialIdentity(provider: string, credential: AuthCredential): strin
 }
 
 /**
- * Build the set of "identities already on the broker" so re-runs are idempotent.
- * For OAuth, identity = email|accountId|projectId, each org-qualified when the
- * row carries an organization (one Anthropic email can hold a Team seat AND a
- * personal Max plan — those must migrate as two rows). A row with NO base
- * identity but an orgId (login recovered neither email nor account) is marked
- * by the org alone, so re-running migrate does not re-upload a stale refresh
- * token over the broker's newer one. For api_key, we collapse to a single
- * marker per provider (broker has no concept of "multiple api keys per
- * provider with different identities"; upsert would coalesce them).
+ * Whether the broker already holds this credential, so re-runs are idempotent.
+ * An OAuth row is held when uploading it would replace a broker row (the store's
+ * own identity match), so no upload overwrites the broker's newer refresh token,
+ * or when a broker row is the same account stored under another identity key, so
+ * no upload duplicates it. API keys collapse to a single one per provider.
  */
-function indexBrokerSnapshot(snapshot: {
-	credentials: Array<{
-		provider: string;
-		credential: { type: string; email?: string; accountId?: string; projectId?: string; orgId?: string };
-	}>;
-}): Map<string, Set<string>> {
-	const out = new Map<string, Set<string>>();
-	for (const entry of snapshot.credentials) {
-		const ids = out.get(entry.provider) ?? new Set<string>();
-		if (entry.credential.type === "api_key") {
-			ids.add("@api_key");
-		} else {
-			const orgSuffix = entry.credential.orgId ? `|org:${entry.credential.orgId}` : "";
-			if (entry.credential.email) ids.add(`email:${entry.credential.email}${orgSuffix}`);
-			if (entry.credential.accountId) ids.add(`accountId:${entry.credential.accountId}${orgSuffix}`);
-			if (entry.credential.projectId) ids.add(`projectId:${entry.credential.projectId}${orgSuffix}`);
-			if (
-				!entry.credential.email &&
-				!entry.credential.accountId &&
-				!entry.credential.projectId &&
-				entry.credential.orgId
-			) {
-				ids.add(`org:${entry.credential.orgId}`);
-			}
-		}
-		out.set(entry.provider, ids);
-	}
-	return out;
-}
-
-function brokerAlreadyHas(existing: Map<string, Set<string>>, provider: string, credential: AuthCredential): boolean {
-	const ids = existing.get(provider);
-	if (!ids) return false;
-	if (credential.type === "api_key") return ids.has("@api_key");
-	const orgSuffix = credential.orgId ? `|org:${credential.orgId}` : "";
-	if (credential.email && ids.has(`email:${credential.email}${orgSuffix}`)) return true;
-	if (credential.accountId && ids.has(`accountId:${credential.accountId}${orgSuffix}`)) return true;
-	if (credential.projectId && ids.has(`projectId:${credential.projectId}${orgSuffix}`)) return true;
-	if (!credential.email && !credential.accountId && !credential.projectId && credential.orgId) {
-		return ids.has(`org:${credential.orgId}`);
-	}
-	return false;
+function brokerAlreadyHas(
+	existing: readonly AuthCredentialSnapshotEntry[],
+	provider: string,
+	credential: AuthCredential,
+): boolean {
+	return existing.some(entry => {
+		if (entry.provider !== provider) return false;
+		if (credential.type === "api_key") return entry.credential.type === "api_key";
+		return (
+			entry.credential.type === "oauth" &&
+			(matchesReplacementCredential(provider, entry.credential, entry.identityKey, credential) ||
+				isSameOAuthAccount(entry.credential, credential))
+		);
+	});
 }
 
 async function runMigrate(flags: AuthBrokerCommandArgs["flags"]): Promise<void> {
@@ -616,7 +591,7 @@ async function runMigrate(flags: AuthBrokerCommandArgs["flags"]): Promise<void> 
 	const client = new AuthBrokerClient({ url: brokerConfig.url, token: brokerConfig.token });
 	const snapshotResult = await client.fetchSnapshot();
 	if (snapshotResult.status !== 200) throw new Error("Auth broker returned no snapshot");
-	const existing = indexBrokerSnapshot(snapshotResult.snapshot);
+	const existing = snapshotResult.snapshot.credentials;
 
 	const plan: MigratePlanEntry[] = [];
 	const skipped: MigrateSkip[] = [];
@@ -641,6 +616,15 @@ async function runMigrate(flags: AuthBrokerCommandArgs["flags"]): Promise<void> 
 				continue;
 			}
 			const identity = credentialIdentity(row.provider, row.credential);
+			if (providerDeviceBound(row.provider)) {
+				skipped.push({
+					source: "local-sqlite",
+					provider: row.provider,
+					identity,
+					reason: "login is bound to this machine's key and never leaves it",
+				});
+				continue;
+			}
 			if (row.credential.type === "oauth" && flags.includeOauth !== true) {
 				skipped.push({
 					source: "local-sqlite",
@@ -766,9 +750,13 @@ async function runStatus(flags: AuthBrokerCommandArgs["flags"]): Promise<void> {
 	try {
 		const health = await client.healthz();
 		if (flags.json) {
-			process.stdout.write(`${JSON.stringify({ url: cfg.url, ...health })}\n`);
+			process.stdout.write(`${JSON.stringify({ url: cfg.url, ...health, clientVersion: VERSION })}\n`);
 		} else {
-			process.stdout.write(`${chalk.green("OK")} ${cfg.url} (version=${health.version ?? "unknown"})\n`);
+			const skew =
+				health.version !== undefined && health.version !== VERSION
+					? ` ${chalk.yellow(`differs from this omp (${VERSION})`)}`
+					: "";
+			process.stdout.write(`${chalk.green("OK")} ${cfg.url} (version=${health.version ?? "unknown"})${skew}\n`);
 		}
 	} catch (error) {
 		const message = error instanceof Error ? error.message : String(error);
@@ -787,7 +775,7 @@ export async function runAuthBrokerCommand(cmd: AuthBrokerCommandArgs): Promise<
 			await runServe(cmd.flags);
 			return;
 		case "token":
-			await runToken(cmd.flags);
+			await printTokenFile(getTokenFilePath(), ensureToken, cmd.flags);
 			return;
 		case "login":
 			await runLogin(cmd.flags);

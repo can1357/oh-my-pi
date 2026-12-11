@@ -1,58 +1,22 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
-import type { AssistantMessage } from "@oh-my-pi/pi-ai";
-import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import {
 	PRINT_MODE_ADVISOR_DRAIN_TIMEOUT_MS,
 	PRINT_MODE_ERROR_ADVISOR_DRAIN_TIMEOUT_MS,
+	type PrintModeOptions,
 	runPrintMode,
 } from "@oh-my-pi/pi-coding-agent/modes/print-mode";
 import type { PlanModeState } from "@oh-my-pi/pi-coding-agent/plan-mode/state";
 import type { AgentSession, AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { CREDENTIAL_DISABLED_NOTICE_SOURCE } from "@oh-my-pi/pi-coding-agent/session/credential-disabled-notice";
+import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { PlanProposalHandler } from "@oh-my-pi/pi-coding-agent/tools/resolve";
+import { assistantText, type CapturedStdio, captureStdio, fakePrintSession } from "./helpers/ucodingagen17";
 
-function makeAssistantMessage(text: string): AssistantMessage {
-	const timestamp = Date.now();
-	const usage = {
-		input: 0,
-		output: 0,
-		cacheRead: 0,
-		cacheWrite: 0,
-		totalTokens: 0,
-		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-	};
-	return {
-		role: "assistant",
-		content: [{ type: "text", text }],
-		api: "anthropic-messages",
-		provider: "anthropic",
-		model: "claude-sonnet-4-5",
-		stopReason: "stop",
-		usage,
-		timestamp,
-	};
-}
-
-interface DelayedSession {
-	session: AgentSession;
-	promptStarted: Promise<void>;
-	resolvePrompt: () => void;
-	getPlanModeAtPrompt: () => PlanModeState | undefined;
-	getTextOutputCommitted: () => boolean;
-	getModeChanges: () => Array<{ mode: string; data?: Record<string, unknown> }>;
-	getPlanProposalHandler: () => PlanProposalHandler | undefined;
-	getCurrentPlanMode: () => PlanModeState | undefined;
-	emit: (event: AgentSessionEvent) => void;
-	getAbortCalls: () => number;
-}
-
-function createDelayedSession(
-	finalMessage: AssistantMessage,
-	options: { defaultPlanMode?: boolean } = {},
-): DelayedSession {
-	const messages: AssistantMessage[] = [];
-	const { promise: promptStarted, resolve: markPromptStarted } = Promise.withResolvers<void>();
-	const { promise: promptReleased, resolve: resolvePrompt } = Promise.withResolvers<void>();
+/** A session whose prompt blocks until `resolvePrompt`, then replies with `finalText`. */
+function createDelayedSession(finalText: string, { defaultPlanMode = false } = {}) {
+	const promptStarted = Promise.withResolvers<void>();
+	const promptReleased = Promise.withResolvers<void>();
 	let advisorDrainPrepared = false;
 	let planModeState: PlanModeState | undefined;
 	let planModeAtPrompt: PlanModeState | undefined;
@@ -61,11 +25,7 @@ function createDelayedSession(
 	let planProposalHandler: PlanProposalHandler | undefined;
 	let subscriber: ((event: AgentSessionEvent) => void) | undefined;
 	let textOutputCommitted = true;
-	let abortCalls = 0;
-
-	const session = {
-		state: { messages },
-		getLastAssistantMessage: () => messages.findLast(message => message.role === "assistant"),
+	const session = fakePrintSession({
 		sessionManager: {
 			getHeader: () => undefined,
 			buildSessionContext: () => ({ messages: [] }),
@@ -77,12 +37,8 @@ function createDelayedSession(
 				return "mode-change";
 			},
 		},
-		settings: Settings.isolated({
-			"plan.enabled": true,
-			"plan.defaultOnStartup": options.defaultPlanMode === true,
-		}),
+		settings: Settings.isolated({ "plan.enabled": true, "plan.defaultOnStartup": defaultPlanMode }),
 		model: undefined,
-		isStreaming: false,
 		getPlanReferencePath: () => "",
 		getEnabledToolNames: () => enabledToolNames,
 		hasBuiltInTool: (name: string) => name === "write",
@@ -93,10 +49,10 @@ function createDelayedSession(
 		setPlanModeState: (state: PlanModeState | undefined) => {
 			planModeState = state;
 		},
-		preparePlanForReview: async (title: string) => {
-			const details = { planFilePath: `local://${title}-plan.md`, title, planExists: true };
-			return { content: [{ type: "text" as const, text: "Plan ready for review." }], details };
-		},
+		preparePlanForReview: async (title: string) => ({
+			content: [{ type: "text" as const, text: "Plan ready for review." }],
+			details: { planFilePath: `local://${title}-plan.md`, title, planExists: true },
+		}),
 		setPlanProposalHandler: (handler: PlanProposalHandler | null) => {
 			planProposalHandler = handler ?? undefined;
 		},
@@ -105,12 +61,9 @@ function createDelayedSession(
 			thinkingLevel: undefined,
 			explicitThinkingLevel: false,
 		}),
-		extensionRunner: undefined,
 		markPlanInternalAbortPending: () => {},
 		clearPlanInternalAbortPending: () => {},
-		abort: async () => {
-			abortCalls++;
-		},
+		abort: async () => {},
 		setTextOutputCommitted: (committed: boolean) => {
 			textOutputCommitted = committed;
 		},
@@ -121,9 +74,9 @@ function createDelayedSession(
 		prompt: async () => {
 			planModeAtPrompt = planModeState;
 			if (advisorDrainPrepared) throw new Error("headless advisor delivery armed before prompt completion");
-			markPromptStarted();
-			await promptReleased;
-			messages.push(finalMessage);
+			promptStarted.resolve();
+			await promptReleased.promise;
+			session.state.messages.push(assistantText(finalText));
 			return true;
 		},
 		prepareForHeadlessAdvisorDrain: () => {
@@ -132,147 +85,110 @@ function createDelayedSession(
 		waitForAdvisorCatchup: async () => {
 			if (!advisorDrainPrepared) throw new Error("advisor catch-up started before headless delivery was armed");
 		},
-		dispose: async () => {},
-	} as unknown as AgentSession;
-
+	});
 	return {
 		session,
-		promptStarted,
-		resolvePrompt,
-		getPlanModeAtPrompt: () => planModeAtPrompt,
-		getModeChanges: () => modeChanges,
-		getPlanProposalHandler: () => planProposalHandler,
-		getTextOutputCommitted: () => textOutputCommitted,
-		getCurrentPlanMode: () => planModeState,
-		emit: event => subscriber?.(event),
-		getAbortCalls: () => abortCalls,
+		promptStarted: promptStarted.promise,
+		resolvePrompt: () => promptReleased.resolve(),
+		planModeAtPrompt: () => planModeAtPrompt,
+		modeChanges,
+		planProposalHandler: () => planProposalHandler,
+		textOutputCommitted: () => textOutputCommitted,
+		emit: (event: AgentSessionEvent) => subscriber?.(event),
 	};
 }
 
+/** A session whose advisor catch-up blocks until `release`, recording its timeout. */
+function createCatchupSession(reply: AgentMessage, onCatchup?: () => void) {
+	const catchup = Promise.withResolvers<void>();
+	const started = Promise.withResolvers<void>();
+	const state = { disposed: false, timeoutMs: undefined as number | undefined };
+	const session = fakePrintSession(
+		{
+			waitForAdvisorCatchup: async (timeoutMs: number) => {
+				state.timeoutMs = timeoutMs;
+				started.resolve();
+				await catchup.promise;
+				onCatchup?.();
+			},
+			dispose: async () => {
+				state.disposed = true;
+			},
+		},
+		reply,
+	);
+	return { session, state, started: started.promise, release: () => catchup.resolve() };
+}
+
+const failure = () => assistantText("", { stopReason: "error", errorMessage: "primary request failed" });
+
 describe("print mode working indicator", () => {
-	let stderrOutput: string[];
-	let stdoutOutput: string[];
-	let stdoutEvents: Array<"write" | "flush">;
-
+	let stdio: CapturedStdio;
 	beforeEach(() => {
-		stderrOutput = [];
-		stdoutOutput = [];
-		stdoutEvents = [];
-		vi.spyOn(process.stderr, "write").mockImplementation((chunk: unknown) => {
-			stderrOutput.push(String(chunk));
-			return true;
-		});
-		vi.spyOn(process.stdout, "write").mockImplementation((...args: unknown[]) => {
-			const chunk = args[0];
-			if (typeof chunk === "string") {
-				stdoutOutput.push(chunk);
-				if (chunk.length > 0) stdoutEvents.push("write");
-			}
-			const last = args[args.length - 1];
-			if (typeof last === "function") {
-				stdoutEvents.push("flush");
-				last();
-			}
-			return true;
-		});
+		stdio = captureStdio();
 	});
-
 	afterEach(() => {
 		vi.restoreAllMocks();
 	});
 
-	it("does not enter startup plan mode in headless print mode and warns instead (#8272)", async () => {
-		const delayed = createDelayedSession(makeAssistantMessage("final answer"), { defaultPlanMode: true });
-		const run = runPrintMode(delayed.session, { mode: "text", initialMessage: "Reply with exactly: OK" });
-
+	/** Runs print mode, calling `whilePending` once the prompt has started and before it resolves. */
+	async function runDelayed(
+		delayed: { session: AgentSession; promptStarted: Promise<void>; resolvePrompt(): void },
+		options: Omit<PrintModeOptions, "initialMessage">,
+		whilePending: () => void = () => {},
+	) {
+		const run = runPrintMode(delayed.session, { initialMessage: "hello", ...options });
 		await delayed.promptStarted;
 		try {
-			// Headless has no surface to review/approve/exit a plan, so the startup
-			// default must not arm the plan-review flow — doing so stranded the turn
-			// until the deadline (issue #8272).
-			expect(delayed.getPlanModeAtPrompt()).toBeUndefined();
-			expect(delayed.getModeChanges()).toEqual([]);
-			expect(delayed.getPlanProposalHandler()).toBeUndefined();
-			expect(stderrOutput.join("")).toContain("plan.defaultOnStartup is ignored in print mode");
+			whilePending();
 		} finally {
 			delayed.resolvePrompt();
 			await run;
 		}
+	}
 
-		expect(stdoutOutput.join("")).toBe("final answer\n");
+	it("does not enter startup plan mode in headless print mode and warns instead (#8272)", async () => {
+		const delayed = createDelayedSession("final answer", { defaultPlanMode: true });
+		await runDelayed(delayed, { mode: "text" }, () => {
+			expect(delayed.planModeAtPrompt()).toBeUndefined();
+			expect(delayed.modeChanges).toEqual([]);
+			expect(delayed.planProposalHandler()).toBeUndefined();
+			expect(stdio.err()).toContain("plan.defaultOnStartup is ignored in print mode");
+		});
+		expect(stdio.out()).toBe("final answer\n");
 	});
 
 	it("suppresses the startup-default note when the headless plan flow is already active", async () => {
-		const delayed = createDelayedSession(makeAssistantMessage("final answer"), { defaultPlanMode: true });
-		const run = runPrintMode(delayed.session, {
-			mode: "text",
-			initialMessage: "Reply with exactly: OK",
-			planYolo: true,
+		const delayed = createDelayedSession("final answer", { defaultPlanMode: true });
+		await runDelayed(delayed, { mode: "text", planYolo: true }, () => {
+			expect(stdio.err()).not.toContain("plan.defaultOnStartup");
 		});
-
-		await delayed.promptStarted;
-		try {
-			expect(stderrOutput.join("")).not.toContain("plan.defaultOnStartup");
-		} finally {
-			delayed.resolvePrompt();
-			await run;
-		}
 	});
 
-	it("writes a text-mode working indicator before the prompt resolves and prints the final answer afterward", async () => {
-		const delayed = createDelayedSession(makeAssistantMessage("final answer"));
-		const run = runPrintMode(delayed.session, { mode: "text", initialMessage: "hello" });
-
-		await delayed.promptStarted;
-		try {
-			expect(stderrOutput.join("")).toContain("Working");
-			expect(stdoutOutput.join("")).toBe("");
-			expect(delayed.getTextOutputCommitted()).toBe(false);
-		} finally {
-			delayed.resolvePrompt();
-			await run;
-		}
-
-		expect(stdoutOutput.join("")).toBe("final answer\n");
-		expect(delayed.getTextOutputCommitted()).toBe(true);
-	});
-
-	it("does not write the text-mode working indicator in JSON mode while the prompt is pending", async () => {
-		const delayed = createDelayedSession(makeAssistantMessage("json answer"));
-		const run = runPrintMode(delayed.session, { mode: "json", initialMessage: "hello" });
-
-		await delayed.promptStarted;
-		try {
-			expect(stderrOutput.join("")).toBe("");
-			expect(delayed.getTextOutputCommitted()).toBe(true);
-		} finally {
-			delayed.resolvePrompt();
-			await run;
-		}
-	});
-
-	it("writes the text-mode working indicator once across successive prompts", async () => {
-		const delayed = createDelayedSession(makeAssistantMessage("final answer"));
-		const run = runPrintMode(delayed.session, {
-			mode: "text",
-			initialMessage: "hello",
-			messages: ["follow-up"],
+	it("writes the text-mode working indicator once, before the prompt resolves, then prints the final answer", async () => {
+		const delayed = createDelayedSession("final answer");
+		await runDelayed(delayed, { mode: "text", messages: ["follow-up"] }, () => {
+			expect(stdio.err()).toBe("Working...\n");
+			expect(stdio.out()).toBe("");
+			expect(delayed.textOutputCommitted()).toBe(false);
 		});
+		expect(stdio.err()).toBe("Working...\n");
+		expect(stdio.out()).toContain("final answer\n");
+		expect(delayed.textOutputCommitted()).toBe(true);
+	});
 
-		await delayed.promptStarted;
-		delayed.resolvePrompt();
-		await run;
-
-		expect(stderrOutput.join("")).toBe("Working...\n");
+	it("does not write the working indicator in JSON mode", async () => {
+		const delayed = createDelayedSession("json answer");
+		await runDelayed(delayed, { mode: "json" }, () => {
+			expect(stdio.err()).toBe("");
+			expect(delayed.textOutputCommitted()).toBe(true);
+		});
 	});
 
 	it("writes an automatic sign-out notice to stderr in text mode and no other notice", async () => {
-		const delayed = createDelayedSession(makeAssistantMessage("final answer"));
-		const run = runPrintMode(delayed.session, { mode: "text", initialMessage: "hello" });
+		const delayed = createDelayedSession("final answer");
 		const signedOut = "A Test account was signed out automatically. Run /login to sign in again.";
-
-		await delayed.promptStarted;
-		try {
+		await runDelayed(delayed, { mode: "text" }, () => {
 			delayed.emit({ type: "notice", level: "warning", message: "Advisor lagging", source: "advisor" });
 			delayed.emit({
 				type: "notice",
@@ -280,160 +196,68 @@ describe("print mode working indicator", () => {
 				message: signedOut,
 				source: CREDENTIAL_DISABLED_NOTICE_SOURCE,
 			});
-		} finally {
-			delayed.resolvePrompt();
-			await run;
-		}
-
-		expect(stderrOutput.join("")).toBe(`Working...\nWarning: ${signedOut}\n`);
-		expect(stdoutOutput.join("")).toBe("final answer\n");
+		});
+		expect(stdio.err()).toBe(`Working...\nWarning: ${signedOut}\n`);
+		expect(stdio.out()).toBe("final answer\n");
 	});
 
 	it("flushes late JSON advisor events after catch-up before disposing", async () => {
-		const message = makeAssistantMessage("advisor-aware answer");
-		const messages: AssistantMessage[] = [];
-		const { promise: catchup, resolve: resolveCatchup } = Promise.withResolvers<void>();
-		const { promise: catchupStarted, resolve: markCatchupStarted } = Promise.withResolvers<void>();
-		let disposed = false;
-		let catchupTimeoutMs: number | undefined;
 		let subscriber: ((event: AgentSessionEvent) => void) | undefined;
-		const session = {
-			state: { messages },
-			getLastAssistantMessage: () => messages.findLast(message => message.role === "assistant"),
-			sessionManager: {
-				getHeader: () => undefined,
-				buildSessionContext: () => ({ messages: [] }),
-				getEntries: () => [],
-				onPersistenceError: () => () => {},
-				onPersistenceNotice: () => () => {},
-			},
-			settings: Settings.isolated(),
-			extensionRunner: undefined,
+		const fixture = createCatchupSession(assistantText("advisor-aware answer"), () =>
+			subscriber?.({
+				type: "message_end",
+				message: {
+					role: "custom",
+					customType: "advisor",
+					content: "late advisor review",
+					display: true,
+					attribution: "agent",
+					timestamp: Date.now(),
+				},
+			}),
+		);
+		Object.assign(fixture.session, {
 			subscribe: (listener: (event: AgentSessionEvent) => void) => {
 				subscriber = listener;
 				return () => {};
 			},
-			prompt: async () => {
-				messages.push(message);
-				return true;
-			},
-			prepareForHeadlessAdvisorDrain: () => {},
-			waitForAdvisorCatchup: async (timeoutMs: number) => {
-				catchupTimeoutMs = timeoutMs;
-				markCatchupStarted();
-				await catchup;
-				subscriber?.({
-					type: "message_end",
-					message: {
-						role: "custom",
-						customType: "advisor",
-						content: "late advisor review",
-						display: true,
-						attribution: "agent",
-						timestamp: Date.now(),
-					},
-				});
-			},
-			dispose: async () => {
-				disposed = true;
-			},
-		} as unknown as AgentSession;
+		});
 
-		const run = runPrintMode(session, { mode: "json", initialMessage: "hello" });
-		await catchupStarted;
-		expect(disposed).toBe(false);
-		resolveCatchup();
+		const run = runPrintMode(fixture.session, { mode: "json", initialMessage: "hello" });
+		await fixture.started;
+		expect(fixture.state.disposed).toBe(false);
+		fixture.release();
 		await run;
 
-		expect(disposed).toBe(true);
-		expect(catchupTimeoutMs).toBe(PRINT_MODE_ADVISOR_DRAIN_TIMEOUT_MS);
-		expect(stdoutOutput.join("")).toContain("late advisor review");
-		expect(stdoutEvents.at(-1)).toBe("flush");
+		expect(fixture.state).toEqual({ disposed: true, timeoutMs: PRINT_MODE_ADVISOR_DRAIN_TIMEOUT_MS });
+		expect(stdio.out()).toContain("late advisor review");
+		expect(stdio.stdoutEvents.at(-1)).toBe("flush");
 	});
 
-	it("waits for advisor catch-up before returning a terminal failure", async () => {
-		const message = makeAssistantMessage("");
-		message.stopReason = "error";
-		message.errorMessage = "primary request failed";
-		const messages: AssistantMessage[] = [];
-		const { promise: catchup, resolve: resolveCatchup } = Promise.withResolvers<void>();
-		const { promise: catchupStarted, resolve: markCatchupStarted } = Promise.withResolvers<void>();
-		let disposed = false;
-		let catchupTimeoutMs: number | undefined;
-		const session = {
-			state: { messages },
-			getLastAssistantMessage: () => messages.findLast(message => message.role === "assistant"),
-			sessionManager: {
-				getHeader: () => undefined,
-				buildSessionContext: () => ({ messages: [] }),
-				getEntries: () => [],
-				onPersistenceError: () => () => {},
-				onPersistenceNotice: () => () => {},
-			},
-			settings: Settings.isolated(),
-			extensionRunner: undefined,
-			subscribe: () => () => {},
-			prompt: async () => {
-				messages.push(message);
-				return true;
-			},
-			setTextOutputCommitted: () => {},
-			prepareForHeadlessAdvisorDrain: () => {},
-			waitForAdvisorCatchup: async (timeoutMs: number) => {
-				catchupTimeoutMs = timeoutMs;
-				markCatchupStarted();
-				await catchup;
-			},
-			dispose: async () => {
-				disposed = true;
-			},
-		} as unknown as AgentSession;
-
-		const run = runPrintMode(session, { mode: "text", initialMessage: "hello" });
-		await catchupStarted;
-		expect(disposed).toBe(false);
-		resolveCatchup();
+	it("waits for the shorter advisor catch-up before returning a terminal failure", async () => {
+		const fixture = createCatchupSession(failure());
+		const run = runPrintMode(fixture.session, { mode: "text", initialMessage: "hello" });
+		await fixture.started;
+		expect(fixture.state.disposed).toBe(false);
+		fixture.release();
 
 		expect(await run).toBe(1);
-		expect(disposed).toBe(true);
-		expect(catchupTimeoutMs).toBe(PRINT_MODE_ERROR_ADVISOR_DRAIN_TIMEOUT_MS);
-		expect(stderrOutput.join("")).toContain("primary request failed");
+		expect(fixture.state).toEqual({ disposed: true, timeoutMs: PRINT_MODE_ERROR_ADVISOR_DRAIN_TIMEOUT_MS });
+		expect(stdio.err()).toContain("primary request failed");
 	});
 
-	it("returns exit code 1 for a terminal failure in JSON mode without writing to stderr", async () => {
-		const message = makeAssistantMessage("");
-		message.stopReason = "error";
-		message.errorMessage = "primary request failed";
-		const messages: AssistantMessage[] = [];
+	it("returns exit code 1 for a terminal failure in JSON mode without writing to stderr (#11498)", async () => {
 		let disposed = false;
-		const session = {
-			state: { messages },
-			getLastAssistantMessage: () => messages.findLast(message => message.role === "assistant"),
-			sessionManager: {
-				getHeader: () => undefined,
-				buildSessionContext: () => ({ messages: [] }),
-				getEntries: () => [],
-				onPersistenceError: () => () => {},
-				onPersistenceNotice: () => () => {},
+		const session = fakePrintSession(
+			{
+				dispose: async () => {
+					disposed = true;
+				},
 			},
-			settings: Settings.isolated(),
-			extensionRunner: undefined,
-			subscribe: () => () => {},
-			prompt: async () => {
-				messages.push(message);
-				return true;
-			},
-			prepareForHeadlessAdvisorDrain: () => {},
-			waitForAdvisorCatchup: async () => true,
-			dispose: async () => {
-				disposed = true;
-			},
-		} as unknown as AgentSession;
-
-		// JSON mode carries the error in the event stream, not on stderr; the exit
-		// code is what tells automation the turn failed (issue #11498).
+			failure(),
+		);
 		expect(await runPrintMode(session, { mode: "json", initialMessage: "hello" })).toBe(1);
 		expect(disposed).toBe(true);
-		expect(stderrOutput.join("")).toBe("");
+		expect(stdio.err()).toBe("");
 	});
 });

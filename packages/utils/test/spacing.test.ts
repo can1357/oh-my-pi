@@ -26,47 +26,14 @@ describe("getEditorConfigFormatting", () => {
 		expect(getEditorConfigFormatting(path.join(tempDir, "a.yaml"))).toEqual({});
 	});
 
-	it("derives tabSize and insertSpaces from `indent_size = <n>` (insertSpaces inferred)", async () => {
-		await fs.writeFile(
-			path.join(tempDir, ".editorconfig"),
-			["root = true", "", "[*]", "indent_size = 2", ""].join("\n"),
-		);
-		expect(getEditorConfigFormatting(path.join(tempDir, "a.yaml"))).toEqual({
-			tabSize: 2,
-			insertSpaces: true,
-		});
-	});
-
-	it("derives insertSpaces=false and tabSize from `indent_style = tab` + `tab_width`", async () => {
-		await fs.writeFile(
-			path.join(tempDir, ".editorconfig"),
-			["root = true", "", "[*]", "indent_style = tab", "tab_width = 4", ""].join("\n"),
-		);
-		expect(getEditorConfigFormatting(path.join(tempDir, "Makefile"))).toEqual({
-			tabSize: 4,
-			insertSpaces: false,
-		});
-	});
-
-	it("treats `indent_size = tab` as tabs", async () => {
-		await fs.writeFile(
-			path.join(tempDir, ".editorconfig"),
-			["root = true", "", "[*]", "indent_size = tab", "tab_width = 8", ""].join("\n"),
-		);
-		expect(getEditorConfigFormatting(path.join(tempDir, "x.go"))).toEqual({
-			tabSize: 8,
-			insertSpaces: false,
-		});
-	});
-
-	it("leaves tabSize undefined when only indent_style = tab is set (no tab_width)", async () => {
-		await fs.writeFile(
-			path.join(tempDir, ".editorconfig"),
-			["root = true", "", "[*]", "indent_style = tab", ""].join("\n"),
-		);
-		const result = getEditorConfigFormatting(path.join(tempDir, "x.go"));
-		expect(result.insertSpaces).toBe(false);
-		expect(result.tabSize).toBeUndefined();
+	it.each([
+		["indent_size = 2", { tabSize: 2, insertSpaces: true }],
+		["indent_style = tab\ntab_width = 4", { tabSize: 4, insertSpaces: false }],
+		["indent_size = tab\ntab_width = 8", { tabSize: 8, insertSpaces: false }],
+		["indent_style = tab", { tabSize: undefined, insertSpaces: false }],
+	])("derives formatting from %s", async (config, expected) => {
+		await Bun.write(path.join(tempDir, ".editorconfig"), `root = true\n[*]\n${config}\n`);
+		expect(getEditorConfigFormatting(path.join(tempDir, "x.go"))).toEqual(expected);
 	});
 
 	it("returns the deepest section's values when sections overlap", async () => {
@@ -84,7 +51,6 @@ describe("getEditorConfigFormatting", () => {
 		expect(getEditorConfigFormatting(null)).toEqual({});
 		expect(getEditorConfigFormatting("")).toEqual({});
 		const overlong = `${"a".repeat(2048)}/leaf.ts`;
-		expect(() => getEditorConfigFormatting(overlong)).not.toThrow();
 		expect(getEditorConfigFormatting(overlong)).toEqual({});
 	});
 
@@ -92,7 +58,6 @@ describe("getEditorConfigFormatting", () => {
 		const notADir = path.join(tempDir, "not-a-dir");
 		await fs.writeFile(notADir, "");
 		const fakeChild = path.join(notADir, "inner.ts");
-		expect(() => getEditorConfigFormatting(fakeChild)).not.toThrow();
 		expect(getEditorConfigFormatting(fakeChild)).toEqual({});
 	});
 });

@@ -1,3 +1,4 @@
+import { heapStats } from "bun:jsc";
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import { generateRoomKey, importRoomKey, open, seal } from "../../src/collab/crypto";
 import { type CollabFrame, packEnvelope, unpackEnvelope } from "../../src/collab/protocol";
@@ -8,6 +9,95 @@ const HIGH_WATER_MARK = 64 * 1024;
 const DRAIN_RETRY_MS = 25;
 /** `MAX_RETIRED_PEERS` in relay-client.ts. */
 const RETIREMENT_CAP = 256;
+/** `MAX_PEER_PENDING_SENDS` in relay-client.ts. */
+const PEER_SHARE = 32;
+const GREEDY = 1;
+const MiB = 1024 * 1024;
+
+let instances: BackpressuredWebSocket[] = [];
+let initialBufferedAmount = 0;
+
+class BackpressuredWebSocket {
+	static readonly CONNECTING = 0;
+	static readonly OPEN = 1;
+	static readonly CLOSING = 2;
+	static readonly CLOSED = 3;
+
+	binaryType = "arraybuffer";
+	bufferedAmount = initialBufferedAmount;
+	onclose: ((event: CloseEvent) => void) | null = null;
+	onerror: ((event: Event) => void) | null = null;
+	onmessage: ((event: MessageEvent) => void) | null = null;
+	onopen: ((event: Event) => void) | null = null;
+	readyState = BackpressuredWebSocket.CONNECTING;
+	sent: Uint8Array[] = [];
+
+	constructor(readonly url: string) {
+		instances.push(this);
+	}
+	send(data: Uint8Array): void {
+		this.sent.push(data);
+		this.bufferedAmount += data.byteLength;
+	}
+	open(): void {
+		this.readyState = BackpressuredWebSocket.OPEN;
+		this.onopen?.(new Event("open"));
+	}
+	/** Reopen as a host the relay accepted: its first relay message confirms the provisional reclaim open. */
+	openAccepted(): void {
+		this.open();
+		this.control({ t: "peer-joined", peer: 1 });
+	}
+	control(message: { t: string; peer: number }): void {
+		this.onmessage?.({ data: JSON.stringify(message) } as MessageEvent);
+	}
+	async deliver(key: CryptoKey, peer: number, name: string): Promise<void> {
+		const sealed = await seal(key, { t: "hello", proto: 1, name } as CollabFrame);
+		this.onmessage?.({ data: packEnvelope(peer, sealed).buffer } as MessageEvent);
+	}
+	targets(): (number | undefined)[] {
+		return this.sent.map(bytes => unpackEnvelope(bytes)?.peerId);
+	}
+	addEventListener(): void {}
+	ping(): void {}
+	terminate(): void {
+		this.readyState = BackpressuredWebSocket.CLOSED;
+	}
+	close(): void {
+		if (this.readyState === BackpressuredWebSocket.CLOSED) return;
+		this.readyState = BackpressuredWebSocket.CLOSED;
+		this.onclose?.({ code: 1000, reason: "closed" } as CloseEvent);
+	}
+}
+
+const sockets: CollabSocket[] = [];
+const releases: (() => void)[] = [];
+
+/**
+ * A connected, opened socket over a transport starting at `buffered` bytes.
+ * `real` seals with a genuine room key; otherwise encryption is stubbed to 4 bytes.
+ */
+async function openSocket(
+	opts: { role?: "host" | "guest"; buffered?: number; real?: boolean; stubEncrypt?: boolean; open?: boolean } = {},
+) {
+	instances = [];
+	initialBufferedAmount = opts.buffered ?? HIGH_WATER_MARK;
+	globalThis.WebSocket = BackpressuredWebSocket as unknown as typeof WebSocket;
+	const key = opts.real ? await importRoomKey(generateRoomKey()) : ({} as CryptoKey);
+	if (!opts.real && opts.stubEncrypt !== false) {
+		vi.spyOn(crypto.subtle, "encrypt").mockResolvedValue(new Uint8Array([1, 2, 3, 4]).buffer);
+	}
+	const socket = new CollabSocket({ wsUrl: "ws://localhost:8788/r/room", role: opts.role ?? "host", key });
+	sockets.push(socket);
+	const shed: number[] = [];
+	const closes: { reason: string; willReconnect: boolean }[] = [];
+	socket.onPeerOverload = peer => shed.push(peer);
+	socket.onClose = (reason, willReconnect) => closes.push({ reason, willReconnect });
+	socket.connect();
+	const ws = instances[0]!;
+	if (opts.open !== false) ws.open();
+	return { socket, ws, key, shed, closes };
+}
 
 async function waitUntil(predicate: () => boolean, message: string): Promise<void> {
 	const deadline = Date.now() + 3_000;
@@ -17,510 +107,322 @@ async function waitUntil(predicate: () => boolean, message: string): Promise<voi
 	}
 }
 
-class BackpressuredWebSocket {
-	static readonly CONNECTING = 0;
-	static readonly OPEN = 1;
-	static readonly CLOSING = 2;
-	static readonly CLOSED = 3;
-	static initialBufferedAmount = 0;
-	static instances: BackpressuredWebSocket[] = [];
-
-	readonly url: string;
-	binaryType = "arraybuffer";
-	bufferedAmount: number;
-	onclose: ((event: CloseEvent) => void) | null = null;
-	onerror: ((event: Event) => void) | null = null;
-	onmessage: ((event: MessageEvent) => void) | null = null;
-	onopen: ((event: Event) => void) | null = null;
-	readyState = BackpressuredWebSocket.CONNECTING;
-	sent: Uint8Array[] = [];
-
-	constructor(url: string) {
-		this.url = url;
-		this.bufferedAmount = BackpressuredWebSocket.initialBufferedAmount;
-		BackpressuredWebSocket.instances.push(this);
-	}
-
-	send(data: Uint8Array): void {
-		this.sent.push(data);
-		this.bufferedAmount += data.byteLength;
-	}
-
-	open(): void {
-		this.readyState = BackpressuredWebSocket.OPEN;
-		this.onopen?.(new Event("open"));
-	}
-
-	/** Reopen as a host the relay accepted: its first relay message confirms the provisional reclaim open. */
-	openAccepted(): void {
-		this.open();
-		this.onmessage?.({ data: JSON.stringify({ t: "peer-joined", peer: 1 }) } as MessageEvent);
-	}
-
-	close(): void {
-		if (this.readyState === BackpressuredWebSocket.CLOSED) return;
-		this.readyState = BackpressuredWebSocket.CLOSED;
-		this.onclose?.({ code: 1000, reason: "closed" } as CloseEvent);
+/** Drain the transport by hand until `done` holds or 3 s pass. */
+async function pump(ws: BackpressuredWebSocket, done: () => boolean, intervalMs = 20): Promise<void> {
+	const deadline = Date.now() + 3_000;
+	while (Date.now() < deadline && !done()) {
+		ws.bufferedAmount = 0;
+		await Bun.sleep(intervalMs);
 	}
 }
 
-describe("CollabSocket send backpressure", () => {
-	afterEach(() => {
-		globalThis.WebSocket = ORIGINAL_WEBSOCKET;
-		vi.restoreAllMocks();
-		vi.useRealTimers();
+/**
+ * Flush microtasks until {@link done} holds. Fake timers make a real wait
+ * impossible, and a fixed number of turns guesses at the sealing pipeline's depth.
+ */
+async function flushUntil(done: () => boolean, message: string): Promise<void> {
+	for (let turn = 0; turn < 200; turn++) {
+		if (done()) return;
+		await Promise.resolve();
+	}
+	throw new Error(message);
+}
+
+/** Turns to let a frame appear that should not; a negative can only be bounded. */
+async function settleTurns(turns = 20): Promise<void> {
+	for (let turn = 0; turn < turns; turn++) await Promise.resolve();
+}
+
+/** Hold the first decryption until `gate` resolves; `fail` makes every decryption throw. */
+function gateDecrypt(fail = false) {
+	const gate = Promise.withResolvers<void>();
+	let gated = false;
+	const realDecrypt = crypto.subtle.decrypt.bind(crypto.subtle);
+	const decrypt = vi.spyOn(crypto.subtle, "decrypt").mockImplementation(async (...args) => {
+		if (!gated) {
+			gated = true;
+			await gate.promise;
+		}
+		if (fail) throw new Error("bad key");
+		return realDecrypt(...args);
 	});
+	releases.push(gate.resolve);
+	return { gate, began: () => waitUntil(() => decrypt.mock.calls.length > 0, "decryption never began") };
+}
 
-	it("ends an overloaded connection explicitly instead of silently losing pending prompts", async () => {
-		vi.spyOn(crypto.subtle, "encrypt").mockResolvedValue(new Uint8Array([1, 2, 3, 4]).buffer);
-		BackpressuredWebSocket.instances = [];
-		BackpressuredWebSocket.initialBufferedAmount = HIGH_WATER_MARK;
-		globalThis.WebSocket = BackpressuredWebSocket as unknown as typeof WebSocket;
-		const socket = new CollabSocket({ wsUrl: "ws://localhost:8788/r/overload", role: "guest", key: {} as CryptoKey });
-		const closed = Promise.withResolvers<{ reason: string; reconnect: boolean }>();
-		socket.onClose = (reason, reconnect) => closed.resolve({ reason, reconnect });
-		try {
-			socket.connect();
-			const ws = BackpressuredWebSocket.instances[0]!;
-			ws.open();
-			for (let i = 0; i < 300; i++) socket.send({ t: "prompt", text: `effect ${i}` });
-			const result = await Promise.race([closed.promise, Bun.sleep(250).then(() => undefined)]);
-			expect(result).toMatchObject({ reconnect: false });
-			expect(result?.reason).toContain("resync");
-			expect(result?.reason).toContain("before retrying");
-			expect(ws.sent).toEqual([]);
-		} finally {
-			socket.close();
-		}
-	});
+/** A one-frame welcome batch: what the newcomer reservation is actually reserved for. */
+function welcomeBatch(message: string): Iterable<CollabFrame> {
+	return [{ t: "error", message }] as CollabFrame[];
+}
 
-	it("discards a stale targeted batch across a transient reconnect", async () => {
-		BackpressuredWebSocket.instances = [];
-		BackpressuredWebSocket.initialBufferedAmount = 0;
-		globalThis.WebSocket = BackpressuredWebSocket as unknown as typeof WebSocket;
-		// Real sealing: the enveloped size has to cross the high-water mark for the
-		// batch to still be queued when the transport drops.
-		const key = await importRoomKey(generateRoomKey());
-		const socket = new CollabSocket({ wsUrl: "ws://localhost:8788/r/rejoin", role: "host", key });
-		let generated = 0;
-		function* chunks(): Generator<CollabFrame> {
-			for (let i = 0; i < 60; i++) {
-				generated++;
-				yield {
-					t: "snapshot-chunk",
-					entries: [
-						{
-							type: "message",
-							id: `e${i}`,
-							parentId: null,
-							timestamp: "2026-09-08T00:00:00Z",
-							message: { role: "user", content: "x".repeat(32 * 1024), timestamp: 0 },
-						},
-					],
-					final: i === 59,
-				};
-			}
-		}
-		try {
-			socket.connect();
-			const first = BackpressuredWebSocket.instances[0]!;
-			first.open();
-			socket.sendBatch(chunks(), 7);
-			// Wait for the condition the test needs — the drain blocked above the
-			// high-water mark, so the batch is still queued when the transport drops.
-			// A sleep only guesses at how long real AES-GCM takes, and the first frame
-			// alone is ~32 KiB, half of what it takes to block.
-			await waitUntil(
-				() => first.bufferedAmount >= HIGH_WATER_MARK,
-				"the transport never blocked with the batch still queued",
-			);
-			expect(generated).toBeLessThan(60);
-
-			// Transient drop: code 1000 is not fatal, so the socket retries and the
-			// relay it comes back to is a new room with reissued peer ids.
-			const generatedAtDrop = generated;
-			first.close();
-			const appeared = Date.now() + 3_000;
-			while (BackpressuredWebSocket.instances.length < 2 && Date.now() < appeared) await Bun.sleep(20);
-			const second = BackpressuredWebSocket.instances[1];
-			if (!second) throw new Error("socket never retried after the transient drop");
-			second.openAccepted();
-			socket.send({ t: "error", message: "welcome stand-in for the new guest" }, 9);
-
-			const deadline = Date.now() + 3_000;
-			while (Date.now() < deadline && !second.sent.some(bytes => unpackEnvelope(bytes)?.peerId === 9)) {
-				second.bufferedAmount = 0;
-				await Bun.sleep(20);
-			}
-			const targets = second.sent.map(bytes => unpackEnvelope(bytes)?.peerId);
-			expect(targets).toContain(9);
-			// The stale batch must not resume: it would sit ahead of peer 9 forever.
-			expect(targets).not.toContain(7);
-			expect(generated).toBe(generatedAtDrop);
-		} finally {
-			socket.close();
-		}
-	}, 15_000);
-
-	it("serves a reissued peer id after a reconnect", async () => {
-		vi.spyOn(crypto.subtle, "encrypt").mockResolvedValue(new Uint8Array([1, 2, 3, 4]).buffer);
-		BackpressuredWebSocket.instances = [];
-		BackpressuredWebSocket.initialBufferedAmount = 0;
-		globalThis.WebSocket = BackpressuredWebSocket as unknown as typeof WebSocket;
-		const socket = new CollabSocket({ wsUrl: "ws://localhost:8788/r/reissue", role: "host", key: {} as CryptoKey });
-		try {
-			socket.connect();
-			const first = BackpressuredWebSocket.instances[0]!;
-			first.open();
-			first.onmessage?.({ data: JSON.stringify({ t: "peer-left", peer: 1 }) } as MessageEvent);
-			expect(socket.isServing(1)).toBe(false);
-
-			first.close();
-			const appeared = Date.now() + 3_000;
-			while (BackpressuredWebSocket.instances.length < 2 && Date.now() < appeared) await Bun.sleep(20);
-			const second = BackpressuredWebSocket.instances[1];
-			if (!second) throw new Error("socket never retried after the transient drop");
-			second.openAccepted();
-
-			// The recreated room hands out ids from 1 again, so retiring an id must
-			// not outlive the connection that retired it.
-			expect(socket.isServing(1)).toBe(true);
-			socket.send({ t: "error", message: "welcome stand-in" }, 1);
-			const deadline = Date.now() + 3_000;
-			while (Date.now() < deadline && second.sent.length === 0) {
-				second.bufferedAmount = 0;
-				await Bun.sleep(20);
-			}
-			expect(second.sent.map(bytes => unpackEnvelope(bytes)?.peerId)).toEqual([1]);
-		} finally {
-			socket.close();
-		}
-	}, 15_000);
-
-	it("keeps a retirement whose queued decryption has not settled", async () => {
-		BackpressuredWebSocket.instances = [];
-		BackpressuredWebSocket.initialBufferedAmount = 0;
-		globalThis.WebSocket = BackpressuredWebSocket as unknown as typeof WebSocket;
-		const key = await importRoomKey(generateRoomKey());
-		const gate = Promise.withResolvers<void>();
-		let gated = false;
-		const realDecrypt = crypto.subtle.decrypt.bind(crypto.subtle);
-		const decrypt = vi
-			.spyOn(crypto.subtle, "decrypt")
-			.mockImplementation(async (...args: Parameters<typeof crypto.subtle.decrypt>) => {
-				if (!gated) {
-					gated = true;
-					await gate.promise;
-				}
-				return realDecrypt(...args);
-			});
-		const socket = new CollabSocket({ wsUrl: "ws://localhost:8788/r/churn", role: "host", key });
-		try {
-			socket.connect();
-			const ws = BackpressuredWebSocket.instances[0]!;
-			ws.open();
-			// Peer 1's hello arrives and is held mid-decryption, then peer 1 departs.
-			const sealed = await seal(key, { t: "hello", proto: 1, name: "flake" } as CollabFrame);
-			ws.onmessage?.({ data: packEnvelope(1, sealed).buffer } as MessageEvent);
-			await waitUntil(() => decrypt.mock.calls.length > 0, "host never began opening the hello");
-			ws.onmessage?.({ data: JSON.stringify({ t: "peer-left", peer: 1 }) } as MessageEvent);
-			// Churn far past the retirement cap while that frame is still in the chain.
-			for (let peer = 2; peer <= 301; peer++) {
-				ws.onmessage?.({ data: JSON.stringify({ t: "peer-left", peer }) } as MessageEvent);
-			}
-			await Bun.sleep(20);
-			// Count is not the obligation. While that frame is still in the chain the
-			// record must stand, or the host would act on the hello as a live peer and
-			// register a ghost participant.
-			expect(socket.isServing(1)).toBe(false);
-		} finally {
-			gate.resolve();
-			socket.close();
-		}
-	}, 15_000);
-
-	it("does not let an old room's retirement settle a record in the new one", async () => {
-		BackpressuredWebSocket.instances = [];
-		BackpressuredWebSocket.initialBufferedAmount = 0;
-		globalThis.WebSocket = BackpressuredWebSocket as unknown as typeof WebSocket;
-		const key = await importRoomKey(generateRoomKey());
-		const gate = Promise.withResolvers<void>();
-		let gated = false;
-		const realDecrypt = crypto.subtle.decrypt.bind(crypto.subtle);
-		const decrypt = vi
-			.spyOn(crypto.subtle, "decrypt")
-			.mockImplementation(async (...args: Parameters<typeof crypto.subtle.decrypt>) => {
-				if (!gated) {
-					gated = true;
-					await gate.promise;
-				}
-				return realDecrypt(...args);
-			});
-		const socket = new CollabSocket({ wsUrl: "ws://localhost:8788/r/rooms", role: "host", key });
-		// What the owner would decide with: `CollabHost#handleFrame` rejects a frame
-		// whose sender the socket no longer serves, so this is the authority the
-		// dispatch carries.
-		const dispatched: { peer: number; served: boolean }[] = [];
-		socket.onFrame = (_frame, fromPeer) => dispatched.push({ peer: fromPeer, served: socket.isServing(fromPeer) });
-		try {
-			socket.connect();
-			const first = BackpressuredWebSocket.instances[0]!;
-			first.open();
-
-			// Old room: peer 1's frame is held mid-decryption, so the settlement its
-			// departure schedules is still queued behind it — and stays queued across
-			// everything that follows, because the receive chain is one chain.
-			const stale = await seal(key, { t: "hello", proto: 1, name: "old" } as CollabFrame);
-			first.onmessage?.({ data: packEnvelope(1, stale).buffer } as MessageEvent);
-			await waitUntil(() => decrypt.mock.calls.length > 0, "socket never began opening the old room's frame");
-			first.onmessage?.({ data: JSON.stringify({ t: "peer-left", peer: 1 }) } as MessageEvent);
-
-			// The room is recreated and hands out ids from 1 again.
-			first.close();
-			await waitUntil(
-				() => BackpressuredWebSocket.instances.length > 1,
-				"socket never retried after the transient drop",
-			);
-			const second = BackpressuredWebSocket.instances[1]!;
-			second.open();
-
-			// New room, same id, different client: it sends a frame and leaves. Its
-			// record may not be settled until that frame has been dispatched, which is
-			// the whole obligation the record exists for.
-			const fresh = await seal(key, { t: "hello", proto: 1, name: "new" } as CollabFrame);
-			second.onmessage?.({ data: packEnvelope(1, fresh).buffer } as MessageEvent);
-			second.onmessage?.({ data: JSON.stringify({ t: "peer-left", peer: 1 }) } as MessageEvent);
-			// Past the cap, so a record settled early is a record evicted early. None
-			// of these settle while the chain is held.
-			for (let peer = 2; peer <= RETIREMENT_CAP + 45; peer++) {
-				second.onmessage?.({ data: JSON.stringify({ t: "peer-left", peer }) } as MessageEvent);
-			}
-
-			gate.resolve();
-			await waitUntil(() => dispatched.length > 0, "the new room's frame was never dispatched");
-			// The old room's settlement runs first. It must not touch this record: the
-			// new peer 1 has left, and a frame dispatched as though it had not is
-			// authority the relay already withdrew.
-			// Exactly one dispatch, and not served: the old room's frame is dropped at
-			// the reconnect, and the new room's arrives with its departure known.
-			// Nothing is claimed about the record past this point — once its own
-			// settlement runs the obligation is discharged and the cap may age it out,
-			// which is the backstop working rather than the hole reopening.
-			expect(dispatched).toEqual([{ peer: 1, served: false }]);
-		} finally {
-			gate.resolve();
-			socket.close();
-		}
-	}, 15_000);
-
-	it("does not let a closed room's retirement settle a record in the reopened one", async () => {
-		BackpressuredWebSocket.instances = [];
-		BackpressuredWebSocket.initialBufferedAmount = 0;
-		globalThis.WebSocket = BackpressuredWebSocket as unknown as typeof WebSocket;
-		const key = await importRoomKey(generateRoomKey());
-		const gate = Promise.withResolvers<void>();
-		let gated = false;
-		const realDecrypt = crypto.subtle.decrypt.bind(crypto.subtle);
-		const decrypt = vi
-			.spyOn(crypto.subtle, "decrypt")
-			.mockImplementation(async (...args: Parameters<typeof crypto.subtle.decrypt>) => {
-				if (!gated) {
-					gated = true;
-					await gate.promise;
-				}
-				return realDecrypt(...args);
-			});
-		const socket = new CollabSocket({ wsUrl: "ws://localhost:8788/r/reuse", role: "host", key });
-		const dispatched: { peer: number; served: boolean }[] = [];
-		socket.onFrame = (_frame, fromPeer) => dispatched.push({ peer: fromPeer, served: socket.isServing(fromPeer) });
-		try {
-			socket.connect();
-			const first = BackpressuredWebSocket.instances[0]!;
-			first.open();
-			const stale = await seal(key, { t: "hello", proto: 1, name: "old" } as CollabFrame);
-			first.onmessage?.({ data: packEnvelope(1, stale).buffer } as MessageEvent);
-			await waitUntil(() => decrypt.mock.calls.length > 0, "socket never began opening the old room's frame");
-			first.onmessage?.({ data: JSON.stringify({ t: "peer-left", peer: 1 }) } as MessageEvent);
-
-			// Not a transient drop this time: the owner closes the socket and connects
-			// it again, which the API supports and which reaches a relay that hands out
-			// ids from 1 exactly as a reconnect does.
-			socket.close();
-			socket.connect();
-			const second = BackpressuredWebSocket.instances[1]!;
-			second.open();
-
-			const fresh = await seal(key, { t: "hello", proto: 1, name: "new" } as CollabFrame);
-			second.onmessage?.({ data: packEnvelope(1, fresh).buffer } as MessageEvent);
-			second.onmessage?.({ data: JSON.stringify({ t: "peer-left", peer: 1 }) } as MessageEvent);
-			for (let peer = 2; peer <= RETIREMENT_CAP + 45; peer++) {
-				second.onmessage?.({ data: JSON.stringify({ t: "peer-left", peer }) } as MessageEvent);
-			}
-
-			gate.resolve();
-			await waitUntil(() => dispatched.length > 0, "the reopened room's frame was never dispatched");
-			expect(dispatched).toEqual([{ peer: 1, served: false }]);
-		} finally {
-			gate.resolve();
-			socket.close();
-		}
-	}, 15_000);
-
-	it("does not end a replacement connection over the previous one's bad frame", async () => {
-		BackpressuredWebSocket.instances = [];
-		BackpressuredWebSocket.initialBufferedAmount = 0;
-		globalThis.WebSocket = BackpressuredWebSocket as unknown as typeof WebSocket;
-		const key = await importRoomKey(generateRoomKey());
-		const gate = Promise.withResolvers<void>();
-		let gated = false;
-		const decrypt = vi.spyOn(crypto.subtle, "decrypt").mockImplementation(async () => {
-			if (!gated) {
-				gated = true;
-				await gate.promise;
-				throw new Error("bad key");
-			}
-			throw new Error("bad key");
-		});
-		const socket = new CollabSocket({ wsUrl: "ws://localhost:8788/r/stale-key", role: "host", key });
-		const closes: { reason: string; willReconnect: boolean }[] = [];
-		socket.onClose = (reason, willReconnect) => closes.push({ reason, willReconnect });
-		try {
-			socket.connect();
-			const first = BackpressuredWebSocket.instances[0]!;
-			first.open();
-			// A frame from this connection parks mid-decryption and will fail.
-			const stale = await seal(key, { t: "hello", proto: 1, name: "old" } as CollabFrame);
-			first.onmessage?.({ data: packEnvelope(1, stale).buffer } as MessageEvent);
-			await waitUntil(() => decrypt.mock.calls.length > 0, "socket never began opening the frame");
-
-			// The connection drops and is replaced before that decryption resolves.
-			first.close();
-			await waitUntil(
-				() => BackpressuredWebSocket.instances.length > 1,
-				"socket never retried after the transient drop",
-			);
-			const second = BackpressuredWebSocket.instances[1]!;
-			second.openAccepted();
-			expect(closes.map(close => close.willReconnect)).toEqual([true]);
-
-			// Now it fails. A bad frame from a connection that is over says nothing
-			// about the key of the one that is open, and this close would be fatal.
-			gate.resolve();
-			await Bun.sleep(20);
-			expect(closes.filter(close => !close.willReconnect)).toEqual([]);
-			expect(socket.isOpen).toBe(true);
-		} finally {
-			gate.resolve();
-			socket.close();
-		}
-	}, 15_000);
-
-	it("forgets the oldest retirements instead of growing for the room's lifetime", async () => {
-		vi.spyOn(crypto.subtle, "encrypt").mockResolvedValue(new Uint8Array([1, 2, 3, 4]).buffer);
-		BackpressuredWebSocket.instances = [];
-		BackpressuredWebSocket.initialBufferedAmount = 0;
-		globalThis.WebSocket = BackpressuredWebSocket as unknown as typeof WebSocket;
-		const socket = new CollabSocket({ wsUrl: "ws://localhost:8788/r/retire", role: "host", key: {} as CryptoKey });
-		try {
-			socket.connect();
-			const ws = BackpressuredWebSocket.instances[0]!;
-			ws.open();
-			// A view-link client can connect and disconnect in a loop without ever
-			// saying hello; the relay still issues an id and announces the departure.
-			const churn = 300;
-			for (let peer = 1; peer <= churn; peer++) {
-				ws.onmessage?.({ data: JSON.stringify({ t: "peer-left", peer }) } as MessageEvent);
-			}
-			// Eviction waits on each record's ordering obligation, which settles on the
-			// receive chain, so let those callbacks run before reading the bound.
-			await Bun.sleep(20);
-			// Recent retirements still hold — that is the correctness property.
-			expect(socket.isServing(churn)).toBe(false);
-			expect(socket.isServing(churn - 10)).toBe(false);
-			// The oldest are forgotten, so the record cannot grow with the room's age.
-			expect(socket.isServing(1)).toBe(true);
-			expect(socket.isServing(churn - 280)).toBe(true);
-		} finally {
-			socket.close();
-		}
-	}, 15_000);
-
-	it("bounds pending bytes even when the frame count is small", () => {
-		BackpressuredWebSocket.instances = [];
-		BackpressuredWebSocket.initialBufferedAmount = HIGH_WATER_MARK;
-		globalThis.WebSocket = BackpressuredWebSocket as unknown as typeof WebSocket;
-		const socket = new CollabSocket({ wsUrl: "ws://localhost:8788/r/bytes", role: "guest", key: {} as CryptoKey });
-		let reason: string | undefined;
-		socket.onClose = message => {
-			reason = message;
+function* snapshotChunks(count: number, bytes: number, onYield = () => {}): Generator<CollabFrame> {
+	for (let i = 0; i < count; i++) {
+		onYield();
+		yield {
+			t: "snapshot-chunk",
+			entries: [
+				{
+					type: "message",
+					id: `e${i}`,
+					parentId: null,
+					timestamp: "2026-09-08T00:00:00Z",
+					message: { role: "user", content: "x".repeat(bytes), timestamp: 0 },
+				},
+			],
+			final: i === count - 1,
 		};
-		try {
-			socket.connect();
-			BackpressuredWebSocket.instances[0]!.open();
-			const text = "x".repeat(9 * 1024 * 1024);
-			socket.send({ t: "prompt", text });
-			socket.send({ t: "prompt", text });
-			expect(reason).toContain("backlog exceeded");
-			expect(socket.isOpen).toBe(false);
-		} finally {
-			socket.close();
+	}
+}
+
+afterEach(() => {
+	for (const release of releases.splice(0)) release();
+	for (const socket of sockets.splice(0)) socket.close();
+	globalThis.WebSocket = ORIGINAL_WEBSOCKET;
+	vi.restoreAllMocks();
+	vi.useRealTimers();
+});
+
+describe("CollabSocket send budget", () => {
+	it("ends an overloaded connection explicitly instead of silently losing pending prompts", async () => {
+		const { socket, ws, closes } = await openSocket({ role: "guest" });
+		// Tiny frames: each entry's fixed overhead charge, not its payload, is what fills the budget.
+		for (let i = 0; i < 20_000; i++) socket.send({ t: "prompt", text: `effect ${i}` });
+		await waitUntil(() => closes.length > 0, "the overloaded socket never closed");
+		expect(closes[0]!.willReconnect).toBe(false);
+		expect(closes[0]!.reason).toContain("resync");
+		expect(closes[0]!.reason).toContain("before retrying");
+		expect(ws.sent).toEqual([]);
+	});
+
+	it("bounds pending bytes even when the frame count is small", async () => {
+		const { socket, closes } = await openSocket({ role: "guest" });
+		const text = "x".repeat(9 * MiB);
+		// The first entry rides the empty-queue exemption; the next two exceed the budget.
+		socket.send({ t: "prompt", text });
+		socket.send({ t: "prompt", text });
+		expect(closes).toEqual([]);
+		socket.send({ t: "prompt", text });
+		expect(closes[0]?.reason).toContain("backlog exceeded");
+		expect(socket.isOpen).toBe(false);
+	});
+
+	it("sheds targeted backlog before a broadcast is allowed to kill the socket", async () => {
+		const { socket, ws, shed, closes } = await openSocket();
+		// 16 guests × 32 frames of 64 KiB: the first eight fill the byte budget with targeted work.
+		const filler = "x".repeat(64 * 1024);
+		for (let peer = 1; peer <= 16; peer++) {
+			for (let i = 0; i < 32; i++) socket.send({ t: "error", message: `p${peer}-${i}${filler}` }, peer);
 		}
+		for (let i = 0; i < 8; i++) socket.send({ t: "bye", reason: `broadcast ${i}${filler}` });
+		await pump(ws, () => ws.targets().includes(0));
+		expect(closes).toEqual([]);
+		expect(socket.isOpen).toBe(true);
+		// Peers 1-8 never exceeded their share: shedding them is the heaviest-backlog fallback.
+		expect(shed.some(peer => peer <= 8)).toBe(true);
+		expect(ws.targets()).toContain(0);
+	});
+
+	it("sheds a peer whose draining snapshot holds the head instead of ending the room", async () => {
+		const { socket, shed, closes } = await openSocket();
+		// The 16th 1 MiB broadcast behind the snapshot exceeds the budget, but fits once it is gone.
+		expect(socket.sendBatch(welcomeBatch("snapshot"), GREEDY, 8 * MiB)).toBe(true);
+		const big = "x".repeat(MiB);
+		for (let i = 0; i < 16; i++) expect(socket.send({ t: "bye", reason: big })).toBe(true);
+		await flushUntil(() => shed.length > 0, "the snapshot's peer was never shed");
+		expect(shed).toEqual([GREEDY]);
+		expect(closes).toEqual([]);
+	});
+
+	it("does not shed a below-budget snapshot for the live traffic queued behind it", async () => {
+		const { socket, shed } = await openSocket({ stubEncrypt: false });
+		expect(socket.sendBatch(welcomeBatch("joiner"), 5, 15 * MiB)).toBe(true);
+		for (let i = 0; i < 4; i++) expect(socket.send({ t: "error", message: "x".repeat(MiB) })).toBe(true);
+		await Promise.resolve();
+		expect(shed).toEqual([]);
+	});
+
+	it("drops an incoming advisory rather than evicting a quota-abiding peer", async () => {
+		const { socket, ws, shed } = await openSocket();
+		// Eight peers inside their share fill the queue, leaving no advisory backlog to reclaim.
+		for (let peer = 1; peer <= 8; peer++) {
+			for (let i = 0; i < 32; i++) socket.send({ t: "error", message: `p${peer}-${i}` }, peer);
+		}
+		socket.broadcastAdvisory({
+			t: "event",
+			event: { type: "notice", level: "info", message: "someone said hello again" },
+		} as CollabFrame);
+		await Bun.sleep(30);
+		expect(shed).toEqual([]);
+		expect(socket.isOpen).toBe(true);
+		await pump(ws, () => ws.sent.length >= 8 * 32);
+		for (let peer = 1; peer <= 8; peer++) expect(ws.targets().filter(p => p === peer)).toHaveLength(32);
+	}, 15_000);
+
+	it("refuses an oversized welcome behind a replica broadcast, keeping a peer's already queued welcome", async () => {
+		const { socket, ws, shed } = await openSocket();
+		// What makes room for a join is the advisory classification, not being a broadcast: a `bye`
+		// carries replica state, so the join is refused and the caller undoes its registration.
+		socket.send({ t: "bye", reason: "the turn ended" });
+		expect(socket.sendBatch(welcomeBatch("first welcome"), 5, 1024)).toBe(true);
+		expect(socket.sendBatch(welcomeBatch("second welcome"), 5, 17 * MiB)).toBe(false);
+		expect(socket.sendBatch(welcomeBatch("newcomer"), 6, 17 * MiB)).toBe(false);
+
+		await pump(ws, () => ws.targets().includes(5));
+		expect(ws.targets()).toContain(0);
+		expect(ws.targets().filter(peer => peer === 5)).toHaveLength(1);
+		expect(ws.targets()).not.toContain(6);
+		expect(shed).toEqual([]);
+		expect(socket.isOpen).toBe(true);
+	}, 15_000);
+
+	it("delivers a snapshot larger than the whole send budget into an empty queue", async () => {
+		const { socket, ws, closes } = await openSocket({ buffered: 0, real: true });
+		socket.sendBatch(snapshotChunks(3, 0), 7, 64 * MiB);
+		await pump(ws, () => ws.sent.length >= 3, 10);
+		expect(ws.sent).toHaveLength(3);
+		expect(closes).toEqual([]);
 	});
 
 	it("delivers more than 256 lazy snapshot chunks in order before live traffic through a slow transport", async () => {
-		BackpressuredWebSocket.instances = [];
-		BackpressuredWebSocket.initialBufferedAmount = HIGH_WATER_MARK;
-		globalThis.WebSocket = BackpressuredWebSocket as unknown as typeof WebSocket;
-		const key = await importRoomKey(generateRoomKey());
-		const socket = new CollabSocket({ wsUrl: "ws://localhost:8788/r/batch", role: "host", key });
+		const { socket, ws, key } = await openSocket({ real: true });
 		let generated = 0;
-		function* chunks(): Generator<CollabFrame> {
-			for (let i = 0; i < 300; i++) {
-				generated++;
-				yield {
-					t: "snapshot-chunk",
-					entries: [
-						{
-							type: "message",
-							id: `e${i}`,
-							parentId: null,
-							timestamp: "2026-09-07T00:00:00Z",
-							message: { role: "user", content: "x".repeat(1024), timestamp: 0 },
-						},
-					],
-					final: i === 299,
-				};
-			}
+		socket.sendBatch(
+			snapshotChunks(300, 1024, () => generated++),
+			7,
+			0,
+		);
+		socket.send({ t: "bye", reason: "after snapshot" }, 7);
+		await Bun.sleep(30);
+		// A backpressured batch materializes exactly one chunk ahead of what it can send.
+		expect(generated).toBe(1);
+		await pump(ws, () => ws.sent.length >= 301, 30);
+		const received: CollabFrame[] = [];
+		for (const bytes of ws.sent) {
+			const envelope = unpackEnvelope(bytes)!;
+			expect(envelope.peerId).toBe(7);
+			received.push(await open(key, envelope.payload));
 		}
-		try {
-			socket.connect();
-			const ws = BackpressuredWebSocket.instances[0]!;
-			ws.open();
-			socket.sendBatch(chunks(), 7);
-			socket.send({ t: "bye", reason: "after snapshot" }, 7);
-			await Bun.sleep(30);
-			expect(generated).toBe(0);
-			const deadline = Date.now() + 3000;
-			while (ws.sent.length < 301 && Date.now() < deadline) {
-				ws.bufferedAmount = 0;
-				await Bun.sleep(30);
-			}
-			const received: CollabFrame[] = [];
-			for (const bytes of ws.sent) {
-				const envelope = unpackEnvelope(bytes)!;
-				expect(envelope.peerId).toBe(7);
-				received.push(await open(key, envelope.payload));
-			}
-			const snapshot = received.filter(frame => frame.t === "snapshot-chunk");
-			expect(snapshot.flatMap(frame => frame.entries.map(entry => entry.id))).toEqual(
-				Array.from({ length: 300 }, (_, i) => `e${i}`),
-			);
-			expect(snapshot.filter(frame => frame.final)).toEqual([snapshot[299]!]);
-			expect(received.at(-1)).toEqual({ t: "bye", reason: "after snapshot" });
-		} finally {
-			socket.close();
-		}
+		const snapshot = received.filter(frame => frame.t === "snapshot-chunk");
+		expect(snapshot.flatMap(frame => frame.entries.map(entry => entry.id))).toEqual(
+			Array.from({ length: 300 }, (_, i) => `e${i}`),
+		);
+		expect(snapshot.filter(frame => frame.final)).toEqual([snapshot[299]!]);
+		expect(received.at(-1)).toEqual({ t: "bye", reason: "after snapshot" });
 	});
+
+	it("keeps no flush bookkeeping for sends it refused behind a blocked head", async () => {
+		const { socket } = await openSocket();
+		// A snapshot stalled at the head keeps the broadcast behind it unprepared, so flush() stays pending.
+		socket.sendBatch(welcomeBatch("stalled snapshot"), GREEDY, 0);
+		expect(socket.send({ t: "error", message: "broadcast behind the snapshot" })).toBe(true);
+		let settled = false;
+		void socket.flush().then(() => {
+			settled = true;
+		});
+		// Past its share the peer is shed, and every later frame for it is refused.
+		for (let i = 0; i < PEER_SHARE; i++) socket.send({ t: "error", message: `reply ${i}` }, 2);
+		Bun.gc(true);
+		const before = heapStats().objectTypeCounts.Promise ?? 0;
+		let refused = 0;
+		for (let i = 0; i < 20_000; i++) {
+			if (!socket.send({ t: "error", message: `refused ${i}` }, 2)) refused++;
+		}
+		Bun.gc(true);
+		expect(refused).toBe(20_000);
+		expect((heapStats().objectTypeCounts.Promise ?? 0) - before).toBeLessThan(1_000);
+		expect(settled).toBe(false);
+	});
+});
+
+describe("CollabSocket backpressure gate", () => {
+	it("queues open-socket sends while bufferedAmount is above the high-water mark", async () => {
+		vi.useFakeTimers();
+		const { socket, ws } = await openSocket();
+		socket.send({ t: "bye", reason: "slow relay" });
+		await settleTurns();
+		expect(ws.sent).toHaveLength(0);
+		vi.advanceTimersByTime(DRAIN_RETRY_MS);
+		await settleTurns();
+		expect(ws.sent).toHaveLength(0);
+
+		ws.bufferedAmount = 0;
+		vi.advanceTimersByTime(DRAIN_RETRY_MS);
+		await flushUntil(() => ws.sent.length === 1, "the queued frame never reached the drained transport");
+	});
+
+	it("drains reconnect backlog through the same backpressure gate", async () => {
+		vi.useFakeTimers();
+		const { socket, ws } = await openSocket({ open: false });
+		socket.send({ t: "bye", reason: "queued while disconnected" });
+		await settleTurns(5);
+		expect(ws.sent).toHaveLength(0);
+
+		ws.open();
+		vi.advanceTimersByTime(DRAIN_RETRY_MS);
+		await settleTurns(5);
+		expect(ws.sent).toHaveLength(0);
+		ws.bufferedAmount = 0;
+		vi.advanceTimersByTime(DRAIN_RETRY_MS);
+		await settleTurns(5);
+		expect(ws.sent).toHaveLength(1);
+	});
+
+	it("hands a goodbye queued behind backpressure to the open socket when closing", async () => {
+		vi.useFakeTimers();
+		const { socket, ws } = await openSocket();
+		// The host's stop sequence: send the goodbye, flush, close.
+		socket.send({ t: "bye", reason: "session switched" });
+		await socket.flush();
+		expect(ws.sent).toHaveLength(0);
+		socket.close();
+		// Closing is terminal, so the queued goodbye goes out ahead of the close frame.
+		expect(ws.sent).toHaveLength(1);
+		expect(ws.readyState).toBe(BackpressuredWebSocket.CLOSED);
+	});
+});
+
+describe("CollabSocket across connections", () => {
+	it("discards a stale targeted batch across a transient reconnect", async () => {
+		// Real sealing: the enveloped size must cross the high-water mark with the batch still queued.
+		const { socket, ws: first } = await openSocket({ buffered: 0, real: true });
+		let generated = 0;
+		socket.sendBatch(
+			snapshotChunks(60, 32 * 1024, () => generated++),
+			7,
+			0,
+		);
+		await waitUntil(() => first.bufferedAmount >= HIGH_WATER_MARK, "the transport never blocked");
+		expect(generated).toBeLessThan(60);
+
+		// Code 1000 is not fatal: the socket retries into a new room with reissued peer ids.
+		const generatedAtDrop = generated;
+		first.close();
+		await waitUntil(() => instances.length > 1, "socket never retried after the transient drop");
+		const second = instances[1]!;
+		second.openAccepted();
+		socket.send({ t: "error", message: "welcome stand-in for the new guest" }, 9);
+		await pump(second, () => second.targets().includes(9));
+		expect(second.targets()).toContain(9);
+		// The stale batch must not resume: it would sit ahead of peer 9 forever.
+		expect(second.targets()).not.toContain(7);
+		expect(generated).toBe(generatedAtDrop);
+	}, 15_000);
+
+	it("serves a reissued peer id after a reconnect", async () => {
+		const { socket, ws: first } = await openSocket({ buffered: 0 });
+		first.control({ t: "peer-left", peer: 1 });
+		expect(socket.isServing(1)).toBe(false);
+
+		first.close();
+		await waitUntil(() => instances.length > 1, "socket never retried after the transient drop");
+		const second = instances[1]!;
+		second.openAccepted();
+		// The recreated room hands out ids from 1 again: a retirement must not outlive its connection.
+		expect(socket.isServing(1)).toBe(true);
+		socket.send({ t: "error", message: "welcome stand-in" }, 1);
+		await pump(second, () => second.sent.length > 0);
+		expect(second.targets()).toEqual([1]);
+	}, 15_000);
 
 	it("does not send a previous connection's frame after close during encryption", async () => {
 		const release = Promise.withResolvers<ArrayBuffer>();
@@ -528,131 +430,96 @@ describe("CollabSocket send backpressure", () => {
 			.spyOn(crypto.subtle, "encrypt")
 			.mockResolvedValue(new Uint8Array([5, 6, 7, 8]).buffer)
 			.mockImplementationOnce(() => release.promise);
-		BackpressuredWebSocket.instances = [];
-		BackpressuredWebSocket.initialBufferedAmount = 0;
-		globalThis.WebSocket = BackpressuredWebSocket as unknown as typeof WebSocket;
-		const socket = new CollabSocket({
-			wsUrl: "ws://localhost:8788/r/generation",
-			role: "guest",
-			key: {} as CryptoKey,
-		});
-		try {
-			socket.connect();
-			const first = BackpressuredWebSocket.instances[0]!;
-			first.open();
-			socket.send({ t: "prompt", text: "old command" });
-			for (let i = 0; i < 5; i++) await Promise.resolve();
-			expect(encrypt).toHaveBeenCalledTimes(1);
-			socket.close();
-			socket.connect();
-			const second = BackpressuredWebSocket.instances[1]!;
-			second.open();
-			socket.send({ t: "prompt", text: "new command" });
-			release.resolve(new Uint8Array([1, 2, 3, 4]).buffer);
-			await Bun.sleep(30);
-			expect(first.sent).toEqual([]);
-			expect(second.sent.map(bytes => Array.from(bytes.slice(-4)))).toEqual([[5, 6, 7, 8]]);
-		} finally {
-			release.resolve(new Uint8Array([1, 2, 3, 4]).buffer);
-			socket.close();
-		}
-	});
-
-	it("queues open-socket sends while bufferedAmount is above the high-water mark", async () => {
-		vi.useFakeTimers();
-		vi.spyOn(crypto.subtle, "encrypt").mockResolvedValue(new Uint8Array([1, 2, 3, 4]).buffer);
-		BackpressuredWebSocket.instances = [];
-		BackpressuredWebSocket.initialBufferedAmount = HIGH_WATER_MARK;
-		globalThis.WebSocket = BackpressuredWebSocket as unknown as typeof WebSocket;
-		const socket = new CollabSocket({
-			wsUrl: "ws://localhost:8788/r/backpressure",
-			role: "host",
-			key: {} as CryptoKey,
-		});
-
-		try {
-			socket.connect();
-			const ws = BackpressuredWebSocket.instances[0];
-			if (!ws) throw new Error("CollabSocket did not construct a WebSocket");
-			ws.open();
-			socket.send({ t: "bye", reason: "slow relay" });
-			for (let flush = 0; flush < 5; flush++) await Promise.resolve();
-			expect(ws.sent).toHaveLength(0);
-
-			vi.advanceTimersByTime(DRAIN_RETRY_MS);
-			for (let flush = 0; flush < 5; flush++) await Promise.resolve();
-			expect(ws.sent).toHaveLength(0);
-
-			ws.bufferedAmount = 0;
-			vi.advanceTimersByTime(DRAIN_RETRY_MS);
-			for (let flush = 0; flush < 5; flush++) await Promise.resolve();
-			expect(ws.sent).toHaveLength(1);
-		} finally {
-			socket.close();
-		}
-	});
-
-	it("hands a goodbye queued behind backpressure to the open socket when closing", async () => {
-		vi.useFakeTimers();
-		vi.spyOn(crypto.subtle, "encrypt").mockResolvedValue(new Uint8Array([1, 2, 3, 4]).buffer);
-		BackpressuredWebSocket.instances = [];
-		BackpressuredWebSocket.initialBufferedAmount = HIGH_WATER_MARK;
-		globalThis.WebSocket = BackpressuredWebSocket as unknown as typeof WebSocket;
-		const socket = new CollabSocket({
-			wsUrl: "ws://localhost:8788/r/backpressure",
-			role: "host",
-			key: {} as CryptoKey,
-		});
-		socket.connect();
-		const ws = BackpressuredWebSocket.instances[0];
-		if (!ws) throw new Error("CollabSocket did not construct a WebSocket");
-		ws.open();
-
-		// The host's stop sequence: send the goodbye, flush, close. Under
-		// backpressure the sealed frame is only queued when flush resolves.
-		socket.send({ t: "bye", reason: "session switched" });
-		await socket.flush();
-		expect(ws.sent).toHaveLength(0);
+		const { socket, ws: first } = await openSocket({ role: "guest", buffered: 0, stubEncrypt: false });
+		socket.send({ t: "prompt", text: "old command" });
+		await settleTurns(5);
+		expect(encrypt).toHaveBeenCalledTimes(1);
 		socket.close();
-
-		// Closing is terminal, so the queued goodbye goes out ahead of the close
-		// frame instead of being discarded with the queue.
-		expect(ws.sent).toHaveLength(1);
-		expect(ws.readyState).toBe(BackpressuredWebSocket.CLOSED);
+		socket.connect();
+		const second = instances[1]!;
+		second.open();
+		socket.send({ t: "prompt", text: "new command" });
+		release.resolve(new Uint8Array([1, 2, 3, 4]).buffer);
+		await Bun.sleep(30);
+		expect(first.sent).toEqual([]);
+		expect(second.sent.map(bytes => Array.from(bytes.slice(-4)))).toEqual([[5, 6, 7, 8]]);
 	});
 
-	it("drains reconnect backlog through the same backpressure gate", async () => {
-		vi.useFakeTimers();
-		vi.spyOn(crypto.subtle, "encrypt").mockResolvedValue(new Uint8Array([1, 2, 3, 4]).buffer);
-		BackpressuredWebSocket.instances = [];
-		BackpressuredWebSocket.initialBufferedAmount = HIGH_WATER_MARK;
-		globalThis.WebSocket = BackpressuredWebSocket as unknown as typeof WebSocket;
-		const socket = new CollabSocket({
-			wsUrl: "ws://localhost:8788/r/backpressure",
-			role: "host",
-			key: {} as CryptoKey,
-		});
+	it("does not end a replacement connection over the previous one's bad frame", async () => {
+		const { gate, began } = gateDecrypt(true);
+		const { socket, ws: first, key, closes } = await openSocket({ buffered: 0, real: true });
+		// A frame from this connection parks mid-decryption and will fail.
+		await first.deliver(key, 1, "old");
+		await began();
+		first.close();
+		await waitUntil(() => instances.length > 1, "socket never retried after the transient drop");
+		instances[1]!.openAccepted();
+		expect(closes.map(close => close.willReconnect)).toEqual([true]);
 
-		try {
-			socket.connect();
-			const ws = BackpressuredWebSocket.instances[0];
-			if (!ws) throw new Error("CollabSocket did not construct a WebSocket");
-			socket.send({ t: "bye", reason: "queued while disconnected" });
-			for (let flush = 0; flush < 5; flush++) await Promise.resolve();
-			expect(ws.sent).toHaveLength(0);
+		// A bad frame from a connection that is over says nothing about the open one's key.
+		gate.resolve();
+		await Bun.sleep(20);
+		expect(closes.filter(close => !close.willReconnect)).toEqual([]);
+		expect(socket.isOpen).toBe(true);
+	}, 15_000);
+});
 
-			ws.open();
-			expect(ws.sent).toHaveLength(0);
-			vi.advanceTimersByTime(DRAIN_RETRY_MS);
-			for (let flush = 0; flush < 5; flush++) await Promise.resolve();
-			expect(ws.sent).toHaveLength(0);
+describe("CollabSocket peer retirement", () => {
+	it("forgets the oldest retirements instead of growing for the room's lifetime", async () => {
+		const { socket, ws } = await openSocket({ buffered: 0 });
+		// A view-link client can connect and disconnect in a loop without ever saying hello.
+		for (let peer = 1; peer <= 300; peer++) ws.control({ t: "peer-left", peer });
+		// Eviction waits on each record's ordering obligation, which settles on the receive chain.
+		await Bun.sleep(20);
+		expect(socket.isServing(300)).toBe(false);
+		expect(socket.isServing(290)).toBe(false);
+		expect(socket.isServing(1)).toBe(true);
+		expect(socket.isServing(20)).toBe(true);
+	}, 15_000);
 
-			ws.bufferedAmount = 0;
-			vi.advanceTimersByTime(DRAIN_RETRY_MS);
-			for (let flush = 0; flush < 5; flush++) await Promise.resolve();
-			expect(ws.sent).toHaveLength(1);
-		} finally {
-			socket.close();
-		}
-	});
+	it("keeps a retirement whose queued decryption has not settled", async () => {
+		const { began } = gateDecrypt();
+		const { socket, ws, key } = await openSocket({ buffered: 0, real: true });
+		// Peer 1's hello is held mid-decryption, then peer 1 departs and churn passes the cap.
+		await ws.deliver(key, 1, "flake");
+		await began();
+		for (let peer = 1; peer <= 301; peer++) ws.control({ t: "peer-left", peer });
+		await Bun.sleep(20);
+		// Otherwise the host would act on the hello as a live peer and register a ghost participant.
+		expect(socket.isServing(1)).toBe(false);
+	}, 15_000);
+
+	it.each(["transient reconnect", "close and connect"])(
+		"does not let an old room's retirement settle a record in the room after a %s",
+		async how => {
+			const { gate, began } = gateDecrypt();
+			const { socket, ws: first, key } = await openSocket({ buffered: 0, real: true });
+			// `CollabHost#handleFrame` rejects a frame whose sender the socket no longer serves.
+			const dispatched: { peer: number; served: boolean }[] = [];
+			socket.onFrame = (_frame, peer) => dispatched.push({ peer, served: socket.isServing(peer) });
+
+			// Old room: peer 1's frame is held mid-decryption, so its departure's settlement queues behind it.
+			await first.deliver(key, 1, "old");
+			await began();
+			first.control({ t: "peer-left", peer: 1 });
+			if (how === "close and connect") {
+				socket.close();
+				socket.connect();
+			} else {
+				first.close();
+				await waitUntil(() => instances.length > 1, "socket never retried after the transient drop");
+			}
+			const second = instances[1]!;
+			second.open();
+
+			// New room, same id, different client: it sends a frame and leaves, then churn passes the cap.
+			await second.deliver(key, 1, "new");
+			for (let peer = 1; peer <= RETIREMENT_CAP + 45; peer++) second.control({ t: "peer-left", peer });
+			gate.resolve();
+			await waitUntil(() => dispatched.length > 0, "the new room's frame was never dispatched");
+			// The old room's frame is dropped at the reconnect; the new room's arrives with its departure known.
+			expect(dispatched).toEqual([{ peer: 1, served: false }]);
+		},
+		15_000,
+	);
 });

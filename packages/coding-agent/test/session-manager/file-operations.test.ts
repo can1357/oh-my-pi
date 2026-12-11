@@ -2,448 +2,176 @@ import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import type { FileEntry, SessionHeader } from "@oh-my-pi/pi-coding-agent/session/session-entries";
+import type { SessionHeader } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { findMostRecentSession, resolveResumableSession } from "@oh-my-pi/pi-coding-agent/session/session-listing";
 import { loadEntriesFromFile } from "@oh-my-pi/pi-coding-agent/session/session-loader";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import {
-	getConfigRootDir,
-	getSessionsDir,
-	removeSyncWithRetries,
-	resolveEquivalentPath,
-	Snowflake,
-	setAgentDir,
-} from "@oh-my-pi/pi-utils";
+import { getSessionsDir, removeSyncWithRetries } from "@oh-my-pi/pi-utils";
+import { useTempAgentDir } from "../helpers/session-dirs-3";
+import { makeAssistantMessage } from "./helpers";
 
-const OLDER_MTIME = new Date("2000-01-01T00:00:00.000Z");
-const NEWER_MTIME = new Date("2000-01-01T00:00:01.000Z");
-
-describe("loadEntriesFromFile", () => {
-	let tempDir: string;
-
-	beforeEach(() => {
-		tempDir = path.join(os.tmpdir(), `session-test-${Snowflake.next()}`);
-		fs.mkdirSync(tempDir, { recursive: true });
+const header = (id: string, cwd = "/tmp") =>
+	JSON.stringify({ type: "session", id, timestamp: "2025-01-01T00:00:00Z", cwd });
+const userMsg = (extra: object = {}) =>
+	JSON.stringify({
+		type: "message",
+		...extra,
+		timestamp: "2025-01-01T00:00:01Z",
+		message: { role: "user", content: "hello", timestamp: 1 },
 	});
-
-	afterEach(() => {
-		removeSyncWithRetries(tempDir);
-	});
-
-	it("loads valid session file", async () => {
-		const file = path.join(tempDir, "valid.jsonl");
-		fs.writeFileSync(
-			file,
-			'{"type":"session","id":"abc","timestamp":"2025-01-01T00:00:00Z","cwd":"/tmp"}\n' +
-				'{"type":"message","id":"1","parentId":null,"timestamp":"2025-01-01T00:00:01Z","message":{"role":"user","content":"hi","timestamp":1}}\n',
-		);
-		const entries = await loadEntriesFromFile(file);
-		expect(entries).toHaveLength(2);
-		expect(entries[0].type).toBe("session");
-		expect(entries[1].type).toBe("message");
-	});
-
-	it("skips malformed lines but keeps valid ones", async () => {
-		const file = path.join(tempDir, "mixed.jsonl");
-		fs.writeFileSync(
-			file,
-			'{"type":"session","id":"abc","timestamp":"2025-01-01T00:00:00Z","cwd":"/tmp"}\n' +
-				"not valid json\n" +
-				'{"type":"message","id":"1","parentId":null,"timestamp":"2025-01-01T00:00:01Z","message":{"role":"user","content":"hi","timestamp":1}}\n',
-		);
-		const entries = await loadEntriesFromFile(file);
-		expect(entries).toHaveLength(2);
-	});
+let tempDir: string;
+beforeEach(() => {
+	tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "session-test-"));
 });
+afterEach(() => removeSyncWithRetries(tempDir));
 
-describe("findMostRecentSession", () => {
-	let tempDir: string;
-
-	beforeEach(() => {
-		tempDir = path.join(os.tmpdir(), `session-test-${Snowflake.next()}`);
-		fs.mkdirSync(tempDir, { recursive: true });
+describe("session file discovery", () => {
+	it("loadEntriesFromFile skips malformed lines but keeps valid ones", async () => {
+		const file = path.join(tempDir, "mixed.jsonl");
+		fs.writeFileSync(file, `${header("abc")}\nnot valid json\n${userMsg({ id: "1", parentId: null })}\n`);
+		expect((await loadEntriesFromFile(file)).map(e => e.type)).toEqual(["session", "message"]);
 	});
 
-	afterEach(() => {
-		removeSyncWithRetries(tempDir);
-	});
-
-	it("returns most recently modified session", async () => {
-		const file1 = path.join(tempDir, "older.jsonl");
-		const file2 = path.join(tempDir, "newer.jsonl");
-
-		fs.writeFileSync(file1, '{"type":"session","id":"old","timestamp":"2025-01-01T00:00:00Z","cwd":"/tmp"}\n');
-		fs.utimesSync(file1, OLDER_MTIME, OLDER_MTIME);
-		fs.writeFileSync(file2, '{"type":"session","id":"new","timestamp":"2025-01-01T00:00:00Z","cwd":"/tmp"}\n');
-		fs.utimesSync(file2, NEWER_MTIME, NEWER_MTIME);
-
-		expect(await findMostRecentSession(tempDir)).toBe(file2);
-	});
-
-	it("skips invalid files and returns valid one", async () => {
-		const invalid = path.join(tempDir, "invalid.jsonl");
-		const valid = path.join(tempDir, "valid.jsonl");
-
-		fs.writeFileSync(invalid, '{"type":"not-session"}\n');
-		fs.writeFileSync(valid, '{"type":"session","id":"abc","timestamp":"2025-01-01T00:00:00Z","cwd":"/tmp"}\n');
-
-		expect(await findMostRecentSession(tempDir)).toBe(valid);
+	it("findMostRecentSession picks the newest valid session file", async () => {
+		const write = (name: string, body: string, mtime: number) => {
+			const file = path.join(tempDir, name);
+			fs.writeFileSync(file, `${body}\n`);
+			fs.utimesSync(file, mtime, mtime);
+			return file;
+		};
+		write("older.jsonl", header("old"), 1);
+		const newer = write("newer.jsonl", header("new"), 2);
+		write("newest-invalid.jsonl", '{"type":"not-session"}', 3);
+		expect(await findMostRecentSession(tempDir)).toBe(newer);
 	});
 });
 
 describe("resolveResumableSession", () => {
-	let tempDir: string;
 	let sessionDir: string;
-
 	beforeEach(() => {
-		tempDir = path.join(os.tmpdir(), `session-test-${Snowflake.next()}`);
 		sessionDir = path.join(tempDir, "sessions");
-		fs.mkdirSync(sessionDir, { recursive: true });
+		fs.mkdirSync(sessionDir);
 	});
-
-	afterEach(() => {
-		removeSyncWithRetries(tempDir);
-	});
-
-	function writeSession(fileName: string, headerCwd: string, id: string = Snowflake.next()): string {
-		const filePath = path.join(sessionDir, fileName);
+	const writeSession = (fileName: string, cwd: string, id: string) =>
 		fs.writeFileSync(
-			filePath,
-			`${[
-				JSON.stringify({ type: "session", id, timestamp: "2025-01-01T00:00:00Z", cwd: headerCwd }),
-				JSON.stringify({
-					type: "message",
-					id: "msg-1",
-					parentId: null,
-					timestamp: "2025-01-01T00:00:01Z",
-					message: { role: "user", content: "hello", timestamp: 1 },
-				}),
-			].join("\n")}\n`,
+			path.join(sessionDir, fileName),
+			`${header(id, cwd)}\n${userMsg({ id: "m1", parentId: null })}\n`,
 		);
-		return id;
-	}
 
-	it("returns undefined when no local session matches", async () => {
-		writeSession("2025-01-01_demo.jsonl", "/tmp/project", "demo1234");
-
-		const match = await resolveResumableSession("missing", "/tmp/project", sessionDir);
-
-		expect(match).toBeUndefined();
-	});
-
-	it("matches by session id prefix", async () => {
-		const id = writeSession("2025-01-01_resume.jsonl", "/tmp/project", "resume1234");
-
-		const match = await resolveResumableSession(id.slice(0, 6), "/tmp/project", sessionDir);
-
-		expect(match?.scope).toBe("local");
-		expect(match?.session.id).toBe(id);
-	});
-
-	it("matches legacy timestamped filename prefixes and id suffixes", async () => {
+	// "moved" was recorded under another cwd but lives in this dir, so it stays a local match.
+	it.each([
+		["missing", undefined],
+		["resume", "resume1234"],
+		["2025-02-03T04-05", "legacyabcd"],
+		["legacy", "legacyabcd"],
+		["moved", "moved1234"],
+	])("query %p resolves %p, ignoring dangling links", async (query, expected) => {
+		writeSession("2025-01-01_resume.jsonl", "/tmp/project", "resume1234");
 		writeSession("2025-02-03T04-05-06-789Z_legacyabcd.jsonl", "/tmp/project", "legacyabcd");
-
-		const byFilePrefix = await resolveResumableSession("2025-02-03T04-05", "/tmp/project", sessionDir);
-		expect(byFilePrefix?.session.id).toBe("legacyabcd");
-
-		const byFileSuffix = await resolveResumableSession("legacy", "/tmp/project", sessionDir);
-		expect(byFileSuffix?.session.id).toBe("legacyabcd");
-	});
-
-	it("keeps local matches resumable when header cwd differs", async () => {
 		writeSession("2025-01-01_moved.jsonl", "/Users/old-user/project", "moved1234");
-
-		const match = await resolveResumableSession("moved", "/Users/new-user/project", sessionDir);
-
-		expect(match?.scope).toBe("local");
-		expect(match?.session.path).toBe(path.join(sessionDir, "2025-01-01_moved.jsonl"));
+		fs.symlinkSync(path.join(tempDir, "missing.jsonl"), path.join(sessionDir, "dangling.jsonl"));
+		const match = await resolveResumableSession(query, "/tmp/project", sessionDir);
+		expect(match?.session.id).toBe(expected);
+		if (expected) expect(match?.scope).toBe("local");
 	});
 });
 
-describe("SessionManager temp cwd session dirs", () => {
-	let testAgentDir: string;
-	const originalAgentDir = process.env.PI_CODING_AGENT_DIR;
-	const fallbackAgentDir = path.join(getConfigRootDir(), "agent");
-
-	function expectedTempSessionDirName(tempCwd: string): string {
-		return `-tmp-${path.relative(os.tmpdir(), path.resolve(tempCwd)).replace(/[/\\:]/g, "-")}`;
-	}
-
-	function toLegacyAbsoluteSessionDirName(cwd: string): string {
-		return `--${path
-			.resolve(cwd)
-			.replace(/^[/\\]/, "")
-			.replace(/[/\\:]/g, "-")}--`;
-	}
-
-	beforeEach(() => {
-		testAgentDir = fs.mkdtempSync(path.join(os.tmpdir(), "omp-session-dir-test-"));
-		setAgentDir(testAgentDir);
-	});
-
-	afterEach(() => {
-		if (originalAgentDir) {
-			setAgentDir(originalAgentDir);
-		} else {
-			setAgentDir(fallbackAgentDir);
-			delete process.env.PI_CODING_AGENT_DIR;
-		}
-		removeSyncWithRetries(testAgentDir);
-	});
-
-	it("stores temp-root cwd sessions under -tmp-prefixed directories", () => {
-		const tempCwd = path.join(testAgentDir, `temp-cwd-${Snowflake.next()}`);
-		fs.mkdirSync(tempCwd, { recursive: true });
-
-		const session = SessionManager.create(tempCwd);
-		const sessionFile = session.getSessionFile();
-		if (!sessionFile) throw new Error("Expected session file path");
-
-		expect(path.dirname(sessionFile)).toBe(path.join(getSessionsDir(), expectedTempSessionDirName(tempCwd)));
-	});
-
-	it("migrates legacy temp-root absolute session dirs to -tmp prefixes", () => {
-		const tempCwd = path.join(testAgentDir, `legacy-cwd-${Snowflake.next()}`);
-		fs.mkdirSync(tempCwd, { recursive: true });
-
-		const legacyDir = path.join(getSessionsDir(), toLegacyAbsoluteSessionDirName(tempCwd));
-		const markerFile = path.join(legacyDir, "carried.jsonl");
-		fs.mkdirSync(legacyDir, { recursive: true });
-		fs.writeFileSync(markerFile, "marker\n");
-
-		const session = SessionManager.create(tempCwd);
-		const sessionFile = session.getSessionFile();
-		if (!sessionFile) throw new Error("Expected session file path");
-
-		const expectedDir = path.join(getSessionsDir(), expectedTempSessionDirName(tempCwd));
-		expect(fs.existsSync(legacyDir)).toBe(false);
-		expect(path.dirname(sessionFile)).toBe(expectedDir);
-		expect(fs.existsSync(path.join(expectedDir, "carried.jsonl"))).toBe(true);
-	});
-
-	it("migrates hashed-scheme session dirs back into legacy names", () => {
-		const tempCwd = path.join(testAgentDir, `hashed-cwd-${Snowflake.next()}`);
-		fs.mkdirSync(tempCwd, { recursive: true });
-
-		// Reconstruct the 17.2.5-17.2.8 hashed dir name (reverted PR #7397).
-		const canonicalCwd = resolveEquivalentPath(path.resolve(tempCwd));
-		const normalized = canonicalCwd.replaceAll("\\", "/");
-		const readable = path
-			.basename(canonicalCwd)
-			.replace(/[^a-zA-Z0-9._-]+/g, "-")
-			.replace(/^-+|-+$/g, "")
-			.slice(-80);
-		const digest = Bun.SHA256.hash(normalized, "hex");
-		const hashedDir = path.join(getSessionsDir(), `tmp-${readable || "project"}-${digest}`);
-		fs.mkdirSync(hashedDir, { recursive: true });
-		fs.writeFileSync(path.join(hashedDir, "stranded.jsonl"), "stranded\n");
-
-		const session = SessionManager.create(tempCwd);
-		const sessionFile = session.getSessionFile();
-		if (!sessionFile) throw new Error("Expected session file path");
-
-		const expectedDir = path.join(getSessionsDir(), expectedTempSessionDirName(tempCwd));
-		expect(fs.existsSync(hashedDir)).toBe(false);
-		expect(path.dirname(sessionFile)).toBe(expectedDir);
-		expect(fs.existsSync(path.join(expectedDir, "stranded.jsonl"))).toBe(true);
-	});
-});
-
-describe("SessionManager legacy session migration persistence", () => {
-	let tempDir: string;
-	let testAgentDir: string;
-	const originalAgentDir = process.env.PI_CODING_AGENT_DIR;
+describe("SessionManager with an isolated agent dir", () => {
+	useTempAgentDir("session-agent-");
 	const originalTmuxPane = process.env.TMUX_PANE;
-	const fallbackAgentDir = path.join(getConfigRootDir(), "agent");
-
-	function makeAssistantMessage() {
-		return {
-			role: "assistant" as const,
-			content: [{ type: "text" as const, text: "legacy reply" }],
-			api: "anthropic-messages" as const,
-			provider: "anthropic" as const,
-			model: "claude-sonnet-4-20250514",
-			usage: {
-				input: 1,
-				output: 1,
-				cacheRead: 0,
-				cacheWrite: 0,
-				totalTokens: 2,
-				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-			},
-			stopReason: "stop" as const,
-			timestamp: Date.now(),
-		};
-	}
-
-	function getHeader(entries: FileEntry[]): SessionHeader | undefined {
-		return entries.find((entry): entry is SessionHeader => entry.type === "session");
-	}
-
 	beforeEach(() => {
-		// Deterministic, non-TTY terminal id so the per-terminal breadcrumb
-		// (written by newSession/continueRecent) is scoped to this test and
-		// cannot leak across files in the same suite run. Without it, a real
-		// terminal id (WT_SESSION/TMUX_PANE) points continueRecent at stale
-		// breadcrumb state from earlier tests in this file.
+		// Deterministic terminal id so newSession/continueRecent breadcrumbs stay scoped to this test.
 		process.env.TMUX_PANE = "%legacy-migration-test";
-		testAgentDir = fs.mkdtempSync(path.join(os.tmpdir(), "omp-session-manager-legacy-agent-"));
-		setAgentDir(testAgentDir);
-		tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "omp-session-manager-legacy-"));
 	});
-
 	afterEach(() => {
 		if (originalTmuxPane === undefined) delete process.env.TMUX_PANE;
 		else process.env.TMUX_PANE = originalTmuxPane;
-		if (originalAgentDir) {
-			setAgentDir(originalAgentDir);
-		} else {
-			setAgentDir(fallbackAgentDir);
-			delete process.env.PI_CODING_AGENT_DIR;
-		}
-		removeSyncWithRetries(tempDir);
-		removeSyncWithRetries(testAgentDir);
 	});
 
-	it("keeps legacy migration in memory until later persisted activity rewrites the file", async () => {
-		const sessionFile = path.join(tempDir, "legacy.jsonl");
-		fs.writeFileSync(
-			sessionFile,
-			`${[
-				JSON.stringify({ type: "session", id: "legacy-session", timestamp: "2025-01-01T00:00:00Z", cwd: tempDir }),
-				JSON.stringify({
-					type: "message",
-					timestamp: "2025-01-01T00:00:01Z",
-					message: { role: "user", content: "hello", timestamp: 1 },
-				}),
-				JSON.stringify({
-					type: "message",
-					timestamp: "2025-01-01T00:00:02Z",
-					message: makeAssistantMessage(),
-				}),
-			].join("\n")}\n`,
+	it("stores temp-root cwd sessions under a -tmp- dir, migrating the legacy absolute dir", () => {
+		const cwd = path.join(tempDir, "cwd");
+		fs.mkdirSync(cwd);
+		const oldDir = path.join(
+			getSessionsDir(),
+			`--${path
+				.resolve(cwd)
+				.replace(/^[/\\]/, "")
+				.replace(/[/\\:]/g, "-")}--`,
 		);
-		fs.utimesSync(sessionFile, OLDER_MTIME, OLDER_MTIME);
-		const initialMtimeMs = fs.statSync(sessionFile).mtimeMs;
+		fs.mkdirSync(oldDir, { recursive: true });
+		fs.writeFileSync(path.join(oldDir, "carried.jsonl"), "marker\n");
 
-		const session = await SessionManager.open(sessionFile, tempDir);
-		const migratedEntries = session.getEntries();
-
-		expect(migratedEntries).toHaveLength(2);
-		for (const entry of migratedEntries) {
-			expect(entry.id).toBeDefined();
-		}
-		expect(migratedEntries[0]?.parentId).toBeNull();
-		expect(migratedEntries[1]?.parentId).toBe(migratedEntries[0]?.id);
-
-		await session.flush();
-		expect(fs.statSync(sessionFile).mtimeMs).toBe(initialMtimeMs);
-
-		session.appendMessage({ role: "user", content: "follow up", timestamp: Date.now() });
-		await session.flush();
-
-		const persistedEntries = await loadEntriesFromFile(sessionFile);
-		const header = getHeader(persistedEntries);
-		if (!header) throw new Error("Expected session header");
-
-		expect(fs.statSync(sessionFile).mtimeMs).toBeGreaterThan(initialMtimeMs);
-		expect(header.version).toBe(3);
-		expect(persistedEntries).toHaveLength(4);
-		for (const entry of persistedEntries.filter(entry => entry.type !== "session")) {
-			expect(entry.id).toBeDefined();
-		}
+		const tmpDir = path.join(getSessionsDir(), `-tmp-${path.relative(os.tmpdir(), cwd).replace(/[/\\:]/g, "-")}`);
+		expect(path.dirname(SessionManager.create(cwd).getSessionFile()!)).toBe(tmpDir);
+		expect(fs.existsSync(oldDir)).toBe(false);
+		expect(fs.existsSync(path.join(tmpDir, "carried.jsonl"))).toBe(true);
 	});
 
-	it("still rewrites immediately when explicitly requested", async () => {
-		const sessionFile = path.join(tempDir, "legacy-rewrite.jsonl");
-		fs.writeFileSync(
-			sessionFile,
-			`${[
-				JSON.stringify({ type: "session", id: "legacy-session", timestamp: "2025-01-01T00:00:00Z", cwd: tempDir }),
-				JSON.stringify({
-					type: "message",
-					timestamp: "2025-01-01T00:00:01Z",
-					message: { role: "user", content: "hello", timestamp: 1 },
-				}),
-			].join("\n")}\n`,
-		);
-		fs.utimesSync(sessionFile, OLDER_MTIME, OLDER_MTIME);
-		const initialMtimeMs = fs.statSync(sessionFile).mtimeMs;
-
-		const session = await SessionManager.open(sessionFile, tempDir);
-		await session.rewriteEntries();
-
-		const persistedEntries = await loadEntriesFromFile(sessionFile);
-		const header = getHeader(persistedEntries);
-		if (!header) throw new Error("Expected session header");
-
-		expect(fs.statSync(sessionFile).mtimeMs).toBeGreaterThan(initialMtimeMs);
-		expect(header.version).toBe(3);
-		expect(persistedEntries).toHaveLength(2);
-		expect(persistedEntries[1]?.type).toBe("message");
-		if (persistedEntries[1]?.type !== "message") throw new Error("Expected message entry");
-		expect(persistedEntries[1].id).toBeDefined();
-		expect(persistedEntries[1].parentId).toBeNull();
-	});
-
-	it("forces a deferred legacy rewrite when ensureOnDisk is requested", async () => {
-		const sessionFile = path.join(tempDir, "legacy-ensure-on-disk.jsonl");
-		fs.writeFileSync(
-			sessionFile,
-			`${[
-				JSON.stringify({ type: "session", id: "legacy-session", timestamp: "2025-01-01T00:00:00Z", cwd: tempDir }),
-				JSON.stringify({
-					type: "message",
-					timestamp: "2025-01-01T00:00:01Z",
-					message: { role: "user", content: "hello", timestamp: 1 },
-				}),
-			].join("\n")}\n`,
-		);
-		fs.utimesSync(sessionFile, OLDER_MTIME, OLDER_MTIME);
-		const initialMtimeMs = fs.statSync(sessionFile).mtimeMs;
-
-		const session = await SessionManager.open(sessionFile, tempDir);
-		await session.ensureOnDisk();
-
-		const persistedEntries = await loadEntriesFromFile(sessionFile);
-		const header = getHeader(persistedEntries);
-		if (!header) throw new Error("Expected session header");
-
-		expect(fs.statSync(sessionFile).mtimeMs).toBeGreaterThan(initialMtimeMs);
-		expect(header.version).toBe(3);
-		expect(persistedEntries).toHaveLength(2);
-		expect(persistedEntries[1]?.type).toBe("message");
-		if (persistedEntries[1]?.type !== "message") throw new Error("Expected message entry");
-		expect(persistedEntries[1].id).toBeDefined();
-		expect(persistedEntries[1].parentId).toBeNull();
-	});
-	it("keeps an explicitly started session resumable after its first turn", async () => {
-		const session = SessionManager.create(tempDir, tempDir);
-		session.appendMessage({ role: "user", content: "hello", timestamp: Date.now() - 1 });
-		session.appendMessage(makeAssistantMessage());
-		await session.flush();
-
-		const previousSessionFile = session.getSessionFile();
-		if (!previousSessionFile) throw new Error("Expected persisted session file");
-
-		const freshSessionFile = await session.newSession();
-		expect(freshSessionFile).toBeDefined();
-		// The boundary itself is durable before the first turn; completed output
-		// then keeps the same session at the head of restart selection (#5730).
-		expect(fs.existsSync(freshSessionFile!)).toBe(true);
-		session.appendMessage({ role: "user", content: "first message of fresh session", timestamp: Date.now() });
-		session.appendMessage(makeAssistantMessage());
-		await session.flush();
-		expect(fs.existsSync(freshSessionFile!)).toBe(true);
-
-		const resumed = await SessionManager.continueRecent(tempDir, tempDir);
-		try {
-			// The `/new` boundary is durable: once materialized, relaunch resumes
-			// the fresh session, not the pre-`/new` transcript.
-			expect(resumed.getSessionFile()).toBe(freshSessionFile);
-		} finally {
-			await resumed.close();
-			await session.close();
+	describe("legacy session migration persistence", () => {
+		const cleanup: Array<() => Promise<void>> = [];
+		afterEach(async () => {
+			for (const close of cleanup.splice(0)) await close();
+		});
+		function writeLegacy(...extra: string[]) {
+			const file = path.join(tempDir, "legacy.jsonl");
+			fs.writeFileSync(file, `${[header("legacy-session", tempDir), userMsg(), ...extra].join("\n")}\n`);
+			fs.utimesSync(file, 1, 1);
+			return { file, mtime: fs.statSync(file).mtimeMs };
 		}
+		async function expectRewritten(file: string, mtime: number, count: number) {
+			const entries = await loadEntriesFromFile(file);
+			expect(fs.statSync(file).mtimeMs).toBeGreaterThan(mtime);
+			expect(entries.find((e): e is SessionHeader => e.type === "session")?.version).toBe(3);
+			expect(entries).toHaveLength(count);
+			for (const entry of entries.slice(1)) expect(typeof entry.id).toBe("string");
+			return entries;
+		}
+
+		it("keeps legacy migration in memory until later persisted activity rewrites the file", async () => {
+			const { file, mtime } = writeLegacy(
+				JSON.stringify({ type: "message", timestamp: "2025-01-01T00:00:02Z", message: makeAssistantMessage() }),
+			);
+			const session = await SessionManager.open(file, tempDir);
+			cleanup.push(() => session.close());
+			const [first, second] = session.getEntries();
+			expect(first.parentId).toBeNull();
+			expect(second.parentId).toBe(first.id);
+
+			await session.flush();
+			expect(fs.statSync(file).mtimeMs).toBe(mtime);
+			session.appendMessage({ role: "user", content: "follow up", timestamp: Date.now() });
+			await session.flush();
+			await expectRewritten(file, mtime, 4);
+		});
+
+		it.each(["rewriteEntries", "ensureOnDisk"] as const)("%s forces the deferred legacy rewrite", async method => {
+			const { file, mtime } = writeLegacy();
+			const session = await SessionManager.open(file, tempDir);
+			cleanup.push(() => session.close());
+			await session[method]();
+			const entries = await expectRewritten(file, mtime, 2);
+			expect(entries[1]).toMatchObject({ type: "message", parentId: null });
+		});
+
+		// #5730: the /new boundary is durable, so relaunch resumes the fresh session.
+		it("keeps an explicitly started session resumable after its first turn", async () => {
+			const session = SessionManager.create(tempDir, tempDir);
+			const turn = async (content: string) => {
+				session.appendMessage({ role: "user", content, timestamp: Date.now() });
+				session.appendMessage(makeAssistantMessage());
+				await session.flush();
+			};
+			await turn("hello");
+			const fresh = (await session.newSession())!;
+			expect(fs.existsSync(fresh)).toBe(true);
+			await turn("first message of fresh session");
+
+			const resumed = await SessionManager.continueRecent(tempDir, tempDir);
+			cleanup.push(
+				() => resumed.close(),
+				() => session.close(),
+			);
+			expect(resumed.getSessionFile()).toBe(fresh);
+		});
 	});
 });

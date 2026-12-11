@@ -1,5 +1,7 @@
 /**
- * Concise markdown transcript serializer for `history://` URLs.
+ * Concise markdown transcript serializer for advisor and watched-session
+ * views; `history://` reads render through `transcript-view.ts`, which shares
+ * {@link formatHistoryEventLine} and {@link formatToolCallPrimaryArg}.
  *
  * Unlike `session-dump-format.ts` (verbose `/dump` export), this emits a
  * compressed transcript: full user/assistant/developer text, tool call +
@@ -8,7 +10,7 @@
  */
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, ImageContent, TextContent, ToolResultMessage } from "@oh-my-pi/pi-ai";
-import { countNewlines, escapeXmlText } from "@oh-my-pi/pi-utils";
+import { countNewlines, escapeXmlText, isRecord } from "@oh-my-pi/pi-utils";
 import { INTENT_FIELD } from "@oh-my-pi/pi-wire";
 import type {
 	BashExecutionMessage,
@@ -19,9 +21,15 @@ import type {
 	HookMessage,
 	PythonExecutionMessage,
 } from "./messages";
-import { truncateMiddle } from "@oh-my-pi/pi-tui/tools/streaming-output";
+import { PLAN_MODE_CONTEXT_MESSAGE_TYPE } from "./messages";
+import { compactionLabel, IDLE_COMPACTION_MARKER_MESSAGE_TYPE } from "./compaction/labels";
+import { compactionMarkerLabel } from "./compaction/transcript-label";
+import { portableCompactionSymbols } from "./compaction/portable-symbols";
+import { truncateMiddle } from "../tools/streaming-output";
 
 export interface HistoryFormatOptions {
+	/** Human histories show portable action labels and display-only maintenance events; advisor input defaults to model text. */
+	audience?: "human" | "model";
 	/** Optional H1 prepended to the transcript. */
 	title?: string;
 	/** Render assistant thinking blocks (default: elided). */
@@ -51,13 +59,18 @@ export interface HistoryFormatOptions {
 	 */
 	expandEditDiffs?: boolean;
 	/**
-	 * Append bounded tool-result text and, for `ask`, the structured questions.
+	 * Append bounded tool-result text and, for `ask`, the form it showed.
 	 * Advisor transcripts enable this so reviewers see user decisions and the
 	 * evidence returned by primary tools without admitting unbounded output.
 	 */
 	expandToolIO?: boolean;
-	/** Transform expanded tool input/output before any byte or line truncation. */
-	transformExpandedToolIO?: (text: string) => string;
+	/**
+	 * Transform tool input/output — expanded bodies and one-line previews —
+	 * before any byte, line or character truncation. The advisor passes its
+	 * secret redaction here: a cut through a secret leaves a fragment that no
+	 * later whole-transcript pass can recognize.
+	 */
+	transformExpandedToolIO?: ToolIOTransform;
 	/**
 	 * Chunked rendering support: a caller formatting one logical transcript in
 	 * several calls (the advisor's chunked delta render) passes a result index
@@ -86,6 +99,9 @@ const EXPANDED_TOOL_IO_MAX_LINES = 80;
 const EXPANDED_DIFF_MAX_LINES = 300;
 const EXPANDED_ASK_FIELD_MAX_BYTES = 2 * 1024;
 const EXPANDED_ASK_FIELD_MAX_LINES = 20;
+/** Preview budget for a skill-prompt's user text: long enough to carry the
+ *  actual request past a large skill body that precedes it (issue #19164). */
+const SKILL_PROMPT_ARGS_MAX = 500;
 
 /** Per-tool preference order for the most informative scalar argument. */
 const PRIMARY_ARG_KEYS = [
@@ -112,12 +128,38 @@ function oneLine(text: string, max = PRIMARY_ARG_MAX): string {
 	return flat.length > max ? `${flat.slice(0, max - 1)}…` : flat;
 }
 
-export function formatExecutionSourcePreview(source: string): string {
-	return oneLine(source);
+/**
+ * Redaction applied to tool I/O before any cut. With `redactionPrefixEnd`
+ * (see `SecretObfuscator.redactionPrefixEnd`) one-line previews redact only a
+ * prefix ending at a clean cut point, whose redaction matches the whole
+ * text's, so hidden text mints nothing; without it they redact the whole text.
+ */
+export interface ToolIOTransform {
+	(text: string): string;
+	redactionPrefixEnd?: (text: string, limit: number) => number;
+}
+
+/**
+ * {@link oneLine}, redacting with `transform` before the cut: a cut inside a
+ * secret leaves a fragment no later pass can recognize. Only the redacted
+ * prefix is ever shown, so a replacement shorter than its secret cannot pull
+ * unredacted text from past the prefix into view.
+ */
+function previewLine(text: string, transform?: ToolIOTransform, max = PRIMARY_ARG_MAX): string {
+	if (!transform) return oneLine(text, max);
+	const flat = text.replace(/\s+/g, " ").trim();
+	if (flat.length <= max || !transform.redactionPrefixEnd) return oneLine(transform(flat), max);
+	const end = transform.redactionPrefixEnd(flat, max - 1);
+	const redacted = transform(flat.slice(0, end));
+	return end < flat.length || redacted.length > max ? `${redacted.slice(0, max - 1)}…` : redacted;
+}
+
+export function formatExecutionSourcePreview(source: string, transform?: ToolIOTransform): string {
+	return previewLine(source, transform);
 }
 
 /** Join the text blocks of a string-or-blocks content field. Images become `[image]`. */
-function contentToText(content: string | readonly (TextContent | ImageContent)[]): string {
+export function contentToText(content: string | readonly (TextContent | ImageContent)[]): string {
 	if (typeof content === "string") return content;
 	const parts: string[] = [];
 	for (const block of content) {
@@ -141,35 +183,43 @@ function primaryArgValue(value: unknown): string {
 }
 
 /** Pick the most informative scalar argument of a tool call. */
-export function formatToolCallPrimaryArg(name: string, args: Record<string, unknown> | undefined): string {
+export function formatToolCallPrimaryArg(
+	name: string,
+	args: Record<string, unknown> | undefined,
+	transform?: ToolIOTransform,
+): string {
+	return previewLine(primaryArgText(name, args), transform);
+}
+
+function primaryArgText(name: string, args: Record<string, unknown> | undefined): string {
 	if (!args || typeof args !== "object") return "";
 	// Advisor note is the most informative summary; preserve severity too.
 	if (name === "advise") {
 		const note = typeof args.note === "string" ? args.note : "";
 		const severity = typeof args.severity === "string" ? args.severity : "";
-		if (note && severity) return oneLine(`${severity}: ${note}`);
-		if (note) return oneLine(note);
-		if (severity) return oneLine(severity);
+		if (note && severity) return `${severity}: ${note}`;
+		if (note) return note;
+		if (severity) return severity;
 	}
 	if (name === "grep") {
 		const pattern = primaryArgValue(args.pattern);
 		const paths = primaryArgValue(args.path) || primaryArgValue(args.paths);
-		if (pattern && paths) return oneLine(`${pattern} @ ${paths}`);
-		if (pattern) return oneLine(pattern);
-		if (paths) return oneLine(paths);
+		if (pattern && paths) return `${pattern} @ ${paths}`;
+		if (pattern) return pattern;
+		if (paths) return paths;
 	}
 	if (name === "glob") {
 		const paths = primaryArgValue(args.path) || primaryArgValue(args.paths);
-		if (paths) return oneLine(paths);
+		if (paths) return paths;
 	}
 	if (name === "ast_grep") {
 		const pattern = primaryArgValue(args.pat);
-		if (pattern) return oneLine(pattern);
+		if (pattern) return pattern;
 	}
 	for (const key of PRIMARY_ARG_KEYS) {
 		const value = args[key];
 		const summary = primaryArgValue(value);
-		if (summary) return oneLine(summary);
+		if (summary) return summary;
 	}
 	// Fallback: first non-intent string arg, then a compact JSON of the args.
 	const rest: Record<string, unknown> = {};
@@ -177,21 +227,24 @@ export function formatToolCallPrimaryArg(name: string, args: Record<string, unkn
 	for (const key in args) {
 		if (key === INTENT_FIELD) continue;
 		const value = args[key];
-		if (typeof value === "string" && value.length > 0) return oneLine(value);
+		if (typeof value === "string" && value.length > 0) return value;
 		rest[key] = value;
 		restCount++;
 	}
 	if (restCount === 0) return "{}";
 	try {
-		return oneLine(JSON.stringify(rest));
+		return JSON.stringify(rest);
 	} catch {
 		return "";
 	}
 }
 
-export function formatToolCallIntentPreview(args: Record<string, unknown> | undefined): string | undefined {
+export function formatToolCallIntentPreview(
+	args: Record<string, unknown> | undefined,
+	transform?: ToolIOTransform,
+): string | undefined {
 	const intent = args?.[INTENT_FIELD];
-	return typeof intent === "string" && intent.trim() ? oneLine(intent, 80) : undefined;
+	return typeof intent === "string" && intent.trim() ? previewLine(intent, transform, 80) : undefined;
 }
 
 export function formatToolResultErrorPreview(content: string | readonly (TextContent | ImageContent)[]): string {
@@ -232,65 +285,42 @@ function boundedAskJson(value: unknown, transform?: (text: string) => string): s
 	);
 }
 
-function boundedFencedToolContext(text: string, language: string, maxLines = EXPANDED_TOOL_IO_MAX_LINES): string {
+/** Bound and fence a tool I/O excerpt. `truncated` is true when this advisor cap shortened it (#12777). */
+function boundedFencedToolContext(
+	text: string,
+	language: string,
+	maxLines = EXPANDED_TOOL_IO_MAX_LINES,
+): { content: string; truncated: boolean } {
 	const longestFence = text.match(/`+/g)?.reduce((max, run) => Math.max(max, run.length), 0) ?? 0;
 	// A pathological run can make Markdown fences larger than the whole budget.
 	// Use indented code in that case: constant wrapper cost and no delimiter collision.
 	if (longestFence * 2 > EXPANDED_TOOL_IO_MAX_BYTES / 2) {
-		const marker = "[…content elided to fit advisor context…]";
+		const marker = "[…content elided…]";
 		const truncated = truncateMiddle(text, {
 			maxBytes: EXPANDED_TOOL_IO_MAX_BYTES - Buffer.byteLength(marker) - 2,
 			maxLines,
 		});
 		const bounded = truncated.truncated ? `${marker}\n${truncated.content}` : truncated.content;
-		return bounded.replace(/^/gm, "    ");
+		return { content: bounded.replace(/^/gm, "    "), truncated: truncated.truncated === true };
 	}
 	const fenceBytes = Math.max(3, longestFence + 1) * 2 + language.length + 2;
-	return fencedText(
-		truncateMiddle(text, {
-			maxBytes: Math.max(1, EXPANDED_TOOL_IO_MAX_BYTES - fenceBytes),
-			maxLines,
-		}).content,
-		language,
-	);
-}
-
-function expandedAskArguments(
-	args: Record<string, unknown> | undefined,
-	transform?: (text: string) => string,
-): string | undefined {
-	if (!args) return undefined;
-	const visibleArgs = Object.fromEntries(Object.entries(args).filter(([key]) => key !== INTENT_FIELD));
-	try {
-		return boundedAskJson(visibleArgs, transform);
-	} catch {
-		return undefined;
-	}
+	const bounded = truncateMiddle(text, {
+		maxBytes: Math.max(1, EXPANDED_TOOL_IO_MAX_BYTES - fenceBytes),
+		maxLines,
+	});
+	return { content: fencedText(bounded.content, language), truncated: bounded.truncated === true };
 }
 
 function expandedAskDetails(
 	result: ToolResultMessage | undefined,
 	transform?: (text: string) => string,
 ): string | undefined {
-	if (!result?.details || typeof result.details !== "object") return undefined;
-	const details = result.details as {
-		question?: unknown;
-		questions?: unknown;
-		results?: unknown;
-	};
-	const questions = Array.isArray(details.results)
-		? details.results
-				.map(item =>
-					item && typeof item === "object" && typeof (item as { question?: unknown }).question === "string"
-						? (item as { question: string }).question
-						: undefined,
-				)
-				.filter((question): question is string => question !== undefined)
-		: Array.isArray(details.questions)
-			? details.questions.filter((question): question is string => typeof question === "string")
-			: typeof details.question === "string"
-				? [details.question]
-				: [];
+	const details = result?.details;
+	if (!isRecord(details)) return undefined;
+	const answers = details.answers;
+	const questions = Array.isArray(answers)
+		? answers.flatMap(item => (isRecord(item) && typeof item.question === "string" ? [item.question] : []))
+		: [];
 	return questions.length > 0 ? boundedAskJson({ questions }, transform) : undefined;
 }
 
@@ -306,9 +336,9 @@ function toolCallLine(
 	includeToolIntent?: boolean,
 	expandEditDiffs?: boolean,
 	expandToolIO?: boolean,
-	transformExpandedToolIO?: (text: string) => string,
+	transformExpandedToolIO?: ToolIOTransform,
 ): string {
-	const head = `→ ${name}(${formatToolCallPrimaryArg(name, args)})`;
+	const head = `→ ${name}(${formatToolCallPrimaryArg(name, args, transformExpandedToolIO)})`;
 	const rawResultText = result ? contentToText(result.content) : undefined;
 	const visibleResultText =
 		rawResultText === undefined ? undefined : (transformExpandedToolIO?.(rawResultText) ?? rawResultText);
@@ -329,27 +359,50 @@ function toolCallLine(
 	if (expandEditDiffs) {
 		const diff = (result?.details as { diff?: unknown } | undefined)?.diff;
 		if (typeof diff === "string" && diff.trim()) {
-			base = `${base}\n${boundedFencedToolContext(transformExpandedToolIO?.(diff) ?? diff, "diff", EXPANDED_DIFF_MAX_LINES)}`;
+			base = `${base}\n${boundedFencedToolContext(transformExpandedToolIO?.(diff) ?? diff, "diff", EXPANDED_DIFF_MAX_LINES).content}`;
 		}
 	}
 
 	if (expandToolIO) {
 		const sections: string[] = [];
 		if (name === "ask") {
-			const askArguments =
-				expandedAskArguments(args, transformExpandedToolIO) ?? expandedAskDetails(result, transformExpandedToolIO);
-			if (askArguments) sections.push(`Ask input:\n${boundedFencedToolContext(askArguments, "json")}`);
+			const html = args?.html;
+			if (typeof html === "string") {
+				sections.push(
+					`Ask input:\n${boundedFencedToolContext(transformExpandedToolIO?.(html) ?? html, "html").content}`,
+				);
+			} else {
+				// An orphaned result (its call not in view) still names the questions it answered.
+				const askQuestions = expandedAskDetails(result, transformExpandedToolIO);
+				if (askQuestions) sections.push(`Ask input:\n${boundedFencedToolContext(askQuestions, "json").content}`);
+			}
 		}
 		if (result) {
 			const resultText = expandedToolResultText(visibleResultText);
 			if (resultText) {
-				sections.push(`Tool result:\n${boundedFencedToolContext(resultText, "text")}`);
+				const bounded = boundedFencedToolContext(resultText, "text");
+				// The cut lines were part of the result the agent received, so the label says only
+				// that this view cut them. The tool's own limits (summary, meta.limits) are not checked
+				// here, so no completeness is claimed; a tool-side truncation (meta.truncation) is named
+				// independently of this view's cap, so a small tool-truncated result is not mislabelled.
+				const toolTruncated =
+					isRecord(result.details) &&
+					isRecord(result.details.meta) &&
+					result.details.meta.truncation !== undefined;
+				const label = toolTruncated
+					? bounded.truncated
+						? "Tool result (shortened here; the tool itself truncated its output):"
+						: "Tool result (the tool itself truncated its output):"
+					: bounded.truncated
+						? "Tool result (shortened here; the omitted lines were part of the result the agent received):"
+						: "Tool result:";
+				sections.push(`${label}\n${bounded.content}`);
 			}
 		}
 		if (sections.length > 0) base = `${base}\n${sections.join("\n")}`;
 	}
 
-	const formattedIntent = includeToolIntent ? formatToolCallIntentPreview(args) : undefined;
+	const formattedIntent = includeToolIntent ? formatToolCallIntentPreview(args, transformExpandedToolIO) : undefined;
 	if (formattedIntent) return `// ${formattedIntent}\n${base}`;
 	return base;
 }
@@ -362,6 +415,7 @@ function executionLine(
 	kind: "bash" | "python",
 	source: string,
 	msg: BashExecutionMessage | PythonExecutionMessage,
+	transform?: ToolIOTransform,
 ): string {
 	const status = msg.cancelled
 		? "cancelled"
@@ -369,7 +423,7 @@ function executionLine(
 			? `error · exit ${msg.exitCode}`
 			: "ok";
 	const lines = lineCount(msg.output);
-	const sourcePreview = formatExecutionSourcePreview(source);
+	const sourcePreview = formatExecutionSourcePreview(source, transform);
 	return `→ user-${kind}! ${sourcePreview} ⇒ ${status} · ${lines} ${lines === 1 ? "line" : "lines"}`;
 }
 
@@ -386,7 +440,10 @@ function executionLine(
  * reviewer — and its constraints don't drive the file-write misreads this
  * targets.
  */
-export const PRIMARY_CONTEXT_CUSTOM_TYPES: ReadonlySet<string> = new Set(["plan-mode-context", "plan-mode-reference"]);
+export const PRIMARY_CONTEXT_CUSTOM_TYPES: ReadonlySet<string> = new Set([
+	PLAN_MODE_CONTEXT_MESSAGE_TYPE,
+	"plan-mode-reference",
+]);
 
 /**
  * Hidden non-primary custom messages whose content is needed to understand visible transcript entries:
@@ -401,20 +458,20 @@ const CONTEXTUAL_NON_PRIMARY_HIDDEN_CUSTOM_TYPES: Record<string, true> = {
  * Notices persisted before they carried `{ index, path }` details hold only the text rendered
  * from `prompts/system/image-attachment.md`; these recover both fields from it.
  */
-const LEGACY_IMAGE_ATTACHMENT_INDEX = /`\[Image #(\d+)\]`/;
+const LEGACY_IMAGE_ATTACHMENT_INDEX = /`(?:\[Image #(\d+)\]|\$\$IMG(\d+)\$\$)`/;
 const LEGACY_IMAGE_ATTACHMENT_PATH = /^Source path: `(.+)`$/m;
 
 /** One-liner for custom/hook messages: `[irc] A → B: body…`. */
-function customOneLiner(msg: CustomMessage | HookMessage): string {
+function customOneLiner(msg: CustomMessage | HookMessage, transform?: ToolIOTransform): string {
 	const details = (msg.details ?? {}) as Record<string, unknown>;
 	const str = (key: string): string => (typeof details[key] === "string" ? (details[key] as string) : "");
 	switch (msg.customType) {
 		case "irc:incoming":
-			return `[irc] ${str("from") || "?"} → me: ${oneLine(str("message"))}`;
+			return `[irc] ${str("from") || "?"} → me: ${previewLine(str("message"), transform)}`;
 		case "irc:relay":
-			return `[irc] ${str("from") || "?"} → ${str("to") || "?"}: ${oneLine(str("body"))}`;
+			return `[irc] ${str("from") || "?"} → ${str("to") || "?"}: ${previewLine(str("body"), transform)}`;
 		case "irc:workpool":
-			return `[pool] ${str("pool")} → ${str("to") || "?"}: ${oneLine(str("body"))}`;
+			return `[pool] ${str("pool")} → ${str("to") || "?"}: ${previewLine(str("body"), transform)}`;
 		case "async-result": {
 			const jobs = Array.isArray(details.jobs) && details.jobs.length > 0 ? details.jobs : [details];
 			const labels = jobs
@@ -423,7 +480,7 @@ function customOneLiner(msg: CustomMessage | HookMessage): string {
 					return typeof j.label === "string" && j.label ? j.label : typeof j.jobId === "string" ? j.jobId : "job";
 				})
 				.join(", ");
-			return `[async-result] ${oneLine(labels)}`;
+			return `[async-result] ${previewLine(labels, transform)}`;
 		}
 		case "image-attachment": {
 			// The notice body is model-facing boilerplate; its path would be cut by `oneLine`.
@@ -431,12 +488,84 @@ function customOneLiner(msg: CustomMessage | HookMessage): string {
 			const text = contentToText(msg.content);
 			const path = str("path") || LEGACY_IMAGE_ATTACHMENT_PATH.exec(text)?.[1];
 			if (!path) return `[${msg.customType}] ${oneLine(text)}`;
-			const index =
-				typeof details.index === "number" ? details.index : (LEGACY_IMAGE_ATTACHMENT_INDEX.exec(text)?.[1] ?? "?");
+			const indexMatch = LEGACY_IMAGE_ATTACHMENT_INDEX.exec(text);
+			const index = typeof details.index === "number" ? details.index : (indexMatch?.[1] ?? indexMatch?.[2] ?? "?");
 			return `[image-attachment] Image #${index}: ${path}`;
 		}
+		case "skill-prompt": {
+			// The rendered content puts the full skill body before `User: <args>`, so the
+			// generic 120-char cap hides the user's request (issue #19164). Surface the
+			// structured user text from details with its own budget instead.
+			const userText =
+				str("prompt").trim() ||
+				(typeof details.args === "string" && details.args.trim() ? `User: ${details.args.trim()}` : "");
+			const label = typeof details.name === "string" && details.name ? `skill:${details.name}` : "skill-prompt";
+			if (!userText) return `[${label}] ${previewLine(contentToText(msg.content), transform)}`;
+			return `[${label}] ${previewLine(userText, transform, SKILL_PROMPT_ARGS_MAX)}`;
+		}
 		default:
-			return `[${msg.customType}] ${oneLine(contentToText(msg.content))}`;
+			return `[${msg.customType}] ${previewLine(contentToText(msg.content), transform)}`;
+	}
+}
+
+/**
+ * One line for a message outside the user–assistant exchange: a user `!`/`$`
+ * execution, a custom or hook message, a branch or compaction summary, a file
+ * mention. `undefined` for exchange messages and for messages transcripts
+ * hide. Shared by this serializer and the budgeted transcript view
+ * (`transcript-view.ts`).
+ */
+export function formatHistoryEventLine(
+	msg: AgentMessage,
+	transform?: ToolIOTransform,
+	audience: "human" | "model" = "human",
+): string | undefined {
+	switch (msg.role) {
+		case "bashExecution": {
+			const bashMsg = msg as BashExecutionMessage;
+			return bashMsg.excludeFromContext ? undefined : executionLine("bash", bashMsg.command, bashMsg, transform);
+		}
+		case "pythonExecution": {
+			const pythonMsg = msg as PythonExecutionMessage;
+			return pythonMsg.excludeFromContext
+				? undefined
+				: executionLine("python", pythonMsg.code, pythonMsg, transform);
+		}
+		case "custom":
+		case "hookMessage": {
+			const custom = msg as CustomMessage | HookMessage;
+			if (audience === "human" && custom.display && custom.customType === IDLE_COMPACTION_MARKER_MESSAGE_TYPE) {
+				return compactionMarkerLabel(custom.details, portableCompactionSymbols);
+			}
+			if (custom.role === "custom" && custom.excludeFromContext) return undefined;
+			if (
+				custom.display === false &&
+				!PRIMARY_CONTEXT_CUSTOM_TYPES.has(custom.customType) &&
+				CONTEXTUAL_NON_PRIMARY_HIDDEN_CUSTOM_TYPES[custom.customType] !== true
+			) {
+				return undefined;
+			}
+			if (audience === "human" && custom.customType === "handoff") {
+				return `[${compactionLabel("handoff", "done", portableCompactionSymbols)}] ${previewLine(contentToText(custom.content), transform)}`;
+			}
+			return customOneLiner(custom, transform);
+		}
+		case "branchSummary": {
+			const branchMsg = msg as BranchSummaryMessage;
+			return `[branch] from ${branchMsg.fromId}: ${previewLine(branchMsg.summary, transform)}`;
+		}
+		case "compactionSummary": {
+			const summary = msg as CompactionSummaryMessage;
+			const label =
+				audience === "model" ? "compaction" : compactionLabel(summary.method, "done", portableCompactionSymbols);
+			return `[${label}] ${previewLine(summary.summary, transform)}`;
+		}
+		case "fileMention": {
+			const fileMsg = msg as FileMentionMessage;
+			return `[file-mention] ${previewLine(fileMsg.files.map(f => f.path).join(", "), transform)}`;
+		}
+		default:
+			return undefined;
 	}
 }
 
@@ -449,6 +578,7 @@ function customOneLiner(msg: CustomMessage | HookMessage): string {
  */
 export function formatSessionHistoryMarkdown(messages: unknown[], opts?: HistoryFormatOptions): string {
 	const typed = messages as AgentMessage[];
+	const audience = opts?.audience ?? "model";
 	const lines: string[] = [];
 	if (opts?.title) {
 		lines.push(`# ${opts.title}`, "");
@@ -564,26 +694,14 @@ export function formatSessionHistoryMarkdown(messages: unknown[], opts?: History
 				lastWatchedLabel = undefined;
 				break;
 			}
-			case "bashExecution": {
-				const bashMsg = msg as BashExecutionMessage;
-				if (bashMsg.excludeFromContext) break;
-				const bashLine = executionLine("bash", bashMsg.command, bashMsg);
-				if (opts?.watchedRoles) {
-					pushWatchedRole("**user**:", bashLine);
-				} else {
-					lines.push(bashLine, "");
-					lastWatchedLabel = undefined;
-				}
-				break;
-			}
+			case "bashExecution":
 			case "pythonExecution": {
-				const pythonMsg = msg as PythonExecutionMessage;
-				if (pythonMsg.excludeFromContext) break;
-				const pythonLine = executionLine("python", pythonMsg.code, pythonMsg);
+				const line = formatHistoryEventLine(msg, opts?.transformExpandedToolIO, audience);
+				if (line === undefined) break;
 				if (opts?.watchedRoles) {
-					pushWatchedRole("**user**:", pythonLine);
+					pushWatchedRole("**user**:", line);
 				} else {
-					lines.push(pythonLine, "");
+					lines.push(line, "");
 					lastWatchedLabel = undefined;
 				}
 				break;
@@ -591,13 +709,8 @@ export function formatSessionHistoryMarkdown(messages: unknown[], opts?: History
 			case "custom":
 			case "hookMessage": {
 				const custom = msg as CustomMessage | HookMessage;
-				if (
-					custom.display === false &&
-					!PRIMARY_CONTEXT_CUSTOM_TYPES.has(custom.customType) &&
-					CONTEXTUAL_NON_PRIMARY_HIDDEN_CUSTOM_TYPES[custom.customType] !== true
-				) {
-					break;
-				}
+				const line = formatHistoryEventLine(custom, opts?.transformExpandedToolIO, audience);
+				if (line === undefined) break;
 				if (opts?.expandPrimaryContext && PRIMARY_CONTEXT_CUSTOM_TYPES.has(custom.customType)) {
 					const text = contentToText(custom.content).trim();
 					if (text) {
@@ -609,26 +722,16 @@ export function formatSessionHistoryMarkdown(messages: unknown[], opts?: History
 						);
 					}
 				} else {
-					lines.push(customOneLiner(custom), "");
+					lines.push(line, "");
 				}
 				lastWatchedLabel = undefined;
 				break;
 			}
-			case "branchSummary": {
-				const branchMsg = msg as BranchSummaryMessage;
-				lines.push(`[branch] from ${branchMsg.fromId}: ${oneLine(branchMsg.summary)}`, "");
-				lastWatchedLabel = undefined;
-				break;
-			}
-			case "compactionSummary": {
-				const compactMsg = msg as CompactionSummaryMessage;
-				lines.push(`[compaction] ${oneLine(compactMsg.summary)}`, "");
-				lastWatchedLabel = undefined;
-				break;
-			}
+			case "branchSummary":
+			case "compactionSummary":
 			case "fileMention": {
-				const fileMsg = msg as FileMentionMessage;
-				lines.push(`[file-mention] ${oneLine(fileMsg.files.map(f => f.path).join(", "))}`, "");
+				const line = formatHistoryEventLine(msg, opts?.transformExpandedToolIO, audience);
+				if (line !== undefined) lines.push(line, "");
 				lastWatchedLabel = undefined;
 				break;
 			}

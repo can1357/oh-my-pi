@@ -1,190 +1,108 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { cfgEditFuzzyMatch } from "@oh-my-pi/pi-coding-agent/edit/settings";
-import { type EditMode } from "@oh-my-pi/pi-tui/tools/edit";
-import { type EditModeSessionLike, resolveEditMode } from "@oh-my-pi/pi-coding-agent/utils/edit-mode";
+import { cfgEditFuzzyMatch, cfgEditMode, cfgEditModelVariants } from "@oh-my-pi/pi-coding-agent/edit/settings";
+import { type EditMode } from "@oh-my-pi/pi-coding-agent/tools/details/edit";
+import { resolveEditMode } from "@oh-my-pi/pi-coding-agent/utils/edit-mode";
 
-const originalEditVariant = Bun.env.PI_EDIT_VARIANT;
-const originalStrictEditMode = Bun.env.PI_STRICT_EDIT_MODE;
+const ENV_KEYS = ["PI_EDIT_VARIANT", "PI_STRICT_EDIT_MODE", "PI_EDIT_FUZZY"] as const;
+const originalEnv = Object.fromEntries(ENV_KEYS.map(key => [key, Bun.env[key]]));
 
-function restoreEnv(): void {
-	if (originalEditVariant === undefined) {
-		delete Bun.env.PI_EDIT_VARIANT;
-	} else {
-		Bun.env.PI_EDIT_VARIANT = originalEditVariant;
+beforeEach(() => {
+	for (const key of ENV_KEYS) delete Bun.env[key];
+});
+afterEach(() => {
+	for (const key of ENV_KEYS) {
+		if (originalEnv[key] === undefined) delete Bun.env[key];
+		else Bun.env[key] = originalEnv[key];
 	}
-	if (originalStrictEditMode === undefined) {
-		delete Bun.env.PI_STRICT_EDIT_MODE;
-	} else {
-		Bun.env.PI_STRICT_EDIT_MODE = originalStrictEditMode;
-	}
-}
+});
 
-function createSession(args: {
-	activeModel?: string;
-	/** Configured `edit.modelVariants` entry keyed by the whole active model selector. */
-	modelVariant?: EditMode;
-	settingsMode?: EditMode;
-}): EditModeSessionLike {
-	const settings = Settings.isolated({
-		"edit.mode": args.settingsMode ?? "hashline",
-		...(args.modelVariant && args.activeModel
-			? { "edit.modelVariants": { [args.activeModel]: args.modelVariant } }
-			: {}),
-	});
-	return { getActiveModelString: () => args.activeModel, settings };
+function resolve(activeModel: string, options: { modelVariant?: EditMode; settingsMode?: EditMode } = {}) {
+	// Persisted (global-layer) values: a runtime override would outrank `PI_EDIT_VARIANT`.
+	const settings = Settings.isolated();
+	if (options.settingsMode) cfgEditMode.set(settings, options.settingsMode);
+	if (options.modelVariant) cfgEditModelVariants.set(settings, { [activeModel]: options.modelVariant });
+	return resolveEditMode({ getActiveModelString: () => activeModel, settings });
 }
 
 describe("resolveEditMode", () => {
-	beforeEach(() => {
-		delete Bun.env.PI_EDIT_VARIANT;
-		delete Bun.env.PI_STRICT_EDIT_MODE;
+	test.each(["openai-codex/gpt-6.2-sol", "anthropic/claude-sonnet-5-5", "fal-deepseek/deepseek-v4.1-flash"])(
+		"uses sloppy for %s without an edit override",
+		model => expect(resolve(model)).toBe("sloppy"),
+	);
+
+	test.each([
+		"openrouter/moonshotai/Kimi-K2-Instruct",
+		"k3",
+		"kimi-code/k3",
+		"kimi-coding/K3",
+		"k3-256k",
+		"K3-256K",
+		"kimi-code/k3-256k",
+		"kimi-coding/K3-256K",
+		"xiaomi/MiMo-V2.5-Pro",
+		"tensormesh/deepseek-ai/DeepSeek-V4-Flash",
+		"deepseek/deepseek-chat",
+		"deepseek/deepseek-reasoner",
+		"kilo/stepfun/step-3.7-flash:free",
+		"openai-codex/gpt-5.3-codex-spark",
+		"openrouter/minimax/minimax-m1",
+		"minimax/MiniMax-M2.5",
+		"minimax/MiniMax-M3",
+		"zai/glm-5.3-flash",
+		"omlx/Qwen3.8-Flash-Next-oQ6e-mtp",
+		"lm-studio/qwen3.8-27b",
+	])("falls back from hashline to replace for %s", model => {
+		expect(resolve(model, { settingsMode: "hashline" })).toBe("replace");
 	});
 
-	afterEach(() => {
-		restoreEnv();
+	test.each([
+		"openai/gpt-5.5",
+		"k30",
+		"k3-custom",
+		"k3-256kb",
+		"kimi-code/k3-256k-custom",
+		"openai-codex/gpt-5.3-codex",
+		"zai/glm-5.3",
+		"zai/glm-4.7-flash",
+		"openrouter/qwen/qwen3-coder",
+		"openrouter/qwen/qwen3.5-35b-a3b",
+		"moonshot/moonshot-v1-128k",
+	])("keeps hashline for near-miss or unrelated model %s", model => {
+		expect(resolve(model, { settingsMode: "hashline" })).toBe("hashline");
 	});
 
-	test("falls back from hashline to replace for Kimi models", () => {
-		delete Bun.env.PI_EDIT_VARIANT;
-
-		expect(resolveEditMode(createSession({ activeModel: "openrouter/moonshotai/Kimi-K2-Instruct" }))).toBe("replace");
-	});
-
-	test("falls back for K3 SKUs without changing ordinary or near-miss model edit mode", () => {
-		for (const activeModel of [
-			"k3",
-			"kimi-code/k3",
-			"kimi-coding/K3",
-			"k3-256k",
-			"K3-256K",
-			"kimi-code/k3-256k",
-			"kimi-coding/K3-256K",
-		]) {
-			expect(resolveEditMode(createSession({ activeModel }))).toBe("replace");
-		}
-		for (const activeModel of ["openai/gpt-5.5", "k30", "k3-custom", "k3-256kb", "kimi-code/k3-256k-custom"]) {
-			expect(resolveEditMode(createSession({ activeModel }))).toBe("hashline");
-		}
-	});
-
-	test("keeps explicit K3 edit-mode overrides ahead of the fallback", () => {
-		for (const activeModel of ["kimi-code/k3", "kimi-coding/K3-256K"]) {
-			expect(resolveEditMode(createSession({ activeModel, modelVariant: "hashline" }))).toBe("hashline");
-			expect(resolveEditMode(createSession({ activeModel, settingsMode: "apply_patch" }))).toBe("apply_patch");
-
+	test.each(["openrouter/moonshotai/Kimi-K2-Instruct", "kimi-coding/K3-256K"])(
+		"keeps explicit edit-mode choices ahead of the fallback for %s",
+		model => {
+			expect(resolve(model, { modelVariant: "hashline" })).toBe("hashline");
+			// Only a resolved hashline mode falls back.
+			expect(resolve(model, { settingsMode: "apply_patch" })).toBe("apply_patch");
 			Bun.env.PI_EDIT_VARIANT = "hashline";
-			expect(resolveEditMode(createSession({ activeModel }))).toBe("hashline");
+			expect(resolve(model)).toBe("hashline");
 			delete Bun.env.PI_EDIT_VARIANT;
-
 			Bun.env.PI_STRICT_EDIT_MODE = "1";
-			expect(resolveEditMode(createSession({ activeModel }))).toBe("hashline");
-			delete Bun.env.PI_STRICT_EDIT_MODE;
-		}
-	});
-
-	test("falls back from hashline to replace for MiMo models", () => {
-		delete Bun.env.PI_EDIT_VARIANT;
-
-		expect(resolveEditMode(createSession({ activeModel: "xiaomi/MiMo-V2.5-Pro" }))).toBe("replace");
-	});
-
-	test("falls back from hashline to replace for DeepSeek models", () => {
-		delete Bun.env.PI_EDIT_VARIANT;
-
-		expect(resolveEditMode(createSession({ activeModel: "tensormesh/deepseek-ai/DeepSeek-V4-Flash" }))).toBe(
-			"replace",
-		);
-		expect(resolveEditMode(createSession({ activeModel: "deepseek/deepseek-chat" }))).toBe("replace");
-		expect(resolveEditMode(createSession({ activeModel: "deepseek/deepseek-reasoner" }))).toBe("replace");
-	});
-
-	test("falls back from hashline to replace for Step 3.7 Flash models", () => {
-		delete Bun.env.PI_EDIT_VARIANT;
-
-		expect(resolveEditMode(createSession({ activeModel: "kilo/stepfun/step-3.7-flash:free" }))).toBe("replace");
-	});
-
-	test("uses replace for Codex Spark without excluding other Codex models", () => {
-		expect(resolveEditMode(createSession({ activeModel: "openai-codex/gpt-5.3-codex-spark" }))).toBe("replace");
-		expect(resolveEditMode(createSession({ activeModel: "openai-codex/gpt-5.3-codex" }))).toBe("hashline");
-	});
-
-	test("uses replace across MiniMax model families", () => {
-		expect(resolveEditMode(createSession({ activeModel: "openrouter/minimax/minimax-m1" }))).toBe("replace");
-		expect(resolveEditMode(createSession({ activeModel: "minimax/MiniMax-M2.5" }))).toBe("replace");
-		expect(resolveEditMode(createSession({ activeModel: "minimax/MiniMax-M3" }))).toBe("replace");
-	});
-
-	test("excludes GLM 5.3 Flash without excluding other GLM revisions or families", () => {
-		expect(resolveEditMode(createSession({ activeModel: "zai/glm-5.3-flash" }))).toBe("replace");
-		expect(resolveEditMode(createSession({ activeModel: "zai/glm-5.3" }))).toBe("hashline");
-		expect(resolveEditMode(createSession({ activeModel: "zai/glm-4.7-flash" }))).toBe("hashline");
-	});
-
-	test("does not exclude non-Kimi Moonshot models", () => {
-		delete Bun.env.PI_EDIT_VARIANT;
-
-		expect(resolveEditMode(createSession({ activeModel: "moonshot/moonshot-v1-128k" }))).toBe("hashline");
-	});
-
-	test("keeps explicit model variants ahead of the Kimi fallback", () => {
-		delete Bun.env.PI_EDIT_VARIANT;
-
-		expect(
-			resolveEditMode(
-				createSession({ activeModel: "openrouter/moonshotai/Kimi-K2-Instruct", modelVariant: "hashline" }),
-			),
-		).toBe("hashline");
-	});
-
-	test("keeps PI_EDIT_VARIANT ahead of the Kimi fallback", () => {
-		Bun.env.PI_EDIT_VARIANT = "hashline";
-
-		expect(resolveEditMode(createSession({ activeModel: "openrouter/moonshotai/Kimi-K2-Instruct" }))).toBe(
-			"hashline",
-		);
-	});
-
-	test("only falls back when the resolved mode is hashline", () => {
-		delete Bun.env.PI_EDIT_VARIANT;
-
-		expect(
-			resolveEditMode(
-				createSession({ activeModel: "openrouter/moonshotai/Kimi-K2-Instruct", settingsMode: "apply_patch" }),
-			),
-		).toBe("apply_patch");
-	});
-
-	test("keeps strict edit mode ahead of the Kimi fallback", () => {
-		delete Bun.env.PI_EDIT_VARIANT;
-		Bun.env.PI_STRICT_EDIT_MODE = "1";
-
-		expect(resolveEditMode(createSession({ activeModel: "openrouter/moonshotai/Kimi-K2-Instruct" }))).toBe(
-			"hashline",
-		);
-	});
+			expect(resolve(model, { settingsMode: "hashline" })).toBe("hashline");
+		},
+	);
 });
 
-describe("PI_EDIT_FUZZY", () => {
-	const originalEditFuzzy = Bun.env.PI_EDIT_FUZZY;
-
-	afterEach(() => {
-		if (originalEditFuzzy === undefined) delete Bun.env.PI_EDIT_FUZZY;
-		else Bun.env.PI_EDIT_FUZZY = originalEditFuzzy;
-	});
-
-	test("forces fuzzy matching with 1/true and 0/false, deferring to edit.fuzzyMatch for auto or other text", () => {
-		const fuzzyWith = (raw: string, configured: boolean) => {
-			Bun.env.PI_EDIT_FUZZY = raw;
-			return cfgEditFuzzyMatch.get(Settings.isolated({ "edit.fuzzyMatch": configured }));
-		};
-		expect(fuzzyWith("1", false)).toBe(true);
-		expect(fuzzyWith("true", false)).toBe(true);
-		expect(fuzzyWith("0", true)).toBe(false);
-		expect(fuzzyWith("false", true)).toBe(false);
-		expect(fuzzyWith("auto", true)).toBe(true);
-		expect(fuzzyWith("auto", false)).toBe(false);
-		expect(fuzzyWith("bogus", true)).toBe(true);
-	});
+test("PI_EDIT_FUZZY forces fuzzy matching with 1/true and 0/false, deferring to edit.fuzzyMatch otherwise", () => {
+	const fuzzyWith = (raw: string, configured: boolean) => {
+		Bun.env.PI_EDIT_FUZZY = raw;
+		const settings = Settings.isolated();
+		cfgEditFuzzyMatch.set(settings, configured);
+		return cfgEditFuzzyMatch.get(settings);
+	};
+	expect(
+		[
+			["1", false],
+			["true", false],
+			["0", true],
+			["false", true],
+			["auto", true],
+			["auto", false],
+			["bogus", true],
+		].map(([raw, configured]) => fuzzyWith(raw as string, configured as boolean)),
+	).toEqual([true, true, false, false, true, false, true]);
 });

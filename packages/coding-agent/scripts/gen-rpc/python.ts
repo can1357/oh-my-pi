@@ -20,6 +20,7 @@ import {
 	unionLeaves,
 	unionMembers,
 	type WireDef,
+	WireReach,
 	type WireField,
 	type WireModel,
 	type WireType,
@@ -182,42 +183,16 @@ class PythonEmitter {
 
 	/** Definitions with a Python counterpart: reachable from frames, results, and param field types. */
 	#reachableDefs(): Set<string> {
-		const reached = new Set<string>();
-		const visitType = (type: WireType): void => {
-			switch (type.kind) {
-				case "ref":
-					visitDef(type.name);
-					break;
-				case "array":
-					visitType(type.items);
-					break;
-				case "record":
-					visitType(type.values);
-					break;
-				case "union":
-					for (const member of type.members) visitType(member);
-					break;
-			}
-		};
-		const visitFields = (name: string): void => {
-			const def = this.#def(name);
-			if (def.kind === "object") for (const field of def.fields) visitType(field.type);
-			else visitType(def.type);
-		};
-		const visitDef = (name: string): void => {
-			if (reached.has(name)) return;
-			reached.add(name);
-			visitFields(name);
-		};
-		visitDef(this.#model.notification);
-		for (const name of this.#binding.extraDefs) visitDef(name);
+		const reach = new WireReach(name => this.#def(name));
+		reach.def(this.#model.notification);
+		for (const name of this.#binding.extraDefs) reach.def(name);
 		for (const command of this.#model.commands) {
-			if (command.params) visitFields(command.params);
+			if (command.params) reach.fields(command.params);
 			if (!command.result) continue;
-			if (command.unwrap) visitFields(command.result);
-			else visitDef(command.result);
+			if (command.unwrap) reach.fields(command.result);
+			else reach.def(command.result);
 		}
-		return reached;
+		return reach.reached;
 	}
 
 	#fieldName(owner: string, key: string): string {

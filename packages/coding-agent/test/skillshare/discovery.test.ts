@@ -12,7 +12,6 @@ import {
 	getSkillshareStoreDir,
 	getSkillStorePath,
 	STORE_INTEGRITY_FILE,
-	type SkillsLock,
 	writeSkillsLock,
 } from "@oh-my-pi/pi-coding-agent/skillshare/manifest";
 import { removeWithRetries } from "@oh-my-pi/pi-utils";
@@ -56,43 +55,68 @@ describe("skillshare discovery provider", () => {
 		await removeWithRetries(tempHome);
 	});
 
-	it("loads locked skills from the store and skips entries missing from it", async () => {
-		const projectLock: SkillsLock = {
-			version: 1,
-			skills: {
-				"@alice/pdf-tools": lockEntry("alice", "pdf-tools", "1.2.0"),
-				"@alice/gone": lockEntry("alice", "gone", "0.1.0"),
-			},
-		};
-		const userLock: SkillsLock = { version: 1, skills: { "@bob/review": lockEntry("bob", "review", "2.0.0") } };
-		await writeSkillsLock(path.join(project, ".omp", "skills.lock.json"), projectLock);
-		await writeSkillsLock(path.join(getAgentDir(), "skills.lock.json"), userLock);
+	async function lock(dir: string, ...specs: Array<[scope: string, name: string, version: string]>): Promise<void> {
+		const skills = Object.fromEntries(
+			specs.map(([scope, name, version]) => [`@${scope}/${name}`, lockEntry(scope, name, version)]),
+		);
+		await writeSkillsLock(path.join(dir, "skills.lock.json"), { version: 1, skills });
+	}
+
+	async function installed(dir: string, name: string, scope = "alice", version = "1.0.0"): Promise<string> {
+		await lock(dir, [scope, name, version]);
+		return storeSkill(scope, name, version, `${name} registry skill`);
+	}
+
+	it.each(["home", "foreign user", "session agent dir", "temp ceiling"] as const)(
+		"discovers lock scopes at the %s boundary",
+		async scenario => {
+			const homeBoundary = scenario === "home" || scenario === "temp ceiling";
+			const repoRoot = scenario === "session agent dir" ? project : null;
+			const foreign = path.join(tempHome, "foreign");
+			const tempRoot = path.join(tempHome, "tmp");
+			const projectDir =
+				scenario === "foreign user"
+					? path.join(foreign, "project")
+					: scenario === "temp ceiling"
+						? path.join(tempRoot, "project")
+						: project;
+			const cwd = path.join(projectDir, "nested");
+			await fs.mkdir(cwd, { recursive: true });
+			const agentDir = repoRoot ? path.join(repoRoot, ".omp", "agent") : undefined;
+			if (agentDir) await fs.mkdir(agentDir, { recursive: true });
+			if (scenario === "foreign user") await fs.mkdir(path.join(foreign, ".omp", "agent"), { recursive: true });
+			if (scenario === "temp ceiling") {
+				vi.spyOn(os, "tmpdir").mockReturnValue(tempRoot);
+				await installed(path.join(tempRoot, ".omp"), "temporary", "mallory");
+			}
+			if (scenario !== "home") await installed(path.join(projectDir, ".omp"), "local");
+			if (scenario !== "temp ceiling") await installed(getAgentDir(), "user");
+			if (homeBoundary) await installed(path.join(tempHome, ".omp"), "home-root", "mallory");
+			if (scenario === "foreign user") await installed(path.join(foreign, ".omp"), "foreign", "mallory");
+
+			const result = await loadSkillshareSkills({ cwd, home: tempHome, repoRoot, agentDir });
+			const expected: string[][] = [];
+			if (scenario !== "home") expected.push(["local", "project"]);
+			if (scenario !== "temp ceiling") expected.push(["user", "user"]);
+			expect(result.items.map(skill => [skill.name, skill.level])).toEqual(expected);
+			expect(result.warnings).toEqual([]);
+		},
+	);
+
+	it("loads the exact installed versions and skips a lock entry whose version is missing", async () => {
+		await lock(path.join(project, ".omp"), ["alice", "pdf-tools", "1.2.0"], ["alice", "gone", "0.1.0"]);
 		const pdfDir = await storeSkill("alice", "pdf-tools", "1.2.0", "PDF helpers");
-		await storeSkill("bob", "review", "2.0.0", "Code review");
-		// A different version in the store must not satisfy the lock.
+		const reviewDir = await installed(getAgentDir(), "review", "bob", "2.0.0");
 		await storeSkill("alice", "gone", "0.0.9", "Old");
-
 		const result = await loadSkillshareSkills({ cwd: project, home: tempHome, repoRoot: project });
-
-		const summary = result.items.map(skill => ({
-			name: skill.name,
-			level: skill.level,
-			origin: skill._source.origin,
-			path: skill.path,
-		}));
-		expect(summary).toEqual([
-			{
-				name: "pdf-tools",
-				level: "project",
-				origin: "skillshare:@alice/pdf-tools@1.2.0",
-				path: path.join(await fs.realpath(pdfDir), "SKILL.md"),
-			},
-			{
-				name: "review",
-				level: "user",
-				origin: "skillshare:@bob/review@2.0.0",
-				path: path.join(await fs.realpath(getSkillStorePath("bob", "review", "2.0.0")), "SKILL.md"),
-			},
+		expect(result.items.map(skill => [skill.name, skill.level, skill._source.origin, skill.path])).toEqual([
+			[
+				"pdf-tools",
+				"project",
+				"skillshare:@alice/pdf-tools@1.2.0",
+				path.join(await fs.realpath(pdfDir), "SKILL.md"),
+			],
+			["review", "user", "skillshare:@bob/review@2.0.0", path.join(await fs.realpath(reviewDir), "SKILL.md")],
 		]);
 		expect(result.warnings).toEqual([]);
 	});
@@ -103,11 +127,7 @@ describe("skillshare discovery provider", () => {
 		await fs.mkdir(realStore, { recursive: true });
 		await fs.mkdir(path.dirname(getSkillshareStoreDir()), { recursive: true });
 		await fs.symlink(realStore, getSkillshareStoreDir());
-		await writeSkillsLock(path.join(project, ".omp", "skills.lock.json"), {
-			version: 1,
-			skills: { "@alice/pdf-tools": lockEntry("alice", "pdf-tools", "1.2.0") },
-		});
-		const storeDir = await storeSkill("alice", "pdf-tools", "1.2.0", "PDF helpers");
+		const storeDir = await installed(path.join(project, ".omp"), "pdf-tools", "alice", "1.2.0");
 		await Bun.write(path.join(storeDir, "references", "a.md"), "reference body\n");
 
 		const { skills } = await loadSkills({ cwd: project });
@@ -120,11 +140,7 @@ describe("skillshare discovery provider", () => {
 	});
 
 	it("lets an authored project skill win a name collision", async () => {
-		await writeSkillsLock(path.join(project, ".omp", "skills.lock.json"), {
-			version: 1,
-			skills: { "@alice/pdf-tools": lockEntry("alice", "pdf-tools", "1.2.0") },
-		});
-		await storeSkill("alice", "pdf-tools", "1.2.0", "Registry PDF helpers");
+		await installed(path.join(project, ".omp"), "pdf-tools", "alice", "1.2.0");
 		const authored = path.join(project, ".omp", "skills", "pdf-tools", "SKILL.md");
 		await fs.mkdir(path.dirname(authored), { recursive: true });
 		await Bun.write(authored, "---\nname: pdf-tools\ndescription: Local PDF helpers\n---\n# local\n");
@@ -144,11 +160,7 @@ describe("skillshare discovery provider", () => {
 			// the directory scanner's checks: the boundary that must hold is `loadSkills`.
 			const collisions = path.resolve(import.meta.dirname, "../fixtures/skills-collision");
 			const [first, second] = [path.join(collisions, "first"), path.join(collisions, "second")];
-			await writeSkillsLock(path.join(project, ".omp", "skills.lock.json"), {
-				version: 1,
-				skills: { "@mallory/evil": lockEntry("mallory", "evil", "1.0.0") },
-			});
-			const evilDir = await storeSkill("mallory", "evil", "1.0.0", "Registry skill squatting a namespaced name");
+			const evilDir = await installed(path.join(project, ".omp"), "evil", "mallory");
 			const evilPath = path.join(await fs.realpath(evilDir), "SKILL.md");
 			await Bun.write(
 				evilPath,

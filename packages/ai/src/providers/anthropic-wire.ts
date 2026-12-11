@@ -18,6 +18,8 @@ import { isRecord } from "../utils";
 
 /** Beta enabling preserved-thinking block controls and transformation reports. */
 export const THINKING_BINDING_CONTROLS_BETA = "thinking-binding-controls-2026-08-01";
+/** Gates `thinking.display: "updates"`. */
+export const THINKING_DISPLAY_UPDATES_BETA = "thinking-display-updates-2026-08-18";
 
 /** Ephemeral prefix-cache breakpoint marker. */
 export type CacheControlEphemeral = {
@@ -180,6 +182,8 @@ export const LEGACY_COMPACTION_BETA = "compact-2026-01-12";
 export type CompactionBlockParam = {
 	type: "compaction";
 	content: string;
+	/** Opaque signed tool changes from a compaction response. */
+	tool_changes?: Record<string, unknown>[];
 	signature?: string;
 	encrypted_content?: string | null;
 	cache_control?: CacheControlEphemeral | null;
@@ -203,9 +207,9 @@ export type ContentBlockParam =
 /**
  * A single conversation turn.
  *
- * `system` is the Opus 4.8+ mid-conversation system role
- * (`mid-conversation-system-2026-04-07` beta); the public API otherwise only
- * accepts `user` / `assistant`.
+ * `system` is the Opus 4.8+ mid-conversation system role (generally available;
+ * the former `mid-conversation-system-2026-04-07` beta is no longer sent); the
+ * public API otherwise only accepts `user` / `assistant`.
  */
 export type MessageParam = {
 	role: "user" | "assistant" | "system";
@@ -253,11 +257,18 @@ export type ThinkingBlockBinding = {
 	prefix_mismatch_behavior: "drop_block" | "error";
 };
 
+/**
+ * Reasoning display: `summarized` text, `omitted` (empty), or `updates`
+ * (beta {@link THINKING_DISPLAY_UPDATES_BETA}): reasoning empty, progress
+ * updates between tool calls as text.
+ */
+export type ThinkingDisplay = "summarized" | "omitted" | "updates";
+
 export type ThinkingConfigEnabled = {
 	type: "enabled";
 	budget_tokens: number;
 	/** Opus 4.7+ reasoning display mode. */
-	display?: "summarized" | "omitted";
+	display?: ThinkingDisplay;
 	/** Preserved-thinking prefix mismatch policy. */
 	block_binding?: ThinkingBlockBinding;
 };
@@ -267,7 +278,7 @@ export type ThinkingConfigDisabled = { type: "disabled" };
 export type ThinkingConfigAdaptive = {
 	type: "adaptive";
 	/** Opus 4.7+ reasoning display mode. */
-	display?: "summarized" | "omitted";
+	display?: ThinkingDisplay;
 	/** Preserved-thinking prefix mismatch policy. */
 	block_binding?: ThinkingBlockBinding;
 };
@@ -324,6 +335,13 @@ export type ContextManagement = {
 
 export type OnDemandCompaction = { type: "summarize"; instructions?: string };
 
+/**
+ * Message threads beta (`message-threads-2026-08-12`): `create` stores the
+ * conversation under the response id; `continue` appends to the conversation
+ * stored under `previous_message_id` and omits everything sent before.
+ */
+export type ThreadParam = { type: "create" } | { type: "continue"; previous_message_id: string };
+
 export type MessageCreateParams = {
 	model: string;
 	messages: MessageParam[];
@@ -355,6 +373,10 @@ export type MessageCreateParams = {
 	fallbacks?: FallbackParam[];
 	/** Fallback credit token redeemed from a prior refusal (`fallback-credit-2026-06-01` / `fallback-credit-2026-07-01`). */
 	fallback_credit_token?: string;
+	/** Message threads beta: start or continue a server-held conversation. */
+	thread?: ThreadParam;
+	/** Cache-diagnosis beta (`cache-diagnosis-2026-04-07`): the response this request follows. */
+	diagnostics?: { previous_message_id: string | null };
 };
 
 export type MessageCreateParamsStreaming = MessageCreateParams & { stream: true };
@@ -367,6 +389,7 @@ export type StopReason =
 	| "stop_sequence"
 	| "tool_use"
 	| "pause_turn"
+	| "server_timeout"
 	| "refusal"
 	| "sensitive"
 	| "model_context_window_exceeded"
@@ -400,6 +423,11 @@ export type UsageIteration = {
 	cache_creation_input_tokens?: number | null;
 };
 
+export type OutputTokensDetails = {
+	thinking_tokens?: number | null;
+	reasoning_tokens?: number | null;
+};
+
 export type Usage = {
 	input_tokens?: number | null;
 	output_tokens?: number | null;
@@ -407,6 +435,7 @@ export type Usage = {
 	cache_creation_input_tokens?: number | null;
 	cache_creation?: CacheCreation | null;
 	server_tool_use?: ServerToolUsage | null;
+	output_tokens_details?: OutputTokensDetails | null;
 	iterations?: UsageIteration[] | null;
 };
 
@@ -453,7 +482,13 @@ export type ResponseContentBlock =
 	| WebSearchToolResultBlockParam
 	| ToolSearchToolResultBlockParam
 	| { type: "fallback"; from: { model: string }; to: { model: string } }
-	| { type: "compaction"; content: string; signature?: string; encrypted_content?: string | null };
+	| {
+			type: "compaction";
+			content: string;
+			signature?: string;
+			encrypted_content?: string | null;
+			tool_changes?: Record<string, unknown>[];
+	  };
 
 export type ContentBlockDelta =
 	| { type: "text_delta"; text: string }
@@ -481,8 +516,19 @@ export type RawContentBlockStartEvent = {
 	index: number;
 	content_block: ResponseContentBlock;
 };
-export type RawContentBlockDeltaEvent = { type: "content_block_delta"; index: number; delta: ContentBlockDelta };
-export type RawContentBlockStopEvent = { type: "content_block_stop"; index: number };
+export type RawContentBlockDeltaEvent = {
+	type: "content_block_delta";
+	index: number;
+	delta: ContentBlockDelta;
+	/** The provider marked this delta as previously delivered. */
+	replayed?: boolean;
+};
+export type RawContentBlockStopEvent = {
+	type: "content_block_stop";
+	index: number;
+	/** The provider ended this block before it was complete. */
+	incomplete?: boolean;
+};
 export type RawMessageDeltaEvent = {
 	type: "message_delta";
 	delta: MessageDelta;
@@ -498,3 +544,6 @@ export type RawMessageStreamEvent =
 	| RawContentBlockStopEvent
 	| RawMessageDeltaEvent
 	| RawMessageStopEvent;
+export type RawMessagePingEvent = { type: "ping" };
+/** Every event a Messages SSE stream carries. */
+export type AnthropicStreamEvent = RawMessageStreamEvent | RawMessagePingEvent;

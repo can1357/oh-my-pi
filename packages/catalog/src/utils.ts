@@ -30,14 +30,40 @@ export function toPositiveNumber(value: unknown, fallback: number | null): numbe
 	return parsed !== undefined && parsed > 0 ? parsed : fallback;
 }
 
-/** Positive finite number, or `null` when the value is missing/non-positive. */
-export function toPositiveNumberOrNull(value: unknown): number | null {
-	const parsed = toNumber(value);
-	return parsed !== undefined && parsed > 0 ? parsed : null;
-}
-
 export function toBoolean(value: unknown): boolean | undefined {
 	return typeof value === "boolean" ? value : undefined;
+}
+
+const UTC_INSTANT = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{3})?Z$/;
+
+/**
+ * Unix ms of an ISO UTC instant as KDL rules write it (`YYYY-MM-DDTHH:mm:ssZ`,
+ * optional milliseconds); undefined for any other shape or for a date the
+ * calendar lacks (`2026-02-30T00:00:00Z`).
+ */
+export function utcInstant(text: string): number | undefined {
+	if (!UTC_INSTANT.test(text)) return undefined;
+	const instant = Date.parse(text);
+	const canonical = text.includes(".") ? text : text.replace("Z", ".000Z");
+	return Number.isFinite(instant) && new Date(instant).toISOString() === canonical ? instant : undefined;
+}
+
+/**
+ * Service-tier ids from a discovery row's `service_tiers` array, deduplicated
+ * in advertisement order. Entries may be codex-rs `{ id, name, description }`
+ * objects or bare id strings (OpenAI-compatible relays). Returns `undefined`
+ * when the value is not an array; an empty array is kept, since it is a
+ * statement that the model offers no optional tier.
+ */
+export function parseServiceTierIds(value: unknown): string[] | undefined {
+	if (!Array.isArray(value)) return undefined;
+	const ids: string[] = [];
+	for (const tier of value) {
+		const raw = tier !== null && typeof tier === "object" && "id" in tier ? tier.id : tier;
+		const id = typeof raw === "string" ? raw.trim() : "";
+		if (id && !ids.includes(id)) ids.push(id);
+	}
+	return ids;
 }
 
 export function isAnthropicOAuthToken(key: string): boolean {
@@ -51,12 +77,11 @@ export function isAnthropicOAuthToken(key: string): boolean {
 const AUTHOR_PREFIX = /^[A-Za-z][A-Za-z0-9 .+&'-]{0,23}: /;
 
 /**
- * Model-extrinsic name decorations: alias markers ("(latest)"), provider
- * attribution ("(Antigravity)"), price tiers ("($$$$)"), and promo/lifecycle
+ * Model-extrinsic name decorations: alias markers ("(latest)"), price tiers ("($$$$)"), and promo/lifecycle
  * tags ("(20% off)", "(retires Jun 5)"). Variant tags that map to distinct
  * wire ids — "(Thinking)", "(free)", "(Fast)", dates, regions, sizes — stay.
  */
-const NOISE_TAGS = /\s*\((?:latest|Antigravity|\$+|>?\d+% off|retires [^)]*)\)/g;
+const NOISE_TAGS = /\s*\((?:latest|\$+|>?\d+% off|retires [^)]*)\)/g;
 
 /**
  * Normalize a model display name: drop the gateway author prefix and

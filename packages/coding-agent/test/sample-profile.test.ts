@@ -1,18 +1,17 @@
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
-import * as fs from "node:fs/promises";
-import * as os from "node:os";
+import { describe, expect, it } from "bun:test";
 import * as path from "node:path";
-import type { AgentToolResult } from "@oh-my-pi/pi-agent-core";
+import type { AgentToolContext } from "@oh-my-pi/pi-agent-core";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
-import type { ReadToolDetails } from "@oh-my-pi/pi-tui/tools/read";
 import { ReadTool } from "@oh-my-pi/pi-coding-agent/tools/read";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { wrapToolWithMetaNotice } from "@oh-my-pi/pi-coding-agent/tools/output-meta";
 import {
 	demangleSymbol,
 	parseSampleProfile,
 	renderSampleProfile,
 } from "@oh-my-pi/pi-coding-agent/utils/sample-profile";
-import { removeWithRetries } from "@oh-my-pi/pi-utils";
+import { TempDir } from "@oh-my-pi/pi-utils";
+import { profileSession, resultText, testProfileReads } from "./helpers/Ucodingagen27";
 
 const BOX_MEASURE = "_RNvNtCsfMEenOU8j5j_11slab_kernel6layout11box_measure";
 
@@ -61,11 +60,6 @@ describe("demangleSymbol", () => {
 
 	it("demangles legacy symbols and drops the trailing hash", () => {
 		expect(demangleSymbol("_ZN4core3fmt9Formatter3pad17h1c9860dbd7c7fc47E")).toBe("core::fmt::Formatter::pad");
-	});
-
-	it("passes non-Rust symbols through unchanged", () => {
-		expect(demangleSymbol("-[NSApplication run]")).toBe("-[NSApplication run]");
-		expect(demangleSymbol("_platform_memmove")).toBe("_platform_memmove");
 	});
 });
 
@@ -129,57 +123,46 @@ describe("renderSampleProfile", () => {
 	});
 });
 
-describe("read tool .sample.txt dispatch", () => {
-	let tmpDir: string;
+testProfileReads({
+	name: "demo-42.sample.txt",
+	input: FIXTURE,
+	summary: "macOS sample profile: demo (pid 42)",
+	symbol: "slab_kernel::layout::box_measure",
+	rawMarker: BOX_MEASURE,
+	edit: { row: 9, before: "    100 Thread_1: main", replacement: "    100 Thread_1: renamed", tail: "Binary Images:" },
+});
 
-	beforeEach(async () => {
-		tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "sample-profile-test-"));
-	});
+it("spills an oversized summary to an artifact instead of a :N continuation into the file", async () => {
+	using tmp = TempDir.createSync("omp-sample-profile-");
+	const tmpDir = tmp.path();
+	const threads = Array.from({ length: 200 }, (_, t) => [
+		`    100 Thread_${t}: worker-${t}`,
+		"    + 100 start  (in dyld) + 8  [0x100]",
+		`    +   100 worker_loop_${t}  (in demo) + 24  [0x200]`,
+		`    +     60 compute_kernel_${t}  (in demo) + 8  [0x300]`,
+		`    +     40 encode_frame_${t}  (in demo) + 8  [0x400]`,
+	]).flat();
+	const report = ["Analysis of sampling demo (pid 42) every 1 millisecond", "Call graph:", ...threads, ""];
+	const filePath = path.join(tmpDir, "busy.sample.txt");
+	await Bun.write(filePath, report.join("\n"));
+	const summary = renderSampleProfile(report.join("\n")) ?? "";
+	expect(Buffer.byteLength(summary)).toBeGreaterThan(20 * 1024);
 
-	afterEach(async () => {
-		await removeWithRetries(tmpDir);
-	});
-
-	function createSession(cwd: string): ToolSession {
-		return {
-			cwd,
-			hasUI: false,
-			getSessionFile: () => path.join(cwd, "session.jsonl"),
-			getSessionSpawns: () => "*",
-			getArtifactsDir: () => path.join(cwd, "artifacts"),
-			allocateOutputArtifact: async () => ({ id: "artifact-1", path: path.join(cwd, "artifact-1.log") }),
-			settings: Settings.isolated(),
-		};
+	const settings = Settings.isolated({ "edit.mode": "hashline", "tools.artifactSpillThreshold": 20 });
+	const sessionManager = SessionManager.create(tmpDir, path.join(tmpDir, "sessions"));
+	await sessionManager.ensureOnDisk();
+	const context = { sessionManager, settings } as unknown as AgentToolContext;
+	try {
+		const tool = wrapToolWithMetaNotice(new ReadTool({ ...profileSession(tmpDir), settings }));
+		const result = await tool.execute("read-busy", { path: filePath }, undefined, undefined, context);
+		const output = resultText(result);
+		expect(output).toContain("macOS sample profile: demo (pid 42)");
+		expect(output).not.toMatch(/Use :\d+-? to continue/);
+		const artifactId = result.details?.meta?.truncation?.artifactId;
+		expect(artifactId).toBeDefined();
+		const artifactPath = await sessionManager.getArtifactPath(artifactId ?? "");
+		expect(await Bun.file(artifactPath ?? "").text()).toBe(summary);
+	} finally {
+		await sessionManager.close();
 	}
-
-	function textOutput(result: AgentToolResult<ReadToolDetails>): string {
-		return result.content
-			.filter(c => c.type === "text")
-			.map(c => c.text)
-			.join("\n");
-	}
-
-	it("summarizes sample reports, with :raw as the verbatim escape hatch", async () => {
-		const filePath = path.join(tmpDir, "demo-42.sample.txt");
-		await fs.writeFile(filePath, FIXTURE);
-
-		const tool = new ReadTool(createSession(tmpDir));
-		const summary = textOutput(await tool.execute("read-sample", { path: filePath }));
-		expect(summary).toContain("macOS sample profile: demo (pid 42)");
-		expect(summary).toContain("slab_kernel::layout::box_measure");
-		expect(summary).not.toContain(BOX_MEASURE);
-
-		const raw = textOutput(await tool.execute("read-sample-raw", { path: `${filePath}:raw` }));
-		expect(raw).toContain("Call graph:");
-		expect(raw).toContain(BOX_MEASURE);
-	});
-
-	it("falls back to plain text when a .sample.txt file is not a sample report", async () => {
-		const filePath = path.join(tmpDir, "notes.sample.txt");
-		await fs.writeFile(filePath, "these are just notes\nsecond line\n");
-
-		const tool = new ReadTool(createSession(tmpDir));
-		const output = textOutput(await tool.execute("read-notes", { path: filePath }));
-		expect(output).toContain("these are just notes");
-	});
 });

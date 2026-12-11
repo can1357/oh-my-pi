@@ -1,7 +1,8 @@
 // Provider-wire compat for "meta"; regenerated from the frozen census using deployment contract selectors.
 
 provider "meta" {
-	default-model "muse-spark-1.1"
+	// Meta recommends Muse Spark 1.3 for new work (dev.meta.ai/docs/muse-spark).
+	default-model "muse-spark-1.3"
 	env "MODEL_API_KEY" "META_API_KEY"
 	discovery label="Meta Model API"
 
@@ -54,11 +55,52 @@ provider "meta" {
 			supports-reasoning-effort #true
 			include-encrypted-reasoning #true
 		}
+		// Muse Wonder: dev.meta.ai/docs/models + pricing-rate-limits (2026-10-12).
+		// `max` documented; no contributor tier on Model API. Meta publishes no
+		// output cap, so it takes the Muse Spark ceiling.
+		model "muse-wonder-1.0" name="Muse Wonder" {
+			reasoning #true
+			input "text" "image"
+			cost input=4 output=20 cache-read=0.2 cache-write=0
+			limits context=1048576 max-tokens=131072
+			thinking-mode "effort"
+			thinking-efforts "minimal" "low" "medium" "high" "xhigh" "max"
+			supports-reasoning-effort #true
+			include-encrypted-reasoning #true
+		}
 		model "muse-spark-1.3-contributor" name="Muse Spark 1.3 (C)" {
 			reasoning #true
 			input "text" "image"
 			cost input=0.1 output=0.2 cache-read=0.002 cache-write=0
 			limits context=1048576 max-tokens=131072
+			thinking-mode "effort"
+			thinking-efforts "minimal" "low" "medium" "high" "xhigh" "max"
+			supports-reasoning-effort #true
+			include-encrypted-reasoning #true
+		}
+		// Muse Ember: dev.meta.ai/docs/muse-ember + pricing-rate-limits
+		// (2026-11-10). Standard mode only; `max` documented. Requests over
+		// 200K input tokens bill the long-context card below.
+		model "muse-ember-1.0" name="Muse Ember" {
+			reasoning #true
+			input "text" "image"
+			cost input=0.1 output=0.5 cache-read=0.004 cache-write=0
+			limits context=1048576 max-tokens=524288
+			thinking-mode "effort"
+			thinking-efforts "minimal" "low" "medium" "high" "xhigh" "max"
+			supports-reasoning-effort #true
+			include-encrypted-reasoning #true
+		}
+		// Muse Ember 1.1: dev.meta.ai/docs/muse-ember + pricing-rate-limits
+		// (2026-12-11). Standard mode only; `max` documented. Flat pricing: no
+		// long-context card, unlike 1.0. Model API serves it free (150 RPM, 3M
+		// TPM) from 2026-12-08 until 2026-12-15 23:59 PT; the cost below is the
+		// list rate that applies afterwards, so keep it nonzero.
+		model "muse-ember-1.1" name="Muse Ember 1.1" {
+			reasoning #true
+			input "text" "image"
+			cost input=0.07 output=0.35 cache-read=0.002 cache-write=0
+			limits context=1048576 max-tokens=524288
 			thinking-mode "effort"
 			thinking-efforts "minimal" "low" "medium" "high" "xhigh" "max"
 			supports-reasoning-effort #true
@@ -72,7 +114,19 @@ provider "meta" {
 	// api.meta.ai/v1 accepts only tool_choice "auto"; "none", "required" and named
 	// choices are rejected with 400 (verified 2026-09-10), so omit the field.
 	supports-tool-choice #false
+	models "muse-ember-1.0" {
+		long-context-cost {
+			input-threshold 200000
+			input 0.3
+			output 1.5
+			cache-read 0.012
+			cache-write 0
+		}
+	}
+	// `/v1/models` carries no capability metadata: an id no seed or taxonomy
+	// knows is offered this ladder for the user to opt into.
 	class "unknown" {
+		thinking-unverified #true
 		thinking-efforts "minimal" "low" "medium" "high" "xhigh"
 		thinking-mode "effort"
 	}

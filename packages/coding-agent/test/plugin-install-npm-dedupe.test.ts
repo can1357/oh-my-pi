@@ -6,140 +6,39 @@
  * `bun install` below faithfully appends, so a missing prune surfaces as two
  * keys in the raw manifest text.
  */
-import { afterEach, beforeEach, describe, expect, test, vi } from "bun:test";
-import * as fs from "node:fs/promises";
-import * as os from "node:os";
-import * as path from "node:path";
+import { describe, expect, test } from "bun:test";
 import { PluginManager } from "@oh-my-pi/pi-coding-agent/extensibility/plugins/manager";
-import * as piUtils from "@oh-my-pi/pi-utils";
-import { removeWithRetries } from "@oh-my-pi/pi-utils";
-import type { Subprocess } from "bun";
+import { mockSpawn, usePluginEnv, writePackage } from "./helpers/tcodingagen39-plugin-install";
 
-function emptyStream(): ReadableStream<Uint8Array> {
-	const body = new Response("").body;
-	if (!body) {
-		throw new Error("Failed to create empty response stream");
-	}
-	return body;
-}
+const manifestText = (edges: string[]) =>
+	`{\n  "name": "omp-plugins",\n  "private": true,\n  "dependencies": {\n${edges.join(",\n")}\n  }\n}\n`;
 
 describe("PluginManager.install npm idempotency", () => {
-	let tmpRoot: string;
-	let pluginsDir: string;
-	let pluginsNodeModules: string;
-	let pluginsPkgJson: string;
+	const env = usePluginEnv();
 
-	beforeEach(async () => {
-		tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), "omp-plugin-npm-dedupe-"));
-		pluginsDir = path.join(tmpRoot, "plugins");
-		pluginsNodeModules = path.join(pluginsDir, "node_modules");
-		pluginsPkgJson = path.join(pluginsDir, "package.json");
-		await fs.mkdir(pluginsNodeModules, { recursive: true });
+	test.each([
+		["a stale entry", [`    "pi-lens": "v4.1.6"`]],
+		["a pre-duplicated manifest", [`    "pi-lens": "npm:pi-lens"`, `    "pi-lens": "v4.1.6"`]],
+		// Malformed full-spec key left by an earlier upgrade.
+		["a full-spec key", [`    "npm:pi-lens@4.1.6": "npm:pi-lens@4.1.6"`, `    "pi-lens": "npm:pi-lens@4.1.6"`]],
+	])("reinstalling over %s leaves exactly one pi-lens edge", async (_label, edges) => {
+		await Bun.write(env.pkgJson, manifestText(edges));
+		// Faithful `bun install`: the new edge is appended; pre-existing keys survive verbatim.
+		mockSpawn(env, async () => {
+			const current = (await Bun.file(env.pkgJson).json()) as { dependencies?: Record<string, string> };
+			const kept: string[] = [];
+			for (const key in current.dependencies) {
+				kept.push(`    ${JSON.stringify(key)}: ${JSON.stringify(current.dependencies[key])}`);
+			}
+			await Bun.write(env.pkgJson, manifestText([...kept, `    "pi-lens": "npm:pi-lens@4.2.0"`]));
+			await writePackage(env, "pi-lens", { version: "4.2.0" });
+		});
 
-		vi.spyOn(piUtils, "getPluginsDir").mockReturnValue(pluginsDir);
-		vi.spyOn(piUtils, "getPluginsNodeModules").mockReturnValue(pluginsNodeModules);
-		vi.spyOn(piUtils, "getPluginsPackageJson").mockReturnValue(pluginsPkgJson);
-		vi.spyOn(piUtils, "getPluginsLockfile").mockReturnValue(path.join(tmpRoot, "omp-plugins.lock.json"));
-		vi.spyOn(piUtils, "getProjectDir").mockReturnValue(tmpRoot);
-		vi.spyOn(piUtils, "getProjectPluginOverridesPath").mockReturnValue(path.join(tmpRoot, "plugin-overrides.json"));
-	});
-
-	afterEach(async () => {
-		vi.restoreAllMocks();
-		await removeWithRetries(tmpRoot);
-	});
-
-	/** Mock `bun install` with real append (not replace) manifest semantics. */
-	function mockAppendingBunInstall() {
-		vi.spyOn(Bun, "spawn").mockImplementation(((cmd: string[]) => {
-			expect(cmd[0]).toBe("bun");
-			expect(cmd[1]).toBe("install");
-			const prepare = (async () => {
-				// Faithful `bun install` semantics: the new edge is appended,
-				// never merged — pre-existing keys survive verbatim.
-				const current = (await Bun.file(pluginsPkgJson).json()) as {
-					dependencies?: Record<string, string>;
-				};
-				const edges = Object.entries(current.dependencies ?? {}).map(
-					([key, value]) => `    ${JSON.stringify(key)}: ${JSON.stringify(value)}`,
-				);
-				edges.push(`    "pi-lens": "npm:pi-lens@4.2.0"`);
-				await Bun.write(
-					pluginsPkgJson,
-					`{\n  "name": "omp-plugins",\n  "private": true,\n  "dependencies": {\n${edges.join(",\n")}\n  }\n}\n`,
-				);
-				const installedDir = path.join(pluginsNodeModules, "pi-lens");
-				await fs.mkdir(installedDir, { recursive: true });
-				await Bun.write(
-					path.join(installedDir, "package.json"),
-					JSON.stringify({ name: "pi-lens", version: "4.2.0" }),
-				);
-			})();
-			return {
-				pid: 1,
-				stdout: emptyStream(),
-				stderr: emptyStream(),
-				exited: prepare.then(() => 0),
-			} as Subprocess;
-		}) as typeof Bun.spawn);
-	}
-
-	function keyCount(raw: string): number {
-		return raw.split('"pi-lens":').length - 1;
-	}
-
-	test("reinstalling the same npm spec leaves exactly one manifest key", async () => {
-		await Bun.write(
-			pluginsPkgJson,
-			JSON.stringify({ name: "omp-plugins", private: true, dependencies: { "pi-lens": "v4.1.6" } }, null, 2),
-		);
-		mockAppendingBunInstall();
-
-		const mgr = new PluginManager(tmpRoot);
-		const result = await mgr.install("npm:pi-lens@4.2.0");
+		const result = await new PluginManager(env.root).install("npm:pi-lens@4.2.0");
 
 		expect(result.name).toBe("pi-lens");
-		const raw = await Bun.file(pluginsPkgJson).text();
-		expect(keyCount(raw)).toBe(1);
-		expect(JSON.parse(raw).dependencies["pi-lens"]).toBe("npm:pi-lens@4.2.0");
-	});
-
-	test("a pre-duplicated manifest collapses to one key", async () => {
-		await Bun.write(
-			pluginsPkgJson,
-			'{\n  "name": "omp-plugins",\n  "private": true,\n  "dependencies": {\n    "pi-lens": "npm:pi-lens",\n    "pi-lens": "v4.1.6"\n  }\n}\n',
-		);
-		mockAppendingBunInstall();
-
-		const mgr = new PluginManager(tmpRoot);
-		await mgr.install("npm:pi-lens@4.2.0");
-
-		const raw = await Bun.file(pluginsPkgJson).text();
-		expect(keyCount(raw)).toBe(1);
-	});
-
-	test("a malformed full-spec key from an earlier upgrade is removed", async () => {
-		await Bun.write(
-			pluginsPkgJson,
-			JSON.stringify(
-				{
-					name: "omp-plugins",
-					private: true,
-					dependencies: {
-						"npm:pi-lens@4.1.6": "npm:pi-lens@4.1.6",
-						"pi-lens": "npm:pi-lens@4.1.6",
-					},
-				},
-				null,
-				2,
-			),
-		);
-		mockAppendingBunInstall();
-
-		const mgr = new PluginManager(tmpRoot);
-		await mgr.install("npm:pi-lens@4.2.0");
-
-		const dependencies = (await Bun.file(pluginsPkgJson).json()).dependencies;
-		expect(dependencies).toEqual({ "pi-lens": "npm:pi-lens@4.2.0" });
+		const raw = await Bun.file(env.pkgJson).text();
+		expect(raw.split('"pi-lens":').length - 1).toBe(1);
+		expect(JSON.parse(raw).dependencies).toEqual({ "pi-lens": "npm:pi-lens@4.2.0" });
 	});
 });

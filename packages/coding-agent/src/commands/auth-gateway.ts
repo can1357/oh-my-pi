@@ -10,7 +10,7 @@ import {
 	runAuthGatewayCommand,
 } from "../cli/auth-gateway-cli";
 import { authGatewayHelp as commandHelp } from "../cli/command-help";
-import { initTheme } from "@oh-my-pi/pi-tui/theme";
+import { initTheme } from "../ui/theme/service";
 
 export default class AuthGateway extends Command {
 	static description = commandHelp.description;
@@ -33,6 +33,10 @@ export default class AuthGateway extends Command {
 		"trust-proxy-headers": Flags.boolean({
 			description: "Trust forwarded peer IP headers from a reverse proxy (serve); off by default.",
 		}),
+		clients: Flags.string({
+			description:
+				"JSON file of scoped client tokens (serve), each limited to its own models and broker accounts; re-read while serving",
+		}),
 		strict: Flags.boolean({
 			description:
 				"For `check`: additionally probe each credential against its provider's chat-completion endpoint. Slower; consumes a tiny amount of quota per credential.",
@@ -43,10 +47,12 @@ export default class AuthGateway extends Command {
 		"# Boot the gateway against the configured broker\n  omp auth-gateway serve",
 		'# Serve the same routes as JSON lines on stdin/stdout with your own credentials\n  echo \'{"id":1,"path":"/v1/chat/completions","body":{"model":"@smol","messages":[{"role":"user","content":"hi"}]}}\' | omp auth-gateway stdio',
 		"# Boot on a non-default port\n  omp auth-gateway serve --bind=127.0.0.1:4000",
+		'# Call a configured role (`modelRoles.smol`) through a running serve gateway\n  curl http://127.0.0.1:4000/v1/chat/completions -H \'Content-Type: application/json\' -d \'{"model":"@smol","messages":[{"role":"user","content":"hi"}]}\'',
 		"# Trust client IP headers from a trusted reverse proxy\n  omp auth-gateway serve --trust-proxy-headers",
 		"# Print the gateway bearer token (creates one on first run)\n  omp auth-gateway token",
 		"# Rotate the gateway bearer token\n  omp auth-gateway token --regenerate",
 		"# Run on loopback without any bearer (anyone on this host can call)\n  omp auth-gateway serve --no-auth",
+		"# Also admit scoped client tokens listed in a file\n  omp auth-gateway serve --clients=/etc/omp/gateway-clients.json",
 		"# Show local gateway + broker config status\n  omp auth-gateway status",
 		"# Probe each broker credential to see which one is producing 401s\n  omp auth-gateway check",
 		"# Same, machine-readable for scripts\n  omp auth-gateway check --json",
@@ -68,9 +74,10 @@ export default class AuthGateway extends Command {
 				noAuth: flags["no-auth"],
 				trustProxyHeaders: flags["trust-proxy-headers"],
 				strict: flags.strict,
+				clients: flags.clients,
 			},
 		};
-		await initTheme();
+		initTheme();
 		await runAuthGatewayCommand(cmd);
 	}
 }

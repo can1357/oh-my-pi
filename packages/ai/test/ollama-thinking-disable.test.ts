@@ -1,10 +1,17 @@
+import { toolResult as replayedToolResult } from "./helpers/tai8";
+import { assistant as replayedAssistant } from "./helpers/tai7";
 import { describe, expect, it } from "bun:test";
-import type { AssistantMessage, Context, Tool, ToolResultMessage, Usage } from "@oh-my-pi/pi-ai";
-import { streamOllama } from "@oh-my-pi/pi-ai/providers/ollama";
+import type { AssistantMessage, Context, Tool, ToolResultMessage } from "@oh-my-pi/pi-ai";
+import { type OllamaChatOptions, streamOllama } from "@oh-my-pi/pi-ai/providers/ollama";
 import { NON_VISION_IMAGE_PLACEHOLDER } from "@oh-my-pi/pi-ai/providers/vision-guard";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
+import { mockFetch } from "./helpers/fetch-mock";
+import { userContext } from "./helpers/tai8";
+import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 
 interface OllamaChatMessagePayload {
+	thinking?: unknown;
+	tool_calls?: unknown;
 	role?: unknown;
 	content?: unknown;
 	images?: unknown;
@@ -20,34 +27,36 @@ interface OllamaChatRequestPayload {
 	think?: unknown;
 	messages?: OllamaChatMessagePayload[];
 	tools?: OllamaToolPayload[];
-	options?: { num_predict?: unknown; temperature?: unknown; top_p?: unknown };
+	options?: { num_predict?: unknown; temperature?: unknown; top_p?: unknown; top_k?: unknown };
 }
 
-function isOllamaChatRequestPayload(value: unknown): value is OllamaChatRequestPayload {
-	if (value === null || typeof value !== "object") return false;
-	const payload = value as { messages?: unknown; tools?: unknown };
-	return (
-		(payload.messages === undefined || Array.isArray(payload.messages)) &&
-		(payload.tools === undefined || Array.isArray(payload.tools))
-	);
+async function capture(
+	context: Context = userContext(),
+	model = createReasoningOllamaModel(),
+	options: OllamaChatOptions = {},
+): Promise<OllamaChatRequestPayload> {
+	let payload: OllamaChatRequestPayload | undefined;
+	await streamOllama(model, context, {
+		apiKey: "test-key",
+		...options,
+		fetch: mockFetch((_url, init) => {
+			payload = JSON.parse(String(init?.body)) as OllamaChatRequestPayload;
+			return new Response('{"message":{"content":"ok"},"done":true,"prompt_eval_count":1,"eval_count":1}\n');
+		}),
+	}).result();
+	if (!payload) throw new Error("Ollama did not send a request");
+	return payload;
 }
 
-const emptyUsage: Usage = {
-	input: 0,
-	output: 0,
-	cacheRead: 0,
-	cacheWrite: 0,
-	totalTokens: 0,
-	cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-};
-
-function createReasoningOllamaModel(input: Array<"text" | "image"> = ["text"]) {
+function createReasoningOllamaModel(
+	input: Array<"text" | "image"> = ["text"],
+	host: { provider: string; baseUrl: string } = { provider: "ollama-cloud", baseUrl: "https://ollama.com" },
+) {
 	return buildModel({
 		id: "deepseek-v4-flash",
 		name: "DeepSeek V4 Flash",
 		api: "ollama-chat",
-		provider: "ollama-cloud",
-		baseUrl: "https://ollama.com",
+		...host,
 		reasoning: true,
 		input,
 		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
@@ -58,28 +67,8 @@ function createReasoningOllamaModel(input: Array<"text" | "image"> = ["text"]) {
 
 describe("Ollama chat thinking controls", () => {
 	it("sends think false when reasoning is explicitly disabled", async () => {
-		let payload: OllamaChatRequestPayload | undefined;
-		const fetchMock = async (_input: string | URL | Request, init?: RequestInit): Promise<Response> => {
-			const parsed: unknown = JSON.parse(String(init?.body));
-			if (!isOllamaChatRequestPayload(parsed)) {
-				throw new Error("Expected Ollama payload object");
-			}
-			payload = parsed;
-			return new Response('{"message":{"content":"391"},"done":true,"prompt_eval_count":1,"eval_count":1}\n', {
-				status: 200,
-			});
-		};
-		const context: Context = {
-			messages: [{ role: "user", content: "What is 17*23?", timestamp: 0 }],
-		};
-
-		await streamOllama(createReasoningOllamaModel(), context, {
-			apiKey: "test-key",
-			disableReasoning: true,
-			fetch: fetchMock,
-		}).result();
-
-		expect(payload?.think).toBe(false);
+		const payload = await capture(undefined, undefined, { disableReasoning: true });
+		expect(payload.think).toBe(false);
 	});
 
 	it("retries EOS-only empty completions before surfacing Ollama output", async () => {
@@ -112,17 +101,6 @@ describe("Ollama chat thinking controls", () => {
 	});
 
 	it("normalizes tool schemas for Ollama's Go parser", async () => {
-		let payload: OllamaChatRequestPayload | undefined;
-		const fetchMock = async (_input: string | URL | Request, init?: RequestInit): Promise<Response> => {
-			const parsed: unknown = JSON.parse(String(init?.body));
-			if (!isOllamaChatRequestPayload(parsed)) {
-				throw new Error("Expected Ollama payload object");
-			}
-			payload = parsed;
-			return new Response('{"message":{"content":"ok"},"done":true,"prompt_eval_count":1,"eval_count":1}\n', {
-				status: 200,
-			});
-		};
 		const tool: Tool = {
 			name: "schema_probe",
 			description: "probe schema normalization",
@@ -158,15 +136,7 @@ describe("Ollama chat thinking controls", () => {
 				additionalProperties: false,
 			},
 		};
-		const context: Context = {
-			messages: [{ role: "user", content: "hola", timestamp: 0 }],
-			tools: [tool],
-		};
-
-		await streamOllama(createReasoningOllamaModel(), context, {
-			apiKey: "test-key",
-			fetch: fetchMock,
-		}).result();
+		const payload = await capture(userContext("hola", { tools: [tool] }));
 
 		const parameters = payload?.tools?.[0]?.function?.parameters;
 		if (!parameters || typeof parameters.properties !== "object" || parameters.properties === null) {
@@ -201,119 +171,38 @@ describe("Ollama chat thinking controls", () => {
 		expect(properties.union?.anyOf).toEqual([widenedOpen, { type: "string" }]);
 		expect(Object.hasOwn(properties.nested, "additionalProperties")).toBe(false);
 	});
-	it("sends mid-conversation developer messages as user turns for llama.cpp cache reuse", async () => {
-		let payload: OllamaChatRequestPayload | undefined;
-		const fetchMock = async (_input: string | URL | Request, init?: RequestInit): Promise<Response> => {
-			const parsed: unknown = JSON.parse(String(init?.body));
-			if (!isOllamaChatRequestPayload(parsed)) {
-				throw new Error("Expected Ollama payload object");
-			}
-			payload = parsed;
-			return new Response('{"message":{"content":"captured"},"done":true,"prompt_eval_count":1,"eval_count":1}\n', {
-				status: 200,
-			});
-		};
-		const now = Date.now();
-		const context: Context = {
+	it.each([
+		["user", "Capture reusable lessons.", "user"],
+		["agent", "<system-warning>complete the checkpoint</system-warning>", "system"],
+	] as const)("replays a %s developer reminder: %s", async (attribution, text, role) => {
+		const payload = await capture({
 			systemPrompt: ["static system"],
 			messages: [
-				{ role: "user", content: "Do work", timestamp: now - 2 },
-				{
-					role: "assistant",
-					content: [{ type: "text", text: "Done" }],
+				{ role: "user", content: "Do work", timestamp: 0 },
+				replayedAssistant([{ type: "text", text: "Done" }], {
 					api: "ollama-chat",
 					provider: "ollama",
 					model: "llama",
-					usage: emptyUsage,
-					stopReason: "stop",
-					timestamp: now - 1,
-				},
-				{
-					role: "developer",
-					content: [{ type: "text", text: "Capture reusable lessons." }],
-					attribution: "user",
-					timestamp: now,
-				},
+					timestamp: 1,
+				}),
+				{ role: "developer", content: [{ type: "text", text }], attribution, timestamp: 2 },
 			],
-		};
-
-		await streamOllama(createReasoningOllamaModel(), context, {
-			apiKey: "test-key",
-			fetch: fetchMock,
-		}).result();
-
-		expect(payload?.messages?.map(message => message.role)).toEqual(["system", "user", "assistant", "user"]);
-		expect(payload?.messages?.at(-1)?.content).toBe("Capture reusable lessons.");
+		});
+		expect(payload.messages?.map(message => message.role)).toEqual(["system", "user", "assistant", role]);
+		expect(payload.messages?.at(-1)?.content).toContain(attribution === "agent" ? "complete the checkpoint" : text);
 	});
 
-	it("keeps agent-attributed developer reminders on the system role", async () => {
-		let payload: OllamaChatRequestPayload | undefined;
-		const fetchMock = async (_input: string | URL | Request, init?: RequestInit): Promise<Response> => {
-			const parsed: unknown = JSON.parse(String(init?.body));
-			if (!isOllamaChatRequestPayload(parsed)) {
-				throw new Error("Expected Ollama payload object");
-			}
-			payload = parsed;
-			return new Response('{"message":{"content":"resumed"},"done":true,"prompt_eval_count":1,"eval_count":1}\n', {
-				status: 200,
-			});
-		};
-		const now = Date.now();
-		const context: Context = {
-			systemPrompt: ["static system"],
-			messages: [
-				{ role: "user", content: "Do work", timestamp: now - 2 },
-				{
-					role: "assistant",
-					content: [{ type: "text", text: "Done" }],
-					api: "ollama-chat",
-					provider: "ollama",
-					model: "llama",
-					usage: emptyUsage,
-					stopReason: "stop",
-					timestamp: now - 1,
-				},
-				{
-					role: "developer",
-					content: [{ type: "text", text: "<system-warning>complete the checkpoint</system-warning>" }],
-					attribution: "agent",
-					timestamp: now,
-				},
-			],
-		};
-
-		await streamOllama(createReasoningOllamaModel(), context, {
-			apiKey: "test-key",
-			fetch: fetchMock,
-		}).result();
-
-		expect(payload?.messages?.map(message => message.role)).toEqual(["system", "user", "assistant", "system"]);
-		expect(payload?.messages?.at(-1)?.content).toContain("complete the checkpoint");
-	});
-
-	it("omits tool-result images for text-only Ollama chat models", async () => {
-		let payload: OllamaChatRequestPayload | undefined;
-		const fetchMock = async (_input: string | URL | Request, init?: RequestInit): Promise<Response> => {
-			const parsed: unknown = JSON.parse(String(init?.body));
-			if (!isOllamaChatRequestPayload(parsed)) {
-				throw new Error("Expected Ollama payload object");
-			}
-			payload = parsed;
-			return new Response('{"message":{"content":"ok"},"done":true,"prompt_eval_count":1,"eval_count":1}\n', {
-				status: 200,
-			});
-		};
-		const now = Date.now();
-		const assistantMessage: AssistantMessage = {
-			role: "assistant",
-			content: [{ type: "toolCall", id: "tool-1", name: "browser", arguments: { action: "screenshot" } }],
-			api: "ollama-chat",
-			provider: "ollama-cloud",
-			model: "deepseek-v4-flash",
-			usage: emptyUsage,
-			stopReason: "toolUse",
-			timestamp: now,
-		};
+	it.each([false, true])("replays tool-result images with vision=%s", async vision => {
+		const assistantMessage = replayedAssistant(
+			[{ type: "toolCall", id: "tool-1", name: "browser", arguments: { action: "screenshot" } }],
+			{
+				api: "ollama-chat",
+				provider: "ollama-cloud",
+				model: "deepseek-v4-flash",
+				stopReason: "toolUse",
+				timestamp: 1,
+			},
+		);
 		const toolResult: ToolResultMessage = {
 			role: "toolResult",
 			toolCallId: "tool-1",
@@ -323,134 +212,109 @@ describe("Ollama chat thinking controls", () => {
 				{ type: "image", data: "ZmFrZQ==", mimeType: "image/png" },
 			],
 			isError: false,
-			timestamp: now + 1,
+			timestamp: 2,
 		};
-		const context: Context = {
-			messages: [{ role: "user", content: "Inspect the page", timestamp: now - 1 }, assistantMessage, toolResult],
-		};
-
-		await streamOllama(createReasoningOllamaModel(), context, {
-			apiKey: "test-key",
-			fetch: fetchMock,
-		}).result();
-
-		const toolMessage = payload?.messages?.find(message => message.role === "tool");
-		if (!toolMessage) {
-			throw new Error("Expected converted Ollama tool message");
-		}
-		expect("images" in toolMessage).toBe(false);
+		const payload = await capture(
+			{ messages: [{ role: "user", content: "Inspect the page", timestamp: 0 }, assistantMessage, toolResult] },
+			createReasoningOllamaModel(vision ? ["text", "image"] : ["text"]),
+		);
+		const toolMessage = payload.messages?.find(message => message.role === "tool");
+		if (!toolMessage) throw new Error("Expected converted Ollama tool message");
 		expect(toolMessage.content).toContain("Screenshot captured");
-		expect(toolMessage.content).toContain(NON_VISION_IMAGE_PLACEHOLDER);
+		if (vision) {
+			expect(toolMessage.images).toEqual(["ZmFrZQ=="]);
+			expect(toolMessage.content).not.toContain(NON_VISION_IMAGE_PLACEHOLDER);
+		} else {
+			expect(toolMessage).not.toHaveProperty("images");
+			expect(toolMessage.content).toContain(NON_VISION_IMAGE_PLACEHOLDER);
+		}
 	});
 
-	it("keeps tool-result images for vision-capable Ollama chat models", async () => {
-		let payload: OllamaChatRequestPayload | undefined;
-		const fetchMock = async (_input: string | URL | Request, init?: RequestInit): Promise<Response> => {
-			const parsed: unknown = JSON.parse(String(init?.body));
-			if (!isOllamaChatRequestPayload(parsed)) {
-				throw new Error("Expected Ollama payload object");
-			}
-			payload = parsed;
-			return new Response('{"message":{"content":"ok"},"done":true,"prompt_eval_count":1,"eval_count":1}\n', {
-				status: 200,
-			});
-		};
-		const now = Date.now();
-		const assistantMessage: AssistantMessage = {
-			role: "assistant",
-			content: [{ type: "toolCall", id: "tool-1", name: "browser", arguments: { action: "screenshot" } }],
-			api: "ollama-chat",
-			provider: "ollama-cloud",
-			model: "deepseek-v4-flash",
-			usage: emptyUsage,
-			stopReason: "toolUse",
-			timestamp: now,
-		};
-		const toolResult: ToolResultMessage = {
-			role: "toolResult",
-			toolCallId: "tool-1",
-			toolName: "browser",
-			content: [
-				{ type: "text", text: "Screenshot captured" },
-				{ type: "image", data: "ZmFrZQ==", mimeType: "image/png" },
-			],
-			isError: false,
-			timestamp: now + 1,
-		};
-		const context: Context = {
-			messages: [{ role: "user", content: "Inspect the page", timestamp: now - 1 }, assistantMessage, toolResult],
-		};
+	it("sends explicit sampling options, including the title generator's greedy temperature", async () => {
+		const selfHosted = createReasoningOllamaModel(["text"], {
+			provider: "ollama",
+			baseUrl: "http://127.0.0.1:11434",
+		});
+		const payload = await capture(undefined, selfHosted, { temperature: 0, topP: 0.9, topK: 40, maxTokens: 1024 });
+		expect(payload.options).toEqual({ num_predict: 1024, temperature: 0, top_p: 0.9, top_k: 40 });
+	});
 
-		await streamOllama(createReasoningOllamaModel(["text", "image"]), context, {
-			apiKey: "test-key",
-			fetch: fetchMock,
-		}).result();
-
-		const toolMessage = payload?.messages?.find(message => message.role === "tool");
-		if (!toolMessage) {
-			throw new Error("Expected converted Ollama tool message");
-		}
-		expect(toolMessage.images).toEqual(["ZmFrZQ=="]);
-		expect(toolMessage.content).toContain("Screenshot captured");
-		expect(toolMessage.content).not.toContain(NON_VISION_IMAGE_PLACEHOLDER);
+	it("omits options when there are no sampling overrides and the host omits max output tokens", async () => {
+		const model = { ...createReasoningOllamaModel(), omitMaxOutputTokens: true };
+		expect((await capture(undefined, model, { maxTokens: 1024 })).options).toBeUndefined();
 	});
 });
 
-describe("Ollama chat sampling options", () => {
-	it("forwards temperature, top_p, and num_predict under options", async () => {
-		// Contract: session-title generation pins `temperature: 0` for greedy
-		// decode; the adapter must put sampling params on the wire or the pin
-		// is silently inert.
-		let payload: OllamaChatRequestPayload | undefined;
-		const fetchMock = async (_input: string | URL | Request, init?: RequestInit): Promise<Response> => {
-			const parsed: unknown = JSON.parse(String(init?.body));
-			if (!isOllamaChatRequestPayload(parsed)) {
-				throw new Error("Expected Ollama payload object");
+// #9693: preserve verified cloud history while retaining the legacy guard for other cloud models.
+describe("Ollama assistant thinking history", () => {
+	for (const { provider, id, expectedThinking, compat, foreign } of [
+		{ provider: "ollama-cloud", id: "glm-5.2", expectedThinking: true },
+		{ provider: "ollama-cloud", id: "glm-5.2:cloud", expectedThinking: true },
+		{ provider: "ollama-cloud", id: "deepseek-v4-flash", expectedThinking: false },
+		{ provider: "ollama-cloud", id: "deepseek-v4-flash", expectedThinking: false, foreign: true },
+		{ provider: "ollama", id: "deepseek-v4-flash", expectedThinking: true },
+		{ provider: "ollama-cloud", id: "glm-5.2", expectedThinking: false, compat: { stripThinkingHistory: true } },
+		{
+			provider: "ollama-cloud",
+			id: "deepseek-v4-flash",
+			expectedThinking: true,
+			compat: { stripThinkingHistory: false },
+		},
+	]) {
+		it(`replays ${provider}/${id} ${foreign ? "foreign" : "own"} plain and tool-call history with thinking=${expectedThinking}`, async () => {
+			const model =
+				provider === "ollama-cloud" && id === "glm-5.2" && compat === undefined
+					? getBundledModel<"ollama-chat">("ollama-cloud", id)
+					: buildModel({ ...createReasoningOllamaModel(), provider, id, compat });
+			if (!model) throw new Error(`Expected bundled ${provider}/${id}`);
+			const history: AssistantMessage = replayedAssistant(
+				[
+					{ type: "thinking", thinking: "Return the requested letter." },
+					{ type: "text", text: "A" },
+				],
+				{
+					api: foreign ? "anthropic-messages" : "ollama-chat",
+					provider: foreign ? "anthropic" : provider,
+					model: foreign ? "claude-sonnet" : id,
+					timestamp: 1,
+				},
+			);
+			const context: Context = {
+				messages: [
+					{ role: "user", content: "Say A", timestamp: 0 },
+					history,
+					{ role: "user", content: "Look up the capital of France", timestamp: 2 },
+					{
+						...history,
+						content: [
+							{ type: "thinking", thinking: "Look up the capital before answering." },
+							{ type: "toolCall", id: "lookup-1", name: "lookup", arguments: { q: "capital of France" } },
+						],
+						stopReason: "toolUse",
+						timestamp: 3,
+					},
+					replayedToolResult("lookup-1", "Paris", {
+						toolName: "lookup",
+						timestamp: 4,
+					}),
+				],
+			};
+			const payload = await capture(context, model);
+			const assistantMessages = payload?.messages?.filter(message => message.role === "assistant");
+			expect(assistantMessages?.map(message => message.thinking)).toEqual(
+				expectedThinking
+					? ["Return the requested letter.", "Look up the capital before answering."]
+					: [undefined, undefined],
+			);
+			if (foreign) {
+				expect(assistantMessages?.[0]?.content).toContain("Return the requested letter.");
+				expect(assistantMessages?.[1]?.content).toContain("Look up the capital before answering.");
+			} else {
+				expect(assistantMessages?.[0]?.content).toBe("A");
 			}
-			payload = parsed;
-			return new Response('{"message":{"content":"ok"},"done":true,"prompt_eval_count":1,"eval_count":1}\n', {
-				status: 200,
-			});
-		};
-		const context: Context = {
-			messages: [{ role: "user", content: "title this", timestamp: 0 }],
-		};
-
-		await streamOllama(createReasoningOllamaModel(), context, {
-			apiKey: "test-key",
-			temperature: 0,
-			topP: 0.9,
-			maxTokens: 1024,
-			fetch: fetchMock,
-		}).result();
-
-		expect(payload?.options).toEqual({ num_predict: 1024, temperature: 0, top_p: 0.9 });
-	});
-
-	it("omits the options object when no runtime options are set", async () => {
-		let payload: OllamaChatRequestPayload | undefined;
-		const fetchMock = async (_input: string | URL | Request, init?: RequestInit): Promise<Response> => {
-			const parsed: unknown = JSON.parse(String(init?.body));
-			if (!isOllamaChatRequestPayload(parsed)) {
-				throw new Error("Expected Ollama payload object");
-			}
-			payload = parsed;
-			return new Response('{"message":{"content":"ok"},"done":true,"prompt_eval_count":1,"eval_count":1}\n', {
-				status: 200,
-			});
-		};
-		const context: Context = {
-			messages: [{ role: "user", content: "hello", timestamp: 0 }],
-		};
-
-		const model = createReasoningOllamaModel();
-		model.omitMaxOutputTokens = true;
-		await streamOllama(model, context, {
-			apiKey: "test-key",
-			maxTokens: 1024,
-			fetch: fetchMock,
-		}).result();
-
-		expect(payload && "options" in payload && payload.options !== undefined).toBe(false);
-	});
+			expect(assistantMessages?.[1]?.tool_calls).toEqual([
+				{ type: "function", function: { name: "lookup", arguments: { q: "capital of France" } } },
+			]);
+		});
+	}
 });

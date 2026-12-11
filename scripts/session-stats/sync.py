@@ -40,6 +40,8 @@ from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor, as_compl
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from sloppy_history import is_colon_sloppy
+
 try:
     import tiktoken
 except ImportError:
@@ -762,6 +764,10 @@ def parse_file(
                 except json.JSONDecodeError:
                     seq += 1
                     continue
+                # A `\uD83D` escape without its pair decodes to a lone surrogate, which
+                # SQLite's UTF-8 encoding rejects; only such lines pay for the scrub.
+                if b"\\ud" in raw or b"\\uD" in raw:
+                    ev = _scrub_surrogates(ev)
 
                 kind = ev.get("type")
                 ts = parse_iso_ms(ev.get("timestamp"))
@@ -795,6 +801,17 @@ def parse_file(
             row[field_idx] = n
         rec.pending_tokens.clear()
     return rec
+
+
+def _scrub_surrogates(value):
+    """`value` with every lone UTF-16 surrogate in its strings replaced by U+FFFD."""
+    if isinstance(value, str):
+        return value.encode("utf-16", "surrogatepass").decode("utf-16", "replace")
+    if isinstance(value, list):
+        return [_scrub_surrogates(v) for v in value]
+    if isinstance(value, dict):
+        return {k: _scrub_surrogates(v) for k, v in value.items()}
+    return value
 
 
 def _parse_worker(item: tuple[Path, bool, int, int]) -> SessionRecords | None:
@@ -900,10 +917,10 @@ def _ingest_edit_call(rec, sf, seq, ts, call_id, arg_obj, arg_json) -> None:
     # Stub call row (success + warnings come from toolResult later).
     rec.edit_calls.append((sf, call_id, seq, ts, raw_input_len, EDIT_PARSER_VERSION))
 
-    if not any(
+    if is_colon_sloppy(input_str) or not any(
         line.startswith(("¶", "§")) for line in input_str.lstrip("\ufeff").splitlines()
     ):
-        # Vim-mode or other shape — no sections to record.
+        # This table is hashline-only. A raw sloppy source row beginning with ¶ or § is not a section.
         return
 
     sections = parse_hashline_input(input_str)

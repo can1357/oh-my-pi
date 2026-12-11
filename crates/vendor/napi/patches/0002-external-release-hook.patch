@@ -1,0 +1,65 @@
+--- a/src/bindgen_runtime/js_values/arraybuffer.rs
++++ b/src/bindgen_runtime/js_values/arraybuffer.rs
+@@ -1580,6 +1580,7 @@
+ ) {
+   let data = unsafe { *Box::from_raw(finalize_hint as *mut T) };
+   drop(data);
++  crate::bindgen_runtime::external_released();
+ }
+ 
+ unsafe extern "C" fn finalize_slice<Data>(
+@@ -1593,6 +1594,7 @@
+     return;
+   }
+   unsafe { Vec::from_raw_parts(finalize_data as *mut Data, length, capacity) };
++  crate::bindgen_runtime::external_released();
+ }
+ 
+ impl_typed_array!(Int8Array, i8, TypedArrayType::Int8);
+--- a/src/bindgen_runtime/mod.rs
++++ b/src/bindgen_runtime/mod.rs
+@@ -1,5 +1,5 @@
+ use std::ffi::c_void;
+-use std::sync::Arc;
++use std::sync::{Arc, OnceLock};
+ 
+ pub use callback_info::*;
+ pub use class_accessor::*;
+@@ -119,6 +119,21 @@
+   unsafe { free_empty_class_placeholder::<T>(finalize_data) };
+ }
+ 
++static EXTERNAL_RELEASE_HOOK: OnceLock<fn()> = OnceLock::new();
++
++/// Register a callback run after a GC finalizer frees the Rust allocation
++/// behind an external `Buffer` or typed array. Only the first registration
++/// takes effect.
++pub fn set_external_release_hook(hook: fn()) {
++  let _ = EXTERNAL_RELEASE_HOOK.set(hook);
++}
++
++pub(crate) fn external_released() {
++  if let Some(hook) = EXTERNAL_RELEASE_HOOK.get() {
++    hook();
++  }
++}
++
+ /// # Safety
+ ///
+ /// called when node buffer is ready for gc
+@@ -138,6 +153,7 @@
+   unsafe {
+     drop(Box::from_raw(finalize_hint as *mut Buffer));
+   }
++  external_released();
+ }
+ 
+ /// # Safety
+@@ -163,6 +179,7 @@
+   unsafe {
+     drop(Vec::from_raw_parts(finalize_data, len, cap));
+   }
++  external_released();
+ }
+ 
+ /// Create an object with properties

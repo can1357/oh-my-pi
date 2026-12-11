@@ -3,21 +3,10 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { EditTool } from "@oh-my-pi/pi-coding-agent/edit";
 import { createTools, type ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { ConflictHistory } from "@oh-my-pi/pi-coding-agent/tools/conflict-detect";
 import { removeWithRetries } from "@oh-my-pi/pi-utils";
-
-function createTestSession(cwd: string, overrides: Partial<ToolSession> = {}): ToolSession {
-	return {
-		cwd,
-		hasUI: false,
-		enableLsp: false,
-		getSessionFile: () => null,
-		getSessionSpawns: () => "*",
-		settings: Settings.isolated(),
-		...overrides,
-	} as unknown as ToolSession;
-}
 
 function getText(result: { content: Array<{ type: string; text?: string }> }): string {
 	return result.content
@@ -26,22 +15,11 @@ function getText(result: { content: Array<{ type: string; text?: string }> }): s
 		.join("\n");
 }
 
-async function getTool(session: ToolSession, name: "read" | "write") {
-	// Request only the tool under test: createTools(session) with no toolNames
-	// builds every builtin factory (LSP, MCP discovery, browser, eval preflight,
-	// …) on each call, which is pure overhead here. The conflict contract lives
-	// entirely in the read/write tools + session.conflictHistory.
-	const tools = await createTools(session, [name]);
-	const tool = tools.find(entry => entry.name === name);
-	if (!tool) throw new Error(`Missing ${name} tool`);
-	return tool;
-}
+const lines = (...rows: string[]) => [...rows, ""].join("\n");
 
-const TWO_WAY = ["line 1", "<<<<<<< HEAD", "oldApi(x)", "=======", "newApi(x)", ">>>>>>> feature/x", "line N", ""].join(
-	"\n",
-);
+const TWO_WAY = lines("line 1", "<<<<<<< HEAD", "oldApi(x)", "=======", "newApi(x)", ">>>>>>> feature/x", "line N");
 
-const THREE_WAY = [
+const THREE_WAY = lines(
 	"head",
 	"<<<<<<< HEAD",
 	"ours body",
@@ -51,10 +29,9 @@ const THREE_WAY = [
 	"theirs body",
 	">>>>>>> feat",
 	"tail",
-	"",
-].join("\n");
+);
 
-const TWO_BLOCKS = [
+const TWO_BLOCKS = lines(
 	"<<<<<<< A",
 	"a-ours",
 	"=======",
@@ -67,274 +44,255 @@ const TWO_BLOCKS = [
 	"b-theirs",
 	">>>>>>> B",
 	"tail",
-	"",
-].join("\n");
+);
+
+let tempDir: string;
+
+beforeAll(async () => {
+	resetSettingsForTest();
+	await Settings.init({ inMemory: true });
+});
+
+beforeEach(async () => {
+	tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "conflict-int-"));
+});
+
+afterEach(async () => {
+	await removeWithRetries(tempDir);
+});
+
+/** Writes `files` under the temp dir and returns read/write tools of a fresh session there. */
+async function setup(files: Record<string, string> = {}, overrides: Partial<ToolSession> = {}) {
+	for (const name in files) await Bun.write(path.join(tempDir, name), files[name]!);
+	const session = {
+		cwd: tempDir,
+		hasUI: false,
+		enableLsp: false,
+		getSessionFile: () => null,
+		getSessionSpawns: () => "*",
+		settings: Settings.isolated({ "edit.mode": "hashline" }),
+		...overrides,
+	} as unknown as ToolSession;
+	// Only the tools under test: building every builtin factory is pure overhead here.
+	const [readTool, writeTool] = await createTools(session, ["read", "write"]);
+	if (readTool?.name !== "read" || writeTool?.name !== "write") throw new Error("Missing read/write tools");
+	return {
+		session,
+		history: () => session.state?.conflictHistory,
+		read: async (target: string) => getText(await readTool.execute("read", { path: target })),
+		write: async (target: string, content: string) =>
+			getText(await writeTool.execute("write", { path: target, content })),
+		/** Decoded verbatim, so a byte-order mark shows. */
+		file: (name: string) => fs.readFile(path.join(tempDir, name), "utf8"),
+	};
+}
 
 describe("read surfaces conflicts as a warning footer", () => {
-	let tempDir: string;
-
-	beforeAll(async () => {
-		resetSettingsForTest();
-		await Settings.init({ inMemory: true });
-	});
-
-	beforeEach(async () => {
-		tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "conflict-int-"));
-	});
-
-	afterEach(async () => {
-		await removeWithRetries(tempDir);
-	});
-
 	it("returns file content and appends a conflict warning with id 1", async () => {
-		const filePath = path.join(tempDir, "foo.ts");
-		await Bun.write(filePath, TWO_WAY);
-		const session = createTestSession(tempDir);
-		const read = await getTool(session, "read");
-
-		const result = await read.execute("read-foo", { path: "foo.ts" });
-		const text = getText(result);
-		// Content is still returned.
-		expect(text).toContain("<<<<<<< HEAD");
-		expect(text).toContain("oldApi(x)");
-		expect(text).toContain(">>>>>>> feature/x");
-		// Warning footer is appended.
-		expect(text).toContain("⚠");
-		expect(text).toContain("⚠ 1 unresolved conflict detected");
-		expect(text).toContain("- ours = HEAD");
-		expect(text).toContain("- theirs = feature/x");
-		expect(text).toContain("──── #1  L2-6 ────");
-		expect(text).toContain("<<< ours");
-		expect(text).toContain(">>> theirs");
-		expect(text).toContain("NOTICE: Inspect a block by reading `conflict://<N>`");
-		expect(text).toContain('`write({ path: "conflict://<N>", content })`');
-		expect(text).toContain('`write({ path: "conflict://*", content })`');
-		expect(text).toContain("@ours");
-		// Registered on session.
-		const history = session.conflictHistory;
-		expect(history).toBeInstanceOf(ConflictHistory);
-		expect(history?.get(1)?.absolutePath).toBe(filePath);
+		const { read, history } = await setup({ "foo.ts": TWO_WAY });
+		const text = await read("foo.ts");
+		for (const part of [
+			// Content is still returned.
+			"<<<<<<< HEAD",
+			"oldApi(x)",
+			">>>>>>> feature/x",
+			// Warning footer.
+			"⚠ 1 unresolved conflict detected",
+			"- ours = HEAD",
+			"- theirs = feature/x",
+			"──── #1  L2-6 ────",
+			"<<< ours",
+			">>> theirs",
+			"NOTICE: Inspect a block by reading `conflict://<N>`",
+			'`write({ path: "conflict://<N>", content })`',
+			'`write({ path: "conflict://*", content })`',
+			"@ours",
+		]) {
+			expect(text).toContain(part);
+		}
+		expect(history()).toBeInstanceOf(ConflictHistory);
+		expect(history()?.get(1)?.absolutePath).toBe(path.join(tempDir, "foo.ts"));
+		// Re-reading reuses the id rather than inflating.
+		await read("foo.ts");
+		expect(history()?.get(2)).toBeUndefined();
 	});
 
 	it("registers diff3 conflicts with base section", async () => {
-		const filePath = path.join(tempDir, "three.ts");
-		await Bun.write(filePath, THREE_WAY);
-		const session = createTestSession(tempDir);
-		const read = await getTool(session, "read");
-
-		const result = await read.execute("read-three", { path: "three.ts" });
-		const text = getText(result);
+		const { read, history } = await setup({ "three.ts": THREE_WAY });
+		const text = await read("three.ts");
 		expect(text).toContain("- base = common ancestor");
 		expect(text).toContain("=== base");
-		expect(session.conflictHistory?.get(1)?.baseLines).toEqual(["base body"]);
+		expect(history()?.get(1)?.baseLines).toEqual(["base body"]);
 	});
 
 	it("registers each block with its own id when several appear in one window", async () => {
-		const filePath = path.join(tempDir, "two-blocks.ts");
-		await Bun.write(filePath, TWO_BLOCKS);
-		const session = createTestSession(tempDir);
-		const read = await getTool(session, "read");
-
-		const result = await read.execute("read-two", { path: "two-blocks.ts" });
-		const text = getText(result);
+		const { read, history } = await setup({ "two.ts": TWO_BLOCKS });
+		const text = await read("two.ts");
 		expect(text).toContain("──── #1  L1-5 ────");
 		expect(text).toContain("──── #2  L7-11 ────");
-		expect(session.conflictHistory?.get(1)?.oursLines).toEqual(["a-ours"]);
-		expect(session.conflictHistory?.get(2)?.oursLines).toEqual(["b-ours"]);
+		expect(history()?.get(1)?.oursLines).toEqual(["a-ours"]);
+		expect(history()?.get(2)?.oursLines).toEqual(["b-ours"]);
 	});
 
 	it("emits no warning on clean files and does not touch the history", async () => {
-		const filePath = path.join(tempDir, "clean.ts");
-		await Bun.write(filePath, "const a = 1;\nconst b = 2;\n");
-		const session = createTestSession(tempDir);
-		const read = await getTool(session, "read");
-
-		const result = await read.execute("read-clean", { path: "clean.ts" });
-		const text = getText(result);
+		const { read, history } = await setup({ "clean.ts": "const a = 1;\nconst b = 2;\n" });
+		const text = await read("clean.ts");
 		expect(text).toContain("const a = 1;");
 		expect(text).not.toContain("conflict://");
 		expect(text).not.toContain("⚠");
-		expect(session.conflictHistory?.get(1)).toBeUndefined();
+		expect(history()?.get(1)).toBeUndefined();
+		expect(await read("clean.ts:conflicts")).toContain("No unresolved git merge conflicts");
 	});
 
-	it("re-reading the same file reuses the existing id rather than inflating", async () => {
-		const filePath = path.join(tempDir, "stable.ts");
-		await Bun.write(filePath, TWO_WAY);
-		const session = createTestSession(tempDir);
-		const read = await getTool(session, "read");
-
-		await read.execute("read-stable-1", { path: "stable.ts" });
-		await read.execute("read-stable-2", { path: "stable.ts" });
-		expect(session.conflictHistory?.get(1)).toBeDefined();
-		expect(session.conflictHistory?.get(2)).toBeUndefined();
-	});
-
-	it("renders the full conflict block via reads of `conflict://<N>`", async () => {
-		const filePath = path.join(tempDir, "full.ts");
-		await Bun.write(filePath, TWO_WAY);
-		const session = createTestSession(tempDir);
-		const read = await getTool(session, "read");
-
-		await read.execute("read-full-init", { path: "full.ts" });
-		const result = await read.execute("read-full", { path: "conflict://1" });
-		const text = getText(result);
-		expect(text).toContain("<<<<<<< HEAD");
-		expect(text).toContain("oldApi(x)");
-		expect(text).toContain("=======");
-		expect(text).toContain("newApi(x)");
-		expect(text).toContain(">>>>>>> feature/x");
+	it("renders a conflict block, or one side of it, via reads of `conflict://<N>[/side]`", async () => {
+		const { read } = await setup({ "two.ts": TWO_WAY, "three.ts": THREE_WAY });
+		await read("two.ts");
+		await read("three.ts");
+		const full = await read("conflict://1");
+		for (const part of ["<<<<<<< HEAD", "oldApi(x)", "=======", "newApi(x)", ">>>>>>> feature/x"]) {
+			expect(full).toContain(part);
+		}
 		// No conflict warning footer when expanding a single block by id.
-		expect(text).not.toContain("⚠");
+		expect(full).not.toContain("⚠");
+
+		const theirs = await read("conflict://1/theirs");
+		expect(theirs).toContain("newApi(x)");
+		for (const part of ["<<<<<<<", "=======", ">>>>>>>", "oldApi(x)"]) expect(theirs).not.toContain(part);
+
+		const base = await read("conflict://2/base");
+		expect(base).toContain("base body");
+		expect(base).not.toContain("ours body");
+		expect(base).not.toContain("theirs body");
 	});
 
-	it("renders only the theirs body via reads of `conflict://<N>/theirs`", async () => {
-		const filePath = path.join(tempDir, "theirs.ts");
-		await Bun.write(filePath, TWO_WAY);
-		const session = createTestSession(tempDir);
-		const read = await getTool(session, "read");
-
-		await read.execute("read-theirs-init", { path: "theirs.ts" });
-		const result = await read.execute("read-theirs", { path: "conflict://1/theirs" });
-		const text = getText(result);
-		expect(text).toContain("newApi(x)");
-		expect(text).not.toContain("<<<<<<<");
-		expect(text).not.toContain("=======");
-		expect(text).not.toContain(">>>>>>>");
-		expect(text).not.toContain("oldApi(x)");
-	});
-
-	it("renders the base body for a diff3 conflict via `/base`", async () => {
-		const filePath = path.join(tempDir, "base.ts");
-		await Bun.write(filePath, THREE_WAY);
-		const session = createTestSession(tempDir);
-		const read = await getTool(session, "read");
-
-		await read.execute("read-base-init", { path: "base.ts" });
-		const result = await read.execute("read-base", { path: "conflict://1/base" });
-		const text = getText(result);
-		expect(text).toContain("base body");
-		expect(text).not.toContain("ours body");
-		expect(text).not.toContain("theirs body");
-	});
-
-	it("rejects `/base` on a 2-way conflict with a clear error", async () => {
-		const filePath = path.join(tempDir, "no-base.ts");
-		await Bun.write(filePath, TWO_WAY);
-		const session = createTestSession(tempDir);
-		const read = await getTool(session, "read");
-
-		await read.execute("read-no-base-init", { path: "no-base.ts" });
-		const promise = read.execute("read-no-base", { path: "conflict://1/base" });
-		await expect(promise).rejects.toThrow(/no base section/);
-	});
-
-	it("errors clearly when the conflict id is unknown", async () => {
-		const session = createTestSession(tempDir);
-		const read = await getTool(session, "read");
-		const promise = read.execute("read-missing", { path: "conflict://99" });
-		await expect(promise).rejects.toThrow(/Conflict #99 not found/);
-	});
-
-	it("rejects reads of `conflict://*` (wildcard is write-only)", async () => {
-		const session = createTestSession(tempDir);
-		const read = await getTool(session, "read");
-		const promise = read.execute("read-wildcard", { path: "conflict://*" });
-		await expect(promise).rejects.toThrow(/wildcards are write-only/);
+	it.each([
+		{ uri: "conflict://1/base", error: /no base section/ },
+		{ uri: "conflict://99", error: /Conflict #99 not found/ },
+		{ uri: "conflict://*", error: /wildcards are write-only/ },
+	])("rejects a read of $uri", async ({ uri, error }) => {
+		const { read } = await setup({ "f.ts": TWO_WAY });
+		await read("f.ts");
+		await expect(read(uri)).rejects.toThrow(error);
 	});
 
 	it("the `<path>:conflicts` read selector lists every conflict in the file with stable ids", async () => {
-		const filePath = path.join(tempDir, "many.ts");
-		await Bun.write(filePath, TWO_BLOCKS);
-		const session = createTestSession(tempDir);
-		const read = await getTool(session, "read");
-
-		const result = await read.execute("read-conflicts", { path: "many.ts:conflicts" });
-		const text = getText(result);
+		const { read, history } = await setup({ "many.ts": TWO_BLOCKS, "diff3.ts": THREE_WAY });
+		const text = await read("many.ts:conflicts");
 		expect(text).toContain("2 unresolved conflicts in many.ts");
 		expect(text).toMatch(/#1\s+L1-5/);
 		expect(text).toMatch(/#2\s+L7-11/);
 		// No file body in summary mode.
 		expect(text).not.toContain("a-ours");
 		// Conflicts are registered for follow-up read/write.
-		expect(session.conflictHistory?.get(1)).toBeDefined();
-		expect(session.conflictHistory?.get(2)).toBeDefined();
+		expect(history()?.entries()).toHaveLength(2);
+		// 3-way blocks are marked distinctly.
+		expect(await read("diff3.ts:conflicts")).toMatch(/#3\s+L2-8.*3-way/);
 	});
 
-	it("`:conflicts` marks 3-way blocks distinctly", async () => {
-		const filePath = path.join(tempDir, "diff3.ts");
-		await Bun.write(filePath, THREE_WAY);
-		const session = createTestSession(tempDir);
-		const read = await getTool(session, "read");
-
-		const result = await read.execute("read-diff3", { path: "diff3.ts:conflicts" });
-		const text = getText(result);
-		expect(text).toMatch(/#1\s+L2-8.*3-way/);
-	});
-
-	it("`:conflicts` on a clean file says so explicitly", async () => {
-		const filePath = path.join(tempDir, "clean-conflicts.ts");
-		await Bun.write(filePath, "const a = 1;\nconst b = 2;\n");
-		const session = createTestSession(tempDir);
-		const read = await getTool(session, "read");
-
-		const result = await read.execute("read-clean-conflicts", { path: "clean-conflicts.ts:conflicts" });
-		const text = getText(result);
-		expect(text).toContain("No unresolved git merge conflicts");
+	it("`:conflicts` past the scan byte cap points to a ranged read that registers the rest", async () => {
+		// 10240 lines of exactly 1 KiB fill the 10 MiB scan cap, so the block at L10241 is never scanned.
+		const { read } = await setup({ "huge.ts": `${"a".repeat(1023)}\n`.repeat(10_240) + TWO_WAY });
+		expect(await read("huge.ts:conflicts")).toContain("`huge.ts:10241-`");
+		await read("huge.ts:10241-");
+		expect(await read("conflict://1")).toContain("<<<<<<<");
 	});
 
 	it("window-mode warning shows visible-of-total when window misses some conflicts", async () => {
-		const filePath = path.join(tempDir, "wide.ts");
-		await Bun.write(filePath, TWO_BLOCKS);
-		const session = createTestSession(tempDir);
-		const read = await getTool(session, "read");
-
-		// Read only the first block window.
-		const result = await read.execute("read-window", { path: "wide.ts:1-5" });
-		const text = getText(result);
+		const { read } = await setup({ "wide.ts": TWO_BLOCKS });
+		const text = await read("wide.ts:1-5");
 		expect(text).toContain("1 of 2 unresolved");
 		expect(text).toContain("read `wide.ts:conflicts`");
 	});
+
+	it("names the registered ids and the `:conflicts` read when a hidden block's id is guessed", async () => {
+		const { read } = await setup({ "six.ts": TWO_BLOCKS.repeat(3) });
+		// Lines 1-18 hold the first three of six blocks (L1, L7, L13).
+		expect(await read("six.ts:1-18")).toContain("3 of 6 unresolved");
+		await expect(read("conflict://4")).rejects.toThrow("Registered: #1, #2, #3 in six.ts.");
+
+		await read("six.ts:conflicts");
+		const fourth = await read("conflict://4");
+		expect(fourth).toContain("b-ours");
+		expect(fourth).toContain("b-theirs");
+	});
+
+	it("lists every file's registered ids when a resolved id is used again", async () => {
+		const { read, write } = await setup({ "a.ts": TWO_BLOCKS, "b.ts": TWO_WAY });
+		await read("a.ts:1-5");
+		await read("b.ts");
+		await write("conflict://1", "@ours");
+		await expect(write("conflict://1", "@ours")).rejects.toThrow("Registered: #2 in b.ts.");
+		await expect(read("conflict://1")).rejects.toThrow("`<path>:conflicts`");
+	});
+
+	it("names registered files relative to the current cwd, not the cwd they were read from", async () => {
+		const { session, read } = await setup({ "a/x.ts": TWO_WAY, "b/x.ts": TWO_WAY });
+		session.cwd = path.join(tempDir, "a");
+		await read("x.ts");
+		session.cwd = path.join(tempDir, "b");
+		await read("x.ts");
+		await expect(read("conflict://3")).rejects.toThrow(
+			`Registered: #1 in ${path.join(tempDir, "a", "x.ts").replaceAll(path.sep, "/")}; #2 in x.ts.`,
+		);
+	});
+
+	it("caps the registered ids a not-found error lists", async () => {
+		const { read } = await setup({ "ten.ts": TWO_BLOCKS.repeat(5) });
+		await read("ten.ts:conflicts");
+		await expect(read("conflict://99")).rejects.toThrow(
+			"Registered: #1, #2, #3, #4, #5, #6, #7, #8 (+2 more) in ten.ts.",
+		);
+	});
 });
 
-describe("write resolves conflicts via conflict://N", () => {
-	let tempDir: string;
+// A chosen side is the side's real content, not pasted context: when it
+// ends with the same statement and blank line that follow the region, all
+// of it must still land, or the resolved code silently loses a statement.
+const SIDE_ENDS_LIKE_CONTEXT = lines(
+	"globalThis.count=0;",
+	"<<<<<<< HEAD",
+	"globalThis.count++;",
+	"globalThis.count++;",
+	"",
+	"=======",
+	"globalThis.count+=2;",
+	">>>>>>> topic",
+	"globalThis.count++;",
+	"",
+	"console.log(globalThis.count);",
+);
 
-	beforeAll(async () => {
-		resetSettingsForTest();
-		await Settings.init({ inMemory: true });
-	});
+const MALFORMED = /Malformed `conflict:\/\/\*` per-id block/;
+const TOKENS_ONLY = /only accepts the tokens @ours\/@theirs\/@base\/@both/;
+const EMPTY_SIDES = lines(
+	"<<<<<<< A",
+	"a-ours",
+	"=======",
+	">>>>>>> A",
+	"middle",
+	"<<<<<<< B",
+	"b-ours",
+	"=======",
+	">>>>>>> B",
+	"tail",
+);
 
-	beforeEach(async () => {
-		tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "conflict-int-write-"));
-	});
+/** `f.ts` holds `source`, is read whole, then `uri` is written with `content`. */
+type WriteCase = [name: string, source: string, uri: string, content: string, expected: string, says?: string[]];
 
-	afterEach(async () => {
-		await removeWithRetries(tempDir);
-	});
-
-	it("splices the registered region with the supplied content", async () => {
-		const filePath = path.join(tempDir, "foo.ts");
-		await Bun.write(filePath, TWO_WAY);
-		const session = createTestSession(tempDir);
-		const read = await getTool(session, "read");
-		const write = await getTool(session, "write");
-
-		await read.execute("read-foo", { path: "foo.ts" });
-		const result = await write.execute("write-foo", {
-			path: "conflict://1",
-			content: "newApi(x);\n",
-		});
-
-		expect(getText(result)).toContain("Resolved conflict #1");
-		const after = await Bun.file(filePath).text();
-		expect(after).toBe("line 1\nnewApi(x);\nline N\n");
-		// History is invalidated after resolve so the id no longer works.
-		expect(session.conflictHistory?.get(1)).toBeUndefined();
-	});
-
-	it("drops trailing lines that echo the context below the region and notes the repair", async () => {
-		const filePath = path.join(tempDir, "echo.ts");
-		const content = [
+const WRITE_CASES: WriteCase[] = [
+	[
+		"splices the registered region",
+		TWO_WAY,
+		"conflict://1",
+		"newApi(x);\n",
+		"line 1\nnewApi(x);\nline N\n",
+		["Resolved conflict #1"],
+	],
+	// The classic failure: the model pastes the whole resolved function, including the two lines below the block.
+	[
+		"drops trailing lines that echo the context below the region and notes the repair",
+		lines(
 			"function f() {",
 			"<<<<<<< HEAD",
 			"\tours();",
@@ -343,374 +301,314 @@ describe("write resolves conflicts via conflict://N", () => {
 			">>>>>>> feature/x",
 			"\tdone();",
 			"}",
+		),
+		"conflict://1",
+		"\tours();\n\ttheirs();\n\tdone();\n}\n",
+		lines("function f() {", "\tours();", "\ttheirs();", "\tdone();", "}"),
+		["Resolved conflict #1", "dropped 2 content line(s)"],
+	],
+	// Malformed paths mixing the `:conflicts` read selector with the `conflict://` scheme.
+	[
+		"auto-recovers `<file>:conflict://N`",
+		TWO_WAY,
+		"f.ts:conflict://1",
+		"@theirs",
+		"line 1\nnewApi(x)\nline N\n",
+		["Resolved conflict #1", "stripped erroneous 'f.ts:' prefix"],
+	],
+	[
+		"auto-recovers `<file>:conflict://*`",
+		TWO_WAY,
+		"f.ts:conflict://*",
+		"@ours",
+		"line 1\noldApi(x)\nline N\n",
+		["Resolved 1 conflict", "stripped erroneous 'f.ts:' prefix"],
+	],
+	[
+		"resolves per-id bulk directives",
+		TWO_BLOCKS,
+		"conflict://*",
+		"1: @ours\n2: @theirs\n",
+		"a-ours\nmiddle\nb-theirs\ntail\n",
+		["Resolved 2 conflicts"],
+	],
+	[
+		"strips copied line numbers that name no conflict",
+		TWO_WAY,
+		"conflict://*",
+		"42:cleanline\n",
+		"line 1\ncleanline\nline N\n",
+		["Resolved 1 conflict"],
+	],
+	// #1 and #2 are registered, but row 3 shows these are copied `LINE:` prefixes.
+	[
+		"strips copied rows that run past the registered ids",
+		TWO_BLOCKS,
+		"conflict://*",
+		"1:a\n2:b\n3:c",
+		"a\nb\nc\nmiddle\na\nb\nc\ntail\n",
+		["Resolved 2 conflicts"],
+	],
+	[
+		"resolves directives behind copied sparse line numbers",
+		TWO_BLOCKS,
+		"conflict://*",
+		"40:#1 = @ours\n45:#2 = @theirs",
+		"a-ours\nmiddle\nb-theirs\ntail\n",
+		["Resolved 2 conflicts"],
+	],
+	// No line is `<id>: @side`, so this is a uniform replacement, not a per-id block.
+	[
+		"treats pure-literal content as a uniform bulk write",
+		TWO_WAY,
+		"conflict://*",
+		"resolvedApi(x)\n",
+		"line 1\nresolvedApi(x)\nline N\n",
+		["Resolved 1 conflict"],
+	],
+	["expands `@both` to ours then theirs", TWO_WAY, "conflict://1", "@both", "line 1\noldApi(x)\nnewApi(x)\nline N\n"],
+	// A side with no lines must resolve to no lines: no blank line is left behind.
+	[
+		"splices no lines for a token on an empty side",
+		lines("line 1", "<<<<<<< HEAD", "added(x)", "=======", ">>>>>>> feature/x", "line N"),
+		"conflict://1",
+		"@theirs",
+		"line 1\nline N\n",
+	],
+	[
+		"splices no lines for a bulk token on empty sides",
+		EMPTY_SIDES,
+		"conflict://*",
+		"@theirs",
+		"middle\ntail\n",
+		["Resolved 2 conflicts"],
+	],
+	[
+		"keeps every line of an `@ours` side that ends like the context below",
+		SIDE_ENDS_LIKE_CONTEXT,
+		"conflict://1",
+		"@ours",
+		lines(
+			"globalThis.count=0;",
+			"globalThis.count++;",
+			"globalThis.count++;",
 			"",
-		].join("\n");
-		await Bun.write(filePath, content);
-		const session = createTestSession(tempDir);
-		const read = await getTool(session, "read");
-		const write = await getTool(session, "write");
+			"globalThis.count++;",
+			"",
+			"console.log(globalThis.count);",
+		),
+	],
+	[
+		"strips hashline display prefixes from replacement content",
+		TWO_WAY,
+		"conflict://1",
+		"[f.ts#1a2b]\n42:cleanline\n",
+		"line 1\ncleanline\nline N\n",
+		["auto-stripped hashline display prefixes"],
+	],
+	[
+		"keeps a UTF-8 byte-order mark",
+		`\uFEFF${TWO_WAY}`,
+		"conflict://1",
+		"@theirs",
+		"\uFEFFline 1\nnewApi(x)\nline N\n",
+	],
+];
 
-		await read.execute("read-echo", { path: "echo.ts" });
-		// The classic failure: the model pastes the whole resolved function,
-		// including the two lines that live below the marker block.
-		const result = await write.execute("write-echo", {
-			path: "conflict://1",
-			content: "\tours();\n\ttheirs();\n\tdone();\n}\n",
-		});
+/** `f.ts` holds `source` and is read whole; writing `content` to `uri` must fail with `error`. */
+type RejectCase = [name: string, source: string, uri: string, content: string, error: RegExp, hasEditTool?: boolean];
 
-		const text = getText(result);
-		expect(text).toContain("Resolved conflict #1");
-		expect(text).toContain("dropped 2 content line(s)");
-		expect(await Bun.file(filePath).text()).toBe(
-			["function f() {", "\tours();", "\ttheirs();", "\tdone();", "}", ""].join("\n"),
-		);
-	});
+const REJECT_CASES: RejectCase[] = [
+	["directives naming unknown ids", TWO_WAY, "conflict://*", "1: @ours\n7: @theirs", /unknown conflict id\(s\) #7/],
+	// Previously fell through to uniform bulk mode and pasted the raw directive text into every block.
+	[
+		"directives mixed with literal content",
+		TWO_BLOCKS,
+		"conflict://*",
+		"1: @ours\n2: combined line A\ncombined line B\n",
+		MALFORMED,
+	],
+	["a per-id value that is not an @side token", TWO_BLOCKS, "conflict://*", "1: @ours\n2: @mine", TOKENS_ONLY],
+	// Hashline stripping used to eat the `1:`/`2:` heads as line numbers and write `foo\nbar` into both blocks.
+	["an all-literal per-id block", TWO_BLOCKS, "conflict://*", "1: foo\n2: bar", TOKENS_ONLY],
+	[
+		"an all-literal per-id block without hashline mode",
+		TWO_BLOCKS,
+		"conflict://*",
+		"1: foo\n2: bar",
+		MALFORMED,
+		false,
+	],
+	[
+		"a per-id literal value over several lines",
+		TWO_BLOCKS,
+		"conflict://*",
+		"1: const x = 1;\n   const y = 2;\n2: bar",
+		MALFORMED,
+	],
+	[
+		"an all-literal per-id block behind sparse line numbers",
+		TWO_BLOCKS,
+		"conflict://*",
+		"40:#1 = literal\n45:#2 = literal",
+		MALFORMED,
+	],
+	["`@base` for a 2-way conflict", TWO_WAY, "conflict://1", "@base", /no base section/],
+	["scoped conflict URIs (read-only)", TWO_WAY, "conflict://1/theirs", "x", /read-only/],
+];
 
-	it("auto-recovers a `<file>:conflict://N` path and resolves the conflict", async () => {
-		const filePath = path.join(tempDir, "prefix.ts");
-		await Bun.write(filePath, TWO_WAY);
-		const session = createTestSession(tempDir);
-		const read = await getTool(session, "read");
-		const write = await getTool(session, "write");
-
-		await read.execute("read-prefix", { path: "prefix.ts" });
-		const result = await write.execute("write-prefix", {
-			// Malformed path mixing the `:conflicts` read selector with the
-			// `conflict://` scheme — the write tool MUST recover and resolve.
-			path: "prefix.ts:conflict://1",
-			content: "@theirs",
-		});
-
-		const text = getText(result);
-		expect(text).toContain("Resolved conflict #1");
-		expect(text).toContain("stripped erroneous 'prefix.ts:' prefix");
-		expect(await Bun.file(filePath).text()).toBe("line 1\nnewApi(x)\nline N\n");
-	});
-
-	it("auto-recovers a `<file>:conflict://*` path and bulk-resolves", async () => {
-		const filePath = path.join(tempDir, "bulk-prefix.ts");
-		await Bun.write(filePath, TWO_WAY);
-		const session = createTestSession(tempDir);
-		const read = await getTool(session, "read");
-		const write = await getTool(session, "write");
-
-		await read.execute("read-bulk-prefix", { path: "bulk-prefix.ts" });
-		const result = await write.execute("write-bulk-prefix", {
-			path: "bulk-prefix.ts:conflict://*",
-			content: "@ours",
-		});
-
-		const text = getText(result);
-		expect(text).toContain("Resolved 1 conflict");
-		expect(text).toContain("stripped erroneous 'bulk-prefix.ts:' prefix");
-		expect(await Bun.file(filePath).text()).toBe("line 1\noldApi(x)\nline N\n");
-	});
-
-	it("resolves per-id bulk directives in one call, leaving unlisted ids registered", async () => {
-		const filePath = path.join(tempDir, "directives.ts");
-		await Bun.write(filePath, TWO_BLOCKS);
-		const session = createTestSession(tempDir);
-		const read = await getTool(session, "read");
-		const write = await getTool(session, "write");
-
-		await read.execute("read-directives", { path: "directives.ts" });
-		const result = await write.execute("write-directives", {
-			path: "conflict://*",
-			content: "1: @ours\n2: @theirs\n",
-		});
-
-		const text = getText(result);
-		expect(text).toContain("Resolved 2 conflicts");
-		expect(await Bun.file(filePath).text()).toBe("a-ours\nmiddle\nb-theirs\ntail\n");
-		expect(session.conflictHistory?.get(1)).toBeUndefined();
-		expect(session.conflictHistory?.get(2)).toBeUndefined();
+describe("write resolves conflicts via conflict://N", () => {
+	it.each(WRITE_CASES)("%s", async (_name, source, uri, content, expected, says = []) => {
+		const { read, write, file, history } = await setup({ "f.ts": source });
+		await read("f.ts");
+		const text = await write(uri, content);
+		for (const part of says) expect(text).toContain(part);
+		if (!says.some(part => part.includes("dropped"))) expect(text).not.toContain("dropped");
+		expect(await file("f.ts")).toBe(expected);
+		// Resolved ids are invalidated.
+		expect(history()?.entries()).toHaveLength(0);
 	});
 
 	it("directive mode resolves a subset and reports the ids left registered", async () => {
-		const filePath = path.join(tempDir, "directives-subset.ts");
-		await Bun.write(filePath, TWO_BLOCKS);
-		const session = createTestSession(tempDir);
-		const read = await getTool(session, "read");
-		const write = await getTool(session, "write");
-
-		await read.execute("read-directives-subset", { path: "directives-subset.ts" });
-		const result = await write.execute("write-directives-subset", {
-			path: "conflict://*",
-			content: "2: @ours",
-		});
-
-		const text = getText(result);
+		const { read, write, file, history } = await setup({ "f.ts": TWO_BLOCKS });
+		await read("f.ts");
+		const text = await write("conflict://*", "2: @ours");
 		expect(text).toContain("Resolved 1 conflict");
 		expect(text).toContain("still registered (#1)");
-		expect(await Bun.file(filePath).text()).toBe(
-			["<<<<<<< A", "a-ours", "=======", "a-theirs", ">>>>>>> A", "middle", "b-ours", "tail", ""].join("\n"),
+		expect(await file("f.ts")).toBe(
+			lines("<<<<<<< A", "a-ours", "=======", "a-theirs", ">>>>>>> A", "middle", "b-ours", "tail"),
 		);
-		expect(session.conflictHistory?.get(1)).toBeDefined();
+		expect(
+			history()
+				?.entries()
+				.map(entry => entry.id),
+		).toEqual([1]);
 	});
 
-	it("rejects directives referencing unknown ids", async () => {
-		const filePath = path.join(tempDir, "directives-bad.ts");
-		await Bun.write(filePath, TWO_WAY);
-		const session = createTestSession(tempDir);
-		const read = await getTool(session, "read");
-		const write = await getTool(session, "write");
-
-		await read.execute("read-directives-bad", { path: "directives-bad.ts" });
-		const promise = write.execute("write-directives-bad", {
-			path: "conflict://*",
-			content: "1: @ours\n7: @theirs",
-		});
-		await expect(promise).rejects.toThrow(/unknown conflict id\(s\) #7/);
-	});
-
-	it("rejects a per-id block that mixes directives with literal content instead of leaking it", async () => {
-		const filePath = path.join(tempDir, "directives-mixed.ts");
-		await Bun.write(filePath, TWO_BLOCKS);
-		const original = await Bun.file(filePath).text();
-		const session = createTestSession(tempDir);
-		const read = await getTool(session, "read");
-		const write = await getTool(session, "write");
-
-		await read.execute("read-directives-mixed", { path: "directives-mixed.ts" });
-		// #1 picks a side, but #2 carries multi-line literal content. Previously this
-		// fell through to uniform bulk mode and pasted the raw directive text into
-		// every block while reporting success. It must now hard-fail.
-		const promise = write.execute("write-directives-mixed", {
-			path: "conflict://*",
-			content: "1: @ours\n2: combined line A\ncombined line B\n",
-		});
-		await expect(promise).rejects.toThrow(/Malformed `conflict:\/\/\*` per-id block/);
-		// File untouched — the markers are still present, nothing leaked.
-		expect(await Bun.file(filePath).text()).toBe(original);
-		// Ids stay registered for a corrected retry.
-		expect(session.conflictHistory?.get(1)).toBeDefined();
-		expect(session.conflictHistory?.get(2)).toBeDefined();
-	});
-
-	it("rejects a per-id line whose value is not a recognized @side token", async () => {
-		const filePath = path.join(tempDir, "directives-badtoken.ts");
-		await Bun.write(filePath, TWO_BLOCKS);
-		const session = createTestSession(tempDir);
-		const read = await getTool(session, "read");
-		const write = await getTool(session, "write");
-
-		await read.execute("read-directives-badtoken", { path: "directives-badtoken.ts" });
-		const promise = write.execute("write-directives-badtoken", {
-			path: "conflict://*",
-			content: "1: @ours\n2: @mine",
-		});
-		await expect(promise).rejects.toThrow(/only accepts the tokens @ours\/@theirs\/@base\/@both/);
-		expect(await Bun.file(filePath).text()).toBe(TWO_BLOCKS);
-	});
-
-	it("still treats pure-literal content as a uniform bulk write (no false directive rejection)", async () => {
-		const filePath = path.join(tempDir, "directives-literal.ts");
-		await Bun.write(filePath, TWO_WAY);
-		const session = createTestSession(tempDir);
-		const read = await getTool(session, "read");
-		const write = await getTool(session, "write");
-
-		await read.execute("read-directives-literal", { path: "directives-literal.ts" });
-		// No line is `<id>: @side`, so this is a uniform replacement, not a per-id block.
-		const result = await write.execute("write-directives-literal", {
-			path: "conflict://*",
-			content: "resolvedApi(x)\n",
-		});
-		expect(getText(result)).toContain("Resolved 1 conflict");
-		expect(await Bun.file(filePath).text()).toBe("line 1\nresolvedApi(x)\nline N\n");
-	});
+	it.each(REJECT_CASES)(
+		"rejects %s, leaving the file and ids as they were",
+		async (_name, source, uri, content, error, hasEditTool = true) => {
+			const { read, write, file, history } = await setup({ "f.ts": source }, hasEditTool ? {} : { hasEditTool });
+			await read("f.ts");
+			await expect(write(uri, content)).rejects.toThrow(error);
+			expect(await file("f.ts")).toBe(source);
+			expect(history()?.get(1)).toBeDefined();
+		},
+	);
 
 	it("can resolve two blocks in the same file by id, in either order", async () => {
-		const filePath = path.join(tempDir, "two.ts");
-		await Bun.write(filePath, TWO_BLOCKS);
-		const session = createTestSession(tempDir);
-		const read = await getTool(session, "read");
-		const write = await getTool(session, "write");
-
-		await read.execute("read-two", { path: "two.ts" });
-
-		// Resolve #2 (block B) first to confirm out-of-order works.
-		await write.execute("write-two-2", {
-			path: "conflict://2",
-			content: "B-resolved\n",
-		});
-		// #1 is still registered and points at unchanged lines (block B sits
-		// below block A so the splice does not move A). No re-read needed.
-		await write.execute("write-two-1", {
-			path: "conflict://1",
-			content: "A-resolved\n",
-		});
-
-		const after = await Bun.file(filePath).text();
-		expect(after).toBe("A-resolved\nmiddle\nB-resolved\ntail\n");
+		const { read, write, file } = await setup({ "two.ts": TWO_BLOCKS });
+		await read("two.ts");
+		// #1 still points at unchanged lines after #2 (below it) is spliced; no re-read needed.
+		await write("conflict://2", "B-resolved\n");
+		await write("conflict://1", "A-resolved\n");
+		expect(await file("two.ts")).toBe("A-resolved\nmiddle\nB-resolved\ntail\n");
 	});
 
-	it("expands `@both` to ours then theirs without re-typing either side", async () => {
-		const filePath = path.join(tempDir, "both.ts");
-		await Bun.write(filePath, TWO_WAY);
-		const session = createTestSession(tempDir);
-		const read = await getTool(session, "read");
-		const write = await getTool(session, "write");
-
-		await read.execute("read-both", { path: "both.ts" });
-		await write.execute("write-both", { path: "conflict://1", content: "@both" });
-
-		const after = await Bun.file(filePath).text();
-		expect(after).toBe("line 1\noldApi(x)\nnewApi(x)\nline N\n");
-	});
-
-	it("rejects `@base` for a 2-way conflict with a clear error", async () => {
-		const filePath = path.join(tempDir, "nobase.ts");
-		await Bun.write(filePath, TWO_WAY);
-		const session = createTestSession(tempDir);
-		const read = await getTool(session, "read");
-		const write = await getTool(session, "write");
-
-		await read.execute("read-nobase", { path: "nobase.ts" });
-		const promise = write.execute("write-nobase", { path: "conflict://1", content: "@base" });
-		await expect(promise).rejects.toThrow(/no base section/);
-		// File untouched.
-		expect(await Bun.file(filePath).text()).toBe(TWO_WAY);
-	});
-
-	it("errors clearly when the id is unknown", async () => {
-		const filePath = path.join(tempDir, "nope.ts");
-		await Bun.write(filePath, TWO_WAY);
-		const session = createTestSession(tempDir);
-		const write = await getTool(session, "write");
-
-		const promise = write.execute("write-nope", {
-			path: "conflict://99",
-			content: "x\n",
-		});
-		await expect(promise).rejects.toThrow(/Conflict #99 not found/);
-		// File untouched.
-		expect(await Bun.file(filePath).text()).toBe(TWO_WAY);
-	});
-
-	it("errors clearly when the URI itself is malformed", async () => {
-		const session = createTestSession(tempDir);
-		const write = await getTool(session, "write");
-
-		await expect(write.execute("write-bad-zero", { path: "conflict://0", content: "x" })).rejects.toThrow(
-			/Invalid conflict URI/,
-		);
-		await expect(write.execute("write-bad-neg", { path: "conflict://-1", content: "x" })).rejects.toThrow(
-			/Invalid conflict URI/,
-		);
-		await expect(write.execute("write-bad-frac", { path: "conflict://1.5", content: "x" })).rejects.toThrow(
-			/Invalid conflict URI/,
-		);
-	});
-
-	it("rejects scoped conflict URIs on write (read-only)", async () => {
-		const filePath = path.join(tempDir, "scoped.ts");
-		await Bun.write(filePath, TWO_WAY);
-		const session = createTestSession(tempDir);
-		const read = await getTool(session, "read");
-		const write = await getTool(session, "write");
-
-		await read.execute("read-scoped", { path: "scoped.ts" });
-		await expect(write.execute("write-scoped", { path: "conflict://1/theirs", content: "x" })).rejects.toThrow(
-			/read-only/,
-		);
-		// File untouched.
-		expect(await Bun.file(filePath).text()).toBe(TWO_WAY);
+	it("rejects unknown ids, malformed URIs, and a bulk write with nothing registered", async () => {
+		const { write, file } = await setup({ "nope.ts": TWO_WAY });
+		await expect(write("conflict://*", "@ours")).rejects.toThrow(/nothing to resolve/);
+		await expect(write("conflict://99", "x\n")).rejects.toThrow(/Conflict #99 not found/);
+		for (const uri of ["conflict://0", "conflict://-1", "conflict://1.5"]) {
+			await expect(write(uri, "x")).rejects.toThrow(/Invalid conflict URI/);
+		}
+		expect(await file("nope.ts")).toBe(TWO_WAY);
 	});
 
 	it("rejects stale resolutions when the file changed out of band", async () => {
-		const filePath = path.join(tempDir, "stale.ts");
-		await Bun.write(filePath, TWO_WAY);
-		const session = createTestSession(tempDir);
-		const read = await getTool(session, "read");
-		const write = await getTool(session, "write");
-
-		await read.execute("read-stale", { path: "stale.ts" });
+		const { read, write, file } = await setup({ "stale.ts": TWO_WAY });
+		await read("stale.ts");
 		// User resolves the conflict by hand outside the agent.
-		await Bun.write(filePath, "line 1\nresolved by hand\nline N\n");
-
-		const promise = write.execute("write-stale", {
-			path: "conflict://1",
-			content: "agent-pick\n",
-		});
-		await expect(promise).rejects.toThrow(/stale|outside the current file|no longer/i);
-		// File untouched by the failed write.
-		expect(await Bun.file(filePath).text()).toBe("line 1\nresolved by hand\nline N\n");
-	});
-
-	it("strips hashline display prefixes from replacement content when hashline mode is active", async () => {
-		const filePath = path.join(tempDir, "hashed.ts");
-		await Bun.write(filePath, TWO_WAY);
-		const session = createTestSession(tempDir);
-		const read = await getTool(session, "read");
-		const write = await getTool(session, "write");
-
-		await read.execute("read-hashed", { path: "hashed.ts" });
-		const result = await write.execute("write-hashed", {
-			path: "conflict://1",
-			content: "[hashed.ts#1a2b]\n42:cleanline\n",
-		});
-		expect(getText(result)).toContain("auto-stripped hashline display prefixes");
-		const after = await Bun.file(filePath).text();
-		expect(after).toBe("line 1\ncleanline\nline N\n");
-	});
-
-	it("`write conflict://*` bulk-resolves every registered conflict, per-entry token expansion", async () => {
-		const fileA = path.join(tempDir, "bulkA.ts");
-		const fileB = path.join(tempDir, "bulkB.ts");
-		await Bun.write(fileA, TWO_BLOCKS);
-		await Bun.write(fileB, TWO_WAY);
-		const session = createTestSession(tempDir);
-		const read = await getTool(session, "read");
-		const write = await getTool(session, "write");
-
-		await read.execute("read-bulk-A", { path: "bulkA.ts:conflicts" });
-		await read.execute("read-bulk-B", { path: "bulkB.ts:conflicts" });
-		// All 3 conflicts registered.
-		expect(session.conflictHistory?.entries()).toHaveLength(3);
-
-		const result = await write.execute("write-bulk", {
-			path: "conflict://*",
-			content: "@theirs",
-		});
-		const text = getText(result);
-		expect(text).toContain("Resolved 3 conflicts across 2 files");
-		expect(text).toContain("bulkA.ts: 2 conflicts");
-		expect(text).toContain("bulkB.ts: 1 conflict");
-
-		// Per-entry expansion: each block keeps its own theirs side.
-		expect(await Bun.file(fileA).text()).toBe("a-theirs\nmiddle\nb-theirs\ntail\n");
-		expect(await Bun.file(fileB).text()).toBe("line 1\nnewApi(x)\nline N\n");
-		// History cleared after bulk resolve.
-		expect(session.conflictHistory?.entries()).toHaveLength(0);
-	});
-
-	it("`write conflict://*` errors when no conflicts are registered", async () => {
-		const session = createTestSession(tempDir);
-		const write = await getTool(session, "write");
-		await expect(write.execute("write-bulk-empty", { path: "conflict://*", content: "@ours" })).rejects.toThrow(
-			/nothing to resolve/,
-		);
+		await Bun.write(path.join(tempDir, "stale.ts"), "line 1\nresolved by hand\nline N\n");
+		await expect(write("conflict://1", "agent-pick\n")).rejects.toThrow(/stale|outside the current file|no longer/i);
+		expect(await file("stale.ts")).toBe("line 1\nresolved by hand\nline N\n");
 	});
 
 	it("splice relocates when line numbers shift out of band", async () => {
-		const filePath = path.join(tempDir, "shift.ts");
-		await Bun.write(filePath, TWO_WAY);
-		const session = createTestSession(tempDir);
-		const read = await getTool(session, "read");
-		const write = await getTool(session, "write");
+		const { read, write, file } = await setup({ "shift.ts": TWO_WAY });
+		await read("shift.ts");
+		await Bun.write(path.join(tempDir, "shift.ts"), `// extra line\n// another extra\n${TWO_WAY}`);
+		expect(await write("conflict://1", "@theirs")).toContain("Resolved conflict #1");
+		expect(await file("shift.ts")).toBe("// extra line\n// another extra\nline 1\nnewApi(x)\nline N\n");
+	});
 
-		await read.execute("read-shift", { path: "shift.ts" });
-		// Out-of-band edit before the conflict block: shifts line numbers.
-		const shifted = await Bun.file(filePath).text();
-		await Bun.write(filePath, `// extra line\n// another extra\n${shifted}`);
+	/** Reads `name`, resolves `uri` with `@ours`, then applies a hashline edit under the pre-resolution tag. */
+	async function editAfterResolve(name: string, source: string, uri: string, edit: string) {
+		const { session, read, write, file } = await setup({ [name]: source });
+		const tag = new RegExp(`\\[${name.replace(".", "\\.")}#([0-9A-F]{4})\\]`).exec(await read(name))![1];
+		await write(uri, "@ours");
+		const result = getText(
+			await new EditTool(session, "hashline").execute("edit", { input: `[${name}#${tag}]\n${edit}` }),
+		);
+		return { result, after: await file(name) };
+	}
 
-		const result = await write.execute("write-shift", {
-			path: "conflict://1",
-			content: "@theirs",
-		});
-		expect(getText(result)).toContain("Resolved conflict #1");
-		const after = await Bun.file(filePath).text();
-		expect(after).toBe("// extra line\n// another extra\nline 1\nnewApi(x)\nline N\n");
+	it.each(["conflict://1", "conflict://*"])(
+		"an edit on the block's lines under the pre-%s tag is rejected as stale",
+		async uri => {
+			const { result, after } = await editAfterResolve("tagged.ts", TWO_WAY, uri, "PUT 3.=3:\n+oldApi(y)\n");
+			expect(result).toContain("file changed between read and edit");
+			expect(after).toBe("line 1\noldApi(x)\nline N\n");
+		},
+	);
+
+	it("an edit outside the block under the pre-resolution tag lands at its new position", async () => {
+		const source = lines(
+			"alpha line one",
+			"<<<<<<< HEAD",
+			"ours body",
+			"=======",
+			"theirs body",
+			">>>>>>> feat",
+			"omega line seven",
+			"zeta line eight",
+		);
+		const { result, after } = await editAfterResolve(
+			"notes.txt",
+			source,
+			"conflict://1",
+			"PUT 7.=7:\n+omega line changed\n",
+		);
+		expect(result).toContain("Recovered by remapping stale line anchors");
+		expect(after).toBe("alpha line one\nours body\nomega line changed\nzeta line eight\n");
+	});
+
+	it("`write conflict://*` bulk-resolves every registered conflict across files, per-entry token expansion", async () => {
+		const { read, write, file, history } = await setup({ "bulkA.ts": TWO_BLOCKS, "bulkB.ts": TWO_WAY });
+		await read("bulkA.ts:conflicts");
+		await read("bulkB.ts:conflicts");
+		expect(history()?.entries()).toHaveLength(3);
+
+		const text = await write("conflict://*", "@theirs");
+		expect(text).toContain("Resolved 3 conflicts across 2 files");
+		expect(text).toContain("bulkA.ts: 2 conflicts");
+		expect(text).toContain("bulkB.ts: 1 conflict");
+		expect(await file("bulkA.ts")).toBe("a-theirs\nmiddle\nb-theirs\ntail\n");
+		expect(await file("bulkB.ts")).toBe("line 1\nnewApi(x)\nline N\n");
+		expect(history()?.entries()).toHaveLength(0);
+	});
+
+	it("resolves conflicts starting on the BOM-prefixed first line, by id and in bulk, keeping the mark", async () => {
+		const { read, write, file, history } = await setup({ "bom.ts": `\uFEFF${TWO_BLOCKS}` });
+		await read("bom.ts:conflicts");
+		await write("conflict://1", "@theirs");
+		expect(await file("bom.ts")).toBe(
+			"\uFEFFa-theirs\nmiddle\n<<<<<<< B\nb-ours\n=======\nb-theirs\n>>>>>>> B\ntail\n",
+		);
+		expect(
+			history()
+				?.entries()
+				.map(entry => entry.id),
+		).toEqual([2]);
+
+		await write("conflict://2", "@ours");
+		expect(await file("bom.ts")).toBe("\uFEFFa-theirs\nmiddle\nb-ours\ntail\n");
+		expect(history()?.entries()).toHaveLength(0);
+
+		// Bulk resolution keeps the mark too.
+		await Bun.write(path.join(tempDir, "bulk.ts"), `\uFEFF${TWO_BLOCKS}`);
+		await read("bulk.ts:conflicts");
+		await write("conflict://*", "@ours");
+		expect(await file("bulk.ts")).toBe("\uFEFFa-ours\nmiddle\nb-ours\ntail\n");
 	});
 });

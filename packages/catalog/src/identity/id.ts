@@ -51,6 +51,13 @@ export function getLongestModelLikeIdSegment(modelId: string): string | undefine
 	return best;
 }
 
+/** Longest model-like segment after the id's last `/`; undefined for unscoped ids. Keys reference suffix aliases. */
+export function getScopedIdSuffixAlias(modelId: string): string | undefined {
+	const slashIndex = modelId.lastIndexOf("/");
+	if (slashIndex === -1) return undefined;
+	return getLongestModelLikeIdSegment(modelId.slice(slashIndex + 1));
+}
+
 function hasBracketAffixMarker(value: string): boolean {
 	for (let index = 0; index < value.length; index++) {
 		const code = value.charCodeAt(index);

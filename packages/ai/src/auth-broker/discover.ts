@@ -6,15 +6,19 @@
  */
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
+import { scheduler } from "node:timers/promises";
 import {
+	$env,
 	$envExact,
 	getAgentDbPath,
 	getAgentDir,
 	getAuthBrokerSnapshotCachePath,
 	getConfigRootDir,
 	isEnoent,
+	isRetryableStatus,
 	logger,
 	MAIN_CONFIG_FILENAMES,
+	parseFlag,
 } from "@oh-my-pi/pi-utils";
 import { YAML } from "bun";
 import {
@@ -25,9 +29,11 @@ import {
 	DEFAULT_USAGE_RESERVE_PCT,
 	SqliteAuthCredentialStore,
 } from "../auth-storage";
+import type { CredentialEncryption } from "../auth/sqlite-credential-store";
 import * as AIError from "../error";
-import { AuthBrokerClient, AuthBrokerError } from "./client";
-import { type AuthBrokerAccountPool, RemoteAuthCredentialStore } from "./remote-store";
+import { AuthBrokerClient, type FetchSnapshotResult } from "./client";
+import { HybridAuthCredentialStore } from "./hybrid-store";
+import { type AuthBrokerAccountPool, type AuthBrokerProviderPool, RemoteAuthCredentialStore } from "./remote-store";
 import { readAuthBrokerSnapshotCache, scheduleAuthBrokerSnapshotCacheWrite } from "./snapshot-cache";
 import { DEFAULT_SNAPSHOT_CACHE_TTL_MS, type SnapshotResponse } from "./types";
 
@@ -36,20 +42,53 @@ export interface AuthBrokerClientConfig {
 	token: string;
 }
 
-export interface ResolveAuthBrokerConfigOptions {
+/** Values from one already-loaded main config, before environment and command resolution. */
+export interface PersistedAuthSettings {
+	url?: string;
+	token?: string;
+	accountPolicies?: unknown;
+	usageReservePct?: unknown;
+	encrypt?: boolean;
+}
+
+interface AuthSettingsSource {
 	agentDir?: string;
+	/** A supplied snapshot, including an empty one, skips main config discovery. */
+	persistedSettings?: PersistedAuthSettings;
+}
+
+export interface ResolveAuthBrokerConfigOptions extends AuthSettingsSource {
 	configValueResolver?: (config: string) => Promise<string | undefined>;
 }
 
-export interface DiscoverAuthStorageOptions {
-	agentDir?: string;
-	configValueResolver?: (config: string) => Promise<string | undefined>;
+export interface DiscoverAuthStorageOptions extends ResolveAuthBrokerConfigOptions {
 	cachePath?: string;
 	sourceLabel?: string;
 	/** Programmatic pool for SDK hosts. Takes precedence over the environment file. */
 	accountPool?: AuthBrokerAccountPool;
 	accountPolicies?: AuthAccountPolicies;
 	authStorageOptions?: Omit<AuthStorageOptions, "accountPolicies" | "configValueResolver" | "sourceLabel">;
+	/**
+	 * Without a usable snapshot cache, retry a broker that is restarting or
+	 * briefly unreachable for up to 30 s (default `true`). A host with a user
+	 * waiting on it passes `false` to fail at once.
+	 */
+	retryUnreachableBroker?: boolean;
+	/**
+	 * Called after each failed attempt at the initial snapshot that startup will
+	 * retry, so a CLI can tell its user it is waiting on the broker.
+	 */
+	onBrokerRetry?: (retry: AuthBrokerStartupRetry) => void;
+}
+
+/** A failed attempt at the initial snapshot that startup retries. */
+export interface AuthBrokerStartupRetry {
+	url: string;
+	error: AIError.AuthBrokerError;
+	/** Wait before the next attempt. */
+	delayMs: number;
+	/** How long startup retries in total before failing. */
+	budgetMs: number;
 }
 
 /** Path to the local bearer token file. Created by `omp auth-broker token`. */
@@ -80,18 +119,18 @@ async function readTokenFile(): Promise<string | null> {
 	}
 }
 
-interface ConfigSnapshot {
-	url?: string;
-	token?: string;
-	accountPolicies?: unknown;
-	usageReservePct?: unknown;
+type ReadAuthSettings = () => Promise<PersistedAuthSettings>;
+
+function authSettingsReader({ agentDir, persistedSettings }: AuthSettingsSource): ReadAuthSettings {
+	let loaded = persistedSettings === undefined ? undefined : Promise.resolve(persistedSettings);
+	return () => (loaded ??= readConfigYaml(agentDir ?? getAgentDir()));
 }
 
 /**
  * Resolve a dotted config key (e.g. `auth.broker.url`) against a parsed YAML
  * record, accepting both nested form (`auth: { broker: { url } }`) and the
  * legacy flat literal-dot key (`"auth.broker.url": ...`). Nested wins when both
- * are present. Returns the value only when it is a string.
+ * are present.
  */
 function readDottedValue(record: Record<string, unknown>, dottedKey: string): unknown {
 	let current: unknown = record;
@@ -109,6 +148,18 @@ function readDottedString(record: Record<string, unknown>, dottedKey: string): s
 	return typeof value === "string" ? value : undefined;
 }
 
+/** Extract auth values with main-config precedence, not the effective Settings layer. */
+export function readPersistedAuthSettings(record: Readonly<Record<string, unknown>>): PersistedAuthSettings {
+	const encrypt = readDottedValue(record, "auth.encrypt");
+	return {
+		url: readDottedString(record, "auth.broker.url"),
+		token: readDottedString(record, "auth.broker.token"),
+		accountPolicies: readDottedValue(record, "auth.accountPolicies"),
+		usageReservePct: readDottedValue(record, "retry.usageReservePct"),
+		encrypt: typeof encrypt === "boolean" ? encrypt : undefined,
+	};
+}
+
 function parseAuthAccountPolicies(value: unknown): AuthAccountPolicies {
 	if (value === undefined) return [];
 	if (!Array.isArray(value)) {
@@ -122,7 +173,12 @@ function parseAuthAccountPolicies(value: unknown): AuthAccountPolicies {
 		}
 		const policy = entry as Record<string, unknown>;
 		const unknownPolicyFields = Object.keys(policy).filter(
-			key => key !== "provider" && key !== "account" && key !== "priority" && key !== "reservePct",
+			key =>
+				key !== "provider" &&
+				key !== "account" &&
+				key !== "priority" &&
+				key !== "reservePct" &&
+				key !== "reclaimAbovePct",
 		);
 		if (unknownPolicyFields.length > 0) {
 			throw new AIError.ConfigurationError(`${path} has unknown fields: ${unknownPolicyFields.join(", ")}`);
@@ -171,6 +227,12 @@ function parseAuthAccountPolicies(value: unknown): AuthAccountPolicies {
 		) {
 			throw new AIError.ConfigurationError(`${path}.reservePct must be between 0 and 100`);
 		}
+		if (
+			policy.reclaimAbovePct !== undefined &&
+			(typeof policy.reclaimAbovePct !== "number" || !Number.isFinite(policy.reclaimAbovePct))
+		) {
+			throw new AIError.ConfigurationError(`${path}.reclaimAbovePct must be a finite number`);
+		}
 
 		return {
 			provider,
@@ -182,6 +244,7 @@ function parseAuthAccountPolicies(value: unknown): AuthAccountPolicies {
 			},
 			...(typeof policy.priority === "number" ? { priority: policy.priority } : {}),
 			...(typeof policy.reservePct === "number" ? { reservePct: policy.reservePct } : {}),
+			...(typeof policy.reclaimAbovePct === "number" ? { reclaimAbovePct: policy.reclaimAbovePct } : {}),
 		};
 	});
 }
@@ -194,7 +257,7 @@ function parseUsageReservePct(value: unknown): number {
 	return reservePct;
 }
 
-async function readConfigYaml(agentDir: string): Promise<ConfigSnapshot> {
+async function readConfigYaml(agentDir: string): Promise<PersistedAuthSettings> {
 	for (const filename of MAIN_CONFIG_FILENAMES) {
 		const configPath = path.join(agentDir, filename);
 		let raw: string;
@@ -216,13 +279,7 @@ async function readConfigYaml(agentDir: string): Promise<ConfigSnapshot> {
 		if (typeof parsed !== "object" || Array.isArray(parsed)) {
 			throw new AIError.ConfigurationError(`${configPath} must contain a YAML object`);
 		}
-		const record = parsed as Record<string, unknown>;
-		return {
-			url: readDottedString(record, "auth.broker.url"),
-			token: readDottedString(record, "auth.broker.token"),
-			accountPolicies: readDottedValue(record, "auth.accountPolicies"),
-			usageReservePct: readDottedValue(record, "retry.usageReservePct"),
-		};
+		return readPersistedAuthSettings(parsed as Record<string, unknown>);
 	}
 	return {};
 }
@@ -232,25 +289,30 @@ export interface AuthAccountPolicyConfig {
 	defaultReservePct: number;
 }
 
-export interface LoadAuthAccountPolicyConfigOptions {
-	agentDir?: string;
+export interface LoadAuthAccountPolicyConfigOptions extends AuthSettingsSource {
 	accountPolicies?: unknown;
 	usageReservePct?: unknown;
 }
 
 /** Load and strictly validate account-selection policy configuration, with main-config fallback. */
-export async function loadAuthAccountPolicyConfig(
+export function loadAuthAccountPolicyConfig(
 	options: LoadAuthAccountPolicyConfigOptions = {},
 ): Promise<AuthAccountPolicyConfig> {
-	const agentDir = options.agentDir ?? getAgentDir();
-	const needsMainConfigFallback = options.accountPolicies === undefined || options.usageReservePct === undefined;
-	const snapshot = needsMainConfigFallback ? await readConfigYaml(agentDir) : undefined;
+	return resolveAccountPolicies(authSettingsReader(options), options.accountPolicies, options.usageReservePct);
+}
+
+async function resolveAccountPolicies(
+	readConfig: ReadAuthSettings,
+	accountPolicies: unknown,
+	usageReservePct: unknown,
+): Promise<AuthAccountPolicyConfig> {
+	const snapshot = accountPolicies === undefined || usageReservePct === undefined ? await readConfig() : undefined;
 	return {
 		accountPolicies: parseAuthAccountPolicies(
-			options.accountPolicies === undefined ? snapshot?.accountPolicies : options.accountPolicies,
+			accountPolicies === undefined ? snapshot?.accountPolicies : accountPolicies,
 		),
 		defaultReservePct: parseUsageReservePct(
-			options.usageReservePct === undefined ? snapshot?.usageReservePct : options.usageReservePct,
+			usageReservePct === undefined ? snapshot?.usageReservePct : usageReservePct,
 		),
 	};
 }
@@ -272,7 +334,7 @@ export async function loadAuthBrokerAccountPool(): Promise<AuthBrokerAccountPool
 		throw new AIError.ConfigurationError("OMP_AUTH_BROKER_ACCOUNT_POOL_FILE must contain a JSON object");
 	}
 
-	const accountPool = new Map<string, ReadonlySet<string>>();
+	const accountPool = new Map<string, ReadonlySet<string> | AuthBrokerProviderPool>();
 	for (const [provider, value] of Object.entries(parsed)) {
 		const normalizedProvider = provider.trim();
 		if (normalizedProvider.length === 0) {
@@ -283,28 +345,66 @@ export async function loadAuthBrokerAccountPool(): Promise<AuthBrokerAccountPool
 				"OMP_AUTH_BROKER_ACCOUNT_POOL_FILE contains a provider id with surrounding whitespace",
 			);
 		}
-		if (!Array.isArray(value)) {
-			throw new AIError.ConfigurationError(
-				`OMP_AUTH_BROKER_ACCOUNT_POOL_FILE entry for ${provider} must be an array of identity keys`,
-			);
-		}
-		const identities = new Set<string>();
-		for (const identity of value) {
-			if (typeof identity !== "string" || identity.length === 0) {
-				throw new AIError.ConfigurationError(
-					`OMP_AUTH_BROKER_ACCOUNT_POOL_FILE entry for ${provider} contains an invalid identity key`,
-				);
-			}
-			if (identity !== identity.trim()) {
-				throw new AIError.ConfigurationError(
-					`OMP_AUTH_BROKER_ACCOUNT_POOL_FILE entry for ${provider} contains an identity key with surrounding whitespace`,
-				);
-			}
-			identities.add(identity);
-		}
-		accountPool.set(provider, identities);
+		accountPool.set(provider, parseAccountPoolEntry(provider, value));
 	}
 	return accountPool;
+}
+
+/**
+ * One pool-file entry: an identity array (visible OAuth accounts, API keys
+ * kept), `true` (everything visible), `false` (nothing visible), or a rule
+ * object `{ "accounts"?: [...], "apiKeys"?: boolean }`.
+ */
+function parseAccountPoolEntry(provider: string, value: unknown): ReadonlySet<string> | AuthBrokerProviderPool {
+	if (Array.isArray(value)) return parseAccountPoolIdentities(provider, value);
+	if (value === true) return {};
+	if (value === false) return { accounts: new Set(), apiKeys: false };
+	if (value === null || typeof value !== "object") {
+		throw new AIError.ConfigurationError(
+			`OMP_AUTH_BROKER_ACCOUNT_POOL_FILE entry for ${provider} must be an array of identity keys, a boolean, or an object with "accounts"/"apiKeys"`,
+		);
+	}
+	const rule: { accounts?: ReadonlySet<string>; apiKeys?: boolean } = {};
+	for (const [key, field] of Object.entries(value)) {
+		if (key === "accounts") {
+			if (!Array.isArray(field)) {
+				throw new AIError.ConfigurationError(
+					`OMP_AUTH_BROKER_ACCOUNT_POOL_FILE entry for ${provider} has "accounts" that is not an array of identity keys`,
+				);
+			}
+			rule.accounts = parseAccountPoolIdentities(provider, field);
+		} else if (key === "apiKeys") {
+			if (typeof field !== "boolean") {
+				throw new AIError.ConfigurationError(
+					`OMP_AUTH_BROKER_ACCOUNT_POOL_FILE entry for ${provider} has "apiKeys" that is not a boolean`,
+				);
+			}
+			rule.apiKeys = field;
+		} else {
+			throw new AIError.ConfigurationError(
+				`OMP_AUTH_BROKER_ACCOUNT_POOL_FILE entry for ${provider} has unknown field ${JSON.stringify(key)}`,
+			);
+		}
+	}
+	return rule;
+}
+
+function parseAccountPoolIdentities(provider: string, value: unknown[]): Set<string> {
+	const identities = new Set<string>();
+	for (const identity of value) {
+		if (typeof identity !== "string" || identity.length === 0) {
+			throw new AIError.ConfigurationError(
+				`OMP_AUTH_BROKER_ACCOUNT_POOL_FILE entry for ${provider} contains an invalid identity key`,
+			);
+		}
+		if (identity !== identity.trim()) {
+			throw new AIError.ConfigurationError(
+				`OMP_AUTH_BROKER_ACCOUNT_POOL_FILE entry for ${provider} contains an identity key with surrounding whitespace`,
+			);
+		}
+		identities.add(identity);
+	}
+	return identities;
 }
 
 function resolveSnapshotTtlMs(): number {
@@ -319,42 +419,105 @@ function resolveSnapshotTtlMs(): number {
 }
 
 /**
+ * How long startup keeps retrying the initial snapshot when no cache can stand
+ * in, so a broker restart or a short network outage does not fail startup.
+ */
+const INITIAL_SNAPSHOT_RETRY_BUDGET_MS = 30_000;
+const INITIAL_SNAPSHOT_RETRY_INITIAL_DELAY_MS = 500;
+const INITIAL_SNAPSHOT_RETRY_MAX_DELAY_MS = 8_000;
+
+/** No HTTP answer, or one a restarting broker or its proxy gives (5xx, 408, 429). */
+function isTransientAuthBrokerError(error: unknown): error is AIError.AuthBrokerError {
+	return error instanceof AIError.AuthBrokerError && (error.status === undefined || isRetryableStatus(error.status));
+}
+
+interface InitialSnapshotOptions {
+	url: string;
+	/** Retry transient failures; without it the first failure throws. */
+	retry: boolean;
+	onRetry?: (retry: AuthBrokerStartupRetry) => void;
+}
+
+/**
+ * Fetch the snapshot a broker store opens with. With `retry`, transient
+ * failures are retried with exponential backoff under one
+ * {@link INITIAL_SNAPSHOT_RETRY_BUDGET_MS} deadline that also cancels a request
+ * in flight; a rejected token or any other definite answer fails at once.
+ */
+async function fetchInitialSnapshot(
+	client: AuthBrokerClient,
+	{ url, retry, onRetry }: InitialSnapshotOptions,
+): Promise<SnapshotResponse> {
+	const budget = retry ? AbortSignal.timeout(INITIAL_SNAPSHOT_RETRY_BUDGET_MS) : undefined;
+	let delayMs = INITIAL_SNAPSHOT_RETRY_INITIAL_DELAY_MS;
+	let lastError: AIError.AuthBrokerError | undefined;
+	for (;;) {
+		let result: FetchSnapshotResult;
+		try {
+			result = await client.fetchSnapshot({ signal: budget });
+		} catch (error) {
+			// The deadline cancelled this request: give up without reporting another retry.
+			const cause = budget?.aborted ? (lastError ?? error) : undefined;
+			if (cause instanceof AIError.AuthBrokerError) throw initialSnapshotRetriesSpent(cause);
+			if (!budget || !isTransientAuthBrokerError(error)) throw error;
+			lastError = error;
+			logger.warn("auth-broker initial snapshot failed; retrying", { error: error.message, delayMs });
+			onRetry?.({ url, error, delayMs, budgetMs: INITIAL_SNAPSHOT_RETRY_BUDGET_MS });
+			try {
+				await scheduler.wait(delayMs, { signal: budget });
+			} catch {
+				throw initialSnapshotRetriesSpent(lastError);
+			}
+			delayMs = Math.min(delayMs * 2, INITIAL_SNAPSHOT_RETRY_MAX_DELAY_MS);
+			continue;
+		}
+		if (result.status !== 200)
+			throw new AIError.AuthBrokerError("Auth broker returned no initial snapshot", { status: result.status });
+		return result.snapshot;
+	}
+}
+
+function initialSnapshotRetriesSpent(lastError: AIError.AuthBrokerError): AIError.AuthBrokerError {
+	return new AIError.AuthBrokerError(
+		`Auth broker gave no initial snapshot after retrying for ${INITIAL_SNAPSHOT_RETRY_BUDGET_MS / 1000}s: ${lastError.message}`,
+		{ status: lastError.status, body: lastError.body, cause: lastError },
+	);
+}
+
+/**
  * Resolve broker connection configuration using the same precedence as the TUI:
  *
  * 1. `OMP_AUTH_BROKER_URL` / `OMP_AUTH_BROKER_TOKEN` env vars.
- * 2. `auth.broker.url` / `auth.broker.token` in `<agentDir>/config.yml` or `<agentDir>/config.yaml`.
+ * 2. `auth.broker.url` / `auth.broker.token` from supplied main config or the main YAML file.
  * 3. `<config-root>/auth-broker.token` file (paired with a URL from env/config).
  *
  * Returns `null` when no broker URL is configured — callers should fall back to
  * the local SQLite store. Throws when a URL is configured but no token is
  * available, matching the TUI behavior.
  */
-export async function resolveAuthBrokerConfig(
+export function resolveAuthBrokerConfig(
 	options: ResolveAuthBrokerConfigOptions = {},
 ): Promise<AuthBrokerClientConfig | null> {
-	const agentDir = options.agentDir ?? getAgentDir();
-	const resolveConfig = options.configValueResolver ?? defaultResolveConfigValue;
+	return resolveBrokerConfig(authSettingsReader(options), options.configValueResolver);
+}
 
-	const envUrl = process.env.OMP_AUTH_BROKER_URL;
-	const envToken = process.env.OMP_AUTH_BROKER_TOKEN;
-
-	let url = envUrl && envUrl.length > 0 ? envUrl : undefined;
-	let configToken: string | undefined;
-	if (!url || !envToken) {
-		const fromConfig = await readConfigYaml(agentDir);
-		if (!url && fromConfig.url) {
-			const resolved = await resolveConfig(fromConfig.url);
-			if (resolved && resolved.length > 0) url = resolved;
-		}
-		if (fromConfig.token) {
-			const resolved = await resolveConfig(fromConfig.token);
-			if (resolved && resolved.length > 0) configToken = resolved;
-		}
+async function resolveBrokerConfig(
+	readConfig: ReadAuthSettings,
+	resolveConfig = defaultResolveConfigValue,
+): Promise<AuthBrokerClientConfig | null> {
+	let url = process.env.OMP_AUTH_BROKER_URL;
+	let token = process.env.OMP_AUTH_BROKER_TOKEN;
+	if (!url) {
+		const { url: configured } = await readConfig();
+		if (configured) url = await resolveConfig(configured);
 	}
 	if (!url) return null;
 
-	const token =
-		(envToken && envToken.length > 0 ? envToken : undefined) ?? configToken ?? (await readTokenFile()) ?? undefined;
+	if (!token) {
+		const { token: configured } = await readConfig();
+		if (configured) token = await resolveConfig(configured);
+		if (!token) token = (await readTokenFile()) ?? undefined;
+	}
 	if (!token) {
 		throw new AIError.MissingApiKeyError(
 			undefined,
@@ -365,14 +528,21 @@ export async function resolveAuthBrokerConfig(
 	return { url, token };
 }
 
-export interface OpenAuthCredentialStoreOptions {
+export interface OpenAuthCredentialStoreOptions extends AuthSettingsSource {
 	/** Broker to connect to; `null` opens the local SQLite store under `agentDir`. */
 	brokerConfig: AuthBrokerClientConfig | null;
-	agentDir?: string;
 	cachePath?: string;
 	sourceLabel?: string;
 	/** Programmatic pool for SDK hosts. Takes precedence over the environment file. */
 	accountPool?: AuthBrokerAccountPool;
+	/**
+	 * Without a usable cache, retry a broker that is restarting or briefly
+	 * unreachable for up to 30 s instead of failing on the first try. Startup
+	 * sets this; a runtime settings switch fails fast and keeps its current store.
+	 */
+	retryUnreachableBroker?: boolean;
+	/** Called after each failed attempt that {@link retryUnreachableBroker} retries. */
+	onBrokerRetry?: (retry: AuthBrokerStartupRetry) => void;
 }
 
 /** Credential store opened by {@link openAuthCredentialStore} plus its diagnostics label. */
@@ -383,12 +553,20 @@ export interface OpenedAuthCredentialStore {
 
 /**
  * Open the credential store {@link discoverAuthStorage} would use for
- * `brokerConfig`: the remote broker store (fails fast when the broker has no
- * usable snapshot) or the local SQLite store. Also feeds
+ * `brokerConfig`: the remote broker store (fails when the broker has no
+ * usable snapshot) wrapped in {@link HybridAuthCredentialStore}, which keeps
+ * logins the broker will not serve in the local `agent.db`; or the local SQLite
+ * store. Also feeds
  * {@link AuthStorage.replaceStore} when broker settings change at runtime.
  */
-export async function openAuthCredentialStore(
+export function openAuthCredentialStore(options: OpenAuthCredentialStoreOptions): Promise<OpenedAuthCredentialStore> {
+	return openCredentialStore(options, options.agentDir ?? getAgentDir(), authSettingsReader(options));
+}
+
+async function openCredentialStore(
 	options: OpenAuthCredentialStoreOptions,
+	agentDir: string,
+	readConfig: ReadAuthSettings,
 ): Promise<OpenedAuthCredentialStore> {
 	const brokerConfig = options.brokerConfig;
 	if (brokerConfig) {
@@ -430,12 +608,16 @@ export async function openAuthCredentialStore(
 			// No usable cache: block on the broker so a misconfigured/unreachable
 			// broker or revoked token fails startup with an actionable error
 			// (issue #8096) instead of yielding an empty credential store.
-			const initialResult = await client.fetchSnapshot();
-			if (initialResult.status !== 200)
-				throw new AuthBrokerError("Auth broker returned no initial snapshot", {
-					status: initialResult.status,
+			try {
+				initialSnapshot = await fetchInitialSnapshot(client, {
+					url: brokerConfig.url,
+					retry: options.retryUnreachableBroker === true,
+					onRetry: options.onBrokerRetry,
 				});
-			initialSnapshot = initialResult.snapshot;
+			} catch (error) {
+				if (!(error instanceof AIError.AuthBrokerError)) throw error;
+				throw new AuthBrokerStartupError(brokerConfig.url, error);
+			}
 			persist?.(initialSnapshot);
 		}
 		// Fresh cache: stale-while-revalidate. The store's constructor starts its
@@ -443,18 +625,50 @@ export async function openAuthCredentialStore(
 		// the current generation within one RTT without blocking startup on a
 		// broker round trip. A token revoked since the cache was written surfaces
 		// through that background path exactly like a mid-session revocation.
-		const store = new RemoteAuthCredentialStore({
+		// Opened before the broker store, whose constructor starts background sync that a failed open would leak.
+		const local = await openLocalStore(agentDir, readConfig);
+		const broker = new RemoteAuthCredentialStore({
 			client,
 			initialSnapshot,
 			onSnapshot: persist,
 			accountPool,
 		});
-		return { store, sourceLabel: options.sourceLabel ?? `broker ${brokerConfig.url}` };
+		return {
+			store: new HybridAuthCredentialStore({ broker, local }),
+			sourceLabel: options.sourceLabel ?? `broker ${brokerConfig.url}`,
+		};
 	}
 
-	const dbPath = getAgentDbPath(options.agentDir ?? getAgentDir());
-	const store = await SqliteAuthCredentialStore.open(dbPath);
-	return { store, sourceLabel: options.sourceLabel ?? `local ${dbPath}` };
+	const store = await openLocalStore(agentDir, readConfig);
+	return { store, sourceLabel: options.sourceLabel ?? `local ${getAgentDbPath(agentDir)}` };
+}
+
+/** Names the broker actually contacted, without resolving its configuration again on failure. */
+export class AuthBrokerStartupError extends AIError.AuthBrokerError {
+	constructor(
+		readonly url: string,
+		cause: AIError.AuthBrokerError,
+	) {
+		super(cause.message, { status: cause.status, body: cause.body, cause });
+	}
+}
+
+/**
+ * This machine's credential store, `<agentDir>/agent.db`. `OMP_AUTH_ENCRYPT`, else
+ * `auth.encrypt` in `<agentDir>/config.yml`, forces sealing new secrets under the
+ * OS-vault master key on, or off (unsealing those sealed earlier); unset, the
+ * store keeps its current mode (see {@link SqliteAuthCredentialStore.unlock}).
+ * In broker mode only the logins kept on this machine land here; the broker
+ * encrypts its own store.
+ */
+export function openLocalAuthCredentialStore(agentDir: string = getAgentDir()): Promise<SqliteAuthCredentialStore> {
+	return openLocalStore(agentDir, authSettingsReader({ agentDir }));
+}
+
+async function openLocalStore(agentDir: string, readConfig: ReadAuthSettings): Promise<SqliteAuthCredentialStore> {
+	const env = $env.OMP_AUTH_ENCRYPT;
+	const encrypt: CredentialEncryption = env ? parseFlag(env) : ((await readConfig()).encrypt ?? "auto");
+	return SqliteAuthCredentialStore.open(getAgentDbPath(agentDir), { encrypt });
 }
 
 /**
@@ -463,23 +677,26 @@ export async function openAuthCredentialStore(
  * for the TUI and the catalog generator.
  */
 export async function discoverAuthStorage(options: DiscoverAuthStorageOptions = {}): Promise<AuthStorage> {
+	return (await discoverAuthStorageWithConfig(options)).storage;
+}
+
+/** Open the storage and return the resolved broker to callers maintaining live settings. */
+export async function discoverAuthStorageWithConfig(
+	options: DiscoverAuthStorageOptions = {},
+): Promise<{ storage: AuthStorage; brokerConfig: AuthBrokerClientConfig | null }> {
 	const agentDir = options.agentDir ?? getAgentDir();
-	const brokerConfig = await resolveAuthBrokerConfig({
+	const readConfig = authSettingsReader({ agentDir, persistedSettings: options.persistedSettings });
+	const brokerConfig = await resolveBrokerConfig(readConfig, options.configValueResolver);
+	const { accountPolicies, defaultReservePct } = await resolveAccountPolicies(
+		readConfig,
+		options.accountPolicies,
+		options.authStorageOptions?.defaultReservePct,
+	);
+	const { store, sourceLabel } = await openCredentialStore(
+		{ ...options, brokerConfig, retryUnreachableBroker: options.retryUnreachableBroker ?? true },
 		agentDir,
-		configValueResolver: options.configValueResolver,
-	});
-	const { accountPolicies, defaultReservePct } = await loadAuthAccountPolicyConfig({
-		agentDir,
-		accountPolicies: options.accountPolicies,
-		usageReservePct: options.authStorageOptions?.defaultReservePct,
-	});
-	const { store, sourceLabel } = await openAuthCredentialStore({
-		brokerConfig,
-		agentDir,
-		cachePath: options.cachePath,
-		sourceLabel: options.sourceLabel,
-		accountPool: options.accountPool,
-	});
+		readConfig,
+	);
 	const storage = new AuthStorage(store, {
 		...options.authStorageOptions,
 		configValueResolver: options.configValueResolver,
@@ -488,5 +705,5 @@ export async function discoverAuthStorage(options: DiscoverAuthStorageOptions = 
 		defaultReservePct,
 	});
 	await storage.credentials.reload();
-	return storage;
+	return { storage, brokerConfig };
 }

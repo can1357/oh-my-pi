@@ -2,6 +2,9 @@ class "anthropic" {
 	namespace "anthropic" bounded=#true
 	bounded "anthropic"
 	bounded "claude"
+	// Databricks serving endpoints prefix the vendor id (`databricks-claude-opus-5-5`);
+	// bounded matchers are prefix-anchored, so `bounded "claude"` never sees them.
+	bounded "databricks-claude"
 
 	family "opus" glob="*opus*"
 	family "sonnet" glob="*sonnet*"

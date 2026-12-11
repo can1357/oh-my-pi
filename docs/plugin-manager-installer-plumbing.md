@@ -4,14 +4,9 @@ This document describes how `omp plugin` npm/git/link and marketplace operations
 
 ## Scope and architecture
 
-There are two plugin-management implementations in the codebase:
-
-1. **Active path used by CLI commands**: `PluginManager` (`src/extensibility/plugins/manager.ts`)
-2. **Legacy helper module**: installer functions (`src/extensibility/plugins/installer.ts`)
+Plugin management is implemented by `PluginManager` (`src/extensibility/plugins/manager.ts`).
 
 `omp plugin` npm/git/link actions go through `PluginManager`; marketplace actions go through `MarketplaceManager`. `install` classifies each target (`classifyInstallTarget` in `cli/classify-install-target.ts`): local paths route to `PluginManager.link()`, and `name@marketplace` routes to the marketplace manager only when the marketplace is configured. Scoped npm specs, common npm dist-tags, and version-like suffixes remain npm targets. Git and npm specs go to `PluginManager.install()`.
-
-`installer.ts` still documents important safety checks and filesystem behavior, but it is not the path used by `src/commands/plugin.ts` + `src/cli/plugin-cli.ts`.
 
 ## Lifecycle: from CLI invocation to runtime availability
 
@@ -37,7 +32,7 @@ omp plugin install name@marketplace / omp install name@marketplace
 
 - `src/commands/plugin.ts` defines command/flags and forwards to `runPluginCommand`.
 - `src/cli/plugin-cli.ts` maps npm/link subcommands to `PluginManager` methods:
-  - `install`, `uninstall`, `list`, `link`, `doctor`, `features`, `config`, `enable`, `disable`, and npm/git `upgrade`
+   - `install`, `uninstall`, `list`, `link`, `doctor`, `features`, `config`, `enable`, `disable`, and npm/git `upgrade`
 - `discover`, marketplace `upgrade`, and `marketplace ...` subcommands use `MarketplaceManager`.
 - `upgrade <package-name>` updates an npm/git plugin; a bare name matching one installed marketplace plugin resolves to that marketplace ID instead. Multiple marketplace matches require qualification. `upgrade` without a target upgrades outdated marketplace plugins only.
 
@@ -50,9 +45,9 @@ The plugin root contains:
 - `package.json` — dependency manifest used by `bun install`/`bun uninstall` for npm-installed plugins
 - `node_modules/` — installed npm packages plus link and marketplace-cache symlinks
 - `omp-plugins.lock.json` — runtime state for npm/link/marketplace plugins:
-  - enabled/disabled per plugin
-  - selected feature set per plugin
-  - persisted plugin settings
+   - enabled/disabled per plugin
+   - selected feature set per plugin
+   - persisted plugin settings
 
 Project-root resolution first walks upward for the nearest `.omp/`; only when none exists does it use the nearest `.git` anchor. Project runtime plugins live in `<anchor>/.omp/plugins/{node_modules,omp-plugins.lock.json}`. Explicit marketplace project installs can create `<cwd>/.omp/plugins/` when neither anchor exists (except when cwd is home). Enabled project packages shadow user packages with the same package name; disabled project packages do not. npm/git/link CLI operations remain user-scoped; their install handler warns and ignores `--scope`.
 
@@ -64,6 +59,7 @@ Marketplace installs add registry and cache state alongside those runtime entrie
 - user plugins data root `installed_plugins.json` (`~/.omp/plugins/installed_plugins.json` by default) — user-scoped marketplace installs
 - `<anchor>/.omp/plugins/installed_plugins.json` — project-scoped marketplace installs
 - user plugins data root `cache/{marketplaces,plugins}/` — cached catalogs and plugin directories
+- user plugins data root `project_registries.json` — project `installed_plugins.json` files whose installs link into the shared plugin cache; consulted before a cached plugin directory is deleted, so cleanup run outside a project does not remove a directory that project still uses
 - `<scope>/plugins/node_modules/<package>` — symlink to the cached plugin, allowing its `package.json` `omp.extensions` and tools to load
 - `<scope>/plugins/omp-plugins.lock.json` — enablement and feature state shared with the runtime plugin loader
 
@@ -79,7 +75,9 @@ Marketplace installs add registry and cache state alongside those runtime entrie
 - `pkg[a,b]` -> enable named features
 - `@scope/pkg@1.2.3[feat]` -> scoped + versioned package with explicit feature selection
 
-`PluginManager.install` also accepts git sources (validated by `validateGitSpec` instead of the npm regex): namespaced shorthands `github:user/repo[#ref]`, `gitlab:`, `bitbucket:`, `codeberg:`, `sourcehut:`/`srht:`, and full git URLs (`https://github.com/user/repo`, `git@github.com:user/repo`, `ssh://…`, `git+https://…`). Git specs do not encode the package name, so install diffs `plugins/package.json#dependencies` before/after `bun install` to resolve it.
+`PluginManager.install` also accepts git sources (validated by `validateGitSpec` instead of the npm regex): namespaced shorthands `github:user/repo[#ref]`, `gitlab:`, `bitbucket:`, `codeberg:`, `sourcehut:`/`srht:`, pi-style `git:github.com/user/repo` and `git:git@github.com:user/repo`, and full git URLs (`https://github.com/user/repo`, `git@github.com:user/repo`, `ssh://…`, `git+https://…`). Git specs do not encode the package name, so install diffs `plugins/package.json#dependencies` before/after `bun install` to resolve it.
+
+Pi-style `git:` GitHub sources are normalized to HTTPS or SSH URLs before calling bun, which otherwise treats `git` as the host. Other GitHub specs are forwarded unchanged. Non-GitHub `https://`/`ssh://` specs are passed to bun with a `git+` prefix (bun only auto-detects git for GitHub-hosted URLs, so without it the spec is misread as an npm tarball). Inline userinfo credentials (`https://user:token@host/group/repo.git`) are stripped from those `git+` specs: `bun install` persists the spec verbatim into `plugins/package.json` and `bun.lock`, and a long-lived repository token must not land in those user files. Private repositories authenticate via SSH, a git credential helper, or `.netrc` instead — bun honors all of them natively.
 
 `extractPackageName` strips an optional `npm:` prefix and version suffix for on-disk path lookup after install.
 
@@ -101,6 +99,8 @@ Implications:
 Malformed `package.json` JSON is a hard failure at read time; malformed manifest shape may fail later only when specific fields are consumed.
 
 ## Install/update flow (`PluginManager.install`)
+
+Every Bun package-manager call below (`install`, `update`, `uninstall`, `pm cache`) goes through `runBunCli` (`src/extensibility/plugins/bun-cli.ts`), which re-runs the current executable with `BUN_BE_BUN=1` rather than looking up `bun` on `PATH`. The standalone `omp` binary embeds Bun, so npm/Git plugin installs need no separately installed Bun; Git sources still need `git` on `PATH`.
 
 1. Parse feature bracket syntax from install spec.
 2. Validate the spec: git specs via `validateGitSpec`; npm specs against the package-name regex + shell-metacharacter denylist.
@@ -162,7 +162,7 @@ Behavior:
 6. Create a directory symlink (a junction on Windows).
 7. Add runtime lockfile entry enabled with default features (`null`).
 
-Caveat: `PluginManager.link` validates the package name but does not restrict the source to cwd as legacy `installer.ts` does. Relative paths resolve against manager cwd; tilde expansion is the shell/caller's responsibility.
+Caveat: `PluginManager.link` validates the package name but does not restrict the source to cwd. Relative paths resolve against manager cwd; tilde expansion is the shell/caller's responsibility.
 
 ## Runtime loading: from installed plugin to callable capabilities
 
@@ -203,7 +203,7 @@ Manifest entries may point to a file. Tool/hook/command directories require a di
 ## Current runtime wiring
 
 - Manifest-declared **tools** feed `discoverAndLoadCustomTools` through `getAllPluginToolPaths(cwd)`.
-- Manifest-declared **extensions** feed `discoverAndLoadExtensions` through `getAllPluginExtensionPaths(cwd)`.
+- Manifest-declared **extensions** feed `discoverAndLoadExtensions` through `listPackageExtensionModules()` (which `/extensions` also lists).
 - The `omp-plugins` capability provider separately scans conventional `skills/`, `hooks/pre|post/`, `tools/`, `commands/`, `rules/`, `prompts/`, and `.mcp.json`/`mcp.json` under enabled npm/link plugin roots. Task-agent discovery scans the same roots' `agents/`. Marketplace roots are excluded there and handled through `claude-plugins` plus marketplace task-agent discovery instead.
 - Packages whose root `plugin.json` targets Agent Plugins 1.0.0 use `agent-plugins` for portable `skills/` and root `mcp.json`, from both marketplace and extension-package roots. Legacy providers skip those two surfaces but can still load client-specific content from hybrid packages; fatally invalid standard manifests suppress legacy discovery.
 - Manifest hook/command path resolvers remain exported, but runtime hook/slash discovery uses the conventional capability-provider scans rather than `getAllPluginHookPaths()` or `getAllPluginCommandPaths()`.
@@ -244,10 +244,6 @@ This limits command-injection risk when invoking `bun install/uninstall`.
 - Manifest relative paths are joined against plugin package directory and only existence-checked.
 - The plugin package itself is trusted code once installed.
 
-## Legacy installer-only checks
-
-`installer.ts` restricts a linked source path to project cwd and applies its own package-name/path checks. `PluginManager.link` applies active package-name validation instead, but permits source paths outside cwd. The legacy cwd restriction is not on the CLI path.
-
 ## Failure, partial success, and rollback behavior
 
 The plugin manager is not transactional.
@@ -265,16 +261,16 @@ Operationally, `doctor --fix` can repair some drift (`bun install`, orphaned con
 ## Malformed/missing manifest behavior summary
 
 - Missing `omp`/`pi` field:
-  - install/list: tolerated (minimal manifest)
-  - runtime enabled-plugin discovery: skipped as non-plugin
+   - install/list: tolerated (minimal manifest)
+   - runtime enabled-plugin discovery: skipped as non-plugin
 - Unknown feature referenced by install spec or feature mutation: hard error with available feature list when the manifest declares a feature map; without a map, names can be retained without validation
 - Invalid or unreadable `plugin-overrides.json`: logged with its path and error, then ignored with fallback to the next project config path or `{}`. Missing files remain silent.
 - Missing tool/hook/command file paths referenced by manifest: silently ignored during resolver expansion; flagged as errors only by `doctor`
 
 ## Mode differences and precedence
 
-- `--dry-run` (install): returns a synthetic install result with no `bun install`, no network, and no lockfile/runtime-state writes (it still ensures the plugins `package.json` skeleton exists).
-- `--dry-run` for local link/install paths prints a preview without reading the package; marketplace install/uninstall previews perform local validation without mutation. Other actions do not necessarily consume this flag.
+- `--dry-run` (install): returns a synthetic install result with no `bun install`, no network, and no writes (not even the plugins `package.json` skeleton).
+- `--dry-run` for local link/install paths prints a preview without reading the package; marketplace install/uninstall previews perform local validation without mutation. Marketplace `upgrade --dry-run` reads only the registries, cached catalogs and local manifests: with no id it lists the outdated pairs `checkForUpdates` reports (what `upgradeAllPlugins` acts on); with an id it lists every scope `upgradePlugin`/`upgradePluginAcrossScopes` would force-reinstall, same or older catalog versions included (`previewUpgradePlugin`, which shares the scope resolution of those two methods and the `classifyVersionChange` rule of `checkForUpdates`). Other mutating actions (`marketplace add|remove|update`, `upgrade` of npm/git plugins, `enable`, `disable`, `features` changes, `config set|delete`, `doctor --fix`) reject `--dry-run` with exit code 1 before writing anything (npm/git `upgrade` first reports an unknown or linked plugin as the real command does); read-only actions ignore it.
 - `--json`: requested output formatting, not a transactional guarantee; marketplace mutation handlers do not all emit JSON.
 - Project overrides always take precedence over global lockfile for feature/settings view.
 - Effective enablement is `runtimeEnabled && !projectDisabled`.
@@ -284,7 +280,6 @@ Operationally, `doctor --fix` can repair some drift (`bun install`, orphaned con
 - [`src/commands/plugin.ts`](../packages/coding-agent/src/commands/plugin.ts) — CLI command declaration and flag mapping
 - [`src/cli/plugin-cli.ts`](../packages/coding-agent/src/cli/plugin-cli.ts) — action dispatch, user-facing command handlers
 - [`src/extensibility/plugins/manager.ts`](../packages/coding-agent/src/extensibility/plugins/manager.ts) — active install/remove/list/link/state/doctor implementation
-- [`src/extensibility/plugins/installer.ts`](../packages/coding-agent/src/extensibility/plugins/installer.ts) — legacy installer helpers and additional link safety checks
 - [`src/extensibility/plugins/loader.ts`](../packages/coding-agent/src/extensibility/plugins/loader.ts) — enabled-plugin discovery and manifest tool/hook/command/extension path resolution
 - [`src/extensibility/plugins/parser.ts`](../packages/coding-agent/src/extensibility/plugins/parser.ts) — install spec and package-name parsing helpers
 - [`src/extensibility/plugins/types.ts`](../packages/coding-agent/src/extensibility/plugins/types.ts) — manifest/runtime/override type contracts

@@ -1,12 +1,10 @@
+import { Database } from "bun:sqlite";
 import { afterEach, beforeEach, describe, expect, test, vi } from "bun:test";
-import * as fs from "node:fs/promises";
-import * as os from "node:os";
-import * as path from "node:path";
 import { type AuthAccountPolicies, AuthStorage, SqliteAuthCredentialStore } from "@oh-my-pi/pi-ai/auth-storage";
-import { removeWithRetries } from "../../utils/src/temp";
 
 const EMAIL = "dev@example.com";
 const POLICIES = [{ provider: "cursor", account: { email: EMAIL }, priority: -1 }] satisfies AuthAccountPolicies;
+const GET_ME_URL = "https://api2.cursor.sh/aiserver.v1.DashboardService/GetMe";
 
 function cursorAccessToken(label: string): string {
 	const claims = { sub: "github|user_1", exp: Math.floor(Date.now() / 1000) + 86_400, label };
@@ -31,7 +29,7 @@ function renewCursorSession(init: RequestInit | undefined, session: string | und
 function stubCursor(access: string, session?: string): void {
 	vi.spyOn(globalThis, "fetch").mockImplementation((async (input: string | URL | Request, init?: RequestInit) => {
 		const url = input instanceof Request ? input.url : String(input);
-		if (url === "https://cursor.com/api/auth/me") return Response.json({ sub: "user_1", email: EMAIL });
+		if (url === GET_ME_URL) return Response.json({ authId: "github|user_1", email: EMAIL });
 		if (url.startsWith("https://api2.cursor.sh/auth/poll?")) {
 			return Response.json({ accessToken: access, refreshToken: access });
 		}
@@ -40,202 +38,109 @@ function stubCursor(access: string, session?: string): void {
 	}) as typeof fetch);
 }
 
-let dir = "";
+let savedAccessToken: string | undefined;
+let store: SqliteAuthCredentialStore;
+const storages: AuthStorage[] = [];
 
-afterEach(async () => {
-	vi.restoreAllMocks();
-	if (dir) await removeWithRetries(dir);
-	dir = "";
+beforeEach(() => {
+	// An ambient token must not mask the stored row during keys.get().
+	savedAccessToken = Bun.env.CURSOR_ACCESS_TOKEN;
+	delete Bun.env.CURSOR_ACCESS_TOKEN;
+	store = new SqliteAuthCredentialStore(new Database(":memory:"));
 });
+
+afterEach(() => {
+	for (const storage of storages.splice(0)) storage.close();
+	store.close();
+	if (savedAccessToken === undefined) delete Bun.env.CURSOR_ACCESS_TOKEN;
+	else Bun.env.CURSOR_ACCESS_TOKEN = savedAccessToken;
+	vi.restoreAllMocks();
+});
+
+async function storage(policies?: AuthAccountPolicies) {
+	const auth = new AuthStorage(store, { accountPolicies: policies });
+	storages.push(auth);
+	await auth.credentials.reload();
+	return auth;
+}
+
+async function expiredSession({ email, label = "stale" }: { email?: string; label?: string } = {}) {
+	const stale = cursorAccessToken(label);
+	await store.upsertAuthCredential("cursor", {
+		type: "oauth",
+		access: stale,
+		refresh: stale,
+		expires: Date.now() - 1,
+		email,
+	});
+	return { stale, fresh: cursorAccessToken("fresh"), auth: await storage() };
+}
+
+const savedCredentials = () => store.listAuthCredentials("cursor").map(row => row.credential);
 
 describe("Cursor account email", () => {
 	test("a Cursor login stores the email an account policy selects", async () => {
-		dir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-cursor-login-"));
-		const store = await SqliteAuthCredentialStore.open(path.join(dir, "agent.db"));
-		const auth = new AuthStorage(store, { accountPolicies: POLICIES });
-		try {
-			vi.spyOn(Bun, "sleep").mockResolvedValue(undefined);
-			stubCursor(cursorAccessToken("login"));
-
-			await auth.oauth.login("cursor", { onAuth() {}, onPrompt: async () => "" });
-
-			expect(auth.oauth.accounts("cursor").map(account => account.email)).toEqual([EMAIL]);
-		} finally {
-			auth.close();
-			store.close();
-		}
+		const auth = await storage(POLICIES);
+		vi.spyOn(Bun, "sleep").mockResolvedValue(undefined);
+		stubCursor(cursorAccessToken("login"));
+		await auth.oauth.login("cursor", { onAuth() {}, onPrompt: async () => "" });
+		expect(auth.oauth.accounts("cursor").map(account => account.email)).toEqual([EMAIL]);
 	});
 
 	test("a Cursor login stored without an email gains it at the next token refresh", async () => {
-		dir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-cursor-refresh-"));
-		const store = await SqliteAuthCredentialStore.open(path.join(dir, "agent.db"));
-		const stale = cursorAccessToken("stale");
-		await store.upsertAuthCredential("cursor", {
-			type: "oauth",
-			access: stale,
-			refresh: stale,
-			expires: Date.now() - 1,
-		});
-		const auth = new AuthStorage(store);
-		const restarted = new AuthStorage(store, { accountPolicies: POLICIES });
-		try {
-			await auth.credentials.reload();
-			const fresh = cursorAccessToken("fresh");
-			stubCursor(fresh, stale);
-
-			expect(await auth.keys.get("cursor", "session")).toBe(fresh);
-
-			await restarted.credentials.reload();
-			expect(restarted.oauth.accounts("cursor").map(account => account.email)).toEqual([EMAIL]);
-		} finally {
-			auth.close();
-			restarted.close();
-			store.close();
-		}
+		const { auth, stale, fresh } = await expiredSession();
+		stubCursor(fresh, stale);
+		expect(await auth.keys.get("cursor", "session")).toBe(fresh);
+		const restarted = await storage(POLICIES);
+		expect(restarted.oauth.accounts("cursor").map(account => account.email)).toEqual([EMAIL]);
 	});
 
 	test("a stalled profile lookup still keeps the tokens a refresh minted", async () => {
-		dir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-cursor-stall-"));
-		const store = await SqliteAuthCredentialStore.open(path.join(dir, "agent.db"));
-		const stale = cursorAccessToken("stale");
-		await store.upsertAuthCredential("cursor", {
-			type: "oauth",
-			access: stale,
-			refresh: stale,
-			expires: Date.now() - 1,
-		});
-		const auth = new AuthStorage(store);
-		try {
-			await auth.credentials.reload();
-			const fresh = cursorAccessToken("fresh");
-			const profileDeadline = new AbortController();
-			vi.spyOn(AbortSignal, "timeout").mockReturnValue(profileDeadline.signal);
-			vi.spyOn(globalThis, "fetch").mockImplementation((async (
-				input: string | URL | Request,
-				init?: RequestInit,
-			) => {
-				const url = input instanceof Request ? input.url : String(input);
-				if (url === "https://api2.cursor.sh/oauth/token") return renewCursorSession(init, stale, fresh);
-				if (url !== "https://cursor.com/api/auth/me") throw new Error(`unexpected request: ${url}`);
-				// The profile never answers; only the lookup's own deadline ends it.
-				const { promise, reject } = Promise.withResolvers<Response>();
-				init?.signal?.addEventListener("abort", () => reject(init.signal?.reason), { once: true });
-				profileDeadline.abort();
-				return promise;
-			}) as typeof fetch);
-
-			expect(await auth.keys.get("cursor", "session")).toBe(fresh);
-		} finally {
-			auth.close();
-			store.close();
-		}
+		const { auth, stale, fresh } = await expiredSession();
+		const deadline = new AbortController();
+		vi.spyOn(AbortSignal, "timeout").mockReturnValue(deadline.signal);
+		vi.spyOn(globalThis, "fetch").mockImplementation((async (input, init) => {
+			const url = input instanceof Request ? input.url : String(input);
+			if (url === "https://api2.cursor.sh/oauth/token") return renewCursorSession(init, stale, fresh);
+			if (url !== GET_ME_URL) throw new Error(`unexpected request: ${url}`);
+			const { promise, reject } = Promise.withResolvers<Response>();
+			init?.signal?.addEventListener("abort", () => reject(init.signal?.reason), { once: true });
+			deadline.abort();
+			return promise;
+		}) as typeof fetch);
+		expect(await auth.keys.get("cursor", "session")).toBe(fresh);
 	});
 });
 
 describe("Cursor session refresh", () => {
-	// `keys.get` falls back to the environment, so an ambient Cursor token would mask the stored row.
-	let savedAccessToken: string | undefined;
-
-	beforeEach(() => {
-		savedAccessToken = process.env.CURSOR_ACCESS_TOKEN;
-		delete process.env.CURSOR_ACCESS_TOKEN;
-	});
-
-	afterEach(() => {
-		if (savedAccessToken === undefined) delete process.env.CURSOR_ACCESS_TOKEN;
-		else process.env.CURSOR_ACCESS_TOKEN = savedAccessToken;
-	});
-
-	async function storeExpiredSession(session: string): Promise<SqliteAuthCredentialStore> {
-		dir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-cursor-session-"));
-		const store = await SqliteAuthCredentialStore.open(path.join(dir, "agent.db"));
-		await store.upsertAuthCredential("cursor", {
-			type: "oauth",
-			access: session,
-			refresh: session,
-			expires: Date.now() - 1,
-			email: EMAIL,
-		});
-		return store;
-	}
-
-	test("an expired Cursor login renews its access token and keeps its refresh token", async () => {
-		const stale = cursorAccessToken("stale");
-		const store = await storeExpiredSession(stale);
-		const auth = new AuthStorage(store);
-		try {
-			await auth.credentials.reload();
-			const fresh = cursorAccessToken("fresh");
-			stubCursor(fresh, stale);
-
-			expect(await auth.keys.get("cursor", "session")).toBe(fresh);
-			expect(store.listAuthCredentials("cursor").map(row => row.credential)).toMatchObject([
-				{ type: "oauth", access: fresh, refresh: stale },
-			]);
-		} finally {
-			auth.close();
-			store.close();
-		}
-	});
-
-	test("a renewal that rotates the refresh token stores the rotated one", async () => {
-		const stale = cursorAccessToken("stale");
-		const store = await storeExpiredSession(stale);
-		const auth = new AuthStorage(store);
-		try {
-			await auth.credentials.reload();
-			const fresh = cursorAccessToken("fresh");
-			const rotated = cursorAccessToken("rotated");
+	test.each([false, true])("keeps the correct refresh token after renewal (rotated=%j)", async rotate => {
+		const { auth, stale, fresh } = await expiredSession({ email: EMAIL });
+		const refresh = rotate ? cursorAccessToken("rotated") : stale;
+		if (rotate) {
 			vi.spyOn(globalThis, "fetch").mockResolvedValue(
-				Response.json({ access_token: fresh, refresh_token: rotated, shouldLogout: false }),
+				Response.json({ access_token: fresh, refresh_token: refresh, shouldLogout: false }),
 			);
-
-			expect(await auth.keys.get("cursor", "session")).toBe(fresh);
-			expect(store.listAuthCredentials("cursor").map(row => row.credential)).toMatchObject([
-				{ type: "oauth", access: fresh, refresh: rotated },
-			]);
-		} finally {
-			auth.close();
-			store.close();
-		}
+		} else stubCursor(fresh, stale);
+		expect(await auth.keys.get("cursor", "session")).toBe(fresh);
+		expect(savedCredentials()).toMatchObject([{ type: "oauth", access: fresh, refresh }]);
 	});
 
 	test("a session Cursor signs out is disabled instead of stored without a token", async () => {
-		const store = await storeExpiredSession(cursorAccessToken("ended"));
-		const auth = new AuthStorage(store);
-		try {
-			await auth.credentials.reload();
-			stubCursor(cursorAccessToken("fresh"));
-
-			expect(await auth.keys.get("cursor", "session")).toBeUndefined();
-			expect(store.listAuthCredentials("cursor")).toEqual([]);
-			const causes = (await store.listDisabledCredentials("cursor")).map(row => row.cause);
-			expect(causes).toHaveLength(1);
-			expect(causes[0]).toContain("run /login cursor again");
-		} finally {
-			auth.close();
-			store.close();
-		}
+		const { auth, fresh } = await expiredSession({ email: EMAIL, label: "ended" });
+		stubCursor(fresh);
+		expect(await auth.keys.get("cursor", "session")).toBeUndefined();
+		expect(savedCredentials()).toEqual([]);
+		const causes = (await store.listDisabledCredentials("cursor")).map(row => row.cause);
+		expect(causes).toEqual([expect.stringContaining("run /login cursor again")]);
 	});
 
 	test("a renewal that returns no token keeps the stored session active", async () => {
-		const stale = cursorAccessToken("stale");
-		const store = await storeExpiredSession(stale);
-		const auth = new AuthStorage(store);
-		try {
-			await auth.credentials.reload();
-			vi.spyOn(globalThis, "fetch").mockResolvedValue(
-				Response.json({ access_token: "", id_token: "", shouldLogout: false }),
-			);
-
-			expect(await auth.keys.get("cursor", "session")).toBeUndefined();
-			expect(store.listAuthCredentials("cursor").map(row => row.credential)).toMatchObject([
-				{ type: "oauth", access: stale, refresh: stale },
-			]);
-			expect(await store.listDisabledCredentials("cursor")).toEqual([]);
-		} finally {
-			auth.close();
-			store.close();
-		}
+		const { auth, stale } = await expiredSession({ email: EMAIL });
+		vi.spyOn(globalThis, "fetch").mockResolvedValue(
+			Response.json({ access_token: "", id_token: "", shouldLogout: false }),
+		);
+		expect(await auth.keys.get("cursor", "session")).toBeUndefined();
+		expect(savedCredentials()).toMatchObject([{ type: "oauth", access: stale, refresh: stale }]);
+		expect(await store.listDisabledCredentials("cursor")).toEqual([]);
 	});
 });

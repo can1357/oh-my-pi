@@ -1,4 +1,4 @@
-import { renderJobsSection, renderFailedJobLogs, renderRunSection } from "@oh-my-pi/pi-tui/tools/github";
+import { renderJobsSection, renderFailedJobLogs, renderRunSection } from "./details/github";
 import { scheduler } from "node:timers/promises";
 import type { AgentToolResult, AgentToolUpdateCallback } from "@oh-my-pi/pi-agent-core";
 import { github } from "../utils/github";
@@ -9,7 +9,7 @@ import type {
 	GhRunWatchRunDetails,
 	GhRunWatchViewDetails,
 	GhToolDetails,
-} from "@oh-my-pi/pi-tui/tools/github";
+} from "./details/github";
 import {
 	buildTextResult,
 	formatRepoRef,
@@ -17,6 +17,7 @@ import {
 	githubRepoSlugEquals,
 	normalizeBlock,
 	normalizeOptionalString,
+	normalizeText,
 	parseRepoRef,
 	requireCurrentGitBranch,
 	requireCurrentGitHead,
@@ -25,20 +26,22 @@ import {
 	saveArtifactText,
 	tryResolveCurrentRepoFresh,
 } from "./gh-common";
-import { pushLine } from "@oh-my-pi/pi-tui/tools/gh-format";
-import { formatShortSha } from "@oh-my-pi/pi-tui/tools/gh-format";
+import { pushLine } from "./gh-format";
+import { formatShortSha } from "./gh-format";
 import type {
 	GhActionsJobApi,
 	GhActionsJobsResponse,
 	GhActionsRunApi,
 	GhActionsRunListResponse,
+	GhActionsStepApi,
 	GhBranchApiResponse,
 	GhRunReference,
 	GithubInput,
 } from "./gh-types";
-import type { GhFailedJobLog, GhRunJobSnapshot, GhRunSnapshot } from "@oh-my-pi/pi-tui/tools/github";
+import type { GhFailedJobLog, GhRunJobSnapshot, GhRunSnapshot, GhRunStepSnapshot } from "./details/github";
+import { truncateLineBytes } from "./streaming-output";
 import { throwIfAborted } from "./tool-errors";
-import { ToolError } from "@oh-my-pi/pi-tui/tools/tool-errors";
+import { ToolError } from "./tool-errors";
 
 export const RUN_WATCH_INTERVAL_DEFAULT = 3;
 export const RUN_WATCH_INTERVAL_SLOW = 15;
@@ -48,6 +51,7 @@ export const RUN_WATCH_MAX_POLL_FAILURES = 5;
 export const RUN_WATCH_GRACE_DEFAULT = 5;
 export const RUN_WATCH_TAIL_DEFAULT = 15;
 export const RUN_WATCH_TAIL_MAX = 200;
+const RUN_WATCH_LOG_ERROR_MAX_BYTES = 512;
 
 export const RUN_JOBS_PAGE_SIZE = 100;
 
@@ -95,6 +99,28 @@ export function parseRunReference(value: string | undefined): GhRunReference {
 	};
 }
 
+/** Trimmed GitHub timestamp, absent when unset: steps that have not run report Go's zero time (`0001-01-01T00:00:00Z`). */
+function normalizeGithubTimestamp(value: string | null | undefined): string | undefined {
+	const timestamp = normalizeOptionalString(value);
+	return timestamp !== undefined && (parseTimestampMs(timestamp) ?? 0) > 0 ? timestamp : undefined;
+}
+
+function normalizeRunStep(step: GhActionsStepApi): GhRunStepSnapshot | null {
+	const number = step.number;
+	if (typeof number !== "number" || !Number.isSafeInteger(number) || number < 1) {
+		return null;
+	}
+
+	return {
+		number,
+		name: normalizeOptionalString(step.name) ?? `step-${number}`,
+		status: normalizeOptionalString(step.status),
+		conclusion: normalizeOptionalString(step.conclusion),
+		startedAt: normalizeGithubTimestamp(step.started_at),
+		completedAt: normalizeGithubTimestamp(step.completed_at),
+	};
+}
+
 export function normalizeRunJob(job: GhActionsJobApi): GhRunJobSnapshot | null {
 	if (typeof job.id !== "number") {
 		return null;
@@ -105,9 +131,16 @@ export function normalizeRunJob(job: GhActionsJobApi): GhRunJobSnapshot | null {
 		name: normalizeOptionalString(job.name) ?? `job-${job.id}`,
 		status: normalizeOptionalString(job.status),
 		conclusion: normalizeOptionalString(job.conclusion),
-		startedAt: normalizeOptionalString(job.started_at),
-		completedAt: normalizeOptionalString(job.completed_at),
+		startedAt: normalizeGithubTimestamp(job.started_at),
+		completedAt: normalizeGithubTimestamp(job.completed_at),
 		url: normalizeOptionalString(job.html_url),
+		...(job.steps == null
+			? {}
+			: {
+					steps: job.steps
+						.map(step => normalizeRunStep(step))
+						.filter((step): step is GhRunStepSnapshot => step !== null),
+				}),
 	};
 }
 
@@ -199,6 +232,31 @@ export function isRateLimitedGhError(err: unknown): boolean {
 	return err instanceof ToolError && GH_RATE_LIMIT_ERROR_PATTERN.test(err.message);
 }
 
+/** Consecutive poll-failure budget of a CI watch: rate-limited polls back off and retry, anything else rethrows. */
+export class PollFailureBackoff {
+	#failures = 0;
+	readonly #signal: AbortSignal | undefined;
+
+	constructor(signal: AbortSignal | undefined) {
+		this.#signal = signal;
+	}
+
+	/** Rethrow `err` unless it is a rate limit within the failure budget; otherwise wait the slow interval to retry. */
+	async handle(err: unknown): Promise<void> {
+		if (this.#signal?.aborted) throw err;
+		this.#failures += 1;
+		if (!isRateLimitedGhError(err) || this.#failures > RUN_WATCH_MAX_POLL_FAILURES) throw err;
+		// Rate-limited: back off with the slow interval and retry instead of
+		// discarding the whole watch (and its accumulated context).
+		await scheduler.wait(RUN_WATCH_INTERVAL_SLOW * 1000, { signal: this.#signal });
+	}
+
+	/** A poll succeeded: the next failure starts a fresh budget. */
+	reset(): void {
+		this.#failures = 0;
+	}
+}
+
 export function parseTimestampMs(value: string | undefined): number | undefined {
 	if (!value) {
 		return undefined;
@@ -208,14 +266,22 @@ export function parseTimestampMs(value: string | undefined): number | undefined 
 	return Number.isNaN(timestamp) ? undefined : timestamp;
 }
 
-export function getJobDurationSeconds(job: GhRunJobSnapshot, observedAtMs: number): number | undefined {
-	const startedAtMs = parseTimestampMs(job.startedAt);
+function getDurationSeconds(
+	startedAt: string | undefined,
+	completedAt: string | undefined,
+	observedAtMs: number,
+): number | undefined {
+	const startedAtMs = parseTimestampMs(startedAt);
 	if (startedAtMs === undefined) {
 		return undefined;
 	}
 
-	const completedAtMs = parseTimestampMs(job.completedAt) ?? observedAtMs;
+	const completedAtMs = parseTimestampMs(completedAt) ?? observedAtMs;
 	return Math.max(0, Math.floor((completedAtMs - startedAtMs) / 1000));
+}
+
+export function getJobDurationSeconds(job: GhRunJobSnapshot, observedAtMs: number): number | undefined {
+	return getDurationSeconds(job.startedAt, job.completedAt, observedAtMs);
 }
 
 export function buildRunWatchJobDetails(job: GhRunJobSnapshot, observedAtMs: number): GhRunWatchJobDetails {
@@ -225,6 +291,17 @@ export function buildRunWatchJobDetails(job: GhRunJobSnapshot, observedAtMs: num
 		status: job.status,
 		conclusion: job.conclusion,
 		durationSeconds: getJobDurationSeconds(job, observedAtMs),
+		...(job.steps === undefined
+			? {}
+			: {
+					steps: job.steps.map(step => ({
+						number: step.number,
+						name: step.name,
+						status: step.status,
+						conclusion: step.conclusion,
+						durationSeconds: getDurationSeconds(step.startedAt, step.completedAt, observedAtMs),
+					})),
+				}),
 		url: job.url,
 	};
 }
@@ -251,7 +328,15 @@ export function buildFailedLogDetails(failedJobLogs: GhFailedJobLog[]): GhRunWat
 		conclusion: entry.job.conclusion,
 		tail: entry.tail,
 		available: entry.available,
+		unavailableReason: entry.unavailableReason,
 	}));
+}
+
+function failedJobLogsArtifactLabel(failedJobLogs: GhFailedJobLog[]): string {
+	if (!failedJobLogs.some(entry => entry.available && entry.full)) return "Failed-job log diagnostics";
+	return failedJobLogs.every(entry => entry.available && entry.full && !entry.truncated)
+		? "Full failed-job logs"
+		: "Partial failed-job logs";
 }
 
 export function formatRunWatchSnapshot(
@@ -651,19 +736,30 @@ export async function fetchFailedJobLogs(
 	const ref = parseRepoRef(repo);
 	return Promise.all(
 		failedJobs.map(async entry => {
-			const result = await github.run(
-				cwd,
-				["api", ...ghApiHostArgs(ref), `/repos/${ref.slug}/actions/jobs/${entry.job.id}/logs`],
-				signal,
-			);
+			const args = ["api", ...ghApiHostArgs(ref), `/repos/${ref.slug}/actions/jobs/${entry.job.id}/logs`];
+			let result = await github.run(cwd, [...args, "--allow-escape-sequences"], signal);
+			if (result.exitCode !== 0 && /^unknown flag: --allow-escape-sequences(?:\r?\n|$)/.test(result.stderr)) {
+				result = await github.run(cwd, args, signal);
+			}
 			const fullLog = result.exitCode === 0 ? normalizeBlock(result.stdout) : undefined;
 			const logTail = fullLog ? tailLogLines(fullLog, tail) : undefined;
+			const stderr = normalizeText(result.stderr);
+			const unavailableReason = fullLog
+				? undefined
+				: truncateLineBytes(
+						result.exitCode === 0
+							? "gh returned empty log content (exit code 0)."
+							: `gh failed with exit code ${result.exitCode}${stderr ? `: ${stderr}` : "."}`,
+						RUN_WATCH_LOG_ERROR_MAX_BYTES,
+					).text;
 			return {
 				run: entry.run,
 				job: entry.job,
 				full: fullLog,
 				tail: logTail,
 				available: Boolean(fullLog),
+				unavailableReason,
+				truncated: result.stdoutTruncated,
 			};
 		}),
 	);
@@ -689,15 +785,7 @@ export async function executeRunWatch(
 	// authenticated REST quota.
 	const currentIntervalSeconds = () =>
 		Date.now() - watchStartMs < RUN_WATCH_FAST_WINDOW_MS ? RUN_WATCH_INTERVAL_DEFAULT : RUN_WATCH_INTERVAL_SLOW;
-	let consecutivePollFailures = 0;
-	const handlePollError = async (err: unknown): Promise<void> => {
-		if (signal?.aborted) throw err;
-		consecutivePollFailures += 1;
-		if (!isRateLimitedGhError(err) || consecutivePollFailures > RUN_WATCH_MAX_POLL_FAILURES) throw err;
-		// Rate-limited: back off with the slow interval and retry instead of
-		// discarding the whole watch (and its accumulated context).
-		await scheduler.wait(RUN_WATCH_INTERVAL_SLOW * 1000, { signal });
-	};
+	const pollFailures = new PollFailureBackoff(signal);
 	if (runReference.runId !== undefined) {
 		const runId = runReference.runId;
 		let pollCount = 0;
@@ -710,10 +798,10 @@ export async function executeRunWatch(
 			try {
 				run = await fetchRunSnapshot(session.cwd, repo, runId, signal);
 			} catch (err) {
-				await handlePollError(err);
+				await pollFailures.handle(err);
 				continue;
 			}
-			consecutivePollFailures = 0;
+			pollFailures.reset();
 			const details = buildRunWatchDetails(repo, run, {
 				state: "watching",
 				pollCount,
@@ -774,14 +862,13 @@ export async function executeRunWatch(
 				});
 				const artifactId = await saveArtifactText(
 					session,
-					toolName,
 					formatRunWatchResult(repo, run, failedJobLogs, tail, { mode: "full" }),
 				);
 				return buildTextResult(
 					formatRunWatchResult(repo, run, failedJobLogs, tail),
 					run.url,
 					{ ...finalDetails, artifactId },
-					{ artifactId, artifactLabel: "Full failed-job logs" },
+					{ artifactId, artifactLabel: failedJobLogsArtifactLabel(failedJobLogs) },
 				);
 			}
 
@@ -820,6 +907,13 @@ export async function executeRunWatch(
 	}
 	let pollCount = 0;
 	let settledSuccessSignature: string | undefined;
+	/** Show the commit's runs with a note while the watch keeps waiting. */
+	const emitCommitNote = (runs: GhRunSnapshot[], note: string): void => {
+		onUpdate?.({
+			content: [{ type: "text", text: formatCommitRunWatchSnapshot(repo, headSha, branch, runs, pollCount, note) }],
+			details: buildCommitRunWatchDetails(repo, headSha, branch, runs, { state: "watching", pollCount, note }),
+		});
+	};
 	let everSawRuns = false;
 	const completedRunJobsCache = new Map<number, GhRunJobSnapshot[]>();
 
@@ -831,10 +925,10 @@ export async function executeRunWatch(
 		try {
 			runs = await fetchRunsForCommit(session.cwd, repo, headSha, signal, completedRunJobsCache);
 		} catch (err) {
-			await handlePollError(err);
+			await pollFailures.handle(err);
 			continue;
 		}
-		consecutivePollFailures = 0;
+		pollFailures.reset();
 		if (runs.length > 0) everSawRuns = true;
 		const details = buildCommitRunWatchDetails(repo, headSha, branch, runs, {
 			state: "watching",
@@ -850,19 +944,7 @@ export async function executeRunWatch(
 			let failedPairs = runs.flatMap(run => run.jobs.filter(isFailedJob).map(job => ({ run, job })));
 			if (graceSeconds > 0) {
 				const note = `Failure detected. Waiting ${graceSeconds}s to capture concurrent failures before fetching logs.`;
-				onUpdate?.({
-					content: [
-						{
-							type: "text",
-							text: formatCommitRunWatchSnapshot(repo, headSha, branch, runs, pollCount, note),
-						},
-					],
-					details: buildCommitRunWatchDetails(repo, headSha, branch, runs, {
-						state: "watching",
-						pollCount,
-						note,
-					}),
-				});
+				emitCommitNote(runs, note);
 				await scheduler.wait(graceSeconds * 1000, { signal });
 				try {
 					const refetched = await fetchRunsForCommit(session.cwd, repo, headSha, signal, completedRunJobsCache);
@@ -887,14 +969,13 @@ export async function executeRunWatch(
 			});
 			const artifactId = await saveArtifactText(
 				session,
-				toolName,
 				formatCommitRunWatchResult(repo, headSha, branch, runs, failedJobLogs, tail, { mode: "full" }),
 			);
 			return buildTextResult(
 				formatCommitRunWatchResult(repo, headSha, branch, runs, failedJobLogs, tail),
 				undefined,
 				{ ...finalDetails, artifactId },
-				{ artifactId, artifactLabel: "Full failed-job logs" },
+				{ artifactId, artifactLabel: failedJobLogsArtifactLabel(failedJobLogs) },
 			);
 		}
 
@@ -914,19 +995,7 @@ export async function executeRunWatch(
 			settledSuccessSignature = signature;
 			const confirmWaitSeconds = currentIntervalSeconds();
 			const note = `All known workflow runs completed successfully. Waiting ${confirmWaitSeconds}s to ensure no additional runs appear for this commit.`;
-			onUpdate?.({
-				content: [
-					{
-						type: "text",
-						text: formatCommitRunWatchSnapshot(repo, headSha, branch, runs, pollCount, note),
-					},
-				],
-				details: buildCommitRunWatchDetails(repo, headSha, branch, runs, {
-					state: "watching",
-					pollCount,
-					note,
-				}),
-			});
+			emitCommitNote(runs, note);
 			await scheduler.wait(confirmWaitSeconds * 1000, { signal });
 			continue;
 		}

@@ -2,8 +2,9 @@ import { Database } from "bun:sqlite";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import type { MnemopiOptions } from "@oh-my-pi/pi-mnemopi";
-import { getMemoriesDir, logger } from "@oh-my-pi/pi-utils";
+import { $envExact, getMemoriesDir, logger, withLoopPhase } from "@oh-my-pi/pi-utils";
 import type { Settings } from "../config/settings";
+import { expandTilde } from "../tools/path-utils";
 
 import {
 	cfgMnemopiAutoRecall,
@@ -11,9 +12,12 @@ import {
 	cfgMnemopiBank,
 	cfgMnemopiDbPath,
 	cfgMnemopiDebug,
+	cfgMnemopiDenseMinCosine,
 	cfgMnemopiEmbeddingApiKey,
 	cfgMnemopiEmbeddingApiUrl,
+	cfgMnemopiEmbeddingInputType,
 	cfgMnemopiEmbeddingModel,
+	cfgMnemopiEmbeddingQueryPrefix,
 	cfgMnemopiEmbeddingVariant,
 	cfgMnemopiEnhancedRecall,
 	cfgMnemopiInjectionTokenLimit,
@@ -37,7 +41,7 @@ export type MnemopiScoping = "global" | "per-project" | "per-project-tagged";
 
 export type MnemopiProviderOptions = Pick<
 	MnemopiOptions,
-	"noEmbeddings" | "embeddingModel" | "embeddingApiUrl" | "embeddingApiKey" | "llm" | "debug"
+	"noEmbeddings" | "embeddings" | "embeddingModel" | "embeddingApiUrl" | "embeddingApiKey" | "llm" | "debug"
 >;
 
 export interface MnemopiBackendConfig {
@@ -70,8 +74,9 @@ export function loadMnemopiConfig(settings: Settings, agentDir: string): Mnemopi
 	const configuredDbPath = cfgMnemopiDbPath.get(settings);
 	const cwd = settings.getCwd();
 	const scoping = cfgMnemopiScoping.get(settings);
+	// Separators only: `path.normalize` would also collapse `..`, which names another directory after a symlink.
 	const dbPath = configuredDbPath?.trim()
-		? configuredDbPath
+		? expandTilde(configuredDbPath.trim()).replaceAll("/", path.sep)
 		: path.join(getMemoriesDir(agentDir), "mnemopi", "mnemopi.db");
 	const scope = computeMnemopiBankScope(cfgMnemopiBank.get(settings), cwd, scoping);
 	const recallBanks =
@@ -109,19 +114,26 @@ export function loadMnemopiConfig(settings: Settings, agentDir: string): Mnemopi
 			debug: cfgMnemopiDebug.get(settings),
 			embeddingModel,
 			embeddingApiUrl: cfgMnemopiEmbeddingApiUrl.get(settings),
-			embeddingApiKey: cfgMnemopiEmbeddingApiKey.get(settings),
+			embeddingApiKey: resolveKeyReference(cfgMnemopiEmbeddingApiKey.get(settings)),
+			embeddings: {
+				// A blank prefix is unset; a set one keeps its whitespace (`query: `).
+				queryPrefix: cfgMnemopiEmbeddingQueryPrefix.get(settings) || undefined,
+				inputType: cfgMnemopiEmbeddingInputType.get(settings),
+				// Pass through as-is: mnemopi ignores a non-positive floor and falls back to the env or model default.
+				denseMinCosine: cfgMnemopiDenseMinCosine.get(settings),
+			},
 			llm:
 				llmMode === "remote"
 					? {
 							baseUrl: cfgMnemopiLlmBaseUrl.get(settings),
-							apiKey: cfgMnemopiLlmApiKey.get(settings),
+							apiKey: resolveKeyReference(cfgMnemopiLlmApiKey.get(settings)),
 							model: cfgMnemopiLlmModel.get(settings),
 						}
 					: false,
 		},
 		llmMode,
 		llmBaseUrl: cfgMnemopiLlmBaseUrl.get(settings),
-		llmApiKey: cfgMnemopiLlmApiKey.get(settings),
+		llmApiKey: resolveKeyReference(cfgMnemopiLlmApiKey.get(settings)),
 		llmModel: cfgMnemopiLlmModel.get(settings),
 	};
 }
@@ -230,51 +242,60 @@ export function extendRecallWithLegacyBanks(
 	dbPath: string,
 	cwd: string,
 ): readonly string[] {
-	const banksDir = path.join(path.dirname(dbPath), "banks");
-	const cwdAbs = path.resolve(cwd || ".");
-	let entries: fs.Dirent[];
-	try {
-		entries = fs.readdirSync(banksDir, { withFileTypes: true });
-	} catch {
-		return resolved;
-	}
-	const have = new Set(resolved);
-	const extras: string[] = [];
-	let scanned = 0;
-	for (const entry of entries) {
-		if (!entry.isDirectory() || have.has(entry.name)) continue;
-		if (scanned >= LEGACY_BANK_SCAN_LIMIT) break;
-		scanned++;
-		const candidate = path.join(banksDir, entry.name, "mnemopi.db");
-		if (bankOnlyHasCwd(candidate, cwdAbs)) extras.push(entry.name);
-	}
-	return extras.length === 0 ? resolved : [...resolved, ...extras];
+	return withLoopPhase("mnemopi.open", () => {
+		const banksDir = path.join(path.dirname(dbPath), "banks");
+		const cwdAbs = path.resolve(cwd || ".");
+		let entries: fs.Dirent[];
+		try {
+			entries = fs.readdirSync(banksDir, { withFileTypes: true });
+		} catch {
+			return resolved;
+		}
+		const have = new Set(resolved);
+		const extras: string[] = [];
+		let scanned = 0;
+		for (const entry of entries) {
+			if (!entry.isDirectory() || have.has(entry.name)) continue;
+			if (scanned >= LEGACY_BANK_SCAN_LIMIT) break;
+			scanned++;
+			const candidate = path.join(banksDir, entry.name, "mnemopi.db");
+			if (bankOnlyHasCwd(candidate, cwdAbs)) extras.push(entry.name);
+		}
+		return extras.length === 0 ? resolved : [...resolved, ...extras];
+	});
 }
 
 function bankOnlyHasCwd(dbPath: string, cwd: string): boolean {
-	let db: Database | undefined;
 	try {
-		db = new Database(dbPath, { readonly: true });
+		try {
+			return probeBankCwd(dbPath, cwd, true);
+		} catch (error) {
+			if (!(error instanceof Error) || !("code" in error) || error.code !== "SQLITE_CANTOPEN") throw error;
+			// Recreate missing WAL sidecars without ignoring concurrent WAL rows or
+			// creating a database that has disappeared since directory enumeration.
+			return probeBankCwd(dbPath, cwd, false);
+		}
+	} catch (error) {
+		logger.debug("Mnemopi: legacy bank probe failed", { dbPath, error: String(error) });
+		return false;
+	}
+}
+
+function probeBankCwd(dbPath: string, cwd: string, readonly: boolean): boolean {
+	const db = new Database(dbPath, readonly ? { readonly: true } : { readwrite: true, create: false });
+	try {
 		// "Safe" = no row with a different/missing cwd AND at least one matching row. Both probes stop at
 		// the first hit, and CASE skips the matching probe once an unsafe row disqualifies the bank.
-		const row = db
-			.prepare<{ safe: number }, [string]>(`
+		using statement = db.prepare<{ safe: number }, [string]>(`
 				SELECT CASE
 					WHEN EXISTS(SELECT 1 FROM working_memory WHERE json_extract(metadata_json, '$.cwd') IS NOT ?1) THEN 0
 					ELSE EXISTS(SELECT 1 FROM working_memory WHERE json_extract(metadata_json, '$.cwd') = ?1)
 				END AS safe
-			`)
-			.get(cwd);
+		`);
+		const row = statement.get(cwd);
 		return row?.safe === 1;
-	} catch (error) {
-		logger.debug("Mnemopi: legacy bank probe failed", { dbPath, error: String(error) });
-		return false;
 	} finally {
-		try {
-			db?.close();
-		} catch {
-			// nothing to do — read-only handle.
-		}
+		db.close();
 	}
 }
 
@@ -297,4 +318,10 @@ export function truncateApproxTokens(text: string, tokenLimit: number): string {
 	const maxChars = Math.max(0, tokenLimit * 4);
 	if (text.length <= maxChars) return text;
 	return `${text.slice(0, Math.max(0, maxChars - 1)).trimEnd()}…`;
+}
+
+/** Resolve an API key setting that names an environment variable, like `models.yml` `apiKey`; literals pass through. */
+function resolveKeyReference(value: string | undefined): string | undefined {
+	if (!value) return value;
+	return $envExact(value) || value;
 }

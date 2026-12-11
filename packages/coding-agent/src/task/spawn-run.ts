@@ -9,7 +9,10 @@
  * a run that advanced before adoption is not rendered as pending.
  */
 import type { AgentToolResult, AgentToolUpdateCallback } from "@oh-my-pi/pi-agent-core";
-import type { TaskToolDetails } from "@oh-my-pi/pi-tui/tools/task";
+import type { TaskToolDetails } from "./task-details";
+import { TextTap } from "../job-widgets/text-tap";
+import { TOOLS_SOURCE_ID } from "../job-widgets/types";
+import { TOOLS_SOURCE_LABEL } from "./widget-inputs";
 
 /** Wall-clock stamps a spawn reports to the executor: call time and permit time. */
 export interface SpawnLaunchTiming {
@@ -29,6 +32,8 @@ export interface SpawnRunBody {
 	timing: SpawnLaunchTiming;
 	onUpdate: AgentToolUpdateCallback<TaskToolDetails>;
 	onArtifactsRetained: (cleanup: () => Promise<void>) => void;
+	/** The run's {@link SpawnRun.tools} tap. */
+	tools: TextTap;
 }
 
 /** Launch-time identity an adopter checks: the pre-claimed agent id and whether the run is job-detached. */
@@ -51,17 +56,28 @@ export class SpawnRun {
 	#onArtifactsRetained: ((cleanup: () => Promise<void>) => void) | undefined;
 	#retainedCleanup: (() => Promise<void>) | undefined;
 	#discarded = false;
+	readonly #retire: (() => Promise<void>) | undefined;
+	/**
+	 * The subagent's finished tool calls with their results, as the `tools`
+	 * source of its job widget; closed once the run settles.
+	 */
+	readonly tools = new TextTap(TOOLS_SOURCE_ID, TOOLS_SOURCE_LABEL);
 	/** Resolves once the permit is held; rejects with the acquire error when aborted first. */
 	readonly started: Promise<SpawnLaunchTiming>;
 	/** The run's payload; rejects only when `started` does. */
 	readonly result: Promise<AgentToolResult<TaskToolDetails>>;
 
-	/** Acquire a permit, then run `body` and release the permit when it settles. */
+	/**
+	 * Acquire a permit, then run `body` and release the permit when it settles.
+	 * `retire` kills the agent a discarded run registered, once that run settles.
+	 */
 	constructor(
 		permit: SpawnPermit,
 		body: (run: SpawnRunBody) => Promise<AgentToolResult<TaskToolDetails>>,
 		readonly identity: SpawnIdentity,
+		retire?: () => Promise<void>,
 	) {
+		this.#retire = retire;
 		const invokedAt = Date.now();
 		this.started = permit.acquire(this.#controller.signal).then(() => ({ invokedAt, acquiredAt: Date.now() }));
 		this.result = this.started.then(async timing => {
@@ -78,13 +94,17 @@ export class SpawnRun {
 						else if (this.#discarded) void cleanup();
 						else this.#retainedCleanup = cleanup;
 					},
+					tools: this.tools,
 				});
 			} finally {
 				permit.release();
 			}
 		});
-		// Owners await these only after adoption; a discarded run is never awaited.
-		void this.result.catch(() => undefined);
+		// Close the tap once the run settles. The rejection handler also keeps an
+		// unadopted run quiet: owners await `result` only after adoption, and a
+		// discarded run is never awaited.
+		const closeTools = () => this.tools.close();
+		void this.result.then(closeTools, closeTools);
 	}
 
 	/** Bind the adopting owner: its abort cancels the run, and buffered progress/artifacts flush to it. */
@@ -110,12 +130,19 @@ export class SpawnRun {
 		}
 	}
 
-	/** Abort an unadopted run and drop anything it retained; nothing ever consumes its result. */
+	/**
+	 * Abort an unadopted run, drop anything it retained, and retire its agent
+	 * once the run settles: nothing ever consumes its result, so the agent must
+	 * not stay behind as a resumable (later `parked`) agent nobody reports on.
+	 */
 	discard(reason: string): void {
+		if (this.#discarded) return;
 		this.#discarded = true;
 		this.#controller.abort(new Error(reason));
 		const retained = this.#retainedCleanup;
 		this.#retainedCleanup = undefined;
 		if (retained) void retained();
+		const retire = this.#retire;
+		if (retire) void this.result.then(retire, retire);
 	}
 }

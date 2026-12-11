@@ -1,5 +1,7 @@
 import { sanitizeText } from "@oh-my-pi/pi-utils";
-import { replaceTabs, shortenPath, TRUNCATE_LENGTHS, truncateToWidth } from "@oh-my-pi/pi-tui/render/render-utils";
+import { replaceTabs, truncateToWidth } from "../utils/text-width";
+import { shortenPath, TRUNCATE_LENGTHS } from "../utils/render-utils";
+import type { SessionContinuation } from "../session/session-listing";
 import type { SessionPersistenceNotice } from "../session/session-manager";
 
 /**
@@ -25,6 +27,27 @@ export function formatPersistenceDurabilityFailure(message: string): string {
 }
 
 /**
+ * Write one persistence diagnostic line to stderr and resolve once it is handed off: `process.stderr.write` is
+ * fire-and-forget, so a line buffered behind a backpressured pipe would otherwise be lost when the process exits.
+ * Rejects when the write itself throws (EPIPE).
+ */
+export async function writeStderrLineFlushed(line: string): Promise<void> {
+	if (process.stderr.write(`${line}\n`)) return;
+	const { promise, resolve } = Promise.withResolvers<void>();
+	// A closed stream never emits `drain`; resolve on error/close too so an undeliverable line cannot strand the caller.
+	const settle = (): void => {
+		process.stderr.off("drain", settle);
+		process.stderr.off("error", settle);
+		process.stderr.off("close", settle);
+		resolve();
+	};
+	process.stderr.on("drain", settle);
+	process.stderr.on("error", settle);
+	process.stderr.on("close", settle);
+	await promise;
+}
+
+/**
  * A {@link SessionPersistenceNotice}: saving continues, so this claims no
  * failure. Not truncated, because the notice names the session files the user
  * may need to find.
@@ -43,6 +66,28 @@ export function formatPersistenceNotice(notice: SessionPersistenceNotice): strin
 		case "contested":
 			message = `Another program kept writing to session ${from}; it is left to that writer and this session now saves to ${to}.`;
 			break;
+	}
+	return replaceTabs(sanitizeText(message)).replace(/[\r\n]+/g, " ");
+}
+
+/**
+ * Resume of a session file whose conversation went on in another file (see
+ * {@link SessionContinuation}). Names both files, so the user sees that the
+ * file they asked for was not the one opened.
+ */
+export function formatSessionContinuationNotice(continuation: SessionContinuation): string {
+	const from = shortenPath(continuation.from);
+	const to = shortenPath(continuation.session.path);
+	// A session moves off its file for every SessionPersistenceNotice reason, not only another process's hold.
+	let message: string;
+	if (continuation.relation === "earlier") {
+		message = `Session ${to}, which ${from} continues, has the newest turn of their conversation; resuming ${to}.`;
+	} else if (continuation.relation === "other") {
+		message = `Session ${to}, another copy of the conversation in ${from}, has its newest turn; resuming ${to}.`;
+	} else if (continuation.copies > 2) {
+		message = `Session ${from} went on in ${continuation.copies - 1} other files; resuming the one with the newest turn, ${to}.`;
+	} else {
+		message = `Session ${from} went on in ${to}; resuming ${to}.`;
 	}
 	return replaceTabs(sanitizeText(message)).replace(/[\r\n]+/g, " ");
 }

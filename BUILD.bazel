@@ -14,41 +14,39 @@ exports_files([
     "rustfmt.toml",
 ])
 _ADDONS = {
-    "linux-x64-baseline": ("//bazel/platforms:linux-x64-baseline", "pi_natives.linux-x64-baseline.node"),
-    "linux-x64-modern": ("//bazel/platforms:linux-x64-modern", "pi_natives.linux-x64-modern.node"),
+    "linux-x64": ("//bazel/platforms:linux-x64", "pi_natives.linux-x64.node"),
     "linux-arm64": ("//bazel/platforms:linux-arm64", "pi_natives.linux-arm64.node"),
-    "linux-musl-x64-baseline": ("//bazel/platforms:linux-musl-x64-baseline", "pi_natives.linux-x64-baseline.node"),
+    "linux-musl-x64": ("//bazel/platforms:linux-musl-x64", "pi_natives.linux-x64.node"),
     "linux-musl-arm64": ("//bazel/platforms:linux-musl-arm64", "pi_natives.linux-arm64.node"),
-    "darwin-x64-baseline": ("//bazel/platforms:darwin-x64-baseline", "pi_natives.darwin-x64-baseline.node"),
+    "darwin-x64": ("//bazel/platforms:darwin-x64", "pi_natives.darwin-x64.node"),
     "darwin-arm64": ("//bazel/platforms:darwin-arm64", "pi_natives.darwin-arm64.node"),
-    "win32-x64-baseline": ("//bazel/platforms:win32-x64-baseline", "pi_natives.win32-x64-baseline.node"),
+    "win32-x64": ("//bazel/platforms:win32-x64", "pi_natives.win32-x64.node"),
     "win32-arm64": ("//bazel/platforms:win32-arm64", "pi_natives.win32-arm64.node"),
 }
 
 [
     native_addon(
         name = "natives-" + target,
-        lib = "//crates/pi-natives:pi_natives",
+        lib = "//crates/natives:pi_natives",
         out = out,
         platform = platform,
     )
     for target, (platform, out) in _ADDONS.items()
 ]
 
-# Every shipped addon. Linux hosts (the omp-kata pods) build all of them: the
+# Every shipped addon. Linux hosts (the vmon CI runners) build all of them: the
 # zig, msvc and darwin cross toolchains all run there.
 filegroup(
     name = "natives-all",
     srcs = [
         ":natives-darwin-arm64",
-        ":natives-darwin-x64-baseline",
+        ":natives-darwin-x64",
         ":natives-linux-arm64",
         ":natives-linux-musl-arm64",
-        ":natives-linux-musl-x64-baseline",
-        ":natives-linux-x64-baseline",
-        ":natives-linux-x64-modern",
+        ":natives-linux-musl-x64",
+        ":natives-linux-x64",
         ":natives-win32-arm64",
-        ":natives-win32-x64-baseline",
+        ":natives-win32-x64",
     ],
 )
 
@@ -56,6 +54,6 @@ filegroup(
     name = "natives-darwin-all",
     srcs = [
         ":natives-darwin-arm64",
-        ":natives-darwin-x64-baseline",
+        ":natives-darwin-x64",
     ],
 )

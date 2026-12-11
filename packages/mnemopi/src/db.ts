@@ -95,6 +95,10 @@ export function enablePragmas(db: Database, path?: DatabasePath, pageSize?: Sqli
 	if (path !== ":memory:") {
 		applyPageSize(db, path ?? dbPath(), pageSize);
 		db.exec("PRAGMA journal_mode=WAL");
+		// WAL keeps every commit across a process crash without syncing it. NORMAL syncs the WAL only
+		// when a new WAL starts and at checkpoints (the default FULL synced it on every commit), as
+		// omp's other stores do. A power loss can drop the newest commits, never corrupt the bank.
+		db.exec("PRAGMA synchronous=NORMAL");
 	}
 }
 
@@ -108,9 +112,27 @@ export function loadExtensions(db: Database, extensions: string | readonly strin
 	}
 }
 
+/** Opens a deferred transaction this helper owns and marks `db` as inside it. */
+function beginOwnedTransaction(db: TxDatabase): TxState {
+	db.exec("BEGIN DEFERRED");
+	const state = { depth: 1 };
+	db[TX_STATE] = state;
+	return state;
+}
+
+/** Rolls back an owned transaction, keeping the caller's error when SQLite already ended it. */
+function rollbackOwnedTransaction(db: Database, state: TxState): void {
+	state.depth = 0;
+	try {
+		db.exec("ROLLBACK");
+	} catch {
+		// Preserve the original error; rollback can fail if SQLite already closed the transaction.
+	}
+}
+
 export function transaction<T>(db: Database, fn: () => T): T {
 	const txDb = db as TxDatabase;
-	let state = txDb[TX_STATE];
+	const state = txDb[TX_STATE];
 	if (state !== undefined && state.depth > 0) {
 		state.depth++;
 		try {
@@ -119,57 +141,17 @@ export function transaction<T>(db: Database, fn: () => T): T {
 			state.depth--;
 		}
 	}
-
-	state = { depth: 1 };
-	txDb[TX_STATE] = state;
-	db.exec("BEGIN DEFERRED");
+	// Caller-owned Bun/SQLite transactions already batch these writes; do not
+	// commit or roll them back from this helper.
+	if (db.inTransaction) return fn();
+	const owned = beginOwnedTransaction(txDb);
 	try {
 		const result = fn();
-		state.depth = 0;
+		owned.depth = 0;
 		db.exec("COMMIT");
 		return result;
 	} catch (error) {
-		state.depth = 0;
-		try {
-			db.exec("ROLLBACK");
-		} catch {
-			// Preserve the original error; rollback can fail if SQLite already closed the transaction.
-		}
-		throw error;
-	} finally {
-		delete txDb[TX_STATE];
-	}
-}
-
-export const deferredTransaction = transaction;
-
-export async function transactionAsync<T>(db: Database, fn: () => Promise<T>): Promise<T> {
-	const txDb = db as TxDatabase;
-	let state = txDb[TX_STATE];
-	if (state !== undefined && state.depth > 0) {
-		state.depth++;
-		try {
-			return await fn();
-		} finally {
-			state.depth--;
-		}
-	}
-
-	state = { depth: 1 };
-	txDb[TX_STATE] = state;
-	db.exec("BEGIN DEFERRED");
-	try {
-		const result = await fn();
-		state.depth = 0;
-		db.exec("COMMIT");
-		return result;
-	} catch (error) {
-		state.depth = 0;
-		try {
-			db.exec("ROLLBACK");
-		} catch {
-			// Preserve the original error; rollback can fail if SQLite already closed the transaction.
-		}
+		rollbackOwnedTransaction(db, owned);
 		throw error;
 	} finally {
 		delete txDb[TX_STATE];

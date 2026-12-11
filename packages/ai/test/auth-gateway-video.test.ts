@@ -1,33 +1,14 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
-import * as fs from "node:fs/promises";
-import * as os from "node:os";
-import * as path from "node:path";
-import { startAuthGateway } from "@oh-my-pi/pi-ai/auth-gateway";
-import type { AuthGatewayServerHandle } from "@oh-my-pi/pi-ai/auth-gateway/types";
-import { AuthStorage } from "@oh-my-pi/pi-ai/auth-storage";
 import { decodeGatewayJobId, encodeGatewayJobId } from "@oh-my-pi/pi-ai/providers/video-server";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
-import type { Api, FetchImpl, Model, ModelSpec } from "@oh-my-pi/pi-catalog/types";
+import type { Api, Model, ModelSpec } from "@oh-my-pi/pi-catalog/types";
+import { type Gateway, startGateway, type UpstreamCall } from "./helpers/tai7";
 
 const VIDEO_BYTES = new Uint8Array([0, 0, 0, 24, 0x66, 0x74, 0x79, 0x70]);
+const UPSTREAM_JOB = "https://openrouter.ai/api/v1/videos/job-upstream-123";
 
-interface UpstreamRequest {
-	url: string;
-	method: string;
-	authorization: string | null;
-	body?: unknown;
-}
-
-interface Harness {
-	url: string;
-	storage: AuthStorage;
-	upstream: UpstreamRequest[];
-	handle: AuthGatewayServerHandle;
-	dir: string;
-}
-
-function model(id: string, api: Api = "openrouter-video", kind: "video" | undefined = "video"): Model<Api> {
-	return buildModel({
+const videoModel = (id: string, api: Api = "openrouter-video", kind?: "video"): Model<Api> =>
+	buildModel({
 		id,
 		name: id,
 		api,
@@ -38,221 +19,136 @@ function model(id: string, api: Api = "openrouter-video", kind: "video" | undefi
 		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
 		contextWindow: null,
 		maxTokens: null,
-		...(kind !== undefined && { kind }),
+		...(kind && { kind }),
 	} satisfies ModelSpec<Api>);
-}
 
-async function boot(): Promise<Harness> {
-	const dir = await fs.mkdtemp(path.join(os.tmpdir(), "gw-video-"));
-	const storage = await AuthStorage.create(path.join(dir, "auth.db"));
-	storage.keys.setRuntime("openrouter", "openrouter-secret");
-	const video = model("google/veo-3.1");
-	const wrongApi = model("openrouter/auto", "openrouter", undefined);
-	const upstream: UpstreamRequest[] = [];
-	const fetchImpl: FetchImpl = async (input, init) => {
-		const url = String(input);
-		const method = init?.method ?? "GET";
-		const body = typeof init?.body === "string" ? JSON.parse(init.body) : undefined;
-		upstream.push({
-			url,
-			method,
-			authorization: new Headers(init?.headers).get("authorization"),
-			...(body !== undefined && { body }),
+function answer({ url, method }: UpstreamCall): Response {
+	if (url.endsWith("/videos") && method === "POST") {
+		return Response.json({ id: "job-upstream-123", polling_url: UPSTREAM_JOB, status: "pending" }, { status: 202 });
+	}
+	if (url === UPSTREAM_JOB) {
+		return Response.json({
+			id: "job-upstream-123",
+			generation_id: "generation-456",
+			polling_url: UPSTREAM_JOB,
+			status: "completed",
+			unsigned_urls: [`${UPSTREAM_JOB}/content?index=0`],
+			usage: { cost: 0.4, is_byok: false },
 		});
-		if (url.endsWith("/videos") && method === "POST") {
-			return Response.json(
-				{
-					id: "job-upstream-123",
-					polling_url: "https://openrouter.ai/api/v1/videos/job-upstream-123",
-					status: "pending",
-				},
-				{ status: 202 },
-			);
-		}
-		if (url.endsWith("/videos/job-upstream-123") && method === "GET") {
-			return Response.json({
-				id: "job-upstream-123",
-				generation_id: "generation-456",
-				polling_url: "https://openrouter.ai/api/v1/videos/job-upstream-123",
-				status: "completed",
-				unsigned_urls: ["https://openrouter.ai/api/v1/videos/job-upstream-123/content?index=0"],
-				usage: { cost: 0.4, is_byok: false },
-			});
-		}
-		if (url.endsWith("/videos/job-upstream-123/content") && method === "GET") {
-			return new Response(VIDEO_BYTES, {
-				headers: { "Content-Type": "video/mp4", "Content-Length": String(VIDEO_BYTES.byteLength) },
-			});
-		}
-		return Response.json({ error: { message: "unexpected upstream request" } }, { status: 500 });
-	};
-	const handle = startAuthGateway({
-		bind: "127.0.0.1:0",
-		bearerTokens: ["gw-token"],
-		storage,
-		resolveModel: id => {
-			if (id === video.id || id === `openrouter/${video.id}`) return video;
-			if (id === wrongApi.id || id === `openrouter/${wrongApi.id}`) return wrongApi;
-			return undefined;
-		},
-		version: "test",
-		fetch: fetchImpl,
-	});
-	return { url: handle.url, storage, upstream, handle, dir };
+	}
+	if (url.endsWith("/videos/job-upstream-123/content")) {
+		return new Response(VIDEO_BYTES, {
+			headers: { "Content-Type": "video/mp4", "Content-Length": String(VIDEO_BYTES.byteLength) },
+		});
+	}
+	return Response.json({ error: { message: "unexpected upstream request" } }, { status: 500 });
 }
 
-async function close(harness: Harness | undefined): Promise<void> {
-	if (!harness) return;
-	await harness.handle.close();
-	harness.storage.close();
-	await fs.rm(harness.dir, { recursive: true, force: true });
-}
-
-function gatewayHeaders(): Record<string, string> {
-	return { Authorization: "Bearer gw-token", "Content-Type": "application/json" };
-}
-
-async function submit(harness: Harness): Promise<{ response: Response; body: Record<string, unknown> }> {
-	const response = await fetch(`${harness.url}/v1/videos`, {
-		method: "POST",
-		headers: gatewayHeaders(),
-		body: JSON.stringify({
-			model: "openrouter/google/veo-3.1",
-			prompt: "A lighthouse in a storm",
-			duration: 8,
-			resolution: "1080p",
-			aspect_ratio: "16:9",
-			frame_images: [
-				{
-					type: "image_url",
-					image_url: { url: "https://example.com/first.png" },
-					frame_type: "first_frame",
-				},
-			],
-			generate_audio: true,
-			seed: 42,
-		}),
-	});
-	return { response, body: (await response.json()) as Record<string, unknown> };
-}
+const SUBMISSION = {
+	prompt: "A lighthouse in a storm",
+	duration: 8,
+	resolution: "1080p",
+	aspect_ratio: "16:9",
+	frame_images: [
+		{ type: "image_url", image_url: { url: "https://example.com/first.png" }, frame_type: "first_frame" },
+	],
+	generate_audio: true,
+	seed: 42,
+};
 
 describe("auth-gateway asynchronous video generation", () => {
-	let harness: Harness | undefined;
+	let gw: Gateway | undefined;
 	afterEach(async () => {
-		await close(harness);
-		harness = undefined;
+		vi.restoreAllMocks();
+		await gw?.close();
+		gw = undefined;
 	});
+	const boot = async () => {
+		gw = await startGateway({
+			keys: { openrouter: "openrouter-secret" },
+			models: [
+				videoModel("google/veo-3.1", "openrouter-video", "video"),
+				videoModel("openrouter/auto", "openrouter"),
+			],
+			upstream: answer,
+		});
+		return gw;
+	};
+	/** Submits SUBMISSION and returns the stateless gateway job id. */
+	async function submit(harness: Gateway): Promise<string> {
+		const response = await harness.post("/v1/videos", { model: "openrouter/google/veo-3.1", ...SUBMISSION });
+		expect(response.status).toBe(202);
+		const { id } = (await response.json()) as { id: string };
+		return id;
+	}
 
 	it("submits with the broker credential and returns a stateless gateway job id", async () => {
-		harness = await boot();
-		const { response, body } = await submit(harness);
+		const harness = await boot();
+		const response = await harness.post("/v1/videos", { model: "openrouter/google/veo-3.1", ...SUBMISSION });
 		expect(response.status).toBe(202);
-		const gatewayId = body.id;
-		expect(typeof gatewayId).toBe("string");
-		expect(decodeGatewayJobId(gatewayId as string)).toEqual({
+		const body = (await response.json()) as { id: string };
+		expect(decodeGatewayJobId(body.id)).toEqual({
 			provider: "openrouter",
 			modelId: "google/veo-3.1",
 			upstreamId: "job-upstream-123",
 		});
-		expect(body).toMatchObject({
-			status: "pending",
-			polling_url: `${harness.url}/v1/videos/${gatewayId}`,
-		});
-		expect(harness.upstream).toEqual([
+		expect(body).toMatchObject({ status: "pending", polling_url: `${harness.url}/v1/videos/${body.id}` });
+		expect(harness.calls).toMatchObject([
 			{
 				url: "https://openrouter.ai/api/v1/videos",
 				method: "POST",
-				authorization: "Bearer openrouter-secret",
-				body: {
-					model: "google/veo-3.1",
-					prompt: "A lighthouse in a storm",
-					duration: 8,
-					resolution: "1080p",
-					aspect_ratio: "16:9",
-					frame_images: [
-						{
-							type: "image_url",
-							image_url: { url: "https://example.com/first.png" },
-							frame_type: "first_frame",
-						},
-					],
-					generate_audio: true,
-					seed: 42,
-				},
+				auth: "Bearer openrouter-secret",
+				json: { model: "google/veo-3.1", ...SUBMISSION },
 			},
 		]);
 	});
 
 	it("polls upstream, rewrites content URLs, and records reported completion cost", async () => {
-		harness = await boot();
-		const observed: Array<{ provider: string; model: string; costUsd?: number }> = [];
+		const harness = await boot();
+		const observed: object[] = [];
 		vi.spyOn(harness.storage.usage, "observe").mockImplementation(entry => observed.push(entry));
-		const submitted = await submit(harness);
-		const gatewayId = submitted.body.id as string;
-		const response = await fetch(`${harness.url}/v1/videos/${gatewayId}`, {
-			headers: { Authorization: "Bearer gw-token", "x-omp-app": "video-client" },
-		});
+		const id = await submit(harness);
+		const response = await harness.get(`/v1/videos/${id}`, { "x-omp-app": "video-client" });
 		expect(response.status).toBe(200);
 		expect(await response.json()).toEqual({
-			id: gatewayId,
+			id,
 			status: "completed",
-			polling_url: `${harness.url}/v1/videos/${gatewayId}`,
+			polling_url: `${harness.url}/v1/videos/${id}`,
 			generation_id: "generation-456",
-			unsigned_urls: [`${harness.url}/v1/videos/${gatewayId}/content`],
+			unsigned_urls: [`${harness.url}/v1/videos/${id}/content`],
 			usage: { cost: 0.4 },
 		});
-		expect(harness.upstream.at(-1)).toMatchObject({
-			url: "https://openrouter.ai/api/v1/videos/job-upstream-123",
+		expect(harness.calls.at(-1)).toMatchObject({
+			url: UPSTREAM_JOB,
 			method: "GET",
-			authorization: "Bearer openrouter-secret",
+			auth: "Bearer openrouter-secret",
 		});
-		expect(observed).toEqual([
-			expect.objectContaining({ provider: "openrouter", model: "google/veo-3.1", costUsd: 0.4 }),
-		]);
+		expect(observed).toMatchObject([{ provider: "openrouter", model: "google/veo-3.1", costUsd: 0.4 }]);
 	});
 
 	it("streams content bytes and the upstream media type", async () => {
-		harness = await boot();
-		const submitted = await submit(harness);
-		const gatewayId = submitted.body.id as string;
-		const response = await fetch(`${harness.url}/v1/videos/${gatewayId}/content`, {
-			headers: { Authorization: "Bearer gw-token" },
-		});
+		const harness = await boot();
+		const response = await harness.get(`/v1/videos/${await submit(harness)}/content`);
 		expect(response.status).toBe(200);
 		expect(response.headers.get("content-type")).toBe("video/mp4");
 		expect(response.headers.get("content-length")).toBe(String(VIDEO_BYTES.byteLength));
 		expect(new Uint8Array(await response.arrayBuffer())).toEqual(VIDEO_BYTES);
-		expect(harness.upstream.at(-1)).toMatchObject({
-			url: "https://openrouter.ai/api/v1/videos/job-upstream-123/content",
-			authorization: "Bearer openrouter-secret",
-		});
+		expect(harness.calls.at(-1)).toMatchObject({ url: `${UPSTREAM_JOB}/content`, auth: "Bearer openrouter-secret" });
 	});
 
-	it("rejects garbage ids and unknown encoded models before upstream dispatch", async () => {
-		harness = await boot();
-		const garbage = await fetch(`${harness.url}/v1/videos/not-base64!`, {
-			headers: { Authorization: "Bearer gw-token" },
-		});
+	it("rejects garbage ids, unknown encoded models, and models on the wrong API before upstream dispatch", async () => {
+		const harness = await boot();
+		const garbage = await harness.get("/v1/videos/not-base64!");
 		expect(garbage.status).toBe(400);
 		expect(await garbage.json()).toMatchObject({ error: { code: 400, type: "invalid_request_error" } });
-		const unknownId = encodeGatewayJobId({ provider: "missing", modelId: "video", upstreamId: "job-1" });
-		const unknown = await fetch(`${harness.url}/v1/videos/${unknownId}`, {
-			headers: { Authorization: "Bearer gw-token" },
-		});
-		expect(unknown.status).toBe(404);
-		expect(harness.upstream).toHaveLength(0);
-	});
-
-	it("rejects models on the wrong API", async () => {
-		harness = await boot();
-		const gatewayId = encodeGatewayJobId({ provider: "openrouter", modelId: "openrouter/auto", upstreamId: "job-1" });
-		const response = await fetch(`${harness.url}/v1/videos/${gatewayId}`, {
-			headers: { Authorization: "Bearer gw-token" },
-		});
+		const unknown = encodeGatewayJobId({ provider: "missing", modelId: "video", upstreamId: "job-1" });
+		expect((await harness.get(`/v1/videos/${unknown}`)).status).toBe(404);
+		const wrongApi = encodeGatewayJobId({ provider: "openrouter", modelId: "openrouter/auto", upstreamId: "job-1" });
+		const response = await harness.get(`/v1/videos/${wrongApi}`);
 		expect(response.status).toBe(400);
 		expect(await response.json()).toMatchObject({
 			error: { message: expect.stringContaining("does not support video") },
 		});
-		expect(harness.upstream).toHaveLength(0);
+		expect(harness.calls).toHaveLength(0);
 	});
 });

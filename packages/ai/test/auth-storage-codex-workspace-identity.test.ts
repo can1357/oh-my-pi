@@ -13,20 +13,11 @@
  *     in place by the first workspace-scoped login with the same email.
  */
 import { Database } from "bun:sqlite";
-import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
-import * as fs from "node:fs/promises";
-import * as os from "node:os";
-import * as path from "node:path";
-import {
-	type AuthCredential,
-	type AuthCredentialStore,
-	AuthStorage,
-	SqliteAuthCredentialStore,
-	type StoredAuthCredential,
-} from "@oh-my-pi/pi-ai/auth-storage";
+import { afterEach, describe, expect, it, vi } from "bun:test";
+import { type AuthCredential, AuthStorage, type StoredAuthCredential } from "@oh-my-pi/pi-ai/auth-storage";
 import type { UsageReport } from "@oh-my-pi/pi-ai/usage";
 import * as codexUsage from "@oh-my-pi/pi-ai/usage/openai-codex";
-import { removeWithRetries } from "../../utils/src/temp";
+import { diskAuthFixture, seededAuthStore } from "./helpers/uai1";
 
 const EMAIL = "shared@example.com";
 const PERSONAL_WS = "ws-personal-1111";
@@ -53,60 +44,40 @@ function codexCredential(args: {
 }
 
 function readIdentityRows(dbPath: string): Array<{ identity_key: string | null; disabled_cause: string | null }> {
-	const db = new Database(dbPath, { readonly: true });
-	try {
-		// `query()` statements are finalized by `close()`; a leaked `prepare()`
-		// statement keeps the file open on Windows and breaks temp-dir cleanup.
-		return db
-			.query(
-				"SELECT identity_key, disabled_cause FROM auth_credentials WHERE provider = 'openai-codex' ORDER BY id ASC",
-			)
-			.all() as Array<{ identity_key: string | null; disabled_cause: string | null }>;
-	} finally {
-		db.close();
-	}
+	using db = new Database(dbPath, { readonly: true });
+	// `query()` statements are finalized by `close()`; a leaked `prepare()`
+	// statement keeps the file open on Windows and breaks temp-dir cleanup.
+	return db
+		.query(
+			"SELECT identity_key, disabled_cause FROM auth_credentials WHERE provider = 'openai-codex' ORDER BY id ASC",
+		)
+		.all() as Array<{ identity_key: string | null; disabled_cause: string | null }>;
 }
 
 describe("openai-codex workspace-scoped credential identity", () => {
-	let tempDir = "";
-	let dbPath = "";
-	let store: SqliteAuthCredentialStore | null = null;
-
-	beforeEach(async () => {
-		tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "pi-ai-codex-ws-identity-"));
-		dbPath = path.join(tempDir, "agent.db");
-		store = await SqliteAuthCredentialStore.open(dbPath);
-	});
-
-	afterEach(async () => {
-		store?.close();
-		store = null;
-		if (tempDir) await removeWithRetries(tempDir);
-	});
+	const fixture = diskAuthFixture();
 
 	it("stores a personal plan and an enterprise seat of one email side by side and updates same-workspace logins in place", async () => {
-		if (!store) throw new Error("test setup failed");
-
-		await store.upsertAuthCredential(
+		await fixture.store.upsertAuthCredential(
 			"openai-codex",
 			codexCredential({ suffix: "personal", accountId: PERSONAL_WS, orgId: PERSONAL_WS, orgName: "plus" }),
 		);
-		await store.upsertAuthCredential(
+		await fixture.store.upsertAuthCredential(
 			"openai-codex",
 			codexCredential({ suffix: "team", accountId: TEAM_WS, orgId: TEAM_WS, orgName: "enterprise" }),
 		);
 
-		expect(readIdentityRows(dbPath)).toEqual([
+		expect(readIdentityRows(fixture.dbPath)).toEqual([
 			{ identity_key: `email:${EMAIL}|org:${PERSONAL_WS}`, disabled_cause: null },
 			{ identity_key: `email:${EMAIL}|org:${TEAM_WS}`, disabled_cause: null },
 		]);
 
 		// Same-workspace re-login: replaces the matching row instead of adding a third.
-		const rows = await store.upsertAuthCredential(
+		const rows = await fixture.store.upsertAuthCredential(
 			"openai-codex",
 			codexCredential({ suffix: "team-renewed", accountId: TEAM_WS, orgId: TEAM_WS, orgName: "enterprise" }),
 		);
-		expect(readIdentityRows(dbPath)).toEqual([
+		expect(readIdentityRows(fixture.dbPath)).toEqual([
 			{ identity_key: `email:${EMAIL}|org:${PERSONAL_WS}`, disabled_cause: null },
 			{ identity_key: `email:${EMAIL}|org:${TEAM_WS}`, disabled_cause: null },
 		]);
@@ -118,93 +89,98 @@ describe("openai-codex workspace-scoped credential identity", () => {
 	});
 
 	it("keeps two members of one workspace separate even though they share the workspace id", async () => {
-		if (!store) throw new Error("test setup failed");
-
-		await store.upsertAuthCredential(
+		await fixture.store.upsertAuthCredential(
 			"openai-codex",
 			codexCredential({ suffix: "alice", accountId: TEAM_WS, orgId: TEAM_WS, email: "alice@example.com" }),
 		);
-		await store.upsertAuthCredential(
+		await fixture.store.upsertAuthCredential(
 			"openai-codex",
 			codexCredential({ suffix: "bob", accountId: TEAM_WS, orgId: TEAM_WS, email: "bob@example.com" }),
 		);
 
-		expect(readIdentityRows(dbPath)).toEqual([
+		expect(readIdentityRows(fixture.dbPath)).toEqual([
 			{ identity_key: `email:alice@example.com|org:${TEAM_WS}`, disabled_cause: null },
 			{ identity_key: `email:bob@example.com|org:${TEAM_WS}`, disabled_cause: null },
 		]);
 	});
 
 	it("upgrades a legacy email-keyed row on the first workspace-scoped login with the same email", async () => {
-		if (!store) throw new Error("test setup failed");
+		await fixture.store.upsertAuthCredential(
+			"openai-codex",
+			codexCredential({ suffix: "legacy", accountId: PERSONAL_WS }),
+		);
+		expect(readIdentityRows(fixture.dbPath)).toEqual([{ identity_key: `email:${EMAIL}`, disabled_cause: null }]);
 
-		await store.upsertAuthCredential("openai-codex", codexCredential({ suffix: "legacy", accountId: PERSONAL_WS }));
-		expect(readIdentityRows(dbPath)).toEqual([{ identity_key: `email:${EMAIL}`, disabled_cause: null }]);
-
-		await store.upsertAuthCredential(
+		await fixture.store.upsertAuthCredential(
 			"openai-codex",
 			codexCredential({ suffix: "team", accountId: TEAM_WS, orgId: TEAM_WS, orgName: "team" }),
 		);
-		expect(readIdentityRows(dbPath)).toEqual([
+		expect(readIdentityRows(fixture.dbPath)).toEqual([
 			{ identity_key: `email:${EMAIL}|org:${TEAM_WS}`, disabled_cause: null },
 		]);
 	});
 
 	it("purges a disabled legacy email-keyed row on the first workspace-scoped login with the same email", async () => {
-		if (!store) throw new Error("test setup failed");
-
 		// Pre-org login → bare email key, then upstream invalidates the refresh
 		// token and the row is auto-disabled (a tombstone).
-		await store.upsertAuthCredential("openai-codex", codexCredential({ suffix: "legacy", accountId: PERSONAL_WS }));
-		const legacyId = store.listAuthCredentials("openai-codex")[0].id;
-		await store.deleteAuthCredential(legacyId, "oauth refresh failed: OAuthError: 401 refresh_token_invalidated");
+		await fixture.store.upsertAuthCredential(
+			"openai-codex",
+			codexCredential({ suffix: "legacy", accountId: PERSONAL_WS }),
+		);
+		const legacyId = fixture.store.listAuthCredentials("openai-codex")[0].id;
+		await fixture.store.deleteAuthCredential(
+			legacyId,
+			"oauth refresh failed: OAuthError: 401 refresh_token_invalidated",
+		);
 
 		// Same human logs in again, now workspace-scoped: the org-scoped login
 		// claims and hard-deletes the pre-org tombstone instead of stranding it.
-		await store.upsertAuthCredential(
+		await fixture.store.upsertAuthCredential(
 			"openai-codex",
 			codexCredential({ suffix: "team", accountId: TEAM_WS, orgId: TEAM_WS, orgName: "team" }),
 		);
-		expect(readIdentityRows(dbPath)).toEqual([
+		expect(readIdentityRows(fixture.dbPath)).toEqual([
 			{ identity_key: `email:${EMAIL}|org:${TEAM_WS}`, disabled_cause: null },
 		]);
-		expect(await store.listDisabledCredentials("openai-codex")).toHaveLength(0);
+		expect(await fixture.store.listDisabledCredentials("openai-codex")).toHaveLength(0);
 	});
 
 	it("keeps a disabled row of a different member of the same workspace after a workspace-scoped login", async () => {
-		if (!store) throw new Error("test setup failed");
-
 		// Alice's org-scoped row is disabled (tombstone). Bob, a different member
 		// of the SAME workspace, logs in. The shared-workspace guard must keep
 		// Alice's tombstone — it is not Bob's subscription.
-		await store.upsertAuthCredential(
+		await fixture.store.upsertAuthCredential(
 			"openai-codex",
 			codexCredential({ suffix: "alice", accountId: TEAM_WS, orgId: TEAM_WS, email: "alice@example.com" }),
 		);
-		const aliceId = store.listAuthCredentials("openai-codex")[0].id;
-		await store.deleteAuthCredential(aliceId, "oauth refresh failed: OAuthError: 401 refresh_token_invalidated");
+		const aliceId = fixture.store.listAuthCredentials("openai-codex")[0].id;
+		await fixture.store.deleteAuthCredential(
+			aliceId,
+			"oauth refresh failed: OAuthError: 401 refresh_token_invalidated",
+		);
 
-		await store.upsertAuthCredential(
+		await fixture.store.upsertAuthCredential(
 			"openai-codex",
 			codexCredential({ suffix: "bob", accountId: TEAM_WS, orgId: TEAM_WS, email: "bob@example.com" }),
 		);
-		expect(await store.listDisabledCredentials("openai-codex")).toHaveLength(1);
+		expect(await fixture.store.listDisabledCredentials("openai-codex")).toHaveLength(1);
 	});
 
 	it("never clobbers workspace-scoped rows with a workspace-less credential", async () => {
-		if (!store) throw new Error("test setup failed");
-
-		await store.upsertAuthCredential(
+		await fixture.store.upsertAuthCredential(
 			"openai-codex",
 			codexCredential({ suffix: "personal", accountId: PERSONAL_WS, orgId: PERSONAL_WS, orgName: "plus" }),
 		);
-		await store.upsertAuthCredential(
+		await fixture.store.upsertAuthCredential(
 			"openai-codex",
 			codexCredential({ suffix: "team", accountId: TEAM_WS, orgId: TEAM_WS, orgName: "enterprise" }),
 		);
-		await store.upsertAuthCredential("openai-codex", codexCredential({ suffix: "orgless", accountId: PERSONAL_WS }));
+		await fixture.store.upsertAuthCredential(
+			"openai-codex",
+			codexCredential({ suffix: "orgless", accountId: PERSONAL_WS }),
+		);
 
-		expect(readIdentityRows(dbPath)).toEqual([
+		expect(readIdentityRows(fixture.dbPath)).toEqual([
 			{ identity_key: `email:${EMAIL}|org:${PERSONAL_WS}`, disabled_cause: null },
 			{ identity_key: `email:${EMAIL}|org:${TEAM_WS}`, disabled_cause: null },
 			{ identity_key: `email:${EMAIL}`, disabled_cause: null },
@@ -213,45 +189,6 @@ describe("openai-codex workspace-scoped credential identity", () => {
 });
 
 // ─── Usage report dedupe partitioning ───────────────────────────────────────
-
-interface CacheEntry {
-	value: string;
-	expiresAtSec: number;
-}
-
-function makeStore(rows: StoredAuthCredential[]): AuthCredentialStore {
-	const cache = new Map<string, CacheEntry>();
-	return {
-		close() {},
-		listAuthCredentials() {
-			return rows;
-		},
-		updateAuthCredential() {},
-		async deleteAuthCredential() {
-			return false;
-		},
-		tryDisableAuthCredentialIfMatches() {
-			return false;
-		},
-		async replaceAuthCredentials() {
-			return rows;
-		},
-		async upsertAuthCredential() {
-			return rows;
-		},
-		async deleteAuthCredentials() {},
-		getCache(key) {
-			const entry = cache.get(key);
-			if (!entry) return null;
-			if (entry.expiresAtSec * 1000 <= Date.now()) return null;
-			return entry.value;
-		},
-		setCache(key, value, expiresAtSec) {
-			cache.set(key, { value, expiresAtSec });
-		},
-		cleanExpiredCache() {},
-	};
-}
 
 function codexRow(
 	id: number,
@@ -304,7 +241,7 @@ describe("openai-codex usage report dedupe partitions by workspace", () => {
 
 	it("keeps reports from two workspaces on one email separate and attributes each to its workspace", async () => {
 		storage = new AuthStorage(
-			makeStore([
+			seededAuthStore([
 				codexRow(1, { orgId: PERSONAL_WS, orgName: "plus" }),
 				codexRow(2, { orgId: TEAM_WS, orgName: "enterprise" }),
 			]),
@@ -328,7 +265,7 @@ describe("openai-codex usage report dedupe partitions by workspace", () => {
 	});
 
 	it("still merges workspace-less reports with the same email into one row", async () => {
-		storage = new AuthStorage(makeStore([codexRow(1), codexRow(2)]), {
+		storage = new AuthStorage(seededAuthStore([codexRow(1), codexRow(2)]), {
 			usageProviderResolver: provider =>
 				provider === "openai-codex" ? codexUsage.openaiCodexUsageProvider : undefined,
 		});

@@ -1,24 +1,29 @@
-import { describe, expect, it } from "bun:test";
+import { expect, it } from "bun:test";
 import { startCpuProfile } from "@oh-my-pi/pi-coding-agent/debug/profiler";
 
-describe("startCpuProfile", () => {
-	// Regression: `node:v8` `setFlagsFromString` throws on Bun
-	// (oven-sh/bun#1702). The profiler used to call it unconditionally and
-	// crash before connecting the inspector session. Running this test under
-	// Bun guarantees the guard is in place — without it the call below would
-	// reject with "node:v8 setFlagsFromString is not yet implemented in Bun".
-	it("starts and stops successfully even when v8.setFlagsFromString is unavailable", async () => {
-		const session = await startCpuProfile();
-		// Run a tiny bit of work so the profile has at least one sample.
-		let acc = 0;
-		for (let i = 0; i < 10_000; i++) acc += i;
-		expect(acc).toBeGreaterThan(0);
+// Regression (oven-sh/bun#1702): `node:v8` `setFlagsFromString` throws on Bun; the profiler must not call it.
+it("starts and stops a CPU profile under Bun", async () => {
+	const session = await startCpuProfile();
+	let acc = 0;
+	for (let i = 0; i < 10_000; i++) acc += i;
+	expect(acc).toBeGreaterThan(0);
 
-		const profile = await session.stop();
-		const parsed = JSON.parse(profile.data) as { nodes: unknown[] };
-		expect(Array.isArray(parsed.nodes)).toBe(true);
-		expect(parsed.nodes.length).toBeGreaterThan(0);
-		expect(typeof profile.markdown).toBe("string");
-		expect(profile.markdown.length).toBeGreaterThan(0);
-	});
+	const profile = await session.stop();
+	expect((JSON.parse(profile.data) as { nodes: unknown[] }).nodes.length).toBeGreaterThan(0);
+	expect(profile.markdown.length).toBeGreaterThan(0);
+});
+
+// Regression: JSC names RegExp frames by their source, and the secrets redaction pattern embeds secret values.
+it("keeps RegExp sources out of the captured profile", async () => {
+	const secret = "sk_live_0123456789abcdef";
+	const pattern = new RegExp(`${secret}|ghp_[A-Za-z0-9]+`, "g");
+	const haystack = "x".repeat(20_000);
+	const session = await startCpuProfile();
+	const end = performance.now() + 200;
+	while (performance.now() < end) haystack.replace(pattern, "*");
+	const profile = await session.stop();
+
+	expect(profile.data).toContain("(regexp)");
+	expect(profile.data).not.toContain(secret);
+	expect(profile.markdown).not.toContain(secret);
 });

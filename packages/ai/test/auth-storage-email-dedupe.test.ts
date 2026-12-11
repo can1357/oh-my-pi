@@ -1,451 +1,232 @@
 import { Database } from "bun:sqlite";
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
-import * as fs from "node:fs/promises";
-import * as os from "node:os";
-import * as path from "node:path";
-import { AuthStorage, type FetchImpl, type OAuthCredential, SqliteAuthCredentialStore } from "@oh-my-pi/pi-ai";
-import { removeWithRetries } from "../../utils/src/temp";
+import { AuthStorage, type OAuthCredential, SqliteAuthCredentialStore } from "@oh-my-pi/pi-ai";
+import { TempDir } from "@oh-my-pi/pi-utils/temp";
 import { registerOAuthProvider, unregisterOAuthProviders } from "../src/registry/oauth";
+import { authSchemaVersion, createLegacyCredentialSchema, oauthCredential } from "./helpers/uai1";
 
-const LEGACY_TIMESTAMP = 1_700_000_000;
+const CODEX = "openai-codex";
+const EMAIL = "shared@example.com";
+const SOURCE = "auth-storage-login-upgrade-test";
 
-function createCredential(args: { suffix: string; accountId: string; email: string }): OAuthCredential {
-	return {
-		type: "oauth",
-		access: `access-${args.suffix}`,
-		refresh: `refresh-${args.suffix}`,
-		expires: Date.now() + 60_000,
-		accountId: args.accountId,
-		email: args.email,
-	};
+function account(id: string, email = EMAIL): OAuthCredential {
+	return oauthCredential(id, { accountId: id, email });
 }
 
-function createCodexToken(args: { accountId: string; email: string }): string {
-	const payload = {
-		"https://api.openai.com/auth": { chatgpt_account_id: args.accountId },
-		"https://api.openai.com/profile": { email: args.email },
-	};
-	const header = Buffer.from(JSON.stringify({ alg: "none", typ: "JWT" })).toString("base64url");
-	const body = Buffer.from(JSON.stringify(payload)).toString("base64url");
-	return `${header}.${body}.sig`;
+function jwtAccount(id: string, email = EMAIL): OAuthCredential {
+	const header = Buffer.from('{"alg":"none","typ":"JWT"}').toString("base64url");
+	const body = Buffer.from(
+		JSON.stringify({
+			"https://api.openai.com/auth": { chatgpt_account_id: id },
+			"https://api.openai.com/profile": { email },
+		}),
+	).toString("base64url");
+	return oauthCredential(id, { accountId: id, access: `${header}.${body}.sig` });
 }
 
-function createJwtOnlyCredential(args: { suffix: string; accountId: string; email: string }): OAuthCredential {
-	return {
-		type: "oauth",
-		access: createCodexToken({ accountId: args.accountId, email: args.email }),
-		refresh: `refresh-${args.suffix}`,
-		expires: Date.now() + 60_000,
-		accountId: args.accountId,
-	};
-}
-
-function countCredentialRows(dbPath: string, provider: string): number {
-	const db = new Database(dbPath, { readonly: true });
-	try {
-		const row = db.query("SELECT COUNT(*) AS count FROM auth_credentials WHERE provider = ?").get(provider) as
-			| { count?: number }
-			| undefined;
-		return row?.count ?? 0;
-	} finally {
-		db.close();
-	}
-}
-
-function readDisabledCauses(dbPath: string, provider: string): string[] {
-	const db = new Database(dbPath, { readonly: true });
-	try {
-		const rows = db
-			.query(
-				"SELECT disabled_cause FROM auth_credentials WHERE provider = ? AND disabled_cause IS NOT NULL ORDER BY id ASC",
-			)
-			.all(provider) as Array<{ disabled_cause?: string | null }>;
-		return rows.flatMap(row => (typeof row.disabled_cause === "string" ? [row.disabled_cause] : []));
-	} finally {
-		db.close();
-	}
-}
-
-function readStoredIdentityRows(
-	dbPath: string,
+function identityRows(
+	db: Database,
 	provider: string,
-): Array<{ identity_key: string | null; disabled_cause: string | null }> {
-	const db = new Database(dbPath, { readonly: true });
-	try {
-		return db
-			.query("SELECT identity_key, disabled_cause FROM auth_credentials WHERE provider = ? ORDER BY id ASC")
-			.all(provider) as Array<{ identity_key: string | null; disabled_cause: string | null }>;
-	} finally {
-		db.close();
-	}
+): { identity_key: string | null; disabled_cause: string | null }[] {
+	return db
+		.query<{ identity_key: string | null; disabled_cause: string | null }, [string]>(
+			"SELECT identity_key, disabled_cause FROM auth_credentials WHERE provider = ? ORDER BY id",
+		)
+		.all(provider);
 }
 
-function readAuthSchemaVersion(dbPath: string): number | null {
-	const db = new Database(dbPath, { readonly: true });
-	try {
-		const row = db.query("SELECT version FROM auth_schema_version WHERE id = 1").get() as
-			| { version?: number }
-			| undefined;
-		return typeof row?.version === "number" ? row.version : null;
-	} finally {
-		db.close();
-	}
+function expectIdentity(db: Database, provider: string, ...identities: string[]): void {
+	expect(identityRows(db, provider)).toEqual(identities.map(identity_key => ({ identity_key, disabled_cause: null })));
 }
 
-function readTableSql(dbPath: string, tableName: string): string | null {
-	const db = new Database(dbPath, { readonly: true });
-	try {
-		const row = db.query("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?").get(tableName) as
-			| { sql?: string | null }
-			| undefined;
-		return row?.sql ?? null;
-	} finally {
-		db.close();
-	}
+function insertLegacy(
+	db: Database,
+	provider: string,
+	credential: OAuthCredential | { key: string; source?: string },
+): void {
+	const type = "type" in credential ? credential.type : "api_key";
+	db.query("INSERT INTO auth_credentials (provider, credential_type, data) VALUES (?, ?, ?)").run(
+		provider,
+		type,
+		JSON.stringify(credential),
+	);
 }
 
-describe("AuthStorage openai-codex email dedupe", () => {
-	let tempDir = "";
-	let dbPath = "";
-	let store: SqliteAuthCredentialStore | null = null;
-	let authStorage: AuthStorage | null = null;
+function expectModernDefaults(db: Database): void {
+	const sql = db
+		.query<{ sql: string }, []>("SELECT sql FROM sqlite_master WHERE name = 'auth_credentials'")
+		.get()?.sql;
+	expect(sql).not.toContain("unixepoch(");
+	expect(sql).toContain("strftime('%s','now')");
+}
 
-	beforeEach(async () => {
-		tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "pi-ai-auth-email-dedupe-"));
-		dbPath = path.join(tempDir, "agent.db");
-		store = await SqliteAuthCredentialStore.open(dbPath);
-		authStorage = new AuthStorage(store);
+async function openAuth(dbPath: string): Promise<AuthStorage> {
+	return new AuthStorage(await SqliteAuthCredentialStore.open(dbPath));
+}
+
+function emails(storage: AuthStorage, provider: string): (string | undefined)[] {
+	return storage.credentials
+		.list(provider)
+		.map(({ credential }) => (credential.type === "oauth" ? credential.email : undefined));
+}
+
+describe("email-first credential identity", () => {
+	let db: Database;
+	let store: SqliteAuthCredentialStore;
+	let auth: AuthStorage;
+	beforeEach(() => {
+		db = new Database(":memory:");
+		store = new SqliteAuthCredentialStore(db);
+		auth = new AuthStorage(store);
+	});
+	afterEach(() => auth.close());
+
+	it.each([CODEX, "anthropic"])("%s keeps different emails even with a shared account id", async provider => {
+		const first = account("shared", "first@example.com");
+		const second = oauthCredential("second", { accountId: "shared", email: "second@example.com" });
+		await auth.credentials.set(provider, [first, second]);
+		expect(emails(auth, provider)).toEqual(["first@example.com", "second@example.com"]);
+		expectIdentity(db, provider, "email:first@example.com", "email:second@example.com");
 	});
 
-	afterEach(async () => {
-		store?.close();
-		store = null;
-		authStorage = null;
-		dbPath = "";
-		if (tempDir) {
-			await removeWithRetries(tempDir);
-			tempDir = "";
-		}
+	it.each([
+		{ provider: CODEX, create: account },
+		{ provider: CODEX, create: jwtAccount },
+		{ provider: "anthropic", create: account },
+	])("$provider collapses different accounts with a shared email", async ({ provider, create }) => {
+		const latest = create("second");
+		await auth.credentials.set(provider, [create("first"), latest]);
+		expect(store.listAuthCredentials(provider).map(row => row.credential)).toEqual([latest]);
 	});
 
-	it("keeps both openai-codex credentials when accountId matches but emails differ", async () => {
-		if (!authStorage || !store || !dbPath) throw new Error("test setup failed");
+	it("uses explicit, normalized identity before conflicting JWT claims", async () => {
+		const credential = {
+			...jwtAccount("jwt-account", "jwt@example.com"),
+			accountId: " explicit-account ",
+			email: " EXPLICIT@example.com ",
+			orgId: " org-1 ",
+		};
+		await store.upsertAuthCredential(CODEX, credential);
+		await store.upsertAuthCredential("fixture-account-first", credential);
+		expectIdentity(db, CODEX, "email:explicit@example.com|org:org-1");
+		expectIdentity(db, "fixture-account-first", "account:explicit-account");
+	});
 
-		await authStorage.credentials.set("openai-codex", [
-			createCredential({ suffix: "first", accountId: "shared-team", email: "first.user@example.com" }),
-			createCredential({ suffix: "second", accountId: "shared-team", email: "second.user@example.com" }),
+	it.each(["replace", "upsert"] as const)("%s updates an existing email row in place", async method => {
+		const save = (credential: OAuthCredential) =>
+			method === "replace"
+				? store.replaceAuthCredentials(CODEX, [credential])
+				: auth.credentials.set(CODEX, credential);
+		const create = method === "replace" ? jwtAccount : account;
+		await save(create("first"));
+		const [before] = store.listAuthCredentials(CODEX);
+		const latest = create("second");
+		await save(latest);
+		expect(store.listAuthCredentials(CODEX)).toEqual([{ ...before, credential: latest }]);
+		expectIdentity(db, CODEX, `email:${EMAIL}`);
+	});
+
+	it.each([account, jwtAccount])("keeps the most recent email duplicate after reload (%p)", async create => {
+		const latest = create("second");
+		await store.replaceAuthCredentials(CODEX, [create("first"), latest]);
+		await auth.credentials.reload();
+		expect(auth.credentials.list(CODEX).map(row => row.credential)).toEqual([latest]);
+	});
+
+	it("preserves existing accounts as distinct logins are added", async () => {
+		const credentials = [account("a", "a@example.com"), account("b", "b@example.com"), account("c", "c@example.com")];
+		await auth.credentials.set(CODEX, credentials[0]);
+		await auth.credentials.set(CODEX, credentials.slice(0, 2));
+		await auth.credentials.set(CODEX, credentials);
+		expect(emails(auth, CODEX)).toEqual(["a@example.com", "b@example.com", "c@example.com"]);
+		expectIdentity(db, CODEX, "email:a@example.com", "email:b@example.com", "email:c@example.com");
+	});
+
+	it("records the disable cause and excludes the soft-disabled account", async () => {
+		const [row] = await store.replaceAuthCredentials(CODEX, [account("a")]);
+		const cause = "oauth refresh failed: invalid_grant";
+		await store.deleteAuthCredential(row.id, cause);
+		expect(store.listAuthCredentials(CODEX)).toEqual([]);
+		expect(identityRows(db, CODEX)).toEqual([{ identity_key: `email:${EMAIL}`, disabled_cause: cause }]);
+	});
+
+	it("creates fresh auth schema without unixepoch defaults", () => {
+		expect(authSchemaVersion(db)).toBe(9);
+		expectModernDefaults(db);
+	});
+});
+
+it("saveOAuth preserves accounts missing from a stale AuthStorage cache", async () => {
+	await using dir = await TempDir.create();
+	const dbPath = dir.join("agent.db");
+	const stale = await SqliteAuthCredentialStore.open(dbPath);
+	const fresh = await SqliteAuthCredentialStore.open(dbPath);
+	const auth = new AuthStorage(stale);
+	try {
+		await stale.saveOAuth(CODEX, account("first", "a@example.com"));
+		await auth.credentials.reload();
+		await fresh.saveOAuth(CODEX, account("second", "b@example.com"));
+		await stale.saveOAuth(CODEX, account("renewed", "a@example.com"));
+		expect(stale.listAuthCredentials(CODEX).map(row => row.credential)).toEqual([
+			expect.objectContaining({ access: "access-renewed" }),
+			expect.objectContaining({ access: "access-second" }),
 		]);
+		using observer = new Database(dbPath, { readonly: true });
+		expectIdentity(observer, CODEX, "email:a@example.com", "email:b@example.com");
+	} finally {
+		auth.close();
+		fresh.close();
+	}
+});
 
-		const credentials = store.listAuthCredentials("openai-codex");
-		expect(credentials).toHaveLength(2);
-		expect(readDisabledCauses(dbPath, "openai-codex")).toEqual([]);
-	});
-
-	it("dedupes openai-codex credentials when email matches but accountId differs", async () => {
-		if (!authStorage || !store) throw new Error("test setup failed");
-
-		await authStorage.credentials.set("openai-codex", [
-			createCredential({ suffix: "first", accountId: "account-a", email: "shared.user@example.com" }),
-			createCredential({ suffix: "second", accountId: "account-b", email: "shared.user@example.com" }),
-		]);
-
-		const credentials = store.listAuthCredentials("openai-codex");
-		expect(credentials).toHaveLength(1);
-		const [remaining] = credentials;
-		expect(remaining?.credential.type).toBe("oauth");
-		if (remaining?.credential.type !== "oauth") throw new Error("expected oauth credential");
-		expect(remaining.credential.accountId).toBe("account-b");
-		expect(remaining.credential.email).toBe("shared.user@example.com");
-	});
-
-	it("dedupes openai-codex credentials when matching email exists only in JWT profile claim but accountId differs", async () => {
-		if (!authStorage || !store) throw new Error("test setup failed");
-
-		await authStorage.credentials.set("openai-codex", [
-			createJwtOnlyCredential({ suffix: "first", accountId: "account-a", email: "shared.user@example.com" }),
-			createJwtOnlyCredential({ suffix: "second", accountId: "account-b", email: "shared.user@example.com" }),
-		]);
-
-		const credentials = store.listAuthCredentials("openai-codex");
-		expect(credentials).toHaveLength(1);
-		const [remaining] = credentials;
-		expect(remaining?.credential.type).toBe("oauth");
-		if (remaining?.credential.type !== "oauth") throw new Error("expected oauth credential");
-		expect(remaining.credential.accountId).toBe("account-b");
-	});
-
-	it("updates in-place when a codex credential with matching email replaces another account", async () => {
-		if (!store || !dbPath) throw new Error("test setup failed");
-
-		await store.replaceAuthCredentials("openai-codex", [
-			createJwtOnlyCredential({ suffix: "first", accountId: "account-a", email: "shared.user@example.com" }),
-		]);
-		await store.replaceAuthCredentials("openai-codex", [
-			createJwtOnlyCredential({ suffix: "second", accountId: "account-b", email: "shared.user@example.com" }),
-		]);
-
-		// Same email identity key → existing row is updated, not disabled+reinserted
-		expect(countCredentialRows(dbPath, "openai-codex")).toBe(1);
-		const credentials = store.listAuthCredentials("openai-codex");
-		expect(credentials).toHaveLength(1);
-		expect(readDisabledCauses(dbPath, "openai-codex")).toEqual([]);
-	});
-
-	it("updates in-place via AuthStorage.set when email matches across accounts", async () => {
-		if (!authStorage || !store || !dbPath) throw new Error("test setup failed");
-
-		await authStorage.credentials.set(
-			"openai-codex",
-			createCredential({ suffix: "first", accountId: "account-a", email: "shared.user@example.com" }),
-		);
-		await authStorage.credentials.set(
-			"openai-codex",
-			createCredential({ suffix: "second", accountId: "account-b", email: "shared.user@example.com" }),
-		);
-
-		// Same email identity key → updated in-place, no disabled rows
-		expect(countCredentialRows(dbPath, "openai-codex")).toBe(1);
-		const credentials = store.listAuthCredentials("openai-codex");
-		expect(credentials).toHaveLength(1);
-		const [remaining] = credentials;
-		expect(remaining?.credential.type).toBe("oauth");
-		if (remaining?.credential.type !== "oauth") throw new Error("expected oauth credential");
-		expect(remaining.credential.accountId).toBe("account-b");
-		expect(remaining.credential.email).toBe("shared.user@example.com");
-		expect(readDisabledCauses(dbPath, "openai-codex")).toEqual([]);
-	});
-
-	it("does not disable credentials for different accounts with different emails", async () => {
-		if (!authStorage || !store || !dbPath) throw new Error("test setup failed");
-
-		const credA = createCredential({ suffix: "first", accountId: "account-a", email: "user-a@example.com" });
-		const credB = createCredential({ suffix: "second", accountId: "account-b", email: "user-b@example.com" });
-		const credC = createCredential({ suffix: "third", accountId: "account-c", email: "user-c@example.com" });
-
-		// Simulate login flow: each login merges existing + new
-		await authStorage.credentials.set("openai-codex", credA);
-		await authStorage.credentials.set("openai-codex", [credA, credB]);
-		await authStorage.credentials.set("openai-codex", [credA, credB, credC]);
-
-		// All three accounts should remain active — no credential was replaced
-		const credentials = store.listAuthCredentials("openai-codex");
-		expect(credentials).toHaveLength(3);
-		expect(readDisabledCauses(dbPath, "openai-codex")).toEqual([]);
-	});
-
-	it("saveOAuth preserves unrelated codex accounts across reauth", async () => {
-		if (!store || !dbPath) throw new Error("test setup failed");
-
-		await store.saveOAuth(
-			"openai-codex",
-			createCredential({ suffix: "first", accountId: "account-a", email: "user-a@example.com" }),
-		);
-		await store.saveOAuth(
-			"openai-codex",
-			createCredential({ suffix: "second", accountId: "account-b", email: "user-b@example.com" }),
-		);
-		await store.saveOAuth(
-			"openai-codex",
-			createCredential({ suffix: "third", accountId: "account-c", email: "user-c@example.com" }),
-		);
-
-		const credentials = store.listAuthCredentials("openai-codex");
-		expect(credentials).toHaveLength(3);
-		expect(readDisabledCauses(dbPath, "openai-codex")).toEqual([]);
-	});
-
-	it("saveOAuth does not delete accounts missing from stale AuthStorage cache", async () => {
-		if (!store || !dbPath) throw new Error("test setup failed");
-
-		const staleStore = await SqliteAuthCredentialStore.open(dbPath);
-		const freshStore = await SqliteAuthCredentialStore.open(dbPath);
-		const staleAuthStorage = new AuthStorage(staleStore);
+describe("legacy auth credentials", () => {
+	async function migrate(
+		db: Database,
+		check: (store: SqliteAuthCredentialStore) => void | Promise<void>,
+	): Promise<void> {
+		const store = new SqliteAuthCredentialStore(db);
 		try {
-			await staleStore.saveOAuth(
-				"openai-codex",
-				createCredential({ suffix: "first", accountId: "account-a", email: "user-a@example.com" }),
-			);
-			await staleAuthStorage.credentials.reload();
-
-			// Another writer adds a second account after staleAuthStorage has already cached provider state.
-			await freshStore.saveOAuth(
-				"openai-codex",
-				createCredential({ suffix: "second", accountId: "account-b", email: "user-b@example.com" }),
-			);
-
-			// Reauth from the stale process should update only account A, not disable account B.
-			await staleStore.saveOAuth(
-				"openai-codex",
-				createCredential({ suffix: "reauth", accountId: "account-a", email: "user-a@example.com" }),
-			);
-
-			expect(staleStore.listAuthCredentials("openai-codex")).toHaveLength(2);
-			expect(readDisabledCauses(dbPath, "openai-codex")).toEqual([]);
+			await check(store);
 		} finally {
-			staleStore.close();
-			freshStore.close();
+			store.close();
 		}
+	}
+
+	it.each([CODEX, "anthropic"])("backfills the %s email identity when migrating v1", async provider => {
+		using db = new Database(":memory:");
+		createLegacyCredentialSchema(db, 1);
+		insertLegacy(db, provider, account("legacy"));
+		new SqliteAuthCredentialStore(db);
+		expectIdentity(db, provider, `email:${EMAIL}`);
 	});
 
-	it("prunes existing JWT-only codex duplicates on reload when email matches", async () => {
-		if (!store) throw new Error("test setup failed");
-
-		await store.replaceAuthCredentials("openai-codex", [
-			createJwtOnlyCredential({ suffix: "first", accountId: "account-a", email: "shared.user@example.com" }),
-			createJwtOnlyCredential({ suffix: "second", accountId: "account-b", email: "shared.user@example.com" }),
-		]);
-
-		const reloaded = new AuthStorage(store);
-		await reloaded.credentials.reload();
-
-		const credentials = store.listAuthCredentials("openai-codex");
-		expect(credentials).toHaveLength(1);
-		const [remaining] = credentials;
-		expect(remaining?.credential.type).toBe("oauth");
-		if (remaining?.credential.type !== "oauth") throw new Error("expected oauth credential");
-		expect(remaining.credential.accountId).toBe("account-b");
-	});
-
-	it("dedupes openai-codex credentials after reload when email matches even if accountId differs", async () => {
-		if (!store) throw new Error("test setup failed");
-
-		await store.replaceAuthCredentials("openai-codex", [
-			createCredential({ suffix: "first", accountId: "account-a", email: "shared.user@example.com" }),
-			createCredential({ suffix: "second", accountId: "account-b", email: "shared.user@example.com" }),
-		]);
-
-		const reloaded = new AuthStorage(store);
-		await reloaded.credentials.reload();
-
-		const credentials = store.listAuthCredentials("openai-codex");
-		expect(credentials).toHaveLength(1);
-		const [remaining] = credentials;
-		expect(remaining?.credential.type).toBe("oauth");
-		if (remaining?.credential.type !== "oauth") throw new Error("expected oauth credential");
-		expect(remaining.credential.accountId).toBe("account-b");
-		expect(remaining.credential.email).toBe("shared.user@example.com");
-	});
-
-	describe("AuthStorage anthropic email identity", () => {
-		it("keeps both anthropic credentials when accountId matches but emails differ", async () => {
-			if (!authStorage || !store || !dbPath) throw new Error("test setup failed");
-
-			await authStorage.credentials.set("anthropic", [
-				createCredential({ suffix: "first", accountId: "shared-org", email: "first.user@example.com" }),
-				createCredential({ suffix: "second", accountId: "shared-org", email: "second.user@example.com" }),
-			]);
-
-			const credentials = store.listAuthCredentials("anthropic");
-			expect(credentials).toHaveLength(2);
-			expect(readDisabledCauses(dbPath, "anthropic")).toEqual([]);
-		});
-
-		it("dedupes anthropic credentials when email matches but accountId differs", async () => {
-			if (!authStorage || !store) throw new Error("test setup failed");
-
-			await authStorage.credentials.set("anthropic", [
-				createCredential({ suffix: "first", accountId: "org-a", email: "shared.user@example.com" }),
-				createCredential({ suffix: "second", accountId: "org-b", email: "shared.user@example.com" }),
-			]);
-
-			const credentials = store.listAuthCredentials("anthropic");
-			expect(credentials).toHaveLength(1);
-			const [remaining] = credentials;
-			expect(remaining?.credential.type).toBe("oauth");
-			if (remaining?.credential.type !== "oauth") throw new Error("expected oauth credential");
-			expect(remaining.credential.accountId).toBe("org-b");
-			expect(remaining.credential.email).toBe("shared.user@example.com");
-		});
-
-		it("backfills anthropic identity_key from email when migrating v1 auth schema", async () => {
-			if (!tempDir) throw new Error("test setup failed");
-
-			const legacyDbPath = path.join(tempDir, "legacy-v1-anthropic-agent.db");
-			const legacyDb = new Database(legacyDbPath);
-			legacyDb.run(`
-				CREATE TABLE auth_schema_version (
-					id INTEGER PRIMARY KEY CHECK (id = 1),
-					version INTEGER NOT NULL
-				);
-				INSERT INTO auth_schema_version(id, version) VALUES (1, 1);
-				CREATE TABLE auth_credentials (
-					id INTEGER PRIMARY KEY AUTOINCREMENT,
-					provider TEXT NOT NULL,
-					credential_type TEXT NOT NULL,
-					data TEXT NOT NULL,
-					disabled_cause TEXT DEFAULT NULL,
-					created_at INTEGER NOT NULL DEFAULT (unixepoch()),
-					updated_at INTEGER NOT NULL DEFAULT (unixepoch())
-				);
-			`);
-			legacyDb
-				.query(
-					"INSERT INTO auth_credentials (provider, credential_type, data, disabled_cause, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)",
-				)
-				.run(
-					"anthropic",
-					"oauth",
-					JSON.stringify(
-						createCredential({
-							suffix: "legacy-v1-anthropic",
-							accountId: "legacy-org",
-							email: "legacy-anthropic@example.com",
-						}),
-					),
-					null,
-					LEGACY_TIMESTAMP,
-					LEGACY_TIMESTAMP,
-				);
-			legacyDb.close();
-
-			const migratedStore = await SqliteAuthCredentialStore.open(legacyDbPath);
-			try {
-				expect(readStoredIdentityRows(legacyDbPath, "anthropic")).toEqual([
-					{ identity_key: "email:legacy-anthropic@example.com", disabled_cause: null },
-				]);
-			} finally {
-				migratedStore.close();
-			}
+	it("preserves v3 identities while migrating SQLite timestamp defaults", async () => {
+		using db = new Database(":memory:");
+		createLegacyCredentialSchema(db, 3);
+		insertLegacy(db, CODEX, account("legacy"));
+		db.run("UPDATE auth_credentials SET identity_key = ?", [`email:${EMAIL}`]);
+		await migrate(db, () => {
+			expect(authSchemaVersion(db)).toBe(9);
+			expectModernDefaults(db);
+			expectIdentity(db, CODEX, `email:${EMAIL}`);
 		});
 	});
-	it("stores the disable cause when a credential is soft-disabled", async () => {
-		if (!store || !dbPath) throw new Error("test setup failed");
 
-		await store.replaceAuthCredentials("openai-codex", [
-			createCredential({ suffix: "only", accountId: "account-a", email: "only@example.com" }),
-		]);
-
-		const [credential] = store.listAuthCredentials("openai-codex");
-		if (!credential) throw new Error("expected stored credential");
-
-		const disabledCause = "oauth refresh failed: invalid_grant";
-		await store.deleteAuthCredential(credential.id, disabledCause);
-
-		expect(store.listAuthCredentials("openai-codex")).toHaveLength(0);
-		expect(readDisabledCauses(dbPath, "openai-codex")).toEqual([disabledCause]);
+	it("backfills the identity and disabled cause on legacy disabled rows", async () => {
+		using db = new Database(":memory:");
+		createLegacyCredentialSchema(db, null);
+		insertLegacy(db, CODEX, account("legacy"));
+		db.run("UPDATE auth_credentials SET disabled = 1");
+		await migrate(db, store => {
+			expect(store.listAuthCredentials(CODEX)).toEqual([]);
+			expect(identityRows(db, CODEX)).toEqual([{ identity_key: `email:${EMAIL}`, disabled_cause: "disabled" }]);
+		});
 	});
 
-	it("re-keys stored SingularityAPI credentials into the product that accepts them", async () => {
-		if (!tempDir) throw new Error("test setup failed");
-
-		const splitDbPath = path.join(tempDir, "singularityapi-split-agent.db");
-		const legacyDb = new Database(splitDbPath);
-		legacyDb.run(`
-			CREATE TABLE auth_schema_version (
-				id INTEGER PRIMARY KEY CHECK (id = 1),
-				version INTEGER NOT NULL
-			);
-			INSERT INTO auth_schema_version(id, version) VALUES (1, 7);
-			CREATE TABLE auth_credentials (
-				id INTEGER PRIMARY KEY AUTOINCREMENT,
-				provider TEXT NOT NULL,
-				credential_type TEXT NOT NULL,
-				data TEXT NOT NULL,
-				disabled_cause TEXT DEFAULT NULL,
-				identity_key TEXT DEFAULT NULL,
-				created_at INTEGER NOT NULL DEFAULT (unixepoch()),
-				updated_at INTEGER NOT NULL DEFAULT (unixepoch())
-			);
+	it("routes legacy SingularityAPI keys and blocks to the matching products", async () => {
+		using db = new Database(":memory:");
+		createLegacyCredentialSchema(db, 7);
+		db.run(`
 			CREATE TABLE auth_credential_blocks (
 				credential_id INTEGER NOT NULL,
 				provider_key TEXT NOT NULL,
@@ -454,554 +235,178 @@ describe("AuthStorage openai-codex email dedupe", () => {
 				updated_at INTEGER NOT NULL,
 				PRIMARY KEY (credential_id, provider_key, block_scope)
 			);
+			INSERT INTO auth_credential_blocks VALUES (2, 'singularityapi:api_key', 'shared', 1700000000, 1700000000);
 		`);
-		const insertCredential = legacyDb.query(
-			"INSERT INTO auth_credentials (provider, credential_type, data, identity_key, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)",
-		);
-		// One row per product, both stored under the retired shared id: the
-		// gateway key carries the `sk-sapi-` prefix, the lane key does not.
-		insertCredential.run(
-			"singularityapi",
-			"api_key",
-			JSON.stringify({ key: "sk-sapi-live-abc", source: "login" }),
-			null,
-			LEGACY_TIMESTAMP,
-			LEGACY_TIMESTAMP,
-		);
-		insertCredential.run(
-			"singularityapi",
-			"api_key",
-			JSON.stringify({ key: "sk-sing-lane-abc", source: "login" }),
-			null,
-			LEGACY_TIMESTAMP,
-			LEGACY_TIMESTAMP,
-		);
-		legacyDb
-			.query(
-				"INSERT INTO auth_credential_blocks (credential_id, provider_key, block_scope, blocked_until_ms, updated_at) VALUES (?, ?, ?, ?, ?)",
-			)
-			.run(2, "singularityapi:api_key", "shared", LEGACY_TIMESTAMP, LEGACY_TIMESTAMP);
-		legacyDb.close();
-
-		const migratedStore = await SqliteAuthCredentialStore.open(splitDbPath);
-		try {
-			expect(readAuthSchemaVersion(splitDbPath)).toBe(8);
-			const inspect = new Database(splitDbPath, { readonly: true });
-			try {
-				const readKeys = (provider: string): string[] => {
-					// Rows were inserted by this test above; the cast names their shape.
-					const rows = inspect
-						.query("SELECT data FROM auth_credentials WHERE provider = ? ORDER BY id ASC")
-						.all(provider) as Array<{ data: string }>;
-					return rows.map(row => {
-						const parsed: unknown = JSON.parse(row.data);
-						if (
-							typeof parsed !== "object" ||
-							parsed === null ||
-							!("key" in parsed) ||
-							typeof parsed.key !== "string"
-						) {
-							throw new Error("credential payload is missing a string key");
-						}
-						return parsed.key;
-					});
-				};
-				// Each key lands on the product that accepts it — a gateway key on the
-				// lanes would 401, and leaving either under the retired id would make
-				// it invisible to both providers.
-				expect(readKeys("singularityapi-dev")).toEqual(["sk-sapi-live-abc"]);
-				expect(readKeys("singularityapi-tech")).toEqual(["sk-sing-lane-abc"]);
-				expect(readKeys("singularityapi")).toEqual([]);
-				// Rate-limit state travels with the credential: a block recorded under
-				// the old provider key must not be dropped, nor outlive the rename.
-				// Rows were inserted by this test above; the cast names their shape.
-				const blockRows = inspect
-					.query("SELECT provider_key FROM auth_credential_blocks ORDER BY credential_id ASC")
-					.all() as Array<{ provider_key: string }>;
-				expect(blockRows.map(row => row.provider_key)).toEqual(["singularityapi-tech:api_key"]);
-			} finally {
-				inspect.close();
-			}
-		} finally {
-			migratedStore.close();
-		}
+		insertLegacy(db, "singularityapi", { key: "sk-sapi-live-abc", source: "login" });
+		insertLegacy(db, "singularityapi", { key: "sk-sing-lane-abc", source: "login" });
+		await migrate(db, store => {
+			expect(authSchemaVersion(db)).toBe(9);
+			expect(store.getApiKey("singularityapi-dev")).toBe("sk-sapi-live-abc");
+			expect(store.getApiKey("singularityapi-tech")).toBe("sk-sing-lane-abc");
+			expect(store.listAuthCredentials("singularityapi")).toEqual([]);
+			expect(db.query("SELECT provider_key FROM auth_credential_blocks").all()).toEqual([
+				{ provider_key: "singularityapi-tech:api_key" },
+			]);
+		});
 	});
 
-	it("creates fresh auth schema without unixepoch defaults", async () => {
-		if (!tempDir) throw new Error("test setup failed");
-
-		const freshDbPath = path.join(tempDir, "fresh-schema-agent.db");
-		const freshStore = await SqliteAuthCredentialStore.open(freshDbPath);
-		try {
-			expect(readAuthSchemaVersion(freshDbPath)).toBe(8);
-			expect(readTableSql(freshDbPath, "auth_credentials")).not.toContain("unixepoch(");
-			expect(readTableSql(freshDbPath, "auth_credentials")).toContain("strftime('%s','now')");
-		} finally {
-			freshStore.close();
-		}
+	it("preserves a newer schema version instead of downgrading it", async () => {
+		using db = new Database(":memory:");
+		createLegacyCredentialSchema(db, 10, { salt: true });
+		await migrate(db, () => {
+			expect(authSchemaVersion(db)).toBe(10);
+		});
 	});
 
-	it("preserves newer auth schema versions instead of downgrading them", async () => {
-		if (!tempDir) throw new Error("test setup failed");
-
-		const futureDbPath = path.join(tempDir, "future-schema-agent.db");
-		const futureDb = new Database(futureDbPath);
-		futureDb.run(`
-			CREATE TABLE auth_schema_version (
-				id INTEGER PRIMARY KEY CHECK (id = 1),
-				version INTEGER NOT NULL
-			);
-			INSERT INTO auth_schema_version(id, version) VALUES (1, 9);
-			CREATE TABLE auth_credentials (
-				id INTEGER PRIMARY KEY AUTOINCREMENT,
-				provider TEXT NOT NULL,
-				credential_type TEXT NOT NULL,
-				data TEXT NOT NULL,
-				disabled_cause TEXT DEFAULT NULL,
-				identity_key TEXT DEFAULT NULL,
-				created_at INTEGER NOT NULL DEFAULT (unixepoch()),
-				updated_at INTEGER NOT NULL DEFAULT (unixepoch())
-			);
-		`);
-		futureDb.close();
-
-		const reopenedStore = await SqliteAuthCredentialStore.open(futureDbPath);
-		try {
-			expect(readAuthSchemaVersion(futureDbPath)).toBe(9);
-		} finally {
-			reopenedStore.close();
-		}
+	it("repairs a store stamped v9 without the salt column", async () => {
+		using db = new Database(":memory:");
+		createLegacyCredentialSchema(db, 9, { modernDefaults: true });
+		insertLegacy(db, "openai", { key: "sk-stamped-v9" });
+		await migrate(db, async store => {
+			expect(store.getApiKey("openai")).toBe("sk-stamped-v9");
+			await store.saveApiKey("openai", "sk-after-repair");
+			expect(store.getApiKey("openai")).toBe("sk-after-repair");
+		});
 	});
 
-	it("reopens a current-schema db without issuing write transactions", async () => {
-		if (!tempDir) throw new Error("test setup failed");
-
-		const reopenDbPath = path.join(tempDir, "reopen-noop-agent.db");
-		const first = await SqliteAuthCredentialStore.open(reopenDbPath);
-		// api_key rows never derive an identity_key, so this leaves a NULL row
-		// the boot-time backfill scan must skip without a no-op UPDATE.
+	it("reopens a current-schema database without committing a write", async () => {
+		await using dir = await TempDir.create();
+		const dbPath = dir.join("agent.db");
+		const first = await SqliteAuthCredentialStore.open(dbPath);
+		// API key rows leave a NULL identity that the backfill must not rewrite.
 		await first.saveApiKey("openai", "sk-reopen-noop");
 		first.close();
-
-		// PRAGMA data_version, read from a second connection, increments whenever
-		// another connection commits a write; reopening a current-schema store
-		// (already-WAL pragmas, IF NOT EXISTS DDL, current version row, and an
-		// underivable NULL identity_key row) must not move it.
-		const observer = new Database(reopenDbPath, { readonly: true });
+		using observer = new Database(dbPath, { readonly: true });
+		const dataVersion = () => observer.query("PRAGMA data_version").get();
+		const before = dataVersion();
+		const reopened = await SqliteAuthCredentialStore.open(dbPath);
 		try {
-			const before = (observer.query("PRAGMA data_version").get() as { data_version: number }).data_version;
-			const reopened = await SqliteAuthCredentialStore.open(reopenDbPath);
-			try {
-				expect(reopened.listAuthCredentials("openai")).toHaveLength(1);
-				expect(readAuthSchemaVersion(reopenDbPath)).toBe(8);
-			} finally {
-				reopened.close();
-			}
-			const after = (observer.query("PRAGMA data_version").get() as { data_version: number }).data_version;
-			expect(after).toBe(before);
+			expect(reopened.getApiKey("openai")).toBe("sk-reopen-noop");
+			expect(authSchemaVersion(observer)).toBe(9);
+			expect(dataVersion()).toEqual(before);
 		} finally {
-			observer.close();
-		}
-	});
-
-	it("migrates v3 auth schema away from unixepoch defaults", async () => {
-		if (!tempDir) throw new Error("test setup failed");
-
-		const legacyDbPath = path.join(tempDir, "legacy-v3-agent.db");
-		const legacyDb = new Database(legacyDbPath);
-		legacyDb.run(`
-			CREATE TABLE auth_schema_version (
-				id INTEGER PRIMARY KEY CHECK (id = 1),
-				version INTEGER NOT NULL
-			);
-			INSERT INTO auth_schema_version(id, version) VALUES (1, 3);
-			CREATE TABLE auth_credentials (
-				id INTEGER PRIMARY KEY AUTOINCREMENT,
-				provider TEXT NOT NULL,
-				credential_type TEXT NOT NULL,
-				data TEXT NOT NULL,
-				disabled_cause TEXT DEFAULT NULL,
-				identity_key TEXT DEFAULT NULL,
-				created_at INTEGER NOT NULL DEFAULT (unixepoch()),
-				updated_at INTEGER NOT NULL DEFAULT (unixepoch())
-			);
-		`);
-		legacyDb
-			.query(
-				"INSERT INTO auth_credentials (provider, credential_type, data, disabled_cause, identity_key, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
-			)
-			.run(
-				"openai-codex",
-				"oauth",
-				JSON.stringify(
-					createCredential({
-						suffix: "legacy-v3",
-						accountId: "legacy-v3-account",
-						email: "legacy-v3@example.com",
-					}),
-				),
-				null,
-				"email:legacy-v3@example.com",
-				LEGACY_TIMESTAMP,
-				LEGACY_TIMESTAMP,
-			);
-		legacyDb.close();
-
-		const migratedStore = await SqliteAuthCredentialStore.open(legacyDbPath);
-		try {
-			expect(readAuthSchemaVersion(legacyDbPath)).toBe(8);
-			expect(readTableSql(legacyDbPath, "auth_credentials")).not.toContain("unixepoch(");
-			expect(readTableSql(legacyDbPath, "auth_credentials")).toContain("strftime('%s','now')");
-			expect(readStoredIdentityRows(legacyDbPath, "openai-codex")).toEqual([
-				{ identity_key: "email:legacy-v3@example.com", disabled_cause: null },
-			]);
-		} finally {
-			migratedStore.close();
-		}
-	});
-
-	it("backfills identity_key when migrating v1 auth schema", async () => {
-		if (!tempDir) throw new Error("test setup failed");
-
-		const legacyDbPath = path.join(tempDir, "legacy-v1-agent.db");
-		const legacyDb = new Database(legacyDbPath);
-		legacyDb.run(`
-			CREATE TABLE auth_schema_version (
-				id INTEGER PRIMARY KEY CHECK (id = 1),
-				version INTEGER NOT NULL
-			);
-			INSERT INTO auth_schema_version(id, version) VALUES (1, 1);
-			CREATE TABLE auth_credentials (
-				id INTEGER PRIMARY KEY AUTOINCREMENT,
-				provider TEXT NOT NULL,
-				credential_type TEXT NOT NULL,
-				data TEXT NOT NULL,
-				disabled_cause TEXT DEFAULT NULL,
-				created_at INTEGER NOT NULL DEFAULT (unixepoch()),
-				updated_at INTEGER NOT NULL DEFAULT (unixepoch())
-			);
-		`);
-		legacyDb
-			.query(
-				"INSERT INTO auth_credentials (provider, credential_type, data, disabled_cause, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)",
-			)
-			.run(
-				"openai-codex",
-				"oauth",
-				JSON.stringify(
-					createCredential({
-						suffix: "legacy-v1",
-						accountId: "legacy-v1-account",
-						email: "legacy-v1@example.com",
-					}),
-				),
-				null,
-				LEGACY_TIMESTAMP,
-				LEGACY_TIMESTAMP,
-			);
-		legacyDb.close();
-
-		const migratedStore = await SqliteAuthCredentialStore.open(legacyDbPath);
-		try {
-			expect(readStoredIdentityRows(legacyDbPath, "openai-codex")).toEqual([
-				{ identity_key: "email:legacy-v1@example.com", disabled_cause: null },
-			]);
-		} finally {
-			migratedStore.close();
-		}
-	});
-
-	it("backfills disabled cause and identity_key when migrating legacy disabled rows", async () => {
-		if (!tempDir) throw new Error("test setup failed");
-
-		const legacyDbPath = path.join(tempDir, "legacy-agent.db");
-		const legacyDb = new Database(legacyDbPath);
-		legacyDb.run(`
-			CREATE TABLE auth_credentials (
-				id INTEGER PRIMARY KEY AUTOINCREMENT,
-				provider TEXT NOT NULL,
-				credential_type TEXT NOT NULL,
-				data TEXT NOT NULL,
-				disabled INTEGER NOT NULL DEFAULT 0,
-				created_at INTEGER NOT NULL DEFAULT (unixepoch()),
-				updated_at INTEGER NOT NULL DEFAULT (unixepoch())
-			);
-		`);
-		legacyDb
-			.query(
-				"INSERT INTO auth_credentials (provider, credential_type, data, disabled, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)",
-			)
-			.run(
-				"openai-codex",
-				"oauth",
-				JSON.stringify(
-					createCredential({ suffix: "legacy", accountId: "legacy-account", email: "legacy@example.com" }),
-				),
-				1,
-				LEGACY_TIMESTAMP,
-				LEGACY_TIMESTAMP,
-			);
-		legacyDb.close();
-
-		const migratedStore = await SqliteAuthCredentialStore.open(legacyDbPath);
-		try {
-			expect(migratedStore.listAuthCredentials("openai-codex")).toHaveLength(0);
-			expect(readStoredIdentityRows(legacyDbPath, "openai-codex")).toEqual([
-				{ identity_key: "email:legacy@example.com", disabled_cause: "disabled" },
-			]);
-		} finally {
-			migratedStore.close();
+			reopened.close();
 		}
 	});
 });
 
-describe("AuthStorage OAuth login upgrade and multi-account coexistence", () => {
-	let tempDir = "";
+describe("login upgrades", () => {
+	afterEach(() => unregisterOAuthProviders(SOURCE));
 
-	beforeEach(async () => {
-		tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-auth-login-test-"));
-	});
-
-	afterEach(async () => {
-		unregisterOAuthProviders("auth-storage-login-upgrade-test");
-		if (tempDir) {
-			await removeWithRetries(tempDir);
-		}
-	});
-
-	it("allows multiple OAuth accounts to coexist and replaces legacy api_key rows on OAuth login", async () => {
-		if (!tempDir) throw new Error("test setup failed");
-
-		const dbPath = path.join(tempDir, "login-upgrade.db");
-		const authStorage = await AuthStorage.create(dbPath);
-
-		try {
-			// 1. Setup a legacy api_key credential
-			await authStorage.credentials.set("unit-login-upgrade", { type: "api_key", key: "sk-legacy-key" });
-			expect(await authStorage.keys.get("unit-login-upgrade")).toBe("sk-legacy-key");
-
-			// 2. Register custom oauth provider
-			let loginReturns: (Omit<OAuthCredential, "type"> & { type?: string }) | null = null;
-			registerOAuthProvider({
-				id: "unit-login-upgrade",
-				name: "Unit Login Upgrade",
-				sourceId: "auth-storage-login-upgrade-test",
-				login: async () => {
-					if (!loginReturns) throw new Error("no credentials");
-					const { type: _type, ...rest } = loginReturns;
-					return rest;
-				},
-				refreshToken: async () => {
-					if (!loginReturns) throw new Error("no credentials");
-					const { type: _type, ...rest } = loginReturns;
-					return rest;
-				},
-			});
-
-			// 3. Login first OAuth account
-			loginReturns = {
-				refresh: "refresh-token-1",
-				access: "access-token-1",
-				expires: Date.now() + 60_000,
-				projectId: "project-1",
-				email: "user-1@example.com",
-			};
-			await authStorage.oauth.login("unit-login-upgrade", {
-				onAuth: () => {},
-				onPrompt: async () => "",
-			});
-
-			// Legacy api_key should be gone/replaced, and first oauth account is active.
-			// getApiKey should now return the first OAuth access token (since the api_key is gone).
-			expect(await authStorage.keys.get("unit-login-upgrade")).toBe("access-token-1");
-			const firstRows = readStoredIdentityRows(dbPath, "unit-login-upgrade");
-			expect(firstRows).toEqual([
-				{ identity_key: null, disabled_cause: "replaced by oauth login" },
-				{ identity_key: "email:user-1@example.com", disabled_cause: null },
-			]);
-
-			// 4. Login second OAuth account
-			loginReturns = {
-				refresh: "refresh-token-2",
-				access: "access-token-2",
-				expires: Date.now() + 60_000,
-				projectId: "project-2",
-				email: "user-2@example.com",
-			};
-			await authStorage.oauth.login("unit-login-upgrade", {
-				onAuth: () => {},
-				onPrompt: async () => "",
-			});
-
-			// Both OAuth accounts should coexist! No accounts should be disabled
-			const secondRows = readStoredIdentityRows(dbPath, "unit-login-upgrade");
-			expect(secondRows).toEqual([
-				{ identity_key: null, disabled_cause: "replaced by oauth login" },
-				{ identity_key: "email:user-1@example.com", disabled_cause: null },
-				{ identity_key: "email:user-2@example.com", disabled_cause: null },
-			]);
-		} finally {
-			authStorage.close();
-		}
-	});
-
-	it("keeps existing NVIDIA API keys active when login adds another key", async () => {
-		if (!tempDir) throw new Error("test setup failed");
-
-		const dbPath = path.join(tempDir, "api-key-rotation.db");
-		const authStorage = await AuthStorage.create(dbPath);
-		const prompts = ["nvapi-first", "nvapi-second"];
-		const fetchMock: FetchImpl = async () =>
-			new Response("{}", { status: 200, headers: { "Content-Type": "application/json" } });
-
-		try {
-			await authStorage.oauth.login("nvidia", {
-				onAuth: () => {},
-				onPrompt: async () => prompts.shift() ?? "",
-				fetch: fetchMock,
-			});
-			await authStorage.oauth.login("nvidia", {
-				onAuth: () => {},
-				onPrompt: async () => prompts.shift() ?? "",
-				fetch: fetchMock,
-			});
-
-			expect(authStorage.credentials.list("nvidia").map(entry => entry.credential)).toEqual([
-				{ type: "api_key", key: "nvapi-first", source: "login" },
-				{ type: "api_key", key: "nvapi-second", source: "login" },
-			]);
-
-			const selectedKeys = new Set<string>();
-			for (let index = 0; index < 64; index += 1) {
-				const key = await authStorage.keys.get("nvidia", `session-${index}`);
-				if (key) selectedKeys.add(key);
-			}
-			expect(selectedKeys).toEqual(new Set(["nvapi-first", "nvapi-second"]));
-		} finally {
-			authStorage.close();
-		}
-	});
-});
-
-describe("AuthStorage persistent session stickiness", () => {
-	let tempDir = "";
-	let dbPath = "";
-
-	beforeEach(async () => {
-		tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-auth-test-"));
-		dbPath = path.join(tempDir, "auth.db");
-	});
-
-	afterEach(async () => {
-		await removeWithRetries(tempDir);
-	});
-
-	it("persists session-sticky credentials across AuthStorage restarts", async () => {
-		// 1. Initialize AuthStorage and log in two accounts
-		let authStorage = new AuthStorage(new SqliteAuthCredentialStore(new Database(dbPath)));
-
-		try {
-			const credential1: OAuthCredential = {
-				type: "oauth",
-				refresh: "refresh-token-1",
-				access: "access-token-1",
-				expires: Date.now() + 3600_000,
-				projectId: "project-1",
-				email: "user-1@example.com",
-			};
-			const credential2: OAuthCredential = {
-				type: "oauth",
-				refresh: "refresh-token-2",
-				access: "access-token-2",
-				expires: Date.now() + 3600_000,
-				projectId: "project-2",
-				email: "user-2@example.com",
-			};
-			await authStorage.credentials.set("unit-session-stickiness", [credential1, credential2]);
-
-			// 2. Resolve initial key for session-1
-			const key1 = await authStorage.keys.get("unit-session-stickiness", "session-1");
-			expect(key1).toBe("access-token-2");
-
-			// 3. Rotate session-1's sticky credential to the sibling
-			await authStorage.limits.rotate("unit-session-stickiness", "session-1");
-			const key2 = await authStorage.keys.get("unit-session-stickiness", "session-1");
-			expect(key2).toBe("access-token-1");
-
-			// 4. Close AuthStorage to simulate process restart
-			authStorage.close();
-
-			// 5. Re-instantiate AuthStorage using the same DB
-			authStorage = new AuthStorage(new SqliteAuthCredentialStore(new Database(dbPath)));
-			await authStorage.credentials.reload();
-
-			// 6. Retrieve the sticky key again for session-1 (should still be access-token-1)
-			const key3 = await authStorage.keys.get("unit-session-stickiness", "session-1");
-			expect(key3).toBe("access-token-1");
-
-			authStorage.close();
-		} finally {
-			// No-op
-		}
-	});
-
-	it("drops persisted session stickiness after a lower-index credential is removed", async () => {
-		const provider = "unit-sticky-invalidation";
-		const mk = (suffix: string): OAuthCredential => ({
-			type: "oauth",
-			refresh: `refresh-${suffix}`,
-			access: `access-${suffix}`,
-			expires: Date.now() + 3600_000,
-			projectId: `project-${suffix}`,
-			email: `user-${suffix}@example.com`,
+	it("replaces an API key with OAuth and preserves accounts on subsequent OAuth logins", async () => {
+		const provider = "unit-login-upgrade";
+		const db = new Database(":memory:");
+		const auth = new AuthStorage(new SqliteAuthCredentialStore(db));
+		let credential = oauthCredential("first", { email: "a@example.com" });
+		registerOAuthProvider({
+			id: provider,
+			name: provider,
+			sourceId: SOURCE,
+			login: async () => credential,
+			refreshToken: async () => credential,
 		});
-		const initialCredentials = [mk("a"), mk("b"), mk("c"), mk("d")];
-		const remainingCredentials = initialCredentials.slice(1);
-
-		let authStorage = new AuthStorage(new SqliteAuthCredentialStore(new Database(dbPath)));
-		await authStorage.credentials.set(provider, initialCredentials);
-		let rows = authStorage.credentials.list(provider);
-
-		const control = new AuthStorage(
-			new SqliteAuthCredentialStore(new Database(path.join(tempDir, "sticky-control.db"))),
-		);
-		await control.credentials.set(provider, remainingCredentials);
-		let session: string | undefined;
-		let stuckId = -1;
-		let stuckIndex = -1;
-		let stuckToken: string | undefined;
-		let freshToken: string | undefined;
 		try {
-			for (let i = 0; i < 256 && session === undefined; i++) {
-				const candidate = `sticky-probe-${i}`;
-				const token = await authStorage.keys.get(provider, candidate);
-				const expectedFreshToken = await control.keys.get(provider, candidate);
-				const index = rows.findIndex(row => (row.credential as OAuthCredential).access === token);
-				if (index >= 1 && index <= rows.length - 2 && token !== expectedFreshToken) {
-					session = candidate;
-					stuckIndex = index;
-					stuckId = rows[index].id;
-					stuckToken = token;
-					freshToken = expectedFreshToken;
-				}
+			await auth.credentials.set(provider, { type: "api_key", key: "sk-legacy-key" });
+			const login = () => auth.oauth.login(provider, { onAuth() {}, onPrompt: async () => "" });
+			await login();
+			expect(await auth.keys.get(provider)).toBe("access-first");
+			credential = oauthCredential("second", { email: "b@example.com" });
+			await login();
+			expect(identityRows(db, provider)).toEqual([
+				{ identity_key: null, disabled_cause: "replaced by oauth login" },
+				{ identity_key: "email:a@example.com", disabled_cause: null },
+				{ identity_key: "email:b@example.com", disabled_cause: null },
+			]);
+		} finally {
+			auth.close();
+		}
+	});
+
+	it("keeps existing NVIDIA login keys active and usable alongside new keys", async () => {
+		const auth = await AuthStorage.create(":memory:");
+		const keys = ["nvapi-first", "nvapi-second"];
+		try {
+			for (const key of keys) {
+				await auth.oauth.login("nvidia", {
+					onAuth() {},
+					onPrompt: async () => key,
+					fetch: async () => Response.json({}),
+				});
 			}
+			expect(auth.credentials.list("nvidia").map(row => row.credential)).toEqual(
+				keys.map(key => ({ type: "api_key", key, source: "login" })),
+			);
+			const selected = new Set<string | undefined>();
+			for (let i = 0; i < 64 && selected.size < keys.length; i++)
+				selected.add(await auth.keys.get("nvidia", `session-${i}`));
+			expect(selected).toEqual(new Set(keys));
+		} finally {
+			auth.close();
+		}
+	});
+});
+
+describe("persisted session stickiness", () => {
+	it("retains a rotated sticky credential after restart", async () => {
+		await using dir = await TempDir.create();
+		const dbPath = dir.join("agent.db");
+		const provider = "unit-session-stickiness";
+		const session = "session-1";
+		const auth = await openAuth(dbPath);
+		const accounts = [account("a", "a@example.com"), account("b", "b@example.com")];
+		let rotated: string | undefined;
+		try {
+			await auth.credentials.set(provider, accounts);
+			const original = await auth.keys.get(provider, session);
+			expect(accounts.some(row => row.access === original)).toBe(true);
+			await auth.limits.rotate(provider, session);
+			rotated = await auth.keys.get(provider, session);
+			expect(rotated).toBe(accounts.find(row => row.access !== original)?.access);
+		} finally {
+			auth.close();
+		}
+		const reopened = await openAuth(dbPath);
+		try {
+			await reopened.credentials.reload();
+			expect(await reopened.keys.get(provider, session)).toBe(rotated);
+		} finally {
+			reopened.close();
+		}
+	});
+
+	it("drops a persisted pin when removing a lower-index credential", async () => {
+		await using dir = await TempDir.create();
+		const dbPath = dir.join("agent.db");
+		const provider = "unit-sticky-invalidation";
+		const accounts = ["a", "b", "c", "d"].map(id => account(id, `${id}@example.com`));
+		const auth = await openAuth(dbPath);
+		const control = await AuthStorage.create(":memory:");
+		let probe: { session: string; fresh: string; sticky: string } | undefined;
+		try {
+			await auth.credentials.set(provider, accounts);
+			await control.credentials.set(provider, accounts.slice(1));
+			for (let i = 0; i < 256 && !probe; i++) {
+				const session = `sticky-probe-${i}`;
+				const sticky = await auth.keys.get(provider, session);
+				const fresh = await control.keys.get(provider, session);
+				if (fresh && (sticky === "access-b" || sticky === "access-c") && sticky !== fresh)
+					probe = { session, fresh, sticky };
+			}
+			const [first] = auth.credentials.list(provider);
+			expect(await auth.credentials.removeById(provider, first.id)).toBe(true);
 		} finally {
 			control.close();
+			auth.close();
 		}
-		expect(session).toBeDefined();
-		expect(freshToken).toBeDefined();
-
-		expect(await authStorage.credentials.removeById(provider, rows[0].id)).toBe(true);
-		authStorage.close();
-
-		authStorage = new AuthStorage(new SqliteAuthCredentialStore(new Database(dbPath)));
-		await authStorage.credentials.reload();
-		rows = authStorage.credentials.list(provider);
-		expect(rows.findIndex(row => row.id === stuckId)).toBe(stuckIndex - 1);
-
-		const resolved = await authStorage.keys.get(provider, session);
-		authStorage.close();
-		expect(resolved).toBe(freshToken);
-		expect(resolved).not.toBe(stuckToken);
+		if (!probe) throw new Error("expected a session with different pinned and fresh accounts");
+		const reopened = await openAuth(dbPath);
+		try {
+			await reopened.credentials.reload();
+			const resolved = await reopened.keys.get(provider, probe.session);
+			expect(resolved).toBe(probe.fresh);
+			expect(resolved).not.toBe(probe.sticky);
+		} finally {
+			reopened.close();
+		}
 	});
 });

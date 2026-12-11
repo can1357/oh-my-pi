@@ -1,13 +1,151 @@
+import { judgeQuestions } from "@oh-my-pi/pi-ai";
+import { isRecord } from "@oh-my-pi/pi-utils";
 import { combine, register } from "../config/registry";
 import { cfgAutolearnEnabled } from "../autolearn/settings";
 import { cfgBashEnabled } from "../exec/settings";
+import { cfgEditMode } from "../edit/settings";
 import { cfgCompactionExperimentalContextManagement } from "../session/context-settings";
 import { cfgEvalJs, cfgEvalPy } from "../eval/settings";
-import { cfgIdaAvailable } from "../ida/install";
 import { cfgLspEnabled } from "../lsp/settings";
+import toolInterceptorQuestionsFile from "../prompts/judge/tool-interceptor.json" with { type: "json" };
 import { cfgTaskMaxRecursionDepth } from "../task/settings";
 
 const EMPTY_STRING_ARRAY: string[] = [];
+const TOOL_INTERCEPTOR_QUESTIONS = judgeQuestions(toolInterceptorQuestionsFile);
+
+/**
+ * One tool-interceptor rule (`toolInterceptor.rules`).
+ *
+ * Applies to tools matching `tools` (omitted matches all tools, `*` wildcards supported).
+ * - `pattern` alone: blocks synchronously when the regex matches.
+ * - `question` alone: asks the `judge` model role whether the yes/no question holds (`P(yes) >= threshold`).
+ * - `pattern` + `question`: `pattern` is a fast regex prefilter; the judge is queried only when `pattern` matches.
+ */
+export interface ToolInterceptorRule {
+	/** Tool name(s) or `*` glob pattern(s) this rule applies to (e.g. `"eval"`, `["eval", "bash"]`, `"mcp__*"`). */
+	tools?: string | readonly string[];
+	/** Optional replacement tool that must be active in the session for the rule to fire. */
+	suggestedTool?: string;
+	/** Optional resolved approval policy filter (`"prompt"` or `"allow"`). */
+	whenPolicy?: "prompt" | "allow";
+	/** Optional JavaScript regex pattern (standalone match when `question` is omitted, or prefilter when `question` is set). */
+	pattern?: string;
+	/** Optional regex flags for `pattern` (e.g. `"i"`, `"m"`). */
+	flags?: string;
+	/** Natural-language yes/no question evaluated by the session's `judge` model role. */
+	question?: string;
+	/** Minimum yes-probability (0–1) for `question` to block. Default: 0.7 (`JUDGED_RULE_THRESHOLD`). */
+	threshold?: number;
+	/** Guidance message returned to the agent when the call is intercepted. */
+	message: string;
+}
+
+type DefaultToolInterceptorRuleId = keyof typeof toolInterceptorQuestionsFile;
+
+export const DEFAULT_TOOL_INTERCEPTOR_RULES: ToolInterceptorRule[] = (
+	Object.keys(toolInterceptorQuestionsFile) as DefaultToolInterceptorRuleId[]
+).map(id => {
+	const spec = toolInterceptorQuestionsFile[id];
+	return {
+		tools: spec.tools,
+		...("suggestedTool" in spec ? { suggestedTool: spec.suggestedTool } : {}),
+		pattern: spec.pattern,
+		question: TOOL_INTERCEPTOR_QUESTIONS[id].instructions,
+		message: spec.message,
+	};
+});
+
+const PATH_SCOPE_KEYS = new Set(["path", "paths", "pathPrefix", "pathPrefixes", "rules", "values", "items"]);
+
+function hasUsablePathScope(entry: Record<string, unknown>): boolean {
+	for (const key of ["path", "paths", "pathPrefix", "pathPrefixes"] as const) {
+		const raw = entry[key];
+		if (typeof raw === "string" && raw.trim().length > 0) return true;
+		if (Array.isArray(raw) && raw.some(item => typeof item === "string" && item.trim().length > 0)) return true;
+	}
+	return false;
+}
+
+function validateToolInterceptorRuleEntry(entry: unknown): void {
+	if (!isRecord(entry)) {
+		throw new Error("toolInterceptor.rules entries must be objects");
+	}
+	for (const nestedKey of ["rules", "values", "items"] as const) {
+		const nested = entry[nestedKey];
+		if (nested !== undefined) {
+			if (!Array.isArray(nested)) {
+				throw new Error(`toolInterceptor.rules scoped '${nestedKey}' must be an array`);
+			}
+			for (const child of nested) validateToolInterceptorRuleEntry(child);
+		}
+	}
+	const hasInlineRuleKeys = Object.keys(entry).some(key => !PATH_SCOPE_KEYS.has(key));
+	const hasNestedList = entry.rules !== undefined || entry.values !== undefined || entry.items !== undefined;
+	if (hasNestedList) {
+		if (!hasUsablePathScope(entry)) {
+			throw new Error(
+				"toolInterceptor.rules nested list container must specify a non-empty 'path', 'paths', 'pathPrefix', or 'pathPrefixes'",
+			);
+		}
+		if (!hasInlineRuleKeys) return;
+	}
+	if (typeof entry.message !== "string" || entry.message.trim().length === 0) {
+		throw new Error("toolInterceptor.rules entry must specify a non-empty string 'message'");
+	}
+	const hasPattern = entry.pattern !== undefined;
+	const hasQuestion = entry.question !== undefined;
+	if (!hasPattern && !hasQuestion) {
+		throw new Error("toolInterceptor.rules entry must specify 'pattern' and/or 'question'");
+	}
+	if (hasPattern) {
+		if (typeof entry.pattern !== "string" || entry.pattern.length === 0) {
+			throw new Error("toolInterceptor.rules 'pattern' must be a non-empty string");
+		}
+		const flags = entry.flags ?? "";
+		if (typeof flags !== "string") {
+			throw new Error("toolInterceptor.rules 'flags' must be a string");
+		}
+		try {
+			new RegExp(entry.pattern, flags);
+		} catch (error) {
+			throw new Error(
+				`toolInterceptor.rules invalid regex '${entry.pattern}': ${error instanceof Error ? error.message : String(error)}`,
+			);
+		}
+	}
+	if (hasQuestion && (typeof entry.question !== "string" || entry.question.trim().length === 0)) {
+		throw new Error("toolInterceptor.rules 'question' must be a non-empty string");
+	}
+	if (entry.threshold !== undefined) {
+		if (
+			typeof entry.threshold !== "number" ||
+			!Number.isFinite(entry.threshold) ||
+			entry.threshold < 0 ||
+			entry.threshold > 1
+		) {
+			throw new Error("toolInterceptor.rules 'threshold' must be a number between 0 and 1");
+		}
+	}
+	if (entry.whenPolicy !== undefined && entry.whenPolicy !== "prompt" && entry.whenPolicy !== "allow") {
+		throw new Error("toolInterceptor.rules 'whenPolicy' must be 'prompt' or 'allow'");
+	}
+	if (
+		entry.suggestedTool !== undefined &&
+		(typeof entry.suggestedTool !== "string" || entry.suggestedTool.trim().length === 0)
+	) {
+		throw new Error("toolInterceptor.rules 'suggestedTool' must be a non-empty string");
+	}
+	if (entry.tools !== undefined) {
+		const validTools =
+			(typeof entry.tools === "string" && entry.tools.trim().length > 0) ||
+			(Array.isArray(entry.tools) &&
+				entry.tools.length > 0 &&
+				entry.tools.every(tool => typeof tool === "string" && tool.trim().length > 0));
+		if (!validTools) {
+			throw new Error("toolInterceptor.rules 'tools' must be a non-empty string or array of non-empty strings");
+		}
+	}
+}
 
 export const cfgToolsArtifactSpillThreshold = register({
 	id: "tools.artifactSpillThreshold",
@@ -305,25 +443,33 @@ export const cfgToolsApproval = register({
 });
 
 // Default tool approval mode (interaction tab, but governs the tool wrapper).
-//   "always-ask" — auto-approves read-tier tools only; prompts for write/exec.
-//   "write"      — auto-approves read and write-tier tools; prompts for exec.
-//   "yolo"       — auto-approves every tier.
+//   "always-ask"        — auto-approves read-tier tools only; prompts for write/exec.
+//   "always-ask-cached" — like always-ask, but file reads and writes can be approved
+//                         for a file or folder, this session or across sessions.
+//   "write"             — auto-approves read and write-tier tools; prompts for exec.
+//   "yolo"              — auto-approves every tier.
 export const cfgToolsApprovalMode = register({
 	id: "tools.approvalMode",
 	type: "enum",
-	values: ["always-ask", "write", "yolo"] as const,
+	values: ["always-ask", "always-ask-cached", "write", "yolo"] as const,
 	default: "yolo",
 	ui: {
 		tab: "interaction",
 		group: "Approvals",
 		label: "Tool Approval",
 		description:
-			"Default approval behavior for tool calls. 'Always ask' auto-approves read-only tools only. 'Write' auto-approves read and workspace-write tools. 'Yolo' auto-approves all tiers; user policy may still prompt or block.",
+			"Default approval behavior for tool calls. 'Always ask' auto-approves read-only tools only. 'Ask and remember' also asks before file reads, and can remember a file or folder. 'Write' auto-approves read and workspace-write tools. 'Yolo' auto-approves all tiers; user policy may still prompt or block.",
 		options: [
 			{
 				value: "always-ask",
 				label: "Always ask",
 				description: "Auto-approve read-only tools; require confirmation for write and exec tools.",
+			},
+			{
+				value: "always-ask-cached",
+				label: "Ask and remember",
+				description:
+					"Ask before reading or writing a file, with answers that remember the file or its folder for this session or every session; require confirmation for exec tools.",
 			},
 			{
 				value: "write",
@@ -339,6 +485,91 @@ export const cfgToolsApprovalMode = register({
 			},
 		],
 	},
+});
+
+// Which keys answer an approval prompt in the interactive TUI.
+//   "default" — Enter takes the highlighted choice, arrows move it; with a draft, Enter
+//               sends it (denying the pending calls).
+//   "strict"  — only a click, `app.approval.approve` and Esc answer; Enter does nothing.
+export const cfgToolsApprovalKeys = register({
+	id: "tools.approvalKeys",
+	type: "enum",
+	values: ["default", "strict"] as const,
+	default: "default",
+	ui: {
+		tab: "interaction",
+		group: "Approvals",
+		label: "Approval Keys",
+		description:
+			"Keys that answer an approval prompt. 'Strict' ignores Enter and leaves the arrow keys to the editor, so a habitual Enter cannot approve, deny, or send a half-written draft; approve with a click or the approve key (Ctrl+Enter), deny with Esc.",
+		options: [
+			{
+				value: "default",
+				label: "Default",
+				description:
+					"Enter takes the highlighted choice; with a draft, Enter sends it and denies the pending calls.",
+			},
+			{
+				value: "strict",
+				label: "Strict",
+				description:
+					"Only a click, the approve key (Ctrl+Enter) and Esc answer; Enter does nothing and the arrows stay with the editor.",
+			},
+		],
+	},
+});
+
+// Folders where every action asks, in every approval mode and whatever was remembered.
+export const cfgToolsRestrictedFolders = register({
+	id: "tools.restrictedFolders",
+	type: "array",
+	default: EMPTY_STRING_ARRAY,
+	ui: {
+		tab: "interaction",
+		group: "Approvals",
+		label: "Restricted Folders",
+		editor: "json",
+		description:
+			'Folders where every read, write, edit, search, or command needs an explicit approval, whatever the approval mode or a remembered grant. The folder and everything under it is restricted; commands are matched by the directory they run in. A JSON list of paths, e.g. ["~/secrets"].',
+		condition: "restrictedFoldersNotProject",
+	},
+	validate: raw => {
+		if (raw === undefined) return;
+		if (!Array.isArray(raw) || raw.some(entry => typeof entry !== "string" || entry.trim().length === 0)) {
+			throw new Error("tools.restrictedFolders must be a list of folder paths");
+		}
+	},
+});
+
+// Tool interceptor
+export const cfgToolInterceptorEnabled = register({
+	id: "toolInterceptor.enabled",
+	type: "boolean",
+	default: false,
+	ui: {
+		tab: "interaction",
+		group: "Approvals",
+		label: "Tool Interceptor",
+		description: "Block tool calls that match interceptor patterns or judge questions before prompting for approval",
+	},
+});
+
+function validateToolInterceptorRules(raw: unknown): void {
+	if (raw === undefined) return;
+	if (!Array.isArray(raw)) {
+		throw new Error("toolInterceptor.rules must be an array");
+	}
+	for (const entry of raw) validateToolInterceptorRuleEntry(entry);
+}
+
+export const cfgToolInterceptorRules = register({
+	id: "toolInterceptor.rules",
+	type: "array",
+	default: DEFAULT_TOOL_INTERCEPTOR_RULES,
+	pathScoped: { valuesKey: "rules", itemType: "object" },
+	merge: "prepend",
+	validate: validateToolInterceptorRules,
+	validateRaw: validateToolInterceptorRules,
 });
 
 // Todo tool
@@ -364,7 +595,7 @@ export const cfgTodoReminders = register({
 		tab: "tools",
 		group: "Todos",
 		label: "Todo Reminders",
-		description: "Remind the agent to complete todos before stopping",
+		description: "Remind the agent about open todos before stopping and mid-run; off also disables mid-run nudges",
 	},
 });
 
@@ -382,6 +613,34 @@ export const cfgTodoRemindersMax = register({
 			{ value: "2", label: "2 reminders" },
 			{ value: "3", label: "3 reminders" },
 			{ value: "5", label: "5 reminders" },
+		],
+	},
+});
+
+export const cfgTodoMidRunNudges = register({
+	id: "todo.midRunNudges",
+	type: "enum",
+	values: ["off", "capped", "backoff"] as const,
+	default: "capped",
+	ui: {
+		tab: "tools",
+		group: "Todos",
+		label: "Mid-Run Todo Nudges",
+		description:
+			"Requires Todo Reminders. How often a long turn is reminded to update its todo list while it keeps changing things",
+		options: [
+			{ value: "off", label: "Off", description: "Never nudge mid-run" },
+			{
+				value: "capped",
+				label: "Capped",
+				description:
+					"Nudge after 12 edits or commands, at most twice until the todo list changes or you send a message",
+			},
+			{
+				value: "backoff",
+				label: "Backoff",
+				description: "Keep nudging with a doubling gap: after 12, 24, 48, 96, then every 192 edits or commands",
+			},
 		],
 	},
 });
@@ -405,6 +664,22 @@ export const cfgTodoEager = register({
 			},
 			{ value: "always", label: "Always", description: "Forces a comprehensive todo list on the first message" },
 		],
+	},
+});
+
+/** `todo.backend` value for omp's own todo list, with no extension backend. */
+export const NATIVE_TODO_BACKEND = "native";
+
+export const cfgTodoBackend = register({
+	id: "todo.backend",
+	type: "string",
+	default: NATIVE_TODO_BACKEND,
+	ui: {
+		tab: "tools",
+		group: "Todos",
+		label: "Todo Backend",
+		description: "Extension that the todo list is mirrored to; Native keeps it in the session only",
+		options: "runtime",
 	},
 });
 
@@ -457,7 +732,7 @@ export const cfgGrepEnabled = register({
 export const cfgGrepContextBefore = register({
 	id: "grep.contextBefore",
 	type: "number",
-	default: 1,
+	default: 0,
 	ui: {
 		tab: "tools",
 		group: "Grep & Browser",
@@ -476,7 +751,7 @@ export const cfgGrepContextBefore = register({
 export const cfgGrepContextAfter = register({
 	id: "grep.contextAfter",
 	type: "number",
-	default: 3,
+	default: 0,
 	ui: {
 		tab: "tools",
 		group: "Grep & Browser",
@@ -517,6 +792,19 @@ export const cfgAstEditEnabled = register({
 	},
 });
 
+export const cfgFindVerifyModel = register({
+	id: "find.verifyModel",
+	type: "string",
+	default: undefined,
+	ui: {
+		tab: "tools",
+		group: "Find",
+		label: "Find Verification Model",
+		description:
+			"Model selector (e.g. openrouter/liquid/d1-ultra) tried first for find's passage verification, before the judge role; filename and sketch ranking stay on the judge role. Unset: the judge role verifies too",
+	},
+});
+
 export const cfgFindEnabled = register({
 	id: "find.enabled",
 	type: "enum",
@@ -527,15 +815,93 @@ export const cfgFindEnabled = register({
 		group: "Available Tools",
 		label: "Find (semantic grep)",
 		description:
-			"Enable the find tool: natural-language search for files and line ranges, judged by the judge model role. Auto enables it only when the judge role resolves to a native TypeSafe jev model",
+			"Enable the find tool: natural-language search for files and line ranges, judged by the judge model role. Auto enables it when the first usable judge is native",
 		options: [
 			{
 				value: "auto",
 				label: "Auto",
-				description: "Enable when the judge role resolves to a native TypeSafe jev model",
+				description: "Enable when the first usable judge is native",
 			},
 			{ value: "on", label: "On", description: "Always enable, whichever model the judge role resolves to" },
 			{ value: "off", label: "Off", description: "Disable the find tool" },
+		],
+	},
+});
+
+export const cfgActEnabled = register({
+	id: "act.enabled",
+	type: "enum",
+	values: ["auto", "on", "off"] as const,
+	default: "auto",
+	ui: {
+		tab: "tools",
+		group: "Available Tools",
+		label: "Act (judge-picked clicks)",
+		description:
+			"Enable tab.act/tab.expect in browser use and win.act/win.expect in computer use: the judge model role picks the element an intent names, or checks the screen. Auto enables them when the first usable judge is native",
+		options: [
+			{
+				value: "auto",
+				label: "Auto",
+				description: "Enable when the first usable judge is native",
+			},
+			{ value: "on", label: "On", description: "Always enable, whichever model the judge role resolves to" },
+			{ value: "off", label: "Off", description: "Disable the act helpers" },
+		],
+	},
+});
+
+/**
+ * Verified-passage probability at or above which `find` reports a file as a hit, and the floor for the
+ * line ranges it lists. Unset keeps the cascade's built-in threshold (0.2), which suits TypeSafe Jev; other
+ * decision models calibrate differently, so a judge that scores unrelated passages high needs a higher one.
+ */
+export const cfgFindHitThreshold = register({
+	id: "find.hitThreshold",
+	type: "number",
+	default: undefined,
+	// The registry reads a non-number config value as the default, so quoted text must fail here.
+	validate: raw => {
+		if (raw === undefined || raw === null) return;
+		if (typeof raw !== "number" || !(raw > 0 && raw <= 1)) {
+			throw new Error(`Invalid find.hitThreshold: expected a number above 0, up to 1, got ${Bun.inspect(raw)}.`);
+		}
+	},
+});
+
+/** Bounds for {@link cfgFindTimeoutMs}, in milliseconds. */
+const FIND_TIMEOUT_MIN_MS = 1_000;
+const FIND_TIMEOUT_MAX_MS = 600_000;
+
+/**
+ * Wall-clock budget for one `find` tool call; a stalled judge ends it with the hits verified so far instead
+ * of blocking the turn. A slow or serial judge (one request at a time) needs a longer one. `omp find` is unbounded.
+ */
+export const cfgFindTimeoutMs = register({
+	id: "find.timeoutMs",
+	type: "number",
+	default: 20_000,
+	// The registry reads a non-number config value as the default, so quoted text must fail here.
+	validate: raw => {
+		if (raw === undefined || raw === null) return;
+		if (typeof raw !== "number" || !Number.isInteger(raw) || raw < FIND_TIMEOUT_MIN_MS || raw > FIND_TIMEOUT_MAX_MS) {
+			throw new Error(
+				`Invalid find.timeoutMs: expected an integer from ${FIND_TIMEOUT_MIN_MS} to ${FIND_TIMEOUT_MAX_MS} milliseconds, got ${Bun.inspect(raw)}.`,
+			);
+		}
+	},
+	ui: {
+		tab: "tools",
+		group: "Find",
+		label: "Find Timeout",
+		description:
+			"Wall-clock budget for one find tool call, in milliseconds (1000 to 600000). Raise it for a slow or serial judge; on expiry find returns the hits verified so far",
+		options: [
+			{ value: "20000", label: "20 seconds" },
+			{ value: "60000", label: "1 minute" },
+			{ value: "120000", label: "2 minutes" },
+			{ value: "300000", label: "5 minutes" },
+			{ value: "600000", label: "10 minutes" },
 		],
 	},
 });
@@ -566,6 +932,25 @@ export const cfgLaunchEnabled = register({
 	},
 });
 
+// A service normally ends with the last omp process in its project: the broker shuts
+// down once no client remains and stops every non-persistent service. Print, RPC and
+// ACP hosts override this on: their caller outlives the omp process and uses the
+// servers a run left running.
+export const cfgLaunchPersist = register({
+	id: "launch.persist",
+	type: "boolean",
+	default: false,
+});
+
+// Off: services this session starts or adopts are registered without an owner, so no
+// session receives their exit or notify events (status and logs stay in proc://). A
+// service started with an explicit `notify` regex keeps its owner so the regex can fire.
+export const cfgLaunchOwnerNotifications = register({
+	id: "launch.ownerNotifications",
+	type: "boolean",
+	default: true,
+});
+
 export const cfgSpeechgenEnabled = register({
 	id: "speechgen.enabled",
 	type: "boolean",
@@ -574,7 +959,7 @@ export const cfgSpeechgenEnabled = register({
 		tab: "tools",
 		group: "Available Tools",
 		label: "Speech Generation",
-		description: "Enable the tts tool for on-device (Kokoro) or xAI Grok Voice speech-file synthesis",
+		description: "Enable the tts tool for on-device (Phonon) or xAI Grok Voice speech-file synthesis",
 	},
 });
 
@@ -587,7 +972,7 @@ export const cfgGenerateImageEnabled = register({
 		group: "Available Tools",
 		label: "Generate Image",
 		description:
-			"Enable the generate_image tool (text-to-image generation and editing). Exposed as an xd:// device when tools.xdev is on.",
+			"Enable the generate_image tool (text-to-image generation and editing). Mounted as a tool command when tools.commands is on.",
 	},
 });
 
@@ -628,6 +1013,19 @@ export const cfgArchiveEnabled = register({
 	},
 });
 
+export const cfgCommitEnabled = register({
+	id: "commit.enabled",
+	type: "boolean",
+	default: true,
+	ui: {
+		tab: "tools",
+		group: "Available Tools",
+		label: "Selective commit",
+		description:
+			"Enable the commit eval prelude and /commit: commit only the lines this agent and its subagents wrote",
+	},
+});
+
 export const cfgComputerDisplay = register({
 	id: "computer.display",
 	type: "string",
@@ -664,6 +1062,46 @@ export const cfgComputerMaxHeight = register({
 	},
 });
 
+export const cfgComputerTakeover = register({
+	id: "computer.takeover",
+	type: "enum",
+	values: ["fallback", "foreground", "always", "refuse"] as const,
+	default: "fallback",
+	ui: {
+		tab: "tools",
+		group: "Computer",
+		label: "Computer Takeover",
+		description:
+			"When window input takes over (the real pointer and keyboard; your Escape stops it) instead of running in the background",
+		options: [
+			{
+				value: "fallback",
+				label: "Fallback",
+				description:
+					"Background first; a call whose background route is unavailable briefly brings the target forward, then returns focus to your app (on macOS even if you kept typing). The agent may also ask for takeover on a call",
+			},
+			{
+				value: "foreground",
+				label: "Foreground",
+				description:
+					"omp, never the agent, decides: take over input to a window already in front of you, and a call whose background route is unavailable; stay in the background otherwise",
+			},
+			{
+				value: "always",
+				label: "Always",
+				description:
+					"omp, never the agent, decides: take over every window and element input call, bringing the target forward for that call and then returning focus to your app",
+			},
+			{
+				value: "refuse",
+				label: "Refuse",
+				description:
+					"Never take over: a call whose background route is unavailable fails, and the agent's own takeover, raise, activating open, desktop input and macOS menus (context menus, popup and menu buttons; they take your keyboard while open) are refused too",
+			},
+		],
+	},
+});
+
 export const cfgImagesQuestionTimeoutMs = register({
 	id: "images.questionTimeoutMs",
 	type: "number",
@@ -680,6 +1118,32 @@ export const cfgImagesQuestionTimeoutMs = register({
 			{ value: "120000", label: "2 minutes" },
 			{ value: "180000", label: "3 minutes" },
 			{ value: "300000", label: "5 minutes" },
+		],
+	},
+});
+
+export const cfgImagesQuestionRouting = register({
+	id: "images.questionRouting",
+	type: "enum",
+	values: ["auto", "active"] as const,
+	default: "auto",
+	ui: {
+		tab: "tools",
+		group: "Execution",
+		label: "Image Question Routing",
+		description:
+			"Which model answers read's ?q= image questions. Auto tries the vision role, the default role and the active model, then any available vision model, possibly on another provider. Active only uses the active model and fails if it cannot read images.",
+		options: [
+			{
+				value: "auto",
+				label: "Auto",
+				description: "Vision role, default role, active model, then any vision model.",
+			},
+			{
+				value: "active",
+				label: "Active Model Only",
+				description: "Never send images to another model or provider.",
+			},
 		],
 	},
 });
@@ -735,6 +1199,19 @@ export const cfgGithubEnabled = register({
 	},
 });
 
+export const cfgGitlabEnabled = register({
+	id: "gitlab.enabled",
+	type: "boolean",
+	default: false,
+	ui: {
+		tab: "tools",
+		group: "Available Tools",
+		label: "GitLab CLI",
+		description:
+			"Enable the gitlab tool (op-based dispatch for project, file, issue, merge request, discussion, search, checkout, push, and CI pipeline workflows)",
+	},
+});
+
 export const cfgGithubCacheEnabled = register({
 	id: "github.cache.enabled",
 	type: "boolean",
@@ -743,7 +1220,7 @@ export const cfgGithubCacheEnabled = register({
 		tab: "tools",
 		group: "GitHub",
 		label: "GitHub View Cache",
-		description: "Cache rendered issue/PR view output in ~/.omp/cache/github-cache.db so repeated reads are free",
+		description: "Cache forge overviews and diffs in ~/.omp/cache/github-cache.db",
 	},
 });
 
@@ -755,7 +1232,8 @@ export const cfgGithubCacheSoftTtlSec = register({
 		tab: "tools",
 		group: "GitHub",
 		label: "GitHub Cache Soft TTL",
-		description: "Within this window, cached issue/PR view rows are returned directly (seconds; default 5 minutes)",
+		description:
+			"Revalidate cached forge overviews after this many seconds; diffs check revisions on every live read",
 	},
 });
 
@@ -767,8 +1245,7 @@ export const cfgGithubCacheHardTtlSec = register({
 		tab: "tools",
 		group: "GitHub",
 		label: "GitHub Cache Hard TTL",
-		description:
-			"Past the soft TTL the cached row is returned and refreshed in the background; past the hard TTL it is dropped (seconds; default 7 days)",
+		description: "Maximum age of cached forge rows and retained diff snapshots (seconds; default 7 days)",
 	},
 });
 
@@ -809,6 +1286,19 @@ export const cfgAskEnabled = register({
 	},
 });
 
+export const cfgOutEnabled = register({
+	id: "out.enabled",
+	type: "boolean",
+	default: true,
+	ui: {
+		tab: "tools",
+		group: "Available Tools",
+		label: "Out",
+		description:
+			"Let the agent reply mid-task by writing to out://, shown like a response without ending its turn. Unset: on in the interactive TUI, off in print, RPC, and ACP",
+	},
+});
+
 // Tool execution
 export const cfgToolsIntentTracing = register({
 	id: "tools.intentTracing",
@@ -819,7 +1309,8 @@ export const cfgToolsIntentTracing = register({
 		tab: "tools",
 		group: "Execution",
 		label: "Intent Tracing",
-		description: "Ask the agent to describe the intent of each tool call before executing it",
+		description:
+			"Ask the agent to describe the intent of each tool call before executing it. Unset: on in the interactive TUI, off in print, RPC, ACP, and SDK sessions",
 	},
 });
 
@@ -833,37 +1324,6 @@ export const cfgToolsAbortOnFabricatedResult = register({
 		label: "Abort On Fabricated Tool Result",
 		description:
 			"With in-band tool calls, stop the model immediately when it starts hallucinating a tool result mid-turn. Disable to let the model finish generating and discard the fabricated continuation instead.",
-	},
-});
-
-export const cfgToolsSpeculativeExecutionEnabled = register({
-	id: "tools.speculativeExecution.enabled",
-	type: "boolean",
-	default: false,
-	ui: {
-		tab: "tools",
-		group: "Execution",
-		label: "Experimental Speculative Execution",
-		description:
-			"Enable the discard-safe first slice: validated local reads through direct read calls and nested eval. Network requests, provider completions, and live filesystem writes are not part of this baseline.",
-	},
-});
-
-export const cfgToolsSpeculativeExecutionMaxInFlight = register({
-	id: "tools.speculativeExecution.maxInFlight",
-	type: "number",
-	default: 2,
-	ui: {
-		tab: "tools",
-		group: "Execution",
-		label: "Speculative Execution Concurrency",
-		description: "Maximum number of validated local reads allowed to run before normal dispatch.",
-		options: [
-			{ value: "1", label: "1 operation" },
-			{ value: "2", label: "2 operations" },
-			{ value: "3", label: "3 operations" },
-			{ value: "4", label: "4 operations" },
-		],
 	},
 });
 
@@ -887,21 +1347,6 @@ export const cfgToolsMaxTimeout = register({
 	},
 });
 
-// Async jobs. RPC hosts start from the neutral background-job defaults (`protocolDefault`), as do the
-// bash/eval auto-background settings.
-export const cfgAsyncEnabled = register({
-	id: "async.enabled",
-	protocolDefault: ["rpc"],
-	type: "boolean",
-	default: true,
-	ui: {
-		tab: "tools",
-		group: "Execution",
-		label: "Async Execution",
-		description: "Enable async bash commands and background task execution",
-	},
-});
-
 export const cfgAsyncMaxJobs = register({
 	id: "async.maxJobs",
 	protocolDefault: ["rpc"],
@@ -909,52 +1354,147 @@ export const cfgAsyncMaxJobs = register({
 	default: 100,
 });
 
-export const cfgToolsXdev = register({
-	id: "tools.xdev",
+// Print mode waits for the run's background jobs by default: each job's async-result wakes the
+// same session, as the TUI does, and `-p` exits once nothing can resume the run. Turning it off
+// makes `-p` single-shot again: it disposes after the last prompt
+// (issues #10363, #20971).
+export const cfgAsyncPrintWake = register({
+	id: "async.printWake",
+	type: "boolean",
+	default: true,
+	ui: {
+		tab: "tools",
+		group: "Execution",
+		label: "Wake Print Mode on Job Results",
+		description:
+			"In print mode (-p, --mode json), keep running after the last prompt for managed job results and wake the session to handle them. Shell children left running with & do not hold the final answer. Off: print mode exits after its prompts, and slow bash/eval calls stay in the foreground",
+	},
+});
+
+export const cfgAsyncWidgets = register({
+	id: "async.widgets",
+	type: "boolean",
+	default: true,
+	ui: {
+		tab: "tools",
+		group: "Execution",
+		label: "Live Job Widgets",
+		description:
+			"Draw a live widget for each running background job (charts, bars, status grids derived from its output) in the wait card, the jobs pill and the jobs sheet, and caption long shell commands with one line on what they do. The `widget` model role (default: `smol`) writes one spec and at most one caption per job; updates need no further model calls",
+	},
+});
+
+/**
+ * `wait.idleTimeout`: how long a wait on the caller's own background jobs or services blocks with
+ * nothing new before it returns a still-running snapshot. `ladder` uses the wait tool's built-in
+ * windows, a duration one fixed window (milliseconds), `none` no window at all.
+ */
+export type WaitIdleTimeout = "ladder" | "none" | number;
+
+const WAIT_IDLE_DURATION = /^(?:(\d+)h)?(?:(\d+)m)?(?:(\d+)s)?$/;
+const WAIT_IDLE_TIMEOUT_USAGE = "wait.idleTimeout takes ladder, none, or a duration such as 90s, 30m or 1h30m";
+
+/** `ladder`, `none`, or a positive duration such as `90s`, `30m`, `1h30m` (in milliseconds); `undefined` for anything else. */
+function parseWaitIdleTimeout(text: string): WaitIdleTimeout | undefined {
+	const value = text.trim().toLowerCase();
+	if (value === "ladder" || value === "none") return value;
+	const match = WAIT_IDLE_DURATION.exec(value);
+	if (!match) return undefined;
+	const [, hours = "0", minutes = "0", seconds = "0"] = match;
+	const ms = (Number(hours) * 3600 + Number(minutes) * 60 + Number(seconds)) * 1000;
+	return ms > 0 && Number.isSafeInteger(ms) ? ms : undefined;
+}
+
+export const cfgWaitIdleTimeout = register({
+	id: "wait.idleTimeout",
+	type: "string",
+	default: "ladder",
+	validate: raw => {
+		if (raw === undefined || raw === null) return;
+		if (typeof raw !== "string" || parseWaitIdleTimeout(raw) === undefined) {
+			throw new Error(`${WAIT_IDLE_TIMEOUT_USAGE}, got ${Bun.inspect(raw)}`);
+		}
+	},
+	ui: {
+		tab: "tools",
+		group: "Execution",
+		label: "Wait Idle Timeout",
+		description:
+			"How long `wait` blocks on the agent's own background jobs and services with nothing new before it returns a still-running snapshot. Ladder: 5s, then 4m for back-to-back waits. A duration: that one window every time. None: only a finished job or service, a message, steering, or an interrupt ends it. Waits for a reply keep the ladder",
+		options: [
+			{ value: "ladder", label: "Ladder", description: "Default; 5s, then 4m back-to-back" },
+			{ value: "1m", label: "1 minute" },
+			{ value: "5m", label: "5 minutes" },
+			{ value: "15m", label: "15 minutes" },
+			{ value: "30m", label: "30 minutes" },
+			{ value: "1h", label: "1 hour" },
+			{ value: "none", label: "None", description: "Block until a job or service finishes, or a message arrives" },
+		],
+	},
+});
+
+/** {@link cfgWaitIdleTimeout} parsed; `validate` rejects malformed values before they reach it. */
+export const waitIdleTimeout = cfgWaitIdleTimeout.map(value => parseWaitIdleTimeout(value) ?? "ladder");
+
+export const cfgToolsCommands = register({
+	id: "tools.commands",
 	type: "boolean",
 	default: true,
 	ui: {
 		tab: "tools",
 		group: "Discovery & MCP",
-		label: "xd:// Tools",
+		label: "Tool Commands",
 		description:
-			"Mount rarely-used (discoverable) tools under xd:// device URLs driven via read/write instead of shipping their schemas on every request. Sessions whose explicit tool list grants read but omits write mount devices through a device-only write transport (filesystem writes stay rejected). Disable to expose every enabled tool top-level.",
+			"Mount rarely-used (discoverable) tools as bash commands with schema-derived `--help` instead of shipping their schemas on every request. Needs the bash tool: sessions without it keep every enabled tool top-level. Disable to expose every enabled tool top-level.",
 	},
 });
 
-export const cfgToolsXdevDocs = register({
-	id: "tools.xdevDocs",
+export const cfgToolsCommandDocs = register({
+	id: "tools.commandDocs",
 	type: "enum",
 	values: ["inline", "builtins", "catalog"] as const,
 	default: "catalog",
 	ui: {
 		tab: "tools",
 		group: "Discovery & MCP",
-		label: "xd:// Prompt Docs",
+		label: "Tool Command Prompt Docs",
 		description:
-			"Choose which mounted-device docs and schemas are inlined in the system prompt. Built-ins keeps core tools inline while MCP and extension tools stay on-demand.",
+			"Choose which mounted commands get their `--help` text inlined in the system prompt. Built-ins keeps core tools inline while MCP and extension tools stay on demand.",
 		options: [
-			{ value: "inline", label: "All Devices", description: "Inline docs and schemas for every mounted device." },
+			{ value: "inline", label: "All Commands", description: "Inline help for every mounted command." },
 			{
 				value: "builtins",
 				label: "Built-ins Only",
-				description: "Inline built-in docs; fetch MCP and extension docs on demand.",
+				description: "Inline built-in help; MCP and extension help on demand.",
 			},
-			{ value: "catalog", label: "Catalog Only", description: "List every device; fetch all docs on demand." },
+			{ value: "catalog", label: "Catalog Only", description: "List every command; run `--help` on demand." },
 		],
 	},
 });
 
-export const cfgToolsXdevInlineDevices = register({
-	id: "tools.xdevInlineDevices",
+export const cfgToolsCommandInline = register({
+	id: "tools.commandInline",
 	type: "array",
 	default: EMPTY_STRING_ARRAY,
 	ui: {
 		tab: "tools",
 		group: "Discovery & MCP",
-		label: "xd:// Inline Devices",
+		label: "Tool Command Inline Help",
 		description:
-			"When xd:// Prompt Docs is Built-ins Only, inline dynamic devices whose names match these glob patterns (for example mcp__context_mode_*). Catalog Only ignores this setting.",
+			"When Tool Command Prompt Docs is Built-ins Only, also inline dynamic commands whose names match these glob patterns (for example mcp__context_mode_*). Catalog Only ignores this setting.",
+	},
+});
+
+export const cfgToolsCommandNotices = register({
+	id: "tools.commandNotices",
+	type: "boolean",
+	default: false,
+	ui: {
+		tab: "tools",
+		group: "Discovery & MCP",
+		label: "Tool Command Mount Notices",
+		description:
+			"Show a notice when MCP or extension tools are mounted or unmounted as commands; the model still learns of the change with its next prompt.",
 	},
 });
 
@@ -968,7 +1508,7 @@ export const cfgDevAutoqa = register({
 		group: "Developer",
 		label: "Auto QA",
 		description:
-			"Automated tool issue reporting (xd://report_issue). On by default; the first report asks for consent, and denying it disables reporting until re-enabled explicitly",
+			"Automated tool issue reporting (`report_issue`). On by default; the first report asks for consent, and denying it disables reporting until re-enabled explicitly",
 	},
 });
 
@@ -1016,19 +1556,19 @@ export const cfgBuiltinToolGates = combine({
 	ask: cfgAskEnabled,
 	astEdit: cfgAstEditEnabled,
 	astGrep: cfgAstGrepEnabled,
-	async: cfgAsyncEnabled,
 	autolearn: cfgAutolearnEnabled,
 	bash: cfgBashEnabled,
 	checkpoint: cfgCheckpointEnabled,
 	contextManagement: cfgCompactionExperimentalContextManagement,
 	debug: cfgDebugEnabled,
+	editMode: cfgEditMode,
 	evalJs: cfgEvalJs,
 	evalPy: cfgEvalPy,
 	find: cfgFindEnabled,
 	github: cfgGithubEnabled,
+	gitlab: cfgGitlabEnabled,
 	glob: cfgGlobEnabled,
 	grep: cfgGrepEnabled,
-	ida: cfgIdaAvailable,
 	launch: cfgLaunchEnabled,
 	lsp: cfgLspEnabled,
 	security: cfgSecurityEnabled,
@@ -1042,5 +1582,5 @@ export const cfgSessionToolGates = combine({
 	builtins: cfgBuiltinToolGates,
 	generateImage: cfgGenerateImageEnabled,
 	speechgen: cfgSpeechgenEnabled,
-	xdev: cfgToolsXdev,
+	toolCommands: cfgToolsCommands,
 });

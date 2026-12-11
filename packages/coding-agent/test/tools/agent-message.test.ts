@@ -1,16 +1,18 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async/job-manager";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { IrcBus } from "@oh-my-pi/pi-coding-agent/irc/bus";
 import { AgentProtocolHandler } from "@oh-my-pi/pi-coding-agent/internal-urls/agent-protocol";
 import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
-import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
+import { AgentRegistry, type AgentRegistryApi } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { toolSession } from "../helpers/ucodingagen7";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { WriteTool } from "@oh-my-pi/pi-coding-agent/tools/write";
-import type { IrcMessage } from "@oh-my-pi/pi-tui/tools/irc";
+import type { IrcMessage } from "@oh-my-pi/pi-coding-agent/irc/irc-types";
 
 const received = new Map<string, IrcMessage[]>();
-let registry: AgentRegistry;
+let registry: AgentRegistryApi;
 
 function registerPeer(id: string, status: "running" | "idle" = "running"): void {
 	const messages: IrcMessage[] = [];
@@ -30,18 +32,13 @@ function registerPeer(id: string, status: "running" | "idle" = "running"): void 
 	});
 }
 
-function makeSession(options: { senderId?: string; deviceOnlyWrite?: boolean; planMode?: boolean } = {}): ToolSession {
-	return {
-		cwd: "/tmp",
-		hasUI: false,
-		settings: Settings.isolated(),
-		getSessionFile: () => null,
+function makeSession(options: { senderId?: string; planMode?: boolean } = {}): ToolSession {
+	return toolSession("/tmp", {
 		getSessionSpawns: () => "*",
 		getAgentId: () => options.senderId ?? "Main",
 		agentRegistry: registry,
-		deviceOnlyWrite: options.deviceOnlyWrite,
-		getPlanModeState: () => (options.planMode ? { enabled: true } : undefined),
-	} as unknown as ToolSession;
+		getPlanModeState: () => (options.planMode ? { enabled: true, planFilePath: "/tmp/plan.md" } : undefined),
+	});
 }
 
 beforeEach(() => {
@@ -102,50 +99,73 @@ describe("write agent:// messaging", () => {
 		await expect(new AgentProtocolHandler().resolve(new URL("agent://all") as never)).rejects.toThrow("write-only");
 	});
 
-	it("does not duplicate a child broadcast in the main session's relay view", async () => {
-		registerPeer("Sender");
-		registerPeer("Sibling");
-		const delivered: IrcMessage[] = [];
-		const relayed: unknown[] = [];
-		registry.register({
-			id: "Main",
-			displayName: "Main",
-			kind: "main",
-			session: {
-				deliverIrcMessage: async (message: IrcMessage) => {
-					delivered.push(message);
-					return "injected";
-				},
-				emitIrcRelayObservation: (record: unknown) => {
-					relayed.push(record);
-				},
-			} as AgentSession,
-		});
-		const result = await new WriteTool(makeSession({ senderId: "Sender" })).execute("broadcast", {
-			path: "agent://all",
-			content: "one update",
-		});
-		expect(result.content[0]).toMatchObject({ text: expect.stringContaining("2 of 2 peer(s)") });
-		expect(delivered.map(message => message.body)).toEqual(["one update"]);
-		expect(received.get("Sibling")?.map(message => message.body)).toEqual(["one update"]);
-		expect(relayed).toEqual([]);
+	it("marks ?progress writes as progress and rejects progress broadcasts", async () => {
+		registerPeer("Scout");
+		const tool = new WriteTool(makeSession());
+		await tool.execute("ack", { path: "agent://Scout?progress", content: "on it" });
+		expect(received.get("Scout")).toMatchObject([{ to: "Scout", body: "on it", progress: true }]);
+		await expect(tool.execute("all", { path: "agent://all?progress", content: "on it" })).rejects.toThrow(
+			"?progress",
+		);
 	});
 
-	it("reports unknown and stopped recipients without delivering", async () => {
-		const tool = new WriteTool(makeSession());
-		const unknown = await tool.execute("unknown", { path: "agent://Missing", content: "hello" });
-		expect(unknown.content[0]).toMatchObject({
-			type: "text",
-			text: expect.stringContaining("Failed: Missing is not running."),
+	it("refuses a subagent's broadcast without waking anyone, while its direct messages still go through", async () => {
+		registerPeer("Sender");
+		registerPeer("Sibling", "idle");
+		const tool = new WriteTool(makeSession({ senderId: "Sender" }));
+		const refused = await tool.execute("broadcast", { path: "agent://all", content: "editing auth.ts" });
+		expect(refused.isError).toBeTrue();
+		expect(refused.content[0]).toMatchObject({ text: expect.stringContaining("Only the main agent can broadcast") });
+		expect(received.get("Sibling")).toEqual([]);
+		const direct = await tool.execute("direct", { path: "agent://Sibling", content: "who owns auth.ts?" });
+		expect(direct.isError).toBeFalsy();
+		expect(received.get("Sibling")?.map(message => message.body)).toEqual(["who owns auth.ts?"]);
+	});
+
+	it("resolves agent://parent and a miscased id to the registered agent", async () => {
+		registerPeer("Scout");
+		registerPeer("Worker");
+		const tool = new WriteTool(makeSession({ senderId: "Worker" }));
+		const toParent = await tool.execute("to-parent", { path: "agent://parent", content: "done?" });
+		expect(toParent.details?.message).toMatchObject({ to: "Main", receipts: [{ to: "Main" }] });
+		const miscased = await tool.execute("to-scout", { path: "agent://scout", content: "found it" });
+		expect(miscased.content).toEqual([{ type: "text", text: "Delivered to Scout." }]);
+		expect(received.get("Scout")?.map(message => message.body)).toEqual(["found it"]);
+	});
+
+	it("holds a message for a spawned agent that has not started yet, counting it as sent", async () => {
+		const manager = new AsyncJobManager({});
+		const start = Promise.withResolvers<string>();
+		manager.register("task", "Queued", async () => start.promise, {
+			id: "Queued",
+			agentId: "Queued",
+			ownerId: "Main",
+			queued: true,
 		});
-		expect(unknown.isError).toBeTrue();
-		expect(unknown.details?.message?.receipts).toMatchObject([{ to: "Missing", outcome: "failed" }]);
-		registry.register({ id: "Stopped", displayName: "Stopped", kind: "sub", session: null, status: "aborted" });
-		const stopped = await tool.execute("stopped", { path: "agent://Stopped", content: "hello" });
-		expect(stopped.content[0]).toMatchObject({
-			type: "text",
-			text: expect.stringContaining("Failed: Stopped is not running."),
+		const session = { ...makeSession(), asyncJobManager: manager } as ToolSession;
+		try {
+			const result = await new WriteTool(session).execute("early", { path: "agent://Queued", content: "use v2" });
+			expect(result.isError).toBeFalsy();
+			expect(IrcBus.global().unansweredSends("Main", 0)).toMatchObject([{ to: "Queued" }]);
+			expect(IrcBus.global().take("Queued")).toMatchObject({ from: "Main", to: "Queued", body: "use v2" });
+		} finally {
+			start.resolve("done");
+			await manager.dispose();
+		}
+	});
+
+	it.each(["Missing", "Stopped"])("reports unavailable recipient %s without delivering", async id => {
+		if (id === "Stopped") registry.register({ id, displayName: id, kind: "sub", session: null, status: "aborted" });
+		const result = await new WriteTool(makeSession()).execute("unavailable", {
+			path: `agent://${id}`,
+			content: "hello",
 		});
+		expect(result.content[0]).toMatchObject({
+			type: "text",
+			text: expect.stringContaining(`Failed: ${id} is not running.`),
+		});
+		expect(result.isError).toBeTrue();
+		expect(result.details?.message?.receipts).toMatchObject([{ to: id, outcome: "failed" }]);
 	});
 
 	it("rejects messaging when the session has no peer capability", async () => {
@@ -158,22 +178,32 @@ describe("write agent:// messaging", () => {
 		expect(received.get("Scout")).toEqual([]);
 	});
 
-	it("permits device-only and plan-mode messaging, but rejects path suffixes and empty content", async () => {
+	it("rejects subagent sends when task.peerMessaging is off, but not the main agent's", async () => {
+		registerPeer("Worker");
 		registerPeer("Scout");
-		const deviceOnly = new WriteTool(makeSession({ deviceOnlyWrite: true }));
+		const settings = Settings.isolated({ "task.peerMessaging": false });
+		const subagent = { ...makeSession({ senderId: "Worker" }), settings, taskDepth: 1 };
+		await expect(
+			new WriteTool(subagent).execute("peer", { path: "agent://Scout", content: "hello" }),
+		).rejects.toThrow("Peer messaging is unavailable in this session.");
+		const main = { ...makeSession(), settings };
+		const result = await new WriteTool(main).execute("steer", { path: "agent://Scout", content: "steer" });
+		expect(result.isError).toBeFalsy();
+		expect(received.get("Scout")?.map(message => message.body)).toEqual(["steer"]);
+	});
+
+	it("permits plan-mode messaging, but rejects path suffixes and empty content", async () => {
+		registerPeer("Scout");
 		const planMode = new WriteTool(makeSession({ planMode: true }));
-		expect(
-			(await deviceOnly.execute("device", { path: "agent://Scout", content: "from device" })).content[0],
-		).toMatchObject({ text: "Delivered to Scout." });
 		expect(
 			(await planMode.execute("plan", { path: "agent://Scout", content: "from plan" })).content[0],
 		).toMatchObject({ text: "Delivered to Scout." });
 		await expect(planMode.execute("suffix", { path: "agent://Scout/result", content: "oops" })).rejects.toThrow(
 			"JSON-path suffix",
 		);
-		await expect(deviceOnly.execute("empty", { path: "agent://Scout", content: "  " })).rejects.toThrow(
-			"non-empty content",
-		);
-		expect(received.get("Scout")?.map(message => message.body)).toEqual(["from device", "from plan"]);
+		await expect(
+			new WriteTool(makeSession()).execute("empty", { path: "agent://Scout", content: "  " }),
+		).rejects.toThrow("non-empty content");
+		expect(received.get("Scout")?.map(message => message.body)).toEqual(["from plan"]);
 	});
 });

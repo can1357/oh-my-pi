@@ -1,98 +1,63 @@
 /**
- * Tree navigation onto a `/skill:` node (issue #5374 and its follow-up).
- *
- * A user-invoked skill prompt is persisted as a `custom_message` entry
- * (customType `skill-prompt`, attribution `user`). It is a user turn: selecting
- * it rewinds PAST it (leaf on its parent) and restores the draft the user typed —
- * never the expanded skill body. An agent/autoload injection is not a user turn:
- * the leaf lands ON it so the skill stays on the active branch.
+ * Tree navigation onto a `/skill:` node (issue #5374 and its follow-up). A user-invoked
+ * skill prompt is a user turn: selecting it rewinds PAST it and restores the typed draft,
+ * never the expanded body. An agent/autoload injection is not: the leaf lands ON it.
  */
-import { describe, expect, it } from "bun:test";
+import { expect, it } from "bun:test";
 import { SKILL_PROMPT_MESSAGE_TYPE } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { assistantMsg, createTestSession, userMsg } from "./utilities";
 
 const BODY = "<skill>huge expanded skill body</skill>";
+const PATH = "/skills/some-skill/SKILL.md";
 
-describe("AgentSession tree navigation onto skill prompts", () => {
-	it("rewinds past a user-invoked skill prompt and restores the typed draft, not the body", async () => {
-		const ctx = await createTestSession({ inMemory: true });
-		try {
-			const { session, sessionManager } = ctx;
+it.each([
+	{
+		label: "rewinds past a user-invoked skill prompt and restores the typed draft",
+		attribution: "user",
+		details: {
+			name: "some-skill",
+			path: PATH,
+			args: "fix it\nplease",
+			prompt: "/skill:some-skill fix it\nplease",
+			lineCount: 1,
+		},
+		editorText: "/skill:some-skill fix it\nplease",
+	},
+	{
+		label: "rebuilds the draft from name and args for prompts recorded before the raw draft was stored",
+		attribution: "user",
+		details: { name: "some-skill", path: PATH, args: "fix it", lineCount: 1 },
+		editorText: "/skill:some-skill fix it",
+	},
+	{
+		label: "lands the leaf on an agent-attributed skill injection",
+		attribution: "agent",
+		details: { name: "some-skill", path: PATH, lineCount: 1 },
+		editorText: undefined,
+	},
+] as const)("$label", async ({ attribution, details, editorText }) => {
+	const ctx = await createTestSession({ inMemory: true });
+	try {
+		const { session, sessionManager } = ctx;
+		const u1 = sessionManager.appendMessage(userMsg("hello"));
+		const skillId = sessionManager.appendCustomMessageEntry(
+			SKILL_PROMPT_MESSAGE_TYPE,
+			BODY,
+			true,
+			details,
+			attribution,
+		);
+		sessionManager.appendMessage(assistantMsg("first reply"));
+		sessionManager.appendMessage(assistantMsg("second reply"));
 
-			// u1 -> skill prompt -> a1 -> a2
-			const u1 = sessionManager.appendMessage(userMsg("hello"));
-			const skillId = sessionManager.appendCustomMessageEntry(
-				SKILL_PROMPT_MESSAGE_TYPE,
-				BODY,
-				true,
-				{
-					name: "some-skill",
-					path: "/skills/some-skill/SKILL.md",
-					args: "fix it\nplease",
-					prompt: "/skill:some-skill fix it\nplease",
-					lineCount: 1,
-				},
-				"user",
-			);
-			sessionManager.appendMessage(assistantMsg("first reply"));
-			sessionManager.appendMessage(assistantMsg("second reply"));
+		const result = await session.navigateTree(skillId);
 
-			const result = await session.navigateTree(skillId);
-
-			expect(result.cancelled).toBe(false);
-			expect(sessionManager.getLeafId()).toBe(u1);
-			expect(sessionManager.getBranch().some(e => e.id === skillId)).toBe(false);
-			expect(result.editorText).toBe("/skill:some-skill fix it\nplease");
-			expect(result.editorText).not.toContain(BODY);
-		} finally {
-			await ctx.cleanup();
-		}
-	});
-
-	it("rebuilds the draft from name and args for prompts recorded before the raw draft was stored", async () => {
-		const ctx = await createTestSession({ inMemory: true });
-		try {
-			const { session, sessionManager } = ctx;
-			sessionManager.appendMessage(userMsg("hello"));
-			const skillId = sessionManager.appendCustomMessageEntry(
-				SKILL_PROMPT_MESSAGE_TYPE,
-				BODY,
-				true,
-				{ name: "some-skill", path: "/skills/some-skill/SKILL.md", args: "fix it", lineCount: 1 },
-				"user",
-			);
-			sessionManager.appendMessage(assistantMsg("reply"));
-
-			const result = await session.navigateTree(skillId);
-			expect(result.editorText).toBe("/skill:some-skill fix it");
-		} finally {
-			await ctx.cleanup();
-		}
-	});
-
-	it("lands the leaf on an agent-attributed skill injection and keeps it on the active branch", async () => {
-		const ctx = await createTestSession({ inMemory: true });
-		try {
-			const { session, sessionManager } = ctx;
-			sessionManager.appendMessage(userMsg("hello"));
-			const skillId = sessionManager.appendCustomMessageEntry(
-				SKILL_PROMPT_MESSAGE_TYPE,
-				BODY,
-				true,
-				{ name: "some-skill", path: "/skills/some-skill/SKILL.md", lineCount: 1 },
-				"agent",
-			);
-			sessionManager.appendMessage(assistantMsg("first reply"));
-			sessionManager.appendMessage(assistantMsg("second reply"));
-
-			const result = await session.navigateTree(skillId);
-
-			expect(result.cancelled).toBe(false);
-			expect(sessionManager.getLeafId()).toBe(skillId);
-			expect(sessionManager.getBranch().some(e => e.id === skillId)).toBe(true);
-			expect(result.editorText).toBeUndefined();
-		} finally {
-			await ctx.cleanup();
-		}
-	});
+		expect(result.cancelled).toBe(false);
+		expect(result.editorText).toBe(editorText);
+		const userTurn = attribution === "user";
+		expect(sessionManager.getLeafId()).toBe(userTurn ? u1 : skillId);
+		expect(sessionManager.getBranch().some(e => e.id === skillId)).toBe(!userTurn);
+	} finally {
+		await ctx.cleanup();
+	}
 });

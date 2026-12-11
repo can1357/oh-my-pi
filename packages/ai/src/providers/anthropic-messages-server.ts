@@ -377,6 +377,20 @@ export function parseRequest(body: unknown, headers?: Headers): ParsedRequest {
 	if (data instanceof type.errors) {
 		throw new AIError.ValidationError(`anthropic-messages: ${data.summary}`);
 	}
+	// Structured output has no pi-ai option to land on. Accepting it would
+	// return unconstrained text as a 200; reject so clients fall back to a
+	// prompt-side schema (#18842).
+	const formatField =
+		data.output_config?.format != null
+			? "output_config.format"
+			: data.output_format != null
+				? "output_format"
+				: undefined;
+	if (formatField) {
+		throw new AIError.ValidationError(
+			`anthropic-messages: ${formatField} (structured output) is unsupported by this auth-gateway route; put the schema in the prompt or force a tool call instead`,
+		);
+	}
 
 	const now = Date.now();
 	const messages: Message[] = [];
@@ -455,12 +469,12 @@ export function parseRequest(body: unknown, headers?: Headers): ParsedRequest {
 	}
 	const cacheKey = resolvePromptCacheKey(body, headers);
 	if (cacheKey !== undefined) options.promptCacheKey = cacheKey;
-	// Allow-listed header capture. The gateway's `handleFormatEndpoint`
-	// already merges its own pre-capture under whatever the parser sets, but
-	// we populate here too so direct callers of `parseRequest` (tests, custom
-	// wrappers) see the same surface. `anthropic-version` is the most
-	// load-bearing — some downstream Anthropic-API targets reject requests
-	// missing it.
+	// Allow-listed header capture, read back by `encodeStream` (the caller's
+	// `anthropic-beta`) and by direct callers of `parseRequest` (tests, custom
+	// wrappers). The gateway decides which captured values reach the provider
+	// (`applyCallerTrust`): the gateway token's do, a scoped client's do not.
+	// `anthropic-version` is the most load-bearing — some downstream
+	// Anthropic-API targets reject requests missing it.
 	if (headers) {
 		const captured = captureRequestHeaders(headers);
 		if (Object.keys(captured).length > 0) options.headers = captured;
@@ -496,16 +510,8 @@ function emptyUsage(): AssistantMessage["usage"] {
 // ---------------------------------------------------------------------------
 
 function newMessageId(): string {
-	const hex = (globalThis.crypto?.randomUUID?.() ?? randomFallback()).replace(/-/g, "").slice(0, 24);
+	const hex = crypto.randomUUID().replace(/-/g, "").slice(0, 24);
 	return `msg_${hex}`;
-}
-
-function randomFallback(): string {
-	// Sufficient for tests / environments without crypto.randomUUID
-	const buf = new Uint8Array(16);
-	for (let i = 0; i < 16; i++) buf[i] = Math.floor(Math.random() * 256);
-	const hex = Array.from(buf, b => b.toString(16).padStart(2, "0")).join("");
-	return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
 }
 
 /**
@@ -538,9 +544,53 @@ function mapStopReasonOut(reason: StopReason, hasToolUse: boolean): "end_turn" |
 	}
 }
 
+/**
+ * Collapse a server-side-fallback turn for a bridge client that never opted
+ * into the beta: drop the `fallback` markers and keep reasoning from one
+ * model only. The downstream client never accepted a `fallbacks` request
+ * param and the bridge does not forward one, so the marker cannot go on the
+ * wire; without it, two models' signed reasoning replayed back-to-back reads
+ * as one modified chain and is the shape Anthropic rejects.
+ *
+ * The segment kept is the first that has any reasoning, not the last. The
+ * streaming encoder has already sent the first segment's blocks when the
+ * boundary arrives and cannot retract them, so first-segment is the only
+ * rule it can decide online; this path uses the same rule so streamed and
+ * non-streamed turns present the same reasoning. The offline converter
+ * (`collapseFallbackSegments` in `anthropic.ts`) can see the whole turn and
+ * keeps the last segment instead — both guarantee a single chain survives.
+ */
+function collapseFallbackSegmentsKeepFirst(content: AssistantMessage["content"]): AssistantMessage["content"] {
+	let firstReasoningSegment = -1;
+	let segment = 0;
+	for (const block of content) {
+		if (block.type === "fallback") segment++;
+		else if (block.type === "thinking" || block.type === "redactedThinking") {
+			firstReasoningSegment = segment;
+			break;
+		}
+	}
+	if (firstReasoningSegment === -1) {
+		return content.filter(block => block.type !== "fallback");
+	}
+	const collapsed: AssistantMessage["content"] = [];
+	segment = 0;
+	for (const block of content) {
+		if (block.type === "fallback") {
+			segment++;
+			continue;
+		}
+		if ((block.type === "thinking" || block.type === "redactedThinking") && segment !== firstReasoningSegment) {
+			continue;
+		}
+		collapsed.push(block);
+	}
+	return collapsed;
+}
+
 function encodeContentBlocks(message: AssistantMessage): Record<string, unknown>[] {
 	const blocks: Record<string, unknown>[] = [];
-	for (const c of message.content) {
+	for (const c of collapseFallbackSegmentsKeepFirst(message.content)) {
 		switch (c.type) {
 			case "text":
 				blocks.push({ type: "text", text: c.text });
@@ -668,6 +718,20 @@ export function encodeStream(
 			// preceding text/thinking block before it opens, so no block that is
 			// still open is ever renumbered.
 			const suppressed = new Set<number>();
+			// A persisted `fallback` marker occupies a content index but is
+			// never emitted — the bridge client never opted into the beta, so
+			// the marker cannot go on the wire. The walk below records each
+			// marker (and every other block this encoder cannot emit) in
+			// `suppressed` so `wireIndex` stays dense. Once a boundary has been
+			// passed with reasoning already sent, every later segment's
+			// reasoning is a second signed chain the client must not receive;
+			// the first chain is already on the wire and cannot be retracted,
+			// so it is the one that survives (see
+			// `collapseFallbackSegmentsKeepFirst`). `reasoningSeen` tracks what
+			// the client actually received, which is why redacted reasoning —
+			// which this encoder has no event for — does not set it.
+			let reasoningSeen = false;
+			let suppressLaterReasoning = false;
 			const wireIndex = (contentIndex: number): number => {
 				let shift = 0;
 				for (const index of suppressed) {
@@ -707,6 +771,20 @@ export function encodeStream(
 				while (nextContentIndexToInspect < limit) {
 					const contentIndex = nextContentIndexToInspect++;
 					const content = message.content[contentIndex];
+					if (content?.type === "fallback") {
+						// Never on the wire, so keep the numbering dense. Latch the
+						// collapse only when the client already has this turn's first
+						// chain: what follows would be a second one.
+						suppressed.add(contentIndex);
+						if (reasoningSeen) suppressLaterReasoning = true;
+						continue;
+					}
+					if (content?.type === "redactedThinking") {
+						// Redacted reasoning has no stream event, so it never reaches
+						// the client; account for its index like any other hole.
+						suppressed.add(contentIndex);
+						continue;
+					}
 					if (content?.type !== "anthropicServerTool") continue;
 					ensureStart(message);
 					const index = wireIndex(contentIndex);
@@ -781,6 +859,15 @@ export function encodeStream(
 						case "thinking_start": {
 							emitServerToolBlocksBefore(ev.partial, ev.contentIndex);
 							ensureStart(ev.partial);
+							if (suppressLaterReasoning) {
+								// A later segment's reasoning is a second signed
+								// chain; drop the whole block — start, deltas,
+								// signature and stop — and account for its index
+								// so later blocks stay densely numbered.
+								suppressed.add(ev.contentIndex);
+								break;
+							}
+							reasoningSeen = true;
 							const index = wireIndex(ev.contentIndex);
 							open.set(ev.contentIndex, { index, kind: "thinking" });
 							controller.enqueue(
@@ -793,6 +880,7 @@ export function encodeStream(
 							break;
 						}
 						case "thinking_delta":
+							if (suppressed.has(ev.contentIndex)) break;
 							controller.enqueue(
 								sseFrame("content_block_delta", {
 									type: "content_block_delta",
@@ -802,6 +890,7 @@ export function encodeStream(
 							);
 							break;
 						case "thinking_end": {
+							if (suppressed.has(ev.contentIndex)) break;
 							const c = ev.partial.content[ev.contentIndex];
 							if (c?.type === "thinking" && c.thinkingSignature) {
 								controller.enqueue(

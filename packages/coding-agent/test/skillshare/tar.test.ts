@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { readTar, type TarEntry, writeTar } from "../../src/skillshare/tar";
+import { readTar, writeTar } from "../../src/skillshare/tar";
 
 const encoder = new TextEncoder();
 const BLOCK = 512;
@@ -23,13 +23,7 @@ function rawEntry(name: string, type: string, content: Uint8Array = new Uint8Arr
 }
 
 function concat(...parts: Uint8Array[]): Uint8Array {
-	const out = new Uint8Array(parts.reduce((total, part) => total + part.length, 0) + BLOCK * 2);
-	let offset = 0;
-	for (const part of parts) {
-		out.set(part, offset);
-		offset += part.length;
-	}
-	return out;
+	return Buffer.concat([...parts, new Uint8Array(BLOCK * 2)]);
 }
 
 function paxBody(path: string): Uint8Array {
@@ -39,53 +33,35 @@ function paxBody(path: string): Uint8Array {
 	return bytes(`${length}${record}`);
 }
 
+function file(path: string, content = new Uint8Array(0) as Uint8Array, executable = false) {
+	return { path, content, executable };
+}
+
 describe("writeTar/readTar", () => {
-	test("round-trips long paths, executable bits, empty and multi-block files", () => {
-		const longPath = `${"d".repeat(120)}/${"f".repeat(99)}`;
-		const entries: TarEntry[] = [
-			{ path: "scripts/run.sh", content: bytes("#!/bin/sh\necho hi\n"), executable: true },
-			{ path: "SKILL.md", content: bytes("---\nname: x\n---\n"), executable: false },
-			{ path: longPath, content: new Uint8Array(1300).fill(7), executable: false },
-			{ path: "empty.txt", content: new Uint8Array(0), executable: false },
-			{ path: "docs/ünïcode.md", content: bytes("é"), executable: false },
+	test("round-trips permissions and varied lengths, with order-independent bytes and stable mtime", () => {
+		const entries = [
+			file("scripts/run.sh", bytes("#!/bin/sh\necho hi\n"), true),
+			file(`${"d".repeat(120)}/${"f".repeat(99)}`, new Uint8Array(1300).fill(7)),
+			file("empty.txt"),
+			file("docs/ünïcode.md", bytes("é")),
 		];
-		const read = readTar(writeTar(entries));
-		const expected = [...entries].sort((a, b) => Buffer.compare(bytes(a.path), bytes(b.path)));
-		expect(read.map(entry => entry.path)).toEqual(expected.map(entry => entry.path));
-		for (let i = 0; i < expected.length; i++) {
-			expect(read[i].executable).toBe(expected[i].executable);
-			expect(Buffer.from(read[i].content).equals(Buffer.from(expected[i].content))).toBe(true);
-		}
+		const archive = writeTar(entries);
+		expect(readTar(archive)).toEqual(entries.toSorted((a, b) => Buffer.compare(bytes(a.path), bytes(b.path))));
+		expect(writeTar(entries.toReversed())).toEqual(archive);
+		expect(new TextDecoder().decode(archive.subarray(136, 147))).toBe("0".repeat(11));
 	});
 
-	test("is deterministic regardless of input order", () => {
-		const entries: TarEntry[] = [
-			{ path: "b.md", content: bytes("b"), executable: false },
-			{ path: "a/c.sh", content: bytes("c"), executable: true },
-			{ path: "a.md", content: bytes("a"), executable: false },
-		];
-		const first = writeTar(entries);
-		const second = writeTar([...entries].reverse());
-		expect(Buffer.from(first).equals(Buffer.from(second))).toBe(true);
-		expect(Buffer.from(first).equals(Buffer.from(writeTar(entries)))).toBe(true);
-		// mtime field is zero so rebuilding later yields the same integrity.
-		expect(new TextDecoder().decode(first.subarray(136, 147))).toBe("0".repeat(11));
+	test.each([
+		[`${"a".repeat(200)}/${"b".repeat(60)}`, /exceeds 255 bytes/],
+		["x".repeat(150), /prefix\/name/],
+		["../escape", /not normalized/],
+		["/abs", /absolute/],
+	] as const)("refuses invalid write path %s", (path, error) => {
+		expect(() => writeTar([file(path)])).toThrow(error);
 	});
 
-	test("rejects paths that ustar cannot hold and unsafe paths", () => {
-		const content = new Uint8Array(0);
-		expect(() => writeTar([{ path: `${"a".repeat(200)}/${"b".repeat(60)}`, content, executable: false }])).toThrow(
-			/exceeds 255 bytes/,
-		);
-		expect(() => writeTar([{ path: "x".repeat(150), content, executable: false }])).toThrow(/prefix\/name/);
-		expect(() => writeTar([{ path: "../escape", content, executable: false }])).toThrow(/not normalized/);
-		expect(() => writeTar([{ path: "/abs", content, executable: false }])).toThrow(/absolute/);
-		expect(() =>
-			writeTar([
-				{ path: "dup", content, executable: false },
-				{ path: "dup", content, executable: true },
-			]),
-		).toThrow(/duplicate/);
+	test("rejects duplicate paths rather than writing an ambiguous archive", () => {
+		expect(() => writeTar([file("dup"), file("dup", bytes("different"), true)])).toThrow(/duplicate/);
 	});
 
 	test("reader rejects symlinks and hard links", () => {

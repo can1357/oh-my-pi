@@ -1,5 +1,8 @@
+import { Readable, type Transform } from "node:stream";
+import { formatBytes } from "../format";
 import { LRUCache } from "../lru";
 import { ArchiveError } from "./error";
+import { type ArchiveLimits, assertInMemorySize } from "./limits";
 
 /**
  * A byte window into an archive — file-backed (lazy, ranged reads) or
@@ -60,6 +63,63 @@ export function fileByteSource(filePath: string): ByteSource {
 /** Materialize an entire {@link ByteSource}; use only under a limits check. */
 export async function readAllBytes(source: ByteSource): Promise<Uint8Array> {
 	return source.read(0, source.size);
+}
+
+/**
+ * Reads a whole archive into memory for formats parsed from one buffer: enforces the in-memory size
+ * limit and turns I/O failures and short reads into `ArchiveError`s naming `format`.
+ */
+export async function readWholeArchive(source: ByteSource, limits: ArchiveLimits, format: string): Promise<Uint8Array> {
+	assertInMemorySize(source.size, limits);
+	let bytes: Uint8Array;
+	try {
+		bytes = await readAllBytes(source);
+	} catch (error) {
+		if (error instanceof ArchiveError) throw error;
+		throw new ArchiveError(
+			`Unable to read ${format} archive: ${error instanceof Error ? error.message : String(error)}`,
+		);
+	}
+	if (bytes.byteLength !== source.size) throw new ArchiveError(`Invalid ${format} archive: truncated data`);
+	return bytes;
+}
+
+/** Chunk size for streamed decompression, on both the compressed and the decompressed side. */
+export const STREAM_CHUNK_SIZE = 1024 * 1024;
+
+async function* readChunks(source: ByteSource): AsyncGenerator<Uint8Array> {
+	for (let start = 0; start < source.size; start += STREAM_CHUNK_SIZE) {
+		yield await source.read(start, Math.min(source.size, start + STREAM_CHUNK_SIZE));
+	}
+}
+
+/**
+ * Decompress a {@link ByteSource} through `decoder` chunk by chunk, so neither
+ * the compressed nor the decompressed stream is ever held whole. Output past
+ * `maxOutput` bytes fails, so a decompression bomb cannot run without bound.
+ */
+export async function* decodeByteSource(
+	source: ByteSource,
+	decoder: Transform,
+	maxOutput: number,
+): AsyncGenerator<Uint8Array> {
+	const input = Readable.from(readChunks(source));
+	input.once("error", error => decoder.destroy(error));
+	let output = 0;
+	try {
+		for await (const chunk of input.pipe(decoder)) {
+			output += chunk.byteLength;
+			if (output > maxOutput) {
+				throw new ArchiveError(`Archive decompresses past the ${formatBytes(maxOutput)} stream limit`);
+			}
+			yield chunk;
+		}
+	} catch (error) {
+		if (error instanceof ArchiveError) throw error;
+		throw new ArchiveError(error instanceof Error ? error.message : String(error));
+	} finally {
+		input.destroy();
+	}
 }
 
 /** Options for {@link httpByteSource}. */

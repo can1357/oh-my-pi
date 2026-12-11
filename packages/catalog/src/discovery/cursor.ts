@@ -1,13 +1,15 @@
 import * as http2 from "node:http2";
 import { type } from "@oh-my-pi/omptype";
+import { slugify } from "@oh-my-pi/pi-utils";
 import { collapseVariants, type EffortVariantFamily, reviewedVariantFamilyId } from "../compat/collapse";
 import { compareRevision, parseRevision } from "../compat/revision";
 import { resolveCatalogAxes, resolveModelPolicy } from "../compat/resolve";
 import { classifyModel } from "../compat/taxonomy";
 import { Effort, THINKING_EFFORTS } from "../effort";
 import { getBundledModels } from "../models";
+import { datedCost, parseDatedCostCards } from "../pricing";
 import { toModelSpec } from "../provider-models/bundled-references";
-import type { CursorModelRoute, Model, ModelSpec, TokenCost } from "../types";
+import type { CursorModelRoute, Model, ModelCost, ModelSpec, TokenCost } from "../types";
 import {
 	CURSOR_AVAILABLE_MODELS_PATH,
 	CURSOR_DEFAULT_BASE_URL,
@@ -87,17 +89,26 @@ export interface CursorModelDiscoveryOptions {
 
 /**
  * Joins Cursor's account-scoped model RPCs:
- * - `AvailableModels` supplies rich base models, parameter axes, variants,
- *   capabilities, aliases, and cost-multiplier metadata.
- * - `GetUsableModels` supplies the exact legacy wire slugs the account can run.
+ * - `AvailableModels` is the account's authoritative roster: rich base models,
+ *   parameter axes, variants, capabilities, aliases and cost multipliers.
+ *   cursor-agent runs every model it lists, including ones `GetUsableModels`
+ *   omits.
+ * - `GetUsableModels` is the fallback roster when the endpoint does not
+ *   implement `AvailableModels` (HTTP 404) or returns an empty one. It
+ *   also contributes usable slugs the rich roster does not describe.
  * - `GetDefaultModelForCli` identifies the account's current default.
  *
  * Per-token rates come from the reviewed `providers/cursor.kdl` rate card and
  * the bundled rows; discovery only scales them by a variant's declared multiplier.
  *
  * Returns `null` unless at least one model-list RPC (`GetUsableModels` or
- * `AvailableModels`) decoded. A successful empty catalog returns `[]`,
- * preserving model-manager retry and fallback semantics.
+ * `AvailableModels`) decoded, and also when `AvailableModels` failed
+ * transiently (timeout, transport error, non-404 status, undecodable body):
+ * the legacy roster alone lacks every rich lane (`-1m` context tiers, fast
+ * variants), so publishing it would replace a complete cached catalog with a
+ * partial one. Only an endpoint that does not implement `AvailableModels`
+ * (HTTP 404) publishes the legacy roster. A successful empty catalog returns
+ * `[]`, preserving model-manager retry and fallback semantics.
  */
 export async function fetchCursorUsableModels(
 	options: CursorModelDiscoveryOptions,
@@ -138,23 +149,22 @@ export async function fetchCursorUsableModels(
 			timeoutMs,
 		),
 	]);
-	const usable = decodeUnary(GetUsableModelsResponseSchema, usablePayload);
-	const available = decodeUnary(AvailableModelsResponseSchema, availablePayload);
+	const usable = decodeUnary(GetUsableModelsResponseSchema, rpcPayload(usablePayload));
+	const available = decodeUnary(AvailableModelsResponseSchema, rpcPayload(availablePayload));
 	// Only a decoded model list is authoritative: the default-model RPC alone
 	// must not publish an empty roster that replaces the cached catalog.
 	if (usable === null && available === null) return null;
-	const defaultModel = decodeUnary(GetDefaultModelForCliResponseSchema, defaultPayload)?.model;
+	const defaultModel = decodeUnary(GetDefaultModelForCliResponseSchema, rpcPayload(defaultPayload))?.model;
 	const parsedUsable = CursorDecodedResponseSchema(usable);
 	const references = createCursorReferenceMap();
 	const legacyModels =
 		parsedUsable instanceof type.errors
 			? []
 			: normalizeCursorModels(parsedUsable.models, options.baseUrl, references);
-	const usableModelIds = usable === null ? undefined : new Set(legacyModels.map(model => model.id));
-	if (!available || available.models.length === 0) return legacyModels;
+	if (available === null) return availablePayload === CURSOR_RPC_UNIMPLEMENTED ? legacyModels : null;
+	if (available.models.length === 0) return legacyModels;
 	const richModels = normalizeRichCursorModels(
 		available.models,
-		usableModelIds,
 		options.baseUrl,
 		references,
 		defaultModel?.modelId,
@@ -176,6 +186,14 @@ export async function fetchCursorUsableModels(
 	return richModels.sort((a, b) => a.id.localeCompare(b.id));
 }
 
+/** An RPC the endpoint does not implement (Connect `unimplemented`, HTTP 404), as opposed to a transient failure. */
+const CURSOR_RPC_UNIMPLEMENTED = Symbol("cursor-rpc-unimplemented");
+type CursorUnaryResult = Uint8Array | typeof CURSOR_RPC_UNIMPLEMENTED | null;
+
+function rpcPayload(result: CursorUnaryResult): Uint8Array | null {
+	return result instanceof Uint8Array ? result : null;
+}
+
 /**
  * One unary RPC under a single deadline. HTTP/1.1 fetch goes first; the
  * HTTP/2 Connect retry runs only after a transport-level failure (h2-only
@@ -188,7 +206,7 @@ async function fetchCursorUnary(
 	body: Uint8Array<ArrayBuffer>,
 	options: CursorModelDiscoveryOptions,
 	timeoutMs: number,
-): Promise<Uint8Array | null> {
+): Promise<CursorUnaryResult> {
 	const deadline = Date.now() + timeoutMs;
 	const signal = AbortSignal.timeout(timeoutMs);
 	let response: Response;
@@ -209,7 +227,7 @@ async function fetchCursorUnary(
 		// Older/custom Cursor endpoints may accept only an HTTP/2 Connect request.
 		return fetchViaHttp2(baseUrl, path, body, options, remainingMs);
 	}
-	if (!response.ok) return null;
+	if (!response.ok) return response.status === 404 ? CURSOR_RPC_UNIMPLEMENTED : null;
 	try {
 		return new Uint8Array(await response.arrayBuffer());
 	} catch {
@@ -224,11 +242,11 @@ async function fetchViaHttp2(
 	body: Uint8Array,
 	options: CursorModelDiscoveryOptions,
 	timeoutMs: number,
-): Promise<Uint8Array | null> {
-	const { promise, resolve } = Promise.withResolvers<Uint8Array | null>();
+): Promise<CursorUnaryResult> {
+	const { promise, resolve } = Promise.withResolvers<CursorUnaryResult>();
 	const client = http2.connect(baseUrl);
 	let settled = false;
-	const finish = (value: Uint8Array | null): void => {
+	const finish = (value: CursorUnaryResult): void => {
 		if (settled) return;
 		settled = true;
 		clearTimeout(timer);
@@ -255,7 +273,8 @@ async function fetchViaHttp2(
 	req.on("error", () => finish(null));
 	req.on("response", headers => {
 		const status = Number(headers[":status"] ?? 0);
-		if (status < 200 || status >= 300) finish(null);
+		if (status === 404) finish(CURSOR_RPC_UNIMPLEMENTED);
+		else if (status < 200 || status >= 300) finish(null);
 	});
 	req.end(Buffer.from(body));
 	return promise;
@@ -435,13 +454,21 @@ function cursorVariantCostMultiplier(
 	return multiplier;
 }
 
-function scaleTokenCost(cost: TokenCost, multiplier: number): TokenCost {
+function scaleTokenCost(cost: ModelCost, multiplier: number): ModelCost {
 	if (multiplier === 1) return cost;
+	const scale = <T extends TokenCost>(card: T): T => ({
+		...card,
+		input: card.input * multiplier,
+		output: card.output * multiplier,
+		cacheRead: card.cacheRead * multiplier,
+		cacheWrite: card.cacheWrite * multiplier,
+	});
+	const effectiveRates = cost.timeBased?.effectiveRates;
 	return {
-		input: cost.input * multiplier,
-		output: cost.output * multiplier,
-		cacheRead: cost.cacheRead * multiplier,
-		cacheWrite: cost.cacheWrite * multiplier,
+		...scale({ input: cost.input, output: cost.output, cacheRead: cost.cacheRead, cacheWrite: cost.cacheWrite }),
+		...(cost.timeBased && {
+			timeBased: { ...cost.timeBased, ...(effectiveRates && { effectiveRates: effectiveRates.map(scale) }) },
+		}),
 	};
 }
 
@@ -462,7 +489,7 @@ function resolveRichCursorCardCost(
 	details: AvailableModelsResponse_ModelDetails,
 	entry: NormalizedRichVariant,
 	laneId: string,
-): TokenCost | undefined {
+): ModelCost | undefined {
 	const costAxes = details.parameterDefinitions
 		.filter(definition =>
 			[
@@ -503,20 +530,16 @@ function resolveRichCursorCardCost(
 	return base && scaleTokenCost(base, cursorVariantCostMultiplier(details, entry));
 }
 
-function resolveCursorCardAxes(slug: string): { patch?: TokenCost; fallback?: TokenCost } {
+function resolveCursorCardAxes(slug: string): { patch?: ModelCost; fallback?: ModelCost } {
 	const axes = resolveCatalogAxes({
 		id: slug,
-		name: slug,
 		api: "cursor-agent",
 		provider: "cursor",
-		baseUrl: CURSOR_DEFAULT_BASE_URL,
 		reasoning: false,
-		input: ["text"],
-		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-		contextWindow: DEFAULT_CONTEXT_WINDOW,
-		maxTokens: DEFAULT_MAX_TOKENS,
 	});
-	const card = (payload: unknown): TokenCost | undefined => {
+	// Dated cards ride along as a schedule, so a lane priced from a sibling
+	// slug's card (whose own id no rule matches) still changes price on time.
+	const card = (payload: unknown, axis: "cost-patch" | "cost-fallback"): ModelCost | undefined => {
 		if (typeof payload !== "object" || payload === null) return undefined;
 		const field = (key: string): number | undefined => {
 			const value = Reflect.get(payload, key);
@@ -525,14 +548,16 @@ function resolveCursorCardAxes(slug: string): { patch?: TokenCost; fallback?: To
 		const input = field("input");
 		const output = field("output");
 		if (input === undefined || output === undefined) return undefined;
-		return { input, output, cacheRead: field("cacheRead") ?? 0, cacheWrite: field("cacheWrite") ?? 0 };
+		return datedCost(
+			{ input, output, cacheRead: field("cacheRead") ?? 0, cacheWrite: field("cacheWrite") ?? 0 },
+			parseDatedCostCards(payload, axis),
+		);
 	};
-	return { patch: card(axes.costPatch), fallback: card(axes.costFallback) };
+	return { patch: card(axes.costPatch, "cost-patch"), fallback: card(axes.costFallback, "cost-fallback") };
 }
 
 function normalizeRichCursorModels(
 	models: readonly AvailableModelsResponse_ModelDetails[],
-	usableModelIds: ReadonlySet<string> | undefined,
 	baseUrlOverride: string | undefined,
 	references: Map<string, ModelSpec<"cursor-agent">>,
 	defaultModelId: string | undefined,
@@ -545,8 +570,11 @@ function normalizeRichCursorModels(
 		// OMP always sends Cursor's zero-data-retention header. Advertising a
 		// retention-required model would expose a route every invocation rejects.
 		if (details.requiresDataRetention === true) continue;
+		// AvailableModels is not filtered by GetUsableModels, so models Cursor
+		// hides from its own picker or serves only to inline Cmd-K edits stay out.
+		if (details.isHidden === true || details.onlySupportsCmdK === true) continue;
 
-		const variants = normalizeRichCursorVariants(details, baseId, usableModelIds);
+		const variants = normalizeRichCursorVariants(details, baseId);
 		if (variants.length === 0) continue;
 		// The bare lane id belongs to Cursor's flagged default configuration, so
 		// seed axis defaults from it before falling back to first-seen values;
@@ -606,11 +634,8 @@ function normalizeRichCursorModels(
 function normalizeRichCursorVariants(
 	details: AvailableModelsResponse_ModelDetails,
 	baseId: string,
-	usableModelIds: ReadonlySet<string> | undefined,
 ): NormalizedRichVariant[] {
 	if (details.variants.length === 0) {
-		const candidates = [baseId, ...details.legacySlugs, ...details.idAliases];
-		if (usableModelIds !== undefined && !candidates.some(id => usableModelIds.has(id))) return [];
 		return [{ id: baseId, parameters: [], variant: undefined, effort: undefined }];
 	}
 
@@ -626,10 +651,6 @@ function normalizeRichCursorVariants(
 			variant.legacySlug?.trim() ||
 			variant.variantStringRepresentation?.trim() ||
 			(parameterSuffix ? `${baseId}@${parameterSuffix}` : `${baseId}@variant-${index + 1}`);
-		const entitlementIds = [variant.legacySlug?.trim(), id, baseId, ...details.idAliases].filter(
-			(candidate): candidate is string => Boolean(candidate),
-		);
-		if (usableModelIds !== undefined && !entitlementIds.some(candidate => usableModelIds.has(candidate))) continue;
 		const routeSignature = `${parameterSuffix}\u0000${variant.isMaxMode === true ? "max" : "standard"}`;
 		if (seenRoutes.has(routeSignature)) continue;
 		seenRoutes.add(routeSignature);
@@ -679,8 +700,8 @@ function cursorLaneId(
 ): string {
 	const suffixes: string[] = [];
 	for (const parameter of parameters) {
-		const id = sanitizeCursorLanePart(parameter.id);
-		const value = sanitizeCursorLanePart(parameter.value);
+		const id = slugify(parameter.id);
+		const value = slugify(parameter.value);
 		// Boolean lanes are named by their `true` side regardless of variant
 		// order: Cursor lists `composer-2.5`'s Fast variant first, and treating
 		// that as the default would hand the bare id to the Fast route.
@@ -727,13 +748,6 @@ function reviewedCursorLaneId(entries: readonly NormalizedRichVariant[], claimed
 	if (familyId === undefined || claimed.has(familyId)) return undefined;
 	claimed.add(familyId);
 	return familyId;
-}
-
-function sanitizeCursorLanePart(value: string): string {
-	return value
-		.toLowerCase()
-		.replace(/[^a-z0-9]+/g, "-")
-		.replace(/^-+|-+$/g, "");
 }
 
 function cursorLaneName(details: AvailableModelsResponse_ModelDetails, laneId: string, baseId: string): string {
@@ -882,7 +896,8 @@ function buildRichCursorLane(
 			cursorRequiresDataRetention: details.requiresDataRetention,
 			cursorSupportsAgent: details.supportsAgent,
 			cursorSupportsSandboxing: details.supportsSandboxing,
-			isProviderDefault,
+			// Not marked `isProviderDefault`: Cursor keeps its bundled startup default, so
+			// the account default only picks the lane's default wire id and the badge.
 			isRecommended: isProviderDefault || details.defaultOn,
 			description:
 				variant?.tagline ??

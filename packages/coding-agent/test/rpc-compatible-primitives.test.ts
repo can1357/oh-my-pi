@@ -1,88 +1,76 @@
-import { describe, expect, test } from "bun:test";
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import * as path from "node:path";
-import { isRecord, readJsonl, TempDir } from "@oh-my-pi/pi-utils";
 import { selectRpcEntries } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-compat";
 import { RpcWordPredictor } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-mode";
 import type { TextPrediction } from "@oh-my-pi/pi-coding-agent/predict/client";
+import type { SessionEntry, SessionTreeNode } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
-import type { SessionEntry, SessionTreeNode } from "@oh-my-pi/pi-coding-agent/session/session-entries";
+import { isRecord, readJsonl, TempDir } from "@oh-my-pi/pi-utils";
 
-function customEntry(id: string, parentId: string | null): SessionEntry {
-	return { type: "custom", id, parentId, timestamp: new Date().toISOString(), customType: "probe" };
-}
+const chain = (count: number): SessionEntry[] =>
+	Array.from({ length: count }, (_, index) => ({
+		type: "custom",
+		id: `e${index + 1}`,
+		parentId: index === 0 ? null : `e${index}`,
+		timestamp: new Date().toISOString(),
+		customType: "probe",
+	}));
 
 describe("RPC Pi-compatible get_entries slice", () => {
-	test("no since returns all entries in append order with leafId", () => {
-		const entries = [customEntry("e1", null), customEntry("e2", "e1"), customEntry("e3", "e2")];
-		const result = selectRpcEntries(entries, "e3");
-		expect(result.entries.map(entry => entry.id)).toEqual(["e1", "e2", "e3"]);
-		expect(result.leafId).toBe("e3");
-	});
-
-	test("since returns entries strictly after the matching durable entry", () => {
-		const entries = [customEntry("e1", null), customEntry("e2", "e1"), customEntry("e3", "e2")];
-		const result = selectRpcEntries(entries, "e3", "e1");
-		expect(result.entries.map(entry => entry.id)).toEqual(["e2", "e3"]);
-		expect(result.leafId).toBe("e3");
-	});
-
-	test("since at the tail returns an empty append with the current leaf", () => {
-		const entries = [customEntry("e1", null), customEntry("e2", "e1")];
-		const result = selectRpcEntries(entries, "e2", "e2");
-		expect(result.entries).toEqual([]);
-		expect(result.leafId).toBe("e2");
+	test.each([
+		{
+			label: "no since returns all entries in append order",
+			count: 3,
+			leaf: "e3",
+			since: undefined,
+			ids: ["e1", "e2", "e3"],
+		},
+		{
+			label: "since returns entries strictly after the cursor",
+			count: 3,
+			leaf: "e3",
+			since: "e1",
+			ids: ["e2", "e3"],
+		},
+		{ label: "since at the tail returns an empty append", count: 2, leaf: "e2", since: "e2", ids: [] },
+		{ label: "a null leaf passes through for empty history", count: 0, leaf: null, since: undefined, ids: [] },
+	])("$label with the current leaf", ({ count, leaf, since, ids }) => {
+		const result = selectRpcEntries(chain(count), leaf, since);
+		expect(result.entries.map(entry => entry.id)).toEqual([...ids]);
+		expect(result.leafId).toBe(leaf);
 	});
 
 	test("unknown since fails explicitly", () => {
-		const entries = [customEntry("e1", null)];
-		expect(() => selectRpcEntries(entries, "e1", "missing")).toThrow("Unknown entries cursor: missing");
-	});
-
-	test("null leaf passes through for empty history", () => {
-		const result = selectRpcEntries([], null);
-		expect(result.entries).toEqual([]);
-		expect(result.leafId).toBeNull();
+		expect(() => selectRpcEntries(chain(1), "e1", "missing")).toThrow("Unknown entries cursor: missing");
 	});
 });
 
 describe("RPC durable history (persisted SessionManager)", () => {
-	// Guards the contract Orca's delta sync depends on: a regression that
-	// reorders append-history, drops branch siblings, or loses IDs/parentage
-	// across close/reopen breaks `get_entries(since)` consumers. No LLM is
-	// involved — the history is built with canonical SessionManager APIs.
+	// Guards Orca's delta sync: reordered append-history, dropped branch siblings, or lost
+	// IDs/parentage across close/reopen break `get_entries(since)` consumers.
 	test("linear history, branch siblings, and resume preserve IDs/parentage/tree/leaf", async () => {
 		await using cwdDir = await TempDir.create("rpc-durable-cwd-");
 		await using sessionsDir = await TempDir.create("rpc-durable-sessions-");
-		const cwd = cwdDir.path();
-		const sessionDir = sessionsDir.path();
-
 		type TreeShape = { id: string; children: TreeShape[] };
 		const shape = (nodes: SessionTreeNode[]): TreeShape[] =>
 			nodes.map(node => ({ id: node.entry.id, children: shape(node.children) }));
+		const ids = (manager: SessionManager) => manager.getEntries().map(entry => entry.id);
 
-		const first = SessionManager.create(cwd, sessionDir);
+		const first = SessionManager.create(cwdDir.path(), sessionsDir.path());
 		await first.ensureOnDisk();
-		const sessionFile = first.getSessionFile();
-		expect(sessionFile).toBeDefined();
-
-		const a = first.appendCustomEntry("step", { n: 1 });
-		const b = first.appendCustomEntry("step", { n: 2 });
-		const c = first.appendCustomEntry("step", { n: 3 });
-		expect(first.getEntries().map(entry => entry.id)).toEqual([a, b, c]);
+		const sessionFile = first.getSessionFile()!;
+		const [a, b, c] = [1, 2, 3].map(n => first.appendCustomEntry("step", { n }));
 		expect(first.getLeafId()).toBe(c);
 
-		// Move the leaf back: append-history is stable while the leaf moves.
+		// Moving the leaf back keeps append-history stable; appending there adds a sibling subtree.
 		first.branch(a);
 		expect(first.getLeafId()).toBe(a);
-		expect(first.getEntries().map(entry => entry.id)).toEqual([a, b, c]);
-
-		// Append on the moved leaf: the tree gains a sibling subtree.
+		expect(ids(first)).toEqual([a, b, c]);
 		const d = first.appendCustomEntry("step", { n: 4 });
-		expect(first.getEntries().map(entry => entry.id)).toEqual([a, b, c, d]);
-		expect(first.getEntry(d)?.parentId).toBe(a);
+		expect(ids(first)).toEqual([a, b, c, d]);
 		expect(first.getLeafId()).toBe(d);
-		expect(shape(first.getTree())).toEqual([
+		const treeShape = [
 			{
 				id: a,
 				children: [
@@ -90,23 +78,18 @@ describe("RPC durable history (persisted SessionManager)", () => {
 					{ id: d, children: [] },
 				],
 			},
-		]);
-
-		const parents = new Map(first.getEntries().map(entry => [entry.id, entry.parentId] as const));
-		const treeShape = shape(first.getTree());
+		];
+		expect(shape(first.getTree())).toEqual(treeShape);
+		const parents = first.getEntries().map(entry => [entry.id, entry.parentId]);
 		await first.close();
 
-		const second = await SessionManager.open(sessionFile!, sessionDir, new FileSessionStorage(), {
+		const second = await SessionManager.open(sessionFile, sessionsDir.path(), new FileSessionStorage(), {
 			suppressBreadcrumb: true,
 		});
 		try {
-			expect(second.getEntries().map(entry => entry.id)).toEqual([a, b, c, d]);
-			for (const entry of second.getEntries()) {
-				expect(entry.parentId).toBe(parents.get(entry.id)!);
-			}
+			expect(second.getEntries().map(entry => [entry.id, entry.parentId])).toEqual(parents);
 			expect(shape(second.getTree())).toEqual(treeShape);
 			expect(second.getLeafId()).toBe(d);
-
 			// The exact algorithm Orca runs: delta since a durable cursor on reloaded state.
 			const delta = selectRpcEntries(second.getEntries(), second.getLeafId(), b);
 			expect(delta.entries.map(entry => entry.id)).toEqual([c, d]);
@@ -119,12 +102,23 @@ describe("RPC durable history (persisted SessionManager)", () => {
 
 type RpcFrame = Record<string, unknown>;
 
-async function withRpcServer<T>(
-	run: (send: (frame: object) => void, next: () => Promise<RpcFrame>, sendRaw: (line: string) => void) => Promise<T>,
-): Promise<T> {
+/**
+ * One RPC-mode CLI over its stdin/stdout. `next` resolves with the next command response;
+ * unsolicited frames (ready, available_commands_update, widget state, etc.) are skipped so
+ * they cannot steal another command's correlation slot.
+ */
+interface RpcServer {
+	send(frame: object): void;
+	sendRaw(line: string): void;
+	next(): Promise<RpcFrame>;
+	close(): Promise<void>;
+}
+
+async function startRpcServer(): Promise<RpcServer> {
+	const temp = await TempDir.create("rpc-compatible-primitives-");
 	const child = Bun.spawn(
 		[
-			"bun",
+			process.execPath,
 			path.join(import.meta.dir, "..", "src", "cli.ts"),
 			"--mode",
 			"rpc",
@@ -138,61 +132,46 @@ async function withRpcServer<T>(
 			"claude-sonnet-4-5",
 		],
 		{
-			cwd: path.join(import.meta.dir, ".."),
-			env: { ...Bun.env, PI_NO_TITLE: "1" } as unknown as Record<string, string | undefined>,
+			cwd: temp.path(),
+			env: {
+				PATH: Bun.env.PATH,
+				HOME: temp.join("home"),
+				PI_CODING_AGENT_DIR: temp.join("agent"),
+				XDG_CONFIG_HOME: temp.join("config"),
+				XDG_DATA_HOME: temp.join("data"),
+				XDG_CACHE_HOME: temp.join("cache"),
+				CI: "true",
+				PI_NO_TITLE: "1",
+				// Test runtime: keeps the child off the OS keychain.
+				PI_TEST_RUNTIME: "1",
+			},
 			stdin: "pipe",
 			stdout: "pipe",
 			stderr: "pipe",
 		},
 	);
-	const stderrPromise = new Response(child.stderr).text();
-	const queue: RpcFrame[] = [];
-	let readerDone = false;
-	let readerError: unknown;
-	const lines = readJsonl<unknown>(child.stdout as ReadableStream<Uint8Array>);
-	const pump = (async () => {
-		try {
-			for await (const line of lines) {
-				if (isRecord(line)) queue.push(line);
-			}
-		} catch (error) {
-			readerError = error;
-		} finally {
-			readerDone = true;
-		}
-	})();
-	const send = (frame: object): void => {
-		child.stdin.write(`${JSON.stringify(frame)}\n`);
-	};
+	const stderr = new Response(child.stderr).text().catch(() => "");
+	const frames = readJsonl<unknown>(child.stdout)[Symbol.asyncIterator]();
 	const sendRaw = (line: string): void => {
 		child.stdin.write(`${line}\n`);
+		void child.stdin.flush();
 	};
-	const next = async (): Promise<RpcFrame> => {
-		for (let waited = 0; waited < 300; waited++) {
-			// Only command responses correlate with `send`; unsolicited frames
-			// (ready, available_commands_update, extension_ui_request widget
-			// state, etc.) are dropped so they cannot steal another command's
-			// correlation slot.
-			const responseIndex = queue.findIndex(frame => frame.type === "response");
-			if (responseIndex !== -1) return queue.splice(responseIndex, 1)[0]!;
-			queue.length = 0;
-			if (readerDone) throw new Error(`RPC stream ended early: ${await stderrPromise} ${String(readerError ?? "")}`);
-			await Bun.sleep(100);
-		}
-		throw new Error("Timed out waiting for RPC frame");
+	return {
+		send: frame => sendRaw(JSON.stringify(frame)),
+		sendRaw,
+		next: async () => {
+			for (;;) {
+				const { value, done } = await frames.next();
+				if (done) throw new Error(`RPC stream ended early: ${await stderr}`);
+				if (isRecord(value) && value.type === "response") return value;
+			}
+		},
+		close: async () => {
+			child.kill();
+			await child.exited.catch(() => {});
+			await temp.remove();
+		},
 	};
-	try {
-		await child.stdin.flush?.();
-		return await run(send, next, sendRaw);
-	} finally {
-		try {
-			child.stdin.end();
-		} catch {}
-		child.kill();
-		await child.exited.catch(() => {});
-		await pump.catch(() => {});
-		await stderrPromise.catch(() => {});
-	}
 }
 
 describe("RpcWordPredictor", () => {
@@ -248,157 +227,118 @@ describe("RpcWordPredictor", () => {
 });
 
 describe("RPC Pi-compatible primitives (live server)", () => {
-	test("rejects invalid cache warming modes and accepts a subsequent session-scoped mode change", async () => {
-		await withRpcServer(async (send, next) => {
-			send({ type: "set_cache_warming", id: "bad-warming", mode: "always" });
-			expect(await next()).toEqual({
-				id: "bad-warming",
-				type: "response",
-				command: "set_cache_warming",
-				success: false,
-				error: "Invalid cache warming mode: always",
-			});
-			send({ type: "set_cache_warming", id: "warming-off", mode: "off" });
-			expect(await next()).toEqual({
-				id: "warming-off",
-				type: "response",
-				command: "set_cache_warming",
-				success: true,
-				data: { mode: "off" },
-			});
-		});
-	}, 60000);
+	// One server for every case: each drives independent commands and reads back only state it set
+	// itself (thinking level), so sharing the process spares a CLI cold start per case.
+	let server: RpcServer;
+	beforeAll(async () => {
+		server = await startRpcServer();
+	});
+	afterAll(() => server.close());
 
-	test("set_slow_mode rejects a non-boolean enabled before touching the persisted Claude setting", async () => {
-		await withRpcServer(async (send, next) => {
-			send({ type: "get_state", id: "slow-state" });
-			const state = (await next()).data as { slowModeSupported: unknown; slowModeScope: unknown };
-			expect([state.slowModeSupported, state.slowModeScope]).toEqual([true, "global"]);
-			send({ type: "set_slow_mode", id: "slow-bad", enabled: "false" });
-			expect(await next()).toEqual({
-				id: "slow-bad",
-				type: "response",
-				command: "set_slow_mode",
-				success: false,
-				error: "set_slow_mode requires boolean enabled",
-			});
+	/** Send one command and resolve with its response. */
+	const request = (frame: { type: string; id: string } & Record<string, unknown>) => {
+		server.send(frame);
+		return server.next();
+	};
+	const failed = (id: string, command: string) => ({ id, type: "response", command, success: false });
+	const succeeded = (id: string, command: string, data?: unknown) => ({
+		id,
+		type: "response",
+		command,
+		success: true,
+		data,
+	});
+
+	test("validates cache warming, slow mode, and clear_context arguments", async () => {
+		expect(await request({ type: "set_cache_warming", id: "bad-warming", mode: "always" })).toEqual({
+			...failed("bad-warming", "set_cache_warming"),
+			error: "Invalid cache warming mode: always",
 		});
+		expect(await request({ type: "set_cache_warming", id: "warming-off", mode: "off" })).toEqual(
+			succeeded("warming-off", "set_cache_warming", { mode: "off" }),
+		);
+
+		// set_slow_mode rejects a non-boolean before touching the persisted Claude setting.
+		expect(await request({ type: "get_state", id: "slow-state" })).toMatchObject({
+			data: { slowModeSupported: true, slowModeScope: "global" },
+		});
+		expect(await request({ type: "set_slow_mode", id: "slow-bad", enabled: "false" })).toEqual({
+			...failed("slow-bad", "set_slow_mode"),
+			error: "set_slow_mode requires boolean enabled",
+		});
+
+		// clear_context empties the conversation in place.
+		expect(await request({ type: "clear_context", id: "clear" })).toEqual(
+			succeeded("clear", "clear_context", { droppedCount: 0 }),
+		);
+		expect(await request({ type: "get_state", id: "clear-after" })).toMatchObject({ data: { messageCount: 0 } });
 	}, 60000);
 
 	test("get_entries, get_tree, thinking levels, and command-discovery dialect", async () => {
-		await withRpcServer(async (send, next) => {
-			send({ type: "get_entries", id: "entries-base" });
-			const entriesBase = await next();
-			expect(entriesBase.id).toBe("entries-base");
-			expect(entriesBase.command).toBe("get_entries");
-			expect(entriesBase.success).toBe(true);
-			const baseData = entriesBase.data as { entries: unknown[]; leafId: string | null };
-			expect(Array.isArray(baseData.entries)).toBe(true);
-			expect(baseData.leafId === null || typeof baseData.leafId === "string").toBe(true);
+		const entries = await request({ type: "get_entries", id: "entries-base" });
+		const { leafId } = entries.data as { leafId: string | null };
+		expect(entries).toMatchObject(succeeded("entries-base", "get_entries", { entries: expect.any(Array) }));
+		expect(leafId === null || typeof leafId === "string").toBe(true);
+		expect(await request({ type: "get_tree", id: "tree-base" })).toMatchObject(
+			succeeded("tree-base", "get_tree", { tree: expect.any(Array), leafId }),
+		);
 
-			send({ type: "get_tree", id: "tree-base" });
-			const tree = await next();
-			expect(tree.id).toBe("tree-base");
-			expect(tree.command).toBe("get_tree");
-			expect(tree.success).toBe(true);
-			const treeData = tree.data as { tree: unknown[]; leafId: string | null };
-			expect(Array.isArray(treeData.tree)).toBe(true);
-			expect(treeData.leafId).toBe(baseData.leafId);
-
-			send({ type: "get_available_thinking_levels", id: "levels" });
-			const levels = await next();
-			expect(levels.id).toBe("levels");
-			expect(levels.command).toBe("get_available_thinking_levels");
-			expect(levels.success).toBe(true);
-			const discovered = (levels.data as { levels: unknown[] }).levels;
-			// Pi-compatible discovery: selectable levels with `off` first.
-			expect(discovered.length).toBeGreaterThan(0);
-			expect(discovered[0]).toBe("off");
-			for (const level of discovered) expect(typeof level).toBe("string");
-
-			// Every discovered level must be settable: `off` round-trips.
-			send({ type: "set_thinking_level", id: "set-off", level: "off" });
-			const setOff = await next();
-			expect(setOff.id).toBe("set-off");
-			expect(setOff.success).toBe(true);
-			send({ type: "get_state", id: "state-off" });
-			const stateOff = await next();
-			expect((stateOff.data as { thinkingLevel: unknown }).thinkingLevel).toBe("off");
-
-			// Command discovery stays an OMP dialect: the Pi-spelled alias is
-			// intentionally not served (see issue #6).
-			send({ type: "get_available_commands", id: "cmds-a" });
-			const available = await next();
-			expect(available.id).toBe("cmds-a");
-			expect(available.command).toBe("get_available_commands");
-			expect(available.success).toBe(true);
-			expect(Array.isArray((available.data as { commands: unknown[] }).commands)).toBe(true);
-			send({ type: "get_commands", id: "cmds-b" });
-			const alias = await next();
-			expect(alias.id).toBe("cmds-b");
-			expect(alias.command).toBe("get_commands");
-			expect(alias.success).toBe(false);
+		// Pi-compatible discovery: selectable string levels with `off` first, and `off` round-trips.
+		const levels = await request({ type: "get_available_thinking_levels", id: "levels" });
+		// Read before matching: bun's toMatchObject rewrites matched asymmetric fields in place.
+		const discovered = (levels.data as { levels: unknown[] }).levels;
+		expect(levels).toMatchObject(succeeded("levels", "get_available_thinking_levels", { levels: expect.any(Array) }));
+		expect(discovered[0]).toBe("off");
+		for (const level of discovered) expect(typeof level).toBe("string");
+		expect(await request({ type: "set_thinking_level", id: "set-off", level: "off" })).toMatchObject({
+			success: true,
 		});
+		expect(await request({ type: "get_state", id: "state-off" })).toMatchObject({ data: { thinkingLevel: "off" } });
+
+		// Command discovery stays an OMP dialect: the Pi-spelled alias is not served (issue #6).
+		expect(await request({ type: "get_available_commands", id: "cmds-a" })).toMatchObject(
+			succeeded("cmds-a", "get_available_commands", { commands: expect.any(Array) }),
+		);
+		expect(await request({ type: "get_commands", id: "cmds-b" })).toMatchObject(failed("cmds-b", "get_commands"));
 	}, 60000);
 
 	test("ordinary failures preserve ids; malformed JSON stays uncorrelated", async () => {
-		await withRpcServer(async (send, next, sendRaw) => {
-			send({ type: "definitely_not_a_command", id: "unknown-1" });
-			const unknown = await next();
-			expect(unknown.id).toBe("unknown-1");
-			expect(unknown.command).toBe("definitely_not_a_command");
-			expect(unknown.success).toBe(false);
-
-			send({ type: "set_session_name", id: "bad-arg", name: "   " });
-			const invalid = await next();
-			expect(invalid.id).toBe("bad-arg");
-			expect(invalid.command).toBe("set_session_name");
-			expect(invalid.success).toBe(false);
-
-			send({ type: "get_entries", id: "unknown-since", since: "missing-entry-id" });
-			const since = await next();
-			expect(since.id).toBe("unknown-since");
-			expect(since.command).toBe("get_entries");
-			expect(since.success).toBe(false);
-
-			// Malformed line goes through the same stdin pipe; the server must
-			// report an uncorrelated parse error and keep serving later commands.
-			sendRaw("this is not json");
-			const parseError = await next();
-			expect(parseError.command).toBe("parse");
-			expect(parseError.success).toBe(false);
-			expect(parseError.id).toBeUndefined();
-
-			send({ type: "get_state", id: "after-malformed" });
-			const ok = await next();
-			expect(ok.id).toBe("after-malformed");
-			expect(ok.success).toBe(true);
+		for (const frame of [
+			{ type: "definitely_not_a_command", id: "unknown-1" },
+			{ type: "set_session_name", id: "bad-arg", name: "   " },
+			{ type: "get_entries", id: "unknown-since", since: "missing-entry-id" },
+		]) {
+			expect(await request(frame)).toMatchObject(failed(frame.id, frame.type));
+		}
+		// The server reports an uncorrelated parse error and keeps serving later commands.
+		server.sendRaw("this is not json");
+		const parseError = await server.next();
+		expect(parseError).toMatchObject({ command: "parse", success: false });
+		expect(parseError.id).toBeUndefined();
+		expect(await request({ type: "get_state", id: "after-malformed" })).toMatchObject({
+			id: "after-malformed",
+			success: true,
 		});
 	}, 60000);
 
 	test("predict_word gates non-prose words and rejects cursors outside the text", async () => {
-		await withRpcServer(async (send, next) => {
-			// The cursor ends a word inside a fenced block on the third line: code
-			// never gets ghost text, so the answer is null without asking an engine.
-			const fenced = "Look:\n```ts\nconst val";
-			send({ type: "predict_word", id: "fenced", text: fenced, cursor: fenced.length });
-			const gated = await next();
-			expect(gated).toMatchObject({ id: "fenced", command: "predict_word", success: true, data: { suffix: null } });
-
-			send({ type: "predict_word", id: "past-end", text: "hello", cursor: 6 });
-			const pastEnd = await next();
-			expect(pastEnd).toMatchObject({ id: "past-end", command: "predict_word", success: false });
-
-			send({
+		// A word inside a fenced block: code never gets ghost text, so no engine is asked.
+		const fenced = "Look:\n```ts\nconst val";
+		expect(await request({ type: "predict_word", id: "fenced", text: fenced, cursor: fenced.length })).toMatchObject(
+			succeeded("fenced", "predict_word", { suffix: null }),
+		);
+		expect(await request({ type: "predict_word", id: "past-end", text: "hello", cursor: 6 })).toMatchObject(
+			failed("past-end", "predict_word"),
+		);
+		expect(
+			await request({
 				type: "predict_word_feedback",
 				id: "fb-bad",
 				text: "hi",
 				cursor: 1.5,
 				suggestion: "x",
 				accepted: true,
-			});
-			const badFeedback = await next();
-			expect(badFeedback).toMatchObject({ id: "fb-bad", command: "predict_word_feedback", success: false });
-		});
+			}),
+		).toMatchObject(failed("fb-bad", "predict_word_feedback"));
 	}, 60000);
 });

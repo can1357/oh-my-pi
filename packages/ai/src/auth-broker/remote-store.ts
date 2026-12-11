@@ -1,14 +1,15 @@
 /**
  * Client-side {@link AuthCredentialStore} that mirrors a remote broker's
- * snapshot. Refresh tokens never leave the broker; mutating methods (`replace*`,
- * `upsert*`, `delete*ForProvider`) throw because login flows are server-side.
+ * snapshot. Refresh tokens never leave the broker; credential writes (`replace*`,
+ * `upsert*`, `delete*`) are forwarded to the broker, which owns persistence.
  *
- * Cache (`getCache`/`setCache`/`cleanExpiredCache`) is in-memory and ephemeral —
- * usage reports cache TTL is 5 minutes per credential, so durability across
- * runs isn't required.
+ * Cache (`getCache`/`setCache`/`cleanExpiredCache`) is in-memory and ephemeral.
+ * The bounded hot set preserves recently used session pins without keeping
+ * every gateway client's 30-day sticky row resident.
  */
 import * as os from "node:os";
 import { getAppName, getInstallId, logger, postmortem } from "@oh-my-pi/pi-utils";
+import { credentialDataMatches } from "../auth/sqlite-credential-store";
 import type { AuthCredentialStore } from "../auth/store";
 import {
 	type AuthCredential,
@@ -26,7 +27,7 @@ import type { OAuthCredentials } from "../registry/oauth/types";
 import type { Provider } from "../types";
 import type { ClientUsageIdentity, ObservedUsageEntry, UsageReport } from "../usage";
 import { raceSignal } from "../auth/abort";
-import { type AuthBrokerClient, AuthBrokerError, AuthBrokerStreamUnsupportedError } from "./client";
+import { type AuthBrokerClient, type FetchSnapshotResult, isBrokerNoRouteBody } from "./client";
 import { compareCredentialBlockSnapshots } from "./protocol";
 import type {
 	CredentialBlockSnapshot,
@@ -36,21 +37,81 @@ import type {
 	SnapshotStreamEvent,
 } from "./types";
 
+// Bound both the number of distinct session pins and the size of caller-supplied
+// keys/values; an evicted session falls back to normal credential selection.
+const REMOTE_CACHE_MAX_ENTRIES = 4096;
+const REMOTE_CACHE_MAX_CHARACTERS = 4 * 1024 * 1024;
+
 /**
- * Per-provider OAuth identities visible to this trusted broker client.
- * Missing providers are unrestricted; an empty set excludes that provider's
- * OAuth credentials. API keys are never filtered.
+ * A broker accepted a credential upload but serves none of the provider's rows
+ * back, as a broker whose version pauses the provider does: the login would be
+ * gone on the next snapshot. {@link HybridAuthCredentialStore} catches it and
+ * keeps the login in the local `agent.db` instead.
  */
-export type AuthBrokerAccountPool = ReadonlyMap<string, ReadonlySet<string>>;
+export class AuthBrokerUnservedProviderError extends Error {
+	readonly provider: string;
+	constructor(provider: string) {
+		super(`The auth broker stored the ${provider} credential but does not serve it back`);
+		this.name = "AuthBrokerUnservedProviderError";
+		this.provider = provider;
+	}
+}
+
+/** Visibility rule for one provider's broker credentials. */
+export interface AuthBrokerProviderPool {
+	/** OAuth `identityKey`s visible to this client; omitted = every OAuth account. */
+	readonly accounts?: ReadonlySet<string>;
+	/** Whether API-key credentials are visible. Default `true`. */
+	readonly apiKeys?: boolean;
+}
+
+/** Pool key whose rule applies to every provider without its own entry. */
+const AUTH_BROKER_ACCOUNT_POOL_DEFAULT_KEY = "*";
+
+/**
+ * Per-provider credential visibility for this trusted broker client. A set
+ * value lists the provider's visible OAuth identities and keeps its API keys
+ * (an empty set excludes every OAuth credential); a rule object can also hide
+ * API keys. Providers without an entry follow the `"*"` rule, which defaults
+ * to unrestricted.
+ */
+export type AuthBrokerAccountPool = ReadonlyMap<string, ReadonlySet<string> | AuthBrokerProviderPool>;
+
+interface ResolvedProviderPool {
+	accounts: ReadonlySet<string> | undefined;
+	apiKeys: boolean;
+}
+
+/** Copies `pool` so later caller mutation cannot widen it, normalizing both value forms. */
+function resolveAccountPool(pool: AuthBrokerAccountPool): ReadonlyMap<string, ResolvedProviderPool> {
+	const resolved = new Map<string, ResolvedProviderPool>();
+	for (const [provider, value] of pool) {
+		resolved.set(
+			provider,
+			"has" in value
+				? { accounts: new Set(value), apiKeys: true }
+				: { accounts: value.accounts && new Set(value.accounts), apiKeys: value.apiKeys ?? true },
+		);
+	}
+	return resolved;
+}
+
+function providerPoolRule(
+	accountPool: ReadonlyMap<string, ResolvedProviderPool> | undefined,
+	provider: string,
+): ResolvedProviderPool | undefined {
+	return accountPool?.get(provider) ?? accountPool?.get(AUTH_BROKER_ACCOUNT_POOL_DEFAULT_KEY);
+}
 
 function isCredentialInAccountPool(
 	entry: Pick<SnapshotEntry, "provider" | "credential" | "identityKey">,
-	accountPool: AuthBrokerAccountPool | undefined,
+	accountPool: ReadonlyMap<string, ResolvedProviderPool> | undefined,
 ): boolean {
-	if (entry.credential.type !== "oauth") return true;
-	const identities = accountPool?.get(entry.provider);
-	if (identities === undefined) return true;
-	return entry.identityKey !== null && identities.has(entry.identityKey);
+	const rule = providerPoolRule(accountPool, entry.provider);
+	if (!rule) return true;
+	if (entry.credential.type !== "oauth") return rule.apiKeys;
+	if (!rule.accounts) return true;
+	return entry.identityKey !== null && rule.accounts.has(entry.identityKey);
 }
 
 /**
@@ -240,8 +301,9 @@ export interface RemoteAuthCredentialStoreOptions {
 	 */
 	onSnapshot?: (snapshot: SnapshotResponse, generation: number) => void;
 	/**
-	 * OAuth identities visible through this store. This is a trusted-client
-	 * routing policy, not broker authorization.
+	 * Broker credentials visible through this store (OAuth identities and API
+	 * keys per provider). This is a trusted-client routing policy, not broker
+	 * authorization.
 	 */
 	accountPool?: AuthBrokerAccountPool;
 	/** Flush cadence for batched observed-usage reports. Default 10s. */
@@ -260,7 +322,7 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 	readonly #client: AuthBrokerClient;
 	readonly #streamSnapshots: boolean;
 	readonly #onSnapshot?: (snapshot: SnapshotResponse, generation: number) => void;
-	readonly #accountPool?: AuthBrokerAccountPool;
+	readonly #accountPool?: ReadonlyMap<string, ResolvedProviderPool>;
 	#snapshot: SnapshotResponse = emptySnapshot();
 	#snapshotReceivedAt = Date.now();
 	#generation = 0;
@@ -289,8 +351,10 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 	/** Present while the background loop is parked; resolved by `#noteActivity` or `close()`. */
 	#activityWakeup: PromiseWithResolvers<void> | null = null;
 	#cache: Map<string, CacheEntry> = new Map();
-	#usageCache?: UsageCacheEntry;
-	#usageInflight?: Promise<UsageReport[] | null>;
+	#cacheCharacters = 0;
+	/** `undefined` is the aggregate scope; provider scopes never stand in for it. */
+	#usageCache = new Map<Provider | undefined, UsageCacheEntry>();
+	#usageInflight = new Map<Provider | undefined, Promise<UsageReport[] | null>>();
 	#credentialBlockReconcileAfter: Map<string, number> = new Map();
 	/** Exact deleted rows suppressed until their old deadline, including snapshots racing the DELETE acknowledgement. */
 	#deletedCredentialBlocks: Map<string, CredentialBlockSnapshot> = new Map();
@@ -314,8 +378,12 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 	#streamingActive = false;
 	/** Latched once the broker has answered 404 — never try the stream again. */
 	#streamingUnsupported = false;
-	/** Pending observed usage keyed by `installId\u0000app\u0000provider\u0000model`, merged until flush. */
-	#observedUsage = new Map<string, { client: ClientUsageIdentity; entry: ObservedUsageEntry }>();
+	/**
+	 * Pending observed usage keyed by `relayed\u0000installId\u0000app\u0000provider\u0000model`, merged
+	 * until flush. `relayed` marks usage recorded for another client (the auth-gateway's callers), kept
+	 * apart from this process's own even when both share an install id and app.
+	 */
+	#observedUsage = new Map<string, { client: ClientUsageIdentity; relayed: boolean; entry: ObservedUsageEntry }>();
 	#observedUsageTimer: Timer | undefined;
 	readonly #observedUsageFlushMs: number;
 	/** Latched once the broker answered 404 — old broker, never report again. */
@@ -330,9 +398,7 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 		this.#streamSnapshots = opts.streamSnapshots ?? true;
 		this.#observedUsageFlushMs = opts.observedUsageFlushMs ?? 10_000;
 		this.#backgroundIdleMs = opts.backgroundIdleMs ?? BACKGROUND_IDLE_MS;
-		this.#accountPool = opts.accountPool
-			? new Map([...opts.accountPool].map(([provider, identities]) => [provider, new Set(identities)]))
-			: undefined;
+		this.#accountPool = opts.accountPool ? resolveAccountPool(opts.accountPool) : undefined;
 		this.#applySnapshot(opts.initialSnapshot ?? emptySnapshot(), opts.initialSnapshot?.generation ?? 0);
 		this.#acknowledgedRevision = this.#credentialRevision;
 		this.#onSnapshot = opts.onSnapshot;
@@ -458,6 +524,9 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 	 */
 	async #runBackground(): Promise<void> {
 		let backoffMs = BACKGROUND_BACKOFF_INITIAL_MS;
+		// One long-poll before the next stream attempt; set when the stream
+		// path answers a 404 that is not the broker's own.
+		let pollBeforeStream = false;
 		while (!this.#closed && !this.#backgroundAbort.signal.aborted) {
 			if (this.#idleRemainingMs() <= 0) {
 				this.#activityWakeup ??= Promise.withResolvers<void>();
@@ -466,16 +535,26 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 			}
 			const watchdog = this.#startIdleWatchdog();
 			try {
-				if (this.#streamSnapshots && !this.#streamingUnsupported) {
+				if (this.#streamSnapshots && !this.#streamingUnsupported && !pollBeforeStream) {
 					try {
 						await this.#consumeSnapshotStream(watchdog.signal);
 						backoffMs = BACKGROUND_BACKOFF_INITIAL_MS;
 					} catch (error) {
 						if (this.#closed || this.#backgroundAbort.signal.aborted) break;
 						if (watchdog.idled()) continue;
-						if (error instanceof AuthBrokerStreamUnsupportedError) {
+						if (error instanceof AIError.AuthBrokerStreamUnsupportedError) {
 							this.#streamingUnsupported = true;
 							logger.debug("auth-broker snapshot stream unsupported; falling back to long-poll");
+							continue;
+						}
+						if (error instanceof AIError.AuthBrokerError && error.status === 404) {
+							// A proxy 404: transient while the broker restarts, or permanent
+							// when the proxy never routes the stream. Keep credentials
+							// syncing with a long-poll, then try the stream again.
+							pollBeforeStream = true;
+							logger.debug("auth-broker snapshot stream not routed; long-polling once", {
+								error: String(error),
+							});
 							continue;
 						}
 						logger.debug("auth-broker snapshot stream failed; backing off", { error: String(error) });
@@ -484,6 +563,7 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 					}
 					continue;
 				}
+				pollBeforeStream = false;
 				try {
 					const result = await this.#client.fetchSnapshot({
 						ifGenerationGt: this.#generation,
@@ -879,14 +959,30 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 		return true;
 	}
 
-	tryDisableAuthCredentialIfMatches(id: number, _expectedData: string, disabledCause: string): boolean {
+	/**
+	 * Compare-and-set against the mirrored snapshot: a row a peer rotated (and the
+	 * broker already re-published) no longer matches `expectedData`, so it stays.
+	 * A match removes the row optimistically and asks the broker to disable it
+	 * under the same compare-and-set, which catches rotations this client has not
+	 * yet received; on a broker-side mismatch the snapshot is re-fetched so the
+	 * row reappears. Brokers predating `disable-if-matches` disable by id, so
+	 * there those unseen rotations are not guarded.
+	 */
+	tryDisableAuthCredentialIfMatches(id: number, expectedData: string, disabledCause: string): boolean {
 		this.#noteActivity();
 		const found = this.#snapshot.credentials.find(entry => entry.id === id);
-		if (!found) return false;
+		if (!found || !credentialDataMatches(found.provider, found.credential, expectedData)) return false;
 		this.#removeCredentialById(id);
-		void this.#client.disableCredential(id, disabledCause).catch(error => {
-			logger.warn("auth-broker disable propagation failed", { id, error: String(error) });
-		});
+		void this.#client
+			.disableCredentialIfMatches(id, expectedData, disabledCause)
+			.then(outcome => {
+				if (outcome === "disabled") return;
+				logger.info("auth-broker disable refused: credential changed on broker", { id });
+				return this.refreshSnapshot();
+			})
+			.catch(error => {
+				logger.warn("auth-broker disable propagation failed", { id, error: String(error) });
+			});
 		return true;
 	}
 
@@ -921,14 +1017,14 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 	 * Upsert a single credential through the broker. The broker server is the
 	 * canonical writer — see `POST /v1/credential`. The redacted snapshot
 	 * entries returned by the server replace the provider's rows in our local
-	 * snapshot, and the global snapshot is then refreshed in the background so
-	 * any concurrent peer (refresh, generation bump) stays in sync.
+	 * snapshot, then {@link #confirmServed} re-reads the snapshot so a broker
+	 * that stores the row without serving it fails the login.
 	 */
 	async upsertAuthCredential(provider: string, credential: AuthCredential): Promise<StoredAuthCredential[]> {
 		this.#noteActivity();
 		const { entries } = await this.#client.uploadCredential(provider, credential);
 		this.#applyProviderEntries(provider, entries);
-		this.#maybeRefreshSnapshot("upload");
+		await this.#confirmServed(provider, entries);
 		return this.listAuthCredentials(provider);
 	}
 
@@ -953,11 +1049,13 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 		// Snapshot reflects the disables before we add the new rows so a concurrent
 		// reader cannot momentarily see old + new together for the same provider.
 		this.#removeProviderEntries(provider);
+		let uploaded: AuthCredentialSnapshotEntry[] = [];
 		for (const credential of credentials) {
 			const { entries } = await this.#client.uploadCredential(provider, credential);
 			this.#applyProviderEntries(provider, entries);
+			uploaded = entries;
 		}
-		this.#maybeRefreshSnapshot("replace");
+		await this.#confirmServed(provider, uploaded);
 		return this.listAuthCredentials(provider);
 	}
 
@@ -981,6 +1079,29 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 		}
 		this.#removeProviderEntries(provider);
 		this.#maybeRefreshSnapshot("delete");
+	}
+
+	/**
+	 * Adopt a fresh snapshot after an upload and throw when it serves none of
+	 * `uploaded`, the provider rows the broker just reported storing. A broker
+	 * whose version pauses `provider` accepts the write but never serves the row
+	 * ({@link AuthBrokerUnservedProviderError}). A failed fetch only logs: the
+	 * upload itself succeeded.
+	 */
+	async #confirmServed(provider: string, uploaded: readonly AuthCredentialSnapshotEntry[]): Promise<void> {
+		let result: FetchSnapshotResult;
+		try {
+			result = await this.#client.fetchSnapshot();
+		} catch (error) {
+			logger.debug("auth-broker snapshot refresh after upload failed", { provider, error: String(error) });
+			return;
+		}
+		if (result.status !== 200) return;
+		this.#applySnapshot(result.snapshot, result.generation);
+		if (uploaded.length === 0) return;
+		const served = new Set(result.snapshot.credentials.map(entry => entry.id));
+		if (uploaded.some(entry => served.has(entry.id))) return;
+		throw new AuthBrokerUnservedProviderError(provider);
 	}
 
 	#applyProviderEntries(provider: string, entries: AuthCredentialSnapshotEntry[]): void {
@@ -1177,28 +1298,46 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 		const entry = this.#cache.get(key);
 		if (!entry) return null;
 		if (entry.expiresAtSec * 1000 <= Date.now()) {
-			this.#cache.delete(key);
+			this.#deleteCache(key);
 			return null;
 		}
+		this.#cache.delete(key);
+		this.#cache.set(key, entry);
 		return entry.value;
 	}
 
 	setCache(key: string, value: string, expiresAtSec: number): void {
 		this.#noteActivity();
+		this.#deleteCache(key);
+		const size = key.length + value.length;
+		if (size > REMOTE_CACHE_MAX_CHARACTERS) return;
 		this.#cache.set(key, { value, expiresAtSec });
+		this.#cacheCharacters += size;
+		while (this.#cache.size > REMOTE_CACHE_MAX_ENTRIES || this.#cacheCharacters > REMOTE_CACHE_MAX_CHARACTERS) {
+			const oldest = this.#cache.keys().next().value;
+			if (oldest === undefined) break;
+			this.#deleteCache(oldest);
+		}
+	}
+
+	#deleteCache(key: string): void {
+		const entry = this.#cache.get(key);
+		if (!entry) return;
+		this.#cacheCharacters -= key.length + entry.value.length;
+		this.#cache.delete(key);
 	}
 
 	/** Drop all cache rows whose keys start with the supplied prefix. */
 	deleteCachePrefix(prefix: string): void {
 		for (const key of this.#cache.keys()) {
-			if (key.startsWith(prefix)) this.#cache.delete(key);
+			if (key.startsWith(prefix)) this.#deleteCache(key);
 		}
 	}
 
 	cleanExpiredCache(): void {
 		const nowSec = Math.floor(Date.now() / 1000);
 		for (const [key, entry] of this.#cache) {
-			if (entry.expiresAtSec <= nowSec) this.#cache.delete(key);
+			if (entry.expiresAtSec <= nowSec) this.#deleteCache(key);
 		}
 	}
 
@@ -1220,7 +1359,9 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 		// Snapshot/block updates invalidate quota evidence, not a failed broker
 		// connection's cooldown. Keep the flight too: its completion will queue
 		// one current-generation successor instead of overlapping broker calls.
-		if (this.#usageCache?.reports !== null) this.#usageCache = undefined;
+		for (const [provider, cached] of this.#usageCache) {
+			if (cached.reports !== null) this.#usageCache.delete(provider);
+		}
 		this.#usageCacheEpoch += 1;
 	}
 
@@ -1292,17 +1433,18 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 	 * to the broker's `/v1/usage` endpoint. Shared per-credential caches and
 	 * cooldowns keep separate clients from multiplying provider probes.
 	 */
-	async fetchUsageReports(signal?: AbortSignal): Promise<UsageReport[] | null> {
+	async fetchUsageReports(signal?: AbortSignal, provider?: Provider): Promise<UsageReport[] | null> {
 		this.#noteActivity();
-		const reports = await raceSignal(this.#loadUsageReports(), signal, "auth-broker request aborted");
+		const reports = await raceSignal(this.#loadUsageReports(provider), signal, "auth-broker request aborted");
 		if (!reports) return null;
-		return this.#filterUsageReports(this.#applyUsageOverlays(reports));
+		const visible = this.#filterUsageReports(this.#applyUsageOverlays(reports));
+		return provider === undefined ? visible : visible.filter(report => report.provider === provider);
 	}
 
 	/**
 	 * Per-credential usage hook consumed by `UsageService.report`. Pulls
-	 * the aggregate broker `/v1/usage` once and serves all callers from the
-	 * same response (coalesced + cached), then overlays any client-observed
+	 * provider-scoped broker `/v1/usage` once and serves that provider's callers
+	 * from the same response (coalesced + cached), then overlays any client-observed
 	 * header hints for the matching credential.
 	 *
 	 * The broker caches each credential independently; the short client TTL
@@ -1314,7 +1456,7 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 		signal?: AbortSignal,
 	): Promise<UsageReport | null> {
 		this.#noteActivity();
-		const reports = await raceSignal(this.#loadUsageReports(), signal, "auth-broker request aborted");
+		const reports = await raceSignal(this.#loadUsageReports(provider), signal, "auth-broker request aborted");
 		const visibleReports = reports ? this.#filterUsageReports(reports) : null;
 		const matched = visibleReports ? matchUsageReport(visibleReports, provider, credential) : null;
 		const overlay = this.#getActiveUsageOverlay(provider, credential);
@@ -1348,7 +1490,11 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 		if (memo && memo.input === reports && memo.byProvider === lookup.byProvider) return memo.output;
 		const byProvider = lookup.byProvider;
 		const output = reports.filter(report => {
-			if (!accountPool.has(report.provider)) return true;
+			// Unrestricted for this provider: every report stays. Otherwise a
+			// report must belong to a visible OAuth credential, so reports from
+			// hidden accounts or API keys fail closed.
+			const rule = providerPoolRule(accountPool, report.provider);
+			if (!rule || (rule.accounts === undefined && rule.apiKeys)) return true;
 			const credentials = byProvider.get(report.provider);
 			if (!credentials) return false;
 			return credentials.some(credential => usageReportMatchesCredential(report, credential));
@@ -1422,41 +1568,58 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 		else this.#brokerUsageAccountCounts.set(provider, count - 1);
 	}
 
-	#maxBrokerUsageAccounts(): number {
+	#maxBrokerUsageAccounts(provider?: Provider): number {
+		if (provider !== undefined) return this.#brokerUsageAccountCounts.get(provider) ?? 1;
 		let maximum = 1;
 		for (const count of this.#brokerUsageAccountCounts.values()) maximum = Math.max(maximum, count);
 		return maximum;
 	}
 
-	#loadUsageReports(): Promise<UsageReport[] | null> {
-		const cached = this.#usageCache;
-		if (cached && Date.now() - cached.fetchedAt < USAGE_CACHE_TTL_MS) {
-			return Promise.resolve(cached.reports);
+	#loadUsageReports(provider?: Provider): Promise<UsageReport[] | null> {
+		// An existing aggregate result covers a provider lookup too. The reverse
+		// is not true: a partial cache must never hide other providers from /usage.
+		const now = Date.now();
+		let cached = this.#usageCache.get(provider);
+		if (cached && now - cached.fetchedAt >= USAGE_CACHE_TTL_MS) cached = undefined;
+		const aggregate = provider === undefined ? undefined : this.#usageCache.get(undefined);
+		// Prefer the newest successful coverage over a failed fetch in another scope.
+		if (
+			aggregate &&
+			now - aggregate.fetchedAt < USAGE_CACHE_TTL_MS &&
+			(!cached ||
+				(aggregate.reports !== null && (cached.reports === null || aggregate.fetchedAt >= cached.fetchedAt)))
+		) {
+			cached = aggregate;
 		}
-		if (this.#usageInflight) return this.#usageInflight;
+		if (cached) return Promise.resolve(cached.reports);
+		const existing = this.#usageInflight.get(provider) ?? this.#usageInflight.get(undefined);
+		if (existing) return existing;
 		const epoch = this.#usageCacheEpoch;
 		const inflight = this.#client
-			.fetchUsage({ maxAccountsPerProvider: this.#maxBrokerUsageAccounts() })
+			.fetchUsage({ provider, maxAccountsPerProvider: this.#maxBrokerUsageAccounts(provider) })
 			.then(body => {
 				if (epoch !== this.#usageCacheEpoch) {
-					if (this.#usageInflight === inflight) this.#usageInflight = undefined;
-					return this.#loadUsageReports();
+					if (this.#usageInflight.get(provider) === inflight) this.#usageInflight.delete(provider);
+					return this.#loadUsageReports(provider);
 				}
-				this.#usageCache = { reports: body.reports, fetchedAt: Date.now() };
-				return body.reports;
+				// Older brokers ignore the query and still return an aggregate.
+				// Keep it scoped locally; a scoped response is never an aggregate cache.
+				const reports =
+					provider === undefined ? body.reports : body.reports.filter(report => report.provider === provider);
+				this.#usageCache.set(provider, { reports, fetchedAt: Date.now() });
+				return reports;
 			})
 			.catch(error => {
 				logger.warn("auth-broker usage fetch failed", { error: String(error) });
-				// Documented 15s TTL fallback: cache the null so sequential callers
-				// don't re-hit the broker while it's still down. See
-				// docs/auth-broker-gateway.md § "Client-side single-flight".
-				this.#usageCache = { reports: null, fetchedAt: Date.now() };
+				// Documented 15s TTL fallback, isolated to the requested scope.
+				// Invalidation preserves this cooldown, as it does for aggregate polls.
+				this.#usageCache.set(provider, { reports: null, fetchedAt: Date.now() });
 				return null;
 			})
 			.finally(() => {
-				if (this.#usageInflight === inflight) this.#usageInflight = undefined;
+				if (this.#usageInflight.get(provider) === inflight) this.#usageInflight.delete(provider);
 			});
-		this.#usageInflight = inflight;
+		this.#usageInflight.set(provider, inflight);
 		return inflight;
 	}
 
@@ -1464,17 +1627,18 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 	 * Fold locally observed request usage into the pending report and schedule
 	 * a flush. One `POST /v1/usage/observed` at most per flush interval, plus a
 	 * final one when the process exits; on failure the batch is retained and
-	 * retried with the next flush. A 404 (pre-endpoint broker) disables
-	 * reporting for the life of this store.
+	 * retried with the next flush. The broker's own 404 (pre-endpoint broker)
+	 * disables reporting for the life of this store.
 	 *
 	 * `client` overrides the reporting identity — the auth-gateway attributes
 	 * each request to the originating install/app instead of the gateway host.
 	 */
 	recordObservedUsage(entries: ObservedUsageEntry[], client?: ClientUsageIdentity): void {
 		if (this.#closed || this.#observedUsageUnsupported) return;
+		const relayed = client !== undefined;
 		const identity = client ?? { installId: getInstallId(), hostname: os.hostname(), app: getAppName() };
 		for (const entry of entries) {
-			const key = `${identity.installId}\u0000${identity.app ?? ""}\u0000${entry.provider}\u0000${entry.model}`;
+			const key = `${relayed}\u0000${identity.installId}\u0000${identity.app ?? ""}\u0000${entry.provider}\u0000${entry.model}`;
 			const pending = this.#observedUsage.get(key);
 			if (pending) {
 				pending.entry.at = Math.max(pending.entry.at, entry.at);
@@ -1485,7 +1649,7 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 				pending.entry.cacheWriteTokens += entry.cacheWriteTokens;
 				pending.entry.costUsd += entry.costUsd;
 			} else {
-				this.#observedUsage.set(key, { client: identity, entry: { ...entry } });
+				this.#observedUsage.set(key, { client: identity, relayed, entry: { ...entry } });
 			}
 		}
 		if (this.#observedUsage.size > 0 && this.#observedUsageTimer === undefined) {
@@ -1525,24 +1689,35 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 		this.#observedUsage.clear();
 		// One report per distinct client identity — usually one (this install),
 		// plus one per attributed gateway caller when running inside the gateway.
-		const groups = new Map<string, { client: ClientUsageIdentity; entries: ObservedUsageEntry[] }>();
-		for (const { client, entry } of batch) {
-			const key = `${client.installId}\u0000${client.app ?? ""}`;
+		const groups = new Map<
+			string,
+			{ client: ClientUsageIdentity; relayed: boolean; entries: ObservedUsageEntry[] }
+		>();
+		for (const { client, relayed, entry } of batch) {
+			const key = `${relayed}\u0000${client.installId}\u0000${client.app ?? ""}`;
 			const group = groups.get(key);
 			if (group) group.entries.push(entry);
-			else groups.set(key, { client, entries: [entry] });
+			else groups.set(key, { client, relayed, entries: [entry] });
 		}
-		for (const { client, entries } of groups.values()) {
+		for (const { client, relayed, entries } of groups.values()) {
 			try {
-				await this.#client.reportClientUsage({
-					installId: client.installId,
-					hostname: client.hostname,
-					app: client.app,
-					entries,
-				});
+				await this.#client.reportClientUsage(
+					{
+						installId: client.installId,
+						hostname: client.hostname,
+						app: client.app,
+						entries,
+					},
+					undefined,
+					{ relayed },
+				);
 			} catch (error) {
-				const status = error instanceof AuthBrokerError ? error.status : undefined;
-				if (status === 400 || status === 404 || status === 501) {
+				const status = error instanceof AIError.AuthBrokerError ? error.status : undefined;
+				// Only the broker's own 404 means the endpoint is missing; a proxy
+				// 404 (no route yet while the broker restarts) retries next flush.
+				const missingEndpoint =
+					error instanceof AIError.AuthBrokerError && error.status === 404 && isBrokerNoRouteBody(error.body);
+				if (status === 400 || missingEndpoint || status === 501) {
 					// Broker predates the endpoint or its request schema (or the store
 					// can't persist) — stop trying for the life of this process.
 					this.#observedUsageUnsupported = true;
@@ -1553,7 +1728,7 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 				// Merge the failed group back under the (possibly refilled) buffer so
 				// nothing is lost; bounded because entries are keyed per
 				// (identity, provider, model).
-				if (!this.#closed) this.recordObservedUsage(entries, client);
+				if (!this.#closed) this.recordObservedUsage(entries, relayed ? client : undefined);
 			}
 		}
 	}
@@ -1572,6 +1747,7 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 		// process exiting right after close() still sends it; failures are dropped.
 		void this.#flushObservedUsage().finally(() => this.#cancelObservedUsageExitFlush?.());
 		this.#cache.clear();
+		this.#cacheCharacters = 0;
 		this.#usageOverlays.clear();
 	}
 }

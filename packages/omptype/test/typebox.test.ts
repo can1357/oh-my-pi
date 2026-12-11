@@ -5,126 +5,120 @@ import { type Static, Type } from "../src/typebox";
 type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : false;
 type Assert<T extends true> = T;
 
-function valid(schema: (value: unknown) => unknown, value: unknown): boolean {
-	return !(schema(value) instanceof type.errors);
+type Validator = (value: unknown) => unknown;
+
+function cases(schema: Validator, accepted: readonly unknown[], rejected: readonly unknown[]): void {
+	for (const value of accepted)
+		expect({ accepted: !(schema(value) instanceof type.errors), value }).toEqual({ accepted: true, value });
+	for (const value of rejected)
+		expect({ accepted: !(schema(value) instanceof type.errors), value }).toEqual({ accepted: false, value });
 }
 
 describe("TypeBox adapter", () => {
-	test("primitive, literal, union, enum, nullable and never builders validate", () => {
-		expect(valid(Type.String(), "x")).toBe(true);
-		expect(valid(Type.String(), 1)).toBe(false);
-		expect(valid(Type.Number(), 1.5)).toBe(true);
-		expect(valid(Type.Number(), "1")).toBe(false);
-		expect(valid(Type.Integer(), 2)).toBe(true);
-		expect(valid(Type.Integer(), 2.5)).toBe(false);
-		expect(valid(Type.Boolean(), true)).toBe(true);
-		expect(valid(Type.Boolean(), 1)).toBe(false);
-		expect(valid(Type.Null(), null)).toBe(true);
-		expect(valid(Type.Null(), undefined)).toBe(false);
-		expect(valid(Type.Literal("ok"), "ok")).toBe(true);
-		expect(valid(Type.Literal("ok"), "no")).toBe(false);
-		expect(valid(Type.Union([Type.Literal("a"), Type.Number()]), 3)).toBe(true);
-		expect(valid(Type.Union([Type.Literal("a"), Type.Number()]), false)).toBe(false);
-		expect(valid(Type.Enum(["red", "blue"] as const), "red")).toBe(true);
-		expect(valid(Type.Enum(["red", "blue"] as const), "green")).toBe(false);
-		expect(valid(Type.Nullable(Type.String()), null)).toBe(true);
-		expect(valid(Type.Nullable(Type.String()), false)).toBe(false);
-		expect(valid(Type.Never(), "anything")).toBe(false);
-		expect(valid(Type.Any(), { anything: true })).toBe(true);
-		expect(valid(Type.Unknown(), Symbol("anything"))).toBe(true);
-		expect(valid(Type.Unsafe({ type: "string" }), 42)).toBe(true);
-	});
+	test.each([
+		["string", Type.String(), ["x"], [1]],
+		["number", Type.Number(), [1.5], ["1"]],
+		["integer", Type.Integer(), [2], [2.5]],
+		["boolean", Type.Boolean(), [true], [1]],
+		["null", Type.Null(), [null], [undefined]],
+		["literal", Type.Literal("ok"), ["ok"], ["no"]],
+		["union", Type.Union([Type.Literal("a"), Type.Number()]), ["a", 3], [false]],
+		["enum", Type.Enum(["red", "blue"] as const), ["red"], ["green"]],
+		["nullable", Type.Nullable(Type.String()), [null, "x"], [false]],
+		["never", Type.Never(), [], ["anything"]],
+		["any", Type.Any(), [{ anything: true }], []],
+		["unknown", Type.Unknown(), [Symbol("anything")], []],
+		["unsafe", Type.Unsafe({ type: "string" }), [42], []],
+	] as const)("validates %s", (_name, schema, accepted, rejected) => cases(schema, accepted, rejected));
 
-	test("string and number constraints validate", () => {
-		const string = Type.String({ minLength: 2, maxLength: 4, pattern: "^[a-z]+$", format: "email" });
-		expect(valid(string, "a@b.co")).toBe(false);
-		const pattern = Type.String({ minLength: 2, maxLength: 4, pattern: "^[a-z]+$" });
-		expect(valid(pattern, "ab")).toBe(true);
-		expect(valid(pattern, "a")).toBe(false);
-		expect(valid(pattern, "ABCDE")).toBe(false);
-		expect(valid(pattern, "a1")).toBe(false);
-		expect(valid(Type.String({ format: "email" }), "a@b.co")).toBe(true);
-		expect(valid(Type.String({ format: "email" }), "nope")).toBe(false);
+	test("enforces string bounds, pattern and format", () => {
+		cases(Type.String({ minLength: 2, maxLength: 4, pattern: "^[a-z]+$" }), ["ab"], ["a", "abcde", "a1"]);
+		cases(Type.String({ format: "email" }), ["a@b.co"], ["nope"]);
+		cases(Type.String({ pattern: "^[a-z]+$", format: "email" }), [], ["a@b.co", "abc"]);
 		expect(Type.String({ format: "url" }).toJsonSchema()).toEqual({ type: "string", format: "uri" });
 		expect(Type.String({ pattern: "^[a-z]+$", format: "email" }).toJsonSchema()).toEqual({
 			type: "string",
 			pattern: "^[a-z]+$",
 			format: "email",
 		});
-
-		const number = Type.Number({ minimum: 1, maximum: 10, multipleOf: 2 });
-		expect(valid(number, 4)).toBe(true);
-		expect(valid(number, 0)).toBe(false);
-		expect(valid(number, 3)).toBe(false);
-		expect(number.toJsonSchema()).toEqual({ type: "number", minimum: 1, maximum: 10, multipleOf: 2 });
-		const exclusive = Type.Number({ exclusiveMinimum: 1, exclusiveMaximum: 3 });
-		expect(valid(exclusive, 2)).toBe(true);
-		expect(valid(exclusive, 1)).toBe(false);
-		expect(valid(exclusive, 3)).toBe(false);
-		expect(exclusive.toJsonSchema()).toEqual({ type: "number", exclusiveMinimum: 1, exclusiveMaximum: 3 });
-
-		const minOnly = Type.Integer({ minimum: 1 });
-		expect(valid(minOnly, 1)).toBe(true);
-		expect(valid(minOnly, 0)).toBe(false);
-		expect(valid(minOnly, 1.5)).toBe(false);
-		expect(minOnly.toJsonSchema()).toEqual({ type: "integer", minimum: 1 });
-		const exclusiveMinOnly = Type.Number({ exclusiveMinimum: 0 });
-		expect(valid(exclusiveMinOnly, 0)).toBe(false);
-		expect(valid(exclusiveMinOnly, 0.5)).toBe(true);
-		const maxOnly = Type.Number({ maximum: 5 });
-		expect(valid(maxOnly, 5)).toBe(true);
-		expect(valid(maxOnly, 6)).toBe(false);
-		const minWithMultiple = Type.Integer({ minimum: 1, multipleOf: 2 });
-		expect(valid(minWithMultiple, 4)).toBe(true);
-		expect(valid(minWithMultiple, 3)).toBe(false);
-		expect(valid(minWithMultiple, 0)).toBe(false);
 	});
 
-	test("arrays, tuples, objects, records and intersections validate", () => {
+	test.each([
+		["number", { minimum: 1, maximum: 10, multipleOf: 2 }, [2, 10], [0, 3, 12]],
+		["number", { exclusiveMinimum: 1, exclusiveMaximum: 3 }, [2], [1, 3]],
+		["integer", { minimum: 1 }, [1], [0, 1.5]],
+		["number", { exclusiveMinimum: 0 }, [0.5], [0]],
+		["number", { maximum: 5 }, [5], [6]],
+		["integer", { minimum: 1, multipleOf: 2 }, [4], [0, 3]],
+		["integer", { minimum: 1e21, exclusiveMaximum: 1e22 }, [1e21], [1e21 - 1e6, 1e22]],
+	] as const)("enforces and emits %s bounds %j", (type, bounds, accepted, rejected) => {
+		const schema = type === "integer" ? Type.Integer(bounds) : Type.Number(bounds);
+		cases(schema, accepted, rejected);
+		expect(schema.toJsonSchema()).toEqual({ type, ...bounds });
+	});
+
+	test("preserves mixed decimal and exponent bounds in validation and emission", () => {
+		const mixed = Type.Number({ minimum: -1e-7, maximum: 2, multipleOf: 0.5 });
+		const integer = Type.Integer({ minimum: -1e-7, maximum: 2 });
+		cases(mixed, [0.5, 2], [0.25, 2.5, -0.5]);
+		cases(integer, [0, 2], [0.5]);
+		expect(mixed.toJsonSchema()).toEqual({ type: "number", minimum: -1e-7, maximum: 2, multipleOf: 0.5 });
+		// A nested schema retains its IR bounds; multipleOf belongs to the top-level override.
+		expect(Type.Object({ mixed, integer }).toJsonSchema()).toEqual({
+			type: "object",
+			properties: {
+				mixed: { type: "number", minimum: -1e-7, maximum: 2 },
+				integer: { type: "integer", minimum: -1e-7, maximum: 2 },
+			},
+			required: ["mixed", "integer"],
+		});
+		expect(() => Type.Number({ minimum: 1e21, maximum: 1 })).toThrow();
+		expect(() => Type.Number({ minimum: 1e-7, exclusiveMaximum: 1e-7 })).toThrow();
+	});
+
+	test("enforces small exponent bounds inside objects", () => {
+		const small = Type.Number({ exclusiveMinimum: -1e-7, maximum: 1e-7 });
+		cases(Type.Object({ small }), [{ small: 1e-7 }], [{ small: -1e-7 }, { small: 2e-7 }]);
+		expect(Type.Object({ small }).toJsonSchema()).toEqual({
+			type: "object",
+			properties: { small: { type: "number", exclusiveMinimum: -1e-7, maximum: 1e-7 } },
+			required: ["small"],
+		});
+	});
+
+	test("exponent-form bounds keep structured union errors", () => {
+		const union = Type.Union([Type.Number({ minimum: 1e21 }), Type.String()]);
+		const failures = union(true);
+		expect(failures instanceof type.errors).toBe(true);
+		expect(`${failures}`).toContain("at least 1e+21");
+	});
+
+	test("validates arrays, tuples, object key policies and patterns", () => {
 		const array = Type.Array(Type.Number(), { minItems: 1, maxItems: 3, uniqueItems: true });
-		expect(valid(array, [1, 2])).toBe(true);
-		expect(valid(array, [])).toBe(false);
-		expect(valid(array, [1, 1])).toBe(false);
-		expect(valid(array, [1, "2"])).toBe(false);
-
-		const tuple = Type.Tuple([Type.String(), Type.Number()] as const);
-		expect(valid(tuple, ["x", 1])).toBe(true);
-		expect(valid(tuple, ["x"])).toBe(false);
-		expect(valid(tuple, ["x", "1"])).toBe(false);
-
-		const object = Type.Object(
+		cases(array, [[1, 2]], [[], [1, 1], [1, "2"], [1, 2, 3, 4]]);
+		cases(Type.Tuple([Type.String(), Type.Number()]), [["x", 1]], [["x"], ["x", "1"]]);
+		const closed = Type.Object(
 			{ name: Type.String(), age: Type.Optional(Type.Integer()) },
 			{ additionalProperties: false },
 		);
-		expect(valid(object, { name: "Ada" })).toBe(true);
-		expect(valid(object, { name: "Ada", age: 37 })).toBe(true);
-		expect(valid(object, { age: 37 })).toBe(false);
-		expect(valid(object, { name: "Ada", extra: true })).toBe(false);
+		cases(closed, [{ name: "Ada" }], [{ age: 37 }, { name: "Ada", age: 1.5 }, { name: "Ada", extra: true }]);
 		const indexed = Type.Object({ known: Type.Number() }, { additionalProperties: Type.Number() });
-		expect(valid(indexed, { known: 1, extra: 2 })).toBe(true);
-		expect(valid(indexed, { known: 1, extra: "bad" })).toBe(false);
-
+		cases(indexed, [{ known: 1, extra: 2 }], [{ known: 1, extra: "bad" }]);
 		const record = Type.Record(Type.String({ pattern: "^[a-z]+$" }), Type.Number());
-		expect(valid(record, { a: 1, b: 2 })).toBe(true);
-		expect(valid(record, { A: 1 })).toBe(false);
-		expect(valid(record, { a: "1" })).toBe(false);
-
-		const intersection = Type.Intersect([Type.Object({ a: Type.String() }), Type.Object({ b: Type.Number() })]);
-		expect(valid(intersection, { a: "x", b: 1 })).toBe(true);
-		expect(valid(intersection, { a: "x" })).toBe(false);
+		cases(record, [{ a: 1 }], [{ A: 1 }, { a: "1" }]);
 	});
 
-	test("object transforms preserve property validation", () => {
+	test("preserves key and value validation through object transforms", () => {
+		const left = Type.Object({ a: Type.String() });
+		const right = Type.Object({ b: Type.Number() });
 		const base = Type.Object({ a: Type.String(), b: Type.Number() }, { additionalProperties: false });
-		expect(valid(Type.Partial(base), {})).toBe(true);
-		expect(valid(Type.Partial(base), { a: 1 })).toBe(false);
-		expect(valid(Type.Pick(base, ["a"] as const), { a: "x" })).toBe(true);
-		expect(valid(Type.Pick(base, ["a"] as const), { b: 1 })).toBe(false);
-		expect(valid(Type.Omit(base, ["b"] as const), { a: "x" })).toBe(true);
-		const composite = Type.Composite([Type.Object({ a: Type.String() }), Type.Object({ b: Type.Number() })]);
-		expect(valid(composite, { a: "x", b: 1 })).toBe(true);
-		expect(valid(composite, { a: "x" })).toBe(false);
-		expect(Type.Readonly(base)).toBe(base);
+		cases(Type.Partial(base), [{}], [{ a: 1 }]);
+		for (const schema of [Type.Pick(base, ["a"]), Type.Omit(base, ["b"])]) {
+			cases(schema, [{ a: "x" }], [{ b: 1 }]);
+		}
+		for (const schema of [Type.Intersect([left, right]), Type.Composite([left, right])]) {
+			cases(schema, [{ a: "x", b: 1 }], [{ a: "x" }]);
+		}
 	});
 
 	test("metadata and object JSON Schema are emitted", () => {
@@ -163,10 +157,9 @@ describe("TypeBox adapter", () => {
 		expect(schema.__validator({ name: "Ada" })).toEqual({ name: "Ada", score: 1 });
 		const validationFailure = schema.__validator({});
 		expect(validationFailure).toEqual({ message: expect.any(String) });
-		expect(Object.keys(schema)).not.toContain("safeParse");
-		expect(Object.keys(schema)).not.toContain("__validator");
-		expect(Object.getOwnPropertyDescriptor(schema, "safeParse")?.enumerable).toBe(false);
-		expect(Object.getOwnPropertyDescriptor(schema, "__validator")?.enumerable).toBe(false);
+		for (const key of ["safeParse", "__validator"]) {
+			expect(Object.getOwnPropertyDescriptor(schema, key)?.enumerable).toBe(false);
+		}
 	});
 
 	test("Static infers builder outputs", () => {
@@ -177,6 +170,5 @@ describe("TypeBox adapter", () => {
 		type _Tuple = Assert<Eq<Static<typeof tuple>, [string, number]>>;
 		type ExpectedObject = { id: number } & { label?: string };
 		type _Object = Assert<Eq<Static<typeof object>, ExpectedObject>>;
-		expect(valid(object, { id: 1 })).toBe(true);
 	});
 });

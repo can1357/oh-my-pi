@@ -10,8 +10,6 @@
 
 import { type } from "@oh-my-pi/omptype";
 import type {
-	EasyInputMessage,
-	ResponseCreateParams,
 	ResponseFunctionToolCall,
 	ResponseInputContent,
 	ResponseInputItem,
@@ -107,7 +105,7 @@ const assistantMessageItemSchema = type({
 	role: "'assistant'",
 	"content?": type("string").or(outputContentBlockSchema.array()),
 	"status?": "'in_progress' | 'completed' | 'incomplete'",
-	"phase?": "'commentary' | 'final_answer' | null",
+	"phase?": "'commentary' | 'final_answer' | 'partial_answer' | null",
 });
 
 const reasoningItemSchema = type({
@@ -122,6 +120,7 @@ const functionCallItemSchema = type({
 	"id?": "string",
 	call_id: "string >= 1",
 	name: "string >= 1",
+	"namespace?": "string >= 1",
 	"arguments?": "string",
 });
 
@@ -137,6 +136,8 @@ const customToolCallItemSchema = type({
 	"id?": "string",
 	call_id: "string >= 1",
 	name: "string >= 1",
+	"namespace?": "string >= 1",
+	"status?": "string",
 	// Raw input string — NOT JSON.stringified. apply_patch flow streams a
 	// freeform body and reading it as JSON would corrupt it.
 	input: "string",
@@ -144,6 +145,7 @@ const customToolCallItemSchema = type({
 
 const customToolCallOutputItemSchema = type({
 	type: "'custom_tool_call_output'",
+	"id?": "string",
 	call_id: "string >= 1",
 	output: type("string").or(functionCallOutputContentBlockSchema.array()),
 });
@@ -239,6 +241,13 @@ const computerCallOutputItemSchema = type({
 	"status?": "'in_progress' | 'completed' | 'incomplete' | 'failed' | null",
 });
 
+const additionalToolsItemSchema = type({
+	type: "'additional_tools'",
+	role: "'developer'",
+	tools: type({ type: "string", "[string]": "unknown" }).array(),
+	"id?": "string | null",
+});
+
 const BRIDGED_INPUT_ITEM_TYPES: Record<string, true> = {
 	message: true,
 	reasoning: true,
@@ -248,6 +257,7 @@ const BRIDGED_INPUT_ITEM_TYPES: Record<string, true> = {
 	custom_tool_call_output: true,
 	computer_call: true,
 	computer_call_output: true,
+	additional_tools: true,
 };
 
 const unbridgedInputItemSchema = type({ type: "string" }).narrow((value, ctx) =>
@@ -267,15 +277,10 @@ export const inputItemSchema = userMessageItemSchema
 	.or(customToolCallOutputItemSchema)
 	.or(computerCallItemSchema)
 	.or(computerCallOutputItemSchema)
+	.or(additionalToolsItemSchema)
 	// Tolerated but not bridged (file_search_call, web_search_call, …).
 	.or(unbridgedInputItemSchema);
 
-// Variant types alias the canonical SDK union members so the walker can
-// narrow them cleanly. The convenience "message" shape (no `type` field) maps
-// to EasyInputMessage; the explicit form maps to ResponseInputItem.Message.
-export type OpenAIResponsesUserItem = EasyInputMessage | ResponseInputItem.Message;
-export type OpenAIResponsesSystemItem = EasyInputMessage | ResponseInputItem.Message;
-export type OpenAIResponsesAssistantItem = EasyInputMessage | ResponseOutputMessage;
 export type OpenAIResponsesReasoningItem = ResponseReasoningItem;
 export type OpenAIResponsesFunctionCallItem = ResponseFunctionToolCall;
 export type OpenAIResponsesFunctionCallOutputItem = ResponseInputItem.FunctionCallOutput;
@@ -287,7 +292,6 @@ export type OpenAIResponsesComputerCallItem = typeof computerCallItemSchema.infe
 export type OpenAIResponsesComputerCallOutputItem = typeof computerCallOutputItemSchema.infer;
 export type OpenAIResponsesInputImageBlock = typeof inputImageBlockSchema.infer;
 export type OpenAIResponsesInputFileBlock = typeof inputFileBlockSchema.infer;
-export type OpenAIResponsesOutputRefusalBlock = typeof outputRefusalSchema.infer;
 
 // ─── Tools ──────────────────────────────────────────────────────────────────
 
@@ -353,7 +357,7 @@ export const reasoningConfigSchema = type({
 	// `none` maps to hideThinkingSummary; auto/concise/detailed mean "show
 	// summary". pi-ai has no per-level plumbing for the latter — walker logs
 	// once and treats them as default.
-	"summary?": "'auto' | 'concise' | 'detailed' | 'none'",
+	"summary?": "'auto' | 'concise' | 'detailed' | 'none' | null",
 });
 
 // ─── Stop ───────────────────────────────────────────────────────────────────
@@ -368,12 +372,12 @@ export const openaiResponsesRequestSchema = type({
 	"instructions?": "string | null",
 	"tools?": toolSchema.or(computerToolSchema).or(builtinToolSchema).array(),
 	"tool_choice?": toolChoiceSchema,
-	"max_output_tokens?": "number",
-	"temperature?": "number",
-	"top_p?": "number",
+	"max_output_tokens?": "number | null",
+	"temperature?": "number | null",
+	"top_p?": "number | null",
 	"stop?": stopSchema,
 	"stream?": "boolean",
-	"reasoning?": reasoningConfigSchema,
+	"reasoning?": reasoningConfigSchema.or("null"),
 	"store?": "boolean",
 	"previous_response_id?": "string",
 	"parallel_tool_calls?": "boolean",
@@ -394,14 +398,6 @@ export const openaiResponsesRequestSchema = type({
 	"truncation?": "unknown",
 });
 
-/**
- * Public types are sourced from the OpenAI SDK so the gateway stays in
- * lock-step with the canonical API surface; the schemas above are runtime
- * validators for the subset we actually accept.
- */
-export type OpenAIResponsesRequest = ResponseCreateParams;
-export type OpenAIResponsesInputItem = ResponseInputItem;
 export type OpenAIResponsesTool = ResponsesTool;
-export type OpenAIResponsesToolChoice = NonNullable<ResponseCreateParams["tool_choice"]>;
 export type OpenAIResponsesInputContent = ResponseInputContent;
 export type OpenAIResponsesOutputContent = ResponseOutputMessage["content"][number];

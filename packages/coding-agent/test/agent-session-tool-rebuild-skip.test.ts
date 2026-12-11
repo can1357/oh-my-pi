@@ -1,53 +1,53 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import { type } from "@oh-my-pi/omptype";
 import { Agent, type AgentMessage, type AgentTool } from "@oh-my-pi/pi-agent-core";
-import type { Message, Model } from "@oh-my-pi/pi-ai";
+import type { Message } from "@oh-my-pi/pi-ai";
 import { createMockModel, type MockResponseSource } from "@oh-my-pi/pi-ai/providers/mock";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
+import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { CustomTool } from "@oh-my-pi/pi-coding-agent/extensibility/custom-tools/types";
 import type { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
 import type { Skill } from "@oh-my-pi/pi-coding-agent/extensibility/skills";
+import { cfgStartupQuiet } from "@oh-my-pi/pi-coding-agent/modes/settings";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import type { AgentSessionConfig } from "@oh-my-pi/pi-coding-agent/session/agent-session-types";
 import { type CustomMessage, convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionMaintenance } from "@oh-my-pi/pi-coding-agent/session/session-maintenance";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import {
 	collectMountedMCPToolRoutes,
-	projectMountedMCPXdevGuidance,
+	projectMountedMCPToolCommandGuidance,
 } from "@oh-my-pi/pi-coding-agent/session/session-tools";
-import { listXdevTools, XDEV_EXTERNAL_DESCRIPTION_CAP, type XdevState } from "@oh-my-pi/pi-coding-agent/tools/xdev";
-import { logger } from "@oh-my-pi/pi-utils";
-
 import { cfgSkillful } from "@oh-my-pi/pi-coding-agent/session/settings";
-import { cfgStartupQuiet } from "@oh-my-pi/pi-coding-agent/modes/settings";
-import { cfgToolsXdevDocs, cfgToolsXdevInlineDevices } from "@oh-my-pi/pi-coding-agent/tools/settings";
+import { EvalTool } from "@oh-my-pi/pi-coding-agent/tools/eval";
+import { GlobTool } from "@oh-my-pi/pi-coding-agent/tools/glob";
+import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools/index";
+import {
+	cfgToolsCommandDocs,
+	cfgToolsCommandInline,
+	cfgToolsCommandNotices,
+} from "@oh-my-pi/pi-coding-agent/tools/settings";
+import {
+	listToolCommands,
+	TOOL_COMMAND_EXTERNAL_DESCRIPTION_CAP,
+	type ToolCommandState,
+} from "@oh-my-pi/pi-coding-agent/tools/tool-commands";
+import { logger } from "@oh-my-pi/pi-utils";
 
 // Cache-stability invariant: when MCP servers reconnect with byte-identical tool
 // definitions, `refreshMCPTools` must not rebuild the system prompt. A rebuild
 // invalidates the Anthropic prompt-cache breakpoint placed on the system block
 // and forces a full prefix re-encode on the next request.
 
-function createModel(): Model<"openai-responses"> {
-	return buildModel({
-		id: "mock",
-		name: "mock",
-		api: "openai-responses",
-		provider: "openai",
-		baseUrl: "https://example.invalid",
-		reasoning: false,
-		input: ["text"],
-		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-		contextWindow: 8192,
-		maxTokens: 2048,
-	});
-}
+const NOTICE = "tool-command-mount-notice";
+const FIND_HINT = "Behavior search → `find`.";
 
-function createBasicTool(name: string, label: string, description = `${label} tool`): AgentTool {
+function basicTool(name: string, label: string): AgentTool {
 	return {
 		name,
 		label,
-		description,
+		description: `${label} tool`,
 		parameters: type({ value: "string" }),
 		strict: true,
 		async execute() {
@@ -56,205 +56,361 @@ function createBasicTool(name: string, label: string, description = `${label} to
 	};
 }
 
-function createMcpCustomTool(name: string, serverName: string, mcpToolName: string, description: string): CustomTool {
+const discoverable = (name: string, label: string) => ({
+	...basicTool(name, label),
+	loadMode: "discoverable" as const,
+});
+
+/** MCP tool `mcp__<server>_<tool>` labelled `<server>/<tool>`. */
+function mcp(
+	tool: string,
+	description = `${tool[0]!.toUpperCase()}${tool.slice(1)} nucleus`,
+	server = "nucleus",
+	name = `mcp__${server}_${tool}`,
+): CustomTool {
 	return {
 		name,
-		label: `${serverName}/${mcpToolName}`,
+		label: `${server}/${tool}`,
 		description,
 		parameters: type({ q: "string" }),
-		strict: true,
-		mcpServerName: serverName,
-		mcpToolName,
+		mcpServerName: server,
+		mcpToolName: tool,
 		async execute() {
 			return { content: [{ type: "text", text: `${name} executed` }] };
 		},
 	} as CustomTool;
 }
 
-/** Rendered xd:// mount notices within one provider call's messages. */
-function mountNoticesIn(messages: readonly Message[]): string[] {
-	return messages.flatMap(message => {
-		const { content } = message;
-		const text =
-			typeof content === "string"
-				? content
-				: content.flatMap(part => (part.type === "text" ? [part.text] : [])).join("");
-		return text.includes("xd:// device inventory changed.") ? [text] : [];
-	});
+const SEARCH = mcp("search");
+const FETCH = mcp("fetch");
+
+function textOf(content: Message["content"] | CustomMessage["content"]): string {
+	return typeof content === "string"
+		? content
+		: content.flatMap(part => (part.type === "text" ? [part.text] : [])).join("");
 }
 
-function createTestXdevState(): XdevState {
-	return {
-		tools: new Map(),
-		mountedNames: new Set(),
-		builtInNames: new Set(["read", "write"]),
-		isActive: () => true,
-	};
+/** Rendered mount notices within one provider call's messages. */
+function mountNoticesIn(messages: readonly Message[] = []): string[] {
+	return messages
+		.map(message => textOf(message.content))
+		.filter(text => text.includes("Tool command inventory changed."));
 }
+
+/** Messages provider call `index` carries beyond the previous call's context. */
+function addedIn(contexts: readonly Message[][], index: number): Message[] {
+	return contexts[index]!.slice(contexts[index - 1]!.length);
+}
+
+/** Rendered MCP instructions notices within one provider call's messages. */
+function instructionNoticesIn(messages: readonly Message[] = []): string[] {
+	return messages
+		.map(message => textOf(message.content))
+		.filter(text => text.includes("MCP server instructions changed."));
+}
+
+/** Mount-notice custom messages spliced into the session transcript. */
+function noticeMessages(session: AgentSession): CustomMessage[] {
+	return session.agent.state.messages.filter(
+		(message): message is CustomMessage => message.role === "custom" && message.customType === NOTICE,
+	);
+}
+
+/** Asserts one mount notice in a provider call, containing every `includes` and none of `excludes`. */
+function expectOneNotice(messages: readonly Message[] | undefined, includes: string[], excludes: string[] = []): void {
+	const notices = mountNoticesIn(messages);
+	expect(notices).toHaveLength(1);
+	for (const text of includes) expect(notices[0]).toContain(text);
+	for (const text of excludes) expect(notices[0]).not.toContain(text);
+}
+
+const duringMaintenance = (run: () => Promise<unknown>) =>
+	vi.spyOn(SessionMaintenance.prototype, "runPrePromptCompactionIfNeeded").mockImplementationOnce(async () => {
+		await run();
+	});
 
 describe("AgentSession refreshMCPTools rebuild skipping", () => {
 	const sessions: AgentSession[] = [];
 
 	afterEach(async () => {
-		for (const session of sessions.splice(0)) {
-			await session.dispose();
-		}
+		for (const session of sessions.splice(0)) await session.dispose();
 		vi.restoreAllMocks();
 	});
 
-	interface NewSessionOptions {
-		getMcpServerInstructions?: () => Map<string, string> | undefined;
-		xdev?: XdevState;
-		lazyWrite?: boolean;
-		deviceOnlyWrite?: boolean;
-		/** Scripted mock model responses; enables driving `session.prompt()`. */
-		responses?: MockResponseSource;
-		/** Persisted history seeded into the agent, e.g. to model a resumed session. */
+	interface SessionOptions extends Pick<
+		AgentSessionConfig,
+		"getMcpServerInstructions" | "createVibeTools" | "skills" | "reconcileSettingsGatedTools"
+	> {
+		/** Rebuild stub; defaults to `tools:<names>`. Every call is counted by `rebuilds()`. */
+		rebuild?: (
+			toolNames: string[],
+			tools: Map<string, AgentTool>,
+			toolCommands: ToolCommandState | undefined,
+		) => string | Promise<string>;
+		/** Creates a tool-command state (and activates `bash` as a built-in). */
+		toolCommands?: boolean;
+		/** Scripted model responses, or a count of "ok" replies; enables `session.prompt()`. */
+		responses?: MockResponseSource | number;
 		initialMessages?: AgentMessage[];
-		/**
-		 * Make the rebuild stub render the mounted xd:// catalog into the prompt and
-		 * report it via `xdevCatalogNames`, modelling the production `xdevDocsAll`
-		 * path. Existing tests leave this off, so their rebuild carries no catalog.
-		 */
-		exposeXdevCatalog?: boolean;
-		/** Optional per-turn system prompt replacement returned by before_agent_start. */
-		beforeAgentStartSystemPrompt?: string[];
-		/** Pre-loaded skills handed to the session's hint snapshot. */
-		skills?: Skill[];
+		/** Rebuild renders the mounted tool-command catalog and reports it, like `toolCommandDocsAll`. */
+		exposeToolCommandCatalog?: boolean;
+		/** Per-turn system prompt replacement returned by before_agent_start, or a builder over the prompt it receives. */
+		beforeAgentStartSystemPrompt?: string[] | ((systemPrompt: string[]) => string[]);
+		/** Inline late tool-command docs for `mcp__nucleus_*` mounts. */
+		inlineDocs?: boolean;
+		/** A trailing base block, as the append prompt that carries MCP route guidance forms. */
+		appendBlock?: string;
+		/** Model binds signed thinking to its prompt prefix, so implicit rebuilds freeze once a reply exists. */
+		prefixBound?: boolean;
+		/** Built-in tools registered and active from the start. */
+		extraTools?: AgentTool[];
+		/** Rebuild reports a tool catalog of the active tools, projected after `rebuild` resolves, like inline descriptors. */
+		toolCatalog?: boolean;
 	}
 
-	function newSession(
-		rebuildSystemPrompt: (toolNames: string[]) => Promise<string>,
-		options: NewSessionOptions = {},
-	): {
-		session: AgentSession;
-		/** Provider-call message snapshots (LLM-converted), one per model request. */
-		contexts: Message[][];
-		/** Provider-call system prompt snapshots, one per model request. */
-		systemPrompts: string[][];
-		/** Mutable registry shared with the session, for lifecycle-only mount fixtures. */
-		toolRegistry: Map<string, AgentTool>;
-		isDeviceOnlyWrite: () => boolean;
-		isPendingFullWriteDescription: () => boolean;
-		isToolActive: (name: string) => boolean;
-	} {
-		const readTool = createBasicTool("read", "Read");
-		const initialMcp = createMcpCustomTool("mcp__nucleus_search", "nucleus", "search", "Search nucleus");
-		const writeTool = createBasicTool("write", "Write");
-		const toolRegistry = options.xdev?.tools ?? new Map<string, AgentTool>();
-		let deviceOnlyWrite = options.deviceOnlyWrite === true;
-		let pendingFullWriteDescription = false;
-		toolRegistry.set(readTool.name, readTool);
-		toolRegistry.set(initialMcp.name, initialMcp as unknown as AgentTool);
-		if (options.xdev && !options.lazyWrite) toolRegistry.set(writeTool.name, writeTool);
-		const mock = options.responses ? createMockModel({ responses: options.responses }) : undefined;
+	function newSession(options: SessionOptions = {}) {
+		const toolCommands: ToolCommandState | undefined = options.toolCommands
+			? {
+					tools: new Map(),
+					mountedNames: new Set(),
+					builtInNames: new Set(["read", "write", "bash"]),
+					isActive: () => true,
+				}
+			: undefined;
+		const read = basicTool("read", "Read");
+		const bash = basicTool("bash", "Bash");
+		const initialMcp = SEARCH as unknown as AgentTool;
+		const extraTools = options.extraTools ?? [];
+		const toolRegistry = toolCommands?.tools ?? new Map<string, AgentTool>();
+		for (const tool of [read, bash, initialMcp, ...extraTools]) toolRegistry.set(tool.name, tool);
+		const builtIns = toolCommands ? [read, bash] : [read];
+		const responses =
+			typeof options.responses === "number"
+				? Array.from({ length: options.responses }, () => ({ content: ["ok"] }))
+				: options.responses;
+		const mock = responses ? createMockModel({ responses }) : undefined;
 		const contexts: Message[][] = [];
 		const systemPrompts: string[][] = [];
+		const model = buildModel({
+			id: "mock",
+			name: "mock",
+			api: "openai-responses",
+			provider: "openai",
+			baseUrl: "https://example.invalid",
+			reasoning: false,
+			input: ["text"],
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			contextWindow: 8192,
+			maxTokens: 2048,
+		});
 		const agent = new Agent({
 			getApiKey: () => "test-key",
 			initialState: {
-				model: createModel(),
+				model: options.prefixBound
+					? { ...model, thinking: { mode: "anthropic-adaptive", efforts: [Effort.High], prefixBinding: true } }
+					: model,
 				systemPrompt: ["initial"],
-				tools: options.xdev
-					? options.lazyWrite
-						? [readTool, initialMcp as unknown as AgentTool]
-						: [readTool, writeTool, initialMcp as unknown as AgentTool]
-					: [readTool, initialMcp as unknown as AgentTool],
+				tools: [...builtIns, ...extraTools, initialMcp],
 				messages: options.initialMessages ?? [],
 			},
 			convertToLlm,
 			streamFn: mock
-				? (model, context, streamOptions) => {
+				? (streamModel, context, streamOptions) => {
 						contexts.push([...context.messages]);
 						systemPrompts.push([...(context.systemPrompt ?? [])]);
-						return mock.stream(model, context, streamOptions);
+						return mock.stream(streamModel, context, streamOptions);
 					}
 				: undefined,
 		});
 		const activeToolNames = new Set(agent.state.tools.map(tool => tool.name));
+		let rebuildCount = 0;
 		const session = new AgentSession({
 			agent,
 			sessionManager: SessionManager.inMemory(),
 			settings: Settings.isolated({ "compaction.enabled": false }),
 			modelRegistry: { getApiKey: async () => "test-key" } as never,
 			toolRegistry,
-			builtInToolNames: options.xdev && !options.lazyWrite ? ["read", "write"] : ["read"],
-			ensureWriteRegistered: async () => {
-				if (!options.xdev) return false;
-				if (!toolRegistry.has("write")) toolRegistry.set("write", writeTool);
-				return true;
-			},
+			createVibeTools: options.createVibeTools,
+			builtInToolNames: [...builtIns, ...extraTools].map(tool => tool.name),
 			setActiveToolNames: names => {
 				activeToolNames.clear();
 				for (const name of names) activeToolNames.add(name);
 			},
-			isDeviceOnlyWrite: () => deviceOnlyWrite,
-			setDeviceOnlyWrite: enabled => {
-				deviceOnlyWrite = enabled;
-			},
-			setPendingFullWriteDescription: enabled => {
-				pendingFullWriteDescription = enabled;
-			},
 			extensionRunner: options.beforeAgentStartSystemPrompt
 				? ({
-						emitBeforeAgentStart: async () => ({ systemPrompt: options.beforeAgentStartSystemPrompt }),
+						emitBeforeAgentStart: async (_prompt: string, _images: unknown, systemPrompt: string[]) => {
+							const override = options.beforeAgentStartSystemPrompt;
+							return { systemPrompt: typeof override === "function" ? override(systemPrompt) : override };
+						},
 						emit: async () => undefined,
 					} as unknown as ExtensionRunner)
 				: undefined,
-			rebuildSystemPrompt: async (toolNames, _tools) => {
-				const base = await rebuildSystemPrompt(toolNames);
-				if (!options.exposeXdevCatalog) return { systemPrompt: [base] };
-				const catalog = options.xdev ? [...options.xdev.mountedNames] : [];
-				return { systemPrompt: [`${base}\nxd:// catalog: ${catalog.join(",")}`], xdevCatalogNames: catalog };
+			rebuildSystemPrompt: async (toolNames, tools, commands) => {
+				rebuildCount++;
+				const base = await (options.rebuild ?? (names => `tools:${names.join(",")}`))(toolNames, tools, commands);
+				const append = options.appendBlock === undefined ? [] : [options.appendBlock];
+				if (options.toolCatalog) {
+					const rendered = toolNames.flatMap(name => {
+						const tool = tools.get(name);
+						return tool ? [[name, tool] as const] : [];
+					});
+					const toolCatalog = {
+						text: "catalog",
+						tools: new Map(
+							rendered.map(([name, tool]) => [
+								name,
+								{ name, description: tool.description, parameters: tool.parameters, examples: tool.examples },
+							]),
+						),
+					};
+					return { systemPrompt: [base, ...append], toolCatalog };
+				}
+				if (!options.exposeToolCommandCatalog) return { systemPrompt: [base, ...append] };
+				const catalog = commands ? [...commands.mountedNames] : [];
+				return {
+					systemPrompt: [`${base}\ntool commands: ${catalog.join(",")}`, ...append],
+					toolCommandCatalogNames: catalog,
+				};
 			},
 			getMcpServerInstructions: options.getMcpServerInstructions,
-			xdev: options.xdev,
+			toolCommands,
 			skills: options.skills,
+			reconcileSettingsGatedTools: options.reconcileSettingsGatedTools,
 		});
 		sessions.push(session);
+		if (options.inlineDocs) {
+			cfgToolsCommandDocs.set(session.settings, "builtins");
+			cfgToolsCommandInline.set(session.settings, ["mcp__nucleus_*"]);
+		}
 		return {
 			session,
+			/** Per provider call: LLM-converted messages and system prompt. */
 			contexts,
 			systemPrompts,
 			toolRegistry,
-			isDeviceOnlyWrite: () => deviceOnlyWrite,
-			isPendingFullWriteDescription: () => pendingFullWriteDescription,
-			isToolActive: name => activeToolNames.has(name),
+			toolCommands,
+			isToolActive: (name: string) => activeToolNames.has(name),
+			rebuilds: () => rebuildCount,
 		};
 	}
 
-	it("skips rebuild when an MCP refresh produces an identical tool set", async () => {
-		let rebuildCount = 0;
-		const { session } = newSession(async toolNames => {
-			rebuildCount++;
-			return `tools:${toolNames.join(",")}`;
-		});
-		// The session constructor does not run rebuildSystemPrompt; baseline=0.
-		expect(rebuildCount).toBe(0);
-
-		const initialMcp = createMcpCustomTool("mcp__nucleus_search", "nucleus", "search", "Search nucleus");
-
-		// First refresh: no signature recorded yet, must rebuild.
-		await session.refreshMCPTools([initialMcp]);
-		expect(rebuildCount).toBe(1);
-
-		// Second refresh with byte-identical metadata: must NOT rebuild.
-		await session.refreshMCPTools([initialMcp]);
-		expect(rebuildCount).toBe(1);
-
-		// Third refresh, again identical: still no rebuild.
-
-		await session.refreshMCPTools([initialMcp]);
-		expect(rebuildCount).toBe(1);
+	it("rebuilds only when the rendered tool signature changes", async () => {
+		const instructions = new Map([["nucleus", "v1 instructions"]]);
+		const { session, rebuilds } = newSession({ getMcpServerInstructions: () => instructions });
+		const expectRebuilds = async (count: number, run: Promise<void>) => {
+			await run;
+			expect(rebuilds()).toBe(count);
+		};
+		const refresh = (...tools: CustomTool[]) => session.refreshMCPTools(tools);
+		const wired = (customWireName: string) => ({ ...mcp("search"), customWireName });
+		await expectRebuilds(1, refresh(SEARCH));
+		await expectRebuilds(1, refresh(mcp("search")));
+		await expectRebuilds(2, refresh(mcp("a"), mcp("b")));
+		// Non-built-in tools present in name order, so arrival order cannot reach the prompt.
+		const prompt = session.systemPrompt;
+		await expectRebuilds(2, refresh(mcp("b"), mcp("a")));
+		expect(session.systemPrompt).toEqual(prompt);
+		await expectRebuilds(3, refresh(mcp("search", "Search v2")));
+		// Labels render into the prompt body (`{{label}}: \`{{name}}\``).
+		await expectRebuilds(4, refresh({ ...mcp("search", "Search v2"), label: "new label" }));
+		// `customWireName` is the model-facing name rendered via `toolPromptNames`.
+		await expectRebuilds(5, refresh(wired("wire_v1")));
+		await expectRebuilds(5, refresh(wired("wire_v1")));
+		await expectRebuilds(6, refresh(wired("wire_v2")));
+		await expectRebuilds(7, refresh(mcp("search")));
+		// Settings-dependent built-ins (TaskTool, EditTool) expose `description` via getters read on every check.
+		let disabled = "none";
+		const dynamic = mcp("search");
+		Object.defineProperty(dynamic, "description", { get: () => `dynamic disabled=${disabled}`, enumerable: true });
+		const explain = mcp("explain");
+		await expectRebuilds(8, refresh(dynamic, explain));
+		await expectRebuilds(8, refresh(dynamic, explain));
+		disabled = "plan,scout";
+		await expectRebuilds(9, refresh(dynamic, explain));
+		instructions.set("nucleus", "v2 instructions");
+		await expectRebuilds(10, refresh(dynamic, explain));
+		instructions.set("glean", "glean instructions");
+		await expectRebuilds(11, refresh(dynamic, explain));
+		await expectRebuilds(12, session.setActiveToolsByName(["read", dynamic.name]));
+		await expectRebuilds(12, session.setActiveToolsByName(["read", dynamic.name]));
+		await expectRebuilds(13, session.setActiveToolsByName(["read", dynamic.name, explain.name]));
+		// Explicit refreshes pick up env-side changes invisible to the signature, then freshen it.
+		await expectRebuilds(14, session.refreshBaseSystemPrompt());
+		await expectRebuilds(14, refresh(dynamic, explain));
 	});
+
+	it("preserves disabled and enabled MCP tools across refreshes while enabling new tools", async () => {
+		const { session } = newSession();
+		const lookup = mcp("lookup");
+		await session.refreshMCPTools([SEARCH, FETCH]);
+		await session.setActiveToolsByName(["read", FETCH.name]);
+		await session.refreshMCPTools([SEARCH, FETCH]);
+		expect(session.getEnabledToolNames()).toEqual(expect.arrayContaining(["read", FETCH.name]));
+		expect(session.getEnabledToolNames()).not.toContain(SEARCH.name);
+
+		await session.refreshMCPTools([SEARCH, FETCH, lookup]);
+		expect(session.getEnabledToolNames()).toEqual(expect.arrayContaining(["read", FETCH.name, lookup.name]));
+		expect(session.getEnabledToolNames()).not.toContain(SEARCH.name);
+	});
+
+	/** Rebuild stub that parks its next call while armed until `release()`, then throws `error` if given. */
+	function rebuildGate(armed = true) {
+		let started = Promise.withResolvers<void>();
+		let release = Promise.withResolvers<void>();
+		let error: Error | undefined;
+		return {
+			arm(failure?: Error) {
+				armed = true;
+				error = failure;
+				started = Promise.withResolvers();
+				release = Promise.withResolvers();
+			},
+			started: () => started.promise,
+			release: () => release.resolve(),
+			rebuild: async (toolNames: string[]) => {
+				if (armed) {
+					armed = false;
+					started.resolve();
+					await release.promise;
+					if (error) throw error;
+				}
+				return `tools:${toolNames.join(",")}`;
+			},
+		};
+	}
+
+	it.each(["restore snapshot", "preserve active"] as const)(
+		"restores MCP tools after a failed vibe exit is retried (%s)",
+		async exit => {
+			const gate = rebuildGate(false);
+			const { session } = newSession({
+				rebuild: gate.rebuild,
+				createVibeTools: () => [basicTool("vibe_spawn", "Spawn")],
+			});
+			const beforeVibe = session.getEnabledToolNames();
+			await session.activateVibeTools(["read"]);
+			await session.refreshMCPTools([FETCH]);
+			expect(session.getActiveToolNames()).not.toContain(FETCH.name);
+
+			const leaveVibe = () =>
+				exit === "restore snapshot"
+					? session.deactivateVibeTools(beforeVibe)
+					: session.removeVibeToolsPreservingActive();
+			gate.arm(new Error("prompt rebuild failed"));
+			gate.release();
+			await expect(leaveVibe()).rejects.toThrow("prompt rebuild failed");
+			await leaveVibe();
+			expect(session.getActiveToolNames()).toContain(FETCH.name);
+		},
+	);
 
 	it("warns and keeps the stable winner when distinct MCP tools mint the same name", async () => {
 		const warn = vi.spyOn(logger, "warn").mockImplementation(() => {});
-		const { session, toolRegistry } = newSession(async toolNames => `tools:${toolNames.join(",")}`);
-		const dotted = createMcpCustomTool("mcp__foo_bar_lookup", "foo.bar", "lookup", "Lookup from dotted");
-		const underscored = createMcpCustomTool("mcp__foo_bar_lookup", "foo_bar", "lookup", "Lookup from underscored");
-
-		await session.refreshMCPTools([dotted, underscored]);
+		const { session, toolRegistry } = newSession();
+		await session.refreshMCPTools([
+			mcp("lookup", "Lookup from dotted", "foo.bar", "mcp__foo_bar_lookup"),
+			mcp("lookup", "Lookup from underscored", "foo_bar", "mcp__foo_bar_lookup"),
+		]);
 
 		expect(toolRegistry.get("mcp__foo_bar_lookup")?.label).toBe("foo.bar/lookup");
 		expect(warn).toHaveBeenCalledWith("MCP tool name collision; keeping stable winner", {
@@ -266,812 +422,352 @@ describe("AgentSession refreshMCPTools rebuild skipping", () => {
 		});
 	});
 
-	it("serializes concurrent MCP refreshes before committing rebuilt prompts", async () => {
-		const firstRebuildStarted = Promise.withResolvers<void>();
-		const releaseFirstRebuild = Promise.withResolvers<void>();
-		const releaseSecondRebuild = Promise.withResolvers<void>();
-		let rebuildCount = 0;
-		const { session } = newSession(async toolNames => {
-			rebuildCount++;
-			if (rebuildCount === 1) {
-				firstRebuildStarted.resolve();
-				await releaseFirstRebuild.promise;
-			} else {
-				await releaseSecondRebuild.promise;
+	it.each([false, true])(
+		"queues MCP refreshes behind an in-flight rebuild (disposed mid-flight: %p)",
+		async dispose => {
+			const gate = rebuildGate();
+			const { session, toolRegistry, rebuilds } = newSession({ rebuild: gate.rebuild });
+			const initialPrompt = [...session.systemPrompt];
+			const initialToolNames = session.getActiveToolNames();
+			const initialSearchTool = toolRegistry.get(SEARCH.name);
+			const inFlightRefresh = session.refreshMCPTools([mcp("search")]);
+			await gate.started();
+			const queuedRefresh = session.refreshMCPTools([mcp("search"), FETCH]);
+			// The queued rebuild cannot start until the in-flight refresh commits.
+			expect(rebuilds()).toBe(1);
+			if (dispose) session.beginDispose();
+			gate.release();
+			await Promise.all([inFlightRefresh, queuedRefresh]);
+			if (!dispose) {
+				expect(rebuilds()).toBe(2);
+				expect(session.systemPrompt).toEqual(["tools:read,mcp__nucleus_fetch,mcp__nucleus_search"]);
+				return;
 			}
-			return `tools:${toolNames.join(",")}`;
-		});
-		const search = createMcpCustomTool("mcp__nucleus_search", "nucleus", "search", "Search nucleus");
-		const fetch = createMcpCustomTool("mcp__nucleus_fetch", "nucleus", "fetch", "Fetch nucleus");
+			// Disposal drops both the queued and the in-flight commit.
+			expect(rebuilds()).toBe(1);
+			expect(session.systemPrompt).toEqual(initialPrompt);
+			expect(session.getActiveToolNames()).toEqual(initialToolNames);
+			expect(toolRegistry.get(SEARCH.name)).toBe(initialSearchTool);
+			expect(toolRegistry.has(FETCH.name)).toBe(false);
+		},
+	);
 
-		const olderRefresh = session.refreshMCPTools([search]);
-		await firstRebuildStarted.promise;
-		const newerRefresh = session.refreshMCPTools([search, fetch]);
-
-		// Even if the newer rebuild would be allowed to resolve first, it cannot
-		// start until the older refresh has committed.
-		releaseSecondRebuild.resolve();
-		expect(rebuildCount).toBe(1);
-
-		releaseFirstRebuild.resolve();
-		await Promise.all([olderRefresh, newerRefresh]);
-		expect(rebuildCount).toBe(2);
-		expect(session.systemPrompt).toEqual(["tools:read,mcp__nucleus_search,mcp__nucleus_fetch"]);
-	});
-
-	it("serializes explicit prompt refreshes with registry mutations", async () => {
-		const mutationEntered = Promise.withResolvers<void>();
+	it("serializes registry mutations and explicit refreshes, skipping aborted waiters", async () => {
 		const releaseMutation = Promise.withResolvers<void>();
 		const releaseStaleRefresh = Promise.withResolvers<void>();
-		const lateTool = createBasicTool("late_prompt_tool", "Late Prompt Tool");
-		const { session, toolRegistry } = newSession(async toolNames => {
-			if (!toolNames.includes(lateTool.name)) await releaseStaleRefresh.promise;
-			return `tools:${toolNames.join(",")}`;
+		const lateTool = basicTool("late_prompt_tool", "Late Prompt Tool");
+		const { session, toolRegistry } = newSession({
+			rebuild: async toolNames => {
+				if (!toolNames.includes(lateTool.name)) await releaseStaleRefresh.promise;
+				return `tools:${toolNames.join(",")}`;
+			},
 		});
-
+		const ran: string[] = [];
 		const mutation = session.runToolRegistryMutation(async () => {
-			mutationEntered.resolve();
 			await releaseMutation.promise;
 			toolRegistry.set(lateTool.name, lateTool);
 			await session.setActiveToolsByName([...session.getEnabledToolNames(), lateTool.name]);
 		});
-		await mutationEntered.promise;
 		const explicitRefresh = session.refreshBaseSystemPrompt();
+		const controller = new AbortController();
+		const abortedMutation = session.runToolRegistryMutation(async () => {
+			ran.push("aborted");
+		}, controller.signal);
+		controller.abort(new Error("cancel queued mutation"));
+		await expect(abortedMutation).rejects.toThrow("cancel queued mutation");
+		const lastMutation = session.runToolRegistryMutation(async () => {
+			ran.push("last");
+		});
 		await Promise.resolve();
+		expect(ran).toEqual([]);
 
 		releaseMutation.resolve();
 		await mutation;
 		releaseStaleRefresh.resolve();
-		await explicitRefresh;
-
-		expect(session.systemPrompt).toEqual(["tools:read,mcp__nucleus_search,late_prompt_tool"]);
+		await Promise.all([explicitRefresh, lastMutation]);
+		expect(ran).toEqual(["last"]);
+		expect(session.systemPrompt).toEqual(["tools:read,late_prompt_tool,mcp__nucleus_search"]);
 	});
 
-	it("keeps queued mutations serialized when a waiting caller aborts", async () => {
-		const firstMutationEntered = Promise.withResolvers<void>();
-		const releaseFirstMutation = Promise.withResolvers<void>();
-		const { session } = newSession(async toolNames => `tools:${toolNames.join(",")}`);
-		const firstMutation = session.runToolRegistryMutation(async () => {
-			firstMutationEntered.resolve();
-			await releaseFirstMutation.promise;
-		});
-		await firstMutationEntered.promise;
-
-		const controller = new AbortController();
-		let abortedMutationRan = false;
-		const abortedMutation = session.runToolRegistryMutation(async () => {
-			abortedMutationRan = true;
-		}, controller.signal);
-		controller.abort(new Error("cancel queued mutation"));
-		await expect(abortedMutation).rejects.toThrow("cancel queued mutation");
-
-		let thirdMutationRan = false;
-		const thirdMutation = session.runToolRegistryMutation(async () => {
-			thirdMutationRan = true;
-		});
-		await Promise.resolve();
-		expect(thirdMutationRan).toBe(false);
-
-		releaseFirstMutation.resolve();
-		await Promise.all([firstMutation, thirdMutation]);
-		expect(abortedMutationRan).toBe(false);
-		expect(thirdMutationRan).toBe(true);
-	});
-
-	it("drops queued and in-flight MCP prompt commits when disposal begins", async () => {
-		const firstRebuildStarted = Promise.withResolvers<void>();
-		const releaseFirstRebuild = Promise.withResolvers<void>();
-		let rebuildCount = 0;
-		const { session, toolRegistry } = newSession(async toolNames => {
-			rebuildCount++;
-			firstRebuildStarted.resolve();
-			await releaseFirstRebuild.promise;
-			return `tools:${toolNames.join(",")}`;
-		});
-		const initialPrompt = [...session.systemPrompt];
-		const initialToolNames = session.getActiveToolNames();
-		const initialSearchTool = toolRegistry.get("mcp__nucleus_search");
-		const search = createMcpCustomTool("mcp__nucleus_search", "nucleus", "search", "Search nucleus");
-		const fetch = createMcpCustomTool("mcp__nucleus_fetch", "nucleus", "fetch", "Fetch nucleus");
-
-		const inFlightRefresh = session.refreshMCPTools([search]);
-		await firstRebuildStarted.promise;
-		const queuedRefresh = session.refreshMCPTools([search, fetch]);
-		session.beginDispose();
-		releaseFirstRebuild.resolve();
-
-		await Promise.all([inFlightRefresh, queuedRefresh]);
-		expect(rebuildCount).toBe(1);
-		expect(session.systemPrompt).toEqual(initialPrompt);
-		expect(session.getActiveToolNames()).toEqual(initialToolNames);
-		expect(toolRegistry.get("mcp__nucleus_search")).toBe(initialSearchTool);
-		expect(toolRegistry.has("mcp__nucleus_fetch")).toBe(false);
-	});
-
-	it("rebuilds generated guidance when its ordered mounted MCP route projection changes", async () => {
-		const xdevState = createTestXdevState();
-		const serverInstructions = new Map([
-			["archive", "Archive instructions"],
-			["nucleus", "Nucleus instructions"],
-		]);
-		const renderedPrompts: string[] = [];
-		let rebuildCount = 0;
-		const { session } = newSession(
-			async () => {
-				rebuildCount++;
-				const projection = projectMountedMCPXdevGuidance(collectMountedMCPToolRoutes(listXdevTools(xdevState)));
-				const generatedPrompt = `mounted:${projection.mappings
-					.map(mapping => `${mapping.label}=${mapping.path}`)
-					.join(",")}`;
-				renderedPrompts.push(generatedPrompt);
-				return generatedPrompt;
+	it("rebuilds generated guidance only when its ordered mounted MCP route projection changes", async () => {
+		const { session, rebuilds } = newSession({
+			toolCommands: true,
+			getMcpServerInstructions: () =>
+				new Map(Object.entries({ archive: "Archive instructions", nucleus: "Nucleus instructions" })),
+			rebuild: (_toolNames, _tools, toolCommands) => {
+				const { mappings } = projectMountedMCPToolCommandGuidance(
+					collectMountedMCPToolRoutes(listToolCommands(toolCommands!)),
+				);
+				return `mounted:${mappings.map(mapping => `${mapping.label}=${mapping.path}`).join(",")}`;
 			},
-			{ xdev: xdevState, getMcpServerInstructions: () => serverInstructions },
-		);
-		const search = createMcpCustomTool("mcp__nucleus_search", "nucleus", "search", "Search nucleus");
-		const fetch = createMcpCustomTool("mcp__nucleus_fetch", "nucleus", "fetch", "Fetch nucleus");
-		const uninstructed = createMcpCustomTool("mcp__silent_ping", "silent", "ping", "Ping silently");
-		const searchPrompt = 'mounted:"search"=xd://mcp__nucleus_search';
-		const searchAndUninstructedPrompt = 'mounted:"search"=xd://mcp__nucleus_search,"ping"=xd://mcp__silent_ping';
-		const searchFetchAndUninstructedPrompt =
-			'mounted:"search"=xd://mcp__nucleus_search,"fetch"=xd://mcp__nucleus_fetch,"ping"=xd://mcp__silent_ping';
-
-		await session.refreshMCPTools([search]);
-		expect(rebuildCount).toBe(1);
-		expect(session.systemPrompt).toEqual([searchPrompt]);
-
-		// A new object with the same ordered route identity is still the same
-		// externally rendered inventory, so reconnecting it must preserve the
-		// cached prompt rather than rebuilding.
-		const equivalentSearch = createMcpCustomTool("mcp__nucleus_search", "nucleus", "search", "Search nucleus");
-		await session.refreshMCPTools([equivalentSearch]);
-		expect(rebuildCount).toBe(1);
-		expect(session.systemPrompt).toEqual([searchPrompt]);
-
-		// Global route guidance is independent of optional server instructions.
-		// Adding a route for a server absent from the instructions map must rebuild.
-		await session.refreshMCPTools([equivalentSearch, uninstructed]);
-		expect(rebuildCount).toBe(2);
-		expect(session.systemPrompt).toEqual([searchAndUninstructedPrompt]);
-
-		await session.refreshMCPTools([equivalentSearch, fetch, uninstructed]);
-		expect(rebuildCount).toBe(3);
-		expect(session.systemPrompt).toEqual([searchFetchAndUninstructedPrompt]);
-
-		const fetchSearchAndUninstructedPrompt =
-			'mounted:"fetch"=xd://mcp__nucleus_fetch,"search"=xd://mcp__nucleus_search,"ping"=xd://mcp__silent_ping';
-		await session.refreshMCPTools([fetch, equivalentSearch, uninstructed]);
-		expect(rebuildCount).toBe(4);
-		expect(session.systemPrompt).toEqual([fetchSearchAndUninstructedPrompt]);
-
-		const replacementSearch = createMcpCustomTool("mcp__nucleus_search", "nucleus", "search", "Search nucleus");
-		await session.refreshMCPTools([replacementSearch, uninstructed]);
-		expect(rebuildCount).toBe(5);
-		expect(session.systemPrompt).toEqual([searchAndUninstructedPrompt]);
-		const stableLabel = replacementSearch.label;
-		const reownedSearch = {
-			...createMcpCustomTool("mcp__nucleus_search", "archive", "search", "Search nucleus"),
-			label: stableLabel,
-		};
-		// Ownership alone is not rendered in the global route projection.
-		await session.refreshMCPTools([reownedSearch, uninstructed]);
-		expect(rebuildCount).toBe(5);
-		expect(session.systemPrompt).toEqual([searchAndUninstructedPrompt]);
-
-		const renamedOriginalSearch = {
-			...createMcpCustomTool("mcp__nucleus_search", "archive", "lookup", "Search nucleus"),
-			label: stableLabel,
-		};
-		const renamedOriginalAndUninstructedPrompt =
-			'mounted:"lookup"=xd://mcp__nucleus_search,"ping"=xd://mcp__silent_ping';
-		await session.refreshMCPTools([renamedOriginalSearch, uninstructed]);
-		expect(rebuildCount).toBe(6);
-		expect(session.systemPrompt).toEqual([renamedOriginalAndUninstructedPrompt]);
-
-		const remountedSearch = {
-			...createMcpCustomTool("mcp__archive_lookup", "archive", "lookup", "Search nucleus"),
-			label: stableLabel,
-		};
-		const remountedAndUninstructedPrompt = 'mounted:"lookup"=xd://mcp__archive_lookup,"ping"=xd://mcp__silent_ping';
-		await session.refreshMCPTools([remountedSearch, uninstructed]);
-		expect(rebuildCount).toBe(7);
-		expect(session.systemPrompt).toEqual([remountedAndUninstructedPrompt]);
-
-		const equivalentRemountedSearch = {
-			...createMcpCustomTool("mcp__archive_lookup", "archive", "lookup", "Search nucleus"),
-			label: stableLabel,
-		};
-		await session.refreshMCPTools([equivalentRemountedSearch, uninstructed]);
-		expect(rebuildCount).toBe(7);
-		expect(session.systemPrompt).toEqual([remountedAndUninstructedPrompt]);
-
-		// Removing the uninstructed server's rendered route also changes guidance.
-		const remountedPrompt = 'mounted:"lookup"=xd://mcp__archive_lookup';
-		await session.refreshMCPTools([equivalentRemountedSearch]);
-		expect(rebuildCount).toBe(8);
-		expect(session.systemPrompt).toEqual([remountedPrompt]);
-		expect(renderedPrompts).toEqual([
-			searchPrompt,
-			searchAndUninstructedPrompt,
-			searchFetchAndUninstructedPrompt,
-			fetchSearchAndUninstructedPrompt,
-			searchAndUninstructedPrompt,
-			renamedOriginalAndUninstructedPrompt,
-			remountedAndUninstructedPrompt,
-			remountedPrompt,
-		]);
+		});
+		const ping = mcp("ping", "Ping silently", "silent");
+		// Same label throughout; only server, tool name, or mounted name vary.
+		const route = (tool: string, name?: string) => ({
+			...mcp(tool, "Search nucleus", "archive", name),
+			label: "nucleus/search",
+		});
+		const [S, P, F] = ['"search"=mcp__nucleus_search', '"ping"=mcp__silent_ping', '"fetch"=mcp__nucleus_fetch'];
+		const L = '"lookup"=mcp__archive_lookup';
+		const steps: [CustomTool[], number, string[]][] = [
+			[[SEARCH], 1, [S]],
+			// A new object with the same ordered route identity keeps the cached prompt.
+			[[mcp("search")], 1, [S]],
+			// Route guidance is independent of optional server instructions.
+			[[mcp("search"), ping], 2, [S, P]],
+			[[mcp("search"), FETCH, ping], 3, [F, S, P]],
+			// Mounts present in name order, so a permuted catalog renders the same routes.
+			[[FETCH, mcp("search"), ping], 3, [F, S, P]],
+			[[mcp("search"), ping], 4, [S, P]],
+			// Ownership alone is not rendered in the route projection.
+			[[route("search", SEARCH.name), ping], 4, [S, P]],
+			[[route("lookup", SEARCH.name), ping], 5, ['"lookup"=mcp__nucleus_search', P]],
+			[[route("lookup"), ping], 6, [L, P]],
+			[[route("lookup"), ping], 6, [L, P]],
+			[[route("lookup")], 7, [L]],
+		];
+		for (const [tools, count, mappings] of steps) {
+			await session.refreshMCPTools(tools);
+			expect(rebuilds()).toBe(count);
+			expect(session.systemPrompt).toEqual([`mounted:${mappings.join(",")}`]);
+		}
 	});
 
-	it("skips rebuild when only an omitted mounted MCP mapping changes", async () => {
-		const xdevState = createTestXdevState();
-		let rebuildCount = 0;
-		const { session } = newSession(
-			async () => {
-				rebuildCount++;
-				return "bounded mounted MCP guidance";
-			},
-			{ xdev: xdevState },
-		);
+	it("skips rebuilds for omitted route mappings but keeps their capped summaries in the notice", async () => {
+		const { session, contexts, rebuilds } = newSession({ toolCommands: true, responses: 1 });
+		// Route guidance lists at most 64 mappings; zero-padded names keep name order equal to index order.
 		const tools = Array.from({ length: 65 }, (_, index) =>
-			createMcpCustomTool(`mcp__archive_tool_${index}`, "archive", `tool_${index}`, "Archive tool"),
+			mcp(
+				`t${String(index).padStart(2, "0")}`,
+				`Search ${index} ${"x".repeat(TOOL_COMMAND_EXTERNAL_DESCRIPTION_CAP * 3)} TAIL`,
+			),
 		);
-
 		await session.refreshMCPTools(tools);
-		expect(rebuildCount).toBe(1);
-
 		const changedOmittedTool = {
-			...createMcpCustomTool("mcp__archive_tool_64", "archive", "renamed_tail", "Archive tool"),
+			...mcp("renamed_tail", tools[64]!.description, "nucleus", "mcp__nucleus_t64"),
 			label: tools[64]!.label,
 		};
 		await session.refreshMCPTools([...tools.slice(0, 64), changedOmittedTool]);
-		expect(rebuildCount).toBe(1);
+		expect(rebuilds()).toBe(1);
+
+		// The overflow tool has no route line, so its capped notice summary is its only inventory.
+		await session.prompt("hello");
+		expectOneNotice(
+			contexts[0],
+			["- `mcp__nucleus_t64` —"],
+			["TAIL", "- `mcp__nucleus_t00` —", "- `mcp__nucleus_t63` —"],
+		);
 	});
 
-	it("skips rebuild when only non-MCP xd mounts change", async () => {
-		const xdevState = createTestXdevState();
-		let rebuildCount = 0;
-		const { session, toolRegistry } = newSession(
-			async toolNames => {
-				rebuildCount++;
-				return `tools:${toolNames.join(",")}`;
-			},
-			{ xdev: xdevState },
-		);
-		const search = createMcpCustomTool("mcp__nucleus_search", "nucleus", "search", "Search nucleus");
-		const catalog = {
-			...createBasicTool("catalog_lookup", "Catalog Lookup"),
-			loadMode: "discoverable" as const,
-		};
+	it("keeps non-MCP tool-command mounts across MCP refreshes and out of the rebuild signature", async () => {
+		const { session, toolRegistry, rebuilds, toolCommands } = newSession({ toolCommands: true });
+		const plugin = discoverable("CaseAdd", "Case Add");
+		const catalog = discoverable("catalog_lookup", "Catalog Lookup");
+		toolRegistry.set(plugin.name, plugin);
 		toolRegistry.set(catalog.name, catalog);
+		toolCommands!.mountedNames.add(plugin.name);
+		await session.refreshMCPTools([SEARCH]);
+		// Mixed-case plugin names survive the MCP mount reconciliation.
+		expect(session.getMountedToolCommandNames()).toContain(plugin.name);
+		expect(session.getToolByName(plugin.name)).toBeDefined();
 
-		await session.refreshMCPTools([search]);
-		expect(rebuildCount).toBe(1);
-
-		// Ordinary xd:// inventory changes travel through mount notices and do
-		// not affect the global MCP-route guidance or its rebuild signature.
-		await session.setActiveToolPresentation(
-			["read", "write", search.name, catalog.name],
-			[search.name, catalog.name],
-		);
-		expect(session.getMountedXdevToolNames()).toContain(catalog.name);
-		expect(rebuildCount).toBe(1);
-
-		await session.setActiveToolPresentation(["read", "write", search.name], [search.name]);
-		expect(session.getMountedXdevToolNames()).not.toContain(catalog.name);
-		expect(rebuildCount).toBe(1);
+		// Ordinary mount changes travel through mount notices, not the MCP-route guidance signature.
+		await session.setActiveToolPresentation(["read", "bash", SEARCH.name, catalog.name], [SEARCH.name, catalog.name]);
+		expect(session.getMountedToolCommandNames()).toContain(catalog.name);
+		await session.setActiveToolPresentation(["read", "bash", SEARCH.name], [SEARCH.name]);
+		expect(session.getMountedToolCommandNames()).not.toContain(catalog.name);
+		expect(rebuilds()).toBe(1);
 	});
 
-	it("rebuilds when an MCP tool's description changes", async () => {
-		let rebuildCount = 0;
-		const { session } = newSession(async toolNames => {
-			rebuildCount++;
-			return `tools:${toolNames.join(",")}`;
-		});
+	const hintSkill: Skill = {
+		name: "hint",
+		description: "hint",
+		filePath: "/s/SKILL.md",
+		baseDir: "/s",
+		source: "test",
+	};
 
-		const v1 = createMcpCustomTool("mcp__nucleus_search", "nucleus", "search", "Search v1");
-		await session.refreshMCPTools([v1]);
-		expect(rebuildCount).toBe(1);
-
-		const v2 = createMcpCustomTool("mcp__nucleus_search", "nucleus", "search", "Search v2");
-		await session.refreshMCPTools([v2]);
-		expect(rebuildCount).toBe(2);
-	});
-
-	it("rebuilds when the active tool list changes via setActiveToolsByName", async () => {
-		let rebuildCount = 0;
-		const { session } = newSession(async toolNames => {
-			rebuildCount++;
-			return `tools:${toolNames.join(",")}`;
-		});
-
-		const a = createMcpCustomTool("mcp__nucleus_search", "nucleus", "search", "Search");
-		const b = createMcpCustomTool("mcp__nucleus_explain", "nucleus", "explain", "Explain");
-
-		// Connected MCP tools are all enabled after refresh.
-		await session.refreshMCPTools([a, b]);
-		const baseline = rebuildCount;
-		expect(baseline).toBeGreaterThanOrEqual(1);
-
-		// Remove one active tool: the active list shrinks, so rebuild must fire.
-		await session.setActiveToolsByName(["read", "mcp__nucleus_search"]);
-		expect(rebuildCount).toBe(baseline + 1);
-
-		// Same list again: skip.
-		await session.setActiveToolsByName(["read", "mcp__nucleus_search"]);
-		expect(rebuildCount).toBe(baseline + 1);
-
-		// Restore it: rebuild fires again.
-		await session.setActiveToolsByName(["read", "mcp__nucleus_search", "mcp__nucleus_explain"]);
-		expect(rebuildCount).toBe(baseline + 2);
-	});
-
-	it("updates live active-tool predicates before rebuilding the prompt", async () => {
-		const activeToolNames = new Set(["read", "bash", "grep"]);
-		const readTool = createBasicTool("read", "Read");
-		const bashTool = createBasicTool("bash", "Bash");
-		const grepTool = createBasicTool("grep", "Grep");
-		Object.defineProperty(bashTool, "description", {
-			get: () => (activeToolNames.has("grep") ? "bash sees grep" : "bash hides grep"),
-			enumerable: true,
-			configurable: true,
-		});
-		const toolRegistry = new Map<string, AgentTool>([
-			[readTool.name, readTool],
-			[bashTool.name, bashTool],
-			[grepTool.name, grepTool],
-		]);
-		const agent = new Agent({
-			initialState: {
-				model: createModel(),
-				systemPrompt: ["initial"],
-				tools: [readTool, bashTool, grepTool],
-				messages: [],
-			},
-		});
-		const session = new AgentSession({
-			agent,
-			sessionManager: SessionManager.inMemory(),
-			settings: Settings.isolated({ "compaction.enabled": false }),
-			modelRegistry: {} as never,
-			toolRegistry,
-			setActiveToolNames: names => {
-				activeToolNames.clear();
-				for (const name of names) {
-					activeToolNames.add(name);
-				}
-			},
-			rebuildSystemPrompt: async (_toolNames, tools) => ({
-				systemPrompt: [tools.get("bash")?.description ?? "missing bash"],
-			}),
-		});
-		sessions.push(session);
-
-		await session.setActiveToolsByName(["read", "bash"]);
-
-		expect(agent.state.systemPrompt).toEqual(["bash hides grep"]);
-	});
-
-	it("does not skip when refreshBaseSystemPrompt is called explicitly", async () => {
-		let rebuildCount = 0;
-		const { session } = newSession(async toolNames => {
-			rebuildCount++;
-			return `tools:${toolNames.join(",")}`;
-		});
-
-		const tool = createMcpCustomTool("mcp__nucleus_search", "nucleus", "search", "Search");
-		await session.refreshMCPTools([tool]);
-		expect(rebuildCount).toBe(1);
-
-		// Explicit refresh must always rebuild (callers use it to pick up env-side changes
-		// such as edit mode toggles, which are invisible to our tool signature).
-		await session.refreshBaseSystemPrompt();
-		expect(rebuildCount).toBe(2);
-
-		// Subsequent identical MCP refresh should still skip after the explicit refresh
-		// freshens the cached signature.
-		await session.refreshMCPTools([tool]);
-		expect(rebuildCount).toBe(2);
-	});
-
-	it("does not commit an asynchronous prompt rebuild after its producer becomes stale", async () => {
-		const rebuild = Promise.withResolvers<void>();
-		const { session } = newSession(async () => {
-			await rebuild.promise;
-			return "stale rebuild";
-		});
-
-		const refresh = session.refreshBaseSystemPrompt(() => false);
-		rebuild.resolve();
-		await refresh;
-
-		expect(session.systemPrompt).toEqual(["initial"]);
-	});
-
-	it("keeps the committed skill hint frozen when a conditional refresh is discarded", async () => {
-		const rebuild = Promise.withResolvers<void>();
-		const { session } = newSession(
-			async () => {
-				await rebuild.promise;
-				return "abandoned rebuild";
-			},
-			{
-				skills: [
-					{
-						name: "rebuild-skip-skill",
-						description: "Skill loaded for hint rollback coverage",
-						filePath: "/skills/rebuild-skip-skill/SKILL.md",
-						baseDir: "/skills/rebuild-skip-skill",
-						source: "test",
-					},
-				],
-			},
-		);
-
-		// Default skillful=true with a loaded skill: the committed snapshot
-		// starts true.
+	it("keeps the committed prompt and skill hint when a refresh is declined or descriptor preparation throws", async () => {
+		const { session, toolRegistry } = newSession({ skills: [hintSkill], rebuild: () => "uncommitted" });
 		expect(session.getSkillHintVisible()).toBe(true);
-		// Flip the live setting mid-flight: a global pre-commit stage would
-		// publish false before the producer is refused and never restore it.
+		// A global pre-commit stage would publish false before the commit is refused.
 		cfgSkillful.set(session.settings, false);
+		await session.refreshBaseSystemPrompt(() => false);
+		expect(session.getSkillHintVisible()).toBe(true);
+		expect(session.systemPrompt).toEqual(["initial"]);
 
-		const refresh = session.refreshBaseSystemPrompt(() => false);
-		rebuild.resolve();
-		await refresh;
-
-		// The declined commit leaves the committed hint untouched: the candidate
-		// lived only inside the render frame.
+		Object.defineProperty(toolRegistry.get("read"), "description", {
+			get: () => {
+				throw new Error("descriptor unavailable");
+			},
+		});
+		await expect(session.refreshBaseSystemPrompt()).rejects.toThrow("descriptor unavailable");
 		expect(session.getSkillHintVisible()).toBe(true);
 		expect(session.systemPrompt).toEqual(["initial"]);
 	});
 
 	it("renders the prompt from the candidate hint visibility before publishing it", async () => {
-		const entered = Promise.withResolvers<void>();
-		const resume = Promise.withResolvers<void>();
-		const { session } = newSession(
-			async () => {
-				entered.resolve();
-				await resume.promise;
-				// The rebuild stub renders what the tool getters currently see:
-				// inside the frame the candidate, outside it the committed value.
-				return session.getSkillHintVisible() ? "hint-visible" : "hint-hidden";
-			},
-			{
-				skills: [
-					{
-						name: "scoped-render-skill",
-						description: "Skill loaded for scoped render coverage",
-						filePath: "/skills/scoped-render-skill/SKILL.md",
-						baseDir: "/skills/scoped-render-skill",
-						source: "test",
-					},
-				],
-			},
-		);
-
-		// Committed baseline: skillful=true + skill loaded.
-		expect(session.getSkillHintVisible()).toBe(true);
+		const gate = rebuildGate();
+		const { session } = newSession({
+			skills: [hintSkill],
+			// Inside the render frame getters see the candidate; outside, the committed value.
+			rebuild: async toolNames => `${await gate.rebuild(toolNames)}|hint=${session.getSkillHintVisible()}`,
+		});
 		cfgSkillful.set(session.settings, false);
-
 		const refresh = session.refreshBaseSystemPrompt();
-		await entered.promise;
-		// Readers outside the suspended render still see the committed prefix.
+		await gate.started();
 		expect(session.getSkillHintVisible()).toBe(true);
 		cfgSkillful.set(session.settings, true);
-		resume.resolve();
+		gate.release();
 		await refresh;
-
-		// The frame rendered the candidate false and the commit published it:
-		// prompt and committed snapshot describe the same state.
-		expect(session.systemPrompt).toEqual(["hint-hidden"]);
+		expect(session.systemPrompt).toEqual(["tools:read,mcp__nucleus_search|hint=false"]);
 		expect(session.getSkillHintVisible()).toBe(false);
 	});
 
-	it("preserves the committed prompt and hint when descriptor preparation throws", async () => {
-		const { session, toolRegistry } = newSession(async () => "uncommitted", {
-			skills: [
-				{
-					name: "test",
-					description: "test",
-					filePath: "/skills/test/SKILL.md",
-					baseDir: "/skills/test",
-					source: "test",
-				},
-			],
-		});
-		const read = toolRegistry.get("read")!;
-		Object.defineProperty(read, "description", {
-			get: () => {
-				throw new Error("descriptor unavailable");
-			},
-		});
-		cfgSkillful.set(session.settings, false);
-		await expect(session.refreshBaseSystemPrompt()).rejects.toThrow("descriptor unavailable");
-		expect(session.systemPrompt).toEqual(["initial"]);
-		expect(session.getSkillHintVisible()).toBe(true);
+	it("presents the same tool surface whether an extension tool registers before or after MCP connects (#20327)", async () => {
+		const snooze = mcp("snooze", "Snooze reminder", "reminders");
+		const channel = discoverable("session_channel", "Session Channel");
+		const launch = async (steps: ReadonlyArray<"reminders" | "nucleus" | "extension">) => {
+			const { session, toolRegistry } = newSession({ toolCommands: true, exposeToolCommandCatalog: true });
+			// Startup: no MCP server has answered yet.
+			await session.refreshMCPTools([]);
+			const connected: CustomTool[] = [];
+			for (const step of steps) {
+				if (step === "extension") {
+					// What a `registerTool` from `session_start` does once it lands.
+					toolRegistry.set(channel.name, channel);
+					await session.setActiveToolPresentation(
+						[...session.getEnabledToolNames(), channel.name],
+						[...session.getMountedToolCommandNames(), channel.name],
+					);
+				} else {
+					connected.push(step === "nucleus" ? SEARCH : snooze);
+					// The MCP manager hands over its name-sorted snapshot.
+					await session.refreshMCPTools([...connected].sort((x, y) => (x.name < y.name ? -1 : 1)));
+				}
+			}
+			await session.refreshBaseSystemPrompt();
+			return {
+				evalToolNames: session.getAdvertisedEvalToolNames(),
+				mounted: session.getMountedToolCommandNames(),
+				systemPrompt: session.systemPrompt,
+				tools: session.agent.state.tools.map(tool => tool.name),
+			};
+		};
+
+		const extensionFirst = await launch(["extension", "reminders", "nucleus"]);
+		expect(extensionFirst.evalToolNames).toEqual(["read", "bash", SEARCH.name, snooze.name, channel.name]);
+		expect(await launch(["reminders", "extension", "nucleus"])).toEqual(extensionFirst);
+		expect(await launch(["nucleus", "reminders", "extension"])).toEqual(extensionFirst);
 	});
 
-	it("rebuilds when the refresh argument tool order changes", async () => {
-		let rebuildCount = 0;
-		const { session } = newSession(async toolNames => {
-			rebuildCount++;
-			return `tools:${toolNames.join(",")}`;
-		});
-
-		const a = createMcpCustomTool("mcp__nucleus_a", "nucleus", "a", "A");
-		const b = createMcpCustomTool("mcp__nucleus_b", "nucleus", "b", "B");
-
-		// All connected MCP tools are active, so their ordering contributes to the
-		// rendered prompt and changing it must rebuild.
-		await session.refreshMCPTools([a, b]);
-		expect(rebuildCount).toBe(1);
-
-		await session.refreshMCPTools([b, a]);
-		expect(rebuildCount).toBe(2);
-	});
-
-	it("rebuilds when an MCP tool's label changes", async () => {
-		// Tool labels are rendered into the prompt body (`{{label}}: \`{{name}}\``),
-		// so a label change — even with name and description constant — must force
-		// a rebuild. Otherwise we'd serve a stale label after an MCP server upgrade.
-		let rebuildCount = 0;
-		const { session } = newSession(async toolNames => {
-			rebuildCount++;
-			return `tools:${toolNames.join(",")}`;
-		});
-
-		const v1 = createMcpCustomTool("mcp__nucleus_search", "nucleus", "search", "Search");
-		// Override the auto-derived label so the test mutates only the label.
-		const v1WithLabel = { ...v1, label: "old label" } as typeof v1;
-		await session.refreshMCPTools([v1WithLabel]);
-		expect(rebuildCount).toBe(1);
-
-		const v2WithLabel = { ...v1, label: "new label" } as typeof v1;
-		await session.refreshMCPTools([v2WithLabel]);
-		expect(rebuildCount).toBe(2);
-	});
-
-	it("rebuilds when MCP server instructions text changes", async () => {
-		// `rebuildSystemPrompt` embeds per-server `instructions` text into the appended
-		// prompt. The signature must include this so a server upgrade that changes
-		// instructions while keeping tools constant still triggers a rebuild.
-		let rebuildCount = 0;
-		const instructions = new Map<string, string>([["nucleus", "v1 instructions"]]);
-		const { session } = newSession(
-			async toolNames => {
-				rebuildCount++;
-				return `tools:${toolNames.join(",")}`;
-			},
-			{ getMcpServerInstructions: () => instructions },
-		);
-
-		const tool = createMcpCustomTool("mcp__nucleus_search", "nucleus", "search", "Search");
-		await session.refreshMCPTools([tool]);
-		expect(rebuildCount).toBe(1);
-
-		// Same tools, same instructions: skip.
-		await session.refreshMCPTools([tool]);
-		expect(rebuildCount).toBe(1);
-
-		// Mutate the live instructions map (callers return the live reference).
-		instructions.set("nucleus", "v2 instructions");
-		await session.refreshMCPTools([tool]);
-		expect(rebuildCount).toBe(2);
-
-		// Adding a new server's instructions also triggers rebuild.
-		instructions.set("glean", "glean instructions");
-		await session.refreshMCPTools([tool]);
-		expect(rebuildCount).toBe(3);
-	});
-
-	it("rebuilds when an MCP tool's customWireName changes", async () => {
-		// `customWireName` overrides the model-facing tool name (e.g. `edit` exposes
-		// itself as `apply_patch` to GPT-5). The wire name is rendered into the prompt
-		// body via `toolPromptNames`, so a wire-name flip with the rest of the metadata
-		// constant would otherwise leave a stale system prompt that advertises the wrong
-		// callable name to the model. The signature must catch this.
-		let rebuildCount = 0;
-		const { session } = newSession(async toolNames => {
-			rebuildCount++;
-			return `tools:${toolNames.join(",")}`;
-		});
-
-		// Attach a custom wire name to the MCP tool. `applyToolProxy` forwards arbitrary
-		// properties from the underlying CustomTool to the wrapper, so the AgentTool the
-		// signature inspects exposes `customWireName` as if it were declared on the type.
-		const v1 = createMcpCustomTool("mcp__nucleus_search", "nucleus", "search", "Search");
-		const v1WithWire = { ...v1, customWireName: "wire_v1" } as typeof v1 & { customWireName: string };
-		await session.refreshMCPTools([v1WithWire]);
-		expect(rebuildCount).toBe(1);
-
-		// Same wire name: skip.
-		await session.refreshMCPTools([v1WithWire]);
-		expect(rebuildCount).toBe(1);
-
-		// Wire name changes while name/label/description stay constant: must rebuild.
-		const v2WithWire = { ...v1, customWireName: "wire_v2" } as typeof v1 & { customWireName: string };
-		await session.refreshMCPTools([v2WithWire]);
-		expect(rebuildCount).toBe(2);
-
-		// Drop wire name entirely: must rebuild (signature must differ from `wire_v2`).
-		await session.refreshMCPTools([v1]);
-		expect(rebuildCount).toBe(3);
-	});
-
-	it("rebuilds when a tool's getter-based description reflects new settings state", async () => {
-		// Built-in tools whose prompt-rendered metadata depends on settings expose
-		// `description` via getters that re-evaluate on every access (TaskTool reads
-		// task.disabledAgents/maxConcurrency/isolation.enabled/simple/async.enabled, and
-		// EditTool resolves through the current edit-mode definition). The signature
-		// reads `tool.description` live each call, so a settings flip that mutates the
-		// rendered string must change the signature on the next
-		// `#applyActiveToolsByName`.
-		let rebuildCount = 0;
-		const { session } = newSession(
-			async toolNames => {
-				rebuildCount++;
-				return `tools:${toolNames.join(",")}`;
-			},
-			// The dynamic tool is active, so the signature reads its description via
-			// the active tool metadata segment.
-			{},
-		);
-
-		// Reuse the initially-active MCP name so the tool stays in the active list
-		// across refreshes - we want to defend the path where `tool.description` is read
-		// for the active descriptionSegment, not just the registrySegment.
-		const settingState = { disabled: "none" };
-		const dynamicTool = createMcpCustomTool("mcp__nucleus_search", "nucleus", "search", "placeholder");
-		Object.defineProperty(dynamicTool, "description", {
-			get: () => `dynamic disabled=${settingState.disabled}`,
-			enumerable: true,
-			configurable: true,
-		});
-
-		await session.refreshMCPTools([dynamicTool]);
-		const baseline = rebuildCount;
-		expect(baseline).toBeGreaterThanOrEqual(1);
-
-		// Same underlying state, same tool object identity: skip.
-		await session.refreshMCPTools([dynamicTool]);
-		expect(rebuildCount).toBe(baseline);
-
-		// Mutate the settings-backed state. The tool object identity does not change,
-		// but its `description` getter now returns a new string. The signature must
-		// pick this up live (no per-tool caching) and force a rebuild.
-		settingState.disabled = "plan,scout";
-		await session.refreshMCPTools([dynamicTool]);
-		expect(rebuildCount).toBe(baseline + 1);
-
-		// Same state again: skip.
-		await session.refreshMCPTools([dynamicTool]);
-		expect(rebuildCount).toBe(baseline + 1);
-	});
-
-	it("does not rebuild when MCP server instructions change only beyond the 4000-char truncation boundary", async () => {
-		// `rebuildSystemPrompt` (sdk.ts) truncates each server instruction to 4000 chars
-		// before embedding it. The `getMcpServerInstructions` callback must therefore
-		// return pre-truncated strings so the signature hashes exactly what the prompt
-		// builder uses. Changes beyond char 4000 cannot affect rendered prompt bytes
-		// and must NOT trigger a rebuild.
-		const prefix = "A".repeat(4000);
-		const instructions = new Map<string, string>([["nucleus", `${prefix}_tail_v1`]]);
-		let rebuildCount = 0;
-		const { session } = newSession(
-			async toolNames => {
-				rebuildCount++;
-				return `tools:${toolNames.join(",")}`;
-			},
-			{
-				getMcpServerInstructions: () => {
-					// Mirror what sdk.ts does: truncate to 4000 chars before returning.
-					const out = new Map<string, string>();
-					for (const [name, text] of instructions) {
-						out.set(name, text.length > 4000 ? text.slice(0, 4000) : text);
-					}
-					return out;
-				},
-			},
-		);
-		const tool = createMcpCustomTool("mcp__nucleus_search", "nucleus", "search", "Search");
-
-		await session.refreshMCPTools([tool]);
-		expect(rebuildCount).toBe(1);
-
-		// Mutate only the text beyond char 4000: truncated string is identical → skip.
-		instructions.set("nucleus", `${prefix}_tail_v2`);
-		await session.refreshMCPTools([tool]);
-		expect(rebuildCount).toBe(1);
-
-		// Mutate within the first 4000 chars: truncated string differs → rebuild.
-		instructions.set("nucleus", `${"B".repeat(4000)}_tail_v2`);
-		await session.refreshMCPTools([tool]);
-		expect(rebuildCount).toBe(2);
-	});
-
-	it("waits for the next user prompt before delivering xd:// mount notices", async () => {
+	it("suppresses routed mount notices; mid-conversation mounts and unmounts ride notices", async () => {
 		const firstCallStarted = Promise.withResolvers<void>();
 		const releaseFirstCall = Promise.withResolvers<void>();
-		let rebuildCount = 0;
-		const { session, contexts } = newSession(
-			async toolNames => {
-				rebuildCount++;
-				return `tools:${toolNames.join(",")}`;
-			},
-			{
-				xdev: createTestXdevState(),
-				responses: [
-					async () => {
-						firstCallStarted.resolve();
-						await releaseFirstCall.promise;
-						return { content: ["first answer"] };
-					},
-					{ content: ["second answer"] },
-					{ content: ["third answer"] },
-				],
-			},
-		);
-		const search = createMcpCustomTool("mcp__nucleus_search", "nucleus", "search", "Search nucleus");
-		const fetch = createMcpCustomTool("mcp__nucleus_fetch", "nucleus", "fetch", "Fetch nucleus");
+		const { session, contexts, rebuilds } = newSession({
+			toolCommands: true,
+			responses: [
+				async () => {
+					firstCallStarted.resolve();
+					await releaseFirstCall.promise;
+					return { content: ["first answer"] };
+				},
+				{ content: ["second answer"] },
+				{ content: ["third answer"] },
+			],
+		});
 
-		// Devices mount while the first request is in flight. The refresh must
-		// not turn the hidden notice into a second, unsolicited provider call.
+		// Mounting mid-request must not trigger a second, unsolicited provider call.
 		const firstPrompt = session.prompt("hello");
 		await firstCallStarted.promise;
-		await session.refreshMCPTools([search]);
-		await session.refreshMCPTools([search, fetch]);
+		// SEARCH leaves the top-level roster (a rebuild); FETCH only adds a route, held out of the prompt.
+		await session.refreshMCPTools([SEARCH]);
+		await session.refreshMCPTools([SEARCH, FETCH]);
 		releaseFirstCall.resolve();
 		await firstPrompt;
-		expect(rebuildCount).toBe(2);
+		expect(rebuilds()).toBe(1);
 		expect(contexts).toHaveLength(1);
 		expect(mountNoticesIn(contexts[0])).toHaveLength(0);
 
-		// The next user prompt carries one coalesced notice for both mounts.
+		// SEARCH is already listed by the rebuilt prompt's route guidance; FETCH is not.
 		await session.prompt("again");
-		expect(contexts).toHaveLength(2);
-		const mountNotices = mountNoticesIn(contexts[1]);
-		expect(mountNotices).toHaveLength(1);
-		expect(mountNotices[0]).toContain("Available tools.");
-		expect(mountNotices[0]).toContain("xd://mcp__nucleus_search");
-		expect(mountNotices[0]).toContain("xd://mcp__nucleus_fetch");
-		expect(mountNotices[0]).not.toContain("Unmounted; writes fail:");
+		expectOneNotice(contexts[1], [FETCH.name], [`- \`${SEARCH.name}\``]);
 
-		// A later unmount is likewise held for the following user prompt.
-		await session.refreshMCPTools([search]);
-		expect(rebuildCount).toBe(3);
+		await session.refreshMCPTools([SEARCH]);
+		expect(rebuilds()).toBe(1);
 		expect(contexts).toHaveLength(2);
 		await session.prompt("third");
-		const allNotices = mountNoticesIn(contexts[2]);
-		expect(allNotices).toHaveLength(2);
-		expect(allNotices[1]).toContain("Unmounted; writes fail:");
-		expect(allNotices[1]).toContain("xd://mcp__nucleus_fetch");
-		expect(allNotices[1]).not.toContain("Available tools.");
+		expectOneNotice(addedIn(contexts, 2), ["Unavailable; invocations fail:", FETCH.name], ["Available tools."]);
 	});
 
-	it("caps dynamic xd:// mount-notice summaries", async () => {
-		const { session, contexts } = newSession(async toolNames => `tools:${toolNames.join(",")}`, {
-			xdev: createTestXdevState(),
-			responses: [{ content: ["ok"] }],
+	it("holds mid-conversation instruction changes out of the prompt until a rebuild absorbs them", async () => {
+		const instructions = new Map([["nucleus", "nucleus v1"]]);
+		const { session, contexts, rebuilds } = newSession({
+			getMcpServerInstructions: () => instructions,
+			responses: 3,
 		});
-		const description = `Search ${"x".repeat(XDEV_EXTERNAL_DESCRIPTION_CAP * 3)} TAIL`;
-		const search = createMcpCustomTool("mcp__nucleus_search", "nucleus", "search", description);
+		await session.refreshMCPTools([SEARCH]);
+		await session.prompt("one");
 
-		await session.refreshMCPTools([search]);
-		await session.prompt("hello");
+		// A rebuild for another reason renders the live set, so no notice repeats it.
+		instructions.set("glean", "glean v1");
+		await session.refreshBaseSystemPrompt();
+		await session.prompt("two");
+		expect(instructionNoticesIn(addedIn(contexts, 1))).toEqual([]);
 
-		const notices = mountNoticesIn(contexts[0]);
-		expect(notices).toHaveLength(1);
-		expect(notices[0]).toContain("xd://mcp__nucleus_search");
-		expect(notices[0]).not.toContain("TAIL");
+		const built = rebuilds();
+		instructions.set("nucleus", "nucleus v2");
+		instructions.delete("glean");
+		await session.refreshMCPTools([SEARCH]);
+		expect(rebuilds()).toBe(built);
+		await session.prompt("three");
+		const [notice, ...rest] = instructionNoticesIn(addedIn(contexts, 2));
+		expect(rest).toEqual([]);
+		expect(notice).toContain("nucleus v2");
+		expect(notice).toContain("Withdrawn; those servers' earlier instructions no longer apply:\n- `glean`");
 	});
 
-	it("inlines configured late xd:// device docs in mount notices", async () => {
-		const { session, contexts } = newSession(async toolNames => `tools:${toolNames.join(",")}`, {
-			xdev: createTestXdevState(),
-			responses: [{ content: ["ok"] }],
+	it("announces a server mounted by a tool call before the run's next model call", async () => {
+		const instructions = new Map<string, string>();
+		let mount = async (): Promise<void> => {};
+		const probe: AgentTool = {
+			...basicTool("mount_probe", "Mount Probe"),
+			async execute() {
+				await mount();
+				return { content: [{ type: "text", text: "mounted" }] };
+			},
+		};
+		const { session, contexts, systemPrompts, rebuilds } = newSession({
+			toolCommands: true,
+			extraTools: [probe],
+			getMcpServerInstructions: () => instructions,
+			responses: [
+				{ content: [{ type: "toolCall", name: probe.name, arguments: { value: "fetch" } }] },
+				{ content: ["done"] },
+				{ content: ["again"] },
+			],
 		});
-		cfgToolsXdevDocs.set(session.settings, "builtins");
-		cfgToolsXdevInlineDevices.set(session.settings, ["mcp__nucleus_*"]);
-		const search = createMcpCustomTool("mcp__nucleus_search", "nucleus", "search", "Search nucleus");
+		await session.refreshMCPTools([SEARCH]);
+		const built = rebuilds();
+		mount = async () => {
+			instructions.set("nucleus", "Fetch URLs with fetch.");
+			await session.refreshMCPTools([SEARCH, FETCH]);
+		};
+
+		await session.prompt("mount fetch");
+		expect(rebuilds()).toBe(built);
+		expect(systemPrompts[1]).toEqual(systemPrompts[0]);
+		expectOneNotice(contexts[1], [FETCH.name], [`- \`${SEARCH.name}\``]);
+		expect(instructionNoticesIn(contexts[1])).toEqual([expect.stringContaining("Fetch URLs with fetch.")]);
+
+		// Delivered once: the next user prompt repeats neither.
+		await session.prompt("next");
+		expect(mountNoticesIn(addedIn(contexts, 2))).toEqual([]);
+		expect(instructionNoticesIn(addedIn(contexts, 2))).toEqual([]);
+	});
+
+	it("delivers one coalesced notice with inline docs, matching its pre-prompt estimate", async () => {
+		const { session, contexts } = newSession({ toolCommands: true, responses: 1, inlineDocs: true });
 		const maintenanceMessages: AgentMessage[][] = [];
 		const maintenanceSpy = vi
 			.spyOn(SessionMaintenance.prototype, "runPrePromptCompactionIfNeeded")
@@ -1079,637 +775,502 @@ describe("AgentSession refreshMCPTools rebuild skipping", () => {
 				maintenanceMessages.push([...messages]);
 			});
 
-		await session.refreshMCPTools([search]);
+		// FETCH mounts and unmounts before the model hears of it, so the notice omits it in both directions.
+		await session.refreshMCPTools([SEARCH]);
+		await session.refreshMCPTools([SEARCH, FETCH]);
+		await session.refreshMCPTools([SEARCH]);
 		await session.prompt("hello");
 		expect(maintenanceSpy).toHaveBeenCalledTimes(1);
-		const estimatedNotice = (maintenanceMessages[0] ?? []).find(
-			(message): message is CustomMessage => message.role === "custom" && message.customType === "xdev-mount-notice",
+		const estimated = maintenanceMessages[0]!.find(
+			(message): message is CustomMessage => message.role === "custom" && message.customType === NOTICE,
 		);
-		expect(estimatedNotice).toBeDefined();
-		const estimatedText =
-			typeof estimatedNotice?.content === "string"
-				? estimatedNotice.content
-				: (estimatedNotice?.content ?? []).flatMap(part => (part.type === "text" ? [part.text] : [])).join("");
-		expect(estimatedText).toContain("## mcp__nucleus_search");
-		expect(estimatedText).toContain("## Schema");
-
-		const notices = mountNoticesIn(contexts[0]);
-		expect(notices).toHaveLength(1);
-		expect(notices[0]).toContain("## mcp__nucleus_search");
-		expect(notices[0]).toContain("## Schema");
+		expect(textOf(estimated!.content)).toContain("## mcp__nucleus_search");
+		expect(textOf(estimated!.content)).toContain("Usage:");
+		expectOneNotice(
+			contexts[0],
+			["## mcp__nucleus_search", "Usage:"],
+			[FETCH.name, "Unavailable; invocations fail:"],
+		);
 	});
 
-	it("defers a mount delta queued after its pre-prompt preview", async () => {
-		const { session, contexts } = newSession(async toolNames => `tools:${toolNames.join(",")}`, {
-			xdev: createTestXdevState(),
-			responses: [{ content: ["ok"] }, { content: ["ok"] }],
-		});
-		cfgToolsXdevDocs.set(session.settings, "builtins");
-		cfgToolsXdevInlineDevices.set(session.settings, ["mcp__nucleus_*"]);
-		const search = createMcpCustomTool("mcp__nucleus_search", "nucleus", "search", "Search nucleus");
-		const fetch = createMcpCustomTool("mcp__nucleus_fetch", "nucleus", "fetch", "Fetch nucleus");
-		await session.refreshMCPTools([search]);
+	it.each<[string, CustomTool[], string]>([
+		["a new mount", [SEARCH, FETCH], FETCH.name],
+		// Same mount set and schema-excluding signature, so the revision never moves; only the docs differ.
+		[
+			"a same-name schema replacement",
+			[mcp("search", "Search nucleus, reconnected with new docs")],
+			"reconnected with new docs",
+		],
+	])("defers a mount notice changed by %s after its pre-prompt preview", async (_change, during, expected) => {
+		const { session, contexts } = newSession({ toolCommands: true, responses: 2, inlineDocs: true });
+		await session.refreshMCPTools([SEARCH]);
 
-		// The first prompt previews search for context maintenance. Fetch arrives
-		// during that await, after the only context-size check; consuming the now
-		// larger notice would add unbudgeted inline docs to this request.
-		const maintenanceSpy = vi
-			.spyOn(SessionMaintenance.prototype, "runPrePromptCompactionIfNeeded")
-			.mockImplementationOnce(async () => {
-				await session.refreshMCPTools([search, fetch]);
-			});
-		await session.prompt("first");
-
-		expect(mountNoticesIn(contexts[0])).toHaveLength(0);
-		maintenanceSpy.mockRestore();
-
-		// The complete coalesced delta survives and is previewed afresh on the next
-		// user turn, so both devices and their inline docs are delivered together.
-		await session.prompt("second");
-		const notices = mountNoticesIn(contexts[1]);
-		expect(notices).toHaveLength(1);
-		expect(notices[0]).toContain("xd://mcp__nucleus_search");
-		expect(notices[0]).toContain("xd://mcp__nucleus_fetch");
-		expect(notices[0]).toContain("## Schema");
-	});
-
-	it("defers a mount notice whose docs change via a same-name schema replacement", async () => {
-		const { session, contexts } = newSession(async toolNames => `tools:${toolNames.join(",")}`, {
-			xdev: createTestXdevState(),
-			responses: [{ content: ["ok"] }, { content: ["ok"] }],
-		});
-		cfgToolsXdevDocs.set(session.settings, "builtins");
-		cfgToolsXdevInlineDevices.set(session.settings, ["mcp__nucleus_*"]);
-		const search = createMcpCustomTool("mcp__nucleus_search", "nucleus", "search", "Search nucleus");
-		const searchReconnected = createMcpCustomTool(
-			"mcp__nucleus_search",
-			"nucleus",
-			"search",
-			"Search nucleus, now reconnected with a different documented schema",
-		);
-		await session.refreshMCPTools([search]);
-
-		// The preview estimates the notice for the original schema. During the await
-		// a same-named tool reconnects with different docs: the mount set and the
-		// schema-excluding applied signature are unchanged, so the revision never
-		// moves, but the rendered docs differ. The notice must defer rather than
-		// slip its (potentially XDEV_DOCS_TOTAL_BUDGET-sized) docs past the estimate.
-		const maintenanceSpy = vi
-			.spyOn(SessionMaintenance.prototype, "runPrePromptCompactionIfNeeded")
-			.mockImplementationOnce(async () => {
-				await session.refreshMCPTools([searchReconnected]);
-			});
+		// The change lands after the only context-size check; delivering it would add unbudgeted docs.
+		duringMaintenance(() => session.refreshMCPTools(during));
 		await session.prompt("first");
 		expect(mountNoticesIn(contexts[0])).toHaveLength(0);
-		maintenanceSpy.mockRestore();
 
-		// The next user turn re-previews against the new schema and delivers it.
+		// The next user turn re-previews the complete coalesced delta and delivers it.
 		await session.prompt("second");
-		const notices = mountNoticesIn(contexts[1]);
-		expect(notices).toHaveLength(1);
-		expect(notices[0]).toContain("xd://mcp__nucleus_search");
-		expect(notices[0]).toContain("reconnected with a different documented schema");
+		expectOneNotice(contexts[1], [SEARCH.name, expected, "Usage:"]);
 	});
 
-	it("drops a mount delta that cancels out before the next prompt", async () => {
-		const { session, contexts } = newSession(async toolNames => `tools:${toolNames.join(",")}`, {
-			xdev: createTestXdevState(),
-			responses: [{ content: ["ok"] }],
+	it("never notices catalog tools the rebuild exposes, nor ones unmounted before delivery (#7139)", async () => {
+		const { session, contexts } = newSession({ toolCommands: true, responses: 3, exposeToolCommandCatalog: true });
+		// The pending add is only marked announced at delivery, so an unmount coalesces it away.
+		await session.refreshMCPTools([FETCH]);
+		await session.refreshMCPTools([]);
+		await session.prompt("hi");
+		// A rebuild (here an explicit one) renders the mounted catalog, so a notice would duplicate it verbatim.
+		await session.refreshMCPTools([SEARCH]);
+		await session.refreshBaseSystemPrompt();
+		await session.prompt("again");
+		expect(session.systemPrompt.join("\n")).toContain(SEARCH.name);
+		await session.refreshMCPTools([SEARCH, FETCH]);
+		await session.refreshBaseSystemPrompt();
+		await session.prompt("third");
+		expect(session.systemPrompt.join("\n")).toContain(FETCH.name);
+		expect(contexts.flatMap(messages => mountNoticesIn(messages))).toEqual([]);
+		expect(noticeMessages(session)).toHaveLength(0);
+	});
+
+	it("keeps a prefix-bound prompt and eval description fixed while a held MCP mount is announced", async () => {
+		const { session, contexts, systemPrompts } = newSession({
+			toolCommands: true,
+			responses: 3,
+			prefixBound: true,
+			exposeToolCommandCatalog: true,
 		});
-		const search = createMcpCustomTool("mcp__nucleus_search", "nucleus", "search", "Search nucleus");
-		const fetch = createMcpCustomTool("mcp__nucleus_fetch", "nucleus", "fetch", "Fetch nucleus");
+		const evalTool = new EvalTool({
+			cwd: process.cwd(),
+			hasUI: false,
+			settings: session.settings,
+			getSessionFile: () => null,
+			getAdvertisedEvalToolNames: () => session.getAdvertisedEvalToolNames(),
+		} as ToolSession);
+		await session.refreshMCPTools([SEARCH]);
+		await session.prompt("hi");
+		const boundDescription = evalTool.description;
+		const boundPrompt = session.systemPrompt;
+		expect(boundDescription).toContain(SEARCH.name);
 
-		// fetch mounts and unmounts before the model ever hears about it → the
-		// coalesced notice must not mention it in either direction.
-		await session.refreshMCPTools([search]);
-		await session.refreshMCPTools([search, fetch]);
-		await session.refreshMCPTools([search]);
+		await session.refreshMCPTools([SEARCH, FETCH]);
+		await session.prompt("again");
+		// The cached prefix keeps its bytes; the new tool is callable from cells and announced.
+		expect(evalTool.description).toBe(boundDescription);
+		expect(session.systemPrompt).toEqual(boundPrompt);
+		expect(session.getToolForEvalBridge(FETCH.name)).toBeDefined();
+		expect(mountNoticesIn(contexts[1]).join("\n")).toContain(FETCH.name);
 
-		await session.prompt("hello");
-		const notices = mountNoticesIn(contexts[0]);
-		expect(notices).toHaveLength(1);
-		expect(notices[0]).toContain("xd://mcp__nucleus_search");
-		expect(notices[0]).not.toContain("mcp__nucleus_fetch");
-		expect(notices[0]).not.toContain("Unmounted; writes fail:");
+		// e.g. a body-only `manage_skill update`: nothing the prompt renders changed.
+		await session.refreshBaseSystemPrompt();
+		await session.prompt("third");
+		expect(evalTool.description).toBe(boundDescription);
+		expect(systemPrompts[2]).toEqual(systemPrompts[0]);
 	});
 
 	it.each([
-		{
-			priorNotice: {
-				role: "custom",
-				customType: "xdev-mount-notice",
-				content: "The xd:// device inventory changed.\n\nxd://mcp__nucleus_search became available.",
-				details: { added: ["mcp__nucleus_search"], removed: [] },
-				attribution: "agent",
-				display: false,
-				timestamp: 1,
-			} satisfies AgentMessage,
-		},
-		{
-			priorNotice: {
-				role: "custom",
-				customType: "xdev-mount-notice",
-				content: `<system-notice>
-The xd:// device inventory changed.
-These tools became available:
-- xd://mcp__nucleus_search — Search nucleus
-- xd://mcp__retired — Retired device
-Read \`xd://<tool>\` for docs + JSON schema before first use; write the JSON args object to \`xd://<tool>\` to execute.
-No longer mounted (writes to these devices will fail):
-- xd://mcp__retired
-Configured inline device docs:
-These tools became available:
-- xd://mcp__nucleus_fetch — This is inline documentation, not an inventory entry.
-</system-notice>`,
-				attribution: "agent",
-				display: false,
-				timestamp: 1,
-			} satisfies AgentMessage,
-		},
-	])("does not re-announce devices a resumed session already announced in history", async ({ priorNotice }) => {
-		// Model a process resume / host reconnect: persisted history already carries
-		// a mount notice for mcp__nucleus_search, but the fresh in-memory mount set
-		// starts empty. When the device reconnects, the notice must NOT re-splice a
-		// redundant developer message — doing so busts the provider prompt-cache
-		// prefix and re-bills the whole suffix on metered providers.
-		const { session, contexts } = newSession(async toolNames => `tools:${toolNames.join(",")}`, {
-			xdev: createTestXdevState(),
-			responses: [{ content: ["ok"] }, { content: ["ok"] }],
-			initialMessages: [priorNotice],
+		{ prefixBound: true, inFlight: false },
+		{ prefixBound: true, inFlight: true },
+		{ prefixBound: false, inFlight: false },
+	])("withdraws a judge-gated find (%o)", async ({ prefixBound, inFlight }) => {
+		let findAllowed = true;
+		const reject = async () => {
+			findAllowed = false;
+			await session.reconcileBuiltinTools({ refreshPrompt: false });
+		};
+		const { session, systemPrompts, toolRegistry, isToolActive } = newSession({
+			// In flight: the rejection lands after the first request captured its prompt, before its reply.
+			responses: [
+				async () => {
+					if (inFlight) await reject();
+					return { content: ["ok"] };
+				},
+				{ content: ["ok"] },
+			],
+			prefixBound,
+			extraTools: [basicTool("find", "Find"), basicTool("glob", "Glob")],
+			// What `sdk.ts` does once the judge role rejects the account under `find.enabled: auto`.
+			reconcileSettingsGatedTools: async () => {
+				const removed = findAllowed || !toolRegistry.delete("find") ? [] : ["find"];
+				return { added: [], removed, toolCommands: undefined };
+			},
 		});
-		const search = createMcpCustomTool("mcp__nucleus_search", "nucleus", "search", "Search nucleus");
-		const fetch = createMcpCustomTool("mcp__nucleus_fetch", "nucleus", "fetch", "Fetch nucleus");
+		const glob = new GlobTool({
+			cwd: process.cwd(),
+			hasUI: false,
+			settings: session.settings,
+			getSessionFile: () => null,
+			isToolActive,
+			get findHintVisible() {
+				return session.getFindHintVisible();
+			},
+		} as ToolSession);
+		toolRegistry.set("glob", glob as AgentTool);
+		await session.setActiveToolsByName(session.getActiveToolNames());
+		const boundDescription = glob.description;
+		expect(boundDescription).toContain(FIND_HINT);
+		await session.prompt("hi");
 
-		// The already-announced device reconnects: no new notice is spliced in.
-		await session.refreshMCPTools([search]);
-		await session.prompt("hello");
-		const afterReconnect = session.agent.state.messages.filter(
-			message => message.role === "custom" && message.customType === "xdev-mount-notice",
-		);
-		expect(afterReconnect).toHaveLength(1);
-		expect(mountNoticesIn(contexts[0])).toHaveLength(1); // only the pre-existing history notice
-
-		// A genuinely new device still announces, and only for itself.
-		await session.refreshMCPTools([search, fetch]);
+		if (!inFlight) await reject();
 		await session.prompt("again");
-		const afterNewDevice = session.agent.state.messages.filter(
-			(message): message is CustomMessage => message.role === "custom" && message.customType === "xdev-mount-notice",
-		);
-		expect(afterNewDevice).toHaveLength(2);
-		const fetchNotice = afterNewDevice[1];
-		const fetchText = typeof fetchNotice.content === "string" ? fetchNotice.content : "";
-		expect(fetchText).toContain("xd://mcp__nucleus_fetch");
-		expect(fetchText).not.toContain("xd://mcp__nucleus_search");
+
+		expect(session.getActiveToolNames()).not.toContain("find");
+		if (prefixBound) {
+			// Bound signed thinking survives only if the prefix keeps its bytes.
+			expect(systemPrompts[1]).toEqual(systemPrompts[0]);
+			expect(glob.description).toBe(boundDescription);
+		} else {
+			expect(systemPrompts[1]?.join("\n")).not.toContain("find");
+			expect(glob.description).not.toContain(FIND_HINT);
+		}
 	});
 
-	it("does not re-list catalog devices in a mount notice when the rebuild exposes them (#7139)", async () => {
-		const { session, contexts } = newSession(async toolNames => `tools:${toolNames.join(",")}`, {
-			xdev: createTestXdevState(),
-			responses: [{ content: ["ok"] }, { content: ["ok"] }],
-			exposeXdevCatalog: true,
+	it("rebuilds the prompt after a first request a model-call gate refused before sending", async () => {
+		const { session, systemPrompts, toolRegistry } = newSession({
+			responses: 1,
+			prefixBound: true,
+			extraTools: [basicTool("find", "Find")],
+			reconcileSettingsGatedTools: async () => ({
+				added: [],
+				removed: toolRegistry.delete("find") ? ["find"] : [],
+				toolCommands: undefined,
+			}),
 		});
-		const search = createMcpCustomTool("mcp__nucleus_search", "nucleus", "search", "Search nucleus");
-		const fetch = createMcpCustomTool("mcp__nucleus_fetch", "nucleus", "fetch", "Fetch nucleus");
-
-		// Fresh deferred-discovery session: the post-refresh rebuild renders the
-		// mounted catalog into the base prompt, so a same-turn mount notice would
-		// duplicate the whole catalog verbatim before the first user turn.
-		await session.refreshMCPTools([search]);
+		await session.setActiveToolsByName(session.getActiveToolNames());
+		session.agent.setBeforeModelCall(() => ({ stop: true }));
 		await session.prompt("hi");
-		expect(session.systemPrompt.join("\n")).toContain("mcp__nucleus_search");
-		expect(
-			session.agent.state.messages.filter(m => m.role === "custom" && m.customType === "xdev-mount-notice"),
-		).toHaveLength(0);
+		session.agent.setBeforeModelCall(undefined);
+
+		await session.reconcileBuiltinTools({ refreshPrompt: false });
+		await session.prompt("again");
+
+		// Nothing was sent, so no signed thinking is bound to the prompt that listed `find`.
+		expect(systemPrompts.at(-1)?.join("\n")).not.toContain("find");
+	});
+
+	it.each([false, true])(
+		"delivers a pending mount despite a maintenance rebuild (before_agent_start override: %p)",
+		async override => {
+			const replacementPrompt = ["extension replacement"];
+			const { session, contexts, systemPrompts } = newSession({
+				toolCommands: true,
+				responses: 2,
+				exposeToolCommandCatalog: true,
+				beforeAgentStartSystemPrompt: override ? replacementPrompt : undefined,
+			});
+			await session.refreshMCPTools([SEARCH]);
+			// Maintenance rebuilds the catalog after the preview, advancing its revision.
+			const maintenance = duringMaintenance(() => session.refreshBaseSystemPrompt());
+			await session.prompt("first");
+			expect(maintenance).toHaveBeenCalledTimes(1);
+			if (override) {
+				// The override hides the rebuilt catalog, so the notice is the only channel and must not be deferred (#7139).
+				expect(systemPrompts[0]).toEqual(replacementPrompt);
+				expectOneNotice(contexts[0], [SEARCH.name]);
+				return;
+			}
+			expect(systemPrompts[0]?.join("\n")).toContain(SEARCH.name);
+			expect(mountNoticesIn(contexts[0])).toHaveLength(0);
+			// The model learned the tool from the base prompt, so unmounting must announce, not cancel the stale add.
+			await session.refreshMCPTools([]);
+			await session.prompt("second");
+			expectOneNotice(contexts[1], ["Unavailable; invocations fail:", SEARCH.name]);
+		},
+	);
+
+	it("sends no mount notice for commands a before_agent_start override keeps from the base catalog", async () => {
+		const { session, contexts, systemPrompts } = newSession({
+			toolCommands: true,
+			responses: 1,
+			exposeToolCommandCatalog: true,
+			beforeAgentStartSystemPrompt: base => [...base, "extension policy"],
+		});
+		await session.refreshMCPTools([SEARCH]);
+		await session.prompt("first");
+		// The appended override still ships the catalog; repeating it as a notice doubles its tokens (#21168).
+		expect(systemPrompts[0]?.at(-1)).toBe("extension policy");
+		expect(systemPrompts[0]?.join("\n")).toContain(SEARCH.name);
 		expect(mountNoticesIn(contexts[0])).toHaveLength(0);
-
-		// A later device the next rebuild also exposes stays notice-free too.
-		await session.refreshMCPTools([search, fetch]);
-		await session.prompt("again");
-		expect(session.systemPrompt.join("\n")).toContain("mcp__nucleus_fetch");
-		expect(
-			session.agent.state.messages.filter(m => m.role === "custom" && m.customType === "xdev-mount-notice"),
-		).toHaveLength(0);
 	});
 
-	it("announces an unmount after a maintenance rebuild delivered the pending addition", async () => {
-		const { session, contexts, systemPrompts } = newSession(async toolNames => `tools:${toolNames.join(",")}`, {
-			xdev: createTestXdevState(),
-			responses: [{ content: ["ok"] }, { content: ["ok"] }],
-			exposeXdevCatalog: true,
+	it("sends no mount notice when a before_agent_start override rewrites only blocks after the catalog's", async () => {
+		const { session, contexts, systemPrompts } = newSession({
+			toolCommands: true,
+			responses: 1,
+			exposeToolCommandCatalog: true,
+			beforeAgentStartSystemPrompt: base => [base[0], ...base.slice(1).map(() => "rewritten"), "extension policy"],
 		});
-		const search = createMcpCustomTool("mcp__nucleus_search", "nucleus", "search", "Search nucleus");
-		await session.refreshMCPTools([search]);
-
-		// The pending addition is previewed, then maintenance rebuilds the base
-		// catalog before delivery. The rebuild carries the device to the provider
-		// but invalidates the preview revision.
-		const rebuildDuringMaintenance = vi
-			.spyOn(SessionMaintenance.prototype, "runPrePromptCompactionIfNeeded")
-			.mockImplementationOnce(async () => {
-				await session.refreshBaseSystemPrompt();
-			});
+		await session.refreshMCPTools([SEARCH]);
 		await session.prompt("first");
-		expect(rebuildDuringMaintenance).toHaveBeenCalledTimes(1);
-		expect(systemPrompts[0]?.join("\n")).toContain("mcp__nucleus_search");
-		expect(mountNoticesIn(contexts[0] ?? [])).toHaveLength(0);
-		rebuildDuringMaintenance.mockRestore();
-
-		// Since the model learned the device from the delivered base, a subsequent
-		// unmount must produce a removal notice rather than cancelling the stale
-		// pending addition as though it had never been announced.
-		await session.refreshMCPTools([]);
-		await session.prompt("second");
-		const notices = mountNoticesIn(contexts[1] ?? []);
-		expect(notices).toHaveLength(1);
-		expect(notices[0]).toContain("Unmounted; writes fail:");
-		expect(notices[0]).toContain("xd://mcp__nucleus_search");
+		expect(systemPrompts[0]?.[0]).toContain(SEARCH.name);
+		expect(mountNoticesIn(contexts[0])).toHaveLength(0);
 	});
 
-	it("keeps the mount notice when before_agent_start replaces the catalog prompt (#7139)", async () => {
-		const replacementPrompt = ["extension replacement"];
-		const { session, contexts, systemPrompts } = newSession(async toolNames => `tools:${toolNames.join(",")}`, {
-			xdev: createTestXdevState(),
-			responses: [{ content: ["ok"] }],
-			exposeXdevCatalog: true,
-			beforeAgentStartSystemPrompt: replacementPrompt,
-		});
-		const search = createMcpCustomTool("mcp__nucleus_search", "nucleus", "search", "Search nucleus");
-
-		// The base prompt rebuild exposes the device, but the per-turn extension
-		// replaces that prompt before the provider call. A second rebuild during
-		// maintenance advances the internal catalog revision, yet remains hidden by
-		// the same override and leaves the budgeted notice byte-identical. That
-		// notice is the only channel making the newly mounted device visible on this
-		// turn, so the revision change alone must not defer it.
-		await session.refreshMCPTools([search]);
-		const hiddenRebuild = vi
-			.spyOn(SessionMaintenance.prototype, "runPrePromptCompactionIfNeeded")
-			.mockImplementationOnce(async () => {
-				await session.refreshBaseSystemPrompt();
+	it.each([
+		["keeps", (base: string[]) => [...base, "extension policy"], 0],
+		["rewrites", (base: string[]) => [base[0]!, ...base.slice(1).map(() => "rewritten")], 1],
+	])(
+		"announces a routed command only when a before_agent_start override %s the route block",
+		async (_shape, override, notices) => {
+			const { session, contexts } = newSession({
+				toolCommands: true,
+				responses: 1,
+				appendBlock: "mcp routes",
+				beforeAgentStartSystemPrompt: override,
 			});
-		await session.prompt("hi");
+			await session.refreshMCPTools([SEARCH]);
+			await session.prompt("first");
+			expect(mountNoticesIn(contexts[0])).toHaveLength(notices);
+		},
+	);
 
-		expect(hiddenRebuild).toHaveBeenCalledTimes(1);
-		expect(systemPrompts[0]).toEqual(replacementPrompt);
-		const notices = mountNoticesIn(contexts[0]);
-		expect(notices).toHaveLength(1);
-		expect(notices[0]).toContain("xd://mcp__nucleus_search");
-	});
-
-	it("does not emit an unmount notice for a catalog device unmounted before delivery (#7139)", async () => {
-		const { session } = newSession(async toolNames => `tools:${toolNames.join(",")}`, {
-			xdev: createTestXdevState(),
-			responses: [{ content: ["ok"] }],
-			exposeXdevCatalog: true,
+	it("seeds announced tool commands from resumed history, resets them on /new, and keeps queued ones across a branch", async () => {
+		const prior: AgentMessage = {
+			role: "custom",
+			customType: NOTICE,
+			content: "Tool command inventory changed.\n\n- `mcp__nucleus_search`",
+			details: { added: [SEARCH.name], removed: ["mcp__retired"] },
+			attribution: "agent",
+			display: false,
+			timestamp: 1,
+		};
+		const { session, contexts, toolCommands } = newSession({
+			toolCommands: true,
+			responses: 4,
+			inlineDocs: true,
+			initialMessages: [prior],
 		});
-		const search = createMcpCustomTool("mcp__nucleus_search", "nucleus", "search", "Search nucleus");
-
-		// Deferred discovery mounts the device, then the server disconnects before
-		// the first user prompt is ever sent. Because the pending add is only marked
-		// announced at delivery, the unmount coalesces it away — the model, which
-		// never saw a request carrying the device, must not receive a "No longer
-		// mounted" notice for it.
-		await session.refreshMCPTools([search]);
-		await session.refreshMCPTools([]);
-		await session.prompt("hi");
-		expect(
-			session.agent.state.messages.filter(m => m.role === "custom" && m.customType === "xdev-mount-notice"),
-		).toHaveLength(0);
-	});
-
-	it("re-announces a device after the transcript is replaced by /new", async () => {
-		const xdev = createTestXdevState();
-		const { session } = newSession(async toolNames => `tools:${toolNames.join(",")}`, {
-			xdev,
-			responses: [{ content: ["ok"] }, { content: ["ok"] }],
-		});
-		const search = createMcpCustomTool("mcp__nucleus_search", "nucleus", "search", "Search nucleus");
-
-		// Announce the device in the original transcript.
-		await session.refreshMCPTools([search]);
+		const noticeTexts = () => noticeMessages(session).map(notice => textOf(notice.content));
+		// Re-splicing a redundant notice after resume busts the provider prompt-cache prefix.
+		await session.refreshMCPTools([SEARCH]);
 		await session.prompt("hello");
-		expect(
-			session.agent.state.messages.filter(
-				message => message.role === "custom" && message.customType === "xdev-mount-notice",
-			),
-		).toHaveLength(1);
+		expect(noticeMessages(session)).toEqual([prior]);
+		expect(mountNoticesIn(contexts[0])).toHaveLength(1);
+		// A genuinely new tool still announces, and only for itself.
+		await session.refreshMCPTools([SEARCH, FETCH]);
+		await session.prompt("again");
+		expect(noticeTexts()).toHaveLength(2);
+		expect(noticeTexts()[1]).toContain(FETCH.name);
+		expect(noticeTexts()[1]).not.toContain(SEARCH.name);
 
-		// /new swaps in a fresh transcript that no longer carries the notice. A
-		// resume/reconnect rebuilds the mount set from scratch, so model the device
-		// dropping out across the boundary.
+		// A resume/reconnect rebuilds the mount set; the announced baseline resets with the transcript.
 		await session.newSession();
-		xdev.mountedNames.clear();
-
-		// The same device reconnects into the new transcript: because the announced
-		// baseline was reset with the transcript, it must announce again (otherwise
-		// the new conversation never learns the device is available).
-		await session.refreshMCPTools([search]);
+		toolCommands!.mountedNames.clear();
+		await session.refreshMCPTools([SEARCH]);
 		await session.prompt("world");
-		const newTranscriptNotices = session.agent.state.messages.filter(
-			(message): message is CustomMessage => message.role === "custom" && message.customType === "xdev-mount-notice",
-		);
-		expect(newTranscriptNotices).toHaveLength(1);
-		const text = typeof newTranscriptNotices[0].content === "string" ? newTranscriptNotices[0].content : "";
-		expect(text).toContain("xd://mcp__nucleus_search");
+		expect(noticeTexts()).toEqual([expect.stringContaining(SEARCH.name)]);
+
+		// `branch()` does not rebuild the base prompt, so the queued delta is the only channel.
+		await session.refreshMCPTools([SEARCH, FETCH]);
+		await session.branch(session.getUserMessagesForBranching().at(-1)!.entryId);
+		await session.prompt("branched");
+		expect(noticeTexts().at(-1)).toContain(FETCH.name);
 	});
 
-	it("preserves an undelivered mount notice across a branch that does not rebuild the prompt", async () => {
-		const { session } = newSession(async toolNames => `tools:${toolNames.join(",")}`, {
-			xdev: createTestXdevState(),
-			responses: [{ content: ["ok"] }, { content: ["ok"] }],
-		});
-		session.subscribe(() => {});
-		const search = createMcpCustomTool("mcp__nucleus_search", "nucleus", "search", "Search nucleus");
-
-		// A user turn establishes a branch point.
-		await session.prompt("first");
-		// The device mounts but the user branches before the next prompt consumes
-		// its queued notice. `branch()` does not rebuild the base system prompt, so
-		// the delta is the only channel that can tell the branched transcript the
-		// device exists.
-		await session.refreshMCPTools([search]);
-		const branchable = session.getUserMessagesForBranching();
-		expect(branchable.length).toBeGreaterThan(0);
-		await session.branch(branchable[0].entryId);
-
-		await session.prompt("second");
-		const notices = session.agent.state.messages.filter(
-			(message): message is CustomMessage => message.role === "custom" && message.customType === "xdev-mount-notice",
-		);
-		expect(notices).toHaveLength(1);
-		const text = typeof notices[0].content === "string" ? notices[0].content : "";
-		expect(text).toContain("xd://mcp__nucleus_search");
-	});
-
-	it("keeps xd:// mount deltas model-visible without rendering them during quiet startup", async () => {
-		const { session, contexts } = newSession(async toolNames => `tools:${toolNames.join(",")}`, {
-			xdev: createTestXdevState(),
-			responses: [{ content: ["ok"] }],
-		});
-		cfgStartupQuiet.set(session.settings, true);
+	function captureToolCommandNotices(session: AgentSession): string[] {
 		const notices: string[] = [];
 		session.subscribe(event => {
-			if (event.type === "notice" && event.source === "xdev") notices.push(event.message);
+			if (event.type === "notice" && event.source === "toolCommands") notices.push(event.message);
 		});
+		return notices;
+	}
 
-		const search = createMcpCustomTool("mcp__nucleus_search", "nucleus", "search", "Search nucleus");
-		await session.refreshMCPTools([search]);
+	it.each([
+		["quiet startup", cfgStartupQuiet, true],
+		["tools.commandNotices off", cfgToolsCommandNotices, false],
+	] as const)("keeps mount deltas model-visible without rendering them under %s", async (_label, setting, value) => {
+		const { session, contexts } = newSession({ toolCommands: true, responses: 1, inlineDocs: true });
+		setting.set(session.settings, value);
+		const notices = captureToolCommandNotices(session);
 
+		await session.refreshMCPTools([SEARCH]);
 		expect(notices).toEqual([]);
 		await session.prompt("hello");
-		const delivered = mountNoticesIn(contexts[0]);
-		expect(delivered).toHaveLength(1);
-		expect(delivered[0]).toContain("xd://mcp__nucleus_search");
-	});
-	it("keeps device-only write access until a full-write activation commits", async () => {
-		let blockRebuild = false;
-		const rebuildStarted = Promise.withResolvers<void>();
-		const releaseRebuild = Promise.withResolvers<void>();
-		const { session, isDeviceOnlyWrite, isPendingFullWriteDescription } = newSession(
-			async toolNames => {
-				if (blockRebuild) {
-					rebuildStarted.resolve();
-					await releaseRebuild.promise;
-				}
-				return `tools:${toolNames.join(",")}`;
-			},
-			{ xdev: createTestXdevState(), deviceOnlyWrite: true },
-		);
-
-		blockRebuild = true;
-		const activation = session.setActiveToolsByName(["read", "write"]);
-		try {
-			await rebuildStarted.promise;
-			expect(isDeviceOnlyWrite()).toBe(true);
-			expect(isPendingFullWriteDescription()).toBe(true);
-		} finally {
-			releaseRebuild.resolve();
-		}
-		await activation;
-
-		expect(isDeviceOnlyWrite()).toBe(false);
-		expect(isPendingFullWriteDescription()).toBe(false);
+		expectOneNotice(contexts[0], [SEARCH.name]);
 	});
 
-	it("restores device-only write access when a full-write prompt rebuild fails", async () => {
-		let failRebuild = false;
-		const { session, isDeviceOnlyWrite } = newSession(
-			async toolNames => {
-				if (failRebuild) throw new Error("rebuild failed");
-				return `tools:${toolNames.join(",")}`;
-			},
-			{ xdev: createTestXdevState(), deviceOnlyWrite: true },
-		);
-		expect(isDeviceOnlyWrite()).toBe(true);
-		const activeBefore = session.getActiveToolNames();
+	it("keeps a startup MCP server's first mounts model-visible without rendering them", async () => {
+		const { session, contexts, toolRegistry } = newSession({ toolCommands: true, responses: 1, inlineDocs: true });
+		cfgToolsCommandNotices.set(session.settings, true);
+		const notices = captureToolCommandNotices(session);
 
-		failRebuild = true;
-		await expect(session.setActiveToolsByName(["read", "write"])).rejects.toThrow("rebuild failed");
+		// The startup connect's own "MCP finished" line reports the servers, so a mount list is noise.
+		let nucleusStarting = true;
+		session.setMCPStartupMounts(name => nucleusStarting && name.startsWith("mcp__nucleus_"));
+		await session.refreshMCPTools([SEARCH]);
+		expect(notices).toEqual([]);
+		// Non-MCP tool commands and tools of servers not starting are changes the user sees.
+		const catalog = discoverable("catalog_lookup", "Catalog Lookup");
+		toolRegistry.set(catalog.name, catalog);
+		await session.setActiveToolPresentation(["read", "bash", SEARCH.name, catalog.name], [SEARCH.name, catalog.name]);
+		const lookup = mcp("lookup", "Look up atlas", "atlas");
+		await session.refreshMCPTools([SEARCH, lookup]);
+		expect(notices).toEqual(["Tool commands: added catalog_lookup", "Tool commands: added mcp__atlas_lookup"]);
+		await session.prompt("hello");
+		expectOneNotice(contexts[0], [SEARCH.name]);
 
-		expect(isDeviceOnlyWrite()).toBe(true);
-		expect(session.getActiveToolNames()).toEqual(activeBefore);
+		// Once nucleus is past its startup, its later mounts are changes too.
+		nucleusStarting = false;
+		await session.refreshMCPTools([SEARCH, lookup, FETCH]);
+		expect(notices.at(-1)).toBe("Tool commands: added mcp__nucleus_fetch");
 	});
 
-	it("restores full write mode when transport reactivation fails", async () => {
-		let failRebuild = false;
-		const { session, isDeviceOnlyWrite } = newSession(
-			async toolNames => {
-				if (failRebuild) throw new Error("rebuild failed");
-				return `tools:${toolNames.join(",")}`;
-			},
-			{ xdev: createTestXdevState() },
-		);
-		await session.setActiveToolsByName(["read"]);
-		expect(isDeviceOnlyWrite()).toBe(false);
-		const activeBefore = session.getActiveToolNames();
+	it("updates live active-tool predicates before rebuilding and restores them when the rebuild fails", async () => {
+		const gate = rebuildGate(false);
+		const { session, toolRegistry, isToolActive } = newSession({
+			toolCommands: true,
+			extraTools: [basicTool("grep", "Grep")],
+			rebuild: async (toolNames, tools) => `${await gate.rebuild(toolNames)}|${tools.get("bash")?.description}`,
+		});
+		Object.defineProperty(toolRegistry.get("bash"), "description", {
+			get: () => (isToolActive("grep") ? "bash sees grep" : "bash hides grep"),
+		});
+		await session.setActiveToolsByName(["read", "bash"]);
+		expect(session.agent.state.systemPrompt).toEqual(["tools:read,bash|bash hides grep"]);
 
-		session.setPlanModeState({ enabled: true, planFilePath: "local://PLAN.md" });
-		failRebuild = true;
-		await expect(session.setActiveToolsByName(["read", "write"])).rejects.toThrow("rebuild failed");
-
-		expect(isDeviceOnlyWrite()).toBe(false);
-		expect(session.getActiveToolNames()).toEqual(activeBefore);
-	});
-
-	it("revokes the active write predicate during rebuild and restores it on failure", async () => {
-		let blockRebuild = false;
-		const rebuildStarted = Promise.withResolvers<void>();
-		const releaseRebuild = Promise.withResolvers<void>();
-		const { session, isToolActive } = newSession(
-			async toolNames => {
-				if (blockRebuild) {
-					rebuildStarted.resolve();
-					await releaseRebuild.promise;
-					throw new Error("rebuild failed");
-				}
-				return `tools:${toolNames.join(",")}`;
-			},
-			{ xdev: createTestXdevState() },
-		);
-		expect(isToolActive("write")).toBe(true);
-
-		blockRebuild = true;
+		gate.arm(new Error("rebuild failed"));
 		const deactivation = session.setActiveToolsByName(["read"]);
 		try {
-			await rebuildStarted.promise;
-			expect(isToolActive("write")).toBe(false);
-			expect(session.getActiveToolNames()).toContain("write");
+			await gate.started();
+			expect(isToolActive("bash")).toBe(false);
+			expect(session.getActiveToolNames()).toContain("bash");
 		} finally {
-			releaseRebuild.resolve();
+			gate.release();
 		}
 		await expect(deactivation).rejects.toThrow("rebuild failed");
-
-		expect(isToolActive("write")).toBe(true);
-		expect(session.getActiveToolNames()).toContain("write");
+		expect(isToolActive("bash")).toBe(true);
+		expect(session.getActiveToolNames()).toContain("bash");
 	});
 
-	it("does not register write while rolling back a direct-tool rebuild failure", async () => {
-		let failRebuild = true;
-		const xdevState = createTestXdevState();
-		const { session } = newSession(
-			async toolNames => {
-				if (failRebuild) throw new Error("rebuild failed");
-				return `tools:${toolNames.join(",")}`;
-			},
-			{ xdev: xdevState, lazyWrite: true },
-		);
-		const search = createMcpCustomTool("mcp__nucleus_search", "nucleus", "search", "Search nucleus");
-		const activeBefore = session.getActiveToolNames();
-		const mountedBefore = session.getMountedXdevToolNames();
-
-		await expect(session.refreshMCPTools([search])).rejects.toThrow("rebuild failed");
-
-		expect(session.getActiveToolNames()).toEqual(activeBefore);
-		expect(session.getMountedXdevToolNames()).toEqual(mountedBefore);
-		expect(session.getToolByName("write")).toBeUndefined();
-		expect(session.hasBuiltInTool("write")).toBe(false);
-
-		failRebuild = false;
-		await session.refreshMCPTools([search]);
-		expect(session.getActiveToolNames()).toContain(search.name);
-		expect(session.getActiveToolNames()).not.toContain("write");
-		expect(session.getMountedXdevToolNames()).not.toContain(search.name);
-	});
-
-	it("rolls back MCP catalog replacement when prompt rebuild fails", async () => {
+	it("rolls back MCP and RPC catalog replacements when the prompt rebuild fails", async () => {
 		let failRebuild = false;
-		const xdevState = createTestXdevState();
-		const { session } = newSession(
-			async toolNames => {
+		const { session } = newSession({
+			toolCommands: true,
+			rebuild: toolNames => {
 				if (failRebuild) throw new Error("rebuild failed");
 				return `tools:${toolNames.join(",")}`;
 			},
-			{ xdev: xdevState },
-		);
-		const oldTool = createMcpCustomTool("mcp__nucleus_old", "nucleus", "old", "Old tool");
-		const newTool = createMcpCustomTool("mcp__nucleus_new", "nucleus", "new", "New tool");
-		await session.refreshMCPTools([oldTool]);
-		failRebuild = true;
-
-		await expect(session.refreshMCPTools([newTool])).rejects.toThrow("rebuild failed");
-		expect(session.getToolByName(oldTool.name)).toBeDefined();
-		expect(session.getToolByName(newTool.name)).toBeUndefined();
-		expect(session.getMountedXdevToolNames()).toContain(oldTool.name);
-
-		failRebuild = false;
-		await session.refreshMCPTools([newTool]);
-		expect(session.getToolByName(oldTool.name)).toBeUndefined();
-		expect(session.getToolByName(newTool.name)).toBeDefined();
-		expect(session.getMountedXdevToolNames()).toContain(newTool.name);
-	});
-
-	it("rolls back RPC catalog replacement when prompt rebuild fails", async () => {
-		let failRebuild = false;
-		const xdevState = createTestXdevState();
-		const { session } = newSession(
-			async toolNames => {
-				if (failRebuild) throw new Error("rebuild failed");
-				return `tools:${toolNames.join(",")}`;
-			},
-			{ xdev: xdevState },
-		);
-		// Non-discoverable RPC tools stay active top-level, so replacing the catalog
-		// (old → new) changes the rebuild signature on its own — the replacement
-		// itself must trigger the failing rebuild that gets rolled back.
-		const oldTool = createBasicTool("rpc_old", "RPC Old");
-		const newTool = createBasicTool("rpc_new", "RPC New");
-		await session.refreshRpcHostTools([oldTool]);
-		failRebuild = true;
-
-		await expect(session.refreshRpcHostTools([newTool])).rejects.toThrow("rebuild failed");
-		expect(session.getToolByName(oldTool.name)).toBeDefined();
-		expect(session.getToolByName(newTool.name)).toBeUndefined();
-		expect(session.getActiveToolNames()).toContain(oldTool.name);
-		expect(session.getActiveToolNames()).not.toContain(newTool.name);
-
-		failRebuild = false;
-		await session.refreshRpcHostTools([newTool]);
-		expect(session.getToolByName(oldTool.name)).toBeUndefined();
-		expect(session.getToolByName(newTool.name)).toBeDefined();
-		expect(session.getActiveToolNames()).toContain(newTool.name);
-	});
-
-	it("keeps mixed-case plugin devices mounted when MCP tools refresh", async () => {
-		const xdevState = createTestXdevState();
-		const { session, toolRegistry } = newSession(async toolNames => `tools:${toolNames.join(",")}`, {
-			xdev: xdevState,
 		});
-		const pluginTool = { ...createBasicTool("CaseAdd", "Case Add"), loadMode: "discoverable" as const };
-		toolRegistry.set(pluginTool.name, pluginTool);
-		xdevState.mountedNames.add(pluginTool.name);
+		// Non-discoverable RPC tools stay active top-level, so the replacement alone changes the signature.
+		const replace = async (version: string) => {
+			await session.refreshMCPTools([mcp(version)]);
+			await session.refreshRpcHostTools([basicTool(`rpc_${version}`, `RPC ${version}`)]);
+		};
+		const names = ["mcp__nucleus_old", "rpc_old", "mcp__nucleus_new", "rpc_new"];
+		const [mcpOld, rpcOld, mcpNew, rpcNew] = names;
+		const surface = () => ({
+			registered: names.filter(name => session.getToolByName(name)),
+			mounted: session.getMountedToolCommandNames().filter(name => names.includes(name)),
+			active: session.getActiveToolNames().filter(name => name.startsWith("rpc_")),
+		});
+		await replace("old");
+		failRebuild = true;
+		await expect(session.refreshMCPTools([mcp("new")])).rejects.toThrow("rebuild failed");
+		await expect(session.refreshRpcHostTools([basicTool(rpcNew!, "RPC new")])).rejects.toThrow("rebuild failed");
+		expect(surface()).toEqual({ registered: [mcpOld, rpcOld], mounted: [mcpOld], active: [rpcOld] });
 
-		await session.refreshMCPTools([
-			createMcpCustomTool("mcp__nucleus_search", "nucleus", "search", "Search nucleus"),
-		]);
-
-		expect(session.getMountedXdevToolNames()).toContain("CaseAdd");
-		expect(session.getToolByName("CaseAdd")).toBeDefined();
+		failRebuild = false;
+		await replace("new");
+		expect(surface()).toEqual({ registered: [mcpNew, rpcNew], mounted: [mcpNew], active: [rpcNew] });
 	});
 
-	it("rebuilds when an RPC host read tool gains skill URI capability", async () => {
-		// `readsSkillUris` drives skill catalog/URI guidance, so a same-name
-		// replacement that flips it must change the rebuild signature even when
-		// name, label, description, and wire name are identical.
-		let rebuildCount = 0;
-		const xdevState = createTestXdevState();
-		const { session } = newSession(
-			async toolNames => {
-				rebuildCount++;
-				return `tools:${toolNames.join(",")}`;
-			},
-			{ xdev: xdevState },
-		);
-		const plainRead = createBasicTool("rpc_read", "RPC Read");
-		const capableRead = { ...createBasicTool("rpc_read", "RPC Read"), readsSkillUris: true } as AgentTool;
-
-		await session.refreshRpcHostTools([plainRead]);
-		expect(rebuildCount).toBe(1);
-
-		await session.refreshRpcHostTools([capableRead]);
-		expect(rebuildCount).toBe(2);
+	it("rebuilds when a direct or mounted RPC reader gains skill URI capability", async () => {
+		// `readsSkillUris` drives skill catalog/URI guidance, even for discoverable tools mounted as commands.
+		const { session, rebuilds } = newSession({ toolCommands: true });
+		for (const plain of [basicTool("rpc_read", "RPC Read"), discoverable("rpc_reader", "RPC Reader")]) {
+			await session.refreshRpcHostTools([plain]);
+			const before = rebuilds();
+			await session.refreshRpcHostTools([{ ...plain, readsSkillUris: true } as AgentTool]);
+			expect(rebuilds()).toBeGreaterThan(before);
+		}
+		expect(session.getMountedToolCommandNames()).toContain("rpc_reader");
 	});
 
-	it("rebuilds when a mounted RPC reader gains skill URI capability", async () => {
-		// Discoverable non-builtins mount under xd:// instead of staying direct:
-		// the same-name capability flip must still change the rebuild signature.
-		let rebuildCount = 0;
-		const xdevState = createTestXdevState();
-		const { session } = newSession(
-			async toolNames => {
-				rebuildCount++;
-				return `tools:${toolNames.join(",")}`;
+	it("skips prompt rebuild on a no-op reconcileBuiltinTools while still rebuilding when live tool metadata changes", async () => {
+		let mode = "hashline";
+		const editTool = basicTool("edit", "Edit");
+		Object.defineProperty(editTool, "description", { get: () => `edit:${mode}` });
+		const { session, rebuilds, systemPrompts } = newSession({
+			responses: 3,
+			prefixBound: true,
+			extraTools: [editTool],
+			rebuild: (toolNames, tools) => `tools:${toolNames.join(",")}|${tools.get("edit")?.description ?? ""}`,
+			reconcileSettingsGatedTools: async () => ({ added: [], removed: [], toolCommands: undefined }),
+		});
+
+		await session.setActiveToolsByName(session.getActiveToolNames());
+		await session.prompt("turn 1");
+		const rebuildsAfterTurn1 = rebuilds();
+
+		// A no-op settings-gated reconcile (e.g. raising task.maxRecursionDepth from 1 to 2 at depth 0)
+		// leaves the tool roster and metadata unchanged, so it must not rebuild the cached prompt prefix.
+		await session.reconcileBuiltinTools();
+		expect(rebuilds()).toBe(rebuildsAfterTurn1);
+		await session.prompt("turn 2");
+		expect(systemPrompts[1]).toEqual(systemPrompts[0]);
+
+		// Changing live tool metadata (e.g. edit.mode or eval.py) with an empty add/remove delta
+		// still rebuilds on an explicit reconcile even when the transcript is prefix-bound.
+		mode = "patch";
+		await session.reconcileBuiltinTools();
+		expect(rebuilds()).toBe(rebuildsAfterTurn1 + 1);
+		await session.prompt("turn 3");
+		expect(systemPrompts[2]).toEqual([expect.stringContaining("edit:patch")]);
+	});
+
+	it("re-renders the catalog against the metadata a rebuild rendered, not what it read before rendering", async () => {
+		let timeout = 30;
+		const probe = basicTool("probe", "Probe");
+		Object.defineProperty(probe, "description", { get: () => `probe timeout=${timeout}` });
+		const { session, rebuilds } = newSession({
+			extraTools: [probe],
+			toolCatalog: true,
+			// A setting flips while the prompt renders, as a settings write landing mid-rebuild.
+			rebuild: names => {
+				timeout = 60;
+				return `tools:${names.join(",")}`;
 			},
-			{ xdev: xdevState },
-		);
-		const plainReader = { ...createBasicTool("rpc_reader", "RPC Reader"), loadMode: "discoverable" as const };
-		const capableReader = { ...plainReader, readsSkillUris: true } as AgentTool;
+		});
+		await session.refreshBaseSystemPrompt();
+		expect(rebuilds()).toBe(1);
 
-		await session.refreshRpcHostTools([plainReader]);
-		expect(session.getMountedXdevToolNames()).toContain("rpc_reader");
-		const mountedRebuilds = rebuildCount;
+		// Reverted before the queued catalog check runs: the committed catalog still shows 60.
+		timeout = 30;
+		await session.refreshToolCatalog();
+		expect(rebuilds()).toBe(2);
 
-		await session.refreshRpcHostTools([capableReader]);
-		expect(session.getMountedXdevToolNames()).toContain("rpc_reader");
-		expect(rebuildCount).toBeGreaterThan(mountedRebuilds);
+		// The re-render committed what it rendered; nothing changed since.
+		await session.refreshToolCatalog();
+		expect(rebuilds()).toBe(2);
+	});
+
+	it("preserves prefix-bound freezing for later implicit changes after a startup no-op reconcileBuiltinTools", async () => {
+		let findAllowed = true;
+		const { session, rebuilds, systemPrompts, toolRegistry } = newSession({
+			responses: 2,
+			prefixBound: true,
+			extraTools: [basicTool("find", "Find")],
+			reconcileSettingsGatedTools: async () => {
+				const removed = findAllowed || !toolRegistry.delete("find") ? [] : ["find"];
+				return { added: [], removed, toolCommands: undefined };
+			},
+		});
+
+		// No prior apply occurred; a startup no-op reconcile skips rebuilding and adopts the startup signature.
+		await session.reconcileBuiltinTools();
+		expect(rebuilds()).toBe(0);
+
+		await session.prompt("turn 1");
+		expect(rebuilds()).toBe(0);
+
+		// After a prefix-bound reply, an implicit roster change must freeze the prompt rather than rebuilding.
+		findAllowed = false;
+		await session.reconcileBuiltinTools({ refreshPrompt: false });
+		expect(rebuilds()).toBe(0);
+		expect(session.getActiveToolNames()).not.toContain("find");
+
+		await session.prompt("turn 2");
+		expect(systemPrompts[1]).toEqual(systemPrompts[0]);
 	});
 });

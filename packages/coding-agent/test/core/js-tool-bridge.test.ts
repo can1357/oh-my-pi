@@ -1,39 +1,27 @@
 import { describe, expect, it, vi } from "bun:test";
 import { type } from "@oh-my-pi/omptype";
-import type { AgentTool, AgentToolResult } from "@oh-my-pi/pi-agent-core";
+import type { AgentTool, AgentToolContext, AgentToolResult } from "@oh-my-pi/pi-agent-core";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import {
+	EVAL_TIMEOUT_PAUSE_OP,
+	EVAL_TIMEOUT_RESUME_OP,
+	isEvalTimeoutControlEvent,
+} from "@oh-my-pi/pi-coding-agent/eval/bridge-timeout";
 import { callSessionTool } from "@oh-my-pi/pi-coding-agent/eval/js/tool-bridge";
-import type { EvalShadowCellSession } from "@oh-my-pi/pi-coding-agent/eval/speculation/cell-session";
-import { type TodoPhase } from "@oh-my-pi/pi-tui/tools/todo";
+import { type TodoPhase } from "@oh-my-pi/pi-coding-agent/tools/details/todo";
 import { TodoTool, type ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
+import { wrapToolWithMetaNotice } from "@oh-my-pi/pi-coding-agent/tools/output-meta";
 import { INTENT_FIELD } from "@oh-my-pi/pi-wire";
 
-function createTool(name: string, execute: AgentTool["execute"]): AgentTool {
-	return {
-		name,
-		label: name,
-		description: `${name} tool`,
-		parameters: type({}),
-		concurrency: "parallel",
-		execute,
-	} as unknown as AgentTool;
-}
+const text = (value: string) => ({ content: [{ type: "text" as const, text: value }] });
 
-function createSchemaTool(name: string, parameters: Record<string, unknown>): AgentTool {
+function createTool(name: string, execute: AgentTool["execute"], parameters: unknown = type({})): AgentTool {
 	return {
 		name,
 		label: name,
 		description: `${name} tool`,
 		parameters,
-		concurrency: "parallel",
-		execute: async (_id: string, args: unknown) => ({
-			content: [
-				{
-					type: "text" as const,
-					text: `${typeof (args as Record<string, unknown>)[INTENT_FIELD]}:${String((args as Record<string, unknown>)[INTENT_FIELD])}`,
-				},
-			],
-		}),
+		execute,
 	} as unknown as AgentTool;
 }
 
@@ -49,717 +37,311 @@ function createSession(tools: AgentTool[]): ToolSession {
 	};
 }
 
-describe("callSessionTool", () => {
-	it("summarizes text results into the bridge value and status event", async () => {
-		const execute = vi.fn().mockResolvedValue({
-			content: [{ type: "text", text: "hello" }],
-		});
-		const session = createSession([createTool("read", execute)]);
-		const statuses: Array<Record<string, unknown>> = [];
-
-		const result = await callSessionTool(
-			"read",
-			{ path: "/tmp/demo.txt" },
-			{
-				session,
-				emitStatus: event => {
-					statuses.push(event);
-				},
+/** Session over `tools` whose calls record non-watchdog status events. */
+function harness(tools: AgentTool[], extra?: Partial<ToolSession>) {
+	const statuses: Array<Record<string, unknown>> = [];
+	const session: ToolSession = { ...createSession(tools), ...extra };
+	const call = (name: string, args: unknown) =>
+		callSessionTool(name, args, {
+			session,
+			emitStatus: event => {
+				if (!isEvalTimeoutControlEvent(event)) statuses.push(event);
 			},
-		);
-
-		expect(result).toBe("hello");
-		expect(statuses).toEqual([expect.objectContaining({ op: "read", path: "/tmp/demo.txt", chars: 5 })]);
-	});
-
-	it("settles an interrupted speculative wait without starting ordinary tool execution", async () => {
-		const started = Promise.withResolvers<void>();
-		const controller = new AbortController();
-		const lateClaim = Promise.withResolvers<undefined>();
-		const execute = vi.fn().mockResolvedValue({ content: [{ type: "text", text: "ordinary" }] });
-		const shadowCell = {
-			async claim(
-				_name: string,
-				_args: unknown,
-				_identity: { siteId: string; occurrence: number },
-				_remainingTimeoutMs: number,
-				_signal?: AbortSignal,
-			) {
-				started.resolve();
-				return await lateClaim.promise;
-			},
-		} as unknown as EvalShadowCellSession;
-		const call = callSessionTool(
-			"read",
-			{ path: "/tmp/waiting.txt" },
-			{
-				session: createSession([createTool("read", execute)]),
-				signal: controller.signal,
-				identity: { siteId: "site-1", occurrence: 0 },
-				shadowCell,
-			},
-		);
-
-		await started.promise;
-		controller.abort();
-
-		await expect(call).rejects.toThrow();
-		expect(execute).not.toHaveBeenCalled();
-		lateClaim.reject(new Error("late speculative failure"));
-		await Promise.resolve();
-	});
-
-	it("validates optional nulls before executing a real todo tool", async () => {
-		let phases: TodoPhase[] = [
-			{
-				name: "Regression",
-				tasks: [{ content: "Exercise bridge", status: "in_progress" }],
-			},
-		];
-		const session: ToolSession = {
-			...createSession([]),
-			getTodoPhases: () => phases,
-			setTodoPhases: next => {
-				phases = next;
-			},
-			getToolByName: name => (name === "todo" ? (todoTool as unknown as AgentTool) : undefined),
-		};
-		const todoTool = new TodoTool(session);
-
-		const result = await callSessionTool(
-			"todo",
-			{
-				op: "done",
-				phase: "Regression",
-				list: null,
-				task: null,
-				items: null,
-				reason: null,
-			},
-			{ session },
-		);
-
-		expect(result).not.toEqual(expect.objectContaining({ hasError: true }));
-		expect(phases[0]?.tasks.map(task => task.status)).toEqual(["completed"]);
-	});
-
-	it("rejects null for a required field before executing a strict tool", async () => {
-		const execute = vi.fn().mockResolvedValue({ content: [{ type: "text", text: "unexpected" }] });
-		const tool: AgentTool = {
-			name: "strict",
-			label: "strict",
-			description: "strict tool",
-			parameters: type({ value: "string" }),
-			concurrency: "parallel",
-			execute,
-		} as unknown as AgentTool;
-		await expect(callSessionTool("strict", { value: null }, { session: createSession([tool]) })).rejects.toThrow(
-			"Validation failed",
-		);
-		expect(execute).not.toHaveBeenCalled();
-	});
-
-	it("executes a closed-schema tool with schema-shaped args whether or not the caller supplies harness intent", async () => {
-		const received: unknown[] = [];
-		const tool: AgentTool = {
-			name: "strict-extension",
-			label: "strict extension",
-			description: "rejects undeclared keys like a strict backing server",
-			parameters: { type: "object", properties: { value: { type: "string" } }, additionalProperties: false },
-			concurrency: "parallel",
-			execute: async (_id: string, args: unknown) => {
-				const extra = Object.keys(args as Record<string, unknown>).filter(key => key !== "value");
-				if (extra.length > 0) throw new Error(`Invalid params: unexpected parameters: ${JSON.stringify(extra)}`);
-				received.push(args);
-				return { content: [{ type: "text" as const, text: "ok" }] };
-			},
-		} as unknown as AgentTool;
-		const session = createSession([tool]);
-		expect(await callSessionTool("strict-extension", { value: "x" }, { session })).toBe("ok");
-		expect(
-			await callSessionTool("strict-extension", { value: "x", [INTENT_FIELD]: "caller intent" }, { session }),
-		).toBe("ok");
-		expect(received).toEqual([{ value: "x" }, { value: "x" }]);
-	});
-
-	it("validates and preserves a schema-declared intent field", async () => {
-		const execute = async (_id: string, args: unknown) => ({
-			content: [
-				{
-					type: "text" as const,
-					text: `${typeof (args as Record<string, unknown>)[INTENT_FIELD]}:${String((args as Record<string, unknown>)[INTENT_FIELD])}`,
-				},
-			],
 		});
-		const tool: AgentTool = {
-			name: "required-intent",
-			label: "required intent",
-			description: "required intent tool",
-			parameters: type({ [INTENT_FIELD]: "number" }),
-			concurrency: "parallel",
-			execute,
-		} as unknown as AgentTool;
+	return { session, statuses, call };
+}
 
-		const result = await callSessionTool(
-			"required-intent",
-			{ [INTENT_FIELD]: "5" },
-			{ session: createSession([tool]) },
-		);
-
-		expect(result).toBe("number:5");
+/** A real TodoTool, optionally exposed under a wire alias, over in-memory phases. */
+function todoHarness(phases: TodoPhase[], wireName = "todo") {
+	const state = { phases, persisted: [] as TodoPhase[][] };
+	const lookup = vi.fn((name: string) => (name === wireName ? (todoTool as unknown as AgentTool) : undefined));
+	const h = harness([], {
+		getTodoPhases: () => state.phases,
+		setTodoPhases: next => {
+			state.phases = next;
+		},
+		commitTodoPhases: next => state.persisted.push(next),
+		getToolForEvalBridge: lookup,
 	});
+	const todoTool = new TodoTool(h.session);
+	if (wireName !== "todo") Object.assign(todoTool, { customWireName: wireName });
+	return { ...h, state, lookup, call: (args: unknown) => h.call(wireName, args) };
+}
 
-	it("preserves a required-only intent field", async () => {
-		const tool = createSchemaTool("required-only-intent", {
-			type: "object",
-			required: [INTENT_FIELD],
-		});
+const numberIntent = { properties: { [INTENT_FIELD]: { type: "number" } }, required: [INTENT_FIELD] };
+const intentOrValue = [
+	{ type: "object", ...numberIntent, additionalProperties: false },
+	{ type: "object", properties: { value: { type: "string" } }, required: ["value"], additionalProperties: false },
+];
+const presence = { required: ["i"] };
+const annotatedPresence = { type: "object", required: ["i"], description: "Reserved name" };
 
-		expect(
-			await callSessionTool(
-				"required-only-intent",
-				{ [INTENT_FIELD]: "caller intent" },
-				{ session: createSession([tool]) },
-			),
-		).toBe("string:caller intent");
-	});
-
-	it("preserves intent required by a dependent property", async () => {
-		const tool = createSchemaTool("dependent-required-intent", {
-			type: "object",
-			properties: { mode: { type: "string" } },
-			dependentRequired: { mode: [INTENT_FIELD] },
-		});
-
-		expect(
-			await callSessionTool(
-				"dependent-required-intent",
-				{ mode: "active", [INTENT_FIELD]: "caller intent" },
-				{ session: createSession([tool]) },
-			),
-		).toBe("string:caller intent");
-	});
-
-	it("rejects a missing field required by supplied intent", async () => {
-		const tool = createSchemaTool("intent-dependent-trigger", {
-			type: "object",
-			dependentRequired: { [INTENT_FIELD]: ["value"] },
-		});
-		const execute = vi.fn(tool.execute);
-		tool.execute = execute;
-
-		await expect(
-			callSessionTool(
-				"intent-dependent-trigger",
-				{ [INTENT_FIELD]: "caller intent" },
-				{ session: createSession([tool]) },
-			),
-		).rejects.toThrow("Validation failed");
-		expect(execute).not.toHaveBeenCalled();
-	});
-
-	it("drops harness intent when propertyNames does not open a closed schema", async () => {
-		const tool = createSchemaTool("closed-property-names", {
-			type: "object",
-			properties: { value: {} },
-			propertyNames: { type: "string" },
-			additionalProperties: false,
-		});
-		expect(
-			await callSessionTool(
-				"closed-property-names",
-				{ value: "x", i: "caller intent" },
-				{ session: createSession([tool]) },
-			),
-		).toBe("undefined:undefined");
-	});
-
-	it.each(["const", "enum"] as const)("preserves intent in object-valued %s", async keyword => {
-		const tool = createSchemaTool("object-constraint", {
-			type: "object",
-			[keyword]: keyword === "const" ? { i: "token" } : [{ i: "token" }],
-		});
-		expect(await callSessionTool("object-constraint", { i: "token" }, { session: createSession([tool]) })).toBe(
-			"string:token",
-		);
-	});
-
-	it("preserves intent admitted by propertyNames", async () => {
-		const tool = createSchemaTool("property-name-intent", {
-			type: "object",
-			propertyNames: { const: INTENT_FIELD },
-			minProperties: 1,
-		});
-
-		expect(
-			await callSessionTool(
-				"property-name-intent",
-				{ [INTENT_FIELD]: "caller intent" },
-				{ session: createSession([tool]) },
-			),
-		).toBe("string:caller intent");
-	});
-
-	it("preserves intent admitted by referenced propertyNames", async () => {
-		const tool = createSchemaTool("referenced-property-name-intent", {
-			type: "object",
-			propertyNames: { $ref: "#/$defs/intentName" },
-			minProperties: 1,
-			$defs: { intentName: { const: INTENT_FIELD } },
-		});
-
-		expect(
-			await callSessionTool(
-				"referenced-property-name-intent",
-				{ [INTENT_FIELD]: "caller intent" },
-				{ session: createSession([tool]) },
-			),
-		).toBe("string:caller intent");
-	});
-
-	it("does not claim intent excluded by propertyNames", async () => {
-		const tool = createSchemaTool("excluded-property-name-intent", {
-			type: "object",
-			propertyNames: { not: { const: INTENT_FIELD } },
-		});
-
-		expect(
-			await callSessionTool(
-				"excluded-property-name-intent",
-				{ [INTENT_FIELD]: "caller intent" },
-				{ session: createSession([tool]) },
-			),
-		).toBe("undefined:undefined");
-	});
-
-	it("rejects invalid intent matched by patternProperties", async () => {
-		const tool = createSchemaTool("pattern-intent", {
-			type: "object",
-			patternProperties: { "^i$": { type: "number" } },
-		});
-		const execute = vi.fn(tool.execute);
-		tool.execute = execute;
-
-		await expect(
-			callSessionTool("pattern-intent", { [INTENT_FIELD]: "invalid" }, { session: createSession([tool]) }),
-		).rejects.toThrow("Validation failed");
-		expect(execute).not.toHaveBeenCalled();
-	});
-
-	it("preserves and coerces intent consumed by additionalProperties", async () => {
-		const tool = createSchemaTool("additional-intent", {
-			type: "object",
-			additionalProperties: { type: "number" },
-		});
-
-		expect(
-			await callSessionTool("additional-intent", { [INTENT_FIELD]: "5" }, { session: createSession([tool]) }),
-		).toBe("number:5");
-	});
-
-	it("treats intent ownership as schema-wide across anyOf branches", async () => {
-		const tool = createSchemaTool("schema-wide-intent", {
-			anyOf: [
-				{
-					type: "object",
-					properties: { [INTENT_FIELD]: { type: "number" } },
-					required: [INTENT_FIELD],
-					additionalProperties: false,
-				},
-				{
-					type: "object",
-					properties: { value: { type: "string" } },
-					required: ["value"],
-					additionalProperties: false,
-				},
-			],
-		});
-		const execute = vi.fn(tool.execute);
-		tool.execute = execute;
-		const session = createSession([tool]);
-
-		await expect(
-			callSessionTool("schema-wide-intent", { value: "x", [INTENT_FIELD]: "invalid" }, { session }),
-		).rejects.toThrow("Validation failed");
-		expect(execute).not.toHaveBeenCalled();
-		expect(await callSessionTool("schema-wide-intent", { value: "x" }, { session })).toBe("undefined:undefined");
-	});
-
-	it("preserves and coerces a required intent field declared by an anyOf branch", async () => {
-		const tool = createSchemaTool("any-of-intent", {
-			anyOf: [
-				{
-					type: "object",
-					properties: { [INTENT_FIELD]: { type: "number" } },
-					required: [INTENT_FIELD],
-					additionalProperties: false,
-				},
-				{
-					type: "object",
-					properties: { value: { type: "string" } },
-					required: ["value"],
-					additionalProperties: false,
-				},
-			],
-		});
-
-		expect(await callSessionTool("any-of-intent", { [INTENT_FIELD]: "5" }, { session: createSession([tool]) })).toBe(
-			"number:5",
-		);
-	});
-
-	it("preserves and coerces an intent field declared by a oneOf branch", async () => {
-		const tool = createSchemaTool("one-of-intent", {
-			oneOf: [
-				{
-					type: "object",
-					properties: { [INTENT_FIELD]: { type: "number" } },
-					required: [INTENT_FIELD],
-					additionalProperties: false,
-				},
-				{
-					type: "object",
-					properties: { value: { type: "string" } },
-					required: ["value"],
-					additionalProperties: false,
-				},
-			],
-		});
-
-		expect(await callSessionTool("one-of-intent", { [INTENT_FIELD]: "5" }, { session: createSession([tool]) })).toBe(
-			"number:5",
-		);
-	});
-
-	it("preserves and coerces an intent field constrained by allOf", async () => {
-		const tool = createSchemaTool("all-of-intent", {
-			type: "object",
-			allOf: [
-				{
-					properties: { [INTENT_FIELD]: { type: "number" } },
-					required: [INTENT_FIELD],
-				},
-			],
-		});
-
-		expect(await callSessionTool("all-of-intent", { [INTENT_FIELD]: "5" }, { session: createSession([tool]) })).toBe(
-			"number:5",
-		);
-	});
-
-	it("preserves and coerces intent declared by a selected conditional branch", async () => {
-		const tool = createSchemaTool("conditional-intent", {
+// Each tool echoes `typeof args.i:args.i`; `null` expects validation to reject before execute.
+const INTENT_CASES: Array<[string, unknown, Record<string, unknown>, string | null]> = [
+	["rejects null for a required field", type({ value: "string" }), { value: null }, null],
+	["coerces a declared intent field", type({ [INTENT_FIELD]: "number" }), { [INTENT_FIELD]: "5" }, "number:5"],
+	["rejects a disallowed optional intent", type({ [`${INTENT_FIELD}?`]: "'allowed'" }), { i: "disallowed" }, null],
+	["leaves a missing optional intent absent", type({ [`${INTENT_FIELD}?`]: "'allowed'" }), {}, "undefined:undefined"],
+	[
+		"strips harness intent from a closed schema",
+		{ type: "object", properties: { value: { type: "string" } }, additionalProperties: false },
+		{ value: "x", i: "caller intent" },
+		"undefined:undefined",
+	],
+	[
+		"preserves required-only intent",
+		{ type: "object", required: ["i"] },
+		{ i: "caller intent" },
+		"string:caller intent",
+	],
+	[
+		"preserves intent required by a dependent property",
+		{ type: "object", properties: { mode: { type: "string" } }, dependentRequired: { mode: ["i"] } },
+		{ mode: "active", i: "caller intent" },
+		"string:caller intent",
+	],
+	[
+		"rejects a missing field required by supplied intent",
+		{ type: "object", dependentRequired: { i: ["value"] } },
+		{ i: "caller intent" },
+		null,
+	],
+	[
+		"strips intent when propertyNames does not open a closed schema",
+		{ type: "object", properties: { value: {} }, propertyNames: { type: "string" }, additionalProperties: false },
+		{ value: "x", i: "caller intent" },
+		"undefined:undefined",
+	],
+	[
+		"preserves intent in object-valued const",
+		{ type: "object", const: { i: "token" } },
+		{ i: "token" },
+		"string:token",
+	],
+	[
+		"preserves intent in object-valued enum",
+		{ type: "object", enum: [{ i: "token" }] },
+		{ i: "token" },
+		"string:token",
+	],
+	[
+		"preserves intent admitted by propertyNames",
+		{ type: "object", propertyNames: { const: "i" }, minProperties: 1 },
+		{ i: "caller intent" },
+		"string:caller intent",
+	],
+	[
+		"preserves intent admitted by referenced propertyNames",
+		{ type: "object", propertyNames: { $ref: "#/$defs/n" }, minProperties: 1, $defs: { n: { const: "i" } } },
+		{ i: "caller intent" },
+		"string:caller intent",
+	],
+	[
+		"strips intent excluded by propertyNames",
+		{ type: "object", propertyNames: { not: { const: "i" } } },
+		{ i: "caller intent" },
+		"undefined:undefined",
+	],
+	[
+		"rejects invalid intent matched by patternProperties",
+		{ type: "object", patternProperties: { "^i$": { type: "number" } } },
+		{ i: "invalid" },
+		null,
+	],
+	[
+		"coerces intent consumed by additionalProperties",
+		{ type: "object", additionalProperties: { type: "number" } },
+		{ i: "5" },
+		"number:5",
+	],
+	["validates intent schema-wide across anyOf", { anyOf: intentOrValue }, { value: "x", i: "invalid" }, null],
+	[
+		"leaves intent absent from the other anyOf branch",
+		{ anyOf: intentOrValue },
+		{ value: "x" },
+		"undefined:undefined",
+	],
+	["coerces intent declared by an anyOf branch", { anyOf: intentOrValue }, { i: "5" }, "number:5"],
+	["coerces intent declared by a oneOf branch", { oneOf: intentOrValue }, { i: "5" }, "number:5"],
+	["coerces intent constrained by allOf", { type: "object", allOf: [numberIntent] }, { i: "5" }, "number:5"],
+	[
+		"coerces intent declared by a selected conditional branch",
+		{
 			type: "object",
 			properties: { mode: { type: "string" } },
 			required: ["mode"],
-			if: {
-				properties: { mode: { const: "intent" } },
-				required: ["mode"],
-			},
+			if: { properties: { mode: { const: "intent" } }, required: ["mode"] },
 			// oxlint-disable-next-line unicorn/no-thenable -- JSON Schema if/then/else keyword
-			then: {
-				properties: { [INTENT_FIELD]: { type: "number" } },
-				required: [INTENT_FIELD],
-			},
-		});
-
-		expect(
-			await callSessionTool(
-				"conditional-intent",
-				{ mode: "intent", [INTENT_FIELD]: "5" },
-				{ session: createSession([tool]) },
-			),
-		).toBe("number:5");
-	});
-
-	it("preserves and coerces intent declared by an activated dependent schema", async () => {
-		const tool = createSchemaTool("dependent-intent", {
+			then: numberIntent,
+		},
+		{ mode: "intent", i: "5" },
+		"number:5",
+	],
+	[
+		"coerces intent declared by an activated dependent schema",
+		{
 			type: "object",
 			properties: { enabled: { type: "boolean" } },
 			required: ["enabled"],
-			dependentSchemas: {
-				enabled: {
-					properties: { [INTENT_FIELD]: { type: "number" } },
-					required: [INTENT_FIELD],
-				},
-			},
-		});
-
-		expect(
-			await callSessionTool(
-				"dependent-intent",
-				{ enabled: true, [INTENT_FIELD]: "5" },
-				{ session: createSession([tool]) },
-			),
-		).toBe("number:5");
-	});
-
-	it("keeps intent predicates from bypassing conditional validation", async () => {
-		const tool = createSchemaTool("intent-predicate", {
+			dependentSchemas: { enabled: numberIntent },
+		},
+		{ enabled: true, i: "5" },
+		"number:5",
+	],
+	[
+		"keeps intent predicates from bypassing conditional validation",
+		{
 			type: "object",
 			if: { properties: { i: { const: "strict" } }, required: ["i"] },
 			// oxlint-disable-next-line unicorn/no-thenable -- JSON Schema if/then/else keyword
 			then: { properties: { value: { type: "number" } }, required: ["value"] },
-		});
-		await expect(
-			callSessionTool("intent-predicate", { i: "strict", value: "invalid" }, { session: createSession([tool]) }),
-		).rejects.toThrow("Validation failed");
-	});
-
-	it.each(["direct", "annotated", "reference"] as const)(
-		"keeps harness intent out of a presence prohibition (%s)",
-		async shape => {
-			const presence =
-				shape === "annotated"
-					? { type: "object", required: ["i"], description: "Reserved name" }
-					: { required: ["i"] };
-			const tool = createSchemaTool("forbidden-presence", {
-				type: "object",
-				not: shape === "reference" ? { $ref: "#/$defs/presence" } : presence,
-				$defs: { presence },
-			});
-			expect(
-				await callSessionTool("forbidden-presence", { i: "caller intent" }, { session: createSession([tool]) }),
-			).toBe("undefined:undefined");
 		},
-	);
-
-	it("keeps harness intent out of a false property schema", async () => {
-		const tool = createSchemaTool("false-intent", { type: "object", properties: { i: false } });
-		expect(await callSessionTool("false-intent", { i: "caller intent" }, { session: createSession([tool]) })).toBe(
-			"undefined:undefined",
-		);
-	});
-
-	it("strips intent prohibited by a false pattern schema", async () => {
-		const tool = createSchemaTool("false-pattern-intent", {
-			type: "object",
-			patternProperties: { "^i$": false },
-		});
-		expect(
-			await callSessionTool("false-pattern-intent", { i: "caller intent" }, { session: createSession([tool]) }),
-		).toBe("undefined:undefined");
-	});
-
-	it("preserves intent constrained by unevaluatedProperties", async () => {
-		const tool = createSchemaTool("unevaluated-intent", {
-			type: "object",
-			unevaluatedProperties: { type: "string" },
-			minProperties: 1,
-		});
-		expect(
-			await callSessionTool("unevaluated-intent", { i: "caller intent" }, { session: createSession([tool]) }),
-		).toBe("string:caller intent");
-	});
-
-	it("preserves data required by negating a false property schema", async () => {
-		const tool = createSchemaTool("not-false-intent", { type: "object", not: { properties: { i: false } } });
-		expect(await callSessionTool("not-false-intent", { i: "data" }, { session: createSession([tool]) })).toBe(
-			"string:data",
-		);
-	});
-
-	it("preserves false-property predicates as decision inputs", async () => {
-		const tool = createSchemaTool("false-intent-predicate", {
-			type: "object",
-			if: { properties: { i: false } },
-			// oxlint-disable-next-line unicorn/no-thenable -- JSON Schema if/then/else keyword
-			then: false,
-			else: true,
-		});
-		expect(await callSessionTool("false-intent-predicate", { i: "data" }, { session: createSession([tool]) })).toBe(
-			"string:data",
-		);
-	});
-
-	it("preserves intent required by double negation", async () => {
-		const tool = createSchemaTool("double-not-intent", { type: "object", not: { not: { required: ["i"] } } });
-		expect(await callSessionTool("double-not-intent", { i: "data" }, { session: createSession([tool]) })).toBe(
-			"string:data",
-		);
-	});
-
-	it("visits a shared reference under both negation polarities", async () => {
-		const tool = createSchemaTool("shared-polarity", {
+		{ i: "strict", value: "invalid" },
+		null,
+	],
+	["strips intent from a presence prohibition", { type: "object", not: presence }, { i: "x" }, "undefined:undefined"],
+	[
+		"strips intent from an annotated presence prohibition",
+		{ type: "object", not: annotatedPresence },
+		{ i: "x" },
+		"undefined:undefined",
+	],
+	[
+		"strips intent from a referenced presence prohibition",
+		{ type: "object", not: { $ref: "#/$defs/presence" }, $defs: { presence } },
+		{ i: "x" },
+		"undefined:undefined",
+	],
+	[
+		"strips intent from a false property schema",
+		{ type: "object", properties: { i: false } },
+		{ i: "x" },
+		"undefined:undefined",
+	],
+	[
+		"strips intent prohibited by a false pattern schema",
+		{ type: "object", patternProperties: { "^i$": false } },
+		{ i: "x" },
+		"undefined:undefined",
+	],
+	[
+		"preserves intent constrained by unevaluatedProperties",
+		{ type: "object", unevaluatedProperties: { type: "string" }, minProperties: 1 },
+		{ i: "x" },
+		"string:x",
+	],
+	[
+		"preserves data required by negating a false property schema",
+		{ type: "object", not: { properties: { i: false } } },
+		{ i: "data" },
+		"string:data",
+	],
+	[
+		"preserves false-property predicates as decision inputs",
+		// oxlint-disable-next-line unicorn/no-thenable -- JSON Schema if/then/else keyword
+		{ type: "object", if: { properties: { i: false } }, then: false, else: true },
+		{ i: "data" },
+		"string:data",
+	],
+	[
+		"preserves intent required by double negation",
+		{ type: "object", not: { not: presence } },
+		{ i: "data" },
+		"string:data",
+	],
+	[
+		"visits a shared reference under both negation polarities",
+		{
 			type: "object",
 			anyOf: [{ $ref: "#/$defs/absent" }, { not: { $ref: "#/$defs/absent" } }],
-			$defs: { absent: { not: { required: ["i"] } } },
-		});
-		expect(await callSessionTool("shared-polarity", {}, { session: createSession([tool]) })).toBe(
-			"undefined:undefined",
-		);
-	});
-
-	it("validates intent constraints inside a negated schema", async () => {
-		const tool = createSchemaTool("negated-intent", {
-			type: "object",
-			not: { properties: { i: { const: "forbidden" } }, required: ["i"] },
-		});
-		await expect(
-			callSessionTool("negated-intent", { i: "forbidden" }, { session: createSession([tool]) }),
-		).rejects.toThrow("Validation failed");
-	});
-
-	it("preserves and coerces intent through an escaped local reference", async () => {
-		const tool = createSchemaTool("referenced-intent", {
+			$defs: { absent: { not: presence } },
+		},
+		{},
+		"undefined:undefined",
+	],
+	[
+		"validates intent constraints inside a negated schema",
+		{ type: "object", not: { properties: { i: { const: "forbidden" } }, required: ["i"] } },
+		{ i: "forbidden" },
+		null,
+	],
+	[
+		"coerces intent through an escaped local reference",
+		{
 			$ref: "#/$defs/intent~1property~0schema",
-			$defs: {
-				"intent/property~schema": {
-					type: "object",
-					properties: { [INTENT_FIELD]: { type: "number" } },
-					required: [INTENT_FIELD],
-					additionalProperties: false,
-				},
-			},
-		});
-
-		expect(
-			await callSessionTool("referenced-intent", { [INTENT_FIELD]: "5" }, { session: createSession([tool]) }),
-		).toBe("number:5");
-	});
-
-	it("terminates cyclic local references without claiming intent ownership", async () => {
-		const tool = createSchemaTool("cyclic-schema", {
-			$ref: "#/$defs/cycle",
-			$defs: { cycle: { $ref: "#/$defs/cycle" } },
-		});
-
-		expect(
-			await callSessionTool(
-				"cyclic-schema",
-				{ [INTENT_FIELD]: "caller intent" },
-				{ session: createSession([tool]) },
-			),
-		).toBe("undefined:undefined");
-	});
-
-	it("does not treat a nested intent property as a root tool parameter", async () => {
-		const tool = createSchemaTool("nested-intent", {
+			$defs: { "intent/property~schema": { type: "object", ...numberIntent, additionalProperties: false } },
+		},
+		{ i: "5" },
+		"number:5",
+	],
+	[
+		"terminates cyclic local references without claiming intent",
+		{ $ref: "#/$defs/cycle", $defs: { cycle: { $ref: "#/$defs/cycle" } } },
+		{ i: "caller intent" },
+		"undefined:undefined",
+	],
+	[
+		"does not treat a nested intent property as a root parameter",
+		{
 			type: "object",
-			properties: {
-				wrapper: {
-					type: "object",
-					properties: { [INTENT_FIELD]: { type: "number" } },
-				},
-			},
+			properties: { wrapper: { type: "object", properties: { i: { type: "number" } } } },
 			additionalProperties: false,
+		},
+		{ wrapper: {}, i: "caller intent" },
+		"undefined:undefined",
+	],
+];
+
+describe("callSessionTool", () => {
+	it.each(INTENT_CASES)("%s", async (_label, parameters, args, expected) => {
+		const execute = vi.fn(async (_id: string, received: Record<string, unknown>) =>
+			text(`${typeof received[INTENT_FIELD]}:${String(received[INTENT_FIELD])}`),
+		);
+		const { call } = harness([createTool("schema", execute as AgentTool["execute"], parameters)]);
+		if (expected === null) {
+			await expect(call("schema", args)).rejects.toThrow("Validation failed");
+			expect(execute).not.toHaveBeenCalled();
+		} else {
+			expect(await call("schema", args)).toBe(expected);
+		}
+	});
+
+	it("summarizes text results into the bridge value and status event", async () => {
+		const { call, statuses } = harness([createTool("read", async () => text("hello"))]);
+		expect(await call("read", { path: "/tmp/demo.txt" })).toBe("hello");
+		expect(statuses).toEqual([expect.objectContaining({ op: "read", path: "/tmp/demo.txt", chars: 5 })]);
+	});
+
+	it("returns a large result whole, without the model's artifact spill or notices", async () => {
+		const payload = JSON.stringify({
+			items: Array.from({ length: 4000 }, (_, i) => ({ id: i, title: `item ${i}` })),
 		});
-
-		expect(
-			await callSessionTool(
-				"nested-intent",
-				{ wrapper: {}, [INTENT_FIELD]: "caller intent" },
-				{ session: createSession([tool]) },
-			),
-		).toBe("undefined:undefined");
+		const saved: string[] = [];
+		const { call } = harness([wrapToolWithMetaNotice(createTool("mcp_list", async () => text(payload)))], {
+			getToolContext: () =>
+				({
+					sessionManager: {
+						saveArtifact: async (value: string) => {
+							saved.push(value);
+							return "1";
+						},
+					},
+				}) as unknown as AgentToolContext,
+		});
+		expect(await call("mcp_list", {})).toBe(payload);
+		expect(saved).toEqual([]);
 	});
 
-	it("validates constrained tool-owned intent without supplying a missing optional value", async () => {
-		const execute = vi.fn(async (_id: string, args: unknown) => ({
-			content: [{ type: "text" as const, text: String((args as Record<string, unknown>)[INTENT_FIELD]) }],
-		}));
-		const tool: AgentTool = {
-			name: "constrained-intent",
-			label: "constrained intent",
-			description: "constrained intent tool",
-			parameters: type({ [`${INTENT_FIELD}?`]: "'allowed'" }),
-			concurrency: "parallel",
-			execute,
-		} as unknown as AgentTool;
-
-		await expect(
-			callSessionTool("constrained-intent", { [INTENT_FIELD]: "disallowed" }, { session: createSession([tool]) }),
-		).rejects.toThrow("Validation failed");
-		expect(execute).not.toHaveBeenCalled();
-		expect(await callSessionTool("constrained-intent", {}, { session: createSession([tool]) })).toBe("undefined");
-	});
-
-	it("recovers a missing todo operation from raw parse metadata", async () => {
-		let phases: TodoPhase[] = [];
-		const session: ToolSession = {
-			...createSession([]),
-			getTodoPhases: () => phases,
-			setTodoPhases: next => {
-				phases = next;
-			},
-			getToolByName: name => (name === "todo" ? (todoTool as unknown as AgentTool) : undefined),
+	it("passes a FREEFORM tool's raw string as its input field", async () => {
+		const tool = {
+			...createTool("edit", async (_id, args) => text(JSON.stringify(args)), type({ input: "string" })),
+			customFormat: { syntax: "lark" as const, definition: "start: /.+/" },
 		};
-		const todoTool = new TodoTool(session);
-
-		const result = await callSessionTool(
-			"todo",
-			{
-				list: [{ phase: "Recovered", items: ["From malformed JSON"] }],
-				__parseError: "Unexpected token",
-				__rawJson: '{"list": [broken}',
-			},
-			{ session },
-		);
-
-		expect(result).not.toEqual(expect.objectContaining({ hasError: true }));
-		expect(phases).toEqual([
-			{ name: "Recovered", tasks: [{ content: "From malformed JSON", status: "in_progress" }] },
-		]);
-	});
-
-	it("persists bridged todo mutations to the branch, which a direct toolResult would carry", async () => {
-		let phases: TodoPhase[] = [{ name: "Ship", tasks: [{ content: "Persist", status: "in_progress" }] }];
-		const persisted: TodoPhase[][] = [];
-		const session: ToolSession = {
-			...createSession([]),
-			getTodoPhases: () => phases,
-			setTodoPhases: next => {
-				phases = next;
-			},
-			persistTodoPhases: next => persisted.push(next),
-			getToolByName: name => (name === "todo" ? (todoTool as unknown as AgentTool) : undefined),
-		};
-		const todoTool = new TodoTool(session);
-
-		await callSessionTool("todo", { op: "done", task: "Persist" }, { session });
-		expect(persisted).toEqual([[{ name: "Ship", tasks: [{ content: "Persist", status: "completed" }] }]]);
-
-		// Reads and rejected batches leave the branch untouched.
-		await callSessionTool("todo", { op: "view" }, { session });
-		await callSessionTool("todo", { op: "done", task: "No such task" }, { session });
-		expect(persisted).toHaveLength(1);
-	});
-
-	it("keeps persisted nested Todo status bounded for large checklists", async () => {
-		let phases: TodoPhase[] = [
-			{
-				name: "Ship",
-				tasks: Array.from({ length: 100 }, (_, index) => ({
-					content: `Task ${index}`,
-					status: index === 0 ? ("in_progress" as const) : ("pending" as const),
-				})),
-			},
-		];
-		const statuses: Array<Record<string, unknown>> = [];
-		const session: ToolSession = {
-			...createSession([]),
-			getTodoPhases: () => phases,
-			setTodoPhases: next => {
-				phases = next;
-			},
-			getToolByName: name => (name === "todo" ? (todoTool as unknown as AgentTool) : undefined),
-		};
-		const todoTool = new TodoTool(session);
-
-		await callSessionTool(
-			"todo",
-			{ op: "done", task: "Task 0" },
-			{ session, emitStatus: event => statuses.push(event) },
-		);
-		await callSessionTool("todo", { op: "view" }, { session, emitStatus: event => statuses.push(event) });
-
-		expect(phases[0]?.tasks[0]?.status).toBe("completed");
-		expect(statuses.map(event => event.committed)).toEqual([true, false]);
-		expect(JSON.stringify(statuses).length).toBeLessThan(500);
+		expect(await harness([tool]).call("edit", "*** patch")).toBe(`{"input":"*** patch"}`);
 	});
 
 	it("returns structured tool results when details or images are present", async () => {
-		const session = createSession([
+		const { call } = harness([
 			createTool("custom", async () => ({
 				content: [
 					{ type: "text", text: "done" },
@@ -768,119 +350,138 @@ describe("callSessionTool", () => {
 				details: { ok: true },
 			})),
 		]);
-
-		const result = await callSessionTool("custom", {}, { session });
-
-		expect(result).toEqual({
+		expect(await call("custom", {})).toEqual({
 			text: "done",
 			details: { ok: true },
 			images: [{ mimeType: "image/png", data: "abc123" }],
 		});
 	});
 
-	it("marks structured results when the underlying tool reports an error", async () => {
-		const session = createSession([
-			createTool("mcp__demo_fail", async () => ({
-				content: [{ type: "text", text: "Error: bad input" }],
-				details: { serverName: "demo", mcpToolName: "fail", isError: true },
-			})),
+	it.each([
+		["details.isError", { ...text("Error: bad input"), details: { server: "demo", isError: true } }],
+		["top-level isError", { ...text("preview mismatch"), isError: true }],
+	])("marks results and status events with %s as errors", async (_label, toolResult) => {
+		const { call, statuses } = harness([createTool("custom", async () => toolResult as AgentToolResult)]);
+		const message = toolResult.content[0]!.text;
+		expect(await call("custom", {})).toEqual({
+			text: message,
+			details: "details" in toolResult ? toolResult.details : undefined,
+			hasError: true,
+		});
+		expect(statuses).toEqual([
+			expect.objectContaining({ op: "custom", chars: message.length, hasError: true, error: message }),
 		]);
-		const statuses: Array<Record<string, unknown>> = [];
+	});
 
-		const result = await callSessionTool(
-			"mcp__demo_fail",
-			{},
-			{ session, emitStatus: event => statuses.push(event) },
+	describe("todo", () => {
+		it("validates optional nulls before executing", async () => {
+			const todo = todoHarness([{ name: "Regression", tasks: [{ content: "Exercise", status: "in_progress" }] }]);
+			const result = await todo.call({
+				op: "done",
+				phase: "Regression",
+				list: null,
+				task: null,
+				items: null,
+				reason: null,
+			});
+			expect(result).not.toEqual(expect.objectContaining({ hasError: true }));
+			expect(todo.state.phases[0]?.tasks.map(task => task.status)).toEqual(["completed"]);
+		});
+
+		it("recovers a missing operation from raw parse metadata", async () => {
+			const todo = todoHarness([]);
+			const result = await todo.call({
+				list: [{ phase: "Recovered", items: ["From malformed JSON"] }],
+				__parseError: "Unexpected token",
+				__rawJson: '{"list": [broken}',
+			});
+			expect(result).not.toEqual(expect.objectContaining({ hasError: true }));
+			expect(todo.state.phases).toEqual([
+				{ name: "Recovered", tasks: [{ content: "From malformed JSON", status: "in_progress" }] },
+			]);
+		});
+
+		it.each(["todo", "checklist"])(
+			"persists mutations reached as %s to the branch, but not reads or rejected batches",
+			async wireName => {
+				const todo = todoHarness(
+					[{ name: "Ship", tasks: [{ content: "Persist", status: "in_progress" }] }],
+					wireName,
+				);
+				await todo.call({ op: "done", task: "Persist" });
+				expect(todo.lookup).toHaveBeenCalledTimes(1);
+				expect(todo.state.persisted).toEqual([
+					[{ name: "Ship", tasks: [{ content: "Persist", status: "completed" }] }],
+				]);
+				expect(todo.statuses).toEqual([expect.objectContaining({ op: "todo", committed: true })]);
+				await todo.call({ op: "view" });
+				await todo.call({ op: "done", task: "No such task" });
+				expect(todo.state.persisted).toHaveLength(1);
+			},
 		);
 
-		expect(result).toEqual({
-			text: "Error: bad input",
-			details: { serverName: "demo", mcpToolName: "fail", isError: true },
-			hasError: true,
+		it("keeps status events bounded for large checklists", async () => {
+			const todo = todoHarness([
+				{
+					name: "Ship",
+					tasks: Array.from({ length: 100 }, (_, index) => ({
+						content: `Task ${index}`,
+						status: index === 0 ? ("in_progress" as const) : ("pending" as const),
+					})),
+				},
+			]);
+			await todo.call({ op: "done", task: "Task 0" });
+			await todo.call({ op: "view" });
+			expect(todo.state.phases[0]?.tasks[0]?.status).toBe("completed");
+			expect(todo.statuses.map(event => event.committed)).toEqual([true, false]);
+			expect(JSON.stringify(todo.statuses).length).toBeLessThan(500);
 		});
-		expect(statuses).toEqual([
-			expect.objectContaining({
-				op: "mcp__demo_fail",
-				chars: 16,
-				hasError: true,
-				error: "Error: bad input",
+	});
+
+	it.each([
+		["wait", "join_jobs"],
+		["task", "delegate"],
+	])("pauses the watchdog for %s reached through wire alias %s", async (name, alias) => {
+		const ops: string[] = [];
+		const tool = {
+			...createTool(name, async () => {
+				expect(ops).toEqual([EVAL_TIMEOUT_PAUSE_OP]);
+				return text("done");
 			}),
-		]);
-	});
-
-	it("marks results with top-level isError", async () => {
-		const session = createSession([
-			createTool(
-				"custom",
-				async () =>
-					({
-						content: [{ type: "text", text: "preview mismatch" }],
-						isError: true,
-					}) as AgentToolResult,
-			),
-		]);
-		const statuses: Array<Record<string, unknown>> = [];
-
-		const result = await callSessionTool("custom", {}, { session, emitStatus: event => statuses.push(event) });
-
-		expect(result).toEqual({
-			text: "preview mismatch",
-			details: undefined,
-			hasError: true,
-		});
-		expect(statuses).toEqual([
-			expect.objectContaining({
-				op: "custom",
-				chars: 16,
-				hasError: true,
-				error: "preview mismatch",
-			}),
-		]);
-	});
-
-	it("throws when the requested tool is not available in the session registry", async () => {
-		const session = createSession([]);
-
-		await expect(callSessionTool("missing", {}, { session })).rejects.toThrow("Unknown tool from js runtime");
-	});
-
-	it("executes the bridge-authorized tool instead of the raw registry tool", async () => {
-		const rawExecute = vi.fn().mockResolvedValue({ content: [{ type: "text", text: "raw" }] });
-		const authorizedExecute = vi.fn().mockResolvedValue({ content: [{ type: "text", text: "authorized" }] });
-		const session = {
-			...createSession([createTool("write", rawExecute)]),
-			getToolForEvalBridge: () => createTool("write", authorizedExecute),
+			customWireName: alias,
 		};
-
-		const result = await callSessionTool("write", { path: "out.txt", content: "data" }, { session });
-
-		expect(result).toBe("authorized");
-		expect(authorizedExecute).toHaveBeenCalledTimes(1);
-		expect(rawExecute).not.toHaveBeenCalled();
+		const session = {
+			...createSession([tool]),
+			getToolForEvalBridge: (n: string) => (n === alias ? tool : undefined),
+		};
+		expect(await callSessionTool(alias, {}, { session, emitStatus: event => ops.push(event.op) })).toBe("done");
+		expect(ops).toEqual([EVAL_TIMEOUT_PAUSE_OP, EVAL_TIMEOUT_RESUME_OP, name]);
 	});
 
-	it("rejects checkpoint and rewind before reaching the registry", async () => {
-		const execute = vi.fn().mockResolvedValue({ content: [{ type: "text", text: "ok" }] });
-		const session = createSession([createTool("checkpoint", execute), createTool("rewind", execute)]);
-
-		await expect(callSessionTool("checkpoint", { goal: "g" }, { session })).rejects.toThrow(
-			"cannot run through the eval bridge",
-		);
-		await expect(callSessionTool("rewind", { report: "r" }, { session })).rejects.toThrow(
-			"cannot run through the eval bridge",
-		);
+	it.each([
+		["checkpoint", "checkpoint", "cannot run through the eval bridge"],
+		["rewind", "rewind", "cannot run through the eval bridge"],
+		["yield", "yield", "call the direct `yield` tool"],
+		["checkpoint", "savepoint", "`checkpoint` cannot run through the eval bridge"],
+		["rewind", "restorepoint", "`rewind` cannot run through the eval bridge"],
+		["yield", "submit", "`yield` cannot run through the eval bridge"],
+	])("rejects %s (called as %s) that requires a direct tool result", async (name, alias, message) => {
+		const execute = vi.fn().mockResolvedValue(text("not committed"));
+		const tool = name === alias ? createTool(name, execute) : { ...createTool(name, execute), customWireName: alias };
+		const extra =
+			name === alias ? undefined : { getToolForEvalBridge: (n: string) => (n === alias ? tool : undefined) };
+		await expect(harness([tool], extra).call(alias, {})).rejects.toThrow(message);
 		expect(execute).not.toHaveBeenCalled();
 	});
 
-	it("rejects a registry tool excluded from the eval bridge", async () => {
-		const rawExecute = vi.fn().mockResolvedValue({ content: [{ type: "text", text: "raw" }] });
-		const session = {
-			...createSession([createTool("write", rawExecute)]),
-			getToolForEvalBridge: () => undefined,
-		};
-
-		await expect(callSessionTool("write", { path: "out.txt", content: "data" }, { session })).rejects.toThrow(
-			"Unknown tool from js runtime",
+	it("resolves tools through the eval-bridge lookup, never the raw registry", async () => {
+		await expect(harness([]).call("missing", {})).rejects.toThrow("Unknown tool from js runtime");
+		const rawExecute = vi.fn().mockResolvedValue(text("raw"));
+		const authorized = createTool("write", async () => text("authorized"));
+		const raw = [createTool("write", rawExecute)];
+		expect(await harness(raw, { getToolForEvalBridge: () => authorized }).call("write", {})).toBe("authorized");
+		await expect(harness(raw, { getToolForEvalBridge: () => undefined }).call("write", {})).rejects.toThrow(
+			"registered but not available in this session",
 		);
 		expect(rawExecute).not.toHaveBeenCalled();
 	});

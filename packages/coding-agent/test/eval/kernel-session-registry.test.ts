@@ -8,6 +8,7 @@ interface TestOptions {
 	reset?: boolean;
 	signal?: AbortSignal;
 	deadlineMs?: number;
+	claimKernelRestartNotice?: () => boolean;
 }
 
 interface TestResult {
@@ -40,7 +41,6 @@ class FakeKernel {
 }
 
 type ExecuteFakeKernel = (kernel: FakeKernel, code: string, options: TestOptions) => Promise<TestResult>;
-
 type StartFakeKernel = (kernel: FakeKernel, options: TestOptions) => Promise<void>;
 
 function createFakeRegistry(executeWithKernel: ExecuteFakeKernel, onStartKernel?: StartFakeKernel) {
@@ -58,432 +58,351 @@ function createFakeRegistry(executeWithKernel: ExecuteFakeKernel, onStartKernel?
 		},
 		executeWithKernel,
 	});
-	return { kernels, registry };
+	const run = (code: string, options: TestOptions) => registry.executeOnSession(code, "/tmp", options);
+	return { kernels, registry, run };
+}
+
+/** Kernels in `deadAtStart` start dead; starting each kernel in `gated` blocks until its gate is released. */
+function gatedRegistry(executeWithKernel: ExecuteFakeKernel, deadAtStart = [0], gated = [1]) {
+	const gates = new Map(
+		gated.map(index => [index, { started: Promise.withResolvers<void>(), release: Promise.withResolvers<void>() }]),
+	);
+	const startOptions: TestOptions[] = [];
+	const fake = createFakeRegistry(executeWithKernel, async (kernel, options) => {
+		startOptions[kernel.index] = options;
+		if (deadAtStart.includes(kernel.index)) kernel.alive = false;
+		const gate = gates.get(kernel.index);
+		if (!gate) return;
+		gate.started.resolve();
+		await gate.release.promise;
+	});
+	const gate = (index = gated[0]!) => gates.get(index)!;
+	return {
+		...fake,
+		startOptions,
+		started: (index?: number) => gate(index).started.promise,
+		release: (index?: number) => gate(index).release.resolve(),
+		async [Symbol.asyncDispose]() {
+			for (const { release } of gates.values()) release.resolve();
+			await fake.registry.disposeAll();
+		},
+	};
+}
+
+const echo: ExecuteFakeKernel = async (_kernel, code) => ({ cancelled: false, value: code });
+
+async function expectCancelled(execution: Promise<unknown>, timedOut = false): Promise<void> {
+	await expect(execution).rejects.toBeInstanceOf(TestCancelledError);
+	await expect(execution).rejects.toMatchObject({ timedOut });
+}
+
+/** Whether `promise` settles before the event loop's next turn. */
+async function settlesThisTurn(promise: Promise<unknown>): Promise<boolean> {
+	const nextTurn = Promise.withResolvers<void>();
+	setImmediate(nextTurn.resolve);
+	return Promise.race([promise.then(() => true), nextTurn.promise.then(() => false)]);
 }
 
 describe("kernel session recovery", () => {
 	it("preserves partial output without replaying side effects and recovers on the next call", async () => {
 		const effects: string[] = [];
-		const { kernels, registry } = createFakeRegistry(async (kernel, code) => {
-			effects.push(code);
-			if (kernel.index === 0) {
+		await using fake = gatedRegistry(
+			async (kernel, code) => {
+				effects.push(code);
+				if (kernel.index > 0) return { cancelled: false, value: "new cell completed" };
 				kernel.alive = false;
 				return { cancelled: true, value: "partial output before death" };
-			}
-			return { cancelled: false, value: "new cell completed" };
+			},
+			[],
+			[],
+		);
+		expect(await fake.run("first effect", { sessionId: "recovery" })).toEqual({
+			cancelled: true,
+			value: "partial output before death",
 		});
-		try {
-			expect(await registry.executeOnSession("first effect", "/tmp", { sessionId: "recovery" })).toEqual({
-				cancelled: true,
-				value: "partial output before death",
-			});
-			expect(effects).toEqual(["first effect"]);
-			expect(kernels).toHaveLength(1);
-			expect(await registry.executeOnSession("next effect", "/tmp", { sessionId: "recovery" })).toEqual({
-				cancelled: false,
-				value: "new cell completed",
-			});
-			expect(effects).toEqual(["first effect", "next effect"]);
-			expect(kernels[0]?.shutdowns).toBe(1);
-		} finally {
-			await registry.disposeAll();
-		}
+		expect(fake.kernels).toHaveLength(1);
+		expect(await fake.run("next effect", { sessionId: "recovery" })).toEqual({
+			cancelled: false,
+			value: "new cell completed",
+		});
+		expect(effects).toEqual(["first effect", "next effect"]);
+		expect(fake.kernels[0]?.shutdowns).toBe(1);
 	});
 
 	it("coalesces concurrent recovery before dispatch to a dead kernel", async () => {
-		const replacementStarted = Promise.withResolvers<void>();
-		const releaseReplacement = Promise.withResolvers<void>();
 		const executions: string[] = [];
-		const { kernels, registry } = createFakeRegistry(
-			async (_kernel, code) => {
-				executions.push(code);
-				return { cancelled: false, value: code };
-			},
-			async kernel => {
-				if (kernel.index === 0) kernel.alive = false;
-				if (kernel.index !== 1) return;
-				replacementStarted.resolve();
-				await releaseReplacement.promise;
-			},
-		);
-		try {
-			const first = registry.executeOnSession("first", "/tmp", { sessionId: "concurrent" });
-			await replacementStarted.promise;
-			const second = registry.executeOnSession("second", "/tmp", { sessionId: "concurrent" });
-			releaseReplacement.resolve();
-			expect(await Promise.all([first, second])).toEqual([
-				{ cancelled: false, value: "first" },
-				{ cancelled: false, value: "second" },
-			]);
-			expect(executions.sort()).toEqual(["first", "second"]);
-			expect(kernels).toHaveLength(2);
-			expect(kernels[0]?.shutdowns).toBe(1);
-		} finally {
-			releaseReplacement.resolve();
-			await registry.disposeAll();
-		}
+		await using fake = gatedRegistry(async (kernel, code) => {
+			executions.push(code);
+			return echo(kernel, code, {});
+		});
+		const first = fake.run("first", { sessionId: "concurrent" });
+		await fake.started();
+		const second = fake.run("second", { sessionId: "concurrent" });
+		fake.release();
+		expect(await Promise.all([first, second])).toEqual([
+			{ cancelled: false, value: "first" },
+			{ cancelled: false, value: "second" },
+		]);
+		expect(executions.sort()).toEqual(["first", "second"]);
+		expect(fake.kernels).toHaveLength(2);
+		expect(fake.kernels[0]?.shutdowns).toBe(1);
 	});
 
 	it("does not replay a stale execution after a newer call replaces its dead kernel", async () => {
 		const started = Promise.withResolvers<void>();
 		const release = Promise.withResolvers<void>();
 		const effects: string[] = [];
-		const { registry } = createFakeRegistry(async (kernel, code) => {
-			effects.push(code);
-			if (code === "old") {
+		await using fake = gatedRegistry(
+			async (kernel, code) => {
+				effects.push(code);
+				if (code !== "old") return { cancelled: false, value: "new result" };
 				kernel.alive = false;
 				started.resolve();
 				await release.promise;
 				return { cancelled: true, value: "old partial output" };
-			}
-			return { cancelled: false, value: "new result" };
-		});
-		try {
-			const old = registry.executeOnSession("old", "/tmp", { sessionId: "stale" });
-			await started.promise;
-			expect(await registry.executeOnSession("new", "/tmp", { sessionId: "stale" })).toEqual({
-				cancelled: false,
-				value: "new result",
-			});
-			release.resolve();
-			expect(await old).toEqual({ cancelled: true, value: "old partial output" });
-			expect(effects).toEqual(["old", "new"]);
-		} finally {
-			release.resolve();
-			await registry.disposeAll();
-		}
+			},
+			[],
+			[],
+		);
+		const old = fake.run("old", { sessionId: "stale" });
+		await started.promise;
+		expect(await fake.run("new", { sessionId: "stale" })).toEqual({ cancelled: false, value: "new result" });
+		release.resolve();
+		expect(await old).toEqual({ cancelled: true, value: "old partial output" });
+		expect(effects).toEqual(["old", "new"]);
 	});
 
 	it("keeps a shared replacement alive when its initiating caller aborts", async () => {
-		const replacementStarted = Promise.withResolvers<void>();
-		const releaseReplacement = Promise.withResolvers<void>();
 		const controller = new AbortController();
 		const executions: Array<{ code: string; kernel: number }> = [];
-		let replacementOptions: TestOptions | undefined;
-		const { kernels, registry } = createFakeRegistry(
-			async (kernel, code) => {
-				executions.push({ code, kernel: kernel.index });
-				if (kernel.index === 0) {
-					kernel.alive = false;
-					return { cancelled: true, value: "kernel died" };
-				}
-				return { cancelled: false, value: `recovered ${code}` };
-			},
-			async (kernel, options) => {
-				if (kernel.index === 0) kernel.alive = false;
-				if (kernel.index !== 1) return;
-				replacementOptions = options;
-				replacementStarted.resolve();
-				await releaseReplacement.promise;
-			},
-		);
+		await using fake = gatedRegistry(async (kernel, code) => {
+			executions.push({ code, kernel: kernel.index });
+			return { cancelled: false, value: `recovered ${code}` };
+		});
+		const first = fake.run("first", {
+			sessionId: "independent-recovery",
+			signal: controller.signal,
+			deadlineMs: Date.now() + 60_000,
+		});
+		await fake.started();
+		const second = fake.run("second", { sessionId: "independent-recovery" });
+		await Promise.resolve();
+		controller.abort(new Error("cancelled by caller"));
 
-		try {
-			const first = registry.executeOnSession("first", "/tmp", {
-				sessionId: "independent-recovery",
-				signal: controller.signal,
-				deadlineMs: Date.now() + 60_000,
-			});
-			await replacementStarted.promise;
-			const second = registry.executeOnSession("second", "/tmp", { sessionId: "independent-recovery" });
-			await Promise.resolve();
-			controller.abort(new Error("cancelled by caller"));
+		await expectCancelled(first);
+		// The replacement is shared, so it must not inherit the initiating caller's signal or deadline.
+		expect(fake.startOptions[1]?.signal).toBeUndefined();
+		expect(fake.startOptions[1]?.deadlineMs).toBeUndefined();
 
-			let rejection: unknown;
-			try {
-				await first;
-			} catch (error) {
-				rejection = error;
-			}
-			expect(rejection).toBeInstanceOf(TestCancelledError);
-			expect((rejection as TestCancelledError).timedOut).toBe(false);
-			expect(replacementOptions?.signal).toBeUndefined();
-			expect(replacementOptions?.deadlineMs).toBeUndefined();
-
-			releaseReplacement.resolve();
-			expect(await second).toEqual({ cancelled: false, value: "recovered second" });
-			expect(executions).toEqual([{ code: "second", kernel: 1 }]);
-			expect(kernels).toHaveLength(2);
-			expect(kernels[0]?.shutdowns).toBe(1);
-		} finally {
-			releaseReplacement.resolve();
-			await registry.disposeAll();
-		}
+		fake.release();
+		expect(await second).toEqual({ cancelled: false, value: "recovered second" });
+		expect(executions).toEqual([{ code: "second", kernel: 1 }]);
+		expect(fake.kernels[0]?.shutdowns).toBe(1);
 	});
 
 	it("does not dispatch a cell when the caller aborts during replacement", async () => {
-		const replacementStarted = Promise.withResolvers<void>();
-		const releaseReplacement = Promise.withResolvers<void>();
 		const controller = new AbortController();
 		const executions: number[] = [];
-		const { kernels, registry } = createFakeRegistry(
-			async kernel => {
-				executions.push(kernel.index);
-				if (kernel.index === 0) kernel.alive = false;
-				return { cancelled: true, value: "cancelled" };
-			},
-			async kernel => {
-				if (kernel.index === 0) kernel.alive = false;
-				if (kernel.index !== 1) return;
-				replacementStarted.resolve();
-				await releaseReplacement.promise;
-			},
-		);
-
-		try {
-			const execution = registry.executeOnSession("code", "/tmp", {
-				sessionId: "abort-during-replacement",
-				signal: controller.signal,
-			});
-			await replacementStarted.promise;
-			controller.abort(new Error("cancelled by caller"));
-			releaseReplacement.resolve();
-
-			let rejection: unknown;
-			try {
-				await execution;
-			} catch (error) {
-				rejection = error;
-			}
-			expect(rejection).toBeInstanceOf(TestCancelledError);
-			expect((rejection as TestCancelledError).timedOut).toBe(false);
-			expect(executions).toEqual([]);
-			expect(kernels).toHaveLength(2);
-		} finally {
-			releaseReplacement.resolve();
-			await registry.disposeAll();
-		}
-	});
-
-	it("does not retry a dead-kernel cancellation after the caller aborts", async () => {
-		const controller = new AbortController();
-		const executions: number[] = [];
-		const { kernels, registry } = createFakeRegistry(async kernel => {
+		await using fake = gatedRegistry(async kernel => {
 			executions.push(kernel.index);
-			kernel.alive = false;
-			controller.abort(new Error("cancelled by caller"));
 			return { cancelled: true, value: "cancelled" };
 		});
+		const execution = fake.run("code", { sessionId: "abort-during-replacement", signal: controller.signal });
+		await fake.started();
+		controller.abort(new Error("cancelled by caller"));
+		fake.release();
 
-		try {
-			const result = await registry.executeOnSession("code", "/tmp", {
-				sessionId: "abort",
-				signal: controller.signal,
-			});
-
-			expect(result).toEqual({ cancelled: true, value: "cancelled" });
-			expect(executions).toEqual([0]);
-			expect(kernels).toHaveLength(1);
-		} finally {
-			await registry.disposeAll();
-		}
+		await expectCancelled(execution);
+		expect(executions).toEqual([]);
+		expect(fake.kernels).toHaveLength(2);
 	});
 
-	it("preserves a timed-out dead-kernel result without retrying past its deadline", async () => {
+	it.each([
+		{ name: "the caller aborted", abort: true, deadlineMs: undefined },
+		{ name: "its deadline passed", abort: false, deadlineMs: Date.now() - 1 },
+	])("preserves a dead-kernel cancellation without retrying when $name", async ({ abort, deadlineMs }) => {
+		const controller = new AbortController();
 		const executions: number[] = [];
-		const { kernels, registry } = createFakeRegistry(async kernel => {
-			executions.push(kernel.index);
-			kernel.alive = false;
-			return { cancelled: true, value: "partial output and timeout annotation" };
+		await using fake = gatedRegistry(
+			async kernel => {
+				executions.push(kernel.index);
+				kernel.alive = false;
+				if (abort) controller.abort(new Error("cancelled by caller"));
+				return { cancelled: true, value: "partial output" };
+			},
+			[],
+			[],
+		);
+		expect(await fake.run("code", { sessionId: "no-retry", signal: controller.signal, deadlineMs })).toEqual({
+			cancelled: true,
+			value: "partial output",
 		});
-
-		try {
-			const result = await registry.executeOnSession("code", "/tmp", {
-				sessionId: "expired-deadline",
-				deadlineMs: Date.now() - 1,
-			});
-
-			expect(result).toEqual({ cancelled: true, value: "partial output and timeout annotation" });
-			expect(executions).toEqual([0]);
-			expect(kernels).toHaveLength(1);
-		} finally {
-			await registry.disposeAll();
-		}
+		expect(executions).toEqual([0]);
+		expect(fake.kernels).toHaveLength(1);
 	});
 
 	it("times out while acquiring a replacement without dispatching the cell", async () => {
-		const replacementStarted = Promise.withResolvers<void>();
-		const releaseReplacement = Promise.withResolvers<void>();
 		const executions: string[] = [];
-		const { registry } = createFakeRegistry(
-			async (_kernel, code) => {
-				executions.push(code);
-				return { cancelled: false, value: code };
-			},
-			async kernel => {
-				if (kernel.index === 0) kernel.alive = false;
-				if (kernel.index !== 1) return;
-				replacementStarted.resolve();
-				await releaseReplacement.promise;
-			},
-		);
-		try {
-			const execution = registry.executeOnSession("expired", "/tmp", {
-				sessionId: "deadline",
-				deadlineMs: Date.now() + 200,
-			});
-			await replacementStarted.promise;
-			await expect(execution).rejects.toMatchObject({ timedOut: true });
-			expect(executions).toEqual([]);
-			releaseReplacement.resolve();
-			expect(await registry.executeOnSession("next", "/tmp", { sessionId: "deadline" })).toEqual({
-				cancelled: false,
-				value: "next",
-			});
-			expect(executions).toEqual(["next"]);
-		} finally {
-			releaseReplacement.resolve();
-			await registry.disposeAll();
-		}
+		await using fake = gatedRegistry(async (kernel, code) => {
+			executions.push(code);
+			return echo(kernel, code, {});
+		});
+		const execution = fake.run("expired", { sessionId: "deadline", deadlineMs: Date.now() + 200 });
+		await fake.started();
+		await expectCancelled(execution, true);
+		expect(executions).toEqual([]);
+		fake.release();
+		expect(await fake.run("next", { sessionId: "deadline" })).toEqual({ cancelled: false, value: "next" });
+		expect(executions).toEqual(["next"]);
 	});
 
 	it("surfaces uncertain completion after an exception without replaying effects", async () => {
 		const effects: string[] = [];
 		const failure = new Error("transport closed");
-		const { registry } = createFakeRegistry(async (kernel, code) => {
-			effects.push(code);
-			if (kernel.index === 0) {
+		await using fake = gatedRegistry(
+			async (kernel, code) => {
+				effects.push(code);
+				if (kernel.index > 0) return { cancelled: false, value: "recovered" };
 				kernel.alive = false;
 				throw failure;
-			}
-			return { cancelled: false, value: "recovered" };
+			},
+			[],
+			[],
+		);
+		await expect(fake.run("first", { sessionId: "throw" })).rejects.toMatchObject({
+			cause: failure,
+			message: expect.stringContaining("completion is uncertain"),
 		});
-		try {
-			await expect(registry.executeOnSession("first", "/tmp", { sessionId: "throw" })).rejects.toMatchObject({
-				cause: failure,
-				message: expect.stringContaining("completion is uncertain"),
-			});
-			expect(effects).toEqual(["first"]);
-			expect(await registry.executeOnSession("next", "/tmp", { sessionId: "throw" })).toEqual({
-				cancelled: false,
-				value: "recovered",
-			});
-			expect(effects).toEqual(["first", "next"]);
-		} finally {
-			await registry.disposeAll();
-		}
+		expect(await fake.run("next", { sessionId: "throw" })).toEqual({ cancelled: false, value: "recovered" });
+		expect(effects).toEqual(["first", "next"]);
 	});
 
 	it("keeps disposeAll pending until an in-flight replacement shuts down", async () => {
-		const replacementStarted = Promise.withResolvers<void>();
-		const releaseReplacement = Promise.withResolvers<void>();
 		const controller = new AbortController();
-		const { kernels, registry } = createFakeRegistry(
-			async () => {
-				return { cancelled: true, value: "kernel died" };
-			},
-			async kernel => {
-				if (kernel.index === 0) kernel.alive = false;
-				if (kernel.index !== 1) return;
-				replacementStarted.resolve();
-				await releaseReplacement.promise;
-			},
-		);
-		let disposal: Promise<void> | undefined;
+		await using fake = gatedRegistry(async () => ({ cancelled: true, value: "kernel died" }));
+		const execution = fake.run("code", { sessionId: "dispose-all-replacement", signal: controller.signal });
+		await fake.started();
+		controller.abort(new Error("caller left"));
+		await expectCancelled(execution);
 
-		try {
-			const execution = registry.executeOnSession("code", "/tmp", {
-				sessionId: "dispose-all-replacement",
-				signal: controller.signal,
-			});
-			await replacementStarted.promise;
-			controller.abort(new Error("caller left"));
-			await expect(execution).rejects.toBeInstanceOf(TestCancelledError);
+		const disposal = fake.registry.disposeAll();
+		expect(await settlesThisTurn(disposal)).toBe(false);
+		expect(fake.kernels[1]?.shutdowns).toBe(0);
 
-			disposal = registry.disposeAll();
-			const nextTurn = Promise.withResolvers<void>();
-			setImmediate(nextTurn.resolve);
-			const resolvedBeforeReplacement = await Promise.race([
-				disposal.then(() => true),
-				nextTurn.promise.then(() => false),
-			]);
-			expect(resolvedBeforeReplacement).toBe(false);
-			expect(kernels[1]?.shutdowns).toBe(0);
-
-			releaseReplacement.resolve();
-			await disposal;
-			expect(kernels[1]?.shutdowns).toBe(1);
-			expect(kernels[1]?.alive).toBe(false);
-		} finally {
-			controller.abort(new Error("test cleanup"));
-			releaseReplacement.resolve();
-			if (disposal) await disposal;
-			await registry.disposeAll();
-		}
+		fake.release();
+		await disposal;
+		expect(fake.kernels[1]?.shutdowns).toBe(1);
+		expect(fake.kernels[1]?.alive).toBe(false);
 	});
 
 	it("keeps last-owner disposal pending for its replacement without awaiting another owner", async () => {
-		const targetReplacementStarted = Promise.withResolvers<void>();
-		const releaseTargetReplacement = Promise.withResolvers<void>();
-		const unrelatedReplacementStarted = Promise.withResolvers<void>();
-		const releaseUnrelatedReplacement = Promise.withResolvers<void>();
-		const targetController = new AbortController();
-		const unrelatedController = new AbortController();
-		const { kernels, registry } = createFakeRegistry(
-			async () => {
-				return { cancelled: true, value: "kernel died" };
+		await using fake = gatedRegistry(async () => ({ cancelled: true, value: "kernel died" }), [0, 2], [1, 3]);
+		for (const [owner, replacement] of [
+			["target", 1],
+			["unrelated", 3],
+		] as const) {
+			const controller = new AbortController();
+			const execution = fake.run(owner, {
+				sessionId: `${owner}-session`,
+				kernelOwnerId: `${owner}-owner`,
+				signal: controller.signal,
+			});
+			await fake.started(replacement);
+			controller.abort(new Error(`${owner} caller left`));
+			await expectCancelled(execution);
+		}
+
+		const disposal = fake.registry.disposeByOwner("target-owner");
+		expect(await settlesThisTurn(disposal)).toBe(false);
+		expect(fake.kernels[1]?.shutdowns).toBe(0);
+		fake.release(1);
+		expect(await settlesThisTurn(disposal)).toBe(true);
+		expect(fake.kernels[1]).toMatchObject({ shutdowns: 1, alive: false });
+		expect(fake.kernels[3]).toMatchObject({ shutdowns: 0, alive: true });
+	});
+});
+
+describe("kernel restart notice claim", () => {
+	/** A cell in `failBeforeStart` throws before claiming (as a failing prelude does); one in `failAfterStart` claims, then throws. */
+	function claimingRegistry(options?: {
+		unconfirmedShutdown?: boolean;
+		failBeforeStart?: string[];
+		failAfterStart?: string[];
+	}) {
+		const fake = createFakeRegistry(
+			async (_kernel, code, runOptions) => {
+				if (options?.failBeforeStart?.includes(code)) throw new Error(`${code}: prelude failed`);
+				const restarted = runOptions.claimKernelRestartNotice?.() ?? false;
+				if (options?.failAfterStart?.includes(code)) throw new Error(`${code}: failed after start`);
+				return { cancelled: false, value: restarted ? "notice" : "none" };
 			},
 			async kernel => {
-				if (kernel.index === 0 || kernel.index === 2) kernel.alive = false;
-				if (kernel.index === 1) {
-					targetReplacementStarted.resolve();
-					await releaseTargetReplacement.promise;
-				}
-				if (kernel.index === 3) {
-					unrelatedReplacementStarted.resolve();
-					await releaseUnrelatedReplacement.promise;
-				}
+				if (!options?.unconfirmedShutdown) return;
+				kernel.shutdown = async () => {
+					kernel.alive = false;
+					kernel.shutdowns += 1;
+					return { confirmed: false };
+				};
 			},
 		);
-		let disposal: Promise<void> | undefined;
+		return {
+			...fake,
+			cell: async (code: string, extra?: Partial<TestOptions>): Promise<string> =>
+				(await fake.run(code, { sessionId: "claimed", ...extra })).value,
+			async [Symbol.asyncDispose]() {
+				for (const kernel of fake.kernels) kernel.shutdown = FakeKernel.prototype.shutdown;
+				await fake.registry.disposeAll();
+			},
+		};
+	}
 
-		try {
-			const targetExecution = registry.executeOnSession("target", "/tmp", {
-				sessionId: "target-session",
-				kernelOwnerId: "target-owner",
-				signal: targetController.signal,
-			});
-			await targetReplacementStarted.promise;
-			targetController.abort(new Error("target caller left"));
-			await expect(targetExecution).rejects.toBeInstanceOf(TestCancelledError);
+	it("gives the notice to the first cell on a replacement for a kernel that died between cells, once", async () => {
+		await using fake = claimingRegistry();
+		expect(await fake.cell("first")).toBe("none");
+		expect(await fake.cell("second")).toBe("none");
+		fake.kernels[0]!.alive = false;
+		expect(await fake.cell("after death")).toBe("notice");
+		expect(await fake.cell("after notice")).toBe("none");
+		expect(fake.kernels).toHaveLength(2);
+	});
 
-			const unrelatedExecution = registry.executeOnSession("unrelated", "/tmp", {
-				sessionId: "unrelated-session",
-				kernelOwnerId: "unrelated-owner",
-				signal: unrelatedController.signal,
-			});
-			await unrelatedReplacementStarted.promise;
-			unrelatedController.abort(new Error("unrelated caller left"));
-			await expect(unrelatedExecution).rejects.toBeInstanceOf(TestCancelledError);
+	it("leaves the notice for the next cell when a cell fails before it starts", async () => {
+		await using fake = claimingRegistry({ failBeforeStart: ["prelude"] });
+		expect(await fake.cell("first")).toBe("none");
+		fake.kernels[0]!.alive = false;
+		await expect(fake.cell("prelude")).rejects.toThrow("prelude failed");
+		expect(await fake.cell("next")).toBe("notice");
+		expect(await fake.cell("after notice")).toBe("none");
+	});
 
-			disposal = registry.disposeByOwner("target-owner");
-			const targetNextTurn = Promise.withResolvers<void>();
-			setImmediate(targetNextTurn.resolve);
-			const resolvedBeforeTargetReplacement = await Promise.race([
-				disposal.then(() => true),
-				targetNextTurn.promise.then(() => false),
-			]);
-			expect(resolvedBeforeTargetReplacement).toBe(false);
-			expect(kernels[1]?.shutdowns).toBe(0);
-			releaseTargetReplacement.resolve();
-			const unrelatedNextTurn = Promise.withResolvers<void>();
-			setImmediate(unrelatedNextTurn.resolve);
-			const resolvedBeforeUnrelatedReplacement = await Promise.race([
-				disposal.then(() => true),
-				unrelatedNextTurn.promise.then(() => false),
-			]);
-			expect(resolvedBeforeUnrelatedReplacement).toBe(true);
-			expect(kernels[1]?.shutdowns).toBe(1);
-			expect(kernels[1]?.alive).toBe(false);
-			expect(kernels[3]?.shutdowns).toBe(0);
-			expect(kernels[3]?.alive).toBe(true);
-		} finally {
-			targetController.abort(new Error("test cleanup"));
-			unrelatedController.abort(new Error("test cleanup"));
-			releaseTargetReplacement.resolve();
-			releaseUnrelatedReplacement.resolve();
-			if (disposal) await disposal;
-			await registry.disposeAll();
-		}
+	it("does not hand the notice back when the cell that claimed it throws after it starts", async () => {
+		await using fake = claimingRegistry({ failAfterStart: ["throws"] });
+		expect(await fake.cell("first")).toBe("none");
+		fake.kernels[0]!.alive = false;
+		await expect(fake.cell("throws")).rejects.toThrow("failed after start");
+		expect(await fake.cell("next")).toBe("none");
+	});
+
+	it.each([false, true])(
+		"gives the notice when a session is recreated after disposeByOwner (unconfirmed shutdown: %p)",
+		async unconfirmedShutdown => {
+			await using fake = claimingRegistry({ unconfirmedShutdown });
+			const owned = { kernelOwnerId: "owner" };
+			expect(await fake.cell("first", owned)).toBe("none");
+			await fake.registry.disposeByOwner("owner");
+			expect(fake.kernels[0]?.alive).toBe(false);
+			expect(await fake.cell("after disposal", owned)).toBe("notice");
+			expect(await fake.cell("after notice", owned)).toBe("none");
+			expect(fake.kernels).toHaveLength(2);
+		},
+	);
+
+	it("gives no notice after disposeAll or an explicit reset", async () => {
+		await using fake = claimingRegistry();
+		expect(await fake.cell("first")).toBe("none");
+		await fake.registry.disposeAll();
+		expect(await fake.cell("after disposeAll")).toBe("none");
+		expect(await fake.cell("reset", { reset: true })).toBe("none");
+		expect(fake.kernels).toHaveLength(3);
 	});
 });

@@ -1,64 +1,19 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { expect, test } from "bun:test";
 import { resolveOpenAIRequestSetup } from "@oh-my-pi/pi-ai/providers/openai-shared";
+import { withEnv } from "./helpers";
 
-const ORIGINAL_ENV = {
-	SAKANA_BASE_URL: Bun.env.SAKANA_BASE_URL,
-	FUGU_BASE_URL: Bun.env.FUGU_BASE_URL,
-} as const;
+const gateway = "https://gateway.sakana.test";
+const legacy = "https://fugu.sakana.test/v1";
+const openai = "https://api.openai.com/v1";
 
-function restoreEnvVar(name: keyof typeof ORIGINAL_ENV): void {
-	const value = ORIGINAL_ENV[name];
-	if (value === undefined) {
-		delete Bun.env[name];
-		return;
-	}
-	Bun.env[name] = value;
-}
-
-afterEach(() => {
-	restoreEnvVar("SAKANA_BASE_URL");
-	restoreEnvVar("FUGU_BASE_URL");
-});
-
-describe("Sakana AI request base URL override", () => {
-	const sakanaModel = {
-		provider: "sakana",
-		id: "fugu",
-		baseUrl: "https://api.sakana.ai/v1",
-	};
-
-	test("uses SAKANA_BASE_URL and appends /v1 for bundled Sakana models", () => {
-		Bun.env.SAKANA_BASE_URL = "https://gateway.sakana.test/";
-		delete Bun.env.FUGU_BASE_URL;
-
-		const setup = resolveOpenAIRequestSetup(sakanaModel, {
-			apiKey: "sakana-key",
-			messages: [],
-		});
-
-		expect(setup.baseUrl).toBe("https://gateway.sakana.test/v1");
-	});
-
-	test("falls back to FUGU_BASE_URL when SAKANA_BASE_URL is unset", () => {
-		delete Bun.env.SAKANA_BASE_URL;
-		Bun.env.FUGU_BASE_URL = "https://fugu.sakana.test/v1";
-
-		const setup = resolveOpenAIRequestSetup(sakanaModel, {
-			apiKey: "sakana-key",
-			messages: [],
-		});
-
-		expect(setup.baseUrl).toBe("https://fugu.sakana.test/v1");
-	});
-
-	test("does not redirect other OpenAI-compatible providers", () => {
-		Bun.env.SAKANA_BASE_URL = "https://gateway.sakana.test";
-
-		const setup = resolveOpenAIRequestSetup(
-			{ provider: "openai", id: "gpt-5.5", baseUrl: "https://api.openai.com/v1" },
-			{ apiKey: "openai-key", messages: [] },
-		);
-
-		expect(setup.baseUrl).toBe("https://api.openai.com/v1");
+test.each([
+	["sakana", `${gateway}/`, legacy, `${gateway}/v1`],
+	["sakana", undefined, legacy, legacy],
+	["openai", gateway, undefined, openai],
+] as const)("routes %s with SAKANA_BASE_URL=%s and FUGU_BASE_URL=%s", async (provider, base, alias, expected) => {
+	const [id, baseUrl] = provider === "sakana" ? ["fugu", "https://api.sakana.ai/v1"] : ["gpt-5.5", openai];
+	const model = { provider, id, baseUrl, api: "openai-completions", reasoning: false } as const;
+	await withEnv({ SAKANA_BASE_URL: base, FUGU_BASE_URL: alias }, () => {
+		expect(resolveOpenAIRequestSetup(model, { apiKey: "key", messages: [] }).baseUrl).toBe(expected);
 	});
 });

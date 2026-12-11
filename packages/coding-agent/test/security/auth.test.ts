@@ -12,54 +12,50 @@ import { createBrokerAuthStorage } from "../../src/cli/auth-broker-cli";
 import { createExactSecurityOAuthResolver, createSecurityAuthResolver, selectSecurityAuth } from "../../src/security";
 import { AuthStorage, SqliteAuthCredentialStore } from "../../src/session/auth-storage";
 
-function model() {
-	const value = getBundledModel("openai-codex", "gpt-5.6-sol");
-	if (!value) throw new Error("Expected bundled Codex model");
+function bundled(provider: string, id: string) {
+	const value = getBundledModel(provider, id);
+	if (!value) throw new Error(`Expected bundled model ${provider}/${id}`);
 	return value;
+}
+const model = () => bundled("openai-codex", "gpt-5.6-sol");
+const ACCOUNT = { provider: "openai-codex", credentialId: 42, accountId: "workspace-a" };
+const NO_OAUTH = { oauth: { accounts: vi.fn(() => []) } } as unknown as AuthStorage;
+const unauthorized = Object.assign(new Error("401 invalid_api_key"), { status: 401 });
+
+/** An exact resolver over a storage whose `accessById` is `accessById`, pinned to `account`. */
+function exactResolver(accessById: (...args: never[]) => unknown, account: Record<string, unknown> = ACCOUNT) {
+	const authStorage = { oauth: { accessById } } as unknown as AuthStorage;
+	return createExactSecurityOAuthResolver({ authStorage, account: account as typeof ACCOUNT });
 }
 
 describe("exact security OAuth resolver", () => {
 	test("selects an explicit credential without account rotation", () => {
-		const listOAuthAccounts = vi.fn(() => [
+		const accounts = vi.fn(() => [
 			{ credentialId: 11, position: 0, active: true, accountId: "workspace-a" },
 			{ credentialId: 42, position: 1, active: false, accountId: "workspace-b" },
 		]);
-		const selected = selectSecurityAuth(
-			{ oauth: { accounts: listOAuthAccounts } } as unknown as AuthStorage,
-			model(),
-			42,
-			"session-a",
-		);
+		const selected = selectSecurityAuth({ oauth: { accounts } } as unknown as AuthStorage, model(), 42, "session-a");
 		expect(selected).toEqual({ provider: "openai-codex", credentialId: 42, accountId: "workspace-b" });
-		expect(listOAuthAccounts).toHaveBeenCalledWith("openai-codex", "session-a");
+		expect(accounts).toHaveBeenCalledWith("openai-codex", "session-a");
 	});
 
-	test("plans provider-owned authentication for recognized Bedrock routes without OAuth", () => {
-		const authStorage = { oauth: { accounts: vi.fn(() => []) } } as unknown as AuthStorage;
+	test("plans provider-owned authentication for recognized Bedrock routes and rejects other routes", () => {
 		for (const [provider, modelId, api] of [
 			["amazon-bedrock", "us.anthropic.claude-opus-4-8", "bedrock-converse-stream"],
 			["bedrock-mantle", "openai.gpt-5.6-terra", "openai-responses"],
 		] as const) {
-			const bedrockModel = getBundledModel(provider, modelId);
-			if (!bedrockModel) throw new Error(`Expected bundled model ${provider}/${modelId}`);
-			expect(selectSecurityAuth(authStorage, bedrockModel)).toEqual({ provider, api });
+			expect(selectSecurityAuth(NO_OAUTH, bundled(provider, modelId))).toEqual({ provider, api });
 		}
-	});
-
-	test("rejects unsupported provider-owned authentication routes", () => {
-		const authStorage = { oauth: { accounts: vi.fn(() => []) } } as unknown as AuthStorage;
-		expect(() => selectSecurityAuth(authStorage, { provider: "openai", api: "openai-responses" })).toThrow(
+		expect(() => selectSecurityAuth(NO_OAUTH, { provider: "openai", api: "openai-responses" })).toThrow(
 			"require a stored OAuth account",
 		);
-		expect(() => selectSecurityAuth(authStorage, { provider: "amazon-bedrock", api: "openai-responses" })).toThrow(
+		expect(() => selectSecurityAuth(NO_OAUTH, { provider: "amazon-bedrock", api: "openai-responses" })).toThrow(
 			"do not support provider authentication",
 		);
 	});
 
 	test("provider-owned resolver stays within the pinned provider and API", () => {
-		const bedrockModel = getBundledModel("amazon-bedrock", "us.anthropic.claude-opus-4-8");
-		const mantleModel = getBundledModel("bedrock-mantle", "openai.gpt-5.6-terra");
-		if (!bedrockModel || !mantleModel) throw new Error("Expected bundled Bedrock models");
+		const bedrockModel = bundled("amazon-bedrock", "us.anthropic.claude-opus-4-8");
 		const providerResolver = vi.fn(() => "provider-owned");
 		const resolver = createSecurityAuthResolver({
 			authStorage: {} as unknown as AuthStorage,
@@ -67,115 +63,77 @@ describe("exact security OAuth resolver", () => {
 			providerResolver,
 		});
 		expect(resolver(bedrockModel)).toBe("provider-owned");
-		expect(() => resolver(mantleModel)).toThrow("provider mismatch");
+		expect(() => resolver(bundled("bedrock-mantle", "openai.gpt-5.6-terra"))).toThrow("provider mismatch");
 		expect(() => resolver({ ...bedrockModel, api: "openai-responses" })).toThrow("API mismatch");
 		expect(providerResolver).toHaveBeenCalledTimes(1);
 	});
 
-	test("resolves and refreshes only the pinned durable row", async () => {
-		const getOAuthAccessByCredentialId = vi.fn(async (_provider, credentialId, options) => ({
-			ok: true as const,
-			accessToken: options?.forceRefresh ? "refreshed" : "initial",
-			credentialId,
-			accountId: "workspace-a",
-		}));
-		const authStorage = { oauth: { accessById: getOAuthAccessByCredentialId } } as unknown as AuthStorage;
-		const resolver = createExactSecurityOAuthResolver({
-			authStorage,
-			account: { provider: "openai-codex", credentialId: 42, accountId: "workspace-a" },
-		});
-		const apiKey = resolver(model());
-		expect(typeof apiKey).toBe("function");
-		const exact = apiKey as ApiKeyResolver;
-		expect(await exact({ lastChance: false, error: undefined })).toBe("initial");
-		expect(await exact({ lastChance: false, error: new Error("401") })).toBe("refreshed");
-		expect(await exact({ lastChance: true, error: new Error("401") })).toBeUndefined();
-		expect(getOAuthAccessByCredentialId.mock.calls.map(call => call[1])).toEqual([42, 42]);
-	});
-
-	test("rejects a model whose provider crosses the pinned OAuth boundary", async () => {
-		const getOAuthAccessByCredentialId = vi.fn(async () => ({
-			ok: true as const,
-			accessToken: "must-not-be-requested",
-			credentialId: 42,
-			accountId: "workspace-a",
-		}));
-		const authStorage = { oauth: { accessById: getOAuthAccessByCredentialId } } as unknown as AuthStorage;
-		const resolver = createExactSecurityOAuthResolver({
-			authStorage,
-			account: { provider: "openai-codex", credentialId: 42, accountId: "workspace-a" },
-		});
-		const wrongProviderModel = { ...model(), provider: "anthropic" } as unknown as Parameters<typeof resolver>[0];
-		expect(() => resolver(wrongProviderModel)).toThrow("provider mismatch");
-		expect(getOAuthAccessByCredentialId).not.toHaveBeenCalled();
-	});
-
-	test("fails closed when any durable account identity changes", async () => {
-		const account = {
-			provider: "openai-codex",
-			credentialId: 42,
-			accountId: "workspace-a",
-			email: "owner@example.com",
-			organizationId: "org-a",
-			organizationName: "Workspace A",
-		};
-		const resolved = {
-			credentialId: 42,
-			accountId: "workspace-a",
-			email: "owner@example.com",
-			orgId: "org-a",
-			orgName: "Workspace A",
-		};
-		for (const mismatch of [
-			{ credentialId: 99 },
-			{ accountId: "workspace-b" },
-			{ email: "other@example.com" },
-			{ orgId: "org-b" },
-			{ orgName: "Workspace B" },
-		]) {
-			const authStorage = {
-				oauth: {
-					accessById: async () => ({
-						ok: true as const,
-						accessToken: "token",
-						...resolved,
-						...mismatch,
-					}),
-				},
-			} as unknown as AuthStorage;
-			const resolver = createExactSecurityOAuthResolver({ authStorage, account });
-			const exact = resolver(model()) as ApiKeyResolver;
-			await expect(exact({ lastChance: false, error: undefined })).rejects.toThrow("identity mismatch");
-		}
-	});
-
-	test("fails closed when the refreshed row loses its workspace identity", async () => {
-		const authStorage = {
-			oauth: {
-				accessById: async () => ({
+	test("resolves and refreshes only the pinned durable row, never crossing its provider", async () => {
+		// A structured-credential provider: the bearer wraps, and differs from, the access token.
+		const accessById = vi.fn(
+			async (_provider: string, credentialId: number, options?: { forceRefresh?: boolean }) => {
+				const stage = options?.forceRefresh ? "refreshed" : "initial";
+				return {
 					ok: true as const,
-					accessToken: "token",
-					credentialId: 42,
-					accountId: undefined,
-				}),
+					accessToken: `${stage}-access`,
+					apiKey: `${stage}-key`,
+					credentialId,
+					accountId: "workspace-a",
+				};
 			},
-		} as unknown as AuthStorage;
-		const resolver = createExactSecurityOAuthResolver({
-			authStorage,
-			account: { provider: "openai-codex", credentialId: 42, accountId: "workspace-a" },
-		});
+		);
+		const resolver = exactResolver(accessById);
+		expect(() =>
+			resolver({ ...model(), provider: "anthropic" } as unknown as Parameters<typeof resolver>[0]),
+		).toThrow("provider mismatch");
+		expect(accessById).not.toHaveBeenCalled();
 		const exact = resolver(model()) as ApiKeyResolver;
-		let caught: unknown;
-		try {
-			await exact({ lastChance: false, error: undefined });
-		} catch (error) {
-			caught = error;
+		expect(await exact({ lastChance: false, error: undefined })).toBe("initial-key");
+		expect(await exact({ lastChance: false, error: unauthorized, previousKey: "initial-key" })).toBe("refreshed-key");
+		expect(await exact({ lastChance: true, error: unauthorized })).toBeUndefined();
+		expect(accessById.mock.calls.map(call => call[1])).toEqual([42, 42]);
+		// Broker auth recovery must name the access token the rejected bearer wrapped.
+		expect(accessById.mock.calls[1]?.[2]).toMatchObject({
+			forceRefresh: true,
+			refreshReason: "auth-recovery",
+			rejectedAccessToken: "initial-access",
+		});
+	});
+
+	test.each([
+		{ credentialId: 99 },
+		{ accountId: "workspace-b" },
+		{ email: "other@example.com" },
+		{ orgId: "org-b" },
+		{ orgName: "Workspace B" },
+		{ accountId: undefined },
+	])("fails closed when a durable account identity changes: %j", async mismatch => {
+		const resolver = exactResolver(
+			async () => ({
+				ok: true as const,
+				accessToken: "token",
+				credentialId: 42,
+				accountId: "workspace-a",
+				email: "owner@example.com",
+				orgId: "org-a",
+				orgName: "Workspace A",
+				...mismatch,
+			}),
+			{ ...ACCOUNT, email: "owner@example.com", organizationId: "org-a", organizationName: "Workspace A" },
+		);
+		const error = await Promise.resolve(
+			(resolver(model()) as ApiKeyResolver)({ lastChance: false, error: undefined }),
+		).then(
+			() => undefined,
+			(caught: unknown) => caught,
+		);
+		if (!(error instanceof Error)) throw new Error("expected identity mismatch");
+		expect(error.message).toContain("identity mismatch");
+		// A lost identity names neither the pinned nor the missing value.
+		if ("accountId" in mismatch && mismatch.accountId === undefined) {
+			expect(error.message).not.toContain("workspace-a");
+			expect(error.message).not.toContain("undefined");
 		}
-		expect(caught).toBeInstanceOf(Error);
-		if (!(caught instanceof Error)) throw new Error("expected identity mismatch");
-		expect(caught.message).toContain("identity mismatch");
-		expect(caught.message).not.toContain("workspace-a");
-		expect(caught.message).not.toContain("undefined");
 	});
 
 	test("a provider 401 reuses the auth broker's recent mint for the pinned row", async () => {
@@ -232,8 +190,6 @@ describe("exact security OAuth resolver", () => {
 				account: { provider, credentialId, accountId: "workspace-a" },
 			});
 			const exact = resolver({ ...model(), provider }) as ApiKeyResolver;
-
-			const unauthorized = Object.assign(new Error("401 invalid_api_key"), { status: 401 });
 			expect(await exact({ lastChance: false, error: unauthorized })).toBe("access-1");
 			expect(mints).toBe(1);
 			// Any other forced refresh still mints.

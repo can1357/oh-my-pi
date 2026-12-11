@@ -2,8 +2,9 @@ import { afterEach, beforeEach, describe, expect, test, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import { scheduler } from "node:timers/promises";
 import { resolvedApiKeyBearer, withAuth } from "@oh-my-pi/pi-ai";
-import { type AuthCredentialStore, AuthStorage, SqliteAuthCredentialStore } from "@oh-my-pi/pi-ai/auth-storage";
+import { AuthStorage, type OAuthCredential, SqliteAuthCredentialStore } from "@oh-my-pi/pi-ai/auth-storage";
 import { ProviderHttpError } from "@oh-my-pi/pi-ai/error";
 import * as oauthUtils from "@oh-my-pi/pi-ai/registry/oauth";
 import { registerOAuthProvider, unregisterOAuthProviders } from "@oh-my-pi/pi-ai/registry/oauth";
@@ -14,61 +15,67 @@ import { OAuthRefresher } from "../src/auth/refresh";
 
 const PROVIDER = "unit-rotate-oauth";
 const SOURCE = "auth-storage-force-refresh-rotate-test";
-
-const CODEX_PROVIDER = "openai-codex";
 const DAYBREAK_MODEL = "gpt-daybreak-blue-latest";
-const CODEX_CHATGPT_MODEL_DENIAL =
-	"The 'gpt-daybreak-blue-latest' model is not supported when using Codex with a ChatGPT account. (code=invalid_request_error)";
-const CURSOR_PROVIDER = "cursor";
-const CURSOR_MODEL = "cursor-grok-4.6";
-const CURSOR_PLAN_DENIAL =
+const ORG_DENIAL_BODY =
+	'403 {"type":"error","error":{"type":"permission_error","message":"OAuth authentication is currently not allowed for this organization.","details":{"error_code":"oauth_not_allowed_for_organization"}}}';
+const CYBER_POLICY_MESSAGE =
+	"Codex error event: This content was flagged for possible cybersecurity risk. Join Trusted Access for Cyber. (code=cyber_policy)";
+const XAI_CREDITS_MESSAGE =
+	"403 You have run out of credits or need a Grok subscription. Add credits at https://grok.com/?_s=usage or upgrade at https://grok.com/supergrok. (type=personal-team-blocked:spending-limit)";
+const CURSOR_PLAN_DENIAL_MESSAGE =
 	'Connect error resource_exhausted: Error [details: {"error":"ERROR_RATE_LIMITED_CHANGEABLE","details":{"title":"Named models unavailable","detail":"Free plans can only use Auto."}}]';
+const CODEX_MODEL_DENIAL = new ProviderHttpError(
+	"The 'gpt-daybreak-blue-latest' model is not supported when using Codex with a ChatGPT account. (code=invalid_request_error)",
+	400,
+	{ code: "invalid_request_error" },
+);
+
+type OAuthRow = { id: number; credential: OAuthCredential };
+
 function farExpiry(): number {
 	return Date.now() + 60 * 60_000;
 }
 
+function statusError(message: string, status: number): Error & { status: number } {
+	return Object.assign(new Error(message), { status });
+}
+
 function authError(): Error & { status: number } {
-	return Object.assign(new Error("401 authentication_error"), { status: 401 });
+	return statusError("401 authentication_error", 401);
 }
 
 function usageLimitError(): Error & { status: number } {
-	return Object.assign(new Error("You have hit your ChatGPT usage limit (pro plan). Try again in ~158 min."), {
-		status: 429,
-	});
+	return statusError("You have hit your ChatGPT usage limit (pro plan). Try again in ~158 min.", 429);
 }
 
-function quotaPayloadError(message: string, status?: number): Error & { status?: number } {
-	return status === undefined ? new Error(message) : Object.assign(new Error(message), { status });
+function oauth(access: string, extra: Partial<OAuthCredentials> = {}): OAuthCredential {
+	return { type: "oauth", access, refresh: `ref-${access}`, expires: farExpiry(), ...extra };
 }
 
-function invalidRequestError(): Error & { status: number } {
-	return Object.assign(new Error("400 invalid_request_error: model unsupported"), { status: 400 });
+function anthropicModel404(modelId: string): ProviderHttpError {
+	const body = { type: "error", error: { type: "not_found_error", message: `model: ${modelId}` } };
+	return new ProviderHttpError(`404 ${JSON.stringify(body)}`, 404, { code: "not_found_error" });
 }
 
 describe("AuthStorage forceRefresh + rotateSessionCredential", () => {
-	let tempDir = "";
-	let store: AuthCredentialStore | undefined;
-	let authStorage: AuthStorage | undefined;
+	let tempDir: string;
+	let store: SqliteAuthCredentialStore;
+	let auth: AuthStorage;
 
 	beforeEach(async () => {
 		tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "pi-ai-rotate-"));
 		store = await SqliteAuthCredentialStore.open(path.join(tempDir, "agent.db"));
-		authStorage = new AuthStorage(store);
+		auth = new AuthStorage(store, { usageProviderResolver: () => undefined });
 	});
 
 	afterEach(async () => {
 		vi.restoreAllMocks();
 		unregisterOAuthProviders(SOURCE);
-		store?.close();
-		store = undefined;
-		authStorage = undefined;
-		if (tempDir) {
-			await removeWithRetries(tempDir);
-			tempDir = "";
-		}
+		store.close();
+		await removeWithRetries(tempDir);
 	});
 
-	function registerProvider(onRefresh?: () => void, nextAccess?: () => string): void {
+	function registerProvider(nextAccess = () => "minted-access"): void {
 		registerOAuthProvider({
 			id: PROVIDER,
 			name: "Rotate Unit",
@@ -77,13 +84,7 @@ describe("AuthStorage forceRefresh + rotateSessionCredential", () => {
 				return { access: "login", refresh: "login", expires: farExpiry() };
 			},
 			async refreshToken(credentials) {
-				onRefresh?.();
-				return {
-					...credentials,
-					access: nextAccess?.() ?? "minted-access",
-					refresh: "minted-refresh",
-					expires: farExpiry(),
-				};
+				return { ...credentials, access: nextAccess(), refresh: "minted-refresh", expires: farExpiry() };
 			},
 			getApiKey(credentials) {
 				return credentials.access;
@@ -91,280 +92,177 @@ describe("AuthStorage forceRefresh + rotateSessionCredential", () => {
 		});
 	}
 
-	test("forceRefresh re-mints a not-yet-expired token; a normal resolve uses the cached token", async () => {
-		if (!authStorage) throw new Error("test setup failed");
+	function seed(accesses: string[], provider = PROVIDER, extra?: (access: string) => Partial<OAuthCredentials>) {
+		const credentials = accesses.map(access => oauth(access, extra?.(access)));
+		return auth.credentials.set(provider, credentials);
+	}
+
+	function seedApiKeys(keys: string[]) {
+		const credentials = keys.map(key => ({ type: "api_key" as const, key }));
+		return auth.credentials.set(PROVIDER, credentials);
+	}
+
+	function oauthRow(access: string, provider = PROVIDER): OAuthRow {
+		const row = store
+			.listAuthCredentials(provider)
+			.find(entry => entry.credential.type === "oauth" && entry.credential.access === access);
+		if (row?.credential.type !== "oauth") throw new Error(`missing OAuth row ${access}`);
+		return { id: row.id, credential: row.credential };
+	}
+
+	/** Seeds two OAuth accounts and resolves `sessionId` onto one of them. */
+	async function pinnedPair(sessionId: string): Promise<{ previousKey: string; target: OAuthRow; sibling: OAuthRow }> {
+		await seed(["acc-A", "acc-B"]);
+		const previousKey = await auth.keys.get(PROVIDER, sessionId);
+		if (!previousKey) throw new Error("expected initial OAuth bearer");
+		return {
+			previousKey,
+			target: oauthRow(previousKey),
+			sibling: oauthRow(previousKey === "acc-A" ? "acc-B" : "acc-A"),
+		};
+	}
+
+	/** Simulates a peer process refreshing `row`'s bearer behind this storage's back. */
+	async function peerRefresh(row: OAuthRow): Promise<string> {
+		const access = `${row.credential.access}-refreshed`;
+		store.updateAuthCredential(row.id, { ...row.credential, access });
+		await auth.credentials.reload();
+		return access;
+	}
+
+	async function sessionlessSelections(): Promise<Set<string | undefined>> {
+		const selections = new Set<string | undefined>();
+		for (let index = 0; index < 6; index += 1) selections.add(await auth.keys.get(PROVIDER));
+		return selections;
+	}
+
+	test("forceRefresh re-mints a not-yet-expired token under a stable credentialId; plain resolves use the cache", async () => {
 		let refreshCalls = 0;
 		registerProvider(() => {
 			refreshCalls += 1;
+			return "minted-access";
 		});
-		await authStorage.credentials.set(PROVIDER, [
-			{ type: "oauth", access: "cached-access", refresh: "cached-refresh", expires: farExpiry() },
-		]);
+		await seed(["cached-access"]);
 
-		const cached = await authStorage.keys.get(PROVIDER, "s-control");
-		expect(cached).toBe("cached-access");
+		expect(await auth.keys.get(PROVIDER, "s-control")).toBe("cached-access");
+		const cached = await auth.oauth.access(PROVIDER, "oauth-identity");
+		expect(cached?.accessToken).toBe("cached-access");
 		expect(refreshCalls).toBe(0);
+		const credentialId = cached?.credentialId;
+		expect(typeof credentialId).toBe("number");
 
-		const forced = await authStorage.keys.get(PROVIDER, "s-force", { forceRefresh: true });
-		expect(forced).toBe("minted-access");
+		expect(await auth.keys.get(PROVIDER, "s-force", { forceRefresh: true })).toBe("minted-access");
 		expect(refreshCalls).toBe(1);
-
 		// The re-minted credential is persisted, so the next plain resolve sees it.
-		const after = await authStorage.keys.get(PROVIDER, "s-after");
-		expect(after).toBe("minted-access");
+		expect(await auth.keys.get(PROVIDER, "s-after")).toBe("minted-access");
+		const forced = await auth.oauth.access(PROVIDER, "oauth-identity", { forceRefresh: true });
+		expect(forced).toMatchObject({ accessToken: "minted-access", credentialId });
+		expect(await auth.oauth.access(PROVIDER, "oauth-identity")).toMatchObject({ credentialId });
 	});
 
 	test("cached refresh rebinds a pinned account by id after preceding row removal", async () => {
-		if (!authStorage || !store) throw new Error("test setup failed");
 		registerProvider();
-		await authStorage.credentials.set(
-			PROVIDER,
-			["A", "B", "C"].map(accountId => ({
-				type: "oauth" as const,
-				access: `cached-${accountId}`,
-				refresh: `refresh-${accountId}`,
-				accountId,
-				expires: farExpiry(),
-			})),
-		);
+		await seed(["cached-A", "cached-B", "cached-C"], PROVIDER, access => ({ accountId: access }));
 		const [preceding, target] = store.listAuthCredentials(PROVIDER);
 		if (!preceding || target?.credential.type !== "oauth") throw new Error("expected accounts A and B");
-		authStorage.sessions.pin(PROVIDER, "selector-cached-refresh", target.id);
-
-		const storage = authStorage;
-		const credentialStore = store;
+		auth.sessions.pin(PROVIDER, "selector-cached-refresh", target.id);
 		const cachedCredential = target.credential;
 		vi.spyOn(OAuthRefresher.prototype, "refresh").mockImplementationOnce(async () => {
-			await credentialStore.deleteAuthCredential(preceding.id, "concurrent removal");
-			await storage.credentials.reload();
+			await store.deleteAuthCredential(preceding.id, "concurrent removal");
+			await auth.credentials.reload();
 			return cachedCredential;
 		});
-		// B moves from index 1 to 0 while the cached refresh is awaited.
-		// Reusing index 1 would silently send account C's bearer instead.
-		expect(await storage.keys.get(PROVIDER, "selector-cached-refresh", { forceRefresh: true })).toBe("cached-B");
+		// B moves from index 1 to 0 while the cached refresh is awaited; reusing index 1 would send C's bearer.
+		expect(await auth.keys.get(PROVIDER, "selector-cached-refresh", { forceRefresh: true })).toBe("cached-B");
 	});
 
 	test("forced refresh does not suppress a token entering its normal refresh-skew window", async () => {
-		if (!authStorage || !store) throw new Error("test setup failed");
-		let refreshCalls = 0;
 		let issued = 0;
-		registerProvider(
-			() => {
-				refreshCalls += 1;
-			},
-			() => `minted-access-${++issued}`,
-		);
-		await authStorage.credentials.set(PROVIDER, {
-			type: "oauth",
-			access: "cached-access",
-			refresh: "cached-refresh",
-			expires: farExpiry(),
-		});
-		const row = store.listAuthCredentials(PROVIDER).find(entry => entry.credential.type === "oauth");
-		if (!row || row.credential.type !== "oauth") throw new Error("expected stored OAuth row");
+		registerProvider(() => `minted-access-${++issued}`);
+		await seed(["cached-access"]);
+		const { id } = oauthRow("cached-access");
 
-		await authStorage.oauth.refresh(row.id);
-		expect(refreshCalls).toBe(1);
-		const persisted = store.listAuthCredentials(PROVIDER).find(entry => entry.id === row.id);
-		if (!persisted || persisted.credential.type !== "oauth") throw new Error("expected refreshed OAuth row");
-		store.updateAuthCredential(row.id, { ...persisted.credential, expires: Date.now() + 30_000 });
-		await authStorage.reload();
+		await auth.oauth.refresh(id);
+		store.updateAuthCredential(id, { ...oauthRow("minted-access-1").credential, expires: Date.now() + 30_000 });
+		await auth.reload();
 
-		const refreshedNearExpiry = await authStorage.oauth.refresh(row.id);
-		expect(refreshedNearExpiry.credential).toMatchObject({ type: "oauth", access: "minted-access-2" });
-		expect(refreshCalls).toBe(2);
-	});
-
-	test("getOAuthAccess includes a stable credentialId across cached and forced refresh resolves", async () => {
-		if (!authStorage) throw new Error("test setup failed");
-		registerProvider();
-		await authStorage.credentials.set(PROVIDER, [
-			{ type: "oauth", access: "cached-access", refresh: "cached-refresh", expires: farExpiry() },
-		]);
-
-		const cached = await authStorage.oauth.access(PROVIDER, "oauth-identity");
-		expect(cached?.accessToken).toBe("cached-access");
-		expect(typeof cached?.credentialId).toBe("number");
-		const credentialId = cached?.credentialId;
-		if (credentialId === undefined) throw new Error("expected OAuth credential id");
-
-		const forced = await authStorage.oauth.access(PROVIDER, "oauth-identity", { forceRefresh: true });
-		expect(forced?.accessToken).toBe("minted-access");
-		expect(forced?.credentialId).toBe(credentialId);
-
-		const after = await authStorage.oauth.access(PROVIDER, "oauth-identity");
-		expect(after?.accessToken).toBe("minted-access");
-		expect(after?.credentialId).toBe(credentialId);
-	});
-
-	test("rotateSessionCredential(401) blocks + clears the sticky and rotates to a sibling", async () => {
-		if (!authStorage) throw new Error("test setup failed");
-		registerProvider();
-		await authStorage.credentials.set(PROVIDER, [
-			{ type: "oauth", access: "acc-A", refresh: "ref-A", expires: farExpiry() },
-			{ type: "oauth", access: "acc-B", refresh: "ref-B", expires: farExpiry() },
-		]);
-
-		const first = await authStorage.keys.get(PROVIDER, "sess");
-		expect(["acc-A", "acc-B"]).toContain(first ?? "");
-
-		const usageLimitSpy = vi.spyOn(authStorage.limits, "markReached");
-		const rotated = await authStorage.limits.rotate(PROVIDER, "sess", { error: authError() });
-
-		expect(rotated.switched).toBe(true);
-		// A hard 401 must NOT take the usage-limit code path.
-		expect(usageLimitSpy).not.toHaveBeenCalled();
-
-		const second = await authStorage.keys.get(PROVIDER, "sess");
-		expect(["acc-A", "acc-B"]).toContain(second ?? "");
-		expect(second).not.toBe(first);
+		expect((await auth.oauth.refresh(id)).credential).toMatchObject({ type: "oauth", access: "minted-access-2" });
+		expect(issued).toBe(2);
 	});
 
 	test("a routine refresh does not disable sibling failover on a later 401", async () => {
-		if (!authStorage || !store) throw new Error("test setup failed");
 		registerProvider();
-		await authStorage.credentials.set(PROVIDER, [
-			{ type: "oauth", access: "routine-A", refresh: "ref-A", expires: farExpiry() },
-			{ type: "oauth", access: "routine-B", refresh: "ref-B", expires: farExpiry() },
-		]);
-		const [target, sibling] = store.listAuthCredentials(PROVIDER);
-		if (!target || sibling?.credential.type !== "oauth") throw new Error("expected two OAuth rows");
+		await seed(["routine-A", "routine-B"]);
+		const target = oauthRow("routine-A");
 		const sessionId = "routine-refresh-then-401";
-		authStorage.sessions.pin(PROVIDER, sessionId, target.id);
+		auth.sessions.pin(PROVIDER, sessionId, target.id);
 
-		const refreshed = await authStorage.oauth.refresh(target.id);
+		const refreshed = await auth.oauth.refresh(target.id);
 		expect(refreshed.credential).toMatchObject({ type: "oauth", access: "minted-access" });
-		expect(
-			await authStorage.limits.rotate(PROVIDER, sessionId, {
-				credentialId: target.id,
-				apiKey: "minted-access",
-				error: authError(),
-			}),
-		).toEqual({ switched: true });
-		expect(await authStorage.keys.get(PROVIDER, sessionId)).toBe(sibling.credential.access);
+		const rotated = await auth.limits.rotate(PROVIDER, sessionId, {
+			credentialId: target.id,
+			apiKey: "minted-access",
+			error: authError(),
+		});
+		expect(rotated).toEqual({ switched: true });
+		expect(await auth.keys.get(PROVIDER, sessionId)).toBe("routine-B");
 	});
 
 	test("resolver binds stored API keys to their credential rows", async () => {
-		if (!authStorage || !store) throw new Error("test setup failed");
-		await authStorage.credentials.set(PROVIDER, { type: "api_key", key: "stored-key" });
-		const row = store.listAuthCredentials(PROVIDER).find(entry => entry.credential.type === "api_key");
-		if (!row) throw new Error("expected stored API key row");
-		const resolved = await authStorage.keys.resolver(PROVIDER)({ lastChance: false, error: undefined });
-		expect(resolved).toEqual({ apiKey: "stored-key", credentialId: row.id });
+		await seedApiKeys(["stored-key"]);
+		const [row] = store.listAuthCredentials(PROVIDER);
+		const resolved = await auth.keys.resolver(PROVIDER)({ lastChance: false, error: undefined });
+		expect(resolved).toEqual({ apiKey: "stored-key", credentialId: row?.id });
 	});
 
 	test("resolver rotates the credential matching previousKey instead of a stale sticky", async () => {
-		if (!authStorage) throw new Error("test setup failed");
-		await authStorage.credentials.set(PROVIDER, [
-			{ type: "api_key", key: "sticky-key" },
-			{ type: "api_key", key: "failed-key" },
-			{ type: "api_key", key: "survivor-key" },
-		]);
-
+		await seedApiKeys(["sticky-key", "failed-key", "survivor-key"]);
 		const sessionId = "resolver-previous-key";
-		const sticky = await authStorage.keys.get(PROVIDER, sessionId);
-		if (!sticky) throw new Error("expected initial sticky credential");
+		const sticky = await auth.keys.get(PROVIDER, sessionId);
 		const failed = sticky === "failed-key" ? "sticky-key" : "failed-key";
-		const resolver = authStorage.keys.resolver(PROVIDER, { sessionId });
 
-		const retry = await resolver({
-			lastChance: true,
-			error: authError(),
-			previousKey: failed,
-		});
+		const resolver = auth.keys.resolver(PROVIDER, { sessionId });
+		const retry = await resolver({ lastChance: true, error: authError(), previousKey: failed });
 
 		expect(resolvedApiKeyBearer(retry)).toBe(sticky);
-		expect(resolvedApiKeyBearer(retry)).not.toBe(failed);
-
-		const laterSelections = new Set<string>();
-		for (let index = 0; index < 6; index += 1) {
-			const selected = await authStorage.keys.get(PROVIDER);
-			if (selected) laterSelections.add(selected);
-		}
-		expect(laterSelections.has(failed)).toBe(false);
-		expect(laterSelections.has(sticky)).toBe(true);
+		const later = await sessionlessSelections();
+		expect(later.has(failed)).toBe(false);
+		expect(later.has(sticky)).toBe(true);
 	});
 
-	test("resolver rotates away from the account matching a stale OAuth bearer", async () => {
-		if (!authStorage || !store) throw new Error("test setup failed");
+	// A peer refreshed the failed account's bearer: a quota failure still rotates away from that
+	// account, while a stale 401 re-resolves the account's fresh bearer.
+	test.each([
+		{ name: "usage limit", error: usageLimitError, rotatesAway: true },
+		{ name: "401", error: authError, rotatesAway: false },
+	])("resolver handles a stale OAuth bearer after a $name", async ({ error, rotatesAway }) => {
 		registerProvider();
-		await authStorage.credentials.set(PROVIDER, [
-			{ type: "oauth", access: "stale-A", refresh: "ref-A", expires: farExpiry() },
-			{ type: "oauth", access: "stale-B", refresh: "ref-B", expires: farExpiry() },
-		]);
+		const sessionId = "resolver-stale-bearer";
+		const { previousKey, target, sibling } = await pinnedPair(sessionId);
+		const refreshedKey = await peerRefresh(target);
 
-		const sessionId = "resolver-concurrent-refresh";
-		const previousKey = await authStorage.keys.get(PROVIDER, sessionId);
-		if (!previousKey) throw new Error("expected initial OAuth bearer");
-		const rows = store.listAuthCredentials(PROVIDER);
-		const target = rows.find(row => row.credential.type === "oauth" && row.credential.access === previousKey);
-		const sibling = rows.find(row => row.id !== target?.id);
-		if (target?.credential.type !== "oauth" || sibling?.credential.type !== "oauth") {
-			throw new Error("expected target and sibling OAuth rows");
-		}
-		store.updateAuthCredential(target.id, {
-			...target.credential,
-			access: `${previousKey}-refreshed`,
-		});
-		await authStorage.credentials.reload();
-
-		const retry = await authStorage.keys.resolver(PROVIDER, { sessionId })({
+		const retry = await auth.keys.resolver(PROVIDER, { sessionId })({
 			lastChance: true,
-			error: usageLimitError(),
+			error: error(),
 			previousKey,
 		});
 
-		expect(retry).toMatchObject({ apiKey: sibling.credential.access, credentialId: sibling.id });
-		expect(await authStorage.keys.get(PROVIDER, sessionId)).toBe(sibling.credential.access);
-	});
-
-	test("resolver re-resolves a peer-refreshed OAuth bearer after a stale 401", async () => {
-		if (!authStorage || !store) throw new Error("test setup failed");
-		registerProvider();
-		await authStorage.credentials.set(PROVIDER, [
-			{ type: "oauth", access: "auth-A", refresh: "ref-A", expires: farExpiry() },
-			{ type: "oauth", access: "auth-B", refresh: "ref-B", expires: farExpiry() },
-		]);
-
-		const sessionId = "resolver-stale-auth";
-		const previousKey = await authStorage.keys.get(PROVIDER, sessionId);
-		if (!previousKey) throw new Error("expected initial OAuth bearer");
-		const target = store
-			.listAuthCredentials(PROVIDER)
-			.find(row => row.credential.type === "oauth" && row.credential.access === previousKey);
-		if (target?.credential.type !== "oauth") throw new Error("expected failed OAuth credential row");
-		const refreshedKey = `${previousKey}-refreshed`;
-		store.updateAuthCredential(target.id, { ...target.credential, access: refreshedKey });
-		await authStorage.credentials.reload();
-
-		const retry = await authStorage.keys.resolver(PROVIDER, { sessionId })({
-			lastChance: true,
-			error: authError(),
-			previousKey,
-		});
-
-		expect(retry).toMatchObject({ apiKey: refreshedKey, credentialId: target.id });
-		expect(await authStorage.keys.get(PROVIDER, sessionId)).toBe(refreshedKey);
-		expect(
-			store
-				.listAuthCredentials(PROVIDER)
-				.some(
-					row => row.id === target.id && row.credential.type === "oauth" && row.credential.access === refreshedKey,
-				),
-		).toBe(true);
+		const expected = rotatesAway ? sibling : { id: target.id, credential: { access: refreshedKey } };
+		expect(retry).toMatchObject({ apiKey: expected.credential.access, credentialId: expected.id });
+		expect(await auth.keys.get(PROVIDER, sessionId)).toBe(expected.credential.access);
+		expect(oauthRow(refreshedKey).id).toBe(target.id);
 	});
 
 	test("resolver stops when a usage-limit rotation has no unblocked sibling", async () => {
-		if (!authStorage) throw new Error("test setup failed");
 		const getApiKey = vi
-			.spyOn(authStorage.keys, "getWithCredential")
+			.spyOn(auth.keys, "getWithCredential")
 			.mockResolvedValueOnce({ apiKey: "quota-blocked-B", credentialId: 1 })
 			.mockResolvedValueOnce({ apiKey: "quota-blocked-A", credentialId: 2 });
-		const rotate = vi.spyOn(authStorage.limits, "rotate").mockResolvedValue({ switched: false });
+		const rotate = vi.spyOn(auth.limits, "rotate").mockResolvedValue({ switched: false });
 		const attemptedKeys: string[] = [];
 
 		await expect(
-			withAuth(authStorage.keys.resolver(PROVIDER, { sessionId: "all-quota-blocked" }), async key => {
+			withAuth(auth.keys.resolver(PROVIDER, { sessionId: "all-quota-blocked" }), async key => {
 				attemptedKeys.push(key);
 				throw usageLimitError();
 			}),
@@ -376,100 +274,46 @@ describe("AuthStorage forceRefresh + rotateSessionCredential", () => {
 	});
 
 	test("usage marking keeps a stale OAuth bearer bound to its original row", async () => {
-		if (!authStorage || !store) throw new Error("test setup failed");
 		registerProvider();
-		await authStorage.credentials.set(PROVIDER, [
-			{ type: "oauth", access: "quota-A", refresh: "ref-A", expires: farExpiry() },
-			{ type: "oauth", access: "quota-B", refresh: "ref-B", expires: farExpiry() },
-		]);
-
 		const sessionId = "usage-concurrent-refresh";
-		const previousKey = await authStorage.keys.get(PROVIDER, sessionId);
-		if (!previousKey) throw new Error("expected initial OAuth bearer");
-		const rows = store.listAuthCredentials(PROVIDER);
-		const target = rows.find(row => row.credential.type === "oauth" && row.credential.access === previousKey);
-		const sibling = rows.find(row => row.id !== target?.id);
-		if (target?.credential.type !== "oauth" || sibling?.credential.type !== "oauth") {
-			throw new Error("expected target and sibling OAuth rows");
-		}
-		store.updateAuthCredential(target.id, {
-			...target.credential,
-			access: `${previousKey}-refreshed`,
-		});
-		await authStorage.credentials.reload();
+		const { previousKey, target, sibling } = await pinnedPair(sessionId);
+		await peerRefresh(target);
 
-		const firstMark = await authStorage.limits.markReached(PROVIDER, sessionId, {
-			credentialId: target.id,
-		});
-		expect(firstMark.switched).toBe(true);
-		expect(await authStorage.keys.get(PROVIDER, sessionId)).toBe(sibling.credential.access);
-
-		const delayedMark = await authStorage.limits.markReached(PROVIDER, sessionId, {
-			apiKey: previousKey,
-		});
-
-		expect(delayedMark.switched).toBe(true);
-		expect(await authStorage.keys.get(PROVIDER, sessionId)).toBe(sibling.credential.access);
+		expect((await auth.limits.markReached(PROVIDER, sessionId, { credentialId: target.id })).switched).toBe(true);
+		expect(await auth.keys.get(PROVIDER, sessionId)).toBe(sibling.credential.access);
+		expect((await auth.limits.markReached(PROVIDER, sessionId, { apiKey: previousKey })).switched).toBe(true);
+		expect(await auth.keys.get(PROVIDER, sessionId)).toBe(sibling.credential.access);
 	});
 
 	test("OAuth bearer identity history evicts old entries but retains recent delayed requests", async () => {
-		if (!authStorage || !store) throw new Error("test setup failed");
 		let refreshCount = 0;
-		registerProvider(undefined, () => `bounded-${++refreshCount}`);
-		await authStorage.credentials.set(PROVIDER, [
-			{ type: "oauth", access: "bounded-A", refresh: "ref-A", expires: farExpiry() },
-			{ type: "oauth", access: "bounded-B", refresh: "ref-B", expires: farExpiry() },
-		]);
-
+		registerProvider(() => `bounded-${++refreshCount}`);
 		const sessionId = "bounded-bearer-history";
-		const initialKey = await authStorage.keys.get(PROVIDER, sessionId);
-		if (!initialKey) throw new Error("expected initial OAuth bearer");
-		const initialRows = store.listAuthCredentials(PROVIDER);
-		const target = initialRows.find(row => row.credential.type === "oauth" && row.credential.access === initialKey);
-		const sibling = initialRows.find(row => row.id !== target?.id);
-		if (target?.credential.type !== "oauth" || sibling?.credential.type !== "oauth") {
-			throw new Error("expected target and sibling OAuth rows");
-		}
+		const { previousKey, sibling } = await pinnedPair(sessionId);
 
-		const resolvedKeys = [initialKey];
+		const resolvedKeys = [previousKey];
 		const start = Date.now();
 		const clock = vi.spyOn(Date, "now");
 		for (let index = 0; index < 9; index += 1) {
 			clock.mockReturnValue(start + index * 300_000);
-			const refreshed = await authStorage.keys.get(PROVIDER, sessionId, { forceRefresh: true });
-			if (!refreshed) throw new Error("expected refreshed OAuth bearer");
-			resolvedKeys.push(refreshed);
+			resolvedKeys.push((await auth.keys.get(PROVIDER, sessionId, { forceRefresh: true })) ?? "");
 		}
 		expect(new Set(resolvedKeys).size).toBe(10);
 
-		const evictedMark = await authStorage.limits.markReached(PROVIDER, sessionId, {
-			apiKey: resolvedKeys[0],
-		});
-		expect(evictedMark.switched).toBe(false);
-
-		const recentDelayedKey = resolvedKeys.at(-6);
-		if (!recentDelayedKey) throw new Error("expected retained delayed bearer");
-		const retainedMark = await authStorage.limits.markReached(PROVIDER, sessionId, {
-			apiKey: recentDelayedKey,
-		});
-		expect(retainedMark.switched).toBe(true);
-		expect(await authStorage.keys.get(PROVIDER, sessionId)).toBe(sibling.credential.access);
+		expect((await auth.limits.markReached(PROVIDER, sessionId, { apiKey: resolvedKeys[0] })).switched).toBe(false);
+		expect((await auth.limits.markReached(PROVIDER, sessionId, { apiKey: resolvedKeys.at(-6) })).switched).toBe(true);
+		expect(await auth.keys.get(PROVIDER, sessionId)).toBe(sibling.credential.access);
 	});
 
 	test("usage marking does not block a sibling when its target disappears during usage lookup", async () => {
-		if (!authStorage || !store) throw new Error("test setup failed");
-		authStorage.close();
-		const concurrentStore = await SqliteAuthCredentialStore.open(path.join(tempDir, "agent.db"));
-		store = concurrentStore;
-		let targetRemoved = false;
+		let targetId: number | undefined;
 		const usageProvider: UsageProvider = {
 			id: PROVIDER,
 			async fetchUsage() {
-				if (targetCredentialId === undefined) throw new Error("expected target credential id");
-				if (!targetRemoved) {
-					targetRemoved = true;
-					await concurrentStore.deleteAuthCredential(targetCredentialId, "concurrent test removal");
-					await concurrentStorage.credentials.reload();
+				if (targetId !== undefined) {
+					await store.deleteAuthCredential(targetId, "concurrent test removal");
+					await auth.credentials.reload();
+					targetId = undefined;
 				}
 				return { provider: PROVIDER, fetchedAt: Date.now(), limits: [] };
 			},
@@ -478,604 +322,400 @@ describe("AuthStorage forceRefresh + rotateSessionCredential", () => {
 			findWindowLimits: () => ({}),
 			windowDefaults: { primaryMs: 60_000, secondaryMs: 60_000 },
 		};
-		const concurrentStorage = new AuthStorage(concurrentStore, {
+		auth.close();
+		store = await SqliteAuthCredentialStore.open(path.join(tempDir, "agent.db"));
+		auth = new AuthStorage(store, {
 			usageProviderResolver: provider => (provider === PROVIDER ? usageProvider : undefined),
 			rankingStrategyResolver: provider => (provider === PROVIDER ? rankingStrategy : undefined),
 		});
-		authStorage = concurrentStorage;
 		registerProvider();
-		await concurrentStorage.credentials.set(PROVIDER, [
-			{ type: "oauth", access: "removed-A", refresh: "ref-A", expires: farExpiry() },
-			{ type: "oauth", access: "survivor-B", refresh: "ref-B", expires: farExpiry() },
-			{ type: "oauth", access: "survivor-C", refresh: "ref-C", expires: farExpiry() },
-		]);
+		await seed(["removed-A", "survivor-B", "survivor-C"]);
+		const [target, ...siblings] = store.listAuthCredentials(PROVIDER);
+		targetId = target?.id;
 
-		const rows = concurrentStore.listAuthCredentials(PROVIDER);
-		const target = rows[0];
-		if (!target) throw new Error("expected target credential");
-		const targetCredentialId = target.id;
-		const siblings = rows.slice(1);
-
-		const marked = await concurrentStorage.limits.markReached(PROVIDER, undefined, {
-			credentialId: target.id,
-		});
-
-		expect(marked.switched).toBe(true);
+		expect((await auth.limits.markReached(PROVIDER, undefined, { credentialId: targetId })).switched).toBe(true);
 		for (const sibling of siblings) {
-			expect(concurrentStore.getCredentialBlock?.(sibling.id, `${PROVIDER}:oauth`, "")).toBeUndefined();
+			expect(store.getCredentialBlock(sibling.id, `${PROVIDER}:oauth`, "")).toBeUndefined();
 		}
 	});
 
-	test("explicit missing rotation targets do not fall back to stale stickiness", async () => {
-		if (!authStorage || !store) throw new Error("test setup failed");
-		await authStorage.credentials.set(PROVIDER, [
-			{ type: "api_key", key: "acc-A" },
-			{ type: "api_key", key: "acc-B" },
-			{ type: "api_key", key: "acc-C" },
-		]);
+	test("rotation targets resolve by bearer or credentialId, never by a stale sticky", async () => {
+		await seedApiKeys(["acc-A", "acc-B", "acc-C"]);
+		const sessionId = "explicit-target";
+		const sticky = await auth.keys.get(PROVIDER, sessionId);
+		const missingCredentialId = Math.max(...store.listAuthCredentials(PROVIDER).map(row => row.id)) + 1000;
 
-		const sessionId = "explicit-missing-target";
-		const sticky = await authStorage.keys.get(PROVIDER, sessionId);
-		if (!sticky) throw new Error("expected sticky credential");
-		const maxCredentialId = Math.max(...store.listAuthCredentials(PROVIDER).map(row => row.id));
-		const missingCredentialId = maxCredentialId + 1000;
+		// Missing targets do not fall back to the sticky credential.
+		for (const target of [{ apiKey: "missing-or-changed-failed-bearer" }, { credentialId: missingCredentialId }]) {
+			const rotated = await auth.limits.rotate(PROVIDER, sessionId, { error: authError(), ...target });
+			expect(rotated.switched).toBe(false);
+			expect(await auth.keys.get(PROVIDER, sessionId)).toBe(sticky);
+			expect((await auth.limits.markReached(PROVIDER, sessionId, target)).switched).toBe(false);
+			expect(await auth.keys.get(PROVIDER, sessionId)).toBe(sticky);
+		}
 
-		const rotated = await authStorage.limits.rotate(PROVIDER, sessionId, {
-			error: authError(),
-			apiKey: "missing-or-changed-failed-bearer",
-		});
-		expect(rotated.switched).toBe(false);
-		expect(await authStorage.keys.get(PROVIDER, sessionId)).toBe(sticky);
-
-		const rotatedByMissingId = await authStorage.limits.rotate(PROVIDER, sessionId, {
-			error: authError(),
-			credentialId: missingCredentialId,
-		});
-		expect(rotatedByMissingId.switched).toBe(false);
-		expect(await authStorage.keys.get(PROVIDER, sessionId)).toBe(sticky);
-
-		const marked = await authStorage.limits.markReached(PROVIDER, sessionId, {
-			apiKey: "missing-or-changed-failed-bearer",
-		});
-		expect(marked.switched).toBe(false);
-		expect(await authStorage.keys.get(PROVIDER, sessionId)).toBe(sticky);
-
-		const markedByMissingId = await authStorage.limits.markReached(PROVIDER, sessionId, {
-			credentialId: missingCredentialId,
-		});
-		expect(markedByMissingId.switched).toBe(false);
-		expect(await authStorage.keys.get(PROVIDER, sessionId)).toBe(sticky);
-	});
-
-	test("credentialId rotation targets the failed row after bearer changes without clearing stale sticky", async () => {
-		if (!authStorage || !store) throw new Error("test setup failed");
-		await authStorage.credentials.set(PROVIDER, [
-			{ type: "api_key", key: "acc-A" },
-			{ type: "api_key", key: "acc-B" },
-			{ type: "api_key", key: "acc-C" },
-		]);
-
-		const sessionId = "credential-id-target";
-		const sticky = await authStorage.keys.get(PROVIDER, sessionId);
-		if (!sticky) throw new Error("expected sticky credential");
-		const targetRow = store.listAuthCredentials(PROVIDER).find(row => {
-			const credential = row.credential;
-			return credential.type === "api_key" && credential.key !== sticky;
-		});
-		if (targetRow?.credential.type !== "api_key") throw new Error("expected non-sticky target row");
-		const oldKey = targetRow.credential.key;
+		// credentialId blocks the failed row even after its bearer changed, and leaves the sticky alone.
+		const target = store
+			.listAuthCredentials(PROVIDER)
+			.find(row => row.credential.type === "api_key" && row.credential.key !== sticky);
+		if (target?.credential.type !== "api_key") throw new Error("expected non-sticky target row");
+		const oldKey = target.credential.key;
 		const changedKey = `${oldKey}-rotated`;
-		store.updateAuthCredential(targetRow.id, { type: "api_key", key: changedKey });
-		await authStorage.credentials.reload();
-
-		const rotated = await authStorage.limits.rotate(PROVIDER, sessionId, {
+		store.updateAuthCredential(target.id, { type: "api_key", key: changedKey });
+		await auth.credentials.reload();
+		const rotated = await auth.limits.rotate(PROVIDER, sessionId, {
 			error: authError(),
 			apiKey: oldKey,
-			credentialId: targetRow.id,
+			credentialId: target.id,
 		});
 		expect(rotated.switched).toBe(true);
-		expect(await authStorage.keys.get(PROVIDER, sessionId)).toBe(sticky);
-
-		const laterSelections = new Set<string>();
-		for (let index = 0; index < 6; index += 1) {
-			const selected = await authStorage.keys.get(PROVIDER);
-			if (selected) laterSelections.add(selected);
-		}
-		expect(laterSelections.has(changedKey)).toBe(false);
-		expect(laterSelections.has(sticky)).toBe(true);
+		expect(await auth.keys.get(PROVIDER, sessionId)).toBe(sticky);
+		const later = await sessionlessSelections();
+		expect(later.has(changedKey)).toBe(false);
+		expect(later.has(sticky)).toBe(true);
 	});
 
-	test("rotateSessionCredential(usage-limit) delegates to markUsageLimitReached", async () => {
-		if (!authStorage) throw new Error("test setup failed");
+	// "block": a credential-level failure soft-blocks the account and switches without the usage path.
+	// "usage": usage / account-rate-limit errors route to markReached, which owns the block duration;
+	// the resolver never parses retry-after itself.
+	// "ignore": transient 429s (too many requests, retry hints, overload) and invalid requests belong
+	// to the provider's own retry layer and must not burn a sibling via the usage-limit block window.
+	test.each<[string, "block" | "usage" | "ignore", Error]>([
+		["401", "block", authError()],
+		["cyber policy", "block", new Error(CYBER_POLICY_MESSAGE)],
+		["usage limit", "usage", usageLimitError()],
+		["structured quota code", "usage", new ProviderHttpError("Generic failure", 401, { code: "insufficient_quota" })],
+		["xAI credits 403", "usage", statusError(XAI_CREDITS_MESSAGE, 403)],
+		["bare 429", "usage", statusError("429", 429)],
+		["insufficient_quota payload", "usage", new Error("insufficient_quota")],
+		["usage_limit_exceeded payload", "usage", new Error("usage_limit_exceeded")],
+		["usage_limit_reached payload", "usage", new Error("usage_limit_reached")],
+		["invalid request", "ignore", statusError("400 invalid_request_error: model unsupported", 400)],
+		["too many requests 429", "ignore", statusError("Google API error (429): Too many requests", 429)],
+		["retry-hint 429", "ignore", statusError("Please retry in 5s", 429)],
+		["overload 429", "ignore", statusError("Service overloaded 529", 429)],
+	])("rotateSessionCredential(%s) takes the %s path", async (_name, outcome, error) => {
 		registerProvider();
-		await authStorage.credentials.set(PROVIDER, [
-			{ type: "oauth", access: "acc-A", refresh: "ref-A", expires: farExpiry() },
-			{ type: "oauth", access: "acc-B", refresh: "ref-B", expires: farExpiry() },
-		]);
+		await seed(["acc-A", "acc-B"]);
+		const first = await auth.keys.get(PROVIDER, "sess");
+		const markReached = vi.spyOn(auth.limits, "markReached");
 
-		const first = await authStorage.keys.get(PROVIDER, "sess");
-		const usageLimitSpy = vi.spyOn(authStorage.limits, "markReached");
+		const rotated = await auth.limits.rotate(PROVIDER, "sess", { error });
 
-		const rotated = await authStorage.limits.rotate(PROVIDER, "sess", {
-			error: usageLimitError(),
-		});
-
-		expect(rotated.switched).toBe(true);
-		// Usage / account-rate-limit errors route to markUsageLimitReached, which
-		// owns the block duration (default + server usage-report reset) — the
-		// resolver never parses retry-after itself.
-		expect(usageLimitSpy).toHaveBeenCalledTimes(1);
-		expect(usageLimitSpy.mock.calls[0]?.[0]).toBe(PROVIDER);
-		expect(usageLimitSpy.mock.calls[0]?.[1]).toBe("sess");
-
-		const second = await authStorage.keys.get(PROVIDER, "sess");
-		expect(second).not.toBe(first);
-	});
-
-	test("rotateSessionCredential(cyber policy) soft-blocks the denied account and rotates", async () => {
-		if (!authStorage) throw new Error("test setup failed");
-		registerProvider();
-		await authStorage.credentials.set(PROVIDER, [
-			{ type: "oauth", access: "acc-A", refresh: "ref-A", expires: farExpiry() },
-			{ type: "oauth", access: "acc-B", refresh: "ref-B", expires: farExpiry() },
-		]);
-
-		const first = await authStorage.keys.get(PROVIDER, "cyber-policy");
-		const usageLimitSpy = vi.spyOn(authStorage.limits, "markReached");
-		const rotated = await authStorage.limits.rotate(PROVIDER, "cyber-policy", {
-			error: new Error(
-				"Codex error event: This content was flagged for possible cybersecurity risk. Join Trusted Access for Cyber. (code=cyber_policy)",
-			),
-		});
-
-		expect(rotated.switched).toBe(true);
-		expect(usageLimitSpy).not.toHaveBeenCalled();
-		expect(await authStorage.keys.get(PROVIDER, "cyber-policy")).not.toBe(first);
-	});
-
-	test("Codex ChatGPT model denial blocks only that model and rotates to a sibling", async () => {
-		if (!store) throw new Error("test setup failed");
-		const codexStorage = new AuthStorage(store, { usageProviderResolver: () => undefined });
-		vi.spyOn(oauthUtils, "getOAuthApiKey").mockImplementation(async (_provider, credentials) => {
-			const credential = credentials[CODEX_PROVIDER] as OAuthCredentials | undefined;
-			if (!credential) return null;
-			return { apiKey: credential.access, newCredentials: credential };
-		});
-		await codexStorage.credentials.set(CODEX_PROVIDER, [
-			{
-				type: "oauth",
-				access: "daybreak-denied",
-				refresh: "ref-A",
-				expires: farExpiry(),
-				accountId: "account-A",
-			},
-			{
-				type: "oauth",
-				access: "daybreak-sibling",
-				refresh: "ref-B",
-				expires: farExpiry(),
-				accountId: "account-B",
-			},
-		]);
-
-		const sessionId = "daybreak-model-policy";
-		const first = await codexStorage.keys.get(CODEX_PROVIDER, sessionId, { modelId: DAYBREAK_MODEL });
-		expect(first).toBe("daybreak-denied");
-		const denial = new ProviderHttpError(CODEX_CHATGPT_MODEL_DENIAL, 400, {
-			code: "invalid_request_error",
-		});
-		expect(
-			await codexStorage.limits.rotate(CODEX_PROVIDER, sessionId, {
-				error: denial,
-				apiKey: first,
-			}),
-		).toEqual({ switched: false });
-		expect(
-			await codexStorage.limits.rotate(CODEX_PROVIDER, sessionId, {
-				error: denial,
-				modelId: "gpt-5.3-codex",
-				apiKey: first,
-			}),
-		).toEqual({ switched: false });
-		expect(await codexStorage.keys.get(CODEX_PROVIDER, sessionId, { modelId: DAYBREAK_MODEL })).toBe(first);
-		const usageLimitSpy = vi.spyOn(codexStorage.limits, "markReached");
-		const rotated = await codexStorage.limits.rotate(CODEX_PROVIDER, sessionId, {
-			error: denial,
-			modelId: DAYBREAK_MODEL,
-			apiKey: first,
-		});
-
-		expect(rotated.switched).toBe(true);
-		expect(usageLimitSpy).not.toHaveBeenCalled();
-		expect(await codexStorage.keys.get(CODEX_PROVIDER, sessionId, { modelId: DAYBREAK_MODEL })).toBe(
-			"daybreak-sibling",
-		);
-
-		const deniedRow = store
-			.listAuthCredentials(CODEX_PROVIDER)
-			.find(row => row.credential.type === "oauth" && row.credential.access === "daybreak-denied");
-		if (!deniedRow) throw new Error("denied credential row missing");
-		const modelBlock = store.getCredentialBlock?.(
-			deniedRow.id,
-			`${CODEX_PROVIDER}:oauth`,
-			"model-policy:gpt-daybreak-blue-latest",
-		);
-		expect(typeof modelBlock).toBe("number");
-		expect(store.getCredentialBlock?.(deniedRow.id, `${CODEX_PROVIDER}:oauth`, "chat")).toBeUndefined();
-		expect(store.getCredentialBlock?.(deniedRow.id, `${CODEX_PROVIDER}:oauth`, "")).toBeUndefined();
-
-		const otherModelStorage = new AuthStorage(store, { usageProviderResolver: () => undefined });
-		await otherModelStorage.credentials.reload();
-		expect(
-			await otherModelStorage.keys.get(CODEX_PROVIDER, "other-codex-model", {
-				modelId: "gpt-5.3-codex",
-			}),
-		).toBe("daybreak-denied");
-	});
-
-	test("Cursor plan denial blocks only that model and rotates to a sibling", async () => {
-		if (!store) throw new Error("test setup failed");
-		const cursorStorage = new AuthStorage(store, { usageProviderResolver: () => undefined });
-		vi.spyOn(oauthUtils, "getOAuthApiKey").mockImplementation(async (_provider, credentials) => {
-			const credential = credentials[CURSOR_PROVIDER];
-			if (!credential) return null;
-			return { apiKey: credential.access, newCredentials: credential };
-		});
-		await cursorStorage.credentials.set(CURSOR_PROVIDER, [
-			{
-				type: "oauth",
-				access: "cursor-plan-denied",
-				refresh: "ref-A",
-				expires: farExpiry(),
-				accountId: "account-A",
-			},
-			{
-				type: "oauth",
-				access: "cursor-plan-sibling",
-				refresh: "ref-B",
-				expires: farExpiry(),
-				accountId: "account-B",
-			},
-		]);
-
-		const sessionId = "cursor-model-policy";
-		const first = await cursorStorage.keys.get(CURSOR_PROVIDER, sessionId, { modelId: CURSOR_MODEL });
-		expect(first).toBe("cursor-plan-denied");
-		const usageLimitSpy = vi.spyOn(cursorStorage.limits, "markReached");
-		const rotated = await cursorStorage.limits.rotate(CURSOR_PROVIDER, sessionId, {
-			error: new Error(CURSOR_PLAN_DENIAL),
-			modelId: CURSOR_MODEL,
-			apiKey: first,
-		});
-
-		expect(rotated.switched).toBe(true);
-		expect(usageLimitSpy).not.toHaveBeenCalled();
-		expect(await cursorStorage.keys.get(CURSOR_PROVIDER, sessionId, { modelId: CURSOR_MODEL })).toBe(
-			"cursor-plan-sibling",
-		);
-
-		const deniedRow = store
-			.listAuthCredentials(CURSOR_PROVIDER)
-			.find(row => row.credential.type === "oauth" && row.credential.access === "cursor-plan-denied");
-		if (!deniedRow) throw new Error("denied credential row missing");
-		const modelBlock = store.getCredentialBlock?.(
-			deniedRow.id,
-			`${CURSOR_PROVIDER}:oauth`,
-			"model-policy:cursor-grok-4.6",
-		);
-		expect(typeof modelBlock).toBe("number");
-		expect(store.getCredentialBlock?.(deniedRow.id, `${CURSOR_PROVIDER}:oauth`, "")).toBeUndefined();
-
-		const otherModelStorage = new AuthStorage(store, { usageProviderResolver: () => undefined });
-		await otherModelStorage.credentials.reload();
-		const otherModelSelections = new Set<string>();
-		for (let index = 0; index < 6; index += 1) {
-			const selected = await otherModelStorage.keys.get(CURSOR_PROVIDER, `cursor-included-model-${index}`, {
-				modelId: "composer-2.5",
-			});
-			if (selected) otherModelSelections.add(selected);
-		}
-		expect(otherModelSelections.has("cursor-plan-denied")).toBe(true);
-	});
-
-	test("rotateSessionCredential treats structured usage codes as quota blocks despite generic messages", async () => {
-		if (!authStorage) throw new Error("test setup failed");
-		registerProvider();
-		await authStorage.credentials.set(PROVIDER, [
-			{ type: "oauth", access: "acc-A", refresh: "ref-A", expires: farExpiry() },
-			{ type: "oauth", access: "acc-B", refresh: "ref-B", expires: farExpiry() },
-		]);
-
-		const first = await authStorage.keys.get(PROVIDER, "machine-code-quota");
-		const usageLimitSpy = vi.spyOn(authStorage.limits, "markReached");
-		const rotated = await authStorage.limits.rotate(PROVIDER, "machine-code-quota", {
-			error: new ProviderHttpError("Generic provider failure", 401, { code: "insufficient_quota" }),
-		});
-
-		expect(rotated.switched).toBe(true);
-		expect(usageLimitSpy).toHaveBeenCalledTimes(1);
-		expect(usageLimitSpy.mock.calls[0]?.[0]).toBe(PROVIDER);
-		expect(usageLimitSpy.mock.calls[0]?.[1]).toBe("machine-code-quota");
-		expect(await authStorage.keys.get(PROVIDER, "machine-code-quota")).not.toBe(first);
-	});
-
-	test("rotateSessionCredential(xAI credits 403) blocks the exhausted account and rotates", async () => {
-		if (!authStorage) throw new Error("test setup failed");
-		registerProvider();
-		await authStorage.credentials.set(PROVIDER, [
-			{ type: "oauth", access: "acc-A", refresh: "ref-A", expires: farExpiry() },
-			{ type: "oauth", access: "acc-B", refresh: "ref-B", expires: farExpiry() },
-		]);
-
-		const first = await authStorage.keys.get(PROVIDER, "xai-credits");
-		const usageLimitSpy = vi.spyOn(authStorage.limits, "markReached");
-		const xaiCreditsError = Object.assign(
-			new Error(
-				"403 You have run out of credits or need a Grok subscription. Add credits at https://grok.com/?_s=usage or upgrade at https://grok.com/supergrok. (type=personal-team-blocked:spending-limit)",
-			),
-			{ status: 403 },
-		);
-
-		const rotated = await authStorage.limits.rotate(PROVIDER, "xai-credits", {
-			error: xaiCreditsError,
-		});
-
-		expect(rotated.switched).toBe(true);
-		expect(usageLimitSpy).toHaveBeenCalledTimes(1);
-		expect(await authStorage.keys.get(PROVIDER, "xai-credits")).not.toBe(first);
-	});
-
-	test("rotateSessionCredential treats quota payloads as temporary usage blocks", async () => {
-		if (!authStorage) throw new Error("test setup failed");
-		registerProvider();
-		await authStorage.credentials.set(PROVIDER, [
-			{ type: "oauth", access: "acc-A", refresh: "ref-A", expires: farExpiry() },
-			{ type: "oauth", access: "acc-B", refresh: "ref-B", expires: farExpiry() },
-			{ type: "oauth", access: "acc-C", refresh: "ref-C", expires: farExpiry() },
-			{ type: "oauth", access: "acc-D", refresh: "ref-D", expires: farExpiry() },
-			{ type: "oauth", access: "acc-E", refresh: "ref-E", expires: farExpiry() },
-		]);
-
-		for (const [index, error] of [
-			[0, quotaPayloadError("429", 429)],
-			[1, quotaPayloadError("insufficient_quota")],
-			[2, quotaPayloadError("usage_limit_exceeded")],
-			[3, quotaPayloadError("usage_limit_reached")],
-		] as const) {
-			const sessionId = `quota-payload-${index}`;
-			const first = await authStorage.keys.get(PROVIDER, sessionId);
-			const usageLimitSpy = vi.spyOn(authStorage.limits, "markReached");
-
-			const rotated = await authStorage.limits.rotate(PROVIDER, sessionId, { error });
-
+		const expectedCalls = outcome === "usage" ? [[PROVIDER, "sess"]] : [];
+		expect(markReached.mock.calls.map(call => call.slice(0, 2))).toEqual(expectedCalls);
+		if (outcome !== "ignore") {
 			expect(rotated.switched).toBe(true);
-			expect(usageLimitSpy).toHaveBeenCalledTimes(1);
-			expect(await authStorage.keys.get(PROVIDER, sessionId)).not.toBe(first);
-			usageLimitSpy.mockRestore();
+			expect(await auth.keys.get(PROVIDER, "sess")).not.toBe(first);
 		}
 	});
 
-	test("rotateSessionCredential does not treat invalid requests as quota blocks", async () => {
-		if (!authStorage) throw new Error("test setup failed");
-		registerProvider();
-		await authStorage.credentials.set(PROVIDER, [
-			{ type: "oauth", access: "acc-A", refresh: "ref-A", expires: farExpiry() },
-			{ type: "oauth", access: "acc-B", refresh: "ref-B", expires: farExpiry() },
-		]);
+	test.each(
+		[false, true].flatMap(usageLimit => [undefined, false].map(waitForSibling => ({ usageLimit, waitForSibling }))),
+	)(
+		"records blocks with usageLimit=$usageLimit and waitForSibling=$waitForSibling",
+		async ({ usageLimit, waitForSibling }) => {
+			registerProvider();
+			const now = Date.now();
+			vi.spyOn(Date, "now").mockReturnValue(now);
+			const waitSpy = vi.spyOn(scheduler, "wait").mockResolvedValue(undefined);
+			await seed(["blocked-A", "denied-B"]);
+			const [blocked, denied] = auth.credentials.list(PROVIDER).map(row => row.id);
+			auth.blocks.upsert({
+				credentialId: blocked!,
+				providerKey: `${PROVIDER}:oauth`,
+				blockScope: "account-policy",
+				blockedUntilMs: now + 2_000,
+			});
+			const sessionId = "optional-sibling-wait";
+			expect(await auth.keys.get(PROVIDER, sessionId)).toBe("denied-B");
 
-		await authStorage.keys.get(PROVIDER, "invalid-request");
-		const usageLimitSpy = vi.spyOn(authStorage.limits, "markReached");
-
-		await authStorage.limits.rotate(PROVIDER, "invalid-request", { error: invalidRequestError() });
-
-		expect(usageLimitSpy).not.toHaveBeenCalled();
-	});
-
-	test("rotateSessionCredential leaves informative transient 429s out of the quota block path", async () => {
-		if (!authStorage) throw new Error("test setup failed");
-		registerProvider();
-		await authStorage.credentials.set(PROVIDER, [
-			{ type: "oauth", access: "acc-A", refresh: "ref-A", expires: farExpiry() },
-			{ type: "oauth", access: "acc-B", refresh: "ref-B", expires: farExpiry() },
-		]);
-
-		const transient429Bodies = [
-			"Cloud Code Assist API error (429): Too many requests",
-			"Please retry in 5s",
-			"Service overloaded 529",
-		];
-
-		for (const [index, body] of transient429Bodies.entries()) {
-			const sessionId = `transient-429-${index}`;
-			await authStorage.keys.get(PROVIDER, sessionId);
-			const usageLimitSpy = vi.spyOn(authStorage.limits, "markReached");
-
-			await authStorage.limits.rotate(PROVIDER, sessionId, {
-				error: Object.assign(new Error(body), { status: 429 }),
+			const rotation = await auth.limits.rotate(PROVIDER, sessionId, {
+				error: usageLimit ? usageLimitError() : "flagged for possible cybersecurity risk. (code=cyber_policy)",
+				waitForSibling,
 			});
 
-			// `Too many requests`, server retry hints, and capacity overload are
-			// owned by the provider's own retry layer — burning a sibling
-			// credential here would orphan a healthy account for the default
-			// backoff window.
-			expect(usageLimitSpy).not.toHaveBeenCalled();
-			usageLimitSpy.mockRestore();
+			if (waitForSibling === false) {
+				expect(waitSpy).not.toHaveBeenCalled();
+				expect(rotation).toEqual({ switched: false });
+			} else {
+				expect(waitSpy).toHaveBeenCalledTimes(1);
+				expect(rotation).toEqual({ switched: true, afterSiblingWait: true });
+			}
+			expect(auth.blocks.list([denied!])).toContainEqual(
+				expect.objectContaining({
+					credentialId: denied,
+					blockScope: usageLimit ? "" : "account-policy",
+					blockedUntilMs: expect.any(Number),
+				}),
+			);
+		},
+	);
+
+	test.each<[string, string, string, Error]>([
+		["openai-codex", DAYBREAK_MODEL, "gpt-5.3-codex", CODEX_MODEL_DENIAL],
+		["cursor", "cursor-grok-4.6", "composer-2.5", new Error(CURSOR_PLAN_DENIAL_MESSAGE)],
+		["anthropic", "claude-mythos-5-2", "claude-opus-5-5", anthropicModel404("claude-mythos-5-2")],
+		["anthropic", "CLAUDE-MYTHOS-5-2", "claude-mythos-5-2", anthropicModel404("CLAUDE-MYTHOS-5-2")],
+	])(
+		"%s denial of %s blocks only that exact model and rotates to a sibling",
+		async (provider, modelId, otherModelId, error) => {
+			const savedEnv = {
+				ANTHROPIC_API_KEY: process.env.ANTHROPIC_API_KEY,
+				ANTHROPIC_OAUTH_TOKEN: process.env.ANTHROPIC_OAUTH_TOKEN,
+			};
+			delete process.env.ANTHROPIC_API_KEY;
+			delete process.env.ANTHROPIC_OAUTH_TOKEN;
+			// Codex and Cursor need real account tokens to resolve keys; Anthropic resolves stored tokens offline.
+			if (provider !== "anthropic") {
+				vi.spyOn(oauthUtils, "getOAuthApiKey").mockImplementation(async (id, credentials) => {
+					const credential = credentials[id];
+					return credential ? { apiKey: credential.access, newCredentials: credential } : null;
+				});
+			}
+			const fetchSpy = vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("no network for a model denial"));
+			try {
+				const sessionId = "model-policy";
+				const stickyKey = `session:sticky:${provider}:${sessionId}`;
+				await seed(["sk-ant-oat01-denied", "sk-ant-oat01-sibling"], provider, access => ({ accountId: access }));
+				const first = await auth.keys.get(provider, sessionId, { modelId });
+				expect(first).toBe("sk-ant-oat01-denied");
+				const rowIds = store.listAuthCredentials(provider).map(row => row.id);
+				// Cursor's plan denial names no model, so it is only model-scoped when the model is passed.
+				if (provider !== "cursor") {
+					// Without the denied model, or for another model, nothing is blocked or unpinned.
+					const sticky = store.getCache(stickyKey);
+					for (const rotateModelId of [undefined, otherModelId]) {
+						const rotated = await auth.limits.rotate(provider, sessionId, {
+							error,
+							modelId: rotateModelId,
+							apiKey: first,
+						});
+						expect(rotated).toEqual({ switched: false });
+					}
+					expect(store.listCredentialBlocks(rowIds)).toEqual([]);
+					expect(store.getCache(stickyKey)).toBe(sticky);
+					expect(await auth.keys.get(provider, sessionId, { modelId })).toBe(first);
+				}
+
+				const usageLimitSpy = vi.spyOn(auth.limits, "markReached");
+				const rotated = await auth.limits.rotate(provider, sessionId, { error, modelId, apiKey: first });
+				expect(rotated.switched).toBe(true);
+				expect(usageLimitSpy).not.toHaveBeenCalled();
+				expect(await auth.keys.get(provider, sessionId, { modelId })).toBe("sk-ant-oat01-sibling");
+				const blocks = store.listCredentialBlocks(rowIds);
+				expect(
+					blocks.map(({ credentialId, providerKey, blockScope }) => ({ credentialId, providerKey, blockScope })),
+				).toEqual([
+					{ credentialId: rowIds[0], providerKey: `${provider}:oauth`, blockScope: `model-policy:${modelId}` },
+				]);
+
+				const otherModelStorage = new AuthStorage(store, { usageProviderResolver: () => undefined });
+				await otherModelStorage.credentials.reload();
+				expect(await otherModelStorage.keys.get(provider, "other-model", { modelId: otherModelId })).toBe(first);
+				expect(await auth.credentials.listDisabled(provider)).toEqual([]);
+				expect(fetchSpy).not.toHaveBeenCalled();
+			} finally {
+				for (const name in savedEnv) {
+					const value = savedEnv[name as keyof typeof savedEnv];
+					if (value === undefined) delete process.env[name];
+					else process.env[name] = value;
+				}
+			}
+		},
+	);
+
+	test("a sibling refused the requested model does not pace a usage-limit retry", async () => {
+		const provider = "openai-codex";
+		const accounts = ["spent", "refused-short", "refused-quota", "quota-only"];
+		await seed(accounts, provider, access => ({ accountId: access }));
+		const modelPolicy = `model-policy:${DAYBREAK_MODEL}`;
+		const now = Date.now();
+		const quotaOnlyUntil = now + 2 * 60 * 60_000;
+		// A model refusal outlives any block expiry, including a shorter quota
+		// block the same account also holds; only the quota-only sibling recovers.
+		for (const [access, blockScope, blockedUntilMs] of [
+			["refused-short", modelPolicy, now + 60_000],
+			["refused-quota", modelPolicy, now + 60_000],
+			["refused-quota", "chat", now + 30 * 60_000],
+			["quota-only", "chat", quotaOnlyUntil],
+		] as const) {
+			const credentialId = oauthRow(access, provider).id;
+			auth.blocks.upsert({ credentialId, providerKey: `${provider}:oauth`, blockScope, blockedUntilMs });
 		}
-	});
 
-	test("rotateSessionCredential reports no sibling for a single-credential setup", async () => {
-		if (!authStorage) throw new Error("test setup failed");
-		registerProvider();
-		await authStorage.credentials.set(PROVIDER, [
-			{ type: "oauth", access: "only-access", refresh: "only-refresh", expires: farExpiry() },
-		]);
+		const mark = await auth.limits.markReached(provider, "spent-account", {
+			credentialId: oauthRow("spent", provider).id,
+			modelId: DAYBREAK_MODEL,
+			retryAfterMs: 3 * 24 * 60 * 60_000,
+		});
 
-		await authStorage.keys.get(PROVIDER, "sess");
-		expect((await authStorage.limits.rotate(PROVIDER, "sess", { error: authError() })).switched).toBe(false);
-	});
-
-	test("rotateSessionCredential returns false when the session has no sticky credential", async () => {
-		if (!authStorage) throw new Error("test setup failed");
-		registerProvider();
-		await authStorage.credentials.set(PROVIDER, [
-			{ type: "oauth", access: "acc-A", refresh: "ref-A", expires: farExpiry() },
-		]);
-
-		// Never resolved a key for this session → nothing to rotate away from.
-		expect((await authStorage.limits.rotate(PROVIDER, "untouched", { error: authError() })).switched).toBe(false);
+		expect(mark).toMatchObject({ switched: false, retryAtMs: quotaOnlyUntil });
 	});
 
 	test("markUsageLimitReached reports the earliest sibling unblock time when every sibling is blocked", async () => {
-		if (!authStorage) throw new Error("test setup failed");
 		registerProvider();
-		await authStorage.credentials.set(PROVIDER, [
-			{ type: "oauth", access: "acc-A", refresh: "ref-A", expires: farExpiry() },
-			{ type: "oauth", access: "acc-B", refresh: "ref-B", expires: farExpiry() },
-		]);
+		await seed(["acc-A", "acc-B"]);
 
-		// Session A takes one credential and parks it briefly (e.g. a transient
-		// probe block) — a sibling is still free, so this reports switched.
-		await authStorage.keys.get(PROVIDER, "sess-a");
+		// Session A parks its credential briefly; a sibling is still free, so this switches.
+		await auth.keys.get(PROVIDER, "sess-a");
 		const blockedBefore = Date.now();
-		const first = await authStorage.limits.markReached(PROVIDER, "sess-a", { retryAfterMs: 30_000 });
+		expect((await auth.limits.markReached(PROVIDER, "sess-a", { retryAfterMs: 30_000 })).switched).toBe(true);
 		const blockedAfter = Date.now();
-		expect(first.switched).toBe(true);
 
-		// Session B lands on the remaining credential and hits a multi-hour
-		// usage limit. No sibling is free *right now*, but the result must
-		// carry session A's short unblock time — not the 1h window — so the
-		// retry layer can wait seconds instead of bailing on the long wait.
-		await authStorage.keys.get(PROVIDER, "sess-b");
-		const second = await authStorage.limits.markReached(PROVIDER, "sess-b", { retryAfterMs: 3_600_000 });
+		// Session B hits a multi-hour limit on the remaining credential. The result must carry
+		// session A's short unblock time, not the 1h window, so the retry layer waits seconds.
+		await auth.keys.get(PROVIDER, "sess-b");
+		const second = await auth.limits.markReached(PROVIDER, "sess-b", { retryAfterMs: 3_600_000 });
 		expect(second.switched).toBe(false);
-		expect(second.retryAtMs).toBeDefined();
-		expect(second.retryAtMs!).toBeGreaterThanOrEqual(blockedBefore + 30_000);
-		expect(second.retryAtMs!).toBeLessThanOrEqual(blockedAfter + 30_000);
+		expect(second.retryAtMs).toBeGreaterThanOrEqual(blockedBefore + 30_000);
+		expect(second.retryAtMs).toBeLessThanOrEqual(blockedAfter + 30_000);
 	});
 
-	test("markUsageLimitReached reports no retry time for a single-credential setup", async () => {
-		if (!authStorage) throw new Error("test setup failed");
+	test("a single credential has no sibling: rotation fails and marks report the merged block deadline", async () => {
 		registerProvider();
-		await authStorage.credentials.set(PROVIDER, [
-			{ type: "oauth", access: "only-access", refresh: "only-refresh", expires: farExpiry() },
-		]);
+		await seed(["only-access"]);
+		// Never resolved a key for this session → nothing to rotate away from.
+		expect((await auth.limits.rotate(PROVIDER, "untouched", { error: authError() })).switched).toBe(false);
+		await auth.keys.get(PROVIDER, "sess-a");
+		await auth.keys.get(PROVIDER, "sess-b");
 
-		await authStorage.keys.get(PROVIDER, "sess");
 		const blockedBefore = Date.now();
-		const outcome = await authStorage.limits.markReached(PROVIDER, "sess", { retryAfterMs: 3_600_000 });
+		const long = await auth.limits.markReached(PROVIDER, "sess-a", { retryAfterMs: 3_600_000 });
 		const blockedAfter = Date.now();
-		expect(outcome.switched).toBe(false);
-		expect(outcome.retryAtMs).toBeUndefined();
-		expect(outcome.blockedUntilMs).toBeDefined();
-		expect(outcome.requestedBlockedUntilMs).toBeDefined();
-		expect(outcome.requestedBlockedUntilMs!).toBeGreaterThanOrEqual(blockedBefore + 3_600_000);
-		expect(outcome.requestedBlockedUntilMs!).toBeLessThanOrEqual(blockedAfter + 3_600_000);
-		expect(outcome.blockedUntilMs!).toBeGreaterThanOrEqual(blockedBefore + 3_600_000);
-		expect(outcome.blockedUntilMs!).toBeLessThanOrEqual(blockedAfter + 3_600_000);
+		expect(long.switched).toBe(false);
+		expect(long.retryAtMs).toBeUndefined();
+		for (const deadline of [long.requestedBlockedUntilMs, long.blockedUntilMs]) {
+			expect(deadline).toBeGreaterThanOrEqual(blockedBefore + 3_600_000);
+			expect(deadline).toBeLessThanOrEqual(blockedAfter + 3_600_000);
+		}
+
+		// A shorter hint arriving later must report the longer stored block, or the retry would
+		// fire before the credential is usable.
+		const short = await auth.limits.markReached(PROVIDER, "sess-b", { retryAfterMs: 60_000 });
+		expect(short.switched).toBe(false);
+		expect(short.blockedUntilMs).toBeGreaterThanOrEqual(blockedBefore + 3_600_000);
+		expect((await auth.limits.rotate(PROVIDER, "sess-a", { error: authError() })).switched).toBe(false);
 	});
 
-	test("markUsageLimitReached reports the merged block deadline on out-of-order responses", async () => {
-		// Two sessions share one credential; the longer block lands first and
-		// a shorter hint arrives later. The reported deadline must stay at
-		// the longer stored block — waiting on the shorter value would retry
-		// before the credential is actually usable.
-		if (!authStorage) throw new Error("test setup failed");
-		registerProvider();
-		await authStorage.credentials.set(PROVIDER, [
-			{ type: "oauth", access: "only-access", refresh: "only-refresh", expires: farExpiry() },
-		]);
-
-		await authStorage.keys.get(PROVIDER, "sess-a");
-		await authStorage.keys.get(PROVIDER, "sess-b");
-		const longWindow = await authStorage.limits.markReached(PROVIDER, "sess-a", { retryAfterMs: 7_200_000 });
-		expect(longWindow.switched).toBe(false);
-		const shortWindow = await authStorage.limits.markReached(PROVIDER, "sess-b", { retryAfterMs: 60_000 });
-		expect(shortWindow.switched).toBe(false);
-		expect(shortWindow.blockedUntilMs).toBeDefined();
-		expect(shortWindow.blockedUntilMs!).toBeGreaterThan(Date.now() + 7_100_000);
-		expect(shortWindow.blockedUntilMs!).toBeLessThanOrEqual(Date.now() + 7_200_000);
-	});
-
-	test("organization denial rotates past a concurrently refreshed account after quota exhaustion", async () => {
-		if (!authStorage || !store) throw new Error("test setup failed");
-		await authStorage.credentials.set("anthropic", [
-			{ type: "oauth", access: "quota-access", refresh: "quota-refresh", expires: farExpiry(), orgId: "quota-org" },
-			{
-				type: "oauth",
-				access: "denied-access",
-				refresh: "denied-refresh",
-				expires: farExpiry(),
-				orgId: "denied-org",
-			},
-			{
-				type: "oauth",
-				access: "healthy-access",
-				refresh: "healthy-refresh",
-				expires: farExpiry(),
-				orgId: "healthy-org",
-			},
-		]);
-
-		const sessionId = "sess-anthropic-policy-refresh";
-		const quotaKey = await authStorage.keys.get("anthropic", sessionId);
+	test("organization denial soft-blocks a peer-refreshed account after quota exhaustion", async () => {
+		const provider = "anthropic";
+		await seed(["quota-access", "denied-access", "healthy-access"], provider, access => ({ orgId: `${access}-org` }));
+		const sessionId = "anthropic-org-denial";
+		const quotaKey = await auth.keys.get(provider, sessionId);
 		expect(quotaKey).toBe("quota-access");
-		await authStorage.limits.rotate("anthropic", sessionId, {
-			error: usageLimitError(),
-			apiKey: quotaKey,
-		});
-		const deniedKey = await authStorage.keys.get("anthropic", sessionId);
+		await auth.limits.rotate(provider, sessionId, { error: usageLimitError(), apiKey: quotaKey });
+		const deniedKey = await auth.keys.get(provider, sessionId);
 		expect(deniedKey).toBe("denied-access");
-		const deniedRow = store
-			.listAuthCredentials("anthropic")
-			.find(row => row.credential.type === "oauth" && row.credential.access === deniedKey);
-		if (deniedRow?.credential.type !== "oauth") throw new Error("expected denied OAuth credential");
-		store.updateAuthCredential(deniedRow.id, { ...deniedRow.credential, access: "denied-refreshed" });
-		await authStorage.credentials.reload();
+		await peerRefresh(oauthRow("denied-access", provider));
+		const error = new ProviderHttpError(ORG_DENIAL_BODY, 403, { code: "oauth_not_allowed_for_organization" });
 
-		const switched = await authStorage.limits.rotate("anthropic", sessionId, {
-			error: new ProviderHttpError("OAuth authentication is currently not allowed for this organization.", 403, {
-				code: "oauth_not_allowed_for_organization",
-			}),
-			apiKey: deniedKey,
-		});
-
-		expect(switched.switched).toBe(true);
-		expect(await authStorage.keys.get("anthropic", sessionId)).toBe("healthy-access");
+		expect((await auth.limits.rotate(provider, sessionId, { error, apiKey: deniedKey })).switched).toBe(true);
+		const healthyKey = await auth.keys.get(provider, sessionId);
+		expect(healthyKey).toBe("healthy-access");
+		// Soft block: the denied login stays stored, and with every sibling blocked nothing is left.
+		expect(store.listAuthCredentials(provider)).toHaveLength(3);
+		expect((await auth.limits.rotate(provider, sessionId, { error, apiKey: healthyKey })).switched).toBe(false);
 	});
 
-	test("organization policy denials soft-block a matching Anthropic bearer", async () => {
-		if (!authStorage || !store) throw new Error("test setup failed");
-		await authStorage.credentials.set("anthropic", [
-			{ type: "oauth", access: "token-org-1", refresh: "ref-1", expires: farExpiry(), orgId: "org-1" },
-			{ type: "oauth", access: "token-org-2", refresh: "ref-2", expires: farExpiry(), orgId: "org-2" },
+	test("a new restricted session does not reuse a login rejected by its organization", async () => {
+		const provider = "anthropic";
+		const now = Date.now();
+		const dayMs = 24 * 60 * 60_000;
+		const clock = vi.spyOn(Date, "now").mockReturnValue(now);
+		await seed(["denied", "spent", "outside"], provider, account => ({
+			access: `${account}-access`,
+			expires: now + 8 * dayMs,
+			email: `${account}@example.test`,
+			orgId: `${account}-org`,
+		}));
+		const allowed = ["email:denied@example.test|org:denied-org", "email:spent@example.test|org:spent-org"];
+		const spentUntil = now + 30 * 60_000;
+		auth.blocks.upsert({
+			credentialId: oauthRow("spent-access", provider).id,
+			providerKey: `${provider}:oauth`,
+			blockScope: "",
+			blockedUntilMs: spentUntil,
+		});
+		auth.sessions.restrict(provider, "first-child", allowed);
+		const key = await auth.keys.get(provider, "first-child");
+		expect(key).toBe("denied-access");
+		const denied = await auth.limits.rotate(provider, "first-child", {
+			apiKey: key,
+			error: ORG_DENIAL_BODY,
+			waitForSibling: false,
+		});
+		expect(denied.switched).toBe(false);
+		const reason = denied.poolUnavailableReason;
+		expect(reason).toContain(`${allowed[0]} rejected by org policy`);
+		expect(reason).toContain(`${allowed[1]} usage-limited until ${new Date(spentUntil).toISOString()}`);
+		// The request-layer rotation may already have cleared the pin when the turn handles the same error.
+		expect(await auth.limits.rotate(provider, "first-child", { error: ORG_DENIAL_BODY })).toEqual(denied);
+
+		clock.mockReturnValue(now + 2 * 60_000);
+		const fresh = new AuthStorage(store, { usageProviderResolver: () => undefined });
+		await fresh.credentials.reload();
+		fresh.sessions.restrict(provider, "next-child", allowed);
+		await expect(fresh.keys.get(provider, "next-child")).rejects.toThrow(reason);
+		expect(await fresh.keys.get(provider, "parent")).toBe("outside-access");
+
+		clock.mockReturnValue(now + 2 * dayMs);
+		expect(await fresh.keys.get(provider, "next-child")).toBe("spent-access");
+		fresh.sessions.restrict(provider, "denied-only-child", allowed.slice(0, 1));
+		await expect(fresh.keys.get(provider, "denied-only-child")).rejects.toThrow(
+			/denied@example\.test.*rejected by org/,
+		);
+
+		clock.mockReturnValue(now + 7 * dayMs + 1);
+		expect(await fresh.keys.get(provider, "denied-only-child")).toBe("denied-access");
+	});
+
+	test("re-login lifts an org-policy block on the same account but keeps its quota block", async () => {
+		registerOAuthProvider({
+			id: PROVIDER,
+			name: "Rotate Unit",
+			sourceId: SOURCE,
+			async login() {
+				return { access: "relogin-access", refresh: "relogin", expires: farExpiry(), email: "user@example.test" };
+			},
+			async refreshToken(credentials) {
+				return credentials;
+			},
+			getApiKey(credentials) {
+				return credentials.access;
+			},
+		});
+		await seed(["denied-access"], PROVIDER, () => ({ email: "user@example.test" }));
+		const { id } = oauthRow("denied-access");
+		const providerKey = `${PROVIDER}:oauth`;
+		const quotaUntil = Date.now() + 30 * 60_000;
+		auth.blocks.upsert({ credentialId: id, providerKey, blockScope: "", blockedUntilMs: quotaUntil });
+		auth.blocks.upsert({
+			credentialId: id,
+			providerKey,
+			blockScope: "oauth-org-policy",
+			blockedUntilMs: Date.now() + 7 * 24 * 60 * 60_000,
+		});
+		expect(await auth.keys.get(PROVIDER, "before-login")).toBeUndefined();
+
+		await auth.oauth.login(PROVIDER, { onAuth() {}, onPrompt: async () => "" });
+
+		const fresh = new AuthStorage(store, { usageProviderResolver: () => undefined });
+		await fresh.credentials.reload();
+		expect(oauthRow("relogin-access").id).toBe(id);
+		expect(fresh.blocks.list([id]).map(block => [block.blockScope, block.blockedUntilMs])).toEqual([
+			["", quotaUntil],
 		]);
+		expect(await fresh.keys.get(PROVIDER, "after-login")).toBe("relogin-access");
+	});
 
-		const sessionId = "sess-anthropic-oauth-denial";
-		const firstKey = await authStorage.keys.get("anthropic", sessionId);
-		expect(firstKey).toBe("token-org-1");
-
-		const errorText =
-			'403 {"type":"error","error":{"type":"permission_error","message":"OAuth authentication is currently not allowed for this organization.","details":{"error_code":"oauth_not_allowed_for_organization"}},"request_id":"req_011CfDQosvzzsyor4jWjLsz8"}';
-		const anthropicError = new ProviderHttpError(errorText, 403, {
-			code: "oauth_not_allowed_for_organization",
+	test("a generic Anthropic permission error does not quarantine the login", async () => {
+		await seed(["token"], "anthropic", () => ({ orgId: "org" }));
+		const key = await auth.keys.get("anthropic", "generic-permission");
+		await auth.limits.rotate("anthropic", "generic-permission", {
+			apiKey: key,
+			error: new ProviderHttpError("Permission denied for this request.", 403, { code: "permission_error" }),
 		});
-
-		const switched = await authStorage.limits.rotate("anthropic", sessionId, {
-			error: anthropicError,
-			apiKey: firstKey,
-		});
-		expect(switched.switched).toBe(true);
-
-		const secondKey = await authStorage.keys.get("anthropic", sessionId);
-		expect(secondKey).toBe("token-org-2");
-
-		const storedRows = store.listAuthCredentials("anthropic");
-		expect(storedRows).toHaveLength(2);
-
-		const secondSwitched = await authStorage.limits.rotate("anthropic", sessionId, {
-			error: anthropicError,
-			apiKey: secondKey,
-		});
-		expect(secondSwitched.switched).toBe(false);
+		expect(await auth.keys.get("anthropic", "next-request")).toBe("token");
 	});
 });

@@ -19,16 +19,19 @@
 // (candidate 3) so a wip/final flip never changes the stable prefix.
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { TextContent, ToolResultMessage } from "@oh-my-pi/pi-ai";
+import { secretToolIOTransform } from "../secrets/tool-io-transform";
 import { formatSessionHistoryMarkdown } from "../session/session-history-format";
 
 /**
- * Obfuscation surface the split renderer needs: a single text redaction pass.
- * Narrowed from the full SecretObfuscator class to the method actually
- * consumed, so tests can satisfy the contract with a typed helper instead of
- * an `as any` escape. A SecretObfuscator instance is structurally assignable.
+ * Obfuscation surface the split renderer needs: a text redaction pass, plus
+ * the optional prefix probe that keeps one-line previews from scanning text
+ * they hide. Narrowed from the full SecretObfuscator class so tests can
+ * satisfy the contract with a typed helper instead of an `as any` escape. A
+ * SecretObfuscator instance is structurally assignable.
  */
 export interface AdvisorObfuscator {
 	obfuscate(text: string, sharedRegexSecretValues?: ReadonlySet<string>): string;
+	redactionPrefixEnd?(text: string, limit: number, sharedRegexSecretValues?: ReadonlySet<string>): number;
 }
 
 /** Render options shared by the advisor single-block and multi-message paths. */
@@ -68,7 +71,7 @@ export function renderAdvisorDeltaChunks(
 			consumedToolCallIds: consumed,
 			watchedRoleState,
 			transformExpandedToolIO: opts.obfuscator
-				? text => opts.obfuscator!.obfuscate(text, opts.advisorRegexSecretValues)
+				? secretToolIOTransform(opts.obfuscator, opts.advisorRegexSecretValues)
 				: undefined,
 		});
 

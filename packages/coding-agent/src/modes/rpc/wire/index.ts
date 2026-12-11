@@ -75,6 +75,9 @@ const notificationDefs = {
 			"LiveLevelsEvent",
 			"LiveTranscriptEvent",
 			"LiveEndEvent",
+			"DictationStateEvent",
+			"DictationTranscriptEvent",
+			"DictationEndEvent",
 			"BtwDeltaEvent",
 			"BtwRecordEvent",
 			"CommandOutputEvent",
@@ -173,7 +176,7 @@ export function buildRpcWireBundle(): RpcWireBundle {
 	const $defs: Record<string, Record<string, unknown>> = {};
 	const record = (name: string, schema: Record<string, unknown>): void => {
 		const known = $defs[name];
-		if (known && JSON.stringify(known) !== JSON.stringify(schema)) {
+		if (known && !Bun.deepEquals(known, schema)) {
 			throw new Error(`Conflicting JSON Schema emitted for ${name}`);
 		}
 		$defs[name] = schema;

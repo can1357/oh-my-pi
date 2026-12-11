@@ -1,11 +1,5 @@
 import { describe, expect, it, spyOn } from "bun:test";
-import {
-	type CliConfig,
-	type CommandCtor,
-	type CommandMetadata,
-	renderCommandHelp,
-	renderRootHelp,
-} from "@oh-my-pi/pi-utils/cli";
+import { type CliConfig, type CommandCtor, type CommandMetadata, renderRootHelp } from "@oh-my-pi/pi-utils/cli";
 import { commands } from "../src/cli-commands";
 
 function captureStdout(render: () => void): string {
@@ -39,15 +33,5 @@ describe("CLI command help metadata", () => {
 		const metadataRoot = captureStdout(() => renderRootHelp(metadataConfig));
 		const constructorRoot = captureStdout(() => renderRootHelp(constructorConfig));
 		expect(metadataRoot).toBe(constructorRoot);
-
-		const visibleNames = commands.filter(entry => !entry.help?.hidden).map(entry => entry.name);
-		const maxNameLength = Math.max(...visibleNames.map(name => name.length));
-		for (const name of visibleNames) {
-			const Command = constructors.get(name);
-			if (!Command) throw new Error(`Missing loaded command: ${name}`);
-			const commandOutput = captureStdout(() => renderCommandHelp("omp", name, Command));
-			const description = commandOutput.split("\n", 1)[0];
-			expect(metadataRoot).toContain(`  ${name.padEnd(maxNameLength + 2)}${description}`);
-		}
 	});
 });

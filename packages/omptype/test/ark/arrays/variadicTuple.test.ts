@@ -5,8 +5,8 @@ import type { Eq } from "../type-assert";
 it("spreads simple arrays", () => {
 	const WellRested = type(["string", "...", "number[]"]);
 	const _0: Eq<typeof WellRested.infer, [string, ...number[]]> = true;
-	expect(WellRested(["foo"])).toEqual(["foo"]);
-	expect(WellRested(["foo", 1, 2])).toEqual(["foo", 1, 2]);
+	expect(WellRested.allows(["foo", 1])).toBe(true);
+	expect(WellRested.allows(["foo", false])).toBe(false);
 });
 
 it("spreads array expressions", () => {
@@ -58,14 +58,8 @@ it("error on optional post-variadic in spread", () => {
 	);
 });
 
-it("errors on postfix following optional", () => {
-	expect(() => type(["number?", "...", "boolean[]", "symbol"])).toThrow(
-		"A postfix required element cannot follow an optional or defaultable element",
-	);
-});
-
-it("errors on postfix following defaultable", () => {
-	expect(() => type(["number = 0", "...", "boolean[]", "symbol"])).toThrow(
+it.each(["number?", "number = 0"] as const)("rejects a postfix after %s", prefix => {
+	expect(() => type([prefix, "...", "boolean[]", "symbol"])).toThrow(
 		"A postfix required element cannot follow an optional or defaultable element",
 	);
 });
