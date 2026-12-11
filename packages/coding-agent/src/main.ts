@@ -288,6 +288,15 @@ function exitWithError(message: string, code = 1): never {
 	process.exit(code);
 }
 
+/** A schema run's stdout is the result alone, and a picker draws on stdout: refuse it with the way out. */
+function schemaLaunchPickerError(flag: string): string {
+	const fix =
+		flag === "--resume"
+			? "pass a session id to --resume"
+			: `${flag} can only import through the picker, so resume an OMP session by id with --resume <id>`;
+	return `Error: --output-schema cannot open the session picker; ${fix}.`;
+}
+
 /** Writes `text` dimmed and quits: startup armed long-lived handles that would keep the process alive. */
 function exitWithNotice(parsedArgs: Pick<Args, "mode" | "outputSchema">, text: string): never {
 	writeStartupNotice(parsedArgs, `${chalk.dim(text)}\n`);
@@ -2037,6 +2046,7 @@ export async function runRootCommand(
 				throw new SessionResolutionError(`Failed to list ${sourceName} sessions: ${errorMessage(error)}`);
 			}
 			if (foreignSessions.length === 0) exitWithNotice(parsedArgs, `No ${sourceName} sessions found`);
+			if (outputSchema !== undefined) exitWithError(schemaLaunchPickerError(`--from-${source}`), 2);
 			pauseStartupWatchdog();
 			let selected: SessionInfo | null;
 			try {
@@ -2145,6 +2155,7 @@ export async function runRootCommand(
 				);
 				if (preloadedAllSessions.sessions.length === 0) exitWithNotice(parsedArgs, "No sessions found");
 			}
+			if (outputSchema !== undefined) exitWithError(schemaLaunchPickerError("--resume"), 2);
 			pauseStartupWatchdog();
 			const selectSessionImpl = deps.selectSession ?? (await loadSessionPicker());
 			const picked = await logger.time("selectSession", selectSessionImpl, folder.sessions, {
