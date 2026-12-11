@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Failed file renames restore reference edits even when a later reference read or write fails. ([#12285](https://github.com/can1357/oh-my-pi/pull/12285) by [@iliaal](https://github.com/iliaal))
+
 ## [19.5.1] - 2026-12-11
 
 ### Added
