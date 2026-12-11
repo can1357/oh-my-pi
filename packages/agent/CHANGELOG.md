@@ -9,6 +9,10 @@
 ### Fixed
 
 - Shake planning no longer counts the history before the latest compaction's kept point, which it never shakes; on long sessions that count was most of the planning time.
+### Fixed
+
+- A soft tool requirement now reads the per-request model's `supportsForcedToolChoice`, so a mid-run model switch no longer forces a choice the new model rejects
+- `supportsForcedToolChoice: false` drops the forced tool choice from the retry ladder on Anthropic and Bedrock models instead of spending every retry on an HTTP 400
 
 ## [19.4.10] - 2026-12-09
 

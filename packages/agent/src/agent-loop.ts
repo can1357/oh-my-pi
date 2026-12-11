@@ -1833,11 +1833,14 @@ async function runLoopBody(
 					// Abort only after pairing the calls: a retry continues from this
 					// transcript, and `agentLoopContinue` executes an unanswered tool-call
 					// tail, which would run the calls the gate just refused.
-					const modelCompat = config.model.compat as
-						| { supportsToolChoice?: boolean; supportsForcedToolChoice?: boolean }
-						| undefined;
+					// Read the model this turn's request actually used: a mid-run switch
+					// (retry fallback, context promotion) changes what may be forced.
+					const modelCompat = preparedProviderCall.model.compat;
 					const canForceToolChoice =
-						modelCompat?.supportsToolChoice !== false && modelCompat?.supportsForcedToolChoice !== false;
+						(!modelCompat || !("supportsToolChoice" in modelCompat) || modelCompat.supportsToolChoice) &&
+						(!modelCompat ||
+							!("supportsForcedToolChoice" in modelCompat) ||
+							modelCompat.supportsForcedToolChoice);
 					if (softRequirementState.escalations >= MAX_SOFT_TOOL_ESCALATIONS) {
 						throw new AgentLoopError(
 							canForceToolChoice

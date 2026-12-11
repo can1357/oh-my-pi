@@ -64,6 +64,7 @@
 - Fixed UI freezes when another omp process holds the judgment answer cache locked
 - Fixed UI freezes while syntax-highlighting large Git diffs
 - Fixed UI freezes when opening large sessions
+- `/force` and the eager todo prelude stop forcing a tool choice on Anthropic and Bedrock models that reject it (Opus 5.5, Sonnet 5.5): they fall back to reminder-only prompting instead of failing with HTTP 400, and `/force` reports that the model cannot be forced ([#22468](https://github.com/can1357/oh-my-pi/issues/22468))
 
 ## [19.4.11] - 2026-12-10
 

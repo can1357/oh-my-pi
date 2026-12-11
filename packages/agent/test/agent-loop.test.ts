@@ -2664,9 +2664,11 @@ describe("agentLoop pre-model-call gate", () => {
 				{ content: ["skip 4"] },
 			],
 		});
+		// The mock has no compat block; the loop under test only reads the two
+		// tool-choice flags, so a partial block is enough here.
 		const nonForcingModel = {
 			...mock.model,
-			compat: { ...(mock.model.compat ?? {}), supportsForcedToolChoice: false },
+			compat: { supportsForcedToolChoice: false } as unknown as typeof mock.model.compat,
 		};
 		await expect(
 			runLoop({
