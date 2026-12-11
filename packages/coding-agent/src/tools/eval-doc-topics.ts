@@ -21,7 +21,7 @@ export interface EvalToolDescriptionOptions {
 	eagerDelegation?: boolean;
 	/** Point blocked callers at the `wait` tool; false when the session lacks it (subagents). Default: true. */
 	waitTool?: boolean;
-	/** Enabled preludes; each becomes an `help://eval/<name>` doc topic, inlined when it asks to be. */
+	/** Enabled preludes; each becomes a `help://eval/<name>` doc topic. */
 	preludes?: readonly Pick<
 		EvalPreludeDefinition,
 		"name" | "documentation" | "summary" | "firstCallDocumentation" | "hasFirstCallGuide"

@@ -119,7 +119,7 @@ export function loadMnemopiConfig(settings: Settings, agentDir: string): Mnemopi
 				// A blank prefix is unset; a set one keeps its whitespace (`query: `).
 				queryPrefix: cfgMnemopiEmbeddingQueryPrefix.get(settings) || undefined,
 				inputType: cfgMnemopiEmbeddingInputType.get(settings),
-				// Pass through as-is: `undefined` is unset, and 0 is a valid floor.
+				// Pass through as-is: mnemopi ignores a non-positive floor and falls back to the env or model default.
 				denseMinCosine: cfgMnemopiDenseMinCosine.get(settings),
 			},
 			llm:
