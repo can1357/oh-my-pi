@@ -268,7 +268,8 @@ stderr (a `cost-gate` notice in JSON mode) and no answer is printed.
 
 `--output-schema <json|path>` makes a headless run (`-p`, piped stdin, or
 `--mode text|json`) end with the `yield` tool, whose `data` is checked against the
-schema. Interactive, `rpc`, `rpc-ui` and `acp` launches are refused. Under
+schema. Interactive, `rpc`, `rpc-ui` and `acp` launches are refused, and so is a
+launch that would open the session picker: pass a session id to `--resume`. Under
 `--no-tools` the run keeps the tools named in `--tools` plus `yield`; `todo` stays
 out while `yield` is required, unless prewalk claims it. `task` subagents the run
 starts default to the same schema and mode.
@@ -293,7 +294,7 @@ omp -p --no-tools --output-schema schema.json "Classify this change: $(git diff)
 | `1` | `--max-time` stopped a turn or the wait for background jobs, a turn failed, or a deliberate stop (Esc, an extension's `ctx.abort()`), as for any print run; also a refused command or a persistence failure after a valid result, which is still printed. |
 | `2` | Usage error, including an unreadable or invalid schema. |
 | `3` | `--max-cost` stopped the run. |
-| `4` | The run ended without a valid result, even if a command was refused or persistence failed too: no `yield` in time, a `yield` with an error, a result that fails the schema (`permissive` accepts only what the `yield` tool let through after its retries), a `yield` outdated by a later background result or any new input after it (a steer, a follow-up) and never replaced, a model whose `yield` calls are rejected 6 times in a row, a startup that ends without running (bare `--resume` with no sessions, a cancelled picker, a declined move), or a run that still has background work (jobs, subagents or pending results) with `async.printWake` off. |
+| `4` | The run ended without a valid result, even if a command was refused or persistence failed too: no `yield` in time, a `yield` with an error, a result that fails the schema (`permissive` accepts only what the `yield` tool let through after its retries), a `yield` outdated by a later background result or any new input after it (a steer, a follow-up) and never replaced, a model whose `yield` calls are rejected 6 times in a row, a startup that ends without running (bare `--resume` with no sessions, a declined move), or a run that still has background work (jobs, subagents or pending results) with `async.printWake` off. |
 
 `plan.defaultOnStartup` is ignored in print mode because there is no plan-review
 UI. Use `--plan-yolo` for unattended planning and implementation.
