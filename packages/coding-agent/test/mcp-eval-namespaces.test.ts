@@ -64,7 +64,7 @@ describe("groupMCPNamespaces", () => {
 
 describe("MCPEvalNamespaceCatalog", () => {
 	it("lists a namespace without a hint until generated, then reuses the cached hint", async () => {
-		using temp = TempDir.createSync("@mcp-eval-ns-");
+		using temp = TempDir.createSync("mcp-eval-ns-");
 		const store = SkillDescriptionStore.open(temp.join("hints.db"));
 		try {
 			const requests: string[] = [];
@@ -94,7 +94,7 @@ describe("MCPEvalNamespaceCatalog", () => {
 	});
 
 	it("names the MCP server, not its namespace, in the activity shown while a hint is generated", async () => {
-		using temp = TempDir.createSync("@mcp-eval-ns-");
+		using temp = TempDir.createSync("mcp-eval-ns-");
 		const store = SkillDescriptionStore.open(temp.join("hints.db"));
 		const seen: DownloadActivity[] = [];
 		const stop = onDownloadActivity(activity => seen.push(activity));
@@ -161,7 +161,7 @@ describe("mcpNamespaceValue", () => {
 	});
 
 	it("saves images and binary resources under local:// and maps resource links", async () => {
-		using temp = TempDir.createSync("@mcp-eval-ns-local-");
+		using temp = TempDir.createSync("mcp-eval-ns-local-");
 		const local = localOptions(temp.path());
 		const png = Buffer.from([0x89, 0x50, 0x4e, 0x47]).toString("base64");
 		const value = await mcpNamespaceValue(

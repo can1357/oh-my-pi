@@ -116,7 +116,7 @@ describe("loadFilesFromDir recursion", () => {
 
 	beforeEach(async () => {
 		clearCache();
-		tmp = TempDir.createSync("@pi-loadfiles-recursion-");
+		tmp = TempDir.createSync("pi-loadfiles-recursion-");
 		await writeFiles(tmp.path(), { "my-tool.ts": "export default () => ({});\n", [asset]: "window.matchMedia;\n" });
 	});
 
