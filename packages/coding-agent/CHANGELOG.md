@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- Fixed background `/compact handoff` summaries being discarded when threshold auto-compaction starts during generation.
+- Fixed background `/compact handoff` summaries being discarded when threshold auto-compaction starts during generation ([#22600](https://github.com/can1357/oh-my-pi/pull/22600) by [@jorgoose](https://github.com/jorgoose)).
 
 ## [19.5.1] - 2026-12-11
 
