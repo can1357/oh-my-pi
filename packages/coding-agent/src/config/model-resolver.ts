@@ -2674,7 +2674,8 @@ export function resolveCliModel(options: CliModelOptions): ResolveCliModelResult
 	// Nothing enabled matched. An explicit `--provider` names its target
 	// directly; otherwise re-resolve unfiltered to see what the selector was
 	// aiming at, so the refusal names the provider instead of reading as a typo.
-	const unfiltered = resolveCliModelInScope(scoped, scope).model;
+	const unfilteredResult = resolveCliModelInScope(scoped, scope);
+	const unfiltered = unfilteredResult.model;
 	const blocked = cliProvider
 		? scope.all.find(model => model.provider.toLowerCase() === cliProvider.toLowerCase())?.provider
 		: unfiltered?.provider;
@@ -2684,6 +2685,10 @@ export function resolveCliModel(options: CliModelOptions): ResolveCliModelResult
 			{ disabledProvider: blocked },
 		);
 	}
+	// A re-enabled synthesized variant (e.g. `!openrouter/vendor/model:nitro` under a denied
+	// `openrouter/*`) has no catalog row to survive filtering, but the variant itself is
+	// allowed — return the unfiltered resolution rather than reporting it missing.
+	if (unfiltered && !isDenied(unfiltered)) return unfilteredResult;
 	if (unfiltered && isDenied(unfiltered)) {
 		const selector = formatModelString(unfiltered);
 		return refusal(

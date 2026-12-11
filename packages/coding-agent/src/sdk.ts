@@ -2564,6 +2564,10 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 	let restoredSessionThinkingLevel: ConfiguredThinkingLevel | undefined;
 	const isDisabledModel = (candidate: Model) =>
 		resolveDisabledModelKeys([candidate], disabledModelPatterns(settings)).has(formatModelString(candidate));
+	if (model && isDisabledModel(model)) {
+		modelFallbackMessage = `Supplied model ${formatModelString(model)} is disabled by disabledModels`;
+		model = undefined;
+	}
 	if (!hasExplicitModel && !model && sessionModelStrings.length > 0) {
 		logger.time("restoreSessionModel", () => {
 			let failedSessionModel: string | undefined;

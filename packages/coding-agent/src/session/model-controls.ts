@@ -28,6 +28,7 @@ import {
 	formatModelString,
 	formatModelStringWithRouting,
 	getModelMatchPreferences,
+	modelIsDisabled,
 	pickDefaultAvailableModel,
 	type ResolvedModelRoleValue,
 	resolveImplicitDefaultRole,
@@ -313,6 +314,9 @@ export class ModelControls {
 		if (!this.#host.modelRegistry.hasConfiguredAuth(model)) {
 			throw new Error(`No API key for ${model.provider}/${model.id}`);
 		}
+		if (modelIsDisabled(model, this.#host.settings)) {
+			throw new Error(`Model "${formatModelString(model)}" is disabled by disabledModels`);
+		}
 
 		const targetModel = await this.#host.modelRegistry.refreshSelectedModelMetadata(model);
 
@@ -357,6 +361,9 @@ export class ModelControls {
 		const previousEditMode = this.#host.resolveActiveEditMode();
 		if (!this.#host.modelRegistry.hasConfiguredAuth(model)) {
 			throw new Error(`No API key for ${model.provider}/${model.id}`);
+		}
+		if (modelIsDisabled(model, this.#host.settings)) {
+			throw new Error(`Model "${formatModelString(model)}" is disabled by disabledModels`);
 		}
 
 		// A caller that loaded the metadata ahead of time (auto-prewalk, while its judge ran) skips the second probe.

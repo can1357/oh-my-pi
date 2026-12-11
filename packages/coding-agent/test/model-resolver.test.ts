@@ -1588,6 +1588,18 @@ describe("disabledModels filtering", () => {
 		expect(resolved.model).toBeUndefined();
 		expect(resolved.warning).toContain("disabledModels");
 	});
+
+	test("a re-enabled synthesized variant resolves though its base row is denied", () => {
+		const base = mk("openrouter", "vendor/model", { api: "openai-completions" });
+		const settings = Settings.isolated({ disabledModels: ["openrouter/*", "!openrouter/vendor/model:nitro"] });
+		const result = resolveCliModel({
+			cliModel: "openrouter/vendor/model:nitro",
+			modelRegistry: registryOf([base]),
+			settings,
+		});
+		expect(result.disabledModel).toBeUndefined();
+		expect(route(result.model)).toBe("openrouter/vendor/model:nitro");
+	});
 });
 
 describe("effort-tier variant aliases", () => {

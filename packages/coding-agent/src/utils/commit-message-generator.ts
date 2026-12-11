@@ -10,7 +10,12 @@ import { logger, prompt } from "@oh-my-pi/pi-utils";
 
 import { cfgOffline } from "../config/auxiliary-model-policy";
 import type { ModelRegistry } from "../config/model-registry";
-import { getModelMatchPreferences, resolveModelRoleValue } from "../config/model-resolver";
+import {
+	disabledModelPatterns,
+	filterAvailableModelsByDisabledPatterns,
+	getModelMatchPreferences,
+	resolveModelRoleValue,
+} from "../config/model-resolver";
 import type { Settings } from "../config/settings";
 import commitSystemPrompt from "../prompts/system/commit-message-system.md" with { type: "text" };
 import { journalCompletion, type ModelUsageLedger } from "../session/model-usage-journal";
@@ -48,9 +53,12 @@ function getSmolModelCandidates(
 	settings: Settings,
 	activeProvider?: string,
 ): Array<{ model: Model<Api>; thinkingLevel?: ThinkingLevel }> {
-	const availableModels = cfgOffline.get(settings)
-		? registry.getAvailable().filter(model => activeProvider !== undefined && model.provider === activeProvider)
-		: registry.getAvailable();
+	const availableModels = filterAvailableModelsByDisabledPatterns(
+		cfgOffline.get(settings)
+			? registry.getAvailable().filter(model => activeProvider !== undefined && model.provider === activeProvider)
+			: registry.getAvailable(),
+		disabledModelPatterns(settings),
+	);
 	if (availableModels.length === 0) return [];
 
 	const candidates: Array<{ model: Model<Api>; thinkingLevel?: ThinkingLevel }> = [];
