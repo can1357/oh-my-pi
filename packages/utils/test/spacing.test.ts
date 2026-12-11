@@ -48,12 +48,11 @@ describe("getEditorConfigFormatting", () => {
 	});
 
 	it("lets `unset` clear values from an earlier section or a parent .editorconfig", async () => {
-		await fs.writeFile(
+		await Bun.write(
 			path.join(tempDir, ".editorconfig"),
 			["root = true", "[*]", "indent_style = space", "indent_size = 4", "tab_width = 4", ""].join("\n"),
 		);
-		await fs.mkdir(path.join(tempDir, "go"));
-		await fs.writeFile(
+		await Bun.write(
 			path.join(tempDir, "go", ".editorconfig"),
 			["[*.go]", "indent_style = unset", "indent_size = unset", "tab_width = unset", ""].join("\n"),
 		);
@@ -64,8 +63,7 @@ describe("getEditorConfigFormatting", () => {
 		});
 
 		// Within one file, a later section's `unset` clears an earlier section's value.
-		await fs.mkdir(path.join(tempDir, "docs"));
-		await fs.writeFile(
+		await Bun.write(
 			path.join(tempDir, "docs", ".editorconfig"),
 			["root = true", "[*]", "indent_style = tab", "indent_size = 2", "[*.md]", "indent_size = unset", ""].join(
 				"\n",
