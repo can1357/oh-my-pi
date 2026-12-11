@@ -259,6 +259,16 @@ export interface ModelPresetShadowedRole {
 	source: SettingProvenance;
 }
 
+/** A role whose effective fast-mode preference differs from the preset's after applying it. */
+export interface ModelPresetShadowedFast {
+	role: string;
+	/** The preset's preference, or undefined when the preset sets none for the role. */
+	expected: boolean | undefined;
+	/** The effective preference that won instead; a role-driven switch applies it. */
+	actual: boolean | undefined;
+	source: SettingProvenance;
+}
+
 /** The preset's `defaultThinkingLevel` when a layer above global config still decides the setting. */
 export interface ModelPresetShadowedThinking {
 	expected: NonNullable<ModelPreset["defaultThinkingLevel"]>;
@@ -274,6 +284,8 @@ export type ModelPresetSwitchResult =
 			thinkingLevel: ConfiguredThinkingLevel | undefined;
 			/** Roles another layer still decides; empty on a clean switch. */
 			shadowed: ModelPresetShadowedRole[];
+			/** Fast-mode preferences another layer still decides; empty on a clean switch. */
+			shadowedFast: ModelPresetShadowedFast[];
 			/** Set when another layer still decides `defaultThinkingLevel`, so it returns on reload. */
 			shadowedThinking: ModelPresetShadowedThinking | undefined;
 	  }
@@ -362,6 +374,21 @@ function shadowedRoles(settings: Settings, preset: ModelPreset): ModelPresetShad
 	return shadowed;
 }
 
+function shadowedFast(settings: Settings, preset: ModelPreset): ModelPresetShadowedFast[] {
+	const effective = settings.getModelRolesFast();
+	const fast = preset.modelRoleFast ?? {};
+	const roles = new Set([...Object.keys(effective), ...Object.keys(fast)]);
+	const shadowed: ModelPresetShadowedFast[] = [];
+	for (const role of [...roles].sort((a, b) => a.localeCompare(b))) {
+		const expected = Object.hasOwn(fast, role) ? fast[role] : undefined;
+		const actual = Object.hasOwn(effective, role) ? effective[role] : undefined;
+		if (expected !== actual) {
+			shadowed.push({ role, expected, actual, source: settings.getModelRoleFastProvenance(role) });
+		}
+	}
+	return shadowed;
+}
+
 function shadowedThinking(settings: Settings, preset: ModelPreset): ModelPresetShadowedThinking | undefined {
 	const expected = preset.defaultThinkingLevel;
 	if (expected === undefined) return undefined;
@@ -426,6 +453,7 @@ async function applyModelPresetLocked(
 	}
 	if (session.scopedModelsFromSettings) await session.refreshScopedModels();
 	const shadowed = shadowedRoles(settings, preset);
+	const fastShadow = shadowedFast(settings, preset);
 	const thinkingShadow = shadowedThinking(settings, preset);
 	try {
 		await session.setModel(live.model, "default", { persist: false, applyRoleFast: true });
@@ -442,6 +470,7 @@ async function applyModelPresetLocked(
 		model: live.model,
 		thinkingLevel: live.thinkingLevel,
 		shadowed,
+		shadowedFast: fastShadow,
 		shadowedThinking: thinkingShadow,
 	};
 }
@@ -450,15 +479,25 @@ function describeRoleValue(value: string | undefined): string {
 	return value ?? "(unset)";
 }
 
-/** One line per role (and the thinking level) the preset could not set, for status output. */
+function describeFastValue(value: boolean | undefined): string {
+	return value === undefined ? "(unset)" : value ? "on" : "off";
+}
+
+/** One line per role, fast-mode preference and the thinking level the preset could not set, for status output. */
 export function describeShadowedRoles(
 	shadowed: readonly ModelPresetShadowedRole[],
 	thinking?: ModelPresetShadowedThinking,
+	fast: readonly ModelPresetShadowedFast[] = [],
 ): string[] {
 	const lines = shadowed.map(
 		entry =>
 			`${entry.role}: ${describeRoleValue(entry.actual)} from ${SOURCE_LABELS[entry.source]} (preset: ${describeRoleValue(entry.expected)})`,
 	);
+	for (const entry of fast) {
+		lines.push(
+			`${entry.role} fast mode: ${describeFastValue(entry.actual)} from ${SOURCE_LABELS[entry.source]} (preset: ${describeFastValue(entry.expected)})`,
+		);
+	}
 	if (thinking) {
 		lines.push(
 			`defaultThinkingLevel: ${describeRoleValue(thinking.actual)} from ${SOURCE_LABELS[thinking.source]} (preset: ${thinking.expected})`,
@@ -467,9 +506,17 @@ export function describeShadowedRoles(
 	return lines;
 }
 
-/** True when the switch applied the whole preset: switched, with no role or thinking level still decided elsewhere. */
+/**
+ * True when the switch applied the whole preset: switched, with no role, fast-mode preference or thinking level
+ * still decided elsewhere.
+ */
 export function isCleanModelPresetSwitch(result: ModelPresetSwitchResult): boolean {
-	return result.kind === "switched" && result.shadowed.length === 0 && result.shadowedThinking === undefined;
+	return (
+		result.kind === "switched" &&
+		result.shadowed.length === 0 &&
+		result.shadowedFast.length === 0 &&
+		result.shadowedThinking === undefined
+	);
 }
 
 /** Short summary of a switch outcome for status lines and command output. */
@@ -486,7 +533,7 @@ export function formatModelPresetSwitch(name: string, result: ModelPresetSwitchR
 		case "switched": {
 			const thinking = result.thinkingLevel ? ` · ${result.thinkingLevel}` : "";
 			const model = `${result.model.provider}/${result.model.id}${thinking}`;
-			const elsewhere = describeShadowedRoles(result.shadowed, result.shadowedThinking);
+			const elsewhere = describeShadowedRoles(result.shadowed, result.shadowedThinking, result.shadowedFast);
 			if (elsewhere.length === 0) return `Switched to preset "${name}" (${model})`;
 			return `Switched to preset "${name}" (${model}); still set elsewhere: ${elsewhere.join("; ")}`;
 		}

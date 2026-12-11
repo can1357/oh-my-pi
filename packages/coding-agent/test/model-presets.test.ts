@@ -12,6 +12,7 @@ import {
 	formatModelPresetSwitch,
 	getModelPreset,
 	getModelPresetNames,
+	isCleanModelPresetSwitch,
 	type ModelPresetSwitchResult,
 	modelPresetSavedMessage,
 	modelPresetShadowOwner,
@@ -489,6 +490,18 @@ describe("model presets", () => {
 		// The global `p`'s `smol` must not leak in, and the stale `slow` role is cleared.
 		expect({ ...settings.getModelRoles() }).toEqual({ default: OPUS });
 		expect(session.model?.id).toBe("claude-opus-4-5");
+	});
+
+	it("reports a fast-mode preference a higher layer still decides instead of claiming a clean switch", async () => {
+		const settings = await projectSettings({ overlay: "modelRoleFast:\n  default: false\n" });
+		const { result } = await applyPreset(settings, { modelRoles: { default: OPUS }, modelRoleFast: { default: true } });
+
+		const switched = expectSwitched(result);
+		expect(switched.shadowedFast).toEqual([{ role: "default", expected: true, actual: false, source: "overlay" }]);
+		expect(isCleanModelPresetSwitch(switched)).toBe(false);
+		expect(formatModelPresetSwitch("p", switched)).toEndWith(
+			"; still set elsewhere: default fast mode: off from --config file (preset: on)",
+		);
 	});
 
 	it("applies the preset's thinking level live and names the layer that still owns the setting", async () => {
