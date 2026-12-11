@@ -10,8 +10,15 @@ import {
 	RENDERER_PRIORITY_ARGS,
 } from "@oh-my-pi/pi-coding-agent/tools/browser/launch";
 import { type BrowserHandle, acquireBrowser, releaseBrowser } from "@oh-my-pi/pi-coding-agent/tools/browser/registry";
+import type { RelaySocket } from "@oh-my-pi/pi-coding-agent/tools/browser/relay/bridge";
 import { unpackedExtensionId } from "@oh-my-pi/pi-coding-agent/tools/browser/relay/extension-files";
 import { waitForRelayExtension } from "@oh-my-pi/pi-coding-agent/tools/browser/relay/probe";
+import type {
+	ExtToRelayMessage,
+	RelayRpcRequest,
+	RelayToExtMessage,
+	TabSnapshot,
+} from "@oh-my-pi/pi-coding-agent/tools/browser/relay/protocol";
 import { type RelayServer, startRelayServer } from "@oh-my-pi/pi-coding-agent/tools/browser/relay/server";
 import type {
 	WorkerInbound,
@@ -128,7 +135,7 @@ chrome.runtime.onMessage.addListener((message, _sender, respond) => {
 		respond({});
 	} else if (message.op === "dismissDebugger") {
 		chrome.debugger.detach({ tabId: message.tabId }).then(() => {
-			globalThis.testDebuggerDetach({ tabId: message.tabId }, "canceled_by_user");
+			globalThis.testDebuggerDetach({ tabId: message.tabId }, message.reason ?? "canceled_by_user");
 			respond({});
 		}, error => respond({ error: String(error) }));
 		return true;
@@ -139,11 +146,14 @@ chrome.runtime.onMessage.addListener((message, _sender, respond) => {
 /**
  * Headless Chromium running the real relay extension, and any `extensions` beside it, against a relay on a free
  * port, plus a loopback site. A test-only message listener controls its service worker: a programmatic debugger
- * detach does not fire `onDetach`, and `testRefuseRemoves` makes that many `chrome.tabs.remove` calls reject first.
+ * detach does not fire `onDetach`, so `dismissDebugger` calls the worker's listener with `reason` (default
+ * `canceled_by_user`), and `testRefuseRemoves` makes that many `chrome.tabs.remove` calls reject first. `prepare` runs
+ * on the relay server before any browser dials it.
  */
 async function launchRelayFixture(
 	log?: (message: string, data?: Record<string, unknown>) => void,
 	extensions: string[] = [],
+	prepare?: (server: RelayServer) => void,
 ): Promise<RelayFixture> {
 	const root = await fs.mkdtemp(path.join(os.tmpdir(), "omp-relay-isolation-"));
 	const hello = Promise.withResolvers<void>();
@@ -156,6 +166,7 @@ async function launchRelayFixture(
 		},
 		installRegistryFile: path.join(root, "omp", "installs.json"),
 	});
+	prepare?.(server);
 	let install: FixtureRelayExtension;
 	// Every fixture browser saves downloads here, as the user's Chrome would its own folder (real names, " (1)" on a clash).
 	const downloads = await fs.realpath(await fs.mkdtemp(path.join(root, "downloads-")));
@@ -219,7 +230,14 @@ async function launchRelayFixture(
 			userDataDir,
 			enableExtensions: true,
 			env: { ...process.env, PI_CODING_AGENT_DIR: path.join(root, "omp") },
-			args: ["--no-first-run", "--no-default-browser-check", "--use-mock-keychain", ...RENDERER_PRIORITY_ARGS],
+			args: [
+				"--no-sandbox",
+				"--disable-setuid-sandbox",
+				"--no-first-run",
+				"--no-default-browser-check",
+				"--use-mock-keychain",
+				...RENDERER_PRIORITY_ARGS,
+			],
 		});
 		browsers.push(browser);
 		// Puppeteer's `enableExtensions` list does not wait for its installs, so a page could load before a stand-in
@@ -295,6 +313,66 @@ function chromeTabId(targetId: string): number {
 	return Number(targetId.slice(targetId.lastIndexOf(".") + 1));
 }
 
+/** A message the relay sends a CDP client, with the fields the rows read. */
+interface CdpMessage {
+	id?: number;
+	sessionId?: string;
+	method?: string;
+	params?: {
+		sessionId?: string;
+		targetId?: string;
+		targetInfo?: { targetId: string; type?: string };
+		args?: Array<{ value?: unknown }>;
+	};
+	result?: { sessionId?: string; targetId?: string };
+	error?: { code?: number; message: string };
+}
+
+interface RelayClient {
+	/** Everything the relay sent this client, in order. */
+	messages: CdpMessage[];
+	/** Sends a command; resolves with the relay's reply. */
+	call(method: string, params?: Record<string, unknown>, sessionId?: string): Promise<CdpMessage>;
+	close(): void;
+}
+
+/** A CDP client of the fixture's relay, in this process. */
+function relayClient(fixture: RelayFixture): RelayClient {
+	const bridge = fixture.server.bridge;
+	const messages: CdpMessage[] = [];
+	const replies = new Map<number, (reply: CdpMessage) => void>();
+	const connId = bridge.cdpConnected({
+		send(text) {
+			const message = JSON.parse(text) as CdpMessage;
+			messages.push(message);
+			if (message.id !== undefined) replies.get(message.id)?.(message);
+		},
+		close() {},
+	});
+	let lastId = 0;
+	return {
+		messages,
+		call(method, params = {}, sessionId) {
+			const id = ++lastId;
+			const reply = Promise.withResolvers<CdpMessage>();
+			replies.set(id, reply.resolve);
+			bridge.cdpMessage(connId, JSON.stringify({ id, method, params, sessionId }));
+			return reply.promise;
+		},
+		close: () => bridge.cdpClosed(connId),
+	};
+}
+
+/** Attaches `client` to the page of Chrome's tab `tabId`; resolves with the page session. */
+async function attachPage(fixture: RelayFixture, client: RelayClient, tabId: number): Promise<string> {
+	const target = fixture.server.bridge.listTargets().find(target => chromeTabId(target.id) === tabId);
+	if (!target) throw new Error(`The relay lists no tab ${tabId}`);
+	const reply = await client.call("Target.attachToTarget", { targetId: target.id, flatten: true });
+	const sessionId = reply.result?.sessionId;
+	if (sessionId === undefined) throw new Error(`Attach to tab ${tabId} failed: ${reply.error?.message}`);
+	return sessionId;
+}
+
 const session = {
 	cwd: process.cwd(),
 	hasUI: false,
@@ -319,13 +397,17 @@ interface RelayCase {
 	chromeTab(tabId: number): Promise<unknown>;
 }
 
-/** Runs `body` against a fresh relay fixture, releasing every tab it opened and the relay handle afterwards. */
+/**
+ * Runs `body` against a fresh relay fixture, releasing every tab it opened and the relay handle afterwards. `prepare`
+ * runs on the relay server before any browser dials it.
+ */
 async function withRelay(
 	body: (relay: RelayCase) => Promise<void>,
 	log?: (message: string, data?: Record<string, unknown>) => void,
 	extensions?: string[],
+	prepare?: (server: RelayServer) => void,
 ): Promise<void> {
-	const fixture = await launchRelayFixture(log, extensions);
+	const fixture = await launchRelayFixture(log, extensions, prepare);
 	let handle: Promise<BrowserHandle> | undefined;
 	const connect = () => {
 		handle ??= acquireBrowser({ kind: "relay", cdpUrl: fixture.cdpUrl }, { cwd: process.cwd() });
@@ -356,6 +438,325 @@ async function withRelay(
 		if (handle) await releaseBrowser(await handle, { kill: false });
 		await fixture.close();
 	}
+}
+
+type HelloMessage = Extract<ExtToRelayMessage, { t: "hello" }>;
+type RpcResultMessage = Extract<ExtToRelayMessage, { t: "rpcResult" }>;
+/** A relay → extension RPC a socket proxy saw; `swallowed` when the proxy kept it from the extension. */
+type ProxiedRpc = Extract<RelayToExtMessage, { t: "rpc" }> & { swallowed: boolean };
+
+/** Items in the order they came, and the first one a test waits for. */
+function recording<T>() {
+	const items: T[] = [];
+	let waiters: Array<{ match: (item: T) => boolean; resolve: (item: T) => void }> = [];
+	return {
+		push(item: T): void {
+			items.push(item);
+			const waiting = waiters;
+			waiters = [];
+			for (const waiter of waiting) {
+				if (waiter.match(item)) waiter.resolve(item);
+				else waiters.push(waiter);
+			}
+		},
+		/** The first item, recorded already or still to come, that `match` accepts. */
+		when(match: (item: T) => boolean): Promise<T> {
+			const found = items.find(match);
+			if (found !== undefined) return Promise.resolve(found);
+			const { promise, resolve } = Promise.withResolvers<T>();
+			waiters.push({ match, resolve });
+			return promise;
+		},
+	};
+}
+
+/** What a socket proxy keeps from the bridge until `release`: the lines, in the order they came. */
+type SocketHold =
+	| {
+			kind: "hello";
+			rewrite?: (hello: HelloMessage) => HelloMessage;
+			held: PromiseWithResolvers<HelloMessage>;
+			lines: string[];
+	  }
+	| { kind: "all"; instance: string; held: PromiseWithResolvers<HelloMessage>; lines: string[] };
+
+/**
+ * The relay's side of the fixture's extension sockets, driven from the test. The server hands each extension socket's
+ * open, messages and close to the bridge by property lookup, so wrapping those three entries puts a proxy between every
+ * socket and the bridge.
+ */
+interface ExtSocketProxy {
+	/**
+	 * Puts a proxy in front of each extension socket the server opens from now on. Run it before any browser dials the
+	 * relay (`withRelay`'s `prepare`): the bridge keeps knowing a socket it already has by that socket.
+	 */
+	install(server: RelayServer): void;
+	/** The first frame, passed already or still to come, that `match` accepts. */
+	whenPassed(match: (frame: ExtToRelayMessage) => boolean): Promise<ExtToRelayMessage>;
+	/** The first RPC the relay sent through a proxy, already or still to come, that `match` accepts. */
+	whenRpc(match: (rpc: ProxiedRpc) => boolean): Promise<ProxiedRpc>;
+	/** Keeps the RPCs `op` the relay sends on the current socket from now on from the extension. */
+	swallowRpc(op: RelayRpcRequest["op"]): void;
+	/** Closes the current extension socket on the relay's side (`ws.close()`); the native host then links again. */
+	close(): void;
+	/**
+	 * Holds the next socket's first hello, as `rewrite` returns it, and passes the frames after it; resolves with the
+	 * hello.
+	 */
+	holdHello(options?: { rewrite?: (hello: HelloMessage) => HelloMessage }): Promise<HelloMessage>;
+	/** Holds every frame of browser `instance`'s next socket, in order; resolves with its hello. */
+	holdAll(options: { instance: string }): Promise<HelloMessage>;
+	/** Holds the extension's answer to RPC `id`; resolves with it. */
+	holdRpcResult(id: number): Promise<RpcResultMessage>;
+	/** Passes whatever is held, in the order it came, and holds nothing more. */
+	release(): void;
+}
+
+function extSocketProxy(): ExtSocketProxy {
+	interface Proxied {
+		ws: RelaySocket;
+		/** What the bridge holds in place of `ws`. */
+		socket: RelaySocket;
+		swallowed: Set<string>;
+		hold?: SocketHold;
+	}
+	const proxies = new Map<RelaySocket, Proxied>();
+	const passed = recording<ExtToRelayMessage>();
+	const rpcs = recording<ProxiedRpc>();
+	/** The hold the next socket gets. */
+	let armed: SocketHold | undefined;
+	let resultHold:
+		| { id: number; held: PromiseWithResolvers<RpcResultMessage>; proxy?: Proxied; lines: string[] }
+		| undefined;
+	let latest: Proxied | undefined;
+	let pass = (_proxy: Proxied, _line: string): void => {
+		throw new Error("The socket proxy is not installed");
+	};
+	const current = (): Proxied => {
+		if (!latest) throw new Error("No extension socket has connected");
+		return latest;
+	};
+	return {
+		whenPassed: passed.when,
+		whenRpc: rpcs.when,
+		install({ bridge }) {
+			const connected = bridge.extConnected;
+			const message = bridge.extMessage;
+			const closed = bridge.extClosed;
+			pass = (proxy, line) => {
+				message.call(bridge, proxy.socket, line);
+				passed.push(JSON.parse(line) as ExtToRelayMessage);
+			};
+			bridge.extConnected = (ws, extensionId) => {
+				const proxy: Proxied = {
+					ws,
+					socket: {
+						send(text) {
+							if (text.startsWith('{"t":"rpc"')) {
+								const rpc = JSON.parse(text) as Extract<RelayToExtMessage, { t: "rpc" }>;
+								const swallowed = proxy.swallowed.has(rpc.op);
+								rpcs.push({ ...rpc, swallowed });
+								if (swallowed) return;
+							}
+							ws.send(text);
+						},
+						close() {
+							ws.close();
+						},
+					},
+					swallowed: new Set(),
+					hold: armed,
+				};
+				armed = undefined;
+				proxies.set(ws, proxy);
+				latest = proxy;
+				connected.call(bridge, proxy.socket, extensionId);
+			};
+			bridge.extMessage = (ws, line) => {
+				const proxy = proxies.get(ws);
+				if (!proxy) {
+					message.call(bridge, ws, line);
+					return;
+				}
+				const frame = JSON.parse(line) as ExtToRelayMessage;
+				const hold = proxy.hold;
+				if (hold?.kind === "all") {
+					hold.lines.push(line);
+					if (frame.t !== "hello") return;
+					if (frame.instanceId === hold.instance) {
+						hold.held.resolve(frame);
+						return;
+					}
+					// Another browser's socket goes on, and the hold waits for the next socket.
+					proxy.hold = undefined;
+					armed = { ...hold, lines: [] };
+					for (const held of hold.lines) pass(proxy, held);
+					return;
+				}
+				if (hold?.kind === "hello" && frame.t === "hello" && hold.lines.length === 0) {
+					const hello = hold.rewrite?.(frame) ?? frame;
+					hold.lines.push(JSON.stringify(hello));
+					hold.held.resolve(hello);
+					return;
+				}
+				const result = resultHold;
+				if (result && !result.proxy && frame.t === "rpcResult" && frame.id === result.id) {
+					result.proxy = proxy;
+					result.lines.push(line);
+					result.held.resolve(frame);
+					return;
+				}
+				pass(proxy, line);
+			};
+			bridge.extClosed = ws => closed.call(bridge, proxies.get(ws)?.socket ?? ws);
+		},
+		swallowRpc(op) {
+			current().swallowed.add(op);
+		},
+		close() {
+			current().ws.close();
+		},
+		holdHello({ rewrite } = {}) {
+			const held = Promise.withResolvers<HelloMessage>();
+			armed = { kind: "hello", rewrite, held, lines: [] };
+			return held.promise;
+		},
+		holdAll({ instance }) {
+			const held = Promise.withResolvers<HelloMessage>();
+			armed = { kind: "all", instance, held, lines: [] };
+			return held.promise;
+		},
+		holdRpcResult(id) {
+			const held = Promise.withResolvers<RpcResultMessage>();
+			resultHold = { id, held, lines: [] };
+			return held.promise;
+		},
+		release() {
+			armed = undefined;
+			for (const proxy of proxies.values()) {
+				const hold = proxy.hold;
+				proxy.hold = undefined;
+				for (const line of hold?.lines ?? []) pass(proxy, line);
+			}
+			const result = resultHold;
+			resultHold = undefined;
+			if (result?.proxy) for (const line of result.lines) pass(result.proxy, line);
+		},
+	};
+}
+
+/** The relay's listing of the tab at `url`, once `ext` has passed the extension's report of that URL to the relay. */
+async function listedAt(fixture: RelayFixture, ext: ExtSocketProxy, url: string): Promise<Record<string, string>> {
+	await ext.whenPassed(frame => (frame.t === "tabCreated" || frame.t === "tabUpdated") && frame.tab.url === url);
+	const target = fixture.server.bridge.listTargets().find(listed => listed.url === url);
+	if (!target) throw new Error(`The relay lists no tab at ${url}`);
+	return target;
+}
+
+/** Holds only the acquiring connection's root discovery and subsequent public CDP frames. */
+function holdOfflineDiscovery(fixture: RelayFixture) {
+	const bridge = fixture.server.bridge;
+	const connected = bridge.cdpConnected;
+	const message = bridge.cdpMessage;
+	const closed = bridge.extClosed;
+	const discovery = Promise.withResolvers<void>();
+	const offline = Promise.withResolvers<void>();
+	const configured = Promise.withResolvers<void>();
+	const fifo: Array<{ conn: number; raw: string }> = [];
+	let acquiring: number | undefined;
+	let discoverId: number | undefined;
+	let autoAttachId: number | undefined;
+	const replied = new Set<number>();
+	const offlineReplies: Array<{ id: number; ready: boolean; result: unknown; error: unknown }> = [];
+	let holding = true;
+	let restored = false;
+	function observe(conn: number, raw: string) {
+		if (restored || conn !== acquiring) return;
+		const reply = JSON.parse(raw) as { id?: number; error?: unknown; result?: unknown };
+		if (reply.id !== discoverId && reply.id !== autoAttachId) return;
+		if (reply.id !== undefined) {
+			offlineReplies.push({ id: reply.id, ready: bridge.ready, result: reply.result, error: reply.error });
+			replied.add(reply.id);
+		}
+		if (
+			discoverId !== undefined &&
+			autoAttachId !== undefined &&
+			replied.has(discoverId) &&
+			replied.has(autoAttachId)
+		) {
+			configured.resolve();
+		}
+	}
+	bridge.cdpConnected = (socket, claim) => {
+		let conn = 0;
+		conn = connected.call(
+			bridge,
+			{
+				send(raw) {
+					observe(conn, raw);
+					socket.send(raw);
+				},
+				close() {
+					socket.close();
+				},
+			},
+			claim,
+		);
+		return conn;
+	};
+	function forward(conn: number, raw: string) {
+		const command = JSON.parse(raw) as { id?: number; method?: string; sessionId?: string };
+		if (conn === acquiring && !command.sessionId && command.method === "Target.setAutoAttach") {
+			autoAttachId = command.id;
+		}
+		message.call(bridge, conn, raw);
+	}
+	bridge.cdpMessage = (conn, raw) => {
+		const command = JSON.parse(raw) as { id?: number; method?: string; sessionId?: string };
+		if (acquiring === undefined && !command.sessionId && command.method === "Target.setDiscoverTargets") {
+			acquiring = conn;
+			discoverId = command.id;
+			discovery.resolve();
+		}
+		if (holding && conn === acquiring) fifo.push({ conn, raw });
+		else forward(conn, raw);
+	};
+	bridge.extClosed = socket => {
+		closed.call(bridge, socket);
+		if (acquiring !== undefined && !bridge.ready) offline.resolve();
+	};
+	return {
+		discovery: discovery.promise,
+		offline: offline.promise,
+		configured: configured.promise,
+		assertConfigured() {
+			expect(offlineReplies).toHaveLength(2);
+			for (const reply of offlineReplies) {
+				expect(reply.ready).toBeFalse();
+				expect(reply.error).toBeUndefined();
+				expect(reply.result).toEqual({});
+			}
+		},
+		async forwardOffline() {
+			expect(acquiring).toBeDefined();
+			expect(bridge.ready).toBeFalse();
+			for (;;) {
+				const frame = fifo.shift();
+				if (!frame) break;
+				expect(bridge.ready).toBeFalse();
+				forward(frame.conn, frame.raw);
+				for (let hop = 0; hop < 12; hop++) await Promise.resolve();
+			}
+			holding = false;
+		},
+		restore() {
+			restored = true;
+			bridge.cdpConnected = connected;
+			bridge.cdpMessage = message;
+			bridge.extClosed = closed;
+			for (const frame of fifo.splice(0)) message.call(bridge, frame.conn, frame.raw);
+		},
+	};
 }
 
 /**
@@ -531,6 +932,122 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("relay tab ownership", () => {
 				if (message === "extension connected" && ++hellos === 2) secondHello.resolve();
 			},
 		);
+	}, 60_000);
+
+	// The forced case of the row above: omp's client starts discovery while the relay is offline, and the browser's
+	// hello comes only after the client configured. The relay drops the extension's socket and holds the hello of the
+	// socket the native host links again, so the client hears of the selected tab only from the hello's catch-up.
+	it("opens a default tab in the last-used browser after discovery starts while its extension is offline", async () => {
+		const adopted = new Set<string>();
+		const secondBrowser = Promise.withResolvers<void>();
+		let firstInstance: string | undefined;
+		const ext = extSocketProxy();
+		const fixture = await launchRelayFixture(
+			(message, data) => {
+				if (message !== "extension connected" || typeof data?.instanceId !== "string") return;
+				adopted.add(data.instanceId);
+				firstInstance ??= data.instanceId;
+				if (data.instanceId !== firstInstance) secondBrowser.resolve();
+			},
+			[],
+			ext.install,
+		);
+		const names = [
+			`relay-forced-near-human-${process.pid}`,
+			`relay-forced-near-other-${process.pid}`,
+			`relay-forced-near-own-${process.pid}`,
+		];
+		const browserOf = (targetId: string) => targetId.slice(4, targetId.lastIndexOf("."));
+		const abort = new AbortController();
+		let relay: BrowserHandle | undefined;
+		let acquiring: Promise<BrowserHandle> | undefined;
+		let gate: { restore(): void } | undefined;
+		let helloHeld = false;
+		let helloReleased = false;
+		let fixtureClosed = false;
+		const acquisitionFailed = Promise.withResolvers<never>();
+		void acquisitionFailed.promise.catch(() => undefined);
+		try {
+			const human = await fixture.browser.newPage();
+			await human.goto(`${fixture.origin}/human`);
+			await human.bringToFront();
+			await listedAt(fixture, ext, `${fixture.origin}/human`);
+			expect(fixture.server.bridge.listTargets()).toContainEqual(
+				expect.objectContaining({ url: `${fixture.origin}/human` }),
+			);
+			expect(firstInstance).toBeDefined();
+			expect(adopted.size).toBe(1);
+			const held = ext.holdAll({ instance: firstInstance! });
+			const controller = holdOfflineDiscovery(fixture);
+			gate = controller;
+			acquiring = acquireBrowser(
+				{ kind: "relay", cdpUrl: fixture.cdpUrl },
+				{ cwd: process.cwd(), signal: abort.signal },
+			);
+			void acquiring.catch(error => acquisitionFailed.reject(error));
+			await Promise.race([controller.discovery, acquisitionFailed.promise]);
+			// The relay drops browser one's socket; its native host links again by itself.
+			ext.close();
+			await Promise.race([controller.offline, acquisitionFailed.promise]);
+			expect(fixture.server.bridge.ready).toBeFalse();
+			await Promise.race([held, acquisitionFailed.promise]);
+			helloHeld = true;
+			await controller.forwardOffline();
+			await Promise.race([controller.configured, acquisitionFailed.promise]);
+			controller.assertConfigured();
+			relay = await acquiring;
+			expect(fixture.server.bridge.ready).toBeFalse();
+			ext.release();
+			helloReleased = true;
+			expect(fixture.server.bridge.ready).toBeTrue();
+			const firstBorrow = acquireTab(names[0]!, relay, { target: "Human sentinel", timeoutMs: 15_000 });
+			await expect(firstBorrow.then(result => typeof result.tab.targetId)).resolves.toBe("string");
+			const inFirst = await firstBorrow;
+			const other = await fixture.launchBrowser();
+			await secondBrowser.promise;
+			await (await other.browser.newPage()).goto(`${fixture.origin}/first`);
+			let inSecond: AcquireTabResult;
+			try {
+				inSecond = await acquireTab(names[1]!, relay, { target: "First", timeoutMs: 15_000 });
+			} catch (error) {
+				throw new Error(
+					`second borrow (acquireTab #2): ${error instanceof Error ? error.message : String(error)}`,
+					{ cause: error },
+				);
+			}
+			expect(browserOf(inSecond.tab.targetId)).not.toBe(browserOf(inFirst.tab.targetId));
+			let owned: AcquireTabResult;
+			try {
+				owned = await acquireTab(names[2]!, relay, { url: `${fixture.origin}/second`, timeoutMs: 15_000 });
+			} catch (error) {
+				throw new Error(`owned create (acquireTab #3): ${error instanceof Error ? error.message : String(error)}`, {
+					cause: error,
+				});
+			}
+			expect(browserOf(owned.tab.targetId)).toBe(browserOf(inSecond.tab.targetId));
+		} finally {
+			abort.abort();
+			try {
+				gate?.restore();
+				// Let what the relay held reach it, as the worker's held hello would go on.
+				if (helloHeld && !helloReleased) ext.release();
+			} finally {
+				try {
+					if (!relay && acquiring) {
+						try {
+							await fixture.close();
+						} finally {
+							fixtureClosed = true;
+							relay = await acquiring.catch(() => undefined);
+						}
+					}
+					for (const name of names) await releaseTab(name).catch(() => undefined);
+					if (relay) await releaseBrowser(relay, { kill: false });
+				} finally {
+					if (!fixtureClosed) await fixture.close();
+				}
+			}
+		}
 	}, 60_000);
 
 	it("closes an owned tab Chrome refuses to close at first", async () => {
@@ -949,4 +1466,312 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("owned tab recovery", () => {
 			await releaseBrowser(launched, { kill: true });
 		}
 	}, 30_000);
+});
+
+describe.skipIf(!CHROMIUM_AVAILABLE)("relay extension socket", () => {
+	/** The relay's hellos: `next()` resolves at the first hello after the call. */
+	function helloWatch() {
+		let hello = Promise.withResolvers<void>();
+		return {
+			log(message: string) {
+				if (message === "extension connected") hello.resolve();
+			},
+			next(): Promise<void> {
+				hello = Promise.withResolvers<void>();
+				return hello.promise;
+			},
+		};
+	}
+
+	/** `withRelay` with a proxy on the relay's extension sockets and an in-process CDP client, closed at the end. */
+	async function withProxiedRelay(
+		body: (relay: RelayCase & { ext: ExtSocketProxy; client: RelayClient }) => Promise<void>,
+	): Promise<void> {
+		const ext = extSocketProxy();
+		await withRelay(
+			async relay => {
+				const client = relayClient(relay.fixture);
+				try {
+					await body({ ...relay, ext, client });
+				} finally {
+					client.close();
+				}
+			},
+			undefined,
+			undefined,
+			ext.install,
+		);
+	}
+
+	// The relay's attach of a new tab for an auto-attaching client dies with the socket the relay drops. A lost socket
+	// is not Chrome refusing the tab: taken for one, it hid the tab until its URL changed.
+	it("attaches a tab whose auto-attach was cut off when the relay dropped the extension's socket", async () => {
+		const hellos = helloWatch();
+		const ext = extSocketProxy();
+		await withRelay(
+			async ({ fixture, connect, open }) => {
+				await connect();
+				ext.swallowRpc("attach");
+				await (await fixture.browser.newPage()).goto(`${fixture.origin}/second`);
+				const tabId = (await fixture.inExtension(
+					'chrome.tabs.query({}).then(tabs => tabs.find(tab => tab.url.endsWith("/second")).id)',
+				)) as number;
+				// The attach never reaches the worker, so Chrome never attaches the tab.
+				await ext.whenRpc(rpc => rpc.op === "attach" && rpc.tabId === tabId && rpc.swallowed);
+				const helloed = hellos.next();
+				ext.close();
+				// The native host linked again, and the worker said hello on the new socket.
+				await helloed;
+				expect(fixture.server.bridge.listTargets().map(target => target.url)).toContain(`${fixture.origin}/second`);
+				const { tab } = await open("cut-off", { target: "Second" });
+				expect(chromeTabId(tab.targetId)).toBe(tabId);
+			},
+			hellos.log,
+			undefined,
+			ext.install,
+		);
+	}, 60_000);
+
+	// The worker's debugger attachment outlives its link, and the user ends it while the new socket's hello waits at
+	// the relay: the worker's report comes first. Dropped, the hello's word that the tab is attached wins, so the relay
+	// keeps offering a tab the user refused, and the client's session on it never ends.
+	it("hears of a user detach that reaches the relay before the extension's hello on its new socket", async () => {
+		await withProxiedRelay(async ({ fixture, ext, client }) => {
+			await (await fixture.browser.newPage()).goto(`${fixture.origin}/second`);
+			const tabId = chromeTabId((await listedAt(fixture, ext, `${fixture.origin}/second`)).id);
+			const sessionId = await attachPage(fixture, client, tabId);
+			const held = ext.holdHello();
+			ext.close();
+			// The new link adopted the attachment the old one left.
+			expect((await held).attachedTabIds).toContain(tabId);
+			expect(
+				await fixture.inExtension(`chrome.runtime.sendMessage({ op: "dismissDebugger", tabId: ${tabId} })`),
+			).toEqual({});
+			await ext.whenPassed(frame => frame.t === "detached" && frame.tabId === tabId);
+			ext.release();
+			expect(fixture.server.bridge.listTargets().map(target => target.url)).not.toContain(
+				`${fixture.origin}/second`,
+			);
+			const ended = client.messages.filter(
+				message => message.method === "Target.detachedFromTarget" && message.params?.sessionId === sessionId,
+			);
+			expect(ended).toHaveLength(1);
+		});
+	}, 60_000);
+
+	// The worker's debugger attachment outlives its link, and the page logs while the new socket's hello waits at the
+	// relay: the worker sends the event first. Dropped, the client whose session enabled Runtime never sees the log.
+	it("passes on a page event that reaches the relay before the extension's hello on its new socket", async () => {
+		await withProxiedRelay(async ({ fixture, ext, client }) => {
+			const page = await fixture.browser.newPage();
+			await page.goto(`${fixture.origin}/second`);
+			const tabId = chromeTabId((await listedAt(fixture, ext, `${fixture.origin}/second`)).id);
+			const sessionId = await attachPage(fixture, client, tabId);
+			expect((await client.call("Runtime.enable", {}, sessionId)).error).toBeUndefined();
+			const held = ext.holdHello();
+			ext.close();
+			await held;
+			const line = "logged while the hello is held";
+			await page.evaluate(text => console.log(text), line);
+			await ext.whenPassed(frame => frame.t === "cdpEvent" && JSON.stringify(frame.params ?? {}).includes(line));
+			ext.release();
+			const logged = client.messages
+				.filter(message => message.sessionId === sessionId && message.method === "Runtime.consoleAPICalled")
+				.map(message => message.params?.args?.[0]?.value);
+			expect(logged).toContain(line);
+		});
+	}, 60_000);
+
+	// Chrome's answer to a create reaches the relay after the new tab closed. Applied as it came, the answer listed the
+	// closed tab again, and a client without auto-attach got its dead target id.
+	it("answers createTarget with an error when its tab closed before the relay received Chrome's create answer", async () => {
+		await withProxiedRelay(async ({ fixture, ext, client }) => {
+			await client.call("Target.setDiscoverTargets", { discover: true });
+			const creating = client.call("Target.createTarget", { url: `${fixture.origin}/second`, background: true });
+			const create = await ext.whenRpc(rpc => rpc.op === "createTab");
+			const answer = await ext.holdRpcResult(create.id);
+			// The worker answers `createTab` with the new tab's snapshot (`runRelayRpc`).
+			const created = answer.result as { tab: { tabId: number } };
+			const tabId = created.tab.tabId;
+			await fixture.inExtension(`chrome.tabs.remove(${tabId})`);
+			await ext.whenPassed(frame => frame.t === "tabRemoved" && frame.tabId === tabId);
+			ext.release();
+			const reply = await creating;
+			expect(reply.error?.message).toBeDefined();
+			expect(typeof reply.error?.code).toBe("number");
+			expect(typeof reply.error?.message).toBe("string");
+			expect(reply.result?.targetId).toBeUndefined();
+			expect(fixture.server.bridge.listTargets().map(target => chromeTabId(target.id))).not.toContain(tabId);
+		});
+	}, 60_000);
+
+	// A detach that is not the user's reaches the relay before the hello whose attachment list, read earlier, still
+	// shows the tab attached. Dropped, the relay keeps the tab attached, and the next attach sends Chrome nothing.
+	it("attaches again after a detach the relay hears before the hello that listed the tab attached", async () => {
+		await withProxiedRelay(async ({ fixture, ext, client }) => {
+			await (await fixture.browser.newPage()).goto(`${fixture.origin}/framed`);
+			const tabId = chromeTabId((await listedAt(fixture, ext, `${fixture.origin}/framed`)).id);
+			await attachPage(fixture, client, tabId);
+			const held = ext.holdHello();
+			ext.close();
+			expect((await held).attachedTabIds).toContain(tabId);
+			expect(
+				await fixture.inExtension(
+					`chrome.runtime.sendMessage({ op: "dismissDebugger", tabId: ${tabId}, reason: "target_closed" })`,
+				),
+			).toEqual({});
+			await ext.whenPassed(frame => frame.t === "detached" && frame.tabId === tabId);
+			ext.release();
+			const pageSession = await attachPage(fixture, client, tabId);
+			const firstCommand = await client.call("Runtime.evaluate", { expression: "document.title" }, pageSession);
+			expect(firstCommand.error).toBeUndefined();
+			expect(firstCommand).toMatchObject({ result: { result: { value: "Framed" } } });
+		});
+	}, 60_000);
+
+	// A background tab logs, then the hello shows it discarded. The hello is rewritten here, as Chrome's discard is not
+	// reproduced; the page, its session and its event are real. Retiring the session inside the hello dropped the log,
+	// which the relay had heard first.
+	it("delivers a background page's event before retiring the session of a tab its hello shows discarded", async () => {
+		await withProxiedRelay(async ({ fixture, ext, client, chromeTab }) => {
+			const page = await fixture.browser.newPage();
+			await page.goto(`${fixture.origin}/second`);
+			const tabId = chromeTabId((await listedAt(fixture, ext, `${fixture.origin}/second`)).id);
+			await (await fixture.browser.newPage()).goto(`${fixture.origin}/first`);
+			expect(await chromeTab(tabId)).toEqual({ active: false });
+			const sessionId = await attachPage(fixture, client, tabId);
+			expect((await client.call("Runtime.enable", {}, sessionId)).error).toBeUndefined();
+			const held = ext.holdHello({
+				rewrite(hello) {
+					for (const tab of hello.tabs) if (tab.tabId === tabId) tab.discarded = true;
+					return hello;
+				},
+			});
+			ext.close();
+			expect((await held).tabs.find(tab => tab.tabId === tabId)?.discarded).toBe(true);
+			const line = "background page logged before discard";
+			await page.evaluate(text => console.log(text), line);
+			await ext.whenPassed(frame => frame.t === "cdpEvent" && JSON.stringify(frame.params ?? {}).includes(line));
+			ext.release();
+			const seen = client.messages.flatMap(message => {
+				if (message.sessionId === sessionId && message.method === "Runtime.consoleAPICalled") {
+					return message.params?.args?.[0]?.value === line ? ["log"] : [];
+				}
+				if (message.method === "Target.detachedFromTarget" && message.params?.sessionId === sessionId) {
+					return ["session retired"];
+				}
+				return [];
+			});
+			expect(seen).toEqual(["log", "session retired"]);
+		});
+	}, 60_000);
+
+	// The user cancels Chrome's debugging bar while Chrome's successful attach answer is on its way to the relay. Taken
+	// as it came, the late answer marked the tab attached again, and after a navigation the relay skipped the attach
+	// Chrome needed.
+	it("attaches again after navigation when the attach answer the user cancelled reaches the relay late", async () => {
+		await withProxiedRelay(async ({ fixture, ext, client }) => {
+			const page = await fixture.browser.newPage();
+			await page.goto(`${fixture.origin}/second`);
+			const target = await listedAt(fixture, ext, `${fixture.origin}/second`);
+			const tabId = chromeTabId(target.id);
+			const attaching = client.call("Target.attachToTarget", { targetId: target.id, flatten: true });
+			const attach = await ext.whenRpc(rpc => rpc.op === "attach" && rpc.tabId === tabId);
+			// Chrome attached; the worker's answer waits at the relay.
+			expect((await ext.holdRpcResult(attach.id)).ok).toBeTrue();
+			expect(
+				await fixture.inExtension(`chrome.runtime.sendMessage({ op: "dismissDebugger", tabId: ${tabId} })`),
+			).toEqual({});
+			await ext.whenPassed(frame => frame.t === "detached" && frame.tabId === tabId);
+			ext.release();
+			await attaching;
+			const newer = `${fixture.origin}/login?who=reattached`;
+			await page.goto(newer);
+			await ext.whenPassed(
+				frame =>
+					frame.t === "tabUpdated" &&
+					frame.tab.tabId === tabId &&
+					frame.tab.url === newer &&
+					frame.tab.title === "Login reattached",
+			);
+			const sessionId = await attachPage(fixture, client, tabId);
+			const firstCommand = await client.call("Runtime.evaluate", { expression: "document.title" }, sessionId);
+			expect(firstCommand.error).toBeUndefined();
+			expect(firstCommand).toMatchObject({ result: { result: { value: "Login reattached" } } });
+		});
+	}, 60_000);
+
+	// A late report about a tab a socket already removed must not list that tab again; a later socket, or a tab omp opens
+	// after it, may reuse the id.
+	it("does not list a sessionless peer's tab again from a report that arrives after its removal", async () => {
+		const fixture = await launchRelayFixture();
+		const client = relayClient(fixture);
+		try {
+			const bridge = fixture.server.bridge;
+			const peerUrl = (path: string) => `https://sessionless.example/${path}`;
+			const peerTab = (tabId: number, path: string): TabSnapshot => ({
+				tabId,
+				url: peerUrl(path),
+				title: path,
+				active: false,
+				discarded: false,
+				windowId: 1,
+				pinned: false,
+				groupId: -1,
+			});
+			const peerTargets = () => bridge.listTargets().filter(target => target.url.startsWith(peerUrl("")));
+			/** Connects a socket of a peer whose hello names no browser run, as an extension older than run ids does. */
+			function connectPeer(tabs: TabSnapshot[]) {
+				const rpcs: Array<{ id: number; op: string }> = [];
+				const socket = {
+					send(text: string) {
+						const message = JSON.parse(text) as { t: string; id: number; op: string };
+						if (message.t === "rpc") rpcs.push(message);
+					},
+					close() {},
+				};
+				const send = (message: Record<string, unknown>) => bridge.extMessage(socket, JSON.stringify(message));
+				bridge.extConnected(socket);
+				send({
+					t: "hello",
+					instanceId: "sessionless-peer",
+					userAgent: "test",
+					browserVersion: "Chrome/151.0.0.0",
+					discardedTabsProtocol: 1,
+					tabs,
+					attachedTabIds: [],
+				});
+				return { rpcs, send, close: () => bridge.extClosed(socket) };
+			}
+			// Retained guard: by its next socket, the peer's browser may have restarted and given a new tab the old id.
+			const firstRun = connectPeer([peerTab(5, "old")]);
+			firstRun.send({ t: "tabRemoved", tabId: 5 });
+			firstRun.close();
+			const secondRun = connectPeer([peerTab(5, "new")]);
+			secondRun.send({ t: "tabUpdated", tab: peerTab(5, "navigated") });
+			const navigated = peerTargets().map(target => [chromeTabId(target.id), target.url]);
+			expect(navigated).toEqual([[5, peerUrl("navigated")]]);
+			secondRun.send({ t: "tabRemoved", tabId: 5 });
+			secondRun.close();
+			// Retained guard: a tab omp opens after a later socket's hello may reuse that id too.
+			const thirdRun = connectPeer([peerTab(8, "near")]);
+			const near = peerTargets()[0]?.id;
+			if (!near) throw new Error("The relay lists no tab of the sessionless peer");
+			const creating = client.call("Target.createTarget", { url: peerUrl("created"), nearTargetId: near });
+			const create = thirdRun.rpcs.find(rpc => rpc.op === "createTab");
+			if (!create) throw new Error("The relay asked the sessionless peer to open no tab");
+			thirdRun.send({ t: "rpcResult", id: create.id, ok: true, result: { tab: peerTab(5, "created") } });
+			const created = `${near.slice(0, near.lastIndexOf("."))}.5`;
+			expect((await creating).result?.targetId).toBe(created);
+			expect(peerTargets().map(target => target.id)).toContain(created);
+			// Within one socket, a late report about a tab that socket removed is dropped, as for a peer naming its run.
+			thirdRun.send({ t: "tabRemoved", tabId: 5 });
+			thirdRun.send({ t: "tabUpdated", tab: peerTab(5, "created") });
+			expect(peerTargets().map(target => target.id)).not.toContain(created);
+			thirdRun.close();
+		} finally {
+			client.close();
+			await fixture.close();
+		}
+	}, 60_000);
 });

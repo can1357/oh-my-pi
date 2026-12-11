@@ -7,6 +7,9 @@ import type { ExtToRelayMessage, PanelCall, RelayToExtMessage } from "../../../c
 /** How long the relay may take to answer a call before it fails. */
 export const RELAY_CALL_TIMEOUT_MS = 15_000;
 
+/** The frame that carries one call to the relay. */
+export type CallFrame = Extract<ExtToRelayMessage, { t: "call" }>;
+
 interface PendingCall {
 	resolve(result: unknown): void;
 	reject(error: Error): void;
@@ -23,8 +26,11 @@ export class RelayCalls {
 		this.#timeoutMs = timeoutMs;
 	}
 
-	/** Send `call` through `send`, which reports whether the link took it; resolves with the relay's result. */
-	start(call: PanelCall, send: (message: ExtToRelayMessage) => boolean): Promise<unknown> {
+	/**
+	 * Send `call` through `send`, which reports whether the link took it, posted or held for its hello; resolves with
+	 * the relay's result. The deadline runs from now either way.
+	 */
+	start(call: PanelCall, send: (message: CallFrame) => boolean): Promise<unknown> {
 		const id = this.#nextId++;
 		const { promise, resolve, reject } = Promise.withResolvers<unknown>();
 		if (!send({ t: "call", id, call })) {
@@ -37,6 +43,11 @@ export class RelayCalls {
 		}, this.#timeoutMs);
 		this.#pending.set(id, { resolve, reject, timer });
 		return promise;
+	}
+
+	/** Whether call `id` still waits for its result: not settled, timed out or failed. */
+	isPending(id: number): boolean {
+		return this.#pending.has(id);
 	}
 
 	/** Settle the call a relay `callResult` answers; results for unknown ids (timed out, other epoch) are dropped. */

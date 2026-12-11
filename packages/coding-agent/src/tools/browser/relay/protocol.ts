@@ -322,6 +322,13 @@ export type ExtToRelayMessage =
 			downloadsProtocol?: number;
 			overlayProtocol?: number;
 			panelProtocol?: number;
+			/**
+			 * How many tab events (`tabCreated`, `tabUpdated`, `tabRemoved`) this socket had sent when Chrome answered
+			 * the query that `tabs` comes from. `tabs` already shows those events, so the relay, which keeps the events
+			 * a socket sends before its hello, drops that many and applies the rest after the hello. Absent in older
+			 * extensions, whose early events the relay applies all; an older relay ignores it.
+			 */
+			tabEventsBeforeSnapshot?: number;
 	  }
 	/** A side-panel request; the relay answers with `callResult` on the same socket. */
 	| { t: "call"; id: number; call: PanelCall }
@@ -338,6 +345,13 @@ export type ExtToRelayMessage =
 	| { t: "download"; download: RelayDownloadItem; tabId?: number }
 	| ({ t: "rpcResult" } & RequestResult);
 
+/** The tab events a hello's `tabEventsBeforeSnapshot` counts. */
+export type TabEvent = Extract<ExtToRelayMessage, { t: "tabCreated" | "tabUpdated" | "tabRemoved" }>;
+
+export function isTabEvent(msg: ExtToRelayMessage): msg is TabEvent {
+	return msg.t === "tabCreated" || msg.t === "tabUpdated" || msg.t === "tabRemoved";
+}
+
 /** Native messaging host name registered by `omp browser-relay install`. */
 export const NATIVE_HOST = "sh.omp.browser";
 
@@ -350,7 +364,11 @@ export type ToNativeHost =
 	| { t: "open"; cwd: string; extensionId: string; resume?: string }
 	| { t: "link"; extensionId: string }
 	| { t: "rpc"; line: string }
-	| { t: "relay"; line: string }
+	/**
+	 * `link`: the number of the link the extension posted it under, from that link's `linked`; the host forwards a
+	 * numbered frame only while its link is current. Absent from older extensions and after an unnumbered `linked`.
+	 */
+	| { t: "relay"; line: string; link?: number }
 	/** Extension → host heartbeat; the host consumes it and never forwards it. */
 	| { t: "ping" };
 
@@ -361,7 +379,8 @@ export type ToNativeHost =
 export type FromNativeHost =
 	| { t: "ready"; pid: number }
 	| { t: "rpc"; line: string }
-	| { t: "linked" }
+	/** `link`: the link's number on this port, from 1, for the extension's `relay` frames; older hosts omit it. */
+	| { t: "linked"; link?: number }
 	| { t: "unlinked"; reason: string }
 	| { t: "relay"; line: string }
 	| { t: "chunk"; relay?: true; id: number; index: number; last: boolean; data: string }

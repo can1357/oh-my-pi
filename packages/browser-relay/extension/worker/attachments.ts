@@ -32,6 +32,8 @@ const shared = new Map<number, Shared>();
 const pending = new Map<number, Promise<void>>();
 /** Tabs a holder's `detach` is detaching, so their `detached` event says the relay asked. */
 const detaching = new Set<number>();
+/** How many times Chrome ended each tab's attachment (`attachmentEnded`). */
+const ends = new Map<number, number>();
 
 /**
  * Attach `origin` to tab `tabId`: join its holders, running `attach` (Chrome's `chrome.debugger.attach`) only when no
@@ -47,6 +49,7 @@ export function attachTab(tabId: number, origin: RelayLink, attach: () => Promis
 			if (origin.open) tab.holders.add(origin);
 			return;
 		}
+		const endsBefore = attachmentEnds(tabId);
 		try {
 			await attach();
 		} catch (error) {
@@ -54,8 +57,14 @@ export function attachTab(tabId: number, origin: RelayLink, attach: () => Promis
 			// ended or from before the worker restarted. That attachment is the one to share.
 			if (!DEBUGGER_ALREADY_ATTACHED.test(String(error))) throw error;
 		}
-		// An attach that outlived its link leaves the tab to the next hello, like the tabs it held.
-		if (origin.open) shared.set(tabId, { holders: new Set([origin]), wants: new Map() });
+		// An attach that outlived its link leaves the tab to the next hello, like the tabs it held. One whose attachment
+		// Chrome ended while it answered (the user cancelled the debugging bar) leaves nothing to share, or a later
+		// attach would join an attachment that is gone; its answer still goes back as Chrome gave it, and the relay
+		// learns of the end from the `detached` event. An attachment still live after all is an orphan, which the next
+		// hello adopts, or the next attach on Chrome's "already attached".
+		if (origin.open && attachmentEnds(tabId) === endsBefore) {
+			shared.set(tabId, { holders: new Set([origin]), wants: new Map() });
+		}
 	});
 }
 
@@ -133,8 +142,17 @@ export function releaseLink(origin: RelayLink): void {
 
 /** Chrome ended tab `tabId`'s attachment (`chrome.debugger.onDetach`): drop its holders; whether a holder's detach did. */
 export function attachmentEnded(tabId: number): boolean {
+	ends.set(tabId, attachmentEnds(tabId) + 1);
 	shared.delete(tabId);
 	return detaching.delete(tabId);
+}
+
+/**
+ * How many times Chrome has ended tab `tabId`'s attachment. Read before an await and again after it, it shows whether
+ * an attachment seen before the await ended meanwhile.
+ */
+export function attachmentEnds(tabId: number): number {
+	return ends.get(tabId) ?? 0;
 }
 
 function isSharedSwitch(method: string): method is SharedSwitch {

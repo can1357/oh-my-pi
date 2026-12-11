@@ -15,6 +15,7 @@ import {
 	DOWNLOADS_PROTOCOL_VERSION,
 	EXTENSION_RELOAD_PROTOCOL_VERSION,
 	type ExtToRelayMessage,
+	isTabEvent,
 	OVERLAY_PROTOCOL_VERSION,
 	type OverlayInput,
 	PANEL_PROTOCOL_VERSION,
@@ -24,14 +25,14 @@ import {
 	type TabSnapshot,
 } from "../../../coding-agent/src/tools/browser/relay/protocol";
 import { ownedDebuggerTabs } from "../debugger-ownership";
-import { adoptOrphans, releaseLink } from "./attachments";
+import { adoptOrphans, attachmentEnds, releaseLink } from "./attachments";
 import {
 	type FromNativeHost,
 	NATIVE_HOST,
 	type RelayStatus,
 	type ToNativeHost,
 } from "../messages";
-import { RelayCalls } from "./calls";
+import { type CallFrame, RelayCalls } from "./calls";
 import { ensureBrowserSession, ensureInstanceId } from "./identity";
 import { snapshot } from "./tabs";
 
@@ -67,13 +68,70 @@ export interface RelayHandlers {
 	disconnected(): void;
 }
 
+/**
+ * Orders moments that run in different tasks: a tab event or activation firing, and a link's tab read answering. Each
+ * takes the next number where it runs, and the worker runs one task or reaction at a time, so the smaller number came
+ * first.
+ */
+let moment = 0;
+
+/** The next {@link moment}: mark one where it runs. */
+export function nextMoment(): number {
+	return ++moment;
+}
+
 /** A link epoch and the extension → relay calls in flight on it. */
 class Link implements RelayLink {
 	readonly calls = new RelayCalls();
+	/** The {@link moment} Chrome answered this link's tab read for its hello; unset until then. */
+	tabsReadAt: number | undefined;
 	#open = true;
+	/** The tab events posted on this link. */
+	#tabEvents = 0;
+	/** The `call` frames made before this link's hello, which go out right after it; null once it is posted. */
+	#heldCalls: CallFrame[] | null = [];
+
+	/**
+	 * @param number The number this link's `linked` carried, which tags its frames; undefined from an older host, and
+	 * then the link posts untagged frames and an uncounted hello.
+	 */
+	constructor(readonly number: number | undefined) {}
 
 	get open(): boolean {
 		return this.#open;
+	}
+
+	/** Post `message` on `port` under this link; a tab event counts toward its hello. Throws when the port is gone. */
+	postOn(port: chrome.runtime.Port, message: ExtToRelayMessage): void {
+		const line = JSON.stringify(message);
+		const frame: ToNativeHost =
+			this.number === undefined ? { t: "relay", line } : { t: "relay", line, link: this.number };
+		port.postMessage(frame);
+		if (isTabEvent(message)) this.#tabEvents++;
+	}
+
+	/** Chrome answered this link's tab read: mark the moment, and give the tab events the link posted before it. */
+	tabsRead(): number {
+		this.tabsReadAt = nextMoment();
+		return this.#tabEvents;
+	}
+
+	/**
+	 * Post `call` through `send` once this link's hello is posted, holding it until then: the relay answers no call a
+	 * socket sends before its hello. Whether the link took it.
+	 */
+	sendCall(call: CallFrame, send: (message: ExtToRelayMessage) => boolean): boolean {
+		if (this.#heldCalls === null) return send(call);
+		this.#heldCalls.push(call);
+		return true;
+	}
+
+	/** This link's hello was posted through `send`: post its held calls that still wait for an answer, in order. */
+	helloPosted(send: (message: ExtToRelayMessage) => unknown): void {
+		const held = this.#heldCalls ?? [];
+		this.#heldCalls = null;
+		// A held call that timed out has failed already, and nothing waits for its answer.
+		for (const call of held) if (this.calls.isPending(call.id)) send(call);
 	}
 
 	/** End the epoch; its pending calls fail with `reason`, and it leaves the tabs it attached. */
@@ -100,9 +158,8 @@ const busyReasons = new Set<string>();
 /** Send `message` to the relay; false while unlinked. */
 export function post(message: ExtToRelayMessage): boolean {
 	if (!link || !hostPort) return false;
-	const frame: ToNativeHost = { t: "relay", line: JSON.stringify(message) };
 	try {
-		hostPort.postMessage(frame);
+		link.postOn(hostPort, message);
 		return true;
 	} catch {
 		// The host is gone; its onDisconnect ends the link.
@@ -122,10 +179,14 @@ export function setBusy(reason: string, busy: boolean): void {
 	if (after !== before) post({ t: "busy", busy: after });
 }
 
-/** Ask the relay for something the side panel needs; rejects when the link ends or the relay takes too long. */
+/**
+ * Ask the relay for something the side panel needs; rejects when the link ends or the relay takes too long. A call
+ * made before the link's hello waits for that hello, within its own deadline.
+ */
 export function callRelay(call: PanelCall): Promise<unknown> {
 	if (!link) return Promise.reject(new Error("omp relay is not connected"));
-	return link.calls.start(call, post);
+	const origin = link;
+	return origin.calls.start(call, frame => origin.sendCall(frame, post));
 }
 
 /** The relay link as the panel shows it. */
@@ -152,8 +213,15 @@ async function setBadge(connected: boolean): Promise<void> {
 
 /** The hello `origin` opens with; it adopts the attachments it reports (`adoptOrphans`). */
 async function buildHello(origin: Link): Promise<ExtToRelayMessage> {
+	// The tab events the link posted before Chrome answered the query are older than its answer. Count them, and mark
+	// the moment, in the answer's own reaction, a microtask: no tab listener can post first, since each runs in a task
+	// of its own.
+	let tabEventsBeforeSnapshot = 0;
 	const [tabs, targets] = await Promise.all([
-		chrome.tabs.query({}),
+		chrome.tabs.query({}).then(tabs => {
+			tabEventsBeforeSnapshot = origin.tabsRead();
+			return tabs;
+		}),
 		chrome.debugger.getTargets(),
 	]);
 	const snapshots: TabSnapshot[] = [];
@@ -161,6 +229,9 @@ async function buildHello(origin: Link): Promise<ExtToRelayMessage> {
 		const snap = snapshot(tab);
 		if (snap) snapshots.push(snap);
 	}
+	// Chrome can end an attachment while its probe runs; the end count read first shows that it did.
+	const endsBefore = new Map<number, number>();
+	for (const { tabId } of targets) if (tabId !== undefined) endsBefore.set(tabId, attachmentEnds(tabId));
 	// `attached` is true for DevTools or another extension too; only our own attachment answers a command.
 	const owned = await ownedDebuggerTabs(targets, (tabId) =>
 		chrome.debugger.sendCommand({ tabId }, "Target.getTargetInfo"),
@@ -184,9 +255,16 @@ async function buildHello(origin: Link): Promise<ExtToRelayMessage> {
 			chrome.downloads === undefined ? undefined : DOWNLOADS_PROTOCOL_VERSION,
 		overlayProtocol: OVERLAY_PROTOCOL_VERSION,
 		panelProtocol: PANEL_PROTOCOL_VERSION,
+		// Only a numbered link counts: an unnumbered one's frames are untagged, so its relay may also get frames an
+		// earlier link posted, and an uncounted hello has the relay apply them all.
+		...(origin.number === undefined ? {} : { tabEventsBeforeSnapshot }),
 		tabs: snapshots,
-		// Last, right before the hello goes out: another link may have taken a tab meanwhile.
-		attachedTabIds: adoptOrphans(owned, origin),
+		// Last, right before the hello goes out: another link may have taken a tab meanwhile. A tab whose attachment
+		// Chrome ended since its probe has nothing left to adopt.
+		attachedTabIds: adoptOrphans(
+			owned.filter(tabId => attachmentEnds(tabId) === endsBefore.get(tabId)),
+			origin,
+		),
 	};
 }
 
@@ -233,48 +311,70 @@ function handleRelayLine(raw: string, origin: Link, sendReply: (message: ExtToRe
 	}
 }
 
-const chatLinks = new Set<(message: ExtToRelayMessage) => void>();
+/** Chat links, each with the function that sends on its port. */
+const chatLinks = new Map<Link, (message: ExtToRelayMessage) => void>();
 
-/** Forward browser lifecycle events to each bridge tracking this Chrome profile. */
-export function broadcastRelayEvent(message: ExtToRelayMessage): void {
-	post(message);
-	for (const send of chatLinks) send(message);
+/**
+ * Forward browser lifecycle events to each bridge tracking this Chrome profile. An activation's report passes its
+ * activation's {@link moment} as `activatedAt`, and skips a link whose hello read the tabs after it: that list already
+ * shows the activation, and the report would only bring back what Chrome read when it answered. A link that has not
+ * read them yet gets the report, which then counts toward its hello like any tab event.
+ */
+export function broadcastRelayEvent(message: ExtToRelayMessage, activatedAt = Number.POSITIVE_INFINITY): void {
+	// Moments start at 1, so an unread link's 0 is before any activation.
+	if ((link?.tabsReadAt ?? 0) < activatedAt) post(message);
+	for (const [origin, send] of chatLinks) if ((origin.tabsReadAt ?? 0) < activatedAt) send(message);
 }
 
-/** Bind browser traffic to an already-open chat port, independently of the discovery relay. */
-export function connectChatRelay(port: chrome.runtime.Port): { receive(line: string): void; close(): void } {
-	const origin = new Link();
+/**
+ * Bind browser traffic to an already-open chat port, independently of the discovery relay. `number` is the one the
+ * port's `linked` carried.
+ */
+export function connectChatRelay(
+	port: chrome.runtime.Port,
+	number: number | undefined,
+): { receive(line: string): void; close(): void } {
+	const origin = new Link(number);
 	const send = (message: ExtToRelayMessage): void => {
 		if (!origin.open) return;
 		try {
-			port.postMessage({ t: "relay", line: JSON.stringify(message) } satisfies ToNativeHost);
+			origin.postOn(port, message);
 		} catch {
 			close();
 		}
 	};
 	const close = (): void => {
 		origin.close("chat relay disconnected");
-		chatLinks.delete(send);
+		chatLinks.delete(origin);
 	};
-	void buildHello(origin).then(hello => {
-		if (!origin.open) return;
-		chatLinks.add(send);
-		send(hello);
-	}).catch(() => port.disconnect());
+	// The link hears the browser's events from its start, as the discovery link does: its hello counts the ones posted
+	// before its tab read, and its relay applies the rest after the hello.
+	chatLinks.set(origin, send);
+	void buildHello(origin)
+		.then(hello => {
+			if (!origin.open) return;
+			send(hello);
+			origin.helloPosted(send);
+		})
+		.catch(() => {
+			close();
+			port.disconnect();
+		});
 	return { receive: line => handleRelayLine(line, origin, send), close };
 }
 
-/** A relay listens for this browser: start a new epoch and say hello. */
-function linked(): void {
+/** A relay listens for this browser: start a new epoch, numbered `number` when the host gave one, and say hello. */
+function linked(number: number | undefined): void {
 	if (link) unlinked("omp relay changed");
 	clearLinkDeadline();
 	reconnectDelay = RECONNECT_MIN_MS;
 	hostError = undefined;
-	const epoch = new Link();
+	const epoch = new Link(number);
 	link = epoch;
 	void setBadge(true);
 	void buildHello(epoch).then((hello) => {
 		if (link !== epoch || !post(hello)) return;
+		epoch.helloPosted(post);
 		// A new link starts idle; tell the relay right away when it isn't.
 		if (busyReasons.size > 0) post({ t: "busy", busy: true });
 	});
@@ -331,7 +431,7 @@ export function connectRelay(): void {
 		if (hostPort !== port) return;
 		switch (message.t) {
 			case "linked":
-				linked();
+				linked(message.link);
 				return;
 			case "unlinked":
 				unlinked(message.reason);

@@ -13,7 +13,7 @@
  * Chrome caps host→extension messages at 1 MiB, so long lines go out as `chunk` frames.
  */
 import * as fs from "node:fs/promises";
-import { errorMessage, isRecord, readLines } from "@oh-my-pi/pi-utils";
+import { errorMessage, isRecord, logger, readLines } from "@oh-my-pi/pi-utils";
 import { RpcFrameDecoder } from "../../../modes/rpc/rpc-frame";
 import { resolveCliEntryCmd } from "../../../subprocess/worker-client";
 import type { RelaySocket } from "./bridge";
@@ -38,6 +38,8 @@ const HEARTBEAT_TIMEOUT_MS = 5 * 60_000;
 const WATCHDOG_TICK_MS = 30_000;
 /** Request id of the host's own protocol negotiation; its response is not forwarded. */
 const NEGOTIATE_ID = "omp-native-host:negotiate";
+/** The number of a chat port's one link: its relay links once, so it is the port's first (see `serveRelayLink`). */
+const CHAT_LINK = 1;
 const frameDecoder = new TextDecoder();
 
 /** A spawned `omp --mode rpc` as the host drives it. */
@@ -195,8 +197,14 @@ function isToNativeHost(value: unknown): value is NativeRequest {
 		case "link":
 			return typeof value.extensionId === "string";
 		case "rpc":
-		case "relay":
 			return typeof value.line === "string";
+		case "relay":
+			// A link number, when present, is one a host's `linked` gave: a positive integer.
+			return (
+				typeof value.line === "string" &&
+				(value.link === undefined ||
+					(typeof value.link === "number" && Number.isInteger(value.link) && value.link > 0))
+			);
 		case "ping":
 			return true;
 		default:
@@ -271,16 +279,23 @@ export async function serveNativeHost(io: NativeHostIo): Promise<void> {
 	const socket: RelaySocket = {
 		send: line => sendLine("relay", line),
 		close: () => queueMicrotask(() => relay?.bridge.extClosed(socket)),
+		// The port's one link: its host never opens another.
+		relinks: false,
 	};
 	try {
-		relay = startRelayServer({ port: 0, chatOnly: true, group: false });
+		relay = startRelayServer({
+			port: 0,
+			chatOnly: true,
+			group: false,
+			log: (message, data) => logger.debug(`browser relay: ${message}`, data),
+		});
 		relay.bridge.extConnected(socket, open.extensionId);
 		child = io.spawn(cwd, `http://127.0.0.1:${relay.port}`, open.resume);
 	} catch (error) {
 		relay?.stop();
 		return fail(`failed to start omp: ${errorMessage(error)}`);
 	}
-	send({ t: "linked" });
+	send({ t: "linked", link: CHAT_LINK });
 	send({ t: "ready", pid: child.pid });
 	// First on stdin, so the child answers every extension command under v2's limits: a command queued behind the
 	// negotiation would get v1's 1 MiB ceiling and fail (an early `get_available_models` does).
@@ -352,8 +367,11 @@ export async function serveNativeHost(io: NativeHostIo): Promise<void> {
 			silentTicks = 0;
 			if (message.t === "ping") pinging = true;
 			if (exited || message.t === "ping") continue;
-			if (message.t === "relay") relay.bridge.extMessage(socket, message.line);
-			else if (message.t !== "rpc") io.log("ignoring a second open");
+			if (message.t === "relay") {
+				// A frame numbered for another link is no frame of this port's one link.
+				if (message.link !== undefined && message.link !== CHAT_LINK) continue;
+				relay.bridge.extMessage(socket, message.line);
+			} else if (message.t !== "rpc") io.log("ignoring a second open");
 			else {
 				try {
 					child.write(`${message.line}\n`);
