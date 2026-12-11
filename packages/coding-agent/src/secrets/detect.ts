@@ -1,11 +1,11 @@
 import { normalizeSecretId } from "./id";
-import { CONNECTION_URL_PASSWORD_RE, CREDENTIAL_PATTERNS, SECRET_ENV_PATTERNS } from "./patterns";
+import { CONNECTION_URL_PASSWORD_RE, CREDENTIAL_PATTERNS } from "./patterns";
 
 export interface DetectedSecretSpan {
 	readonly start: number;
 	readonly end: number;
 	readonly value: string;
-	readonly kind: "pattern" | "url-password" | "env-assignment" | "high-entropy";
+	readonly kind: "pattern" | "url-password" | "high-entropy";
 	readonly label: string;
 	readonly suggestedName?: string;
 }
@@ -18,14 +18,7 @@ const PATTERNS = CREDENTIAL_PATTERNS.map(pattern => ({
 	),
 }));
 const URL_PASSWORD_RE = new RegExp(CONNECTION_URL_PASSWORD_RE.source.slice(1), "dgi");
-// An unquoted value must end where a shell word ends; one running into a quote is code (`os.environ.get("…")`).
-const ENV_ASSIGNMENT_RE =
-	/(?:^|[\s;,])(?:export\s+)?([A-Z][A-Z0-9_]*)\s*=\s*(?:"([^"\n]{8,})"|'([^'\n]{8,})'|([^\s"'`;#]{8,})(?=[\s`;#]|$))/dg;
-// A property path (`process.env.API_KEY`, `config?.token!`) reads a credential in code instead of holding one.
-const MEMBER_ACCESS_RE = /^[A-Za-z_$][\w$]*(?:\??\.[A-Za-z_$][\w$]*)+!?$/;
 const PLACEHOLDER_RE = /^\$\$[\s\S]*\$\$$/;
-const ENV_REFERENCE_RE = /^\$(?:[a-z_]\w*|\{[a-z_]\w*\})$/i;
-const DUMMY_VALUE_RE = /^(?:change[-_ ]?me|your[-_ ](?:api[-_ ]?key|token|password)|replace[-_ ]?me|<[^>]*>|(.)\1*)$/iu;
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const NON_SECRET_TOKEN_RE = /^(?:@s:|[a-z][a-z0-9+.-]*:\/\/|\.{1,2}\/|~\/|[a-z]:[\\/]|[a-z_]\w*=(?=[^=]))/i;
 const EMAIL_RE = /^[^@]+@[^@]+\.[^@]+$/;
@@ -42,7 +35,7 @@ const NAME_WORD_RE = /[a-z]{3}/;
 const NAME_SEPARATOR_RE = /[-_.]+|::/;
 // A suffix can support a filename match, but does not make an opaque stem readable.
 const FILE_EXTENSION_RE = /\.(?:[a-z][a-z0-9]{0,4}|[A-Z][A-Z0-9]{0,4})$/;
-const PRIORITY = { pattern: 0, "url-password": 1, "env-assignment": 2, "high-entropy": 3 } as const;
+const PRIORITY = { pattern: 0, "url-password": 1, "high-entropy": 2 } as const;
 // Generated credentials are printable ASCII; this also rejects whitespace and unspaced non-Latin prose.
 const TOKEN_CHARS_RE = /^[\x21-\x7e]+$/;
 
@@ -74,29 +67,6 @@ export function detectPastedSecrets(text: string): DetectedSecretSpan[] {
 			kind: "url-password",
 			label: "URL password",
 			suggestedName: normalizeSecretId(`${scheme}-password`),
-		});
-	}
-	for (const match of text.matchAll(ENV_ASSIGNMENT_RE)) {
-		const key = match[1];
-		if (!SECRET_ENV_PATTERNS.test(key)) continue;
-		const group = match[2] !== undefined ? 2 : match[3] !== undefined ? 3 : 4;
-		const value = match[group];
-		if (
-			PLACEHOLDER_RE.test(value) ||
-			ENV_REFERENCE_RE.test(value) ||
-			DUMMY_VALUE_RE.test(value) ||
-			(group === 4 && MEMBER_ACCESS_RE.test(value))
-		) {
-			continue;
-		}
-		const [start, end] = match.indices![group]!;
-		spans.push({
-			start,
-			end,
-			value,
-			kind: "env-assignment",
-			label: "Environment assignment",
-			suggestedName: normalizeSecretId(key),
 		});
 	}
 	if (spans.length > 1) return deduplicateSpans(spans);
