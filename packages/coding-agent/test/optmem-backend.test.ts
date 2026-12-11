@@ -8,7 +8,7 @@ import { getOptmemSessionState } from "@oh-my-pi/pi-coding-agent/optmem/state";
 import { pending } from "@oh-my-pi/pi-coding-agent/optmem/store";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
+import { resolveBuiltinToolPlan, type ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { LearnTool } from "@oh-my-pi/pi-coding-agent/tools/learn";
 import { MemoryCompressTool } from "@oh-my-pi/pi-coding-agent/tools/memory-compress";
 import { MemoryForgetTool } from "@oh-my-pi/pi-coding-agent/tools/memory-forget";
@@ -182,6 +182,15 @@ describe("OptMem first-turn wake", () => {
 });
 
 describe("OptMem tools", () => {
+	it("plans retain, recall, and the OptMem admin tools, without reflect or memory_edit", async () => {
+		const plan = await resolveBuiltinToolPlan(toolSession());
+		expect(plan.names).toEqual(
+			expect.arrayContaining(["retain", "recall", "memory_wake", "memory_zoom", "memory_compress", "memory_forget"]),
+		);
+		expect(plan.names).not.toContain("reflect");
+		expect(plan.names).not.toContain("memory_edit");
+	});
+
 	it("retains, recalls, wakes, compresses, zooms, and forgets", async () => {
 		const session = toolSession();
 		const retain = MemoryRetainTool.createIf(session);
