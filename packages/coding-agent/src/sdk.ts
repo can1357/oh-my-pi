@@ -415,6 +415,7 @@ import { EventBus, emitSubagentFrame } from "./utils/event-bus";
 import { normalizeProviderContextImagesForModel } from "./utils/image-loading";
 import { ImageDescriptions, shouldDescribeImagesForTextModel } from "./utils/image-vision-fallback";
 import { formatLocalCalendarDate } from "./utils/local-date";
+import { persistSessionMediaFile } from "./utils/media-file";
 import { normalizePromptPath } from "./utils/prompt-path";
 import { buildNamedToolChoice } from "./utils/tool-choice";
 import { VibeSessionRegistry } from "./vibe/runtime";
@@ -3017,6 +3018,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			getActiveModel: () => agent?.state.model ?? model,
 			getServiceTierByFamily: () => session?.serviceTierByFamily,
 			getImageAttachments: () => session?.getImageAttachments() ?? [],
+			resolveVideoAttachment: videoId => session?.resolveVideoAttachment(videoId),
+			getVideoInlineMediaBytes: () => session?.getVideoInlineMediaBytes() ?? 0,
+			keepMediaFile: (absolutePath, kind) => persistSessionMediaFile(absolutePath, kind, sessionManager),
 			getPlanModeState: () => session?.getPlanModeState(),
 			getPlanReferencePath: () => session?.getPlanReferencePath() ?? "local://PLAN.md",
 			getGoalModeState: () => session?.getGoalModeState(),
@@ -5100,6 +5104,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		const alwaysInclude: string[] = restrictToolNames
 			? []
 			: [
+					"video_read",
 					...sdkCustomTools.map(t => t.name),
 					...registeredTools.map(t => t.definition.name),
 					...settingsGatedCustomEntries.keys(),

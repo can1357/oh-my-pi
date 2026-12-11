@@ -2689,7 +2689,7 @@ export interface ProviderModelConfig {
 	/** Optional canonical thinking capability metadata for per-model effort support. */
 	thinking?: Model["thinking"];
 	/** Supported input types. */
-	input: ("text" | "image")[];
+	input: ("text" | "image" | "audio")[];
 	/** Snapcompact frame shape for this model, replacing the model line's default (see `Model.snapcompactShape`). */
 	snapcompactShape?: Model["snapcompactShape"];
 	/** Cost per million tokens. */

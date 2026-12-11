@@ -990,6 +990,40 @@
 			"description": "Inline image; also the shape hosts send with prompts.",
 			"x-open": true
 		},
+		"AudioContent": {
+			"type": "object",
+			"properties": {
+				"type": {
+					"const": "audio"
+				},
+				"data": {
+					"type": "string",
+					"description": "Base64-encoded audio bytes."
+				},
+				"mimeType": {
+					"type": "string"
+				},
+				"format": {
+					"type": "string"
+				},
+				"sampleRate": {
+					"type": "number"
+				},
+				"durationSeconds": {
+					"type": "number"
+				},
+				"sourcePath": {
+					"type": "string"
+				}
+			},
+			"required": [
+				"type",
+				"data",
+				"mimeType"
+			],
+			"description": "Inline audio attachment carried in user or tool-result messages.",
+			"x-open": true
+		},
 		"ToolCall": {
 			"type": "object",
 			"properties": {
@@ -1083,6 +1117,9 @@
 				},
 				{
 					"$ref": "#/$defs/ImageContent"
+				},
+				{
+					"$ref": "#/$defs/AudioContent"
 				}
 			]
 		},
@@ -3291,6 +3328,12 @@
 					"type": "array",
 					"items": {
 						"$ref": "#/$defs/ImageContent"
+					}
+				},
+				"audios": {
+					"type": "array",
+					"items": {
+						"$ref": "#/$defs/AudioContent"
 					}
 				}
 			},

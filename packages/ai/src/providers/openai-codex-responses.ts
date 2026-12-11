@@ -48,6 +48,7 @@ import type {
 	ToolChoice,
 	ToolResultMessage,
 	Usage,
+	UserMessage,
 } from "../types";
 import { getPremiumServiceTierRequests, parseServiceTier, serviceTierOffersByAccount } from "../types";
 import {
@@ -129,6 +130,8 @@ import type {
 	ResponseOutputMessage,
 	ResponseReasoningItem,
 	ResponseStatus,
+	ResponseVideoMetadataCall,
+	ResponseVideoReadCall,
 } from "./openai-responses-wire";
 import {
 	accumulateCustomToolCallInputDelta,
@@ -158,7 +161,9 @@ import {
 	finalizeToolCallArgumentsDone,
 	getOpenAIPromptCacheKey,
 	hasExecutableIncompleteResponsesToolCalls,
+	hasResponsesVideoItems,
 	mapOpenAIResponsesStopReason,
+	modelSupportsVideoRead,
 	normalizeOpenAIPromptCacheKey,
 	pickUnrecordedResponsesToolCalls,
 	populateResponsesUsageFromResponse,
@@ -166,12 +171,19 @@ import {
 	recordResponsesInputTransformations,
 	promoteResponsesToolUseStopReason,
 	type ResponsesCacheWriteTtlDetails,
+	type ResponsesVideoCallIds,
 	settleReasoningSummary,
 	type SequentialCutoffSummaryState,
 	computerCallStreamingBlock,
 	customToolCallStreamingBlock,
 	functionCallStreamingBlock,
 	scaleUsageCost,
+	videoMetadataCallMetadata,
+	videoMetadataCallStreamingBlock,
+	videoMetadataToolArgs,
+	videoReadCallMetadata,
+	videoReadCallStreamingBlock,
+	videoReadToolArgs,
 } from "./openai-shared";
 import {
 	isResponsesWebSocketProgressEvent,
@@ -347,6 +359,8 @@ type CodexEventItem =
 	| ResponseFunctionToolCall
 	| ResponseCustomToolCall
 	| ResponseComputerToolCall
+	| ResponseVideoMetadataCall
+	| ResponseVideoReadCall
 	| ResponseOutputItem.ImageGenerationCall;
 type CodexOutputBlock =
 	| ThinkingContent
@@ -1427,7 +1441,11 @@ export async function buildTransformedCodexRequestBody(
 	applyOpenAIServiceTier(params, options?.serviceTier, model);
 	const hasDeclaredTools = (context.tools?.length ?? 0) > 0;
 	if (hasDeclaredTools) {
-		params.tools = convertOpenAICodexResponsesTools(context.tools ?? [], model);
+		params.tools = convertOpenAICodexResponsesTools(
+			context.tools ?? [],
+			model,
+			hasResponsesVideoItems(params.input as ResponseInput | undefined),
+		);
 	}
 	// Native `additional_tools` items never land in `context.tools`, but they still
 	// reach the upstream. A caller constraint has to travel with them.
@@ -2001,6 +2019,8 @@ function createOutputBlockForItem(item: CodexEventItem): CodexOutputBlock | null
 	}
 	if (item.type === "function_call") return functionCallStreamingBlock(item, item.name);
 	if (item.type === "computer_call") return computerCallStreamingBlock(item);
+	if (item.type === "video_metadata_call") return videoMetadataCallStreamingBlock(item);
+	if (item.type === "video_read_call") return videoReadCallStreamingBlock(item);
 	if (item.type === "custom_tool_call") return customToolCallStreamingBlock(item);
 	return null;
 }
@@ -2552,6 +2572,50 @@ class CodexStreamProcessor {
 			let resolvedContentIndex = contentIndex;
 			if (block?.type === "toolCall") {
 				block.id = toolCall.id;
+				block.providerMetadata = toolCall.providerMetadata;
+				clearStreamingPartialJson(block);
+			} else {
+				output.content.push(toolCall);
+				resolvedContentIndex = output.content.length - 1;
+			}
+			endToolCall(toolCall, resolvedContentIndex);
+			return;
+		}
+
+		if (item.type === "video_metadata_call") {
+			const toolCall: ToolCall = {
+				type: "toolCall",
+				id: encodeResponsesToolCallId(item.call_id, item.id),
+				name: "video_read",
+				arguments: videoMetadataToolArgs(item),
+				providerMetadata: videoMetadataCallMetadata(item),
+			};
+			let resolvedContentIndex = contentIndex;
+			if (block?.type === "toolCall") {
+				block.id = toolCall.id;
+				block.arguments = toolCall.arguments;
+				block.providerMetadata = toolCall.providerMetadata;
+				clearStreamingPartialJson(block);
+			} else {
+				output.content.push(toolCall);
+				resolvedContentIndex = output.content.length - 1;
+			}
+			endToolCall(toolCall, resolvedContentIndex);
+			return;
+		}
+
+		if (item.type === "video_read_call") {
+			const toolCall: ToolCall = {
+				type: "toolCall",
+				id: encodeResponsesToolCallId(item.call_id, item.id),
+				name: "video_read",
+				arguments: videoReadToolArgs(item),
+				providerMetadata: videoReadCallMetadata(item),
+			};
+			let resolvedContentIndex = contentIndex;
+			if (block?.type === "toolCall") {
+				block.id = toolCall.id;
+				block.arguments = toolCall.arguments;
 				block.providerMetadata = toolCall.providerMetadata;
 				clearStreamingPartialJson(block);
 			} else {
@@ -4391,6 +4455,12 @@ function convertMessages(model: Model<"openai-codex-responses">, context: Contex
 	const customCallIds = new Set<string>();
 	const knownCallIds = new Set<string>();
 	const computerCallIds = new Set<string>();
+	const videoCallIds: ResponsesVideoCallIds = { metadata: new Set<string>(), read: new Set<string>() };
+	const pendingToolResultMedia: ResponseInputContent[] = [];
+	const flushPendingToolResultMedia = (): void => {
+		if (pendingToolResultMedia.length === 0) return;
+		messages.push({ role: "user", content: pendingToolResultMedia.splice(0) });
+	};
 	/** Records the tool-call ids replayed native history items carry, so rebuilt calls and outputs pair with them. */
 	const recordReplayCallIds = (items: ResponseInput): void => {
 		for (const item of items) {
@@ -4398,6 +4468,14 @@ function convertMessages(model: Model<"openai-codex-responses">, context: Contex
 				customCallIds.add(item.call_id);
 			}
 			if (item.type === "computer_call") computerCallIds.add(item.call_id);
+			if (item.type === "video_metadata_call") {
+				videoCallIds.metadata.add(item.call_id);
+				knownCallIds.add(item.call_id);
+			}
+			if (item.type === "video_read_call") {
+				videoCallIds.read.add(item.call_id);
+				knownCallIds.add(item.call_id);
+			}
 			if ((item.type === "function_call" || item.type === "custom_tool_call") && item.call_id) {
 				knownCallIds.add(item.call_id);
 			}
@@ -4405,6 +4483,7 @@ function convertMessages(model: Model<"openai-codex-responses">, context: Contex
 	};
 
 	for (const msg of transformedMessages) {
+		if (msg.role !== "toolResult") flushPendingToolResultMedia();
 		if (msg.role === "user" || msg.role === "developer") {
 			const providerPayload = (msg as { providerPayload?: AssistantMessage["providerPayload"] }).providerPayload;
 			const historyItems = getOpenAIResponsesHistoryItems(providerPayload, model.provider) as
@@ -4470,6 +4549,10 @@ function convertMessages(model: Model<"openai-codex-responses">, context: Contex
 							true,
 							undefined,
 							computerCallIds,
+							false,
+							false,
+							undefined,
+							videoCallIds,
 						);
 						rawReplayItems.push(...rebuilt);
 					}
@@ -4498,6 +4581,10 @@ function convertMessages(model: Model<"openai-codex-responses">, context: Contex
 				true,
 				undefined,
 				computerCallIds,
+				false,
+				false,
+				undefined,
+				videoCallIds,
 			);
 			const outputItems = suppressHiddenEmptyFallback
 				? sanitizeOpenAIResponsesAssistantFallbackItemsForReplay(convertedOutputItems)
@@ -4520,20 +4607,21 @@ function convertMessages(model: Model<"openai-codex-responses">, context: Contex
 				customCallIds,
 				true,
 				computerCallIds,
+				videoCallIds,
+				pendingToolResultMedia,
 			);
 		}
 
 		msgIndex += 1;
 	}
+	flushPendingToolResultMedia();
 
 	return messages;
 }
 
 function normalizeInputMessageContent(
 	model: Model<"openai-codex-responses">,
-	content:
-		| string
-		| Array<{ type: "text"; text: string } | { type: "image"; mimeType: string; data: string; url?: string }>,
+	content: UserMessage["content"],
 ): ResponseInputContent[] {
 	// gpt-5.x codex rejects reserved Harmony control-token spellings in input
 	// data; escape the transport copy of untrusted user text so ordinary docs or
@@ -4551,6 +4639,8 @@ function normalizeInputMessageContent(
 			model.input.includes("image"),
 			model.compat.supportsImageDetailOriginal,
 			escapeControlTokens,
+			model.input.includes("audio"),
+			modelSupportsVideoRead(model),
 		) ?? []
 	);
 }
@@ -4560,6 +4650,7 @@ export { convertMessages as convertCodexResponsesMessages };
 
 type CodexToolPayload =
 	| { type: "computer"; name?: never }
+	| { type: "video_read"; execution: "client" | "server"; name?: never }
 	| {
 			type: "function";
 			name: string;
@@ -4578,10 +4669,19 @@ type CodexToolPayload =
 export function convertOpenAICodexResponsesTools(
 	tools: Tool[],
 	model: Model<"openai-codex-responses">,
+	includeVideoRead = false,
 ): CodexToolPayload[] {
 	const allowFreeform = model.applyPatchToolType === "freeform";
 	const payloads: CodexToolPayload[] = [];
+	let emittedVideoRead = false;
 	for (const tool of tools) {
+		if (tool.native?.type === "video_read") {
+			if (modelSupportsVideoRead(model) && includeVideoRead && !emittedVideoRead) {
+				emittedVideoRead = true;
+				payloads.push({ type: "video_read", execution: tool.native.execution });
+			}
+			continue;
+		}
 		// Subscription models default to the function fallback. Explicit metadata
 		// remains authoritative for future Codex endpoints that implement GA computer use.
 		if (tool.native?.type === "computer" && model.supportsComputerUse === true) {

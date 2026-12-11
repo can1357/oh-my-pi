@@ -419,7 +419,7 @@ export interface TspCardProps {
 	/** `bare`: no ring, fill or insets — a plain head row over the body, for grouped/compact presentations inside another frame. */
 	variant?: "bare";
 	/** An attachment chip (`omp.composer.chip`): what it attaches. */
-	kind?: "image" | "video" | "paste";
+	kind?: "image" | "video" | "audio" | "paste";
 	/** A pasted-text chip (`omp.composer.chip`): the full pasted text. */
 	expansion?: string;
 }
@@ -1370,6 +1370,8 @@ export interface TspMeterProps {
 	value: number | null;
 	/** `wave`: bars that swing with the value, animated by the host (a live voice or audio level); terminals and older hosts draw a bar. */
 	style?: "bar" | "ring" | "blocks" | "wave";
+	/** `wave` only: static normalized waveform peaks (`0–1`) drawn as mirrored bars instead of a live level swing. */
+	peaks?: readonly number[];
 	/** `blocks` only: exactly this many cells in one row, `round(value × steps)` of them filled (e.g. the effort chip's fallback meter). */
 	steps?: number;
 	/** Stacked parts instead of one fill (context breakdown); values sum to ≤ 1. */

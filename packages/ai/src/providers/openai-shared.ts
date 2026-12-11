@@ -44,6 +44,7 @@ import { parseToolCallArguments, replayableToolCallArguments } from "../utils/to
 import {
 	type Api,
 	type AssistantMessage,
+	type AudioContent,
 	type CacheRetention,
 	type ComputerAction,
 	type ComputerToolCallMetadata,
@@ -68,6 +69,11 @@ import {
 	type ToolCall,
 	type ToolResultMessage,
 	type Usage,
+	type UserContentBlock,
+	type VideoReferenceContent,
+	type VideoMetadataToolCallMetadata,
+	type VideoReadFrameOptions,
+	type VideoReadToolCallMetadata,
 } from "../types";
 import { mergeHeaders } from "./anthropic-headers";
 import { resolveCopilotRequestIdentity } from "./github-copilot-headers";
@@ -122,12 +128,15 @@ import type { ChatCompletionCreateParamsStreaming } from "./openai-chat-wire";
 import { type InputItem, sanitizeCodexCallId } from "./openai-codex/request-transformer";
 import type {
 	Response as OpenAIResponse,
+	ResponseClientVideoReference,
 	ResponseComputerToolCall,
 	ResponseContentPartAddedEvent,
 	ResponseCreateParamsStreaming,
 	ResponseCustomToolCall,
 	ResponseFunctionToolCall,
 	ResponseInput,
+	ResponseInputAudioFormat,
+	ResponseInputAudioURL,
 	ResponseInputContent,
 	ResponseInputImage,
 	ResponseInputItem,
@@ -137,6 +146,8 @@ import type {
 	ResponseReasoningItem,
 	ResponseStatus,
 	ResponseStreamEvent,
+	ResponseVideoMetadataCall,
+	ResponseVideoReadCall,
 } from "./openai-responses-wire";
 import {
 	applyInferenceHeaders,
@@ -146,7 +157,12 @@ import {
 } from "./inference-headers";
 import { isMalformedToolCallName, isValidToolCallId, transformMessages } from "./transform-messages";
 import { isUnresolvedBlobRef, UNRESOLVED_BLOB_IMAGE_PLACEHOLDER } from "../utils/blob-ref";
-import { joinTextWithImagePlaceholder, NON_VISION_IMAGE_PLACEHOLDER, partitionVisionContent } from "./vision-guard";
+import {
+	joinTextWithImagePlaceholder,
+	NON_AUDIO_PLACEHOLDER,
+	NON_VIDEO_PLACEHOLDER,
+	NON_VISION_IMAGE_PLACEHOLDER,
+} from "./vision-guard";
 
 export interface OpenAIModelIdentity {
 	provider: string;
@@ -1662,13 +1678,50 @@ export function normalizeResponsesToolCallIdForTransform(
 }
 
 /** Tool family of a Responses call/output item. */
-export type ResponsesToolCallKind = "function" | "custom" | "computer";
+export type ResponsesToolCallKind = "function" | "custom" | "computer" | "video_metadata" | "video_read";
+
+/** Tracking sets for native Responses video tool calls within a single input build. */
+export interface ResponsesVideoCallIds {
+	readonly metadata: Set<string>;
+	readonly read: Set<string>;
+}
+
+/** Whether `model` declares native Responses `video_read` tool support. */
+export function modelSupportsVideoRead(model: Model<Api>): boolean {
+	return model.compat !== undefined && "supportsVideoRead" in model.compat && model.compat.supportsVideoRead === true;
+}
+
+/** True when `input` carries any video reference or video-read call/output requiring the `video_read` tool. */
+export function hasResponsesVideoItems(input: ResponseInput | undefined): boolean {
+	if (!Array.isArray(input)) return false;
+	for (const item of input) {
+		if (!item || typeof item !== "object") continue;
+		if (
+			item.type === "video_metadata_call" ||
+			item.type === "video_read_call" ||
+			item.type === "video_metadata_call_output" ||
+			item.type === "video_read_call_output"
+		) {
+			return true;
+		}
+		if ("content" in item && Array.isArray(item.content)) {
+			for (const part of item.content) {
+				if (part && typeof part === "object" && "type" in part && part.type === "input_video_reference") {
+					return true;
+				}
+			}
+		}
+	}
+	return false;
+}
 
 /** Tool family of a Responses call item type, or `undefined` for any other item. */
 export function responsesToolCallKind(type: unknown): ResponsesToolCallKind | undefined {
 	if (type === "function_call") return "function";
 	if (type === "custom_tool_call") return "custom";
 	if (type === "computer_call") return "computer";
+	if (type === "video_metadata_call") return "video_metadata";
+	if (type === "video_read_call") return "video_read";
 	return undefined;
 }
 
@@ -1677,6 +1730,8 @@ export function responsesToolOutputKind(type: unknown): ResponsesToolCallKind | 
 	if (type === "function_call_output") return "function";
 	if (type === "custom_tool_call_output") return "custom";
 	if (type === "computer_call_output") return "computer";
+	if (type === "video_metadata_call_output") return "video_metadata";
+	if (type === "video_read_call_output") return "video_read";
 	return undefined;
 }
 
@@ -1717,7 +1772,12 @@ export function pickUnrecordedResponsesToolCalls(
 	for (const block of assistantMsg.content) {
 		if (block.type !== "toolCall") continue;
 		if (recordedIds.has(sanitizeCodexCallId(block.id))) continue;
-		if (block.providerMetadata?.type !== "computer" && isMalformedToolCallName(block.customWireName ?? block.name)) {
+		if (
+			block.providerMetadata?.type !== "computer" &&
+			block.providerMetadata?.type !== "video_metadata" &&
+			block.providerMetadata?.type !== "video_read" &&
+			isMalformedToolCallName(block.customWireName ?? block.name)
+		) {
 			continue;
 		}
 		missing.push(block);
@@ -1764,7 +1824,12 @@ export function repairOrphanResponsesToolOutputs(input: ResponseInput): Response
 		}
 
 		if (!repaired) repaired = input.slice(0, index);
-		const toolName = outputKind === "computer" ? "computer" : "tool";
+		const toolName =
+			outputKind === "computer"
+				? "computer"
+				: outputKind === "video_metadata" || outputKind === "video_read"
+					? "video_read"
+					: "tool";
 		const rawOutput = "output" in item ? item.output : undefined;
 		let text: string;
 		if (typeof rawOutput === "string") text = rawOutput;
@@ -1837,6 +1902,27 @@ export function repairOrphanResponsesToolCalls(input: ResponseInput, wrapToolRes
 				type: "message",
 				role: "assistant",
 				content: `[Computer call interrupted before a screenshot was recorded; call_id=${callId}]`,
+			} as ResponseInput[number]);
+			continue;
+		}
+		if (kind === "video_metadata") {
+			repaired.push(item);
+			repaired.push({
+				type: "video_metadata_call_output",
+				execution: "client",
+				call_id: callId,
+				output: ORPHAN_TOOL_CALL_PLACEHOLDER,
+			} as ResponseInput[number]);
+			continue;
+		}
+		if (kind === "video_read") {
+			repaired.push(item);
+			repaired.push({
+				type: "video_read_call_output",
+				execution: "client",
+				call_id: callId,
+				status: "completed",
+				output: ORPHAN_TOOL_CALL_PLACEHOLDER,
 			} as ResponseInput[number]);
 			continue;
 		}
@@ -2006,11 +2092,33 @@ function convertResponsesInputImage(image: ImageContent, supportsImageDetailOrig
 	};
 }
 
+/** Encode an `AudioContent` block as an OpenAI Responses `input_audio` data URL item. */
+export function convertResponsesInputAudio(item: AudioContent): ResponseInputAudioURL {
+	const audioUrl = `data:${item.mimeType};base64,${item.data}`;
+	if (!item.format) return { type: "input_audio", audio_url: audioUrl };
+	const format: ResponseInputAudioFormat =
+		item.format.type === "audio/pcm"
+			? { type: "audio/pcm", sample_rate: item.format.sampleRate ?? 16_000 }
+			: { type: item.format.type as Exclude<ResponseInputAudioFormat, { type: "audio/pcm" }>["type"] };
+	return { type: "input_audio", audio_url: audioUrl, format };
+}
+
+/** Encode a `VideoReferenceContent` block as an OpenAI Responses client-side `input_video_reference`. */
+export function convertResponsesInputVideoReference(item: VideoReferenceContent): ResponseClientVideoReference {
+	return {
+		type: "input_video_reference",
+		execution: "client",
+		video_id: item.videoId,
+	};
+}
+
 export function convertResponsesInputContent(
-	content: string | Array<TextContent | ImageContent>,
+	content: string | ReadonlyArray<UserContentBlock>,
 	supportsImages: boolean,
 	supportsImageDetailOriginal: boolean,
 	escapeControlTokens = false,
+	supportsAudio = false,
+	supportsVideoRead = false,
 ): ResponseInputContent[] | undefined {
 	if (typeof content === "string") {
 		if (content.trim().length === 0) return undefined;
@@ -2023,19 +2131,50 @@ export function convertResponsesInputContent(
 		];
 	}
 
-	const { textBlocks, imageBlocks, omittedImages } = partitionVisionContent(content, supportsImages);
 	const normalizedContent: ResponseInputContent[] = [];
-	for (const item of textBlocks) {
-		const raw = item.text.toWellFormed();
-		const text = escapeControlTokens ? escapeHarmonyControlTokens(raw) : raw;
-		if (text.trim().length === 0) continue;
-		normalizedContent.push({
-			type: "input_text",
-			text,
-		} satisfies ResponseInputText);
+	const imageBlocks: ImageContent[] = [];
+	const mediaBlocks: ResponseInputContent[] = [];
+	let omittedImages = false;
+	for (const item of content) {
+		if (item.type === "text") {
+			const raw = item.text.toWellFormed();
+			const text = escapeControlTokens ? escapeHarmonyControlTokens(raw) : raw;
+			if (text.trim().length === 0) continue;
+			normalizedContent.push({
+				type: "input_text",
+				text,
+			} satisfies ResponseInputText);
+		} else if (item.type === "image") {
+			if (supportsImages) imageBlocks.push(item);
+			else omittedImages = true;
+		} else if (item.type === "audio") {
+			if (supportsAudio) {
+				mediaBlocks.push(convertResponsesInputAudio(item));
+			} else {
+				normalizedContent.push({
+					type: "input_text",
+					text: NON_AUDIO_PLACEHOLDER,
+				} satisfies ResponseInputText);
+			}
+		} else if (item.type === "video") {
+			if (supportsVideoRead) {
+				mediaBlocks.push(convertResponsesInputVideoReference(item));
+			} else if (item.preview) {
+				if (supportsImages) imageBlocks.push(item.preview);
+				else omittedImages = true;
+			} else {
+				normalizedContent.push({
+					type: "input_text",
+					text: NON_VIDEO_PLACEHOLDER,
+				} satisfies ResponseInputText);
+			}
+		}
 	}
 	for (const item of imageBlocks) {
 		normalizedContent.push(convertResponsesInputImage(item, supportsImageDetailOriginal));
+	}
+	for (const item of mediaBlocks) {
+		normalizedContent.push(item);
 	}
 	if (omittedImages) {
 		normalizedContent.push({
@@ -2069,13 +2208,40 @@ function resolveReplayCustomToolName(wireName: string, wireNameMap: ReadonlyMap<
  * advertise freeform custom tools (`applyPatchToolType === "freeform"`).
  * No-op (returns the same array reference) when freeform is supported.
  */
+function summarizeVideoReplayItemForFallback(item: ResponseInput[number]): string {
+	if (item.type === "video_metadata_call") {
+		return `[Previous video_read metadata call; call_id=${item.call_id}; video_id=${item.video_id ?? item.file_id ?? "unknown"}]`;
+	}
+	if (item.type === "video_read_call") {
+		const range =
+			item.start_seconds !== undefined && item.end_seconds !== undefined
+				? `${item.start_seconds}s-${item.end_seconds}s`
+				: "segment";
+		return `[Previous video_read call; call_id=${item.call_id}; video_id=${item.video_id ?? item.file_id ?? "unknown"}; ${range}]`;
+	}
+	if (item.type === "video_metadata_call_output") {
+		const summary = typeof item.output === "string" ? item.output : (stringifyJson(item.output) ?? "");
+		return `[Previous video_read metadata result; call_id=${item.call_id}]: ${summary}`;
+	}
+	if (item.type === "video_read_call_output") {
+		if (typeof item.output === "string") {
+			return `[Previous video_read result; call_id=${item.call_id}]: ${item.output}`;
+		}
+		const frames = item.output.frames?.length ?? 0;
+		const audio = item.output.audio ? ", with audio" : "";
+		return `[Previous video_read result; call_id=${item.call_id}]: ${frames} frame(s)${audio}`;
+	}
+	return "";
+}
+
 function adaptResponsesReplayItemsForModel(
 	input: ResponseInput,
 	supportsCustomToolCalls: boolean,
 	wireNameMap: ReadonlyMap<string, string> | undefined,
 	supportsComputerUse: boolean,
+	supportsVideoRead = false,
 ): ResponseInput {
-	if (supportsCustomToolCalls && supportsComputerUse) return input;
+	if (supportsCustomToolCalls && supportsComputerUse && supportsVideoRead) return input;
 
 	let changed = false;
 	const adapted: ResponseInput = [];
@@ -2108,6 +2274,21 @@ function adaptResponsesReplayItemsForModel(
 				type: "message",
 				role: "assistant",
 				content: `[Previous computer ${item.type === "computer_call" ? "call" : "result"}; call_id=${callId}]: ${stringifyJson(item) ?? ""}`,
+			} as ResponseInput[number]);
+			continue;
+		}
+		if (
+			!supportsVideoRead &&
+			(item.type === "video_metadata_call" ||
+				item.type === "video_read_call" ||
+				item.type === "video_metadata_call_output" ||
+				item.type === "video_read_call_output")
+		) {
+			changed = true;
+			adapted.push({
+				type: "message",
+				role: "assistant",
+				content: summarizeVideoReplayItemForFallback(item),
 			} as ResponseInput[number]);
 			continue;
 		}
@@ -2388,9 +2569,17 @@ export function buildResponsesInput<TApi extends Api>(options: BuildResponsesInp
 	const customToolWireNameMap = supportsCustomToolCalls
 		? undefined
 		: buildCustomToolWireNameMap(options.context.tools);
+	const supportsAudio = options.model.input.includes("audio");
+	const supportsVideoRead = modelSupportsVideoRead(options.model);
 	const knownCallIds = new Set<string>();
 	const customCallIds = new Set<string>();
 	const computerCallIds = new Set<string>();
+	const videoCallIds: ResponsesVideoCallIds = { metadata: new Set<string>(), read: new Set<string>() };
+	const pendingToolResultMedia: ResponseInputContent[] = [];
+	const flushPendingToolResultMedia = (): void => {
+		if (pendingToolResultMedia.length === 0) return;
+		messages.push({ role: "user", content: pendingToolResultMedia.splice(0) });
+	};
 	// A request-level `filterReasoningHistory` override removes the reasoning
 	// slot that same-model reasoning from another host would be carried into;
 	// the transform demotes it to text instead.
@@ -2416,6 +2605,8 @@ export function buildResponsesInput<TApi extends Api>(options: BuildResponsesInp
 			unpushedCallIds.delete(callId);
 			if (kind === "custom") customCallIds.add(callId);
 			else if (kind === "computer") computerCallIds.add(callId);
+			else if (kind === "video_metadata") videoCallIds.metadata.add(callId);
+			else if (kind === "video_read") videoCallIds.read.add(callId);
 		}
 	};
 	const pushNativeReplayItems = (items: ResponseInput): void => {
@@ -2460,6 +2651,7 @@ export function buildResponsesInput<TApi extends Api>(options: BuildResponsesInp
 	let msgIndex = 0;
 	for (let position = 0; position < transformedMessages.length; position++) {
 		const msg = transformedMessages[position];
+		if (msg.role !== "toolResult") flushPendingToolResultMedia();
 		const dropEncryptedReasoning = position < encryptedReasoningFloor;
 		if (msg.role === "user" || msg.role === "developer") {
 			const providerPayload = (msg as { providerPayload?: AssistantMessage["providerPayload"] }).providerPayload;
@@ -2487,6 +2679,7 @@ export function buildResponsesInput<TApi extends Api>(options: BuildResponsesInp
 					supportsCustomToolCalls,
 					customToolWireNameMap,
 					options.model.supportsComputerUse === true,
+					supportsVideoRead,
 				);
 				pushNativeReplayItems(escapeControlTokens ? escapeReplayedControlTokens(replayItems) : replayItems);
 				msgIndex++;
@@ -2497,6 +2690,8 @@ export function buildResponsesInput<TApi extends Api>(options: BuildResponsesInp
 				options.model.input.includes("image"),
 				supportsImageDetailOriginal,
 				escapeControlTokens,
+				supportsAudio,
+				supportsVideoRead,
 			);
 			if (!content) continue;
 			const developerText =
@@ -2548,6 +2743,7 @@ export function buildResponsesInput<TApi extends Api>(options: BuildResponsesInp
 						supportsCustomToolCalls,
 						customToolWireNameMap,
 						options.model.supportsComputerUse === true,
+						supportsVideoRead,
 					);
 					// Calls cut by the output limit have no native item: rebuild them the way the cold path
 					// encodes calls (wire tool names included), and before the required-reasoning repair, so a
@@ -2571,6 +2767,7 @@ export function buildResponsesInput<TApi extends Api>(options: BuildResponsesInp
 										false,
 										false,
 										options.toolNaming,
+										videoCallIds,
 									),
 								]
 							: nativeItems;
@@ -2593,6 +2790,8 @@ export function buildResponsesInput<TApi extends Api>(options: BuildResponsesInp
 						knownCallIds.clear();
 						customCallIds.clear();
 						computerCallIds.clear();
+						videoCallIds.metadata.clear();
+						videoCallIds.read.clear();
 						messageCallIds.clear();
 						unpushedCallIds.clear();
 						recordPushedCallIds(wireItems);
@@ -2618,6 +2817,7 @@ export function buildResponsesInput<TApi extends Api>(options: BuildResponsesInp
 				options.requiresReasoningReplayForAllTurns ?? false,
 				options.requiresReasoningReplayForToolCalls ?? false,
 				options.toolNaming,
+				videoCallIds,
 			);
 			const outputItems = suppressHiddenEmptyFallback
 				? sanitizeOpenAIResponsesAssistantFallbackItemsForReplay(convertedOutputItems)
@@ -2646,10 +2846,13 @@ export function buildResponsesInput<TApi extends Api>(options: BuildResponsesInp
 				customCallIds,
 				supportsCustomToolCalls,
 				computerCallIds,
+				videoCallIds,
+				pendingToolResultMedia,
 			);
 		}
 		msgIndex++;
 	}
+	flushPendingToolResultMedia();
 
 	// Repair orphan outputs/calls first: both can inject an assistant `message`
 	// (an `[Orphan … result]` note, a `[Computer call interrupted …]` note) in
@@ -2797,6 +3000,7 @@ export function convertResponsesAssistantMessage<TApi extends Api>(
 	requiresReasoningReplayForAllTurns = false,
 	requiresReasoningReplayForToolCalls = false,
 	toolNaming?: ResponsesToolNaming,
+	videoCallIds?: ResponsesVideoCallIds,
 ): ResponseInput {
 	const outputItems: ResponseInput = [];
 	let unsignedTextBlocks = 0;
@@ -2911,6 +3115,60 @@ export function convertResponsesAssistantMessage<TApi extends Api>(
 			} as ResponseInput[number]);
 			continue;
 		}
+		if (block.providerMetadata?.type === "video_metadata") {
+			const callId = normalizeResponsesToolCallId(block.id).callId;
+			if (!modelSupportsVideoRead(model)) {
+				outputItems.push({
+					type: "message",
+					role: "assistant",
+					content: `[Previous video_read metadata call; call_id=${callId}; video_id=${block.providerMetadata.videoId ?? block.providerMetadata.fileId ?? "unknown"}]`,
+				} as ResponseInput[number]);
+				continue;
+			}
+			knownCallIds.add(callId);
+			videoCallIds?.metadata.add(callId);
+			outputItems.push({
+				type: "video_metadata_call",
+				id: block.providerMetadata.providerItemId,
+				call_id: callId,
+				execution: block.providerMetadata.execution,
+				...(block.providerMetadata.videoId !== undefined ? { video_id: block.providerMetadata.videoId } : {}),
+				...(block.providerMetadata.fileId !== undefined ? { file_id: block.providerMetadata.fileId } : {}),
+			} as ResponseInput[number]);
+			continue;
+		}
+		if (block.providerMetadata?.type === "video_read") {
+			const callId = normalizeResponsesToolCallId(block.id).callId;
+			if (!modelSupportsVideoRead(model)) {
+				outputItems.push({
+					type: "message",
+					role: "assistant",
+					content: `[Previous video_read call; call_id=${callId}; video_id=${block.providerMetadata.videoId ?? block.providerMetadata.fileId ?? "unknown"}; ${block.providerMetadata.startSeconds}s-${block.providerMetadata.endSeconds}s]`,
+				} as ResponseInput[number]);
+				continue;
+			}
+			knownCallIds.add(callId);
+			videoCallIds?.read.add(callId);
+			outputItems.push({
+				type: "video_read_call",
+				id: block.providerMetadata.providerItemId,
+				call_id: callId,
+				execution: block.providerMetadata.execution,
+				status: "completed",
+				...(block.providerMetadata.videoId !== undefined ? { video_id: block.providerMetadata.videoId } : {}),
+				...(block.providerMetadata.fileId !== undefined ? { file_id: block.providerMetadata.fileId } : {}),
+				start_seconds: block.providerMetadata.startSeconds,
+				end_seconds: block.providerMetadata.endSeconds,
+				modalities: [...block.providerMetadata.modalities],
+				...(block.providerMetadata.frames !== undefined
+					? { frames: cloneJsonTree(block.providerMetadata.frames) }
+					: {}),
+				...(block.providerMetadata.compression !== undefined
+					? { compression: block.providerMetadata.compression }
+					: {}),
+			} as ResponseInput[number]);
+			continue;
+		}
 		const normalized = normalizeResponsesToolCallId(block.id, block.customWireName ? "ctc" : "fc");
 		let itemId: string | undefined = normalized.itemId;
 		if (
@@ -2982,7 +3240,7 @@ export function convertResponsesAssistantMessage<TApi extends Api>(
  * cannot carry the native output array.
  */
 export interface ResponsesToolResultOutputEncoding {
-	output: string | ResponseInputContent[];
+	output: string | Array<ResponseInputText | ResponseInputImage>;
 	outputText: string;
 }
 
@@ -3006,13 +3264,62 @@ export function encodeResponsesToolResultOutput<TApi extends Api>(
 	toolResult: ToolResultMessage,
 	model: Model<TApi>,
 	supportsImageDetailOriginal: boolean,
+	hoistedUserMedia?: ResponseInputContent[],
 ): ResponsesToolResultOutputEncoding {
 	const supportsImages = model.input.includes("image");
-	const textResult = toolResult.content
+	const supportsAudio = model.input.includes("audio");
+	const supportsVideoRead = modelSupportsVideoRead(model);
+	const escapeControlTokens = isHarmonyDialectModel(model);
+	const wrapJson =
+		model.compat !== undefined && "wrapToolResultJson" in model.compat && model.compat.wrapToolResultJson;
+
+	// Function call outputs on the Responses API only accept text, image, and file parts;
+	// audio and video references must ride in a user message immediately after the tool batch.
+	const effectiveBlocks: Array<TextContent | ImageContent> = [];
+	for (const block of toolResult.content) {
+		if (block.type === "text" || block.type === "image") {
+			effectiveBlocks.push(block);
+		} else if (block.type === "audio") {
+			if (supportsAudio && hoistedUserMedia) {
+				hoistedUserMedia.push(
+					{
+						type: "input_text",
+						text: block.sourcePath
+							? `Attached audio from ${toolResult.toolName || "tool"} (${block.sourcePath}):`
+							: `Attached audio from ${toolResult.toolName || "tool"}:`,
+					},
+					convertResponsesInputAudio(block),
+				);
+				effectiveBlocks.push({ type: "text", text: "(audio attached in following user message)" });
+			} else {
+				effectiveBlocks.push({ type: "text", text: NON_AUDIO_PLACEHOLDER });
+			}
+		} else if (block.type === "video") {
+			if (supportsVideoRead && hoistedUserMedia) {
+				hoistedUserMedia.push(
+					{
+						type: "input_text",
+						text: `Attached video from ${toolResult.toolName || "tool"} (video_id: ${block.videoId}):`,
+					},
+					convertResponsesInputVideoReference(block),
+				);
+				effectiveBlocks.push({
+					type: "text",
+					text: `(video attached in following user message; inspect via video_read with video_id="${block.videoId}")`,
+				});
+			} else if (block.preview) {
+				effectiveBlocks.push(block.preview);
+			} else {
+				effectiveBlocks.push({ type: "text", text: NON_VIDEO_PLACEHOLDER });
+			}
+		}
+	}
+
+	const textResult = effectiveBlocks
 		.filter((block): block is TextContent => block.type === "text")
 		.map(block => block.text)
 		.join("\n");
-	const hasImages = toolResult.content.some((block): block is ImageContent => block.type === "image");
+	const hasImages = effectiveBlocks.some((block): block is ImageContent => block.type === "image");
 	const omittedImages = hasImages && !supportsImages;
 	const rawOutput = (
 		omittedImages
@@ -3023,17 +3330,18 @@ export function encodeResponsesToolResultOutput<TApi extends Api>(
 					? "(see attached image)"
 					: ""
 	).toWellFormed();
-	const escapeControlTokens = isHarmonyDialectModel(model);
 	// Harmony-server models reject reserved control-token spellings even as tool
 	// data; escape the transport copy so a grep/read result cannot poison the
 	// session (#6913). Covers every downstream branch that consumes `output`.
 	const outputText = escapeControlTokens ? escapeHarmonyControlTokens(rawOutput) : rawOutput;
-	const wrapJson =
-		model.compat !== undefined && "wrapToolResultJson" in model.compat && model.compat.wrapToolResultJson;
-	const output: string | ResponseInputContent[] =
+	const output: string | Array<ResponseInputText | ResponseInputImage> =
 		hasImages && supportsImages
-			? toolResult.content.map((block): ResponseInputContent => {
-					if (block.type === "image") return convertResponsesInputImage(block, supportsImageDetailOriginal);
+			? effectiveBlocks.map((block): ResponseInputText | ResponseInputImage => {
+					if (block.type === "image") {
+						return convertResponsesInputImage(block, supportsImageDetailOriginal) as
+							| ResponseInputText
+							| ResponseInputImage;
+					}
 					const rawText = block.text.toWellFormed();
 					const text = escapeControlTokens ? escapeHarmonyControlTokens(rawText) : rawText;
 					return {
@@ -3058,9 +3366,81 @@ export function appendResponsesToolResultMessages<TApi extends Api>(
 	customCallIds?: ReadonlySet<string>,
 	supportsCustomToolCalls = true,
 	computerCallIds?: ReadonlySet<string>,
+	videoCallIds?: ResponsesVideoCallIds,
+	hoistedUserMedia?: ResponseInputContent[],
 ): void {
-	const { output, outputText } = encodeResponsesToolResultOutput(toolResult, model, supportsImageDetailOriginal);
+	const supportsVideoRead = modelSupportsVideoRead(model);
 	const normalized = normalizeResponsesToolCallId(toolResult.toolCallId);
+	if (
+		(toolResult.providerMetadata?.type === "video_metadata" || toolResult.providerMetadata?.type === "video_read") &&
+		!supportsVideoRead
+	) {
+		const summary =
+			typeof toolResult.providerMetadata.output === "string"
+				? toolResult.providerMetadata.output
+				: toolResult.providerMetadata.type === "video_metadata"
+					? (stringifyJson(toolResult.providerMetadata.output) ?? "")
+					: `${toolResult.providerMetadata.output.frames?.length ?? 0} frame(s)${toolResult.providerMetadata.output.audio ? ", with audio" : ""}`;
+		messages.push({
+			type: "message",
+			role: "assistant",
+			content: `[Previous video_read result; call_id=${normalized.callId}]: ${summary}`,
+		} as ResponseInput[number]);
+		return;
+	}
+	if (videoCallIds?.metadata.has(normalized.callId)) {
+		if (strictResponsesPairing && !knownCallIds.has(normalized.callId)) {
+			messages.push({
+				type: "message",
+				role: "assistant",
+				content: `[Orphan video_read metadata result; call_id=${normalized.callId}]`,
+			} as ResponseInput[number]);
+			return;
+		}
+		const metaOutput =
+			toolResult.providerMetadata?.type === "video_metadata"
+				? cloneJsonTree(toolResult.providerMetadata.output)
+				: encodeResponsesToolResultOutput(toolResult, model, supportsImageDetailOriginal).outputText ||
+					"Video metadata unavailable.";
+		messages.push({
+			type: "video_metadata_call_output",
+			execution:
+				toolResult.providerMetadata?.type === "video_metadata" ? toolResult.providerMetadata.execution : "client",
+			call_id: normalized.callId,
+			output: metaOutput,
+		} as ResponseInput[number]);
+		return;
+	}
+	if (videoCallIds?.read.has(normalized.callId)) {
+		if (strictResponsesPairing && !knownCallIds.has(normalized.callId)) {
+			messages.push({
+				type: "message",
+				role: "assistant",
+				content: `[Orphan video_read result; call_id=${normalized.callId}]`,
+			} as ResponseInput[number]);
+			return;
+		}
+		const readOutput =
+			toolResult.providerMetadata?.type === "video_read"
+				? cloneJsonTree(toolResult.providerMetadata.output)
+				: encodeResponsesToolResultOutput(toolResult, model, supportsImageDetailOriginal).outputText ||
+					"Video read unavailable.";
+		messages.push({
+			type: "video_read_call_output",
+			execution:
+				toolResult.providerMetadata?.type === "video_read" ? toolResult.providerMetadata.execution : "client",
+			call_id: normalized.callId,
+			status: "completed",
+			output: readOutput,
+		} as ResponseInput[number]);
+		return;
+	}
+	const { output, outputText } = encodeResponsesToolResultOutput(
+		toolResult,
+		model,
+		supportsImageDetailOriginal,
+		hoistedUserMedia,
+	);
 	if (toolResult.providerMetadata?.type === "computer" && model.supportsComputerUse !== true) {
 		messages.push({
 			type: "message",
@@ -3158,6 +3538,80 @@ export function computerCallStreamingBlock(item: ResponseComputerToolCall): Resp
 		name: "computer",
 		arguments: {},
 		providerMetadata: computerCallMetadata(item),
+		[kStreamingPartialJson]: "",
+	};
+}
+
+/** Build the tool-call arguments exposed to `video_read` for a `video_metadata_call`. */
+export function videoMetadataToolArgs(item: ResponseVideoMetadataCall): Record<string, unknown> {
+	return {
+		action: "metadata",
+		...(item.video_id ? { video_id: item.video_id } : {}),
+		...(item.file_id ? { file_id: item.file_id } : {}),
+	};
+}
+
+/** Build the tool-call arguments exposed to `video_read` for a `video_read_call`. */
+export function videoReadToolArgs(item: ResponseVideoReadCall): Record<string, unknown> {
+	return {
+		action: "read",
+		...(item.video_id ? { video_id: item.video_id } : {}),
+		...(item.file_id ? { file_id: item.file_id } : {}),
+		...(item.start_seconds !== undefined ? { start_seconds: item.start_seconds } : {}),
+		...(item.end_seconds !== undefined ? { end_seconds: item.end_seconds } : {}),
+		...(item.modalities !== undefined ? { modalities: [...item.modalities] } : {}),
+		...(item.frames !== undefined ? { frames: cloneJsonTree(item.frames) } : {}),
+		...(item.compression !== undefined ? { compression: item.compression } : {}),
+	};
+}
+
+/** Build replay metadata for a Responses `video_metadata_call` item. */
+export function videoMetadataCallMetadata(item: ResponseVideoMetadataCall): VideoMetadataToolCallMetadata {
+	return {
+		type: "video_metadata",
+		providerItemId: item.id,
+		execution: item.execution ?? (item.file_id ? "server" : "client"),
+		...(typeof item.video_id === "string" ? { videoId: item.video_id } : {}),
+		...(typeof item.file_id === "string" ? { fileId: item.file_id } : {}),
+	};
+}
+
+/** Build replay metadata for a Responses `video_read_call` item. */
+export function videoReadCallMetadata(item: ResponseVideoReadCall): VideoReadToolCallMetadata {
+	return {
+		type: "video_read",
+		providerItemId: item.id,
+		execution: item.execution ?? (item.file_id ? "server" : "client"),
+		...(typeof item.video_id === "string" ? { videoId: item.video_id } : {}),
+		...(typeof item.file_id === "string" ? { fileId: item.file_id } : {}),
+		startSeconds: item.start_seconds ?? 0,
+		endSeconds: item.end_seconds ?? 0,
+		modalities: item.modalities ? [...item.modalities] : [],
+		...(item.frames !== undefined ? { frames: cloneJsonTree(item.frames) as VideoReadFrameOptions | null } : {}),
+		...(item.compression !== undefined ? { compression: item.compression } : {}),
+	};
+}
+
+/** The streaming block a Responses `video_metadata_call` item opens. */
+export function videoMetadataCallStreamingBlock(item: ResponseVideoMetadataCall): ResponsesToolCallBlock {
+	return {
+		type: "toolCall",
+		id: encodeResponsesToolCallId(item.call_id, item.id),
+		name: "video_read",
+		arguments: videoMetadataToolArgs(item),
+		providerMetadata: videoMetadataCallMetadata(item),
+		[kStreamingPartialJson]: "",
+	};
+}
+
+/** The streaming block a Responses `video_read_call` item opens. */
+export function videoReadCallStreamingBlock(item: ResponseVideoReadCall): ResponsesToolCallBlock {
+	return {
+		type: "toolCall",
+		id: encodeResponsesToolCallId(item.call_id, item.id),
+		name: "video_read",
+		arguments: videoReadToolArgs(item),
+		providerMetadata: videoReadCallMetadata(item),
 		[kStreamingPartialJson]: "",
 	};
 }
@@ -3658,7 +4112,9 @@ export async function processResponsesStream<TApi extends Api>(
 			| ResponseOutputMessage
 			| ResponseFunctionToolCall
 			| ResponseCustomToolCall
-			| ResponseComputerToolCall;
+			| ResponseComputerToolCall
+			| ResponseVideoMetadataCall
+			| ResponseVideoReadCall;
 		block: ThinkingContent | TextContent | StreamingToolCallBlock;
 	}
 
@@ -3965,6 +4421,12 @@ export async function processResponsesStream<TApi extends Api>(
 			} else if (item.type === "computer_call") {
 				const block: StreamingToolCallBlock = computerCallStreamingBlock(item);
 				openToolCall(block, { item, block }, event.output_index, item.id, item.call_id);
+			} else if (item.type === "video_metadata_call") {
+				const block: StreamingToolCallBlock = videoMetadataCallStreamingBlock(item);
+				openToolCall(block, { item, block }, event.output_index, item.id, item.call_id);
+			} else if (item.type === "video_read_call") {
+				const block: StreamingToolCallBlock = videoReadCallStreamingBlock(item);
+				openToolCall(block, { item, block }, event.output_index, item.id, item.call_id);
 			} else if (item.type === "custom_tool_call") {
 				const block: StreamingToolCallBlock = customToolCallStreamingBlock(item);
 				openToolCall(
@@ -4082,7 +4544,7 @@ export async function processResponsesStream<TApi extends Api>(
 			const entry =
 				item.type === "function_call" || item.type === "custom_tool_call"
 					? lookupOpenItem({ output_index: event.output_index, item_id: item.id ?? item.call_id })
-					: lookupOpenItem({ output_index: event.output_index, item_id: item.id });
+					: lookupOpenItem({ output_index: event.output_index, item_id: item.id ?? undefined });
 			if (item.type === "reasoning") {
 				// Prefer the routed entry; the bare itemId find misroutes when ids are
 				// absent (`undefined === undefined` matches the FIRST thinking block) and
@@ -4169,6 +4631,36 @@ export async function processResponsesStream<TApi extends Api>(
 				};
 				if (block) {
 					block.id = toolCall.id;
+					block.providerMetadata = toolCall.providerMetadata;
+				}
+				endToolCall(block, toolCall, entry, event.output_index, item.id, item.call_id);
+			} else if (item.type === "video_metadata_call") {
+				const block = entry?.block.type === "toolCall" ? entry.block : undefined;
+				const toolCall: ToolCall = {
+					type: "toolCall",
+					id: encodeResponsesToolCallId(item.call_id, item.id),
+					name: "video_read",
+					arguments: videoMetadataToolArgs(item),
+					providerMetadata: videoMetadataCallMetadata(item),
+				};
+				if (block) {
+					block.id = toolCall.id;
+					block.arguments = toolCall.arguments;
+					block.providerMetadata = toolCall.providerMetadata;
+				}
+				endToolCall(block, toolCall, entry, event.output_index, item.id, item.call_id);
+			} else if (item.type === "video_read_call") {
+				const block = entry?.block.type === "toolCall" ? entry.block : undefined;
+				const toolCall: ToolCall = {
+					type: "toolCall",
+					id: encodeResponsesToolCallId(item.call_id, item.id),
+					name: "video_read",
+					arguments: videoReadToolArgs(item),
+					providerMetadata: videoReadCallMetadata(item),
+				};
+				if (block) {
+					block.id = toolCall.id;
+					block.arguments = toolCall.arguments;
 					block.providerMetadata = toolCall.providerMetadata;
 				}
 				endToolCall(block, toolCall, entry, event.output_index, item.id, item.call_id);

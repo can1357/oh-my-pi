@@ -147,7 +147,7 @@ const history = (provider: string, item: Record<string, unknown>) => ({
 });
 
 function parts(context: Context): (TextContent | ImageContent)[] {
-	return context.messages.flatMap(message =>
+	return context.messages.flatMap((message): readonly unknown[] =>
 		typeof message.content === "string" ? [text(message.content)] : message.content,
 	) as (TextContent | ImageContent)[];
 }

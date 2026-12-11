@@ -116,7 +116,7 @@ export interface TokenTaskBudget {
 
 export type MessageAttribution = "user" | "agent";
 
-export type NativeToolMarker = { type: "computer" };
+export type NativeToolMarker = { type: "computer" } | { type: "video_read"; execution: "client" };
 
 export type ToolChoice =
 	| "auto"
@@ -1185,6 +1185,48 @@ export interface ImageContent {
 	url?: string;
 }
 
+/** Audio input block carried in user or tool-result messages for native audio models. */
+export interface AudioContent {
+	type: "audio";
+	/** Base64-encoded audio bytes. */
+	data: string;
+	/** Audio media type (e.g. `audio/mpeg`, `audio/wav`, `audio/mp4`, `audio/ogg`, `audio/webm`, `audio/pcm`). */
+	mimeType: string;
+	/** Optional audio format descriptor (required for headerless `audio/pcm`). */
+	format?: {
+		type: string;
+		sampleRate?: number;
+	};
+	/** Probed duration in seconds, when available. */
+	durationSeconds?: number;
+	/** Local path or `local://` session URL where the source file is kept. */
+	sourcePath?: string;
+}
+
+/** Client-backed video attachment for native `video_read` models, with an optional contact-sheet fallback preview. */
+export interface VideoReferenceContent {
+	type: "video";
+	/** Client video identifier (1..64 UTF-8 bytes) referenced by `input_video_reference` and `video_read` calls. */
+	videoId: string;
+	/** Local path or `local://` session URL where the video file is kept. */
+	sourcePath: string;
+	/** Container MIME type (e.g. `video/mp4`). */
+	mimeType: string;
+	/** Contact-sheet preview image used for UI display and fallback on models without native `video_read`. */
+	preview?: ImageContent;
+	/** Optional probed stream metadata. */
+	metadata?: {
+		durationSeconds?: number;
+		width?: number;
+		height?: number;
+		sourceFps?: number;
+		hasAudio?: boolean;
+	};
+}
+
+/** Content blocks permitted inside user, developer, and tool-result messages. */
+export type UserContentBlock = TextContent | ImageContent | AudioContent | VideoReferenceContent;
+
 export type ComputerAction =
 	| {
 			type: "click";
@@ -1215,7 +1257,49 @@ export interface ComputerToolCallMetadata {
 	pendingSafetyChecks: ComputerSafetyCheck[];
 }
 
-export type ToolCallProviderMetadata = ComputerToolCallMetadata;
+export interface VideoMetadataToolCallMetadata {
+	type: "video_metadata";
+	providerItemId: string;
+	execution: "client" | "server";
+	videoId?: string;
+	fileId?: string;
+}
+
+export interface VideoReadFrameCrop {
+	x: number;
+	y: number;
+	width: number;
+	height: number;
+}
+
+export interface VideoReadFrameSize {
+	width: number;
+	height: number;
+}
+
+export interface VideoReadFrameOptions {
+	fps: number;
+	crop?: VideoReadFrameCrop | null;
+	size?: VideoReadFrameSize | null;
+}
+
+export interface VideoReadToolCallMetadata {
+	type: "video_read";
+	providerItemId: string;
+	execution: "client" | "server";
+	videoId?: string;
+	fileId?: string;
+	startSeconds: number;
+	endSeconds: number;
+	modalities: ("frames" | "audio")[];
+	frames?: VideoReadFrameOptions | null;
+	compression?: number | null;
+}
+
+export type ToolCallProviderMetadata =
+	| ComputerToolCallMetadata
+	| VideoMetadataToolCallMetadata
+	| VideoReadToolCallMetadata;
 
 export type ComputerScreenshotRef =
 	| { type: "computer_screenshot"; image_url: string; file_id?: never }
@@ -1227,7 +1311,45 @@ export interface ComputerToolResultMetadata {
 	acknowledgedSafetyChecks: ComputerSafetyCheck[];
 }
 
-export type ToolResultProviderMetadata = ComputerToolResultMetadata;
+export interface VideoMetadataWireOutput {
+	duration_seconds: number;
+	width: number;
+	height: number;
+	source_fps?: number | null;
+	has_audio: boolean;
+}
+
+export interface VideoMetadataToolResultMetadata {
+	type: "video_metadata";
+	execution: "client" | "server";
+	output: VideoMetadataWireOutput | string;
+}
+
+export interface VideoReadFrameWireOutput {
+	timestamp_seconds: number;
+	image_url: string;
+}
+
+export interface VideoReadAudioWireOutput {
+	start_seconds: number;
+	audio_url: string;
+}
+
+export interface VideoReadMediaWireOutput {
+	frames?: VideoReadFrameWireOutput[] | null;
+	audio?: VideoReadAudioWireOutput | null;
+}
+
+export interface VideoReadToolResultMetadata {
+	type: "video_read";
+	execution: "client" | "server";
+	output: VideoReadMediaWireOutput | string;
+}
+
+export type ToolResultProviderMetadata =
+	| ComputerToolResultMetadata
+	| VideoMetadataToolResultMetadata
+	| VideoReadToolResultMetadata;
 
 export interface ToolCall {
 	type: "toolCall";
@@ -1435,7 +1557,7 @@ export interface ProviderInputTransformation {
 
 export interface UserMessage {
 	role: "user";
-	content: string | (TextContent | ImageContent)[];
+	content: string | UserContentBlock[];
 	/** Structured prompt; projected to provider content only at the request boundary. */
 	richText?: readonly RichTextPart[];
 	/** Original sender and body of a parent-agent IRC steer, for transcript presentation only. */
@@ -1459,7 +1581,7 @@ export interface UserMessage {
 
 export interface DeveloperMessage {
 	role: "developer";
-	content: string | (TextContent | ImageContent)[];
+	content: string | UserContentBlock[];
 	/** Who initiated this message for billing/attribution semantics. */
 	attribution?: MessageAttribution;
 	/** True if the message was injected by the system (e.g., auto-continue) and initiates a fresh run rather than continuing the current one. */
@@ -1678,7 +1800,7 @@ export interface ToolResultMessage<TDetails = unknown> {
 	role: "toolResult";
 	toolCallId: string;
 	toolName: string;
-	content: (TextContent | ImageContent)[]; // Supports text and images
+	content: UserContentBlock[];
 	details?: TDetails;
 	isError: boolean;
 	/** Who initiated this message for billing/attribution semantics. */

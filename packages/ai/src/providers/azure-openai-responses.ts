@@ -37,6 +37,7 @@ import {
 	applyResponsesReasoningParams,
 	buildResponsesInput,
 	getOpenAIPromptCacheKey,
+	hasResponsesVideoItems,
 	parseAzureDeploymentNameMap,
 	processResponsesStream,
 	openAIRawSseObserver,
@@ -365,8 +366,17 @@ export function buildAzureResponsesParams(
 	if (options?.include?.length) params.include = Array.from(new Set(options.include));
 
 	if (context.tools) {
+		const includeVideoRead = model.compat.supportsVideoRead === true && hasResponsesVideoItems(messages);
+		let emittedVideoRead = false;
 		const serializedTools: NonNullable<AzureOpenAIResponsesSamplingParams["tools"]> = [];
 		for (const tool of context.tools) {
+			if (tool.native?.type === "video_read") {
+				if (includeVideoRead && !emittedVideoRead) {
+					emittedVideoRead = true;
+					serializedTools.push({ type: "video_read", execution: tool.native.execution });
+				}
+				continue;
+			}
 			if (tool.native?.type === "computer") {
 				if (model.supportsComputerUse === true) {
 					serializedTools.push({ type: "computer" });

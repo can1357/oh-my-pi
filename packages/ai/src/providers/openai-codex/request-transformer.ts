@@ -59,6 +59,8 @@ export interface InputItem {
 	content?: unknown;
 	internal_chat_message_metadata_passthrough?: unknown;
 	call_id?: string | null;
+	execution?: "client" | "server" | string | null;
+	status?: string | null;
 	name?: string;
 	output?: unknown;
 	arguments?: unknown;
@@ -197,7 +199,12 @@ function filterInput(input: InputItem[] | undefined): InputItem[] | undefined {
 		.map(item =>
 			stripOpenAIResponsesInternalMetadataForReplay(
 				item,
-				item.type !== "computer_call" && item.id != null ? "drop-id" : "preserve",
+				item.type !== "computer_call" &&
+					item.type !== "video_metadata_call" &&
+					item.type !== "video_read_call" &&
+					item.id != null
+					? "drop-id"
+					: "preserve",
 			),
 		);
 }
@@ -303,6 +310,25 @@ function repairToolCallPairs(input: InputItem[]): InputItem[] {
 					type: "message",
 					role: "assistant",
 					content: `[Computer call interrupted before a screenshot was recorded; call_id=${callId}]`,
+				});
+				continue;
+			}
+			if (callKind === "video_metadata") {
+				repaired.push(item, {
+					type: "video_metadata_call_output",
+					execution: "client",
+					call_id: callId,
+					output: CODEX_INTERRUPTED_TOOL_OUTPUT,
+				});
+				continue;
+			}
+			if (callKind === "video_read") {
+				repaired.push(item, {
+					type: "video_read_call_output",
+					execution: "client",
+					call_id: callId,
+					status: "completed",
+					output: CODEX_INTERRUPTED_TOOL_OUTPUT,
 				});
 				continue;
 			}
