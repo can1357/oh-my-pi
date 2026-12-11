@@ -203,7 +203,14 @@ describe("planProgressiveShake", () => {
 		]);
 		const readRes1 = toolResult("read", multilineOutput("old-read", 60), { toolCallId: "r1" });
 		const editCall = createAssistantMessage([
-			{ type: "toolCall", id: "e1", name: "edit", arguments: { path: "src/app.ts", input: "" } },
+			{
+				type: "toolCall",
+				id: "e1",
+				name: "edit",
+				arguments: {
+					input: '@@:open "src/app.ts"\n@@:find\nold\n@@:rep\n*** Edit File: src/other.ts\n\\@@:open src/other.ts',
+				},
+			},
 		]);
 		const editRes = toolResult("edit", multilineOutput("edit-ok", 60), { toolCallId: "e1" });
 		const otherCall = createAssistantMessage([
@@ -211,7 +218,7 @@ describe("planProgressiveShake", () => {
 		]);
 		const otherRes = toolResult("read", multilineOutput("other-read", 60), { toolCallId: "r2" });
 
-		const entries = [readCall1, readRes1, editCall, editRes, otherCall, otherRes].map(messageEntry);
+		const entries = [otherCall, otherRes, readCall1, readRes1, editCall, editRes].map(messageEntry);
 		const total = entries.reduce((sum, entry) => sum + tokenizer.countMessage(entry.message), 0);
 		// Budget requires shedding just one region's worth of tokens.
 		const targetTokens = total - 300;
@@ -219,7 +226,7 @@ describe("planProgressiveShake", () => {
 
 		expect(plan.stageReached).toBe(1);
 		expect(plan.items).toHaveLength(1);
-		expect(plan.items[0].region.entry).toBe(entries[1]);
+		expect(plan.items[0].region.entry).toBe(entries[3]);
 		expect(plan.items[0].level).toBe("elide");
 		expect(plan.tokensAfter).toBeLessThanOrEqual(targetTokens);
 	});

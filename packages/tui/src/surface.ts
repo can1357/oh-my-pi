@@ -5,6 +5,8 @@
  *   settled main nodes into terminal history; a Tern terminal scrolls it.
  * - `dock`: live chrome under it (composer, status line, HUDs).
  * - `layer`: floating content (overlays, toasts, pickers, sheets).
+ * - `coverInline`: draw the current regions on a temporary native screen. The
+ *   terminal retains its inline document underneath, unchanged until uncovered.
  *
  * The program owns keyboard focus (`focus`) and finality (`settle`). Both
  * backends read the same surface; neither paints anything the program did not
@@ -20,6 +22,7 @@ export interface SurfaceTemplate {
 	readonly main?: JSXNode;
 	readonly dock?: JSXNode;
 	readonly layer?: JSXNode;
+	readonly coverInline?: Accessor<boolean>;
 }
 
 const kSettled = Symbol("pi-tui.settled");
@@ -52,6 +55,8 @@ export interface Surface {
 	readonly main: Accessor<readonly UiNode[]>;
 	readonly dock: Accessor<readonly UiNode[]>;
 	readonly layer: Accessor<readonly UiNode[]>;
+	/** Show the active regions on a screen while preserving the previous inline document. */
+	readonly coverInline?: Accessor<boolean>;
 	/** The node holding keyboard focus (an `editor`, `input`, `list`, `picker`, …), or null. */
 	readonly focused: Accessor<UiNode | null>;
 	/** Move keyboard focus (both backends draw the caret/focus ring there and route keys to it). */
@@ -69,6 +74,7 @@ export function createSurface(template: () => SurfaceTemplate): Surface {
 			main: resolveChildren(regions.main),
 			dock: resolveChildren(regions.dock),
 			layer: resolveChildren(regions.layer),
+			coverInline: regions.coverInline,
 			focused,
 			focus: node => focused.set(node),
 			dispose,

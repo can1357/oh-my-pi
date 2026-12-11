@@ -84,6 +84,11 @@ export class AtomDocument {
 		return new AtomDocument(text, atoms, markdown);
 	}
 
+	/** Whether a text edit would intersect a chip, including insertion inside its label. */
+	overlapsAtom(from: number, to: number): boolean {
+		return this.atoms.some(atom => atom.from < to && atom.to > from);
+	}
+
 	clampCursor(next: number, prev: number): number {
 		next = Math.max(0, Math.min(this.text.length, next));
 		for (const atom of this.atoms) {

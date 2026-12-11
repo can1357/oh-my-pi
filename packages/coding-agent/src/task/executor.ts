@@ -111,6 +111,7 @@ import { SKILL_PROMPT_MESSAGE_TYPE, usageContextTokens } from "../session/messag
 import type { CompletionJournal } from "../session/model-usage-journal";
 import { canArmPrewalkHandoff } from "../session/prewalk";
 import { hasConversationalHistory, SessionManager } from "../session/session-manager";
+import { remapMovePath } from "../session/move-control";
 import type { SessionStorage } from "../session/session-storage";
 import { truncateTail } from "../tools/streaming-output";
 import {
@@ -5213,6 +5214,8 @@ function restoreSubagentSettings(recipe: SubagentSettingsRecipe): Settings {
 /** Everything the lifecycle reviver of a kept-alive subagent needs, captured explicitly. */
 interface WarmReviveCapture {
 	sessionFile: string;
+	/** The launch's result publisher retains its output path until its final publication settles. */
+	driver: { publishing: boolean };
 	sessionStorage: SessionStorage;
 	spec: SubagentSessionSpec;
 	/** A per-call worker never switches models; its warm revive keeps only the exact saved model. */
@@ -5247,6 +5250,50 @@ function trackSubagentPendingCandidate(session: AgentSession, capture: WarmReviv
 
 /** Keeps `capture.settings` current with `session`'s overlay writes until the session is disposed. */
 function trackSubagentSettings(session: AgentSession, capture: WarmReviveCapture): void {
+	session.setProjectMoveScope({
+		check() {
+			if (capture.driver.publishing || capture.spec.prompt.worktree) {
+				throw new Error(
+					`Cannot freeze task ${capture.spec.prompt.id}: a task driver or retained worktree owns its paths`,
+				);
+			}
+		},
+		adopt(paths) {
+			const map = (value: string): string => remapMovePath(value, paths);
+			const { prompt: promptInputs, options } = capture.spec;
+			capture.sessionFile = map(capture.sessionFile);
+			promptInputs.cwd = map(promptInputs.cwd);
+			promptInputs.planReferencePath = map(promptInputs.planReferencePath);
+			if (promptInputs.ircRoot.sessionFile) promptInputs.ircRoot.sessionFile = map(promptInputs.ircRoot.sessionFile);
+			if (options.cwd) options.cwd = map(options.cwd);
+			if (options.contextFiles) options.contextFiles = options.contextFiles.map(f => ({ ...f, path: map(f.path) }));
+			if (options.preloadedExtensionPaths)
+				options.preloadedExtensionPaths = options.preloadedExtensionPaths.map(map);
+			if (options.preloadedCustomToolPaths)
+				options.preloadedCustomToolPaths = options.preloadedCustomToolPaths.map(t => ({ ...t, path: map(t.path) }));
+			if (options.preloadedPreparedExtensions)
+				options.preloadedPreparedExtensions = options.preloadedPreparedExtensions.map(e => ({
+					...e,
+					path: map(e.path),
+					resolvedPath: map(e.resolvedPath),
+				}));
+			if (options.skills)
+				options.skills = options.skills.map(s => ({
+					...s,
+					filePath: map(s.filePath),
+					baseDir: map(s.baseDir),
+					containRoot: s.containRoot && map(s.containRoot),
+					pluginRoot: s.pluginRoot && map(s.pluginRoot),
+				}));
+			if (options.rules) options.rules = options.rules.map(r => ({ ...r, path: map(r.path) }));
+			if (options.workspaceTree)
+				options.workspaceTree = {
+					...options.workspaceTree,
+					rootPath: map(options.workspaceTree.rootPath),
+					agentsMdFiles: options.workspaceTree.agentsMdFiles.map(map),
+				};
+		},
+	});
 	const parent = capture.settings.parent;
 	session.addDisposer(() => {
 		capture.settings = captureSubagentSettings(parent, session.settings);
@@ -5534,6 +5581,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 
 	// Set up artifact paths and write input file upfront if artifacts dir provided
 	let subtaskSessionFile: string | undefined;
+	const driver = { publishing: true };
 	if (options.artifactsDir) {
 		subtaskSessionFile = path.join(options.artifactsDir, `${id}.jsonl`);
 	}
@@ -6283,6 +6331,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 			if (sessionFile !== null) {
 				const reviveCapture: WarmReviveCapture = {
 					sessionFile,
+					driver,
 					sessionStorage: sessionManager.getStorage(),
 					spec: sessionSpec,
 					perCallModel: perCallModelGrants !== undefined,
@@ -6329,6 +6378,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 				// Blocks as sent; the session appends a newer session_init whenever a model call's base changes.
 				systemPrompt: session.agent.state.systemPrompt,
 				task,
+				context: sessionSpec.prompt.context || undefined,
 				tools: persistedSubagentTools,
 				mountedTools: session.getMountedToolCommandNames(),
 				agent: agent.name,
@@ -6663,6 +6713,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 		if (!done.refused) AgentRegistry.global().setHistory(id, { outputPath: result.outputPath });
 		return result;
 	} finally {
+		driver.publishing = false;
 		const fallbackStatus: SubagentRunEnd =
 			signal?.aborted || runAborted || monitor.progress.status === "aborted" ? "aborted" : "failed";
 		lifecycle?.emitFallbackSettled(fallbackStatus, monitor.progress.description);
