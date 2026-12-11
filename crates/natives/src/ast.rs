@@ -15,7 +15,11 @@ use omp_ast::{
 use omp_vfs::Fs;
 use omp_xfs::{glob::Selector, walk::WalkError};
 
-use crate::{shell::vfs::ShellFilesystem, task};
+use crate::{
+	git_tree_fs::GitTreeTarget,
+	shell::vfs::{ShellFilesystem, resolve_search_fs},
+	task,
+};
 
 const DEFAULT_FIND_LIMIT: u32 = 50;
 
@@ -92,6 +96,9 @@ pub struct AstFindOptions<'env> {
 	/// Filesystem candidates are resolved, walked, and read through (native
 	/// when absent).
 	pub filesystem:   Option<ShellFilesystem>,
+	/// Read-only git tree target (`repoRoot` + `rev`) used instead of host or
+	/// shell filesystems when searching historical revisions.
+	pub git_tree:     Option<GitTreeTarget>,
 }
 
 /// One ast-grep match with source range and optional meta-variables.
@@ -466,9 +473,10 @@ pub fn ast_grep<'env>(
 		signal,
 		timeout_ms,
 		filesystem,
+		git_tree,
 	} = options;
 
-	let fs = ShellFilesystem::resolve(filesystem);
+	let fs = resolve_search_fs(filesystem, git_tree)?;
 	let ct = task::CancelToken::new(timeout_ms, signal);
 	let page = page(offset, limit);
 

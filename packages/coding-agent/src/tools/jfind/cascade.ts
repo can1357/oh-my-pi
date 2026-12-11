@@ -19,10 +19,12 @@
  */
 import * as path from "node:path";
 import type { Judge, JudgmentResult, NoulQuestion } from "@oh-my-pi/pi-ai";
+import { VcsTreeNodeKind } from "@oh-my-pi/pi-natives";
 import type { FindCoverage, FindHit, FindLexicalMatch, FindStats, FindTimeout } from "../details/find";
 import { formatBytes, untilAborted } from "@oh-my-pi/pi-utils";
 import { ToolError } from "../tool-errors";
 import type { InternalUrlFilesystem } from "../../internal-urls/url-filesystem";
+import { type ResolvedGitRev, toRepoRelPath } from "../git-rev";
 import { type SpotlightClient, SpotlightError } from "../../spotlight/client";
 import type { SpotlightThinking } from "../../spotlight/types";
 import { throwIfAborted } from "../tool-errors";
@@ -41,7 +43,7 @@ import {
 	spotlightNameCount,
 	spotlightNames,
 } from "./questions";
-import { lines, readText, ReadTextError, takeChars } from "./text";
+import { lines, readText, ReadTextError, type ReadTextSource, takeChars } from "./text";
 import { type FileEntry, listFiles, type SearchRoot } from "./tree";
 
 /** Requests in flight per dispatched phase. */
@@ -109,7 +111,9 @@ export interface CascadeRanking {
 export interface CascadeOptions {
 	root: SearchRoot;
 	/** Filesystem the root is listed, scanned, and read through: host paths and internal URLs alike. */
-	filesystem: InternalUrlFilesystem;
+	filesystem?: InternalUrlFilesystem;
+	/** Resolved git revision when searching historical tree objects. */
+	gitRev?: ResolvedGitRev;
 	query: string;
 	/** Caller-supplied lexical keywords, added to those derived from the query. */
 	extraKeywords: readonly string[];
@@ -300,19 +304,44 @@ class Cascade {
 	}
 
 	async run(): Promise<CascadeResult> {
-		const { root, filesystem, query, includeHidden, onProgress } = this.#options;
+		const { root, filesystem, gitRev, query, includeHidden, onProgress } = this.#options;
 		const signal = this.#signal;
 		const keywords = deriveKeywords(query, this.#options.extraKeywords);
 		const singleFile = root.type === "file";
 
 		if (!singleFile) onProgress?.("lexical scan");
-		const native = filesystem.shellFilesystem();
+		const native = gitRev ? undefined : filesystem?.shellFilesystem();
+		const textSource: ReadTextSource = gitRev
+			? {
+					async readPrefix(targetPath: string, maxBytes: number) {
+						const rel = toRepoRelPath(gitRev.repoRoot, targetPath);
+						const resolved = await gitRev.resolveTreePath(rel);
+						if (resolved.info.kind !== VcsTreeNodeKind.Blob) {
+							throw new Error(`Path is not a regular file at git revision ${gitRev.rev}: ${rel || "."}`);
+						}
+						const MAX_GIT_BLOB_READ_BYTES = 32 * 1024 * 1024;
+						if (resolved.info.size > MAX_GIT_BLOB_READ_BYTES) {
+							throw new Error(
+								`File '${resolved.rel}' at revision ${gitRev.rev} is ${resolved.info.size} bytes, exceeding the ${MAX_GIT_BLOB_READ_BYTES} byte read limit.`,
+							);
+						}
+						const blob = await gitRev.repo.readTreeBlob(gitRev.commitSha, resolved.rel, maxBytes, signal);
+						return blob.data;
+					},
+				}
+			: filesystem!;
 		const [entries, index] = await Promise.all([
-			listFiles(root, { includeHidden, filesystem: native, signal }),
+			listFiles(root, { includeHidden, filesystem: native, gitTree: gitRev?.gitTree, signal }),
 			// A named file's lexical rank cannot reject it; scoring needs no index either.
 			singleFile
 				? Promise.resolve(undefined)
-				: grepIndex(root.path, keywords, { includeHidden, filesystem: native, signal, timeoutMs: SCAN_TIMEOUT_MS }),
+				: grepIndex(root.path, keywords, {
+						includeHidden,
+						filesystem: native,
+						gitTree: gitRev?.gitTree,
+						signal,
+						timeoutMs: SCAN_TIMEOUT_MS,
+					}),
 		]);
 		this.stats.listed = entries.length;
 		const weights = index ? idf(index) : keywords.map(() => 1);
@@ -387,7 +416,7 @@ class Cascade {
 			selected.map(async (node): Promise<FilePlan | undefined> => {
 				const entry = entries[node]!;
 				try {
-					const read = await readText(filesystem, entry.path, singleFile ? FILE_BYTES : READ_LIMIT);
+					const read = await readText(textSource, entry.path, singleFile ? FILE_BYTES : READ_LIMIT);
 					if (singleFile && read.truncated) {
 						throw new ToolError(
 							`find cannot judge the whole explicit file: exceeds the ${formatBytes(FILE_BYTES)} read limit`,
@@ -415,6 +444,8 @@ class Cascade {
 				}
 			}),
 		);
+		if (this.#options.signal?.aborted) throwIfAborted(this.#options.signal);
+		if (signal?.aborted) deadlineHit = true;
 		const files = plans.filter((plan): plan is FilePlan => plan !== undefined);
 
 		// Wave 2: sketch routing over mixed-file cards; a named file verifies every window.

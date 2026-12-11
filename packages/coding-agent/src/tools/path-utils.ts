@@ -630,11 +630,25 @@ export function hasGlobPathChars(filePath: string): boolean {
 
 type PathEntrySplitter = (item: string) => { basePath: string };
 
-async function delimitedPathPartResolves(entry: string, cwd: string, splitter: PathEntrySplitter): Promise<boolean> {
+async function delimitedPathPartResolves(
+	entry: string,
+	cwd: string,
+	splitter: PathEntrySplitter,
+	statFs?: SearchScopeStatFs,
+): Promise<boolean> {
 	if (isInternalUrlPath(entry)) return true;
 	const peeled = splitPathAndSel(entry).path;
 	const { basePath } = splitter(peeled);
 	const absoluteBasePath = resolveToCwd(basePath, cwd);
+	if (statFs) {
+		try {
+			await statFs.stat(absoluteBasePath);
+			return true;
+		} catch (err) {
+			if ((err instanceof UrlFsError && err.code === "ENOENT") || hasFsCode(err, "ENAMETOOLONG")) return false;
+			throw err;
+		}
+	}
 	try {
 		await fs.promises.stat(absoluteBasePath);
 		return true;
@@ -662,6 +676,7 @@ async function tryDelimitedPathSplit(
 	splitter: PathEntrySplitter,
 	mode: DelimitedPathSplitMode,
 	requirement: DelimitedResolveRequirement,
+	statFs?: SearchScopeStatFs,
 ): Promise<string[] | null> {
 	const rawParts = splitTopLevelDelimitedPath(entry, mode);
 	if (rawParts.length < 2) return null;
@@ -682,7 +697,7 @@ async function tryDelimitedPathSplit(
 	}
 
 	if (requirement !== "none") {
-		const resolved = await Promise.all(parts.map(part => delimitedPathPartResolves(part, cwd, splitter)));
+		const resolved = await Promise.all(parts.map(part => delimitedPathPartResolves(part, cwd, splitter, statFs)));
 		const valid = requirement === "all" ? resolved.every(Boolean) : resolved.some(Boolean);
 		if (!valid) return null;
 	}
@@ -737,6 +752,21 @@ async function internalUrlEntryResolves(entry: string, filesystem: InternalUrlFi
 	return probeInternalUrlTarget(peeledUrl, filesystem);
 }
 
+async function probeStatFsLiteralExists(
+	filePath: string,
+	cwd: string,
+	statFs: SearchScopeStatFs,
+): Promise<"exists" | "missing"> {
+	try {
+		await statFs.stat(resolveToCwd(filePath, cwd));
+		return "exists";
+	} catch (err) {
+		const code = err instanceof UrlFsError ? err.code : (err as NodeJS.ErrnoException | null)?.code;
+		if (code === "ENOENT" || code === "ENOTDIR" || code === "ENAMETOOLONG") return "missing";
+		throw err;
+	}
+}
+
 export async function splitDelimitedPathEntry(
 	entry: string,
 	cwd: string,
@@ -752,6 +782,8 @@ export async function splitDelimitedPathEntry(
 		 * URL cannot select an extra file.
 		 */
 		mixedLocalPaths?: InternalUrlFilesystem;
+		/** When provided, probe existence against this stat filesystem instead of host disk. */
+		statFs?: SearchScopeStatFs;
 	} = {},
 ): Promise<string[] | null> {
 	const normalizedEntry = normalizePathLikeInput(entry);
@@ -797,25 +829,30 @@ export async function splitDelimitedPathEntry(
 	// (`a;b:1-2`, `a b:1-2`). Preserve the raw entry whenever the full literal
 	// resolves — or is only ambiguous — so downstream literal-preferring
 	// splitters see it before delimiter expansion peels or splits (issue #4618).
-	if ((await probeLiteralPathExists(normalizedEntry, cwd)) !== "missing") return null;
+	const probeLiteral = (target: string) =>
+		options.statFs ? probeStatFsLiteralExists(target, cwd, options.statFs) : probeLiteralPathExists(target, cwd);
+	if ((await probeLiteral(normalizedEntry)) !== "missing") return null;
 	const selectorSplit = splitPathAndSel(normalizedEntry);
 	const peeledEntry = selectorSplit.path;
 	// A range may instead target a literal file whose name combines delimiters
 	// with glob syntax (`a;b[1].md:1-2`). Check the exact peeled path before the
 	// search splitter interprets those characters and semicolon fan-out wins.
-	if (selectorSplit.sel !== undefined && (await probeLiteralPathExists(peeledEntry, cwd)) !== "missing") return null;
+	if (selectorSplit.sel !== undefined && (await probeLiteral(peeledEntry)) !== "missing") return null;
 	// `a:1-30,:-30` may name a literal `a:1-30,` with a tail selector instead of `a` with a list.
 	const unfoldedPath = splitPathAndSel(normalizedEntry, { foldListColons: false }).path;
-	if (unfoldedPath !== peeledEntry && (await probeLiteralPathExists(unfoldedPath, cwd)) !== "missing") return null;
-	if (!hasGlobPathChars(peeledEntry) && (await delimitedPathPartResolves(normalizedEntry, cwd, splitter))) {
+	if (unfoldedPath !== peeledEntry && (await probeLiteral(unfoldedPath)) !== "missing") return null;
+	if (
+		!hasGlobPathChars(peeledEntry) &&
+		(await delimitedPathPartResolves(normalizedEntry, cwd, splitter, options.statFs))
+	) {
 		return null;
 	}
 
 	return (
-		(await tryDelimitedPathSplit(normalizedEntry, cwd, splitter, "semicolon", "none")) ??
-		(await tryDelimitedPathSplit(normalizedEntry, cwd, splitter, "comma", "some")) ??
-		(await tryDelimitedPathSplit(normalizedEntry, cwd, splitter, "whitespace", "all")) ??
-		(await tryDelimitedPathSplit(normalizedEntry, cwd, splitter, "mixed", "all"))
+		(await tryDelimitedPathSplit(normalizedEntry, cwd, splitter, "semicolon", "none", options.statFs)) ??
+		(await tryDelimitedPathSplit(normalizedEntry, cwd, splitter, "comma", "some", options.statFs)) ??
+		(await tryDelimitedPathSplit(normalizedEntry, cwd, splitter, "whitespace", "all", options.statFs)) ??
+		(await tryDelimitedPathSplit(normalizedEntry, cwd, splitter, "mixed", "all", options.statFs))
 	);
 }
 
@@ -860,6 +897,7 @@ export async function expandDelimitedPathEntries(
 		splitter?: PathEntrySplitter;
 		exclusionParts?: boolean;
 		mixedLocalPaths?: InternalUrlFilesystem;
+		statFs?: SearchScopeStatFs;
 	} = {},
 ): Promise<string[]> {
 	const expanded: string[] = [];
@@ -992,10 +1030,18 @@ function isBareSearchGlob(raw: string, parsed: ParsedSearchPath): boolean {
  * without this, `[id]` is parsed as a glob character class and silently
  * matches nothing.
  */
-export async function parseSearchPathPreferringLiteral(filePath: string, cwd: string): Promise<ParsedSearchPath> {
+export async function parseSearchPathPreferringLiteral(
+	filePath: string,
+	cwd: string,
+	statFs?: SearchScopeStatFs,
+): Promise<ParsedSearchPath> {
 	if (!hasGlobPathChars(filePath) || isInternalUrlPath(filePath)) return parseSearchPath(filePath);
 	try {
-		await fs.promises.stat(resolveToCwd(filePath, cwd));
+		if (statFs) {
+			await statFs.stat(resolveToCwd(filePath, cwd));
+		} else {
+			await fs.promises.stat(resolveToCwd(filePath, cwd));
+		}
 		return { basePath: normalizePathSeparators(filePath) };
 	} catch {
 		return parseSearchPath(filePath);
@@ -1112,7 +1158,7 @@ function toScopeDisplay(items: string[], cwd: string): string {
 async function resolveSearchPathItems(
 	pathItems: string[],
 	cwd: string,
-	filesystem: InternalUrlFilesystem,
+	filesystem: SearchScopeStatFs,
 	suffixGlob?: string,
 	fanOutFileItems = false,
 ): Promise<ResolvedMultiSearchPath | undefined> {
@@ -1123,7 +1169,7 @@ async function resolveSearchPathItems(
 	const router = InternalUrlRouter.instance();
 	const parsedItems = await Promise.all(
 		pathItems.map(async item => {
-			const parsedPath = await parseSearchPathPreferringLiteral(item, cwd);
+			const parsedPath = await parseSearchPathPreferringLiteral(item, cwd, filesystem);
 			const absoluteBasePath = resolveSearchBase(parsedPath.basePath, cwd);
 			const { type } = await filesystem.stat(absoluteBasePath);
 			return { raw: item, parsedPath, absoluteBasePath, type, isUrl: router.canHandle(absoluteBasePath) };
@@ -1199,7 +1245,7 @@ async function resolveSearchPathItems(
 export async function resolveExplicitSearchPaths(
 	pathItems: string[],
 	cwd: string,
-	filesystem: InternalUrlFilesystem,
+	filesystem: SearchScopeStatFs,
 	suffixGlob?: string,
 	fanOutFileItems = false,
 ): Promise<ResolvedMultiSearchPath | undefined> {
@@ -1274,7 +1320,7 @@ export async function partitionExistingPaths(
 	items: string[],
 	cwd: string,
 	splitter: (item: string) => { basePath: string },
-	filesystem: InternalUrlFilesystem,
+	filesystem: SearchScopeStatFs,
 ): Promise<PartitionedPaths> {
 	const settled = await Promise.all(
 		items.map(async item => {
@@ -1422,14 +1468,18 @@ export interface ResolvedExternalSearchUrl {
 	immutable?: boolean;
 }
 
+/** Minimal stat contract needed by search scope resolution and path partitioning. */
+export interface SearchScopeStatFs {
+	stat(target: string): Promise<{ type: "file" | "directory" | "other"; size: number }>;
+}
+
 export interface ToolScopeOptions {
 	rawPaths: string[];
 	cwd: string;
 	/** Verb used in the "Cannot {action} …" errors for unreachable internal URLs and external URLs. */
 	internalUrlAction: string;
 	/** Filesystem every scope path resolves through; the native search must get its `shellFilesystem()`. */
-	filesystem: InternalUrlFilesystem;
-	/** Collect absolute paths of immutable external materializations. */
+	filesystem: SearchScopeStatFs;
 	trackImmutableSources?: boolean;
 	/** Refuse internal URLs whose files tools may not write ({@link InternalUrlRouter.fileWritable}); rewrite tools. */
 	fileWritableOnly?: boolean;
@@ -1485,7 +1535,7 @@ export async function resolveToolSearchScope(opts: ToolScopeOptions): Promise<To
 	if (normalizedRawPaths.some(rawPath => rawPath.length === 0)) {
 		throw new ToolError("Search scope entries must be non-empty paths or globs");
 	}
-	const rawPaths = await expandDelimitedPathEntries(normalizedRawPaths, cwd);
+	const rawPaths = await expandDelimitedPathEntries(normalizedRawPaths, cwd, { statFs: opts.filesystem });
 	if (rawPaths.some(rawPath => rawPath.length === 0)) {
 		throw new ToolError("Search scope entries must be non-empty paths or globs");
 	}
@@ -1506,9 +1556,9 @@ export async function resolveToolSearchScope(opts: ToolScopeOptions): Promise<To
 			// (any other stat error means the path exists — let the local
 			// pipeline surface it).
 			try {
-				await fs.promises.stat(resolveToCwd(rawPath, cwd));
+				await opts.filesystem.stat(resolveToCwd(rawPath, cwd));
 			} catch (err) {
-				externalUrl = isEnoent(err) || isEnotdir(err);
+				externalUrl = isEnoent(err) || isEnotdir(err) || (err instanceof UrlFsError && err.code === "ENOENT");
 			}
 		}
 		if (externalUrl) {
@@ -1558,7 +1608,7 @@ export async function resolveToolSearchScope(opts: ToolScopeOptions): Promise<To
 	let multiTargets: ResolvedSearchTarget[] | undefined;
 	let exactFilePaths: string[] | undefined;
 	if (effectivePaths.length === 1) {
-		const parsedPath = await parseSearchPathPreferringLiteral(effectivePaths[0] ?? ".", cwd);
+		const parsedPath = await parseSearchPathPreferringLiteral(effectivePaths[0] ?? ".", cwd, opts.filesystem);
 		searchPath = resolveSearchBase(parsedPath.basePath, cwd);
 		globFilter = parsedPath.glob;
 		bareGlob = isBareSearchGlob(effectivePaths[0]!, parsedPath);

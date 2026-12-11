@@ -19,7 +19,11 @@ use napi::{
 };
 use napi_derive::napi;
 
-use crate::{shell::vfs::ShellFilesystem, task};
+use crate::{
+	git_tree_fs::GitTreeTarget,
+	shell::vfs::{ShellFilesystem, resolve_search_fs},
+	task,
+};
 
 /// Resolved filesystem entry kind for glob filters and match metadata.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -102,6 +106,9 @@ pub struct GlobOptions<'env> {
 	/// Filesystem the search root is resolved and walked through (native when
 	/// absent).
 	pub filesystem:           Option<ShellFilesystem>,
+	/// Read-only git tree target (`repoRoot` + `rev`) used instead of host or
+	/// shell filesystems when globbing historical revisions.
+	pub git_tree:             Option<GitTreeTarget>,
 }
 
 /// Result payload returned by a glob operation.
@@ -162,9 +169,10 @@ pub fn glob<'env>(
 		timeout_ms,
 		signal,
 		filesystem,
+		git_tree,
 	} = options;
 
-	let filesystem = ShellFilesystem::resolve(filesystem);
+	let filesystem = resolve_search_fs(filesystem, git_tree)?;
 	let opts = omp_xfs::glob::GlobOptions {
 		pattern,
 		recursive: recursive.unwrap_or(true),
