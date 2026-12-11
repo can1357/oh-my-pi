@@ -2753,8 +2753,11 @@ export class SessionAdvisors {
 					incomingTokens,
 			);
 		const contextTokens = contextTokensFor(advisorModel);
+		// A mid-review pass adds no incoming delta, so the local floor alone must not
+		// fire it: the provider anchor has to clear the threshold by itself.
+		const dueTokens = phase === "mid_turn" && incomingTokens === 0 ? providerContextTokens : contextTokens;
 
-		if (!shouldCompact(contextTokens, contextWindow, compactionSettings)) {
+		if (!shouldCompact(dueTokens, contextWindow, compactionSettings)) {
 			return false;
 		}
 

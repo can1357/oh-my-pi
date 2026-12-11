@@ -46,6 +46,7 @@
 
 - `find` keeps source indentation in unranked keyword matches. In Tern, selecting a fallback snippet copies its tabs as tabs, even when semantic search is unavailable.
 - `--from-codex` imports sessions whose rollouts Codex has compressed (`.jsonl.zst`) instead of failing to read them
+- Fixed compaction advisor aborting with input=0 during auto-shake: mid-review compaction no longer fires on the local floor alone ([#22478](https://github.com/can1357/oh-my-pi/issues/22478))
 - The auto-compaction row shows as soon as compaction starts instead of after its first pass, and auto-shake on a long session that was compacted before no longer freezes the terminal for a second before your prompt is sent.
 - Local text prediction no longer crashes while compiling Metal shaders on macOS 27.
 - In Tern, ⌫ at the start of a `?`, `!` or `$` draft removes its btw, bash or python chip instead of doing nothing
