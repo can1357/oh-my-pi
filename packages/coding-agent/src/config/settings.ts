@@ -857,8 +857,8 @@ export class Settings {
 	readonly warnState: WarnState = { invalid: new Map(), items: new Map() };
 	/** Change listeners bucketed by the `slot` of the setting they observe ({@link onEffectiveChange}). */
 	#changeListeners: (Set<SettingChangeListener> | undefined)[] = [];
-	/** Forwarders of every change into live {@link overlay} children. */
-	#childForwarders = new Set<SettingChangeListener>();
+	/** Listeners of every setting's changes, registered or not yet ({@link onAnyEffectiveChange}, {@link overlay} forwarders). */
+	#anyChangeListeners = new Set<SettingChangeListener>();
 	/** Instance this overlay reads through to ({@link overlay}); overlays never persist or write back. */
 	#parent: Settings | undefined;
 	/** A subagent-derived view inherits its parent's grant authority; host-created overlays do not. */
@@ -1088,12 +1088,12 @@ export class Settings {
 		const forward: SettingChangeListener = setting => {
 			const target = ref.deref();
 			if (!target) {
-				this.#childForwarders.delete(forward);
+				this.#anyChangeListeners.delete(forward);
 				return;
 			}
 			target.#applyParentChange(setting);
 		};
-		this.#childForwarders.add(forward);
+		this.#anyChangeListeners.add(forward);
 		return child;
 	}
 
@@ -1526,11 +1526,11 @@ export class Settings {
 		if (!Object.is(setting.get(this), prev)) this.#notifyChange(setting);
 	}
 
-	/** Runs the listeners observing `setting`, then forwards the change to overlay children. */
+	/** Runs the listeners observing `setting`, then those observing every setting (overlay children included). */
 	#notifyChange(setting: AnySetting): void {
 		const listeners = this.#changeListeners[setting.slot];
 		if (listeners) runChangeListeners(listeners, setting);
-		if (this.#childForwarders.size > 0) runChangeListeners(this.#childForwarders, setting);
+		if (this.#anyChangeListeners.size > 0) runChangeListeners(this.#anyChangeListeners, setting);
 	}
 
 	/**
@@ -1542,6 +1542,17 @@ export class Settings {
 		for (const source of sources) (this.#changeListeners[source.slot] ??= new Set()).add(listener);
 		return () => {
 			for (const source of sources) this.#changeListeners[source.slot]?.delete(listener);
+		};
+	}
+
+	/**
+	 * Calls `listener` synchronously whenever any setting's effective value changes in this
+	 * instance, including settings registered after the call. Returns the unsubscribe.
+	 */
+	onAnyEffectiveChange(listener: SettingChangeListener): () => void {
+		this.#anyChangeListeners.add(listener);
+		return () => {
+			this.#anyChangeListeners.delete(listener);
 		};
 	}
 
