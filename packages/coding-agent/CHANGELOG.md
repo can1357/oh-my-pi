@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- `omp -p --mode json --output-schema` now reports its result as an `output_schema_result` event, the same JSON text mode prints, including a result the model sent in sections.
+
 ## [19.5.1] - 2026-12-11
 
 ### Added

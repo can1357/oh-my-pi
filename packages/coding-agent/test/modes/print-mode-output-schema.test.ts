@@ -31,7 +31,16 @@ const SECTIONS_SCHEMA = {
 interface PrintedEvent {
 	type?: unknown;
 	toolName?: string;
+	data?: unknown;
 	result?: { details?: { data?: unknown } };
+}
+
+function printedEvents(stdout: string[]): PrintedEvent[] {
+	return stdout
+		.join("")
+		.split("\n")
+		.filter(line => line.length > 0)
+		.map((line): PrintedEvent => JSON.parse(line));
 }
 
 const FORCED_YIELD: ToolChoice = { type: "function", name: "yield" };
@@ -142,19 +151,32 @@ describe("print mode with an output schema", () => {
 	}
 
 	it.each([
-		["a valid result", { answer: "42" }, 0],
-		["strict data that never fits", { other: 1 }, 4],
-	])("streams only events in json mode and exits by the yield for %s", async (_name, data, code) => {
+		["a valid result", { answer: "42" }, 0, [{ type: "output_schema_result", data: { answer: "42" } }]],
+		["strict data that never fits", { other: 1 }, 4, []],
+	])("streams only events in json mode and exits by the yield for %s", async (_name, data, code, results) => {
 		const mock = createMockModel({ handler: () => yieldCall(data) });
 		expect(await run(mock, { mode: "json" })).toBe(code);
-		const events = stdout
-			.join("")
-			.split("\n")
-			.filter(line => line.length > 0)
-			.map((line): PrintedEvent => JSON.parse(line));
+		const events = printedEvents(stdout);
 		expect(events.every(event => typeof event.type === "string")).toBe(true);
 		const yielded = events.findLast(event => event.type === "tool_execution_end" && event.toolName === "yield");
 		expect(yielded?.result?.details?.data).toEqual(data);
+		expect(events.filter(event => event.type === "output_schema_result")).toEqual(results);
+	});
+
+	it("reports a result sent in sections as one assembled event in json mode", async () => {
+		const mock = createMockModel({
+			responses: [
+				yieldSection("a", "1"),
+				prose("section a sent"),
+				yieldSection("b", "2"),
+				yieldRaw({ type: "result" }),
+			],
+		});
+		expect(await run(mock, { mode: "json", schema: SECTIONS_SCHEMA })).toBe(0);
+		const events = printedEvents(stdout);
+		expect(events.filter(event => event.type === "output_schema_result")).toEqual([
+			{ type: "output_schema_result", data: { a: "1", b: "2" } },
+		]);
 	});
 
 	it.each([
