@@ -1439,15 +1439,19 @@ Mistral AI provides access to Mistral, Codestral, Devstral, Ministral, and Pixtr
 - **Host Matching**: Host URL marker matching checks for `mistral.ai` (`packages/catalog/src/hosts.ts`: `mistral`).
 
 ## Modular (`modular`)
+
 Modular Cloud serves open models on an OpenAI-compatible API at `https://api.modular.com/v1`. Requests use the OpenAI Chat Completions transport (`openai-completions`).
 
 ### Special casings
+
 - **Thinking wire format**: `packages/catalog/src/compat/rules/providers/modular.kdl` uses OpenRouter's `reasoning` object for the whole provider (`thinking-format "openrouter"`), which the API accepts for every model, so a model models.dev adds later needs no rule of its own: on sends `reasoning.effort`, off sends `reasoning.enabled: false`. Two per-model overrides, as measured against the API: MiniMax M3.1 Flash takes a nested `reasoning.effort` (low through max) and always thinks, so it uses `thinking-requires-effort`. MiniMax M3 and Gemma 4 31B switch reasoning with `reasoning.enabled` and ignore effort, so they are toggle-only, with `enabled: true` sent through `when-thinking` extra-body.
 
 ### Auth & usage
+
 - **API Key Login**: `packages/catalog/src/compat/rules/auth/modular.kdl` declares a `login "api-key"` rule pointing at the Modular Console and validates the key against `https://api.modular.com/v1/models`. Environment key: `MODULAR_API_KEY`.
 
 ### Catalog model handling
+
 - **Catalog-only**: the models.dev `modular` entry (`openAiCompletionsDescriptor` in `packages/catalog/src/provider-models/openai-compat.ts`) supplies models, prices, and limits, and receives additive models.dev updates at runtime. There is no `/v1/models` discovery: that endpoint returns only ids, and it also lists models that are not sold on the shared endpoint yet.
 
 ## Moonshot (`moonshot`)
@@ -2566,6 +2570,7 @@ Provider-specific overrides in `packages/catalog/src/compat/rules/providers/zhip
 ## Scaleway (`scaleway`)
 
 ### Special casings
+
 - Chat discovery uses `openai-completions` at `https://api.scaleway.ai/v1` (fr-par serverless Generative APIs). `/v1/models` returns bare ids with no capability metadata, so the documented catalog is an authored seed in `packages/catalog/src/compat/rules/providers/scaleway.kdl` (`bundle="always" precedence="seed"`): it is the bundle in every regeneration and the reference live rows merge names, modalities, prices, and limits from. Discovery is authoritative (`dynamic-models-authoritative`), so a successful fetch prunes retired rows (`glm-5.2` routes to `glm-5.3` after 2026-11-16), and `skip-cross-provider-reference-fills` keeps same-id rows on other hosts (zai serves `glm-5.3` at 1M/131k) out of the bundle.
 - The roster interleaves non-chat SKUs (transcription `whisper-`, embeddings `qwen3-embedding-`/`bge-`, OCR `lightonocr-`); exclusion prefixes in `runtime/behavior.kdl` keep them out of the chat model list. `gpt-oss-120b` is excluded too: Scaleway's Chat Completions route does not support its tool calling (Scaleway recommends the Responses API for it).
 - Reasoning traces stream back on the message `reasoning` field; the shared OpenAI-completions transport already parses both shapes. Verified wire quirk: `glm-5.3` at effort `low` genuinely emits no reasoning trace on Scaleway — a serving behavior, not a parsing gap.
@@ -2573,9 +2578,11 @@ Provider-specific overrides in `packages/catalog/src/compat/rules/providers/zhip
 - Prices are EUR/Mtok list rates converted at the 2026-10-21 ECB reference rate (1 EUR = 1.1234 USD); cache rates Scaleway does not publish surface as `0`. Context and output caps read the documented "k" as 1,000 tokens so a serverless cap is never overstated (`glm-5.3`: 256,000 / 16,000).
 
 ### Auth & usage
+
 - Login kind `api-key` is declared in `packages/catalog/src/compat/rules/auth/scaleway.kdl`. Environment keys: `SCW_SECRET_KEY`, then legacy `SCW_API_KEY`. Validation uses `models-endpoint`: `/v1/models` answers 401 without a bearer key and 403 to a rejected one (verified 2026-10-21), so the probe rejects bad keys and bills nothing.
 
 ### Catalog model handling
+
 - **Provider entry (`scaleway`)**: `packages/catalog/src/compat/rules/providers/scaleway.kdl` declares default model `glm-5.3`. Environment keys: `SCW_SECRET_KEY`, then `SCW_API_KEY`.
 - **Thinking controls**: every reasoning card documents `none` as its off value, so thinking-off sends `reasoning_effort: "none"`; omitting the field falls back to the server default (`medium`) and keeps reasoning on. GLM 5.3/5.2 diverge from the lineage glob in `classes/glm.kdl` (thinking cannot be disabled): exact-id `priority=20` residues outrank it so the Scaleway cards keep their `none` tier. Qwen 3.8 keeps its native `xhigh` tier; Mistral Medium 3.5 documents `high` only (its server default `medium` is not a valid tier, so the omp default pins `high`). Ladders are cascade rules, not seed thinking, so bare discovered rows without a bundled reference still get them.
 - **Modalities**: image input follows Scaleway's model table: DeepSeek V4.1 Flash, Qwen 3.8/3.6/3.5, Gemma 4, Mistral Medium 3.5, and Mistral Small 3.2 take images; GLM, DeepSeek V4 Flash 0731, Qwen3 235B Instruct, and Llama 3.3 are text-only.
@@ -2628,7 +2635,7 @@ Provider-specific overrides in `packages/catalog/src/compat/rules/providers/zhip
 
 - **Provider entry (`subq`)**: `packages/catalog/src/compat/rules/providers/subq.kdl` declares default model `subq-savant-1.4`. Environment keys: `SUBQ_API_KEY`.
 - **Authored seeds**: `subq-savant-1.4`, `subq-savant-latest`, `subq-snap-1.3`, `subq-snap-latest`; bundle policy `always`. Snap rows carry no output budget because decisions return typed answers, not completion tokens.
-- **Discovery**: `GET /v1/models` lists the key-scoped roster. `api-routes provider="subq"` in `runtime/behavior.kdl` sends `subq-snap-*` to `subq-systemone`; a successful keyed fetch is authoritative. A configured `providers.subq.baseUrl` moves discovery and every row, with Snap rooted beside the chat endpoint's `/v1`.
+- **Discovery**: `GET /v1/models` lists the key-scoped roster. `api-routes provider="subq"` in `runtime/behavior.kdl` sends `subq-snap-*` to `subq-systemone`; a successful keyed fetch is authoritative for the APIs it covers. A configured `providers.subq.baseUrl` with no provider-level `api` is provider-wide: it moves discovery and every row, with Snap rooted beside the chat endpoint's `/v1`. A provider-level `api: openai-completions` scopes the override to chat only — discovery and Savant rows move to the proxy, while Snap rows keep the native endpoint and stay in the roster even when the proxy lists only chat models (and the reverse for `api: subq-systemone`).
 - Runtime manager: `subqModelManagerOptions` in `packages/catalog/src/provider-models/special.ts`.
 
 ## TypeSafe (`typesafe`)
