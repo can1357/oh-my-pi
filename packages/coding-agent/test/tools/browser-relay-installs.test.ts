@@ -284,6 +284,41 @@ describe("Chrome native host install", () => {
 			expect(await launcher.exited).toBe(0);
 		},
 	);
+
+	it.skipIf(process.platform === "win32")(
+		"names the stable launcher omp was started through, not the versioned install that upgrades prune",
+		async () => {
+			const keg = home.join("Cellar", "omp", "1.0", "bin", "omp");
+			const launcher = home.join("bin", "omp");
+			for (const file of [keg, launcher]) {
+				await Bun.write(file, "#!/bin/sh\n");
+				await fs.chmod(file, 0o755);
+			}
+			const execPath = Object.getOwnPropertyDescriptor(process, "execPath");
+			const argv0 = Object.getOwnPropertyDescriptor(process, "argv0");
+			Object.defineProperty(process, "execPath", { value: keg, configurable: true, writable: true });
+			Object.defineProperty(process, "argv0", { value: launcher, configurable: true, writable: true });
+			const compiled = spyOn(utils, "isCompiledBinary").mockReturnValue(true);
+			try {
+				const dir = home.join("relay");
+				await writeRelayNativeHost([], { platform: "linux", home: home.path(), dir });
+				const text = await Bun.file(path.join(dir, "native-host")).text();
+				expect(text).toContain(`'${launcher}'`);
+				expect(text).not.toContain(keg);
+
+				const file = path.join(dir, "native-host");
+				await Bun.write(file, `#!/bin/sh\nexec '${keg}' browser-relay native-host\n`);
+				await refreshRelayNativeHost([], { platform: "linux", home: home.path(), dir });
+				const refreshed = await Bun.file(file).text();
+				expect(refreshed).toContain(`'${launcher}'`);
+				expect(refreshed).not.toContain(keg);
+			} finally {
+				compiled.mockRestore();
+				if (execPath) Object.defineProperty(process, "execPath", execPath);
+				if (argv0) Object.defineProperty(process, "argv0", argv0);
+			}
+		},
+	);
 });
 
 it.skipIf(process.platform === "win32")(

@@ -2,7 +2,7 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { getBrowserRelayInstallRegistryFile, isEnoent } from "@oh-my-pi/pi-utils";
 import { $ } from "bun";
-import { resolveCliEntryCmd } from "../../../subprocess/worker-client";
+import { resolveRestartCmd } from "../../../subprocess/worker-client";
 import { writeFileAtomically } from "../../../utils/atomic-file";
 import { quotePosixArgv } from "../../../utils/shell-quote";
 import { chromiumUserDataDirs } from "./chromium-profiles";
@@ -110,7 +110,7 @@ export async function writeRelayNativeHost(
 	const { platform, dir, launcher, targets } = resolveHost(options);
 	if (targets.length === 0) return targets;
 	await fs.mkdir(dir, { recursive: true });
-	await writeLauncher(launcher, platform, options.command ?? resolveCliEntryCmd());
+	await writeLauncher(launcher, platform, options.command ?? resolveRestartCmd());
 	// An explicit install also repairs a current launcher Chrome can no longer run; startup refreshes leave its mode.
 	if (!(await canRunRelayNativeHostLauncher(launcher, platform))) await fs.chmod(launcher, 0o700);
 	const content = manifestText(launcher, extensionIds);
@@ -143,7 +143,7 @@ export async function refreshRelayNativeHost(
 ): Promise<void> {
 	const { platform, launcher, targets } = resolveHost(options);
 	if (!(await Bun.file(launcher).exists())) return;
-	await writeLauncher(launcher, platform, options.command ?? resolveCliEntryCmd());
+	await writeLauncher(launcher, platform, options.command ?? resolveRestartCmd());
 	const content = manifestText(launcher, extensionIds);
 	await Promise.all(
 		targets.map(async target => {
