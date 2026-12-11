@@ -21,7 +21,6 @@ import {
 	RESPONSES_GATEWAY_BASE_URL,
 	responsesTextAnswer,
 } from "../helpers/openai-gateway";
-import { pinSnapshotHost } from "../helpers/snapshot-host";
 
 export interface RestartInput {
 	cwd: string;
@@ -64,7 +63,6 @@ const fetch = vi.spyOn(globalThis, "fetch").mockImplementation(
 	}),
 );
 const authStorage = createInMemoryAuthStorage();
-const restoreHost = pinSnapshotHost({ home: path.join(input.cwd, "home") });
 try {
 	const registry = new ModelRegistry(authStorage, path.join(input.cwd, "models.yml"));
 	const model = registry.find(messages ? "anthropic" : "openai", input.model);
@@ -95,7 +93,6 @@ try {
 	const result: RestartResult = { requests };
 	await Bun.write(input.out, JSON.stringify(result));
 } finally {
-	restoreHost();
 	fetch.mockRestore();
 	authStorage.close();
 }

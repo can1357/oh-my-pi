@@ -1,7 +1,9 @@
 /**
  * Wire rows for a GPT-6.2 Responses request, whose reasoning binds the input prefix: a prompt change and an
  * added tool go as input items at their transcript place, and a session's kept request fields (tools,
- * reasoning, `text.format`) survive later requests and every payload-hook attempt. Ordinary developer
+ * reasoning, `text.format`, the leading developer items) survive later requests and every payload-hook
+ * attempt. A request that carries MCP credentials or forces a tool its host cannot name sends its own fields and
+ * records nothing, and a stream that rejects the request in its first event records nothing. Ordinary developer
  * notices keep the user role, as before.
  */
 import { describe, expect, test } from "bun:test";
@@ -35,6 +37,9 @@ const NEXT = "Next turn";
 const CHANGE = "Replace the reporting section with a short summary.";
 const NOTICE = "An ordinary transcript notice.";
 const utf8 = new TextEncoder();
+const HOOK_SYSTEM = "Base instructions, as a payload hook rewrote them.";
+const SECOND_SYSTEM = "Second instructions block";
+const MCP_SERVER = { type: "mcp", server_label: "records", server_url: "https://mcp.example.test/mcp" };
 
 /** The request fields a session keeps for a prefix-bound Responses model, as the provider records them. */
 type ResponsesPrefix = OpenAIResponsesPrefix;
@@ -48,7 +53,7 @@ type AppendOnlyOptions = OpenAIResponsesOptions & { openAIResponsesPrefix?: Resp
 /** A transcript developer message with the append-only markers the provider reads. */
 type AppendOnlyDeveloperMessage = DeveloperMessage & { promptChange?: true; additionalTools?: Tool[] };
 
-function boundModel(baseUrl: string, supportsDeveloperRole = true): Model<"openai-responses"> {
+function boundModel(baseUrl: string, supportsDeveloperRole = true, namesTools = true): Model<"openai-responses"> {
 	const model = buildModel({
 		id: "gpt-6.2-sol",
 		name: "GPT-6.2 Sol",
@@ -63,10 +68,15 @@ function boundModel(baseUrl: string, supportsDeveloperRole = true): Model<"opena
 		compat: {
 			// A gateway needs the override to send system instructions as a developer item.
 			...(baseUrl === GATEWAY || !supportsDeveloperRole ? { supportsDeveloperRole } : {}),
+			// A host that takes only string tool choices forces a named tool by restricting the tools.
+			...(namesTools
+				? {}
+				: { supportsToolChoice: true, supportsForcedToolChoice: true, supportsNamedToolChoice: false }),
 			statefulResponses: false,
 		},
 	}) as Model<"openai-responses">;
 	if (model.thinking?.prefixBinding !== true) throw new Error("Expected the catalog to bind GPT-6.2's prompt prefix");
+	if (!namesTools && model.compat.supportsNamedToolChoice !== false) throw new Error("Expected no named tool choice");
 	return model;
 }
 
@@ -115,6 +125,18 @@ function tool(patterns: boolean): Tool {
 	};
 }
 
+/** A second tool, so a request restricted to one named tool declares fewer tools than the conversation. */
+const INSPECT: Tool = {
+	name: "inspect",
+	description: "Inspect a record's status.",
+	parameters: {
+		type: "object",
+		properties: { tag: { type: "string" } },
+		required: ["tag"],
+		additionalProperties: false,
+	} as unknown as Tool["parameters"],
+};
+
 function additionalToolRequests(model: Model<"openai-responses">) {
 	const added: AppendOnlyDeveloperMessage = {
 		role: "developer",
@@ -134,6 +156,33 @@ function additionalToolRequests(model: Model<"openai-responses">) {
 }
 
 type Body = Record<string, unknown> & { tools?: Array<Record<string, unknown>>; text?: Record<string, unknown> };
+
+function inputOf(body: Body | undefined): unknown[] {
+	const input = body?.input;
+	return Array.isArray(input) ? input : [];
+}
+
+/** `later` repeats every input item of `earlier` at its place and only appends. */
+function expectAppendedInput(earlier: Body | undefined, later: Body | undefined): void {
+	const before = inputOf(earlier);
+	expectInput(before, inputOf(later).slice(0, before.length));
+}
+
+/** The request fields an append-only conversation keeps: its tools, `text.format` and request-level reasoning. */
+function keptFields(body: Body | undefined) {
+	return { tools: body?.tools, format: body?.text?.format, reasoning: body?.reasoning };
+}
+
+function toolNames(body: Body | undefined): unknown[] | undefined {
+	return body?.tools?.map(declaration => declaration.name);
+}
+
+/** The `configuration_update` items of a request's input. */
+function effortUpdates(body: Body | undefined): unknown[] {
+	return inputOf(body).filter(
+		item => typeof item === "object" && item !== null && "type" in item && item.type === "configuration_update",
+	);
+}
 
 function sse(responseId: string, text: string): Response {
 	const item = { type: "message", id: `msg_${responseId}`, role: "assistant" };
@@ -160,8 +209,19 @@ function sse(responseId: string, text: string): Response {
 	});
 }
 
+/** An HTTP 200 stream whose first event rejects the request. */
+function rejectedStream(): Response {
+	const event = { type: "error", code: "invalid_request_error", message: "Invalid 'text.format'.", param: "text" };
+	return new Response(`data: ${JSON.stringify(event)}\n\n`, { headers: { "content-type": "text/event-stream" } });
+}
+
 /** Sends turns through the provider with an in-memory prefix store and records each request body. */
-function harness(model: Model<"openai-responses">, refuse?: (body: Body, n: number) => Response | undefined) {
+function harness(
+	model: Model<"openai-responses">,
+	refuse?: (body: Body, n: number) => Response | undefined,
+	tools: Tool[] = [tool(false)],
+	systemPrompt: string[] = [SYSTEM],
+) {
 	const sent: Body[] = [];
 	const records: ResponsesPrefix[] = [];
 	const store: ResponsesPrefixStore = {
@@ -177,7 +237,7 @@ function harness(model: Model<"openai-responses">, refuse?: (body: Body, n: numb
 		return refuse?.(body, sent.length) ?? sse(`resp_${sent.length}`, `Answer ${sent.length}`);
 	}) as FetchImpl;
 	const providerSessionState = new Map<string, ProviderSessionState>();
-	const run = async (messages: Context["messages"], extra: AppendOnlyOptions = {}) => {
+	const send = (messages: Context["messages"], extra: AppendOnlyOptions = {}) => {
 		const options: AppendOnlyOptions = {
 			apiKey: "k",
 			sessionId: "append-only-session",
@@ -187,15 +247,14 @@ function harness(model: Model<"openai-responses">, refuse?: (body: Body, n: numb
 			openAIResponsesPrefix: store,
 			...extra,
 		};
-		const result = await streamOpenAIResponses(
-			model,
-			{ systemPrompt: [SYSTEM], messages, tools: [tool(false)] },
-			options,
-		).result();
+		return streamOpenAIResponses(model, { systemPrompt, messages, tools }, options).result();
+	};
+	const run = async (messages: Context["messages"], extra: AppendOnlyOptions = {}) => {
+		const result = await send(messages, extra);
 		expect(result.stopReason, result.errorMessage).toBe("stop");
 		return result;
 	};
-	return { sent, records, store, run };
+	return { sent, records, store, send, run };
 }
 
 const REPORT_FORMAT = {
@@ -342,6 +401,165 @@ for (const baseUrl of [OPENAI, GATEWAY]) {
 				expect(attempt?.tools, `${label} tools`).toEqual(tools);
 			}
 			expect(records.at(-1), "the retry's accepted tools are recorded").toMatchObject({ tools: loose });
+		});
+
+		test("a payload hook's edit of the leading developer item is recorded as sent and sent again", async () => {
+			const { sent, records, run } = harness(boundModel(baseUrl));
+			const replaceLeading = (text: string) => (payload: unknown) => {
+				const body = payload as Body;
+				return { ...body, input: [{ role: "developer", content: text }, ...inputOf(body).slice(1)] };
+			};
+			const firstUser = user(FIRST, 1);
+			const answer = await run([firstUser], { onPayload: replaceLeading(HOOK_SYSTEM) });
+			await run([firstUser, answer, user(NEXT, 3)], { onPayload: replaceLeading("Rewritten by a later hook.") });
+			expect(inputOf(sent[0])[0], "the first request's leading developer item").toEqual({
+				role: "developer",
+				content: HOOK_SYSTEM,
+			});
+			expect(records, "the record holds the developer item as sent").toMatchObject([
+				{ systemPrompt: [HOOK_SYSTEM] },
+			]);
+			expectAppendedInput(sent[0], sent[1]);
+		});
+
+		test("a payload hook that removes the leading developer item records nothing", async () => {
+			const { sent, records, run } = harness(boundModel(baseUrl));
+			const dropLeading = (payload: unknown) => ({ ...(payload as Body), input: inputOf(payload as Body).slice(1) });
+			const firstUser = user(FIRST, 1);
+			const answer = await run([firstUser], { onPayload: dropLeading });
+			expect(inputOf(sent[0]), "the request without its developer item").toHaveLength(1);
+			expect(records, "a request without its developer item was recorded").toEqual([]);
+			await run([firstUser, answer, user(NEXT, 3)]);
+			expect(records, "the next request starts the record").toMatchObject([{ systemPrompt: [SYSTEM] }]);
+		});
+
+		test("a payload hook that reorders the leading developer items records nothing", async () => {
+			const { sent, records, run } = harness(boundModel(baseUrl), undefined, [tool(false)], [SYSTEM, SECOND_SYSTEM]);
+			const swapLeading = (payload: unknown) => {
+				const body = payload as Body;
+				const [one, two, ...rest] = inputOf(body);
+				return { ...body, input: [two, one, ...rest] };
+			};
+			const firstUser = user(FIRST, 1);
+			const answer = await run([firstUser], { onPayload: swapLeading });
+			expect(inputOf(sent[0]).slice(0, 2), "the reordered developer items").toEqual([
+				{ role: "developer", content: SECOND_SYSTEM },
+				systemItem,
+			]);
+			expect(records, "a request with reordered developer items was recorded").toEqual([]);
+			await run([firstUser, answer, user(NEXT, 3)]);
+			expect(records, "the next request starts the record").toMatchObject([
+				{ systemPrompt: [SYSTEM, SECOND_SYSTEM] },
+			]);
+		});
+
+		test("a 200 stream whose first event rejects the request records nothing", async () => {
+			let rejecting = true;
+			const { sent, records, send, run } = harness(boundModel(baseUrl), () =>
+				rejecting ? rejectedStream() : undefined,
+			);
+			const firstUser = user(FIRST, 1);
+			const rejected = await send([firstUser]);
+			expect(rejected.stopReason, "the rejected stream's result").toBe("error");
+			expect(records, "a request its stream rejected was recorded").toEqual([]);
+			rejecting = false;
+			await run([firstUser]);
+			expect(records, "the accepted request starts the record").toMatchObject([{ tools: sent.at(-1)?.tools }]);
+		});
+
+		test("a hook adding MCP credentials records nothing; the next request resumes the kept fields", async () => {
+			const { sent, records, run } = harness(boundModel(baseUrl));
+			const credentialed = { ...MCP_SERVER, authorization: "Bearer mcp-token" };
+			const hook = (payload: unknown) => {
+				const body = payload as Body;
+				return {
+					...body,
+					tools: [...(body.tools ?? []), credentialed],
+					reasoning: { effort: "low" },
+					text: { ...body.text, format: { type: "text" } },
+				};
+			};
+			const firstUser = user(FIRST, 1);
+			const nextUser = user(NEXT, 3);
+			const first = await run([firstUser], { extraBody: { text: { format: REPORT_FORMAT } } });
+			const second = await run([firstUser, first, nextUser], { onPayload: hook });
+			await run([firstUser, first, nextUser, second, user("Third turn", 5)]);
+			expect(sent[1]?.tools, "the credentialed request sent the hook's MCP server").toContainEqual(credentialed);
+			expect(sent[1]?.reasoning, "the credentialed request sent the hook's reasoning").toEqual({ effort: "low" });
+			expect(records, "the credentialed request recorded nothing").toHaveLength(1);
+			expect(JSON.stringify(records), "a record holds the MCP credential").not.toContain("mcp-token");
+			expect(keptFields(sent[2]), "the next request resumes the kept fields").toEqual(keptFields(sent[0]));
+			expectAppendedInput(sent[0], sent[1]);
+			expectAppendedInput(sent[1], sent[2]);
+		});
+
+		test("a hook adding MCP credentials on an effort change leaves the update to the next request", async () => {
+			const { sent, records, run } = harness(boundModel(baseUrl));
+			const credentialed = { ...MCP_SERVER, authorization: "Bearer mcp-token" };
+			const hook = (payload: unknown) => {
+				const body = payload as Body;
+				return { ...body, tools: [...(body.tools ?? []), credentialed] };
+			};
+			const firstUser = user(FIRST, 1);
+			const nextUser = user(NEXT, 3);
+			const first = await run([firstUser]);
+			const second = await run([firstUser, first, nextUser], { onPayload: hook, reasoning: "low" });
+			await run([firstUser, first, nextUser, second, user("Third turn", 5)], { reasoning: "low" });
+			expectAppendedInput(sent[0], sent[1]);
+			expectAppendedInput(sent[1], sent[2]);
+			expect(effortUpdates(sent[2]), "the next request's effort update").toEqual([
+				{ type: "configuration_update", reasoning: { effort: "low" } },
+			]);
+			expect(sent[1]?.reasoning, "the credentialed request's effort").toMatchObject({ effort: "low" });
+			expect(records, "the credentialed request recorded nothing").toHaveLength(2);
+		});
+
+		test("MCP credentials in a first request's extra body record nothing; the next starts the record", async () => {
+			const { sent, records, run } = harness(boundModel(baseUrl));
+			const credentialed = { ...MCP_SERVER, headers: { Authorization: "Bearer mcp-token" } };
+			const firstUser = user(FIRST, 1);
+			const nextUser = user(NEXT, 3);
+			const first = await run([firstUser], { extraBody: { tools: [credentialed] } });
+			expect(sent[0]?.tools, "the credentialed request sent its own tools").toEqual([credentialed]);
+			expect(records, "the credentialed request recorded nothing").toEqual([]);
+			const second = await run([firstUser, first, nextUser]);
+			await run([firstUser, first, nextUser, second, user("Third turn", 5)]);
+			expect(records, "the next request starts the record").toMatchObject([{ tools: sent[1]?.tools }]);
+			expect(keptFields(sent[2]), "the request after it keeps the fields").toEqual(keptFields(sent[1]));
+			expectAppendedInput(sent[0], sent[1]);
+			expectAppendedInput(sent[1], sent[2]);
+		});
+
+		test("a forced tool the host cannot name restricts tools; the next request resumes the kept fields", async () => {
+			const { sent, records, run } = harness(boundModel(baseUrl, true, false), undefined, [tool(false), INSPECT]);
+			const firstUser = user(FIRST, 1);
+			const nextUser = user(NEXT, 3);
+			const first = await run([firstUser], { extraBody: { text: { format: REPORT_FORMAT } } });
+			const forced = { toolChoice: { type: "tool", name: INSPECT.name }, reasoning: "low" } as const;
+			const second = await run([firstUser, first, nextUser], forced);
+			await run([firstUser, first, nextUser, second, user("Third turn", 5)]);
+			expect(toolNames(sent[1]), "the forced request's tools").toEqual([INSPECT.name]);
+			expect(sent[1]?.tool_choice, "the forced request's tool choice").toBe("required");
+			expect(records, "the forced request recorded nothing").toHaveLength(1);
+			expect(keptFields(sent[2]), "the next request resumes the kept fields").toEqual(keptFields(sent[0]));
+			expectAppendedInput(sent[0], sent[1]);
+			expectAppendedInput(sent[1], sent[2]);
+		});
+
+		test("a first forced tool the host cannot name records nothing; the next starts the record", async () => {
+			const { sent, records, run } = harness(boundModel(baseUrl, true, false), undefined, [tool(false), INSPECT]);
+			const firstUser = user(FIRST, 1);
+			const nextUser = user(NEXT, 3);
+			const first = await run([firstUser], { toolChoice: { type: "tool", name: INSPECT.name } });
+			expect(toolNames(sent[0]), "the forced request's tools").toEqual([INSPECT.name]);
+			expect(records, "the forced request recorded nothing").toEqual([]);
+			const second = await run([firstUser, first, nextUser]);
+			await run([firstUser, first, nextUser, second, user("Third turn", 5)]);
+			expect(toolNames(sent[1]), "the next request's tools").toEqual(["lookup", INSPECT.name]);
+			expect(records, "the next request starts the record").toMatchObject([{ tools: sent[1]?.tools }]);
+			expect(keptFields(sent[2]), "the request after it keeps the fields").toEqual(keptFields(sent[1]));
+			expectAppendedInput(sent[0], sent[1]);
+			expectAppendedInput(sent[1], sent[2]);
 		});
 	});
 }

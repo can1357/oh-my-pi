@@ -3,8 +3,8 @@
  * earlier input item byte for byte, so a change goes at the end of the input instead of into the leading
  * developer items, the top-level tools or the request-level reasoning. Each row drives a session through one
  * cause of a rewrite, at a gateway and at api.openai.com, and checks the GPT-6.2 requests. The same rows run on
- * Claude Opus 5.5 and GPT-6.1, which bind nothing: their request bodies are compared with snapshots, so the
- * append-only behaviour changes no other model's requests.
+ * Claude Opus 5.5 and GPT-6.1, which are not append-only: their models get no prefix record, and each of their
+ * requests carries none of the append-only items and declares the tools its build produced.
  */
 import { expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
@@ -46,7 +46,6 @@ import {
 	responsesToolCallAnswer,
 	textOf,
 } from "../helpers/openai-gateway";
-import { pinSnapshotHost } from "../helpers/snapshot-host";
 
 const MINUTE = 60_000;
 const GPT62 = "gpt-6.2-sol";
@@ -72,6 +71,8 @@ interface RecordedRequest {
 	/** The body with a chained request's anchored input put back in front of its delta. */
 	logical: WireRequest;
 	compact: boolean;
+	/** What the request's build produced, as the payload hook saw it just before the request went out. */
+	built?: BuiltParts;
 }
 
 type Reply = (request: WireRequest, turn: number, messages: boolean) => Response | Promise<Response> | undefined;
@@ -79,13 +80,20 @@ type Reply = (request: WireRequest, turn: number, messages: boolean) => Response
 /**
  * Answers the gateway's Messages and Responses paths, the platform Responses endpoint and both compaction
  * endpoints, since one session can change providers. A chained platform request is rebuilt into its logical
- * input from the earlier input and the output items its anchor's reply streamed.
+ * input from the earlier input and the output items its anchor's reply streamed. `extension` records what the
+ * provider built for each request, from the payload hook that runs just before the request is sent.
  */
 function captureRequests(reply?: Reply) {
 	const requests: RecordedRequest[] = [];
 	const anchors = new Map<string, ResponsesInputItem[]>();
 	const errors: string[] = [];
 	let waiters: Array<{ count: number; resolve(): void }> = [];
+	let built: BuiltParts | undefined;
+	const extension: ExtensionFactory = pi => {
+		pi.on("before_provider_request", event => {
+			built = builtParts(event.payload);
+		});
+	};
 	const spy = vi.spyOn(globalThis, "fetch").mockImplementation(
 		asGlobalFetch(async (url, init) => {
 			const address = String(url);
@@ -106,7 +114,9 @@ function captureRequests(reply?: Reply) {
 				throw new Error(errors.at(-1));
 			}
 			const logical = anchor ? { ...body, input: [...anchor, ...(body.input ?? [])] } : body;
-			requests.push({ body, logical, compact });
+			requests.push({ body, logical, compact, built });
+			// A request no payload hook saw (a compaction summary) has no build to compare.
+			built = undefined;
 			for (const waiter of waiters) if (requests.length >= waiter.count) waiter.resolve();
 			waiters = waiters.filter(waiter => requests.length < waiter.count);
 			if (compact)
@@ -141,7 +151,7 @@ function captureRequests(reply?: Reply) {
 		waiters.push({ count, resolve: reached.resolve });
 		return withTimeout(reached.promise, ms, `Expected ${count} requests`);
 	};
-	return { requests, errors, untilRequests, restore: () => spy.mockRestore() };
+	return { requests, errors, untilRequests, extension, restore: () => spy.mockRestore() };
 }
 
 async function writeModels(dir: TempDir, target: Target, customize?: Row["modelsYml"]): Promise<void> {
@@ -244,15 +254,17 @@ function inventory(
 	for (const target of targets) {
 		it(`${name} / ${target.name}`, async () => {
 			using dir = TempDir.createSync("@pi-append-only-");
-			await fs.mkdir(dir.join("home"));
 			const row = scenario(target, dir);
 			await writeModels(dir, target, row.modelsYml);
 			const capture = captureRequests(row.reply);
+			const withCapture = (options: CreateAgentSessionOptions): CreateAgentSessionOptions => ({
+				...options,
+				extensions: [...(options.extensions ?? []), capture.extension],
+			});
 			const realNow = Date.now.bind(Date);
 			const clock = vi.spyOn(Date, "now");
 			const setClock = (minutes: number) => clock.mockImplementation(() => realNow() + minutes * MINUTE);
 			const harness: Harness = { setClock, untilRequests: count => capture.untilRequests(count) };
-			const restoreHost = pinSnapshotHost({ home: dir.join("home") });
 			try {
 				const verify = async (fixture: SessionFixture) => {
 					expect(capture.errors, "requests outside the scripted routes or missing chain anchors").toEqual([]);
@@ -265,12 +277,7 @@ function inventory(
 					}
 					const primary = requests.filter(request => !request.compact && request.body.model === GPT62);
 					const controls = requests.filter(request => request.body.model !== GPT62);
-					if (controls.length) {
-						for (const { body } of controls) {
-							expect(body.input?.some(item => item.type === "additional_tools") ?? false).toBe(false);
-						}
-						await expectControlSnapshot(controls, fixture);
-					}
+					if (controls.length) expectControlRequests(controls, fixture);
 					if (target.model === GPT62) {
 						expect(primary.length, "no main request used GPT-6.2").toBeGreaterThan(0);
 						if (target.direct && name === "effort-change") {
@@ -288,7 +295,7 @@ function inventory(
 				await withSession(
 					dir,
 					target,
-					row.options ?? {},
+					withCapture(row.options ?? {}),
 					async fixture => {
 						firstSession = fixture;
 						await row.drive(fixture);
@@ -318,7 +325,7 @@ function inventory(
 						await withSession(
 							dir,
 							target,
-							{ ...options, sessionManager: manager },
+							withCapture({ ...options, sessionManager: manager }),
 							async fixture => {
 								await step.drive(fixture);
 								await manager.flush();
@@ -331,7 +338,6 @@ function inventory(
 			} finally {
 				clock.mockRestore();
 				capture.restore();
-				restoreHost();
 			}
 		}, 60_000);
 	}
@@ -363,8 +369,8 @@ async function restartInChild(
 		],
 		{
 			cwd: dir.path(),
-			// The child starts with the scratch home, before its own pins re-resolve Oh My Pi's directories under it.
-			env: { PATH: process.env.PATH, HOME: dir.join("home"), TMPDIR: process.env.TMPDIR, TZ: "UTC" },
+			// The child reads the same home directory as this process, so both build the same system prompt.
+			env: { PATH: process.env.PATH, HOME: process.env.HOME, TMPDIR: process.env.TMPDIR, TZ: "UTC" },
 			stdin: "ignore",
 			stdout: "ignore",
 			stderr: "pipe",
@@ -375,47 +381,55 @@ async function restartInChild(
 	return (await Bun.file(out).json()) as RestartResult;
 }
 
-function normalizeBody(body: WireRequest, { dir, session }: SessionFixture): string {
-	// Only run identities change: workspace paths, session and cache keys, and dates.
-	return JSON.stringify(body, (key, value: unknown) => {
-		if (key === "prompt_cache_key" || key === "user" || key === "safety_identifier") return "<key>";
-		if (typeof value !== "string") return value;
-		return value
-			.replaceAll(dir.path(), "<workspace>")
-			.replaceAll(session.sessionManager.getSessionId(), "<session>")
-			.replace(/\b\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z)?\b/g, "<date>");
+/** The parts of a request its model's build decides: the tools, and the `configuration_update` items it carries. */
+interface BuiltParts {
+	tools: unknown;
+	configurationUpdates: unknown[];
+}
+
+function builtParts(body: unknown): BuiltParts {
+	const request = isRecord(body) ? body : {};
+	const input = Array.isArray(request.input) ? request.input : [];
+	return structuredClone({
+		tools: request.tools,
+		configurationUpdates: input.filter(item => isRecord(item) && item.type === "configuration_update"),
 	});
 }
 
-/** Compares each control request's normalized body with its snapshot, by digest, size, tools and input roles. */
-async function expectControlSnapshot(controls: RecordedRequest[], fixture: SessionFixture): Promise<void> {
-	const bodies = controls.map(request => normalizeBody(request.body, fixture));
-	const digests = controls.map(({ body }, index) => {
-		const json = bodies[index]!;
-		return {
-			sha256: new Bun.CryptoHasher("sha256").update(json).digest("hex"),
-			bytes: Buffer.byteLength(json),
-			tools: body.tools?.flatMap(tool => (isRecord(tool) && typeof tool.name === "string" ? [tool.name] : [])) ?? [],
-			...(body.messages
-				? {
-						systemBlocks: Array.isArray(body.system) ? body.system.length : Number(body.system !== undefined),
-						messages: body.messages.map(message => message.role),
-					}
-				: { input: body.input?.map(item => [item.type, item.role].filter(Boolean).join("/")) ?? [] }),
-		};
-	});
-	try {
-		expect(digests).toMatchSnapshot();
-	} catch (cause) {
-		// Keep the normalized JSON behind the actual digests after the fixture directory is gone.
-		const diagnosticDir = await TempDir.create("@pi-append-only-snapshot-");
-		await Promise.all(bodies.map((body, index) => Bun.write(diagnosticDir.join(`request-${index + 1}.json`), body)));
-		throw new Error(
-			`Request snapshot differs. Normalized bodies in request order: ${diagnosticDir.path()}\n${cause}`,
-			{
-				cause,
-			},
-		);
+/**
+ * A model that is not append-only gets no prefix record, and none of its requests carries a hidden prompt change, a
+ * hidden tool addition or an `additional_tools` item. Each request a payload hook saw sends the tools and
+ * `configuration_update` items its own build produced: GPT-6.1 plans effort updates of its own.
+ */
+function expectControlRequests(controls: RecordedRequest[], { session }: SessionFixture): void {
+	expect(
+		responsePrefixRecords(session).filter(
+			entry =>
+				!(
+					entry.type === "custom" &&
+					isRecord(entry.data) &&
+					String(entry.data.modelKey).startsWith(`openai/${GPT62} `)
+				),
+		),
+		"a prefix record of a model that is not append-only",
+	).toEqual([]);
+	const hidden = session.messages.flatMap(message =>
+		message.role === "custom" &&
+		(message.customType === "system-prompt-change" || message.customType === "additional-tools")
+			? [textOf(message.content)]
+			: [],
+	);
+	for (const [index, request] of controls.entries()) {
+		const label = `control request ${index + 1} (${request.body.model})`;
+		const items: unknown[] = [...(request.body.input ?? []), ...(request.body.messages ?? [])];
+		expect(
+			items.filter(
+				item =>
+					(isRecord(item) && item.type === "additional_tools") || hidden.some(text => textOf(item).includes(text)),
+			),
+			`${label} carries an append-only item`,
+		).toEqual([]);
+		if (request.built) expect(builtParts(request.body), `${label} differs from its build`).toEqual(request.built);
 	}
 }
 
@@ -549,7 +563,8 @@ inventory("forced-rebuild /add-dir", (_target, dir) => ({
 const GUIDE = "<guide>Check the parser before editing.</guide>";
 const CHANGED_GUIDE = "<guide>Check the renderer before editing.</guide>";
 // (a) the hook's block changes, (b) a follow-up joins the hook's run, (b2) a wake and a job result start runs
-// after base rebuilds, (c) the block goes, (d) the block stays.
+// after base rebuilds, without the hook: the wake reads that the block is gone, (c) the block goes, (d) the block
+// stays.
 for (const kind of ["a", "b", "b2", "c", "d"] as const) {
 	inventory(`extension-prompt (${kind})`, () => {
 		let guide: string | undefined = GUIDE;
@@ -611,15 +626,78 @@ for (const kind of ["a", "b", "b2", "c", "d"] as const) {
 				const [first, second, third] = logical(requests);
 				expect(textOf(first!.input), "the first request lacks the hook's guide").toContain(GUIDE);
 				if (kind === "a") expectPromptChange(first!, second!, session, "Check the renderer before editing.");
-				else if (kind === "c") expectPromptChange(first!, second!, session, "guide");
-				else {
-					expect(wireNotices(first!, second!), "unexpected developer item for the same hook output").toEqual([]);
-					if (third) expect(wireNotices(second!, third), "background delivery added a developer item").toEqual([]);
-				}
+				else if (kind === "c" || kind === "b2") expectPromptChange(first!, second!, session, "guide");
+				else expect(wireNotices(first!, second!), "unexpected developer item for the same hook output").toEqual([]);
+				if (third) expect(wireNotices(second!, third), "background delivery added a developer item").toEqual([]);
 			},
 		};
 	});
 }
+
+// A turn-only override (`before_agent_start`) ends with its turn. A run the agent starts itself afterwards, here a
+// custom message that triggers a turn, runs on the base prompt: it reads that the override's block is gone.
+inventory(
+	"wake after a turn-only override",
+	() => {
+		const extension: ExtensionFactory = pi => {
+			pi.on("before_agent_start", event => ({ systemPrompt: [...event.systemPrompt, GUIDE] }));
+		};
+		return {
+			count: 2,
+			options: { extensions: [extension] },
+			async drive({ session }) {
+				await session.prompt("First turn.");
+				await session.refreshBaseSystemPrompt();
+				await session.sendCustomMessage(
+					{ customType: "build-check", content: "Check the build again.", display: false, attribution: "agent" },
+					{ triggerTurn: true },
+				);
+				await session.waitForIdle();
+			},
+			assert(requests, { session }) {
+				const [first, wake] = logical(requests);
+				expect(textOf(first!.input), "the first request lacks the override's guide").toContain(GUIDE);
+				expectPromptChange(first!, wake!, session, "guide");
+			},
+		};
+	},
+	APPEND_ONLY_TARGETS,
+);
+
+// A continuation that drains queued input (`continue` with `queuedOnly`, as the session's queued-message drain
+// runs it) starts a run too: after a turn-only override, it reads that the override's block is gone.
+inventory(
+	"queued continuation after a turn-only override",
+	() => {
+		const extension: ExtensionFactory = pi => {
+			pi.on("before_agent_start", event => ({ systemPrompt: [...event.systemPrompt, GUIDE] }));
+		};
+		return {
+			count: 2,
+			options: { extensions: [extension] },
+			async drive({ session }) {
+				await session.prompt("First turn.");
+				await session.refreshBaseSystemPrompt();
+				session.agent.followUp({
+					role: "custom",
+					customType: "build-check",
+					content: "Check the build again.",
+					display: false,
+					attribution: "agent",
+					timestamp: Date.now(),
+				});
+				await session.agent.continue(undefined, { queuedOnly: true });
+				await session.waitForIdle();
+			},
+			assert(requests, { session }) {
+				const [first, queued] = logical(requests);
+				expect(textOf(first!.input), "the first request lacks the override's guide").toContain(GUIDE);
+				expectPromptChange(first!, queued!, session, "guide");
+			},
+		};
+	},
+	APPEND_ONLY_TARGETS,
+);
 
 function lookupTool(pattern = false): AgentTool {
 	return {
@@ -863,6 +941,38 @@ inventory("per-turn-prune zero-token suffix", () => ({
 		expect(prunedResults(session), "a prunedAt marker was persisted").toEqual([]);
 	},
 }));
+
+// GPT-6.1 prunes a superseded read after its own turn. GPT-6.2's record still holds that result: switch away,
+// prune, switch back must send it unchanged.
+inventory(
+	"per-turn-prune after a model switch",
+	() => ({
+		count: 5,
+		options: { settings: Settings.isolated({ ...defaultSettings, "compaction.supersedeReads": true }) },
+		reply(_request, turn, messages) {
+			return turn <= 2 ? call(turn, messages, "read", { i: "Read the fixture", path: "note.txt" }) : undefined;
+		},
+		async drive({ session, registry, dir }) {
+			await Bun.write(dir.join("note.txt"), "The original read result.\n".repeat(8));
+			await session.prompt("Read the same file twice in this run.");
+			await session.setModel(findModel(registry, GPT61));
+			await session.prompt("Continue on GPT-6.1.");
+			await session.setModel(findModel(registry, GPT62));
+			await session.prompt("Return to GPT-6.2.");
+		},
+		assert(requests, { session }) {
+			expect(
+				requests.map(request => request.body.model),
+				"model stints",
+			).toEqual([GPT62, GPT62, GPT62, GPT61, GPT62]);
+			const [, , both, back] = logical(requests);
+			expect(outputs(both!), "both read calls did not return outputs").toHaveLength(2);
+			expect(outputs(back!), "a read result was blanked").toEqual(outputs(both!));
+			expect(prunedResults(session), "a prunedAt marker was persisted").toEqual([]);
+		},
+	}),
+	APPEND_ONLY_TARGETS,
+);
 
 for (const off of [false, true]) {
 	inventory(off ? "thinking-off" : "effort-change", () => ({
