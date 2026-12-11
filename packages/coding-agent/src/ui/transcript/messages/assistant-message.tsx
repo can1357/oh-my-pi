@@ -9,6 +9,11 @@
  *   (once the block closes). A settled reply's ```svg fences become rasters
  *   in a terminal; a native terminal keeps them in its Markdown and draws
  *   them itself.
+ * - A standalone `<img>` / `<iframe>` line leaves the Markdown as an embed:
+ *   in a terminal once the reply settles, in a native terminal as soon as
+ *   its tag closes (so a picture streams in at the size it keeps). There,
+ *   consecutive pictures share a `col` (role `omp.embeds`) Tern lays out
+ *   side by side.
  * - Thinking is a quiet collapsible `section`: "Thinking…" with a starburst,
  *   a ticking timer and tok/s while it streams, then "Thought for 12s"
  *   (folded unless thinking stays expanded). Hidden thinking shows only the
@@ -33,6 +38,7 @@ import {
 	computed,
 	effect,
 	For,
+	Index,
 	type JSXNode,
 	nativeRendering,
 	onCleanup,
@@ -58,12 +64,15 @@ import {
 	formatThinkingForDisplay,
 	hasDisplayableThinking,
 } from "../../../session/transcript/thinking-display";
-import { resolveAssistantErrorPresentation } from "../../../session/transcript/transcript-render-helpers";
+import {
+	assistantShowsError,
+	resolveAssistantErrorPresentation,
+} from "../../../session/transcript/transcript-render-helpers";
 import type { AssistantTextRenderer, AssistantThinkingRenderer } from "../../../extensibility/extensions/render-types";
 import { extensionTheme, renderExtension } from "../../extensions/render-output";
 import type { WireReferenceResolver } from "../../../atoms";
 import { type EmbedHost, EmbedFigure, parseEmbed } from "../figures/embed";
-import { figureSegments, mightHaveFigures, SvgFence } from "../figures/figure-markdown";
+import { figureSegments, holdPartialEmbed, mightHaveFigures, SvgFence } from "../figures/figure-markdown";
 import type { FigureCell } from "../figures/svg";
 import { ChartFigure } from "../figures/table-chart";
 import "../../styles/figures/figure";
@@ -207,6 +216,8 @@ type Part =
 	| { kind: "chart"; source: string | Promise<void> }
 	| { kind: "svg"; source: string }
 	| { kind: "embed"; html: string }
+	/** Consecutive `<img>` embeds a native terminal lays out side by side. */
+	| { kind: "embeds"; html: readonly string[] }
 	| {
 			kind: "thinking";
 			index: number;
@@ -500,18 +511,26 @@ export function AssistantMessageBlock(props: { model: AssistantMessageModel }): 
 					continue;
 				}
 				const candidate = mightHaveFigures(rendered, renderSvg, renderEmbeds);
-				if (!candidate || live) {
+				// A terminal keeps a streaming reply one run: its figures would commit placeholders to scrollback.
+				if (!candidate || (live && !native)) {
 					markdown(rendered, streaming, candidate);
 					continue;
 				}
-				const figures = figureSegments(rendered, { charts: false, showImages, renderSvg, renderEmbeds });
+				const text = streaming && renderEmbeds ? holdPartialEmbed(rendered) : rendered;
+				const figures = figureSegments(text, { charts: false, showImages, renderSvg, renderEmbeds });
 				if (figures.every(figure => figure.kind === "md")) {
-					markdown(rendered, false);
+					if (text.trim()) markdown(text, streaming);
 					continue;
 				}
-				for (const figure of figures) {
-					if (figure.kind === "md") markdown(figure.text, false);
-					else if (figure.kind !== "chart") out.set(`${figure.kind}:${slot()}`, figure);
+				let pictures: string[] | undefined;
+				for (const [at, figure] of figures.entries()) {
+					const picture = native && figure.kind === "embed" && parseEmbed(figure.html)?.kind === "img";
+					if (!picture) pictures = undefined;
+					if (figure.kind === "md") markdown(figure.text, streaming && at === figures.length - 1);
+					else if (picture) {
+						if (pictures) pictures.push(figure.html);
+						else out.set(`embeds:${slot()}`, { kind: "embeds", html: (pictures = [figure.html]) });
+					} else if (figure.kind !== "chart") out.set(`${figure.kind}:${slot()}`, figure);
 				}
 			} else if (content.type === "thinking") {
 				// A display message's thinking (`rawThinking` set) is already formatted: formatting it again
@@ -752,7 +771,7 @@ function errorPart(message: AssistantMessage, model: AssistantMessageModel): Err
 			note: providerDisplayText(text, obfuscator),
 		};
 	}
-	if (presentation.kind !== "full" || message.content.some(content => content.type === "toolCall")) return undefined;
+	if (presentation.kind !== "full" || !assistantShowsError(message)) return undefined;
 	const preview = providerDisplayText(presentation.text, obfuscator);
 	if (message.stopReason === "aborted") return { kind: "abort", text: preview };
 	const { code, detail } = errorParts(preview);
@@ -866,6 +885,30 @@ function ReplyPart(props: {
 				maxRows={props.figureRows}
 				theme={currentTheme}
 			/>
+		);
+	}
+	if (kind === "embeds") {
+		const html = (): readonly string[] => {
+			const part = props.part();
+			return part?.kind === "embeds" ? part.html : [];
+		};
+		// By position: a streaming reply only appends pictures, so each keeps its node (and its loaded blob).
+		return (
+			<col key={slot} role="omp.embeds">
+				<Index each={html}>
+					{(source, n) => (
+						<EmbedFigure
+							embed={computed(() => parseEmbed(source()))}
+							nodeKey={`${slot}.${n}`}
+							showImages={props.showFigureImages}
+							host={props.embedHost}
+							cell={props.figureCell}
+							maxRows={props.figureRows}
+							theme={currentTheme}
+						/>
+					)}
+				</Index>
+			</col>
 		);
 	}
 	if (kind === "thinking") {

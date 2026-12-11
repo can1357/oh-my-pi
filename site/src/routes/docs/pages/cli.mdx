@@ -182,7 +182,7 @@ Aliases appear once, next to the command they belong to.
 | `omp session unpack <archive.tar> --cwd <dir>` | Unpack a packed session into a project directory on this machine. |
 | `omp session moved <session> --to <label>` | Mark the local copy as moved, so resuming it later creates a fork. |
 | `omp session lease [--json] -- <id>...` | Report which sessions a running omp currently owns. |
-| `omp mv <source> <destination>` | Move a project folder together with its sessions, prompt history, and recaps. Close its sessions first. |
+| `omp mv <source> <destination>` | Move a folder and its saved sessions, prompt history, and recaps. A daemon with session-lease support pauses live writers and resumes them at the new paths. Otherwise the move is uncoordinated. |
 | `omp gc [flags]` | Clean up storage. Shows what it would do unless you add `--apply`. Scope it with `--blobs`, `--archive`, `--wal`, `--stale`, `--compress`, or `--strip`. |
 | `omp play [file] [-s <speed>] [-i <seconds>]` | Replay a `/record` recording in the terminal. Space pauses, `q` quits. |
 | `omp clip [file] [-t <title>] [-d <description>]` | Upload a `/record` recording to live.omp.sh as a public clip and print its URL. |

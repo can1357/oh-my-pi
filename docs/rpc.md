@@ -1034,7 +1034,7 @@ is active** to observe complete refresh lifecycles:
 {
   type: "cache_warming_start";
   phase: "streaming" | "idle";
-  method: "prewarm" | "replay"; // max_tokens 0 pre-warm, or a one-token replay
+  method: "prewarm" | "replay"; // max_tokens 0 pre-warm, or a replay under a one-token output cap
   provider: string;
   model: string; // model id
 }
@@ -1052,9 +1052,8 @@ is active** to observe complete refresh lifecycles:
 
 - `hit`: the refresh read cached tokens without writing a new cache entry.
 - `miss`: it read no cached tokens or wrote cache tokens; warming stops.
-- `error`: no response was available or the response reported an error; warming stops, except that
-  a `prewarm` the endpoint rejects (HTTP 400) is followed by a `replay` start/end pair in the same
-  slot, and the model is replayed for the rest of the session.
+- `error`: no response was available or the response reported an error; warming stops. A `prewarm`
+  the endpoint rejects (HTTP 400) also leaves the model's entries to expire for the rest of the session.
 - `aborted`: the run was cancelled or replaced while the refresh was in flight.
 
 `usage` is present only when the refresh was recorded as a `model_usage` entry
