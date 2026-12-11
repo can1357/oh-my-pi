@@ -616,6 +616,25 @@ async function followingHost(): Promise<LinkedHost> {
 	};
 }
 
+/**
+ * The tab ids, ascending, that the chat relay of `host` lists at `/json/list` once its child found the relay ready:
+ * a page target id ends in its tab id (`PAGE<code>.<tabId>`).
+ */
+async function chatTabIds(host: Harness): Promise<number[]> {
+	rpc(host, "browser");
+	const result = await host.waitFor(
+		"rpc",
+		0,
+		frame => frame.t === "rpc" && frame.line.includes('"command":"browser"'),
+	);
+	if (result.t !== "rpc") throw new Error("expected RPC answer");
+	const { data } = JSON.parse(result.line);
+	// The chat's relay answers `/json/version` with 200 only once it adopted a hello.
+	expect(data.status).toBe(200);
+	const targets = (await (await fetch(`${data.url}/json/list`)).json()) as Array<{ id: string }>;
+	return targets.map(target => Number(target.id.split(".").at(-1))).sort((a, b) => a - b);
+}
+
 describe("native host link numbers", () => {
 	it.each([{ count: 0 }, { count: 1 }])(
 		"drops an old link's tab event that reaches the new link's socket before its counted hello ($count)",
@@ -757,6 +776,38 @@ describe("native host link numbers", () => {
 		},
 		20_000,
 	);
+
+	// Tabs 1 and 5: the count skips the 1,001 events sent before the tab read, so tab 5's later creation still applies.
+	it("keeps the hello's count across the bound before a chat link's hello", async () => {
+		const host = await startHost();
+		startChat(host);
+		await host.waitFor("linked");
+		for (let sent = 0; sent < 1_001; sent++) sendRelay(host, { t: "tabUpdated", tab: tabAt(1, "one") }, 1);
+		sendRelay(host, { t: "tabCreated", tab: tabAt(5, "five") }, 1);
+		const hello = { ...HELLO, instanceId: "panel-browser", tabs: [tabAt(1, "one")], tabEventsBeforeSnapshot: 1_001 };
+		sendRelay(host, hello, 1);
+		const tabIds = await chatTabIds(host);
+		rpc(host, "quit");
+		await host.done;
+		expect(tabIds).toEqual([1, 5]);
+	}, 20_000);
+
+	// Tab 1 alone: tab 2's removal, posted after the tab read, retires the tab the hello still lists.
+	it("keeps a removal dropped at the bound before a chat link's hello", async () => {
+		const host = await startHost();
+		startChat(host);
+		await host.waitFor("linked");
+		for (let sent = 0; sent < 999; sent++) sendRelay(host, { t: "tabUpdated", tab: tabAt(1, "one") }, 1);
+		sendRelay(host, { t: "tabRemoved", tabId: 2 }, 1);
+		// The 1,001st event before the hello: the relay's bound of early events.
+		sendRelay(host, { t: "tabUpdated", tab: tabAt(1, "one") }, 1);
+		const tabs = [tabAt(1, "one"), tabAt(2, "two")];
+		sendRelay(host, { ...HELLO, instanceId: "panel-browser", tabs, tabEventsBeforeSnapshot: 999 }, 1);
+		const tabIds = await chatTabIds(host);
+		rpc(host, "quit");
+		await host.done;
+		expect(tabIds).toEqual([1]);
+	}, 20_000);
 
 	it.each([{ mode: "lead" }, { mode: "follow" }])(
 		"forwards an older extension's untagged frames to the current link ($mode)",
