@@ -19,11 +19,11 @@
 
 ### Fixed
 
-- Automatic and explicit Biome diagnostics no longer overlap native scans within one process, and cancellation stops owned native descendants before the next scan.
-- Biome diagnostics use each target's applicable nested or external project without bypassing operator binary-source restrictions.
-- Failed, cancelled and unusable diagnostic reports remain visible beside successful findings, including late reports and terminal/native diagnostic cards.
-- RPC stdin EOF cancels a session's Biome scans without discarding diagnostic outcomes that settle before the session is disposed. An in-flight write keeps its own diagnostic outcome when its session owner is disposed.
-- Unusable Biome reports retain the CLI's stderr cause instead of reporting only a missing or malformed JSON report.
+- Automatic and explicit Biome diagnostics no longer overlap native scans within one process, and cancellation stops owned native descendants before the next scan ([#22572](https://github.com/can1357/oh-my-pi/pull/22572) by [@sjawhar](https://github.com/sjawhar)).
+- Biome diagnostics use each target's applicable nested or external project without bypassing operator binary-source restrictions ([#22572](https://github.com/can1357/oh-my-pi/pull/22572) by [@sjawhar](https://github.com/sjawhar)).
+- Failed, cancelled and unusable diagnostic reports remain visible beside successful findings, including late reports and terminal/native diagnostic cards ([#22572](https://github.com/can1357/oh-my-pi/pull/22572) by [@sjawhar](https://github.com/sjawhar)).
+- RPC stdin EOF cancels a session's Biome scans without discarding diagnostic outcomes that settle before the session is disposed. An in-flight write keeps its own diagnostic outcome when its session owner is disposed ([#22572](https://github.com/can1357/oh-my-pi/pull/22572) by [@sjawhar](https://github.com/sjawhar)).
+- Unusable Biome reports retain the CLI's stderr cause instead of reporting only a missing or malformed JSON report ([#22572](https://github.com/can1357/oh-my-pi/pull/22572) by [@sjawhar](https://github.com/sjawhar)).
 - The status line draws the auto thinking marker and the resolved level icon with a space between them instead of touching as one glyph ([#22512](https://github.com/can1357/oh-my-pi/pull/22512) by [@akainth015](https://github.com/akainth015))
 - The environment variable guide no longer lists unused terminal flags. It now says `PI_NO_SYNC_OUTPUT` disables synchronized output only when set to `1`, and lists the other values that turn it on or off ([#22538](https://github.com/can1357/oh-my-pi/pull/22538) by [@eggpeat](https://github.com/eggpeat))
 - When a stream goes quiet after showing part of a reply, omp keeps that text so recovery can continue from it and drops unfinished tool calls ([#22511](https://github.com/can1357/oh-my-pi/pull/22511) by [@yeongjunyoo](https://github.com/yeongjunyoo))
