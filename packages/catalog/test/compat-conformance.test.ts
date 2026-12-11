@@ -18,8 +18,9 @@ const RUNTIME_ONLY_PROVIDERS = new Set([
 	"synthetic-search",
 	"openai-codex-device",
 	// Live (often credential- or deployment-scoped) discovery; nothing frozen into the bundle:
-	// charmHyper/singularityapi/otari/bifrost/modal ModelManagerOptions.
+	// charmHyper/trustedrouter/singularityapi/otari/bifrost/modal ModelManagerOptions.
 	"charm-hyper",
+	"trustedrouter",
 	"singularityapi-dev",
 	"singularityapi-tech",
 	"otari",
