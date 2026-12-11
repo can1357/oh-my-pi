@@ -4,12 +4,12 @@
 
 ### Added
 
-- `Host.presentNow()` presents pending changes at once instead of at the frame timer, so they show before synchronous work that would hold the timer back.
-- Set `SurfaceTemplate.coverInline` to show another view in Tern without discarding the inline transcript underneath. Tern draws it in the transcript's place, as a chat at its latest message; a Tern without the `inline` feature shows it in the inline transcript itself.
+- Added `Host.presentNow()` to display pending changes immediately, before synchronous work can delay the next frame.
+- Added `SurfaceTemplate.coverInline` to let a view temporarily replace Tern’s inline transcript without discarding it. The covering view appears as a chat positioned at its latest message; when Tern’s `inline` feature is disabled, the view appears within the inline transcript instead.
 
 ### Fixed
 
-- Fixed streamed Markdown showing a stray `$` or `$$` after text that only looks like the start of a formula
+- Fixed stray `$` or `$$` appearing in streamed Markdown after text that resembles the start of a math expression.
 
 ## [19.4.11] - 2026-12-10
 
