@@ -1329,8 +1329,9 @@ export class Agent {
 	}
 
 	/**
-	 * Provide the messages a continuation puts ahead of the queued input it starts a run with: what the host must
-	 * tell the model before that input. Read after the queued batch is prepared, so it reflects the run's prompt.
+	 * Provide the messages put ahead of queued input, both when a continuation starts a run with it and when a run
+	 * delivers it at a stop boundary: what the host must tell the model before that input. Read after the queued batch
+	 * is prepared, so it reflects the prompt its turn runs with.
 	 */
 	setQueuedRunPrelude(fn: (() => AgentMessage[]) | undefined): void {
 		this.#queuedRunPrelude = fn;
@@ -2241,6 +2242,7 @@ export class Agent {
 			hasQueuedAsides: this.hasQueuedAsides,
 			getFollowUpMessages: signal => this.#dequeueAfterHooks("followUp", signal ?? loopSignal),
 			getAsideMessages: async boundary => (await this.#asideMessageProvider?.(boundary)) ?? [],
+			getQueuedRunPrelude: () => this.#queuedRunPrelude?.() ?? [],
 			onBeforeYield: () => this.#onBeforeYield?.(),
 			onDetachedToolUpdate: event => this.emitExternalEvent(event),
 			telemetry: this.#telemetry,

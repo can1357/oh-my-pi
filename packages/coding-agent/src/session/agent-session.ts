@@ -3267,7 +3267,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			}
 			return thunks;
 		});
-		// A continuation that starts with queued input reads what changed since the prompt was kept before that input.
+		// Queued input, whether a continuation starts a run with it or a run delivers it at its stop boundary, reads
+		// what changed since the prompt was kept before that input.
 		this.agent.setQueuedRunPrelude(() => this.#appendOnlyRunStart());
 		this.getToolCommandEntries = config.getToolCommandEntries ?? (() => []);
 		const sessionToolsHost: SessionToolsHost = {
@@ -7492,8 +7493,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/**
 	 * What an append-only model reads ahead of a run's own messages: the change from the prompt its requests keep to
 	 * the prompt this run uses, and the tools they do not declare yet, as hidden messages. A prompt, a wake, an idle
-	 * delivery, a continuation and each tool batch put them before the next model call, so a wake after a turn-only
-	 * override reads that it is gone.
+	 * delivery, a continuation, queued input at a stop boundary and each tool batch put them before the next model
+	 * call, so a wake after a turn-only override reads that it is gone.
 	 */
 	#appendOnlyRunStart(): CustomMessage[] {
 		const start: CustomMessage[] = [];

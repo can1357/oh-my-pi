@@ -6,7 +6,8 @@
  *
  * The provider reads and reports the kept prefix through {@link AppendOnlyResponses.store}; the session keeps it
  * as an `openai-responses-prefix` custom entry per model and compaction epoch, so a restart, a cache lapse or a
- * switch back to the model continues it. Prompt changes and added tools are hidden custom messages
+ * switch back to the model continues it. A request that keeps no prefix still keeps the system prompt: while none is
+ * kept, its entry holds only the system prompt it sent. Prompt changes and added tools are hidden custom messages
  * (`system-prompt-change`, `additional-tools`) placed in the transcript before the user turn they reach.
  */
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
@@ -14,6 +15,7 @@ import type { Model, Tool } from "@oh-my-pi/pi-ai";
 import type {
 	OpenAIResponsesPrefix,
 	OpenAIResponsesPrefixStore,
+	OpenAIResponsesSystemPrompt,
 } from "@oh-my-pi/pi-ai/providers/openai-responses-prefix";
 import { isAppendOnlyResponsesModel } from "@oh-my-pi/pi-ai/providers/openai-shared";
 import { normalizeSystemPrompts } from "@oh-my-pi/pi-ai/utils";
@@ -49,6 +51,9 @@ export interface AdditionalToolsDetails extends AppendOnlyScope {
 }
 
 type PrefixRecord = OpenAIResponsesPrefix & AppendOnlyScope;
+/** A record that holds only the system prompt a request that kept no prefix sent. */
+type PromptRecord = OpenAIResponsesSystemPrompt & AppendOnlyScope;
+type KeptRecord = PrefixRecord | PromptRecord;
 
 /** The model as the provider's prompt cache knows it: a different API, host or id starts another prefix. */
 export function appendOnlyModelKey(model: Model): string {
@@ -74,16 +79,21 @@ function isStringArray(value: unknown): value is string[] {
 	return Array.isArray(value) && value.every(item => typeof item === "string");
 }
 
-function isPrefixRecord(value: unknown): value is PrefixRecord {
+function isKeptRecord(value: unknown): value is KeptRecord {
+	if (!isRecord(value) || typeof value.modelKey !== "string" || typeof value.epoch !== "string") return false;
+	if (!isStringArray(value.systemPrompt)) return false;
+	if (value.builtSystemPrompt !== undefined && !isStringArray(value.builtSystemPrompt)) return false;
+	if (value.toolNames === undefined) return true;
 	return (
-		isRecord(value) &&
-		typeof value.modelKey === "string" &&
-		typeof value.epoch === "string" &&
-		isStringArray(value.systemPrompt) &&
 		isStringArray(value.toolNames) &&
 		(value.tools === undefined || Array.isArray(value.tools)) &&
 		(value.effort === undefined || (isRecord(value.effort) && Array.isArray(value.effort.transitions)))
 	);
+}
+
+/** Whether `record` keeps the request fields too, not only the system prompt. */
+function keepsFields(record: KeptRecord): record is PrefixRecord {
+	return "toolNames" in record;
 }
 
 function isSectionChange(value: unknown): value is PromptSectionChange {
@@ -106,25 +116,26 @@ function detailsIn(
 	return modelKey === scope.modelKey && epoch === scope.epoch ? message.details : undefined;
 }
 
-/** `entry` as a kept-prefix record of compaction epoch `epoch`, when it is one. */
-function prefixRecordIn(entry: SessionEntry, epoch: string): PrefixRecord | undefined {
+/** `entry` as a kept-prefix record of compaction epoch `epoch`, also one that holds only the system prompt. */
+function keptRecordIn(entry: SessionEntry, epoch: string): KeptRecord | undefined {
 	return entry.type === "custom" &&
 		entry.customType === OPENAI_RESPONSES_PREFIX_CUSTOM_TYPE &&
-		isPrefixRecord(entry.data) &&
+		isKeptRecord(entry.data) &&
 		entry.data.epoch === epoch
 		? entry.data
 		: undefined;
 }
 
 /**
- * Whether the latest compaction epoch of `branch` keeps an append-only model's prefix, whichever model is active now:
- * that prefix holds every item its requests sent, so a pass that rewrites one (a prune) breaks it.
+ * Whether the latest compaction epoch of `branch` keeps an append-only model's prefix, whichever model is active now,
+ * also when every request of the epoch kept only the system prompt: that prefix holds every item its requests sent,
+ * so a pass that rewrites one (a prune) breaks it.
  */
 export function keepsAppendOnlyPrefix(branch: readonly SessionEntry[]): boolean {
 	const boundary = branch.findLastIndex(entry => entry.type === "compaction" || entry.type === "reset_boundary");
 	const epoch = boundary < 0 ? "" : branch[boundary].id;
 	for (let index = boundary + 1; index < branch.length; index++) {
-		if (prefixRecordIn(branch[index], epoch)) return true;
+		if (keptRecordIn(branch[index], epoch)) return true;
 	}
 	return false;
 }
@@ -133,7 +144,7 @@ interface BranchScan {
 	branch: readonly SessionEntry[];
 	scanned: number;
 	epoch: string;
-	records: Map<string, PrefixRecord>;
+	records: Map<string, KeptRecord>;
 }
 
 /** The kept prefixes of the active branch's current compaction epoch, one per append-only model. */
@@ -156,7 +167,7 @@ export class AppendOnlyResponses {
 				scan.epoch = entry.id;
 				scan.records.clear();
 			} else {
-				const record = prefixRecordIn(entry, scan.epoch);
+				const record = keptRecordIn(entry, scan.epoch);
 				if (record) scan.records.set(record.modelKey, record);
 			}
 		}
@@ -168,9 +179,15 @@ export class AppendOnlyResponses {
 		return this.#read().epoch;
 	}
 
-	/** `model`'s kept prefix in the current epoch, once its first request there was accepted. */
-	#kept(model: Model): PrefixRecord | undefined {
+	/** `model`'s kept system prompt in the current epoch, once a request there was accepted. */
+	#kept(model: Model): KeptRecord | undefined {
 		return isAppendOnlyResponsesModel(model) ? this.#read().records.get(appendOnlyModelKey(model)) : undefined;
+	}
+
+	/** `model`'s kept prefix in the current epoch, once a request there that keeps the fields was accepted. */
+	#keptPrefix(model: Model): PrefixRecord | undefined {
+		const kept = this.#kept(model);
+		return kept && keepsFields(kept) ? kept : undefined;
 	}
 
 	/** Drops the branch view on session disposal. */
@@ -179,9 +196,9 @@ export class AppendOnlyResponses {
 	}
 
 	/**
-	 * The prefix store of a main request to `model`; undefined unless the model is append-only. `previous` is read
-	 * when the provider asks. A store whose session or epoch has moved on by the time its request is accepted
-	 * records nothing.
+	 * The prefix store of a main request to `model`; undefined unless the model is append-only. `previous` and
+	 * `previousSystemPrompt` are read when the provider asks. A store whose session or epoch has moved on by the time
+	 * its request is accepted records nothing.
 	 */
 	store(model: Model): OpenAIResponsesPrefixStore | undefined {
 		if (!isAppendOnlyResponsesModel(model)) return undefined;
@@ -192,15 +209,21 @@ export class AppendOnlyResponses {
 			const scan = this.#read();
 			return scan.epoch === epoch ? scan.records.get(modelKey) : undefined;
 		};
+		const append = (kept: OpenAIResponsesSystemPrompt) => {
+			if (this.sessionManager.getSessionId() !== sessionId || this.#read().epoch !== epoch) return;
+			const record: KeptRecord = { modelKey, epoch, ...structuredCloneJSON(kept) };
+			this.sessionManager.appendCustomEntry(OPENAI_RESPONSES_PREFIX_CUSTOM_TYPE, record);
+		};
 		return {
 			get previous() {
+				const kept = current();
+				return kept && keepsFields(kept) ? kept : undefined;
+			},
+			get previousSystemPrompt() {
 				return current();
 			},
-			record: prefix => {
-				if (this.sessionManager.getSessionId() !== sessionId || this.#read().epoch !== epoch) return;
-				const record: PrefixRecord = { modelKey, epoch, ...structuredCloneJSON(prefix) };
-				this.sessionManager.appendCustomEntry(OPENAI_RESPONSES_PREFIX_CUSTOM_TYPE, record);
-			},
+			record: append,
+			recordSystemPrompt: append,
 		};
 	}
 
@@ -217,7 +240,10 @@ export class AppendOnlyResponses {
 		const kept = this.#kept(model);
 		if (!kept) return undefined;
 		const scope: AppendOnlyScope = { modelKey: kept.modelKey, epoch: kept.epoch };
-		const told = new Map(promptSections(kept.systemPrompt).map(section => [promptSectionKey(section), section]));
+		// A payload hook's edit of the sent items is not the session's: changes are told against the prompt they
+		// were built from.
+		const toldPrompt = kept.builtSystemPrompt ?? kept.systemPrompt;
+		const told = new Map(promptSections(toldPrompt).map(section => [promptSectionKey(section), section]));
 		for (const message of messages) {
 			const details = detailsIn(message, SYSTEM_PROMPT_CHANGE_MESSAGE_TYPE, scope);
 			if (!details || !Array.isArray(details.changes)) continue;
@@ -257,7 +283,7 @@ export class AppendOnlyResponses {
 		tools: readonly Tool[],
 		messages: readonly AgentMessage[],
 	): CustomMessage<AdditionalToolsDetails> | undefined {
-		const kept = this.#kept(model);
+		const kept = this.#keptPrefix(model);
 		if (!kept) return undefined;
 		const scope: AppendOnlyScope = { modelKey: kept.modelKey, epoch: kept.epoch };
 		const declared = new Set(kept.toolNames);
@@ -284,7 +310,7 @@ export class AppendOnlyResponses {
 	 * `messages`. A call to such a tool that is no longer active is refused, not routed to another tool.
 	 */
 	declares(model: Model, name: string, messages: readonly AgentMessage[]): boolean {
-		const kept = this.#kept(model);
+		const kept = this.#keptPrefix(model);
 		if (!kept) return false;
 		if (kept.toolNames.includes(name)) return true;
 		const scope: AppendOnlyScope = { modelKey: kept.modelKey, epoch: kept.epoch };

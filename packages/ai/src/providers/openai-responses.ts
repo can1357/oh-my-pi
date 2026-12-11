@@ -87,7 +87,11 @@ import {
 import { markMissingCopilotUsageFrame } from "./github-copilot-billing";
 import { resolveCopilotRequestIdentity, wrapFetchForCopilotFallback } from "./github-copilot-headers";
 import { OpenAIResponsesRequestRejection } from "./openai-request-error";
-import type { OpenAIResponsesPrefix, OpenAIResponsesPrefixStore } from "./openai-responses-prefix";
+import type {
+	OpenAIResponsesPrefix,
+	OpenAIResponsesPrefixStore,
+	OpenAIResponsesSystemPrompt,
+} from "./openai-responses-prefix";
 import type {
 	Tool as OpenAITool,
 	ReasoningEffort,
@@ -232,8 +236,9 @@ export interface OpenAIResponsesOptions extends StreamOptions {
 	omitStainlessTimeoutHeader?: boolean;
 	/**
 	 * The conversation's kept prefix on an append-only model (`isAppendOnlyResponsesModel`): requests send its
-	 * fields, and each accepted request whose prefix differs is recorded. Ignored on other models, and by a request
-	 * whose tools carry MCP credentials or that forces a named tool on a host that cannot name one.
+	 * fields, and each accepted request whose prefix differs is recorded. Ignored on other models. A request whose
+	 * tools carry MCP credentials or that forces a named tool on a host that cannot name one keeps only the system
+	 * prompt: it sends the kept one, or records the one it sent while none is kept.
 	 */
 	openAIResponsesPrefix?: OpenAIResponsesPrefixStore;
 }
@@ -878,10 +883,13 @@ const streamOpenAIResponsesOnce = (
 			// An append-only model's conversation keeps its prefix (see `buildParams`). `heldPrefix` is the record the
 			// request started from; a strict-schema fallback replaces it with the refused attempt's fields minus
 			// `strict`, for the rest of this request. The session's record changes only when an attempt is accepted.
+			// `keptSystemPrompt` is the kept system prompt, also when no accepted request kept the other fields yet.
 			const prefixStore = isAppendOnlyResponsesModel(model) ? options?.openAIResponsesPrefix : undefined;
 			const recordedPrefix = prefixStore?.previous;
+			const keptSystemPrompt = prefixStore?.previousSystemPrompt;
 			let heldPrefix = recordedPrefix;
 			let activePrefix: OpenAIResponsesPrefix | undefined;
+			let activeSystemPrompt: OpenAIResponsesSystemPrompt | undefined;
 			const buildOptions: OpenAIResponsesOptions | undefined = prefixStore
 				? {
 						...options,
@@ -889,7 +897,11 @@ const streamOpenAIResponsesOnce = (
 							get previous() {
 								return heldPrefix;
 							},
+							get previousSystemPrompt() {
+								return heldPrefix ?? keptSystemPrompt;
+							},
 							record() {},
+							recordSystemPrompt() {},
 						},
 					}
 				: options;
@@ -916,7 +928,8 @@ const streamOpenAIResponsesOnce = (
 			};
 			const applyPayloadReplacement = async (requestParams: OpenAIResponsesSamplingParams) => {
 				// The hook gets copies of the kept fields, so an in-place edit cannot reach the record, and a request
-				// that keeps its prefix sends the kept fields and leading developer items whatever the hook returns.
+				// that keeps its prefix sends the kept fields whatever the hook returns. Every request sends the kept
+				// system prompt, also one that keeps no other field.
 				const hookParams =
 					heldPrefix && options?.onPayload
 						? {
@@ -936,10 +949,9 @@ const streamOpenAIResponsesOnce = (
 					if (activePrefix) withoutPlannedEffortUpdate(payload, activePrefix.effort, heldPrefix?.effort);
 					activePrefix = undefined;
 				}
-				if (heldPrefix && activePrefix) {
-					applyResponsesPrefixFields(payload, heldPrefix);
-					restoreResponsesSystemPrompt(payload, heldPrefix.systemPrompt);
-				}
+				if (heldPrefix && activePrefix) applyResponsesPrefixFields(payload, heldPrefix);
+				const keptPrompt = heldPrefix ?? keptSystemPrompt;
+				if (keptPrompt) restoreResponsesSystemPrompt(payload, keptPrompt.systemPrompt);
 				return payload;
 			};
 			// Rebuilt with each request so the table reflects the tools that
@@ -958,6 +970,7 @@ const streamOpenAIResponsesOnce = (
 				const { params, trailingScaffoldingItems } = builtParams;
 				wireToolNames = builtParams.toolNamesByWire;
 				activePrefix = builtParams.appendOnlyPrefix;
+				activeSystemPrompt = builtParams.appendOnlySystemPrompt;
 				if (chainState && !chainState.disabled) params.store = true;
 				applyReasoningEffortFallbackForRequest(params);
 				const chained: OpenAIResponsesChainedParams =
@@ -1167,15 +1180,21 @@ const streamOpenAIResponsesOnce = (
 							if (useWebSocket) {
 								openaiStream = await primeResponsesWebSocketStream(timeResponsesStream(openaiStream));
 							}
-							if (prefixStore && activePrefix) {
+							const keptPrompt = heldPrefix ?? keptSystemPrompt;
+							const built = activePrefix;
+							const builtSystemPrompt = keptPrompt ? undefined : activeSystemPrompt;
+							if (prefixStore && (built || builtSystemPrompt)) {
 								// Recorded at the stream's first event that accepts the request: a 200 can still reject it.
-								openaiStream = recordPrefixOnAcceptance(
-									openaiStream,
-									prefixStore,
-									activePrefix,
-									chained.params,
-									!recordedPrefix,
-								);
+								// A request that keeps no prefix records only the system prompt it sent, while none is kept.
+								const sent = chained.params;
+								const startsRecord = !recordedPrefix;
+								openaiStream = onAcceptance(openaiStream, () => {
+									if (built) {
+										recordAcceptedPrefix(prefixStore, built, sent, startsRecord, keptPrompt !== undefined);
+									} else if (builtSystemPrompt) {
+										recordAcceptedSystemPrompt(prefixStore, builtSystemPrompt, sent);
+									}
+								});
 							}
 							if (pendingReasoningEffortFallback) {
 								// Explicit-disable fallbacks (none -> lowest allowed) are
@@ -1297,6 +1316,7 @@ const streamOpenAIResponsesOnce = (
 							);
 							const currentParams = currentBuilt.params;
 							activePrefix = currentBuilt.appendOnlyPrefix;
+							activeSystemPrompt = currentBuilt.appendOnlySystemPrompt;
 							// Only ZDR forces `store: false` (the org never persists responses). A
 							// non-ZDR stale baseline is transient, so keep storing: the full-context
 							// retry must be chainable next turn, and the consecutive stale-failure
@@ -1811,14 +1831,18 @@ export function buildParams(
 	toolNamesByWire: ReadonlyMap<string, string> | undefined;
 	/** The request's prefix fields, when its conversation keeps them (an append-only model with a prefix store). */
 	appendOnlyPrefix?: OpenAIResponsesPrefix;
+	/** The request's system prompt, kept by every request of an append-only conversation (with a prefix store). */
+	appendOnlySystemPrompt?: OpenAIResponsesSystemPrompt;
 } {
 	// An append-only model's conversation keeps the first accepted request's leading developer items, tools,
-	// reasoning and `text.format` until it compacts; `kept` is that record, once there is one.
+	// reasoning and `text.format` until it compacts; `kept` is that record, once there is one, and `keptSystemPrompt`
+	// its system prompt, or before it, the one an accepted request that kept no prefix sent.
 	const appendOnly = isAppendOnlyResponsesModel(model);
 	const prefixStore = appendOnly ? options?.openAIResponsesPrefix : undefined;
 	const kept = prefixStore?.previous;
+	const keptSystemPrompt = prefixStore?.previousSystemPrompt;
 	// A request keeps no prefix when its tools carry MCP credentials, which its record would persist, or when it must
-	// restrict its tools to a named function (below): it sends the fields it builds and records nothing.
+	// restrict its tools to a named function (below): it sends its own fields and records only its system prompt.
 	let keepsPrefix = prefixStore !== undefined && !carriesToolCredentials(options?.extraBody?.tools);
 	// Thinking Off runs at the model's lowest effort there: `none` cannot ride a `configuration_update`, and the
 	// request-level reasoning cannot change.
@@ -1886,7 +1910,9 @@ export function buildParams(
 		dropEncryptedReasoning,
 	});
 
-	const systemPrompts = kept?.systemPrompt ?? normalizeSystemPrompts(context.systemPrompt);
+	const systemPrompts = keptSystemPrompt?.systemPrompt ?? normalizeSystemPrompts(context.systemPrompt);
+	const appendOnlySystemPrompt: OpenAIResponsesSystemPrompt | undefined =
+		prefixStore && (keptSystemPrompt ? systemPromptOf(keptSystemPrompt) : { systemPrompt: systemPrompts });
 	let systemInstructions: string | undefined;
 	if (systemPrompts.length > 0) {
 		if (policy.messages.systemRole === "developer" || model.compat.uncachedInstructions) {
@@ -2050,10 +2076,10 @@ export function buildParams(
 
 	applyOpenAIExtraBody(params, options?.extraBody);
 	let appendOnlyPrefix: OpenAIResponsesPrefix | undefined;
-	if (keepsPrefix) {
+	if (keepsPrefix && appendOnlySystemPrompt) {
 		if (kept) applyResponsesPrefixFields(params, kept);
 		appendOnlyPrefix = {
-			systemPrompt: systemPrompts,
+			...appendOnlySystemPrompt,
 			tools: params.tools,
 			toolNames: kept?.toolNames ?? declaredToolNames,
 			reasoning: params.reasoning,
@@ -2075,7 +2101,14 @@ export function buildParams(
 		trailingScaffoldingItems = 1;
 	}
 
-	return { params, trailingScaffoldingItems, strictToolsApplied, toolNamesByWire: wireToolNames, appendOnlyPrefix };
+	return {
+		params,
+		trailingScaffoldingItems,
+		strictToolsApplied,
+		toolNamesByWire: wireToolNames,
+		appendOnlyPrefix,
+		appendOnlySystemPrompt,
+	};
 }
 
 /**
@@ -2175,10 +2208,9 @@ function recordAcceptedPrefix(
 	built: OpenAIResponsesPrefix,
 	sent: OpenAIResponsesSamplingParams,
 	startsRecord: boolean,
+	keptSystemPrompt: boolean,
 ): void {
-	// A chained request sent the leading developer items with the response it continues.
-	const systemPrompt =
-		sent.previous_response_id == null ? sentSystemPrompt(sent.input, built.systemPrompt) : built.systemPrompt;
+	const systemPrompt = acceptedSystemPrompt(built, sent, keptSystemPrompt);
 	if (!systemPrompt) return;
 	const { tools, reasoning, text } = sent;
 	let effort = built.effort;
@@ -2187,9 +2219,9 @@ function recordAcceptedPrefix(
 		effort = { ...effort, baseEffort: sentEffort, currentEffort: sentEffort };
 	}
 	const accepted: OpenAIResponsesPrefix = {
-		...built,
-		systemPrompt,
+		...systemPrompt,
 		tools,
+		toolNames: built.toolNames,
 		reasoning,
 		textFormat: text?.format,
 		effort,
@@ -2197,6 +2229,7 @@ function recordAcceptedPrefix(
 	const previous = store.previous;
 	const fields = (prefix: OpenAIResponsesPrefix) => [
 		prefix.systemPrompt,
+		prefix.builtSystemPrompt,
 		prefix.tools,
 		prefix.toolNames,
 		prefix.reasoning,
@@ -2206,24 +2239,54 @@ function recordAcceptedPrefix(
 	if (!previous || !Bun.deepEquals(fields(previous), fields(accepted))) store.record(accepted);
 }
 
-/**
- * `events`, recording the request's prefix once, at the first event, when that event does not reject the request
- * (`error`, `response.failed`): an HTTP 200 stream can still refuse it there.
- */
-async function* recordPrefixOnAcceptance(
-	events: AsyncIterable<ResponseStreamEvent>,
+/** Reports the system prompt an accepted request that keeps no prefix sent, while the conversation keeps none. */
+function recordAcceptedSystemPrompt(
 	store: OpenAIResponsesPrefixStore,
-	built: OpenAIResponsesPrefix,
+	built: OpenAIResponsesSystemPrompt,
 	sent: OpenAIResponsesSamplingParams,
-	startsRecord: boolean,
+): void {
+	const systemPrompt = acceptedSystemPrompt(built, sent, false);
+	if (systemPrompt) store.recordSystemPrompt(systemPrompt);
+}
+
+/**
+ * The system prompt an accepted request kept. A request that started from a kept one sent it as kept
+ * (`restoreResponsesSystemPrompt`), and a chained request sent it with the response it continues. Otherwise it is
+ * the leading developer items as sent, beside the blocks they were built from when a payload hook changed them;
+ * undefined when the hook removed or reordered them, so the items no longer stand for the blocks.
+ */
+function acceptedSystemPrompt(
+	built: OpenAIResponsesSystemPrompt,
+	sent: OpenAIResponsesSamplingParams,
+	keptSystemPrompt: boolean,
+): OpenAIResponsesSystemPrompt | undefined {
+	if (keptSystemPrompt || sent.previous_response_id != null) return systemPromptOf(built);
+	const systemPrompt = sentSystemPrompt(sent.input, built.systemPrompt);
+	if (!systemPrompt) return undefined;
+	return systemPrompt.every((text, index) => text === built.systemPrompt[index])
+		? { systemPrompt }
+		: { systemPrompt, builtSystemPrompt: built.systemPrompt };
+}
+
+/** The system prompt fields of a kept prompt or prefix. */
+function systemPromptOf(prompt: OpenAIResponsesSystemPrompt): OpenAIResponsesSystemPrompt {
+	const { systemPrompt, builtSystemPrompt } = prompt;
+	return builtSystemPrompt ? { systemPrompt, builtSystemPrompt } : { systemPrompt };
+}
+
+/**
+ * `events`, calling `accept` once, at the first event, when that event does not reject the request (`error`,
+ * `response.failed`): an HTTP 200 stream can still refuse it there.
+ */
+async function* onAcceptance(
+	events: AsyncIterable<ResponseStreamEvent>,
+	accept: () => void,
 ): AsyncGenerator<ResponseStreamEvent> {
 	let first = true;
 	for await (const event of events) {
 		if (first) {
 			first = false;
-			if (event.type !== "error" && event.type !== "response.failed") {
-				recordAcceptedPrefix(store, built, sent, startsRecord);
-			}
+			if (event.type !== "error" && event.type !== "response.failed") accept();
 		}
 		yield event;
 	}
@@ -2240,11 +2303,16 @@ function carriesToolCredentials(tools: unknown): boolean {
 	);
 }
 
-/** The text of a system prompt block as `buildParams` sends it: a developer item with plain string content. */
-function systemPromptItemText(item: ResponseInput[number]): string | undefined {
-	return "role" in item && item.role === "developer" && "content" in item && typeof item.content === "string"
-		? item.content
-		: undefined;
+/**
+ * The text of a developer message item: a system prompt block as `buildParams` sends it (plain string content), or
+ * the explicit form a payload hook may return (one `input_text` part).
+ */
+function developerItemText(item: ResponseInput[number]): string | undefined {
+	if (!("role" in item) || item.role !== "developer" || !("content" in item)) return undefined;
+	const content = item.content;
+	if (typeof content === "string") return content;
+	const part = content.length === 1 ? content[0] : undefined;
+	return part?.type === "input_text" ? part.text : undefined;
 }
 
 /**
@@ -2257,7 +2325,7 @@ function sentSystemPrompt(
 ): string[] | undefined {
 	const sent: string[] = [];
 	for (const item of Array.isArray(input) ? input : []) {
-		const text = systemPromptItemText(item);
+		const text = developerItemText(item);
 		if (text === undefined) break;
 		sent.push(text);
 	}
@@ -2265,19 +2333,30 @@ function sentSystemPrompt(
 	return sent.some((text, index) => text !== built[index] && built.includes(text)) ? undefined : sent;
 }
 
-/** Puts a kept system prompt back as a full request's leading developer items where a payload hook changed them. */
+/**
+ * Puts a kept system prompt back as a full request's developer items after a payload hook, once. The hook's copies
+ * of the kept blocks, in either form and wherever it left them, are replaced in place; with none left, the leading
+ * developer items it edited are; only with neither do the kept items go in front.
+ */
 function restoreResponsesSystemPrompt(params: OpenAIResponsesSamplingParams, systemPrompt: readonly string[]): void {
 	const input = params.input;
 	if (params.previous_response_id != null || !Array.isArray(input)) return;
-	let leading = 0;
-	while (leading < input.length && systemPromptItemText(input[leading]!) !== undefined) leading++;
-	if (
-		leading === systemPrompt.length &&
-		systemPrompt.every((text, index) => systemPromptItemText(input[index]!) === text)
-	) {
+	const kept = systemPrompt.map(content => ({ role: "developer" as const, content }));
+	const copies = new Set(
+		input.filter(item => {
+			const text = developerItemText(item);
+			return text !== undefined && systemPrompt.includes(text);
+		}),
+	);
+	if (copies.size === 0) {
+		let leading = 0;
+		while (leading < input.length && developerItemText(input[leading]!) !== undefined) leading++;
+		params.input = [...kept, ...input.slice(leading)];
 		return;
 	}
-	params.input = [...systemPrompt.map(content => ({ role: "developer" as const, content })), ...input.slice(leading)];
+	const at = input.findIndex(item => copies.has(item));
+	const rest = input.filter(item => !copies.has(item));
+	params.input = [...rest.slice(0, at), ...kept, ...rest.slice(at)];
 }
 
 /**
