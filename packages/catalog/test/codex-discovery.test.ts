@@ -179,7 +179,10 @@ describe("Codex model discovery", () => {
 		// GPT-6 plain rows are bundled, so their `-wm` listing alone also yields the plain route.
 		const slugs = [
 			...["gpt-6-astra", "gpt-6-sol", "gpt-6-luna"].map(plain => `${plain}-wm`),
-			...["gpt-6.1-sol", "gpt-6.1-terra", "gpt-6.2-astra", "gpt-6.2-sol"].flatMap(plain => [plain, `${plain}-wm`]),
+			...["gpt-6.1-sol", "gpt-6.1-terra", "gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.3-astra"].flatMap(plain => [
+				plain,
+				`${plain}-wm`,
+			]),
 		];
 		const byId = await discover(slugs.map(slug => ({ slug, context_window: 272_000 })));
 		const routes = new Set(slugs.flatMap(slug => [slug, slug.replace(/-wm$/, "")]));
@@ -189,6 +192,7 @@ describe("Codex model discovery", () => {
 			"gpt-6-astra": [card(10, 50, 1), { ...fastFlex, ultrafast: 8 }],
 			"gpt-6.2-astra": [card(8, 40, 0.4), { flex: 0.5, priority: 2, ultrafast: 6 }],
 			"gpt-6.2-sol": [card(2, 10, 0.1), { flex: 0.5, priority: 2, ultrafast: 6 }],
+			"gpt-6.3-astra": [card(8, 40, 0.4), { flex: 0.5, priority: 2 }],
 			"gpt-6.1-sol": [card(2, 10, 0.1), { ...fastFlex, ultrafast: 8 }],
 			"gpt-6.1-terra": [card(1, 5, 0.05), fastFlex],
 			"gpt-6-sol": [card(2, 10, 0.2), fastFlex],

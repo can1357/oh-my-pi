@@ -141,7 +141,7 @@ behavior {
 			exact="gpt-5.6-luna" exact="gpt-5.6-luna-pro" glob="*/gpt-5.6" glob="*/gpt-5.6-sol" \
 			glob="*/gpt-5.6-sol-pro" glob="*/gpt-5.6-luna" glob="*/gpt-5.6-luna-pro" \
 			glob="gpt-6.1-terra*" glob="*/gpt-6.1-terra*" glob="gpt-6.2-astra*" glob="*/gpt-6.2-astra*" \
-			glob="gpt-6.2-sol*" glob="*/gpt-6.2-sol*"
+			glob="gpt-6.2-sol*" glob="*/gpt-6.2-sol*" glob="gpt-6.3-astra*" glob="*/gpt-6.3-astra*"
 	}
 
 	// Z.AI and Zhipu emit timezone-naive account-reset wall clocks in Beijing
