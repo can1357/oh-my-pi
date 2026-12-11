@@ -5,7 +5,7 @@
 ### Added
 
 - Tern can move the session from the folder in its composer bar: the directory picked there runs through `/move`
-- `browser.hostBrowser` (`PI_BROWSER_HOST_BROWSER=1`) opens the pages omp shows you inside a Tern pane, such as an MCP sign-in page from `o2ctl mcp mount` or the stats dashboard, in your host's default browser instead of a Tern browser block, so you can reuse sessions you are already signed in to
+- `browser.hostBrowser` (`PI_BROWSER_HOST_BROWSER=1`) opens the pages omp shows you inside a Tern pane, such as an MCP sign-in page from `o2ctl mcp mount` or the stats dashboard, in your host's default browser instead of a Tern browser block, so you can reuse sessions you are already signed in to ([#22517](https://github.com/can1357/oh-my-pi/pull/22517) by [@unkndono](https://github.com/unkndono))
 
 ### Changed
 
