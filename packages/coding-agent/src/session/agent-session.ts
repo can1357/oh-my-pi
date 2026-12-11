@@ -16276,28 +16276,18 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// inference and queueing output nobody reads. Abort the request ourselves when
 		// we stop consuming it, without touching the caller's signal.
 		const streamAbort = new AbortController();
-		// OpenRouter reads the Responses wire `session_id` as a sticky-routing and
-		// grouping key, not as append-only provider conversation state, so a side
-		// request must share the main route to read the provider's prefix cache.
-		// Otherwise the side request gets routed independently and pays an uncached
-		// prompt. Everywhere else the id isolates append-only state (OpenAI/Codex),
-		// so it stays unique to the side request.
-		const sideSessionId =
-			model.compat !== undefined && "isOpenRouterHost" in model.compat && model.compat.isOpenRouterHost
-				? cacheSessionId
-				: args.conversationKey
-					? `${cacheSessionId}:side:conversation:${args.conversationKey}`
-					: `${cacheSessionId}:side:${Snowflake.next()}`;
+		const sideSessionId = args.conversationKey
+			? `${cacheSessionId}:side:conversation:${args.conversationKey}`
+			: `${cacheSessionId}:side:${Snowflake.next()}`;
 		const options = this.prepareSimpleStreamOptions(
 			{
 				apiKey: this.#modelRegistry.resolver(model, cacheSessionId),
-				// Side-channel turns on append-only providers (OpenAI/Codex) must not
-				// share conversation state with the main agent turn: IRC and /btw can
-				// run while the main turn is mid-tool-call. Keep the prompt-cache key
+				// Side-channel turns must not share OpenAI/Codex append-only
+				// conversation state with the main agent turn: IRC and /btw can run
+				// while the main turn is mid-tool-call. Keep the prompt-cache key
 				// stable, but isolate provider routing from the main conversation.
 				// Serialized BTW follow-ups reuse a topic-specific lineage; standalone
-				// side requests retain their unique request lineage. OpenRouter shares
-				// the main id above so sticky routing lands on the cache-warm provider.
+				// side requests retain their unique request lineage.
 				sessionId: sideSessionId,
 				// Request controls (OpenAI effort updates) still replay the main
 				// conversation's, so the side request keeps its cached prefix.
@@ -16374,9 +16364,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			streamAbort.abort();
 			throw obfuscateProviderError(this.#obfuscator, error);
 		} finally {
-			// A shared OpenRouter id is the main conversation's own routing identity;
-			// releasing it would drop the state the main request chain relies on.
-			if (!args.conversationKey && sideSessionId !== cacheSessionId) {
+			if (!args.conversationKey) {
 				for (const [providerKey, state] of this.#providerSessionState) {
 					try {
 						state.releaseSession?.(sideSessionId);

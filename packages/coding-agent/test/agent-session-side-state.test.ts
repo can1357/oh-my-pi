@@ -124,16 +124,20 @@ describe("one-shot side request state", () => {
 
 		expect(sideOptions).toHaveLength(2);
 		for (const options of sideOptions) {
-			expect(options.sessionId).toBe(session.sessionId);
+			// Local provider state stays isolated; only the wire routing id follows the parent.
+			expect(options.sessionId).toContain(":side:");
+			expect(options.sessionId).not.toBe(session.sessionId);
 			expect(options.promptCacheKey).toBe("main-cache");
 			expect(options.parentSessionId).toBe(session.sessionId);
 		}
-		expect(sideOptions[0].sessionId).not.toContain(":side:");
-		// The wire field OpenRouter routes on matches the preceding main request.
+		// The wire field OpenRouter routes on follows the parent conversation.
 		expect(bodies.map(body => body.session_id)).toEqual([session.sessionId, session.sessionId, session.sessionId]);
 		expect(bodies[1].prompt_cache_key).toBe("main-cache");
-		// The shared id is the main route's state; a side turn must not release it.
-		expect(released.size).toBe(0);
+		// One-shot side state is still released under its unique side id.
+		expect(released.size).toBe(1);
+		const recapId = sideOptions[1].sessionId;
+		if (recapId === undefined) throw new Error("Expected recap side session id");
+		expect([...released][0]).toBe(recapId);
 	});
 
 	it("keeps unique provider session ids on non-OpenRouter side requests", async () => {

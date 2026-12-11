@@ -368,6 +368,16 @@ describe("openai-responses cache affinity", () => {
 		expect(body.prompt_cache_key).toBe("cache-key-123");
 	});
 
+	it("routes OpenRouter Responses session_id by the parent conversation", async () => {
+		const { body } = await capture(
+			{ sessionId: "side-456", parentSessionId: "workflow-123", promptCacheKey: "cache-key-123" },
+			{ model: openRouterModel },
+		);
+
+		expect(body.session_id).toBe("workflow-123");
+		expect(body.prompt_cache_key).toBe("cache-key-123");
+	});
+
 	it.each([
 		[undefined, { type: "ephemeral" }],
 		["long" as const, { type: "ephemeral", ttl: "1h" }],
