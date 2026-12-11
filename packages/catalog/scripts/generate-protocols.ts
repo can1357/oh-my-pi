@@ -61,6 +61,8 @@ const DEVIN_ENUMS = [
 async function collectCursorMessages(): Promise<string[]> {
 	const symbols = new Set<string>();
 	const importPattern = /import(?:\s+type)?\s*\{([^}]*)\}\s*from\s*["']([^"']+)["'];/g;
+	const namespacePattern = /import(?:\s+type)?\s+\*\s+as\s+([\w$]+)\s+from\s*["']([^"']+)["'];/g;
+	const addSymbol = (symbol: string) => symbols.add(symbol.endsWith("Schema") ? symbol.slice(0, -6) : symbol);
 	const sourceFiles = await collectTypeScriptFiles(CURSOR_CONSUMER_DIRS);
 
 	for (const sourceFile of sourceFiles) {
@@ -74,7 +76,14 @@ async function collectCursorMessages(): Promise<string[]> {
 					.replace(/^type\s+/, "")
 					.replace(/\s+as\s+.+$/, "");
 				if (!symbol) continue;
-				symbols.add(symbol.endsWith("Schema") ? symbol.slice(0, -6) : symbol);
+				addSymbol(symbol);
+			}
+		}
+		for (const [, namespace, modulePath] of source.matchAll(namespacePattern)) {
+			if (!modulePath.endsWith("cursor-proto")) continue;
+			const alias = namespace.replaceAll("$", "\\$");
+			for (const [, member] of source.matchAll(new RegExp(`(?<![\\w$.])${alias}\\.([\\w$]+)`, "g"))) {
+				addSymbol(member);
 			}
 		}
 	}

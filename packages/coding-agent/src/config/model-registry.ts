@@ -1,6 +1,6 @@
 import { deserialize, serialize } from "bun:jsc";
 import * as path from "node:path";
-import type { ApiKeyResolver, FetchImpl, ResolvedApiKey, UsageProvider } from "@oh-my-pi/pi-ai";
+import type { ApiKeyResolver, CredentialSource, FetchImpl, ResolvedApiKey, UsageProvider } from "@oh-my-pi/pi-ai";
 import { type AuthApiKeyOptions, type AuthPeekOptions, oauthAccountKey } from "@oh-my-pi/pi-ai/auth-storage";
 import { registerCustomApi, unregisterCustomApis } from "@oh-my-pi/pi-ai/api-registry";
 import { getProviderHooks, type ProviderHooks, setProviderHooks } from "@oh-my-pi/pi-ai/provider-hooks";
@@ -35,7 +35,12 @@ import {
 	hasRuntimeProviderRules,
 	setRuntimeProviderRule,
 } from "@oh-my-pi/pi-catalog/compat/cascade";
-import { collapseBuiltVariants, reviewedCollapseTable } from "@oh-my-pi/pi-catalog/compat/collapse";
+import { setFallbackProviderImageBudget } from "@oh-my-pi/snapcompact";
+import {
+	collapseBuiltVariants,
+	collapsedVariantAliasRevision,
+	reviewedCollapseTable,
+} from "@oh-my-pi/pi-catalog/compat/collapse";
 import { readEndpointTypeDetection, writeEndpointTypeDetection } from "@oh-my-pi/pi-catalog/compat/endpoint-detection";
 import {
 	clampCodexContextWindow,
@@ -100,7 +105,7 @@ import { END_SLICE, runSlicedWork } from "../utils/sliced-work";
 import type { SearchParams } from "../web/search/providers/base";
 import type { SearchResponse } from "../web/search/types";
 import { type ApiKeyResolverModel, type ApiKeyResolverOptions, createApiKeyResolver } from "./api-key-resolver";
-import type { ConfigError, ConfigFile, LoadResult } from "./config-file";
+import { ConfigError, type ConfigFile, type LoadResult } from "./config-file";
 import {
 	buildCustomModelOverlay,
 	type CustomModelDefinitionLike,
@@ -178,6 +183,8 @@ import {
 	getUnknownCompatKeys,
 	ModelsConfigFile,
 	type ProviderValidationModel,
+	SKIPPED_MODELS_CONFIG_ENTRIES_STAGE,
+	skippedModelsConfigEntries,
 	validateProviderConfiguration,
 } from "./models-config";
 import { probeEndpointType } from "./endpoint-type-probe";
@@ -591,11 +598,16 @@ export type ResolvedRequestAuth =
 	  }
 	| { ok: false; error: string };
 
+const kAvailability = Symbol("modelRegistry.fullAvailability");
+interface FullCatalog extends Array<Model<Api>> {
+	[kAvailability]?: { known: readonly string[]; providers: Map<string, boolean> };
+}
+
 /**
  * Model registry - loads and manages models, resolves API keys via AuthStorage.
  */
 export class ModelRegistry {
-	#models: Model<Api>[] = [];
+	#models: FullCatalog = [];
 	#unprojectedModels: Model<Api>[] = [];
 	/**
 	 * Full-snapshot input to `#projectBaseModels`: resolved built-in, cached, and
@@ -605,6 +617,9 @@ export class ModelRegistry {
 	 */
 	#baseModels: Model<Api>[] = [];
 	#hasFullSnapshot = false;
+	// A previously materialized mirror keeps full-catalog lookup semantics but
+	// pays for the rebuilt snapshot on its next model read, not in the RPC handler.
+	#mirrorFullSnapshotPending = false;
 	#startupCatalog?: StartupCatalog;
 	#cachedStandardModelsByProvider: Map<string, Model<Api>[]> = new Map();
 	#pendingStandardCacheProviders: Set<string> = new Set();
@@ -621,6 +636,16 @@ export class ModelRegistry {
 	#catalogMetricRows: Model<Api>[] = [];
 	#catalogMetricRowKeys = new Set<string>();
 	#internedStaticModels: Map<string, Model<Api>> = new Map();
+	#knownProviderNames?: readonly string[];
+	// Keep the last lazy scope, not every possible combination of available providers.
+	#staticProjection?: {
+		providers: Set<string> | undefined;
+		models: Model<Api>[];
+		policyKey: string;
+		rulesRevision: number;
+		aliasRevision: number;
+		validUntil: number;
+	};
 	#providerLookupSnapshots: Map<string, Model<Api>[]> = new Map();
 	#fullKindSnapshots = new WeakMap<Model<Api>[], Partial<Record<ModelKind, Model<Api>[]>>>();
 	#customProviderApiKeys: Map<string, string> = new Map();
@@ -678,6 +703,11 @@ export class ModelRegistry {
 	#lastOnlineRefreshAt?: number;
 	#discoveryRetry?: Promise<void>;
 	#lastDiscoveryRetryAt = Number.NEGATIVE_INFINITY;
+	/** Account-coverage discovery passes in flight, by provider; see {@link #checkDiscoveryAccountCoverage}. */
+	readonly #accountCoveragePasses = new Map<string, Promise<void>>();
+	/** Account keys a coverage pass fetched that discovery still does not tag (denied, or listing nothing), by provider. */
+	readonly #undiscoverableAccounts = new Map<string, Set<string>>();
+	#accountCoverageCheckQueued = false;
 	/** Whether the first background discovery has settled; latches once so a late-armed waiter still resolves. */
 	#initialRefreshSettled = false;
 	/** Waiter armed before the initial background refresh starts (CLI kicks it off after the session is built, #10048). */
@@ -744,8 +774,9 @@ export class ModelRegistry {
 	#mirrorSeq = 0;
 	// Nesting depth of runtime-change entry points; only the outermost records a change.
 	#mirrorChangeDepth = 0;
-	// Discovery layer as last sent to mirrors; a flush resends it only when it moved.
-	#mirroredDiscovery: ModelRegistryDiscoveryLayer | undefined;
+	// Shared baseline for deltas: last sent by the owner, or last received by a mirror.
+	// Keep it separate from layers a mirror's replayed reload/registration may reset.
+	#mirroredDiscovery: ModelRegistryDiscoverySnapshot | undefined;
 
 	#captureCatalogMetrics(models: readonly Model<Api>[], replace: boolean): void {
 		const scored = models.filter(model => catalogMetricsOf(model) !== undefined);
@@ -983,7 +1014,12 @@ export class ModelRegistry {
 		this.#modelsConfigFile = ModelsConfigFile.relocate(modelsPath ?? path.join(getAgentDir(), "models.yml"));
 		this.#cacheDbPath =
 			options?.cacheDbPath ?? (modelsPath ? path.join(path.dirname(modelsPath), "models.db") : undefined);
-		if (!this.#owner) this.authStorage.keys.setResolver(resolveConfigValue);
+		if (!this.#owner) {
+			this.authStorage.keys.setResolver(resolveConfigValue);
+			// Logins join the pool after discovery ran: a new `/login`, or the logins an
+			// extension's credential source lends, which list seconds after startup discovery.
+			this.authStorage.credentials.onGeneration(() => this.#queueAccountCoverageCheck());
+		}
 		// Load config and cache-backed layers synchronously in the constructor.
 		this.#loadModels();
 		if (!hasRuntimeProviderRules()) {
@@ -1023,7 +1059,7 @@ export class ModelRegistry {
 		snapshot: ModelRegistryMirrorBatch;
 		unsubscribe: () => void;
 	} {
-		// Mirrors share one last-sent layer, which batches are relative to (`reorder` is):
+		// Mirrors share one last-sent layer, which row deltas are relative to:
 		// bring the subscribed ones up to date so this snapshot starts from that layer.
 		if (this.#mirrorListeners.size > 0) this.#flushMirror();
 		const discovery = this.#discoveryLayer();
@@ -1044,9 +1080,12 @@ export class ModelRegistry {
 	 */
 	applyMirrorBatch(batch: ModelRegistryMirrorBatch): void {
 		if (!this.#owner) throw new Error("applyMirrorBatch: this registry is not a mirror");
+		let restoreDiscovery = false;
 		for (const change of batch.changes) {
 			if (change.seq <= this.#mirrorSeq) continue;
+			if (change.kind !== "invalidateProjections" && change.kind !== "invalidateCommands") restoreDiscovery = true;
 			try {
+				if (change.kind === "register" && this.#hasFullSnapshot) this.#deferMirrorComposition();
 				this.#applyMirrorChange(change);
 			} catch (error) {
 				// The owner hit the same failure applying it; its partial effect is mirrored.
@@ -1057,7 +1096,9 @@ export class ModelRegistry {
 			}
 		}
 		this.#mirrorSeq = Math.max(this.#mirrorSeq, batch.seq);
-		if (batch.discovery) this.#installDiscoveryLayer(batch.discovery);
+		if (batch.discovery || (restoreDiscovery && this.#mirroredDiscovery)) {
+			this.#installDiscoveryLayer(batch.discovery, restoreDiscovery);
+		}
 	}
 
 	#applyMirrorChange(change: ModelRegistryMirrorChange): void {
@@ -1128,28 +1169,8 @@ export class ModelRegistry {
 		const current = this.#discoveryLayer();
 		const previous = this.#mirroredDiscovery;
 		this.#mirroredDiscovery = current;
-		let discovery: ModelRegistryDiscoveryLayer | undefined = current;
-		// Projection invalidation leaves the discovery layer intact. Other replayed
-		// changes may reset it (static reloads do), so resend the layer with those.
-		if (changes.every(change => change.kind === "invalidateProjections") && previous?.catalog && current.catalog) {
-			// A pass that re-lands a provider moves its rows to the end of the layer; the
-			// mirror already holds those rows, so it gets their new order, not a copy.
-			const rows =
-				sameItems(previous.catalog.metricRows, current.catalog.metricRows) &&
-				sameItems(previous.catalog.authoritativeProviders, current.catalog.authoritativeProviders) &&
-				sameItems(previous.catalog.replacedCacheProviders, current.catalog.replacedCacheProviders)
-					? matchDiscoveredRows(previous.catalog.models, current.catalog.models)
-					: undefined;
-			if (rows !== undefined) {
-				const statesUnchanged = sameItems(previous.states, current.states);
-				if (rows === "same") {
-					if (statesUnchanged && changes.length === 0) return;
-					discovery = statesUnchanged ? undefined : { states: current.states };
-				} else {
-					discovery = { states: current.states, reorder: rows };
-				}
-			}
-		}
+		const discovery = previous ? diffDiscovery(previous, current, changes) : current;
+		if (!discovery && changes.length === 0) return;
 		const batch: ModelRegistryMirrorBatch = { seq: this.#mirrorSeq, changes, discovery };
 		for (const listener of this.#mirrorListeners) {
 			try {
@@ -1162,7 +1183,7 @@ export class ModelRegistry {
 		}
 	}
 
-	#discoveryLayer(): ModelRegistryDiscoveryLayer {
+	#discoveryLayer(): ModelRegistryDiscoverySnapshot {
 		return {
 			states: [...this.#providerDiscoveryStates.values()],
 			catalog: {
@@ -1174,19 +1195,15 @@ export class ModelRegistry {
 		};
 	}
 
-	/** Mirror only: adopt the owner's discovery layer, recomposing the catalog when it came along. */
-	#installDiscoveryLayer(layer: ModelRegistryDiscoveryLayer): void {
+	/** Restore the owner's layer after replay, not the disk/cache layer the replay happened to leave behind. */
+	#installDiscoveryLayer(layer: ModelRegistryDiscoveryLayer | undefined, restore: boolean): void {
+		const previous = this.#mirroredDiscovery;
+		const snapshot = layer && "catalog" in layer ? layer : applyDiscoveryDelta(previous, layer);
+		this.#mirroredDiscovery = snapshot;
 		this.#startupCatalog = undefined;
-		this.#providerDiscoveryStates = new Map(layer.states.map(state => [state.provider, state]));
-		const catalog = layer.catalog;
-		if (!catalog) {
-			const reorder = layer.reorder;
-			if (!reorder) return;
-			const held = this.#runtimeDiscoveredModels;
-			this.#runtimeDiscoveredModels = Array.from(reorder, index => held[index]);
-			this.#recomposeMirrorCatalog();
-			return;
-		}
+		this.#providerDiscoveryStates = new Map(snapshot.states.map(state => [state.provider, state]));
+		const catalog = snapshot.catalog;
+		if (!restore && catalog === previous?.catalog) return;
 		if (catalog.replacedCacheProviders.length > 0) {
 			const replaced = new Set(catalog.replacedCacheProviders);
 			for (const provider of replaced) {
@@ -1199,17 +1216,22 @@ export class ModelRegistry {
 		this.#replacedCacheProviders = new Set(catalog.replacedCacheProviders);
 		this.#runtimeDiscoveredModels = catalog.models;
 		this.#runtimeAuthoritativeProviders = new Set(catalog.authoritativeProviders);
-		this.#catalogMetrics = new CatalogMetricsIndex(catalog.metricRows);
-		this.#catalogMetricRows = catalog.metricRows;
-		this.#recomposeMirrorCatalog();
+		if (this.#catalogMetricRows !== catalog.metricRows) {
+			this.#catalogMetrics = new CatalogMetricsIndex(catalog.metricRows);
+			this.#catalogMetricRows = catalog.metricRows;
+		}
+		this.#deferMirrorComposition();
 	}
 
-	#recomposeMirrorCatalog(): void {
-		const recompose = this.#hasFullSnapshot;
+	#deferMirrorComposition(): void {
+		const full = this.#hasFullSnapshot || this.#mirrorFullSnapshotPending;
 		this.#dropComposedCatalog();
-		// Like the owner after a discovery pass: a composed catalog is rebuilt as the update
-		// lands, not on the next session's model resolution.
-		if (recompose) this.#ensureFullSnapshot();
+		this.#mirrorFullSnapshotPending = full;
+	}
+
+	#fullSnapshotForRead(): Model<Api>[] | undefined {
+		if (this.#mirrorFullSnapshotPending) return this.#ensureFullSnapshot();
+		return this.#hasFullSnapshot ? this.#models : undefined;
 	}
 
 	/**
@@ -2029,6 +2051,9 @@ export class ModelRegistry {
 
 	/** Discard the composed catalog and its lookup memos; the next reader recomposes from the loaded inputs. */
 	#dropComposedCatalog(): void {
+		this.#mirrorFullSnapshotPending = false;
+		this.#knownProviderNames = undefined;
+		this.#staticProjection = undefined;
 		this.#models = [];
 		this.#unprojectedModels = [];
 		this.#baseModels = [];
@@ -2050,7 +2075,8 @@ export class ModelRegistry {
 		this.#startupCacheResetEpoch++;
 	}
 
-	#knownStaticProviders(): string[] {
+	#knownStaticProviders(): readonly string[] {
+		if (this.#knownProviderNames) return this.#knownProviderNames;
 		const providers = new Set<string>(getBundledProviders());
 		for (const provider of this.#pendingStandardCacheProviders) providers.add(provider);
 		for (const provider of this.#cachedStandardModelsByProvider.keys()) providers.add(provider);
@@ -2058,7 +2084,8 @@ export class ModelRegistry {
 		for (const model of this.#runtimeDiscoveredModels) providers.add(model.provider);
 		for (const model of this.#customModelOverlays) providers.add(model.provider);
 		for (const model of this.#runtimeModelOverlays) providers.add(model.provider);
-		return [...providers];
+		this.#knownProviderNames = [...providers];
+		return this.#knownProviderNames;
 	}
 
 	#internStaticModels(models: Model<Api>[]): Model<Api>[] {
@@ -2072,6 +2099,8 @@ export class ModelRegistry {
 	}
 
 	#invalidateProviderModelCache(providerName: string): void {
+		this.#knownProviderNames = undefined;
+		if (this.#staticProjection?.providers?.has(providerName) !== false) this.#staticProjection = undefined;
 		const prefix = `${providerName}\u0000`;
 		for (const key of this.#internedStaticModels.keys()) {
 			if (key.startsWith(prefix)) {
@@ -2351,6 +2380,7 @@ export class ModelRegistry {
 		for (const [provider, group] of byProvider) {
 			if (group.length !== offsets.get(provider)) return this.#composeStandardBase();
 		}
+		this.#knownProviderNames = undefined;
 		for (const [provider, models] of stored.cache) this.#cachedStandardModelsByProvider.set(provider, models);
 		for (const provider of providers) this.#pendingStandardCacheProviders.delete(provider);
 		for (const provider of stored.authoritative) this.#cachedAuthoritativeProviders.add(provider);
@@ -2409,18 +2439,66 @@ export class ModelRegistry {
 		return this.#applyDiscoveryPolicies(this.#applyRuntimeProviderOverrides(withProviderBedrock));
 	}
 
-	#composeStaticModels(providerFilter?: ReadonlySet<string>): Model<Api>[] {
+	#staticProjectionFor(providers: Set<string> | undefined): Model<Api>[] {
+		// Singleton lookups have their own provider snapshots. Don't evict the hot
+		// multi-provider projection just because find() visited another provider.
+		if (providers && providers.size <= 1) {
+			return this.#projectBaseModels(this.#composeBaseModels(providers), providers);
+		}
+		const now = Date.now();
+		const rulesRevision = cascadeRulesRevision();
+		const policyKey = this.#staticPolicyKey();
+		const snapshot = this.#staticProjection;
+		if (
+			snapshot &&
+			now < snapshot.validUntil &&
+			policyKey === snapshot.policyKey &&
+			rulesRevision === snapshot.rulesRevision &&
+			collapsedVariantAliasRevision() === snapshot.aliasRevision &&
+			(snapshot.providers === providers ||
+				(providers && snapshot.providers && sameMembers(providers, snapshot.providers)))
+		) {
+			return snapshot.models;
+		}
+		const base = this.#composeBaseModels(providers);
+		const models = this.#projectBaseModels(base, providers);
+		let validUntil = Number.POSITIVE_INFINITY;
+		for (const row of base) validUntil = Math.min(validUntil, nextBuildPriceChange(row.cost, now));
+		for (const row of models) validUntil = Math.min(validUntil, nextBuildPriceChange(row.cost, now));
+		// A collapsed overlay may carry a dated price that the surviving row does
+		// not. Different prices can make the pair ineligible for collapse.
+		for (const overlays of [this.#customModelOverlays, this.#runtimeModelOverlays]) {
+			for (const overlay of overlays) {
+				if (overlay.cost?.timeBased?.effectiveRates && (!providers || providers.has(overlay.provider))) {
+					validUntil = Math.min(validUntil, nextBuildPriceChange(overlay.cost, now));
+				}
+			}
+		}
+		this.#staticProjection = {
+			providers,
+			models,
+			policyKey,
+			rulesRevision,
+			aliasRevision: collapsedVariantAliasRevision(),
+			validUntil,
+		};
+		return models;
+	}
+
+	#composeStaticModels(providerFilter: Set<string>): Model<Api>[] {
 		// A modifier is a whole-catalog transform. Build and project the full catalog
 		// before narrowing a lazy lookup, matching getAll() followed by filtering.
-		const projectFullCatalog = providerFilter !== undefined && this.#modelModifierCanApply();
-		const compositionFilter = projectFullCatalog ? undefined : providerFilter;
-		const unprojected = this.#projectBaseModels(this.#composeBaseModels(compositionFilter), compositionFilter);
+		const projectFullCatalog = this.#modelModifierCanApply();
+		// Finalization reads learned thinking capabilities and Vertex environment,
+		// and extension hooks can read live credentials. Cache only their static input.
+		const unprojected = this.#staticProjectionFor(projectFullCatalog ? undefined : providerFilter);
 		const projected = this.#finalizeModels(this.#applyRuntimeModelModifiers(unprojected));
 		const selected = projectFullCatalog ? projected.filter(model => providerFilter.has(model.provider)) : projected;
 		return this.#internStaticModels(selected);
 	}
 
 	#ensureFullSnapshot(prewarmedStandard?: Model<Api>[]): Model<Api>[] {
+		this.#mirrorFullSnapshotPending = false;
 		if (!this.#hasFullSnapshot) {
 			this.#baseModels = this.#composeBaseModels(undefined, prewarmedStandard);
 			this.#unprojectedModels = this.#projectBaseModels(this.#baseModels);
@@ -2428,6 +2506,7 @@ export class ModelRegistry {
 				this.#finalizeModels(this.#applyRuntimeModelModifiers(this.#unprojectedModels)),
 			);
 			this.#hasFullSnapshot = true;
+			this.#staticProjection = undefined;
 			this.#providerLookupSnapshots.clear();
 		}
 		return this.#models;
@@ -2610,7 +2689,11 @@ export class ModelRegistry {
 				startup.observed.set(providerId, `${cacheProviderId}:${member}:${hasKey}`);
 			}
 			const sharedCatalogProvider = MODELS_DEV_CATALOG_PROVIDER_ID_LOOKUP[providerId] === true;
-			const additiveSharedCatalogProvider = ADDITIVE_MODELS_DEV_CATALOG_PROVIDER_ID_LOOKUP[providerId] === true;
+			// A pi-native provider's cache holds its gateway's authoritative roster
+			// (`piNativeModelManagerOptions`), never an additive models.dev layer.
+			const piNativeGateway = this.#piNativeGateway(providerId) !== undefined;
+			const additiveSharedCatalogProvider =
+				!piNativeGateway && ADDITIVE_MODELS_DEV_CATALOG_PROVIDER_ID_LOOKUP[providerId] === true;
 			// An enabled, authenticated special provider runs its own discovery after startup.
 			const specialDiscovery =
 				SPECIAL_MODEL_MANAGER_PROVIDER_ID_LOOKUP[providerId] === true &&
@@ -2648,15 +2731,16 @@ export class ModelRegistry {
 			const unrestorableHeaderIds = new Set(cache.unrestorableHeaderModelIds);
 			const bundledModels =
 				omittedHeaderIds.size > 0 || sharedCatalogProvider ? getBundledModelSlice(providerId) : undefined;
-			// Every shared-catalog manager layers the catalog additively
-			// (`#collectBuiltInModelManagerOptions`), authoritative or not.
-			// Only compute the bundled fingerprint for shared-catalog providers (not
-			// header-only restoration, which never reads it).
+			// Mirror the writer's cache policy: a direct shared-catalog manager
+			// layers the catalog additively (`#collectBuiltInModelManagerOptions`),
+			// authoritative or not; a pi-native gateway manager is authoritative
+			// without a models.dev layer. Only compute the bundled fingerprint for
+			// shared-catalog providers (not header-only restoration, which never reads it).
 			const bundledFingerprint =
 				sharedCatalogProvider && bundledModels
 					? fingerprintStaticModels(bundledModels, {
 							authoritative: !additiveSharedCatalogProvider,
-							additive: true,
+							additive: !piNativeGateway,
 						})
 					: undefined;
 			// A matching cache may contain provider-endpoint overrides. Strip
@@ -2768,6 +2852,7 @@ export class ModelRegistry {
 				(providerFilter === undefined || providerFilter.has(providerId)),
 		);
 		if (providerIds.length > 0) {
+			this.#knownProviderNames = undefined;
 			for (const providerId of providerIds) this.#pendingStandardCacheProviders.delete(providerId);
 			const loaded = logger.time("modelRegistry:loadCachedStandardModels", () =>
 				this.#loadCachedStandardProviderModels(providerIds),
@@ -3023,6 +3108,7 @@ export class ModelRegistry {
 			};
 		} else if (status === "not-found") {
 			setConfiguredProviderIcons(this.#modelsConfigFile.path(), {});
+			setFallbackProviderImageBudget(undefined);
 			return {
 				models: [],
 				overrides: new Map(),
@@ -3047,6 +3133,7 @@ export class ModelRegistry {
 		const keylessProviders = new Set<string>();
 		const discoverableProviders: DiscoveryProviderConfig[] = [];
 		setConfiguredProviderIcons(this.#modelsConfigFile.path(), value.providerIcons ?? {});
+		setFallbackProviderImageBudget(value.fallbackImageCountBudget);
 		const providerEntries = Object.entries(value.providers ?? {});
 		const configuredProviders = new Set(Object.keys(value.providers ?? {}));
 		for (const [providerName, providerConfig] of providerEntries) {
@@ -3161,6 +3248,15 @@ export class ModelRegistry {
 			if (commandConfigs.size > 0) this.#commandConfigsByProvider.set(providerName, commandConfigs);
 		}
 
+		// Skipped entries stay an error, so it reaches the user where a rejected file's does;
+		// the entries that passed still load.
+		const skipped = skippedModelsConfigEntries(value);
+		let skippedError: ConfigError | undefined;
+		if (skipped.length > 0) {
+			const err = new Error(skipped.join("\n"));
+			const stage = SKIPPED_MODELS_CONFIG_ENTRIES_STAGE;
+			skippedError = new ConfigError(this.#modelsConfigFile.id, undefined, { err, stage });
+		}
 		return {
 			models: this.#parseModels(value),
 			overrides,
@@ -3168,6 +3264,7 @@ export class ModelRegistry {
 			keylessProviders,
 			discoverableProviders,
 			configuredProviders,
+			error: skippedError,
 			found: true,
 		};
 	}
@@ -3183,7 +3280,82 @@ export class ModelRegistry {
 		} finally {
 			// Mirrors follow every discovery-layer change the pass made, including failure states.
 			this.#scheduleMirrorFlush();
+			// A pass may land a roster that misses accounts the pool already holds.
+			this.#queueAccountCoverageCheck();
 		}
+	}
+
+	#queueAccountCoverageCheck(): void {
+		if (this.#accountCoverageCheckQueued) return;
+		this.#accountCoverageCheckQueued = true;
+		queueMicrotask(() => {
+			this.#accountCoverageCheckQueued = false;
+			this.#checkDiscoveryAccountCoverage();
+		});
+	}
+
+	/**
+	 * Re-discover each account-scoped provider (Codex, Kiro) whose OAuth pool
+	 * holds accounts its landed roster does not tag. Their discovery lists every
+	 * account's own catalog into `Model.accountAccess`, and credential selection
+	 * prefers the tagged accounts for a model and judges service tiers
+	 * (Ultrafast) by their tags, so an untagged account only serves once every
+	 * tagged one is blocked. Each account is fetched once per process: one that
+	 * discovery still does not tag afterwards (denied, listing nothing) stays
+	 * untagged until the next regular refresh.
+	 */
+	#checkDiscoveryAccountCoverage(): void {
+		const accountsByProvider = new Map<string, Set<string>>();
+		for (const { provider, credential } of this.authStorage.credentials.list()) {
+			const key = credential.type === "oauth" ? oauthAccountKey(credential) : undefined;
+			if (key === undefined) continue;
+			const accounts = accountsByProvider.get(provider);
+			if (accounts) accounts.add(key);
+			else accountsByProvider.set(provider, new Set([key]));
+		}
+		for (const [provider, accounts] of accountsByProvider) {
+			if (this.#accountCoveragePasses.has(provider)) continue;
+			// Only a landed discovery tags this machine's accounts; bundled rows carry none of them.
+			const source = this.#providerDiscoveryStates.get(provider)?.source;
+			if (source !== "provider" && source !== "cache") continue;
+			const undiscoverable = this.#undiscoverableAccounts.get(provider);
+			const missing = this.#untaggedAccounts(provider, accounts).filter(key => !undiscoverable?.has(key));
+			if (missing.length === 0) continue;
+			const pass = (async () => {
+				// A refresh still fetching without these accounts would land after this pass and untag them again.
+				await this.awaitBackgroundRefresh();
+				if (this.#untaggedAccounts(provider, missing).length === 0) return;
+				await this.refreshDiscoverableProviders([provider], "online");
+			})()
+				.catch(error => {
+					logger.warn("Discovery for newly pooled accounts failed", { provider, error: String(error) });
+				})
+				.finally(() => {
+					const untagged = this.#untaggedAccounts(provider, missing);
+					if (untagged.length > 0) {
+						const skipped = this.#undiscoverableAccounts.get(provider) ?? new Set<string>();
+						for (const key of untagged) skipped.add(key);
+						this.#undiscoverableAccounts.set(provider, skipped);
+					}
+					this.#accountCoveragePasses.delete(provider);
+					// Accounts pooled while this pass ran were skipped above.
+					this.#queueAccountCoverageCheck();
+				});
+			this.#accountCoveragePasses.set(provider, pass);
+		}
+	}
+
+	/**
+	 * The `accounts` no model of `provider` tags in `accountAccess`; none when no
+	 * model carries tags, as discovery for that provider is not account-scoped.
+	 */
+	#untaggedAccounts(provider: string, accounts: Iterable<string>): string[] {
+		const tagged = new Set<string>();
+		for (const model of this.getProviderModels(provider)) {
+			for (const key in model.accountAccess) tagged.add(key);
+		}
+		if (tagged.size === 0) return [];
+		return Array.from(accounts).filter(key => !tagged.has(key));
 	}
 
 	async #runRuntimeDiscoveries(
@@ -3561,14 +3733,24 @@ export class ModelRegistry {
 			// model; warm v5 rows stayed without the aliases, so an unsupported
 			// requested effort kept clamping to the tier below and a thinking-off
 			// request could reach a route that rejects it.
-			// context-v10 invalidates rows cached before a row's flat
-			// `min_prompt_price` / `min_completion_price` were read; warm v9 rows
+			// context-v7 invalidates rows cached before a row's OpenRouter-style
+			// `pricing` was read; warm v6 rows reported $0 cost (issue #15655).
+			// context-v8 respects explicit price units and embedding input rates.
+			// context-v9 invalidates rows cached before the OpenRouter-style
+			// `reasoning: { supported_efforts, default_effort, mandatory }` object
+			// was read; warm v8 rows kept the guessed ladder and no `none` off-switch.
+			// context-v10 invalidates rows cached before a row's flat `context_window`
+			// was read (warm v9 rows kept the 128K default for ids absent from the
+			// bundled catalog) and rows that borrowed another provider's
+			// `supportsReasoningEffort` pin.
+			// context-v11 invalidates rows cached before a row's flat
+			// `min_prompt_price` / `min_completion_price` were read; warm v10 rows
 			// kept $0 cost for every row that advertised only those fields.
 			// `injectV1: false` additionally splits off its own namespace: rows
 			// cached from the `/v1`-injected URL can hold a different (smaller)
 			// model set and must never satisfy a bare provider's cache read.
 			const bare = providerConfig.discovery.injectV1 === false ? "bare-" : "";
-			return `${providerConfig.provider}:openai-models-list-${bare}${reasoning}context-v10`;
+			return `${providerConfig.provider}:openai-models-list-${bare}${reasoning}context-v11`;
 		}
 		if (providerConfig.discovery.type === "proxy") {
 			// proxy-v2 invalidates rows cached before a proxy row's advertised
@@ -3576,15 +3758,24 @@ export class ModelRegistry {
 			// provider id) pinned gateway ids at `reasoning: false`. The opt-out
 			// gets its own namespace for the same reason it does above: under the
 			// `offline` strategy nothing else would refetch the other mode's rows.
-			return `${providerConfig.provider}:proxy-v2-${reasoning}context-v7`;
+			// context-v7 invalidates rows cached before the `reasoning` object
+			// ladder was read, as context-v9 does for openai-models-list above.
+			// context-v8 invalidates rows cached before a row's flat
+			// `context_window` was read or that borrowed another provider's
+			// effort pin, as context-v10 does for openai-models-list above.
+			return `${providerConfig.provider}:proxy-v2-${reasoning}context-v8`;
 		}
 		if (providerConfig.discovery.type === "lm-studio") {
-			// LM Studio rows go through the openai-models-list parser. context-v1
-			// leaves the bare provider id, where pre-fix builds cached rows without
-			// the `reasoning` object ladder; the opt-out splits off as above.
-			return `${providerConfig.provider}:lm-studio-${reasoning}context-v1`;
+			// LM Studio rows go through the openai-models-list parser. context-v2
+			// invalidates rows cached before a row's flat `context_window` was
+			// read or that borrowed another provider's effort pin; the opt-out
+			// splits off as above.
+			return `${providerConfig.provider}:lm-studio-${reasoning}context-v2`;
 		}
 		if (providerConfig.discovery.type === "litellm") {
+			// rich-v11 invalidates rows that borrowed another provider's
+			// reasoning-effort pin, and `/v1/models` fallback rows cached before a
+			// flat `context_window` was read or that borrowed its effort map.
 			// rich-v10 invalidates rows that took `/model_group/info`'s defaulted
 			// `supports_function_calling: false` as `supportsTools: false` (#21061).
 			// rich-v9 invalidates rows cached before `reasoning_effort_levels` was
@@ -3597,7 +3788,7 @@ export class ModelRegistry {
 			// runner; rich-v5 filtered known non-conversational modes. Bump this
 			// namespace alongside the catalog package's `litellm:rich-vN` when
 			// discovery behavior changes.
-			return `${providerConfig.provider}:litellm-rich-v10`;
+			return `${providerConfig.provider}:litellm-rich-v11`;
 		}
 		return providerConfig.provider;
 	}
@@ -4751,7 +4942,8 @@ export class ModelRegistry {
 	}
 
 	#modelsForProviderLookup(provider: string): Model<Api>[] {
-		if (this.#hasFullSnapshot) return this.#models;
+		const full = this.#fullSnapshotForRead();
+		if (full) return full;
 		const normalizedProvider = provider.trim().toLowerCase();
 		if (!normalizedProvider) return [];
 		const cached = this.#providerLookupSnapshots.get(normalizedProvider);
@@ -4839,6 +5031,41 @@ export class ModelRegistry {
 	/** Identity of the current full catalog snapshot. Credential availability is checked separately. */
 	get catalogRevision(): object {
 		return this.#models;
+	}
+
+	/**
+	 * Identity of the full snapshot's available rows, including live credential, environment,
+	 * keyless and disabled-provider state. Lazy projections can run arbitrary model modifiers;
+	 * readers must compare the actual available rows there.
+	 */
+	get availableCatalogRevision(): object | undefined {
+		if (!this.#hasFullSnapshot) return undefined;
+		const known = this.#knownStaticProviders();
+		const available = this.#createProviderAvailabilityCheck();
+		const previous = this.#models[kAvailability];
+		let providers: Map<string, boolean>;
+		if (previous && previous.known === known) {
+			providers = previous.providers;
+			let changed = false;
+			for (const [provider, wasAvailable] of providers) {
+				const nowAvailable = available(provider);
+				if (wasAvailable === nowAvailable) continue;
+				providers.set(provider, nowAvailable);
+				changed = true;
+			}
+			if (!changed) return previous;
+		} else {
+			// getAvailableForProviders matches requested names case-insensitively, but
+			// checks credentials against the spelling on each model, including projected rows.
+			const requested = new Set(known.map(provider => provider.trim().toLowerCase()).filter(Boolean));
+			providers = new Map();
+			for (const { provider } of this.#models) {
+				if (!providers.has(provider) && requested.has(provider.toLowerCase())) {
+					providers.set(provider, available(provider));
+				}
+			}
+		}
+		return (this.#models[kAvailability] = { known, providers });
 	}
 
 	/** The models.yml this registry reads (its YAML fallback when only that exists). */
@@ -5149,10 +5376,11 @@ export class ModelRegistry {
 	getAvailableForProviders(providers: ReadonlySet<string>, kind: ModelKind | "all" = "chat"): Model<Api>[] {
 		const requested = new Set([...providers].map(provider => provider.trim().toLowerCase()).filter(Boolean));
 		const isProviderAvailable = this.#createProviderAvailabilityCheck();
-		if (this.#hasFullSnapshot) {
+		const full = this.#fullSnapshotForRead();
+		if (full) {
 			// Both provider checks once per provider, not per model.
 			const listed = new Map<string, boolean>();
-			return this.#models.filter(model => {
+			return full.filter(model => {
 				let keep = listed.get(model.provider);
 				if (keep === undefined) {
 					keep = requested.has(model.provider.toLowerCase()) && isProviderAvailable(model.provider);
@@ -5171,7 +5399,8 @@ export class ModelRegistry {
 		// owned by refresh, discovery and runtime provider registration. Whole-
 		// catalog modifiers can inspect live credentials, so keep reprojecting
 		// those rather than extending the lifetime of their output.
-		if (availableProviders.size === 1 && !this.#modelModifierCanApply()) {
+		if (availableProviders.size <= 1 && !this.#modelModifierCanApply()) {
+			if (!availableProviders.size) return [];
 			const models = this.#modelsForProviderLookup(availableProviders.values().next().value!);
 			return kind === "all" ? models.slice() : models.filter(model => modelKind(model) === kind);
 		}
@@ -5185,6 +5414,7 @@ export class ModelRegistry {
 	 * is chat-only; pass `"all"` to include authenticated and keyless runners.
 	 */
 	getAvailable(kind: ModelKind | "all" = "chat"): Model<Api>[] {
+		if (this.#mirrorFullSnapshotPending) this.#ensureFullSnapshot();
 		return this.getAvailableForProviders(new Set(this.#knownStaticProviders()), kind);
 	}
 
@@ -5278,7 +5508,7 @@ export class ModelRegistry {
 	 * the online refresh completes.
 	 */
 	hasProvider(providerId: string): boolean {
-		const providerModels = this.#hasFullSnapshot ? this.#models : this.#composeStaticModels(new Set([providerId]));
+		const providerModels = this.#fullSnapshotForRead() ?? this.#composeStaticModels(new Set([providerId]));
 		if (providerModels.some(model => model.provider === providerId)) return true;
 		if (getDisabledProviderIdsFromSettings(this.#settings).has(providerId)) return false;
 		return (
@@ -5573,6 +5803,7 @@ export class ModelRegistry {
 		if (this.#owner) return;
 		this.authStorage.keys.removeConfig(providerName);
 		this.authStorage.usage.removeProvider(providerName);
+		this.authStorage.credentials.removeSource(providerName);
 	}
 
 	/**
@@ -5594,7 +5825,9 @@ export class ModelRegistry {
 			if (!sourceProviders || sourceProviders.size === 0) {
 				continue;
 			}
-			this.#ensureFullSnapshot();
+			// A mirror restores the owner's already-landed discovery layer after replay.
+			// Don't read every startup cache (and ask main for keys) just to discard it.
+			if (!this.#owner) this.#ensureFullSnapshot();
 			this.#runtimeProvidersBySource.delete(sourceId);
 			for (const providerName of sourceProviders) {
 				if (this.#runtimeProviderSourceByName.get(providerName) !== sourceId) {
@@ -5629,7 +5862,7 @@ export class ModelRegistry {
 			this.#runtimeProviderSourceByName.delete(providerName);
 		}
 		unregisterOAuthProvider(providerName);
-		this.#ensureFullSnapshot();
+		if (!this.#owner) this.#ensureFullSnapshot();
 		this.#clearRuntimeProviderState(providerName);
 		this.#reloadStaticModels({ force: true, preserveRuntimeDiscovery: true });
 	}
@@ -5753,6 +5986,10 @@ export class ModelRegistry {
 		if (config.usage && !this.#owner) {
 			this.authStorage.usage.setProvider(providerName, config.usage, config.apiKey);
 		}
+		// Lent logins live in the owner's AuthStorage, which mirrors resolve keys through.
+		if (config.credentials && !this.#owner) {
+			this.authStorage.credentials.setSource(providerName, config.credentials);
+		}
 		const previousGateway = config.models?.length ? this.#piNativeGateway(providerName) : undefined;
 		if (config.apiKey) {
 			// A provider that owns a /login flow must not let its default key
@@ -5843,9 +6080,11 @@ export class ModelRegistry {
 			if (
 				config.oauth?.modifyModels &&
 				!this.#hasFullSnapshot &&
+				!this.#mirrorFullSnapshotPending &&
 				this.authStorage.credentials.getOAuth(providerName)
 			) {
-				logger.time(`modelRegistry:materializeModifier:${providerName}`, () => this.#ensureFullSnapshot());
+				if (this.#owner) this.#mirrorFullSnapshotPending = true;
+				else logger.time(`modelRegistry:materializeModifier:${providerName}`, () => this.#ensureFullSnapshot());
 			}
 			if (config.oauth?.modifyModels) {
 				this.#runtimeModelModifiers.set(providerName, config.oauth.modifyModels);
@@ -5857,34 +6096,32 @@ export class ModelRegistry {
 				// modifier can affect providers beyond its owner, so discard every
 				// provider slice; an ordinary overlay only invalidates its provider.
 				if (config.oauth?.modifyModels) {
+					this.#knownProviderNames = undefined;
+					this.#staticProjection = undefined;
 					this.#providerLookupSnapshots.clear();
 					this.#internedStaticModels.clear();
 				} else {
 					this.#invalidateProviderModelCache(providerName);
 				}
-				if (!config.fetchDynamicModels) return;
+			} else {
+				// Update the unprojected snapshot, then rerun every whole-catalog
+				// projection exactly once. A hook may inspect or suppress another provider's models.
+				this.#baseModels = this.#baseModels.filter(model => model.provider !== providerName);
+				const nextModels = this.#unprojectedModels.filter(model => model.provider !== providerName);
+				for (const overlay of newOverlays) {
+					nextModels.push(finalizeCustomModel(overlay, { useDefaults: true }));
+				}
+				const runtimeTransportOverride = this.#runtimeProviderOverrides.get(providerName);
+				const nextModelsWithTransport = runtimeTransportOverride
+					? nextModels.map(model => {
+							if (model.provider !== providerName) return model;
+							return this.#applyProviderTransportOverrideToModel(model, runtimeTransportOverride);
+						})
+					: nextModels;
+				this.#unprojectedModels = this.#applyProviderBedrockOverrides(nextModelsWithTransport);
+				this.#models = this.#finalizeModels(this.#applyRuntimeModelModifiers(this.#unprojectedModels));
+				this.#invalidateProviderModelCache(providerName);
 			}
-
-			// Update the unprojected snapshot, then rerun every whole-catalog
-			// projection exactly once. Incremental projection is not safe because one
-			// provider's hook may inspect or suppress another provider's models.
-			// Refresh projections re-add this provider's runtime overlays to the base.
-			this.#baseModels = this.#baseModels.filter(model => model.provider !== providerName);
-			const nextModels = this.#unprojectedModels.filter(model => model.provider !== providerName);
-			for (const overlay of newOverlays) {
-				nextModels.push(finalizeCustomModel(overlay, { useDefaults: true }));
-			}
-			const runtimeTransportOverride = this.#runtimeProviderOverrides.get(providerName);
-			const nextModelsWithTransport = runtimeTransportOverride
-				? nextModels.map(model => {
-						if (model.provider !== providerName) return model;
-						return this.#applyProviderTransportOverrideToModel(model, runtimeTransportOverride);
-					})
-				: nextModels;
-			this.#unprojectedModels = this.#applyProviderBedrockOverrides(nextModelsWithTransport);
-
-			this.#models = this.#finalizeModels(this.#applyRuntimeModelModifiers(this.#unprojectedModels));
-			this.#invalidateProviderModelCache(providerName);
 			if (!config.fetchDynamicModels) return;
 		}
 
@@ -6098,11 +6335,10 @@ export type ModelRegistryMirrorChange = ModelRegistryMirrorChangeInput & { reado
 /** A recorded `registerProvider` call. */
 type ModelRegistryRegisterChange = Extract<ModelRegistryMirrorChange, { kind: "register" }>;
 
-/** An owner registry's in-memory discovery results, adopted wholesale by its mirrors. */
-export interface ModelRegistryDiscoveryLayer {
+/** An owner registry's full discovery baseline, sent only on subscription. */
+interface ModelRegistryDiscoverySnapshot {
 	readonly states: readonly ProviderDiscoveryState[];
-	/** The catalog-shaping part; omitted from a batch when only discovery states moved. */
-	readonly catalog?: {
+	readonly catalog: {
 		/** Runtime-discovered models, merged and policy-applied. */
 		readonly models: Model<Api>[];
 		/** Providers whose discovered catalog replaces their cached and bundled chat models. */
@@ -6112,12 +6348,25 @@ export interface ModelRegistryDiscoveryLayer {
 		/** Scored rows the catalog metrics index was built from, in order. */
 		readonly metricRows: Model<Api>[];
 	};
-	/**
-	 * Sent instead of `catalog` when only the order of its rows moved: row `i` is the
-	 * mirror's current row `reorder[i]`.
-	 */
-	readonly reorder?: Uint32Array;
 }
+
+interface MirrorRowsDelta {
+	/** Unchanged leading rows. */
+	readonly prefix: number;
+	/** Positions after the prefix, indexing the previous roster followed by `added`. Absent for a fresh tail. */
+	readonly order?: Uint32Array;
+	readonly added?: Model<Api>[];
+}
+
+interface ModelRegistryDiscoveryDelta {
+	readonly states?: readonly ProviderDiscoveryState[];
+	readonly models?: MirrorRowsDelta;
+	readonly metricRows?: MirrorRowsDelta;
+	readonly authoritativeProviders?: readonly string[];
+	readonly replacedCacheProviders?: readonly string[];
+}
+
+export type ModelRegistryDiscoveryLayer = ModelRegistryDiscoverySnapshot | ModelRegistryDiscoveryDelta;
 
 /** One delivery to a mirror: changes in order, then the discovery layer when it moved. */
 export interface ModelRegistryMirrorBatch {
@@ -6129,7 +6378,17 @@ export interface ModelRegistryMirrorBatch {
 
 /** Same length and pairwise identical or deeply equal (functions by identity). */
 function sameItems<T>(a: readonly T[], b: readonly T[]): boolean {
-	return a.length === b.length && a.every((item, index) => item === b[index] || Bun.deepEquals(item, b[index]));
+	return (
+		a === b ||
+		(a.length === b.length && a.every((item, index) => item === b[index] || Bun.deepEquals(item, b[index])))
+	);
+}
+
+/** Whether two sets hold the same members. */
+function sameMembers(a: ReadonlySet<string>, b: ReadonlySet<string>): boolean {
+	if (a.size !== b.size) return false;
+	for (const member of a) if (!b.has(member)) return false;
+	return true;
 }
 
 /**
@@ -6140,50 +6399,112 @@ function sameItems<T>(a: readonly T[], b: readonly T[]): boolean {
  */
 function sameDiscoveredRow(row: Model<Api>, other: Model<Api>): boolean {
 	if (row === other) return true;
+	if (row.resolveHeaders === other.resolveHeaders) return Bun.deepEquals(row, other);
 	if ((row.resolveHeaders === undefined) !== (other.resolveHeaders === undefined)) return false;
 	const { resolveHeaders: _rowResolver, ...rowData } = row;
 	const { resolveHeaders: _otherResolver, ...otherData } = other;
 	return Bun.deepEquals(rowData, otherData);
 }
 
-/**
- * How `current` discovered rows relate to `previous` ones under {@link sameDiscoveredRow}:
- * `"same"` pairwise; a permutation (`current[i]` matches `previous[order[i]]`) when only
- * their order moved; `undefined` when the rows themselves differ.
- */
-function matchDiscoveredRows(
-	previous: readonly Model<Api>[],
-	current: readonly Model<Api>[],
-): "same" | Uint32Array | undefined {
-	if (previous.length !== current.length) return undefined;
-	let index = 0;
-	while (index < current.length && sameDiscoveredRow(previous[index], current[index])) index++;
-	if (index === current.length) return "same";
-	// provider → id → unclaimed previous positions; ids repeat only across model kinds.
-	const positions = new Map<string, Map<string, number[]>>();
-	for (let i = index; i < previous.length; i++) {
-		const row = previous[i];
-		let ids = positions.get(row.provider);
-		if (!ids) {
-			ids = new Map();
-			positions.set(row.provider, ids);
-		}
-		const slots = ids.get(row.id);
+/** Keep existing row identities across additions, removals and permutations, including duplicate provider/id pairs. */
+function diffMirrorRows(
+	previous: Model<Api>[],
+	current: Model<Api>[],
+	equal: (a: Model<Api>, b: Model<Api>) => boolean,
+): MirrorRowsDelta | undefined {
+	if (previous === current) return undefined;
+	let prefix = 0;
+	while (prefix < previous.length && prefix < current.length && equal(previous[prefix], current[prefix])) prefix++;
+	if (prefix === current.length) return prefix === previous.length ? undefined : { prefix };
+	if (prefix === previous.length) return { prefix, added: current.slice(prefix) };
+
+	const positions = new Map<string, number[]>();
+	for (let i = prefix; i < previous.length; i++) {
+		const key = contextWindowKey(previous[i]);
+		const slots = positions.get(key);
 		if (slots) slots.push(i);
-		else ids.set(row.id, [i]);
+		else positions.set(key, [i]);
 	}
-	const order = new Uint32Array(current.length);
-	for (let i = 0; i < index; i++) order[i] = i;
-	for (let i = index; i < current.length; i++) {
+	let order: Uint32Array | undefined;
+	let added: Model<Api>[] | undefined;
+	for (let i = prefix; i < current.length; i++) {
 		const row = current[i];
-		const slots = positions.get(row.provider)?.get(row.id);
-		if (!slots) return undefined;
-		const slot = slots.findIndex(position => sameDiscoveredRow(previous[position], row));
-		if (slot < 0) return undefined;
-		order[i] = slots[slot];
-		slots.splice(slot, 1);
+		const slots = positions.get(contextWindowKey(row));
+		const match = slots?.findIndex(position => equal(previous[position], row)) ?? -1;
+		if (slots && match >= 0) {
+			if (!order) {
+				order = new Uint32Array(current.length - prefix);
+				for (let j = 0; j < i - prefix; j++) order[j] = previous.length + j;
+			}
+			order[i - prefix] = slots[match];
+			slots.splice(match, 1);
+		} else {
+			added ??= [];
+			if (order) order[i - prefix] = previous.length + added.length;
+			added.push(row);
+		}
 	}
-	return order;
+	return { prefix, order, added };
+}
+
+function applyMirrorRows(previous: Model<Api>[], delta?: MirrorRowsDelta): Model<Api>[] {
+	if (!delta) return previous;
+	if (delta.prefix === 0 && !delta.order) return delta.added ?? [];
+	const rows = previous.slice(0, delta.prefix);
+	if (delta.order) {
+		for (const i of delta.order) rows.push(i < previous.length ? previous[i] : delta.added![i - previous.length]);
+	} else if (delta.added) {
+		for (const row of delta.added) rows.push(row);
+	}
+	return rows;
+}
+
+function diffDiscovery(
+	previous: ModelRegistryDiscoverySnapshot,
+	current: ModelRegistryDiscoverySnapshot,
+	changes: readonly ModelRegistryMirrorChange[],
+): ModelRegistryDiscoveryDelta | undefined {
+	const before = previous.catalog;
+	const after = current.catalog;
+	// On a discovery-only pass, new header closures have the same inputs. A
+	// registration or reload can change them: send the replacement capability.
+	const replayedConfig = changes.some(
+		change => change.kind !== "invalidateProjections" && change.kind !== "invalidateCommands",
+	);
+	const equal = replayedConfig ? Bun.deepEquals : sameDiscoveredRow;
+	const models = diffMirrorRows(before.models, after.models, equal);
+	const metricRows = diffMirrorRows(before.metricRows, after.metricRows, Bun.deepEquals);
+	const states = sameItems(previous.states, current.states) ? undefined : current.states;
+	const authoritativeProviders = sameItems(before.authoritativeProviders, after.authoritativeProviders)
+		? undefined
+		: after.authoritativeProviders;
+	const replacedCacheProviders = sameItems(before.replacedCacheProviders, after.replacedCacheProviders)
+		? undefined
+		: after.replacedCacheProviders;
+	return models || metricRows || states || authoritativeProviders || replacedCacheProviders
+		? { models, metricRows, states, authoritativeProviders, replacedCacheProviders }
+		: undefined;
+}
+
+function applyDiscoveryDelta(
+	previous: ModelRegistryDiscoverySnapshot | undefined,
+	delta: ModelRegistryDiscoveryDelta | undefined,
+): ModelRegistryDiscoverySnapshot {
+	if (!previous) throw new Error("model registry mirror: discovery delta before snapshot");
+	if (!delta) return previous;
+	const before = previous.catalog;
+	return {
+		states: delta.states ?? previous.states,
+		catalog:
+			delta.models || delta.metricRows || delta.authoritativeProviders || delta.replacedCacheProviders
+				? {
+						models: applyMirrorRows(before.models, delta.models),
+						metricRows: applyMirrorRows(before.metricRows, delta.metricRows),
+						authoritativeProviders: delta.authoritativeProviders ?? before.authoritativeProviders,
+						replacedCacheProviders: delta.replacedCacheProviders ?? before.replacedCacheProviders,
+					}
+				: before,
+	};
 }
 
 /** What an extension's {@link ProviderConfigInput.discoverModels} receives. */
@@ -6213,6 +6534,8 @@ export interface ProviderConfigInput {
 	transport?: Model<Api>["transport"];
 	/** Optional normalized usage fetcher; takes precedence over built-in usage providers. */
 	usage?: UsageProvider;
+	/** Lends this provider's pool OAuth logins kept fresh elsewhere, beside the stored ones ({@link CredentialSource}). */
+	credentials?: CredentialSource;
 	/** Streams every request to this provider's models in place of their api's adapter ({@link ProviderHooks.stream}). */
 	stream?(model: Model<Api>, context: Context, options: StreamOptions): AssistantMessageEventStream;
 	/** Generates images with this provider's image models ({@link ProviderHooks.generateImage}). */

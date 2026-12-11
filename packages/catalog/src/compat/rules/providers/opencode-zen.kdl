@@ -129,7 +129,7 @@ provider "opencode-zen" {
 	}
 	// Zen serves its decision models over System One, not chat completions;
 	// prices from the `/v1/models` listing (GPT-6 Luna Decision's ≤272K tier).
-	seed api="typesafe" bundle="always" base-url="https://opencode.ai/zen" {
+	seed api="typesafe" bundle="always" base-url="https://opencode.ai/inference/systemone" {
 		model "jev-1.13" name="Jev 1.13" {
 			reasoning #false
 			input "text"

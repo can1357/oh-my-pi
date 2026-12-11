@@ -73,7 +73,7 @@ function createModelRegistryStub(key = "key") {
 }
 
 function isolated(overrides: Record<string, unknown> = {}): Settings {
-	return Settings.isolated({ "compaction.enabled": false, ...overrides });
+	return Settings.isolated({ "compaction.enabled": false, "compaction.idleEnabled": false, ...overrides });
 }
 
 function testModel(spec: Partial<ModelSpec<Api>> & { api: Api }): Model<Api> {
@@ -271,7 +271,7 @@ describe("AgentSession message pipeline", () => {
 	}
 
 	async function sdkSession(model: Model<Api>, options: Partial<CreateAgentSessionOptions> = {}) {
-		const tempDir = TempDir.createSync("@pi-message-pipeline-");
+		const tempDir = TempDir.createSync("pi-message-pipeline-");
 		const authStorage = await AuthStorage.create(tempDir.join("auth.db"));
 		cleanups.push(() => {
 			authStorage.close();
@@ -302,7 +302,7 @@ describe("AgentSession message pipeline", () => {
 	}
 
 	it("restores saved /sampling overrides on switch and startup without carrying them into /new", async () => {
-		using tempDir = TempDir.createSync("@pi-sampling-");
+		using tempDir = TempDir.createSync("pi-sampling-");
 		const sessionDir = tempDir.join("sessions");
 		const manager = SessionManager.create(tempDir.path(), sessionDir);
 		const scripted = scriptedApi();
@@ -370,7 +370,6 @@ describe("AgentSession message pipeline", () => {
 	function toolTurnSession(tool: string, args: Record<string, unknown>, options: Partial<CreateAgentSessionOptions>) {
 		const scripted = scriptedApi(call => (call === 1 ? toolUse(tool, args) : "done"));
 		const settings = isolated({
-			"bash.autoBackground.enabled": false,
 			"bashInterceptor.enabled": false,
 			"tools.commands": false,
 			"web_search.enabled": true,
@@ -975,7 +974,7 @@ describe("AgentSession message pipeline", () => {
 			getAvailableForProviders: () => [vision],
 		} as never;
 		const settings = isolated();
-		const artifacts = TempDir.createSync("@pi-ephemeral-image-");
+		const artifacts = TempDir.createSync("pi-ephemeral-image-");
 		cleanups.push(() => artifacts.removeSync());
 		const descriptions = createTestImageDescriptions({
 			modelRegistry,
@@ -1383,12 +1382,17 @@ describe("AgentSession message pipeline", () => {
 		const requestOnSseEvent = vi.fn();
 		const session = bareSession({ obfuscator, onSseEvent: requestOnSseEvent });
 		const data = JSON.stringify({ type: "text_delta", text: `echo ${secret}` });
-		session.prepareSimpleStreamOptions({}).onSseEvent?.({
-			event: "content_block_delta",
-			data,
-			raw: ["event: content_block_delta", `data: ${data}`],
-		});
-		const captured = session.rawSseDebugBuffer.toRawText();
+		const model = testModel({ api: "anthropic-messages" });
+		session.prepareSimpleStreamOptions({}).onSseEvent?.(
+			{
+				event: "content_block_delta",
+				requestId: "req_masked",
+				data,
+				raw: ["event: content_block_delta", `data: ${data}`],
+			},
+			model,
+		);
+		const captured = session.rawSseDebugBuffer.toRequestText(model.provider, "req_masked");
 		expect(captured).toContain(`echo ${obfuscator.obfuscate(secret)}`);
 		expect(captured).not.toContain(secret);
 		expect(JSON.stringify(requestOnSseEvent.mock.calls)).not.toContain(secret);
@@ -1480,7 +1484,7 @@ describe("AgentSession message pipeline", () => {
 	it.each(["switching sessions", "starting a new session"] as const)(
 		"clears promoted memory from the base prompt when %s",
 		async transition => {
-			using tempDir = TempDir.createSync("@pi-injected-memory-switch-");
+			using tempDir = TempDir.createSync("pi-injected-memory-switch-");
 			const manager = await persistedSessionManager(tempDir);
 			const nextSessionFile = (await persistedSessionManager(tempDir)).getSessionFile()!;
 			const { session, contexts, injected, memory } = promotedMemorySession(manager);
@@ -1499,7 +1503,7 @@ describe("AgentSession message pipeline", () => {
 	);
 
 	it("does not duplicate promoted memory in the base prompt when forking", async () => {
-		using tempDir = TempDir.createSync("@pi-injected-memory-fork-");
+		using tempDir = TempDir.createSync("pi-injected-memory-fork-");
 		const { session, contexts, injected } = promotedMemorySession(await persistedSessionManager(tempDir));
 		await session.sendUserMessage("first");
 		expect(session.systemPrompt.join("\n")).toContain(injected);

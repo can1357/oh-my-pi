@@ -1,11 +1,4 @@
-import type * as Zlib from "node:zlib";
 import type { BoxEdges, ImageContent } from "@oh-my-pi/pi-ai";
-
-let zlibCache: typeof Zlib | undefined;
-function inflateSync(buf: Zlib.InputType): Buffer {
-	if (!zlibCache) zlibCache = require("node:zlib") as typeof Zlib;
-	return zlibCache.inflateSync(buf);
-}
 import { JUDGMENT_IMAGE_PATCH_SIDE, judgmentImagePatches } from "@oh-my-pi/pi-catalog/compat/judgment-images";
 import { parseImageMetadata } from "@oh-my-pi/pi-utils/mime";
 import { encodeRawPng } from "./png-encode";
@@ -137,46 +130,45 @@ export interface RgbaPixels {
  * so this reads its uncompressed PNG, whose rows it leaves unfiltered; `undefined` for any
  * other layout.
  */
-async function readRgba(image: Bun.Image): Promise<RgbaPixels | undefined> {
-	const png = await image.png({ compressionLevel: 0 }).bytes();
-	let width = 0;
-	let height = 0;
-	let channels = 0;
-	const idat: Uint8Array[] = [];
-	for (let offset = 8; offset + 12 <= png.length; offset += 12 + readUint32BE(png, offset)) {
-		const type = String.fromCharCode(...png.subarray(offset + 4, offset + 8));
-		const data = png.subarray(offset + 8, offset + 8 + readUint32BE(png, offset));
-		if (type === "IHDR") {
-			width = readUint32BE(data, 0);
-			height = readUint32BE(data, 4);
-			// 8-bit depth, RGBA (6) or RGB (2), not interlaced.
-			const layout = data[8] === 8 && data[12] === 0 ? data[9] : undefined;
-			channels = layout === 6 ? 4 : layout === 2 ? 3 : 0;
-		} else if (type === "IDAT") {
-			idat.push(data);
-		} else if (type === "IEND") {
-			break;
+export async function readRgba(image: Bun.Image): Promise<RgbaPixels | undefined> {
+	const png = (await image.png({ compressionLevel: 0 }).bytes()) as Uint8Array<ArrayBuffer>;
+	const width = readUint32BE(png, 16);
+	const height = readUint32BE(png, 20);
+	const channels = png[25] === 6 ? 4 : png[25] === 2 ? 3 : 0;
+	if (!channels || png[24] !== 8 || png[28] !== 0) return undefined;
+	// Bun emits many small IDAT chunks. The PNG is private to this readback; gather
+	// their zlib stream in its own buffer, always writing behind the next chunk.
+	let length = 0;
+	for (let offset = 33; offset + 12 <= png.length;) {
+		const size = readUint32BE(png, offset);
+		if (readUint32BE(png, offset + 4) === 0x49444154) {
+			png.copyWithin(length, offset + 8, offset + 8 + size);
+			length += size;
 		}
+		offset += 12 + size;
 	}
-	if (channels === 0) return undefined;
-	const raw = inflateSync(Buffer.concat(idat));
 	const stride = width * channels;
+	// This is our native encoder's zlib stream, not untrusted input. Skip its
+	// two-byte header and four-byte Adler-32 footer for one-shot raw inflate.
+	const raw = Bun.inflateSync(png.subarray(2, length - 4), { library: "libdeflate" });
 	if (raw.length !== (stride + 1) * height) return undefined;
-	const pixels = new Uint8Array(width * 4 * height);
-	for (let y = 0; y < height; y++) {
-		const row = y * (stride + 1);
-		if (raw[row] !== 0) return undefined;
-		const line = raw.subarray(row + 1, row + 1 + stride);
-		if (channels === 4) {
-			pixels.set(line, y * stride);
-			continue;
+	if (channels === 4) {
+		for (let y = 0; y < height; y++) {
+			const row = y * (stride + 1);
+			if (raw[row] !== 0) return undefined;
+			raw.copyWithin(y * stride, row + 1, row + 1 + stride);
 		}
-		for (let x = 0; x < width; x++) {
-			const at = (y * width + x) * 4;
-			pixels[at] = line[x * 3]!;
-			pixels[at + 1] = line[x * 3 + 1]!;
-			pixels[at + 2] = line[x * 3 + 2]!;
-			pixels[at + 3] = 255;
+		return { width, height, pixels: raw.subarray(0, height * stride) };
+	}
+	const pixels = new Uint8Array(width * 4 * height);
+	let out = 0;
+	for (let row = 0; row < raw.length; row += stride + 1) {
+		if (raw[row] !== 0) return undefined;
+		for (let i = row + 1, end = i + stride; i < end; i += 3) {
+			pixels[out++] = raw[i];
+			pixels[out++] = raw[i + 1];
+			pixels[out++] = raw[i + 2];
+			pixels[out++] = 255;
 		}
 	}
 	return { width, height, pixels };

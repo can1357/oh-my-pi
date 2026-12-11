@@ -3,6 +3,6 @@
 {% if notes %}
 Option notes:
 {% for note in notes %}
-- {{ note.question }}: {{ note.option }} [{{ note.name }}={{ note.value | tojson }}] — {{ note.text }}
+- {{ note.question }}: {{ note.option }} [{{ note.name }}{% if note.value is defined %}={{ note.value | tojson }}{% endif %}] — {{ note.text }}
 {% endfor %}
 {% endif %}
