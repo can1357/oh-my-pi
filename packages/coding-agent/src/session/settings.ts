@@ -353,19 +353,6 @@ export const cfgThinkingProgressUpdates = register({
 	},
 });
 
-export const cfgRelocateForeignReasoning = register({
-	id: "relocateForeignReasoning",
-	type: "boolean",
-	default: false,
-	ui: {
-		tab: "model",
-		group: "Thinking",
-		label: "Carry Foreign Reasoning to Claude",
-		description:
-			"After switching to Claude, keep code blocks and technical notes from other models' reasoning in their tool results instead of dropping that reasoning",
-	},
-});
-
 export const cfgExternalThinking = register({
 	id: "externalThinking",
 	type: "boolean",
@@ -1090,6 +1077,19 @@ export const cfgProvidersAnthropicServerSideFallback = register({
 	},
 });
 
+export const cfgProvidersAnthropicDumpRefusals = register({
+	id: "providers.anthropic.dumpRefusals",
+	type: "boolean",
+	default: false,
+	ui: {
+		tab: "providers",
+		group: "Privacy",
+		label: "Save Refused Requests",
+		description:
+			"When Claude refuses a request, save the request and the reply streamed before the refusal to ~/.omp/logs/http-400-requests/ (kept 7 days, 64 MB total); the error names the file",
+	},
+});
+
 export const cfgProvidersAnthropicCacheKeepalive = register({
 	id: "providers.anthropic.cacheKeepalive",
 	type: "boolean",
@@ -1583,6 +1583,24 @@ export const cfgProvidersFetch = register({
 			{ value: "firecrawl", label: "Firecrawl", description: "Requires FIRECRAWL_API_KEY" },
 			{ value: "jina", label: "Jina", description: "Uses r.jina.ai reader (JINA_API_KEY optional)" },
 		],
+	},
+});
+
+/**
+ * Whether `web_search` offers the model a per-request `provider` argument. Its
+ * choices are the search families of the configured `web` chain; a named family
+ * runs only its own chain entries and never falls back to another engine.
+ */
+export const cfgProvidersWebSearchProviderChoice = register({
+	id: "providers.webSearchProviderChoice",
+	type: "boolean",
+	default: false,
+	ui: {
+		tab: "providers",
+		group: "Services",
+		label: "Model Picks Search Engine",
+		description:
+			"Let the model pick one engine from your web search chain per request. A picked engine does not fall back to the rest of the chain.",
 	},
 });
 

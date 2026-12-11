@@ -65,6 +65,7 @@ describe("SessionManager.peekSessionInit", () => {
 		const latest = {
 			systemPrompt: ["second", "rules"],
 			task: "t2",
+			context: "shared goal",
 			tools: ["read", "bash", "yield"],
 			spawns: "task",
 			readSummarize: false,

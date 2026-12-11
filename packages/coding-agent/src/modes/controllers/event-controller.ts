@@ -1,5 +1,5 @@
 import type { AgentMessage, AgentTool } from "@oh-my-pi/pi-agent-core";
-import type { AssistantMessage, ImageContent } from "@oh-my-pi/pi-ai";
+import type { AssistantMessage, ImageContent, ToolResultMessage } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { getStreamingPartialJson } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { extractProviderRetryHint } from "@oh-my-pi/pi-ai/utils/retry-after";
@@ -16,6 +16,8 @@ import { journalCompletion } from "../../session/model-usage-journal";
 import type { RequestTrace } from "../../session/request-trace";
 import type { WakeSources } from "../../session/agent-session-events";
 import {
+	type CustomMessage,
+	type HookMessage,
 	isSilentAbort,
 	isUserInterruptAbort,
 	isUserInvokedSkillPrompt,
@@ -31,7 +33,12 @@ import {
 	readArgsCollapseIntoGroup,
 	readArgsHaveTarget,
 } from "../../session/transcript/read-tool-group";
-import { isReplyWrite, replyDisplayMessage, toolResultReplies } from "../../session/transcript/reply-write";
+import {
+	isReplyWrite,
+	replyDisplayMessage,
+	resultReplyKey,
+	toolResultReplies,
+} from "../../session/transcript/reply-write";
 import { canonicalizeMessage } from "../../session/transcript/thinking-display";
 import {
 	asyncJobState,
@@ -47,6 +54,7 @@ import { textContent } from "../../session/transcript/transcript-entry";
 import {
 	assistantHasVisibleContent,
 	assistantUsageIsBilled,
+	normalizeToolArgs,
 	splitAssistantMessageToolTimeline,
 } from "../../session/transcript/transcript-render-helpers";
 import type { NotificationRule } from "../../session/transcript/ttsr-notification";
@@ -83,7 +91,7 @@ import { displaceableBy } from "../utils/displaceable";
 import { TurnUsageTally, turnElapsedMs } from "../view-model/overlays/usage-row";
 import { isWarpCliAgentProtocolActive } from "../warp-events";
 import { ComposerPredictionController } from "./composer-prediction-controller";
-import { recapBlock, usageRowBlock } from "./event-blocks";
+import { presentKeyedRow, presentUsageRow, recapBlock } from "./event-blocks";
 import { StreamingRevealController } from "./streaming-reveal";
 import { streamingStringKeysForTool, ToolArgsRevealController } from "./tool-args-reveal";
 
@@ -93,6 +101,20 @@ export interface GuestHostActivity {
 	readonly isRetrying?: boolean;
 }
 
+/** A parked view's state a replay would hand the controller back ({@link EventController.parkAnchors}). */
+export interface ParkedAnchors {
+	/** The turn's live `todo` snapshot, taken unsealed. */
+	readonly todo: PendingTool | undefined;
+	readonly turnStartedAt: number | undefined;
+	readonly turnUsage: TurnUsageTally;
+	readonly backgroundCallIds: readonly string[];
+	/** Omit these blocks (and their pending handles): the focus restore redraws the request or live reply. */
+	readonly transientBlocks: ReadonlySet<TranscriptBlock>;
+	/** Read calls retained in the prefix, including reads whose group is deferred until the result. */
+	readonly readArgs: Map<string, Record<string, unknown>>;
+	readonly readAssistants: Map<string, AssistantView>;
+}
+
 /** A compaction working row: `maintenance` for a foreground `/compact`, `compaction` for auto-compaction. */
 export interface CompactionWorkingRow {
 	kind: "compaction" | "maintenance";
@@ -100,6 +122,39 @@ export interface CompactionWorkingRow {
 }
 
 type AgentSessionEventKind = AgentSessionEvent["type"];
+
+/** One authoritative pass; an aborted or retried pass never installs its timers. */
+export interface IrcExpiryReplay {
+	render(message: AgentMessage, draw: () => TranscriptBlock[]): void;
+	commit(): void;
+}
+
+/** Expiring notices of the outgoing view, independent of the worker shown in the meantime. */
+export interface ParkedIrcExpiry {
+	beginReplay(): IrcExpiryReplay;
+}
+
+interface IrcCard {
+	readonly message: CustomMessage;
+	readonly block: TranscriptBlock;
+	readonly deadline: number;
+	readonly session: AgentViewSession;
+	readonly sessionId: string;
+}
+
+function customMessageSignature(message: CustomMessage | HookMessage): string {
+	const { role, customType, timestamp } = message;
+	if (role === "custom" && (customType === "irc:incoming" || customType === "irc:relay")) {
+		const details = isRecord(message.details) ? message.details : undefined;
+		// Inbound records have the IRC bus id even when persistence gave the entry a new timestamp.
+		if (typeof details?.id === "string") return `${role}:${customType}:id:${details.id}`;
+		// Display-only relays have no id. Two senders may report in the same millisecond.
+		const body = details?.body ?? details?.message ?? message.content;
+		const hash = Bun.hash(typeof body === "string" ? body : JSON.stringify(body));
+		return `${role}:${customType}:${timestamp}:${JSON.stringify([details?.from, details?.to])}:${hash}`;
+	}
+	return `${role}:${customType}:${timestamp}`;
+}
 
 const IRC_MESSAGE_VISIBLE_TTL_MS = 10_000;
 /**
@@ -298,7 +353,7 @@ export class EventController {
 	/** Timestamp of the current turn's user prompt; drives the usage row's prompt→yield delta. */
 	#turnStartedAt: number | undefined = undefined;
 	/** The running turn's token and cost totals, shown under its last answer on a TSP terminal. */
-	readonly #turnUsage = new TurnUsageTally();
+	#turnUsage = new TurnUsageTally();
 	/** When the last completed run ended; stale `#turnStartedAt` anchors are cleared against it. */
 	#lastAgentEndAt: number | undefined = undefined;
 	// Count of visible assistant content blocks (rendered non-empty text/thinking)
@@ -368,6 +423,12 @@ export class EventController {
 	// with the other transcript anchors.
 	#orphanedToolCompletions = new Map<string, Extract<AgentSessionEvent, { type: "tool_execution_end" }>>();
 	#postToolAssistantComponents = new Map<string, AssistantView>();
+	/** Blocks created by the displayed reply's deltas, by identity even when a provider rewrites a call id. */
+	#streamBlocks = new Set<TranscriptBlock>();
+	/** Execution reached the UI during the request/reply; its frames need not be in the cumulative assistant snapshot. */
+	#executionDuringReply = false;
+	/** Reply frames and finished calls painted ahead of their toolResult (parallel batches commit in call order). */
+	#uncommittedToolResults = new Set<string>();
 	/** Reply blocks drawn per call from its frames' `details.replies`, in order; the count dedupes repeated frames. */
 	#toolReplyBlocks = new Map<string, AssistantView[]>();
 	#lastAssistantComponent: AssistantView | undefined = undefined;
@@ -389,10 +450,8 @@ export class EventController {
 	#retryPending = false;
 	/** Next-message prediction offered as composer ghost text after a completed turn. */
 	readonly composerPrediction: ComposerPredictionController;
-	#ircExpiryTimers = new Map<string, NodeJS.Timeout>();
-	// Insertion-ordered IRC cards not yet retired; values are the transcript
-	// blocks each card contributed (see #retireIrcCard for the guard).
-	#liveIrcCards = new Map<string, TranscriptBlock[]>();
+	// Insertion order is the eviction order when a burst exceeds the live-region cap.
+	#liveIrcCards = new Map<string, { card: IrcCard; timer: NodeJS.Timeout }>();
 	// Most recent `wait` tool block whose result still had every watched job
 	// running. Kept un-finalized (live) so the next `wait` call displaces it —
 	// one persistent poll instead of a stack of "waiting on N jobs" frames —
@@ -572,7 +631,9 @@ export class EventController {
 			auto_compaction_end: e => this.#handleAutoCompactionEnd(e),
 			// `/compact` drives its own loader (command-controller); these exist for RPC hosts.
 			manual_compaction_start: async () => {},
-			manual_compaction_end: async () => {},
+			manual_compaction_end: async () => {
+				this.ctx.syncComposerState();
+			},
 			auto_retry_start: e => this.#handleAutoRetryStart(e),
 			auto_retry_end: e => this.#handleAutoRetryEnd(e),
 			// The cache details show a refresh in flight; its hit moves the entry's expiry, a miss turns it cold.
@@ -593,6 +654,7 @@ export class EventController {
 				vocalizer.enforceProviderPolicy();
 				this.ctx.statusLine.refresh();
 				this.ctx.showActiveModelNotice();
+				this.ctx.syncComposerState();
 			},
 			// Header rebuild is owned by InteractiveMode's own session
 			// subscription (mirrors model_changed); nothing to do here.
@@ -632,7 +694,7 @@ export class EventController {
 	/** Surface an idle recap reply in the transcript as a one-line {@link RecapNotice}; a blank reply mounts nothing. */
 	presentIdleRecap(reply: string): void {
 		const recap = previewLine(reply, TRUNCATE_LENGTHS.RECAP);
-		if (recap) this.ctx.present(() => recapBlock(recap));
+		if (recap) presentKeyedRow(this.ctx, `recap:${recap}`, () => recapBlock(recap));
 	}
 
 	dispose(): void {
@@ -653,11 +715,7 @@ export class EventController {
 		this.#setTerminalProgress(false);
 		this.#unwatchMainRun?.();
 		this.#unwatchMainRun = undefined;
-		for (const timer of this.#ircExpiryTimers.values()) {
-			clearTimeout(timer);
-		}
-		this.#ircExpiryTimers.clear();
-		this.#liveIrcCards.clear();
+		this.#clearIrcExpiry();
 	}
 
 	/** Forget the current turn's tool-call bookkeeping: timeline cards, streamed-call routing, and reply blocks. */
@@ -671,6 +729,9 @@ export class EventController {
 		this.#orphanedToolCompletions.clear();
 		this.#postToolAssistantComponents.clear();
 		this.#toolReplyBlocks.clear();
+		this.#streamBlocks.clear();
+		this.#executionDuringReply = false;
+		this.#uncommittedToolResults.clear();
 	}
 
 	/** Close the open read group to new reads; it settles once no read in it is pending. */
@@ -797,13 +858,21 @@ export class EventController {
 		return live;
 	}
 
+	/** Adopt the result replies a replay mounted, so later cumulative job frames do not append them again. */
+	inheritToolReplies(toolCallId: string, views: AssistantView[]): void {
+		this.#toolReplyBlocks.set(toolCallId, views);
+	}
+
 	/** Draw the replies of a call's frame (`details.replies`, see {@link toolResultReplies}) it has not drawn yet. */
 	#showToolReplies(toolCallId: string, details: unknown): void {
 		const replies = toolResultReplies(details);
 		const shown = this.#toolReplyBlocks.get(toolCallId) ?? [];
 		if (replies.length <= shown.length) return;
-		for (const text of replies.slice(shown.length)) {
-			const view = this.ctx.presentAssistant(replyDisplayMessage(text));
+		this.#uncommittedToolResults.add(toolCallId);
+		for (let i = shown.length; i < replies.length; i++) {
+			const view = this.ctx.presentAssistant(replyDisplayMessage(replies[i]!), {
+				resultReplyKey: resultReplyKey(toolCallId, i),
+			});
 			view.finalized.set(true);
 			shown.push(view);
 		}
@@ -896,19 +965,20 @@ export class EventController {
 
 	#trackReadToolCall(toolCallId: string, args: unknown): void {
 		if (!toolCallId) return;
-		const normalizedArgs =
-			args && typeof args === "object" && !Array.isArray(args) ? (args as Record<string, unknown>) : {};
-		this.#readToolCallArgs.set(toolCallId, normalizedArgs);
+		this.#readToolCallArgs.set(toolCallId, normalizeToolArgs(args));
 		const assistant = this.ctx.streaming ?? this.#lastAssistantComponent;
-		if (assistant) this.#readToolCallAssistantComponents.set(toolCallId, assistant);
+		if (assistant && !this.#readToolCallAssistantComponents.has(toolCallId)) {
+			this.#readToolCallAssistantComponents.set(toolCallId, assistant);
+		}
 	}
 
-	inheritReadToolAssistant(toolCallId: string, view: AssistantView | undefined): void {
-		if (view) this.#readToolCallAssistantComponents.set(toolCallId, view);
-		else this.#readToolCallAssistantComponents.delete(toolCallId);
+	/** A replayed read keeps its arguments and its image/media destination until its result arrives. */
+	inheritReadToolCall(toolCallId: string, args: Record<string, unknown>, assistant: AssistantView): void {
+		this.#readToolCallArgs.set(toolCallId, args);
+		this.#readToolCallAssistantComponents.set(toolCallId, assistant);
 	}
 
-	#clearReadToolCall(toolCallId: string): void {
+	clearReadToolCall(toolCallId: string): void {
 		this.#readToolCallArgs.delete(toolCallId);
 		this.#readToolCallAssistantComponents.delete(toolCallId);
 	}
@@ -930,7 +1000,7 @@ export class EventController {
 		}
 		this.#toolTimelineComponents.delete(toolCallId);
 		this.#forgetToolIntent(toolCallId);
-		this.#clearReadToolCall(toolCallId);
+		this.clearReadToolCall(toolCallId);
 	}
 
 	/**
@@ -1132,6 +1202,7 @@ export class EventController {
 			view.message.set(segment);
 		});
 		this.#postToolAssistantComponents.set(toolCallId, view);
+		this.#streamBlocks.add(view.block);
 		return view;
 	}
 
@@ -1632,7 +1703,9 @@ export class EventController {
 		const restarted = this.#pendingMessageRestart;
 		this.#pendingMessageRestart = false;
 		if (restarted && event.assistantMessageEvent.type !== "start") {
+			const generation = this.#dispatchGeneration;
 			await this.#restartAssistantStream(event.message);
+			if (generation !== this.#dispatchGeneration) return;
 		}
 		await this.handleEvent(event);
 	}
@@ -1677,11 +1750,7 @@ export class EventController {
 		this.#restorePinnedErrorInline = true;
 		this.#retryPending = this.ctx.viewSession.isRetrying;
 		this.composerPrediction.cancel();
-		for (const timer of this.#ircExpiryTimers.values()) {
-			clearTimeout(timer);
-		}
-		this.#ircExpiryTimers.clear();
-		this.#liveIrcCards.clear();
+		this.#clearIrcExpiry();
 		this.#resolveDisplaceablePoll();
 		this.#resolveDisplaceableTodo();
 		this.#waitPhase = undefined;
@@ -1697,6 +1766,7 @@ export class EventController {
 	#seedHeldCompletionsFromPendingResults(): void {
 		const pending = this.ctx.viewSession.agent.getPendingToolResults();
 		for (const result of pending) {
+			this.#uncommittedToolResults.add(result.toolCallId);
 			if (this.#toolTimelineComponents.has(result.toolCallId) && !this.ctx.pendingTools.has(result.toolCallId)) {
 				continue;
 			}
@@ -1713,9 +1783,19 @@ export class EventController {
 	/** Settle replay-created cards without waiting for another streaming update. */
 	restorePendingToolResults(): void {
 		this.#seedHeldCompletionsFromPendingResults();
+		for (const result of this.ctx.viewSession.agent.getPendingToolResults()) {
+			this.#showToolReplies(result.toolCallId, result.details);
+			this.ctx.presentFileChanges(result.toolCallId, result.toolName, result.details, result.timestamp);
+		}
 		for (const [toolCallId, component] of this.ctx.pendingTools) {
 			this.#toolTimelineComponents.set(toolCallId, component);
 			this.#settleHeldCompletionIfPresent(toolCallId, component);
+		}
+		for (const [id, event] of this.#orphanedToolCompletions) {
+			// A deferred read has args but no card; other completions wait for their own timeline entry.
+			if (!this.#readToolCallArgs.has(id) || this.#toolTimelineComponents.has(id)) continue;
+			this.#completeRead(event);
+			this.#orphanedToolCompletions.delete(id);
 		}
 	}
 
@@ -1881,7 +1961,7 @@ export class EventController {
 				// Streaming is excluded so live-turn rendering is unchanged.
 				return;
 			}
-			const signature = `${event.message.role}:${event.message.customType}:${event.message.timestamp}`;
+			const signature = customMessageSignature(event.message);
 			if (this.#renderedCustomMessages.has(signature)) {
 				return;
 			}
@@ -1973,6 +2053,7 @@ export class EventController {
 			// draft either.
 			if (!event.message.synthetic) {
 				this.ctx.updatePendingMessagesDisplay();
+				this.ctx.syncComposerState();
 			}
 		} else if (event.message.role === "developer") {
 			// A run-initiating synthetic developer prompt (auto-continue, or a
@@ -2021,53 +2102,123 @@ export class EventController {
 
 	async #handleIrcMessage(event: Extract<AgentSessionEvent, { type: "irc_message" }>): Promise<void> {
 		if (!event.message.display) return;
-		const signature = `${event.message.role}:${event.message.customType}:${event.message.timestamp}`;
-		if (this.#renderedCustomMessages.has(signature)) {
-			return;
-		}
+		const signature = customMessageSignature(event.message);
+		if (this.#renderedCustomMessages.has(signature)) return;
 		this.#renderedCustomMessages.add(signature);
 		this.#resetReadGroup();
-		const blocks = this.ctx.addMessageToChat(event.message);
+		const [block] = this.ctx.addMessageToChat(event.message);
 		this.#repositionPendingReply();
-		this.#scheduleIrcExpiry(signature, blocks);
-		this.#enforceIrcCardCap(signature);
+		if (!block) return;
+		const session = this.ctx.viewSession;
+		this.#scheduleIrcExpiry(signature, {
+			message: event.message,
+			block,
+			deadline: Date.now() + IRC_MESSAGE_VISIBLE_TTL_MS,
+			session,
+			sessionId: session.sessionManager.getSessionId(),
+		});
 	}
 
-	#scheduleIrcExpiry(signature: string, blocks: TranscriptBlock[]): void {
-		if (blocks.length === 0 || this.#ircExpiryTimers.has(signature)) return;
+	#clearIrcExpiry(): void {
+		for (const { timer } of this.#liveIrcCards.values()) clearTimeout(timer);
+		this.#liveIrcCards.clear();
+	}
+
+	/** Only remove this exact mounted block, never another view's rows or immutable scrollback. */
+	#removeIrcCard({ session, sessionId, block }: IrcCard): void {
+		const transcript = this.ctx.shell.transcript;
+		if (
+			session === this.ctx.viewSession &&
+			sessionId === session.sessionManager.getSessionId() &&
+			!block.node.disposed &&
+			!transcript.retired(block)
+		) {
+			transcript.remove(block);
+		}
+	}
+
+	#scheduleIrcExpiry(signature: string, card: IrcCard): void {
+		const remaining = card.deadline - Date.now();
+		if (remaining <= 0) {
+			this.#removeIrcCard(card);
+			return;
+		}
 		const timer = setTimeout(() => {
-			this.#ircExpiryTimers.delete(signature);
-			this.#retireIrcCard(signature);
-		}, IRC_MESSAGE_VISIBLE_TTL_MS);
+			this.#liveIrcCards.delete(signature);
+			this.#removeIrcCard(card);
+		}, remaining);
 		timer.unref?.();
-		this.#ircExpiryTimers.set(signature, timer);
-		this.#liveIrcCards.set(signature, blocks);
+		this.#liveIrcCards.set(signature, { card, timer });
+		if (this.#liveIrcCards.size > MAX_LIVE_IRC_CARDS) {
+			const [oldest, evicted] = this.#liveIrcCards.entries().next().value!;
+			clearTimeout(evicted.timer);
+			this.#liveIrcCards.delete(oldest);
+			this.#removeIrcCard(evicted.card);
+		}
 	}
 
 	/**
-	 * Remove an expired/evicted IRC card only while none of its rows reached
-	 * terminal scrollback; rows already there stay as final history.
+	 * Capture before the focus reset, while scrollback still describes the outgoing view. Timers
+	 * stay owned by the controller until reset; each replay attempt binds only the cards it drew.
 	 */
-	#retireIrcCard(signature: string): void {
-		const blocks = this.#liveIrcCards.get(signature);
-		this.#liveIrcCards.delete(signature);
-		if (!blocks) return;
+	parkIrcExpiry(): ParkedIrcExpiry | undefined {
+		if (!this.#liveIrcCards.size) return undefined;
 		const transcript = this.ctx.shell.transcript;
-		for (const block of blocks) if (!transcript.retired(block)) transcript.remove(block);
-	}
-
-	/** Evict oldest live-region cards beyond {@link MAX_LIVE_IRC_CARDS}. */
-	#enforceIrcCardCap(latestSignature: string): void {
-		while (this.#liveIrcCards.size > MAX_LIVE_IRC_CARDS) {
-			const oldest = this.#liveIrcCards.keys().next().value;
-			if (oldest === undefined || oldest === latestSignature) return;
-			const timer = this.#ircExpiryTimers.get(oldest);
-			if (timer) {
-				clearTimeout(timer);
-				this.#ircExpiryTimers.delete(oldest);
-			}
-			this.#retireIrcCard(oldest);
+		const mounted = transcript.blocks();
+		const parked = new Map<string, { card: IrcCard; state: "live" | "history" | "gone" }>();
+		for (const [signature, { card }] of this.#liveIrcCards) {
+			const { block } = card;
+			const gone = block.node.disposed || (!transcript.staged && !mounted.includes(block));
+			const state = gone ? "gone" : transcript.retired(block) ? "history" : "live";
+			parked.set(signature, { card, state });
 		}
+		return {
+			beginReplay: () => {
+				const drawn = new Map<string, TranscriptBlock | undefined>();
+				return {
+					render: (message, draw) => {
+						if (message.role !== "custom") {
+							draw();
+							return;
+						}
+						const signature = customMessageSignature(message);
+						const notice = parked.get(signature);
+						if (
+							!notice ||
+							notice.card.session !== this.ctx.viewSession ||
+							notice.card.sessionId !== notice.card.session.sessionManager.getSessionId() ||
+							message.display !== notice.card.message.display ||
+							!Bun.deepEquals(message.details, notice.card.message.details) ||
+							!Bun.deepEquals(message.content, notice.card.message.content)
+						) {
+							draw();
+							return;
+						}
+						if (drawn.has(signature)) return;
+						const visible =
+							notice.state === "history" || (notice.state === "live" && Date.now() < notice.card.deadline);
+						drawn.set(signature, visible ? draw()[0] : undefined);
+					},
+					commit: () => {
+						// Deadline may have passed after render() but before a yielded replay committed.
+						// Do not arm a timer for a card clipped/replaced during the build.
+						const committed = transcript.blocks();
+						for (const [signature, { card, state }] of parked) {
+							if (
+								card.session !== this.ctx.viewSession ||
+								card.sessionId !== card.session.sessionManager.getSessionId()
+							) {
+								continue;
+							}
+							this.#renderedCustomMessages.add(signature);
+							const block = drawn.get(signature);
+							if (state !== "live" || !block || block.node.disposed || !committed.includes(block)) continue;
+							this.#scheduleIrcExpiry(signature, { ...card, block });
+						}
+					},
+				};
+			},
+		};
 	}
 
 	/**
@@ -2133,6 +2284,102 @@ export class EventController {
 		this.#displaceableTodo = tool?.call && displaceableBy(tool) === "todo" ? { tool, id: tool.call.id } : undefined;
 	}
 
+	/**
+	 * Take the displayed, durable prefix's anchors before {@link resetTranscriptAnchors}. A queued
+	 * cumulative delta has drawn nothing: reset cancels it, and focus restores the latest snapshot.
+	 * Identify transient blocks from the view, not from the agent's (possibly ahead) stream or a
+	 * suffix of the tape: durable deliveries can land between a reply and its previews.
+	 */
+	parkAnchors(): ParkedAnchors | undefined {
+		if (
+			this.#dispatchInFlight ||
+			this.#retryPending ||
+			this.#retractedToolCallIds.size ||
+			this.#liveIrcCards.size ||
+			this.#executionDuringReply ||
+			this.#uncommittedToolResults.size ||
+			this.#orphanedToolCompletions.size ||
+			this.#settledBeforeReturn.size
+		) {
+			return undefined;
+		}
+		// A live tool's reply frames would be emitted again on restore or when its result is replayed.
+		for (const id of this.#toolReplyBlocks.keys()) {
+			if (this.ctx.pendingTools.has(id) || this.#executionStartedCallIds.has(id)) return undefined;
+		}
+		const transientBlocks = this.#streamBlocks;
+		const streaming = this.ctx.streaming;
+		if (streaming) {
+			const shown = this.ctx.streamingMessage;
+			if (!shown || this.ctx.transcriptBlocks.has(shown)) return undefined;
+			let checkedGroup: PendingTool | undefined;
+			let shownIds: Set<string> | undefined;
+			for (const id of this.#streamedToolCallIdByIndex.values()) {
+				const tool = this.#toolTimelineComponents.get(id) ?? this.ctx.pendingTools.get(id);
+				// Reused call id or a read joining an older group: omitting the block could cut history.
+				if (tool && !transientBlocks.has(tool.block)) return undefined;
+				if (tool?.group && tool !== checkedGroup) {
+					const ids = (shownIds ??= new Set(this.#streamedToolCallIdByIndex.values()));
+					if (tool.group.entries().some(read => !ids.has(read.id))) return undefined;
+					checkedGroup = tool;
+				}
+				const segment = this.#postToolAssistantComponents.get(id);
+				if (segment && !transientBlocks.has(segment.block)) return undefined;
+			}
+			transientBlocks.add(streaming.block);
+		} else if (transientBlocks.size) {
+			return undefined;
+		}
+		if (this.#pendingReply) transientBlocks.add(this.#pendingReply.block);
+
+		const readArgs = this.#readToolCallArgs;
+		const readAssistants = this.#readToolCallAssistantComponents;
+		for (const id of readArgs.keys()) {
+			const tool = this.ctx.pendingTools.get(id);
+			const assistant = readAssistants.get(id);
+			if (tool && transientBlocks.has(tool.block)) {
+				readArgs.delete(id);
+				readAssistants.delete(id);
+				continue;
+			}
+			if (assistant && transientBlocks.has(assistant.block)) readAssistants.delete(id);
+			if (!tool && !readAssistants.has(id)) readArgs.delete(id);
+		}
+		this.#readToolCallArgs = new Map();
+		this.#readToolCallAssistantComponents = new Map();
+		const todo = this.#displaceableTodo?.tool;
+		this.#displaceableTodo = undefined;
+		const turnUsage = this.#turnUsage;
+		this.#turnUsage = new TurnUsageTally();
+		this.#streamBlocks = new Set();
+		return {
+			todo,
+			turnStartedAt: this.#turnStartedAt,
+			turnUsage,
+			backgroundCallIds: [...this.#backgroundCallIds],
+			transientBlocks,
+			readArgs,
+			readAssistants,
+		};
+	}
+
+	/**
+	 * Re-adopt the anchors of a parked view shown again, as a replay of it would: a still-running
+	 * turn keeps its start and `todo` snapshot, an idle one seals the snapshot as final.
+	 */
+	restoreParkedAnchors(anchors: ParkedAnchors): void {
+		this.inheritTurnUsage(anchors.turnUsage);
+		if (this.ctx.viewSession.isStreaming) {
+			this.inheritDisplaceableTodo(anchors.todo);
+			this.inheritTurnStart(anchors.turnStartedAt);
+			this.#readToolCallArgs = anchors.readArgs;
+			this.#readToolCallAssistantComponents = anchors.readAssistants;
+		} else {
+			anchors.todo?.seal();
+		}
+		this.markBackgroundCalls(anchors.backgroundCallIds);
+	}
+
 	/** Whether a later update kept the `todo` snapshot of `toolCallId` as history (its rows were in scrollback). */
 	keptTodoSnapshot(toolCallId: string): boolean {
 		return this.#todoSnapshotsInHistory.has(toolCallId);
@@ -2148,6 +2395,11 @@ export class EventController {
 	 */
 	inheritTurnStart(turnStartedAt: number | undefined): void {
 		if (turnStartedAt !== undefined) this.#turnStartedAt = turnStartedAt;
+	}
+
+	/** Install the open turn's tally after replay; only persisted assistant messages have contributed. */
+	inheritTurnUsage(tally: TurnUsageTally): void {
+		this.#turnUsage = tally;
 	}
 
 	/**
@@ -2348,7 +2600,9 @@ export class EventController {
 							// A completed read remains in the timeline after leaving pendingTools.
 							this.#resolveDisplaceablePoll(renderToolName);
 							this.#trackReadToolCall(content.id, content.arguments);
+							const newGroup = !this.#lastReadGroup;
 							const group = this.#getReadGroup();
+							if (newGroup) this.#streamBlocks.add(group.block);
 							group.updateArgs(content.arguments, content.id, this.ctx.streamingMessage.timestamp);
 							this.ctx.pendingTools.set(content.id, group);
 							this.#toolTimelineComponents.set(content.id, group);
@@ -2398,6 +2652,7 @@ export class EventController {
 					this.#resolveDisplaceablePoll(renderToolName);
 					this.#resetReadGroup();
 					const component = this.#presentToolCard(content.id, renderToolName, renderArgs, tool);
+					this.#streamBlocks.add(component.block);
 					this.#toolArgsReveal.bind(content.id, component);
 					// A held completion settles only the new card; its user-facing
 					// side effects already ran on first arrival.
@@ -2457,6 +2712,7 @@ export class EventController {
 	}
 
 	async #handleMessageEnd(event: Extract<AgentSessionEvent, { type: "message_end" }>): Promise<void> {
+		if (event.message.role === "toolResult") this.#uncommittedToolResults.delete(event.message.toolCallId);
 		// The persistence slot exists before message_end notification, unlike
 		// tool_execution_end. Resolve HUD identity only after canonical append.
 		if (event.message.role === "toolResult" && event.message.toolName === "todo" && !event.message.isError) {
@@ -2629,22 +2885,22 @@ export class EventController {
 					this.#resolveDisplaceablePoll();
 					const { usage, duration, ttft, timestamp } = event.message;
 					const summary = signal<string | undefined>(undefined);
-					this.ctx.present(() =>
-						usageRowBlock({
-							usage,
-							durationMs: duration,
-							ttftMs: ttft,
-							timestamp,
-							turnElapsedMs: turnElapsed,
-							summary,
-						}),
-					);
+					presentUsageRow(this.ctx, {
+						usage,
+						durationMs: duration,
+						ttftMs: ttft,
+						timestamp,
+						turnElapsedMs: turnElapsed,
+						summary,
+					});
 					this.#stepCaption = { timestamp, summary };
 				}
 			}
 			if (displayMessage === event.message) this.ctx.transcriptBlocks.set(event.message, streaming.block);
 			this.ctx.streaming = undefined;
 			this.ctx.streamingMessage = undefined;
+			this.#streamBlocks.clear();
+			this.#executionDuringReply = false;
 			// Pin a turn-ending provider error above the editor so it survives
 			// transcript scroll and suppress its duplicate inline row. Empty-output
 			// errors are known intermediate attempts: hide them entirely while
@@ -2678,6 +2934,11 @@ export class EventController {
 
 	async #handleToolExecutionStart(event: Extract<AgentSessionEvent, { type: "tool_execution_start" }>): Promise<void> {
 		if (this.#retractedToolCallIds.has(event.toolCallId)) return;
+		if (this.ctx.streaming || this.#pendingReply) {
+			const prior =
+				this.ctx.pendingTools.get(event.toolCallId) ?? this.#toolTimelineComponents.get(event.toolCallId);
+			if (!prior || this.#streamBlocks.has(prior.block)) this.#executionDuringReply = true;
+		}
 		this.#ensureWorkingLoaderWhileStreaming();
 		const tool = this.ctx.viewSession.getToolByName(event.toolName);
 		const renderToolName = toolRenderName(event.toolName, tool);
@@ -2828,15 +3089,47 @@ export class EventController {
 		component: PendingTool,
 		event: Extract<AgentSessionEvent, { type: "tool_execution_end" }>,
 	): void {
-		if (event.toolName === "read") this.#inlineReadToolImages(event.toolCallId, event.result);
+		const read = event.toolName === "read" || this.#readToolCallArgs.has(event.toolCallId);
+		if (read) this.#inlineReadToolImages(event.toolCallId, event.result);
 		this.#applyToolCompletion(component, event);
 		this.#forgetToolIntent(event.toolCallId);
-		if (event.toolName === "read") this.#clearReadToolCall(event.toolCallId);
+		if (read) this.clearReadToolCall(event.toolCallId);
 		// Mirrors the displacement bookkeeping in `#handleToolExecutionEnd`:
 		// a successful snapshot supersedes the previous live panel.
 		if (event.toolName === "todo" && displaceableBy(component) === "todo") {
 			this.#adoptTodoSnapshot(component, event.toolCallId);
 		}
+	}
+
+	/**
+	 * A replay may have deferred a grouped read (no post-tool segment) until its result, and its
+	 * execution start may have happened off-screen. Only inherited arguments prove this read still
+	 * needs a group: a settled timeline card already owns its result.
+	 */
+	#completeRead(event: Extract<AgentSessionEvent, { type: "tool_execution_end" }>): void {
+		const id = event.toolCallId;
+		const component = this.ctx.pendingTools.get(id);
+		const inlined = this.#inlineReadToolImages(id, event.result);
+		if (component) {
+			component.updateResult({ ...event.result, isError: event.isError }, false, id);
+			this.#releasePendingTool(id, component);
+		} else if (!this.#toolTimelineComponents.has(id)) {
+			const args = this.#readToolCallArgs.get(id);
+			if (args) {
+				const content: ToolResultMessage["content"] = event.result.content;
+				if (!inlined || content.some(part => part.type === "text")) {
+					const group = this.#getReadGroup();
+					group.updateArgs(args, id, this.#readToolCallAssistantComponents.get(id)?.message.peek()?.timestamp);
+					group.updateResult({ ...event.result, isError: event.isError }, false, id);
+					this.#toolTimelineComponents.set(id, group);
+				}
+			} else if (!inlined) {
+				// Completion outran every streamed card. Settle the card when it arrives (#6879).
+				this.#orphanedToolCompletions.set(id, event);
+				return;
+			}
+		}
+		this.clearReadToolCall(id);
 	}
 
 	/**
@@ -2889,6 +3182,7 @@ export class EventController {
 		// assistant message. The matching card was deliberately retracted at
 		// message_end; consume the completion instead of recreating/updating UI.
 		if (this.#retractedToolCallIds.delete(event.toolCallId)) return;
+		this.#uncommittedToolResults.add(event.toolCallId);
 		this.#executionStartedCallIds.delete(event.toolCallId);
 		this.#showToolReplies(event.toolCallId, event.result.details);
 		this.ctx.presentFileChanges(event.toolCallId, event.toolName, event.result.details);
@@ -2913,35 +3207,8 @@ export class EventController {
 		// the UI looking idle while the session keeps streaming (#3857).
 		this.#ensureWorkingLoaderWhileStreaming();
 		this.#forgetToolIntent(event.toolCallId);
-		if (event.toolName === "read") {
-			if (this.#inlineReadToolImages(event.toolCallId, event.result)) {
-				const component = this.ctx.pendingTools.get(event.toolCallId);
-				if (component) {
-					component.updateResult({ ...event.result, isError: event.isError }, false, event.toolCallId);
-					this.#releasePendingTool(event.toolCallId, component);
-				}
-				this.#clearReadToolCall(event.toolCallId);
-			} else {
-				const component = this.ctx.pendingTools.get(event.toolCallId);
-				if (!component) {
-					// A persisted result can win a mid-stream transcript rebuild
-					// before this live completion handler runs. Rebuild removes the
-					// pending handle and replay owns the completed card, but the
-					// original timeline entry remains as proof that a card already
-					// existed. Do not create a fallback read group beside replay
-					// (#6879). A completion that outran every streamed card is held
-					// and settled when the card is created, matching non-read tools.
-					if (this.#toolTimelineComponents.has(event.toolCallId)) {
-						this.#clearReadToolCall(event.toolCallId);
-						return;
-					}
-					this.#orphanedToolCompletions.set(event.toolCallId, event);
-				} else {
-					component.updateResult({ ...event.result, isError: event.isError }, false, event.toolCallId);
-					this.#releasePendingTool(event.toolCallId, component);
-					this.#clearReadToolCall(event.toolCallId);
-				}
-			}
+		if (event.toolName === "read" || this.#readToolCallArgs.has(event.toolCallId)) {
+			this.#completeRead(event);
 		} else {
 			const component = this.ctx.pendingTools.get(event.toolCallId);
 			if (component) {
@@ -3312,6 +3579,13 @@ export class EventController {
 		event: Extract<AgentSessionEvent, { type: "auto_compaction_start" }>,
 	): Promise<void> {
 		this.composerPrediction.cancel();
+		this.#showAutoCompactionRow(event);
+		// The session resumes maintenance right after this handler, often with synchronous work
+		// (a shake plan, a snapcompact render) that holds the frame timer: paint the row first.
+		this.ctx.shell.host?.presentNow();
+	}
+
+	#showAutoCompactionRow(event: Extract<AgentSessionEvent, { type: "auto_compaction_start" }>): void {
 		// Replaces the turn's row; while a subagent is focused Esc returns to main
 		// instead of cancelling (#2819), so the row offers no cancel then.
 		if (this.ctx.viewSession === this.ctx.session) {
@@ -3431,6 +3705,7 @@ export class EventController {
 		} else {
 			this.ctx.showWarning("Auto context-full maintenance failed; continuing without maintenance");
 		}
+		this.ctx.syncComposerState();
 		await this.ctx.flushCompactionQueue({ willRetry: event.willRetry });
 		this.#ensureWorkingLoaderWhileStreaming();
 	}

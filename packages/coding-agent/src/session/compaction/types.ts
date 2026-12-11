@@ -76,6 +76,25 @@ export interface CompactionAvailabilityContext {
 	spotlightAvailable?: boolean;
 }
 
+/** Reason a deferred pre-prompt idle compaction will fire on the next user turn. */
+export type PendingIdleCompactionReason = "expired" | "refresh-missed" | "idle-timeout" | "model-switch";
+
+/** Deferred prefix-free compaction queued for the next user turn (cold resume or model switch). */
+export interface PendingColdCompaction {
+	/** First eligible method that will run (e.g. `"spotlight"` or `"shake"`). */
+	readonly method: CompactionMethod;
+	/** Ordered fallback methods evaluated by the idle gate. */
+	readonly methods: readonly CompactionMethod[];
+	/** Why the gate will run on the next user turn. */
+	readonly reason: PendingIdleCompactionReason;
+	/** Target token budget when the method trims to a target (`spotlight`, `shake`, `smolscan`). */
+	readonly targetTokens?: number;
+	/** Current context tokens that exceeded the idle compaction threshold. */
+	readonly contextTokens: number;
+	/** Idle compaction threshold that triggered this pass. */
+	readonly thresholdTokens: number;
+}
+
 /** Mode selector for `AgentSession.shake`. */
 export type ShakeMode = "elide" | "images" | "thinking";
 

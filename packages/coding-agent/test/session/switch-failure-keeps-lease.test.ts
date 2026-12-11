@@ -25,7 +25,11 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager, type SessionPersistenceNotice } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { findActiveSessionDraft, isSessionLeaseHeld } from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import { isSessionLeaseHeld } from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import { daemonClient } from "../../src/daemon/client";
+import { SESSION_LEASES_KIND, type SessionOwnerInfo } from "../../src/session/move-control";
+import { getSessionsDir } from "@oh-my-pi/pi-utils/dirs";
+import { IsolatedDaemon } from "../fixtures/daemon-harness";
 import { TempDir } from "@oh-my-pi/pi-utils";
 
 const SESSION_STORAGE_MODULE = path.join(import.meta.dir, "../../src/session/session-storage.ts");
@@ -42,7 +46,7 @@ process.stdout.write(release ? "claimed" : "refused");
 `,
 	);
 	// Pass the live `process.env` (Bun.spawn defaults to the launch env), so the child meets this
-	// test's private session-owner leases (`PI_TEST_SESSION_OWNERS_DIR`).
+	// test's isolated daemon.
 	const child = Bun.spawn([process.execPath, script, sessionId, sessionFile], {
 		stdin: "ignore",
 		stdout: "pipe",
@@ -74,12 +78,14 @@ function gatedHook<T>(): { hook: () => Promise<T>; reached: Promise<void>; answe
 
 describe("switchSession failure keeps the current session's lease", () => {
 	let shared: TempDir;
+	let daemon: IsolatedDaemon;
 	let authStorage: AuthStorage;
 	let modelRegistry: ModelRegistry;
 	const sessions: AgentSession[] = [];
 	const temps: TempDir[] = [];
 
 	beforeAll(async () => {
+		daemon = await IsolatedDaemon.running();
 		shared = TempDir.createSync("omp-switch-lease-shared-");
 		authStorage = await AuthStorage.create(path.join(shared.path(), "auth.db"));
 		modelRegistry = new ModelRegistry(authStorage, path.join(shared.path(), "models.yml"));
@@ -90,9 +96,10 @@ describe("switchSession failure keeps the current session's lease", () => {
 		for (const temp of temps.splice(0)) temp.removeSync();
 	});
 
-	afterAll(() => {
+	afterAll(async () => {
 		authStorage.close();
 		shared.removeSync();
+		await daemon.dispose();
 	});
 
 	async function createOwnedSession(
@@ -799,7 +806,19 @@ describe("switchSession failure keeps the current session's lease", () => {
 		expect({
 			rejected,
 			ownedAfter: isSessionLeaseHeld(currentId),
-			activeDraft: findActiveSessionDraft(draftCwd => path.resolve(draftCwd) === managerCwd) ?? null,
+			activeDraft: await (async () => {
+				const client = await daemonClient();
+				const { token, owners } = await client.call<{ token: string; owners: SessionOwnerInfo[] }>(
+					SESSION_LEASES_KIND,
+					"beginMove",
+					{ profile: getSessionsDir() },
+				);
+				try {
+					return owners.find(owner => owner.cwd === managerCwd)?.id ?? null;
+				} finally {
+					await client.call(SESSION_LEASES_KIND, "endMove", { token });
+				}
+			})(),
 		}).toEqual({
 			rejected: true,
 			ownedAfter: false,

@@ -73,6 +73,7 @@ async fn malformed_or_unsafe_tail_cannot_preview_or_commit_a_valid_prefix() {
 		"*** Update File: b.txt\n@@\n*** End Patch",
 		"@@\n-alpha\n+overlap\n*** End Patch",
 		"*** Edit File: b.txt\n*** Find\nb\n*** Replace\nnew\n*** End Patch",
+		"@@:open b.txt\n@@:find\nb\n@@:rep\nnew\n*** End Patch",
 		"*** Update File: b.txt\n*** Find\nb\n*** Replace\nnew\n*** End Patch",
 		"*** Update File: b.txt\n@@\n-b\n+new\nstray text\n*** End Patch",
 		"*** Add File: extra\n+new\n*** End Patch",
