@@ -71,6 +71,7 @@ export type {
 	StructuredSubagentSchemaSource,
 	StructuredSubagentValidationStatus,
 	StructuredSubagentOutput,
+	TaskInheritContext,
 	TaskItem,
 	TaskParams,
 	ReviewFinding,

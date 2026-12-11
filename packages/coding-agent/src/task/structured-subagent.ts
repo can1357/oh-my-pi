@@ -31,6 +31,7 @@ import type { CustomTool } from "../extensibility/custom-tools/types";
 import { sessionLocalProtocolOptions } from "../internal-urls/context";
 import { registerArtifactsDir } from "../internal-urls/registry-helpers";
 import { MCPManager } from "../mcp/manager";
+import type { ContextForkAnchor } from "../session/session-manager";
 import { loadOverallPlanReference } from "../plan-mode/plan-handoff";
 import planModeSubagentPrompt from "../prompts/system/plan-mode-subagent.md" with { type: "text" };
 import subagentUserPromptTemplate from "../prompts/system/subagent-user-prompt.md" with { type: "text" };
@@ -48,6 +49,7 @@ import { type DiscoveryResult, discoverAgents, getAgent } from "./discovery";
 import { renderStepPrompts } from "./steps";
 import {
 	type ExecutorOptions,
+	type ParentContextFork,
 	runSubprocess,
 	type SubagentToolResult,
 	usesYield,
@@ -162,6 +164,10 @@ export interface StructuredSubagentRequest {
 	effort?: TaskEffort;
 	/** Caller's description of how open-ended the work is; steers the child's `auto` thinking classification. */
 	solutionSpace?: string;
+	/** Fork parent transcript & prompt cache from this anchor instead of starting blank. */
+	inheritContext?: ContextForkAnchor;
+	/** Pre-captured parent context fork snapshot from preflight (avoids re-reading live parent state during async launch). */
+	parentContextFork?: ParentContextFork;
 	identity?: StructuredSubagentIdentity;
 	index?: number;
 	parentToolCallId?: string;
@@ -1042,7 +1048,21 @@ export async function runStructuredSubagent(request: StructuredSubagentRequest):
 		baseOptions.onCleanupDeferred = completion => {
 			deferredCleanup = completion;
 		};
-		baseOptions.planReference = await loadPlanReference(request, policy);
+		if (request.parentContextFork) {
+			baseOptions.parentContextFork = request.parentContextFork;
+		} else if (request.inheritContext) {
+			const snapshot = await request.session.getParentContextForkSnapshot?.(request.inheritContext);
+			if (!snapshot) {
+				throw new StructuredSubagentError("preflight", "inheritContext requires an active parent session.");
+			}
+			if ("error" in snapshot) {
+				throw new StructuredSubagentError("preflight", snapshot.error);
+			}
+			baseOptions.parentContextFork = snapshot;
+		}
+		if (request.inheritContext !== "current") {
+			baseOptions.planReference = await loadPlanReference(request, policy);
+		}
 		let isolationContext: IsolationContext | null = null;
 		if (policy.isIsolated) {
 			try {
