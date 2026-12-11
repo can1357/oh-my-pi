@@ -23,11 +23,13 @@ import { fgSgr } from "@oh-my-pi/pi-tui/theme/color";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
 import { padTo, sliceCells, spaces, truncate, visibleWidth, wrap } from "@oh-my-pi/pi-tui/text/width";
 import { segmentGraphemes } from "@oh-my-pi/pi-utils/graphemes";
+import { sanitizeText } from "@oh-my-pi/pi-utils";
 import { chipColor } from "../../../atoms/format";
 import type { AtomDocument } from "../../composer/atom-doc";
 import type { ChoiceField, FormBlock, FormField, FormSpan } from "../../../tools/html-form/parse";
 import { spansText } from "../../../tools/html-form/parse";
 import { type FormPart, isFoldCaption } from "../../forms/html-form/layout";
+import { formatAskBoxTitle } from "../../forms/html-form/header";
 import { type MediaState, pictureRowLimit } from "../../forms/html-form/media";
 import { rasterLabel } from "../../transcript/figures/svg";
 import { type Active, CANCEL_ENTRY, type HtmlFormModel, isDropdown, OTHER_ROW } from "../../forms/html-form/model";
@@ -43,6 +45,8 @@ export type HtmlFormLook = {
 	readonly model: HtmlFormModel;
 	/** Box title in place of "Ask · N of M answered". */
 	readonly title?: string;
+	/** Additional queued dialogs waiting behind this one. */
+	readonly queued?: number;
 	readonly terminalRows: number;
 	readonly media?: ReadonlyMap<string, MediaState>;
 	readonly skipNotice?: string;
@@ -882,9 +886,8 @@ function tallest(cx: PaintContext, look: HtmlFormLook, width: number, current: V
 }
 
 function title(look: HtmlFormLook): string {
-	const progress = look.model.progress();
-	const head = `${look.title ?? "Ask"}${progress ? ` · ${progress}` : ""}`;
-	return look.remaining === undefined ? head : `${head} (${Math.ceil(look.remaining / 1000)}s)`;
+	const remainingSeconds = look.remaining === undefined ? undefined : Math.ceil(look.remaining / 1000);
+	return formatAskBoxTitle(look.title, "Ask", look.model.progress() ?? "", look.queued, remainingSeconds);
 }
 
 function paintHtmlForm(node: UiNode, cx: PaintContext): Block {
@@ -1001,7 +1004,7 @@ function paintHtmlForm(node: UiNode, cx: PaintContext): Block {
 /** A hidden (alt+h) ask card's one row: `title hidden: summary · ⌥H/⏎ show · ⎋ composer`. */
 export function hiddenAskRow(cx: PaintContext, title: string, summary: string): string {
 	const theme = cx.theme;
-	const head = theme.fg("accent", `${title} hidden:`);
+	const head = theme.fg("accent", `${flattenLine(sanitizeText(title))} hidden:`);
 	const show = `${bindingGlyph("app.ask.hide", "alt+h")}/${bindingGlyph("tui.select.confirm", "enter")}`;
 	const hint = theme.fg("dim", ` · ${show} show · ${bindingGlyph("tui.select.cancel", "escape")} composer`);
 	const room = Math.max(1, cx.width - visibleWidth(head) - 1 - visibleWidth(hint));

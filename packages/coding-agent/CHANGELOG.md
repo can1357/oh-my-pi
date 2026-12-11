@@ -153,6 +153,8 @@
 
 ### Added
 
+- Added `ask({ async: true, timeout?, title? })` to pose questions as non-blocking background jobs (`proc://<id>`) with automatic answer delivery, non-aborting cancel, `proc://<id>/kill` withdrawal, and passive turn-end parking ([#22370](https://github.com/can1357/oh-my-pi/pull/22370) by [@asuffield](https://github.com/asuffield)).
+- Subagents can opt into posing `ask` forms directly to the root UI (in-process or across worker threads) via `ask: true` in agent frontmatter, listing `ask` in `tools`, or per-task `ask: true`, while staying strictly headless for approvals and showing `[<agentId>]` attribution ([#22372](https://github.com/can1357/oh-my-pi/pull/22372) by [@asuffield](https://github.com/asuffield)).
 - Added `task.agentCacheRetentionOverrides` to set `providers.cacheRetention` per spawned agent by exact name (for example `reviewer: short` while the main session stays on `auto`); the entry also covers that agent's cache warming and cold revive, and is not inherited by its own children ([#22154](https://github.com/can1357/oh-my-pi/pull/22154) by [@ZiwayZhao](https://github.com/ZiwayZhao))
 - Added `composer.predictionTimeoutMs` (default 15000): how long a composer prediction may take before it is abandoned, for slow providers where the built-in 15 seconds was too short ([#22244](https://github.com/can1357/oh-my-pi/issues/22244), [#22337](https://github.com/can1357/oh-my-pi/pull/22337) by [@thekitaev](https://github.com/thekitaev))
 - Import a saved Claude Code conversation into a specific checkout without starting a model turn with `omp session import-claude <transcript.jsonl> --cwd <dir>` ([#22184](https://github.com/can1357/oh-my-pi/pull/22184) by [@redfellow](https://github.com/redfellow)).
@@ -196,6 +198,7 @@
 
 - Fixed extension `mode_changed` handlers getting `busy` from `ctx.sessionModes.set()` when a resumed session restores a saved mode
 - Fixed `ctx.sessionModes` being exposed to extension handlers serving an advisor; it is now `undefined` there, as documented for subagents
+- Pressing Esc while idle during background work now cancels an open ask dialog before stopping the background wait; ask dialogs show custom titles and a `+N queued` badge when multiple dialogs are waiting, and clean up safely if a dialog settles during mount ([#22371](https://github.com/can1357/oh-my-pi/pull/22371) by [@asuffield](https://github.com/asuffield)).
 - Fixed cache warming refreshing too late, or after the entry expired, when a response reported a different cache retention tier than assumed at send ([#22273](https://github.com/can1357/oh-my-pi/issues/22273), [#22356](https://github.com/can1357/oh-my-pi/pull/22356) by [@koeria](https://github.com/koeria))
 - Secret placeholders minted earlier in a session keep resolving in tool arguments after `secrets.enabled` is switched off and after `branch`, `fork` or a `/btw` branch, instead of reaching the shell raw, where `$$` expanded to its PID ([#22257](https://github.com/can1357/oh-my-pi/pull/22257) by [@harshaygadekar](https://github.com/harshaygadekar))
 - The subagents dock nests subagents under the agent that spawned them, showing each child by its own name and keeping a dim placeholder row for a parent that has already finished ([#22181](https://github.com/can1357/oh-my-pi/pull/22181) by [@Serein-Zhang](https://github.com/Serein-Zhang))

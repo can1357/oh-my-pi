@@ -8,4 +8,8 @@ export interface AskToolDetails {
 	notes?: OptionNote[];
 	/** The deadline submitted the form's current values instead of the user. */
 	timedOut?: boolean;
+	/** Background job id when dispatched with `async: true`. */
+	asyncJobId?: string;
+	/** True when dismissed by the user without aborting the turn. */
+	cancelled?: boolean;
 }

@@ -1235,4 +1235,77 @@ describe("wait", () => {
 			expect((await parentWait).details?.jobs?.[0]).toMatchObject({ id: "Child", status: "completed" });
 		});
 	});
+
+	describe("async ask passive parking", () => {
+		test("returns immediately without watching when only an ask job is running", async () => {
+			const manager = quietManager();
+			const askRun = Promise.withResolvers<string>();
+			const askId = manager.register("ask", "DB choice", async () => askRun.promise, { ownerId: "Main" });
+			const tool = new WaitTool(session(manager, "Main"));
+			const result = await tool.execute("wait-ask-only", {});
+			expect(result.useless).toBe(true);
+			expect(report(result)).toContain(`proc://${askId}`);
+			expect(report(result)).toContain("End your turn now");
+			expect(manager.isDeliverySuppressed(askId)).toBe(false);
+			askRun.resolve("done");
+			await manager.getJob(askId)?.promise;
+		});
+
+		test("blocks on pending peer reply even while an ask job is running", async () => {
+			const { child } = registerParentAndChild();
+			await ask();
+			const manager = quietManager();
+			const askRun = Promise.withResolvers<string>();
+			const askId = manager.register("ask", "DB choice", async () => askRun.promise, { ownerId: "Child" });
+			const waiting = childWait(manager);
+			expect(await stillPending(waiting)).toBe(true);
+			await answer("proceed");
+			expect(await received(waiting, child)).toMatchObject([{ from: "Main", body: "proceed" }]);
+			askRun.resolve("done");
+			await manager.getJob(askId)?.promise;
+		});
+
+		test("blocks when an ask job runs alongside a bash job and leaves still-running ask job deliverable", async () => {
+			const manager = quietManager();
+			const askRun = Promise.withResolvers<string>();
+			const bashRun = Promise.withResolvers<string>();
+			const askId = manager.register("ask", "DB choice", async () => askRun.promise, { ownerId: "Main" });
+			const bashId = manager.register("bash", "cargo test", async () => bashRun.promise, { ownerId: "Main" });
+			const tool = new WaitTool(session(manager, "Main"));
+			const waiting = tool.execute("wait-mixed", {});
+			expect(await stillPending(waiting)).toBe(true);
+			bashRun.resolve("passed");
+			const result = await waiting;
+			expect(result.details?.jobs?.map(j => j.id).sort()).toEqual([askId, bashId].sort());
+			expect(manager.isDeliverySuppressed(askId)).toBe(false);
+			askRun.resolve("done");
+			await manager.getJob(askId)?.promise;
+		});
+
+		test("preserves images reported by a completed ask job alongside another job", async () => {
+			const manager = quietManager();
+			const image = { type: "image" as const, data: "aGVsbG8=", mimeType: "image/png" };
+			const askRun = Promise.withResolvers<string>();
+			const bashRun = Promise.withResolvers<string>();
+			const askId = manager.register(
+				"ask",
+				"Screenshot ask",
+				async ctx => {
+					const answer = await askRun.promise;
+					await ctx.reportProgress(answer, { images: [image] });
+					return answer;
+				},
+				{ ownerId: "Main" },
+			);
+			const bashId = manager.register("bash", "cargo test", async () => bashRun.promise, { ownerId: "Main" });
+			const tool = new WaitTool(session(manager, "Main"));
+			const waiting = tool.execute("wait-ask-images", {});
+			expect(await stillPending(waiting)).toBe(true);
+			askRun.resolve('{"note":"see screenshot"}');
+			bashRun.resolve("passed");
+			const result = await waiting;
+			expect(result.details?.jobs?.map(j => j.id).sort()).toEqual([askId, bashId].sort());
+			expect(result.content).toContainEqual(image);
+		});
+	});
 });

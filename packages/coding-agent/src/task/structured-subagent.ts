@@ -189,6 +189,8 @@ export interface StructuredSubagentRequest {
 	enableIrc?: boolean;
 	/** `0` disables executor wall-clock timeout. Undefined inherits settings. */
 	maxRuntimeMs?: number;
+	/** Explicit opt-in (`true`) or opt-out (`false`) for bridged `ask` tool access. */
+	ask?: boolean;
 	/** Kernel-defined tools explicitly exposed to this child. */
 	customTools?: CustomTool[];
 	/** Workpool items accepted by the child yield tool during this turn. */
@@ -853,6 +855,8 @@ function buildExecutorOptions(
 		preloadedPreparedExtensions: session.preparedExtensions,
 		preloadedCustomToolPaths: restrictToolNames ? [] : session.customToolPaths,
 		localProtocolOptions,
+		...(request.ask !== undefined ? { ask: request.ask } : {}),
+		rootAskHost: session.rootAskHost,
 		parentArtifactManager: session.getArtifactManager?.() ?? undefined,
 		parentHindsightSessionState: session.getHindsightSessionState?.(),
 		parentMnemopiSessionState: session.getMnemopiSessionState?.(),

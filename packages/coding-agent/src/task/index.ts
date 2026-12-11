@@ -162,6 +162,7 @@ interface TaskDescriptionOptions {
 	strictSchemaDefault: boolean;
 	/** Resolves `task.agentModelOverrides` and role aliases so each agent names the model it runs on. */
 	settings: Settings;
+	askEnabled: boolean;
 }
 
 /** Render the tool description from a cached agent list and current settings. */
@@ -215,6 +216,7 @@ function renderDescription(options: TaskDescriptionOptions): string {
 		ircEnabled: options.ircEnabled,
 		asyncGuidance: options.asyncGuidance,
 		strictSchemaDefault: options.strictSchemaDefault,
+		askEnabled: options.askEnabled,
 	});
 }
 
@@ -422,6 +424,7 @@ function resolveSpawnItems(params: TaskParams): TaskItem[] {
 	if ("effort" in params) item.effort = params.effort;
 	if ("isolated" in params) item.isolated = params.isolated;
 	if ("model" in params) item.model = params.model;
+	if ("ask" in params) item.ask = params.ask;
 	return [item];
 }
 
@@ -446,6 +449,8 @@ function spawnParamsFor(params: TaskParams, item: TaskItem, defaultAgent: string
 	if ("tools" in item) spawn.tools = item.tools;
 	if ("effort" in item) spawn.effort = item.effort;
 	if ("model" in item) spawn.model = item.model;
+	if ("ask" in item) spawn.ask = item.ask;
+	else if ("ask" in params) spawn.ask = params.ask;
 	if (item.isolated !== undefined) {
 		spawn.isolated = item.isolated;
 	} else if ("isolated" in params) {
@@ -902,6 +907,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 			structured: this.#isStructured(),
 			steps: cfgTaskSteps.get(this.session.settings),
 			perCallModel: perCallModelEnabled(this.session.settings, "task"),
+			askEnabled: Boolean(this.session.rootAskHost?.isAvailable()),
 			defaultAgent: this.#defaultAgent(),
 		});
 	}
@@ -950,6 +956,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 			parentSpawns: this.session.getSessionSpawns() ?? "*",
 			strictSchemaDefault: this.session.outputSchemaMode === "strict",
 			settings: this.session.settings,
+			askEnabled: Boolean(this.session.rootAskHost?.isAvailable()),
 		});
 	}
 	private constructor(
@@ -2002,6 +2009,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 				...this.#resultParams(params),
 				...this.#effortParams(params),
 				solutionSpace: params.solutionSpace,
+				...(params.ask !== undefined ? { ask: params.ask } : {}),
 				...(params.tools?.length
 					? {
 							customTools: createEvalCustomTools(

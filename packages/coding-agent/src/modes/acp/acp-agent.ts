@@ -87,6 +87,7 @@ import { buildAvailableSlashCommands, toAcpAvailableCommands } from "../../slash
 import { DEFAULT_STT_MODEL_KEY, STT_MODELS } from "../../stt/models";
 import { refreshAgentDiscovery } from "../../task";
 import { AUTO_THINKING, parseConfiguredThinkingLevel } from "../../thinking/levels";
+import { formatAskHeading } from "../../ui/forms/html-form";
 import {
 	cardContext,
 	cardQuestion,
@@ -854,12 +855,14 @@ export function createAcpExtensionUiContext(
 		const form = parseHtmlForm(html);
 		const { properties, required } = formElicitationSchema(form);
 		let timedOut = false;
+		const formMessage = formContext(form).join("\n\n") || "Fill in the form";
+		const heading = formatAskHeading(dialogOptions);
 		const content = await elicitFormFromAcpClient(
 			connection,
 			getSessionId(),
 			"formDialog",
 			// Section titles and captions already title the field properties ({@link formContext}).
-			formContext(form).join("\n\n") || "Fill in the form",
+			heading ? `${heading}\n\n${formMessage}` : formMessage,
 			properties,
 			required.length > 0 ? required : undefined,
 			{

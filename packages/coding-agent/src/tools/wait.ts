@@ -12,6 +12,7 @@ import { agentMesh } from "../irc/mesh";
 import { parsePeerAddress } from "../irc/mesh-protocol";
 import waitDescription from "../prompts/tools/wait.md" with { type: "text" };
 import waitElapsedTemplate from "../prompts/tools/wait-elapsed.md" with { type: "text" };
+import waitAsyncAskTemplate from "../prompts/tools/wait-async-ask.md" with { type: "text" };
 import waitIdleTemplate from "../prompts/tools/wait-idle.md" with { type: "text" };
 import waitIdleForkTemplate from "../prompts/tools/wait-idle-fork.md" with { type: "text" };
 import type { ToolSession } from ".";
@@ -477,7 +478,9 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 		// Nothing settled to return: service state decides what is left to wait for.
 		if (pendingRefresh) await awaitRefresh(pendingRefresh);
 		const serviceRunning = hasLiveOwnedService(this.session);
-		const cycle = messaging && !serviceRunning ? watchedAgentBlockedOnCaller(messaging, jobs) : undefined;
+		const askJobs = jobs.filter(job => job.type === "ask");
+		const nonAskJobs = jobs.filter(job => job.type !== "ask");
+		const cycle = messaging && !serviceRunning ? watchedAgentBlockedOnCaller(messaging, nonAskJobs) : undefined;
 		if (cycle) {
 			return {
 				content: [
@@ -489,39 +492,52 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 				details: { op: "wait", jobs: snapshotJobs(this.session, jobs) },
 			};
 		}
-		if (jobs.length === 0 && !serviceRunning) {
-			const replies: PendingReplies = messaging
-				? pendingReplies(messaging)
-				: { from: [], blocked: [], onUser: [], stalled: [], stopped: [], elsewhere: [] };
-			if (replies.from.length === 0) {
-				// An idle poll, not a failure: flagged so the loop guard keeps counting
-				// across it, unless an interrupt (news for the model) landed meanwhile,
-				// the text names an agent asked that can no longer answer, or an agent
-				// waited on is stalled (only the caller's message wakes it).
-				const askedStuck = [
-					...replies.blocked.map(({ id }) => id),
-					...replies.onUser,
-					...replies.stopped,
-					...replies.elsewhere,
-				].some(id => id !== replies.parent);
-				const news = signal?.aborted || askedStuck || replies.stalled.length > 0;
-				// Jobs whose rows are gone read as missing; say where their results went.
-				const gone = (manager?.getEvictedJobs({ ownerId: senderId }) ?? [])
-					.filter(record => callStartedAt - record.evictedAt < RECENTLY_EVICTED_MS)
-					.slice(0, RECENTLY_EVICTED_SHOWN)
-					.map(record => `\n- ${describeEvictedJob(record, callStartedAt)}`)
-					.join("");
+		const replies: PendingReplies = messaging
+			? pendingReplies(messaging)
+			: { from: [], blocked: [], onUser: [], stalled: [], stopped: [], elsewhere: [] };
+		if (nonAskJobs.length === 0 && !serviceRunning && replies.from.length === 0) {
+			if (askJobs.length > 0) {
 				return {
 					content: [
 						{
 							type: "text",
-							text: `Nothing to wait for: ${noReplyText(replies)}${gone ? `\nFinished earlier:${gone}` : ""}`,
+							text: prompt.render(waitAsyncAskTemplate, {
+								handles: askJobs.map(j => `proc://${j.id}`).join(", "),
+								firstId: askJobs[0]!.id,
+							}),
 						},
 					],
-					details: { op: "wait", jobs: [] },
-					...(news ? {} : { useless: true }),
+					details: { op: "wait", jobs: snapshotJobs(this.session, askJobs) },
+					useless: true,
 				};
 			}
+			// An idle poll, not a failure: flagged so the loop guard keeps counting
+			// across it, unless an interrupt (news for the model) landed meanwhile,
+			// the text names an agent asked that can no longer answer, or an agent
+			// waited on is stalled (only the caller's message wakes it).
+			const askedStuck = [
+				...replies.blocked.map(({ id }) => id),
+				...replies.onUser,
+				...replies.stopped,
+				...replies.elsewhere,
+			].some(id => id !== replies.parent);
+			const news = signal?.aborted || askedStuck || replies.stalled.length > 0;
+			// Jobs whose rows are gone read as missing; say where their results went.
+			const gone = (manager?.getEvictedJobs({ ownerId: senderId }) ?? [])
+				.filter(record => callStartedAt - record.evictedAt < RECENTLY_EVICTED_MS)
+				.slice(0, RECENTLY_EVICTED_SHOWN)
+				.map(record => `\n- ${describeEvictedJob(record, callStartedAt)}`)
+				.join("");
+			return {
+				content: [
+					{
+						type: "text",
+						text: `Nothing to wait for: ${noReplyText(replies)}${gone ? `\nFinished earlier:${gone}` : ""}`,
+					},
+				],
+				details: { op: "wait", jobs: [] },
+				...(news ? {} : { useless: true }),
+			};
 		}
 		return this.#blockUntilWake({
 			jobs,
@@ -768,11 +784,12 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 					const picks = elapsedTails?.picks.filter(pick =>
 						liveJobs.some(job => job.id === pick.key.jobId && job.generation === pick.key.generation),
 					);
+					const nonTextBlocks = result.content.filter(block => block.type !== "text");
 					const returned = this.#elapsed(
 						{
 							...result,
 							...(picks?.length ? { useless: false, noop: false } : {}),
-							content: [{ type: "text", text }],
+							content: [{ type: "text", text }, ...nonTextBlocks],
 						},
 						span,
 						elapsedMs,

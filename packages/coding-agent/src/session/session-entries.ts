@@ -490,6 +490,8 @@ export interface PersistedSessionInit {
 	readSummarize?: boolean;
 	/** The agent's `memory` setting (`false` = memory backend and autolearn off); absent uses the session default. */
 	memory?: boolean;
+	/** Explicit `ask` tool access for bridged subagents (`true` = opted in); absent = headless. */
+	ask?: boolean;
 	/**
 	 * Names of the skills the subagent was given, recorded when its agent declares a `skills` allowlist; cold revival
 	 * restores exactly these instead of rediscovering every skill. Absent when the agent declares none.

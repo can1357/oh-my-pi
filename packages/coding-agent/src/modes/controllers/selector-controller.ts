@@ -12,6 +12,7 @@ import {
 	errorMessage,
 	getAgentDir,
 	getProjectDir,
+	isRecord,
 	logger,
 	normalizePathForComparison,
 	sanitizeText,
@@ -1715,7 +1716,10 @@ export class SelectorController {
 			const entryId = entry.id;
 			const isUserTarget = isTranscriptEntry(entry) && isUserRequestEntry(entry);
 			const isAskResult =
-				entry.type === "message" && entry.message.role === "toolResult" && entry.message.toolName === "ask";
+				entry.type === "message" &&
+				entry.message.role === "toolResult" &&
+				entry.message.toolName === "ask" &&
+				!(isRecord(entry.message.details) && typeof entry.message.details.asyncJobId === "string");
 			// Undo must return to the settled leaf, including any interrupted tool result or partial answer.
 			const realLeafId = this.ctx.sessionManager.getLeafId();
 			if (entryId === realLeafId && !isUserTarget && !isAskResult && options.part === undefined) {
@@ -2109,6 +2113,7 @@ export class SelectorController {
 		const toolSession: ToolSession = {
 			cwd: this.ctx.sessionManager.getCwd(),
 			hasUI: true,
+			tuiTranscript: true,
 			settings: this.ctx.settings,
 			getSessionFile: () => this.ctx.sessionManager.getSessionFile() ?? null,
 			getSessionSpawns: () => null,

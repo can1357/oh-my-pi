@@ -399,6 +399,7 @@ import { createBrowserPrelude } from "./tools/browser/host-prelude";
 import { isMCPToolName, normalizeToolNames, presentationOrder } from "./tools/builtin-names";
 import { createRatchetPrelude } from "./ratchet/prelude-definition";
 import { createArchivePrelude } from "./archive/prelude-definition";
+import { type AskDialogHost, createUiAskDialogHost } from "./tools/ask-host";
 import { ToolContextStore, type ToolSecretBoundary } from "./tools/context";
 import { isIrcEnabled } from "./irc/messaging";
 import { imageGenTool } from "./tools/image-gen";
@@ -1129,6 +1130,10 @@ export interface CreateAgentSessionOptions {
 	interactivePrompts?: boolean;
 	/** Keep `ask` advertised in a headless fork sharing a parent's tool-schema prefix; calls still fail without UI. */
 	advertiseHeadlessAsk?: boolean;
+	/** Root session's ask dialog host, propagated down spawn and revival trees. */
+	rootAskHost?: AskDialogHost;
+	/** Explicit opt-in enabling `askHost` on a subagent session even with `hasUI: false`. */
+	askEnabled?: boolean;
 	/**
 	 * Register the `vibe_*` tools in a fork of a vibe-mode parent (a `/tan` clone) so it keeps the
 	 * parent's tool-schema prefix; every call fails. Ignored for top-level sessions, which own the real
@@ -2885,6 +2890,14 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				activeToolNames.add(name);
 			}
 		};
+		let getRawUIContext: () => ExtensionUIContext | undefined = () => undefined;
+		const rootAskHost =
+			options.rootAskHost ??
+			(!options.parentTaskPrefix
+				? createUiAskDialogHost(() => getRawUIContext(), settings, {
+						allowNotify: tuiTranscript,
+					})
+				: undefined);
 		const toolSession: ToolSession = {
 			get cwd() {
 				return sessionManager.getCwd();
@@ -2903,6 +2916,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			hasUI: options.hasUI ?? false,
 			canPromptUser: options.interactivePrompts ?? options.hasUI ?? false,
 			advertiseHeadlessAsk: options.advertiseHeadlessAsk,
+			rootAskHost: isSubagentSession ? (options.askEnabled === true ? rootAskHost : undefined) : rootAskHost,
+			askHost: options.askEnabled === true ? rootAskHost : undefined,
 			advertiseVibeTools: options.advertiseVibeTools === true && isSubagentSession,
 			settingsApproval: options.settingsApproval === true && !isSubagentSession,
 			tuiTranscript,
@@ -4250,6 +4265,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		// A dialog waits for the user, not the agent: the session lets the display sleep while one is open.
 		const trackUserWait: UserWaitTracker = dialog => (hasSession ? session.waitForUser(dialog) : dialog());
 		extensionRunner.setUserWaitTracker(trackUserWait);
+		toolSession.trackUserWait = trackUserWait;
 
 		credentialDisabledTarget = extensionRunner;
 		for (const event of startupCredentialDisabledEvents.splice(0)) {
@@ -4315,6 +4331,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			approvalBroker: extensionRunner.approvalBroker,
 		});
 		const toolContextStore = new ToolContextStore(getSessionContext, trackUserWait);
+		getRawUIContext = () => toolContextStore.getRawUIContext();
 		toolSession.getToolContext = () => toolContextStore.getContext();
 		const setSessionActiveToolNames = (names: Iterable<string>): void => {
 			const snapshot = Array.from(names);
@@ -5985,6 +6002,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			// Children borrow their parent's manager but never dispose it.
 			ownedAsyncJobManager: asyncJobManager,
 			asyncJobManager: scopedAsyncJobManager,
+			rootAskHost: toolSession.rootAskHost,
 			scopedModels: options.scopedModels,
 			scopedModelsFromSettings: options.scopedModelsFromSettings,
 			inheritedSessionAgents: options.inheritedSessionAgents,

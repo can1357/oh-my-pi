@@ -13,7 +13,7 @@ import { truncate, wrap } from "@oh-my-pi/pi-tui/text/width";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
 import type { FormBlock, FormField, HtmlForm } from "../../../tools/html-form/parse";
 import { MAX_PICTURE_ROWS, standaloneSvg } from "../../forms/html-form/media";
-import type { AskTerm, AskTermAnswer } from "../../tools/ask";
+import { ASK_CANCELLED_LABEL, type AskTerm, type AskTermAnswer, formatAsyncAskDispatched } from "../../tools/ask";
 import { type FigureRaster, rasterizeFigure, rasterLabel, trackFigureWork } from "../../transcript/figures/svg";
 import { blockLines, CAPTION_MAX_ROWS, styled } from "../forms/html-form";
 import {
@@ -241,13 +241,14 @@ function paintAsk(node: UiNode, cx: PaintContext): Block {
 	const props = toolProps(node);
 	const term = props.term as Partial<AskTerm> | undefined;
 	const theme = cx.theme;
+	const askTitle = term?.title || "Ask";
 	if (term?.draft) {
 		const holder: UiNode & RasterHolder = node;
 		const rasters = cx.images && props.term?.showImages !== false ? (holder[kRasters] ??= new Map()) : undefined;
 		const draft = draftRows(cx, term.draft, frameInner(cx.width), rasters);
 		return {
 			rows: frameRows(theme, cx.width, {
-				head: statusLine(theme, { glyph: statusGlyph(node, cx), title: "Ask" }),
+				head: statusLine(theme, { glyph: statusGlyph(node, cx), title: askTitle }),
 				// The transcript's expand state: a live call stays unfolded natively while its body streams.
 				sections: [{ lines: props.term?.expanded === true ? draft.lines : draftTail(theme, draft) }],
 				border: "borderMuted",
@@ -255,8 +256,25 @@ function paintAsk(node: UiNode, cx: PaintContext): Block {
 			}),
 		};
 	}
+	if (term?.asyncJobId) {
+		const head = statusLine(theme, {
+			glyph: theme.fg("accent", theme.symbols.symbol("tool.ask")),
+			title: askTitle,
+			description: formatAsyncAskDispatched(term.asyncJobId),
+		});
+		return { rows: wrap(head, cx.width) };
+	}
+	if (term?.cancelled) {
+		const head = statusLine(theme, {
+			glyph: theme.fg("muted", theme.symbols.symbol("tool.ask")),
+			title: askTitle,
+			titleColor: "muted",
+			description: ASK_CANCELLED_LABEL,
+		});
+		return { rows: wrap(head, cx.width) };
+	}
 	if (term?.fallback !== undefined) {
-		const head = statusLine(theme, { glyph: statusIcon(cx, "warning"), title: "Ask" });
+		const head = statusLine(theme, { glyph: statusIcon(cx, "warning"), title: askTitle });
 		const text = term.fallback ? `${head}\n${theme.fg("dim", term.fallback)}` : head;
 		return { rows: wrap(text, cx.width) };
 	}
@@ -270,7 +288,7 @@ function paintAsk(node: UiNode, cx: PaintContext): Block {
 	const glyph = term.timedOut ? statusIcon(cx, "warning") : theme.fg("accent", theme.symbols.symbol("tool.ask"));
 	return {
 		rows: frameRows(theme, width, {
-			head: statusLine(theme, { glyph, title: "Ask" }),
+			head: statusLine(theme, { glyph, title: askTitle }),
 			sections: content.length > 0 ? [{ lines: content }] : [],
 			border: "borderMuted",
 			bg: outcomeBg(term.timedOut ? "warning" : "success"),
