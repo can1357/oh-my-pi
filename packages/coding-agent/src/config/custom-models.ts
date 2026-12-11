@@ -1,8 +1,8 @@
 import type { Api, Model, ModelSpec, RemoteCompactionConfig } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { getVariantAliasSources, resolveVariantSelector } from "@oh-my-pi/pi-catalog/compat/collapse";
-import { frontierMarkerPlain } from "@oh-my-pi/pi-catalog/compat/taxonomy";
 import {
+	costReference,
 	getBundledModelReferenceIndex,
 	inheritReferenceThinking,
 	resolveModelReference,
@@ -139,16 +139,9 @@ export function finalizeCustomModel(resolvedModel: CustomModelOverlay, options: 
 	const reference = options.useDefaults
 		? resolveModelReference(resolvedModel.id, getBundledModelReferenceIndex())
 		: undefined;
-	// A serving-route marker (`:tee`, `-maas`) names the base weights at a route-specific price:
-	// borrow cost only from a reference on that route too.
-	const costReference =
-		reference &&
-		(frontierMarkerPlain(resolvedModel.id) === undefined || frontierMarkerPlain(reference.id) !== undefined)
-			? reference
-			: undefined;
 	const cost =
 		resolvedModel.cost ??
-		costReference?.cost ??
+		costReference(resolvedModel.id, reference)?.cost ??
 		(options.useDefaults ? { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } : undefined);
 	const input = resolvedModel.input ?? reference?.input ?? (options.useDefaults ? ["text"] : undefined);
 	const supportsTools = resolvedModel.supportsTools ?? reference?.supportsTools;
