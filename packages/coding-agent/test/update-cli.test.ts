@@ -319,6 +319,19 @@ describe("update-cli package manager commands", () => {
 		expect(miseEnv).toEqual({ PATH: "/bin", MISE_MINIMUM_RELEASE_AGE: "0s" });
 	});
 
+	it("suppresses automatic cleanup during macOS Homebrew self-updates without changing the caller's environment", async () => {
+		const base = { PATH: "/bin", HOMEBREW_NO_CLEANUP_FORMULAE: "node" };
+		const env = await withPlatform("darwin", () => updateCli.buildHomebrewUpdateEnv(base));
+		expect(env).toEqual({ ...base, HOMEBREW_NO_INSTALL_CLEANUP: "1" });
+		expect(base).not.toHaveProperty("HOMEBREW_NO_INSTALL_CLEANUP");
+	});
+
+	it("leaves Homebrew cleanup policy unchanged on Linux", async () => {
+		const base = { PATH: "/bin", HOMEBREW_NO_CLEANUP_FORMULAE: "node" };
+		const env = await withPlatform("linux", () => updateCli.buildHomebrewUpdateEnv(base));
+		expect(env).toEqual(base);
+	});
+
 	const registry = "--registry=https://registry.npmjs.org/";
 	it("builds pinned bun and npm install argv", () => {
 		const renamed = { pkg: "@new/omp", natives: "@new/natives" };
