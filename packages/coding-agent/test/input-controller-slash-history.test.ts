@@ -169,6 +169,7 @@ describe("input controller — slash command history (#3148)", () => {
 		expect(t.session.prompt).toHaveBeenCalledWith("/id [Image #1]", {
 			images: [image],
 			richText: ["/id ", { type: "image", n: 1, link: "file:///draft.png" }],
+			onPromptAdmitted: expect.any(Function),
 		});
 		expect(t.addToHistory.mock.calls.map(([text]) => text)).toContain("/id [Image #1]");
 		expect(t.onInput).not.toHaveBeenCalled();

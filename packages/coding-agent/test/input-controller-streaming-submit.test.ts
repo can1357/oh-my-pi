@@ -23,6 +23,7 @@ describe("InputController submit while streaming", () => {
 			streamingBehavior: "steer",
 			images: [image],
 			richText: [{ type: "image", n: 1, link: "local://draft.png" }],
+			onPromptAdmitted: expect.any(Function),
 		});
 		expect(t.editor.pendingImages).toEqual([]);
 		expect(t.editor.pendingImageLinks).toEqual([]);

@@ -132,6 +132,12 @@ export interface SlashCommandSpec extends BuiltinSlashCommand {
 	inline?: true;
 	/** Inline choices not supplied by `subcommands[].inline` (e.g. live reasoning levels). */
 	inlineArgumentCompleter?: (runtime: TuiSlashCommandRuntime) => (prefix: string) => AutocompleteItem[] | null;
+	/**
+	 * True when the command may return `{ prompt }` for immediate submission rather than
+	 * consuming the turn locally. Keeps submission activity armed across resolution so
+	 * extensions do not observe an idle gap before the prompt reaches the session.
+	 */
+	mayReturnPrompt?: boolean;
 	/** ACP-specific override for `description` in `available_commands_update`. */
 	acpDescription?: string;
 	/** ACP-specific override for the advertised input hint. */

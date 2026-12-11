@@ -100,7 +100,11 @@ describe("InputController skill queue chip metadata", () => {
 			const t = createStub({ isStreaming });
 			await t[via](SKILL_INPUT);
 			expect(t.promptCustomMessage).toHaveBeenCalledTimes(1);
-			expect(t.promptCustomMessage.mock.calls[0]?.[1]).toEqual({ streamingBehavior, queueChipText: SKILL_INPUT });
+			expect(t.promptCustomMessage.mock.calls[0]?.[1]).toEqual({
+				streamingBehavior,
+				queueChipText: SKILL_INPUT,
+				onPromptAdmitted: expect.any(Function),
+			});
 			expect(t.promptCustomMessage.mock.calls[0]?.[0].details.__queueChipText).toBeUndefined();
 			if (isStreaming && via === "submit") expect(t.ctx.updatePendingMessagesDisplay).toHaveBeenCalledTimes(1);
 		},

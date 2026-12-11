@@ -422,6 +422,7 @@ describe("interactive native input ingress", () => {
 				streamingBehavior: "steer",
 				images: [newerImage],
 				richText: ["newer ", { type: "image", n: 1, link: "local://newer.jpg" }],
+				onPromptAdmitted: expect.any(Function),
 			});
 		},
 	);
@@ -489,6 +490,7 @@ describe("interactive native input ingress", () => {
 			streamingBehavior: "steer",
 			images: [newerImage],
 			richText: ["newer ", { type: "image", n: 1, link: "local://newer.jpg" }],
+			onPromptAdmitted: expect.any(Function),
 		});
 	});
 
@@ -565,6 +567,7 @@ describe("interactive native input ingress", () => {
 						streamingBehavior: key === ENTER ? "steer" : "followUp",
 						images: undefined,
 						richText: ["focused chat"],
+						onPromptAdmitted: expect.any(Function),
 					},
 				],
 			]);

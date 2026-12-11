@@ -417,7 +417,7 @@ export interface AgentViewSession extends AgentSessionHandle {
 	/** Remove and return the newest queued message with the queue it came from. */
 	popLastQueuedMessage(): DequeuedMessage | undefined;
 	/** Resume an interrupted turn. */
-	resume(): Promise<void>;
+	resume(options?: { onAdmitted?: () => void }): Promise<void>;
 	/** Retry the last failed turn. */
 	retry(): Promise<boolean>;
 	/** Cancel a pending retry. */

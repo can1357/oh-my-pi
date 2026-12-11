@@ -26,12 +26,14 @@ import {
 	type ExtensionAskDialogResult,
 	type ExtensionAskDialogSubmitResult,
 	type ExtensionFormDialogResult,
+	type ExtensionInputActivity,
 	type ExtensionUIContext,
 	type ExtensionUIDialogOptions,
 	type ExtensionUISelectItem,
 	type ExtensionWidgetOptions,
 	getExtensionUISelectOptionLabel,
 	timedOutAskDialogResult,
+	unobservableInputActivity,
 } from "../../extensibility/extensions";
 import {
 	type BuiltSkillPromptMessage,
@@ -2024,6 +2026,11 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			// Synchronous method can't wait for RPC response
 			// Host should track editor state locally if needed
 			return "";
+		}
+
+		getInputActivity(): ExtensionInputActivity {
+			// The RPC client owns the input surface; the agent cannot observe it.
+			return unobservableInputActivity();
 		}
 
 		async editor(

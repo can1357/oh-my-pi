@@ -18,6 +18,7 @@ import type {
 	AutocompleteProviderFactory,
 	ExtensionCustomFactory,
 	ExtensionCustomOptions,
+	ExtensionInputActivity,
 	ExtensionUIContext,
 	ExtensionUIDialogOptions,
 	ExtensionUISelectItem,
@@ -146,6 +147,12 @@ export type SubmittedUserInput = {
 	cancelled: boolean;
 	started: boolean;
 };
+
+/** A prompt submission still being prepared; see `InputController.trackSubmission`. */
+export interface SubmissionActivity {
+	/** Stop counting this submission as being prepared. Idempotent; safe to pass as `onPromptAdmitted`. */
+	readonly settle: () => void;
+}
 
 /** A dialog that hands typing to the composer: registered by the ExtensionUiController approval, form and ask presenters, read by InputController's image and HTML paste routing. */
 export interface ComposerOwner {
@@ -949,6 +956,8 @@ export interface InteractiveModeContext {
 	restoreDroppedPrompt(prompt: DroppedPrompt): void;
 	markPendingSubmissionStarted(input: SubmittedUserInput): boolean;
 	finishPendingSubmission(input: SubmittedUserInput): void;
+	/** Operator input activity reported to extensions by `ctx.ui.getInputActivity()`. */
+	getInputActivity(): ExtensionInputActivity;
 	/**
 	 * Marks a locally-initiated user submission so the eventual `message_start`
 	 * event for that user message does not clobber the editor draft (see #783).
