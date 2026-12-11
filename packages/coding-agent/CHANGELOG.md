@@ -4,6 +4,8 @@
 
 ### Added
 
+- Right-click a running or queued job under Tern’s working row to open its details or cancel just that job.
+
 - Repeated thinking-only reasoning-extraction refusals can recover without sharing tool output with another model: omp tries configured fallbacks first, then one lower-effort request when available. The next tool round uses the original effort.
 - `/handoff --local` saves a reviewable brief for a fresh session in the same workspace, even if the provider refuses or is offline. It includes the task, tool outcomes and paths named by calls, not assistant reasoning or raw tool output.
 - Turn on `providers.anthropic.dumpRefusals` (Settings → Providers → Privacy → Save Refused Requests) to save each request Claude refuses, with the reply streamed before the refusal, to `~/.omp/logs/http-400-requests/`
@@ -26,6 +28,7 @@
 - Idle compaction is now on by default (`compaction.idleEnabled`): sessions over 200K tokens are compacted with Spotlight, or shake without Spotlight access, before your first prompt after the prompt cache goes cold. Turn it off in Settings → Context → Idle Compaction.
 - File autocomplete (`@` mentions and path completion) no longer offers OS metadata files such as `.DS_Store`, `._*` AppleDouble sidecars, `Thumbs.db`, and `desktop.ini`
 - The default edit mode is now `sloppy`: edits start with `@@:open path`. Pair `@@:find` with `@@:rep` for one match, `@@:repn` for all matches, or `@@:before` / `@@:after` for insertion. Bodies use raw source text; escape a literal header row with a leading backslash.
+- Wait consoles in Tern show the shell step that’s running, then the last step that finished, instead of a clipped copy of the script.
 - `/tan` lines name the tangent instead of its job id
 - Sessions imported with `--from-claude`, `--from-codex`, `--from-agy` (and their `/import` pickers) use omp's tools: commands, reads, writes, edits, searches, plans, subagents and MCP calls show as omp's `bash`, `read`, `write`, `edit`, `grep`, `glob`, `web_search`, `todo` and `task` cards with exit codes, numbered file lines and edit diffs, and the imported plan becomes the session's todo list
 - The import pickers look and behave like `--resume`: they list the sessions recorded in the current folder, and Tab switches to every project's
