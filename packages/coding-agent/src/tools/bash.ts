@@ -560,6 +560,7 @@ const bashSchemaBase = type({
 	command: "string",
 	"timeout?": type("number").describe(BASH_TIMEOUT_DESCRIPTION),
 	"pty?": "boolean",
+	"deliver?": '"now" | "idle"',
 	"notify?": "string",
 });
 
@@ -579,6 +580,8 @@ export interface BashToolInput {
 	timeout?: number;
 	name?: string;
 	ready?: ServiceReady;
+	/** Background jobs this call leaves: `"now"` (default) wakes the session, `"idle"` waits for its next turn or `wait`. */
+	deliver?: "now" | "idle";
 	/** Report matching output lines after promotion, or while a named service runs. */
 	notify?: string;
 	pty?: boolean;
@@ -1691,6 +1694,8 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		sessionEnv: Record<string, string>;
 		/** The model's `i` intent on the call, for the job's widget author. */
 		intent?: string;
+		/** See {@link AsyncJob.deliver}. */
+		deliver?: "now" | "idle";
 		/** The call that started the job. */
 		toolCallId: string;
 		/** Output lines to report while the job runs; see {@link BashToolInput.notify}. */
@@ -1844,6 +1849,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 							sanitize: sanitizeOutput,
 							notify,
 							notifyAllowance,
+							deliver: options.deliver,
 						}),
 						signal: runSignal,
 						gitGuard: cfgBashGitGuard.get(this.session.settings),
@@ -1976,6 +1982,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 					trace: () => liveTrace ?? latestProgressDetails?.trace,
 				},
 				intent: options.intent,
+				deliver: options.deliver,
 				widgetInputs: {
 					sources: () => (pipeSources ? [outputTap, ...pipeSources.list()] : [outputTap]),
 					brief: () => ({
@@ -2035,6 +2042,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			timeout: rawTimeout,
 			name: rawName,
 			ready: rawReady,
+			deliver,
 			notify: rawNotify,
 			pty,
 		}: BashToolInput,
@@ -2101,6 +2109,11 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		} else if (ready !== undefined) {
 			pendingNotices.push("[ready ignored: needs name]");
 		}
+		if (deliver === "idle" && name !== undefined) {
+			throw new ToolError('`deliver: "idle"` holds background job results; a named service has none.');
+		}
+		// A subagent has no user to come back: its run ends once nothing can wake it, so "idle" delivers now there.
+		const held = deliver === "idle" && (this.session.taskDepth ?? 0) === 0 ? "idle" : undefined;
 		if (
 			notifySource !== undefined &&
 			!(name === undefined ? this.session.openAsyncNotify : this.session.queueServiceNotify)
@@ -2315,6 +2328,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 				sessionEnv,
 				intent: this.session.getToolCallIntent?.(toolCallId),
 				toolCallId,
+				deliver: held,
 				toolCommands: toolCommandNameList,
 				context: ctx,
 				onApprovalPrompt: () => approvalPrompt.resolve({ kind: "approval" }),
@@ -2775,6 +2789,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 						sanitize: sanitizeOutput,
 						notify,
 						notifyAllowance: notify ? new NotifyAllowance(timeoutMs !== undefined) : undefined,
+						deliver: held,
 					}),
 					gitGuard: cfgBashGitGuard.get(this.session.settings),
 					ovnfs: ovnfsCommand(this.session.settings),

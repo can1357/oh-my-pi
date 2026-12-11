@@ -44,23 +44,51 @@ export function visibleJobs(manager: AsyncJobManagerApi, ids: string[], ownerId:
 	return out;
 }
 
+/** Wave keys (see {@link AsyncJob.deliveryGroup}) with a running job in `jobs`: their settled members are still held. */
+export function openWaves(jobs: readonly AsyncJob[]): Set<string> {
+	return new Set(jobs.flatMap(job => (job.status === "running" && job.deliveryGroup ? [job.deliveryGroup] : [])));
+}
+
+/** One {@link leftWave} leg per running job, keyed by its abort signal so row copies share it. */
+const waveLegs = new WeakMap<AbortSignal, Promise<unknown>>();
+
+/**
+ * Settles once `job` stops holding its wave open: its run settles, or it is cancelled (which aborts it), even
+ * while that run still unwinds. Every wait polling the job shares one abort listener, detached once the leg settles.
+ */
+export function leftWave(job: AsyncJob): Promise<unknown> {
+	const { signal } = job.abortController;
+	if (job.status !== "running" || signal.aborted) return Promise.resolve();
+	let leg = waveLegs.get(signal);
+	if (!leg) {
+		const cancelled = Promise.withResolvers<void>();
+		const onAbort = () => cancelled.resolve();
+		signal.addEventListener("abort", onAbort, { once: true });
+		leg = Promise.race([job.promise, cancelled.promise]).finally(() => signal.removeEventListener("abort", onAbort));
+		waveLegs.set(signal, leg);
+	}
+	return leg;
+}
+
 /**
  * Settled jobs owned by `ownerId` whose completion was accepted but has not
  * reached the owner yet: delivery queued or awaiting yield-queue injection,
  * dead-lettered, or skipped while a `wait` watched it. Consumed, acknowledged,
- * and currently watched results are excluded.
+ * and currently watched results are excluded, as are wave members held while
+ * a job of their wave is still running (see {@link AsyncJob.deliveryGroup}).
  */
 export function undeliveredJobs(manager: AsyncJobManagerApi, ownerId: string | undefined): AsyncJob[] {
-	return manager
-		.getAllJobs({ ownerId })
-		.filter(
-			job =>
-				(job.status === "completed" ||
-					job.status === "failed" ||
-					(job.origin === "shellChild" && job.status === "cancelled" && job.endTime !== undefined)) &&
-				!manager.isJobResultConsumed(job.id) &&
-				!manager.isDeliverySuppressed(job.id),
-		);
+	const jobs = manager.getAllJobs({ ownerId });
+	const open = openWaves(jobs);
+	return jobs.filter(
+		job =>
+			(job.status === "completed" ||
+				job.status === "failed" ||
+				(job.origin === "shellChild" && job.status === "cancelled" && job.endTime !== undefined)) &&
+			!manager.isJobResultConsumed(job.id) &&
+			!manager.isDeliverySuppressed(job.id) &&
+			(job.deliveryGroup === undefined || !open.has(job.deliveryGroup)),
+	);
 }
 
 /**
@@ -344,6 +372,8 @@ export interface JobResultOptions {
 	 * call a genuinely late result had settled.
 	 */
 	startedAtMs?: number;
+	/** Settled `wake: "all"` members a `wait` held with the rest of their wave; their push never left. */
+	heldAtEntry?: ReadonlySet<string>;
 	elapsedTails?: ReadonlyMap<string, ElapsedJobTail>;
 }
 
@@ -381,6 +411,7 @@ function describeDelivery(
 	watchedByWait: boolean,
 ): string {
 	if (alreadyConsumed) return "Delivery: already delivered or recovered.";
+	if (options.heldAtEntry?.has(job.id)) return "Delivery: delivered by this wait with the rest of its wave.";
 	if (options.settledAtEntry === undefined) {
 		if (watchedByWait) return "Delivery: delivered directly to wait.";
 	} else if (!options.settledAtEntry.has(job.id)) {

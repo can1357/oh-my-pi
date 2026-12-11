@@ -126,6 +126,8 @@ export class RemoteAsyncJob implements AsyncJob {
 	readonly agentOutputPublished?: boolean;
 	readonly queued?: boolean;
 	readonly foreground?: boolean;
+	readonly deliveryGroup?: string;
+	readonly deliver?: "now" | "idle";
 	readonly process?: AsyncJobProcess;
 	readonly widgetInputs?: JobWidgetInputs;
 	readonly #manager: RemoteAsyncJobManager;
@@ -159,7 +161,9 @@ export class RemoteAsyncJob implements AsyncJob {
 		this.agentOutputPublished = wire.agentOutputPublished;
 		this.queued = wire.queued;
 		this.foreground = wire.foreground;
+		this.deliveryGroup = wire.deliveryGroup;
 		this.#foregroundWindowSpent = wire.foregroundWindowSpent;
+		this.deliver = wire.deliver;
 		const pids = wire.process?.pids ?? [];
 		this.process =
 			local?.process ??
@@ -355,6 +359,8 @@ export class RemoteAsyncJobManager
 			onProgress: options?.onProgress,
 			queued: options?.queued,
 			foreground: options?.foreground,
+			deliveryGroup: options?.deliveryGroup,
+			deliver: options?.deliver,
 			intent: options?.intent,
 			feed: feed?.wire(),
 			origin: options?.origin,

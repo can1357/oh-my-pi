@@ -1989,7 +1989,12 @@ async function runLoopBody(
 						// Stop boundary: only steering (live user input) forces another turn here. Leave
 						// asides for the outer drain below so a passive aside can't trigger an extra model
 						// turn ahead of a queued follow-up — the outer drain batches asides + follow-ups together.
-						pendingMessages = steering;
+						// What the provider held back from the finished turn (`"continue"`) rides along with a steer.
+						const held =
+							steering.length > 0 && !signal?.aborted
+								? resolveAsides(await config.getAsideMessages?.("continue"))
+								: [];
+						pendingMessages = held.length > 0 ? [...steering, ...held] : steering;
 					}
 				}
 			}
@@ -2025,9 +2030,12 @@ async function runLoopBody(
 			}
 			yieldLaps.lap("followUpMs");
 			if (lateSteering.length > 0 || asideMessages.length > 0 || followUpMessages.length > 0) {
+				const live = lateSteering.length > 0 || followUpMessages.length > 0;
+				// Live input continues the run anyway: what the provider held back at "stop" rides along with it.
+				const held = live && !signal?.aborted ? resolveAsides(await config.getAsideMessages?.("continue")) : [];
 				// Set as pending so the inner loop processes them before stopping.
-				pendingMessages = [...lateSteering, ...asideMessages, ...followUpMessages];
-				if (lateSteering.length > 0 || followUpMessages.length > 0) deliveryLaps = yieldLaps;
+				pendingMessages = [...lateSteering, ...asideMessages, ...held, ...followUpMessages];
+				if (live) deliveryLaps = yieldLaps;
 				continue;
 			}
 

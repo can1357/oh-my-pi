@@ -155,6 +155,8 @@ interface TaskDescriptionOptions {
 	structured: boolean;
 	steps: boolean;
 	ircEnabled: boolean;
+	/** Advertise `deliver: "idle"`: root sessions with background jobs only (see validateDeliver). */
+	idleDelivery: boolean;
 	asyncGuidance: string;
 	parentSpawns: string;
 }
@@ -202,6 +204,7 @@ function renderDescription(options: TaskDescriptionOptions): string {
 		hasStructuredAgents: renderedAgents.some(agent => agent.structured),
 		hasModelMentions: options.sessionAgents.length > 0,
 		ircEnabled: options.ircEnabled,
+		idleDelivery: options.idleDelivery,
 		asyncGuidance: options.asyncGuidance,
 	});
 }
@@ -275,6 +278,20 @@ function validateEffort(effort: TaskEffort | undefined, label: string): string |
 	return `${label} has an invalid \`effort\` value ${JSON.stringify(effort)}. Use "lo", "med", or "hi".`;
 }
 
+/** Reject an unknown `wake` policy on internal/stale-transcript calls that bypass the wire schema. */
+function validateWake(wake: TaskParams["wake"], label: string): string | undefined {
+	if (wake === undefined || wake === "each" || wake === "all") return undefined;
+	return `${label} has an invalid \`wake\` value ${JSON.stringify(wake)}. Use "each" or "all".`;
+}
+
+/** Reject an unknown `deliver` policy on internal/stale-transcript calls that bypass the wire schema. */
+function validateDeliver(deliver: TaskParams["deliver"]): string | undefined {
+	if (deliver !== undefined && deliver !== "now" && deliver !== "idle") {
+		return `The call has an invalid \`deliver\` value ${JSON.stringify(deliver)}. Use "now" or "idle".`;
+	}
+	return undefined;
+}
+
 /**
  * Check a spawn's work: a non-empty `task`, or non-empty `steps`. The wire schema
  * advertises only the one `task.steps` selects, which names the missing field;
@@ -331,6 +348,8 @@ function validateSpawnParams(
 			if (effortError) return effortError;
 			const modelError = validateModel(item, label, settings);
 			if (modelError) return modelError;
+			const wakeError = validateWake(item.wake, label);
+			if (wakeError) return wakeError;
 		}
 		const seen = new Map<string, string>();
 		for (const item of tasks) {
@@ -346,7 +365,7 @@ function validateSpawnParams(
 		if (typeof params.context !== "string" || params.context.trim() === "") {
 			return "Missing `context`. Provide the shared background for this batch — goal, constraints, and any contract the tasks share.";
 		}
-		return undefined;
+		return validateWake(params.wake, "The call");
 	}
 	if (batchEnabled && params.task === undefined && params.steps === undefined) {
 		return "Missing `tasks`. Provide a `tasks` array (one subagent per item) with a shared `context`.";
@@ -470,7 +489,9 @@ function planSpawns(
 ): SpawnPlan | string {
 	const params = normalizeTaskModelPlaceholders(repairTaskParams(rawParams as TaskParams));
 	const error =
-		validateShapeParams(batchEnabled, params) ?? validateSpawnParams(params, batchEnabled, stepsEnabled, settings);
+		validateShapeParams(batchEnabled, params) ??
+		validateSpawnParams(params, batchEnabled, stepsEnabled, settings) ??
+		validateDeliver(params.deliver);
 	if (error) return error;
 	const items = resolveSpawnItems(params);
 	return { params, items, spawns: items.map(item => spawnParamsFor(params, item, defaultAgent)) };
@@ -909,6 +930,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 			evalToolsEnabled: evalToolsEnabled(this.session),
 			structured: this.#isStructured(),
 			steps: cfgTaskSteps.get(this.session.settings),
+			idleDelivery: (this.session.taskDepth ?? 0) === 0,
 			ircEnabled: isSessionIrcEnabled(this.session),
 			asyncGuidance: this.delegationGuidance,
 			parentSpawns: this.session.getSessionSpawns() ?? "*",
@@ -1348,7 +1370,15 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 
 		const started: Array<{ agentId: string; jobId: string }> = [];
 		const failedSchedules: string[] = [];
+		// A subagent has no user to come back: its run ends once nothing can wake it, so "idle" delivers now there.
+		const deliver = params.deliver === "idle" && (this.session.taskDepth ?? 0) === 0 ? "idle" : undefined;
+		// Items whose `wake` (else the call's) is "all" form one wave per call: their
+		// results deliver together once the last settles (see AsyncJob.deliveryGroup).
+		// The key is fresh per call: a provider may reuse a tool-call id while an earlier wave is still open.
+		const wave = `wave:${crypto.randomUUID()}`;
+		let waveCount = 0;
 		for (const spawn of asyncSpawns) {
+			const deliveryGroup = (spawn.item.wake ?? params.wake) === "all" ? wave : undefined;
 			try {
 				const jobId = this.#registerSpawnJob({
 					manager,
@@ -1360,7 +1390,10 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 					ircEnabled,
 					buildDetails: buildAsyncDetails,
 					onUpdate,
+					deliveryGroup,
+					deliver,
 				});
+				if (deliveryGroup) waveCount += 1;
 				if (started.length === 0) primaryJobId = jobId;
 				started.push({ agentId: spawn.agentId, jobId });
 				this.#setWakeJobSink(manager, jobId, spawn.agentId, update => {
@@ -1411,6 +1444,8 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 					agentLabel,
 					started,
 					scheduleFailureSummary,
+					waveCount: waveCount > 1 ? waveCount : 0,
+					held: deliver === "idle",
 				})
 				.trim();
 		};
@@ -1572,6 +1607,10 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 		ircEnabled: boolean;
 		buildDetails: () => TaskToolDetails;
 		onUpdate?: AgentToolUpdateCallback<TaskToolDetails>;
+		/** See {@link AsyncJob.deliveryGroup}. */
+		deliveryGroup?: string;
+		/** See {@link AsyncJob.deliver}. */
+		deliver?: "now" | "idle";
 	}): string {
 		const { manager, toolCallId, spawnParams, agentId, run, progress, ircEnabled, buildDetails, onUpdate } = options;
 		// A queued job launches (or adopts) its run when it starts; until then
@@ -1765,6 +1804,8 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 				agentId,
 				queued: true,
 				ownerId: this.session.getAgentId?.() ?? undefined,
+				deliveryGroup: options.deliveryGroup,
+				deliver: options.deliver,
 				widgetInputs: createTaskWidgetInputs({
 					manager,
 					agentId,

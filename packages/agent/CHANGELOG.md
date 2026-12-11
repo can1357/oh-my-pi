@@ -5,6 +5,7 @@
 ### Added
 
 - `Agent.continue()` accepts `firstRequestEffort` to use a different supported effort for one inference without changing the configured effort for subsequent tool rounds.
+- Aside providers are also polled with a `"continue"` boundary when a steer or follow-up continues a turn that ended without tool calls, so a message held back at `"stop"` can ride along with that request ([#21512](https://github.com/can1357/oh-my-pi/pull/21512) by [@Xytronix](https://github.com/Xytronix))
 
 ### Fixed
 

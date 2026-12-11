@@ -13,6 +13,11 @@ export interface YieldDispatcher<P> {
 	build(survivors: P[]): AgentMessage | null;
 	/** If true, entries for this kind are drained only by {@link drainLazy} and never trigger the idle flush. */
 	skipIdleFlush?: boolean;
+	/**
+	 * With {@link skipIdleFlush}: entries still join the messages {@link YieldQueue.takeIdle} builds from other
+	 * kinds, so a turn another delivery starts carries them in its first request.
+	 */
+	rideAlong?: boolean;
 }
 
 export interface YieldQueueOptions {
@@ -28,6 +33,7 @@ interface StoredDispatcher {
 	isStale?: (entry: unknown) => boolean;
 	build: (survivors: unknown[]) => AgentMessage | null;
 	skipIdleFlush?: boolean;
+	rideAlong?: boolean;
 }
 
 interface StoredEntry {
@@ -69,6 +75,7 @@ export class YieldQueue {
 			...(dispatcher.isStale ? { isStale: entry => dispatcher.isStale?.(entry as P) ?? false } : {}),
 			build: survivors => dispatcher.build(survivors as P[]),
 			...(dispatcher.skipIdleFlush ? { skipIdleFlush: true } : {}),
+			...(dispatcher.rideAlong ? { rideAlong: true } : {}),
 		};
 		this.#dispatchers.set(kind, stored);
 		return () => {
@@ -179,20 +186,28 @@ export class YieldQueue {
 
 	/**
 	 * Removes and builds every entry an idle flush would deliver, for a turn about to start:
-	 * the idle flush's own, or another path's (an IRC wake) that takes them along. Leaves the
-	 * idle-flush latch to the scheduled flush.
+	 * the idle flush's own, or another path's (an IRC wake) that takes them along. `alsoKinds`
+	 * names `skipIdleFlush` kinds the caller's turn takes too; `rideAlong` kinds join only a
+	 * delivery the others make. Leaves the idle-flush latch to the scheduled flush.
 	 */
-	takeIdle(): IdleDelivery {
+	takeIdle(alsoKinds: readonly string[] = []): IdleDelivery {
 		const messages: AgentMessage[] = [];
 		const settlements: Settlement[] = [];
-		for (const [kind, dispatcher] of this.#dispatchers) {
-			if (dispatcher.skipIdleFlush) continue;
+		const take = (kind: string, dispatcher: StoredDispatcher): void => {
 			const entries = this.#drain(kind);
-			if (entries.length === 0) continue;
+			if (entries.length === 0) return;
 			const built = this.#build(kind, dispatcher, entries);
-			if (!built) continue;
+			if (!built) return;
 			messages.push(built.message);
 			settlements.push(this.#attachEntrySettlement(built));
+		};
+		for (const [kind, dispatcher] of this.#dispatchers) {
+			if (!dispatcher.skipIdleFlush || alsoKinds.includes(kind)) take(kind, dispatcher);
+		}
+		if (messages.length > 0) {
+			for (const [kind, dispatcher] of this.#dispatchers) {
+				if (dispatcher.rideAlong) take(kind, dispatcher);
+			}
 		}
 		return {
 			messages,
@@ -211,21 +226,33 @@ export class YieldQueue {
 	 * message only when called — so the consumer (the agent loop) decides, at the
 	 * moment it injects, whether the message is still worth delivering (a thunk may
 	 * return null to skip). Background-job completions and late diagnostics reach
-	 * the model between requests without the agent having to stop.
+	 * the model between requests without the agent having to stop. Kinds in
+	 * `except` stay queued.
 	 */
-	drainLazy(): Array<() => AgentMessage | null> {
+	drainLazy(except: readonly string[] = []): Array<() => AgentMessage | null> {
 		const thunks: Array<() => AgentMessage | null> = [];
 		for (const [kind, dispatcher] of this.#dispatchers) {
+			if (except.includes(kind)) continue;
 			const entries = this.#drain(kind);
 			if (entries.length === 0) continue;
-			thunks.push(() => {
-				const built = this.#build(kind, dispatcher, entries);
-				if (!built) return null;
-				this.#attachEntrySettlement(built);
-				return built.message;
-			});
+			thunks.push(() => this.#buildAside(kind, dispatcher, entries));
 		}
 		return thunks;
+	}
+
+	/** Removes and builds `kind`'s entries now, as a {@link drainLazy} thunk does when the loop injects it. */
+	take(kind: string): AgentMessage | null {
+		const dispatcher = this.#dispatchers.get(kind);
+		if (!dispatcher) return null;
+		const entries = this.#drain(kind);
+		return entries.length === 0 ? null : this.#buildAside(kind, dispatcher, entries);
+	}
+
+	#buildAside(kind: string, dispatcher: StoredDispatcher, entries: StoredEntry[]): AgentMessage | null {
+		const built = this.#build(kind, dispatcher, entries);
+		if (!built) return null;
+		this.#attachEntrySettlement(built);
+		return built.message;
 	}
 
 	/** Drop queued entries. With `kind`, drop only that kind's entries (leaving

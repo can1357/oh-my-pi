@@ -13,6 +13,8 @@
 - Opt-in `providers.webSearchProviderChoice` lets the model pick one search engine from your configured web chain per `web_search` call; a picked engine fails instead of falling back ([#21775](https://github.com/can1357/oh-my-pi/pull/21775) by [@Xytronix](https://github.com/Xytronix))
 - Viewing a subagent shows the shared context its batch was spawned with above its assignment, folded until you expand it (subagents spawned from now on)
 - **Live tangents in Tern**: a running `/tan` shows as a card at the end of the chat while you keep talking to the main agent: the call it is running, or the last lines it thinks or writes. Once it finishes, the card shows its report in full with its time, tokens and cost. Click the card's header to message the tangent from the composer; its answer lands as a card of its own.
+- Batch `task` calls take `wake: "all"` (call-wide or per item) to deliver their background results together in one follow-up once the last finishes ([#21446](https://github.com/can1357/oh-my-pi/pull/21446) by [@Xytronix](https://github.com/Xytronix))
+- `task` calls and `bash` background jobs take `deliver: "idle"` so their results never wake the agent: they arrive with the next prompt or turn, or `wait` returns them ([#21512](https://github.com/can1357/oh-my-pi/pull/21512) by [@Xytronix](https://github.com/Xytronix))
 
 ### Changed
 

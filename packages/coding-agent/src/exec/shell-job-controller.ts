@@ -33,6 +33,8 @@ export interface ShellJobLaunch {
 	lifecycle: "interactive" | "externalHost";
 	notify?: NotifyPattern;
 	notifyAllowance?: NotifyAllowance;
+	/** See {@link AsyncJob.deliver}. */
+	deliver?: "now" | "idle";
 	openAsyncNotify?: ToolSession["openAsyncNotify"];
 	sanitize?: (text: string) => string;
 	parentJobId?: string;
@@ -50,7 +52,7 @@ export function shellJobLaunch(
 	session: ToolSession,
 	options: Pick<
 		ShellJobLaunch,
-		"toolCallId" | "sessionId" | "cwd" | "sanitize" | "notify" | "notifyAllowance" | "parentJobId"
+		"toolCallId" | "sessionId" | "cwd" | "sanitize" | "notify" | "notifyAllowance" | "deliver" | "parentJobId"
 	> & {
 		seconds?: number;
 		maxTimeout: number;
@@ -344,6 +346,7 @@ export class ShellJobController {
 					(!parent || parent.ownerId === launch.ownerId),
 				outputs,
 				intent: launch.intent,
+				deliver: launch.deliver,
 				onRetire: retire,
 				process: {
 					command,

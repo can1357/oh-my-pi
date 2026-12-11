@@ -85,8 +85,11 @@ export type CommittableAsideMessage = AgentMessage & {
  */
 export type AsideMessage = CommittableAsideMessage | (() => CommittableAsideMessage | null);
 
-/** Where the loop polls asides: after a tool batch (`"work"`) or after a turn without tool calls (`"stop"`). */
-export type AsideBoundary = "work" | "stop";
+/**
+ * Where the loop polls asides: after a tool batch (`"work"`), after a turn without tool calls (`"stop"`), or after
+ * that once a steer or follow-up continues the run anyway (`"continue"`).
+ */
+export type AsideBoundary = "work" | "stop" | "continue";
 
 export interface AgentTurnEndContext {
 	/** Assistant/user message that just completed this turn boundary. */
@@ -499,7 +502,9 @@ export interface AgentLoopConfig extends SimpleStreamOptions, AgentToolCallingOp
 	 *
 	 * `boundary` is `"work"` after a tool batch and `"stop"` when the model ended
 	 * its turn without tool calls; a provider may hold back messages that should
-	 * not extend a finished turn.
+	 * not extend a finished turn. When a steer or follow-up continues that turn
+	 * anyway, the loop polls `"continue"`: what was held back may ride along
+	 * with the request the run makes regardless.
 	 */
 	getAsideMessages?: (boundary: AsideBoundary) => Promise<AsideMessage[]>;
 	/**
