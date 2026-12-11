@@ -133,7 +133,7 @@ interface UnreadFile {
 
 /** Reads changed paths against the draft's HEAD; `skipped` are submodules and other directories. */
 type ReadFiles = (
-	entries: ReadonlyArray<UnreadFile>,
+	entries: ReadonlyArray<Pick<UnreadFile, "path" | "mode">>,
 	signal?: AbortSignal,
 ) => Promise<{ files: FileChange[]; skipped: string[] }>;
 
@@ -385,7 +385,7 @@ export async function createDraft(source: DraftSource): Promise<Draft> {
 		(eager ? recorded : unrecorded).push(entry);
 	}
 	const [{ files, skipped }, rest] = await Promise.all([
-		readRecorded(recorded, source.signal),
+		readRecorded(await recordedModes(root, recorded), source.signal),
 		statUnread(root, unrecorded, headModes),
 	]);
 	files.sort(byPathOrder);
@@ -452,6 +452,25 @@ async function statUnread(
 	});
 	unread.sort(byPathOrder);
 	return { unread, skipped };
+}
+
+/**
+ * The worktree mode of each recorded path as it is now, `null` where nothing is there: a deleted
+ * path, or one whose parent became a file. {@link loadFile} reads that absence as a recorded deletion.
+ */
+async function recordedModes(
+	root: string,
+	entries: ReadonlyArray<{ path: string }>,
+): Promise<Array<{ path: string; mode: string | null }>> {
+	return Promise.all(
+		entries.map(async entry => {
+			const stat = await fs.lstat(path.join(root, entry.path)).catch(error => {
+				if (!isAbsent(error)) throw error;
+				return undefined;
+			});
+			return { path: entry.path, mode: (stat && worktreeMode(stat)) ?? null };
+		}),
+	);
 }
 
 /**
@@ -690,7 +709,7 @@ function readerOf(
 	return async (entries, signal) => {
 		const files: FileChange[] = [];
 		const skipped: string[] = [];
-		const load = (entry: UnreadFile) =>
+		const load = (entry: Pick<UnreadFile, "path" | "mode">) =>
 			loadFile(
 				repo,
 				root,
