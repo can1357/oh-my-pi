@@ -171,3 +171,25 @@ describe("MCPManager shared SQLite OAuth refresh", () => {
 		);
 	});
 });
+
+describe("MCPManager credential pool freshness", () => {
+	it("sends a login another process stored after this one read its credentials", async () => {
+		const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-mcp-oauth-external-login-"));
+		const dbPath = path.join(tempDir, "agent.db");
+		const session = new AuthStorage(await SqliteAuthCredentialStore.open(dbPath));
+		const loginProcess = new AuthStorage(await SqliteAuthCredentialStore.open(dbPath));
+		try {
+			await session.credentials.reload();
+			const manager = new MCPManager(process.cwd());
+			manager.setAuthStorage(session);
+			await loginProcess.credentials.reload();
+			await loginProcess.credentials.set(ID, { ...FRESH, expires: Date.now() + 3_600_000 });
+
+			expect(authorization(await manager.prepareConfig(serverConfig()))).toBe(`Bearer ${FRESH.access}`);
+		} finally {
+			session.close();
+			loginProcess.close();
+			await removeWithRetries(tempDir);
+		}
+	});
+});

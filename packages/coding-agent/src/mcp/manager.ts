@@ -2747,6 +2747,10 @@ export class MCPManager implements MCPManagerApi {
 		let resolved: MCPServerConfig = { ...config };
 
 		const auth = config.auth;
+		if (opts?.oauth !== false && this.#authStorage) {
+			// The pool holds what this process last read; a login another process stored since shows only after a poll.
+			await this.#authStorage.credentials.poll().catch(error => logger.debug("MCP credential poll failed", { error }));
+		}
 		const lookup: MCPOAuthCredentialLookup | undefined =
 			opts?.oauth !== false ? lookupMcpOAuthCredential(this.#authStorage, config) : undefined;
 		const authStorage = this.#authStorage;
