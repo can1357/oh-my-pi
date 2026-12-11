@@ -1,7 +1,7 @@
 import { isReadableUrlPath, type ReadToolDetails } from "./details/read";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import { notebookToEditableText } from "@oh-my-pi/pi-natives";
+import { notebookToEditableText, VcsTreeNodeKind } from "@oh-my-pi/pi-natives";
 import { type } from "@oh-my-pi/omptype";
 import type {
 	AgentTool,
@@ -30,7 +30,13 @@ import { peekFile } from "@oh-my-pi/pi-utils/peek-file";
 import { cfgDisasmBackend, databaseOwner, isExecutableFile } from "../disasm";
 import { normalizeToLF } from "../edit/normalize";
 import { isRemoteTextWritable, writeRemoteMirror } from "../edit/remote-mirror";
-import { writeResourceBackingFile } from "../internal-urls/filesystem-resource";
+import {
+	contentTypeForPath,
+	formatDirectoryListing,
+	writeResourceBackingFile,
+} from "../internal-urls/filesystem-resource";
+import { archiveFormatFromPath } from "@oh-my-pi/pi-utils/ar";
+import { rejectNonLocalPathsForRev, resolveGitRev, toRepoRelPath } from "./git-rev";
 import { getEditStore, recordFullySeenRows } from "../edit/store";
 import { extractUriScheme, InternalUrlRouter, type SchemeSpec, sessionResolveContext } from "../internal-urls";
 import { elicitHandler } from "../mcp/elicitation";
@@ -84,8 +90,9 @@ import {
 } from "./conflict-detect";
 import { executeReadUrl, fetchReadUrl, parseReadUrlTarget, type ReadUrlEntry } from "./fetch";
 import { earlierCalls, type FileTouchingTool, fileOrder } from "./earlier-calls";
+import { truncateForPrompt } from "./approval";
 import { approvalDirectoryKey } from "./approval-cache";
-import { approvalTargetKey, approvalTargetNamesFile, isApprovalPublicUrl } from "./approval-targets";
+import { approvalRevKey, approvalTargetKey, approvalTargetNamesFile, isApprovalPublicUrl } from "./approval-targets";
 import { resolveArtifactSpillThreshold, resolveInlineByteCapBudget, resolveOutputMaxColumns } from "./output-meta";
 import {
 	expandPath,
@@ -102,6 +109,7 @@ import { type LineRange } from "./line-ranges";
 import { splitPathAndSel } from "./details/read";
 import { resolveArchiveReadPath } from "./read-archive-path";
 import {
+	appendReadBoundsNotice,
 	appendReadNotice,
 	BRACKET_CONTEXT_ELLIPSIS,
 	buildInMemoryMultiRangeResult,
@@ -109,6 +117,7 @@ import {
 	buildInMemoryTextResult,
 	contiguousLineNumbers,
 	countTextLines,
+	decodeUtf8Text,
 	formatLineEntriesWithMode,
 	formatReadHashlineHeader,
 	formatSummaryElisionFooter,
@@ -902,6 +911,12 @@ interface LocatedRead {
 
 interface FilesystemReadOptions {
 	located?: LocatedRead;
+	/** Explicit selector for virtual backing files (e.g. git-rev) without a registered URL scheme. */
+	sel?: string;
+	/** Marks the backing file as immutable even without a `located` URL. */
+	immutable?: boolean;
+	/** Model-facing path naming a temp backing file without a `located` URL in messages; hints never use it. */
+	displayPath?: string;
 	question?: string;
 	/** Model-facing path for `?q=` hints; defaults to the displayed file path. */
 	questionPath?: string;
@@ -956,7 +971,332 @@ const MAX_IMAGE_SIZE = MAX_IMAGE_INPUT_BYTES;
 
 const readSchema = type({
 	path: type("string").describe("Local path, internal URI, or URL; selectors inline."),
+	"rev?": type("string").describe(
+		"Git revision (branch, tag, or commit SHA) to read from instead of the working tree.",
+	),
 });
+
+const MAX_READ_TREE_BLOB_BYTES = 32 * 1024 * 1024;
+/** A symlink blob holds only its target path; anything larger is not a target worth loading. */
+const MAX_SYMLINK_TARGET_BYTES = 4096;
+
+/** Range and display arguments other harnesses' read tools take, translated into inline `path` selectors. */
+const RANGE_ARGUMENT_KEYS = [
+	"offset",
+	"limit",
+	"start_line",
+	"end_line",
+	"startLine",
+	"endLine",
+	"from",
+	"to",
+	"lines",
+	"line_range",
+	"lineRange",
+	"view_range",
+	"viewRange",
+	"range",
+	"raw",
+] as const;
+
+/** A finite integer sent as a number or a numeric string (accepts negative integers for tails and `-1` sentinels). */
+function intArgument(value: unknown): number | undefined {
+	const n = typeof value === "string" && /^\s*-?\d+\s*$/.test(value) ? Number(value) : value;
+	return typeof n === "number" && Number.isInteger(n) ? n : undefined;
+}
+
+/** A positive 1-based line number or count sent as a number or a numeric string. */
+function positiveIntArgument(value: unknown): number | undefined {
+	const n = intArgument(value);
+	return n !== undefined && n > 0 ? n : undefined;
+}
+
+/** Parse a `start`/`end` pair where `end: -1` (or `null`/omitted) means to EOF; rejects non-positive or reversed bounds. */
+function boundsToSelector(rawStart: unknown, rawEnd: unknown): string | undefined {
+	const hasStart = rawStart != null;
+	const hasEnd = rawEnd != null;
+	if (!hasStart && !hasEnd) return undefined;
+	const start = hasStart ? positiveIntArgument(rawStart) : undefined;
+	if (hasStart && start === undefined) return undefined;
+	let end: number | undefined;
+	if (hasEnd) {
+		const parsedEnd = intArgument(rawEnd);
+		if (parsedEnd === undefined || parsedEnd === 0 || parsedEnd < -1) return undefined;
+		end = parsedEnd === -1 ? undefined : parsedEnd;
+	}
+	const resolvedStart = start ?? 1;
+	if (end !== undefined && end < resolvedStart) return undefined;
+	return `${resolvedStart}-${end ?? ""}`;
+}
+
+/** Parse a range value in string (`"20-24"`, `"L20-L24"`, `"20..24"`, `"20+5"`, `"-20"`, `"5-10,20-30"`), `[a, b]` tuple, or `{ start, end }` object form. */
+function rangeValueToSelector(value: unknown): string | undefined {
+	if (typeof value === "string") {
+		const trimmed = value.trim().replace(/^:/, "");
+		if (!trimmed) return undefined;
+		// Normalize whitespace around separators (`"20 - 24"`, `"1-5, 10-15"`).
+		const compact = trimmed.replace(/\s*([,-]|(?:\.\.)|\+)\s*/g, "$1");
+		const parsed = parseSelSafe(compact);
+		if (parsed.kind === "lines" || parsed.kind === "tail") return compact;
+		return undefined;
+	}
+	if (Array.isArray(value)) {
+		if (value.length === 1) return boundsToSelector(value[0], value[0]);
+		if (value.length === 2) return boundsToSelector(value[0], value[1]);
+		return undefined;
+	}
+	if (typeof value === "object" && value !== null) {
+		const obj = value as Record<string, unknown>;
+		const rawStart = obj.start ?? obj.start_line ?? obj.startLine ?? obj.from ?? obj.offset;
+		const rawEnd = obj.end ?? obj.end_line ?? obj.endLine ?? obj.to;
+		if (rawStart != null || rawEnd != null) {
+			if (obj.limit != null && rawEnd == null) {
+				return offsetLimitToSelector(rawStart, obj.limit);
+			}
+			return boundsToSelector(rawStart, rawEnd);
+		}
+		if (obj.limit != null) return offsetLimitToSelector(undefined, obj.limit);
+	}
+	return undefined;
+}
+
+/** Parse `parseSel` without throwing on malformed bounds (e.g. `0`, `10-5`), returning `{ kind: "none" }`. */
+function parseSelSafe(sel: string | undefined): ParsedSelector {
+	if (!sel) return { kind: "none" };
+	try {
+		return parseSel(sel);
+	} catch {
+		return { kind: "none" };
+	}
+}
+
+/** Parse `offset`/`limit` into `A-B`, `A-`, or `-N` (when `offset < 0` without `limit`). */
+function offsetLimitToSelector(rawOffset: unknown, rawLimit: unknown): string | undefined {
+	const hasOffset = rawOffset != null;
+	const hasLimit = rawLimit != null;
+	if (!hasOffset && !hasLimit) return undefined;
+	let offset: number | undefined;
+	if (hasOffset) {
+		offset = intArgument(rawOffset);
+		if (offset === undefined || offset === 0) return undefined;
+	}
+	let limit: number | undefined;
+	if (hasLimit) {
+		limit = positiveIntArgument(rawLimit);
+		if (limit === undefined) return undefined;
+	}
+	if (offset !== undefined && offset < 0) {
+		// Negative offset without limit is a tail read (`:-N`); with limit it needs total line count.
+		return limit === undefined ? `${offset}` : undefined;
+	}
+	const start = offset ?? 1;
+	const end = limit === undefined ? undefined : start + limit - 1;
+	return `${start}-${end ?? ""}`;
+}
+
+/**
+ * Translate range and `raw` arguments sent alongside `path` into inline `path` selectors whenever unambiguous.
+ *
+ * Returns `path` unchanged when no extra arguments were sent. Throws a {@link ToolError} naming the inline selector
+ * to use when an argument is malformed (e.g. `limit: "all"`, `start_line > end_line`), when multiple range styles
+ * disagree, or when `path` already has an incompatible selector.
+ */
+export function translateReadRangeArguments(args: Record<string, unknown>, readPath: string, cwd?: string): string {
+	const sent = RANGE_ARGUMENT_KEYS.filter(key => args[key] != null);
+	if (sent.length === 0) return readPath;
+
+	const rawArg = args.raw;
+	let wantRaw = false;
+	if (rawArg != null) {
+		if (typeof rawArg === "boolean") {
+			wantRaw = rawArg;
+		} else if (typeof rawArg === "string" && /^\s*(?:true|false)\s*$/i.test(rawArg)) {
+			wantRaw = rawArg.trim().toLowerCase() === "true";
+		} else {
+			throw new ToolError(`read takes no \`raw\` argument. Put \`:raw\` in path instead: ${readPath}:raw`);
+		}
+	}
+	const rangeKeys = sent.filter(key => key !== "raw");
+
+	// Extract one selector per range family present; multiple families may agree or conflict.
+	const extracted: string[] = [];
+	let invalid = false;
+
+	const tupleKeys = (["view_range", "viewRange", "line_range", "lineRange", "range", "lines"] as const).filter(
+		key => args[key] != null,
+	);
+	for (const key of tupleKeys) {
+		const sel = rangeValueToSelector(args[key]);
+		if (sel === undefined) invalid = true;
+		else extracted.push(sel);
+	}
+
+	const startVal = args.start_line ?? args.startLine ?? args.from;
+	const endVal = args.end_line ?? args.endLine ?? args.to;
+	const hasStartEnd = startVal != null || endVal != null;
+	// Also tolerate `start_line` paired with `limit` when no `end_line` is given.
+	const startWithLimit = startVal != null && endVal == null && args.offset == null && args.limit != null;
+	if (hasStartEnd) {
+		// Reject conflicting aliases for the same bound (e.g. start_line: 1, startLine: 5).
+		const startCandidates = [args.start_line, args.startLine, args.from].filter(v => v != null);
+		const endCandidates = [args.end_line, args.endLine, args.to].filter(v => v != null);
+		const startNums = startCandidates.map(positiveIntArgument);
+		const endNums = endCandidates.map(intArgument);
+		if (
+			startNums.some(n => n === undefined) ||
+			new Set(startNums).size > 1 ||
+			endNums.some(n => n === undefined) ||
+			new Set(endNums).size > 1
+		) {
+			invalid = true;
+		} else {
+			const sel = startWithLimit ? offsetLimitToSelector(startVal, args.limit) : boundsToSelector(startVal, endVal);
+			if (sel === undefined) invalid = true;
+			else extracted.push(sel);
+		}
+	}
+
+	if (!startWithLimit && (args.offset != null || args.limit != null)) {
+		const sel = offsetLimitToSelector(args.offset, args.limit);
+		if (sel === undefined) invalid = true;
+		else extracted.push(sel);
+	}
+
+	// Normalize extracted selectors via parseSel so equivalent spellings (e.g. start_line: 20, end_line: 24 + range: "20-24") agree.
+	const canonical = extracted.map(canonicalSelector);
+	const uniqueSelectors = new Set(canonical);
+	const rangeSel = !invalid && uniqueSelectors.size === 1 ? extracted[0] : undefined;
+
+	if (rangeKeys.length > 0 && rangeSel === undefined) {
+		throw buildRangeRefusalError(sent, readPath, extracted[0]);
+	}
+
+	if (rangeSel === undefined && !wantRaw) {
+		// Only `raw: false` was sent; nothing to attach.
+		return readPath;
+	}
+
+	const composed = attachSelectorToReadPath(readPath, rangeSel, wantRaw, cwd);
+	if (composed === undefined) {
+		throw buildRangeRefusalError(sent, readPath, rangeSel);
+	}
+	return composed;
+}
+
+/** Canonical string for a parsed range/tail selector so equivalent forms compare equal. */
+function canonicalSelector(sel: string): string {
+	const parsed = parseSelSafe(sel);
+	if (parsed.kind === "lines") {
+		return parsed.ranges.map(r => `${r.startLine}-${r.endLine ?? ""}`).join(",");
+	}
+	if (parsed.kind === "tail") {
+		const ranges = parsed.ranges ? `${parsed.ranges.map(r => `${r.startLine}-${r.endLine ?? ""}`).join(",")},` : "";
+		return `${ranges}-${parsed.count}`;
+	}
+	return sel;
+}
+
+function buildRangeRefusalError(sent: readonly string[], readPath: string, fallbackSel: string | undefined): ToolError {
+	const names = sent.map(key => `\`${key}\``).join(", ");
+	const router = InternalUrlRouter.instance();
+	const { path: basePath, sel } = router.canResolve(readPath) ? router.split(readPath) : splitPathAndSel(readPath);
+	const raw = sel?.toLowerCase().split(":").includes("raw") ? ":raw" : "";
+	const example = `${basePath}${raw}:${fallbackSel ?? "A-B"}`;
+	return new ToolError(`read takes no ${names} argument. Put the line range in path instead: ${example}`);
+}
+
+/**
+ * Attach a translated line selector and/or `:raw` to `readPath`, preserving existing `:raw` and URL/query structure.
+ * Returns `undefined` when `readPath` already carries a conflicting or incompatible selector (e.g. a different line
+ * range, `:conflicts`, `:img`, a selector-less internal scheme, or a multi-path `;` list).
+ */
+function attachSelectorToReadPath(
+	readPath: string,
+	rangeSel: string | undefined,
+	wantRaw: boolean,
+	cwd?: string,
+): string | undefined {
+	// Never silently attach a range to a multi-path `;` list (which entry would it apply to?).
+	if (readPath.includes(";") && splitTopLevelSemicolons(readPath).length > 1) return undefined;
+
+	// Preserve trailing `?q=...` image questions (external/local paths).
+	const { path: withoutQuestion, question } = splitImageQuestionTarget(readPath);
+	const questionSuffix = question !== undefined ? `?q=${question}` : "";
+
+	// External HTTP(S)/www URLs: parse via parseReadUrlTarget so host:port and existing selectors stay intact.
+	// A bare `https://host:port` (no `/` after authority) has a port, not a line selector, so add `/` first
+	// before handing it to `parseReadUrlTarget`, unless it ends in `:raw` (which is a valid bare-host selector).
+	const urlInput =
+		/^(?:https?:\/\/|www\.)[^/?#]+$/i.test(withoutQuestion) && !/:raw$/i.test(withoutQuestion)
+			? `${withoutQuestion}/`
+			: withoutQuestion;
+	const urlTarget = parseReadUrlTarget(urlInput);
+	if (urlTarget) {
+		const merged = mergeParsedSelector(urlTarget.sel, rangeSel, wantRaw);
+		if (merged === undefined) return undefined;
+		let base = urlTarget.path;
+		if (merged && /^(?:https?:\/\/|www\.)[^/?#]+$/i.test(base)) base = `${base}/`;
+		return `${base}${merged ? `:${merged}` : ""}${questionSuffix}`;
+	}
+
+	// Internal URLs (`local://`, `skill://`, `git://`, etc.): peel through InternalUrlRouter.
+	const router = InternalUrlRouter.instance();
+	if (router.canResolve(withoutQuestion)) {
+		const normalized = router.normalize(withoutQuestion);
+		const scheme = extractUriScheme(normalized);
+		const spec = scheme ? router.spec(scheme) : undefined;
+		if (spec && spec.selectors !== "lines") return undefined;
+		const peeled = router.split(withoutQuestion);
+		const parsed = parseSelSafe(peeled.sel);
+		if (peeled.sel !== undefined && parsed.kind === "none") return undefined;
+		const merged = mergeParsedSelector(parsed, rangeSel, wantRaw);
+		if (merged === undefined) return undefined;
+		// Schemes with `portAuthority` (e.g. `ssh://host`) require a `/` before `:selector` so `:N` isn't a port.
+		let base = peeled.path;
+		if (merged && spec?.portAuthority && !base.slice(base.indexOf("://") + 3).includes("/")) {
+			base = `${base}/`;
+		}
+		return `${base}${merged ? `:${merged}` : ""}${questionSuffix}`;
+	}
+
+	// Local paths (including archive members, JSON queries): prefer literal colon filenames when cwd is known.
+	const split = cwd ? splitPathAndSelPreferringLiteralSync(withoutQuestion, cwd) : splitPathAndSel(withoutQuestion);
+	const parsed = parseSelSafe(split.sel);
+	if (split.sel !== undefined && parsed.kind === "none") return undefined;
+	const merged = mergeParsedSelector(parsed, rangeSel, wantRaw);
+	if (merged === undefined) return undefined;
+	return `${split.path}${merged ? `:${merged}` : ""}${questionSuffix}`;
+}
+
+/** Combine an existing parsed selector with a translated range selector and/or `raw` flag; `undefined` on conflict. */
+function mergeParsedSelector(
+	existing: ParsedSelector,
+	rangeSel: string | undefined,
+	wantRaw: boolean,
+): string | undefined {
+	if (existing.kind === "conflicts" || existing.kind === "image") {
+		// Neither `:conflicts` nor `:img` accepts a line range or `:raw`.
+		return undefined;
+	}
+	if (existing.kind === "none") {
+		if (wantRaw && rangeSel) return `raw:${rangeSel}`;
+		if (wantRaw) return "raw";
+		return rangeSel ?? "";
+	}
+	if (existing.kind === "raw") {
+		return rangeSel ? `raw:${rangeSel}` : "raw";
+	}
+	// Existing selector already has a line range or tail.
+	const existingRaw = existing.raw === true || wantRaw;
+	const existingRange =
+		existing.kind === "lines"
+			? existing.ranges.map(r => `${r.startLine}-${r.endLine ?? ""}`).join(",")
+			: `${existing.ranges ? `${existing.ranges.map(r => `${r.startLine}-${r.endLine ?? ""}`).join(",")},` : ""}-${existing.count}`;
+	if (rangeSel !== undefined && canonicalSelector(rangeSel) !== canonicalSelector(existingRange)) {
+		return undefined;
+	}
+	return existingRaw ? `raw:${existingRange}` : existingRange;
+}
 
 export type ReadToolInput = typeof readSchema.infer;
 
@@ -1222,7 +1562,15 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 	readonly approvalCacheTargets = (args: unknown): readonly string[] | undefined => {
 		const rawPath = args && typeof args === "object" && "path" in args ? String(args.path ?? "") : "";
 		if (rawPath.length === 0) return undefined;
+		const rawRev =
+			args && typeof args === "object" && "rev" in args && typeof args.rev === "string" ? args.rev.trim() : "";
 		const withoutImageQuestion = splitImageQuestionTarget(rawPath).path;
+		if (rawRev) {
+			// At a revision a selector-shaped suffix is always a selector (no literal `notes:1` entry is
+			// probed), so one grant on the base path covers every range of that file at that revision.
+			const key = approvalTargetKey(this.session.cwd, splitPathAndSel(withoutImageQuestion).path);
+			return key === undefined ? undefined : [approvalRevKey(rawRev, key)];
+		}
 		const router = InternalUrlRouter.instance();
 		// Authorization must key what execution reads: an existing literal file like `notes:1` is
 		// read literally, so its grant belongs to `notes:1`, not to `notes`.
@@ -1243,14 +1591,39 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 		if (path.isAbsolute(key) && !approvalTargetNamesFile(key)) return [approvalDirectoryKey(key)];
 		return [key];
 	};
+	readonly formatApprovalDetails = (args: unknown): string[] => {
+		const rawPath = args && typeof args === "object" && "path" in args ? String(args.path ?? "") : "";
+		const rawRev =
+			args && typeof args === "object" && "rev" in args && typeof args.rev === "string" ? args.rev.trim() : "";
+		const details = [`Path: ${rawPath.length > 0 ? truncateForPrompt(rawPath) : "(missing)"}`];
+		if (rawRev) details.push(`Revision: ${truncateForPrompt(rawRev)}`);
+		return details;
+	};
 	/**
 	 * The file or folder this read looks at, keyed as {@link approvalCacheTargets} keys it; none for one web URL;
-	 * unknown for a `;` list.
+	 * unknown for a `;` list. A URL whose handler rewrites a local file (`conflict://N`) names that file, so reads
+	 * stay ordered with writes to that file and its conflict URLs; `undefined` when the handler cannot name it.
 	 */
 	touchedFiles(args: unknown): readonly string[] | undefined {
+		if (args && typeof args === "object" && "rev" in args && typeof args.rev === "string" && args.rev.trim()) {
+			return [];
+		}
 		const readPath = args && typeof args === "object" && "path" in args ? String(args.path ?? "") : "";
 		if (isSingleWebUrl(readPath)) return [];
-		return readPath.includes(";") ? undefined : this.approvalCacheTargets(args);
+		if (readPath.includes(";")) return undefined;
+		let rewritten: string | undefined | null;
+		try {
+			const router = InternalUrlRouter.instance();
+			const target = recoverConflictUriPrefix(splitImageQuestionTarget(readPath).path);
+			rewritten = router.rewrittenFile(router.split(target.path).path, this.session);
+		} catch {
+			return undefined;
+		}
+		if (rewritten !== null) {
+			const key = rewritten === undefined ? undefined : approvalTargetKey(this.session.cwd, rewritten);
+			return key === undefined ? undefined : [key];
+		}
+		return this.approvalCacheTargets(args);
 	}
 	readonly label = "Read";
 	readonly loadMode = "essential";
@@ -1664,6 +2037,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 		/** Spill reads keep full lines and share one byte budget across ranges. */
 		spillTarget: string | undefined,
 		allowBridge = true,
+		immutable = false,
 	): Promise<{
 		outputText: string;
 		columnCut: ColumnCut | undefined;
@@ -1673,7 +2047,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 		const rawSelector = isRawSelector(parsed);
 
 		// ACP bridge first — the editor's in-memory buffer is source of truth.
-		const bridgePromise = allowBridge ? routeReadThroughBridge(this.session, absolutePath) : undefined;
+		const bridgePromise = allowBridge && !immutable ? routeReadThroughBridge(this.session, absolutePath) : undefined;
 		if (bridgePromise !== undefined) {
 			try {
 				const bridgeText = await bridgePromise;
@@ -1696,9 +2070,11 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 
 		const shouldAddHashLines = !rawSelector && displayMode.hashLines;
 		const shouldAddLineNumbers = rawSelector ? false : shouldAddHashLines ? false : displayMode.lineNumbers;
+		const rowPrefixes = shouldAddHashLines || shouldAddLineNumbers;
 
 		const blocks: string[] = [];
 		const notices: string[] = [];
+		let skippedRanges = 0;
 		const visibleSpans: Array<{ startLine: number; endLine: number }> = [];
 		const displayLineByNumber = new Map<number, string>();
 		const fullLines = rawSelector ? undefined : buffered?.addressableLines;
@@ -1777,6 +2153,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 
 			const bound = rangeBound(range);
 			if (rangeStart >= totalFileLines) {
+				skippedRanges++;
 				notices.push(`[Range ${bound} is beyond end of file (${totalFileLines} lines total); skipped]`);
 				continue;
 			}
@@ -1819,14 +2196,15 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 
 		let outputText: string;
 		if (!rawSelector && fullLines && visibleSpans.length > 0) {
-			if (buffered && !spansCoverEveryLine(visibleSpans, fullLines.length)) {
+			if (rowPrefixes && buffered && !spansCoverEveryLine(visibleSpans, fullLines.length)) {
 				await warmBlockContext({ path: absolutePath, text: buffered.normalizedText });
 			}
 			const entries = buildLineEntriesWithBlockContext(
 				fullLines,
 				visibleSpans,
 				{ path: absolutePath, text: buffered?.normalizedText },
-				{ lineText: blockContextLineText(cuts, contextMaxColumns, displayLineByNumber) },
+				// Plain rows could not tell an off-window block boundary from the selection.
+				{ lineText: blockContextLineText(cuts, contextMaxColumns, displayLineByNumber), blockContext: rowPrefixes },
 			);
 			const firstLine = entries.find(entry => entry.kind === "line");
 			displayContent = {
@@ -1847,7 +2225,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 				recordFullySeenRows(getEditStore(this.session), absolutePath, tag, outputText, cuts.lines);
 				outputText = `${formatReadHashlineHeader(formatPathRelativeToCwd(absolutePath, this.session.cwd), tag)}\n${outputText}`;
 			}
-		} else if (rawSelector && visibleSpans.length > 0) {
+		} else if (rawSelector && !immutable && visibleSpans.length > 0) {
 			const rawSeenLines = lineNumbersFromSpans(visibleSpans);
 			if (rawSeenLines.length > 0) {
 				if (buffered) {
@@ -1859,10 +2237,14 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 		}
 		const details: ReadToolDetails = {
 			...(displayContent && { displayContent }),
-			rowPrefixes: shouldAddHashLines || shouldAddLineNumbers,
+			rowPrefixes,
 			raw: rawSelector || undefined,
 		};
-		if (notices.length > 0) outputText = appendReadNotice(outputText, notices.join("\n"), details);
+		if (notices.length > 0) {
+			const notice = notices.join("\n");
+			const allRangesSkipped = skippedRanges === ranges.length;
+			outputText = appendReadBoundsNotice(outputText, notice, details, allRangesSkipped && fileSize > 0);
+		}
 		return { outputText, columnCut: cuts.cut, details };
 	}
 
@@ -1873,25 +2255,31 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 		onUpdate?: AgentToolUpdateCallback<ReadToolDetails>,
 		toolContext?: AgentToolContext,
 	): Promise<AgentToolResult<ReadToolDetails>> {
+		const effectivePath = translateReadRangeArguments(
+			params as Record<string, unknown>,
+			params.path,
+			this.session.cwd,
+		);
+		const effectiveParams: ReadParams = effectivePath === params.path ? params : { ...params, path: effectivePath };
 		// Beside an earlier call that may change files (a `bash` before this read in the same message), wait for it
 		// so the read returns the file as it left it. The model sees the batch's results only after every call ends,
 		// so waiting costs no turn latency. A single web fetch reads nothing an earlier call could change.
-		const earlier = isSingleWebUrl(params.path)
+		const earlier = isSingleWebUrl(effectiveParams.path)
 			? undefined
-			: earlierCalls(toolContext, signal, fileOrder("read", this.touchedFiles(params)));
+			: earlierCalls(toolContext, signal, fileOrder("read", this.touchedFiles(effectiveParams)));
 		if (earlier) await earlier;
-		const inner = await this.#executeInner(toolCallId, params, signal, onUpdate, toolContext);
+		const inner = await this.#executeInner(toolCallId, effectiveParams, signal, onUpdate, toolContext);
 		const innerDetails: ReadDetailsWithWindow | undefined = inner.details;
 		const list = innerDetails?.[kReadList];
 		const result = list
-			? await this.#shapeList(toolCallId, params, inner, list, signal)
+			? await this.#shapeList(toolCallId, effectiveParams, inner, list, signal)
 			: await shapeToolResult(
 					this.session,
 					toolCallId,
 					{
 						tool: "read",
-						source: `read ${params.path}`,
-						path: params.path,
+						source: `read ${effectiveParams.path}`,
+						path: effectiveParams.path,
 						raw: innerDetails?.raw,
 						read: innerDetails?.[kSpotlightWindow],
 					},
@@ -1899,13 +2287,14 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 					signal,
 					{
 						plain: innerDetails?.[kSpotlightWide]
-							? () => this.#executeInner(toolCallId, params, signal, undefined, toolContext, true)
+							? () => this.#executeInner(toolCallId, effectiveParams, signal, undefined, toolContext, true)
 							: undefined,
 					},
 				);
-		const displayTarget = InternalUrlRouter.instance().locateSync(params.path);
+		const displayTarget = InternalUrlRouter.instance().locateSync(effectiveParams.path);
 		if (displayTarget && result.details) result.details.displayTarget = displayTarget;
-		appendRepeatReadHint(this.session, params.path, result);
+		const repeatReadKey = params.rev ? `${effectiveParams.path}@${params.rev}` : effectiveParams.path;
+		appendRepeatReadHint(this.session, repeatReadKey, result);
 		return result;
 	}
 
@@ -1954,7 +2343,11 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 		toolContext?: AgentToolContext,
 		plainWindow?: boolean,
 	): Promise<AgentToolResult<ReadToolDetails>> {
+		const programmatic = toolContext?.programmatic === true;
 		let { path: readPath } = params;
+		if (params.rev !== undefined) {
+			return this.#readAtGitRev(readPath, params.rev, signal, toolContext, plainWindow);
+		}
 		if (readPath.startsWith("file://")) {
 			readPath = expandPath(readPath);
 		}
@@ -2007,6 +2400,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 						details: { ...entry.details },
 						sourceUrl: entry.details.finalUrl,
 						entityLabel: "URL output",
+						programmatic,
 						immutable: true,
 					});
 				if (urlSel.kind === "lines" && urlSel.ranges[0].startLine > entry.content.split("\n").length) {
@@ -2030,10 +2424,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 		const normalizedScheme = extractUriScheme(normalizedPath);
 		const schemeSpec = normalizedScheme ? internalRouter.spec(normalizedScheme) : undefined;
 		const selectorFreeRaw =
-			toolContext?.programmatic === true &&
-			/:raw$/i.test(normalizedPath) &&
-			schemeSpec !== undefined &&
-			schemeSpec.selectors !== "lines";
+			programmatic && /:raw$/i.test(normalizedPath) && schemeSpec !== undefined && schemeSpec.selectors !== "lines";
 		if (selectorFreeRaw) normalizedPath = normalizedPath.slice(0, -":raw".length);
 		if (internalRouter.canResolve(normalizedPath)) {
 			// Reject a malformed peeled selector before any handler resolves the URL.
@@ -2067,7 +2458,13 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 						throw new ToolError("JSON selectors require a regular SSH file, not a directory.");
 					const content =
 						typeof resource.content === "string" ? resource.content : resource.content.toString("utf-8");
-					return readJson(this.session, { url: peeled.path, content, selector: sshSelector }, peeled.sel, signal);
+					return readJson(
+						this.session,
+						{ url: peeled.path, content, selector: sshSelector },
+						peeled.sel,
+						signal,
+						programmatic,
+					);
 				}
 				if (target.kind === "resource") {
 					try {
@@ -2122,6 +2519,128 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 		return { ...result, details };
 	}
 
+	async #readAtGitRev(
+		rawPath: string,
+		rev: string,
+		signal: AbortSignal | undefined,
+		toolContext: AgentToolContext | undefined,
+		plainWindow: boolean | undefined,
+	): Promise<AgentToolResult<ReadToolDetails>> {
+		const programmatic = toolContext?.programmatic === true;
+		rejectNonLocalPathsForRev([rawPath]);
+		const imageQuestion = splitImageQuestionTarget(rawPath);
+		const readPath = imageQuestion.path;
+		const question = imageQuestion.question;
+		const gitRev = await resolveGitRev(this.session, rev, signal);
+		// At a revision a selector-shaped suffix is always a selector, never part of a tree entry's name, so
+		// execution reads the file `approvalCacheTargets` keys. Other colons (`backup.zip:notes`) stay in the name.
+		const { path: rawBasePath, sel } = splitPathAndSel(readPath);
+		const parsedSel = parseSel(sel);
+		if (sel !== undefined && parsedSel.kind === "none") {
+			throw new ToolError(
+				`Invalid selector ':${sel}' on '${rawBasePath}'. Use :N, :N-M, :N+K, :N- (open-ended), :-N (last N lines), a comma-separated list of ranges, :raw, :img for SVG rendering, or a range combined with raw (e.g. :raw:50-100).`,
+			);
+		}
+		if (parsedSel.kind === "conflicts") {
+			throw new ToolError("Cannot use :conflicts selector with `rev`.");
+		}
+
+		const expandedBase = expandPath(rawBasePath);
+		const absPath = path.resolve(this.session.cwd, expandedBase);
+		const rel = toRepoRelPath(gitRev.repoRoot, absPath);
+
+		const entry = await gitRev.repo.treeEntryInfo(gitRev.commitSha, rel, signal);
+		if (!entry) {
+			if (rawBasePath.includes(":") && archiveFormatFromPath(rawBasePath.split(":", 1)[0]) !== undefined) {
+				throw new ToolError(`Cannot combine \`rev\` with archive paths: ${rawBasePath}`);
+			}
+			throw new ToolError(`Path not found at git revision ${gitRev.rev}: ${rel || "."}`);
+		}
+
+		switch (entry.kind) {
+			case VcsTreeNodeKind.Tree: {
+				if (question !== undefined) throw new ToolError(IMAGE_QUESTION_SELECTOR_ERROR);
+				if (isMultiRange(parsedSel)) {
+					throw new ToolError("Multi-range line selectors are not supported for directory listings.");
+				}
+				const entries = await gitRev.repo.readTreeDir(gitRev.commitSha, rel, signal);
+				const listing = formatDirectoryListing(
+					entries.map(item => ({ name: item.name, isDirectory: item.kind === VcsTreeNodeKind.Tree })),
+				);
+				return buildInMemorySelectorResult(this.session, listing, parsedSel, {
+					details: { isDirectory: true, rev: gitRev.rev },
+					immutable: true,
+					entityLabel: "directory",
+					programmatic,
+				});
+			}
+			case VcsTreeNodeKind.Submodule:
+				if (question !== undefined) throw new ToolError(IMAGE_QUESTION_SELECTOR_ERROR);
+				return toolResult<ReadToolDetails>({ rev: gitRev.rev })
+					.text(`Submodule (gitlink) at ${rel} (${gitRev.rev})`)
+					.done();
+			case VcsTreeNodeKind.Symlink: {
+				if (question !== undefined) throw new ToolError(IMAGE_QUESTION_SELECTOR_ERROR);
+				if (entry.size > MAX_SYMLINK_TARGET_BYTES) {
+					throw new ToolError(
+						`Symlink '${rel}' at revision ${gitRev.rev} has a ${formatBytes(entry.size)} target, exceeding the ${formatBytes(MAX_SYMLINK_TARGET_BYTES)} limit.`,
+					);
+				}
+				const linkBlob = await gitRev.repo.readTreeBlob(gitRev.commitSha, rel, MAX_SYMLINK_TARGET_BYTES, signal);
+				const linkTarget = linkBlob.data.toString("utf8");
+				return toolResult<ReadToolDetails>({ rev: gitRev.rev })
+					.text(`Symlink at ${rel} (${gitRev.rev}) -> ${linkTarget}`)
+					.done();
+			}
+			case VcsTreeNodeKind.Blob: {
+				if (entry.size > MAX_READ_TREE_BLOB_BYTES) {
+					throw new ToolError(
+						`File '${rel}' at revision ${gitRev.rev} is ${formatBytes(entry.size)}, exceeding the ${formatBytes(MAX_READ_TREE_BLOB_BYTES)} read limit.`,
+					);
+				}
+				const blob = await gitRev.repo.readTreeBlob(gitRev.commitSha, rel, MAX_READ_TREE_BLOB_BYTES, signal);
+				const isPdf = rel.toLowerCase().endsWith(".pdf");
+				const text = !isPdf && parsedSel.kind !== "image" ? decodeUtf8Text(blob.data) : null;
+				if (text !== null) {
+					if (question !== undefined) throw new ToolError(IMAGE_QUESTION_SELECTOR_ERROR);
+					return buildInMemorySelectorResult(this.session, text, parsedSel, {
+						details: {
+							fileSize: entry.size,
+							rev: gitRev.rev,
+							contentType: contentTypeForPath(rel),
+						},
+						immutable: true,
+						entityLabel: "file",
+						sourcePath: undefined,
+						programmatic,
+						ignoreResultLimits: programmatic && isRawSelector(parsedSel),
+					});
+				}
+				const encodedRel = rel.split("/").map(encodeURIComponent).join("/");
+				const backing = await writeResourceBackingFile(
+					`git-rev://${gitRev.commitSha}/${crypto.randomUUID()}/${encodedRel}`,
+					blob.data,
+					contentTypeForPath(rel),
+				);
+				const result = await this.#readFilesystemPath(backing, {
+					sel,
+					immutable: true,
+					displayPath: rawBasePath,
+					question,
+					questionPath: readPath,
+					signal,
+					toolContext,
+					plainWindow,
+				});
+				if (result.details) {
+					result.details.rev = gitRev.rev;
+					delete result.details.resolvedPath;
+				}
+				return result;
+			}
+		}
+	}
+
 	/**
 	 * The filesystem read pipeline: directories, archives, sqlite, PDFs, video,
 	 * images, documents, notebooks, and streamed/paged text. `located` carries
@@ -2149,13 +2668,14 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 		let { question } = options;
 		const rawImages = toolContext?.rawImages === true;
 		const programmatic = toolContext?.programmatic === true;
-		const immutable = located?.spec.immutable === true;
+		const immutable = options.immutable === true || located?.spec.immutable === true;
 		const displayMode = resolveFileDisplayMode(this.session, { immutable });
 		// Spill reads (`local://<N>.log`) keep the full lines the column cap elided from the original output.
 		const spillTarget = located && parseSpillUrl(located.url) !== undefined ? located.url : undefined;
 		const contextMaxColumns = resolveOutputMaxColumns(this.session.settings);
 		const maxColumns = spillTarget ? 0 : contextMaxColumns;
-		// In-body continuation hints name the URL for located reads, so paging stays on the URL.
+		// In-body continuation hints name the URL for located reads, so paging stays on the URL. Any other
+		// read pages with a bare selector: a revision read's path alone would page the working-tree file.
 		const selectorBase = located?.url ?? "";
 
 		// One suffix-glob memo per read call — archive, sqlite, and plain-path
@@ -2168,9 +2688,12 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 		// stays separate so it cannot be mistaken for part of the resolved path.
 		let literalSplit = located
 			? { path: readPath, sel: located.sel }
-			: await splitPathAndSelPreferringLiteral(readPath, this.session.cwd);
+			: options.immutable
+				? { path: readPath, sel: options.sel }
+				: await splitPathAndSelPreferringLiteral(readPath, this.session.cwd);
 		const rawPathIsLiteral =
 			!located &&
+			!options.immutable &&
 			literalSplit.sel === undefined &&
 			(splitPathAndSel(readPath).sel !== undefined ||
 				(readPath.includes("?") && (await probeLiteralPathExists(readPath, this.session.cwd)) !== "missing"));
@@ -2200,6 +2723,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 						return toolResult(details).content(content).sourcePath(sourcePath).done();
 					},
 					signal,
+					programmatic,
 				);
 			}
 
@@ -2225,7 +2749,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 				if (jsonPath.suffixResolution) {
 					markRawSuffixResolution(jsonPath.suffixResolution, isRawSelector(parseSel(literalSplit.sel)));
 				}
-				return readJson(this.session, jsonPath, literalSplit.sel, signal);
+				return readJson(this.session, jsonPath, literalSplit.sel, signal, programmatic);
 			}
 
 			// JSON admission has ruled out this target (for example, raster image
@@ -2456,7 +2980,8 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 		// BMP and TIFF reach the model transcoded to PNG.
 		const transcodedMimeType =
 			imageHeader && !mimeType && !heifMimeType ? parseTranscodedImageMimeType(imageHeader) : null;
-		const resolvedDisplayPath = located?.url ?? formatPathRelativeToCwd(absolutePath, this.session.cwd);
+		const resolvedDisplayPath =
+			located?.url ?? options.displayPath ?? formatPathRelativeToCwd(absolutePath, this.session.cwd);
 		const shouldConvertWithMarkit = CONVERTIBLE_EXTENSIONS.has(ext);
 		// Profiler reports (macOS `sample` call trees, V8 `.cpuprofile` JSON):
 		// a whole-file read gets a bottleneck summary (hot paths, top self
@@ -2561,6 +3086,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 				details: { resolvedPath: absolutePath },
 				sourcePath: absolutePath,
 				entityLabel: "notebook",
+				immutable,
 			});
 		} else if (shouldConvertWithMarkit) {
 			// Convert document via markit.
@@ -2579,6 +3105,8 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 					},
 					sourcePath: absolutePath,
 					entityLabel: "document",
+					programmatic,
+					immutable,
 				});
 			} else if (result.error) {
 				content = [{ type: "text", text: `[Cannot read ${ext} file: ${result.error || "conversion failed"}]` }];
@@ -2620,6 +3148,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 
 			// Unbounded schemes (instruction documents) read whole: no summary, no result limits.
 			// So does a program's `:raw` read: it parses the bytes, so a page or a cut line would corrupt them.
+			// Only model-facing raw calls reach the disk range formatters below.
 			if (located?.spec.unbounded || (programmatic && isRawSelector(parsed))) {
 				const text = buffered?.strippedText ?? (await Bun.file(absolutePath).text());
 				return buildInMemorySelectorResult(this.session, text, parsed, {
@@ -2627,6 +3156,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 					sourcePath: absolutePath,
 					entityLabel: "file",
 					ignoreResultLimits: true,
+					programmatic,
 					immutable,
 				});
 			}
@@ -2696,7 +3226,8 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 						undefined, // plain-file read: deterministic and fast, never abort mid-read
 						contextMaxColumns,
 						spillTarget,
-						!located, // located URLs read their backing file directly, as their handlers do
+						!located && !immutable, // located/immutable virtual URLs read their backing file directly, as their handlers do
+						immutable,
 					);
 					if (multiResult.bridgeResult) return multiResult.bridgeResult;
 					content = [{ type: "text", text: multiResult.outputText }];
@@ -2709,7 +3240,8 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 					// Try ACP bridge first — editor's in-memory buffer is source of truth.
 					// Request full text so local range rendering keeps normal context and line numbers.
 					// Located URLs read their backing file directly, as their handlers do.
-					const bridgePromise = located ? undefined : routeReadThroughBridge(this.session, absolutePath);
+					const bridgePromise =
+						located || immutable ? undefined : routeReadThroughBridge(this.session, absolutePath);
 					if (bridgePromise !== undefined) {
 						try {
 							const bridgeText = await bridgePromise;
@@ -2865,7 +3397,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 						};
 						const notice = `Line ${requestedStart + 1} is beyond end of file (${totalFileLines} lines total). ${suggestion}`;
 						return toolResult(boundsDetails)
-							.text(appendReadNotice("", notice, boundsDetails))
+							.text(appendReadBoundsNotice("", notice, boundsDetails, fileSize > 0))
 							.done();
 					}
 
@@ -2886,7 +3418,9 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 					for (let i = 0; i < displayLines.length; i++) {
 						displayLineByNumber.set(startLineDisplay + i, displayLines[i] ?? "");
 					}
-					const bracketContextFullLines = rawSelector ? undefined : buffered?.addressableLines;
+					// Plain rows could not tell an off-window block boundary from the selection.
+					const bracketContextFullLines =
+						!rawSelector && displayMode.lineNumbers ? buffered?.addressableLines : undefined;
 					const displayedEndLine = startLineDisplay + Math.max(0, displayLines.length - 1);
 
 					let selectedContent = displayLines.join("\n");
@@ -2979,8 +3513,9 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 						| { text: string; startLine: number; lineNumbers?: Array<number | null> }
 						| undefined;
 					let emittedHashlineHeader = false;
-					const formatText = (text: string, startNum: number): string => {
-						const lineCount = countTextLines(text);
+					// Callers pass the displayed line count: raw text keeps its last line's terminator,
+					// so the count cannot be derived from the text.
+					const formatText = (text: string, startNum: number, lineCount: number): string => {
 						capturedDisplayContent = {
 							text,
 							startLine: startNum,
@@ -3022,7 +3557,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 								firstLineBytes,
 							)}, exceeds ${formatBytes(maxBytesForRead)} limit. Hashline output requires full lines; cannot emit an editable numbered preview for a truncated line.]`;
 						} else {
-							outputText = formatText(snippet.text, startLineDisplay);
+							outputText = formatText(snippet.text, startLineDisplay, countTextLines(snippet.text));
 						}
 						if (snippet.text.length === 0) {
 							outputText = `[Line ${startLineDisplay} is ${formatBytes(
@@ -3051,7 +3586,8 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 						}
 					} else if (!reachedEof) {
 						const nextOffset = startLine + userLimitedLines + 1;
-						outputText = formatBracketAwareText() ?? formatText(selectedContent, startLineDisplay);
+						outputText =
+							formatBracketAwareText() ?? formatText(selectedContent, startLineDisplay, displayLines.length);
 						if (omittedSelectedLine) {
 							const lineNumber = omittedSelectedLine.index + 1;
 							outputText += `\n\n${formatOmittedRequestedLineNotice(
@@ -3067,7 +3603,8 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 						details = {};
 						sourcePath = absolutePath;
 					} else if (truncation?.truncated) {
-						outputText = formatBracketAwareText() ?? formatText(truncation.content, startLineDisplay);
+						outputText =
+							formatBracketAwareText() ?? formatText(truncation.content, startLineDisplay, displayLines.length);
 						if (omittedSelectedLine) {
 							const lineNumber = omittedSelectedLine.index + 1;
 							outputText += `\n\n${formatOmittedRequestedLineNotice(
@@ -3091,7 +3628,8 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 					} else if (!rawSelector && startLine + userLimitedLines < totalFileLines) {
 						const nextOffset = startLine + userLimitedLines + 1;
 
-						outputText = formatBracketAwareText() ?? formatText(selectedContent, startLineDisplay);
+						outputText =
+							formatBracketAwareText() ?? formatText(selectedContent, startLineDisplay, displayLines.length);
 						outputText += `\n\n[${
 							totalFileLines - (startLine + userLimitedLines)
 						} more lines in file. Use ${selectorBase}:${nextOffset}- to continue]`;
@@ -3099,7 +3637,8 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 						sourcePath = absolutePath;
 					} else {
 						// No truncation, no user limit exceeded
-						outputText = formatBracketAwareText() ?? formatText(selectedContent, startLineDisplay);
+						outputText =
+							formatBracketAwareText() ?? formatText(selectedContent, startLineDisplay, displayLines.length);
 						details = {};
 						sourcePath = absolutePath;
 					}
@@ -3183,15 +3722,13 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 					}
 
 					content = [{ type: "text", text: outputText }];
-					if (
-						!rawSelector &&
-						!firstLineExceedsLimit &&
-						collectedLines.length > 0 &&
-						shapingExperiment(this.session)
-					) {
-						const shown = displayLines.map((line, i) =>
-							formatSingleLine(startLineDisplay + i, line, shouldAddHashLines, shouldAddLineNumbers),
-						);
+					const experiment = shapingExperiment(this.session);
+					if (experiment && collectedLines.length) {
+						const shown = rawSelector
+							? displayLines
+							: displayLines.map((line, i) =>
+									formatSingleLine(startLineDisplay + i, line, shouldAddHashLines, shouldAddLineNumbers),
+								);
 						// Shaping replaces the window where it appears verbatim in the text; a window the text
 						// renders otherwise is shaped as plain text.
 						if (outputText.includes(shown.join("\n"))) {
@@ -3329,10 +3866,15 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 			throw new ToolError("The ':img' selector requires a file-backed path.");
 		}
 		// An MCP resource read may ask the user, as a tool call may.
-		const resource = await InternalUrlRouter.instance().resolve(
-			url,
-			sessionResolveContext(this.session, { signal, elicit: elicitHandler(toolContext) }),
-		);
+		const resource = await InternalUrlRouter.instance().resolve(url, {
+			...sessionResolveContext(this.session, { signal, elicit: elicitHandler(toolContext) }),
+			linePage: {
+				selector: parsedSel,
+				maxLines: parsedSel.kind === "none" ? this.#defaultLimit : DEFAULT_MAX_LINES,
+				numbered: resolveFileDisplayMode(this.session, { raw: isRawSelector(parsedSel), immutable: true })
+					.lineNumbers,
+			},
+		});
 		if (typeof resource.content !== "string") {
 			// Bytes take the file pipeline under the URL's identity: images and documents by their
 			// content and type, anything else as a binary file (`:raw` reads it verbatim).
@@ -3354,6 +3896,16 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 			...resource.details,
 		};
 
+		if (resource.linePage) {
+			details.totalLines = resource.linePage.totalLines;
+			if (isRawSelector(parsedSel)) details.raw = true;
+			const parts = resource.content ? [resource.content, ...(resource.notes ?? [])] : (resource.notes ?? []);
+			return toolResult(details)
+				.content(parts.map(text => ({ type: "text", text })))
+				.sourceInternal(url)
+				.pagedSource()
+				.done();
+		}
 		if (resource.shape === "value") {
 			if (parsedSel.kind !== "none" && parsedSel.kind !== "raw") {
 				throw new ToolError("Cannot combine query extraction with line selectors");
@@ -3388,6 +3940,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 			entityLabel: notebook ? "notebook" : "resource",
 			ignoreResultLimits:
 				(resource.unbounded ?? spec.unbounded === true) || (programmatic && isRawSelector(parsedSel)),
+			programmatic,
 			immutable: resource.immutable,
 		});
 	}

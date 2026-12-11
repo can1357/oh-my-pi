@@ -113,4 +113,59 @@ describe("session status line", () => {
 		expect(solo).toContain("2.67");
 		expect(solo).not.toContain("0.41");
 	});
+
+	it("computes cache_hit from own post-compaction assistant turns only", () => {
+		const manager = SessionManager.inMemory(process.cwd());
+		const mkUsage = (input: number, cacheRead: number, cacheWrite = 0) => ({
+			input,
+			output: 10,
+			cacheRead,
+			cacheWrite,
+			totalTokens: input + 10 + cacheRead + cacheWrite,
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+		});
+		const oldId = manager.appendMessage({
+			role: "assistant",
+			content: [{ type: "text", text: "old" }],
+			api: "anthropic-messages",
+			provider: "anthropic",
+			model: "claude-sonnet-4-5",
+			usage: mkUsage(10_000_000, 0),
+			stopReason: "stop",
+			timestamp: 1,
+		});
+		manager.appendCompaction("summary", undefined, oldId, 100_000);
+		const postId = manager.appendMessage({
+			role: "assistant",
+			content: [{ type: "text", text: "fresh" }],
+			api: "anthropic-messages",
+			provider: "anthropic",
+			model: "claude-sonnet-4-5",
+			usage: mkUsage(100, 900),
+			stopReason: "stop",
+			timestamp: 2,
+		});
+		manager.appendModelUsage(
+			{
+				purpose: "auto-thinking",
+				api: "anthropic-messages",
+				provider: "anthropic",
+				model: "claude-haiku-4-5",
+				stopReason: "stop",
+				usage: mkUsage(5_000, 0),
+			},
+			{ sessionId: manager.getSessionId(), parentId: postId },
+		);
+
+		const session = makeSession();
+		(session as unknown as { sessionManager: SessionManager }).sessionManager = manager;
+		const line = statusLines.track(new SessionStatusLine(session));
+		const rendered = statusSegs(
+			{ ...line.settings(), preset: "custom", leftSegments: ["cache_hit"], rightSegments: [] },
+			line.facts(),
+		)
+			.map(seg => seg.spans.map(span => span.t).join(""))
+			.join(" ");
+		expect(rendered).toBe("90.00%");
+	});
 });

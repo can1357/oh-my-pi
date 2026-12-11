@@ -27,6 +27,7 @@ import {
 	getOpenAIStreamIdleTimeoutMs,
 } from "../utils/idle-iterator";
 import { sanitizeSchemaForOllama, toolWireSchema } from "../utils/schema";
+import { notifyProviderRetry } from "../utils/retry-wait";
 import {
 	getStreamMarkupHealingPattern,
 	type HealedToolCall,
@@ -481,7 +482,7 @@ const streamOllamaOnce = (
 		const activeToolIndices = new Set<number>();
 		const streamMarkupHealingPattern = getStreamMarkupHealingPattern(model);
 		const streamMarkupHealing = streamMarkupHealingPattern
-			? new StreamMarkupHealing({ pattern: streamMarkupHealingPattern })
+			? new StreamMarkupHealing({ pattern: streamMarkupHealingPattern, tools: context.tools })
 			: undefined;
 		let healedToolCallEmitted = false;
 		// Once the provider streams native reasoning (`message.thinking`), drop any
@@ -608,6 +609,7 @@ const streamOllamaOnce = (
 			try {
 				response = await fetchWithRetry(`${baseUrl}/api/chat`, {
 					method: "POST",
+					onRetry: retry => notifyProviderRetry(options, model, retry),
 					headers: {
 						...model.headers,
 						...options.headers,

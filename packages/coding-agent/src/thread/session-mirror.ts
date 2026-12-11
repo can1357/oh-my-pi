@@ -2,7 +2,8 @@
  * Wire model of agent sessions homed on another thread.
  *
  * A worker's `SessionPublisher` pushes a {@link PublishedSessionState} (plus the
- * message list and, while watched, the event stream) to the main thread, where
+ * message list, every provider request's facts and, while watched, the event
+ * stream) to the main thread, where
  * a `RemoteAgentSession` serves the {@link AgentSessionHandle} surface from it,
  * deriving on main what reads main-owned data (see {@link PublishedSessionState}).
  * Workers reach sessions homed elsewhere through `PeerAgentSession`, which
@@ -58,7 +59,9 @@ import type {
 } from "../session/agent-session-types";
 import type { IdleMaintenanceOptions } from "../session/idle-maintenance";
 import type { CustomMessage } from "../session/messages";
+import type { RequestTraceState } from "../session/request-trace";
 import type { ServingModel } from "../session/retry-fallback-chains";
+import type { RawSseDebugDelta } from "../debug/raw-sse-buffer";
 import type { ModelUsageRecord, SessionEntry, SessionSpend, UsageStatistics } from "../session/session-entries";
 import type { AgentDefinition } from "../task/types";
 import type { WorkPoolYieldItem } from "../task/workpool-yield";
@@ -284,6 +287,7 @@ export interface SessionViewState {
 	/** Timestamp of the draft `advisor.syncEnd` is rewriting now (a transcript rebuild keeps it folded). */
 	revisingDraftTimestamp: number | undefined;
 	systemPrompt: string[];
+	activeRepoRoot?: string;
 	skills: Skill[];
 	/** TTSR rules; null when the session has no TTSR manager. */
 	rules: Rule[] | null;
@@ -295,6 +299,7 @@ export interface SessionViewState {
 	contextUsageRevision: number;
 	contextUsage: ContextUsage | undefined;
 	isRetrying: boolean;
+	isRetryRequestInFlight: boolean;
 	retryAttempt: number;
 	isTtsrAbortPending: boolean;
 	hasInterruptibleInput: boolean;
@@ -393,6 +398,12 @@ export type SessionHostProtocol = {
 	exportToHtml: RpcMethod<[outputPath?: string, useUserThemes?: boolean], string>;
 	enableIdleMaintenance: RpcMethod<[options: IdleMaintenanceOptions], void>;
 	refreshIdleMaintenance: RpcMethod<[], void>;
+	/** Fail the session's live request as a stream stall (the mirror's F5 / Abort & retry). */
+	restartRequest: RpcMethod<[], void>;
+	/** Forward the session's raw SSE capture to `sink` until the returned callable stops it. */
+	watchRawSse: RpcMethod<[sink: (delta: RawSseDebugDelta) => void], () => void>;
+	/** The session's captured raw SSE stream as text. */
+	rawSseText: RpcMethod<[], string>;
 };
 
 /**
@@ -410,6 +421,8 @@ export type SessionBridgeProtocol = {
 		[key: string, event: AgentSessionEvent | WireStreamUpdate, tokenRate: TokenRateUpdate | undefined],
 		void
 	>;
+	/** A request's facts at home: a begin, a milestone, or the once-a-second refresh while live. */
+	request: RpcMethod<[key: string, state: RequestTraceState], void>;
 	runState: RpcMethod<[key: string, state: SessionRunState], void>;
 	/**
 	 * Watch started: the full view state, what main's entry list (kept across

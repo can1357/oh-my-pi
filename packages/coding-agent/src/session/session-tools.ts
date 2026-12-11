@@ -1,6 +1,7 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import type { Agent, AgentMessage, AgentTool, AgentToolContext } from "@oh-my-pi/pi-agent-core";
-import type { Model } from "@oh-my-pi/pi-ai";
+import type { Model, Tool } from "@oh-my-pi/pi-ai";
+import { toolWireSchema } from "@oh-my-pi/pi-ai/utils/schema";
 import { resolveDelegationBias } from "@oh-my-pi/pi-catalog/compat/delegation";
 import { isRecord, logger, prompt, stringProperty, structuredCloneJSON, untilAborted } from "@oh-my-pi/pi-utils";
 import { reset as resetCapabilities } from "../capability";
@@ -31,6 +32,7 @@ import {
 	type Skill,
 	type SkillWarning,
 	setActiveSkills,
+	withExplicitSkills,
 } from "../extensibility/skills";
 import { isEvalNamespaceTool } from "../mcp/eval-namespaces";
 import { deduplicateMCPToolsByName, resolveMCPToolAlias } from "../mcp/tool-bridge";
@@ -47,7 +49,7 @@ import skillNoticePrompt from "../prompts/system/skill-notice.md" with { type: "
 import toolCommandMountNoticePrompt from "../prompts/system/tool-command-mount-notice.md" with { type: "text" };
 import toolRosterNoticePrompt from "../prompts/system/tool-roster-notice.md" with { type: "text" };
 import evalPreludeGuidePrompt from "../prompts/tools/eval-prelude-first-call.md" with { type: "text" };
-import { type BuildSystemPromptResult, toolReadsSkillUris } from "../system-prompt";
+import { type BuildSystemPromptResult, type RenderedToolCatalog, toolReadsSkillUris } from "../system-prompt";
 import { isMCPToolName, normalizeToolNames, presentationOrder } from "../tools/builtin-names";
 import {
 	type ApprovalMode,
@@ -99,6 +101,7 @@ import {
 } from "./settings";
 import { cfgStartupQuiet } from "../modes/settings";
 import {
+	cfgSecurityEnabled,
 	cfgToolInterceptorEnabled,
 	cfgToolInterceptorRules,
 	cfgToolsApproval,
@@ -239,7 +242,10 @@ interface SessionToolsOptions {
 	setActiveToolNames?: (names: Iterable<string>) => void;
 	baseSystemPrompt: string[];
 	systemPromptSources?: SystemPromptSources;
+	/** Tool catalog the initial base prompt renders ({@link BuildSystemPromptResult.toolCatalog}). */
+	systemPromptToolCatalog?: RenderedToolCatalog;
 	skills?: Skill[];
+	explicitSkills?: Skill[];
 	skillWarnings?: SkillWarning[];
 	skillsSettings?: SkillsSettings;
 	skillsReloadable?: boolean;
@@ -395,6 +401,33 @@ function mcpInstructionsSignature(instructions: ReadonlyMap<string, string>): st
 	return entries.sort().join("\u0006");
 }
 
+/** Parameter fingerprints by wire schema: `toolWireSchema` returns one cached object per `parameters` value. */
+const wireSchemaFingerprints = new WeakMap<object, string>();
+
+/**
+ * What the tool catalog renders for one tool besides its name: description, parameters and
+ * examples. Parameters hash as JSON, never by object identity, so a getter that builds an equal
+ * schema on every read keeps the shape stable.
+ */
+function catalogEntryShape(tool: Tool): string {
+	const schema = toolWireSchema(tool);
+	let parameters = wireSchemaFingerprints.get(schema);
+	if (parameters === undefined) {
+		parameters = Bun.hash(JSON.stringify(schema)).toString(36);
+		wireSchemaFingerprints.set(schema, parameters);
+	}
+	const examples = tool.examples === undefined ? "" : Bun.hash(JSON.stringify(tool.examples)).toString(36);
+	return `${tool.description ?? ""}\u0000${parameters}\u0000${examples}`;
+}
+
+/** {@link catalogEntryShape} of every entry `catalog` rendered, by tool name; `undefined` without a catalog. */
+function catalogShapes(catalog: RenderedToolCatalog | undefined): ReadonlyMap<string, string> | undefined {
+	if (!catalog) return undefined;
+	const shapes = new Map<string, string>();
+	for (const [name, tool] of catalog.tools) shapes.set(name, catalogEntryShape(tool));
+	return shapes;
+}
+
 /** Preludes whose first-call guide one hidden {@link EVAL_PRELUDE_GUIDE_MESSAGE_TYPE} message carries. */
 interface EvalPreludeGuideDetails {
 	names: string[];
@@ -435,6 +468,8 @@ interface PromptSurface {
 	mcpInstructions: ReadonlyMap<string, string>;
 	/** Signature of the mounted MCP route guidance the system prompt renders. */
 	mcpRoutes: string;
+	/** Whether `security://` prompt guidance is enabled (reconciled via `cfgSessionToolGates`). */
+	securityEnabled: boolean;
 }
 
 /**
@@ -468,6 +503,18 @@ interface ToolCommandMountNoticeProjection {
 }
 
 /** Owns tool registration, presentation, prompt rebuilding, skills, and permissions. */
+/**
+ * How `#applyActiveToolsByName` decides whether to rebuild the base system prompt:
+ * - `"implicit"`: rebuild only when `triggerSignature` changed, and freeze if the
+ *   transcript is prefix-bound (background/implicit roster updates ride notices).
+ * - `"on-change"`: rebuild only when `triggerSignature` changed, never freezing
+ *   (explicit settings-gated tool reconciles: skips no-op edits such as raising
+ *   `task.maxRecursionDepth` at depth 0, while still rebuilding when a tool was
+ *   added/removed or a live tool description/wire name changed).
+ * - `"force"`: always rebuild even when `triggerSignature` matches, never freezing.
+ */
+type PromptRefreshMode = "implicit" | "on-change" | "force";
+
 export class SessionTools {
 	readonly #host: SessionToolsHost;
 	#autoApprove: boolean;
@@ -536,6 +583,14 @@ export class SessionTools {
 	/** The latest per-turn override and the base its hook was given; kept after the turn ends. */
 	#lastTurnSystemPromptOverride: { prompt: string[]; base: string[] } | undefined;
 	#lastAppliedToolSignature: string | undefined;
+	/** Tool signature matching the startup `baseSystemPrompt`, used by no-op reconciles before the first commit. */
+	#initialToolSignature: string | undefined;
+	/**
+	 * {@link catalogEntryShape} of each tool the committed base prompt's catalog
+	 * rendered, from the metadata the render used; `undefined` while the prompt
+	 * carries no catalog. See {@link refreshToolCatalog}.
+	 */
+	#promptToolShapes: ReadonlyMap<string, string> | undefined;
 	/** Roster {@link #baseSystemPrompt} rendered; captured only for prefix-bound models. */
 	#basePromptRoster: PromptRoster | undefined;
 	/** A frozen roster change is held out of {@link #baseSystemPrompt}, riding notices instead. */
@@ -605,6 +660,8 @@ export class SessionTools {
 	#skillWarnings: SkillWarning[];
 	#skillsSettings: SkillsSettings | undefined;
 	#skillsReloadable: boolean;
+	/** Explicit `skillPaths` skills, re-added to every discovery so a reload keeps them. */
+	#explicitSkills: Skill[];
 	/** Skill names extensions hid from the listing (`ctx.hideSkill`); replaced, never mutated, on change. */
 	#hiddenSkillNames: ReadonlySet<string> = new Set();
 	/** {@link #hiddenSkillNames} as the last committed system prompt rendered it. */
@@ -658,6 +715,7 @@ export class SessionTools {
 		this.#setActiveToolNames = options.setActiveToolNames;
 		this.#baseSystemPrompt = options.baseSystemPrompt;
 		this.#systemPromptSources = options.systemPromptSources;
+		this.#promptToolShapes = catalogShapes(options.systemPromptToolCatalog);
 		const restoredReply = this.#latestReply();
 		const restoredPromptDigest = restoredReply && this.recordedPromptDigest();
 		this.#restoredTranscript =
@@ -669,6 +727,7 @@ export class SessionTools {
 		this.#skillWarnings = options.skillWarnings ?? [];
 		this.#skillsSettings = options.skillsSettings;
 		this.#skillsReloadable = options.skillsReloadable ?? true;
+		this.#explicitSkills = options.explicitSkills ?? [];
 		// Seed from the construction slate (top-level tools plus tool command mounts).
 		// Left empty, getEnabledToolNames() falls back to live agent.state.tools,
 		// so an early reconcile (think after the startup model resolution)
@@ -686,6 +745,25 @@ export class SessionTools {
 		this.#promptModelKey = this.#currentPromptModelKey();
 		this.#promptInlineDescriptors = this.#currentInlineDescriptors();
 		this.#promptTemplate = this.#currentPromptTemplate();
+		this.captureInitialToolSignature();
+	}
+
+	/**
+	 * Snapshots the startup tool signature once host closures referencing the session
+	 * have bound. No-op `reconcileBuiltinTools` calls before the first commit compare
+	 * against this baseline so they do not trigger a redundant prompt rebuild.
+	 */
+	captureInitialToolSignature(): void {
+		if (this.#lastAppliedToolSignature !== undefined) return;
+		const initialMountedTools = [...(this.#toolCommands?.mountedNames ?? [])].flatMap(name => {
+			const tool = this.#toolRegistry.get(name);
+			return tool ? [tool] : [];
+		});
+		this.#initialToolSignature = this.#computeAppliedToolSignature(
+			this.#host.agent.state.tools.map(tool => tool.name),
+			this.#host.agent.state.tools,
+			initialMountedTools,
+		);
 	}
 
 	/** Mutable registry shared with controller hosts that inspect available tools. */
@@ -865,7 +943,10 @@ export class SessionTools {
 			disabledExtensions: cfgDisabledExtensions.get(this.#host.settings),
 			extensionRoots: this.#host.effectiveExtensionRoots(),
 		});
-		return { discovered, skillsSettings };
+		return {
+			discovered: { ...discovered, skills: withExplicitSkills(discovered.skills, this.#explicitSkills) },
+			skillsSettings,
+		};
 	}
 
 	/** Diagnostics produced while loading the current skills. */
@@ -950,6 +1031,7 @@ export class SessionTools {
 			// A copy: the committed snapshot must not follow a source that mutates its map.
 			mcpInstructions: new Map(this.#getMcpServerInstructions?.()),
 			mcpRoutes: this.#mountedMCPRouteSignature(),
+			securityEnabled: cfgSecurityEnabled.get(this.#host.settings) === true,
 		};
 	}
 
@@ -1722,12 +1804,16 @@ export class SessionTools {
 	/** Applies an enabled tool set and reconciles its tool command partition. */
 	applyActiveToolsByName(toolNames: string[], forcePromptRefresh = false, signal?: AbortSignal): Promise<void> {
 		return this.runToolRegistryMutation(
-			() => this.#applyActiveToolsByName(toolNames, forcePromptRefresh, signal),
+			() => this.#applyActiveToolsByName(toolNames, forcePromptRefresh ? "force" : "implicit", signal),
 			signal,
 		);
 	}
 
-	async #applyActiveToolsByName(toolNames: string[], forcePromptRefresh = false, signal?: AbortSignal): Promise<void> {
+	async #applyActiveToolsByName(
+		toolNames: string[],
+		refreshMode: PromptRefreshMode = "implicit",
+		signal?: AbortSignal,
+	): Promise<void> {
 		signal?.throwIfAborted();
 		// Special tools are never selected: their presentation follows the command
 		// transport and whether each has something to act on.
@@ -1800,6 +1886,7 @@ export class SessionTools {
 		let rebuiltSystemPrompt: string[] | undefined;
 		let rebuiltSources: SystemPromptSources | undefined;
 		let rebuiltSignature: string | undefined;
+		let rebuiltToolShapes: ReadonlyMap<string, string> | undefined;
 		let frozenSignature: string | undefined;
 		// Trigger of an implicit (non-forced) rebuild, rechecked at commit.
 		let implicitRebuildSignature: string | undefined;
@@ -1847,13 +1934,16 @@ export class SessionTools {
 					(candidate.mcpRoutes !== this.#promptSurface.mcpRoutes ||
 						mcpInstructionsSignature(candidate.mcpInstructions) !==
 							mcpInstructionsSignature(this.#promptSurface.mcpInstructions));
+				const baselineSignature =
+					refreshMode === "on-change"
+						? (this.#lastAppliedToolSignature ?? this.#initialToolSignature)
+						: this.#lastAppliedToolSignature;
+				const signatureChanged = triggerSignature !== baselineSignature;
 				const freezeImplicitPromptRefresh =
-					!forcePromptRefresh &&
-					triggerSignature !== this.#lastAppliedToolSignature &&
-					this.#implicitRebuildBinding() === "frozen";
+					refreshMode === "implicit" && signatureChanged && this.#implicitRebuildBinding() === "frozen";
 				if (freezeImplicitPromptRefresh) {
 					frozenSignature = triggerSignature;
-				} else if (forcePromptRefresh || triggerSignature !== this.#lastAppliedToolSignature) {
+				} else if (refreshMode === "force" || signatureChanged) {
 					const signature = computeSignature(candidate);
 					const built = await untilAborted(
 						signal,
@@ -1863,8 +1953,9 @@ export class SessionTools {
 					);
 					rebuiltSystemPrompt = built.systemPrompt;
 					rebuiltSources = built.sources;
-					if (!forcePromptRefresh) implicitRebuildSignature = triggerSignature;
+					if (refreshMode === "implicit") implicitRebuildSignature = triggerSignature;
 					rebuiltSignature = signature;
+					rebuiltToolShapes = catalogShapes(built.toolCatalog);
 					rebuiltToolCommandCatalogNames = built.toolCommandCatalogNames;
 					candidateSurface = candidate;
 				}
@@ -1920,6 +2011,7 @@ export class SessionTools {
 			this.#applyAgentSystemPrompt(this.#baseSystemPrompt);
 			invalidateToolSchemaMetadata(this.#host.agent.state.tools);
 			this.#lastAppliedToolSignature = rebuiltSignature;
+			this.#promptToolShapes = rebuiltToolShapes;
 			this.#recordPromptRoster(validToolNames);
 			this.#promptModelKey = this.#currentPromptModelKey();
 			this.#promptHiddenSkillNames = this.#hiddenSkillNames;
@@ -1938,10 +2030,19 @@ export class SessionTools {
 			this.#notifyToolRosterDelta(previousActiveToolNames, validToolNames);
 			this.#lastAppliedToolSignature = frozenSignature;
 			this.#promptRosterHeld = true;
-		} else if (mcpHeld) {
-			// The base keeps the MCP state it rendered; a forced rebuild of a prefix-bound
-			// prompt re-renders its committed roster first (see #prepareHeldRosterPrompt).
-			this.#promptRosterHeld = true;
+		} else {
+			if (refreshMode === "on-change" && this.#lastAppliedToolSignature === undefined && this.#rebuildSystemPrompt) {
+				// A no-op explicit reconcile matched the startup signature; adopt it and the
+				// startup roster so later implicit changes on a prefix-bound transcript freeze
+				// rather than treating the prompt as unbound.
+				this.#lastAppliedToolSignature = this.#initialToolSignature;
+				this.#recordPromptRoster(validToolNames);
+			}
+			if (mcpHeld) {
+				// The base keeps the MCP state it rendered; a forced rebuild of a prefix-bound
+				// prompt re-renders its committed roster first (see #prepareHeldRosterPrompt).
+				this.#promptRosterHeld = true;
+			}
 		}
 		this.#stepNoticesDue = true;
 	}
@@ -2040,6 +2141,11 @@ export class SessionTools {
 		}
 	}
 
+	/** Called when a run ends: a capture no reply consumed was never sent (a model-call gate refused it) and binds nothing. */
+	releaseCapturedPrompt(): void {
+		this.#capturedPromptDigest = undefined;
+	}
+
 	/**
 	 * Called just before a primary reply is appended to the branch: records the
 	 * digest of the prompt it was produced under when it differs from the
@@ -2065,20 +2171,21 @@ export class SessionTools {
 	/**
 	 * What an implicit prompt rebuild must keep when the model binds signed
 	 * thinking to its prompt prefix. `"free"`: no prompt is committed yet, the
-	 * model does not bind, or the transcript holds no reply. `"frozen"`: the
-	 * transcript may be bound to the current prompt. Otherwise the newest reply is
-	 * the restored one and no primary model call has run: a resumed process builds
-	 * its base prompt before tools that register late (extension tools, MCP
-	 * servers), so a rebuild may commit only when it reproduces the prompt the
-	 * transcript was sent with. A transcript restored without a recorded digest,
-	 * or switched in later, stays frozen.
+	 * model does not bind, or the transcript holds no reply and no primary call
+	 * is in flight. `"frozen"`: the transcript may be bound to the current
+	 * prompt, including while the first primary call that captured it awaits its
+	 * reply. Otherwise the newest reply is the restored one and no primary model
+	 * call has run: a resumed process builds its base prompt before tools that
+	 * register late (extension tools, MCP servers), so a rebuild may commit only
+	 * when it reproduces the prompt the transcript was sent with. A transcript
+	 * restored without a recorded digest, or switched in later, stays frozen.
 	 */
 	#implicitRebuildBinding(): "free" | "frozen" | { promptDigest: string } {
 		if (this.#lastAppliedToolSignature === undefined || this.#host.model()?.thinking?.prefixBinding !== true) {
 			return "free";
 		}
 		const latest = this.#latestReply();
-		if (latest === undefined) return "free";
+		if (latest === undefined) return this.#capturedPromptDigest === undefined ? "free" : "frozen";
 		return latest === this.#restoredTranscript?.reply ? this.#restoredTranscript : "frozen";
 	}
 
@@ -2831,7 +2938,7 @@ export class SessionTools {
 			normalized.filter(name => !mounted.has(name) && !this.#transportDemotedNames.has(name)),
 		);
 		try {
-			await this.#applyActiveToolsByName(normalized, forcePromptRefresh, signal);
+			await this.#applyActiveToolsByName(normalized, forcePromptRefresh ? "force" : "implicit", signal);
 		} catch (error) {
 			this.#runtimeSelectedToolNames = previousRuntimeSelectedToolNames;
 			throw error;
@@ -2900,12 +3007,15 @@ export class SessionTools {
 	/**
 	 * Re-resolves settings-gated tools (built-in factories, image/speech generation,
 	 * tool command mounting) against live settings: registers newly allowed tools,
-	 * unregisters disallowed ones, and reapplies the enabled set. By default the
-	 * prompt is rebuilt unconditionally (an explicit settings change). With
-	 * `refreshPrompt: false` (judge rejections, role edits) the change is applied
-	 * as an implicit one: a no-op delta returns early, and a prefix-bound
-	 * transcript keeps its prompt while the roster change rides its notices.
-	 * Unrelated selections and MCP/extension tools are preserved.
+	 * unregisters disallowed ones, and reapplies the enabled set. By default, any
+	 * registry or tool-command delta forces a single prompt rebuild (keeping mounted
+	 * command catalogs, inactive built-in provenance, and inline hints in sync),
+	 * while empty-delta reconciles use `"on-change"` so live tool metadata and
+	 * reconcile-owned prompt flags (`security.enabled`) still rebuild without
+	 * rebuilding on true no-ops. With `refreshPrompt: false` (judge rejections,
+	 * role edits) the change is applied as an implicit one: a no-op delta returns
+	 * early, and a prefix-bound transcript keeps its prompt while the roster change
+	 * rides its notices. Unrelated selections and MCP/extension tools are preserved.
 	 */
 	reconcileBuiltinTools({ refreshPrompt = true }: { refreshPrompt?: boolean } = {}): Promise<void> {
 		return this.runToolRegistryMutation(async () => {
@@ -2928,8 +3038,10 @@ export class SessionTools {
 				this.#toolCommands = delta.toolCommands;
 				if (delta.toolCommands) delta.toolCommands.decorateExecution = tool => this.#wrapToolForAcpPermission(tool);
 			}
-			if (!refreshPrompt && !toolCommandChanged && delta.added.length === 0 && delta.removed.length === 0) return;
-			await this.#applyActiveToolsByName([...enabled], refreshPrompt);
+			const hasDelta = toolCommandChanged || delta.added.length > 0 || delta.removed.length > 0;
+			if (!refreshPrompt && !hasDelta) return;
+			const refreshMode: PromptRefreshMode = !refreshPrompt ? "implicit" : hasDelta ? "force" : "on-change";
+			await this.#applyActiveToolsByName([...enabled], refreshMode);
 		});
 	}
 
@@ -2942,6 +3054,33 @@ export class SessionTools {
 		return this.runToolRegistryMutation(async () => {
 			const prepared = await this.#prepareBaseSystemPrompt();
 			if (commitIf && !commitIf()) return;
+			prepared?.commit?.();
+		});
+	}
+
+	/**
+	 * Rebuilds the base prompt after a settings change reshaped a tool its catalog
+	 * rendered (`task.steps` swaps the task parameter, `tools.maxTimeout` rewrites
+	 * bash's `timeout`), so the catalog never advertises a shape the wire no longer
+	 * has. Live tools are read against the committed {@link #promptSurface}: state
+	 * that rides notices until the next rebuild (skill and find hints, eval preludes,
+	 * session agents) keeps the prompt byte-stable. Only tools the committed catalog
+	 * rendered count, since roster changes have their own rebuilds and notices; a
+	 * prompt without the catalog never rebuilds here.
+	 */
+	refreshToolCatalog(): Promise<void> {
+		return this.runToolRegistryMutation(async () => {
+			const rendered = this.#promptToolShapes;
+			if (!rendered || this.#host.isDisposed()) return;
+			const reshaped = this.#promptSurfaceScope.run(this.#promptSurface, () => {
+				for (const [name, shape] of rendered) {
+					const tool = this.#toolRegistry.get(name);
+					if (tool && catalogEntryShape(tool) !== shape) return true;
+				}
+				return false;
+			});
+			if (!reshaped) return;
+			const prepared = await this.#prepareBaseSystemPrompt();
 			prepared?.commit?.();
 		});
 	}
@@ -3010,6 +3149,7 @@ export class SessionTools {
 				this.#promptInlineDescriptors = this.#currentInlineDescriptors();
 				this.#promptTemplate = this.#currentPromptTemplate();
 				this.#lastAppliedToolSignature = signature;
+				this.#promptToolShapes = catalogShapes(built.toolCatalog);
 				this.#recordPromptRoster(activeToolNames);
 				return true;
 			},
@@ -3048,6 +3188,7 @@ export class SessionTools {
 				if (this.#host.isDisposed() || isCurrent?.() === false) return false;
 				if (this.#baseSystemPrompt !== previousBaseSystemPrompt) return true;
 				this.#promptSurface = candidate;
+				this.#promptToolShapes = catalogShapes(built.toolCatalog);
 				this.#host.clearMemoryPromotionSnapshot();
 				this.#applyAgentSystemPrompt(this.#baseSystemPrompt);
 				invalidateToolSchemaMetadata(this.#host.agent.state.tools);
@@ -3152,7 +3293,9 @@ export class SessionTools {
 	 * the next time {@link applyActiveToolsByName} runs. Do not refactor `describeTool`
 	 * to cache per-tool strings without preserving this property.
 	 *
-	 * Inputs NOT covered: tool input schemas; memory instructions read from disk;
+	 * Inputs NOT covered: tool input schemas (a settings change that reshapes a tool
+	 * the committed catalog renders rebuilds through {@link refreshToolCatalog});
+	 * memory instructions read from disk;
 	 * and SDK-init-time closure constants in `sdk.ts` (`inlineToolDescriptors`,
 	 * `eagerTasks`, `intentField`, `mcpDiscoveryEnabled`). The
 	 * closure-captured ones cannot change at runtime regardless of skip behavior.
@@ -3195,7 +3338,8 @@ export class SessionTools {
 			.map(tool => tool.name)
 			.sort()
 			.join("\u0002");
-		return `${nameSegment}\u0003${descriptionSegment}\u0007${instructionsSegment}\u0008${mountedMCPRouteSegment}\u0009${mountedReaderSegment}`;
+		const securitySegment = surface.securityEnabled ? "1" : "0";
+		return `${nameSegment}\u0003${descriptionSegment}\u0007${instructionsSegment}\u0008${mountedMCPRouteSegment}\u0009${mountedReaderSegment}\u000a${securitySegment}`;
 	}
 
 	/**

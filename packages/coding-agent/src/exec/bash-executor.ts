@@ -40,6 +40,13 @@ import { StreamNewlineNormalizer } from "../utils/stream-newlines";
 import { TerminalGraphicsDecoder } from "../utils/terminal-graphics";
 import { appendImageLinks } from "../utils/image-temp";
 import { loadDirenvEnv } from "./direnv";
+import {
+	hasShellJobTransport,
+	shellJobController,
+	type ShellJobLaunch,
+	type PublishedShellJob,
+	type ShellJobAdmission,
+} from "./shell-job-controller";
 import { attachShellTrace } from "../tools/shell-viz";
 import { buildNonInteractiveEnv } from "./non-interactive-env";
 import { openDaemonTouch, type DaemonTouchRoute } from "../daemon/touch-client";
@@ -80,6 +87,8 @@ export interface BashExecutorOptions {
 	 * with a positive `timeout`.
 	 */
 	deadline?: ShellDeadline;
+	/** Publish units left by an embedded-shell command before returning its root status. */
+	backgroundJobs?: ShellJobLaunch;
 	onChunk?: (chunk: string) => void;
 	/**
 	 * Receives the sink's current inline view ({@link OutputSink.preview}: the
@@ -178,6 +187,7 @@ export interface BashPtyOptions {
 
 /** A command's captured output (the sink's summary, column-cap and middle-elision fields included) and how it ended. */
 export interface BashResult extends OutputSummary {
+	backgroundJobs?: readonly PublishedShellJob[];
 	exitCode: number | undefined;
 	cancelled: boolean;
 	/** True when the command was killed by its timeout deadline (not a user abort). */
@@ -395,15 +405,21 @@ function trackAbortedShell(
 /** Wait for an agent session's cancelled commands to finish native TERM→KILL escalation before exit. */
 export async function drainAbortedShells(agentSessionKey: string | undefined): Promise<void> {
 	if (!agentSessionKey) return;
-	const pending = [...(abortedShells.get(agentSessionKey) ?? [])];
+	const asyncPrefix = `${agentSessionKey}:async:`;
+	const pending: Promise<void>[] = [];
 	for (const [key, cleanups] of abortedShells) {
-		if (key.startsWith(`${agentSessionKey}:async:`)) pending.push(...cleanups);
+		if (isShellSessionOwnedBy(key, agentSessionKey) || key.startsWith(asyncPrefix)) pending.push(...cleanups);
 	}
 	await Promise.all(pending);
 }
 
 /** Keeps `shell` alive while it has live background jobs; whether it had any. */
 async function retainShellWithLiveBackgroundJobs(shell: Shell, sessionKey: string): Promise<boolean> {
+	// Observed jobs have their own pins. A shell shared with unobserved runs (e.g. `!cmd`)
+	// still needs the old retention path if one of those left an external behind.
+	const onlyObserved = () =>
+		hasShellJobTransport(shell) && !shell.heldProcesses().some(proc => proc.job === undefined);
+	if (onlyObserved()) return false;
 	let live: number;
 	try {
 		live = await shell.liveBackgroundJobCount();
@@ -416,7 +432,7 @@ async function retainShellWithLiveBackgroundJobs(shell: Shell, sessionKey: strin
 		void shell
 			.liveBackgroundJobCount()
 			.then(remaining => {
-				if (remaining > 0) return;
+				if (remaining > 0 && !onlyObserved()) return;
 				clearInterval(interval);
 				retainedShells.delete(shell);
 			})
@@ -970,10 +986,14 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 	}
 	// A fork's run settled: carry what it set into the session's shell, and keep
 	// the fork alive while background jobs it started run (dropping it kills them).
+	const launch = options?.useUserShell ? undefined : options?.backgroundJobs;
+	const controller = launch && shellJobController(launch.manager);
+	let admission: ShellJobAdmission | undefined;
+	let published: PublishedShellJob[] | undefined;
 	const settleFork = async (): Promise<{ fork?: ShellForkOutcome }> => {
 		if (!sessionBusy) return {};
 		const carried = busyShell?.adopt(executionShell) ?? false;
-		const jobs = await retainShellWithLiveBackgroundJobs(executionShell, sessionKey);
+		const jobs = launch ? !!published?.length : await retainShellWithLiveBackgroundJobs(executionShell, sessionKey);
 		return { fork: { carried, jobs } };
 	};
 	const userSignal = options?.signal;
@@ -1078,11 +1098,16 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 					...(seccompTracking && options?.ovnfs ? { PI_TOUCH_OVNFS: options.ovnfs } : {}),
 				}
 			: commandEnv;
+		if (controller && launch) {
+			admission = controller.admit(executionShell, launch);
+		}
 		const runPromise = executionShell.run(
 			{
 				command: finalCommand,
 				cwd: commandCwd,
 				env: runEnv,
+				observeJobs: admission !== undefined,
+				jobLimit: admission?.jobLimit,
 				timeoutMs: nativeTimeoutMs,
 				deadline: nativeTimeoutMs === undefined ? undefined : options?.deadline,
 				signal: runAbortController.signal,
@@ -1111,6 +1136,16 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 		if (winner.kind === "timeout" || winner.kind === "abort") {
 			acceptingChunks = false;
 			const cleanupPromise = abortShell();
+			if (controller && admission) {
+				const held = admission;
+				admission = undefined;
+				void runPromise
+					.then(
+						result => controller.discard(executionShell, result.jobs),
+						() => {},
+					)
+					.finally(() => held.release());
+			}
 			if (shellSession) {
 				unsettled = { run: runPromise, cleanup: cleanupPromise };
 			} else {
@@ -1141,6 +1176,10 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 			timeoutTimer = undefined;
 		}
 
+		if (controller && launch && admission && winner.result.jobs.length > 0) {
+			if (winner.result.cancelled || winner.result.timedOut) controller.discard(executionShell, winner.result.jobs);
+			else published = controller.publish(executionShell, winner.result.jobs, launch, admission);
+		}
 		// Handle timeout
 		if (winner.result.timedOut) {
 			const annotation = formatTimeoutNotice(options?.timeout || undefined);
@@ -1205,6 +1244,7 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 		return {
 			exitCode: winner.result.exitCode,
 			cancelled: false,
+			...(published && { backgroundJobs: published }),
 			workingDir: winner.result.workingDir,
 			...(winner.result.movedCwd ? { movedCwd: true } : {}),
 			...(winner.result.errexit ? { errexit: true } : {}),
@@ -1219,6 +1259,7 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 		resetSession = true;
 		throw err;
 	} finally {
+		admission?.release();
 		settleTrace();
 		await sink.dispose();
 		touchRoute?.close();

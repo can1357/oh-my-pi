@@ -593,20 +593,88 @@ describe("AuthStorage usage cache: provider failure policy", () => {
 		expect(usageCalls).toBe(2);
 	});
 
-	it("writes per-credential cache TTLs with ±25% jitter so refreshes decorrelate", async () => {
+	it("expires per-credential reports in the last quarter of the refresh interval so refreshes decorrelate", async () => {
 		const { store, storage } = await setup({}, [oauthRow(1, "a@example.com"), oauthRow(2, "b@example.com")]);
 		vi.spyOn(claude, "fetchUsage").mockImplementation(async params => makeReport(params.credential.email ?? ""));
+		storage.usage.setRefreshInterval(60_000);
 
+		const before = Date.now();
 		await storage.usage.reports();
 
 		// The store TTL is the 24h durable-retention floor; the jittered freshness TTL lives in the payload.
 		const freshExpiries = [...store.cache.values()].map(entry => JSON.parse(entry.value).expiresAt);
 		expect(freshExpiries.length).toBeGreaterThanOrEqual(2);
-		const now = Date.now();
+		const after = Date.now();
 		for (const expiry of freshExpiries) {
-			expect(expiry - now).toBeGreaterThan(3.5 * 60_000);
-			expect(expiry - now).toBeLessThan(6.5 * 60_000);
+			expect(expiry - before).toBeGreaterThanOrEqual(45_000);
+			expect(expiry - after).toBeLessThanOrEqual(60_000);
 		}
+	});
+
+	it("with polling off, serves the last known report and fetches only on an explicit invalidation", async () => {
+		const { store, storage } = await setup();
+		const fetchSpy = stubClaude(makeReport("a@example.com"), makeReport("a@example.com"));
+
+		expect(await storage.usage.reports()).toHaveLength(1);
+		expect(fetchSpy).toHaveBeenCalledTimes(1);
+
+		storage.usage.setRefreshInterval(null);
+		expireCachePayloads(store);
+		expect(await storage.usage.reports()).toHaveLength(1);
+		expect(fetchSpy).toHaveBeenCalledTimes(1);
+
+		await storage.usage.invalidate("anthropic");
+		expect(await storage.usage.reports()).toHaveLength(1);
+		expect(fetchSpy).toHaveBeenCalledTimes(2);
+
+		// One probe per refresh: the next stale read stays on the cache.
+		expireCachePayloads(store);
+		expect(await storage.usage.reports()).toHaveLength(1);
+		expect(fetchSpy).toHaveBeenCalledTimes(2);
+	});
+
+	it("with polling off, re-probes a report whose exhausted window has reset", async () => {
+		let now = 1_800_000_000_000;
+		vi.spyOn(Date, "now").mockImplementation(() => now);
+		const exhausted: UsageReport = {
+			...makeReport("a@example.com"),
+			limits: [
+				{
+					...claudeLimit("5h", 100),
+					status: "exhausted",
+					window: { id: "5h", label: "5 Hour", resetsAt: now + 60_000 },
+				},
+			],
+		};
+		const { store, storage } = await setup();
+		const fetchSpy = stubClaude(exhausted, makeReport("a@example.com"));
+		storage.usage.setRefreshInterval(null);
+
+		await storage.usage.invalidate("anthropic");
+		expect(used(await firstReport(storage), "anthropic:5h")).toBe(100);
+		expect(fetchSpy).toHaveBeenCalledTimes(1);
+
+		expireCachePayloads(store);
+		expect(used(await firstReport(storage), "anthropic:5h")).toBe(100);
+		expect(fetchSpy).toHaveBeenCalledTimes(1);
+
+		now += 120_000;
+		expireCachePayloads(store);
+		expect(used(await firstReport(storage), "anthropic:5h")).toBe(42);
+		expect(fetchSpy).toHaveBeenCalledTimes(2);
+	});
+
+	it("refetches a report cached under a longer interval once the interval shrinks", async () => {
+		const { storage } = await setup();
+		const fetchSpy = stubClaude(makeReport("a@example.com"));
+
+		await storage.usage.reports();
+		await storage.usage.reports();
+		expect(fetchSpy).toHaveBeenCalledTimes(1);
+
+		storage.usage.setRefreshInterval(30_000);
+		await storage.usage.reports();
+		expect(fetchSpy).toHaveBeenCalledTimes(2);
 	});
 });
 
@@ -720,7 +788,8 @@ describe("AuthStorage usage cache: header ingestion", () => {
 			expect(ingest(fiveHour, sevenDay)).toBe(true);
 		}
 
-		at(299_999);
+		// Math.random 0.5: the report expires at 87.5% of the 5 minute interval.
+		at(262_499);
 		expect(used(await firstReport(storage), "anthropic:extra")).toBe(12.34);
 		expect(fetchSpy).toHaveBeenCalledTimes(1);
 

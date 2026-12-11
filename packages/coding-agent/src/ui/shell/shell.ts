@@ -34,6 +34,7 @@ import {
 } from "@oh-my-pi/pi-tui";
 import type { InputEvent, TerminalDriverOptions } from "@oh-my-pi/pi-tui/driver/index";
 import type { MouseTracking } from "@oh-my-pi/pi-tui/driver/io";
+import { insideMultiplexer } from "@oh-my-pi/pi-tui/driver/mux/detect";
 import type { TranscriptScroll } from "@oh-my-pi/pi-tui/term/backend";
 import { staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
 import { renderBlock } from "@oh-my-pi/pi-tui/term/render";
@@ -120,6 +121,11 @@ export class Shell {
 	readonly #globalKeys: ((key: KeyEvent) => boolean)[] = [];
 	#home: UiNode | null = null;
 	#host: Host | undefined;
+	/** Bumped by every start and stop; a start whose generation moved on was cancelled by a later stop. */
+	#generation = 0;
+	/** The latest start until it settles; a stop that cancels it waits for it to hand back its late host. */
+	#starting: Promise<void> | undefined;
+	#stopping: Promise<void> | undefined;
 	#theme: Accessor<Theme> | undefined;
 
 	constructor() {
@@ -135,6 +141,7 @@ export class Shell {
 			main: () => (this.#native() ? [this.transcript.nativeNodes, nativeTail] : this.transcript.nodes),
 			dock: () => (this.#native() ? nativeDock : terminalDock),
 			layer: this.overlays.nodes,
+			coverInline: this.transcript.parked,
 		}));
 	}
 
@@ -150,6 +157,16 @@ export class Shell {
 	/** The running host (driver access, scrollback queries); undefined until started. */
 	get host(): Host | undefined {
 		return this.#host;
+	}
+
+	/**
+	 * Empty a panel slot the user is done with. A plain terminal holds a dock at the bottom in place
+	 * when it shrinks, so the panel's rows would stay blank: history replays instead when they would.
+	 * Not in a multiplexer: its history survives the clear, so a replay would duplicate it.
+	 */
+	dismissDock(name: DockSlot): void {
+		this.dock.slot(name).clear();
+		if (!insideMultiplexer(Bun.env)) this.#host?.replayHistory({ ifHeld: true });
 	}
 
 	/**
@@ -183,7 +200,21 @@ export class Shell {
 	}
 
 	/** Start rendering on the process terminal. */
-	async start(options: ShellStartOptions): Promise<void> {
+	start(options: ShellStartOptions): Promise<void> {
+		const starting = this.#start(options, ++this.#generation).finally(() => {
+			if (this.#starting === starting) this.#starting = undefined;
+		});
+		this.#starting = starting;
+		return starting;
+	}
+
+	async #start(options: ShellStartOptions, generation: number): Promise<void> {
+		// Wait out a hand-back in progress; a failed one already rejected its own stop() callers and must not
+		// block the next host. Without one, start the driver in this tick: a reply to its probe can arrive next.
+		if (this.#stopping) {
+			await this.#stopping.catch(() => {});
+			if (generation !== this.#generation) return;
+		}
 		const host = await startHost({
 			surface: this.surface,
 			theme: options.theme,
@@ -214,6 +245,8 @@ export class Shell {
 			...(options.clear ? { clear: true } : {}),
 			beforeTerminalRenderer: ensureTerminalStylesLoaded,
 		});
+		// A stop() issued while the host started must not find it installed afterwards: hand it straight back.
+		if (generation !== this.#generation) return this.#handBack(host);
 		this.#host = host;
 		this.#unwatchMouse = createRoot(dispose => {
 			effect(() => {
@@ -267,6 +300,8 @@ export class Shell {
 
 	/** Stop rendering and restore the terminal; the surface stays mounted. */
 	async stop(): Promise<void> {
+		// Cancels a start still awaiting its host; detaching stays synchronous for callers that do not await.
+		this.#generation++;
 		const host = this.#host;
 		this.#host = undefined;
 		this.#unwatchResize?.();
@@ -276,7 +311,19 @@ export class Shell {
 		this.#unwatchMouse?.();
 		this.#unwatchMouse = undefined;
 		this.transcript.attach(undefined);
-		await host?.stop();
+		const handingBack = host ? this.#handBack(host) : this.#stopping;
+		// A start cancelled above may still be starting its host and hands that host back itself; its own failure
+		// belongs to its caller.
+		await Promise.all([handingBack, this.#starting?.catch(() => {})]);
+	}
+
+	/** Stop `host`, recording the hand-back so the next start waits for the terminal. */
+	#handBack(host: Host): Promise<void> {
+		const stopping = host.stop().finally(() => {
+			if (this.#stopping === stopping) this.#stopping = undefined;
+		});
+		this.#stopping = stopping;
+		return stopping;
 	}
 
 	/** See every input event before the focused node (see {@link InputInterceptor}). Newest first; returns its removal. */

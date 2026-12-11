@@ -1,14 +1,24 @@
 import { describe, expect, it, vi } from "bun:test";
+import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { type AssistantMessage, Effort } from "@oh-my-pi/pi-ai";
 import type { TranscriptEvent } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
 import { submitInteractiveInput } from "@oh-my-pi/pi-coding-agent/main";
+import { InputController } from "@oh-my-pi/pi-coding-agent/modes/controllers/input-controller";
 import { InteractiveMode } from "@oh-my-pi/pi-coding-agent/modes/interactive-mode";
+import {
+	cfgCompactionIdleEnabled,
+	cfgCompactionIdleMethodOrder,
+	cfgCompactionIdleThresholdTokens,
+	cfgCompactionSpotlightTargetTokens,
+} from "@oh-my-pi/pi-coding-agent/session/context-settings";
+import { compactionLabel } from "@oh-my-pi/pi-coding-agent/session/compaction/labels";
 import { cfgHideThinkingBlock } from "@oh-my-pi/pi-coding-agent/session/settings";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import { paintNode, staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
 import { stripEscapes } from "@oh-my-pi/pi-tui/text/ansi";
 import { loadThemeSync } from "@oh-my-pi/pi-tui/theme/loader";
+import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 
 import { nativeShell } from "../helpers/native-shell";
 import { useModeHarness } from "../helpers/tcodingagen19";
@@ -180,7 +190,8 @@ describe("turn states", () => {
 		expect(ui.get(parentOf(line)).p.role).toBe("omp.editor.btw-ask");
 		const chip = ui.get(line.c[0]!);
 		expect(chip.p).toMatchObject({ role: "omp.composer.mode", title: "Asks a /btw side question" });
-		expect(ui.get(chip.c[0]!).p.spans).toEqual([{ s: "btwMode", t: "btw" }]);
+		expect(ui.get(chip.c[0]!).k).toBe("icon");
+		expect(ui.get(chip.c[0]!).p).toMatchObject({ name: "question" });
 		// The chip stands in for the sigil; the question stays prose.
 		expect(editor.p.decor).toEqual([{ from: 0, to: 2, s: "hide" }]);
 		expect(editor.p.lang).toBeUndefined();
@@ -188,5 +199,57 @@ describe("turn states", () => {
 		mode.updateEditorBorderColor();
 		expect(ui.get(parentOf(ui.node("editor"))).c).toHaveLength(1);
 		expect(ui.get(parentOf(line)).p.role).toBe("omp.editor");
+	});
+
+	it("shows a cancellable leading compaction chip on cold resume and model switch, and dismisses it on Backspace at offset 0", async () => {
+		const { mode, session } = harness;
+		session.sessionManager.appendMessage({ role: "user", content: "initial prompt", timestamp: 1 });
+		session.sessionManager.appendMessage(message);
+		session.agent.replaceMessages(session.buildDisplaySessionContext().messages);
+		cfgCompactionIdleEnabled.set(session.settings, true);
+		cfgCompactionIdleMethodOrder.set(session.settings, ["shake"]);
+		cfgCompactionIdleThresholdTokens.set(session.settings, 1);
+		cfgCompactionSpotlightTargetTokens.set(session.settings, 80_000);
+		session.modelRegistry.authStorage.keys.setRuntime("openai", "test-key");
+		mode.eventController.subscribeToAgent();
+		new InputController(mode).setupKeyHandlers();
+		mode.syncComposerState();
+		await using ui = await nativeShell(mode.shell);
+
+		const line = () => ui.get(parentOf(ui.node("editor")));
+		// Old resumed session (timestamp: 10) already shows the chip before any model switch.
+		expect(session.getPendingColdCompaction()).toMatchObject({
+			method: "shake",
+			reason: "idle-timeout",
+			targetTokens: 80_000,
+		});
+		const initialChip = ui.get(line().c[0]!);
+		expect(initialChip.p).toMatchObject({
+			role: "omp.composer.mode",
+			tone: "accent",
+			title: "Shake to <80k tokens on send (cold resume) · ⌫ at start or click to cancel",
+			actions: { click: "compaction.cancel" },
+		});
+		const symbols = currentTheme().symbols;
+		const cold = compactionLabel("shake", "pending", symbols, "cold-resume");
+		expect(ui.get(initialChip.c[0]!).p.spans).toEqual([{ s: "accent strong", t: `${cold} <80k` }]);
+
+		// Pressing Backspace at offset 0 cancels the pending cold-resume compaction and clears the chip.
+		mode.composer.field.handlers.onKey?.({ id: "backspace", kind: "press", raw: "\x7f" });
+		expect(session.getPendingColdCompaction()).toBeUndefined();
+		expect(line().c).toHaveLength(1);
+
+		// Switching models afterwards re-arms the chip as a model-switch compaction.
+		const other = getBundledModel("openai", "gpt-4o-mini")!;
+		await session.setModel(other);
+		await Promise.resolve();
+		expect(session.getPendingColdCompaction()).toMatchObject({
+			method: "shake",
+			reason: "model-switch",
+			targetTokens: 80_000,
+		});
+		const switchedChip = ui.get(line().c[0]!);
+		const switched = compactionLabel("shake", "pending", symbols);
+		expect(ui.get(switchedChip.c[0]!).p.spans).toEqual([{ s: "accent strong", t: `${switched} <80k` }]);
 	});
 });

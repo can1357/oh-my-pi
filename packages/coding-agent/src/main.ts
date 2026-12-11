@@ -34,6 +34,7 @@ import {
 	validateToolNames,
 } from "./cli/args";
 import { applyExtensionFlags, type ExtensionFlagSink } from "./cli/extension-flags";
+import { isSessionPathArg } from "./cli/flag-tables";
 import type * as FileProcessor from "./cli/file-processor";
 import { buildInitialMessage } from "./cli/initial-message";
 import { KeybindingsManager } from "./config/keybindings/keybindings";
@@ -48,7 +49,7 @@ import { findConfigFile } from "./config";
 import { cfgNoJudge, cfgNoSpotlight, cfgOffline } from "./config/auxiliary-model-policy";
 import { type HydrateStartupModelCaches, ModelRegistry } from "./config/model-registry";
 import { applyModelPresetOverrides, applyPresetLaunchThinkingLevel } from "./config/model-presets";
-import { formatModelSelectorValue } from "./config/model-selector";
+import { formatModelSelectorValue, MAX_THINKING_SUFFIX_OPTIONS, splitThinkingSuffix } from "./config/model-selector";
 import { registerDebugSignal } from "./debug/debug-request";
 import { type ConfiguredThinkingLevel, sanitizeDisplayWarnings } from "./utils/render-utils";
 import {
@@ -125,6 +126,7 @@ import type { ForeignSessionInfo, ForeignSessionSource, ForeignSessionStore } fr
 import {
 	findSessionContinuation,
 	type PickerListing,
+	readFamilyTree,
 	readSessionInfo,
 	resolveExplicitSessionId,
 	resolveResumeTarget,
@@ -153,6 +155,11 @@ import type { LspStartupServerInfo } from "./tools";
 import { getChangelogPath, readLastChangelogVersion, resolveStartupChangelogForDisplay } from "./utils/changelog";
 import { EventBus } from "./utils/event-bus";
 import { resolveFirstLaunchPythonEvalWarning } from "./eval/startup-warning";
+import {
+	OUTPUT_SCHEMA_MODE_REQUIRES_SCHEMA,
+	OUTPUT_SCHEMA_NO_RESULT_EXIT_CODE,
+	resolveOutputSchema,
+} from "./cli/output-schema";
 import { CliUsageError } from "./cli/usage-error";
 import type * as GcAutoCompress from "./cli/gc-auto-compress";
 import { cfgGcAutoCompress } from "./cli/gc-settings";
@@ -162,8 +169,6 @@ import { cfgPlanDefaultOnStartup, cfgPlanEnabled } from "./plan-mode/settings";
 import { cfgAdvisorEnabled } from "./advisor/settings";
 import { syncRelayInstallsOnStartup } from "./tools/browser/relay/installs";
 import { claimTerminal } from "./tools/browser/terminal-owner";
-import { cfgEvalAutoBackgroundEnabled } from "./eval/settings";
-import { cfgBashAutoBackgroundEnabled, cfgBashReapBackground } from "./exec/settings";
 import { cfgAsyncPrintWake, cfgLaunchPersist, cfgToolsApprovalMode } from "./tools/settings";
 import {
 	cfgAutocompleteMaxVisible,
@@ -241,21 +246,27 @@ async function loadSessionPicker(init?: { foreign?: boolean }): Promise<SessionP
 				await storage.deleteSessionWithArtifacts(session.path);
 				return true;
 			},
-			// Foreign import pickers list source-owned sessions: rename and pins are native-only.
+			// Foreign import pickers list source-owned sessions, every project's passed in: the rest is native-only.
 			...(init?.foreign
 				? {}
 				: {
 						renameSession: (session: SessionInfo, title: string) =>
 							SessionManager.renameSessionTitle(session.path, title, { cwd: session.cwd }),
 						setSessionPinned: (session: SessionInfo, pinned: boolean) => setSessionPinned(session.id, pinned),
+						loadFamilyTree: paths => readFamilyTree(paths, storage),
+						loadAllSessions: () => SessionManager.listAllForPicker(storage),
 					}),
-			loadAllSessions: () => SessionManager.listAllForPicker(storage),
 		});
 	};
 }
 
-export function writeStartupNotice(parsedArgs: Pick<Args, "mode">, text: string): void {
-	(parsedArgs.mode === "json" ? process.stderr : process.stdout).write(text);
+/** A startup notice goes to stdout, except where stdout carries structured output: `--mode json` and `--output-schema`. */
+export function writeStartupNotice(parsedArgs: Pick<Args, "mode" | "outputSchema">, text: string): void {
+	startupNoticeStream(parsedArgs).write(text);
+}
+
+function startupNoticeStream(parsedArgs: Pick<Args, "mode" | "outputSchema">): NodeJS.WriteStream {
+	return parsedArgs.mode === "json" || parsedArgs.outputSchema !== undefined ? process.stderr : process.stdout;
 }
 
 /** An RPC startup failing closed on a saved model exits before `ready`: deliver the reason as a stdout `notice`. */
@@ -267,8 +278,8 @@ async function writeRpcModelRestoreNotice(message: string): Promise<void> {
 	await promise;
 }
 
-/** Print a non-fatal startup warning, for launches without a UI to show it in. */
-function writeStartupWarning(warning: string): void {
+/** Print a non-fatal startup warning to stderr, for launches (and `omp render-system`) without a UI to show it in. */
+export function writeStartupWarning(warning: string): void {
 	process.stderr.write(`${chalk.yellow(`Warning: ${warning}`)}\n`);
 }
 
@@ -277,11 +288,21 @@ function exitWithError(message: string, code = 1): never {
 	process.exit(code);
 }
 
+/** A schema run's stdout is the result alone, and a picker draws on stdout: refuse it with the way out. */
+function schemaLaunchPickerError(flag: string): CliUsageError {
+	const fix =
+		flag === "--resume"
+			? "pass a session id to --resume"
+			: `import with plain \`${APP_NAME} ${flag}\` first, then pass its id to --resume`;
+	return new CliUsageError(`--output-schema cannot open the session picker; ${fix}.`);
+}
+
 /** Writes `text` dimmed and quits: startup armed long-lived handles that would keep the process alive. */
-function exitWithNotice(parsedArgs: Pick<Args, "mode">, text: string): never {
+function exitWithNotice(parsedArgs: Pick<Args, "mode" | "outputSchema">, text: string): never {
 	writeStartupNotice(parsedArgs, `${chalk.dim(text)}\n`);
 	stopStartupWatchdog();
-	process.exit(0);
+	// An --output-schema launch that ends here printed no result.
+	process.exit(parsedArgs.outputSchema !== undefined ? OUTPUT_SCHEMA_NO_RESULT_EXIT_CODE : 0);
 }
 
 function unknownErrorMessage(error: unknown): string {
@@ -310,7 +331,9 @@ async function checkForNewVersion(currentVersion: string): Promise<string | unde
 			({ version } = await getLatestRelease({ timeoutMs: 5_000, channel }));
 		}
 		return Bun.semver.order(version, currentVersion) > 0 ? version : undefined;
-	} catch {
+	} catch (error) {
+		// Offline or a refused (unsigned, forged) build: no notice, but leave a trace.
+		logger.warn("Update check failed", { error: error instanceof Error ? error.message : String(error) });
 		return undefined;
 	}
 }
@@ -916,13 +939,16 @@ type SessionPromptResult = "accepted" | "declined" | "unavailable" | "keep";
 
 type SessionPrompt = (session: SessionInfo) => Promise<SessionPromptResult>;
 
-async function promptMoveSession(session: SessionInfo): Promise<SessionPromptResult> {
+async function promptMoveSession(
+	session: SessionInfo,
+	output: NodeJS.WriteStream = process.stdout,
+): Promise<SessionPromptResult> {
 	if (!process.stdin.isTTY) return "unavailable";
 	const message = `Session's directory no longer exists (${session.cwd}). Move (re-root) it into the current directory? [Y/n] `;
 	pauseStartupWatchdog();
 	// Missing-session-directory prompt boundary; ordinary launches do not need node:readline.
 	const { createInterface } = await import("node:readline/promises");
-	const rl = createInterface({ input: process.stdin, output: process.stdout });
+	const rl = createInterface({ input: process.stdin, output });
 	try {
 		const answer = (await rl.question(message)).trim().toLowerCase();
 		return answer === "" || answer === "y" || answer === "yes" ? "accepted" : "declined";
@@ -963,12 +989,21 @@ async function exitOnSessionResolutionError<T>(fn: () => T | Promise<T>): Promis
 }
 
 function resolveForeignSessionSource(
-	parsed: Pick<Args, "continue" | "fork" | "fromClaude" | "fromCodex" | "noSession" | "resume" | "sessionId">,
+	parsed: Pick<
+		Args,
+		"continue" | "fork" | "fromClaude" | "fromCodex" | "fromAgy" | "noSession" | "resume" | "sessionId"
+	>,
 ): ForeignSessionSource | undefined {
-	if (parsed.fromClaude && parsed.fromCodex) {
-		throw new SessionResolutionError("--from-claude and --from-codex cannot be used together");
+	const requested: ForeignSessionSource[] = [];
+	if (parsed.fromClaude) requested.push("claude");
+	if (parsed.fromCodex) requested.push("codex");
+	if (parsed.fromAgy) requested.push("agy");
+	if (requested.length > 1) {
+		throw new SessionResolutionError(
+			`${requested.map(source => `--from-${source}`).join(" and ")} cannot be used together`,
+		);
 	}
-	const source = parsed.fromClaude ? "claude" : parsed.fromCodex ? "codex" : undefined;
+	const source = requested[0];
 	if (!source) return undefined;
 	if (parsed.noSession) {
 		throw new SessionResolutionError(`--from-${source} requires session persistence`);
@@ -981,13 +1016,8 @@ function resolveForeignSessionSource(
 	return source;
 }
 
-function isForeignSessionImport(parsed: Pick<Args, "fromClaude" | "fromCodex">): boolean {
-	return parsed.fromClaude === true || parsed.fromCodex === true;
-}
-
-/** A session arg naming a file rather than an id. */
-function isSessionPathArg(arg: string): boolean {
-	return arg.includes("/") || arg.includes("\\") || arg.endsWith(".jsonl");
+function isForeignSessionImport(parsed: Pick<Args, "fromClaude" | "fromCodex" | "fromAgy">): boolean {
+	return parsed.fromClaude === true || parsed.fromCodex === true || parsed.fromAgy === true;
 }
 
 const SESSION_NOT_FOUND_HINT =
@@ -1321,6 +1351,7 @@ export async function createSessionManager(
 		if (!isPath && !match) throw sessionNotFound(forkSource);
 		try {
 			return await SessionManager.forkFrom(match?.session.path ?? forkSource, cwd, sessionDir, undefined, {
+				trigger: "fork",
 				repairInterruptedTail: true,
 				sessionId,
 			});
@@ -1476,6 +1507,15 @@ export function applyResolvedSystemPromptInputs(
 }
 
 /**
+ * A missed `--model` defers to post-extension resolution unless it ends in a
+ * thinking suffix (`id:high`). A colon that is part of the id (`auto:eea`,
+ * `org/model:tag`) does not block it: an extension may register that id.
+ */
+function thinkingSuffixBlocksDeferral(selector: string): boolean {
+	return selector.includes(":") && splitThinkingSuffix(selector, -1, MAX_THINKING_SUFFIX_OPTIONS).level !== undefined;
+}
+
+/**
  * Builds startup session options from parsed CLI flags, scoped models, and resolved session lineage.
  * Non-fatal warnings go to `warn`, which an interactive launch points at its UI's startup notices.
  */
@@ -1487,6 +1527,8 @@ export async function buildSessionOptions(
 	activeSettings: Settings,
 	warn: (warning: string) => void = writeStartupWarning,
 	hydrateModelCaches: HydrateStartupModelCaches = modelRegistry.createStartupModelCacheHydrator(),
+	/** The `--output-schema` declaration, read by the caller before session resolution. */
+	outputSchema?: unknown,
 ): Promise<CreateAgentSessionOptions> {
 	const options: CreateAgentSessionOptions = {
 		cwd: parsed.cwd ?? getProjectDir(),
@@ -1529,7 +1571,7 @@ export async function buildSessionOptions(
 			discoveredOverride?.kind === "text"
 				? Promise.resolve(discoveredOverride.content)
 				: resolvePromptInput(systemPromptSource, "system prompt"),
-			resolvePromptInput(appendPromptSource, "append system prompt"),
+			resolvePromptInput(appendPromptSource, "append system prompt", { expandAtImports: true }),
 			resolvePromptInput(titleSystemPromptSource, "title system prompt"),
 			// Discovered templates arrive pre-loaded; only explicit CLI paths hit the strict file loader.
 			discoveredOverride?.kind === "template" && parsed.systemPromptTemplate === undefined
@@ -1556,7 +1598,8 @@ export async function buildSessionOptions(
 			parsed.systemPromptTemplate !== undefined ||
 			parsed.appendSystemPrompt !== undefined ||
 			parsed.tools !== undefined ||
-			parsed.noTools === true;
+			parsed.noTools === true ||
+			outputSchema !== undefined;
 		if (!forkCacheShapeChanged && header?.providerPromptCacheKey) {
 			options.providerPromptCacheKey = header.providerPromptCacheKey;
 			options.providerPromptCacheKeySource = "fork";
@@ -1597,7 +1640,7 @@ export async function buildSessionOptions(
 		} else if (resolved.error) {
 			if (
 				parsed.provider &&
-				!selector.includes(":") &&
+				!thinkingSuffixBlocksDeferral(selector) &&
 				// Provider-level knowledge: a discovery provider may hold no rows until refresh.
 				(modelRegistry.hasProvider(parsed.provider) || modelRegistry.hasProvider(parsed.provider.toLowerCase()))
 			) {
@@ -1605,7 +1648,10 @@ export async function buildSessionOptions(
 				options.modelPattern = selector.toLowerCase().startsWith(`${parsed.provider.toLowerCase()}/`)
 					? selector
 					: `${parsed.provider}/${selector}`;
-			} else if (!parsed.provider && ((resolved.configuredPatterns?.length ?? 0) > 0 || !selector.includes(":"))) {
+			} else if (
+				!parsed.provider &&
+				((resolved.configuredPatterns?.length ?? 0) > 0 || !thinkingSuffixBlocksDeferral(selector))
+			) {
 				// Extensions may still register the model: defer resolution until they load.
 				options.modelPattern = selector;
 			} else {
@@ -1711,12 +1757,18 @@ export async function buildSessionOptions(
 	} else if (parsed.tools) {
 		options.toolNames = parsed.tools;
 	}
+	if (outputSchema !== undefined) {
+		options.outputSchema = outputSchema;
+		options.outputSchemaMode = parsed.outputSchemaMode ?? "strict";
+		options.requireYieldTool = true;
+	}
 	if (parsed.noLsp) options.enableLsp = false;
 	if (parsed.noSkills) {
 		options.skills = [];
 	} else if (parsed.skills && parsed.skills.length > 0) {
 		cfgSkillsIncludeSkills.override(activeSettings, parsed.skills as string[]);
 	}
+	if (parsed.skillPaths && parsed.skillPaths.length > 0) options.skillPaths = parsed.skillPaths;
 	if (parsed.noRules) options.rules = [];
 	if (parsed.noContextFiles) options.noContextFiles = true;
 
@@ -1839,6 +1891,10 @@ export async function runRootCommand(
 		// Before session resolution, so a usage error leaves no forked/imported transcript behind.
 		validateGoalLaunch(parsedArgs, isInteractive);
 		validateRestoreLaunch(parsedArgs, isInteractive);
+		// Built-in schema flags are judged on the startup parse, as --goal and --restore are, so a bad schema exits
+		// before --fork or an import writes anything. An extension that registers the flag owns it: once extensions
+		// load, that takes the run out of schema mode (or, for the mode flag alone, back to the default mode).
+		const outputSchema = await resolveOutputSchema(parsedArgs, isInteractive, isProtocolMode);
 		// An argv prompt is settled only by the post-extension reparse; fail early only when unambiguous.
 		const autoPrintNeedsArgPrompt = autoPrint && pipedInput === undefined;
 		if (
@@ -1918,18 +1974,10 @@ export async function runRootCommand(
 			cfgOmitThinking.override(settingsInstance, false);
 		}
 		// Print, RPC and ACP callers outlive the session and use the servers a run leaves, as `nohup cmd &` does.
-		if (!isInteractive) {
-			cfgLaunchPersist.override(settingsInstance, true);
-			cfgBashReapBackground.override(settingsInstance, false);
-		}
+		if (!isInteractive) cfgLaunchPersist.override(settingsInstance, true);
 		if (parsedArgs.hideThinking) cfgHideThinkingBlock.override(settingsInstance, true);
 		if (parsedArgs.advisor) cfgAdvisorEnabled.override(settingsInstance, true);
 		if (parsedArgs.waitAsync) cfgAsyncPrintWake.override(settingsInstance, true);
-		// Without print wake, a promoted job's follow-up never arrives: keep long calls in the foreground (#20971).
-		if (!isInteractive && !isProtocolMode && !cfgAsyncPrintWake.get(settingsInstance)) {
-			cfgBashAutoBackgroundEnabled.override(settingsInstance, false);
-			cfgEvalAutoBackgroundEnabled.override(settingsInstance, false);
-		}
 		if (parsedArgs.externalThinking) cfgExternalThinking.override(settingsInstance, true);
 		if (parsedArgs.spinnerInterval !== undefined) {
 			cfgTuiSpinnerInterval.override(settingsInstance, parsedArgs.spinnerInterval);
@@ -1983,12 +2031,8 @@ export async function runRootCommand(
 		const resumedContinuations: SessionContinuation[] = [];
 		const importForeignSession = async (source: ForeignSessionSource): Promise<SessionManager> => {
 			if (isProtocolMode) throw new SessionResolutionError(`--from-${source} is not supported in ${mode} mode`);
-			const {
-				createForeignSessionStore,
-				foreignSessionInfoToSessionInfo,
-				foreignSessionSourceName,
-				persistForeignSession,
-			} = require("./session/foreign-session-import") as typeof ForeignSessionImport;
+			const { createForeignSessionStore, foreignSessionListings, foreignSessionSourceName, persistForeignSession } =
+				require("./session/foreign-session-import") as typeof ForeignSessionImport;
 			const sourceName = foreignSessionSourceName(source);
 			const store = (deps.createForeignSessionStore ?? createForeignSessionStore)(source);
 			let foreignSessions: ForeignSessionInfo[];
@@ -1998,23 +2042,19 @@ export async function runRootCommand(
 				throw new SessionResolutionError(`Failed to list ${sourceName} sessions: ${errorMessage(error)}`);
 			}
 			if (foreignSessions.length === 0) exitWithNotice(parsedArgs, `No ${sourceName} sessions found`);
+			if (outputSchema !== undefined) throw schemaLaunchPickerError(`--from-${source}`);
+			// As `--resume`: this folder's sessions, Tab for every project's (never switched to on its own, #3099).
+			const { folder, all } = foreignSessionListings(foreignSessions, cwd);
 			pauseStartupWatchdog();
 			let selected: SessionInfo | null;
 			try {
 				const selectSessionImpl = deps.selectSession ?? (await loadSessionPicker({ foreign: true }));
-				selected = await logger.time(
-					`select${sourceName}Session`,
-					selectSessionImpl,
-					foreignSessions.map(foreignSessionInfoToSessionInfo),
-					{
-						title: `Import ${sourceName} Session`,
-						scopeLabel: false,
-						showCwd: true,
-						allowDelete: false,
-						allowGlobalScope: false,
-						historySearch: false,
-					},
-				);
+				selected = await logger.time(`select${sourceName}Session`, selectSessionImpl, folder, {
+					title: `Import ${sourceName} Session`,
+					allSessions: { sessions: all },
+					allowDelete: false,
+					historySearch: false,
+				});
 			} finally {
 				resumeStartupWatchdog();
 			}
@@ -2044,7 +2084,9 @@ export async function runRootCommand(
 						parsedArgs,
 						cwd,
 						settingsInstance,
-						isProtocolMode ? keepSessionInPlace : promptMoveSession,
+						isProtocolMode
+							? keepSessionInPlace
+							: session => promptMoveSession(session, startupNoticeStream(parsedArgs)),
 						{
 							nativeFlagOwnership: "preliminary",
 							onSessionContinuation: continuation => resumedContinuations.push(continuation),
@@ -2104,6 +2146,7 @@ export async function runRootCommand(
 				);
 				if (preloadedAllSessions.sessions.length === 0) exitWithNotice(parsedArgs, "No sessions found");
 			}
+			if (outputSchema !== undefined) throw schemaLaunchPickerError("--resume");
 			pauseStartupWatchdog();
 			const selectSessionImpl = deps.selectSession ?? (await loadSessionPicker());
 			const picked = await logger.time("selectSession", selectSessionImpl, folder.sessions, {
@@ -2174,6 +2217,7 @@ export async function runRootCommand(
 				settingsInstance,
 				startupWarning,
 				hydrateLaunchModelCaches,
+				outputSchema,
 			);
 			return Object.assign(options, {
 				authStorage,
@@ -2182,7 +2226,11 @@ export async function runRootCommand(
 				allowSessionModelFallback: isInteractive,
 				settingsApproval: isInteractive,
 				tuiTranscript: isInteractive,
+				backgroundLifecycle: isInteractive ? "interactive" : "externalHost",
+				waitShellJobs: parsedArgs.waitAsync === true && !isInteractive && !isProtocolMode,
+				printMode: !isInteractive && !isProtocolMode,
 				autoTitle: isInteractive,
+				showsTitle: isProtocolMode,
 				deferHintCompression: isInteractive,
 				settings: settingsInstance,
 				telemetry: startupTelemetry,
@@ -2308,6 +2356,20 @@ export async function runRootCommand(
 			},
 		};
 		const initialArgs = applyExtensionFlags(extensionFlagSink, rawArgs) ?? parsedArgs;
+		{
+			const ownedFlags = extensionFlagSink.getFlags();
+			if (ownedFlags.has("output-schema")) {
+				// Without the schema the built-in mode flag has nothing to qualify, as on a launch without extensions.
+				if (initialArgs.outputSchemaMode !== undefined && !ownedFlags.has("output-schema-mode")) {
+					throw new CliUsageError(OUTPUT_SCHEMA_MODE_REQUIRES_SCHEMA);
+				}
+				delete sessionOptions.outputSchema;
+				delete sessionOptions.outputSchemaMode;
+				delete sessionOptions.requireYieldTool;
+			} else if (ownedFlags.has("output-schema-mode") && sessionOptions.outputSchema !== undefined) {
+				sessionOptions.outputSchemaMode = "strict";
+			}
+		}
 		normalizeContinueSessionArgs(initialArgs, rawArgs);
 		await exitOnSessionResolutionError(() => validateSessionPersistenceArgs(initialArgs));
 		if (parsedArgs.trustedExtensions?.length) assertTrustedExtensionsLoaded(extensionsResult.errors);
@@ -2691,6 +2753,8 @@ export async function runRootCommand(
 				planYolo: parsedArgs.planYolo,
 				mcpManager,
 				deadline: sessionOptions.deadline,
+				outputSchema: sessionOptions.outputSchema,
+				outputSchemaMode: sessionOptions.outputSchemaMode,
 			});
 			if ($env.PI_TIMING) logger.printTimings("print batch complete, including prompts");
 			await disposeSessionQuietly(session);

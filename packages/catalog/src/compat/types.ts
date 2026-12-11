@@ -174,6 +174,8 @@ export interface CompiledDiscovery {
 	trailingMarkers: string[];
 	/** Markers stripped only for proxy-reference recovery, never canonical coalescing. */
 	referenceOnlyTrailingMarkers: string[];
+	/** The reference-only markers the frontier chart folds into the model they serve. */
+	frontierTrailingMarkers: string[];
 	/** Provider → reviewed base ids the generator projects `-pro` reasoning aliases from. */
 	proReasoningAliases: Record<string, string[]>;
 	/** Providers swept for stale generated pro aliases during regeneration. */

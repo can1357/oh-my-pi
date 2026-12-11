@@ -2,6 +2,16 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Aligned the trend charts in each row of the stats overview, including tiles without a hint ([#22432](https://github.com/can1357/oh-my-pi/pull/22432) by [@sincerefly](https://github.com/sincerefly)).
+
+## [19.4.10] - 2026-12-09
+
+### Fixed
+
+- Fixed an issue where local artifact checkouts with many symlinks or symlink loops could cause `omp stats` to use excessive resources or omit project usage during full syncs and live updates ([#22304](https://github.com/can1357/oh-my-pi/pull/22304) by [@koeria](https://github.com/koeria)).
+
 ## [19.4.1] - 2026-12-01
 
 ### Fixed

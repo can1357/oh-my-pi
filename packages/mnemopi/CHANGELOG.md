@@ -2,6 +2,22 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed vector-only recall dropping relevant memories for Qwen3 and Harrier embedders, whose cosine scores run below the fixed 0.65 floor; the floor is now 0.5 for those models and configurable via `MNEMOPI_DENSE_MIN_COSINE` or `embeddings.denseMinCosine` ([#21805](https://github.com/can1357/oh-my-pi/issues/21805)).
+
+## [19.4.10] - 2026-12-09
+
+### Fixed
+
+- Fixed slow local embeddings for short recall queries, reducing automatic recall timeouts that caused fallback to keyword-only results ([#22355](https://github.com/can1357/oh-my-pi/issues/22355)).
+
+## [19.4.8] - 2026-12-07
+
+### Fixed
+
+- Fixed terminal freezes of up to a minute when recalling or saving memories. The memory graph now limits links per memory and gradually trims excess links from existing memories during normal use ([#22061](https://github.com/can1357/oh-my-pi/issues/22061)).
+
 ## [19.4.4] - 2026-12-04
 
 ### Fixed

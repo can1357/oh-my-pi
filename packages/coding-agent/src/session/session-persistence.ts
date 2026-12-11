@@ -10,9 +10,10 @@ import {
 	isImageDataUrl,
 } from "./blob-store";
 import type { FileEntry } from "./session-entries";
+import { SHAKE_DELTA_TYPE } from "./compaction/types";
 
-const MAX_PERSIST_CHARS = 500_000;
-const TRUNCATION_NOTICE = "\n\n[Session persistence truncated large content]";
+export const MAX_PERSIST_CHARS = 500_000;
+export const TRUNCATION_NOTICE = "\n\n[Session persistence truncated large content]";
 /** Minimum base64 length to externalize to blob store (skip tiny inline images) */
 const BLOB_EXTERNALIZE_THRESHOLD = 1024;
 const TEXT_CONTENT_KEY = "content";
@@ -23,16 +24,18 @@ const TEXT_CONTENT_KEY = "content";
  *  corrupts the base64 the provider decodes on resume. */
 const SNAPCOMPACT_FRAMES_KEY = "frames";
 
-function truncateString(value: string, maxLength: number): string {
-	if (value.length <= maxLength) return value;
-	let truncated = value.slice(0, maxLength);
-	if (truncated.length > 0) {
-		const last = truncated.charCodeAt(truncated.length - 1);
-		if (last >= 0xd800 && last <= 0xdbff) {
-			truncated = truncated.slice(0, -1);
-		}
-	}
-	return truncated;
+/** First unavailable UTF-16 offset when generic text is clipped, preserving surrogate pairs. */
+export function persistedPrefixLength(value: string): number {
+	if (value.length <= MAX_PERSIST_CHARS) return value.length;
+	const limit = MAX_PERSIST_CHARS - TRUNCATION_NOTICE.length;
+	const last = value.charCodeAt(limit - 1);
+	return last >= 0xd800 && last <= 0xdbff ? limit - 1 : limit;
+}
+
+/** Exact on-disk form of a generic unsigned text field, including surrogate-safe clipping. */
+export function persistedText(value: string): string {
+	if (value.length <= MAX_PERSIST_CHARS) return value;
+	return `${value.slice(0, persistedPrefixLength(value))}${TRUNCATION_NOTICE}`;
 }
 
 /** Detect strings damaged by an older persistence pass so loaders can migrate them safely. */
@@ -213,6 +216,65 @@ function snapcompactArchiveNeedsRewrite(archive: Record<string, unknown>): boole
 	return isRecord(view) && isRecord(view.archive) && snapcompactArchiveNeedsRewrite(view.archive);
 }
 
+function isEncryptedOpenAiCompactionItem(value: unknown): value is Record<string, unknown> {
+	return (
+		isRecord(value) &&
+		(value.type === "compaction" || value.type === "compaction_summary") &&
+		isNonEmptyString(value.encrypted_content)
+	);
+}
+
+function persistOpenAiRemoteCompaction(state: Record<string, unknown>, blobStore: BlobStore): Record<string, unknown> {
+	const compactionItem = state.compactionItem;
+	const history = state.replacementHistory;
+	const keepCompactionItem = isEncryptedOpenAiCompactionItem(compactionItem);
+	if (!keepCompactionItem && !Array.isArray(history)) {
+		return truncateForPersistence(state, blobStore, "openaiRemoteCompaction") as Record<string, unknown>;
+	}
+
+	const ordinary = { ...state };
+	if (keepCompactionItem) delete ordinary.compactionItem;
+	if (Array.isArray(history)) delete ordinary.replacementHistory;
+	const persisted = truncateForPersistence(ordinary, blobStore, "openaiRemoteCompaction") as Record<string, unknown>;
+	let persistedHistory = history;
+	if (Array.isArray(history)) {
+		let changed: unknown[] | undefined;
+		for (let i = 0; i < history.length; i++) {
+			const item = history[i];
+			const next = isEncryptedOpenAiCompactionItem(item)
+				? item
+				: truncateForPersistence(item, blobStore, "replacementHistory");
+			if (next === item) continue;
+			changed ??= history.slice();
+			changed[i] = next;
+		}
+		persistedHistory = changed ?? history;
+	}
+	if (persisted === ordinary && persistedHistory === history) return state;
+	// `ordinary` is a private projection, so neither assignment mutates the live state.
+	if (keepCompactionItem) persisted.compactionItem = compactionItem;
+	if (Array.isArray(history)) persisted.replacementHistory = persistedHistory;
+	return persisted;
+}
+
+function persistEntryForPersistence(entry: FileEntry, blobStore: BlobStore): FileEntry {
+	if (
+		entry.type !== "compaction" ||
+		!isRecord(entry.preserveData) ||
+		!isRecord(entry.preserveData.openaiRemoteCompaction)
+	) {
+		return truncateForPersistence(entry, blobStore) as FileEntry;
+	}
+	const state = entry.preserveData.openaiRemoteCompaction;
+	const preserveData = { ...entry.preserveData };
+	delete preserveData.openaiRemoteCompaction;
+	const ordinary = { ...entry, preserveData };
+	const persisted = truncateForPersistence(ordinary, blobStore) as typeof ordinary;
+	const persistedState = persistOpenAiRemoteCompaction(state, blobStore);
+	if (persisted === ordinary && persistedState === state) return entry;
+	return { ...persisted, preserveData: { ...persisted.preserveData, openaiRemoteCompaction: persistedState } };
+}
+
 /**
  * Recursively truncate large strings in an object for session persistence.
  * - Truncates oversized string fields (key-agnostic), except signed/encrypted
@@ -305,8 +367,7 @@ function truncateForPersistence(obj: unknown, blobStore: BlobStore, key?: string
 			if (key === "thinkingSignature" || key === "thoughtSignature" || key === "textSignature") {
 				return obj;
 			}
-			const limit = Math.max(0, MAX_PERSIST_CHARS - TRUNCATION_NOTICE.length);
-			return `${truncateString(obj, limit)}${TRUNCATION_NOTICE}`;
+			return persistedText(obj);
 		}
 		return obj;
 	}
@@ -611,12 +672,13 @@ function stripSpilledMcpStructuredContent(entry: FileEntry): FileEntry {
 }
 
 export function prepareEntryForPersistence(entry: FileEntry, blobStore: BlobStore): FileEntry {
+	if (entry.type === "custom" && entry.customType === SHAKE_DELTA_TYPE) return entry;
 	const projected = externalizeCursorHistoryRecords(
 		stripSpilledMcpStructuredContent(stripReplayedReasoningSignatures(entry)),
 		blobStore,
 	);
 	try {
-		return truncateForPersistence(projected, blobStore) as FileEntry;
+		return persistEntryForPersistence(projected, blobStore);
 	} catch (error) {
 		// The walk probes fields such as `data` and `type` with `in` and plain
 		// reads, so it also reaches non-enumerable and inherited accessors that
@@ -634,7 +696,7 @@ export function prepareEntryForPersistence(entry: FileEntry, blobStore: BlobStor
 		}
 		if (json === undefined) throw error;
 		try {
-			return truncateForPersistence(JSON.parse(json), blobStore) as FileEntry;
+			return persistEntryForPersistence(JSON.parse(json), blobStore);
 		} catch {
 			// A cause the clone does not remove (blob I/O) fails again: keep the
 			// first error so the logged cause stays stable.

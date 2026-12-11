@@ -157,6 +157,7 @@ The automatic paths are intentionally different:
    - Short-tier trade-off (deliberate): the fallback delay counts from the moment the turn settles while the cache lifetime counts from the request send, so with the default 300s delay an idle summary after a 5-minute entry always runs on an expired cache and pays a cold full-prefix read. This is accepted so a short break never triggers compaction; shorter `compaction.idleTimeoutSeconds` values (minimum 60s) can still land inside the entry's lifetime.
    - While the pass rewrites history, prompts, turn-starting custom messages, IRC wakes and background-result deliveries wait for it to finish and then run on the compacted context.
    - Uses `reason: "idle"` and does not auto-continue afterward.
+   - Methods that do not need a warm prefix (`spotlight`, `shake`, `smolscan`, `snapcompact`) run before a returning user's next submission, not on the timer. Switching models also checks these methods at the next user submission without waiting for the idle timeout. The idle threshold still applies; switching back before submitting cancels the switch trigger.
 
 ### Payload-rejection guard
 
@@ -184,14 +185,17 @@ Explicit compaction modes and focused instructions retain their existing behavio
   A context reset clears the visible notebook. Each replacement is limited to
   **16,384 UTF-8 bytes**; oversized writes fail without replacing the notes.
 - `new_context` requests rollover at the next safe tool-loop boundary. Rollover
-  retains complete recent tool-call/result units and the notebook without calling
-  a summarization model. Near the automatic threshold, the model receives a
-  once-per-window reminder to save its working state.
+  retains complete recent tool-call/result units, the notebook, and the latest
+  request with its user interjections without calling a summarization model.
+  Near the automatic threshold, the model receives a once-per-window reminder
+  to save its working state.
 - `read` and `grep` can recover original messages and tool outputs through
   `history://current/full`. The text includes stable entry IDs and window
   boundaries. Shared selectors work, for example
   `history://current/full:1-200` and `history://current/full:raw:1-200`.
-  Queries, fragments, trailing slashes, and additional path components are rejected.
+  `?detail=`, `?budget=` and `?turns=` read the branch as a `history://<id>`
+  transcript, compacted turns included. A fragment, a trailing slash after
+  `full`, and additional path components are rejected.
   A model that refuses its own reasoning quoted back as text (Claude) gets the
   view without assistant reasoning.
 - The full-history route is bound to the calling session's current branch. It
@@ -216,11 +220,13 @@ store.[^experimental-context-history]
 
 ### Shake method
 
-Including `shake` in `compaction.methodOrder` performs an inline, local reduction instead of calling a summarization model. It replaces eligible tool results and large fenced/XML blocks with recoverable `local://N.log` spill references, using a protected recent-token window and minimum-savings threshold. Automatic shake emits the normal auto-compaction events with `action: "shake"`.
+Including `shake` in `compaction.methodOrder` performs an inline, local reduction instead of calling a summarization model. It replaces eligible tool results and large fenced/XML blocks with recoverable `local://N.log` spill references and drops older reasoning blocks (their text goes to the same spill), using a protected recent-token window and minimum-savings threshold. Reasoning the current provider still replays natively is kept, as with `/shake thinking`. Automatic shake emits the normal auto-compaction events with `action: "shake"`.
 
 Threshold, incomplete-output, and overflow recovery advance to the next configured method when shake cannot reclaim enough context to get below the recovery band; this prevents repeated no-op shake loops. Idle shake does not use that fallback because the idle timer rechecks usage before running again. Manual `/shake` is a separate, more aggressive command that can target all eligible history.
 
-`/shake thinking` removes reasoning blocks and hidden notes that quote interrupted reasoning from the active branch. It preserves blocks the current provider still replays natively and reports them as kept. Even without a shake, models that reject quoted reasoning do not receive those notes when resuming a session.
+Manual and automatic shakes append edits to the current branch. Future model requests replay those edits, including after a restart. The transcript keeps the original messages and shows a compaction divider; a fork from before the divider keeps its original context. This is context reduction, not deletion from the session file.
+
+`/shake thinking` excludes reasoning blocks and hidden notes that quote interrupted reasoning from the model context. It preserves blocks the current provider still replays natively and reports them as kept. Even without a shake, models that reject quoted reasoning do not receive those notes when resuming a session.
 
 ### Snapcompact method
 
@@ -231,6 +237,7 @@ Including `snapcompact` in `compaction.methodOrder` replaces the LLM summarizati
 - The snapcompact archive persists under `CompactionEntry.preserveData.snapcompact` as bounded source text plus rendered frames. On each context rebuild it is reconstructed into ordered compaction blocks: plain text at the oldest edge, an imaged middle, then plain text at the newest edge. Beside those blocks, the rebuild keeps the user-written prompts of the summarized span as one plain text block in its own `retainedPrompts` field, newest first under `compaction.v2RetainedMessageBudget`; the converter sends it after the summary and before the blocks, and a text-only reader swaps the archive for its text view while keeping that field. The block is rendered through `prompts/system/retained-prompts.md`, which says the prompts are earlier user instructions and warns when the first prompt was cut or older ones were left out, so an overflowing frame archive cannot drop them; a prompt the text edges also show can appear twice. The entry's `summary` is just the short resume lead-in plus the usual file-operation list.
 - Later compactions re-render from that bounded source text (`Archive.text`), not by carrying old PNGs forward blindly. `maxFrames` now defaults to `MAX_FRAMES_DEFAULT` (80) and acts only as an upper limit; when the imaged middle is large it foveates internally (HQ/LQ/HQ), while both chronological edges stay verbatim text.
 - No model, API key, or network is involved, so snapcompact is also safe for overflow recovery. It requires a vision-capable current model (`model.input` includes `"image"`); otherwise automatic maintenance skips it and advances to the next configured method. Manual `/compact` honors the method order unless custom instructions are given (those imply a directed LLM summary).
+- A model whose catalog rule is `snapcompact-text-archive` (DeepSeek V4.1 Flash) still compacts with snapcompact, but reads the archive's kept text in place of its frames, as a model without image input does (at most 60% of its threshold, the middle dropped past that). An archive with frames but without kept text (written before `Archive.text`, or by an extension) keeps its frames for it, since its text would be the edges alone. Its own pass charges each frame the text it holds rather than its image price, and judges the result by that text. Other images it is sent stay images.
 - Rationale: the shape table comes from the snapcompact 200k-token evals in `packages/snapcompact`, where bitmap frames preserved QA recall at lower billed-token cost than raw text for vision-capable models.
 
 The archive is sized from the room under the compaction trigger, not from the window. The plan gives the frames half of what the resolved threshold (the active model's `compaction.modelThresholds` entry applied) leaves after the system prompt, tools, kept recent turns (counted as the trigger counts them, without opaque reasoning replay signatures), the archive's text and, for a pre-prompt pass, the pending prompt, keeps the whole compacted context plus that prompt within 60% of the threshold, and never goes past what fits the window; it always allows at least one frame (a text-only archive when the discarded text fits the text edges), so when even that leaves no room it only logs a warning and renders one frame. Each frame is charged the shape's own price for the active model when the model's catalog `image-tokenization` rule is `verified` against provider billing, and otherwise that price or `FRAME_TOKEN_ESTIMATE` (5,024), whichever is higher. The 80-frame default, the deployment's catalog `image-count-budget`, and the frame payload budget (`frameDataBytesBudget`: half the deployment's catalog `inline-image-byte-budget`, 60 MB on the official Anthropic endpoint, 12 MB on the Codex backend, else 3,000,000 bytes; sized from a per-shape frame estimate) cap the result whatever the room. Every context rebuild attaches the archive at the active model's frame payload budget, and every request drops the oldest archive frames past the request model's budget, so a model switch to a host with a smaller budget never sends the larger archive. 60% is a sizing target, not a guarantee: a render that lands above it or over the frame payload budget is re-rendered with the oldest frames dropped, at most twice, at the frame count estimated to fit both (`frames × budget / payload` for bytes), and a one-frame archive cannot shrink further. The result is then judged by the path that asked for it: a render still over the byte budget or the window is rejected/skipped rather than committed as an unusable prompt; a threshold pass whose result (plus its pending prompt) is above the 80% recovery band moves to the next configured method with a warning notice, or, when no later method other than `shake` can run, keeps that result with a warning notice as long as it still fits the window with the pending prompt; overflow and incomplete recovery retry the turn and need only the window fit, and manual `/compact` keeps only its reduction and window-fit checks.
@@ -554,7 +561,7 @@ Defined in `packages/coding-agent/src/session/context-settings.ts`:
 - `compaction.thresholdPercent` = `-1` and `compaction.thresholdTokens` = `-1`; a positive fixed token limit takes precedence over percentage, and otherwise the reserve-based threshold is used: the window less its reserve, at most `DEFAULT_THRESHOLD_CEILING_TOKENS` (690,000), so 1M-class windows compact at 690K.
 - `compaction.modelThresholds` = `{}`; `provider/model-id` or `provider/…*` prefix → a token base the threshold policy scales in place of the window (dropping a global `thresholdTokens`), a fixed trigger (`"f90000"`), or a percentage replacing both thresholds, while that model is active. Editable from the `/models` Roles view (`k`). See [Settings](./settings.md#context-compaction-and-memory).
 - `task.agentCompactionThresholdOverrides` = `{}`; exact-name task/eval agent → token count (`90000`) or percentage (`"80%"`) replacing both thresholds for that agent only. See [Settings](./settings.md#context-compaction-and-memory).
-- `compaction.idleEnabled` = `false`
+- `compaction.idleEnabled` = `true`
 - `compaction.idleThresholdTokens` = `200000`
 - `compaction.idleTimeoutSeconds` = `300` (fallback unless a confirmed 1h prompt-cache entry sets the timing)
 - `compaction.supersedeReads` = `true`

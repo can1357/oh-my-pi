@@ -1,6 +1,7 @@
 import { formatBytes, formatDuration } from "@oh-my-pi/pi-utils";
 import type { CapturedHttpErrorResponse } from "../utils/http-inspector";
 import { AbortError } from "./abort";
+import { isHtmlErrorBody, summarizeHtmlErrorBody } from "./html-body";
 import { networkFailureMessage } from "./network-cause";
 
 /** Prefix on errors raised when an Anthropic SSE stream envelope is malformed. */
@@ -177,27 +178,35 @@ export class AnthropicApiError extends ProviderHttpError {
 			reader.releaseLock();
 		}
 
-		const detail = bodyChunks.join("").trim() || "status code (no body)";
+		const rawDetail = bodyChunks.join("").trim();
+		const contentType = response.headers.get("content-type");
+		let detail = rawDetail || "status code (no body)";
 		let code: string | undefined;
-		try {
-			const parsed: unknown = JSON.parse(detail);
-			if (parsed && typeof parsed === "object" && "error" in parsed) {
-				const err = parsed.error;
-				if (err && typeof err === "object") {
-					if (
-						"details" in err &&
-						err.details &&
-						typeof err.details === "object" &&
-						"error_code" in err.details &&
-						typeof err.details.error_code === "string"
-					) {
-						code = err.details.error_code;
-					} else if ("type" in err && typeof err.type === "string") {
-						code = err.type;
+		if (rawDetail) {
+			try {
+				const parsed: unknown = JSON.parse(detail);
+				if (parsed && typeof parsed === "object" && "error" in parsed) {
+					const err = parsed.error;
+					if (err && typeof err === "object") {
+						if (
+							"details" in err &&
+							err.details &&
+							typeof err.details === "object" &&
+							"error_code" in err.details &&
+							typeof err.details.error_code === "string"
+						) {
+							code = err.details.error_code;
+						} else if ("type" in err && typeof err.type === "string") {
+							code = err.type;
+						}
 					}
 				}
+			} catch {
+				if (isHtmlErrorBody(rawDetail, contentType)) {
+					detail = summarizeHtmlErrorBody(rawDetail, response.status, contentType) ?? rawDetail;
+				}
 			}
-		} catch {}
+		}
 		return new AnthropicApiError(response.status, `${response.status} ${detail}`, response.headers, { code });
 	}
 }

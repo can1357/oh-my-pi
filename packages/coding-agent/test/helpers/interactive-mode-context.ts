@@ -62,6 +62,7 @@ import type {
 	WorkingKind,
 } from "@oh-my-pi/pi-coding-agent/modes/types";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { RequestMonitor } from "@oh-my-pi/pi-coding-agent/session/request-trace";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { ServedModelTracker } from "@oh-my-pi/pi-coding-agent/session/transcript/served-model-marker";
 import { getAssistantMessageLinkTargets } from "../../src/session/transcript/link-targets";
@@ -139,6 +140,7 @@ export function createSessionStub(
 		isCompacting: false,
 		isAborting: false,
 		isRetrying: false,
+		isRetryRequestInFlight: false,
 		hasPostPromptWork: false,
 		queuedMessageCount: 0,
 		isTtsrAbortPending: false,
@@ -178,9 +180,13 @@ export function createSessionStub(
 		isRunActive: false,
 		wakeSources: undefined,
 		waitForRunEnd: async () => {},
+		settleInFlightMessagePersistence: async () => {},
 		getAsyncJobSnapshot: () => null,
+		requests: new RequestMonitor(),
 		subscribe: vi.fn(() => () => {}),
 		onSyncEnd: vi.fn(() => () => {}),
+		subscribeRunState: vi.fn(() => () => {}),
+		onBeforeSessionSwitchHooks: vi.fn(() => () => {}),
 	} satisfies SessionOverrides;
 	if (overrides) layer(stub, overrides);
 	return stub as unknown as AgentSession;
@@ -317,6 +323,7 @@ export function createInteractiveModeContext(overrides: ContextOverrides = {}): 
 		editorAreaDialogOpen: vi.fn(() => editorAreaDialog !== undefined && !editorAreaDialog.closed),
 		closeLinkBrowser: vi.fn(),
 		syncComposerShape: vi.fn(),
+		syncComposerState: vi.fn(),
 		syncExtensionLinks: vi.fn(),
 		rerenderInLinkBrowser: vi.fn(),
 		redrawTranscriptBlocks: vi.fn(),
@@ -468,6 +475,7 @@ export function createInteractiveModeContext(overrides: ContextOverrides = {}): 
 		shutdownRequested: false,
 		rebuildChatFromMessages: vi.fn(),
 		renderInitialMessages: vi.fn(async () => {}),
+		parkView: vi.fn(),
 		updatePendingMessagesDisplay: vi.fn(),
 		updateEditorBorderColor: vi.fn(),
 		syncIdleMaintenanceView: vi.fn(),

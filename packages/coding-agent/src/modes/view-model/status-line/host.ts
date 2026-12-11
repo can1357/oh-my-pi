@@ -65,6 +65,8 @@ export interface PromptCacheStatus {
 	touchedAt: number;
 	/** Lifetime after the last touch; undefined when the provider never expires the entry. */
 	ttlMs?: number;
+	/** When the entry lapses: its lifetime after the last touch, or later while a keepalive holds it. Undefined with `ttlMs`. */
+	expiresAt?: number;
 	/** Prompt tokens of the request that wrote or last read the entry: what a warm cache serves. */
 	cachedTokens: number;
 	/** Estimated prompt tokens of the next request. */
@@ -126,6 +128,7 @@ export interface StatusLineSession {
 			/** Portion of `cost` carried by completed subagent task results. */
 			subagentCost?: number;
 		};
+		getAssistantCacheStatistics(): { input: number; cacheRead: number; cacheWrite: number };
 	};
 	modelRegistry: {
 		isUsingSubscription(model: Model): boolean;
@@ -163,6 +166,8 @@ export interface StatusLineHost<TSession extends StatusLineSession = StatusLineS
 	getSessionSettingsRevision(session: TSession): number;
 	goalStatusInFooter(session: TSession): boolean;
 	activeAccount(session: TSession, provider: string): StatusAccountIdentity | undefined;
+	/** Usage refresh interval in milliseconds (`usage.refreshInterval`); `null` when polling is off. */
+	usageRefreshIntervalMs(): number | null;
 	canFetchUsageReports(session: TSession): boolean;
 	fetchUsageReports(session: TSession, signal: AbortSignal): Promise<unknown>;
 	resolveActiveRepo(cwd: string): ActiveRepoContext | null;

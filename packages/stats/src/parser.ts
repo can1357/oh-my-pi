@@ -1073,23 +1073,64 @@ export function isCompressScratchPath(relativePath: string): boolean {
 }
 
 /**
+ * Directories a transcript walk never descends into. `local/**` holds a
+ * session's `local://` artifacts — agents stage whole checkouts there, with
+ * thousands of pnpm workspace symlinks and symlink loops — and `node_modules`
+ * is likewise never a transcript home.
+ */
+const TRANSCRIPT_WALK_SKIP_DIRS = new Set(["local", "node_modules"]);
+
+/**
+ * Whether `relativePath` (from the sessions root) is a transcript the full scan
+ * ignores: a compress scratch copy or anything inside a `local/` artifact tree
+ * or `node_modules`. Live ingest applies the same rule, so a transcript copied
+ * under `local/` never counts there while a fresh full scan skips it.
+ */
+export function isExcludedTranscriptPath(relativePath: string): boolean {
+	return (
+		isCompressScratchPath(relativePath) ||
+		relativePath.split(/[\\/]/).some(part => TRANSCRIPT_WALK_SKIP_DIRS.has(part))
+	);
+}
+
+/**
  * List all session files in a folder, excluding copies inside
  * `omp gc --compress` scratch directories.
+ *
+ * Walks manually rather than `readdir(..., { recursive: true })`: recursive
+ * readdir follows directory symlinks on both Node and Bun (verified on Node 22
+ * and Bun 1.4 — a symlink loop makes the walk never terminate), so a `local://`
+ * artifact checkout with pnpm workspace links under a session dir turned the
+ * stats sync into an unbounded walk that accumulated entries until the process
+ * was OOM-killed (oh-my-pi#22253). Symlinks are skipped instead (a symlinked
+ * transcript was never listed: its dirent is not a file) and
+ * artifact/`node_modules` trees are never entered; valid transcript branches are
+ * not depth-capped, since `task.maxRecursionDepth: -1` allows unlimited nesting.
  */
 export async function listSessionFiles(folderPath: string): Promise<string[]> {
-	try {
-		const entries = await fs.readdir(folderPath, { recursive: true, withFileTypes: true });
-		return entries
-			.filter(
-				e =>
-					e.isFile() &&
-					e.name.endsWith(".jsonl") &&
-					!isCompressScratchPath(path.relative(folderPath, e.parentPath)),
-			)
-			.map(e => path.join(e.parentPath, e.name));
-	} catch {
-		return [];
+	const files: string[] = [];
+	const pending: string[] = [folderPath];
+	for (let dir = pending.pop(); dir !== undefined; dir = pending.pop()) {
+		let dirents: nodeFs.Dirent[];
+		try {
+			dirents = await fs.readdir(dir, { withFileTypes: true });
+		} catch {
+			continue;
+		}
+		for (const entry of dirents) {
+			// A symlink dirent is neither a file nor a directory, so links are never followed.
+			if (entry.isFile()) {
+				if (entry.name.endsWith(".jsonl")) files.push(path.join(dir, entry.name));
+				continue;
+			}
+			if (!entry.isDirectory()) continue;
+			if (TRANSCRIPT_WALK_SKIP_DIRS.has(entry.name)) continue;
+			const child = path.join(dir, entry.name);
+			if (isCompressScratchPath(path.relative(folderPath, child))) continue;
+			pending.push(child);
+		}
 	}
+	return files;
 }
 
 /**

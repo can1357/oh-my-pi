@@ -29,7 +29,7 @@ describe.skipIf(Bun.env.PI_PYTHON_INTEGRATION !== "1")("python eval workflow hel
 	afterEach(() => disposeAllKernelSessions());
 
 	it("log and phase emit status events", async () => {
-		using tempDir = TempDir.createSync("@eval-workflow-status-");
+		using tempDir = TempDir.createSync("eval-workflow-status-");
 		const { result } = await runPython(tempDir, ["log('hello'); phase('Scan')"]);
 		const events = result.displayOutputs.flatMap(output => (output.type === "status" ? [output.event] : []));
 		expect(events.find(e => e.op === "log")?.message).toBe("hello");
@@ -37,7 +37,7 @@ describe.skipIf(Bun.env.PI_PYTHON_INTEGRATION !== "1")("python eval workflow hel
 	});
 
 	it("local:// helpers resolve under the injected root", async () => {
-		using tempDir = TempDir.createSync("@eval-workflow-local-roots-");
+		using tempDir = TempDir.createSync("eval-workflow-local-roots-");
 		const { result, root } = await runPython(tempDir, [
 			"p = write('local://notes/merge-map.md', 'hello')",
 			"print('WROTE', str(p))",
@@ -53,7 +53,7 @@ describe.skipIf(Bun.env.PI_PYTHON_INTEGRATION !== "1")("python eval workflow hel
 	});
 
 	it("read() returns a spill's full text from the local:// root", async () => {
-		using tempDir = TempDir.createSync("@eval-workflow-spill-");
+		using tempDir = TempDir.createSync("eval-workflow-spill-");
 		await Bun.write(path.join(tempDir.path(), "local", "12.log"), `${"v".repeat(14_430)}\nsecond\nthird\n`);
 		const { result } = await runPython(tempDir, [
 			"print('LEN', len(read('local://12.log')))",

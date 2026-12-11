@@ -198,7 +198,10 @@ function modelSeg(input: SegInput): SegView {
 	const pieces: LookPiece[] = [];
 	if (thinking.length > 0 && compact) {
 		const resolved = facts.autoThinking ? facts.autoResolvedLevel : undefined;
-		pieces.push({ ...thinking[0], lead: true, space: resolved ? "none" : "after" });
+		// `thinkingPieces` marks a pinned level `space: "none"` for the separate
+		// suffix; here the icon leads the model name, so it — and the auto marker
+		// beside it — keep the usual separator instead of touching.
+		pieces.push({ ...thinking[0], lead: true, space: "after" });
 		if (resolved) {
 			pieces.push({
 				icon: resolved === "off" ? "status.disabled" : `thinking.${resolved}`,
@@ -360,6 +363,9 @@ function pathSeg(input: SegInput): SegView {
 	const opts = input.options.path ?? {};
 	const strip = opts.stripWorkPrefix !== false;
 	const max = opts.maxLength ?? 40;
+	const truncate = opts.truncate === "end" ? "end" : "start";
+	// The head is cut in terminal cells, like every other width-bound label here.
+	const clamp = truncate === "end" ? (text: string, max: number) => truncateToWidth(text, max) : clampStart;
 	const href = pathToFileURL(facts.cwd).href;
 	const s = "statusLinePath";
 	if (strip && facts.worktree) {
@@ -370,23 +376,23 @@ function pathSeg(input: SegInput): SegView {
 			pathSpans(label),
 			[
 				{ icon: "worktree", s },
-				{ t: clampStart(label, max), s, href },
+				{ t: clamp(label, max), s, href },
 			],
 			"worktree",
 		);
-		return { ...out, look: { ...out.look, truncate: "start" } };
+		return { ...out, look: { ...out.look, truncate } };
 	}
 	const shown = displayCwd(facts.cwd, { home: facts.home, strip, abbreviate: opts.abbreviate !== false });
 	const repo = facts.activeRepoRoot !== undefined ? ` ↳ ${facts.activeRepoRoot}` : "";
-	const spans = pathSpans(opts.maxLength !== undefined ? clampStart(shown.text, opts.maxLength) : shown.text);
+	const spans = pathSpans(opts.maxLength !== undefined ? clamp(shown.text, opts.maxLength) : shown.text);
 	if (repo) spans.push(span(repo, "statusLinePath dim"));
 	const pieces: LookPiece[] = [
 		{ icon: shown.scratch && strip ? "scratchFolder" : "folder", s },
-		{ t: clampStart(shown.text, max), s, href },
+		{ t: clamp(shown.text, max), s, href },
 	];
 	if (repo) pieces.push({ t: repo, s });
 	const out = view(input, spans, pieces, shown.scratch && strip ? "scratch-folder" : "folder");
-	return { ...out, look: { ...out.look, truncate: "start" } };
+	return { ...out, look: { ...out.look, truncate } };
 }
 
 function gitSeg(input: SegInput): SegView | null {
@@ -781,8 +787,11 @@ export function segmentView(
 		case "cache_write":
 			return statSeg(input, usage.cacheWrite, "cache", "statusLineOutput");
 		case "cache_hit": {
-			if (!usage.cacheRead) return null;
-			const rate = `${((usage.cacheRead / (usage.cacheRead + usage.cacheWrite + usage.input)) * 100).toFixed(2)}%`;
+			const cache = usage.agentCache ?? usage;
+			if (!cache.cacheRead) return null;
+			const denominator = cache.cacheRead + cache.cacheWrite + cache.input;
+			if (!denominator) return null;
+			const rate = `${((cache.cacheRead / denominator) * 100).toFixed(2)}%`;
 			return view(
 				input,
 				[span(rate, "statusLineSpend")],
