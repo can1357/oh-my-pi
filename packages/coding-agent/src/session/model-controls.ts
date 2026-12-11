@@ -25,6 +25,7 @@ import {
 	filterAvailableModelsByDisabledPatterns,
 	filterAvailableModelsByEnabledPatterns,
 	findScopedModelIndex,
+	formatModelString,
 	formatModelStringWithRouting,
 	getModelMatchPreferences,
 	pickDefaultAvailableModel,
@@ -32,6 +33,7 @@ import {
 	resolveImplicitDefaultRole,
 	resolveModelOverride,
 	resolveModelRoleValue,
+	resolveDisabledModelKeys,
 } from "../config/model-resolver";
 import {
 	type FastServiceTier,
@@ -399,8 +401,10 @@ export class ModelControls {
 		const offline = cfgOffline.get(settings);
 		const provider = this.#model?.provider;
 		const disabled = disabledProviderIds(settings);
+		const disabledModels = resolveDisabledModelKeys(modelRegistry.getAvailable(), disabledModelPatterns(settings));
 		const models = modelRegistry.getAvailable().filter(model => {
 			if (disabled.has(model.provider) || (offline && model.provider !== provider)) return false;
+			if (disabledModels.has(formatModelString(model))) return false;
 			const ceiling = this.thinkingLevelCeilingFor(model);
 			return ceiling === undefined || modelSupportsEffortCeiling(model, ceiling);
 		});

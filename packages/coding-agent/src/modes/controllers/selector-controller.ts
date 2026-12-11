@@ -30,7 +30,13 @@ import {
 	roleModelCandidates,
 	saveModelPreset,
 } from "../../config/model-presets";
-import { resolveAdvisorRoleSelection, resolveModelOverride, resolveModelRoleValue } from "../../config/model-resolver";
+import {
+	disabledModelPatterns,
+	filterAvailableModelsByDisabledPatterns,
+	resolveAdvisorRoleSelection,
+	resolveModelOverride,
+	resolveModelRoleValue,
+} from "../../config/model-resolver";
 import { modelsAreEqual, routedModelsAreEqual } from "@oh-my-pi/pi-catalog/models";
 import { formatModelSelectorValue } from "../../config/model-selector";
 import { getRoleInfo } from "../../config/model-roles";
@@ -627,11 +633,18 @@ export class SelectorController {
 			// (NOT the first live advisor, which may be a named advisor from another scope).
 			const advisorRoleSel = resolveAdvisorRoleSelection(
 				this.ctx.settings,
-				this.ctx.session.modelRegistry.getAvailable(),
+				filterAvailableModelsByDisabledPatterns(
+					this.ctx.session.modelRegistry.getAvailable(),
+					disabledModelPatterns(this.ctx.settings),
+				),
 			);
 			const defaultAdvisorModel = advisorRoleSel?.model;
 			const deps: AdvisorConfigDeps = {
-				getAvailableModels: () => this.ctx.session.modelRegistry.getAvailable(),
+				getAvailableModels: () =>
+					filterAvailableModelsByDisabledPatterns(
+						this.ctx.session.modelRegistry.getAvailable(),
+						disabledModelPatterns(this.ctx.settings),
+					),
 				resolveModel: selector =>
 					resolveModelOverride([selector], this.ctx.session.modelRegistry, this.ctx.settings).model,
 				mruOrder: createModelBrowserSource(this.ctx.settings).mruOrder,
