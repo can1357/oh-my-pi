@@ -1717,6 +1717,10 @@ export function resolveModelRoleValue(
 	for (const [patternIndex, effectivePattern] of effectivePatterns.entries()) {
 		const resolved = matchPatternWithContext(effectivePattern, availableModels, preferenceContext);
 		if (resolved.model) {
+			if (options?.settings && modelIsDisabled(resolved.model, options.settings)) {
+				warning ??= `Model "${formatModelString(resolved.model)}" is disabled by disabledModels`;
+				continue;
+			}
 			return toResolvedRoleValue(resolved.model, resolved, patternIndex);
 		}
 		if (!warning && resolved.warning) {
@@ -1869,11 +1873,12 @@ export function resolveModelOverride(
 		const exact = (selector: string) => {
 			// Some real ids end in a level-shaped segment, so the literal id wins over a suffix split.
 			const literal = find(selector);
-			if (literal) return { model: literal, explicitThinkingLevel: false };
+			if (literal && !(settings && modelIsDisabled(literal, settings)))
+				return { model: literal, explicitThinkingLevel: false };
 			const { base, level } = splitThinkingSuffix(selector, -1, MAX_THINKING_SUFFIX_OPTIONS);
 			if (!level) return undefined;
 			const model = find(base);
-			if (!model) return undefined;
+			if (!model || (settings && modelIsDisabled(model, settings))) return undefined;
 			return {
 				model,
 				thinkingLevel:
@@ -1889,7 +1894,8 @@ export function resolveModelOverride(
 			const routing = splitUpstreamRouting(selector);
 			const routed = routing ? exact(routing.base) : undefined;
 			if (routing && routed && supportsUpstreamRouting(routed.model)) {
-				return { ...routed, model: applyUpstreamRouting(routed.model, routing.upstream) };
+				const routedModel = applyUpstreamRouting(routed.model, routing.upstream);
+				if (!(settings && modelIsDisabled(routedModel, settings))) return { ...routed, model: routedModel };
 			}
 		}
 		return { explicitThinkingLevel: false };
@@ -1906,6 +1912,10 @@ export function resolveModelOverride(
 			settings,
 			matchPreferences,
 		});
+		if (model && settings && modelIsDisabled(model, settings)) {
+			warning ??= `Model "${formatModelString(model)}" is disabled by disabledModels`;
+			continue;
+		}
 		if (model) {
 			return { model, thinkingLevel, explicitThinkingLevel, warning: patternWarning };
 		}
@@ -1979,9 +1989,11 @@ export function resolveRoutedModelSelector(
 export function resolveSessionModelSelector(
 	modelRegistry: ModelRegistry,
 	selector: string,
+	settings?: Settings,
 ): { model: Model<Api>; thinkingLevel?: ConfiguredThinkingLevel } | undefined {
 	const resolved = resolveRoutedModelSelector(modelRegistry, selector);
 	if (!resolved) return undefined;
+	if (settings && modelIsDisabled(resolved.model, settings)) return undefined;
 	// A runner kind such as web/exa (`search`, api `web-search`) has no chat transport:
 	// mapOptionsForApi throws on its api at the session's next turn.
 	const kind = modelKind(resolved.model);
@@ -2264,6 +2276,11 @@ export async function resolveModelScope(
 /** `disabledModels` patterns resolved for the current path scope; empty turns the denylist off. */
 export function disabledModelPatterns(settings?: Settings): readonly string[] {
 	return settings ? cfgDisabledModels.get(settings) : [];
+}
+
+/** Whether `model` itself (including a synthesized variant) is denied by `disabledModels` in `settings`. */
+export function modelIsDisabled(model: Model<Api>, settings?: Settings): boolean {
+	return resolveDisabledModelKeys([model], disabledModelPatterns(settings)).has(formatModelString(model));
 }
 
 /** Whether a scope pattern is a glob (matches through the glob matchers, not exact/fuzzy). */

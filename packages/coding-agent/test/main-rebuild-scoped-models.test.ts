@@ -161,6 +161,28 @@ describe("watchScopedModelSettings", () => {
 		await watch(session, registry, settings, () => cfgDisabledModels.set(settings, ["prov/a"]));
 		expect(ids(session)).toEqual(["b"]);
 	});
+
+	it("filters synthesized variants denied by pattern out of the startup scope", async () => {
+		const settings = Settings.isolated({
+			enabledModels: ["openrouter/vendor/model:nitro"],
+			disabledModels: ["openrouter/*:nitro"],
+		});
+		const base = buildModel({
+			id: "vendor/model",
+			name: "vendor/model",
+			api: "openai-completions",
+			provider: "openrouter",
+			baseUrl: "https://example.com",
+			reasoning: false,
+			input: ["text"],
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			contextWindow: 128_000,
+			maxTokens: 8_192,
+		});
+		const registry = new FakeRegistry([base]);
+		const scoped = await resolveScopedModels(parseArgs([]), registry, settings);
+		expect(scoped).toEqual([]);
+	});
 });
 
 describe("rebuilding the scope once more models are available", () => {

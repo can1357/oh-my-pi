@@ -59,6 +59,7 @@ import {
 	formatModelString,
 	formatModelStringWithRouting,
 	getModelMatchPreferences,
+	modelIsDisabled,
 	modelSelectorProviderHint,
 	resolveCliModel,
 	resolveConfiguredModelPatterns,
@@ -1183,8 +1184,7 @@ async function resolveScope(
 		getModelMatchPreferences(activeSettings),
 		activeSettings,
 	);
-	const disabled = resolveDisabledModelKeys(modelRegistry.getAvailable(), disabledModelPatterns(activeSettings));
-	return disabled.size === 0 ? scoped : scoped.filter(entry => !disabled.has(formatModelString(entry.model)));
+	return scoped.filter(entry => !modelIsDisabled(entry.model, activeSettings));
 }
 
 /**

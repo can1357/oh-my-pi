@@ -1574,6 +1574,20 @@ describe("disabledModels filtering", () => {
 		expect(result.disabledModel).toBe("openrouter/vendor/model:nitro");
 		expect(result.error).toContain("disabledModels");
 	});
+
+	test("resolveModelOverride refuses a disabled model with a diagnostic warning", () => {
+		const settings = Settings.isolated({ disabledModels: [SONNET] });
+		const resolved = resolveModelOverride([SONNET], lookup(mockModels), settings);
+		expect(resolved.model).toBeUndefined();
+		expect(resolved.warning).toContain("disabledModels");
+	});
+
+	test("resolveModelRoleValue refuses a disabled model with a diagnostic warning", () => {
+		const settings = Settings.isolated({ disabledModels: [SONNET] });
+		const resolved = resolveModelRoleValue(SONNET, mockModels, { settings });
+		expect(resolved.model).toBeUndefined();
+		expect(resolved.warning).toContain("disabledModels");
+	});
 });
 
 describe("effort-tier variant aliases", () => {

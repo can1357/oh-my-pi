@@ -153,6 +153,11 @@ import {
 	resolveContextPromotionConfiguredTarget,
 	resolveRoleModelFull,
 } from "./role-models";
+import {
+	disabledModelPatterns,
+	filterAvailableModelsByDisabledPatterns,
+	modelIsDisabled,
+} from "../config/model-resolver";
 import type { BuildSessionContextOptions, SessionContext } from "./session-context";
 import {
 	buildSessionContext,
@@ -4638,13 +4643,17 @@ export class SessionMaintenance {
 		contextWindow: number,
 		signal?: AbortSignal,
 	): Promise<Model | undefined> {
-		const availableModels = this.#host.modelRegistry.getAvailable();
+		const availableModels = filterAvailableModelsByDisabledPatterns(
+			this.#host.modelRegistry.getAvailable(),
+			disabledModelPatterns(this.#host.settings),
+		);
 		if (availableModels.length === 0) return undefined;
 
 		const configured = resolveContextPromotionConfiguredTarget(currentModel, availableModels);
 		// Judge the window this session would actually run the target with.
 		const candidate = configured && this.#host.modelRegistry.fitContextWindow(configured, this.#host.settings);
 		if (!candidate) return undefined;
+		if (modelIsDisabled(candidate, this.#host.settings)) return undefined;
 		if (modelsAreEqual(candidate, currentModel)) return undefined;
 		if (candidate.contextWindow == null || candidate.contextWindow <= contextWindow) return undefined;
 		// A larger window only helps when the target reads this same context. One
@@ -4686,6 +4695,7 @@ export class SessionMaintenance {
 
 		const addCandidate = (model: Model | undefined): void => {
 			if (!model || offlineBlocked(model)) return;
+			if (modelIsDisabled(model, settings)) return;
 			const key = `${model.provider}/${model.id}`;
 			if (seen.has(key)) return;
 			seen.add(key);
