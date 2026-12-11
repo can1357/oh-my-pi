@@ -1356,7 +1356,7 @@ describe("selective commit flow", () => {
 		expect(await repo.git("show", "HEAD:notes.txt")).toBe(edit([18]));
 	});
 
-	it("says which paths a grep without a path did not search", async () => {
+	it("searches every unread path when a grep names no path", async () => {
 		const repo = await emptyRepo();
 		await repo.seed({ "a.ts": "export const a = 1;\n" });
 		await repo.edit({ "a.ts": "export const a = 2; // marker\n" });
@@ -1364,12 +1364,8 @@ describe("selective commit flow", () => {
 		const draft = await repo.draft();
 		draft.drop({ path: "a.ts" });
 
-		// The recorded file is searched; the unread one is named as left out until a path asks for it.
-		expect(await draft.take({ grep: "marker" })).toContain(
-			"Not searched: 1 unread path(s) under Unrecorded; name a path or glob to search them.",
-		);
-		expect(paths(draft)).toEqual(["a.ts"]);
-		expect(await draft.take({ path: "notes.txt", grep: "marker" })).not.toContain("Not searched");
+		// A pathless grep reads the unread notes.txt first, so both changed files match and are selected.
+		expect(await draft.take({ grep: "marker" })).toBe("Selected 2 change line(s).");
 		expect(paths(draft)).toEqual(["a.ts", "notes.txt"]);
 	});
 
