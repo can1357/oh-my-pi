@@ -13,8 +13,7 @@
 
 ### Fixed
 
-- Fixed raw SSE diagnostics keeping large decoded stream chunks in memory through short captured lines.
-
+- Fixed raw SSE diagnostics keeping large decoded stream chunks in memory through short captured lines and event names ([#22612](https://github.com/can1357/oh-my-pi/pull/22612) by [@brendangreenley](https://github.com/brendangreenley)).
 - `/ultrafast` and a configured `ultrafast` tier now fall back to Fast on models such as GPT-6.3 Astra. `/ultrafast` reports the fallback instead of saying Ultrafast is enabled.
 - rejected `/fast` and `/ultrafast` commands now fail instead of reporting success to ACP hosts
 - Removed `KEY=value` environment-assignment guessing from pasted secret detection; pasting now flags only known credential patterns, connection-URL passwords, and standalone high-entropy tokens.
