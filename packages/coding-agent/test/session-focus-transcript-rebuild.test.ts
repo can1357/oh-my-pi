@@ -1304,7 +1304,7 @@ describe("advisor.syncEnd across a focus rebuild", () => {
 		expect(ctx.streamingMessage).toBeUndefined();
 	});
 
-	it("turns a draft a rebuild drew folded back into the reply when its rewrite fails, drawn once", async () => {
+	it("turns a draft kept folded across a focus round-trip back into the reply when its rewrite fails, drawn once", async () => {
 		const draft = reply("DRAFT_REPLY", 2);
 		const main = makeSession([user("ship it?", 1)], true);
 		const { ctx, focus } = createFixture(main);
@@ -1315,7 +1315,7 @@ describe("advisor.syncEnd across a focus rebuild", () => {
 		main.notifySyncEnd({ phase: "revising", replacedDraft: draft });
 		await ctx.eventController.runSerialized(async () => {});
 
-		// Away and back mid-rewrite: the rebuild draws the draft folded, as the session's transcript has it.
+		// Away and back mid-rewrite: the view comes back with the draft still folded, as the session's transcript has it.
 		main.setMessages([user("ship it?", 1), { ...draft, replacedDraft: true } as AgentMessage]);
 		await focus.focusAgent("Worker");
 		await focus.unfocus();
@@ -1339,6 +1339,39 @@ describe("advisor.syncEnd across a focus rebuild", () => {
 		// In the rebuilt row, ahead of the failed rewrite.
 		expect(shown.indexOf("DRAFT_REPLY")).toBeLessThan(shown.indexOf("HALF_REWRITE"));
 		// Its replayed end finished the row: nothing is left streaming for a later reply to displace.
+		expect(ctx.streaming).toBeUndefined();
+	});
+
+	it("turns a draft folded while the view was away back into the reply when its rewrite fails, drawn once", async () => {
+		const draft = reply("DRAFT_REPLY", 2);
+		const main = makeSession([user("ship it?", 1)], true);
+		const { ctx, focus } = createFixture(main);
+		await ctx.renderInitialMessages();
+		Object.defineProperty(ctx, "session", { configurable: true, get: () => main.session });
+		ctx.eventController.subscribeToAgent();
+
+		// The review asks for a rewrite while a subagent is shown: only the return draws the folded draft.
+		await focus.focusAgent("Worker");
+		main.notifySyncEnd({ phase: "revising", replacedDraft: draft });
+		main.setMessages([user("ship it?", 1), { ...draft, replacedDraft: true } as AgentMessage]);
+		await focus.unfocus();
+		expect(rendered(ctx)).toContain("Draft replaced after review");
+		expect(rendered(ctx)).not.toContain("DRAFT_REPLY");
+
+		await main.emit({ type: "message_start", message: reply("", 3) });
+		await main.emit({
+			type: "message_end",
+			message: reply("HALF_REWRITE", 3, { stopReason: "error", errorMessage: "rewrite failed" }),
+		});
+		main.notifySyncEnd({ phase: undefined });
+		await ctx.eventController.runSerialized(async () => {});
+		await main.emit({ type: "message_start", message: reply("", 2) });
+		await main.emit({ type: "message_end", message: { ...draft } });
+
+		const shown = rendered(ctx);
+		expect(shown).not.toContain("Draft replaced after review");
+		expect(count(ctx, "DRAFT_REPLY")).toBe(1);
+		expect(shown.indexOf("DRAFT_REPLY")).toBeLessThan(shown.indexOf("HALF_REWRITE"));
 		expect(ctx.streaming).toBeUndefined();
 	});
 
