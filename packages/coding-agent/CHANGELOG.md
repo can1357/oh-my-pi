@@ -69,6 +69,18 @@
 - Syntax highlighting no longer freezes the UI on large Git diffs.
 - `/force` reports when the current model cannot force a tool (including Claude Opus 5.5 and Sonnet 5.5), and eager todos use a reminder instead of claiming a forced call ([#22468](https://github.com/can1357/oh-my-pi/issues/22468)).
 - On Windows, headed managed Chromium (`headed: true`) opens a visible desktop window instead of a hidden one ([#22459](https://github.com/can1357/oh-my-pi/issues/22459))
+- Template and shell interpolations like `${a}-${b}` in chat text stay text instead of rendering as LaTeX math
+- Fixed UI hitches before every model request and context estimate while browser tools are enabled: the judge gate no longer re-resolves the judge role each time
+- Fixed UI hitches when resolving models for judges, job widgets and side requests
+- Fixed UI hitches during repeated model selection, and freezes while syncing extension providers to worker sessions
+- Clicking a step of a background job's command that redirects into a file (`cmd > build.log 2>&1`) shows that file's output live in the jobs sheet instead of "No output yet"
+- Fixed UI hitches when checking long conversations and tool output for secrets
+- Fixed UI hitches when Spotlight shapes tool output in long sessions
+- Fixed multi-second UI freezes when resuming long sessions with background agents
+- Fixed UI freezes when another omp process holds the judgment answer cache locked
+- Fixed UI freezes while syntax-highlighting large Git diffs
+- Fixed UI freezes when opening large sessions
+- Thinking blocks no longer show while streaming when the hide thinking blocks setting is on ([#22414](https://github.com/can1357/oh-my-pi/issues/22414))
 
 ## [19.4.11] - 2026-12-10
 
