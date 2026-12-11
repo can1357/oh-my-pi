@@ -141,6 +141,19 @@ describe("per-model dense cosine floor (#21805)", () => {
 		expect(voice).not.toContain("relevant");
 	});
 
+	it("constructor plumbing: embeddings.denseMinCosine reaches recall through Mnemopi options", async () => {
+		using db = closing(new Database(":memory:"));
+		initBeam(db);
+		const beam = beamState(db, "test-session");
+		seedBand(db, beam, OLD_MODEL);
+		const provider = async function* embed(texts: readonly string[]) {
+			yield texts.map(() => [1, 0]);
+		};
+		using memory = closing(new Mnemopi({ db, embeddings: { model: OLD_MODEL, provider, denseMinCosine: 0.4 } }));
+		const results = await memory.recall("xylophone", 5);
+		expect(results.map(result => result.id)).toContain("relevant");
+	});
+
 	it("the embeddings.denseMinCosine override beats the family default", async () => {
 		const raised = await bandRecall(HARRIER, 0.7);
 		expect(raised.linear).not.toContain("relevant");
