@@ -37,7 +37,7 @@ it("publishes the children of a promoted command before reporting its exit", asy
 		expect(parent.status).toBe("completed");
 		expect(parent.resultText).toContain(`proc://${child.id}`);
 		expect(child.id).not.toBe(id);
-		expect(child.holdsRun).toBe(false); // Even a finite shell child does not hold a headless final answer.
+		expect(child.holdsRun).toBe(true); // A finite shell child holds the headless run until its result is delivered (#22422).
 	} finally {
 		manager.cancelAll();
 		await manager.dispose();

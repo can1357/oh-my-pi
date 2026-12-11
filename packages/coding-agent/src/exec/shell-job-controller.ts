@@ -99,11 +99,12 @@ export function shellJobNotice(jobs: readonly PublishedShellJob[], interactive: 
 	const now = Date.now();
 	return prompt
 		.render(bashPromoted, {
-			jobs: jobs.map(({ id, label, pid, streams, deadlineAt }) => ({
+			jobs: jobs.map(({ id, label, pid, streams, deadlineAt, observeOnly }) => ({
 				id,
 				label: sanitizeText(label),
 				pid,
 				streams,
+				observeOnly,
 				deadlineText:
 					deadlineAt === undefined
 						? "no deadline"
