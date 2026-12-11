@@ -9,7 +9,6 @@ import { renderDemotedThinking } from "../dialect/demotion";
 import { ThinkingFenceStripper } from "../dialect/thinking-fence-strip";
 import * as AIError from "../error";
 import type {
-	Api,
 	AssistantMessage,
 	Context,
 	FetchImpl,
@@ -49,7 +48,7 @@ import type {
 } from "./google-types";
 import { transformMessages } from "./transform-messages";
 import { NON_VISION_IMAGE_PLACEHOLDER } from "./vision-guard";
-import { assertStreamSucceeded, failStream, finishStream } from "./assistant-stream";
+import { assertStreamSucceeded, createInitialAssistantMessage, failStream, finishStream } from "./assistant-stream";
 
 export type {
 	Content,
@@ -1149,23 +1148,7 @@ function streamGoogleGenAIOnce<T extends "google-generative-ai" | "google-vertex
 		const startTime = performance.now();
 		let firstTokenTime: number | undefined;
 
-		const output: AssistantMessage = {
-			role: "assistant",
-			content: [],
-			api: api as Api,
-			provider: model.provider,
-			model: model.id,
-			usage: {
-				input: 0,
-				output: 0,
-				cacheRead: 0,
-				cacheWrite: 0,
-				totalTokens: 0,
-				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-			},
-			stopReason: "stop",
-			timestamp: Date.now(),
-		};
+		const output: AssistantMessage = createInitialAssistantMessage(api, model.provider, model.id);
 		let rawRequestDump: RawHttpRequestDump | undefined;
 		let skipOuterProviderRetry = false;
 

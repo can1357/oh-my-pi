@@ -40,8 +40,8 @@ import * as AIError from "../error";
 import { jsonSchemaToTypeScript } from "../utils/schema/typescript";
 import { parseToolCallArguments } from "../utils/tool-call-arguments";
 import { isUnresolvedBlobRef, UNRESOLVED_BLOB_IMAGE_PLACEHOLDER } from "../utils/blob-ref";
+import { createInitialAssistantMessage } from "./assistant-stream";
 import type {
-	Api,
 	AssistantMessage,
 	Context,
 	CursorExecFrameContext,
@@ -806,27 +806,6 @@ function decodeLogData(value: unknown, context?: "mcpCallArgs" | "mcpArgMap"): u
 	return decoded;
 }
 
-/** The assistant message one response of a Cursor run fills. */
-function createCursorOutput(model: Model<"cursor-agent">, timestamp: number): AssistantMessage {
-	return {
-		role: "assistant",
-		content: [],
-		api: "cursor-agent" as Api,
-		provider: model.provider,
-		model: model.id,
-		usage: {
-			input: 0,
-			output: 0,
-			cacheRead: 0,
-			cacheWrite: 0,
-			totalTokens: 0,
-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-		},
-		stopReason: "stop",
-		timestamp,
-	};
-}
-
 function streamCursorWithWireMode(
 	model: Model<"cursor-agent">,
 	context: Context,
@@ -849,7 +828,9 @@ function streamCursorWithWireMode(
 		let startTime = timing?.startTime ?? performance.now();
 		let firstTokenTime = retryContext?.firstTokenTime;
 
-		let output = retryContext?.output ?? createCursorOutput(model, timing?.timestamp ?? Date.now());
+		let output =
+			retryContext?.output ??
+			createInitialAssistantMessage("cursor-agent", model.provider, model.id, timing?.timestamp);
 
 		// Declared outside the `try` because BOTH exits must drain it: an exec handler decoded from the last chunk can
 		// still be running when the transport fails, and the error path finalizes the synthesized call just like the
@@ -1476,7 +1457,7 @@ function streamCursorWithWireMode(
 						return false;
 					}
 					({ context, options, stream } = resumption);
-					output = createCursorOutput(model, Date.now());
+					output = createInitialAssistantMessage("cursor-agent", model.provider, model.id);
 					startTime = performance.now();
 					firstTokenTime = undefined;
 					stream.push({ type: "start", partial: output });

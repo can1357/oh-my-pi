@@ -42,7 +42,7 @@ import { appendRetryAfterHint, getRetryAfterMsFromHeaders } from "../utils/retry
 import { notifyProviderRetry, waitForRetry } from "../utils/retry-wait";
 import { normalizeSchemaForGoogle, toolWireSchema } from "../utils/schema";
 import { parseToolCallArguments } from "../utils/tool-call-arguments";
-import { applyFinalizeResult } from "./assistant-stream";
+import { applyFinalizeResult, createInitialAssistantMessage } from "./assistant-stream";
 import {
 	type GoogleSharedStreamOptions,
 	isValidThoughtSignature,
@@ -565,26 +565,6 @@ type OpenStep =
 	| { kind: "text"; contentIndex: number; block: TextContent }
 	| { kind: "call"; contentIndex: number; block: ToolCallBlock };
 
-function createOutput(model: Model<"google-interactions">): AssistantMessage {
-	return {
-		role: "assistant",
-		content: [],
-		api: model.api,
-		provider: model.provider,
-		model: model.id,
-		usage: {
-			input: 0,
-			output: 0,
-			cacheRead: 0,
-			cacheWrite: 0,
-			totalTokens: 0,
-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-		},
-		stopReason: "stop",
-		timestamp: Date.now(),
-	};
-}
-
 function mapStatus(status: string | undefined, output: AssistantMessage): AssistantMessage["stopReason"] {
 	switch (status) {
 		case "requires_action":
@@ -803,7 +783,7 @@ const streamGoogleInteractionsOnce = (
 	void (async () => {
 		const startTime = performance.now();
 		let firstTokenTime: number | undefined;
-		const output = createOutput(model);
+		const output = createInitialAssistantMessage(model.api, model.provider, model.id);
 		let rawRequestDump: RawHttpRequestDump | undefined;
 		let transportOwnedStatus = false;
 		let transportRetriedStatus = false;

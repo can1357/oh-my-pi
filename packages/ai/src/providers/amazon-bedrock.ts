@@ -21,7 +21,6 @@ import * as AIError from "../error";
 import { parseToolCallArguments } from "../utils/tool-call-arguments";
 import { resolveAwsBearerToken } from "../registry/aws";
 import type {
-	Api,
 	AssistantMessage,
 	CacheRetention,
 	Context,
@@ -60,6 +59,7 @@ import { supportsBedrockConverseCompaction } from "./anthropic-compaction";
 import { isAnthropicNarrationSignature } from "./anthropic-signature";
 import type { MessageCreateParams, MessageCreateParamsStreaming, RawMessageStreamEvent } from "./anthropic-wire";
 import { parseAnthropicInputTransformations, THINKING_BINDING_CONTROLS_BETA } from "./anthropic-wire";
+import { createInitialAssistantMessage } from "./assistant-stream";
 import { fitBedrockAnthropicPayload } from "./bedrock-anthropic";
 import { isBedrockRequestMetadataValue } from "./bedrock-request-metadata";
 import { transformMessages } from "./transform-messages";
@@ -888,23 +888,11 @@ export const streamBedrock: StreamFunction<"bedrock-converse-stream"> = (
 		const startTime = performance.now();
 		let firstTokenTime: number | undefined;
 
-		const output: AssistantMessage = {
-			role: "assistant",
-			content: [],
-			api: "bedrock-converse-stream" as Api,
-			provider: model.provider,
-			model: model.id,
-			usage: {
-				input: 0,
-				output: 0,
-				cacheRead: 0,
-				cacheWrite: 0,
-				totalTokens: 0,
-				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-			},
-			stopReason: "stop",
-			timestamp: Date.now(),
-		};
+		const output: AssistantMessage = createInitialAssistantMessage(
+			"bedrock-converse-stream",
+			model.provider,
+			model.id,
+		);
 
 		const blocks = output.content as Block[];
 		const contentIndexByBlockIndex = new Map<number, number>();

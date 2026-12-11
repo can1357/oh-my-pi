@@ -170,7 +170,7 @@ import { getOpenAIPromptCacheKey } from "./openai-shared";
 import { applyInferenceHeaders } from "./inference-headers";
 import { hasAnthropicMessageControls, redactSensitiveCredentials, transformMessages } from "./transform-messages";
 import { NON_VISION_IMAGE_PLACEHOLDER } from "./vision-guard";
-import { applyFinalizeResult } from "./assistant-stream";
+import { applyFinalizeResult, createInitialAssistantMessage } from "./assistant-stream";
 import {
 	injectedClientBaseUrl,
 	resolvesToOfficialAnthropicEndpoint,
@@ -1477,16 +1477,11 @@ const streamAnthropicOnce = (
 		let firstTokenTime: number | undefined;
 
 		const sourceModel = transport?.sourceModel ?? model;
-		const output: AssistantMessage = {
-			role: "assistant",
-			content: [],
-			api: sourceModel.api,
-			provider: sourceModel.provider,
-			model: sourceModel.id,
-			usage: createEmptyUsage(),
-			stopReason: "stop",
-			timestamp: Date.now(),
-		};
+		const output: AssistantMessage = createInitialAssistantMessage(
+			sourceModel.api,
+			sourceModel.provider,
+			sourceModel.id,
+		);
 		let rawRequestDump: RawHttpRequestDump | undefined;
 		let pendingRefusal: { error: AIError.ProviderResponseError; timeline: RefusalTimeline } | undefined;
 		let transportPayload: unknown;

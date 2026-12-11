@@ -15,6 +15,7 @@ import {
 	iterateWithIdleTimeout,
 } from "../utils/idle-iterator";
 import type * as BedrockProvider from "./amazon-bedrock";
+import { createInitialAssistantMessage } from "./assistant-stream";
 import type * as CursorProvider from "./cursor";
 
 type ProviderStream<TApi extends Api> = (
@@ -178,24 +179,11 @@ function createProviderStreamError<TApi extends Api>(
 	stopReason: Extract<AssistantMessage["stopReason"], "aborted" | "error"> = "error",
 ): AssistantMessage {
 	return {
-		role: "assistant",
-		content: [],
-		api: model.api,
-		provider: model.provider,
-		model: model.id,
-		usage: {
-			input: 0,
-			output: 0,
-			cacheRead: 0,
-			cacheWrite: 0,
-			totalTokens: 0,
-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-		},
+		...createInitialAssistantMessage(model.api, model.provider, model.id),
 		stopReason,
 		errorId: stopReason === "error" ? AIError.classify(error, model.api) || undefined : undefined,
 		errorMessage:
 			stopReason === "aborted" ? "Request was aborted" : error instanceof Error ? error.message : String(error),
-		timestamp: Date.now(),
 	};
 }
 

@@ -39,7 +39,7 @@ import type { Content, GenerateContentResponse, Part } from "../google-types";
 import { redactSensitiveInObject, transformMessages } from "../transform-messages";
 import { toolNamesByWire } from "../../utils/tool-names";
 import { sanitizeFactoryDroidToolName } from "./tool-names";
-import { failStream } from "../assistant-stream";
+import { createInitialAssistantMessage, failStream } from "../assistant-stream";
 
 /** Factory's Gemini endpoint speaks native generateContent SSE at `/api/llm/g/v1/generate`. */
 
@@ -401,23 +401,7 @@ export function streamFactoryDroidGemini(
 	(async () => {
 		const startTime = performance.now();
 		let firstTokenTime: number | undefined;
-		const output: AssistantMessage = {
-			role: "assistant",
-			content: [],
-			api: "google-generative-ai",
-			provider: model.provider,
-			model: model.id,
-			usage: {
-				input: 0,
-				output: 0,
-				cacheRead: 0,
-				cacheWrite: 0,
-				totalTokens: 0,
-				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-			},
-			stopReason: "stop",
-			timestamp: Date.now(),
-		};
+		const output: AssistantMessage = createInitialAssistantMessage("google-generative-ai", model.provider, model.id);
 
 		// The proxy buffers generated output and can stall before the first
 		// event (long reasoning) and between events (post-tool-call silence).

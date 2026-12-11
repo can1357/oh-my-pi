@@ -24,7 +24,7 @@ import {
 } from "../../utils/idle-iterator";
 import { notifyProviderResponse } from "../../utils/provider-response";
 import { notifyProviderRetry, waitForRetry } from "../../utils/retry-wait";
-import { applyFinalizeResult } from "../assistant-stream";
+import { applyFinalizeResult, createInitialAssistantMessage } from "../assistant-stream";
 import { decodeEventStream, type EventStreamMessage } from "../aws-eventstream";
 import { transformKiroRequest } from "./transform";
 
@@ -194,23 +194,7 @@ class KiroAttempt {
 
 	constructor(model: Model, stream: AssistantMessageEventStream, timestamp: number) {
 		this.#stream = stream;
-		this.output = {
-			role: "assistant",
-			content: [],
-			api: model.api,
-			provider: model.provider,
-			model: model.id,
-			usage: {
-				input: 0,
-				output: 0,
-				cacheRead: 0,
-				cacheWrite: 0,
-				totalTokens: 0,
-				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-			},
-			stopReason: "stop",
-			timestamp,
-		};
+		this.output = createInitialAssistantMessage(model.api, model.provider, model.id, timestamp);
 	}
 
 	#markVisible(): void {
