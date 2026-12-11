@@ -309,28 +309,7 @@ describe("print mode with an output schema", () => {
 		expect(mock.calls).toHaveLength(3 + MAX_YIELD_TOOL_ERRORS);
 	});
 
-	it("forgets a yield when a steer queued behind it is delivered, and asks for a fresh one", async () => {
-		let session: AgentSession | undefined;
-		const replies: Array<() => MockResponse> = [
-			() => {
-				void session!.steer("actually, answer something else");
-				return yieldCall({ answer: "stale" });
-			},
-			() => prose("on it, in prose"),
-			() => yieldCall({ answer: "fresh" }),
-		];
-		const mock = createMockModel({ handler: () => replies.shift()?.() ?? prose("done") });
-		const code = await run(mock, {
-			onSession: opened => {
-				session = opened;
-			},
-		});
-		expect(code).toBe(0);
-		expect(stdout.join("")).toBe('{"answer":"fresh"}\n');
-		expect(mock.calls).toHaveLength(3);
-	});
-
-	it("does not take a yield as the result when an extension's steer is queued as it completes", async () => {
+	it("does not print a yield outdated by an extension's steer queued before the yield completes", async () => {
 		let session: AgentSession | undefined;
 		const replies: Array<() => MockResponse> = [
 			() => {
@@ -408,6 +387,56 @@ describe("print mode with an output schema", () => {
 		expect(stdout.join("")).toBe('{"answer":"forced"}\n');
 	});
 
+	it("does not print an outdated complete yield that a later section replaces", async () => {
+		let session: AgentSession | undefined;
+		const replies: Array<() => MockResponse> = [
+			() => {
+				void session!.sendCustomMessage(
+					{ customType: "ext-note", content: "new input", display: false },
+					{ deliverAs: "steer" },
+				);
+				return yieldCall({ answer: "stale" });
+			},
+			() => prose("one"),
+			() => prose("two"),
+			() => prose("three"),
+			() => yieldSection("answer", "fresh"),
+		];
+		const mock = createMockModel({ handler: () => replies.shift()?.() ?? prose("done") });
+		const code = await run(mock, {
+			onSession: opened => {
+				session = opened;
+			},
+		});
+		expect(code).toBe(0);
+		expect(stdout.join("")).toBe('{"answer":"fresh"}\n');
+	});
+
+	it("keeps the forced last reminder's yield when a section follows it in the steered loop", async () => {
+		let session: AgentSession | undefined;
+		const replies: Array<() => MockResponse> = [
+			() => prose("one"),
+			() => prose("two"),
+			() => prose("three"),
+			() => {
+				void session!.sendCustomMessage(
+					{ customType: "ext-note", content: "new input", display: false },
+					{ deliverAs: "steer" },
+				);
+				return yieldCall({ answer: "forced" });
+			},
+			() => yieldSection("answer", "after-steer"),
+		];
+		const mock = createMockModel({ handler: () => replies.shift()?.() ?? prose("done") });
+		const code = await run(mock, {
+			onSession: opened => {
+				session = opened;
+			},
+		});
+		expect(code).toBe(0);
+		expect(stdout.join("")).toBe('{"answer":"forced"}\n');
+	});
+
 	it("keeps accepted sections when a steer outdates the finalize, so a bare finalize completes them", async () => {
 		let session: AgentSession | undefined;
 		const replies: Array<() => MockResponse> = [
@@ -460,35 +489,69 @@ describe("print mode with an output schema", () => {
 		expect(stdout.join("")).toBe('{"answer":"fresh"}\n');
 	});
 
-	it("ends the whole run at the rejected-yield cap: no wait for jobs, no later prompt", async () => {
-		let session: AgentSession | undefined;
-		const mock = createMockModel({
-			handler: () => {
-				return conflictingYield;
+	/** A job that holds the run until released, and cancels when the session does. */
+	const registerHoldingJob = (session: AgentSession): (() => void) => {
+		const done = Promise.withResolvers<string>();
+		session.asyncJobManager!.register(
+			"bash",
+			"holding",
+			({ signal }) => {
+				signal.addEventListener("abort", () => done.reject(signal.reason));
+				return done.promise;
 			},
-		});
+			{ ownerId: "Main" },
+		);
+		return () => done.resolve("job-done");
+	};
+
+	it("ends the whole run at the rejected-yield cap: no wait for jobs, no later prompt", async () => {
+		const mock = createMockModel({ handler: () => conflictingYield });
 		const code = await run(mock, {
 			messages: ["second question"],
-			deadline: Date.now() + 60_000,
-			onSession: opened => {
-				session = opened;
-				opened.asyncJobManager!.register(
-					"bash",
-					"holding",
-					({ signal }) => {
-						const gate = Promise.withResolvers<string>();
-						signal.addEventListener("abort", () => gate.reject(signal.reason));
-						return gate.promise;
-					},
-					{ ownerId: "Main" },
-				);
-			},
+			// A wait on the held job would reach this and report --max-time instead of the stop.
+			deadline: Date.now() + 2000,
+			onSession: registerHoldingJob,
 		});
-		expect(session).toBeDefined();
 		expect(code).toBe(4);
 		expect(mock.calls).toHaveLength(MAX_YIELD_TOOL_ERRORS);
 		expect(stderr.join("")).toContain("invalid yield results 6 times");
 		expect(stderr.join("")).not.toContain("--max-time");
+	});
+
+	it("does not wake a paid turn for a job that finishes as the rejected-yield cap is reached", async () => {
+		let release: (() => void) | undefined;
+		let calls = 0;
+		const mock = createMockModel({
+			handler: () => {
+				if (++calls === MAX_YIELD_TOOL_ERRORS) release?.();
+				return calls > MAX_YIELD_TOOL_ERRORS ? yieldCall({ answer: "late" }) : conflictingYield;
+			},
+		});
+		const code = await run(mock, {
+			onSession: session => {
+				release = registerHoldingJob(session);
+			},
+		});
+		expect(code).toBe(4);
+		expect(mock.calls).toHaveLength(MAX_YIELD_TOOL_ERRORS);
+		expect(stdout.join("")).toBe("");
+	});
+
+	it("does not count yield calls a terminal yield's abort cancelled", async () => {
+		const mock = createMockModel({
+			handler: () => ({
+				content: [
+					{ type: "toolCall", name: "yield", arguments: { data: { answer: "valid" } } },
+					...Array.from({ length: MAX_YIELD_TOOL_ERRORS }, () => ({
+						type: "toolCall" as const,
+						name: "yield",
+						arguments: { data: { answer: "again" } },
+					})),
+				],
+			}),
+		});
+		expect(await run(mock)).toBe(0);
+		expect(stdout.join("")).toBe('{"answer":"valid"}\n');
 	});
 
 	it("counts rejected yields per prompt", async () => {
