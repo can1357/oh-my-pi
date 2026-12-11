@@ -107,9 +107,9 @@ export interface Scorer {
 	 */
 	score(items: readonly string[], ctx: CallContext, signal?: AbortSignal): Promise<number[] | null>;
 	/**
-	 * The ranker to rerank with when this one cannot answer. It replaces this one for **every** chunk of the call:
-	 * scores from two rankers are on different scales, so a per-chunk swap would order lines against each other
-	 * across two distributions.
+	 * The ranker to rerank with when this one cannot answer. It ranks **every** item of the call again: scores from
+	 * two rankers are on different scales, so mixing them would order lines against each other across two
+	 * distributions.
 	 */
 	readonly fallback?: Scorer;
 }

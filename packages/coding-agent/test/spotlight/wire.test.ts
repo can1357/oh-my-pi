@@ -221,8 +221,8 @@ describe("spotlight ranker", () => {
 		// Auto ranks with Spotlight first, so the entry names the endpoint it will try.
 		expect(entries(manager, SPOTLIGHT_ENTRY.session)[0]).toMatchObject({ ranker: "auto" });
 		const scorer = experiment!.makeScorer({ settings, sessionManager: manager });
-		// From settings to scorer: Spotlight ranks first, and the judge reranks the whole call when a chunk cannot be
-		// answered.
+		// From settings to scorer: Spotlight ranks first, and the judge reranks the whole call when Spotlight cannot
+		// answer it.
 		expect(scorer.fallback).toBeDefined();
 		expect(scorer.fallback!.fallback).toBeUndefined();
 		expect(scorer.scoreFree).toBeUndefined();

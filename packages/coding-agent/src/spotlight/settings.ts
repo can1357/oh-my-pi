@@ -79,7 +79,7 @@ function parseShare(raw: string): number | undefined {
 
 /**
  * Which service ranks shaped tool output: Stencil Spotlight, the session's `judge` role, or `auto` (Spotlight, and
- * the judge for the whole call when Spotlight cannot answer a chunk). `judge` needs no Stencil credential.
+ * the judge for the whole call when Spotlight cannot answer). `judge` needs no Stencil credential.
  */
 export const cfgSpotlightRanker = register({
 	id: "spotlight.ranker",

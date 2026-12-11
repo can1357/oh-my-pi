@@ -209,7 +209,7 @@ export class SpotlightExperiment implements SpotlightSession {
 		const budgetMs = cfgSpotlightTimeoutMs.get(session.settings);
 		if (this.ranker === "judge") return judgeScorerFor(session, budgetMs, "spotlight");
 		if (!this.client) throw new Error("spotlight: no client to rank with");
-		// `auto` ranks with Spotlight and hands the whole call to the judge when Spotlight cannot answer a chunk. Each
+		// `auto` ranks with Spotlight and hands the whole call to the judge when Spotlight cannot answer it. Each
 		// handover gets a budget of its own: Spotlight's timeout already ran before it.
 		if (this.ranker === "auto")
 			return new RecordingScorer(

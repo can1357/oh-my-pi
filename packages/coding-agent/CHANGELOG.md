@@ -14,7 +14,7 @@
 - Viewing a subagent shows the shared context its batch was spawned with above its assignment, folded until you expand it (subagents spawned from now on)
 - **Live tangents in Tern**: a running `/tan` shows as a card at the end of the chat while you keep talking to the main agent: the call it is running, or the last lines it thinks or writes. Once it finishes, the card shows its report in full with its time, tokens and cost. Click the card's header to message the tangent from the composer; its answer lands as a card of its own.
 - `spotlight.ranker` (**Spotlight Ranker**) lets the Spotlight experiment rank shaped tool output with the `judge` role instead of Stencil, one `noul` question per line over chunks of 32 items, so shaping has a ranker without a Stencil credential ([#19907](https://github.com/can1357/oh-my-pi/pull/19907) by [@Xytronix](https://github.com/Xytronix))
-- `spotlight.ranker: auto` ranks with Spotlight and reranks the whole call with the `judge` role when Spotlight cannot answer a chunk ([#19906](https://github.com/can1357/oh-my-pi/pull/19906) by [@Xytronix](https://github.com/Xytronix))
+- `spotlight.ranker: auto` ranks with Spotlight and reranks the whole call with the `judge` role when Spotlight cannot answer ([#19906](https://github.com/can1357/oh-my-pi/pull/19906) by [@Xytronix](https://github.com/Xytronix))
 
 ### Changed
 

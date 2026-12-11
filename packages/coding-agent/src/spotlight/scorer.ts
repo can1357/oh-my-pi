@@ -16,7 +16,7 @@ export class RecordingScorer implements Scorer {
 	readonly usage: ScorerUsage = { calls: 0, failures: 0, ms: 0, tokens: 0, costUsd: 0 };
 	/** What its requests sent besides the items (the same for every request of one result); unset until one is sent. */
 	params: SpotlightRequestParams | undefined;
-	/** Reranks the whole call when Spotlight cannot answer one of its chunks. */
+	/** Reranks the whole call when Spotlight cannot answer it. */
 	readonly fallback: Scorer | undefined;
 	readonly #client: SpotlightClient;
 	readonly #thinking: SpotlightThinking;
