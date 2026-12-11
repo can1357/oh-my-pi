@@ -4,7 +4,7 @@ use std::collections::BTreeSet;
 
 use super::{
 	format::HL_FILE_HASH_EXAMPLES,
-	messages::{anchored_context_lines, format_context_rows, json_quote},
+	messages::{anchored_context_lines, format_context_rows, in_range_lines, json_quote},
 };
 use crate::{
 	error::{EditError, Rejection},
@@ -96,10 +96,6 @@ pub fn validate_line_ref(line: u32, file_lines: &[String]) -> Result<(), EditErr
 
 /// Format the complete model-facing snapshot mismatch diagnostic.
 pub fn format_mismatch_message(details: &MismatchDetails) -> String {
-	let path = details
-		.path
-		.as_ref()
-		.map_or_default(|path| format!(" for {path}"));
 	let display_lines = mismatch_context_lines(
 		&details.anchor_lines,
 		details
@@ -115,7 +111,7 @@ pub fn format_mismatch_message(details: &MismatchDetails) -> String {
 	let offer_resend = !context.is_empty() && details.tag_origin_paths.is_empty();
 	let mut lines = if details.hash_recognized {
 		let mut lines = vec![
-			format!("Edit rejected{path}: file changed between read and edit."),
+			rejection_lead(details),
 			if details.anchors_relocated {
 				format!(
 					"Section is bound to #{}, but the current file hashes to #{}. If a prior edit in \
@@ -147,17 +143,7 @@ pub fn format_mismatch_message(details: &MismatchDetails) -> String {
 		}
 		lines
 	} else {
-		let mut lines = vec![if details.expected_file_hash.is_empty() {
-			format!(
-				"Edit rejected{path}: the header needs this file's current tag, #{}.",
-				details.actual_file_hash
-			)
-		} else {
-			format!(
-				"Edit rejected{path}: hash #{} is not from this session.",
-				details.expected_file_hash
-			)
-		}];
+		let mut lines = vec![rejection_lead(details)];
 		// Name the absolute paths this session has already issued the tag for,
 		// so a lane that pasted a tag from a sibling file (typically the parent
 		// checkout) doesn't follow the suggestion into a wrong-tree write.
@@ -177,6 +163,55 @@ pub fn format_mismatch_message(details: &MismatchDetails) -> String {
 		lines.extend(context);
 	}
 	lines.join("\n")
+}
+
+/// `Edit rejected for a.ts: …`: the first line of every tag reply.
+fn rejection_lead(details: &MismatchDetails) -> String {
+	let path = details
+		.path
+		.as_ref()
+		.map_or_default(|path| format!(" for {path}"));
+	if details.hash_recognized {
+		format!("Edit rejected{path}: file changed between read and edit.")
+	} else if details.expected_file_hash.is_empty() {
+		format!(
+			"Edit rejected{path}: the header needs this file's current tag, #{}.",
+			details.actual_file_hash
+		)
+	} else {
+		format!("Edit rejected{path}: hash #{} is not from this session.", details.expected_file_hash)
+	}
+}
+
+/// A tag reply's wording for a reply that joins other replies.
+///
+/// The rows the edit anchors on, and the header to resend under; the rows
+/// around them are left to the caller's check that the session already
+/// displayed them.
+///
+/// `None` when the reply says more than rows around anchors — lines a change
+/// moved, or a tag another file holds — or would show no row.
+pub fn compact_mismatch_message(details: &MismatchDetails) -> Option<String> {
+	if details.anchors_relocated || !details.tag_origin_paths.is_empty() {
+		return None;
+	}
+	let anchors = in_range_lines(&details.anchor_lines, details.file_lines.len());
+	let rows = format_context_rows(&anchors, &details.anchor_lines, &details.file_lines);
+	if rows.is_empty() {
+		return None;
+	}
+	let path = details.path.as_deref()?;
+	let shown = if rows.len() == 1 {
+		"this is the row"
+	} else {
+		"these are the rows"
+	};
+	Some(format!(
+		"{}\n{}\nResend under [{path}#{}] if {shown} you meant.",
+		rejection_lead(details),
+		rows.join("\n"),
+		details.actual_file_hash
+	))
 }
 
 /// Rows a stale-tag reply prints: [`MISMATCH_CONTEXT`] around each current
@@ -315,9 +350,9 @@ pub fn tag_from_other_file_error(
 	)
 }
 
-/// Construct a tag rejection from mismatch details.
-pub fn mismatch_error(details: &MismatchDetails) -> EditError {
-	let reason = if details.hash_recognized {
+/// Which check refused the edit behind `details`.
+pub const fn mismatch_rejection(details: &MismatchDetails) -> Rejection {
+	if details.hash_recognized {
 		Rejection::StaleTag
 	} else if details.expected_file_hash.is_empty() {
 		Rejection::MissingTag
@@ -325,6 +360,5 @@ pub fn mismatch_error(details: &MismatchDetails) -> EditError {
 		Rejection::UnknownTag
 	} else {
 		Rejection::OtherFileTag
-	};
-	EditError::rejected(reason, format_mismatch_message(details))
+	}
 }
