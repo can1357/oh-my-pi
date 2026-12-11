@@ -5115,6 +5115,12 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			parentId: options.parentAgentId,
 			parentSessionKey: options.parentSessionKey,
 			history: options.rootSessionId === undefined ? undefined : { rootSessionId: options.rootSessionId },
+			rootSessionId:
+				options.rootSessionId ??
+				(options.parentAgentId
+					? (agentRegistry.get(options.parentAgentId)?.rootSessionId ??
+						agentRegistry.get(options.parentAgentId)?.session?.sessionManager?.getSessionId?.())
+					: sessionManager.getSessionId()),
 			session: null,
 			sessionFile: sessionManager.getSessionFile() ?? null,
 			// Storage cannot cross threads: only a custom backend's session is pinned to the registry's thread.
@@ -6548,6 +6554,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			throw new Error(`Agent "${resolvedAgentId}" was replaced during session initialization.`);
 		}
 		hasRegistered = true;
+		agentRegistry.syncSessionStatus(resolvedAgentId, session);
 		// MCP notification bridge cleanup — assigned when the bridge is wired below,
 		// invoked from the dispose wrapper AND registered as a postmortem so both
 		// explicit-dispose (SDK embedders that reuse the process across sessions) and

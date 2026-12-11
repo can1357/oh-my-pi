@@ -24,6 +24,7 @@ import {
 	type AfterToolCallContext,
 	type AfterToolCallResult,
 	type Agent,
+	ASIDE_MESSAGE_DISCARD,
 	AgentBusyError,
 	type AgentEvent,
 	type AgentContinueOptions,
@@ -38,6 +39,7 @@ import {
 	type AsideMessage,
 	type BeforeToolCallContext,
 	type BeforeToolCallResult,
+	type CommittableAsideMessage,
 	type QueuedMessagePreparation,
 	type QueuedMessageQueue,
 	resolveTelemetry,
@@ -633,6 +635,8 @@ import { customSessionStorage } from "./session-storage";
 import { SessionMemory, type SessionMemoryHost } from "./session-memory";
 import { lookupSessionTitle } from "./session-index";
 import { buildSessionMetadata } from "./session-metadata";
+import { StallReminderController } from "./stall-reminders";
+import { StallReportCollector } from "./stall-report";
 import { SessionProviderBoundary, type SessionProviderBoundaryHost } from "./session-provider-boundary";
 import { SessionStatsTracker, type SessionStatsTrackerHost } from "./session-stats";
 import type { AiuTotals } from "./aiu-billing";
@@ -686,6 +690,7 @@ import {
 	cfgRetryUsageAwareFallback,
 	cfgSampling,
 	cfgSkillful,
+	cfgStallReminders,
 	cfgTierAdvisor,
 	cfgTierAnthropic,
 	cfgTierDevin,
@@ -1545,6 +1550,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#autolearnCaptureAbortController: AbortController | undefined;
 	#autolearnCaptureTask: Promise<void> | undefined;
 	#isDisposed = false;
+	#stallReminders: StallReminderController | undefined;
+	/** Idle Esc parks autonomous diagnostics without suppressing unrelated background completions. */
+	#stallReminderUserStopped = false;
+	#stallReminderDeliveryScheduled = false;
+	#stallReminderDeliveryHoldDepth = 0;
+	#stallDiagnosticTurnGeneration: number | undefined;
 	#modelDiscoveryAbortController = new AbortController();
 	/** Process-wide by default (double-spend safety across sessions); injectable for tests. */
 	#resetCoordinator: CodexAutoRedeemCoordinator;
@@ -1747,6 +1758,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			resolve?.();
 			// Deliveries held while the transcript was swapped go to whichever session it settled on.
 			this.yieldQueue.requestIdleFlush();
+			this.#stallReminders?.resume();
 		},
 	};
 	#promptSequence = 0;
@@ -2004,6 +2016,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 		this.#scheduleQueuedMessageDrain();
 		this.#resumeStrandedIrcAsides();
+		this.#requestStallReminderDelivery();
 	}
 
 	/** IRC records that arrive after the loop's final aside poll — or while an abort skipped that
@@ -2792,6 +2805,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			hasBuiltInTool: name => this.hasBuiltInTool(name),
 			getPlanModeState: () => this.getPlanModeState(),
 			setPlanModeState: state => this.setPlanModeState(state),
+			holdStallReminderDelivery: () => this.holdStallReminderDelivery(),
 			getPlanReferencePath: () => this.getPlanReferencePath(),
 			setPlanProposalHandler: handler => this.setPlanProposalHandler(handler),
 			waitForSessionMessagePersistence: message => this.#waitForSessionMessagePersistence(message),
@@ -3223,6 +3237,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// Mid-run todo reconciliation — evaluated at injection time so a turn
 			// that flips a todo just before this poll suppresses the nudge.
 			thunks.push(() => this.#todo.takeMidRunNudge());
+			const stallReminder = this.#stallReminders?.takeAside();
+			if (stallReminder) thunks.push(stallReminder);
 			const contextNotesReminder = this.#experimentalContextNotesReminder;
 			if (contextNotesReminder) {
 				this.#experimentalContextNotesReminder = undefined;
@@ -3821,6 +3837,23 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#watchWorkspaceAndPowerSettings();
 		this.#watchSessionSettings();
 		this.#watchModelAvailabilitySettings();
+		if (this.#agentKind === "main") {
+			this.#stallReminders = new StallReminderController({
+				createCollector: () => new StallReportCollector(this),
+				requestDelivery: () => this.#requestStallReminderDelivery(),
+				shouldRetryDelivery: () =>
+					!this.isStreaming &&
+					!this.#isDisposed &&
+					this.#stallReminderDeliveryHoldDepth === 0 &&
+					!this.#planModeState?.enabled &&
+					!this.#stallReminderUserStopped &&
+					!this.#advisors.autoResumeSuppressed &&
+					!this.#clientBridge?.deferAgentInitiatedTurns,
+			});
+			this.addDisposer(() => this.#stallReminders?.dispose());
+			cfgStallReminders.listen(this, next => this.#stallReminders?.configure(next));
+			this.#stallReminders.configure(cfgStallReminders.get(this.settings));
+		}
 		// Last: makes the session addressable by its instance key (and, on a worker, published to main).
 		registerLocalSession(this);
 	}
@@ -3828,6 +3861,20 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** Registers teardown to run when this session is disposed (e.g. handle listeners bound to it). */
 	addDisposer(dispose: () => void): void {
 		this.#disposers.push(dispose);
+	}
+
+	/** Hold autonomous reminders across a host's complete async plan transition; active-turn asides remain available. */
+	holdStallReminderDelivery(): Disposable {
+		this.#stallReminderDeliveryHoldDepth++;
+		let disposed = false;
+		return {
+			[Symbol.dispose]: () => {
+				if (disposed) return;
+				disposed = true;
+				this.#stallReminderDeliveryHoldDepth--;
+				if (this.#stallReminderDeliveryHoldDepth === 0) this.#requestStallReminderDelivery();
+			},
+		};
 	}
 
 	/**
@@ -4061,6 +4108,28 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	get asyncJobManager(): AsyncJobManagerApi | undefined {
 		return this.#asyncJobManager;
+	}
+
+	/** Owner-scoped tool context for opt-in stall-report service telemetry. */
+	getStallReportToolSession(): ToolSession | undefined {
+		return this.#evalToolSession;
+	}
+
+	/** True only while an idle reminder, not real work, owns the main turn. */
+	isStallDiagnosticTurn(): boolean {
+		return (
+			this.#stallDiagnosticTurnGeneration !== undefined &&
+			this.#stallDiagnosticTurnGeneration === this.#sessionGeneration
+		);
+	}
+
+	#finishStallDiagnosticTurn(): void {
+		const generation = this.#stallDiagnosticTurnGeneration;
+		if (generation === undefined) return;
+		this.#stallDiagnosticTurnGeneration = undefined;
+		if (generation === this.#sessionGeneration) {
+			this.sessionManager.appendCustomEntry("stall_diagnostic_turn", { state: "finished" });
+		}
 	}
 
 	/**
@@ -6583,6 +6652,76 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			});
 	}
 
+	/** Idle reminders obey the same ownership constraints as other autonomous continuations. */
+	#canWakeStallReminder(): boolean {
+		return (
+			!this.#isDisposed &&
+			!this.#abortInProgress &&
+			this.#unsubscribeAgent !== undefined &&
+			this.#sessionTransitionDepth === 0 &&
+			this.#queueDrainPauseDepth === 0 &&
+			this.#stallReminderDeliveryHoldDepth === 0 &&
+			!this.isStreaming &&
+			!this.isBashRunning &&
+			!this.isEvalRunning &&
+			!this.isCompacting &&
+			!this.#planModeState?.enabled &&
+			!this.#stallReminderUserStopped &&
+			!this.#advisors.autoResumeSuppressed &&
+			!this.#clientBridge?.deferAgentInitiatedTurns &&
+			!this.agent.hasQueuedMessages() &&
+			!this.#irc.hasPending()
+		);
+	}
+
+	#requestStallReminderDelivery(): void {
+		if (!this.#stallReminders?.hasPending || this.#stallReminderDeliveryScheduled) return;
+		if (!this.#canWakeStallReminder()) {
+			this.#stallReminders.retryBlockedDelivery();
+			return;
+		}
+		this.#stallReminderDeliveryScheduled = true;
+		this.#schedulePostPromptTask(
+			async signal => {
+				this.#stallReminderDeliveryScheduled = false;
+				if (signal.aborted) return;
+				if (!this.#canWakeStallReminder()) {
+					this.#stallReminders?.retryBlockedDelivery();
+					return;
+				}
+				const message: CommittableAsideMessage | null | undefined = this.#stallReminders?.takeAside()?.();
+				if (!message) return;
+				this.#resetPromptMaintenanceState();
+				const inFlightEpoch = this.#beginInFlight();
+				try {
+					this.sessionManager.appendCustomEntry("stall_diagnostic_turn", { state: "started" });
+					this.#stallDiagnosticTurnGeneration = this.#sessionGeneration;
+					// The authoritative internal prompt path also used by YieldQueue: no slash
+					// commands, template expansion, user attribution, steering, or tool abort.
+					await this.agent.prompt(message);
+				} catch (error) {
+					message[ASIDE_MESSAGE_DISCARD]?.(error instanceof Error ? error : new Error(String(error)));
+					logger.warn("Stall reminder idle delivery failed", { error: String(error) });
+				} finally {
+					try {
+						// Keep the finish marker after the diagnostic response's durable entry.
+						await this.#messageEndPersistenceTail;
+						this.#finishStallDiagnosticTurn();
+					} finally {
+						this.#endInFlight(inFlightEpoch);
+					}
+				}
+			},
+			{
+				delayMs: 1,
+				generation: this.#promptGeneration,
+				onSkip: () => {
+					this.#stallReminderDeliveryScheduled = false;
+				},
+			},
+		);
+	}
+
 	#schedulePostPromptTask(
 		task: (signal: AbortSignal) => Promise<void>,
 		options?: { delayMs?: number; generation?: number; onSkip?: (reason: PostPromptSkipReason) => void },
@@ -7666,6 +7805,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// a pending idle check or an in-flight recap that belong to the transcript being replaced.
 		this.#idleMaintenance?.invalidate();
 		if (this.#sessionTransitionDepth++ === 0) {
+			this.#stallReminders?.suspend();
 			const settled = Promise.withResolvers<void>();
 			this.#sessionTransitionSettled = settled.promise;
 			this.#resolveSessionTransition = settled.resolve;
@@ -9783,6 +9923,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	setClientBridge(bridge: ClientBridge | undefined): void {
 		this.#clientBridge = bridge;
 		this.#tools.refreshAcpPermissionGates();
+		this.#requestStallReminderDelivery();
 	}
 
 	#clearCheckpointRuntimeState(): void {
@@ -10299,6 +10440,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * that a prior user interrupt suppressed and resets plan-mode reminder state.
 	 */
 	#noteUserTurn(): void {
+		this.#stallReminderUserStopped = false;
 		this.#advisors.autoResumeSuppressed = false;
 		this.#planModeReminderCount = 0;
 		this.#planModeReminderAwaitingProgress = false;
@@ -11184,6 +11326,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					// No await may separate ownership validation from publishing memory and policy.
 					if (!isCurrent() || !overrideIsCurrent()) return undefined;
 					if (basePreparation.commit?.() === false) return undefined;
+					if (isUserQueuedMessage(message)) this.#finishStallDiagnosticTurn();
 					if (result?.systemPrompt !== undefined) {
 						this.#tools.setTurnSystemPromptOverride(result.systemPrompt, basePreparation.systemPrompt);
 					} else {
@@ -11966,6 +12109,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			if (this.#queueDrainPauseDepth === 0) {
 				this.#scheduleIdleQueueDrain();
 				this.#resumeStrandedIrcAsides();
+				this.#requestStallReminderDelivery();
 			}
 		}
 	}
@@ -13522,6 +13666,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return this.#todo.phases;
 	}
 
+	/** Observe todo snapshots without polling while stall-report tracking is enabled. */
+	subscribeTodoChanges(listener: (phases: TodoPhase[]) => void): () => void {
+		return this.#todo.onChange(listener);
+	}
+
 	setTodoPhases(phases: TodoPhase[]): void {
 		this.#todo.setPhases(phases);
 	}
@@ -14239,6 +14388,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}): Promise<void> {
 		while (this.#projectMoveInput) await this.#projectMoveInput.promise;
 		const userInterrupt = isInterruptReason(options?.reason);
+		if (options?.reason === USER_INTERRUPT_LABEL) this.#stallReminderUserStopped = true;
 		this.#pendingAbortErrorId = userInterrupt ? AIError.create(AIError.Flag.UserInterrupt) : undefined;
 		// Latch only when the interrupt stops something; an idle Esc would otherwise fold
 		// every later background completion for the rest of the session. A paused run counts:
