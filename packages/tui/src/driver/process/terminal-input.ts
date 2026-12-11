@@ -987,6 +987,8 @@ export class ProcessTerminalInput implements TerminalInput {
 		const env = this.#env;
 		const override = env.PI_TUI_NATIVE;
 		if (override === "0") return "PI_TUI_NATIVE=0";
+		// Tern's own per-run switch, which its SDKs and agent CLI wrappers honor too; `PI_TUI_NATIVE=1` doesn't override it.
+		if (env.TERN_TSP === "0") return "TERN_TSP=0";
 		// tmux makes APC bodies the pane title unless the hosting terminal asked for TSP through `@tern-tsp`.
 		if (env.TMUX) {
 			return tmuxSessionSpeaksTsp(env, this.#tmux) ? null : "inside a tmux session without the @tern-tsp option";
