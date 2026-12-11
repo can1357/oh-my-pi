@@ -16363,7 +16363,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * streaming assistant text so the model sees the half-finished response
 	 * rather than missing context.
 	 */
-	async runEphemeralTurn(args: EphemeralTurnOptions): Promise<EphemeralTurnResult> {
+	runEphemeralTurn(args: EphemeralTurnOptions): Promise<EphemeralTurnResult> {
+		return this.#inLogContext(() => this.#runEphemeralTurn(args));
+	}
+
+	async #runEphemeralTurn(args: EphemeralTurnOptions): Promise<EphemeralTurnResult> {
 		using _writer = this.#independentMoveWriter.enter();
 		const model = this.model;
 		if (!model) {
