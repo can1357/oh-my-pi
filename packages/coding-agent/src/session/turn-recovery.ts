@@ -1082,11 +1082,8 @@ export class TurnRecovery {
 	async #rotateOffCapacityRefusal(model: Model, servedCredentialId: number, signal: AbortSignal): Promise<boolean> {
 		const key = `${model.provider}/${model.id}/${servedCredentialId}`;
 		const refusals = (this.#capacityRefusals.get(key) ?? 0) + 1;
-		if (refusals < CAPACITY_ROTATE_AFTER) {
-			this.#capacityRefusals.set(key, refusals);
-			return false;
-		}
-		this.#capacityRefusals.delete(key);
+		this.#capacityRefusals.set(key, Math.min(refusals, CAPACITY_ROTATE_AFTER));
+		if (refusals < CAPACITY_ROTATE_AFTER) return false;
 		const storage = this.#host.modelRegistry.authStorage;
 		const sessionId = this.#host.sessionId();
 		const now = Date.now();
@@ -1115,6 +1112,7 @@ export class TurnRecovery {
 				credentialId: servedCredentialId,
 				signal: AbortSignal.any([bookkeepingTimeout, signal]),
 			});
+			if (mark.switched) this.#capacityRefusals.delete(key);
 			return mark.switched;
 		} catch (error) {
 			if (bookkeepingTimeout.aborted && !signal.aborted) return false;
@@ -3170,6 +3168,7 @@ export class TurnRecovery {
 			if (rotated || restored) {
 				switchedCredential = true;
 				delayMs = 0;
+				this.#capacityRefusals.clear();
 			} else {
 				// No sibling credential is usable right now. Wait for whichever
 				// comes first: the current account's actual unblock deadline, or
@@ -3284,7 +3283,10 @@ export class TurnRecovery {
 			} finally {
 				if (this.#retryAbortController === rotateAbortController) this.#retryAbortController = undefined;
 			}
-			if (switchedCredential) delayMs = 0;
+			if (switchedCredential) {
+				delayMs = 0;
+				this.#capacityRefusals.clear();
+			}
 		}
 		// Pools whose provider throttles capacity per account (`account-scoped-capacity`,
 		// e.g. Google AI Ultra) can have one account keep refusing with 503 while its

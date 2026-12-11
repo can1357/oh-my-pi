@@ -1224,6 +1224,40 @@ describe("AgentSession retry delay cap", () => {
 			expect(keys).toEqual(["ultra-key-A", "ultra-key-A", "ultra-key-A"]);
 			expect(activeBlocks(storage, sessionId, "gemini-4-neon")).toEqual([siblingId]);
 		});
+
+		it("retains the refusal count when siblings are blocked and rotates as soon as one unblocks", async () => {
+			const { storage, idOf, registry } = await ultraPool(["ultra-key-A", "ultra-key-B"]);
+			const sessionId = "ultra-capacity-sibling-unblocks";
+			const siblingId = idOf.get("ultra-key-B")!;
+			await storage.limits.markReached("google-ai-ultra", "another-session", {
+				retryAfterMs: 4_000,
+				modelScoped: true,
+				modelId: "gemini-4-neon",
+				credentialId: siblingId,
+			});
+			const keys: string[] = [];
+			const { session } = await run({
+				model: ULTRA,
+				registry,
+				pool: sessionId,
+				simple: true,
+				settings: { "retry.maxRetries": 3, "retry.baseDelayMs": 2_000, "retry.modelFallback": false },
+				replies: ({ options }) => {
+					const key = keyOf(options);
+					keys.push(key);
+					// Backoff sleeps advance the virtual clock: 2s after attempt 1 (B still blocked on attempt 2),
+					// then 4s after attempt 2 (B unblocked before attempt 3).
+					return key === "ultra-key-A" ? { throw: OVERLOADED } : { content: ["answered after sibling unblocked"] };
+				},
+			});
+
+			expect(keys).toEqual(["ultra-key-A", "ultra-key-A", "ultra-key-A", "ultra-key-B"]);
+			expect(lastAssistant(session)).toMatchObject({
+				stopReason: "stop",
+				content: [{ type: "text", text: "answered after sibling unblocked" }],
+			});
+			expect(activeBlocks(storage, sessionId, "gemini-4-neon")).toEqual([idOf.get("ultra-key-A")!]);
+		});
 	});
 
 	it("tries every Codex account before the configured model fallback on cyber-policy denials", async () => {
