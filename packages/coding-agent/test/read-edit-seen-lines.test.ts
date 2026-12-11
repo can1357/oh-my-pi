@@ -31,7 +31,7 @@ beforeEach(async () => {
 		getSessionFile: () => path.join(cwd, "session.jsonl"),
 		getSessionSpawns: () => "*",
 		getArtifactsDir: () => path.join(cwd, "artifacts"),
-		settings: Settings.isolated(),
+		settings: Settings.isolated({ "edit.mode": "hashline" }),
 	} as unknown as ToolSession;
 	editTool = new EditTool(session, "hashline");
 });

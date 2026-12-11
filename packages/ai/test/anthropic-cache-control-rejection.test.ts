@@ -14,6 +14,7 @@
  */
 import { describe, expect, it } from "bun:test";
 import { isCacheControlUnsupported } from "@oh-my-pi/pi-ai/error";
+import { resetAccountScopedProviderSessionState } from "@oh-my-pi/pi-ai/provider-session-state";
 import {
 	buildAnthropicClientOptions,
 	clearAnthropicFastModeFallback,
@@ -597,6 +598,38 @@ describe("Anthropic fast-mode re-arm through an opaque injected client", () => {
 		expect(countBreakpoints(capture.bodies[3])).toBe(0);
 		expect(capture.bodies).toHaveLength(5);
 	});
+});
+
+it("withholds the betas a 400 names as unexpected until the credential rotates", async () => {
+	const refused = ["tool-provenance-2026-10-26", "cache-diagnosis-2026-04-07"];
+	const capture = newCapture();
+	const states = newStates();
+	const fetch = capturingFetch(capture, () => {
+		const sent = capture.betaHeaders.at(-1)!.split(",");
+		if (!refused.some(beta => sent.includes(beta))) return successResponse();
+		const named = [...refused, "oauth-2025-04-20"].filter(beta => sent.includes(beta));
+		return reject400(
+			`Unexpected value(s) ${named.map(beta => `\`${beta}\``).join(", ")} for the \`anthropic-beta\` header. Please consult our documentation at platform.claude.com/docs or try again without the header.`,
+		);
+	});
+	const send = () =>
+		turn({ apiKey: "sk-ant-oat01-test", isOAuth: true, sessionId: "sess", providerSessionState: states, fetch });
+
+	expect((await send()).stopReason).toBe("stop");
+	expect(capture.bodies).toHaveLength(2);
+	expect(capture.bodies[0].diagnostics).toBeDefined();
+	expect(capture.bodies[1].diagnostics).toBeUndefined();
+	for (const beta of refused) expect(capture.betaHeaders[1]).not.toContain(beta);
+	expect(capture.betaHeaders[1]).toContain("oauth-2025-04-20");
+
+	await send();
+	expect(capture.bodies).toHaveLength(3);
+	for (const beta of refused) expect(capture.betaHeaders[2]).not.toContain(beta);
+
+	resetAccountScopedProviderSessionState(states);
+	await send();
+	expect(capture.bodies).toHaveLength(5);
+	expect(capture.betaHeaders[3]).toContain("tool-provenance-2026-10-26");
 });
 
 describe("isCacheControlUnsupported", () => {

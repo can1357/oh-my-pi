@@ -297,10 +297,10 @@ describe("TanCommandController", () => {
 			expect.objectContaining({
 				customType: "background-tan-dispatch",
 				excludeFromContext: true,
-				details: { jobId: "job-123", work: "write the release note", sessionFile },
+				details: { jobId: "job-123", agentId: harness.agentId, work: "write the release note", sessionFile },
 			}),
 		);
-		expect(harness.ctx.showStatus).toHaveBeenCalledWith("Dispatched background tan job-123");
+		expect(harness.ctx.showStatus).toHaveBeenCalledWith(`Dispatched background tan ${harness.agentId}`);
 	});
 
 	it("names the clone from the small model's title of its request and the parent's latest turns", async () => {
