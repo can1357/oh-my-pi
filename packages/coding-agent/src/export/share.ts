@@ -26,7 +26,9 @@ import { dropReasoningDetailsEnvelopes } from "@oh-my-pi/pi-ai/utils/reasoning-s
 import { $which, isRecord, logger } from "@oh-my-pi/pi-utils";
 import { DEFAULT_SHARE_URL } from "@oh-my-pi/pi-wire";
 import { $ } from "bun";
-import { obfuscateToolArguments } from "../secrets/message-transform";
+import type { JsonValue } from "../secrets/obfuscator";
+import { mapJsonKeysAndStrings, mapJsonStrings } from "../secrets/placeholder-scan";
+import { mapToolResultBlock, mapToolResultMetadata } from "../secrets/message-transform";
 import type { SecretObfuscator } from "../secrets/obfuscator";
 import { SecretValueSet } from "../secrets/placeholder";
 import { type SessionEntry, type SessionHeader, TITLE_CHANGE_ENTRY_TYPE } from "../session/session-entries";
@@ -135,6 +137,11 @@ function collectShareRegexSecretValues(o: SecretObfuscator, data: SessionData): 
 		}
 		for (const block of content) {
 			if (block.type === "text") add(block.text);
+			else if (block.type === "image") {
+				add(block.url);
+				add(block.providerFile?.id);
+				add(block.providerFile?.uri);
+			}
 		}
 	};
 	const addOutputMeta = (meta: OutputMeta | undefined): void => {
@@ -153,14 +160,42 @@ function collectShareRegexSecretValues(o: SecretObfuscator, data: SessionData): 
 			case "hookMessage":
 			case "toolResult":
 				addContent(message.content as string | (TextContent | ImageContent)[]);
+				if ("richText" in message && message.richText !== undefined) {
+					mapJsonStrings(message.richText as JsonValue, text => {
+						add(text);
+						return text;
+					});
+				}
+				if ("providerMetadata" in message && message.providerMetadata !== undefined) {
+					mapToolResultMetadata(message.providerMetadata, text => {
+						add(text);
+						return text;
+					});
+				}
 				return;
 			case "assistant":
 				add(message.errorMessage);
+				add(message.errorClassificationMessage);
+				if (typeof message.stopDetails?.explanation === "string") add(message.stopDetails.explanation);
+				if (message.toolCallAbortMessages) {
+					for (const msg of Object.values(message.toolCallAbortMessages)) add(msg);
+				}
+				if (message.inputTransformations) {
+					for (const entry of message.inputTransformations) {
+						add(entry.path);
+						add(entry.reason);
+					}
+				}
 				for (const block of message.content) {
 					if (block.type === "text") add(block.text);
 					else if (block.type === "thinking") add(block.thinking);
-					else if (block.type === "toolCall") {
+					else if (block.type === "image") {
+						add(block.url);
+						add(block.providerFile?.id);
+						add(block.providerFile?.uri);
+					} else if (block.type === "toolCall") {
 						addJsonStrings(block.arguments);
+						addJsonStrings(block.providerMetadata);
 						add(block.intent);
 						add(block.rawBlock);
 					}
@@ -221,6 +256,17 @@ function collectShareRegexSecretValues(o: SecretObfuscator, data: SessionData): 
 				add(entry.previousTitle);
 				add(entry.trigger);
 				return;
+			case "model_usage":
+				add(entry.errorMessage);
+				add(entry.completion?.prompt);
+				add(entry.completion?.reply);
+				if (entry.judgment?.answers) {
+					for (const [key, answer] of Object.entries(entry.judgment.answers)) {
+						add(key);
+						if (Array.isArray(answer) && typeof answer[0] === "string") add(answer[0]);
+					}
+				}
+				return;
 			default:
 				return;
 		}
@@ -259,8 +305,8 @@ function redactShareHeader(
 	};
 }
 
-function redactSessionDataForShare(o: SecretObfuscator, data: SessionData): SessionData {
-	return o.batch(() => redactSessionDataBatch(o, data));
+export function redactSessionDataForShare(o: SecretObfuscator, data: SessionData): SessionData {
+	return o.withOutputRedaction(() => o.batch(() => redactSessionDataBatch(o, data)));
 }
 
 function redactSessionDataBatch(o: SecretObfuscator, data: SessionData): SessionData {
@@ -354,6 +400,38 @@ function redactShareEntry(
 						: o.obfuscate(entry.previousTitle, sharedRegexSecretValues),
 				trigger: entry.trigger === undefined ? undefined : o.obfuscate(entry.trigger, sharedRegexSecretValues),
 			};
+		case "model_usage":
+			return {
+				...entry,
+				errorMessage:
+					entry.errorMessage === undefined ? undefined : o.obfuscate(entry.errorMessage, sharedRegexSecretValues),
+				completion: entry.completion
+					? {
+							...entry.completion,
+							prompt:
+								entry.completion.prompt === undefined
+									? undefined
+									: o.obfuscate(entry.completion.prompt, sharedRegexSecretValues),
+							reply:
+								entry.completion.reply === undefined
+									? undefined
+									: o.obfuscate(entry.completion.reply, sharedRegexSecretValues),
+						}
+					: entry.completion,
+				judgment: entry.judgment
+					? {
+							...entry.judgment,
+							answers: Object.fromEntries(
+								Object.entries(entry.judgment.answers).map(([key, answer]) => [
+									o.obfuscate(key, sharedRegexSecretValues),
+									Array.isArray(answer) && typeof answer[0] === "string"
+										? ([o.obfuscate(answer[0], sharedRegexSecretValues), answer[1]] as [string, number])
+										: answer,
+								]),
+							),
+						}
+					: entry.judgment,
+			};
 		default:
 			return entry;
 	}
@@ -365,9 +443,7 @@ function redactShareContent(
 	sharedRegexSecretValues: ReadonlySet<string>,
 ): string | (TextContent | ImageContent)[] {
 	if (typeof content === "string") return o.obfuscate(content, sharedRegexSecretValues);
-	return content.map(block =>
-		block.type === "text" ? { ...block, text: o.obfuscate(block.text, sharedRegexSecretValues) } : block,
-	);
+	return content.map(block => mapToolResultBlock(block, text => o.obfuscate(text, sharedRegexSecretValues)));
 }
 
 /** Redact freeform strings in tool output metadata (source path/URL, diagnostics, minimizer filter); numeric truncation info is preserved. */
@@ -406,6 +482,13 @@ function redactShareMessage(
 				...message,
 				providerPayload: undefined,
 				content: redactShareContent(o, message.content, sharedRegexSecretValues),
+				...("richText" in message && message.richText !== undefined
+					? {
+							richText: mapJsonStrings(message.richText as JsonValue, text =>
+								o.obfuscate(text, sharedRegexSecretValues),
+							),
+						}
+					: {}),
 			} as AgentMessage;
 		case "custom":
 		case "hookMessage":
@@ -418,6 +501,9 @@ function redactShareMessage(
 			return {
 				...message,
 				details: undefined,
+				providerMetadata: message.providerMetadata
+					? mapToolResultMetadata(message.providerMetadata, text => o.obfuscate(text, sharedRegexSecretValues))
+					: undefined,
 				content: redactShareContent(o, message.content, sharedRegexSecretValues) as (TextContent | ImageContent)[],
 			};
 		case "assistant":
@@ -430,10 +516,37 @@ function redactShareMessage(
 			return {
 				...message,
 				providerPayload: undefined,
+				fallbackCreditHandle: undefined,
+				stopDetails: message.stopDetails
+					? {
+							...message.stopDetails,
+							explanation:
+								message.stopDetails.explanation == null
+									? message.stopDetails.explanation
+									: o.obfuscate(message.stopDetails.explanation, sharedRegexSecretValues),
+						}
+					: undefined,
 				errorMessage:
 					message.errorMessage === undefined
 						? undefined
 						: o.obfuscate(message.errorMessage, sharedRegexSecretValues),
+				errorClassificationMessage:
+					message.errorClassificationMessage === undefined
+						? undefined
+						: o.obfuscate(message.errorClassificationMessage, sharedRegexSecretValues),
+				toolCallAbortMessages: message.toolCallAbortMessages
+					? Object.fromEntries(
+							Object.entries(message.toolCallAbortMessages).map(([k, v]) => [
+								k,
+								o.obfuscate(v, sharedRegexSecretValues),
+							]),
+						)
+					: undefined,
+				inputTransformations: message.inputTransformations?.map(change => ({
+					...change,
+					path: change.path === undefined ? undefined : o.obfuscate(change.path, sharedRegexSecretValues),
+					reason: change.reason === undefined ? undefined : o.obfuscate(change.reason, sharedRegexSecretValues),
+				})),
 				content: dropReasoningDetailsEnvelopes(
 					message.content.flatMap((block): AssistantMessage["content"] => {
 						if (block.type === "redactedThinking" || block.type === "anthropicServerTool") return [];
@@ -444,21 +557,45 @@ function redactShareMessage(
 							return [{ ...block, thinking: o.obfuscate(block.thinking, sharedRegexSecretValues) }];
 						}
 						if (block.type === "toolCall") {
+							const safeArguments = mapJsonKeysAndStrings(block.arguments as JsonValue, text =>
+								o.obfuscate(text, sharedRegexSecretValues),
+							) as Record<string, unknown>;
+							const rawBlock =
+								block.rawBlock === undefined || safeArguments !== block.arguments
+									? undefined
+									: o.obfuscate(block.rawBlock, sharedRegexSecretValues);
 							return [
 								{
 									...block,
-									arguments: obfuscateToolArguments(o, block.arguments, sharedRegexSecretValues),
+									arguments: safeArguments,
 									thoughtSignature: dropToolCallReasoningDetail(block.thoughtSignature),
 									intent:
 										block.intent === undefined
 											? undefined
 											: o.obfuscate(block.intent, sharedRegexSecretValues),
-									rawBlock:
-										block.rawBlock === undefined
-											? undefined
-											: o.obfuscate(block.rawBlock, sharedRegexSecretValues),
+									rawBlock,
+									providerMetadata: block.providerMetadata
+										? {
+												...block.providerMetadata,
+												actions: block.providerMetadata.actions?.map(action =>
+													action.type === "type" && typeof action.text === "string"
+														? { ...action, text: o.obfuscate(action.text, sharedRegexSecretValues) }
+														: action,
+												),
+												pendingSafetyChecks: block.providerMetadata.pendingSafetyChecks?.map(check => ({
+													...check,
+													message:
+														check.message == null
+															? check.message
+															: o.obfuscate(check.message, sharedRegexSecretValues),
+												})),
+											}
+										: undefined,
 								},
 							];
+						}
+						if (block.type === "image") {
+							return [mapToolResultBlock(block, text => o.obfuscate(text, sharedRegexSecretValues))];
 						}
 						return [block];
 					}),

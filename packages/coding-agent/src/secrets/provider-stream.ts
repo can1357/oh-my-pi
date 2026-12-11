@@ -2,17 +2,19 @@ import { type AssistantMessage, type AssistantMessageEvent, type RawSseEvent, ty
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import {
-	clearStreamingPartialJson,
 	copyCursorExecResolved,
 	getStreamingPartialJson,
 	setStreamingPartialJson,
 } from "@oh-my-pi/pi-ai/utils/block-symbols";
-import { parseReasoningDetailsSignature } from "@oh-my-pi/pi-ai/utils/reasoning-source";
-import { isRecord, parseStreamingJson, tryParseJson } from "@oh-my-pi/pi-utils";
+import { parseStreamingJson, tryParseJson } from "@oh-my-pi/pi-utils";
 import { CostCapError } from "../session/cost-gate";
-import { obfuscateMessages, transformAssistantReplayText, transformNativeReplayText } from "./message-transform";
-import type { JsonValue, SecretObfuscator } from "./obfuscator";
-import { mapJsonStrings } from "./placeholder-scan";
+import {
+	maskAssistantMessageExtras,
+	obfuscateMessages,
+	transformAssistantReplayText,
+	transformNativeReplayText,
+} from "./message-transform";
+import type { SecretObfuscator } from "./obfuscator";
 import { canonicalizeSecretWireReferences } from "./wire-aliases";
 
 type Block = AssistantMessage["content"][number];
@@ -488,207 +490,9 @@ export function maskAssistantMessage(
 		const canonical = transformNativeReplayText(content === raw.content ? raw : { ...raw, content }, normalize);
 		const message = obfuscateMessages(obfuscator, [canonical])[0] as AssistantMessage;
 		const redact = (text: string): string => obfuscator.obfuscate(normalize(text));
-		const redactData = <T>(value: T): T => mapJsonStrings(value as JsonValue, redact) as T;
-		let result = message;
-		for (let index = 0; index < message.content.length; index++) {
-			const block = message.content[index];
-			let projected = block;
-			switch (block.type) {
-				case "thinking": {
-					const envelope = parseReasoningDetailsSignature(block.thinkingSignature);
-					if (
-						envelope?.reasoningDetails?.some(detail =>
-							detail.type === "reasoning.text"
-								? maskTextFields(detail, ["text"], redact) !== detail
-								: detail.type === "reasoning.summary" && maskTextFields(detail, ["summary"], redact) !== detail,
-						)
-					) {
-						projected = { ...block, thinkingSignature: envelope.field };
-					}
-					break;
-				}
-				case "toolCall": {
-					let { providerMetadata } = block;
-					if (providerMetadata !== undefined) {
-						const actions = mapChanged(providerMetadata.actions, action =>
-							action.type === "type" ? maskTextFields(action, ["text"], redact) : action,
-						);
-						const pendingSafetyChecks = mapChanged(providerMetadata.pendingSafetyChecks, check =>
-							maskTextFields(check, ["message"], redact),
-						);
-						if (
-							actions !== providerMetadata.actions ||
-							pendingSafetyChecks !== providerMetadata.pendingSafetyChecks
-						) {
-							providerMetadata = { ...providerMetadata, actions, pendingSafetyChecks };
-						}
-					}
-					const source = raw.content[index];
-					// Owned-tool syntax can carry a JSON-escaped copy that a literal
-					// scan cannot match. A rewritten call cannot reuse that syntax.
-					const rawBlock =
-						source?.type === "toolCall" && source.arguments !== block.arguments ? undefined : block.rawBlock;
-					if (
-						getStreamingPartialJson(block) !== undefined ||
-						providerMetadata !== block.providerMetadata ||
-						rawBlock !== block.rawBlock
-					) {
-						projected = { ...block, providerMetadata, rawBlock };
-						clearStreamingPartialJson(projected);
-					}
-					break;
-				}
-				case "anthropicServerTool": {
-					const native = block.block;
-					if (native.type === "server_tool_use") {
-						const input = redactData(native.input);
-						if (input !== native.input) projected = { ...block, block: { ...native, input } };
-					} else {
-						const content = Array.isArray(native.content)
-							? mapChanged(native.content, item => maskTextFields(item, ["text", "title", "url"], redact))
-							: typeof native.content === "string"
-								? redact(native.content)
-								: maskTextFields(native.content, ["message"], redact);
-						if (content !== native.content) projected = { ...block, block: { ...native, content } };
-					}
-					break;
-				}
-				case "image": {
-					const url = block.url === undefined ? undefined : redact(block.url);
-					const providerFile = maskTextFields(block.providerFile, ["uri"], redact);
-					if (url !== block.url || providerFile !== block.providerFile)
-						projected = { ...block, url, providerFile };
-				}
-			}
-			if (projected !== block) {
-				if (result === message) result = { ...message, content: message.content.slice() };
-				result.content[index] = projected;
-			}
-		}
-		let { providerPayload, fallbackCreditHandle, stopDetails } = result;
-		// These payloads retain a byte-exact second copy of the output. If it
-		// contains secrets, omit the native state and replay the projected blocks.
-		const hasSecret = (value: unknown) => redactData(value) !== value;
-		switch (providerPayload?.type) {
-			case "cursorHistory":
-				if (providerPayload.records.some(record => cursorRecordHasSecret(record, hasSecret))) {
-					providerPayload = undefined;
-				}
-				break;
-			case "geminiNativeContent":
-				if (providerPayload.content.parts.some(part => geminiPartHasSecret(part, hasSecret))) {
-					providerPayload = undefined;
-				}
-				break;
-			case "anthropicCompaction":
-				if (hasSecret(providerPayload.content)) providerPayload = undefined;
-				break;
-		}
-		if (fallbackCreditHandle?.refusedContent !== undefined) {
-			const refusedContent = maskAssistantMessage(
-				obfuscator,
-				{
-					...raw,
-					providerPayload: undefined,
-					fallbackCreditHandle: undefined,
-					content: fallbackCreditHandle.refusedContent,
-				},
-				canonicalize,
-			).content;
-			if (refusedContent !== fallbackCreditHandle.refusedContent) {
-				fallbackCreditHandle = { ...fallbackCreditHandle, refusedContent };
-			}
-		}
-		if (stopDetails) {
-			const explanation = redactData(stopDetails.explanation);
-			if (explanation !== stopDetails.explanation) stopDetails = { ...stopDetails, explanation };
-		}
-		const errorMessage = redactData(result.errorMessage);
-		const errorClassificationMessage = redactData(result.errorClassificationMessage);
-		const toolCallAbortMessages = redactData(result.toolCallAbortMessages);
-		const inputTransformations =
-			result.inputTransformations &&
-			mapChanged(result.inputTransformations, change => maskTextFields(change, ["path", "reason"], redact));
-		if (
-			providerPayload === result.providerPayload &&
-			fallbackCreditHandle === result.fallbackCreditHandle &&
-			stopDetails === result.stopDetails &&
-			errorMessage === result.errorMessage &&
-			errorClassificationMessage === result.errorClassificationMessage &&
-			toolCallAbortMessages === result.toolCallAbortMessages &&
-			inputTransformations === result.inputTransformations
-		) {
-			return result;
-		}
-		return {
-			...result,
-			providerPayload,
-			fallbackCreditHandle,
-			stopDetails,
-			errorMessage,
-			errorClassificationMessage,
-			toolCallAbortMessages,
-			inputTransformations,
-		};
+		return maskAssistantMessageExtras(message, redact, {
+			rawContent: raw.content,
+			clearStreamingPartial: true,
+		});
 	});
-}
-
-/** Read only documented textual fields; signatures, identifiers and opaque bytes are not redactable text. */
-function maskTextFields<T>(value: T, keys: readonly string[], mask: (text: string) => string): T {
-	if (!isRecord(value)) return value;
-	let result: Record<string, unknown> | undefined;
-	for (const key of keys) {
-		const text = value[key];
-		if (typeof text !== "string") continue;
-		const projected = mask(text);
-		if (projected === text) continue;
-		(result ??= { ...value })[key] = projected;
-	}
-	return (result as T | undefined) ?? value;
-}
-
-function mapChanged<T>(items: T[], project: (item: T) => T): T[] {
-	let result: T[] | undefined;
-	for (let index = 0; index < items.length; index++) {
-		const item = items[index];
-		const next = project(item);
-		if (next !== item) (result ??= items.slice())[index] = next;
-	}
-	return result ?? items;
-}
-
-function cursorRecordHasSecret(record: string, hasSecret: (value: unknown) => boolean): boolean {
-	const parsed = tryParseJson(record);
-	if (parsed === null) return hasSecret(record);
-	if (!isRecord(parsed)) return typeof parsed === "string" && hasSecret(parsed);
-	const { content } = parsed;
-	if (typeof content === "string") return hasSecret(content);
-	return (
-		Array.isArray(content) &&
-		content.some(part => {
-			if (!isRecord(part)) return typeof part === "string" && hasSecret(part);
-			switch (part.type) {
-				case "text":
-				case "reasoning":
-					return hasSecret(part.text);
-				case "tool-call":
-					return hasSecret(part.args);
-				case "tool-result":
-					return hasSecret(part.result);
-				default:
-					return false;
-			}
-		})
-	);
-}
-
-function geminiPartHasSecret(part: Record<string, unknown>, hasSecret: (value: unknown) => boolean): boolean {
-	return (
-		hasSecret(part.text) ||
-		(isRecord(part.functionCall) && hasSecret(part.functionCall.args)) ||
-		(isRecord(part.functionResponse) && hasSecret(part.functionResponse.response)) ||
-		(isRecord(part.executableCode) && hasSecret(part.executableCode.code)) ||
-		(isRecord(part.codeExecutionResult) && hasSecret(part.codeExecutionResult.output)) ||
-		(isRecord(part.fileData) && hasSecret(part.fileData.fileUri))
-	);
 }
