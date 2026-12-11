@@ -74,6 +74,25 @@ const wrapMcp = (result: MCPToolCallResult) =>
 	wrapToolWithMetaNotice(CustomToolAdapter.wrap(toolFor(result), () => ({}) as CustomToolContext));
 
 describe("MCP bridge structuredContent", () => {
+	it("keeps JSON refusals parseable without reporting success to eval", async () => {
+		const payload = '  {"error":"CONFLICT","id":9007199254740993}';
+		const result = await build({ isError: true, content: [text(payload)] });
+		const { value } = evalDetails("mcp__rhizome-mcp_list_issues", {}, result);
+		expect(result.isError).toBe(true);
+		expect(value.hasError).toBe(true);
+		expect(value.text).toBe(payload);
+	});
+
+	it("distinguishes a JSON error list from a bracketed diagnostic or a mixed reply", async () => {
+		const list = '[{"error":"invalid field"}]';
+		const rendered = await modelText({ isError: true, content: [text(list)] });
+		expect(JSON.parse(rendered)).toEqual([{ error: "invalid field" }]);
+		const diagnostic = "[invalid field]";
+		expect(await modelText({ isError: true, content: [text(diagnostic)] })).toBe(`Error: ${diagnostic}`);
+		const mixed = await build({ isError: true, content: [text(list)], structuredContent: { retry: false } });
+		expect(mixed.content[0]).toEqual(text(`Error: ${list}`));
+	});
+
 	it("accepts structured content that is not an object", async () => {
 		// The modern revision allows any JSON value here, `null` included.
 		const empty = await build({ content: [text("done")], structuredContent: null });
