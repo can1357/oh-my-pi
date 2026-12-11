@@ -517,6 +517,16 @@ describe("antigravity-cli replayPrompt", () => {
 		expect(() => replayPrompt(history)).toThrow(/required context.*prompt was not sent/);
 	});
 
+	it("rejects a user steer that would replace the summary holding its task", () => {
+		const history: Message[] = [
+			summary("SUMMARY: the current task ".padEnd(6_000, "s")),
+			assistantMessage([{ type: "toolCall", id: "active", name: "read", arguments: {} }]),
+			toolResultMessage("active", "r".repeat(146_000)),
+			user("Also run the tests"),
+		];
+		expect(() => replayPrompt(history)).toThrow(/required context.*prompt was not sent/);
+	});
+
 	it("resumes the running turn when a mid-turn transcript ends in a tool result", () => {
 		const blocks = replayPrompt(turn().slice(0, 3));
 		const last = blocks.at(-1);

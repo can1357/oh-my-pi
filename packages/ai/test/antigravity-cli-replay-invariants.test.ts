@@ -95,12 +95,6 @@ it("keeps the request and complete tool groups in every bounded replay, or rejec
 		) {
 			expect(sent.at(-1), `seed ${seed} input`).toBe(last.content);
 		}
-		if (last.role !== "user") {
-			const latestTask = messages.findLastIndex(message => message.role === "user" && !isSummary(message));
-			const latestSummary = messages.findLastIndex(isSummary);
-			const request = messages[Math.max(latestTask, latestSummary)];
-			if (request?.role === "user") expect(sent, `seed ${seed} request`).toContain(request.content as string);
-		}
 		const turnEnd = messages.findLastIndex(
 			message =>
 				message.role === "assistant" &&
@@ -108,9 +102,23 @@ it("keeps the request and complete tool groups in every bounded replay, or rejec
 				message.stopDetails?.type !== "pause_turn" &&
 				!message.content.some(part => part.type === "toolCall"),
 		);
-		for (const message of messages.slice(turnEnd + 1)) {
+		const turn = messages.slice(turnEnd + 1);
+		for (const message of turn) {
 			if ((message.role === "user" && !isSummary(message)) || message.role === "developer") {
 				expect(sent, `seed ${seed} active input`).toContain(message.content as string);
+			}
+		}
+		let opening = 0;
+		while (opening < turn.length && (turn[opening]!.role === "user" || turn[opening]!.role === "developer"))
+			opening++;
+		if (!turn.slice(0, opening).some(message => message.role === "user" && !isSummary(message))) {
+			const latestTask = messages.findLastIndex(
+				(message, index) => index <= turnEnd && message.role === "user" && !isSummary(message),
+			);
+			const latestSummary = messages.findLastIndex(isSummary);
+			for (const index of [latestTask, latestSummary > latestTask ? latestSummary : -1]) {
+				const request = messages[index];
+				if (request?.role === "user") expect(sent, `seed ${seed} request`).toContain(request.content as string);
 			}
 		}
 
