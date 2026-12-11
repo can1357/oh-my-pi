@@ -15,21 +15,29 @@ import type { Seen } from "./state";
  * run it is in. Neighbouring qualified runs share a marker, including an isolated brace or short block opener
  * between them; novel text such as a changed status stays visible.
  */
-export function witnessedRuns(lines: readonly string[], seen: Seen, run: number, keep?: readonly boolean[]): boolean[] {
+export function witnessedRuns(
+	lines: readonly string[],
+	context: Seen,
+	provisional: Seen,
+	run: number,
+	keep?: readonly boolean[],
+): boolean[] {
 	const mask = Array.from<boolean>({ length: lines.length }).fill(false);
-	if (!seen.lines.size) return mask;
+	if (!context.lines.size && !provisional.lines.size) return mask;
 	const keys = lines.map(norm);
 	const open = (i: number) => !keep?.[i] && !MARKER.test(lines[i]);
 	for (let i = 0; i < lines.length;) {
-		if (!open(i) || !seen.lines.has(keys[i])) {
+		if (!open(i) || (!context.lines.has(keys[i]) && !provisional.lines.has(keys[i]))) {
 			i++;
 			continue;
 		}
 		let last = i;
 		let count = 1;
 		// A pair names two lines of the context, so a line it reaches is seen or short.
-		for (let j = i + 1; j < lines.length && open(j) && seen.pairs.has(pairKey(keys[j - 1], keys[j])); j++) {
-			if (!seen.lines.has(keys[j])) continue;
+		for (let j = i + 1; j < lines.length && open(j); j++) {
+			const pair = pairKey(keys[j - 1], keys[j]);
+			if (!context.pairs.has(pair) && !provisional.pairs.has(pair)) break;
+			if (!context.lines.has(keys[j]) && !provisional.lines.has(keys[j])) continue;
 			count++;
 			last = j;
 		}
