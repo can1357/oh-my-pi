@@ -41,6 +41,8 @@ export interface TextPrompt {
 	images?: readonly ImageContent[];
 	/** Format-correction attempt; chat backends may enforce tool suppression on the wire. */
 	retry?: boolean;
+	/** The answers' shape; backends that can enforce it send it with the request. Keyword replies stay valid. */
+	answerSchema?: AnswerSchema;
 }
 
 export interface TextCompletion {
@@ -263,6 +265,38 @@ export function parseAnswer(id: string, question: Question, reply: string): Answ
 	}
 }
 
+export type AnswerProperty = { type: "string"; enum: string[] } | { type: "integer"; enum: number[] };
+
+/** Object schema with one property per question id: choice labels, `yes`/`no`, or score level numbers. */
+export type AnswerSchema = {
+	type: "object";
+	properties: Record<string, AnswerProperty>;
+	required: string[];
+	additionalProperties: false;
+};
+
+export function buildAnswerSchema(questions: Questions): AnswerSchema {
+	// Null prototype: a question id such as `__proto__` must become an own property, not set the prototype.
+	const properties: Record<string, AnswerProperty> = Object.create(null);
+	for (const id in questions) {
+		const question = questions[id];
+		switch (question.type) {
+			case "choice":
+				properties[id] = { type: "string", enum: Object.keys(question.criteria) };
+				break;
+			case "noul":
+				properties[id] = { type: "string", enum: ["yes", "no"] };
+				break;
+			case "score":
+				properties[id] = { type: "integer", enum: question.criteria.map((_level, index) => index) };
+				break;
+			case "box":
+				throw new AIError.ValidationError(`judgment "${id}": text judges cannot answer box questions`);
+		}
+	}
+	return { type: "object", properties, required: Object.keys(properties), additionalProperties: false };
+}
+
 export class TextJudge implements Judge {
 	readonly supportsImages?: boolean;
 	readonly label: string;
@@ -287,7 +321,10 @@ export class TextJudge implements Judge {
 			if (request.questions[id].type !== "box") continue;
 			throw new AIError.ValidationError(`Text judgment backend ${this.label} does not answer box questions`);
 		}
-		const rendered = renderJudgmentPrompt(request, { guardState: this.#backend.guardState });
+		const rendered: TextPrompt = {
+			...renderJudgmentPrompt(request, { guardState: this.#backend.guardState }),
+			answerSchema: buildAnswerSchema(request.questions),
+		};
 		const retries = this.#backend.parseRetries ?? 0;
 		for (let attempt = 0; ; attempt++) {
 			const textPrompt =

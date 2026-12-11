@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Claude Haiku 5.5 judgments send the answer schema as a forced strict tool on the first attempt and fall back to the keyword path when the provider rejects it ([#21003](https://github.com/can1357/oh-my-pi/issues/21003), [#21498](https://github.com/can1357/oh-my-pi/pull/21498) by [@JamieJ5926](https://github.com/JamieJ5926))
 ### Breaking Changes
 
 - Removed `StreamOptions.relocateDemotedReasoning`. Switching to Claude no longer adds foreign reasoning to tool results.

@@ -3,12 +3,13 @@
  * LLM serve {@link TextJudge} when no native judgment provider is configured.
  */
 import { type } from "@oh-my-pi/omptype";
+import { resolveCatalogPolicy } from "@oh-my-pi/pi-catalog/compat/catalog-policy";
 import * as AIError from "../error";
 import { retryTransientCompletion } from "../oneshot-retry";
 import { sendsImageInputOnWire } from "../providers/vision-guard";
 import { completeSimple } from "../stream";
 import type { Api, AssistantMessage, Model, SimpleStreamOptions, Tool } from "../types";
-import type { TextBackend, TextCompletion, TextPrompt } from "./text";
+import type { AnswerSchema, TextBackend, TextCompletion, TextPrompt } from "./text";
 import type { JudgeOptions } from "./types";
 
 /**
@@ -34,14 +35,53 @@ const SUBMIT_JUDGMENT: Tool = {
 	strict: true,
 };
 
-export type ChatTextBackendOptions = Pick<SimpleStreamOptions, "apiKey" | "sessionId" | "metadata"> & {
+/** Name of the answers' schema tool, sent on the first attempt of models whose catalog allows it. */
+const ANSWER_SCHEMA_TOOL_NAME = "submit_judgment_answers";
+
+/** A 400 whose message names the tool, schema or strict mode is the provider refusing the schema. */
+const SCHEMA_REJECTION = /tool|schema|strict/i;
+
+/** Forced tool choice and strict tool input: the model is asked for the answers' schema on the first attempt. */
+function sendsAnswerSchema(model: Model<Api>): boolean {
+	return resolveCatalogPolicy(model).judgmentAnswerSchema === true && model.compat?.disableStrictTools !== true;
+}
+
+function answerTool(schema: AnswerSchema): Tool {
+	return {
+		name: ANSWER_SCHEMA_TOOL_NAME,
+		description: "Submit the answer to each question, keyed by question id.",
+		parameters: schema,
+		strict: true,
+	};
+}
+
+/** Schema answers as the keyword text `TextJudge` parses: the bare answer for one question, `<id>: <answer>` lines for several. */
+function answerText(schema: AnswerSchema, args: Record<string, unknown>): string {
+	const ids = Object.keys(schema.properties);
+	const lines: string[] = [];
+	for (const id of ids) {
+		const value = args[id];
+		if (typeof value !== "string" && typeof value !== "number") continue;
+		lines.push(ids.length === 1 ? String(value) : `${id}: ${value}`);
+	}
+	return lines.join("\n");
+}
+
+export type ChatTextBackendOptions = Pick<SimpleStreamOptions, "apiKey" | "sessionId" | "metadata" | "fetch"> & {
 	/** Receives every completed attempt (including transient failures) for usage accounting. */
 	onAttempt?: (message: AssistantMessage) => void;
 };
 
+/**
+ * Models whose provider refused the answer schema. Process-wide, because coding-agent builds a new backend per judgment.
+ * Keyed by provider, model id and base URL.
+ */
+const schemaRejectedFor = new Set<string>();
+
 /** Chat completions with reasoning disabled, temperature 0, and transient-failure retry. */
 export function chatTextBackend(model: Model<Api>, options: ChatTextBackendOptions): TextBackend {
 	const supportsImages = sendsImageInputOnWire(model);
+	const schemaKey = `${model.provider}/${model.id}/${model.baseUrl ?? ""}`;
 	return {
 		api: model.api,
 		provider: model.provider,
@@ -54,36 +94,69 @@ export function chatTextBackend(model: Model<Api>, options: ChatTextBackendOptio
 					`Chat judgment backend ${model.provider}/${model.id} does not support image inputs`,
 				);
 			}
-			const response = await retryTransientCompletion(
-				() =>
-					completeSimple(
-						model,
-						{
-							systemPrompt: [prompt.system],
-							messages: [
-								{
-									role: "user",
-									content: prompt.images?.length
-										? [{ type: "text" as const, text: prompt.user }, ...prompt.images]
-										: prompt.user,
-									timestamp: Date.now(),
-								},
-							],
-							tools: prompt.retry ? [SUBMIT_JUDGMENT] : undefined,
-						},
-						{
-							apiKey: options.apiKey,
-							sessionId: options.sessionId,
-							metadata: options.metadata,
-							maxTokens: JUDGMENT_CHAT_MAX_TOKENS,
-							temperature: 0,
-							disableReasoning: true,
-							toolChoice: prompt.retry ? { type: "function", name: SUBMIT_JUDGMENT.name } : undefined,
-							signal: judge.signal,
-						},
-					),
-				{ signal: judge.signal, provider: model.provider, baseUrl: model.baseUrl, onAttempt: options.onAttempt },
-			);
+			// `answerSchema` set: the schema tool, forced on the first attempt too. Otherwise the keyword path: a tool only on retry.
+			const attempt = (answerSchema: AnswerSchema | undefined): Promise<AssistantMessage> =>
+				retryTransientCompletion(
+					() =>
+						completeSimple(
+							model,
+							{
+								systemPrompt: [prompt.system],
+								messages: [
+									{
+										role: "user",
+										content: prompt.images?.length
+											? [{ type: "text" as const, text: prompt.user }, ...prompt.images]
+											: prompt.user,
+										timestamp: Date.now(),
+									},
+								],
+								tools: answerSchema ? [answerTool(answerSchema)] : prompt.retry ? [SUBMIT_JUDGMENT] : undefined,
+							},
+							{
+								apiKey: options.apiKey,
+								sessionId: options.sessionId,
+								metadata: options.metadata,
+								fetch: options.fetch,
+								maxTokens: JUDGMENT_CHAT_MAX_TOKENS,
+								temperature: 0,
+								disableReasoning: true,
+								toolChoice: answerSchema
+									? { type: "function", name: ANSWER_SCHEMA_TOOL_NAME }
+									: prompt.retry
+										? { type: "function", name: SUBMIT_JUDGMENT.name }
+										: undefined,
+								signal: judge.signal,
+							},
+						),
+					{ signal: judge.signal, provider: model.provider, baseUrl: model.baseUrl, onAttempt: options.onAttempt },
+				);
+			const schema =
+				prompt.answerSchema && !schemaRejectedFor.has(schemaKey) && sendsAnswerSchema(model) ? prompt.answerSchema : undefined;
+			let answerSchema = schema;
+			let response: AssistantMessage | undefined;
+			try {
+				response = await attempt(answerSchema);
+			} catch (error) {
+				if (
+					!schema ||
+					AIError.status(error) !== 400 ||
+					!SCHEMA_REJECTION.test(error instanceof Error ? error.message : "")
+				)
+					throw error;
+			}
+			// The provider refused the schema (HTTP 400, thrown or resolved): answer on the keyword path, and never send it again.
+			if (
+				!response ||
+				(schema &&
+					response.stopReason === "error" &&
+					response.errorStatus === 400 &&
+					SCHEMA_REJECTION.test(response.errorMessage ?? ""))
+			) {
+				schemaRejectedFor.add(schemaKey);
+				answerSchema = undefined;
+				response = await attempt(undefined);
+			}
 			if (response.stopReason === "aborted" || judge.signal?.aborted) {
 				throw judge.signal?.reason instanceof Error
 					? judge.signal.reason
@@ -94,12 +167,19 @@ export function chatTextBackend(model: Model<Api>, options: ChatTextBackendOptio
 					provider: model.provider,
 				});
 			}
+			const answerCall = answerSchema
+				? response.content.find(block => block.type === "toolCall" && block.name === ANSWER_SCHEMA_TOOL_NAME)
+				: undefined;
 			let text = "";
-			for (const block of response.content) {
-				if (block.type === "text") text += (text ? " " : "") + block.text;
-				if (prompt.retry && block.type === "toolCall" && block.name === SUBMIT_JUDGMENT.name) {
-					const answer = block.arguments.answer;
-					if (typeof answer === "string") text += (text ? " " : "") + answer;
+			if (answerSchema && answerCall?.type === "toolCall") {
+				text = answerText(answerSchema, answerCall.arguments);
+			} else {
+				for (const block of response.content) {
+					if (block.type === "text") text += (text ? " " : "") + block.text;
+					if (prompt.retry && block.type === "toolCall" && block.name === SUBMIT_JUDGMENT.name) {
+						const answer = block.arguments.answer;
+						if (typeof answer === "string") text += (text ? " " : "") + answer;
+					}
 				}
 			}
 			return { text: text.trim(), usage: response.usage };

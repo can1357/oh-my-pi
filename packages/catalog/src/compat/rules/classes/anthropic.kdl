@@ -301,6 +301,9 @@ class "anthropic" {
 	family "haiku" {
 		revision ">=5.5 <6" {
 			thinking-prefix-binding #true
+			// Haiku 5.5 accepts a forced tool_choice (https://platform.claude.com/docs/en/models/haiku-5-5/migration-guide),
+			// while Opus 5.5 and Sonnet 5.5 reject it (rows above), so only Haiku 5.5 gets the answer schema.
+			judgment-answer-schema #true
 		}
 	}
 	on "anthropic" "cloudflare-ai-gateway" "google-vertex" {
