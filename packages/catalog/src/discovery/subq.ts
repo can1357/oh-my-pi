@@ -22,6 +22,8 @@ export function normalizeSubqSystemOneBaseUrl(baseUrl: string): string {
 export interface SubqModelDiscoveryOptions {
 	apiKey: string;
 	baseUrl?: string;
+	/** APIs the configured `baseUrl` covers; Snap rows stay on the canonical endpoint when it excludes `subq-systemone`. */
+	baseUrlApis?: readonly Api[];
 	signal?: AbortSignal;
 	fetch?: FetchImpl;
 }
@@ -40,10 +42,11 @@ export async function fetchSubqModels(options: SubqModelDiscoveryOptions): Promi
 		mapModel: (_entry, defaults) => {
 			const api = apiRouteFor("subq", defaults.id)?.api;
 			if (api === "subq-systemone") {
+				const snapCovered = options.baseUrlApis === undefined || options.baseUrlApis.includes("subq-systemone");
 				return {
 					...defaults,
 					api,
-					baseUrl: systemOneBaseUrl,
+					baseUrl: snapCovered ? systemOneBaseUrl : normalizeSubqSystemOneBaseUrl(SUBQ_API_BASE_URL),
 					supportsTools: false,
 				};
 			}

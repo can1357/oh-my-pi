@@ -14,7 +14,7 @@ const savant = (id: string): ModelSpec => ({
 	baseUrl: "https://api.subq.ai/v1",
 	reasoning: true,
 	input: ["text", "image"],
-	cost: { input: 0.1, output: 0.5, cacheRead: 0.01, cacheWrite: 0 },
+	cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
 	contextWindow: 4_000_000,
 	maxTokens: 128_000,
 });
@@ -38,7 +38,7 @@ describe("SubQ native provider", () => {
 			input: ["text", "image"],
 			contextWindow: 4_000_000,
 			maxTokens: 128_000,
-			cost: { input: 0.1, output: 0.5, cacheRead: 0.01, cacheWrite: 0 },
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
 		});
 		expect(buildModel(models.get("subq-snap-1.3")!)).toMatchObject({
 			api: "subq-systemone",
@@ -48,7 +48,7 @@ describe("SubQ native provider", () => {
 			supportsTools: false,
 			contextWindow: 393_216,
 			maxTokens: null,
-			cost: { input: 0.04, output: 0, cacheRead: 0, cacheWrite: 0 },
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
 			kind: "judge",
 		});
 		// An unclassified family stays a plain chat row instead of inheriting
@@ -73,6 +73,24 @@ describe("SubQ native provider", () => {
 			"https://proxy.example/subq",
 		);
 		expect(models.get("subq-snap-1.3")?.baseUrl).toBe("https://proxy.example/subq");
+	});
+
+	test("keeps Snap rows on the authored endpoint when a scoped override covers chat only", async () => {
+		const baseUrl = "https://proxy.example/subq/v1";
+		const { fetch, calls } = listFetch([{ id: "subq-savant-1.4" }, { id: "subq-snap-1.3" }]);
+		const options = subqModelManagerOptions({
+			apiKey: "subq-test-key",
+			baseUrl,
+			baseUrlApis: ["openai-completions"],
+			fetch,
+		});
+		const models = await discoverById(options);
+
+		expect(calls).toMatchObject([{ url: `${baseUrl}/models`, authorization: "Bearer subq-test-key" }]);
+		expect(options.staticModels?.find(model => model.id === "subq-savant-1.4")?.baseUrl).toBe(baseUrl);
+		expect(options.staticModels?.find(model => model.id === "subq-snap-1.3")?.baseUrl).toBe("https://api.subq.ai");
+		expect(models.get("subq-savant-1.4")?.baseUrl).toBe(baseUrl);
+		expect(models.get("subq-snap-1.3")?.baseUrl).toBe("https://api.subq.ai");
 	});
 
 	test("applies the Savant effort ladder to discovered and bundled rows", () => {
