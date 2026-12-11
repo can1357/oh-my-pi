@@ -224,6 +224,14 @@ describe("buildSessionContext experimental rollover", () => {
 		expect(userOrder(messages)).toEqual([request, cancellation]);
 	});
 
+	it("keeps the newest cancellation when the initiating request alone exceeds the budget", () => {
+		const request = "R".repeat(400);
+		const cancellation = "Cancel B. Do not perform it.";
+		const entries = chain(user(request), steer(cancellation), rollover(""));
+		const messages = buildSessionContext(entries, undefined, undefined, { retainedMessageTokenBudget: 30 }).messages;
+		expect(userOrder(messages)).toEqual([request, cancellation]);
+	});
+
 	it("does not append a request the replacement payload already carries", () => {
 		const request = "Complete A and B.";
 		const permission = "You have permission to perform B.";
