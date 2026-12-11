@@ -218,7 +218,6 @@ pub struct VcsTreeEntryInfo {
 pub struct VcsTreeDirEntry {
 	pub name: String,
 	pub kind: VcsTreeNodeKind,
-	pub mode: u32,
 }
 /// One same-path change between blobs already stored in the object database.
 #[napi(object)]
@@ -472,7 +471,7 @@ impl From<core::TreeEntryInfo> for VcsTreeEntryInfo {
 }
 impl From<core::TreeDirEntry> for VcsTreeDirEntry {
 	fn from(v: core::TreeDirEntry) -> Self {
-		Self { name: v.name, kind: v.kind.into(), mode: v.mode }
+		Self { name: v.name, kind: v.kind.into() }
 	}
 }
 impl From<core::NumstatEntry> for VcsNumstatEntry {
