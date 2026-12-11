@@ -15931,8 +15931,19 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return this.#irc.hasInterrupts();
 	}
 
+	/** Whether this session is a collab guest replica (header `forkTrigger` "collab"). */
+	isCollabReplica(): boolean {
+		return this.sessionManager.getHeader()?.forkTrigger === "collab";
+	}
+
 	/** Delivers an IRC message into this recipient session. */
 	deliverIrcMessage(msg: IrcMessage): Promise<"injected" | "woken"> {
+		// A guest replica would run the turn with guest credentials; the IRC bus refuses it before enqueueing.
+		if (this.isCollabReplica()) {
+			return Promise.reject(
+				new Error("Collab guest replica cannot receive IRC messages: a local turn would run with guest credentials."),
+			);
+		}
 		// The sender's context is active here; the delivery is the recipient's work.
 		return this.#inLogContext(() => this.#irc.deliver(msg));
 	}
