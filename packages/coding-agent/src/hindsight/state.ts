@@ -921,16 +921,14 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 	 * Hybrid search over this session's bank mental models, scoped by the same
 	 * tag filter as recall/reflect. `content` is the server's `snippet` (the
 	 * model's opening text), not the full body; read the full model via the
-	 * mental-models list/get surfaces.
+	 * mental-models list/get surfaces. Independent of `mentalModelsEnabled`, which
+	 * only gates boot-time injection of models into the system prompt.
 	 */
 	async searchMentalModels(
 		query: string,
 		limit?: number,
 		signal?: AbortSignal,
 	): Promise<{ id: string; name: string; content: string; score: number }[]> {
-		if (!this.config.mentalModelsEnabled) {
-			throw new Error("Hindsight mental models are disabled (hindsight.mentalModelsEnabled).");
-		}
 		const trimmed = query.trim();
 		if (!trimmed) throw new Error("Mental model search query must not be empty.");
 		const response = await this.client.searchMentalModels(this.bankId, trimmed, {

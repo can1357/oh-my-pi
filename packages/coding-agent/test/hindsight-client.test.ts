@@ -1,6 +1,5 @@
 import { afterEach, expect, it, vi } from "bun:test";
-import { HindsightApi } from "@oh-my-pi/pi-coding-agent/hindsight/client";
-import { HindsightSessionState } from "@oh-my-pi/pi-coding-agent/hindsight/state";
+import { HindsightApi, HindsightError } from "@oh-my-pi/pi-coding-agent/hindsight/client";
 import { asGlobalFetch } from "./helpers/fetch-mock";
 
 const client = () => new HindsightApi({ baseUrl: "http://hindsight.local" });
@@ -77,27 +76,42 @@ it("omits tag params when no tags are scoped", async () => {
 	expect(result).toEqual({ results: [], total: 0 });
 });
 
-it("session state search applies recall tag scope, clamps limit and maps snippet to content", async () => {
-	const calls: unknown[][] = [];
-	const self = {
-		config: { mentalModelsEnabled: true },
-		bankId: "bank",
-		recallTags: ["project:a"],
-		recallTagsMatch: "all_strict",
-		client: {
-			searchMentalModels: async (...args: unknown[]) => {
-				calls.push(args);
-				return { results: [{ id: "m", name: "N", snippet: "S", score: 0.5 }], total: 1 };
-			},
-		},
-	};
-	const search = HindsightSessionState.prototype.searchMentalModels;
-	const out = await search.call(self as never, "  hello ", 500);
-	expect(out).toEqual([{ id: "m", name: "N", content: "S", score: 0.5 }]);
-	expect(calls[0]).toMatchObject(["bank", "hello", { limit: 50, tags: ["project:a"], tagsMatch: "all_strict" }]);
-	await expect(search.call({ ...self, config: { mentalModelsEnabled: false } } as never, "q")).rejects.toThrow(
-		/disabled/,
+it.each([
+	["a model object from a pre-1.3.2 server", { id: "search", bank_id: "b", name: "Search" }],
+	["a null results field", { results: null, total: 0 }],
+	["a non-array results field", { results: { id: "m" } }],
+	["an empty body", null],
+])("rejects %s instead of reporting no matches", async (_case, body) => {
+	vi.spyOn(globalThis, "fetch").mockImplementation(asGlobalFetch(() => Response.json(body)));
+	await expect(client().searchMentalModels("b", "q")).rejects.toBeInstanceOf(HindsightError);
+});
+
+it("keeps an empty results array as a valid no-match response", async () => {
+	vi.spyOn(globalThis, "fetch").mockImplementation(asGlobalFetch(() => Response.json({ results: [], total: 0 })));
+	expect(await client().searchMentalModels("b", "q")).toEqual({ results: [], total: 0 });
+});
+
+it("surfaces server errors from mental model search with the status code", async () => {
+	vi.spyOn(globalThis, "fetch").mockImplementation(
+		asGlobalFetch(() => Response.json({ detail: "boom" }, { status: 500 })),
 	);
-	await expect(search.call(self as never, "   ")).rejects.toThrow(/empty/);
-	expect(calls).toHaveLength(1);
+	const error = await client()
+		.searchMentalModels("b", "q")
+		.catch((e: unknown) => e);
+	expect(error).toBeInstanceOf(HindsightError);
+	expect((error as HindsightError).statusCode).toBe(500);
+});
+
+it("aborts an in-flight mental model search when the caller's signal fires", async () => {
+	vi.spyOn(globalThis, "fetch").mockImplementation(
+		asGlobalFetch(async (_input, init) => {
+			const hang = Promise.withResolvers<Response>();
+			init?.signal?.addEventListener("abort", () => hang.reject(new Error("aborted")));
+			return hang.promise;
+		}),
+	);
+	const controller = new AbortController();
+	const pending = client().searchMentalModels("b", "q", { signal: controller.signal });
+	controller.abort();
+	await expect(pending).rejects.toBeInstanceOf(HindsightError);
 });

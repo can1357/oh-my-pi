@@ -1,6 +1,6 @@
 import { type } from "@oh-my-pi/omptype";
 import type { AgentTool, AgentToolResult } from "@oh-my-pi/pi-agent-core";
-import { prompt, untilAborted } from "@oh-my-pi/pi-utils";
+import { prompt, sanitizeText, toError, untilAborted } from "@oh-my-pi/pi-utils";
 import { isHindsightConfigured, loadHindsightConfig } from "../hindsight/config";
 import { cfgMemoryBackend } from "../memory-backend/settings";
 import searchMentalModelsDescription from "../prompts/tools/search-mental-models.md" with { type: "text" };
@@ -46,16 +46,28 @@ export class SearchMentalModelsTool implements AgentTool<typeof searchMentalMode
 	async execute(_id: string, params: SearchMentalModelsParams, signal?: AbortSignal): Promise<AgentToolResult> {
 		return untilAborted(signal, async () => {
 			const state = requireHindsight(this.session);
-			const models = await logFailure("search_mental_models", { bankId: state.bankId }, () =>
-				state.searchMentalModels(params.query, params.limit),
-			);
+			const models = await logFailure("search_mental_models", { bankId: state.bankId }, async () => {
+				try {
+					return await state.searchMentalModels(params.query, params.limit, signal);
+				} catch (err) {
+					// Server error detail is echoed in the message. Safe messages and aborts pass through
+					// untouched; an unsafe one is replaced by a sanitized error that keeps the original as cause.
+					const error = toError(err);
+					const message = sanitizeText(error.message);
+					if (message === error.message || signal?.aborted) throw error;
+					throw new Error(message, { cause: error });
+				}
+			});
 			if (models.length === 0) {
 				return { content: [{ type: "text", text: NOTHING_FOUND }], details: { count: 0 } };
 			}
 			const noun = models.length === 1 ? "mental model" : "mental models";
-			const blocks = models.map(
-				(m, i) => `${i + 1}. [${m.score.toFixed(2)}] ${m.name} (${m.id})\n${m.content.trim()}`,
-			);
+			// Names, ids and snippets are server data: the heading stays one line so a name cannot
+			// forge another entry, and no escape sequences reach the terminal or shell output.
+			const blocks = models.map((m, i) => {
+				const heading = sanitizeText(`${m.name} (${m.id})`).replace(/\s+/g, " ").trim();
+				return `${i + 1}. [${m.score.toFixed(2)}] ${heading}\n${sanitizeText(m.content).trim()}`;
+			});
 			const text = `Found ${models.length} ${noun}:\n\n${blocks.join("\n\n")}`;
 			return { content: [{ type: "text", text }], details: { count: models.length } };
 		});

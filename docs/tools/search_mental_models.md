@@ -31,6 +31,8 @@
 
 ## Errors
 
-- Search requires Hindsight 1.3.2 or later, `hindsight.mentalModelsEnabled`, and a nonblank query.
+- Search requires Hindsight 1.3.2 or later and a nonblank query. It works regardless of `hindsight.mentalModelsEnabled`, which only controls injecting models into the system prompt at session start.
+- A response without a `results` array (what servers before 1.3.2 return) is an error, not "no matches"; an empty `results` array is a normal no-match.
+- The call's abort signal cancels the in-flight request.
 - Throws `Hindsight backend is not initialised for this session.` when no state exists.
 - Backend failures are logged (`search_mental_models failed`) and rethrown.

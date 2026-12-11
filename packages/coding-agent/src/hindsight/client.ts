@@ -639,7 +639,16 @@ export class HindsightApi implements HindsightClientApi {
 				timeoutMs: this.#recallTimeoutMs,
 			},
 		);
-		const results = response.results ?? [];
+		// Servers before 1.3.2 route `/mental-models/search` to the get-by-id handler, which
+		// answers with a model object (no `results`). Treat that as unsupported, not as "no hits".
+		const results = (response as Partial<MentalModelSearchResponse> | null)?.results;
+		if (!Array.isArray(results)) {
+			throw new HindsightError(
+				"Hindsight returned no mental model search results; mental model search requires Hindsight 1.3.2 or later.",
+				undefined,
+				response,
+			);
+		}
 		return { results, total: response.total ?? results.length };
 	}
 

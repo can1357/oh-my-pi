@@ -1,11 +1,13 @@
 /** @jsxImportSource @oh-my-pi/pi-tui */
 /**
  * Memory tools: `retain` (the memories being stored, as a list), `recall`
- * (the query and what was found) and `reflect` (the query and the answer as
- * markdown). Each head is the tool name with its query and outcome.
+ * (the query and what was found), `reflect` (the query and the answer as
+ * markdown) and `search_mental_models` (the query and the matched models as
+ * plain text). Each head is the tool name with its query and outcome.
  *
  * Terminal look: `memory` (`src/ui/styles/tools/memory.ts`).
  */
+import { sanitizeText } from "@oh-my-pi/pi-utils";
 import type { TspSpan } from "@oh-my-pi/pi-wire";
 import { replaceTabs } from "@oh-my-pi/pi-tui/text/width";
 import type { ToolPresenter, ToolResult, ToolView } from "./contract";
@@ -57,11 +59,11 @@ function label(title: string, ...parts: (string | undefined)[]): TspSpan[] {
 
 function queryOf(args: QueryArgs | undefined): string | undefined {
 	const query = args?.query?.trim();
-	return query ? replaceTabs(query) : undefined;
+	return query ? replaceTabs(sanitizeText(query)) : undefined;
 }
 
 function errorView(title: string, result: ToolResult, query: string | undefined): ToolView {
-	const message = resultText(result).trim() || `${title} failed`;
+	const message = sanitizeText(resultText(result)).trim() || `${title} failed`;
 	return {
 		label: label(title, query),
 		tone: "error",
@@ -219,6 +221,61 @@ export const reflectPresenter: ToolPresenter<QueryArgs> = {
 	},
 };
 
+const FOUND_MODELS = /^Found (\d+) mental models?/;
+
+/** Mental model search results as plain text: server-provided names and snippets never reach an ANSI card. */
+export const searchMentalModelsPresenter: ToolPresenter<QueryArgs, { count?: number } | undefined> = {
+	inline: true,
+	merge: true,
+	call: args => {
+		const query = queryOf(args);
+		return {
+			label: label("Search mental models", query),
+			term: { look: "memory", title: "Search mental models", query } satisfies MemoryTerm,
+		};
+	},
+	result(result, _state, args): ToolView {
+		const query = queryOf(args);
+		if (result.isError) return errorView("Search mental models", result, query);
+		const text = sanitizeText(resultText(result)).trim();
+		const count = result.details?.count ?? Number(FOUND_MODELS.exec(text)?.[1] ?? 0);
+		if (count === 0) {
+			return {
+				label: label("Search mental models", query, "no matches"),
+				tone: "warning",
+				term: {
+					look: "memory",
+					result: true,
+					title: "Search mental models",
+					query,
+					outcome: "no matches",
+				} satisfies MemoryTerm,
+			};
+		}
+		const outcome = `${count} found`;
+		const lines = text
+			.split("\n")
+			.slice(1)
+			.filter(line => line.trim() !== "")
+			.map(replaceTabs);
+		return {
+			label: label("Search mental models", query, outcome),
+			preview: { lines: 0 },
+			body: lines.length > 0 ? <text spans={[{ s: "muted", t: lines.join("\n") }]} wrap="word" /> : undefined,
+			term: {
+				look: "memory",
+				result: true,
+				title: "Search mental models",
+				query,
+				outcome,
+				lines,
+				collapsedLines: 0,
+			} satisfies MemoryTerm,
+		};
+	},
+};
+
 registerToolPresenter("retain", retainPresenter);
 registerToolPresenter("recall", recallPresenter);
 registerToolPresenter("reflect", reflectPresenter);
+registerToolPresenter("search_mental_models", searchMentalModelsPresenter);
