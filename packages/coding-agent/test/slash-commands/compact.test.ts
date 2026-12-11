@@ -1,8 +1,14 @@
 import { describe, expect, it, vi } from "bun:test";
 import { CompactionCancelledError } from "@oh-my-pi/pi-agent-core/compaction";
 import type { CompactOptions } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
+import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
+import { buildTuiBuiltinSlashCommands } from "@oh-my-pi/pi-coding-agent/slash-commands/builtin-registry";
 import { USER_INTERRUPT_LABEL } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { acpSlash, tuiSlash } from "../helpers/codingagen-29";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { ArtifactManager } from "@oh-my-pi/pi-coding-agent/session/artifacts";
+import { TempDir } from "@oh-my-pi/pi-utils";
+import { assistantMessage, userMessage } from "../helpers/agent-session-8";
 
 const acp = () => {
 	const compact = vi.fn(async (_instructions?: string, _options?: CompactOptions) => {});
@@ -10,6 +16,61 @@ const acp = () => {
 	const h = acpSlash({ compact, getContextUsage: () => undefined });
 	return { compact, backgroundTasks, ...h };
 };
+
+it("exports an offline recovery brief from the viewed branch without touching the model or the original transcript", async () => {
+	using dir = TempDir.createSync("omp-local-handoff-");
+	const manager = SessionManager.inMemory(dir.path());
+	manager.adoptArtifactManager(new ArtifactManager(dir.path(), null));
+	manager.appendMessage(userMessage("cleared goal"));
+	manager.appendResetBoundary();
+	manager.appendMessage(userMessage("Fix the path resolver without changing permissions."));
+	manager.appendMessage(
+		assistantMessage(
+			[
+				{ type: "thinking", thinking: "private diagnostic sample", thinkingSignature: "opaque" },
+				{ type: "text", text: "unverified assistant conclusion" },
+				{
+					type: "toolCall",
+					id: "edit-1",
+					name: "write",
+					arguments: { path: "resolver.ts", content: "private diff" },
+				},
+			],
+			{ stopReason: "toolUse" },
+		),
+	);
+	manager.appendMessage({
+		role: "toolResult",
+		toolName: "write",
+		toolCallId: "edit-1",
+		content: [{ type: "text", text: "private output" }],
+		isError: true,
+		timestamp: 2,
+	});
+	const leaf = manager.getLeafId();
+	const readBrief = async (notice: string) => {
+		const file = notice.split("\n")[0].slice("Local handoff: ".length);
+		const text = await Bun.file(file).text();
+		expect(text).not.toContain("private");
+		expect(text).not.toContain("unverified assistant conclusion");
+		expect(JSON.parse(text)).toMatchObject({
+			requests: ["Fix the path resolver without changing permissions."],
+			pathsNamedByCalls: { writeOrEdit: ["resolver.ts"] },
+			toolActivity: { write: { calls: 1, ok: 0, errors: 1 } },
+		});
+	};
+	try {
+		const acp = acpSlash({}, { cwd: dir.path(), sessionManager: manager });
+		expect(await acp.run("/handoff --local")).toEqual({ consumed: true });
+		await readBrief(acp.printed());
+		const tui = tuiSlash({ sessionManager: manager, viewSession: { sessionManager: manager } });
+		expect(await tui.run("/handoff --local")).toBe(true);
+		await readBrief(tui.showStatus.mock.calls[0][0]);
+		expect(manager.getLeafId()).toBe(leaf);
+	} finally {
+		await manager.close();
+	}
+});
 
 describe("/compact dispatch (ACP)", () => {
 	it.each([
@@ -69,6 +130,26 @@ describe("/compact dispatch (ACP)", () => {
 	});
 });
 
+describe("/compact mode completion", () => {
+	const compactCommand = (offersSpotlight: boolean) => {
+		const ctx = {
+			session: { offersSpotlightCompaction: () => offersSpotlight },
+		} as unknown as InteractiveModeContext;
+		return buildTuiBuiltinSlashCommands({ ctx }).find(command => command.name === "compact")!;
+	};
+	const labels = async (offersSpotlight: boolean, prefix: string) =>
+		(await compactCommand(offersSpotlight).getArgumentCompletions?.(prefix))?.map(item => item.label) ?? null;
+
+	it("offers spotlight only when the session knows Spotlight serves its Stencil account", async () => {
+		expect(await labels(false, "")).not.toContain("spotlight");
+		expect(await labels(false, "sp")).toBeNull();
+		expect(compactCommand(false).getInlineHint?.("sp")).toBeNull();
+		expect(await labels(true, "")).toContain("spotlight");
+		expect(await labels(true, "sp")).toEqual(["spotlight"]);
+		expect(compactCommand(true).getInlineHint?.("sp")).toBe("otlight [focus]");
+	});
+});
+
 describe("/compact dispatch (TUI)", () => {
 	const tui = () => tuiSlash({ handleCompactCommand: vi.fn(async () => "ok" as const) });
 
@@ -78,7 +159,7 @@ describe("/compact dispatch (TUI)", () => {
 	])("routes %j to handleCompactCommand and clears the editor", async (input, focus, mode) => {
 		const h = tui();
 		expect(await h.run(input)).toBe(true);
-		expect(h.composer.setText).toHaveBeenCalledWith("");
+		expect(h.composer.clearDraft).toHaveBeenCalledWith({ recall: false });
 		expect(h.handleCompactCommand).toHaveBeenCalledWith(focus, mode);
 	});
 

@@ -15,6 +15,10 @@ use crate::{engine::Location, scan};
 pub const DEFAULT_MAX_PATHS: usize = 256;
 /// Full-file versions retained per path.
 pub const DEFAULT_MAX_VERSIONS_PER_PATH: usize = 4;
+/// Tags remembered per path past version eviction, so an edit under one gets
+/// the stale-tag reply instead of the unknown-tag one. Evicting the path
+/// forgets them with its versions.
+const MAX_ISSUED_TAGS_PER_PATH: usize = 64;
 /// Global ceiling on retained snapshot allocations, measured in estimated
 /// bytes. Hash-map buckets, allocator rounding, and caller-held snapshots are
 /// outside this budget.
@@ -167,6 +171,9 @@ impl StoredSnapshot {
 #[derive(Clone)]
 struct PathHistory {
 	versions: Vec<StoredSnapshot>,
+	/// Tags issued for this path, oldest first; at most
+	/// [`MAX_ISSUED_TAGS_PER_PATH`], outside the byte budget.
+	issued:   Vec<u16>,
 	touched:  u64,
 }
 
@@ -180,6 +187,21 @@ impl PathHistory {
 				.map(StoredSnapshot::retained_bytes)
 				.sum::<usize>()
 	}
+
+	fn note_issued(&mut self, tags: impl IntoIterator<Item = u16>) {
+		for tag in tags {
+			self.issued.retain(|&issued| issued != tag);
+			if self.issued.len() >= MAX_ISSUED_TAGS_PER_PATH {
+				self.issued.remove(0);
+			}
+			self.issued.push(tag);
+		}
+	}
+}
+
+/// The 16 bits a four-hex tag names; `None` for an untagged header's empty tag.
+fn tag_bits(hash: &str) -> Option<u16> {
+	u16::from_str_radix(hash, 16).ok()
 }
 
 /// Provenance of an evicted version: what the session displayed of one exact
@@ -303,8 +325,9 @@ impl EditStore {
 		let path_bytes = entry.key().capacity();
 		let history = entry
 			.and_modify(|history| previous_bytes = history.retained_bytes(path_bytes))
-			.or_insert_with(|| PathHistory { versions: Vec::new(), touched });
+			.or_insert_with(|| PathHistory { versions: Vec::new(), issued: Vec::new(), touched });
 		history.touched = touched;
+		history.note_issued(tag_bits(&hash));
 		let stored = if let Some(index) = history
 			.versions
 			.iter()
@@ -488,6 +511,19 @@ impl EditStore {
 			.is_some_and(|history| history.versions.iter().any(|v| v.snapshot.hash == hash))
 	}
 
+	/// Whether this session issued a tag for the path, even if the version it
+	/// names has since been evicted; refreshes path recency like
+	/// [`Self::has_hash`]. Use it only to choose a rejection's wording: an
+	/// evicted version has no seen lines to check an edit against.
+	pub fn issued_hash(&self, path: &Location, hash: &str) -> bool {
+		let mut state = self.inner.lock();
+		touch(&mut state, path);
+		state
+			.histories
+			.get(path)
+			.is_some_and(|history| tag_bits(hash).is_some_and(|tag| history.issued.contains(&tag)))
+	}
+
 	/// Return the version with exactly equal text and refresh path recency.
 	pub fn by_content(&self, path: &Location, text: &str) -> Option<Snapshot> {
 		let mut state = self.inner.lock();
@@ -545,17 +581,21 @@ impl EditStore {
 			version.snapshot.path.clone_from(to);
 		}
 		let mut merged = source.versions;
-		if let Some((destination_path, destination)) = state.histories.remove_entry(to) {
+		let issued = if let Some((destination_path, destination)) = state.histories.remove_entry(to) {
 			state.retained_bytes -= destination.retained_bytes(destination_path.capacity());
 			merged.extend(destination.versions);
-		}
+			destination.issued
+		} else {
+			Vec::new()
+		};
 		let mut hashes = BTreeSet::new();
 		merged.retain(|version| hashes.insert(version.snapshot.hash.clone()));
 		merged.truncate(max_versions);
 		// `extend` can leave room for both histories; keep only the slots a path
 		// may use.
 		merged.shrink_to(max_versions);
-		let history = PathHistory { versions: merged, touched };
+		let mut history = PathHistory { versions: merged, issued, touched };
+		history.note_issued(source.issued);
 		let path = to.to_owned();
 		state.retained_bytes += history.retained_bytes(path.capacity());
 		state.histories.insert(path, history);
@@ -1064,6 +1104,39 @@ mod tests {
 		store.relocate(&disk("from"), &disk("to"));
 		assert!(store.head(&disk("from")).is_none());
 		assert_eq!(store.by_hash(&disk("to"), &shared).unwrap().path, disk("to"));
+	}
+
+	/// A file is read, the store evicts that version, and `MV` moves the file.
+	/// An edit under the read's tag must still get the stale-tag reply at the
+	/// new path.
+	#[test]
+	fn relocation_keeps_tags_issued_for_evicted_versions() {
+		let store = EditStore::with_limits(10, 1, usize::MAX);
+		let first = store.record(&disk("from"), "first", None);
+		store.record(&disk("from"), "second", None);
+		assert!(store.by_hash(&disk("from"), &first).is_none());
+		store.relocate(&disk("from"), &disk("to"));
+		assert!(store.issued_hash(&disk("to"), &first));
+	}
+
+	/// Past the cap, the store forgets the oldest issued tag. A relocation onto
+	/// a path that has tags of its own drops the destination's tags before the
+	/// moved file's.
+	#[test]
+	fn issued_tags_keep_the_newest_up_to_the_cap() {
+		let store = EditStore::with_limits(10, 1, usize::MAX);
+		let (from, to) = (&disk("from"), &disk("to"));
+		let tags: Vec<String> = (0..=MAX_ISSUED_TAGS_PER_PATH)
+			.map(|n| store.record(from, &n.to_string(), None))
+			.collect();
+		assert_eq!(tags.iter().collect::<BTreeSet<_>>().len(), tags.len());
+		assert!(!store.issued_hash(from, &tags[0]));
+		assert!(store.issued_hash(from, &tags[1]));
+		let destination = store.record(to, "destination", None);
+		assert!(!tags.contains(&destination));
+		store.relocate(from, to);
+		assert!(!store.issued_hash(to, &destination));
+		assert!(store.issued_hash(to, &tags[1]));
 	}
 
 	#[test]

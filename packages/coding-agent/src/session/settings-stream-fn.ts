@@ -20,9 +20,13 @@ import { type AnthropicSlowModeLanes, anthropicSlowModeLanes } from "./anthropic
 
 import {
 	cfgModelLoopGuardCheckAssistantContent,
+	cfgModelLoopGuardToolCallReminder,
 	cfgModelLoopGuardEnabled,
 	cfgOmitThinking,
+	cfgThinkingProgressUpdates,
 	cfgProvidersAnthropicServerSideFallback,
+	cfgProvidersAnthropicCacheKeepalive,
+	cfgProvidersAnthropicDumpRefusals,
 	cfgProvidersAnthropicSlowMode,
 	cfgProvidersCacheRetention,
 	cfgProvidersMaxInFlightRequests,
@@ -180,9 +184,14 @@ export function createSettingsAwareStreamFn(
 			loopGuard: {
 				enabled: cfgModelLoopGuardEnabled.get(settings),
 				checkAssistantContent: cfgModelLoopGuardCheckAssistantContent.get(settings),
+				toolCallReminder: cfgModelLoopGuardToolCallReminder.get(settings),
 				...streamOptions?.loopGuard,
 			},
 			hideThinkingSummary: streamOptions?.hideThinkingSummary ?? cfgOmitThinking.get(settings),
+			thinkingProgressUpdates: streamOptions?.thinkingProgressUpdates ?? cfgThinkingProgressUpdates.get(settings),
+			dumpRefusals: streamOptions?.dumpRefusals ?? cfgProvidersAnthropicDumpRefusals.get(settings),
+			anthropicCacheKeepalive:
+				streamOptions?.anthropicCacheKeepalive ?? cfgProvidersAnthropicCacheKeepalive.get(settings),
 			// An off switch, not a default: the agent loop always offers its queue.
 			liveSteering: cfgProvidersOpenaiLiveSteering.get(settings) ? streamOptions?.liveSteering : undefined,
 			...(fallbacks !== undefined ? { fallbacks } : {}),

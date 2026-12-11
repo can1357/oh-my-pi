@@ -471,6 +471,12 @@ if request.method == "form":
     client.send_ui_data(request.id, {"store": "sqlite", "ttl_days": 30})
 ```
 
+A `<booldeck>` form answers each card by its `name` with `True` (yes) or `False` (no); leave skipped cards out:
+
+```python
+client.send_ui_data(request.id, {"n_plus_one": True, "stale_badge": False})
+```
+
 For non-interactive scripts, you can install a default headless policy instead of
 handling every request manually:
 
