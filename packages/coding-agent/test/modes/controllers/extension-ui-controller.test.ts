@@ -259,32 +259,31 @@ describe("ExtensionUiController image paste into prompts", () => {
 			readMacFileUrls: async () => [],
 			isTerminalLocal: () => true,
 		});
+		const read = vi.fn(() => input.handleImagePaste());
 		Object.assign(h.ctx, {
-			handleImagePaste: () => input.handleImagePaste(),
+			handleImagePaste: read,
 			handleImagePathPaste: (path: string) => input.handleImagePathPaste(path),
 		});
-		return h;
+		return {
+			...h,
+			async pasteImage() {
+				h.term.paste("");
+				expect(await read.mock.results.at(-1)?.value).toBe(true);
+			},
+		};
 	}
 
-	/** Opens the dialog's note prompt and pastes the clipboard image into it. */
-	async function pasteImage(h: {
-		ctx: InteractiveModeContext;
-		press(key: string): void;
-		term: { paste(text: string): void };
-		screen(): string;
-	}) {
+	/** Open an option note, then wait for the real clipboard operation to finish. */
+	async function pasteIntoNote(h: { press(key: string): void; pasteImage(): Promise<void> }) {
 		h.press("n");
 		await flushMicrotasks();
-		expect(h.ctx.promptPasteTarget).toBeDefined();
-		h.term.paste("");
-		for (let i = 0; i < 200 && !h.screen().includes("[Image #1"); i++) await Bun.sleep(5);
-		expect(h.screen()).toContain("[Image #1");
+		await h.pasteImage();
 	}
 
 	it("attaches a pasted image to an ask note", async () => {
 		const h = imageHarness();
 		const pending = h.controller.showAskDialog(confirmQuestion, { acceptImages: true });
-		await pasteImage(h);
+		await pasteIntoNote(h);
 		h.term.type(" see");
 		h.press("enter");
 		await flushMicrotasks();
@@ -299,13 +298,28 @@ describe("ExtensionUiController image paste into prompts", () => {
 	it("attaches a pasted image to a form option's note", async () => {
 		const h = imageHarness();
 		const pending = h.controller.showFormDialog(formHtml, { acceptImages: true });
-		await pasteImage(h);
+		await pasteIntoNote(h);
 		h.press("enter");
 		expect(h.ctx.promptPasteTarget).toBeUndefined();
 		h.press("tab", "enter");
 		const result = await pending;
 		expect(result?.notes?.[0]?.text).toMatch(/^\[Image #1[^\]]*\]$/);
 		expect(result?.notes?.[0]?.images).toHaveLength(1);
+	});
+
+	it("attaches a pasted image to a form free-text answer", async () => {
+		const h = imageHarness();
+		const pending = h.controller.showFormDialog(`<form><label>Notes <input name="notes"></label></form>`, {
+			acceptImages: true,
+		});
+		await flushMicrotasks();
+		expect(h.ctx.promptPasteTarget).toBeDefined();
+		await h.pasteImage();
+		h.term.type(" backup");
+		h.press("enter");
+		const result = await pending;
+		expect(result?.data.notes).toMatch(/^\[Image #1[^\]]*\] backup$/);
+		expect(result?.images?.get("notes")).toHaveLength(1);
 	});
 });
 
@@ -889,6 +903,21 @@ describe("ExtensionUiController OSC 7501 run status", () => {
 		abort.abort();
 		expect(await answer).toBe("deny");
 		expect(writes.slice(1)).toEqual([report("state=working:app=omp")]);
+	});
+
+	it("reports nothing for a dialog the user opened, and resumes the record after one that blocks", async () => {
+		const h = makeHarness();
+		const ui = await h.init();
+		const confirm = ui.confirm("Approve deployment?", "terraform apply");
+		const menu = h.controller.showHookSelector("Pasted 239 lines", ["Paste inline"], undefined, { kind: "user" });
+		expect(writes).toEqual([blocked("permission", "Approve deployment? terraform apply")]);
+		h.press("enter");
+		expect(await confirm).toBe(true);
+		// The queued paste menu shows next, and the run is back to working, not waiting on the user.
+		expect(writes.slice(1)).toEqual([report("state=working:app=omp")]);
+		h.press("escape");
+		expect(await menu).toBeUndefined();
+		expect(writes).toHaveLength(2);
 	});
 
 	it("reports a selector that asks for a permission (a cfg:// change) as blocked on permission", async () => {

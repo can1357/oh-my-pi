@@ -20,11 +20,13 @@ import "../src/ui/tools";
 import { AgentTranscriptViewer } from "../src/ui/overlays/panels/agent-transcript-viewer";
 import { AgentTranscriptViewerModel } from "../src/ui/overlays/panels/agent-transcript-viewer-model";
 import { JOB_RESULT_CUSTOM_TYPE } from "../src/session/transcript/tool-execution";
+import { IDLE_COMPACTION_MARKER_MESSAGE_TYPE } from "../src/session/compaction/labels";
+import { SHAKE_DELTA_TYPE } from "../src/session/compaction/types";
 import { ZERO_USAGE } from "./helpers/agent-session-9";
 import { mountLayer } from "./helpers/layer-terminal";
 
 const AGENT_ID = "Main/agent";
-const tempDir = TempDir.createSync("@omp-transcript-viewer-");
+const tempDir = TempDir.createSync("omp-transcript-viewer-");
 const teardown: Array<() => void> = [];
 beforeEach(async () => {
 	resetSettingsForTest();
@@ -97,8 +99,7 @@ it("types into the draft of an agent that takes messages; Esc clears the draft b
 });
 
 it("names each reply's edit target in the mode its model selects", async () => {
-	// Default `edit.mode` is hashline; the GPT reply's model variant writes sloppy envelopes.
-	cfgEditModelVariants.set(settings, { "gpt-5": "sloppy" });
+	cfgEditModelVariants.set(settings, { "claude-sonnet": "hashline" });
 	const editReply = (id: string, provider: string, model: string, input: string) => ({
 		type: "message",
 		id,
@@ -119,7 +120,10 @@ it("names each reply's edit target in the mode its model selects", async () => {
 	const entries = [
 		{ type: "session", version: 3, id: AGENT_ID, timestamp: new Date().toISOString() },
 		editReply("hl", "anthropic", "claude-sonnet-4-5", "[src/hashline-target.ts#A1B2]\nPUT 3\n+hello\n"),
-		editReply("sl", "openai", "gpt-5.5", "*** Edit File: src/sloppy-target.ts\n*** Find\nold\n*** Replace\nnew\n"),
+		editReply("sl", "openai", "gpt-5.5", "@@:open src/sloppy-target.ts\n@@:find\nold\n@@:rep\nnew\n"),
+		editReply("hunk", "openai", "gpt-5.5", "*** Edit File: src/archived-hunk.ts\n*** ReplaceN\n-old\n+new\n"),
+		// Archived calls can still name their target with the retired file-wide modifier.
+		editReply("old", "openai", "gpt-5.5", "*** Edit File: src/legacy.ts all\n*** Find\nold\n*** Replace\nnew\n"),
 	];
 	await Bun.write(sessionFile, `${entries.map(entry => JSON.stringify(entry)).join("\n")}\n`);
 	const { model } = viewerModel("sub", 40, sessionFile);
@@ -133,7 +137,78 @@ it("names each reply's edit target in the mode its model selects", async () => {
 	expect(heads).toEqual([
 		expect.stringContaining("src/hashline-target.ts"),
 		expect.stringContaining("src/sloppy-target.ts"),
+		expect.stringContaining("src/archived-hunk.ts"),
+		expect.stringContaining("src/legacy.ts"),
 	]);
+});
+
+it("replays compaction methods, token counts, warnings and legacy handoffs alongside idle and shake markers", async () => {
+	const timestamp = new Date().toISOString();
+	const base = { timestamp, parentId: null };
+	const marker = { method: "shake", trigger: "shake", tokensBefore: 90, tokensAfter: 30 };
+	const entries = [
+		{ type: "session", version: 3, id: AGENT_ID, timestamp },
+		{
+			...base,
+			type: "compaction",
+			id: "c",
+			method: "spotlight",
+			summary: "Earlier edits",
+			firstKeptEntryId: "u",
+			tokensBefore: 500,
+			tokensAfter: 75,
+			warning: "Limited savings",
+		},
+		{
+			...base,
+			type: "message",
+			id: "m",
+			message: {
+				role: "compactionSummary",
+				summary: "Scanned files",
+				method: "smolscan",
+				tokensBefore: 300,
+				tokensAfter: 20,
+				timestamp: 0,
+			},
+		},
+		{
+			...base,
+			type: "custom_message",
+			id: "h",
+			customType: "handoff",
+			content: "<handoff-context>Pending edits</handoff-context>",
+			display: true,
+		},
+		{
+			...base,
+			type: "custom_message",
+			id: "i",
+			customType: IDLE_COMPACTION_MARKER_MESSAGE_TYPE,
+			content: "Stored label",
+			display: true,
+			details: { ...marker, method: "soft", trigger: "idle-timer" },
+		},
+		{ ...base, type: "custom", id: "s", customType: SHAKE_DELTA_TYPE, data: { marker } },
+	];
+	const sessionFile = tempDir.join("compaction.jsonl");
+	await Bun.write(sessionFile, `${entries.map(entry => JSON.stringify(entry)).join("\n")}\n`);
+	const { model } = viewerModel("sub", 80, sessionFile);
+	const viewer = mountLayer(() => AgentTranscriptViewer({ model }), { columns: 120, rows: 80 });
+	teardown.push(() => viewer.dispose());
+
+	const collapsed = viewer.text();
+	expect(collapsed).toContain("Spotlighted · 500→75");
+	expect(collapsed).toContain("Smolscanned · 300→20");
+	expect(collapsed).toContain("Handed off");
+	expect(collapsed).toContain("Soft compacted · while idle · 90 → 30 tokens");
+	expect(collapsed).toContain("Shaken · 90 → 30 tokens");
+	expect(collapsed).not.toContain("Limited savings");
+	model.toggleExpanded();
+	const expanded = viewer.text();
+	expect(expanded).toContain("Spotlighted from 500 to 75 tokens");
+	expect(expanded).toContain("Limited savings");
+	expect(expanded).toContain("Pending edits");
 });
 
 it("shows a backgrounded call's output and files from the session's record of its job", async () => {

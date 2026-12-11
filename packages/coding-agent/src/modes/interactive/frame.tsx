@@ -40,6 +40,8 @@ import {
 	HookWidgetsModel,
 	HudPills,
 	HudPillsModel,
+	JobLines,
+	JobLinesModel,
 	ModelCycleModel,
 	ModelCycleTrack,
 	PendingShellRuns,
@@ -51,6 +53,8 @@ import {
 	StatusHudModel,
 	SubagentHud,
 	SubagentHudModel,
+	Tangents,
+	TangentsModel,
 	TodoHud,
 	TodoHudModel,
 	Tray,
@@ -238,6 +242,9 @@ export class AppFrame {
 		const status = new StatusHudModel(todo);
 		this.hud = {
 			status,
+			jobs: new JobLinesModel(() =>
+				status.current()?.kind === "working" ? "working" : status.occupied() ? "other" : "none",
+			),
 			todo,
 			subagents: new SubagentHudModel(),
 			queue: new QueueModel(),
@@ -247,6 +254,7 @@ export class AppFrame {
 			deferred: new DeferredCommandModel(),
 			pills: new HudPillsModel(),
 			tray: new TrayModel(),
+			tangents: new TangentsModel(),
 		};
 		this.#mountDock();
 		if (!options.quiet) this.showWelcome();
@@ -600,6 +608,7 @@ export class AppFrame {
 		dock.slot("deferredCommand").set(() => <DeferredCommand model={hud.deferred} />);
 		dock.slot("progress").set(() => <ProgressHud model={hud.progress} />);
 		dock.slot("status").set(() => <StatusHud model={hud.status} />);
+		dock.slot("jobs").set(() => <JobLines model={hud.jobs} />);
 		dock
 			.slot("attachments")
 			.set(() => (this.shell.native() ? undefined : <ComposerChips composer={this.composer} />));
@@ -608,7 +617,7 @@ export class AppFrame {
 			.set(() => (
 				<EditorGap
 					widgets={hud.widgets}
-					statusOccupied={hud.status.occupied}
+					statusOccupied={() => hud.status.occupied() || hud.jobs.visible().length > 0}
 					band={() => composerShape(this.#shape()).id === "band"}
 				/>
 			));
@@ -625,6 +634,7 @@ export class AppFrame {
 		));
 		dock.slot("pills").set(() => <HudPills model={hud.pills} />);
 		dock.slot("tray").set(() => <Tray model={hud.tray} />);
+		dock.slot("tangents").set(() => <Tangents model={hud.tangents} />);
 	}
 }
 

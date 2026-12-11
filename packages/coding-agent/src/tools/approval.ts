@@ -45,6 +45,7 @@ import {
 	approvalFolderListing,
 	type ApprovalFolderListing,
 	approvalTargetNamesFile,
+	approvalRevPathKey,
 	approvalTreeSearchFolderKey,
 } from "./approval-targets";
 import { expandTilde, resolveToCwd } from "./path-utils";
@@ -559,8 +560,8 @@ function isWithinFolder(root: string, candidate: string): boolean {
  * Absolute filesystem paths a call touches, keyed like grants (symlinks resolved, case-folded on
  * Windows); `recursive` marks a search that reads the whole tree below its path. A call whose tool
  * reports no targets is matched by the directory it runs in — its own `cwd` argument when it names
- * one, else the session's — plus any `approvalRestrictionPaths`. Non-filesystem targets (internal
- * and web URLs) touch no folder.
+ * one, else the session's — plus any `approvalRestrictionPaths`. A read at a git revision is matched
+ * by the working-tree path it names. Non-filesystem targets (internal and web URLs) touch no folder.
  */
 function restrictionSubjects(
 	tool: ApprovalSubject,
@@ -572,7 +573,7 @@ function restrictionSubjects(
 		const subjects: { path: string; recursive: boolean }[] = [];
 		for (const target of targets) {
 			const treeFolder = approvalTreeSearchFolderKey(target);
-			const subject = treeFolder ?? target;
+			const subject = treeFolder ?? approvalRevPathKey(target) ?? target;
 			// Re-keyed: the path resolves symlinks and drops a directory key's trailing separator.
 			if (path.isAbsolute(subject)) {
 				subjects.push({ path: approvalCacheKeyForPath(subject), recursive: treeFolder !== undefined });
@@ -734,7 +735,7 @@ function formatPayloadValue(value: unknown, indent: number): string {
 }
 
 /**
- * Layout a decoded tool-command or MCP argument payload:
+ * Layout a decoded tool argument payload (MCP calls, tools without their own approval details):
  * - standard JSON layout with 2-space indentation
  * - multiline strings (manifests, scripts, policy documents) expanded into quoted blocks
  * - tabs sanitized to spaces
@@ -764,16 +765,14 @@ function approvalHeader(tool: ApprovalSubject, reason?: string): string[] {
 	return lines;
 }
 
-/** The tool's own detail rows for `args` (command, path, content), blanks dropped. */
+/**
+ * The tool's own detail rows for `args` (command, path, content), blanks dropped. A tool without its
+ * own formatter shows its arguments, so no prompt asks for approval without naming what it allows.
+ */
 function approvalDetails(tool: ApprovalSubject, args: unknown): string[] {
 	const details = tool.formatApprovalDetails?.(args);
-	if (details !== undefined) {
-		return (typeof details === "string" ? [details] : details).filter(detail => detail.length > 0);
-	}
-	if (tool.name.startsWith("mcp__")) {
-		return formatApprovalArguments(args);
-	}
-	return [];
+	if (details === undefined) return formatApprovalArguments(args);
+	return (typeof details === "string" ? [details] : details).filter(detail => detail.length > 0);
 }
 
 /** Format the approval prompt body shown to the user: the header, then the tool's own details. */
@@ -806,12 +805,16 @@ function summarizeCompoundCommandDetails(details: readonly string[]): string {
 	return rows.join("\n");
 }
 
+/** Characters of a collapsed argument payload the compact prompt keeps before it ends in `…`. */
+const APPROVAL_SUMMARY_PAYLOAD_CHARS = 160;
+
 /**
  * The details as one row for a prompt that must stay small: each detail's first line, joined
  * by ` · `, ending in `…` when any detail has more lines. A label alone (`Code:`, its body on
- * the following lines) takes the body's first line after it. Compound bash `Command:` segment
- * rows stay on their own lines (with excess leading allowed rows elided so the first prompted
- * segment is visible on mount).
+ * the following lines) takes the body's first line after it; an argument payload
+ * ({@link formatApprovalArguments}) is collapsed onto that row instead, so the compact prompt
+ * still shows its values. Compound bash `Command:` segment rows stay on their own lines (with
+ * excess leading allowed rows elided so the first prompted segment is visible on mount).
  */
 function approvalSummary(details: readonly string[]): string | undefined {
 	if (details.length === 0) return undefined;
@@ -823,8 +826,19 @@ function approvalSummary(details: readonly string[]): string | undefined {
 		const lines = detail.split("\n", 3);
 		const head = lines[0]!.trimEnd();
 		const labelOnly = head.endsWith(":") && lines.length > 1;
+		const body = labelOnly ? lines[1]!.trim() : undefined;
+		if (body === "{" || body === "[") {
+			const payload = detail
+				.slice(lines[0]!.length + 1)
+				.split("\n")
+				.map(line => line.trim())
+				.join(" ");
+			if (payload.length <= APPROVAL_SUMMARY_PAYLOAD_CHARS) return `${head} ${payload}`;
+			omitted = true;
+			return `${head} ${payload.slice(0, APPROVAL_SUMMARY_PAYLOAD_CHARS).trimEnd()}`;
+		}
 		if (lines.length > (labelOnly ? 2 : 1)) omitted = true;
-		return labelOnly ? `${head} ${lines[1]!.trim()}` : head;
+		return labelOnly ? `${head} ${body}` : head;
 	});
 	const row = heads.join(" · ");
 	return omitted ? `${row} …` : row;
@@ -953,7 +967,10 @@ export async function presentApproval(
 ): Promise<ExtensionApprovalAnswer> {
 	const dialogOptions = signal ? { signal } : undefined;
 	if (ui.approve) return acceptedApprovalAnswer(prompt, await ui.approve(prompt, dialogOptions)) ?? "deny";
-	return approvalAnswerForChoice(prompt, await ui.select(prompt.full, approvalChoiceLabels(prompt), dialogOptions));
+	return approvalAnswerForChoice(
+		prompt,
+		await ui.select(prompt.full, approvalChoiceLabels(prompt), { ...dialogOptions, approval: true }),
+	);
 }
 
 /**

@@ -49,6 +49,7 @@ function makeHarness(
 	const main = makeSessionStub({ sessionId: "main-session", steering: options.mainSteering });
 	const log = {
 		handled: [] as unknown[],
+		retarget: [] as Array<[unknown, boolean]>,
 		setSession: [] as Array<[AgentSession, string | undefined]>,
 		reloadTodos: [] as AgentSession[],
 		/** The steering queue the pending bar showed, per `updatePendingMessagesDisplay()`. */
@@ -77,15 +78,25 @@ function makeHarness(
 		eventController: {
 			handleEvent: async (event: unknown) => log.handled.push(event),
 			resetTranscriptAnchors: () => counts.resetAnchors++,
+			watchRequests() {},
+			restorePendingReply() {},
 			restorePendingToolResults() {},
 			runSerialized: (run: () => Promise<void>) => run(),
 			markViewIdle() {},
+			retargetView: (target: unknown, runOpen: boolean) => log.retarget.push([target, runOpen]),
 			showAsyncWait: () => counts.asyncWait++,
+			restoreAdvisorWait() {},
+			compactionWorkingSpec: () => undefined,
+			clearStaleAutoCompactionSpec() {},
+			watchCompactionRows() {},
 		},
 		statusLine: {
 			setSession: (session: AgentSession, focusedAgentId?: string) => log.setSession.push([session, focusedAgentId]),
 			refresh() {},
 		},
+		hud: { status: { background: { inView: { set() {} } } }, jobs: { inView: { set() {} } } },
+		clearWorking: () => false,
+		parkView() {},
 		clearTransientSessionUi: () => counts.clearUi++,
 		renderInitialMessages: async () => {
 			counts.render++;
@@ -174,6 +185,8 @@ describe("SessionFocusController", () => {
 		// Main's loop stopped but its run waits on a background job or child agent.
 		h.main.stub.runStartedAt = 1;
 		await h.controller.unfocus();
+		// The worker's view activity is dropped, and main's open run counts from here.
+		expect(h.log.retarget.at(-1)).toEqual([h.main.session, true]);
 		expect(h.log.handled).toContainEqual({ type: "agent_start" });
 		expect(h.counts.asyncWait).toBe(1);
 	});

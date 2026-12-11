@@ -11,7 +11,6 @@ import {
 import { type AgentViewSession, isAgentViewSession } from "../../session/agent-session-handle";
 import type { AgentSessionEvent } from "../../session/agent-session";
 import { sameMessageContent, sessionMessagePersistenceKey } from "../../session/turn-persistence";
-import { setRunStatus } from "../../utils/run-status";
 import type { InteractiveModeContext } from "../types";
 
 /** Whether a rebuild's own reads of the session already show `event`, the `arrival`-th it emitted. */
@@ -42,8 +41,8 @@ function replayedIncludes(replayed: ReadonlyMap<unknown, readonly AgentMessage[]
  * Focusing re-points the transcript, streaming event subscription, status
  * line, and editor prompt/interrupt at a subagent's live AgentSession (from
  * AgentRegistry) without touching the main session underneath; unfocusing
- * re-attaches the main session and rebuilds the transcript from its
- * authoritative state.
+ * re-attaches the main session, catching its parked transcript up to new entries
+ * or replaying its authoritative state when the parked history no longer matches.
  */
 export class SessionFocusController {
 	#focusedAgentId: string | undefined;
@@ -80,6 +79,9 @@ export class SessionFocusController {
 	async focusAgent(id: string): Promise<void> {
 		if (this.ctx.collabGuest) throw new Error("Viewing agents is unavailable in a collab session.");
 		if (id === MAIN_AGENT_ID) return this.unfocus();
+		if (this.registry.get(id)?.runsElsewhere) {
+			throw new Error(`Agent ${id} runs outside this session: open its transcript in the Agent Hub.`);
+		}
 		return this.#focus(id, ++this.#focusRequestSeq);
 	}
 
@@ -233,9 +235,15 @@ export class SessionFocusController {
 	/** Retarget core, both directions: swap subscription, transcript, and status line onto `target`. */
 	async #attach(target: AgentViewSession): Promise<void> {
 		const generation = ++this.#attachGeneration;
+		this.ctx.hud.status.background.inView.set(target === this.ctx.session);
+		this.ctx.hud.jobs.inView.set(target === this.ctx.session);
 		this.ctx.syncIdleMaintenanceView(target);
 		try {
+			// Ahead of the view's own subscription: a start records its row before the view draws it.
+			this.ctx.eventController.watchCompactionRows(target);
 			this.ctx.unsubscribe?.();
+			// Leaving main keeps its view to show again; the reset below would end it.
+			if (target !== this.ctx.session) this.ctx.parkView();
 			this.ctx.clearTransientSessionUi({ viewOnly: true });
 			this.ctx.eventController.resetTranscriptAnchors();
 			let assistantStreamSynced = false;
@@ -287,6 +295,7 @@ export class SessionFocusController {
 					await this.ctx.eventController.handleEvent(event);
 				});
 			});
+			this.ctx.eventController.watchRequests(target);
 			let restored: Promise<void> | undefined;
 			await this.#runSerialized(generation, async () => {
 				const rebuilt = await this.#rebuild(target, generation, () => arrivals, restoreAssistant);
@@ -354,12 +363,25 @@ export class SessionFocusController {
 		// Reset run bookkeeping before replay populates pending tool handles.
 		const statusRead = arrivals();
 		// A run paused between loops (awaiting jobs, child agents or queued input) is
-		// still active: program status stays `working`, not idle because nothing streams.
-		if (target.isStreaming || target.runStartedAt !== undefined) {
+		// still active: its working row stays, not idle because nothing streams.
+		const runOpen = target.isStreaming || target.runStartedAt !== undefined;
+		this.ctx.eventController.retargetView(target, runOpen);
+		if (runOpen) {
 			await this.ctx.eventController.handleEvent({ type: "agent_start" });
+			if (generation !== this.#attachGeneration) return undefined;
 			if (!target.isStreaming) this.ctx.eventController.showAsyncWait();
+			else this.ctx.eventController.restoreAdvisorWait();
+		}
+		if (!target.isCompacting) {
+			this.ctx.eventController.clearStaleAutoCompactionSpec(target);
 		} else {
-			setRunStatus({ state: "idle" });
+			const tracked = this.ctx.eventController.compactionWorkingSpec(target);
+			if (tracked) {
+				this.ctx.showWorking(tracked.kind, {
+					...tracked.spec,
+					interruptKey: this.ctx.maintenanceInterruptKey(),
+				});
+			}
 		}
 		if (generation !== this.#attachGeneration) return undefined;
 		const replayed = new Map<unknown, AgentMessage[]>();
@@ -367,6 +389,7 @@ export class SessionFocusController {
 		await this.ctx.renderInitialMessages({
 			clearTerminalHistory: true,
 			renew: true,
+			focus: true,
 			onCommit: context => {
 				for (const message of context.messages) {
 					const key = transcriptKey(message);
@@ -387,6 +410,7 @@ export class SessionFocusController {
 		const running = target.activeToolExecutionUpdates();
 		const restored = this.#runSerialized(generation, async () => {
 			if (live?.role === "assistant") await restoreAssistant(live);
+			else this.ctx.eventController.restorePendingReply(target);
 			for (const event of running) {
 				if (generation !== this.#attachGeneration) return;
 				await this.ctx.eventController.handleEvent(event);

@@ -922,6 +922,7 @@ Common event types:
 - `retry_fallback_applied`, `retry_fallback_succeeded`
 - `model_changed`, `thinking_level_changed`, `config_warnings_changed`
 - `advisor_cost_changed`, `advisor_yielded`
+- `advisor_catchup_start` (`advisors`: the named advisors the run is parked on), `advisor_catchup_end`
 - `ttsr_triggered` (rule injection)
 - `todo_reminder`, `todo_auto_clear`
 - `irc_message`, `notice`, `goal_updated`
@@ -1033,7 +1034,7 @@ is active** to observe complete refresh lifecycles:
 {
   type: "cache_warming_start";
   phase: "streaming" | "idle";
-  method: "prewarm" | "replay"; // max_tokens 0 pre-warm, or a one-token replay
+  method: "prewarm" | "replay"; // max_tokens 0 pre-warm, or a replay under a one-token output cap
   provider: string;
   model: string; // model id
 }
@@ -1051,9 +1052,8 @@ is active** to observe complete refresh lifecycles:
 
 - `hit`: the refresh read cached tokens without writing a new cache entry.
 - `miss`: it read no cached tokens or wrote cache tokens; warming stops.
-- `error`: no response was available or the response reported an error; warming stops, except that
-  a `prewarm` the endpoint rejects (HTTP 400) is followed by a `replay` start/end pair in the same
-  slot, and the model is replayed for the rest of the session.
+- `error`: no response was available or the response reported an error; warming stops. A `prewarm`
+  the endpoint rejects (HTTP 400) also leaves the model's entries to expire for the rest of the session.
 - `aborted`: the run was cancelled or replaced while the refresh was in flight.
 
 `usage` is present only when the refresh was recorded as a `model_usage` entry
@@ -1152,6 +1152,15 @@ When `set_subagent_subscription` is `"progress"` or `"events"`, a
 { "id": "req_1", "type": "cancel_subagent", "subagentId": "OmpWorker" }
 { "id": "req_1", "type": "response", "command": "cancel_subagent", "success": true, "data": { "cancelled": true } }
 ```
+
+An agent an extension runs elsewhere (`ctx.startAgent`, see
+[extensions](./extensions.md#agents-that-run-elsewhere-ctxstartagent)) is listed
+by `get_subagents` and readable through `get_subagent_messages`. It has no local
+session: `cancel_subagent` kills it the same way (its `aborted` tombstone stops
+the job running it), and `steer_subagent` hands the message to the extension
+while a turn runs, returning the extension's refusal as the error. Like a local
+subagent whose result was accepted, one idle between turns is not reachable
+through `steer_subagent`.
 
 `cancelled` is `false` when the id is not a running subagent of this session:
 unknown, another session's same-name agent, finished (including a subagent
@@ -1375,6 +1384,9 @@ Use `--mode rpc --no-ui` for a host without a tool UI surface; use `--mode rpc-u
      list) and `markableCount?: number` (leading options that get a marker;
      trailing ones are actions; absent means every option when
      `selectionMarker` is set). `checkedIndices` is the authoritative checked state.
+     `approval?: boolean` is `true` on tool-approval selects (and when an
+     extension passes `approval: true`), so hosts can render the prompt as a
+     permission request; it is omitted otherwise and never sent as `false`.
    - `input` carries `title: string` and optional `placeholder?: string`,
      `timeout?: number`, and `secret?: boolean`. `secret` is an unnegotiated
      host hint from `ExtensionUIDialogOptions.secret`; hosts that support

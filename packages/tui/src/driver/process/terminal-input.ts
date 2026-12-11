@@ -30,6 +30,7 @@ import type {
 	TerminalStdinListenerMap,
 } from "../io";
 import { isTernPane, TERMINAL_PROFILES } from "../caps/identity";
+import { windowsTerminalCellAspect } from "../caps/windows-terminal";
 import {
 	type Env,
 	hasMultiplexerSession,
@@ -99,6 +100,8 @@ export interface ProcessInputOptions {
 	readonly tmux?: TmuxRunner;
 	/** The Windows console input mode switch (native console only). Default: `@oh-my-pi/pi-natives`. */
 	readonly consoleMode?: ConsoleMode;
+	/** Reads Windows Terminal's displayed cell aspect from its settings (genuine local WT only). */
+	readonly windowsTerminalCell?: (env: Env, platform: NodeJS.Platform) => Promise<number | null>;
 	readonly decoder?: Omit<InputDecoderOptions, "clock" | "backspaceIsCtrl">;
 }
 
@@ -206,18 +209,15 @@ const EMOJI_PROBE_REPORTS = 2;
  * disagrees with the pty size waits for the SIGWINCH that makes them agree.
  */
 const HERDR_INBAND_SETTLE_MS = 500;
+/**
+ * Windows Terminal applies font and cell size settings live, which resizes the
+ * grid: its settings are re-read once a burst of resizes settles.
+ */
+const WT_CELL_REREAD_MS = 250;
 
 interface Sentinel {
 	settled: boolean;
 	settle(): void;
-}
-
-function sameCapabilities(a: TerminalCapabilities, b: TerminalCapabilities): boolean {
-	for (const key in a) {
-		const field = key as keyof TerminalCapabilities;
-		if (JSON.stringify(a[field]) !== JSON.stringify(b[field])) return false;
-	}
-	return true;
 }
 
 export class ProcessTerminalInput implements TerminalInput {
@@ -244,6 +244,9 @@ export class ProcessTerminalInput implements TerminalInput {
 	readonly #schemeOwner: boolean;
 	/** In-band reports yield to the pty size once they disagree for long (see `#armHerdrSettle`). */
 	readonly #ptyOwnsSize: boolean;
+	/** A genuine local Windows Terminal: its settings give the displayed cell aspect. */
+	readonly #windowsTerminal: boolean;
+	readonly #readWindowsTerminalCell: (env: Env, platform: NodeJS.Platform) => Promise<number | null>;
 	readonly #baseline: TerminalCapabilities;
 	readonly #inputListeners = new Set<(event: InputEvent) => void>();
 	readonly #resizeListeners = new Set<(columns: number, rows: number) => void>();
@@ -309,6 +312,11 @@ export class ProcessTerminalInput implements TerminalInput {
 	#cpr: PromiseWithResolvers<{ row: number; col: number } | null> | null = null;
 	/** Herdr only: drops an applied in-band report the pty size has not come to match. */
 	#cancelHerdrSettle: (() => void) | null = null;
+	/** Bumped per settings read; a read that lands after a newer one began (or after stop) is dropped. */
+	#cellAspectRead = 0;
+	#cellAspectDebounce: (() => void) | null = null;
+	/** Ends `start()`'s wait on its settings read; `#quiesce()` calls it so a stop never waits on the filesystem. */
+	#releaseCellAspectWait: (() => void) | null = null;
 	// Emoji presentation.
 	/**
 	 * DEC 1007 (alternate scroll: wheel → arrow keys on the alternate screen) was reported reset, so we own it.
@@ -352,6 +360,8 @@ export class ProcessTerminalInput implements TerminalInput {
 		this.#multiplexer = detected.identity.multiplexer;
 		this.#tmux = options.tmux ?? spawnTmux;
 		this.#consoleMode = options.consoleMode ?? nativeConsoleMode;
+		this.#windowsTerminal = detected.identity.id === "windowsTerminal";
+		this.#readWindowsTerminalCell = options.windowsTerminalCell ?? windowsTerminalCellAspect;
 		this.#backgroundTrusted = !(this.#platform === "darwin" && hasMultiplexerSession("zellij", env));
 		this.#schemeOwner = multiplexerOwnsColorScheme(env);
 		// A grid-owning multiplexer inside the Herdr terminal (one known only by TERM
@@ -445,6 +455,8 @@ export class ProcessTerminalInput implements TerminalInput {
 		if (this.#platform !== "win32") this.#events.on("SIGWINCH", this.#onOsResize);
 		this.#events.on("exit", this.#onExit);
 		this.#size = this.#osSize();
+		// Awaited with the probes: the first frame (a resumed transcript's images included) lays images out with it.
+		const cellAspect = this.#windowsTerminal ? this.#awaitCellAspect() : undefined;
 		// tmux forwards paste markers only while the pane's own 2004 flag is set, and may not answer DECRQM 2004.
 		this.#rearmPaste = this.#multiplexer === "tmux";
 		this.#startup = true;
@@ -469,7 +481,7 @@ export class ProcessTerminalInput implements TerminalInput {
 
 		const { promise: timeout, resolve } = Promise.withResolvers<void>();
 		const cancel = this.#schedule(this.#probeTimeoutMs, resolve);
-		await Promise.race([Promise.all([keyboard, background, modes]), timeout]);
+		await Promise.race([Promise.all([keyboard, background, modes, cellAspect]), timeout]);
 		cancel();
 		this.#startup = false;
 	}
@@ -525,6 +537,8 @@ export class ProcessTerminalInput implements TerminalInput {
 		for (const cancel of this.#cancels) cancel();
 		this.#cancels.clear();
 		this.#schemeDebounce = null;
+		this.#cellAspectDebounce = null;
+		this.#releaseCellAspectWait?.();
 		this.#reportedDark = null;
 		this.#cancelHerdrSettle = null;
 		while (this.#sentinels.length) this.#sentinels[0]!.settle();
@@ -838,7 +852,38 @@ export class ProcessTerminalInput implements TerminalInput {
 	#resize(size: { columns: number; rows: number }): void {
 		if (size.columns === this.#size.columns && size.rows === this.#size.rows) return;
 		this.#size = size;
+		if (this.#windowsTerminal && this.#started) {
+			this.#cellAspectDebounce?.();
+			this.#cellAspectDebounce = this.#schedule(WT_CELL_REREAD_MS, () => {
+				this.#cellAspectDebounce = null;
+				void this.#readCellAspect();
+			});
+		}
 		for (const listener of this.#resizeListeners) listener(size.columns, size.rows);
+	}
+
+	#readCellAspect(): Promise<void> {
+		const read = ++this.#cellAspectRead;
+		return this.#readWindowsTerminalCell(this.#env, this.#platform).then(
+			cellAspect => {
+				if (this.#started && read === this.#cellAspectRead) this.#update({ cellAspect });
+			},
+			(error: unknown) => {
+				logger.debug("pi-tui: Windows Terminal cell aspect read failed", { error: String(error) });
+			},
+		);
+	}
+
+	/** The startup read, as a wait that also ends when `#quiesce()` releases it. */
+	#awaitCellAspect(): Promise<void> {
+		const { promise, resolve } = Promise.withResolvers<void>();
+		const release = (): void => {
+			if (this.#releaseCellAspectWait === release) this.#releaseCellAspectWait = null;
+			resolve();
+		};
+		this.#releaseCellAspectWait = release;
+		void this.#readCellAspect().finally(release);
+		return promise;
 	}
 
 	#schedule(ms: number, fn: () => void): () => void {
@@ -855,7 +900,7 @@ export class ProcessTerminalInput implements TerminalInput {
 
 	#update(patch: Partial<TerminalCapabilities>): void {
 		const next = { ...this.#capabilities, ...patch };
-		if (sameCapabilities(next, this.#capabilities)) return;
+		if (Bun.deepEquals(next, this.#capabilities)) return;
 		this.#capabilities = next;
 		for (const listener of this.#capabilityListeners) listener(next);
 	}
@@ -942,6 +987,8 @@ export class ProcessTerminalInput implements TerminalInput {
 		const env = this.#env;
 		const override = env.PI_TUI_NATIVE;
 		if (override === "0") return "PI_TUI_NATIVE=0";
+		// Tern's own per-run switch, which its SDKs and agent CLI wrappers honor too; `PI_TUI_NATIVE=1` doesn't override it.
+		if (env.TERN_TSP === "0") return "TERN_TSP=0";
 		// tmux makes APC bodies the pane title unless the hosting terminal asked for TSP through `@tern-tsp`.
 		if (env.TMUX) {
 			return tmuxSessionSpeaksTsp(env, this.#tmux) ? null : "inside a tmux session without the @tern-tsp option";

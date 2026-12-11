@@ -2,13 +2,55 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- First-time installations of optional runtimes now time out after 10 minutes instead of hanging indefinitely ([#12276](https://github.com/can1357/oh-my-pi/issues/12276), [#22428](https://github.com/can1357/oh-my-pi/pull/22428) by [@Yahiro025](https://github.com/Yahiro025)).
+
+## [19.5.0] - 2026-12-11
+
+### Breaking Changes
+
+- Removed `getSessionOwnersDir()`. The daemon now tracks live session ownership, so there is no longer a per-session lock directory to inspect.
+
 ### Added
 
-- Added `getAgentCacheDir()`, the agent cache root (`$XDG_CACHE_HOME/omp/cache` when XDG caching is enabled), for regenerable per-agent files ([#22145](https://github.com/can1357/oh-my-pi/pull/22145) by [@Parsifa1](https://github.com/Parsifa1)).
+- Added `openSqliteReader` to open an existing SQLite database in query-only mode by default, even when its WAL sidecar files are missing on Apple platforms ([#22434](https://github.com/can1357/oh-my-pi/pull/22434) by [@wolfiesch](https://github.com/wolfiesch)).
+- Added `mathCloserEnd` to `math-delimiters` to locate the end of a matching closing delimiter even when the enclosed content is not treated as math.
 
 ### Fixed
 
-- Retry `ECONNRESET` and related socket errno errors in `fetchWithRetry` even when the error message omits the errno name ([#21799](https://github.com/can1357/oh-my-pi/pull/21799) by [@asuffield](https://github.com/asuffield))
+- Fixed plain prose containing adjacent words and no backslashes between `$` or `$$` delimiters being rendered as a run-together formula.
+
+## [19.4.10] - 2026-12-09
+
+### Breaking Changes
+
+- Removed `@oh-my-pi/pi-utils/xml`. Use `Bun.XML.parse` to parse XML documents.
+
+### Added
+
+- Added an `onComment` option to `readSseEvents`. Observers passed to `readSseJson` and `readSseJsonOrText` now receive SSE keep-alive comments as frames with the `comment` field set.
+
+### Changed
+
+- Markdown emphasis, link, and bracket matching ignores delimiters inside ANSI escape sequences ([#22350](https://github.com/can1357/oh-my-pi/pull/22350) by [@nurseiit](https://github.com/nurseiit))
+- Hex colors now follow Bun’s palette mapping in 16- and 256-color terminals. Truecolor output and style resets are unchanged.
+
+## [19.4.9] - 2026-12-08
+
+### Breaking Changes
+
+- `TempDir.create()`/`createSync()` now create relative prefixes under the OS temp dir instead of the current working directory, and the `@` prefix marker is gone; pass an absolute prefix to choose another parent directory.
+
+### Added
+
+- Added an `onRetry` callback to `fetchWithRetry` that reports the attempt number, HTTP status or error reason, and delay before each retry wait.
+- Added `getAgentCacheDir()` to locate the cache directory for regenerable per-agent files. It returns `$XDG_CACHE_HOME/omp/cache` when XDG caching is enabled ([#22145](https://github.com/can1357/oh-my-pi/pull/22145) by [@Parsifa1](https://github.com/Parsifa1)).
+
+### Fixed
+
+- `fetchWithRetry` now retries connection resets and related socket errors even when the error message omits the error code ([#21799](https://github.com/can1357/oh-my-pi/pull/21799) by [@asuffield](https://github.com/asuffield)).
+- `parseHTML` now preserves the case of SVG element names such as `linearGradient` and `clipPath`, so gradients, clip paths, and filters render correctly after serialization.
 
 ## [19.4.8] - 2026-12-07
 

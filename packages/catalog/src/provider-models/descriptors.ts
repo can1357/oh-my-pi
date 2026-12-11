@@ -122,6 +122,7 @@ const MODEL_MANAGER_FACTORIES: Readonly<Partial<Record<string, ModelManagerFacto
 	commandcode: config => commandCodeModelManagerOptions(config),
 	chutes: config => chutesModelManagerOptions(config),
 	coralbricks: config => coralbricksModelManagerOptions(config),
+	"coralbricks-subscription": config => coralbricksModelManagerOptions(config, "coralbricks-subscription"),
 	cursor: config => cursorModelManagerOptions(config),
 	deepinfra: config => deepinfraModelManagerOptions(config),
 	deepseek: config => deepseekModelManagerOptions(config),

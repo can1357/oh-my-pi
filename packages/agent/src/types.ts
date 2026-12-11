@@ -101,6 +101,13 @@ export interface AgentTurnEndContext {
 	additionalMessages?: AgentMessage[];
 	/** True when the current tool-loop batch is continuing without yielding to post-turn steering. */
 	willContinue: boolean;
+	/**
+	 * True when the next request is the rest of this turn rather than a new one: the forced call of a
+	 * soft tool requirement, the continuation of a tool call cut at the output limit, the request after
+	 * a `pause_turn` reply (with or without tool calls that ran), or the nudge after a tool call leaked
+	 * as text. The agent loop always sends it; absent is equivalent to `false`.
+	 */
+	continuesTurn?: boolean;
 	/** Tool calls in `message` that resolved to no tool (unknown name), so nothing ran. */
 	unresolvedToolCallIds?: string[];
 }

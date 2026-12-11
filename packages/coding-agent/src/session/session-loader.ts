@@ -9,7 +9,10 @@ import {
 	isEnoent,
 	isEnotdir,
 	isRecord,
+	JSONL_PARSE_WINDOW,
+	jsonlWindowEnd,
 	parseJsonlLenient,
+	parseJsonlLenientAsync,
 } from "@oh-my-pi/pi-utils";
 import * as snapcompact from "@oh-my-pi/snapcompact";
 import { Semaphore } from "../task/parallel";
@@ -23,10 +26,10 @@ import {
 	resolveImageDataUrlSync,
 } from "./blob-store";
 import { buildSessionContext } from "./session-context";
-import type { FileEntry, RawFileEntry, SessionEntry, SessionHeader } from "./session-entries";
+import type { FileEntry, SessionEntry, SessionHeader } from "./session-entries";
 import { migrateToCurrentVersion } from "./session-migrations";
 import { isExternalizableImagePosition, isPersistenceTruncatedString } from "./session-persistence";
-import { FileSessionStorage, type SessionStorage } from "./session-storage";
+import { customSessionStorage, FileSessionStorage, type SessionStorage } from "./session-storage";
 import { enotdir } from "./session-storage-errors";
 import { readSessionHeaderPrefix } from "./session-header-id";
 import {
@@ -48,8 +51,6 @@ const STREAM_YIELD_ENTRIES = 8_192;
  */
 const STREAM_FIRST_READ_BYTES = 64 * 1024;
 const STREAM_READ_BYTES = 1 * 1024 * 1024;
-/** Initial parse window after a malformed record; see the recovery note in visitEntriesFromFileStream. */
-const RECOVERY_PARSE_WINDOW = 64 * 1024;
 const BLOB_READ_CONCURRENCY = 8;
 
 /**
@@ -170,23 +171,31 @@ function applyTitleSlot(entry: FileEntry | undefined, slot: SessionTitleUpdate |
 	}
 }
 
-/** Parse session JSONL while stripping and folding the optional fixed title slot. */
-export function parseSessionContent(content: string): SessionLoadResult {
+function sessionContentReader(content: string) {
 	const { body, slot } = splitTitleSlot(content);
 	let malformedRecords = 0;
-	const entries = parseJsonlLenient<RawFileEntry>(body, {
+	return {
+		body,
 		onMalformedRecord: () => {
 			malformedRecords++;
 		},
-	}) as FileEntry[];
-	applyTitleSlot(entries[0], slot);
-	return {
-		entries,
-		titleSlot: slot,
-		malformedRecords,
-		sourceSize: Buffer.byteLength(content, "utf8"),
-		invalidHeader: entries.length > 0 ? !isValidSessionHeader(entries[0]) : malformedRecords > 0,
+		result(entries: FileEntry[]): SessionLoadResult {
+			applyTitleSlot(entries[0], slot);
+			return {
+				entries,
+				titleSlot: slot,
+				malformedRecords,
+				sourceSize: Buffer.byteLength(content, "utf8"),
+				invalidHeader: entries.length > 0 ? !isValidSessionHeader(entries[0]) : malformedRecords > 0,
+			};
+		},
 	};
+}
+
+/** Parse session JSONL while stripping and folding the optional fixed title slot. */
+export function parseSessionContent(content: string): SessionLoadResult {
+	const reader = sessionContentReader(content);
+	return reader.result(parseJsonlLenient<FileEntry>(reader.body, reader));
 }
 
 /** Read the session id from the header without parsing the rest of the transcript. */
@@ -209,6 +218,7 @@ export async function visitEntriesFromFileStream(
 	let sawFirstLine = false;
 	let sawFirstEntry = false;
 	let bytesSinceYield = 0;
+	let parseWorkSinceYield = 0;
 	let entriesSinceYield = 0;
 	let recordsSeen = 0;
 	const maxRecords = Math.max(0, options.maxRecords ?? Number.POSITIVE_INFINITY);
@@ -224,16 +234,15 @@ export async function visitEntriesFromFileStream(
 	const sink = new ConcatSink();
 	const decoder = new TextDecoder();
 
-	const yieldToMacrotask = async (): Promise<void> => {
-		if (yieldEveryBytes === 0 && yieldEveryEntries === 0) return;
+	const yieldToMacrotask = (nextParse = 0): Promise<void> | undefined => {
 		const bytesReady = yieldEveryBytes === 0 || bytesSinceYield < yieldEveryBytes;
 		const entriesReady = yieldEveryEntries === 0 || entriesSinceYield < yieldEveryEntries;
-		if (bytesReady && entriesReady) {
-			return;
-		}
+		const parseReady = parseWorkSinceYield === 0 || parseWorkSinceYield + nextParse <= JSONL_PARSE_WINDOW;
+		if (bytesReady && entriesReady && parseReady) return;
 		bytesSinceYield = 0;
 		entriesSinceYield = 0;
-		await setImmediate();
+		parseWorkSinceYield = 0;
+		return setImmediate();
 	};
 
 	const hasPayload = (bytes: Uint8Array, start: number, end: number): boolean => {
@@ -258,22 +267,19 @@ export async function visitEntriesFromFileStream(
 			consumed += count;
 			buffer = buffer.subarray(count);
 		};
-		// parseChunk costs time proportional to its whole input even when it stops at
-		// the first bad line, so recovering line by line over the full buffer is
-		// quadratic. After a malformed record, parse a newline-cut window that grows
-		// while the input keeps parsing and resets on the next error.
-		let window = Number.POSITIVE_INFINITY;
+		// Bound the native parse itself, not just the subsequent visitor calls.
+		let window = JSONL_PARSE_WINDOW;
 		while (buffer.length > 0 && !stopped) {
 			if (recordsSeen >= maxRecords) {
 				stopped = true;
 				break;
 			}
-			let input = buffer;
-			if (window < buffer.length) {
-				const cut = buffer.indexOf(0x0a, window - 1);
-				if (cut !== -1) input = buffer.subarray(0, cut + 1);
-			}
-			const partial = input.length < buffer.length;
+			const end = jsonlWindowEnd(buffer, 0, window);
+			const partial = end < buffer.length;
+			const input = partial ? buffer.subarray(0, end) : buffer;
+			const pause = yieldToMacrotask(input.length);
+			if (pause) await pause;
+			parseWorkSinceYield += input.length;
 			const { values, error, read, done } = Bun.JSONL.parseChunk(input);
 			for (const value of values) {
 				if (recordsSeen >= maxRecords) {
@@ -304,7 +310,8 @@ export async function visitEntriesFromFileStream(
 					visitorThrew = true;
 					throw err;
 				}
-				await yieldToMacrotask();
+				const pause = yieldToMacrotask();
+				if (pause) await pause;
 			}
 			if (stopped) break;
 			if (error) {
@@ -314,7 +321,7 @@ export async function visitEntriesFromFileStream(
 				if (hasPayload(buffer, read, nextNewline)) options.onMalformedRecord?.();
 				recordsSeen++;
 				advance(nextNewline + 1);
-				window = RECOVERY_PARSE_WINDOW;
+				window = 1;
 				if (recordsSeen >= maxRecords) {
 					stopped = true;
 					break;
@@ -322,9 +329,15 @@ export async function visitEntriesFromFileStream(
 				continue;
 			}
 			if (read === 0) {
+				if (done && partial) {
+					// An entire window of whitespace is consumed without producing a value.
+					advance(input.length);
+					window = JSONL_PARSE_WINDOW;
+					continue;
+				}
 				if (partial) {
 					// The record runs past the window, not past the buffered input.
-					window *= 2;
+					window = Math.max(window, input.length) * 2;
 					continue;
 				}
 				// Incomplete value awaiting more bytes. Once the input has ended nothing more
@@ -342,7 +355,7 @@ export async function visitEntriesFromFileStream(
 				advance(input.length - read);
 				if (!partial) break;
 			}
-			if (partial) window *= 2;
+			if (partial) window = Math.min(JSONL_PARSE_WINDOW, Math.max(window, input.length) * 2);
 		}
 		sink.consume(consumed);
 	};
@@ -463,7 +476,7 @@ export function parseSessionEntries(content: string): FileEntry[] {
 	return parseSessionContent(content).entries;
 }
 function shouldStreamEntries(storage: SessionStorage, size: number): boolean {
-	return storage instanceof FileSessionStorage && size >= STREAM_LOAD_THRESHOLD_BYTES;
+	return customSessionStorage(storage) === undefined && size >= STREAM_LOAD_THRESHOLD_BYTES;
 }
 
 async function loadWithKnownSize(
@@ -471,18 +484,15 @@ async function loadWithKnownSize(
 	storage: SessionStorage,
 	size: number,
 	options?: { throwIfMissing?: boolean },
-): Promise<{ loaded: SessionLoadResult; sourceSize: number }> {
+): Promise<SessionLoadResult> {
+	let loaded: SessionLoadResult;
 	if (shouldStreamEntries(storage, size)) {
-		const loaded = await loadEntriesFromFileStream(filePath, { throwIfMissing: options?.throwIfMissing });
-		const sourceSize = loaded.sourceSize ?? 0;
-		return { loaded: loaded.invalidHeader ? { ...loaded, entries: [] } : loaded, sourceSize };
+		loaded = await loadEntriesFromFileStream(filePath, { throwIfMissing: options?.throwIfMissing });
+	} else {
+		const reader = sessionContentReader(await storage.readText(filePath));
+		loaded = reader.result(await parseJsonlLenientAsync<FileEntry>(reader.body, reader));
 	}
-	const content = await storage.readText(filePath);
-	const loaded = parseSessionContent(content);
-	return {
-		loaded: loaded.invalidHeader ? { ...loaded, entries: [] } : loaded,
-		sourceSize: Buffer.byteLength(content, "utf8"),
-	};
+	return loaded.invalidHeader ? { ...loaded, entries: [] } : loaded;
 }
 
 /**
@@ -513,8 +523,7 @@ export async function loadSessionFile(
 ): Promise<SessionLoadResult> {
 	try {
 		const statSize = storage.statSync(filePath).size;
-		const { loaded, sourceSize } = await loadWithKnownSize(filePath, storage, statSize, options);
-		return { ...loaded, sourceSize };
+		return await loadWithKnownSize(filePath, storage, statSize, options);
 	} catch (caught) {
 		// Windows reports ENOENT where POSIX reports ENOTDIR for a path running
 		// through a regular file; restore ENOTDIR so that path error is never
@@ -522,7 +531,7 @@ export async function loadSessionFile(
 		const err =
 			isEnoent(caught) &&
 			process.platform === "win32" &&
-			storage instanceof FileSessionStorage &&
+			customSessionStorage(storage) === undefined &&
 			(await hasFileAsPathComponent(filePath))
 				? enotdir(filePath)
 				: caught;
@@ -576,7 +585,7 @@ export async function visitEntriesFromFile(
 		return;
 	}
 
-	for (const entry of (await loadWithKnownSize(filePath, storage, size)).loaded.entries) {
+	for (const entry of (await loadWithKnownSize(filePath, storage, size)).entries) {
 		if (visit(entry) === false) return;
 	}
 }
@@ -771,8 +780,8 @@ export function resolveBlobRefsInEntriesSync(entries: FileEntry[], blobStore: Bl
  * provider-context builder which drops them. Does NOT create a writer or take
  * the session lock — safe to call against a file another session is writing.
  */
-export async function loadSessionMessagesReadOnly(filePath: string): Promise<AgentMessage[]> {
-	const entries = await loadEntriesFromFile(filePath);
+export async function loadSessionMessagesReadOnly(filePath: string, storage?: SessionStorage): Promise<AgentMessage[]> {
+	const entries = await loadEntriesFromFile(filePath, storage);
 	if (entries.length === 0) return [];
 	migrateToCurrentVersion(entries);
 	for (const entry of entries) repairTruncatedSnapcompactFrames(entry);

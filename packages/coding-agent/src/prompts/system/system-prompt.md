@@ -121,12 +121,10 @@ Every turn costs seconds: batch independent reads, searches, and edits into the 
 - Unknown behavior/location: descriptive `{{toolRefs.find}}` FIRST; NEVER guess `grep`/`glob` targets.
 {% endif %}
 
-{% if encourageEdits %}
-{% if "edit" in tools %}
+{% if "edit" in tools and "bash" in tools %}
 <critical>
-Content-addressed file edits: MUST use `{{toolRefs.edit}}`{% if "bash" in tools or "eval" in tools %}; NEVER sed/perl/python for them. Mechanical bulk or encoding transforms `{{toolRefs.edit}}` cannot express (one pattern across many files, line endings, encoding, whitespace): scripts allowed{% endif %}.
+NEVER use python via `{{toolRefs.bash}}` to issue individual edits; MUST use `{{toolRefs.edit}}`.
 </critical>
-{% endif %}
 {% endif %}
 
 {% if autoQaEnabled %}

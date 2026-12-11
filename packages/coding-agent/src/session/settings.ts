@@ -1,5 +1,6 @@
 import * as path from "node:path";
 import { isRecord } from "@oh-my-pi/pi-utils";
+import { CACHE_RETENTION_SETTING_VALUES } from "../config/cache-retention";
 import { combine, effect, register, type ScopeLike, type Setting, type SettingValueOf } from "../config/registry";
 import {
 	buildServiceTierByFamily,
@@ -14,7 +15,7 @@ import {
 	SERVICE_TIER_OPENAI_OPTIONS,
 	SERVICE_TIER_OPENAI_VALUES,
 } from "../config/service-tier";
-import { DaemonProviderSlots } from "../daemon/modules/provider-slots";
+import { installDaemonProviderSlotBroker } from "../daemon/modules/provider-slots";
 import {
 	TINY_MODEL_DEVICE_DEFAULT,
 	TINY_MODEL_DEVICE_SETTING_OPTIONS,
@@ -30,7 +31,7 @@ import { compileModelPatterns } from "../utils/model-patterns";
 import { DEFAULT_USAGE_RESERVE_PCT } from "@oh-my-pi/pi-ai/auth-storage";
 import { configureProviderStoreResponses } from "@oh-my-pi/pi-ai/providers/openai-responses-state";
 import { configureCodexAccessPrograms } from "@oh-my-pi/pi-ai/providers/openai-codex/access-programs";
-import { configureProviderMaxInFlightRequests, configureProviderSlotBroker } from "@oh-my-pi/pi-ai/stream";
+import { configureProviderMaxInFlightRequests } from "@oh-my-pi/pi-ai/stream";
 import { THINKING_EFFORTS } from "@oh-my-pi/pi-catalog/effort";
 import { formatKeyHint } from "../ui/keys/hints";
 import { AUTO_THINKING, getConfiguredThinkingLevelMetadata, getThinkingLevelMetadata } from "../thinking/levels";
@@ -249,14 +250,16 @@ export const cfgProvidersMaxInFlightRequests = register({
 		group: "Services",
 		label: "Max In-Flight Requests",
 		description:
-			'Maximum concurrent LLM requests per provider id (for example "openai" or "anthropic"), shared across local OMP processes with this config root. Omitted providers are unlimited.',
+			'Maximum concurrent LLM requests per provider id (for example "openai" or "anthropic"), shared across local OMP processes with this config root. Omitted providers use their auth rule\'s cap, if any, and are otherwise unlimited; an entry may lower that cap but never raise it.',
 	},
 });
 effect(cfgProvidersMaxInFlightRequests, limits =>
 	configureProviderMaxInFlightRequests(normalizeProviderMaxInFlightRequests(limits)),
 );
 // The limits bind every omp process of this config root, through the daemon.
-configureProviderSlotBroker(new DaemonProviderSlots());
+// Subprocess entrypoints install explicitly; this covers hosts embedded
+// through the session/settings graph.
+installDaemonProviderSlotBroker();
 
 export const cfgImagesDescribeForTextModels = register({
 	id: "images.describeForTextModels",
@@ -349,19 +352,6 @@ export const cfgThinkingProgressUpdates = register({
 		label: "Progress updates instead of summaries",
 		description:
 			"Show the short progress notes a model writes between tool calls instead of thinking summaries (Claude Fable 5, Mythos 5.1+, Opus 5.5, Sonnet 5.5)",
-	},
-});
-
-export const cfgRelocateForeignReasoning = register({
-	id: "relocateForeignReasoning",
-	type: "boolean",
-	default: false,
-	ui: {
-		tab: "model",
-		group: "Thinking",
-		label: "Carry Foreign Reasoning to Claude",
-		description:
-			"After switching to Claude, keep code blocks and technical notes from other models' reasoning in their tool results instead of dropping that reasoning",
 	},
 });
 
@@ -549,19 +539,6 @@ export const cfgIncludeWorkspaceTree = register({
 		label: "Include Workspace Tree",
 		description:
 			"Render the workspace directory tree in the system prompt. WARNING: This can bust prompt caching across sessions when files are modified.",
-	},
-});
-
-/** Whether the system prompt carries a critical rule making `edit` mandatory for file edits; off omits edit guidance. */
-export const cfgEncourageEdits = register({
-	id: "encourageEdits",
-	type: "boolean",
-	default: true,
-	ui: {
-		tab: "model",
-		group: "Prompt",
-		label: "Encourage Edits",
-		description: "Require the edit tool for file edits and forbid sed/perl/python edits",
 	},
 });
 
@@ -1102,10 +1079,23 @@ export const cfgProvidersAnthropicServerSideFallback = register({
 	},
 });
 
+export const cfgProvidersAnthropicDumpRefusals = register({
+	id: "providers.anthropic.dumpRefusals",
+	type: "boolean",
+	default: false,
+	ui: {
+		tab: "providers",
+		group: "Privacy",
+		label: "Save Refused Requests",
+		description:
+			"When Claude refuses a request, save the request and the reply streamed before the refusal to ~/.omp/logs/http-400-requests/ (kept 7 days, 64 MB total); the error names the file",
+	},
+});
+
 export const cfgProvidersAnthropicCacheKeepalive = register({
 	id: "providers.anthropic.cacheKeepalive",
 	type: "boolean",
-	default: false,
+	default: true,
 	ui: {
 		tab: "model",
 		group: "Retry & Fallback",
@@ -1382,7 +1372,7 @@ effect(cfgProvidersOpenaiCodexDaybreak, enabled => configureCodexAccessPrograms(
 export const cfgProvidersCacheRetention = register({
 	id: "providers.cacheRetention",
 	type: "enum",
-	values: ["auto", "short", "long", "none"] as const,
+	values: CACHE_RETENTION_SETTING_VALUES,
 	default: "auto",
 	ui: {
 		tab: "providers",
@@ -1595,6 +1585,24 @@ export const cfgProvidersFetch = register({
 			{ value: "firecrawl", label: "Firecrawl", description: "Requires FIRECRAWL_API_KEY" },
 			{ value: "jina", label: "Jina", description: "Uses r.jina.ai reader (JINA_API_KEY optional)" },
 		],
+	},
+});
+
+/**
+ * Whether `web_search` offers the model a per-request `provider` argument. Its
+ * choices are the search families of the configured `web` chain; a named family
+ * runs only its own chain entries and never falls back to another engine.
+ */
+export const cfgProvidersWebSearchProviderChoice = register({
+	id: "providers.webSearchProviderChoice",
+	type: "boolean",
+	default: false,
+	ui: {
+		tab: "providers",
+		group: "Services",
+		label: "Model Picks Search Engine",
+		description:
+			"Let the model pick one engine from your web search chain per request. A picked engine does not fall back to the rest of the chain.",
 	},
 });
 

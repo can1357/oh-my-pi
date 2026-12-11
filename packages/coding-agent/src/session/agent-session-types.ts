@@ -53,6 +53,7 @@ import type { JobWidgetView } from "../tools/details/job-widget";
 import type { RichText, RichTextPart, ShellTrace } from "@oh-my-pi/pi-wire";
 import type { SystemPromptSources } from "./context-usage";
 import type { ToolSession } from "../tools";
+import type { RenderedToolCatalog } from "../system-prompt";
 import type { ToolCommandState } from "../tools/tool-commands";
 import type { CodexAutoRedeemCoordinator } from "./codex-auto-reset";
 import type { SettingsGatedToolDelta, SystemPromptRebuilder } from "./session-tools";
@@ -106,6 +107,8 @@ export type AsyncJobSnapshotItem = Pick<
 
 /** A background job a finishing subagent handed to its parent (see `AgentSession.handOffBashJobs`). */
 export interface HandedOffJob {
+	deadlineAt?: number;
+	observeOnly?: boolean;
 	id: string;
 	/** The job's command, cut like {@link AsyncJobSnapshotItem.label}. */
 	label: string;
@@ -152,7 +155,7 @@ export interface AsyncJobTree {
 	agents: { id: string; parentId?: string }[];
 }
 
-export type { ShakeMode, ShakeResult } from "./shake-types";
+export type { ShakeMode, ShakeResult } from "./compaction";
 
 /**
  * Prewalk switches an active session one-way from its starting model to a
@@ -398,6 +401,8 @@ export interface AgentSessionConfig {
 	rebuildSystemPrompt?: SystemPromptRebuilder;
 	/** Sources of the initial base prompt, as returned by `buildSystemPrompt`. */
 	systemPromptSources?: SystemPromptSources;
+	/** Tool catalog the initial base prompt renders, as returned by `buildSystemPrompt`. */
+	systemPromptToolCatalog?: RenderedToolCatalog;
 	/** Tools mounted as bash commands, for `/tools` display. */
 	getToolCommandEntries?: () => Array<{ name: string; summary: string }>;
 	/** Tool command presentation state backed by the canonical tool map. */
@@ -677,6 +682,8 @@ export interface SessionStats {
 		committedCost: number;
 		acuCost: number;
 	};
+	/** Calls whose provider reported no token counts (`Usage.tokensMissing`): `tokens` and `cost` undercount them. */
+	tokensMissingCalls?: number;
 	/** Server-reported AI credits of the session and its subagent tree; absent until a call reported or missed one. */
 	aiu?: AiuTotals;
 	/** Concrete provider-routed model ids with finalized turn counts. */

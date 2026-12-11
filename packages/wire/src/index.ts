@@ -12,6 +12,7 @@
  */
 
 import type { RichTextPart } from "./rich-text";
+import type { TspTapeCommand } from "./tsp";
 
 // ═══════════════════════════════════════════════════════════════════════════
 // Content blocks
@@ -136,12 +137,22 @@ export interface CustomMessageEntry extends EntryBase {
 	display: boolean;
 }
 
+/** Bookkeeping in raw subagent transcripts; not broadcast as live collab entries. */
+export interface CustomEntry extends EntryBase {
+	type: "custom";
+	customType: string;
+	data?: unknown;
+}
+
 export interface CompactionEntry extends EntryBase {
 	type: "compaction";
 	summary: string;
 	shortSummary?: string;
 	firstKeptEntryId: string;
 	tokensBefore: number;
+	tokensAfter?: number;
+	method?: string;
+	warning?: string;
 }
 
 export interface BranchSummaryEntry extends EntryBase {
@@ -165,6 +176,7 @@ export interface ThinkingLevelChangeEntry extends EntryBase {
 export type SessionEntry =
 	| MessageEntry
 	| CustomMessageEntry
+	| CustomEntry
 	| CompactionEntry
 	| BranchSummaryEntry
 	| ModelChangeEntry
@@ -196,7 +208,15 @@ export type AgentEvent =
 	| { type: "tool_execution_end"; toolCallId: string; toolName: string; result: unknown; isError?: boolean }
 	| { type: "notice"; level: "info" | "warning" | "error"; message: string; source?: string }
 	| { type: "auto_compaction_start"; reason: string; action: string }
-	| { type: "auto_compaction_end"; aborted: boolean; willRetry: boolean; errorMessage?: string; skipped?: boolean }
+	| {
+			type: "auto_compaction_end";
+			action?: string;
+			result?: Pick<CompactionEntry, "summary" | "firstKeptEntryId" | "tokensBefore"> & { details?: unknown };
+			aborted: boolean;
+			willRetry: boolean;
+			errorMessage?: string;
+			skipped?: boolean;
+	  }
 	| { type: "auto_retry_start"; attempt: number; maxAttempts: number; delayMs: number; errorMessage: string }
 	| { type: "auto_retry_end"; success: boolean; attempt: number; finalError?: string }
 	| { type: "thinking_level_changed"; thinkingLevel?: string };
@@ -239,6 +259,10 @@ export interface SessionState {
 	isAborting?: boolean;
 	/** Texts that, submitted alone, resume the agent instead of prompting; absent from hosts that predate it (`.` and `c`). */
 	continueShortcuts?: string[];
+	/** Whether the host is currently running compaction; absent from hosts that predate it. */
+	isCompacting?: boolean;
+	/** Whether the host currently has an auto-retry in progress (backoff or retried request); absent from hosts that predate it. */
+	isRetrying?: boolean;
 }
 
 export interface AgentSnapshot {
@@ -272,6 +296,8 @@ export interface AgentProgress {
 	/** Intent the model attached to the current call; undefined when that call carried none. */
 	currentToolIntent?: string;
 	currentToolStartMs?: number;
+	/** Slowest finished and oldest running bash invocations, for the Work Tape's highlight. */
+	currentToolCommands?: TspTapeCommand[];
 	recentTools: {
 		tool: string;
 		args: string;
@@ -281,6 +307,8 @@ export interface AgentProgress {
 		/** Lines an edit call added and removed, by its diff; absent for other calls and failed ones. */
 		added?: number;
 		removed?: number;
+		/** Long-running bash invocation selected from the finished call's trace. */
+		commands?: TspTapeCommand[];
 		endMs: number;
 	}[];
 	recentOutput: string[];

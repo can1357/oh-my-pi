@@ -452,5 +452,25 @@ describe("EventController async update finalization", () => {
 			expect(text).not.toContain(formatBackgroundNotice("bash-1", 300));
 			expect(text).toContain("generated-notes.txt");
 		});
+
+		it("draws them once when a focus rebuild replays the recorded frame", async () => {
+			const fixture = setup();
+			fixture.ctx.viewSession.sessionManager.appendCustomEntry(JOB_RESULT_CUSTOM_TYPE, {
+				toolCallId: "tc-bash",
+				toolName: "bash",
+				result: lastFrame,
+			});
+			const call = callMessage("tc-bash", "bash", args);
+			fixture.ctx.viewSession.messages.push(call);
+			fixture.replayHelpers().renderSessionContext({
+				messages: [call, toolResult("tc-bash", "bash", bashResult(formatBackgroundNotice("bash-1", 300)))],
+			} as SessionContext);
+			const cards = () => transcriptText(fixture.ctx.shell, 120).split("generated-notes.txt").length - 1;
+			const rebuilt = cards();
+			expect(rebuilt).toBeGreaterThan(0);
+			// The session keeps the job's last frame among its active updates; focus replays it after the rebuild.
+			await fixture.feed(settled("tc-bash"));
+			expect(cards()).toBe(rebuilt);
+		});
 	});
 });

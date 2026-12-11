@@ -24,8 +24,7 @@ async function runStartup(
 ): Promise<void> {
 	const authStorage = createInMemoryAuthStorage();
 	const parsed = parseArgs(argv);
-	// `noSession` keeps startup on an in-memory SessionManager: a persistent one takes the process-global
-	// session lease and writes a draft marker that nothing here would release.
+	// Keep startup in memory: a persistent manager would leave a draft ownership claim behind.
 	Object.assign(parsed, { noExtensions: true, noSkills: true, noRules: true, noLsp: true, noSession: true });
 	try {
 		await expect(
@@ -48,7 +47,7 @@ async function runStartup(
  * name the model can reach.
  */
 async function startupToolNames(argv: string[], settings: Readonly<Record<string, unknown>> = {}): Promise<string[]> {
-	using agentDir = TempDir.createSync("@omp-headless-tools-");
+	using agentDir = TempDir.createSync("omp-headless-tools-");
 	let toolNames: string[] | undefined;
 	await runStartup(argv, settings, async options => {
 		const { session } = await createAgentSession({

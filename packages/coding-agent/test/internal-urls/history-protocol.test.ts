@@ -10,12 +10,16 @@ import {
 	HistoryProtocolHandler,
 } from "@oh-my-pi/pi-coding-agent/internal-urls/history-protocol";
 import {
+	hasResolvableTranscript,
 	registerArtifactsDir,
 	resetRegisteredArtifactDirsForTests,
 } from "@oh-my-pi/pi-coding-agent/internal-urls/registry-helpers";
-import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
+import { AgentRegistry, agentTranscriptStorage } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
+import { getAgentTombstonePath } from "@oh-my-pi/pi-coding-agent/registry/agent-tombstone";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { type SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { MemorySessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { ReadTool } from "@oh-my-pi/pi-coding-agent/tools/read";
 import { TempDir } from "@oh-my-pi/pi-utils";
@@ -148,6 +152,96 @@ describe("history:// protocol", () => {
 		expect(resource.notes).toContain("Source: live session");
 	});
 
+	it("restores nested custom-storage history without using the same paths in other backends", async () => {
+		using tmp = TempDir.createSync("history-storage-");
+		const root = tmp.join("root.jsonl");
+		const parent = tmp.join("root", "Parent.jsonl");
+		const child = tmp.join("root", "Parent", "Parent.Child.jsonl");
+		const diskOnly = tmp.join("root", "DiskOnly.jsonl");
+		await Bun.write(child, sessionFixtureJsonl("disk child"));
+		await Bun.write(diskOnly, sessionFixtureJsonl("disk only"));
+		await Bun.write(getAgentTombstonePath(child), "");
+		registerArtifactsDir(root.slice(0, -6));
+
+		const left = new MemorySessionStorage();
+		left.writeTextSync(root, sessionJsonl("left-root", []));
+		left.writeTextSync(parent, sessionFixtureJsonl("left parent"));
+		left.writeTextSync(child, sessionFixtureJsonl("left child"));
+		const right = new MemorySessionStorage();
+		right.writeTextSync(root, sessionJsonl("right-root", []));
+		right.writeTextSync(parent, sessionFixtureJsonl("right parent"));
+		right.writeTextSync(child, sessionFixtureJsonl("right child"));
+		right.writeTextSync(tmp.join("root", "RightOnly.jsonl"), sessionFixtureJsonl("right only"));
+
+		// A virtual storage key must never be exposed as the physical disk file at the same path.
+		const router = InternalUrlRouter.instance();
+		const fromLeft = { sessionFile: root, sessionStorage: left };
+		const fromRight = { sessionFile: root, sessionStorage: right };
+		const url = "history://parent.child";
+		const persisted = await router.resolve(url, fromLeft);
+		expect(persisted.content).toContain("left child");
+		expect(persisted.sourcePath).toBeUndefined();
+		expect(agentTranscriptStorage(AgentRegistry.global().get("Parent.Child")!)).toBe(left);
+		expect(AgentRegistry.global().get("Parent.Child")?.parentId).toBe("Parent");
+		expect((await router.resolve(url, fromRight)).content).toContain("right child");
+		expect((await router.resolve(url, fromLeft)).content).toContain("left child");
+		expect((await router.resolve(url)).content).toContain("disk child");
+
+		AgentRegistry.resetGlobalForTests();
+		const index = await router.resolve("history://", { ...fromLeft, sessionFile: parent });
+		expect(index.content).toContain("| Parent.Child | parked | sub | Parent |");
+		expect(index.content).not.toContain("RightOnly");
+		expect(index.content).not.toContain("DiskOnly");
+		expect((await new HistoryProtocolHandler().complete("", fromLeft)).map(entry => entry.value)).toEqual([
+			"Parent",
+			"Parent.Child",
+		]);
+		expect(await hasResolvableTranscript("Parent.Child", fromLeft)).toBe(true);
+		expect(await hasResolvableTranscript("RightOnly", fromLeft)).toBe(false);
+		expect(await hasResolvableTranscript("DiskOnly", fromLeft)).toBe(false);
+		await expect(router.resolve("history://RightOnly", fromLeft)).rejects.toThrow("Unknown agent");
+		await expect(router.resolve("history://DiskOnly", fromLeft)).rejects.toThrow("Unknown agent");
+	});
+
+	it("serves a live subagent of an unsaved session to disk-backed and unsaved callers", async () => {
+		using tmp = TempDir.createSync("history-unsaved-");
+		// An unsaved session keeps its transcript in a MemorySessionStorage that holds no child transcripts.
+		AgentRegistry.global().register({
+			id: "Scratch",
+			displayName: "task",
+			kind: "sub",
+			session: {
+				messages: [userMessage("unsaved worker")],
+				sessionManager: SessionManager.inMemory(tmp.path()),
+			} as unknown as AgentSession,
+			status: "idle",
+		});
+		const router = InternalUrlRouter.instance();
+		const diskCaller = { sessionFile: tmp.join("root.jsonl") };
+		const unsavedCaller = { sessionStorage: SessionManager.inMemory(tmp.path()).getStorage() };
+		for (const context of [diskCaller, unsavedCaller]) {
+			expect((await router.resolve("history://Scratch", context)).content).toContain("unsaved worker");
+			expect(await hasResolvableTranscript("Scratch", context)).toBe(true);
+		}
+	});
+
+	it("reads the caller's custom transcript even when a foreign live agent still owns the same id", async () => {
+		using tmp = TempDir.createSync("history-storage-conflict-");
+		const root = tmp.join("root.jsonl");
+		const sessionFile = tmp.join("root", "Worker.jsonl");
+		const storage = new MemorySessionStorage();
+		storage.writeTextSync(sessionFile, sessionFixtureJsonl("my stored worker"));
+		registerLive("Worker", [userMessage("foreign live worker")]);
+
+		const context = { sessionFile: root, sessionStorage: storage };
+		const transcript = await InternalUrlRouter.instance().resolve("history://Worker", context);
+		expect(transcript.content).toContain("my stored worker");
+		expect(transcript.content).not.toContain("foreign live worker");
+		const progress = await InternalUrlRouter.instance().resolve("agent://Worker", context);
+		expect(progress.content).toContain("parked reply");
+		expect(progress.content).not.toContain("foreign live worker");
+	});
+
 	it("history://<id> can select a turn and explicitly include thinking", async () => {
 		registerLive("HubAgent", [
 			userMessage("first ask"),
@@ -165,6 +259,9 @@ describe("history:// protocol", () => {
 
 		await expect(InternalUrlRouter.instance().resolve("history://HubAgent?detail=loud")).rejects.toThrow(
 			"history:// detail takes",
+		);
+		await expect(InternalUrlRouter.instance().resolve("history://HubAgent?detail=tool:none")).rejects.toThrow(
+			"kinds user, assistant, thinking, call, result",
 		);
 	});
 
@@ -196,7 +293,7 @@ describe("history:// protocol", () => {
 	});
 
 	it("does not quote a sibling's thinking back to Claude even when requested", async () => {
-		using dir = TempDir.createSync("@history-reader-");
+		using dir = TempDir.createSync("history-reader-");
 		registerLive("Worker", [
 			userMessage("Implement the overlay engine"),
 			assistant([{ type: "thinking", thinking: "private implementation plan" }]),
@@ -218,6 +315,25 @@ describe("history:// protocol", () => {
 		const resource = await InternalUrlRouter.instance().resolve("history://current");
 
 		expect(resource.content).toContain("named current transcript");
+	});
+
+	it("exposes the provider request id but not the refused partial response in restricted full history", () => {
+		const entries = journalEntries([
+			{
+				type: "custom" as const,
+				id: "refused",
+				customType: "provider_refusal",
+				data: {
+					category: "reasoning_extraction",
+					requestId: "req_support",
+					content: [{ type: "thinking", thinking: "private archived fragment", thinkingSignature: "opaque-data" }],
+				},
+			},
+		]);
+		const view = formatCurrentBranchFullHistory(entries, { includeThinking: false });
+		expect(view).toContain("req_support");
+		expect(view).not.toContain("private archived fragment");
+		expect(view).not.toContain("opaque-data");
 	});
 
 	it("renders full execution output and metadata in current-branch history", () => {
@@ -350,17 +466,20 @@ describe("history:// protocol", () => {
 
 	it("renders the caller-bound branch's full pre-compaction transcript without a disk source", async () => {
 		const branch = currentBranchFixture();
-		const resource = await InternalUrlRouter.instance().resolve("history://current/full", {
-			experimentalContextManagement: true,
-			getSessionBranch: () => branch,
-		});
+		// A query option `history://<id>` does not take is ignored, not read as a transcript view.
+		for (const route of ["history://current/full", "history://current/full?unexpected=true"]) {
+			const resource = await InternalUrlRouter.instance().resolve(route, {
+				experimentalContextManagement: true,
+				getSessionBranch: () => branch,
+			});
 
-		expect(resource.content).toContain("oldest raw request survives");
-		expect(resource.content).toContain("middle raw request survives");
-		expect(resource.content).toContain("latest raw request survives");
-		expect(resource.content).toContain("Entry first-compaction · compaction");
-		expect(resource.content).toContain("Entry window-reset · reset_boundary");
-		expect(resource.sourcePath).toBeUndefined();
+			expect(resource.content).toContain("oldest raw request survives");
+			expect(resource.content).toContain("middle raw request survives");
+			expect(resource.content).toContain("latest raw request survives");
+			expect(resource.content).toContain("Entry first-compaction · compaction");
+			expect(resource.content).toContain("Entry window-reset · reset_boundary");
+			expect(resource.sourcePath).toBeUndefined();
+		}
 	});
 
 	it("reads bare history://current as the caller's own branch when no agent is named current", async () => {
@@ -372,6 +491,96 @@ describe("history:// protocol", () => {
 		await expect(InternalUrlRouter.instance().resolve("history://current")).rejects.toThrow(
 			"experimentalContextManagement",
 		);
+	});
+
+	it("narrows current-branch history with the query options of history://<id>", async () => {
+		const read = (route: string) =>
+			InternalUrlRouter.instance().resolve(route, {
+				experimentalContextManagement: true,
+				getSessionBranch: currentBranchFixture,
+			});
+		for (const route of ["history://current/full?turns=-1", "history://current?turns=-1"]) {
+			const latest = await read(route);
+			expect(latest.content).toContain("latest raw request survives");
+			expect(latest.content).not.toContain("oldest raw request survives");
+		}
+		// Turns compacted away stay readable.
+		const first = await read("history://current/full?turns=1&budget=4000");
+		expect(first.content).toContain("oldest raw request survives");
+		expect(first.content).not.toContain("middle raw request survives");
+	});
+
+	it("keeps every entry of the selected branch in queried current history", async () => {
+		const entries = journalEntries([
+			{ type: "message", id: "ask", message: userMessage("run the pending check") },
+			{
+				type: "compaction",
+				id: "compacted",
+				summary: "¶user: earlier ask\n¶think: archived private plan\n¶ai: visible summary reply",
+				firstKeptEntryId: "pending-call",
+				tokensBefore: 100,
+			},
+			{
+				type: "message",
+				id: "pending-call",
+				// A late entry naming an earlier sibling as the leaf; the branch is already selected.
+				activeLeafId: "ask",
+				message: assistant([
+					{ type: "toolCall", id: "call-1", name: "bash", arguments: { command: "echo still-running" } },
+				]),
+			},
+		]) as unknown as SessionEntry[];
+		const read = (route: string) =>
+			InternalUrlRouter.instance().resolve(route, {
+				experimentalContextManagement: true,
+				getSessionBranch: () => entries,
+				session: {
+					getActiveModel: () => getBundledModel("anthropic", "claude-sonnet-4-5"),
+				} as unknown as ToolSession,
+			});
+
+		const call = await read("history://current/full?turns=-1&detail=call:full");
+		expect(call.content).toContain("echo still-running");
+
+		// Claude refuses its own reasoning, archived in a summary or not.
+		const summary = await read("history://current/full?detail=thinking:full,result:full");
+		expect(summary.content).toContain("visible summary reply");
+		expect(summary.content).not.toContain("archived private plan");
+	});
+
+	it("drops archived summary reasoning when a budget settles thinking on omit", async () => {
+		const entries = journalEntries([
+			{
+				type: "compaction",
+				id: "compacted",
+				summary: "¶user: earlier ask\n¶think: archived private plan\n¶ai: visible summary reply",
+				firstKeptEntryId: "ask",
+				tokensBefore: 100,
+			},
+			{ type: "message", id: "ask", message: userMessage("next ask") },
+			{
+				type: "message",
+				id: "reply",
+				message: assistant([
+					{ type: "thinking", thinking: "deliberating ".repeat(60) },
+					{ type: "text", text: "live reply" },
+				]),
+			},
+		]) as unknown as SessionEntry[];
+		// A reader that takes reasoning back, so only the budget decides.
+		const read = (route: string) =>
+			InternalUrlRouter.instance().resolve(route, {
+				experimentalContextManagement: true,
+				getSessionBranch: () => entries,
+				session: { getActiveModel: () => getBundledModel("openai", "gpt-4o-mini") } as unknown as ToolSession,
+			});
+
+		const roomy = await read("history://current/full?detail=thinking:auto");
+		expect(roomy.content).toContain("archived private plan");
+		const tight = await read("history://current/full?detail=thinking:auto&budget=500");
+		expect(tight.content).toContain("thinking omit");
+		expect(tight.content).toContain("visible summary reply");
+		expect(tight.content).not.toContain("archived private plan");
 	});
 
 	it("rejects current/full when disabled or without a caller-bound branch", async () => {
@@ -389,7 +598,7 @@ describe("history:// protocol", () => {
 	});
 
 	it("rejects malformed current history routes without consulting agent history", async () => {
-		for (const route of ["history://current/full?unexpected=true", "history://current/extra"]) {
+		for (const route of ["history://current/full/", "history://current/extra", "history://current/full#entry"]) {
 			await expect(
 				InternalUrlRouter.instance().resolve(route, {
 					experimentalContextManagement: true,
@@ -445,7 +654,7 @@ describe("history:// protocol", () => {
 	});
 
 	it("history://<id> renders a parked ref read-only from its session file", async () => {
-		using tmp = TempDir.createSync("@history-protocol-");
+		using tmp = TempDir.createSync("history-protocol-");
 		const dir = tmp.path();
 		const sessionFile = path.join(dir, "parked.jsonl");
 		await Bun.write(sessionFile, sessionFixtureJsonl());
@@ -541,7 +750,7 @@ describe("history:// protocol", () => {
 	});
 
 	it("history://<id> resolves an unregistered subagent's disk transcript case-insensitively", async () => {
-		using tmp = TempDir.createSync("@history-protocol-");
+		using tmp = TempDir.createSync("history-protocol-");
 		const artifactsDir = await diskRoot(tmp, "Sub1");
 
 		const resource = await InternalUrlRouter.instance().resolve("history://sub1");
@@ -552,7 +761,7 @@ describe("history:// protocol", () => {
 	});
 
 	it("bare history:// and completions include on-disk agents but never advisor transcripts", async () => {
-		using tmp = TempDir.createSync("@history-protocol-");
+		using tmp = TempDir.createSync("history-protocol-");
 		await diskRoot(tmp, "Sub1", "__advisor");
 
 		const index = await InternalUrlRouter.instance().resolve("history://");
@@ -566,7 +775,7 @@ describe("history:// protocol", () => {
 	});
 
 	it("resolves a nested child transcript one level deeper on disk", async () => {
-		using tmp = TempDir.createSync("@history-protocol-");
+		using tmp = TempDir.createSync("history-protocol-");
 		await diskRoot(tmp, "Parent/Parent.Child");
 
 		const resource = await InternalUrlRouter.instance().resolve("history://Parent.Child");
@@ -574,7 +783,7 @@ describe("history:// protocol", () => {
 	});
 
 	it("skips a registered artifact candidate that is a file", async () => {
-		using tmp = TempDir.createSync("@history-protocol-");
+		using tmp = TempDir.createSync("history-protocol-");
 		const dir = tmp.path();
 		const candidate = path.join(dir, "not-a-directory");
 		await Bun.write(candidate, "not a directory");
@@ -584,7 +793,7 @@ describe("history:// protocol", () => {
 	});
 
 	it("read history:// refreshes the caller root before resolving a shared parked id", async () => {
-		using tmp = TempDir.createSync("@history-protocol-");
+		using tmp = TempDir.createSync("history-protocol-");
 		const dir = tmp.path();
 		const rootA = path.join(dir, "a", "main.jsonl");
 		const rootB = path.join(dir, "b", "main.jsonl");
@@ -616,7 +825,7 @@ describe("history:// protocol", () => {
 	});
 
 	it("bare read history:// lists the caller root's persisted agents like history://<id> finds them", async () => {
-		using tmp = TempDir.createSync("@history-protocol-");
+		using tmp = TempDir.createSync("history-protocol-");
 		const dir = tmp.path();
 		const rootA = path.join(dir, "a", "main.jsonl");
 		const rootB = path.join(dir, "b", "main.jsonl");

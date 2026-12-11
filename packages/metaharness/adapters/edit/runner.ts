@@ -12,6 +12,7 @@ import type { AgentMessage, ResolvedThinkingLevel, ThinkingLevel } from "@oh-my-
 import type { Model, ToolExample } from "@oh-my-pi/pi-ai";
 import { formatSessionDumpText, RpcClient } from "@oh-my-pi/pi-coding-agent";
 import { prompt, TempDir } from "@oh-my-pi/pi-utils";
+import { patchInputPaths } from "@oh-my-pi/pi-utils/edit-input-paths";
 import { formatDirectory } from "@oh-my-pi/typescript-edit-benchmark/formatter";
 import {
 	discoverSharedInfra,
@@ -184,8 +185,10 @@ function splitLines(value: string): string[] {
 function getEditPathFromArgs(args: unknown): string | null {
 	if (!args || typeof args !== "object") return null;
 	if ("path" in args && typeof args.path === "string" && args.path.length > 0) return args.path;
-	// Sloppy payloads name the file in a leading `[path]` header instead of an argument.
+	// Freeform edits carry their targets in patch or hashline headers.
 	if ("input" in args && typeof args.input === "string") {
+		const patchPath = patchInputPaths(args.input).next().value;
+		if (patchPath) return patchPath;
 		const header = /^\[([^\]\n]+)\]/.exec(args.input);
 		if (header?.[1]) return header[1];
 	}
@@ -2132,7 +2135,7 @@ export async function runBenchmark(
 	const startTime = new Date().toISOString();
 	const inProcess = config.inProcess !== false;
 	// In-process sessions take the bench settings as Settings overrides; RPC subprocesses as an overlay file.
-	await using overlay = inProcess ? undefined : await TempDir.create("@omp-edit-bench-");
+	await using overlay = inProcess ? undefined : await TempDir.create("omp-edit-bench-");
 	const configFile = overlay?.join("config.yml");
 	if (configFile) await Bun.write(configFile, benchSettingsYaml());
 	const unpinEnv = pinBenchmarkEnv(config, configFile);

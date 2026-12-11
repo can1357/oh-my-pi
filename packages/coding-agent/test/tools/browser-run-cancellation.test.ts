@@ -356,7 +356,7 @@ describe("browser run cancellation", () => {
 
 	it("keeps a real worker alive through floated browser and continuation rejections", async () => {
 		vi.useRealTimers();
-		using directory = TempDir.createSync("@omp-browser-rejections-");
+		using directory = TempDir.createSync("omp-browser-rejections-");
 		const worker = directory.join("worker.ts");
 		await Bun.write(
 			worker,
