@@ -57,6 +57,7 @@ async function runCli(temp: TempDir, args: string[], launch: { baseUrl?: URL; st
 				HOME: home,
 				USERPROFILE: home,
 				TMPDIR: Bun.env.TMPDIR,
+				OMP_DAEMON_DIR: temp.join("daemon"),
 				NO_COLOR: "1",
 				PI_TEST_RUNTIME: "1",
 			},
@@ -74,6 +75,21 @@ async function runCli(temp: TempDir, args: string[], launch: { baseUrl?: URL; st
 }
 
 describe("omp --no-tools --output-schema", () => {
+	test("exits 4 with the notice on stderr and nothing on stdout when --resume finds no session", async () => {
+		using temp = TempDir.createSync("omp-output-schema-resume-");
+		const { exitCode, stdout, stderr } = await runCli(temp, [
+			"-p",
+			"--output-schema",
+			SCHEMA,
+			"--session-dir",
+			temp.join("sessions"),
+			"--resume",
+		]);
+		expect(stderr).toContain("No sessions found");
+		expect(stdout).toBe("");
+		expect(exitCode).toBe(4);
+	});
+
 	test("prints only the schema-validated JSON for a piped launch with a schema path relative to --cwd", async () => {
 		using temp = TempDir.createSync("omp-output-schema-e2e-");
 		await Bun.write(temp.join("work", "schema.json"), SCHEMA);
