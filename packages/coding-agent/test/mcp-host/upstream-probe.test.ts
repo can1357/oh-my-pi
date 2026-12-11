@@ -59,6 +59,20 @@ describe("era probe of a subprocess server", () => {
 		expect(deps.pids.some(isAlive)).toBe(false);
 	});
 
+	it("classifies a server that pins its era but refuses late server/discover with another JSON-RPC error as modern", async () => {
+		const deps = realDeps();
+		const result = await mcpUpstreams.probe(
+			stdioSpec(path.join(FIXTURES, "dual-era-mcp.ts"), [], { FIXTURE_FAIL_CODE: "-32600" }),
+			deps,
+		);
+
+		expect(result.era).toBe("modern");
+		expect(result.discover?.supportedVersions).toEqual([PROTOCOL_VERSION]);
+		expect(result.discover?.instructions).toBe(DUAL_ERA_INSTRUCTIONS);
+		expect(deps.pids).toHaveLength(2);
+		expect(deps.pids.some(isAlive)).toBe(false);
+	});
+
 	it("treats an ordinary method-not-found answer to server/discover as legacy", async () => {
 		const deps = realDeps();
 		const log = path.join(import.meta.dir, `.probe-frames-${process.pid}.log`);

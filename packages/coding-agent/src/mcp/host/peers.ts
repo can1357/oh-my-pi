@@ -899,8 +899,8 @@ function eraOfDiscoverError(error: unknown): McpEra | undefined {
  * Probe a subprocess with `initialize` first: the handshake era requires it as
  * the very first request — strict servers such as rmcp exit on anything else —
  * and `server/discover`, asked only once the handshake is done, names the
- * modern ones. A server that refuses that late `server/discover` as an unknown
- * method may still be of both eras with the era pinned by the first request,
+ * modern ones. A server that refuses that late `server/discover` with any
+ * JSON-RPC error may still be of both eras with the era pinned by the first request,
  * as the TypeScript SDK v2's `serveStdio` does; a second process asked
  * `server/discover` first settles it.
  */
@@ -933,8 +933,7 @@ async function probeStdio(
 	]);
 	if (!discovered) return { era: "legacy", discover: legacyDiscover(initialized.value) };
 	if ("error" in discovered) {
-		const refused =
-			discovered.error instanceof MCPTransportError && discovered.error.rpc?.code === MCPErrorCode.MethodNotFound;
+		const refused = discovered.error instanceof MCPTransportError && discovered.error.rpc !== undefined;
 		if (refused) {
 			await upstream.close();
 			const result = await discoverFirst(spec, deps, signal, 2 * startupMs + PROBE_DISCOVER_GRACE_MS);
