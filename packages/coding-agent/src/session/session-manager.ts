@@ -67,6 +67,7 @@ import {
 import { projectShakeBranch, SHAKE_DELTA_TYPE, type ShakeDelta } from "./shake-delta";
 import { isToolArchive } from "./diagnostic-transcript";
 import {
+	type AssistantCacheStatistics,
 	type BranchSummaryEntry,
 	type CompactionEntry,
 	type CredentialPinEntry,
@@ -701,6 +702,10 @@ export class SessionEntryIndex {
 	#treePositionMemo: { generation: number; position: SessionTreePosition | undefined } | undefined;
 	/** Compactions counted over `branch` (a branch memo) up to `scanned`: an append to the leaf scans one entry. */
 	#compactionMemo: { branch: readonly SessionEntry[]; scanned: number; count: number } | undefined;
+	/** Own assistant prompt-cache counters on `branch` since the latest compaction or reset boundary. */
+	#assistantCacheMemo:
+		| { branch: readonly SessionEntry[]; scanned: number; input: number; cacheRead: number; cacheWrite: number }
+		| undefined;
 
 	clear(): void {
 		this.#entriesById.clear();
@@ -712,6 +717,7 @@ export class SessionEntryIndex {
 		this.#generation++;
 		this.#branchCache = undefined;
 		this.#compactionMemo = undefined;
+		this.#assistantCacheMemo = undefined;
 	}
 
 	rebuild(entries: readonly SessionEntry[]): void {
@@ -851,6 +857,35 @@ export class SessionEntryIndex {
 			if (branch[memo.scanned]!.type === "compaction") memo.count++;
 		}
 		return memo.count;
+	}
+
+	/**
+	 * Prompt-cache token counters for this session's own assistant turns on the
+	 * active branch since the latest compaction or reset boundary. Excludes
+	 * auxiliary `model_usage` calls, subagent `task` rollups, and pre-compaction
+	 * or off-branch history so `cache_hit` reflects current agent cache health.
+	 */
+	assistantCacheUsage(): AssistantCacheStatistics {
+		const branch = this.branchView();
+		let memo = this.#assistantCacheMemo;
+		if (memo?.branch !== branch) {
+			memo = this.#assistantCacheMemo = { branch, scanned: 0, input: 0, cacheRead: 0, cacheWrite: 0 };
+		}
+		for (; memo.scanned < branch.length; memo.scanned++) {
+			const entry = branch[memo.scanned]!;
+			if (entry.type === "compaction" || entry.type === "reset_boundary") {
+				memo.input = 0;
+				memo.cacheRead = 0;
+				memo.cacheWrite = 0;
+				continue;
+			}
+			if (entry.type === "message" && entry.message.role === "assistant" && entry.message.usage) {
+				memo.input += entry.message.usage.input;
+				memo.cacheRead += entry.message.usage.cacheRead;
+				memo.cacheWrite += entry.message.usage.cacheWrite;
+			}
+		}
+		return { input: memo.input, cacheRead: memo.cacheRead, cacheWrite: memo.cacheWrite };
 	}
 
 	#computeTreePosition(): SessionTreePosition | undefined {
@@ -4101,6 +4136,11 @@ export class SessionManager {
 
 	getUsageStatistics(): UsageStatistics {
 		return this.#index.usageSnapshot();
+	}
+
+	/** Prompt-cache counters for this session's own assistant turns since the latest compaction or reset. */
+	getAssistantCacheStatistics(): AssistantCacheStatistics {
+		return this.#index.assistantCacheUsage();
 	}
 
 	/** Spend this session held when it was forked; its counters start from zero above it. */

@@ -391,7 +391,13 @@ class ShakePass {
 				return;
 			}
 			case "toolExchange": {
-				if (message.role !== "toolResult" || message.toolCallId !== op.toolCallId || message.collapsedAt) return;
+				if (
+					message.role !== "toolResult" ||
+					message.toolCallId !== op.toolCallId ||
+					message.collapsedAt ||
+					message.collapsedStub
+				)
+					return;
 				const assistantPos = this.indices.get(op.assistantId);
 				const assistant = assistantPos === undefined ? undefined : this.path[assistantPos];
 				if (

@@ -1227,7 +1227,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** Entries of tools mounted as bash commands; empty when none are mounted. */
 	getToolCommandEntries: () => Array<{ name: string; summary: string }>;
 	readonly yieldQueue: YieldQueue;
-	/** The subagent's final reminder treats an accepted incremental yield as terminal. Home-thread only. */
+	/** Set while the final yield reminder is outstanding: an accepted incremental yield is terminal. Home-thread only. */
 	forcedFinalYield = false;
 	editStore?: EditStore;
 
@@ -3092,6 +3092,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			}
 			this.#loopGuards.recordTurn(messages, context);
 			await this.#prewalk.advanceAtTurnEnd(messages, context);
+			// A tool loop reaches neither a new prompt nor a scheduled continuation, where a fallback's
+			// primary is otherwise restored once its cooldown ends. So check where a tool batch leads into
+			// a new turn: mid-run maintenance below then fits the history to the restored window before
+			// that turn's request. Not when the next request continues this turn (after a `pause_turn`
+			// reply, a cut-off reply), nor during an open retry saga, as for an automatic-retry
+			// continuation. An abort cancels the check's wait and leaves the model as it is.
+			if (context?.willContinue && !context.continuesTurn && !this.#recovery.isRetrying) {
+				await this.#recovery.maybeRestoreRetryFallbackPrimary(signal);
+			}
 			if (context?.willContinue) this.#steerAnthropicWrapUp();
 			await this.#advisors.onPrimaryTurnEnd(messages, context?.willContinue, signal);
 			await this.#maintenance.maintainContextMidRun(messages, signal, context);
@@ -3291,6 +3300,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			setActiveToolNames: config.setActiveToolNames,
 			baseSystemPrompt: this.agent.state.systemPrompt,
 			systemPromptSources: config.systemPromptSources,
+			systemPromptToolCatalog: config.systemPromptToolCatalog,
 			skills: config.skills,
 			explicitSkills: config.explicitSkills,
 			skillWarnings: config.skillWarnings,
@@ -6645,7 +6655,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// for retries; the primary can still be restored on the next user
 			// prompt or after the saga terminates.
 			const isAutomaticRetry = request.options.source === "automatic-retry";
-			const reverted = isAutomaticRetry ? false : await this.#recovery.maybeRestoreRetryFallbackPrimary();
+			let reverted = false;
+			if (!isAutomaticRetry) {
+				try {
+					reverted = await this.#recovery.maybeRestoreRetryFallbackPrimary(signal);
+				} catch (error) {
+					// The abort that cancelled the primary's key lookup ends this continuation quietly.
+					if (!signal.aborted) throw error;
+				}
+			}
 			if (signal.aborted || this.#isDisposed || this.#abortInProgress) {
 				return { status: "skipped", reason: "post-restore-unavailable" };
 			}
@@ -8958,6 +8976,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#tools.captureInitialToolSignature();
 	}
 
+	/** Rebuilds the base prompt when a settings change reshaped a tool its catalog renders. */
+	refreshToolCatalog(): Promise<void> {
+		return this.#tools.refreshToolCatalog();
+	}
+
 	/** Updates source provenance when a live registry entry is replaced or restored. */
 	setToolBuiltIn(name: string, builtIn: boolean): void {
 		this.#tools.setToolBuiltIn(name, builtIn);
@@ -11251,7 +11274,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#promptSetupAbortController = setupAbort;
 		try {
 			options?.onPromptAdmitted?.();
-			await this.#recovery.maybeRestoreRetryFallbackPrimary();
+			await this.#recovery.maybeRestoreRetryFallbackPrimary(setupAbort.signal);
 			// Auto-prewalk: return from the previous task's handoff before the usage preflight checks the model,
 			// then judge this task alongside the rest of setup; the decision is applied right before dispatch.
 			// When `escalate` can move the task to its planner, that settles first, so setup runs on the planner.
@@ -15320,6 +15343,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	#isTerminalYieldToolResult(event: { toolName: string; isError?: boolean; result?: { details?: unknown } }): boolean {
 		if (event.toolName !== "yield" || event.isError) return false;
+		// The final reminder is outstanding: a section must end the run, or a pinned `toolChoice` repeats it.
+		if (this.forcedFinalYield) return true;
 		const details = event.result?.details;
 		if (!details || typeof details !== "object") return true;
 		const record = details as Record<string, unknown>;

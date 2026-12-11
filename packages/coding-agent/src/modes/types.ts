@@ -938,6 +938,13 @@ export interface InteractiveModeContext {
 		options?: { preserveDraft?: boolean; clearEditor?: boolean },
 	): SubmittedUserInput;
 	cancelPendingSubmission(): boolean;
+	/**
+	 * Withdraw a turn the model has not answered yet — no text, reasoning, or tool call — and
+	 * hand its prompt back to the editor, as a cancelled submission would. `beforeAbort` runs
+	 * first so the caller can drain the queues the interrupt would otherwise drop. False when
+	 * the turn already produced output; the caller then stops it the ordinary way.
+	 */
+	restoreUnstartedTurn(beforeAbort?: () => void): boolean;
 	/** Put a prompt that never reached the agent (and its unsent follow-ups, as one `=>` list) back in an empty editor. */
 	restoreDroppedPrompt(prompt: DroppedPrompt): void;
 	markPendingSubmissionStarted(input: SubmittedUserInput): boolean;

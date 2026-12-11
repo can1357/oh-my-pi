@@ -73,6 +73,7 @@ import { transcriptDigest } from "@oh-my-pi/pi-ai/providers/antigravity-cli/reco
 import { replaysNativeResponsesHistory } from "@oh-my-pi/pi-ai/providers/openai-shared";
 import { openAIResponsesReplaysNativeHistory } from "@oh-my-pi/pi-ai/providers/openai-responses-state";
 import { sendsImageInputOnWire } from "@oh-my-pi/pi-ai/providers/vision-guard";
+import { cascadeRulesRevision } from "@oh-my-pi/pi-catalog/compat/cascade";
 import { resolvePromptCacheLookback } from "@oh-my-pi/pi-catalog/compat/prompt-cache-lookback";
 import { modelsAreEqual, routedModelsAreEqual } from "@oh-my-pi/pi-catalog/models";
 import type { CatalogPolicyInputs } from "@oh-my-pi/pi-catalog/types";
@@ -6439,10 +6440,11 @@ export class SessionMaintenance {
 	}
 
 	/** What decides `model`'s re-shaped views: its wire, identity, reasoning policy, configured shape, the shape
-	 *  setting and its budgets. */
+	 *  setting, the catalog rules in force (a provider registered later can change its shape or dense cutoff) and
+	 *  its budgets. */
 	#shapedViewKey(model: Model): string {
 		const shapeSetting = cfgSnapcompactShape.get(this.#host.settings);
-		return `reader|${model.api}|${model.provider}/${model.id}|${snapcompact.readerIncludesThinking(model)}|${JSON.stringify(model.snapcompactShape ?? null)}|${shapeSetting}|${this.#archiveTextBudget(model)}|${snapcompact.frameDataBytesBudget(model)}|${snapcompact.providerFrameBudget(model)}`;
+		return `reader|${model.api}|${model.provider}/${model.id}|${snapcompact.readerIncludesThinking(model)}|${JSON.stringify(model.snapcompactShape ?? null)}|${shapeSetting}|${cascadeRulesRevision()}|${this.#archiveTextBudget(model)}|${snapcompact.frameDataBytesBudget(model)}|${snapcompact.providerFrameBudget(model)}`;
 	}
 
 	/**
@@ -6509,7 +6511,9 @@ export class SessionMaintenance {
 					renders = new Map();
 					this.#shapedRenders.set(entry, renders);
 				}
-				const renderKey = `${includeThinking}|${maxFrames}|${JSON.stringify(shape)}`;
+				const dense = snapcompact.denseCompanion(shape, model);
+				// The render resolves its shapes again after an await: a render begun under other rules is never reused.
+				const renderKey = `${includeThinking}|${maxFrames}|${JSON.stringify(shape)}|${JSON.stringify(dense)}|${cascadeRulesRevision()}`;
 				let render = renders.get(renderKey);
 				if (!render) {
 					render = this.#renderInShape(entry, source, model, maxFrames, includeThinking);

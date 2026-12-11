@@ -632,3 +632,10 @@ export interface UsageStatistics {
 	/** Own calls whose model declares a billing frame that never arrived; positive makes `aiuNano` a lower bound. */
 	aiuUnknownCalls: number;
 }
+
+/** Prompt-cache token counters for a session's own assistant turns in the active transcript window. */
+export interface AssistantCacheStatistics {
+	input: number;
+	cacheRead: number;
+	cacheWrite: number;
+}

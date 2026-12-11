@@ -559,12 +559,22 @@ export const AXES: Readonly<Record<string, AxisDef>> = {
 	/**
 	 * Opt-in: the reader may get a fresh `read` result as snapcompact frames
 	 * (`snapcompact.toolResults`), because it edits as exactly from frames as
-	 * from text. Unassigned: `read` results stay text, since a reader that
-	 * misreads indentation in frames makes inexact edits.
+	 * from text. `"catalog-endpoint"` restricts the opt-in to the provider's own
+	 * direct endpoint (`isCatalogEndpointUrl`, excluding `transport: "pi-native"`),
+	 * for routes verified only on one provider's endpoint. Unassigned: `read`
+	 * results stay text, since a reader that misreads indentation in frames
+	 * makes inexact edits.
 	 */
-	"snapcompact-image-reads": { key: "snapcompactImageReads", set: "catalog", shape: "scalar", values: [true, false] },
+	"snapcompact-image-reads": {
+		key: "snapcompactImageReads",
+		set: "catalog",
+		shape: "scalar",
+		values: [true, false, "catalog-endpoint"],
+	},
 	/** Benchmarked Snapcompact grid override; frame size still follows the reader's resolution tier. */
 	"snapcompact-variant": { key: "snapcompactVariant", set: "catalog", shape: "scalar" },
+	/** Largest frame edge, in pixels, at which foveated archives may use a denser middle grid; larger frames keep the high grid. */
+	"snapcompact-dense-max-frame-size": { key: "snapcompactDenseMaxFrameSize", set: "catalog", shape: "scalar" },
 	/**
 	 * Snapcompact frame edge, in pixels, for the reader's resolution tier: set where it reads frames larger than its
 	 * grid's own at no extra cost. Unassigned: the grid's own size. Frames never exceed `image-max-edge`.
