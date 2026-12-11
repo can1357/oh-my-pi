@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [19.5.1] - 2026-12-11
+
 ### Added
 
 - Added the CoralBricks subscription provider (`coralbricks-subscription`) for DeepSeek V4.1 Flash Value, DeepSeek V4.1 Flash Abliterated, and Amazon Ergo 1.0 Value, using `CORAL_SUBSCRIPTION_KEY` or `CORALBRICKS_SUBSCRIPTION_KEY`; the plan allows one request at a time ([#22493](https://github.com/can1357/oh-my-pi/pull/22493) by [@iamtimmy](https://github.com/iamtimmy))
