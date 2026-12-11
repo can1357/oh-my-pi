@@ -868,7 +868,7 @@ fn parse_numstat_z(stdout: &str) -> Vec<NumstatEntry> {
 			// Rename/copy under `-z` emits `<added>\t<removed>\t\0<old>\0<new>\0`.
 			let _old = parts.next();
 			let Some(new_path) = parts.next().filter(|p| !p.is_empty()) else {
-				break;
+				continue;
 			};
 			new_path.to_owned()
 		} else {
@@ -2737,13 +2737,14 @@ mod tests {
 	}
 
 	#[test]
-	fn parse_numstat_z_handles_text_binary_renames_tabs_and_truncation() {
+	fn parse_numstat_z_handles_text_binary_renames_tabs_and_malformed_renames() {
 		let input = concat!(
 			"10\t2\tsrc/main.rs\0",
 			"-\t-\tassets/logo.png\0",
 			"5\t3\t\0old/name.rs\0new/name.rs\0",
+			"4\t1\t\0malformed/old.rs\0\0",
 			"1\t0\tdir/with\ttab.txt\0",
-			"4\t1\t\0truncated/old.rs\0",
+			"7\t7\t\0truncated/old.rs\0",
 		);
 		assert_eq!(parse_numstat_z(input), vec![
 			NumstatEntry { path: "src/main.rs".to_owned(), added: Some(10), removed: Some(2) },

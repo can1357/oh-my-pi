@@ -6013,7 +6013,6 @@ export interface VcsStatusSummary {
 export interface VcsTreeDirEntry {
   name: string
   kind: VcsTreeNodeKind
-  mode: number
 }
 
 /** One blob or symlink of a tree listing. */

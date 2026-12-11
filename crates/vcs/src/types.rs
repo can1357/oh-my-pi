@@ -221,7 +221,6 @@ pub struct TreeEntryInfo {
 pub struct TreeDirEntry {
 	pub name: String,
 	pub kind: TreeNodeKind,
-	pub mode: u32,
 }
 
 /// Per-file added/removed line counts (`diff --numstat`).

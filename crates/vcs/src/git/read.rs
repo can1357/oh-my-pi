@@ -787,10 +787,20 @@ impl GitRepo {
 			.map(|p| p.trim_matches('/'))
 			.filter(|p| !p.is_empty());
 		let mut out = Vec::new();
+		// The walk cannot be canceled, so bound it; running out of budget is an
+		// error rather than a short (or empty) result that reads as "no matches".
 		const MAX_IN_PROCESS_LOG_SCAN: usize = 50_000;
 		for (scanned, item) in walk.enumerate() {
 			if scanned >= MAX_IN_PROCESS_LOG_SCAN {
-				break;
+				return Err(Error::backend(
+					"git log",
+					format!(
+						"scanned {MAX_IN_PROCESS_LOG_SCAN} commits and found {} of {} requested; narrow \
+						 the range or filter",
+						out.len(),
+						options.limit
+					),
+				));
 			}
 			let info = item.map_err(|err| Error::backend("git log", err))?;
 			let commit = repo
@@ -1339,7 +1349,6 @@ impl GitRepo {
 			entries.push(TreeDirEntry {
 				name: item.filename().to_str_lossy().into_owned(),
 				kind: entry_kind(item.mode()),
-				mode: u32::from(item.mode().value()),
 			});
 		}
 		entries.sort_by(|a, b| a.name.cmp(&b.name));
