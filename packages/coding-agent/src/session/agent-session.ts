@@ -184,6 +184,7 @@ import { RawSseDebugBuffer } from "../debug/raw-sse-buffer";
 import { RequestMonitor } from "./request-trace";
 import { releaseCompletionHandles } from "../eval/completion-bridge";
 import { releaseJudgmentBatches } from "../eval/judgment-batch-bridge";
+import { type MentionablePrelude, mentionedPrelude, switchPrelude } from "../eval/mentionable-preludes";
 import type { EvalPreludeDefinition } from "../eval/preludes";
 import { livePythonKernelsOwnedBy, type PythonResult } from "../eval/py/executor";
 import { PythonMemoryGuard } from "../eval/py/memory-guard";
@@ -10394,10 +10395,20 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return parts;
 	}
 
-	#authorizeModels(rich: RichText, sessionId: string): readonly RichTextPart[] {
+	/**
+	 * Register the user's model mentions as task agents and switch on the eval preludes they mention
+	 * (`help://eval/computer`); a mention this session cannot honor goes back to plain text.
+	 */
+	#authorizeMentions(rich: RichText, sessionId: string): readonly RichTextPart[] {
 		return flattenRichText(rich).map(part => {
 			if (typeof part === "string") return part;
-			if (part.type === "paste") return { ...part, content: this.#authorizeModels(part.content, sessionId) };
+			if (part.type === "paste") return { ...part, content: this.#authorizeMentions(part.content, sessionId) };
+			if (part.type === "mention") {
+				const prelude = mentionedPrelude(part.url);
+				return !prelude || (sessionId === this.sessionId && this.#switchOnMentionedPrelude(prelude))
+					? part
+					: part.url;
+			}
 			if (part.type !== "model") return part;
 			const mention = sessionId === this.sessionId ? this.#modelMentions.register(part.selector) : undefined;
 			return mention
@@ -10406,11 +10417,22 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		});
 	}
 
+	/** Switch `prelude` on for this session, telling the user when that changed it or could not. */
+	#switchOnMentionedPrelude(prelude: MentionablePrelude): boolean {
+		if (this.getEvalPreludes().some(definition => definition.name === prelude.name)) return true;
+		if (!switchPrelude(this, prelude, true)) {
+			this.emitNotice("warning", `${prelude.label} is unavailable in this session.`);
+			return false;
+		}
+		this.emitNotice("info", `${prelude.label} enabled for this session.`);
+		return true;
+	}
+
 	async #prepareUserInput(
 		text: string,
 		document: RichText | undefined,
 		user: boolean,
-		options?: { deferModels?: boolean; images?: readonly ImageContent[] },
+		options?: { deferMentions?: boolean; images?: readonly ImageContent[] },
 	) {
 		const sessionId = this.sessionId;
 		let parts = user ? this.#parseUserAtoms(document ?? text) : flattenRichText(document ?? text);
@@ -10424,11 +10446,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 		const obfuscator = this.#obfuscator;
 		if (obfuscator?.obfuscates()) parts = obfuscateRichText(parts, obfuscator);
-		if (user && !options?.deferModels) parts = this.#authorizeModels(parts, sessionId);
+		if (user && !options?.deferMentions) parts = this.#authorizeMentions(parts, sessionId);
 		const hasRichText = document !== undefined || parts.some(part => typeof part !== "string");
 		let richText: readonly RichTextPart[] | undefined = hasRichText ? parts : undefined;
 		let imageRefs: number[] | undefined;
-		if (user && !options?.deferModels && sessionId === this.sessionId) {
+		if (user && !options?.deferMentions && sessionId === this.sessionId) {
 			const bound = this.#atomRefs.bindSubmission(richText, options?.images);
 			richText = bound.richText;
 			imageRefs = bound.imageRefs;
@@ -12170,7 +12192,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#advisors.autoResumeSuppressed = false;
 			const timestamp = Date.now();
 			for (const item of released) {
-				const authorized = item.richText && this.#authorizeModels(item.richText, this.sessionId);
+				const authorized = item.richText && this.#authorizeMentions(item.richText, this.sessionId);
 				const bound = this.#atomRefs.bindSubmission(authorized, item.images);
 				const rich = bound.richText;
 				const text = rich ? richTextToLlmText(rich, { obfuscator: this.#obfuscator }) : item.modelText;
@@ -12197,7 +12219,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			const images = typeof draft === "string" ? undefined : draft.images;
 			const templated = expandPromptTemplate(text, [...this.#promptTemplates]);
 			const source = typeof draft === "string" || templated !== text ? undefined : draft.richText;
-			const input = await this.#prepareUserInput(templated, source, true, { deferModels: true });
+			const input = await this.#prepareUserInput(templated, source, true, { deferMentions: true });
 			const normalized = await this.#normalizeImagesForModel(images);
 			if (sessionId !== this.sessionId) throw new PromptDroppedError();
 			return {

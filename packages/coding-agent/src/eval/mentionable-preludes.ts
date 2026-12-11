@@ -1,0 +1,62 @@
+/**
+ * Eval preludes a user brings into a session by mentioning them. The `@int:` palette lists them
+ * beside MCP resources and inserts `help://eval/<name>`, the prelude's docs; submitting a prompt
+ * holding that mention switches the prelude on for the session, as `/computer on` does.
+ */
+import type { Setting } from "../config/registry";
+import type { Settings } from "../config/settings";
+import { cfgComputerEnabled } from "../tools/settings";
+import type { EvalPreludeDefinition } from "./preludes";
+
+/** A prelude a mention switches on. */
+export interface MentionablePrelude {
+	/** Its {@link EvalPreludeDefinition.name}, eval global, and `help://eval/<name>` topic. */
+	readonly name: string;
+	/** Palette row title. */
+	readonly label: string;
+	readonly description: string;
+	/** Native icon name, also its theme glyph (`symbols.icon`). */
+	readonly icon: string;
+	/** The setting that switches it on; a mention writes a session override, never config. */
+	readonly setting: Setting<boolean>;
+}
+
+/** Host desktop control: screenshots, input, accessibility. */
+export const COMPUTER_PRELUDE: MentionablePrelude = {
+	name: "computer",
+	label: "Computer use",
+	description: "Screenshots, input and accessibility on this machine",
+	icon: "computer",
+	setting: cfgComputerEnabled,
+};
+
+/** Every mentionable prelude, in palette order. */
+export const MENTIONABLE_PRELUDES: readonly MentionablePrelude[] = [COMPUTER_PRELUDE];
+
+/** The mention URL of `prelude`: its `help://eval/<name>` docs. */
+export function preludeMentionUrl(prelude: MentionablePrelude): string {
+	return `help://eval/${prelude.name}`;
+}
+
+/** The prelude `url` mentions, if it is one's {@link preludeMentionUrl}. */
+export function mentionedPrelude(url: string): MentionablePrelude | undefined {
+	return MENTIONABLE_PRELUDES.find(prelude => preludeMentionUrl(prelude) === url);
+}
+
+/** A session whose eval preludes follow its settings. */
+export interface PreludeHost {
+	readonly settings: Settings;
+	getEvalPreludes(): readonly EvalPreludeDefinition[];
+}
+
+/**
+ * Switch `prelude` on or off for `host` with a session override, never persisted. Returns false,
+ * restoring the setting, when switching it on leaves it unavailable (the session has no eval).
+ */
+export function switchPrelude(host: PreludeHost, prelude: MentionablePrelude, on: boolean): boolean {
+	const previous = prelude.setting.get(host.settings);
+	prelude.setting.override(host.settings, on);
+	if (!on || host.getEvalPreludes().some(definition => definition.name === prelude.name)) return true;
+	prelude.setting.override(host.settings, previous);
+	return false;
+}

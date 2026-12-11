@@ -15,7 +15,7 @@ import {
 	ChatMentionSource,
 	FilesMentionSource,
 	MATCH_TIER,
-	McpMentionSource,
+	IntegrationsMentionSource,
 	SshMentionSource,
 	type MatchTier,
 	type MentionItem,
@@ -173,7 +173,7 @@ describe("parseMentionQuery", () => {
 		["@git:pr:opus", { syntaxLock: "vcs", subKind: "pr", query: "opus" }],
 		["@git:#12", { syntaxLock: "vcs", subKind: "github", query: "12" }],
 		["@#99", { syntaxLock: "vcs", subKind: "github", query: "99" }],
-		["@mcp:notes", { syntaxLock: "mcp", query: "notes" }],
+		["@int:notes", { syntaxLock: "integrations", query: "notes" }],
 		["@ssh:prod", { syntaxLock: "ssh", query: "prod" }],
 		["@s:", { syntaxLock: "secrets", query: "" }],
 		["see (@S:Demo", { prefix: "@S:Demo", syntaxLock: "secrets", query: "Demo" }],
@@ -203,7 +203,7 @@ describe("arbitrateMentions (Intent Arbiter & Anti-Noise Budgeting)", () => {
 		{ id: "models", label: "Models" },
 		{ id: "chat", label: "Chat" },
 		{ id: "vcs", label: "Git" },
-		{ id: "mcp", label: "MCP" },
+		{ id: "integrations", label: "Integrations" },
 		{ id: "ssh", label: "SSH" },
 		{ id: "secrets", label: "Secrets" },
 	];
@@ -232,7 +232,7 @@ describe("arbitrateMentions (Intent Arbiter & Anti-Noise Budgeting)", () => {
 			{ id: "models", label: "Models", icon: "cpu", count: 20 },
 			{ id: "chat", label: "Chat", icon: "message", count: 1 },
 			{ id: "git", label: "Git", icon: "git-branch" },
-			{ id: "mcp", label: "MCP", icon: "mcp" },
+			{ id: "integrations", label: "Integrations", icon: "mcp" },
 			{ id: "ssh", label: "SSH", icon: "host" },
 			{ id: "secrets", label: "Secrets", icon: "lock" },
 		]);
@@ -391,8 +391,8 @@ describe("GithubMentionPart (the GitHub half of Git)", () => {
 	});
 });
 
-describe("McpMentionSource & SshMentionSource", () => {
-	it("lists concrete MCP resources (not templates) and loads unloaded catalogs in the async pass", async () => {
+describe("IntegrationsMentionSource & SshMentionSource", () => {
+	it("lists computer use, then concrete MCP resources (not templates), loading unloaded catalogs async", async () => {
 		const catalogs = new Map<string, { resources: { uri: string; name: string }[]; templates: never[] }>([
 			["notes", { resources: [{ uri: "test://notes/today", name: "Today" }], templates: [] }],
 		]);
@@ -408,16 +408,28 @@ describe("McpMentionSource & SshMentionSource", () => {
 				});
 			},
 		};
-		const source = new McpMentionSource({ manager: () => manager as never });
-		const sync = source.querySync(ask("@mcp:"));
-		expect(inserts(sync)).toEqual(["mcp://test://notes/today"]);
+		const source = new IntegrationsMentionSource({ manager: () => manager as never });
+		const sync = source.querySync(ask("@int:"));
+		expect(inserts(sync)).toEqual(["help://eval/computer", "mcp://test://notes/today"]);
 		expect(sync.loading).toBe(true);
-		const final = await source.queryAsync(ask("@mcp:"), signal(), () => {});
+		const final = await source.queryAsync(ask("@int:"), signal(), () => {});
 		expect(ensured).toEqual(["ibkr"]);
-		expect(inserts(final)).toEqual(["mcp://test://notes/today", "mcp://ibkr://portfolio/positions"]);
+		expect(inserts(final)).toEqual([
+			"help://eval/computer",
+			"mcp://test://notes/today",
+			"mcp://ibkr://portfolio/positions",
+		]);
 		// Unlocked `@`: only strong label/uri matches surface, never fuzzy noise.
 		expect(source.querySync(ask("@pos")).items.map(i => i.label)).toEqual(["Positions"]);
 		expect(source.querySync(ask("@tsn")).items).toEqual([]);
+	});
+
+	it("offers computer use on a bare @computer even without MCP", () => {
+		const source = new IntegrationsMentionSource({ manager: () => undefined });
+		const result = source.querySync(ask("@computer"));
+		expect(inserts(result)).toEqual(["help://eval/computer"]);
+		expect(result.bestTier).toBe(MATCH_TIER.Exact);
+		expect(inserts(source.querySync(ask("@int:use")))).toEqual(["help://eval/computer"]);
 	});
 
 	it("ranks configured SSH hosts and inserts ssh://<host>/", async () => {
