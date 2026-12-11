@@ -69,10 +69,14 @@ import { GrepTool } from "./grep";
 import { FindTool, isFindEnabled } from "./jfind";
 import { LearnTool } from "./learn";
 import { ManageSkillTool } from "./manage-skill";
+import { MemoryCompressTool } from "./memory-compress";
 import { MemoryEditTool } from "./memory-edit";
+import { MemoryForgetTool } from "./memory-forget";
 import { MemoryRecallTool } from "./memory-recall";
 import { MemoryReflectTool } from "./memory-reflect";
 import { MemoryRetainTool } from "./memory-retain";
+import { MemoryWakeTool } from "./memory-wake";
+import { MemoryZoomTool } from "./memory-zoom";
 import { wrapToolWithMetaNotice } from "./output-meta";
 import { ReadTool } from "./read";
 import { type PlanProposalHandler, specialToolCommands } from "./resolve";
@@ -328,6 +332,8 @@ export interface ToolSession {
 	allowRestrictedExtensionTools?: boolean;
 	/** Task recursion depth (0 = top-level, 1 = first child, etc.) */
 	taskDepth?: number;
+	/** Whether this is the top-level agent or a subagent (`task`, eval, `/tan`, advisor). */
+	agentKind?: "main" | "sub";
 	/**
 	 * This session is a `/tan` fork. Its wait guidance keeps waiting while the
 	 * assignment is blocked on a job or service, instead of steering it away
@@ -650,6 +656,10 @@ export const BUILTIN_TOOLS: Record<BuiltinToolName, ToolFactory> = {
 	web_search: s => new WebSearchTool(s),
 	write: s => new WriteTool(s),
 	memory_edit: MemoryEditTool.createIf,
+	memory_zoom: MemoryZoomTool.createIf,
+	memory_compress: MemoryCompressTool.createIf,
+	memory_wake: MemoryWakeTool.createIf,
+	memory_forget: MemoryForgetTool.createIf,
 	retain: MemoryRetainTool.createIf,
 	recall: MemoryRecallTool.createIf,
 	reflect: MemoryReflectTool.createIf,

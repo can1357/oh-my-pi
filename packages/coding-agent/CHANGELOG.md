@@ -4,6 +4,7 @@
 
 ### Added
 
+- `memory.backend: optmem` adds an append-only permanent memory with a rebuildable binary summary tree, age-decayed first-turn wake, agent-driven compressions, and `memory_wake`/`memory_zoom`/`memory_compress`/`memory_forget` tools; subagents are inert ([#22557](https://github.com/can1357/oh-my-pi/pull/22557) by [@docxology](https://github.com/docxology))
 - `omp -p --output-schema <json|path>` ends a headless run with a `yield` shaped by your schema, also under `--no-tools`: text mode prints only the JSON, the mode is `strict` unless you pass `--output-schema-mode permissive`, and a run without a valid result exits 4 ([#22397](https://github.com/can1357/oh-my-pi/pull/22397) by [@Dangerboi](https://github.com/Dangerboi))
 - Escape on a turn that has not produced any output yet (no text, reasoning, or tool call) withdraws it and returns the prompt to the editor, instead of leaving an empty interrupted turn
 - Large `read` tool results on Google AI Ultra Gemini 4 Carbon now render as snapcompact frames on the direct Google Interactions endpoint when `snapcompact.toolResults` is on ([#22401](https://github.com/can1357/oh-my-pi/pull/22401) by [@will-bogusz](https://github.com/will-bogusz))
