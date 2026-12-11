@@ -76,6 +76,51 @@ describe("title generator", () => {
 		expect((options as { toolChoice?: unknown }).toolChoice).toBeUndefined();
 		expect(request.messages.map(message => message.role)).toEqual(["user"]);
 	});
+	it("adds the configured language after title context without changing the system prompt", async () => {
+		const complete = mockComplete("<title>Structured Title</title>");
+		const model = sonnet();
+		const input = "Investigate the resolver";
+
+		await generateSessionTitle(input, registry([model]), tinySettings(model));
+		await generateSessionTitle(
+			input,
+			registry([model]),
+			Settings.isolated({ modelRoles: { tiny: ref(model) }, "title.language": "  Japanese \t" }),
+		);
+		await generateSessionTitle(
+			input,
+			registry([model]),
+			Settings.isolated({ modelRoles: { tiny: ref(model) }, "title.language": " \t \n " }),
+		);
+
+		const defaultRequest = complete.mock.calls[0]![1];
+		const localizedRequest = complete.mock.calls[1]![1];
+		const blankLanguageRequest = complete.mock.calls[2]![1];
+		expect(defaultRequest.messages[0]?.content).toBe("<user>\nInvestigate the resolver\n</user>");
+		expect(localizedRequest.messages[0]?.content).toBe(
+			"<user>\nInvestigate the resolver\n</user>\n\nWrite the title in Japanese.",
+		);
+		expect(localizedRequest.systemPrompt).toEqual(defaultRequest.systemPrompt);
+		expect(blankLanguageRequest.messages[0]?.content).toEqual(defaultRequest.messages[0]?.content);
+	});
+
+	it("passes the configured language to local title generation", async () => {
+		const localModel = bundled("local", "lfm2.5-230m");
+		const generate = vi.spyOn(tinyTitleClient, "generate").mockResolvedValue("Local Title");
+
+		await generateSessionTitle(
+			"Investigate the resolver",
+			registry([localModel]),
+			Settings.isolated({ modelRoles: { tiny: ref(localModel) }, "title.language": "  Japanese  " }),
+		);
+
+		expect(generate).toHaveBeenCalledTimes(1);
+		expect(generate).toHaveBeenCalledWith(
+			localModel.id,
+			"Investigate the resolver",
+			expect.objectContaining({ language: "Japanese" }),
+		);
+	});
 
 	it.each([
 		["uses", "Local Title"],
@@ -92,7 +137,10 @@ describe("title generator", () => {
 		);
 
 		expect(title).toBe(localResult);
-		expect(generate).toHaveBeenCalledWith(localModel.id, "Investigate the resolver");
+		expect(generate).toHaveBeenCalledTimes(1);
+		const [modelId, prompt] = generate.mock.calls[0]!;
+		expect(modelId).toBe(localModel.id);
+		expect(prompt).toBe("Investigate the resolver");
 		expect(complete).not.toHaveBeenCalled();
 	});
 

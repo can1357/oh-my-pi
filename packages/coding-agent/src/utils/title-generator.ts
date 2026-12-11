@@ -25,6 +25,7 @@ import type { Settings } from "../config/settings";
 import titleMarkerInstruction from "../prompts/system/title-marker-instruction.md" with { type: "text" };
 import titleSystemPrompt from "../prompts/system/title-system.md" with { type: "text" };
 import { cfgRetryModelFallback } from "../session/settings";
+import { readTitleLanguage } from "./title-settings";
 import { isLowSignalTitleInput, isNoTitleSentinel, normalizeGeneratedTitle } from "../tiny/text";
 import { tinyTitleClient } from "../tiny/title-client";
 import { DEFAULT_TITLE_SPINNER_INTERVAL_MS, SPINNER_INTERVAL_STATIC } from "../config/spinner-interval";
@@ -286,6 +287,7 @@ export async function generateSessionTitle(
 	}
 
 	const titleSystemPrompt = customSystemPrompt?.trim() || undefined;
+	const titleLanguage = readTitleLanguage(settings);
 	if (firstModel.api !== "local-inference") {
 		return generateTitleOnlineWithModels(
 			firstMessage,
@@ -297,6 +299,7 @@ export async function generateSessionTitle(
 			titleSystemPrompt,
 			credentialSourceSessionId,
 			onUsage,
+			titleLanguage,
 		);
 	}
 
@@ -305,20 +308,11 @@ export async function generateSessionTitle(
 	// session untitled rather than advancing into a paid fallback candidate.
 	try {
 		const started = performance.now();
-		let localTitle: string | null;
-		if (signal) {
-			localTitle = await tinyTitleClient.generate(
-				firstModel.id,
-				firstMessage,
-				titleSystemPrompt ? { signal, systemPrompt: titleSystemPrompt } : { signal },
-			);
-		} else if (titleSystemPrompt) {
-			localTitle = await tinyTitleClient.generate(firstModel.id, firstMessage, {
-				systemPrompt: titleSystemPrompt,
-			});
-		} else {
-			localTitle = await tinyTitleClient.generate(firstModel.id, firstMessage);
-		}
+		const localTitle = await tinyTitleClient.generate(firstModel.id, firstMessage, {
+			signal,
+			systemPrompt: titleSystemPrompt,
+			language: titleLanguage,
+		});
 		if (!localTitle) {
 			logger.warn("title-generator: local tiny model produced no title; skipping (no online fallback)", {
 				titleSessionId: sessionId,
@@ -332,7 +326,7 @@ export async function generateSessionTitle(
 		reportTitleAttempt(
 			onUsage,
 			{ ...unmeteredMessage(firstModel, localTitle), duration: Math.round(performance.now() - started) },
-			formatTitleUserMessage(firstMessage),
+			formatTitleUserMessage(firstMessage, titleLanguage),
 			{ titleSessionId: sessionId, model: firstModel.id },
 		);
 		return localTitle;
@@ -356,6 +350,7 @@ async function generateTitleOnlineWithModels(
 	customSystemPrompt?: string,
 	credentialSourceSessionId?: string,
 	onUsage?: TitleUsageReporter,
+	titleLanguage?: string,
 ): Promise<string | null> {
 	const titleSystemPrompt = customSystemPrompt?.trim() || undefined;
 	// The model is always asked to wrap the title in `<title>...</title>` and
@@ -364,7 +359,7 @@ async function generateTitleOnlineWithModels(
 	// the prompt's `{"title": ...}` JSON example verbatim as the session title;
 	// markers work uniformly everywhere.
 	const systemPrompt = titleSystemPrompt ? [titleSystemPrompt, TITLE_MARKER_INSTRUCTION] : [TITLE_SYSTEM_PROMPT];
-	const userMessage = formatTitleUserMessage(firstMessage);
+	const userMessage = formatTitleUserMessage(firstMessage, titleLanguage);
 
 	for (const model of models) {
 		const modelName = `${model.provider}/${model.id}`;

@@ -94,9 +94,25 @@ describe("formatTitleUserMessage", () => {
 		expect(formatted).not.toContain("noise");
 	});
 
+	it("preserves ordinary formatted output when no language is selected", () => {
+		expect(formatTitleUserMessage("fix parser")).toBe("<user>\nfix parser\n</user>");
+	});
+
+	it("appends exactly one language instruction to ordinary messages", () => {
+		expect(formatTitleUserMessage("fix parser", "Japanese")).toBe(
+			"<user>\nfix parser\n</user>\n\nWrite the title in Japanese.",
+		);
+	});
+
 	it("passes preformatted chat context through unchanged", () => {
 		const context = "<chat>\n<user>\nfix parser\n</user>\n</chat>";
 		expect(formatTitleUserMessage(context)).toBe(context);
+	});
+
+	it("appends one unescaped, untruncated language instruction to preformatted context", () => {
+		const context = "<chat>\n<user>\nfix {{ language }} parser\n</user>\n</chat>";
+		const language = "Japanese ".repeat(300);
+		expect(formatTitleUserMessage(context, language)).toBe(`${context}\n\nWrite the title in ${language}.`);
 	});
 });
 
