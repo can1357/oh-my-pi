@@ -4,6 +4,7 @@
 
 ### Added
 
+- Models carry `videoInput` and `agenticVideoInput` (KDL `video-input`, `agentic-video-input`), which mark Gemini models that accept video and the SKUs that take agentic video processing on the Interactions API. ([#21314](https://github.com/can1357/oh-my-pi/pull/21314) by [@Xytronix](https://github.com/Xytronix))
 - Added the CoralBricks subscription provider (`coralbricks-subscription`) for DeepSeek V4.1 Flash Value, DeepSeek V4.1 Flash Abliterated, and Amazon Ergo 1.0 Value, using `CORAL_SUBSCRIPTION_KEY` or `CORALBRICKS_SUBSCRIPTION_KEY`; the plan allows one request at a time ([#22493](https://github.com/can1357/oh-my-pi/pull/22493) by [@iamtimmy](https://github.com/iamtimmy))
 - Google AI Ultra Gemini 4 Carbon now uses snapcompact frames for large `read` results on the direct Google Interactions endpoint when `snapcompact.toolResults` is enabled ([#22401](https://github.com/can1357/oh-my-pi/pull/22401) by [@will-bogusz](https://github.com/will-bogusz)).
 

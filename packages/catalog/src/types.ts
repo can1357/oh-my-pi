@@ -1773,6 +1773,17 @@ export interface Model<TApi extends Api = Api> {
 	 */
 	supportsAssistantPrefill?: boolean;
 	/**
+	 * Whether the model accepts video parts on its request adapter (Gemini
+	 * generateContent `fileData`/`inlineData` plus `videoMetadata`).
+	 * Rule-owned via `video-input`.
+	 */
+	videoInput?: boolean;
+	/**
+	 * Whether the model takes `"processing": "agentic"` video parts on the
+	 * Gemini Interactions API. Rule-owned via `agentic-video-input`.
+	 */
+	agenticVideoInput?: boolean;
+	/**
 	 * Model id to send on the wire when it differs from `id`. Used by catalog
 	 * variants that present one upstream model under several local entries —
 	 * e.g. GitHub Copilot long-context variants (`claude-opus-4.7-1m` requests
@@ -2073,6 +2084,8 @@ export interface ModelSpec<TApi extends Api = Api> extends Omit<
 	| "toolSchemasInContext"
 	| "requiresToolResultImageHoisting"
 	| "supportsAssistantPrefill"
+	| "videoInput"
+	| "agenticVideoInput"
 	| "supportsComputerUseConfig"
 > {
 	/** Authored capability: undefined means no evidence; false explicitly rules out reasoning. */

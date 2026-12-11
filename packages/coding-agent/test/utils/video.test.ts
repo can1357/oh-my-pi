@@ -3,7 +3,19 @@
  * tool, @mentions and composer paste share this contract — a bare `:90` stays a frame, never 90s.
  */
 import { describe, expect, it } from "bun:test";
-import { parseVideoSelector, parseVideoTimestamp, splitVideoReadTarget } from "@oh-my-pi/pi-coding-agent/utils/video";
+import * as fs from "node:fs/promises";
+import * as os from "node:os";
+import * as path from "node:path";
+import {
+	parseVideoSelector,
+	parseVideoTimestamp,
+	probeVideo,
+	splitVideoReadTarget,
+	transcodeVideoToFile,
+} from "@oh-my-pi/pi-coding-agent/utils/video";
+import { $which, removeWithRetries } from "@oh-my-pi/pi-utils";
+
+const hasFfmpeg = Boolean($which("ffmpeg") && $which("ffprobe"));
 
 describe("video selectors", () => {
 	it.each([
@@ -17,6 +29,11 @@ describe("video selectors", () => {
 		["1:02:03", { kind: "time", seconds: 3723, raw: "1:02:03" }],
 		// Fractional seconds are a seek position, not a frame.
 		["42.5", { kind: "time", seconds: 42.5, raw: "42.5" }],
+		// Two timestamps (or one with an open end) bound a clip for a `?q=` video question.
+		["1h5m-1h7m", { kind: "range", start: 3900, end: 4020, raw: "1h5m-1h7m" }],
+		["0-30s", { kind: "range", start: 0, end: 30, raw: "0-30s" }],
+		["1:30-", { kind: "range", start: 90, end: undefined, raw: "1:30-" }],
+		["2m-1m", null],
 		// Line-range shapes stay text selector errors.
 		["50-200", null],
 		["raw", null],
@@ -39,8 +56,62 @@ describe("video selectors", () => {
 		["clip.mp4:412", { path: "clip.mp4", sel: "412" }],
 		["notes.txt:12", null],
 		["clip.mp4:50-200", null],
+		["clip.mp4:10m-15m", { path: "clip.mp4", sel: "10m-15m" }],
 		["clip.mp4", null],
 	])("splits read target %p", (target, split) => {
 		expect(splitVideoReadTarget(target)).toEqual(split);
+	});
+});
+
+describe.skipIf(!hasFfmpeg)("transcodeVideoToFile", () => {
+	it("re-encodes a video with an odd height on its first pass", async () => {
+		const dir = await fs.mkdtemp(path.join(os.tmpdir(), "video-transcode-"));
+		try {
+			const source = path.join(dir, "odd.mkv");
+			const make = Bun.spawn(
+				"ffmpeg -hide_banner -loglevel error -y -f lavfi -i testsrc=duration=1:size=641x481:rate=5 -c:v ffv1"
+					.split(" ")
+					.concat(source),
+			);
+			expect(await make.exited).toBe(0);
+			const out = path.join(dir, "clip.mp4");
+			// A 481-row frame is below the 720 cap; yuv420p rejects it unless the height is rounded to even.
+			await transcodeVideoToFile(source, undefined, 64 * 1024 * 1024, out);
+			const meta = await probeVideo(out);
+			expect([meta.width, meta.height]).toEqual([640, 480]);
+		} finally {
+			await removeWithRetries(dir);
+		}
+	});
+
+	it("stops a pass once its output passes the limit", async () => {
+		const dir = await fs.mkdtemp(path.join(os.tmpdir(), "video-transcode-"));
+		try {
+			const source = path.join(dir, "noise.mkv");
+			// Random noise does not compress: 40 one-second frames encode far past the limit at every height.
+			const make = Bun.spawn([
+				"ffmpeg",
+				"-hide_banner",
+				"-loglevel",
+				"error",
+				"-y",
+				"-f",
+				"lavfi",
+				"-i",
+				"nullsrc=size=1280x720:rate=1:duration=40,geq=random(1)*255:128:128",
+				"-c:v",
+				"ffv1",
+				source,
+			]);
+			expect(await make.exited).toBe(0);
+			const out = path.join(dir, "clip.mp4");
+			const maxBytes = 64 * 1024;
+			await expect(transcodeVideoToFile(source, undefined, maxBytes, out)).rejects.toThrow("too large");
+			// The last pass was cut near the limit (plus what the muxer flushes on stop) instead of writing the whole
+			// multi-megabyte re-encode.
+			expect(Bun.file(out).size).toBeLessThan(maxBytes + 512 * 1024);
+		} finally {
+			await removeWithRetries(dir);
+		}
 	});
 });

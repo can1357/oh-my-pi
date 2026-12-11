@@ -148,16 +148,22 @@ const formCases: MultipartCase[] = [
 	},
 ];
 
+/** Upload bodies a client must accept: buffered bytes and a lazily read Blob such as `Bun.file(path)`. */
+const bodyShapes = [
+	{ shape: "bytes", body: (bytes: Uint8Array): Uint8Array | Blob => bytes },
+	{ shape: "a Blob", body: (bytes: Uint8Array): Uint8Array | Blob => new Blob([bytes]) },
+];
+
 describe("provider-native file clients", () => {
-	test.each(formCases)(
-		"$name uploads multipart bytes and deletes the encoded file id",
-		async ({ create, url, metadata, headers, purpose, expected }) => {
+	test.each(formCases.flatMap(formCase => bodyShapes.map(shape => ({ ...formCase, ...shape }))))(
+		"$name uploads multipart $shape and deletes the encoded file id",
+		async ({ create, url, metadata, headers, purpose, expected, body }) => {
 			const bytes = new Uint8Array([0, 1, 2, 255]);
 			const signal = new AbortController().signal;
 			const wire = scriptedFetch([Response.json(metadata), Response.json({ deleted: true })]);
 			const client = create(wire.fetch)!;
 			const handle = await client.upload({
-				bytes,
+				bytes: body(bytes),
 				mimeType: "image/png",
 				filename: "screenshots\\frame.png",
 				signal,
@@ -186,78 +192,181 @@ describe("provider-native file clients", () => {
 		},
 	);
 
-	test("Gemini performs resumable start, byte finalize, and resource deletion on distinct wires", async () => {
-		const bytes = new Uint8Array([4, 5, 6, 7, 8]);
-		const signal = new AbortController().signal;
-		const expirationTime = "2026-08-23T00:00:00.000Z";
-		const uploadUrl = "https://upload.example.test/session/abc?upload-token=opaque";
+	test.each(bodyShapes)(
+		"Gemini performs resumable start, finalize of $shape, and resource deletion on distinct wires",
+		async ({ body }) => {
+			const bytes = new Uint8Array([4, 5, 6, 7, 8]);
+			const signal = new AbortController().signal;
+			const expirationTime = "2026-08-23T00:00:00.000Z";
+			const uploadUrl = "https://upload.example.test/session/abc?upload-token=opaque";
+			const wire = scriptedFetch([
+				new Response(null, { status: 200, headers: { "X-Goog-Upload-URL": uploadUrl } }),
+				Response.json({
+					file: {
+						name: "files/gemini-1",
+						uri: "https://generativelanguage.googleapis.com/v1beta/files/gemini-1",
+						mimeType: "image/png",
+						expirationTime,
+						state: "ACTIVE",
+					},
+				}),
+				new Response(null, { status: 204 }),
+			]);
+			const client = createGeminiProviderFileClient(geminiModel, "gemini-secret", wire.fetch);
+			if (!client) throw new Error("Expected the official Gemini model to support native files");
+
+			const handle = await client.upload({
+				bytes: body(bytes),
+				mimeType: "image/png",
+				filename: "frame.png",
+				signal,
+			});
+
+			expect(wire.requests).toHaveLength(2);
+			const [start, finalize] = wire.requests;
+			expectRequest(
+				start,
+				"https://generativelanguage.googleapis.com/upload/v1beta/files",
+				"POST",
+				{
+					"content-type": "application/json",
+					"x-goog-api-key": "gemini-secret",
+					"x-goog-upload-command": "start",
+					"x-goog-upload-header-content-length": "5",
+					"x-goog-upload-header-content-type": "image/png",
+					"x-goog-upload-protocol": "resumable",
+				},
+				signal,
+			);
+			expect(JSON.parse(String(start.init.body))).toEqual({ file: { display_name: "frame.png" } });
+			expectRequest(
+				finalize,
+				uploadUrl,
+				"POST",
+				{
+					"content-length": "5",
+					"x-goog-upload-command": "upload, finalize",
+					"x-goog-upload-offset": "0",
+				},
+				signal,
+			);
+			expect(new Uint8Array(await new Response(finalize.init.body).arrayBuffer())).toEqual(bytes);
+			expect(handle).toEqual({
+				provider: "google",
+				id: "files/gemini-1",
+				uri: "https://generativelanguage.googleapis.com/v1beta/files/gemini-1",
+				mimeType: "image/png",
+				bytes: 5,
+				expiresAt: Date.parse(expirationTime),
+				delete: {
+					method: "DELETE",
+					url: "https://generativelanguage.googleapis.com/v1beta/files/gemini-1",
+					headers: { "x-goog-api-key": "gemini-secret" },
+				},
+			});
+
+			await client.delete(handle);
+			expect(wire.requests).toHaveLength(3);
+			expect(wire.requests[2]).toEqual({
+				url: "https://generativelanguage.googleapis.com/v1beta/files/gemini-1",
+				init: { method: "DELETE", headers: { "x-goog-api-key": "gemini-secret" } },
+			});
+		},
+	);
+
+	test("Gemini waits for a video upload to leave PROCESSING before returning its handle", async () => {
+		const uploadUrl = "https://upload.example.test/session/video";
+		const file = (state: string) => ({
+			name: "files/clip-1",
+			uri: "https://generativelanguage.googleapis.com/v1beta/files/clip-1",
+			mimeType: "video/mp4",
+			expirationTime: "2026-08-23T00:00:00.000Z",
+			state,
+		});
 		const wire = scriptedFetch([
 			new Response(null, { status: 200, headers: { "X-Goog-Upload-URL": uploadUrl } }),
-			Response.json({
-				file: {
-					name: "files/gemini-1",
-					uri: "https://generativelanguage.googleapis.com/v1beta/files/gemini-1",
-					mimeType: "image/png",
-					expirationTime,
-					state: "ACTIVE",
-				},
-			}),
-			new Response(null, { status: 204 }),
+			Response.json({ file: file("PROCESSING") }),
+			Response.json(file("PROCESSING")),
+			Response.json(file("ACTIVE")),
 		]);
-		const client = createGeminiProviderFileClient(geminiModel, "gemini-secret", wire.fetch);
+		const client = createGeminiProviderFileClient(geminiModel, "gemini-secret", wire.fetch, { pollIntervalMs: 1 });
 		if (!client) throw new Error("Expected the official Gemini model to support native files");
 
-		const handle = await client.upload({ bytes, mimeType: "image/png", filename: "frame.png", signal });
+		const handle = await client.upload({ bytes: new Uint8Array([1, 2, 3]), mimeType: "video/mp4" });
 
-		expect(wire.requests).toHaveLength(2);
-		const [start, finalize] = wire.requests;
-		expectRequest(
-			start,
-			"https://generativelanguage.googleapis.com/upload/v1beta/files",
-			"POST",
-			{
-				"content-type": "application/json",
-				"x-goog-api-key": "gemini-secret",
-				"x-goog-upload-command": "start",
-				"x-goog-upload-header-content-length": "5",
-				"x-goog-upload-header-content-type": "image/png",
-				"x-goog-upload-protocol": "resumable",
-			},
-			signal,
-		);
-		expect(JSON.parse(String(start.init.body))).toEqual({ file: { display_name: "frame.png" } });
-		expectRequest(
-			finalize,
-			uploadUrl,
-			"POST",
-			{
-				"content-length": "5",
-				"x-goog-upload-command": "upload, finalize",
-				"x-goog-upload-offset": "0",
-			},
-			signal,
-		);
-		expect(finalize.init.body).toEqual(bytes);
-		expect(handle).toEqual({
-			provider: "google",
-			id: "files/gemini-1",
-			uri: "https://generativelanguage.googleapis.com/v1beta/files/gemini-1",
-			mimeType: "image/png",
-			bytes: 5,
-			expiresAt: Date.parse(expirationTime),
-			delete: {
-				method: "DELETE",
-				url: "https://generativelanguage.googleapis.com/v1beta/files/gemini-1",
-				headers: { "x-goog-api-key": "gemini-secret" },
-			},
-		});
+		expect(handle.uri).toBe("https://generativelanguage.googleapis.com/v1beta/files/clip-1");
+		expect(wire.requests.map(request => request.url).slice(2)).toEqual([
+			"https://generativelanguage.googleapis.com/v1beta/files/clip-1",
+			"https://generativelanguage.googleapis.com/v1beta/files/clip-1",
+		]);
+		expect(new Headers(wire.requests[2].init.headers).get("x-goog-api-key")).toBe("gemini-secret");
+	});
 
-		await client.delete(handle);
-		expect(wire.requests).toHaveLength(3);
-		expect(wire.requests[2]).toEqual({
-			url: "https://generativelanguage.googleapis.com/v1beta/files/gemini-1",
-			init: { method: "DELETE", headers: { "x-goog-api-key": "gemini-secret" } },
+	test("Gemini rejects a video upload whose processing fails and deletes the remote file", async () => {
+		const uploadUrl = "https://upload.example.test/session/broken";
+		const file = (state: string) => ({
+			name: "files/broken-1",
+			uri: "https://generativelanguage.googleapis.com/v1beta/files/broken-1",
+			mimeType: "video/mp4",
+			expirationTime: "2026-08-23T00:00:00.000Z",
+			state,
 		});
+		const wire = scriptedFetch([
+			new Response(null, { status: 200, headers: { "X-Goog-Upload-URL": uploadUrl } }),
+			Response.json({ file: file("PROCESSING") }),
+			Response.json(file("FAILED")),
+			new Response(null, { status: 204 }),
+		]);
+		const client = createGeminiProviderFileClient(geminiModel, "gemini-secret", wire.fetch, { pollIntervalMs: 1 });
+		if (!client) throw new Error("Expected the official Gemini model to support native files");
+
+		await expect(client.upload({ bytes: new Uint8Array([1]), mimeType: "video/mp4" })).rejects.toThrow(
+			"Gemini Files API could not process files/broken-1 (state FAILED)",
+		);
+		expect(wire.requests[3]?.init.method).toBe("DELETE");
+	});
+
+	test("Gemini rejects an aborted video upload promptly even when deleting the remote file stalls", async () => {
+		const controller = new AbortController();
+		const methods: string[] = [];
+		const fetchImpl: FetchImpl = async (input, init = {}) => {
+			methods.push(`${init.method} ${String(input)}`);
+			if (String(input).endsWith("/upload/v1beta/files")) {
+				return new Response(null, {
+					status: 200,
+					headers: { "X-Goog-Upload-URL": "https://upload.example.test/s" },
+				});
+			}
+			if (init.method === "POST") {
+				// Cancelled while the file still processes.
+				controller.abort();
+				return Response.json({
+					file: {
+						name: "files/slow-1",
+						uri: "https://generativelanguage.googleapis.com/v1beta/files/slow-1",
+						mimeType: "video/mp4",
+						expirationTime: "2026-08-23T00:00:00.000Z",
+						state: "PROCESSING",
+					},
+				});
+			}
+			// The delete never answers; only the request's own signal ends it.
+			const { promise, reject } = Promise.withResolvers<Response>();
+			init.signal?.addEventListener("abort", () => reject(init.signal?.reason));
+			return promise;
+		};
+		const client = createGeminiProviderFileClient(geminiModel, "gemini-secret", fetchImpl, {
+			pollIntervalMs: 1,
+			cleanupTimeoutMs: 20,
+		});
+		if (!client) throw new Error("Expected the official Gemini model to support native files");
+
+		const startedAt = performance.now();
+		await expect(
+			client.upload({ bytes: new Uint8Array([1]), mimeType: "video/mp4", signal: controller.signal }),
+		).rejects.toThrow();
+		expect(performance.now() - startedAt).toBeLessThan(1_000);
+		expect(methods.at(-1)).toBe("DELETE https://generativelanguage.googleapis.com/v1beta/files/slow-1");
 	});
 
 	test("all clients reject compatible-looking non-official endpoints before network access", () => {
@@ -364,7 +473,7 @@ function fileManager(dir: TempDir, beforeUpload?: (request: ProviderFileUploadRe
 		async upload(request) {
 			const id = `file-${++uploads}`;
 			await beforeUpload?.(request);
-			return fileHandle(id, request.mimeType, request.bytes.byteLength);
+			return fileHandle(id, request.mimeType, new Blob([request.bytes]).size);
 		},
 		async delete(handle) {
 			if (handle.id) deleted.push(handle.id);

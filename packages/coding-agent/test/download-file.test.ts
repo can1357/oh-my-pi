@@ -44,4 +44,27 @@ describe("tool asset downloads", () => {
 		await expect(download).rejects.toThrow("Download timed out: https://example.test/tool.bin");
 		expect(await Bun.file(dest).exists()).toBe(false);
 	});
+
+	it("reads only a bounded prefix of a retryable error body under a size cap", async () => {
+		using tempDir = TempDir.createSync("@omp-tool-download-retry-");
+		const chunk = new Uint8Array(1024 * 1024);
+		let pulled = 0;
+		const fetch = async () =>
+			new Response(
+				new ReadableStream<Uint8Array>({
+					pull(controller) {
+						if (pulled >= 64 * chunk.length) return controller.close();
+						pulled += chunk.length;
+						controller.enqueue(chunk);
+					},
+				}),
+				{ status: 503, headers: { "retry-after": "0" } },
+			);
+
+		await expect(
+			downloadFile("https://example.test/tool.bin", tempDir.join("tool.bin"), { maxBytes: 1024, fetch }),
+		).rejects.toThrow("Failed to download: 503");
+		// Four attempts, each cut after its first chunk instead of buffering the 64 MiB page.
+		expect(pulled).toBeLessThan(16 * chunk.length);
+	});
 });

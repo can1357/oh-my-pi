@@ -239,6 +239,27 @@ class "gemini" {
 	}
 }
 
+// Every Gemini model accepts video input; the generateContent `Part` carries it
+// (`fileData`/`inlineData` plus `videoMetadata`) on the native Google adapters.
+// https://ai.google.dev/gemini-api/docs/video-understanding
+class "gemini" {
+	on-api "google-generative-ai" "google-vertex" {
+		video-input #true
+	}
+}
+
+// Agentic video processing (`"processing": "agentic"` video parts) is served on
+// the AI Studio Interactions API for these SKUs only.
+class "gemini" {
+	on "google" {
+		// residue: the SKU set crosses families (Gemini 4 Carbon/Argon/Neon/Hydrogen
+		// carry none) and skips 3.5 Flash, so revision ranks cannot isolate it.
+		models "gemini-4-argon" "gemini-4-argon-*" "gemini-4-carbon" "gemini-4-carbon-*" "gemini-4-hydrogen" "gemini-4-hydrogen-*" "gemini-4-neon" "gemini-4-neon-*" "gemini-3.5-flash-lite" "gemini-3.5-flash-lite-*" "gemini-3.6-flash" "gemini-3.6-flash-*" "gemini-3.7-flash" "gemini-3.7-flash-*" "gemini-3.8-flash" "gemini-3.8-flash-*" {
+			agentic-video-input #true
+		}
+	}
+}
+
 // Snapcompact frames: an 8px advance on a 22px pitch (`8on22-bw`). Gemini 3+
 // bills a fixed budget per image regardless of pixels: 2048px packs more chars
 // per frame at the same bill. Gemini 4 Neon reads it at the text ceiling on

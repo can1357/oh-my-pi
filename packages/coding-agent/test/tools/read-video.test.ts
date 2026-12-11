@@ -3,15 +3,18 @@
  * preview grid plus a metadata text block, while `:frame` / `:timestamp`
  * selectors extract a single frame. Requires ffmpeg + ffprobe on PATH.
  */
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import type { Api, completeSimple, Model } from "@oh-my-pi/pi-ai";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
+import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { ReadTool } from "@oh-my-pi/pi-coding-agent/tools/read";
 import { $which, removeWithRetries } from "@oh-my-pi/pi-utils";
+import * as videoModule from "@oh-my-pi/pi-coding-agent/utils/video";
 
 const hasFfmpeg = Boolean($which("ffmpeg") && $which("ffprobe"));
 
@@ -28,6 +31,64 @@ function makeSession(testDir: string, textOnlyModel = false): ToolSession {
 		getActiveModel: () => model,
 		settings: Settings.isolated({ "images.noAutoResize": true }),
 	} as unknown as ToolSession;
+}
+
+const geminiOnVertex: Model<Api> = buildModel({
+	id: "gemini-3.8-flash",
+	name: "Gemini 3.8 Flash",
+	api: "google-vertex",
+	provider: "google-vertex",
+	baseUrl: "https://aiplatform.googleapis.com",
+	reasoning: true,
+	input: ["text", "image"],
+	cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+	contextWindow: 1_000_000,
+	maxTokens: 65_536,
+});
+
+/** A session whose only reachable model is a Gemini SKU on Vertex AI. */
+function makeQuestionSession(testDir: string): ToolSession {
+	return {
+		...makeSession(testDir),
+		modelRegistry: {
+			getAvailable: () => [geminiOnVertex],
+			getAvailableForProviders: (providers: Set<string>) =>
+				providers.has(geminiOnVertex.provider) ? [geminiOnVertex] : [],
+			resolver: () => async () => "test-key",
+		} as unknown as NonNullable<ToolSession["modelRegistry"]>,
+	} as ToolSession;
+}
+
+/** A `completeSimple` stand-in that runs `onPayload` on a generateContent payload and records what it carried. */
+function recordingCompletion(answer: string) {
+	const calls: { parts: unknown[]; context: { messages: { content: unknown }[] } }[] = [];
+	const fn = (async (
+		model: Model<Api>,
+		context: { messages: { content: unknown }[] },
+		options: Record<string, unknown>,
+	) => {
+		const payload = { contents: [{ role: "user", parts: [{ text: "question" }] as unknown[] }] };
+		await (options.onPayload as ((payload: unknown, model: Model<Api>) => unknown) | undefined)?.(payload, model);
+		calls.push({ parts: payload.contents[0]!.parts, context });
+		return {
+			role: "assistant",
+			api: model.api,
+			provider: model.provider,
+			model: model.id,
+			usage: {
+				input: 1,
+				output: 1,
+				cacheRead: 0,
+				cacheWrite: 0,
+				totalTokens: 2,
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+			},
+			stopReason: "stop",
+			timestamp: Date.now(),
+			content: [{ type: "text", text: answer }],
+		};
+	}) as unknown as typeof completeSimple;
+	return { calls, fn };
 }
 
 function textOf(result: { content: Array<{ type: string; text?: string }> }): string {
@@ -102,11 +163,78 @@ describe.skipIf(!hasFfmpeg)("read video", () => {
 		expect(hasImage(suffixed)).toBe(true);
 	});
 
-	it("rejects line ranges with a video-specific hint, and image questions", async () => {
+	it("rejects line ranges with a video-specific hint, and clip ranges without a question", async () => {
 		expect(await errorOf(tool.execute("call", { path: `${clipPath}:50-200` }))).toContain(":<frame>");
-		expect(await errorOf(tool.execute("call", { path: `${clipPath}?q=Describe this video` }))).toContain(
-			"The ?q= selector only supports images",
-		);
+		expect(await errorOf(tool.execute("call", { path: `${clipPath}:2s-5s` }))).toContain("bounds a video question");
+	});
+
+	it("answers ?q= on a clip range with the video itself attached inline", async () => {
+		const stub = recordingCompletion("A color test pattern with a moving counter.");
+		const result = await new ReadTool(makeQuestionSession(testDir), stub.fn).execute("call", {
+			path: `${clipPath}:2s-5s?q=What is shown?`,
+		});
+		expect(textOf(result)).toBe("A color test pattern with a moving counter.");
+		expect(hasImage(result)).toBe(false);
+		const [video, question] = stub.calls[0]!.parts as [{ inlineData: { mimeType: string; data: string } }, unknown];
+		expect(video.inlineData.mimeType).toBe("video/mp4");
+		// The 3 s cut is re-encoded at 1 fps; its duration proves the clip, not the 12 s file, was sent.
+		const cut = path.join(testDir, "sent.mp4");
+		await Bun.write(cut, Buffer.from(video.inlineData.data, "base64"));
+		const probe = Bun.spawnSync([
+			"ffprobe",
+			"-v",
+			"error",
+			"-show_entries",
+			"format=duration",
+			"-of",
+			"csv=p=0",
+			cut,
+		]);
+		expect(Number(probe.stdout.toString().trim())).toBeLessThan(4);
+		expect(question).toEqual({ text: "question" });
+	});
+
+	it("answers ?q= on a file:// URL instead of returning a preview", async () => {
+		const stub = recordingCompletion("A color test pattern.");
+		const result = await new ReadTool(makeQuestionSession(testDir), stub.fn).execute("call", {
+			path: `${Bun.pathToFileURL(clipPath).href}:2s-5s?q=What is shown?`,
+		});
+		expect(textOf(result)).toBe("A color test pattern.");
+		expect(stub.calls).toHaveLength(1);
+	});
+
+	it("answers ?q= on a single timestamp as an image question about that frame", async () => {
+		const stub = recordingCompletion("A test pattern frame.");
+		const result = await new ReadTool(makeQuestionSession(testDir), stub.fn).execute("call", {
+			path: `${clipPath}:0:05?q=What is shown?`,
+		});
+		expect(textOf(result)).toBe("A test pattern frame.");
+		const content = stub.calls[0]!.context.messages[0]!.content as { type: string; mimeType?: string }[];
+		expect(content.find(part => part.type === "image")?.mimeType).toBe("image/png");
+	});
+
+	it("ends a frame question with the timeout error when the frame extraction never finishes", async () => {
+		const stub = recordingCompletion("never asked");
+		// A frame decode that never finishes on its own; only the question's signal stops it.
+		const extract = spyOn(videoModule, "extractVideoFramePng").mockImplementation((_path, _selector, signal) => {
+			const { promise, reject } = Promise.withResolvers<never>();
+			signal?.addEventListener("abort", () => reject(new videoModule.VideoError("Video operation aborted.")));
+			return promise;
+		});
+		try {
+			const session = {
+				...makeQuestionSession(testDir),
+				settings: Settings.isolated({ "images.noAutoResize": true, "read.videoQuestionTimeoutMs": 20 }),
+			};
+			const error = await new ReadTool(session, stub.fn)
+				.execute("call", { path: `${clipPath}:0:05?q=What is shown?` })
+				.catch((e: unknown) => String(e));
+			expect(extract).toHaveBeenCalled();
+			expect(error).toContain("Video question timed out");
+			expect(stub.calls).toHaveLength(0);
+		} finally {
+			extract.mockRestore();
+		}
 	});
 
 	it("returns metadata without pixels for text-only models", async () => {
@@ -138,5 +266,38 @@ describe("read video target routing", () => {
 		const notVideo = await errorOf(tool.execute("call", { path: "nested-clip.mp4:2s" }));
 		expect(notVideo).not.toContain(":2s");
 		expect(notVideo).toMatch(/ffprobe|nested-clip\.mp4/);
+	});
+
+	it("answers ?q= on a YouTube link with the video attached, without fetching the page", async () => {
+		const stub = recordingCompletion("He talks about elephants' trunks.");
+		const result = await new ReadTool(makeQuestionSession(testDir), stub.fn).execute("call", {
+			path: "https://youtu.be/jNQXAC9IVRw?t=5&q=What does he say?",
+		});
+		expect(textOf(result)).toBe("He talks about elephants' trunks.");
+		expect(stub.calls[0]!.parts[0]).toEqual({
+			fileData: { fileUri: "https://www.youtube.com/watch?v=jNQXAC9IVRw", mimeType: "video/mp4" },
+			videoMetadata: { startOffset: "5s" },
+		});
+	});
+
+	it("answers ?q= on a scheme-less www. YouTube link as a video question", async () => {
+		const stub = recordingCompletion("He talks about elephants' trunks.");
+		const result = await new ReadTool(makeQuestionSession(testDir), stub.fn).execute("call", {
+			path: "www.youtube.com/watch?v=jNQXAC9IVRw&q=What does he say?",
+		});
+		expect(textOf(result)).toBe("He talks about elephants' trunks.");
+		expect(stub.calls[0]!.parts[0]).toEqual({
+			fileData: { fileUri: "https://www.youtube.com/watch?v=jNQXAC9IVRw", mimeType: "video/mp4" },
+		});
+	});
+
+	it("refuses a YouTube question when URL reads are disabled", async () => {
+		const stub = recordingCompletion("He talks about elephants' trunks.");
+		const session = { ...makeQuestionSession(testDir), settings: Settings.isolated({ "fetch.enabled": false }) };
+		const error = await errorOf(
+			new ReadTool(session, stub.fn).execute("call", { path: "https://youtu.be/jNQXAC9IVRw?q=What does he say?" }),
+		);
+		expect(error).toContain("URL reads are disabled by settings.");
+		expect(stub.calls).toHaveLength(0);
 	});
 });

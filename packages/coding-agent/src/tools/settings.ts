@@ -1122,6 +1122,25 @@ export const cfgImagesQuestionTimeoutMs = register({
 	},
 });
 
+export const cfgReadVideoQuestionTimeoutMs = register({
+	id: "read.videoQuestionTimeoutMs",
+	type: "number",
+	default: 600_000,
+	ui: {
+		tab: "tools",
+		group: "Execution",
+		label: "Video Question Timeout",
+		description:
+			"Per-request timeout for read's ?q= video questions (local clips, YouTube links and social posts), in milliseconds, covering post downloads, upload processing and long agentic runs. Set to 0 to disable the timeout.",
+		options: [
+			{ value: "0", label: "Disabled" },
+			{ value: "300000", label: "5 minutes" },
+			{ value: "600000", label: "10 minutes" },
+			{ value: "1200000", label: "20 minutes" },
+		],
+	},
+});
+
 export const cfgImagesQuestionRouting = register({
 	id: "images.questionRouting",
 	type: "enum",

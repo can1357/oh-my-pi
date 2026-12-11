@@ -76,6 +76,14 @@ import {
 	webpExclusionForModel,
 } from "../utils/image-input";
 import { askImageQuestion, resolveImageQuestionModel } from "../utils/image-question";
+import {
+	askVideoQuestion,
+	type ResolvedVideoQuestionModel,
+	resolveVideoQuestionModel,
+	splitVideoUrlQuestionTarget,
+	type VideoQuestionSource,
+	withVideoQuestionDeadline,
+} from "../utils/video-question";
 import { CONVERTIBLE_EXTENSIONS, convertFileWithMarkit } from "../utils/markit";
 import { isSampleProfilePath, renderSampleProfile } from "../utils/sample-profile";
 import { buildDirectoryTree, type DirectoryTree } from "../workspace-tree";
@@ -159,6 +167,7 @@ import {
 	probeVideo,
 	splitVideoReadTarget,
 	videoMimeForPath,
+	type VideoClipRange,
 	type VideoMetadata,
 	type VideoPng,
 } from "../utils/video";
@@ -897,7 +906,7 @@ async function resolveFileTailSelector(
 }
 
 const IMAGE_QUESTION_SELECTOR_ERROR =
-	"The ?q= selector only supports images (raster files, .svg:img, file-backed image URLs, PDF page screenshots).";
+	"The ?q= selector only supports images (raster files, .svg:img, file-backed image URLs, PDF page screenshots) and videos (local video files, YouTube links).";
 
 /** A routed URL located to a local file, read through the filesystem pipeline under the URL's identity. */
 interface LocatedRead {
@@ -939,6 +948,19 @@ function formatLocatedFileNotice(url: string, backingPath: string, size: number,
 }
 
 /**
+ * A `file://` URL as the local path it names. Expansion drops a URL's query, so a `?q=` question
+ * stays on the path for {@link splitImageQuestionTarget}; any other query is dropped as before.
+ */
+export function expandFileUrlTarget(readPath: string): string {
+	if (!readPath.startsWith("file://")) return readPath;
+	const queryIndex = readPath.indexOf("?");
+	if (queryIndex === -1) return expandPath(readPath);
+	const query = readPath.slice(queryIndex);
+	const local = expandPath(readPath.slice(0, queryIndex));
+	return new URLSearchParams(query.slice(1)).has("q") ? `${local}${query}` : local;
+}
+
+/**
  * Peel `?q=<question>` (ask a vision model about an image) from a plain path or a URL whose
  * scheme declares {@link SchemeSpec.imageQuestion}; every other URL owns its query string.
  */
@@ -957,9 +979,12 @@ export function splitImageQuestionTarget(readPath: string): { path: string; ques
 	return question ? { path: readPath.slice(0, queryIndex), question } : { path: readPath };
 }
 
-/** A `?q=` target whose path before the query names media a vision question applies to, never JSON. */
+/**
+ * A `?q=` target whose path before the query names media a vision question applies to, never JSON.
+ * A video may carry its frame, timestamp or clip-range selector (`clip.mp4:1m-2m?q=`).
+ */
 const MEDIA_QUESTION_TARGET =
-	/(?::img|:page\d+\.png|\.(?:png|jpe?g|gif|webp|bmp|tiff?|svg|heic|heif|avif|ico|mp4|m4v|mov|webm|mkv|avi))$/i;
+	/(?::img|:page\d+\.png|\.(?:png|jpe?g|gif|webp|bmp|tiff?|svg|heic|heif|avif|ico)|\.(?:mp4|m4v|mov|webm|mkv|avi|wmv)(?::[\w.:-]+)?)$/i;
 
 function isMediaQuestionTarget(readPath: string): boolean {
 	const queryIndex = readPath.indexOf("?");
@@ -1795,13 +1820,23 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 		question: string | undefined,
 		signal?: AbortSignal,
 	): Promise<AgentToolResult<ReadToolDetails>> {
-		if (question !== undefined) throw new ToolError(IMAGE_QUESTION_SELECTOR_ERROR);
+		if (question !== undefined) {
+			// One read.videoQuestionTimeoutMs deadline covers the whole question, frame extraction included.
+			return withVideoQuestionDeadline(this.session, signal, deadline =>
+				this.#answerVideoFileQuestion(absolutePath, sel, fileSize, question, deadline),
+			);
+		}
 		const resolvedDisplayPath = formatPathRelativeToCwd(absolutePath, this.session.cwd);
 		const mimeType = videoMimeForPath(absolutePath);
 		const selector = parseVideoSelector(sel);
 		if (selector === null && sel !== undefined) {
 			throw new ToolError(
-				`Invalid selector ':${sel}' on '${resolvedDisplayPath}'. Use :<frame> (e.g. :412) or :<timestamp> (e.g. :1h5m42s, :90s) to extract a frame, or read without a selector for a preview grid.`,
+				`Invalid selector ':${sel}' on '${resolvedDisplayPath}'. Use :<frame> (e.g. :412) or :<timestamp> (e.g. :1h5m42s, :90s) to extract a frame, :<start>-<end> (e.g. :1h5m-1h7m) with ?q= to ask about a clip, or read without a selector for a preview grid.`,
+			);
+		}
+		if (selector?.kind === "range") {
+			throw new ToolError(
+				`A clip range (:${selector.raw}) bounds a video question: read '${resolvedDisplayPath}:${selector.raw}?q=<question>', or read :<timestamp> for a single frame.`,
 			);
 		}
 		const applySuffix = (text: string): string =>
@@ -1816,7 +1851,8 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 		if (!(this.session.getActiveModel?.()?.input.includes("image") ?? true)) {
 			const hint =
 				"\n\nIf you want to see the video, read a frame with " +
-				`${resolvedDisplayPath}:<timestamp> (e.g. :0:05) or ${resolvedDisplayPath}:<frame> (e.g. :412).`;
+				`${resolvedDisplayPath}:<timestamp> (e.g. :0:05) or ${resolvedDisplayPath}:<frame> (e.g. :412), ` +
+				`or ask about it with ${resolvedDisplayPath}?q=<question> (a clip with ${resolvedDisplayPath}:1m-2m?q=<question>).`;
 			return toolResult<ReadToolDetails>({
 				resolvedPath: absolutePath,
 				contentType: mimeType,
@@ -1880,6 +1916,80 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 			.content([{ type: "text", text }, image])
 			.sourcePath(absolutePath)
 			.done();
+	}
+
+	/**
+	 * Answer `read <video>?q=`. A clip range or no selector asks a video model
+	 * about the (clipped) video; a frame or timestamp selector asks the vision
+	 * model about that one frame.
+	 */
+	async #answerVideoFileQuestion(
+		absolutePath: string,
+		sel: string | undefined,
+		fileSize: number,
+		question: string,
+		signal?: AbortSignal,
+	): Promise<AgentToolResult<ReadToolDetails>> {
+		const resolvedDisplayPath = formatPathRelativeToCwd(absolutePath, this.session.cwd);
+		const selector = parseVideoSelector(sel);
+		if (selector === null && sel !== undefined) {
+			throw new ToolError(
+				`Invalid selector ':${sel}' on '${resolvedDisplayPath}'. Ask about a clip with :<start>-<end> (e.g. :1h5m-1h7m, :90s-), about one frame with :<timestamp> or :<frame>, or about the whole video without a selector.`,
+			);
+		}
+		const details: ReadToolDetails = {
+			resolvedPath: absolutePath,
+			contentType: videoMimeForPath(absolutePath),
+			fileSize,
+		};
+		try {
+			if (selector && selector.kind !== "range") {
+				const resolved = resolveImageQuestionModel(this.session);
+				const png = await extractVideoFramePng(absolutePath, selector, signal);
+				const answer = await askImageQuestion(
+					this.session,
+					resolved,
+					{
+						resolvedPath: absolutePath,
+						mimeType: png.mimeType,
+						data: png.data,
+						textNote: "",
+						bytes: Buffer.byteLength(png.data, "base64"),
+					},
+					question,
+					signal,
+					this.completeImageRequest,
+				);
+				return toolResult<ReadToolDetails>(details).text(answer.text).sourcePath(absolutePath).done();
+			}
+			const range: VideoClipRange | undefined = selector ?? undefined;
+			const resolved = resolveVideoQuestionModel(this.session);
+			// The question probes an unclipped video's duration itself, under read.videoQuestionTimeoutMs.
+			return await this.#videoQuestionResult(
+				resolved,
+				{ kind: "file", absolutePath, sizeBytes: fileSize, ...(range && { range }) },
+				question,
+				details,
+				signal,
+			);
+		} catch (error) {
+			if (error instanceof VideoError) throw new ToolError(error.message);
+			throw error;
+		}
+	}
+
+	async #videoQuestionResult(
+		resolved: ResolvedVideoQuestionModel,
+		source: VideoQuestionSource,
+		question: string,
+		details: ReadToolDetails,
+		signal: AbortSignal | undefined,
+	): Promise<AgentToolResult<ReadToolDetails>> {
+		const answer = await askVideoQuestion(this.session, resolved, source, question, signal, {
+			completeImpl: this.completeImageRequest,
+		});
+		const result = toolResult<ReadToolDetails>(details).text(answer.text);
+		return source.kind === "file" ? result.sourcePath(source.absolutePath).done() : result.done();
 	}
 
 	async #readPdfPageScreenshot(options: PdfPageReadOptions): Promise<AgentToolResult<ReadToolDetails>> {
@@ -2348,9 +2458,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 		if (params.rev !== undefined) {
 			return this.#readAtGitRev(readPath, params.rev, signal, toolContext, plainWindow);
 		}
-		if (readPath.startsWith("file://")) {
-			readPath = expandPath(readPath);
-		}
+		readPath = expandFileUrlTarget(readPath);
 		readPath = recoverConflictUriPrefix(readPath).path;
 		// A `;` list mixing URLs with local paths must split before URL detection
 		// claims the whole string as one fetch or one internal/MCP resource.
@@ -2373,6 +2481,18 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 				: splitImageQuestionTarget(readPath);
 		readPath = imageQuestion.path;
 		const question = imageQuestion.question;
+
+		// `watch?v=ID&q=...` / `youtu.be/ID?q=...`, or an X, TikTok or Reddit post: a video question, not a page fetch.
+		const videoUrlQuestion = splitVideoUrlQuestionTarget(readPath);
+		if (videoUrlQuestion) {
+			if (!cfgFetchEnabled.get(this.session.settings)) {
+				throw new ToolError("URL reads are disabled by settings.");
+			}
+			const resolved = resolveVideoQuestionModel(this.session);
+			return withVideoQuestionDeadline(this.session, signal, deadline =>
+				this.#videoQuestionResult(resolved, videoUrlQuestion.source, videoUrlQuestion.question, {}, deadline),
+			);
+		}
 
 		const parsedUrlTarget = parseReadUrlTarget(readPath);
 		if (parsedUrlTarget) {

@@ -43,6 +43,14 @@ function acceptsTinyOrChat(model: Model): boolean {
 	return kind === "tiny" || kind === "chat";
 }
 
+/**
+ * Chat models a video part reaches on their wire: vision-capable models whose
+ * catalog rules declare `video-input` (Gemini on its generateContent adapters).
+ */
+export function acceptsVideoChat(model: Model): boolean {
+	return modelKind(model) === "chat" && model.input.includes("image") && model.videoInput === true;
+}
+
 function acceptsWeb(model: Model): boolean {
 	const kind = modelKind(model);
 	return kind === "search" || (kind === "chat" && model.webSearch !== undefined);
@@ -58,6 +66,7 @@ export const MODEL_ROLES: Record<ModelRole, ModelRoleInfo> = {
 	smol: { tag: "SMOL", name: "Fast", color: "warning", section: "chat", accepts: acceptsChat },
 	slow: { tag: "SLOW", name: "Thinking", color: "accent", section: "chat", accepts: acceptsChat },
 	vision: { tag: "VISION", name: "Vision", color: "error", section: "chat", accepts: acceptsChat },
+	video: { tag: "VIDEO", name: "Video", color: "accent", section: "chat", accepts: acceptsVideoChat },
 	plan: { tag: "PLAN", name: "Architect", color: "muted", section: "chat", accepts: acceptsChat },
 	commit: { tag: "COMMIT", name: "Commit", color: "dim", section: "chat", accepts: acceptsChat },
 	tiny: { tag: "TINY", name: "Tiny", color: "dim", section: "chat", accepts: acceptsTinyOrChat },

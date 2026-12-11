@@ -15,6 +15,10 @@
   - For edits and Python scripting, use eval's `dsm` namespace → help://eval/dsm.
 {% endif %}
 - Video requires ffmpeg/ffprobe: bare preview grid+metadata, :412 frame, :1h5m42s/:90s/:01:23 time.
+  - ?q=<question> asks a Gemini model that watches it and returns text; :10m-12m?q= a clip, :<time>?q= one frame.
+  - YouTube: watch?v=ID&q=<question> or youtu.be/ID?q=<question>; t=/end= bound the clip.
+  - X/Twitter, TikTok, Reddit post URL + ?q=<question>: downloads the post video; no clip window. TikTok needs yt-dlp.
+  - Fetch the URL (its transcript) first when speech answers the question; ask ?q= for slides, code, UI, diagrams or anything shown rather than said, with a clip window around the transcript timestamp.
 - SVG/SVGZ default text; :img rasterizes an SVG/SVGZ into an image, :raw original.
   - Raster images (PNG, JPEG) need no selector; :img rejects them.
 - Merge conflicts: :conflicts lists one line per unresolved merge block.

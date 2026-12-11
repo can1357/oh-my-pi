@@ -730,6 +730,16 @@ export const AXES: Readonly<Record<string, AxisDef>> = {
 	},
 	"supports-assistant-prefill": { key: "supportsAssistantPrefill", set: "catalog", shape: "scalar" },
 	/**
+	 * The model accepts video parts on its request adapter. Declared per
+	 * lineage and adapter in `classes/*.kdl`; read by the `video` model role.
+	 */
+	"video-input": { key: "videoInput", set: "catalog", shape: "scalar" },
+	/**
+	 * The model takes `"processing": "agentic"` video parts on the Gemini
+	 * Interactions API. Declared per SKU in `classes/gemini.kdl`.
+	 */
+	"agentic-video-input": { key: "agenticVideoInput", set: "catalog", shape: "scalar" },
+	/**
 	 * Ordered Anthropic model ids forwarded as the server-side `fallbacks`
 	 * chain when the user opts in. Each must appear in the requested model's
 	 * `allowed_fallback_models` (GET /v1/models/{id}); anything else is a 400.
