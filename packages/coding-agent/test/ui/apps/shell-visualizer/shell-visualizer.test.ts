@@ -72,6 +72,7 @@ appSuite({
 		const presentation = fixture && presentationOf(fixture);
 		const model = new ShellVisualizerModel({
 			presentation: () => presentation,
+			preferences: () => presentation?.preferences,
 			replayEpoch: () => 3,
 			liveOrigin: () => true,
 			action: value => {

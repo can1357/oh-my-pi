@@ -121,13 +121,11 @@ function streamingAborts(files: Preview[]): number {
 		agent: { abort: () => aborts++ },
 		settings: Settings.isolated({ "edit.streamingAbort": true }),
 		sessionManager: { getCwd: () => process.cwd() },
-		model: () => undefined,
 		isDisposed: () => false,
 		promptGeneration: () => 0,
 		promptSequence: () => 0,
 		emitNotice() {},
 		schedulePostPromptTask() {},
-		discardAssistantTurn() {},
 	} as unknown as StreamGuardsHost);
 	guard.maybeAbort({
 		type: "tool_stream_update",
@@ -177,7 +175,7 @@ describe("edit on a remote handler-written URL", () => {
 	});
 
 	function setup(shared?: Remote) {
-		const dir = TempDir.createSync("@omp-edit-remote-");
+		const dir = TempDir.createSync("omp-edit-remote-");
 		dirs.push(dir);
 		const remote: Remote = shared ?? { files: new Map(), io: [] };
 		if (!shared) registerRemote(remote);
@@ -389,6 +387,34 @@ describe("edit on a remote handler-written URL", () => {
 		expect(remote.io).toEqual([]);
 		expect(remote.files.get(`/tmp/${unique}.txt`)).toBe(initial);
 		expect(await Bun.file(local).text()).toBe("one\n");
+	});
+
+	it("updates a remote file when its raw replacement quotes an Add File header for the same URL", async () => {
+		const { remote, edit, unique } = setup();
+		const path = `/tmp/${unique}.txt`;
+		const url = `remotetest://host${path}`;
+		const literal = `*** Add File: ${url}\n*** Edit File: ${url}.old\n@@:open ${url}.quoted`;
+		remote.files.set(path, "before\n");
+		const args = {
+			input: `@@:open ${JSON.stringify(url)}\n@@:find\nbefore\n@@:rep\n*** Add File: ${url}\n*** Edit File: ${url}.old\n\\@@:open ${url}.quoted`,
+		};
+		const tool = edit("sloppy");
+		const previews = await streamPreview(tool, "raw-remote", args);
+		expect(previews.map(file => file.notice)).toEqual([DEFERRED]);
+		await tool.execute("raw-remote", args);
+		expect(remote.files.get(path)).toBe(`${literal}\n`);
+	});
+	it("never resolves remote paths smuggled under a retired sloppy opener", async () => {
+		const { remote, edit, unique } = setup();
+		const path = `/tmp/${unique}.txt`;
+		const url = `remotetest://host${path}`;
+		remote.files.set(path, "before\n");
+		const args = { input: `*** Edit File: ${url}\n*** Find\nbefore\n*** Replace\n@@:open ${url}\n@@:find\nbefore\n@@:rep\nafter` };
+		const tool = edit("sloppy");
+		expect(tool.matcherPaths(args)).toBeUndefined();
+		expect((await tool.execute("retired", args)).isError).toBe(true);
+		expect(remote.io).toEqual([]);
+		expect(remote.files.get(path)).toBe("before\n");
 	});
 
 	it("never previews against a mirror read for a URL that resolved to another destination", async () => {

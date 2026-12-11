@@ -38,6 +38,9 @@ describe("parseComposerPrediction", () => {
 		expect(parseComposerPrediction("NO_PREDICTION.")).toBeUndefined();
 		expect(parseComposerPrediction(' "" ')).toBeUndefined();
 		expect(parseComposerPrediction("word ".repeat(200))).toBeUndefined();
+		expect(parseComposerPrediction("check $$SEC1$$")).toBeUndefined();
+		expect(parseComposerPrediction("compare $$IMG1$$ with $$IMG2$$")).toBeUndefined();
+		expect(parseComposerPrediction("echo $$APIKEY_ABCD1234:U$$")).toBeUndefined();
 	});
 });
 
@@ -86,6 +89,8 @@ interface HarnessOptions {
 	model?: Model;
 	thinkingLevel?: ThinkingLevel;
 	deadlineMs?: number;
+	/** Value of the `composer.predictionTimeoutMs` setting; unset leaves the setting unconfigured. */
+	predictionTimeoutMs?: number;
 	meterProvider?: MeterProvider;
 	sessionManager?: SessionManager;
 }
@@ -126,6 +131,9 @@ function harness(options: HarnessOptions = {}) {
 		settings: Settings.isolated({
 			"composer.predictions": options.enabled ?? true,
 			"composer.predictionAlternatives": options.alternatives ?? false,
+			...(options.predictionTimeoutMs === undefined
+				? {}
+				: { "composer.predictionTimeoutMs": options.predictionTimeoutMs }),
 		}),
 		viewSession: session,
 		focusedAgentId: options.focusedAgentId,
@@ -264,6 +272,24 @@ describe("ComposerPredictionController", () => {
 		await promise;
 
 		expect(signal.reason).toBeInstanceOf(DOMException);
+		expect((signal.reason as DOMException).name).toBe("TimeoutError");
+	});
+
+	it("bounds the prediction request with composer.predictionTimeoutMs instead of the built-in deadline (#22244)", async () => {
+		const { controller, turns } = harness({ predictionTimeoutMs: 1_000 });
+		controller.request();
+		const signal = turns[0]!.options.signal!;
+		const { promise, resolve } = Promise.withResolvers<"aborted" | "built-in deadline">();
+		signal.addEventListener("abort", () => resolve("aborted"), { once: true });
+		// Real clock on purpose: `AbortSignal.timeout` is a platform timer `vi.useFakeTimers()`
+		// cannot advance. The built-in deadline is 15 s, so an ignored setting must fail by
+		// assertion at ~1.5 s, not burn into bun's 5 s test timeout with no assertion reached.
+		const timer = setTimeout(() => resolve("built-in deadline"), 1_500);
+
+		await Bun.sleep(50);
+		expect(signal.aborted).toBe(false);
+		expect(await promise).toBe("aborted");
+		clearTimeout(timer);
 		expect((signal.reason as DOMException).name).toBe("TimeoutError");
 	});
 
@@ -499,7 +525,7 @@ describe("ComposerPredictionController resume", () => {
 	}
 
 	it("restores the offered reply from the reopened file, without a request or a write", async () => {
-		using dir = TempDir.createSync("@pi-prediction-resume-");
+		using dir = TempDir.createSync("pi-prediction-resume-");
 		const manager = SessionManager.create(dir.path(), dir.path());
 		manager.appendMessage(createAssistantMessage("The change is ready."));
 		const original = harness({ alternatives: true, sessionManager: manager });

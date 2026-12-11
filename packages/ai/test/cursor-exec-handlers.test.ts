@@ -363,7 +363,7 @@ describe("Cursor history encoding", () => {
 				user("What was in b.txt?"),
 			],
 			undefined,
-			"cursor-composer-2.5",
+			cursorModel,
 		);
 		expect(promptShape(history)).toEqual([
 			"user:text",
@@ -397,7 +397,7 @@ describe("Cursor history encoding", () => {
 					user("follow-up"),
 				],
 				undefined,
-				"claude-opus-5-5",
+				buildCursorModel("claude-opus-5-5"),
 			);
 			expect(promptShape(history)).toEqual([
 				"user:text",
@@ -452,7 +452,7 @@ describe("Cursor history encoding", () => {
 		const id = "call_abc123|fc_def456";
 		const codex = { api: "openai-codex-responses", provider: "openai-codex", model: "gpt-5.6-sol" } as const;
 		const messages = toolRound("Read it.", call(id, "read", { path: "a" }), result(id, "read", "{}"), "Next.", codex);
-		const history = buildCursorHistoryForTest(messages, undefined, "cursor-composer-2.5");
+		const history = buildCursorHistoryForTest(messages, undefined, cursorModel);
 		expect(history.rootPromptMessagesJson).toEqual([
 			rootUser("Read it."),
 			rootCall("call_abc123_fc_def456", "read", { path: "a" }),
@@ -560,7 +560,7 @@ describe("Cursor history encoding", () => {
 			user("What did you verify?"),
 		];
 
-		const history = buildCursorHistoryForTest(messages, undefined, "kimi-k3-high");
+		const history = buildCursorHistoryForTest(messages, undefined, buildCursorModel("kimi-k3-high"));
 		expect(history.rootPromptMessagesJson).toEqual([
 			rootUser("Inspect package.json"),
 			{
@@ -584,7 +584,7 @@ describe("Cursor history encoding", () => {
 				expect.objectContaining({ assistantMessage: { text: "Verified." } }),
 			],
 		]);
-		expect(buildCursorHistoryForTest(messages, undefined, "kimi-k3-high")).toEqual(history);
+		expect(buildCursorHistoryForTest(messages, undefined, buildCursorModel("kimi-k3-high"))).toEqual(history);
 	});
 
 	/** A planning turn whose assistant carries signed thinking, from the model described by `overrides`. */
@@ -601,7 +601,7 @@ describe("Cursor history encoding", () => {
 	];
 
 	it("rejects switching existing foreign history to K3", () => {
-		expect(() => buildCursorHistoryForTest(planTurn(anthropic), undefined, "kimi-k3-high")).toThrow(
+		expect(() => buildCursorHistoryForTest(planTurn(anthropic), undefined, buildCursorModel("kimi-k3-high"))).toThrow(
 			"cannot continue history from a different model (anthropic/claude-4.6-opus-high)",
 		);
 	});
@@ -619,8 +619,8 @@ describe("Cursor history encoding", () => {
 			user("Continue the same session"),
 		];
 		const warnSpy = vi.spyOn(logger, "warn").mockImplementation(() => {});
-		const history = buildCursorHistoryForTest(messages, undefined, "kimi-k3-high");
-		buildCursorHistoryForTest(messages, undefined, "kimi-k3-high");
+		const history = buildCursorHistoryForTest(messages, undefined, buildCursorModel("kimi-k3-high"));
+		buildCursorHistoryForTest(messages, undefined, buildCursorModel("kimi-k3-high"));
 		expect(warnSpy).toHaveBeenCalledTimes(1);
 		expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining("assistant turn(s) 1, 2"), {
 			model: "kimi-k3-high",
@@ -638,7 +638,7 @@ describe("Cursor history encoding", () => {
 		["non-K3 Cursor", {}],
 		["foreign (switching to a non-K3 Cursor model)", anthropic],
 	])("keeps %s thinking out of model-facing history", (_name, overrides) => {
-		const history = buildCursorHistoryForTest(planTurn(overrides), undefined, "cursor-composer-2.5");
+		const history = buildCursorHistoryForTest(planTurn(overrides), undefined, cursorModel);
 		expect(history.rootPromptMessagesJson).toEqual([rootUser("Plan this change."), rootText("Here is the plan.")]);
 		expect(history.turnStepMessagesJson).toEqual([[{ assistantMessage: { text: "Here is the plan." } }]]);
 	});

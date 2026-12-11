@@ -862,16 +862,12 @@ dependencies = [
 [[package]]
 name = "candle-metal-kernels"
 version = "0.9.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2fdfe9d06de16ce49961e49084e5b79a75a9bdf157246e7c7b6328e87a7aa25d"
 dependencies = [
  "half",
  "objc2",
  "objc2-foundation",
  "objc2-metal",
- "once_cell",
  "thiserror 2.0.21",
- "tracing",
 ]
 
 [[package]]
@@ -5716,7 +5712,7 @@ dependencies = [
 
 [[package]]
 name = "omp-ast"
-version = "19.4.1"
+version = "19.4.11"
 dependencies = [
  "anyhow",
  "ast-grep-core",
@@ -5757,7 +5753,7 @@ dependencies = [
 
 [[package]]
 name = "omp-builtins"
-version = "19.4.1"
+version = "19.4.11"
 dependencies = [
  "anyhow",
  "ast-grep-config",
@@ -5851,14 +5847,14 @@ dependencies = [
 
 [[package]]
 name = "omp-diff"
-version = "19.4.1"
+version = "19.4.11"
 dependencies = [
  "xutf",
 ]
 
 [[package]]
 name = "omp-edit"
-version = "19.4.1"
+version = "19.4.11"
 dependencies = [
  "async-trait",
  "omp-ast",
@@ -5871,13 +5867,14 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tree-sitter-lua",
+ "uuid",
  "xutf",
  "xxhash-rust",
 ]
 
 [[package]]
 name = "omp-iso"
-version = "19.4.1"
+version = "19.4.11"
 dependencies = [
  "async-trait",
  "libc",
@@ -5890,7 +5887,7 @@ dependencies = [
 
 [[package]]
 name = "omp-natives"
-version = "19.4.1"
+version = "19.4.11"
 dependencies = [
  "aho-corasick",
  "anyhow",
@@ -5974,7 +5971,7 @@ dependencies = [
 
 [[package]]
 name = "omp-predict"
-version = "19.4.1"
+version = "19.4.11"
 dependencies = [
  "anyhow",
  "candle-core",
@@ -5992,7 +5989,7 @@ dependencies = [
 
 [[package]]
 name = "omp-shell"
-version = "19.4.1"
+version = "19.4.11"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -6024,14 +6021,13 @@ dependencies = [
  "tokio-util",
  "toml",
  "windows-sys 0.61.2",
- "winreg",
  "xutf",
  "xxhash-rust",
 ]
 
 [[package]]
 name = "omp-vcs"
-version = "19.4.1"
+version = "19.4.11"
 dependencies = [
  "futures",
  "gix",
@@ -6049,7 +6045,7 @@ dependencies = [
 
 [[package]]
 name = "omp-vfs"
-version = "19.4.1"
+version = "19.4.11"
 dependencies = [
  "async-trait",
  "libc",
@@ -6057,12 +6053,13 @@ dependencies = [
  "tokio",
  "tokio-util",
  "windows-sys 0.61.2",
+ "winreg",
  "xattr",
 ]
 
 [[package]]
 name = "omp-voice"
-version = "19.4.1"
+version = "19.4.11"
 dependencies = [
  "async-trait",
  "bytes",
@@ -6078,7 +6075,7 @@ dependencies = [
 
 [[package]]
 name = "omp-web"
-version = "19.4.1"
+version = "19.4.11"
 dependencies = [
  "base64 0.23.1",
  "encoding_rs",
@@ -6097,7 +6094,7 @@ dependencies = [
 
 [[package]]
 name = "omp-xfs"
-version = "19.4.1"
+version = "19.4.11"
 dependencies = [
  "async-trait",
  "flume",
@@ -10234,9 +10231,9 @@ dependencies = [
 
 [[package]]
 name = "xutf"
-version = "2.4.0"
+version = "2.4.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fb3f3695594ec0525f1522cb80795ff84f22ae1d4bcc86cf2bb02a8d28c2b683"
+checksum = "f38d906cdd77f8c80f410fbe0b10e3b200c05231fe68394c5f98785b99074ca4"
 
 [[package]]
 name = "xxhash-rust"

@@ -1,3 +1,4 @@
+import type { AutocompleteItem } from "../autocomplete/autocomplete";
 import type { Settings } from "../config/settings";
 import type { SlashCommandIconName } from "../modes/view-model/theme/symbols";
 import type { InteractiveModeContext, SubmittedUserInput } from "../modes/types";
@@ -13,6 +14,8 @@ export interface SubcommandDef {
 	description: string;
 	/** Usage hint shown as dim ghost text, e.g. "<name> [--scope project|user]". */
 	usage?: string;
+	/** The exact name, without any further arguments, is a reviewed mid-draft action. */
+	inline?: true;
 }
 
 /** Declarative builtin slash command metadata used by autocomplete and help UI. */
@@ -108,7 +111,9 @@ export interface SlashCommandRuntime {
 export interface TuiSlashCommandRuntime {
 	ctx: InteractiveModeContext;
 	/** Post-extension-hook attachments belonging to the submitted slash draft. */
-	input?: Pick<SubmittedUserInput, "images" | "imageLinks">;
+	input?: Pick<SubmittedUserInput, "richText" | "images" | "imageLinks">;
+	/** An autocomplete action: no submitted draft, text or attachments to clear or restore. */
+	inline?: true;
 	/** The editor snapshot was cleared before asynchronous input hooks ran. */
 	draftDetached?: boolean;
 	/** Submitted with the follow-up key from this conversation position: queue behind the active run. */
@@ -123,6 +128,10 @@ type SlashCommandHandler<Runtime> =
 
 /** Unified slash-command spec consumed by both TUI and ACP dispatchers. */
 export interface SlashCommandSpec extends BuiltinSlashCommand {
+	/** Bare invocation is useful within a draft and neither consumes nor replaces it. */
+	inline?: true;
+	/** Inline choices not supplied by `subcommands[].inline` (e.g. live reasoning levels). */
+	inlineArgumentCompleter?: (runtime: TuiSlashCommandRuntime) => (prefix: string) => AutocompleteItem[] | null;
 	/** ACP-specific override for `description` in `available_commands_update`. */
 	acpDescription?: string;
 	/** ACP-specific override for the advertised input hint. */

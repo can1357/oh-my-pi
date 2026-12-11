@@ -23,7 +23,7 @@ if (mode !== "supplied" && mode !== "root" && mode !== "metered" && mode !== "qu
 	throw new Error(`Unknown mode: ${mode}`);
 // Without the store no compression starts, so `supplied`/`root` would pass vacuously and `metered` would fail.
 if (isBunTestRuntime()) throw new Error("Run this fixture outside the test runtime (unset PI_TEST_RUNTIME)");
-using dir = TempDir.createSync("@omp-skill-cap-probe-");
+using dir = TempDir.createSync("omp-skill-cap-probe-");
 let calls = 0;
 const originalFetch = globalThis.fetch;
 const rejectingFetch = async () => {

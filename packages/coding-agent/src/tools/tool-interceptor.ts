@@ -26,6 +26,9 @@ export interface CheckToolInterceptionOptions {
 	timeoutMs?: number;
 	/** Session/settings object used to rate-limit fail-open warnings once per session. */
 	warnScope?: object;
+	/** Masked argument view for the remote judge. Local pattern rules still inspect actual arguments. */
+	judgmentArgs?: unknown;
+	sanitizeText?: (text: string) => string;
 }
 
 /** A rule's targets, regex, and trimmed fields, derived once per rule object. */
@@ -134,17 +137,13 @@ function shouldWarnMissingJudge(scope: object | undefined): boolean {
 	return true;
 }
 
-function escapeRegExp(value: string): string {
-	return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-}
-
 /** Format the user/model-facing deny reason, surfacing `suggestedTool` when omitted from `message`. */
 export function formatInterceptionDenyReason(interception: InterceptionResult): string | undefined {
 	const message = interception.message?.trim();
 	const suggestedTool = interception.suggestedTool?.trim();
 	if (!message) return suggestedTool ? `Use the \`${suggestedTool}\` tool instead.` : undefined;
 	if (!suggestedTool) return message;
-	const toolToken = new RegExp(`(?:^|[^\\w-])${escapeRegExp(suggestedTool)}(?:$|[^\\w-])`);
+	const toolToken = new RegExp(`(?:^|[^\\w-])${RegExp.escape(suggestedTool)}(?:$|[^\\w-])`);
 	if (toolToken.test(message)) return message;
 	return `${message} (Suggested tool: \`${suggestedTool}\`)`;
 }
@@ -288,7 +287,7 @@ export async function checkToolInterception(
 			}
 			return unblocked;
 		}
-		const state = buildToolJudgmentState(toolName, args);
+		const state = buildToolJudgmentState(toolName, options.judgmentArgs ?? args);
 		const { answers } = await untilAborted(judgeSignal, () =>
 			judge.judge({ state, questions }, { signal: judgeSignal }),
 		);
@@ -303,7 +302,7 @@ export async function checkToolInterception(
 		if (options.signal?.aborted) throw error;
 		logger.warn("toolInterceptor: judge evaluation failed; question-backed rules are failing open", {
 			tool: toolName,
-			error: String(error),
+			error: options.sanitizeText?.(String(error)) ?? String(error),
 		});
 	}
 
