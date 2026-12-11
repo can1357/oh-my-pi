@@ -32,6 +32,7 @@ import type { TanResultDetails } from "../session/transcript/messages";
 import { magicKeywordRanges } from "../session/magic-keywords";
 import type { ObservableSession } from "../task/session-observer-registry";
 import { isTaskToolDetails } from "../task/task-details";
+import { shellStep } from "../tools/shell-commands";
 import type { Addressee } from "../ui/composer/address";
 import { isActive, type TrayAgentItem, type TrayItem, type TrayJob, trayDoingText } from "../ui/dock/tray";
 import { jobThreadButtons, receiptLine, receiptText } from "../ui/fleet/thread";
@@ -344,6 +345,7 @@ export class FleetThreads<Block> implements FleetView {
 		const exitCode = job.latestDetails?.exitCode;
 		return {
 			status: job.status,
+			step: shellStep(job.process?.trace?.()),
 			output: output ?? "",
 			...(typeof exitCode === "number" ? { exitCode } : {}),
 			durationMs: Math.max(0, (job.endTime ?? this.#host.now()) - job.startTime),

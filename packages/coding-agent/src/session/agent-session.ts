@@ -184,6 +184,7 @@ import { RawSseDebugBuffer } from "../debug/raw-sse-buffer";
 import { RequestMonitor } from "./request-trace";
 import { releaseCompletionHandles } from "../eval/completion-bridge";
 import { releaseJudgmentBatches } from "../eval/judgment-batch-bridge";
+import { type MentionablePrelude, mentionedPrelude, switchPrelude } from "../eval/mentionable-preludes";
 import type { EvalPreludeDefinition } from "../eval/preludes";
 import { livePythonKernelsOwnedBy, type PythonResult } from "../eval/py/executor";
 import { PythonMemoryGuard } from "../eval/py/memory-guard";
@@ -568,6 +569,7 @@ import {
 } from "./session-advisors";
 import type { SessionContext, TranscriptSessionContextOptions } from "./session-context";
 import { buildSessionContext, getRestorableSessionModels, isTranscriptEntry } from "./session-context";
+import { SHAKE_DELTA_TYPE } from "./shake-delta";
 import {
 	type CacheBridgeEstimate,
 	type CacheBridgeOutcome,
@@ -578,6 +580,7 @@ import {
 	observedPromptCacheTier,
 	type PromptCacheChange,
 	type PromptCacheEntry,
+	promptCacheTtlMs,
 	promptTokensOf,
 	resolvePromptCacheTier,
 } from "./cache-warmer";
@@ -585,6 +588,7 @@ import { type ObservedPromptCacheEntry, promptCacheStatus } from "./prompt-cache
 import { PromptFollowUps } from "./prompt-follow-ups";
 import type { PromptCacheStatus } from "../modes/view-model/status-line/host";
 import { isUserRequestEntry, transcriptEntryMessage, userTurnDraft } from "./transcript/transcript-entry";
+import { titleTextFromSkillPrompt } from "./transcript/skill-title-input";
 import { anonymizeSessionTranscripts } from "./session-anonymizer";
 import {
 	formatSessionDumpText,
@@ -614,7 +618,7 @@ import {
 	type SpotlightRanker,
 } from "./compaction";
 import { spotlightSessionAccess } from "../spotlight/access";
-import type { IdleCompactionTrigger } from "./transcript/idle-compaction-marker";
+import type { IdleCompactionTrigger } from "./compaction/labels";
 import {
 	COMPACTION_CHECK_NONE,
 	createCodexCompactionContext as createMaintenanceCodexCompactionContext,
@@ -971,7 +975,7 @@ function scanBranchPromptCache(scan: BranchPromptCacheScan): void {
 			continue;
 		}
 		const observation = scan.observation;
-		if (entry.type === "compaction") {
+		if (entry.type === "compaction" || (entry.type === "custom" && entry.customType === SHAKE_DELTA_TYPE)) {
 			if (observation) observation.compacted = true;
 			continue;
 		}
@@ -1225,7 +1229,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** Entries of tools mounted as bash commands; empty when none are mounted. */
 	getToolCommandEntries: () => Array<{ name: string; summary: string }>;
 	readonly yieldQueue: YieldQueue;
-	/** The subagent's final reminder treats an accepted incremental yield as terminal. Home-thread only. */
+	/** Set while the final yield reminder is outstanding: an accepted incremental yield is terminal. Home-thread only. */
 	forcedFinalYield = false;
 	editStore?: EditStore;
 
@@ -3090,6 +3094,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			}
 			this.#loopGuards.recordTurn(messages, context);
 			await this.#prewalk.advanceAtTurnEnd(messages, context);
+			// A tool loop reaches neither a new prompt nor a scheduled continuation, where a fallback's
+			// primary is otherwise restored once its cooldown ends. So check where a tool batch leads into
+			// a new turn: mid-run maintenance below then fits the history to the restored window before
+			// that turn's request. Not when the next request continues this turn (after a `pause_turn`
+			// reply, a cut-off reply), nor during an open retry saga, as for an automatic-retry
+			// continuation. An abort cancels the check's wait and leaves the model as it is.
+			if (context?.willContinue && !context.continuesTurn && !this.#recovery.isRetrying) {
+				await this.#recovery.maybeRestoreRetryFallbackPrimary(signal);
+			}
 			if (context?.willContinue) this.#steerAnthropicWrapUp();
 			await this.#advisors.onPrimaryTurnEnd(messages, context?.willContinue, signal);
 			await this.#maintenance.maintainContextMidRun(messages, signal, context);
@@ -3289,6 +3302,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			setActiveToolNames: config.setActiveToolNames,
 			baseSystemPrompt: this.agent.state.systemPrompt,
 			systemPromptSources: config.systemPromptSources,
+			systemPromptToolCatalog: config.systemPromptToolCatalog,
 			skills: config.skills,
 			explicitSkills: config.explicitSkills,
 			skillWarnings: config.skillWarnings,
@@ -3729,7 +3743,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			resetAdvisorRuntimes: (reason, options) => this.#advisors.resetAllRuntimes(reason, options),
 			rebaseAdvisorPrefix: reason => this.#advisors.rebaseDeliveredPrefixes(reason),
 			rebaseAfterCompaction: () => this.#stats.rebaseAfterCompaction(),
-			recordAnchoredHistoryRewrite: tokensRemoved => this.#stats.recordAnchoredHistoryRewrite(tokensRemoved),
+			shakeAnchorSnapshot: (assistant, tokensRemoved) => this.#stats.shakeAnchorSnapshot(assistant, tokensRemoved),
 			getContextBreakdown: options => this.getContextBreakdown(options),
 			getContextUsage: options => this.getContextUsage(options),
 			getPromptCacheStatus: nowMs => this.getPromptCacheStatus(nowMs),
@@ -6673,7 +6687,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// for retries; the primary can still be restored on the next user
 			// prompt or after the saga terminates.
 			const isAutomaticRetry = request.options.source === "automatic-retry";
-			const reverted = isAutomaticRetry ? false : await this.#recovery.maybeRestoreRetryFallbackPrimary();
+			let reverted = false;
+			if (!isAutomaticRetry) {
+				try {
+					reverted = await this.#recovery.maybeRestoreRetryFallbackPrimary(signal);
+				} catch (error) {
+					// The abort that cancelled the primary's key lookup ends this continuation quietly.
+					if (!signal.aborted) throw error;
+				}
+			}
 			if (signal.aborted || this.#isDisposed || this.#abortInProgress) {
 				return { status: "skipped", reason: "post-restore-unavailable" };
 			}
@@ -7470,7 +7492,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		for (let index = 0; index < armMessages.length; index++) {
 			if (current[index] !== armMessages[index]) return { kind: "history" };
 		}
-		// Shake, prune and image drops rewrite content under the same identity.
+		// In-place pruning can change content under the same identity.
 		if (historyRevision(current, armMessages.length) !== armRevision) return { kind: "history" };
 		return undefined;
 	}
@@ -7498,7 +7520,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			return memo.shape;
 		}
 		const shape: PromptCacheShape = {
-			model: model ? `${model.provider}/${model.id}` : "",
+			model: model ? formatModelStringWithRouting(model) : "",
 			modelName: model?.name ?? "no model",
 			thinkingLevel,
 			// The specs as the wire carries them: a refreshed MCP tool keeps its name.
@@ -7520,8 +7542,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	/**
 	 * What the next request finds in the prompt cache at `nowMs`. Undefined
-	 * without a warmer (side sessions), a reply that used the cache, or a
-	 * declared lifetime for the entry's tier on a provider that expires entries.
+	 * without a warmer (side sessions) or a reply that used the cache.
 	 * `nextTokens` is the next request's context size when the caller already
 	 * counted it (the status line); otherwise it is counted here.
 	 */
@@ -7577,7 +7598,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const tier =
 			observedPromptCacheTier(reply.usage) ?? requestedTier ?? resolvePromptCacheTier(model, undefined, isOAuth);
 		if (tier === undefined) return undefined;
-		const seconds = model.promptCache?.[tier];
 		const current = this.model;
 		let change: ObservedPromptCacheEntry["change"];
 		if (current?.provider !== model.provider || current.id !== model.id) {
@@ -7594,7 +7614,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			model,
 			tier,
 			touchedAt: Math.max(reply.timestamp, observed.warmedAt),
-			ttlMs: seconds === undefined ? undefined : seconds * 1000,
+			ttlMs: promptCacheTtlMs(model, tier),
 			change,
 			refreshMissed: observed.refreshMissed,
 			promptTokens: promptTokensOf(reply.usage),
@@ -8988,6 +9008,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#tools.captureInitialToolSignature();
 	}
 
+	/** Rebuilds the base prompt when a settings change reshaped a tool its catalog renders. */
+	refreshToolCatalog(): Promise<void> {
+		return this.#tools.refreshToolCatalog();
+	}
+
 	/** Updates source provenance when a live registry entry is replaced or restored. */
 	setToolBuiltIn(name: string, builtIn: boolean): void {
 		this.#tools.setToolBuiltIn(name, builtIn);
@@ -9330,12 +9355,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	get compactionSpeculation(): "idle" | "running" | "armed" {
 		return this.#maintenance.speculationState;
 	}
-	/** Strip image content from the current branch and persist the rewrite. */
+	/** Omit the current branch's images from model requests without removing them from the transcript. */
 	dropImages(): Promise<{ removed: number; tokensFreed: number }> {
 		return this.#maintenance.dropImages();
 	}
 
-	/** Reduce stored context with the selected shake strategy. */
+	/** Reduce the model context on the current branch while keeping the original messages visible. */
 	shake(mode: ShakeMode, opts: SessionShakeOptions = {}): Promise<ShakeResult> {
 		return this.#inLogContext(() => this.#maintenance.shake(mode, opts));
 	}
@@ -10425,10 +10450,20 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return parts;
 	}
 
-	#authorizeModels(rich: RichText, sessionId: string): readonly RichTextPart[] {
+	/**
+	 * Register the user's model mentions as task agents and switch on the eval preludes they mention
+	 * (`help://eval/computer`); a mention this session cannot honor goes back to plain text.
+	 */
+	#authorizeMentions(rich: RichText, sessionId: string): readonly RichTextPart[] {
 		return flattenRichText(rich).map(part => {
 			if (typeof part === "string") return part;
-			if (part.type === "paste") return { ...part, content: this.#authorizeModels(part.content, sessionId) };
+			if (part.type === "paste") return { ...part, content: this.#authorizeMentions(part.content, sessionId) };
+			if (part.type === "mention") {
+				const prelude = mentionedPrelude(part.url);
+				return !prelude || (sessionId === this.sessionId && this.#switchOnMentionedPrelude(prelude))
+					? part
+					: part.url;
+			}
 			if (part.type !== "model") return part;
 			const mention = sessionId === this.sessionId ? this.#modelMentions.register(part.selector) : undefined;
 			return mention
@@ -10437,11 +10472,22 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		});
 	}
 
+	/** Switch `prelude` on for this session, telling the user when that changed it or could not. */
+	#switchOnMentionedPrelude(prelude: MentionablePrelude): boolean {
+		if (this.getEvalPreludes().some(definition => definition.name === prelude.name)) return true;
+		if (!switchPrelude(this, prelude, true)) {
+			this.emitNotice("warning", `${prelude.label} is unavailable in this session.`);
+			return false;
+		}
+		this.emitNotice("info", `${prelude.label} enabled for this session.`);
+		return true;
+	}
+
 	async #prepareUserInput(
 		text: string,
 		document: RichText | undefined,
 		user: boolean,
-		options?: { deferModels?: boolean; images?: readonly ImageContent[] },
+		options?: { deferMentions?: boolean; images?: readonly ImageContent[] },
 	) {
 		const sessionId = this.sessionId;
 		let parts = user ? this.#parseUserAtoms(document ?? text) : flattenRichText(document ?? text);
@@ -10455,11 +10501,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 		const obfuscator = this.#obfuscator;
 		if (obfuscator?.obfuscates()) parts = obfuscateRichText(parts, obfuscator);
-		if (user && !options?.deferModels) parts = this.#authorizeModels(parts, sessionId);
+		if (user && !options?.deferMentions) parts = this.#authorizeMentions(parts, sessionId);
 		const hasRichText = document !== undefined || parts.some(part => typeof part !== "string");
 		let richText: readonly RichTextPart[] | undefined = hasRichText ? parts : undefined;
 		let imageRefs: number[] | undefined;
-		if (user && !options?.deferModels && sessionId === this.sessionId) {
+		if (user && !options?.deferMentions && sessionId === this.sessionId) {
 			const bound = this.#atomRefs.bindSubmission(richText, options?.images);
 			richText = bound.richText;
 			imageRefs = bound.imageRefs;
@@ -11131,6 +11177,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			(!this.#isDisposed || alreadyDisposing) &&
 			!signal?.aborted;
 		const cancelled = { toolCommandDelivery: { catalog: false, routes: false }, commit: () => undefined };
+		// Memory recall searches what the user typed; a skill prompt's text is mostly the injected skill body.
+		const recallText = (message.role === "custom" && titleTextFromSkillPrompt(message)) || prompt;
 		const laps = new Laps();
 		if (this.hasPendingDeferredExtensions) await this.loadDeferredExtensions();
 		laps.lap("extensionsMs");
@@ -11152,7 +11200,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			laps.lap("memoryMs");
 			if (!isCurrent()) return cancelled;
 			const sourceBase = this.#tools.baseSystemPrompt;
-			const basePreparation = await this.#tools.buildSystemPromptForAgentStart(prompt, isCurrent, signal);
+			const basePreparation = await this.#tools.buildSystemPromptForAgentStart(recallText, isCurrent, signal);
 			laps.lap("systemPromptMs");
 			if (!isCurrent()) return cancelled;
 			const result = await this.#extensionRunner?.emitBeforeAgentStart(prompt, images, basePreparation.systemPrompt);
@@ -11260,7 +11308,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#promptSetupAbortController = setupAbort;
 		try {
 			options?.onPromptAdmitted?.();
-			await this.#recovery.maybeRestoreRetryFallbackPrimary();
+			await this.#recovery.maybeRestoreRetryFallbackPrimary(setupAbort.signal);
 			// Auto-prewalk: return from the previous task's handoff before the usage preflight checks the model,
 			// then judge this task alongside the rest of setup; the decision is applied right before dispatch.
 			// When `escalate` can move the task to its planner, that settles first, so setup runs on the planner.
@@ -12201,7 +12249,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#advisors.autoResumeSuppressed = false;
 			const timestamp = Date.now();
 			for (const item of released) {
-				const authorized = item.richText && this.#authorizeModels(item.richText, this.sessionId);
+				const authorized = item.richText && this.#authorizeMentions(item.richText, this.sessionId);
 				const bound = this.#atomRefs.bindSubmission(authorized, item.images);
 				const rich = bound.richText;
 				const text = rich ? richTextToLlmText(rich, { obfuscator: this.#obfuscator }) : item.modelText;
@@ -12228,7 +12276,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			const images = typeof draft === "string" ? undefined : draft.images;
 			const templated = expandPromptTemplate(text, [...this.#promptTemplates]);
 			const source = typeof draft === "string" || templated !== text ? undefined : draft.richText;
-			const input = await this.#prepareUserInput(templated, source, true, { deferModels: true });
+			const input = await this.#prepareUserInput(templated, source, true, { deferMentions: true });
 			const normalized = await this.#normalizeImagesForModel(images);
 			if (sessionId !== this.sessionId) throw new PromptDroppedError();
 			return {
@@ -14690,6 +14738,37 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/**
+	 * Branch a copy of assistant message `entryId` cut after its content part `keepPart` off the message's
+	 * parent, followed by the recorded results of the tool calls it keeps; returns the new leaf.
+	 */
+	#appendCutCopy(entryId: string, message: AssistantMessage, keepPart: number): string {
+		// The recorded results of the message's calls, in session order.
+		const path = this.sessionManager.getBranch(this.#resolveCutLeaf(entryId));
+		const results = new Map<string, ToolResultMessage>();
+		for (const entry of path.slice(path.findIndex(item => item.id === entryId) + 1)) {
+			if (entry.type === "message" && entry.message.role === "toolResult")
+				results.set(entry.message.toolCallId, entry.message);
+		}
+		// A kept call never goes without its result: one that has none is left out.
+		const content = message.content
+			.slice(0, keepPart + 1)
+			.filter(part => part.type !== "toolCall" || results.has(part.id));
+		const { errorMessage: _, ...rest } = message;
+		let leafId = this.sessionManager.appendMessageToBranch(
+			{ ...rest, content, stopReason: content.at(-1)?.type === "toolCall" ? "toolUse" : "stop" },
+			this.sessionManager.getEntry(entryId)!.parentId,
+			{ preserveActiveLeaf: false },
+		);
+		for (const part of content) {
+			if (part.type !== "toolCall") continue;
+			leafId = this.sessionManager.appendMessageToBranch(results.get(part.id)!, leafId, {
+				preserveActiveLeaf: false,
+			});
+		}
+		return leafId;
+	}
+
+	/**
 	 * The last entry a cut at `entryId` keeps ({@link fork}, {@link navigateTree} onto a
 	 * non-user entry): `entryId`, extended through the recorded tool results that answer the
 	 * assistant tool-call batch it sits in, so a cut never ends on tool calls whose results
@@ -15298,6 +15377,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	#isTerminalYieldToolResult(event: { toolName: string; isError?: boolean; result?: { details?: unknown } }): boolean {
 		if (event.toolName !== "yield" || event.isError) return false;
+		// The final reminder is outstanding: a section must end the run, or a pinned `toolChoice` repeats it.
+		if (this.forcedFinalYield) return true;
 		const details = event.result?.details;
 		if (!details || typeof details !== "object") return true;
 		const record = details as Record<string, unknown>;
@@ -17307,6 +17388,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			 */
 			reanswerAskResult?: AgentToolResult<AskToolDetails>;
 			/**
+			 * With an assistant message as `targetId`: keep it only up to and including its content part
+			 * `keepPart`. The leaf moves onto a new branch holding that cut copy of the message and the
+			 * recorded results of the tool calls it keeps; the original stays as a branch.
+			 */
+			keepPart?: number;
+			/**
 			 * Refuse with {@link SessionBusyError} when work started while the hooks
 			 * or the branch summary were awaited, before any tree change is made.
 			 */
@@ -17329,8 +17416,17 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			targetEntry.message.role === "toolResult" &&
 			targetEntry.message.toolName === "ask";
 		const targetIsUserRequest = isTranscriptEntry(targetEntry) && isUserRequestEntry(targetEntry);
-		// Where a non-user pick lands: through the recorded results of its tool-call batch.
-		const landingId = targetIsUserRequest ? targetId : this.#resolveCutLeaf(targetId);
+		const cutMessage =
+			options.keepPart !== undefined && targetEntry.type === "message" && targetEntry.message.role === "assistant"
+				? targetEntry.message
+				: undefined;
+		// Where a non-user pick lands: through the recorded results of its tool-call batch; a cut copy of an
+		// assistant message branches off its parent.
+		const landingId = targetIsUserRequest
+			? targetId
+			: cutMessage
+				? (targetEntry.parentId ?? targetId)
+				: this.#resolveCutLeaf(targetId);
 
 		// No-op if already at target — except for a user request, which always
 		// rewinds PAST itself (leaf → parent, text → editor), so a leaf user
@@ -17548,6 +17644,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				preserveActiveLeaf: false,
 			});
 			isAskReanswerCompletion = true;
+		} else if (cutMessage) {
+			newLeafId = this.#appendCutCopy(targetId, cutMessage, options.keepPart!);
 		} else {
 			// Anything else (assistant/tool messages, notices, an agent/autoload skill-prompt
 			// injection): keep the selected node on the active branch. Injected skill prompts

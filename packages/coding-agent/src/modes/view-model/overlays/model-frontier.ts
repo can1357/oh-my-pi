@@ -5,7 +5,7 @@
  * family, blended list price, intelligence and speed, and the roles each model holds.
  */
 import { getEffectiveTokenCost } from "@oh-my-pi/pi-catalog/models";
-import { billingVariantPlain, routingVariantPlain } from "@oh-my-pi/pi-catalog/compat/taxonomy";
+import { billingVariantPlain, frontierMarkerPlain, routingVariantPlain } from "@oh-my-pi/pi-catalog/compat/taxonomy";
 import {
 	bareModelId,
 	buildModelProviderPriorityRank,
@@ -104,7 +104,7 @@ const REGIONS: Readonly<Record<string, true>> = {
 	ca: true,
 	"us-gov": true,
 };
-/** Version tails that do not change the model: Bedrock's `-v1:0` and Vertex's `@default` / `@20250514`. */
+/** Version tails that do not change the model: Bedrock's `-v1:0`, Vertex's `@default` / `@20250514`. */
 const VERSION_TAIL = /(?:-v\d+:\d+|@[\w.-]+)$/;
 /** Colon tags naming a route of the same model: `:0`, `:cloud`, OpenRouter's `:batch`, `:nitro`. */
 const COLON_TAG = /:(?:\d+|cloud|latest|batch|exacto|nitro|floor|online|extended|beta|thinking)$/;
@@ -135,7 +135,10 @@ function modelStem(item: ModelBrowserItem): { stem: string; variant: boolean } {
 	}
 	// Bedrock's `deepseek.r1` names the model after the vendor: `deepseek-r1`, as everyone else writes it.
 	if (vendor && !REGIONS[vendor] && !stem.startsWith(vendor) && !/^[a-z]{3}/.test(stem)) stem = `${vendor}-${stem}`;
-	stem = stem.replace(VERSION_TAIL, "").replace(COLON_TAG, "").replace(/:/g, "-");
+	stem = stem.replace(VERSION_TAIL, "");
+	// Frontier-fold markers (`:tee`, `-TEE`, `-maas`) name a route of the model the catalog already scores the row as.
+	stem = frontierMarkerPlain(stem) ?? stem;
+	stem = stem.replace(COLON_TAG, "").replace(/:/g, "-");
 	for (;;) {
 		let plain = stem.replace(SNAPSHOT_TAIL, "");
 		if (plain === stem) {

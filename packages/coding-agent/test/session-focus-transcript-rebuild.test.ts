@@ -518,7 +518,7 @@ describe("live Cursor focus recovery without another delta", () => {
 		];
 		const main = makeSession(messages, true);
 		const { ctx, focus } = createFixture(main, makeSession([user("WORKER_PROMPT", 2)], false));
-		await using ui = await nativeShell(ctx.shell);
+		await using ui = await nativeShell(ctx.shell, { features: ["inline"] });
 		await ctx.renderInitialMessages();
 		const stable = ctx.shell.transcript.blocks();
 		const inline = ui.surface().id;
@@ -727,7 +727,7 @@ describe("live Cursor focus recovery without another delta", () => {
 		const { ctx, focus } = createFixture(main, makeSession([user("WORKER_PROMPT", 2)], false), {
 			smoothStreaming: false,
 		});
-		await using ui = await nativeShell(ctx.shell);
+		await using ui = await nativeShell(ctx.shell, { features: ["inline"] });
 		await ctx.renderInitialMessages();
 		const first = ctx.shell.transcript.blocks()[0];
 		const inline = ui.surface().id;
