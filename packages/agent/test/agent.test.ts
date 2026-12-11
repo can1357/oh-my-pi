@@ -1533,7 +1533,10 @@ describe("Agent", () => {
 					},
 				},
 			);
-			agent.prepareQueuedMessages = preparing.wait;
+			agent.prepareQueuedMessages = async () => {
+				await preparing.wait();
+				return undefined;
+			};
 			const events = record(agent);
 			const firstRun = agent.prompt("first");
 			await opened.promise;

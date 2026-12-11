@@ -4449,7 +4449,12 @@ describe("tool starts owned by a refused run", () => {
 	);
 
 	for (const boundary of ["work", "stop"] as const) {
-		it.each([...refusals, ...refusalDisplayRows().slice(1)])(
+		it.each([
+			...refusals,
+			...refusalDisplayRows()
+				.slice(1)
+				.map(([label, refusal, text]): [string, unknown, string] => [label, refusal, text]),
+		])(
 			`discards produced ${boundary} asides returned with %s without committing or starting thunks`,
 			async (_, refusal, text) => {
 				const runRefusal = owner();
@@ -4569,7 +4574,8 @@ describe("tool starts owned by a refused run", () => {
 						return [aside];
 					},
 				});
-				const deadlineTimer = timers.mock.results[0]?.value;
+				const deadlineResult = timers.mock.results[0];
+				const deadlineTimer = deadlineResult?.type === "return" ? deadlineResult.value : undefined;
 				const outcome = settleOutcome(Array.fromAsync(loop.stream));
 				try {
 					await draining.entered;

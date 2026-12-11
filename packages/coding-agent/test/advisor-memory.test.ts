@@ -3066,6 +3066,7 @@ describe("compaction refusal settlement and display", () => {
 					if (lane === "speculative") {
 						const maintenance = captured.maintenance;
 						if (!maintenance) throw new Error("Expected the real session maintenance");
+						if (model.contextWindow === null) throw new Error("Expected the model context window");
 						maintenance.maybeStartSpeculativeCompaction(19_000, model.contextWindow);
 						const completion = maintenance.speculationCompletion();
 						expect(completion, "Expected speculative compaction to start").toBeDefined();
