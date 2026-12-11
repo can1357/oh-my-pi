@@ -2617,6 +2617,13 @@ export class ModelRegistry {
 		);
 	}
 
+	#descriptorBaseUrlApis(providerId: string): readonly Api[] | undefined {
+		return (
+			this.#runtimeProviderOverrides.get(providerId)?.baseUrlApis ??
+			this.#providerOverrides.get(providerId)?.baseUrlApis
+		);
+	}
+
 	/**
 	 * Credential-less cache namespace. Wrong for credential-scoped providers
 	 * (`isCredentialScopedModelCacheProvider`), whose discovery writes hash the
@@ -4179,6 +4186,7 @@ export class ModelRegistry {
 		const discoveryConfig = {
 			apiKey: isDiscoveryBearerApiKey(apiKey) ? apiKey : undefined,
 			baseUrl: this.#descriptorBaseUrl(descriptor.providerId),
+			baseUrlApis: this.#descriptorBaseUrlApis(descriptor.providerId),
 			fetch: this.#fetch,
 			region: identity?.region,
 			inferenceRegion: identity?.inferenceRegion,
