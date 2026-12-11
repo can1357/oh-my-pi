@@ -12,6 +12,7 @@ import type {
 	Model,
 	OpenAICompat,
 	ProviderSessionState,
+	ReasoningSummary,
 	ServiceTier,
 	StreamFunction,
 	StreamOptions,
@@ -157,7 +158,7 @@ export interface OpenAIResponsesOptions extends StreamOptions {
 	 */
 	preferWebsockets?: boolean;
 	reasoning?: `${Effort}`;
-	reasoningSummary?: "auto" | "detailed" | "concise" | null;
+	reasoningSummary?: ReasoningSummary | null;
 	serviceTier?: ServiceTier;
 	textVerbosity?: "low" | "medium" | "high";
 	toolChoice?: ToolChoice;

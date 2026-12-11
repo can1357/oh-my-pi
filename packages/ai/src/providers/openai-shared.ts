@@ -54,6 +54,7 @@ import {
 	type MessageAttribution,
 	type Model,
 	type ProviderInputTransformation,
+	type ReasoningSummary,
 	OPENAI_MAX_OUTPUT_TOKENS,
 	getPremiumServiceTierRequests,
 	parseServiceTier,
@@ -4990,7 +4991,7 @@ export function applyCommonResponsesSamplingParams<P extends CommonResponsesPara
 
 type ReasoningOptions = {
 	reasoning?: string;
-	reasoningSummary?: "auto" | "detailed" | "concise" | null;
+	reasoningSummary?: ReasoningSummary | null;
 	disableReasoning?: boolean;
 	toolChoice?: unknown;
 };
@@ -5002,8 +5003,8 @@ type ReasoningOptions = {
  */
 export function resolveReasoningSummaryOption(
 	model: Model<"openai-responses" | "azure-openai-responses" | "openai-codex-responses">,
-	options: { reasoning?: string; reasoningSummary?: "auto" | "detailed" | "concise" | null } | undefined,
-): "auto" | "detailed" | "concise" | null | undefined {
+	options: { reasoning?: string; reasoningSummary?: ReasoningSummary | null } | undefined,
+): ReasoningSummary | null | undefined {
 	if (model.compat.supportsReasoningSummary) {
 		if (options?.reasoningSummary !== undefined) return options.reasoningSummary;
 		return options?.reasoning === undefined ? undefined : model.compat.reasoningSummaryDefault;
@@ -5012,7 +5013,7 @@ export function resolveReasoningSummaryOption(
 }
 
 export interface ApplyResponsesCompatPolicyOptions {
-	reasoningSummary?: "auto" | "detailed" | "concise" | null;
+	reasoningSummary?: ReasoningSummary | null;
 	mapEffort?: (effort: string) => string;
 	/**
 	 * Suppress native reasoning by sending `reasoning.effort: "none"` — the only
@@ -5059,27 +5060,18 @@ export function applyResponsesCompatPolicy<P extends ResponseCreateParamsStreami
 		return;
 	}
 
-	if (reasoning.requestedEffort !== undefined || options?.reasoningSummary !== undefined) {
-		if (reasoning.omitReasoningEffort) {
-			if (options?.reasoningSummary !== undefined && options.reasoningSummary !== null) {
-				type ReasoningParam = NonNullable<ResponseCreateParamsStreaming["reasoning"]>;
-				params.reasoning = { summary: options.reasoningSummary || "auto" } as P["reasoning"] & ReasoningParam;
-			}
-			return;
-		}
-
-		const requested = reasoning.requestedEffort ?? "medium";
-		const wireEffort = reasoning.wireEffort ?? options?.mapEffort?.(requested) ?? requested;
-		type ReasoningParam = NonNullable<ResponseCreateParamsStreaming["reasoning"]>;
-		const reasoningParams: ReasoningParam = {
-			effort: wireEffort as ReasoningParam["effort"],
-		};
-		if (options?.reasoningSummary !== null) {
-			reasoningParams.summary = options?.reasoningSummary || "auto";
-		}
-		params.reasoning = reasoningParams as P["reasoning"];
+	type ReasoningParam = NonNullable<ResponseCreateParamsStreaming["reasoning"]>;
+	const summary = options?.reasoningSummary;
+	const requested = reasoning.requestedEffort;
+	if (requested === undefined || reasoning.omitReasoningEffort) {
+		// No effort on the wire: a summary level goes alone so the host keeps its default effort.
+		if (summary) params.reasoning = { summary } as P["reasoning"] & ReasoningParam;
 		return;
 	}
+	const wireEffort = reasoning.wireEffort ?? options?.mapEffort?.(requested) ?? requested;
+	const reasoningParams: ReasoningParam = { effort: wireEffort as ReasoningParam["effort"] };
+	if (summary !== null) reasoningParams.summary = summary ?? "auto";
+	params.reasoning = reasoningParams as P["reasoning"];
 }
 
 /**

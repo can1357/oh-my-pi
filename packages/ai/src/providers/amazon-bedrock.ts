@@ -26,6 +26,7 @@ import type {
 	CacheRetention,
 	Context,
 	Model,
+	ReasoningSummary,
 	RedactedThinkingContent,
 	StopReason,
 	StreamFunction,
@@ -119,9 +120,6 @@ export function bedrockStreamExceptionStatus(code: string): number {
 
 export type BedrockThinkingDisplay = "summarized" | "omitted";
 
-/** Converse `reasoning.summary` levels for models that expose reasoning summaries. */
-export type BedrockReasoningSummary = "auto" | "concise" | "detailed";
-
 /** Bedrock guardrail trace verbosity, mirrors the Converse `guardrailConfig.trace` values. */
 export type BedrockGuardrailTrace = "enabled" | "disabled" | "enabled_full";
 
@@ -165,7 +163,7 @@ export interface BedrockOptions extends StreamOptions {
 	 * Controls `reasoning.summary` for models that support it (e.g. Amazon Ergo).
 	 * `null` suppresses the field; otherwise the catalog default (`"auto"`) applies.
 	 */
-	reasoningSummary?: BedrockReasoningSummary | null;
+	reasoningSummary?: ReasoningSummary | null;
 	/**
 	 * Per-request Bedrock invocation-log tags. Merged over `model.requestMetadata`
 	 * (per-call entries win on key collision). AWS caps the result at 16 entries;
@@ -1812,7 +1810,7 @@ function buildAdditionalModelRequestFields(
 		// `supportsReasoningSummary` (Amazon Ergo) also take `reasoning.summary`;
 		// without it Ergo returns only encrypted reasoning.
 		const level = requireSupportedEffort(model, reasoning);
-		const result: { reasoning: { effort: string; summary?: BedrockReasoningSummary } } = {
+		const result: { reasoning: { effort: string; summary?: ReasoningSummary } } = {
 			reasoning: { effort: model.thinking?.effortMap?.[level] ?? level },
 		};
 		const summary =

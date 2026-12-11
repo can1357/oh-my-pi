@@ -949,6 +949,9 @@ export interface LiveSteerClaim {
 	reject(): void;
 }
 
+/** Reasoning summary detail level (Responses/Converse `reasoning.summary`); provider options use `null` to suppress it. */
+export type ReasoningSummary = "auto" | "concise" | "detailed";
+
 // Unified options with reasoning passed to streamSimple() and completeSimple()
 export interface SimpleStreamOptions extends Omit<StreamOptions, "apiKey"> {
 	/**
@@ -977,6 +980,8 @@ export interface SimpleStreamOptions extends Omit<StreamOptions, "apiKey"> {
 	 * Useful when the UI hides thinking blocks anyway and the summary is wasted bandwidth.
 	 */
 	hideThinkingSummary?: boolean;
+	/** Request a visible reasoning summary at this level, with or without an effort; `hideThinkingSummary` wins. */
+	reasoningSummary?: ReasoningSummary;
 	/**
 	 * Show the progress updates a model writes between tool calls instead of
 	 * reasoning summaries, where it writes them (Anthropic `thinking.display:

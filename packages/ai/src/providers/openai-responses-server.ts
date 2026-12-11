@@ -10,7 +10,7 @@
  */
 
 import { type } from "@oh-my-pi/omptype";
-import { isRecord, logger, structuredCloneJSON } from "@oh-my-pi/pi-utils";
+import { isRecord, structuredCloneJSON } from "@oh-my-pi/pi-utils";
 import {
 	isOpenAIReasoningEffort,
 	isOpenAIServiceTier,
@@ -143,11 +143,6 @@ function makeFuncCallId(): string {
 function makeCustomCallId(): string {
 	return `ctc_${uuidNoDashes()}`;
 }
-
-// ─── once-only warnings ─────────────────────────────────────────────────────
-// Module-scoped so we don't spam logs once per turn.
-
-let warnedReasoningSummaryLevel = false;
 
 // ─── inbound parser helpers ─────────────────────────────────────────────────
 
@@ -594,26 +589,15 @@ export function parseRequest(body: unknown, headers?: Headers): ParsedRequest {
 	}
 	const toolChoice = mapToolChoice(data.tool_choice as ParsedToolChoice | undefined);
 	if (toolChoice !== undefined) options.toolChoice = toolChoice;
-	if (data.reasoning?.effort && isOpenAIReasoningEffort(data.reasoning.effort)) {
-		options.reasoning = data.reasoning.effort;
+	const effort = data.reasoning?.effort;
+	if (effort === "none" || effort === "off") {
+		options.forceReasoningOff = true;
+	} else if (isOpenAIReasoningEffort(effort)) {
+		options.reasoning = effort;
 	}
-	// OpenAI summary: `none` → suppress; `auto`/`concise`/`detailed` → request
-	// visible summary. pi-ai has no per-level plumbing — log once and let the
-	// provider default kick in.
-	if (data.reasoning?.summary === "none") {
-		options.hideThinkingSummary = true;
-	} else if (
-		data.reasoning?.summary === "auto" ||
-		data.reasoning?.summary === "concise" ||
-		data.reasoning?.summary === "detailed"
-	) {
-		if (!warnedReasoningSummaryLevel) {
-			warnedReasoningSummaryLevel = true;
-			logger.debug("openai-responses-server: reasoning.summary level not differentiated", {
-				level: data.reasoning.summary,
-			});
-		}
-	}
+	const summary = data.reasoning?.summary;
+	if (summary === "none") options.hideThinkingSummary = true;
+	else if (summary != null) options.reasoningSummary = summary;
 	if (data.service_tier !== undefined && isOpenAIServiceTier(data.service_tier)) {
 		options.serviceTier = data.service_tier;
 	}

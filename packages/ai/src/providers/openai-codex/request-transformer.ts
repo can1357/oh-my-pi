@@ -1,7 +1,7 @@
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { minimumSupportedEffort, requireSupportedEffort } from "@oh-my-pi/pi-catalog/model-thinking";
 import { $env } from "@oh-my-pi/pi-utils";
-import type { Model } from "../../types";
+import type { Model, ReasoningSummary } from "../../types";
 import { stripOpenAIResponsesInternalMetadataForReplay } from "../../utils";
 import {
 	mapOpenAIReasoningEffort,
@@ -29,7 +29,7 @@ const EFFORT_BY_NAME: Record<CodexCallerEffort, Effort> = {
 
 export interface ReasoningConfig {
 	effort: "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "disabled";
-	summary?: "auto" | "concise" | "detailed";
+	summary?: ReasoningSummary;
 	context?: CodexReasoningContext;
 	/** Pro reasoning serving mode (gpt-5.6+ catalog pro aliases). */
 	mode?: "pro";
@@ -556,12 +556,15 @@ export async function transformRequestBody(
 		applyCodexResponsesLiteShape(body);
 	}
 
-	if (options.reasoningOff || options.reasoningEffort !== undefined || responsesLite) {
+	const summary = model.compat.supportsReasoningSummary ? options.reasoningSummary : undefined;
+	if (options.reasoningOff || options.reasoningEffort !== undefined || summary || responsesLite) {
 		const reasoningConfig: Partial<ReasoningConfig> = options.reasoningOff
 			? { effort: "none" }
 			: options.reasoningEffort !== undefined
 				? getReasoningConfig(model, options.reasoningEffort, options)
-				: {};
+				: summary
+					? { summary }
+					: {};
 		body.reasoning = {
 			...body.reasoning,
 			...reasoningConfig,

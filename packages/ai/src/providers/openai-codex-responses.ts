@@ -38,6 +38,7 @@ import type {
 	Model,
 	ProviderSessionState,
 	RawSseEvent,
+	ReasoningSummary,
 	ServiceTier,
 	StreamFunction,
 	StreamOptions,
@@ -200,7 +201,7 @@ export interface OpenAICodexResponsesOptions extends StreamOptions {
 	 * `none-effort`, else the model's lowest supported effort.
 	 */
 	disableReasoning?: boolean;
-	reasoningSummary?: "auto" | "concise" | "detailed" | null;
+	reasoningSummary?: ReasoningSummary | null;
 	/** Explicit `reasoning.context` replay scope. Omitted by default so Codex applies its native request policy. */
 	reasoningContext?: CodexReasoningContext;
 	textVerbosity?: "low" | "medium" | "high";

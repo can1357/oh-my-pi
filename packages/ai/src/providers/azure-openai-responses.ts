@@ -5,6 +5,7 @@ import type {
 	AssistantMessage,
 	Context,
 	Model,
+	ReasoningSummary,
 	ServiceTier,
 	StreamFunction,
 	StreamOptions,
@@ -62,7 +63,7 @@ function resolveDeploymentName(model: Model<"azure-openai-responses">, options?:
 // Azure OpenAI Responses-specific options
 export interface AzureOpenAIResponsesOptions extends StreamOptions {
 	reasoning?: "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
-	reasoningSummary?: "auto" | "detailed" | "concise" | null;
+	reasoningSummary?: ReasoningSummary | null;
 	azureApiVersion?: string;
 	azureResourceName?: string;
 	azureBaseUrl?: string;

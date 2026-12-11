@@ -4,6 +4,7 @@ import {
 	convertCodexResponsesMessages,
 	convertOpenAICodexResponsesTools,
 } from "@oh-my-pi/pi-ai/providers/openai-codex-responses";
+import { buildParams } from "@oh-my-pi/pi-ai/providers/openai-responses";
 import { encodeResponse, encodeStream, parseRequest } from "@oh-my-pi/pi-ai/providers/openai-responses-server";
 import { buildResponsesInput } from "@oh-my-pi/pi-ai/providers/openai-shared";
 import type { ResponseInput } from "@oh-my-pi/pi-ai/providers/openai-responses-wire";
@@ -143,6 +144,33 @@ describe("openai-responses parseRequest", () => {
 		// Only summary "none" hides thinking; `store`/`previous_response_id` are not plumbed through.
 		expect(parsed.options.hideThinkingSummary).toBeUndefined();
 		expect(parsed.options.extra).toBeUndefined();
+	});
+
+	it.each(["off", "none"])("forwards effort %s as Codex none", async effort => {
+		const { context, options } = parseRequest({ model: "gpt-6-astra", input: "hi", reasoning: { effort } });
+		const body = await buildTransformedCodexRequestBody(astra(), context, {
+			forceReasoningOff: options.forceReasoningOff,
+		});
+		expect(body.reasoning?.effort).toBe("none");
+	});
+
+	it("requests a summary without overriding the provider's default effort", async () => {
+		const { context, options } = parseRequest({ model: "gpt-6-astra", input: "hi", reasoning: { summary: "auto" } });
+		const body = await buildTransformedCodexRequestBody(astra(), context, {
+			reasoningSummary: options.reasoningSummary,
+		});
+		expect(body.reasoning).toEqual({ summary: "auto" });
+	});
+
+	it("requests a summary without forcing an effort on OpenAI Responses hosts", () => {
+		const { context, options } = parseRequest({ model: "gpt-5.2", input: "hi", reasoning: { summary: "detailed" } });
+		const { params } = buildParams(
+			responsesModel("gpt-5.2"),
+			context,
+			{ reasoningSummary: options.reasoningSummary },
+			undefined,
+		);
+		expect(params.reasoning).toEqual({ summary: "detailed" });
 	});
 
 	it("treats documented null controls as omitted and rejects null in non-nullable fields", () => {
