@@ -92,7 +92,7 @@ import { executeReadUrl, fetchReadUrl, parseReadUrlTarget, type ReadUrlEntry } f
 import { earlierCalls, type FileTouchingTool, fileOrder } from "./earlier-calls";
 import { truncateForPrompt } from "./approval";
 import { approvalDirectoryKey } from "./approval-cache";
-import { approvalTargetKey, approvalTargetNamesFile, isApprovalPublicUrl } from "./approval-targets";
+import { approvalRevKey, approvalTargetKey, approvalTargetNamesFile, isApprovalPublicUrl } from "./approval-targets";
 import { resolveArtifactSpillThreshold, resolveInlineByteCapBudget, resolveOutputMaxColumns } from "./output-meta";
 import {
 	expandPath,
@@ -915,7 +915,7 @@ interface FilesystemReadOptions {
 	sel?: string;
 	/** Marks the backing file as immutable even without a `located` URL. */
 	immutable?: boolean;
-	/** Model-facing display path when reading a temp backing file without a `located` URL. */
+	/** Model-facing path naming a temp backing file without a `located` URL in messages; hints never use it. */
 	displayPath?: string;
 	question?: string;
 	/** Model-facing path for `?q=` hints; defaults to the displayed file path. */
@@ -1563,6 +1563,18 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 		const rawRev =
 			args && typeof args === "object" && "rev" in args && typeof args.rev === "string" ? args.rev.trim() : "";
 		const withoutImageQuestion = splitImageQuestionTarget(rawPath).path;
+		if (rawRev) {
+			// Execution prefers a literal `notes:1` entry in the revision's tree, which this sync hook
+			// cannot probe; a selector-looking suffix keys both readings, so a grant covers whichever
+			// file the read opens.
+			const { path: base, sel } = splitPathAndSel(withoutImageQuestion);
+			const keys: string[] = [];
+			for (const candidate of sel === undefined ? [base] : [withoutImageQuestion, base]) {
+				const key = approvalTargetKey(this.session.cwd, candidate);
+				if (key !== undefined) keys.push(approvalRevKey(rawRev, key));
+			}
+			return keys.length > 0 ? keys : undefined;
+		}
 		const router = InternalUrlRouter.instance();
 		// Authorization must key what execution reads: an existing literal file like `notes:1` is
 		// read literally, so its grant belongs to `notes:1`, not to `notes`.
@@ -1577,7 +1589,6 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 		}
 		const key = approvalTargetKey(this.session.cwd, selectorless);
 		if (key === undefined) return undefined;
-		if (rawRev) return [`git-rev://${encodeURIComponent(rawRev)}/${key}`];
 		// A directory read lists that folder itself, so it keys as the folder grant: approving it
 		// covers the folder's own entries, and a parent folder's grant never authorizes reading a
 		// subfolder's contents.
@@ -2530,7 +2541,11 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 		const literalEntry =
 			literalRel !== "" ? await gitRev.repo.treeEntryInfo(gitRev.commitSha, literalRel, signal) : null;
 		const { path: rawBasePath, sel } = literalEntry ? { path: readPath, sel: undefined } : splitPathAndSel(readPath);
-		if (rawBasePath.includes(":") && archiveFormatFromPath(rawBasePath.split(":", 1)[0]) !== undefined) {
+		if (
+			!literalEntry &&
+			rawBasePath.includes(":") &&
+			archiveFormatFromPath(rawBasePath.split(":", 1)[0]) !== undefined
+		) {
 			throw new ToolError(`Cannot combine \`rev\` with archive paths: ${rawBasePath}`);
 		}
 		const parsedSel = parseSel(sel);
@@ -2664,8 +2679,9 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 		const spillTarget = located && parseSpillUrl(located.url) !== undefined ? located.url : undefined;
 		const contextMaxColumns = resolveOutputMaxColumns(this.session.settings);
 		const maxColumns = spillTarget ? 0 : contextMaxColumns;
-		// In-body continuation hints name the URL for located reads, so paging stays on the URL.
-		const selectorBase = located?.url ?? options.displayPath ?? "";
+		// In-body continuation hints name the URL for located reads, so paging stays on the URL. Any other
+		// read pages with a bare selector: a revision read's path alone would page the working-tree file.
+		const selectorBase = located?.url ?? "";
 
 		// One suffix-glob memo per read call — archive, sqlite, and plain-path
 		// resolution share misses instead of re-globbing the workspace.
