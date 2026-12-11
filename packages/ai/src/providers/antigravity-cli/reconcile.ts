@@ -190,22 +190,25 @@ export function replayPrompt(replay: readonly Message[]): ContentBlock[] {
 			break;
 		}
 	}
-	// The agent loop accumulates a running turn's task and steering, so each still constrains it.
-	for (let index = activeRangeStart; index < split; index++) {
-		if (isInputMessage(history[index]!) && !isHistorySummary(history[index]!)) pinned.add(index);
+	// The request is the latest turn opened by a user task or a compaction summary. A turn opened only
+	// by a continue directive, and every later user or developer message, adds to that request.
+	let requestStart = activeRangeStart;
+	for (let start = replay.length; start >= 0; start--) {
+		const previous = replay[start - 1];
+		if (start > 0 && (previous?.role !== "assistant" || continuesTurn(previous))) continue;
+		let summary = -1;
+		let task = false;
+		for (let index = start; index < replay.length && isInputMessage(replay[index]!); index++) {
+			if (isHistorySummary(replay[index]!)) summary = index;
+			else if (replay[index]!.role === "user") task = true;
+		}
+		if (!task && summary < 0) continue;
+		requestStart = Math.min(start, activeRangeStart);
+		if (!task && summary < split) pinned.add(summary);
+		break;
 	}
-	// A turn whose opening inputs hold no user task continues an earlier request: compaction summarized
-	// its start, or a continue directive opened it. Later user messages only steer that request.
-	const opening = replay.slice(activeRangeStart);
-	let openingEnd = 0;
-	while (openingEnd < opening.length && isInputMessage(opening[openingEnd]!)) openingEnd++;
-	if (!opening.slice(0, openingEnd).some(message => message.role === "user" && !isHistorySummary(message))) {
-		const latestTask = history.findLastIndex(
-			(message, index) => index < activeRangeStart && message.role === "user" && !isHistorySummary(message),
-		);
-		const latestSummary = history.findLastIndex(isHistorySummary);
-		if (latestTask >= 0) pinned.add(latestTask);
-		if (latestSummary > latestTask) pinned.add(latestSummary);
+	for (let index = requestStart; index < split; index++) {
+		if (isInputMessage(history[index]!) && !isHistorySummary(history[index]!)) pinned.add(index);
 	}
 	if (input.length > 0 && activeRangeStart === split) {
 		pinned.add(split - 1);
