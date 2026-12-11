@@ -12,6 +12,7 @@
 
 - Improved Shake planning performance in long sessions by skipping older history that Shake cannot modify after compaction.
 - Pending tool requirements retry without forcing a tool on models that do not support it, and report retries rather than forced turns if the requirement stays unmet ([#22468](https://github.com/can1357/oh-my-pi/issues/22468)).
+- Preserved streamed assistant output when a watchdog timeout returns an empty error and discarded unfinished tool calls before turn recovery ([#22511](https://github.com/can1357/oh-my-pi/pull/22511) by [@yeongjunyoo](https://github.com/yeongjunyoo))
 - Shake planning no longer counts the history before the latest compaction's kept point, which it never shakes; on long sessions that count was most of the planning time.
 ### Fixed
 

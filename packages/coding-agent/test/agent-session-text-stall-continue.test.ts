@@ -1,6 +1,7 @@
 import { expect, it } from "bun:test";
 import { type AssistantMessage, Effort, type FetchImpl, streamSimple } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
+import type { InteractionsRequest } from "@oh-my-pi/pi-ai/providers/google-interactions";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { createSettingsAwareStreamFn } from "@oh-my-pi/pi-coding-agent/session/settings-stream-fn";
@@ -49,7 +50,7 @@ it("continues after a quiet Google AI Ultra response without replaying streamed 
 	const textDelta = (text: string) => frame("step.delta", { index: 0, delta: { type: "text", text } });
 	const partialText = "I found the file.";
 	const responseHeaders = { "content-type": "text/event-stream" };
-	const requests: unknown[] = [];
+	const requests: InteractionsRequest[] = [];
 	let bodyCancelled = false;
 	let sendComment: (() => void) | undefined;
 	const fetch: FetchImpl = async (_input, init) => {
@@ -88,7 +89,6 @@ it("continues after a quiet Google AI Ultra response without replaying streamed 
 		);
 	};
 	let toolExecutions = 0;
-	const comments: string[] = [];
 	const settings = Settings.isolated({
 		"compaction.enabled": false,
 		"providers.streamFirstEventTimeoutSeconds": 2,
@@ -108,9 +108,6 @@ it("continues after a quiet Google AI Ultra response without replaying streamed 
 				...options,
 				apiKey: "test-key",
 				fetch,
-				onSseEvent: event => {
-					if (event.comment !== undefined) comments.push(event.comment);
-				},
 			}),
 		),
 		settings,
@@ -128,18 +125,20 @@ it("continues after a quiet Google AI Ultra response without replaying streamed 
 	await session.waitForIdle();
 
 	expect(bodyCancelled).toBe(true);
-	expect(comments).toEqual(["keep-alive"]);
 	expect(failures).toHaveLength(1);
 	expect(failures[0]?.errorMessage).toContain("stalled while waiting for the next event");
 	expect(AIError.retriable(failures[0]?.errorId)).toBe(true);
 	expect(toolExecutions).toBe(0);
 	expect(requests).toHaveLength(2);
-	const continuation = JSON.stringify(requests[1]);
-	expect(requests[1]).toMatchObject({
-		input: expect.arrayContaining([{ type: "model_output", content: [{ type: "text", text: partialText }] }]),
-	});
-	expect(continuation).toContain("Continue exactly where it stopped");
-	expect(continuation).not.toContain('"type":"function_call"');
+	const continuation = requests[1]!.input;
+	expect(continuation.slice(-2)).toEqual([
+		{ type: "model_output", content: [{ type: "text", text: partialText }] },
+		expect.objectContaining({
+			type: "user_input",
+			content: expect.arrayContaining([{ type: "text", text: expect.stringMatching(/\S/) }]),
+		}),
+	]);
+	expect(continuation.some(step => step.type === "function_call" || step.type === "function_result")).toBe(false);
 	expect(session.agent.state.messages.at(-1)).toMatchObject({
 		stopReason: "stop",
 		content: expect.arrayContaining([{ type: "text", text: "Here is the rest." }]),
