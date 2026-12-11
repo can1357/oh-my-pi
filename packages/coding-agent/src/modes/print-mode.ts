@@ -8,7 +8,7 @@
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { ImageContent } from "@oh-my-pi/pi-ai";
 import { presentNarrationAsAnswer } from "@oh-my-pi/pi-ai/utils/narration";
-import { $flag, logger, postmortem, sanitizeText, stringifyJsonLine } from "@oh-my-pi/pi-utils";
+import { $flag, isRecord, logger, postmortem, sanitizeText, stringifyJsonLine } from "@oh-my-pi/pi-utils";
 import { getSkillSlashCommandName } from "../extensibility/skills";
 import { HINDSIGHT_NOTICE_SOURCE } from "../hindsight/state";
 import type { MCPManager } from "../mcp/manager";
@@ -18,6 +18,7 @@ import { type AgentSession, type AgentSessionEvent, SHUTDOWN_CONSOLIDATE_BUDGET_
 import { toWireEvent } from "../session/loop-end-wire";
 import { COST_GATE_NOTICE_SOURCE } from "../session/cost-gate";
 import { CREDENTIAL_DISABLED_NOTICE_SOURCE } from "../session/credential-disabled-notice";
+import { OUTPUT_SCHEMA_NO_RESULT_EXIT_CODE } from "../cli/output-schema";
 import { isSilentAbort, isUserWrittenPrompt } from "../session/messages";
 import { flushTelemetryExport } from "../telemetry-export";
 import { parseSlashCommand, parseSubcommand } from "../slash-commands/helpers/parse";
@@ -85,8 +86,6 @@ export const PRINT_MODE_ERROR_ADVISOR_DRAIN_TIMEOUT_MS = 30_000;
 const MAX_TIMER_MS = 2_147_483_647;
 /** Exit status of a run the cost gate stopped (`--max-cost` / `session.maxCost` reached). */
 export const PRINT_MODE_COST_CAP_EXIT_CODE = 3;
-/** Exit status of an `--output-schema` run that ended without a valid result. */
-const PRINT_MODE_NO_RESULT_EXIT_CODE = 4;
 
 /** Sanitize untrusted text (server names, errors) into one stderr-safe line. */
 function singleLine(text: string): string {
@@ -422,32 +421,48 @@ async function runPrintModeCore(
 	const schemaRun = options.outputSchema !== undefined;
 	const yieldItems: YieldItem[] = [];
 	let yielded = false;
+	/** A terminal yield is recorded but a newer loop started after it: the result is owed again. */
+	let yieldOutdated = false;
 	/** Forget the recorded result, sections included: a fresh one must replace it. */
 	const forgetYield = (): void => {
 		yieldItems.length = 0;
 		yielded = false;
+		yieldOutdated = false;
 		resetYieldTurnState(session.getToolByName("yield"));
 	};
 	const yieldHandler = subprocessToolRegistry.getHandler("yield");
 	/** Set once the model has had {@link MAX_YIELD_TOOL_ERRORS} yield calls in a row rejected; the run is stopped. */
 	let invalidYieldLoop: string | undefined;
 	let consecutiveYieldErrors = 0;
+	/** A tool result the loop synthesized for a call it cancelled (--max-time, an interrupt), not one the tool returned. */
+	const isSyntheticToolResultDetails = (details: unknown): boolean =>
+		isRecord(details) && details.__synthetic === true;
+	/** Whether the recorded yield was the forced last reminder's: its run is over, whatever is queued. */
+	let yieldedForced = false;
 	/**
-	 * Records the run's yields. A background result after one supersedes it, and so does input the user wrote
-	 * (a steer queued behind the yield): the model is now answering something the recorded payload predates.
-	 * The run's own prompt and reminders are sent while no yield is recorded, and session-injected hidden messages
-	 * (advisors, todo reminders, notices) are neither written by the user nor background results.
+	 * Records the run's yields and decides when a recorded one stops being the result.
+	 * - A background result that lands after it (`supersedesYield`) makes its payload wrong: the yield is dropped.
+	 * - Any other new model loop that starts while it is recorded (a steer, follow-up, IRC wake or advisor
+	 *   continuation the session runs after a terminal yield) means the result is owed again: only `yielded`
+	 *   clears, so the sections stay and the reminder ladder asks for the finalize. The forced last reminder's
+	 *   yield is exempt.
+	 * The run's own prompt forgets the previous result first, and reminders are sent while nothing is recorded, so
+	 * neither trips this.
 	 */
 	const trackYield = (event: AgentSessionEvent): void => {
-		if (
-			event.type === "message_start" &&
-			yielded &&
-			(supersedesYield(event.message) || isUserWrittenPrompt(event.message))
-		) {
+		if (event.type === "message_start" && (yielded || yieldOutdated) && supersedesYield(event.message)) {
 			forgetYield();
+		} else if (event.type === "agent_start" && yielded && !yieldedForced) {
+			yielded = false;
+			yieldOutdated = true;
 		} else if (event.type === "tool_execution_end" && event.toolName === "yield") {
 			if (!event.isError) consecutiveYieldErrors = 0;
-			else if (invalidYieldLoop === undefined && ++consecutiveYieldErrors >= MAX_YIELD_TOOL_ERRORS) {
+			else if (
+				invalidYieldLoop === undefined &&
+				// A call the loop cancelled (--max-time, an interrupt) was never rejected by the tool.
+				!isSyntheticToolResultDetails(event.result?.details) &&
+				++consecutiveYieldErrors >= MAX_YIELD_TOOL_ERRORS
+			) {
 				// Rejected calls spend no schema retry and no reminder, so only this cutoff ends the loop.
 				const lastError = toolResultText(event.result);
 				invalidYieldLoop = `the model submitted invalid yield results ${consecutiveYieldErrors} times; stopped to avoid an infinite submit loop.${lastError ? ` Last yield error: ${singleLine(lastError)}` : ""}`;
@@ -461,19 +476,9 @@ async function runPrintModeCore(
 			});
 			if (isYieldItem(item)) {
 				yieldItems.push(item);
-				yielded = endsRunOnYield(item, session.forcedFinalYield);
-				// A steer queued behind the yield is input the model has not seen: the loop that delivers it
-				// answers something this payload predates, so it is not the result. Like the executor, a
-				// workpool-completing yield and the forced final keep theirs.
-				if (
-					yielded &&
-					!session.forcedFinalYield &&
-					item.status !== "aborted" &&
-					item.complete !== true &&
-					session.hasQueuedSteering()
-				) {
-					forgetYield();
-				}
+				yieldOutdated = false;
+				yieldedForced = session.forcedFinalYield;
+				yielded = endsRunOnYield(item, yieldedForced);
 			}
 		}
 	};
@@ -603,7 +608,10 @@ async function runPrintModeCore(
 		admittedAgentTurn = true;
 		costCapRefusalBeforeTurn = session.costCapRefusal;
 		// Each prompt owes its own result; a `/retry` goes on with the same prompt.
-		if (schemaRun) forgetYield();
+		if (schemaRun) {
+			forgetYield();
+			consecutiveYieldErrors = 0;
+		}
 		await logger.time("print:prompt", () => submitCliPrompt(cliPromptHost, text, { images, commandStart }));
 	};
 
@@ -615,7 +623,7 @@ async function runPrintModeCore(
 	// Remaining messages are CLI-authored: dispatch the recovery command as
 	// reached, prompt everything else.
 	for (const message of messages) {
-		if (strictMCPFailure) break;
+		if (strictMCPFailure || invalidYieldLoop !== undefined) break;
 		if (await dispatchCliMessage(message)) {
 			readinessDirty = true;
 			continue;
@@ -644,7 +652,13 @@ async function runPrintModeCore(
 	let asyncWaitExpired = false;
 	const printWake = admittedAgentTurn && !strictMCPFailure && cfgAsyncPrintWake.get(session.settings);
 	const waitForRunEnd = async (): Promise<void> => {
-		if (!printWake) return;
+		// A stopped invalid-yield loop ends the run: dispose cancels the jobs it would have waited for.
+		if (invalidYieldLoop !== undefined) return;
+		if (!printWake) {
+			// A loop the session runs after a terminal yield (a steer) is still the run's turn, not background work.
+			if (schemaRun) await session.waitForIdle();
+			return;
+		}
 		const { deadline } = options;
 		const deadlineReached = Promise.withResolvers<true>();
 		// setTimeout overflows past 2^31-1 ms and fires in ~1 ms (#12375), and `--max-time 600h`
@@ -861,7 +875,7 @@ async function runPrintModeCore(
 	await stderrTail;
 	// A run without a valid result exits 4, even when a command was refused or persistence failed: the schema
 	// check runs only when no turn failed, no wait expired and strict MCP held, so it outranks only those two.
-	if (schemaFailed) return PRINT_MODE_NO_RESULT_EXIT_CODE;
+	if (schemaFailed) return OUTPUT_SCHEMA_NO_RESULT_EXIT_CODE;
 	if (terminalFailure || durabilityFailure || strictMCPFailure || builtinFailed || asyncWaitExpired) return 1;
 	return costCapped ? PRINT_MODE_COST_CAP_EXIT_CODE : 0;
 }
