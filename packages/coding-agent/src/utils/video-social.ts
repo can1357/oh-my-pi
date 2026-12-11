@@ -10,7 +10,7 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { USER_AGENT } from "@oh-my-pi/pi-utils";
 import { type } from "@oh-my-pi/omptype";
-import type { FetchImpl } from "../blob-broker/uploader-runtime";
+import type { FetchImpl, FetchInput } from "../blob-broker/uploader-runtime";
 import { DownloadRefusedError, DownloadTooLargeError, downloadFile, readPrefix } from "../downloads/file";
 import { ToolError } from "../tools/tool-errors";
 import { parseXUrl, xHandle } from "../web/x";
@@ -186,7 +186,7 @@ function mediaFetch(post: SocialVideoPost, deps: SocialVideoDeps): FetchImpl {
  */
 async function fetchMediaFollowing(
 	post: SocialVideoPost,
-	input: Parameters<FetchImpl>[0],
+	input: FetchInput,
 	init: RequestInit | undefined,
 	deps: SocialVideoDeps,
 ): Promise<{ response: Response; url: string }> {
