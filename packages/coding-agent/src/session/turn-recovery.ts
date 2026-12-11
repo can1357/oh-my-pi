@@ -929,12 +929,13 @@ export class TurnRecovery {
 
 	/**
 	 * Restores the configured primary after fallback cooldown expiry.
+	 * @param signal cancels the wait for the primary's credential; an abort leaves the model as it is.
 	 * @returns true when the active model was actually switched back to the
 	 * primary, so callers can re-run the pre-send context-fit check against the
 	 * reverted (possibly smaller) window before issuing the next request.
 	 */
-	maybeRestoreRetryFallbackPrimary(): Promise<boolean> {
-		return this.#maybeRestoreRetryFallbackPrimary();
+	maybeRestoreRetryFallbackPrimary(signal?: AbortSignal): Promise<boolean> {
+		return this.#maybeRestoreRetryFallbackPrimary(signal);
 	}
 
 	/**
@@ -2865,16 +2866,13 @@ export class TurnRecovery {
 		return true;
 	}
 
-	async #maybeRestoreRetryFallbackPrimary(): Promise<boolean> {
-		if (!this.#activeRetryFallback) return false;
-		if (this.#activeRetryFallback.pinned) return false;
+	async #maybeRestoreRetryFallbackPrimary(signal?: AbortSignal): Promise<boolean> {
+		const active = this.#activeRetryFallback;
+		if (!active) return false;
+		if (active.pinned) return false;
 		if (this.#getRetryFallbackRevertPolicy() !== "cooldown-expiry") return false;
 
-		const {
-			originalSelector: originalSelectorRaw,
-			originalThinkingLevel,
-			lastAppliedFallbackThinkingLevel,
-		} = this.#activeRetryFallback;
+		const { originalSelector: originalSelectorRaw, originalThinkingLevel, lastAppliedFallbackThinkingLevel } = active;
 		const originalSelector = parseRetryFallbackSelector(originalSelectorRaw, this.#host.modelRegistry);
 		if (!originalSelector) {
 			// Defensive: the stored selector is always produced by
@@ -2906,8 +2904,13 @@ export class TurnRecovery {
 			resolvedPrimary.model ?? this.#host.modelRegistry.find(originalSelector.provider, originalSelector.id);
 		if (!primaryModel) return false;
 		if (cfgOffline.get(this.#host.settings) && primaryModel.provider !== currentModel.provider) return false;
-		const apiKey = await this.#host.modelRegistry.getApiKey(primaryModel, this.#host.sessionId());
+		// The run's abort cancels the lookup; a lookup it rejects ends the turn as that abort.
+		const apiKey = await this.#host.modelRegistry.getApiKey(primaryModel, this.#host.sessionId(), { signal });
 		if (!apiKey) return false;
+		// The lookup awaited: an abort, or an explicit model choice since then wins.
+		if (signal?.aborted || this.#activeRetryFallback !== active || this.#host.model() !== currentModel) {
+			return false;
+		}
 
 		const currentThinkingLevel = this.#host.configuredThinkingLevel();
 		const thinkingToApply =

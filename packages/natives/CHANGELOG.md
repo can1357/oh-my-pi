@@ -2,6 +2,21 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added `VcsGitRepo.logCommits` for structured commit history queries with range, path, and message filters ([#22495](https://github.com/can1357/oh-my-pi/pull/22495) by [@asuffield](https://github.com/asuffield)).
+- Added `VcsGitRepo.treeEntryInfo`, `readTreeDir`, and `readTreeBlob` for in-process git tree inspection ([#22497](https://github.com/can1357/oh-my-pi/pull/22497) by [@asuffield](https://github.com/asuffield)).
+
+### Changed
+
+- Separated `VcsDiffOptions.maxBytes` (rendered patch cap) from `maxInputBytes` (pre-render blob guard), added `skipLargeFiles`, and fixed reftable `numstat`/`hasDiff` fallbacks ([#22496](https://github.com/can1357/oh-my-pi/pull/22496) by [@asuffield](https://github.com/asuffield)).
+
+### Fixed
+
+- Fixed an X11 background click that could land at the user's own pointer instead of the target window when udev re-registered input devices (a `change` uevent) while a session that had added its own master pair was running, a regression in 19.4.8 ([#22379](https://github.com/can1357/oh-my-pi/pull/22379) by [@will-bogusz](https://github.com/will-bogusz))
+- Fixed snapcompact frames drawing wrong glyphs for Latin-1 characters (`»`, `·`, `é`, `ü`, and other `U+0080`–`U+00FF` code points) on macOS Menlo and similar fonts ([#22390](https://github.com/can1357/oh-my-pi/pull/22390) by [@will-bogusz](https://github.com/will-bogusz))
+- On Windows, a WPF `scroll` with both `dx` and `dy` no longer throws `InputFailed` when one axis is at its end and the other has no UI Automation scroll container under the point: nothing is sent and it throws `BackgroundUnavailable`, so by default the scroll reruns with a real wheel in takeover ([#22377](https://github.com/can1357/oh-my-pi/pull/22377) by [@will-bogusz](https://github.com/will-bogusz))
+
 ## [19.4.11] - 2026-12-10
 
 ### Breaking Changes

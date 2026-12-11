@@ -8,9 +8,12 @@ import type { UiNode } from "@oh-my-pi/pi-tui";
 import { type Block, defineRolePainter, type PaintContext } from "@oh-my-pi/pi-tui/term/paint";
 import { truncate, wrap } from "@oh-my-pi/pi-tui/text/width";
 import { terminalPaddingX } from "../terminal-padding";
-import { STEP_CAPTION_MAX_WIDTH } from "../../../utils/caption";
-import { STEP_SUMMARY_MARKER, type UsageMetric } from "../../overlays/panels/usage-row";
+import { STEP_CAPTION_MAX_WIDTH, STEP_SUMMARY_MARKER } from "../../../utils/caption";
+import type { UsageMetric } from "../../overlays/panels/usage-row";
 import { termOf } from "./common";
+
+/** Width a caption row is painted at before it is cut to the pane: the marker, its space, and a full caption. */
+const CAPTION_PAINT_WIDTH = Bun.stringWidth(STEP_SUMMARY_MARKER) + 1 + STEP_CAPTION_MAX_WIDTH;
 
 /** The metric strip's padded lines, without the blank row above them. */
 function metricLines(node: UiNode, cx: PaintContext): string[] {
@@ -31,10 +34,8 @@ defineRolePainter("col", "omp.usage.step", (node, cx): Block => {
 	if (!caption || !metrics) return { rows: [] };
 	const paddingX = terminalPaddingX();
 	const pad = " ".repeat(paddingX);
-	// One row whatever the pane width: painted unwrapped (the marker, its space, and a full caption), then cut
-	// with an ellipsis. Measured here, not at load: this module and the row's module import each other.
-	const paintWidth = Bun.stringWidth(STEP_SUMMARY_MARKER) + 1 + STEP_CAPTION_MAX_WIDTH;
-	const row = cx.paint(caption, paintWidth).rows[0] ?? "";
+	// One row whatever the pane width: painted unwrapped, then cut with an ellipsis.
+	const row = cx.paint(caption, CAPTION_PAINT_WIDTH).rows[0] ?? "";
 	const captionRow = pad + truncate(row, Math.max(1, cx.width - 2 * paddingX));
 	return { rows: ["", captionRow, ...metricLines(metrics, cx)] };
 });

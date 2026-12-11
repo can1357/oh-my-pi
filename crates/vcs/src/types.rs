@@ -160,6 +160,36 @@ pub struct CommitDetails {
 	pub message: String,
 }
 
+/// Options for commit log queries ([`crate::git::GitRepo::log_commits`]).
+#[derive(Debug, Clone, Default)]
+pub struct LogOptions {
+	/// Starting revision (`HEAD` when `None`).
+	pub rev:   Option<String>,
+	/// Exclusive base revision (`base..rev`).
+	pub base:  Option<String>,
+	/// Optional repository-relative file or directory path filter.
+	pub path:  Option<String>,
+	/// Optional case-insensitive substring filter over the commit message.
+	pub grep:  Option<String>,
+	/// Maximum number of commits to return.
+	pub limit: usize,
+}
+
+/// One commit summary row from [`crate::git::GitRepo::log_commits`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LogEntry {
+	/// Full commit SHA.
+	pub sha:         String,
+	/// Abbreviated commit SHA.
+	pub short_sha:   String,
+	/// Author display name.
+	pub author_name: String,
+	/// Author date in ISO 8601 format.
+	pub date:        String,
+	/// Commit subject line.
+	pub subject:     String,
+}
+
 /// One blob or symlink of a tree listing ([`crate::git::GitRepo::ls_tree`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TreeEntry {
@@ -169,15 +199,42 @@ pub struct TreeEntry {
 	pub mode: u32,
 }
 
+/// Entry kind inside a git tree object.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TreeNodeKind {
+	Blob,
+	Tree,
+	Symlink,
+	Submodule,
+}
+
+/// Metadata for a single entry inside a git tree.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TreeEntryInfo {
+	pub kind: TreeNodeKind,
+	/// Blob or symlink byte size (`0` for trees and submodules).
+	pub size: u64,
+}
+
+/// One immediate child entry of a git tree directory.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TreeDirEntry {
+	pub name: String,
+	pub kind: TreeNodeKind,
+}
+
 /// Per-file added/removed line counts (`diff --numstat`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NumstatEntry {
 	/// Worktree-relative path (new path for renames).
 	pub path:    String,
-	/// Added lines; `None` for binary files.
+	/// Added lines; `None` for binary or skipped files.
 	pub added:   Option<u32>,
-	/// Removed lines; `None` for binary files.
+	/// Removed lines; `None` for binary or skipped files.
 	pub removed: Option<u32>,
+	/// Not counted because its input blobs exceeded
+	/// [`DiffOptions::max_input_bytes`] with [`DiffOptions::skip_large_files`].
+	pub skipped: bool,
 }
 
 /// One same-path change between blobs already stored in the object database.
@@ -200,29 +257,42 @@ pub struct BlobChange {
 #[derive(Debug, Clone, Default)]
 pub struct DiffOptions {
 	/// Diff the index against HEAD instead of the worktree against the index.
-	pub cached:    bool,
+	pub cached:           bool,
 	/// Base revision; with `head` produces a two-rev diff.
-	pub base:      Option<String>,
+	pub base:             Option<String>,
 	/// Head revision (requires `base`).
-	pub head:      Option<String>,
+	pub head:             Option<String>,
 	/// Restrict to these worktree-relative paths.
-	pub files:     Vec<String>,
+	pub files:            Vec<String>,
 	/// Unified context lines (default 3).
-	pub context:   Option<u32>,
+	pub context:          Option<u32>,
 	/// Include binary patch blocks (`GIT binary patch`) instead of the
 	/// "Binary files differ" placeholder, and carry text that is not UTF-8 in
 	/// such a block too: a text hunk of it would not survive the `String`
 	/// patch, so only the block applies byte-exact.
-	pub binary:    bool,
+	pub binary:           bool,
 	/// Refuse with [`crate::Error::OutputTooLarge`] once the rendered patch
-	/// exceeds this many bytes. Rendering stops at the first change that
-	/// crosses the cap, and a change whose input blobs alone would push the
-	/// buffered total past it is refused from its object headers before any
-	/// content is read. This bounds the patch and the blobs held to render it;
-	/// the change list itself is still proportional to the number of changed
-	/// paths, and a binary change transiently holds a few multiples of its
-	/// input (both blobs, delta, compressed and base85 bodies) while rendering.
-	pub max_bytes: Option<usize>,
+	/// output exceeds this many bytes. Rendering stops at the first change
+	/// that crosses the cap. Only patch-text operations honor it; numstat
+	/// ignores it. For pre-render input blob memory guarding, see
+	/// [`Self::max_input_bytes`].
+	pub max_bytes:        Option<usize>,
+	/// Pre-render input blob memory guard in bytes on the in-process `gix`
+	/// renderer before reading blob content.
+	///
+	/// When [`Self::skip_large_files`] is `false` (strict memory budget, e.g.
+	/// isolation baseline capture), refuses with
+	/// [`crate::Error::OutputTooLarge`] if `rendered_so_far + old_blob +
+	/// new_blob > max_input_bytes`. When `true`, skips any individual file
+	/// whose `old_blob + new_blob > max_input_bytes` and continues rendering.
+	/// Ignored on reftable repos (where `git diff` runs in a subprocess and
+	/// [`Self::max_bytes`] caps captured stdout).
+	pub max_input_bytes:  Option<usize>,
+	/// When `false`, exceeding [`Self::max_input_bytes`] returns
+	/// [`crate::Error::OutputTooLarge`]; when `true`, individual files whose
+	/// input blobs exceed [`Self::max_input_bytes`] emit a skip notice and
+	/// rendering continues.
+	pub skip_large_files: bool,
 }
 
 /// Untracked-file reporting mode for status queries.

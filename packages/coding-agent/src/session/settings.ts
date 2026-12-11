@@ -1093,7 +1093,7 @@ export const cfgProvidersAnthropicDumpRefusals = register({
 export const cfgProvidersAnthropicCacheKeepalive = register({
 	id: "providers.anthropic.cacheKeepalive",
 	type: "boolean",
-	default: false,
+	default: true,
 	ui: {
 		tab: "model",
 		group: "Retry & Fallback",

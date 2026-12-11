@@ -16,6 +16,8 @@ import { errorMessage as getErrorMessage, isRecord, jsonContainerEnd, prompt, tr
 import yieldDescription from "../prompts/tools/yield.md" with { type: "text" };
 import yieldDataErrorConflictMessage from "../prompts/tools/yield-data-error-conflict.md" with { type: "text" };
 import yieldMalformedJsonHint from "../prompts/tools/yield-malformed-json-hint.md" with { type: "text" };
+import yieldSchemaOverriddenReply from "../prompts/tools/yield-schema-overridden.md" with { type: "text" };
+import yieldSchemaRetryHint from "../prompts/tools/yield-schema-retry-hint.md" with { type: "text" };
 import { isLocalAgentSession } from "../session/agent-session-handle";
 import { subprocessToolRegistry } from "../task/subprocess-tool-registry";
 import type { WorkPoolYieldItem } from "../task/workpool-yield";
@@ -321,8 +323,9 @@ function buildYieldParameters(dataSchema: Record<string, unknown>): Record<strin
 }
 
 /**
- * Max consecutive schema-validation failures before the yield tool overrides validation
- * and lets non-conforming data through. The override is a safety net for schemas the
+ * Max consecutive schema-validation failures before the yield tool accepts non-conforming data.
+ * In strict mode the data is recorded and the run fails with a schema violation at finalize;
+ * otherwise validation is overridden. The override is a safety net for schemas the
  * JTD→JSON-Schema converter cannot fully express; it should not be reached during normal
  * model retries. Three matches the existing "3 reminders" pattern elsewhere in the agent
  * runtime.
@@ -500,8 +503,7 @@ export class YieldTool implements AgentTool<TSchema, YieldDetails> {
 		signal?.throwIfAborted();
 		const result = this.#submit(params);
 		const { status, type, complete } = result.details;
-		const owner = this.#session.getAgentSession?.();
-		const forcedFinalYield = owner && isLocalAgentSession(owner) && owner.forcedFinalYield;
+		const forcedFinalYield = this.#runEndsOnForcedYield();
 		if (status === "aborted" || !Array.isArray(type) || complete || forcedFinalYield) {
 			// Returning this result can synchronously abort the batch in afterToolCall.
 			const earlier = earlierCalls(context, signal, everyCall);
@@ -524,7 +526,16 @@ export class YieldTool implements AgentTool<TSchema, YieldDetails> {
 		this.#emptyResultFailures = 0;
 		if (status === "success" && result.details.data !== undefined) this.#schemaValidationFailures = 0;
 		if (status === "success" && Array.isArray(type)) this.#hasIncrementalSections = true;
+		// A complete result supersedes the sections before it: a later data-less finalize needs sections sent after it.
+		else if (status === "success" && !Array.isArray(type) && result.details.data !== undefined)
+			this.#hasIncrementalSections = false;
 		return result;
+	}
+
+	/** True while the last reminder has pinned `toolChoice` to `yield`: the next accepted yield ends the run. */
+	#runEndsOnForcedYield(): boolean {
+		const owner = this.#session.getAgentSession?.();
+		return owner !== undefined && isLocalAgentSession(owner) && owner.forcedFinalYield;
 	}
 
 	#submit(params: unknown): AgentToolResult<YieldDetails> & { details: YieldDetails } {
@@ -601,7 +612,7 @@ export class YieldTool implements AgentTool<TSchema, YieldDetails> {
 			const reason = isIncremental
 				? `Section ${formatYieldLabels(yieldType as string[])} carries no \`data\`.`
 				: yieldType !== undefined
-					? "A data-less `type` only finalizes previously submitted sections, and none were submitted."
+					? "A data-less `type` only finalizes sections submitted since the last complete result (if any), and there are none. Send the result in `data`."
 					: "yield must contain either `data` or `error`.";
 			throw new Error(`${reason} ${YIELD_FORMAT_HINT} Empty result retries remaining before abort: ${remaining}.`);
 		}
@@ -610,6 +621,7 @@ export class YieldTool implements AgentTool<TSchema, YieldDetails> {
 		if (workPoolItemId !== undefined && errorMessage !== undefined) data = { error: errorMessage };
 		let schemaValidationOverridden = false;
 		let schemaValidationFailureCount = 0;
+		const strict = this.#session.outputSchemaMode === "strict";
 		// Unknown incremental labels are a hard contract mismatch with the closed caller
 		// schema: `type: ["findings"], data: {}` would otherwise be accepted as a
 		// section the assembled result can never carry, then a sibling
@@ -676,10 +688,7 @@ export class YieldTool implements AgentTool<TSchema, YieldDetails> {
 				if (this.#schemaValidationFailures < MAX_SCHEMA_RETRIES) {
 					this.#schemaValidationFailures++;
 					const remaining = MAX_SCHEMA_RETRIES - this.#schemaValidationFailures;
-					const retryHint =
-						remaining > 0
-							? ` Call yield again with the corrected shape — ${remaining} retry attempt(s) remain before the schema constraint is dropped.`
-							: " Call yield again with the corrected shape — this is the final retry before the schema constraint is dropped.";
+					const retryHint = prompt.render(yieldSchemaRetryHint, { remaining, strict });
 					const scope = isIncremental ? `Section ${formatYieldLabels(yieldType as string[])}` : "Output";
 					// A whole array sent for an array field whose elements each fit.
 					const elementsHint =
@@ -731,7 +740,11 @@ export class YieldTool implements AgentTool<TSchema, YieldDetails> {
 						? `Item ${submittedWorkPoolItem.index} submitted. All workpool items are complete; ending this turn.`
 						: `Item ${submittedWorkPoolItem.index} submitted. Remaining item(s): ${remainingWorkPoolItems.map(item => item.index).join(", ")}.`
 					: schemaValidationOverridden
-						? `Result submitted (schema validation overridden after ${schemaValidationFailureCount} failed attempt(s)).`
+						? prompt.render(yieldSchemaOverriddenReply, {
+								strict,
+								failureCount: schemaValidationFailureCount,
+								replaceable: isIncremental && !this.#runEndsOnForcedYield(),
+							})
 						: "Result submitted.";
 		return {
 			content: [{ type: "text", text: responseText }],
@@ -798,6 +811,8 @@ export function resetYieldTurnState(tool: AgentTool | undefined): void {
 // Register subprocess tool handler for extraction + termination.
 subprocessToolRegistry.register<YieldDetails>("yield", {
 	extractData: event => {
+		// An extension's tool_result handler can reject a call yet leave success-shaped details.
+		if (event.isError) return undefined;
 		const details = event.result?.details;
 		if (!details || typeof details !== "object") return undefined;
 		const record = details as Record<string, unknown>;

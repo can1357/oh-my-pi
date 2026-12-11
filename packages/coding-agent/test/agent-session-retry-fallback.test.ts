@@ -29,6 +29,7 @@ import {
 	account,
 	applied,
 	bundled,
+	emptyUsage,
 	errorStream,
 	type FallbackRun,
 	type FallbackSetup,
@@ -55,6 +56,7 @@ import {
 	recordEvents,
 	thinkingLoopErrorStream,
 } from "./helpers/retry-fallback-harness";
+import { fixedAdvisorTools } from "./helpers/agent-session-setup";
 import { type } from "@oh-my-pi/omptype";
 import { Agent, type AgentTool } from "@oh-my-pi/pi-agent-core";
 import * as compactionModule from "@oh-my-pi/pi-agent-core/compaction";
@@ -189,7 +191,7 @@ const isAdvisorUnavailable = (event: AgentSessionEvent) =>
 	event.type === "notice" && event.source === "advisor" && event.message.includes("unavailable");
 const isFallbackSucceeded = (event: AgentSessionEvent) => event.type === "retry_fallback_succeeded";
 
-type AdvisorSetup = Pick<FallbackSetup, "model" | "chains" | "settings" | "roles" | "respond">;
+type AdvisorSetup = Pick<FallbackSetup, "model" | "chains" | "settings" | "roles" | "respond" | "session">;
 
 /** A session (main agent on MINI by default) with the advisor enabled and answering through `respond`. */
 function advisorRun(h: RetryFallbackHarness, setup: AdvisorSetup) {
@@ -199,10 +201,30 @@ function advisorRun(h: RetryFallbackHarness, setup: AdvisorSetup) {
 		chains: setup.chains,
 		settings: { "advisor.syncBacklog": "1", ...setup.settings },
 		roles: setup.roles,
-		session: { advisorStreamFn: advisor.agent.streamFn },
+		session: { advisorStreamFn: advisor.agent.streamFn, ...setup.session },
 	});
 	run.session.setAdvisorEnabled(true);
 	return { ...run, advisor };
+}
+
+/** A quota failure whose reset hint cools the advisor's primary for about a second. */
+const ADVISOR_QUOTA_1S =
+	"Devin stream error failed_precondition: Your daily usage quota has been exhausted. Your quota will reset after 1s.";
+
+/**
+ * An advisor on sonnet that falls back to flash on {@link ADVISOR_QUOTA_1S}, answering through `flash`;
+ * its `read` tool moves a frozen clock by its `ms` argument.
+ */
+function readLoopAdvisorRun(h: RetryFallbackHarness, flash: Reply[]) {
+	vi.spyOn(h.authStorage.limits, "markReached").mockResolvedValue({ switched: false });
+	const { tool, moves } = clockTool(frozenClock(), "read");
+	const run = advisorRun(h, {
+		chains: { advisor: [FLASH] },
+		roles: { advisor: ADVISOR_HIGH },
+		respond: { [SONNET]: [{ throw: ADVISOR_QUOTA_1S }], [FLASH]: flash },
+		session: { advisorTools: fixedAdvisorTools(tool) },
+	});
+	return { ...run, moves };
 }
 
 /** Advisor whose fallback chain is checked against native-compaction replay compatibility. */
@@ -315,6 +337,76 @@ function frozenClock(): (ms: number) => void {
 	return ms => {
 		now += ms;
 	};
+}
+
+/** A tool named `name` that moves the clock `advance` controls by its `ms` argument; `moves` records each call. */
+function clockTool(advance: (ms: number) => void, name = "wait") {
+	const toolSchema = type({ ms: type("number") });
+	const moves: number[] = [];
+	const tool: AgentTool<typeof toolSchema, { ms: number }> = {
+		name,
+		label: "Wait",
+		description: "Let time pass",
+		parameters: toolSchema,
+		async execute(_toolCallId, params) {
+			advance(params.ms);
+			moves.push(params.ms);
+			return { content: [{ type: "text", text: `waited ${params.ms}ms` }], details: params };
+		},
+	};
+	return { tool, moves };
+}
+
+/** A tool call of the {@link clockTool} named `name`. */
+function waitCall(ms: number, name = "wait"): ToolCall {
+	return { type: "toolCall", id: `${name}-${ms}`, name, arguments: { ms } };
+}
+
+/** A stream that reports a finished reply from `model` with `fields`, with no deltas before it. */
+function finishedReply(model: Model<Api>, fields: Partial<AssistantMessage>): AssistantMessageEventStream {
+	const message: AssistantMessage = {
+		role: "assistant",
+		content: [],
+		api: model.api,
+		provider: model.provider,
+		model: model.id,
+		usage: emptyUsage(),
+		stopReason: "stop",
+		timestamp: Date.now(),
+		...fields,
+	};
+	const stream = new AssistantMessageEventStream();
+	stream.push({ type: "start", partial: message });
+	stream.push({ type: "done", reason: message.stopReason === "length" ? "length" : "stop", message });
+	stream.end();
+	return stream;
+}
+
+/**
+ * A session whose first prompt fell back from sonnet to `fallback` (default haiku) on a 200ms cooldown.
+ * In the next prompt the fallback's first reply is `reply`, which may move the frozen clock with `advance`;
+ * every other reply is a plain answer.
+ */
+async function primedFallback(
+	h: RetryFallbackHarness,
+	reply: (run: FallbackRun, model: Model<Api>, advance: (ms: number) => void) => Reply,
+	setup: { fallback?: string; settings?: Readonly<Record<string, unknown>>; tools?: AgentTool[] } = {},
+): Promise<FallbackRun> {
+	const advance = frozenClock();
+	const fallback = setup.fallback ?? HAIKU;
+	const run: FallbackRun = h.fallback({
+		chains: [fallback],
+		settings: { ...COOLDOWN_REVERT, "retry.maxRetries": 1, ...setup.settings },
+		agent: { state: { tools: setup.tools ?? [] } },
+		respond: (model, { attempt }) => {
+			if (sel(model) === SONNET) return attempt === 0 ? RATE_LIMITED : { content: ["answer"] };
+			return attempt === 1 ? reply(run, model, advance) : { content: ["answer"] };
+		},
+	});
+	await turn(run.session, "Fall back inside the primary's cooldown");
+	expect(run.requested).toEqual([SONNET, fallback]);
+	expect(sel(run.session.model!)).toBe(fallback);
+	return run;
 }
 
 let windowedRegistry: ModelRegistry | undefined;
@@ -660,7 +752,7 @@ describe("AgentSession retry fallback", () => {
 	});
 
 	const SOFT_TOOL_ABORT =
-		"Soft tool requirement 'bash' was not satisfied after 3 forced turns; aborting to avoid an unbounded force loop.";
+		"Soft tool requirement 'bash' was not satisfied after 3 retries; aborting to avoid an unbounded retry loop.";
 	it.each([
 		{
 			cause: "a failed request",
@@ -1411,6 +1503,67 @@ describe("AgentSession retry fallback", () => {
 		);
 		expect(advisor.requested).toEqual([SONNET, FLASH, SONNET]);
 		expect(sel(session.getAdvisorAgent()!.state.model)).toBe(SONNET);
+	});
+
+	it("returns an advisor to its primary at the next turn of a review once the cooldown ends", async () => {
+		// The first review recovers on the fallback. The second starts there, inside the cooldown,
+		// and its two reads end inside it and past it.
+		const { session, advisor, moves } = readLoopAdvisorRun(h, [
+			{ content: ["first review"] },
+			{ content: [waitCall(200, "read")] },
+			{ content: [waitCall(1_800, "read")] },
+		]);
+		const recovered = untilEvent(session, isFallbackSucceeded);
+
+		await turn(session, "Complete one primary turn");
+		await recovered;
+		await turn(session, "Complete another primary turn inside the advisor cooldown");
+		expect(await session.waitForAdvisorCatchup(5_000)).toBe(true);
+
+		expect(advisor.requested).toEqual([SONNET, FLASH, FLASH, FLASH, SONNET]);
+		expect(moves).toEqual([200, 1_800]);
+	});
+
+	it("finishes the advisor review that recovered on the fallback there, past the cooldown", async () => {
+		const { session, advisor, events } = readLoopAdvisorRun(h, [
+			{ content: [waitCall(2_000, "read")] },
+			{ content: ["first review"] },
+		]);
+
+		await turn(session, "Complete one primary turn");
+		expect(await session.waitForAdvisorCatchup(5_000, { waitThroughRecovery: true })).toBe(true);
+
+		// The recovering review stays on the fallback until it succeeds, so that success is reported.
+		expect(advisor.requested).toEqual([SONNET, FLASH, FLASH]);
+		expect(events("retry_fallback_succeeded")).toEqual([
+			{ type: "retry_fallback_succeeded", model: `${FLASH}:high`, role: "advisor" },
+		]);
+	});
+
+	it("keeps an advisor's pause_turn re-sample on its fallback in a later review", async () => {
+		const advance = frozenClock();
+		vi.spyOn(h.authStorage.limits, "markReached").mockResolvedValue({ switched: false });
+		const { session, advisor, events } = advisorRun(h, {
+			chains: { advisor: [HAIKU] },
+			roles: { advisor: SONNET },
+			respond: (model, { attempt }) => {
+				if (sel(model) === SONNET && attempt === 0) return { throw: ADVISOR_QUOTA_1S };
+				if (sel(model) === HAIKU && attempt === 1) {
+					advance(2_000);
+					return { content: ["Still reviewing"], stopDetails: { type: "pause_turn" } };
+				}
+				return { content: ["Review done"] };
+			},
+		});
+
+		await turn(session, "First review recovers on the fallback");
+		expect(await session.waitForAdvisorCatchup(5_000, { waitThroughRecovery: true })).toBe(true);
+		expect(advisor.requested).toEqual([SONNET, HAIKU]);
+		expect(events("retry_fallback_succeeded")).toHaveLength(1);
+		await turn(session, "Second review starts inside the cooldown and pauses past it");
+		expect(await session.waitForAdvisorCatchup(5_000, { waitThroughRecovery: true })).toBe(true);
+
+		expect(advisor.requested).toEqual([SONNET, HAIKU, HAIKU, HAIKU]);
 	});
 
 	it.each(["enabled", "remote-disabled", "model-disabled"])(
@@ -3002,6 +3155,283 @@ describe("AgentSession retry fallback", () => {
 		expect(sel(session.model!)).toBe(GPT4O);
 		expect(requested.at(-1)).toBe(GPT4O);
 		expect(requested.filter(selector => selector === MINI)).toHaveLength(1);
+	});
+
+	it.each([
+		{ name: "returns to the primary at the first turn after its cooldown ends", failure: RATE_LIMITED, back: true },
+		{ name: "keeps a pinned fallback", failure: cyberRefusal("Classifier declined this turn."), back: false },
+	])("in one tool loop on a fallback, with no new prompt, $name", async ({ failure, back }) => {
+		const advance = frozenClock();
+		const { tool, moves } = clockTool(advance);
+		const { session, requested, contexts, events } = h.fallback({
+			chains: [MINI],
+			settings: { ...COOLDOWN_REVERT, "retry.maxRetries": 1 },
+			agent: { state: { tools: [tool] } },
+			// The primary cools for 200ms: the first wait ends inside the cooldown, the second past it.
+			respond: { [SONNET]: [failure], [MINI]: [{ content: [waitCall(100)] }, { content: [waitCall(140)] }] },
+		});
+
+		await turn(session, "Work through the tool loop");
+
+		expect(requested).toEqual([SONNET, MINI, MINI, back ? SONNET : MINI]);
+		expect(moves).toEqual([100, 140]);
+		// The returned request carries both of the fallback's tool results.
+		expect(contexts.at(-1)!.messages.filter(message => message.role === "toolResult")).toHaveLength(2);
+		expect(events("retry_fallback_applied")).toHaveLength(1);
+	});
+
+	it("promotes a tool loop's return to a primary whose window the history outgrew to the large-window model", async () => {
+		const windowed = await useWindowedRegistry(h);
+		const advance = frozenClock();
+		const { tool } = clockTool(advance);
+		const { session, requested } = h.fallback({
+			model: windowed(MINI),
+			chains: [GPT4O],
+			settings: { ...COMPACTING, ...COOLDOWN_REVERT },
+			agent: { state: { tools: [tool] } },
+			respond: { [MINI]: [RATE_LIMITED], [GPT4O]: [{ content: [BIG_TEXT, waitCall(240)] }] },
+		});
+
+		await turn(session, "Grow the context past the primary window, then wait out its cooldown");
+
+		// The return reaches the 4000-window primary, so mid-run maintenance promotes it to the large
+		// window: the next request goes to gpt-4o as a promotion, not as the fallback, and none to the primary.
+		expect(requested).toEqual([MINI, GPT4O, GPT4O]);
+		expect(session.servingModel).toMatchObject({ selector: GPT4O, isFallback: false });
+	});
+
+	it.each([false, true])(
+		"keeps a pause_turn re-sample on its fallback past the cooldown (queued steer: %p)",
+		async steer => {
+			const run = await primedFallback(h, (run, _model, advance) => {
+				advance(240);
+				if (steer) run.agent.steer({ role: "user", content: "queued steer", timestamp: Date.now() });
+				return { content: ["Still working"], stopDetails: { type: "pause_turn" } };
+			});
+
+			await turn(run.session, "Continue the same provider turn across pause_turn");
+
+			if (steer) expect(JSON.stringify(run.contexts.at(-1)!.messages)).toContain("queued steer");
+			expect(run.requested.slice(2)).toEqual([HAIKU, HAIKU]);
+		},
+	);
+
+	it("keeps a pause_turn reply that ran a tool call on its fallback past the cooldown", async () => {
+		const { tool, moves } = clockTool(() => {});
+		const run = await primedFallback(
+			h,
+			(_run, _model, advance) => {
+				advance(240);
+				return { content: [waitCall(0)], stopReason: "stop", stopDetails: { type: "pause_turn" } };
+			},
+			{ tools: [tool] },
+		);
+
+		await turn(run.session, "Continue the paused turn after its tool result");
+
+		expect(moves).toEqual([0]);
+		expect(run.requested.slice(2)).toEqual([HAIKU, HAIKU]);
+	});
+
+	it("keeps the continuation of a tool call cut at the output limit on its fallback", async () => {
+		const { tool } = clockTool(() => {});
+		const run = await primedFallback(
+			h,
+			(_run, _model, advance) => {
+				advance(240);
+				return { content: [waitCall(0)], stopReason: "length" };
+			},
+			{ tools: [tool] },
+		);
+
+		await turn(run.session, "Continue a truncated tool call");
+
+		expect(run.requested.slice(2)).toEqual([HAIKU, HAIKU]);
+	});
+
+	it("changes no model when a fallback's text reply stops at its output limit", async () => {
+		const run = await primedFallback(h, (_run, _model, advance) => {
+			advance(240);
+			return { content: ["An incomplete answ"], stopReason: "length" };
+		});
+		const changes: string[] = [];
+		run.session.subscribe(event => {
+			if (event.type === "model_changed") changes.push(sel(run.session.model!));
+		});
+
+		await turn(run.session, "Continue after a max-tokens stop");
+
+		expect(changes).toEqual([]);
+		expect(run.requested.slice(2)).toEqual([HAIKU]);
+	});
+
+	it("still recovers a thinking-only fallback reply cut at the output limit after the cooldown ends", async () => {
+		const run = await primedFallback(
+			h,
+			(_run, model, advance) => {
+				advance(240);
+				return finishedReply(model, {
+					content: [{ type: "thinking", thinking: "Still reasoning" }],
+					usage: { ...emptyUsage(), output: 100, totalTokens: 100 },
+					stopReason: "length",
+				});
+			},
+			{
+				settings: {
+					"compaction.enabled": true,
+					"compaction.methodOrder": ["soft"],
+					"contextPromotion.enabled": false,
+				},
+			},
+		);
+
+		await turn(run.session, "Finish the reply after its thinking exhausted the output budget");
+
+		expect(run.requested.slice(2)).toHaveLength(2);
+		expect(lastAssistant(run.session).stopReason).toBe("stop");
+	});
+
+	it("never sends a steer queued behind a final answer to a primary too small for the history", async () => {
+		const windowed = await useWindowedRegistry(h);
+		const advance = frozenClock();
+		const run: FallbackRun = h.fallback({
+			model: windowed(MINI),
+			chains: [GPT4O],
+			settings: { ...COMPACTING, ...COOLDOWN_REVERT, "retry.maxRetries": 1 },
+			respond: (model, { attempt }) => {
+				if (sel(model) === MINI) return attempt === 0 ? RATE_LIMITED : { content: ["done"] };
+				if (attempt === 1) {
+					advance(240);
+					run.agent.steer({ role: "user", content: "One more detail", timestamp: Date.now() });
+					return { content: [BIG_TEXT] };
+				}
+				return { content: ["done"] };
+			},
+		});
+		await turn(run.session, "Fall back inside the primary's cooldown");
+		expect(run.requested).toEqual([MINI, GPT4O]);
+
+		await turn(run.session, "Give a long final answer while a steer is queued");
+
+		expect(JSON.stringify(run.contexts.at(-1)!.messages)).toContain("One more detail");
+		expect(run.requested).toEqual([MINI, GPT4O, GPT4O, GPT4O]);
+	});
+
+	describe("a turn-end restore waiting on the primary's credential", () => {
+		/** Falls back to mini, then holds sonnet's credential lookup at the turn end after mini's tool batch. */
+		async function pendingTurnEndRestore() {
+			const advance = frozenClock();
+			const { tool } = clockTool(advance);
+			const run = h.fallback({
+				chains: [MINI],
+				settings: { ...COOLDOWN_REVERT, "retry.maxRetries": 1 },
+				agent: { state: { tools: [tool] } },
+				respond: { [SONNET]: [RATE_LIMITED], [MINI]: [{ content: ["primed"] }, { content: [waitCall(240)] }] },
+			});
+			await turn(run.session, "Fall back inside the primary's cooldown");
+			expect(run.requested).toEqual([SONNET, MINI]);
+			const entered = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			const getApiKey = h.registry.getApiKey.bind(h.registry);
+			let held = false;
+			vi.spyOn(h.registry, "getApiKey").mockImplementation(async (model, sessionId, options) => {
+				if (sel(model) === SONNET && !held) {
+					held = true;
+					entered.resolve();
+					await release.promise;
+				}
+				return getApiKey(model, sessionId, options);
+			});
+			const prompting = run.session.prompt("Restore after this tool batch");
+			await entered.promise;
+			return { ...run, prompting, release };
+		}
+
+		it("keeps a model chosen with /model while the lookup runs", async () => {
+			const run = await pendingTurnEndRestore();
+			await run.session.setModel(bundled(GPT4O));
+			expect(sel(run.session.model!)).toBe(GPT4O);
+
+			run.release.resolve();
+			await run.prompting;
+			await run.session.waitForIdle();
+
+			expect(run.requested).toEqual([SONNET, MINI, MINI, GPT4O]);
+			expect(sel(run.session.model!)).toBe(GPT4O);
+		});
+
+		it("changes no model after an abort during the lookup", async () => {
+			const run = await pendingTurnEndRestore();
+			const aborting = run.session.abort();
+			run.release.resolve();
+			await aborting;
+			await run.prompting;
+			await run.session.waitForIdle();
+
+			expect(run.requested).toEqual([SONNET, MINI, MINI]);
+			expect(sel(run.session.model!)).toBe(MINI);
+		});
+
+		it("does not carry the restore past the abort of a session switch", async () => {
+			const run = await pendingTurnEndRestore();
+			const priorId = run.session.sessionId;
+			const switching = run.session.newSession();
+			run.release.resolve();
+			expect(await switching).toBe(true);
+			expect(run.session.sessionId).not.toBe(priorId);
+			const modelAtSwitch = sel(run.session.model!);
+			await run.prompting;
+
+			expect(modelAtSwitch).not.toBe(SONNET);
+			expect(sel(run.session.model!)).toBe(modelAtSwitch);
+		});
+
+		it.each([
+			{ settles: "returns no key", reject: false },
+			{ settles: "rejects", reject: true },
+		])("cancels the lookup when the run aborts (the cancelled lookup $settles)", async ({ reject }) => {
+			const advance = frozenClock();
+			const { tool } = clockTool(advance);
+			const run = h.fallback({
+				chains: [MINI],
+				settings: { ...COOLDOWN_REVERT, "retry.maxRetries": 1 },
+				agent: { state: { tools: [tool] } },
+				respond: { [SONNET]: [RATE_LIMITED], [MINI]: [{ content: ["primed"] }, { content: [waitCall(240)] }] },
+			});
+			await turn(run.session, "Fall back inside the primary's cooldown");
+			const entered = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<string | undefined>();
+			const getApiKey = h.registry.getApiKey.bind(h.registry);
+			let lookupSignal: AbortSignal | undefined;
+			// The held lookup settles only on its own abort signal, or on the release in `finally`.
+			vi.spyOn(h.registry, "getApiKey").mockImplementation((model, sessionId, options) => {
+				if (sel(model) !== SONNET) return getApiKey(model, sessionId, options);
+				lookupSignal = options?.signal;
+				options?.signal?.addEventListener(
+					"abort",
+					() => (reject ? release.reject(options.signal?.reason) : release.resolve(undefined)),
+					{ once: true },
+				);
+				entered.resolve();
+				return release.promise;
+			});
+			const prompting = run.session.prompt("Restore after this tool batch");
+			await entered.promise;
+
+			try {
+				expect(lookupSignal).toBeDefined();
+				// Without the signal reaching the lookup, this abort would wait for the release.
+				await run.session.abort();
+				await prompting;
+				await run.session.waitForIdle();
+			} finally {
+				release.resolve("primary-key");
+			}
+
+			expect(lookupSignal?.aborted).toBe(true);
+			expect(sel(run.session.model!)).toBe(MINI);
+			expect(lastAssistant(run.session).stopReason).toBe("aborted");
+		});
 	});
 
 	it.each([false, true])(
