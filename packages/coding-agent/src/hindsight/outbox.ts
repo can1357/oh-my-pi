@@ -16,6 +16,8 @@ const QUARANTINE_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 const MAX_EVENTS = 1000;
 const BATCH_SIZE = 16;
 const EVENT_FILE = /^omp-retain-[a-f0-9]{32}\.json$/;
+/** The destination's next publication sequence, written under the queue lock before the events it numbers. */
+const SEQUENCE_FILE = "sequence";
 /** Statuses that refuse the request body itself; every other failure is retried. */
 const REJECTED_PAYLOAD_STATUSES = new Set([400, 413, 422]);
 
@@ -42,8 +44,8 @@ export interface OutboxEvent {
 	 */
 	documentId?: string;
 	/**
-	 * Its place in the destination's publication order: one past the highest pending event's when it
-	 * was published, under the queue lock. Delivery within a tag set follows it, never a file time:
+	 * Its place in the destination's publication order, taken from the destination's sequence record
+	 * under the queue lock. Delivery within a tag set follows it, never a file time:
 	 * events written in one tick of a filesystem's clock share an mtime, and a directory lists them in
 	 * an order of its own. An event an older release published has none.
 	 */
@@ -215,15 +217,7 @@ export class HindsightOutbox {
 			const bodies: string[] = [];
 			try {
 				// The queue lock serializes publication, so this call's events follow every pending one, in item order.
-				let sequence = fresh.length > 0 ? await nextSequence(this.#dir, names) : 0;
-				// Only a damaged event holds a sequence this high; once a drain sends it, the sequence starts over.
-				// The bound is checked without adding to `sequence`, which past 2^53 would round back into range.
-				if (
-					fresh.length > 0 &&
-					(!isSequence(sequence) || sequence > Number.MAX_SAFE_INTEGER - (fresh.length - 1))
-				) {
-					throw new Error("no safe integer sequence is left for this call's events");
-				}
+				let sequence = fresh.length > 0 ? await this.#reserveSequences(names, fresh.length) : 0;
 				for (const event of fresh) {
 					const name = eventFile(event.id);
 					const file = path.join(this.#dir, name);
@@ -240,6 +234,23 @@ export class HindsightOutbox {
 			}
 			return bodies;
 		});
+	}
+
+	/**
+	 * Reserves `count` sequences, under the queue lock, by advancing the destination's record before any
+	 * event carrying them is written: a write that fails afterwards leaves a gap, never a reused number.
+	 * A missing or damaged record, or one with no room left, is rebuilt from the pending events.
+	 */
+	async #reserveSequences(names: string[], count: number): Promise<number> {
+		const record = path.join(this.#dir, SEQUENCE_FILE);
+		const fits = (next: number) => isSequence(next) && next <= Number.MAX_SAFE_INTEGER - (count - 1);
+		let next = await readSequence(record);
+		// Only a damaged event holds a sequence this high; once a drain sends it, the rebuilt sequence starts over.
+		// The bound is checked without adding to `next`, which past 2^53 would round back into range.
+		if (next === undefined || !fits(next)) next = await scanSequence(this.#dir, names);
+		if (!fits(next)) throw new Error("no safe integer sequence is left for this call's events");
+		await writeFileAtomically(record, String(next + count));
+		return next;
 	}
 
 	/**
@@ -366,12 +377,28 @@ export class HindsightOutbox {
 		await this.#options.ensureBank();
 		for (const group of groups.values()) {
 			for (let start = 0; start < group.length; start += BATCH_SIZE) {
-				if (!(await this.#deliverBatch(group.slice(start, start + BATCH_SIZE), result))) {
+				const batch = await this.#current(group.slice(start, start + BATCH_SIZE));
+				if (batch.length > 0 && !(await this.#deliverBatch(batch, result))) {
 					result.kept = (await eventFiles(this.#dir)).length;
 					return;
 				}
 			}
 		}
+	}
+
+	/**
+	 * Drops the transcript snapshots in `batch` that changed since this drain read them: a direct send
+	 * discarded one it delivered or superseded, or a newer snapshot replaced it. Sending it now would
+	 * overwrite that newer document with older turns; a replacement goes out with the next drain.
+	 */
+	async #current(batch: Pending[]): Promise<Pending[]> {
+		if (batch.every(({ event }) => event.documentId === undefined)) return batch;
+		const unchanged = await withFileLock(path.join(this.#dir, "queue"), () =>
+			Promise.all(
+				batch.map(async ({ file, body, event }) => event.documentId === undefined || (await holds(file, body))),
+			),
+		);
+		return batch.filter((_, index) => unchanged[index]);
 	}
 
 	/** Returns false when a retryable failure should stop this drain. */
@@ -499,16 +526,31 @@ async function eventFiles(dir: string): Promise<string[]> {
 	return (await fs.readdir(dir)).filter(name => EVENT_FILE.test(name));
 }
 
-/** Deletes `file` while it still holds `body`; a file a newer write replaced, or one already gone, stays as is. */
-async function removeIfUnchanged(file: string, body: string): Promise<void> {
-	let current: string;
+/** Whether `file` still holds `body`; a file already gone does not. */
+async function holds(file: string, body: string): Promise<boolean> {
 	try {
-		current = await fs.readFile(file, "utf8");
+		return (await fs.readFile(file, "utf8")) === body;
 	} catch (error) {
-		if (isEnoent(error)) return;
+		if (isEnoent(error)) return false;
 		throw error;
 	}
-	if (current === body) await fs.rm(file, { force: true });
+}
+
+/** Deletes `file` while it still holds `body`; a file a newer write replaced, or one already gone, stays as is. */
+async function removeIfUnchanged(file: string, body: string): Promise<void> {
+	if (await holds(file, body)) await fs.rm(file, { force: true });
+}
+
+/** The recorded next sequence, or undefined when the record is missing or not a decimal integer. */
+async function readSequence(record: string): Promise<number | undefined> {
+	let text: string;
+	try {
+		text = await fs.readFile(record, "utf8");
+	} catch (error) {
+		if (isEnoent(error)) return undefined;
+		throw error;
+	}
+	return /^\d+$/.test(text) ? Number(text) : undefined;
 }
 
 /**
@@ -517,7 +559,7 @@ async function removeIfUnchanged(file: string, body: string): Promise<void> {
  * a drain quarantines the first and sends the second before every sequenced event. Any other read failure
  * is thrown, since skipping a pending event could place this call before it.
  */
-async function nextSequence(dir: string, names: string[]): Promise<number> {
+async function scanSequence(dir: string, names: string[]): Promise<number> {
 	const sequences = await Promise.all(
 		names.map(async name => {
 			let text: string;
