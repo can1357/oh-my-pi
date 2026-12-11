@@ -7,6 +7,7 @@ import { INTENT_FIELD } from "@oh-my-pi/pi-wire";
 import {
 	type Archive,
 	type ArchiveView,
+	archiveInShape,
 	archiveSourceText,
 	type CompactionPreparation,
 	type CompactionResult,
@@ -844,15 +845,46 @@ describe("compact", () => {
 		expect(statedGrids(result.summary)).toEqual(frameGrids(archive.frames));
 	});
 
-	it("states both grids of a 2048px reader's overflowing archive", async () => {
+	it("states both grids of an overflowing 8on22/8on16 archive", async () => {
 		// 8on22-bw edges with an 8on16-bw middle: same width, more rows.
-		const lines = Array.from({ length: 40_000 }, (_, i) => `line ${i} ${"x".repeat(i % 40)} id ${i * 7}`);
-		const model = { api: "google-generative-ai", id: "gemini-3.8-flash" };
+		const lines = Array.from({ length: 20_000 }, (_, i) => `line ${i} ${"x".repeat(i % 40)} id ${i * 7}`);
+		const model = { api: "openai-responses", id: "gpt-5.5" };
 		const result = await compactWith([user(lines.join("\n"))], { model, maxFrames: 10, frameSize: undefined });
 		const archive = archiveOf(result)!;
 		expect(archive.truncatedChars).toBeGreaterThan(0);
-		expect(frameGrids(archive.frames)).toEqual(["256x93", "256x128"]);
-		expect(statedGrids(result.summary)).toEqual(["256x93", "256x128"]);
+		expect(frameGrids(archive.frames)).toEqual(["196x71", "196x98"]);
+		expect(statedGrids(result.summary)).toEqual(["196x71", "196x98"]);
+	});
+
+	it("keeps overflowing 2048px Gemini archives in 8on22-bw while preserving 1568px foveation", async () => {
+		const messages = [
+			user(Array.from({ length: 40_000 }, (_, i) => `line ${i} ${"x".repeat(i % 40)} id ${i * 7}`).join("\n")),
+		];
+		const model = { api: "google-interactions", provider: "google-ai-ultra", id: "gemini-4-neon" } as const;
+		const compact10 = (target: ShapeTarget) =>
+			compactWith(messages, { model: target, maxFrames: 10, frameSize: undefined });
+		const result = await compact10(model);
+		const archive = archiveOf(result)!;
+		expect(archive.truncatedChars).toBeGreaterThan(0);
+		expect(frameGrids(archive.frames)).toEqual(["256x93"]);
+		expect(statedGrids(result.summary)).toEqual(["256x93"]);
+		expect(archiveInShape(archive, resolveShape(model), model)).toBe(true);
+		// Below 1568px, dense middle foveation stays active.
+		const small = await compact10({ ...model, snapcompactShape: { variant: "8on22-bw", frameSize: 1568 } });
+		expect(frameGrids(archiveOf(small)!.frames)).toEqual(["196x71", "196x98"]);
+		// Non-Google wires (Devin, OpenRouter) follow the same rule and reject legacy 256x128 middle frames.
+		const devinCarbon = { api: "devin-agent", provider: "devin", id: "gemini-4-carbon" } as const;
+		const openrouterNeon = { api: "openai-completions", provider: "openrouter", id: "google/gemini-4-neon" } as const;
+		const openrouterArchive = archiveOf(await compact10(openrouterNeon))!;
+		expect(frameGrids(openrouterArchive.frames)).toEqual(["256x93"]);
+		const legacy = (base: Archive): Archive => ({
+			...base,
+			frames: base.frames.map((f, i) => (i === 3 ? { ...f, rows: 128 } : f)),
+		});
+		expect(archiveInShape(legacy(archive), resolveShape(model), model)).toBe(false);
+		expect(archiveInShape(archive, resolveShape(devinCarbon), devinCarbon)).toBe(true);
+		expect(archiveInShape(legacy(archive), resolveShape(devinCarbon), devinCarbon)).toBe(false);
+		expect(archiveInShape(legacy(openrouterArchive), resolveShape(openrouterNeon), openrouterNeon)).toBe(false);
 	});
 
 	it("states the dense grid alone when an archive's only frame is its dense middle", async () => {

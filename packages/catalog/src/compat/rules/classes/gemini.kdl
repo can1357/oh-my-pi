@@ -25,6 +25,11 @@ class "gemini" {
 		revision ">=0" {
 			thinking-efforts "minimal" "low" "medium" "high"
 		}
+		// Gemini 3.5 Flash-Lite cannot read 8px snapcompact frames at 2048px,
+		// 1568px, or `ultra_high` media resolution; give it kept archive text.
+		revision ">=3.5 <3.6" {
+			snapcompact-text-archive #true
+		}
 	}
 	// Direct Gemini 2.5 thinking budgets. Flash and Lite share the lower
 	// documented ceiling; Pro keeps the full 32k high tier.
@@ -109,6 +114,16 @@ class "gemini" {
 	// does not reproduce.
 	revision ">=4 <5" {
 		fold-user-after-tool-result #true
+	}
+	// On Google AI Ultra (Interactions API), Gemini 4 Carbon edits from imaged
+	// `read` results within 2 misses over 80 attempts (1 per 40; 77/80 vs 79/80
+	// text at 2048px, 82.6% fewer input tokens); Neon missed the strict bar
+	on "google-ai-ultra" {
+		on-api "google-interactions" {
+			models "gemini-4-carbon" {
+				snapcompact-image-reads "catalog-endpoint"
+			}
+		}
 	}
 	// Gemini 4 models decode past one 65,536-token streaming segment only when
 	// the request's `maxOutputTokens` is larger (up to 1,048,576 minus input);
@@ -251,7 +266,12 @@ class "gemini" {
 // tool output (snapcompact research/bench_tool.py: F1 .998; 1568px 1.000 on
 // 1.5x the frames; `8on16-bw` .549, denser grids exhaust reasoning) and
 // recalls 800k chars of prose better than at 1568px (mono_prod.py: .925 vs .898).
+// Keep foveated middle pages out of `8on16-bw` above 1568px: at 2048px,
+// `8on16-bw` packs 256x128 cells into the same fixed token budget, dropping
+// Neon/Hydrogen/Carbon recall sharply and driving Carbon into 65k-token
+// thinking timeouts, while 1568px (`196x98`) stays legible.
 class "gemini" {
 	snapcompact-variant "8on22-bw"
+	snapcompact-dense-max-frame-size 1568
 	snapcompact-frame-size 2048
 }
