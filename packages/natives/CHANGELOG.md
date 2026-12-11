@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [19.5.1] - 2026-12-11
+
 ### Added
 
 - Added `VcsGitRepo.logCommits` for structured Git history queries with commit range, path, and message filters ([#22495](https://github.com/can1357/oh-my-pi/pull/22495) by [@asuffield](https://github.com/asuffield)).
