@@ -44,6 +44,7 @@
 
 ### Fixed
 
+- ACP steering requests now wait for the client prompt's own run instead of being injected into an unrelated background run that happens to be streaming, so their answers are no longer dropped or attributed to the wrong prompt ([#19316](https://github.com/can1357/oh-my-pi/pull/19316) by [@eggpeat](https://github.com/eggpeat))
 - `find` keeps source indentation in unranked keyword matches. In Tern, selecting a fallback snippet copies its tabs as tabs, even when semantic search is unavailable.
 - `--from-codex` imports sessions whose rollouts Codex has compressed (`.jsonl.zst`) instead of failing to read them
 - The auto-compaction row shows as soon as compaction starts instead of after its first pass, and auto-shake on a long session that was compacted before no longer freezes the terminal for a second before your prompt is sent.

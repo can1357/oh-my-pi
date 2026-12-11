@@ -352,10 +352,21 @@ export interface AgentOptions extends AgentToolCallingOptions {
 
 export interface AgentPromptOptions {
 	toolChoice?: ToolChoice;
+	/**
+	 * Opaque token identifying the dispatcher that claims this run; recorded on
+	 * `AgentState.runOwner` at the streaming claim (synchronously, before the
+	 * run's first await). Hosts use it to attribute the live run — e.g. to keep
+	 * steering admissions tied to the dispatch that started the run. Omitted by
+	 * autonomous claimants, which resets the attribution.
+	 */
+	owner?: unknown;
 }
 
 /** Controls a continuation without changing the model or the session's configured reasoning level. */
 export interface AgentContinueOptions {
+	/** Opaque owner token recorded on `AgentState.runOwner` for this continuation. */
+	owner?: unknown;
+	/** Drain the queue without making a model call on its own when nothing is delivered. */
 	queuedOnly?: boolean;
 	/** Apply to the first model dispatch only, and only if it still targets this model. */
 	firstRequestEffort?: { model: Model; effort: Effort };
@@ -1873,6 +1884,9 @@ export class Agent {
 		this.#resolveRunningPrompt = resolve;
 		const continuationAbortController = new AbortController();
 		this.#abortController = continuationAbortController;
+		// Claim: stamp the owner synchronously (before the first await below) so
+		// `state.runOwner` always names the live run — see AgentState.runOwner.
+		this.#state.runOwner = options?.owner;
 		this.#state.isStreaming = true;
 		this.#state.streamMessage = null;
 		this.#state.error = undefined;
@@ -1961,6 +1975,13 @@ export class Agent {
 		const loopSignal = continuationSignal
 			? AbortSignal.any([loopAbortController.signal, continuationSignal])
 			: loopAbortController.signal;
+		if (!runStateClaimed) {
+			// First claim of this run (the prompt() path; #continue claims in its
+			// own synchronous prefix and passes runStateClaimed=true): stamp the
+			// claiming caller's owner. Every claim overwrites it, so a value read
+			// while streaming always names the live run.
+			this.#state.runOwner = options?.owner;
+		}
 		const detachController = new AbortController();
 		this.#detachController = detachController;
 		this.#state.isStreaming = true;
