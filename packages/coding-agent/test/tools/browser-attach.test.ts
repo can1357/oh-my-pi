@@ -742,7 +742,8 @@ describe("pickElectronTarget", () => {
 	test.skipIf(!CHROMIUM_AVAILABLE)(
 		"reports a connected browser's own viewport on open and observe, and applies one an open asks for",
 		async () => {
-			const flags = ["--window-size=900,700", "--force-device-scale-factor=2"];
+			// Start on about:blank so the test does not depend on the network.
+			const flags = ["--window-size=900,700", "--force-device-scale-factor=2", "about:blank"];
 			await using chromium = await spawnChromium("omp-connected-viewport-", flags);
 			await using prelude = makePrelude("connected-viewport");
 			const { invoke, run } = prelude;
@@ -807,6 +808,68 @@ try {
 		},
 		30_000,
 	);
+
+	// Blank, internal and HTTP documents exercise different Chromium page classes.
+	for (const startPage of ["about:blank", "chrome://version/", "a locally served web page"]) {
+		test.skipIf(!CHROMIUM_AVAILABLE)(
+			`applies an open's viewport to a connected borrowed tab on committed ${startPage}`,
+			async () => {
+				using server = serve(
+					() =>
+						new Response("<!doctype html><title>start</title><p>start page</p>", {
+							headers: { "content-type": "text/html" },
+						}),
+				);
+				await using chromium = await spawnChromium("omp-connected-start-", [
+					"--window-size=900,700",
+					"--force-device-scale-factor=2",
+					"about:blank",
+				]);
+				await using prelude = makePrelude("connected-start");
+				const name = uniqueName("connected-start");
+				const start = startPage === "a locally served web page" ? server.url.href : startPage;
+				const puppeteer = await loadPuppeteer();
+				const driver = await puppeteer.connect({ browserURL: chromium.cdpUrl, defaultViewport: null });
+				let target: string;
+				try {
+					const startTarget = await driver.waitForTarget(candidate => String(candidate.type()) === "page", {
+						timeout: 10_000,
+					});
+					const startTab = await startTarget.page();
+					if (!startTab) throw new Error("Expected Chromium's startup tab");
+					expect(startTab.url()).toBe("about:blank");
+					// Navigate here: chrome://version/ on Chromium's argv can open a new-tab page instead.
+					// Finish the load before sizing so the open adopts a committed document.
+					await startTab.goto(start, { waitUntil: "load", timeout: 10_000 });
+					const committed = await startTab.evaluate("({ href: location.href, readyState: document.readyState })");
+					expect(committed).toEqual({ href: start, readyState: "complete" });
+					const targetId = privateTargetId(startTab.target());
+					if (!targetId) throw new Error("Expected Chromium's startup tab to have a target id");
+					target = targetId;
+				} finally {
+					await driver.disconnect();
+				}
+				const viewport = { width: 390, height: 844 };
+				const asked = { ...viewport, deviceScaleFactor: 2 };
+				const opened = await prelude.invoke({
+					action: "open",
+					name,
+					app: chromium.cdpUrl,
+					target,
+					viewport,
+				});
+				expect(getTab(name)?.targetId).toBe(target);
+				expect(opened.details).toMatchObject({ viewport: asked });
+				expect(
+					await prelude.run(
+						name,
+						"return await tab.evaluate(() => ({ href: location.href, width: innerWidth, height: innerHeight, deviceScaleFactor: devicePixelRatio }));",
+					),
+				).toMatchObject({ value: { href: start, ...asked } });
+			},
+			30_000,
+		);
+	}
 
 	test.skipIf(!CHROMIUM_AVAILABLE)(
 		"keeps a tab on a connection-scoped CDP endpoint through tab listing and a worker exit",
