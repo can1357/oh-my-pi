@@ -1,5 +1,5 @@
 import { Effort, STANDARD_EFFORTS } from "@oh-my-pi/pi-catalog/effort";
-import { clampThinkingLevelForModel, getSupportedStandardEfforts } from "@oh-my-pi/pi-catalog/model-thinking";
+import { clampThinkingLevelForModel, defaultSupportedEffort, getSupportedStandardEfforts } from "@oh-my-pi/pi-catalog/model-thinking";
 import {
 	applyThinkingCapability,
 	readThinkingCapability,
@@ -552,7 +552,14 @@ export function withProbedThinking<TApi extends Api>(
 		// encodings here would test the ON shape under each dialect instead — and a
 		// dialect that happens to look silent can be mis-learned as an off switch,
 		// then reshape later effort requests (#22021).
-		if (thinking.requiresEffort && !thinking.suppressWhenOff) {
+		if (
+			thinking.requiresEffort &&
+			!thinking.suppressWhenOff &&
+			// Without a supported ladder there is no effort floor to clamp to —
+			// match normalizeMandatoryReasoningOptions and treat the request as
+			// an ordinary off switch.
+			defaultSupportedEffort(model) !== undefined
+		) {
 			const cached = readThinkingCapability(model, dbPath);
 			return run(cached ? applyThinkingCapability(model, cached) : model, context, options);
 		}
