@@ -285,7 +285,7 @@ function exitWithError(message: string, code = 1): never {
 }
 
 /** Writes `text` dimmed and quits: startup armed long-lived handles that would keep the process alive. */
-export function exitWithNotice(parsedArgs: Pick<Args, "mode" | "outputSchema">, text: string): never {
+function exitWithNotice(parsedArgs: Pick<Args, "mode" | "outputSchema">, text: string): never {
 	writeStartupNotice(parsedArgs, `${chalk.dim(text)}\n`);
 	stopStartupWatchdog();
 	// An --output-schema launch that ends here printed no result.
