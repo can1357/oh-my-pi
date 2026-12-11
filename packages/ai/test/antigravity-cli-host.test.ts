@@ -11,6 +11,7 @@ import {
 import { StepWriter } from "@oh-my-pi/pi-ai/providers/antigravity-cli/step-writer";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import type { Context, Message, Model, ToolResultMessage, UserMessage } from "@oh-my-pi/pi-ai/types";
+import type { ContentBlock } from "@oh-my-pi/pi-utils/acp";
 import type { McpToolOutput } from "@oh-my-pi/pi-ai/providers/antigravity-cli/mcp-bridge";
 import { assistantMessage, testModel } from "./helpers/uai2";
 
@@ -42,6 +43,7 @@ class Harness {
 	readonly transports: FakeTransport[] = [];
 	readonly loadSessions: string[] = [];
 	readonly sessions: string[] = [];
+	readonly prompts: ContentBlock[][] = [];
 	readonly geminiDir = fs.mkdtempSync(path.join(os.tmpdir(), "agy-host-test-"));
 
 	schedule = (delayMs: number, callback: () => void): FakeTimer => {
@@ -67,7 +69,8 @@ class Harness {
 			},
 			closeSession: async () => ({}),
 			setSessionConfigOption: async () => ({ configOptions: [] }),
-			prompt: async (params: { sessionId: string }) => {
+			prompt: async (params: Parameters<AgyConnection["prompt"]>[0]) => {
+				this.prompts.push(params.prompt);
 				this.emitText(options, params.sessionId, "ok");
 				return { stopReason: "end_turn" };
 			},
@@ -123,16 +126,78 @@ function readResult(writer: StepWriter, text: string): ToolResultMessage {
 	};
 }
 
-it("rejects an oversized UTF-8 replay before starting a new conversation", async () => {
+it("trims old history while preserving the latest task and request in a new conversation", async () => {
 	const harness = new Harness();
 	const host = new AgyHost(harness.geminiDir, {
 		schedule: harness.schedule,
 		startTransport: harness.startTransport,
 	});
 	try {
-		const history = assistantMessage([{ type: "text", text: "é".repeat(75_000) }], { stopReason: "stop" });
-		await expect(harness.step([user("earlier request"), history, user("latest request")], host)).rejects.toThrow(
-			/Antigravity CLI conversation replay.*byte limit.*prompt was not sent/,
+		const oldAnswer = assistantMessage([{ type: "text", text: "é".repeat(75_000) }], { stopReason: "stop" });
+		const recentAnswer = assistantMessage([{ type: "text", text: "recent answer" }], { stopReason: "stop" });
+		await harness.step(
+			[user("original task"), oldAnswer, user("recent task"), recentAnswer, user("latest request")],
+			host,
+		);
+		expect(harness.sessions).toHaveLength(1);
+		const sent = harness.prompts[0]!.flatMap(block => (block.type === "text" ? [block.text] : [])).join("\n");
+		expect(sent).toContain("original task");
+		expect(sent).toContain("recent task");
+		expect(sent).toContain("recent answer");
+		expect(sent).toContain("latest request");
+		expect(sent).toContain("<omitted-history");
+		expect(sent).not.toContain("é".repeat(75_000));
+	} finally {
+		host.close();
+		fs.rmSync(harness.geminiDir, { recursive: true, force: true });
+	}
+});
+
+it.each(["stop", "toolUse"] as const)(
+	"does not replay a tool result without its active task (%s)",
+	async stopReason => {
+		const harness = new Harness();
+		const host = new AgyHost(harness.geminiDir, {
+			schedule: harness.schedule,
+			startTransport: harness.startTransport,
+		});
+		try {
+			const call = assistantMessage([{ type: "toolCall", id: "active", name: "read", arguments: {} }], {
+				stopReason,
+			});
+			const messages: Message[] = [
+				user("original task"),
+				assistantMessage([{ type: "text", text: "finished the original task" }], { stopReason: "stop" }),
+				user("current task ".repeat(500)),
+				call,
+				{ role: "developer", content: "Keep going.", timestamp: 0 },
+				{
+					role: "toolResult",
+					toolCallId: "active",
+					toolName: "read",
+					content: [{ type: "text", text: "r".repeat(146_000) }],
+					isError: false,
+					timestamp: 0,
+				},
+			];
+			await expect(harness.step(messages, host)).rejects.toThrow(/required context.*prompt was not sent/);
+			expect(harness.prompts).toEqual([]);
+		} finally {
+			host.close();
+			fs.rmSync(harness.geminiDir, { recursive: true, force: true });
+		}
+	},
+);
+
+it("rejects input over the replay limit before starting a new conversation", async () => {
+	const harness = new Harness();
+	const host = new AgyHost(harness.geminiDir, {
+		schedule: harness.schedule,
+		startTransport: harness.startTransport,
+	});
+	try {
+		await expect(harness.step([user("é".repeat(75_000))], host)).rejects.toThrow(
+			/Antigravity CLI input is 150002 bytes, over the 150000-byte replay limit.*prompt was not sent/,
 		);
 		expect(harness.sessions).toEqual([]);
 	} finally {

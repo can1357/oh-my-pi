@@ -6,6 +6,7 @@ import {
 	toolResultDelivery,
 } from "@oh-my-pi/pi-ai/providers/antigravity-cli/reconcile";
 import type { ImageContent, Message, TextContent, UserMessage } from "@oh-my-pi/pi-ai/types";
+import type { ContentBlock } from "@oh-my-pi/pi-utils/acp";
 import { assistantMessage, toolResultMessage } from "./helpers/uai2";
 
 function user(content: string | (TextContent | ImageContent)[]): UserMessage {
@@ -211,6 +212,244 @@ describe("antigravity-cli toolResultDelivery", () => {
 });
 
 describe("antigravity-cli replayPrompt", () => {
+	const LIMIT = 150_000;
+	const texts = (blocks: ContentBlock[]) => blocks.flatMap(block => (block.type === "text" ? [block.text] : []));
+	// agy counts UTF-8 text, plus framing per block.
+	const bytes = (blocks: ContentBlock[]) =>
+		texts(blocks).reduce((sum, text) => sum + Buffer.byteLength(text, "utf8") + 2, 0);
+	const omittedCount = (blocks: ContentBlock[]) => {
+		const match = texts(blocks)
+			.join("\n")
+			.match(/<omitted-history messages="(\d+)">/);
+		return match ? Number(match[1]) : undefined;
+	};
+	/** `count` finished turns, each answer padded to `answerBytes`. */
+	const turns = (count: number, answerBytes: number): Message[] =>
+		Array.from({ length: count }, (_, index) => [
+			user(`question ${index}`),
+			assistantMessage([{ type: "text", text: `answer ${index} `.padEnd(answerBytes, "a") }], {
+				stopReason: "stop",
+			}),
+		]).flat();
+	const summary = (text: string): UserMessage => ({
+		...user(text),
+		attribution: "agent",
+		historyRewriteAt: 1,
+	});
+
+	it("replays the newest turns that fit and counts the earlier messages it left out", () => {
+		const history = turns(20, 20_000);
+		const blocks = replayPrompt([...history, user("latest request")]);
+		const sent = texts(blocks);
+		expect(bytes(blocks)).toBeLessThanOrEqual(LIMIT);
+		expect(sent.some(text => text.startsWith("answer 19 "))).toBe(true);
+		expect(sent.some(text => text.startsWith("answer 0 "))).toBe(false);
+		const kept = sent.filter(text => text === "<user>" || text === "<assistant>").length;
+		expect(kept).toBeGreaterThan(0);
+		expect(omittedCount(blocks)).toBe(history.length - kept);
+		expect(sent.at(-1)).toBe("latest request");
+	});
+
+	it("leaves out a tool result whose call did not fit", () => {
+		const history: Message[] = [
+			user("read it"),
+			assistantMessage([{ type: "toolCall", id: "agy_1", name: "read", arguments: { note: "c".repeat(20_000) } }]),
+			toolResultMessage("agy_1", "r".repeat(130_000)),
+			assistantMessage([{ type: "text", text: "after the read" }], { stopReason: "stop" }),
+		];
+		const sent = texts(replayPrompt([...history, user("latest request")]));
+		expect(sent.some(text => text.startsWith("<tool_result"))).toBe(false);
+		expect(sent).toContain("after the read");
+		expect(sent.at(-1)).toBe("latest request");
+	});
+
+	it("keeps a leading compaction summary ahead of the newest turns", () => {
+		const blocks = replayPrompt([summary("SUMMARY of older work"), ...turns(20, 20_000), user("latest request")]);
+		const sent = texts(blocks);
+		expect(bytes(blocks)).toBeLessThanOrEqual(LIMIT);
+		const noteAt = sent.findIndex(text => text.startsWith("<omitted-history"));
+		expect(sent.indexOf("SUMMARY of older work")).toBeGreaterThan(-1);
+		expect(sent.indexOf("SUMMARY of older work")).toBeLessThan(noteAt);
+		expect(sent.some(text => text.startsWith("answer 19 "))).toBe(true);
+	});
+
+	it("keeps system instruction frames carried by a compaction summary", () => {
+		const systemFrame = img("c3lzdGVtLWZyYW1l");
+		const carrier: UserMessage = {
+			role: "user",
+			attribution: "agent",
+			historyRewriteAt: 1,
+			timestamp: 0,
+			content: [
+				{ type: "text", text: "=== OPERATING INSTRUCTIONS" },
+				systemFrame,
+				{ type: "text", text: "summary" },
+			],
+		};
+		const blocks = replayPrompt([carrier, ...turns(20, 20_000), user("latest request")]);
+		expect(blocks).toContainEqual(systemFrame);
+		expect(bytes(blocks)).toBeLessThanOrEqual(LIMIT);
+	});
+
+	it("keeps a recent tool call with all of its results when backfilling", () => {
+		const blocks = replayPrompt([
+			user("original task"),
+			assistantMessage([{ type: "text", text: "o".repeat(160_000) }], { stopReason: "stop" }),
+			user("inspect recent items"),
+			assistantMessage([
+				{ type: "toolCall", id: "recent-1", name: "read", arguments: { path: "one" } },
+				{ type: "toolCall", id: "recent-2", name: "read", arguments: { path: "two" } },
+			]),
+			toolResultMessage("recent-1", "result one"),
+			toolResultMessage("recent-2", "result two"),
+			assistantMessage([{ type: "text", text: "recent answer" }], { stopReason: "stop" }),
+			user("latest request"),
+		]);
+		const sent = texts(blocks).join("\n");
+		expect(sent).toContain("recent-1");
+		expect(sent).toContain("result one");
+		expect(sent).toContain("recent-2");
+		expect(sent).toContain("result two");
+		expect(sent).not.toContain("o".repeat(149_000));
+		expect(bytes(blocks)).toBeLessThanOrEqual(LIMIT);
+	});
+
+	it("keeps the task and tool results across mid-run steering", () => {
+		const history: Message[] = [
+			user("original task"),
+			assistantMessage([{ type: "text", text: "o".repeat(160_000) }], { stopReason: "stop" }),
+			user("active task"),
+			assistantMessage([{ type: "toolCall", id: "call-one", name: "read", arguments: {} }]),
+			toolResultMessage("call-one", "first result"),
+			{ role: "developer", content: "Steer the current run.", timestamp: 0 },
+			assistantMessage([{ type: "toolCall", id: "call-two", name: "read", arguments: {} }]),
+			toolResultMessage("call-two", "second result"),
+		];
+		const sent = texts(replayPrompt(history)).join("\n");
+		expect(sent).toContain("original task");
+		expect(sent).toContain("active task");
+		expect(sent).toContain("Steer the current run.");
+		expect(sent).toContain("first result");
+		expect(sent).toContain("second result");
+		expect(sent).not.toContain("o".repeat(160_000));
+		expect(sent).toEndWith("do not ask what to work on.");
+	});
+
+	it("preserves literal omission markup in the user's task", () => {
+		const literal = '<omitted-history messages="0">literal user text</omitted-history>';
+		const blocks = replayPrompt([
+			user(literal),
+			assistantMessage([{ type: "text", text: "o".repeat(160_000) }], { stopReason: "stop" }),
+			user("recent task"),
+			assistantMessage([{ type: "text", text: "recent answer" }], { stopReason: "stop" }),
+			user("latest request"),
+		]);
+		const sent = texts(blocks);
+		expect(sent).toContain(literal);
+		expect(sent.filter(text => text.startsWith("<omitted-history")).length).toBe(2);
+	});
+
+	it("leaves out a compaction summary over the limit instead of rejecting the new input", () => {
+		const blocks = replayPrompt([summary("s".repeat(160_000)), user("latest request")]);
+		expect(bytes(blocks)).toBeLessThanOrEqual(LIMIT);
+		expect(omittedCount(blocks)).toBe(1);
+		expect(texts(blocks).at(-1)).toBe("latest request");
+	});
+
+	it("sends input at the limit alone and rejects input over it", () => {
+		// 74,999 two-byte characters plus 2 bytes of framing is exactly the limit.
+		const atLimit = "é".repeat(74_999);
+		expect(replayPrompt([user(atLimit)])).toEqual([{ type: "text", text: atLimit }]);
+		expect(() => replayPrompt([user(`${atLimit}é`)])).toThrow(
+			"Antigravity CLI input is 150002 bytes, over the 150000-byte replay limit. Shorten it or use another model; the prompt was not sent.",
+		);
+	});
+
+	it("rejects when a prompt at the limit leaves no room for a history note", () => {
+		expect(() => replayPrompt([...turns(1, 100), user("é".repeat(74_999))])).toThrow(
+			/required context.*prompt was not sent/,
+		);
+	});
+
+	it("preserves the original task and its snapcompact instruction frames when trimming", () => {
+		const systemFrame = img("c3lzdGVtLWZyYW1l");
+		const task = {
+			...user([{ type: "text", text: "original task" }, systemFrame]),
+			attribution: "user" as const,
+			historyRewriteAt: 1,
+		};
+		const blocks = replayPrompt([task, ...turns(20, 20_000), user("latest request")]);
+		const sent = texts(blocks);
+		expect(blocks).toContainEqual(systemFrame);
+		expect(sent).toContain("original task");
+		expect(sent.some(text => text.startsWith("answer 19 "))).toBe(true);
+		expect(bytes(blocks)).toBeLessThanOrEqual(LIMIT);
+	});
+
+	it("pairs reused tool call ids with their nearest earlier call", () => {
+		const blocks = replayPrompt([
+			user("original task"),
+			assistantMessage([{ type: "toolCall", id: "reused", name: "read", arguments: { turn: 1 } }]),
+			toolResultMessage("reused", "first result"),
+			assistantMessage([{ type: "text", text: "o".repeat(160_000) }], { stopReason: "stop" }),
+			user("second task"),
+			assistantMessage([{ type: "toolCall", id: "reused", name: "read", arguments: { turn: 2 } }]),
+			toolResultMessage("reused", "second result"),
+			assistantMessage([{ type: "text", text: "latest answer" }], { stopReason: "stop" }),
+			user("latest request"),
+		]);
+		const sent = texts(blocks).join("\n");
+		expect(sent).toContain('"turn":2');
+		expect(sent).toContain("second result");
+		expect(sent).not.toContain("o".repeat(160_000));
+		expect(bytes(blocks)).toBeLessThanOrEqual(LIMIT);
+	});
+
+	it("keeps a developer-only continuation with its active tool result", () => {
+		const blocks = replayPrompt([
+			user("task"),
+			assistantMessage([{ type: "text", text: "o".repeat(160_000) }], { stopReason: "stop" }),
+			user("active operation"),
+			assistantMessage([{ type: "toolCall", id: "active-call", name: "read", arguments: {} }]),
+			toolResultMessage("active-call", "latest result"),
+			{ role: "developer", content: "Continue the operation.", timestamp: 0 },
+		]);
+		const sent = texts(blocks);
+		expect(sent).toContain("Continue the operation.");
+		expect(sent).toContain("task");
+		expect(sent).toContain("active operation");
+		expect(sent).toContain("latest result");
+		expect(sent).not.toContain("o".repeat(160_000));
+		expect(bytes(blocks)).toBeLessThanOrEqual(LIMIT);
+	});
+
+	it("rejects an oversized active tool continuation instead of dropping its task", () => {
+		const history: Message[] = [
+			user("t".repeat(147_000)),
+			assistantMessage([{ type: "toolCall", id: "active-call", name: "read", arguments: {} }]),
+			toolResultMessage("active-call", "r".repeat(6_000)),
+		];
+		expect(() => replayPrompt(history)).toThrow(/required context.*prompt was not sent/);
+	});
+
+	it("keeps a completed tool result over a pending call for a side question", () => {
+		const blocks = replayPrompt([
+			user("original task"),
+			assistantMessage([{ type: "text", text: "o".repeat(160_000) }], { stopReason: "stop" }),
+			user("active task"),
+			assistantMessage([{ type: "toolCall", id: "done", name: "read", arguments: {} }]),
+			toolResultMessage("done", "completed result ".padEnd(60_000, "r")),
+			assistantMessage([
+				{ type: "toolCall", id: "pending", name: "read", arguments: { note: "p".repeat(100_000) } },
+			]),
+			user("what did the read return?"),
+		]);
+		const sent = texts(blocks);
+		expect(sent.some(text => text.startsWith("completed result "))).toBe(true);
+		expect(sent.at(-1)).toBe("what did the read return?");
+		expect(bytes(blocks)).toBeLessThanOrEqual(LIMIT);
+	});
+
 	it("resumes the running turn when a mid-turn transcript ends in a tool result", () => {
 		const blocks = replayPrompt(turn().slice(0, 3));
 		const last = blocks.at(-1);
