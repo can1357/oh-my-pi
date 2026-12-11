@@ -1402,11 +1402,18 @@ export class SessionTools {
 	 */
 	async syncAfterModelChange(previousEditMode: EditModeSetting, options?: { retryFallback?: boolean }): Promise<void> {
 		const currentEditMode = this.resolveActiveEditMode();
+		// Capture the live prompt-model key before the awaited rebuild: a manual
+		// selection landing mid-render makes the rendered prompt stale, and
+		// committing it would record the newer model's key over the old model's
+		// bytes, so the newer model's own synchronization would then see no key
+		// change and skip repairing the prompt.
+		const promptModelKey = this.#currentPromptModelKey();
+		const stillCurrentModel = (): boolean => this.#currentPromptModelKey() === promptModelKey;
 		const templateChanged = this.#currentPromptTemplate() !== this.#promptTemplate;
 		if (options?.retryFallback) {
 			const inlineDescriptorsChanged = this.#currentInlineDescriptors() !== this.#promptInlineDescriptors;
 			if (previousEditMode !== currentEditMode || inlineDescriptorsChanged || templateChanged) {
-				await this.refreshBaseSystemPrompt();
+				await this.refreshBaseSystemPrompt(stillCurrentModel);
 			}
 			return;
 		}
@@ -1414,7 +1421,7 @@ export class SessionTools {
 		// The system prompt selects model-specific policy even when it does not display the model id.
 		const modelChanged = this.#currentPromptModelKey() !== this.#promptModelKey;
 		if (editModeChanged || modelChanged || templateChanged) {
-			await this.refreshBaseSystemPrompt();
+			await this.refreshBaseSystemPrompt(stillCurrentModel);
 		}
 	}
 

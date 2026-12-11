@@ -3,11 +3,14 @@ import type { AgentMessage, SyntheticToolResultDetails } from "@oh-my-pi/pi-agen
 import type { AssistantMessage, ToolResultMessage } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { kCursorExecResolved } from "@oh-my-pi/pi-ai/utils/block-symbols";
+import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import type { Model, Usage } from "@oh-my-pi/pi-catalog/types";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
+import { buildSessionContext } from "@oh-my-pi/pi-coding-agent/session/session-context";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import {
 	type RecoveryCompactionResult,
 	kUsageLimitRequestProvider,
@@ -175,6 +178,7 @@ function createHost(current: Model = model, options: HostOptions = {}): TurnReco
 		setModelWithProviderSessionReset: async () => {},
 		resolveActiveEditMode: () => "hashline",
 		syncAfterModelChange: async () => {},
+		refreshBaseSystemPrompt: async () => {},
 		resetCurrentResponsesProviderSession: () => {},
 		maybeAutoRedeemReset: async () => ({ restored: false }),
 		runAutoCompaction: async () => ({ continuationScheduled: false }) as RecoveryCompactionResult,
@@ -377,6 +381,896 @@ describe("TurnRecovery replay-unsafe output classification", () => {
 		expect(rec({ fallbackChains: { [`${go.provider}/${go.id}`]: [MINI] } }, go).isRetryableError(message)).toBe(
 			false,
 		);
+	});
+
+	describe("fallback cancellation ownership races", () => {
+		it("keeps rollback ownership when an explicit selection lands during the restore swap", async () => {
+			const fallback = getBundledModel("openai", "gpt-4o-mini");
+			if (!fallback) throw new Error("Expected bundled fallback model");
+			const selectedModel = { ...fallback, baseUrl: "https://user-selected-route.example" };
+			let activeModel: Model = model;
+			const fallbackApplied = Promise.withResolvers<void>();
+			const syncStarted = Promise.withResolvers<void>();
+			const releaseSync = Promise.withResolvers<void>();
+			const restoreStarted = Promise.withResolvers<void>();
+			const releaseRestore = Promise.withResolvers<void>();
+			const modelChanges: string[] = [];
+			const emittedEvents: string[] = [];
+			const thinkingChanges: unknown[] = [];
+			const host = createHost(model);
+			host.model = () => activeModel;
+			host.configuredThinkingLevel = () => Effort.High;
+			host.setThinkingLevel = level => thinkingChanges.push(level);
+			host.sessionManager = {
+				appendModelChange: (selector: string) => modelChanges.push(selector),
+				getLeafId: () => null,
+				discardEntryDurably: async () => {},
+				getSessionId: () => "replay-unsafe-session",
+			} as never;
+			host.setModelWithProviderSessionReset = async nextModel => {
+				activeModel = nextModel;
+				if (nextModel === fallback) {
+					fallbackApplied.resolve();
+				} else if (nextModel === model) {
+					// The rollback's restore swap is a fresh ownership window: an explicit
+					// selection lands here while the reconciliation is still pending.
+					restoreStarted.resolve();
+					await releaseRestore.promise;
+				}
+			};
+			host.syncAfterModelChange = async () => {
+				syncStarted.resolve();
+				await releaseSync.promise;
+			};
+			host.emitSessionEvent = async event => {
+				emittedEvents.push(event.type);
+			};
+			const recovery = new TurnRecovery(host);
+			const controller = new AbortController();
+			const applying = recovery.applyRetryFallbackCandidate(
+				"default",
+				{
+					raw: `${fallback.provider}/${fallback.id}`,
+					provider: fallback.provider,
+					id: fallback.id,
+					thinkingLevel: undefined,
+				},
+				`${model.provider}/${model.id}`,
+				{ pinFallback: true, apiKey: "***", signal: controller.signal, cause: { trigger: "request-error" } },
+			);
+
+			await fallbackApplied.promise;
+			// Abort only after the post-swap ownership check: gate the post-swap
+			// synchronization so the abort lands inside it, reaching the rollback path
+			// that durably discards the fallback `model_change`.
+			await syncStarted.promise;
+			controller.abort();
+			releaseSync.resolve();
+			await restoreStarted.promise;
+			// The explicit selection advances the fallback generation and installs the
+			// newer model while the restore's own reconciliation is still pending.
+			activeModel = selectedModel;
+			recovery.clearActiveRetryFallback();
+			releaseRestore.resolve();
+			const committed = await applying;
+
+			expect(committed).toBe(false);
+			// The cancelled turn's effort must not be journaled over the newer
+			// selection's choice: only the fallback application itself touches effort.
+			expect(thinkingChanges).toHaveLength(1);
+			expect(activeModel).toBe(selectedModel);
+		});
+
+		it("rolls back a committed fallback when cancellation lands during post-swap synchronization", async () => {
+			const fallback = getBundledModel("openai", "gpt-4o-mini");
+			if (!fallback) throw new Error("Expected bundled fallback model");
+			let activeModel = model;
+			const fallbackApplied = Promise.withResolvers<void>();
+			const releaseSync = Promise.withResolvers<void>();
+			const modelChanges: string[] = [];
+			const discardedEntry = { value: null as string | null };
+			const emittedEvents: string[] = [];
+			const thinkingChanges: unknown[] = [];
+			const host = createHost(model);
+			host.model = () => activeModel;
+			host.sessionManager = {
+				appendModelChange: (selector: string) => {
+					modelChanges.push(selector);
+					return `model-change-${modelChanges.length}`;
+				},
+				getLeafId: () => (modelChanges.length > 0 ? "model-change-1" : "leaf-before-append"),
+				discardEntryDurably: async (id: string) => {
+					discardedEntry.value = id;
+				},
+				getSessionId: () => "replay-unsafe-session",
+			} as never;
+			host.setThinkingLevel = level => thinkingChanges.push(level);
+			host.setModelWithProviderSessionReset = async nextModel => {
+				activeModel = nextModel;
+				if (nextModel.provider === fallback.provider && nextModel.id === fallback.id) {
+					fallbackApplied.resolve();
+				}
+			};
+			host.syncAfterModelChange = async () => {
+				await releaseSync.promise;
+			};
+			host.emitSessionEvent = async event => {
+				emittedEvents.push(event.type);
+			};
+			const recovery = new TurnRecovery(host);
+			const controller = new AbortController();
+			const applying = recovery.applyRetryFallbackCandidate(
+				"default",
+				{
+					raw: `${fallback.provider}/${fallback.id}`,
+					provider: fallback.provider,
+					id: fallback.id,
+					thinkingLevel: undefined,
+				},
+				`${model.provider}/${model.id}`,
+				{ pinFallback: true, apiKey: "***", signal: controller.signal, cause: { trigger: "request-error" } },
+			);
+
+			await fallbackApplied.promise;
+			controller.abort();
+			releaseSync.resolve();
+			const committed = await applying;
+
+			expect(committed).toBe(false);
+			expect(activeModel).toBe(model);
+			expect(modelChanges).toEqual([`${fallback.provider}/${fallback.id}`]);
+			expect(discardedEntry.value).toBe("model-change-1");
+			// The apply set the fallback level, the rollback restored the original.
+			expect(thinkingChanges.length).toBe(2);
+			expect(emittedEvents).toEqual([]);
+		});
+
+		it("lands the effort restore on the doomed branch when a later fallback hop is cancelled", async () => {
+			const firstHop = getBundledModel("openai", "gpt-4o-mini");
+			if (!firstHop) throw new Error("Expected bundled fallback model");
+			const secondHop = getBundledModel("google", "gemini-2.5-flash");
+			if (!secondHop) throw new Error("Expected bundled second-hop model");
+			let activeModel: Model = model;
+			let thinking: string | undefined = "high";
+			const journal: string[] = [];
+			const discardedIds: string[] = [];
+			const host = createHost(model);
+			host.model = () => activeModel;
+			host.thinkingLevel = () => thinking as never;
+			host.configuredThinkingLevel = () => thinking as never;
+			host.setThinkingLevel = level => {
+				journal.push(`thinking:${String(level)}`);
+				thinking = level as string | undefined;
+			};
+			host.sessionManager = {
+				appendModelChange: (selector: string) => {
+					journal.push(`model-change:${selector}`);
+					return `model-change-${journal.filter(entry => entry.startsWith("model-change:")).length}`;
+				},
+				getLeafId: () => null,
+				discardEntryDurably: async (id: string) => {
+					journal.push(`discard:${id}`);
+					discardedIds.push(id);
+				},
+				getSessionId: () => "replay-unsafe-session",
+			} as never;
+			host.setModelWithProviderSessionReset = async nextModel => {
+				activeModel = nextModel;
+			};
+			const recovery = new TurnRecovery(host);
+
+			// The first hop applies and stays active at `low`.
+			expect(
+				await recovery.applyRetryFallbackCandidate(
+					"default",
+					{
+						raw: `${firstHop.provider}/${firstHop.id}:low`,
+						provider: firstHop.provider,
+						id: firstHop.id,
+						thinkingLevel: "low" as never,
+					},
+					`${model.provider}/${model.id}:high`,
+					{ apiKey: "***", cause: { trigger: "request-error" } },
+				),
+			).toBe(true);
+			expect(thinking).toBe("low");
+
+			// A second hop that changes effort is applied, then cancellation lands
+			// during its post-swap synchronization.
+			const secondSyncStarted = Promise.withResolvers<void>();
+			const releaseSecondSync = Promise.withResolvers<void>();
+			let syncCalls = 0;
+			host.syncAfterModelChange = async () => {
+				syncCalls++;
+				if (syncCalls === 1) {
+					secondSyncStarted.resolve();
+					await releaseSecondSync.promise;
+				}
+			};
+			const controller = new AbortController();
+			const applying = recovery.applyRetryFallbackCandidate(
+				"default",
+				{
+					raw: `${secondHop.provider}/${secondHop.id}:minimal`,
+					provider: secondHop.provider,
+					id: secondHop.id,
+					thinkingLevel: "minimal" as never,
+				},
+				`${firstHop.provider}/${firstHop.id}:low`,
+				{ apiKey: "***", signal: controller.signal, cause: { trigger: "request-error" } },
+			);
+			await secondSyncStarted.promise;
+			controller.abort();
+			releaseSecondSync.resolve();
+
+			expect(await applying).toBe(false);
+			// The model and live effort roll back to the surviving first hop.
+			expect(activeModel).toBe(firstHop);
+			expect(thinking).toBe("low");
+			expect(discardedIds).toEqual(["model-change-2"]);
+			// The surviving hop's effort reapply must be journaled while the cancelled
+			// hop's `model_change` is still the branch tip, so the durable discard
+			// removes the write with the doomed branch and the first hop's fallback
+			// provenance is what persists for a later resume.
+			const restoreIndex = journal.indexOf("thinking:low", journal.indexOf("thinking:minimal"));
+			const discardIndex = journal.indexOf("discard:model-change-2");
+			expect(restoreIndex).toBeGreaterThanOrEqual(0);
+			expect(discardIndex).toBeGreaterThan(restoreIndex);
+		});
+
+		it("restores the fallback effort when cancellation lands during a primary restore", async () => {
+			const fallback = getBundledModel("openai", "gpt-4o-mini");
+			if (!fallback) throw new Error("Expected bundled fallback model");
+			let activeModel = model;
+			let thinking: string | undefined = "high";
+			let syncCalls = 0;
+			const restoreSyncStarted = Promise.withResolvers<void>();
+			const releaseRestoreSync = Promise.withResolvers<void>();
+			const host = createHost(model);
+			host.model = () => activeModel;
+			host.thinkingLevel = () => thinking as never;
+			host.configuredThinkingLevel = () => thinking as never;
+			host.setThinkingLevel = level => {
+				thinking = level as string | undefined;
+			};
+			const discardedIds: string[] = [];
+			host.sessionManager = {
+				appendModelChange: () => "primary-model-change",
+				getLeafId: () => null,
+				discardEntryDurably: async (id: string) => {
+					discardedIds.push(id);
+				},
+				getSessionId: () => "replay-unsafe-session",
+			} as never;
+			host.setModelWithProviderSessionReset = async nextModel => {
+				activeModel = nextModel;
+			};
+			host.syncAfterModelChange = async () => {
+				syncCalls++;
+				if (syncCalls === 2) {
+					restoreSyncStarted.resolve();
+					await releaseRestoreSync.promise;
+				}
+			};
+			const recovery = new TurnRecovery(host);
+			const applied = await recovery.applyRetryFallbackCandidate(
+				"default",
+				{
+					raw: `${fallback.provider}/${fallback.id}:low`,
+					provider: fallback.provider,
+					id: fallback.id,
+					thinkingLevel: "low" as never,
+				},
+				`${model.provider}/${model.id}:high`,
+				{ apiKey: "***", cause: { trigger: "request-error" } },
+			);
+			expect(applied).toBe(true);
+			expect(activeModel).toBe(fallback);
+			expect(thinking).toBe("low");
+
+			const controller = new AbortController();
+			const restoring = recovery.maybeRestoreRetryFallbackPrimary(controller.signal);
+			await restoreSyncStarted.promise;
+			expect(activeModel).toBe(model);
+			expect(thinking).toBe("high");
+			controller.abort();
+			releaseRestoreSync.resolve();
+
+			expect(await restoring).toBe(false);
+			expect(activeModel).toBe(fallback);
+			expect(thinking).toBe("low");
+			// The cancelled restore's primary `model_change` (and the thinking-level
+			// writes under it) must be durably discarded, not merely unlinked in
+			// memory: the persisted fallback-hop provenance is what a later close/resume
+			// reads, and an ordinary trailing thinking entry would persist the
+			// fallback's effort onto the primary.
+			expect(discardedIds).toEqual(["primary-model-change"]);
+		});
+
+		it("keeps fallback-hop effort provenance in the journal when a primary restore is cancelled", async () => {
+			// Replay the persisted journal of a cancelled primary restore: without the
+			// durable discard, the primary's ordinary `model_change` cleared
+			// `preFallbackThinking` and the trailing ordinary thinking entry resumed
+			// the primary at the fallback's effort. With the discard, the fallback
+			// hop's own entries remain and resume restores the original effort.
+			const fallback = getBundledModel("openai", "gpt-4o-mini");
+			if (!fallback) throw new Error("Expected bundled fallback model");
+			const temp = TempDir.createSync("@omp-cancelled-restore-journal-");
+			const sessionManager = SessionManager.create(temp.path());
+			const primarySelector = `${model.provider}/${model.id}:high`;
+			const fallbackSelector = `${fallback.provider}/${fallback.id}:low`;
+
+			// Real journal order: the primary is selected at `high`, then the fallback
+			// hop is journaled as a fallback-tagged model_change followed by the hop's
+			// `low` thinking entry.
+			sessionManager.appendModelChange(primarySelector);
+			sessionManager.appendThinkingLevelChange("high", "high");
+			sessionManager.appendModelChange(fallbackSelector, "fallback", {
+				fallback: { from: primarySelector, trigger: "request-error" },
+			});
+			sessionManager.appendThinkingLevelChange("low", "low");
+
+			// A cancelled primary restore without the durable discard journals the
+			// primary as an ordinary model_change and both thinking writes; with the
+			// fix, `#maybeRestoreRetryFallbackPrimary` discards this entry instead.
+			const primaryChangeId = sessionManager.appendModelChange(primarySelector, "fallback");
+			sessionManager.appendThinkingLevelChange("high", "high");
+			// The live-effort reapply for the cancelled restore now lands BEFORE the
+			// durable discard, on this doomed branch. Writing it after the discard
+			// appended an ordinary `thinking_level_change(low)` to the surviving branch,
+			// which `buildSessionContext()` read as a non-fallback effort selection and
+			// a later resume applied to the primary.
+			sessionManager.appendThinkingLevelChange("low", "low");
+
+			const unfixContext = buildSessionContext(sessionManager.getEntries());
+			expect(unfixContext.thinkingLevel).toBe("low");
+			expect(unfixContext.models.default).toBe(primarySelector);
+
+			await sessionManager.discardEntryDurably(primaryChangeId);
+
+			const fixedContext = buildSessionContext(sessionManager.getEntries());
+			expect(fixedContext.thinkingLevel).toBe("high");
+			expect(fixedContext.models.default).toBe(primarySelector);
+			await sessionManager.close();
+		});
+
+		it("keeps first-hop effort provenance in the journal when a later hop is cancelled", async () => {
+			// Replay the persisted journal of a cancelled second fallback hop: the
+			// hop's doomed branch (its `model_change` and the effort reapply under it)
+			// must be discarded as a unit. A restore write landing after the discard
+			// appended an ordinary `thinking_level_change(low)` to the surviving
+			// branch, which `buildSessionContext()` read as a non-fallback effort
+			// selection and a later resume applied to the primary.
+			const firstHop = getBundledModel("openai", "gpt-4o-mini");
+			if (!firstHop) throw new Error("Expected bundled fallback model");
+			const secondHop = getBundledModel("google", "gemini-2.5-flash");
+			if (!secondHop) throw new Error("Expected bundled second-hop model");
+			const temp = TempDir.createSync("@omp-cancelled-second-hop-journal-");
+			const sessionManager = SessionManager.create(temp.path());
+			const primarySelector = `${model.provider}/${model.id}:high`;
+			const firstHopSelector = `${firstHop.provider}/${firstHop.id}:low`;
+			const secondHopSelector = `${secondHop.provider}/${secondHop.id}:minimal`;
+
+			// Real journal order: primary at `high`, then the first hop's
+			// fallback-tagged `model_change` and its `low` thinking entry.
+			sessionManager.appendModelChange(primarySelector);
+			sessionManager.appendThinkingLevelChange("high", "high");
+			sessionManager.appendModelChange(firstHopSelector, "fallback", {
+				fallback: { from: primarySelector, trigger: "request-error" },
+			});
+			sessionManager.appendThinkingLevelChange("low", "low");
+
+			// The cancelled second hop's branch: its fallback-tagged `model_change`,
+			// the hop's `minimal` thinking write, and the surviving hop's effort
+			// reapply (`low`) journaled on the doomed branch before the discard.
+			const secondHopChangeId = sessionManager.appendModelChange(secondHopSelector, "fallback", {
+				fallback: { from: firstHopSelector, trigger: "request-error" },
+			});
+			sessionManager.appendThinkingLevelChange("minimal", "minimal");
+			sessionManager.appendThinkingLevelChange("low", "low");
+
+			// With the branch still present, the last ordinary selection reads `low`.
+			expect(buildSessionContext(sessionManager.getEntries()).thinkingLevel).toBe("low");
+
+			await sessionManager.discardEntryDurably(secondHopChangeId);
+
+			// After the discard, only the first hop's provenance remains, so a later
+			// close/resume still restores the primary at its original effort.
+			const context = buildSessionContext(sessionManager.getEntries());
+			expect(context.thinkingLevel).toBe("high");
+			expect(context.models.default).toBe(primarySelector);
+			await sessionManager.close();
+		});
+
+		it("does not clobber a newer explicit model when cancellation lands during post-swap synchronization", async () => {
+			const fallback = getBundledModel("openai", "gpt-4o-mini");
+			if (!fallback) throw new Error("Expected bundled fallback race model");
+			const selectedModel = { ...fallback, baseUrl: "https://user-selected-route.example" };
+			let activeModel = model;
+			const fallbackApplied = Promise.withResolvers<void>();
+			const releaseSync = Promise.withResolvers<void>();
+			const modelChanges: string[] = [];
+			const discardedEntry = { value: null as string | null };
+			const emittedEvents: string[] = [];
+			const host = createHost(model);
+			host.model = () => activeModel;
+			host.sessionManager = {
+				appendModelChange: (selector: string) => {
+					modelChanges.push(selector);
+					return `model-change-${modelChanges.length}`;
+				},
+				getLeafId: () => (modelChanges.length > 0 ? "model-change-1" : "leaf-before-append"),
+				discardEntryDurably: async (id: string) => {
+					discardedEntry.value = id;
+				},
+				getSessionId: () => "replay-unsafe-session",
+			} as never;
+			host.setModelWithProviderSessionReset = async nextModel => {
+				activeModel = nextModel;
+				if (nextModel.provider === fallback.provider && nextModel.id === fallback.id) {
+					fallbackApplied.resolve();
+				}
+			};
+			host.syncAfterModelChange = async () => {
+				await releaseSync.promise;
+			};
+			host.emitSessionEvent = async event => {
+				emittedEvents.push(event.type);
+			};
+			const recovery = new TurnRecovery(host);
+			const controller = new AbortController();
+			const applying = recovery.applyRetryFallbackCandidate(
+				"default",
+				{
+					raw: `${fallback.provider}/${fallback.id}`,
+					provider: fallback.provider,
+					id: fallback.id,
+					thinkingLevel: undefined,
+				},
+				`${model.provider}/${model.id}`,
+				{ pinFallback: true, apiKey: "***", signal: controller.signal, cause: { trigger: "request-error" } },
+			);
+
+			await fallbackApplied.promise;
+			// An explicit model change while the synchronization is pending advances
+			// the fallback generation and takes ownership of the selection.
+			activeModel = selectedModel;
+			(recovery as never as { clearActiveRetryFallback(): void }).clearActiveRetryFallback();
+			controller.abort();
+			releaseSync.resolve();
+			const committed = await applying;
+
+			expect(committed).toBe(false);
+			expect(activeModel).toBe(selectedModel);
+			expect(discardedEntry.value).toBeNull();
+			expect(emittedEvents).toEqual([]);
+		});
+
+		it("keeps a newer effort-only selection over cancellation rollback", async () => {
+			const fallback = getBundledModel("openai", "gpt-4o-mini");
+			if (!fallback) throw new Error("Expected bundled fallback model");
+			let activeModel = model;
+			const fallbackApplied = Promise.withResolvers<void>();
+			const syncStarted = Promise.withResolvers<void>();
+			const releaseSync = Promise.withResolvers<void>();
+			const modelChanges: string[] = [];
+			const discardedEntry = { value: null as string | null };
+			const thinkingChanges: unknown[] = [];
+			let promptRebuilds = 0;
+			const host = createHost(model);
+			host.model = () => activeModel;
+			host.configuredThinkingLevel = () => Effort.High;
+			host.setThinkingLevel = level => thinkingChanges.push(level);
+			host.sessionManager = {
+				appendModelChange: (selector: string) => {
+					modelChanges.push(selector);
+					return `model-change-${modelChanges.length}`;
+				},
+				getLeafId: () => null,
+				discardEntryDurably: async (id: string) => {
+					discardedEntry.value = id;
+				},
+				getSessionId: () => "replay-unsafe-session",
+			} as never;
+			host.setModelWithProviderSessionReset = async nextModel => {
+				activeModel = nextModel;
+				if (nextModel.provider === fallback.provider && nextModel.id === fallback.id) {
+					fallbackApplied.resolve();
+				}
+			};
+			host.syncAfterModelChange = async () => {
+				syncStarted.resolve();
+				await releaseSync.promise;
+			};
+			host.refreshBaseSystemPrompt = async () => {
+				promptRebuilds += 1;
+			};
+			const recovery = new TurnRecovery(host);
+			const controller = new AbortController();
+			const applying = recovery.applyRetryFallbackCandidate(
+				"default",
+				{
+					raw: `${fallback.provider}/${fallback.id}`,
+					provider: fallback.provider,
+					id: fallback.id,
+					thinkingLevel: undefined,
+				},
+				`${model.provider}/${model.id}`,
+				{ pinFallback: true, apiKey: "***", signal: controller.signal, cause: { trigger: "request-error" } },
+			);
+
+			await fallbackApplied.promise;
+			await syncStarted.promise;
+			// The cancellation lands inside the post-swap synchronization, but a newer
+			// effort-only selection also landed there: it advanced the fallback epoch
+			// without swapping the model, so the rollback no longer owns the session.
+			controller.abort();
+			recovery.noteExternalThinkingSelection();
+			releaseSync.resolve();
+			const committed = await applying;
+
+			expect(committed).toBe(false);
+			// The newer selection owns model and effort: the rollback must not restore
+			// the primary, rejournal the cancelled hop's effort, discard the hop's
+			// entry, or rebuild the stale prompt surface.
+			expect(activeModel).toBe(fallback);
+			expect(thinkingChanges).toHaveLength(1);
+			expect(discardedEntry.value).toBeNull();
+			expect(promptRebuilds).toBe(0);
+		});
+
+		it("completes the model transaction after an effort-only epoch bump", async () => {
+			const fallback = getBundledModel("openai", "gpt-4o-mini");
+			if (!fallback) throw new Error("Expected bundled fallback model");
+			let activeModel = model;
+			const fallbackApplied = Promise.withResolvers<void>();
+			const syncStarted = Promise.withResolvers<void>();
+			const releaseSync = Promise.withResolvers<void>();
+			const modelChanges: string[] = [];
+			const emittedEvents: string[] = [];
+			const thinkingChanges: unknown[] = [];
+			const host = createHost(model);
+			host.model = () => activeModel;
+			host.configuredThinkingLevel = () => Effort.High;
+			host.setThinkingLevel = level => thinkingChanges.push(level);
+			host.sessionManager = {
+				appendModelChange: (selector: string) => {
+					modelChanges.push(selector);
+					return `model-change-${modelChanges.length}`;
+				},
+				getLeafId: () => null,
+				discardEntryDurably: async () => {},
+				getSessionId: () => "replay-unsafe-session",
+			} as never;
+			host.setModelWithProviderSessionReset = async nextModel => {
+				activeModel = nextModel;
+				if (nextModel.provider === fallback.provider && nextModel.id === fallback.id) {
+					fallbackApplied.resolve();
+				}
+			};
+			host.syncAfterModelChange = async () => {
+				syncStarted.resolve();
+				await releaseSync.promise;
+			};
+			host.emitSessionEvent = async (event: never) => {
+				emittedEvents.push((event as { type: string }).type);
+			};
+			const recovery = new TurnRecovery(host);
+			const applying = recovery.applyRetryFallbackCandidate(
+				"default",
+				{
+					raw: `${fallback.provider}/${fallback.id}`,
+					provider: fallback.provider,
+					id: fallback.id,
+					thinkingLevel: undefined,
+				},
+				`${model.provider}/${model.id}`,
+				{
+					pinFallback: true,
+					apiKey: "***",
+					signal: new AbortController().signal,
+					cause: { trigger: "request-error" },
+				},
+			);
+
+			await fallbackApplied.promise;
+			await syncStarted.promise;
+			// An effort-only selection lands while the post-swap synchronization
+			// awaited: it advances the fallback epoch without swapping the model and
+			// without aborting, so the candidate is installed but unrecorded.
+			recovery.noteExternalThinkingSelection();
+			releaseSync.resolve();
+			const committed = await applying;
+
+			// The apply must finish its own model transaction: the fallback is
+			// attributed (model_change journaled, retry_fallback_applied emitted) so
+			// cooldown-based restoration can still fire, and the user's newer
+			// effort selection survives as the configured level.
+			expect(committed).toBe(true);
+			expect(activeModel).toBe(fallback);
+			expect(modelChanges).toHaveLength(1);
+			expect(emittedEvents).toContain("retry_fallback_applied");
+			// The hop applied its own level once; the effort-only bump landed
+			// without a further journal write from this apply.
+			expect(thinkingChanges).toHaveLength(1);
+		});
+
+		it("does not rejournal a preserved tier over a newer surviving tier selection", async () => {
+			const fallback = getBundledModel("openai", "gpt-4o-mini");
+			if (!fallback) throw new Error("Expected bundled fallback model");
+			let activeModel = model;
+			const fallbackApplied = Promise.withResolvers<void>();
+			const releaseSync = Promise.withResolvers<void>();
+			const rejournalledTiers: unknown[] = [];
+			const staleTierEntry = {
+				id: "tier-stale",
+				type: "service_tier_change",
+				parentId: "think-hop",
+				serviceTier: { openai: undefined },
+			};
+			const thinkEntry = { id: "think-hop", type: "thinking_level_change", parentId: "model-change" };
+			const modelChangeEntry = { id: "model-change", type: "model_change" };
+			// The user's newer tier choice, journaled while the durable discard awaited.
+			const newerTierEntry = {
+				id: "tier-newer",
+				type: "service_tier_change",
+				parentId: "think-hop",
+				serviceTier: { openai: "priority" },
+			};
+			let entries: unknown[] = [modelChangeEntry, thinkEntry, staleTierEntry];
+			const host = createHost(model);
+			host.model = () => activeModel;
+			host.sessionManager = {
+				appendModelChange: () => `model-change`,
+				getLeafId: () => "model-change",
+				discardEntryDurably: async () => {
+					// The discard awaited: the user's newer tier choice lands on the
+					// surviving branch before the discard completes.
+					entries = [modelChangeEntry, staleTierEntry, newerTierEntry];
+				},
+				getSessionId: () => "replay-unsafe-session",
+				getEntry: (id: string) => (id === "model-change" ? modelChangeEntry : undefined) as never,
+				getEntries: () => entries as never,
+				appendServiceTierChange: (tier: unknown) => {
+					rejournalledTiers.push(tier);
+				},
+			} as never;
+			host.setThinkingLevel = () => {};
+			host.setModelWithProviderSessionReset = async nextModel => {
+				activeModel = nextModel;
+				if (nextModel.provider === fallback.provider && nextModel.id === fallback.id) {
+					fallbackApplied.resolve();
+				}
+			};
+			host.syncAfterModelChange = async () => {
+				await releaseSync.promise;
+			};
+			const recovery = new TurnRecovery(host);
+			const controller = new AbortController();
+			const applying = recovery.applyRetryFallbackCandidate(
+				"default",
+				{
+					raw: `${fallback.provider}/${fallback.id}`,
+					provider: fallback.provider,
+					id: fallback.id,
+					thinkingLevel: undefined,
+				},
+				`${model.provider}/${model.id}`,
+				{ pinFallback: true, apiKey: "***", signal: controller.signal, cause: { trigger: "request-error" } },
+			);
+
+			await fallbackApplied.promise;
+			controller.abort();
+			releaseSync.resolve();
+			const committed = await applying;
+
+			expect(committed).toBe(false);
+			expect(activeModel).toBe(model);
+			// The newer tier entry survived the discard, so the preserved snapshot
+			// must not be replayed over it: no re-journal happens.
+			expect(rejournalledTiers).toEqual([]);
+		});
+
+		it("forwards an ownership predicate to the stale prompt rebuild during cancellation rollback", async () => {
+			const fallback = getBundledModel("openai", "gpt-4o-mini");
+			if (!fallback) throw new Error("Expected bundled fallback model");
+			let activeModel = model;
+			const fallbackApplied = Promise.withResolvers<void>();
+			const releaseSync = Promise.withResolvers<void>();
+			const commitIfReceived = { value: false };
+			const host = createHost(model);
+			host.model = () => activeModel;
+			host.sessionManager = {
+				appendModelChange: (selector: string) => `model-change`,
+				getLeafId: () => "model-change",
+				discardEntryDurably: async () => {},
+				getSessionId: () => "replay-unsafe-session",
+			} as never;
+			host.setThinkingLevel = () => {};
+			host.setModelWithProviderSessionReset = async nextModel => {
+				activeModel = nextModel;
+				if (nextModel.provider === fallback.provider && nextModel.id === fallback.id) {
+					fallbackApplied.resolve();
+				}
+			};
+			host.syncAfterModelChange = async () => {
+				await releaseSync.promise;
+			};
+			host.refreshBaseSystemPrompt = async (commitIf?: () => boolean) => {
+				commitIfReceived.value = typeof commitIf === "function";
+			};
+			const recovery = new TurnRecovery(host);
+			const controller = new AbortController();
+			const applying = recovery.applyRetryFallbackCandidate(
+				"default",
+				{
+					raw: `${fallback.provider}/${fallback.id}`,
+					provider: fallback.provider,
+					id: fallback.id,
+					thinkingLevel: undefined,
+				},
+				`${model.provider}/${model.id}`,
+				{ pinFallback: true, apiKey: "***", signal: controller.signal, cause: { trigger: "request-error" } },
+			);
+
+			await fallbackApplied.promise;
+			controller.abort();
+			releaseSync.resolve();
+			const committed = await applying;
+
+			expect(committed).toBe(false);
+			expect(activeModel).toBe(model);
+			// The rollback rebuilds the previous model's prompt surface through the
+			// ownership predicate, so a newer selection landing mid-render is rejected
+			// before it can journal a stale prompt.
+			expect(commitIfReceived.value).toBe(true);
+		});
+
+		it("keeps the rollback prompt repair committable across an effort-only generation bump", async () => {
+			const fallback = getBundledModel("openai", "gpt-4o-mini");
+			if (!fallback) throw new Error("Expected bundled fallback model");
+			let activeModel = model;
+			const fallbackApplied = Promise.withResolvers<void>();
+			const releaseSync = Promise.withResolvers<void>();
+			const commitVerdicts: boolean[] = [];
+			const host = createHost(model);
+			host.model = () => activeModel;
+			host.sessionManager = {
+				appendModelChange: () => `model-change`,
+				getLeafId: () => "model-change",
+				discardEntryDurably: async () => {},
+				getSessionId: () => "replay-unsafe-session",
+			} as never;
+			host.setThinkingLevel = () => {};
+			host.setModelWithProviderSessionReset = async nextModel => {
+				activeModel = nextModel;
+				if (nextModel.provider === fallback.provider && nextModel.id === fallback.id) {
+					fallbackApplied.resolve();
+				}
+			};
+			host.syncAfterModelChange = async () => {
+				await releaseSync.promise;
+			};
+			host.refreshBaseSystemPrompt = async (commitIf?: () => boolean) => {
+				// The user's effort-only choice lands while the rebuild awaits: it
+				// advances the fallback generation without changing the model.
+				recovery.noteExternalThinkingSelection();
+				commitVerdicts.push(commitIf?.() ?? false);
+			};
+			const recovery = new TurnRecovery(host);
+			const controller = new AbortController();
+			const applying = recovery.applyRetryFallbackCandidate(
+				"default",
+				{
+					raw: `${fallback.provider}/${fallback.id}`,
+					provider: fallback.provider,
+					id: fallback.id,
+					thinkingLevel: undefined,
+				},
+				`${model.provider}/${model.id}`,
+				{ pinFallback: true, apiKey: "***", signal: controller.signal, cause: { trigger: "request-error" } },
+			);
+
+			await fallbackApplied.promise;
+			controller.abort();
+			releaseSync.resolve();
+			const committed = await applying;
+
+			expect(committed).toBe(false);
+			expect(activeModel).toBe(model);
+			// The effort-only bump must not reject the repair: the restored model is
+			// still current, so the rebuild commits the previous model's prompt surface.
+			expect(commitVerdicts).toEqual([true]);
+		});
+
+		it("rejournals a service-tier choice that landed inside a discarded rollback hop", async () => {
+			const fallback = getBundledModel("openai", "gpt-4o-mini");
+			if (!fallback) throw new Error("Expected bundled fallback model");
+			let activeModel = model;
+			const fallbackApplied = Promise.withResolvers<void>();
+			const releaseSync = Promise.withResolvers<void>();
+			const rejournalledTiers: unknown[] = [];
+			const tierEntry = {
+				id: "tier-user",
+				type: "service_tier_change",
+				parentId: "think-hop",
+				serviceTier: { openai: undefined },
+			};
+			const thinkEntry = { id: "think-hop", type: "thinking_level_change", parentId: "model-change" };
+			const modelChangeEntry = { id: "model-change", type: "model_change" };
+			const host = createHost(model);
+			host.model = () => activeModel;
+			host.sessionManager = {
+				appendModelChange: () => "model-change",
+				getLeafId: () => "model-change",
+				discardEntryDurably: async () => {},
+				getSessionId: () => "replay-unsafe-session",
+				getEntry: (id: string) => (id === "model-change" ? modelChangeEntry : undefined) as never,
+				getEntries: () => [modelChangeEntry, thinkEntry, tierEntry] as never,
+				appendServiceTierChange: (tier: unknown) => {
+					rejournalledTiers.push(tier);
+				},
+			} as never;
+			host.setThinkingLevel = () => {};
+			host.setModelWithProviderSessionReset = async nextModel => {
+				activeModel = nextModel;
+				if (nextModel.provider === fallback.provider && nextModel.id === fallback.id) {
+					fallbackApplied.resolve();
+				}
+			};
+			host.syncAfterModelChange = async () => {
+				await releaseSync.promise;
+			};
+			const recovery = new TurnRecovery(host);
+			const controller = new AbortController();
+			const applying = recovery.applyRetryFallbackCandidate(
+				"default",
+				{
+					raw: `${fallback.provider}/${fallback.id}`,
+					provider: fallback.provider,
+					id: fallback.id,
+					thinkingLevel: undefined,
+				},
+				`${model.provider}/${model.id}`,
+				{ pinFallback: true, apiKey: "***", signal: controller.signal, cause: { trigger: "request-error" } },
+			);
+
+			await fallbackApplied.promise;
+			controller.abort();
+			releaseSync.resolve();
+			const committed = await applying;
+
+			expect(committed).toBe(false);
+			expect(activeModel).toBe(model);
+			// The user's tier choice sat below the hop's thinking entry, so the durable
+			// discard dropped it; it must be re-journaled on the surviving branch.
+			expect(rejournalledTiers).toEqual([{ openai: undefined }]);
+		});
+
+		it("threads a session override through to the registry recovery check", async () => {
+			const host = createHost(model);
+			const recovery = new TurnRecovery(host);
+			const seen: Array<string | undefined> = [];
+			const original = modelRegistry.isSelectorSuppressedWithRecovery.bind(modelRegistry);
+			modelRegistry.isSelectorSuppressedWithRecovery = async (selector, options) => {
+				seen.push(options.sessionId);
+				return await original(selector, options);
+			};
+			try {
+				const selector = {
+					raw: `${model.provider}/${model.id}`,
+					provider: model.provider,
+					id: model.id,
+					thinkingLevel: undefined,
+				};
+				await recovery.isRetryFallbackSelectorSuppressed(selector, undefined, "advisor-session-1");
+				await recovery.isRetryFallbackSelectorSuppressed(selector, undefined);
+			} finally {
+				modelRegistry.isSelectorSuppressedWithRecovery = original;
+			}
+			expect(seen[0]).toBe("advisor-session-1");
+			expect(seen[1]).toBe("test-session");
+		});
 	});
 
 	describe("Responses request-body read timeout", () => {

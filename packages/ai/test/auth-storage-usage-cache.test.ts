@@ -792,10 +792,29 @@ describe("AuthStorage usage cache: header ingestion", () => {
 		at(262_499);
 		expect(used(await firstReport(storage), "anthropic:extra")).toBe(12.34);
 		expect(fetchSpy).toHaveBeenCalledTimes(1);
+	});
+	it("repeated header merges keep the retained limits' original fetch stamps", async () => {
+		const { storage, ingest, at } = await setupHeaders();
+		const realReport = makeTieredReport();
+		const realFetchedAt = realReport.fetchedAt;
+		const fetchSpy = stubClaude(realReport);
 
-		at(376_000);
-		expect(used(await firstReport(storage), "anthropic:extra")).toBe(56.78);
-		expect(fetchSpy).toHaveBeenCalledTimes(2);
+		expect(await firstReport(storage)).toBeDefined();
+		at(1_000);
+		expect(ingest("0.10", "0.9")).toBe(true);
+		const firstMerge = await firstReport(storage);
+		expect(fetchSpy).toHaveBeenCalledTimes(1);
+		expect(requireLimit(firstMerge, "anthropic:7d:opus").fetchedAt).toBe(realFetchedAt);
+
+		// Second partial overlay, past the one-ingest-per-minute throttle: the
+		// untouched tier limit must keep the stamp it carried after the first
+		// merge, not the newer report-wide stamp.
+		at(61_000);
+		expect(ingest("0.15", "0.9")).toBe(true);
+		const secondMerge = await firstReport(storage);
+		expect(fetchSpy).toHaveBeenCalledTimes(1);
+		expect(requireLimit(secondMerge, "anthropic:5h").fetchedAt).toBe(Date.now());
+		expect(requireLimit(secondMerge, "anthropic:7d:opus").fetchedAt).toBe(realFetchedAt);
 	});
 });
 

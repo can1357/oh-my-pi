@@ -2959,6 +2959,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			resolveActiveEditMode: () => this.#tools.resolveActiveEditMode(),
 			syncAfterModelChange: (previousEditMode, options) =>
 				this.#tools.syncAfterModelChange(previousEditMode, options),
+			refreshBaseSystemPrompt: commitIf => this.#tools.refreshBaseSystemPrompt(commitIf),
 			resetCurrentResponsesProviderSession: reason => this.#resetCurrentResponsesProviderSession(reason),
 			maybeAutoRedeemReset: activeBlockUnblockAtMs => this.#maybeAutoRedeemReset(activeBlockUnblockAtMs),
 			runAutoCompaction: (reason, willRetry, options) =>
@@ -3559,9 +3560,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				this.#recovery.retryFallbackChainKeys(selector, model, options),
 			findRetryFallbackCandidates: (role, selector, model) =>
 				this.#recovery.findRetryFallbackCandidates(role, selector, model),
-			isRetryFallbackSelectorSuppressed: selector => this.#recovery.isRetryFallbackSelectorSuppressed(selector),
-			noteRetryFallbackCooldown: (selector, retryAfterMs, errorMessage) =>
-				this.#recovery.noteRetryFallbackCooldown(selector, retryAfterMs, errorMessage),
+			isRetryFallbackSelectorSuppressed: (selector, signal, sessionIdOverride) =>
+				this.#recovery.isRetryFallbackSelectorSuppressed(selector, signal, sessionIdOverride),
+			noteRetryFallbackCooldown: (selector, retryAfterMs, errorMessage, usageLimitFailureTime, sessionIdOverride) =>
+				this.#recovery.noteRetryFallbackCooldown(
+					selector,
+					retryAfterMs,
+					errorMessage,
+					usageLimitFailureTime,
+					sessionIdOverride,
+				),
 			createCodexCompactionContext: createMaintenanceCodexCompactionContext,
 			sessionId: () => this.sessionId,
 			restrictOAuthAccounts: providerSessionId => this.#accountPoolScope?.restrict(providerSessionId),
@@ -11298,7 +11306,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 						() => this.#promptGeneration === generation,
 					)
 				: undefined;
-			if (!(await logger.time("prompt:usagePreflight", () => this.#runUsageAwarePreflightForNextModelCall())))
+			if (
+				!(await logger.time("prompt:usagePreflight", () =>
+					this.#runUsageAwarePreflightForNextModelCall(setupAbort.signal),
+				))
+			)
 				return false;
 			// Flush any pending bash messages before the new prompt
 			await this.#bash.flushPending();
@@ -14988,15 +15000,22 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** Selects the session thinking level and optionally persists it as the default. */
 	setThinkingLevel(level: ConfiguredThinkingLevel | undefined, persist: boolean = false): void {
 		this.#prewalk.releaseHandoff();
-		this.#models.setThinkingLevel(level, persist);
+		const changed = this.#models.setThinkingLevel(level, persist);
+		if (changed) this.#recovery.noteExternalThinkingSelection();
 	}
 
 	/** Advances through the thinking selectors supported by the active model. */
 	cycleThinkingLevel(): ConfiguredThinkingLevel | undefined {
 		// Ownership transfers only when a level is selected; the level is applied synchronously, before any
 		// in-flight prewalk switch can resume and read the epoch.
+		const previous = this.configuredThinkingLevel();
 		const level = this.#models.cycleThinkingLevel();
-		if (level !== undefined) this.#prewalk.releaseHandoff();
+		if (level !== undefined) {
+			this.#prewalk.releaseHandoff();
+			// A manual effort-only selection must advance the fallback epoch so a
+			// concurrent cancellation rollback preserves the newer choice.
+			if (this.configuredThinkingLevel() !== previous) this.#recovery.noteExternalThinkingSelection();
+		}
 		return level;
 	}
 
