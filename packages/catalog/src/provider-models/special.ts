@@ -492,7 +492,7 @@ export function subqModelManagerOptions(config: ModelManagerConfig = {}): ModelM
 	}));
 	return {
 		providerId: "subq",
-		cacheProviderId: resolveModelCacheProviderId("subq", { apiKey, baseUrl }),
+		cacheProviderId: resolveModelCacheProviderId("subq", { apiKey, baseUrl, baseUrlApis: config.baseUrlApis }),
 		staticModels,
 		...(apiKey
 			? {
@@ -502,6 +502,7 @@ export function subqModelManagerOptions(config: ModelManagerConfig = {}): ModelM
 							apiKey,
 							baseUrl: chatCovered ? baseUrl : undefined,
 							baseUrlApis: config.baseUrlApis,
+							systemOneBaseUrl: snapCovered ? systemOneBaseUrl : undefined,
 							signal,
 							fetch,
 						}),

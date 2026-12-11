@@ -64,6 +64,9 @@ provider "subq" {
 		supports-forced-tool-choice #false
 		supports-strict-mode #false
 		reasoning-content-field "reasoning"
+		// Savant can return reasoning only as an encrypted `rt1.…` trace in
+		// the reasoning fields; omp stores it redacted and replays it there.
+		encrypted-reasoning-trace #true
 		// A 4M-token prompt with reasoning can take minutes before its first
 		// token and between later events.
 		stream-first-event-timeout-ms 600000

@@ -24,6 +24,8 @@ export interface SubqModelDiscoveryOptions {
 	baseUrl?: string;
 	/** APIs the configured `baseUrl` covers; Snap rows stay on the canonical endpoint when it excludes `subq-systemone`. */
 	baseUrlApis?: readonly Api[];
+	/** Snap request root when the configured endpoint covers `subq-systemone` but discovery itself rides another (or the canonical) chat URL. */
+	systemOneBaseUrl?: string;
 	signal?: AbortSignal;
 	fetch?: FetchImpl;
 }
@@ -46,7 +48,9 @@ export async function fetchSubqModels(options: SubqModelDiscoveryOptions): Promi
 				return {
 					...defaults,
 					api,
-					baseUrl: snapCovered ? systemOneBaseUrl : normalizeSubqSystemOneBaseUrl(SUBQ_API_BASE_URL),
+					baseUrl:
+						options.systemOneBaseUrl ??
+						(snapCovered ? systemOneBaseUrl : normalizeSubqSystemOneBaseUrl(SUBQ_API_BASE_URL)),
 					supportsTools: false,
 				};
 			}

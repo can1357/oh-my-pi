@@ -180,6 +180,7 @@ export const AXES: Readonly<Record<string, AxisDef>> = {
 	]),
 	"reasoning-effort-map": wire("reasoningEffortMap", OAI, "object"),
 	"reasoning-opaque-replay": wire("reasoningOpaqueReplay", ["openai"]),
+	"encrypted-reasoning-trace": wire("encryptedReasoningTrace", ["openai"]),
 	"replay-reasoning-content": wire("replayReasoningContent", ["openai"]),
 	"synthetic-reasoning-content-fallback": wire("syntheticReasoningContentFallback", ["openai"]),
 	"requires-assistant-after-tool-result": wire("requiresAssistantAfterToolResult", ["openai"]),
