@@ -62,6 +62,7 @@
 
 - Rewinding (Esc Esc) now shows a turn's other branches when a reminder or model change was saved between the turns, as omp does at most turns; before, those forks showed no branches
 - The browser side panel's native host uses the same `PI_CONFIG_DIR`, `PI_NATIVES_DIR` and `XDG_*_HOME` paths as the omp that installed it, even when the browser starts without your shell profile. It no longer unpacks a second native addon (which macOS blocked as quarantined) or runs panel sessions without your logins ([#22524](https://github.com/can1357/oh-my-pi/issues/22524))
+- The model picker shows `pricing unknown` instead of `free` for Cursor models without a known rate ([#22528](https://github.com/can1357/oh-my-pi/issues/22528)).
 - `find` keeps source indentation in unranked keyword matches. In Tern, selecting a fallback snippet copies its tabs as tabs, even when semantic search is unavailable.
 - `--from-codex` imports sessions whose rollouts Codex has compressed (`.jsonl.zst`) instead of failing to read them
 - Manual and automatic shakes now reduce what the model sees without rewriting your chat history; the original messages stay visible above a centered compaction divider in both Tern and the terminal. Switching models checks pre-submission idle methods on your next prompt, without waiting for the idle timer.
