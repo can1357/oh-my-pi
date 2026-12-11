@@ -37,6 +37,8 @@ interface ContextOptions {
 	streaming?: boolean;
 	confirmed?: boolean;
 	persisted?: boolean;
+	/** A persisted session whose file the first reply has not created yet. */
+	unwritten?: boolean;
 	environment?: () => NodeJS.ProcessEnv;
 	classifyMultiplexer?: (env: NodeJS.ProcessEnv) => MultiplexerId | null;
 	activeProfile?: string | null;
@@ -53,18 +55,19 @@ interface ContextOptions {
 
 function createContext(options: ContextOptions = {}) {
 	const sessionFile = options.persisted === false ? undefined : sourceSessionFile;
+	let onDisk = sessionFile !== undefined && !options.unwritten;
+	const flush = vi.fn(async () => undefined);
 	const session = {
 		isStreaming: options.streaming ?? false,
 		fork: vi.fn(async () => true),
 		abort: vi.fn(async () => undefined),
-		flushToDisk: vi.fn(async () => undefined),
+		flushToDisk: flush,
 		sessionFile,
 		sessionId: "parent-session-id",
 		agent: { promptCacheKey: options.promptCacheKey },
 		model: options.activeModel ?? { provider: "provider", id: "model" },
 		configuredThinkingLevel: () => options.thinkingLevel,
 	};
-	const flush = vi.fn(async () => undefined);
 	const launchTerminal = vi.fn(async (request: TerminalLaunchRequest): Promise<TerminalLaunchResult> => ({
 		multiplexer: request.multiplexer,
 		placement: request.placement,
@@ -79,8 +82,10 @@ function createContext(options: ContextOptions = {}) {
 			getCwd: vi.fn(() => options.cwd ?? "/workspace/project"),
 			getSessionFile: vi.fn(() => sessionFile),
 			getSessionId: vi.fn(() => "parent-session-id"),
-			isSessionOnDisk: vi.fn(() => sessionFile !== undefined),
-			flush,
+			isSessionOnDisk: vi.fn(() => onDisk),
+			ensureOnDisk: vi.fn(async () => {
+				onDisk = sessionFile !== undefined;
+			}),
 		},
 		settings: options.settings ?? {
 			getAgentDir: () => options.agentDir ?? "/user/agent",
@@ -458,6 +463,18 @@ describe("/fork inside Tern", () => {
 		expect(session.fork).not.toHaveBeenCalled();
 		expect(ctx.showWarning).not.toHaveBeenCalled();
 		expect(ctx.present).toHaveBeenCalledTimes(1);
+	});
+
+	it("forks into a new pane during the first turn, before the first reply writes the session file", async () => {
+		const { tern, controller, ctx, session } = await inTern(
+			{ ok: { block: 9 } },
+			{ streaming: true, unwritten: true },
+		);
+		await controller.handleForkCommand();
+		expect(tern.forks).toEqual([{ id: 1, op: { block: 5 } }]);
+		expect(ctx.sessionManager.isSessionOnDisk()).toBe(true);
+		expect(session.abort).not.toHaveBeenCalled();
+		expect(session.fork).not.toHaveBeenCalled();
 	});
 
 	it("aborts the running turn and forks in place when Tern declines the fork", async () => {
