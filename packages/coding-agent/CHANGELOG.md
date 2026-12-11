@@ -53,9 +53,13 @@
 - The judgment answer cache keeps the newest 10,000 answers of each question (across judge models) instead of growing without bound; older answers and states no longer referenced are pruned in the background, and `find` answers cached before this release count toward their question
 - The judgment answer cache (`~/.omp/cache/judgment-cache.db`) stores each model and question once and compresses judged states, so it takes about a third of the disk space; the daemon migrates an existing cache in the background and reclaims the freed space
 - The jobs sheet's output follows the file or pipe a background command writes into while its own output stays quiet (`just e2e > e2e.log 2>&1` shows `e2e.log` as it grows); picking a source from the menu holds it until Follow live
+- Tern's rewind page (Esc Esc) marks each turn where the conversation branches with the number of branches; click the mark to outline that turn and see its branches side by side. The Branches map card is gone from the page
+- At a fork in the rewind picker, ←/→ slide only between the branches instead of jumping on to the previous or next prompt at the ends
+- On Tern's rewind page, ↑/↓ stop on each user message, thinking block, reply text and tool call instead of whole turns. Rewinding to a thinking block, reply text or tool call keeps the conversation up to and including it, with the results of the tool calls kept, and drops everything after it. If it was mid-reply, the rest of that reply stays on the old branch. The "Rewind to here" caption over the selection is gone
 
 ### Fixed
 
+- Rewinding (Esc Esc) now shows a turn's other branches when a reminder or model change was saved between the turns, as omp does at most turns; before, those forks showed no branches
 - `find` keeps source indentation in unranked keyword matches. In Tern, selecting a fallback snippet copies its tabs as tabs, even when semantic search is unavailable.
 - `--from-codex` imports sessions whose rollouts Codex has compressed (`.jsonl.zst`) instead of failing to read them
 - Manual and automatic shakes now reduce what the model sees without rewriting your chat history; the original messages stay visible above a centered compaction divider in both Tern and the terminal. Switching models checks pre-submission idle methods on your next prompt, without waiting for the idle timer.

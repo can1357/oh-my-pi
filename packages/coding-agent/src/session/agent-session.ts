@@ -14681,6 +14681,37 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/**
+	 * Branch a copy of assistant message `entryId` cut after its content part `keepPart` off the message's
+	 * parent, followed by the recorded results of the tool calls it keeps; returns the new leaf.
+	 */
+	#appendCutCopy(entryId: string, message: AssistantMessage, keepPart: number): string {
+		// The recorded results of the message's calls, in session order.
+		const path = this.sessionManager.getBranch(this.#resolveCutLeaf(entryId));
+		const results = new Map<string, ToolResultMessage>();
+		for (const entry of path.slice(path.findIndex(item => item.id === entryId) + 1)) {
+			if (entry.type === "message" && entry.message.role === "toolResult")
+				results.set(entry.message.toolCallId, entry.message);
+		}
+		// A kept call never goes without its result: one that has none is left out.
+		const content = message.content
+			.slice(0, keepPart + 1)
+			.filter(part => part.type !== "toolCall" || results.has(part.id));
+		const { errorMessage: _, ...rest } = message;
+		let leafId = this.sessionManager.appendMessageToBranch(
+			{ ...rest, content, stopReason: content.at(-1)?.type === "toolCall" ? "toolUse" : "stop" },
+			this.sessionManager.getEntry(entryId)!.parentId,
+			{ preserveActiveLeaf: false },
+		);
+		for (const part of content) {
+			if (part.type !== "toolCall") continue;
+			leafId = this.sessionManager.appendMessageToBranch(results.get(part.id)!, leafId, {
+				preserveActiveLeaf: false,
+			});
+		}
+		return leafId;
+	}
+
+	/**
 	 * The last entry a cut at `entryId` keeps ({@link fork}, {@link navigateTree} onto a
 	 * non-user entry): `entryId`, extended through the recorded tool results that answer the
 	 * assistant tool-call batch it sits in, so a cut never ends on tool calls whose results
@@ -17298,6 +17329,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			 */
 			reanswerAskResult?: AgentToolResult<AskToolDetails>;
 			/**
+			 * With an assistant message as `targetId`: keep it only up to and including its content part
+			 * `keepPart`. The leaf moves onto a new branch holding that cut copy of the message and the
+			 * recorded results of the tool calls it keeps; the original stays as a branch.
+			 */
+			keepPart?: number;
+			/**
 			 * Refuse with {@link SessionBusyError} when work started while the hooks
 			 * or the branch summary were awaited, before any tree change is made.
 			 */
@@ -17320,8 +17357,17 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			targetEntry.message.role === "toolResult" &&
 			targetEntry.message.toolName === "ask";
 		const targetIsUserRequest = isTranscriptEntry(targetEntry) && isUserRequestEntry(targetEntry);
-		// Where a non-user pick lands: through the recorded results of its tool-call batch.
-		const landingId = targetIsUserRequest ? targetId : this.#resolveCutLeaf(targetId);
+		const cutMessage =
+			options.keepPart !== undefined && targetEntry.type === "message" && targetEntry.message.role === "assistant"
+				? targetEntry.message
+				: undefined;
+		// Where a non-user pick lands: through the recorded results of its tool-call batch; a cut copy of an
+		// assistant message branches off its parent.
+		const landingId = targetIsUserRequest
+			? targetId
+			: cutMessage
+				? (targetEntry.parentId ?? targetId)
+				: this.#resolveCutLeaf(targetId);
 
 		// No-op if already at target — except for a user request, which always
 		// rewinds PAST itself (leaf → parent, text → editor), so a leaf user
@@ -17539,6 +17585,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				preserveActiveLeaf: false,
 			});
 			isAskReanswerCompletion = true;
+		} else if (cutMessage) {
+			newLeafId = this.#appendCutCopy(targetId, cutMessage, options.keepPart!);
 		} else {
 			// Anything else (assistant/tool messages, notices, an agent/autoload skill-prompt
 			// injection): keep the selected node on the active branch. Injected skill prompts
