@@ -4,7 +4,6 @@
 
 ### Added
 
-- Tern can move the session from the folder in its composer bar: the directory picked there runs through `/move`
 - Per-role fast mode (`modelRoleFast`): switching to a role turns fast mode on (`true`) or off (`false`) for its model, and model presets keep the preferences ([#21477](https://github.com/can1357/oh-my-pi/pull/21477) by [@Xytronix](https://github.com/Xytronix), [#15033](https://github.com/can1357/oh-my-pi/pull/15033) by [@tuandinh0801](https://github.com/tuandinh0801))
 - `/models` marks models and roles running Fast or Ultrafast; `F` steps a model's session tier and sets a role's fast preference ([#21477](https://github.com/can1357/oh-my-pi/pull/21477) by [@Xytronix](https://github.com/Xytronix))
 - Added the CoralBricks subscription provider (`coralbricks-subscription`) for DeepSeek V4.1 Flash Value, DeepSeek V4.1 Flash Abliterated, and Amazon Ergo 1.0 Value. Its one-at-a-time plan limit defaults per subscription credential across omp processes in a config root, best-effort when the shared slot broker is unavailable ([#22493](https://github.com/can1357/oh-my-pi/pull/22493) by [@iamtimmy](https://github.com/iamtimmy))
