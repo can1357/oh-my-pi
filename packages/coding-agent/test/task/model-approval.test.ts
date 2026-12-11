@@ -21,7 +21,9 @@ import { parseAgent } from "@oh-my-pi/pi-coding-agent/task/agents";
 import {
 	assertPerCallModelApproved,
 	getPerCallModelAdvertisement,
+	modelGrantAdvertisementNeedsCatalog,
 	parentModelGrantPattern,
+	type PerCallModelAdvertisement,
 	PerCallModelError,
 	type PerCallModelGrants,
 } from "@oh-my-pi/pi-coding-agent/task/model-approval";
@@ -34,6 +36,7 @@ const target = createMockModel({ id: "target" });
 const other = createMockModel({ id: "other" });
 const bracketed = createMockModel({ id: "glm[1m]" });
 const bracketImposter = createMockModel({ id: "glm1" });
+const wildcardLiteral = createMockModel({ id: "target*" });
 const image = { ...createMockModel({ id: "painter" }), kind: "image" as const };
 const routerModel = (provider: string, id: string, baseUrl: string) =>
 	buildModel({
@@ -59,7 +62,17 @@ const droidFable = buildModel(
 		{ apiProviders: ["anthropic"] },
 	),
 );
-const chat = [target, other, bracketed, bracketImposter, sonnet, codingRouter, codingRouterLow, droidFable];
+const chat = [
+	target,
+	other,
+	bracketed,
+	bracketImposter,
+	wildcardLiteral,
+	sonnet,
+	codingRouter,
+	codingRouterLow,
+	droidFable,
+];
 const registry = {
 	getAll: () => [...chat, image],
 	getAvailable: (kind?: string) => (kind === "chat" ? chat : [...chat, image]),
@@ -111,6 +124,22 @@ const rows: Array<[string, boolean, Row?]> = [
 	["a provider glob role value", false, review("mock/*")],
 	["a bare-id glob role value", false, review("tar?et")],
 	["a glob agent frontmatter model", false, { agentSource: "bundled", agentModel: ["mock/*"] }],
+	["a mixed role keeps its concrete grant without broadening through its glob", false, review("mock/*, mock/other")],
+	[
+		"a mixed frontmatter value keeps its concrete grant",
+		true,
+		{ agentSource: "bundled", agentModel: ["mock/*", "mock/target"] },
+	],
+	[
+		"a catalog literal containing a wildcard is never a role grant",
+		false,
+		review("mock/target*", {}, { model: wildcardLiteral }),
+	],
+	[
+		"a catalog literal containing a wildcard is never a frontmatter grant",
+		false,
+		userAgent({ agentModel: ["mock/target*"], model: wildcardLiteral }),
+	],
 	["non-chat role value", false, { settings: { modelRoles: { image: "mock/target" } } }],
 	["role alias is not expanded into defaults", false, review("@smol")],
 	["bare * is @default, not a glob", false, review("*")],
@@ -123,9 +152,21 @@ const rows: Array<[string, boolean, Row?]> = [
 	["agent override entry", false, { settings: { "task.agentModelOverrides": { worker: "mock/target" } } }],
 	["retry fallback chain entry", false, review("mock/other", { "retry.fallbackChains": { review: ["mock/target"] } })],
 	["allowlist narrows a granted model", false, review("mock/target", allow("mock/other"))],
-	["the allowlist never expands a glob", false, review("mock/target", allow("mock/*"))],
+	["a scoped allowlist glob alone grants nothing", false, { settings: allow("mock/*") }],
 	["the allowlist trims literal entries", true, review("mock/target", allow(" mock/target "))],
 	["allowlist alone grants nothing", false, { settings: allow("mock/target") }],
+	[
+		"allowlist role entry admits what the role grants",
+		true,
+		{ settings: { modelRoles: { review: "mock/target", smol: "mock/other" }, ...allow("@review") } },
+	],
+	[
+		"allowlist role entry excludes another role's model",
+		false,
+		{ settings: { modelRoles: { review: "mock/other", smol: "mock/target" }, ...allow("@review") } },
+	],
+	["allowlist entry for an unconfigured role admits nothing", false, review("mock/target", allow("@smol"))],
+	["allowlist glob entry", true, review("mock/target", allow("mock/t*"))],
 	["brackets in a literal id are not a glob", true, review("mock/glm[1m]", {}, { model: bracketed })],
 	[
 		"unavailable bracketed literal",
@@ -162,7 +203,61 @@ const rows: Array<[string, boolean, Row?]> = [
 		false,
 		review("mock/target", allow("mock/other"), { overlay: allow("mock/target") }),
 	],
+	[
+		"a derived allowlisted role expands through operator values, not injected values",
+		true,
+		review("mock/target", allow("mock/*"), {
+			overlay: { modelRoles: { review: "mock/other" }, ...allow("@review") },
+		}),
+	],
+	[
+		"operator and derived role allowlists must both admit the model",
+		false,
+		{
+			settings: { modelRoles: { review: "mock/target", smol: "mock/other" }, ...allow("@smol") },
+			overlay: allow("mock/*", "@review"),
+		},
+	],
 ];
+
+/** A minimal session host whose prompt surface reads `settings` and `modelRegistry`. */
+function sessionToolsHost(settings: Settings, modelRegistry: typeof registry): SessionToolsHost {
+	return {
+		agent: {
+			state: { tools: [], messages: [], systemPrompt: [] },
+			setSystemPrompt: () => {},
+			setTools: () => {},
+			setStandbyTools: () => {},
+		} as unknown as Agent,
+		sessionManager: SessionManager.inMemory(),
+		settings,
+		effectiveExtensionRoots: () => ({}) as never,
+		modelRegistry: modelRegistry as never,
+		extensionRunner: () => undefined,
+		clientBridge: () => undefined,
+		agentKind: () => "main",
+		isDisposed: () => false,
+		isStreaming: () => false,
+		steeringArrivalSignal: () => new AbortController().signal,
+		steeringArrivalSeq: () => 0,
+		steeringArrivalAdmitted: () => undefined,
+		steeringArrivalRelease: () => {},
+		queuedMessageCount: () => 0,
+		planModeEnabled: () => false,
+		model: () => undefined,
+		memoryBackendSession: () => ({}) as never,
+		clearInheritedProviderPromptCacheKey: () => {},
+		clearMemoryPromotionSnapshot: () => {},
+		captureMemoryPromotionSnapshot: () => {},
+		emitNotice: () => {},
+		mcpStartupMount: () => false,
+		notifyCommandMetadataChanged: () => {},
+		localProtocolOptions: () => ({}),
+		evalPreludes: () => [],
+		sessionAgents: () => [],
+		waitForUser: dialog => dialog(),
+	};
+}
 
 describe("per-call model advertisement", () => {
 	it("advertises no built-in role defaults", () => {
@@ -172,6 +267,22 @@ describe("per-call model advertisement", () => {
 			parentModelWithheld: false,
 		});
 	});
+
+	it.each([
+		{ allowlist: [], expected: true },
+		{ allowlist: ["mock/target"], expected: true },
+		{ allowlist: ["mock/other"], expected: false },
+	])(
+		"keeps the configured default value as a grant without advertising its alias for $allowlist",
+		({ allowlist, expected }) => {
+			const settings = Settings.isolated({
+				modelRoles: { default: "mock/target" },
+				"task.perCallModelAllow": allowlist,
+			});
+			expect(approved(target, { settings, agentName: "worker" })).toBe(expected);
+			expect(getPerCallModelAdvertisement(settings, undefined, registry).roles).toEqual([]);
+		},
+	);
 
 	it("keeps configured role order and selectors while filtering and deduplicating grants", () => {
 		const settings = Settings.isolated({
@@ -277,47 +388,32 @@ describe("per-call model advertisement", () => {
 		});
 	});
 
+	it.each<{ mode: string; advertised: PerCallModelAdvertisement["roles"] | undefined }>([
+		{ mode: "off", advertised: undefined },
+		{ mode: "eval", advertised: [{ role: "slow", patterns: ["mock/target:high"] }] },
+	])(
+		"reads the catalog for a suffixed provider-qualified role value only while task.perCallModel is $mode",
+		({ mode, advertised }) => {
+			const settings = Settings.isolated({ "task.perCallModel": mode, modelRoles: { slow: "mock/target:high" } });
+			const getAll = vi.fn(registry.getAll);
+			const surface = new SessionTools(sessionToolsHost(settings, { ...registry, getAll }), {
+				baseSystemPrompt: [],
+			});
+			expect(surface.advertisedPerCallModel?.roles).toEqual(advertised);
+			const readsCatalog = mode !== "off";
+			expect(getAll.mock.calls.length > 0).toBe(readsCatalog);
+			// Startup defers the catalog only when the prompt surface will not read it synchronously.
+			expect(modelGrantAdvertisementNeedsCatalog(settings)).toBe(readsCatalog);
+		},
+	);
+
 	it("keeps the rendered task and eval descriptions byte-stable across a role edit", async () => {
 		vi.spyOn(discoveryModule, "discoverAgents").mockResolvedValue({ agents: [], projectAgentsDir: null });
 		const settings = Settings.isolated({
 			"task.perCallModel": "on",
-			modelRoles: { default: "mock/target", slow: "mock/other" },
+			modelRoles: { review: "mock/target", slow: "mock/other" },
 		});
-		const host: SessionToolsHost = {
-			agent: {
-				state: { tools: [], messages: [], systemPrompt: [] },
-				setSystemPrompt: () => {},
-				setTools: () => {},
-				setStandbyTools: () => {},
-			} as unknown as Agent,
-			sessionManager: SessionManager.inMemory(),
-			settings,
-			effectiveExtensionRoots: () => ({}) as never,
-			modelRegistry: registry as never,
-			extensionRunner: () => undefined,
-			clientBridge: () => undefined,
-			agentKind: () => "main",
-			isDisposed: () => false,
-			isStreaming: () => false,
-			steeringArrivalSignal: () => new AbortController().signal,
-			steeringArrivalSeq: () => 0,
-			steeringArrivalAdmitted: () => undefined,
-			steeringArrivalRelease: () => {},
-			queuedMessageCount: () => 0,
-			planModeEnabled: () => false,
-			model: () => undefined,
-			memoryBackendSession: () => ({}) as never,
-			clearInheritedProviderPromptCacheKey: () => {},
-			clearMemoryPromotionSnapshot: () => {},
-			captureMemoryPromotionSnapshot: () => {},
-			emitNotice: () => {},
-			mcpStartupMount: () => false,
-			notifyCommandMetadataChanged: () => {},
-			localProtocolOptions: () => ({}),
-			evalPreludes: () => [],
-			sessionAgents: () => [],
-			waitForUser: dialog => dialog(),
-		};
+		const host = sessionToolsHost(settings, registry);
 		const surface = new SessionTools(host, {
 			baseSystemPrompt: [],
 			rebuildSystemPrompt: async () => ({ systemPrompt: ["base"] }),
@@ -339,20 +435,20 @@ describe("per-call model advertisement", () => {
 		await surface.applyActiveToolsByName(surface.getActiveToolNames());
 
 		const frozen = surface.advertisedPerCallModel;
-		expect(frozen.roles).toEqual([
-			{ role: "default", patterns: ["mock/target"] },
+		expect(frozen?.roles).toEqual([
+			{ role: "review", patterns: ["mock/target"] },
 			{ role: "slow", patterns: ["mock/other"] },
 		]);
 		const taskDescription = taskTool.description;
 		const evalDescription = evalTool.description;
-		expect(taskDescription).toContain("`mock/target` (default)");
-		expect(evalDescription).toContain("`mock/target` (default)");
+		expect(taskDescription).toContain("`@review` → `mock/target`");
+		expect(evalDescription).toContain("`@review` → `mock/target`");
 
 		// A second omp instance rewrites the shared config.yml; this session
 		// reloads it, but the frozen surface must not follow.
-		settings.setModelRole("default", "mock/edited");
+		settings.setModelRole("review", "mock/edited");
 		expect(getPerCallModelAdvertisement(settings, undefined, registry).roles).toEqual([
-			{ role: "default", patterns: ["mock/edited"] },
+			{ role: "review", patterns: ["mock/edited"] },
 			{ role: "slow", patterns: ["mock/other"] },
 		]);
 		expect(surface.advertisedPerCallModel).toBe(frozen);
@@ -368,8 +464,8 @@ describe("per-call model advertisement", () => {
 
 		// A real base-prompt rebuild is what absorbs the edit.
 		await surface.refreshBaseSystemPrompt();
-		expect(surface.advertisedPerCallModel.roles).toEqual([
-			{ role: "default", patterns: ["mock/edited"] },
+		expect(surface.advertisedPerCallModel?.roles).toEqual([
+			{ role: "review", patterns: ["mock/edited"] },
 			{ role: "slow", patterns: ["mock/other"] },
 		]);
 		expect(taskTool.description).not.toBe(taskDescription);
@@ -394,6 +490,125 @@ describe("per-call model grants", () => {
 		};
 		const available = chat.filter(model => model !== row.unavailable);
 		expect(approved(row.model ?? target, grants, { ...registry, getAvailable: () => available })).toBe(expected);
+	});
+
+	it.each([
+		["openai/*", true],
+		["openai/*:high", false],
+		["@scope", true],
+	] as const)("keeps the allowlist %s provider-scoped without splitting its suffix", (allow, expectedDirect) => {
+		const direct = createMockModel({ provider: "openai", id: "gpt-5" });
+		const routed = createMockModel({ provider: "openrouter", id: "openai/gpt-5" });
+		const models = [direct, routed];
+		const modelRegistry = { getAll: () => models, getAvailable: () => models };
+		const settings = Settings.isolated({
+			modelRoles: { review: "openrouter/openai/gpt-5", fast: "openai/gpt-5", scope: "openai/gpt-5" },
+			"task.perCallModelAllow": [allow],
+		});
+		const grants = { settings, agentName: "worker" };
+		expect(approved(routed, grants, modelRegistry)).toBe(false);
+		expect(approved(direct, grants, modelRegistry)).toBe(expectedDirect);
+		expect(getPerCallModelAdvertisement(settings, undefined, modelRegistry).roles).not.toContainEqual({
+			role: "review",
+			patterns: ["openrouter/openai/gpt-5"],
+		});
+	});
+
+	it("matches allowlist globs in linear time", () => {
+		const long = createMockModel({ id: "a".repeat(40) });
+		const models = [long];
+		const modelRegistry = { getAll: () => models, getAvailable: () => models };
+		const settings = Settings.isolated({
+			modelRoles: { review: `mock/${long.id}` },
+			"task.perCallModelAllow": [`mock/${"*a".repeat(12)}*b`, `mock/${"*a".repeat(12)}*`],
+		});
+		const started = performance.now();
+		expect(approved(long, { settings, agentName: "worker" }, modelRegistry)).toBe(true);
+		expect(performance.now() - started).toBeLessThan(1000);
+	});
+
+	it("does not advertise a suffixed catalog literal through its base's exact grant", () => {
+		const base = createMockModel({ id: "worker" });
+		const literal = createMockModel({ id: "worker:max" });
+		const models = [base, literal];
+		const modelRegistry = { getAll: () => models, getAvailable: () => models };
+		const settings = Settings.isolated({
+			modelRoles: { review: "mock/worker:max" },
+			"task.perCallModelAllow": ["mock/worker"],
+		});
+		expect(approved(literal, { settings, agentName: "worker" }, modelRegistry)).toBe(false);
+		expect(getPerCallModelAdvertisement(settings, undefined, modelRegistry).roles).toEqual([]);
+	});
+
+	it("never expands a glob-valued allowlisted role, even with an independent literal grant", () => {
+		const settings = Settings.isolated({
+			modelRoles: { review: "mock/target", scope: "mock/*" },
+			"task.perCallModelAllow": ["@scope"],
+		});
+		expect(approved(target, { settings, agentName: "worker" })).toBe(false);
+		expect(getPerCallModelAdvertisement(settings, undefined, registry).roles).toEqual([]);
+	});
+
+	it("keeps brackets literal in an exact allowlist", () => {
+		const settings = Settings.isolated({
+			modelRoles: { review: "mock/glm[1m], mock/glm1" },
+			"task.perCallModelAllow": ["mock/glm[1m]"],
+		});
+		const grants = { settings, agentName: "worker" };
+		expect(approved(bracketed, grants)).toBe(true);
+		expect(approved(bracketImposter, grants)).toBe(false);
+	});
+
+	it("retains upstream pins when an allowlist expands a configured role", () => {
+		const settings = Settings.isolated({
+			modelRoles: {
+				review: "openrouter/anthropic/claude-sonnet-4.5@anthropic:high",
+				unpinned: "openrouter/anthropic/claude-sonnet-4.5",
+			},
+			"task.perCallModelAllow": ["@review"],
+		});
+		const grants = { settings, agentName: "worker" };
+		expect(approved(pinnedSonnet, grants)).toBe(true);
+		expect(approved(sonnet, grants)).toBe(false);
+		expect(getPerCallModelAdvertisement(settings, undefined, registry).roles).toEqual([
+			{ role: "review", patterns: ["openrouter/anthropic/claude-sonnet-4.5@anthropic:high"] },
+		]);
+	});
+
+	it("invalidates approval and advertisement caches when role allowlist resolution changes", () => {
+		const first = createMockModel({ id: "worker" });
+		const second = createMockModel({ id: "worker:low" });
+		let catalog = [first];
+		const modelRegistry = { getAll: () => catalog, getAvailable: () => catalog };
+		const settings = Settings.isolated({
+			modelRoles: { review: "mock/worker, mock/worker:low", scope: "mock/worker:low" },
+			"task.perCallModelAllow": ["@scope"],
+		});
+		const grants = { settings, agentName: "worker" };
+		expect(approved(first, grants, modelRegistry)).toBe(true);
+		expect(
+			getPerCallModelAdvertisement(settings, undefined, modelRegistry).roles.find(({ role }) => role === "review")
+				?.patterns,
+		).toEqual(["mock/worker", "mock/worker:low"]);
+
+		// Every value is qualified: only the allowlist's full-catalog literal check adds this dependency.
+		catalog = [second];
+		expect(approved(first, grants, modelRegistry)).toBe(false);
+		expect(approved(second, grants, modelRegistry)).toBe(true);
+		expect(
+			getPerCallModelAdvertisement(settings, undefined, modelRegistry).roles.find(({ role }) => role === "review")
+				?.patterns,
+		).toEqual(["mock/worker:low"]);
+
+		settings.setModelRole("scope", "mock/worker");
+		expect(approved(second, grants, modelRegistry)).toBe(false);
+		expect(getPerCallModelAdvertisement(settings, undefined, modelRegistry).roles).toEqual([]);
+		cfgTaskPerCallModelAllow.override(settings, ["mock/w*"]);
+		expect(approved(second, grants, modelRegistry)).toBe(true);
+		expect(
+			getPerCallModelAdvertisement(settings, undefined, modelRegistry).roles.find(({ role }) => role === "review")
+				?.patterns,
+		).toContain("mock/worker:low");
 	});
 
 	it("a role removed from the operator's settings stops granting even when a child snapshotted it", () => {

@@ -93,7 +93,14 @@ describe("workpool model validation", () => {
 		vi.spyOn(discovery, "discoverAgents").mockResolvedValue({ agents: [agent], projectAgentsDir: null });
 		const session = Object.assign(
 			makeSession({ "task.perCallModel": "eval", modelRoles: { review: "mock/mock-model" } }),
-			{ modelRegistry: { getAll: () => [approved, unapproved], getAvailable: () => [approved, unapproved] } },
+			{
+				modelRegistry: {
+					getAll: () => [approved, unapproved],
+					getAvailable: () => [approved, unapproved],
+					awaitBackgroundRefresh: async () => {},
+					isBackgroundRefreshPending: () => false,
+				},
+			},
 		);
 		await expect(
 			runEvalWorkpool({ op: "create", name: "denied", agent: "scout", model: "mock/unapproved" }, { session }),
@@ -105,28 +112,46 @@ describe("workpool model validation", () => {
 	});
 
 	it.each([
-		// The gate wins over the selector check, so an invalid selector still reports the disabled gate.
-		{ mode: "off", reason: /task\.perCallModel: off/ },
-		{ mode: "on", reason: /invalid `model` value/ },
-	])("rejects @smol under $mode before registering a pool", async ({ mode, reason }) => {
+		// The gate wins over selector validation, even for an invalid array shape.
+		{ mode: "off", model: "@smol", reason: /task\.perCallModel: off/ },
+		{ mode: "off", model: [42], reason: /task\.perCallModel: off/ },
+		{ mode: "on", model: " , ", reason: /invalid `model` value/ },
+		{ mode: "on", model: ["p/valid", ""], reason: /invalid `model` value/ },
+		{ mode: "on", model: [42], reason: /invalid `model` value/ },
+		{ mode: "on", model: "@smol", reason: /has no modelRoles entry/ },
+		{ mode: "on", model: ["p/valid", "p/*"], reason: /invalid `model` value/ },
+	])("rejects $model under $mode before registering a pool", async ({ mode, model, reason }) => {
 		vi.spyOn(discovery, "discoverAgents").mockResolvedValue({ agents: [SCOUT], projectAgentsDir: null });
 		const session = makeSession({ "task.perCallModel": mode });
 		await expect(
-			runEvalWorkpool({ op: "create", name: "invalid", agent: "scout", model: "@smol" }, { session }),
+			runEvalWorkpool({ op: "create", name: "invalid", agent: "scout", model }, { session }),
 		).rejects.toThrow(reason);
 		expect(WorkPoolRegistry.global().get("Main", "invalid")).toBeUndefined();
 	});
 
 	// Losing the selector between bridge and pool would silently run workers on the agent's own model.
+	const roles = { smol: "mock/small" };
 	it.each([
 		// The gate stays off: no per-call route may reach the pool or its workers.
 		{ name: "drops a blank model", settings: { "task.perCallModel": "off" }, model: "", expected: undefined },
 		{ name: "drops a whitespace model", settings: { "task.perCallModel": "off" }, model: "   ", expected: undefined },
 		{
-			name: "hands the pool selector to workers",
-			settings: { "task.perCallModel": "eval", modelRoles: { smol: "p/small" } },
-			model: "p/small",
-			expected: "p/small",
+			name: "hands an exact pool selector to workers",
+			settings: { "task.perCallModel": "eval", modelRoles: roles },
+			model: "mock/small",
+			expected: "mock/small",
+		},
+		{
+			name: "hands a role pool selector to workers",
+			settings: { "task.perCallModel": "on", modelRoles: roles },
+			model: "@smol",
+			expected: "@smol",
+		},
+		{
+			name: "hands a candidate list pool selector to workers",
+			settings: { "task.perCallModel": "eval", modelRoles: roles },
+			model: ["@smol", "mock/small"],
+			expected: ["@smol", "mock/small"],
 		},
 	])("$name", async ({ settings, model, expected }) => {
 		vi.spyOn(discovery, "discoverAgents").mockResolvedValue({ agents: [SCOUT], projectAgentsDir: null });
@@ -135,7 +160,15 @@ describe("workpool model validation", () => {
 			requested.resolve(request.perCallModel);
 			throw new Error("stop after dispatch");
 		});
-		const session = makeSession(settings);
+		const small = createMockModel({ id: "small" });
+		const session = Object.assign(makeSession(settings), {
+			modelRegistry: {
+				getAll: () => [small],
+				getAvailable: () => [small],
+				awaitBackgroundRefresh: async () => {},
+				isBackgroundRefreshPending: () => false,
+			},
+		});
 		await runEvalWorkpool({ op: "create", name: "picked", agent: "scout", model }, { session });
 		await runEvalWorkpool({ op: "push", name: "picked", items: ["one"] }, { session });
 		expect(await requested.promise).toEqual(expected);

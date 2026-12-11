@@ -695,9 +695,9 @@ describe("persisted subagent revival", () => {
 	it.each([
 		{ identity: "mock/coding-router", level: Effort.Low },
 		{ identity: "mock/coding-router:low", level: Effort.High },
-	])("restores $identity and its separate $level thinking level exactly", async ({ identity, level }) => {
-		const models = ["coding-router", "coding-router:low", "switched"].map(id => mockModel(id));
-		stubCreate(options => {
+	])("revives a role request on exact $identity with its separate $level effort", async ({ identity, level }) => {
+		const models = ["coding-router", "coding-router:low", "remapped", "switched"].map(id => mockModel(id));
+		const created = stubCreate(options => {
 			const selector = Array.isArray(options?.modelPattern) ? options.modelPattern[0] : options?.modelPattern;
 			const parsed = selector ? parseModelPattern(selector, models) : undefined;
 			return {
@@ -708,20 +708,41 @@ describe("persisted subagent revival", () => {
 		const cwd = makeTempDir();
 		const sessionFile = await createPersistedSession(
 			cwd,
-			perCall(identity, level, { resolvedModel: "mock/coding-router:low" }),
+			perCall(identity, level, { modelRole: "review", resolvedModel: "mock/coding-router:low" }),
 		);
 		const manager = await SessionManager.open(sessionFile);
 		manager.appendModelChange("mock/switched", "temporary");
 		await manager.close();
 		const ref = createRef(sessionFile);
-		const reviver = await reviverFor(cwd, ref, {
-			settings: Settings.isolated({ modelRoles: { review: identity } }),
-			modelRegistry: stubRegistry(models),
-		});
+		// The requested role was remapped; a separate current grant still admits the saved identity.
+		const settings = Settings.isolated({ modelRoles: { review: "mock/remapped:high", smol: identity } });
+		const reviver = await reviverFor(cwd, ref, { settings, modelRegistry: stubRegistry(models) });
 
 		const revived = await reviver(ref);
 		expect(`${revived.model?.provider}/${revived.model?.id}`).toBe(identity);
 		expect(revived.thinkingLevel).toBe(level);
+		const check = dispatchCheck(created);
+		const revivedModel = revived.model;
+		if (!revivedModel) throw new Error("Expected a revived per-call model");
+		expect(() => check(revivedModel)).not.toThrow();
+		// Withdrawing the last independent grant revokes the saved model instead of substituting the remapped one.
+		settings.setModelRole("smol", undefined);
+		expect(() => check(revivedModel)).toThrow(/not approved/);
+	});
+
+	it("refuses cold revival when remapping a role withdraws the saved model's only grant", async () => {
+		const saved = mockModel("saved");
+		const remapped = mockModel("remapped");
+		const created = stubCreate(() => ({ model: remapped }));
+		const revival = revivePersisted(
+			perCall("mock/saved", Effort.Low, { modelRole: "review", resolvedModel: "mock/saved:low" }),
+			{
+				settings: Settings.isolated({ modelRoles: { review: "mock/remapped:high" } }),
+				modelRegistry: stubRegistry([saved, remapped]),
+			},
+		);
+		await expect(revival).rejects.toThrow(/not approved/);
+		expect(created.spy).not.toHaveBeenCalled();
 	});
 
 	it("waits for pending background discovery before looking up a per-call worker's model", async () => {

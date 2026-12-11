@@ -52,14 +52,17 @@ describe("task wire schema", () => {
 		expect(taskSchema({ ...payload, ...stale, agent: "scout" })).toEqual({ ...payload, agent: "scout" });
 	});
 
-	it("rejects model arrays for the per-call model field", () => {
+	it("accepts model candidate lists while per-call model is enabled", () => {
 		const schema = getTaskSchema({
 			isolationEnabled: false,
 			batchEnabled: false,
 			effortEnabled: true,
 			perCallModel: true,
 		});
-		expect(schema({ task: "x", solutionSpace: "c", model: ["openai/gpt-5.4"] }) instanceof type.errors).toBe(true);
+		expect(schema({ task: "x", solutionSpace: "c", model: ["openai/gpt-5.4"] })).toMatchObject({
+			model: ["openai/gpt-5.4"],
+		});
+		expect(schema({ task: "x", solutionSpace: "c", model: [42] }) instanceof type.errors).toBe(true);
 	});
 
 	it.each([

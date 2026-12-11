@@ -9162,7 +9162,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * {@link SessionTools.advertisedPerCallModel}). Another instance's role edit
 	 * leaves them untouched until the next base-prompt rebuild.
 	 */
-	getAdvertisedPerCallModel(): PerCallModelAdvertisement {
+	getAdvertisedPerCallModel(): PerCallModelAdvertisement | undefined {
 		return this.#tools.advertisedPerCallModel;
 	}
 
