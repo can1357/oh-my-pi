@@ -10,6 +10,9 @@
 ### Fixed
 
 - Fixed stray `$` or `$$` appearing in streamed Markdown after text that resembles the start of a math expression.
+### Fixed
+
+- Fixed stale-width TUI frames piling up during Windows terminal resizes, including when opening or closing Herdr’s Files panel ([#22445](https://github.com/can1357/oh-my-pi/issues/22445)).
 
 ## [19.4.11] - 2026-12-10
 
