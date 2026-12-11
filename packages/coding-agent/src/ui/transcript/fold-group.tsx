@@ -154,7 +154,9 @@ export interface FoldGroupHandle {
 	refold(): void;
 	/**
 	 * The row is about to drop: folded members return to the list so the drop
-	 * takes them too, expanded ones are already in it. The group ends either way.
+	 * takes them too, expanded ones are already in it. A row the list does not
+	 * hold (a parked one being discarded) takes its stowed members with it. The
+	 * group ends either way.
 	 */
 	dissolve(): void;
 	/**
@@ -216,7 +218,8 @@ export function foldGroupBlock(
 		transcript.remove(block);
 	};
 	const expand = (): void => {
-		if (!live() || !folded.peek()) return;
+		// A parked row (another view is showing) keeps its members stowed until it is back.
+		if (!live() || !folded.peek() || transcript.indexOf(block) < 0) return;
 		reinsert();
 		folded.set(false);
 		replayIfRetired();
@@ -237,7 +240,13 @@ export function foldGroupBlock(
 	const dissolve = (): void => {
 		if (!live()) return;
 		live.set(false);
-		if (folded.peek()) reinsert();
+		if (!folded.peek()) return;
+		if (transcript.indexOf(block) >= 0) {
+			reinsert();
+			return;
+		}
+		for (const member of current.peek())
+			if (!member.block.node.disposed && transcript.indexOf(member.block) < 0) member.block.dispose();
 	};
 	const release = (target: TranscriptBlock): boolean => {
 		const list = current.peek();

@@ -61,7 +61,7 @@ describe("Codex saved-reset consent without a prompt UI", () => {
 		vi.spyOn(envApiKey, "getEnvApiKey").mockReturnValue(undefined);
 		sessions = [];
 		managers = [];
-		tempDir = TempDir.createSync("@pi-codex-reset-");
+		tempDir = TempDir.createSync("pi-codex-reset-");
 	});
 
 	afterEach(async () => {
