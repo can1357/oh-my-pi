@@ -481,13 +481,13 @@ async function runPrintModeCore(
 				isError: event.isError,
 			});
 			if (isYieldItem(item)) {
-				yieldItems.push(item);
 				const ends = endsRunOnYield(item, session.forcedFinalYield);
-				if (ends || !(yielded && yieldedForced)) {
-					yieldOutdated = false;
-					yieldedForced = session.forcedFinalYield;
-					yielded = ends;
-				}
+				// The forced last reminder's yield ended the run: a section a later loop sends cannot replace it.
+				if (!ends && yielded && yieldedForced) return;
+				yieldItems.push(item);
+				yieldOutdated = false;
+				yieldedForced = session.forcedFinalYield;
+				yielded = ends;
 			}
 		}
 	};

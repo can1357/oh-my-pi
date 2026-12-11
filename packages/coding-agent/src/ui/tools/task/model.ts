@@ -3,7 +3,7 @@
  * spawn list of its args, the display order of agents, each result's
  * outcome, the run tally, a reviewer's verdict. Plain data, no styling.
  */
-import { sanitizeText } from "@oh-my-pi/pi-utils";
+import { isRecord, sanitizeText } from "@oh-my-pi/pi-utils";
 import { replaceTabs } from "@oh-my-pi/pi-tui/text/width";
 import { repairDoubleEncodedJsonString } from "../../../task/repair-args";
 import {
@@ -282,7 +282,10 @@ export interface ReviewVerdict {
 	readonly findings: readonly FindingDetails[];
 }
 
-/** The review a reviewer's yields assemble into, else undefined. */
+/**
+ * The review a reviewer's yields assemble into, else the last legacy verdict object among the standing
+ * yields (a result later sections replaced does not resurface), else undefined.
+ */
 export function reviewVerdict(records: readonly YieldRecord[]): ReviewVerdict | undefined {
 	const items: YieldItem[] = records.map(item => ({
 		data: item.data,
@@ -311,7 +314,9 @@ export function reviewVerdict(records: readonly YieldRecord[]): ReviewVerdict | 
 			};
 		}
 	}
-	return undefined;
+	const legacy = standingYields(records).findLast(item => isRecord(item.data) && "overall_correctness" in item.data)
+		?.data as SubmitReviewDetails | undefined;
+	return legacy ? { summary: legacy, findings: [] } : undefined;
 }
 
 /**
