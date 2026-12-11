@@ -655,6 +655,14 @@ export const AXES: Readonly<Record<string, AxisDef>> = {
 	 */
 	"prompt-cache-persistent": { key: "promptCachePersistent", set: "catalog", shape: "scalar", values: [true, false] },
 	/**
+	 * The provider's own endpoint throttles capacity per account: one account in
+	 * a pool can keep refusing with 503 while its siblings serve (the Google AI
+	 * Ultra per-user quota method). The retry loop then moves a session off the
+	 * refusing account instead of backing off on it. Read through
+	 * `compat/account-scoped-capacity.ts`. Unassigned: a 503 is model-wide.
+	 */
+	"account-scoped-capacity": { key: "accountScopedCapacity", set: "catalog", shape: "scalar", values: [true, false] },
+	/**
 	 * The provider's own endpoint accepts a `max_tokens: 0` pre-warm request
 	 * (Anthropic Messages): it reads the prompt, writes or refreshes the cache at
 	 * its breakpoints, and returns usage with no output billed. The coding
