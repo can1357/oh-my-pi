@@ -256,6 +256,8 @@ While a reply could be the final one, the working row reads `Writing reply…`; 
 
 The reply is decided as soon as every participating advisor's wait ends. An advisor that opted out with `syncEnd: off` but uses `syncBacklog` may still hold the agent before it continues, but never keeps the reply hidden.
 
+The final reply's review emits no `advisor_catchup_start` event, so RPC clients get no event while it runs and see the reply once it is decided. An opted-out advisor's backlog wait still emits `advisor_catchup_start` and `advisor_catchup_end`, and the working row names that wait (`Waiting for review by …`) once `Reviewing reply…` ends.
+
 - A note at or above `advisor.continueSeverity` replaces the reply before you see it. The agent gets the notes and writes one standalone reply (`Revising reply…`), which is not reviewed again. The draft stays in the session and in the model's context, and the transcript folds it to "Draft replaced after review"; the tool expansion key (`Ctrl+O`) opens it. If the rewrite never completes (an interrupt, a provider error), the draft shows as written instead.
 - Otherwise the reply shows as written, and the notes follow as cards.
 
