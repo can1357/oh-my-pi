@@ -151,6 +151,37 @@ describe("EventController error banner", () => {
 		expect(showPinnedError).toHaveBeenCalledWith(finalError);
 	});
 
+	it("pins the retry failure when the spent budget rewrites the turn's error", async () => {
+		const message = transientError("500 upstream overloaded");
+		const { controller, showPinnedError, showError } = await endedOn(message);
+		showPinnedError.mockClear();
+		message.errorMessage = "Retry budget exhausted after 2 retries: 500 upstream overloaded";
+
+		await emit(controller, "auto_retry_end", { success: false, attempt: 2, finalError: "500 upstream overloaded" });
+
+		expect(showError).not.toHaveBeenCalled();
+		expect(showPinnedError).toHaveBeenCalledWith("Retry failed after 2 attempts: 500 upstream overloaded");
+	});
+
+	it("pins no banner in Tern over a reply's own error card, only over a reply that made tool calls", async () => {
+		/** Whether ending a native turn on `message`, then failing its retries when `retried`, pins a banner. */
+		const pins = async (message: AssistantMessage, retried = false) => {
+			const { controller, ctx, showPinnedError, showError } = createFixture(message);
+			vi.spyOn(ctx.shell, "native").mockReturnValue(true);
+			await emit(controller, "message_end", { message });
+			if (retried) {
+				await emit(controller, "auto_retry_end", { success: false, attempt: 3, finalError: message.errorMessage });
+				expect(showError).not.toHaveBeenCalled();
+			}
+			return showPinnedError.mock.calls.length > 0;
+		};
+		const toolCall = { type: "toolCall", id: "call_1", name: "read", arguments: { path: "a.ts" } } as const;
+
+		expect(await pins(errorReply("Refusal (reasoning_extraction)"))).toBe(false);
+		expect(await pins(transientError("Service unavailable"), true)).toBe(false);
+		expect(await pins(errorReply("Refusal (reasoning_extraction)", { content: [toolCall] }))).toBe(true);
+	});
+
 	it("keeps retry-attempt context when a terminal provider error is pinned", async () => {
 		const { controller, showPinnedError, showError } = await endedOn(transientError("Service unavailable"));
 		showPinnedError.mockClear();

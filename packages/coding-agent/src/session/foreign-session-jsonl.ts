@@ -28,11 +28,13 @@ export interface ForeignJsonRecord {
 	readonly line: number;
 }
 
-/** Stream valid object records while tolerating malformed or truncated lines. */
+/** Stream valid object records while tolerating malformed or truncated lines; a `.zst` file is read through zstd. */
 export async function* readForeignJsonRecords(filePath: string): AsyncGenerator<ForeignJsonRecord> {
 	const decoder = new TextDecoder();
+	const file = Bun.file(filePath).stream();
+	const stream = filePath.endsWith(".zst") ? file.pipeThrough(new DecompressionStream("zstd")) : file;
 	let line = 0;
-	for await (const bytes of readLines(Bun.file(filePath).stream())) {
+	for await (const bytes of readLines(stream)) {
 		line += 1;
 		try {
 			const value: unknown = JSON.parse(decoder.decode(bytes));

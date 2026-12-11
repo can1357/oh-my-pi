@@ -444,6 +444,9 @@ export type AsyncJobRun = (ctx: AsyncJobRunContext) => Promise<string | AsyncJob
  * job ids, rows and deliveries stay on the root's manager.
  */
 export interface AsyncJobManagerApi {
+	/** Refuse if this owner's jobs (or their retained cleanups) can still write; otherwise fence new jobs. */
+	freezeProjectJobs(ownerId?: string): void;
+	thawProjectJobs(ownerId?: string): void;
 	readonly tailCursors: TailCursorStore;
 	/** Live widgets of this root's jobs, when the root session provides them. */
 	readonly widgets: JobWidgetRegistry | undefined;
@@ -590,6 +593,8 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 	}
 
 	readonly #jobs = new Map<string, AsyncJob>();
+	readonly #projectHolds = new Map<string | undefined, number>();
+	readonly #artifactCleanups = new Set<AsyncJob>();
 	#nextGeneration = 1;
 	readonly #interactive: boolean;
 	readonly #retire = new Map<string, NonNullable<AsyncJobRegisterOptions["onRetire"]>>();
@@ -741,6 +746,30 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 		return Math.max(0, available);
 	}
 
+	freezeProjectJobs(ownerId?: string): void {
+		for (const job of this.#jobs.values()) {
+			if (ownerId !== undefined && job.ownerId !== ownerId) continue;
+			if (
+				job.status === "running" ||
+				(job.status === "cancelled" && job.endTime === undefined) ||
+				job.retainedArtifactsCleanup
+			) {
+				throw new Error(`Cannot freeze project with active job ${job.id}`);
+			}
+		}
+		for (const job of this.#artifactCleanups) {
+			if (ownerId === undefined || job.ownerId === ownerId)
+				throw new Error(`Job ${job.id} still owns retained artifacts`);
+		}
+		this.#projectHolds.set(ownerId, (this.#projectHolds.get(ownerId) ?? 0) + 1);
+	}
+
+	thawProjectJobs(ownerId?: string): void {
+		const count = this.#projectHolds.get(ownerId);
+		if (count && count > 1) this.#projectHolds.set(ownerId, count - 1);
+		else this.#projectHolds.delete(ownerId);
+	}
+
 	register(type: AsyncJobType, label: string, run: AsyncJobRun, options?: AsyncJobRegisterOptions): string {
 		if (this.#disposed) {
 			throw new Error(options?.parentJob ? RETIRED_SHELL_PARENT : "Async job manager is disposed");
@@ -758,6 +787,10 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 		const parent = options?.parentJob && this.#jobs.get(options.parentJob.id);
 		if (options?.parentJob && parent?.generation !== options.parentJob.generation) {
 			throw new Error(RETIRED_SHELL_PARENT);
+		}
+		const ownerId = parent ? parent.ownerId : options?.ownerId;
+		if (this.#projectHolds.has(undefined) || this.#projectHolds.has(ownerId)) {
+			throw new Error("Cannot start a background job while its owner's project is frozen");
 		}
 		const id = this.#claimJobId({
 			preferredId: options?.id,
@@ -787,7 +820,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 			...(options?.request ? { request: options.request } : {}),
 			abortController,
 			promise: Promise.resolve(),
-			ownerId: parent ? parent.ownerId : options?.ownerId,
+			ownerId,
 			agentId: options?.agentId,
 			process: options?.process,
 			widgetInputs: options?.widgetInputs,
@@ -1154,6 +1187,9 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 	}
 
 	transferJobs(fromOwnerId: string, ownerId: string): HandedOffJob[] {
+		if (this.#projectHolds.has(undefined) || this.#projectHolds.has(ownerId)) {
+			throw new Error("Cannot hand a background job to a frozen session");
+		}
 		const moved: HandedOffJob[] = [];
 		// Select AND move on the registry thread. A nested launch either enters this
 		// batch or registers afterwards under the transferred launcher's new owner.
@@ -1523,6 +1559,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 		if (!cleanup) return;
 		job.retainedArtifactsCleanup = undefined;
 		const jobId = job.id;
+		this.#artifactCleanups.add(job);
 		const bypassGrace = options?.bypassGrace === true;
 		void this.#waitForJobDeliverySettledBounded(jobId)
 			.then(() =>
@@ -1536,7 +1573,8 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 					jobId,
 					error: error instanceof Error ? error.message : String(error),
 				});
-			});
+			})
+			.finally(() => this.#artifactCleanups.delete(job));
 	}
 
 	/**

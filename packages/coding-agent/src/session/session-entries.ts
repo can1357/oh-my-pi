@@ -233,12 +233,12 @@ export type JudgmentRecordAnswer =
 
 /**
  * A native judgment as journaled on its {@link ModelUsageEntry}. No prompt text is written: the
- * judgment answer cache (`judgment-cache.db`) keeps the state once under `states.id` and each
- * question's rendered instructions under `oracle(state, name)`, so `state` plus a question id
- * recovers the whole query.
+ * judgment answer cache (`judgment-cache.db`) keeps the compressed state under `judgment_state.hash`.
+ * Each answer links its state and model to the rendered question's instructions and criteria.
+ * Once all those answers age out of their questions' sample windows, the hash may no longer resolve.
  */
 export interface JudgmentRecord {
-	/** `sha256` of the canonical state (and image digests): the cache's `states.id`. */
+	/** Hex `sha256` of the canonical state (and image digests): the cache's `judgment_state.hash`. */
 	state: string;
 	/** Answers the request produced, by question id; empty when it failed. */
 	answers: Record<string, JudgmentRecordAnswer>;
@@ -446,6 +446,11 @@ export interface PersistedSessionInit {
 	systemPrompt: string[];
 	/** Initial task/user message */
 	task: string;
+	/**
+	 * Shared `context` of the `task` call that spawned it. Only the system prompt carries it, so the
+	 * agent's view shows it above the transcript. Absent when the spawn had none, or on older files.
+	 */
+	context?: string;
 	/** Tools available to the agent */
 	tools: string[];
 	/** Names in `tools` presented as tool commands instead of top-level tools (absent from older files). */

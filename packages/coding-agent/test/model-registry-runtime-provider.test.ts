@@ -12,11 +12,7 @@ import {
 	type Model,
 } from "@oh-my-pi/pi-ai";
 import { getOAuthProviders, unregisterOAuthProviders } from "@oh-my-pi/pi-ai/oauth";
-import {
-	ModelRegistry,
-	type ModelRegistryMirrorBatch,
-	type ProviderConfigInput,
-} from "@oh-my-pi/pi-coding-agent/config/model-registry";
+import { ModelRegistry, type ProviderConfigInput } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { resolveCliModel } from "@oh-my-pi/pi-coding-agent/config/model-resolver";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
@@ -393,10 +389,18 @@ describe("ModelRegistry runtime provider registration", () => {
 		});
 	});
 
-	test("re-discovering one provider resends mirrors no catalog and keeps them in step", async () => {
-		for (const provider of ["first-runtime-provider", "second-runtime-provider"]) {
-			register(provider, runtime({ models: [], fetchDynamicModels: async () => [spec(`${provider}-model`)] }));
-		}
+	test("mirrors reordered, replaced and removed discovery rows across source cleanup", async () => {
+		let firstIds = ["first-runtime-provider-model", "first-retained"];
+		register(
+			"first-runtime-provider",
+			runtime({ models: [], fetchDynamicModels: async () => firstIds.map(id => spec(id)) }),
+			"ext://first",
+		);
+		register(
+			"second-runtime-provider",
+			runtime({ models: [], fetchDynamicModels: async () => [spec("second-runtime-provider-model")] }),
+			"ext://second",
+		);
 		await registry.refreshRuntimeProviders("online");
 		const runtimeIds = (catalog: ModelRegistry) =>
 			catalog
@@ -404,22 +408,23 @@ describe("ModelRegistry runtime provider registration", () => {
 				.filter(model => model.provider.endsWith("-runtime-provider"))
 				.map(model => model.id);
 		const mirror = new ModelRegistry(authStorage, modelsJsonPath, { owner: registry });
-		const batches: ModelRegistryMirrorBatch[] = [];
-		const { snapshot, unsubscribe } = registry.subscribeMirror(batch => {
-			batches.push(batch);
-			mirror.applyMirrorBatch(batch);
-		});
-		mirror.applyMirrorBatch(snapshot);
-		expect(runtimeIds(mirror)).toEqual(["first-runtime-provider-model", "second-runtime-provider-model"]);
+		const { snapshot, unsubscribe } = registry.subscribeMirror(batch => mirror.applyMirrorBatch(batch));
+		try {
+			mirror.applyMirrorBatch(snapshot);
+			expect(runtimeIds(mirror)).toEqual([...firstIds, "second-runtime-provider-model"]);
+			await registry.refreshDiscoverableProviders(["first-runtime-provider"], "online");
+			expect(runtimeIds(mirror)).toEqual(runtimeIds(registry));
 
-		// The pass queues its mirror flush before it settles.
-		await registry.refreshDiscoverableProviders(["first-runtime-provider"], "online");
-		unsubscribe();
+			firstIds = ["first-new", "first-retained"];
+			await registry.refreshDiscoverableProviders(["first-runtime-provider"], "online");
+			expect(runtimeIds(mirror)).toEqual(["second-runtime-provider-model", ...firstIds]);
 
-		// It re-landed the first provider unchanged: the mirror already holds every row.
-		expect(batches.some(batch => batch.discovery?.catalog !== undefined)).toBe(false);
-		expect(batches.some(batch => batch.discovery?.reorder !== undefined)).toBe(true);
-		expect(runtimeIds(mirror)).toEqual(runtimeIds(registry));
+			registry.clearSourceRegistrations("ext://second");
+			await Promise.resolve(); // coalesced delivery
+			expect(runtimeIds(mirror)).toEqual(firstIds);
+		} finally {
+			unsubscribe();
+		}
 	});
 
 	test("static fallback models combine with dynamic discovery, which retryUnavailableDiscovery recovers", async () => {

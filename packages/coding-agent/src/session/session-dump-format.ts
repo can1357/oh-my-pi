@@ -26,6 +26,9 @@ import {
 	pythonExecutionToText,
 } from "./messages";
 import { ANONYMIZED_REVIEW_NOTE } from "./session-anonymizer";
+import { compactionLabel, IDLE_COMPACTION_MARKER_MESSAGE_TYPE } from "./compaction/labels";
+import { compactionMarkerLabel } from "./compaction/transcript-label";
+import { portableCompactionSymbols } from "./compaction/portable-symbols";
 
 /** Minimal tool shape for dump output (matches AgentTool fields used by formatSessionDumpText). */
 export interface SessionDumpToolInfo {
@@ -150,9 +153,17 @@ function customMessageText(message: CustomMessage | HookMessage): string {
 }
 
 function appendCustomMessage(lines: string[], message: CustomMessage | HookMessage): void {
+	if (message.customType === IDLE_COMPACTION_MARKER_MESSAGE_TYPE) {
+		lines.push(`## ${compactionMarkerLabel(message.details, portableCompactionSymbols)}${headingStamp(message)}\n`);
+		return;
+	}
 	const content = customMessageText(message);
 	if (!/^<system-notice(?:\s|>)/.test(content.trimStart())) {
-		lines.push(`## ${message.customType}${headingStamp(message)}\n`);
+		const label =
+			message.customType === "handoff"
+				? compactionLabel("handoff", "done", portableCompactionSymbols)
+				: message.customType;
+		lines.push(`## ${label}${headingStamp(message)}\n`);
 		lines.push(content);
 		lines.push("\n");
 		return;
@@ -269,7 +280,11 @@ function appendMarkdownTranscript(lines: string[], messages: readonly AgentMessa
 				lines.push("\n");
 			}
 		} else if (msg.role === "custom" || msg.role === "hookMessage") {
-			if (msg.role === "hookMessage" || !msg.excludeFromContext) {
+			if (
+				msg.role === "hookMessage" ||
+				!msg.excludeFromContext ||
+				(msg.display && msg.customType === IDLE_COMPACTION_MARKER_MESSAGE_TYPE)
+			) {
 				appendCustomMessage(lines, msg as CustomMessage | HookMessage);
 			}
 		} else if (msg.role === "branchSummary") {
@@ -280,7 +295,9 @@ function appendMarkdownTranscript(lines: string[], messages: readonly AgentMessa
 			lines.push("\n");
 		} else if (msg.role === "compactionSummary") {
 			const compactMsg = msg as CompactionSummaryMessage;
-			lines.push(`## Compaction Summary${headingStamp(msg)}\n`);
+			lines.push(
+				`## ${compactionLabel(compactMsg.method, "done", portableCompactionSymbols)}${headingStamp(msg)}\n`,
+			);
 			lines.push(`(${compactMsg.tokensBefore} tokens before compaction)\n`);
 			lines.push(compactMsg.summary);
 			lines.push("\n");
