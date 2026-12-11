@@ -6655,7 +6655,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// for retries; the primary can still be restored on the next user
 			// prompt or after the saga terminates.
 			const isAutomaticRetry = request.options.source === "automatic-retry";
-			const reverted = isAutomaticRetry ? false : await this.#recovery.maybeRestoreRetryFallbackPrimary(signal);
+			let reverted = false;
+			if (!isAutomaticRetry) {
+				try {
+					reverted = await this.#recovery.maybeRestoreRetryFallbackPrimary(signal);
+				} catch (error) {
+					// The abort that cancelled the primary's key lookup ends this continuation quietly.
+					if (!signal.aborted) throw error;
+				}
+			}
 			if (signal.aborted || this.#isDisposed || this.#abortInProgress) {
 				return { status: "skipped", reason: "post-restore-unavailable" };
 			}
