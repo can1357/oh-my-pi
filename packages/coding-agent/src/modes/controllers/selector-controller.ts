@@ -6,6 +6,7 @@ import * as path from "node:path";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
 import { type Accessor, type JSXNode, type KeyEvent, signal, type UiNode, untrack } from "@oh-my-pi/pi-tui";
 import type { RichTextPart, TspSpan } from "@oh-my-pi/pi-wire";
+import { legacyTextToRichText, shiftImageAtoms } from "../../atoms";
 import { actionKey, formatKeyHint } from "../../ui/keys/hints";
 import {
 	errorMessage,
@@ -1644,6 +1645,25 @@ export class SelectorController {
 	}
 
 	/**
+	 * Esc on a turn with no assistant output yet (see `InteractiveMode.restoreUnstartedTurn`):
+	 * take its prompt back the way Edit does on an aborted turn. Moving the leaf past the prompt
+	 * withdraws it from the branch and hands its draft to the editor; the abort that settles the
+	 * run is `#rewindTo`'s own, and it waited for idle before the move.
+	 */
+	async restoreUnstartedTurn(): Promise<void> {
+		const prompt = this.ctx.sessionManager
+			.getBranch()
+			.findLast(entry => isTranscriptEntry(entry) && isUserRequestEntry(entry));
+		if (prompt) {
+			await this.#rewindTo(prompt.id, { turn: "edit", silent: true, mergeDraft: true });
+			return;
+		}
+		// No user request on the branch (a continue shortcut): still stop the unstarted turn.
+		await this.ctx.session.abortForRewind();
+		await this.#rebuildEditedTranscript();
+	}
+
+	/**
 	 * Rewind in place to `target` ({@link AgentSession.navigateTree}): the one move behind Esc Esc
 	 * (`/branch`, `/rewind`), `/tree`, and a turn's Edit and Retry, whose pickers differ only in how
 	 * they draw the history. The path the leaf leaves stays in the session file as a branch. Work still
@@ -1658,7 +1678,16 @@ export class SelectorController {
 	 */
 	async #rewindTo(
 		target: string | SubmittedUserInput,
-		options: { done?: () => void; reopen?: () => void; summarize?: boolean; turn?: "edit" | "retry" },
+		options: {
+			done?: () => void;
+			reopen?: () => void;
+			summarize?: boolean;
+			turn?: "edit" | "retry";
+			/** No status toast: the move is the feedback (an Esc restore). */
+			silent?: boolean;
+			/** Keep what the user typed since Enter behind the restored prompt instead of replacing it. */
+			mergeDraft?: boolean;
+		},
 	): Promise<void> {
 		const { reopen, turn } = options;
 		let open = true;
@@ -1818,7 +1847,22 @@ export class SelectorController {
 			}
 			this.ctx.statusLine.refresh();
 			if (isUserTarget) {
-				if (result.editorRichText) composer.setRichText(result.editorRichText, result.editorImages ?? []);
+				const restoredRich =
+					result.editorRichText ??
+					(result.editorText !== undefined ? legacyTextToRichText(result.editorText) : undefined);
+				const restoredImages = result.editorImages ?? [];
+				const later =
+					options.mergeDraft && (draft.richText.length > 0 || draft.images.length > 0) ? draft : undefined;
+				if (later && restoredRich) {
+					// The prompt the turn took, then whatever was typed or attached since Enter.
+					composer.setRichText(
+						later.richText.length > 0
+							? [restoredRich, "\n", shiftImageAtoms(later.richText, restoredImages.length)]
+							: restoredRich,
+						[...restoredImages, ...later.images],
+						[...restoredImages.map(() => undefined), ...later.links],
+					);
+				} else if (restoredRich) composer.setRichText(restoredRich, restoredImages);
 				else composer.setDraft(result.editorText ?? "", result.editorImages);
 				if (turn === "retry") composer.submit();
 			}
@@ -1840,18 +1884,20 @@ export class SelectorController {
 					: dropped > 0
 						? `Rewound ${dropped} turn${dropped === 1 ? "" : "s"}`
 						: "Rewound to selected point";
-			this.ctx.showStatus(
-				moved,
-				realLeafId
-					? {
-							action: {
-								act: "undo",
-								label: "Undo",
-								run: () => void this.#undoRewind(realLeafId, isUserTarget ? draft : undefined),
-							},
-						}
-					: undefined,
-			);
+			if (!options.silent) {
+				this.ctx.showStatus(
+					moved,
+					realLeafId
+						? {
+								action: {
+									act: "undo",
+									label: "Undo",
+									run: () => void this.#undoRewind(realLeafId, isUserTarget ? draft : undefined),
+								},
+							}
+						: undefined,
+				);
+			}
 		} catch (error) {
 			done();
 			this.ctx.showError(error instanceof Error ? error.message : String(error));
