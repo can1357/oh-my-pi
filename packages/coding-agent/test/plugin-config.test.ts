@@ -18,7 +18,7 @@ describe("plugin config", () => {
 	const name = "omp-commit";
 
 	beforeEach(() => {
-		temp = piUtils.TempDir.createSync("@omp-plugin-config-");
+		temp = piUtils.TempDir.createSync("omp-plugin-config-");
 		root = temp.path();
 		userDir = temp.join("plugins");
 		lockfile = path.join(userDir, "omp-plugins.lock.json");

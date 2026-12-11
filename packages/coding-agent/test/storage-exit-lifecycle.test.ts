@@ -187,11 +187,11 @@ describe("storage process-exit cleanup", () => {
 			"HistoryStorage.close();",
 			openAgent(),
 			'agent.recordUsage("command", "after-cleanup");',
-			'const commands = agent.listUsage("command");',
+			'const commands = [...agent.listUsage("command").keys()];',
 			"AgentStorage.close();",
 			"console.log(JSON.stringify({ prompts, commands }));",
 		);
-		expect(JSON.parse(output)).toEqual({ prompts: ["opened after cleanup"], commands: { "after-cleanup": 1 } });
+		expect(JSON.parse(output)).toEqual({ prompts: ["opened after cleanup"], commands: ["after-cleanup"] });
 	});
 
 	it("keeps a handle held across a manual cleanup usable", async () => {
@@ -200,8 +200,8 @@ describe("storage process-exit cleanup", () => {
 			'agent.recordUsage("command", "before-cleanup");',
 			"await postmortem.cleanup();",
 			'agent.recordUsage("command", "after-cleanup");',
-			'console.log(JSON.stringify(agent.listUsage("command")));',
+			'console.log(JSON.stringify([...agent.listUsage("command").keys()].sort()));',
 		);
-		expect(JSON.parse(output)).toEqual({ "before-cleanup": 1, "after-cleanup": 1 });
+		expect(JSON.parse(output)).toEqual(["after-cleanup", "before-cleanup"]);
 	});
 });

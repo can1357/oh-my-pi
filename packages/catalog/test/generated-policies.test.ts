@@ -354,7 +354,7 @@ describe("generated model policies", () => {
 			{ applyPatchToolType: "freeform" },
 		],
 		["freeform apply_patch on Codex Spark", codex("gpt-5.3-codex-spark"), { applyPatchToolType: "freeform" }],
-		// Paid xAI Responses effort dials are stripped for off-allowlist reasoners; other hosts are outside the policy.
+		// Grok effort dials are lineage: stripped for dial-less reasoners on every host.
 		[
 			"strips xAI grok-code-fast-1 effort",
 			spec("grok-code-fast-1", "openai-responses", "xai", xaiLadder),
@@ -366,9 +366,9 @@ describe("generated model policies", () => {
 			{ "thinking.efforts": [Minimal, Low, Medium, High], "compat.supportsReasoningEffort": true },
 		],
 		[
-			"keeps OpenRouter grok-code-fast-1 effort",
+			"strips OpenRouter grok-code-fast-1 effort",
 			spec("grok-code-fast-1", "openai-responses", "openrouter", xaiLadder),
-			{ "thinking.mode": "effort", "compat.supportsReasoningEffort": true },
+			{ thinking: undefined, "compat.supportsReasoningEffort": false, "compat.omitReasoningEffort": true },
 		],
 	])("%s", (_label, model, fields) => {
 		expectFields(buildGenerated(model), fields);
@@ -517,7 +517,7 @@ describe("generated model policies", () => {
 	it("normalizes Copilot generated fallback limits", () => {
 		const models = [
 			spec("claude-opus-4.6", "anthropic-messages", "github-copilot", { contextWindow: 144_000, maxTokens: 64_000 }),
-			spec("gpt-5.4-mini", "openai-responses", "github-copilot", { contextWindow: 400_000, maxTokens: 128_000 }),
+			spec("gpt-5.2", "openai-responses", "github-copilot", { contextWindow: 400_000, maxTokens: 128_000 }),
 			spec("grok-code-fast-1", "openai-completions", "github-copilot", {
 				contextWindow: 128_000,
 				maxTokens: 64_000,
@@ -625,6 +625,30 @@ describe("applyPricingPeerFallback", () => {
 			card(0, 0, 0),
 			flashCost,
 		]);
+	});
+
+	it("prices Antigravity CLI rows at the list price of the API serving each model", () => {
+		const neonCost = card(3, 15, 0.15);
+		const opusCost = card(4, 20, 0.2, 5);
+		const gptOssCost = card(0.09, 0.36, 0);
+		const plan = (id: string) => spec(id, "antigravity-acp", "antigravity-cli");
+		const result = applyPricingPeerFallback([
+			spec("gemini-4-neon", "google-generative-ai", "google", { cost: neonCost }),
+			spec("claude-opus-5-5", "anthropic-messages", "anthropic", { cost: opusCost }),
+			spec("openai/gpt-oss-120b-maas", "openai-completions", "google-vertex", { cost: gptOssCost }),
+			plan("gemini-4-neon"),
+			plan("claude-opus-5-5"),
+			plan("gpt-oss-120b-medium"),
+		]);
+		expect(result.slice(3).map(model => model.cost)).toEqual([neonCost, opusCost, gptOssCost]);
+	});
+	it("prices Google AI Ultra plan rows at Gemini API list prices", () => {
+		const neonCost = card(3, 15, 0.15);
+		const [, plan] = applyPricingPeerFallback([
+			spec("gemini-4-neon", "google-generative-ai", "google", { cost: neonCost }),
+			spec("gemini-4-neon", "google-interactions", "google-ai-ultra"),
+		]);
+		expect(plan.cost).toEqual(neonCost);
 	});
 });
 

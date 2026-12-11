@@ -212,32 +212,9 @@ function activeLevel(context: ChalkContext): ColorLevel {
 	return (context.level ??= stdoutLevel ??= detectColorLevel());
 }
 
-function ansi256(r: number, g: number, b: number): number {
-	if (r === g && g === b) {
-		if (r < 8) return 16;
-		if (r > 248) return 231;
-		return Math.round(((r - 8) / 247) * 24) + 232;
-	}
-	return 16 + 36 * Math.round((r / 255) * 5) + 6 * Math.round((g / 255) * 5) + Math.round((b / 255) * 5);
-}
-
-function ansi16(r: number, g: number, b: number): number {
-	const value = Math.max(r, g, b);
-	if (value < 50) return 30;
-	let code = 30 + ((Math.round(b / 255) << 2) | (Math.round(g / 255) << 1) | Math.round(r / 255));
-	if (value > 191) code += 60;
-	return code;
-}
-
 function hexStyle(color: string, level: number): Style {
-	const { r, g, b } = hexToRgb(color);
-	const open =
-		level >= 3
-			? `${ESC}38;2;${r};${g};${b}m`
-			: level === 2
-				? `${ESC}38;5;${ansi256(r, g, b)}m`
-				: `${ESC}${ansi16(r, g, b)}m`;
-	return { open, close: `${ESC}39m` };
+	const format = level >= 3 ? "ansi-16m" : level === 2 ? "ansi-256" : "ansi-16";
+	return { open: Bun.color(hexToRgb(color), format)!, close: `${ESC}39m` };
 }
 
 function applyStyles(input: string, styles: readonly Style[]): string {

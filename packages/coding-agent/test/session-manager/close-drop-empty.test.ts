@@ -55,7 +55,7 @@ describe("SessionManager close() drops empty metadata-only sessions", () => {
 			true,
 		],
 	])("%s", async (_name, mutate, kept) => {
-		using tempDir = TempDir.createSync("@pi-session-close-");
+		using tempDir = TempDir.createSync("pi-session-close-");
 		const { session, file } = await materialized(tempDir.path());
 		await mutate(session, file);
 		await session.close();
@@ -63,7 +63,7 @@ describe("SessionManager close() drops empty metadata-only sessions", () => {
 	});
 
 	it("keeps the file and sidecar while a draft is still present", async () => {
-		using tempDir = TempDir.createSync("@pi-session-close-keep-draft-");
+		using tempDir = TempDir.createSync("pi-session-close-keep-draft-");
 		const { session, file } = await materialized(tempDir.path(), { keepDraft: "queued" });
 		const draftPath = path.join(session.getArtifactsDir()!, "draft.txt");
 		await session.close();
@@ -71,7 +71,7 @@ describe("SessionManager close() drops empty metadata-only sessions", () => {
 	});
 
 	it("keeps an empty session while an /annotate overlay is open before its draft is written", async () => {
-		using tempDir = TempDir.createSync("@pi-session-close-open-annotation-");
+		using tempDir = TempDir.createSync("pi-session-close-open-annotation-");
 		const { session, file } = await materialized(tempDir.path());
 		const source = { kind: "text", source: { id: "p", kind: "prompt", label: "Prompt", text: "x" } } as const;
 		const draft = await openAnnotationDraft(session, source);
@@ -85,7 +85,7 @@ describe("SessionManager close() drops empty metadata-only sessions", () => {
 		[false, false],
 		[true, true],
 	])("resumed draft-only session after consumeDraft (ensureOnDisk=%p) kept=%p", async (ensured, kept) => {
-		using tempDir = TempDir.createSync("@pi-session-close-resumed-");
+		using tempDir = TempDir.createSync("pi-session-close-resumed-");
 		const dir = tempDir.path();
 		const first = SessionManager.create(dir, dir);
 		if (ensured) await first.ensureOnDisk();
@@ -104,7 +104,7 @@ describe("SessionManager close() drops empty metadata-only sessions", () => {
 	});
 
 	it("keeps an explicitly ensured empty session; never materializes one that was not", async () => {
-		using tempDir = TempDir.createSync("@pi-session-close-explicit-");
+		using tempDir = TempDir.createSync("pi-session-close-explicit-");
 		const ensured = SessionManager.create(tempDir.path(), tempDir.path());
 		await ensured.ensureOnDisk();
 		await ensured.close();
@@ -118,7 +118,7 @@ describe("SessionManager close() drops empty metadata-only sessions", () => {
 
 	// #11497: B consumed A's draft and wrote a conversation; A's stale close must re-read before deleting.
 	it("serializes a concurrent append before the close-time draft GC decision", async () => {
-		using tempDir = TempDir.createSync("@pi-session-close-lock-cross-writer-");
+		using tempDir = TempDir.createSync("pi-session-close-lock-cross-writer-");
 		const attemptPath = path.join(tempDir.path(), "delete-attempted");
 		const { session: termA, file } = await materialized(tempDir.path(), {
 			keepDraft: "draft A",

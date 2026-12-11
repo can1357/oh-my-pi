@@ -14,6 +14,7 @@ import {
 	type ResolveDetails,
 	type ResolveInvocation,
 } from "./details/resolve";
+import { earlierCalls, everyCall } from "./earlier-calls";
 import { createReportIssueTool, isAutoQaEnabled } from "./report-tool-issue";
 import { toolCommandCallName, toolCommandDispatches } from "./tool-commands";
 import { ToolError } from "./tool-errors";
@@ -227,7 +228,11 @@ export function specialToolCommands(session: ToolSession): Tool[] {
 		description:
 			"Submit the plan for approval by its <slug> (matching local://<slug>-plan.md). Valid only while plan mode is active.",
 		parameters: proposeSchema,
-		async execute(_toolCallId, params, _signal, _onUpdate, context) {
+		async execute(_toolCallId, params, signal, _onUpdate, context) {
+			// The plan is what this turn produced: everything the model sent before it, its plan write included,
+			// lands first (#22180).
+			const earlier = earlierCalls(context, signal, everyCall);
+			if (earlier) await earlier;
 			const handler = session.peekPlanProposalHandler?.();
 			if (!handler) {
 				throw new ToolError(
