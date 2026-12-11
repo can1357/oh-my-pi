@@ -9,12 +9,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import type { Args } from "@oh-my-pi/pi-coding-agent/cli/args";
 import type { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import {
-	createSessionManager,
-	exitWithNotice,
-	SessionResolutionError,
-	writeStartupNotice,
-} from "@oh-my-pi/pi-coding-agent/main";
+import { createSessionManager, SessionResolutionError, writeStartupNotice } from "@oh-my-pi/pi-coding-agent/main";
 import {
 	collectPendingToolCalls,
 	TOOL_EXECUTION_START_CUSTOM_TYPE,
