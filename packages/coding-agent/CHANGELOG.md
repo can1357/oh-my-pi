@@ -4,6 +4,7 @@
 
 ### Added
 
+- RPC tool-approval `select` requests now include `toolCallId`, when known, so RPC clients can correlate them with `tool_approval_requested` journal entries ([#22046](https://github.com/can1357/oh-my-pi/issues/22046), [#22135](https://github.com/can1357/oh-my-pi/pull/22135) by [@kvnloo](https://github.com/kvnloo)).
 - `omp -p --output-schema <json|path>` ends a headless run with a `yield` shaped by your schema, also under `--no-tools`: text mode prints only the JSON, the mode is `strict` unless you pass `--output-schema-mode permissive`, and a run without a valid result exits 4 ([#22397](https://github.com/can1357/oh-my-pi/pull/22397) by [@Dangerboi](https://github.com/Dangerboi))
 - Escape on a turn that has not produced any output yet (no text, reasoning, or tool call) withdraws it and returns the prompt to the editor, instead of leaving an empty interrupted turn
 - Large `read` tool results on Google AI Ultra Gemini 4 Carbon now render as snapcompact frames on the direct Google Interactions endpoint when `snapcompact.toolResults` is on ([#22401](https://github.com/can1357/oh-my-pi/pull/22401) by [@will-bogusz](https://github.com/will-bogusz))
@@ -57,7 +58,6 @@
 
 ### Added
 
-- RPC tool-approval `select` requests now include `approval: true` and, when known, `toolCallId` so RPC clients can distinguish tool approvals from ordinary selects and correlate them with `tool_approval_requested` journal entries ([#22046](https://github.com/can1357/oh-my-pi/issues/22046), [#22135](https://github.com/can1357/oh-my-pi/pull/22135) by [@kvnloo](https://github.com/kvnloo)).
 - Select Computer use or Browser via `@computer`, `@browser`, or `@int:` and send your prompt to enable it for the session.
 - Right-click a running or queued job in Tern’s working row to view its details or cancel it individually.
 - Recover from repeated reasoning-only refusals by trying configured fallbacks, then retrying once at a lower reasoning effort when available, without sharing tool output with another model. The next tool round uses the original effort.

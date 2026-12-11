@@ -1066,7 +1066,7 @@ describe("presentApproval", () => {
 		const answer = presentApproval(
 			{ select },
 			{ full: "Allow tool: bash", compact: "Allow bash" },
-			controller.signal,
+			{ signal: controller.signal },
 		);
 		expect(dialogSignal?.aborted).toBe(false);
 		controller.abort();
