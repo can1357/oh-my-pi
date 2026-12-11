@@ -4,6 +4,7 @@
  * it stale after a run of operator prompts since it last changed.
  */
 import { register } from "../config/registry";
+import type { Settings } from "../config/settings";
 
 /** The `title.icons` styles. */
 export const TITLE_ICONS = ["nf+emoji", "emoji", "boring"] as const;
@@ -54,7 +55,7 @@ export const cfgTitleGenerator = register({
 	},
 });
 
-export const cfgTitleLanguage = register({
+const cfgTitleLanguage = register({
 	id: "title.language",
 	type: "string",
 	default: undefined,
@@ -66,6 +67,10 @@ export const cfgTitleLanguage = register({
 			"Language for generated session titles and subagent task labels; leave unset to use the model's choice",
 	},
 });
+
+export function readTitleLanguage(settings: Settings): string | undefined {
+	return cfgTitleLanguage.get(settings)?.trim() || undefined;
+}
 
 export const cfgTitleRefreshOnReplan = register({
 	id: "title.refreshOnReplan",

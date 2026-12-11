@@ -110,7 +110,7 @@ describe("AgentSession auto-titling", () => {
 		expect(target.messages.at(-1)).toMatchObject({ role: "assistant", stopReason: "stop" });
 	});
 
-	it("adds only the configured language instruction to the fork prompt", async () => {
+	it("adds localized short-code guidance only to configured card prompts", async () => {
 		const defaultSession = createSession();
 		await promptTitled(defaultSession.target);
 		const defaultPrompt = messageTexts(defaultSession.side.calls[0]!.context.messages).at(-1)!;
@@ -118,21 +118,37 @@ describe("AgentSession auto-titling", () => {
 		const localizedSession = createSession({ settings: { "title.language": " Japanese " } });
 		await promptTitled(localizedSession.target);
 		const localizedPrompt = messageTexts(localizedSession.side.calls[0]!.context.messages).at(-1)!;
+		const codeInstruction =
+			"- code: 1-6 capital letters or digits, never more, that name the subject at a glance, made from one word or name in the title: the whole word when it has 6 letters or fewer (SEED, SCOPE, FREEZE, Z3, 404), else cut to its first syllable or leading consonants (PROV for provider, FLBK for fallback). Never initials of several words unless the user writes them so (CTA, SDK), nor a code that passes for an unrelated name.";
+		const localizedCodeInstruction =
+			"- If the title has no usable ASCII keyword, override the title-only source rule above: use a relevant ASCII word from the user's request when available; otherwise romanize a relevant keyword from the title. The code must still be 1-6 uppercase ASCII letters or digits.";
 		const titleInstruction =
 			"- Title: imperative phrase built from the user's own key words: the feature, component, or error they name.";
+		const localizedTitleInstruction = "- Write the title in Japanese.";
 
 		expect(defaultPrompt).toContain(titleInstruction);
-		expect(defaultPrompt).not.toContain("- Write the title text in");
+		expect(defaultPrompt).toContain(codeInstruction);
+		expect(defaultPrompt).not.toContain("- Write the title in");
+		expect(defaultPrompt).not.toContain(localizedCodeInstruction);
 		expect(localizedPrompt).toBe(
-			defaultPrompt.replace(
-				titleInstruction,
-				`${titleInstruction}\n- Write the title text in Japanese; keep the icon, emoji, Nerd Font glyph and code as described above.`,
-			),
+			defaultPrompt
+				.replace(codeInstruction, `${codeInstruction}\n${localizedCodeInstruction}`)
+				.replace(titleInstruction, `${titleInstruction}\n${localizedTitleInstruction}`),
 		);
 
 		const blankLanguageSession = createSession({ settings: { "title.language": "   " } });
 		await promptTitled(blankLanguageSession.target);
 		expect(messageTexts(blankLanguageSession.side.calls[0]!.context.messages).at(-1)).toBe(defaultPrompt);
+
+		const noCardSession = createSession({
+			side: { handler: { content: ["<title>Fix flaky park tests</title>"] } },
+			settings: { "title.language": "Japanese", "title.icons": "boring" },
+		});
+		await promptTitled(noCardSession.target);
+		const noCardPrompt = messageTexts(noCardSession.side.calls[0]!.context.messages).at(-1)!;
+		expect(noCardPrompt).toContain(localizedTitleInstruction);
+		expect(noCardPrompt).not.toContain(codeInstruction);
+		expect(noCardPrompt).not.toContain(localizedCodeInstruction);
 	});
 
 	// Each title-model request named by its input: titling the first message, then carding a plain title.

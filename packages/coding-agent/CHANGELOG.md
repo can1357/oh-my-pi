@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added `title.language` to set the language of automatically generated session titles and subagent task labels; unset keeps the current behavior ([#22182](https://github.com/can1357/oh-my-pi/pull/22182) by [@Serein-Zhang](https://github.com/Serein-Zhang))
+
 ## [19.5.1] - 2026-12-11
 
 ### Added
@@ -13,8 +17,6 @@
 - Set `mnemopi.denseMinCosine` to control the minimum cosine similarity for vector-only memory recall. It overrides both `MNEMOPI_DENSE_MIN_COSINE` and the model default ([#21805](https://github.com/can1357/oh-my-pi/issues/21805)).
 - JavaScript eval cells can cancel individual tool calls with `tool.<name>(args, { signal })` without stopping the cell or its other calls. Cancellation also stops a running shell command, and an already-aborted signal prevents the call from starting ([#22369](https://github.com/can1357/oh-my-pi/pull/22369) by [@gregheerkens](https://github.com/gregheerkens)).
 - Inspect repositories with `git://status`, `git://log`, and `git://` diff ranges (`..` and `...`), with `?stat=1` and `?path=` filters. Use `read` with `rev` to inspect files or directories at a Git revision without checking it out ([#22495](https://github.com/can1357/oh-my-pi/pull/22495) by [@asuffield](https://github.com/asuffield), [#22497](https://github.com/can1357/oh-my-pi/pull/22497) by [@asuffield](https://github.com/asuffield)).
-- Added `title.language` to set the language of automatically generated session titles; unset keeps the current behavior ([#22182](https://github.com/can1357/oh-my-pi/pull/22182) by [@Serein-Zhang](https://github.com/Serein-Zhang))
-- Added `title.language` to set the language of automatically generated session titles and subagent task labels; unset keeps the current behavior ([#22182](https://github.com/can1357/oh-my-pi/pull/22182) by [@Serein-Zhang](https://github.com/Serein-Zhang))
 - Tern can move the session from the folder in its composer bar: the directory picked there runs through `/move`
 
 ### Changed

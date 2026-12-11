@@ -1311,7 +1311,7 @@ The result's `details.spotlight` trace carries the same sizes and coins, `savedT
 
 | Setting | Type | Default | Description |
 | --- | --- | --- | --- |
-| `title.language` | string | unset | Language for automatically generated session titles and subagent task labels. When set, a language instruction is added to title-generation prompts; when unset, the requests stay unchanged. |
+| `title.language` | string | unset | Requested language for automatically generated session titles and subagent task labels. Small local models may still answer in another language. When unset, the requests stay unchanged. |
 
 ### Other groups
 

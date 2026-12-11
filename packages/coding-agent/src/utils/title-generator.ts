@@ -25,9 +25,9 @@ import type { Settings } from "../config/settings";
 import titleMarkerInstruction from "../prompts/system/title-marker-instruction.md" with { type: "text" };
 import titleSystemPrompt from "../prompts/system/title-system.md" with { type: "text" };
 import { cfgRetryModelFallback } from "../session/settings";
-import { cfgTitleLanguage } from "./title-settings";
+import { readTitleLanguage } from "./title-settings";
 import { isLowSignalTitleInput, isNoTitleSentinel, normalizeGeneratedTitle } from "../tiny/text";
-import { tinyTitleClient, type TinyTitleGenerateOptions } from "../tiny/title-client";
+import { tinyTitleClient } from "../tiny/title-client";
 import { DEFAULT_TITLE_SPINNER_INTERVAL_MS, SPINNER_INTERVAL_STATIC } from "../config/spinner-interval";
 import { createRoot, effect, nativeRendering, untrack } from "@oh-my-pi/pi-tui";
 import { detectTerminalId } from "@oh-my-pi/pi-tui/driver/caps/identity";
@@ -287,7 +287,7 @@ export async function generateSessionTitle(
 	}
 
 	const titleSystemPrompt = customSystemPrompt?.trim() || undefined;
-	const titleLanguage = cfgTitleLanguage.get(settings)?.trim() || undefined;
+	const titleLanguage = readTitleLanguage(settings);
 	if (firstModel.api !== "local-inference") {
 		return generateTitleOnlineWithModels(
 			firstMessage,
@@ -308,14 +308,11 @@ export async function generateSessionTitle(
 	// session untitled rather than advancing into a paid fallback candidate.
 	try {
 		const started = performance.now();
-		const titleOptions: TinyTitleGenerateOptions = {};
-		if (signal) titleOptions.signal = signal;
-		if (titleSystemPrompt) titleOptions.systemPrompt = titleSystemPrompt;
-		if (titleLanguage) titleOptions.language = titleLanguage;
-		const localTitle =
-			signal || titleSystemPrompt || titleLanguage
-				? await tinyTitleClient.generate(firstModel.id, firstMessage, titleOptions)
-				: await tinyTitleClient.generate(firstModel.id, firstMessage);
+		const localTitle = await tinyTitleClient.generate(firstModel.id, firstMessage, {
+			signal,
+			systemPrompt: titleSystemPrompt,
+			language: titleLanguage,
+		});
 		if (!localTitle) {
 			logger.warn("title-generator: local tiny model produced no title; skipping (no online fallback)", {
 				titleSessionId: sessionId,

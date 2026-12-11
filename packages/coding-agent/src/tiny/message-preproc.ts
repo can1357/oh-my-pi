@@ -8,7 +8,8 @@
  * and the title benchmark MUST use this same policy; `archive.transcript`
  * reuses it with placeholders to compact archived messages.
  */
-import { countNewlines, formatCount } from "@oh-my-pi/pi-utils";
+import { countNewlines, formatCount, prompt } from "@oh-my-pi/pi-utils";
+import titleLanguageTemplate from "../prompts/system/title-language.md" with { type: "text" };
 
 /** Maximum characters emitted by {@link preprocessTinyMessage}. */
 export const MAX_TINY_MESSAGE_CHARS = 2000;
@@ -178,8 +179,8 @@ export function formatTitleUserMessage(message: string, language?: string): stri
 	const formatted = isPreformattedChatContext(message)
 		? message
 		: `<user>\n${preprocessTinyMessage(message)}\n</user>`;
-	const languageInstruction = language?.trim();
-	return languageInstruction ? `${formatted}\n\nWrite the title in ${languageInstruction}.` : formatted;
+	if (!language) return formatted;
+	return prompt.render(titleLanguageTemplate, { message: formatted, language });
 }
 
 /** One recent conversation turn supplied to title refresh after replanning. */

@@ -739,10 +739,10 @@ import {
 import {
 	cfgTitleGenerator,
 	cfgTitleIcons,
-	cfgTitleLanguage,
 	cfgTitleRefreshAfterPrompts,
 	cfgTitleRefreshOnReplan,
 	type TitleIcons,
+	readTitleLanguage,
 } from "../utils/title-settings";
 import {
 	cfgArchiveEnabled,
@@ -13841,7 +13841,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const signal = this.#titleGenerationAbortController.signal;
 		const started = performance.now();
 		const icons = this.#cardIcons();
-		const language = cfgTitleLanguage.get(this.settings)?.trim() || undefined;
+		const language = readTitleLanguage(this.settings);
 		// The fork is billed to the branch it branches from, even after the main
 		// turn moves the leaf while this request streams.
 		const usageOwner = { sessionId, parentId: this.sessionManager.getLeafId() };
