@@ -244,6 +244,8 @@ export class Reconciler {
 	#layerHoists: readonly Hoist[] = NO_HOISTS;
 	#focusDirty = true;
 	#sentFocus: string | null = null;
+	/** `main` shows another document from its next pass on ({@link Reconciler.renew}). */
+	#renewing = false;
 	/** Centered sheets that fill a narrow pane: once tall, they stay full while they live. */
 	readonly #filling = new WeakSet<UiNode>();
 	#frame = 0;
@@ -411,6 +413,16 @@ export class Reconciler {
 		this.#disposeRegions = undefined;
 	}
 
+	/**
+	 * `main` shows another document (another session's transcript): its next pass describes the
+	 * nodes it places under fresh wire ids, none taking over the id of a node that left it, so Tern
+	 * sees every block it held go and starts the view at the new document's end.
+	 */
+	renew(): void {
+		this.#renewing = true;
+		this.#markDirty(this.#main);
+	}
+
 	/** Describe again the settled `main` block holding `node`: the program changed it after it was final. */
 	redescribe(node: UiNode): void {
 		let rec = this.#byNode.get(node);
@@ -549,10 +561,9 @@ export class Reconciler {
 		return out;
 	}
 
-	#visit(rec: Rec): void {
+	#visit(rec: Rec, next?: Rec): void {
 		if (rec.dirty && rec.settled && rec.parent === this.#main) {
-			const before = this.#main.kids[this.#main.kids.indexOf(rec) + 1]?.id ?? null;
-			this.#republish(rec, this.#main, before);
+			this.#republish(rec, this.#main, next?.id ?? null);
 			return;
 		}
 		if (rec.dirty) {
@@ -564,7 +575,10 @@ export class Reconciler {
 		}
 		if (rec.childDirty) {
 			rec.childDirty = false;
-			for (const kid of rec.kids) if (kid.dirty || kid.childDirty) this.#visit(kid);
+			for (let i = 0; i < rec.kids.length; i++) {
+				const kid = rec.kids[i]!;
+				if (kid.dirty || kid.childDirty) this.#visit(kid, rec.kids[i + 1]);
+			}
 		}
 		if (rec.hoisting) this.#gatherHoists(rec);
 		if (rec.node && rec.parent === this.#main && !rec.settled && isSettled(rec.node)) this.#settle(rec);
@@ -782,11 +796,16 @@ export class Reconciler {
 			if (match && (match.released || match.placed === this.#frame)) match = undefined;
 			slots.push(match);
 		}
-		// Old children that may be taken over by a node replacing them (their node retired, not placed again).
+		// Old children that may be taken over by a node replacing them (their node retired, not placed
+		// again); none in a renewed `main`, whose nodes belong to another document.
+		const renewing = rec === this.#main && this.#renewing;
+		if (renewing) this.#renewing = false;
 		let vacant: Map<string, Rec> | undefined;
-		for (const kid of old) {
-			if (kid.node?.disposed && kid.parent === rec && !slots.includes(kid))
-				(vacant ??= new Map()).set(`${kid.kind}\0${kid.slot}`, kid);
+		let claimed: Set<Rec | undefined> | undefined;
+		for (const kid of renewing ? NO_RECORDS : old) {
+			if (!kid.node?.disposed || kid.parent !== rec) continue;
+			claimed ??= new Set(slots);
+			if (!claimed.has(kid)) (vacant ??= new Map()).set(`${kid.kind}\0${kid.slot}`, kid);
 		}
 		for (let i = 0; i < placements.length; i++) {
 			const placement = placements[i]!;

@@ -25,7 +25,7 @@ let summaryFile: string;
 let settings: Settings;
 
 beforeEach(() => {
-	temp = TempDir.createSync("@omp-learned-");
+	temp = TempDir.createSync("omp-learned-");
 	agentDir = temp.join("agent");
 	cwd = temp.join("project");
 	const root = getMemoryRoot(agentDir, cwd);

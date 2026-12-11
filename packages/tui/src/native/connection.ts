@@ -33,6 +33,7 @@ import {
 	encodeHelloQuery,
 	encodeTsp,
 	type RawTspMessage,
+	stringifyTspJson,
 	TspChunkReader,
 	type TspHelloOptions,
 	type TspHelloReply,
@@ -284,7 +285,7 @@ export class TspConnection {
 	}
 
 	sendJson(verb: TspVerb, value: unknown): void {
-		this.send(verb, JSON.stringify(value));
+		this.send(verb, stringifyTspJson(value));
 	}
 
 	/**

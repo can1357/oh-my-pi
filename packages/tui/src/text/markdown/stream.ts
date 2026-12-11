@@ -2,7 +2,7 @@
  * Source transforms for Markdown that is still arriving: what a renderer
  * should draw for a prefix of a document so later text only adds to it.
  */
-import { mathSpanAt } from "@oh-my-pi/pi-utils/math-delimiters";
+import { mathCloserEnd, mathSpanAt } from "@oh-my-pi/pi-utils/math-delimiters";
 
 const FENCE_LINE = /^((?:[ \t]*>)*)([ \t]*)(`{3,}|~{3,})(.*)$/;
 const LIST_ITEM = /^(?:[ \t]*>)*([ \t]*)([-*+]|\d{1,9}[.)])([ \t]+)\S/;
@@ -200,9 +200,9 @@ function openSpan(block: string): OpenLink | OpenMath | undefined {
 		const char = block[i]!;
 		if (char === "\\") {
 			if (block[i + 1] === "(") {
-				const span = mathSpanAt(block, i);
-				if (span) {
-					i = span.end;
+				const end = mathCloserEnd(block, i);
+				if (end !== undefined) {
+					i = end;
 					continue;
 				}
 				return { kind: "math", opener: "\\(", body: i + 2 };
@@ -218,9 +218,10 @@ function openSpan(block: string): OpenLink | OpenMath | undefined {
 			continue;
 		}
 		if (char === "$") {
-			const span = mathSpanAt(block, i);
-			if (span) {
-				i = span.end;
+			// A closed pair is settled, math or not: `$$ so on $$` is words, not an opener waiting.
+			const end = mathCloserEnd(block, i);
+			if (end !== undefined) {
+				i = end;
 				continue;
 			}
 			if (block[i + 1] === "$") return { kind: "math", opener: "$$", body: i + 2 };
@@ -270,17 +271,22 @@ export function speculativeStreamingSource(text: string): string {
 	if (!open) return text;
 	if (open.kind === "link") return text + ")".repeat(open.depth);
 	let body = block.slice(open.body);
-	if (open.opener === "$$" && body.endsWith("$")) return `${text}$`;
-	body = body.replace(/\\[A-Za-z]*$/, "").replace(/[\^_]+$/, "");
-	if (body.trim() === "") return text;
-	let braces = 0;
-	for (let i = 0; i < body.length; i++) {
-		if (body[i] === "\\") i++;
-		else if (body[i] === "{") braces++;
-		else if (body[i] === "}") braces = Math.max(0, braces - 1);
+	let closed: string;
+	if (open.opener === "$$" && body.endsWith("$")) closed = `${text}$`;
+	else {
+		body = body.replace(/\\[A-Za-z]*$/, "").replace(/[\^_]+$/, "");
+		if (body.trim() === "") return text;
+		let braces = 0;
+		for (let i = 0; i < body.length; i++) {
+			if (body[i] === "\\") i++;
+			else if (body[i] === "{") braces++;
+			else if (body[i] === "}") braces = Math.max(0, braces - 1);
+		}
+		const closer = open.opener === "\\(" ? "\\)" : open.opener;
+		closed = text.slice(0, start + open.body) + body + "}".repeat(braces) + closer;
 	}
-	const closer = open.opener === "\\(" ? "\\)" : open.opener;
-	return text.slice(0, start + open.body) + body + "}".repeat(braces) + closer;
+	// A closer the grammar would not pair as math (`$$ so on`) would only show as a stray `$$`.
+	return mathSpanAt(closed, start + open.body - open.opener.length) ? closed : text;
 }
 
 /**
