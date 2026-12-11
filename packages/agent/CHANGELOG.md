@@ -7,15 +7,13 @@
 ### Added
 
 - `Agent.continue()` now accepts `firstRequestEffort` to override the configured effort for the first inference request only. Subsequent tool rounds still use the configured effort.
+- `onTurnEnd` hooks receive `continuesTurn`, true when the next request is the rest of the same turn (after a `pause_turn` reply, also one whose tool calls ran; the continuation of a tool call cut at the output limit; a soft tool requirement's forced call; or the nudge after a leaked tool call) ([#22363](https://github.com/can1357/oh-my-pi/pull/22363) by [@sjawhar](https://github.com/sjawhar))
 
 ### Fixed
 
 - Improved Shake planning performance in long sessions by skipping older history that Shake cannot modify after compaction.
 - Pending tool requirements retry without forcing a tool on models that do not support it, and report retries rather than forced turns if the requirement stays unmet ([#22468](https://github.com/can1357/oh-my-pi/issues/22468)).
 - Preserved streamed assistant output when a watchdog timeout returns an empty error and discarded unfinished tool calls before turn recovery ([#22511](https://github.com/can1357/oh-my-pi/pull/22511) by [@yeongjunyoo](https://github.com/yeongjunyoo))
-- Shake planning no longer counts the history before the latest compaction's kept point, which it never shakes; on long sessions that count was most of the planning time.
-### Fixed
-
 - A collapsed tool exchange is now a real stub pair: its tool result sets `collapsedStub` and still reaches the model, so a second shake pass no longer re-collapses it for phantom savings
 - Shake prices a collapse at the stub it leaves behind (an emptied call plus its result note) instead of a one-line summary, so a tight budget is no longer overshot
 - Collapsing a tool exchange reports only the elided call arguments in `elidedOutputTokens`, not the surviving stub's own cost
@@ -25,7 +23,6 @@
 ### Added
 
 - Set `ShakeConfig.thinkingSavings` to let context reduction drop whole assistant thinking blocks rather than compact them. `ProgressiveShakePlan.thinkingBlocksDropped` reports how many blocks were dropped.
-- `onTurnEnd` hooks receive `continuesTurn`, true when the next request is the rest of the same turn (after a `pause_turn` reply, also one whose tool calls ran; the continuation of a tool call cut at the output limit; a soft tool requirement's forced call; or the nudge after a leaked tool call) ([#22363](https://github.com/can1357/oh-my-pi/pull/22363) by [@sjawhar](https://github.com/sjawhar))
 
 ### Fixed
 

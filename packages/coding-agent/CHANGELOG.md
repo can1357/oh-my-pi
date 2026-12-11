@@ -22,17 +22,11 @@
 - Follow running `/tan` tangents in live Tern cards without interrupting the main conversation. Cards show current activity, then the full report with duration, token usage, and cost. Click a card header to message the tangent directly; its reply appears in a separate card without waking the main agent.
 - `omp -p --output-schema <json|path>` ends a headless run with a `yield` shaped by your schema, also under `--no-tools`: text mode prints only the JSON, the mode is `strict` unless you pass `--output-schema-mode permissive`, and a run without a valid result exits 4 ([#22397](https://github.com/can1357/oh-my-pi/pull/22397) by [@Dangerboi](https://github.com/Dangerboi))
 - Escape on a turn that has not produced any output yet (no text, reasoning, or tool call) withdraws it and returns the prompt to the editor, instead of leaving an empty interrupted turn
-- Repeated thinking-only reasoning-extraction refusals can recover without sharing tool output with another model: omp tries configured fallbacks first, then one lower-effort request when available. The next tool round uses the original effort.
-- `/handoff --local` saves a reviewable brief for a fresh session in the same workspace, even if the provider refuses or is offline. It includes the task, tool outcomes and paths named by calls, not assistant reasoning or raw tool output.
-- Turn on `providers.anthropic.dumpRefusals` (Settings → Providers → Privacy → Save Refused Requests) to save each request Claude refuses, with the reply streamed before the refusal, to `~/.omp/logs/http-400-requests/`
-- With Save Refused Requests on, `refusal-<request id>.txt` lists each response event in arrival order, with timing, block changes and token counts. Raw payloads stay in a separate private log.
-- Run a command without sending your draft: Enter on `/ultrafas` toggles Ultrafast, and picking `status` after `/advisor ` runs `/advisor status`. Tab completes a command name or runs the highlighted subcommand.
-- Tern can move the session from the folder in its composer bar: the directory picked there runs through `/move`
 - Large `read` tool results on Google AI Ultra Gemini 4 Carbon now render as snapcompact frames on the direct Google Interactions endpoint when `snapcompact.toolResults` is on ([#22401](https://github.com/can1357/oh-my-pi/pull/22401) by [@will-bogusz](https://github.com/will-bogusz))
-- Opt-in `providers.webSearchProviderChoice` lets the model pick one search engine from your configured web chain per `web_search` call; a picked engine fails instead of falling back ([#21775](https://github.com/can1357/oh-my-pi/pull/21775) by [@Xytronix](https://github.com/Xytronix))
-- Viewing a subagent shows the shared context its batch was spawned with above its assignment, folded until you expand it (subagents spawned from now on)
-- **Live tangents in Tern**: a running `/tan` shows as a card at the end of the chat while you keep talking to the main agent: the call it is running, or the last lines it thinks or writes. Once it finishes, the card shows its report in full with its time, tokens and cost. Click the card's header to message the tangent from the composer; its answer lands as a card of its own.
 - `mnemopi.denseMinCosine` sets the cosine a memory needs to count as a vector-only recall hit, overriding the per-model default and `MNEMOPI_DENSE_MIN_COSINE` ([#21805](https://github.com/can1357/oh-my-pi/issues/21805))
+- JS eval cells can cancel a single tool call: `tool.<name>(args, { signal })` aborts that call on the host (a running `bash` command is killed) while the cell and its other calls keep running. The call settles as the tool does when aborted, and an already-aborted signal rejects without starting it ([#22369](https://github.com/can1357/oh-my-pi/pull/22369) by [@gregheerkens](https://github.com/gregheerkens)).
+- Expanded `git://` with `git://status`, `git://log`, `..`/`...` diff ranges, and `?stat=1`/`?path=` filters ([#22495](https://github.com/can1357/oh-my-pi/pull/22495) by [@asuffield](https://github.com/asuffield)).
+- `read` accepts a `rev` parameter to inspect files and directories at any git revision without checking it out ([#22497](https://github.com/can1357/oh-my-pi/pull/22497) by [@asuffield](https://github.com/asuffield)).
 
 ### Changed
 
@@ -59,9 +53,7 @@
 - The jobs sheet follows output redirected to a file or pipe. You can pin an output source from the menu and switch back with Follow live.
 - Tern’s rewind page shows branch counts on the turns where conversations fork and lets you compare branches side by side. At a fork, Left and Right stay within its branches. Up and Down let you select individual messages, reasoning blocks, reply text, or tool calls; rewinding keeps the selected item and any corresponding tool results, while later content stays on the old branch.
 - When a hashline edit anchors on lines no read showed, the rejection prints the rows around them too and every shown row counts as read, so an edit off by a row or two applies on the resend; a header with no ops now names the op forms to put under it
-- `/move` in a session with no messages yet moves without a word: no "Moved to" line and no notice in the transcript, as if the session had started there
-- `omp mv` moves a folder to another filesystem (e.g. from `/tmp` to a separate volume) by copying it there and deleting the original, instead of refusing
-- The install scripts and the automatic WebKit install accept a release only when its signed build manifest verifies against Stencil's release key, taking the download's checksum from it; the install scripts now need `openssl` on macOS and Linux ([#22419](https://github.com/can1357/oh-my-pi/pull/22419) by [@H4vC](https://github.com/H4vC))
+- `git://diff` and `git://commit` no longer drop patches on large files and automatically spill patches over 64 KiB to `local://<N>.log` ([#22496](https://github.com/can1357/oh-my-pi/pull/22496) by [@asuffield](https://github.com/asuffield)).
 
 ### Fixed
 
@@ -86,16 +78,9 @@
 - Syntax highlighting no longer freezes the UI on large Git diffs.
 - `/force` reports when the current model cannot force a tool (including Claude Opus 5.5 and Sonnet 5.5), and eager todos use a reminder instead of claiming a forced call ([#22468](https://github.com/can1357/oh-my-pi/issues/22468)).
 - The status line draws the auto thinking marker and the resolved level icon with a space between them instead of touching as one glyph ([#22512](https://github.com/can1357/oh-my-pi/pull/22512) by [@akainth015](https://github.com/akainth015))
-- The environment variable guide no longer lists unused terminal flags. It now says `PI_NO_SYNC_OUTPUT` disables synchronized output only when set to `1`, and lists the other values that turn it on or off ([#N](https://github.com/can1357/oh-my-pi/pull/N) by [@eggpeat](https://github.com/eggpeat))
+- The environment variable guide no longer lists unused terminal flags. It now says `PI_NO_SYNC_OUTPUT` disables synchronized output only when set to `1`, and lists the other values that turn it on or off ([#22538](https://github.com/can1357/oh-my-pi/pull/22538) by [@eggpeat](https://github.com/eggpeat))
 - When a stream goes quiet after showing part of a reply, omp keeps that text so recovery can continue from it and drops unfinished tool calls ([#22511](https://github.com/can1357/oh-my-pi/pull/22511) by [@yeongjunyoo](https://github.com/yeongjunyoo))
 - On macOS, omp-initiated Homebrew upgrades retain older versions to protect running sessions and attempt to reclaim them before later upgrades when they appear unused, respecting Homebrew cleanup preferences. If cleanup is deferred, close all sessions using older versions before running `brew cleanup can1357/tap/omp` ([#22529](https://github.com/can1357/oh-my-pi/pull/22529) by [@AbyssSkb](https://github.com/AbyssSkb)).
-- `find` keeps source indentation in unranked keyword matches. In Tern, selecting a fallback snippet copies its tabs as tabs, even when semantic search is unavailable.
-- `--from-codex` imports sessions whose rollouts Codex has compressed (`.jsonl.zst`) instead of failing to read them
-- The auto-compaction row shows as soon as compaction starts instead of after its first pass, and auto-shake on a long session that was compacted before no longer freezes the terminal for a second before your prompt is sent.
-- Local text prediction no longer crashes while compiling Metal shaders on macOS 27.
-- In Tern, ⌫ at the start of a `?`, `!` or `$` draft removes its btw, bash or python chip instead of doing nothing
-- Table charts read a score column like `24/24` the same in every row, so a table whose row names contain ` / ` gets the same scorecard as one without, instead of a panel per row
-- Table charts no longer draw a panel per row that puts different quantities (total tokens beside a count of writes) on one axis
 - The status line's `cache_hit` counts only the main agent's own assistant turns since the latest compaction or reset, so auxiliary calls and subagent traffic no longer drag the rate down ([#22366](https://github.com/can1357/oh-my-pi/issues/22366))
 - With `-p --wait-async`, shell jobs a command leaves running with a finite `timeout` keep the run open until they finish, so their results reach the model; without the flag they stay observe-only as before ([#22422](https://github.com/can1357/oh-my-pi/issues/22422))
 - On macOS, importing Antigravity CLI sessions while `agy` is not running keeps their titles and hides subagents, workflow agents, and side questions as agy does, instead of reading none of agy's conversation index ([#22434](https://github.com/can1357/oh-my-pi/pull/22434) by [@wolfiesch](https://github.com/wolfiesch))
@@ -104,23 +89,9 @@
 - Sections a subagent `yield`s after a complete result (once a steer, a message or a background result reopened the run) now replace that result instead of being dropped, and a data-less finalize no longer folds in sections sent before it ([#22458](https://github.com/can1357/oh-my-pi/pull/22458) by [@Dangerboi](https://github.com/Dangerboi))
 - `omp mv` on a large session store finishes in seconds instead of minutes
 - On Windows, headed managed Chromium (`headed: true`) opens a visible desktop window instead of a hidden one ([#22459](https://github.com/can1357/oh-my-pi/issues/22459))
-- Template and shell interpolations like `${a}-${b}` in chat text stay text instead of rendering as LaTeX math
-- Fixed UI hitches before every model request and context estimate while browser tools are enabled: the judge gate no longer re-resolves the judge role each time
-- Fixed UI hitches when resolving models for judges, job widgets and side requests
-- Fixed UI hitches during repeated model selection, and freezes while syncing extension providers to worker sessions
-- Clicking a step of a background job's command that redirects into a file (`cmd > build.log 2>&1`) shows that file's output live in the jobs sheet instead of "No output yet"
-- Fixed UI hitches when checking long conversations and tool output for secrets
-- Fixed UI hitches when Spotlight shapes tool output in long sessions
-- Fixed multi-second UI freezes when resuming long sessions with background agents
-- Fixed UI freezes when another omp process holds the judgment answer cache locked
-- Fixed UI freezes while syntax-highlighting large Git diffs
-- Fixed UI freezes when opening large sessions
 - Thinking blocks no longer show while streaming when the hide thinking blocks setting is on ([#22414](https://github.com/can1357/oh-my-pi/issues/22414))
 - A generated session title made of a leaked model control token, such as `<|open|>response`, is now discarded and retried on the next turn instead of naming the session ([#22502](https://github.com/can1357/oh-my-pi/pull/22502) by [@Xytronix](https://github.com/Xytronix))
 - URL reads no longer launch a headless browser when `browser.enabled` is off ([#22403](https://github.com/can1357/oh-my-pi/issues/22403), [#22427](https://github.com/can1357/oh-my-pi/pull/22427) by [@Yahiro025](https://github.com/Yahiro025))
-
-### Fixed
-
 - HTML session exports now show Python code and output in the transcript and let you preview and search the code in the sidebar ([#22531](https://github.com/can1357/oh-my-pi/pull/22531) by [@Epiphany-Leave](https://github.com/Epiphany-Leave)).
 - A non-interrupting stream rule that matched a tool call in a turn that then failed (a rate limit, for example) is delivered on the retried call instead of staying silently suppressed for the rest of the session ([#22484](https://github.com/can1357/oh-my-pi/pull/22484) by [@Xytronix](https://github.com/Xytronix))
 - `history://current/full` and bare `history://current` honor `?detail=`, `?budget=` and `?turns=` as `history://<id>` does, instead of rejecting them or returning the whole branch ([#22441](https://github.com/can1357/oh-my-pi/pull/22441) by [@wolfiesch](https://github.com/wolfiesch))
@@ -133,6 +104,11 @@
 - A structured subagent's string result that looks like JSON is kept as written when it already fits the schema, such as a string schema or one accepting strings and arrays, instead of being decoded into a violation or an array ([#22397](https://github.com/can1357/oh-my-pi/pull/22397) by [@Dangerboi](https://github.com/Dangerboi))
 - The model frontier chart folds TEE routes (`:tee`, `-TEE`) and Vertex AI `-maas` routes into the model they serve instead of plotting duplicate points ([#22431](https://github.com/can1357/oh-my-pi/pull/22431) by [@wolfiesch](https://github.com/wolfiesch)).
 - Worker threads show the same intelligence and speed as the main thread for a model id that two providers classify as different models ([#22431](https://github.com/can1357/oh-my-pi/pull/22431) by [@wolfiesch](https://github.com/wolfiesch)).
+- ACP: a failed `session/prompt` now carries the provider's error message (e.g. a usage-limit or invalid-model error) instead of only "Provider request failed" ([#22407](https://github.com/can1357/oh-my-pi/issues/22407))
+- Approve and compact context now runs the plan on the model picked under "continue with" when no `plan` role model was in use during planning ([#22392](https://github.com/can1357/oh-my-pi/issues/22392))
+- RPC `select` prompts raised for tool approvals now carry `approval: true`, so headless hosts can render them as permission requests instead of plain questions ([#22046](https://github.com/can1357/oh-my-pi/issues/22046), [#22406](https://github.com/can1357/oh-my-pi/pull/22406) by [@sachinsingh018](https://github.com/sachinsingh018))
+- Hindsight now keeps the last turns when a session ends while its memory write is still in flight: the final snapshot is saved and replayed on the next start instead of being dropped. In `full-session` mode it updates the session's one document, and a newer snapshot replaces an older one still waiting to be sent; in `last-turn` mode it is stored as its own document for the session and the turns it covers ([#22024](https://github.com/can1357/oh-my-pi/issues/22024)).
+- Fixed a session or advisor that fell back to another model during a long tool loop staying on that model after the primary model's cooldown ended: the next turn now goes back to the primary, with no new prompt ([#22363](https://github.com/can1357/oh-my-pi/pull/22363) by [@sjawhar](https://github.com/sjawhar))
 
 ## [19.4.11] - 2026-12-10
 
@@ -156,13 +132,9 @@
 
 - `/tree` (entry list and Branches graph), `/rewind` and `/resume` no longer grow one lane or nesting level per rewind: side branches close before the line they left continues at its own depth, and graphs or `/rewind` branch columns wider than the sheet show the ones around the selection with the rest behind `…`
 - `/fork` inside Tern during a session's first turn opens the fork in a new pane instead of aborting the turn and forking in place; `/fork pane|window` in a multiplexer no longer launches the fork on a session file that was not written yet
-- ACP: a failed `session/prompt` now carries the provider's error message (e.g. a usage-limit or invalid-model error) instead of only "Provider request failed" ([#22407](https://github.com/can1357/oh-my-pi/issues/22407))
 - Local ONNX title models (e.g. LFM2.5 230M) load again instead of failing with `Cannot access 'worker' before initialization` (shown minified as `'l'` in release builds)
 - `/extensions` no longer copies a project's `disabledExtensions` into the global config when an item is toggled; an item another config layer disables or re-enables shows why its switch is blocked instead of silently doing nothing ([#22389](https://github.com/can1357/oh-my-pi/pull/22389) by [@H4vC](https://github.com/H4vC))
 - Fixed images and charts in Windows Terminal looking squashed and blurry when the profile sets a custom cell width or height (`font.cellWidth` / `font.cellHeight`); `/debug` terminal info shows the cell size images are laid out in ([#22385](https://github.com/can1357/oh-my-pi/pull/22385) by [@nszceta](https://github.com/nszceta)).
-- Approve and compact context now runs the plan on the model picked under "continue with" when no `plan` role model was in use during planning ([#22392](https://github.com/can1357/oh-my-pi/issues/22392))
-- RPC `select` prompts raised for tool approvals now carry `approval: true`, so headless hosts can render them as permission requests instead of plain questions ([#22046](https://github.com/can1357/oh-my-pi/issues/22046), [#22406](https://github.com/can1357/oh-my-pi/pull/22406) by [@sachinsingh018](https://github.com/sachinsingh018))
-- Hindsight now keeps the last turns when a session ends while its memory write is still in flight: the final snapshot is saved and replayed on the next start instead of being dropped. In `full-session` mode it updates the session's one document, and a newer snapshot replaces an older one still waiting to be sent; in `last-turn` mode it is stored as its own document for the session and the turns it covers ([#22024](https://github.com/can1357/oh-my-pi/issues/22024)).
 
 ## [19.4.10] - 2026-12-09
 
@@ -193,11 +165,6 @@
 - Added `omp spot` to rank and highlight lines in a file or piped input using Stencil Spotlight. Use `--query` to rank for a goal, `--json` for raw scores, and `--name` to label input.
 - Added `omp render-system` to inspect the system prompt for a fresh session or pipe it into `omp spot`. It supports print mode, model and template selection, context exclusions, and viewing individual or all tool prompts.
 - Added `omp mv --virtual` to transfer sessions, prompt history, and recaps after moving a project directory yourself. Existing sessions at the destination are preserved.
-- Added per-call cancellation to JS eval cells: `tool.<name>(args, { signal })` aborts that call on the host (a running `bash` command is killed) while the cell and its other calls keep running. The call settles as the tool does when aborted, and an already-aborted signal rejects without starting it ([#22369](https://github.com/can1357/oh-my-pi/pull/22369) by [@gregheerkens](https://github.com/gregheerkens)).
-- Added hybrid semantic session search (`judge` + `smol`) to `/resume` (`Alt+S`, `/resume ?<query>`), `omp --resume --search`, and `omp --search` ([#22365](https://github.com/can1357/oh-my-pi/pull/22365) by [@asuffield](https://github.com/asuffield)).
-- Expanded `git://` with `git://status`, `git://log`, `..`/`...` diff ranges, and `?stat=1`/`?path=` filters ([#22495](https://github.com/can1357/oh-my-pi/pull/22495) by [@asuffield](https://github.com/asuffield)).
-- Expanded `git://` with `git://status`, `git://log`, `..`/`...` diff ranges, and `?stat=1`/`?path=` filters ([#22474](https://github.com/can1357/oh-my-pi/pull/22474) by [@asuffield](https://github.com/asuffield)).
-- `read` accepts a `rev` parameter to inspect files and directories at any git revision without checking it out ([#22497](https://github.com/can1357/oh-my-pi/pull/22497) by [@asuffield](https://github.com/asuffield)).
 
 ### Changed
 
@@ -214,7 +181,6 @@
 - `/annotate` on a local file inserts only `path:line — note` entries instead of the full file ([#22158](https://github.com/can1357/oh-my-pi/issues/22158)).
 - `/session` counts provider calls even when the provider reports no token usage ([#22200](https://github.com/can1357/oh-my-pi/issues/22200)).
 - Mounted tool commands accept `--help` alongside invocation arguments, space-separated boolean values such as `--comments false`, and JSON objects for map parameters ([#22234](https://github.com/can1357/oh-my-pi/issues/22234), [#22307](https://github.com/can1357/oh-my-pi/issues/22307)).
-- `git://diff` and `git://commit` no longer drop patches on large files and automatically spill patches over 64 KiB to `local://<N>.log` ([#22496](https://github.com/can1357/oh-my-pi/pull/22496) by [@asuffield](https://github.com/asuffield)).
 - Mounted extension commands can receive the current shell directory through parameters marked `"x-omp-path": "cwd"` and exempt remote paths from local checks with `"x-omp-path": false` ([#22234](https://github.com/can1357/oh-my-pi/issues/22234)).
 - `omp size-bench` runs all models concurrently by default; use `--par` to limit concurrency.
 - Prewalk lets the planning model inspect the code before asking for a plan, including on `/prewalk restart` and automatic prewalk runs.
@@ -232,7 +198,6 @@
 - A subagent that answers a message or a typed prompt after it has finished, without a new `yield` or final text, no longer shows as failed in the tray and fleet receipts (which offered Retry) while its answer reached the waker; such a turn fails only on an error, an abort, an unanswered tool result or a finalize throw ([#22348](https://github.com/can1357/oh-my-pi/pull/22348) by [@joswha](https://github.com/joswha))
 - Fixed background `task` subagents staying marked as running when cancelled before execution or when result finalization fails ([#22205](https://github.com/can1357/oh-my-pi/pull/22205) by [@asuffield](https://github.com/asuffield)).
 - Extensions importing `@oh-my-pi/pi-coding-agent/cli-commands` resolve it from a compiled binary: the subpath is now an explicit export, so the bundled registry carries a loader for it ([#22254](https://github.com/can1357/oh-my-pi/issues/22254), [#22279](https://github.com/can1357/oh-my-pi/pull/22279) by [@koeria](https://github.com/koeria))
-- Fixed a session or advisor that fell back to another model during a long tool loop staying on that model after the primary model's cooldown ended: the next turn now goes back to the primary, with no new prompt ([#22363](https://github.com/can1357/oh-my-pi/pull/22363) by [@sjawhar](https://github.com/sjawhar))
 - Codex and Kiro accounts added after model discovery now participate in load balancing and are eligible for `/ultrafast` when their plan supports it.
 - `omp git` AI staging includes imports and callers required by selected changes and stages new files before applying hunks ([#22186](https://github.com/can1357/oh-my-pi/pull/22186) by [@MonsieurBarti](https://github.com/MonsieurBarti)).
 - Dropping a video into an `ask` free-text field inserts its path instead of freezing the form.
