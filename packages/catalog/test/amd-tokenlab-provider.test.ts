@@ -16,13 +16,14 @@ const served = (id: string) =>
 	buildModel(spec("openai-completions", "amd-tokenlab", id, { baseUrl: BASE_URL, reasoning: true }));
 
 interface RowShape {
-	input?: string[];
+	/** `null` omits `architecture.input_modalities`; `undefined` takes the text+image default. */
+	input?: string[] | null;
 	output?: string[];
 }
 
 /**
  * A `/v1/models` row in the shape Token Lab serves (2026-12-09): context and
- * modalities, no output cap, no effort ladder. `input: undefined` omits the list.
+ * modalities, no output cap, no effort ladder.
  */
 function row(id: string, { input = ["text", "image"], output = ["text"] }: RowShape = {}) {
 	return {
@@ -32,7 +33,7 @@ function row(id: string, { input = ["text", "image"], output = ["text"] }: RowSh
 		owned_by: "amd",
 		context_length: 1048576,
 		supported_parameters: ["temperature", "max_tokens", "stream", "tools", "tool_choice", "reasoning_effort"],
-		architecture: { ...(input && { input_modalities: input }), output_modalities: output },
+		architecture: { ...(input !== null && { input_modalities: input }), output_modalities: output },
 	};
 }
 
@@ -109,7 +110,7 @@ describe("AMD Token Lab provider support", () => {
 	test.each<[string, string, RowShape, ("text" | "image")[]]>([
 		["an unseeded id advertising images", "Future-Model", { input: ["text", "image"] }, ["text", "image"]],
 		["a seeded vision model now listed text-only", "DeepSeek-V4.1-Flash", { input: ["text"] }, ["text"]],
-		["a seeded vision model with no live list", "Gemma-4-31B-IT", { input: undefined }, ["text", "image"]],
+		["a seeded vision model with no live list", "Gemma-4-31B-IT", { input: null }, ["text", "image"]],
 	])("%s resolves input %p", async (_case, id, shape, input) => {
 		const { models } = await discover([row(id, shape)]);
 		expect(models.find(model => model.id === id)?.input).toEqual(input);
