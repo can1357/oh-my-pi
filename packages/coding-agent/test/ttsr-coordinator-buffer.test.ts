@@ -621,6 +621,22 @@ describe("TTSR stream buffers", () => {
 
 		expect(result?.content[0]).toMatchObject({ type: "text", text: expect.stringContaining("Test reminder") });
 	});
+
+	it("delivers the reminder of a bridged call still running when the turn ends", async () => {
+		const { host } = makeHost();
+		const manager = new TtsrManager({ enabled: true, contextMode: "discard", interruptMode: "never" });
+		expect(manager.addRule(makeRule("tool:bash"))).toBe(true);
+		const coordinator = new TtsrCoordinator(host, manager);
+		const tool = { name: "bash" } as AgentTool;
+
+		// A backgrounded eval cell issues the call; the loop's turn ends, aborted, before it returns.
+		await coordinator.beforeBridgedToolCall("call-1", tool, { command: `echo ${CONDITION}` });
+		coordinator.onAssistantMessageEnd({ ...assistantMessage(), stopReason: "aborted" } as AssistantMessage);
+		coordinator.onTurnEnd();
+
+		const result = coordinator.afterBridgedToolCall("call-1", { content: [{ type: "text", text: "ok" }] });
+		expect(result?.content[0]).toMatchObject({ type: "text", text: expect.stringContaining("Test reminder") });
+	});
 });
 
 /**

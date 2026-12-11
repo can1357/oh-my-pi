@@ -100,6 +100,9 @@ export class TtsrCoordinator {
 	#pendingInjections: Rule[] = [];
 	#pendingExcerpts: Record<string, string> = {};
 	#perToolInjections = new Map<string, Rule[]>();
+	/** Bridged calls whose bucket waits on `afterBridgedToolCall`/`cancelBridgedToolCall`; a cell running in the
+	 *  background issues them independently of the loop's turns, so turn-scoped clears leave their buckets. */
+	#bridgedToolCalls = new Set<string>();
 	#deferredReservations = new Map<string, number>();
 	#nextDeferredDeliveryId = 0;
 	#abortPending = false;
@@ -164,7 +167,14 @@ export class TtsrCoordinator {
 		this.#emittedTriggerRules.clear();
 		// The turn's tool calls have all run or been skipped; a bucket never delivered must not keep
 		// claiming its rules. Not at the next message start: a final-only response is preflighted first.
-		this.#perToolInjections.clear();
+		this.#dropLoopToolBuckets();
+	}
+
+	/** Drops the agent loop's undelivered tool buckets; a running bridged call still delivers its own. */
+	#dropLoopToolBuckets(): void {
+		for (const toolCallId of this.#perToolInjections.keys()) {
+			if (!this.#bridgedToolCalls.has(toolCallId)) this.#perToolInjections.delete(toolCallId);
+		}
 	}
 	/** Checks one streamed message update and reports whether TTSR consumed it by aborting. */
 	async checkMessageUpdate(event: AgentEvent): Promise<boolean> {
@@ -262,6 +272,7 @@ export class TtsrCoordinator {
 		this.#emitTriggerOnce(matchContext, matches);
 		if (!this.#shouldInterrupt(matches, matchContext)) {
 			this.#addPerToolInjections(toolCallId, matches);
+			if (this.#perToolInjections.has(toolCallId)) this.#bridgedToolCalls.add(toolCallId);
 			return undefined;
 		}
 
@@ -371,6 +382,7 @@ export class TtsrCoordinator {
 		result: AgentToolResult,
 		context?: AgentToolContext,
 	): AgentToolResult | undefined {
+		this.#bridgedToolCalls.delete(toolCallId);
 		const reminder = this.#buildToolReminder(toolCallId);
 		if (!reminder) return undefined;
 		if (context?.addAdditionalContext) {
@@ -381,6 +393,7 @@ export class TtsrCoordinator {
 	}
 
 	cancelBridgedToolCall(toolCallId: string): void {
+		this.#bridgedToolCalls.delete(toolCallId);
 		this.#perToolInjections.delete(toolCallId);
 	}
 
@@ -583,7 +596,7 @@ export class TtsrCoordinator {
 	}
 
 	#queueDeferredInjectionIfNeeded(message: AssistantMessage): void {
-		if (message.stopReason === "aborted" || message.stopReason === "error") this.#perToolInjections.clear();
+		if (message.stopReason === "aborted" || message.stopReason === "error") this.#dropLoopToolBuckets();
 		if (this.#abortPending || this.#pendingInjections.length === 0) return;
 		if (message.stopReason === "aborted" || message.stopReason === "error") {
 			this.#pendingInjections = [];
@@ -829,12 +842,12 @@ export class TtsrCoordinator {
 					this.#abortPending = false;
 					this.#pendingInjections = [];
 					this.#pendingExcerpts = {};
-					this.#perToolInjections.clear();
+					this.#dropLoopToolBuckets();
 					this.resolveResume();
 					return;
 				}
 				this.#abortPending = false;
-				this.#perToolInjections.clear();
+				this.#dropLoopToolBuckets();
 				if (this.#manager?.getSettings().contextMode === "discard") {
 					// Drop only the interrupted turn: the assistant, its tool results (an orphaned result is a
 					// provider 400), the hook context the loop appends right after them, and the empty aborted
