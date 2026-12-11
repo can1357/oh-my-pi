@@ -204,6 +204,7 @@ describe("handleRpcCancelSubagent", () => {
 			dispose: async () => {},
 			setIrcWakeTurnObserver: () => {},
 			holdIrcWakes: () => () => {},
+			ownContinuations: () => () => {},
 			trackIrcReply: () => {},
 			subscribeRunState: () => () => {},
 			addDisposer: () => {},

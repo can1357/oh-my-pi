@@ -12,7 +12,7 @@ const cliEntry = path.resolve(import.meta.dir, "../src/cli.ts");
  */
 describe("omp models command-backed credentials", () => {
 	it("lists configured providers without executing their !command API keys", async () => {
-		using dir = TempDir.createSync("@models-command-key-");
+		using dir = TempDir.createSync("models-command-key-");
 		const sentinel = dir.join("sentinel");
 		const touch = `!touch ${JSON.stringify(sentinel)}`;
 		await Bun.write(dir.join("agent/models.yml"), `providers:\n  openai:\n    apiKey: ${JSON.stringify(touch)}\n`);

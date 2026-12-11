@@ -56,6 +56,7 @@ import type { ContextUsage } from "../../modes/view-model/status-line/types";
 import type { LoopConditionConfig } from "../../modes/view-model/status-line/loop";
 import type { LivePhase } from "../../modes/view-model/apps/live-visualizer";
 import type { ConfiguredThinkingLevel } from "../../utils/render-utils";
+import type { ContextBreakdown } from "../../session/context-usage";
 import type {
 	Api,
 	AssistantMessage,
@@ -72,8 +73,10 @@ import type {
 	SimpleStreamOptions,
 	Static,
 	TextContent,
+	ToolResultMessage,
 	TSchema,
 	UsageProvider,
+	UserMessage,
 } from "@oh-my-pi/pi-ai";
 import type { OAuthCredentials, OAuthLoginCallbacks } from "@oh-my-pi/pi-ai/oauth/types";
 import type { KeyEvent } from "@oh-my-pi/pi-tui";
@@ -85,9 +88,11 @@ import type { KeyId } from "../../config/keybindings/key-id";
 import type { logger as PiLogger } from "@oh-my-pi/pi-utils";
 import type { KeybindingsManager } from "../../config/keybindings/keybindings";
 import type { ComposerDecorator, SubmitTransform } from "../../ui/composer/composer";
+import type { VimMode } from "../../ui/composer/vim";
 import type { ComposerShape } from "../../ui/styles/composer/shapes";
 import type { CodeReviewAnnotation, TextReviewAnnotation } from "../custom-commands/bundled/annotate/annotation-types";
 export type { ComposerDecoration, ComposerDecorator, SubmitTransform } from "../../ui/composer/composer";
+export type { VimMode } from "../../ui/composer/vim";
 export type {
 	ComposerChromeContext,
 	ComposerRowContext,
@@ -103,9 +108,11 @@ import type * as PiCodingAgent from "../../index";
 import type { LocalProtocolOptions } from "../../internal-urls/local-protocol";
 import type { LoopLimitConfig } from "../../modes/loop-limit";
 import type { MemoryRuntimeContext } from "../../memory-backend";
+import type { AsyncJobManagerApi } from "../../async/job-manager";
 import type { AsyncJobSnapshot, SendUserMessageOptions } from "../../session/agent-session";
+import type { ExtensionAgentAccess } from "./agent-run";
 import type { EphemeralTurnOptions, EphemeralTurnResult } from "../../session/agent-session-types";
-import type { CompactMode } from "../../session/compact-modes";
+import type { CompactMode } from "../../session/compaction";
 import type { CustomMessagePayload } from "../../session/messages";
 import type { ReadonlySessionManager, SessionManager } from "../../session/session-manager";
 import type { BashToolInput, GlobToolInput, GrepToolInput, ReadToolInput, WriteToolInput } from "../../tools";
@@ -158,6 +165,7 @@ import type {
 	TurnStartEvent,
 } from "../shared-events";
 import type { SessionControlContext } from "../session-handler-types";
+import type { Skill } from "../skills";
 import type { SlashCommandInfo } from "../slash-commands";
 import type { TerminalLaunchRequest, TerminalLaunchResult } from "../../subprocess/terminal-launch";
 
@@ -192,17 +200,15 @@ export type {
 	ExtensionAskDialogResult,
 } from "../../modes/view-model/overlays/ask-dialog";
 
-import type { HtmlFormData, OptionNote } from "../../tools/html-form/data";
-export type { HtmlFormData, HtmlFormValue, OptionNote } from "../../tools/html-form/data";
+import type { HtmlFormResult } from "../../tools/html-form/data";
+export type { FormImages, HtmlFormData, HtmlFormResult, HtmlFormValue, OptionNote } from "../../tools/html-form/data";
 
-/** A submitted {@link ExtensionUIContext.formDialog}: form values and optional notes on selected options. */
-export interface ExtensionFormDialogResult {
-	data: HtmlFormData;
-	/**
-	 * Notes on selected options, separate from `data`. Only the interactive form
-	 * dialog collects them; ACP elicitation and field-by-field hosts never do.
-	 */
-	notes?: OptionNote[];
+/**
+ * A submitted {@link ExtensionUIContext.formDialog}: the form's {@link HtmlFormResult} answers, plus
+ * whether its countdown ran out before they were given. Notes, images and `timedOut` come only from
+ * the interactive form dialog; ACP elicitation and field-by-field hosts never set them.
+ */
+export interface ExtensionFormDialogResult extends HtmlFormResult {
 	timedOut?: boolean;
 }
 
@@ -281,7 +287,7 @@ export interface ExtensionUIDialogOptions {
 	 *  trailing options (e.g. "Other"/"Done" actions) keep the plain cursor.
 	 *  Defaults to all options when `selectionMarker` is set. */
 	markableCount?: number;
-	/** Allow image pastes in rich ask-dialog custom-answer and note prompts, and in `formDialog` option notes. */
+	/** Allow image pastes in rich ask-dialog custom-answer prompts and in `formDialog` notes and free-text answers (text fields, Other). */
 	acceptImages?: boolean;
 }
 
@@ -328,6 +334,16 @@ export type ExtensionCustomFactory<T> = (
 /** A key handler on the built-in composer: true takes the key before the composer's own bindings. */
 export type ExtensionComposerKeyHandler = (key: KeyEvent) => boolean;
 
+/** The composer's Vim state, the inputs of the built-in `vim` status-line segment. */
+export interface ExtensionComposerVimState {
+	/** The Vim mode; null when Vim is off (`tui.vimMode`). */
+	mode: VimMode | null;
+	/** The half-typed Vim command (`2d`, `"a`); empty when none or without Vim. */
+	pending: string;
+	/** Lines the Visual selection spans; 0 outside Visual modes. */
+	selectedLines: number;
+}
+
 /**
  * Hooks on the built-in composer (the prompt editor). They replace the old custom editor
  * components: extensions shape, decorate and intercept the one composer instead of replacing it.
@@ -344,6 +360,13 @@ export interface ExtensionComposerHooks {
 	 * `undefined` restores the user's configured shape.
 	 */
 	setShape(id: string | undefined, paddingX?: number): void;
+	/** The current Vim state (mode null when Vim is off). */
+	vimState(): ExtensionComposerVimState;
+	/**
+	 * Call `listener` with the new state whenever the Vim mode, pending command or Visual selection
+	 * changes (Vim toggled off reports mode null); not called for the current state. Returns its removal.
+	 */
+	onVimChange(listener: (state: ExtensionComposerVimState) => void): () => void;
 }
 
 /** Wrap the current autocomplete provider with additional behavior (pi-compatible). */
@@ -562,7 +585,7 @@ export interface ExtensionUIContext {
 // Extension Context
 // ============================================================================
 
-export type { ContextUsage };
+export type { ContextBreakdown, ContextUsage };
 
 /** One invocation's history-rewrite options and lifecycle callbacks. */
 export interface CompactOptions {
@@ -644,10 +667,113 @@ export interface ExtensionModelQuery {
 /** Runtime host mode exposed to Pi-compatible extensions. */
 export type ExtensionMode = "tui" | "rpc" | "json" | "print";
 
-/** Host wiring for the owning session's async jobs, backing `ctx.getAsyncJobSnapshot`/`ctx.cancelAsyncJob`. */
+/**
+ * Host wiring for the owning session's async jobs, backing `ctx.getAsyncJobSnapshot`/`ctx.cancelAsyncJob`, and
+ * `ctx.startAsyncJob`/`ctx.startAgent` when the session has a job manager.
+ */
 export interface ExtensionAsyncJobAccess {
 	getSnapshot(): AsyncJobSnapshot | null;
 	cancel(id: string): boolean;
+	/** The session's job manager; without it `ctx.startAsyncJob` and `ctx.startAgent` are absent. */
+	manager?: AsyncJobManagerApi;
+	/** Agent registry, bus and output naming `ctx.startAgent` uses; without it `ctx.startAgent` is absent. */
+	agents?: ExtensionAgentAccess;
+}
+
+/** What a job body started by {@link ExtensionContext.startAsyncJob} receives. */
+export interface ExtensionAsyncJobRunContext {
+	/** Id of the job, as `wait`, `cancel`, and job listings show it. */
+	jobId: string;
+	/** Aborted when the job is cancelled (`cancel`, the job list, `ctx.cancelAsyncJob`) or the session ends. */
+	signal: AbortSignal;
+	/** Whether `signal` aborted because the session ended rather than a cancel: work elsewhere may keep running. */
+	isShutdown(): boolean;
+	/**
+	 * Replace the job's progress text, which job views show as its output while it runs. Like a background `bash`
+	 * job's output, only its last 50 KB (at most 3000 lines) is kept.
+	 */
+	reportProgress(text: string): Promise<void>;
+}
+
+/** A transcript message an agent started by {@link ExtensionContext.startAgent} records. */
+export type ExtensionAgentMessage = UserMessage | AssistantMessage | ToolResultMessage;
+
+/** An agent an extension runs elsewhere, as {@link ExtensionContext.startAgent} takes it. */
+export interface ExtensionAgentSpec {
+	/** Preferred id; cleaned and made unique like a `task` subagent's name. */
+	name?: string;
+	/** Agent type the roster and HUD show (default `"external"`). */
+	agent?: string;
+	/** One line on what it works on, for the roster, HUD and job list. */
+	description?: string;
+	/** Its assignment, recorded as the transcript's first user message. */
+	task?: string;
+	/** Model it runs on, for display. */
+	model?: string;
+	/**
+	 * Take a message sent while a turn runs: from another agent (`agent://<id>` writes, peer messaging, a main-agent
+	 * broadcast) or the operator (Agent Hub chat, the tray, collab chat, RPC `steer_subagent`). Throwing fails that send
+	 * and the sender sees the error. Without it the agent refuses direct messages mid-turn; a broadcast it cannot take
+	 * is dropped, never refused. Peer messages are not recorded in the transcript; `append` them if the remote side
+	 * does not echo them.
+	 */
+	onMessage?(message: ExtensionAgentIncomingMessage): void | Promise<void>;
+	/**
+	 * Run the next turn for a direct or operator message sent once a turn ended. With it, an agent whose turn
+	 * completes or fails goes idle instead of finishing, and stays messageable until the extension calls
+	 * {@link ExtensionAgentStarted.close}, it is killed, or the session ends. Each turn is a `task` job delivered to
+	 * the owner like the first; its string is the result, a rejection its failure. Broadcasts do not start turns.
+	 */
+	onFollowUp?(message: ExtensionAgentIncomingMessage, turn: ExtensionAgentRunContext): Promise<string>;
+	/**
+	 * Record what the operator types to it (Agent Hub, tray, collab, RPC `steer_subagent`) as user messages in its
+	 * transcript, as a local agent's would be (default `true`). Set `false` when the remote side echoes them into what
+	 * `run` appends.
+	 */
+	recordOperatorMessages?: boolean;
+}
+
+/** A message that reached an agent started by {@link ExtensionContext.startAgent}. */
+export interface ExtensionAgentIncomingMessage {
+	/** Sending agent's id, or `"user"` for the operator. */
+	from: string;
+	text: string;
+	/** Typed by the operator (Agent Hub chat, collab chat, RPC `steer_subagent`). */
+	operator?: true;
+	/** A broadcast to every agent, not a direct message. */
+	broadcast?: true;
+}
+
+/** What an agent's run started by {@link ExtensionContext.startAgent} receives. */
+export interface ExtensionAgentRunContext {
+	/** Its registry id: `agent://<id>`, `history://<id>`, the roster. */
+	id: string;
+	/** Id of the `task` job that tracks its run. */
+	jobId: string;
+	/** Aborted when it is cancelled or killed, or the session ends. */
+	signal: AbortSignal;
+	/** Whether `signal` aborted because the session ended rather than a cancel or kill. */
+	isShutdown(): boolean;
+	/**
+	 * Record transcript messages, in order. `agent://`, `history://` and the Agent Hub read them, and the roster,
+	 * HUD and job views show tokens, requests, cost and tools summed from them. Throws a `TypeError` on a message
+	 * that is not a user, assistant or tool-result message. Ignored once this turn ended.
+	 */
+	append(messages: ExtensionAgentMessage | readonly ExtensionAgentMessage[]): void;
+	/** Set the one-line gist of what it is doing now. Ignored once this turn ended. */
+	setActivity(text: string): void;
+}
+
+/** What {@link ExtensionContext.startAgent} returns once the agent is registered. */
+export interface ExtensionAgentStarted {
+	id: string;
+	/** Job id of its first turn. */
+	jobId: string;
+	/**
+	 * End it for good, parked rather than killed: for when its remote side is gone or done. A running turn is
+	 * cancelled (its result dropped); an idle agent just stops taking messages. Resolves once it is closed.
+	 */
+	close(): Promise<void>;
 }
 
 /**
@@ -858,6 +984,8 @@ export interface ExtensionContext {
 	mode: ExtensionMode;
 	/** Get current context usage for the active model. */
 	getContextUsage(): ContextUsage | undefined;
+	/** Get the `/context` breakdown by category, plus free space and auto-compaction buffer. */
+	getContextBreakdown(): Promise<ContextBreakdown | undefined>;
 	/** Get a read-only snapshot of async jobs owned by this session. */
 	getAsyncJobSnapshot(): AsyncJobSnapshot | null;
 	/**
@@ -955,6 +1083,21 @@ export interface ExtensionContext {
 	isProjectTrusted(): boolean;
 	/** Get the current effective system prompt. */
 	getSystemPrompt(): string[];
+	/**
+	 * The session's skills, read-only and live: reflects reloads and re-pointing. Skills hidden from
+	 * the listing (frontmatter `hide`, `skills.manualSkills`, {@link hideSkill}) are included.
+	 */
+	readonly skills: readonly Readonly<Skill>[];
+	/**
+	 * Hide skill `name` (exact name) from the system prompt's `<skills>` listing and the skill notices,
+	 * for this session only (not persisted). The skill stays loadable: `/skill:<name>` and
+	 * `skill://<name>` still work. Subagents spawned afterwards inherit it as hidden. Before the
+	 * first message the system prompt is rebuilt at once; mid-session the prompt stays byte-stable
+	 * (cache-safe) and the change shows from its next rebuild.
+	 */
+	hideSkill(name: string): Promise<void>;
+	/** Undo {@link hideSkill}; mid-session the skill notice announces the skill again. */
+	unhideSkill(name: string): Promise<void>;
 
 	/** Run a /btw-style side turn without appending to history or executing tool calls.
 	 * Pass tools: false to omit tool definitions; existing context/provider hooks still run.
@@ -970,6 +1113,33 @@ export interface ExtensionContext {
 	 * Optional: present only in hosts that run live sessions (currently interactive mode).
 	 */
 	startLive?(options: ExtensionLiveStartOptions): Promise<ExtensionLiveSession>;
+	/**
+	 * Run `run` as a background job of this session's agent and return its id at once. `wait`, `cancel`,
+	 * `proc://` and the job list treat it like a native job: cancelling aborts `signal`, the string `run`
+	 * resolves to is delivered to the agent as the job's result, and a rejection fails the job with its message.
+	 * A result or message above `tools.artifactSpillThreshold` keeps its head and tail and links the full text
+	 * saved as a session artifact. `label` and `options.intent` are cut to one escape-free line of 120 characters.
+	 * Throws at the session's running-job limit. Optional: absent when the session has no job manager.
+	 */
+	startAsyncJob?(
+		label: string,
+		run: (job: ExtensionAsyncJobRunContext) => Promise<string>,
+		options?: { intent?: string },
+	): string;
+	/**
+	 * Show an agent the extension runs elsewhere (a remote host, a job queue) as a subagent of this session's agent:
+	 * a `task` job runs it, so `wait`, `cancel` and result delivery work as for a spawned subagent, and core keeps
+	 * its transcript from what `run` appends, so `agent://`, `history://`, the Agent Hub and RPC subagent channels
+	 * read it. Messages mid-turn reach `spec.onMessage`; with `spec.onFollowUp`, a message after a turn starts the
+	 * next one. `run`'s string is its result, a rejection its failure, both capped like {@link startAsyncJob}'s. Once
+	 * it finishes (its last turn ends without `onFollowUp`, the extension calls `close()`, or it is killed) it is
+	 * parked or aborted and cannot be revived; start a new one to continue. Rejects at the session's running-job
+	 * limit. Optional: absent when the session has no job manager.
+	 */
+	startAgent?(
+		spec: ExtensionAgentSpec,
+		run: (agent: ExtensionAgentRunContext) => Promise<string>,
+	): Promise<ExtensionAgentStarted>;
 	/** Structured memory runtime for status/search/save across the configured backend. */
 	memory?: MemoryRuntimeContext;
 	/** `/annotate` as an API: build or collect annotation feedback on text and diffs. */
@@ -1068,6 +1238,8 @@ export interface ToolRenderResultOptions {
 	expanded: boolean;
 	/** Whether this is a partial/streaming result */
 	isPartial: boolean;
+	/** Whether the tool call was cancelled */
+	cancelled?: boolean;
 	/** Current spinner frame index for animated elements (optional) */
 	spinnerFrame?: number;
 }
@@ -2440,11 +2612,13 @@ export interface ExtensionAPI {
  * `stream`, `generateImage`, `webSearch`, `discoverModels`, and `rules` take
  * over a built-in provider without redefining its models: they replace its
  * request adapter, image generation, grounded web search request, and roster
- * fetch, and set KDL rule directives for its models. Removed again when the extension unloads.
+ * fetch, and set KDL rule directives for its models. `credentials` lends its
+ * pool OAuth logins kept fresh elsewhere, beside the stored ones. Removed again
+ * when the extension unloads.
  */
 export interface ProviderConfig extends Pick<
 	ProviderConfigInput,
-	"stream" | "generateImage" | "webSearch" | "discoverModels" | "rules"
+	"stream" | "generateImage" | "webSearch" | "discoverModels" | "rules" | "credentials"
 > {
 	/** Base URL for the API endpoint. Required when defining models. */
 	baseUrl?: string;
@@ -2661,6 +2835,9 @@ export interface ExtensionContextActions {
 	getContextUsage: () => ContextUsage | undefined;
 	compact: (instructionsOrOptions?: string | CompactOptions) => Promise<void>;
 	getSystemPrompt: () => string[];
+	getSkills: () => readonly Skill[];
+	setSkillHidden: (name: string, hidden: boolean) => Promise<void>;
+	getContextBreakdown?: () => Promise<ContextBreakdown | undefined>;
 	runEphemeralTurn?: (options: EphemeralTurnOptions) => Promise<EphemeralTurnResult>;
 	startLive?: (options: ExtensionLiveStartOptions) => Promise<ExtensionLiveSession>;
 }

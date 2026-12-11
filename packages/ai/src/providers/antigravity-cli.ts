@@ -7,7 +7,7 @@
 import * as path from "node:path";
 import type { Effort } from "@oh-my-pi/pi-catalog/effort";
 import * as AIError from "../error";
-import type { Context, Model, StreamFunction, StreamOptions } from "../types";
+import type { Context, Model, ProviderSessionState, StreamFunction, StreamOptions } from "../types";
 import { AssistantMessageEventStream } from "../utils/event-stream";
 import { agyGeminiDir } from "./antigravity-cli/binary";
 import { agyCredentialKey, agyCredentialVersion, stageAgyCredentials } from "./antigravity-cli/credentials";
@@ -24,10 +24,31 @@ interface RetainedHost {
 	host: AgyHost;
 	account: string;
 	idle?: NodeJS.Timeout;
+	/** When the host first started waiting with an unresolved turn; bounded by MAX_PENDING_MS. */
+	idleSince?: number;
 }
 
 const implicitSessions = new Map<string, RetainedHost>();
 const IDLE_MS = 5 * 60_000;
+// Abandoned tool boundaries otherwise reschedule retirement forever.
+const MAX_PENDING_MS = 30 * 60_000;
+
+function isSessionKey(key: string, sessionId: string): boolean {
+	return key.startsWith("antigravity-acp:") && key.endsWith(`:${sessionId}`);
+}
+
+/** Fingerprints of messages already held by this session's active Antigravity conversation. */
+export function antigravityCliReplayedDigests(
+	model: Model | undefined,
+	sessions: ReadonlyMap<string, ProviderSessionState>,
+	sessionId: string,
+): ReadonlySet<string> | undefined {
+	if (model?.api !== "antigravity-acp") return undefined;
+	for (const [key, state] of sessions) {
+		if (state instanceof AgyHost && isSessionKey(key, sessionId)) return state.replayedDigests();
+	}
+	return undefined;
+}
 
 /** Streams one assistant step while retaining agy's unfinished turn across tool results. */
 export const streamAntigravityCli: StreamFunction<"antigravity-acp"> = (
@@ -68,11 +89,21 @@ async function runStep(
 		credentialVersion: agyCredentialVersion(options.apiKey),
 	};
 	const sessions = options.providerSessionState;
-	const key = `antigravity-acp:${account}:${options.sessionId ?? "default"}`;
+	const sessionId = options.sessionId ?? "default";
+	const key = `antigravity-acp:${account}:${sessionId}`;
 	if (sessions) {
 		const existing = sessions.get(key);
 		const host = existing instanceof AgyHost ? existing : new AgyHost(directory);
 		if (host !== existing) sessions.set(key, host);
+		// Account rotation or a helper stream must not leave the previous account's
+		// ACP process resident for this session; close() kills the process but keeps
+		// the on-disk history forkable for a later restore.
+		for (const [candidate, state] of sessions) {
+			if (candidate !== key && isSessionKey(candidate, sessionId) && state instanceof AgyHost) {
+				sessions.delete(candidate);
+				state.close();
+			}
+		}
 		await host.step(model, context, stepOptions, writer);
 		return;
 	}
@@ -94,6 +125,7 @@ async function runStep(
 	implicitKey ??= `${account}:request:${crypto.randomUUID()}`;
 	const retained = implicitSessions.get(implicitKey);
 	clearTimeout(retained?.idle);
+	delete retained?.idleSince;
 	const host = retained?.host ?? new AgyHost(directory);
 	const entry = retained ?? { host, account };
 	// Register before publishing any terminal event: callers can immediately
@@ -112,9 +144,10 @@ async function runStep(
 }
 
 function retireWhenIdle(key: string, entry: RetainedHost): void {
+	const idleSince = (entry.idleSince ??= Date.now());
 	entry.idle = setTimeout(() => {
 		if (implicitSessions.get(key) !== entry) return;
-		if (entry.host.hasPendingTurn) {
+		if (entry.host.hasPendingTurn && Date.now() - idleSince < MAX_PENDING_MS) {
 			retireWhenIdle(key, entry);
 			return;
 		}

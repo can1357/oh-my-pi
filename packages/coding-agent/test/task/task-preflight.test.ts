@@ -17,7 +17,7 @@ function createSession(options: {
 	cwd?: string;
 }) {
 	return taskSession(
-		{ "async.enabled": true, ...options.settings },
+		{ ...options.settings },
 		{
 			cwd: options.cwd ?? "/tmp",
 			getSessionSpawns: () => options.spawns ?? "*",
@@ -62,14 +62,12 @@ describe("task async preflight", () => {
 		},
 	);
 
-	it.each([true, false])("rejects invalid batches before dispatching (async=%s)", async enabled => {
+	it("rejects invalid batches before dispatching", async () => {
 		mockDiscovery([taskAgent]);
 		const dispatch = vi.spyOn(executorModule, "runSubprocess").mockResolvedValue(taskResult("unexpected"));
 		const jobs = manager();
 		const register = vi.spyOn(jobs, "register");
-		const tool = await TaskTool.create(
-			createSession({ manager: jobs, settings: { "task.batch": true, "async.enabled": enabled } }),
-		);
+		const tool = await TaskTool.create(createSession({ manager: jobs, settings: { "task.batch": true } }));
 		const result = await tool.execute("batch-preflight", {
 			context: "Shared context.",
 			tasks: [
@@ -88,11 +86,9 @@ describe("task async preflight", () => {
 	});
 
 	it.each([false, true])("treats a blank per-call model as omitted (batch=%s)", async batch => {
-		mockDiscovery([taskAgent]);
+		mockDiscovery([{ ...taskAgent, blocking: true }]);
 		const runSubprocess = vi.spyOn(executorModule, "runSubprocess").mockResolvedValue(taskResult("BlankModel"));
-		const tool = await TaskTool.create(
-			createSession({ manager: manager(), settings: { "async.enabled": false, "task.batch": batch } }),
-		);
+		const tool = await TaskTool.create(createSession({ manager: manager(), settings: { "task.batch": batch } }));
 
 		const result = await tool.execute(
 			"blank-model",
