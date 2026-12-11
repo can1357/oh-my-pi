@@ -25,12 +25,14 @@ import {
 	INTERRUPTED_THINKING_MESSAGE_TYPE,
 	isEmptyErrorTurn,
 	isUserWrittenPrompt,
+	isUserAuthoredMessage,
 	liveVoiceScopeChange,
 	PLAN_MODE_CONTEXT_MESSAGE_TYPE,
 	PREWALK_PLAN_MESSAGE_TYPE,
 	REWIND_REPORT_MESSAGE_TYPE,
 	VIBE_MODE_CONTEXT_MESSAGE_TYPE,
 } from "./messages";
+import { isCompleteReply } from "./sync-end-gate";
 import { CONTEXT_NOTES_ENTRY_TYPE, getContextNotes, renderContextNotes } from "./context-notes";
 import { projectShakeBranch, SHAKE_DELTA_TYPE } from "./shake-delta";
 import { isIdleCompactionMarkerInfo } from "./compaction/labels";
@@ -261,6 +263,12 @@ export interface BuildSessionContextOptions {
 	 * A compaction that saved {@link RETAINED_PROMPT_BUDGET_KEY} keeps at most that many.
 	 */
 	retainedMessageTokenBudget?: number;
+	/**
+	 * Transcript only: the timestamp (identity) of the draft `advisor.syncEnd` replaced and the
+	 * live session is rewriting now. It draws folded before its rewrite reaches the branch (see
+	 * {@link ReplacedDraftMarker}).
+	 */
+	revisingDraftTimestamp?: number;
 }
 
 /**
@@ -293,6 +301,11 @@ export interface TranscriptSessionContextOptions extends Pick<BuildSessionContex
  */
 export interface StrippedToolCallsMarker {
 	strippedToolCalls?: number;
+}
+
+/** Transcript-only marker: this assistant message is a `replaced_draft` entry's draft, drawn folded. */
+export interface ReplacedDraftMarker {
+	replacedDraft?: true;
 }
 
 /**
@@ -667,6 +680,12 @@ export function buildBranchContext(
 			}
 			const message = customMessageEntryMessage(entry);
 			if (message) pushMessage(message);
+		} else if (entry.type === "replaced_draft") {
+			pushMessage(
+				options?.transcript
+					? ({ ...entry.message, replacedDraft: true } as AgentMessage & ReplacedDraftMarker)
+					: entry.message,
+			);
 		} else if (
 			options?.transcript &&
 			entry.type === "custom" &&
@@ -1061,6 +1080,26 @@ export function buildBranchContext(
 		}
 	}
 
+	// A replaced draft folds once a later complete reply in the same turn (before your next
+	// message, a `/skill:` request included) replaces it, or while the live session rewrites it.
+	// A branch ending before the rewrite, or on a rewrite that never completed (interrupted,
+	// failed), shows it as the reply it was, even if replies to later messages follow.
+	if (options?.transcript) {
+		let laterReply = false;
+		for (let i = messages.length - 1; i >= 0; i--) {
+			const message = messages[i] as AgentMessage & ReplacedDraftMarker;
+			if (isUserAuthoredMessage(message)) {
+				laterReply = false;
+				continue;
+			}
+			if (message.role !== "assistant") continue;
+			if (message.replacedDraft && !laterReply && message.timestamp !== options.revisingDraftTimestamp) {
+				const { replacedDraft: _folded, ...reply } = message;
+				messages[i] = reply;
+			}
+			if (isCompleteReply(message)) laterReply = true;
+		}
+	}
 	return {
 		messages:
 			options?.transcript && options.diagnosticTranscript ? messages.map(diagnosticTranscriptMessage) : messages,

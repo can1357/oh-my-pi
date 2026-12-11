@@ -10,6 +10,7 @@ import type {
 	AdvisorConfig,
 	AdvisorConfigScope,
 	AdvisorSyncBacklog,
+	AdvisorSyncEnd,
 	WatchdogConfigDoc,
 } from "../../../advisor/advisor-config-types";
 
@@ -62,6 +63,10 @@ export interface AdvisorConfigDeps {
 	readonly availableToolNames: readonly string[];
 	/** The global catch-up policy advisors inherit. */
 	readonly syncBacklog?: AdvisorSyncBacklog;
+	/** The global final-reply review policy advisors inherit. */
+	readonly syncEnd?: AdvisorSyncEnd;
+	/** The global capped-sync wait, in ms, advisors inherit. */
+	readonly syncTimeoutMs?: number;
 	/** The advisor-role model a seeded or unset advisor uses (`provider/id`). */
 	readonly defaultModelLabel?: string;
 }
@@ -102,7 +107,14 @@ export function formatReviewCadence(advisor: AdvisorConfig): string {
 export function describeSyncBacklogMode(mode: AdvisorSyncBacklog): string {
 	if (mode === "off") return "Never wait for this advisor's backlog.";
 	if (mode === "strict") return "Wait for all of this advisor's scheduled reviews; no wall-clock cap.";
-	return `Wait until fewer than ${mode} scheduled reviews remain (30s cap).`;
+	return `Wait until fewer than ${mode} scheduled reviews remain (sync timeout cap).`;
+}
+
+/** What one explicit final-reply review policy does. */
+export function describeSyncEndMode(mode: AdvisorSyncEnd): string {
+	if (mode === "off") return "Never hold the final reply for this advisor.";
+	if (mode === "strict") return "Hold the final reply until this advisor's review ends; no wall-clock cap.";
+	return "Hold the final reply for this advisor's review, up to the sync timeout.";
 }
 
 /** `1234567` → `1.2M`, `200000` → `200k`, `8192` → `8.2k`. */

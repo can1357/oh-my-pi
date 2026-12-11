@@ -326,7 +326,7 @@ export function defaultConvertToLlm(messages: AgentMessage[]): Message[] {
  * kept out of context, ...).
  */
 export function getMessageFromEntry(entry: SessionEntry): AgentMessage | undefined {
-	if (entry.type === "message") {
+	if (entry.type === "message" || entry.type === "replaced_draft") {
 		return entry.message;
 	}
 	if (entry.type === "custom_message" && !entry.excludeFromContext) {

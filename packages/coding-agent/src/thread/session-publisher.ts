@@ -607,6 +607,7 @@ export class SessionPublisher {
 					: sources.toolNames.filter(name => session.hasBuiltInTool(name)),
 			pendingToolResults: toWireData([...session.agent.getPendingToolResults()]),
 			runToolCallIds: [...session.runToolCallIds],
+			revisingDraftTimestamp: session.revisingDraftTimestamp,
 			systemPrompt: previous && reuse("systemPrompt") ? previous.systemPrompt : [...sources.systemPrompt],
 			activeRepoRoot: session.activeRepoRoot,
 			skills: previous && reuse("skills") ? previous.skills : toWireData([...session.skills]),

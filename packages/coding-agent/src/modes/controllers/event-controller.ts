@@ -29,6 +29,7 @@ import {
 	resolveAbortLabel,
 	USER_INTERRUPT_LABEL,
 } from "../../session/messages";
+import type { SyncEndPhase, SyncEndUpdate } from "../../session/sync-end-gate";
 import { detectCacheInvalidation } from "../../session/transcript/cache-invalidation-marker";
 import { assistantMessageLinkTargets, refreshAssistantMessageLinkTargets } from "../../session/transcript/link-targets";
 import {
@@ -117,6 +118,8 @@ export interface ParkedAnchors {
 	/** Read calls retained in the prefix, including reads whose group is deferred until the result. */
 	readonly readArgs: Map<string, Record<string, unknown>>;
 	readonly readAssistants: Map<string, AssistantView>;
+	/** Folded `advisor.syncEnd` drafts retained in the prefix, by draft timestamp: a failed rewrite unfolds them. */
+	readonly foldedDrafts: ReadonlyMap<number, AssistantView>;
 }
 
 /** A compaction working row: `maintenance` for a foreground `/compact`, `compaction` for auto-compaction. */
@@ -280,6 +283,13 @@ function workingIntentLabel(intent: unknown): string | undefined {
 
 /** Ids per kind the awaiting working row lists before collapsing the rest to `+N`. */
 const ASYNC_WAIT_LISTED_IDS = 3;
+
+/** The working row's label while `advisor.syncEnd` holds a reply: written, reviewed, or rewritten. */
+const SYNC_END_LABELS: Record<SyncEndPhase, string> = {
+	writing: "Writing reply…",
+	reviewing: "Reviewing reply…",
+	revising: "Revising reply…",
+};
 
 function describeWaitedIds(ids: readonly string[], noun: string): string | undefined {
 	if (ids.length === 0) return undefined;
@@ -529,6 +539,20 @@ export class EventController {
 	 * last loop's normal yield.
 	 */
 	#stoppedWaiting = false;
+	/**
+	 * The {@link SYNC_END_LABELS} label on the working row, until the phase ends, a tool intent takes the
+	 * row, or the run ends. It outranks the {@link #waitPhase} labels: an `advisor.syncEnd` hold names its
+	 * own review, and a backlog wait parked beside it shows once the phase ends.
+	 */
+	#syncEndLabel: string | undefined;
+	/**
+	 * Folded rows of drafts rewrites replaced, by draft timestamp (its identity from stream start on):
+	 * drawn live or by a transcript rebuild during the rewrite. A rewrite that never completes replays
+	 * the draft's events, and they show it in that row.
+	 */
+	readonly #foldedDrafts = new Map<number, AssistantView>();
+	/** A folded draft shown as written again: the draft's replayed events finish this row instead of a new one. */
+	#restoredDraft: AssistantView | undefined;
 	/** Ends the main session's run subscriptions ({@link #trackMainRun}). */
 	#unwatchMainRun: (() => void) | undefined;
 	/** {@link #retryPending} for the main session's run, whatever session the view shows. */
@@ -1234,9 +1258,48 @@ export class EventController {
 
 	#setWorkingToolIntent(toolCallId: string | undefined, intent: string | undefined): void {
 		this.#workingIntentCallId = toolCallId;
-		if (intent === this.#workingIntent) return;
+		// A sync-end label names no call: the call's intent replaces it even when unchanged.
+		if (intent === this.#workingIntent && this.#syncEndLabel === undefined) return;
 		this.#workingIntent = intent;
-		if (!this.ctx.session.isAborting && this.#waitPhase === undefined) this.ctx.setWorkingMessage(intent);
+		if (!this.ctx.session.isAborting && this.#waitPhase === undefined) {
+			this.#syncEndLabel = undefined;
+			this.ctx.setWorkingMessage(intent);
+		}
+	}
+
+	/** Put a sync-end label on the working row, or (undefined) give the row its wait or default label back. */
+	#setSyncEndLabel(label: string | undefined): void {
+		if (label === this.#syncEndLabel) return;
+		const labelled = this.#syncEndLabel !== undefined;
+		this.#syncEndLabel = label;
+		if (label !== undefined) this.ctx.setWorkingMessage(label);
+		else if (labelled && this.#waitPhase !== undefined) this.restoreWaitLabel();
+		else if (labelled) this.ctx.setWorkingMessage();
+	}
+
+	/**
+	 * `advisor.syncEnd` changed what the main session holds: the working row names the phase,
+	 * and a draft a rewrite replaced draws folded ahead of the advisor note that follows it.
+	 */
+	#onSyncEnd(update: SyncEndUpdate): void {
+		// The working row and transcript show the viewed session; the gate is the main session's.
+		if (this.ctx.viewSession !== this.ctx.session) return;
+		this.#setSyncEndLabel(update.phase ? SYNC_END_LABELS[update.phase] : undefined);
+		const draft = update.replacedDraft;
+		if (!draft) return;
+		void this.runSerialized(async () => {
+			if (this.ctx.viewSession !== this.ctx.session) return;
+			// The draft is the reply its request produced: its row takes the place of that request's.
+			this.#dropStalePendingReply();
+			const view = this.ctx.presentAssistant(draft, { replacedDraft: true });
+			view.finalized.set(true);
+			this.noteFoldedDraft(draft, view);
+		}).catch(err => logger.warn("replaced draft presentation failed", { error: String(err) }));
+	}
+
+	/** The transcript drew `draft`, a draft a rewrite replaced, folded as `view` (live, or rebuilt during the rewrite). */
+	noteFoldedDraft(draft: AssistantMessage, view: AssistantView): void {
+		this.#foldedDrafts.set(draft.timestamp, view);
 	}
 
 	/**
@@ -1306,9 +1369,12 @@ export class EventController {
 		const unsubscribeRunState = session.subscribeRunState(state => {
 			if (state === "idle") this.#watchMainRunClose();
 		});
+		// The `advisor.syncEnd` gate is the main session's too; its updates reach no event subscriber.
+		const unsubscribeSyncEnd = session.onSyncEnd(update => this.#onSyncEnd(update));
 		this.#unwatchMainRun = () => {
 			unsubscribeEvents();
 			unsubscribeRunState();
+			unsubscribeSyncEnd();
 		};
 	}
 
@@ -1503,6 +1569,10 @@ export class EventController {
 		this.#heldMainStatus = undefined;
 		this.#viewRunning = viewRunning;
 		this.#viewCompacting = other && target.isCompacting;
+		// The `advisor.syncEnd` label is main's: it leaves with main's view and comes back with it,
+		// read from the gate (its updates were not followed while another session was shown).
+		const phase = other ? undefined : this.ctx.session.syncEndPhase;
+		this.#syncEndLabel = phase ? SYNC_END_LABELS[phase] : undefined;
 		this.#syncTerminalProgress();
 	}
 
@@ -1737,6 +1807,8 @@ export class EventController {
 		this.#pendingMessageUpdate = undefined;
 		this.#pendingMessageRestart = false;
 		this.#dispatchGeneration++;
+		this.#foldedDrafts.clear();
+		this.#restoredDraft = undefined;
 		// The transcript is rebuilt for the new view; the old pending reply goes with it.
 		this.#pendingReply = undefined;
 		this.#resetReadGroup();
@@ -1924,8 +1996,11 @@ export class EventController {
 		this.#orphanedToolCompletions.clear();
 		this.#postToolAssistantComponents.clear();
 		this.#toolReplyBlocks.clear();
-		// A new loop must not inherit a tool intent or a wait label.
-		if (this.#workingIntentCallId !== undefined || this.#waitPhase !== undefined) this.ctx.setWorkingMessage();
+		// A new loop must not inherit a tool intent or a wait label; an `advisor.syncEnd` rewrite keeps its own.
+		if (this.#workingIntentCallId !== undefined || this.#waitPhase !== undefined) {
+			if (this.#syncEndLabel === undefined) this.ctx.setWorkingMessage();
+			else this.ctx.setWorkingMessage(this.#syncEndLabel);
+		}
 		this.#waitPhase = undefined;
 		this.#resetToolIntents();
 		this.#readToolCallArgs.clear();
@@ -2094,15 +2169,26 @@ export class EventController {
 			this.#sealOrphanedToolCards(event.message.content.length === 0);
 			this.#lastVisibleBlockCount = 0;
 			this.#streamedToolCallIdByIndex.clear();
-			const view = this.#pendingReply ?? this.ctx.presentAssistant();
-			this.#pendingReply = undefined;
-			// A reply restored mid-stream (focus) finds its request still live.
-			if (!view.request.peek()) {
-				const live = this.ctx.viewSession.requests.live;
-				if (live && live.endedAt === undefined) view.request.set(live);
+			// A draft whose rewrite never completed replays its own events: its folded row (drawn live, or by
+			// a rebuild of any session's transcript) turns back into the reply and already holds all of it.
+			const restored = this.#foldedDrafts.get(event.message.timestamp);
+			if (restored) {
+				this.#foldedDrafts.delete(event.message.timestamp);
+				restored.replacedDraft.set(false);
+				this.#restoredDraft = restored;
+			}
+			const view = restored ?? this.#pendingReply ?? this.ctx.presentAssistant();
+			if (!restored) {
+				this.#pendingReply = undefined;
+				// A reply restored mid-stream (focus) finds its request still live.
+				if (!view.request.peek()) {
+					const live = this.ctx.viewSession.requests.live;
+					if (live && live.endedAt === undefined) view.request.set(live);
+				}
 			}
 			this.ctx.streaming = view;
 			this.ctx.streamingMessage = event.message;
+			if (restored) return;
 			const timeline = splitAssistantMessageToolTimeline(event.message);
 			this.#streamingReveal.begin(view, timeline.beforeTools, timeline.hasToolCalls);
 		}
@@ -2360,6 +2446,10 @@ export class EventController {
 		const turnUsage = this.#turnUsage;
 		this.#turnUsage = new TurnUsageTally();
 		this.#streamBlocks = new Set();
+		const foldedDrafts = new Map<number, AssistantView>();
+		for (const [timestamp, view] of this.#foldedDrafts) {
+			if (!transientBlocks.has(view.block)) foldedDrafts.set(timestamp, view);
+		}
 		return {
 			todo,
 			turnStartedAt: this.#turnStartedAt,
@@ -2368,6 +2458,7 @@ export class EventController {
 			transientBlocks,
 			readArgs,
 			readAssistants,
+			foldedDrafts,
 		};
 	}
 
@@ -2382,6 +2473,8 @@ export class EventController {
 			this.inheritTurnStart(anchors.turnStartedAt);
 			this.#readToolCallArgs = anchors.readArgs;
 			this.#readToolCallAssistantComponents = anchors.readAssistants;
+			// A kept folded row is not replayed, so nothing registers it again; its run may still unfold it.
+			for (const [timestamp, view] of anchors.foldedDrafts) this.#foldedDrafts.set(timestamp, view);
 		} else {
 			anchors.todo?.seal();
 		}
@@ -2532,6 +2625,8 @@ export class EventController {
 		if (!this.#vocalizedMessageUpdates.delete(event)) {
 			this.#vocalizeDelta(event);
 		}
+		// A restored draft's replayed deltas: its row already shows the reply they build.
+		if (this.#restoredDraft !== undefined && this.ctx.streaming === this.#restoredDraft) return;
 		if (event.assistantMessageEvent?.type === "start") {
 			await this.#restartAssistantStream(event.message);
 		}
@@ -2720,6 +2815,10 @@ export class EventController {
 	}
 
 	async #handleMessageEnd(event: Extract<AgentSessionEvent, { type: "message_end" }>): Promise<void> {
+		// A restored draft's replayed end finishes its row like any reply's.
+		if (this.#restoredDraft !== undefined && this.ctx.streaming === this.#restoredDraft) {
+			this.#restoredDraft = undefined;
+		}
 		if (event.message.role === "toolResult") this.#uncommittedToolResults.delete(event.message.toolCallId);
 		// The persistence slot exists before message_end notification, unlike
 		// tool_execution_end. Resolve HUD identity only after canonical append.
@@ -3377,13 +3476,17 @@ export class EventController {
 	 * loops) gets no wait label.
 	 */
 	restoreWaitLabel(): void {
-		if (this.#waitPhase === "async") this.showAsyncWait();
+		if (this.#syncEndLabel !== undefined && !this.ctx.session.isAborting) {
+			this.ctx.ensureWorkingRow();
+			this.ctx.setWorkingMessage(this.#syncEndLabel);
+		} else if (this.#waitPhase === "async") this.showAsyncWait();
 		else if (this.#waitPhase === "advisor") this.#showAdvisorWaitLabel();
 	}
 
+	/** The advisor wait's row; an `advisor.syncEnd` phase names its own review instead while it lasts. */
 	#showAdvisorWaitLabel(): void {
 		this.ctx.ensureWorkingRow();
-		this.ctx.setWorkingMessage(this.#advisorWaitLabel);
+		this.ctx.setWorkingMessage(this.#syncEndLabel ?? this.#advisorWaitLabel);
 	}
 
 	/** The loop is parked until its advisors catch up: the row names that wait, not the last work. */
@@ -3404,16 +3507,17 @@ export class EventController {
 	 */
 	restoreAdvisorWait(): void {
 		const session = this.ctx.session;
+		if (this.ctx.viewSession !== session) return;
 		const advisors = session.advisorCatchup;
-		if (this.ctx.viewSession !== session || advisors === undefined) return;
-		this.#showAdvisorWait(advisors);
+		if (advisors !== undefined) this.#showAdvisorWait(advisors);
+		else if (this.#syncEndLabel !== undefined && !session.isAborting) this.ctx.setWorkingMessage(this.#syncEndLabel);
 	}
 
 	/** The review wait ended: the row names the last work again, or `Working…` after a final reply. */
 	#handleAdvisorCatchupEnd(): void {
 		if (this.#waitPhase !== "advisor") return;
 		this.#waitPhase = undefined;
-		if (!this.ctx.session.isAborting) this.ctx.setWorkingMessage(this.#workingIntent);
+		if (!this.ctx.session.isAborting) this.ctx.setWorkingMessage(this.#syncEndLabel ?? this.#workingIntent);
 	}
 
 	/**
@@ -3426,7 +3530,8 @@ export class EventController {
 		if (this.#workingIntent === undefined || this.#runningToolIntents.size > 0) return;
 		if (message.content.some(block => block.type === "toolCall")) return;
 		this.#resetToolIntents();
-		if (!this.ctx.session.isAborting && this.#waitPhase === undefined) this.ctx.setWorkingMessage();
+		if (!this.ctx.session.isAborting && this.#waitPhase === undefined && this.#syncEndLabel === undefined)
+			this.ctx.setWorkingMessage();
 	}
 
 	/** The main run is paused waiting only on outside sources, and the interrupt key would end that wait. */
@@ -3476,6 +3581,10 @@ export class EventController {
 		options?: { interrupted?: boolean; focusedWorkerEnd?: boolean },
 	): Promise<void> {
 		this.#waitPhase = undefined;
+		// The run's end ends any sync-end phase; the cleared row takes its default label back.
+		this.#syncEndLabel = undefined;
+		this.#foldedDrafts.clear();
+		this.#restoredDraft = undefined;
 		this.#syncTerminalProgress();
 		this.ctx.statusLine.markActivityEnd();
 		this.#lastAgentEndAt = Date.now();

@@ -3,7 +3,12 @@
  * settings-panel order; `config/all-settings.ts` registers every domain.
  */
 import { ADVISOR_SEVERITIES } from "../session/transcript/messages";
-import { ADVISOR_REVIEW_MODES, ADVISOR_SYNC_BACKLOG_MODES } from "./advisor-config-types";
+import {
+	ADVISOR_REVIEW_MODES,
+	ADVISOR_SYNC_BACKLOG_MODES,
+	ADVISOR_SYNC_END_MODES,
+	ADVISOR_SYNC_WAIT_CAP_MS,
+} from "./advisor-config-types";
 import { register } from "../config/registry";
 import { ADVISOR_DEFAULT_BUDGET_PER_UPDATE } from "./emission-guard";
 
@@ -34,7 +39,46 @@ export const cfgAdvisorSyncBacklog = register({
 		group: "Advisor",
 		label: "Advisor Sync Backlog",
 		description:
-			"Pause main agent until advisor backlog falls below threshold. Numeric values cap wait at 30 seconds; strict waits for all scheduled reviews without a wall-clock cap. Off disables catch-up delays. Abort, failure, and disposal release waits.",
+			"Pause main agent until advisor backlog falls below threshold. Numeric values cap wait at Advisor Sync Timeout; strict waits for all scheduled reviews without a wall-clock cap. Off disables catch-up delays. Abort, failure, and disposal release waits.",
+		condition: "advisorEnabled",
+	},
+});
+
+export const cfgAdvisorSyncTimeoutMs = register({
+	id: "advisor.syncTimeoutMs",
+	protocolDefault: ["rpc", "acp"],
+	type: "number",
+	default: ADVISOR_SYNC_WAIT_CAP_MS,
+	ui: {
+		tab: "model",
+		group: "Advisor",
+		label: "Advisor Sync Timeout",
+		description:
+			"Longest wait, in ms, of a capped advisor sync: Advisor Sync Backlog's numeric values and Advisor Sync End's on. Strict waits ignore it. A WATCHDOG.yml advisor's syncTimeoutMs overrides it. Accepts 1 to 2147483647; any other value uses the 30-second default.",
+		options: [
+			{ value: "5000", label: "5 seconds" },
+			{ value: "10000", label: "10 seconds" },
+			{ value: "30000", label: "30 seconds", description: "Default." },
+			{ value: "60000", label: "1 minute" },
+			{ value: "120000", label: "2 minutes" },
+			{ value: "300000", label: "5 minutes" },
+		],
+		condition: "advisorEnabled",
+	},
+});
+
+export const cfgAdvisorSyncEnd = register({
+	id: "advisor.syncEnd",
+	protocolDefault: ["rpc", "acp"],
+	type: "enum",
+	values: ADVISOR_SYNC_END_MODES,
+	default: "off",
+	ui: {
+		tab: "model",
+		group: "Advisor",
+		label: "Advisor Sync End",
+		description:
+			"Hold the final reply until advisors review it; a note at or above Advisor Continue Severity gets one rewrite before you see the reply. On caps the wait at Advisor Sync Timeout; strict waits for every review without a wall-clock cap. Off shows replies as written. Abort, new input, failure, and disposal release the reply.",
 		condition: "advisorEnabled",
 	},
 });

@@ -341,6 +341,11 @@ export interface AgentViewSession extends AgentSessionHandle {
 	readonly isTtsrAbortPending: boolean;
 	/** Whether input is queued that an interrupt would act on. */
 	readonly hasInterruptibleInput: boolean;
+	/**
+	 * The assistant message still streaming, as the session's listeners have seen it: null while
+	 * `advisor.syncEnd` holds it. A view rebuilt mid-stream restores this, never `agent.state.streamMessage`.
+	 */
+	readonly shownStreamMessage: AgentMessage | null;
 	/** Tool execution updates of tools still running, for mid-tool attach. */
 	activeToolExecutionUpdates(): readonly ToolExecutionUpdateEvent[];
 	/** Await persistence of messages already emitted. */

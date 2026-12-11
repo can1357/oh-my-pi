@@ -4,6 +4,8 @@
 
 ### Added
 
+- `advisor.syncEnd` (and per-advisor `syncEnd` in `WATCHDOG.yml`) holds the final reply until advisors review it; a note at or above `advisor.continueSeverity` gets one rewrite before you see the reply, and the draft folds to "Draft replaced after review" ([#21814](https://github.com/can1357/oh-my-pi/pull/21814) by [@codyw912](https://github.com/codyw912))
+- `advisor.syncTimeoutMs` (and per-advisor `syncTimeoutMs`) sets how long capped advisor syncs wait, previously a fixed 30 seconds ([#21814](https://github.com/can1357/oh-my-pi/pull/21814) by [@codyw912](https://github.com/codyw912))
 - `omp -p --output-schema <json|path>` ends a headless run with a `yield` shaped by your schema, also under `--no-tools`: text mode prints only the JSON, the mode is `strict` unless you pass `--output-schema-mode permissive`, and a run without a valid result exits 4 ([#22397](https://github.com/can1357/oh-my-pi/pull/22397) by [@Dangerboi](https://github.com/Dangerboi))
 - Escape on a turn that has not produced any output yet (no text, reasoning, or tool call) withdraws it and returns the prompt to the editor, instead of leaving an empty interrupted turn
 - Large `read` tool results on Google AI Ultra Gemini 4 Carbon now render as snapcompact frames on the direct Google Interactions endpoint when `snapcompact.toolResults` is on ([#22401](https://github.com/can1357/oh-my-pi/pull/22401) by [@will-bogusz](https://github.com/will-bogusz))

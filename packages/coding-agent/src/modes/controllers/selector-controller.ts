@@ -184,7 +184,7 @@ import {
 	usageDashboardView,
 } from "./selector-views";
 
-import { cfgAdvisorSyncBacklog } from "../../advisor/settings";
+import { cfgAdvisorSyncBacklog, cfgAdvisorSyncEnd, cfgAdvisorSyncTimeoutMs } from "../../advisor/settings";
 import { cfgBranchSummaryEnabled } from "../../session/context-settings";
 import { cfgCycleOrder, cfgDisabledProviders, cfgModelRoleStorage } from "../../config/model-settings";
 import { cfgDefaultThinkingLevel, cfgRetryFallbackChains, cfgSessionWorktreeScope } from "../../session/settings";
@@ -698,6 +698,8 @@ export class SelectorController {
 				scopedModels: this.ctx.session.scopedModels,
 				availableToolNames: this.ctx.session.getAdvisorAvailableToolNames(),
 				syncBacklog: cfgAdvisorSyncBacklog.get(this.ctx.settings),
+				syncEnd: cfgAdvisorSyncEnd.get(this.ctx.settings),
+				syncTimeoutMs: cfgAdvisorSyncTimeoutMs.get(this.ctx.settings),
 				defaultModelLabel: defaultAdvisorModel
 					? `${defaultAdvisorModel.provider}/${defaultAdvisorModel.id}`
 					: undefined,

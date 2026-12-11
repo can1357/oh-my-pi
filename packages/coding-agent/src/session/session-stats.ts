@@ -60,6 +60,7 @@ function correctedPromptTokens(assistant: AssistantMessage): number {
 function isUsageWindowBoundary(entry: SessionEntry): boolean {
 	return (
 		entry.type === "message" ||
+		entry.type === "replaced_draft" ||
 		entry.type === "custom_message" ||
 		entry.type === "branch_summary" ||
 		entry.type === "compaction" ||

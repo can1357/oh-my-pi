@@ -3162,7 +3162,8 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			// =================================================================
 
 			case "get_messages": {
-				return success(id, "get_messages", { messages: session.messages });
+				// Model context, minus a reply `advisor.syncEnd` still holds for review.
+				return success(id, "get_messages", { messages: session.shownMessages });
 			}
 
 			case "get_messages_page": {

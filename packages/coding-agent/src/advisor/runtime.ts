@@ -325,7 +325,9 @@ export class AdvisorRuntime {
 	#promptInFlight: Promise<void> | undefined;
 	/** True while the drain awaits batch collection (context maintenance). */
 	#collecting = false;
-	/** Set by {@link supersede} for the batch collecting or in flight: it is held, not reviewed. */
+	/** True while the drain awaits the host's recovery of a failed batch (credential rotation, model fallback, cooldown). */
+	#recovering = false;
+	/** Set by {@link supersede} for the batch collecting, in flight, or recovering: it is held, not reviewed. */
 	#superseded = false;
 	#iterationAbort: AbortController | undefined;
 	#backlog = 0;
@@ -498,14 +500,16 @@ export class AdvisorRuntime {
 
 	/**
 	 * Cancel every review of the work captured so far that has not judged it:
-	 * queued, collecting, or in flight (its advisor turn is aborted and rolled
-	 * back, so it emits nothing). `keepInFlight` spares the review in flight —
-	 * the one whose verdict is being delivered. Cancelled deltas return to held,
-	 * so the next dispatching boundary reviews them together with newer work.
-	 * Returns whether a review was cancelled.
+	 * queued, collecting, in flight (its advisor turn is aborted and rolled
+	 * back, so it emits nothing), or failed and awaiting recovery (the recovery
+	 * wait is abandoned and the batch is not retried). `keepInFlight` spares the
+	 * review in flight — the one whose verdict is being delivered. Cancelled
+	 * deltas return to held, so the next dispatching boundary reviews them
+	 * together with newer work. Returns whether a review was cancelled.
 	 */
 	supersede(keepInFlight = false): boolean {
-		const inFlight = !keepInFlight && (this.#collecting || this.#promptInFlight !== undefined);
+		const recovering = !keepInFlight && this.#recovering;
+		const inFlight = recovering || (!keepInFlight && (this.#collecting || this.#promptInFlight !== undefined));
 		if (!inFlight && this.#pending.length === 0) return false;
 		this.#backlog = Math.max(0, this.#backlog - this.#pending.reduce((sum, delta) => sum + delta.turns, 0));
 		this.#held = [
@@ -519,21 +523,38 @@ export class AdvisorRuntime {
 				this.agent.abort("advisor review superseded");
 			} catch {}
 		}
+		if (recovering) this.#iterationAbort?.abort("advisor review superseded");
 		this.#notifyWaiters();
 		return true;
 	}
 
-	/** Hold a superseded batch ahead of everything captured after it. */
+	/**
+	 * Hold a superseded batch ahead of everything captured after it. A dispatch
+	 * that already queued a review after the supersede (`advisor.syncEnd` folding
+	 * the backlog into its final-reply review) takes the batch at its front
+	 * instead, so that review covers the cancelled work rather than leaving it held.
+	 */
 	#holdSuperseded(text: string, rawMessages: AgentMessage[], turns: number, wip: boolean): void {
 		this.#superseded = false;
 		this.#backlog = Math.max(0, this.#backlog - turns);
-		this.#held.unshift({
-			text,
-			rawMessages: rawMessages.map(message => ({ ...message })),
-			renderRevision: this.#renderRevision,
-			turns: 1,
-			wip,
-		});
+		const detached = rawMessages.map(message => ({ ...message }));
+		const next = this.#pending[0];
+		if (next && !next.overflowRecovery) {
+			this.#pending[0] = {
+				...next,
+				text: `${text}\n\n${next.text}`,
+				rawMessages: [...detached, ...next.rawMessages],
+				renderRevision: Math.min(this.#renderRevision, next.renderRevision),
+			};
+		} else {
+			this.#held.unshift({
+				text,
+				rawMessages: detached,
+				renderRevision: this.#renderRevision,
+				turns: 1,
+				wip,
+			});
+		}
 		this.#notifyWaiters();
 	}
 
@@ -1274,8 +1295,9 @@ export class AdvisorRuntime {
 					// finalTurns stays accurate for backlog accounting and their raw
 					// messages join the bounded re-render. On the initial round the
 					// popped batch stays bounded exactly as dispatched — later arrivals
-					// remain queued and ship as their own subsequent batch.
-					if (round > 0) {
+					// remain queued and ship as their own subsequent batch. A superseded
+					// batch is held, not reviewed: what arrived since stays queued too.
+					if (round > 0 && !this.#superseded) {
 						const lateItems = this.#pending.splice(0);
 						initial.push(...lateItems);
 						turns += lateItems.reduce((sum, b) => sum + b.turns, 0);
@@ -1318,6 +1340,12 @@ export class AdvisorRuntime {
 			// Overflow-recovery batches retry exactly the bounded batch that
 			// overflowed; pending updates stay queued behind them.
 			if (recoveringOverflow) break;
+
+			// A superseded batch is held, not reviewed: deltas queued after the
+			// supersede (the held final reply's review, under `advisor.syncEnd`) stay
+			// queued, so the drain sends them with the held batch folded in front
+			// instead of holding them with it.
+			if (this.#superseded) break;
 
 			// On the final round stop here — any late arrivals would ship without
 			// a subsequent maintainContext budget check. Leave them in #pending for
@@ -1629,6 +1657,7 @@ export class AdvisorRuntime {
 						try {
 							if (!this.#refusalModelsTried.has(refusalModel)) {
 								this.#refusalModelsTried.add(refusalModel);
+								this.#recovering = true;
 								refusalRecovered =
 									(await raceWithSignal(
 										Promise.resolve(this.host.onTurnError?.(err, failedMessages, iterationAbort.signal)),
@@ -1639,10 +1668,16 @@ export class AdvisorRuntime {
 							}
 						} catch (hookErr) {
 							logger.debug("advisor onTurnError hook failed after refusal", { err: String(hookErr) });
+						} finally {
+							this.#recovering = false;
 						}
 						if (this.#epoch !== epoch) continue;
 						if (this.#sessionTransitionPaused) {
 							this.#pending.unshift(...popped);
+							continue;
+						}
+						if (this.#superseded) {
+							this.#holdSuperseded(batchText, rawMessages, finalTurns, wip);
 							continue;
 						}
 						if (refusalRecovered) {
@@ -1670,6 +1705,7 @@ export class AdvisorRuntime {
 						continue;
 					}
 					let recovered = false;
+					this.#recovering = true;
 					try {
 						recovered =
 							(await raceWithSignal(
@@ -1678,9 +1714,16 @@ export class AdvisorRuntime {
 							)) === true;
 					} catch (hookErr) {
 						logger.debug("advisor onTurnError hook failed", { err: String(hookErr) });
+					} finally {
+						this.#recovering = false;
 					}
 					if (this.#sessionTransitionPaused) {
 						this.#pending.unshift(...popped);
+						continue;
+					}
+					// Superseded while recovering: the cancelled review is held, never retried.
+					if (this.#superseded && this.#epoch === epoch) {
+						this.#holdSuperseded(batchText, rawMessages, finalTurns, wip);
 						continue;
 					}
 					if (err instanceof AdvisorOutputQuarantinedError) {

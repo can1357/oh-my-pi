@@ -29,6 +29,9 @@
  *   request's first-token time, duration and request id.
  * - A reply that opens with an emoji reacts on the prompt before it: the
  *   emoji leaves the prose (`onReaction`).
+ * - A draft `advisor.syncEnd` replaced is one muted collapsible section,
+ *   "Draft replaced after review", its Markdown inside; it opens with the
+ *   transcript's expansion (`expandDraft`) or a native fold toggle.
  *
  * Terminal look: `omp.assistant` (`src/ui/styles/messages/assistant.ts`).
  */
@@ -170,7 +173,20 @@ export interface AssistantMessageModel {
 	readonly contentOffset?: number;
 	/** The session's fleet: names of its agents and jobs in the prose are live chips (`md` marks). */
 	readonly fleet?: FleetView;
+	/**
+	 * A draft `advisor.syncEnd` replaced before the user saw it (a `replaced_draft` entry): it folds to a
+	 * muted "Draft replaced after review" section with the draft inside. Turning false draws the reply
+	 * it was (its rewrite never completed).
+	 */
+	readonly replacedDraft?: Reactive<boolean>;
+	/** Open a {@link replacedDraft}'s section (the transcript's expansion toggle); a native fold toggle overrides it. */
+	readonly expandDraft?: Reactive<boolean>;
 }
+
+/** The folded line of a draft `advisor.syncEnd` replaced before the user saw it. */
+const REPLACED_DRAFT_LABEL = "Draft replaced after review";
+/** The node key of a replaced draft's section. */
+const REPLACED_DRAFT_SLOT = "replaced";
 
 /** Renderers that threw once: reported once, then their input is drawn. */
 const failedTextRenderers = new WeakSet<AssistantTextRenderer>();
@@ -247,7 +263,9 @@ type Part =
 	  }
 	| { kind: "image"; image: ImageContent; tool: boolean; path?: string }
 	| { kind: "reads"; media: ReadonlyMap<string, ToolResultMedia> }
-	| { kind: "error"; error: ErrorPart };
+	| { kind: "error"; error: ErrorPart }
+	/** A draft `advisor.syncEnd` replaced: one folded line, the draft behind it. */
+	| { kind: "replaced"; draft: string; collapsed: boolean };
 
 /** The turn-ending error part. */
 type ErrorPart =
@@ -334,6 +352,8 @@ export function AssistantMessageBlock(props: { model: AssistantMessageModel }): 
 	const clocks = new Map<number, ThinkingClock>();
 	/** Thinking sections a native terminal folded or opened, by content index. */
 	const toggled = signal<ReadonlyMap<number, boolean>>(new Map());
+	/** A replaced draft's section as a native terminal folded or opened it. */
+	const draftToggled = signal<boolean | undefined>(undefined);
 	const flag = (value: Reactive<boolean> | undefined, fallback: boolean): boolean =>
 		value === undefined ? fallback : read(value);
 
@@ -396,6 +416,21 @@ export function AssistantMessageBlock(props: { model: AssistantMessageModel }): 
 		const { answer, displayed } = current;
 		const obfuscator = model.obfuscator?.();
 		const wireRefs = model.wireRefs?.();
+		if (flag(model.replacedDraft, false)) {
+			const draft = displayed.content
+				.flatMap(block =>
+					block.type === "text" && hasVisibleText(block)
+						? [providerDisplayText(block.text.trim(), obfuscator, false, wireRefs)]
+						: [],
+				)
+				.join("\n\n");
+			out.set(REPLACED_DRAFT_SLOT, {
+				kind: "replaced",
+				draft,
+				collapsed: draftToggled() ?? !flag(model.expandDraft, false),
+			});
+			return out;
+		}
 		const finalized = flag(model.finalized, false);
 		const live = !finalized && flag(model.transient, false);
 		const hide = flag(model.hideThinking, false);
@@ -672,6 +707,10 @@ export function AssistantMessageBlock(props: { model: AssistantMessageModel }): 
 				} else model.onAction?.(act);
 			}}
 			onToggle={(collapsed, event) => {
+				if (event.key === REPLACED_DRAFT_SLOT) {
+					draftToggled.set(collapsed);
+					return;
+				}
 				if (event.key === "request") {
 					requestFold.toggle(collapsed);
 					return;
@@ -1017,6 +1056,24 @@ function ReplyPart(props: {
 				}}
 				term={{ tool: initial.tool, mime: initial.image.mimeType }}
 			/>
+		);
+	}
+	if (kind === "replaced") {
+		const replaced = (): Extract<Part, { kind: "replaced" }> | undefined => {
+			const part = props.part();
+			return part?.kind === "replaced" ? part : undefined;
+		};
+		return (
+			<section
+				key={slot}
+				role="omp.assistant.replaced"
+				head={[{ t: REPLACED_DRAFT_LABEL, s: "muted" }]}
+				collapsible
+				collapsed={() => replaced()?.collapsed ?? true}
+				term={{ note: REPLACED_DRAFT_LABEL, glyph: "tool.edit" }}
+			>
+				<md key="body" text={() => replaced()?.draft ?? ""} tone="muted" />
+			</section>
 		);
 	}
 	if (kind === "error") return <ErrorPartNode part={props.part} />;

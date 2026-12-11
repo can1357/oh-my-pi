@@ -1132,14 +1132,16 @@
         </button>`;
       }
 
-      function renderEntry(entry, sctx) {
+      /** `folded`: a replaced draft whose rewrite follows on the shown path draws as one expandable line. */
+      function renderEntry(entry, sctx, folded) {
         const ts = formatTimestamp(entry.timestamp);
         const tsHtml = ts ? `<div class="message-timestamp">${ts}</div>` : '';
         const entryId = `${sctx.idPrefix}${entry.id}`;
         // Share links target main-session entries only; overlays skip them.
         const copyBtnHtml = sctx.prefix === '' ? renderCopyLinkButton(entry.id) : '';
 
-        if (entry.type === 'message') {
+        // A replaced draft is the assistant reply it was; it folds only once its rewrite follows.
+        if (entry.type === 'message' || entry.type === 'replaced_draft') {
           const msg = entry.message;
 
           if (msg.role === 'user') {
@@ -1179,7 +1181,10 @@
           }
 
           if (msg.role === 'assistant') {
-            let html = `<div class="assistant-message" id="${entryId}">${copyBtnHtml}${tsHtml}`;
+            const foldedDraft = entry.type === 'replaced_draft' && folded;
+            let html = foldedDraft
+              ? `<div class="assistant-message replaced-draft" id="${entryId}">${copyBtnHtml}${tsHtml}<div class="replaced-draft-label" onclick="this.parentElement.classList.toggle('expanded')">Draft replaced after review</div><div class="replaced-draft-content">`
+              : `<div class="assistant-message" id="${entryId}">${copyBtnHtml}${tsHtml}`;
 
             // Walk message.content once. Do not bucket blocks by type.
             for (let blockIndex = 0; blockIndex < msg.content.length; blockIndex++) {
@@ -1211,6 +1216,7 @@
             } else if (msg.stopReason === 'error') {
               html += `<div class="error-text">Error: ${escapeHtml(msg.errorMessage || 'Unknown error')}</div>`;
             }
+            if (foldedDraft) html += '</div>';
 
             html += '</div>';
             return html;
@@ -1303,7 +1309,8 @@
         const models = new Set();
 
         for (const entry of entryList) {
-          if (entry.type === 'message') {
+          // A replaced draft was a billed assistant request like any reply.
+          if (entry.type === 'message' || entry.type === 'replaced_draft') {
             const msg = entry.message;
             if (msg.role === 'user') userMessages++;
             if (msg.role === 'developer') developerMessages++;
@@ -1401,13 +1408,14 @@
       // Cache for rendered entry DOM nodes
       const entryCache = new Map();
 
-      function renderEntryToNode(entry, sctx) {
-        if (entryCache.has(entry.id)) {
-          return entryCache.get(entry.id).cloneNode(true);
+      function renderEntryToNode(entry, sctx, folded) {
+        const cacheKey = folded ? `${entry.id}:folded` : entry.id;
+        if (entryCache.has(cacheKey)) {
+          return entryCache.get(cacheKey).cloneNode(true);
         }
 
         // Render to HTML string, then parse to node
-        const html = renderEntry(entry, sctx);
+        const html = renderEntry(entry, sctx, folded);
         if (!html) return null;
 
         const template = document.createElement('template');
@@ -1416,7 +1424,7 @@
 
         // Cache the node
         if (node) {
-          entryCache.set(entry.id, node.cloneNode(true));
+          entryCache.set(cacheKey, node.cloneNode(true));
         }
         return node;
       }
@@ -1442,9 +1450,44 @@
         const messagesEl = document.getElementById('messages');
         const fragment = document.createDocumentFragment();
 
+        // A replaced draft folds once a later complete reply in the same turn (before the next user message, a
+        // `/skill:` request included) replaces it, as the session's transcript does. A path ending at the draft, or
+        // on a rewrite that never completed (interrupted, failed), shows it as the reply it was, even if replies to
+        // later messages follow.
+        const isCompleteReply = message =>
+          message.stopReason === 'stop' &&
+          Array.isArray(message.content) &&
+          !message.content.some(block => block.type === 'toolCall') &&
+          message.content.some(block => block.type === 'text' && block.text.trim().length > 0);
+        // Mirrors `isUserAuthoredMessage`: a user message, or a user-invoked `/skill:` or collab prompt.
+        const isUserAuthored = entry => {
+          const message = entry.type === 'message' ? entry.message : entry.type === 'custom_message' ? entry : null;
+          return (
+            message !== null &&
+            (message.role === 'user' ||
+              ((message.customType === 'skill-prompt' || message.customType === 'collab-prompt') &&
+                message.attribution === 'user'))
+          );
+        };
+        const foldedDrafts = new Set();
+        let laterReply = false;
+        for (let i = path.length - 1; i >= 0; i--) {
+          const entry = path[i];
+          if (isUserAuthored(entry)) {
+            laterReply = false;
+            continue;
+          }
+          if (entry.type === 'replaced_draft') {
+            if (laterReply) foldedDrafts.add(entry.id);
+          } else if (entry.type !== 'message' || entry.message.role !== 'assistant') {
+            continue;
+          }
+          if (isCompleteReply(entry.message)) laterReply = true;
+        }
+
         const renderContext = sessionContext;
         for (const entry of path) {
-          const node = renderEntryToNode(entry, sessionContext);
+          const node = renderEntryToNode(entry, sessionContext, foldedDrafts.has(entry.id));
           if (node) {
             fragment.appendChild(node);
           }

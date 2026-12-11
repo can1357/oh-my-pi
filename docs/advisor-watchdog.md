@@ -77,11 +77,13 @@ When no `WATCHDOG.yml` roster is present, the default advisor uses these setting
 - `advisor.reviewMode` — review cadence: `turn` (default) reviews every primary turn; `agent-end` reviews only final yields.
 - `advisor.reviewInterval` — review every Nth eligible update (default `1`). Skipped updates are captured as the primary saw them and sent with the next scheduled review.
 - `advisor.maxNotesPerUpdate` — maximum non-blocker advice notes accepted per advisor update (default `4`, range 1–32). Blockers are exempt.
-- `advisor.syncBacklog` — catch-up policy (default `off`); numeric thresholds are bounded, while `strict` waits without a wall-clock cap.
+- `advisor.syncBacklog` — catch-up policy (default `off`); numeric thresholds are bounded by `advisor.syncTimeoutMs`, while `strict` waits without a wall-clock cap.
+- `advisor.syncEnd` — hold the final reply for review before you see it (default `off`); `on` waits up to `advisor.syncTimeoutMs`, `strict` without a wall-clock cap. See [Reviewing the final reply](#reviewing-the-final-reply-with-advisorsyncend).
+- `advisor.syncTimeoutMs` — longest wait of a capped sync, in ms (default `30000`): numeric `syncBacklog` values and `syncEnd: on`.
 
 Edits to these settings apply to the running advisor at its next primary boundary without rebuilding it.
 
-Roster entries set their own cadence: an omitted `reviewMode` means `turn` and an omitted `reviewInterval` means `1`, regardless of the settings above. An omitted `syncBacklog` inherits `advisor.syncBacklog`, and an omitted `maxNotesPerUpdate` inherits the shared `WATCHDOG.yml` top-level value, then `advisor.maxNotesPerUpdate`. An explicit `syncBacklog: off` overrides a global `strict`.
+Roster entries set their own cadence: an omitted `reviewMode` means `turn` and an omitted `reviewInterval` means `1`, regardless of the settings above. An omitted `syncBacklog`, `syncEnd` or `syncTimeoutMs` inherits `advisor.syncBacklog`, `advisor.syncEnd` or `advisor.syncTimeoutMs`, and an omitted `maxNotesPerUpdate` inherits the shared `WATCHDOG.yml` top-level value, then `advisor.maxNotesPerUpdate`. An explicit `syncBacklog: off` overrides a global `strict`.
 
 Rebuilding advisors (saving `/advisor configure`, model-role or context changes) keeps updates the cadence skipped: each rebuilt advisor receives them with its next scheduled review.
 
@@ -214,14 +216,14 @@ On primary turn end:
 1. every advisor captures the primary delta; an advisor whose review is scheduled queues it together with any updates its cadence held since its last review
 2. the advisor drain loop starts or continues in the background
 3. each scheduled advisor resolves its own override or the global policy; unless it is `off`, the primary waits while that advisor's backlog is at or above its threshold
-4. bounded values cap the wait at 30 seconds; `strict` waits without a wall-clock cap
+4. bounded values cap the wait at the advisor's `syncTimeoutMs`, else `advisor.syncTimeoutMs` (30 seconds by default); `strict` waits without a wall-clock cap
 5. if the advisor catches up below the threshold, the primary continues immediately
 6. abort, failure, quota pause, session-transition pause, or disposal releases waiters; paused transitions also reject new waits
 
 Practical interpretation:
 
 - `off` favors maximum primary throughput.
-- `1` is the closest mode to synchronous review: after each queued advisor delta, the primary waits up to 30 seconds for backlog to return to zero.
+- `1` is the closest mode to synchronous review: after each queued advisor delta, the primary waits up to the sync timeout for backlog to return to zero.
 - `3` and `5` allow more advisor lag before the primary pauses.
 
 `strict` with an `agent-end` advisor provides synchronous final review: the primary reaches its final boundary, the advisor reviews the accumulated run, then the primary can finish. Notes delivered at that boundary merge into one message, ordered newest turn first, then severity (`blocker` → `concern` → `nit`). Notes about earlier turns carry a `turns_ago` attribute and a dim `T-N` transcript marker between severity and advisor name. The first merged delivery, then at most once every 50 primary turns, includes guidance that findings may be outdated or wrong and may be ignored.
@@ -241,6 +243,27 @@ advisors:
      reviewMode: agent-end
      syncBacklog: strict
 ```
+
+## Reviewing the final reply with `advisor.syncEnd`
+
+`advisor.syncEnd` makes the run's final reply wait for review before you see it. A `WATCHDOG.yml` entry may set its own `syncEnd`; `off` opts that advisor out.
+
+- `off` — replies show as written (default).
+- `on` — the reply waits for each participating advisor up to its sync timeout, counted from when the reply finished.
+- `strict` — the reply waits until each participating advisor finishes, with no wall-clock cap.
+
+While a reply could be the final one, the working row reads `Writing reply…`; while advisors review it, `Reviewing reply…`. Each participating advisor reviews the reply at once, whatever its cadence, as one review that also covers any review still queued or running. A side question such as `/btw` asked meanwhile is answered without the held reply.
+
+The reply is decided as soon as every participating advisor's wait ends. An advisor that opted out with `syncEnd: off` but uses `syncBacklog` may still hold the agent before it continues, but never keeps the reply hidden.
+
+The final reply's review emits no `advisor_catchup_start` event, so RPC clients get no event while it runs and see the reply once it is decided. An opted-out advisor's backlog wait still emits `advisor_catchup_start` and `advisor_catchup_end`, and the working row names that wait (`Waiting for review by …`) once `Reviewing reply…` ends.
+
+- A note at or above `advisor.continueSeverity` replaces the reply before you see it. The agent gets the notes and writes one standalone reply (`Revising reply…`), which is not reviewed again. The draft stays in the session and in the model's context, and the transcript folds it to "Draft replaced after review"; the tool expansion key (`Ctrl+O`) opens it. If the rewrite never completes (an interrupt, a provider error), the draft shows as written instead.
+- Otherwise the reply shows as written, and the notes follow as cards.
+
+Each advisor's deadline stands alone: a review still running when its own wait ends is cancelled, and nothing it says counts or wakes the agent later, including notes it sent before the wait ended. A review that fails is treated the same way, and it is not retried. Its updates go to the advisor's next review, not to a headless drain at shutdown. An interrupt, input you queue while the reply is under review, an advisor failure or quota pause, a session switch, or the run ending shows the reply as written. Plan mode, a headless drain, the run after an interrupt, and ACP clients that defer agent-started turns never hold a reply.
+
+In `/tree`, a branch that ends before the rewrite shows the draft as the reply it was; from the rewrite on it is folded.
 
 Advisor failures do not permanently stall the primary. The host first attempts its credential/fallback recovery. Retriable failures are attempted up to three times before that backlog is dropped; three dropped-backlog cycles halt the runtime until an explicit reset, and a permanent request rejection can halt it after one cycle.
 
@@ -376,6 +399,8 @@ Fields:
 - `advisors[].reviewMode`: optional cadence mode. `turn` (default) reviews every primary turn — every tool-call round, including `willContinue: true` tool-loop continuations; `agent-end` reviews only final yields where `willContinue` is not true, i.e. once per run.
 - `advisors[].reviewInterval`: optional positive safe integer (at most `9007199254740991`), default `1`. Reviews every Nth eligible update; skipped updates accumulate and are sent in the next scheduled review. For a review every Nth completed run, combine `reviewMode: agent-end` with this field. Deferred advice still becomes eligible for delivery at final boundaries even when cadence skips that review.
 - `advisors[].syncBacklog`: optional `off`, `1`, `3`, `5`, or `strict`. Numeric thresholds may be unquoted YAML numbers. Omitted → inherit the current global `advisor.syncBacklog`; explicit `off` always disables waiting for this advisor. The editor shows the effective policy and offers `inherit` to remove an override.
+- `advisors[].syncEnd`: optional `off`, `on`, or `strict`. Omitted → inherit `advisor.syncEnd`; explicit `off` keeps this advisor from holding the final reply.
+- `advisors[].syncTimeoutMs`: optional integer from 1 to 2147483647 (the longest timer delay, about 24.8 days). Omitted → inherit `advisor.syncTimeoutMs`; a global value outside that range uses the 30-second default. Caps this advisor's numeric `syncBacklog` waits and `syncEnd: on` waits.
 - `advisors[].scope`: optional `main`, `subagent`, or `all` (default `all`). Restricts which session kinds build this advisor: `main` attaches only to the top-level session, while `subagent` attaches only to advised spawned subagent sessions.
 - `advisors[].includeReasoning`: optional boolean, default `true`. When `false`, assistant `_thinking:_` blocks from the primary transcript are omitted from deltas sent to this advisor so reviews evaluate observable actions, tool I/O, and outputs without anchoring on the primary model's chain-of-thought.
 - `maxNotesPerUpdate` (top level or per advisor): accepted non-blocker notes per prompt update, default `4`. A per-advisor value overrides the top-level value, which overrides the `advisor.maxNotesPerUpdate` setting.

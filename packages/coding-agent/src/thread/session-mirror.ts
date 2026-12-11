@@ -34,13 +34,14 @@ import type { OverlayLayers, Settings } from "../config/settings";
 import type { ContextUsage } from "../extensibility/extensions/types";
 import type { Skill } from "../extensibility/skills";
 import type { GoalModeState } from "../goals/state";
-import type {
-	AgentModelChange,
-	AgentModelSelectionState,
-	AgentSessionAdvisorOverview,
-	AgentSessionHandle,
-	AgentViewToolSchema,
-	ToolExecutionUpdateEvent,
+import {
+	type AgentModelChange,
+	type AgentModelSelectionState,
+	type AgentSessionAdvisorOverview,
+	type AgentSessionHandle,
+	type AgentViewToolSchema,
+	isAgentViewSession,
+	type ToolExecutionUpdateEvent,
 } from "../session/agent-session-handle";
 import type { AgentSessionEvent, AgentSessionEventListener } from "../session/agent-session-events";
 import type {
@@ -283,6 +284,8 @@ export interface SessionViewState {
 	pendingToolResults: ToolResultMessage[];
 	/** Tool calls emitted by the current run (kept live by a mid-turn transcript rebuild). */
 	runToolCallIds: string[];
+	/** Timestamp of the draft `advisor.syncEnd` is rewriting now (a transcript rebuild keeps it folded). */
+	revisingDraftTimestamp: number | undefined;
 	systemPrompt: string[];
 	activeRepoRoot?: string;
 	skills: Skill[];
@@ -469,7 +472,9 @@ export const SESSION_STATE_READERS: {
 	ircWakesPending: session => session.ircWakesPending,
 	hasPendingWake: session => session.hasPendingWake,
 	isPaused: session => session.agent.isPaused,
-	streamMessage: session => toWireData(session.agent.state.streamMessage),
+	// A held `advisor.syncEnd` reply stays off the wire: the mirror seeds what the session's listeners saw.
+	streamMessage: session =>
+		toWireData(isAgentViewSession(session) ? session.shownStreamMessage : session.agent.state.streamMessage),
 	pendingToolCalls: session => [...session.agent.state.pendingToolCalls],
 	model: session => toWireData(session.model),
 	servingModel: session => toWireData(session.servingModel),

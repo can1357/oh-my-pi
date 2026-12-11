@@ -175,6 +175,11 @@ function getMessageFromEntry(entry: SessionEntry): AgentMessage | undefined {
 			}
 			return entry.message;
 
+		case "replaced_draft":
+			// A draft `advisor.syncEnd` replaced is still the assistant turn the model saw, and the
+			// advisor notes after it refer to it: the summary needs it.
+			return entry.message;
+
 		case "custom_message":
 			// A row kept out of context is not conversation: it must not use the summary's budget.
 			if (entry.excludeFromContext) return undefined;

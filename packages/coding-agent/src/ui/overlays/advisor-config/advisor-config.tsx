@@ -32,9 +32,13 @@ import type { TspPickerAction, TspPickerItem, TspPrefsProps, TspPrefsRow } from 
 import {
 	ADVISOR_REVIEW_MODES,
 	ADVISOR_SYNC_BACKLOG_MODES,
+	ADVISOR_SYNC_END_MODES,
+	ADVISOR_SYNC_TIMEOUT_MAX_MS,
+	ADVISOR_SYNC_WAIT_CAP_MS,
 	type AdvisorConfig,
 	type AdvisorConfigScope,
 	formatCompactQuota,
+	isAdvisorSyncTimeoutMs,
 	type WatchdogConfigDoc,
 } from "../../../advisor/advisor-config-types";
 import { getThinkingLevelMetadata, parseThinkingLevel } from "../../../thinking/levels";
@@ -57,6 +61,7 @@ import {
 	type AdvisorConfigDeps,
 	commitTools,
 	describeSyncBacklogMode,
+	describeSyncEndMode,
 	formatAdvisorTools,
 	formatCompactCount,
 	formatReviewCadence,
@@ -91,6 +96,8 @@ export interface AdvisorConfigOverlayProps {
 
 /** Choice value for "no per-advisor override"; matches no sync-backlog mode. */
 const SYNC_BACKLOG_INHERIT = "inherit";
+/** Choice value for "no per-advisor override"; matches no sync-end mode. */
+const SYNC_END_INHERIT = "inherit";
 /** The tools list's terminal-only "Done" row. */
 const TOOLS_DONE = "__done";
 /** Pages the browser's PgUp/PgDn move by. */
@@ -124,12 +131,14 @@ type Screen =
 	| { readonly k: "review-mode"; readonly index: number; readonly cursor: number }
 	| { readonly k: "review-interval"; readonly index: number; readonly line: LineState }
 	| { readonly k: "sync-backlog"; readonly index: number; readonly cursor: number }
+	| { readonly k: "sync-end"; readonly index: number; readonly cursor: number }
+	| { readonly k: "sync-timeout"; readonly index: number; readonly line: LineState }
 	| { readonly k: "tools"; readonly index: number; readonly selected: readonly string[]; readonly cursor: number }
 	| { readonly k: "instructions"; readonly index: number; readonly text: string; readonly cursor: number };
 
 type ListScreen = Extract<
 	Screen,
-	{ cursor: number; k: "list" | "detail" | "thinking" | "review-mode" | "sync-backlog" | "tools" }
+	{ cursor: number; k: "list" | "detail" | "thinking" | "review-mode" | "sync-backlog" | "sync-end" | "tools" }
 >;
 
 /** A list screen's option: its value, the terminal label and description. */
@@ -146,6 +155,7 @@ function isListScreen(screen: Screen): screen is ListScreen {
 		screen.k === "thinking" ||
 		screen.k === "review-mode" ||
 		screen.k === "sync-backlog" ||
+		screen.k === "sync-end" ||
 		screen.k === "tools"
 	);
 }
@@ -256,6 +266,11 @@ export function AdvisorConfigOverlay(props: AdvisorConfigOverlayProps): JSXNode 
 		modelChoice(advisor)?.warning ?? (advisor.model?.trim() || deps.defaultModelLabel || "advisor role default");
 	const syncBacklogLabel = (advisor: AdvisorConfig): string =>
 		advisor.syncBacklog ?? `${deps.syncBacklog ?? "off"} (inherited)`;
+	const syncEndLabel = (advisor: AdvisorConfig): string => advisor.syncEnd ?? `${deps.syncEnd ?? "off"} (inherited)`;
+	const syncTimeoutLabel = (advisor: AdvisorConfig): string =>
+		advisor.syncTimeoutMs !== undefined
+			? `${advisor.syncTimeoutMs} ms`
+			: `${deps.syncTimeoutMs ?? ADVISOR_SYNC_WAIT_CAP_MS} ms (inherited)`;
 
 	// ─── Lists ──────────────────────────────────────────────────────────────
 
@@ -283,6 +298,8 @@ export function AdvisorConfigOverlay(props: AdvisorConfigOverlayProps): JSXNode 
 			{ value: "reviewMode", label: "Review mode", description: advisor.reviewMode ?? "turn" },
 			{ value: "reviewInterval", label: "Review interval", description: String(advisor.reviewInterval ?? 1) },
 			{ value: "syncBacklog", label: "Sync backlog", description: syncBacklogLabel(advisor) },
+			{ value: "syncEnd", label: "Sync end", description: syncEndLabel(advisor) },
+			{ value: "syncTimeoutMs", label: "Sync timeout", description: syncTimeoutLabel(advisor) },
 		];
 		if (advisor.model?.trim()) items.push({ value: "resetModel", label: "Reset model to advisor-role default" });
 		items.push(
@@ -322,6 +339,22 @@ export function AdvisorConfigOverlay(props: AdvisorConfigOverlayProps): JSXNode 
 		];
 	};
 
+	const syncEndItems = (advisor: AdvisorConfig): Item[] => {
+		const current = advisor.syncEnd;
+		return [
+			{
+				value: SYNC_END_INHERIT,
+				label: current === undefined ? "inherit (current)" : "inherit",
+				description: `Follow the global advisor.syncEnd setting (currently "${deps.syncEnd ?? "off"}").`,
+			},
+			...ADVISOR_SYNC_END_MODES.map(mode => ({
+				value: mode,
+				label: mode === current ? `${mode} (current)` : mode,
+				description: describeSyncEndMode(mode),
+			})),
+		];
+	};
+
 	const toolItems = (selected: readonly string[]): Item[] => [
 		...deps.availableToolNames.map(name => ({
 			value: name,
@@ -345,6 +378,8 @@ export function AdvisorConfigOverlay(props: AdvisorConfigOverlayProps): JSXNode 
 				return advisor ? reviewItems(advisor) : [];
 			case "sync-backlog":
 				return advisor ? syncItems(advisor) : [];
+			case "sync-end":
+				return advisor ? syncEndItems(advisor) : [];
 			case "tools":
 				return toolItems(current.selected);
 			case "thinking":
@@ -539,6 +574,19 @@ export function AdvisorConfigOverlay(props: AdvisorConfigOverlayProps): JSXNode 
 				setScreen({ k: "sync-backlog", index, cursor });
 				return;
 			}
+			case "syncEnd": {
+				if (!advisor) return showList();
+				const current = advisor.syncEnd;
+				const cursor = current === undefined ? 0 : ADVISOR_SYNC_END_MODES.indexOf(current) + 1;
+				setScreen({ k: "sync-end", index, cursor });
+				return;
+			}
+			case "syncTimeoutMs": {
+				if (!advisor) return showList();
+				const text = advisor.syncTimeoutMs === undefined ? "" : String(advisor.syncTimeoutMs);
+				setScreen({ k: "sync-timeout", index, line: { text, cursor: text.length } });
+				return;
+			}
 			case "tools":
 				if (!advisor) return;
 				setScreen({ k: "tools", index, selected: [...(advisor.tools ?? deps.defaultToolNames)], cursor: 0 });
@@ -597,6 +645,13 @@ export function AdvisorConfigOverlay(props: AdvisorConfigOverlayProps): JSXNode 
 				edit(doc => {
 					const advisor = doc.advisors[current.index];
 					if (advisor) advisor.syncBacklog = ADVISOR_SYNC_BACKLOG_MODES.find(mode => mode === item.value);
+				});
+				showDetail(current.index);
+				return;
+			case "sync-end":
+				edit(doc => {
+					const advisor = doc.advisors[current.index];
+					if (advisor) advisor.syncEnd = ADVISOR_SYNC_END_MODES.find(mode => mode === item.value);
 				});
 				showDetail(current.index);
 				return;
@@ -673,6 +728,28 @@ export function AdvisorConfigOverlay(props: AdvisorConfigOverlayProps): JSXNode 
 		showDetail(current.index);
 	};
 
+	/** An empty field clears the override: the advisor follows `advisor.syncTimeoutMs` again. */
+	const submitSyncTimeout = (current: Extract<Screen, { k: "sync-timeout" }>): void => {
+		const text = current.line.text.trim();
+		const timeoutMs = text === "" ? undefined : Number(text);
+		if (timeoutMs !== undefined && !isAdvisorSyncTimeoutMs(timeoutMs)) {
+			cb.notify(
+				`Sync timeout must be a whole number of milliseconds from 1 to ${ADVISOR_SYNC_TIMEOUT_MAX_MS}, or empty to inherit.`,
+			);
+			return;
+		}
+		edit(doc => {
+			const advisor = doc.advisors[current.index];
+			if (advisor) advisor.syncTimeoutMs = timeoutMs;
+		});
+		showDetail(current.index);
+	};
+
+	const submitField = (current: Extract<Screen, { k: "review-interval" | "sync-timeout" }>): void => {
+		if (current.k === "review-interval") submitInterval(current);
+		else submitSyncTimeout(current);
+	};
+
 	const submitName = (current: Extract<Screen, { k: "name" }>): void => {
 		const name = current.line.text.trim();
 		if (name) {
@@ -746,10 +823,11 @@ export function AdvisorConfigOverlay(props: AdvisorConfigOverlayProps): JSXNode 
 		}
 		switch (current.k) {
 			case "name":
-			case "review-interval": {
+			case "review-interval":
+			case "sync-timeout": {
 				if (getKeybindings().matches(key, "tui.input.submit")) {
 					if (current.k === "name") submitName(current);
-					else submitInterval(current);
+					else submitField(current);
 					return true;
 				}
 				if (matchesSelectCancel(key)) {
@@ -864,8 +942,8 @@ export function AdvisorConfigOverlay(props: AdvisorConfigOverlayProps): JSXNode 
 		// The review-interval card's buttons, on its Enter and Esc paths.
 		if (event.type === "action" && (event.act === "field-save" || event.act === "field-cancel")) {
 			const current = untrack(screen);
-			if (current.k !== "review-interval") return;
-			if (event.act === "field-save") submitInterval(current);
+			if (current.k !== "review-interval" && current.k !== "sync-timeout") return;
+			if (event.act === "field-save") submitField(current);
 			else showDetail(current.index);
 			return;
 		}
@@ -936,6 +1014,19 @@ export function AdvisorConfigOverlay(props: AdvisorConfigOverlayProps): JSXNode 
 						advisor.syncBacklog = ADVISOR_SYNC_BACKLOG_MODES.find(mode => mode === value);
 					});
 					changed = true;
+				} else if (event.item === "syncEnd" && (typeof value === "string" || value === null)) {
+					// The inherit sentinel and `null` match no mode: the override clears.
+					edit(() => {
+						advisor.syncEnd = ADVISOR_SYNC_END_MODES.find(mode => mode === value);
+					});
+					changed = true;
+				} else if (event.item === "syncTimeoutMs" && (typeof value === "number" || value === null)) {
+					// `null` clears the override: the advisor follows advisor.syncTimeoutMs.
+					if (value !== null && !isAdvisorSyncTimeoutMs(value)) return;
+					edit(() => {
+						advisor.syncTimeoutMs = value ?? undefined;
+					});
+					changed = true;
 				}
 				if (changed) showDetail(index);
 				return;
@@ -994,7 +1085,7 @@ export function AdvisorConfigOverlay(props: AdvisorConfigOverlayProps): JSXNode 
 		if (current.k === "instructions") {
 			const next = apply(current.text);
 			if (next) screen.set({ ...current, ...next });
-		} else if (current.k === "review-interval" || current.k === "name") {
+		} else if (current.k === "review-interval" || current.k === "sync-timeout" || current.k === "name") {
 			const line = apply(current.line.text);
 			if (line) screen.set({ ...current, line });
 		}
@@ -1092,6 +1183,38 @@ export function AdvisorConfigOverlay(props: AdvisorConfigOverlayProps): JSXNode 
 							})),
 						],
 						style: "menu",
+					},
+				},
+				{
+					id: "syncEnd",
+					label: "Sync end",
+					hint: `Hold the final reply for review; inherit follows advisor.syncEnd (currently ${deps.syncEnd ?? "off"}).`,
+					changed: advisor.syncEnd !== undefined ? true : undefined,
+					control: {
+						k: "choice",
+						value: advisor.syncEnd ?? SYNC_END_INHERIT,
+						options: [
+							{ value: SYNC_END_INHERIT, label: "inherit" },
+							...ADVISOR_SYNC_END_MODES.map(mode => ({
+								value: mode,
+								label: mode,
+								detail: describeSyncEndMode(mode),
+							})),
+						],
+						style: "menu",
+					},
+				},
+				{
+					id: "syncTimeoutMs",
+					label: "Sync timeout (ms)",
+					hint: `Cap of capped sync waits; reset follows advisor.syncTimeoutMs (currently ${deps.syncTimeoutMs ?? ADVISOR_SYNC_WAIT_CAP_MS}).`,
+					changed: advisor.syncTimeoutMs !== undefined ? true : undefined,
+					control: {
+						k: "number",
+						value: advisor.syncTimeoutMs ?? deps.syncTimeoutMs ?? ADVISOR_SYNC_WAIT_CAP_MS,
+						min: 1,
+						max: ADVISOR_SYNC_TIMEOUT_MAX_MS,
+						step: 1000,
 					},
 				},
 				{
@@ -1220,6 +1343,8 @@ export function AdvisorConfigOverlay(props: AdvisorConfigOverlayProps): JSXNode 
 			{ label: "Tools:", text: formatAdvisorTools(advisor.tools) },
 			{ label: "Review:", text: formatReviewCadence(advisor) },
 			{ label: "Sync backlog:", text: syncBacklogLabel(advisor) },
+			{ label: "Sync end:", text: syncEndLabel(advisor) },
+			{ label: "Sync timeout:", text: syncTimeoutLabel(advisor) },
 			{ text: "" },
 			{ text: "Instructions:", style: "dim" },
 			instructions ? { text: instructions, wrap: true } : { text: "(none)", style: "muted" },
@@ -1309,6 +1434,10 @@ export function AdvisorConfigOverlay(props: AdvisorConfigOverlayProps): JSXNode 
 				return `Type a positive integer · ${save} save · ${esc} cancel`;
 			case "sync-backlog":
 				return `${ok} / click choose catch-up policy · ${esc} back`;
+			case "sync-end":
+				return `${ok} / click choose final-reply review policy · ${esc} back`;
+			case "sync-timeout":
+				return `Type milliseconds, empty to inherit · ${save} save · ${esc} cancel`;
 			case "tools":
 				return `${ok} / click toggle · select Done or ${esc} to apply (empty = no tools; read/grep/glob = default)`;
 			case "instructions":
@@ -1328,7 +1457,7 @@ export function AdvisorConfigOverlay(props: AdvisorConfigOverlayProps): JSXNode 
 			};
 		} else if (isListScreen(current)) {
 			look = { k: "list", options: options(itemsOf(current)), cursor: current.cursor };
-		} else if (current.k === "name" || current.k === "review-interval") {
+		} else if (current.k === "name" || current.k === "review-interval" || current.k === "sync-timeout") {
 			look = { k: "input", text: current.line.text, cursor: current.line.cursor };
 		} else if (current.k === "model") {
 			look = modelLook(current);
@@ -1412,6 +1541,17 @@ export function AdvisorConfigOverlay(props: AdvisorConfigOverlayProps): JSXNode 
 					icon: "time",
 					noun: "policies",
 					current: [advisor?.syncBacklog ?? SYNC_BACKLOG_INHERIT],
+					items: items.map(item => ({ id: item.value, label: item.value, detail: item.description })),
+					actions: select,
+				};
+				break;
+			case "sync-end":
+				sheet = {
+					title: "Sync end",
+					subtitle: `Whether the final reply waits for ${advisor?.name || "the advisor"}'s review.`,
+					icon: "review",
+					noun: "policies",
+					current: [advisor?.syncEnd ?? SYNC_END_INHERIT],
 					items: items.map(item => ({ id: item.value, label: item.value, detail: item.description })),
 					actions: select,
 				};
@@ -1538,14 +1678,22 @@ export function AdvisorConfigOverlay(props: AdvisorConfigOverlayProps): JSXNode 
 		<ActionButton id={id} label={label} title={title} tone={accent ? "accent" : undefined} keys={keys} />
 	);
 
-	const intervalCard = (current: Extract<Screen, { k: "review-interval" }>): JSXNode => (
+	const fieldCard = (current: Extract<Screen, { k: "review-interval" | "sync-timeout" }>): JSXNode => (
 		<col role="omp.prefs.editor">
 			<card
 				role="omp.overlay.advisor.interval"
-				head={`Review interval · ${advisorName(current.index, "this advisor")}`}
+				head={`${current.k === "review-interval" ? "Review interval" : "Sync timeout"} · ${advisorName(current.index, "this advisor")}`}
 			>
 				<text
-					spans={[{ t: "Review every Nth eligible update; skipped updates join the next review.", s: "muted" }]}
+					spans={[
+						{
+							t:
+								current.k === "review-interval"
+									? "Review every Nth eligible update; skipped updates join the next review."
+									: `Longest capped sync wait, in ms; empty follows advisor.syncTimeoutMs (currently ${deps.syncTimeoutMs ?? ADVISOR_SYNC_WAIT_CAP_MS}).`,
+							s: "muted",
+						},
+					]}
 					wrap="word"
 				/>
 				<input
@@ -1629,7 +1777,7 @@ export function AdvisorConfigOverlay(props: AdvisorConfigOverlayProps): JSXNode 
 	const sheet = (): JSXNode => {
 		const current = screen();
 		if (current.k === "model") return modelSheet(current);
-		if (current.k === "review-interval") return intervalCard(current);
+		if (current.k === "review-interval" || current.k === "sync-timeout") return fieldCard(current);
 		if (current.k === "instructions") return instructionsCard(current);
 		if (isListScreen(current) && current.k !== "list" && current.k !== "detail") return listSheet(current);
 		return null;
@@ -1668,6 +1816,8 @@ function isSyntheticDefault(doc: WatchdogConfigDoc): boolean {
 		advisor.reviewMode === undefined &&
 		advisor.reviewInterval === undefined &&
 		advisor.syncBacklog === undefined &&
+		advisor.syncEnd === undefined &&
+		advisor.syncTimeoutMs === undefined &&
 		!advisor.instructions?.trim() &&
 		advisor.enabled !== false &&
 		advisor.maxNotesPerUpdate === undefined &&

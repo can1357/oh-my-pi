@@ -5,6 +5,7 @@ import { isSettled, type JSXNode, signal, type UiNode } from "@oh-my-pi/pi-tui";
 import { TerminalImages } from "@oh-my-pi/pi-tui/driver/images/store";
 import { driverImages } from "@oh-my-pi/pi-tui/term/backend";
 import { paintNode, staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
+import { setLinkSchemes } from "@oh-my-pi/pi-tui/term/painters/md";
 import { stripEscapes } from "@oh-my-pi/pi-tui/text/ansi";
 import { loadThemeSync } from "@oh-my-pi/pi-tui/theme/loader";
 import { SecretObfuscator } from "../../../../src/secrets/obfuscator";
@@ -450,4 +451,27 @@ test("a leading assistant image keeps all its rows while encoding and after draw
 	const { rows } = view.frame();
 	expect(rows).toHaveLength(3);
 	expect(rows[2]).toMatch(/\x1b7\x1b\[2A\x1bP[\d;]*q/);
+});
+
+test("an opened replaced draft keeps its routed links clickable inside its box", () => {
+	const message = signal(assistant([{ type: "text", text: "Draft first line.\n\nSee [the demo](demo:x) here." }], 10));
+	const model = { message, replacedDraft: true, expandDraft: signal(false) };
+	const env = staticEnvironment(loadThemeSync("dark"));
+	setLinkSchemes(["demo"]);
+	try {
+		const folded = paintNode(env, single(<AssistantMessageBlock model={model} />), 80);
+		expect(stripEscapes(folded.rows.join("\n"))).not.toContain("Draft first line");
+		model.expandDraft.set(true);
+		const open = paintNode(env, single(<AssistantMessageBlock model={model} />), 80);
+		const plain = open.rows.map(row => stripEscapes(row));
+		const linkRow = plain.findIndex(row => row.includes("See the demo here."));
+		expect(linkRow).toBeGreaterThan(0);
+		expect(open.hits?.filter(hit => hit.item === "demo:x").map(({ row, width }) => ({ row, width }))).toEqual([
+			{ row: linkRow, width: 8 },
+		]);
+		const col = open.hits!.find(hit => hit.item === "demo:x")!.col;
+		expect(plain[linkRow]!.slice(col, col + 8)).toBe("the demo");
+	} finally {
+		setLinkSchemes([]);
+	}
 });

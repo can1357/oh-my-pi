@@ -2,6 +2,7 @@ import type { Settings } from "../config/settings";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import type {
+	AssistantMessage,
 	ImageContent,
 	Message,
 	MessageAttribution,
@@ -89,6 +90,7 @@ import {
 	isAutomaticForkTrigger,
 	type SessionForkTrigger,
 	parseSessionOrigin,
+	type ReplacedDraftEntry,
 	type ResetBoundaryEntry,
 	type SamplingChangeEntry,
 	type SamplingOverrides,
@@ -476,6 +478,7 @@ function taskUsageFrom(details: unknown): Usage | undefined {
 
 function entryUsage(entry: SessionEntry): Usage | undefined {
 	if (entry.type === "model_usage") return entry.usage;
+	if (entry.type === "replaced_draft") return entry.message.usage;
 	if (entry.type !== "message") return undefined;
 	const message = entry.message;
 	if (message.role === "assistant") return message.usage;
@@ -487,7 +490,9 @@ function entryUsage(entry: SessionEntry): Usage | undefined {
 function normalizeLoadedUsage(entries: SessionEntry[]): number {
 	let repaired = 0;
 	for (const entry of entries) {
-		if (entry.type === "message" && entry.message.role === "assistant" && normalizeAssistantUsage(entry.message)) {
+		const message =
+			entry.type === "message" ? entry.message : entry.type === "replaced_draft" ? entry.message : undefined;
+		if (message?.role === "assistant" && normalizeAssistantUsage(message)) {
 			repaired++;
 		}
 	}
@@ -591,8 +596,9 @@ function inheritedPrefixEnd(marker: string | undefined, entries: readonly Sessio
 	return end;
 }
 
+/** A model reply: an assistant message, or a draft `advisor.syncEnd` replaced (its turn ran and billed). */
 function isAssistantEntry(entry: SessionEntry): boolean {
-	return entry.type === "message" && entry.message.role === "assistant";
+	return (entry.type === "message" && entry.message.role === "assistant") || entry.type === "replaced_draft";
 }
 
 function isDraftOnlyMetadataEntry(entry: SessionEntry): boolean {
@@ -778,7 +784,9 @@ export class SessionEntryIndex {
 				? entry
 				: entry.type === "message" && entry.message.role === "assistant"
 					? entry.message
-					: undefined;
+					: entry.type === "replaced_draft"
+						? entry.message
+						: undefined;
 		const aiu = call ? callAiu(call) : undefined;
 		if (aiu === "unknown") this.#usage.aiuUnknownCalls++;
 		else if (aiu !== undefined) this.#usage.aiuNano += aiu;
@@ -4593,6 +4601,13 @@ export class SessionManager {
 		return entry.id;
 	}
 
+	/** Record a final reply `advisor.syncEnd` replaced before the user saw it (see {@link ReplacedDraftEntry}). */
+	appendReplacedDraft(message: AssistantMessage): string {
+		const entry: ReplacedDraftEntry = { type: "replaced_draft", ...this.#freshEntryFields(), message };
+		this.#recordEntry(entry);
+		return entry.id;
+	}
+
 	/**
 	 * Append to a non-active branch without changing the current leaf.
 	 * Used by work that retains ownership of a branch across tree navigation.
@@ -5064,11 +5079,14 @@ export class SessionManager {
 		return lazyImageDataSync(this.#blobs, data);
 	}
 
-	/** Strip stale OpenAI Responses replay metadata from loaded assistant entries. */
+	/** Strip stale OpenAI Responses replay metadata from loaded assistant entries, replaced drafts included. */
 	sanitizeLoadedOpenAIResponsesReplayMetadata(): boolean {
 		let changed = false;
 		for (const entry of this.#entries) {
-			if (entry.type !== "message" || entry.message.role !== "assistant") continue;
+			// A replaced draft goes back into the model context as the assistant turn it was.
+			if ((entry.type !== "message" && entry.type !== "replaced_draft") || entry.message.role !== "assistant") {
+				continue;
+			}
 			const sanitized = sanitizeRehydratedOpenAIResponsesAssistantMessage(entry.message);
 			if (sanitized === entry.message) continue;
 

@@ -17,7 +17,7 @@ import type { QueueSnapshot } from "../../session/agent-session-types";
 import { toolExecutionStartTimes } from "../../session/exit-diagnostics";
 import type { CustomMessage } from "../../session/messages";
 import { isUserTurnInitiator } from "../../session/messages";
-import type { SessionContext, StrippedToolCallsMarker } from "../../session/session-context";
+import type { ReplacedDraftMarker, SessionContext, StrippedToolCallsMarker } from "../../session/session-context";
 import type { SessionEntry } from "../../session/session-entries";
 import { listSessionRecaps } from "../../session/session-index";
 import { extractSessionInit } from "../../session/session-manager";
@@ -747,6 +747,17 @@ export class UiHelpers {
 			const message = messages[i]!;
 			if (resume || transcript.repairing) this.ctx.noteDisplayableThinkingContent(message);
 			if (message.role !== "toolResult") flushPendingUsage();
+			if (message.role === "assistant" && (message as AgentMessage & ReplacedDraftMarker).replacedDraft) {
+				// A draft `advisor.syncEnd` replaced: folded, the advisor note and the rewrite follow it. A
+				// rewrite still running that never completes turns this row back into the reply.
+				const draft = ctx.presentAssistant(message, {
+					linkTargets: assistantMessageLinkTargets(message, linkTargets),
+					replacedDraft: true,
+				});
+				draft.finalized.set(true);
+				ctx.eventController?.noteFoldedDraft(message, draft);
+				continue;
+			}
 			if (message.role === "assistant") {
 				const timeline = splitAssistantMessageToolTimeline(message);
 				const assistant = ctx.presentAssistant(timeline.beforeTools, {
