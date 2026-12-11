@@ -1084,19 +1084,6 @@ export function readSkillPromptDetails(details: unknown): Partial<SkillPromptDet
 	};
 }
 
-/**
- * What the user typed to invoke a skill, without the injected skill body: the submitted draft, else
- * `/skill:<name> <args>`. Memory auto-recall queries this instead of the rendered skill prompt (#22543).
- */
-export function skillPromptUserText(details: unknown): string | undefined {
-	if (!isRecord(details)) return undefined;
-	const draft = typeof details.prompt === "string" ? details.prompt.trim() : "";
-	if (draft) return draft;
-	if (typeof details.name !== "string") return undefined;
-	const args = typeof details.args === "string" ? details.args : "";
-	return `/skill:${details.name} ${args}`.trim();
-}
-
 /** Recompose the expanded skill without exposing any model-only strings to the transcript. */
 export function skillPromptModelRichText(
 	contentText: string,
