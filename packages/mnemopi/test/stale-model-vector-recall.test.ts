@@ -112,7 +112,10 @@ async function bandRecall(model: string, denseMinCosine?: number) {
 	return await withMnemopiRuntimeOptions({ embeddings: { model, denseMinCosine } }, async () => {
 		const results = await recall(beam, "xylophone", 5, { queryEmbedding: [1, 0], updateRecallCounts: false });
 		const engine = new PolyphonicRecallEngine({ db, sessionId: beam.sessionId });
-		return { linear: results.map(result => result.id), voice: engine.vectorVoice([1, 0]).map(result => result.memoryId) };
+		return {
+			linear: results.map(result => result.id),
+			voice: engine.vectorVoice([1, 0]).map(result => result.memoryId),
+		};
 	});
 }
 
