@@ -1682,6 +1682,14 @@ export interface ToolResultMessage<TDetails = unknown> {
 	 * omitted from provider requests and token counts.
 	 */
 	collapsedAt?: number;
+	/**
+	 * Set when this result is the stub left behind by collapsing a paired
+	 * `toolCall` exchange: the call keeps an empty argument object and this
+	 * result carries a one-line note. Unlike `collapsedAt`, a stub still reaches
+	 * the provider — dropping it would orphan the kept `toolCall` — so it is
+	 * excluded from collapse planning without being hidden from the request.
+	 */
+	collapsedStub?: boolean;
 	/** Provider-native metadata required to faithfully replay this result. */
 	providerMetadata?: ToolResultProviderMetadata;
 	/**
