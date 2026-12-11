@@ -349,6 +349,32 @@ describe("Hindsight retain outbox", () => {
 		expect(await events()).toEqual([]);
 	});
 
+	it("does not send a snapshot a direct send discarded or a newer one replaced after the drain read it", async () => {
+		const host = fixture();
+		await host.retain("tool", "tool memory");
+		await host.state.retainQueue.persistTranscript(snapshot("discarded", "discarded snapshot"));
+		await host.state.retainQueue.persistTranscript(snapshot("replaced", "stale snapshot"));
+
+		// The tool memory's tag set goes first; the snapshots change while its request is in flight.
+		const stall = Promise.withResolvers<void>();
+		const requested = Promise.withResolvers<void>();
+		gate = stall.promise;
+		onRequest = () => requested.resolve();
+		const flushing = host.state.flushRetainQueue();
+		await requested.promise;
+		await host.state.retainQueue.discardDocument("session-a", "discarded");
+		await host.state.retainQueue.persistTranscript(snapshot("replaced", "newer snapshot"));
+		stall.resolve();
+		onRequest = undefined;
+		gate = undefined;
+		await flushing;
+
+		expect(accepted.map(item => item.content)).toEqual(["tool memory"]);
+		await host.drain();
+		expect(accepted.map(item => item.content)).toEqual(["tool memory", "newer snapshot"]);
+		expect(await events()).toEqual([]);
+	});
+
 	it("makes a concurrent flush wait for the re-drain the in-flight flush starts", async () => {
 		const host = fixture();
 		await host.retain("before-flush", "written before the snapshot");
@@ -470,30 +496,13 @@ describe("Hindsight retain outbox", () => {
 		expect(await events()).toEqual([]);
 	});
 
-	it("queues nothing when a pending event cannot be read to place the call after it", async () => {
-		const { retain, drain } = fixture();
-		await retain("earlier", "earlier");
-		const [earlier] = await eventFiles();
-		const realReadFile = fs.readFile;
-		const failing = vi.spyOn(fs, "readFile").mockImplementation((async (...args: Parameters<typeof fs.readFile>) => {
-			if (String(args[0]) === earlier) throw Object.assign(new Error("simulated read failure"), { code: "EIO" });
-			return realReadFile(...args);
-		}) as typeof fs.readFile);
-
-		await expect(retain("later", "later")).rejects.toThrow(/NOT queued/);
-		expect(await eventFiles()).toEqual([earlier]);
-		failing.mockRestore();
-		await retain("later", "later");
-		await drain();
-		expect(accepted.map(item => item.content)).toEqual(["earlier", "later"]);
-	});
-
 	it("queues nothing when the call's sequence would pass the largest safe integer", async () => {
 		const { retain, drain } = fixture();
 		await retain("near-the-end", "last but one");
 		const [file] = await eventFiles();
 		const event = (await Bun.file(file).json()) as OutboxEvent;
 		await Bun.write(file, JSON.stringify({ ...event, sequence: Number.MAX_SAFE_INTEGER - 1 }));
+		await Bun.write(path.join(path.dirname(file), "sequence"), String(Number.MAX_SAFE_INTEGER));
 
 		await expect(retain("crosses", "one", "two")).rejects.toThrow(/NOT queued/);
 		expect(await eventFiles()).toEqual([file]);
