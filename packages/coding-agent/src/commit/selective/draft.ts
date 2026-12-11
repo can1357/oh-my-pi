@@ -372,43 +372,8 @@ export async function createDraft(source: DraftSource): Promise<Draft> {
 			: [],
 	);
 	const recent = head && byPath.size > 0 ? await recentCommits(repo, head, byPath, source.signal) : [];
-	const read: ReadFiles = async (entries, signal) => {
-		const files: FileChange[] = [];
-		const skipped: string[] = [];
-		const load = (entry: { path: string }) =>
-			loadFile(
-				repo,
-				root,
-				{ sha: head, mode: headModes.get(entry.path) ?? null, recent },
-				entry.path,
-				byPath.get(entry.path) ?? [],
-				source.journal,
-				signal,
-			);
-		for (const chunk of await readChunks(root, entries)) {
-			signal?.throwIfAborted();
-			const results = await Promise.all(chunk.map(load));
-			// One conversion per chunk: each call loads the index and attributes afresh.
-			const pending = results.filter(
-				(result): result is PendingFile => typeof result === "object" && "finish" in result,
-			);
-			const inputs = pending.flatMap(file => file.inputs);
-			const cleaned = inputs.length > 0 ? await repo.worktreeToGit(inputs, signal) : [];
-			let offset = 0;
-			const finished = await Promise.all(
-				results.map(result =>
-					result && typeof result === "object" && "finish" in result
-						? result.finish(cleaned.slice(offset, (offset += result.inputs.length)))
-						: result,
-				),
-			);
-			finished.forEach((result, index) => {
-				if (result === "skip") skipped.push(chunk[index].path);
-				else if (result) files.push(result);
-			});
-		}
-		return { files, skipped };
-	};
+	const ctx: ReadContext = { repo, root, head, headModes, recent };
+	const readRecorded = readerOf(ctx, byPath, source.journal);
 	// A path no recorded edit names is unrecorded as a whole and never preselected, so it is read
 	// when the caller shows or takes it. Read here, every untracked data file of the worktree
 	// passed through memory, and each binary or large one was stored as a loose object nothing
@@ -420,7 +385,7 @@ export async function createDraft(source: DraftSource): Promise<Draft> {
 		(eager ? recorded : unrecorded).push(entry);
 	}
 	const [{ files, skipped }, rest] = await Promise.all([
-		read(recorded, source.signal),
+		readRecorded(recorded, source.signal),
 		statUnread(root, unrecorded, headModes),
 	]);
 	files.sort(byPathOrder);
@@ -448,7 +413,8 @@ export async function createDraft(source: DraftSource): Promise<Draft> {
 		agents,
 		files,
 		unread: rest.unread,
-		read,
+		// Holds no journal records: a draft keeps this reader for as long as it lives.
+		read: readerOf(ctx, new Map(), null),
 		staged,
 		skipped: skipped.concat(rest.skipped),
 		journaled: source.journal !== null,
@@ -697,6 +663,89 @@ async function loadFile(
 	};
 }
 
+/** What the readers of a draft need from HEAD and the worktree. */
+interface ReadContext {
+	repo: VcsGitRepo;
+	root: string;
+	head: string | null;
+	headModes: ReadonlyMap<string, string>;
+	recent: readonly RecentCommit[];
+}
+
+/**
+ * Reads changed paths against the draft's HEAD. A top-level factory on purpose: a closure made inside
+ * {@link createDraft} would keep every recorded path's journal records alive for as long as the draft
+ * exists.
+ */
+function readerOf(
+	ctx: ReadContext,
+	byPath: ReadonlyMap<string, readonly ChangeRecord[]>,
+	journal: ChangeJournal | null,
+): ReadFiles {
+	const { repo, root, head, headModes, recent } = ctx;
+	return async (entries, signal) => {
+		const files: FileChange[] = [];
+		const skipped: string[] = [];
+		const load = (entry: { path: string }) =>
+			loadFile(
+				repo,
+				root,
+				{ sha: head, mode: headModes.get(entry.path) ?? null, recent },
+				entry.path,
+				byPath.get(entry.path) ?? [],
+				journal,
+				signal,
+			);
+		for (const chunk of await readChunks(root, entries)) {
+			signal?.throwIfAborted();
+			const results = await Promise.all(chunk.map(load));
+			// One conversion per chunk: each call loads the index and attributes afresh.
+			const pending = results.filter(
+				(result): result is PendingFile => typeof result === "object" && "finish" in result,
+			);
+			const inputs = pending.flatMap(file => file.inputs);
+			const cleaned = inputs.length > 0 ? await repo.worktreeToGit(inputs, signal) : [];
+			let offset = 0;
+			const finished = await Promise.all(
+				results.map(result =>
+					result && typeof result === "object" && "finish" in result
+						? result.finish(cleaned.slice(offset, (offset += result.inputs.length)))
+						: result,
+				),
+			);
+			finished.forEach((result, index) => {
+				if (result === "skip") skipped.push(chunk[index].path);
+				else if (result) files.push(result);
+			});
+		}
+		return { files, skipped };
+	};
+}
+
+/**
+ * Throws when the directory holding `file` resolves, through a symlinked ancestor, outside `realRoot`
+ * (the realpath of the checkout). The final component is not resolved: Git reads it literally.
+ * A missing directory holds no file to read.
+ */
+async function assertInside(realRoot: string, root: string, file: string): Promise<void> {
+	const realDir = await fs.realpath(path.dirname(path.join(root, file))).catch(error => {
+		if (isEnoent(error)) return undefined;
+		throw error;
+	});
+	if (realDir === undefined) return;
+	const rel = path.relative(realRoot, realDir);
+	if (rel === ".." || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) {
+		throw new Error(`${file} lies outside the worktree through a symlinked directory; redraft.`);
+	}
+}
+
+/** The kind of a worktree entry from its git mode: `undefined` for a directory, `null` when absent. */
+function entryKind(mode: string | null | undefined): string {
+	if (mode === null) return "absent";
+	if (mode === undefined) return "directory";
+	return mode === SYMLINK_MODE ? "symlink" : "file";
+}
+
 interface DraftInit {
 	root: string;
 	head: string | null;
@@ -861,12 +910,14 @@ export class Draft {
 
 	/**
 	 * Select changes, reading the paths `target` names that the draft has not read yet. A grep
-	 * without a path searches the files read so far. Returns a one-line report of what changed.
+	 * without a path reads every unread path first, then searches every changed text file. Returns a
+	 * one-line report of what changed.
 	 * @throws on an unmatched path or unit.
 	 */
 	async take(target: SelectionTarget, signal?: AbortSignal): Promise<string> {
-		const named = target.path === undefined ? undefined : await this.#read(target.path, signal);
-		return this.#select(target, true, named);
+		if (target.path !== undefined) return this.#select(target, true, await this.#read(target.path, signal));
+		if (target.grep !== undefined) await this.#readAll(signal);
+		return this.#select(target, true, undefined);
 	}
 
 	/** Deselect changes. Returns a one-line report. @throws on an unmatched path or unit. */
@@ -903,7 +954,7 @@ export class Draft {
 		return unmatched.length > 0 ? `${report} Unmatched: ${unmatched.join(", ")}.` : report;
 	}
 
-	/** `named`: what `target.path` resolved to; `undefined` for a target without a path, which covers every read file. */
+	/** `named`: what `target.path` resolved to; `undefined` for a target without a path, which covers every file the draft has read. */
 	#select(target: SelectionTarget, take: boolean, named: Named | undefined): string {
 		if (target.path === undefined && target.grep === undefined) {
 			throw new Error("Name a path, units, or grep pattern.");
@@ -939,15 +990,10 @@ export class Draft {
 				touched++;
 			}
 		}
-		// A take by grep alone never reads: say what it left unsearched.
-		const unsearched =
-			take && target.path === undefined && this.#unread.length > 0
-				? ` Not searched: ${this.#unread.length} unread path(s) under Unrecorded; name a path or glob to search them.`
-				: "";
 		if (pattern && touched === 0 && !plans.some(plan => plan.ops !== "whole")) {
-			throw new Error(`No change line matches /${target.grep}/.${unsearched}`);
+			throw new Error(`No change line matches /${target.grep}/.`);
 		}
-		return `${take ? "Selected" : "Deselected"} ${touched} change line(s).${unsearched}`;
+		return `${take ? "Selected" : "Deselected"} ${touched} change line(s).`;
 	}
 
 	/** Units of `file` that hold lines of no agent in scope (pre-existing or another agent's) and are not yet selected. */
@@ -1041,33 +1087,77 @@ export class Draft {
 	 * files. Returns what the target named: resolving it again after the read could turn a literal
 	 * name whose file is gone into a glob over other paths. A path that matches HEAD after all
 	 * leaves the draft. Reads run one at a time.
-	 * @throws on an unmatched path, when nothing the target named still differs from HEAD, or
-	 * when `signal` aborted while the call waited for its turn or read.
+	 * @throws on an unmatched path, when an unread path changed kind since the draft, when nothing the
+	 * target named still differs from HEAD, or when `signal` aborted while the call waited for its turn or read.
 	 */
 	#read(target: string, signal?: AbortSignal): Promise<Named> {
-		const run = this.#reading.then(async () => {
+		return this.#queue(async () => {
 			signal?.throwIfAborted();
 			const { files, unread, glob } = this.#name(target);
 			if (unread.length === 0) return { files, glob };
-			const read = await this.#readFiles(unread, signal);
-			// Nothing of the draft changed yet: a cancelled call leaves its paths unread.
-			signal?.throwIfAborted();
-			const done = new Set(unread);
-			this.#unread = this.#unread.filter(file => !done.has(file));
-			// No spread into push(): a glob can name more files than a call takes arguments.
-			this.#files = this.#files.concat(read.files).sort(byPathOrder);
-			for (const file of read.files) this.textChars += (file.head?.length ?? 0) + (file.work?.length ?? 0);
-			for (const skipped of read.skipped) this.#skipped.push(skipped);
-			const named = files.concat(read.files).sort(byPathOrder);
+			const named = files.concat(await this.#load(unread, signal)).sort(byPathOrder);
 			if (named.length === 0) throw unmatchedPath(target);
 			return { files: named, glob };
 		});
-		// A failed read rejects its caller only; later reads still run.
+	}
+
+	/** Reads every unread path, so a search covers all changed files. Reads run one at a time. */
+	#readAll(signal?: AbortSignal): Promise<void> {
+		return this.#queue(async () => {
+			signal?.throwIfAborted();
+			await this.#load(this.#unread, signal);
+		});
+	}
+
+	/** Runs `task` after the reads so far. A failed read rejects its caller only; later reads still run. */
+	#queue<T>(task: () => Promise<T>): Promise<T> {
+		const run = this.#reading.then(task);
 		this.#reading = run.then(
 			() => {},
 			() => {},
 		);
 		return run;
+	}
+
+	/**
+	 * Reads the unread `entries` and moves them among the draft's files. Nothing of the draft changes
+	 * when a check or a read fails or the signal aborts.
+	 */
+	async #load(entries: readonly UnreadFile[], signal?: AbortSignal): Promise<FileChange[]> {
+		await this.#checkUnread(entries);
+		const read = await this.#readFiles(entries, signal);
+		// Nothing of the draft changed yet: a cancelled call leaves its paths unread.
+		signal?.throwIfAborted();
+		const done = new Set(entries);
+		this.#unread = this.#unread.filter(file => !done.has(file));
+		// No spread into push(): a glob can name more files than a call takes arguments.
+		this.#files = this.#files.concat(read.files).sort(byPathOrder);
+		for (const file of read.files) this.textChars += (file.head?.length ?? 0) + (file.work?.length ?? 0);
+		for (const skipped of read.skipped) this.#skipped.push(skipped);
+		return read.files;
+	}
+
+	/**
+	 * Refuses unread paths that no longer hold what the draft recorded: one reached through a symlinked
+	 * directory that now leads outside the checkout, or one whose kind (absent, symlink, file) changed.
+	 * Content changes of a path that is still a file or symlink are read as they are.
+	 */
+	async #checkUnread(entries: readonly UnreadFile[]): Promise<void> {
+		const realRoot = await fs.realpath(this.root);
+		await Promise.all(
+			entries.map(async entry => {
+				await assertInside(realRoot, this.root, entry.path);
+				const stat = await fs.lstat(path.join(this.root, entry.path)).catch(error => {
+					if (!isEnoent(error)) throw error;
+					return undefined;
+				});
+				const kind = entryKind(stat ? worktreeMode(stat) : null);
+				const recorded = entryKind(entry.mode);
+				if (kind !== recorded) {
+					throw new Error(`${entry.path} changed from ${recorded} to ${kind} since the draft was made; redraft.`);
+				}
+			}),
+		);
 	}
 
 	/** Summary of the selection, review items, and what stays out; shown on draft creation and in `/commit`. */
