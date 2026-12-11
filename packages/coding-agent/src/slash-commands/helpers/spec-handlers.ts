@@ -1,5 +1,6 @@
 import type { Settings } from "../../config/settings";
-import type { InteractiveModeContext, ShowStatusOptions } from "../../modes/types";
+import type { InteractiveModeContext } from "../../modes/types";
+import type { ShowStatusOptions } from "../../modes/view-model/chrome/status-notice";
 import type { AgentSession } from "../../session/agent-session";
 import type { ParsedSlashCommand, SlashCommandSpec, SubcommandDef, TuiSlashCommandRuntime } from "../types";
 import { clearSubmittedText } from "./draft";

@@ -6,5 +6,6 @@ git:// routes:
 - `git://commit/<rev>` (`?stat=1`, repeatable `?path=`) — commit metadata, numstat, and patch (spills >64 KiB).
 - `git://branch/<name>` — branch tip, ahead/behind vs default branch, recent commits.
 - `git://tag/<name>` — tag target commit details and co-located tags.
+- `git://show/<rev>:<path>` — a file or directory as of `<rev>` (branch, tag, SHA, `HEAD~3`), without checking it out. `<path>` is relative to the repository root; empty (`git://show/<rev>:`) lists the root. Line selectors apply (`git://show/main:src/a.ts:10-20`); images and PDFs decode like local files. Percent-encode `#`, `?`, and `%` in paths.
 
 Range semantics: `a..b` compares tips directly (or lists commits in `b` excluding `a`); `a…b` (on `git://diff`) uses `merge-base(a, b)` as the base (`merge-base..b`).

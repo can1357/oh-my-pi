@@ -41,6 +41,18 @@ export const messageDefs = {
 		},
 		"Inline image; also the shape hosts send with prompts.",
 	),
+	AudioContent: doc(
+		{
+			type: "'audio'",
+			data: doc("string", "Base64-encoded audio bytes."),
+			mimeType: "string",
+			"format?": "string",
+			"sampleRate?": "number",
+			"durationSeconds?": "number",
+			"sourcePath?": "string",
+		},
+		"Inline audio attachment carried in user or tool-result messages.",
+	),
 	ToolCall: {
 		type: "'toolCall'",
 		id: "string",
@@ -57,7 +69,7 @@ export const messageDefs = {
 		"Anthropic server-side fallback boundary marker; consumers other than Anthropic ignore it.",
 	),
 	AnthropicServerToolContent: { type: "'anthropicServerTool'", block: JSON_OBJECT },
-	UserContent: "TextContent | ImageContent",
+	UserContent: "TextContent | ImageContent | AudioContent",
 	MessageContent: doc("string | UserContent[]", "Message content: plain text or content blocks."),
 	AssistantContent:
 		"TextContent | ThinkingContent | RedactedThinkingContent | FallbackContent | AnthropicServerToolContent | ImageContent | ToolCall",

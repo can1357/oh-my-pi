@@ -40,6 +40,7 @@ import * as AIError from "../error";
 import { jsonSchemaToTypeScript } from "../utils/schema/typescript";
 import { parseToolCallArguments } from "../utils/tool-call-arguments";
 import { isUnresolvedBlobRef, UNRESOLVED_BLOB_IMAGE_PLACEHOLDER } from "../utils/blob-ref";
+import { flattenFallbackMediaBlocks } from "./vision-guard";
 import type {
 	Api,
 	AssistantMessage,
@@ -67,6 +68,7 @@ import type {
 	ToolCall,
 	ToolResultMessage,
 	Usage,
+	UserContentBlock,
 } from "../types";
 import { normalizeSystemPrompts, normalizeToolCallId } from "../utils";
 import {
@@ -3151,7 +3153,9 @@ async function applyToolResultHandler(
 }
 
 function toolResultToText(toolResult: ToolResultMessage): string {
-	return toolResult.content.map(item => (item.type === "text" ? item.text : `[${item.mimeType} image]`)).join("\n");
+	return flattenFallbackMediaBlocks(toolResult.content)
+		.map(item => (item.type === "text" ? item.text : `[${item.mimeType} image]`))
+		.join("\n");
 }
 
 /** The catalog as the paired transcript result records it. */
@@ -3980,7 +3984,7 @@ function buildTodoToolResult(toolCallId: string, snapshot: CursorTodoSnapshot | 
 
 function buildMcpSuccess(content: ToolResultMessage["content"]) {
 	return create(proto.McpSuccessSchema, {
-		content: content.map(item =>
+		content: flattenFallbackMediaBlocks(content).map(item =>
 			create(proto.McpToolResultContentItemSchema, {
 				content:
 					item.type === "image"
@@ -4466,16 +4470,15 @@ interface CursorTurnBinding {
 }
 
 /** Chains `Bun.hash` over message parts from `seed`, without copying them. */
-function hashCursorParts(
-	parts: string | readonly (TextContent | ImageContent)[],
-	seed: number | bigint,
-): number | bigint {
+function hashCursorParts(parts: string | readonly UserContentBlock[], seed: number | bigint): number | bigint {
 	if (typeof parts === "string") return Bun.hash(parts, seed);
 	let hash = seed;
 	for (const item of parts) {
 		hash = Bun.hash(item.type, hash);
 		if (item.type === "text") hash = Bun.hash(item.text, hash);
-		else hash = Bun.hash(item.data, Bun.hash(item.mimeType, hash));
+		else if (item.type === "image" || item.type === "audio")
+			hash = Bun.hash(item.data, Bun.hash(item.mimeType, hash));
+		else hash = Bun.hash(item.videoId, Bun.hash(item.sourcePath, Bun.hash(item.mimeType, hash)));
 	}
 	return hash;
 }
@@ -4720,7 +4723,7 @@ export function buildMcpToolDefinitions(
 	});
 }
 
-type CursorUserContent = string | (TextContent | ImageContent)[];
+type CursorUserContent = string | UserContentBlock[];
 
 /** A user message's text: a string trimmed, text parts joined by newlines. */
 function userContentText(content: CursorUserContent): string {
@@ -4739,7 +4742,9 @@ type CursorRootPromptContentPart = { type: "text"; text: string } | { type: "ima
 
 function buildCursorRootPromptContent(content: CursorUserContent): CursorRootPromptContentPart[] {
 	const parts: CursorRootPromptContentPart[] = [];
-	for (const item of typeof content === "string" ? [{ type: "text" as const, text: content }] : content) {
+	const normalized =
+		typeof content === "string" ? [{ type: "text" as const, text: content }] : flattenFallbackMediaBlocks(content);
+	for (const item of normalized) {
 		if (item.type === "text") {
 			const text = item.text.trim();
 			if (text) parts.push({ type: "text", text });
@@ -4759,9 +4764,13 @@ function cursorUserContentKey(content: CursorUserContent): string {
 		hash.update(item.type);
 		if (item.type === "text") {
 			hash.update(item.text);
-		} else {
+		} else if (item.type === "image" || item.type === "audio") {
 			hash.update(item.mimeType);
 			hash.update(item.data);
+		} else {
+			hash.update(item.mimeType);
+			hash.update(item.videoId);
+			hash.update(item.sourcePath);
 		}
 	}
 	return hash.digest("hex");
