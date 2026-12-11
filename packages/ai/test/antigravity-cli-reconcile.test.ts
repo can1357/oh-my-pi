@@ -486,6 +486,22 @@ describe("antigravity-cli replayPrompt", () => {
 		expect(bytes(blocks)).toBeLessThanOrEqual(LIMIT);
 	});
 
+	it("keeps the latest user task when only a continue directive follows a finished reply", () => {
+		const blocks = replayPrompt([
+			user("original task"),
+			assistantMessage([{ type: "text", text: "finished the original task" }], { stopReason: "stop" }),
+			user("current task ".repeat(500)),
+			assistantMessage([{ type: "toolCall", id: "big", name: "read", arguments: {} }]),
+			toolResultMessage("big", "r".repeat(146_000)),
+			assistantMessage([{ type: "text", text: "short reply" }], { stopReason: "stop" }),
+			{ role: "developer", content: "Continue.", timestamp: 0 },
+		]);
+		const sent = texts(blocks).join("\n");
+		expect(sent).toContain("current task current task");
+		expect(sent).toContain("Continue.");
+		expect(bytes(blocks)).toBeLessThanOrEqual(LIMIT);
+	});
+
 	it("resumes the running turn when a mid-turn transcript ends in a tool result", () => {
 		const blocks = replayPrompt(turn().slice(0, 3));
 		const last = blocks.at(-1);
