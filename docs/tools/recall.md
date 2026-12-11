@@ -19,7 +19,7 @@
 ## Registration / Visibility
 
 - Tool metadata: `approval = "read"`, `strict = true`, `loadMode = "discoverable"`.
-- The tool is registered only for `memory.backend = "hindsight"` or `"mnemopi"`; it is absent for `"off"` and `"local"`. Hindsight additionally requires a non-empty configured API URL (`isHindsightConfigured(loadHindsightConfig(...))`).
+- The tool is registered for `memory.backend = "hindsight"`, `"mnemopi"`, or `"optmem"`; it is absent for `"off"` and `"local"`. Hindsight additionally requires a non-empty configured API URL (`isHindsightConfigured(loadHindsightConfig(...))`). OptMem offers neither `reflect` nor `memory_edit`; its query is a case-insensitive regex or literal, and its results are raw `#id date text` lines.
 - In unrestricted sessions with an explicit tool list, registration auto-includes the shared `recall`/`retain`/`reflect` set for either supported backend. Restricted lists are not widened.
 - In an ordinary `tools.commands` session with `bash` active, discoverable built-ins are presented as tool commands (`recall --help`, `recall <args>` in `bash`); an explicitly requested tool remains top-level.
 - Execution is single-shot. The tool does not emit streaming argument/result updates.
@@ -101,7 +101,7 @@ When no matches exist:
 
 ## Limits & Caps
 
-- Tool availability requires `memory.backend` to be `"hindsight"` or `"mnemopi"`; default `memory.backend` is `"off"`.
+- Tool availability requires `memory.backend` to be `"hindsight"`, `"mnemopi"`, or `"optmem"`; default `memory.backend` is `"off"`.
 - Hindsight client default budget for raw `HindsightApi.recall(...)` is `"mid"`; this tool overrides from config.
 - Hindsight recall settings:
    - `hindsight.recallBudget = "mid"`

@@ -5,7 +5,7 @@ import { ensureBankExists } from "../hindsight/bank";
 import reflectDescription from "../prompts/tools/reflect.md" with { type: "text" };
 import type { ToolSession } from ".";
 import { cfgMemoryBackend } from "../memory-backend/settings";
-import { hasRecallBackend, logFailure, requireHindsight, requireMnemopi } from "./memory-tool-support";
+import { hasReflectBackend, logFailure, requireHindsight, requireMnemopi } from "./memory-tool-support";
 
 const memoryReflectSchema = type({
 	query: type("string").describe("question to answer"),
@@ -31,7 +31,7 @@ export class MemoryReflectTool implements AgentTool<typeof memoryReflectSchema> 
 	constructor(private readonly session: ToolSession) {}
 
 	static createIf(session: ToolSession): MemoryReflectTool | null {
-		return hasRecallBackend(session) ? new MemoryReflectTool(session) : null;
+		return hasReflectBackend(session) ? new MemoryReflectTool(session) : null;
 	}
 
 	async execute(_id: string, params: MemoryReflectParams, signal?: AbortSignal): Promise<AgentToolResult> {

@@ -32,10 +32,14 @@ export type { AgentActivitySnapshot, CoordinationDetails, JobSnapshot } from "./
 export * from "./image-gen";
 export * from "./learn";
 export * from "./manage-skill";
+export * from "./memory-compress";
 export * from "./memory-edit";
+export * from "./memory-forget";
 export * from "./memory-recall";
 export * from "./memory-reflect";
 export * from "./memory-retain";
+export * from "./memory-wake";
+export * from "./memory-zoom";
 export * from "./read";
 export * from "./report-tool-issue";
 export * from "./resolve";

@@ -6,7 +6,14 @@ import retainDescription from "../prompts/tools/retain.md" with { type: "text" }
 import type { ToolSession } from ".";
 import { isGlobalMemoryScopeAvailable } from "../memory-backend/global-scope";
 import { cfgMemoryBackend } from "../memory-backend/settings";
-import { hasRecallBackend, rememberToolFact, requireHindsight, requireMnemopi } from "./memory-tool-support";
+import { noteMany } from "../optmem/store";
+import {
+	hasRecallBackend,
+	optmemConfig,
+	rememberToolFact,
+	requireHindsight,
+	requireMnemopi,
+} from "./memory-tool-support";
 
 const retainItem = {
 	content: type("string").describe("information to remember"),
@@ -40,7 +47,12 @@ export class MemoryRetainTool implements AgentTool<MemoryRetainSchema, MemoryRet
 		(args as Partial<MemoryRetainParams>).items?.some(item => item.scope === "global") ? "write" : "read";
 	readonly label = "Retain";
 	get description(): string {
-		return prompt.render(retainDescription, { globalScope: isGlobalMemoryScopeAvailable(this.session) });
+		const optmem = cfgMemoryBackend.get(this.session.settings) === "optmem";
+		return prompt.render(retainDescription, {
+			globalScope: isGlobalMemoryScopeAvailable(this.session),
+			optmem,
+			entryBytes: optmem ? optmemConfig(this.session).entryBytes : undefined,
+		});
 	}
 	get parameters(): MemoryRetainSchema {
 		return isGlobalMemoryScopeAvailable(this.session) ? memoryRetainSchemaWithScope : memoryRetainSchemaBase;
@@ -59,6 +71,17 @@ export class MemoryRetainTool implements AgentTool<MemoryRetainSchema, MemoryRet
 		const { items } = params;
 		const count = items.length;
 		const anyGlobal = items.some(item => item.scope === "global");
+		if (cfgMemoryBackend.get(this.session.settings) === "optmem") {
+			const saved = noteMany(
+				optmemConfig(this.session),
+				items.map(item => item.content),
+			);
+			const first = saved.ids[0];
+			const last = saved.ids.at(-1);
+			const range = first === last ? `#${first}` : `#${first}–#${last}`;
+			const text = `${formatCount("memory", count)} stored as ${range}.${saved.next ? `\n\n${saved.next}` : ""}`;
+			return { content: [{ type: "text", text }], details: { count } };
+		}
 		if (cfgMemoryBackend.get(this.session.settings) === "mnemopi") {
 			const state = requireMnemopi(this.session);
 			// Resolve the global bank first, so an unsupported scoping mode rejects the batch before any item is stored.

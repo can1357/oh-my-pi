@@ -23,6 +23,8 @@ import { mnemopiBackend } from "@oh-my-pi/pi-coding-agent/mnemopi/backend";
 import { computeMnemopiBankScope } from "@oh-my-pi/pi-coding-agent/mnemopi/config";
 import { cfgMnemopiBank, cfgMnemopiRecallLimit, cfgMnemopiScoping } from "@oh-my-pi/pi-coding-agent/mnemopi/settings";
 import { getMnemopiSessionState } from "@oh-my-pi/pi-coding-agent/mnemopi/state";
+import { cfgOptmemDir } from "@oh-my-pi/pi-coding-agent/optmem/config";
+import { getOptmemSessionState } from "@oh-my-pi/pi-coding-agent/optmem/state";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AgentStorage } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
 import type { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
@@ -404,6 +406,27 @@ describe("AgentSession memory backend lifecycle", () => {
 		const rebuilt = getMnemopiSessionState(current);
 		expect(rebuilt).not.toBe(started);
 		expect(rebuilt?.config.recallLimit).toBe(2);
+	});
+
+	it("applies OptMem and exposes only its memory tools", async () => {
+		cfgMemoryBackend.override(settings, "optmem");
+		cfgOptmemDir.override(settings, path.join(tempDir.path(), "optmem"));
+		const current = createSession(builtinMemoryTools(tempDir.path()));
+		await current.applyMemoryBackend();
+		expect(getOptmemSessionState(current)).toBeDefined();
+		expect(current.getActiveToolNames()).toEqual(
+			expect.arrayContaining([
+				"read",
+				"retain",
+				"recall",
+				"memory_wake",
+				"memory_zoom",
+				"memory_compress",
+				"memory_forget",
+			]),
+		);
+		expect(current.getActiveToolNames()).not.toContain("reflect");
+		expect(current.getActiveToolNames()).not.toContain("memory_edit");
 	});
 
 	it("switches runtime state, memory tools, and prompt in one apply", async () => {

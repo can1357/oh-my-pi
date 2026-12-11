@@ -4236,6 +4236,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return resolveWebsocketPreference(this.settings, this.model);
 	}
 
+	/** Whether this session is the top-level agent or a subagent (`task`, eval, `/tan`, advisor). */
+	get agentKind(): "main" | "sub" {
+		return this.#agentKind;
+	}
+
 	getHindsightSessionState(): HindsightSessionState | undefined {
 		return this.#hindsightSessionState;
 	}

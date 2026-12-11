@@ -4,13 +4,45 @@ import { isHindsightConfigured, loadHindsightConfig } from "../hindsight/config"
 import type { HindsightSessionState } from "../hindsight/state";
 import { cfgMemoryBackend } from "../memory-backend/settings";
 import type { MnemopiBankTarget, MnemopiSessionState } from "../mnemopi/state";
+import { loadOptmemConfig, type OptmemConfig } from "../optmem/config";
 import type { ToolSession } from "./registry";
 
-/** Whether the session's memory backend serves retain/recall/reflect: Mnemopi, or a configured Hindsight. */
+/**
+ * Whether the session's memory backend serves retain/recall: Mnemopi, a
+ * configured Hindsight, or OptMem. OptMem subagents are inert: they cannot
+ * judge what the primary already knows, so they neither recall nor write.
+ */
 export function hasRecallBackend(session: ToolSession): boolean {
 	const backend = cfgMemoryBackend.get(session.settings);
 	if (backend === "mnemopi") return true;
+	if (backend === "optmem") return isOptmemWriter(session);
 	return backend === "hindsight" && isHindsightConfigured(loadHindsightConfig(session.settings));
+}
+
+/** Whether the backend synthesizes an answer across memories; OptMem has no `reflect`. */
+export function hasReflectBackend(session: ToolSession): boolean {
+	const backend = cfgMemoryBackend.get(session.settings);
+	if (backend === "mnemopi") return true;
+	return backend === "hindsight" && isHindsightConfigured(loadHindsightConfig(session.settings));
+}
+
+function isOptmemWriter(session: ToolSession): boolean {
+	return (
+		(session.taskDepth ?? 0) === 0 &&
+		session.agentKind !== "sub" &&
+		session.tanFork !== true &&
+		session.advisor !== true
+	);
+}
+
+/** Whether the session may use the OptMem tools (main sessions only). */
+export function hasOptmemBackend(session: ToolSession): boolean {
+	return cfgMemoryBackend.get(session.settings) === "optmem" && isOptmemWriter(session);
+}
+
+/** The active OptMem store configuration for this session. */
+export function optmemConfig(session: ToolSession): OptmemConfig {
+	return loadOptmemConfig(session.settings, session.settings.getAgentDir());
 }
 
 /** The session's Mnemopi state, or the error a tool reports when it is missing. */
