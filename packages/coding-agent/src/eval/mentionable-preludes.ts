@@ -5,6 +5,7 @@
  */
 import type { Setting } from "../config/registry";
 import type { Settings } from "../config/settings";
+import { cfgBrowserEnabled } from "../tools/browser/settings";
 import { cfgComputerEnabled } from "../tools/settings";
 import type { EvalPreludeDefinition } from "./preludes";
 
@@ -30,8 +31,17 @@ export const COMPUTER_PRELUDE: MentionablePrelude = {
 	setting: cfgComputerEnabled,
 };
 
+/** Scripted browser automation. */
+const BROWSER_PRELUDE: MentionablePrelude = {
+	name: "browser",
+	label: "Browser",
+	description: "Scripted browser automation",
+	icon: "globe",
+	setting: cfgBrowserEnabled,
+};
+
 /** Every mentionable prelude, in palette order. */
-export const MENTIONABLE_PRELUDES: readonly MentionablePrelude[] = [COMPUTER_PRELUDE];
+export const MENTIONABLE_PRELUDES: readonly MentionablePrelude[] = [COMPUTER_PRELUDE, BROWSER_PRELUDE];
 
 /** The mention URL of `prelude`: its `help://eval/<name>` docs. */
 export function preludeMentionUrl(prelude: MentionablePrelude): string {
