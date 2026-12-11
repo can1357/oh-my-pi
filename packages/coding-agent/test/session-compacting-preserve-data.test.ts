@@ -74,9 +74,9 @@ describe("session.compacting preserveData", () => {
 			{ prompt: "first prompt", context: ["first context"], preserveData: { extA: "a", extB: "b" } },
 		],
 		[
-			"lets a later handler explicit empty context array replace an earlier context",
+			"concatenates a later handler explicit empty context array onto an earlier context",
 			[{ context: ["first context"] }, { context: [] }],
-			{ context: [] },
+			{ context: ["first context"] },
 		],
 	])("%s", async (_label, handlers, expected) => {
 		expect(await emitCompacting(handlers)).toEqual(expected);
