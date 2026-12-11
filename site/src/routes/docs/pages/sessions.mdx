@@ -84,7 +84,7 @@ Deletion is permanent. If you might need a transcript later, run `/export` or co
 
 - **Move the current session to another directory**: run `/move <path>`. omp moves the saved session and its artifacts, updates its working directory, and lists it under the target folder.
 - **Move the current session into a new worktree**: run `/wt [branch]` (alias `/worktree`) to create a worktree with your current changes included and relocate the session into it.
-- **Move a project folder on disk**: close open omp sessions in that folder, then run `omp mv <source> <destination>`. It moves the directory on the same filesystem along with its saved omp sessions, prompt history, and recaps.
+- **Move a project folder on disk**: run `omp mv <source> <destination>` from a separate terminal. The daemon pauses affected writers, moves the directory and its history, then resumes those sessions at the new paths. If a writer cannot pause, the move does not start. If an older daemon lacks session leases, omp requests a handoff first. With no compatible daemon, the move is uncoordinated and concurrent writes can be lost.
 - **Add extra workspace directories**: use `/add-dir <path>`, `/remove-dir <path>`, and `/dirs` to work across multiple roots in one session.
 - **Transfer a session to another machine**:
 
