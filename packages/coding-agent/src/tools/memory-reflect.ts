@@ -6,6 +6,8 @@ import reflectDescription from "../prompts/tools/reflect.md" with { type: "text"
 import type { ToolSession } from ".";
 import { cfgMemoryBackend } from "../memory-backend/settings";
 import { hasRecallBackend, logFailure, requireHindsight, requireMnemopi } from "./memory-tool-support";
+import { redactMemorySecrets } from "../memory-backend/redact";
+import { obfuscateTextWithBoundary } from "../secrets/side-completion";
 
 const memoryReflectSchema = type({
 	query: type("string").describe("question to answer"),
@@ -56,8 +58,12 @@ export class MemoryReflectTool implements AgentTool<typeof memoryReflectSchema> 
 		const state = requireHindsight(this.session);
 		return logFailure("reflect", { bankId: state.bankId }, async () => {
 			await ensureBankExists(state.client, state.bankId, state.config, state.banksSet);
-			const response = await state.client.reflect(state.bankId, query, {
-				context,
+			const obfuscator = this.session.getObfuscator?.();
+			const safeQuery = redactMemorySecrets(obfuscateTextWithBoundary(obfuscator, query));
+			const safeContext =
+				context === undefined ? undefined : redactMemorySecrets(obfuscateTextWithBoundary(obfuscator, context));
+			const response = await state.client.reflect(state.bankId, safeQuery, {
+				context: safeContext,
 				budget: state.config.recallBudget,
 				tags: state.recallTags,
 				tagsMatch: state.recallTagsMatch,

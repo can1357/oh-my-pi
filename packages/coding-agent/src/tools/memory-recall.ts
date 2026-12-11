@@ -6,6 +6,8 @@ import recallDescription from "../prompts/tools/recall.md" with { type: "text" }
 import type { ToolSession } from ".";
 import { cfgMemoryBackend } from "../memory-backend/settings";
 import { hasRecallBackend, logFailure, requireHindsight, requireMnemopi } from "./memory-tool-support";
+import { redactMemorySecrets } from "../memory-backend/redact";
+import { obfuscateTextWithBoundary } from "../secrets/side-completion";
 
 const memoryRecallSchema = type({
 	query: type("string").describe("natural language search query"),
@@ -53,7 +55,8 @@ export class MemoryRecallTool implements AgentTool<typeof memoryRecallSchema> {
 		}
 		const state = requireHindsight(this.session);
 		return logFailure("recall", { bankId: state.bankId }, async () => {
-			const response = await state.client.recall(state.bankId, query, {
+			const safeQuery = redactMemorySecrets(obfuscateTextWithBoundary(this.session.getObfuscator?.(), query));
+			const response = await state.client.recall(state.bankId, safeQuery, {
 				budget: state.config.recallBudget,
 				maxTokens: state.config.recallMaxTokens,
 				types: state.config.recallTypes.length > 0 ? state.config.recallTypes : undefined,

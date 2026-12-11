@@ -39,6 +39,9 @@ import {
 } from "../config/model-resolver";
 import type { Settings } from "../config/settings";
 import { MAIN_AGENT_ID } from "../registry/agent-registry";
+import { mapNativeSchema, schemaHasSecretConstraint } from "../secrets/message-transform";
+import type { SecretObfuscator } from "../secrets/obfuscator";
+import { completeWithSecretBoundary, obfuscateTextWithBoundary } from "../secrets/side-completion";
 import { Semaphore } from "../task/parallel";
 import type { ToolSession } from "../tools";
 import { ToolError } from "../tools/tool-errors";
@@ -455,12 +458,17 @@ async function executeCompletion(
 	const registry = session.modelRegistry;
 	if (!registry) throw new ToolError("completion() has no model registry.");
 
-	const tools: Tool[] | undefined = schema
+	const obfuscator = session.getObfuscator?.();
+	const safeSchema =
+		schema && obfuscator?.obfuscates()
+			? (mapNativeSchema(schema, text => obfuscator.obfuscate(text)) as Record<string, unknown>)
+			: schema;
+	const tools: Tool[] | undefined = safeSchema
 		? [
 				{
 					name: STRUCTURED_TOOL_NAME,
 					description: "Return your answer by calling this tool with the requested structured fields.",
-					parameters: schema,
+					parameters: safeSchema,
 					strict: false,
 				},
 			]
@@ -503,33 +511,46 @@ async function executeCompletion(
 				continue;
 			}
 			if (index > 0) retriesUsed += 1;
-			response = await instrumentedCompleteSimple(
-				model,
+			let safePrompt = prompt;
+			response = await completeWithSecretBoundary(
 				{
 					systemPrompt,
 					messages: [{ role: "user", content: [{ type: "text", text: prompt }], timestamp: Date.now() }],
 					tools,
 				},
-				{
-					apiKey: registry.resolver(model, session.getSessionId?.() ?? undefined),
-					signal,
-					reasoning: candidate.reasoning,
-					disableReasoning: candidate.disableReasoning,
-					toolChoice: schema ? { type: "tool", name: STRUCTURED_TOOL_NAME } : undefined,
-					// Capture this request's raw provider frames (SSE / synthesized WS
-					// frames): the local buffer backs the on-error dump; the session
-					// buffer surfaces the same frames in `/debug`.
-					onSseEvent: (event, model) => {
-						rawBuffer.recordEvent(event, model);
-						session.rawSseDebugBuffer?.recordEvent(event, model);
-					},
+				{ obfuscator, settings: session.settings, obfuscateSystemPrompt: true },
+				safeContext => {
+					const firstBlock = safeContext.messages[0]?.content;
+					if (Array.isArray(firstBlock) && firstBlock[0]?.type === "text") {
+						safePrompt = firstBlock[0].text;
+					}
+					return instrumentedCompleteSimple(
+						model!,
+						safeContext,
+						{
+							apiKey: registry.resolver(model!, session.getSessionId?.() ?? undefined),
+							signal,
+							reasoning: candidate.reasoning,
+							disableReasoning: candidate.disableReasoning,
+							toolChoice: safeSchema ? { type: "tool", name: STRUCTURED_TOOL_NAME } : undefined,
+							// Capture this request's raw provider frames (SSE / synthesized WS
+							// frames): the local buffer backs the on-error dump; the session
+							// buffer surfaces the same frames in `/debug`.
+							onSseEvent: obfuscator?.obfuscates()
+								? undefined
+								: (event, eventModel) => {
+										rawBuffer.recordEvent(event, eventModel);
+										session.rawSseDebugBuffer?.recordEvent(event, eventModel);
+									},
+						},
+						{ telemetry, oneshotKind: "eval_completion" },
+					);
 				},
-				{ telemetry, oneshotKind: "eval_completion" },
 			);
 			session.costGate?.record(response.usage.cost.total);
-			journal?.(response, prompt);
+			journal?.(response, safePrompt);
 		} catch (error) {
-			failAttempt(attempt, error, signal);
+			failAttempt(attempt, error, signal, obfuscator);
 			lastError = error;
 			if (signal.aborted || index === candidates.length - 1) throw error;
 			continue;
@@ -539,8 +560,10 @@ async function executeCompletion(
 			throw new ToolError("completion() request aborted.");
 		}
 		if (response.stopReason === "error") {
-			lastError = new ToolError(response.errorMessage ?? "completion() request failed.");
-			failAttempt(attempt, lastError, signal);
+			lastError = new ToolError(
+				obfuscateTextWithBoundary(obfuscator, response.errorMessage ?? "completion() request failed."),
+			);
+			failAttempt(attempt, lastError, signal, obfuscator);
 			if (!signal.aborted && index < candidates.length - 1) continue;
 			throw lastError;
 		}
@@ -556,7 +579,7 @@ async function executeCompletion(
 	try {
 		resultText = responseText(response, schema);
 	} catch (error) {
-		failAttempt(attempt, error, signal);
+		failAttempt(attempt, error, signal, obfuscator);
 		throw error;
 	}
 	attempt.outcome = "succeeded";
@@ -566,9 +589,14 @@ async function executeCompletion(
 	};
 }
 
-function failAttempt(attempt: CompletionAttempt, error: unknown, signal: AbortSignal): void {
+function failAttempt(
+	attempt: CompletionAttempt,
+	error: unknown,
+	signal: AbortSignal,
+	obfuscator?: SecretObfuscator,
+): void {
 	attempt.outcome = signal.aborted ? "cancelled" : "failed";
-	attempt.error = error instanceof Error ? error.message : String(error);
+	attempt.error = obfuscateTextWithBoundary(obfuscator, error instanceof Error ? error.message : String(error));
 }
 
 function responseText(response: AssistantMessage, schema: Record<string, unknown> | undefined): string {
@@ -632,6 +660,10 @@ export async function runEvalCompletion(
 		);
 	}
 	const journalRole = role;
+	const obfuscator = options.session.getObfuscator?.();
+	if (schema && obfuscator && schemaHasSecretConstraint(schema, obfuscator)) {
+		throw new ToolError("completion() schema constraints (enum, const, default, pattern) cannot contain secrets.");
+	}
 
 	return retainCompletionHandle("cmp", options, async (signal, attempts) => {
 		const rawBuffer = new RawSseDebugBuffer();

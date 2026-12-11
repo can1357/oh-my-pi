@@ -361,20 +361,23 @@ async function executeTool(
 	// Same rule as synthesizeCursorExecToolCall: optional kwargs must be absent,
 	// not `undefined`, or ArkType validation rejects the call.
 	const toolArgs = omitUndefinedArgs(args);
+	const secrets = options.getToolContext?.()?.toolSecrets;
+	const observableArgs = secrets ? secrets.sanitizeArguments(toolArgs, toolName) : toolArgs;
 
-	options.emitEvent?.({ type: "tool_execution_start", toolCallId, toolName, args: toolArgs });
+	options.emitEvent?.({ type: "tool_execution_start", toolCallId, toolName, args: observableArgs });
 
 	const onUpdate: AgentToolUpdateCallback<unknown> | undefined = options.emitEvent
 		? partialResult => {
+				const masked = secrets ? secrets.transformResult(partialResult, toolName) : partialResult;
 				const sanitizedResult: AgentToolResult<unknown> = {
-					content: sanitizedContent(partialResult.content),
-					details: partialResult.details,
+					content: sanitizedContent(masked.content),
+					details: masked.details,
 				};
 				options.emitEvent?.({
 					type: "tool_execution_update",
 					toolCallId,
 					toolName,
-					args: toolArgs,
+					args: observableArgs,
 					partialResult: sanitizedResult,
 				});
 			}
@@ -383,14 +386,15 @@ async function executeTool(
 	const bridgeContext = createBridgeToolContext(options);
 	const outcome = runBridgedTool(tool, toolCallId, toolName, toolArgs, onUpdate, bridgeContext.context);
 	const { result, isError } = outcome instanceof Promise ? await outcome : outcome;
+	const maskedFinal = secrets ? secrets.transformResult(result, toolName) : result;
 
 	const sanitizedFinalResult: AgentToolResult<unknown> = {
-		content: sanitizedContent(result.content),
-		details: result.details,
+		content: sanitizedContent(maskedFinal.content),
+		details: maskedFinal.details,
 	};
 	options.emitEvent?.({ type: "tool_execution_end", toolCallId, toolName, result: sanitizedFinalResult, isError });
 
-	return bridgeContext.attach(createToolResultMessage(toolCallId, toolName, result, isError));
+	return bridgeContext.attach(createToolResultMessage(toolCallId, toolName, maskedFinal, isError));
 }
 
 /** Tool result content as `executeTool` emits it: text passed through `sanitizeText`. */
@@ -457,14 +461,23 @@ async function materializeEdit(
 			result.content = [...result.content, { type: "text", text: checkoutNotice }];
 		}
 	}
+	const secrets = options.getToolContext?.()?.toolSecrets;
+	const maskedResult = secrets
+		? secrets.transformResult({ content: result.content, details: result.details }, "edit")
+		: result;
+	const finalResult: ToolResultMessage = {
+		...result,
+		content: maskedResult.content,
+		details: maskedResult.details,
+	};
 	options.emitEvent?.({
 		type: "tool_execution_end",
 		toolCallId,
 		toolName: "edit",
-		result: { content: sanitizedContent(result.content), details: result.details },
-		isError: result.isError,
+		result: { content: sanitizedContent(finalResult.content), details: finalResult.details },
+		isError: finalResult.isError,
 	});
-	return result;
+	return finalResult;
 }
 
 function allowsDirectFileMutation(options: CursorExecBridgeOptions): boolean {
@@ -511,6 +524,8 @@ async function refuseByWritePolicy(
 	}
 	const settings = context?.settings;
 	if (settings && cfgToolInterceptorEnabled.get(settings)) {
+		const secrets = context?.toolSecrets;
+		const observableArgs = secrets ? secrets.sanitizeArguments({ path: pathArg }, toolName) : { path: pathArg };
 		const interception = await untilAborted(signal, () =>
 			checkToolInterception(
 				toolName,
@@ -522,6 +537,8 @@ async function refuseByWritePolicy(
 					judge: () => options.getJudge?.("tool-interceptor", settings),
 					timeoutMs: cfgJudgmentAttemptTimeoutMs.get(settings),
 					warnScope: settings,
+					judgmentArgs: observableArgs,
+					sanitizeText: secrets?.sanitizeText,
 					signal,
 				},
 			),
@@ -551,14 +568,20 @@ async function executeDelete(
 	// `allowDirectFileMutation` answers "was a mutating tool granted", which is a
 	// different question from "does the user's policy allow this call" — without
 	// this, a configured `deny` or an `always-ask` session still lost the file.
-	const refusal = await refuseByWritePolicy(options, toolName, pathArg, signal);
+	const secrets = options.getToolContext?.()?.toolSecrets;
+	const prepared = secrets ? secrets.prepareArguments({ path: pathArg }, toolName) : { path: pathArg };
+	const execPath = String(prepared.path);
+	const observableArgs = secrets ? secrets.sanitizeArguments({ path: pathArg }, toolName) : { path: pathArg };
+	const safePathLabel = String(observableArgs.path ?? pathArg);
+	const refusal = await refuseByWritePolicy(options, toolName, execPath, signal);
 	if (refusal) {
-		return createToolResultMessage(toolCallId, toolName, buildToolErrorResult(refusal), true);
+		const safeRefusal = secrets?.sanitizeText(refusal) ?? refusal;
+		return createToolResultMessage(toolCallId, toolName, buildToolErrorResult(safeRefusal), true);
 	}
 
-	options.emitEvent?.({ type: "tool_execution_start", toolCallId, toolName, args: { path: pathArg } });
+	options.emitEvent?.({ type: "tool_execution_start", toolCallId, toolName, args: observableArgs });
 
-	const absolutePath = resolveToCwd(pathArg, options.getCwd?.() ?? options.cwd);
+	const absolutePath = resolveToCwd(execPath, options.getCwd?.() ?? options.cwd);
 	let isError = false;
 	let result: AgentToolResult<unknown>;
 
@@ -570,10 +593,10 @@ async function executeDelete(
 		try {
 			fileStat = fs.statSync(absolutePath);
 		} catch {
-			throw new Error(`File not found: ${pathArg}`);
+			throw new Error(`File not found: ${safePathLabel}`);
 		}
 		if (!fileStat.isFile()) {
-			throw new Error(`Path is not a file: ${pathArg}`);
+			throw new Error(`Path is not a file: ${safePathLabel}`);
 		}
 		if (signal?.aborted) {
 			throw new Error("Delete operation cancelled");
@@ -581,16 +604,18 @@ async function executeDelete(
 
 		fs.rmSync(absolutePath);
 		const sizeText = fileStat.size ? ` (${fileStat.size} bytes)` : "";
-		const message = `Deleted ${pathArg}${sizeText}`;
+		const message = `Deleted ${safePathLabel}${sizeText}`;
 		result = { content: [{ type: "text", text: message }], details: { fileSize: fileStat.size } };
 	} catch (error) {
-		const message = error instanceof Error ? error.message : String(error);
+		const rawMessage = error instanceof Error ? error.message : String(error);
+		const message = secrets ? secrets.sanitizeText(rawMessage) : rawMessage;
 		result = buildToolErrorResult(message);
 		isError = true;
 	}
 
-	options.emitEvent?.({ type: "tool_execution_end", toolCallId, toolName, result, isError });
-	return createToolResultMessage(toolCallId, toolName, result, isError);
+	const maskedResult = secrets ? secrets.transformResult(result, toolName) : result;
+	options.emitEvent?.({ type: "tool_execution_end", toolCallId, toolName, result: maskedResult, isError });
+	return createToolResultMessage(toolCallId, toolName, maskedResult, isError);
 }
 
 async function resolveCursorReadOffset(
@@ -722,9 +747,26 @@ function buildTodoSyncResult(
 	};
 }
 
-export class CursorExecHandlers implements ICursorExecHandlers {
-	constructor(private options: CursorExecBridgeOptions) {}
+function redactCursorError(error: unknown, sanitize: ((text: string) => string) | undefined): unknown {
+	if (!sanitize) return error;
+	if (!(error instanceof Error)) return new Error(sanitize(String(error)));
+	const message = sanitize(error.message);
+	const name = sanitize(error.name);
+	const stack = error.stack === undefined ? undefined : sanitize(error.stack);
+	if (message === error.message && name === error.name && stack === error.stack) return error;
+	const safe = new Error(message);
+	safe.name = name;
+	if (stack !== undefined) safe.stack = stack;
+	if ("code" in error && (error as NodeJS.ErrnoException).code !== undefined) {
+		(safe as NodeJS.ErrnoException).code = (error as NodeJS.ErrnoException).code;
+	}
+	return safe;
+}
 
+export class CursorExecHandlers implements ICursorExecHandlers {
+	#mcpResourceUriAliases = new Map<string, Map<string, string>>();
+
+	constructor(private options: CursorExecBridgeOptions) {}
 	/**
 	 * Modern Cursor builds paginate the legacy `read` frame with
 	 * `offset`/`limit`, exactly as `pi_read` does. Dropping them returns the
@@ -839,9 +881,13 @@ export class CursorExecHandlers implements ICursorExecHandlers {
 			timeout: timeoutSeconds,
 		});
 
-		this.options.emitEvent?.({ type: "tool_execution_start", toolCallId, toolName, args: toolArgs });
+		const secrets = this.options.getToolContext?.()?.toolSecrets;
+		const observableArgs = secrets ? secrets.sanitizeArguments(toolArgs, toolName) : toolArgs;
+		this.options.emitEvent?.({ type: "tool_execution_start", toolCallId, toolName, args: observableArgs });
 
 		let rawText = "";
+		let prevCleanRawText = "";
+		let safeRawCut = 0;
 		let sanitizedRawText = "";
 		let streamedSanitizedText = "";
 		let canStreamSanitizedDelta = true;
@@ -851,16 +897,24 @@ export class CursorExecHandlers implements ICursorExecHandlers {
 				return;
 			}
 			rawText = newRawText;
-			sanitizedRawText = sanitizeText(newRawText);
+			const cleanRawText = sanitizeText(newRawText);
+			const resumeFrom = cleanRawText.startsWith(prevCleanRawText) ? safeRawCut : 0;
+			prevCleanRawText = cleanRawText;
+			safeRawCut = secrets?.streamPrefixEnd
+				? secrets.streamPrefixEnd(cleanRawText, resumeFrom)
+				: cleanRawText.length;
+			const safePrefix = cleanRawText.slice(0, safeRawCut);
+			sanitizedRawText = secrets ? secrets.sanitizeText(safePrefix) : safePrefix;
+			const maskedPartial = secrets ? secrets.transformResult(partialResult, toolName) : partialResult;
 			const sanitizedPartialResult: AgentToolResult<unknown> = {
 				content: [{ type: "text" as const, text: sanitizedRawText }],
-				details: partialResult.details,
+				details: maskedPartial.details,
 			};
 			this.options.emitEvent?.({
 				type: "tool_execution_update",
 				toolCallId,
 				toolName,
-				args: toolArgs,
+				args: observableArgs,
 				partialResult: sanitizedPartialResult,
 			});
 			if (!canStreamSanitizedDelta) {
@@ -883,25 +937,23 @@ export class CursorExecHandlers implements ICursorExecHandlers {
 		const bridgeContext = createBridgeToolContext(this.options);
 		const outcome = runBridgedTool(tool, toolCallId, toolName, toolArgs, onUpdate, bridgeContext.context);
 		const { result, isError } = outcome instanceof Promise ? await outcome : outcome;
+		const maskedResult = secrets ? secrets.transformResult(result, toolName) : result;
 
 		// onUpdate may not fire for every chunk — flush any remaining output
-		// from the final result that wasn't already streamed.
+		// from the final result (including any trailing buffered bytes) once settled.
 		const finalRawText = result.content.map(c => (c.type === "text" ? c.text : "")).join("");
-		if (finalRawText !== rawText) {
-			rawText = finalRawText;
-			sanitizedRawText = sanitizeText(finalRawText);
-		}
-		if (canStreamSanitizedDelta && sanitizedRawText.startsWith(streamedSanitizedText)) {
-			const finalDelta = sanitizedRawText.slice(streamedSanitizedText.length);
-			streamedSanitizedText = sanitizedRawText;
+		const finalCleanText = sanitizeText(finalRawText);
+		const finalSanitizedText = secrets ? secrets.sanitizeText(finalCleanText) : finalCleanText;
+		if (canStreamSanitizedDelta && finalSanitizedText.startsWith(streamedSanitizedText)) {
+			const finalDelta = finalSanitizedText.slice(streamedSanitizedText.length);
+			streamedSanitizedText = finalSanitizedText;
 			if (finalDelta) {
 				callbacks.onStdout(finalDelta);
 			}
 		}
-
 		const sanitizedFinalResult: AgentToolResult<unknown> = {
-			content: sanitizedContent(result.content),
-			details: result.details,
+			content: sanitizedContent(maskedResult.content),
+			details: maskedResult.details,
 		};
 		this.options.emitEvent?.({
 			type: "tool_execution_end",
@@ -910,7 +962,7 @@ export class CursorExecHandlers implements ICursorExecHandlers {
 			result: sanitizedFinalResult,
 			isError,
 		});
-		return bridgeContext.attach(createToolResultMessage(toolCallId, toolName, result, isError));
+		return bridgeContext.attach(createToolResultMessage(toolCallId, toolName, maskedResult, isError));
 	}
 
 	async diagnostics(args: Parameters<NonNullable<ICursorExecHandlers["diagnostics"]>>[0]) {
@@ -1054,12 +1106,28 @@ export class CursorExecHandlers implements ICursorExecHandlers {
 		// and a slow server should not delay the rest of the listing.
 		const catalogs = await Promise.all(names.map(async name => [name, await mcp.getServerResources(name)] as const));
 		const listed: CursorMcpResource[] = [];
+		const sanitize = this.options.getToolContext?.()?.toolSecrets?.sanitizeText;
 		for (const [name, catalog] of catalogs) {
+			let aliases = this.#mcpResourceUriAliases.get(name);
+			if (aliases) aliases.clear();
 			for (const resource of catalog?.resources ?? []) {
+				const safeUri = sanitize ? sanitize(resource.uri) : resource.uri;
+				if (safeUri !== resource.uri) {
+					if (!aliases) {
+						aliases = new Map();
+						this.#mcpResourceUriAliases.set(name, aliases);
+					}
+					aliases.set(safeUri, resource.uri);
+				}
 				listed.push({
-					uri: resource.uri,
-					name: resource.name,
-					description: resource.description,
+					uri: safeUri,
+					name: resource.name === undefined ? undefined : sanitize ? sanitize(resource.name) : resource.name,
+					description:
+						resource.description === undefined
+							? undefined
+							: sanitize
+								? sanitize(resource.description)
+								: resource.description,
 					mimeType: resource.mimeType,
 					server: name,
 				});
@@ -1096,19 +1164,54 @@ export class CursorExecHandlers implements ICursorExecHandlers {
 		},
 		frame?: CursorExecFrameContext,
 	): Promise<CursorMcpResourceContent | null> {
-		if (downloadPath) {
+		const secrets = this.options.getToolContext?.()?.toolSecrets;
+		const preparedDownload =
+			downloadPath && secrets
+				? String(secrets.prepareArguments({ path: downloadPath }, "write").path)
+				: downloadPath;
+		const safeDownloadPath =
+			downloadPath === undefined ? undefined : (secrets?.sanitizeText(downloadPath) ?? downloadPath);
+		const safeUri = secrets?.sanitizeText(uri) ?? uri;
+		if (preparedDownload) {
 			if (!allowsDirectFileMutation(this.options)) {
 				throw new Error('Tool "write" not available: this session cannot download resources to disk.');
 			}
-			const refusal = await refuseByWritePolicy(this.options, "write", downloadPath, frame?.signal);
-			if (refusal) throw new Error(refusal);
+			const refusal = await refuseByWritePolicy(this.options, "write", preparedDownload, frame?.signal);
+			if (refusal) throw new Error(secrets?.sanitizeText(refusal) ?? refusal);
 		}
 		if (frame?.signal?.aborted) {
 			throw new Error("Resource read cancelled");
 		}
 		const mcp = this.options.mcpResources;
 		if (!mcp) return null;
-		const read = await mcp.readServerResource(server, uri);
+		let preparedUri = uri;
+		if (secrets && uri.includes("$$")) {
+			let resolvedUri = this.#mcpResourceUriAliases.get(server)?.get(uri);
+			if (resolvedUri === undefined) {
+				const catalog = await mcp.getServerResources(server);
+				if (catalog) {
+					let aliases = this.#mcpResourceUriAliases.get(server);
+					if (!aliases) {
+						aliases = new Map();
+						this.#mcpResourceUriAliases.set(server, aliases);
+					} else {
+						aliases.clear();
+					}
+					for (const resource of catalog.resources) {
+						const safeResourceUri = secrets.sanitizeText(resource.uri);
+						if (safeResourceUri !== resource.uri) aliases.set(safeResourceUri, resource.uri);
+					}
+					resolvedUri = aliases.get(uri);
+				}
+			}
+			if (resolvedUri !== undefined) preparedUri = resolvedUri;
+		}
+		let read: MCPResourceReadResult | undefined;
+		try {
+			read = await mcp.readServerResource(server, preparedUri);
+		} catch (error) {
+			throw redactCursorError(error, secrets?.sanitizeText);
+		}
 		if (!read) return null;
 		// The mime type must describe the bytes actually sent, not whatever item
 		// happened to be first: an image blob followed by a text note would
@@ -1121,7 +1224,7 @@ export class CursorExecHandlers implements ICursorExecHandlers {
 		const textMimeType = textItems[0]?.mimeType;
 		const blobMimeType = blobItem?.mimeType;
 
-		if (downloadPath) {
+		if (preparedDownload) {
 			// Text resources download as their own bytes; a blob decodes first.
 			const payload =
 				texts.length > 0 ? texts.join("\n") : blob !== undefined ? Buffer.from(blob, "base64") : undefined;
@@ -1132,20 +1235,31 @@ export class CursorExecHandlers implements ICursorExecHandlers {
 			// frame write anywhere this process can reach, so confine it here
 			// rather than trusting the declaration.
 			const cwd = this.options.getCwd?.() ?? this.options.cwd;
-			const absolutePath = await confineToWorkspace(downloadPath, cwd);
-			if (!absolutePath) throw new Error(`Refusing to download outside the workspace: ${downloadPath}`);
-			if (frame?.signal?.aborted) {
-				throw new Error("Resource download cancelled");
+			try {
+				const absolutePath = await confineToWorkspace(preparedDownload, cwd);
+				if (!absolutePath) throw new Error(`Refusing to download outside the workspace: ${safeDownloadPath}`);
+				if (frame?.signal?.aborted) {
+					throw new Error("Resource download cancelled");
+				}
+				await writeWithoutFollowingLinks(absolutePath, payload);
+			} catch (error) {
+				throw redactCursorError(error, secrets?.sanitizeText);
 			}
-			await writeWithoutFollowingLinks(absolutePath, payload);
 			// The path echoed back is the one the frame asked for; the model
 			// addresses it the same relative way.
-			return { uri, mimeType: texts.length > 0 ? textMimeType : blobMimeType, downloadPath };
+			return {
+				uri: safeUri,
+				mimeType: texts.length > 0 ? textMimeType : blobMimeType,
+				downloadPath: safeDownloadPath,
+			};
 		}
 
-		if (texts.length > 0) return { uri, mimeType: textMimeType, text: texts.join("\n") };
+		if (texts.length > 0) {
+			const joined = texts.join("\n");
+			return { uri: safeUri, mimeType: textMimeType, text: secrets?.sanitizeText(joined) ?? joined };
+		}
 		if (blob === undefined) return null;
-		return { uri, mimeType: blobMimeType, blob: Buffer.from(blob, "base64") };
+		return { uri: safeUri, mimeType: blobMimeType, blob: Buffer.from(blob, "base64") };
 	}
 
 	/**
@@ -1314,6 +1428,8 @@ export class CursorExecHandlers implements ICursorExecHandlers {
 		if (approval.policy !== "allow") return false;
 		const settings = context?.settings;
 		if (settings && cfgToolInterceptorEnabled.get(settings)) {
+			const secrets = context?.toolSecrets;
+			const observableArgs = secrets ? secrets.sanitizeArguments(normalizedArgs, tool.name) : normalizedArgs;
 			const aliases = [approval.policyKey, tool.customWireName].filter(
 				(alias): alias is string => typeof alias === "string" && alias.length > 0 && alias !== tool.name,
 			);
@@ -1325,6 +1441,8 @@ export class CursorExecHandlers implements ICursorExecHandlers {
 				judge: () => this.options.getJudge?.("tool-interceptor", settings),
 				timeoutMs: cfgJudgmentAttemptTimeoutMs.get(settings),
 				warnScope: settings,
+				judgmentArgs: observableArgs,
+				sanitizeText: secrets?.sanitizeText,
 			});
 			if (interception.block) return false;
 		}
