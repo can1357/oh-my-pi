@@ -13,7 +13,7 @@ import {
 	unknownWeight,
 } from "../../config";
 import { hasCjk, matchesWordForm } from "../../util/regex";
-import { currentEmbeddingModel, embedQuery } from "../embeddings";
+import { currentEmbeddingModel, effectiveDenseMinCosine, embedQuery } from "../embeddings";
 import { mmrRerank } from "../mmr";
 import { type OrchestratedRecallResult, orchestrateRecall } from "../orchestrator";
 import { POLYPHONIC_MAX_COMBINED_SCORE } from "../polyphonic-recall";
@@ -814,12 +814,13 @@ function scoreCandidate(
 	weights: readonly [number, number, number],
 	trust: TrustWeights,
 	options: RecallOptionsInternal,
+	denseFloor: number,
 ): RecallResult | null {
 	const content = asString(candidate.row.content);
 	const searchableContent = asString(candidate.row.embed_text) || content;
 	const lexical = lexicalGroupRelevance(queryGroups, searchableContent);
 	const minRel = minimumRelevance(queryTokens);
-	if (lexical < minRel && candidate.signals.dense < 0.65) return null;
+	if (lexical < minRel && candidate.signals.dense < denseFloor) return null;
 	const [vecWeight, ftsWeight, importanceWeight] = weights;
 	const importance = asNumber(candidate.row.importance, 0.5);
 	const decay =
@@ -1082,8 +1083,9 @@ export async function recall(
 		const candidates = collectMemoryCandidates(beam, query, topK, temporalOptions);
 		const trust = resolveTrustWeights();
 		const scored: RecallResult[] = [];
+		const denseFloor = effectiveDenseMinCosine(currentEmbeddingModel());
 		for (const candidate of candidates) {
-			const result = scoreCandidate(candidate, tokens, tokenGroups, weights, trust, temporalOptions);
+			const result = scoreCandidate(candidate, tokens, tokenGroups, weights, trust, temporalOptions, denseFloor);
 			if (result !== null) scored.push(result);
 		}
 		scored.sort((left, right) => (right.score ?? 0) - (left.score ?? 0));
