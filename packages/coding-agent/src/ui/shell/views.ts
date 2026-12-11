@@ -65,51 +65,85 @@ function isUiNode(value: JSXNode): value is UiNode {
 	return typeof value === "object" && value !== null && !Array.isArray(value) && "kind" in value;
 }
 
-/** An ordered run of owned single-node views. */
+function disposeEntry(entry: ViewEntry): void {
+	entry.dispose();
+}
+
+/**
+ * An ordered run of owned single-node views.
+ *
+ * Every read hands out a list that never changes afterwards; the next change copies it first.
+ * Changes between two reads (a transcript replay mounting thousands of blocks) edit one private
+ * list in place, so a run of appends costs one copy, not one per append.
+ */
 export class ViewList<T extends ViewEntry = ViewEntry> {
-	readonly #entries = signal<readonly T[]>([]);
+	#list: T[] = [];
+	/** `#list` was handed out: the next change copies it. */
+	#shared = false;
+	readonly #version = signal(0);
+
+	/** Called on removal, not on transfer via `take`; a staged list may borrow some of its entries. */
+	constructor(private readonly release: (entry: T) => void = disposeEntry) {}
 
 	/** Entries in order (reactive). */
-	readonly entries: Accessor<readonly T[]> = () => this.#entries();
+	readonly entries: Accessor<readonly T[]> = () => {
+		this.#version();
+		return this.peek();
+	};
 
 	/** Their nodes, as a region draws them (reactive). */
-	readonly nodes: Accessor<readonly UiNode[]> = () => this.#entries().map(entry => entry.node);
+	readonly nodes: Accessor<readonly UiNode[]> = () => {
+		this.#version();
+		return this.#list.map(entry => entry.node);
+	};
 
 	get length(): number {
-		return this.#entries.peek().length;
+		return this.#list.length;
+	}
+
+	/** Read one entry without publishing a snapshot of the whole list. */
+	at(index: number): T | undefined {
+		return this.#list.at(index);
 	}
 
 	/** Snapshot without subscribing. */
 	peek(): readonly T[] {
-		return this.#entries.peek();
+		this.#shared = true;
+		return this.#list;
 	}
 
 	push(...entries: T[]): void {
-		if (entries.length > 0) this.#entries.set([...this.#entries.peek(), ...entries]);
+		if (entries.length === 0) return;
+		this.#writable().push(...entries);
+		this.#changed();
 	}
 
 	/** Insert before `anchor`, or at the end when it is gone. */
 	insertBefore(anchor: T, entry: T): void {
-		const list = this.#entries.peek();
+		const list = this.#writable();
 		const index = list.indexOf(anchor);
-		this.#entries.set(index < 0 ? [...list, entry] : [...list.slice(0, index), entry, ...list.slice(index)]);
+		if (index < 0) list.push(entry);
+		else list.splice(index, 0, entry);
+		this.#changed();
 	}
 
 	/** Move listed `entry` to the end, keeping it mounted. */
 	move(entry: T): void {
-		const list = this.#entries.peek();
-		const index = list.indexOf(entry);
+		const index = this.#list.indexOf(entry);
 		if (index < 0) return;
-		this.#entries.set([...list.toSpliced(index, 1), entry]);
+		const list = this.#writable();
+		list.splice(index, 1);
+		list.push(entry);
+		this.#changed();
 	}
 
-	/** Remove and dispose `entry`; false when it is not listed. */
+	/** Remove and release `entry`; false when it is not listed. */
 	remove(entry: T): boolean {
-		const list = this.#entries.peek();
-		const index = list.indexOf(entry);
+		const index = this.#list.indexOf(entry);
 		if (index < 0) return false;
-		this.#entries.set(list.toSpliced(index, 1));
-		entry.dispose();
+		this.#writable().splice(index, 1);
+		this.#changed();
+		this.release(entry);
 		return true;
 	}
 
@@ -117,19 +151,18 @@ export class ViewList<T extends ViewEntry = ViewEntry> {
 	retain(keep: (entry: T) => boolean): void {
 		const kept: T[] = [];
 		const removed: T[] = [];
-		for (const entry of this.#entries.peek()) (keep(entry) ? kept : removed).push(entry);
+		for (const entry of this.#list) (keep(entry) ? kept : removed).push(entry);
 		if (removed.length === 0) return;
-		this.#entries.set(kept);
-		for (const entry of removed) entry.dispose();
+		this.#replace(kept);
+		for (const entry of removed) this.release(entry);
 	}
 
 	/** Remove and dispose every entry from `index` on; returns what was removed. */
 	truncate(index: number): readonly T[] {
-		const list = this.#entries.peek();
-		if (index >= list.length) return [];
-		const removed = list.slice(index);
-		this.#entries.set(list.slice(0, index));
-		for (const entry of removed) entry.dispose();
+		if (index >= this.#list.length) return [];
+		const removed = this.#list.slice(index);
+		this.#replace(this.#list.slice(0, index));
+		for (const entry of removed) this.release(entry);
 		return removed;
 	}
 
@@ -139,8 +172,27 @@ export class ViewList<T extends ViewEntry = ViewEntry> {
 
 	/** Empty the list without disposing anything; returns the entries, now the caller's. */
 	take(): readonly T[] {
-		const list = this.#entries.peek();
-		this.#entries.set([]);
+		const list = this.#list;
+		this.#replace([]);
 		return list;
+	}
+
+	/** `#list`, safe to edit: copied first when it was handed out. */
+	#writable(): T[] {
+		if (this.#shared) {
+			this.#list = this.#list.slice();
+			this.#shared = false;
+		}
+		return this.#list;
+	}
+
+	#replace(list: T[]): void {
+		this.#list = list;
+		this.#shared = false;
+		this.#changed();
+	}
+
+	#changed(): void {
+		this.#version.set(this.#version.peek() + 1);
 	}
 }

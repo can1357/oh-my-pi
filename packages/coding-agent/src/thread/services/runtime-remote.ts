@@ -7,6 +7,8 @@
 import type { AssistantMessageEventStream, ServiceTier, StoredAuthCredential } from "@oh-my-pi/pi-ai";
 import { logger } from "@oh-my-pi/pi-utils";
 import { type ArtifactManagerApi, writeArtifact } from "../../session/artifacts";
+import { type ProjectPathMove, remapMovePath } from "../../session/move-control";
+import { ProjectMoveWriter } from "../../session/project-move-writer";
 import type { AgentStorageApi, ModelPerfSample, ModelPerfStats } from "../../session/agent-storage";
 import { admitThroughGate, type CostCapRefusal, type CostGateApi, meterThroughGate } from "../../session/cost-gate";
 import { EventBus } from "../../utils/event-bus";
@@ -226,10 +228,11 @@ export class RemoteEventBus extends EventBus {
 
 /** Worker-side {@link ArtifactManagerApi}: ids and paths come from main; content is written here. */
 export class RemoteArtifactManager
-	extends remoteClass<ArtifactManagerProtocol>()({ allocatePath: "call", exists: "call", getPath: "call" })
+	extends remoteClass<ArtifactManagerProtocol>()({ exists: "call", getPath: "call" })
 	implements ArtifactManagerApi
 {
 	readonly #remote: RemoteObject<ArtifactManagerProtocol>;
+	readonly projectMoveWriter = new ProjectMoveWriter();
 	#dir: string | undefined;
 	#sessionDir: string | null | undefined;
 
@@ -248,7 +251,18 @@ export class RemoteArtifactManager
 		return this.#sessionDir;
 	}
 
+	adoptProjectPaths(paths: readonly ProjectPathMove[]): void {
+		if (this.#dir) this.#dir = remapMovePath(this.#dir, paths);
+		if (this.#sessionDir) this.#sessionDir = remapMovePath(this.#sessionDir, paths);
+	}
+
+	async allocatePath(): Promise<{ id: string; path: string }> {
+		using _writer = this.projectMoveWriter.enter();
+		return await this.#remote.call("allocatePath");
+	}
+
 	async save(content: string): Promise<string> {
+		using _writer = this.projectMoveWriter.enter();
 		const { id, path } = await this.allocatePath();
 		await writeArtifact(path, content);
 		return id;

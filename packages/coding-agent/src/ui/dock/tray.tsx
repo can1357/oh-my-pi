@@ -26,7 +26,7 @@
  * host that shows no tray) go to {@link TrayModel.onAction}. A text terminal
  * draws nothing.
  */
-import { For, type JSXNode, signal, untrack } from "@oh-my-pi/pi-tui";
+import { actionRef, For, type JSXNode, signal, untrack } from "@oh-my-pi/pi-tui";
 import type { TspSpan, TspTrayMain, TspTrayStatus } from "@oh-my-pi/pi-wire";
 import "../styles/dock";
 import { kbdKeys } from "@oh-my-pi/pi-tui/theme/keys";
@@ -540,10 +540,7 @@ export function Tray(props: { readonly model: TrayModel; readonly now?: () => nu
 	const model = props.model;
 	const clock = props.now ?? Date.now;
 	const onAction = (act: string, value: string | undefined): void => {
-		// Tern sends `act` and `value`; a terminal synthesizing the event sends `act=value`.
-		const split = value === undefined ? act.indexOf("=") : -1;
-		const name = split < 0 ? act : act.slice(0, split);
-		const ref = split < 0 ? (value ?? "") : act.slice(split + 1);
+		const { name, ref } = actionRef(act, value);
 		// The app's feed handles a peek when bound (it fills the look's detail); else the model alone.
 		if (name === "tray.peek" && !model.onAction) model.peekAt(ref || undefined);
 		else model.onAction?.(name, ref);

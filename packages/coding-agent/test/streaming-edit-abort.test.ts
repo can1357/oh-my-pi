@@ -44,7 +44,7 @@ describe("streaming edits", () => {
 			try {
 				const tool = new EditTool(fileToolSession(temp.path(), Settings.isolated()), "sloppy");
 				const patch = (path: string, value: string) =>
-					`*** Edit File: ${path}\n*** Find\noriginal\n*** Replace\n${value}`;
+					`@@:open ${path}\n@@:find\noriginal\n@@:rep\n${value}`;
 				const args = { input: patch("target.txt", "authoritative") };
 				await Bun.write(temp.join("target.txt"), "original\n");
 				await Bun.write(temp.join("stale.txt"), "original\n");
