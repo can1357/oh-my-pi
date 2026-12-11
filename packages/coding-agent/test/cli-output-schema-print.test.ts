@@ -60,7 +60,7 @@ function textProvider(text: string) {
 	return { server, requests };
 }
 
-/** Runs the CLI under `--no-tools` in a clean home whose one model is served at `baseUrl` (a closed port without it). */
+/** Runs the CLI (under `--no-tools` unless `withTools`) in a clean home whose one model is served at `baseUrl` (a closed port without it). */
 async function runCli(
 	temp: TempDir,
 	args: string[],
@@ -109,7 +109,7 @@ async function runCli(
 	return { exitCode, stdout, stderr };
 }
 
-describe("omp --no-tools --output-schema", () => {
+describe("omp --output-schema", () => {
 	test("exits 4 with the notice on stderr and nothing on stdout when --resume finds no session", async () => {
 		using temp = TempDir.createSync("omp-output-schema-resume-");
 		const { exitCode, stdout, stderr } = await runCli(temp, [
@@ -179,49 +179,71 @@ describe("omp --no-tools --output-schema", () => {
 		expect(fs.readdirSync(sessions)).toEqual(["src.jsonl"]);
 	}, 60_000);
 
-	test.each([
-		["output-schema", "plain text"],
-		["output-schema-mode", "plain text"],
-	])(
-		"an extension owning --%s takes the run out of schema mode only for what it owns",
-		async (owned, text) => {
-			using temp = TempDir.createSync("omp-output-schema-e2e-owned-");
-			const seen = temp.join("seen.txt");
-			const extension = temp.join("owner.ts");
-			await Bun.write(
-				extension,
-				`import * as fs from "node:fs";
+	/** An extension that registers a string flag `name` and records its value at session start. */
+	async function writeFlagOwner(temp: TempDir, name: string) {
+		const seen = temp.join("seen.txt");
+		const extension = temp.join("owner.ts");
+		await Bun.write(
+			extension,
+			`import * as fs from "node:fs";
 export default function (pi) {
-	pi.registerFlag(${JSON.stringify(owned)}, { type: "string" });
+	pi.registerFlag(${JSON.stringify(name)}, { type: "string" });
 	pi.on("session_start", () => {
-		fs.writeFileSync(${JSON.stringify(seen)}, String(pi.getFlag(${JSON.stringify(owned)})));
+		fs.writeFileSync(${JSON.stringify(seen)}, String(pi.getFlag(${JSON.stringify(name)})));
 	});
 }
 `,
+		);
+		return { seen, extension };
+	}
+
+	test("an extension owning --output-schema takes the run out of schema mode", async () => {
+		using temp = TempDir.createSync("omp-output-schema-e2e-owned-schema-");
+		const { seen, extension } = await writeFlagOwner(temp, "output-schema");
+		const { server, requests } = textProvider("plain text");
+		try {
+			const result = await runCli(temp, ["-p", "-e", extension, "--output-schema", SCHEMA, "Say hi."], {
+				baseUrl: server.url,
+				withTools: true,
+			});
+			expect(result, result.stderr).toMatchObject({ exitCode: 0, stdout: "plain text\n" });
+			const sent: { tools?: { function: { name: string } }[] } = JSON.parse(requests[0]);
+			expect(sent.tools?.some(tool => tool.function.name === "yield")).toBe(false);
+			expect(fs.readFileSync(seen, "utf8")).toBe(SCHEMA);
+		} finally {
+			server.stop(true);
+		}
+	}, 60_000);
+
+	test("an extension owning only --output-schema-mode leaves the built-in schema in its default strict mode", async () => {
+		using temp = TempDir.createSync("omp-output-schema-e2e-owned-mode-");
+		const { seen, extension } = await writeFlagOwner(temp, "output-schema-mode");
+		const { server } = yieldingProvider({ other: true });
+		try {
+			const result = await runCli(
+				temp,
+				["-p", "-e", extension, "--output-schema", SCHEMA, "--output-schema-mode", "permissive", "Say hi."],
+				{ baseUrl: server.url, withTools: true },
 			);
-			const { server, requests } = textProvider(text);
-			try {
-				const value = owned === "output-schema" ? SCHEMA : "owned-value";
-				const args = ["-p", "-e", extension, `--${owned}`, value];
-				// The mode flag alone leaves the built-in schema in force; the schema flag alone ends schema mode.
-				if (owned === "output-schema-mode") args.push("--output-schema", SCHEMA);
-				args.push("Say hi.");
-				const result = await runCli(temp, args, { baseUrl: server.url, withTools: true });
-				const sent: { tools?: { function: { name: string } }[] } = JSON.parse(requests[0]);
-				const hasYield = sent.tools?.some(tool => tool.function.name === "yield") ?? false;
-				expect(fs.readFileSync(seen, "utf8")).toBe(value);
-				if (owned === "output-schema") {
-					expect(result, result.stderr).toMatchObject({ exitCode: 0, stdout: `${text}\n` });
-					expect(hasYield).toBe(false);
-				} else {
-					// Mode falls back to strict with the schema still enforced: no result means exit 4.
-					expect(hasYield).toBe(true);
-					expect(result.exitCode).toBe(4);
-				}
-			} finally {
-				server.stop(true);
-			}
-		},
-		60_000,
-	);
+			// Permissive would warn and exit 0 with the invalid data; the built-in mode fell back to strict.
+			expect(result.exitCode, result.stderr).toBe(4);
+			expect(result.stdout).toBe("");
+			expect(fs.readFileSync(seen, "utf8")).toBe("permissive");
+		} finally {
+			server.stop(true);
+		}
+	}, 60_000);
+
+	test("rejects the built-in --output-schema-mode when an extension owns --output-schema", async () => {
+		using temp = TempDir.createSync("omp-output-schema-e2e-owned-schema-mode-");
+		const { extension } = await writeFlagOwner(temp, "output-schema");
+		const result = await runCli(
+			temp,
+			["-p", "-e", extension, "--output-schema", SCHEMA, "--output-schema-mode", "strict", "Say hi."],
+			{ withTools: true },
+		);
+		expect(result.exitCode).toBe(2);
+		expect(result.stderr).toContain("--output-schema-mode requires --output-schema.");
+		expect(result.stdout).toBe("");
+	}, 60_000);
 });
