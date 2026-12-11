@@ -50,6 +50,8 @@ interface InvokeSkillCommandOptions {
 	optimistic?: boolean;
 	/** With `queueOnly`: called with the messages the skill prompt pushed onto a queue (see `PromptOptions.onPromptQueued`). */
 	onPromptQueued?: (queued: readonly AgentMessage[]) => void;
+	/** Forwarded as `PromptOptions.onPromptAdmitted` to the skill message dispatch. */
+	onPromptAdmitted?: () => void;
 	/**
 	 * Without `queueOnly`: prompts that must run after the skill, in order (see `PromptOptions.followUps`).
 	 * If the skill fails before reaching the session, it goes back to the editor with them as one list.
@@ -186,8 +188,13 @@ export async function invokeSkillCommandFromText(
 			return false;
 		}
 		const promptOptions = options?.queueOnly
-			? { ...built.options, queueOnly: true, onPromptQueued: options.onPromptQueued }
-			: { ...built.options, followUps: options?.followUps };
+			? {
+					...built.options,
+					queueOnly: true,
+					onPromptQueued: options.onPromptQueued,
+					onPromptAdmitted: options.onPromptAdmitted,
+				}
+			: { ...built.options, followUps: options?.followUps, onPromptAdmitted: options?.onPromptAdmitted };
 		optimistic = options?.optimistic === true && !options?.queueOnly && !ctx.session.isStreaming;
 		if (optimistic) {
 			ctx.renderOptimisticSkillMessage(

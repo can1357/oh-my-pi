@@ -169,7 +169,11 @@ describe("InputController escape behavior", () => {
 			const t = withCommands([sitrep], { session: { extensionRunner } });
 			await t.submit("/sitrep");
 			expect(t.fn.handleBtwCommand).not.toHaveBeenCalled();
-			expect(t.session.prompt).toHaveBeenCalledWith("/sitrep", { images: undefined, richText: ["/sitrep"] });
+			expect(t.session.prompt).toHaveBeenCalledWith("/sitrep", {
+				images: undefined,
+				richText: ["/sitrep"],
+				onPromptAdmitted: expect.any(Function),
+			});
 		});
 
 		it("answers Enter and Ctrl+Enter side commands during compaction instead of queueing them", async () => {

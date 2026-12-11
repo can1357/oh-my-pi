@@ -137,13 +137,17 @@ function draftModeHandler(
 		ctx: InteractiveModeContext,
 		prompt: string | undefined,
 		input: TuiSlashCommandRuntime["input"],
+		onPromptAdmitted?: () => void,
 	) => Promise<boolean>,
 ): SlashCommandSpec["handleTui"] {
 	return (command, runtime) =>
 		runWithDetachedDraft(command, runtime, () => {
 			const input = runtime.input;
 			const richText = stripDraftPrefix(input?.richText, command.text.length - command.args.length);
-			return run(runtime.ctx, command.args || undefined, input && { ...input, richText });
+			const modeInput = input && { ...input, richText };
+			return runtime.onSubmissionAdmitted
+				? run(runtime.ctx, command.args || undefined, modeInput, runtime.onSubmissionAdmitted)
+				: run(runtime.ctx, command.args || undefined, modeInput);
 		});
 }
 
@@ -297,10 +301,14 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 		subcommands: subcommands({
 			providers: "Configure sign-in and web search providers",
 		}),
-		handleTui: thenClear(async (ctx, command) => {
+		handleTui: thenClear(async (ctx, command, runtime) => {
 			const args = command.args.trim().toLowerCase();
-			if (args === "" || args === "providers") await ctx.showProviderSetup();
-			else ctx.showWarning(`Usage: /${command.name} [providers]`);
+			if (args === "" || args === "providers") {
+				runtime.onSubmissionAdmitted?.();
+				await ctx.showProviderSetup();
+			} else {
+				ctx.showWarning(`Usage: /${command.name} [providers]`);
+			}
 		}),
 	},
 	{
@@ -318,7 +326,11 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 			if (runtime.ctx.goalModeEnabled) return "Plan: blocked by goal mode";
 			return "Plan: off";
 		},
-		handleTui: draftModeHandler((ctx, prompt, input) => ctx.handlePlanModeCommand(prompt, input)),
+		handleTui: draftModeHandler((ctx, prompt, input, onPromptAdmitted) =>
+			onPromptAdmitted
+				? ctx.handlePlanModeCommand(prompt, input, onPromptAdmitted)
+				: ctx.handlePlanModeCommand(prompt, input),
+		),
 	},
 	{
 		name: "plan-review",
@@ -340,7 +352,11 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 			if (runtime.ctx.goalModeEnabled) return "Vibe: blocked by goal mode";
 			return "Vibe: off";
 		},
-		handleTui: draftModeHandler((ctx, prompt, input) => ctx.handleVibeModeCommand(prompt, input)),
+		handleTui: draftModeHandler((ctx, prompt, input, onPromptAdmitted) =>
+			onPromptAdmitted
+				? ctx.handleVibeModeCommand(prompt, input, onPromptAdmitted)
+				: ctx.handleVibeModeCommand(prompt, input),
+		),
 	},
 	{
 		name: "goal",
@@ -362,7 +378,11 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 			const state = runtime.ctx.session.getGoalModeState();
 			return state ? `Goal: ${state.goal.status} (${shortDetail(state.goal.objective)})` : "Goal: off";
 		},
-		handleTui: draftModeHandler((ctx, prompt, input) => ctx.handleGoalModeCommand(prompt, input)),
+		handleTui: draftModeHandler((ctx, prompt, input, onPromptAdmitted) =>
+			onPromptAdmitted
+				? ctx.handleGoalModeCommand(prompt, input, onPromptAdmitted)
+				: ctx.handleGoalModeCommand(prompt, input),
+		),
 	},
 	{
 		name: "guided-goal",
@@ -370,7 +390,11 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 		description: "Have the agent interview you in chat, then set up goal mode",
 		inlineHint: "[rough objective]",
 		allowArgs: true,
-		handleTui: draftModeHandler((ctx, prompt, input) => ctx.handleGuidedGoalCommand(prompt, input)),
+		handleTui: draftModeHandler((ctx, prompt, input, onPromptAdmitted) =>
+			onPromptAdmitted
+				? ctx.handleGuidedGoalCommand(prompt, input, onPromptAdmitted)
+				: ctx.handleGuidedGoalCommand(prompt, input),
+		),
 	},
 	{
 		name: "loop",
@@ -406,10 +430,10 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 		inlineHint: "<message>",
 		allowArgs: true,
 		handleTui: async (command, runtime) => {
-			await runtime.ctx.handleQueueCommand(
-				command.args,
-				runtime.draftDetached ? { ...runtime.input, text: command.text } : undefined,
-			);
+			const detached = runtime.draftDetached ? { ...runtime.input, text: command.text } : undefined;
+			await (runtime.onSubmissionAdmitted
+				? runtime.ctx.handleQueueCommand(command.args, detached, runtime.onSubmissionAdmitted)
+				: runtime.ctx.handleQueueCommand(command.args, detached));
 		},
 	},
 	{
@@ -596,7 +620,12 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 				return;
 			}
 			try {
-				await session.prompt(armed.kickoff, images ? { synthetic: true, images } : { synthetic: true });
+				await session.prompt(
+					armed.kickoff,
+					images
+						? { synthetic: true, images, onPromptAdmitted: runtime.onSubmissionAdmitted }
+						: { synthetic: true, onPromptAdmitted: runtime.onSubmissionAdmitted },
+				);
 			} catch (error) {
 				if (!(error instanceof AgentBusyError)) throw error;
 				await session.followUp(armed.kickoff, images, { synthetic: true });
@@ -704,6 +733,7 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 				}
 				const active = findActiveModelPreset(ctx.settings);
 				// Opens on the preset in use; typing filters, as in the other pickers.
+				runtime.onSubmissionAdmitted?.();
 				const picked = await ctx.showHookSelector(
 					"Switch to model preset",
 					names,

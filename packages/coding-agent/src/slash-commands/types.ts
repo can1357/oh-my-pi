@@ -118,6 +118,13 @@ export interface TuiSlashCommandRuntime {
 	draftDetached?: boolean;
 	/** Submitted with the follow-up key from this conversation position: queue behind the active run. */
 	followUp?: ConversationPosition;
+	/**
+	 * Settles the submission-in-progress state (`getInputActivity().submitting`)
+	 * once a TUI handler hands work off to the session (`PromptOptions.onPromptAdmitted`)
+	 * or enters a local dialog / non-submitting operation. Callers settle once the
+	 * handler returns without `{ prompt }`.
+	 */
+	onSubmissionAdmitted?: () => void;
 }
 
 // Handlers are unions of a result-returning and a void-returning function type so a bare

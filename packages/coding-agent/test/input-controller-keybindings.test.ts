@@ -550,6 +550,7 @@ describe("InputController keybinding setup", () => {
 			richText: ["for the new conversation"],
 			streamingBehavior: "followUp",
 			images: undefined,
+			onPromptAdmitted: expect.any(Function),
 		});
 		expect(editor.text()).toBe("/compact");
 	});
@@ -566,6 +567,7 @@ describe("InputController keybinding setup", () => {
 			streamingBehavior: "steer",
 			images: undefined,
 			richText: ["c"],
+			onPromptAdmitted: expect.any(Function),
 		});
 	});
 });

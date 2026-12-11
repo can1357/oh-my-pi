@@ -165,6 +165,7 @@ export const BUILTIN_CONTROL_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 		description: "Freeze all agents (main, subagents, advisor) until resumed",
 		handleTui: async (_command, runtime) => {
 			clearSubmittedText(runtime);
+			runtime.onSubmissionAdmitted?.();
 			await runPauseScreen(runtime.ctx);
 		},
 	},

@@ -87,6 +87,7 @@ describe("mode command attachments", () => {
 		expect(h.handleGoalModeCommand).toHaveBeenCalledWith(
 			"keep this private",
 			expect.objectContaining({ images: [] }),
+			expect.any(Function),
 		);
 		expect(h.attachments()).toEqual([[], []]);
 	});
@@ -97,6 +98,7 @@ describe("mode command attachments", () => {
 		expect(h.handleVibeModeCommand).toHaveBeenCalledWith(
 			"inspect this [Image #1]",
 			expect.objectContaining({ imageLinks: ["file:///old.png"] }),
+			expect.any(Function),
 		);
 		expect(h.attachments()).toEqual([[], []]);
 	});

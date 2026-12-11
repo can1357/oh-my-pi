@@ -38,6 +38,7 @@ describe("InputController orphaned submit", () => {
 			richText: ["do not lose me"],
 			streamingBehavior: "steer",
 			images: undefined,
+			onPromptAdmitted: expect.any(Function),
 		});
 		expect(t.session.steer).not.toHaveBeenCalled();
 		expect(t.ctx.locallySubmittedUserSignatures.has("do not lose me\u00000")).toBe(true);
@@ -51,6 +52,7 @@ describe("InputController orphaned submit", () => {
 			richText: ["look at this ", { type: "image", n: 1 }],
 			streamingBehavior: "steer",
 			images: [image],
+			onPromptAdmitted: expect.any(Function),
 		});
 		expect(t.ctx.locallySubmittedUserSignatures.has("look at this [Image #1]\u00001")).toBe(true);
 		expect(t.editor.pendingImages).toHaveLength(0);

@@ -11,6 +11,7 @@
 - JS eval cells can cancel a single tool call: `tool.<name>(args, { signal })` aborts that call on the host (a running `bash` command is killed) while the cell and its other calls keep running. The call settles as the tool does when aborted, and an already-aborted signal rejects without starting it ([#22369](https://github.com/can1357/oh-my-pi/pull/22369) by [@gregheerkens](https://github.com/gregheerkens)).
 - Expanded `git://` with `git://status`, `git://log`, `..`/`...` diff ranges, and `?stat=1`/`?path=` filters ([#22495](https://github.com/can1357/oh-my-pi/pull/22495) by [@asuffield](https://github.com/asuffield)).
 - `read` accepts a `rev` parameter to inspect files and directories at any git revision without checking it out ([#22497](https://github.com/can1357/oh-my-pi/pull/22497) by [@asuffield](https://github.com/asuffield)).
+- Extensions can read `ctx.ui.getInputActivity()` (`ExtensionInputActivity`) to check whether the operator is typing a draft, focused in the editor, interacting with a dialog or overlay, or mid-submission before delivering unsolicited messages ([#22548](https://github.com/can1357/oh-my-pi/pull/22548) by [@jerryfane](https://github.com/jerryfane))
 
 ### Changed
 

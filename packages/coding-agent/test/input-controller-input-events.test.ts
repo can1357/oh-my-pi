@@ -74,7 +74,8 @@ async function createHarness(factory: ExtensionFactory) {
 	ctx.queueCompactionMessage = (text, mode, images, options) =>
 		helpers.queueCompactionMessage(text, mode, images, options);
 	const controller = new InputController(ctx);
-	ctx.handleQueueCommand = (message, detached) => controller.handleQueueCommand(message, detached);
+	ctx.handleQueueCommand = (message, detached, onPromptAdmitted) =>
+		controller.handleQueueCommand(message, detached, onPromptAdmitted);
 	controller.setupKeyHandlers();
 	controller.setupEditorSubmitHandler();
 	const onSubmit = editor.onSubmit;
@@ -377,11 +378,15 @@ describe("interactive native input ingress", () => {
 		h.draftWithImage("/plan fix [Image #1]");
 		await h.submitDuring(FOLLOW_UP, g, () => h.draftWithImage("newer [Image #1]", newerImage, "local://newer.jpg"));
 
-		expect(handlePlanModeCommand).toHaveBeenCalledWith('fix <IMG id="1" path="local://original.png"/>', {
-			images: [originalImage],
-			imageLinks: ["local://original.png"],
-			richText: ["fix ", { type: "image", n: 1, link: "local://original.png" }],
-		});
+		expect(handlePlanModeCommand).toHaveBeenCalledWith(
+			'fix <IMG id="1" path="local://original.png"/>',
+			{
+				images: [originalImage],
+				imageLinks: ["local://original.png"],
+				richText: ["fix ", { type: "image", n: 1, link: "local://original.png" }],
+			},
+			expect.any(Function),
+		);
 		expect(h.editor.expandedText()).toBe(
 			'/plan fix <IMG id="2" path="local://original.png"/>\n\nnewer <IMG id="1" path="local://newer.jpg"/>',
 		);
@@ -422,6 +427,7 @@ describe("interactive native input ingress", () => {
 				streamingBehavior: "steer",
 				images: [newerImage],
 				richText: ["newer ", { type: "image", n: 1, link: "local://newer.jpg" }],
+				onPromptAdmitted: expect.any(Function),
 			});
 		},
 	);
@@ -489,6 +495,7 @@ describe("interactive native input ingress", () => {
 			streamingBehavior: "steer",
 			images: [newerImage],
 			richText: ["newer ", { type: "image", n: 1, link: "local://newer.jpg" }],
+			onPromptAdmitted: expect.any(Function),
 		});
 	});
 
@@ -565,6 +572,7 @@ describe("interactive native input ingress", () => {
 						streamingBehavior: key === ENTER ? "steer" : "followUp",
 						images: undefined,
 						richText: ["focused chat"],
+						onPromptAdmitted: expect.any(Function),
 					},
 				],
 			]);

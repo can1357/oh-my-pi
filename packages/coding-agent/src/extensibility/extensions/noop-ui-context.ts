@@ -1,6 +1,6 @@
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { extensionTheme } from "../../ui/extensions/render-output";
-import type { ExtensionUIContext } from "./types";
+import { type ExtensionUIContext, unobservableInputActivity } from "./types";
 
 /**
  * Build the inert UI context handed to extensions when no UI is attached; callers choose how
@@ -26,6 +26,7 @@ export function createNoOpUIContext(getLinkClicksAvailable: () => boolean): Exte
 		setEditorText: () => {},
 		pasteToEditor: () => {},
 		getEditorText: () => "",
+		getInputActivity: unobservableInputActivity,
 		editor: async () => undefined,
 		addAutocompleteProvider: () => {},
 		get theme() {

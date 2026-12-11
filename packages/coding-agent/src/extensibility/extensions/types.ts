@@ -377,6 +377,36 @@ export interface ExtensionComposerHooks {
 /** Wrap the current autocomplete provider with additional behavior (pi-compatible). */
 export type AutocompleteProviderFactory = (current: AutocompleteProvider) => AutocompleteProvider;
 
+/**
+ * Read-only snapshot of what the operator is doing at the input surface, from
+ * {@link ExtensionUIContext.getInputActivity}. Every field is `false` when the
+ * host cannot observe local input (RPC, ACP, print, subagents, no UI).
+ */
+export interface ExtensionInputActivity {
+	/** The core input editor holds keyboard focus. */
+	editorFocused: boolean;
+	/**
+	 * A selector, dialog, prompt, overlay, or custom component replaces or covers
+	 * the core input editor (built-in ones such as `/model` and extension ones alike).
+	 */
+	dialogOpen: boolean;
+	/** The core input editor holds unsent text or attachments. */
+	hasDraft: boolean;
+	/**
+	 * A prompt submission is still being prepared: it was submitted (Enter,
+	 * follow-up, queue, retry, or a host auto-submit such as loop mode) and is
+	 * running input hooks or command/skill resolution, but has not yet been
+	 * admitted to the session (turn started or message queued), handed to an
+	 * extension command or shell, or dropped or failed.
+	 */
+	submitting: boolean;
+}
+
+/** Fresh all-false snapshot for hosts that cannot observe local input (RPC, ACP, print, subagents, no UI). */
+export function unobservableInputActivity(): ExtensionInputActivity {
+	return { editorFocused: false, dialogOpen: false, hasDraft: false, submitting: false };
+}
+
 /** The renderings of a tool-approval prompt passed to `ExtensionUIContext.approve()`. */
 export interface ExtensionApprovalPrompt {
 	full: string;
@@ -547,6 +577,13 @@ export interface ExtensionUIContext {
 
 	/** Get the current text from the core input editor. */
 	getEditorText(): string;
+
+	/**
+	 * Snapshot what the operator is doing at the input surface, so an extension
+	 * can hold back unsolicited messages while the operator is mid-interaction.
+	 * Read-only and synchronous; call it again for a fresh value.
+	 */
+	getInputActivity(): ExtensionInputActivity;
 
 	/** Show a multi-line editor for text editing. */
 	editor(
