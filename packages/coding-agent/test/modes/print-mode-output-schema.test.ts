@@ -618,6 +618,14 @@ describe("print mode with an output schema", () => {
 		expect(mock.calls).toHaveLength(calls);
 	});
 
+	it("reports the result in json mode though a later /retry with nothing to retry exits 1", async () => {
+		const mock = createMockModel({ handler: () => yieldCall({ answer: "first" }) });
+		expect(await run(mock, { mode: "json", messages: ["/retry"] })).toBe(1);
+		expect(printedEvents(stdout).filter(event => event.type === "output_schema_result")).toEqual([
+			{ type: "output_schema_result", data: { answer: "first" } },
+		]);
+	});
+
 	/** Runs a session whose first model turn starts a background job and answers with `first`; later turns answer with `later`. */
 	async function runWithJob(
 		startJob: (session: AgentSession) => void,

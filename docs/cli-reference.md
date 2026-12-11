@@ -284,8 +284,10 @@ omp -p --no-tools --output-schema schema.json "Classify this change: $(git diff)
   at exit status `0`.
 - `--mode json` streams the run's events and, once the run is over, adds one
   `{"type":"output_schema_result","data":…}` line whose `data` is the result text
-  mode prints, sections the model sent already assembled. A run that exits `4`
-  writes none; trust the result only at exit status `0`.
+  mode prints, sections the model sent already assembled; advisor and shutdown
+  events may follow it. A run that prints no result in text mode (exit `4`, a
+  failed turn, `--max-time`, `--max-cost`) writes none; trust the result only at
+  exit status `0`.
 - A model that stops without calling `yield` gets up to three reminders; the last
   one forces the tool.
 
