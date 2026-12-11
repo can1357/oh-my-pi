@@ -1388,8 +1388,11 @@ describe("runGcCommand stale state", () => {
 		// `--continue` in this terminal reopens the replica it last switched to.
 		await writeAged(getTerminalSessionsDir(agentDir), "tty-guest", `${root}\n${resumed}\n`);
 		// A live guest writing its replica holds the session's ownership lease.
-		const result = await withLease(heldId, held, () =>
-			gc({ agentDir, stale: true, staleRetainNewest: 0, staleRetainDays: 30, apply: true }), agentDir,
+		const result = await withLease(
+			heldId,
+			held,
+			() => gc({ agentDir, stale: true, staleRetainNewest: 0, staleRetainDays: 30, apply: true }),
+			agentDir,
 		);
 
 		expect(result.stale).toMatchObject({ expiredReplicas: 1, deleted: 1, errors: [] });

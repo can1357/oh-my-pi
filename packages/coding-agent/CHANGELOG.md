@@ -44,6 +44,7 @@
 
 ### Fixed
 
+- The browser side panel's native host uses the same `PI_CONFIG_DIR`, `PI_NATIVES_DIR` and `XDG_*_HOME` paths as the omp that installed it, even when the browser starts without your shell profile. It no longer unpacks a second native addon (which macOS blocked as quarantined) or runs panel sessions without your logins ([#22524](https://github.com/can1357/oh-my-pi/issues/22524))
 - `find` keeps source indentation in unranked keyword matches. In Tern, selecting a fallback snippet copies its tabs as tabs, even when semantic search is unavailable.
 - `--from-codex` imports sessions whose rollouts Codex has compressed (`.jsonl.zst`) instead of failing to read them
 - The auto-compaction row shows as soon as compaction starts instead of after its first pass, and auto-shake on a long session that was compacted before no longer freezes the terminal for a second before your prompt is sent.

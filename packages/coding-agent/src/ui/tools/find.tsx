@@ -222,7 +222,9 @@ export const findPresenter: ToolPresenter<FindArgs, FindDetails> = {
 		if (hits.length === 0) {
 			const status = details.coverage === "unavailable" ? "unavailable" : countText(0, "hit");
 			const empty =
-				lexical.length > 0 ? "Unranked literal keyword matches (not semantically judged)" : "No relevant passages found";
+				lexical.length > 0
+					? "Unranked literal keyword matches (not semantically judged)"
+					: "No relevant passages found";
 			return {
 				head: findHead(args?.query, [status, ...warningMeta]),
 				tone: result.isError ? "error" : "warning",
@@ -230,7 +232,10 @@ export const findPresenter: ToolPresenter<FindArgs, FindDetails> = {
 					lexical.length > 0 && <text role="omp.tool.notice" spans={[{ s: "muted", t: empty }]} wrap="word" />,
 					lexical.map(match => (
 						<col key={`${match.rel}:${match.line}`} role="omp.tool.search.file" gap="xs">
-							<FileRow path={match.rel} cwd={splitUrlScheme(match.rel) === undefined ? details.cwd : undefined} />
+							<FileRow
+								path={match.rel}
+								cwd={splitUrlScheme(match.rel) === undefined ? details.cwd : undefined}
+							/>
 							<code path={match.rel} start={match.line} numbers wrap text={match.snippet} />
 						</col>
 					)),
