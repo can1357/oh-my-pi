@@ -19,7 +19,7 @@ describe("nested project roots", () => {
 	});
 
 	async function project(): Promise<string> {
-		tempDir = TempDir.createSync("@omp-lsp-nested-root-");
+		tempDir = TempDir.createSync("omp-lsp-nested-root-");
 		const root = tempDir.path();
 		await Bun.write(path.join(root, ".omp", "lsp.json"), JSON.stringify({ servers: { "xyz-ls": SERVER } }));
 		await Bun.write(path.join(root, "apps", "web", "xyz.project"), "");
@@ -48,7 +48,7 @@ describe("nested project roots", () => {
 	});
 
 	test("finds the marker above a file outside the cwd but never runs that project's local binary", async () => {
-		tempDir = TempDir.createSync("@omp-lsp-external-root-");
+		tempDir = TempDir.createSync("omp-lsp-external-root-");
 		const root = tempDir.path();
 		const server = { command: "xyz-ls", fileTypes: [".xyz"], rootMarkers: ["pyproject.toml"] };
 		await Bun.write(

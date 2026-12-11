@@ -10,7 +10,6 @@ import {
 	accumulateToolCallResult,
 	buildAggregatedToolCallResult,
 	dropMalformedContextMessages,
-	mergeSessionCompactingResult,
 } from "../shared-events";
 import type {
 	AppendEntryHandler,
@@ -286,7 +285,6 @@ export class HookRunner {
 			| ToolResultEventResult
 			| undefined;
 		const toolResultContexts: string[] = [];
-		let compactingResult: SessionCompactingResult | undefined;
 
 		for (const hook of this.hooks) {
 			const handlers = hook.handlers.get(event.type);
@@ -320,11 +318,22 @@ export class HookRunner {
 							toolResultContexts.push(toolResult.additionalContext);
 					}
 					if (event.type === "session.compacting" && handlerResult) {
-						compactingResult = mergeSessionCompactingResult(
-							compactingResult,
-							handlerResult as SessionCompactingResult,
-						);
-						result = compactingResult;
+						const next = handlerResult as SessionCompactingResult;
+						const prior = result as SessionCompactingResult | undefined;
+						// context: concatenated in handler order. prompt: last handler that sets it wins.
+						// preserveData: shallow-merged by key, later handlers win on a colliding key.
+						const context =
+							prior?.context || next.context ? [...(prior?.context ?? []), ...(next.context ?? [])] : undefined;
+						const prompt = next.prompt ?? prior?.prompt;
+						result = {
+							...prior,
+							...next,
+							...(context ? { context } : {}),
+							...(prompt !== undefined ? { prompt } : {}),
+							...(prior?.preserveData || next.preserveData
+								? { preserveData: { ...prior?.preserveData, ...next.preserveData } }
+								: {}),
+						};
 					}
 				} catch (err) {
 					const message = err instanceof Error ? err.message : String(err);

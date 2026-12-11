@@ -49,9 +49,10 @@ import {
 	accumulateToolCallResult,
 	buildAggregatedToolCallResult,
 	dropMalformedContextMessages,
-	mergeSessionCompactingResult,
 } from "../shared-events";
 import { readonlySkillCopy, type Skill } from "../skills";
+import { startExtensionAgent } from "./agent-run";
+import { startExtensionJob } from "./async-jobs";
 import { aggregateExtensionFlags } from "./flags";
 import { ManagedTimers } from "./managed-timers";
 import { createExtensionModelQuery } from "./model-api";
@@ -77,6 +78,7 @@ import type {
 	BeforeSubagentSpawnEvent,
 	BeforeSubagentSpawnEventResult,
 	CompactOptions,
+	ContextBreakdown,
 	ContextEvent,
 	ContextEventResult,
 	ContextUsage,
@@ -567,6 +569,7 @@ export async function emitSessionShutdownEvent(extensionRunner: ExtensionRunner 
 	} finally {
 		extensionRunner.disposeFileFallbacks();
 		extensionRunner.clearManagedTimers();
+		await extensionRunner.closeExtensionAgents();
 	}
 }
 
@@ -663,10 +666,13 @@ export class ExtensionRunner {
 		return this.#getSkillsFn().map(readonlySkillCopy);
 	}
 	#setSkillHiddenFn: ExtensionContextActions["setSkillHidden"] = async () => {};
+	#getContextBreakdownFn: () => Promise<ContextBreakdown | undefined> = async () => undefined;
 	#runEphemeralTurnFn?: ExtensionContextActions["runEphemeralTurn"];
 	#startLiveFn?: ExtensionContextActions["startLive"];
 	#ephemeralTurnBlocker = new AsyncLocalStorage<string | undefined>();
 	#asyncJobs?: ExtensionAsyncJobAccess;
+	/** Closers of `ctx.startAgent` agents that outlive their turns; run at session shutdown. */
+	#agentTeardowns = new Set<() => Promise<void>>();
 	#newSessionHandler: NewSessionHandler = async () => ({ cancelled: false });
 	#branchHandler: BranchHandler = async () => ({ cancelled: false });
 	#navigateTreeHandler: NavigateTreeHandler = async () => ({ cancelled: false });
@@ -1070,6 +1076,7 @@ export class ExtensionRunner {
 		this.#getSystemPromptFn = contextActions.getSystemPrompt;
 		this.#getSkillsFn = contextActions.getSkills;
 		this.#setSkillHiddenFn = contextActions.setSkillHidden;
+		this.#getContextBreakdownFn = contextActions.getContextBreakdown ?? (async () => undefined);
 		this.#runEphemeralTurnFn = contextActions.runEphemeralTurn;
 		this.#startLiveFn = contextActions.startLive;
 
@@ -2159,10 +2166,21 @@ export class ExtensionRunner {
 		};
 		const getSessionModes = () => this.#sessionModes;
 		const getSkills = () => this.#skillsView();
+		const jobManager = this.#asyncJobs?.manager;
+		const agentAccess = this.#asyncJobs?.agents;
+		// Jobs and agents belong to this runner's session agent, the only owner here with a delivery sink:
+		// an advisor-scoped `agent` would strand them where nothing waits, delivers, or cancels.
+		const jobHost = jobManager && {
+			manager: jobManager,
+			ownerId: this.agent.id,
+			settings: this.settings,
+			sessionManager: this.sessionManager,
+		};
 		return {
 			ui: delegation?.extensionPath ? this.#uiForPath(delegation.extensionPath) : this.#uiContext,
 			mode: this.#mode,
 			getContextUsage: () => this.#getContextUsageFn(),
+			getContextBreakdown: () => this.#getContextBreakdownFn(),
 			compact: instructionsOrOptions => this.#compactFn(instructionsOrOptions),
 			getAsyncJobSnapshot: () => this.#asyncJobs?.getSnapshot() ?? null,
 			cancelAsyncJob: id => this.#asyncJobs?.cancel(id) ?? false,
@@ -2186,8 +2204,9 @@ export class ExtensionRunner {
 			resolveToolApproval: (approvalId, answer) => this.approvalBroker.resolve(approvalId, answer),
 			getPendingToolApprovals: () => this.approvalBroker.list(),
 			// Live: a context saved before or across a host rebind sees the current controls.
+			// Main-session controls: an advisor's handlers share this runner but must not drive them.
 			get sessionModes() {
-				return getSessionModes();
+				return agent.kind === "sub" ? undefined : getSessionModes();
 			},
 			getSystemPrompt: () => this.#getSystemPromptFn(),
 			// Live: the session's list after a reload or re-point.
@@ -2226,6 +2245,24 @@ export class ExtensionRunner {
 					}
 				: undefined,
 			startLive: this.#startLiveFn,
+			startAsyncJob: jobHost ? (label, run, options) => startExtensionJob(jobHost, label, run, options) : undefined,
+			startAgent:
+				jobHost && agentAccess
+					? (spec, run) =>
+							startExtensionAgent(
+								{
+									...jobHost,
+									...agentAccess,
+									cwd: this.cwd,
+									onTeardown: close => {
+										this.#agentTeardowns.add(close);
+										return () => this.#agentTeardowns.delete(close);
+									},
+								},
+								spec,
+								run,
+							)
+					: undefined,
 			localProtocolOptions: this.localProtocolOptions,
 			memory: this.#getMemoryFn?.(),
 			// A getter, not a value: `createHandlerContext` scopes a handler via `Object.create(ctx)`, and
@@ -2272,6 +2309,13 @@ export class ExtensionRunner {
 	 */
 	clearManagedTimers(): void {
 		this.#managedTimers.clearAll();
+	}
+
+	/** Close `ctx.startAgent` agents idle between turns; running ones end with their job at teardown. */
+	async closeExtensionAgents(): Promise<void> {
+		const closers = [...this.#agentTeardowns];
+		this.#agentTeardowns.clear();
+		await Promise.all(closers.map(close => close()));
 	}
 
 	/**
@@ -2427,7 +2471,6 @@ export class ExtensionRunner {
 		// subscribed; building `ctx` for a zero-handler event is pure waste.
 		let ctx: ExtensionContext | undefined;
 		let result: SessionBeforeEventResult | SessionCompactingResult | SessionStopEventResult | undefined;
-		let compactingResult: SessionCompactingResult | undefined;
 
 		if (this.#isSessionShutdownEvent(event)) {
 			const timeoutMs = handlerTimeoutForEvent(event.type);
@@ -2485,11 +2528,22 @@ export class ExtensionRunner {
 					}
 
 					if (event.type === "session.compacting" && handlerResult) {
-						compactingResult = mergeSessionCompactingResult(
-							compactingResult,
-							handlerResult as SessionCompactingResult,
-						);
-						result = compactingResult;
+						const next = handlerResult as SessionCompactingResult;
+						const prior = result as SessionCompactingResult | undefined;
+						// context: concatenated in handler order. prompt: last handler that sets it wins.
+						// preserveData: shallow-merged by key, later handlers win on a colliding key.
+						const context =
+							prior?.context || next.context ? [...(prior?.context ?? []), ...(next.context ?? [])] : undefined;
+						const prompt = next.prompt ?? prior?.prompt;
+						result = {
+							...prior,
+							...next,
+							...(context ? { context } : {}),
+							...(prompt !== undefined ? { prompt } : {}),
+							...(prior?.preserveData || next.preserveData
+								? { preserveData: { ...prior?.preserveData, ...next.preserveData } }
+								: {}),
+						};
 					}
 
 					if (event.type === "session_stop" && handlerResult) {

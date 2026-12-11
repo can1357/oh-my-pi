@@ -21,6 +21,7 @@ libc.workspace = true
 xattr = "1.7"
 
 [target.'cfg(windows)'.dependencies]
+winreg.workspace = true
 windows-sys = { workspace = true, features = [
 	"Win32_Foundation",
 	"Win32_Storage_FileSystem",

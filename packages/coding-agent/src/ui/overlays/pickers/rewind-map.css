@@ -1,0 +1,20 @@
+/*
+ * The rewind page's map of branches (`session-graph.css` draws its rows): a card docked above the bar at the
+ * page's right, so it stays in sight and never covers the turns. A click outlines a point of the current
+ * branch, a double click rewinds there.
+ */
+.rw-map {
+	margin: 0 12px 6px 0;
+	width: min(480px, 100%);
+	max-height: 40vh;
+	overflow: auto;
+	padding: 6px 4px;
+	border-radius: 10px;
+	border: 1px solid rgb(127 127 127 / 22%);
+	background: rgb(127 127 127 / 6%);
+}
+.rw-map-head {
+	padding: 2px 10px 4px;
+	font-size: 12px;
+	opacity: 0.7;
+}

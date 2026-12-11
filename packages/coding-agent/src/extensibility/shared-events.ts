@@ -289,13 +289,13 @@ export interface TurnEndEvent {
 export interface AutoCompactionStartEvent {
 	type: "auto_compaction_start";
 	reason: "threshold" | "overflow" | "idle" | "incomplete";
-	action: "context-full" | "remote" | "handoff" | "shake" | "snapcompact";
+	action: "context-full" | "remote" | "handoff" | "shake" | "spotlight" | "smolscan" | "snapcompact";
 }
 
 /** Fired when auto-compaction ends */
 export interface AutoCompactionEndEvent {
 	type: "auto_compaction_end";
-	action: "context-full" | "remote" | "handoff" | "shake" | "snapcompact";
+	action: "context-full" | "remote" | "handoff" | "shake" | "spotlight" | "smolscan" | "snapcompact";
 	result: CompactionResult | undefined;
 	aborted: boolean;
 	willRetry: boolean;
@@ -626,25 +626,6 @@ export interface SessionCompactingResult {
 	prompt?: string;
 	/** Custom data to store in compaction entry */
 	preserveData?: Record<string, unknown>;
-}
-
-/**
- * Fold one `session.compacting` handler result into the accumulated result. `prompt` and
- * `context` are last-writer-wins per defined field, so an undefined field keeps the earlier
- * handler's value (an explicit empty context array is defined and still replaces it);
- * `preserveData` is shallow-merged so each handler's top-level key survives.
- */
-export function mergeSessionCompactingResult(
-	accumulated: SessionCompactingResult | undefined,
-	next: SessionCompactingResult,
-): SessionCompactingResult {
-	const merged: SessionCompactingResult = { ...accumulated };
-	if (next.prompt !== undefined) merged.prompt = next.prompt;
-	if (next.context !== undefined) merged.context = next.context;
-	if (next.preserveData !== undefined) {
-		merged.preserveData = { ...accumulated?.preserveData, ...next.preserveData };
-	}
-	return merged;
 }
 
 /** Return type for `session_before_shutdown` handlers */
