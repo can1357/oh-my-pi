@@ -814,12 +814,15 @@ try {
 		test.skipIf(!CHROMIUM_AVAILABLE)(
 			`applies an open's viewport to a connected borrowed tab on committed ${startPage}`,
 			async () => {
-				using server = serve(
-					() =>
-						new Response("<!doctype html><title>start</title><p>start page</p>", {
-							headers: { "content-type": "text/html" },
-						}),
-				);
+				using server =
+					startPage === "a locally served web page"
+						? serve(
+								() =>
+									new Response("<!doctype html><title>start</title><p>start page</p>", {
+										headers: { "content-type": "text/html" },
+									}),
+							)
+						: undefined;
 				await using chromium = await spawnChromium("omp-connected-start-", [
 					"--window-size=900,700",
 					"--force-device-scale-factor=2",
@@ -827,7 +830,7 @@ try {
 				]);
 				await using prelude = makePrelude("connected-start");
 				const name = uniqueName("connected-start");
-				const start = startPage === "a locally served web page" ? server.url.href : startPage;
+				const start = server?.url.href ?? startPage;
 				const puppeteer = await loadPuppeteer();
 				const driver = await puppeteer.connect({ browserURL: chromium.cdpUrl, defaultViewport: null });
 				let target: string;
