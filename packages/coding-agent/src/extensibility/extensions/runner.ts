@@ -768,6 +768,13 @@ export class ExtensionRunner {
 	#pendingMcpNotifications: Array<Omit<McpNotificationEvent, "type">> = [];
 
 	/**
+	 * Latest `mcp_tools_refreshed` tool names received via {@link emitMcpToolsRefreshed}
+	 * before {@link initialize} has run. Only the newest refresh matters, so one slot is
+	 * enough. Replayed once in {@link initialize}.
+	 */
+	#pendingMcpToolsRefreshed: string[] | undefined;
+
+	/**
 	 * Timers scheduled by extensions through the sanctioned `ctx.setInterval` /
 	 * `ctx.setTimeout` helpers. Callbacks run with the same isolation as handler
 	 * dispatch — a throw is logged and routed through {@link onError} instead of
@@ -1139,6 +1146,19 @@ export class ExtensionRunner {
 				});
 			}
 		});
+
+		// Replay the last MCP tool refresh that ran before initialize, with the same ordering.
+		const pendingMcpToolNames = this.#pendingMcpToolsRefreshed;
+		this.#pendingMcpToolsRefreshed = undefined;
+		if (pendingMcpToolNames) {
+			queueMicrotask(() => {
+				this.emit({ type: "mcp_tools_refreshed", toolNames: pendingMcpToolNames }).catch((error: unknown) => {
+					logger.warn("mcp_tools_refreshed handler threw during initialize flush", {
+						error: error instanceof Error ? error.message : String(error),
+					});
+				});
+			});
+		}
 	}
 
 	/**
@@ -1190,6 +1210,21 @@ export class ExtensionRunner {
 			return;
 		}
 		await this.emit({ type: "mcp_notification", ...event });
+	}
+
+	/**
+	 * Report the MCP tools the manager now provides to extension handlers.
+	 *
+	 * Before {@link initialize}, extension actions such as `getActiveTools` throw, so
+	 * the newest tool names are held and replayed once initialize wires the runtime.
+	 */
+	async emitMcpToolsRefreshed(toolNames: ReadonlySet<string>): Promise<void> {
+		if (!this.hasHandlers("mcp_tools_refreshed")) return;
+		if (!this.#initialized) {
+			this.#pendingMcpToolsRefreshed = [...toolNames];
+			return;
+		}
+		await this.emit({ type: "mcp_tools_refreshed", toolNames: [...toolNames] });
 	}
 
 	/** Emits a session stop pass that can be cancelled with the active settle signal. */

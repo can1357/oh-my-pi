@@ -82,6 +82,21 @@ const lateExt =
 		});
 	};
 
+// Owns the MCP selection: activates every reported MCP tool except `drop`. The MCP part
+// comes from `event.toolNames`; `getActiveTools()` can predate an overlapping refresh.
+const mcpNarrowingExt =
+	(drop: string, refreshed: string[][] = [], onNarrowed?: () => void): ExtensionFactory =>
+	pi => {
+		pi.on("mcp_tools_refreshed", async event => {
+			refreshed.push(event.toolNames);
+			await pi.setActiveTools([
+				...pi.getActiveTools().filter(name => !name.startsWith("mcp__")),
+				...event.toolNames.filter(name => name !== drop),
+			]);
+			onNarrowed?.();
+		});
+	};
+
 const toolActivationExtension = staticExt(
 	def("default_inactive_tool", { defaultInactive: true }),
 	def("default_active_tool"),
@@ -630,6 +645,85 @@ describe("createAgentSession defaultInactive tool activation", () => {
 		await emitStart(session);
 		expect(session.getToolByName(sdkCustomTool.name)?.label).toBe(sdkCustomTool.label);
 		expect(session.getToolByName(rpcHostTool.name)?.label).toBe(rpcHostTool.label);
+	});
+
+	it("lets an mcp_tools_refreshed handler narrow the MCP tools before the refresh settles", async () => {
+		const pinned = mcpDef("mcp__focus_pinned", "focus", "pinned");
+		const other = mcpDef("mcp__focus_other", "focus", "other");
+		const refreshed: string[][] = [];
+		const session = await open({ extensions: [mcpNarrowingExt(other.name, refreshed)] });
+		await initExtensions(session);
+		await session.refreshMCPTools([pinned, other]);
+		expect(refreshed).toHaveLength(1);
+		expect(refreshed[0].toSorted()).toEqual([other.name, pinned.name].toSorted());
+		expect(session.getEnabledToolNames()).toContain(pinned.name);
+		expect(session.getEnabledToolNames()).not.toContain(other.name);
+		expect(promptText(session)).not.toContain(other.name);
+	});
+
+	it("does not stall an MCP refresh behind a session_start handler that changes the active tools", async () => {
+		const timeoutMs = 1_000;
+		testSetExtensionHandlerTimeoutMs(timeoutMs);
+		const pinned = mcpDef("mcp__start_pinned", "start", "pinned");
+		const other = mcpDef("mcp__start_other", "start", "other");
+		const gate = Promise.withResolvers<void>();
+		const session = await open({
+			extensions: [
+				pi => {
+					const dropOther = () => pi.setActiveTools(pi.getActiveTools().filter(name => name !== other.name));
+					pi.on("session_start", async () => {
+						await gate.promise;
+						await dropOther();
+					});
+					pi.on("mcp_tools_refreshed", dropOther);
+				},
+			],
+		});
+		await initExtensions(session);
+		const startedAt = performance.now();
+		const start = emitStart(session);
+		const refresh = session.refreshMCPTools([pinned, other]);
+		gate.resolve();
+		await Promise.all([start, refresh]);
+		expect(performance.now() - startedAt).toBeLessThan(timeoutMs);
+		expect(session.getEnabledToolNames()).toContain(pinned.name);
+		expect(session.getEnabledToolNames()).not.toContain(other.name);
+	});
+
+	it("lets mcp_tools_refreshed handlers converge when MCP refreshes overlap", async () => {
+		const kept = mcpDef("mcp__overlap_kept", "overlap", "kept");
+		const other = mcpDef("mcp__overlap_other", "overlap", "other");
+		const late = mcpDef("mcp__overlap_late", "overlap", "late");
+		const session = await open({ extensions: [mcpNarrowingExt(other.name)] });
+		await initExtensions(session);
+		await Promise.all([session.refreshMCPTools([kept, other]), session.refreshMCPTools([kept, other, late])]);
+		expect(session.getEnabledToolNames()).toEqual(expect.arrayContaining([kept.name, late.name]));
+		expect(session.getEnabledToolNames()).not.toContain(other.name);
+	});
+
+	it("replays the last MCP refresh to mcp_tools_refreshed handlers once extensions initialize", async () => {
+		const pinned = mcpDef("mcp__early_pinned", "early", "pinned");
+		const other = mcpDef("mcp__early_other", "early", "other");
+		const narrowed = Promise.withResolvers<void>();
+		const session = await open({ extensions: [mcpNarrowingExt(other.name, [], narrowed.resolve)] });
+		await session.refreshMCPTools([pinned, other]);
+		await initExtensions(session);
+		await narrowed.promise;
+		expect(session.getEnabledToolNames()).toContain(pinned.name);
+		expect(session.getEnabledToolNames()).not.toContain(other.name);
+	});
+
+	it("reports MCP tools deferred during vibe mode to mcp_tools_refreshed handlers on vibe exit", async () => {
+		const pinned = mcpDef("mcp__vibe_focus_pinned", "vibe_focus", "pinned");
+		const other = mcpDef("mcp__vibe_focus_other", "vibe_focus", "other");
+		const session = await open({ extensions: [mcpNarrowingExt(other.name)] });
+		await initExtensions(session);
+		const previousEnabled = session.getEnabledToolNames();
+		await session.activateVibeTools(["read"]);
+		await session.refreshMCPTools([pinned, other]);
+		await session.deactivateVibeTools(previousEnabled);
+		expect(session.getEnabledToolNames()).toContain(pinned.name);
+		expect(session.getEnabledToolNames()).not.toContain(other.name);
 	});
 
 	it("serializes late extension activation with MCP refreshes", async () => {

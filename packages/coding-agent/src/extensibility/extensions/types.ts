@@ -1625,6 +1625,20 @@ export interface McpNotificationEvent {
 	params: unknown;
 }
 
+/**
+ * Fired after each MCP tool refresh, before the refresh promise settles. A refresh
+ * activates the MCP tools it adds, so a handler that owns the MCP selection calls
+ * `pi.setActiveTools()` here, with MCP names taken from `toolNames` (refreshes can
+ * overlap, so `pi.getActiveTools()` may predate the newest one). During vibe mode,
+ * the event waits for vibe exit. The last refresh before extensions initialize is
+ * replayed once, after initialize.
+ */
+export interface McpToolsRefreshedEvent {
+	type: "mcp_tools_refreshed";
+	/** Names of the registered MCP tools the manager now provides (collision losers excluded). */
+	toolNames: string[];
+}
+
 // ============================================================================
 // Link Activation Events
 // ============================================================================
@@ -1980,6 +1994,7 @@ export type ExtensionEvent =
 	| GoalUpdatedEvent
 	| CredentialDisabledEvent
 	| McpNotificationEvent
+	| McpToolsRefreshedEvent
 	| LinkActivateEvent
 	| UserBashEvent
 	| UserPythonEvent
@@ -2279,6 +2294,7 @@ export interface ExtensionAPI {
 	on(event: "user_bash", handler: ExtensionHandler<UserBashEvent, UserBashEventResult>): void;
 	on(event: "user_python", handler: ExtensionHandler<UserPythonEvent, UserPythonEventResult>): void;
 	on(event: "mcp_notification", handler: ExtensionHandler<McpNotificationEvent>): void;
+	on(event: "mcp_tools_refreshed", handler: ExtensionHandler<McpToolsRefreshedEvent>): void;
 	on(event: "link_activate", handler: ExtensionHandler<LinkActivateEvent>): void;
 
 	// =========================================================================
