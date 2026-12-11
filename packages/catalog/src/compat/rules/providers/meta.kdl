@@ -91,6 +91,7 @@ provider "meta" {
 			supports-reasoning-effort #true
 			include-encrypted-reasoning #true
 		}
+		// Ember 1.1 has no long-context rate (dev.meta.ai/docs/pricing-rate-limits, 2026-12-11).
 		model "muse-ember-1.1" name="Muse Ember 1.1" {
 			reasoning #true
 			input "text" "image"
