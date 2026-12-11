@@ -685,6 +685,84 @@ describe("antigravity-cli replayPrompt", () => {
 		expect(bytes(blocks)).toBeLessThanOrEqual(LIMIT);
 	});
 
+	it("pairs a Codex composite tool result with its call", () => {
+		const blocks = replayPrompt([
+			user("original task"),
+			assistantMessage([{ type: "text", text: "a".repeat(160_000) }], { stopReason: "stop" }),
+			user("search"),
+			assistantMessage([{ type: "toolCall", id: "call_ABC", name: "search", arguments: {} }], {
+				api: "openai-codex-responses",
+			}),
+			toolResultMessage("call_ABC|fc_XYZ", "205 tools found"),
+		]);
+		const sent = texts(blocks).join("\n");
+		expect(sent).toContain('<tool_call id="call_ABC"');
+		expect(sent).toContain("205 tools found");
+	});
+
+	it("prefers an exact tool call id over a Codex component match", () => {
+		const sent = texts(
+			replayPrompt([
+				user("original task"),
+				assistantMessage([{ type: "text", text: "a".repeat(160_000) }], { stopReason: "stop" }),
+				user("search"),
+				assistantMessage([{ type: "toolCall", id: "call_A|fc_R", name: "search", arguments: {} }], {
+					api: "openai-codex-responses",
+				}),
+				assistantMessage([{ type: "toolCall", id: "call_A", name: "read", arguments: {} }]),
+				toolResultMessage("call_A|fc_R", "search result"),
+			]),
+		).join("\n");
+		expect(sent).toContain('<tool_call id="call_A|fc_R" name="search">');
+		expect(sent).toContain("search result");
+	});
+
+	it("pairs each result only with calls made before it", () => {
+		const sent = texts(
+			replayPrompt([
+				user("original task"),
+				assistantMessage([{ type: "toolCall", id: "call_A", name: "read", arguments: {} }]),
+				toolResultMessage("call_A|fc_missing", "orphan output"),
+				assistantMessage([{ type: "text", text: "a".repeat(160_000) }], { stopReason: "stop" }),
+				assistantMessage([{ type: "toolCall", id: "call_A|fc_B", name: "read", arguments: {} }], {
+					api: "openai-codex-responses",
+				}),
+				toolResultMessage("call_A|fc_B", "latest result"),
+			]),
+		).join("\n");
+		expect(sent).toContain("latest result");
+		expect(sent).not.toContain("orphan output");
+	});
+
+	it("skips a historical tool call without an id", () => {
+		const malformed = assistantMessage([{ type: "toolCall", id: "", name: "read", arguments: {} }]);
+		Reflect.deleteProperty(malformed.content[0]!, "id");
+		expect(() =>
+			replayPrompt([
+				user("original task"),
+				malformed,
+				assistantMessage([{ type: "text", text: "a".repeat(160_000) }], { stopReason: "stop" }),
+				assistantMessage([{ type: "toolCall", id: "call_B", name: "read", arguments: {} }]),
+				toolResultMessage("call_B", "valid result"),
+			]),
+		).not.toThrow();
+	});
+
+	it("skips a historical tool result without a string id", () => {
+		const malformed = toolResultMessage("", "malformed");
+		Reflect.deleteProperty(malformed, "toolCallId");
+		const sent = texts(
+			replayPrompt([
+				user("original task"),
+				malformed,
+				assistantMessage([{ type: "text", text: "a".repeat(160_000) }], { stopReason: "stop" }),
+				assistantMessage([{ type: "toolCall", id: "call_B", name: "read", arguments: {} }]),
+				toolResultMessage("call_B", "valid result"),
+			]),
+		);
+		expect(sent).toContain("valid result");
+	});
+
 	it("keeps a job result's image carrier and anything attached to it when its caption is dropped", () => {
 		const preview = img("cHJldmlldw==");
 		const systemFrame = img("c3lzdGVtLWZyYW1l");
