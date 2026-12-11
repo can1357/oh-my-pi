@@ -155,7 +155,7 @@ import type { LspStartupServerInfo } from "./tools";
 import { getChangelogPath, readLastChangelogVersion, resolveStartupChangelogForDisplay } from "./utils/changelog";
 import { EventBus } from "./utils/event-bus";
 import { resolveFirstLaunchPythonEvalWarning } from "./eval/startup-warning";
-import { resolveOutputSchema } from "./cli/output-schema";
+import { OUTPUT_SCHEMA_NO_RESULT_EXIT_CODE, resolveOutputSchema } from "./cli/output-schema";
 import { CliUsageError } from "./cli/usage-error";
 import type * as GcAutoCompress from "./cli/gc-auto-compress";
 import { cfgGcAutoCompress } from "./cli/gc-settings";
@@ -258,7 +258,11 @@ async function loadSessionPicker(init?: { foreign?: boolean }): Promise<SessionP
 
 /** A startup notice goes to stdout, except where stdout carries structured output: `--mode json` and `--output-schema`. */
 export function writeStartupNotice(parsedArgs: Pick<Args, "mode" | "outputSchema">, text: string): void {
-	(parsedArgs.mode === "json" || parsedArgs.outputSchema !== undefined ? process.stderr : process.stdout).write(text);
+	startupNoticeStream(parsedArgs).write(text);
+}
+
+function startupNoticeStream(parsedArgs: Pick<Args, "mode" | "outputSchema">): NodeJS.WriteStream {
+	return parsedArgs.mode === "json" || parsedArgs.outputSchema !== undefined ? process.stderr : process.stdout;
 }
 
 /** An RPC startup failing closed on a saved model exits before `ready`: deliver the reason as a stdout `notice`. */
@@ -281,10 +285,11 @@ function exitWithError(message: string, code = 1): never {
 }
 
 /** Writes `text` dimmed and quits: startup armed long-lived handles that would keep the process alive. */
-function exitWithNotice(parsedArgs: Pick<Args, "mode" | "outputSchema">, text: string): never {
+export function exitWithNotice(parsedArgs: Pick<Args, "mode" | "outputSchema">, text: string): never {
 	writeStartupNotice(parsedArgs, `${chalk.dim(text)}\n`);
 	stopStartupWatchdog();
-	process.exit(0);
+	// An --output-schema launch that ends here printed no result.
+	process.exit(parsedArgs.outputSchema !== undefined ? OUTPUT_SCHEMA_NO_RESULT_EXIT_CODE : 0);
 }
 
 function unknownErrorMessage(error: unknown): string {
@@ -921,13 +926,16 @@ type SessionPromptResult = "accepted" | "declined" | "unavailable" | "keep";
 
 type SessionPrompt = (session: SessionInfo) => Promise<SessionPromptResult>;
 
-async function promptMoveSession(session: SessionInfo): Promise<SessionPromptResult> {
+async function promptMoveSession(
+	session: SessionInfo,
+	output: NodeJS.WriteStream = process.stdout,
+): Promise<SessionPromptResult> {
 	if (!process.stdin.isTTY) return "unavailable";
 	const message = `Session's directory no longer exists (${session.cwd}). Move (re-root) it into the current directory? [Y/n] `;
 	pauseStartupWatchdog();
 	// Missing-session-directory prompt boundary; ordinary launches do not need node:readline.
 	const { createInterface } = await import("node:readline/promises");
-	const rl = createInterface({ input: process.stdin, output: process.stdout });
+	const rl = createInterface({ input: process.stdin, output });
 	try {
 		const answer = (await rl.question(message)).trim().toLowerCase();
 		return answer === "" || answer === "y" || answer === "yes" ? "accepted" : "declined";
@@ -2059,7 +2067,9 @@ export async function runRootCommand(
 						parsedArgs,
 						cwd,
 						settingsInstance,
-						isProtocolMode ? keepSessionInPlace : promptMoveSession,
+						isProtocolMode
+							? keepSessionInPlace
+							: session => promptMoveSession(session, startupNoticeStream(parsedArgs)),
 						{
 							nativeFlagOwnership: "preliminary",
 							onSessionContinuation: continuation => resumedContinuations.push(continuation),
