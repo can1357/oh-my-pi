@@ -3546,23 +3546,48 @@ mod ended_subshell_output {
 		panic!("the run did not end and idle within 1,000 steps");
 	}
 
+	fn assert_fatal_message_settles(script: &[u8], out: &str) {
+		let mut held = run_until_stderr_blocks(script);
+		ended_child(&mut held.0);
+		assert_eq!(
+			finish(release_stderr(held)),
+			(0, out.to_owned(), "bash: line 1: x: u\n".to_owned()),
+			"{}",
+			String::from_utf8_lossy(script)
+		);
+	}
+
 	#[test]
 	fn a_fatal_message_blocked_on_stderr_ends_its_subshell_once_out() {
-		for (script, out) in [
-			(&b"( : ${x:?u} ); echo \"st=$?\""[..], "st=1\n"),
-			(b"v=$(: ${x:?u}); echo \"st=$?\"", "st=1\n"),
-			(b"( : ${x:?u} ) & wait $!; echo \"st=$?\"", "st=1\n"),
-			(b": ${x:?u} | :; echo \"st=$?\"", "st=0\n"),
-		] {
-			let mut held = run_until_stderr_blocks(script);
-			ended_child(&mut held.0);
-			assert_eq!(
-				finish(release_stderr(held)),
-				(0, out.to_owned(), "bash: line 1: x: u\n".to_owned()),
-				"{}",
-				String::from_utf8_lossy(script)
-			);
-		}
+		assert_fatal_message_settles(b"( : ${x:?u} ); echo \"st=$?\"", "st=1\n");
+	}
+
+	#[test]
+	fn a_fatal_message_blocked_on_stderr_ends_its_command_substitution_once_out() {
+		assert_fatal_message_settles(b"v=$(: ${x:?u}); echo \"st=$?\"", "st=1\n");
+	}
+
+	#[test]
+	fn a_fatal_message_blocked_on_stderr_ends_its_background_subshell_once_out() {
+		assert_fatal_message_settles(b"( : ${x:?u} ) & wait $!; echo \"st=$?\"", "st=1\n");
+	}
+
+	#[test]
+	fn a_fatal_message_blocked_on_stderr_ends_its_pipeline_stage_once_out() {
+		assert_fatal_message_settles(b": ${x:?u} | :; echo \"st=$?\"", "st=0\n");
+	}
+
+	#[test]
+	fn a_fatal_message_blocked_on_stderr_ends_its_background_function_once_out() {
+		assert_fatal_message_settles(b"f() { echo ${x:?u}; }; f & wait $!; echo \"s=$?\"", "s=1\n");
+	}
+
+	#[test]
+	fn a_fatal_message_blocked_on_stderr_ends_its_background_function_eval_once_out() {
+		assert_fatal_message_settles(
+			b"f() { eval 'echo ${x:?u}'; }; f & wait $!; echo \"s=$?\"",
+			"s=1\n",
+		);
 	}
 
 	/// The unchanged control: an ordinary write settles while its
