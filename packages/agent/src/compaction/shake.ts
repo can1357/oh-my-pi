@@ -1632,7 +1632,7 @@ function applyCollapsedExchanges(
 		invalidateMessageCache(tr as AgentMessage);
 	}
 
-	const byAssistant = new Map<SessionMessageEntry, ToolExchangeCollapseRegion[]>();
+	const byAssistant = new Map<SessionMessageEntry, Array<{ toolCallId: string; callTokens: number }>>();
 	for (const item of exchanges) {
 		const list = byAssistant.get(item.region.assistantEntry);
 		if (list) list.push(item.region);
@@ -1652,23 +1652,7 @@ function applyCollapsedExchanges(
 			delete block.rawBlock;
 			delete block.thoughtSignature;
 		}
-		const toolSummary = [...counts.entries()].map(([name, n]) => (n > 1 ? `${name}×${n}` : name)).join(", ");
-		// Extract artifact URL from first placeholder if present (`— recover: local://N.log`).
-		const recoverMatch = /— recover: ([^\s]+)/.exec(group[0].replacement);
-		const recoverNote = recoverMatch ? ` — recover: ${recoverMatch[1]}` : "";
-		const note = `[collapsed ${group.length} tool ${group.length === 1 ? "call" : "calls"} (${toolSummary})${recoverNote}]`;
-
-		const lastBlock = keptContent.at(-1);
-		if (lastBlock?.type === "text") {
-			keptContent[keptContent.length - 1] = {
-				...lastBlock,
-				text: lastBlock.text.length > 0 ? `${lastBlock.text}\n${note}` : note,
-			};
-		} else {
-			keptContent.push({ type: "text", text: note });
-		}
-		assistant.content = keptContent;
-		assistant.elidedOutputTokens = (assistant.elidedOutputTokens ?? 0) + Math.max(0, callTokensRemoved - 10);
+		assistant.elidedOutputTokens = (assistant.elidedOutputTokens ?? 0) + elidedTokens;
 		invalidateMessageCache(assistant);
 	}
 }
