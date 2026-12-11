@@ -80,8 +80,8 @@ import type {
 	PendingTool,
 	RenderInitialMessagesOptions,
 	RenderSessionContextOptions,
-	ShowStatusOptions,
 } from "../types";
+import { type ShowStatusOptions, statusDelivery } from "../view-model/chrome/status-notice";
 import { TurnUsageTally, turnElapsedMs } from "../view-model/overlays/usage-row";
 import {
 	materializeImageReferenceLinks,
@@ -358,8 +358,8 @@ export class UiHelpers {
 	#parked: ParkedView | undefined;
 	/** The latest line of each keyed status ({@link ShowStatusOptions.key}). */
 	readonly #keyedStatuses = new Map<string, TranscriptBlock>();
-	/** The last collapsible status line and its text: the next one rewrites it while it is the transcript's tail. */
-	#lastStatus: { readonly block: TranscriptBlock; readonly message: string } | undefined;
+	/** Only the live tail can be withdrawn by a subsequent transient status. */
+	#lastStatus: TranscriptBlock | undefined;
 	/** Status, warning and error lines: a keyed status updates in place only with these below it. */
 	readonly #notices = new WeakSet<TranscriptBlock>();
 	/** Session and model the last active-model notice named; cleared while no declaring provider serves. */
@@ -370,19 +370,21 @@ export class UiHelpers {
 	/**
 	 * Show a status message in the chat.
 	 *
-	 * Back-to-back statuses (nothing else added in between) replace the previous line instead of
-	 * stacking, to avoid log spam; a repeat of the same text shows as a fresh notice (a native
-	 * toast that expired shows again). `key` and `collapse` opt out of that positional merge; see
-	 * {@link ShowStatusOptions}. Lines already in terminal scrollback are never rewritten.
+	 * Native results and actions survive unrelated confirmations. State echoes never
+	 * enter the native transcript, so they cannot move the composer or retire an Undo.
+	 * ANSI lines still coalesce at the live tail, never in terminal scrollback.
 	 */
 	showStatus(message: string, options?: ShowStatusOptions): void {
+		const delivery = statusDelivery(message, options);
+		const native = this.ctx.shell.native();
+		if (native && delivery === "terminal") return;
 		const transcript = this.ctx.shell.transcript;
 		const action = options?.action;
 		const factory = () =>
 			jsx(StatusNotice, {
 				message,
 				...(options?.dim === false ? {} : { color: "dim" }),
-				...(options?.toast === false ? { toast: false } : {}),
+				delivery,
 				...(action
 					? {
 							action: { act: action.act, label: action.label },
@@ -392,6 +394,15 @@ export class UiHelpers {
 						}
 					: {}),
 			});
+
+		if (options?.until && native) {
+			const block = this.#presentNotice(factory);
+			const withdraw = () => {
+				if (transcript.blocks().includes(block)) transcript.remove(block);
+			};
+			void options.until.then(withdraw, withdraw);
+			return;
+		}
 
 		const key = options?.key;
 		if (key !== undefined) {
@@ -403,16 +414,10 @@ export class UiHelpers {
 			return;
 		}
 
-		const collapse = options?.collapse ?? true;
+		const collapse = !action && (options?.collapse ?? (!native || delivery !== "inline"));
 		if (collapse) this.#withdrawLastStatus();
 		const block = this.#presentNotice(factory);
-		this.#lastStatus = collapse ? { block, message } : undefined;
-	}
-
-	/** Withdraw the last collapsible status (a progress line such as "Transcribing...") once it is moot. */
-	clearStatus(): void {
-		this.#withdrawLastStatus();
-		this.#lastStatus = undefined;
+		this.#lastStatus = collapse ? block : undefined;
 	}
 
 	clearKeyedStatus(key: string): "removed" | "retired" | "missing" {
@@ -430,8 +435,8 @@ export class UiHelpers {
 	#withdrawLastStatus(): void {
 		const transcript = this.ctx.shell.transcript;
 		const last = this.#lastStatus;
-		if (last && transcript.blocks().at(-1) === last.block && !transcript.retired(last.block)) {
-			transcript.remove(last.block);
+		if (last && transcript.blocks().at(-1) === last && !transcript.retired(last)) {
+			transcript.remove(last);
 		}
 	}
 

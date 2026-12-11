@@ -201,11 +201,14 @@ const SOURCE_LABELS: Record<SettingProvenance, string> = {
 	default: "default",
 };
 
-/** Status line after saving `name`, naming the higher layer whose same-name preset still wins, if any. */
-export function modelPresetSavedMessage(settings: Settings, name: string): string {
+/** Distinguish a routine save from one that won't take effect because a higher layer still wins. */
+export function modelPresetSaveOutcome(settings: Settings, name: string): { message: string; shadowed: boolean } {
 	const owner = modelPresetShadowOwner(settings, name);
-	if (owner === undefined) return `Saved model preset "${name}"`;
-	return `Saved model preset "${name}" to the global config, but the ${SOURCE_LABELS[owner]} still defines a preset of the same name, which takes precedence`;
+	if (owner === undefined) return { message: `Saved model preset "${name}"`, shadowed: false };
+	return {
+		message: `Saved model preset "${name}" to the global config, but the ${SOURCE_LABELS[owner]} still defines a preset of the same name, which takes precedence`,
+		shadowed: true,
+	};
 }
 
 /** Serialize default-role mutations with the model hub's assign/unassign paths. */

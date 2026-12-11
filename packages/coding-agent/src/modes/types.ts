@@ -95,7 +95,7 @@ import type { TranscriptReplica } from "./interactive/transcript-replica";
 import type { EventController } from "./controllers/event-controller";
 import type { OAuthManualInputManager } from "./oauth-manual-input";
 import type { ConversationPosition } from "./utils/conversation-position";
-import type { StatusNoticeAction } from "./view-model/chrome/status-notice";
+import type { ShowStatusOptions } from "./view-model/chrome/status-notice";
 import type { TrackSegment } from "./view-model/chrome/segment-track";
 import type { TurnUsageSummary } from "./view-model/overlays/usage-row";
 import type { LoopConditionConfig, LoopLimitRuntime } from "./view-model/status-line/loop";
@@ -443,29 +443,6 @@ export interface RenderInitialMessagesOptions {
 	 * Not called when a newer replay supersedes this one.
 	 */
 	onCommit?: (context: SessionContext) => void;
-}
-
-/** How {@link InteractiveModeContext.showStatus} shows a notice. */
-export interface ShowStatusOptions {
-	/** Dims the ANSI line (default true). */
-	dim?: boolean;
-	/** Toasts it on a native terminal (default true); false keeps it to the ANSI transcript. */
-	toast?: boolean;
-	/** A button on the native toast (Undo); the ANSI line has none. */
-	action?: StatusNoticeAction;
-	/**
-	 * Names a status that updates in place (the MCP startup line): a later status with the same key rewrites
-	 * that line while it is still mutable and only notices sit below it. Otherwise it appends a fresh line,
-	 * preserving both unrelated notices and status updates after the original line enters scrollback.
-	 * Keyed statuses never collapse with unkeyed ones.
-	 */
-	key?: string;
-	/**
-	 * Whether the status collapses into the status line directly above it and lets the next one collapse into it
-	 * (default true). False gives it a line of its own: an extension's notice, which must not overwrite or be
-	 * overwritten by another source's status.
-	 */
-	collapse?: boolean;
 }
 
 export interface AgentHubOpenOptions {
@@ -1060,7 +1037,7 @@ export interface InteractiveModeContext {
 	handleDumpCommand(): Promise<void>;
 	handleDumpAllCommand(): Promise<void>;
 	handleDumpAnonCommand(): Promise<void>;
-	handleAdvisorDumpCommand(isRaw?: boolean): void;
+	handleAdvisorDumpCommand(isRaw?: boolean): Promise<void>;
 	handleDebugTranscriptCommand(): Promise<void>;
 	handleClearCommand(): Promise<void>;
 	/** User-initiated `/new`: {@link handleClearCommand} plus the `plan.defaultOnStartup` default. */
