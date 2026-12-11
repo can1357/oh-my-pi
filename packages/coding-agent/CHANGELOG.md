@@ -66,6 +66,7 @@
 - Manual and automatic shakes now reduce what the model sees without rewriting your chat history; the original messages stay visible above a centered compaction divider in both Tern and the terminal. Switching models checks pre-submission idle methods on your next prompt, without waiting for the idle timer.
 - The auto-compaction row shows as soon as compaction starts instead of after its first pass, and auto-shake on a long session that was compacted before no longer freezes the terminal for a second before your prompt is sent.
 - Local text prediction no longer crashes while compiling Metal shaders on macOS 27.
+- Failed requests show their error once: in Tern on the reply's "Request failed" card instead of again in a banner over the composer, and after spent retries no longer as a second "Retry failed after N attempts" line under the card
 - In Tern, ⌫ at the start of a `?`, `!` or `$` draft removes its btw, bash or python chip instead of doing nothing
 - Table charts read a score column like `24/24` the same in every row, so a table whose row names contain ` / ` gets the same scorecard as one without, instead of a panel per row
 - Table charts no longer draw a panel per row that puts different quantities (total tokens beside a count of writes) on one axis
