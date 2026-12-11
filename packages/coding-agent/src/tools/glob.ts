@@ -139,19 +139,20 @@ export class GlobTool implements AgentTool<typeof findSchema, GlobToolDetails> {
 	 */
 	readonly approvalCacheTargets = (args: unknown): readonly string[] | undefined => {
 		const a = args as { rev?: string } | null | undefined;
-		const forGitRev = typeof a?.rev === "string" && a.rev.trim().length > 0;
+		const rev = typeof a?.rev === "string" && a.rev.trim().length > 0 ? a.rev.trim() : undefined;
 		return searchApprovalCacheTargets(
 			toPathList(globSearchPath(args)),
 			this.session.cwd,
 			entry => parseFindPattern(entry).basePath,
-			entry => {
-				const { globPattern } = parseFindPattern(entry);
-				// A bare pattern recurses (`*.ts` matches at any depth); only a one-segment pattern
-				// under an explicit base (`dir/*.ts`) stays inside the folder's own entries.
-				return globPattern === "" || globPattern.includes("**");
+			{
+				isRecursive: entry => {
+					const { globPattern } = parseFindPattern(entry);
+					// A bare pattern recurses (`*.ts` matches at any depth); only a one-segment pattern
+					// under an explicit base (`dir/*.ts`) stays inside the folder's own entries.
+					return globPattern === "" || globPattern.includes("**");
+				},
+				rev,
 			},
-			undefined,
-			forGitRev,
 		);
 	};
 	readonly formatApprovalDetails = (args: unknown): string[] => {

@@ -44,14 +44,19 @@ export function searchApprovalDetails(
  * Keys for one search call (no roots means the cwd), or `undefined` when none resolves: a file's
  * key, a folder's key, or for `isRecursive` roots its tree key. `splitBase` maps a glob root to the walked folder.
  */
+export interface SearchApprovalCacheOptions {
+	isRecursive?: (root: string) => boolean;
+	skipCandidate?: (candidate: string, wholeList: boolean) => boolean;
+	rev?: string;
+}
+
 export function searchApprovalCacheTargets(
 	roots: readonly string[],
 	cwd: string,
 	splitBase: (root: string) => string,
-	isRecursive: (root: string) => boolean = () => true,
-	skipCandidate?: (candidate: string, wholeList: boolean) => boolean,
-	forGitRev = false,
+	options: SearchApprovalCacheOptions = {},
 ): readonly string[] | undefined {
+	const { isRecursive = () => true, skipCandidate, rev } = options;
 	const keys = new Set<string>();
 	for (const rawRoot of roots.length > 0 ? roots : ["."]) {
 		const root = normalizePathLikeInput(rawRoot);
@@ -64,7 +69,7 @@ export function searchApprovalCacheTargets(
 				normalizePathLikeInput(splitBase(candidate)),
 				cwd,
 				isRecursive(candidate),
-				forGitRev,
+				rev,
 			);
 			if (key !== undefined) keys.add(key);
 		}
@@ -72,16 +77,17 @@ export function searchApprovalCacheTargets(
 	return keys.size > 0 ? [...keys] : undefined;
 }
 
-function searchRootApprovalKey(root: string, cwd: string, recursive: boolean, forGitRev = false): string | undefined {
+function searchRootApprovalKey(root: string, cwd: string, recursive: boolean, rev?: string): string | undefined {
 	if (root.length === 0) return undefined;
 	// A public page is ungated like a public read; a private host is gated like a file.
 	if (isReadableUrlPath(root)) return isApprovalPublicUrl(root) ? undefined : approvalTargetKey(cwd, root);
 	const router = InternalUrlRouter.instance();
 	if (router.canHandle(router.normalize(root))) return approvalTargetKey(cwd, root);
-	if (forGitRev) {
+	if (rev !== undefined) {
 		const absolute = resolveToCwd(root, cwd);
 		const directoryKey = approvalDirectoryKey(absolute);
-		return recursive ? approvalTreeSearchKey(directoryKey) : directoryKey;
+		const baseKey = recursive ? approvalTreeSearchKey(directoryKey) : directoryKey;
+		return `git-rev://${encodeURIComponent(rev)}/${baseKey}`;
 	}
 	try {
 		const absolute = resolveToCwd(root, cwd);

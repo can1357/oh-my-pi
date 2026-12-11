@@ -279,6 +279,8 @@ impl FileHandle for GitBlobFileHandle {
 	}
 }
 
+const MAX_BLOB_READ_BYTES: u64 = 32 * 1024 * 1024;
+
 #[async_trait]
 impl FileSystem for GitTreeFileSystem {
 	async fn open(&self, path: &Path, options: &OpenOptions) -> io::Result<File> {
@@ -367,6 +369,15 @@ impl FileSystem for GitTreeFileSystem {
 			return Err(io::Error::new(
 				io::ErrorKind::NotFound,
 				format!("not a readable blob: {rel}"),
+			));
+		}
+		if info.size > MAX_BLOB_READ_BYTES {
+			return Err(io::Error::new(
+				io::ErrorKind::InvalidInput,
+				format!(
+					"blob {rel} is {} bytes, exceeding the {MAX_BLOB_READ_BYTES} byte read limit",
+					info.size
+				),
 			));
 		}
 		let res = self

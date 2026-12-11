@@ -110,4 +110,14 @@ describe("GrepTool with rev", () => {
 		const fileText = fileRes.content.map(c => (c.type === "text" ? c.text : "")).join("\n");
 		expect(fileText).toContain("export const symlinkHit = 99;");
 	});
+
+	it("isolates rev approval cache keys from working-tree keys", () => {
+		const tool = new GrepTool(makeSession());
+		const wtKeys = tool.approvalCacheTargets({ pattern: "x", path: "." });
+		const revKeys = tool.approvalCacheTargets({ pattern: "x", path: ".", rev: "feat/unified-selector" });
+		expect(wtKeys).toBeDefined();
+		expect(revKeys).toBeDefined();
+		expect(revKeys).not.toEqual(wtKeys);
+		expect(revKeys![0]).toStartWith("git-rev://feat%2Funified-selector/");
+	});
 });
