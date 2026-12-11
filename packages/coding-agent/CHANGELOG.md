@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- Fixed queued ACP prompts hanging when their session is closed.
+- Fixed queued ACP prompts hanging when their session is closed ([#22599](https://github.com/can1357/oh-my-pi/pull/22599) by [@jorgoose](https://github.com/jorgoose)).
 
 ## [19.5.1] - 2026-12-11
 
