@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added a `commandcode:monthly` usage limit for Command Code subscriptions: the monthly credit grant, graded against what remains and reset at the subscription's billing period end, so a monthly cap that binds before the weekly window is visible ([#16492](https://github.com/can1357/oh-my-pi/pull/16492) by [@enieuwy](https://github.com/enieuwy))
+
 ### Fixed
 
 - Fixed OpenRouter side requests (composer predictions, idle recaps) missing the conversation's prompt cache: they now send the parent conversation's `session_id`, so sticky routing reaches the cache-warm provider ([#22582](https://github.com/can1357/oh-my-pi/pull/22582) by [@serverinspector](https://github.com/serverinspector)).
