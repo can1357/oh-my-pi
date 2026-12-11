@@ -2,9 +2,21 @@
 
 ## [Unreleased]
 
+### Breaking Changes
+
+- Removed `StreamOptions.relocateDemotedReasoning`. Switching to Claude no longer adds foreign reasoning to tool results.
+
+### Added
+
+- Set `StreamOptions.dumpRefusals` to save each request Anthropic refuses, with the reply streamed before the refusal (stop details and request id included), to `~/.omp/logs/http-400-requests/`; the error message gives the file's path. The refused message and its dump include a payload-free timeline of the events observed for that response, even on long streams. The request dump itself still contains private request and reply content.
+
 ### Fixed
 
 - On macOS, resuming, forking, rewinding, or running `/btw` on an Antigravity CLI conversation whose `agy` process has exited now restores the saved conversation instead of replaying the whole transcript, which failed outright once the transcript passed the replay size limit ([#22434](https://github.com/can1357/oh-my-pi/pull/22434) by [@wolfiesch](https://github.com/wolfiesch))
+
+### Removed
+
+- Anthropic subscription replies no longer automatically continue after a server pause, output limit or time limit. The partial reply is returned instead.
 
 ## [19.4.10] - 2026-12-09
 

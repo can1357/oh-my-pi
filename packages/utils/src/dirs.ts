@@ -14,6 +14,7 @@
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { isMainThread } from "node:worker_threads";
 import { expandWindowsLongPath } from "@oh-my-pi/pi-natives/path";
 import { engines, version } from "../package.json" with { type: "json" };
 import { isEnoent, isEnotdir } from "./fs-error";
@@ -310,10 +311,10 @@ export function getProjectDir(): string {
 	return projectDir;
 }
 
-/** Set the project directory. */
+/** Set the project directory. Only the main thread may change the process's OS cwd. */
 export function setProjectDir(dir: string): void {
 	const resolved = standardizeProjectPath(path.resolve(dir));
-	process.chdir(resolved);
+	if (isMainThread) process.chdir(resolved);
 	projectDir = resolved;
 }
 
@@ -831,7 +832,7 @@ export function getTestTempDir(prefix: string): string {
 /**
  * Get the logs directory (~/.omp/logs). `bun test` processes get
  * `<tmpdir>/omp-test-logs-<uid>` instead, so suites never write into the
- * developer's real logs; the uid suffix (as for the test session-owners dir)
+ * developer's real logs; the uid suffix
  * keeps users of a shared `/tmp` from owning each other's directory.
  */
 export function getLogsDir(): string {
@@ -1363,15 +1364,6 @@ export function getDaemonDir(): string {
 export function getDaemonRuntimeDir(projectDir: string): string {
 	const key = Bun.hash.wyhash(path.resolve(projectDir)).toString(16).padStart(16, "0");
 	return path.join(dirs.rootSubdir(path.join("run", "daemons"), "state"), key);
-}
-
-/**
- * Directory naming session ownership leases (~/.omp/run/session-owners; XDG
- * default: $XDG_STATE_HOME/omp/run/session-owners). Shared across profiles:
- * every omp process that opens a session must meet the same lease.
- */
-export function getSessionOwnersDir(): string {
-	return dirs.baseRootSubdir(path.join("run", "session-owners"), "state");
 }
 
 /** Get the marketplaces registry path (~/.omp/marketplaces.json; XDG default: $XDG_DATA_HOME/omp/marketplaces.json). Adopts a legacy registry on first XDG resolution. */

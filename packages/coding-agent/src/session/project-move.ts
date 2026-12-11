@@ -24,12 +24,10 @@ import { mapWithConcurrencyLimit } from "../task/parallel";
 import { CHANGE_BLOBS_DIR, CHANGE_JOURNAL_FILE, LOCAL_ROOT_DIR } from "./artifacts-dir-entries";
 import { readSessionHeaderPrefix, type SessionHeaderPrefix } from "./session-header-id";
 import { parseTerminalBreadcrumb, sessionDirForCwd, sessionDirNamesForCwd } from "./session-paths";
-import { findActiveSessionDraft, tryAcquireProjectMoveLock, tryAcquireSessionLease } from "./session-storage";
+import { ProjectMoveBroker } from "./project-move-broker";
+import type { ProjectPathMove, SessionOwnerInfo } from "./move-control";
 
-interface Rename {
-	from: string;
-	to: string;
-}
+type Rename = ProjectPathMove;
 
 type MapPath = (value: string) => string;
 
@@ -440,6 +438,82 @@ function planIndexMoves(
 	return writes;
 }
 
+/** Discover paths before freezing, and again after any live writer drains: its last write can create a journal. */
+async function planSessions(
+	roots: readonly Rename[],
+	sessions: string,
+	rebase: MapPath,
+	virtual: boolean,
+	owners: readonly SessionOwnerInfo[],
+) {
+	const { buckets, journals, changeFiles, onDisk } = await collectManaged(roots, sessions, rebase);
+	const targets = new Set<string>();
+	const renames: Rename[] = [];
+	const merges: Rename[] = [];
+	for (const move of buckets) {
+		if (targets.has(move.to)) throw new CliUsageError(`Multiple session directories would land at ${move.to}`);
+		targets.add(move.to);
+		const existing = await lstat(move.to);
+		if (!existing) renames.push(move);
+		else if (virtual && existing.isDirectory()) {
+			for (const name of await fs.promises.readdir(move.from)) await requireAbsent(path.join(move.to, name));
+			merges.push(move);
+		} else throw new CliUsageError(`Destination already exists: ${move.to}`);
+	}
+	const moveFile: MapPath = value => {
+		const moved = mapPath(value, ...buckets);
+		return moved === value ? rebase(value) : moved;
+	};
+	const pointers = await collectPointers(journals, rebase, moveFile);
+	for (const owner of owners) {
+		if (journals.has(owner.file) || !affectsOwner(owner, onDisk, moveFile, rebase)) continue;
+		// SDK hosts can write an explicit journal outside the profile's managed buckets.
+		try {
+			const journal = await journalAt(owner.file);
+			if (journal?.prefix.header.id !== owner.id)
+				throw new CliUsageError(`Live session ${owner.id} no longer matches ${owner.file}; retry after it settles`);
+			journals.set(owner.file, journal);
+		} catch (error) {
+			if (!isEnoent(error)) throw error; // A registered draft need not have materialized a journal yet.
+		}
+	}
+	const ids = new Set<string>();
+	for (const [file, { prefix }] of journals) {
+		const { id, cwd, parentSession, additionalDirectories } = prefix.header;
+		if (
+			moveFile(file) === file &&
+			!(typeof cwd === "string" && rebase(cwd) !== cwd) &&
+			!(
+				Array.isArray(additionalDirectories) &&
+				additionalDirectories.some(dir => typeof dir === "string" && rebase(dir) !== dir)
+			) &&
+			!(typeof parentSession === "string" && moveFile(parentSession) !== parentSession)
+		) {
+			journals.delete(file);
+			continue;
+		}
+		ids.add(id);
+		const changes = path.join(file.slice(0, -6), CHANGE_JOURNAL_FILE);
+		if ((await lstat(changes))?.isFile()) changeFiles.add(changes);
+	}
+	return { ids, buckets, journals, changeFiles, onDisk, renames, merges, moveFile, pointers };
+}
+
+/** Include registered drafts without trusting a draft-time cwd over a materialized journal's header. */
+function affectsOwner(
+	owner: SessionOwnerInfo,
+	onDisk: ReadonlySet<string>,
+	moveFile: MapPath,
+	rebase: MapPath,
+): boolean {
+	if (onDisk.has(owner.id)) return false;
+	return (
+		moveFile(owner.file) !== owner.file ||
+		(owner.cwd !== undefined && rebase(owner.cwd) !== owner.cwd) ||
+		owner.directories?.some(dir => rebase(dir) !== dir) === true
+	);
+}
+
 /** How a project move treats the filesystem; see {@link ProjectMoveOptions.virtual}. */
 export interface ProjectMoveOptions {
 	/**
@@ -515,9 +589,11 @@ export async function moveProject(
 	}
 
 	await fs.promises.mkdir(sessions, { recursive: true });
-	const lock = tryAcquireProjectMoveLock();
-	if (!lock) throw new CliUsageError("Another OMP project move is in progress; retry shortly");
-	const locks: FileLockHandle[] = [lock];
+	const broker = await ProjectMoveBroker.begin(sessions);
+	const locks: FileLockHandle[] = [];
+	let safeToThaw = true;
+	let committed = false;
+	let failure: unknown;
 	const scratch: string[] = [];
 	const undo: Undo[] = [];
 	let movedPath: MapPath = value => value;
@@ -527,51 +603,46 @@ export async function moveProject(
 	try {
 		if (await lstat(marker))
 			throw new CliUsageError(`A previous OMP project move was interrupted; inspect ${marker} before retrying`);
-		const { buckets, journals, changeFiles, onDisk } = await collectManaged(roots, sessions, rebase);
-		const activeDraft = findActiveSessionDraft(cwd => rebase(cwd) !== cwd, onDisk);
-		if (activeDraft) throw new CliUsageError(`Close active OMP session ${activeDraft} before moving this directory`);
-		const targets = new Set<string>();
-		const renames: Rename[] = [];
-		// A virtual move lands in a project that already exists, and may already have sessions of its own.
-		const merges: Rename[] = [];
-		for (const move of buckets) {
-			if (targets.has(move.to)) throw new CliUsageError(`Multiple session directories would land at ${move.to}`);
-			targets.add(move.to);
-			const existing = await lstat(move.to);
-			if (!existing) renames.push(move);
-			else if (virtual && existing.isDirectory()) {
-				for (const name of await fs.promises.readdir(move.from)) await requireAbsent(path.join(move.to, name));
-				merges.push(move);
-			} else throw new CliUsageError(`Destination already exists: ${move.to}`);
+		const active = broker?.owners ?? [];
+		let plan = await planSessions(roots, sessions, rebase, virtual, active);
+		const paths = new Map<string, string>();
+		if (broker) {
+			const frozen = new Set<string>();
+			const owners = new Map(broker.owners.map(owner => [owner.id, owner]));
+			for (;;) {
+				for (const owner of owners.values()) {
+					if (affectsOwner(owner, plan.onDisk, plan.moveFile, rebase)) plan.ids.add(owner.id);
+				}
+				const next = [...plan.ids].filter(id => !frozen.has(id));
+				if (!next.length) break;
+				await broker.freeze(next);
+				let drained = false;
+				for (const id of next) {
+					frozen.add(id);
+					if (owners.has(id)) drained = true;
+				}
+				if (!drained) break;
+				plan = await planSessions(roots, sessions, rebase, virtual, active);
+			}
+			for (const owner of owners.values()) {
+				if (!frozen.has(owner.id)) continue;
+				for (const dir of [owner.cwd, ...(owner.directories ?? [])]) {
+					if (!dir) continue;
+					const mapped = rebase(dir);
+					if (mapped !== dir) paths.set(dir, mapped);
+				}
+				if (owner.cwd && rebase(owner.cwd) !== owner.cwd) {
+					// A draft may have a promised journal path whose bucket does not exist yet.
+					const bucket = sessionDirForCwd(owner.cwd, sessions);
+					if (relativePathWithinNormalizedRoot(bucket, owner.file) !== null)
+						paths.set(bucket, sessionDirForCwd(rebase(owner.cwd), sessions));
+				}
+				const mapped = plan.moveFile(owner.file);
+				if (mapped !== owner.file) paths.set(owner.file, mapped);
+			}
 		}
-		const moveFile: MapPath = value => {
-			const moved = mapPath(value, ...buckets);
-			return moved === value ? rebase(value) : moved;
-		};
-		const pointers = await collectPointers(journals, rebase, moveFile);
-		for (const [
-			file,
-			{
-				prefix: { header },
-			},
-		] of journals) {
-			const { cwd, parentSession, additionalDirectories } = header;
-			if (
-				moveFile(file) !== file ||
-				(typeof cwd === "string" && rebase(cwd) !== cwd) ||
-				(Array.isArray(additionalDirectories) &&
-					additionalDirectories.some(dir => typeof dir === "string" && rebase(dir) !== dir)) ||
-				(typeof parentSession === "string" && moveFile(parentSession) !== parentSession)
-			) {
-				const changes = path.join(file.slice(0, -6), CHANGE_JOURNAL_FILE);
-				if ((await lstat(changes))?.isFile()) changeFiles.add(changes);
-			} else journals.delete(file);
-		}
-		for (const id of new Set([...journals.values()].map(journal => journal.prefix.header.id))) {
-			const lease = tryAcquireSessionLease(id);
-			if (!lease) throw new CliUsageError(`Close active OMP session ${id} before moving this directory`);
-			locks.push(lease);
-		}
+		const { buckets, journals, changeFiles, renames, merges, moveFile, pointers } = plan;
+		for (const { from, to } of [...buckets, ...roots]) paths.set(from, to);
 
 		const shifts = new Map<string, IndexShift>();
 		const edits: StagedEdit[] = [];
@@ -649,20 +720,24 @@ export async function moveProject(
 		// Resolve every stored path before taking the write lock. Under it the plan re-reads the rows,
 		// since other processes may have written since, but rebase answers them from its memo.
 		planIndexMoves(db, rebase, moveFile, shifts);
+		await broker?.publishing();
 		db.run("BEGIN IMMEDIATE");
 		for (const { sql, args } of planIndexMoves(db, rebase, moveFile, shifts)) db.query(sql).run(...args);
+		const intent = await fs.promises.open(marker, "wx", 0o600);
 		markerWritten = true;
-		await fs.promises.writeFile(
-			marker,
-			JSON.stringify({
-				roots,
-				...(tree !== from && { copy: tree }),
-				buckets: renames,
-				merges,
-				edits: edits.map(({ file, target, backup }) => ({ file, target, backup })),
-			}),
-			{ flag: "wx", mode: 0o600 },
-		);
+		try {
+			await intent.writeFile(
+				JSON.stringify({
+					roots,
+					...(tree !== from && { copy: tree }),
+					buckets: renames,
+					merges,
+					edits: edits.map(({ file, target, backup }) => ({ file, target, backup })),
+				}),
+			);
+		} finally {
+			await intent.close();
+		}
 		for (const edit of edits) await publishEdit(edit, undo);
 		if (tree !== from) {
 			// The copy predates the edits just published inside the source tree; carry them over.
@@ -676,9 +751,22 @@ export async function moveProject(
 		for (const move of merges) await publishMerge(move, undo);
 		if (!virtual) await publishRename({ from: tree, to }, undo);
 		db.run("COMMIT");
+		committed = true;
 		// Committed: nothing past this point may roll back.
 		undo.length = 0;
 		movedPath = moveFile;
+		if (broker) {
+			safeToThaw = false;
+			try {
+				await broker.moved([...paths].map(([from, to]) => ({ from, to })));
+				safeToThaw = true;
+			} catch (error) {
+				keepBackups = true;
+				throw new CliUsageError(
+					`Moved to ${to}, but live sessions have not confirmed the new paths: ${errorMessage(error)}. Inspect ${marker}; do not repeat the move.`,
+				);
+			}
+		}
 		if (tree !== from) {
 			try {
 				await fs.promises.rm(from, { recursive: true });
@@ -688,6 +776,7 @@ export async function moveProject(
 		}
 		return to;
 	} catch (err) {
+		failure = err;
 		const errors: unknown[] = [];
 		for (const rollback of undo.reverse()) {
 			try {
@@ -698,6 +787,7 @@ export async function moveProject(
 		}
 		if (errors.length) {
 			keepBackups = true;
+			safeToThaw = false;
 			throw new AggregateError(
 				[err, ...errors],
 				`Move could not be rolled back; originals remain in ${scratch.join(", ")}`,
@@ -715,7 +805,11 @@ export async function moveProject(
 				if (markerWritten) await fs.promises.rm(marker, { force: true });
 			}
 		} finally {
-			for (const held of locks.reverse()) held.release();
+			try {
+				for (const held of locks.reverse()) held.release();
+			} finally {
+				await broker?.close({ thaw: safeToThaw, movedTo: committed ? to : undefined, failure });
+			}
 		}
 	}
 }
