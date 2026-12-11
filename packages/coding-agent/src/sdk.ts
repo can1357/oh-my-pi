@@ -5098,7 +5098,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		if (
 			!restrictToolNames &&
 			explicitlyRequestedToolNames &&
-			builtInToolNames.includes("search_mental_models") &&
+			builtInRegistryToolNames.has("search_mental_models") &&
 			!initialToolNames.includes("search_mental_models")
 		) {
 			initialToolNames.push("search_mental_models");
