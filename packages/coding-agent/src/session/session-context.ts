@@ -78,7 +78,10 @@ function isRolloverInterjection(entry: SessionEntry): boolean {
 	);
 }
 
-// shortcut: the initiating request is kept whole even when it alone exceeds the budget; split it when a single request can be larger than the retained-message budget.
+/**
+ * The initiating request, always kept whole, then the newest interjections that fit `maxTokens` on their
+ * own: a request larger than the budget must not crowd out the cancellation that narrows it.
+ */
 function fitRolloverReplay(
 	request: SessionEntry | undefined,
 	interjectionsOldestFirst: readonly SessionEntry[],
@@ -95,7 +98,7 @@ function fitRolloverReplay(
 		return text ? Math.ceil(text.length / 4) : 0;
 	};
 	const kept: SessionEntry[] = [];
-	let remaining = maxTokens - (request ? tokens(request) : 0);
+	let remaining = maxTokens;
 	for (let i = interjectionsOldestFirst.length - 1; i >= 0 && remaining > 0; i--) {
 		const cost = tokens(interjectionsOldestFirst[i]);
 		if (cost > remaining) break;
@@ -845,7 +848,7 @@ export function buildBranchContext(
 
 		// A notebook does not summarize the discarded prefix of the current
 		// request. Retain the initiating request and the newest interjections
-		// that fit the retained-message budget, in journal order. A replacement
+		// that fit the retained-message budget by themselves, in journal order. A replacement
 		// payload already carries that prefix; replaying it would send it twice.
 		// An interjection that does not fit drops every older one with it, so a
 		// cancellation is never omitted while an earlier permission remains.
