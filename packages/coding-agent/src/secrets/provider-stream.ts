@@ -54,15 +54,18 @@ interface LiveBlock {
  * so a secret split across frames or JSON-escaped in one can survive.
  */
 export function obfuscateRawSseEvent(obfuscator: SecretObfuscator, event: RawSseEvent): RawSseEvent {
-	return obfuscator.withOutputRedaction(() => {
-		const masked: RawSseEvent = {
-			event: event.event === null ? null : obfuscator.obfuscate(event.event),
-			data: obfuscator.obfuscate(event.data),
-			raw: event.raw.map(line => obfuscator.obfuscate(line)),
-		};
-		if (event.comment !== undefined) masked.comment = obfuscator.obfuscate(event.comment);
-		return masked;
-	});
+	return obfuscator.withOutputRedaction(() =>
+		obfuscator.batch(() => {
+			const masked: RawSseEvent = {
+				event: event.event === null ? null : obfuscator.obfuscate(event.event),
+				data: obfuscator.obfuscate(event.data),
+				raw: event.raw.map(line => obfuscator.obfuscate(line)),
+			};
+			if (event.requestId !== undefined) masked.requestId = event.requestId;
+			if (event.comment !== undefined) masked.comment = obfuscator.obfuscate(event.comment);
+			return masked;
+		}),
+	);
 }
 
 /** Mask a transport rejection without forwarding its potentially raw stack, body or cause. */

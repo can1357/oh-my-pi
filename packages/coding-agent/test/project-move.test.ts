@@ -14,7 +14,9 @@ import {
 } from "@oh-my-pi/pi-utils";
 import { readSessionHeaderPrefix } from "../src/session/session-header-id";
 import { sessionDirForCwd } from "../src/session/session-paths";
-import { tryAcquireSessionLease } from "../src/session/session-storage";
+import { RpcClient } from "../src/modes/rpc/rpc-client";
+import { SESSION_LEASES_KIND } from "../src/session/move-control";
+import { TestDaemon } from "./fixtures/daemon-proc-harness";
 import { serializeTitleSlot } from "../src/session/session-title-slot";
 
 let temp: TempDir;
@@ -23,11 +25,13 @@ let agentDir: string;
 let sessionRoot: string;
 let source: string;
 let destination: string;
+let daemonDir: string;
 
 beforeEach(async () => {
 	temp = TempDir.createSync("omp-project-move-");
 	root = await fs.realpath(temp.path());
 	agentDir = path.join(root, "agent");
+	daemonDir = path.join(root, "no-daemon");
 	sessionRoot = getSessionsDir(agentDir);
 	source = path.join(root, "before");
 	destination = path.join(root, "longer after Ω");
@@ -50,7 +54,13 @@ function sessionFile(cwd: string, id: string): string {
 async function cli(...args: string[]): Promise<{ code: number; stdout: string; stderr: string }> {
 	const child = Bun.spawn([process.execPath, path.join(import.meta.dir, "../src/cli.ts"), "mv", ...args], {
 		cwd: root,
-		env: { ...process.env, NO_COLOR: "1", PI_CODING_AGENT_DIR: agentDir },
+		env: {
+			...process.env,
+			NO_COLOR: "1",
+			PI_CODING_AGENT_DIR: agentDir,
+			OMP_DAEMON_DIR: daemonDir,
+			OMP_DAEMON_TCP: "",
+		},
 		stdout: "pipe",
 		stderr: "pipe",
 		timeout: 20_000,
@@ -175,24 +185,84 @@ test("moves nested session buckets, sidecars and history without rewriting conve
 	expect(getRow(composer, "SELECT project,value FROM entries")).toEqual({ project: newCwd, value: "preferences" });
 });
 
-test("refuses to move a project owned by a live session", async () => {
+test("refuses a move when another operation holds a journal but cannot pause it", async () => {
 	const id = crypto.randomUUID();
 	const journal = sessionFile(source, id);
 	const initial = newJournal(source, id, "");
 	await Bun.write(journal, initial);
-	const lease = tryAcquireSessionLease(id);
-	if (!lease) throw new Error("Could not acquire test session lease");
+	const { daemon, conn } = await TestDaemon.start();
+	daemonDir = daemon.dir;
 	try {
+		expect(
+			await conn.request({
+				op: "call",
+				module: SESSION_LEASES_KIND,
+				method: "claim",
+				params: { profile: sessionRoot, key: `session:${id}` },
+			}),
+		).toEqual({ result: true });
 		const result = await cli(source, destination);
 		expect(result.code).not.toBe(0);
-		expect(result.stderr).toContain(`Close active OMP session ${id}`);
+		expect(result.stderr).toContain(id);
 		expect(await Bun.file(journal).text()).toBe(initial);
 		expect(await Bun.file(path.join(source, "nested", "keep.txt")).text()).toBe("workspace data");
 		expect(await fs.stat(destination).catch(() => undefined)).toBeUndefined();
 	} finally {
-		lease.release();
+		await daemon.dispose();
 	}
 });
+
+test("a reachable daemon rejecting the move client is not an offline move", async () => {
+	const { daemon } = await TestDaemon.start();
+	daemonDir = daemon.dir;
+	const token = path.join(daemonDir, "token");
+	try {
+		await fs.rename(token, `${token}.saved`);
+		try {
+			const result = await cli(source, destination);
+			expect(result.code).not.toBe(0);
+			expect(await Bun.file(path.join(source, "nested", "keep.txt")).text()).toBe("workspace data");
+			expect(await fs.stat(destination).catch(() => undefined)).toBeUndefined();
+		} finally {
+			await fs.rename(`${token}.saved`, token);
+		}
+	} finally {
+		await daemon.dispose();
+	}
+});
+
+test("a live RPC host keeps its session and writes the next turn only at the moved path", async () => {
+	const { daemon } = await TestDaemon.start();
+	daemonDir = daemon.dir;
+	const client = new RpcClient({
+		command: [process.execPath, path.join(import.meta.dir, "fixtures/fork-rpc-agent.ts"), source],
+		cwd: source,
+		env: { PI_CODING_AGENT_DIR: agentDir, OMP_DAEMON_DIR: daemonDir, OMP_DAEMON_TCP: "", PI_NO_TITLE: "1" },
+	});
+	try {
+		await client.start();
+		await client.promptAndWait("before moving");
+		const before = await client.getState();
+		if (!before.sessionFile) throw new Error("RPC session did not persist its first turn");
+		const moved = await cli(source, destination);
+		expect(moved.code, moved.stderr).toBe(0);
+		await client.promptAndWait("after moving");
+		const after = await client.getState();
+		const file = path.join(destination, path.relative(source, before.sessionFile));
+		expect(after).toMatchObject({ sessionId: before.sessionId, sessionFile: file });
+		expect((await readSessionHeaderPrefix(file))?.header.cwd).toBe(destination);
+		const transcript = await Bun.file(file).text();
+		expect(transcript).toContain("before moving");
+		expect(transcript).toContain("after moving");
+		expect(await fs.stat(source).catch(() => undefined)).toBeUndefined();
+	} finally {
+		try {
+			await client.stop();
+		} finally {
+			await daemon.dispose();
+		}
+	}
+}, 30_000);
 
 test("rolls back published session edits and database changes when a resume marker collides", async () => {
 	const id = crypto.randomUUID();
@@ -280,23 +350,8 @@ test("virtual move rebases OMP state for a directory the caller already moved", 
 	const earlier = path.join(root, "earlier");
 	const orphan = path.join(path.dirname(sourceSession), `session_${crypto.randomUUID()}.jsonl`);
 	await Bun.write(orphan, newJournal(earlier, crypto.randomUUID(), ""));
-	// A live session that began as a draft here but has since moved to another project.
-	const elsewhere = path.join(root, "elsewhere");
-	const liveId = crypto.randomUUID();
-	await Bun.write(sessionFile(elsewhere, liveId), newJournal(elsewhere, liveId, ""));
-	const lease = tryAcquireSessionLease(liveId);
-	if (!lease) throw new Error("Could not acquire test session lease");
-	const owners = process.env.PI_TEST_SESSION_OWNERS_DIR;
-	if (!owners) throw new Error("Test session owners dir is not set");
-	const draftMarker = path.join(owners, `${liveId}.draft.json`);
-	await Bun.write(draftMarker, JSON.stringify({ id: liveId, cwd: source, directories: [] }));
-	try {
-		const moved = await cli("--virtual", source, destination);
-		expect(moved).toEqual({ code: 0, stdout: `${destination}\n`, stderr: "" });
-	} finally {
-		lease.release();
-		await fs.rm(draftMarker, { force: true });
-	}
+	const moved = await cli("--virtual", source, destination);
+	expect(moved).toEqual({ code: 0, stdout: `${destination}\n`, stderr: "" });
 	expect(await fs.stat(source).catch(() => undefined)).toBeUndefined();
 	expect(await Bun.file(path.join(newCwd, "keep.txt")).text()).toBe("workspace data");
 	expect(await Bun.file(journal).exists()).toBe(false);

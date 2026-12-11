@@ -2,7 +2,8 @@ import { clearSubmittedText, refuseImages, restoreDetachedDraft, runWithDetached
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import type { ImageContent } from "@oh-my-pi/pi-ai";
-import { CompactionCancelledError } from "@oh-my-pi/pi-agent-core/compaction";
+import { CompactionCancelledError, ManualCompactionNoOpError } from "@oh-my-pi/pi-agent-core/compaction";
+import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { errorMessage, logger, setProjectDir } from "@oh-my-pi/pi-utils";
 import { type CwdRescopeOptions, rescopeSessionToCwd } from "../session/cwd-rescope";
 import { memoryStatsUnavailableMessage, resolveMemoryBackend } from "../memory-backend";
@@ -17,6 +18,11 @@ import {
 	type ShakeMode,
 } from "../session/compaction";
 import { isInterruptReason, USER_INTERRUPT_LABEL } from "../session/messages";
+import { compactionLabel } from "../session/compaction/labels";
+import { completedCompactionMethod } from "../session/compaction/presentation";
+import { localHandoff } from "../session/compaction/local-handoff";
+import type { SessionEntry } from "../session/session-entries";
+import type { SessionManager } from "../session/session-manager";
 import { resolveResumableSession, resolveResumeTarget } from "../session/session-listing";
 import { announceSessionMove, isEmptySession } from "../session/session-move-notice";
 import { toggleSessionPin, unpinSession } from "../session/session-pins";
@@ -47,15 +53,35 @@ function parseCompactionCommand(command: ParsedSlashCommand): ParsedCompactArgs 
 		: parseCompactArgs(command.args);
 }
 
+async function saveLocalHandoff(
+	branch: readonly SessionEntry[],
+	cwd: string,
+	manager: SessionManager,
+): Promise<string> {
+	const brief = localHandoff(branch, cwd);
+	if (!brief) return "No recorded task to hand off.";
+	const id = await manager.saveArtifact(brief);
+	const file = id && (await manager.getArtifactPath(id));
+	if (!file) throw new Error("Could not save the local handoff; the session has not been changed.");
+	return `Local handoff: ${file}\nReview it, then use /new in the same workspace and attach that file. No model was called; the original session is unchanged.`;
+}
+
 async function handleCompact(command: ParsedSlashCommand, runtime: SlashCommandRuntime): Promise<SlashCommandResult> {
+	if (command.name === "handoff" && command.args.trim() === "--local") {
+		await runtime.output(
+			await saveLocalHandoff(runtime.sessionManager.getBranchView(), runtime.cwd, runtime.sessionManager),
+		);
+		return commandConsumed();
+	}
 	const parsed = parseCompactionCommand(command);
 	if ("error" in parsed) return usage(parsed.error, runtime);
 	let failed = false;
 	const run = async (): Promise<void> => {
 		const before = runtime.session.getContextUsage?.()?.tokens;
+		const { mode, instructions } = parsed;
+		let result;
 		try {
-			const { mode, instructions } = parsed;
-			await runtime.session.compact(
+			result = await runtime.session.compact(
 				instructions,
 				runtime.signal ? { mode, signal: runtime.signal } : mode ? { mode } : undefined,
 			);
@@ -64,17 +90,29 @@ async function handleCompact(command: ParsedSlashCommand, runtime: SlashCommandR
 			if (err instanceof CompactionCancelledError && (isInterruptReason(err.cause) || runtime.signal?.aborted)) {
 				return;
 			}
+			if (err instanceof ManualCompactionNoOpError) {
+				await runtime.output(err.message);
+				return;
+			}
+			const label = compactionLabel(mode, "pending");
+			failed = true;
+			if (err instanceof CompactionCancelledError) {
+				await runtime.output(
+					err.message === "Compaction cancelled" ? `${label} cancelled` : `${label} cancelled: ${err.message}`,
+				);
+				return;
+			}
 			const message = errorMessage(err);
 			logger.error("Compaction failed", { error: message });
-			failed = true;
-			await runtime.output(`Compaction failed: ${message}`);
+			await runtime.output(`${label} failed: ${message}`);
 			return;
 		}
 		const after = runtime.session.getContextUsage?.()?.tokens;
+		const label = compactionLabel(completedCompactionMethod(result, mode), "done");
 		await runtime.output(
 			before == null || after == null
-				? "Compaction complete."
-				: `Compaction complete. Tokens: ${before} -> ${after} (saved ${before - after}).`,
+				? `${label}.`
+				: `${label}. Tokens: ${before} -> ${after} (saved ${before - after}).`,
 		);
 	};
 	if (runtime.runCommandInBackground) {
@@ -107,6 +145,11 @@ async function handleCompactTui(command: ParsedSlashCommand, runtime: TuiSlashCo
 		ctx.showWarning(`Conversation changed before /${command.name} ran; returned it to the editor`);
 		return;
 	}
+	if (command.name === "handoff" && command.args.trim() === "--local") {
+		const viewed = ctx.viewSession.sessionManager;
+		ctx.showStatus(await saveLocalHandoff(viewed.getBranch(), viewed.getCwd(), ctx.sessionManager));
+		return;
+	}
 	if (parsed.mode && findCompactMode(parsed.mode)?.background) {
 		// Background compaction doesn't hold the submission slot or its follow-ups.
 		void ctx.handleCompactCommand(parsed.instructions, parsed.mode);
@@ -119,7 +162,9 @@ async function handleCompactTui(command: ParsedSlashCommand, runtime: TuiSlashCo
 			mode: parsed.mode,
 		};
 		ctx.updatePendingMessagesDisplay();
-		ctx.showStatus("Queued compaction for when the agent yields");
+		ctx.showStatus(
+			`${compactionLabel(parsed.mode, "pending", currentTheme().symbols)} queued for when the agent yields`,
+		);
 		ctx.runYieldCompaction();
 	} else {
 		await ctx.handleCompactCommand(parsed.instructions, parsed.mode);
@@ -523,7 +568,9 @@ export const BUILTIN_LIFECYCLE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> =
 		handle: async (command, runtime) => {
 			const mode = parseShakeMode(command.args);
 			if (typeof mode !== "string") return usage(mode.error, runtime);
-			await runtime.output(formatShakeSummary(await runtime.session.shake(mode)));
+			const result = await runtime.session.shake(mode);
+			const label = compactionLabel(result.usedSpotlight ? "spotlight" : "shake", "done");
+			await runtime.output(formatShakeSummary(result, label));
 		},
 		handleTui: clearThen(async (ctx, command) => {
 			const mode = parseShakeMode(command.args);
@@ -534,8 +581,8 @@ export const BUILTIN_LIFECYCLE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> =
 	{
 		name: "handoff",
 		icon: "handoff",
-		description: "Compact in the background with a handoff summary (alias for /compact handoff)",
-		inlineHint: "[focus instructions]",
+		description: "Compact with a handoff summary, or export a model-free continuation brief with --local",
+		inlineHint: "[--local | focus instructions]",
 		allowArgs: true,
 		handle: handleCompact,
 		handleTui: handleCompactTui,
@@ -659,9 +706,14 @@ export const BUILTIN_LIFECYCLE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> =
 	},
 	{
 		name: "debug",
+		inline: true,
 		icon: "bug",
 		description: "Open debug tools selector",
-		subcommands: DEBUG_TOOLS.map(tool => ({ name: tool.id, description: tool.detail })),
+		subcommands: DEBUG_TOOLS.map(tool => ({
+			name: tool.id,
+			description: tool.detail,
+			inline: "inline" in tool ? tool.inline : undefined,
+		})),
 		allowArgs: true,
 		// `/debug <tool>` runs that tool; bare `/debug` opens the menu.
 		handleTui: thenClear((ctx, command) => {
@@ -817,6 +869,7 @@ export const BUILTIN_LIFECYCLE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> =
 	},
 	{
 		name: "dirs",
+		inline: true,
 		description: "List this session's workspace directories",
 		acpDescription: "List this session's workspace directories",
 		handle: async (_command, runtime) => {
