@@ -753,7 +753,7 @@ function classifyText(
 		}
 		if (
 			isAnthropicAccountPolicyText(errorMessage, provider, statusClean) ||
-			PLAN_REQUIRED_PATTERN.test(errorMessage)
+			GOOGLE_AI_PLAN_REQUIRED_PATTERN.test(errorMessage)
 		) {
 			kinds |= Flag.AccountPolicy;
 		}
