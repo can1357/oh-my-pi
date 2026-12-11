@@ -2,6 +2,16 @@
 
 ## [Unreleased]
 
+## [19.5.0] - 2026-12-11
+
+### Breaking Changes
+
+- Replaced the boolean `prompt-cache-prewarm` compatibility axis and `isPromptCachePrewarmSupported` helper with the `prompt-cache-refresh` axis (`"prewarm"` or `"replay"`) and the `promptCacheRefresh` helper from `compat/prompt-cache-refresh`. Amazon Bedrock Converse declares `"replay"`.
+
+### Fixed
+
+- Google AI Ultra sessions now retain up to 200 images per request and preserve full 80-frame snapcompact archives, accounting for images at the measured billing rate of 1,089 tokens each ([#22388](https://github.com/can1357/oh-my-pi/pull/22388) by [@will-bogusz](https://github.com/will-bogusz)).
+
 ## [19.4.10] - 2026-12-09
 
 ### Added

@@ -61,6 +61,16 @@ export function isClaudeCacheKeepaliveAvailable(): boolean {
 	return Date.now() >= refusedUntil;
 }
 
+/**
+ * When the session's live record for `requestId` lapses unless renewed again: five minutes after its last
+ * renewal. Undefined once a later request replaced the record or its touches stopped. The coding agent's cache
+ * warmer reads it to hold off its own refreshes and to report the entry warm while touches keep it alive.
+ */
+export function claudeCacheKeepaliveHeldUntil(sessionId: string, requestId: string): number | undefined {
+	const sender = senders.get(sessionId);
+	return sender?.requestId === requestId ? sender.renewedAt + RECORD_LIFETIME_MS : undefined;
+}
+
 /** Record user or agent activity for a session; touches continue while it is recent. */
 export function noteClaudeCacheActivity(sessionId: string): void {
 	lastActivity.set(sessionId, Date.now());

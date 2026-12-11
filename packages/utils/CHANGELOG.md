@@ -2,6 +2,21 @@
 
 ## [Unreleased]
 
+## [19.5.0] - 2026-12-11
+
+### Breaking Changes
+
+- Removed `getSessionOwnersDir()`. The daemon now tracks live session ownership, so there is no longer a per-session lock directory to inspect.
+
+### Added
+
+- Added `openSqliteReader` to open an existing SQLite database in query-only mode by default, even when its WAL sidecar files are missing on Apple platforms ([#22434](https://github.com/can1357/oh-my-pi/pull/22434) by [@wolfiesch](https://github.com/wolfiesch)).
+- Added `mathCloserEnd` to `math-delimiters` to locate the end of a matching closing delimiter even when the enclosed content is not treated as math.
+
+### Fixed
+
+- Fixed plain prose containing adjacent words and no backslashes between `$` or `$$` delimiters being rendered as a run-together formula.
+
 ## [19.4.10] - 2026-12-09
 
 ### Breaking Changes

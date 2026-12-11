@@ -33,6 +33,7 @@ export type SessionsLookRow = {
 	readonly detail: string;
 	readonly detailHits: readonly (readonly [number, number])[];
 	readonly age: string;
+	/** Empty when the size is unknown (an imported session). */
 	readonly size: string;
 	/** `provider/model` of the session's last assistant reply; empty when it is not known. */
 	readonly model: string;
@@ -272,7 +273,7 @@ function listRows(
 		const detailGuide = row.shape ? laneGuide(theme, row.shape, lanesWindow) : "";
 		const status = row.status ? STATUS[row.status] : undefined;
 		if (status) badges += ` ${theme.style(status[0], `${theme.symbols.symbol(status[1])} ${status[2]}`)}`;
-		const metadata = `${row.age}  ${row.size}`;
+		const metadata = row.size ? `${row.age}  ${row.size}` : row.age;
 		// The model joins the trailing metadata only with what the title can spare beyond a
 		// readable minimum; it truncates on its own. 3 = the space before the trail and the model's separator.
 		const modelRoom =
@@ -284,7 +285,7 @@ function listRows(
 			visibleWidth(metadata) -
 			3;
 		const model = row.model && modelRoom > 3 ? `  ${truncate(row.model, modelRoom)}` : "";
-		const trail = visibleWidth(metadata) + gutter + 8 <= rowWidth ? `${metadata}${model}` : row.size;
+		const trail = visibleWidth(metadata) + gutter + 8 <= rowWidth ? `${metadata}${model}` : row.size || row.age;
 		const withFacts = visibleWidth(trail) + gutter + 4 <= rowWidth;
 		const mainWidth = rowWidth - (withFacts ? visibleWidth(trail) + 1 : 0);
 		const titleWidth = Math.max(

@@ -3,7 +3,7 @@
  * submit transform), extension hooks, the shape registry, undo and Vim.
  */
 import { describe, expect, test } from "bun:test";
-import { createRoot, signal } from "@oh-my-pi/pi-tui";
+import { createRoot, setNativeRenderingForTest, signal } from "@oh-my-pi/pi-tui";
 import { bubbleEvent, pathTo } from "@oh-my-pi/pi-tui/dispatch";
 import { corpusEnvironment } from "@oh-my-pi/pi-tui/testing/corpus";
 import { paintNode, staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
@@ -562,10 +562,13 @@ describe("btw mode chip", () => {
 		const { line, chip, field } = modeLine(composer);
 		expect(chip?.props()).toMatchObject({
 			role: "omp.composer.mode",
+			tone: "accent",
 			title: "Asking the side question · back to the chat  esc",
 			actions: { click: "interrupt" },
 		});
-		expect(chip?.children()[0]?.props()).toMatchObject({ spans: [{ s: "accent", t: "btw" }] });
+		expect(chip?.children()).toHaveLength(1);
+		expect(chip?.children()[0]?.kind).toBe("icon");
+		expect(chip?.children()[0]?.props()).toMatchObject({ name: "question" });
 		expect(field?.kind).toBe("editor");
 		composer.setState({});
 		expect(composer.node.props()).toMatchObject({ role: "omp.editor" });
@@ -578,9 +581,143 @@ describe("btw mode chip", () => {
 		expect(composer.node.props()).toMatchObject({ role: "omp.editor.btw-ask" });
 		const { chip, field } = modeLine(composer);
 		expect(chip?.props()).toMatchObject({ role: "omp.composer.mode", title: "Asks a /btw side question" });
-		expect(chip?.children()[0]?.props()).toMatchObject({ spans: [{ s: "btwMode", t: "btw" }] });
+		expect(chip?.children()).toHaveLength(1);
+		expect(chip?.children()[0]?.kind).toBe("icon");
+		expect(chip?.children()[0]?.props()).toMatchObject({ name: "question" });
 		expect(field?.props()).toMatchObject({ decor: [{ from: 0, to: 2, s: "hide" }] });
 		expect(field?.props()).not.toHaveProperty("lang", expect.anything());
+	});
+
+	test("natively the line start is after the hidden `?`, and ⌫ there deletes it whole, the chip with it", () => {
+		const HOME = "\x01";
+		const BACKSPACE = "\x7f";
+		setNativeRenderingForTest(true);
+		try {
+			for (const [text, rest] of [
+				["?do we need it", "do we need it"],
+				["  ? what is this", "what is this"],
+			]) {
+				const { composer, type } = make({ text });
+				composer.setState({ shell: { kind: "btw", excluded: false } });
+				type(HOME);
+				expect(composer.cursor()).toBe(text.length - rest.length);
+				type(BACKSPACE);
+				expect(composer.text()).toBe(rest);
+				expect(composer.cursor()).toBe(0);
+			}
+		} finally {
+			setNativeRenderingForTest(false);
+		}
+		// In the terminal the `?` shows: the caret goes before it and nothing is before the caret.
+		const { composer, type } = make({ text: "?do" });
+		composer.setState({ shell: { kind: "btw", excluded: false } });
+		type(HOME, BACKSPACE);
+		expect(composer.text()).toBe("?do");
+		expect(composer.cursor()).toBe(0);
+	});
+});
+
+describe("pending compaction atom", () => {
+	const BACKSPACE = "\x7f";
+	const HOME = "\x01";
+
+	const modeLine = (composer: Composer) => {
+		const line = composer.node.children().find(node => node.key() === "line");
+		const [chip, field] = line?.children() ?? [];
+		return { line, chip, field };
+	};
+
+	test.each([
+		{
+			method: "spotlight",
+			reason: "model-switch",
+			label: "🔦 Spotlight <80k",
+			title: "Spotlight to <80k tokens on send (model switch)",
+		},
+		{
+			method: "shake",
+			reason: "idle-timeout",
+			label: "🫨 Shake ❄️ <80k",
+			title: "Shake to <80k tokens on send (cold resume)",
+		},
+		{
+			method: "remote",
+			reason: undefined,
+			label: "☁️ Server compaction <80k",
+			title: "Server compaction to <80k tokens on send",
+		},
+	] as const)("shows queued $method without changing draft text", ({ method, reason, label, title }) => {
+		const theme = loadThemeSync("dark", { symbolPreset: "unicode", emoji: { vs16Wide: true, bareFits: true } });
+		const { composer } = make({ text: "hello", symbol: key => theme.symbols.symbol(key) });
+		composer.setState({ pendingCompaction: { method, reason, targetTokens: 80_000 } });
+		expect(composer.text()).toBe("hello");
+		expect(rows(composer).some(line => line.includes(`${label} hello`))).toBe(true);
+
+		setNativeRenderingForTest(true);
+		try {
+			const { chip, field } = modeLine(composer);
+			expect(chip?.props()).toMatchObject({
+				role: "omp.composer.mode",
+				tone: "accent",
+				title: `${title} · ⌫ at start or click to cancel`,
+				actions: { click: "compaction.cancel" },
+			});
+			expect(chip?.children()[0]?.props()).toMatchObject({ spans: [{ s: "accent strong", t: label }] });
+			expect(field?.props()).not.toHaveProperty("prompt");
+		} finally {
+			setNativeRenderingForTest(false);
+		}
+	});
+
+	test("Backspace at offset 0 dismisses the pending compaction atom, while Backspace inside text edits normally", () => {
+		const cancelled: string[] = [];
+		const { composer, type } = make({ text: "hi" });
+		composer.addActionHandler(act => {
+			if (act !== "compaction.cancel") return false;
+			cancelled.push(act);
+			composer.setState({});
+			return true;
+		});
+		composer.setState({ pendingCompaction: { method: "spotlight", targetTokens: 64_000 } });
+
+		// Caret at end: Backspace deletes draft text, keeping the compaction atom.
+		type(BACKSPACE);
+		expect(composer.text()).toBe("h");
+		expect(cancelled).toEqual([]);
+
+		// Move to start: Backspace deletes the atom (fires compaction.cancel) without deleting `h`.
+		type(HOME, BACKSPACE);
+		expect(cancelled).toEqual(["compaction.cancel"]);
+		expect(composer.text()).toBe("h");
+		expect(rows(composer).some(line => line.includes("<64k"))).toBe(false);
+
+		// On an empty draft, a single Backspace dismisses it too.
+		composer.setText("");
+		composer.setState({ pendingCompaction: { method: "shake", targetTokens: 80_000 } });
+		type(BACKSPACE);
+		expect(cancelled).toEqual(["compaction.cancel", "compaction.cancel"]);
+	});
+
+	test("clicking the native chip cancels pending compaction", () => {
+		const cancelled: string[] = [];
+		const { composer } = make();
+		composer.addActionHandler(act => {
+			if (act !== "compaction.cancel") return false;
+			cancelled.push(act);
+			composer.setState({});
+			return true;
+		});
+		composer.setState({ pendingCompaction: { method: "spotlight", targetTokens: 64_000 } });
+		const line = composer.node.children().find(node => node.key() === "line")!;
+		const chip = line.children()[0]!;
+		bubbleEvent(pathTo([composer.node], chip)!, {
+			type: "action",
+			key: "line/mode",
+			act: "compaction.cancel",
+			mods: [],
+		});
+		expect(cancelled).toEqual(["compaction.cancel"]);
+		expect(line.children()).toHaveLength(1);
 	});
 });
 
