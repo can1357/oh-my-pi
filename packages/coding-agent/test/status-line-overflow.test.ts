@@ -118,6 +118,18 @@ describe("status line segments under pressure", () => {
 		expect(pathText("/home/user/..cache/app")).toBe("/h/u/..c/app");
 	});
 
+	it("collapseDirs keeps backslashes as separators for Windows-shaped paths stripped of their root", () => {
+		const pathText = (cwd: string, home = "/Users/me") =>
+			segmentText("path", statusFacts({ cwd, home }), {
+				preset: "custom",
+				segmentOptions: { path: { abbreviate: false, collapseDirs: true, stripWorkPrefix: false } },
+			}) ?? "";
+		expect(pathText("C:\\repo\\packages\\leaf")).toBe("C:\\r\\p\\leaf");
+		// Extended-length prefixes are normalized back to the server/share root.
+		expect(pathText("\\\\?\\UNC\\server\\share\\nested\\leaf")).toBe("\\\\server\\share\\n\\leaf");
+		expect(pathText("\\\\?\\C:\\Users\\sam\\projects\\leaf")).toBe("C:\\U\\s\\p\\leaf");
+	});
+
 	it("collapseDirs keeps UNC server and share intact", () => {
 		const pathText = (cwd: string) =>
 			segmentText("path", statusFacts({ cwd, home: "/home/user" }), {

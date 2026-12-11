@@ -5,7 +5,7 @@
 import * as os from "node:os";
 import * as path from "node:path";
 import type { SymbolSet } from "@oh-my-pi/pi-tui/theme/contract";
-import { formatNumber, normalizePremiumRequests } from "@oh-my-pi/pi-utils";
+import { formatNumber, normalizePremiumRequests, stripWindowsExtendedLengthPathPrefix } from "@oh-my-pi/pi-utils";
 import { segmentGraphemes } from "@oh-my-pi/pi-utils/graphemes";
 import type { TspTone } from "@oh-my-pi/pi-wire";
 import { shortenPath } from "../../utils/render-utils";
@@ -160,21 +160,25 @@ function collapseSegment(segment: string): string {
 /**
  * Collapse every directory component but the last to its first grapheme: a fish-style `~/p/s/torchtitan`.
  * The leaf, a leading `~`, drive letters (`C:`), the UNC server and share, and leading dot runs keep their spelling.
- * `\\` is a separator only in a Windows-shaped path (drive letter or UNC root); on POSIX it is an ordinary filename character.
+ * Extended-length prefixes (`\\?\`, `\\?\UNC\`) are normalized first so the UNC server and share survive collapsing.
+ * `\\` is a separator only in a Windows-shaped path (drive letter, UNC root, or `style: "windows"`); on POSIX it is an ordinary filename character.
+ * `style` overrides the flavor inferred from `text`; pass it for prefix-stripped Windows paths so they keep their separator after collapsing.
  * Separators render as `\\` for Windows-shaped paths and `/` otherwise.
  */
-export function collapsePathSegments(text: string): string {
-	const unc = /^[\\/]{2}[^\\/]+[\\/][^\\/]+/.exec(text)?.[0];
-	const drive = unc ? undefined : /^[A-Za-z]:/.exec(text)?.[0];
-	const windows = unc !== undefined || drive !== undefined;
+export function collapsePathSegments(text: string, style?: "windows" | "posix"): string {
+	const source = stripWindowsExtendedLengthPathPrefix(text, "win32");
+	const unc = /^[\\/]{2}[^\\/]+[\\/][^\\/]+/.exec(source)?.[0];
+	const drive = unc ? undefined : /^[A-Za-z]:/.exec(source)?.[0];
+	const windows = style ? style === "windows" : unc !== undefined || drive !== undefined;
 	const separator = windows ? "\\" : "/";
-	const rooted = text.startsWith("/") || text.startsWith("\\");
+	const rooted = source.startsWith("/") || source.startsWith("\\");
+	const anchored = unc ?? drive;
 	const prefix = unc ? `${unc}${separator}` : drive ? `${drive}${separator}` : rooted ? separator : "";
-	const body = text
-		.slice((unc ?? drive ?? "").length + (unc || drive ? 0 : rooted ? 1 : 0))
+	const body = source
+		.slice((anchored?.length ?? 0) + (anchored === undefined && rooted ? 1 : 0))
 		.split(windows ? /[\\/]+/ : /\/+/)
-		.filter(s => s.length > 0);
-	if (body.length === 0) return text;
+		.filter(segment => segment.length > 0);
+	if (body.length === 0) return source;
 	const collapsed = body.map((segment, index) => (index === body.length - 1 ? segment : collapseSegment(segment)));
 	return prefix + collapsed.join(separator);
 }
@@ -219,7 +223,8 @@ export function displayCwd(
 		}
 	}
 	const shown = options.abbreviate ? shortenPath(text, home) : text;
-	return { text: options.collapse ? collapsePathSegments(shown) : shown, scratch };
+	const windows = /^[A-Za-z]:[\\/]|^[\\/]{2}/.test(stripWindowsExtendedLengthPathPrefix(cwd, "win32"));
+	return { text: options.collapse ? collapsePathSegments(shown, windows ? "windows" : "posix") : shown, scratch };
 }
 
 /** `text` kept to `max` characters from its end, led by `…` when cut. */
