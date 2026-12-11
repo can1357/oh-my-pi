@@ -832,6 +832,8 @@ describe("jfind cascade", () => {
 		const targets = tool.approvalCacheTargets(args);
 		expect(targets).toBeDefined();
 		expect(targets!.length).toBeGreaterThan(0);
+		expect(targets![0]).toStartWith("git-rev://feat%2Fhistorical/");
+		expect(tool.approvalCacheTargets({ query: "missing", path: "does-not-exist-on-disk.ts" })).toBeUndefined();
 
 		const details = tool.formatApprovalDetails(args);
 		expect(details.some(line => line.includes("Revision:") && line.includes("feat/historical"))).toBe(true);
