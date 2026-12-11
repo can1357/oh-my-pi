@@ -3372,7 +3372,7 @@ describe("AgentSession retry fallback", () => {
 			expect(sel(run.session.model!)).toBe(MINI);
 		});
 
-		it("does not carry the restore into a new session", async () => {
+		it("does not carry the restore past the abort of a session switch", async () => {
 			const run = await pendingTurnEndRestore();
 			const priorId = run.session.sessionId;
 			const switching = run.session.newSession();
