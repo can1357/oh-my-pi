@@ -1,7 +1,9 @@
 import { describe, expect, test } from "bun:test";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
+import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import {
 	resolveImageCountBudget,
+	resolveInlineMediaByteBudget,
 	resolveInlineImageByteBudget,
 	resolveRequestBodyByteLimit,
 } from "@oh-my-pi/pi-catalog/compat/request-size";
@@ -108,5 +110,14 @@ describe("inline-image-byte-budget", () => {
 		}
 		expect(codex("https://codex-proxy.example/backend-api")).toMatchObject({ official: false, bytes: undefined });
 		expect(codex("https://chatgpt.com/backend-api-proxy").official).toBe(false);
+	});
+});
+
+describe("inline-media-byte-budget", () => {
+	test("Google AI Ultra takes 90 MiB of audio and video per request; a host off its endpoint takes no rule", () => {
+		const ultra = getBundledModel("google-ai-ultra", "gemini-4-neon")!;
+		expect(resolveInlineMediaByteBudget(ultra, true)).toBe(94_371_840);
+		expect(resolveInlineMediaByteBudget(ultra, false)).toBeUndefined();
+		expect(resolveInlineMediaByteBudget(getBundledModel("google", "gemini-4-neon")!, true)).toBeUndefined();
 	});
 });

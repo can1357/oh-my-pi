@@ -84,7 +84,7 @@ export interface ImageTokenizationTarget {
 }
 
 /** Build a cascade resolve target from `target`'s identity, host, and wire API. */
-function toResolveTarget(target: ImageTokenizationTarget) {
+export function toResolveTarget(target: ImageTokenizationTarget) {
 	const provider = target.provider ?? "";
 	const model = target.id ?? "";
 	const identity: Pick<ModelIdentity, "class" | "family" | "revision"> =

@@ -7,7 +7,7 @@ import {
 	inheritReferenceThinking,
 	resolveModelReference,
 } from "@oh-my-pi/pi-catalog/identity";
-import { runnerApiKind } from "@oh-my-pi/pi-catalog/types";
+import { type InputModality, runnerApiKind } from "@oh-my-pi/pi-catalog/types";
 import { logger } from "@oh-my-pi/pi-utils";
 import { type ConfigHeaderResolver, type ConfigHeaderSource, createConfigHeaderResolver } from "./resolve-config-value";
 import { authoredPatchCompat, type ModelPatch, mergeCompat, mergeRemoteCompactionConfig } from "./model-patch";
@@ -137,6 +137,15 @@ function referenceCompatForProvider(
 	return lent as Model<Api>["compatConfig"];
 }
 
+/** Whether a host forwards audio and video is its own contract, so only a same-provider reference lends them. */
+function referenceInputForProvider(
+	reference: Model<Api> | undefined,
+	provider: string,
+): readonly InputModality[] | undefined {
+	if (!reference || reference.provider === provider) return reference?.input;
+	return reference.input.filter(modality => modality !== "audio" && modality !== "video");
+}
+
 export function finalizeCustomModel(resolvedModel: CustomModelOverlay, options: CustomModelBuildOptions): Model<Api> {
 	const reference = options.useDefaults
 		? resolveModelReference(resolvedModel.id, getBundledModelReferenceIndex())
@@ -145,7 +154,11 @@ export function finalizeCustomModel(resolvedModel: CustomModelOverlay, options: 
 		resolvedModel.cost ??
 		costReference(resolvedModel.id, reference)?.cost ??
 		(options.useDefaults ? { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } : undefined);
-	const input = resolvedModel.input ?? reference?.input ?? (options.useDefaults ? ["text"] : undefined);
+	const provider = resolvedModel.providerType ?? resolvedModel.provider;
+	const input =
+		resolvedModel.input ??
+		referenceInputForProvider(reference, provider) ??
+		(options.useDefaults ? ["text"] : undefined);
 	const supportsTools = resolvedModel.supportsTools ?? reference?.supportsTools;
 	const built = buildModel({
 		id: resolvedModel.id,
@@ -161,7 +174,8 @@ export function finalizeCustomModel(resolvedModel: CustomModelOverlay, options: 
 			reference,
 			resolvedModel.providerType ?? resolvedModel.provider,
 		),
-		input: input as ("text" | "image" | "audio")[],
+		input: input as InputModality[],
+		inputConfig: resolvedModel.input,
 		imageInputDecoder: resolvedModel.imageInputDecoder,
 		imageCountBudget: resolvedModel.imageCountBudget,
 		snapcompactShape: resolvedModel.snapcompactShape,
