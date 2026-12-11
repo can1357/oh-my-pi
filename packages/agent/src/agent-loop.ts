@@ -1281,15 +1281,27 @@ function injectExecutionAdditionalContext(
  * up-to-the-injection state — e.g. dropping late diagnostics a newer edit
  * superseded. Kept sync so it can never stall the loop.
  */
-function resolveAsides(entries: AsideMessage[] | undefined): AgentMessage[] {
-	if (!entries || entries.length === 0) return [];
+function resolveAsides(entries: AsideMessage[] | undefined, owner: AgentOperationOwner): AgentMessage[] {
+	if (!entries || entries.length === 0) {
+		owner.complete();
+		return [];
+	}
 	const out: AgentMessage[] = [];
+	let consumed = 0;
 	try {
 		for (const entry of entries) {
+			owner.complete();
+			consumed++;
 			const message = typeof entry === "function" ? entry() : entry;
 			if (message) out.push(message);
+			owner.complete();
 		}
 	} catch (error) {
+		// Ready entries were already produced, even behind a thunk that must not start after refusal.
+		for (; consumed < entries.length; consumed++) {
+			const entry = entries[consumed];
+			if (typeof entry !== "function") out.push(entry);
+		}
 		discardAsides(out, toError(error));
 		throw error;
 	}
@@ -1480,6 +1492,7 @@ async function runLoopBody(
 
 			// Inner loop: process tool calls and steering messages
 			while (hasMoreToolCalls || pendingMessages.length > 0) {
+				owner.complete();
 				if (isDeadlineExceeded(config.deadline)) {
 					emitInputMessages(stream, messagesToEmit);
 					endAgentStream(stream, newMessages, telemetry, stepCounter.count, owner);
@@ -1490,6 +1503,7 @@ async function runLoopBody(
 				// cancelled run still unwinds while everything else stays frozen.
 				if (agentPauseGate.paused) {
 					await waitForProcessPause(config, signal);
+					owner.complete();
 					deliveryLaps?.lap("pausedMs");
 				}
 				const prep = new RequestPreparation(deliveryLaps);
@@ -1631,6 +1645,7 @@ async function runLoopBody(
 				// Every call shares the captured run authority, including low-level loops without an Agent host.
 				try {
 					if (agentPauseGate.paused) await waitForProcessPause(config, signal);
+					owner.complete();
 					message = await streamAssistantResponse(
 						currentContext,
 						config,
@@ -1698,6 +1713,7 @@ async function runLoopBody(
 						recovered = err.recovered;
 						message = recovered.message;
 						await emitHarmonyAudit(config, err, "truncate_resume", harmonyRetryAttempt);
+						owner.complete();
 						// A recovered message completes the turn, so the abort-retry counter
 						// resets like the normal success path (the truncate-resume counter
 						// keeps accumulating for its cross-turn cap).
@@ -1710,6 +1726,7 @@ async function runLoopBody(
 							);
 						}
 						await emitHarmonyAudit(config, err, "abort_retry", harmonyRetryAttempt);
+						owner.complete();
 						harmonyRetryAttempt++;
 						continue;
 					}
@@ -2023,11 +2040,12 @@ async function runLoopBody(
 					const steering = signal?.aborted
 						? []
 						: [...live, ...((await config.getSteeringMessages?.(signal)) || [])];
+					owner.complete();
 					steeringLaps.lap("steeringMs");
 					if (steering.length > 0) deliveryLaps = steeringLaps;
 					if (hasMoreToolCalls) {
 						// Mid-work: fold any non-interrupting asides into the next turn alongside steering.
-						const asides = signal?.aborted ? [] : resolveAsides(await config.getAsideMessages?.("work"));
+						const asides = signal?.aborted ? [] : resolveAsides(await config.getAsideMessages?.("work"), owner);
 						steeringLaps.lap("asidesMs");
 						pendingMessages = asides.length > 0 ? [...steering, ...asides] : steering;
 					} else {
@@ -2047,6 +2065,7 @@ async function runLoopBody(
 			// Agent would stop here. Drain non-interrupting asides + follow-up messages.
 			const yieldLaps = new Laps();
 			await config.onBeforeYield?.();
+			owner.complete();
 			yieldLaps.lap("beforeYieldMs");
 
 			if (isDeadlineExceeded(config.deadline)) {
@@ -2058,12 +2077,14 @@ async function runLoopBody(
 			// above and this yield point (e.g. queued while onBeforeYield ran). Without
 			// this poll it would strand in the queue until the next manual prompt.
 			const lateSteering = signal?.aborted ? [] : (await config.getSteeringMessages?.(signal)) || [];
+			owner.complete();
 			yieldLaps.lap("steeringMs");
-			const asideMessages = signal?.aborted ? [] : resolveAsides(await config.getAsideMessages?.("stop"));
+			const asideMessages = signal?.aborted ? [] : resolveAsides(await config.getAsideMessages?.("stop"), owner);
 			yieldLaps.lap("asidesMs");
 			let followUpMessages: AgentMessage[];
 			try {
 				followUpMessages = signal?.aborted ? [] : (await config.getFollowUpMessages?.(signal)) || [];
+				owner.complete();
 			} catch (error) {
 				discardAsides(asideMessages, toError(error));
 				throw error;
@@ -2083,14 +2104,23 @@ async function runLoopBody(
 		endAgentStream(stream, newMessages, telemetry, stepCounter.count, owner);
 	} finally {
 		active = false;
-		discardAsides(pendingMessages, new Error("Aside message was not committed before the agent loop ended"));
-		if (!preserveSoftRequirementState) {
-			softRequirementState.id = undefined;
-			softRequirementState.forcedToolChoice = undefined;
-			softRequirementState.escalations = 0;
-		}
-		if (deadlineTimer) {
-			clearTimeout(deadlineTimer);
+		try {
+			try {
+				discardAsides(pendingMessages, new Error("Aside message was not committed before the agent loop ended"));
+			} finally {
+				try {
+					if (!preserveSoftRequirementState) {
+						softRequirementState.id = undefined;
+						softRequirementState.forcedToolChoice = undefined;
+						softRequirementState.escalations = 0;
+					}
+				} finally {
+					clearTimeout(deadlineTimer);
+				}
+			}
+		} finally {
+			// Exceptional exits and cleanup failures must finish at the same captured decision as fulfilled exits.
+			owner.complete();
 		}
 	}
 }
@@ -4222,11 +4252,14 @@ async function executeToolCalls(
 	try {
 		await Promise.allSettled(tasks);
 	} finally {
-		config.onPauseChange?.(false);
-		steeringWatchAbortController.abort();
-		await steeringWatchPromise?.catch(() => undefined);
-		clearInterval(steeringWatchTimer);
-		detachSignal?.removeEventListener("abort", onDetach);
+		try {
+			config.onPauseChange?.(false);
+		} finally {
+			steeringWatchAbortController.abort();
+			await steeringWatchPromise?.catch(() => undefined);
+			clearInterval(steeringWatchTimer);
+			detachSignal?.removeEventListener("abort", onDetach);
+		}
 	}
 
 	for (const record of records) {

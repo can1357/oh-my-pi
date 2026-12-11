@@ -2531,6 +2531,22 @@ export class Agent {
 			}
 		} catch (err) {
 			if (this.#abortController !== loopAbortController) return;
+			// Like the normal Cursor drain, join transforms before snapshotting their results or the terminal decision.
+			const pendingTransforms = this.#cursorToolResultBuffer
+				.filter(entry => entry.pending !== undefined)
+				.map(entry => entry.pending);
+			if (pendingTransforms.length > 0) {
+				try {
+					await Promise.all(pendingTransforms);
+				} catch (error) {
+					// A rejected output boundary can leave sibling transforms running. Finish the join before
+					// selecting the refusal, retaining the original rejection when no refusal was accepted.
+					await Promise.allSettled(pendingTransforms);
+					if (this.#abortController !== loopAbortController) return;
+					if (!record.refusal) throw error;
+				}
+			}
+			if (this.#abortController !== loopAbortController) return;
 			// A refusal is the request's own terminal state, not a provider failure: it is not classified as one. Accepted
 			// only before any cancellation, it is read before the signal: a cancellation after it does not replace it.
 			const dispatchRefused = record.refusal !== undefined || undefined;
@@ -2568,15 +2584,6 @@ export class Agent {
 			const shouldEmitVisibleError = !stoppedForAbort;
 			const assistantPartial = partial?.role === "assistant" ? partial : undefined;
 			const hadAssistantStart = assistantPartial !== undefined;
-			// Same contract as the normal drain in `#emitCursorSplitAssistantMessage`:
-			// a transformer still in flight must be awaited before the payload is
-			// snapshotted, or its rewrite patches an entry this catch path already
-			// detached and the original is persisted instead. A provider error is
-			// exactly when a transform is most likely to be mid-flight.
-			const pendingTransforms = this.#cursorToolResultBuffer
-				.filter(entry => entry.pending !== undefined)
-				.map(entry => entry.pending);
-			if (pendingTransforms.length > 0) await Promise.all(pendingTransforms);
 			const bufferedCursorResults = this.#cursorToolResultBuffer.map(({ toolResult }) => toolResult);
 			const bufferedCursorContext = joinAdditionalContext(
 				this.#cursorToolResultBuffer.map(({ additionalContext }) => additionalContext),
