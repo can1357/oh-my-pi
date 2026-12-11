@@ -42,7 +42,7 @@ import {
 import { unwrapHashlineHeaderPath } from "../tools/hashline-header-path";
 import { isRemoteTextWritable, remoteMirrorPath, remoteMirrorUrl, writeRemoteMirror } from "./remote-mirror";
 import { createLspWritethrough, flushLspWritethroughBatch, type WritethroughCallback, writethroughNoop } from "../lsp";
-import { type FileDiagnosticsResult } from "../tools/details/lsp";
+import { type FileDiagnosticsResult, hasUnverifiedDiagnostics } from "../tools/details/lsp";
 import { notifyWorkspaceWatchedFiles } from "../lsp/client";
 import { FileChangeType } from "../lsp/types";
 import { DeferredDiagnostics } from "../lsp/deferred-diagnostics";
@@ -220,6 +220,7 @@ function createEditWritethrough(session: ToolSession): WritethroughCallback {
 					: undefined,
 				requestTimeoutSec: cfgLspRequestTimeout.get(session.settings),
 				sourcePolicy: cfgOperatorLspSources.get(session.settings),
+				lspSession: session.lspSession,
 			})
 		: writethroughNoop;
 }
@@ -286,7 +287,11 @@ function toPerFileResult(file: EditFileOutcome, mode: EditMode, checkoutNotice?:
 		newText: file.newText,
 		snapshotsPruned: file.snapshotsPruned || undefined,
 		meta: outputMeta()
-			.diagnostics(diagnostics?.summary ?? "", diagnostics?.messages ?? [])
+			.diagnostics(
+				diagnostics?.summary ?? "",
+				diagnostics?.messages ?? [],
+				hasUnverifiedDiagnostics(diagnostics ?? {}),
+			)
 			.get(),
 	};
 }

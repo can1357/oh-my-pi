@@ -648,12 +648,12 @@ describe("LSP diagnostics freshness", () => {
  * user-abort-only signal, and the edit tool runs `exclusive`, so one wedged server would queue every
  * later edit behind it. Each server's whole pipeline therefore runs under a wall-clock budget
  * (`pipelineBudgetMs`, defaulting to the diagnostics wait budget plus
- * `DIAGNOSTICS_PIPELINE_GRACE_MS`); an overrunning server is rejected and skipped by the
- * `Promise.allSettled` collection. These cases use the custom-linter branch (no real LSP process)
- * with the budget shrunk so the bound is observable in milliseconds.
+ * `DIAGNOSTICS_PIPELINE_GRACE_MS`); an overrunning server remains an incomplete outcome.
+ * These cases use the custom-linter branch (no real LSP process) with the budget shrunk
+ * so the bound is observable in milliseconds.
  */
 describe("diagnostics pipeline wall-clock budget", () => {
-	/** Diagnostics from linter `name` (unique: getLinterClient caches by `serverName:cwd`) under `budgetMs`. */
+	/** Collect diagnostics from one custom linter under a short pipeline budget. */
 	function lintWith(name: string, lint: LinterClient["lint"], budgetMs: number) {
 		const config: ServerConfig = {
 			command: name,
@@ -673,8 +673,9 @@ describe("diagnostics pipeline wall-clock budget", () => {
 
 	it("a linter that never settles cannot hang getDiagnosticsForFile", async () => {
 		const started = Date.now();
-		// The hung server is skipped, so no server produced results.
-		expect(await lintWith("hung-linter", () => Promise.withResolvers<Diagnostic[]>().promise, 50)).toBeUndefined();
+		const result = await lintWith("hung-linter", () => Promise.withResolvers<Diagnostic[]>().promise, 50);
+		expect(result?.incomplete).toEqual([{ server: "hung-linter", reason: expect.any(String) }]);
+		expect(result?.summary).not.toBe("OK");
 		// Bounded by the budget, not any multi-second default; generous ceiling for slow CI machines.
 		expect(Date.now() - started).toBeLessThan(5_000);
 	});
@@ -693,7 +694,8 @@ describe("diagnostics pipeline wall-clock budget", () => {
 			);
 			return pending.promise;
 		};
-		expect(await lintWith("cancellable-linter", lint, 50)).toBeUndefined();
+		const result = await lintWith("cancellable-linter", lint, 50);
+		expect(result?.incomplete).toEqual([{ server: "cancellable-linter", reason: expect.any(String) }]);
 		expect(aborted).toBe(true);
 	});
 

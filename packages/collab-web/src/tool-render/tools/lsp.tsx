@@ -9,6 +9,7 @@ import { detailsRecord, normalizeWs, num, resultTextOf, str, truncate } from "..
 const DIAG_RE = /^(.*):(\d+):(\d+)\s+\[(\w+)\]\s*(.*)$/;
 /** Bare `file:line:col` location line (references, definitions, implementations). */
 const LOC_RE = /^(.+):(\d+):(\d+)$/;
+const DIAGNOSTIC_STATUS = /diagnostics incomplete|no diagnostics report yet|still indexing|unverified|servers failed/i;
 /** Actions whose result text is a list of locations. */
 const LOCATION_ACTIONS: Record<string, true> = {
 	definition: true,
@@ -74,8 +75,10 @@ function DiagnosticRows({ text, rows }: { text: string; rows: DiagRow[] }): Reac
 	const errMatch = text.match(/(\d+)\s+error\(s\)/);
 	const warnMatch = text.match(/(\d+)\s+warning\(s\)/);
 	const shown = rows.slice(0, MAX_ROWS);
+	const notes = text.split("\n").filter(line => !DIAG_RE.test(line.trim()) && DIAGNOSTIC_STATUS.test(line));
 	return (
 		<>
+			{notes.length > 0 && <Output text={notes.join("\n")} title="diagnostic status" maxLines={MAX_ROWS} />}
 			{(errMatch || warnMatch) && (
 				<span className="tv-badges">
 					{errMatch && (

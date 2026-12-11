@@ -78,10 +78,56 @@ fs.writeFileSync(target, ${JSON.stringify(formatted)});
 describe("BiomeClient lint", () => {
 	test("cancels a hung Biome process when diagnostics are aborted", async () => {
 		const command = writeFakeExecutable(dir, "biome-hang", "setInterval(() => {}, 60_000);\n");
+		await Bun.write(path.join(dir, "example.ts"), "export const value = 1;\n");
 		const started = Date.now();
 		await expect(client(command).lint(path.join(dir, "example.ts"), AbortSignal.timeout(50))).rejects.toBeDefined();
 		expect(Date.now() - started).toBeLessThan(2_000);
 	}, 5_000);
+
+	test.each([
+		{ name: "missing", output: "" },
+		{ name: "malformed", output: "{broken" },
+	])("retains CLI stderr when an exit-1 $name report is unusable", async ({ output }) => {
+		const target = path.join(dir, "unusable.ts");
+		await Bun.write(target, "export const value = 1;\n");
+		const command = writeFakeExecutable(
+			dir,
+			"biome-unusable-report",
+			`
+process.stdout.write(${JSON.stringify(output)});
+process.stderr.write("  Invalid configuration:\\n\\tunknown field badOption\\n");
+process.exit(1);
+`,
+		);
+		const biome = client(command);
+		try {
+			await expect(biome.lint(target)).rejects.toThrow("badOption");
+		} finally {
+			await biome.dispose();
+		}
+	});
+
+	test("retains CLI stderr when a report uses an unrecognized severity", async () => {
+		const target = path.join(dir, "severity.ts");
+		await Bun.write(target, "export const value = 1;\n");
+		const command = writeFakeExecutable(
+			dir,
+			"biome-unknown-severity",
+			`
+const target = process.argv.at(-1);
+process.stdout.write(JSON.stringify({ diagnostics: [{ message: "drift", severity: "bogus", location: { path: target, start: { line: 1, column: 1 } } }] }));
+process.stderr.write("schema version mismatch\\n");
+`,
+		);
+		const biome = client(command);
+		try {
+			await expect(biome.lint(target)).rejects.toThrow(
+				/unrecognized diagnostic severity: bogus.*schema version mismatch/,
+			);
+		} finally {
+			await biome.dispose();
+		}
+	});
 
 	test.skipIf(repoBiome === null)("maps Biome 2.x --reporter=json diagnostics to 0-indexed LSP ranges", async () => {
 		await Bun.write(

@@ -235,3 +235,19 @@ it("shows checkout notices for both a single edit result and individual files in
 		);
 	}
 });
+
+it("keeps incomplete-server status beside parsed diagnostic findings in shared sessions and exports", () => {
+	const html = render("lsp", {
+		args: { action: "diagnostics", file: "a.ts" },
+		result: result(
+			{},
+			[
+				"1 error(s):",
+				"a.ts:1:1 [error] successful finding",
+				"Warning a.ts: diagnostics incomplete: biome: native scan killed",
+			].join("\n"),
+		),
+	});
+	expect(html).toContain("successful finding");
+	expect(html).toContain("biome: native scan killed");
+});

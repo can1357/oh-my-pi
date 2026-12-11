@@ -48,3 +48,18 @@ test("folded hover counts surrounding docs but previews the signature; expanded 
 	expect(hover(unclosed)).toMatch(/Heading\s+.*2 more lines/);
 	expect(hover(unclosed, true)).toMatch(/Heading\s+```typescript\s+unclosed/);
 });
+
+test("mixed diagnostics retain the incomplete server reason in the parsed terminal view", () => {
+	const text = [
+		"1 error(s):",
+		"a.ts:1:1 [error] [healthy] successful server finding",
+		"Warning a.ts: diagnostics incomplete: biome: native process was killed",
+	].join("\n");
+	const painted = toolText({
+		name: "lsp",
+		args: { action: "diagnostics", file: "a.ts" },
+		result: { content: [{ type: "text", text }] },
+	});
+	expect(painted).toContain("successful server finding");
+	expect(painted).toContain("biome: native process was killed");
+});

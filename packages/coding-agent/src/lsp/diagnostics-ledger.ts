@@ -1,6 +1,7 @@
-import type { FileDiagnosticsResult } from "../tools/details/lsp";
+import { type FileDiagnosticsResult, hasUnverifiedDiagnostics } from "../tools/details/lsp";
 import type { ToolSession } from "../tools";
 import { getToolConversationState } from "../tools/tool-state";
+import { unreportedSummary } from "./diagnostics";
 import { summarizeDiagnosticMessages } from "./utils";
 
 const DIAGNOSTIC_LOCATION_PREFIX_RE = /^.*?:\d+:\d+\s+/;
@@ -24,21 +25,27 @@ export class DiagnosticsLedger {
 				fresh.push(message);
 			}
 		}
-
-		if (currentIdentities.size === 0) {
-			this.#seen.delete(absPath);
-		} else {
-			this.#seen.set(absPath, currentIdentities);
+		// An incomplete attempt cannot establish that older findings disappeared.
+		if (hasUnverifiedDiagnostics(result)) {
+			for (const identity of previous ?? []) currentIdentities.add(identity);
 		}
+		if (currentIdentities.size === 0) this.#seen.delete(absPath);
+		else this.#seen.set(absPath, currentIdentities);
 
 		if (fresh.length === result.messages.length) {
 			return result;
 		}
 
+		const reduced = summarizeDiagnosticMessages(fresh);
 		return {
 			...result,
 			messages: fresh,
-			...summarizeDiagnosticMessages(fresh),
+			...reduced,
+			summary: unreportedSummary(
+				result.unreported ?? [],
+				fresh.length > 0 || !hasUnverifiedDiagnostics(result) ? reduced.summary : undefined,
+				result.incomplete,
+			),
 		};
 	}
 }

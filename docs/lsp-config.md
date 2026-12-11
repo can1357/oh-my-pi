@@ -19,6 +19,36 @@ Root-marker detection at startup is cwd-only; it does not search parent director
 
 When the server's directory holds a Python virtual environment (`.venv/` or `venv/` with a `pyvenv.cfg`), the server starts with it activated: `VIRTUAL_ENV` points at it and its `bin/` (`Scripts\` on Windows) leads `PATH`. Python servers such as pyright then resolve the project's installed packages without any `venvPath` setting.
 
+### Biome targets and diagnostic lifetime
+
+Biome resolves each target's ancestor `biome.json` or `biome.jsonc` before OMP selects a cached adapter.
+A nested `root: false` configuration uses its enclosing root.
+Biome itself resolves nested settings, `extends`, project/type rules and plugins. OMP does not replace the configured rules.
+Targets outside the session use their own project, not the session's project.
+A target without an applicable project receives an incomplete outcome without starting a scan.
+
+Executable lookup retains the operator's `lsp.localBinaries` policy.
+Local installations are eligible only inside the trusted session directory.
+Outside projects use `$PATH` only. An explicitly configured executable path remains authoritative.
+Configured CLI arguments are retained, except the built-in `lsp-proxy` mode.
+Relative `--config-path` values resolve from the session directory.
+
+All automatic and explicit Biome diagnostic requests share one native scan slot within an OMP process.
+Pending requests for the same target state share an attempt, but each consumer can cancel independently.
+Completed results and active dependency/configuration snapshots are not reused for later requests.
+Queued cancellation starts no process.
+When an active scan loses its last consumer, OMP cancels its native descendants and joins cleanup before admitting another scan.
+Tool aborts and deadlines also own work deferred after a mutation returns.
+Session changes, disposal, RPC disconnect and handled process shutdown cancel owned work.
+The supported cleanup budget is five seconds. Unobserved cleanup remains incomplete and prevents another native scan.
+
+On RPC stdin EOF, OMP cancels and joins the session's current native Biome requests without invalidating their diagnostic reports.
+A diagnostic outcome that settles before final session disposal keeps successful servers' findings and Biome's cancellation reason; requests started after that cancellation use a fresh request signal.
+The input drain covers command admission, not model turns: final session disposal aborts a running turn, drops undelivered late reports, and cancels and joins remaining native work.
+
+Serialization limits concurrency, not the memory one full-rule scan needs.
+Separate OMP processes can still scan concurrently, and a resource kill remains an incomplete diagnostic outcome.
+
 ## Config file locations
 
 OMP merges LSP config from multiple sources, lowest to highest precedence:
@@ -54,7 +84,7 @@ For repositories you don't trust to run code as you, set these in your user conf
 
 Servers still open the project's files, and some load project code by design (for example `typescript-language-server` uses the workspace's `node_modules/typescript`).
 
-Config is cached per cwd. After changing LSP files, root markers, or installed binaries, call the `lsp` tool with `action: "reload", file: "*"` (or omit `file`) to reread config and shut down clients whose configuration is no longer current.
+Config is cached per cwd and operator source policy. After changing LSP files, root markers, or installed binaries, call the `lsp` tool with `action: "reload", file: "*"` (or omit `file`). This rereads configuration, stops obsolete LSP clients, and clears custom linter adapters after joining their cleanup.
 
 ## File shape
 

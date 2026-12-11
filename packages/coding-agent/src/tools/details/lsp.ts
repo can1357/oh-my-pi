@@ -31,6 +31,13 @@ export interface LspToolDetails {
 	action: string;
 	success: boolean;
 	request?: LspParams;
+	incomplete?: IncompleteDiagnostics[];
+}
+
+/** One selected server whose diagnostic attempt did not complete. */
+export interface IncompleteDiagnostics {
+	server: string;
+	reason: string;
 }
 
 /** Diagnostics and formatting status for one file. */
@@ -45,6 +52,8 @@ export interface FileDiagnosticsResult {
 	errored: boolean;
 	/** Servers that sent no fresh report in time: the file is unverified for them, not clean. */
 	unreported?: string[];
+	/** Failed, cancelled, unsupported or unusable reports, retaining server identity. */
+	incomplete?: IncompleteDiagnostics[];
 	/** Whether the file was formatted */
 	formatter?: FileFormatResult;
 }
@@ -55,4 +64,12 @@ export enum FileFormatResult {
 	FORMATTED = "formatted",
 	FAILED = "failed",
 	UNSUPPORTED = "unsupported",
+}
+
+/** Status-only failures must survive output, deduplication and rendering. */
+export function hasUnverifiedDiagnostics(result: {
+	unreported?: readonly string[];
+	incomplete?: readonly IncompleteDiagnostics[];
+}): boolean {
+	return (result.unreported?.length ?? 0) > 0 || (result.incomplete?.length ?? 0) > 0;
 }

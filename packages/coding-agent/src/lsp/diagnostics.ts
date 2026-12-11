@@ -1,4 +1,4 @@
-import { type FileDiagnosticsResult } from "../tools/details/lsp";
+import type { FileDiagnosticsResult, IncompleteDiagnostics } from "../tools/details/lsp";
 import * as fs from "node:fs";
 import path from "node:path";
 import { isRecord, logger, untilAborted, toError } from "@oh-my-pi/pi-utils";
@@ -12,11 +12,12 @@ import {
 	supportsDocumentDiagnostics,
 	waitForProjectLoaded,
 } from "./client";
-import { getLinterClient } from "./clients";
-import { hasRootMarkerAncestor } from "./config";
+import { runLinterRequest } from "./clients";
+import { hasRootMarkerAncestor, type LspSourcePolicy } from "./config";
 import { applyTextEditsToString } from "./edits";
 import { resolveFormatOptions } from "./format-options";
 import { isProjectAwareLspServer } from "./servers";
+import type { LspSession } from "./session";
 import type {
 	Diagnostic,
 	Location,
@@ -87,9 +88,17 @@ export const WORKSPACE_SYMBOL_LIMIT = 200;
  * Summary for a file some servers sent no fresh report on, appended to the summary of
  * the reports that did arrive, so the file never reads as clean.
  */
-export function unreportedSummary(servers: readonly string[], reported?: string): string {
-	const unverified = `no diagnostics report yet from ${servers.join(", ")}`;
-	return reported ? `${reported}; ${unverified}` : unverified;
+export function unreportedSummary(
+	servers: readonly string[],
+	reported?: string,
+	incomplete: readonly IncompleteDiagnostics[] = [],
+): string {
+	const status = [
+		...(reported ? [reported] : []),
+		...(servers.length ? [`no diagnostics report yet from ${servers.join(", ")}`] : []),
+		...incomplete.map(failure => `diagnostics incomplete: ${failure.server}: ${failure.reason}`),
+	];
+	return status.join("; ") || "OK";
 }
 
 export const PROJECT_INDEXED_ACTIONS: ReadonlySet<string> = new Set([
@@ -545,6 +554,8 @@ export type ServerVersionMap = Map<string, number>;
 
 interface GetDiagnosticsForFileOptions {
 	signal?: AbortSignal;
+	lspSession?: LspSession;
+	sourcePolicy?: LspSourcePolicy;
 	minVersions?: ServerVersionMap;
 	expectedDocumentVersions?: ServerVersionMap;
 	/** Per-server wait budget (ms). Defaults to {@link SINGLE_DIAGNOSTICS_WAIT_TIMEOUT_MS}. */
@@ -629,10 +640,8 @@ export async function getDiagnosticsForFile(
 	// pipeline is wrapped in a hard wall-clock bound: the caller's signal is
 	// typically user-abort-only (never fires on its own), and both `sendRequest`
 	// during client init (no default timeout when a signal is present) and
-	// custom `LinterClient.lint` (no signal at all) can otherwise block forever
-	// on a wedged server (issue #4910). A server that overruns its budget is
-	// rejected by `untilAborted`, lands as a rejected `allSettled` entry, and is
-	// simply skipped for this round — the edit still returns.
+	// custom linters can otherwise block forever on a wedged server. Preserve
+	// rejected outcomes with server identity rather than treating them as clean.
 	const results = await Promise.allSettled(
 		servers.map(([serverName, serverConfig]) => {
 			const budgetSignal = AbortSignal.timeout(pipelineBudgetMs);
@@ -641,8 +650,16 @@ export async function getDiagnosticsForFile(
 				throwIfAborted(boundSignal);
 				// Use custom linter client if configured
 				if (serverConfig.createClient) {
-					const linterClient = getLinterClient(serverName, serverConfig, cwd);
-					const diagnostics = await linterClient.lint(absolutePath, boundSignal);
+					const diagnostics = await runLinterRequest(
+						serverName,
+						serverConfig,
+						cwd,
+						absolutePath,
+						(client, requestSignal) => client.lint(absolutePath, requestSignal),
+						boundSignal,
+						options.lspSession,
+						options.sourcePolicy,
+					);
 					return { serverName, serverConfig, diagnostics };
 				}
 
@@ -665,8 +682,12 @@ export async function getDiagnosticsForFile(
 	);
 
 	const unreported: string[] = [];
-	for (const result of results) {
-		if (result.status !== "fulfilled") continue;
+	const incomplete: IncompleteDiagnostics[] = [];
+	for (const [index, result] of results.entries()) {
+		if (result.status === "rejected") {
+			incomplete.push({ server: servers[index]![0], reason: toError(result.reason).message });
+			continue;
+		}
 		// A server that sent no fresh report leaves the file unverified: counting it
 		// as a server that answered would report the file as clean.
 		if (result.value.diagnostics === undefined) {
@@ -684,19 +705,19 @@ export async function getDiagnosticsForFile(
 		);
 	}
 
-	if (serverNames.length === 0 && unreported.length === 0) {
-		return undefined;
-	}
-	const server = [...serverNames, ...unreported].join(", ");
+	if (serverNames.length === 0 && unreported.length === 0 && incomplete.length === 0) return undefined;
+	const server = [...serverNames, ...unreported, ...incomplete.map(failure => failure.server)].join(", ");
 	const unreportedField = unreported.length > 0 ? unreported : undefined;
+	const incompleteField = incomplete.length > 0 ? incomplete : undefined;
 
 	if (allDiagnostics.length === 0) {
 		return {
 			server,
 			messages: [],
-			summary: unreportedField ? unreportedSummary(unreportedField) : "OK",
+			summary: unreportedSummary(unreported, undefined, incomplete),
 			errored: false,
 			unreported: unreportedField,
+			incomplete: incompleteField,
 		};
 	}
 
@@ -709,9 +730,10 @@ export async function getDiagnosticsForFile(
 	return {
 		server,
 		messages: limited,
-		summary: unreportedField ? unreportedSummary(unreportedField, summary) : summary,
+		summary: unreportedSummary(unreported, summary, incomplete),
 		errored: hasErrors,
 		unreported: unreportedField,
+		incomplete: incompleteField,
 	};
 }
 
@@ -740,6 +762,8 @@ export async function formatContent(
 	cwd: string,
 	servers: Array<[string, ServerConfig]>,
 	signal?: AbortSignal,
+	lspSession?: LspSession,
+	sourcePolicy?: LspSourcePolicy,
 ): Promise<FormatContentResult> {
 	if (servers.length === 0) {
 		// No formatters configured at all
@@ -765,8 +789,16 @@ export async function formatContent(
 			throwIfAborted(signal);
 			// Use custom linter client if configured
 			if (serverConfig.createClient) {
-				const linterClient = getLinterClient(serverName, serverConfig, cwd);
-				const formattedContent = await linterClient.format(absolutePath, content);
+				const formattedContent = await runLinterRequest(
+					serverName,
+					serverConfig,
+					cwd,
+					absolutePath,
+					(client, requestSignal) => client.format(absolutePath, content, requestSignal),
+					signal,
+					lspSession,
+					sourcePolicy,
+				);
 				return { content: formattedContent, failed: false, unsupported: false };
 			}
 

@@ -82,7 +82,10 @@ function paintLsp(node: UiNode, cx: PaintContext): Block {
 	} else if (term.diagnostics) {
 		const all = term.diagnostics;
 		const shown = expanded || all.length <= COLLAPSED_DIAGNOSTICS ? all : all.slice(0, COLLAPSED_DIAGNOSTICS);
-		const items = shown.map(diagnostic => diagnosticItem(theme, diagnostic, expanded));
+		const items: TreeItem[] = [
+			...(term.diagnosticNotes ?? []).map(note => [replaceTabs(note)]),
+			...shown.map(diagnostic => diagnosticItem(theme, diagnostic, expanded)),
+		];
 		if (shown.length < all.length) items.push(moreItem(theme, all.length - shown.length, "diagnostics"));
 		body = treeRows(theme, items, cx.width);
 	} else if (term.locations && term.locations.length > 0) {

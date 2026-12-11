@@ -33,6 +33,7 @@ import { assertNotHeldOpen } from "@oh-my-pi/pi-utils/held-file";
 import { readSnapshot } from "../commit/selective/journal";
 import { detectLineEnding, normalizeToLF, restoreLineEndings } from "../edit/normalize";
 import { InternalUrlRouter, sessionResolveContext, sessionWriteContext } from "../internal-urls";
+import { hasUnverifiedDiagnostics } from "./details/lsp";
 import { createLspWritethrough, type WritethroughCallback, writethroughNoop } from "../lsp";
 import { getLspBatchRequest } from "../lsp/batch";
 import { DeferredDiagnostics } from "../lsp/deferred-diagnostics";
@@ -466,6 +467,7 @@ export class WriteTool implements AgentTool<typeof writeSchema, WriteToolDetails
 				: undefined,
 			requestTimeoutSec: cfgLspRequestTimeout.get(settings),
 			sourcePolicy: cfgOperatorLspSources.get(settings),
+			lspSession: this.session.lspSession,
 		});
 		return { writethrough, deferred: enableDiagnostics ? this.#deferredDiagnostics : undefined };
 	}
@@ -800,7 +802,7 @@ export class WriteTool implements AgentTool<typeof writeSchema, WriteToolDetails
 						...(diagnostics && {
 							diagnostics,
 							meta: outputMeta()
-								.diagnostics(diagnostics.summary, diagnostics.messages ?? [])
+								.diagnostics(diagnostics.summary, diagnostics.messages, hasUnverifiedDiagnostics(diagnostics))
 								.get(),
 						}),
 					},

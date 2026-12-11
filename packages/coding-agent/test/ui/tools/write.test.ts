@@ -6,6 +6,7 @@ import type { ToolPresenter } from "../../../src/ui/tools/contract";
 import { type WriteArgs, type WriteDetails, writePresenter } from "../../../src/ui/tools/write";
 import { ToolCall } from "../../../src/ui/transcript/tool-block";
 import { plainToolRows, toolScreenSuite } from "./screens";
+import { toolText } from "../../helpers/tool-text";
 
 // The screen capture fed the call a spinner frame until "spinner stopped", even after
 // the args completed; the transcript spins the head only while args stream.
@@ -77,4 +78,24 @@ test("default-preset messages without receipt branches keep the quote border", (
 		false,
 	);
 	expect(plainToolRows(call, env)).toContain("  ▏ Take a look");
+});
+
+test("a status-only incomplete diagnostic report remains visible on a write card", () => {
+	const painted = toolText({
+		name: "write",
+		args: { path: "a.ts", content: "" },
+		result: {
+			content: [{ type: "text", text: "Successfully wrote 0 bytes" }],
+			details: {
+				diagnostics: {
+					messages: [],
+					summary: "diagnostics incomplete: biome: unusable native report",
+					errored: false,
+					incomplete: [{ server: "biome", reason: "unusable native report" }],
+				},
+			},
+		},
+	});
+	expect(painted).toContain("diagnostics incomplete");
+	expect(painted).toContain("biome: unusable native report");
 });

@@ -44,7 +44,7 @@
 ## Outputs
 
 - Single-shot `AgentToolResult`; `content` is always one text block: `[{ type: "text", text: string }]`.
-- `details` is `LspToolDetails`: `action`, `success`, optional `serverName`, optional original `request`.
+- `details` is `LspToolDetails`: `action`, `success`, optional `serverName`, optional original `request`, and optional `incomplete` server/reason entries.
 - Empty navigation/symbol lookups such as `No definition found` are additionally marked `useless: true` so compaction may elide them; a clean diagnostics result is retained as verification evidence.
 - No streaming updates, artifact URIs, or background jobs. The inline TUI renderer merges call and result, adds action-aware formatting, and supports collapsed/expanded views.
 - The tool is discoverable rather than eagerly loaded. Read-only actions (`diagnostics`, navigation, hover, symbols, `status`, `capabilities`) request read approval; `rename`, `rename_file`, `code_actions`, `reload`, and `request` request write approval regardless of `apply`.
@@ -93,14 +93,18 @@
 - `file: "*"`: `runWorkspaceDiagnostics()` detects every supported root-marker language in Rust → TypeScript → Go → Python order and runs up to two checkers concurrently. It runs `cargo check --message-format=short` for `Cargo.toml`, `npx tsc --noEmit` for `tsconfig.json`, `pyright` for `pyproject.toml` / `pyrightconfig.json`, and `go build` for `go.work` / `go.mod`. `go.work` takes precedence over `go.mod`: it reads `go work edit -json` and builds every `Use[].DiskPath/...` pattern (falling back to `./...`); a single module uses `./...`. Polyglot output contains ordered per-language sections. Unknown projects return a supported-marker message without spawning a checker.
 - Concrete file or glob: `resolveDiagnosticTargets()` treats non-globs as one target, otherwise expands a `Bun.Glob` up to `MAX_GLOB_DIAGNOSTIC_TARGETS`.
 - Per file, every matching server runs: custom clients call `lint(file)`; real LSP servers optionally wait for project load, capture `diagnosticsVersion`, `refreshFile()`, then `waitForDiagnostics()`. It accepts fresh push diagnostics (exact document versions immediately, otherwise a settled publish) and issues `textDocument/diagnostic` when the server supports pull diagnostics. A failed pull with no usable fresh publish is a server failure, not a clean result.
+- Biome selects the target's applicable configuration and executable before acquiring its adapter. Automatic mutation diagnostics and explicit calls share one process-wide native scan queue. Configured rules, project/type analysis and plugins remain enabled. See [Biome targets and diagnostic lifetime](../lsp-config.md#biome-targets-and-diagnostic-lifetime).
 - Results are deduplicated by range+message and severity-sorted.
 
 **Output text**
 
-- Single target with no issues from at least one successful server: `OK`, with a warning if other servers failed. Total server failure returns `details.success: false` and an explicit failure message.
-- Single target with issues: `<summary>:\n<grouped diagnostics>`.
+- A fully reported single target with no findings returns `OK`. Failed, timed-out, unsupported or unusable reports retain their server and reason as `diagnostics incomplete`, including when another server succeeds.
+- Single targets with issues return `<summary>:\n<grouped diagnostics>`, followed by any incomplete or unreported-server warnings. Successful findings survive other servers' failures.
 - Batch/glob target: one section per file, plus an initial truncation warning when the glob exceeds the file cap.
 - Workspace mode: `Workspace diagnostics (<detected descriptions>):\n<command output>`. An empty successful checker reports `No issues found`; a non-zero empty result reports that the workspace was not verified.
+- A successful explicit refresh invalidates older pending and queued automatic reports, even if only a dependency changed. A failed or cancelled explicit consumer does not invalidate a surviving automatic consumer.
+- Automatic inline and late reports carry `incomplete: [{ server, reason }]` separately from valid empty success. Status-only outcomes remain visible after deduplication and in model notices, terminal/native cards, shared sessions and HTML exports.
+- Unusable Biome reports retain CLI stderr in the incomplete reason, normalized and limited to 1,000 characters.
 
 ### `definition`
 
@@ -265,7 +269,7 @@ Uses the same location normalization and output shape as `definition`, but sends
 
 **Execution**
 
-- Workspace mode invalidates the per-cwd configuration cache, reloads configuration from disk, stops clients whose initialization identity is absent from the new configuration, then reloads every newly configured non-custom LSP server. A teardown failure is surfaced rather than leaving a duplicate stale client silently running. Checkouts added as workspace folders stay added until the client exits.
+- Workspace mode invalidates every source-policy variant of the cwd's configuration cache and joins cleanup of its custom linter adapters. It rereads configuration, stops obsolete LSP clients, then reloads newly configured non-custom servers. A teardown failure remains visible. Checkouts added as workspace folders stay added until the client exits.
 - Single-file mode keeps the cached configuration and reloads the primary server for that file.
 - Both modes clear matching recent initialization failures before starting a server. For rust-analyzer, `reloadServer()` first sends `rust-analyzer/reloadWorkspace`; success returns immediately, method-not-found falls back, and other errors propagate. Generic reload sends a `workspace/didChangeConfiguration` notification carrying configured settings, then refreshes open files. If delivery fails, it tears down the client and confirms process exit so the next request cold-starts it. Shared-mux teardown first sends the mux restart notification.
 - When `typescript-language-server` reports that its TypeScript analysis child exited, requests fail instead of returning empty results. Both reload modes stop the wrapper so the next request starts a fresh process.
@@ -331,12 +335,13 @@ Uses the same location normalization and output shape as `definition`, but sends
 - Session state (transcript, memory, jobs, checkpoints, registries)
    - Caches config per cwd in `configCache`; workspace `reload` invalidates the entry.
    - Caches LSP clients by spawn/initialization identity and cwd, with `pendingRequests`, `diagnostics`, `openFiles`, `serverCapabilities`, and project-load state. The transport may represent a shared mux link rather than an owned process.
-   - Caches custom linter clients by `serverName:cwd`.
+   - Caches custom linter adapters by server configuration, session directory and applicable project. Biome resolves its executable before lookup and does not cache completed diagnostic reports.
    - Updates client `lastActivity`; idle-timeout cleanup (default 15 min) is driven by workspace `idleTimeoutMs` or `setIdleTimeout()`.
    - Stamps each open document's `lastUsedAt` when an operation opens, syncs, saves, reconciles, or explicitly refreshes it. Before sending a `didOpen`, the client sends `didClose` for documents unused for 5 minutes, so the server can drop their projects; a queued close is written even if the opener is cancelled first, so a later use always reopens with a `didOpen` of the current text, and a close whose write is in flight when the opener is cancelled tears down a server that stopped reading stdin. A reopen resumes past the old version, and within the deferred-diagnostics window diagnostics waits treat an empty publish, or one versioned before the reopen, as provisional, since it may predate the close. Overlays ahead of disk and documents mid-operation stay open, and refreshing every open document after a watched-file change or `reload`, or syncing every open document before a query or diagnostics, does not count as a use.
 - Background work / cancellation
    - Every request has an abortable timeout signal.
    - Aborting an in-flight LSP request sends `$/cancelRequest`.
+   - Tool aborts and deadlines reach already-deferred native diagnostic work. Session changes, disposal, RPC EOF and handled process shutdown also cancel owned work. Biome retains its diagnostic slot until native tree cleanup is observed.
    - Background message readers persist for each live client until process exit/shutdown.
 
 ## Limits & Caps
@@ -376,7 +381,7 @@ Uses the same location normalization and output shape as `definition`, but sends
    - diagnostics continue when one server fails
    - `rename_file` suppresses `workspace/willRenameFiles` “method not found” errors; other errors are notes in preview mode but abort apply mode before mutation
    - `code_actions` ignores `codeAction/resolve` failures and applies unresolved actions when possible
-- Caller aborts are not converted to text. In the main single-file action block, a wall-clock timeout without caller cancellation throws `ToolError`: `LSP <action> timed out after <N>s on <server>. ...`; the separate raw-request branch reports aborts as `ToolAbortError`.
+- Caller aborts remain `ToolAbortError` exceptions. During diagnostic collection, a call deadline retains the affected server's incomplete reason beside any successful findings. Other single-file actions retain their existing timeout errors.
 
 ## Notes
 
