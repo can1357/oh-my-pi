@@ -118,6 +118,7 @@ import {
 	cfgRetryUsageReservePolicy,
 } from "./settings";
 import { combineSignals } from "@oh-my-pi/pi-utils/ptree";
+import { canReplayRemoteCompactionFrom } from "@oh-my-pi/pi-agent-core/compaction";
 
 const UNEXPECTED_STOP_MAX_RETRIES = 3;
 // Gateway-routed judges can take ~12s (observed: bifrost judge YES at 12.2s
@@ -2304,18 +2305,14 @@ export class TurnRecovery {
 		this.#fallbackRoutedFor = undefined;
 	}
 
-	/**
-	 * The primary model an active retry fallback stands in for: the model the
-	 * session normally goes back to (on resume, which starts on the role's own
-	 * model unless it is usage-limited, and under the default `cooldown-expiry`
-	 * revert policy for an unpinned fallback), so it must read whatever the
-	 * fallback writes.
-	 */
-	retryFallbackPrimary(): Model | undefined {
-		const active = this.#activeRetryFallback;
-		if (!active) return undefined;
-		const selector = parseRetryFallbackSelector(active.originalSelector, this.#host.modelRegistry);
-		return selector && this.#host.modelRegistry.find(selector.provider, selector.id);
+	/** Every retained primary must be able to replay the fallback's native compaction. */
+	canReplayRetryFallbackCompaction(compactor: Model): boolean {
+		for (let active = this.#activeRetryFallback; active; active = active.previousFallback) {
+			const selector = parseRetryFallbackSelector(active.originalSelector, this.#host.modelRegistry);
+			const primary = selector && this.#host.modelRegistry.find(selector.provider, selector.id);
+			if (primary && !canReplayRemoteCompactionFrom(compactor, primary)) return false;
+		}
+		return true;
 	}
 
 	/** Checks whether a fallback selector remains in cooldown. */

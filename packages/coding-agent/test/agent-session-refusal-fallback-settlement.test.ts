@@ -55,6 +55,7 @@ describe("AgentSession refusal fallback response settlement", () => {
 		authStorage = await AuthStorage.create(path.join(tempDir.path(), "testauth.db"));
 		authStorage.keys.setRuntime("anthropic", "anthropic-test-key");
 		authStorage.keys.setRuntime("openai", "openai-test-key");
+		authStorage.keys.setRuntime("openai-codex", "codex-test-key");
 		modelRegistry = new ModelRegistry(authStorage, path.join(tempDir.path(), "models.yml"));
 	});
 
@@ -298,6 +299,49 @@ describe("AgentSession refusal fallback response settlement", () => {
 		expect(requestedModels).toEqual([primary, fallback, unexpected ? fallback : primary]);
 		expect(delivered).toBe(true);
 		expect(session.model?.id).toBe(primaryModel.id);
+	});
+
+	it("continues paused fallback progress without a stop judgment or early restoration", async () => {
+		const primaryModel = getBundledModel("anthropic", "claude-sonnet-4-5")!;
+		const fallbackModel = getBundledModel("openai-codex", "gpt-5.6-sol")!;
+		const primary = `${primaryModel.provider}/${primaryModel.id}`;
+		const fallback = `${fallbackModel.provider}/${fallbackModel.id}`;
+		const progress = "I am still inspecting the fixture.";
+		const complete = "The fixture is correct and the request is complete.";
+		const requestedModels: string[] = [];
+		const classifyStop = vi.spyOn(unexpectedStopClassifier, "classifyUnexpectedStop").mockResolvedValue(false);
+		const settings = Settings.isolated({
+			"compaction.enabled": false,
+			"retry.maxRetries": 0,
+			"retry.fallbackChains": { [primary]: [fallback] },
+			"retry.refusalFallbackRevertPolicy": "after-success",
+			"features.unexpectedStopDetection": "smart",
+		});
+		const agent = new Agent({
+			getApiKey: model => `${model.provider}-test-key`,
+			initialState: { model: primaryModel, systemPrompt: ["Test"], tools: [], messages: [] },
+			streamFn: streamResponses(
+				[
+					{ stopReason: "error", stopDetails: { type: "refusal" }, errorMessage: "Classifier declined" },
+					{ content: [progress], stopReason: "stop", stopDetails: { type: "pause_turn" } },
+					{ content: [complete] },
+					{ content: ["The primary handles the next request"] },
+				],
+				requestedModels,
+			),
+		});
+		session = new AgentSession({ agent, sessionManager: SessionManager.inMemory(), settings, modelRegistry });
+
+		await session.prompt("Inspect the fixture");
+		await session.waitForIdle();
+
+		expect(requestedModels).toEqual([primary, fallback, fallback]);
+		expect(classifyStop.mock.calls.map(([stop]) => stop.message)).toEqual([complete]);
+		expect(session.model?.id).toBe(primaryModel.id);
+
+		await session.prompt("Continue");
+		await session.waitForIdle();
+		expect(requestedModels).toEqual([primary, fallback, fallback, primary]);
 	});
 
 	it("waits for a complete-stop verdict before restoring the primary", async () => {
@@ -573,23 +617,24 @@ describe("AgentSession refusal fallback response settlement", () => {
 			),
 		});
 		const original = TurnRecovery.prototype.onAssistantSettledSuccessfully;
-		vi.spyOn(TurnRecovery.prototype, "onAssistantSettledSuccessfully").mockImplementation(
-			async function (this: TurnRecovery, message) {
-				if (message.provider === fallbackModel.provider && message.model === fallbackModel.id) {
-					reached.resolve();
-					await release.promise;
-				}
-				await original.call(this, message);
-			},
-		);
+		vi.spyOn(TurnRecovery.prototype, "onAssistantSettledSuccessfully").mockImplementation(async function (
+			this: TurnRecovery,
+			message,
+		) {
+			if (message.provider === fallbackModel.provider && message.model === fallbackModel.id) {
+				reached.resolve();
+				await release.promise;
+			}
+			await original.call(this, message);
+		});
 		const hasRequestScopedFallback = TurnRecovery.prototype.hasRequestScopedRetryFallback;
-		vi.spyOn(TurnRecovery.prototype, "hasRequestScopedRetryFallback").mockImplementation(
-			function (this: TurnRecovery) {
-				const requestScoped = hasRequestScopedFallback.call(this);
-				if (requestScoped) restorationBoundary.resolve();
-				return requestScoped;
-			},
-		);
+		vi.spyOn(TurnRecovery.prototype, "hasRequestScopedRetryFallback").mockImplementation(function (
+			this: TurnRecovery,
+		) {
+			const requestScoped = hasRequestScopedFallback.call(this);
+			if (requestScoped) restorationBoundary.resolve();
+			return requestScoped;
+		});
 		session = new AgentSession({ agent, sessionManager: SessionManager.inMemory(), settings, modelRegistry });
 
 		const prompt = session.prompt("Inspect the fixture");

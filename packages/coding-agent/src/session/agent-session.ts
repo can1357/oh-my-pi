@@ -3094,7 +3094,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			}
 			this.#loopGuards.recordTurn(messages, context);
 			const response = context?.message;
-			if (response?.role === "assistant" && this.#recovery.hasRequestScopedRetryFallback()) {
+			if (
+				response?.role === "assistant" &&
+				this.#recovery.hasRequestScopedRetryFallback() &&
+				!(context?.continuesTurn && response.stopDetails?.type === "pause_turn")
+			) {
 				// The fallback captures its restore policy when installed. Its
 				// response's persistence and bookkeeping must settle before the
 				// model swap, but unrelated event and extension notifications are
@@ -3616,7 +3620,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			thinkingLevel: () => this.thinkingLevel,
 			isDisposed: () => this.#isDisposed,
 			modelFallbackDisabled: () => this.#disableModelFallback,
-			retryFallbackPrimary: () => this.#recovery.retryFallbackPrimary(),
+			canReplayRetryFallbackCompaction: model => this.#recovery.canReplayRetryFallbackCompaction(model),
 			isStreaming: () => this.isStreaming,
 			isSessionTransitioning: () => this.isSessionTransitioning,
 			waitForIdle: () => this.waitForIdle(),

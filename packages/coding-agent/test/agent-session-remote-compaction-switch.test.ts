@@ -194,4 +194,97 @@ describe("switch after an OpenAI remote compaction", () => {
 		const latest = sessionManager.getBranch().findLast(entry => entry.type === "compaction");
 		expect(latest?.type === "compaction" && latest.method).toBe("soft");
 	});
+
+	it.each([
+		["an incompatible outer primary", claude, "soft"],
+		["compatible retained primaries", gpt, "remote"],
+	] as const)("keeps nested fallback compaction readable by %s", async (_label, primaryModel, expectedMethod) => {
+		harness.modelRegistry.clearSuppressedSelectors();
+		const availableModel = getBundledModel("openai", "gpt-4o-mini")!;
+		const refusalModel = getBundledModel("openai", "gpt-4o")!;
+		const primary = `${primaryModel.provider}/${primaryModel.id}`;
+		const available = `${availableModel.provider}/${availableModel.id}`;
+		const refusal = `${refusalModel.provider}/${refusalModel.id}`;
+		const portableSummary = "Portable summary preserves the earlier work.";
+		const sessionManager = SessionManager.inMemory(harness.cwd);
+		for (let i = 0; i < 6; i++) {
+			sessionManager.appendMessage(userMessage(`${FACT} ${i}: ${"context ".repeat(100)}`));
+			sessionManager.appendMessage(
+				assistantMessage(`Completed earlier work ${i}`, {
+					api: primaryModel.api,
+					provider: primaryModel.provider,
+					model: primaryModel.id,
+				}),
+			);
+		}
+		vi.spyOn(compactionModule, "compact").mockImplementation(async (preparation, model) => {
+			const native = preparation.settings.remoteEnabled;
+			const result = compactionResult(preparation, native ? PLACEHOLDER : portableSummary);
+			if (native) {
+				const compactionItem = { type: "compaction", encrypted_content: NATIVE_STATE };
+				result.preserveData = {
+					openaiRemoteCompaction: {
+						provider: model.provider,
+						replacementHistory: [compactionItem],
+						compactionItem,
+					},
+				};
+			}
+			return result;
+		});
+		const { session, agent, mock } = harness.create({
+			model: primaryModel,
+			messages: sessionManager.buildSessionContext().messages,
+			sessionManager,
+			agent: { convertToLlm },
+			mock: {
+				responses: [
+					{ throw: "Unable to connect. Is the computer able to access the url?" },
+					{ content: ["The availability fallback completed the request"] },
+					{ stopReason: "error", stopDetails: { type: "refusal" }, errorMessage: "Classifier declined" },
+					{ stopReason: "aborted" },
+					{ content: ["The refusal fallback completed the interrupted request"] },
+					{ content: ["The original primary resumed"] },
+				],
+			},
+			settings: {
+				"retry.enabled": true,
+				"retry.maxRetries": 0,
+				"retry.baseDelayMs": 1,
+				"retry.fallbackChains": { [primary]: [available], [available]: [refusal] },
+				"retry.fallbackRevertPolicy": "cooldown-expiry",
+				"retry.refusalFallbackRevertPolicy": "after-success",
+				"compaction.methodOrder": ["remote"],
+				"compaction.keepRecentTokens": 1,
+			},
+		});
+		let requestedModel: Model | undefined;
+		agent.streamFn = (model, context, options) => {
+			requestedModel = model;
+			return mock.stream(model, context, options);
+		};
+
+		await session.prompt("Complete the first request");
+		await session.waitForIdle();
+		expect(session.model?.id).toBe(availableModel.id);
+		await session.prompt("Start another request");
+		await session.waitForIdle();
+		expect(session.model?.id).toBe(refusalModel.id);
+
+		await session.compact();
+		const latest = sessionManager.getBranch().findLast(entry => entry.type === "compaction");
+		expect(latest?.type === "compaction" && latest.method).toBe(expectedMethod);
+
+		await session.prompt("Complete the interrupted request");
+		await session.waitForIdle();
+		expect(session.model?.id).toBe(availableModel.id);
+		harness.modelRegistry.clearSuppressedSelectors();
+		await session.prompt("Resume on the original primary");
+		await session.waitForIdle();
+
+		expect(requestedModel?.id).toBe(primaryModel.id);
+		const restoredContext = requestText(mock.calls.at(-1)!.context);
+		expect(restoredContext).toContain(expectedMethod === "soft" ? portableSummary : PLACEHOLDER);
+		expect(countFacts(restoredContext)).toBe(0);
+	});
 });
