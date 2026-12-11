@@ -26,6 +26,7 @@ import {
 	type Agent,
 	AgentBusyError,
 	type AgentEvent,
+	type AgentContinueOptions,
 	type AgentMessage,
 	type AgentState,
 	type AgentTool,
@@ -335,7 +336,7 @@ import { USER_TODO_EDIT_CUSTOM_TYPE } from "../tools/todo";
 import type { TodoApplyOutcome, TodoPhase } from "../tools/details/todo";
 import { ToolError } from "../tools/tool-errors";
 import { currentThreadId, isMainThread } from "../thread/identity";
-import { registerLocalSession } from "../thread/session-directory";
+import { isRegisteredLocalSession, registerLocalSession } from "../thread/session-directory";
 import { prewarmSubagentWorker } from "../thread/subagent-worker";
 import { SubagentSpawnSignal } from "../thread/subagent-spawn-signal";
 import type { WorkPoolYieldItem } from "../task/workpool-yield";
@@ -479,6 +480,11 @@ import {
 	type ToolExecutionStartData,
 } from "./exit-diagnostics";
 import { IdleMaintenance, type IdleMaintenanceOptions } from "./idle-maintenance";
+import { type ProjectPathMove, remapMovePath } from "./move-control";
+import { ProjectMoveWriter } from "./project-move-writer";
+import { heldShellProcesses } from "../exec/bash-executor";
+import { listLeftoverProcesses } from "../exec/session-processes";
+import { hasVmContextOwnedBy } from "../eval/js/context-manager";
 import { IrcBridge, type IrcBridgeHost } from "./irc-bridge";
 import {
 	buildLaunchCompletionBatchMessage,
@@ -504,6 +510,8 @@ import {
 	type HookMessage,
 	INTERRUPTED_THINKING_MESSAGE_TYPE,
 	type InterruptedThinkingDetails,
+	BACKGROUND_TAN_DISPATCH_MESSAGE_TYPE,
+	TAN_RESULT_MESSAGE_TYPE,
 	RESTORED_SUBAGENTS_MESSAGE_TYPE,
 	isEmptyErrorTurn,
 	isInterruptReason,
@@ -531,7 +539,12 @@ import {
 	type PrewalkCoordinatorHost,
 	type PrewalkRestartResult,
 } from "./prewalk";
-import { PROVIDER_REFUSAL_CUSTOM_TYPE, providerRefusalData } from "./provider-refusal";
+import {
+	formatRefusalReport,
+	PROVIDER_REFUSAL_CUSTOM_TYPE,
+	providerRefusalData,
+	refusalReportFileName,
+} from "./provider-refusal";
 import {
 	isAdvisorCard,
 	isDisplayableQueuedMessage,
@@ -592,6 +605,7 @@ import {
 } from "./session-entries";
 import {
 	type CompactionMethod,
+	type PendingColdCompaction,
 	SessionHandoff,
 	type SessionHandoffHost,
 	type ShakeMode,
@@ -1005,9 +1019,8 @@ type AgentContinueSkipReason =
 	| "should-continue-false"
 	| "post-restore-unavailable";
 
-type ScheduledAgentContinueOptions = {
+type ScheduledAgentContinueOptions = AgentContinueOptions & {
 	source: string;
-	queuedOnly?: boolean;
 	delayMs?: number;
 	generation?: number;
 	shouldContinue?: () => boolean;
@@ -1604,6 +1617,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#commandAbortControllers = new Set<AbortController>();
 	#queuedMessageDrainBlocked = false;
 	#queueDrainPauseDepth = 0;
+	#projectMoveInput?: PromiseWithResolvers<void>;
+	#projectMoveWake?: () => void;
+	#projectMoveScope?: { check(): void; adopt(paths: readonly ProjectPathMove[]): void };
+	readonly #independentMoveWriter = new ProjectMoveWriter();
+	#moveJobsHeld = false;
 	#usagePreflightReadyForNextModelCall = false;
 	#usagePreflightReadyModel: Model | undefined;
 	#detachUsageBeforeQueueDequeue: (() => void) | undefined;
@@ -1842,6 +1860,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	/** Suspend turn-scoped sleep prevention only once the agent has actually parked. */
 	#onAgentPauseChange(paused: boolean): void {
+		this.#projectMoveWake?.();
 		if (paused) {
 			this.#releasePowerAssertion();
 			this.#endComputerTurn();
@@ -1883,6 +1902,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	#wakeInFlightDrainWaiters(): void {
+		this.#projectMoveWake?.();
 		for (const wake of this.#inFlightDrainWaiters) wake();
 		this.#inFlightDrainWaiters.clear();
 	}
@@ -3858,7 +3878,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 */
 	enableIdleMaintenance(options: IdleMaintenanceOptions = {}): void {
 		if (this.#isDisposed || this.#idleMaintenance) return;
-		const maintenance = new IdleMaintenance(this, options);
+		const maintenance = new IdleMaintenance(this, {
+			...options,
+			isBlocked: () => this.#projectMoveInput !== undefined || options.isBlocked?.() === true,
+		});
 		this.#idleMaintenance = maintenance;
 		this.addDisposer(() => maintenance.dispose());
 	}
@@ -4494,7 +4517,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * on its own), folds every delivery into context instead.
 	 */
 	#agentInitiatedTurnsSuppressed(): boolean {
-		if (this.#clientBridge?.deferAgentInitiatedTurns) return true;
+		if (this.#projectMoveInput || this.#clientBridge?.deferAgentInitiatedTurns) return true;
 		return this.#advisors.autoResumeSuppressed && !this.#turnSettledSinceUserInterrupt;
 	}
 
@@ -4672,12 +4695,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	async #admitSubmission<T>(work: () => Promise<T>): Promise<T> {
+		while (this.#projectMoveInput) await this.#projectMoveInput.promise;
 		this.#admittedSubmissionCount++;
 		try {
 			if (this.hasPendingDeferredExtensions) await this.loadDeferredExtensions();
 			return await this.#inLogContext(work);
 		} finally {
 			if (--this.#admittedSubmissionCount === 0) this.#scheduleRunCheck();
+			this.#projectMoveWake?.();
 			if (this.#admittedSubmissionCount === 0 && this.#admittedSubmissionsSettled) {
 				const settled = this.#admittedSubmissionsSettled;
 				this.#admittedSubmissionsSettled = undefined;
@@ -4718,6 +4743,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			await this.#deliverTanResult(jobId, job, tanRequest);
 			return;
 		}
+		// A tangent's later turns answer messages the user sent it, in its card: never this agent.
+		if (job?.agentId !== undefined && this.#isTangent(job.agentId)) return;
 		// Snapshot the generation before the async format step: a `/new` during it
 		// bumps the epoch, so this delivery belongs to the replaced session and
 		// must not enqueue — the suppression marker alone is unreliable because
@@ -4751,13 +4778,36 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/**
+	 * Whether agent `id` is a `/tan` clone of this session: a `/tan` job ran it, or the shown
+	 * branch records its dispatch or its result.
+	 */
+	#isTangent(id: string): boolean {
+		if (this.#asyncJobManager?.getAllJobs().some(job => job.request !== undefined && job.agentId === id)) return true;
+		return this.sessionManager
+			.getBranch()
+			.some(
+				entry =>
+					entry.type === "custom_message" &&
+					(entry.customType === TAN_RESULT_MESSAGE_TYPE ||
+						entry.customType === BACKGROUND_TAN_DISPATCH_MESSAGE_TYPE) &&
+					isRecord(entry.details) &&
+					entry.details.agentId === id,
+			);
+	}
+
+	/**
 	 * A finished `/tan` never starts or extends a turn: the tangent was the user's
 	 * work, not this agent's. The user sees its breadcrumb now; the model gets a
 	 * hidden record linking the clone's output, appended now when idle, else with
 	 * the next prompt (see {@link buildTanResultMessages}).
 	 */
 	async #deliverTanResult(jobId: string, job: AsyncJob, request: string): Promise<void> {
-		const { breadcrumb, record } = buildTanResultMessages(jobId, job, request);
+		// The clone's spend as its observer last reported it: the card's head shows it.
+		const progress = this.#subagentObservers?.getSession(job.agentId ?? jobId)?.progress;
+		const { breadcrumb, record } = buildTanResultMessages(jobId, job, request, {
+			...(progress?.cost ? { cost: progress.cost } : {}),
+			...(progress?.tokens ? { tokens: progress.tokens } : {}),
+		});
 		await this.sendCustomMessage(breadcrumb);
 		await this.sendCustomMessage(record, { deliverAs: "nextTurn" });
 	}
@@ -5535,7 +5585,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		};
 	}
 
-	#persistMessageEnd(message: AgentMessage, promptGeneration: number): void {
+	async #persistMessageEnd(message: AgentMessage, promptGeneration: number): Promise<void> {
 		// Session transitions may replace the transcript before a queued commit
 		// runs. Never append the previous conversation to the replacement session.
 		if (this.#promptGeneration !== promptGeneration) {
@@ -5573,13 +5623,40 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			return;
 		}
 		// A refused turn stays out of the transcript (#persistSessionMessageIfMissing
-		// skips it); keep a non-context record of it instead. Recorded here, once per
-		// message_end, because mid-run compaction re-offers unpersisted turn messages.
+		// skips it); keep a non-context record of it instead, with the provider frames
+		// that produced it. Recorded here, once per message_end, because mid-run
+		// compaction re-offers unpersisted turn messages.
 		if (message.role === "assistant" && this.#recovery.isClassifierRefusal(message)) {
 			this.sessionManager.appendCustomEntry(PROVIDER_REFUSAL_CUSTOM_TYPE, providerRefusalData(message));
+			await this.#saveRefusalReport(message);
 			return;
 		}
 		this.#persistSessionMessageIfMissing(message);
+	}
+
+	/** Keep the shareable timeline separate from opt-in, request-tagged raw payloads; a write failure must not change recovery. */
+	async #saveRefusalReport(message: AssistantMessage): Promise<void> {
+		const dir = this.sessionManager.getArtifactsDir();
+		if (!dir) return;
+		let file = path.join(dir, refusalReportFileName(message));
+		let privateLog: string | undefined;
+		const { requestId, refusalTimeline } = message;
+		if (requestId && refusalTimeline) {
+			const frames = this.rawSseDebugBuffer.toRequestText(message.provider, requestId);
+			if (frames)
+				privateLog = `: source=${refusalTimeline.source} observed_events=${refusalTimeline.events.length}\n${frames}`;
+		}
+		try {
+			await fs.promises.mkdir(dir, { recursive: true, mode: 0o700 });
+			const bytes = await writeArtifact(file, formatRefusalReport(message));
+			logger.debug("Saved refusal report", { file, bytes });
+			if (privateLog) {
+				file = path.join(dir, `${path.parse(file).name}.private.sse.log`);
+				await writeArtifact(file, privateLog);
+			}
+		} catch (error) {
+			logger.warn("Failed to save refusal diagnostics", { file, error: toError(error).message });
+		}
 	}
 
 	/**
@@ -6659,10 +6736,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					// inherited owner is already on AgentState.runOwner by the time
 					// this line runs. Wake parked steers only for a client-owned
 					// retry — they admit into this run, never an autonomous one.
-					const claimed = this.agent.continue(signal, {
-						owner: request.options.owner,
-						queuedOnly: request.options.queuedOnly,
-					});
+					// `request.options` carries the whole continuation contract,
+					// including `owner` and `firstRequestEffort`.
+					const claimed = this.agent.continue(signal, request.options);
 					if (request.options.owner !== undefined && this.agent.state.isStreaming) {
 						this.#wakeDispatchLiveWaiters();
 					}
@@ -7699,6 +7775,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * itself. A transition hands its queue on once those nested in it have settled too, awaited or not.
 	 */
 	#enterSessionTransition<T>(rerun: () => Promise<T>): Promise<T> | undefined {
+		if (this.#projectMoveInput) return this.#projectMoveInput.promise.then(rerun);
 		const store = sessionTransitionTurnScope.getStore();
 		const body = store?.body;
 		if (body && body.session === this && !body.entered) {
@@ -7975,6 +8052,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * gap slips past the disposal guards.
 	 */
 	beginDispose(): void {
+		this.#independentMoveWriter.assertWritable();
 		this.#isDisposed = true;
 		this.#wakeInFlightDrainWaiters();
 		this.#wakeQueueDrainWaiters();
@@ -8015,6 +8093,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 */
 	#disposeCall?: Promise<void>;
 	dispose(options: AgentSessionDisposeOptions = {}): Promise<void> {
+		if (this.#projectMoveInput) return this.#projectMoveInput.promise.then(() => this.dispose(options));
 		if (!this.#disposeCall) this.#disposeCall = this.#doDispose(options);
 		return this.#disposeCall;
 	}
@@ -9330,12 +9409,24 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	/** Compact the active session history. */
 	compact(customInstructions?: string, options?: CompactOptions): Promise<CompactionResult> {
+		if (this.#projectMoveInput)
+			return this.#projectMoveInput.promise.then(() => this.compact(customInstructions, options));
 		return this.#inLogContext(() => this.#maintenance.compact(customInstructions, options));
 	}
 
 	/** Cancel active context maintenance, preserving an optional source reason. */
 	abortCompaction(reason?: unknown): void {
 		void this.#maintenance.abortCompaction(reason);
+	}
+
+	/** Deferred cold-resume or model-switch compaction queued for the next user turn, if any. */
+	getPendingColdCompaction(): PendingColdCompaction | undefined {
+		return this.#maintenance.getPendingColdCompaction();
+	}
+
+	/** Cancel any deferred cold-resume or model-switch compaction queued for the next user turn; returns whether one was cleared. */
+	cancelPendingColdCompaction(): boolean {
+		return this.#maintenance.cancelPendingColdCompaction();
 	}
 
 	/**
@@ -9369,7 +9460,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// pass like the todo reminder and session_stop hook — defer it until nothing can
 		// resume the session, so the resumed turn keeps its context (the threshold path
 		// compacts if still needed).
-		if (this.#runActive || this.#wakeSources()) return;
+		if (this.#projectMoveInput || this.#runActive || this.#wakeSources()) return;
 		// The compaction request reads the warm prefix itself and then rewrites
 		// history; a warm replay racing a slow summary would be paid for nothing.
 		// A streaming session owns a live run whose warming must survive.
@@ -10232,6 +10323,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * @throws {Error} when there is no conversation to resume.
 	 */
 	async resume(options?: { onAdmitted?: () => void }): Promise<void> {
+		while (this.#projectMoveInput) await this.#projectMoveInput.promise;
 		const onAdmitted = options?.onAdmitted;
 		if (!this.isStreaming) return this.#resumeIdle(onAdmitted);
 		// waitForIdle() reads a pending unwind as busy. Hold one from the interrupt
@@ -11411,7 +11503,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			await logger.time("prompt:prePromptCompaction", () =>
 				this.#maintenance.runPrePromptCompactionIfNeeded(maintenanceMessages, {
 					followupQuery: isUserTurn ? expandedText : undefined,
-					isUserTurn,
+					isUserTurn: isUserTurn && (message.role !== "user" || message.attribution !== "agent"),
 				}),
 			);
 			if (this.#promptGeneration !== generation) {
@@ -12035,6 +12127,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			promptGeneration?: number;
 		},
 	): Promise<boolean> {
+		while (this.#projectMoveInput) await this.#projectMoveInput.promise;
+		using _writer = this.#independentMoveWriter.enter();
 		const attribution = options?.attribution ?? "user";
 		const timestamp = options?.timestamp;
 		const raw = options?.rawText ?? text;
@@ -14275,6 +14369,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		/** Internal `/compact` startup keeps the manual-compaction marker alive while aborting the active turn. */
 		preserveCompaction?: boolean;
 	}): Promise<void> {
+		while (this.#projectMoveInput) await this.#projectMoveInput.promise;
 		const userInterrupt = isInterruptReason(options?.reason);
 		this.#pendingAbortErrorId = userInterrupt ? AIError.create(AIError.Flag.UserInterrupt) : undefined;
 		// Latch only when the interrupt stops something; an idle Esc would otherwise fold
@@ -14435,6 +14530,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		await this.abort();
 		this.#cancelOwnAsyncJobs();
 		this.#maintenance.cancelSpeculation();
+		this.#maintenance.resetColdCompactionState();
 		this.#closeAllProviderSessions("new session");
 		await this.#bash.flushPending();
 		this.#flushExcludedRows();
@@ -14738,6 +14834,125 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			cursor = children[0].id;
 		}
 		return leafId;
+	}
+
+	/** Close non-loop input and hold queued turns without interrupting the admitted turn. */
+	holdProjectMoveInput(): void {
+		this.#projectMoveScope?.check();
+		for (const ref of this.#agentRegistry?.list() ?? []) {
+			if (
+				ref.session === this ||
+				!(
+					ref.parentSessionKey === this.instanceKey ||
+					(this.#agentId && ref.parentId === this.#agentId) ||
+					ref.history?.rootSessionId === this.sessionId
+				)
+			)
+				continue;
+			if (
+				ref.runsElsewhere ||
+				(!ref.session && ref.sessionFile) ||
+				(ref.session && !isRegisteredLocalSession(ref.session) && !ref.sessionFile)
+			) {
+				throw new Error(
+					`Cannot move: nested agent ${ref.id} has a parked revival or a writer that cannot follow the move`,
+				);
+			}
+		}
+		this.#independentMoveWriter.freeze();
+		this.#projectMoveInput = Promise.withResolvers<void>();
+		this.#queueDrainPauseDepth++;
+		this.#idleMaintenance?.refresh();
+	}
+
+	/** In-flight streams and foreground tools finish (or park the *whole* batch); never abort to move. */
+	async awaitProjectMoveSafePoint(signal: AbortSignal): Promise<void> {
+		for (;;) {
+			signal.throwIfAborted();
+			if (
+				this.isDisposed ||
+				this.isSessionTransitioning ||
+				this.isBashRunning ||
+				this.isEvalRunning ||
+				this.isCompacting ||
+				this.isBackgroundCompacting ||
+				this.isRetrying ||
+				this.#commandAbortControllers.size ||
+				this.#branchSummaryAbortController ||
+				this.#titleRefreshInFlight ||
+				this.#autolearnCaptureAbortController ||
+				this.#deferredExtensionLoad ||
+				this.#abortInProgress ||
+				this.#asyncJobManager?.getRunningJobs(this.#agentId ? { ownerId: this.#agentId } : undefined).length ||
+				(this.#evalToolSession && hasLiveOwnedService(this.#evalToolSession))
+			) {
+				throw new Error(
+					`Cannot freeze session ${this.sessionId}: background work or a session transition is active`,
+				);
+			}
+			if (
+				(!this.isStreaming && !this.hasAdmittedSubmission) ||
+				(this.agent.isPaused && this.#admittedSubmissionCount <= 1)
+			)
+				break;
+			const wake = Promise.withResolvers<void>();
+			const notify = (): void => wake.resolve();
+			this.#projectMoveWake = notify;
+			signal.addEventListener("abort", notify, { once: true });
+			try {
+				await wake.promise;
+			} finally {
+				signal.removeEventListener("abort", notify);
+				this.#projectMoveWake = undefined;
+			}
+		}
+
+		const owner = this.#eval.getKernelOwnerId();
+		if (
+			this.hasPostPromptWork ||
+			livePythonKernelsOwnedBy(owner).length ||
+			hasVmContextOwnedBy(owner) ||
+			listLeftoverProcesses(this.sessionId, heldShellProcesses(this.sessionId), [], () => []).length
+		) {
+			throw new Error(`Cannot freeze session ${this.sessionId}: an independent writer is still running`);
+		}
+		if (this.#asyncJobManager && !this.#moveJobsHeld) {
+			this.#asyncJobManager.freezeProjectJobs(this.#agentId);
+			this.#moveJobsHeld = true;
+		}
+	}
+
+	/** Task hosts bind their retained prompt/revival recipe to the same adoption as the live session. */
+	setProjectMoveScope(scope: { check(): void; adopt(paths: readonly ProjectPathMove[]): void }): void {
+		this.#projectMoveScope = scope;
+	}
+
+	adoptProjectReferences(paths: readonly ProjectPathMove[]): void {
+		const map = (value: string): string => remapMovePath(value, paths);
+		this.#settingsWorkspaceDirectories = this.#settingsWorkspaceDirectories.map(map);
+		this.#planReferencePath = map(this.#planReferencePath);
+		if (this.#movedFromEmptySessionFile) this.#movedFromEmptySessionFile = map(this.#movedFromEmptySessionFile);
+		if (this.#sessionInit?.sessionFile) this.#sessionInit.sessionFile = map(this.#sessionInit.sessionFile);
+		this.#projectMoveScope?.adopt(paths);
+	}
+
+	releaseProjectMoveInput(): void {
+		const input = this.#projectMoveInput;
+		if (!input) return;
+		this.#projectMoveInput = undefined;
+		this.#independentMoveWriter.thaw();
+		this.#queueDrainPauseDepth--;
+		if (this.#moveJobsHeld) {
+			this.#asyncJobManager!.thawProjectJobs(this.#agentId);
+			this.#moveJobsHeld = false;
+		}
+		input.resolve();
+		this.#idleMaintenance?.refresh();
+		if (this.#queueDrainPauseDepth === 0) {
+			this.#scheduleIdleQueueDrain();
+			this.#resumeStrandedIrcAsides();
+		}
+		this.#scheduleRunCheck();
 	}
 
 	/** Move the active session and artifacts after enforcing mode transition invariants. */
@@ -15445,7 +15660,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 	}
 
-	async #setModelWithProviderSessionReset(model: Model): Promise<void> {
+	async #setModelWithProviderSessionReset(model: Model, options?: { restoringSession: boolean }): Promise<void> {
 		const currentModel = this.model;
 		const isChanging = !routedModelsAreEqual(currentModel, model);
 		if (currentModel) {
@@ -15454,6 +15669,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// idle Codex WebSocket stays connected that long.
 			this.#closeProviderSessionsForModelSwitch(currentModel, model, this.agent.waitForIdle());
 			if (isChanging) {
+				if (!options?.restoringSession) this.#maintenance.noteModelSwitch(currentModel);
 				this.#clearInheritedProviderPromptCacheKey();
 			}
 		}
@@ -15751,6 +15967,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * @param options.onRecorded Receives the `bashExecution` message the run is recorded as, once it is persisted or queued; a throw is logged
 	 */
 	executeBash(command: string, onChunk?: (chunk: string) => void, options?: BashExecuteOptions): Promise<BashResult> {
+		if (this.#projectMoveInput)
+			return this.#projectMoveInput.promise.then(() => this.executeBash(command, onChunk, options));
 		return this.#bash.executeBash(command, onChunk, options);
 	}
 
@@ -15791,10 +16009,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		onChunk?: (chunk: string) => void,
 		options?: PythonExecuteOptions,
 	): Promise<PythonResult> {
+		if (this.#projectMoveInput)
+			return this.#projectMoveInput.promise.then(() => this.executePython(code, onChunk, options));
 		return this.#eval.executePython(code, onChunk, options);
 	}
 
 	assertEvalExecutionAllowed(): void {
+		this.#independentMoveWriter.assertWritable();
 		this.#eval.assertExecutionAllowed();
 	}
 
@@ -16026,6 +16247,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * rather than missing context.
 	 */
 	async runEphemeralTurn(args: EphemeralTurnOptions): Promise<EphemeralTurnResult> {
+		using _writer = this.#independentMoveWriter.enter();
 		const model = this.model;
 		if (!model) {
 			throw new Error("No active model on session");
@@ -16541,6 +16763,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// so jobs they start belong to the resumed session. Deliveries are held until now.
 			if (switchingToDifferentSession) this.#cancelOwnAsyncJobs();
 			this.#maintenance.cancelSpeculation();
+			this.#maintenance.resetColdCompactionState();
 
 			this.#reseedCostGate();
 			await this.#secrets.load(
@@ -16577,7 +16800,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					(currentModel !== undefined &&
 						(!routedModelsAreEqual(currentModel, targetModel) || currentModel.api !== targetModel.api));
 				if (shouldResetProviderState) {
-					await this.#setModelWithProviderSessionReset(targetModel);
+					await this.#setModelWithProviderSessionReset(targetModel, {
+						restoringSession: switchingToDifferentSession,
+					});
 				} else {
 					this.agent.setModel(targetModel);
 				}
@@ -17374,6 +17599,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// admitted on the abandoned branch before committing any tree changes.
 		this.#promptGeneration++;
 		this.#maintenance.cancelSpeculation();
+		this.#maintenance.resetColdCompactionState();
 
 		// Determine the new leaf position based on target type
 		let newLeafId: string | null;

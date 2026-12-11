@@ -5,11 +5,58 @@ import { syncAllSessions } from "@oh-my-pi/omp-stats/aggregator";
 import { closeDb, initDb } from "@oh-my-pi/omp-stats/db";
 import type { SpotlightAgentScope, SpotlightDashboardStats } from "@oh-my-pi/omp-stats/shared-types";
 import { buildSpotlightDashboard } from "@oh-my-pi/omp-stats/spotlight-aggregator";
+import { editedPaths, editFindBlocks, locateFind } from "@oh-my-pi/omp-stats/spotlight-ingest";
 import { getSessionsDir, spillFileName, spillUrl } from "@oh-my-pi/pi-utils";
 import { type ShapeSpec, SpotlightSessionBuilder } from "./helpers/spotlight-session";
 import { installStatsTestIsolation } from "./helpers/temp-agent";
 
 installStatsTestIsolation("pi-stats-spotlight-measures-");
+
+it("attributes colon edits to actual files, raw Find rows and whole-word repn matches", () => {
+	const input = [
+		"@@:begin",
+		"@@:open \" main.ts \"",
+		"@@:find",
+		"*** Edit File: ghost.ts",
+		"*** ReplaceN",
+		"*** End Patch",
+		"\\@@:open ghost.ts",
+		"\\\\@@:find",
+		" \\@@:rep",
+		"@@:Rep",
+		"@@:before",
+		"-added source",
+		"@@:open lib.ts",
+		"@@:find",
+		"id",
+		"@@:repn",
+		"*** Update File: another-ghost.ts",
+		"@@:end",
+	].join("\n");
+	expect(editedPaths("edit", { input })).toEqual([" main.ts ", "lib.ts"]);
+	const blocks = editFindBlocks(input);
+	expect(blocks).toEqual([
+		{
+			file: " main.ts ",
+			lines: [
+				"*** Edit File: ghost.ts",
+				"*** ReplaceN",
+				"*** End Patch",
+				"@@:open ghost.ts",
+				"\\@@:find",
+				" \\@@:rep",
+				"@@:Rep",
+			],
+			all: false,
+		},
+		{ file: "lib.ts", lines: ["id"], all: true },
+	]);
+	const original = ["id()", "const $id = id;", "width", "$id", "id_2", "αid"];
+	expect(locateFind(original, blocks[1].lines, blocks[1].all)).toEqual([
+		[1, 1],
+		[2, 2],
+	]);
+});
 
 const DAY = 24 * 60 * 60 * 1000;
 const T0 = Date.parse("2026-10-20T10:00:00Z");
@@ -96,7 +143,9 @@ function shapedRead(
 
 /** An edit of `file` replacing the `find` lines. */
 function edit(b: SpotlightSessionBuilder, file: string, find: string[]): void {
-	call(b, "edit", { input: [`*** Edit File: ${file}`, "*** Find", ...find, "*** Replace", "changed"].join("\n") });
+	call(b, "edit", {
+		input: [`@@:open ${file}`, "@@:find", ...find, "@@:rep", "changed"].join("\n"),
+	});
 }
 
 describe("Spotlight savings against plain", () => {
@@ -175,7 +224,14 @@ describe("Spotlight needed lines", () => {
 			shapedRead(b, "src/x.ts", { lines: 10, kept: [[1, 3]], url });
 			call(b, "read", { path: "src/x.ts:5-6" });
 			call(b, "read", { path: "src/other.ts:1-2" });
-			edit(b, "/repo/src/x.ts", ["line 7", "line 8"]);
+			if (url.startsWith("artifact://")) {
+				// A raw replacement row resembling a deletion is still new text, never an old-side read.
+				call(b, "edit", {
+					input: "*** Edit File: /repo/src/x.ts\n*** Find\nline 7\nline 8\n*** Replace\n-line 9",
+				});
+			} else {
+				edit(b, "/repo/src/x.ts", ["line 7", "line 8"]);
+			}
 			// After the file's first edit: new content, not the original's lines.
 			call(b, "read", { path: "src/x.ts:9-10" });
 			await write("main/Sub.jsonl", b);
@@ -188,6 +244,21 @@ describe("Spotlight needed lines", () => {
 			expect(cell?.keptLift.value).toBe(0);
 		},
 	);
+
+	it.each([
+		["raw pairs", "*** Find\n-anchor\n*** Update File: literal.ts\n  removed\n*** Replace\nadded\n*** Find\nid\n*** ReplaceN\n-added"],
+		["archived diff hunks", "*** Replace\n -anchor\n *** Update File: literal.ts\n-  removed\n+added\n*** ReplaceN\n-id\n+label"],
+		["archived Find all", "*** Find\n-anchor\n*** Update File: literal.ts\n  removed\n*** Replace\nadded\n*** Find all\nid\n*** Replace\n-added"],
+	])("attributes only source rows and whole-word matches from %s", async (_, operations) => {
+		const b = session();
+		const original = ["-anchor", "*** Update File: literal.ts", "  removed", "added", "id()", "const $id = id;", "width()"];
+		await Bun.write(sessionPath(`hunks/local/${spillFileName(0)}`), original.join("\n"));
+		shapedRead(b, "a.ts", { lines: original.length, kept: [[1, 1]] });
+		call(b, "edit", { input: `*** Edit File: a.ts\n${operations}` });
+		await write("hunks.jsonl", b);
+		const stats = await dashboard();
+		expect(stats.ranking.cells.find(c => c.group === "applied")?.neededLines).toBe(5);
+	});
 
 	it("keeps collecting a shaped read's needs across tail parses", async () => {
 		const file = sessionPath("tail.jsonl");
