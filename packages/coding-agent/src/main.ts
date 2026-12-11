@@ -1878,7 +1878,10 @@ export async function runRootCommand(
 		// Before session resolution, so a usage error leaves no forked/imported transcript behind.
 		validateGoalLaunch(parsedArgs, isInteractive);
 		validateRestoreLaunch(parsedArgs, isInteractive);
-		const outputSchema = await resolveOutputSchema(parsedArgs, isInteractive, isProtocolMode);
+		// Built-in schema flags are judged on the startup parse, as --goal and --restore are, so a bad schema exits
+		// before --fork or an import writes anything. An extension that registers the flag owns it: once extensions
+		// load, that takes the run out of schema mode (or, for the mode flag alone, back to the default mode).
+		let outputSchema = await resolveOutputSchema(parsedArgs, isInteractive, isProtocolMode);
 		// An argv prompt is settled only by the post-extension reparse; fail early only when unambiguous.
 		const autoPrintNeedsArgPrompt = autoPrint && pipedInput === undefined;
 		if (
@@ -2346,6 +2349,20 @@ export async function runRootCommand(
 			},
 		};
 		const initialArgs = applyExtensionFlags(extensionFlagSink, rawArgs) ?? parsedArgs;
+		{
+			const ownedFlags = extensionFlagSink.getFlags();
+			if (ownedFlags.has("output-schema")) {
+				outputSchema = undefined;
+				parsedArgs.outputSchema = undefined;
+				parsedArgs.outputSchemaMode = undefined;
+				delete sessionOptions.outputSchema;
+				delete sessionOptions.outputSchemaMode;
+				delete sessionOptions.requireYieldTool;
+			} else if (ownedFlags.has("output-schema-mode")) {
+				parsedArgs.outputSchemaMode = undefined;
+				if (sessionOptions.outputSchema !== undefined) sessionOptions.outputSchemaMode = "strict";
+			}
+		}
 		normalizeContinueSessionArgs(initialArgs, rawArgs);
 		await exitOnSessionResolutionError(() => validateSessionPersistenceArgs(initialArgs));
 		if (parsedArgs.trustedExtensions?.length) assertTrustedExtensionsLoaded(extensionsResult.errors);

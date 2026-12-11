@@ -37,8 +37,35 @@ function yieldingProvider(data: unknown) {
 	return { server, requests };
 }
 
+/** A loopback provider whose only turn is plain text and no tool call. */
+function textProvider(text: string) {
+	const requests: string[] = [];
+	const chunk = {
+		id: "chunk",
+		object: "chat.completion.chunk",
+		created: 1,
+		model: "loopback-model",
+		choices: [{ index: 0, delta: { role: "assistant", content: text }, finish_reason: "stop" }],
+	};
+	const server = Bun.serve({
+		hostname: "127.0.0.1",
+		port: 0,
+		async fetch(request) {
+			requests.push(await request.text());
+			return new Response(`data: ${JSON.stringify(chunk)}\n\ndata: [DONE]\n\n`, {
+				headers: { "content-type": "text/event-stream" },
+			});
+		},
+	});
+	return { server, requests };
+}
+
 /** Runs the CLI under `--no-tools` in a clean home whose one model is served at `baseUrl` (a closed port without it). */
-async function runCli(temp: TempDir, args: string[], launch: { baseUrl?: URL; stdin?: string } = {}) {
+async function runCli(
+	temp: TempDir,
+	args: string[],
+	launch: { baseUrl?: URL; stdin?: string; withTools?: boolean } = {},
+) {
 	const home = temp.join("home");
 	const loopback = {
 		baseUrl: `${launch.baseUrl?.origin ?? "http://127.0.0.1:9"}/v1`,
@@ -49,7 +76,15 @@ async function runCli(temp: TempDir, args: string[], launch: { baseUrl?: URL; st
 	};
 	await Bun.write(path.join(home, ".omp", "agent", "models.yml"), JSON.stringify({ providers: { loopback } }));
 	const proc = Bun.spawn(
-		[process.execPath, cliEntry, "--no-title", "--no-lsp", "--no-extensions", "--no-tools", ...args],
+		[
+			process.execPath,
+			cliEntry,
+			"--no-title",
+			"--no-lsp",
+			"--no-extensions",
+			...(launch.withTools ? [] : ["--no-tools"]),
+			...args,
+		],
 		{
 			cwd: temp.path(),
 			env: {
@@ -143,4 +178,50 @@ describe("omp --no-tools --output-schema", () => {
 		expect(result.stderr).toContain("--output-schema: invalid output schema");
 		expect(fs.readdirSync(sessions)).toEqual(["src.jsonl"]);
 	}, 60_000);
+
+	test.each([
+		["output-schema", "plain text"],
+		["output-schema-mode", "plain text"],
+	])(
+		"an extension owning --%s takes the run out of schema mode only for what it owns",
+		async (owned, text) => {
+			using temp = TempDir.createSync("omp-output-schema-e2e-owned-");
+			const seen = temp.join("seen.txt");
+			const extension = temp.join("owner.ts");
+			await Bun.write(
+				extension,
+				`import * as fs from "node:fs";
+export default function (pi) {
+	pi.registerFlag(${JSON.stringify(owned)}, { type: "string" });
+	pi.on("session_start", () => {
+		fs.writeFileSync(${JSON.stringify(seen)}, String(pi.getFlag(${JSON.stringify(owned)})));
+	});
+}
+`,
+			);
+			const { server, requests } = textProvider(text);
+			try {
+				const value = owned === "output-schema" ? SCHEMA : "owned-value";
+				const args = ["-p", "-e", extension, `--${owned}`, value];
+				// The mode flag alone leaves the built-in schema in force; the schema flag alone ends schema mode.
+				if (owned === "output-schema-mode") args.push("--output-schema", SCHEMA);
+				args.push("Say hi.");
+				const result = await runCli(temp, args, { baseUrl: server.url, withTools: true });
+				const sent: { tools?: { function: { name: string } }[] } = JSON.parse(requests[0]);
+				const hasYield = sent.tools?.some(tool => tool.function.name === "yield") ?? false;
+				expect(fs.readFileSync(seen, "utf8")).toBe(value);
+				if (owned === "output-schema") {
+					expect(result, result.stderr).toMatchObject({ exitCode: 0, stdout: `${text}\n` });
+					expect(hasYield).toBe(false);
+				} else {
+					// Mode falls back to strict with the schema still enforced: no result means exit 4.
+					expect(hasYield).toBe(true);
+					expect(result.exitCode).toBe(4);
+				}
+			} finally {
+				server.stop(true);
+			}
+		},
+		60_000,
+	);
 });
