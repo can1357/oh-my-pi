@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Harbor runs that the benchmark runner starts no longer send usage telemetry to PostHog unless you set a non-blank `HARBOR_TELEMETRY`. `--dry-run` prints the value ([#22559](https://github.com/can1357/oh-my-pi/pull/22559) by [@sjawhar](https://github.com/sjawhar)).
+
 ## [19.4.10] - 2026-12-09
 
 ### Breaking Changes
