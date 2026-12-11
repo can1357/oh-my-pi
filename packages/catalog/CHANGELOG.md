@@ -4,18 +4,14 @@
 
 ### Added
 
-- Large `read` tool results on Google AI Ultra Gemini 4 Carbon now render as snapcompact frames on the direct Google Interactions endpoint when `snapcompact.toolResults` is on ([#22401](https://github.com/can1357/oh-my-pi/pull/22401) by [@will-bogusz](https://github.com/will-bogusz))
+- Added the CoralBricks subscription provider (`coralbricks-subscription`) for DeepSeek V4.1 Flash Value, DeepSeek V4.1 Flash Abliterated, and Amazon Ergo 1.0 Value, using `CORAL_SUBSCRIPTION_KEY` or `CORALBRICKS_SUBSCRIPTION_KEY`; the plan allows one request at a time ([#22493](https://github.com/can1357/oh-my-pi/pull/22493) by [@iamtimmy](https://github.com/iamtimmy))
+- Google AI Ultra Gemini 4 Carbon now uses snapcompact frames for large `read` results on the direct Google Interactions endpoint when `snapcompact.toolResults` is enabled ([#22401](https://github.com/can1357/oh-my-pi/pull/22401) by [@will-bogusz](https://github.com/will-bogusz)).
 
 ### Fixed
 
-- Gemini 3.5 Flash-Lite now reads snapcompact archives as plain text instead of image frames, avoiding severe recall loss on compacted history ([#22400](https://github.com/can1357/oh-my-pi/pull/22400) by [@will-bogusz](https://github.com/will-bogusz))
-- Overflowing 2048px Gemini snapcompact archives now keep their middle frames in the readable `8on22-bw` (`256x93`) grid instead of dropping them into `8on16-bw` (`256x128`), while smaller Gemini frames still use dense middle foveation ([#22399](https://github.com/can1357/oh-my-pi/pull/22399) by [@will-bogusz](https://github.com/will-bogusz))
-- DeepSeek's `deepseek-flash` and its retired `deepseek-v4-flash` and `deepseek-v4-flash-vision-exp` names now show the intelligence score of the DeepSeek-V4.1-Flash-1017 model they serve in the model picker and frontier chart ([#22431](https://github.com/can1357/oh-my-pi/pull/22431) by [@wolfiesch](https://github.com/wolfiesch)).
-- Verda's `deepseek-4-1-flash-1017` now shows its DeepSeek-V4.1-Flash-1017 intelligence score ([#22431](https://github.com/can1357/oh-my-pi/pull/22431) by [@wolfiesch](https://github.com/wolfiesch)).
-- Kimi Code's `k3.1-pro` now shows the Kimi K3.1 Pro intelligence score ([#22431](https://github.com/can1357/oh-my-pi/pull/22431) by [@wolfiesch](https://github.com/wolfiesch)).
-- TEE models (OpenRouter and Kilo `:tee`, Chutes and NanoGPT `-TEE`) now show the intelligence score of the model they serve ([#22431](https://github.com/can1357/oh-my-pi/pull/22431) by [@wolfiesch](https://github.com/wolfiesch)).
-- Google Vertex AI `-maas` open models now show the intelligence score of the model they serve ([#22431](https://github.com/can1357/oh-my-pi/pull/22431) by [@wolfiesch](https://github.com/wolfiesch)).
-- A model id that two providers classify as different models no longer shows the other provider's score ([#22431](https://github.com/can1357/oh-my-pi/pull/22431) by [@wolfiesch](https://github.com/wolfiesch)).
+- Gemini 3.5 Flash-Lite now reads snapcompact archives as plain text, improving recall of compacted conversation history ([#22400](https://github.com/can1357/oh-my-pi/pull/22400) by [@will-bogusz](https://github.com/will-bogusz)).
+- Gemini snapcompact archives that overflow at 2048 px now keep their middle frames readable, while smaller frames retain their denser layout ([#22399](https://github.com/can1357/oh-my-pi/pull/22399) by [@will-bogusz](https://github.com/will-bogusz)).
+- The model picker and frontier chart now show the correct intelligence scores for DeepSeek Flash aliases, Verda’s DeepSeek-V4.1-Flash-1017, Kimi Code’s K3.1 Pro, TEE model variants, and Vertex AI’s open MaaS models. Shared model IDs no longer pick up another provider’s score ([#22431](https://github.com/can1357/oh-my-pi/pull/22431) by [@wolfiesch](https://github.com/wolfiesch)).
 
 ## [19.5.0] - 2026-12-11
 
