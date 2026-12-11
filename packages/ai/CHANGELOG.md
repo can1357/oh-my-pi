@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- An Antigravity CLI conversation too long to replay into a new `agy` conversation now keeps every user and developer message except background job results, and the tool results the turn continues from. It fills the rest with the newest earlier replies, tool results and job results that fit, and tells the model how many messages were left out. These conversations no longer fail with a replay size error. When that required context alone exceeds the replay limit, the prompt is not sent and the error reports its size
+
 ## [19.5.1] - 2026-12-11
 
 ### Changed

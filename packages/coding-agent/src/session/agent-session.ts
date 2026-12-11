@@ -134,7 +134,7 @@ import {
 	SessionAtomRefs,
 } from "../atoms";
 import type { ModelRoleLookup } from "../modes/view-model/overlays/model-browser";
-import { ASYNC_NOTIFY_MESSAGE_TYPE } from "./transcript/messages";
+import { ASYNC_NOTIFY_MESSAGE_TYPE, ASYNC_RESULT_MESSAGE_TYPE } from "./transcript/messages";
 import {
 	asyncJobState,
 	isSettledJobFrame,
@@ -420,7 +420,6 @@ import {
 	ASYNC_INLINE_RESULT_MAX_CHARS,
 	ASYNC_PREVIEW_MAX_CHARS,
 	ASYNC_PREVIEW_TAIL_CHARS,
-	ASYNC_RESULT_MESSAGE_TYPE,
 	type AsyncResultEntry,
 	buildAsyncResultBatchMessage,
 	buildTanResultMessages,

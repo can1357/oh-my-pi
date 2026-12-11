@@ -1,5 +1,5 @@
 /** Maps omp's per-step transcript onto one stateful agy turn. */
-import { prompt, stableStringifyJson } from "@oh-my-pi/pi-utils";
+import { logger, prompt, stableStringifyJson } from "@oh-my-pi/pi-utils";
 import type { ContentBlock } from "@oh-my-pi/pi-utils/acp";
 import { matchesShakenText } from "@oh-my-pi/pi-utils/shake-text";
 import { PROVIDER_IMAGE_OMISSION_TEXT, parseProviderImageOmission } from "../../images/shared";
@@ -12,11 +12,13 @@ import type {
 	ToolResultMessage,
 	UserMessage,
 } from "../../types";
+import { isResponsesFamilyApi, responsesCallComponent } from "../transform-messages";
 import type { McpContent, McpToolOutput } from "./mcp-bridge";
 import lateToolResultTemplate from "./late-tool-result.md" with { type: "text" };
 import resumeTurnTemplate from "./resume-turn.md" with { type: "text" };
 import toolResultBlockTemplate from "./tool-result-block.md" with { type: "text" };
 import toolResultReferenceTemplate from "./tool-result-reference.md" with { type: "text" };
+import omittedHistoryTemplate from "./omitted-history.md" with { type: "text" };
 import transcriptTemplate from "./transcript.md" with { type: "text" };
 
 type LedgerPart = { type: "text"; text: string } | { type: "thinking" | "image" | "toolCall"; value: string };
@@ -146,62 +148,206 @@ function holds(entry: LedgerEntry, message: Message): boolean {
 }
 
 /**
- * Replay earlier turns as labelled history, then send trailing input directly. A replay without
- * trailing input was rebuilt mid-turn (e.g. by compaction), so it asks agy to resume that turn.
- * Reject oversized replay instead of letting agy silently truncate its tail.
+ * Build the replay prompt for a new agy conversation. A replay without new input was rebuilt
+ * mid-turn, so it ends by asking agy to resume that turn. When the replay is too large, it keeps
+ * every user and developer message except background job results, the tool call whose result the
+ * turn continues from, and the answer new input follows. It then adds the newest earlier replies,
+ * tool calls and job results that fit, and tells the model how many messages were left out.
+ * Reject when that required context alone is too large: dropping any of it could lose the request
+ * or a constraint on it.
  */
 export function replayPrompt(replay: readonly Message[]): ContentBlock[] {
+	const split = trailingInputStart(replay);
+	const originalBlocks = replayBlocks(replay, split);
+	if (textBytes(originalBlocks) <= REPLAY_TEXT_LIMIT) {
+		return originalBlocks;
+	}
+
+	const input = replay.slice(split).flatMap(message => (isInputMessage(message) ? inputBlocks(message) : []));
+	const inputBytes = textBytes(input);
+	if (inputBytes > REPLAY_TEXT_LIMIT) throw oversizedInput(inputBytes);
+	const history = replay.slice(0, split);
+	const open: ContentBlock = { type: "text", text: prompt.render(transcriptTemplate, {}) };
+	const close: ContentBlock = { type: "text", text: "</conversation-checkpoint>" };
+	const hasInput = split < replay.length;
+	const trailing = hasInput ? input : [resumeTurnBlock()];
+
+	// Tasks, steering, continue directives, summaries, rules and system-frame carriers all constrain the work.
+	// Background job results are context, like tool results.
+	const pinned = new Set<number>();
+	for (let index = 0; index < split; index++) {
+		const message = history[index]!;
+		if (message.role === "user" || (message.role === "developer" && !message.jobResult)) pinned.add(index);
+	}
+	// Each tool-call message travels with the results it owns; a result without its call answers nothing.
+	const units = new Map<number, number[]>();
+	const unitOf = new Map<number, number>();
+	const callOwner = new Map<string, number>();
+	// Codex/Responses results may carry `call_id|item_id` while their call carries another form of the
+	// same `call_id`. Pair with the nearest earlier exact id, else an earlier Responses call's `call_id`.
+	const responsesCallOwner = new Map<string, number>();
+	for (let index = 0; index < split; index++) {
+		const message = history[index]!;
+		if (message.role === "assistant" && message.content.some(part => part.type === "toolCall")) {
+			units.set(index, [index]);
+			const responses = isResponsesFamilyApi(message.api);
+			for (const part of message.content) {
+				if (part.type !== "toolCall" || typeof part.id !== "string") continue;
+				callOwner.set(part.id, index);
+				if (responses) responsesCallOwner.set(responsesCallComponent(part.id), index);
+			}
+		} else if (message.role === "toolResult" && typeof message.toolCallId === "string") {
+			const owner =
+				callOwner.get(message.toolCallId) ?? responsesCallOwner.get(responsesCallComponent(message.toolCallId));
+			if (owner === undefined) continue;
+			units.get(owner)!.push(index);
+			unitOf.set(index, owner);
+		}
+	}
+	const last = history.at(-1);
+	const continuedFrom = last?.role === "toolResult" ? unitOf.get(split - 1) : undefined;
+	const continuedCall = continuedFrom === undefined ? undefined : history[continuedFrom];
+	if (
+		continuedCall?.role === "assistant" &&
+		continuedCall.stopReason !== "error" &&
+		continuedCall.stopReason !== "aborted"
+	) {
+		for (const member of units.get(continuedFrom!)!) pinned.add(member);
+	} else if (hasInput && last?.role === "assistant" && !units.has(split - 1)) {
+		// New input may refer to the answer it follows.
+		pinned.add(split - 1);
+	}
+
+	const historyBlocksByMessage = history.map(historyBlocks);
+	const historyBytes = historyBlocksByMessage.map(textBytes);
+	const fixedBytes = textBytes([open, close, ...trailing]);
+	const selected = new Set<number>(pinned);
+	let keptHistoryBytes = 0;
+	for (const index of selected) keptHistoryBytes += historyBytes[index]!;
+	const omittedCount = () => split - selected.size;
+	const omissionBytes = (count: number) => (count > 0 ? textBytes([omissionBlock(count)]) : 0);
+	const currentBytes = () => fixedBytes + keptHistoryBytes + omissionBytes(omittedCount());
+	if (currentBytes() > REPLAY_TEXT_LIMIT) {
+		// Only the checkpoint framing overflows, so no history could fit beside the input anyway.
+		if (pinned.size === 0 && hasInput) return input;
+		throw oversizedActiveReplay(currentBytes());
+	}
+
+	for (let index = split - 1; index >= 0; index--) {
+		if (selected.has(index) || history[index]!.role === "toolResult") continue;
+		const unit = units.get(index) ?? [index];
+		// A call that has no result yet shows nothing agy can use.
+		if (units.has(index) && unit.length === 1) continue;
+		const additions = unit.filter(member => !selected.has(member));
+		const addedBytes = additions.reduce((sum, member) => sum + historyBytes[member]!, 0);
+		const candidateBytes =
+			fixedBytes + keptHistoryBytes + addedBytes + omissionBytes(omittedCount() - additions.length);
+		if (candidateBytes > REPLAY_TEXT_LIMIT) continue;
+		for (const member of additions) selected.add(member);
+		keptHistoryBytes += addedBytes;
+	}
+
+	const omitted = split - selected.size;
+	const note = omitted > 0 ? omissionBlock(omitted) : undefined;
+	const blocks: ContentBlock[] = [open];
+	let noteWritten = false;
+	for (let index = 0; index < split; index++) {
+		if (selected.has(index)) blocks.push(...historyBlocksByMessage[index]!);
+		else if (!noteWritten && note) {
+			blocks.push(note);
+			noteWritten = true;
+		}
+	}
+	blocks.push(close, ...trailing);
+	const finalBytes = textBytes(blocks);
+	if (finalBytes > REPLAY_TEXT_LIMIT) throw oversizedActiveReplay(finalBytes);
+	logger.debug("Antigravity CLI replay left out earlier messages to fit its size limit", {
+		omitted,
+		kept: selected.size,
+	});
+	return blocks;
+}
+
+function oversizedInput(bytes: number): Error {
+	return new Error(
+		`Antigravity CLI input is ${bytes} bytes, over the ${REPLAY_TEXT_LIMIT}-byte replay limit. Shorten it or use another model; the prompt was not sent.`,
+	);
+}
+
+function trailingInputStart(replay: readonly Message[]): number {
 	let split = replay.length;
 	while (split > 0 && isInputMessage(replay[split - 1]!)) split--;
+	return split;
+}
+
+function replayBlocks(replay: readonly Message[], split: number): ContentBlock[] {
 	const blocks: ContentBlock[] = [];
 	if (split > 0) {
 		blocks.push({ type: "text", text: prompt.render(transcriptTemplate, {}) });
-		for (const message of replay.slice(0, split)) {
-			const tag = message.role === "toolResult" ? "tool_result" : message.role;
-			const attrs =
-				message.role === "toolResult"
-					? ` id=${JSON.stringify(message.toolCallId)} name=${JSON.stringify(message.toolName)} error=${message.isError}`
-					: "";
-			blocks.push({ type: "text", text: `<${tag}${attrs}>` });
-			if (typeof message.content === "string") blocks.push({ type: "text", text: message.content });
-			else
-				for (const part of message.content) {
-					switch (part.type) {
-						case "text":
-							blocks.push({ type: "text", text: part.text });
-							break;
-						case "image":
-							blocks.push({ type: "image", data: part.data, mimeType: part.mimeType });
-							break;
-						case "thinking":
-							blocks.push({ type: "text", text: `<thinking>${part.thinking}</thinking>` });
-							break;
-						case "toolCall":
-							blocks.push({
-								type: "text",
-								text: `<tool_call id=${JSON.stringify(part.id)} name=${JSON.stringify(part.name)}>${stableStringifyJson(part.arguments)}</tool_call>`,
-							});
-							break;
-					}
-				}
-			blocks.push({ type: "text", text: `</${tag}>` });
-		}
+		for (const message of replay.slice(0, split)) blocks.push(...historyBlocks(message));
 		blocks.push({ type: "text", text: "</conversation-checkpoint>" });
-		if (split === replay.length) blocks.push({ type: "text", text: prompt.render(resumeTurnTemplate, {}) });
+		if (split === replay.length) blocks.push(resumeTurnBlock());
 	}
 	for (const message of replay.slice(split)) {
 		if (isInputMessage(message)) blocks.push(...inputBlocks(message));
 	}
+	return blocks;
+}
+
+function resumeTurnBlock(): ContentBlock {
+	return { type: "text", text: prompt.render(resumeTurnTemplate, {}) };
+}
+
+function omissionBlock(count: number): ContentBlock {
+	return { type: "text", text: prompt.render(omittedHistoryTemplate, { count }) };
+}
+
+function oversizedActiveReplay(bytes: number): Error {
+	return new Error(
+		`Antigravity CLI required context is ${bytes} bytes, over the ${REPLAY_TEXT_LIMIT}-byte replay limit. Use another model; the prompt was not sent.`,
+	);
+}
+
+/** One earlier message as labelled replay history. */
+function historyBlocks(message: Message): ContentBlock[] {
+	const tag = message.role === "toolResult" ? "tool_result" : message.role;
+	const attrs =
+		message.role === "toolResult"
+			? ` id=${JSON.stringify(message.toolCallId)} name=${JSON.stringify(message.toolName)} error=${message.isError}`
+			: "";
+	const blocks: ContentBlock[] = [{ type: "text", text: `<${tag}${attrs}>` }];
+	if (typeof message.content === "string") blocks.push({ type: "text", text: message.content });
+	else
+		for (const part of message.content) {
+			switch (part.type) {
+				case "text":
+					blocks.push({ type: "text", text: part.text });
+					break;
+				case "image":
+					blocks.push({ type: "image", data: part.data, mimeType: part.mimeType });
+					break;
+				case "thinking":
+					blocks.push({ type: "text", text: `<thinking>${part.thinking}</thinking>` });
+					break;
+				case "toolCall":
+					blocks.push({
+						type: "text",
+						text: `<tool_call id=${JSON.stringify(part.id)} name=${JSON.stringify(part.name)}>${stableStringifyJson(part.arguments)}</tool_call>`,
+					});
+					break;
+			}
+		}
+	blocks.push({ type: "text", text: `</${tag}>` });
+	return blocks;
+}
+
+/** UTF-8 text bytes agy counts against its replay limit, with room for its per-block framing. */
+function textBytes(blocks: readonly ContentBlock[]): number {
 	let bytes = 0;
 	for (const block of blocks) {
 		if (block.type === "text") bytes += Buffer.byteLength(block.text, "utf8") + 2;
 	}
-	if (bytes > REPLAY_TEXT_LIMIT) {
-		throw new Error(
-			`Antigravity CLI conversation replay is ${bytes} bytes, above the ${REPLAY_TEXT_LIMIT}-byte limit. Compact the conversation or start a new session; the prompt was not sent.`,
-		);
-	}
-	return blocks;
+	return bytes;
 }
 
 /** Supply the actual delayed result only after agy's old prompt has confirmed cancellation. */

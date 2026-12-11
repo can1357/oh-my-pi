@@ -6,6 +6,8 @@
  */
 import { type AgentMessage, toProviderReplayMessage } from "@oh-my-pi/pi-agent-core";
 import {
+	ASYNC_NOTIFY_MESSAGE_TYPE,
+	ASYNC_RESULT_MESSAGE_TYPE,
 	isUserInterruptAbort,
 	isCustomMessageContent,
 	type BashExecutionMessage,
@@ -1308,10 +1310,18 @@ function convertOne(m: AgentMessage, interruptedNext: boolean, obfuscator?: Secr
 				});
 				return converted ? [converted] : [];
 			}
-			const split = convertImageBearingCustomMessage(m);
-			if (split) return split;
-			const converted = convertMessageToLlm(m);
-			return converted ? [converted] : [];
+			let converted = convertImageBearingCustomMessage(m);
+			if (!converted) {
+				const single = convertMessageToLlm(m);
+				converted = single ? [single] : [];
+			}
+			// Background job output is context a bounded replay may drop, like a tool result. Its image
+			// carrier stays an ordinary user message: other transforms attach system frames and reminders there.
+			const jobOutput = m.customType === ASYNC_NOTIFY_MESSAGE_TYPE || m.customType === ASYNC_RESULT_MESSAGE_TYPE;
+			if (jobOutput && m.attribution !== "user") {
+				for (const message of converted) if (message.role === "developer") message.jobResult = true;
+			}
+			return converted;
 		}
 		case "hookMessage": {
 			if (!isCustomMessageContent(m.content)) return [];
