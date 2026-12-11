@@ -1371,6 +1371,17 @@ export function buildHomebrewUpdateArgs(force: boolean): string[] {
 }
 
 /**
+ * On macOS, running sessions still need their original executable path for TCC.
+ * Suppress Homebrew's automatic cleanup for this install only; user-run cleanup
+ * and forced same-version reinstalls can still remove a running executable.
+ */
+export function buildHomebrewUpdateEnv(
+	base: Record<string, string | undefined> = process.env,
+): Record<string, string | undefined> {
+	return process.platform === "darwin" ? { ...base, HOMEBREW_NO_INSTALL_CLEANUP: "1" } : base;
+}
+
+/**
  * Build the attended mise update command.
  *
  * `--before 0s` overrides global and per-tool release-age settings for this
@@ -1711,7 +1722,7 @@ async function updateViaHomebrew(expectedVersion: string, force: boolean): Promi
 
 	console.log(chalk.dim("Updating via Homebrew..."));
 	const args = buildHomebrewUpdateArgs(force);
-	const exitCode = await runInstaller(["brew", ...args]);
+	const exitCode = await runInstaller(["brew", ...args], buildHomebrewUpdateEnv());
 	if (exitCode !== 0) {
 		throw new Error(`brew ${args[0]} failed with exit code ${exitCode}`);
 	}
