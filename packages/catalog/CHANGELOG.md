@@ -7,6 +7,7 @@
 ### Breaking Changes
 
 - Replaced the boolean `prompt-cache-prewarm` compatibility axis and `isPromptCachePrewarmSupported` helper with the `prompt-cache-refresh` axis (`"prewarm"` or `"replay"`) and the `promptCacheRefresh` helper from `compat/prompt-cache-refresh`. Amazon Bedrock Converse declares `"replay"`.
+
 ### Added
 
 - Large `read` tool results on Google AI Ultra Gemini 4 Carbon now render as snapcompact frames on the direct Google Interactions endpoint when `snapcompact.toolResults` is on ([#22401](https://github.com/can1357/oh-my-pi/pull/22401) by [@will-bogusz](https://github.com/will-bogusz))
@@ -14,10 +15,7 @@
 ### Fixed
 
 - Google AI Ultra sessions now retain up to 200 images per request and preserve full 80-frame snapcompact archives, accounting for images at the measured billing rate of 1,089 tokens each ([#22388](https://github.com/can1357/oh-my-pi/pull/22388) by [@will-bogusz](https://github.com/will-bogusz)).
-### Fixed
-
 - Gemini 3.5 Flash-Lite now reads snapcompact archives as plain text instead of image frames, avoiding severe recall loss on compacted history ([#22400](https://github.com/can1357/oh-my-pi/pull/22400) by [@will-bogusz](https://github.com/will-bogusz))
-- Google AI Ultra sessions now keep up to 200 images per request and full 80-frame snapcompact archives at their measured 1,089-token per-image billing rate ([#22388](https://github.com/can1357/oh-my-pi/pull/22388) by [@will-bogusz](https://github.com/will-bogusz))
 - Overflowing 2048px Gemini snapcompact archives now keep their middle frames in the readable `8on22-bw` (`256x93`) grid instead of dropping them into `8on16-bw` (`256x128`), while smaller Gemini frames still use dense middle foveation ([#22399](https://github.com/can1357/oh-my-pi/pull/22399) by [@will-bogusz](https://github.com/will-bogusz))
 - DeepSeek's `deepseek-flash` and its retired `deepseek-v4-flash` and `deepseek-v4-flash-vision-exp` names now show the intelligence score of the DeepSeek-V4.1-Flash-1017 model they serve in the model picker and frontier chart ([#22431](https://github.com/can1357/oh-my-pi/pull/22431) by [@wolfiesch](https://github.com/wolfiesch)).
 - Verda's `deepseek-4-1-flash-1017` now shows its DeepSeek-V4.1-Flash-1017 intelligence score ([#22431](https://github.com/can1357/oh-my-pi/pull/22431) by [@wolfiesch](https://github.com/wolfiesch)).
