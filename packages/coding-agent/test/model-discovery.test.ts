@@ -11,7 +11,7 @@ import { streamOpenAICompletions } from "@oh-my-pi/pi-ai/providers/openai-comple
 import { resolveOpenAIRequestSetup } from "@oh-my-pi/pi-ai/providers/openai-shared";
 import { streamSimple } from "@oh-my-pi/pi-ai/stream";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
-import { Effort, THINKING_EFFORTS } from "@oh-my-pi/pi-catalog/effort";
+import { Effort, STANDARD_EFFORTS } from "@oh-my-pi/pi-catalog/effort";
 import * as bundledReferences from "@oh-my-pi/pi-catalog/identity/bundled";
 import { buildModelReferenceIndex } from "@oh-my-pi/pi-catalog/identity/reference";
 import { writeModelCache } from "@oh-my-pi/pi-catalog/model-cache";
@@ -1121,7 +1121,7 @@ describe("ModelRegistry runtime discovery", () => {
 		for (const models of [ollama, llamaCpp]) {
 			expect(models).toHaveLength(1);
 			expect(models[0]?.reasoning).toBe(true);
-			expect(models[0]?.thinking).toMatchObject({ unverified: true, efforts: THINKING_EFFORTS });
+			expect(models[0]?.thinking).toMatchObject({ unverified: true, efforts: STANDARD_EFFORTS });
 		}
 	});
 
@@ -2146,7 +2146,7 @@ describe("ModelRegistry runtime discovery", () => {
 		expect(unknown).toMatchObject({
 			contextWindow: 128000,
 			reasoning: true,
-			thinking: { unverified: true, efforts: THINKING_EFFORTS },
+			thinking: { unverified: true, efforts: STANDARD_EFFORTS },
 		});
 		expect(unknown?.compatConfig).not.toMatchObject({ supportsReasoningEffort: false });
 	});
@@ -2233,7 +2233,7 @@ describe("ModelRegistry runtime discovery", () => {
 			const find = (id: string) => models.find(model => model.id === id);
 			expect(find("unlisted-silent")).toMatchObject({
 				reasoning: true,
-				thinking: { unverified: true, efforts: THINKING_EFFORTS },
+				thinking: { unverified: true, efforts: STANDARD_EFFORTS },
 			});
 			expect(find("unlisted-native")?.reasoning).toBe(true);
 			expect(find("unlisted-native")?.thinking?.unverified).not.toBe(true);
@@ -2255,7 +2255,7 @@ describe("ModelRegistry runtime discovery", () => {
 	test("openai-models-list discovery marks advertised reasoning ladders reasoning-capable (codex-lb metadata shape)", async () => {
 		// codex-lb nests `supported_reasoning_levels`, `default_reasoning_level`, identity and window under `metadata`;
 		// `acme-think-1` has no bundled reference, so only the advertised levels make it reasoning-capable.
-		const levels = ["low", "medium", "high", "xhigh", "max", "ultra"].map(effort => ({ effort }));
+		const levels = ["low", "medium", "high", "xhigh", "max", "ultra", "persistent"].map(effort => ({ effort }));
 		const registry = await discoverGateway("openai-models-list", [
 			{
 				id: "acme-think-1",
@@ -2380,7 +2380,14 @@ describe("ModelRegistry runtime discovery", () => {
 				id: "example-route",
 				supported_reasoning_levels: ["low", "high", "max"],
 				default_reasoning_level: "high",
-				reasoning_effort_map: { minimal: "high", medium: "high", xhigh: "max", turbo: "low", ultra: "max" },
+				reasoning_effort_map: {
+					minimal: "high",
+					medium: "high",
+					xhigh: "max",
+					turbo: "low",
+					ultra: "max",
+					persistent: "max",
+				},
 				reasoning_required: true,
 			},
 			{ id: "example-optional-route", ...levels, reasoning_required: false },
@@ -3306,7 +3313,7 @@ describe("ModelRegistry runtime discovery", () => {
 		expect(await sentReasoningEffort(advertised!, { disableReasoning: true })).toBe("none");
 		// A silent row remains eligible for request-time capability discovery.
 		const plain = registry.find("gw", "acme-plain");
-		expect(plain).toMatchObject({ reasoning: true, thinking: { unverified: true, efforts: THINKING_EFFORTS } });
+		expect(plain).toMatchObject({ reasoning: true, thinking: { unverified: true, efforts: STANDARD_EFFORTS } });
 		expect(plain?.compatConfig).not.toMatchObject({ supportsReasoningEffort: false });
 	});
 
@@ -3343,7 +3350,7 @@ describe("ModelRegistry runtime discovery", () => {
 			"ignores the advertised ladder when discovery.advertisedReasoning is false",
 			{ id: "acme-think-1", ...ladder("low", "max") },
 			{ advertisedReasoning: false },
-			{ reasoning: true, thinking: { unverified: true, efforts: THINKING_EFFORTS } },
+			{ reasoning: true, thinking: { unverified: true, efforts: STANDARD_EFFORTS } },
 		],
 		[
 			// Adaptive-vs-budget is an Anthropic wire choice the identity still owns.

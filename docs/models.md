@@ -951,7 +951,7 @@ fail when resolved for a request.
 - exact model id (provider inferred)
 - fuzzy/substring matching for bare ids (`opus`, `gpt-5.2`); a `provider/modelId` selector must match exactly
 - glob scope patterns in `--models` (e.g. `openai/*`, `*sonnet*`)
-- optional `:thinkingLevel` suffix (`off|minimal|low|medium|high|xhigh|max|auto|inherit`)
+- optional `:thinkingLevel` suffix (`off|minimal|low|medium|high|xhigh|max|persistent|auto|inherit`)
 - optional `:speed` suffix on `--model`, `/model`, `/switch` and `^` mentions (`fast|ultrafast|slow|std`), before or after the thinking suffix (`opus:high:fast`): sets the model family's service tier to priority, ultrafast, or flex, or clears it with `std`; a speed the model cannot run is refused, and an exact literal model id still wins
 - `@upstream` routing suffix on OpenRouter and Vercel Gateway selectors (for example, `openrouter/anthropic/claude-sonnet-5@anthropic:high`); an exact literal model id still wins
 
@@ -1225,7 +1225,8 @@ Reasoning / thinking:
 Custom models and overrides may define `thinking` with required `mode` and `efforts`, plus
 `defaultLevel`, `effortMap`, `supportsDisplay`, and `requiresEffort`. Modes are `effort`, `budget`,
 `google-level`, `anthropic-adaptive`, and `anthropic-budget-effort`. Efforts are ordered
-`minimal|low|medium|high|xhigh|max`. Legacy `levels` or `minLevel`/`maxLevel` shapes are normalized to
+`minimal|low|medium|high|xhigh|max`. Supported Codex models can also list `persistent` explicitly;
+a depth range never enables it. Legacy `levels` or `minLevel`/`maxLevel` shapes are normalized to
 `efforts`; explicit `efforts` wins over either.
 `requiresEffort` defaults to auto-detection; set it to `false` only when the
 configured backend has been verified to accept an explicit reasoning-off
@@ -1244,7 +1245,7 @@ the serving engine, or pick the dialect directly; for example,
 - `supportsReasoningEffort` — accept `reasoning_effort`. Default: endpoint/model policy; supported dialects can vary within a provider.
 - `supportsReasoningParams` — whether request shaping may send reasoning params at all. Default: auto (off for GitHub Copilot chat-completions).
 - `supportsReasoningSummary` — allow Responses reasoning summaries. Default: endpoint/model policy; set `false` for endpoints that reject `reasoning.summary`.
-- `reasoningEffortMap` — partial map from internal effort levels (`minimal|low|medium|high|xhigh|max`) to provider-specific strings (e.g. Fireworks GLM maps `minimal -> "none"`).
+- `reasoningEffortMap` — partial map from internal effort levels (`minimal|low|medium|high|xhigh|max|persistent`) to provider-specific strings (e.g. Fireworks GLM maps `minimal -> "none"`).
 - `thinkingFormat` — request shape for thinking: `"openai"` (`reasoning_effort`), `"openrouter"` (`reasoning: { effort }`), `"zai"` (`thinking: { type: "enabled" }`), `"kimi"` (`thinking: { type: "enabled", effort }`), `"qwen"` (top-level `enable_thinking`), `"qwen-chat-template"` (`chat_template_kwargs.enable_thinking`), or `"chat-template"` (the vLLM/SGLang template dialect: `chat_template_kwargs.thinking` and `chat_template_kwargs.enable_thinking` together, plus `chat_template_kwargs.reasoning_effort` for the selected effort). Default: endpoint/model policy including the provider `type`, normally `"openai"`.
 - `reasoningDisableMode` — escape hatch for the request `--thinking off` sends, when the one `thinkingFormat` implies does not turn the server's thinking off: `"omit"` or `"lowest-effort"` (no off payload; see above), `"none-effort"` (`reasoning_effort: "none"`), `"openrouter-enabled-false"` / `"cline-enabled-false"` (`reasoning: { enabled: false }`), `"venice-disable-thinking"` (`venice_parameters.disable_thinking`), `"zai-thinking-disabled"` (`thinking: { type: "disabled" }`), `"qwen-enable-thinking-false"` (top-level `enable_thinking: false`), `"qwen-template-false"` (`chat_template_kwargs.enable_thinking: false`), or `"chat-template-thinking-false"` (`chat_template_kwargs: { thinking: false, enable_thinking: false }`). Default: derived from `thinkingFormat`.
 - `qwenTemplateReasoningEffort` — route the selected effort onto the Qwen 3.8+ chat template's `reasoning_effort` kwarg (`chat_template_kwargs.reasoning_effort`, plus the top-level field on the `qwen` dialect). Default: catalog policy (enabled for Qwen 3.8+ on LM Studio, llama.cpp discovery, and vLLM). Set `false` for strict servers that reject unknown `chat_template_kwargs`; effort selections are then not sent for the Qwen dialects and the template runs at its own default.

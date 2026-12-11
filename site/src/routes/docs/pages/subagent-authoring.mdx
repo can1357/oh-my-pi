@@ -65,7 +65,7 @@ Only `name` and `description` are required. Keys can be written in kebab-case or
 | `description` | required | When to use the agent. The main model reads this to decide whether to delegate. |
 | `tools` | omp's default tools | The built-in tools the agent may use, as a comma-separated string or a list. |
 | `model` | the parent session's model | One model, or several tried in order. A value such as `"@smol"` points at a [model role](/docs/roles). |
-| `thinking-level` | the model's own setting | `off`, `auto`, `minimal`, `low`, `medium`, `high`, `xhigh`, or `max`. |
+| `thinking-level` | the model's own setting | `off`, `auto`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, or `persistent`, subject to the model and task effort cap. |
 | `spawns` | none | Agents this agent may delegate to: names, or `*` for any. |
 | `autoload-skills` | none | Names of [skills](/docs/skills) to load before the first prompt. Unknown names are ignored. |
 | `blocking` | `false` | `true` makes the parent wait for this agent even when delegation runs in the background. |

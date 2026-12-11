@@ -1343,11 +1343,13 @@ export interface TspAgentProps {
 
 /**
  * A thinking-effort glyph: a small ring that fills rung by rung with the level and
- * turns into a flickering fireball at `max`. Leaf; the terminal draws everything.
+ * turns into a flickering fireball at `max`. `persistent` uses a separate infinity glyph.
  */
 export interface TspEffortProps {
-	/** `off`, `minimal`, `low`, `medium`, `high`, `xhigh` or `max`; anything else (e.g. `auto`) draws an empty dashed ring. */
+	/** Unresolved levels, including `auto`, draw an empty dashed ring. */
 	level: string;
+	/** Selectable levels for a native composer menu, including `auto` and `off`. */
+	levels?: readonly string[];
 }
 
 /**

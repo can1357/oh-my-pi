@@ -8,6 +8,7 @@
  * persisted messages missing newer fields still decode. The conformance test
  * pins the discriminator sets.
  */
+import { THINKING_EFFORTS } from "@oh-my-pi/pi-catalog/effort";
 import { doc, type WireDefs } from "./dsl";
 
 const JSON_OBJECT = "Record<string, unknown>";
@@ -274,15 +275,15 @@ export const messageDefs = {
 	),
 } satisfies WireDefs;
 
+const effort = THINKING_EFFORTS.map(level => `'${level}'`).join(" | ");
+const thinkingLevel = `'inherit' | 'off' | ${effort}`;
+
 /** Model and thinking descriptors. */
 export const modelDefs = {
-	Effort: "'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max'",
-	ThinkingLevel: doc(
-		"'inherit' | 'off' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max'",
-		"Thinking selector; `inherit` defers to a higher-level selector.",
-	),
+	Effort: effort,
+	ThinkingLevel: doc(thinkingLevel, "Thinking selector; `inherit` defers to a higher-level selector."),
 	ConfiguredThinkingLevel: doc(
-		"'auto' | 'inherit' | 'off' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max'",
+		`'auto' | ${thinkingLevel}`,
 		"User-configured thinking selector, including automatic selection.",
 	),
 	ModelCost: doc(

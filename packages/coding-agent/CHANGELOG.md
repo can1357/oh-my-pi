@@ -2,6 +2,21 @@
 
 ## [Unreleased]
 
+### Added
+
+- Choose `/effort persistent` or `--thinking persistent` on supported Codex models such as GPT-6.3 Astra for long-running work with a renewable task deadline.
+
+### Changed
+
+- `/fast` and `/ultrafast` autocomplete now indicate when the current model has no matching speed tier
+
+### Fixed
+
+- `/ultrafast` and a configured `ultrafast` tier now fall back to Fast on models such as GPT-6.3 Astra. `/ultrafast` reports the fallback instead of saying Ultrafast is enabled.
+- rejected `/fast` and `/ultrafast` commands now fail instead of reporting success to ACP hosts
+- Removed `KEY=value` environment-assignment guessing from pasted secret detection; pasting now flags only known credential patterns, connection-URL passwords, and standalone high-entropy tokens.
+- `/fast` and `/ultrafast` now update the model indicator in Tern without a redundant popup. Unsupported speeds show a warning instead, with `/fast on` suggested when available.
+
 ## [19.5.1] - 2026-12-11
 
 ### Added

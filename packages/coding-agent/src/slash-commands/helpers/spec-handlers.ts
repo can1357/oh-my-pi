@@ -1,5 +1,5 @@
 import type { Settings } from "../../config/settings";
-import type { InteractiveModeContext } from "../../modes/types";
+import type { InteractiveModeContext, ShowStatusOptions } from "../../modes/types";
 import type { AgentSession } from "../../session/agent-session";
 import type { ParsedSlashCommand, SlashCommandSpec, SubcommandDef, TuiSlashCommandRuntime } from "../types";
 import { clearSubmittedText } from "./draft";
@@ -24,29 +24,38 @@ export function clearThen(action: TuiAction): TuiHandler {
 	};
 }
 
-/** Reply to a command's arguments, or `undefined` for arguments it rejects. */
+type Reply = string | { result: string } | { error: string } | undefined;
+
+/** A confirmation, a result that stays visible regardless of confirmation settings, an error, or `undefined` for invalid arguments. */
 export type CommandReply = (
 	args: string,
 	session: AgentSession,
 	settings: Settings,
 	tui: boolean,
-) => string | undefined | Promise<string | undefined>;
+) => Reply | Promise<Reply>;
 
 /**
  * `handle`/`handleTui` for a command whose reply is computed the same way in both modes: ACP
  * outputs it (rejected arguments fail with `usageText`); the TUI refreshes the status line and shows it.
  */
-export function replyHandlers(usageText: string, reply: CommandReply): Pick<SlashCommandSpec, "handle" | "handleTui"> {
+export function replyHandlers(
+	usageText: string,
+	reply: CommandReply,
+	...status: [options?: ShowStatusOptions]
+): Pick<SlashCommandSpec, "handle" | "handleTui"> {
 	return {
 		handle: async (command, runtime) => {
 			const message = await reply(command.args, runtime.session, runtime.settings, false);
-			if (message === undefined) return usage(usageText, runtime);
-			await runtime.output(message);
+			if (typeof message === "string") await runtime.output(message, ...status);
+			else if (message && "result" in message) await runtime.output(message.result);
+			else return usage(message?.error ?? usageText, runtime);
 		},
 		handleTui: thenClear(async (ctx, command) => {
 			const message = await reply(command.args, ctx.session, ctx.settings, true);
 			ctx.statusLine.refresh();
-			ctx.showStatus(message ?? usageText);
+			if (typeof message === "string") ctx.showStatus(message, ...status);
+			else if (message && "result" in message) ctx.showStatus(message.result);
+			else ctx.showWarning(message?.error ?? usageText);
 		}),
 	};
 }

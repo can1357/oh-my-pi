@@ -5,7 +5,7 @@ import { collapseVariants, type EffortVariantFamily, reviewedVariantFamilyId } f
 import { compareRevision, parseRevision } from "../compat/revision";
 import { resolveCatalogAxes, resolveModelPolicy } from "../compat/resolve";
 import { classifyModel } from "../compat/taxonomy";
-import { Effort, THINKING_EFFORTS } from "../effort";
+import { Effort, STANDARD_EFFORTS } from "../effort";
 import { getBundledModels } from "../models";
 import { datedCost, parseDatedCostCards } from "../pricing";
 import { toModelSpec } from "../provider-models/bundled-references";
@@ -934,7 +934,7 @@ function buildRichCursorLane(
 		.map(entry => routeKeys.get(entry))
 		.find((routeKey): routeKey is string => routeKey !== undefined);
 	defaultMember ??= routing.off ?? members[0]?.id;
-	const efforts = THINKING_EFFORTS.filter(effort => routing[effort] !== undefined);
+	const efforts = STANDARD_EFFORTS.filter(effort => routing[effort] !== undefined);
 	const family: EffortVariantFamily = {
 		id: laneId,
 		name: laneName,

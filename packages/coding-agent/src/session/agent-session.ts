@@ -2898,7 +2898,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			magicKeywordEnabled: keyword => this.#magicKeywordEnabled(keyword),
 			emit: event => this.#emit(event),
 			emitSessionEvent: event => this.#emitSessionEvent(event),
-			emitNotice: (level, message, source) => this.emitNotice(level, message, source),
 		};
 		this.#models = new ModelControls(modelControlsHost, {
 			scopedModels: config.scopedModels,
@@ -3695,7 +3694,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				for (let counted = 0; cut < live.messages.length && counted < prefixLength; cut++) {
 					if (!isDateCwdReminderControl(live.messages[cut]!)) counted++;
 				}
-				return { ...live, messages: live.messages.slice(0, cut) };
+				const messages =
+					config.persistentThinking?.replayPrefix(live.messages, cut, model) ?? live.messages.slice(0, cut);
+				return { ...live, messages };
 			},
 			obfuscateTextForProvider: text => this.#obfuscateTextForProvider(text),
 			obfuscatePreparationForProvider: preparation => this.#obfuscatePreparationForProvider(preparation),

@@ -13,7 +13,7 @@
 import type { Model } from "@oh-my-pi/pi-ai";
 import { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import { THINKING_EFFORTS } from "@oh-my-pi/pi-catalog/effort";
-import { AUTO_THINKING, parseConfiguredThinkingLevel } from "../thinking/levels";
+import { AUTO_THINKING, automaticThinkingLevel, parseConfiguredThinkingLevel } from "../thinking/levels";
 import { type ConfiguredThinkingLevel } from "../utils/render-utils";
 import type { ModelRoleLookup } from "../modes/view-model/overlays/model-browser";
 import { errorMessage, isRecord } from "@oh-my-pi/pi-utils";
@@ -304,7 +304,9 @@ function resolvePresetDefault(
 		preset.defaultThinkingLevel ?? parseConfiguredThinkingLevel(cfgDefaultThinkingLevel.get(options.settings));
 	if (!roleValue) {
 		const model = pickAutomaticDefault(session, candidates);
-		return model ? { model, thinkingLevel: fallbackLevel } : "no model with configured credentials is available";
+		return model
+			? { model, thinkingLevel: automaticThinkingLevel(model, fallbackLevel) }
+			: "no model with configured credentials is available";
 	}
 	const resolved = resolveModelRoleValue(roleValue, candidates, options);
 	if (!resolved.model) return `default model \`${roleValue}\` is not available`;
@@ -313,7 +315,9 @@ function resolvePresetDefault(
 	}
 	return {
 		model: resolved.model,
-		thinkingLevel: resolved.explicitThinkingLevel ? resolved.thinkingLevel : fallbackLevel,
+		thinkingLevel: resolved.explicitThinkingLevel
+			? resolved.thinkingLevel
+			: automaticThinkingLevel(resolved.model, fallbackLevel),
 	};
 }
 

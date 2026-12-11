@@ -1,5 +1,5 @@
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
-import { requireSupportedEffort } from "@oh-my-pi/pi-catalog/model-thinking";
+import { minimumSupportedEffort, requireSupportedEffort } from "@oh-my-pi/pi-catalog/model-thinking";
 import { $env } from "@oh-my-pi/pi-utils";
 import type { Model } from "../../types";
 import { stripOpenAIResponsesInternalMetadataForReplay } from "../../utils";
@@ -14,7 +14,7 @@ import {
 export type CodexReasoningContext = "auto" | "current_turn" | "all_turns";
 
 /** User-facing effort levels accepted by Codex request options. */
-type CodexCallerEffort = "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
+type CodexCallerEffort = `${Effort}`;
 
 /** Caller literal → catalog `Effort` bridge (the enum is nominal). */
 const EFFORT_BY_NAME: Record<CodexCallerEffort, Effort> = {
@@ -24,10 +24,11 @@ const EFFORT_BY_NAME: Record<CodexCallerEffort, Effort> = {
 	high: Effort.High,
 	xhigh: Effort.XHigh,
 	max: Effort.Max,
+	persistent: Effort.Persistent,
 };
 
 export interface ReasoningConfig {
-	effort: "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
+	effort: "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "disabled";
 	summary?: "auto" | "concise" | "detailed";
 	context?: CodexReasoningContext;
 	/** Pro reasoning serving mode (gpt-5.6+ catalog pro aliases). */
@@ -132,18 +133,24 @@ function concurrentSummariesEnabled(): boolean {
 
 /** Wire tier of the model's lowest effort, which a `minimizeEffort` request runs at. */
 export function lowestCodexWireEffort(model: Model<"openai-codex-responses">): ReasoningConfig["effort"] | undefined {
-	const lowest = model.thinking?.efforts[0];
+	const lowest = minimumSupportedEffort(model);
 	return lowest === undefined ? undefined : codexWireEffort(model, lowest);
 }
 
 /**
- * Remap a supported effort to the wire tier. User efforts map 1:1 onto wire
- * tiers; the effort map only covers host quirks where a wire tier genuinely
- * does not exist (e.g. `minimal→none`). A mapped value outside the Codex wire
+ * Remap a supported effort to the wire tier. Persistent is a local selector
+ * for `disabled`, distinct from reasoning off (`none`). A mapped value outside the Codex wire
  * vocabulary is a broken compat/model effort map — fail loudly rather than
  * silently sending a different tier.
  */
 function codexWireEffort(model: Model<"openai-codex-responses">, effort: Effort): ReasoningConfig["effort"] {
+	if (effort === Effort.Persistent) {
+		const mapped = model.thinking?.effortMap?.[effort];
+		if (mapped !== "disabled") {
+			throw new Error(`Missing persistent reasoning mapping for ${model.provider}/${model.id}`);
+		}
+		return mapped;
+	}
 	const mapped = mapOpenAIReasoningEffort(model, model.compat, effort);
 	switch (mapped) {
 		case "none":

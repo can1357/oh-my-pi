@@ -2053,7 +2053,18 @@ export class InteractiveMode implements InteractiveModeContext {
 		const showProviderIcon = signal(cfgComposerProviderIcon.get(settings));
 		this.#eventBusUnsubscribers.push(cfgComposerProviderIcon.listen(settings, on => showProviderIcon.set(on)));
 		const showUsage = () => void this.handleUsageCommand();
+		let choices: { session: AgentViewSession; model?: Model; levels: readonly string[] } | undefined;
 		this.#frame.setStatusLine(this.statusLine, {
+			effortLevels: () => {
+				// Status facts update every token. Only a new model or viewed session changes the menu.
+				this.statusLine.facts();
+				const session = this.viewSession;
+				const model = session.model;
+				if (choices?.session !== session || choices.model !== model) {
+					choices = { session, model, levels: session.getAvailableEffortSelectors() };
+				}
+				return choices.levels;
+			},
 			actions: {
 				"status.model": () => this.showModelSelector({ temporaryOnly: true }),
 				"status.context": () => void this.handleContextCommand(),

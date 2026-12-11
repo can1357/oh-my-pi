@@ -13,6 +13,11 @@ provider "openai-codex" {
 		image "openai-codex-responses"
 	}
 	web-search "codex"
+	// Persistent is an opt-in mode, not a higher depth or the off setting.
+	// Only rows offering it keep this mapping in their resolved thinking policy.
+	thinking-effort-map {
+		persistent "disabled"
+	}
 
 	// Policy budgets: the Codex backend documents no request-size or image
 	// limit, and requests with several thousand images fail mid-stream at
@@ -29,6 +34,12 @@ provider "openai-codex" {
 	prompt-cache-persistent #true
 
 	seed api="openai-codex-responses" base-url="https://chatgpt.com/backend-api" bundle="always" {
+		model "gpt-6.3-astra" name="GPT-6.3 Astra" {
+			reasoning #true
+			input "text" "image"
+			cost input=0 output=0 cache-read=0 cache-write=0
+			limits context=272000 max-tokens=128000
+		}
 		// Label only: the Codex backend ignores `tool.model` and runs gpt-image-2-codex.
 		model "gpt-image-2" name="GPT Image 2" {
 			reasoning #false
@@ -183,6 +194,27 @@ provider "openai-codex" {
 			cache-write 0
 		}
 		max-context-window 922000
+	}
+	// GPT-6.3 Astra keeps GPT-6.2 Astra's credit rates (200/10/1,000 credits per
+	// 1M = $8/$0.40/$40) and its 922K max input of 1.05M total
+	// (https://learn.chatgpt.com/docs/pricing, 2026-12-11).
+	models "gpt-6.3-astra" "gpt-6.3-astra-wm" {
+		thinking-efforts "low" "medium" "high" "xhigh" "max" "persistent"
+		cost-patch {
+			input 8.0
+			output 40.0
+			cache-read 0.4
+			cache-write 0
+		}
+		max-context-window 922000
+	}
+	// GPT-6.3 Astra included usage bills Fast at 2x and offers no Ultrafast
+	// (https://learn.chatgpt.com/docs/pricing#speed-multipliers, 2026-12-11).
+	models "gpt-6.3-astra" "gpt-6.3-astra-wm" {
+		service-tier-cost {
+			flex 0.5
+			priority 2
+		}
 	}
 	// GPT-6.2 included usage bills Fast at 2x and Ultrafast at 6x Standard
 	// (https://learn.chatgpt.com/docs/pricing#speed-multipliers, 2026-11-17).

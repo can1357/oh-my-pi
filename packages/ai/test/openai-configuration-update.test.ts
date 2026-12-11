@@ -7,6 +7,7 @@ import {
 import { streamOpenAIResponses } from "@oh-my-pi/pi-ai/providers/openai-responses";
 import type { Context, FetchImpl, Model, ProviderSessionState } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
+import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import type { ModelSpec } from "@oh-my-pi/pi-catalog/types";
 import * as piUtils from "@oh-my-pi/pi-utils";
 import { createCodexModel } from "./helpers";
@@ -163,6 +164,39 @@ describe("openai-codex configuration_update", () => {
 		(input ?? []).flatMap<unknown>(item =>
 			item.type === "configuration_update" ? [item] : item.role === "user" ? ["user"] : [],
 		);
+
+	it("replays persistent as disabled between ordinary efforts without changing the baseline", async () => {
+		const model = createCodexModel("gpt-6.3-astra", {
+			compat: { supportsConfigurationUpdate: true },
+			thinking: {
+				mode: "effort",
+				efforts: [Effort.Low, Effort.High, Effort.Persistent],
+				effortMap: { persistent: "disabled" },
+			},
+		});
+		const session = {
+			apiKey: "token",
+			sessionId: "persistent",
+			providerSessionState: new Map<string, ProviderSessionState>(),
+		};
+		const history: Context["messages"] = [firstUser];
+		await buildTransformedCodexRequestBody(model, turnContext(history), { ...session, reasoning: "high" });
+		history.push(firstAssistant, secondUser);
+		const persistent = await buildTransformedCodexRequestBody(model, turnContext(history), {
+			...session,
+			reasoning: "persistent",
+		});
+		expect(persistent.reasoning?.effort).toBe("high");
+		expect(shape(persistent.input)).toEqual(["user", update("disabled"), "user"]);
+
+		history.push(secondAssistant, { role: "user", content: "three", timestamp: 5 });
+		const resumed = await buildTransformedCodexRequestBody(model, turnContext(history), {
+			...session,
+			reasoning: "high",
+		});
+		expect(resumed.reasoning?.effort).toBe("high");
+		expect(shape(resumed.input)).toEqual(["user", update("disabled"), "user", update("high"), "user"]);
+	});
 
 	it("plans side requests against a copy of the parent's updates", async () => {
 		const model = createCodexModel("gpt-6-astra");

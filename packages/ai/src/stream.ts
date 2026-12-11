@@ -1,5 +1,5 @@
 import * as crypto from "node:crypto";
-import type { Effort } from "@oh-my-pi/pi-catalog/effort";
+import { Effort, type StandardEffort } from "@oh-my-pi/pi-catalog/effort";
 import {
 	hasVertexUrlTemplate,
 	isVertexAnthropicRawPredictUrl,
@@ -1106,6 +1106,10 @@ function streamSimpleRequest<TApi extends Api>(
 		);
 	}
 
+	if (requestOptions.reasoning === Effort.Persistent) {
+		requireSupportedEffort(model, requestOptions.reasoning);
+		if (model.api !== "openai-codex-responses") standardEffort(requestOptions.reasoning);
+	}
 	return withProbedThinking(model, context, requestOptions, streamSimpleDispatch);
 }
 
@@ -1272,7 +1276,7 @@ function maxTokensWithThinkingBudget(
 export const OUTPUT_FALLBACK_BUFFER = 4000;
 const ANTHROPIC_USE_INTERLEAVED_THINKING = Bun.env.PI_NO_INTERLEAVED_THINKING !== "1";
 
-export const ANTHROPIC_THINKING: Record<Effort, number> = {
+export const ANTHROPIC_THINKING: Record<StandardEffort, number> = {
 	minimal: 1024,
 	low: 4096,
 	medium: 8192,
@@ -1287,7 +1291,7 @@ export const ANTHROPIC_THINKING: Record<Effort, number> = {
  * dynamic budget (`-1`, from a custom or catalog budget) put no positive
  * number on the wire, so the effort default stands in for them.
  */
-function googleThinkingHeadroom(model: Model<Api>, effort: Effort, customBudgets?: ThinkingBudgets): number {
+function googleThinkingHeadroom(model: Model<Api>, effort: StandardEffort, customBudgets?: ThinkingBudgets): number {
 	const custom = customBudgets?.[effort];
 	if (custom !== undefined && custom > 0) return custom;
 	const catalog = model.thinking?.effortBudgets?.[effort];
@@ -1309,7 +1313,7 @@ function googleMaxOutputTokens(
 		: maxTokensWithThinkingBudget(baseMaxTokens, model.maxTokens, headroom);
 }
 
-const BEDROCK_CLAUDE_THINKING: Record<Effort, number> = {
+const BEDROCK_CLAUDE_THINKING: Record<StandardEffort, number> = {
 	minimal: 1024,
 	low: 2048,
 	medium: 8192,
@@ -1323,7 +1327,7 @@ function resolveBedrockThinkingBudget(
 	options?: SimpleStreamOptions,
 ): { budget: number; level: Effort } | null {
 	if (!options?.reasoning || !model.reasoning || options.disableReasoning || options.forceReasoningOff) return null;
-	const level = requireSupportedEffort(model, options.reasoning);
+	const level = standardEffort(requireSupportedEffort(model, options.reasoning));
 	const budget = options.thinkingBudgets?.[level] ?? BEDROCK_CLAUDE_THINKING[level];
 	return { budget, level };
 }
@@ -1407,7 +1411,22 @@ function resolveSupportedMappedReasoningEffort<TApi extends Api>(
 	return model.thinking?.efforts.includes(mappedEffort) ? mappedEffort : undefined;
 }
 
+/** Reject opt-in modes at transports and budget tables that accept only reasoning depths. */
+export function standardEffort(effort: Effort): StandardEffort;
+export function standardEffort(effort: Effort | undefined): StandardEffort | undefined;
+export function standardEffort(effort: Effort | undefined): StandardEffort | undefined {
+	if (effort === Effort.Persistent) throw new Error("Persistent reasoning requires a supported Codex model");
+	return effort;
+}
+
 function resolveOpenAiReasoningEffort<TApi extends Api>(
+	model: Model<TApi>,
+	options?: SimpleStreamOptions,
+): StandardEffort | undefined {
+	return standardEffort(resolveMappedReasoningEffort(model, options));
+}
+
+function resolveMappedReasoningEffort<TApi extends Api>(
 	model: Model<TApi>,
 	options?: SimpleStreamOptions,
 ): Effort | undefined {
@@ -1590,7 +1609,7 @@ function mapOptionsForApi<TApi extends Api>(
 				});
 			}
 
-			let thinkingBudget = options.thinkingBudgets?.[reasoning] ?? ANTHROPIC_THINKING[reasoning];
+			let thinkingBudget = options.thinkingBudgets?.[reasoning] ?? ANTHROPIC_THINKING[standardEffort(reasoning)];
 			if (thinkingBudget <= 0) {
 				return castApi<"anthropic-messages">({
 					...base,
@@ -1696,7 +1715,8 @@ function mapOptionsForApi<TApi extends Api>(
 				// branch: the provider gates thinking only on `reasoning`, and the
 				// budget path below must not inflate a capped request for thinking
 				// that was turned off.
-				reasoning: options?.disableReasoning || options?.forceReasoningOff ? undefined : options?.reasoning,
+				reasoning:
+					options?.disableReasoning || options?.forceReasoningOff ? undefined : standardEffort(options?.reasoning),
 				thinkingBudgets: options?.thinkingBudgets,
 				toolChoice: mapAnthropicToolChoice(options?.toolChoice),
 				thinkingDisplay: options?.hideThinkingSummary ? "omitted" : undefined,
@@ -1825,7 +1845,7 @@ function mapOptionsForApi<TApi extends Api>(
 		case "openai-codex-responses":
 			return castApi<"openai-codex-responses">({
 				...base,
-				reasoning: resolveOpenAiReasoningEffort(model, options),
+				reasoning: resolveMappedReasoningEffort(model, options),
 				toolChoice: mapOpenAiToolChoice(options?.toolChoice),
 				serviceTier: options?.serviceTier,
 				preferWebsockets: options?.preferWebsockets,
@@ -1854,7 +1874,7 @@ function mapOptionsForApi<TApi extends Api>(
 			}
 
 			const googleModel = model as Model<"google-generative-ai">;
-			const effort = requireSupportedEffort(googleModel, reasoning);
+			const effort = standardEffort(requireSupportedEffort(googleModel, reasoning));
 
 			// Gemini 3+ models use thinkingLevel exclusively instead of thinkingBudget.
 			// https://ai.google.dev/gemini-api/docs/thinking#set-budget
@@ -1920,7 +1940,7 @@ function mapOptionsForApi<TApi extends Api>(
 			}
 
 			const vertexModel = model as Model<"google-vertex">;
-			const effort = requireSupportedEffort(vertexModel, reasoning);
+			const effort = standardEffort(requireSupportedEffort(vertexModel, reasoning));
 			const geminiModel = vertexModel as unknown as Model<"google-generative-ai">;
 
 			if (geminiModel.thinking?.mode === "google-level") {
@@ -2053,7 +2073,8 @@ function mapOptionsForApi<TApi extends Api>(
 			return castApi<"apple-foundation-models">({
 				...base,
 				toolChoice: options?.toolChoice,
-				reasoning: options?.disableReasoning || options?.forceReasoningOff ? undefined : options?.reasoning,
+				reasoning:
+					options?.disableReasoning || options?.forceReasoningOff ? undefined : standardEffort(options?.reasoning),
 			});
 		case "devin-agent": {
 			const devinModel = model as Model<"devin-agent">;
@@ -2071,7 +2092,7 @@ function mapOptionsForApi<TApi extends Api>(
 			const agyModel = model as Model<"antigravity-acp">;
 			const reasoning =
 				options?.reasoning && !options.disableReasoning && !options.forceReasoningOff && agyModel.reasoning
-					? requireSupportedEffort(agyModel, options.reasoning)
+					? standardEffort(requireSupportedEffort(agyModel, options.reasoning))
 					: undefined;
 			return castApi<"antigravity-acp">({ ...base, cwd: options?.cwd, reasoning });
 		}

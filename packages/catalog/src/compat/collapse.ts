@@ -33,14 +33,14 @@
  * generator, and the model-manager merge point.
  */
 import { buildModel } from "../build";
-import { Effort, THINKING_EFFORTS } from "../effort";
+import { Effort, STANDARD_EFFORTS } from "../effort";
 import type { Api, Model, ModelSpec, Provider, ThinkingConfig } from "../types";
 import { resolveModelPolicy } from "./resolve";
 import { parseRevision, parseRevisionConstraint, type RevisionTerm, revisionSatisfies } from "./revision";
 import { collapseVariantId, collapseVocabulary, stripThinkingVariantSuffix } from "./taxonomy";
 import { type CompiledVariantFamily, REVISION_PLACEHOLDER } from "./types";
 
-const VARIANT_ROUTING_KEYS: readonly (Effort | "off")[] = ["off", ...THINKING_EFFORTS];
+const VARIANT_ROUTING_KEYS: readonly (Effort | "off")[] = ["off", ...STANDARD_EFFORTS];
 const DEFAULT_PAIR_EFFORTS: readonly Effort[] = [Effort.Minimal, Effort.Low, Effort.Medium, Effort.High];
 
 /**
@@ -465,7 +465,7 @@ function deriveCursorEffortFamilies<TSpec extends VariantSpecLike>(specs: readon
 				routes[member.tier] = member.spec.id;
 			}
 		}
-		const efforts = THINKING_EFFORTS.filter(effort => routes[effort] !== undefined);
+		const efforts = STANDARD_EFFORTS.filter(effort => routes[effort] !== undefined);
 		if (efforts.length === 0) continue;
 		const strippedName = first.spec.name
 			.replace(/\s+(extra-high|none|minimal|low|medium|high|xhigh|max)(\s+fast)?$/i, "")

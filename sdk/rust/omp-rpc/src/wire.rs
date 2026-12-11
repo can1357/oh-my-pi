@@ -2510,6 +2510,8 @@ pub enum Effort {
 	Xhigh,
 	#[serde(rename = "max")]
 	Max,
+	#[serde(rename = "persistent")]
+	Persistent,
 }
 
 impl Effort {
@@ -2522,6 +2524,7 @@ impl Effort {
 			Self::High => "high",
 			Self::Xhigh => "xhigh",
 			Self::Max => "max",
+			Self::Persistent => "persistent",
 		}
 	}
 }
@@ -2545,6 +2548,8 @@ pub enum ThinkingLevel {
 	Xhigh,
 	#[serde(rename = "max")]
 	Max,
+	#[serde(rename = "persistent")]
+	Persistent,
 }
 
 impl ThinkingLevel {
@@ -2559,6 +2564,7 @@ impl ThinkingLevel {
 			Self::High => "high",
 			Self::Xhigh => "xhigh",
 			Self::Max => "max",
+			Self::Persistent => "persistent",
 		}
 	}
 }
@@ -2584,6 +2590,8 @@ pub enum ConfiguredThinkingLevel {
 	Xhigh,
 	#[serde(rename = "max")]
 	Max,
+	#[serde(rename = "persistent")]
+	Persistent,
 }
 
 impl ConfiguredThinkingLevel {
@@ -2599,6 +2607,7 @@ impl ConfiguredThinkingLevel {
 			Self::High => "high",
 			Self::Xhigh => "xhigh",
 			Self::Max => "max",
+			Self::Persistent => "persistent",
 		}
 	}
 }
