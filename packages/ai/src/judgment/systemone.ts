@@ -30,6 +30,7 @@
  *   objects rather than assets, data URLs, or `image_url` parts. Box questions
  *   are not part of the API.
  */
+import { normalizeSubqSystemOneBaseUrl } from "@oh-my-pi/pi-catalog/discovery/subq";
 import { parseCloudflareCredential } from "@oh-my-pi/pi-catalog/wire/cloudflare";
 import { $env, isRecord } from "@oh-my-pi/pi-utils";
 import * as AIError from "../error";
@@ -299,13 +300,10 @@ export const naceWire: JudgmentWire = {
  * https://docs.subq.ai/endpoints/decisions-api
  */
 export const subqWire: JudgmentWire = {
-	...systemOneWire("/v1/systemone", baseUrl => {
-		// The provider-wide base URL override names the chat endpoint. A merged
-		// Snap row inherits that value, so post beside its `/v1` rather than
-		// nesting another `/v1/systemone` under it.
-		const normalized = baseUrl.replace(/\/+$/, "");
-		return normalized.endsWith("/v1") ? normalized.slice(0, -3) : normalized;
-	}),
+	// The provider-wide base URL override names the chat endpoint. A merged
+	// Snap row inherits that value, so post beside its `/v1` rather than
+	// nesting another `/v1/systemone` under it.
+	...systemOneWire("/v1/systemone", normalizeSubqSystemOneBaseUrl),
 	images: {
 		mimeTypes: ["image/png", "image/jpeg", "image/webp"],
 		maxCount: 16,

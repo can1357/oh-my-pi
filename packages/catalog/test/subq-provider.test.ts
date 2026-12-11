@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { rejectsRemoteImageUrls } from "@oh-my-pi/pi-catalog/compat/remote-image-urls";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
+import { resolveProviderModels } from "@oh-my-pi/pi-catalog/model-manager";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { resolveModelCacheProviderId, subqModelManagerOptions } from "@oh-my-pi/pi-catalog/provider-models";
 import type { ModelSpec } from "@oh-my-pi/pi-catalog/types";
@@ -74,6 +75,35 @@ describe("SubQ native provider", () => {
 			"https://proxy.example/subq",
 		);
 		expect(models.get("subq-snap-1.3")?.baseUrl).toBe("https://proxy.example/subq");
+	});
+
+	test("prunes authored judge rows the keyed roster omits", async () => {
+		const { fetch } = listFetch([{ id: "subq-savant-1.4" }]);
+		const options = subqModelManagerOptions({ apiKey: "subq-test-key", fetch });
+		const { models } = await resolveProviderModels({ ...options, cacheDbPath: ":memory:" }, "online");
+		expect(models.map(model => model.id)).toEqual(["subq-savant-1.4"]);
+	});
+
+	test("scopes the cache by the APIs the base URL override covers", () => {
+		const baseUrl = "https://proxy.example/subq/v1";
+		const wide = subqModelManagerOptions({ apiKey: "subq-test-key", baseUrl });
+		const chat = subqModelManagerOptions({
+			apiKey: "subq-test-key",
+			baseUrl,
+			baseUrlApis: ["openai-completions"],
+		});
+		const both = subqModelManagerOptions({
+			apiKey: "subq-test-key",
+			baseUrl,
+			baseUrlApis: ["openai-completions", "subq-systemone"],
+		});
+		const reversed = subqModelManagerOptions({
+			apiKey: "subq-test-key",
+			baseUrl,
+			baseUrlApis: ["subq-systemone", "openai-completions"],
+		});
+		expect(chat.cacheProviderId).not.toBe(wide.cacheProviderId);
+		expect(both.cacheProviderId).toBe(reversed.cacheProviderId);
 	});
 
 	test("keeps Snap rows on the authored root when the base URL is chat-scoped", async () => {

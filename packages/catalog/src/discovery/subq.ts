@@ -16,7 +16,8 @@ export function normalizeSubqBaseUrl(baseUrl?: string): string {
 
 /** The System One endpoint rooted beside the chat endpoint's `/v1`. */
 export function normalizeSubqSystemOneBaseUrl(baseUrl: string): string {
-	return baseUrl.endsWith("/v1") ? baseUrl.slice(0, -3) : baseUrl;
+	const normalized = baseUrl.replace(/\/+$/, "");
+	return normalized.endsWith("/v1") ? normalized.slice(0, -3) : normalized;
 }
 
 export interface SubqModelDiscoveryOptions {

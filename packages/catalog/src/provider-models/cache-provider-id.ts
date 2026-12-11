@@ -17,6 +17,8 @@ import { OTARI_US_BASE_URL } from "../wire/otari";
 export interface ModelCacheProviderIdOptions extends AccountScope {
 	apiKey?: string;
 	baseUrl?: string;
+	/** Provider-specific endpoint or API scope layered on top of the key and base URL. */
+	apiScope?: string;
 }
 
 const CREDENTIAL_SCOPED_MODEL_CACHE_PROVIDERS: Readonly<Record<string, true>> = {
@@ -242,7 +244,8 @@ export function resolveModelCacheProviderId(providerId: string, options: ModelCa
 		case "refuseless":
 		case "verda": {
 			const baseUrl = options.baseUrl ?? getDefaultModelDiscoveryBaseUrl(providerId)!;
-			const scope = `${options.apiKey ?? ""}\u0000${baseUrl}`;
+			const apiScope = options.apiScope === undefined ? "" : `\u0000${options.apiScope}`;
+			const scope = `${options.apiKey ?? ""}\u0000${baseUrl}${apiScope}`;
 			return `${providerId}:models-v1:${Bun.hash(scope).toString(36)}`;
 		}
 		case "singularityapi-dev":

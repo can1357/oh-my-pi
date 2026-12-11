@@ -485,17 +485,24 @@ export function subqModelManagerOptions(config: ModelManagerConfig = {}): ModelM
 	// A provider `baseUrl` scoped away from the System One API must not drag
 	// Snap judgments to a chat-only proxy; they keep the authored SubQ root.
 	const systemOneBaseUrl = normalizeSubqSystemOneBaseUrl(moves("subq-systemone") ? baseUrl : SUBQ_API_BASE_URL);
+	// Rows are rebased per API, so the cache namespace must distinguish a
+	// provider-wide proxy from one scoped to chat: both share a key and URL but
+	// resolve Snap rows to different hosts.
+	const apiScope = baseUrlApis === undefined ? undefined : [...baseUrlApis].sort().join(",");
 	const staticModels = seedModels<Api>("subq").map(model => ({
 		...model,
 		baseUrl: model.api === "subq-systemone" ? systemOneBaseUrl : (chatBaseUrl ?? model.baseUrl),
 	}));
 	return {
 		providerId: "subq",
-		cacheProviderId: resolveModelCacheProviderId("subq", { apiKey, baseUrl }),
+		cacheProviderId: resolveModelCacheProviderId("subq", { apiKey, baseUrl, apiScope }),
 		staticModels,
 		...(apiKey
 			? {
 					dynamicModelsAuthoritative: true,
+					// A keyed `/models` roster is authoritative for both families;
+					// unlike chat-only catalogs, omitted Snap judges must not survive.
+					pruneNonChatModelsWhenAuthoritative: true,
 					fetchDynamicModels: signal =>
 						fetchSubqModels({ apiKey, baseUrl: chatBaseUrl, systemOneBaseUrl, signal, fetch }),
 				}
