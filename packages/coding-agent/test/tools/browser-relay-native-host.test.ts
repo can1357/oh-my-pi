@@ -792,21 +792,21 @@ describe("native host link numbers", () => {
 		expect(tabIds).toEqual([1, 5]);
 	}, 20_000);
 
-	// Tab 1 alone: tab 2's removal, posted after the tab read, retires the tab the hello still lists.
+	// Tabs 1 and 5: tab 2's dropped removal retires the tab the hello still lists, and the bound event creates tab 5.
 	it("keeps a removal dropped at the bound before a chat link's hello", async () => {
 		const host = await startHost();
 		startChat(host);
 		await host.waitFor("linked");
 		for (let sent = 0; sent < 999; sent++) sendRelay(host, { t: "tabUpdated", tab: tabAt(1, "one") }, 1);
 		sendRelay(host, { t: "tabRemoved", tabId: 2 }, 1);
-		// The 1,001st event before the hello: the relay's bound of early events.
-		sendRelay(host, { t: "tabUpdated", tab: tabAt(1, "one") }, 1);
+		// The 1,001st event hits the bound and stays in the new buffer, so tab 5 must be created.
+		sendRelay(host, { t: "tabCreated", tab: tabAt(5, "five") }, 1);
 		const tabs = [tabAt(1, "one"), tabAt(2, "two")];
 		sendRelay(host, { ...HELLO, instanceId: "panel-browser", tabs, tabEventsBeforeSnapshot: 999 }, 1);
 		const tabIds = await chatTabIds(host);
 		rpc(host, "quit");
 		await host.done;
-		expect(tabIds).toEqual([1]);
+		expect(tabIds).toEqual([1, 5]);
 	}, 20_000);
 
 	it.each([{ mode: "lead" }, { mode: "follow" }])(
