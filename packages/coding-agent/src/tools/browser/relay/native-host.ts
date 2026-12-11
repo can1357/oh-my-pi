@@ -13,7 +13,7 @@
  * Chrome caps host→extension messages at 1 MiB, so long lines go out as `chunk` frames.
  */
 import * as fs from "node:fs/promises";
-import { errorMessage, isRecord, readLines } from "@oh-my-pi/pi-utils";
+import { errorMessage, isRecord, logger, readLines } from "@oh-my-pi/pi-utils";
 import { RpcFrameDecoder } from "../../../modes/rpc/rpc-frame";
 import { resolveCliEntryCmd } from "../../../subprocess/worker-client";
 import type { RelaySocket } from "./bridge";
@@ -283,7 +283,12 @@ export async function serveNativeHost(io: NativeHostIo): Promise<void> {
 		relinks: false,
 	};
 	try {
-		relay = startRelayServer({ port: 0, chatOnly: true, group: false });
+		relay = startRelayServer({
+			port: 0,
+			chatOnly: true,
+			group: false,
+			log: (message, data) => logger.debug(`browser relay: ${message}`, data),
+		});
 		relay.bridge.extConnected(socket, open.extensionId);
 		child = io.spawn(cwd, `http://127.0.0.1:${relay.port}`, open.resume);
 	} catch (error) {
