@@ -437,7 +437,12 @@ import {
 	cfgCompactionIdleThresholdTokens,
 	cfgCompactionIdleTimeoutSeconds,
 	cfgCompactionMethodOrder,
+	cfgCompactionModelThresholds,
+	cfgCompactionModelThresholdsEnabled,
+	cfgCompactionReserveTokens,
 	cfgCompactionSpotlightTargetTokens,
+	cfgCompactionThresholdPercent,
+	cfgCompactionThresholdTokens,
 } from "../session/context-settings";
 import { followTerminal, getThemeLoadError, onThemeChange, setSymbolPreset } from "../ui/theme/service";
 import {
@@ -549,6 +554,11 @@ const cfgLiveUiSettings = combine({
 	"composer.predictionAlternatives": cfgComposerPredictionAlternatives,
 	"compaction.enabled": cfgCompactionEnabled,
 	"compaction.methodOrder": cfgCompactionMethodOrder,
+	"compaction.thresholdPercent": cfgCompactionThresholdPercent,
+	"compaction.thresholdTokens": cfgCompactionThresholdTokens,
+	"compaction.reserveTokens": cfgCompactionReserveTokens,
+	"compaction.modelThresholds": cfgCompactionModelThresholds,
+	"compaction.modelThresholdsEnabled": cfgCompactionModelThresholdsEnabled,
 	"display.toolActivity": cfgDisplayToolActivity,
 	"display.shellVisualization": cfgDisplayShellVisualization,
 	"terminal.showImages": cfgTerminalShowImages,
@@ -3783,6 +3793,13 @@ export class InteractiveMode implements InteractiveModeContext {
 				"compaction.idleThresholdTokens",
 				"compaction.idleMethodOrder",
 				"compaction.spotlightTargetTokens",
+				// The model's own trigger lowers the idle threshold for a pending switch.
+				"compaction.enabled",
+				"compaction.thresholdPercent",
+				"compaction.thresholdTokens",
+				"compaction.reserveTokens",
+				"compaction.modelThresholds",
+				"compaction.modelThresholdsEnabled",
 			)
 		) {
 			this.syncComposerState();
