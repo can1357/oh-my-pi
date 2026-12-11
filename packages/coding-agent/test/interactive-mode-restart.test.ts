@@ -30,7 +30,7 @@ describe("InteractiveMode restart", () => {
 	beforeEach(async () => {
 		initTheme();
 		resetSettingsForTest();
-		tempDir = TempDir.createSync("@omp-restart-");
+		tempDir = TempDir.createSync("omp-restart-");
 		await Settings.init({ inMemory: true, cwd: tempDir.path() });
 		authStorage = await AuthStorage.create(path.join(tempDir.path(), "auth.db"));
 		originalProjectDir = getProjectDir();
@@ -149,12 +149,13 @@ describe("InteractiveMode restart", () => {
 	});
 
 	it("resumes a journal created in a flag-looking relative directory", async () => {
-		using relativeDir = TempDir.createSync("-omp-restart-");
+		using dir = TempDir.createSync(path.join(process.cwd(), "-omp-restart-"));
+		const relativeDir = path.basename(dir.path());
 		await sessionManager.close();
-		sessionManager = SessionManager.create(tempDir.path(), relativeDir.path());
+		sessionManager = SessionManager.create(tempDir.path(), relativeDir);
 		sessionManager.appendMessage({ role: "user", content: "saved request", timestamp: 1 });
 		const journal = await persist();
-		const parsed = await restart(["--model", "anthropic/claude-sonnet-4-5", `--session-dir=${relativeDir.path()}`]);
+		const parsed = await restart(["--model", "anthropic/claude-sonnet-4-5", `--session-dir=${relativeDir}`]);
 		await expectResumes(parsed, journal, [{ role: "user", content: "saved request", timestamp: 1 }]);
 	});
 
