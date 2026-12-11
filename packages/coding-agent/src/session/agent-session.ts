@@ -3291,6 +3291,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			toolRegistry: config.toolRegistry,
 			createVibeTools: config.createVibeTools,
 			createThinkTool: config.createThinkTool,
+			createVideoReadTool: config.createVideoReadTool,
 			builtInToolNames: config.builtInToolNames,
 			hasNativeTool: config.hasNativeTool,
 			mcpManagerToolNames: config.mcpManagerToolNames,
@@ -15832,6 +15833,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			await this.#tools.reconcileThinkTool();
 		} catch (error) {
 			logger.warn("think tool reconcile after model change failed", { error: String(error) });
+		}
+
+		try {
+			await this.#tools.reconcileVideoReadTool();
+		} catch (error) {
+			logger.warn("video_read tool reconcile after model change failed", { error: String(error) });
 		}
 	}
 
