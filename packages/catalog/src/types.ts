@@ -599,6 +599,8 @@ export interface OpenAICompat {
 	supportsReasoningParams?: boolean;
 	/** Capture and replay `reasoning_opaque` with its summary on chat completions. Default: false unless enabled by provider policy. */
 	reasoningOpaqueReplay?: boolean;
+	/** Treat `rt1.…` reasoning-field payloads as encrypted traces: hold them out of thinking text, store as redacted thinking, replay on the reasoning field. Default: false unless enabled by provider policy. */
+	encryptedReasoningTrace?: boolean;
 	/** Whether Responses requests may include `reasoning.summary`. Default: true except on known incompatible hosts. */
 	supportsReasoningSummary?: boolean;
 	/** Whether to chain OpenAI Responses turns using stored response ids. Unset uses the official-endpoint default; env and call options take precedence. */

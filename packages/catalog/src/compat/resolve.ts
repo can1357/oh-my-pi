@@ -548,6 +548,7 @@ function detectOpenAICompat(
 		trustExplicitThinkingOnly: undefined,
 		supportsReasoningParams: true,
 		reasoningOpaqueReplay: false,
+		encryptedReasoningTrace: false,
 		supportsSamplingParams: true,
 		samplingParameters: STANDARD_SAMPLING_PARAMETERS,
 		supportsPenaltyAndStopParams: !(isGrok && reasoningCapable),
