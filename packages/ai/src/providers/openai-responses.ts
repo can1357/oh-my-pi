@@ -6,6 +6,7 @@ import {
 	$flag,
 	cloneJsonTree,
 	extractHttpStatusFromError,
+	isRecord,
 	isUnexpectedSocketCloseMessage,
 	logger,
 	structuredCloneJSON,
@@ -231,7 +232,8 @@ export interface OpenAIResponsesOptions extends StreamOptions {
 	omitStainlessTimeoutHeader?: boolean;
 	/**
 	 * The conversation's kept prefix on an append-only model (`isAppendOnlyResponsesModel`): requests send its
-	 * fields, and each accepted request whose prefix differs is recorded. Ignored on other models.
+	 * fields, and each accepted request whose prefix differs is recorded. Ignored on other models, and by a request
+	 * whose tools carry MCP credentials or that forces a named tool on a host that cannot name one.
 	 */
 	openAIResponsesPrefix?: OpenAIResponsesPrefixStore;
 }
@@ -913,8 +915,8 @@ const streamOpenAIResponsesOnce = (
 				return fallbackKey;
 			};
 			const applyPayloadReplacement = async (requestParams: OpenAIResponsesSamplingParams) => {
-				// The hook gets copies of the kept fields, so an in-place edit cannot reach the record, and the
-				// request sends the kept fields whatever the hook returns.
+				// The hook gets copies of the kept fields, so an in-place edit cannot reach the record, and a request
+				// that keeps its prefix sends the kept fields and leading developer items whatever the hook returns.
 				const hookParams =
 					heldPrefix && options?.onPayload
 						? {
@@ -928,7 +930,16 @@ const streamOpenAIResponsesOnce = (
 				const payload =
 					replacementPayload !== undefined ? (replacementPayload as OpenAIResponsesSamplingParams) : hookParams;
 				applyReasoningEffortFallbackForRequest(payload);
-				if (heldPrefix) applyResponsesPrefixFields(payload, heldPrefix);
+				// Tools the hook gave MCP credentials keep this request from keeping its prefix (see `buildParams`); the
+				// effort change it planned waits for the next request that keeps it, which places the update itself.
+				if (carriesToolCredentials(payload.tools)) {
+					if (activePrefix) withoutPlannedEffortUpdate(payload, activePrefix.effort, heldPrefix?.effort);
+					activePrefix = undefined;
+				}
+				if (heldPrefix && activePrefix) {
+					applyResponsesPrefixFields(payload, heldPrefix);
+					restoreResponsesSystemPrompt(payload, heldPrefix.systemPrompt);
+				}
 				return payload;
 			};
 			// Rebuilt with each request so the table reflects the tools that
@@ -1157,7 +1168,14 @@ const streamOpenAIResponsesOnce = (
 								openaiStream = await primeResponsesWebSocketStream(timeResponsesStream(openaiStream));
 							}
 							if (prefixStore && activePrefix) {
-								recordAcceptedPrefix(prefixStore, activePrefix, chained.params, !recordedPrefix);
+								// Recorded at the stream's first event that accepts the request: a 200 can still reject it.
+								openaiStream = recordPrefixOnAcceptance(
+									openaiStream,
+									prefixStore,
+									activePrefix,
+									chained.params,
+									!recordedPrefix,
+								);
 							}
 							if (pendingReasoningEffortFallback) {
 								// Explicit-disable fallbacks (none -> lowest allowed) are
@@ -1799,6 +1817,9 @@ export function buildParams(
 	const appendOnly = isAppendOnlyResponsesModel(model);
 	const prefixStore = appendOnly ? options?.openAIResponsesPrefix : undefined;
 	const kept = prefixStore?.previous;
+	// A request keeps no prefix when its tools carry MCP credentials, which its record would persist, or when it must
+	// restrict its tools to a named function (below): it sends the fields it builds and records nothing.
+	let keepsPrefix = prefixStore !== undefined && !carriesToolCredentials(options?.extraBody?.tools);
 	// Thinking Off runs at the model's lowest effort there: `none` cannot ride a `configuration_update`, and the
 	// request-level reasoning cannot change.
 	const lowestEffort =
@@ -1967,12 +1988,11 @@ export function buildParams(
 					!model.compat.supportsNamedToolChoice
 				) {
 					// String-only hosts cannot receive the named object. Restrict the
-					// catalogue first so "required" still forces the requested tool; a
-					// conversation that keeps its declarations cannot restrict them.
-					if (!prefixStore) {
-						params.tools = params.tools.filter(tool => tool.type === "function" && tool.name === toolChoice.name);
-					}
+					// catalogue first so "required" still forces the requested tool.
+					params.tools = params.tools.filter(tool => tool.type === "function" && tool.name === toolChoice.name);
 					params.tool_choice = "required";
+					// Kept declarations cannot be restricted: this request keeps no prefix.
+					keepsPrefix = false;
 				} else {
 					params.tool_choice = toolChoice;
 				}
@@ -2017,7 +2037,9 @@ export function buildParams(
 		params.reasoning = { ...params.reasoning, mode: model.reasoningMode };
 	}
 	// A kept prefix carries its own effort plan; others keep theirs in the provider session state.
-	const effortControls = prefixStore ? planAppendOnlyEffort(model, params, messages, options, kept) : undefined;
+	const effortControls = prefixStore
+		? planAppendOnlyEffort(model, params, messages, options, kept, keepsPrefix)
+		: undefined;
 	if (!prefixStore) applyResponsesStableEffort(model, params, messages, options, providerSessionState);
 
 	if (model.compat.isVercelGatewayHost) {
@@ -2028,7 +2050,7 @@ export function buildParams(
 
 	applyOpenAIExtraBody(params, options?.extraBody);
 	let appendOnlyPrefix: OpenAIResponsesPrefix | undefined;
-	if (prefixStore) {
+	if (keepsPrefix) {
 		if (kept) applyResponsesPrefixFields(params, kept);
 		appendOnlyPrefix = {
 			systemPrompt: systemPrompts,
@@ -2104,7 +2126,8 @@ function minimizedResponsesEffort(
 /**
  * An append-only request's effort plan, from the kept state: the epoch's first request sets the baseline, and a
  * later change goes as a `configuration_update` at its input position, sent again by every later request. A
- * model without `configuration_update` keeps the first effort until the conversation compacts.
+ * model without `configuration_update` keeps the first effort until the conversation compacts. A request that keeps
+ * no prefix sends the kept updates but plans no new one: the next request that keeps it places the change.
  */
 function planAppendOnlyEffort(
 	model: Model<"openai-responses">,
@@ -2112,6 +2135,7 @@ function planAppendOnlyEffort(
 	input: ResponseInput,
 	options: OpenAIResponsesOptions | undefined,
 	kept: OpenAIResponsesPrefix | undefined,
+	keepsPrefix: boolean,
 ): OpenAIEffortControlState {
 	const state = kept?.effort
 		? structuredClone(kept.effort)
@@ -2124,7 +2148,11 @@ function planAppendOnlyEffort(
 		typeof requested === "string" &&
 		requested !== "none"
 	) {
-		planStableOpenAIEffort(state, input, requested, minimizedResponsesEffort(model, options), true);
+		if (keepsPrefix) {
+			planStableOpenAIEffort(state, input, requested, minimizedResponsesEffort(model, options), true);
+		} else {
+			planStableOpenAIEffort(state, input, state.currentEffort ?? requested, undefined, true);
+		}
 	}
 	return state;
 }
@@ -2138,7 +2166,9 @@ function applyResponsesPrefixFields(params: OpenAIResponsesSamplingParams, prefi
 
 /**
  * Reports an accepted request's prefix, as sent after any payload hook, unless the store already holds it. The
- * request that starts a record takes the effort it sent as the baseline later updates follow.
+ * request that starts a record takes the effort it sent as the baseline later updates follow. A full request
+ * whose hook removed or reordered its leading developer items reports nothing: they no longer stand for the
+ * system prompt blocks.
  */
 function recordAcceptedPrefix(
 	store: OpenAIResponsesPrefixStore,
@@ -2146,13 +2176,24 @@ function recordAcceptedPrefix(
 	sent: OpenAIResponsesSamplingParams,
 	startsRecord: boolean,
 ): void {
+	// A chained request sent the leading developer items with the response it continues.
+	const systemPrompt =
+		sent.previous_response_id == null ? sentSystemPrompt(sent.input, built.systemPrompt) : built.systemPrompt;
+	if (!systemPrompt) return;
 	const { tools, reasoning, text } = sent;
 	let effort = built.effort;
 	const sentEffort = reasoning && "effort" in reasoning ? reasoning.effort : undefined;
 	if (startsRecord && effort && typeof sentEffort === "string") {
 		effort = { ...effort, baseEffort: sentEffort, currentEffort: sentEffort };
 	}
-	const accepted: OpenAIResponsesPrefix = { ...built, tools, reasoning, textFormat: text?.format, effort };
+	const accepted: OpenAIResponsesPrefix = {
+		...built,
+		systemPrompt,
+		tools,
+		reasoning,
+		textFormat: text?.format,
+		effort,
+	};
 	const previous = store.previous;
 	const fields = (prefix: OpenAIResponsesPrefix) => [
 		prefix.systemPrompt,
@@ -2163,6 +2204,105 @@ function recordAcceptedPrefix(
 		prefix.effort,
 	];
 	if (!previous || !Bun.deepEquals(fields(previous), fields(accepted))) store.record(accepted);
+}
+
+/**
+ * `events`, recording the request's prefix once, at the first event, when that event does not reject the request
+ * (`error`, `response.failed`): an HTTP 200 stream can still refuse it there.
+ */
+async function* recordPrefixOnAcceptance(
+	events: AsyncIterable<ResponseStreamEvent>,
+	store: OpenAIResponsesPrefixStore,
+	built: OpenAIResponsesPrefix,
+	sent: OpenAIResponsesSamplingParams,
+	startsRecord: boolean,
+): AsyncGenerator<ResponseStreamEvent> {
+	let first = true;
+	for await (const event of events) {
+		if (first) {
+			first = false;
+			if (event.type !== "error" && event.type !== "response.failed") {
+				recordAcceptedPrefix(store, built, sent, startsRecord);
+			}
+		}
+		yield event;
+	}
+}
+
+/**
+ * Whether `tools` declares an MCP server with an `authorization` or `headers` value. A request that sends one keeps
+ * no prefix: its record would store the credential in the session and send it again after it rotates.
+ */
+function carriesToolCredentials(tools: unknown): boolean {
+	return (
+		Array.isArray(tools) &&
+		tools.some(tool => isRecord(tool) && tool.type === "mcp" && (tool.authorization != null || tool.headers != null))
+	);
+}
+
+/** The text of a system prompt block as `buildParams` sends it: a developer item with plain string content. */
+function systemPromptItemText(item: ResponseInput[number]): string | undefined {
+	return "role" in item && item.role === "developer" && "content" in item && typeof item.content === "string"
+		? item.content
+		: undefined;
+}
+
+/**
+ * The system prompt blocks a full request sent as its leading developer items; undefined when a payload hook
+ * removed or reordered the blocks of `built`, so the items no longer stand for them.
+ */
+function sentSystemPrompt(
+	input: OpenAIResponsesSamplingParams["input"],
+	built: readonly string[],
+): string[] | undefined {
+	const sent: string[] = [];
+	for (const item of Array.isArray(input) ? input : []) {
+		const text = systemPromptItemText(item);
+		if (text === undefined) break;
+		sent.push(text);
+	}
+	if (sent.length !== built.length) return undefined;
+	return sent.some((text, index) => text !== built[index] && built.includes(text)) ? undefined : sent;
+}
+
+/** Puts a kept system prompt back as a full request's leading developer items where a payload hook changed them. */
+function restoreResponsesSystemPrompt(params: OpenAIResponsesSamplingParams, systemPrompt: readonly string[]): void {
+	const input = params.input;
+	if (params.previous_response_id != null || !Array.isArray(input)) return;
+	let leading = 0;
+	while (leading < input.length && systemPromptItemText(input[leading]!) !== undefined) leading++;
+	if (
+		leading === systemPrompt.length &&
+		systemPrompt.every((text, index) => systemPromptItemText(input[index]!) === text)
+	) {
+		return;
+	}
+	params.input = [...systemPrompt.map(content => ({ role: "developer" as const, content })), ...input.slice(leading)];
+}
+
+/**
+ * Takes out the `configuration_update` item a request planned for an effort change (`planAppendOnlyEffort`) and sends
+ * the new effort at the request level instead, once the request turned out to keep no prefix. The next request that
+ * keeps it places the update at its own position; this one must not leave an earlier item that request lacks. The
+ * planned update is the transition `kept` lacks, at the latest position, so it is the request's last such item.
+ */
+function withoutPlannedEffortUpdate(
+	params: OpenAIResponsesSamplingParams,
+	planned: OpenAIEffortControlState | undefined,
+	kept: OpenAIEffortControlState | undefined,
+): void {
+	const update = planned?.transitions.find(
+		transition => !kept?.transitions.some(sent => sent.index === transition.index),
+	);
+	const input = params.input;
+	if (!update || !Array.isArray(input)) return;
+	const at = input.findLastIndex(item => item.type === "configuration_update");
+	if (at < 0) return;
+	params.input = input.toSpliced(at, 1);
+	const reasoning = params.reasoning;
+	if (!reasoning || !("effort" in reasoning)) return;
+	// Transitions hold wire efforts, planned from this request's own reasoning.
+	params.reasoning = { ...reasoning, effort: update.effort as ResponsesStableEffort };
 }
 
 /**

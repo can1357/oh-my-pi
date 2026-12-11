@@ -106,6 +106,29 @@ function detailsIn(
 	return modelKey === scope.modelKey && epoch === scope.epoch ? message.details : undefined;
 }
 
+/** `entry` as a kept-prefix record of compaction epoch `epoch`, when it is one. */
+function prefixRecordIn(entry: SessionEntry, epoch: string): PrefixRecord | undefined {
+	return entry.type === "custom" &&
+		entry.customType === OPENAI_RESPONSES_PREFIX_CUSTOM_TYPE &&
+		isPrefixRecord(entry.data) &&
+		entry.data.epoch === epoch
+		? entry.data
+		: undefined;
+}
+
+/**
+ * Whether the latest compaction epoch of `branch` keeps an append-only model's prefix, whichever model is active now:
+ * that prefix holds every item its requests sent, so a pass that rewrites one (a prune) breaks it.
+ */
+export function keepsAppendOnlyPrefix(branch: readonly SessionEntry[]): boolean {
+	const boundary = branch.findLastIndex(entry => entry.type === "compaction" || entry.type === "reset_boundary");
+	const epoch = boundary < 0 ? "" : branch[boundary].id;
+	for (let index = boundary + 1; index < branch.length; index++) {
+		if (prefixRecordIn(branch[index], epoch)) return true;
+	}
+	return false;
+}
+
 interface BranchScan {
 	branch: readonly SessionEntry[];
 	scanned: number;
@@ -132,13 +155,9 @@ export class AppendOnlyResponses {
 			if (entry.type === "compaction" || entry.type === "reset_boundary") {
 				scan.epoch = entry.id;
 				scan.records.clear();
-			} else if (
-				entry.type === "custom" &&
-				entry.customType === OPENAI_RESPONSES_PREFIX_CUSTOM_TYPE &&
-				isPrefixRecord(entry.data) &&
-				entry.data.epoch === scan.epoch
-			) {
-				scan.records.set(entry.data.modelKey, entry.data);
+			} else {
+				const record = prefixRecordIn(entry, scan.epoch);
+				if (record) scan.records.set(record.modelKey, record);
 			}
 		}
 		return scan;

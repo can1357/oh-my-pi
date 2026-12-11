@@ -38,6 +38,7 @@ import {
 	type AsideMessage,
 	type BeforeToolCallContext,
 	type BeforeToolCallResult,
+	lastContextMessage,
 	type QueuedMessagePreparation,
 	type QueuedMessageQueue,
 	resolveTelemetry,
@@ -2369,9 +2370,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				// Background deliveries queued meanwhile ride this turn instead of starting the next one.
 				delivery = this.yieldQueue.takeIdle();
 				const delivered = delivery.messages;
-				return this.agent.prompt(
-					delivered.length > 0 ? [...records, ...this.#withPreludeGuide(delivered)] : records,
-				);
+				// An append-only model reads what changed since its prompt was kept before the wake.
+				const start = this.#appendOnlyRunStart();
+				const prelude = delivered.length > 0 ? this.#withPreludeGuide(delivered) : [];
+				return this.agent.prompt(start.length + prelude.length > 0 ? [...start, ...records, ...prelude] : records);
 			})
 			.catch(error => {
 				// The loop commits its prompt messages as it starts: deliveries of a turn that never
@@ -3146,7 +3148,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				let turnError: unknown;
 				const inFlightEpoch = this.#beginInFlight();
 				try {
-					await this.agent.prompt(messages.length === 1 ? first : messages);
+					// An append-only model reads what changed since its prompt was kept before the delivery.
+					const run = [...this.#appendOnlyRunStart(), ...messages];
+					await this.agent.prompt(run.length === 1 ? first : run);
 				} catch (error) {
 					turnError = error;
 					throw error;
@@ -3233,9 +3237,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// Tool-surface changes a call made (an `o2ctl mcp` mount) reach the next model call, not the next prompt.
 			if (boundary === "work") {
 				queued.push(...this.#tools.takeStepNotices());
-				// A tool added during the run is declared before the next model call that may use it.
-				const added = this.#appendOnlyToolAddition();
-				if (added) queued.push(added);
+				// What changed in the prompt or tools of an append-only model reaches the next model call, also on a
+				// continuation that runs a reply's unanswered calls first.
+				queued.push(...this.#appendOnlyRunStart());
 			}
 			const thunks: AsideMessage[] = queued.map(entry => () => {
 				const message = typeof entry === "function" ? entry() : entry;
@@ -3263,6 +3267,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			}
 			return thunks;
 		});
+		// A continuation that starts with queued input reads what changed since the prompt was kept before that input.
+		this.agent.setQueuedRunPrelude(() => this.#appendOnlyRunStart());
 		this.getToolCommandEntries = config.getToolCommandEntries ?? (() => []);
 		const sessionToolsHost: SessionToolsHost = {
 			agent: this.agent,
@@ -6705,7 +6711,18 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			}
 			for (;;) {
 				try {
-					if (!this.agent.state.isStreaming) onStart?.();
+					if (!this.agent.state.isStreaming) {
+						onStart?.();
+						// A continuation that calls the model on its context as it stands first reads what changed since
+						// its prompt was kept. One that starts with queued input gets it from the agent's queued-run
+						// prelude, and one that first runs a reply's unanswered calls at the tool batch's work boundary.
+						if (
+							!request.options.queuedOnly &&
+							lastContextMessage(this.agent.state.messages)?.role !== "assistant"
+						) {
+							for (const message of this.#appendOnlyRunStart()) this.#appendCustomMessage(message);
+						}
+					}
 					await this.agent.continue(signal, request.options);
 					return { status: "completed" };
 				} catch (error) {
@@ -7472,10 +7489,21 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return this.#appendOnly.withoutEarlierEpochs(messages);
 	}
 
-	/** Tools the active append-only model's requests do not declare yet, as a hidden `additional-tools` message. */
-	#appendOnlyToolAddition(): CustomMessage | undefined {
+	/**
+	 * What an append-only model reads ahead of a run's own messages: the change from the prompt its requests keep to
+	 * the prompt this run uses, and the tools they do not declare yet, as hidden messages. A prompt, a wake, an idle
+	 * delivery, a continuation and each tool batch put them before the next model call, so a wake after a turn-only
+	 * override reads that it is gone.
+	 */
+	#appendOnlyRunStart(): CustomMessage[] {
+		const start: CustomMessage[] = [];
 		const model = this.model;
-		return model && this.#appendOnly.toolAddition(model, this.agent.normalizedTools(), this.messages);
+		if (!model) return start;
+		const change = this.#appendOnly.promptChange(model, this.agent.state.systemPrompt, this.messages);
+		if (change) start.push(change);
+		const added = this.#appendOnly.toolAddition(model, this.agent.normalizedTools(), this.messages);
+		if (added) start.push(added);
+		return start;
 	}
 
 	/**
@@ -8048,6 +8076,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#irc.flushPending();
 		this.yieldQueue.clear();
 		this.agent.setAsideMessageProvider(undefined);
+		this.agent.setQueuedRunPrelude(undefined);
 		this.agent.hasIrcInterrupts = undefined;
 		this.agent.hasBackgroundCompletions = undefined;
 		this.agent.hasQueuedAsides = undefined;
@@ -11693,13 +11722,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			const skillNotice = isUserQueuedMessage(message) ? this.#tools.takeSkillNotice() : undefined;
 			// An append-only model keeps reading the prompt and tools it was first sent: what changed since goes
 			// in before this turn, built from the prompt the turn runs with (the model may have changed above).
-			const turnModel = this.model;
-			const promptChange =
-				turnModel && this.#appendOnly.promptChange(turnModel, this.agent.state.systemPrompt, this.messages);
-			const toolAddition = this.#appendOnlyToolAddition();
+			const appendOnlyStart = this.#appendOnlyRunStart();
 			if (
-				promptChange ||
-				toolAddition ||
+				appendOnlyStart.length > 0 ||
 				toolCommandMountNotice ||
 				toolRosterNotice ||
 				evalPreludeNotice ||
@@ -11710,8 +11735,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				messages.splice(
 					toolCommandMountNoticeIndex,
 					0,
-					...(promptChange ? [promptChange] : []),
-					...(toolAddition ? [toolAddition] : []),
+					...appendOnlyStart,
 					...(toolCommandMountNotice ? [toolCommandMountNotice] : []),
 					...(toolRosterNotice ? [toolRosterNotice] : []),
 					...(evalPreludeNotice ? [evalPreludeNotice] : []),
@@ -12890,7 +12914,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				this.#workPoolYieldItems.length === 0
 					? this.#startTurnObservation(prepared.length > 1 ? prepared : [message])
 					: undefined;
-			const run = this.agent.prompt(prepared.length > 1 ? prepared : message);
+			// An append-only model reads what changed since its prompt was kept before the wake.
+			const runMessages = [...this.#appendOnlyRunStart(), ...prepared];
+			const run = this.agent.prompt(runMessages.length > 1 ? runMessages : message);
 			// No dispatch-live wake here: an agent-initiated turn has no
 			// client promptTurn, so steers parked on a dispatching CLIENT
 			// prompt must keep parking through it — waking on this claim

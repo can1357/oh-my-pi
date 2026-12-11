@@ -509,6 +509,7 @@ export class Agent {
 	#beforeModelCall?: AgentBeforeModelCall;
 	#additionalBeforeModelCalls = new Set<AgentBeforeModelCall>();
 	#asideMessageProvider?: (boundary: AsideBoundary) => AsideMessage[] | Promise<AsideMessage[]>;
+	#queuedRunPrelude?: () => AgentMessage[];
 	#telemetry?: AgentLoopConfig["telemetry"];
 	#appendOnlyContext?: AppendOnlyContextManager;
 	#beforeQueuedMessageDequeueHooks = new Set<(signal?: AbortSignal) => Promise<void> | void>();
@@ -1327,6 +1328,19 @@ export class Agent {
 		this.#asideMessageProvider = fn;
 	}
 
+	/**
+	 * Provide the messages a continuation puts ahead of the queued input it starts a run with: what the host must
+	 * tell the model before that input. Read after the queued batch is prepared, so it reflects the run's prompt.
+	 */
+	setQueuedRunPrelude(fn: (() => AgentMessage[]) | undefined): void {
+		this.#queuedRunPrelude = fn;
+	}
+
+	#withQueuedRunPrelude(queued: AgentMessage[]): AgentMessage[] {
+		const prelude = this.#queuedRunPrelude?.();
+		return prelude?.length ? [...prelude, ...queued] : queued;
+	}
+
 	emitExternalEvent(event: AgentEvent) {
 		switch (event.type) {
 			case "message_start":
@@ -1904,14 +1918,19 @@ export class Agent {
 				const queuedSteering = await this.#dequeueAfterHooks("steering", dequeueSignal);
 				if (this.#abortController !== continuationAbortController) return;
 				if (queuedSteering.length > 0) {
-					await this.#runLoop(queuedSteering, { skipInitialSteeringPoll: true }, signal, true);
+					await this.#runLoop(
+						this.#withQueuedRunPrelude(queuedSteering),
+						{ skipInitialSteeringPoll: true },
+						signal,
+						true,
+					);
 					return;
 				}
 
 				const queuedFollowUp = await this.#dequeueAfterHooks("followUp", dequeueSignal);
 				if (this.#abortController !== continuationAbortController) return;
 				if (queuedFollowUp.length > 0) {
-					await this.#runLoop(queuedFollowUp, undefined, signal, true);
+					await this.#runLoop(this.#withQueuedRunPrelude(queuedFollowUp), undefined, signal, true);
 					return;
 				}
 

@@ -5,6 +5,7 @@
 ### Added
 
 - `ThinkingLevel.Persistent` selects long-running reasoning on models that offer it.
+- Added `Agent.setQueuedRunPrelude()`: a host can put messages ahead of the queued input a continuation starts a run with ([#22578](https://github.com/can1357/oh-my-pi/pull/22578) by [@sjawhar](https://github.com/sjawhar))
 
 ## [19.5.1] - 2026-12-11
 
