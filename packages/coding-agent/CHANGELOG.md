@@ -95,6 +95,7 @@
 
 ### Fixed
 
+- In Tern, Esc Esc opens rewind at the bottom with the latest item selected, even if you tap Esc a third time in quick succession.
 - Rewind shows alternate branches even when a reminder or model change was recorded between turns.
 - The browser side panel honors the installing OMP instance’s `PI_CONFIG_DIR`, `PI_NATIVES_DIR`, and `XDG_*_HOME` paths even when the browser starts without your shell profile. This preserves existing logins and prevents duplicate native add-ons that macOS may block ([#22524](https://github.com/can1357/oh-my-pi/issues/22524)).
 - The model picker reports “pricing unknown” rather than “free” for Cursor models without a known rate ([#22528](https://github.com/can1357/oh-my-pi/issues/22528)).
