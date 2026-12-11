@@ -46,6 +46,27 @@ it("returns a short command inline without claiming any background work", async 
 	expect(manager.getAllJobs()).toEqual([]);
 });
 
+it('holds the result of a shell child left by a deliver: "idle" call, and delivers it now in a subagent', async () => {
+	const root = await new BashTool(session()).execute("held", { command: "sleep 30 &", deliver: "idle" });
+	const held = root.details?.backgroundJobs?.[0]?.id;
+	expect(held && manager.getJob(held)?.deliver).toBe("idle");
+
+	const sub = await new BashTool({ ...session(), taskDepth: 1 }).execute("sub", {
+		command: "sleep 30 &",
+		deliver: "idle",
+	});
+	const now = sub.details?.backgroundJobs?.[0]?.id;
+	expect(now && manager.getJob(now)).toMatchObject({ origin: "shellChild" });
+	expect(now && manager.getJob(now)?.deliver).toBeUndefined();
+});
+
+it('refuses deliver: "idle" on a named service', async () => {
+	const tool = new BashTool({ ...session(), settings: Settings.isolated({ "launch.enabled": true }) });
+	await expect(tool.execute("svc", { command: "sleep 30", name: "svc", deliver: "idle" })).rejects.toThrow(
+		"named service",
+	);
+});
+
 it("refuses an unbounded strict-scope command before any side effect", async () => {
 	const tool = new BashTool({ ...session(), strictJobScope: true });
 	await expect(tool.execute("unbounded", { command: "echo started > marker", timeout: 0 })).rejects.toThrow(

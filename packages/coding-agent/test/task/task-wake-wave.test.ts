@@ -28,10 +28,7 @@ describe("task wake waves", () => {
 		manager.registerDeliverySink("Main", jobId => {
 			delivered.push(jobId);
 		});
-		const session = taskSession(
-			{ "task.batch": true },
-			{ asyncJobManager: manager, getAgentId: () => "Main" },
-		);
+		const session = taskSession({ "task.batch": true }, { asyncJobManager: manager, getAgentId: () => "Main" });
 		const tool = await TaskTool.create(session);
 		for (const call of [params].flat()) await tool.execute("tc-wave", call);
 		const finish = async (id: string) => {
