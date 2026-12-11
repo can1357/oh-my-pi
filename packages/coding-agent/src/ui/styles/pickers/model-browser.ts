@@ -155,6 +155,10 @@ function modelRow(
 			? theme.style("accent", label)
 			: label;
 	const current = row.current ? ` ${theme.style("success", symbols.symbol("status.enabled"))}` : "";
+	// The session's fast tier for the model, with the statusline's icons.
+	const fast = row.fastTier
+		? ` ${theme.style("accent", symbols.icon(row.fastTier === "ultrafast" ? "rocket" : "fast"))}`
+		: "";
 	const over = row.overContext ? ` ${symbols.symbol("status.disabled")} context>${row.overContext}` : "";
 	const cells: string[] = [];
 	if (columns.intelligence > 0)
@@ -165,7 +169,7 @@ function modelRow(
 	if (columns.cost > 0) cells.push(theme.style("dim", padLeft(row.cost, columns.cost)));
 	const used = columnsWidth([columns.intelligence, columns.perf, columns.ctx, columns.cost]);
 	const available = Math.max(1, width - used - (cells.length > 0 ? 1 : 0));
-	const left = truncate(`${prefix}${provider}${name}${current}${over}`, available, symbols.ellipsis);
+	const left = truncate(`${prefix}${provider}${name}${current}${fast}${over}`, available, symbols.ellipsis);
 	const gap = " ".repeat(Math.max(0, available - visibleWidth(left)));
 	let line = cells.length > 0 ? `${left}${gap} ${cells.join("  ")}` : `${left}${gap}`;
 	if (row.overContext) {

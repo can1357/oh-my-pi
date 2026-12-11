@@ -20,17 +20,20 @@ export interface ModelTagDef {
 export type ModelTagsSettings = Record<string, ModelTagDef>;
 
 /**
- * One saved model preset (`modelPresets.<name>`): the role assignments and default thinking level
- * captured by `/modelpreset save` or the model hub, re-applied as a whole by `/modelpreset switch`.
+ * One saved model preset (`modelPresets.<name>`): the role assignments, per-role fast mode and default
+ * thinking level captured by `/modelpreset save` or the model hub, re-applied as a whole by `/modelpreset switch`.
  */
 export interface ModelPreset {
 	modelRoles: Record<string, string>;
 	/** `defaultThinkingLevel` at save time; absent in hand-written presets that leave it alone. */
 	defaultThinkingLevel?: SettingValueOf<typeof cfgDefaultThinkingLevel>;
+	/** `modelRoleFast` at save time; absent when no role had a preference (switching clears them). */
+	modelRoleFast?: Record<string, boolean>;
 }
 
 const EMPTY_STRING_ARRAY: string[] = [];
 const EMPTY_STRING_RECORD: Record<string, string> = {};
+const EMPTY_BOOLEAN_RECORD: Record<string, boolean> = {};
 const DEFAULT_CYCLE_ORDER: string[] = ["smol", "default", "slow"];
 const EMPTY_MODEL_TAGS_RECORD: ModelTagsSettings = {};
 const EMPTY_MODEL_PRESETS_RECORD: Record<string, ModelPreset> = {};
@@ -173,6 +176,11 @@ export const cfgModelRoleStorage = register({
 });
 
 export const cfgModelRoles = register({ id: "modelRoles", type: "record", default: EMPTY_STRING_RECORD });
+/**
+ * Per-role fast mode: a role-driven switch to a role set `true` selects its model family's `priority`
+ * tier, `false` clears a fast tier.
+ */
+export const cfgModelRoleFast = register({ id: "modelRoleFast", type: "record", default: EMPTY_BOOLEAN_RECORD });
 
 /** Total provider budget for one native judge candidate, including setup and retries. */
 export const cfgJudgmentAttemptTimeoutMs = register({

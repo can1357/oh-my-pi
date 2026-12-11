@@ -58,7 +58,7 @@ import {
 } from "./registry";
 // Registers every setting before any instance is read (definitions live next to their domains).
 import "./all-settings";
-import { cfgDisabledProviders, cfgModelRoles, cfgModelRoleStorage } from "./model-settings";
+import { cfgDisabledProviders, cfgModelRoleFast, cfgModelRoles, cfgModelRoleStorage } from "./model-settings";
 import { cfgShellPath } from "../exec/settings";
 import { isLightTheme } from "../ui/theme/service";
 
@@ -163,6 +163,7 @@ type ProjectSettingsDiscovery = {
 	/** Project-level settings items in discovery order, disabled providers' items included. */
 	items: SettingsCapabilityItem[];
 	nativeModelRoles: unknown;
+	nativeModelRoleFast: unknown;
 	fileSettings: RawSettings;
 	warningsSeen: Set<string>;
 };
@@ -317,18 +318,55 @@ function assertKnownSettingPaths(layer: RawSettings, prefix = ""): void {
 	}
 }
 
-/** `project` as it merges over the global layer: `null` (cleared) model roles fall back to global. */
-function projectLayerForMerge(project: RawSettings): RawSettings {
-	const projectRoles = getByPath(project, ["modelRoles"]);
-	if (!isRecord(projectRoles)) return project;
+/**
+ * A project `modelRoleFast` entry that masks the global preference: the role reads unset. A preset
+ * switch in project storage writes it for each role the preset omits.
+ */
+const MODEL_ROLE_FAST_UNSET = "unset";
 
-	let filteredRoles: Record<string, unknown> | undefined;
-	for (const role in projectRoles) {
-		if (!Object.hasOwn(projectRoles, role) || modelRoleValueFromUnknown(projectRoles[role]) !== undefined) continue;
-		filteredRoles ??= { ...projectRoles };
-		delete filteredRoles[role];
+/**
+ * `project` as it merges over the global layer: `null` (cleared) model roles and fast-mode
+ * preferences fall back to global; a {@link MODEL_ROLE_FAST_UNSET} fast-mode entry masks it.
+ */
+function projectLayerForMerge(project: RawSettings): RawSettings {
+	let result = project;
+	const projectRoles = getByPath(project, ["modelRoles"]);
+	if (isRecord(projectRoles)) {
+		let filteredRoles: Record<string, unknown> | undefined;
+		for (const role in projectRoles) {
+			if (!Object.hasOwn(projectRoles, role) || modelRoleValueFromUnknown(projectRoles[role]) !== undefined)
+				continue;
+			filteredRoles ??= { ...projectRoles };
+			delete filteredRoles[role];
+		}
+		if (filteredRoles) result = { ...result, modelRoles: filteredRoles };
 	}
-	return filteredRoles ? { ...project, modelRoles: filteredRoles } : project;
+	const projectFast = getByPath(project, ["modelRoleFast"]);
+	if (isRecord(projectFast)) {
+		let filteredFast: Record<string, unknown> | undefined;
+		for (const role in projectFast) {
+			if (!Object.hasOwn(projectFast, role)) continue;
+			const value = projectFast[role];
+			if (typeof value === "boolean" || value === MODEL_ROLE_FAST_UNSET) continue;
+			filteredFast ??= { ...projectFast };
+			delete filteredFast[role];
+		}
+		if (filteredFast) result = { ...result, modelRoleFast: filteredFast };
+	}
+	return result;
+}
+
+/**
+ * Writes process-wide runtime values captured before project edits back into `runtime`, an
+ * override-layer record: `undefined` deletes the key; `null` is an explicit tombstone and is
+ * restored as null, since deleting it would unmask the global/project default.
+ */
+function restoreRuntimeOverrides(runtime: unknown, originals: ReadonlyMap<string, unknown>): void {
+	if (!isRecord(runtime)) return;
+	for (const [role, original] of originals) {
+		if (original === undefined) delete runtime[role];
+		else runtime[role] = original;
+	}
 }
 
 /** One instance's own layers, lowest precedence first. */
@@ -373,6 +411,11 @@ export type SettingsMirrorWrite =
 	| { readonly op: "setProjectModelRole"; readonly role: string; readonly modelId: string }
 	| { readonly op: "clearProjectModelRole"; readonly role: string }
 	| { readonly op: "overrideModelRoles"; readonly roles: ReadOnlyDict<string> }
+	| { readonly op: "setModelRoleFast"; readonly role: string; readonly fast: boolean | undefined }
+	| { readonly op: "setProjectModelRoleFast"; readonly role: string; readonly fast: boolean }
+	| { readonly op: "clearProjectModelRoleFast"; readonly role: string }
+	| { readonly op: "unsetProjectModelRoleFast"; readonly role: string }
+	| { readonly op: "overrideModelRoleFast"; readonly fast: ReadOnlyDict<boolean | null> }
 	| {
 			readonly op: "overrideModelRolesWhole";
 			readonly roles: ReadOnlyDict<string | null>;
@@ -875,6 +918,8 @@ export class Settings {
 	#modified = new Map<string, readonly string[]>();
 	/** Individual project model roles modified during this session */
 	#modifiedProjectModelRoles = new Set<string>();
+	/** Individual project role fast-mode preferences modified during this session */
+	#modifiedProjectModelRoleFast = new Set<string>();
 	/** Individual global model roles modified during this session (for partial save) */
 	#modifiedGlobalModelRoles = new Set<string>();
 	/** On-disk generations and prior values observed before each pending global mutation, keyed like {@link #modified}. */
@@ -890,6 +935,8 @@ export class Settings {
 	 * when the role had no runtime override).
 	 */
 	#savedRuntimeModelRoleOverrides = new Map<string, string | null | undefined>();
+	/** {@link #savedRuntimeModelRoleOverrides} for `modelRoleFast`: a boolean, a `null` tombstone, or `undefined`. */
+	#savedRuntimeModelRoleFastOverrides = new Map<string, boolean | null | undefined>();
 	/**
 	 * Runtime model-role overrides seeded by {@link overrideModelRolesWhole} from an
 	 * untrusted source (a project config's preset): they route this process's session
@@ -1356,6 +1403,9 @@ export class Settings {
 		if (layer === "override" && setting === cfgModelRoles) {
 			this.#savedRuntimeModelRoleOverrides.clear();
 		}
+		if (layer === "override" && setting === cfgModelRoleFast) {
+			this.#savedRuntimeModelRoleFastOverrides.clear();
+		}
 		if (layer === "override") this.#softPins.delete(setting);
 		const prev = setting.get(this);
 		// Re-setting the persisted global value is a no-op for config.yml: staging it would still
@@ -1496,6 +1546,9 @@ export class Settings {
 		if (setting === cfgModelRoles) {
 			this.#savedRuntimeModelRoleOverrides.clear();
 			this.#untrustedRuntimeModelRoles.clear();
+		}
+		if (setting === cfgModelRoleFast) {
+			this.#savedRuntimeModelRoleFastOverrides.clear();
 		}
 		this.#softPins.delete(setting);
 		if (getByPath(this.#overrides, setting.segments) === undefined) return;
@@ -1694,7 +1747,7 @@ export class Settings {
 		if (this.#modified.size > 0 || this.#modifiedGlobalModelRoles.size > 0) {
 			await this.#chainSave();
 		}
-		if (this.#modifiedProjectModelRoles.size > 0) {
+		if (this.#modifiedProjectModelRoles.size > 0 || this.#modifiedProjectModelRoleFast.size > 0) {
 			await this.#saveProjectNow();
 		}
 	}
@@ -1973,7 +2026,9 @@ export class Settings {
 				global: this.#global,
 				configOverlay: this.#configOverlay,
 				overrides:
-					this.#savedRuntimeModelRoleOverrides.size === 0 ? this.#overrides : this.#buildOriginalOverrides(),
+					this.#savedRuntimeModelRoleOverrides.size === 0 && this.#savedRuntimeModelRoleFastOverrides.size === 0
+						? this.#overrides
+						: this.#buildOriginalOverrides(),
 			};
 			const project = read ? this.#resolveProjectRead(read, layers) : undefined;
 			const candidate: OwnLayers = { ...layers, project: project?.settings ?? this.#project };
@@ -1985,6 +2040,7 @@ export class Settings {
 			this.#overrides = candidate.overrides;
 			for (const setting of settledPins) this.#softPins.delete(setting);
 			this.#savedRuntimeModelRoleOverrides.clear();
+			this.#savedRuntimeModelRoleFastOverrides.clear();
 			if (project) {
 				this.#project = project.settings;
 				this.#commitProjectRead(project);
@@ -2191,27 +2247,20 @@ export class Settings {
 
 	/**
 	 * Produce a deep copy of `#overrides` with original process-wide model-role
-	 * overrides restored (temporarily replaced by project edits), for
-	 * {@link cloneForCwd} and {@link reloadForCwd}. All remaining captures are
+	 * and fast-mode overrides restored (temporarily replaced by project edits),
+	 * for {@link cloneForCwd} and {@link reloadForCwd}. All remaining captures are
 	 * valid because superseding operations (late `overrideModelRoles`,
 	 * global-mode `setModelRole`, whole-map `override`/`clearOverride`)
 	 * invalidate the affected captures at the point of supersession.
 	 * Does not mutate the current instance's `#overrides`.
 	 */
 	#buildOriginalOverrides(): RawSettings {
-		if (this.#savedRuntimeModelRoleOverrides.size === 0) {
+		if (this.#savedRuntimeModelRoleOverrides.size === 0 && this.#savedRuntimeModelRoleFastOverrides.size === 0) {
 			return structuredClone(this.#overrides);
 		}
 		const overrides = structuredClone(this.#overrides);
-		const runtimeRoles = getByPath(overrides, ["modelRoles"]);
-		if (!isRecord(runtimeRoles)) return overrides;
-		for (const [role, originalValue] of this.#savedRuntimeModelRoleOverrides) {
-			if (originalValue === undefined) {
-				delete runtimeRoles[role];
-			} else {
-				runtimeRoles[role] = originalValue;
-			}
-		}
+		restoreRuntimeOverrides(getByPath(overrides, ["modelRoles"]), this.#savedRuntimeModelRoleOverrides);
+		restoreRuntimeOverrides(getByPath(overrides, ["modelRoleFast"]), this.#savedRuntimeModelRoleFastOverrides);
 		return overrides;
 	}
 
@@ -2489,6 +2538,236 @@ export class Settings {
 		setByPath(this.#overrides, ["modelRoles"], { ...roles });
 		this.#rebuildMerged();
 		this.#fireIfChanged(cfgModelRoles, prev);
+	}
+
+	// Per-role fast mode (`modelRoleFast`), layered like `modelRoles`.
+
+	/** `role`'s boolean `modelRoleFast` entry on `layer`; anything else (a project `null` included) reads unset. */
+	#layerModelRoleFast(layer: RawSettings, role: string): boolean | undefined {
+		const fast = getByPath(layer, ["modelRoleFast"]);
+		if (!isRecord(fast) || !Object.hasOwn(fast, role)) return undefined;
+		const enabled = fast[role];
+		return typeof enabled === "boolean" ? enabled : undefined;
+	}
+
+	/** Runtime `modelRoleFast` override record for whole-map edits, keeping `null` tombstones. */
+	#runtimeModelRoleFastOverridesForEdit(): Record<string, boolean | null> {
+		const value = getByPath(this.#overrides, ["modelRoleFast"]);
+		const fast: Record<string, boolean | null> = {};
+		if (!isRecord(value)) return fast;
+		for (const role in value) {
+			if (!Object.hasOwn(value, role)) continue;
+			const enabled = value[role];
+			if (enabled === null || typeof enabled === "boolean") fast[role] = enabled;
+		}
+		return fast;
+	}
+
+	#setRuntimeModelRoleFastOverrides(next: Record<string, boolean | null>): void {
+		const prev = cfgModelRoleFast.get(this);
+		setByPath(this.#overrides, ["modelRoleFast"], next);
+		this.#rebuildMerged();
+		this.#fireIfChanged(cfgModelRoleFast, prev);
+	}
+
+	/** Whether `layer` owns `role`'s fast-mode preference (a value, a `null` tombstone or an unset marker). */
+	#modelRoleFastLayerOwns(layer: RawSettings, role: string): boolean {
+		const fast = getByPath(layer, ["modelRoleFast"]);
+		return isRecord(fast) && Object.hasOwn(fast, role);
+	}
+
+	/** Whether the runtime layer owns `role`'s fast-mode preference (a value or a `null` tombstone). */
+	#runtimeOwnsModelRoleFast(role: string): boolean {
+		return this.#modelRoleFastLayerOwns(this.#overrides, role);
+	}
+
+	/** Rewrites `role`'s runtime fast-mode override when the runtime layer owns it; `undefined` drops it. */
+	#updateRuntimeModelRoleFastOverride(role: string, fast: boolean | undefined): void {
+		if (!this.#runtimeOwnsModelRoleFast(role)) return;
+		const next = this.#runtimeModelRoleFastOverridesForEdit();
+		if (fast === undefined) delete next[role];
+		else next[role] = fast;
+		this.#setRuntimeModelRoleFastOverrides(next);
+	}
+
+	/** {@link #captureRuntimeModelRoleOverride} for `modelRoleFast`. */
+	#captureRuntimeModelRoleFastOverride(role: string): void {
+		if (this.#savedRuntimeModelRoleFastOverrides.has(role) || !this.#runtimeOwnsModelRoleFast(role)) return;
+		this.#savedRuntimeModelRoleFastOverrides.set(role, this.#runtimeModelRoleFastOverridesForEdit()[role]);
+	}
+
+	#setProjectModelRoleFastValue(role: string, fast: boolean | null | typeof MODEL_ROLE_FAST_UNSET): void {
+		const prev = cfgModelRoleFast.get(this);
+		const projectFast = getByPath(this.#project, ["modelRoleFast"]);
+		const current: Record<string, unknown> = isRecord(projectFast) ? { ...projectFast } : {};
+		current[role] = fast;
+		setByPath(this.#project, ["modelRoleFast"], current);
+		this.#modifiedProjectModelRoleFast.add(role);
+		this.#persistedMutationGeneration++;
+		this.#rebuildMerged();
+		this.#fireIfChanged(cfgModelRoleFast, prev);
+		this.#queueProjectSave();
+	}
+
+	/**
+	 * Set `role`'s fast-mode preference in the global layer; `undefined` clears it. A runtime
+	 * override for `role` follows the new value unless a project edit currently owns that slot,
+	 * as with {@link setModelRole}.
+	 */
+	setModelRoleFast(role: string, fast: boolean | undefined): void {
+		if (this.#mirror) return this.#forward(this.#mirror, { op: "setModelRoleFast", role, fast });
+		cfgModelRoleFast.setEntry(this, role, fast);
+		if (this.isProjectModelRoleFastRuntimeOverrideActive(role)) return;
+		this.#savedRuntimeModelRoleFastOverrides.delete(role);
+		this.#updateRuntimeModelRoleFastOverride(role, fast);
+	}
+
+	/**
+	 * Whether `role`'s runtime fast-mode slot holds the temporary project value installed by a
+	 * prior {@link setProjectModelRoleFast} (see {@link isProjectModelRoleRuntimeOverrideActive}).
+	 */
+	isProjectModelRoleFastRuntimeOverrideActive(role: string): boolean {
+		if (cfgModelRoleStorage.get(this) !== "project") return false;
+		if (!this.#savedRuntimeModelRoleFastOverrides.has(role)) return false;
+		return this.getProjectModelRoleFast(role) !== undefined;
+	}
+
+	/**
+	 * Set `role`'s fast-mode preference in the current project's layer. Like
+	 * {@link setProjectModelRole}, a runtime override is captured and replaced.
+	 */
+	setProjectModelRoleFast(role: string, fast: boolean): void {
+		if (this.#mirror) return this.#forward(this.#mirror, { op: "setProjectModelRoleFast", role, fast });
+		this.#setProjectModelRoleFastValue(role, fast);
+		this.#captureRuntimeModelRoleFastOverride(role);
+		this.#updateRuntimeModelRoleFastOverride(role, fast);
+	}
+
+	/** Clear `role`'s fast-mode preference from the current project's layer (it falls back to global). */
+	clearProjectModelRoleFast(role: string): void {
+		if (this.#mirror) return this.#forward(this.#mirror, { op: "clearProjectModelRoleFast", role });
+		this.#setProjectModelRoleFastValue(role, null);
+		this.#captureRuntimeModelRoleFastOverride(role);
+		this.#updateRuntimeModelRoleFastOverride(role, undefined);
+	}
+
+	/**
+	 * Mask `role`'s global fast-mode preference from the current project's layer with a
+	 * {@link MODEL_ROLE_FAST_UNSET} entry: the role reads unset here, where
+	 * {@link clearProjectModelRoleFast} falls back to global.
+	 */
+	unsetProjectModelRoleFast(role: string): void {
+		if (this.#mirror) return this.#forward(this.#mirror, { op: "unsetProjectModelRoleFast", role });
+		this.#setProjectModelRoleFastValue(role, MODEL_ROLE_FAST_UNSET);
+		this.#captureRuntimeModelRoleFastOverride(role);
+		this.#updateRuntimeModelRoleFastOverride(role, undefined);
+	}
+
+	/**
+	 * Override fast-mode preferences on the runtime layer (not persisted). `null` is an explicit
+	 * tombstone: it masks the persisted preference, so {@link getModelRoleFast} reads unset.
+	 */
+	overrideModelRoleFast(fast: ReadOnlyDict<boolean | null>): void {
+		if (this.#mirror) return this.#forward(this.#mirror, { op: "overrideModelRoleFast", fast: { ...fast } });
+		const next = this.#runtimeModelRoleFastOverridesForEdit();
+		for (const [role, enabled] of Object.entries(fast)) {
+			if (enabled === undefined) continue;
+			next[role] = enabled;
+			this.#savedRuntimeModelRoleFastOverrides.delete(role);
+		}
+		this.#setRuntimeModelRoleFastOverrides(next);
+	}
+
+	/**
+	 * {@link replaceModelRoles} for fast-mode preferences: the preset's map wins whole. In project
+	 * storage a role the preset omits but the global layer still sets is written as
+	 * {@link MODEL_ROLE_FAST_UNSET}, so it reads unset instead of inheriting the global preference.
+	 * Roles the persisted layers set count even while a runtime tombstone (a `--preset` launch) hides
+	 * them, so the replacement still reaches what later launches read.
+	 */
+	replaceModelRolesFast(fast: ReadOnlyDict<boolean>): void {
+		const project = cfgModelRoleStorage.get(this) === "project";
+		const roles = new Set([...Object.keys(this.getModelRolesFast()), ...Object.keys(fast)]);
+		for (const layer of [this.#global, this.#project]) {
+			const persisted = getByPath(layer, ["modelRoleFast"]);
+			if (isRecord(persisted)) for (const role of Object.keys(persisted)) roles.add(role);
+		}
+		for (const role of roles) {
+			const value = Object.hasOwn(fast, role) ? fast[role] : undefined;
+			if (project) {
+				if (value !== undefined) this.setProjectModelRoleFast(role, value);
+				else if (this.getGlobalModelRoleFast(role) !== undefined) this.unsetProjectModelRoleFast(role);
+				else if (this.getProjectModelRoleFast(role) !== undefined || this.#runtimeOwnsModelRoleFast(role)) {
+					this.clearProjectModelRoleFast(role);
+				}
+			} else if (
+				value !== undefined ||
+				this.getGlobalModelRoleFast(role) !== undefined ||
+				this.#runtimeOwnsModelRoleFast(role)
+			) {
+				this.setModelRoleFast(role, value);
+			}
+		}
+	}
+
+	/** `role`'s effective fast-mode preference; undefined when no layer sets one. */
+	getModelRoleFast(role: string): boolean | undefined {
+		const fast: unknown = cfgModelRoleFast.get(this);
+		if (!isRecord(fast) || !Object.hasOwn(fast, role)) return undefined;
+		const enabled = fast[role];
+		return typeof enabled === "boolean" ? enabled : undefined;
+	}
+
+	/**
+	 * The fast mode a role-driven switch to `role` applies: its own preference, else `false` once any role
+	 * has one (leaving a fast role slows down again); undefined when no role has a preference, so the
+	 * tier is left alone.
+	 */
+	getRoleSwitchFast(role: string): boolean | undefined {
+		const own = this.getModelRoleFast(role);
+		if (own !== undefined) return own;
+		const fast: unknown = cfgModelRoleFast.get(this);
+		if (!isRecord(fast)) return undefined;
+		for (const other in fast) {
+			if (Object.hasOwn(fast, other) && typeof fast[other] === "boolean") return false;
+		}
+		return undefined;
+	}
+
+	/** `role`'s fast-mode preference from only the global layer (an {@link overlay}'s own, else its parent's). */
+	getGlobalModelRoleFast(role: string): boolean | undefined {
+		return this.#layerModelRoleFast(this.#global, role) ?? this.#parent?.getGlobalModelRoleFast(role);
+	}
+
+	/** `role`'s fast-mode preference from only the current project layer (an {@link overlay}'s own, else its parent's). */
+	getProjectModelRoleFast(role: string): boolean | undefined {
+		return this.#layerModelRoleFast(this.#project, role) ?? this.#parent?.getProjectModelRoleFast(role);
+	}
+
+	/**
+	 * Layer that decides `role`'s fast-mode preference, by key presence in merge order (runtime →
+	 * config overlay → project → global → overlay parent), as {@link getModelRoleProvenance} does for
+	 * roles. A cleared (`null`) project entry falls through to global; an `unset` one owns the role.
+	 */
+	getModelRoleFastProvenance(role: string): SettingProvenance {
+		if (this.#runtimeOwnsModelRoleFast(role)) return "runtime";
+		if (this.#modelRoleFastLayerOwns(this.#configOverlay, role)) return "overlay";
+		if (this.#modelRoleFastLayerOwns(projectLayerForMerge(this.#project), role)) return "project";
+		if (this.#modelRoleFastLayerOwns(this.#global, role)) return "global";
+		return this.#parent?.getModelRoleFastProvenance(role) ?? "default";
+	}
+
+	/** Every effective fast-mode preference; a runtime `null` tombstone hides its role. */
+	getModelRolesFast(): Record<string, boolean> {
+		const fast: unknown = cfgModelRoleFast.get(this);
+		const normalized: Record<string, boolean> = {};
+		if (!isRecord(fast)) return normalized;
+		for (const role in fast) {
+			if (!Object.hasOwn(fast, role)) continue;
+			const enabled = fast[role];
+			if (typeof enabled === "boolean") normalized[role] = enabled;
+		}
+		return normalized;
 	}
 
 	// ─────────────────────────────────────────────────────────────────────────
@@ -2983,6 +3262,7 @@ export class Settings {
 			quarantineInvalid,
 			items: projectItems,
 			nativeModelRoles: getByPath(nativeProject, ["modelRoles"]),
+			nativeModelRoleFast: getByPath(nativeProject, ["modelRoleFast"]),
 			fileSettings: structuredClone(nativeProject),
 			warningsSeen,
 		};
@@ -2994,12 +3274,12 @@ export class Settings {
 	 * over `layers` with the merged project; the read itself runs without waiting for them.
 	 */
 	#resolveProjectRead(read: ProjectSettingsDiscovery, layers: Omit<OwnLayers, "project">): ProjectSettingsReadResult {
-		let project = this.#mergeProjectItems(read.items, read.nativeModelRoles);
+		let project = this.#mergeProjectItems(read.items, read);
 		const disabled = this.#disabledProviderIds({ ...layers, project: project.settings }, read.cwd);
 		if (read.items.some(item => disabled.has(item._source.provider))) {
 			const filtered = this.#mergeProjectItems(
 				read.items.filter(item => !disabled.has(item._source.provider)),
-				read.nativeModelRoles,
+				read,
 			);
 			const projectSwitch = getByPath(project.settings, cfgDisabledProviders.segments);
 			if (projectSwitch !== undefined) {
@@ -3033,10 +3313,10 @@ export class Settings {
 		};
 	}
 
-	/** Project-level settings `items` merged in discovery order, then the native project config's model roles. */
+	/** Project-level settings `items` merged in discovery order, then the native project config's model roles and fast-mode preferences. */
 	#mergeProjectItems(
 		items: readonly SettingsCapabilityItem[],
-		nativeModelRoles: unknown,
+		native: Pick<ProjectSettingsDiscovery, "nativeModelRoles" | "nativeModelRoleFast">,
 	): { settings: RawSettings; sourcePaths: string[]; shellPathSource: string | undefined } {
 		let settings: RawSettings = {};
 		const sourcePaths: string[] = [];
@@ -3048,7 +3328,10 @@ export class Settings {
 			sourcePaths.push(item.path);
 			if (Object.hasOwn(item.data, "shellPath")) shellPathSource = item.path;
 		}
-		if (nativeModelRoles !== undefined) settings = this.#deepMerge(settings, { modelRoles: nativeModelRoles });
+		if (native.nativeModelRoles !== undefined)
+			settings = this.#deepMerge(settings, { modelRoles: native.nativeModelRoles });
+		if (native.nativeModelRoleFast !== undefined)
+			settings = this.#deepMerge(settings, { modelRoleFast: native.nativeModelRoleFast });
 		return { settings, sourcePaths, shellPathSource };
 	}
 
@@ -4477,11 +4760,15 @@ export class Settings {
 		}
 	}
 
-	/** Re-applies every project model role still pending a save onto `target`, a project layer read from disk. */
+	/** Re-applies every project model role and fast-mode preference still pending a save onto `target`, a project layer read from disk. */
 	#applyPendingProjectWrites(target: RawSettings): void {
 		const liveRoles = getByPath(this.#project, ["modelRoles"]);
 		for (const role of this.#modifiedProjectModelRoles) {
 			setByPath(target, ["modelRoles", role], isRecord(liveRoles) ? liveRoles[role] : undefined);
+		}
+		const liveFast = getByPath(this.#project, ["modelRoleFast"]);
+		for (const role of this.#modifiedProjectModelRoleFast) {
+			setByPath(target, ["modelRoleFast", role], isRecord(liveFast) ? liveFast[role] : undefined);
 		}
 	}
 
@@ -4506,11 +4793,18 @@ export class Settings {
 	}
 
 	async #saveProjectNow(): Promise<void> {
-		if (this.#savesCancelled || !this.#persist || this.#modifiedProjectModelRoles.size === 0) return;
+		if (
+			this.#savesCancelled ||
+			!this.#persist ||
+			(this.#modifiedProjectModelRoles.size === 0 && this.#modifiedProjectModelRoleFast.size === 0)
+		)
+			return;
 
 		const projectConfigPath = path.join(getProjectAgentDir(this.#cwd), "config.yml");
 		const modifiedModelRoles = [...this.#modifiedProjectModelRoles];
+		const modifiedModelRoleFast = [...this.#modifiedProjectModelRoleFast];
 		this.#modifiedProjectModelRoles.clear();
+		this.#modifiedProjectModelRoleFast.clear();
 
 		try {
 			await fs.promises.mkdir(path.dirname(projectConfigPath), { recursive: true });
@@ -4525,6 +4819,11 @@ export class Settings {
 					const value = isRecord(projectRoles) ? projectRoles[role] : undefined;
 					setByPath(projectSettings, ["modelRoles", role], value);
 				}
+				const projectFast = getByPath(this.#project, ["modelRoleFast"]);
+				for (const role of modifiedModelRoleFast) {
+					const value = isRecord(projectFast) ? projectFast[role] : undefined;
+					setByPath(projectSettings, ["modelRoleFast", role], value);
+				}
 
 				const source = loaded.generation.kind === "content" ? loaded.generation.source : "";
 				await this.#writeYamlAtomically(writePath, reconcileYamlConfig(writePath, source, projectSettings));
@@ -4535,6 +4834,9 @@ export class Settings {
 		} catch (error) {
 			for (const role of modifiedModelRoles) {
 				this.#modifiedProjectModelRoles.add(role);
+			}
+			for (const role of modifiedModelRoleFast) {
+				this.#modifiedProjectModelRoleFast.add(role);
 			}
 			throw error;
 		}

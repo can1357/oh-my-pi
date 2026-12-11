@@ -25,6 +25,7 @@ import { cfgRetryUsageReservePolicy } from "@oh-my-pi/pi-coding-agent/session/se
 import { computerTurnInFlight, registerComputerController } from "@oh-my-pi/pi-coding-agent/tools/computer/supervisor";
 import { editVariantForModel } from "@oh-my-pi/pi-coding-agent/utils/edit-mode";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
+import { getRestorableSessionModels } from "@oh-my-pi/pi-coding-agent/session/session-context";
 import {
 	account,
 	applied,
@@ -702,6 +703,75 @@ describe("AgentSession retry fallback", () => {
 			{ type: "retry_fallback_succeeded", model: GPT4O, role: "default" },
 		]);
 	});
+
+	it("records the primary, not the serving fallback, in a /new transcript so resume restores the primary", async () => {
+		const { session, sessionManager } = h.fallback({
+			chains: [MINI],
+			respond: { [SONNET]: { throw: "overloaded_error: provider returned error 503" } },
+		});
+		await turn(session, "Recover on the fallback");
+		expect(sel(session.model!)).toBe(MINI);
+
+		for (const _ of [1, 2]) {
+			expect(await session.newSession()).toBe(true);
+			const restorable = getRestorableSessionModels(
+				sessionManager.buildSessionContext().models,
+				sessionManager.getLastModelChangeRole(),
+			);
+			expect(restorable).toEqual([SONNET]);
+			expect(sessionManager.getLastModelChangeRole()).toBe("default");
+		}
+	});
+
+	it("records the primary's pre-fallback thinking level, not the level the hop clamped to, in a /new transcript", async () => {
+		// As launch records them: the primary and its level, before the hop to a non-reasoning fallback.
+		const launched = SessionManager.inMemory();
+		launched.appendModelChange(SONNET);
+		launched.appendThinkingLevelChange(Effort.High);
+		const { session, sessionManager } = h.fallback({
+			chains: [MINI],
+			roles: { default: `${SONNET}:high` },
+			settings: COOLDOWN_REVERT,
+			session: { thinkingLevel: Effort.High, sessionManager: launched },
+			respond: { [SONNET]: [RATE_LIMITED] },
+		});
+		frozenClock();
+		await turn(session, "Rate limit hops to the fallback");
+		expect(sel(session.model!)).toBe(MINI);
+		expect(session.thinkingLevel).toBeUndefined();
+
+		// Quitting before the cooldown restore leaves only the fresh transcript for resume to read.
+		for (const _ of [1, 2]) {
+			expect(await session.newSession()).toBe(true);
+			expect(sel(session.model!)).toBe(MINI);
+			const context = sessionManager.buildSessionContext();
+			expect(getRestorableSessionModels(context.models, sessionManager.getLastModelChangeRole())).toEqual([SONNET]);
+			expect(context.configuredThinkingLevel).toBe(Effort.High);
+		}
+	});
+
+	it.each([
+		{ fast: false, expected: undefined },
+		{ fast: true, expected: "priority" },
+	])(
+		"seeds a /new transcript from the role's fast preference ($fast) on the carried primary's family, not the fallback's",
+		async ({ fast, expected }) => {
+			const { session, sessionManager } = h.fallback({
+				chains: [MINI],
+				settings: { modelRoleFast: { default: fast } },
+				session: { seedRoleFast: true },
+				respond: { [SONNET]: [RATE_LIMITED] },
+			});
+			if (!fast) expect(session.setFastMode(true)).toBe(true);
+			await turn(session, "Rate limit hops to the fallback");
+			expect(sel(session.model!)).toBe(MINI);
+
+			expect(await session.newSession()).toBe(true);
+			expect(sessionManager.buildSessionContext().serviceTier ?? {}).toEqual(
+				expected ? { anthropic: expected } : {},
+			);
+		},
+	);
 
 	it("retries a Codex quota failure on a background result without waiting for speculative handoff", async () => {
 		const codex = bundled("openai-codex/gpt-6.2-sol");

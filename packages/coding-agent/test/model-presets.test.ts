@@ -12,6 +12,7 @@ import {
 	formatModelPresetSwitch,
 	getModelPreset,
 	getModelPresetNames,
+	isCleanModelPresetSwitch,
 	type ModelPresetSwitchResult,
 	modelPresetSavedMessage,
 	modelPresetShadowOwner,
@@ -166,6 +167,65 @@ describe("model presets", () => {
 		expect(thinkingSpy).not.toHaveBeenCalled();
 		expect(session.model?.id).toBe("claude-opus-4-5");
 	});
+
+	it("in project storage, a preset without fast preferences masks a global one, across a reload", async () => {
+		const dir = TempDir.createSync("@pi-model-presets-fast-");
+		tempDirs.push(dir);
+		const projectDir = path.join(dir.path(), "project");
+		fs.mkdirSync(path.join(projectDir, ".omp"), { recursive: true });
+		fs.writeFileSync(path.join(projectDir, ".omp", "config.yml"), `modelRoles:\n  default: ${SONNET}\n`);
+		fs.writeFileSync(path.join(dir.path(), "config.yml"), "modelRoleFast:\n  default: true\n");
+		const load = () =>
+			Settings.loadIsolated({ cwd: projectDir, agentDir: dir.path(), overrides: { modelRoleStorage: "project" } });
+		const settings = await load();
+		expect(settings.getModelRoleFast("default")).toBe(true);
+
+		const { session, result } = await applyPreset(settings, { modelRoles: { default: SONNET } });
+		expect(result.kind).toBe("switched");
+		expect(settings.getModelRoleFast("default")).toBeUndefined();
+		expect(session.serviceTierByFamily.anthropic).toBeUndefined();
+
+		await settings.flush();
+		const reloaded = await load();
+		expect(reloaded.getGlobalModelRoleFast("default")).toBe(true);
+		expect(reloaded.getModelRoleFast("default")).toBeUndefined();
+		expect(reloaded.getModelRolesFast()).toEqual({});
+	});
+
+	it.each(["global", "project"] as const)(
+		"in %s storage, switching presets after a `--preset` launch replaces a fast preference the launch masked",
+		async storage => {
+			const dir = TempDir.createSync("@pi-model-presets-launch-fast-");
+			tempDirs.push(dir);
+			const projectDir = path.join(dir.path(), "project");
+			fs.mkdirSync(path.join(projectDir, ".omp"), { recursive: true });
+			fs.writeFileSync(
+				path.join(dir.path(), "config.yml"),
+				[
+					"modelRoleFast:",
+					"  default: true",
+					"modelPresets:",
+					"  launch:",
+					`    modelRoles: { default: ${SONNET} }`,
+					"  p:",
+					`    modelRoles: { default: ${SONNET} }`,
+					"",
+				].join("\n"),
+			);
+			const load = () =>
+				Settings.loadIsolated({ cwd: projectDir, agentDir: dir.path(), overrides: { modelRoleStorage: storage } });
+			const settings = await load();
+			// `--preset launch`: the preset omits `default`, so a runtime tombstone hides its global preference.
+			expect(applyModelPresetOverrides(settings, "launch").kind).toBe("applied");
+			expect(settings.getModelRoleFast("default")).toBeUndefined();
+
+			const { result } = await applyPreset(settings);
+			expect(result.kind).toBe("switched");
+			await settings.flush();
+			// A later launch without `--preset` reads the switched preset's map, not the global preference.
+			expect((await load()).getModelRoleFast("default")).toBeUndefined();
+		},
+	);
 
 	it("in project storage, replaces project-scoped roles instead of leaving stale ones", async () => {
 		const settings = await projectSettings({
@@ -430,6 +490,18 @@ describe("model presets", () => {
 		// The global `p`'s `smol` must not leak in, and the stale `slow` role is cleared.
 		expect({ ...settings.getModelRoles() }).toEqual({ default: OPUS });
 		expect(session.model?.id).toBe("claude-opus-4-5");
+	});
+
+	it("reports a fast-mode preference a higher layer still decides instead of claiming a clean switch", async () => {
+		const settings = await projectSettings({ overlay: "modelRoleFast:\n  default: false\n" });
+		const { result } = await applyPreset(settings, { modelRoles: { default: OPUS }, modelRoleFast: { default: true } });
+
+		const switched = expectSwitched(result);
+		expect(switched.shadowedFast).toEqual([{ role: "default", expected: true, actual: false, source: "overlay" }]);
+		expect(isCleanModelPresetSwitch(switched)).toBe(false);
+		expect(formatModelPresetSwitch("p", switched)).toEndWith(
+			"; still set elsewhere: default fast mode: off from --config file (preset: on)",
+		);
 	});
 
 	it("applies the preset's thinking level live and names the layer that still owns the setting", async () => {

@@ -56,6 +56,7 @@ import {
 	tieredPerf,
 	thinkingDotToken,
 } from "../../../modes/view-model/overlays/model-browser";
+import type { FastServiceTier } from "../../../config/service-tier";
 import { connectedProviderName } from "../../../modes/view-model/chrome/format";
 import { fuzzyHits, fuzzyRank } from "../../../utils/fuzzy";
 import type { ConfiguredThinkingLevel } from "../../../utils/render-utils";
@@ -124,8 +125,14 @@ interface PickerRowStore extends PickerRowKey {
 	until: number;
 	readonly held: Map<string, HeldRole[]>;
 	readonly tiers: TieredPerf;
-	/** Each row with the service tier its perf was looked up under and the session tokens it flags (0: none). */
-	readonly rows: Map<ModelBrowserItem, { row: TspPickerItem; tier: string | undefined; overContext: number }>;
+	/**
+	 * Each row with the service tier its perf was looked up under, the session tokens it flags
+	 * (0: none) and the fast tier it marks.
+	 */
+	readonly rows: Map<
+		ModelBrowserItem,
+		{ row: TspPickerItem; tier: string | undefined; overContext: number; fastTier: FastServiceTier | undefined }
+	>;
 }
 
 /**
@@ -205,6 +212,8 @@ export interface ModelRowView {
 	/** The context window the session exceeds (`4.1k`); undefined when it fits. */
 	readonly overContext?: string;
 	readonly intelligence?: number;
+	/** The fast tier the session runs the model at (the statusline's fast/rocket mark). */
+	readonly fastTier?: FastServiceTier;
 	/** Context window (`200k`); undefined when unknown. */
 	readonly ctx?: string;
 	readonly cost: string;
@@ -267,6 +276,8 @@ export interface ModelBrowserOptions {
 	readonly markOverContext?: boolean;
 	/** Host empty-state text (provider discovery status), with its indent. */
 	readonly emptyText?: () => string | undefined;
+	/** The fast tier the session runs `model` at: its rows carry a fast/ultrafast mark. */
+	readonly fastTier?: (model: Model) => FastServiceTier | undefined;
 }
 
 /** Keys the browser takes from the query field. */
@@ -293,6 +304,7 @@ export class ModelBrowserState {
 	readonly #focused = signal(true);
 	readonly #contextTokens: number;
 	readonly #emptyText: (() => string | undefined) | undefined;
+	readonly #fastTier: (model: Model) => FastServiceTier | undefined;
 	#affinity: SearchAffinity = { models: new Map(), providers: new Map() };
 	readonly #searchIndex?: ModelSearchIndex;
 	#ranker: { source: readonly BrowserRow[]; affinity: SearchAffinity; ranker: ModelItemRanker } | undefined;
@@ -321,6 +333,7 @@ export class ModelBrowserState {
 		const tokens = options.currentContextTokens ?? 0;
 		this.#contextTokens = Number.isFinite(tokens) && tokens > 0 ? Math.floor(tokens) : 0;
 		this.#emptyText = options.emptyText;
+		this.#fastTier = options.fastTier ?? (() => undefined);
 		this.#syncAffinity();
 	}
 
@@ -693,6 +706,7 @@ export class ModelBrowserState {
 	rowView(item: ModelBrowserItem): ModelRowView {
 		const model = item.model;
 		const window = model.contextWindow ?? 0;
+		const fastTier = this.#fastTier(model);
 		return {
 			selector: item.selector,
 			provider: item.provider,
@@ -702,6 +716,7 @@ export class ModelBrowserState {
 			current: item.selector === this.#current(),
 			...(this.isOverContext(item) ? { overContext: tokenCount(window) } : {}),
 			...(intelligenceOf(model) !== undefined ? { intelligence: intelligenceOf(model) } : {}),
+			...(fastTier ? { fastTier } : {}),
 			...(window > 0 ? { ctx: tokenCount(window) } : {}),
 			cost: formatCostPair(model),
 			perf: { tps: this.perfCell(item, "tps"), full: this.perfCell(item, "full") },
@@ -790,12 +805,17 @@ export class ModelBrowserState {
 		return store;
 	}
 
-	/** `item`'s row from `store`, built when missing or when the service tier picking its perf or its context flag moved. */
+	/**
+	 * `item`'s row from `store`, built when missing or when the service tier picking its perf, its
+	 * context flag or its fast-tier mark moved.
+	 */
 	#pickerItem(item: ModelBrowserItem, store: PickerRowStore): TspPickerItem {
 		const tier = store.tiers.has(item.selector) ? this.source.serviceTierFor?.(item.model) : undefined;
 		const overContext = this.isOverContext(item) ? this.#contextTokens : 0;
+		const fastTier = this.#fastTier(item.model);
 		const cached = store.rows.get(item);
-		if (cached && cached.tier === tier && cached.overContext === overContext) return cached.row;
+		if (cached && cached.tier === tier && cached.overContext === overContext && cached.fastTier === fastTier)
+			return cached.row;
 		const model = item.model;
 		store.until = Math.min(store.until, nextPriceChange(model));
 		const facts: Record<string, TspText | number> = {};
@@ -815,6 +835,7 @@ export class ModelBrowserState {
 				title: `Context ${tokenCount(this.#contextTokens)} exceeds this model's limit; picking it compacts first`,
 			});
 		}
+		if (fastTier) badges.push(fastTierBadge(fastTier));
 		if (model.isNew) badges.push({ text: "new", tone: "accent" });
 		if (model.isBeta) badges.push({ text: "beta", tone: "warning" });
 		if (isFreeModel(model)) badges.push({ text: "free", tone: "success" });
@@ -844,7 +865,7 @@ export class ModelBrowserState {
 			...(chips.length > 0 ? { chips } : {}),
 			...(title ? { title } : {}),
 		};
-		store.rows.set(item, { row, tier, overContext });
+		store.rows.set(item, { row, tier, overContext, fastTier });
 		return row;
 	}
 
@@ -1195,4 +1216,14 @@ export function thinkingGlyph(level: ConfiguredThinkingLevel, symbol: (key: stri
 	const levelSymbol = symbol(`thinking.${level === "auto" ? "autoPending" : level}`);
 	const space = levelSymbol.indexOf(" ");
 	return space < 0 ? levelSymbol : levelSymbol.slice(0, space);
+}
+
+/** The picker badge marking the fast tier the session runs a model at (browser and Roles rows). */
+export function fastTierBadge(tier: FastServiceTier): { text: string; tone: "accent"; title: string } {
+	const ultra = tier === "ultrafast";
+	return {
+		text: ultra ? "ultrafast" : "fast",
+		tone: "accent",
+		title: `${ultra ? "Ultrafast" : "Fast"} mode is on for this model this session`,
+	};
 }

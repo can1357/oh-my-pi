@@ -193,6 +193,16 @@ function replayWrite(target: Settings, write: SettingsMirrorWrite): void {
 			return target.setProjectModelRole(write.role, write.modelId);
 		case "clearProjectModelRole":
 			return target.clearProjectModelRole(write.role);
+		case "setModelRoleFast":
+			return target.setModelRoleFast(write.role, write.fast);
+		case "setProjectModelRoleFast":
+			return target.setProjectModelRoleFast(write.role, write.fast);
+		case "clearProjectModelRoleFast":
+			return target.clearProjectModelRoleFast(write.role);
+		case "unsetProjectModelRoleFast":
+			return target.unsetProjectModelRoleFast(write.role);
+		case "overrideModelRoleFast":
+			return target.overrideModelRoleFast(write.fast);
 		case "overrideModelRoles":
 			return target.overrideModelRoles(write.roles);
 		case "overrideModelRolesWhole":

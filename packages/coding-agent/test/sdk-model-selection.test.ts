@@ -784,6 +784,18 @@ describe("createAgentSession deferred model pattern resolution", () => {
 		expect(session.settings.getModelRole(role)).toBe(RUNTIME);
 		expect(cfgRetryFallbackChains.get(session.settings)[role]).toEqual([RUNTIME_FALLBACK]);
 		expect(modelFallbackMessage).toBeUndefined();
+		// Live retry lookup reads the recorded role: the pinned chain, not a deferred role alias's own.
+		expect(session.sessionManager.getLastModelChangeRole()).toBe(role);
+	});
+
+	test("a resumed branch keeps its recorded role under a deferred role alias with a pinned retry role", async () => {
+		const { session } = await deferred("task", {
+			settings: withRoles({ task: `${RUNTIME},${RUNTIME_FALLBACK}` }),
+			modelPatternFallbackRole: "subagent:deferred",
+			sessionManager: await openSaved([RUNTIME]),
+		});
+		expect(modelKey(session.model)).toBe(RUNTIME);
+		expect(session.sessionManager.getLastModelChangeRole()).toBe("default");
 	});
 
 	function mockUsage(primary: UsageState, others: UsageState = "healthy") {

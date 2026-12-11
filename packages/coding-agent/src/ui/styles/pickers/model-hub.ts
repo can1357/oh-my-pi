@@ -22,8 +22,11 @@ import {
 	type ModelHubState,
 	NAME_INPUT_HINT,
 	ROLE_TABS,
+	roleFastLabel,
+	roleFastStepLabel,
 	type SidebarEntry,
 	type StripState,
+	tierStepLabel,
 } from "../../overlays/pickers/model-hub-state";
 import { getConfiguredThinkingLevelMetadata } from "../../../thinking/levels";
 import { keyLabel } from "../../keys/hints";
@@ -231,9 +234,17 @@ function rolesView(theme: Theme, hub: ModelHubState, width: number, rows: number
 			tagStyled = theme.style("dim", tag);
 			value = theme.style("dim", assignment ? `auto → ${assignment.model.provider}/${assignment.model.id}` : "—");
 		}
+		// The session's fast tier for the role's model, with the statusline's icons.
+		const tier = assignment ? hub.fastTier(assignment.model) : undefined;
+		if (tier) value += ` ${theme.style("accent", theme.symbols.icon(tier === "ultrafast" ? "rocket" : "fast"))}`;
+		const fast = hub.roleFast(row.role);
 		// Quick-cycle stop (`↻ 2` = second stop of the ctrl+p cycle).
 		const stop = cycle.indexOf(row.role);
-		const right = [level, stop >= 0 ? theme.style("accent", `${symbol("icon.loop")} ${stop + 1}`) : ""]
+		const right = [
+			fast === undefined ? "" : theme.style(fast ? "success" : "dim", roleFastLabel(fast)),
+			level,
+			stop >= 0 ? theme.style("accent", `${symbol("icon.loop")} ${stop + 1}`) : "",
+		]
 			.filter(part => part.length > 0)
 			.join("  ");
 		let line = ` ${cursor} ${dot} ${tagStyled}  ${value}`;
@@ -360,7 +371,10 @@ export function footerHint(theme: Theme, hub: ModelHubState): string {
 				: assigning.kind === "fallbackKey"
 					? "pick the protected model"
 					: "assign";
-		return `${enter} ${pick} · ${browse}`;
+		const tierStep = hub.focus === "list" ? hub.serviceTierStep() : undefined;
+		const tier =
+			tierStep && hub.browser.query.length === 0 ? ` · F ${tierStepLabel(tierStep.tier).toLowerCase()}` : "";
+		return `${enter} ${pick}${tier} · ${browse}`;
 	}
 	const entry = hub.activeEntry();
 	if (entry.kind === "roles") {
@@ -381,9 +395,14 @@ export function footerHint(theme: Theme, hub: ModelHubState): string {
 		if (row?.kind === "newFallback")
 			return `${upDown} rows · ${enter} new model/provider fallback chain · ${left} providers`;
 		const thinking = row?.kind === "role" && hub.roleThinkingTarget(row.role) ? " · t thinking" : "";
+		const fast =
+			row?.kind === "role" && hub.canSetRoleFast(row.role)
+				? ` · F ${roleFastStepLabel(hub.roleFast(row.role)).toLowerCase()}`
+				: "";
 		const save = hub.callbacks.onSavePreset ? " · s save preset" : "";
 		const switchPreset = presets ? ` · ${keyLabels(theme, ["p", "shift+p"])} preset` : "";
-		return `${upDown} rows · ${enter} pick · f fallback · x clear${thinking}${compaction} · c cycle · [/] reorder · n new${save}${switchPreset}`;
+		const pick = `${enter} pick · f fallback${fast}`;
+		return `${upDown} rows · ${pick} · x clear${thinking}${compaction} · c cycle · [/] reorder · n new${save}${switchPreset}`;
 	}
 	if (entry.kind === "provider" && entry.locked)
 		return entry.oauth
@@ -392,7 +411,10 @@ export function footerHint(theme: Theme, hub: ModelHubState): string {
 	const refresh = entry.kind === "provider" ? ` · ${keyLabel(theme, "f5")} refresh` : "";
 	if (hub.focus === "scope")
 		return `${enterRight} models · ${upDown} providers · type to search · ${kind} kind${refresh} · ${cancel} close`;
-	return `${enter} assign roles · ${upDown} models · ${left} providers · type to search · ${kind} kind${refresh} · ${cancel} close`;
+	const tierStep = hub.serviceTierStep();
+	const tier = tierStep && hub.browser.query.length === 0 ? ` · F ${tierStepLabel(tierStep.tier).toLowerCase()}` : "";
+	const assign = `${enter} assign roles${tier}`;
+	return `${assign} · ${upDown} models · ${left} providers · type to search · ${kind} kind${refresh} · ${cancel} close`;
 }
 
 /** The open strip's footer row (and its chips' columns). */

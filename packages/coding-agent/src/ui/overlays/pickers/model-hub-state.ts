@@ -50,6 +50,7 @@ import type {
 import { AUTO_THINKING, getConfiguredThinkingLevelMetadata } from "../../../thinking/levels";
 import { END_SLICE, runSlicedWork, type SlicedWork } from "../../../utils/sliced-work";
 import type { ConfiguredThinkingLevel } from "../../../utils/render-utils";
+import { type FastServiceTier, type FastTierStep, nextFastServiceTier } from "../../../config/service-tier";
 import { hubGeometry } from "../../styles/pickers/hub-frame";
 import { editLine, type LineState } from "../settings/line-edit";
 import { glyph, ModelBrowserState, thinkingGlyph } from "./model-browser-state";
@@ -137,12 +138,15 @@ export type RolesAction =
 	| "compaction"
 	| "save"
 	| "nextPreset"
-	| "prevPreset";
+	| "prevPreset"
+	| "fast";
 
 /** Letter keys of the Roles view. */
 const ROLES_ACTION_KEYS: Readonly<Record<string, RolesAction>> = {
 	x: "clear",
 	f: "fallback",
+	// `f`'s shifted twin: the role's fast mode.
+	F: "fast",
 	c: "cycle",
 	"[": "earlier",
 	"]": "later",
@@ -208,6 +212,21 @@ export function resetProviderAutoRefreshGuard(): void {
 /** Whether the compaction field still holds the text its pending warning was raised for. */
 export function compactionConfirmPending(strip: Extract<StripState, { purpose: "compaction" }>): boolean {
 	return strip.confirm !== undefined && strip.confirm.value === strip.field.text;
+}
+
+/** What `F` does next on a role row whose `modelRoleFast` preference is `fast`: none → fast → standard → none. */
+export function roleFastStepLabel(fast: boolean | undefined): string {
+	return fast === undefined ? "Run fast" : fast ? "Run standard" : "Clear fast";
+}
+
+/** What `F` does next on a model row: the family tier it selects. */
+export function tierStepLabel(tier: FastServiceTier | undefined): string {
+	return tier === "ultrafast" ? "Ultrafast tier" : tier === "priority" ? "Fast tier" : "Standard tier";
+}
+
+/** A role's `modelRoleFast` preference as its row and preview show it. */
+export function roleFastLabel(fast: boolean): string {
+	return fast ? "role fast" : "role standard";
 }
 
 /** The printable text of a key, when it types one. */
@@ -291,6 +310,7 @@ export class ModelHubState {
 		this.browser = new ModelBrowserState(source, {
 			emptyText: () => this.emptyStateMessage(),
 			searchIndex: this.#searchIndex,
+			fastTier: model => this.fastTier(model),
 		});
 		this.browser.onActivate = item => this.#activateItem(item);
 		this.browser.onCancel = () => this.callbacks.onCancel();
@@ -569,6 +589,70 @@ export class ModelHubState {
 		if (row?.kind === "role") return this.#roles[row.role]?.model;
 		if (row?.kind === "fallback") return this.resolveFallbackEntry(row.role, row.chainIndex)?.item.model;
 		return undefined;
+	}
+
+	/** The fast tier a request to `model` realizes now, as the statusline marks it (the host's effective tier). */
+	fastTier(model: Model): FastServiceTier | undefined {
+		return this.source.fastTierFor?.(model);
+	}
+
+	/** Whether `F` on a model row steps its family's session tier (the host supplies and sets live tiers). */
+	takesTierToggle(): boolean {
+		return this.source.serviceTiers !== undefined && this.callbacks.onServiceTierChange !== undefined;
+	}
+
+	/** The selected model row's next fast-tier step (`F`); undefined when the host or the model takes none. */
+	serviceTierStep(): FastTierStep | undefined {
+		const model = this.browser.selected()?.model;
+		return model && this.takesTierToggle() ? nextFastServiceTier(model, this.source.serviceTiers) : undefined;
+	}
+
+	/** `role`'s effective `modelRoleFast` preference: what a switch to it applies, and what `F` steps. */
+	roleFast(role: string): boolean | undefined {
+		return this.source.getModelRoleFast?.(role);
+	}
+
+	/** Whether `F` sets `role`'s fast-mode preference: chat roles, when the host persists it. */
+	canSetRoleFast(role: string): boolean {
+		return (
+			this.callbacks.onRoleFastChange !== undefined &&
+			this.source.getModelRoleFast !== undefined &&
+			this.source.getRoleInfo(role).section === "chat"
+		);
+	}
+
+	/**
+	 * The Roles preview's Tier line: the session tier of `role`'s model family, then the role's
+	 * `modelRoleFast` preference when it sets one.
+	 */
+	roleTierText(role: string): string | undefined {
+		const parts: string[] = [];
+		const model = this.#roles[role]?.model;
+		if (model && this.source.serviceTiers) {
+			const tier = this.fastTier(model);
+			parts.push(`session ${tier === "ultrafast" ? "ultrafast" : tier === "priority" ? "fast" : "standard"}`);
+		}
+		const fast = this.roleFast(role);
+		if (fast !== undefined) parts.push(roleFastLabel(fast));
+		return parts.length > 0 ? parts.join(" · ") : undefined;
+	}
+
+	/** `F` on a model row: step its family's session tier (none → fast → ultrafast where offered → none). */
+	#cycleServiceTier(): void {
+		const model = this.browser.selected()?.model;
+		const step = this.serviceTierStep();
+		if (model && step) this.callbacks.onServiceTierChange?.(model, step.tier);
+	}
+
+	/** `F` on a role row: step its effective `modelRoleFast` preference, none → fast → standard → none. */
+	#cycleRoleFast(role: string): void {
+		if (!this.canSetRoleFast(role)) return;
+		const fast = this.roleFast(role);
+		this.callbacks.onRoleFastChange?.(
+			role,
+			fast === undefined ? true : fast ? false : undefined,
+			this.source.modelRoleStorage,
+		);
 	}
 
 	/** A fallback entry's model, explicit effort and routing; undefined for wildcards and unknown models. */
@@ -1647,6 +1731,12 @@ export class ModelHubState {
 			this.#focus = "list";
 			return;
 		}
+		// `F` (`f`'s shifted twin in the Roles view) steps the selected model's family tier; a live query,
+		// or a row without a tier step, takes it as text.
+		if (typed === "F" && this.#focus === "list" && this.browser.query.length === 0 && this.serviceTierStep()) {
+			this.#cycleServiceTier();
+			return;
+		}
 		const before = this.browser.query;
 		this.browser.handleKey(key);
 		if (typed !== undefined || this.browser.query !== before) this.#focus = "list";
@@ -1864,6 +1954,9 @@ export class ModelHubState {
 					else order.push(role);
 					this.#setCycleOrder(order);
 				}
+				return;
+			case "fast":
+				if (role) this.#cycleRoleFast(role);
 				return;
 			case "earlier":
 			case "later": {
@@ -2136,6 +2229,11 @@ export class ModelHubState {
 				this.browser.routePickerItem(selected, true);
 				return;
 			}
+			case "tier":
+				if (this.#strip || !this.isBrowserView(entry)) return;
+				this.#focus = "list";
+				this.#cycleServiceTier();
+				return;
 			case "refresh":
 				if (entry.kind === "provider" && !entry.locked)
 					this.#scheduleProviderRefresh(entry.providerId ?? "", { force: true });

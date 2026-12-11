@@ -2972,7 +2972,8 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 				if (!model) {
 					return error(id, "set_model", `Model not found: ${command.provider}/${command.modelId}`);
 				}
-				await session.setModel(model, command.role);
+				// A role-carrying switch (a quick-role pick) applies that role's fast-mode preference.
+				await session.setModel(model, command.role, { applyRoleFast: command.role !== undefined });
 				if (command.thinkingLevel !== undefined) session.setThinkingLevel(command.thinkingLevel);
 				return success(id, "set_model", model);
 			}

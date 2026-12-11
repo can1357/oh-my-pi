@@ -281,3 +281,59 @@ export function resolveAgentServiceTierOverride(
 	if (!family || !isServiceTierForFamily(family, tier)) return {};
 	return { [family]: tier };
 }
+
+/**
+ * The fast tier `tiers` realizes for `model` through its service-tier family, as the
+ * statusline marks it: `ultrafast` where the model offers it, `priority` where it takes effect.
+ */
+export function familyFastTier(model: Model, tiers: ServiceTierByFamily | undefined): FastServiceTier | undefined {
+	const family = serviceTierFamily(model);
+	const tier = family ? tiers?.[family] : undefined;
+	if (tier === "ultrafast") return shouldSendServiceTier(tier, model) ? tier : undefined;
+	return realizesPriorityServiceTier(tier, model) ? "priority" : undefined;
+}
+
+/** One `F` step on a model row: the family whose session tier changes and the tier it gets (`undefined` clears it). */
+export interface FastTierStep {
+	family: ServiceTierFamily;
+	tier: FastServiceTier | undefined;
+}
+
+/**
+ * One step of the /models hub's fast-tier toggle on `model`'s family: off → `priority` →
+ * `ultrafast` → off, skipping a tier `model` does not realize (Ultrafast is OpenAI-family only,
+ * where the model offers it). Undefined when `model` has no service-tier family or realizes
+ * neither fast tier.
+ */
+export function nextFastServiceTier(model: Model, tiers: ServiceTierByFamily | undefined): FastTierStep | undefined {
+	const family = serviceTierFamily(model);
+	if (!family) return undefined;
+	const steps: (FastServiceTier | undefined)[] = [undefined];
+	if (realizesPriorityServiceTier("priority", model)) steps.push("priority");
+	if (family === "openai" && shouldSendServiceTier("ultrafast", model)) steps.push("ultrafast");
+	if (steps.length === 1) return undefined;
+	const at = steps.indexOf(familyFastTier(model, tiers));
+	return { family, tier: steps[(at + 1) % steps.length] };
+}
+
+/**
+ * `tiers` after a role's `modelRoleFast` preference lands on `model`'s family: `true` selects
+ * `priority` (a fast tier already set stays when `model` can use it, so an `ultrafast` it does not
+ * offer gives way to `priority`; an OpenAI-family model that does not offer `priority` is left
+ * alone, as `/fast` refuses it), `false` clears `priority`/`ultrafast`. Returns `tiers` itself when
+ * nothing changes.
+ */
+export function withRoleFastTier(tiers: ServiceTierByFamily, model: Model, fast: boolean): ServiceTierByFamily {
+	const family = serviceTierFamily(model);
+	if (!family) return tiers;
+	const current = tiers[family];
+	if (!fast) {
+		if (current !== "priority" && current !== "ultrafast") return tiers;
+		const next = { ...tiers };
+		delete next[family];
+		return next;
+	}
+	if (current === "priority" || (current === "ultrafast" && shouldSendServiceTier(current, model))) return tiers;
+	if (family === "openai" && !shouldSendServiceTier("priority", model)) return tiers;
+	return { ...tiers, [family]: "priority" };
+}

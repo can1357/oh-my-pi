@@ -1281,6 +1281,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#fallbackChainValidationDeferred = false;
 
 	readonly #models: ModelControls;
+	/** Whether `/new` re-applies the session role's `modelRoleFast` preference ({@link AgentSessionConfig.seedRoleFast}). */
+	readonly #seedRoleFast: boolean;
+	/** Families an explicit tier option pins ({@link AgentSessionConfig.explicitServiceTierFamilies}). */
+	readonly #explicitServiceTierFamilies: readonly ServiceTierFamily[];
 	readonly #tools: SessionTools;
 	readonly #prewalk: PrewalkCoordinator;
 
@@ -2906,6 +2910,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			thinkingLevelCeiling: config.thinkingLevelCeiling,
 			serviceTierByFamily: config.serviceTierByFamily,
 		});
+		this.#seedRoleFast = config.seedRoleFast === true;
+		this.#explicitServiceTierFamilies = config.explicitServiceTierFamilies ?? [];
 
 		this.#promptTemplates = config.promptTemplates ?? [];
 		this.#slashCommands = config.slashCommands ?? [];
@@ -14428,6 +14434,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			await this.sessionManager.assertSessionIdAvailable(options.sessionId, options.sessionDir);
 		}
 		const previousSessionFile = this.sessionFile;
+		// The role the carried model was switched to (see the fresh transcript's model change below).
+		const newSessionRole = this.sessionManager.getLastModelChangeRole({ skipEphemeral: true }) ?? "default";
+		// A retry fallback still serving: the thinking level its hop applied is as ephemeral as the hop, so carry the
+		// level a resume of this transcript restores with the primary (the pre-fallback level, unless a later
+		// change superseded the hop's), not the hop's.
+		const fallbackThinking = this.#recovery.retryFallbackPrimary()
+			? this.sessionManager.buildSessionContext()
+			: undefined;
 
 		// Emit session_before_switch event with reason "new" (can be cancelled)
 		if (this.#extensionRunner?.hasHandlers("session_before_switch")) {
@@ -14528,8 +14542,30 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#queuedMessageDrainBlocked = false;
 			this.#usagePreflightReadyForNextModelCall = false;
 
-			this.sessionManager.appendThinkingLevelChange(this.thinkingLevel, this.configuredThinkingLevel());
-			this.sessionManager.appendServiceTierChange(this.#models.serviceTierEntry());
+			// The model carries into the fresh transcript, and with it the role it was switched to: record both,
+			// as launch records the initial model, so the next `/new`, a live role-fast edit, retry-role lookup,
+			// role cycling and a later resume read the same role instead of falling back to `default`. A retry
+			// fallback is still serving: record the primary it stands in for, which resume goes back to, with the
+			// thinking level captured above, while the live fallback keeps reverting by its own policy.
+			const fallbackPrimary = this.#recovery.retryFallbackPrimary();
+			const carriedModel = fallbackPrimary ?? this.model;
+			if (carriedModel)
+				this.sessionManager.appendModelChange(formatModelStringWithRouting(carriedModel), newSessionRole);
+			if (fallbackPrimary && fallbackThinking)
+				this.sessionManager.appendThinkingLevelChange(
+					fallbackThinking.thinkingLevel,
+					fallbackThinking.configuredThinkingLevel,
+				);
+			else this.sessionManager.appendThinkingLevelChange(this.thinkingLevel, this.configuredThinkingLevel());
+			// A fresh main-session transcript starts on its role's fast preference, as launch does, unless an
+			// explicit tier option pins the carried model's family. The preference goes to the carried model's
+			// family: a fallback still serving may run another family, which resume does not go back to.
+			const family = carriedModel ? serviceTierFamily(carriedModel) : undefined;
+			const seedRoleFast =
+				this.#seedRoleFast && family !== undefined && !this.#explicitServiceTierFamilies.includes(family);
+			if (!seedRoleFast || !this.#models.applyRoleFastMode(newSessionRole, carriedModel)) {
+				this.sessionManager.appendServiceTierChange(this.#models.serviceTierEntry());
+			}
 
 			this.#todo.resetCycle();
 			this.#scheduledPrompts.reload();
@@ -14928,6 +14964,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			selector?: string;
 			thinkingLevel?: ThinkingLevel;
 			persist?: boolean;
+			/** A role-driven switch: apply `role`'s `modelRoleFast` preference. */
+			applyRoleFast?: boolean;
 		},
 	): Promise<{ switched: boolean }> {
 		return this.#models.setModel(model, role, options);
@@ -15020,6 +15058,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return this.#models.configuredFastTier(model);
 	}
 
+	/** The fast tier a request to `model` realizes now, as the statusline marks it. */
+	realizedFastTier(model: Model): FastServiceTier | undefined {
+		return this.#models.realizedFastTier(model);
+	}
+
 	/** Effective wire service tier for a request to `model` under the live per-family tiers. */
 	effectiveServiceTier(model: Model): ServiceTier | undefined {
 		return this.#models.effectiveServiceTier(model);
@@ -15100,6 +15143,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** Toggles priority service for the active model family. */
 	toggleFastMode(): boolean {
 		return this.#models.toggleFastMode();
+	}
+
+	/** Applies `role`'s `modelRoleFast` preference to the active model family, as a role switch does. */
+	applyRoleFastMode(role: string): void {
+		this.#models.applyRoleFastMode(role);
+	}
+
+	/** Sets (or clears) the fast tier of `model`'s family, re-arming the tier for `model` as `/fast` does. */
+	setFamilyFastTier(model: Model, tier: FastServiceTier | undefined): void {
+		this.#models.setFamilyFastTier(model, tier);
 	}
 
 	/**

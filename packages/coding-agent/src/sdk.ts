@@ -40,7 +40,7 @@ import { prewarmModelConnection } from "@oh-my-pi/pi-ai/providers/connection-pre
 import { isOpenAICodexWebSocketPreferred } from "@oh-my-pi/pi-ai/providers/openai-codex-transport";
 import { withCredentialRedaction } from "@oh-my-pi/pi-ai/providers/transform-messages";
 import { sendsImageInputOnWire } from "@oh-my-pi/pi-ai/providers/vision-guard";
-import { serviceTierFamily } from "@oh-my-pi/pi-ai/types";
+import { SERVICE_TIER_FAMILIES, type ServiceTierFamily, serviceTierFamily } from "@oh-my-pi/pi-ai/types";
 import { syncOpenAIResponsesHistoryTexts } from "@oh-my-pi/pi-ai/utils";
 import { FALLBACK_DIALECT, preferredDialect } from "@oh-my-pi/pi-catalog/identity";
 import { $env, isInteractiveHost } from "@oh-my-pi/pi-utils/env";
@@ -103,6 +103,7 @@ import {
 	type ModelSpeed,
 	realizesServiceTierSetting,
 	serviceTierSettingToTier,
+	withRoleFastTier,
 } from "./config/service-tier";
 import { Settings } from "./config/settings";
 import type { CursorMcpResourceAdapter } from "./cursor";
@@ -772,6 +773,12 @@ export interface CreateAgentSessionOptions {
 	thinkingLevelCeiling?: ThinkingLevelCeiling;
 	/** OpenAI service-tier override for this session. `null` omits `service_tier`. */
 	openAIServiceTier?: ServiceTier | null;
+	/**
+	 * Start a new session on its role's `modelRoleFast` preference, as a switch to that role would.
+	 * Set for the CLI's main session (interactive, print, RPC, ACP); internal sessions that pick their
+	 * model from another role (commit, security scan, compress) leave it off and run on `tier.*`.
+	 */
+	seedRoleFast?: boolean;
 	/**
 	 * Speed from a `--model …:<speed>` suffix: sets the startup model's family tier (`std` clears it)
 	 * over the configured, resumed, and `openAIServiceTier` tiers. Ignored when the model cannot run it.
@@ -2556,6 +2563,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 	let modelFallbackMessage: string | undefined;
 	let initialRetryFallback: InitialRetryFallbackState | undefined;
 	let modelPatternRetryFallbackRole: string | undefined;
+	// The role a deferred `--model <role>` alias landed on (main.ts records only an alias it resolves itself).
+	let deferredModelRole: string | undefined;
 	let restoredSessionModelIndex = -1;
 	let restoredSessionThinkingLevel: ConfiguredThinkingLevel | undefined;
 	if (!hasExplicitModel && !model && sessionModelStrings.length > 0) {
@@ -3702,8 +3711,14 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				disabledProviders.size === 0
 					? modelRegistry.getAvailable()
 					: modelRegistry.getAvailable().filter(candidate => !disabledProviders.has(candidate.provider));
+			type DeferredModelPattern = {
+				pattern: string;
+				retryFallback: InitialRetryFallbackState | undefined;
+				/** The role a `--model <role>` alias expanded into this pattern. */
+				role?: string;
+			};
 			const expandedModelPatterns = deferredModelPatterns.flatMap(pattern =>
-				pattern.split(",").flatMap(selector => {
+				pattern.split(",").flatMap((selector): DeferredModelPattern[] => {
 					const trimmedSelector = selector.trim();
 					if (!trimmedSelector) return [];
 					const resolved = resolveCliModel({
@@ -3713,12 +3728,11 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 						preferences: matchPreferences,
 					});
 					if (resolved.configuredPatterns && resolved.configuredPatterns.length > 0) {
-						const primaryPatterns: Array<{
-							pattern: string;
-							retryFallback: InitialRetryFallbackState | undefined;
-						}> = resolved.configuredPatterns.map(pattern => ({
+						const role = resolved.configuredRole;
+						const primaryPatterns: DeferredModelPattern[] = resolved.configuredPatterns.map(pattern => ({
 							pattern,
 							retryFallback: undefined,
+							role,
 						}));
 						if (!resolved.configuredRole || !cfgRetryModelFallback.get(settings)) {
 							return primaryPatterns;
@@ -3757,7 +3771,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 							...primaryPatterns,
 							...findRetryFallbackCandidates(fallbackContext, chainKey, originalSelector, originalModel, {
 								allowMissingPrimary: true,
-							}).map(candidate => ({ pattern: candidate.raw, retryFallback })),
+							}).map(candidate => ({ pattern: candidate.raw, retryFallback, role })),
 						];
 					}
 					if (resolved.model) {
@@ -3785,7 +3799,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			let usageFallbackTriggered = false;
 			let usageFallbackReason: { from: string; reason: string } | undefined;
 			for (let patternIndex = 0; patternIndex < expandedModelPatterns.length; patternIndex += 1) {
-				const { pattern, retryFallback } = expandedModelPatterns[patternIndex];
+				const { pattern, retryFallback, role } = expandedModelPatterns[patternIndex];
 				const primary = parseModelPattern(pattern, resolutionModels, matchPreferences);
 				if (!primary.model || (retryFallback && !hasModelAuth(primary.model))) continue;
 				let hasUsageFallbackCandidate = false;
@@ -3929,6 +3943,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					}
 				}
 				model = selectedModel;
+				deferredModelRole = role;
 				initialRetryFallback =
 					retryFallback && usageFallbackTriggered ? { ...retryFallback, pinned: true } : retryFallback;
 				modelFallbackMessage = undefined;
@@ -5360,16 +5375,17 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		const configuredServiceTierByFamily =
 			resolvedServiceTierByFamily ??
 			(hasServiceTierEntry ? (existingSession.serviceTier ?? {}) : cfgTiers.get(settings));
-		const persistInitialServiceTier =
+		let persistInitialServiceTier =
 			options.openAIServiceTier !== undefined ||
 			resolvedServiceTierByFamily !== undefined ||
 			options.modelSpeed !== undefined;
-		const initialServiceTierByFamily = { ...configuredServiceTierByFamily };
+		let initialServiceTierByFamily = { ...configuredServiceTierByFamily };
 		if (options.openAIServiceTier === null) {
 			delete initialServiceTierByFamily.openai;
 		} else if (options.openAIServiceTier !== undefined) {
 			initialServiceTierByFamily.openai = options.openAIServiceTier;
 		}
+		let modelSpeedFamily: ServiceTierFamily | undefined;
 		if (options.modelSpeed && model) {
 			const family = serviceTierFamily(model);
 			const setting = MODEL_SPEED_TIERS[options.modelSpeed];
@@ -5377,11 +5393,43 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				const tier = serviceTierSettingToTier(setting);
 				if (tier) initialServiceTierByFamily[family] = tier;
 				else delete initialServiceTierByFamily[family];
+				modelSpeedFamily = family;
 			} else {
 				logger.warn("Startup model cannot run the requested speed; keeping its configured tier", {
 					model: formatModelString(model),
 					speed: options.modelSpeed,
 				});
+			}
+		}
+		// The families an explicit tier option pins: `--service-tier` (`openAIServiceTier`) sets only the
+		// OpenAI entry and a `--model …:<speed>` suffix the startup model's family, while a resolver
+		// supplies the whole map.
+		const pinnedServiceTierFamilies: ServiceTierFamily[] = [];
+		if (options.openAIServiceTier !== undefined) pinnedServiceTierFamilies.push("openai");
+		if (modelSpeedFamily && !pinnedServiceTierFamilies.includes(modelSpeedFamily)) {
+			pinnedServiceTierFamilies.push(modelSpeedFamily);
+		}
+		const explicitServiceTierFamilies: readonly ServiceTierFamily[] =
+			resolvedServiceTierByFamily !== undefined ? SERVICE_TIER_FAMILIES : pinnedServiceTierFamilies;
+		const modelTierFamily = model ? serviceTierFamily(model) : undefined;
+		// The role a `--model <role>` alias selected: resolved by the caller, or by the deferred pattern walk.
+		const aliasRole = options.modelRole ?? deferredModelRole;
+		// A new main session starts on its role's `modelRoleFast` preference, as a switch to that role
+		// would, recorded so a resume restores it; a resumed session keeps the tier its transcript (or
+		// the tier.* settings) gives it, and an explicit tier option for the model's family wins.
+		const startupRoleFast =
+			model &&
+			modelTierFamily &&
+			options.seedRoleFast &&
+			!hasExistingSession &&
+			!explicitServiceTierFamilies.includes(modelTierFamily)
+				? settings.getRoleSwitchFast(aliasRole ?? "default")
+				: undefined;
+		if (model && startupRoleFast !== undefined) {
+			const seeded = withRoleFastTier(initialServiceTierByFamily, model, startupRoleFast);
+			if (seeded !== initialServiceTierByFamily) {
+				initialServiceTierByFamily = seeded;
+				persistInitialServiceTier = true;
 			}
 		}
 
@@ -5696,7 +5744,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 
 		// The retry role follows the explicit default entry, as the task executor records it,
 		// so chain lookup prefers the role's chain while resume still restores this model as the default.
-		const retryRole = options.modelRole ?? modelPatternRetryFallbackRole;
+		// A pinned retry role a deferred pattern installed (`subagent:<id>`) outranks the role a deferred
+		// `--model <role>` alias landed on; that alias role is the one `/new` re-seeds the fast tier from.
+		const retryRole = options.modelRole ?? modelPatternRetryFallbackRole ?? deferredModelRole;
 		const recordInitialModelChange = (initialModel: string) => {
 			sessionManager.appendModelChange(initialModel);
 			if (retryRole && retryRole !== "default") sessionManager.appendModelChange(initialModel, retryRole);
@@ -5715,9 +5765,11 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					? existingSession
 					: sessionManager.buildSessionContext({ maxFrameDataBytes: frameBudget, model });
 			agent.replaceMessages(restored.messages);
-			// Only an explicit role alias re-owns a resumed branch; any other explicit model
-			// (subagent revival, SDK callers) keeps the role its history recorded.
-			if (model && options.modelRole) recordInitialModelChange(formatModelStringWithRouting(model));
+			// Only an explicit role alias re-owns a resumed branch (a deferred one too, unless a pinned retry
+			// role owns its chain); any other explicit model (subagent revival, SDK callers) keeps the role its
+			// history recorded.
+			const reownRole = options.modelRole ?? (modelPatternRetryFallbackRole ? undefined : deferredModelRole);
+			if (model && reownRole) recordInitialModelChange(formatModelStringWithRouting(model));
 			if (persistInitialServiceTier) {
 				sessionManager.appendServiceTierChange(
 					Object.keys(initialServiceTierByFamily).length > 0 ? initialServiceTierByFamily : null,
@@ -5972,6 +6024,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			awaitingAssignment: options.awaitingAssignment,
 			planYolo: options.planYolo,
 			serviceTierByFamily: initialServiceTierByFamily,
+			// Explicit tier options stay explicit for each `/new` transcript too, in the families they pin.
+			seedRoleFast: options.seedRoleFast === true,
+			explicitServiceTierFamilies,
 			sessionManager,
 			settings,
 			additionalExtensionPaths: options.additionalExtensionPaths,
