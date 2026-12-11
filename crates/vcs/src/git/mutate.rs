@@ -18,8 +18,8 @@ use super::{
 	filter::WorktreeFilter,
 	normalize_path,
 	open::{
-		load_index_at, load_index_or_empty, load_index_or_head, status_with_fresh_index,
-		status_with_index,
+		load_index_at, load_index_or_empty, load_index_or_head, lock_index, status_with_fresh_index,
+		status_with_index, write_index_to_lock,
 	},
 	read::literal_pathspec,
 };
@@ -139,6 +139,7 @@ impl GitRepo {
 	/// and distinct NFC/NFD files when precompose is off stay separate.
 	pub fn stage_files(&self, files: &[String]) -> Result<()> {
 		let repo = self.gix()?;
+		let lock = lock_index(&repo, None)?;
 		let mut index = load_index_or_head(&repo, "git add")?;
 		// Whole seconds since the epoch before any file is stat'ed (see
 		// `stage_one`).
@@ -213,9 +214,10 @@ impl GitRepo {
 			);
 		}
 		index.sort_entries();
-		index
-			.write(INDEX_WRITE)
-			.map_err(|err| Error::backend("git add", err))
+		write_index_to_lock(&index, lock, INDEX_WRITE, "git add")?
+			.commit()
+			.map_err(|err| Error::backend("git add", err.error))?;
+		Ok(())
 	}
 
 	/// Reset selected index entries to HEAD while preserving the worktree.
@@ -3592,6 +3594,26 @@ mod tests {
 		assert_ne!(stat("a").mtime, gix::index::entry::stat::Time::default(), "a records its mtime");
 		assert_eq!(stat("b"), gix::index::entry::Stat::default(), "a racy stat is not recorded");
 		assert_eq!(git(temp.path(), &["status", "--porcelain"]), "M  a");
+	}
+
+	#[test]
+	fn stage_files_waits_for_another_process_to_release_the_index_lock() {
+		// Regression: `git add` gave up at once on a held `index.lock` (an
+		// agent's `git status`), so AI staging left its new files unstaged.
+		let (temp, repo) = fixture();
+		fs::write(temp.path().join("new.txt"), "new\n").unwrap();
+		let lock = temp.path().join(".git/index.lock");
+		fs::write(&lock, b"").unwrap();
+		std::thread::scope(|scope| {
+			scope.spawn(|| {
+				std::thread::sleep(std::time::Duration::from_millis(150));
+				fs::remove_file(&lock).unwrap();
+			});
+			repo
+				.stage_files(&["new.txt".to_owned()])
+				.expect("stage once the lock is free");
+		});
+		assert_eq!(git(temp.path(), &["status", "--porcelain", "new.txt"]), "A  new.txt");
 	}
 
 	#[test]

@@ -319,8 +319,6 @@ describe("bash internal URLs outside the embedded shell", () => {
 			queueServiceNotify: () => {},
 			localProtocolOptions,
 			settings: Settings.isolated({
-				"async.enabled": false,
-				"bash.autoBackground.enabled": false,
 				"bashInterceptor.enabled": false,
 			}),
 			getClientBridge: () => undefined,

@@ -489,9 +489,13 @@ export interface ProviderResponseMetadata {
 }
 
 export interface RawSseEvent {
+	/** ID of the HTTP response that carried this frame, when the transport exposes it. */
+	requestId?: string;
 	event: string | null;
 	data: string;
 	raw: string[];
+	/** Set on a comment frame (an SSE keep-alive such as `: keep-alive`): its text; `event` is null, `data` empty. */
+	comment?: string;
 }
 
 /** Lifecycle fields shared by every Codex compaction implementation. */
@@ -603,12 +607,11 @@ export interface StreamOptions {
 	 */
 	omitDemotedReasoning?: boolean;
 	/**
-	 * On models whose classifier refuses quoted reasoning (Claude), move the
-	 * structured items of other models' reasoning (code blocks, technical notes)
-	 * into the following tool result instead of leaving that reasoning out.
-	 * {@link omitDemotedReasoning} wins.
+	 * Save each refused request, with the reply streamed before the refusal, to
+	 * the rejected-request dumps (`~/.omp/logs/http-400-requests/`). Also attach
+	 * the payload-free refusalTimeline to that reply. Anthropic Messages only.
 	 */
-	relocateDemotedReasoning?: boolean;
+	dumpRefusals?: boolean;
 	/**
 	 * Anthropic on-demand compaction (`compact-2026-09-04` beta). Sends a
 	 * top-level `compaction: { type: "summarize", instructions? }` request; the
@@ -1507,6 +1510,41 @@ export interface ContextSnapshot {
 	lastMessageTimestamp?: number;
 }
 
+/** A received Anthropic frame or SDK event. Only structural metadata is retained. */
+export interface RefusalStreamEvent {
+	/** Monotonic milliseconds from the request start specified by the timeline's clock. */
+	elapsedMs: number;
+	event: string;
+	index?: number;
+	blockType?: string;
+	deltaType?: string;
+	/** UTF-16 code units in the observed primary block-start or delta string; zero is meaningful. */
+	chars?: number;
+	toolName?: string;
+	toolId?: string;
+	messageId?: string;
+	stopReason?: string;
+	category?: string;
+	inputTokens?: number;
+	cacheReadTokens?: number;
+	cacheWriteTokens?: number;
+	outputTokens?: number;
+	reasoningTokens?: number;
+	replayed?: boolean;
+	incomplete?: boolean;
+}
+
+/** Payload-free arrival log of the physical response that refused an opt-in Anthropic request. */
+export interface RefusalTimeline {
+	/** SSE decoder dispatch versus an already-decoded transport iterator (not reconstructed SSE). */
+	readonly source: "sse" | "sdk";
+	/** Dispatch of the returned response's fetch, or messages.create for an opaque transport. */
+	readonly clock: "fetch" | "client";
+	/** Epoch milliseconds at this response's clock origin (performance.timeOrigin + monotonic start). */
+	readonly startedAt: number;
+	readonly events: readonly RefusalStreamEvent[];
+}
+
 export interface AssistantMessage {
 	role: "assistant";
 	content: (
@@ -1528,6 +1566,8 @@ export interface AssistantMessage {
 	responseId?: string; // Provider-specific response/message identifier when the upstream API exposes one
 	/** Provider request id (Anthropic's `request-id` response header); provider support asks for it when a request is refused or fails. */
 	requestId?: string;
+	/** Payload-free stream observations of this refused response; present only with dumpRefusals. */
+	refusalTimeline?: RefusalTimeline;
 	/**
 	 * Name of the upstream provider an aggregator routed this request to, as
 	 * reported in the response (e.g. OpenRouter's top-level `provider` field:
@@ -1585,6 +1625,11 @@ export interface AssistantMessage {
 	 */
 	errorFromAgentLoop?: boolean;
 	/**
+	 * True when the run threw this error and nothing marks it as a provider failure (no HTTP status,
+	 * no error kind): a bug, hook, or gate in the harness, not a failed request. The agent logs its stack.
+	 */
+	errorInternal?: boolean;
+	/**
 	 * Stable identifiers for request features the provider silently dropped
 	 * during this turn (e.g. `"priority"`). Set when a server-side rejection
 	 * triggered an in-provider fallback retry that succeeded without the
@@ -1614,8 +1659,8 @@ export interface AssistantMessage {
 	providerRetries?: ProviderRetry[];
 	/**
 	 * Longest silence of the stream (ms): the widest gap between data frames after the
-	 * first, or from the last one to the end. Stamped by the session at message_end,
-	 * only when it reached the session's notice threshold.
+	 * first, or from the last one (the response headers, when no frame came) to the end.
+	 * Stamped by the session at message_end, only when it reached the session's notice threshold.
 	 */
 	longestSilenceMs?: number;
 }
@@ -1631,6 +1676,12 @@ export interface ToolResultMessage<TDetails = unknown> {
 	attribution?: MessageAttribution;
 	/** Timestamp when output was pruned (ms since epoch). Undefined if unpruned. */
 	prunedAt?: number;
+	/**
+	 * Timestamp when this tool result and its paired toolCall block were collapsed
+	 * out of LLM context together (ms since epoch). Persisted for transcript display,
+	 * omitted from provider requests and token counts.
+	 */
+	collapsedAt?: number;
 	/** Provider-native metadata required to faithfully replay this result. */
 	providerMetadata?: ToolResultProviderMetadata;
 	/**

@@ -468,7 +468,6 @@ function streamMessagesWire(a: Attempt, inner: Model<"anthropic-messages">): Ass
 		omitClaudeCodeAppHeaders: true,
 		anthropicPrefixMismatchBehavior: options?.anthropicPrefixMismatchBehavior,
 		omitDemotedReasoning: options?.omitDemotedReasoning,
-		relocateDemotedReasoning: options?.relocateDemotedReasoning,
 		anthropicCompaction: options?.anthropicCompaction,
 		userProfileId: options?.userProfileId,
 		metadata: options?.metadata,

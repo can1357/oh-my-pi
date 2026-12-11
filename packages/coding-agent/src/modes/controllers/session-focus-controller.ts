@@ -41,8 +41,8 @@ function replayedIncludes(replayed: ReadonlyMap<unknown, readonly AgentMessage[]
  * Focusing re-points the transcript, streaming event subscription, status
  * line, and editor prompt/interrupt at a subagent's live AgentSession (from
  * AgentRegistry) without touching the main session underneath; unfocusing
- * re-attaches the main session and rebuilds the transcript from its
- * authoritative state.
+ * re-attaches the main session, catching its parked transcript up to new entries
+ * or replaying its authoritative state when the parked history no longer matches.
  */
 export class SessionFocusController {
 	#focusedAgentId: string | undefined;
@@ -236,11 +236,14 @@ export class SessionFocusController {
 	async #attach(target: AgentViewSession): Promise<void> {
 		const generation = ++this.#attachGeneration;
 		this.ctx.hud.status.background.inView.set(target === this.ctx.session);
+		this.ctx.hud.jobs.inView.set(target === this.ctx.session);
 		this.ctx.syncIdleMaintenanceView(target);
 		try {
 			// Ahead of the view's own subscription: a start records its row before the view draws it.
 			this.ctx.eventController.watchCompactionRows(target);
 			this.ctx.unsubscribe?.();
+			// Leaving main keeps its view to show again; the reset below would end it.
+			if (target !== this.ctx.session) this.ctx.parkView();
 			this.ctx.clearTransientSessionUi({ viewOnly: true });
 			this.ctx.eventController.resetTranscriptAnchors();
 			let assistantStreamSynced = false;
@@ -367,6 +370,7 @@ export class SessionFocusController {
 			await this.ctx.eventController.handleEvent({ type: "agent_start" });
 			if (generation !== this.#attachGeneration) return undefined;
 			if (!target.isStreaming) this.ctx.eventController.showAsyncWait();
+			else this.ctx.eventController.restoreAdvisorWait();
 		}
 		if (!target.isCompacting) {
 			this.ctx.eventController.clearStaleAutoCompactionSpec(target);
@@ -385,6 +389,7 @@ export class SessionFocusController {
 		await this.ctx.renderInitialMessages({
 			clearTerminalHistory: true,
 			renew: true,
+			focus: true,
 			onCommit: context => {
 				for (const message of context.messages) {
 					const key = transcriptKey(message);
@@ -405,6 +410,7 @@ export class SessionFocusController {
 		const running = target.activeToolExecutionUpdates();
 		const restored = this.#runSerialized(generation, async () => {
 			if (live?.role === "assistant") await restoreAssistant(live);
+			else this.ctx.eventController.restorePendingReply(target);
 			for (const event of running) {
 				if (generation !== this.#attachGeneration) return;
 				await this.ctx.eventController.handleEvent(event);

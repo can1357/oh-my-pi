@@ -12,13 +12,13 @@ use std::{
 		Arc,
 		atomic::{AtomicBool, Ordering},
 	},
-	time::{Duration, UNIX_EPOCH},
+	time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use napi::{
-	Env, Result,
+	Env, Result, Status,
 	bindgen_prelude::*,
-	threadsafe_function::{ThreadsafeFunction, UnknownReturnValue},
+	threadsafe_function::{ThreadsafeFunction, ThreadsafeFunctionCallMode, UnknownReturnValue},
 };
 use napi_derive::napi;
 use omp_shell::{
@@ -30,8 +30,13 @@ use omp_shell::{
 		ApprovalSimpleCommand as CoreApprovalSimpleCommand,
 		BashApprovalAnalysis as CoreBashApprovalAnalysis, analyze_approval,
 	},
-	bash::trace::viz::{self, model},
+	bash::{
+		JobToken,
+		trace::viz::{self, model},
+	},
 	execute_shell as core_execute_shell, minimizer,
+	taps::{self, StreamKind},
+	units::{UnitEvent, UnitExit, UnitExitKind, UnitInfo, UnitListener},
 };
 
 use self::{commands::ShellCommands, speech::ShellSpeech, vfs::ShellFilesystem};
@@ -421,32 +426,38 @@ impl From<ShellOptions> for CoreShellOptions {
 #[napi(object, object_to_js = false)]
 pub struct ShellRunOptions<'env> {
 	/// Command string to execute in the shell.
-	pub command:    String,
+	pub command:      String,
 	/// Working directory for the command.
-	pub cwd:        Option<String>,
+	pub cwd:          Option<String>,
 	/// Environment variables to apply for this command only.
-	pub env:        Option<HashMap<String, String>>,
+	pub env:          Option<HashMap<String, String>>,
 	/// Timeout in milliseconds before cancelling the command.
-	pub timeout_ms: Option<u32>,
+	pub timeout_ms:   Option<u32>,
 	/// A deadline the host may pause while the run waits on the user; used in
 	/// place of `timeout_ms` when given.
-	pub deadline:   Option<ClassInstance<'env, ShellDeadline>>,
+	pub deadline:     Option<ClassInstance<'env, ShellDeadline>>,
 	/// Abort signal for cancelling the operation.
-	pub signal:     Option<Unknown<'env>>,
+	pub signal:       Option<Unknown<'env>>,
 	/// Filesystem for this run only, replacing the session's; the session's
 	/// filesystem applies again to later runs.
-	pub filesystem: Option<ShellFilesystem>,
+	pub filesystem:   Option<ShellFilesystem>,
 	/// The application's speech synthesizer, which `say` speaks through when
 	/// it has one configured; absent leaves `say` to the system's.
-	pub speech:     Option<ShellSpeech>,
+	pub speech:       Option<ShellSpeech>,
 	/// Host-provided commands installed for this run only, resolved after
 	/// the shell's builtins, pi's shell tools and in-process utilities, and
 	/// before shell functions, aliases and `PATH`.
-	pub commands:   Option<ShellCommands>,
+	pub commands:     Option<ShellCommands>,
 	/// Receives a copy of every byte crossing the run's pipeline pipes.
-	pub streams:    Option<ClassInstance<'env, PipeStreams>>,
+	pub streams:      Option<ClassInstance<'env, PipeStreams>>,
 	/// Folds the run's engine events into a live model of the command.
-	pub trace:      Option<ClassInstance<'env, RunTrace>>,
+	pub trace:        Option<ClassInstance<'env, RunTrace>>,
+	/// Track background units (`cmd &`) this run leaves: capture their output,
+	/// report them in `ShellRunResult.jobs`, settle them through `onJobEvent`.
+	pub observe_jobs: Option<bool>,
+	/// With `observeJobs`: most simultaneously-live tracked units this run may
+	/// create (nested included); one more fails in the shell with status 1.
+	pub job_limit:    Option<u32>,
 }
 
 /// A run's deadline the host can suspend while the run waits on the user.
@@ -561,16 +572,16 @@ impl RunTrace {
 	}
 }
 
-/// The output of one shell run that never reaches its own stdout, during and
-/// after the run: the bytes crossing its pipeline pipes, and the files its
-/// commands redirect their output into.
+/// Captured streams of a run or tracked background job, during and after
+/// execution.
 ///
 /// For `cargo build 2>&1 | tail -5`, stream 1 holds what `cargo` has written
 /// so far while `tail` still holds it back; for `cargo build > build.log`,
 /// stream 1 reads `build.log`. Create one per run and pass it as
-/// [`ShellRunOptions::streams`]. Streams are numbered from 1 in the order the
-/// run opened them; each keeps (a file: reads) its most recent 1 MiB, and a
-/// run keeps its 4 newest finished pipes and its 8 newest files.
+/// [`ShellRunOptions::streams`]. Pipes and files are numbered from 1; stream 0
+/// is a tracked job's own output. Byte reads retain the newest 1 MiB; line
+/// reads of files can page back to the beginning. A run keeps its 4 newest
+/// finished pipes and its 8 newest files.
 #[derive(Default)]
 #[napi]
 pub struct PipeStreams {
@@ -580,29 +591,118 @@ pub struct PipeStreams {
 /// A tapped pipe or redirected file of a run.
 #[napi(object)]
 pub struct PipeStreamInfo {
-	/// Stream number, from 1.
-	pub id:       u32,
+	/// Stream number: 0 = a job's own stdout+stderr, then pipes and redirected
+	/// files from 1.
+	pub id:              u32,
+	#[napi(ts_type = "'output' | 'pipe' | 'file'")]
+	pub kind:            String,
 	/// Source text of the stage writing into the pipe, or of the command whose
 	/// redirection opened the file.
-	pub producer: String,
+	pub producer:        String,
 	/// Source text of the stage reading from the pipe, or the file's absolute
 	/// path.
-	pub consumer: String,
-	/// Bytes written so far, including those no longer retained; a file's
-	/// size now.
-	pub total:    f64,
+	pub consumer:        String,
+	/// Bytes written so far, including those no longer retained. A file opened
+	/// for append excludes the bytes that predate the tap.
+	pub total:           f64,
 	/// Whether bytes may still arrive; for a file, whether the run goes on.
-	pub open:     bool,
-	/// The stream is a file a command redirected its output into.
-	pub file:     bool,
+	pub open:            bool,
 	/// Run-trace node key (`unit:0:node`) of the stage writing into the pipe,
 	/// or of the command whose redirection opened the file. Absent when the
 	/// run has no trace or the writer's unit is not in it.
-	pub node:     Option<String>,
+	pub node:            Option<String>,
 	/// When it was last written, in ms since the UNIX epoch: a pipe's last
 	/// write (its opening before any), a file's modification time (0 when
 	/// unreadable).
-	pub modified: f64,
+	pub modified:        f64,
+	/// Complete LF-terminated lines so far (absolute; for a file, as of the last
+	/// scan).
+	pub lines:           f64,
+	/// Bytes after the last LF are pending.
+	pub partial:         bool,
+	/// Smallest line number still readable (≥ 1).
+	pub first_kept_line: f64,
+	/// A NUL byte was seen; no lines are read.
+	pub binary:          bool,
+	/// The file was truncated or replaced; its continuation is this stream.
+	pub replaced_by:     Option<u32>,
+}
+
+fn epoch_ms(time: SystemTime) -> f64 {
+	time
+		.duration_since(UNIX_EPOCH)
+		.map_or(0.0, |since| since.as_millis() as f64)
+}
+
+impl From<taps::PipeStreamInfo> for PipeStreamInfo {
+	fn from(stream: taps::PipeStreamInfo) -> Self {
+		Self {
+			id:              stream.id,
+			kind:            match stream.kind {
+				StreamKind::Output => "output",
+				StreamKind::Pipe => "pipe",
+				StreamKind::File => "file",
+			}
+			.into(),
+			producer:        stream.producer,
+			consumer:        stream.consumer,
+			total:           stream.total as f64,
+			open:            stream.open,
+			node:            stream.node.map(|node| node.to_string()),
+			modified:        epoch_ms(stream.modified),
+			lines:           stream.lines as f64,
+			partial:         stream.partial,
+			first_kept_line: stream.first_kept_line as f64,
+			binary:          stream.binary,
+			replaced_by:     stream.replaced_by,
+		}
+	}
+}
+
+/// A range of complete lines to read from a stream.
+#[napi(object)]
+pub struct PipeStreamLineRequest {
+	/// First wanted absolute line number (≥ 1).
+	pub from:           f64,
+	pub max:            u32,
+	/// Return the newest `max` complete lines numbered ≥ `from` instead of the
+	/// first.
+	pub newest:         Option<bool>,
+	/// Per-line byte cut; default 4096.
+	pub max_line_bytes: Option<u32>,
+}
+
+/// Complete lines retained in a stream at read time.
+#[napi(object)]
+pub struct PipeStreamLines {
+	pub id:              u32,
+	/// Absolute number of `lines[0]` (meaningful when `lines` is non-empty).
+	pub from:            f64,
+	pub lines:           Vec<String>,
+	/// Absolute numbers of lines cut at `maxLineBytes`.
+	pub clipped:         Vec<f64>,
+	pub first_kept_line: f64,
+	/// Watermark (`PipeStreamInfo.lines`) at read time.
+	pub total:           f64,
+	pub partial:         bool,
+	pub open:            bool,
+	pub binary:          bool,
+}
+
+impl From<taps::PipeStreamLines> for PipeStreamLines {
+	fn from(read: taps::PipeStreamLines) -> Self {
+		Self {
+			id:              read.id,
+			from:            read.from as f64,
+			lines:           read.lines,
+			clipped:         read.clipped.into_iter().map(|n| n as f64).collect(),
+			first_kept_line: read.first_kept_line as f64,
+			total:           read.total as f64,
+			partial:         read.partial,
+			open:            read.open,
+			binary:          read.binary,
+		}
+	}
 }
 
 /// Retained bytes of a stream, as stream offsets `start..end`.
@@ -629,24 +729,7 @@ impl PipeStreams {
 	/// The run's retained streams, oldest first.
 	#[napi]
 	pub fn list(&self) -> Vec<PipeStreamInfo> {
-		self
-			.taps
-			.list()
-			.into_iter()
-			.map(|stream| PipeStreamInfo {
-				id:       stream.id,
-				producer: stream.producer,
-				consumer: stream.consumer,
-				total:    stream.total as f64,
-				open:     stream.open,
-				file:     stream.file,
-				node:     stream.node.map(|node| node.to_string()),
-				modified: stream
-					.modified
-					.duration_since(UNIX_EPOCH)
-					.map_or(0.0, |since| since.as_millis() as f64),
-			})
-			.collect()
+		self.taps.list().into_iter().map(Into::into).collect()
 	}
 
 	/// Retained bytes of stream `id` from stream offset `from` on (all of them
@@ -660,6 +743,36 @@ impl PipeStreams {
 			end:   read.end as f64,
 			data:  read.data.into(),
 			open:  read.open,
+		})
+	}
+
+	/// `list()` after indexing redirected files' new bytes.
+	#[napi(ts_return_type = "Promise<Array<PipeStreamInfo>>")]
+	pub fn scan(&self) -> task::Promise<Vec<PipeStreamInfo>> {
+		let taps = Arc::clone(&self.taps);
+		task::blocking("shell.streams.scan", (), move |_| {
+			Ok(taps.scan().into_iter().map(Into::into).collect())
+		})
+	}
+
+	/// Read complete lines by absolute line number.
+	#[napi(ts_return_type = "Promise<PipeStreamLines | null>")]
+	pub fn read_lines(
+		&self,
+		id: u32,
+		request: PipeStreamLineRequest,
+	) -> task::Promise<Option<PipeStreamLines>> {
+		let taps = Arc::clone(&self.taps);
+		task::blocking("shell.streams.read_lines", (), move |_| {
+			Ok(taps
+				.read_lines(
+					id,
+					request.from as u64,
+					request.max,
+					request.newest.unwrap_or(false),
+					request.max_line_bytes.unwrap_or(4096),
+				)
+				.map(Into::into))
 		})
 	}
 }
@@ -724,6 +837,105 @@ impl From<CoreMinimizerResult> for MinimizerResult {
 	}
 }
 
+/// One background unit still live at its parent's boundary.
+#[napi(object)]
+pub struct ShellJobInfo {
+	pub token:      f64,
+	pub parent:     Option<f64>,
+	pub command:    String,
+	pub pid:        Option<u32>,
+	pub number:     Option<u32>,
+	pub detached:   bool,
+	/// ms since the UNIX epoch.
+	pub started_at: f64,
+}
+
+impl From<UnitInfo> for ShellJobInfo {
+	fn from(unit: UnitInfo) -> Self {
+		Self {
+			token:      unit.token.0 as f64,
+			parent:     unit.parent.map(|token| token.0 as f64),
+			command:    unit.command,
+			pid:        unit.pid,
+			number:     unit.number,
+			detached:   unit.detached,
+			started_at: epoch_ms(unit.started_at),
+		}
+	}
+}
+
+/// The terminal state of a tracked unit.
+#[napi(object)]
+pub struct ShellJobExit {
+	#[napi(ts_type = "'exited' | 'signaled' | 'cancelled' | 'lost'")]
+	pub kind:     String,
+	pub status:   Option<i32>,
+	pub signal:   Option<String>,
+	pub ended_at: f64,
+}
+
+impl From<UnitExit> for ShellJobExit {
+	fn from(exit: UnitExit) -> Self {
+		Self {
+			kind:     match exit.kind {
+				UnitExitKind::Exited => "exited",
+				UnitExitKind::Signaled => "signaled",
+				UnitExitKind::Cancelled => "cancelled",
+				UnitExitKind::Lost => "lost",
+			}
+			.into(),
+			status:   exit.status,
+			signal:   exit.signal.map(|signal| signal.to_string()),
+			ended_at: epoch_ms(exit.ended_at),
+		}
+	}
+}
+
+/// A unit settled or the line watermark of a watched stream changed.
+#[napi(object)]
+pub struct ShellJobEvent {
+	pub token:    f64,
+	#[napi(ts_type = "'settled' | 'output'")]
+	pub kind:     String,
+	/// kind 'settled'.
+	pub exit:     Option<ShellJobExit>,
+	/// kind 'settled': live child units, to publish before settling the parent.
+	pub children: Option<Vec<ShellJobInfo>>,
+	/// kind 'output'.
+	pub stream:   Option<u32>,
+	pub lines:    Option<f64>,
+	pub modified: Option<f64>,
+}
+
+impl From<UnitEvent> for ShellJobEvent {
+	fn from(event: UnitEvent) -> Self {
+		match event {
+			UnitEvent::Settled { token, exit, children } => Self {
+				token:    token.0 as f64,
+				kind:     "settled".into(),
+				exit:     Some(exit.into()),
+				children: Some(children.into_iter().map(Into::into).collect()),
+				stream:   None,
+				lines:    None,
+				modified: None,
+			},
+			UnitEvent::Output { token, stream, lines, modified } => Self {
+				token:    token.0 as f64,
+				kind:     "output".into(),
+				exit:     None,
+				children: None,
+				stream:   Some(stream),
+				lines:    Some(lines as f64),
+				modified: Some(epoch_ms(modified)),
+			},
+		}
+	}
+}
+
+// Weak = unref at creation, not after the first callback or run.
+type JobEventCallback =
+	ThreadsafeFunction<ShellJobEvent, UnknownReturnValue, ShellJobEvent, Status, true, true>;
+
 /// Result of running a shell command.
 #[napi(object)]
 pub struct ShellRunResult {
@@ -755,6 +967,9 @@ pub struct ShellRunResult {
 	/// callback failed, and later output was discarded so the child could not
 	/// wedge. The exit status is still the command's own.
 	pub output_incomplete: bool,
+	/// With `observeJobs`: tracked units still live at the run's end. Empty
+	/// otherwise.
+	pub jobs:              Vec<ShellJobInfo>,
 }
 
 impl From<CoreShellRunResult> for ShellRunResult {
@@ -768,6 +983,7 @@ impl From<CoreShellRunResult> for ShellRunResult {
 			working_dir:       value.working_dir,
 			moved_cwd:         value.moved_cwd,
 			errexit:           value.errexit,
+			jobs:              value.jobs.into_iter().map(Into::into).collect(),
 			output_incomplete: false,
 		}
 	}
@@ -843,15 +1059,17 @@ impl Shell {
 		};
 		let inner = Arc::clone(&self.inner);
 		let run_options = CoreShellRunOptions {
-			command:    options.command,
-			cwd:        options.cwd,
-			env:        options.env,
-			timeout_ms: options.timeout_ms,
-			filesystem: options.filesystem.map(ShellFilesystem::into_fs),
-			pipe_taps:  options.streams.map(|streams| Arc::clone(&streams.taps)),
-			trace:      options.trace.map(|trace| Arc::clone(&trace.inner)),
-			speech:     options.speech.map(ShellSpeech::into_host),
-			commands:   options.commands.map(ShellCommands::into_commands),
+			command:      options.command,
+			cwd:          options.cwd,
+			env:          options.env,
+			timeout_ms:   options.timeout_ms,
+			filesystem:   options.filesystem.map(ShellFilesystem::into_fs),
+			pipe_taps:    options.streams.map(|streams| Arc::clone(&streams.taps)),
+			trace:        options.trace.map(|trace| Arc::clone(&trace.inner)),
+			speech:       options.speech.map(ShellSpeech::into_host),
+			commands:     options.commands.map(ShellCommands::into_commands),
+			observe_jobs: options.observe_jobs.unwrap_or(false),
+			job_limit:    options.job_limit,
 		};
 		task::future(env, "shell.run", async move {
 			let (chunk_tx, drain_handle) = bridge_chunks(on_chunk);
@@ -893,8 +1111,72 @@ impl Shell {
 			.inner
 			.held_processes()
 			.into_iter()
-			.map(|(pid, detached)| HeldProcess { pid, detached })
+			.map(|(pid, detached, unit)| HeldProcess {
+				pid,
+				detached,
+				job: unit.map(|token| token.0 as f64),
+			})
 			.collect()
+	}
+
+	/// Receives every tracked unit's settle and (when watched) output events,
+	/// from any run of this shell and later sessions. The callback never keeps
+	/// the process alive. `null` removes it.
+	#[napi]
+	pub fn on_job_event(
+		&self,
+		#[napi(
+			ts_arg_type = "((error: Error | null, event: ShellJobEvent) => void) | undefined | null"
+		)]
+		callback: Option<JobEventCallback>,
+	) {
+		self
+			.inner
+			.set_job_listener(callback.map(|callback| -> UnitListener {
+				Arc::new(move |event| {
+					callback.call(Ok(event.into()), ThreadsafeFunctionCallMode::NonBlocking);
+				})
+			}));
+	}
+
+	/// The settle of a tracked unit, kept until `releaseJob`; null while live or
+	/// unknown. Sync, never waits for a running command.
+	#[napi]
+	pub fn job_exit(&self, token: f64) -> Option<ShellJobExit> {
+		self.inner.job_exit(job_token(token)?).map(Into::into)
+	}
+
+	/// TERM, then KILL after 1 s, to the unit's whole tree, `nohup` included.
+	/// False when unknown or already settled. Works during another run.
+	#[napi]
+	pub fn cancel_job(&self, token: f64) -> bool {
+		job_token(token).is_some_and(|token| self.inner.cancel_job(token))
+	}
+
+	/// Stop observing the unit (a live one keeps running) and free its tombstone
+	/// and streams.
+	#[napi]
+	pub fn release_job(&self, token: f64) {
+		if let Some(token) = job_token(token) {
+			self.inner.release_job(token);
+		}
+	}
+
+	/// The unit's streams (0 = its own output); null when unknown or released.
+	#[napi]
+	pub fn job_streams(&self, token: f64) -> Option<PipeStreams> {
+		self
+			.inner
+			.job_streams(job_token(token)?)
+			.map(|taps| PipeStreams { taps })
+	}
+
+	/// Turn throttled `output` events for the unit on or off.
+	#[napi]
+	pub fn watch_job_output(&self, token: f64, on: bool) {
+		if let Some(token) = job_token(token) {
+			self.inner.watch_job_output(token, on);
+		}
 	}
 
 	/// Pids of the still-alive processes spawned by this session's in-flight
@@ -909,6 +1191,11 @@ impl Shell {
 	}
 }
 
+fn job_token(token: f64) -> Option<JobToken> {
+	((1.0..=9_007_199_254_740_991.0).contains(&token) && token.fract() == 0.0)
+		.then_some(JobToken(token as u64))
+}
+
 /// A live external a shell session holds ([`Shell::held_processes`]).
 #[napi(object)]
 pub struct HeldProcess {
@@ -917,6 +1204,8 @@ pub struct HeldProcess {
 	/// It runs in a detached tree: started under the shell's `nohup`, which
 	/// does not mask `SIGHUP`, so this is how such a process is told apart.
 	pub detached: bool,
+	/// Token of the tracked unit this process belongs to.
+	pub job:      Option<f64>,
 }
 
 /// Run the shell engine as a process shell in this process (`omp zsh`,
@@ -1170,6 +1459,29 @@ mod tests {
 		ShellRunResult, await_drain, pump_chunks,
 	};
 
+	// Stream consumers dispatch by the JS kind and use 0 exclusively for
+	// primary output. A file must never be read as a pipeline or vice versa.
+	#[test]
+	fn stream_list_discriminates_primary_pipe_and_file() {
+		let streams = super::PipeStreams::new();
+		streams.taps.open_output();
+		streams
+			.taps
+			.open_pipe(b"one".as_slice().into(), b"two".as_slice().into(), None)
+			.expect("pipe");
+		let log = tempfile::NamedTempFile::new().expect("redirected file");
+		let path = log.path().to_string_lossy();
+		streams
+			.taps
+			.add_file(b"cmd".as_slice().into(), path.as_bytes().into(), false, None);
+		let kinds: Vec<_> = streams
+			.list()
+			.into_iter()
+			.map(|stream| (stream.id, stream.kind))
+			.collect();
+		assert_eq!(kinds, [(0, "output".to_owned()), (1, "pipe".to_owned()), (2, "file".to_owned())]);
+	}
+
 	/// Regression for #4078: the reader→JS bridge queue must stay bounded when
 	/// the JS side (here: a deliberately slow `forward`) cannot keep up with a
 	/// fast producer, and backpressure must never drop or reorder chunks. On
@@ -1322,6 +1634,7 @@ mod tests {
 			moved_cwd: false,
 			errexit: false,
 			output_incomplete: false,
+			jobs: Vec::new(),
 		}
 	}
 
@@ -1444,15 +1757,17 @@ mod tests {
 			shell
 				.run(
 					CoreShellRunOptions {
-						command:    "/bin/sh -c 'printf \"%d\\n\" \"$$\"; sleep 0.5'".to_string(),
-						cwd:        None,
-						env:        None,
-						timeout_ms: None,
-						filesystem: None,
-						pipe_taps:  None,
-						trace:      None,
-						speech:     None,
-						commands:   None,
+						command:      "/bin/sh -c 'printf \"%d\\n\" \"$$\"; sleep 0.5'".to_string(),
+						cwd:          None,
+						env:          None,
+						timeout_ms:   None,
+						filesystem:   None,
+						pipe_taps:    None,
+						trace:        None,
+						speech:       None,
+						commands:     None,
+						observe_jobs: false,
+						job_limit:    None,
 					},
 					Some(tx),
 					CancelToken::default(),
@@ -1496,15 +1811,17 @@ mod tests {
 			shell
 				.run(
 					CoreShellRunOptions {
-						command:    "/bin/sh -c 'sleep 30 & wait'".to_string(),
-						cwd:        None,
-						env:        None,
-						timeout_ms: None,
-						filesystem: None,
-						pipe_taps:  None,
-						trace:      None,
-						speech:     None,
-						commands:   None,
+						command:      "/bin/sh -c 'sleep 30 & wait'".to_string(),
+						cwd:          None,
+						env:          None,
+						timeout_ms:   None,
+						filesystem:   None,
+						pipe_taps:    None,
+						trace:        None,
+						speech:       None,
+						commands:     None,
+						observe_jobs: false,
+						job_limit:    None,
 					},
 					None,
 					cancel,
@@ -1536,18 +1853,20 @@ mod tests {
 			shell
 				.run(
 					CoreShellRunOptions {
-						command:    "{ printf 'x\\nx\\nx\\nx\\nx\\n'; sleep 30; } | { for _ in 1 2 3 4 \
-						             5; do IFS= read -r line; printf '%s\\n' \"$line\"; done; printf \
-						             'READY\\n' >&2; read -r; }"
+						command:      "{ printf 'x\\nx\\nx\\nx\\nx\\n'; sleep 30; } | { for _ in 1 2 3 \
+						               4 5; do IFS= read -r line; printf '%s\\n' \"$line\"; done; \
+						               printf 'READY\\n' >&2; read -r; }"
 							.to_string(),
-						cwd:        None,
-						env:        None,
-						timeout_ms: None,
-						filesystem: None,
-						pipe_taps:  None,
-						trace:      None,
-						speech:     None,
-						commands:   None,
+						cwd:          None,
+						env:          None,
+						timeout_ms:   None,
+						filesystem:   None,
+						pipe_taps:    None,
+						trace:        None,
+						speech:       None,
+						commands:     None,
+						observe_jobs: false,
+						job_limit:    None,
 					},
 					Some(tx),
 					cancel,

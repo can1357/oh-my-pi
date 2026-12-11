@@ -98,6 +98,7 @@ import {
 	appendStreamingArguments,
 } from "../utils/block-symbols";
 import { hasVisibleAssistantContent } from "../utils/empty-completion-retry";
+import { rawSseEvent } from "../utils/sse-debug";
 import type { AssistantMessageEventStream } from "../utils/event-stream";
 import {
 	escapeHarmonyControlTokens,
@@ -143,12 +144,7 @@ import {
 	resolveOpenCodeGoCacheAffinity,
 	setHeaderIfAbsent,
 } from "./inference-headers";
-import {
-	type DemotedReasoningOptions,
-	isMalformedToolCallName,
-	isValidToolCallId,
-	transformMessages,
-} from "./transform-messages";
+import { isMalformedToolCallName, isValidToolCallId, transformMessages } from "./transform-messages";
 import { isUnresolvedBlobRef, UNRESOLVED_BLOB_IMAGE_PLACEHOLDER } from "../utils/blob-ref";
 import { joinTextWithImagePlaceholder, NON_VISION_IMAGE_PLACEHOLDER, partitionVisionContent } from "./vision-guard";
 
@@ -982,7 +978,7 @@ export type OpenAICompletionsParams = Omit<ChatCompletionCreateParamsStreaming, 
 	top_k?: number;
 	min_p?: number;
 	repetition_penalty?: number;
-	thinking?: { type: "enabled" | "disabled"; effort?: string; keep?: "all" };
+	thinking?: { type: "enabled" | "disabled"; effort?: string; keep?: "all"; clear_thinking?: false };
 	enable_thinking?: boolean;
 	preserve_thinking?: boolean;
 	chat_template_kwargs?: {
@@ -1333,6 +1329,9 @@ export function applyChatCompletionsCompatPolicy(params: OpenAICompletionsParams
 				}
 				params.thinking = { type: "enabled" };
 				if (policy.compat.thinkingKeep) params.thinking.keep = policy.compat.thinkingKeep;
+				if (policy.compat.thinkingFormat === "zai" && policy.compat.zaiPreservedThinking) {
+					params.thinking.clear_thinking = false;
+				}
 				if (policy.compat.supportsReasoningEffort && reasoning.wireEffort !== undefined) {
 					params.reasoning_effort = reasoning.wireEffort as Effort;
 				}
@@ -2130,7 +2129,7 @@ export function encodeResponsesToolName(name: string, naming: ResponsesToolNamin
 	return naming.maxLength !== undefined && wire.length > naming.maxLength ? name : wire;
 }
 
-export interface BuildResponsesInputOptions<TApi extends Api> extends DemotedReasoningOptions {
+export interface BuildResponsesInputOptions<TApi extends Api> {
 	model: Model<TApi>;
 	context: Context;
 	strictResponsesPairing: boolean;
@@ -2425,8 +2424,6 @@ export function buildResponsesInput<TApi extends Api>(options: BuildResponsesInp
 		normalizeResponsesToolCallIdForTransform,
 		{
 			targetCompat: filteredCompat,
-			omitDemotedReasoning: options.omitDemotedReasoning,
-			relocateDemotedReasoning: options.relocateDemotedReasoning,
 		},
 	);
 	const filterReasoning = <T extends { type?: string }>(items: T[], dropEncrypted: boolean): T[] =>
@@ -4427,7 +4424,7 @@ export function openAIRawSseObserver(
 				}
 			} catch {}
 		}
-		onSseEvent({ event: event.event, data: event.data, raw: [...event.raw] }, model);
+		onSseEvent(rawSseEvent(event), model);
 	};
 }
 

@@ -785,21 +785,13 @@ describe("OpenAI responses history payload", () => {
 
 				const payload = await capture(model, context, undefined, {
 					reasoning: Effort.Medium,
-					relocateDemotedReasoning: true,
 				});
 				// Only the same-model Claude turn's native encrypted reasoning item replays;
 				// zero synthetic "reasoning unavailable" items and zero duplicate foreign reasoning items.
 				expect(reasoningItems(payload.input)).toEqual([nativeOwnItem]);
 				const outputs = (payload.input ?? []).filter(item => item.type === "function_call_output");
-				expect(String(outputs[0]?.output ?? "")).toContain(structuredNote);
-				expect(String(outputs[0]?.output ?? "")).not.toContain("WHOA");
+				expect(String(outputs[0]?.output ?? "")).toBe("abi.h contents");
 				expect(String(outputs[1]?.output ?? "")).toBe("next.h contents");
-
-				// Without the opt-in the structured context is left out cleanly.
-				const omitted = await capture(model, context, undefined, { reasoning: Effort.Medium });
-				expect(reasoningItems(omitted.input)).toEqual([nativeOwnItem]);
-				const omittedOutputs = (omitted.input ?? []).filter(item => item.type === "function_call_output");
-				expect(String(omittedOutputs[0]?.output ?? "")).toBe("abi.h contents");
 			},
 		);
 	});

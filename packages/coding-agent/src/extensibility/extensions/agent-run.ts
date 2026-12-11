@@ -21,6 +21,7 @@ import type { AgentLifecycleApi } from "../../registry/agent-lifecycle";
 import type { AgentRegistryApi } from "../../registry/agent-registry";
 import { EXTENSION_AGENT_ENTRY } from "../../registry/persisted-agents";
 import { SessionManager } from "../../session/session-manager";
+import { customSessionStorage } from "../../session/session-storage";
 import type { AgentOutputManager } from "../../task/output-manager";
 import {
 	type SubagentLifecyclePayload,
@@ -62,8 +63,8 @@ export interface ExtensionAgentAccess {
 /** Where {@link startExtensionAgent} registers. */
 export interface ExtensionAgentHost extends ExtensionJobHost, ExtensionAgentAccess {
 	manager: Pick<AsyncJobManagerApi, "register" | "cancel" | "getJob" | "onJobSettled">;
-	/** The owner's session: its file places the transcript, and it saves capped-result artifacts. */
-	sessionManager: Pick<SessionManager, "saveArtifact" | "getSessionFile">;
+	/** The owner's session: its file places the transcript, its backend stores it, and it saves capped-result artifacts. */
+	sessionManager: Pick<SessionManager, "saveArtifact" | "getSessionFile" | "getStorage">;
 	cwd: string;
 	/** Run `close` when the owner's session shuts down; returns the unregister. */
 	onTeardown(close: () => Promise<void>): () => void;
@@ -104,10 +105,11 @@ export async function startExtensionAgent(
 	const ownerSessionFile = host.sessionManager.getSessionFile();
 	// Where a spawned subagent's transcript goes: the owner's session folder.
 	const sessionFile = ownerSessionFile ? path.join(ownerSessionFile.slice(0, -6), `${id}.jsonl`) : null;
+	const storage = host.sessionManager.getStorage();
 	let transcript: SessionManager;
 	if (sessionFile) {
 		await fs.mkdir(path.dirname(sessionFile), { recursive: true });
-		transcript = await SessionManager.open(sessionFile, undefined, undefined, {
+		transcript = await SessionManager.open(sessionFile, undefined, storage, {
 			initialCwd: host.cwd,
 			parentSession: ownerSessionFile,
 			forkTrigger: "task",
@@ -120,7 +122,7 @@ export async function startExtensionAgent(
 			await transcript.ensureOnDisk();
 		} catch (error) {
 			await transcript.close().catch(() => {});
-			await fs.rm(sessionFile, { force: true }).catch(() => {});
+			await storage.unlink(sessionFile).catch(() => {});
 			throw error;
 		}
 	} else {
@@ -130,7 +132,7 @@ export async function startExtensionAgent(
 
 	const discardTranscript = async (): Promise<void> => {
 		await transcript.close().catch(() => {});
-		if (sessionFile) await fs.rm(sessionFile, { force: true }).catch(() => {});
+		if (sessionFile) await storage.unlink(sessionFile).catch(() => {});
 	};
 	const ref = registry.registerIfAvailable(
 		{
@@ -140,6 +142,8 @@ export async function startExtensionAgent(
 			parentId: ownerId,
 			session: null,
 			sessionFile,
+			// Storage cannot cross threads: only a custom backend's owner is pinned to the registry's thread.
+			sessionStorage: sessionFile ? customSessionStorage(storage) : undefined,
 			status: "running",
 			activity: description,
 			history: { agent, resolvedModel: model },

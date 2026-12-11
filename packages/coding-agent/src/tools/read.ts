@@ -3551,15 +3551,13 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 					}
 
 					content = [{ type: "text", text: outputText }];
-					if (
-						!rawSelector &&
-						!firstLineExceedsLimit &&
-						collectedLines.length > 0 &&
-						shapingExperiment(this.session)
-					) {
-						const shown = displayLines.map((line, i) =>
-							formatSingleLine(startLineDisplay + i, line, shouldAddHashLines, shouldAddLineNumbers),
-						);
+					const experiment = shapingExperiment(this.session);
+					if (experiment && collectedLines.length) {
+						const shown = rawSelector
+							? displayLines
+							: displayLines.map((line, i) =>
+									formatSingleLine(startLineDisplay + i, line, shouldAddHashLines, shouldAddLineNumbers),
+								);
 						// Shaping replaces the window where it appears verbatim in the text; a window the text
 						// renders otherwise is shaped as plain text.
 						if (outputText.includes(shown.join("\n"))) {
@@ -3697,10 +3695,15 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 			throw new ToolError("The ':img' selector requires a file-backed path.");
 		}
 		// An MCP resource read may ask the user, as a tool call may.
-		const resource = await InternalUrlRouter.instance().resolve(
-			url,
-			sessionResolveContext(this.session, { signal, elicit: elicitHandler(toolContext) }),
-		);
+		const resource = await InternalUrlRouter.instance().resolve(url, {
+			...sessionResolveContext(this.session, { signal, elicit: elicitHandler(toolContext) }),
+			linePage: {
+				selector: parsedSel,
+				maxLines: parsedSel.kind === "none" ? this.#defaultLimit : DEFAULT_MAX_LINES,
+				numbered: resolveFileDisplayMode(this.session, { raw: isRawSelector(parsedSel), immutable: true })
+					.lineNumbers,
+			},
+		});
 		if (typeof resource.content !== "string") {
 			// Bytes take the file pipeline under the URL's identity: images and documents by their
 			// content and type, anything else as a binary file (`:raw` reads it verbatim).
@@ -3722,6 +3725,16 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 			...resource.details,
 		};
 
+		if (resource.linePage) {
+			details.totalLines = resource.linePage.totalLines;
+			if (isRawSelector(parsedSel)) details.raw = true;
+			const parts = resource.content ? [resource.content, ...(resource.notes ?? [])] : (resource.notes ?? []);
+			return toolResult(details)
+				.content(parts.map(text => ({ type: "text", text })))
+				.sourceInternal(url)
+				.pagedSource()
+				.done();
+		}
 		if (resource.shape === "value") {
 			if (parsedSel.kind !== "none" && parsedSel.kind !== "raw") {
 				throw new ToolError("Cannot combine query extraction with line selectors");

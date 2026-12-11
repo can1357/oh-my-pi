@@ -41,14 +41,13 @@ import type { AgentSession } from "../session/agent-session";
 import type { RequestTrace } from "../session/request-trace";
 import type { AgentViewSession } from "../session/agent-session-handle";
 import type { DroppedPrompt, PromptFollowUp } from "../session/agent-session-types";
-import type { CompactMode } from "../session/compact-modes";
+import type { CompactMode, ShakeMode } from "../session/compaction";
 import type { ToolActivityMode } from "./settings";
 import type { ForeignSessionSource } from "../session/foreign-session-store";
 import type { HistoryStorage } from "../session/history-storage";
 import type { SessionContext } from "../session/session-context";
 import type { SessionContinuation } from "../session/session-listing";
 import type { SessionManager } from "../session/session-manager";
-import type { ShakeMode } from "../session/shake-types";
 import type { CacheInvalidation } from "../session/transcript/cache-invalidation-marker";
 import type { BashExecutionMessage, PythonExecutionMessage } from "../session/transcript/messages";
 import type { ServedModelMismatch, ServedModelTracker } from "../session/transcript/served-model-marker";
@@ -61,11 +60,13 @@ import type {
 	DeferredCommandModel,
 	HookWidgetsModel,
 	HudPillsModel,
+	JobLinesModel,
 	ModelCycleModel,
 	ProgressHudModel,
 	QueueModel,
 	StatusHudModel,
 	SubagentHudModel,
+	TangentsModel,
 	TodoHudModel,
 	TrayModel,
 	WorkingSpec,
@@ -163,6 +164,8 @@ export interface DockModels {
 	 *  background compaction (`status.background.run`), the idle tok/s trailer. Prefer the
 	 *  context's working-row methods ({@link InteractiveModeContext.showWorking}) over `status.row`. */
 	readonly status: StatusHudModel;
+	/** `jobs` slot: the main session's live background jobs, one line each under the working row. */
+	readonly jobs: JobLinesModel;
 	/** `todo` slot (and natively the activity line): the plan. Fed through {@link InteractiveModeContext.setTodos}. */
 	readonly todo: TodoHudModel;
 	/** `subagents` slot: running agents. `onFocus`/`onToggle` are wired by the interactive mode. */
@@ -179,8 +182,10 @@ export interface DockModels {
 	readonly deferred: DeferredCommandModel;
 	/** Native only, `pills` slot: agents/jobs pills and job widgets. */
 	readonly pills: HudPillsModel;
-	/** Native only, `tray` slot: background agent and job cards. */
+	/** Native only, `tray` slot: background agent cards. */
 	readonly tray: TrayModel;
+	/** Native only, `tangents` slot: running `/tan` tangents' cards at the transcript's end. */
+	readonly tangents: TangentsModel;
 }
 
 /** What the composer chrome draws a status bar from. */
@@ -299,6 +304,8 @@ export interface ExecRunPresentation {
 export interface PresentAssistantOptions {
 	/** Destinations of relative links (default: the viewed session's resolved targets). */
 	readonly linkTargets?: ReadonlyMap<string, string>;
+	/** Provenance of a synthetic reply carried by a recorded tool result. */
+	readonly resultReplyKey?: string;
 	/** Index in the full reply of the segment's first block (a segment drawn after a tool call). */
 	readonly contentOffset?: number;
 	/** Mount before this block instead of at the transcript's end. */
@@ -318,6 +325,8 @@ export interface ToolCallSpec {
 	readonly cwd: string;
 	/** Wall-clock ms the model made the call (a replayed call's message time); defaults to now. */
 	readonly timestamp?: number;
+	/** During focus repair only: an unambiguous final result this call will receive in the authoritative replay. */
+	readonly replayResult?: ToolCallResult;
 }
 
 /**
@@ -421,6 +430,14 @@ export interface RenderInitialMessagesOptions {
 	 */
 	renew?: boolean;
 	/**
+	 * A focus change ({@link InteractiveModeContext.focusAgentSession} and back): the view's events
+	 * wait behind the rebuild, so it yields to input even while the session streams. Leaving the
+	 * view {@link InteractiveModeContext.parkView} took parks its blocks. A valid cursor catches up
+	 * the appended entries; an unsafe boundary matches individual blocks against the authoritative
+	 * replay. Both paths restore any current live reply.
+	 */
+	focus?: boolean;
+	/**
 	 * Called synchronously, once, with the session context the committed transcript was built from.
 	 * Not called when a newer replay supersedes this one.
 	 */
@@ -471,7 +488,7 @@ export interface InteractiveModeContext {
 	 * title, notifications; `host.replayHistory()` rebuilds terminal scrollback).
 	 * Rendering is reactive: there is no render request; changing a signal repaints.
 	 *
-	 * Slots the interactive mode owns (do not `set` them): `composer`, `status`, `todo`,
+	 * Slots the interactive mode owns (do not `set` them): `composer`, `status`, `jobs`, `todo`,
 	 * `subagents`, `pendingMessages`, `pendingShell`, `modelCycle`, `deferredCommand`, `progress`,
 	 * `attachments`, `editorGap`, `widgetsAbove`, `widgetsBelow`, `pills`, `tray` (feed {@link hud}
 	 * instead). Slots controllers fill: `ask`, `btw`, `omfg`, `cleanse`, `errorBanner` (via
@@ -559,6 +576,8 @@ export interface InteractiveModeContext {
 		/** `dims`: the pasted image's size, for its `[Image #N, WxH]` marker. */
 		attachImage(image: ImageContent, dims?: { readonly width: number; readonly height: number }): void;
 		setText(text: string): void;
+		/** Type `text` at the caret as it is, never read as a pasted path: how a refused path paste lands. */
+		insertText(text: string): void;
 	};
 	/** Focus the main view on an agent's live session (delegates to SessionFocusController.focusAgent). */
 	focusAgentSession(id: string): Promise<void>;
@@ -823,7 +842,7 @@ export interface InteractiveModeContext {
 	 */
 	presentFileChanges(toolCallId: string, toolName: string, details: unknown, at?: number): void;
 	/** Mount an empty read group (`read.toolResultPreview`, expansion and presenters wired); reads join via `updateArgs`. */
-	presentReadGroup(options?: { readonly before?: TranscriptBlock }): PendingTool;
+	presentReadGroup(options?: { readonly before?: TranscriptBlock; readonly firstReadId?: string }): PendingTool;
 	/**
 	 * Show a user `!`/`$` run, drawn as the extension transcript presenters ask: in the transcript,
 	 * or with `deferred` (a run started while the agent streams) in the `pendingShell` slot until
@@ -861,6 +880,8 @@ export interface InteractiveModeContext {
 	showWarning(message: string, options?: { hideWithToolActivity?: boolean }): void;
 	/** The provider's `active-notice` line when the viewed session moves onto a new model of that provider. */
 	showActiveModelNotice(): void;
+	/** Refresh the composer's mode chips and pending model-switch compaction indicator. */
+	syncComposerState(): void;
 	showNewVersionNotification(newVersion: string): void;
 	clearEditor(): void;
 	updatePendingMessagesDisplay(): void;
@@ -990,6 +1011,13 @@ export interface InteractiveModeContext {
 		renderChunk?: () => void,
 	): Promise<void>;
 	renderInitialMessages(options?: RenderInitialMessagesOptions): Promise<void>;
+	/**
+	 * Before a focus change leaves the main session's shown view: take it (blocks, live tool maps,
+	 * controller anchors) for the next focus replay to park (see
+	 * {@link RenderInitialMessagesOptions.focus}). If live anchors cannot be resumed, reconcile
+	 * individual parked blocks against durable history instead.
+	 */
+	parkView(): void;
 	/**
 	 * In-place transcript rewind: drop the blocks at/after `message` when
 	 * none of their rows reached terminal scrollback. Returns
@@ -1139,6 +1167,12 @@ export interface InteractiveModeContext {
 	readonly isBtwFocused: boolean;
 	/** Sends a draft to the focused `/btw` note's topic; false when no follow-up started. */
 	submitBtwFollowUp(question: string, images?: ImageContent[]): Promise<boolean>;
+	/** The `/tan` tangent the composer talks to (Tern): plain drafts go to it as the user's messages. */
+	readonly tangentFocus: string | undefined;
+	/** Sends a draft to the tangent the composer talks to; its reply lands as a card. */
+	submitTangentMessage(text: string, images?: ImageContent[], richText?: readonly RichTextPart[]): Promise<void>;
+	/** Esc while the composer talks to a tangent: back to Main; false when it talks to none. */
+	handleTangentEscape(): boolean;
 	handleBtwBranchKey(): Promise<boolean>;
 	canBranchBtw(): boolean;
 	handlesBtwBranchKey(): boolean;
@@ -1172,8 +1206,6 @@ export interface InteractiveModeContext {
 	showJobsSheet(selected?: string): void;
 	/** On a native host with the tray: open the Tape (the fleet over time); false elsewhere. */
 	openFleetTape(): boolean;
-	/** On a native host with the tray: move the keys into its glance; false elsewhere or with nothing on it. */
-	focusFleet(): boolean;
 	/** Clear the docked command report; false when none was shown (Esc falls through). */
 	dismissCommandReport(): boolean;
 	/**
