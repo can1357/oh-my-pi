@@ -36,15 +36,17 @@ export function isReasoningField(value: unknown): value is ReasoningField {
 }
 
 /**
- * Encrypted reasoning traces (`rt1.<version>.<base64>`) are how SubQ Savant
- * returns its chain-of-thought: the `reasoning` fields carry only the wrapped
- * trace, and sending it back on an assistant turn makes SubQ decrypt it into
- * the prompt (verified live: replay grows prompt tokens by exactly the
- * trace's reasoning tokens). The trace is opaque — it must never render as
- * thinking text. A trace can split across stream deltas, so the prefix form
- * matches every string that could still become one; held deltas flush as
- * plain thinking as soon as they stop matching. Shape follows the Vercel AI
- * SDK SubQ provider (`@ai-sdk/subquadratic`).
+ * Encrypted reasoning traces (`rt1.<version>.<base64>`) are one shape SubQ
+ * Savant returns its chain-of-thought in (other requests return plain text):
+ * the `reasoning` fields then carry only the wrapped trace, and sending it
+ * back on an assistant turn makes SubQ decrypt it into the prompt — verified
+ * live twice over: a valid trace grows prompt tokens by exactly its
+ * reasoning-token count, while corrupted or fabricated same-length traces
+ * add zero. The trace is opaque — it must never render as thinking text. A
+ * trace can split across stream deltas, so the prefix form matches every
+ * string that could still become one; held deltas flush as plain thinking as
+ * soon as they stop matching. Shape follows the Vercel AI SDK SubQ provider
+ * (`@ai-sdk/subquadratic`).
  */
 const ENCRYPTED_REASONING_TRACE = /^rt1\.\d+\.[A-Za-z0-9+/=]+$/;
 const ENCRYPTED_REASONING_TRACE_PREFIX = /^rt1(?:\.(\d*)(?:\.([A-Za-z0-9+/=]*))?)?$/;
