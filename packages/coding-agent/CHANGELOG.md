@@ -102,6 +102,7 @@
 - Table charts read a score column like `24/24` the same in every row, so a table whose row names contain ` / ` gets the same scorecard as one without, instead of a panel per row
 - Table charts no longer draw a panel per row that puts different quantities (total tokens beside a count of writes) on one axis
 - When a stream goes quiet after showing part of a reply, omp keeps that text so recovery can continue from it and drops unfinished tool calls.
+- The status line's `cache_hit` counts only the main agent's own assistant turns since the latest compaction or reset, so auxiliary calls and subagent traffic no longer drag the rate down ([#22366](https://github.com/can1357/oh-my-pi/issues/22366))
 - On macOS, importing Antigravity CLI sessions while `agy` is not running keeps their titles and hides subagents, workflow agents, and side questions as agy does, instead of reading none of agy's conversation index ([#22434](https://github.com/can1357/oh-my-pi/pull/22434) by [@wolfiesch](https://github.com/wolfiesch))
 - `omp mv` on a large session store finishes in seconds instead of minutes
 - On Windows, headed managed Chromium (`headed: true`) opens a visible desktop window instead of a hidden one ([#22459](https://github.com/can1357/oh-my-pi/issues/22459))
