@@ -490,6 +490,7 @@ describe("shape resolution", () => {
 			{ api: "google-generative-ai", provider: "google", id: "gemini-4-hydrogen" },
 			{ api: "devin-agent", provider: "devin", id: "gemini-4-hydrogen-xhigh" },
 			{ api: "openai-completions", provider: "openrouter", id: "google/gemini-4-hydrogen" },
+			getBundledModel("openrouter", "~google/gemini-hydrogen-latest"),
 		] as const) {
 			expect(resolveShape(target)).toMatchObject(hydrogen);
 		}
