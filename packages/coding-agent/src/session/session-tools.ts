@@ -526,6 +526,9 @@ export class SessionTools {
 	#createThinkTool: SessionToolsOptions["createThinkTool"];
 	#createVideoReadTool: SessionToolsOptions["createVideoReadTool"];
 	#installedVibeToolNames = new Set<string>();
+	/** Aborted on vibe entry: `mcp_tools_refreshed` deliveries still queued then wait for vibe exit. */
+	#mcpRefreshDeliveryCancel = new AbortController();
+	#pendingMcpRefreshDeliveries = 0;
 	/** An MCP refresh landed while vibe narrowed the active set; vibe exit activates its manager tools. */
 	#vibeDeferredMcpRefresh = false;
 	#builtInToolNames: Set<string>;
@@ -1315,6 +1318,11 @@ export class SessionTools {
 				this.#toolRegistry.set(tool.name, this.#wrapRuntimeTool(tool));
 				this.#builtInToolNames.add(tool.name);
 				this.#installedVibeToolNames.add(tool.name);
+			}
+			if (this.#pendingMcpRefreshDeliveries > 0) {
+				this.#mcpRefreshDeliveryCancel.abort();
+				this.#mcpRefreshDeliveryCancel = new AbortController();
+				this.#vibeDeferredMcpRefresh = true;
 			}
 
 			await this.#applyActiveToolsByName([...new Set([...baseToolNames, ...vibeToolNames])]);
@@ -3387,11 +3395,19 @@ export class SessionTools {
 	/**
 	 * Reports the manager's MCP tools to extensions. Call it after the registry
 	 * mutation settles: the runner can hold this event behind an extension's
-	 * earlier handler, which may itself wait for a registry mutation.
+	 * earlier handler, which may itself wait for a registry mutation. Vibe entry
+	 * cancels deliveries still held this way and reports them on vibe exit.
 	 */
 	async #emitMCPToolsRefreshed(): Promise<void> {
 		if (this.#host.isDisposed()) return;
-		await this.#host.extensionRunner()?.emitMcpToolsRefreshed(this.#mcpManagerToolNames);
+		const runner = this.#host.extensionRunner();
+		if (!runner?.hasHandlers("mcp_tools_refreshed")) return;
+		this.#pendingMcpRefreshDeliveries++;
+		try {
+			await runner.emitMcpToolsRefreshed(this.#mcpManagerToolNames, this.#mcpRefreshDeliveryCancel.signal);
+		} finally {
+			this.#pendingMcpRefreshDeliveries--;
+		}
 	}
 
 	async #applyMCPToolRefresh(mcpTools: CustomTool[]): Promise<void> {

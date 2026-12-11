@@ -757,6 +757,54 @@ describe("createAgentSession defaultInactive tool activation", () => {
 		expect(session.getEnabledToolNames()).not.toContain(other.name);
 	});
 
+	it("holds an MCP refresh queued behind an earlier event until vibe exit when vibe starts first", async () => {
+		const pinned = mcpDef("mcp__vibe_queued_pinned", "vibe_queued", "pinned");
+		const other = mcpDef("mcp__vibe_queued_other", "vibe_queued", "other");
+		const refreshed: string[][] = [];
+		// Armed only for the session_start under test: initialize emits its own session_start first.
+		let gate = Promise.resolve();
+		const session = await open({
+			extensions: [
+				pi => {
+					mcpNarrowingExt(other.name, refreshed)(pi);
+					pi.on("session_start", async () => {
+						await gate;
+					});
+				},
+			],
+		});
+		const errors: unknown[] = [];
+		await initializeExtensions(session, {
+			reportSendError: vi.fn(),
+			reportRuntimeError: error => errors.push(error),
+		});
+		const runner = session.extensionRunner!;
+		const queued = Promise.withResolvers<void>();
+		const emitRefresh = runner.emitMcpToolsRefreshed.bind(runner);
+		vi.spyOn(runner, "emitMcpToolsRefreshed").mockImplementation((...args) => {
+			const delivery = emitRefresh(...args);
+			queued.resolve();
+			return delivery;
+		});
+		const previousEnabled = session.getEnabledToolNames();
+		const release = Promise.withResolvers<void>();
+		gate = release.promise;
+		const start = emitStart(session);
+		const refresh = session.refreshMCPTools([pinned, other]);
+		// The refresh event now waits behind this extension's session_start.
+		await queued.promise;
+		await session.activateVibeTools(["read"]);
+		release.resolve();
+		await Promise.all([start, refresh]);
+		expect(refreshed).toEqual([]);
+		expect(session.getEnabledToolNames().filter(name => name.startsWith("mcp__"))).toEqual([]);
+		await session.deactivateVibeTools(previousEnabled);
+		expect(refreshed).toEqual([[pinned.name, other.name]]);
+		expect(session.getEnabledToolNames()).toContain(pinned.name);
+		expect(session.getEnabledToolNames()).not.toContain(other.name);
+		expect(errors).toEqual([]);
+	});
+
 	it("serializes late extension activation with MCP refreshes", async () => {
 		const mcpTool = mcpDef("mcp__serialized_refresh_lookup", "serialized", "refresh_lookup");
 		const session = await open({ extensions: [lateExt(def("serialized_lifecycle_tool"))] });

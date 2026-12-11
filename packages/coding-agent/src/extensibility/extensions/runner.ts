@@ -1221,14 +1221,14 @@ export class ExtensionRunner {
 	 * Before {@link initialize}, extension actions such as `getActiveTools` throw, so
 	 * the newest tool names are held and replayed once initialize wires the runtime.
 	 */
-	async emitMcpToolsRefreshed(toolNames: ReadonlySet<string>): Promise<void> {
+	async emitMcpToolsRefreshed(toolNames: ReadonlySet<string>, cancel?: AbortSignal): Promise<void> {
 		if (!this.hasHandlers("mcp_tools_refreshed")) return;
 		if (!this.#initialized) {
 			this.#pendingMcpToolsRefreshed = [...toolNames];
 			return;
 		}
 		this.#pendingMcpToolsRefreshed = undefined;
-		await this.emit({ type: "mcp_tools_refreshed", toolNames: [...toolNames] });
+		await this.#emitTo(this.extensions, { type: "mcp_tools_refreshed", toolNames: [...toolNames] }, cancel);
 	}
 
 	/** Emits a session stop pass that can be cancelled with the active settle signal. */
@@ -2500,9 +2500,14 @@ export class ExtensionRunner {
 		return result;
 	}
 
+	/**
+	 * `cancel` skips each extension whose delivery turn arrives after it aborts;
+	 * a handler that already started runs to completion.
+	 */
 	async #emitTo<TEvent extends RunnerEmitEvent>(
 		extensions: readonly Extension[],
 		event: TEvent,
+		cancel?: AbortSignal,
 	): Promise<RunnerEmitResult<TEvent>> {
 		// Defer the per-event context allocation (and the Promise.race/Bun.sleep
 		// timeout machinery) to the first matching handler. Streaming sessions emit
@@ -2543,6 +2548,10 @@ export class ExtensionRunner {
 						event: event.type,
 						timeoutMs,
 					});
+				}
+				if (cancel?.aborted) {
+					turn?.release();
+					continue;
 				}
 				ctx ??= this.createContext();
 
