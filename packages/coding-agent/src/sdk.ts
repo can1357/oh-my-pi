@@ -97,7 +97,7 @@ import {
 } from "./config/model-resolver";
 import { formatModelSelectorValue, parseModelString } from "./config/model-selector";
 import { loadPromptTemplates as loadPromptTemplatesInternal, type PromptTemplate } from "./config/prompt-templates";
-import { all as allSettings, bindEffects, combine, type Derived } from "./config/registry";
+import { bindEffects, combine } from "./config/registry";
 import {
 	MODEL_SPEED_TIERS,
 	type ModelSpeed,
@@ -1239,14 +1239,6 @@ export interface CreateAgentSessionResult {
 	eventBus: EventBus;
 	/** Root-scoped bus carrying this session tree's `task:subagent:*` frames. */
 	subagentEventBus?: EventBus;
-}
-
-let cfgEverySetting: Derived<Record<string, unknown>> | undefined;
-
-/** Every registered setting, keyed by id; built on first use, once registration is complete. */
-function everySetting(): Derived<Record<string, unknown>> {
-	cfgEverySetting ??= combine(Object.fromEntries(allSettings().map(setting => [setting.id, setting])));
-	return cfgEverySetting;
 }
 
 export type DialectFormat = "auto" | "native" | Dialect;
@@ -6183,13 +6175,22 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		// language even where the roster stays fixed); the session rebuilds only when a
 		// rendered tool's description or parameters actually changed. Registered last, so the
 		// prompt-input refresh and tool-gate reconcile above settle the same change first.
-		everySetting().listen(session, async () => {
-			try {
-				await session.refreshToolCatalog();
-			} catch (error) {
-				session.emitNotice("error", `Failed to rebuild the system prompt after a settings change: ${error}`);
-			}
-		});
+		// Coalesced per microtask, so a bulk reload touching many settings refreshes once.
+		let toolCatalogRefreshQueued = false;
+		session.addDisposer(
+			settings.onAnyEffectiveChange(() => {
+				if (toolCatalogRefreshQueued) return;
+				toolCatalogRefreshQueued = true;
+				queueMicrotask(async () => {
+					toolCatalogRefreshQueued = false;
+					try {
+						await session.refreshToolCatalog();
+					} catch (error) {
+						session.emitNotice("error", `Failed to rebuild the system prompt after a settings change: ${error}`);
+					}
+				});
+			}),
+		);
 		// Backfill the resumed advisor spend without blocking startup: the scan
 		// runs after the session is live, so `--resume` no longer scales with the
 		// advisor transcript size (issue #9553).
