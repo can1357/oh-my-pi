@@ -151,6 +151,8 @@ export type WireDeliverySink = (jobId: string, text: string, job?: AsyncJobWire)
 export type AsyncJobManagerProtocol = {
 	hasWidgets: RpcMethod<[], boolean>;
 	atCapacity: RpcMethod<[], boolean>;
+	freezeProjectJobs: RpcMethod<[ownerId?: string], void>;
+	thawProjectJobs: RpcMethod<[ownerId?: string], void>;
 	availableSlots: RpcMethod<[], number>;
 	latestGeneration: RpcMethod<[], number>;
 	retireShellJob: RpcMethod<[id: string, generation: number], boolean>;

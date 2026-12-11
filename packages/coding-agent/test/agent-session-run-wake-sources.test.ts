@@ -211,6 +211,29 @@ describe("AgentSession run held open by a child agent or an owned job", () => {
 		expect(runStates).toEqual(["running", "idle"]);
 	});
 
+	it("keeps the answer to a message the user sent a finished tangent out of Main: no turn, no result", async () => {
+		const finishTangent = startTangent();
+		await promptUntilIdle("Do the work");
+		finishTangent("Deploy host is healthy.");
+		await settleOwnedJobs();
+
+		// The user messaged the parked tangent; its turn's answer comes back as a job of Main's.
+		jobs.publishCompleted(
+			"task",
+			"tan-also",
+			{ text: "The disk is 40% full." },
+			{ id: "tan-also", agentId: "tan-also", ownerId: "Main" },
+		);
+		await settleOwnedJobs();
+
+		expect(modelCalls).toBe(1);
+		expect(session.isRunActive).toBe(false);
+		const results = session.messages.filter(
+			message => message.role === "custom" && message.customType === ASYNC_RESULT_MESSAGE_TYPE,
+		);
+		expect(results).toEqual([]);
+	});
+
 	it("leaves a finished tangent's breadcrumb and record without a turn or a reopened run", async () => {
 		const finishTangent = startTangent();
 		await promptUntilIdle("Do the work");

@@ -13,14 +13,25 @@
  *   that settles leaves an `omp.fleet.receipt` row, drawn at once and recorded in the session
  *   as a display-only message (never in the model's context).
  */
-import { type Accessor, batch, createRoot, effect, type Signal, signal, untrack } from "@oh-my-pi/pi-tui";
+import {
+	type Accessor,
+	batch,
+	createRoot,
+	effect,
+	Owner,
+	runWithOwner,
+	type Signal,
+	signal,
+	untrack,
+} from "@oh-my-pi/pi-tui";
 import type { TspSpan, TspTrayStatus } from "@oh-my-pi/pi-wire";
 import { sanitizeText } from "@oh-my-pi/pi-utils";
 import type { AsyncJob, AsyncJobManagerApi } from "../async/job-manager";
 import { MAIN_AGENT_ID } from "../registry/agent-hub-types";
+import type { TanResultDetails } from "../session/transcript/messages";
 import { magicKeywordRanges } from "../session/magic-keywords";
 import type { ObservableSession } from "../task/session-observer-registry";
-import { isTaskToolDetails, type TaskToolDetails } from "../task/task-details";
+import { isTaskToolDetails } from "../task/task-details";
 import type { Addressee } from "../ui/composer/address";
 import { isActive, type TrayAgentItem, type TrayItem, type TrayJob, trayDoingText } from "../ui/dock/tray";
 import { jobThreadButtons, receiptLine, receiptText } from "../ui/fleet/thread";
@@ -33,7 +44,8 @@ import {
 	type JobRun,
 } from "../ui/fleet/types";
 import type { ToolCall } from "../ui/transcript/tool-block";
-import { plainLine, trayAgentDetail } from "./tray";
+import { plainLine, reportLine } from "../utils/render-utils";
+import { trayAgentDetail } from "./tray";
 
 /** Output lines an unfolded agent shows. */
 const THREAD_OUT_LINES = 4;
@@ -50,11 +62,11 @@ interface Known {
 export interface FleetRow {
 	readonly customType: string;
 	readonly content: string;
-	readonly details: Receipt | FleetSentDetails;
+	readonly details: Receipt | FleetSentDetails | TanResultDetails;
 }
 
 /** What the fleet's threads need from the interactive mode. */
-export interface FleetThreadsHost {
+export interface FleetThreadsHost<Block> {
 	/** The tray's cards (reactive). */
 	readonly items: Accessor<readonly TrayItem[]>;
 	/** The session's background jobs the tray feed follows (reactive): they have no card. */
@@ -67,9 +79,9 @@ export interface FleetThreadsHost {
 	/** The main session's job manager, when it has one. */
 	jobs(): AsyncJobManagerApi | undefined;
 	/** Changes whenever the shown transcript's blocks do (reactive): its cards are where threads unfold. */
-	readonly transcript: Accessor<unknown>;
-	/** The tool calls the shown transcript holds, in order. */
-	toolCalls(): Iterable<ToolCall>;
+	readonly transcript: Accessor<readonly Block[]>;
+	/** The tool card registered on a block, if it has one. */
+	toolCall(block: Block): ToolCall | undefined;
 	/** Receipts are drawn: a native host draws the tray. */
 	receipts(): boolean;
 	/** Draw `row` at the end of the main transcript now and record it in the session. */
@@ -81,6 +93,8 @@ export interface FleetThreadsHost {
 	openableMentions(refs: Iterable<string>, canOpenThread: (ref: string) => boolean): ReadonlySet<string>;
 	/** Run a tray act (`tray.thread`, `tray.stop`, `tray.kill`, …) on item `ref`, as the tray feed does. */
 	act(act: string, ref: string): void;
+	/** Whether agent `id` is a `/tan` tangent: its runs end in cards of their own, not receipts. */
+	isTangent(id: string): boolean;
 	now(): number;
 }
 
@@ -98,9 +112,6 @@ function settledStatus(job: AsyncJob): Receipt["status"] {
 	return job.status === "completed" ? "done" : job.status === "failed" ? "failed" : "stopped";
 }
 
-/** A markdown heading (`## Files changed`): a section's name, not what was done. */
-const HEADING_LINE = /^\s{0,3}#{1,6}\s/;
-
 /**
  * The lines inside the first of `tags` that holds text in a task result's
  * envelope (`<output>`, `<preview>`, `<error>`: `task-summary.md`); none when
@@ -114,23 +125,47 @@ function envelope(text: string, tags: readonly string[]): string[] {
 	return [];
 }
 
-/** What a receipt says of `lines` (an agent's report): its first line that says something and is no heading, plainly. */
-function summaryLine(lines: readonly string[]): string {
-	return plainLine(lines.filter(line => !HEADING_LINE.test(line))) || plainLine(lines);
-}
-
-/** Whether `details` (a task call's result) spawned agent `id` at its top level. */
-function spawnsAgent(details: TaskToolDetails, id: string): boolean {
-	return details.results.some(result => result.id === id) || (details.progress ?? []).some(p => p.id === id);
-}
-
 /** The background job a tool card's result started, if any (`details.async.jobId`). */
-function cardJobId(call: ToolCall): string | undefined {
-	const details = untrack(() => call.facts.result())?.details;
+function cardJobId(details: unknown): string | undefined {
 	if (typeof details !== "object" || details === null || !("async" in details)) return undefined;
 	const async = details.async;
 	if (typeof async !== "object" || async === null || !("jobId" in async)) return undefined;
 	return typeof async.jobId === "string" ? async.jobId : undefined;
+}
+
+/** Matches in transcript order, even when an older card's result arrives after a newer one's. */
+class CardListings {
+	readonly #byId = new Map<string, Map<number, ToolCall>>();
+
+	add(id: string, index: number, call: ToolCall): void {
+		let cards = this.#byId.get(id);
+		if (!cards) this.#byId.set(id, (cards = new Map()));
+		cards.set(index, call);
+	}
+
+	remove(id: string, index: number): void {
+		const cards = this.#byId.get(id)!;
+		cards.delete(index);
+		if (cards.size === 0) this.#byId.delete(id);
+	}
+
+	card(id: string, order: "first" | "last"): ToolCall | undefined {
+		const cards = this.#byId.get(id);
+		if (!cards) return undefined;
+		let best = order === "first" ? Infinity : -Infinity;
+		let match: ToolCall | undefined;
+		for (const [index, call] of cards) {
+			if (order === "first" ? index < best : index > best) {
+				best = index;
+				match = call;
+			}
+		}
+		return match;
+	}
+
+	clear(): void {
+		this.#byId.clear();
+	}
 }
 
 /** A job id that cannot be a plain word: it holds a digit or a `-` (`test-1`, `bg_4`, `bun-test`). */
@@ -187,8 +222,15 @@ interface EditTally {
 }
 
 /** See the module docs. */
-export class FleetThreads implements FleetView {
-	readonly #host: FleetThreadsHost;
+export class FleetThreads<Block> implements FleetView {
+	readonly #host: FleetThreadsHost<Block>;
+	#indexed: readonly Block[] = [];
+	readonly #cardScope = new Owner(null);
+	readonly #parents = new Map<string, ToolCall>();
+	readonly #agentCards = new CardListings();
+	readonly #jobCards = new CardListings();
+	readonly #cardRoutes = signal(0);
+	readonly #observedParents = new Map<string, string | undefined>();
 	/** Unfolded agents: their reveal counters. */
 	readonly #open = signal<ReadonlyMap<string, number>>(new Map());
 	/** Job cards unfolded as threads. */
@@ -215,7 +257,7 @@ export class FleetThreads implements FleetView {
 	readonly #edits = new Map<string, EditTally>();
 	readonly #disposers: (() => void)[] = [];
 
-	constructor(host: FleetThreadsHost) {
+	constructor(host: FleetThreadsHost<Block>) {
 		this.#host = host;
 		this.#known = signal<ReadonlyMap<string, Known>>(new Map(), { equals: sameKnown });
 		this.#reachable = signal<ReadonlyMap<string, Known>>(new Map(), { equals: sameKnown });
@@ -227,11 +269,15 @@ export class FleetThreads implements FleetView {
 				const jobs = host.fleetJobs();
 				untrack(() => this.#remember(items, jobs));
 			});
+			effect(() => {
+				const blocks = host.transcript();
+				untrack(() => this.#indexCards(blocks));
+			});
 			// A click's route follows the tray's cards, the shown transcript's cards and which jobs exist.
 			effect(() => {
 				this.#known();
 				this.#items();
-				this.#host.transcript();
+				this.#cardRoutes();
 				this.#jobIds();
 				untrack(() => this.#syncReachable());
 			});
@@ -251,6 +297,7 @@ export class FleetThreads implements FleetView {
 
 	dispose(): void {
 		for (const dispose of this.#disposers.splice(0)) dispose();
+		this.#cardScope.dispose();
 	}
 
 	// ─── FleetView ──────────────────────────────────────────────────────────
@@ -340,7 +387,7 @@ export class FleetThreads implements FleetView {
 			const card = this.#taskCard(agent);
 			return card && { agent, card };
 		}
-		const card = this.#jobThreads.get(ref)?.call ?? this.#jobCard(ref);
+		const card = this.#jobThreads.get(ref)?.call ?? this.#jobCards.card(ref, "first");
 		return card && job ? { card, job } : undefined;
 	}
 
@@ -389,6 +436,7 @@ export class FleetThreads implements FleetView {
 
 	#syncReachable(): void {
 		const known = this.#known.peek();
+		if (!known.size) return;
 		const openable = this.#host.openableMentions(known.keys(), ref => this.canOpen(ref));
 		const next = new Map<string, Known>();
 		for (const [ref, item] of known) if (openable.has(ref)) next.set(ref, item);
@@ -418,25 +466,88 @@ export class FleetThreads implements FleetView {
 		return undefined;
 	}
 
-	/** The task card that spawned agent `id`: its observer's parent call, else the card listing it. */
-	#taskCard(id: string): ToolCall | undefined {
-		const parent = this.#host.observers.getSession(id)?.parentToolCallId;
-		let listing: ToolCall | undefined;
-		for (const call of this.#host.toolCalls()) {
-			if (call.name !== "task") continue;
-			if (parent !== undefined && call.id === parent) return call;
-			const details = untrack(() => call.facts.result())?.details;
-			if (isTaskToolDetails(details) && spawnsAgent(details, id)) listing = call;
+	/** Index only the appended suffix. An insertion, removal, reorder or view switch rebuilds it. */
+	#indexCards(blocks: readonly Block[]): void {
+		const previous = this.#indexed;
+		if (blocks === previous) return;
+		this.#indexed = blocks;
+		let start = previous.length;
+		if (blocks.length < start || !previous.every((block, i) => block === blocks[i])) {
+			this.#cardScope.reset();
+			this.#parents.clear();
+			this.#agentCards.clear();
+			this.#jobCards.clear();
+			this.#cardRoutes.update(n => n + 1);
+			start = 0;
 		}
-		return listing;
+		runWithOwner(this.#cardScope, () => {
+			for (let i = start; i < blocks.length; i++) {
+				const call = this.#host.toolCall(blocks[i]!);
+				if (call) this.#indexCard(call, i);
+			}
+		});
 	}
 
-	#jobCard(id: string): ToolCall | undefined {
-		for (const call of this.#host.toolCalls()) if (cardJobId(call) === id) return call;
-		return undefined;
+	#indexCard(call: ToolCall, index: number): void {
+		const task = call.name === "task";
+		if (task && !this.#parents.has(call.id)) {
+			this.#parents.set(call.id, call);
+			this.#cardRoutes.update(n => n + 1);
+		}
+		const result = call.facts.result;
+		let previousJob: string | undefined;
+		let previousAgents: Set<string> | undefined;
+		// A partial or final result can add, replace or retract the agents/job this same card lists.
+		effect(() => {
+			const details = result()?.details;
+			const job = cardJobId(details);
+			let changed = false;
+			if (job !== previousJob) {
+				if (previousJob !== undefined) this.#jobCards.remove(previousJob, index);
+				if (job !== undefined) this.#jobCards.add(job, index, call);
+				previousJob = job;
+				changed = true;
+			}
+			let agents: Set<string> | undefined;
+			if (task && isTaskToolDetails(details)) {
+				agents = new Set();
+				for (const agent of details.results) agents.add(agent.id);
+				if (details.progress) for (const agent of details.progress) agents.add(agent.id);
+			}
+			if (previousAgents) {
+				for (const id of previousAgents) {
+					if (agents?.has(id)) continue;
+					this.#agentCards.remove(id, index);
+					changed = true;
+				}
+			}
+			if (agents) {
+				for (const id of agents) {
+					if (previousAgents?.has(id)) continue;
+					this.#agentCards.add(id, index, call);
+					changed = true;
+				}
+			}
+			previousAgents = agents;
+			if (changed) this.#cardRoutes.update(n => n + 1);
+		});
+	}
+
+	/** The first task card with the observer's parent id, else the last card listing this agent. */
+	#taskCard(id: string): ToolCall | undefined {
+		const parent = this.#host.observers.getSession(id)?.parentToolCallId;
+		this.#observedParents.set(id, parent);
+		return (parent === undefined ? undefined : this.#parents.get(parent)) ?? this.#agentCards.card(id, "last");
 	}
 
 	#onObservers(): void {
+		for (const [id, previous] of this.#observedParents) {
+			const parent = this.#host.observers.getSession(id)?.parentToolCallId;
+			if (parent !== previous) {
+				this.#observedParents.set(id, parent);
+				this.#cardRoutes.update(n => n + 1);
+			}
+		}
 		// Tally edits on every change: a receipt counts the agent's whole run.
 		for (const id of this.#knownAgents()) this.#tallyEdits(id);
 		if (this.#open.peek().size > 0) this.#tick.update(n => n + 1);
@@ -470,7 +581,8 @@ export class FleetThreads implements FleetView {
 		for (const job of jobs.getAllJobs()) {
 			const agent = job.agentId;
 			ids += `${job.id} ${agent ?? ""} ${job.status}\n`;
-			if (job.foreground || job.request !== undefined || agent === undefined) continue;
+			if (job.foreground || job.request !== undefined || agent === undefined || this.#host.isTangent(agent))
+				continue;
 			if (job.ownerId !== undefined && job.ownerId !== MAIN_AGENT_ID) continue;
 			if (job.status === "running") this.#running.add(job.id);
 			else if (this.#running.delete(job.id)) settled.push([job, agent]);
@@ -498,8 +610,8 @@ export class FleetThreads implements FleetView {
 		const report = envelope(text, ["output", "preview"]);
 		const summary =
 			status === "failed"
-				? why || summaryLine(envelope(text, ["error"])) || summaryLine(report) || summaryLine(text.split("\n"))
-				: summaryLine(report) || plainLine(session?.progress?.recentOutput ?? []) || summaryLine(text.split("\n"));
+				? why || reportLine(envelope(text, ["error"])) || reportLine(report) || reportLine(text.split("\n"))
+				: reportLine(report) || plainLine(session?.progress?.recentOutput ?? []) || reportLine(text.split("\n"));
 		const details: Receipt = {
 			ref: agent,
 			kind: "agent",

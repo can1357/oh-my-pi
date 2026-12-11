@@ -587,7 +587,7 @@ export class NativeBackend {
 			case "checkout":
 				return;
 		}
-		if (event.sf !== this.id) return;
+		if (event.sf !== this.id || this.#options.active?.() === false) return;
 		const resolved = this.#reconciler!.resolve(event);
 		if (!resolved) {
 			logger.debug("TSP: event for an unknown node", { ev: event.ev, id: event.id });

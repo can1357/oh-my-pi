@@ -77,6 +77,39 @@ async function mount(template: () => SurfaceTemplate, options: FakeTernOptions =
 }
 
 describe("pages", () => {
+	it("covers a parked transcript without replacing its inline history or routing clicks into it", async () => {
+		const away = signal(false);
+		const calls: string[] = [];
+		const h = await mount(() => {
+			const main = <card key="main-card" head="Main history" onAction={act => calls.push(act)} />;
+			const worker = <text key="worker" text="Worker history" />;
+			return {
+				coverInline: away,
+				main: () => (away() ? worker : main),
+				dock: <editor key="input" />,
+			};
+		});
+		const inline = h.open("inline")[0]!.id;
+		const history = h.tern.doc(inline).shape("main");
+		const initialFrames = h.tern.frames.length;
+		away.set(true);
+		h.settle();
+		const screen = h.open("screen")[0]!.id;
+		expect(h.tern.doc(screen).shape("main")).toEqual([{ k: "text", p: { text: "Worker history" } }]);
+		expect(h.tern.doc(screen).shape("dock")).toEqual(h.tern.doc(inline).shape("dock"));
+		expect(h.tern.doc(inline).shape("main")).toEqual(history);
+		h.tern.event({ ev: "action", sf: inline, id: "main/main-card", act: "open" });
+		h.settle();
+		expect(calls).toEqual([]);
+
+		away.set(false);
+		h.settle();
+		expect(h.open("screen")).toEqual([]);
+		expect(h.tern.doc(inline).shape("main")).toEqual(history);
+		expect(h.tern.frames.slice(initialFrames).filter(frame => frame.sf === inline)).toEqual([]);
+		expect(h.tern.errors).toEqual([]);
+	});
+
 	it("draws a page on a screen surface of its own and resumes the session surface when it closes", async () => {
 		const note = signal("before");
 		const page = signal(false);
