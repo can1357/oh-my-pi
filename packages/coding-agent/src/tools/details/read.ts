@@ -315,7 +315,7 @@ export function formatMergedBraceLine(
 	if (shouldAddLineNumbers) {
 		return { model: `${startLine}-${endLine}|${merged}`, display: merged };
 	}
-	return { model: merged, display: merged };
+	return { model: `${startLine}-${endLine}:${merged}`, display: merged };
 }
 
 /** Format a structural summary using the supplied file-display preferences. */
