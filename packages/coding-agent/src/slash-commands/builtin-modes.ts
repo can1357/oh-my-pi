@@ -11,7 +11,12 @@ import {
 	resolveCliModel,
 	splitCliModelSpeed,
 } from "../config/model-resolver";
-import { type ModelSpeed, modelSpeedError } from "../config/service-tier";
+import {
+	MODEL_SPEED_TIERS,
+	type ModelSpeed,
+	modelSpeedError,
+	realizesServiceTierSetting,
+} from "../config/service-tier";
 import type { Settings } from "../config/settings";
 import {
 	applyModelPreset,
@@ -30,6 +35,7 @@ import { describeLoopLimitRuntime } from "../modes/loop-limit";
 import type { InteractiveModeContext } from "../modes/types";
 import ratchetKickoffPrompt from "../prompts/ratchet-kickoff.md" with { type: "text" };
 import type { AgentSession } from "../session/agent-session";
+import { isLocalAgentSession } from "../session/agent-session-handle";
 import { modelMentionSelector } from "../session/model-mention-syntax";
 import type { SamplingParameter } from "../session/session-entries";
 import { CLI_THINKING_LEVELS } from "../thinking/cli-levels";
@@ -159,6 +165,7 @@ const completeToggle = buildArgumentCompletions(subcommands({ on: "Enable this m
 
 /** Fast and Ultrafast toggle their own tier; the legacy `/fast ultra` always enables Ultrafast. */
 function speedToggle(name: "fast" | "ultrafast", description: string): SlashCommandSpec {
+	const label = name === "ultrafast" ? "Ultrafast" : "Fast";
 	return {
 		name,
 		inline: true,
@@ -167,24 +174,39 @@ function speedToggle(name: "fast" | "ultrafast", description: string): SlashComm
 		description,
 		allowArgs: true,
 		getTuiAutocompleteDescription: runtime => {
-			const ultra = name === "ultrafast";
-			return `${ultra ? "Ultrafast" : "Fast"}: ${speedTierEnabled(runtime.ctx.session, ultra) ? "on" : "off"}`;
+			const session = runtime.ctx.viewSession;
+			if (session.model && !realizesServiceTierSetting(MODEL_SPEED_TIERS[name], session.model)) {
+				return `${label}: unavailable for ${session.model.id}`;
+			}
+			if (!isLocalAgentSession(session)) return description;
+			return `${label}: ${speedTierEnabled(session, name === "ultrafast") ? "on" : "off"}`;
 		},
-		...replyHandlers(`Usage: /${name} [on|off]\nCheck status with /session info.`, (args, session) => {
-			const arg = args.toLowerCase();
-			const legacyUltra = name === "fast" && arg === "ultra";
-			const ultra = name === "ultrafast" || legacyUltra;
-			const label = ultra ? "Ultrafast" : "Fast";
-			const ultrafastEnabled = session.isUltrafastModeEnabled();
-			const enabled = speedTierEnabled(session, ultra);
-			const enable = toggleTarget(legacyUltra ? "on" : arg, enabled);
-			if (enable === undefined) return undefined;
-			const applied = ultra
-				? (!enable && !ultrafastEnabled) || session.setUltrafastMode(enable)
-				: session.setFastMode(enable);
-			if (!applied) return `${label} mode is unavailable for the current model.`;
-			return `${label} mode ${enable ? "enabled" : "disabled"}.`;
-		}),
+		...replyHandlers(
+			`Usage: /${name} [on|off]\nCheck status with /session info.`,
+			(args, session) => {
+				const arg = args.toLowerCase();
+				const legacyUltra = name === "fast" && arg === "ultra";
+				const ultra = name === "ultrafast" || legacyUltra;
+				const tier = legacyUltra ? "Ultrafast" : label;
+				const ultrafastEnabled = session.isUltrafastModeEnabled();
+				const enabled = speedTierEnabled(session, ultra);
+				const enable = toggleTarget(legacyUltra ? "on" : arg, enabled);
+				if (enable === undefined) return undefined;
+				const applied = ultra
+					? (!enable && !ultrafastEnabled) || session.setUltrafastMode(enable)
+					: session.setFastMode(enable);
+				if (!applied) {
+					const model = session.model;
+					let error = `${tier} is unavailable for ${model?.id ?? "the current model"}.`;
+					if (ultra && model && realizesServiceTierSetting("priority", model)) {
+						error += session.isFastModeActive() ? " Fast is already on." : " Use /fast on.";
+					}
+					return { error };
+				}
+				return `${tier} mode ${enable ? "enabled" : "disabled"}.`;
+			},
+			{ toast: false },
+		),
 	};
 }
 

@@ -152,7 +152,6 @@ export interface ModelControlsHost {
 	magicKeywordEnabled(keyword: MagicKeywordId): boolean;
 	emit(event: AgentSessionEvent): void;
 	emitSessionEvent(event: AgentSessionEvent): Promise<void>;
-	emitNotice(level: "info" | "warning" | "error", message: string, source?: string): void;
 }
 
 /** Owns model selection, thinking effort, role cycling, and service tiers. */
@@ -980,27 +979,13 @@ export class ModelControls {
 	setFastMode(enabled: boolean): boolean {
 		const model = this.#model;
 		const family = model ? serviceTierFamily(model) : undefined;
-		if (!model || !family) {
-			this.#host.emitNotice(
-				"info",
-				"The current model has no service-tier control for /fast to toggle.",
-				"priority",
-			);
-			return false;
-		}
+		if (!model || !family) return false;
 		if (!enabled) {
 			const tier = this.#serviceTierByFamily[family];
 			if (tier === "priority" || tier === "ultrafast") this.setServiceTierFamily(family, undefined);
 			return true;
 		}
-		if (family === "openai" && !shouldSendServiceTier("priority", model)) {
-			this.#host.emitNotice(
-				"info",
-				"The current model does not offer the priority (Fast) service tier.",
-				"priority",
-			);
-			return false;
-		}
+		if (family === "openai" && !shouldSendServiceTier("priority", model)) return false;
 		if (family === "anthropic" && this.#serviceTierByFamily.anthropic === "priority") {
 			clearAnthropicFastModeFallback(this.#host.providerSessionState);
 		}
@@ -1022,7 +1007,6 @@ export class ModelControls {
 			return true;
 		}
 		if (!model || serviceTierFamily(model) !== "openai" || !shouldSendServiceTier("ultrafast", model)) {
-			this.#host.emitNotice("info", "The current model does not offer the Ultrafast service tier.", "priority");
 			return false;
 		}
 		this.#rearmServiceTier(model, "ultrafast");

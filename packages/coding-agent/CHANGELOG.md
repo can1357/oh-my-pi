@@ -2,6 +2,15 @@
 
 ## [Unreleased]
 
+### Changed
+
+- `/fast` and `/ultrafast` autocomplete now indicate when the current model has no matching speed tier
+
+### Fixed
+
+- rejected `/fast` and `/ultrafast` commands now fail instead of reporting success to ACP hosts
+- `/fast` and `/ultrafast` now update the model indicator in Tern without a redundant popup. Unsupported speeds show a warning instead, with `/fast on` suggested when available.
+
 ## [19.5.1] - 2026-12-11
 
 ### Added

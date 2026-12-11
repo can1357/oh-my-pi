@@ -38,7 +38,6 @@ function harness(options: { reasoning?: boolean; efforts?: readonly Effort[]; ce
 			clearInheritedProviderPromptCacheKey: () => {},
 			clearActiveRetryFallback: () => {},
 			emit: () => {},
-			emitNotice: () => {},
 		} as unknown as ModelControlsHost,
 		{ thinkingLevelCeiling: options.ceiling },
 	);

@@ -158,9 +158,9 @@ describe("/fast targets the current model's service-tier family", () => {
 		expect(plain.isFastModeActive()).toBe(false);
 	});
 
-	const codexModel = (serviceTiers: string[]) =>
+	const codexModel = (serviceTiers: string[], id = "gpt-6.1-sol") =>
 		tierModel({
-			id: "gpt-6.1-sol",
+			id,
 			api: "openai-codex-responses",
 			provider: "openai-codex",
 			baseUrl: "https://chatgpt.com/backend-api",
@@ -202,7 +202,7 @@ describe("/fast targets the current model's service-tier family", () => {
 	});
 	async function runCommand(session: AgentSession, text: string) {
 		const outputs: string[] = [];
-		await executeAcpBuiltinSlashCommand(text, {
+		const result = await executeAcpBuiltinSlashCommand(text, {
 			session,
 			sessionManager: session.sessionManager,
 			settings: session.settings,
@@ -213,14 +213,30 @@ describe("/fast targets the current model's service-tier family", () => {
 			refreshCommands: () => {},
 			reloadPlugins: async () => {},
 		});
-		return outputs;
+		return { result, outputs };
 	}
 
-	it("reports /fast as unavailable for a model with no service-tier control", async () => {
+	it("rejects /fast on a model with no service-tier control", async () => {
 		const session = createSession(fireworks);
-		const outputs = await runCommand(session, "/fast");
-		expect(outputs[0]).toContain("unavailable");
+		const { result } = await runCommand(session, "/fast");
+		expect(result).toMatchObject({ failed: true });
 		expect(session.serviceTierByFamily).toEqual({});
+	});
+
+	it("suggests Fast on priority-only Astra without silently selecting it", async () => {
+		const session = createSession(codexModel(["priority"], "gpt-6.3-astra"));
+		const { result, outputs } = await runCommand(session, "/ultrafast");
+		expect(result).toMatchObject({ failed: true });
+		expect(outputs[0]).toContain("gpt-6.3-astra");
+		expect(outputs[0]).toContain("/fast on");
+		expect(session.serviceTierByFamily).toEqual({});
+
+		await runCommand(session, "/fast on");
+		expect(session.isFastModeActive()).toBe(true);
+		const legacy = await runCommand(session, "/fast ultra");
+		expect(legacy.result).toMatchObject({ failed: true });
+		expect(legacy.outputs[0]).not.toContain("/fast on");
+		expect(session.serviceTierByFamily).toEqual({ openai: "priority" });
 	});
 
 	it("switches between distinct Fast and Ultrafast tiers and toggles each off", async () => {
@@ -229,7 +245,7 @@ describe("/fast targets the current model's service-tier family", () => {
 		expect(session.serviceTierByFamily).toEqual({ openai: "priority" });
 		await runCommand(session, "/ultrafast");
 		expect(session.serviceTierByFamily).toEqual({ openai: "ultrafast" });
-		const outputs = await runCommand(session, "/session info");
+		const { outputs } = await runCommand(session, "/session info");
 		expect(outputs[0]).toContain("Fast tier: Ultrafast");
 		await runCommand(session, "/fast");
 		expect(session.serviceTierByFamily).toEqual({ openai: "priority" });
