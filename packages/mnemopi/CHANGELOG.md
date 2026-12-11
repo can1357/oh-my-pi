@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed vector-only recall missing relevant memories when using Qwen3 or Harrier embedding models. These models now use a minimum cosine similarity of `0.5` instead of `0.65`. Override the threshold with the `MNEMOPI_DENSE_MIN_COSINE` environment variable or the `embeddings.denseMinCosine` setting ([#21805](https://github.com/can1357/oh-my-pi/issues/21805)).
+
 ## [19.4.10] - 2026-12-09
 
 ### Fixed

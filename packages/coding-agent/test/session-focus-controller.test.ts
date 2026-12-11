@@ -96,6 +96,7 @@ function makeHarness(
 		},
 		hud: { status: { background: { inView: { set() {} } } }, jobs: { inView: { set() {} } } },
 		clearWorking: () => false,
+		parkView() {},
 		clearTransientSessionUi: () => counts.clearUi++,
 		renderInitialMessages: async () => {
 			counts.render++;
