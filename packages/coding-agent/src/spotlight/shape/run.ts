@@ -27,8 +27,12 @@ export interface Run {
 	rank?: SpotlightRank;
 	/** Normalised lines this call's cuts hid; they join {@link ShapeState.hidden} only if the shaped text is kept. */
 	hid: Set<string>;
+	/** Meaningful normalized lines the candidate window/seen cuts hide, for next-call matching. */
+	collapsed: Set<string>;
 	/** Code spans this call folded, per absolute path; they join {@link ShapeState.folded} only if the text is kept. */
 	folds: Map<string, [number, number][]>;
+	/** Previously folded file ranges present in this input, with the 0-based base row corresponding to `first`. */
+	recoveries?: Map<string, { first: number; last: number; row: number }[]>;
 	/** A cut's saved copy, as its footer names it; written only if the shaped text is kept. */
 	copy?: string;
 	/** {@link base} indexed by line text, built on first use. */
@@ -54,17 +58,23 @@ export function bump(run: Run, key: string, by = 1): void {
 	run.stats[key] = (run.stats[key] ?? 0) + by;
 }
 
-/** Most characters of lines per Spotlight request; a longer output is scored in chunks, one request each. */
-const CHUNK_CHARS = 32_000;
-/** Longest item sent: a line's head says what it is, and one huge line must not overflow a request. */
-const ITEM_CHARS = 4_000;
+/** A single ranking's items in source order. Align its reply with the original lines, leaving blanks unscored. */
+export function scorableLines(lines: readonly string[]) {
+	const items = lines.filter(line => /\S/.test(line));
+	return {
+		items,
+		align(scores: number[]): (number | null)[] {
+			if (items.length === lines.length) return scores;
+			let i = 0;
+			return lines.map(line => (/\S/.test(line) ? scores[i++] : null));
+		},
+	};
+}
 
 /**
- * Spotlight's score per line of `lines` (null for blank lines, which are not sent), or null when any request did not
- * answer or the scorer is score-free (nothing is sent): callers then fall back to a rule that needs no scores. Scores
- * of different chunks are compared as if they came from one request. The scores
- * land on the base lines `origin` names (by default the base lines the scored lines equal; `null` for lines that are
- * none, such as compacted data).
+ * Score the nonblank lines together, or return null for the caller's no-score fallback if the scorer is score-free
+ * or fails. Heat lands on the base lines `origin` names (by default the base lines the scored lines equal; `null`
+ * for lines that are none, such as compacted data).
  */
 export async function scoreLines(
 	run: Run,
@@ -72,61 +82,28 @@ export async function scoreLines(
 	origin?: Origin | null,
 ): Promise<(number | null)[] | null> {
 	if (run.scorer.scoreFree) return null;
-	const index: number[] = [];
-	lines.forEach((line, i) => {
-		if (line.trim()) index.push(i);
-	});
-	const scores: (number | null)[] = lines.map(() => null);
-	if (!index.length) return scores;
-	const chunks: [number, number][] = [];
-	let from = 0;
-	let chars = 0;
-	index.forEach((line, k) => {
-		const size = Math.min(lines[line].length, ITEM_CHARS) + 1;
-		if (k > from && chars + size > CHUNK_CHARS) {
-			chunks.push([from, k]);
-			from = k;
-			chars = 0;
-		}
-		chars += size;
-	});
-	chunks.push([from, index.length]);
+	const { items, align } = scorableLines(lines);
+	if (!items.length) return align([]);
 	const started = performance.now();
-	/** Every chunk's items, in chunk order: one `score` call per chunk, whichever ranker answers. */
-	const scoreChunks = (scorer: Scorer) =>
-		Promise.all(
-			chunks.map(([a, b]) =>
-				scorer.score(
-					index.slice(a, b).map(i => lines[i].slice(0, ITEM_CHARS)),
-					run.ctx,
-					run.signal,
-				),
-			),
-		);
-	let answers = await scoreChunks(run.scorer);
-	bump(run, "spotlightCalls", chunks.length);
-	bump(run, "spotlightItems", index.length);
-	const failed = answers.filter(a => a === null).length;
-	if (failed) bump(run, "spotlightFailures", failed);
-	// One ranker per call: a chunk the first ranker could not answer moves the whole call to the fallback, because
-	// its scores are not comparable with the other ranker's.
-	const fallback = failed > 0 ? run.scorer.fallback : undefined;
+	let answer = await run.scorer.score(items, run.ctx, run.signal);
+	bump(run, "spotlightCalls");
+	bump(run, "spotlightItems", items.length);
+	// One ranker per call: when the first ranker cannot answer, the fallback reranks every item, because its scores
+	// are not comparable with the other ranker's.
+	const fallback = answer === null ? run.scorer.fallback : undefined;
+	if (answer === null) bump(run, "spotlightFailures");
 	if (fallback) {
 		bump(run, "reranked");
-		answers = await scoreChunks(fallback);
-		if (answers.every(answer => answer === null)) bump(run, "spotlightFailures", chunks.length);
+		answer = await fallback.score(items, run.ctx, run.signal);
+		if (answer === null) bump(run, "spotlightFailures");
 	}
 	bump(run, "spotlightMs", Math.round(performance.now() - started));
-	if (answers.some(answer => answer === null)) {
+	if (answer === null) {
 		// No ranker answered: the caller cuts by its unranked rules.
 		bump(run, "fallbacks");
 		return null;
 	}
-	chunks.forEach(([a], c) => {
-		(answers[c] as number[]).forEach((s, k) => {
-			scores[index[a + k]] = s;
-		});
-	});
+	const scores = align(answer);
 	if (origin !== null) noteHeat(run, scores, origin ?? alignedTo(run, lines));
 	return scores;
 }

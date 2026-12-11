@@ -184,7 +184,7 @@ export async function shapeToolBlocks(
 		// What counts as seen is what is in the model's context now, whatever left it since the last result.
 		const context = session.getContextMessages?.();
 		if (context) syncSeen(state, context);
-		noteCall(state, ctx, call.tool, call.command ?? "", toolCallId);
+		const cuts = noteCall(state, ctx, call.tool, call.command ?? "", toolCallId);
 		const shapedBlocks: ShapedBlock[] = [];
 		for (const [i, block] of blocks.entries()) {
 			const tokens = plainTokens[i];
@@ -194,6 +194,7 @@ export async function shapeToolBlocks(
 					ctx,
 					coins.scoreFree ? SCORE_FREE_SCORER : scorer,
 					state,
+					cuts,
 					experiment.sink,
 					signal,
 					coins.holdout,
@@ -324,7 +325,7 @@ async function originalOf(
 			...(trace.rank ? { rank: trace.rank } : {}),
 			...(read && !read.selected ? { wholeFile: true as const } : {}),
 		});
-		heat += encodeHeat(trace.scores).padEnd(lines, "-");
+		heat += encodeHeat(trace.scores, SPOTLIGHT_VIEW_LINES).padEnd(lines, "-");
 		kept.push(...trace.kept);
 		why.push(...trace.why);
 		at += lines;

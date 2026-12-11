@@ -1,5 +1,6 @@
 import { describe, expect, it } from "bun:test";
-import { type AssistantMessage, type AssistantMessageEvent, type ToolCall } from "@oh-my-pi/pi-ai";
+import { type AssistantMessage, type AssistantMessageEvent, type TextContent, type ToolCall } from "@oh-my-pi/pi-ai";
+import { parseStreamingJson } from "@oh-my-pi/pi-utils";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { ProviderHttpError } from "@oh-my-pi/pi-ai/error";
 import {
@@ -8,6 +9,7 @@ import {
 	kCursorExecResolved,
 	setStreamingPartialJson,
 } from "@oh-my-pi/pi-ai/utils/block-symbols";
+import { builtinCredentialSecretEntries } from "@oh-my-pi/pi-coding-agent/secrets";
 import { deobfuscateToolArguments } from "@oh-my-pi/pi-coding-agent/secrets/message-transform";
 import { SecretObfuscator } from "@oh-my-pi/pi-coding-agent/secrets/obfuscator";
 import { obfuscateProviderError, obfuscateProviderStream } from "@oh-my-pi/pi-coding-agent/secrets/provider-stream";
@@ -51,6 +53,35 @@ async function collect(stream: AssistantMessageEventStream): Promise<AssistantMe
 	return events;
 }
 
+/** `raw` as it stands now: the projector reads a delta's partial after later deltas have arrived. */
+function snapshot(raw: AssistantMessage): AssistantMessage {
+	return { ...raw, content: raw.content.map(block => ({ ...block })) };
+}
+
+/** Stream `text` into a fresh block of `raw` in `size`-character deltas, growing the block as providers do. */
+function pushBlockDeltas(
+	inner: AssistantMessageEventStream,
+	raw: AssistantMessage,
+	type: "text" | "thinking",
+	text: string,
+	size: number,
+): void {
+	const block = type === "text" ? { type, text: "" } : { type, thinking: "" };
+	const index = raw.content.push(block) - 1;
+	inner.push({ type: `${type}_start`, contentIndex: index, partial: raw });
+	for (let at = 0; at < text.length; at += size) {
+		const delta = text.slice(at, at + size);
+		if (block.type === "text") block.text += delta;
+		else block.thinking += delta;
+		inner.push({ type: `${type}_delta`, contentIndex: index, delta, partial: snapshot(raw) });
+	}
+	inner.push({ type: `${type}_end`, contentIndex: index, content: text, partial: raw });
+}
+
+function deltasOf(events: AssistantMessageEvent[], type: "text_delta" | "thinking_delta" | "toolcall_delta") {
+	return events.filter((event): event is Extract<AssistantMessageEvent, { delta: string }> => event.type === type);
+}
+
 describe("provider secret stream", () => {
 	it("holds split text and lookaround matches out of deltas and mutable partials", async () => {
 		const { raw, obfuscator, inner, stream } = fixture();
@@ -72,11 +103,17 @@ describe("provider secret stream", () => {
 		const events = await collect(stream);
 		const maskedText = obfuscator.obfuscate(text);
 		const maskedThinking = obfuscator.obfuscate(thinking);
+		// The clean word streams at once; the token holding the literal waits until it is whole.
 		expect(events).toMatchObject([
 			{ type: "start", partial: { content: [] } },
 			{ type: "text_start", partial: { content: [{ type: "text", text: "" }] } },
-			{ type: "thinking_start", partial: { content: [{ text: "" }, { thinking: "" }] } },
-			{ type: "text_delta", delta: maskedText, partial: { content: [{ text: maskedText }, { thinking: "" }] } },
+			{ type: "text_delta", delta: "visible ", partial: { content: [{ text: "visible " }] } },
+			{ type: "thinking_start", partial: { content: [{ text: "visible " }, { thinking: "" }] } },
+			{
+				type: "text_delta",
+				delta: maskedText.slice("visible ".length),
+				partial: { content: [{ text: maskedText }, { thinking: "" }] },
+			},
 			{ type: "text_end", content: maskedText },
 			{ type: "thinking_delta", delta: maskedThinking },
 			{ type: "thinking_end", content: maskedThinking },
@@ -140,6 +177,95 @@ describe("provider secret stream", () => {
 		expect(getStreamingPartialJson(call)).toBe(wire);
 	});
 
+	it("streams redacted text ahead of the block end without showing part of a secret", async () => {
+		const { raw, obfuscator, inner, stream } = fixture();
+		const text = `The quick brown fox jumps over ${LITERAL} and keeps running past the lazy dog until dusk.`;
+		inner.push({ type: "start", partial: raw });
+		pushBlockDeltas(inner, raw, "text", text, 3);
+		inner.push({ type: "done", reason: "stop", message: raw });
+
+		const events = await collect(stream);
+		const masked = obfuscator.obfuscate(text);
+		const deltas = deltasOf(events, "text_delta");
+		const end = events.findIndex(event => event.type === "text_end");
+		expect(deltas.map(event => event.delta).join("")).toBe(masked);
+		for (const event of deltas) expect(masked.startsWith((event.partial.content[0] as TextContent).text)).toBe(true);
+		// The masked literal and the words after it streamed before the block ended.
+		const streamed = deltas.filter(event => events.indexOf(event) < end).map(event => event.delta);
+		expect(streamed.join("").length).toBeGreaterThan(masked.indexOf(" and keeps"));
+		expect(JSON.stringify(events)).not.toContain("synthetic-stream");
+	});
+
+	it("streams compact redacted tool JSON that the finished arguments extend", async () => {
+		const { raw, obfuscator, inner, stream } = fixture("toolUse");
+		const args = { command: `echo one two three ${LITERAL} four five six seven eight`, i: "print the words" };
+		const wire = JSON.stringify(args, null, 2);
+		const call: ToolCall = { type: "toolCall", id: "call-1", name: "bash", arguments: {} };
+		inner.push({ type: "start", partial: raw });
+		raw.content.push(call);
+		inner.push({ type: "toolcall_start", contentIndex: 0, partial: raw });
+		for (let at = 0; at < wire.length; at += 5) {
+			const json = wire.slice(0, at + 5);
+			setStreamingPartialJson(call, json);
+			call.arguments = parseStreamingJson(json);
+			inner.push({ type: "toolcall_delta", contentIndex: 0, delta: wire.slice(at, at + 5), partial: snapshot(raw) });
+		}
+		call.arguments = args;
+		inner.push({ type: "toolcall_end", contentIndex: 0, toolCall: call, partial: raw });
+		inner.push({ type: "done", reason: "toolUse", message: raw });
+
+		const events = await collect(stream);
+		const masked = { ...args, command: obfuscator.obfuscate(args.command) };
+		const final = JSON.stringify(masked);
+		const deltas = deltasOf(events, "toolcall_delta");
+		const end = events.findIndex(event => event.type === "toolcall_end");
+		expect(deltas.map(event => event.delta).join("")).toBe(final);
+		expect(events.indexOf(deltas[0]!)).toBeLessThan(end);
+		for (const event of deltas) {
+			const json = getStreamingPartialJson(event.partial.content[0] as ToolCall)!;
+			expect(final.startsWith(json)).toBe(true);
+			expect((event.partial.content[0] as ToolCall).arguments).toEqual(parseStreamingJson(json));
+		}
+		expect(events[end]).toMatchObject({ toolCall: { arguments: masked } });
+		expect(JSON.stringify(events)).not.toContain("synthetic-stream");
+		// Until its end, every partial marks the call as streaming: without streamed JSON, the
+		// transcript takes `{}` at `toolcall_start` for final arguments and draws a card too early.
+		const streamed = events.slice(0, end).flatMap(event => ("partial" in event ? event.partial.content : []));
+		expect(streamed.length).toBeGreaterThan(deltas.length);
+		for (const block of streamed) expect(getStreamingPartialJson(block as ToolCall)).toBeDefined();
+		const ended = events[end];
+		expect(ended?.type === "toolcall_end" && getStreamingPartialJson(ended.toolCall)).toBeUndefined();
+	});
+
+	it("holds a private key block until its armor closes", async () => {
+		const { raw } = fixture();
+		const inner = new AssistantMessageEventStream();
+		const obfuscator = new SecretObfuscator(builtinCredentialSecretEntries(), "Q".repeat(43));
+		const stream = obfuscateProviderStream(obfuscator, inner);
+		const armor = (edge: string) => `-----${edge} PRIVATE KEY-----`;
+		const key = [armor("BEGIN"), "MIIEvQIBADANBgkqhkiG9w0BAQEFAASC", "BKcwggSjAgEAAoIBAQC7", armor("END")].join("\n");
+		const thinking = `I will read this key:\n${key}\nand then continue with the rest of the plan in a few more words.`;
+		inner.push({ type: "start", partial: raw });
+		pushBlockDeltas(inner, raw, "thinking", thinking, 4);
+		inner.push({ type: "done", reason: "stop", message: raw });
+
+		const events = await collect(stream);
+		const masked = obfuscator.obfuscate(thinking);
+		const deltas = deltasOf(events, "thinking_delta");
+		const end = events.findIndex(event => event.type === "thinking_end");
+		expect(masked).not.toContain("MIIEvQ");
+		expect(deltas.map(event => event.delta).join("")).toBe(masked);
+		// The text before the key streams while the key waits for its END line, then the masked key arrives whole.
+		let shown = "";
+		const prefixes = deltas.map(event => (shown += event.delta));
+		const beforeKey = prefixes.indexOf("I will read this key:\n");
+		expect(beforeKey).toBeGreaterThan(0);
+		expect(prefixes[beforeKey + 1]!.startsWith(masked.slice(0, masked.indexOf("\nand then")))).toBe(true);
+		const streamed = deltas.filter(event => events.indexOf(event) < end).map(event => event.delta);
+		expect(streamed.join("").length).toBeGreaterThan(masked.indexOf("and then"));
+		expect(JSON.stringify(events)).not.toContain("MIIEvQ");
+	});
+
 	it("redacts error events and releases pending text from the terminal message only", async () => {
 		const { raw, obfuscator, inner, stream } = fixture("error");
 		raw.content.push({ type: "text", text: LITERAL });
@@ -185,7 +311,11 @@ describe("provider secret stream", () => {
 
 		const events = await collect(stream);
 		const expected = obfuscator.withOutputRedaction(() => `${obfuscator.obfuscate(LITERAL)} ${placeholder}`);
-		expect(events.find(event => event.type === "text_delta")?.delta).toBe(expected);
+		expect(
+			deltasOf(events, "text_delta")
+				.map(event => event.delta)
+				.join(""),
+		).toBe(expected);
 		expect((await stream.result()).content).toMatchObject([{ text: expected }]);
 		expect(obfuscator.obfuscates()).toBe(false);
 	});
