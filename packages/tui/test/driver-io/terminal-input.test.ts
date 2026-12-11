@@ -809,6 +809,9 @@ describe("ProcessTerminalInput terminal quirks", () => {
 			begin({ env, hello: HELLO, tmux }).out().includes(HELLO);
 		expect(sent({})).toBe(true);
 		expect(sent({ PI_TUI_NATIVE: "0" })).toBe(false);
+		expect(sent({ TERM_PROGRAM: "tern", TERN_TSP: "0" })).toBe(false);
+		expect(sent({ TERN_TSP: "0", PI_TUI_NATIVE: "1" })).toBe(false);
+		expect(sent({ TERN_TSP: "1" })).toBe(true);
 		expect(sent({ STY: "1.pts" })).toBe(false);
 		expect(sent({ ZELLIJ: "0", PI_TUI_NATIVE: "1" })).toBe(true);
 		expect(sent({ DEVENV_RELOAD_FILE: "/tmp/r" })).toBe(false);

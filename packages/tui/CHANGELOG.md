@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Set `TERN_TSP=0` to use omp’s text interface instead of Tern’s native surfaces for a single run, even when `PI_TUI_NATIVE=1` is set. This has the same effect as setting `PI_TUI_NATIVE=0`.
+
 ## [19.5.0] - 2026-12-11
 
 ### Added
