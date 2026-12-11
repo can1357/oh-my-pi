@@ -81,7 +81,10 @@ export interface TtsrCoordinatorHost {
 	sessionManager: SessionManager;
 	settings: Settings;
 	emitSessionEvent(event: AgentSessionEvent): Promise<void>;
-	schedulePostPromptTask(task: (signal: AbortSignal) => Promise<void>, options?: { delayMs?: number }): void;
+	schedulePostPromptTask(
+		task: (signal: AbortSignal) => Promise<void>,
+		options?: { delayMs?: number; onSkip?: () => void },
+	): void;
 	scheduleAgentContinue(options: TtsrContinueOptions): void;
 	promptGeneration(): number;
 	/** Judge for `question` rules, or `undefined` while judged rules are off (`ttsr.judge`). */
@@ -909,7 +912,17 @@ export class TtsrCoordinator {
 					onError: () => this.resolveResume(),
 				});
 			},
-			{ delayMs: 50 },
+			{
+				delayMs: 50,
+				onSkip: () => {
+					if (this.#retryToken !== retryToken) return;
+					this.#abortPending = false;
+					this.#pendingInjections = [];
+					this.#pendingExcerpts = {};
+					this.#dropLoopToolBuckets();
+					this.resolveResume();
+				},
+			},
 		);
 		return true;
 	}
