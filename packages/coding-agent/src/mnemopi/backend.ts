@@ -107,6 +107,7 @@ async function installMnemopiState(
 		throw error;
 	}
 	state.lastRecallSnippet = inherited?.lastRecallSnippet;
+	state.lastRecallOrigin = inherited?.lastRecallOrigin;
 	const previous = setMnemopiSessionState(session, state);
 	await previous?.dispose();
 	try {
@@ -166,13 +167,33 @@ export const mnemopiBackend: MemoryBackend = {
 	async buildDeveloperInstructions(_agentDir, _cwd, settings, session, taskDepth): Promise<string | undefined> {
 		return withLoopPhase("mnemopi.recall", () => {
 			const state = getMnemopiSessionState(session);
-			const primary = state?.aliasOf ?? state;
 			const subagent = (taskDepth ?? 0) > 0 || state?.aliasOf !== undefined;
-			const parts = [renderMnemopiInstructions(settings, subagent)];
-			if (primary?.lastRecallSnippet) parts.push(primary.lastRecallSnippet);
-			const rendered = parts.join("\n\n").trim();
+			const rendered = renderMnemopiInstructions(settings, subagent).trim();
 			if (!rendered) return undefined;
 			return truncateApproxTokens(rendered, cfgMnemopiInjectionTokenLimit.get(settings));
+		});
+	},
+
+	buildRecallPromptBlock(settings, session, taskDepth): string | undefined {
+		return withLoopPhase("mnemopi.recall", () => {
+			const state = getMnemopiSessionState(session);
+			const primary = state?.aliasOf ?? state;
+			const snippet = primary?.lastRecallSnippet;
+			if (!snippet) return undefined;
+			const subagent = (taskDepth ?? 0) > 0 || state?.aliasOf !== undefined;
+			// A resumed owning session keeps its persisted recall bytes verbatim even when the
+			// current injection token budget is smaller, matching `beforeAgentStartPrompt`.
+			if (!subagent && primary?.lastRecallOrigin === "persisted") {
+				return snippet;
+			}
+			const instructions = renderMnemopiInstructions(settings, subagent);
+			const budgeted = truncateApproxTokens(
+				[instructions, snippet].join("\n\n").trim(),
+				cfgMnemopiInjectionTokenLimit.get(settings),
+			)
+				.slice(instructions.length)
+				.trim();
+			return budgeted || undefined;
 		});
 	},
 

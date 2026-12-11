@@ -5,7 +5,7 @@ import type { ImageContent } from "@oh-my-pi/pi-ai";
 import { CompactionCancelledError } from "@oh-my-pi/pi-agent-core/compaction";
 import { errorMessage, logger, setProjectDir } from "@oh-my-pi/pi-utils";
 import { type CwdRescopeOptions, rescopeSessionToCwd } from "../session/cwd-rescope";
-import { memoryStatsUnavailableMessage, resolveMemoryBackend } from "../memory-backend";
+import { buildMemoryPromptPayload, memoryStatsUnavailableMessage, resolveMemoryBackend } from "../memory-backend";
 import type { InteractiveModeContext } from "../modes/types";
 import { continuesConversation } from "../modes/utils/conversation-position";
 import {
@@ -376,7 +376,7 @@ async function handleMemory(command: ParsedSlashCommand, runtime: SlashCommandRu
 	const agentDir = settings.getAgentDir();
 	switch (verb) {
 		case "view": {
-			const payload = await backend.buildDeveloperInstructions(agentDir, cwd, settings, session);
+			const payload = await buildMemoryPromptPayload(backend, agentDir, cwd, settings, session);
 			await runtime.output(payload || "Memory payload is empty.");
 			return;
 		}

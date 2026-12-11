@@ -221,11 +221,14 @@ export interface MnemopiSessionStateOptions {
  * identity, config, and every scoped-bank operation. A subagent worker holds a remote
  * implementation whose banks are main's live stores.
  */
+export type MnemopiRecallOrigin = "fresh" | "persisted";
+
 export interface MnemopiSessionStateApi {
 	readonly sessionId: string;
 	readonly config: MnemopiBackendConfig;
 	readonly hasRecalledForFirstTurn: boolean;
 	readonly lastRecallSnippet?: string;
+	readonly lastRecallOrigin?: MnemopiRecallOrigin;
 	readonly aliasOf?: MnemopiSessionStateApi;
 	getScopedRetainTarget(): MnemopiBankTarget;
 	getScopedRecallTargets(): readonly MnemopiBankTarget[];
@@ -275,6 +278,7 @@ export class MnemopiSessionState implements MnemopiSessionStateApi {
 	lastRetainedTurn: number;
 	hasRecalledForFirstTurn: boolean;
 	lastRecallSnippet?: string;
+	lastRecallOrigin?: MnemopiRecallOrigin;
 	unsubscribe?: () => void;
 	/** Load of the retained-turn cursor from the retain bank; cleared when the conversation changes. */
 	#retentionCursor: Promise<void> | undefined;
@@ -353,6 +357,7 @@ export class MnemopiSessionState implements MnemopiSessionStateApi {
 		this.#retentionCursor = undefined;
 		this.hasRecalledForFirstTurn = false;
 		this.lastRecallSnippet = undefined;
+		this.lastRecallOrigin = undefined;
 	}
 
 	getScopedRecallTargets(): readonly MnemopiScopedMemory[] {
@@ -808,7 +813,7 @@ export class MnemopiSessionState implements MnemopiSessionStateApi {
 					content: changes.content,
 					details: { scope, memories: changes.memories } satisfies MemoryRecallChangesDetails,
 				},
-				commit: () => this.#commitRecall(generation, persisted.text, undefined),
+				commit: () => this.#commitRecall(generation, persisted.text, undefined, "persisted"),
 			};
 		}
 		const truncated = withLoopPhase("mnemopi.recall", () => {
@@ -823,10 +828,11 @@ export class MnemopiSessionState implements MnemopiSessionStateApi {
 		// resume recalls afresh.
 		const record = recall && this.#deliveredRecall(recall, budget, truncated);
 		// The staged block and the transcript carry it as delivered; the session caches the
-		// full one, which every later prompt render cuts to the current budget.
+		// full one, which every later prompt render cuts to the current budget (whereas a
+		// `"persisted"` recall on resume is kept verbatim even under a smaller budget).
 		return {
 			context: record?.text || undefined,
-			commit: () => this.#commitRecall(generation, recall?.text ?? "", record),
+			commit: () => this.#commitRecall(generation, recall?.text ?? "", record, "fresh"),
 		};
 	}
 
@@ -834,10 +840,18 @@ export class MnemopiSessionState implements MnemopiSessionStateApi {
 	 * Adopts a first-turn recall block unless a newer turn or reset superseded it, and
 	 * writes a fresh recall, `record`, to the transcript.
 	 */
-	#commitRecall(generation: number, text: string, record: PersistedRecall | undefined): boolean {
+	#commitRecall(
+		generation: number,
+		text: string,
+		record: PersistedRecall | undefined,
+		origin: MnemopiRecallOrigin,
+	): boolean {
 		if (this.#recallGeneration !== generation) return false;
 		this.hasRecalledForFirstTurn = true;
-		if (text) this.lastRecallSnippet = text;
+		if (text) {
+			this.lastRecallSnippet = text;
+			this.lastRecallOrigin = origin;
+		}
 		if (record) persistRecall(this.session.sessionManager, getMnemopiRecallScope(this.config), record);
 		return true;
 	}
@@ -1004,7 +1018,8 @@ export class MnemopiSessionState implements MnemopiSessionStateApi {
 		}
 		// A claimed user turn or a transcript reset supersedes this background
 		// lookup. Do not consume its first recall or overwrite its prompt context.
-		if (!this.#commitRecall(generation, context ?? "", record)) return;
+		const origin: MnemopiRecallOrigin = persisted !== undefined ? "persisted" : "fresh";
+		if (!this.#commitRecall(generation, context ?? "", record, origin)) return;
 		if (!context) return;
 		try {
 			await this.session.refreshBaseSystemPrompt();
