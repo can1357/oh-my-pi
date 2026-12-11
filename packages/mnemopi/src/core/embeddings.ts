@@ -222,14 +222,16 @@ export function denseMinCosineForModel(model: string): number {
 /**
  * Cosine a stored memory needs to count as a dense hit for `model`. Reads (in order): the active
  * runtime scope's `embeddings.denseMinCosine`, then `MNEMOPI_DENSE_MIN_COSINE`, then the model
- * family default. Clamped to [0, 1].
+ * family default. A value that is not finite or not positive is ignored and the next source is
+ * read; a finite positive value is capped at 1.
  */
 export function effectiveDenseMinCosine(model: string): number {
-	const clamp = (value: number) => Math.min(1, Math.max(0, value));
+	const usable = (value: number | undefined): value is number =>
+		value !== undefined && Number.isFinite(value) && value > 0;
 	const override = activeEmbeddingOptions()?.denseMinCosine;
-	if (override !== undefined) return clamp(override);
+	if (usable(override)) return Math.min(1, override);
 	const envValue = Number.parseFloat($env.MNEMOPI_DENSE_MIN_COSINE ?? "");
-	if (Number.isFinite(envValue)) return clamp(envValue);
+	if (usable(envValue)) return Math.min(1, envValue);
 	return denseMinCosineForModel(model);
 }
 
