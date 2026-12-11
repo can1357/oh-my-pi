@@ -155,7 +155,11 @@ function ffmpegRelease(): Promise<FfmpegRelease | undefined> {
 async function probeFfmpegRelease(binary: string): Promise<FfmpegRelease | undefined> {
 	try {
 		const child = Bun.spawn([binary, "-version"], { stdout: "pipe", stderr: "pipe" });
-		const [stdout] = await Promise.all([readStream(child.stdout), readStream(child.stderr), child.exited]);
+		const [stdout] = await Promise.all([
+			Bun.readableStreamToText(child.stdout),
+			Bun.readableStreamToText(child.stderr),
+			child.exited,
+		]);
 		const match = /^ffmpeg version n?(\d+)\.(\d+)/.exec(stdout);
 		return match ? { major: Number(match[1]), minor: Number(match[2]) } : undefined;
 	} catch {
@@ -273,8 +277,8 @@ export async function probeVideo(absolutePath: string, signal?: AbortSignal): Pr
 /** Collects a media tool's stdout, stderr and exit code, killing it when `signal` aborts (reported as a `VideoError`). */
 async function waitForMediaProcess(
 	child: {
-		readonly stdout: ReadableStream<Uint8Array> | null;
-		readonly stderr: ReadableStream<Uint8Array> | null;
+		readonly stdout: ReadableStream<Uint8Array>;
+		readonly stderr: ReadableStream<Uint8Array>;
 		readonly exited: Promise<number>;
 		kill(): void;
 	},
@@ -287,7 +291,7 @@ async function waitForMediaProcess(
 	try {
 		return await untilAborted(
 			signal,
-			Promise.all([readStream(child.stdout), readStream(child.stderr), child.exited]),
+			Promise.all([Bun.readableStreamToText(child.stdout), Bun.readableStreamToText(child.stderr), child.exited]),
 		);
 	} catch (error) {
 		if (signal?.aborted) throw new VideoError("Video operation aborted.");
@@ -295,18 +299,6 @@ async function waitForMediaProcess(
 	} finally {
 		signal?.removeEventListener("abort", killOnAbort);
 	}
-}
-
-async function readStream(stream: ReadableStream<Uint8Array> | null): Promise<string> {
-	if (!stream) return "";
-	const reader = stream.getReader();
-	const chunks: Uint8Array[] = [];
-	for (;;) {
-		const { done, value } = await reader.read();
-		if (done) break;
-		if (value) chunks.push(value);
-	}
-	return Buffer.concat(chunks).toString("utf-8");
 }
 
 /** Whole hours, minutes and seconds of a non-negative duration (negative clamps to zero). */
@@ -534,7 +526,7 @@ export async function extractVideoFramePng(
 	selector: VideoFrameSelector,
 	signal?: AbortSignal,
 ): Promise<VideoPng> {
-	const tmp = await TempDir.create("@omp-video-frame-");
+	const tmp = await TempDir.create("omp-video-frame-");
 	try {
 		const out = tmp.join("frame.png");
 		if (selector.kind === "time") {
@@ -587,7 +579,7 @@ export async function decodeStillImageJpeg(
 			`ffmpeg ${release.major}.${release.minor} cannot decode tiled HEIF images such as camera photos; ffmpeg 8.1 or newer can.`,
 		);
 	}
-	const tmp = await TempDir.create("@omp-still-image-");
+	const tmp = await TempDir.create("omp-still-image-");
 	try {
 		const out = tmp.join("image.jpg");
 		let decodedBytes = 0;
@@ -633,7 +625,7 @@ export async function buildVideoContactSheetPng(
 	const thumbs = CONTACT_SHEET_THUMBS;
 	const cols = CONTACT_SHEET_COLS;
 	const rows = Math.ceil(thumbs / cols);
-	const tmp = await TempDir.create("@omp-video-sheet-");
+	const tmp = await TempDir.create("omp-video-sheet-");
 	try {
 		const duration = meta.durationSec;
 		const times: number[] =
@@ -790,7 +782,7 @@ export async function buildChangedFrameContactSheetPng(
 	signal?: AbortSignal,
 ): Promise<ChangedFrameContactSheet> {
 	const maxTiles = Math.max(2, Math.min(12, Math.floor(options.maxTiles ?? 12)));
-	const tmp = await TempDir.create("@omp-video-change-sheet-");
+	const tmp = await TempDir.create("omp-video-change-sheet-");
 	try {
 		const raw = tmp.join("frames.gray");
 		await runFfmpeg(

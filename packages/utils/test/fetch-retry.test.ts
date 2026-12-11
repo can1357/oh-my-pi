@@ -1,6 +1,7 @@
 import { describe, expect, it } from "bun:test";
 import {
 	extractRetryHint,
+	type FetchRetry,
 	type FetchWithRetryOptions,
 	fetchWithRetry,
 	isUnexpectedSocketCloseMessage,
@@ -226,4 +227,26 @@ it("honors a body Retry-After HTTP date when deciding whether to fail fast in fe
 	);
 	expect(response.status).toBe(429);
 	expect(attempts).toBe(1);
+});
+
+it("reports each retry to onRetry without forwarding it to fetch", async () => {
+	const retries: FetchRetry[] = [];
+	const inits: Array<RequestInit | undefined> = [];
+	let calls = 0;
+	const result = await runFetch(
+		async (_input, init) => {
+			inits.push(init);
+			calls++;
+			if (calls === 1) throw new Error("connection reset");
+			if (calls === 2) return new Response("slow down", { status: 429, statusText: "Too Many Requests" });
+			return new Response("done");
+		},
+		{ onRetry: retry => retries.push(retry) },
+	);
+	expect(await result.text()).toBe("done");
+	expect(retries).toEqual([
+		{ attempt: 1, maxAttempts: 3, reason: expect.stringContaining("connection reset"), delayMs: 1 },
+		{ attempt: 2, maxAttempts: 3, status: 429, reason: "Too Many Requests", delayMs: 1 },
+	]);
+	expect(inits.every(init => init === undefined || !("onRetry" in init))).toBe(true);
 });

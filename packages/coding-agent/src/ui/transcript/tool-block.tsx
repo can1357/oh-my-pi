@@ -18,15 +18,19 @@ import {
 	batch,
 	computed,
 	effect,
+	getOwner,
 	isUiNode,
 	type JSXNode,
+	Owner,
 	onCleanup,
+	runWithOwner,
 	type Signal,
 	signal,
 	structural,
 	type UiEvent,
 	untrack,
 } from "@oh-my-pi/pi-tui";
+import type { RunTrace } from "@oh-my-pi/pi-natives";
 import {
 	INTENT_FIELD,
 	isShellTrace,
@@ -54,6 +58,7 @@ import type { ToolActivity, ToolPresenter, ToolResult, ToolView, ToolViewState }
 import { defaultPresenter } from "../tools/default";
 import { mcpPresenter } from "../tools/mcp";
 import { toolPresenter } from "../tools/registry";
+import { attachedShellVisualization } from "../../tools/shell-viz";
 import { holdSettle, settledRevision } from "../shell/transcript";
 import { type ShellFrame, presentShellScript, presentShellTrace } from "../tools/shell-viz";
 import { imageBlob, inlineImageTerm } from "./messages/image";
@@ -176,6 +181,14 @@ function resultRanIn(result: ToolCallResult, held: ShellRanIn | undefined): Shel
 	return separator ? { cwd: details.cwd, cdSeparator: separator } : { cwd: details.cwd };
 }
 
+/** Whether `result` is the frame of a backgrounded job still running. */
+function runningJob(result: ToolCallResult | undefined): boolean {
+	const details = result?.details;
+	if (typeof details !== "object" || details === null || !("async" in details)) return false;
+	const job = details.async;
+	return typeof job === "object" && job !== null && "state" in job && job.state === "running";
+}
+
 /** A tool call's live state and its presenter's view of it. */
 export class ToolCall {
 	readonly id: string;
@@ -197,6 +210,7 @@ export class ToolCall {
 	/** A native fold/unfold since the last expand change. */
 	readonly #fold = signal<boolean | undefined>(undefined);
 	readonly #sealed = signal(false);
+	readonly #backgroundParked = signal(false);
 	readonly #activityVisible = signal(true);
 	readonly #showImages = signal(true);
 	readonly #presentation = signal<ToolPresentation>("full");
@@ -217,9 +231,16 @@ export class ToolCall {
 	readonly #shellTouched = signal(0);
 	/** The last trace a result carried: a later result without one (an abort) keeps presenting it. */
 	readonly #shellTrace = signal<ShellTrace | undefined>(undefined);
+	/** The run {@link #shellTrace} is bound to, kept for the card's life: the trace's own binding is weak. */
+	#shellRun: RunTrace | undefined;
 	/** The last directory a result said the run ran in, held as the trace is. */
 	#shellRanIn: ShellRanIn | undefined;
 	#presenterThrew = false;
+	/**
+	 * Owns the call's computations, and through them the nodes its presenter builds. A call is made
+	 * outside its block's scope, so nothing else retires them (see {@link dispose}).
+	 */
+	readonly #scope = new Owner(getOwner());
 
 	readonly #shellPending = (): boolean => this.#shellFrame() === null;
 
@@ -244,8 +265,11 @@ export class ToolCall {
 		this.calledAt = options.timestamp ?? this.#now();
 		this.#args = signal(options.args ?? {});
 		this.#obfuscator = options.obfuscator;
-		this.#displayArgs = computed(() =>
-			providerDisplayData(this.#args(), this.#obfuscator?.(), !this.#argsComplete()),
+		// Made under an owner (a screen building its rows), the call goes with it.
+		onCleanup(() => this.dispose());
+		const scoped = <T,>(build: () => Accessor<T>): Accessor<T> => runWithOwner(this.#scope, build);
+		this.#displayArgs = scoped(() =>
+			computed(() => providerDisplayData(this.#args(), this.#obfuscator?.(), !this.#argsComplete())),
 		);
 		this.#resolveToolCommand = options.resolveToolCommand;
 		this.#inspectShell = options.inspectShell;
@@ -253,72 +277,99 @@ export class ToolCall {
 			options.name === "bash" && (options.shellVisualization ?? true)
 				? new ShellVizState(this.#shellTrace.peek)
 				: undefined;
-		this.#shellFrame = computed(() => this.#presentShell());
-		const nativeFrame = computed<{ trace: ShellTrace | undefined; frame: ShellVizPresentation | undefined }>(
-			previous => {
+		this.#shellFrame = scoped(() => computed(() => this.#presentShell()));
+		// While a frame renders (a newer trace of the run, a replay seek, a view toggle), keep the
+		// call's last one: dropping it would flash the plain command in between.
+		const nativeFrame = scoped(() =>
+			computed<ShellVizPresentation | undefined>(previous => {
 				const frame = this.#shellFrame();
-				const trace = this.#shellTrace();
-				// While a replay seek or view toggle renders, keep the same run's last frame.
-				if (frame === null && previous && previous.trace === trace) return previous;
-				return { trace, frame: frame ?? undefined };
-			},
+				return frame === null ? previous : frame;
+			}),
 		);
-		const shellOutput = computed(() => {
-			const result = this.#result();
-			return result && resultTextOnly(result);
-		});
-		this.#shellPresentation = computed(() => {
-			const { frame } = nativeFrame();
-			if (!frame || frame.preferences.cursor !== undefined) return frame;
-			const output = shellOutput();
-			return output === undefined ? frame : { ...frame, output };
-		});
-		const renderContext = computed(() => this.#buildRenderContext());
-		this.state = computed(() => {
-			const startedAt = this.#startedAt();
-			const settledAt = this.#settledAt();
-			const result = this.#result();
-			const elapsedMs = startedAt === undefined ? undefined : (settledAt ?? untrack(() => this.#now())) - startedAt;
-			const cancelled = this.#sealed() && (result === undefined || this.#partial());
-			return {
-				// A native fold wins over the transcript's expand state until it changes.
-				expanded: this.#fold() === undefined ? this.#expanded() : !this.#fold(),
-				isPartial: result === undefined || this.#partial(),
-				argsComplete: this.#argsComplete(),
-				executionStarted: startedAt !== undefined,
-				...(elapsedMs !== undefined ? { elapsedMs } : {}),
-				...(cancelled ? { cancelled } : {}),
-				renderContext: renderContext(),
-			};
-		});
-		this.view = structural(() => {
-			const state = this.state();
-			const args = this.#displayArgs();
-			const result = this.#result();
-			// A call skipped to service steering input never ran: the generic card says so.
-			const presenter = result && !this.#partial() && isInterruptSkip(result) ? defaultPresenter : this.presenter;
-			const present = (by: ToolPresenter): ToolView | undefined => {
-				const call = by.call?.(args, state);
-				let view = call;
-				if (result) {
-					// The generic card names hidden images in its output; presenters get the result as it is.
-					const shown = this.#showImages() || by !== defaultPresenter ? result : withImagesAsText(result);
-					const outcome = by.result?.(shown, state, args);
-					view = by.merge ? (outcome ?? call) : combineViews(call, outcome);
-				}
-				if (view && !hasTextHead(view)) throw new TypeError("the view's head holds non-text values");
-				// A presenter's frameless default applies to views that do not say.
-				return view && view.inline === undefined && by.inline ? { ...view, inline: true } : view;
-			};
-			if (presenter === defaultPresenter) return present(defaultPresenter);
-			try {
-				return present(presenter);
-			} catch (error) {
-				// Args reach presenters before validation: wrong-typed ones get the generic card, not a crash.
-				this.#presenterFailed(error);
-				return present(defaultPresenter);
+		const shellOutput = scoped(() =>
+			computed(() => {
+				const result = this.#result();
+				return result && resultTextOnly(result);
+			}),
+		);
+		this.#shellPresentation = scoped(() =>
+			computed(() => {
+				const frame = nativeFrame();
+				if (!frame || frame.preferences.cursor !== undefined) return frame;
+				const output = shellOutput();
+				return output === undefined ? frame : { ...frame, output };
+			}),
+		);
+		const renderContext = scoped(() => computed(() => this.#buildRenderContext()));
+		this.state = scoped(() => computed(() => this.#stateOf(renderContext())));
+		this.view = scoped(() => structural(() => this.#viewOf()));
+	}
+
+	/**
+	 * Retire the call: its computations leave their sources and the nodes its presenter built are
+	 * disposed, which releases their paint caches. Whoever made the call outside an owner calls this
+	 * when its card goes away; `state` and `view` then keep their last values (`view` is undefined when
+	 * nothing drew the call).
+	 */
+	dispose(): void {
+		this.closeShellInspector();
+		// A block still listed somewhere may be drawn once more: it reads `state` unguarded.
+		try {
+			untrack(this.state);
+		} catch {
+			// A state that fails keeps failing for its readers. Disposal runs inside its owner's cleanup
+			// loop, where a throw would skip this scope and every cleanup after it.
+		}
+		// Whatever still holds the call (an unfolded job thread) must not hold its run.
+		this.#shellRun = undefined;
+		this.#scope.dispose();
+	}
+
+	#stateOf(renderContext: Readonly<Record<string, unknown>>): ToolViewState {
+		const startedAt = this.#startedAt();
+		const settledAt = this.#settledAt();
+		const result = this.#result();
+		const elapsedMs = startedAt === undefined ? undefined : (settledAt ?? untrack(() => this.#now())) - startedAt;
+		const cancelled = this.#sealed() && (result === undefined || this.#partial());
+		return {
+			// A native fold wins over the transcript's expand state until it changes.
+			expanded: this.#fold() === undefined ? this.#expanded() : !this.#fold(),
+			isPartial: result === undefined || this.#partial(),
+			argsComplete: this.#argsComplete(),
+			executionStarted: startedAt !== undefined,
+			...(elapsedMs !== undefined ? { elapsedMs } : {}),
+			...(cancelled ? { cancelled } : {}),
+			renderContext,
+		};
+	}
+
+	#viewOf(): ToolView | undefined {
+		const state = this.state();
+		const args = this.#displayArgs();
+		const result = this.#result();
+		// A call skipped to service steering input never ran: the generic card says so.
+		const presenter = result && !this.#partial() && isInterruptSkip(result) ? defaultPresenter : this.presenter;
+		const present = (by: ToolPresenter): ToolView | undefined => {
+			const call = by.call?.(args, state);
+			let view = call;
+			if (result) {
+				// The generic card names hidden images in its output; presenters get the result as it is.
+				const shown = this.#showImages() || by !== defaultPresenter ? result : withImagesAsText(result);
+				const outcome = by.result?.(shown, state, args);
+				view = by.merge ? (outcome ?? call) : combineViews(call, outcome);
 			}
-		});
+			if (view && !hasTextHead(view)) throw new TypeError("the view's head holds non-text values");
+			// A presenter's frameless default applies to views that do not say.
+			return view && view.inline === undefined && by.inline ? { ...view, inline: true } : view;
+		};
+		if (presenter === defaultPresenter) return present(defaultPresenter);
+		try {
+			return present(presenter);
+		} catch (error) {
+			// Args reach presenters before validation: wrong-typed ones get the generic card, not a crash.
+			this.#presenterFailed(error);
+			return present(defaultPresenter);
+		}
 	}
 
 	/** A presenter threw on this call's args or result; the first failure is logged. */
@@ -360,11 +411,15 @@ export class ToolCall {
 			if (this.#shell) {
 				const trace = resultTrace(shown, old);
 				this.#shellTrace.set(trace);
+				this.#shellRun = trace && attachedShellVisualization(trace);
 				this.#shellRanIn = resultRanIn(shown, this.#shellRanIn);
 				if (trace && trace !== old) this.#shell.adopt(old, trace);
 			}
 			this.#result.set(shown);
 			this.#partial.set(partial);
+			if (!partial && (shown.details as { async?: { state?: string } } | undefined)?.async?.state !== "running") {
+				this.#backgroundParked.set(false);
+			}
 			if (!partial && this.#settledAt.peek() === undefined) this.#settledAt.set(at ?? this.#now());
 		});
 	}
@@ -378,6 +433,11 @@ export class ToolCall {
 	/** A native fold toggle. */
 	toggle(collapsed: boolean): void {
 		this.#fold.set(collapsed);
+	}
+
+	/** Marks this tool call as parked in the background (live viewport-only card). */
+	parkAsBackground(): void {
+		this.#backgroundParked.set(true);
 	}
 
 	/** No more events will arrive (turn over, or aborted while running). */
@@ -422,7 +482,11 @@ export class ToolCall {
 		if (isRecord(raw) && isRecord(args) && raw.command !== args.command) return undefined;
 		const trace = this.#shellTrace();
 		const preferences = shell.preferences();
-		if (trace) return presentShellTrace(trace, preferences, this.#partial());
+		if (trace) {
+			// A backgrounded job's frames can arrive settled (a plain terminal) while its executor still polls the run.
+			const polled = this.#partial() || runningJob(this.#result());
+			return presentShellTrace(trace, preferences, polled, this.#shellRun);
+		}
 		const command = isRecord(args) ? args.command : undefined;
 		return typeof command === "string" && command !== ""
 			? presentShellScript(command, preferences, !this.#argsComplete())
@@ -486,6 +550,7 @@ export class ToolCall {
 		const output = (): string => (result ? resultOutput(result) : "");
 		if (this.name === "bash") {
 			if (result) context.output = output();
+			context.frozen = this.#sealed() || (result !== undefined && !this.#partial() && !this.#backgroundParked());
 			context.expanded = this.#expanded();
 			context.previewLines = SHELL_PREVIEW_LINES;
 			const timeout =
@@ -509,6 +574,7 @@ export class ToolCall {
 		} else if (this.name === "task") {
 			context.hasResult = result !== undefined;
 			context.nowMs = untrack(() => this.#now());
+			context.frozen = this.#sealed() || (result !== undefined && !this.#partial());
 		} else if (this.name === "wait") {
 			context.openJob = this.#openJob();
 			context.toggleJob = this.#toggleJob;

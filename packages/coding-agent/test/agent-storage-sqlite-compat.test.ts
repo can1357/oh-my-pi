@@ -15,7 +15,7 @@ afterEach(async () => {
 });
 
 function dbPath(): string {
-	tempDir = TempDir.createSync("@omp-agent-storage-compat-");
+	tempDir = TempDir.createSync("omp-agent-storage-compat-");
 	return tempDir.join("agent.db");
 }
 
@@ -147,6 +147,45 @@ it("adds frecency_at to v7 usage tables an earlier build created without it", as
 	expect(migrated.get("recent")!.frecency).toBeGreaterThan(migrated.get("old")!.frecency);
 	storage.recordUsage("command", "recent");
 	expect(storage.listUsage("command").get("recent")!.frecency).toBeCloseTo(3, 3);
+});
+
+// The column set of a v7 usage table grew in steps without a version bump, so a table can be missing
+// frecency_count as well as frecency_at. Only the latter was repaired, and the reseed then threw
+// `no such column: frecency_count` inside the migration, which failed the whole open.
+it("adds every frecency column a v7 usage table lacks, not just frecency_at", async () => {
+	const path = dbPath();
+	const now = Math.floor(Date.now() / 1000);
+	const legacy = new Database(path);
+	legacy.run(`
+		CREATE TABLE command_usage (name TEXT PRIMARY KEY, count INTEGER NOT NULL DEFAULT 0, last_used_at INTEGER NOT NULL,
+			frecency REAL NOT NULL DEFAULT 0);
+		CREATE TABLE hint_usage (name TEXT PRIMARY KEY, count INTEGER NOT NULL DEFAULT 0, last_used_at INTEGER NOT NULL,
+			frecency REAL NOT NULL DEFAULT 0, frecency_count INTEGER NOT NULL DEFAULT 0);
+		CREATE TABLE schema_version (version INTEGER PRIMARY KEY);
+		INSERT INTO schema_version (version) VALUES (7);
+	`);
+	const insertCommand = legacy.prepare(
+		"INSERT INTO command_usage (name, count, last_used_at, frecency) VALUES (?, ?, ?, ?)",
+	);
+	insertCommand.run("old", 20, now - 90 * 86_400, 1e300);
+	insertCommand.run("recent", 2, now, 1e300);
+	legacy
+		.prepare("INSERT INTO hint_usage (name, count, last_used_at, frecency, frecency_count) VALUES (?, ?, ?, ?, ?)")
+		.run("agents", 3, now, 1e300, 3);
+	legacy.close();
+
+	const storage = await AgentStorage.open(path);
+	const migrated = storage.listUsage("command");
+	expect(usageCounts(migrated)).toEqual({ old: 20, recent: 2 });
+	// The absolute-exponential sums are replaced by a decayed count, so ranking works again.
+	expect(migrated.get("recent")!.frecency).toBeCloseTo(2, 3);
+	expect(migrated.get("recent")!.frecency).toBeGreaterThan(migrated.get("old")!.frecency);
+	expect(storage.listUsage("hint").get("agents")!.frecency).toBeCloseTo(3, 3);
+
+	storage.recordUsage("command", "recent");
+	storage.recordUsage("hint", "agents");
+	expect(storage.listUsage("command").get("recent")!.frecency).toBeCloseTo(3, 3);
+	expect(storage.listUsage("hint").get("agents")!.frecency).toBeCloseTo(4, 3);
 });
 
 it("keeps frecency finite and ranking when the clock jumps far ahead and back", async () => {

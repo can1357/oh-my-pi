@@ -96,13 +96,15 @@ export interface AskRow {
 }
 
 /** A folded question's summary. */
-export type AskFoldSummary =
-	| { readonly kind: "pills"; readonly pills: readonly AskPill[]; readonly note?: string }
-	| { readonly kind: "answer"; readonly text: string; readonly note?: string };
+export type AskFoldSummary = (
+	| { readonly kind: "pills"; readonly pills: readonly AskPill[] }
+	| { readonly kind: "answer"; readonly text: string; readonly spans?: readonly TspSpan[] }
+) & { readonly note?: string; readonly noteSpans?: readonly TspSpan[] };
 
 /** One option of a folded question. */
 export interface AskPill {
 	readonly label: string;
+	readonly spans?: readonly TspSpan[];
 	readonly chosen: boolean;
 	readonly act: string;
 }
@@ -647,27 +649,16 @@ export function FoldSummaryNode(props: {
 			role="omp.ask.fold.note"
 			truncate="end"
 			lines={1}
-			spans={[
-				{ s: "dim", t: "✎ " },
-				{ s: "em", t: summary.note },
-			]}
+			spans={[{ s: "dim", t: "✎ " }, ...(summary.noteSpans ?? [{ s: "em", t: summary.note }])]}
 		/>
 	) : null;
 	if (summary.kind === "answer") {
+		const spans = summary.spans ?? [{ s: "muted", t: summary.text }];
 		if (!note)
-			return (
-				<text
-					key={key}
-					motionKey={key}
-					role="omp.ask.fold.answer"
-					truncate="end"
-					lines={1}
-					spans={[{ s: "muted", t: summary.text }]}
-				/>
-			);
+			return <text key={key} motionKey={key} role="omp.ask.fold.answer" truncate="end" lines={1} spans={spans} />;
 		return (
 			<row key={key} motionKey={key} role="omp.ask.pills" gap="xs" align="center">
-				<text role="omp.ask.fold.answer" truncate="end" lines={1} spans={[{ s: "muted", t: summary.text }]} />
+				<text role="omp.ask.fold.answer" truncate="end" lines={1} spans={spans} />
 				{note}
 			</row>
 		);
@@ -675,18 +666,31 @@ export function FoldSummaryNode(props: {
 	const { shown, hidden } = foldPills(summary.pills);
 	return (
 		<row key={key} motionKey={key} role="omp.ask.pills" gap="xs" align="center" wrap>
-			{shown.map((pill, i) => (
-				<button
-					key={`p${i}`}
-					role="omp.ask.pill"
-					text={pill.cut}
-					size="sm"
-					actions={{ click: pill.act }}
-					on={pill.chosen ? true : undefined}
-					icon={pill.chosen ? "check" : undefined}
-					title={pill.cut === pill.label ? undefined : pill.label}
-				/>
-			))}
+			{shown.map((pill, i) =>
+				// A native button's label is plain text. Keep a rich answer clickable without flattening its atoms.
+				pill.spans ? (
+					<text
+						key={`p${i}`}
+						role="omp.ask.fold.answer"
+						actions={{ click: pill.act }}
+						title={pill.label}
+						lines={1}
+						truncate="end"
+						spans={pill.spans}
+					/>
+				) : (
+					<button
+						key={`p${i}`}
+						role="omp.ask.pill"
+						text={pill.cut}
+						size="sm"
+						actions={{ click: pill.act }}
+						on={pill.chosen ? true : undefined}
+						icon={pill.chosen ? "check" : undefined}
+						title={pill.cut === pill.label ? undefined : pill.label}
+					/>
+				),
+			)}
 			{hidden > 0 && (
 				<button
 					key="more"
