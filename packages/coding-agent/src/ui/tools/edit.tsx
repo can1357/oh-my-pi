@@ -14,7 +14,6 @@
  * one framed card (or inline row for a delete or a plain move) per file,
  * with the raw diff text the old renderer drew.
  */
-import { editInspect } from "@oh-my-pi/pi-natives";
 import { parseCompactDiff } from "@oh-my-pi/pi-tui/text/diff";
 import { isRecord, sanitizeText } from "@oh-my-pi/pi-utils";
 import type { TspSpan } from "@oh-my-pi/pi-wire";
@@ -26,7 +25,8 @@ import {
 	type EditMode,
 	type EditToolDetails,
 	type EditToolPerFileResult,
-	inspectionFileEntries,
+	displayInputFileEntries,
+	getPatchInputMode,
 	type Operation,
 	type PerFileDiffPreview,
 } from "../../tools/details/edit";
@@ -169,9 +169,18 @@ function payloadOf(args: EditArgs): string | undefined {
 	return str(args.input) ?? str(args._input);
 }
 
+/**
+ * The grammar a call's payload is in: an `*** Begin Patch` payload is apply_patch whatever the live edit mode (an
+ * imported Codex patch, or a call made before the mode changed); any other payload is the live mode's.
+ */
+function payloadMode(args: EditArgs, mode: EditMode | undefined): EditMode | undefined {
+	const input = payloadOf(args);
+	return input !== undefined && getPatchInputMode(input) === "apply_patch" ? "apply_patch" : mode;
+}
+
 /** A magic payload: mode `replace` (whose own schema has no `input`) with an `input` string. */
 function magicPayload(args: EditArgs, mode: EditMode | undefined): string | undefined {
-	return mode === "replace" ? payloadOf(args) : undefined;
+	return payloadMode(args, mode) === "replace" ? payloadOf(args) : undefined;
 }
 
 interface MagicChange {
@@ -242,7 +251,7 @@ let inspected: { mode: EditMode; input: string; entries?: FileEntry[]; error?: s
 function inspectEntries(mode: EditMode, input: string): { entries: FileEntry[]; error?: string } {
 	if (inspected?.mode !== mode || inspected.input !== input) {
 		try {
-			inspected = { mode, input, entries: inspectionFileEntries(editInspect(mode, JSON.stringify({ input }))) };
+			inspected = { mode, input, entries: displayInputFileEntries(mode, input) };
 		} catch (error) {
 			inspected = { mode, input, error: error instanceof Error ? error.message : String(error) };
 		}
@@ -268,13 +277,15 @@ function distinctPaths(paths: readonly (string | undefined)[]): string[] {
 	return [...new Set(paths.filter((path): path is string => Boolean(path)))];
 }
 
-function callFacts(args: EditArgs, state: ToolViewState, mode: EditMode | undefined): CallFacts {
-	const magic = magicPayload(args, mode);
+function callFacts(args: EditArgs, state: ToolViewState, liveMode: EditMode | undefined): CallFacts {
+	const magic = magicPayload(args, liveMode);
 	if (magic !== undefined) {
 		const files = magicChanges(magic);
 		return { rawPath: files[0]?.path ?? "", paths: files.map(file => file.path), hasLineEdits: false };
 	}
 	const input = payloadOf(args);
+	let mode = payloadMode(args, liveMode);
+	if (mode === undefined && input !== undefined) mode = getPatchInputMode(input);
 	const hashline = mode === "hashline" && input !== undefined ? hashlineEntries(input) : undefined;
 	let sloppy: FileEntry[] | undefined;
 	if (mode === "sloppy" && input !== undefined) {
@@ -423,7 +434,7 @@ function hasPayload(args: EditArgs, context: EditContext): boolean {
 function magicCallView(input: string, state: ToolViewState, card: EditCard): ToolView {
 	const files = magicChanges(input);
 	const view = (file: MagicChange): JSXNode => (
-		<md role="omp.tool.edit.change" text={file.change} stream={state.isPartial && file.open} />
+		<md role="omp.tool.edit.change" text={file.change} stream={state.isPartial && !state.cancelled && file.open} />
 	);
 	const head = editHead({
 		path: files[0]?.path,
@@ -440,7 +451,11 @@ function magicCallView(input: string, state: ToolViewState, card: EditCard): Too
 	return {
 		head,
 		body,
-		term: { look: "edit", spinning: !state.argsComplete, edit: { cards: [card] } satisfies EditTerm },
+		term: {
+			look: "edit",
+			spinning: !state.argsComplete && !state.cancelled,
+			edit: { cards: [card] } satisfies EditTerm,
+		},
 	};
 }
 
@@ -460,7 +475,7 @@ function callLink(facts: CallFacts): EditCard["link"] {
 function callView(args: EditArgs, state: ToolViewState, defaultMode: EditMode | undefined): ToolView {
 	const context = contextOf(state, defaultMode);
 	const facts = callFacts(args, state, context.mode);
-	const spinning = !state.argsComplete;
+	const spinning = !state.argsComplete && !state.cancelled;
 	const multi = multiPreview(context);
 	const more = facts.paths.length > 1 ? facts.paths.length - 1 : undefined;
 
@@ -508,7 +523,10 @@ function callView(args: EditArgs, state: ToolViewState, defaultMode: EditMode | 
 		}
 		if (facts.applyPatchError) body.push({ k: "patchError", text: facts.applyPatchError });
 		// Expanded approval previews hide `preview`; `streaming` ends with the args.
-		if ((footer === "preview" && state.expanded) || (footer === "streaming" && state.argsComplete))
+		if (
+			(footer === "preview" && state.expanded) ||
+			(footer === "streaming" && (state.argsComplete || state.cancelled))
+		)
 			footer = undefined;
 		card = {
 			kind: "card",
@@ -517,7 +535,7 @@ function callView(args: EditArgs, state: ToolViewState, defaultMode: EditMode | 
 			rename: facts.rename,
 			link: callLink(facts),
 			more,
-			icon: "spin",
+			icon: state.cancelled ? "pending" : "spin",
 			body,
 			footer,
 			phase: facts.applyPatchError ? "error" : "pending",
@@ -744,6 +762,7 @@ function resultView(
 	const argPaths = args?.edits ? distinctPaths(args.edits.map(edit => str(edit.path))) : [];
 	if (perFile && (perFile.length > 1 || argPaths.length > 1)) {
 		const remaining = Math.max(0, argPaths.length - perFile.length);
+		const pending = state.isPartial && !state.cancelled ? remaining : 0;
 		let added = 0;
 		let removed = 0;
 		const cards: EditCard[] = [];
@@ -765,10 +784,8 @@ function resultView(
 				</FileSection>
 			);
 		});
-		if (remaining > 0)
-			body.push(
-				<spinner label={[{ s: "muted", t: `${remaining} more file${remaining > 1 ? "s" : ""} pending…` }]} />,
-			);
+		if (pending > 0)
+			body.push(<spinner label={[{ s: "muted", t: `${pending} more file${pending > 1 ? "s" : ""} pending…` }]} />);
 		return {
 			head: editHead({
 				files: done.length >= argPaths.length ? done : argPaths,
@@ -779,7 +796,7 @@ function resultView(
 			body,
 			tone: perFile.some(file => file.isError) ? "error" : undefined,
 			// Stacked cards: the transcript sets them off by no margin rows.
-			term: { look: "edit", spinning: false, margin: false, edit: { cards, pending: remaining } satisfies EditTerm },
+			term: { look: "edit", spinning: false, margin: false, edit: { cards, pending } satisfies EditTerm },
 		};
 	}
 	const file = fileParts(result, state, context, args);
@@ -814,7 +831,7 @@ function editPresenter(defaultMode: EditMode | undefined): ToolPresenter<EditArg
  * The payload grammar a call to `toolName` streams, which the host threads to
  * the call as `editMode`: apply_patch's own, the `edit` tool's `mode` getter
  * (`undefined` for a bridge edit tool without one), none for other tools.
- * Without it a hashline, sloppy or magic payload's target path stays unknown
+ * Without it a hashline or magic payload's target path stays unknown
  * until the result arrives.
  */
 export function toolEditMode(toolName: string, tool: unknown): EditMode | undefined {

@@ -699,6 +699,8 @@ try {
 	describe("renderHtml", () => {
 		// Golden stdout from stock Lynx 2.9.3: -stdin -dump -nolist -width 250 -assume_charset=utf-8
 		// -display_charset=utf-8. `hidden: "all"` mirrors Lynx, which renders content CSS would hide.
+		// One deliberate deviation: `<math>` content is parsed as markup (Lynx prints it raw), so
+		// lynx-layout expects `x²` where Lynx shows `x<sup>2</sup>`.
 		const lynx = (html: string) => renderHtml(html, { format: "text", mode: "full", hidden: "all" });
 		const markdown = (html: string, options: Partial<RenderHtmlOptions> = {}) =>
 			renderHtml(html, { format: "markdown", mode: "full", ...options });

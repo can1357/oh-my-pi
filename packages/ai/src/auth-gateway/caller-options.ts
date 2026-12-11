@@ -85,6 +85,7 @@ const OPTION_TIERS = {
 	providerRetryWait: "server",
 	onDiscardedAttempt: "server",
 	parentSessionId: "server",
+	forkEffortControls: "server",
 	minimizeEffort: "server",
 	liveSteering: "server",
 	maxInFlightRequests: "server",
@@ -93,6 +94,8 @@ const OPTION_TIERS = {
 	onPayload: "server",
 	onResponse: "server",
 	onSseEvent: "server",
+	onProviderRetry: "server",
+	stallSignal: "server",
 	execHandlers: "server",
 	cursorExecHandlers: "server",
 	cursorOnToolResult: "server",
@@ -104,6 +107,8 @@ const OPTION_TIERS = {
 	fallbacks: "server",
 	disableServerSideFallback: "server",
 	textVerbosity: "server",
+	// Writes request bodies to the gateway host's disk.
+	dumpRefusals: "server",
 } as const satisfies Record<keyof SimpleStreamOptions, OptionTier>;
 
 const TIERED_KEYS = Object.entries(OPTION_TIERS) as [keyof SimpleStreamOptions, OptionTier][];

@@ -33,7 +33,7 @@ test.each([
 	["settings via PI_CONFIG_FILES", "startup:\n  quiet: true\n", true, false],
 	["missing overlay", undefined, false, false],
 ])("honors overlay policy before painting: %s", async (_case, yaml, fromEnv, safe) => {
-	using dir = TempDir.createSync("@omp-prepaint-");
+	using dir = TempDir.createSync("omp-prepaint-");
 	const overlay = dir.join("overlay.yml");
 	if (yaml !== undefined) await Bun.write(overlay, yaml);
 	const previous = process.env.PI_CONFIG_FILES;

@@ -57,7 +57,7 @@ describe("computeBankScope", () => {
 
 	// #2232: linked worktrees must share the primary root's scope, including mixed-case names.
 	it("uses the primary root for linked worktrees and the bare repo for its worktrees", async () => {
-		using dir = TempDir.createSync("@hindsight-bank-worktree-");
+		using dir = TempDir.createSync("hindsight-bank-worktree-");
 		const primary = dir.join("CasedRepo");
 		const linked = dir.join("linked");
 		const bare = dir.join("BareRepo.git");
