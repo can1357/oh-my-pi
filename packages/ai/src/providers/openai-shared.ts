@@ -185,6 +185,8 @@ export interface OpenAIRequestSetupModel extends OpenAIModelIdentity, CatalogPol
 export interface OpenAICacheOptions {
 	cacheRetention?: CacheRetention;
 	sessionId?: string;
+	/** Conversation a side request branches from; OpenRouter's `session_id` routes by it. */
+	parentSessionId?: string;
 	promptCacheKey?: string;
 }
 
@@ -673,10 +675,11 @@ export function getOpenAIResponsesRoutingSessionId(
 }
 
 export function getOpenRouterResponsesSessionId(
-	options: Pick<OpenAICacheOptions, "cacheRetention" | "sessionId"> | undefined,
+	options: Pick<OpenAICacheOptions, "cacheRetention" | "sessionId" | "parentSessionId"> | undefined,
 ): string | undefined {
 	if (resolveCacheRetention(options?.cacheRetention) === "none") return undefined;
-	return normalizeOpenRouterResponsesSessionId(options?.sessionId);
+	// Sticky-routing key: a side request rides its parent's route to read the parent's prompt cache.
+	return normalizeOpenRouterResponsesSessionId(options?.parentSessionId ?? options?.sessionId);
 }
 
 export function parseAzureDeploymentNameMap(value: string | undefined): Map<string, string> {
