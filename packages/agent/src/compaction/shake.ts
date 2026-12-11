@@ -34,6 +34,7 @@ import {
 	shakeCompactFooter,
 	shakePlaceholder,
 } from "@oh-my-pi/pi-utils/shake-text";
+import { patchInputPaths } from "@oh-my-pi/pi-utils/edit-input-paths";
 import type { Tokenizer } from "../tokenizer";
 import type { AgentMessage } from "../types";
 import type { CustomMessageEntry, SessionEntry, SessionMessageEntry } from "./entries";
@@ -370,12 +371,7 @@ function extractModifiedPaths(call: ToolCall | undefined): string[] {
 	if (call.name === "edit") {
 		if (typeof args.path === "string" && args.path.trim()) return [args.path.trim()];
 		if (typeof args.input === "string") {
-			const paths: string[] = [];
-			for (const match of args.input.matchAll(/^\*\*\* (?:Edit|Add|Delete|Update) File:\s*(.+)$/gm)) {
-				const p = match[1]?.trim();
-				if (p) paths.push(p);
-			}
-			return paths;
+			return Array.from(patchInputPaths(args.input));
 		}
 	}
 	return [];
@@ -704,16 +700,15 @@ function scanBranchRegions(
 		};
 	}
 
-	// Tokens of all entries strictly more recent than index i.
+	// Tokens of all entries strictly more recent than index i, from the boundary on. Entries
+	// before it are neither sent nor shaken, so they are never counted: on a long session they
+	// outweigh the live context many times over, and counting them reloads stowed history.
 	// oxlint-disable-next-line unicorn/no-new-array -- length preallocation
 	const accumulatedAfter = new Array<number>(n);
-	let acc = 0;
 	let totalTokens = 0;
-	for (let i = n - 1; i >= 0; i--) {
-		accumulatedAfter[i] = acc;
-		const tokens = estimateShakeEntryTokens(entries[i], tokenizer);
-		acc += tokens;
-		if (i >= boundaryIndex) totalTokens += tokens;
+	for (let i = n - 1; i >= boundaryIndex; i--) {
+		accumulatedAfter[i] = totalTokens;
+		totalTokens += estimateShakeEntryTokens(entries[i], tokenizer);
 	}
 
 	// Precompute 1-based user turn index, tail anchors, and assistant call owners.

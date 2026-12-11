@@ -61,6 +61,7 @@ import {
 } from "../../ui/transcript/messages/summaries";
 import { type SentPrompt, UserMessage } from "../../ui/transcript/messages/user-message";
 import { FleetReceipt, FleetSent } from "../../ui/fleet/thread";
+import type { TangentView } from "../../ui/fleet/tangent";
 import {
 	FLEET_RECEIPT_MESSAGE_TYPE,
 	FLEET_SENT_MESSAGE_TYPE,
@@ -101,6 +102,8 @@ export interface MessageFaceEnv {
 	onUserAction(act: string, prompt: SentPrompt): void;
 	/** The session's fleet: a prompt's agent chips show their state and open their thread. */
 	readonly fleet?: FleetView;
+	/** The session's tangents: a tangent's card rings while the composer talks to it, and acts on it. */
+	readonly tangents?: TangentView;
 }
 
 /** A message's face and how the transcript mounts it. */
@@ -111,6 +114,8 @@ export interface MessageFace {
 	readonly presented?: CustomOrHookMessage;
 	/** Packs against compact neighbours (an extension renderer's one-row output). */
 	readonly compact?: Accessor<boolean>;
+	/** Verify the mount-time inputs not carried by the message itself. */
+	readonly matches?: (options?: MessageFaceOptions) => boolean;
 	/** A prompt bubble's reaction: the next reply's opening emoji lands here. */
 	readonly reaction?: Signal<string | undefined>;
 }
@@ -168,6 +173,7 @@ function customFace(
 					{...(frameRenderer ? { renderer: frameRenderer } : {})}
 				/>
 			),
+			matches: () => env.renderer(customType) === renderer,
 			presented: message,
 			...(renderer ? { compact: () => isCompactOutput(output()) } : {}),
 		};
@@ -201,7 +207,8 @@ function customFace(
 	}
 	if (customType === SKILL_PROMPT_MESSAGE_TYPE) {
 		const skill = message as CustomMessage<SkillPromptDetails>;
-		const imageLinks = options?.imageLinks ?? env.imageLinks(skill, imageContent(skill.content));
+		const images = imageContent(skill.content);
+		const imageLinks = options?.imageLinks ?? env.imageLinks(skill, images);
 		return {
 			face: fold => (
 				<SkillMessage
@@ -211,6 +218,7 @@ function customFace(
 					{...(fold ?? { expanded: env.expanded })}
 				/>
 			),
+			matches: next => Bun.deepEquals(imageLinks, next?.imageLinks ?? env.imageLinks(skill, images)),
 			presented: message,
 		};
 	}
@@ -244,7 +252,7 @@ function customFace(
 	}
 	if (customType === TAN_RESULT_MESSAGE_TYPE) {
 		const details = (message as CustomMessage<Partial<TanResultDetails>>).details;
-		return { face: () => <TangentResult details={details} /> };
+		return { face: () => <TangentResult details={details} tangents={env.tangents} /> };
 	}
 	if (customType === "handoff") {
 		return { face: () => <HandoffSummaryBlock content={message.content} expanded={env.expanded} /> };
@@ -271,6 +279,7 @@ function customFace(
 				/>
 			),
 			compact,
+			matches: () => env.renderer(customType) === renderer,
 		};
 	}
 	return {
@@ -282,6 +291,7 @@ function customFace(
 			/>
 		),
 		compact,
+		matches: () => env.renderer(customType) === renderer,
 	};
 }
 
@@ -315,12 +325,21 @@ function promptFace(
 		};
 	}
 	const images = imageContent(message.content);
+	let skillPaths: Map<string, string | undefined> | undefined;
 	const richText =
-		message.richText ?? legacyTextToRichText(textContent(message.content), { skillPath: env.skillPath });
+		message.richText ??
+		legacyTextToRichText(textContent(message.content), {
+			skillPath(name) {
+				const path = env.skillPath(name);
+				(skillPaths ??= new Map()).set(name, path);
+				return path;
+			},
+		});
 	if (richText.length === 0 && images.length === 0) return undefined;
 	const imageLinks = options?.imageLinks ?? env.imageLinks(message, images);
 	const reaction = signal<string | undefined>(undefined);
 	const synthetic = message.synthetic ?? false;
+	const liveSteered = message.liveSteered === true;
 	return {
 		face: () => (
 			<UserMessage
@@ -330,7 +349,7 @@ function promptFace(
 					...(imageLinks ? { imageLinks } : {}),
 					showImages: env.showImages,
 					synthetic,
-					liveSteered: message.liveSteered === true,
+					liveSteered,
 					timestamp: message.timestamp,
 					hour12: env.hour12,
 					reaction,
@@ -350,5 +369,13 @@ function promptFace(
 			/>
 		),
 		reaction,
+		matches(next) {
+			// Provider steering can mark the original prompt object after it was mounted.
+			if (liveSteered !== (message.liveSteered === true)) return false;
+			if (skillPaths) {
+				for (const [name, path] of skillPaths) if (env.skillPath(name) !== path) return false;
+			}
+			return Bun.deepEquals(imageLinks, next?.imageLinks ?? env.imageLinks(message, images));
+		},
 	};
 }

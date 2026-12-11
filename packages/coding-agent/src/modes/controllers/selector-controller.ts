@@ -61,7 +61,7 @@ import type { ResetCreditAccountStatus, ResetCreditRedeemOutcome } from "../../s
 import { credentialStoreLabel } from "../../session/auth-broker-config";
 import {
 	createForeignSessionStore,
-	foreignSessionInfoToSessionInfo,
+	foreignSessionListings,
 	foreignSessionSourceName,
 	persistForeignSession,
 } from "../../session/foreign-session-import";
@@ -2124,7 +2124,9 @@ export class SelectorController {
 				return;
 			}
 			const foreignByPath = new Map(foreignSessions.map(session => [session.path, session]));
-			sessions = foreignSessions.map(foreignSessionInfoToSessionInfo);
+			// As `/resume`: this folder's sessions, Tab for every project's.
+			const { folder, all } = foreignSessionListings(foreignSessions, this.ctx.sessionManager.getCwd());
+			sessions = folder;
 			onSelectSession = async session => {
 				try {
 					await this.ctx.settings.flush();
@@ -2147,7 +2149,8 @@ export class SelectorController {
 			};
 			selectorOptions = {
 				title: `Import ${sourceName} Session`,
-				showCwd: true,
+				projectName: path.basename(getProjectDir()),
+				loadAllSessions: async () => ({ sessions: all }),
 			};
 		} else {
 			const [listing, pinnedIds] = await Promise.all([

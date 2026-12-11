@@ -828,6 +828,11 @@ export class TermBackend {
 		this.#frame = setTimeout(() => this.renderNow(), wait);
 	}
 
+	/** Present the frame a change scheduled now instead of at its timer; nothing when none is pending. */
+	presentPending(): void {
+		if (this.#frameRequested) this.renderNow();
+	}
+
 	/** Paint and present a frame now. */
 	renderNow(): void {
 		if (!this.#running) return;

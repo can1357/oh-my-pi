@@ -144,12 +144,7 @@ import {
 	resolveOpenCodeGoCacheAffinity,
 	setHeaderIfAbsent,
 } from "./inference-headers";
-import {
-	type DemotedReasoningOptions,
-	isMalformedToolCallName,
-	isValidToolCallId,
-	transformMessages,
-} from "./transform-messages";
+import { isMalformedToolCallName, isValidToolCallId, transformMessages } from "./transform-messages";
 import { isUnresolvedBlobRef, UNRESOLVED_BLOB_IMAGE_PLACEHOLDER } from "../utils/blob-ref";
 import { joinTextWithImagePlaceholder, NON_VISION_IMAGE_PLACEHOLDER, partitionVisionContent } from "./vision-guard";
 
@@ -2134,7 +2129,7 @@ export function encodeResponsesToolName(name: string, naming: ResponsesToolNamin
 	return naming.maxLength !== undefined && wire.length > naming.maxLength ? name : wire;
 }
 
-export interface BuildResponsesInputOptions<TApi extends Api> extends DemotedReasoningOptions {
+export interface BuildResponsesInputOptions<TApi extends Api> {
 	model: Model<TApi>;
 	context: Context;
 	strictResponsesPairing: boolean;
@@ -2429,8 +2424,6 @@ export function buildResponsesInput<TApi extends Api>(options: BuildResponsesInp
 		normalizeResponsesToolCallIdForTransform,
 		{
 			targetCompat: filteredCompat,
-			omitDemotedReasoning: options.omitDemotedReasoning,
-			relocateDemotedReasoning: options.relocateDemotedReasoning,
 		},
 	);
 	const filterReasoning = <T extends { type?: string }>(items: T[], dropEncrypted: boolean): T[] =>

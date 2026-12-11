@@ -62,7 +62,7 @@ import type { MessageCreateParams, MessageCreateParamsStreaming, RawMessageStrea
 import { parseAnthropicInputTransformations, THINKING_BINDING_CONTROLS_BETA } from "./anthropic-wire";
 import { fitBedrockAnthropicPayload } from "./bedrock-anthropic";
 import { isBedrockRequestMetadataValue } from "./bedrock-request-metadata";
-import { type DemotedReasoningOptions, transformMessages } from "./transform-messages";
+import { transformMessages } from "./transform-messages";
 import { failStream, finishStream } from "./assistant-stream";
 
 /**
@@ -917,10 +917,7 @@ export const streamBedrock: StreamFunction<"bedrock-converse-stream"> = (
 
 			const cacheRetention = resolveCacheRetention(options.cacheRetention);
 			const promptCachePolicy = resolvePromptCachePolicy(model, cacheRetention);
-			const convertedMessages = convertMessages(context, model, promptCachePolicy, {
-				omitDemotedReasoning: options.omitDemotedReasoning,
-				relocateDemotedReasoning: options.relocateDemotedReasoning,
-			});
+			const convertedMessages = convertMessages(context, model, promptCachePolicy);
 			const toolPlan = planToolConfig(context.tools, options.toolChoice, convertedMessages);
 			let toolConfig = toolPlan.toolConfig;
 			const sentinelInjected = toolPlan.sentinelInjected;
@@ -1504,10 +1501,9 @@ function convertMessages(
 	context: Context,
 	model: Model<"bedrock-converse-stream">,
 	promptCachePolicy: BedrockPromptCachePolicy,
-	options?: DemotedReasoningOptions,
 ): WireMessage[] {
 	const result: WireMessage[] = [];
-	const transformedMessages = transformMessages(context.messages, model, id => normalizeToolCallId(id), options);
+	const transformedMessages = transformMessages(context.messages, model, id => normalizeToolCallId(id));
 
 	for (let i = 0; i < transformedMessages.length; i++) {
 		const m = transformedMessages[i];

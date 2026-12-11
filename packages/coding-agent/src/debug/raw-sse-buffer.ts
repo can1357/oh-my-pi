@@ -32,6 +32,8 @@ export type RawSseDebugRecord =
 			provider?: string;
 			model?: string;
 			api?: string;
+			/** Known owner of this frame; receipt order alone cannot distinguish concurrent requests. */
+			requestId?: string;
 			event: string | null;
 			raw: string[];
 			truncated: boolean;
@@ -339,6 +341,7 @@ export class RawSseDebugBuffer implements RawSseSource {
 				provider: model?.provider,
 				model: model?.id,
 				api: model?.api,
+				requestId: event.requestId,
 				event: event.event,
 				raw: trimmed.raw,
 				truncated: trimmed.truncated,
@@ -369,6 +372,24 @@ export class RawSseDebugBuffer implements RawSseSource {
 		if (this.#droppedRecords === 0) return body;
 		const dropped = `: omp-debug-dropped records=${this.#droppedRecords} chars=${this.#droppedChars}\n\n`;
 		return body.length > 0 ? `${dropped}${body}` : dropped;
+	}
+
+	/** Private payload capture for one response, even if other requests' frames are interleaved or its headers were evicted. */
+	toRequestText(provider: string, requestId: string): string | undefined {
+		const lines: string[] = [];
+		let events = 0;
+		let truncated = 0;
+		for (let i = this.#head; i < this.#records.length; i++) {
+			const record = this.#records[i];
+			if (record?.provider !== provider || record.requestId !== requestId) continue;
+			if (record.kind === "event") {
+				events++;
+				if (record.truncated) truncated++;
+			}
+			lines.push(rawRecordText(record));
+		}
+		if (!events) return undefined;
+		return `: local-only payload capture; retained_events=${events} truncated_events=${truncated}\n\n${lines.join("\n")}`;
 	}
 
 	/** Records appended after `sequence` plus the buffer's counters, for a mirror to {@link apply}. */

@@ -432,9 +432,10 @@ export function obfuscateToolResult(
 	if (!obfuscator.obfuscates()) return result;
 	return obfuscator.batch(() => {
 		const sharedRegexSecretValues = new SecretValueSet();
+		const projectionKey = obfuscator.projectionKey;
+		let needsRedaction = false;
 		const collect = (text: string): string => {
-			for (const value of obfuscator.collectRegexSecretValuesForObfuscation(text))
-				sharedRegexSecretValues.add(value);
+			if (obfuscator.collectTextForObfuscation(text, sharedRegexSecretValues)) needsRedaction = true;
 			return text;
 		};
 		const content = result.content;
@@ -442,6 +443,9 @@ export function obfuscateToolResult(
 		for (const block of content) mapToolResultBlock(block, collect);
 		mapToolResultDetails(result.details, collect);
 		if (metadata) mapToolResultMetadata(metadata, collect);
+		// All strings (including detail keys) were clean under one registry, so
+		// a second tree walk with the empty shared set cannot change any field.
+		if (!needsRedaction && projectionKey === obfuscator.projectionKey) return result;
 		const redact = (text: string): string => obfuscator.obfuscate(text, sharedRegexSecretValues);
 		let mappedContent: typeof content | undefined;
 		for (let index = 0; index < content.length; index++) {
@@ -701,7 +705,7 @@ function collectMessageRegexSecretValues(obfuscator: SecretObfuscator, messages:
  */
 export function obfuscateMessages(obfuscator: SecretObfuscator, messages: Message[]): Message[] {
 	if (!obfuscator.obfuscates()) return messages;
-	return obfuscator.batch(() => obfuscateMessageBatch(obfuscator, messages));
+	return obfuscator.batch(() => obfuscateMessageBatch(obfuscator, messages), "history");
 }
 
 function obfuscateMessageBatch(obfuscator: SecretObfuscator, messages: Message[]): Message[] {

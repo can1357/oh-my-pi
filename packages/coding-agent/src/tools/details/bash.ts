@@ -130,6 +130,11 @@ export function formatExitCodeNotice(exitCode: number): string {
 	return `[exit code ${exitCode}]`;
 }
 
+/** The model-facing text of a command that printed nothing: a clean exit says so, so it never reads as broken. */
+export function formatEmptyOutputNotice(exitCode: number | undefined): string {
+	return exitCode === 0 ? "(no output, exit code 0)" : "(no output)";
+}
+
 /** Shell arguments used to build a command preview. */
 export interface BashRenderArgs {
 	command?: string;

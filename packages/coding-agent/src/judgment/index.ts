@@ -52,6 +52,8 @@ import {
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { isEmbeddedImageContent } from "@oh-my-pi/pi-ai/images/shared";
 import { sendsImageInputOnWire } from "@oh-my-pi/pi-ai/providers/vision-guard";
+import { cascadeRulesRevision } from "@oh-my-pi/pi-catalog/compat/cascade";
+import { collapsedVariantAliasRevision } from "@oh-my-pi/pi-catalog/compat/collapse";
 import type { JudgmentImageInput } from "@oh-my-pi/pi-catalog/compat/judgment-images";
 import { calculateCost, getModelPricingStatus } from "@oh-my-pi/pi-catalog/models";
 import { logger, prompt, untilAborted } from "@oh-my-pi/pi-utils";
@@ -205,7 +207,7 @@ interface RegistryWithRejections extends ModelRegistry {
 /**
  * The resolved `judge` role chain and its text {@link judgeRoleChain}, reused for {@link CANDIDATE_TTL_MS}
  * across judges over the same settings and registry. A settings change (e.g. a new judge role) resolves
- * afresh; registry or credential changes still wait out the TTL, so {@link hasNativeJudge} (uncached) can
+ * afresh; registry or credential changes still wait out the TTL, so the live gate {@link hasNativeJudge} can
  * briefly see a different chain after a login or discovery change.
  */
 function cachedJudgeRoleChain(
@@ -384,8 +386,64 @@ function unfitBox(box: BoxEdges, content: BoxEdges): BoxEdges {
 	return { top: y(box.top), bottom: y(box.bottom), left: x(box.left), right: x(box.right) };
 }
 
-function judgeRoleChain(settings: Settings, registry: ModelRegistry): RoleChainCandidate[] {
-	return textJudgeRoleChain(resolveRoleChain("judge", settings, roleCandidatePool("judge", settings, registry)));
+interface GateRoleChain {
+	registry: ModelRegistry;
+	settingsRevision: number;
+	usageOrder: readonly string[] | undefined;
+	catalogRevision: object | undefined;
+	rulesRevision: number;
+	aliasRevision: number;
+	pool: Model[];
+	list: RoleChainCandidate[];
+}
+
+const kGateRoleChain = Symbol("judgment.gateRoleChain");
+interface SettingsWithGateChain extends Settings {
+	[kGateRoleChain]?: GateRoleChain;
+}
+
+/** The gate follows changes immediately, independently of the judge runtime's reuse window. */
+function judgeRoleChain(settings: SettingsWithGateChain, registry: ModelRegistry): RoleChainCandidate[] {
+	const previous = settings[kGateRoleChain];
+	const cached = previous?.registry === registry ? previous : undefined;
+	const settingsRevision = settings.revision; // Includes role aliases, fallbacks and provider order.
+	const catalogRevision = registry.availableCatalogRevision;
+	const sameSnapshot = cached && catalogRevision !== undefined && cached.catalogRevision === catalogRevision;
+	const pool = sameSnapshot ? cached.pool : roleCandidatePool("judge", settings, registry);
+	// A lazy pool can change without a catalog revision (e.g. a credential-aware extension).
+	// Composition can also register new selector aliases; read their revision after the pool.
+	const rulesRevision = cascadeRulesRevision();
+	const aliasRevision = collapsedVariantAliasRevision();
+	const usageOrder = settings.getStorage()?.getModelUsageOrder();
+	if (
+		cached &&
+		cached.settingsRevision === settingsRevision &&
+		cached.rulesRevision === rulesRevision &&
+		cached.aliasRevision === aliasRevision &&
+		(cached.usageOrder === usageOrder ||
+			(usageOrder &&
+				cached.usageOrder?.length === usageOrder.length &&
+				usageOrder.every((key, index) => key === cached.usageOrder?.[index]))) &&
+		(sameSnapshot ||
+			(pool.length === cached.pool.length && pool.every((model, index) => model === cached.pool[index])))
+	) {
+		// An unrelated provider or MRU write can leave the actual resolution inputs unchanged.
+		cached.catalogRevision = catalogRevision;
+		cached.usageOrder = usageOrder;
+		return cached.list;
+	}
+	const list = textJudgeRoleChain(resolveRoleChain("judge", settings, pool));
+	settings[kGateRoleChain] = {
+		registry,
+		settingsRevision,
+		catalogRevision,
+		rulesRevision,
+		aliasRevision,
+		usageOrder,
+		pool,
+		list,
+	};
+	return list;
 }
 
 /** The candidate's rejection while it is still in force. */

@@ -862,16 +862,12 @@ dependencies = [
 [[package]]
 name = "candle-metal-kernels"
 version = "0.9.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2fdfe9d06de16ce49961e49084e5b79a75a9bdf157246e7c7b6328e87a7aa25d"
 dependencies = [
  "half",
  "objc2",
  "objc2-foundation",
  "objc2-metal",
- "once_cell",
  "thiserror 2.0.21",
- "tracing",
 ]
 
 [[package]]

@@ -353,19 +353,6 @@ export const cfgThinkingProgressUpdates = register({
 	},
 });
 
-export const cfgRelocateForeignReasoning = register({
-	id: "relocateForeignReasoning",
-	type: "boolean",
-	default: false,
-	ui: {
-		tab: "model",
-		group: "Thinking",
-		label: "Carry Foreign Reasoning to Claude",
-		description:
-			"After switching to Claude, keep code blocks and technical notes from other models' reasoning in their tool results instead of dropping that reasoning",
-	},
-});
-
 export const cfgExternalThinking = register({
 	id: "externalThinking",
 	type: "boolean",
@@ -1087,6 +1074,19 @@ export const cfgProvidersAnthropicServerSideFallback = register({
 		label: "Anthropic Server-Side Fallback (Fable 5)",
 		description:
 			"When a Claude Fable 5 / Mythos 5 request is blocked by Anthropic's safety classifier, retry it on Claude Opus 5 server-side (Anthropic `server-side-fallback-2026-06-01` beta). Opt-in — leaving this off preserves the pre-fallback behavior for every request.",
+	},
+});
+
+export const cfgProvidersAnthropicDumpRefusals = register({
+	id: "providers.anthropic.dumpRefusals",
+	type: "boolean",
+	default: false,
+	ui: {
+		tab: "providers",
+		group: "Privacy",
+		label: "Save Refused Requests",
+		description:
+			"When Claude refuses a request, save the request and the reply streamed before the refusal to ~/.omp/logs/http-400-requests/ (kept 7 days, 64 MB total); the error names the file",
 	},
 });
 

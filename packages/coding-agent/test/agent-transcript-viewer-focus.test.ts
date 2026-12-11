@@ -97,8 +97,7 @@ it("types into the draft of an agent that takes messages; Esc clears the draft b
 });
 
 it("names each reply's edit target in the mode its model selects", async () => {
-	// Default `edit.mode` is hashline; the GPT reply's model variant writes sloppy envelopes.
-	cfgEditModelVariants.set(settings, { "gpt-5": "sloppy" });
+	cfgEditModelVariants.set(settings, { "claude-sonnet": "hashline" });
 	const editReply = (id: string, provider: string, model: string, input: string) => ({
 		type: "message",
 		id,
@@ -119,7 +118,10 @@ it("names each reply's edit target in the mode its model selects", async () => {
 	const entries = [
 		{ type: "session", version: 3, id: AGENT_ID, timestamp: new Date().toISOString() },
 		editReply("hl", "anthropic", "claude-sonnet-4-5", "[src/hashline-target.ts#A1B2]\nPUT 3\n+hello\n"),
-		editReply("sl", "openai", "gpt-5.5", "*** Edit File: src/sloppy-target.ts\n*** Find\nold\n*** Replace\nnew\n"),
+		editReply("sl", "openai", "gpt-5.5", "@@:open src/sloppy-target.ts\n@@:find\nold\n@@:rep\nnew\n"),
+		editReply("hunk", "openai", "gpt-5.5", "*** Edit File: src/archived-hunk.ts\n*** ReplaceN\n-old\n+new\n"),
+		// Archived calls can still name their target with the retired file-wide modifier.
+		editReply("old", "openai", "gpt-5.5", "*** Edit File: src/legacy.ts all\n*** Find\nold\n*** Replace\nnew\n"),
 	];
 	await Bun.write(sessionFile, `${entries.map(entry => JSON.stringify(entry)).join("\n")}\n`);
 	const { model } = viewerModel("sub", 40, sessionFile);
@@ -133,6 +135,8 @@ it("names each reply's edit target in the mode its model selects", async () => {
 	expect(heads).toEqual([
 		expect.stringContaining("src/hashline-target.ts"),
 		expect.stringContaining("src/sloppy-target.ts"),
+		expect.stringContaining("src/archived-hunk.ts"),
+		expect.stringContaining("src/legacy.ts"),
 	]);
 });
 

@@ -2158,6 +2158,75 @@ describe("AgentSession retry fallback", () => {
 			demotedReasoningBlocks,
 		});
 
+		it("recovers a repeatedly refused thinking-only turn with one lower-effort call, preserving results and restoring effort", async () => {
+			const model = bundled("anthropic/claude-opus-5-5");
+			const schema = type({});
+			const executed: string[] = [];
+			const tool: AgentTool<typeof schema> = {
+				name: "measure",
+				label: "Measure",
+				description: "Measure the current state",
+				parameters: schema,
+				async execute(id) {
+					executed.push(id);
+					return { content: [{ type: "text", text: `measured ${id}` }], details: {} };
+				},
+			};
+			const run = h.fallback({
+				model,
+				chains: [],
+				settings: { "retry.maxRetries": 3 },
+				session: { thinkingLevel: Effort.Medium },
+				agent: { state: { tools: [tool], thinkingLevel: Effort.Medium } },
+				respond: (_, { attempt }) => {
+					if (attempt === 1 || attempt === 2) return reasoningRefusal(undefined);
+					if (attempt === 0 || attempt === 3)
+						return { content: [{ type: "toolCall", id: `m${attempt}`, name: "measure", arguments: {} }] };
+					return { content: ["Finished"] };
+				},
+			});
+			const send = run.agent.streamFn;
+			const efforts: (Effort | undefined)[] = [];
+			run.agent.streamFn = (target, context, opts) => {
+				efforts.push(opts?.reasoning);
+				return send(target, context, opts);
+			};
+			await turn(run.session, "Measure the state");
+			expect(efforts).toEqual([
+				Effort.Medium,
+				Effort.Medium,
+				Effort.Medium,
+				model.thinking!.efforts[0],
+				Effort.Medium,
+			]);
+			expect(executed).toEqual(["m0", "m3"]);
+			expect(run.contexts[3].messages.find(m => m.role === "toolResult")).toMatchObject({
+				toolCallId: "m0",
+				content: [{ type: "text", text: "measured m0" }],
+			});
+			expect(lastAssistant(run.session).content).toEqual([{ type: "text", text: "Finished" }]);
+		});
+
+		it.each([
+			{ effort: Effort.Medium, attempts: 3 },
+			{ effort: Effort.Low, attempts: 2 },
+		])(
+			"stops a repeated refusal at $effort without looping or retrying an equivalent wire effort",
+			async ({ effort, attempts }) => {
+				const run = h.fallback({
+					model: "anthropic/claude-opus-5-5",
+					chains: [],
+					settings: { "retry.maxRetries": 5 },
+					session: { thinkingLevel: effort },
+					agent: { state: { thinkingLevel: effort } },
+					respond: () => reasoningRefusal(undefined),
+				});
+				await turn(run.session);
+				expect(run.requested).toHaveLength(attempts);
+				expect(run.events("auto_retry_end").at(-1)?.success).toBe(false);
+			},
+		);
+
 		it.each([
 			{
 				name: "retries once on the same model without the reasoning, before the fallback chain, and keeps it out",

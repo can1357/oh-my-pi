@@ -6,7 +6,7 @@ import type { CompactionMethod } from "../compaction/types";
 export const IDLE_COMPACTION_MARKER_MESSAGE_TYPE = "idle-compaction-marker";
 
 /** When idle maintenance compacted the session. */
-export type IdleCompactionTrigger = "idle-timer" | "cold-resume";
+export type IdleCompactionTrigger = "idle-timer" | "cold-resume" | "model-switch";
 
 /** Token accounting and method selected for the marker. */
 export interface IdleCompactionMarkerInfo {

@@ -63,12 +63,23 @@ export function toggleTarget(arg: string, enabled: boolean): boolean | undefined
 	}
 }
 
+type InlineChoice = Omit<SubcommandDef, "name"> & { inline: true };
+
+/** Opt in only this argument, not its optional trailing operands. */
+export function inlineChoice(description: string, usage?: string): InlineChoice {
+	return { description, usage, inline: true };
+}
+
 /** Subcommand definitions from `name → description` or `name → [description, usage]`, in key order. */
-export function subcommands(defs: Readonly<Record<string, string | readonly [string, string]>>): SubcommandDef[] {
+export function subcommands(
+	defs: Readonly<Record<string, string | readonly [string, string] | InlineChoice>>,
+): SubcommandDef[] {
 	const result: SubcommandDef[] = [];
 	for (const name in defs) {
 		const def = defs[name]!;
-		result.push(typeof def === "string" ? { name, description: def } : { name, description: def[0], usage: def[1] });
+		if (typeof def === "string") result.push({ name, description: def });
+		else if ("inline" in def) result.push({ name, ...def });
+		else result.push({ name, description: def[0], usage: def[1] });
 	}
 	return result;
 }

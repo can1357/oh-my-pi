@@ -202,7 +202,7 @@ function fallbackMatches(
 				rows.push({
 					rel: entries[plan.node]!.rel,
 					line: passage.start + i,
-					snippet: takeChars(snippet.trim(), LEXICAL_FALLBACK_SNIPPET),
+					snippet: takeChars(snippet, LEXICAL_FALLBACK_SNIPPET),
 				});
 			}
 		}
