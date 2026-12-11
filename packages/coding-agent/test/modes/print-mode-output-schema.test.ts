@@ -28,9 +28,16 @@ const SECTIONS_SCHEMA = {
 	required: ["a", "b"],
 };
 
-/** The `output_schema_result` events among the JSON lines print mode wrote. */
+/** The JSON lines print mode wrote; a line that is not JSON fails the test. */
+function printedLines(stdout: string[]): unknown[] {
+	const { values, done, error } = Bun.JSONL.parseChunk(stdout.join(""));
+	expect({ done, error }).toEqual({ done: true, error: null });
+	return values;
+}
+
+/** The `output_schema_result` events print mode wrote. */
 function resultEvents(stdout: string[]): unknown[] {
-	return Bun.JSONL.parse(stdout.join("")).filter(line => isRecord(line) && line.type === "output_schema_result");
+	return printedLines(stdout).filter(line => isRecord(line) && line.type === "output_schema_result");
 }
 
 const FORCED_YIELD: ToolChoice = { type: "function", name: "yield" };
@@ -146,7 +153,7 @@ describe("print mode with an output schema", () => {
 	])("streams only events in json mode and exits by the yield for %s", async (_name, data, code, results) => {
 		const mock = createMockModel({ handler: () => yieldCall(data) });
 		expect(await run(mock, { mode: "json" })).toBe(code);
-		const lines = Bun.JSONL.parse(stdout.join(""));
+		const lines = printedLines(stdout);
 		expect(lines.every(line => isRecord(line) && typeof line.type === "string")).toBe(true);
 		const yielded = lines.findLast(
 			line => isRecord(line) && line.type === "tool_execution_end" && line.toolName === "yield",
