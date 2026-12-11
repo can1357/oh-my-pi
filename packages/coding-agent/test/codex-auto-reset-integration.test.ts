@@ -13,10 +13,12 @@ import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { createCodexAutoRedeemCoordinator } from "@oh-my-pi/pi-coding-agent/session/codex-auto-reset";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { cfgCodexResetsAutoRedeem5h, cfgCodexResetsAutoRedeemWeekly } from "@oh-my-pi/pi-coding-agent/session/settings";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import type { AgentSideConnection, CreateElicitationRequest } from "@oh-my-pi/pi-utils/acp";
 import { mockSchedulerWaitWithClock } from "./helpers/mock-scheduler-clock";
 import { getTestModel } from "./helpers/model-fixtures";
+import { refusalDisplayRows } from "../../agent/test/helpers";
 
 const EMAIL = "user@example.com";
 const ACCOUNT_ID = "acct-a";
@@ -173,6 +175,88 @@ describe("Codex saved-reset consent without a prompt UI", () => {
 		await session.prompt("trigger a codex usage limit");
 		await session.waitForIdle();
 	}
+
+	// Preservation: with nothing already approved, the existing outer reset catch also keeps spending fail-closed.
+	it.each(refusalDisplayRows())(
+		"keeps consent fail-closed and ends the turn after a %s select failure",
+		async (_label, failure) => {
+			const { session, targets } = buildSession(4 * MINUTE, true);
+			await attachAcpClient(session, true);
+			const runner = session.extensionRunner!;
+			let questions = 0;
+			await initializeExtensions(session, {
+				mode: "rpc",
+				reportSendError: () => {},
+				reportRuntimeError: () => {},
+				uiContext: Object.create(runner.getUIContext(), {
+					select: {
+						value: async () => {
+							questions++;
+							throw failure;
+						},
+					},
+				}),
+			});
+			const outcome = await trigger(session).then(
+				() => ({ rejected: false }),
+				() => ({ rejected: true }),
+			);
+			expect(questions).toBe(1);
+			expect(outcome).toEqual({ rejected: false });
+			expect(targets).toEqual([]);
+			expect(session.isRunActive).toBe(false);
+		},
+	);
+
+	// Failure mode: a consent-report conversion loses the approved reset's result, so the restored turn never retries.
+	it.each(refusalDisplayRows())(
+		"keeps an approved reset's recovery after a %s unset-action consent failure",
+		async (_label, failure) => {
+			const { session, targets } = buildSession(4 * MINUTE, true);
+			cfgCodexResetsAutoRedeemWeekly.override(session.settings, "yes");
+			cfgCodexResetsAutoRedeem5h.override(session.settings, "unset");
+			const active = codexReport();
+			const other: UsageReport = {
+				...codexReport(),
+				metadata: { accountId: "acct-b", email: "other@example.com", limitReached: true },
+				limits: active.limits.map(limit => ({
+					...limit,
+					scope: { ...limit.scope, accountId: "acct-b" },
+					amount: { ...limit.amount, usedFraction: limit.window?.id === "5h" ? 1 : 0.1 },
+				})),
+			};
+			const [status] = await authStorage.resets.list({ provider: "openai-codex" });
+			if (!status) throw new Error("Expected active reset-credit fixture");
+			vi.spyOn(authStorage.usage, "reports").mockResolvedValue([active, other]);
+			vi.spyOn(authStorage.resets, "list").mockResolvedValue([
+				status,
+				{ ...status, credentialId: 2, accountId: "acct-b", email: "other@example.com" },
+			]);
+			await attachAcpClient(session, true);
+			let questions = 0;
+			await initializeExtensions(session, {
+				mode: "rpc",
+				reportSendError: () => {},
+				reportRuntimeError: () => {},
+				uiContext: Object.create(session.extensionRunner!.getUIContext(), {
+					select: {
+						value: async () => {
+							questions++;
+							throw failure;
+						},
+					},
+				}),
+			});
+			await trigger(session);
+			expect(targets.map(target => target.credentialId)).toEqual([1]);
+			expect(questions).toBe(1);
+			expect(session.agent.state.messages.at(-1)).toMatchObject({
+				role: "assistant",
+				stopReason: "stop",
+				content: [{ type: "text", text: "recovered after reset redemption" }],
+			});
+		},
+	);
 
 	it.each([4 * MINUTE, 6 * HOUR])(
 		"never spends a reset expiring in %i ms without a prompt UI while auto-redeem is unset",

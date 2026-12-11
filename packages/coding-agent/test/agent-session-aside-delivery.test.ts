@@ -1,8 +1,8 @@
-import { afterEach, beforeEach, describe, expect, it, mock as bunMock, spyOn } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, mock as bunMock, spyOn, vi } from "bun:test";
 import * as path from "node:path";
 import { setImmediate } from "node:timers/promises";
 import { type } from "@oh-my-pi/omptype";
-import { Agent, type AgentMessage, type AgentTool } from "@oh-my-pi/pi-agent-core";
+import { Agent, type AgentMessage, type AgentOptions, type AgentTool } from "@oh-my-pi/pi-agent-core";
 import { AsyncJobManager, type AsyncJobManagerApi } from "@oh-my-pi/pi-coding-agent/async";
 import type { Context, ImageContent } from "@oh-my-pi/pi-ai";
 import { createMockModel, type MockHandler, type MockModel } from "@oh-my-pi/pi-ai/providers/mock";
@@ -24,6 +24,7 @@ import { WaitTool } from "@oh-my-pi/pi-coding-agent/tools/wait";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import * as imageLoading from "@oh-my-pi/pi-coding-agent/utils/image-loading";
 import { TempDir, untilAborted } from "@oh-my-pi/pi-utils";
+import { afterQueuedJobs, refusalDisplayRows } from "../../agent/test/helpers";
 
 const slowCall: MockHandler = { content: [{ type: "toolCall", name: "slow", arguments: {} }] };
 
@@ -163,16 +164,24 @@ describe("AgentSession aside delivery", () => {
 		tools?: AgentTool[];
 		settings?: Settings;
 		config?: Partial<AgentSessionConfig>;
+		agentOptions?: Partial<AgentOptions>;
 	}
 
 	/** Model calls follow `responses`, then answer "ok". */
-	function createSession({ responses = [], tools = [], settings = testSettings(), config }: SessionSetup = {}) {
+	function createSession({
+		responses = [],
+		tools = [],
+		settings = testSettings(),
+		config,
+		agentOptions,
+	}: SessionSetup = {}) {
 		const mock = createMockModel({ provider: "openai", id: "gpt-test", responses, handler: { content: ["ok"] } });
 		const agent = new Agent({
 			getApiKey: () => "test-key",
 			initialState: { model: mock, systemPrompt: ["Test"], tools, messages: [] },
 			convertToLlm,
 			streamFn: mock.stream,
+			...agentOptions,
 		});
 		const created = new AgentSession({
 			agent,
@@ -907,6 +916,92 @@ describe("AgentSession aside delivery", () => {
 		await observed;
 		expect(events).toEqual(["idle", "reported", "observed"]);
 	});
+
+	/** Observe one detached public wake chain without changing its result, including a broken containment catch. */
+	function nextWakeFinalization(session: AgentSession): Promise<{ rejected: boolean }> {
+		const finalized = Promise.withResolvers<{ rejected: boolean }>();
+		const ready = session.whenWorkPoolYieldSettled();
+		const then = ready.then.bind(ready);
+		const thenSpy = vi.spyOn(ready, "then").mockImplementation((onFulfilled, onRejected) => {
+			thenSpy.mockRestore();
+			const started = then(onFulfilled, onRejected);
+			const caught = started.catch.bind(started);
+			const catchSpy = vi.spyOn(started, "catch").mockImplementation(onRejected => {
+				catchSpy.mockRestore();
+				const handled = caught(onRejected);
+				const finish = handled.finally.bind(handled);
+				const finallySpy = vi.spyOn(handled, "finally").mockImplementation(onFinally => {
+					finallySpy.mockRestore();
+					const child = finish(onFinally);
+					void child.then(
+						() => finalized.resolve({ rejected: false }),
+						() => finalized.resolve({ rejected: true }),
+					);
+					return child;
+				});
+				return handled;
+			});
+			return started;
+		});
+		return finalized.promise;
+	}
+
+	// Failure mode: converting a rejected wake's arbitrary value skips assigning the original turn error for its observer.
+	it.each(refusalDisplayRows())(
+		"gives the wake observer its original %s sanitizer failure",
+		async (_label, failure) => {
+			const { session } = createSession({
+				config: { agentId: "SubAgent" },
+				agentOptions: {
+					transformContext: async () => {
+						throw new Error("wake context failed");
+					},
+					sanitizeToolText: () => {
+						throw failure;
+					},
+				},
+			});
+			let observed: unknown;
+			session.setIrcWakeTurnObserver(() => error => {
+				observed = error;
+			});
+			const finalized = nextWakeFinalization(session);
+			await session.deliverIrcMessage(ircMessage("error-wake", "peer", "SubAgent", "wake error"));
+			const outcome = await finalized;
+			expect(observed, "Wake reporting must preserve the original error for its turn observer").toBe(failure);
+			expect(outcome).toEqual({ rejected: false });
+			await session.waitForTurnObservations();
+		},
+	);
+
+	// Failure mode: the finish catch itself throws, leaving waitForTurnObservations permanently unsettled.
+	it.each(refusalDisplayRows())(
+		"settles turn observations and accepts the next wake after a %s finish failure",
+		async (_label, failure) => {
+			const { session, mock } = createSession({ config: { agentId: "SubAgent" } });
+			const finalized = nextWakeFinalization(session);
+			let finishes = 0;
+			session.setIrcWakeTurnObserver(() => () => {
+				if (++finishes === 1) throw failure;
+			});
+			await session.deliverIrcMessage(ircMessage("finish-1", "peer", "SubAgent", "first wake"));
+			const outcome = await finalized;
+			// Settlement is after the catch. The finalizer has ended, so a macrotask is a deterministic drain,
+			// not a timeout: no observation work remains that could resolve a stranded settlement later.
+			const settled = await Promise.race([
+				session.waitForTurnObservations().then(() => true),
+				afterQueuedJobs().then(() => false),
+			]);
+			expect(settled, "The failed observer must release its settlement").toBe(true);
+			expect(outcome).toEqual({ rejected: false });
+			await session.deliverIrcMessage(ircMessage("finish-2", "peer", "SubAgent", "second wake"));
+			await session.waitForIdle();
+			await session.waitForTurnObservations();
+			expect(finishes).toBe(2);
+			expect(mock.calls).toHaveLength(2);
+			expect(sent(mock, 1)).toContain("second wake");
+		},
+	);
 
 	/** A session whose first model call blocks until `release`, with `^openai/gpt-test` taggable. */
 	function createMentionSession() {

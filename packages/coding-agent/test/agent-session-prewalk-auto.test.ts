@@ -33,7 +33,7 @@ import { asGlobalFetch } from "./helpers/fetch-mock";
 import { mockSchedulerWaitWithClock } from "./helpers/mock-scheduler-clock";
 import { hold, recordedUserMessages } from "./helpers/queued-message-fixtures";
 import { refusalRows } from "../../ai/test/helpers/refusing-admission";
-import { refusedTurns } from "../../agent/test/helpers";
+import { refusedTurns, refusalDisplayRows } from "../../agent/test/helpers";
 
 function holdNextTaskReset(resetting: { wait: () => Promise<void> }): void {
 	const begin = PrewalkCoordinator.prototype.beginAutoTask;
@@ -993,6 +993,27 @@ describe("AgentSession auto-prewalk", () => {
 			expect(f.session.getPrewalkState()).toBeUndefined();
 			expect(f.notices).toEqual([]);
 		});
+
+		// Failure mode: a planner preparation rejection replaces the expected failure string and aborts the active task.
+		it.each(refusalDisplayRows())(
+			"keeps planning on the active model after a %s planner preparation failure",
+			async (_label, failure) => {
+				stubJudge([PREWALK]);
+				const f = escalating(cycle());
+				const refresh = f.session.modelRegistry.refreshSelectedModelMetadata.bind(f.session.modelRegistry);
+				vi.spyOn(f.session.modelRegistry, "refreshSelectedModelMetadata").mockImplementation(async model => {
+					if (model.id === planner.id) throw failure;
+					return refresh(model);
+				});
+				const outcome = await f.session.prompt(TASK).then(
+					() => ({ rejected: false }),
+					() => ({ rejected: true }),
+				);
+				expect(outcome).toEqual({ rejected: false });
+				expect(f.requested).toEqual([f.primary.id, f.primary.id, f.target.id]);
+				expect(f.notices).toContainEqual(expect.stringContaining("staying on the active model"));
+			},
+		);
 
 		it.each([
 			["is the active model", "anthropic/claude-sonnet-4-5", true, 0, AUTO_PREWALK_TIMEOUT_MS],

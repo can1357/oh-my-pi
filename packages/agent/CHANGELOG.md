@@ -17,7 +17,8 @@
 - Bedrock Mantle compaction checks admission after credential resolution and signing, once per inference attempt and not for credential traffic ([#22228](https://github.com/can1357/oh-my-pi/pull/22228) by [@sjawhar](https://github.com/sjawhar))
 - Input a dequeue hook refuses stays queued for later explicit input even if it was not claimed yet; cancellation after the refusal cannot release it for automatic delivery ([#22228](https://github.com/can1357/oh-my-pi/pull/22228) by [@sjawhar](https://github.com/sjawhar))
 - Interrupting a paused `wait` tool no longer hangs the agent; a request refused while paused still cannot start the tool ([#22228](https://github.com/can1357/oh-my-pi/pull/22228) by [@sjawhar](https://github.com/sjawhar))
-- After cancellation or a deadline, a late refusal from a custom stream no longer replaces the cancellation or cleanup error ([#22228](https://github.com/can1357/oh-my-pi/pull/22228) by [@sjawhar](https://github.com/sjawhar))
+- Low-level `agentLoop`/`agentLoopDetailed` calls that create their own fallback refusal record ignore custom-stream refusals reported after cancellation, their deadline or completion; supplied refusal owners keep their existing acceptance and deadline semantics ([#22228](https://github.com/can1357/oh-my-pi/pull/22228) by [@sjawhar](https://github.com/sjawhar))
+- A failing listener no longer skips later listeners, and unprintable tool-result callback failures are reported safely ([#22228](https://github.com/can1357/oh-my-pi/pull/22228) by [@sjawhar](https://github.com/sjawhar))
 
 ## [19.4.10] - 2026-12-09
 

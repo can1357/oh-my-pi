@@ -10,6 +10,7 @@ import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-sessi
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { readArchiveEntries } from "@oh-my-pi/pi-utils/ar";
 import { assistantMessage, useSessionHarness, userMessage } from "../helpers/agent-session-8";
+import { refusalDisplayRows } from "../../../agent/test/helpers";
 
 /** A subagent session file: header, plus a model change and user message when `userText` is given. */
 function subagentJsonl(id: string, userText: string | null): string {
@@ -122,6 +123,28 @@ describe("AgentSession.dumpSessionArchiveToTmpDir", () => {
 		const bodies = archive.files.map(text).join("\n");
 		for (const secret of ["scout task", "helper task", "Scout", "Helper"]) expect(bodies).not.toContain(secret);
 	});
+
+	// Failure mode: the optional LLM payload's conversion failure prevents writing the required transcript archive.
+	it.each(refusalDisplayRows())(
+		"writes the transcript archive after a %s LLM conversion failure",
+		async (_label, failure) => {
+			const { session } = harness.create({
+				messages: [userMessage("transcript survives failed LLM projection")],
+				config: {
+					convertToLlm: async () => {
+						throw failure;
+					},
+				},
+			});
+			const outcome = await session.dumpSessionArchiveToTmpDir().then(
+				archive => ({ archive }),
+				(error: unknown) => ({ archive: undefined, error }),
+			);
+			expect(outcome.archive?.files).toEqual(["session.md"]);
+			const { text } = await dump(outcome.archive);
+			expect(text("session.md")).toContain("transcript survives failed LLM projection");
+		},
+	);
 
 	it("returns undefined when the main session has no messages", async () => {
 		expect(await createSession().dumpSessionArchiveToTmpDir()).toBeUndefined();

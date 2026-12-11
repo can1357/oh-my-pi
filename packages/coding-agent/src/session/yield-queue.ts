@@ -1,6 +1,15 @@
 import { type AgentMessage, ASIDE_MESSAGE_COMMIT, ASIDE_MESSAGE_DISCARD } from "@oh-my-pi/pi-agent-core";
 import { errorMessage, logger, toError } from "@oh-my-pi/pi-utils";
 
+/** Receipt failures remain reportable even when the dispatcher's thrown value cannot be printed. */
+function dispatcherFailureText(value: unknown): string {
+	try {
+		return value instanceof Error ? value.message : String(value);
+	} catch {
+		return "<unprintable yield dispatcher failure>";
+	}
+}
+
 /** Rejection message for a queued entry whose dispatcher's `isStale` dropped it. */
 export function yieldQueueStaleMessage(kind: string): string {
 	return `Yield queue entry became stale: ${kind}`;
@@ -277,9 +286,9 @@ export class YieldQueue {
 				try {
 					stale = dispatcher.isStale(entry.value);
 				} catch (error) {
-					const staleError = toError(error);
+					const staleError = error instanceof Error ? error : new Error(dispatcherFailureText(error));
 					entry.reject?.(staleError);
-					logger.warn("Yield queue stale check failed", { kind, error: errorMessage(error) });
+					logger.warn("Yield queue stale check failed", { kind, error });
 					continue;
 				}
 				if (stale) {
@@ -298,9 +307,9 @@ export class YieldQueue {
 			}
 			return { message, entries: survivors };
 		} catch (error) {
-			const buildError = toError(error);
+			const buildError = error instanceof Error ? error : new Error(dispatcherFailureText(error));
 			this.#rejectEntries(survivors, buildError);
-			logger.warn("Yield queue build failed", { kind, error: errorMessage(error) });
+			logger.warn("Yield queue build failed", { kind, error });
 			return null;
 		}
 	}

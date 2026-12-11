@@ -7,7 +7,8 @@ import {
 } from "@oh-my-pi/pi-agent-core";
 import { type AsyncJob, AsyncJobManager, type AsyncJobType } from "@oh-my-pi/pi-coding-agent/async";
 import type { CustomMessage } from "@oh-my-pi/pi-coding-agent/session/messages";
-import { YieldQueue } from "@oh-my-pi/pi-coding-agent/session/yield-queue";
+import { type IdleDelivery, YieldQueue } from "@oh-my-pi/pi-coding-agent/session/yield-queue";
+import { afterQueuedJobs, refusalDisplayRows } from "../../agent/test/helpers";
 
 type AsyncEntry = { jobId: string; result: string; job?: AsyncJob; durationMs?: number };
 type AsyncDetails = { jobs: Array<{ jobId: string; type?: AsyncJobType; label?: string; durationMs?: number }> };
@@ -124,3 +125,46 @@ describe("async result yield queue delivery", () => {
 		await expect(receipt).rejects.toThrow("deadline expired");
 	});
 });
+
+for (const stage of ["stale check", "build"] as const) {
+	// Failure mode: the drained entry's unprintable dispatcher failure strands its receipt and the other idle batches.
+	test.each(refusalDisplayRows())(
+		`rejects receipts and keeps later batches after a %s ${stage} failure`,
+		async (_label, failure) => {
+			const queue = new YieldQueue({
+				isStreaming: () => true,
+				injectIdle: async () => {},
+				scheduleIdleFlush: () => {},
+			});
+			queue.register("failing", {
+				isStale: () => {
+					if (stage === "stale check") throw failure;
+					return false;
+				},
+				build: () => {
+					throw failure;
+				},
+			});
+			queue.register<AsyncEntry>("later", { build: buildAsyncMessage });
+			const receipt = queue.enqueueWithReceipt("failing", "entry").then(
+				() => ({ error: undefined }),
+				(error: unknown) => ({ error }),
+			);
+			const later = queue.enqueueWithReceipt<AsyncEntry>("later", { jobId: "later", result: "later batch" });
+			let delivery: IdleDelivery | undefined;
+			let thrown: unknown;
+			try {
+				delivery = queue.takeIdle();
+			} catch (error) {
+				thrown = error;
+			}
+			const settled = await Promise.race([receipt, afterQueuedJobs().then(() => ({ error: undefined }))]);
+			expect(settled.error, "The drained entry's receipt must reject with an Error").toBeInstanceOf(Error);
+			if (failure instanceof Error) expect(settled.error).toBe(failure);
+			expect(thrown).toBeUndefined();
+			expect(delivery?.messages).toMatchObject([{ content: "later batch" }]);
+			delivery?.commit();
+			await later;
+		},
+	);
+}

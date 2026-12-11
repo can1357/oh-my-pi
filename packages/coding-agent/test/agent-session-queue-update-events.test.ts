@@ -23,7 +23,7 @@ import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-sessi
 import { convertToLlm, USER_INTERRUPT_LABEL } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionMemory } from "@oh-my-pi/pi-coding-agent/session/session-memory";
 import { TurnRecovery } from "@oh-my-pi/pi-coding-agent/session/turn-recovery";
-import { createTestSession, disposeTestSessions } from "./helpers/t-agent-session-7";
+import { createExtensionSession, createTestSession, disposeTestSessions } from "./helpers/t-agent-session-7";
 import { refusedTurns, refuseFirstPreparation, refusalDisplayRows } from "../../agent/test/helpers";
 import { refusalRows, refusingAdmission } from "../../ai/test/helpers/refusing-admission";
 import {
@@ -1524,3 +1524,42 @@ describe("AgentSession closure input release boundaries", () => {
 		expect(recordedUserMessages(target.messages, next)).toBe(1);
 	});
 });
+
+// Failure mode: a scheduled drain skips its failed outcome's hold, so a low-level queue update automatically resends it.
+it.each(refusalDisplayRows())(
+	"holds a failed queued drain across queue updates after a %s error-listener failure",
+	async (_label, failure) => {
+		let fail = true;
+		const { session, mock } = await createExtensionSession(
+			pi => {
+				pi.on("before_agent_start", () => {
+					if (fail) {
+						fail = false;
+						throw new Error("queued preparation failed");
+					}
+				});
+			},
+			{ mock: { handler: { content: ["done"] } }, config: { agentId: "Main" } },
+		);
+		const unsubscribe = session.extensionRunner!.onError(event => {
+			if (event.event === "before_agent_start") throw failure;
+		});
+		const retained = "FAILED-QUEUED-DRAIN";
+		try {
+			await session.followUp(retained);
+			await session.waitForIdle();
+			session.agent.followUp({
+				role: "user",
+				content: "low-level queue update, not a new session request",
+				timestamp: Date.now(),
+			});
+			await session.waitForIdle();
+			expect(mock.calls.some(call => JSON.stringify(call.context.messages).includes(retained))).toBe(false);
+			expect(session.getQueuedMessages().followUp).toContain(retained);
+			await session.prompt("explicit retry", { origin: "outside" });
+			expect(recordedUserMessages(session.messages, retained)).toBe(1);
+		} finally {
+			unsubscribe();
+		}
+	},
+);

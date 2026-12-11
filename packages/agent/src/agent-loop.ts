@@ -1382,13 +1382,16 @@ async function runLoopBody(
 	if (!runRefusal) {
 		const refused = new AbortController();
 		const onRefusal = config.onDispatchRefusal;
-		runRefusal = Object.assign(
-			createDispatchRefusalRecord(error => {
-				refused.abort(error);
-				onRefusal?.(error);
-			}),
-			{ refusalSignal: refused.signal },
-		);
+		// Only the loop-created record retires with this loop; supplied records keep their owner's lifetime.
+		const fallback = createDispatchRefusalRecord(error => {
+			refused.abort(error);
+			onRefusal?.(error);
+		});
+		const accept = fallback.refuse;
+		fallback.refuse = error => {
+			if (owner.canStart()) accept(error);
+		};
+		runRefusal = Object.assign(fallback, { refusalSignal: refused.signal });
 	}
 	const record = runRefusal;
 	const operationSignal = signal ? AbortSignal.any([signal, record.refusalSignal]) : record.refusalSignal;
@@ -2555,9 +2558,7 @@ async function streamAssistantResponse(
 				cwd: effectiveCwd,
 				signal: finalRequestSignal,
 				onResponse: captureOnResponse,
-				onDispatchRefusal: error => {
-					if (owner.canStart()) record.refuse(error);
-				},
+				onDispatchRefusal: record.refuse,
 				cursorOnToolResult: collectCursorToolResult,
 				liveSteering: providerCall.liveSteering,
 			});

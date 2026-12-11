@@ -170,6 +170,15 @@ export interface ToolCallPreflight {
 export const EXTENSION_HANDLER_TIMEOUT_MS = 30_000;
 let extensionHandlerTimeoutMs = EXTENSION_HANDLER_TIMEOUT_MS;
 
+/** Text of an extension failure, even when its string conversion throws. */
+function extensionFailureText(value: unknown): string {
+	try {
+		return value instanceof Error ? value.message : String(value);
+	} catch {
+		return "<unprintable extension failure>";
+	}
+}
+
 function throwUnsupportedServiceTierAction(): never {
 	throw new Error("This extension host does not support service-tier actions");
 }
@@ -2436,8 +2445,7 @@ export class ExtensionRunner {
 			return onFailure?.("timeout", error);
 		}
 		if (handlerFailure) {
-			const message =
-				handlerFailure.error instanceof Error ? handlerFailure.error.message : String(handlerFailure.error);
+			const message = extensionFailureText(handlerFailure.error);
 			const stack = handlerFailure.error instanceof Error ? handlerFailure.error.stack : undefined;
 			this.emitError({
 				extensionPath: ext.path,

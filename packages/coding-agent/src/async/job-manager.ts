@@ -15,6 +15,15 @@ import type { HandedOffJob } from "../session/agent-session-types";
 import { yieldQueueStaleMessage } from "../session/yield-queue";
 import type { JobWidgetInputs, JobWidgetRegistry } from "../job-widgets/types";
 
+/** Text for job state and delivery retries, even when outside code throws an unprintable value. */
+function jobFailureText(value: unknown): string {
+	try {
+		return value instanceof Error ? value.message : String(value);
+	} catch {
+		return "<unprintable async job failure>";
+	}
+}
+
 const DELIVERY_RETRY_BASE_MS = 500;
 const DELIVERY_RETRY_MAX_MS = 30_000;
 const DELIVERY_RETRY_JITTER_MS = 200;
@@ -653,7 +662,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 				listener();
 			} catch (error) {
 				logger.warn("Async job delivery settle listener failed", {
-					error: error instanceof Error ? error.message : String(error),
+					error,
 				});
 			}
 		}
@@ -845,7 +854,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 				if (this.#jobs.get(id) !== job) return;
 				job.endTime ??= Date.now();
 				if (error instanceof AsyncJobError && error.structured) job.structured = error.structured;
-				const errorText = error instanceof Error ? error.message : String(error);
+				const errorText = jobFailureText(error);
 				job.errorText = errorText;
 				if (job.status !== "cancelled") {
 					job.status = "failed";
@@ -864,7 +873,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 				} catch (error) {
 					logger.warn("Async job settle listener failed", {
 						jobId: id,
-						error: error instanceof Error ? error.message : String(error),
+						error,
 					});
 				}
 			}
@@ -1898,7 +1907,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 				}
 			} catch (error) {
 				delivery.attempt += 1;
-				delivery.lastError = error instanceof Error ? error.message : String(error);
+				delivery.lastError = jobFailureText(error);
 				delivery.nextAttemptAt = Date.now() + this.#getRetryDelay(delivery.attempt);
 				const suppressed = this.isDeliverySuppressed(delivery.jobId);
 				const retrying =

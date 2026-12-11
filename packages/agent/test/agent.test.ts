@@ -1,4 +1,4 @@
-import { describe, expect, it } from "bun:test";
+import { afterEach, describe, expect, it, vi } from "bun:test";
 import { type } from "@oh-my-pi/omptype";
 import {
 	Agent,
@@ -52,6 +52,26 @@ const codexRejection = () => new Error(`code=${AIError.CODEX_NATIVE_LANE_STEER_R
 const valueSchema = type({ value: type("string") });
 const emptySchema = type({});
 type ValueTool = AgentTool<typeof valueSchema, { value: string }>;
+
+afterEach(() => vi.restoreAllMocks());
+
+// Preservation control: the core subscriber catch already logs the raw failure at the frozen head.
+it.each(refusalDisplayRows())(
+	"notifies later Agent subscribers after a %s subscriber failure",
+	async (_label, failure) => {
+		const { agent } = mockAgent([{ content: ["subscriber survived"] }]);
+		agent.subscribe(() => {
+			throw failure;
+		});
+		const events = record(agent);
+		await agent.prompt("Notify subscribers.");
+		expect(events.at(-1)?.type).toBe("agent_end");
+		expect(lastAssistant(agent)).toMatchObject({
+			content: [{ type: "text", text: "subscriber survived" }],
+			stopReason: "stop",
+		});
+	},
+);
 
 /** Tool answering `name:value`; `onExecute` observes each call first. */
 function valueTool(name: string, onExecute?: (value: string) => void, extra: Partial<ValueTool> = {}): ValueTool {
@@ -874,6 +894,47 @@ describe("Agent", () => {
 
 		expect(toolResults(agent)).toMatchObject([{ toolCallId: call.id, toolName: call.name, ...expected }]);
 	});
+
+	it.each(refusalDisplayRows())(
+		"keeps the Cursor result and sanitized warning after a %s transformer failure",
+		async (_label, failure) => {
+			const call = cursorCall("cursor-failure");
+			let transformed: Promise<unknown> | undefined;
+			const warnings: unknown[] = [];
+			vi.spyOn(logger, "warn").mockImplementation((message, context) => {
+				if (message === "agent: cursor tool result transform failed") warnings.push(context?.error);
+			});
+			const agent = scriptedAgent(
+				(stream, options) => {
+					transformed = Promise.resolve(options?.cursorOnToolResult?.(resultFor(call, "reserved result"))).then(
+						result => ({ result }),
+						error => ({ error }),
+					);
+					finish(stream, createAssistantMessage([call]));
+				},
+				{
+					cursorOnToolResult: async () => {
+						throw failure;
+					},
+					sanitizeToolText: text => text.replaceAll("original refusal", "MASKED"),
+				},
+			);
+			const outcome = await agent.prompt("Transform this result.").then(
+				() => ({ rejected: false }),
+				() => ({ rejected: true }),
+			);
+			// The buffered result must still reach the transcript after the catch.
+			expect(await transformed).toMatchObject({ result: { content: [{ type: "text", text: "reserved result" }] } });
+			expect(outcome).toEqual({ rejected: false });
+			expect(toolResults(agent)).toMatchObject([
+				{ toolCallId: call.id, content: [{ type: "text", text: "reserved result" }] },
+			]);
+			expect(warnings).toHaveLength(1);
+			expect(typeof warnings[0]).toBe("string");
+			expect(warnings[0]).not.toBe(failure);
+			expect(warnings[0]).not.toContain("original refusal");
+		},
+	);
 
 	it("masks Cursor results before and after the host callback", async () => {
 		const secret = "private-cursor-value";

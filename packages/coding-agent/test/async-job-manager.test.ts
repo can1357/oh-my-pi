@@ -11,6 +11,7 @@ import { YieldQueue, yieldQueueStaleMessage } from "@oh-my-pi/pi-coding-agent/se
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { WaitTool } from "@oh-my-pi/pi-coding-agent/tools/wait";
 import { logger } from "@oh-my-pi/pi-utils";
+import { refusalDisplayRows } from "../../agent/test/helpers";
 
 async function waitForCondition(predicate: () => boolean): Promise<void> {
 	const deadline = Date.now() + 2_000;
@@ -95,6 +96,126 @@ describe("AsyncJobManager", () => {
 	afterEach(() => {
 		vi.restoreAllMocks();
 	});
+
+	// Failure mode: formatting the run callback's failure leaves the job running and never delivers it to its owner.
+	test.each(refusalDisplayRows())(
+		"fails the job and tells its owner after a %s run failure",
+		async (_label, failure) => {
+			const manager = new AsyncJobManager({});
+			const completions: Array<{ jobId: string; text: string }> = [];
+			manager.registerDeliverySink("owner", async (jobId, text) => {
+				completions.push({ jobId, text });
+			});
+			const id = manager.register(
+				"task",
+				"outside run",
+				async () => {
+					throw failure;
+				},
+				{ ownerId: "owner" },
+			);
+			try {
+				await manager.waitForAll().catch(() => {});
+				expect(manager.getJob(id)?.status).toBe("failed");
+				await manager.drainDeliveries();
+				expect(completions).toEqual([{ jobId: id, text: expect.any(String) }]);
+				expect(await manager.waitForOwnerJobs("owner")).toBe(true);
+			} finally {
+				await manager.dispose({ timeoutMs: 200 }).catch(() => false);
+			}
+		},
+	);
+
+	// Failure mode: a settle listener's warning skips the owner's later listener after the job has completed.
+	test.each(refusalDisplayRows())(
+		"notifies later job-settle listeners after a %s listener failure",
+		async (_label, failure) => {
+			const { manager } = recordingManager();
+			let later = 0;
+			manager.onJobSettled(() => {
+				throw failure;
+			});
+			manager.onJobSettled(() => {
+				later++;
+			});
+			manager.register("task", "settling job", async () => "done");
+			try {
+				const outcome = await manager.waitForAll().then(
+					() => ({ rejected: false }),
+					() => ({ rejected: true }),
+				);
+				expect(later).toBe(1);
+				expect(outcome).toEqual({ rejected: false });
+				await manager.drainDeliveries();
+			} finally {
+				await manager.dispose({ timeoutMs: 200 }).catch(() => false);
+			}
+		},
+	);
+
+	// Failure mode: a sink failure cannot be formatted, so the owner never hears that its attempt left in-flight state.
+	test.each(refusalDisplayRows())("settles owner delivery after a %s sink failure", async (_label, failure) => {
+		const manager = new AsyncJobManager({});
+		const entered = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		let settled = 0;
+		manager.onDeliverySettled(() => {
+			settled++;
+			// Stop retries only after the owner has observed the completed first attempt.
+			manager.watchJobs([id]);
+		});
+		manager.registerDeliverySink("owner", async () => {
+			entered.resolve();
+			await release.promise;
+		});
+		const id = manager.register("task", "delivery job", async () => "done", { ownerId: "owner" });
+		try {
+			await manager.waitForAll();
+			await entered.promise;
+			const drained = manager.drainDeliveries().catch(() => false);
+			release.reject(failure);
+			await drained;
+			expect(settled).toBe(1);
+			expect(manager.getDeliveryState({ ownerId: "owner" }).pendingJobIds).toEqual([]);
+		} finally {
+			release.resolve();
+			await manager.dispose({ timeoutMs: 200 }).catch(() => false);
+		}
+	});
+
+	// Failure mode: the first delivery-settle listener's warning skips the owner's later settlement callback.
+	test.each(refusalDisplayRows())(
+		"notifies later delivery-settle listeners after a %s listener failure",
+		async (_label, failure) => {
+			const manager = new AsyncJobManager({});
+			const entered = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			let later = 0;
+			manager.onDeliverySettled(() => {
+				throw failure;
+			});
+			manager.onDeliverySettled(() => {
+				later++;
+			});
+			manager.registerDeliverySink("owner", async () => {
+				entered.resolve();
+				await release.promise;
+			});
+			manager.register("task", "delivered job", async () => "done", { ownerId: "owner" });
+			try {
+				await manager.waitForAll();
+				await entered.promise;
+				const drained = manager.drainDeliveries().catch(() => false);
+				release.resolve();
+				await drained;
+				expect(later).toBe(1);
+				expect(manager.getDeliveryState({ ownerId: "owner" }).pendingJobIds).toEqual([]);
+			} finally {
+				release.resolve();
+				await manager.dispose({ timeoutMs: 200 }).catch(() => false);
+			}
+		},
+	);
 
 	test("forwards progress, swallows progress callback errors, and delivers completion", async () => {
 		const progressEvents: Array<{ text: string; details?: Record<string, unknown> }> = [];

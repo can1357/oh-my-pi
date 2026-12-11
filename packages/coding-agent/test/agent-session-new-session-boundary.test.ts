@@ -14,6 +14,11 @@ import { SessionMemory } from "@oh-my-pi/pi-coding-agent/session/session-memory"
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { assistantMsg } from "./utilities";
+import { refusalDisplayRows } from "../../agent/test/helpers";
+import { useSessionHarness } from "./helpers/agent-session-9";
+import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+
+const callbackHarness = useSessionHarness();
 
 const cleanup: Array<() => Promise<void>> = [];
 let sharedDir: TempDir;
@@ -121,6 +126,109 @@ describe("AgentSession.newSession boundary", () => {
 		for (const parked of gates.splice(0)) parked.open();
 		for (const run of cleanup.splice(0).reverse()) await run();
 	});
+
+	// Failure mode: releasing prewalk's todo ownership reports a rebuild failure and aborts /new before input cleanup.
+	it.each(refusalDisplayRows())(
+		"finishes new-session cleanup after a %s prewalk tool reconciliation failure",
+		async (_label, failure) => {
+			const target = getBundledModel("anthropic", "claude-haiku-4-5");
+			if (!target) throw new Error("Expected prewalk target fixture");
+			let reconciled = 0;
+			const { session, mock } = callbackHarness.create({
+				settings: { "prewalk.enabled": false, "compaction.enabled": false },
+				prewalk: { target },
+				reconcileSettingsGatedTools: async () => {
+					reconciled++;
+					throw failure;
+				},
+			});
+			await session.sendCustomMessage(
+				{
+					customType: "prewalk-old-row",
+					content: "OLD-PREWALK-NEXT-TURN",
+					display: false,
+				},
+				{ deliverAs: "nextTurn" },
+			);
+			const outcome = await session.newSession().then(
+				result => ({ result }),
+				error => ({ error }),
+			);
+			expect(reconciled).toBe(1);
+			expect(outcome).toEqual({ result: true });
+			await session.prompt("request after prewalk reset");
+			expect(JSON.stringify(mock.calls.at(-1)?.context.messages)).not.toContain("OLD-PREWALK-NEXT-TURN");
+		},
+	);
+
+	// Failure mode: a failed mode reconciler aborts the committed /new before its final prompt rebuild and notification.
+	it.each(refusalDisplayRows())(
+		"finishes the new-session prompt and next turn after a %s mode reconciler failure",
+		async (_label, failure) => {
+			const { session, mock } = callbackHarness.create({
+				rebuildSystemPrompt: async () => ({ systemPrompt: ["fresh committed prompt"] }),
+			});
+			const previousId = session.sessionId;
+			session.setSessionSwitchReconciler(async () => {
+				throw failure;
+			});
+			const outcome = await session.newSession().then(
+				result => ({ result }),
+				error => ({ error }),
+			);
+			expect(outcome).toEqual({ result: true });
+			expect(session.sessionId).not.toBe(previousId);
+			await session.prompt("new-session request");
+			expect(mock.calls.at(-1)?.context.systemPrompt).toEqual(["fresh committed prompt"]);
+			expect(session.isSessionTransitioning).toBe(false);
+		},
+	);
+
+	// Failure mode: a memory reset's rebuild failure prevents retiring the outgoing session's hidden next-turn rows.
+	it.each(refusalDisplayRows())(
+		"clears outgoing next-turn input after a %s memory-reset rebuild failure",
+		async (_label, failure) => {
+			let failRebuild = false;
+			const { session, mock } = callbackHarness.create({
+				memoryAgentDir: callbackHarness.dir.path(),
+				sessionManager: SessionManager.inMemory(callbackHarness.dir.path()),
+				settings: {
+					"compaction.enabled": false,
+					"memory.backend": "mnemopi",
+					"mnemopi.noEmbeddings": true,
+					"mnemopi.llmMode": "none",
+					"mnemopi.autoRecall": false,
+					"mnemopi.autoRetain": false,
+				},
+				rebuildSystemPrompt: async () => {
+					if (failRebuild) {
+						failRebuild = false;
+						throw failure;
+					}
+					return { systemPrompt: ["fresh memory prompt"] };
+				},
+			});
+			await session.applyMemoryBackend();
+			await session.sendCustomMessage(
+				{
+					customType: "outgoing-only",
+					content: "OLD-HIDDEN-NEXT-TURN",
+					display: false,
+				},
+				{ deliverAs: "nextTurn" },
+			);
+			failRebuild = true;
+			const outcome = await session.newSession().then(
+				result => ({ result }),
+				error => ({ error }),
+			);
+			expect(outcome).toEqual({ result: true });
+			expect(failRebuild, "The real memory reset must have attempted its rebuild").toBe(false);
+			await session.prompt("fresh request");
+			expect(JSON.stringify(mock.calls.at(-1)?.context.messages)).not.toContain("OLD-HIDDEN-NEXT-TURN");
+			expect(session.isSessionTransitioning).toBe(false);
+		},
+	);
 
 	it("invalidates a primed append-only context and retargets routing identity to the new session", async () => {
 		const { agent, session, sessionManager } = await createHarness();

@@ -18,6 +18,7 @@ import {
 	resolveScheduleWhen,
 } from "@oh-my-pi/pi-coding-agent/session/scheduled-prompts";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { TempDir } from "@oh-my-pi/pi-utils";
 import { createTestSession, disposeTestSessions } from "./helpers/t-agent-session-7";
 import { refuseFirstPreparation } from "../../agent/test/helpers";
 import { recordedUserMessages, requestsCarrying } from "./helpers/queued-message-fixtures";
@@ -280,3 +281,77 @@ it("releases a refused cohort once when the person's scheduled prompt becomes du
 	expect(recordedUserMessages(session.messages, retained)).toBe(1);
 	expect(recordedUserMessages(session.messages, scheduled)).toBe(1);
 });
+
+// The scheduler intentionally detaches its timer task. Observe that public process boundary in a child so the
+// frozen-head conversion rejection cannot become this test runner's unhandled rejection or leave a retry timer.
+const scheduledFailureProgram = `
+import { Agent } from "@oh-my-pi/pi-agent-core";
+import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
+import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { ExtensionRuntime } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
+import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
+import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+const label = process.argv[1];
+const cwd = process.argv[2];
+const failure = label === "Error" ? new Error("outside error listener failed")
+  : label === "null-prototype" ? Object.create(null)
+  : { toString() { throw new Error("outside string conversion failed"); } };
+const auth = await AuthStorage.create(":memory:");
+auth.keys.setRuntime("anthropic", "test-key");
+const manager = SessionManager.inMemory(cwd);
+const registry = new ModelRegistry(auth);
+const runner = new ExtensionRunner([], new ExtensionRuntime(), cwd, manager, registry);
+const done = Promise.withResolvers();
+const dropped = [];
+const session = new AgentSession({
+  agent: new Agent({ initialState: { model: getBundledModel("anthropic", "claude-sonnet-4-5"), systemPrompt: ["Test"], tools: [] } }),
+  sessionManager: manager, modelRegistry: registry, extensionRunner: runner,
+  settings: Settings.isolated({ "compaction.enabled": false }),
+  customCommands: [{ path: "scheduled-broken", resolvedPath: "scheduled-broken", source: "bundled",
+    command: { name: "scheduled-broken", description: "Fails before prompt admission",
+      execute: async () => { throw new Error("scheduled command failed"); } } }],
+});
+const unhandled = () => done.resolve();
+process.on("unhandledRejection", unhandled);
+session.setPromptDropped(prompt => dropped.push({ text: prompt.text, reasonIsText: typeof prompt.reason === "string" }));
+runner.onError(() => { session.scheduledPrompts.stop(); throw failure; });
+session.scheduledPrompts.subscribe(() => {
+  if (session.scheduledPrompts.prompts.length === 0) done.resolve();
+});
+session.scheduledPrompts.add("/scheduled-broken", Date.now() - 1);
+session.scheduledPrompts.start();
+await done.promise;
+const remaining = session.scheduledPrompts.prompts.length;
+await session.dispose();
+process.off("unhandledRejection", unhandled);
+auth.close();
+process.stdout.write(JSON.stringify({ dropped, remaining }));
+`;
+
+it.each(["Error", "null-prototype", "throwing toString"])(
+	"reports the scheduled prompt dropped and retires it after a %s outside command failure",
+	async label => {
+		const dir = TempDir.createSync("pi-scheduled-failure-");
+		try {
+			const child = Bun.spawn([process.execPath, "-e", scheduledFailureProgram, label, dir.path()], {
+				stdout: "pipe",
+				stderr: "pipe",
+			});
+			const [stdout, stderr, exitCode] = await Promise.all([
+				new Response(child.stdout).text(),
+				new Response(child.stderr).text(),
+				child.exited,
+			]);
+			expect(exitCode, stderr).toBe(0);
+			expect(JSON.parse(stdout)).toEqual({
+				dropped: [{ text: "/scheduled-broken", reasonIsText: true }],
+				remaining: 0,
+			});
+		} finally {
+			dir.removeSync();
+		}
+	},
+);

@@ -114,7 +114,6 @@ import {
 	prompt,
 	Snowflake,
 	stringProperty,
-	toError,
 	untilAborted,
 	withTimeout,
 	spillUrl,
@@ -908,6 +907,15 @@ interface PromptCacheShape {
 	tools: string;
 	systemPrompt: number | bigint;
 	retention: string;
+}
+
+/** Text of an outside callback failure, even when its string conversion throws. */
+function callbackFailureText(value: unknown): string {
+	try {
+		return value instanceof Error ? value.message : String(value);
+	} catch {
+		return "<unprintable session callback failure>";
+	}
 }
 
 /**
@@ -2358,7 +2366,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			.catch(error => {
 				// The loop commits its prompt messages as it starts: deliveries of a turn that never
 				// started return to their senders.
-				delivery?.discard(toError(error));
+				delivery?.discard(error instanceof Error ? error : new Error(callbackFailureText(error)));
 				if (error instanceof AgentBusyError) {
 					// Lost the prompt race after passing the checks above: an
 					// ordinary running turn takes these as asides, but a pooled
@@ -2740,7 +2748,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					if (await this.#modelRegistry.getApiKey(prepared, this.sessionId)) return prepared;
 					return `no credential for planning model ${name}`;
 				} catch (error) {
-					return `planning model ${name}: ${error instanceof Error ? error.message : String(error)}`;
+					return `planning model ${name}: ${callbackFailureText(error)}`;
 				}
 			},
 			classifyAutoPrewalk: (request, signal, timeoutMs) =>
@@ -2774,7 +2782,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				try {
 					await this.reconcileBuiltinTools();
 				} catch (error) {
-					this.emitNotice("error", `Prewalk: failed to update the todo tool: ${error}`, "prewalk");
+					this.emitNotice(
+						"error",
+						`Prewalk: failed to update the todo tool: ${callbackFailureText(error)}`,
+						"prewalk",
+					);
 				}
 			},
 			restoreNonMCPToolPresentation: (nonMCPToolNames, nonMCPMountedToolNames, registeredToolNames) =>
@@ -3993,7 +4005,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			try {
 				await this.#tools.reconcileThinkTool();
 			} catch (error) {
-				this.emitNotice("error", `Failed to apply external thinking: ${error}`);
+				this.emitNotice("error", `Failed to apply external thinking: ${callbackFailureText(error)}`);
 			}
 		});
 		this.#skillfulApplied = cfgSkillful.get(this.settings);
@@ -4950,13 +4962,17 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			if (error instanceof AgentBusyError) return "busy";
 			this.#promptDropped?.({
 				text: scheduled.text,
-				reason: `Scheduled prompt #${scheduled.id} was not sent: ${toError(error).message}`,
+				reason: `Scheduled prompt #${scheduled.id} was not sent: ${callbackFailureText(error)}`,
 			});
 			return "done";
 		}
 		if (taken) {
 			run.catch((error: unknown) =>
-				this.emitNotice("error", `Scheduled prompt #${scheduled.id} failed: ${toError(error).message}`, "schedule"),
+				this.emitNotice(
+					"error",
+					`Scheduled prompt #${scheduled.id} failed: ${callbackFailureText(error)}`,
+					"schedule",
+				),
 			);
 		}
 		return "done";
@@ -5286,7 +5302,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// publishing the settle. Without it the run never reports idle and every
 			// surface keeps showing a working turn that will never finish.
 			logger.error("agent_end maintenance failed", { error });
-			const message = toError(error).message;
+			const message = callbackFailureText(error);
 			this.emitNotice("warning", `Post-turn maintenance failed: ${message}`, "agent-end");
 			if (this.#settledAgentEnd !== event) this.#endLoop(event, [...this.agent.state.messages], loopEpoch);
 		} finally {
@@ -11754,7 +11770,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#extensionRunner.emitError({
 				extensionPath: `command:${commandName}`,
 				event: "command",
-				error: err instanceof Error ? err.message : String(err),
+				error: callbackFailureText(err),
 			});
 			return "failed";
 		}
@@ -11905,7 +11921,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				this.#extensionRunner.emitError({
 					extensionPath: `custom-command:${commandName}`,
 					event: "command",
-					error: err instanceof Error ? err.message : String(err),
+					error: callbackFailureText(err),
 				});
 			} else {
 				logger.error("Custom command failed", { commandName, error: err });
@@ -16975,7 +16991,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 						rollbackFailure = "cwd rollback was rejected";
 					}
 				} catch (rollbackError) {
-					rollbackFailure = `cwd rollback failed: ${rollbackError instanceof Error ? rollbackError.message : String(rollbackError)}`;
+					rollbackFailure = `cwd rollback failed: ${callbackFailureText(rollbackError)}`;
 				}
 				if (rollbackFailure) {
 					this.beginDispose();
@@ -16985,7 +17001,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					this.sessionManager.giveUpSessionClaim(previousSessionState.sessionId);
 					this.#bash.finishSessionTransition(bashTransition, false);
 					logger.warn("Failed to restore cwd after session switch", { cwd: previousSessionState.cwd });
-					const original = error instanceof Error ? error.message : String(error);
+					const original = callbackFailureText(error);
 					throw new Error(`${original} (${rollbackFailure}; the process may remain in ${cwdChangeTarget})`);
 				}
 			}
@@ -18046,7 +18062,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				signal,
 			});
 		} catch (error) {
-			logResetSpend({ trigger: "manual", target, code: "error", error: String(error) });
+			logResetSpend({ trigger: "manual", target, code: "error", error: callbackFailureText(error) });
 			throw error;
 		}
 		logResetSpend({

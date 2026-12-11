@@ -1,9 +1,12 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs";
+import * as bashExecutor from "@oh-my-pi/pi-coding-agent/exec/bash-executor";
 import type { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
 import { buildSessionContextView } from "@oh-my-pi/pi-coding-agent/session/context-view";
 import type { BuildSessionContextOptions } from "@oh-my-pi/pi-coding-agent/session/session-context";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { isSessionLeaseHeld } from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import { afterQueuedJobs, refusalDisplayRows } from "../../agent/test/helpers";
 import { createTestSession, disposeTestSessions, harnessDir } from "./helpers/t-agent-session-7";
 
 function dir(name: string): string {
@@ -43,6 +46,7 @@ async function crossProject(recordedCwd = dir("target")) {
 
 describe("AgentSession.switchSession", () => {
 	afterEach(disposeTestSessions);
+	afterEach(() => vi.restoreAllMocks());
 
 	// #3846: rebuilding the previous display context expands persisted archives and can OOM; only
 	// same-session reloads need it (to detect rollback edits).
@@ -136,6 +140,103 @@ describe("AgentSession.switchSession", () => {
 		expect(session.isDisposed).toBe(true);
 	});
 
+	// Failure mode: formatting the rollback failure skips disposal, claim release and bash destination settlement.
+	it.each(refusalDisplayRows())(
+		"fails closed and settles bash ownership after a %s cwd rollback failure",
+		async (_label, failure) => {
+			const { session, sessionManager, sourceDir, targetFile } = await crossProject();
+			const originalId = session.sessionId;
+			expect(isSessionLeaseHeld(originalId)).toBe(true);
+			const executed = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			vi.spyOn(bashExecutor, "executeBash").mockImplementation(async () => {
+				executed.resolve();
+				await release.promise;
+				return {
+					output: "rollback-owned output",
+					exitCode: 0,
+					cancelled: false,
+					truncated: false,
+					totalLines: 1,
+					totalBytes: 21,
+					outputLines: 1,
+					outputBytes: 21,
+				};
+			});
+			let changes = 0;
+			let bashFinished = false;
+			let bashError: unknown;
+			const outcome = await session
+				.switchSession(targetFile, {
+					onCwdChange: async () => {
+						if (++changes === 1) {
+							// This command captures the switch's pending destination; only finishSessionTransition releases it.
+							void session.executeBash("rollback-owned-command").then(
+								() => {
+									bashFinished = true;
+								},
+								error => {
+									bashError = error;
+								},
+							);
+							await executed.promise;
+							throw new Error("forward cwd change failed");
+						}
+						throw failure;
+					},
+				})
+				.then(
+					result => ({ result, error: undefined }),
+					(error: unknown) => ({ result: undefined, error }),
+				);
+			// Check the released lease before finishing bash: its ordinary journal append may claim it again.
+			const disposed = session.isDisposed;
+			const leased = isSessionLeaseHeld(originalId);
+			release.resolve();
+			await afterQueuedJobs();
+			expect(disposed, "A failed cwd rollback must begin disposal").toBe(true);
+			expect(leased, "A failed cwd rollback must release the outgoing session claim").toBe(false);
+			expect(bashFinished, "A failed cwd rollback must settle the pending bash destination").toBe(true);
+			expect(bashError).toBeUndefined();
+			expect(changes).toBe(2);
+			expect(sessionManager.getCwd()).toBe(sourceDir);
+			expect(outcome.error).toBeInstanceOf(Error);
+			expect((outcome.error as Error).message).toMatch(
+				/forward cwd change failed.*cwd rollback failed.*process may remain in/,
+			);
+			expect(session.messages).toContainEqual(
+				expect.objectContaining({
+					role: "bashExecution",
+					command: "rollback-owned-command",
+					output: "rollback-owned output",
+				}),
+			);
+		},
+	);
+
+	// Failure mode: the original callback failure cannot be printed, replacing the fail-closed rollback diagnostic.
+	it.each(refusalDisplayRows())(
+		"reports the rollback failure after a %s original cwd failure",
+		async (_label, failure) => {
+			const { session, targetFile } = await crossProject();
+			let changes = 0;
+			const error = await session
+				.switchSession(targetFile, {
+					onCwdChange: async () => {
+						if (++changes === 1) throw failure;
+						throw new Error("rollback denied");
+					},
+				})
+				.then(
+					() => undefined,
+					(error: unknown) => error,
+				);
+			expect(error).toBeInstanceOf(Error);
+			expect((error as Error).message).toMatch(/cwd rollback failed: rollback denied.*process may remain in/);
+			expect(session.isDisposed).toBe(true);
+		},
+	);
+
 	it("restores prompt attribution when a switch hook rebuilds the prompt and then fails", async () => {
 		const cwd = dir("project");
 		const targetFile = await writeSession(cwd);
@@ -171,6 +272,90 @@ describe("AgentSession.switchSession", () => {
 		expect(session.systemPrompt).toEqual(["Test"]);
 		expect(instructionTexts()).toEqual(["Test"]);
 	});
+
+	// Failure mode: reporting a committed switch's reconciler failure rolls it back before notifying the new owner.
+	it.each(refusalDisplayRows())(
+		"commits the switch and notifies its new owner after a %s reconciler failure",
+		async (_label, failure) => {
+			const cwd = dir("project");
+			const { session } = await startSession(cwd);
+			const targetFile = await writeSession(cwd);
+			const notified: string[] = [];
+			session.registerSessionChangeCallback(() => notified.push(session.sessionFile!));
+			session.setSessionSwitchReconciler(async () => {
+				throw failure;
+			});
+			const outcome = await session.switchSession(targetFile).then(
+				result => ({ result }),
+				error => ({ error }),
+			);
+			expect(outcome).toEqual({ result: true });
+			expect(notified).toEqual([targetFile]);
+			expect(session.sessionFile).toBe(targetFile);
+			await session.waitForSessionTransition();
+			expect(session.isSessionTransitioning).toBe(false);
+		},
+	);
+
+	// Failure mode: a best-effort rebuild failure rolls back a committed switch instead of releasing its old queues.
+	it.each(refusalDisplayRows())(
+		"commits the switch and releases the transition after a %s prompt rebuild failure",
+		async (_label, failure) => {
+			const cwd = dir("project");
+			const { session, sessionManager } = createTestSession({
+				sessionManager: SessionManager.create(cwd, cwd),
+				config: {
+					rebuildSystemPrompt: async () => {
+						throw failure;
+					},
+				},
+			});
+			sessionManager.appendMessage({ role: "user", content: "source", timestamp: 1 });
+			await sessionManager.flush();
+			const targetFile = await writeSession(cwd);
+			const notified: string[] = [];
+			session.registerSessionChangeCallback(() => notified.push(session.sessionFile!));
+			const outcome = await session.switchSession(targetFile).then(
+				result => ({ result }),
+				error => ({ error }),
+			);
+			expect(outcome).toEqual({ result: true });
+			expect(notified).toEqual([targetFile]);
+			expect(session.sessionFile).toBe(targetFile);
+			await session.waitForSessionTransition();
+			expect(session.isSessionTransitioning).toBe(false);
+		},
+	);
+
+	// Failure mode: the rollback reconciler's warning prevents cwd restoration and replaces the switch's own failure.
+	it.each(refusalDisplayRows())(
+		"restores cwd and keeps the switch error after a %s rollback reconciler failure",
+		async (_label, failure) => {
+			const { session, sessionManager, previousFile, sourceDir, targetFile } = await crossProject();
+			session.setSessionSwitchReconciler(async () => {
+				throw failure;
+			});
+			const original = new Error("forward adoption failed");
+			let changes = 0;
+			const error = await session
+				.switchSession(targetFile, {
+					onCwdChange: async () => {
+						if (++changes === 1) throw original;
+						return true;
+					},
+				})
+				.then(
+					() => undefined,
+					(error: unknown) => error,
+				);
+			expect(changes, "The rollback must still call the reverse cwd change").toBe(2);
+			expect(error).toBe(original);
+			expect(sessionManager.getCwd()).toBe(sourceDir);
+			expect(session.sessionFile).toBe(previousFile);
+			await session.waitForSessionTransition();
+			expect(session.isSessionTransitioning).toBe(false);
+		},
+	);
 
 	it("rejects reload when the session-before-switch hook cancels", async () => {
 		const emit = vi.fn(async () => ({ cancel: true }));

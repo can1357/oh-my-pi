@@ -1172,6 +1172,57 @@ describe("advisor memory context", () => {
 		},
 	);
 
+	// Failure mode: displaying the first stop handler's failure skips later handlers of the terminal refused turn.
+	it.each(refusalDisplayRows())(
+		"keeps a refused turn and its later stop handler after a %s handler failure",
+		async (_label, failure) => {
+			tempDir = TempDir.createSync("pi-memory-stop-failure-");
+			const notes = tempDir.join("notes.txt");
+			await Bun.write(notes, "Tool output.");
+			const live: { session?: AgentSession } = {};
+			const repair = failingRepair();
+			const clear = clearOnFirstSend(live, repair, () => ({
+				content: [{ type: "toolCall", name: "read", arguments: { path: notes } }],
+			}));
+			const requests = captureMemoryRequests({ respond: clear.respond });
+			vi.spyOn(localBackend, "start").mockImplementation(() => {});
+			await Bun.write(summaryFile(), "CLEARED-STOP-FAILURE-MEMORY");
+			const stops: unknown[] = [];
+			const hook: ExtensionFactory = pi => {
+				pi.on("session_stop", () => {
+					throw failure;
+				});
+				pi.on("session_stop", event => {
+					stops.push(event.last_assistant_message);
+					repair.failing = false;
+					return { continue: true, additionalContext: "MUST-NOT-CONTINUE-REFUSAL" };
+				});
+			};
+			const { session: advised } = await startAdvised("local", { inMemory: true, extensions: [hook] });
+			live.session = advised;
+			advised.setAdvisorEnabled(false);
+			const errors: string[] = [];
+			const unsubscribe = advised.extensionRunner?.onError(event => {
+				if (event.event === "session_stop") errors.push(event.error);
+			});
+			try {
+				clear.armed = true;
+				await advised.prompt("Refuse the tool loop.");
+				await advised.waitForIdle();
+				expect(stops).toHaveLength(1);
+				expect(isMemoryRefusal(stops[0])).toBe(true);
+				expect(isMemoryRefusal(advised.messages.at(-1))).toBe(true);
+				expect(advised.isRunActive).toBe(false);
+				expect(requests).toHaveLength(1);
+				expect(repair.refused).toBe(1);
+				expect(errors).toHaveLength(1);
+				expect(typeof errors[0]).toBe("string");
+			} finally {
+				unsubscribe?.();
+			}
+		},
+	);
+
 	// Failure mode: a turn the memory barrier refused, which sent nothing, walks a configured fallback chain, degrades a
 	// Fireworks Fast model to its base model, or is retried because the failed repair's error reads as transient: the
 	// refusal changes the session's model or repeats the repair while no model can send until memory is republished.

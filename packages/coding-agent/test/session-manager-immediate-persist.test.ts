@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it, spyOn } from "bun:test";
+import { afterEach, describe, expect, it, spyOn, vi } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
@@ -9,10 +9,12 @@ import {
 	type WriteTextAtomicOptions,
 } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { parseJsonlLenient, TempDir } from "@oh-my-pi/pi-utils";
+import { refusalDisplayRows } from "../../agent/test/helpers";
 
 const tempDirs: TempDir[] = [];
 
 afterEach(async () => {
+	vi.restoreAllMocks();
 	await Promise.all(tempDirs.splice(0).map(dir => dir.remove()));
 });
 
@@ -248,6 +250,77 @@ describe("SessionManager JSONL software-crash durability", () => {
 		expect(users).toEqual(["ok-user", "failed-user", "recovered-user"]);
 		expect(failures).toHaveLength(1);
 	});
+
+	// Failure mode: reporting one persistence observer's throw skips later observers and replaces the latched disk error.
+	it.each(refusalDisplayRows())(
+		"notifies later persistence observers after a %s observer failure",
+		async (_label, failure) => {
+			const { manager, sessionFile } = createFileSession();
+			manager.appendMessage(assistant("seed"));
+			const diskError = Object.assign(new Error("ENOSPC: no space left on device"), { code: "ENOSPC" });
+			manager.onPersistenceError(() => {
+				throw failure;
+			});
+			const later: Error[] = [];
+			manager.onPersistenceError(error => {
+				later.push(error);
+			});
+			const write = vi.spyOn(fs, "writeSync").mockImplementation(() => {
+				throw diskError;
+			});
+			try {
+				try {
+					manager.appendMessage(user("retained failed write"));
+				} catch {}
+			} finally {
+				write.mockRestore();
+			}
+			try {
+				manager.appendMessage(user("recovered write"));
+				manager.flushSync();
+				expect(later).toEqual([diskError]);
+				expect(readEntries(sessionFile)).toContainEqual(
+					expect.objectContaining({
+						type: "message",
+						message: expect.objectContaining({ content: "retained failed write" }),
+					}),
+				);
+			} finally {
+				await manager.close();
+			}
+		},
+	);
+
+	// Failure mode: a collaboration entry hook's warning rejects append after the entry was already recorded.
+	it.each(refusalDisplayRows())(
+		"keeps persistence and append completion after a %s entry-hook failure",
+		async (_label, failure) => {
+			const { manager, sessionFile } = createFileSession();
+			manager.appendMessage(assistant("seed"));
+			manager.onEntryAppended = () => {
+				throw failure;
+			};
+			let thrown: unknown;
+			try {
+				manager.appendMessage(user("entry hook must not interrupt"));
+			} catch (error) {
+				thrown = error;
+			}
+			manager.onEntryAppended = undefined;
+			try {
+				manager.flushSync();
+				expect(thrown).toBeUndefined();
+				expect(readEntries(sessionFile)).toContainEqual(
+					expect.objectContaining({
+						type: "message",
+						message: expect.objectContaining({ content: "entry hook must not interrupt" }),
+					}),
+				);
+			} finally {
+				await manager.close();
+			}
+		},
+	);
 
 	describe("discardEntryDurably", () => {
 		async function discardAfter(appendChildren: (manager: SessionManager) => string) {

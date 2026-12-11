@@ -8,6 +8,7 @@ import type { ExtensionError } from "@oh-my-pi/pi-coding-agent/extensibility/ext
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { untilAborted, withTimeout } from "@oh-my-pi/pi-utils";
 import { useSessionHarness } from "./helpers/agent-session-9";
+import { refusalDisplayRows } from "../../agent/test/helpers";
 
 const h = useSessionHarness();
 
@@ -55,3 +56,61 @@ it("still reports an error a command throws after the abort that is not the abor
 	});
 	expect(errors).toEqual(["cleanup failed"]);
 });
+
+// Failure mode: formatting a custom command failure rejects prompt() instead of reporting and returning handled.
+it.each(refusalDisplayRows())("settles a custom command after a %s execute failure", async (_label, failure) => {
+	const command: CustomCommand = {
+		name: "broken",
+		description: "Fails in outside command code",
+		execute: async () => {
+			throw failure;
+		},
+	};
+	const loaded: LoadedCustomCommand = { path: "broken", resolvedPath: "broken", command, source: "bundled" };
+	const sessionManager = SessionManager.inMemory();
+	const extensionRunner = await h.extensions(() => {}, sessionManager);
+	const errors: string[] = [];
+	const unsubscribe = extensionRunner.onError(event => errors.push(event.error));
+	const { session, mock } = h.create({
+		mock: { responses: [] },
+		sessionManager,
+		extensionRunner,
+		customCommands: [loaded],
+	});
+	try {
+		const outcome = await session.prompt("/broken").then(
+			result => ({ result }),
+			error => ({ error }),
+		);
+		expect(outcome).toEqual({ result: false });
+		expect(errors).toHaveLength(1);
+		expect(typeof errors[0]).toBe("string");
+		expect(mock.calls).toHaveLength(0);
+	} finally {
+		unsubscribe();
+	}
+});
+
+// The runner-less catch has its own reporting branch, but must return the same handled-command result.
+it.each(refusalDisplayRows())(
+	"settles a runner-less custom command after a %s execute failure",
+	async (_label, failure) => {
+		const command: CustomCommand = {
+			name: "broken",
+			description: "Fails without an extension runner",
+			execute: async () => {
+				throw failure;
+			},
+		};
+		const { session, mock } = h.create({
+			mock: { responses: [] },
+			customCommands: [{ path: "broken", resolvedPath: "broken", command, source: "bundled" }],
+		});
+		const outcome = await session.prompt("/broken").then(
+			result => ({ result }),
+			error => ({ error }),
+		);
+		expect(outcome).toEqual({ result: false });
+		expect(mock.calls).toHaveLength(0);
+	},
+);

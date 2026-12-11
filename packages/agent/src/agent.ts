@@ -93,12 +93,12 @@ function defaultConvertToLlm(messages: AgentMessage[]): Message[] {
 	);
 }
 
-/** Display text for an accepted refusal whose own string conversion can fail; preserves ordinary messages verbatim. */
-function refusalDisplayMessage(value: unknown): string {
+/** Display text never throws or replaces a caught value; ordinary messages stay verbatim. */
+function refusalDisplayMessage(value: unknown, fallback = "Request refused"): string {
 	try {
 		return formatErrorMessage(value);
 	} catch {
-		return "Request refused";
+		return fallback;
 	}
 }
 
@@ -2239,7 +2239,7 @@ export class Agent {
 					try {
 						updated = (await transform(message)) ?? message;
 					} catch (error) {
-						const text = error instanceof Error ? error.message : String(error);
+						const text = refusalDisplayMessage(error, "<unprintable callback failure>");
 						logger.warn("agent: cursor tool result transform failed", {
 							error: this.#sanitizeToolText?.(text) ?? text,
 						});
