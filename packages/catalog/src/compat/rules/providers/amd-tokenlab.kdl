@@ -26,7 +26,10 @@ provider "amd-tokenlab" {
 
 	// The served catalog. `/v1/models` publishes no output caps or effort
 	// ladders, so these rows are the bundle in every regeneration and the
-	// reference discovery merges limits and modalities from.
+	// reference discovery merges limits and modalities from. To retire a
+	// model, drop its row and add `exclude-models provider="amd-tokenlab"`
+	// for its id in runtime/behavior.kdl, so a keyless regeneration cannot
+	// restore it from the previous snapshot.
 	seed api="openai-completions" base-url="https://api.tokenlab.amd.com/v1" bundle="always" precedence="seed" {
 		model "DeepSeek-V4.1-Flash" name="DeepSeek V4.1 Flash" {
 			reasoning #true
