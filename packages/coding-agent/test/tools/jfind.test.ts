@@ -396,9 +396,7 @@ describe("jfind cascade", () => {
 		const text = firstText(result);
 		expect(text).toStartWith('find unavailable for "token refresh"');
 		expect(text).not.toContain("no hits");
-		expect(result.details?.lexicalFallback).toEqual([
-			{ rel: "auth.ts", line: 1, snippet: source },
-		]);
+		expect(result.details?.lexicalFallback).toEqual([{ rel: "auth.ts", line: 1, snippet: source }]);
 		expect(text).toContain("unranked literal keyword matches (not semantically judged):");
 		expect(text).toContain(`auth.ts:1  ${source}`);
 

@@ -130,6 +130,7 @@ import { type Addressee, type DraftAddress, draftAddress } from "./address";
 import { UndoHistory, type UndoStacks, VimEditor, type VimSnapshot } from "./vim-editor";
 import { holdText, SpaceHoldGesture, type SpaceHoldHandler } from "../../config/keybindings/space-hold";
 import { MAIN_AGENT_ID } from "../../registry/agent-hub-types";
+import { compactionLabel } from "../../session/compaction/labels";
 import type { CompactionMethod, PendingIdleCompactionReason } from "../../session/compaction/types";
 import { actionKbd, actionKey, formatTooltipKey } from "../keys/hints";
 
@@ -140,7 +141,7 @@ import { actionKbd, actionKey, formatTooltipKey } from "../keys/hints";
  */
 export const FOCUS_ACTION = "focus:";
 
-/** Action fired when the user dismisses the leading model-switch compaction atom (Backspace at offset 0 or click). */
+/** Action fired when the user dismisses the pending compaction atom (Backspace at offset 0 or click). */
 export const CANCEL_COMPACTION_ACTION = "compaction.cancel";
 
 /** Pending cold-resume or model-switch compaction shown as a deletable leading atom. */
@@ -176,14 +177,14 @@ export interface ComposerState {
 	 */
 	readonly skipsAsk?: boolean;
 	/**
-	 * Deferred model-switch compaction queued for the next user turn: shown as a leading atom
-	 * (`<spotlight> <64K` / `<shake> <64K`) that Backspace at offset 0 (or clicking it) cancels.
+	 * Compaction queued for the next user turn: a leading method and optional target budget
+	 * that Backspace at offset 0 (or clicking the chip) cancels.
 	 */
 	readonly pendingCompaction?: ComposerPendingCompaction;
 }
 
-/** Format the pending compaction chip's optional budget label (`<64k`), omitting the method name (shown in tooltip). */
-export function formatPendingCompactionLabel(pending: ComposerPendingCompaction): string | undefined {
+/** Compact target budget shared by the leading chip and its tooltip. */
+function pendingCompactionBudget(pending: ComposerPendingCompaction): string | undefined {
 	return pending.targetTokens !== undefined ? `<${formatNumber(pending.targetTokens).toLowerCase()}` : undefined;
 }
 
@@ -2841,6 +2842,13 @@ export class Composer {
 			...(this.#faint() ? { faint: true } : {}),
 		}));
 
+		const chipSymbols = { symbol: (key: string) => this.#symbols?.(key) ?? currentTheme().symbols.symbol(key) };
+		const pendingChipLabel = (pending: ComposerPendingCompaction, budget: string | undefined): string => {
+			const cold = pending.reason !== undefined && pending.reason !== "model-switch";
+			const label = compactionLabel(pending.method, "pending", chipSymbols, cold ? "cold-resume" : undefined);
+			return budget ? `${label} ${budget}` : label;
+		};
+
 		const modeChip = (): JSXNode => {
 			const s = shell();
 			if (!s && this.#state().btw) {
@@ -2893,10 +2901,15 @@ export class Composer {
 			}
 			const pendingCompaction = this.#state().pendingCompaction;
 			if (!s && pendingCompaction) {
-				const label = formatPendingCompactionLabel(pendingCompaction);
-				const target = label ? ` to ${label} tokens` : "";
-				const trigger = pendingCompaction.reason === "model-switch" ? "model switch" : "cold resume";
-				const method = `${pendingCompaction.method[0]?.toUpperCase() ?? ""}${pendingCompaction.method.slice(1)}`;
+				const budget = pendingCompactionBudget(pendingCompaction);
+				const target = budget ? ` to ${budget} tokens` : "";
+				const trigger =
+					pendingCompaction.reason === "model-switch"
+						? " (model switch)"
+						: pendingCompaction.reason
+							? " (cold resume)"
+							: "";
+				const method = compactionLabel(pendingCompaction.method, "pending");
 				return (
 					<row
 						key="mode"
@@ -2904,11 +2917,14 @@ export class Composer {
 						tone="accent"
 						align="center"
 						gap="xs"
-						title={`${method} compaction${target} on send (${trigger}) · ⌫ at start or click to cancel`}
+						title={`${method}${target} on send${trigger} · ⌫ at start or click to cancel`}
 						actions={{ click: CANCEL_COMPACTION_ACTION }}
 					>
-						<icon key="icon" name="vibrate" />
-						{label && <text key="label" spans={[{ s: "accent strong", t: label }]} wrap="none" />}
+						<text
+							key="label"
+							spans={[{ s: "accent strong", t: pendingChipLabel(pendingCompaction, budget) }]}
+							wrap="none"
+						/>
 					</row>
 				);
 			}
@@ -3217,10 +3233,8 @@ export class Composer {
 			if (state.shell || state.btw || state.tangent !== undefined || state.skipsAsk || !state.pendingCompaction) {
 				return undefined;
 			}
-			const glyph = (this.#symbols ?? (key => currentTheme().symbols.symbol(key)))("cmd.vibrate");
-			const label = formatPendingCompactionLabel(state.pendingCompaction);
-			const text = label ? `${glyph} ${label}` : glyph;
-			return [{ s: "accent strong", t: text }, { t: " " }];
+			const label = pendingChipLabel(state.pendingCompaction, pendingCompactionBudget(state.pendingCompaction));
+			return [{ s: "accent strong", t: label }, { t: " " }];
 		};
 
 		const field = (

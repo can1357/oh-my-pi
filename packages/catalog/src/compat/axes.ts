@@ -655,14 +655,20 @@ export const AXES: Readonly<Record<string, AxisDef>> = {
 	 */
 	"prompt-cache-persistent": { key: "promptCachePersistent", set: "catalog", shape: "scalar", values: [true, false] },
 	/**
-	 * The provider's own endpoint accepts a `max_tokens: 0` pre-warm request
-	 * (Anthropic Messages): it reads the prompt, writes or refreshes the cache at
-	 * its breakpoints, and returns usage with no output billed. The coding
-	 * agent's cache warmer refreshes entries with it instead of a one-token
-	 * replay. Read through `compat/prompt-cache-prewarm.ts`. Unassigned: no
-	 * pre-warm request.
+	 * How the provider's endpoint refreshes a prompt-cache entry without a real
+	 * reply. "prewarm": a `max_tokens: 0` request reads the prompt, refreshes
+	 * the cache, and bills no output (first-party endpoint only). "replay":
+	 * re-send with a one-token output cap the wire enforces, read to terminal
+	 * usage. The coding agent's cache warmer reads it through
+	 * `compat/prompt-cache-refresh.ts`. Unassigned: no refresh, the entry
+	 * expires.
 	 */
-	"prompt-cache-prewarm": { key: "promptCachePrewarm", set: "catalog", shape: "scalar", values: [true, false] },
+	"prompt-cache-refresh": {
+		key: "promptCacheRefresh",
+		set: "catalog",
+		shape: "scalar",
+		values: ["prewarm", "replay"],
+	},
 	/**
 	 * Whether the provider fetches remote https image URLs (`image_url` with an
 	 * http(s) URL, Anthropic url sources, Gemini `fileData`). `#false` marks a
