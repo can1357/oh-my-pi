@@ -960,9 +960,48 @@ describe("openai-responses encodeStream", () => {
 			args.map(({ output_index, arguments: delta }) => ({ output_index, delta })),
 		);
 		expect(framesOf(frames, "response.function_call_arguments.done")).toMatchObject(args);
-		expect(framesOf(frames, "response.output_item.done").map(data => data.item)).toMatchObject([
+		const done = framesOf(frames, "response.output_item.done").map(data => data.item);
+		expect(framesOf(frames, "response.completed")).toMatchObject([{ response: { output: done } }]);
+		expect(done).toMatchObject([
 			{ call_id: "call_a", name: "edit", arguments: '{"input":"first"}' },
 			{ call_id: "call_b", name: "read", arguments: '{"path":"second"}' },
+		]);
+	});
+
+	it("carries a tool-call signature that arrives at toolcall_end into the item ID", async () => {
+		const early: ToolCall = { type: "toolCall", id: "call_a", name: "edit", arguments: {} };
+		const late: ToolCall = { ...early, thoughtSignature: "sig_late" };
+		const partial = responsesAssistant([early], { stopReason: "toolUse" });
+		const final = responsesAssistant([late], { stopReason: "toolUse" });
+		const frames = await encodeFrames(final, [
+			{ type: "start", partial },
+			{ type: "toolcall_start", contentIndex: 0, partial },
+			{ type: "toolcall_end", contentIndex: 0, toolCall: late, partial },
+			{ type: "done", reason: "toolUse", message: final },
+		]);
+		expect(framesOf(frames, "response.output_item.done")).toMatchObject([{ item: { id: "sig_late" } }]);
+		expect(framesOf(frames, "response.completed")).toMatchObject([{ response: { output: [{ id: "sig_late" }] } }]);
+	});
+
+	it("does not reuse a streamed item ID for a final item of another type", async () => {
+		const text = { type: "text" as const, text: "hi", textSignature: JSON.stringify({ v: 1, id: "msg_1" }) };
+		const partial = responsesAssistant([text]);
+		const final = responsesAssistant([{ type: "thinking", thinking: "t" }, text]);
+		const frames = await encodeFrames(final, [
+			{ type: "start", partial },
+			{ type: "text_start", contentIndex: 0, partial },
+			{ type: "text_end", contentIndex: 0, content: "hi", partial },
+			{ type: "done", reason: "stop", message: final },
+		]);
+		expect(framesOf(frames, "response.completed")).toMatchObject([
+			{
+				response: {
+					output: [
+						{ type: "reasoning", id: expect.stringMatching(/^rs_/) },
+						{ type: "message", id: "msg_1" },
+					],
+				},
+			},
 		]);
 	});
 
