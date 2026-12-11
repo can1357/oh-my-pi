@@ -659,15 +659,11 @@ export class GrepTool implements AgentTool<typeof searchSchema, GrepToolDetails>
 				list.split(APPROVAL_ROOT_DELIMITERS).some(part => part.length > 0 && isExclusionEntry(part, cwd))
 			);
 		});
-		const forGitRev = typeof a?.rev === "string" && a.rev.trim().length > 0;
-		return searchApprovalCacheTargets(
-			hasExclusion ? [...roots, "."] : roots,
-			cwd,
-			splitBase,
-			undefined,
+		const rev = typeof a?.rev === "string" && a.rev.trim().length > 0 ? a.rev.trim() : undefined;
+		return searchApprovalCacheTargets(hasExclusion ? [...roots, "."] : roots, cwd, splitBase, {
 			skipCandidate,
-			forGitRev,
-		);
+			rev,
+		});
 	};
 	readonly formatApprovalDetails = (args: unknown): string[] => {
 		const a = args as

@@ -124,14 +124,14 @@ export class AstGrepTool implements AgentTool<typeof astGrepSchema, AstGrepToolD
 	/** `always-ask-cached` keys: the tree (or file) of every root it searches, as `grep` reports them. */
 	readonly approvalCacheTargets = (args: unknown): readonly string[] | undefined => {
 		const a = args as { path?: string; rev?: string } | null | undefined;
-		const forGitRev = typeof a?.rev === "string" && a.rev.trim().length > 0;
+		const rev = typeof a?.rev === "string" && a.rev.trim().length > 0 ? a.rev.trim() : undefined;
 		return searchApprovalCacheTargets(
 			toPathList(a?.path),
 			this.session.cwd,
 			entry => parseSearchPath(entry).basePath,
-			undefined,
-			undefined,
-			forGitRev,
+			{
+				rev,
+			},
 		);
 	};
 	readonly formatApprovalDetails = (args: unknown): string[] => {
