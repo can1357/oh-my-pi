@@ -15,8 +15,11 @@ import { decodeInput } from "@oh-my-pi/pi-tui/driver/input/decoder";
 import { widgetContext, widgetFor } from "@oh-my-pi/pi-tui/term/widgets";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { errorMessage, logger } from "@oh-my-pi/pi-utils";
+import { ENVELOPE_HEADER_LENGTH } from "@oh-my-pi/pi-wire";
 import type { CollabUiRequestDraft, CollabUiSelectItem } from "@oh-my-pi/pi-wire";
 import type { CollabHost } from "../../collab/host";
+import { validateFormData } from "../../collab/form-validation";
+import { MAX_REPLICATED_PAYLOAD_BYTES } from "../../collab/replication-shrink";
 import type {
 	CompactOptions,
 	ExtensionActions,
@@ -736,12 +739,7 @@ export class ExtensionUiController {
 		);
 	}
 
-	/**
-	 * An agent-written HTML form in the composer's place: a `<booldeck>` deck as a stack of cards
-	 * ({@link SwipeDeckDialog}), any other form whole ({@link HtmlFormDialog}). A collab guest answers
-	 * it field by field — a select per choice group and per card, an editor per text field — and the
-	 * first side to finish wins, as {@link showAskDialog}.
-	 */
+	/** Race the local form against whole-form and legacy guest presentations. */
 	async showFormDialog(
 		html: string,
 		dialogOptions?: ExtensionUIDialogOptions,
@@ -770,7 +768,7 @@ export class ExtensionUiController {
 				form.cards.length > 0
 					? this.#showLocalSwipeDeck(form, signal, dialogOptions)
 					: this.#showLocalFormDialog(form, signal, dialogOptions, declinable),
-			(host, signal) => this.#runGuestForm(host, form, signal),
+			(host, signal) => this.#runGuestForm(host, form, html, signal),
 		);
 	}
 
@@ -811,9 +809,15 @@ export class ExtensionUiController {
 		signal: AbortSignal | undefined,
 		local: (signal: AbortSignal | undefined) => Promise<string | undefined>,
 	): Promise<string | undefined> {
-		return this.#raceGuest(signal, local, (host, remoteSignal) =>
-			host.requestGuestUi(request, remoteSignal, { retainOnReconnect: true }),
-		);
+		return this.#raceGuest(signal, local, (host, remoteSignal) => {
+			const remote = host.requestGuestUi(request, remoteSignal, { retainOnReconnect: true });
+			return remote?.then(result => {
+				if (result.kind !== "answered") return { kind: "unavailable" as const };
+				if (typeof result.value === "string" || result.value === undefined)
+					return { kind: "answered" as const, value: result.value };
+				return { kind: "cancelled" as const };
+			}) ?? null;
+		});
 	}
 
 	/**
@@ -1081,16 +1085,90 @@ export class ExtensionUiController {
 		});
 	}
 
+	/** Race whole-form and field-by-field guest presentations. */
+	async #runGuestForm(
+		host: CollabHost,
+		form: HtmlForm,
+		html: string,
+		signal: AbortSignal,
+	): Promise<GuestResult<ExtensionFormDialogResult>> {
+		const branches = new AbortController();
+		const branchSignal = AbortSignal.any([signal, branches.signal]);
+		const whole = this.#runGuestWholeForm(host, form, html, branchSignal);
+		const fallback = { all: false };
+		const legacy = this.#runGuestLegacyForm(host, form, branchSignal, fallback);
+		const wholeWinner = whole.then(result => {
+			if (result.kind !== "unavailable") return result;
+			fallback.all = true;
+			host.allowFormPeersForFields(branchSignal);
+			return legacy;
+		});
+		const legacyWinner = legacy.then(result => (result.kind === "unavailable" ? whole : result));
+		try {
+			return await Promise.race([wholeWinner, legacyWinner]);
+		} finally {
+			branches.abort();
+		}
+	}
+
+	async #runGuestWholeForm(
+		host: CollabHost,
+		form: HtmlForm,
+		html: string,
+		signal: AbortSignal,
+	): Promise<GuestResult<ExtensionFormDialogResult>> {
+		if (form.cards.length > 0) return { kind: "unavailable" };
+		const remote = host.requestGuestUi({ kind: "form", title: "Ask", html }, signal, {
+			retainOnReconnect: true,
+			audience: "form",
+			canDeliverForm: () => {
+				const bytes = Buffer.byteLength(
+					JSON.stringify({
+						t: "ui-request",
+						request: { kind: "form", title: "Ask", html, reqId: Number.MAX_SAFE_INTEGER },
+					}),
+				);
+				if (bytes + ENVELOPE_HEADER_LENGTH + 12 + 16 <= MAX_REPLICATED_PAYLOAD_BYTES) return true;
+				this.ctx.showStatus("Collab form is too large to send as a whole");
+				return false;
+			},
+			validate: value => {
+				if (value === undefined) return true;
+				try {
+					validateFormData(form, value);
+					return true;
+				} catch {
+					return false;
+				}
+			},
+		});
+		if (!remote) return { kind: "unavailable" };
+		const result = await remote;
+		if (result.kind !== "answered") return { kind: "unavailable" };
+		return result.value === undefined
+			? { kind: "cancelled" }
+			: { kind: "answered", value: { data: validateFormData(form, result.value) } };
+	}
+
 	/**
 	 * A guest's run through the form's named fields: choice groups as selects (defaults preselected),
 	 * text fields as prefilled editors, then named cards as selects of their two sides and Skip; re-asked
 	 * with the reason when an answer breaks a rule.
 	 */
-	async #runGuestForm(
+	async #runGuestLegacyForm(
 		host: CollabHost,
 		form: HtmlForm,
 		signal: AbortSignal,
+		fallback: { all: boolean },
 	): Promise<GuestResult<ExtensionFormDialogResult>> {
+		if (
+			!form.cards.some(card => card.name) &&
+			!form.fields.some(
+				field =>
+					field.name && (field.kind !== "choice" || field.other || field.options.some(option => !option.disabled)),
+			)
+		)
+			return { kind: "unavailable" };
 		const questions = fieldQuestions(form);
 		const data: HtmlFormData = Object.fromEntries(form.hidden);
 		for (const field of form.fields) {
@@ -1098,14 +1176,20 @@ export class ExtensionUiController {
 			const question = sanitizeCarriageReturns(questions.get(field) ?? field.name);
 			const result =
 				field.kind === "choice"
-					? await this.#runGuestFormChoice(host, field, question, signal)
-					: await this.#runGuestFormText(host, field, question, signal);
+					? await this.#runGuestFormChoice(host, field, question, signal, fallback)
+					: await this.#runGuestFormText(host, field, question, signal, fallback);
 			if (result.kind !== "answered") return result;
 			if (result.value !== undefined) data[field.name] = result.value;
 		}
 		for (const card of form.cards) {
 			if (!card.name) continue;
-			const result = await this.#runGuestCard(host, card, sanitizeCarriageReturns(cardQuestion(card)), signal);
+			const result = await this.#runGuestCard(
+				host,
+				card,
+				sanitizeCarriageReturns(cardQuestion(card)),
+				signal,
+				fallback,
+			);
 			if (result.kind !== "answered") return result;
 			if (result.value !== undefined) data[card.name] = result.value;
 		}
@@ -1118,6 +1202,7 @@ export class ExtensionUiController {
 		card: SwipeCard,
 		question: string,
 		signal: AbortSignal,
+		fallback: { all: boolean },
 	): Promise<GuestResult<boolean | undefined>> {
 		const rows = disambiguateDisplayLabels(
 			[card.yes, card.no].map(label => sanitizeCarriageReturns(label)),
@@ -1132,6 +1217,7 @@ export class ExtensionUiController {
 				helpText: guestAskHelpText("select"),
 			},
 			signal,
+			fallback.all ? undefined : "legacy",
 		);
 		if (choice.kind !== "answered") return choice;
 		const picked = rows.indexOf(choice.value);
@@ -1147,6 +1233,7 @@ export class ExtensionUiController {
 		field: ChoiceField,
 		question: string,
 		signal: AbortSignal,
+		fallback: { all: boolean },
 	): Promise<GuestResult<HtmlFormValue | undefined>> {
 		const enabled = field.options.flatMap((option, index) => (option.disabled ? [] : [index]));
 		// Nothing a guest could pick: the group contributes nothing, as in the local form.
@@ -1185,7 +1272,7 @@ export class ExtensionUiController {
 						selectionMarker: "radio",
 						helpText: guestAskHelpText("select"),
 					};
-			const choice = await this.#requestGuestAsk(host, request, signal);
+			const choice = await this.#requestGuestAsk(host, request, signal, fallback.all ? undefined : "legacy");
 			if (choice.kind !== "answered") return choice;
 			if (field.multi && choice.value === ASK_NEXT_OPTION) {
 				return { kind: "answered", value: choiceValue(field, checked, other) };
@@ -1196,7 +1283,7 @@ export class ExtensionUiController {
 					continue;
 				}
 				// A free-text answer on one line.
-				const typed = await this.#requestGuestAsk(host, { kind: "editor", title: question }, signal);
+				const typed = await this.#requestGuestAsk(host, { kind: "editor", title: question }, signal, fallback.all ? undefined : "legacy");
 				if (typed.kind === "unavailable") return typed;
 				const text = typed.kind === "answered" ? typed.value.replace(/[\r\n]+/g, " ") : undefined;
 				// A cancelled or blank Other answer re-shows a radio group's options, leaves a checkbox's Other unchecked.
@@ -1226,6 +1313,7 @@ export class ExtensionUiController {
 		field: TextField,
 		question: string,
 		signal: AbortSignal,
+		fallback: { all: boolean },
 	): Promise<GuestResult<HtmlFormValue>> {
 		let text = field.value;
 		let error: string | undefined;
@@ -1238,6 +1326,7 @@ export class ExtensionUiController {
 					prefill: text,
 				},
 				signal,
+				fallback.all ? undefined : "legacy",
 			);
 			if (input.kind !== "answered") return input;
 			// A single-line input cannot hold line breaks.
@@ -1490,14 +1579,16 @@ export class ExtensionUiController {
 		host: CollabHost,
 		request: CollabUiRequestDraft,
 		signal: AbortSignal,
+		audience?: "legacy",
 	): Promise<GuestResult<string>> {
 		const remote = host.requestGuestUi(request, signal, {
 			retainOnReconnect: true,
 			ask: true,
+			audience,
 		});
 		if (!remote) return { kind: "unavailable" };
 		const result = await remote;
-		if (result.kind === "unavailable") return result;
+		if (result.kind !== "answered") return { kind: "unavailable" };
 		return typeof result.value === "string" ? { kind: "answered", value: result.value } : { kind: "cancelled" };
 	}
 

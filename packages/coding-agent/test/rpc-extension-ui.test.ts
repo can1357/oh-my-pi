@@ -809,6 +809,16 @@ describe("RPC form dialog", () => {
 		expect(await answerForm(html, { data }).result).toEqual({ data: expected });
 	});
 
+	it("rejects duplicate submitted values even when two options have that value", async () => {
+		const html = `<form>
+  <input type="checkbox" name="pick" value="a">
+  <input type="checkbox" name="pick" value="a">
+</form>`;
+		const { result } = answerForm(html, { data: { pick: ["a", "a"] } });
+
+		await expect(result).rejects.toThrow('unexpected value "a"');
+	});
+
 	it("keeps a control named __proto__ as an ordinary key of the data", async () => {
 		const json = '{"__proto__":"x","target":"prod"}';
 		const { result } = answerForm(

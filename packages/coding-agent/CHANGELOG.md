@@ -96,6 +96,14 @@
 - Import Antigravity CLI (`agy`) conversations with `omp --from-agy` or `/resume @agy`: prompts, replies, thinking, tool calls with their results, images, agy's compactions, and the agy model and effort carry over ([#22386](https://github.com/can1357/oh-my-pi/pull/22386), with [#21005](https://github.com/can1357/oh-my-pi/pull/21005) by [@wtfsayo](https://github.com/wtfsayo))
 - Caption each tool-calling step in one plain-English line above its usage metrics with `display.stepSummaries`, written by the `tiny` model role from the step's text, tool calls, and results ([#17456](https://github.com/can1357/oh-my-pi/pull/17456) by [@wolfiesch](https://github.com/wolfiesch))
 - `enabledExtensions` setting: keeps an extension on even where another config layer disables it, e.g. a project re-enabling a global disable ([#22389](https://github.com/can1357/oh-my-pi/pull/22389) by [@H4vC](https://github.com/H4vC))
+- Writable Collab browser guests can answer a complete Ask form with its context. Older guests keep field-by-field prompts ([#20344](https://github.com/can1357/oh-my-pi/pull/20344) by [@andrewleech](https://github.com/andrewleech)).
+- Added the `mediaNotices` option to the HTML form parser ([#20344](https://github.com/can1357/oh-my-pi/pull/20344) by [@andrewleech](https://github.com/andrewleech)).
+- Added `toolInterceptor.enabled` and `toolInterceptor.rules` to intercept matching tool calls before approval using regex patterns and/or batched `judge`-model questions, redirecting the agent with custom guidance ([#19642](https://github.com/can1357/oh-my-pi/pull/19642) by [@asuffield](https://github.com/asuffield))
+- `hindsight.mentalModelMaxTokens` (env `HINDSIGHT_MENTAL_MODEL_MAX_TOKENS`) sets the completion budget for auto-seeded Hindsight mental models; built-in seed budgets rise from 600/800 to 4096 so refreshes no longer truncate ([#6300](https://github.com/can1357/oh-my-pi/issues/6300))
+- `ssh.multiplexing` setting (env `PI_SSH_MULTIPLEXING`): when off, `ssh://` passes no ControlMaster/ControlPath/ControlPersist options and starts no master, so ssh_config applies unmodified ([#17532](https://github.com/can1357/oh-my-pi/issues/17532))
+- The `full` and `nerd` status-line presets include the `usage` segment ([#9929](https://github.com/can1357/oh-my-pi/issues/9929))
+- `statusLine.segmentOptions.usage.showResetCredits: false` hides the saved-reset `✦ … exp …` badge while keeping the quota windows ([#12915](https://github.com/can1357/oh-my-pi/issues/12915))
+- **GitHub:** Edit a PR's title, body, base, reviewers, assignees, labels, draft status, or open/closed state with `github` `pr_update`. `file_read` lists directories and reads `:start-end`, `:start-`, or `:-N` line ranges; `search_code` shows the line that matched; `pr_create` suggests `head="<owner>:<branch>"` when a fork branch is not found ([#20968](https://github.com/can1357/oh-my-pi/pull/20968) by [@asuffield](https://github.com/asuffield))
 
 ### Changed
 
@@ -958,6 +966,23 @@
 - `/models` explains why a role or preset name is refused, and Tern shows the naming rule beside the field ([#21226](https://github.com/can1357/oh-my-pi/pull/21226) by [@peterrauscher](https://github.com/peterrauscher))
 - Mnemopi first-turn auto-recall no longer holds the first prompt while the embedder is busy; after 10 seconds it recalls by keyword instead ([#21173](https://github.com/can1357/oh-my-pi/issues/21173))
 - `timeout` in the bash tool waits for commands that handle its signal, and sends `KILL` only with `-k`, as GNU `timeout` does ([#21166](https://github.com/can1357/oh-my-pi/issues/21166))
+- The localhost-run image backend publishes the tunnel's own URL (e.g. `https://<id>.app.lhr.life`) instead of `https://admin.localhost.run` ([#21147](https://github.com/can1357/oh-my-pi/issues/21147))
+- Key hints such as the interrupt key next to "Working…" honor the theme's `symbols.overrides` for `key.*` glyphs, and a key a theme blanks draws nothing ([#20926](https://github.com/can1357/oh-my-pi/issues/20926), [#21128](https://github.com/can1357/oh-my-pi/pull/21128) by [@JamieJ5926](https://github.com/JamieJ5926))
+- A positive `tools.maxTimeout` now caps bash and eval calls that pass `timeout: 0`, and the watcher hint gives watchers a deadline ([#21164](https://github.com/can1357/oh-my-pi/issues/21164))
+- Text written with the eval `write()` helper is attributed to the agent by `commit.draft()` instead of listed under Unrecorded ([#21165](https://github.com/can1357/oh-my-pi/issues/21165))
+- `read` directory listings show sockets, FIFOs and character/block devices with their type instead of omitting them ([#16014](https://github.com/can1357/oh-my-pi/issues/16014))
+- `issue://` and `pr://` list URLs reject unsupported query parameters such as `page`/`offset` and say when a list was truncated at its limit ([#17536](https://github.com/can1357/oh-my-pi/issues/17536))
+- Sessions started in the Windows temp folder no longer split between `-tmp` and `-AppData-Local-Temp` folders when `%TEMP%` uses an 8.3 short name ([#18305](https://github.com/can1357/oh-my-pi/issues/18305), [#21127](https://github.com/can1357/oh-my-pi/pull/21127) by [@koeria](https://github.com/koeria))
+- `browser.open` no longer prints a URL's query, fragment or credentials in its summary or status line ([#17724](https://github.com/can1357/oh-my-pi/issues/17724))
+- Wide tables in `ask` forms wrap each cell within its column instead of cutting rows off with `…` ([#21176](https://github.com/can1357/oh-my-pi/issues/21176))
+- Removed the documented `PI_TUI_TSP_RECORD` variable, which no longer records anything ([#21095](https://github.com/can1357/oh-my-pi/issues/21095))
+- Chrome panel sessions now act in the tab you sent the prompt from instead of opening a background tab, unless you ask for a new one
+- Auto-QA reports no longer carry a configured secret that the model quoted by its placeholder
+- A Claude `Refusal (reasoning_extraction)` caused by other models' reasoning is now retried once without it even when Claude is served under an id omp does not recognize (such as Databricks' `databricks-claude-*`), instead of ending the turn ([#21172](https://github.com/can1357/oh-my-pi/issues/21172))
+- A long advisor review no longer grows past the advisor model's context window: earlier reviews are summarized mid-review, and the review stops at the window when they cannot be
+- The memories recalled at a session's start now show the part of a long memory that matches the task, not only its first 500 characters, and a resumed session no longer reports such a memory as changed when it is not ([#21203](https://github.com/can1357/oh-my-pi/pull/21203) by [@itskaism](https://github.com/itskaism))
+- A JS eval cell whose raw backtick ends a template literal early now names the escaping rule and the backtick's line and column in its syntax error, instead of only the parser's position ([#14275](https://github.com/can1357/oh-my-pi/issues/14275), [#21106](https://github.com/can1357/oh-my-pi/pull/21106) by [@JamieJ5926](https://github.com/JamieJ5926))
+- Fixed IME text in `ask` forms composing at the terminal's bottom-left corner instead of in the field, and long answers in one-line fields and "Other" boxes scrolling sideways out of view instead of wrapping ([#21129](https://github.com/can1357/oh-my-pi/pull/21129) by [@loishi](https://github.com/loishi)).
 
 ## [19.4.0] - 2026-11-30
 

@@ -6210,7 +6210,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			);
 			const current = (): boolean => !signal.aborted && this.#pendingPlanReview === pending;
 			void result?.then(async answer => {
-				if (!current() || answer.kind === "unavailable") return;
+				if (!current() || answer.kind !== "answered") return;
 				if (answer.value === undefined) {
 					this.#hidePlanReview(pending);
 					return;
