@@ -64,6 +64,7 @@
 - Fixed UI freezes when another omp process holds the judgment answer cache locked
 - Fixed UI freezes while syntax-highlighting large Git diffs
 - Fixed UI freezes when opening large sessions
+- Gemini web search accepts `GOOGLE_CLOUD_API_KEY` when the `google` provider has no Developer API key, sending the search to the Vertex endpoint ([#12056](https://github.com/can1357/oh-my-pi/issues/12056), [#20412](https://github.com/can1357/oh-my-pi/pull/20412) by [@JamieJ5926](https://github.com/JamieJ5926))
 
 ## [19.4.11] - 2026-12-10
 
@@ -729,7 +730,6 @@
 - Releasing a session drops the compaction-count memo so it no longer retains the discarded transcript and tool results ([#21369](https://github.com/can1357/oh-my-pi/pull/21369) by [@milkyway0308](https://github.com/milkyway0308)).
 - Skill, mention and attachment chips in the composer are no longer underlined as misspelled, autocorrected or offered spelling suggestions ([#21377](https://github.com/can1357/oh-my-pi/pull/21377) by [@aleister1102](https://github.com/aleister1102))
 - Browser tabs opened with `persist: true` no longer keep their headless or WebKit browser running after you leave their conversation with `/new`, `/delete`, `/clear` or `/resume` of another session; they return to idle close. Forks and branches keep them, and relay pages stay open ([#21359](https://github.com/can1357/oh-my-pi/issues/21359), based on [#21386](https://github.com/can1357/oh-my-pi/pull/21386) by [@joesphan](https://github.com/joesphan))
-- Gemini web search accepts `GOOGLE_CLOUD_API_KEY` when the `google` provider has no Developer API key, sending the search to the Vertex endpoint ([#12056](https://github.com/can1357/oh-my-pi/issues/12056), [#20412](https://github.com/can1357/oh-my-pi/pull/20412) by [@JamieJ5926](https://github.com/JamieJ5926))
 - Fixed reading a spill (`local://<N>.log`) cutting long lines at the column cap, so long single-line output such as JSON can be read without `:raw` ([#13947](https://github.com/can1357/oh-my-pi/pull/13947) by [@pedropaulovc](https://github.com/pedropaulovc))
 - Extensions can answer tool approvals on the user's behalf, for example from another device; the first answer wins and the terminal dialog closes with a notice ([#21356](https://github.com/can1357/oh-my-pi/pull/21356) by [@Rinai-R](https://github.com/Rinai-R))
 - An opt-in `input.confirmExit` gate (off by default) for the exit chord on an empty editor: `double` asks for a second `Ctrl+D` within a short window (like double `Ctrl+C`), and `confirm` shows a yes/no dialog whose default keeps the session ([#21378](https://github.com/can1357/oh-my-pi/issues/21378), [#21465](https://github.com/can1357/oh-my-pi/pull/21465) by [@koeria](https://github.com/koeria))
