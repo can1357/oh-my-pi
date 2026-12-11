@@ -72,12 +72,45 @@ describe("a JS cell's per-call abort signal", () => {
 			const a = tool.slow({}, { signal: ac.signal });
 			const b = tool.peer({});
 			await tool.started({});
-			ac.abort();
-			print((await Promise.all([a, b])).join(","));`,
+			ac.abort(new Error("stop slow"));
+			const settled = await a.then(() => "resolved", error => error.message);
+			print(settled + "," + (await b));`,
 		);
 		expect(result.exitCode).toBe(0);
-		expect(result.output).toContain("slow stopped,peer finished");
+		expect(result.output).toContain("stop slow,peer finished");
 		expect(observed).toEqual({ slowAborted: true, peerAborted: false });
+	});
+
+	it("rejects with the signal's reason even when the tool ignores its cancel", async () => {
+		const release = Promise.withResolvers<void>();
+		let outcome: unknown;
+		let sawCancel: boolean | undefined;
+		const tools = {
+			// Never looks at its signal; it ends only once the cell has moved past its call.
+			stubborn: textTool("stubborn", async (_params, signal) => {
+				await release.promise;
+				sawCancel = signal?.aborted;
+				return "too late";
+			}),
+			settled: textTool("settled", async params => {
+				outcome = params.outcome;
+				release.resolve();
+				return "";
+			}),
+		};
+		const result = await run(
+			sessionWith(process.cwd(), tools),
+			`const ac = new AbortController();
+			const call = tool.stubborn({}, { signal: ac.signal });
+			const reason = new Error("gave up");
+			ac.abort(reason);
+			const outcome = await call.then(() => "resolved", error => (error === reason ? "same reason" : String(error)));
+			await tool.settled({ outcome });`,
+		);
+		expect(result.exitCode).toBe(0);
+		expect(outcome).toBe("same reason");
+		// The host call was still cancelled.
+		expect(sawCancel).toBe(true);
 	});
 
 	it("rejects without starting the call when the signal is already aborted", async () => {
@@ -119,12 +152,15 @@ describe("a JS cell's per-call abort signal", () => {
 				const liveBefore = (() => { try { process.kill(Number(pid), 0); return true; } catch { return false; } })();
 				ac.abort();
 				await call.catch(() => {});
+				// The call settles at the abort; the host kills the command right behind it.
+				const live = () => { try { process.kill(Number(pid), 0); return true; } catch { return false; } };
+				while (live()) await Bun.sleep(5);
 				print(JSON.stringify({ pid: Number(pid), liveBefore }));`,
 				);
 				expect(result.exitCode).toBe(0);
 				const { pid, liveBefore } = JSON.parse(result.output.trim()) as { pid: number; liveBefore: boolean };
 				expect(pid).toBeGreaterThan(1);
-				// The command was running when the call was aborted, and the abort has settled the call, so it is gone.
+				// The command was running when the call was aborted, and the cancel killed it.
 				expect(liveBefore).toBe(true);
 				expect(() => process.kill(pid, 0)).toThrow();
 			} finally {
