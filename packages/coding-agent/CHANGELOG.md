@@ -19,6 +19,7 @@
 - In Tern, consecutive reasoning summaries now share one timeline and timer instead of starting another “Thinking…” section.
 - Shake no longer leaves `[shaken ~N tokens …]` placeholders inside past tool calls, which led models to repeat those calls with the placeholder as their input. A large tool input is now dropped together with its output, and sessions shaken by earlier versions show those inputs intact again.
 - Shake, spotlight, smolscan, and per-turn pruning now trim history behind an OpenAI remote compaction when the active model reads that history instead of replaying the remote compaction.
+- MCP OAuth logins now request the scope named by the server's `WWW-Authenticate` challenge (such as `offline_access`) instead of the protected-resource metadata's `scopes_supported`, so servers that issue refresh tokens only for `offline_access` keep the login past its first access token.
 - `/ultrafast` and a configured `ultrafast` tier now fall back to Fast on models such as GPT-6.3 Astra. `/ultrafast` reports the fallback instead of saying Ultrafast is enabled.
 - rejected `/fast` and `/ultrafast` commands now fail instead of reporting success to ACP hosts
 - Removed `KEY=value` environment-assignment guessing from pasted secret detection; pasting now flags only known credential patterns, connection-URL passwords, and standalone high-entropy tokens.
