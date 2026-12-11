@@ -23,7 +23,7 @@ function hubDeps(saved: [PropertyKind, string, string | undefined][]): AgentsHub
 			{ name: "planner", description: "Plans", systemPrompt: "", source: "user", disabled: false, model: ["@plan"] },
 		],
 		getAvailableModels: () => [],
-		effectiveModelPatterns: agent => agent.model ?? [],
+		effectiveModelSelection: agent => ({ source: agent.model, patterns: agent.model ?? [] }),
 		resolvePatterns: () => undefined,
 		effectivePrewalkPattern: () => undefined,
 		effectiveAdvisorPattern: () => undefined,

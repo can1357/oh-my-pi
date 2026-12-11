@@ -1,6 +1,6 @@
 /** @jsxImportSource @oh-my-pi/pi-tui */
 import { expect, test } from "bun:test";
-import type { TspPickerProps } from "@oh-my-pi/pi-wire";
+import type { TspKvProps, TspPickerProps } from "@oh-my-pi/pi-wire";
 import { fullscreenMenuView } from "../../../../src/modes/controllers/selector-views";
 import { nativeShell } from "../../../helpers/native-shell";
 import { Effort } from "@oh-my-pi/pi-ai";
@@ -84,7 +84,10 @@ function deps(variant: "normal" | "empty" | "error"): AgentsHubDeps {
 			return variant === "empty" ? [] : agents();
 		},
 		getAvailableModels: () => [sonnet],
-		effectiveModelPatterns: agent => (agent.overrideModel ? [agent.overrideModel] : []),
+		effectiveModelSelection: agent => ({
+			source: agent.overrideModel,
+			patterns: agent.overrideModel ? [agent.overrideModel] : [],
+		}),
 		resolvePatterns: patterns => (patterns.length ? "anthropic/claude-sonnet-4-5" : undefined),
 		effectivePrewalkPattern: agent => (agent.prewalkOverride === "on" ? "@smol" : undefined),
 		effectiveAdvisorPattern: agent => (agent.advisorOverride === "on" ? "@advisor" : undefined),
@@ -147,6 +150,28 @@ test("native /agents selection targets the clicked agent in its fullscreen menu"
 	expect(props().strip?.label).toBe("scout");
 });
 
+test("model preview shows the role binding and does not repeat an exact model", async () => {
+	const host = deps("normal");
+	const model = "anthropic/claude-sonnet-4-5";
+	const loadAgents = host.loadAgents;
+	host.loadAgents = async () =>
+		(await loadAgents()).map(agent => (agent.name === "dev" ? { ...agent, model: ["@slow"] } : agent));
+	host.effectiveModelSelection = agent => {
+		const source = agent.overrideModel ?? agent.model;
+		return { source, patterns: source ? [model] : [] };
+	};
+	await using shown = await showHub(host);
+	const { ui } = shown;
+	const preview = () => {
+		const { items } = ui.node("kv").p as unknown as TspKvProps;
+		const value = items.find(item => item.k === "Model")?.v;
+		return Array.isArray(value) ? value.map(span => span.t).join("") : value;
+	};
+	expect(preview()).toBe(`@slow → ${model}`);
+	ui.send({ ev: "select", sf: ui.sf, id: ui.node("picker").id, item: "agent:bundled:scout" });
+	expect(preview()).toBe(model);
+});
+
 test("model preview reuses only the current selection and settings revision, including unresolved models", async () => {
 	const host = deps("normal");
 	let revision = 0;
@@ -157,7 +182,7 @@ test("model preview reuses only the current selection and settings revision, inc
 		},
 	};
 	const resolved: string[] = [];
-	host.effectiveModelPatterns = agent => [agent.name];
+	host.effectiveModelSelection = agent => ({ patterns: [agent.name] });
 	host.resolvePatterns = patterns => {
 		resolved.push(...patterns);
 		return undefined;
