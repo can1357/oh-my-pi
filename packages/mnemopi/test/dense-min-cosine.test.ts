@@ -3,7 +3,7 @@ import { BeamMemory } from "@oh-my-pi/pi-mnemopi/core/beam";
 import { currentEmbeddingModel } from "@oh-my-pi/pi-mnemopi/core/embeddings";
 import { denseMinCosine } from "@oh-my-pi/pi-mnemopi/config";
 import { PolyphonicRecallEngine } from "@oh-my-pi/pi-mnemopi/core/polyphonic-recall";
-import { recall } from "@oh-my-pi/pi-mnemopi/core/beam/recall";
+import { recall, recallEnhanced } from "@oh-my-pi/pi-mnemopi/core/beam/recall";
 import { closing, env } from "./helpers/Umnemopi2";
 
 function beamWithVectors() {
@@ -60,4 +60,20 @@ it("non-positive floors fall back to the 0.65 default instead of admitting every
 		using _settings = env({ MNEMOPI_DENSE_MIN_COSINE: invalid });
 		expect(denseMinCosine()).toBe(0.65);
 	}
+});
+
+it("enhanced recall cache keys by the effective dense floor", async () => {
+	using _low = env({
+		MNEMOPI_DENSE_MIN_COSINE: "0.55",
+		MNEMOPI_VOICE_VECTOR: undefined,
+		MNEMOPI_ENHANCED_RECALL: "1",
+	});
+	using beam = closing(beamWithVectors());
+	const options = { queryEmbedding: [1, 0], updateRecallCounts: false } as const;
+	const kept = await recallEnhanced(beam, "zzq unmatched", 5, options);
+	expect(kept.map((result) => result.id)).toEqual(["em-target"]);
+	// The cached ranking under the 0.55 floor must not serve the 0.65 default.
+	using _default = env({ MNEMOPI_DENSE_MIN_COSINE: undefined });
+	const dropped = await recallEnhanced(beam, "zzq unmatched", 5, options);
+	expect(dropped.map((result) => result.id)).toEqual([]);
 });
