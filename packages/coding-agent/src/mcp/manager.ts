@@ -41,12 +41,13 @@ import { validateServerName } from "./config-writer";
 import { type McpHostAccess, type McpUpstreamStatus, mcpIdentity } from "./host/contract";
 import type { HostLinkReattach } from "./link";
 import { setGeneratedHeader } from "./host/header-policy";
+import { MCPOAuthLoginRequiredError } from "./errors";
 import {
+	canRefreshMcpOAuthCredential,
 	lookupMcpOAuthCredential,
 	type MCPOAuthCredentialLookup,
 	refreshStoredManagedMcpOAuthCredential,
 } from "./oauth-credentials";
-import type { MCPStoredOAuthCredential } from "./oauth-flow";
 import type { McpConnectionStatusEvent } from "./startup-events";
 import { resolveMCPStartupTimeoutMs } from "./timeout";
 
@@ -2738,6 +2739,7 @@ export class MCPManager implements MCPManagerApi {
 	 * Resolve OAuth credentials and shell commands in config.
 	 * `oauth: false` skips credential injection (reauth's unauthenticated probe);
 	 * `forceRefresh` bypasses the expiry buffer (401/403 auth-error hook).
+	 * @throws {MCPOAuthLoginRequiredError} when the server's stored login can no longer authorize a request.
 	 */
 	async #resolveAuthConfig(
 		config: MCPServerConfig,
@@ -2752,48 +2754,45 @@ export class MCPManager implements MCPManagerApi {
 		const authStorage = this.#authStorage;
 		if (lookup && authStorage) {
 			const { credentialId } = lookup;
-			try {
-				let credential: MCPStoredOAuthCredential | undefined = lookup.credential;
-				// Stop waiting on abort; a refresh already running finishes so a rotated token is stored, not lost.
-				const refreshResult = await untilAborted(signal, () =>
-					refreshStoredManagedMcpOAuthCredential(authStorage, credentialId, {
-						serverUrl: config.type === "http" || config.type === "sse" ? config.url : undefined,
-						auth,
-						forceRefresh: opts?.forceRefresh,
-						keepCredentialOnRefreshFailure: true,
-						onRefreshFailure: refreshError => {
-							logger.warn("MCP OAuth refresh failed, using existing token", {
-								credentialId,
-								error: refreshError,
-							});
+			// Stop waiting on abort; a refresh already running finishes so a rotated token is stored, not lost.
+			const refreshResult = await untilAborted(signal, () =>
+				refreshStoredManagedMcpOAuthCredential(authStorage, credentialId, {
+					serverUrl: config.type === "http" || config.type === "sse" ? config.url : undefined,
+					auth,
+					forceRefresh: opts?.forceRefresh,
+					keepCredentialOnRefreshFailure: true,
+					onRefreshFailure: refreshError => {
+						logger.warn("MCP OAuth refresh failed, using existing token", {
+							credentialId,
+							error: refreshError,
+						});
+					},
+				}),
+			);
+			if (refreshResult.removed) {
+				logger.warn("MCP OAuth refresh failed definitively; cleared credential", { credentialId });
+				throw new MCPOAuthLoginRequiredError(credentialId, "refresh_rejected");
+			}
+			const credential = refreshResult.credential;
+			if (credential) {
+				if (credential.expires <= Date.now() && !canRefreshMcpOAuthCredential(credential, auth)) {
+					throw new MCPOAuthLoginRequiredError(credentialId, "expired_without_refresh", credential.expires);
+				}
+				if (resolved.type === "http" || resolved.type === "sse") {
+					// Client-generated authorization wins over any configured header
+					// with the same case-insensitive name (Agent Plugins §7.2.1).
+					const headers = { ...resolved.headers };
+					setGeneratedHeader(headers, "Authorization", `Bearer ${credential.access}`);
+					resolved = { ...resolved, headers };
+				} else {
+					resolved = {
+						...resolved,
+						env: {
+							...resolved.env,
+							OAUTH_ACCESS_TOKEN: credential.access,
 						},
-					}),
-				);
-				if (refreshResult.removed) {
-					logger.warn("MCP OAuth refresh failed definitively; cleared credential", { credentialId });
+					};
 				}
-				credential = refreshResult.credential;
-
-				if (credential) {
-					if (resolved.type === "http" || resolved.type === "sse") {
-						// Client-generated authorization wins over any configured header
-						// with the same case-insensitive name (Agent Plugins §7.2.1).
-						const headers = { ...resolved.headers };
-						setGeneratedHeader(headers, "Authorization", `Bearer ${credential.access}`);
-						resolved = { ...resolved, headers };
-					} else {
-						resolved = {
-							...resolved,
-							env: {
-								...resolved.env,
-								OAUTH_ACCESS_TOKEN: credential.access,
-							},
-						};
-					}
-				}
-			} catch (error) {
-				if (signal?.aborted) throw error;
-				logger.warn("Failed to resolve OAuth credential", { credentialId, error });
 			}
 		}
 

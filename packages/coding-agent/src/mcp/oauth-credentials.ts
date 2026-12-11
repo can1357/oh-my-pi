@@ -85,6 +85,14 @@ export function selectMcpOAuthRefreshMaterial(
 	return credential.tokenUrl ? credential : auth;
 }
 
+/** Whether `credential` can be renewed by a refresh grant: it holds a refresh token and a token endpoint is known. */
+export function canRefreshMcpOAuthCredential(
+	credential: MCPStoredOAuthCredential,
+	auth: MCPAuthConfig | undefined,
+): boolean {
+	return Boolean(credential.refresh && selectMcpOAuthRefreshMaterial(credential, auth)?.tokenUrl);
+}
+
 /**
  * Refresh a stored MCP OAuth credential via the standard `refresh_token` grant.
  *
@@ -189,10 +197,7 @@ export async function refreshStoredManagedMcpOAuthCredential(
 		credentialFromRow: credential => credential,
 		forceRefresh: opts.forceRefresh,
 		refreshSkewMs: 5 * 60_000,
-		canRefresh: current => {
-			const material = selectMcpOAuthRefreshMaterial(current, opts.auth);
-			return Boolean(current.refresh && material?.tokenUrl);
-		},
+		canRefresh: current => canRefreshMcpOAuthCredential(current, opts.auth),
 		refresh: (current, signal) =>
 			current.refresh === REMOTE_REFRESH_SENTINEL
 				? refreshBrokeredMcpOAuthCredential(authStorage, row.id, provider, signal)

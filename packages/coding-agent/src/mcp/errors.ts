@@ -1,3 +1,4 @@
+import * as AIError from "@oh-my-pi/pi-ai/error";
 import { isRecord } from "@oh-my-pi/pi-utils";
 import { MCPErrorCode } from "./protocol";
 import type { JsonRpcError } from "./types";
@@ -85,6 +86,35 @@ export class MCPTransportError extends Error {
 		this.data = options.data;
 		this.traceId = options.traceId;
 		this.rpc = options.rpc;
+	}
+}
+
+/** Why a stored MCP OAuth login can no longer authorize requests. */
+export type MCPOAuthLoginRequiredReason =
+	/** The access token expired and the login holds no refresh token (or token endpoint) to renew it. */
+	| "expired_without_refresh"
+	/** The authorization server definitively refused the refresh grant; the login was cleared. */
+	| "refresh_rejected";
+
+/**
+ * A stored MCP OAuth login exists for the server but cannot authorize a request, so the server needs a new
+ * login. Raised instead of connecting with no `Authorization` header or a dead one; it carries
+ * `Flag.AuthFailed`, so `analyzeAuthError` reports it as requiring authentication.
+ */
+export class MCPOAuthLoginRequiredError extends Error {
+	readonly credentialId: string;
+	readonly reason: MCPOAuthLoginRequiredReason;
+
+	constructor(credentialId: string, reason: MCPOAuthLoginRequiredReason, expires?: number) {
+		const detail =
+			reason === "expired_without_refresh"
+				? `expired${expires === undefined ? "" : ` at ${new Date(expires).toISOString()}`} and holds no refresh token to renew it`
+				: "was refused by its authorization server on refresh and has been cleared";
+		super(`MCP OAuth login ${credentialId} ${detail}; log in again`);
+		this.name = "MCPOAuthLoginRequiredError";
+		this.credentialId = credentialId;
+		this.reason = reason;
+		AIError.attach(this, AIError.create(AIError.Flag.AuthFailed));
 	}
 }
 
