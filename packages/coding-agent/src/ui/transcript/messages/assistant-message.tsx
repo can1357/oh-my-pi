@@ -546,7 +546,7 @@ export function AssistantMessageBlock(props: { model: AssistantMessageModel }): 
 				} else if (clock && clock.end === undefined) {
 					clock.end = untrack(now);
 				}
-				if (hide && !thinkingLive) continue;
+				if (hide) continue;
 				const source = text.trim();
 				const shown = providerTextView(source, obfuscator, streaming, wireRefs);
 				out.set(`k${i}`, {
