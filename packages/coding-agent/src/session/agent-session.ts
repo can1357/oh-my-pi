@@ -2238,9 +2238,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 *  not consume them. Restore them afterwards; the interrupt still suppresses their auto-resume.
 	 *  Returns whether the wake dispatches: false when it parked, deferred or dropped the records instead. */
 	#startIrcWake(wakeRecords: AgentMessage[]): boolean {
-		// Every IRC wake reaches a prompt through here, including records queued idle before a collab
-		// switch: a guest replica never runs an IRC turn locally, so they are dropped.
-		if (this.isCollabReplica()) return false;
+		// Every IRC wake reaches a prompt through here. Once the replica header is installed a guest
+		// never runs an IRC turn locally, so the records are dropped. Before that, a join still pending
+		// (tenure only) leaves them to the local transcript, which the switch clears if the join succeeds.
+		if (this.sessionManager.getHeader()?.forkTrigger === "collab") return false;
 		if (this.#queueDrainPauseDepth > 0) {
 			this.#irc.queueAside(wakeRecords);
 			return false;

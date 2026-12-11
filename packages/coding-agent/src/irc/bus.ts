@@ -386,6 +386,16 @@ export class IrcBus implements IrcBusApi {
 			}
 		}
 
+		const session = this.#registry.get(message.to)?.session;
+		// A collab guest replica would run the turn with guest credentials, so refuse before any waiter take, hand-off or enqueue.
+		if (session?.isCollabReplica?.()) {
+			return {
+				to: message.to,
+				outcome: "failed",
+				error: `Agent "${message.to}" is a collab guest replica and cannot receive IRC messages: a local turn would run with guest credentials.`,
+			};
+		}
+
 		// A pending bus wait from the recipient consumes the message directly
 		// and never hits the inbox; the `wait` tool hands it to its own session,
 		// which injects it as a user turn.
@@ -396,17 +406,8 @@ export class IrcBus implements IrcBusApi {
 			return { to: message.to, outcome: revived ? "revived" : "injected" };
 		}
 
-		const session = this.#registry.get(message.to)?.session;
 		if (!session) {
 			return { to: message.to, outcome: "failed", error: `Agent "${message.to}" has no live session.` };
-		}
-		// A collab guest replica would run the turn with guest credentials, so refuse before any hand-off or enqueue.
-		if (session.isCollabReplica?.()) {
-			return {
-				to: message.to,
-				outcome: "failed",
-				error: `Agent "${message.to}" is a collab guest replica and cannot receive IRC messages: a local turn would run with guest credentials.`,
-			};
 		}
 
 		try {
