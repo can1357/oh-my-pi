@@ -2286,7 +2286,7 @@ export class CommandController {
 	 * TUI handler for `/shake`. `elide` drops heavy structural content,
 	 * `images` strips image blocks, and `thinking` drops the thinking blocks the
 	 * request rebuilds and clears interrupted-thinking notes, keeping the turns
-	 * it replays natively. Rebuilds the chat and reports counts.
+	 * it replays natively. Reports counts without changing visible history.
 	 */
 	async handleShakeCommand(mode: ShakeMode): Promise<void> {
 		let result: ShakeResult;
@@ -2302,9 +2302,7 @@ export class CommandController {
 			this.ctx.showStatus(formatShakeSummary(result));
 			return;
 		}
-		this.ctx.rebuildChatFromMessages();
 		this.ctx.statusLine.refresh();
-		this.ctx.shell.host?.replayHistory();
 		const label = compactionLabel(result.usedSpotlight ? "spotlight" : "shake", "done", currentTheme().symbols);
 		this.ctx.showStatus(formatShakeSummary(result, label));
 	}
@@ -2379,13 +2377,14 @@ export class CommandController {
 				}
 			}
 			if (inView()) {
-				this.ctx.rebuildChatFromMessages();
 				const method = completedCompactionMethod(result, effectiveMode);
+				if (method !== "shake" && method !== "spotlight") {
+					this.ctx.rebuildChatFromMessages();
+					// Rebuilding resets the transcript's emission ledger (#12140).
+					this.ctx.shell.host?.replayHistory({ preserveDock: true });
+				}
 				this.ctx.statusLine.refresh();
 				this.ctx.showStatus(compactionLabel(method, "done", currentTheme().symbols));
-				// Rebuilding resets the transcript's emission ledger. Clear terminal
-				// scrollback before re-emitting its blocks (#12140).
-				this.ctx.shell.host?.replayHistory({ preserveDock: true });
 			}
 		} catch (error) {
 			if (error instanceof ManualCompactionNoOpError) {

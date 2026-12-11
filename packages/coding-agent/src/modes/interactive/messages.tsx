@@ -239,9 +239,7 @@ function customFace(
 	}
 	if (customType === IDLE_COMPACTION_MARKER_MESSAGE_TYPE) {
 		const { details } = message;
-		return isIdleCompactionMarkerInfo(details)
-			? { face: () => <IdleCompactionMarker info={details} />, compact: () => true }
-			: undefined;
+		return isIdleCompactionMarkerInfo(details) ? { face: () => <IdleCompactionMarker info={details} /> } : undefined;
 	}
 	if (customType === BACKGROUND_TAN_DISPATCH_MESSAGE_TYPE) {
 		const details = (message as CustomMessage<Record<string, unknown>>).details;

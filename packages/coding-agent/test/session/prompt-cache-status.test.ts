@@ -200,7 +200,7 @@ describe("AgentSession prompt-cache status", () => {
 			expect(refreshes.map(entry => entry.cacheRefresh)).toEqual([undefined, undefined]);
 		});
 
-		// Both rewrite the sent message under its own identity, so the live array still holds the armed objects.
+		// Both change the model's view after cache warming was armed for the original prefix.
 		it.each([
 			{
 				name: "/drop-images",
@@ -225,7 +225,7 @@ describe("AgentSession prompt-cache status", () => {
 				}),
 				rewrite: () => session.shake("thinking"),
 			},
-		])("stops refreshing the sent prefix after $name rewrites it in place", async ({ message, rewrite }) => {
+		])("stops refreshing the sent prefix after $name changes model history", async ({ message, rewrite }) => {
 			session.setCacheWarmingMode("idle");
 			session.sessionManager.appendMessage(message());
 			session.replaceMessagesFromSessionContext(session.buildDisplaySessionContext().messages);

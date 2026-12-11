@@ -9,7 +9,10 @@ import {
 	isIdleCompactionMarkerInfo,
 	type IdleCompactionMarkerInfo,
 } from "../src/session/compaction/labels";
+import { createCompactionMarker } from "../src/session/transcript/idle-compaction-marker";
 import { IdleCompactionMarker } from "../src/ui/transcript/messages/markers";
+import { createInteractiveModeContext } from "./helpers/interactive-mode-context";
+import { nativeShell } from "./helpers/native-shell";
 import { single } from "./ui/transcript/messages/harness";
 
 const info: IdleCompactionMarkerInfo = { method: "shake", trigger: "cold-resume", tokensBefore: 280000 };
@@ -61,5 +64,43 @@ describe("idle compaction marker", () => {
 		const node = single(IdleCompactionMarker({ info }));
 		const painted = paintNode(corpusEnvironment("dark"), node, 100).rows.map(stripEscapes).join("\n");
 		expect(painted).toContain(`── ${formatIdleCompactionLabel(info, currentTheme().symbols)} ──`);
+	});
+	test("sends consecutive shakes to Tern as standalone compaction dividers, not a packed notice", async () => {
+		const ctx = createInteractiveModeContext();
+		const timestamp = new Date(0).toISOString();
+		ctx.presentMessage(createCompactionMarker({ ...info, trigger: "shake", tokensAfter: 210000 }, timestamp));
+		ctx.presentMessage(
+			createCompactionMarker(
+				{
+					method: "spotlight",
+					trigger: "model-switch",
+					tokensBefore: 626000,
+					tokensAfter: 57000,
+				},
+				timestamp,
+			),
+		);
+		await using ui = await nativeShell(ctx.shell);
+		const symbols = currentTheme().symbols;
+		expect(ui.surface().main).toMatchObject([
+			{
+				k: "section",
+				p: {
+					role: "omp.compaction",
+					head: [{ t: `${symbols.symbol("icon.compact.shake")} Shaken · 280K → 210K tokens`.trimStart() }],
+				},
+			},
+			{
+				k: "section",
+				p: {
+					role: "omp.compaction",
+					head: [
+						{
+							t: `${symbols.symbol("icon.compact.spotlight")} Spotlighted · on model switch · 626K → 57K tokens`.trimStart(),
+						},
+					],
+				},
+			},
+		]);
 	});
 });

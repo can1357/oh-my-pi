@@ -92,7 +92,7 @@ export function CacheMissMarker(props: { info: CacheInvalidation }): JSXNode {
 	);
 }
 
-/** A compaction performed during idle maintenance. */
+/** A display-only divider for a shake or idle compaction. */
 export function IdleCompactionMarker(props: { info: IdleCompactionMarkerInfo }): JSXNode {
 	const label = () => formatIdleCompactionLabel(props.info, currentTheme().symbols);
 	return <section role="omp.compaction" head={() => [{ t: label(), s: "muted" }]} term={() => ({ label: label() })} />;

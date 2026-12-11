@@ -64,6 +64,14 @@ describe("executeCompaction UI lifecycle", () => {
 		expect(ctx.rebuildChatFromMessages).not.toHaveBeenCalled();
 	});
 
+	it.each(["shake", "spotlight"])("keeps scrollback and clears the working row after %s", async method => {
+		const { ctx, run, working } = buildCtx(async () => ({ details: { method } }));
+		expect(await run()).toBe("ok");
+		expect(working()).toBeUndefined();
+		expect(ctx.rebuildChatFromMessages).not.toHaveBeenCalled();
+		expect(ctx.shell.host.replayHistory).not.toHaveBeenCalled();
+	});
+
 	it("drains the working row before the rebuild after success", async () => {
 		const { ctx, run, working, workingAtRebuild } = buildCtx(async () => ({
 			summary: "",
