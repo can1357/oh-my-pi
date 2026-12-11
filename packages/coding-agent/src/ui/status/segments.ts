@@ -19,6 +19,7 @@ import type { StatusFacts } from "./facts";
 import {
 	billingSummary,
 	clampStart,
+	compactionMark,
 	contextColor,
 	contextLevel,
 	contextTone,
@@ -197,7 +198,10 @@ function modelSeg(input: SegInput): SegView {
 	const pieces: LookPiece[] = [];
 	if (thinking.length > 0 && compact) {
 		const resolved = facts.autoThinking ? facts.autoResolvedLevel : undefined;
-		pieces.push({ ...thinking[0], lead: true, space: resolved ? "none" : "after" });
+		// `thinkingPieces` marks a pinned level `space: "none"` for the separate
+		// suffix; here the icon leads the model name, so it — and the auto marker
+		// beside it — keep the usual separator instead of touching.
+		pieces.push({ ...thinking[0], lead: true, space: "after" });
 		if (resolved) {
 			pieces.push({
 				icon: resolved === "off" ? "status.disabled" : `thinking.${resolved}`,
@@ -260,21 +264,7 @@ function loopCondition(condition: NonNullable<NonNullable<StatusFacts["loop"]>["
 function modeSeg(input: SegInput): SegView | null {
 	const { facts } = input;
 	const accent = lookAccent(input, "accent");
-	const plan = facts.plan;
-	if (plan && (plan.enabled || plan.paused)) {
-		if (plan.paused) {
-			return view(
-				input,
-				[span("Plan (paused)", "warning")],
-				[
-					{ icon: "plan", s: "warning" },
-					{ t: "Plan", s: "warning" },
-					{ icon: "pause", s: "warning", space: "before", else: " (paused)" },
-				],
-				"plan",
-				"warning",
-			);
-		}
+	if (facts.plan) {
 		return view(
 			input,
 			[span("Plan", nativeAccent(input, "accent"))],
@@ -373,6 +363,9 @@ function pathSeg(input: SegInput): SegView {
 	const opts = input.options.path ?? {};
 	const strip = opts.stripWorkPrefix !== false;
 	const max = opts.maxLength ?? 40;
+	const truncate = opts.truncate === "end" ? "end" : "start";
+	// The head is cut in terminal cells, like every other width-bound label here.
+	const clamp = truncate === "end" ? (text: string, max: number) => truncateToWidth(text, max) : clampStart;
 	const href = pathToFileURL(facts.cwd).href;
 	const s = "statusLinePath";
 	if (strip && facts.worktree) {
@@ -383,23 +376,23 @@ function pathSeg(input: SegInput): SegView {
 			pathSpans(label),
 			[
 				{ icon: "worktree", s },
-				{ t: clampStart(label, max), s, href },
+				{ t: clamp(label, max), s, href },
 			],
 			"worktree",
 		);
-		return { ...out, look: { ...out.look, truncate: "start" } };
+		return { ...out, look: { ...out.look, truncate } };
 	}
 	const shown = displayCwd(facts.cwd, { home: facts.home, strip, abbreviate: opts.abbreviate !== false });
 	const repo = facts.activeRepoRoot !== undefined ? ` ↳ ${facts.activeRepoRoot}` : "";
-	const spans = pathSpans(opts.maxLength !== undefined ? clampStart(shown.text, opts.maxLength) : shown.text);
+	const spans = pathSpans(opts.maxLength !== undefined ? clamp(shown.text, opts.maxLength) : shown.text);
 	if (repo) spans.push(span(repo, "statusLinePath dim"));
 	const pieces: LookPiece[] = [
 		{ icon: shown.scratch && strip ? "scratchFolder" : "folder", s },
-		{ t: clampStart(shown.text, max), s, href },
+		{ t: clamp(shown.text, max), s, href },
 	];
 	if (repo) pieces.push({ t: repo, s });
 	const out = view(input, spans, pieces, shown.scratch && strip ? "scratch-folder" : "folder");
-	return { ...out, look: { ...out.look, truncate: "start" } };
+	return { ...out, look: { ...out.look, truncate } };
 }
 
 function gitSeg(input: SegInput): SegView | null {
@@ -555,7 +548,9 @@ function resetSpan(value: number, unit: "m" | "h"): string {
 
 function usageSeg(input: SegInput): SegView | null {
 	const quota = input.facts.quota;
-	if (!quota || (!quota.fiveHour && !quota.daily && !quota.sevenDay && !quota.monthly && !quota.resetCredits)) {
+	const resets = input.options.usage?.showResetCredits === false ? undefined : quota?.resetCredits;
+	const limited = quota?.limitedAccounts;
+	if (!quota || (!quota.fiveHour && !quota.daily && !quota.sevenDay && !quota.monthly && !limited && !resets)) {
 		return null;
 	}
 	const groups: TspSpan[][] = [];
@@ -573,7 +568,14 @@ function usageSeg(input: SegInput): SegView | null {
 	if (quota.daily) window("1d", quota.daily.percent, quota.daily.resetMinutes, "m", false);
 	if (quota.sevenDay) window("7d", quota.sevenDay.percent, quota.sevenDay.resetHours, "h", false);
 	if (quota.monthly) window("mo", quota.monthly.percent, quota.monthly.resetHours, "h", true);
-	const resets = quota.resetCredits;
+	if (limited) {
+		const spans = [
+			span("limited "),
+			span(`${limited.count}/${limited.total}`, limited.count < limited.total ? "warning" : "error"),
+		];
+		if (limited.resetMinutes !== undefined) spans.push(span(` (${resetSpan(limited.resetMinutes, "m")})`, "muted"));
+		groups.push(spans);
+	}
 	if (resets) {
 		let text = `✦ ${resets.bankedCount}`;
 		if (resets.redeemableCount !== resets.bankedCount) text += ` (${resets.redeemableCount} usable)`;
@@ -738,15 +740,17 @@ export function segmentView(
 			const window = facts.context.window;
 			if (!window) return null;
 			const text = formatNumber(window);
-			return view(
-				input,
-				[span(text, "statusLineContext")],
-				[
-					{ icon: "context", s: "statusLineContext" },
-					{ t: text, s: "statusLineContext" },
-				],
-				"context",
-			);
+			const spans = [span(text, "statusLineContext")];
+			const pieces: LookPiece[] = [
+				{ icon: "context", s: "statusLineContext" },
+				{ t: text, s: "statusLineContext" },
+			];
+			const mark = compactionMark(facts.context);
+			if (mark) {
+				spans.push(span(mark, "dim"));
+				pieces.push({ t: mark, s: "dim" });
+			}
+			return view(input, spans, pieces, "context");
 		}
 		case "time_spent": {
 			if (facts.activeMs < 1000) return null;
@@ -783,8 +787,11 @@ export function segmentView(
 		case "cache_write":
 			return statSeg(input, usage.cacheWrite, "cache", "statusLineOutput");
 		case "cache_hit": {
-			if (!usage.cacheRead) return null;
-			const rate = `${((usage.cacheRead / (usage.cacheRead + usage.cacheWrite + usage.input)) * 100).toFixed(2)}%`;
+			const cache = usage.agentCache ?? usage;
+			if (!cache.cacheRead) return null;
+			const denominator = cache.cacheRead + cache.cacheWrite + cache.input;
+			if (!denominator) return null;
+			const rate = `${((cache.cacheRead / denominator) * 100).toFixed(2)}%`;
 			return view(
 				input,
 				[span(rate, "statusLineSpend")],

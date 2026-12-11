@@ -53,8 +53,15 @@ function matchRows(current: readonly string[], target: readonly string[]): [numb
  * ever deleted at region row 0: some terminals (Terminal.app) archive a
  * line deleted on the screen's first row into scrollback; a row that must
  * move up to row 0 is deleted from below it and rewritten there instead.
+ * With `avoidDuplicates` a stale copy of a row further down is cleared before
+ * the row is written, so no intermediate screen shows it twice; a frame the
+ * terminal presents atomically (synchronized output) can skip that.
  */
-export function planShift(current: readonly string[], target: readonly string[], topIsScreenTop: boolean): ShiftStep[] {
+export function planShift(
+	current: readonly string[],
+	target: readonly string[],
+	{ topIsScreenTop, avoidDuplicates }: { readonly topIsScreenTop: boolean; readonly avoidDuplicates: boolean },
+): ShiftStep[] {
 	const length = target.length;
 	// Simulated region: indexes into `current`, -1 for a blank row.
 	const sim: number[] = current.map((_, index) => index);
@@ -84,14 +91,77 @@ export function planShift(current: readonly string[], target: readonly string[],
 	for (let row = 0; row < length; row++) {
 		const text = target[row]!;
 		if (shown(row) === text) continue;
-		// A stale copy of this text further down goes first, so it never shows twice.
-		for (let other = row + 1; other < length && text !== ""; other++) {
-			if (shown(other) === text && target[other] !== text) {
-				steps.push({ kind: "clear", row: other });
-				sim[other] = -1;
+		if (avoidDuplicates) {
+			// A stale copy of this text further down goes first, so it never shows twice.
+			for (let other = row + 1; other < length && text !== ""; other++) {
+				if (shown(other) === text && target[other] !== text) {
+					steps.push({ kind: "clear", row: other });
+					sim[other] = -1;
+				}
 			}
 		}
 		steps.push({ kind: "write", row });
 	}
 	return steps;
+}
+
+/**
+ * Detect a dominant vertical scroll within a sub-region `[top..bottom]` of equal-height screens.
+ * Returns `{ top, bottom, delta }` (positive `delta` = content moved down, use `IL`;
+ * negative `delta` = content moved up, use `DL`), or `undefined` when repainting is cheaper.
+ */
+export function planRegionScroll(
+	current: readonly string[],
+	target: readonly string[],
+): { readonly top: number; readonly bottom: number; readonly delta: number } | undefined {
+	const height = Math.min(current.length, target.length);
+	let top = -1;
+	let bottom = -1;
+	let diffs = 0;
+	for (let i = 0; i < height; i++) {
+		if (current[i] !== target[i]) {
+			if (top === -1) top = i;
+			bottom = i;
+			diffs++;
+		}
+	}
+	const span = bottom - top + 1;
+	if (top < 0 || span < 4 || diffs < 4) return undefined;
+
+	const maxShift = Math.floor(span / 2);
+	const indexMap = new Map<string, number[]>();
+	for (let i = top; i <= bottom; i++) {
+		const row = current[i]!;
+		if (row === "") continue;
+		let list = indexMap.get(row);
+		if (!list) {
+			list = [i];
+			indexMap.set(row, list);
+		} else if (list.length < 4) {
+			list.push(i);
+		}
+	}
+
+	const votes = new Map<number, number>();
+	let bestDelta = 0;
+	let bestVotes = 0;
+	for (let j = top; j <= bottom; j++) {
+		const row = target[j]!;
+		if (row === "") continue;
+		const indices = indexMap.get(row);
+		if (!indices) continue;
+		for (const i of indices) {
+			const delta = j - i;
+			if (delta === 0 || Math.abs(delta) > maxShift) continue;
+			const count = (votes.get(delta) ?? 0) + 1;
+			votes.set(delta, count);
+			if (count > bestVotes) {
+				bestVotes = count;
+				bestDelta = delta;
+			}
+		}
+	}
+
+	if (bestVotes < Math.max(4, Math.floor(span / 3))) return undefined;
+	return { top, bottom, delta: bestDelta };
 }

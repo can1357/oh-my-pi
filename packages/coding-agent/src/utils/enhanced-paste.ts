@@ -1,4 +1,5 @@
 import type { ImageContent } from "@oh-my-pi/pi-ai";
+import { OMP_RICHTEXT_MIME } from "../atoms/clipboard";
 
 const OSC5522_PREFIX = "\x1b]5522;";
 const OSC_TERMINATOR_ST = "\x1b\\";
@@ -11,7 +12,7 @@ const HTML_MIME_TYPE = "text/html";
 /** Kitty's "give me the list of available MIME types" sentinel — see `TARGETS_MIME` in `kitty/clipboard.py`. */
 const MIME_LISTING_TARGET = ".";
 
-type PasteReadKind = "image" | "text" | "html";
+type PasteReadKind = "image" | "text" | "html" | "richText";
 
 export interface Osc5522Packet {
 	metadata: Map<string, string>;
@@ -31,6 +32,8 @@ interface PasteReadState {
 	kind: PasteReadKind;
 	mimeType: string;
 	chunks: string[];
+	/** An image read's bytes, handed over (`pasteImage`) before they arrive: settled at DONE. */
+	image?: PromiseWithResolvers<ImageContent | null>;
 }
 
 type PasteState = PasteListingState | PasteReadState;
@@ -38,11 +41,18 @@ type PasteState = PasteListingState | PasteReadState;
 export interface EnhancedPasteHandlers {
 	write(data: string): void;
 	pasteText(text: string): void;
-	pasteImage(image: ImageContent): void | Promise<void>;
+	/**
+	 * An image paste of `mimeType`, as soon as it is chosen: `image` settles once its bytes are in
+	 * (`null` when none came), so its chip can show while they arrive.
+	 */
+	pasteImage(image: Promise<ImageContent | null>, mimeType: string): void | Promise<void>;
 	/** Whether the paste lands where styled text goes (the composer): HTML on the clipboard is then read. */
 	acceptsHtml(): boolean;
 	/** A rich paste: the clipboard's HTML, styled text with its images (see `html-paste.ts`). */
 	pasteHtml(html: string): void | Promise<void>;
+	/** Structured clipboard fallback when HTML is not available. */
+	pasteRichText?(json: string): void | Promise<void>;
+	acceptsRichText?(): boolean;
 	showStatus(message: string): void;
 	/**
 	 * Paste from the system clipboard when the terminal's regular clipboard listing offers no
@@ -84,11 +94,17 @@ export function parseOsc5522Packet(data: string): Osc5522Packet | undefined {
 	return { metadata: parseMetadata(metadataRaw), payload };
 }
 
-/** The type to read: an image by preference, then HTML where `html` is taken, then plain text. */
+/** Preserve a structured document before considering any standalone bitmap it also offers. */
 function choosePasteMime(
 	mimes: readonly string[],
 	html: boolean,
+	richText: boolean,
 ): { kind: PasteReadKind; mimeType: string } | undefined {
+	if (richText && mimes.includes(OMP_RICHTEXT_MIME)) {
+		return html && mimes.includes(HTML_MIME_TYPE)
+			? { kind: "html", mimeType: HTML_MIME_TYPE }
+			: { kind: "richText", mimeType: OMP_RICHTEXT_MIME };
+	}
 	for (const mimeType of IMAGE_MIME_PRIORITY) {
 		if (mimes.includes(mimeType)) return { kind: "image", mimeType };
 	}
@@ -110,6 +126,12 @@ export class EnhancedPasteController {
 
 	disable(): void {
 		this.#handlers.write("\x1b[?5522l");
+		this.#abandon();
+	}
+
+	/** Drop the paste in progress; an image already handed over gets none. */
+	#abandon(): void {
+		if (this.#state?.phase === "reading") this.#state.image?.resolve(null);
 		this.#state = undefined;
 	}
 
@@ -138,7 +160,7 @@ export class EnhancedPasteController {
 			return;
 		}
 		if (status) {
-			this.#state = undefined;
+			this.#abandon();
 			this.#handlers.showStatus(`Enhanced paste failed: ${status}`);
 		}
 	}
@@ -201,6 +223,7 @@ export class EnhancedPasteController {
 		this.#state = undefined;
 		const bytes = Buffer.concat(state.chunks.map(chunk => Buffer.from(chunk, "base64")));
 		if (bytes.byteLength === 0) {
+			state.image?.resolve(null);
 			this.#handlers.showStatus("Clipboard paste was empty");
 			return;
 		}
@@ -212,15 +235,19 @@ export class EnhancedPasteController {
 			await this.#handlers.pasteHtml(bytes.toString("utf8"));
 			return;
 		}
-		await this.#handlers.pasteImage({
-			type: "image",
-			data: bytes.toString("base64"),
-			mimeType: state.mimeType,
-		});
+		if (state.kind === "richText") {
+			await this.#handlers.pasteRichText?.(bytes.toString("utf8"));
+			return;
+		}
+		state.image?.resolve({ type: "image", data: bytes.toString("base64"), mimeType: state.mimeType });
 	}
 
 	#finishListing(state: PasteListingState): void {
-		const selected = choosePasteMime(state.mimes, this.#handlers.acceptsHtml());
+		const selected = choosePasteMime(
+			state.mimes,
+			this.#handlers.acceptsHtml(),
+			this.#handlers.acceptsRichText?.() ?? false,
+		);
 		if (!selected) {
 			this.#state = undefined;
 			// Native readers use the regular clipboard, not the terminal's primary selection.
@@ -230,12 +257,17 @@ export class EnhancedPasteController {
 			return;
 		}
 
-		this.#state = {
+		const reading: PasteReadState = {
 			phase: "reading",
 			kind: selected.kind,
 			mimeType: selected.mimeType,
 			chunks: [],
 		};
+		this.#state = reading;
+		if (selected.kind === "image") {
+			reading.image = Promise.withResolvers<ImageContent | null>();
+			void this.#handlers.pasteImage(reading.image.promise, selected.mimeType);
+		}
 
 		const encodedMime = Buffer.from(selected.mimeType, "utf8").toString("base64");
 		const metadata = ["type=read"];

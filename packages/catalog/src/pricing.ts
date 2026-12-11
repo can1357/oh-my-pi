@@ -1,6 +1,6 @@
 import { type } from "@oh-my-pi/omptype";
 import type { EffectiveTokenCost, ModelCost, TimeBasedCost, TokenCost } from "./types";
-import { isRecord } from "./utils";
+import { isRecord, utcInstant } from "./utils";
 
 // Schedules are also checked on in-memory discovery output, where absent optionals may be explicit `undefined`.
 const Rate = type("number >= 0");
@@ -46,16 +46,8 @@ function namedEntries(value: unknown, field: string): unknown[] {
 
 /** Parse a KDL ISO UTC instant (`YYYY-MM-DDTHH:mm:ssZ`, optional milliseconds) to Unix ms. */
 function parseUtcInstant(date: unknown, axis: string): number {
-	if (typeof date !== "string" || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{3})?Z$/.test(date)) {
-		throw new Error(`Invalid ${axis} effective-from: expected an ISO UTC timestamp`);
-	}
-	const instant = Date.parse(date);
-	if (
-		!Number.isFinite(instant) ||
-		new Date(instant).toISOString() !== (date.includes(".") ? date : date.replace("Z", ".000Z"))
-	) {
-		throw new Error(`Invalid ${axis} effective-from: invalid UTC date`);
-	}
+	const instant = typeof date === "string" ? utcInstant(date) : undefined;
+	if (instant === undefined) throw new Error(`Invalid ${axis} effective-from: expected an ISO UTC timestamp`);
 	return instant;
 }
 

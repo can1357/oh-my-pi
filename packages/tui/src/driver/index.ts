@@ -4,16 +4,23 @@
  * (`output/`) and the inline image store (`images/`).
  *
  * Every byte goes through one sink in order: the input half's mode toggles
- * and probes, frames, and raw protocol writes.
+ * and probes, frames, and raw protocol writes. On the process's own POSIX
+ * terminal that sink writes a private descriptor of it, and fds 1 and 2 go to
+ * the log while the driver runs (see `terminal-output-guard`).
  */
+import * as tty from "node:tty";
+import { isolateThreadStartsFromConsole } from "@oh-my-pi/pi-natives";
 import { logger } from "@oh-my-pi/pi-utils";
 import * as postmortem from "@oh-my-pi/pi-utils/postmortem";
-import { restoreTerminalStderr, suppressTerminalStderr } from "@oh-my-pi/pi-utils/stderr-guard";
+import { guardTerminalOutput, releaseTerminalOutput, terminalOutputFd } from "@oh-my-pi/pi-utils/terminal-output-guard";
+import { TSP_APC_ID } from "@oh-my-pi/pi-wire";
 import { setJamoWidth } from "../text/width";
 import { resolveJamoWidth } from "./caps/identity";
+import { isWsl } from "./caps/env";
 import type { FramePlan, InputEvent, ReplayListener, TerminalCapabilities, TerminalDriver } from "./contract";
 import { kittyPlaceholdersSupported, TerminalImages } from "./images";
 import type { CursorShape, MouseTracking, TerminalIdentity, TerminalInput, TerminalPort } from "./io";
+import { isHerdrDesktopTerminal } from "./mux/detect";
 import {
 	FrameWriter,
 	type OutputSink,
@@ -29,14 +36,15 @@ import { type Signal, signal } from "../reactive";
 
 /** How long a hangup raised on a lost terminal may take to reach its handler before the process quits itself. */
 const HANGUP_GRACE_MS = 1000;
+const TSP_CLOSE_PREFIX = `\x1b_${TSP_APC_ID};x;`;
 
 /** Configuration of {@link createTerminalDriver}. */
 export interface TerminalDriverOptions extends ProcessInputOptions {
-	/** Where bytes go (a {@link StreamSink} also reports its backlog). Default: `process.stdout`. */
+	/** Where bytes go (a {@link StreamSink} also reports its backlog). Default: the process's terminal (stdout). */
 	readonly sink?: OutputSink | StreamSink;
 	/** Retained history after a settled resize. Default: `PI_TUI_RESIZE_SCROLLBACK`, else `preserve`. */
 	readonly resizeScrollback?: ResizeScrollback;
-	/** Repaint in place after resizes. Default: `PI_TUI_RESIZE_IN_PLACE`, else Warp outside multiplexers/ConPTY, or Herdr (see #8433: an alt-screen switch toggles Herdr's scrollbar gutter and width, looping the resize). */
+	/** Repaint in place after resizes. Default: `PI_TUI_RESIZE_IN_PLACE`, else Warp outside multiplexers/ConPTY, Herdr (see #8433: an alt-screen switch toggles Herdr's scrollbar gutter and width, looping the resize), or a Herdr desktop (herdr-core) terminal outside multiplexers and native Windows ConPTY (see #21099: the core keeps the history, and an ED3 replay erases it). */
 	readonly inPlaceResize?: boolean;
 	/** Quiet window ending a resize burst, in ms. */
 	readonly resizeSettleMs?: number;
@@ -88,11 +96,17 @@ const SCROLLBACK_MODES: Readonly<Record<string, ResizeScrollback>> = {
 };
 
 /** Backlog above which frames wait for the terminal to drain (a frame is never queued behind more than this). */
-const BACKLOG_DEFER_BYTES = 256 * 1024;
+const BACKLOG_DEFER_BYTES = 64 * 1024;
 /** How often a running stall episode re-samples the backlog. */
 const STALL_POLL_MS = 250;
 /** Ghostty drops graphics commands sent right after it starts. */
 const GHOSTTY_IMAGE_DELAY_MS = 100;
+
+/**
+ * A tty stream over the terminal's private descriptor. Node's (and Bun's) `_refreshSize` re-reads the
+ * window size and emits `resize` on a change; the runtime calls it on SIGWINCH for `process.stdout` only.
+ */
+type TerminalOutput = tty.WriteStream & { _refreshSize(): void };
 
 function envFlag(value: string | undefined): boolean | undefined {
 	if (value === "1" || value === "true") return true;
@@ -106,7 +120,7 @@ export function createTerminalDriver(
 	stopRenderer?: () => void,
 ): ProcessTerminalDriver {
 	const env = options.env ?? Bun.env;
-	// The process's own terminal (not an injected one): stderr is kept off its viewport while we run,
+	// The process's own terminal (not an injected one): foreign output is kept off its viewport while we run,
 	// and losing it ends the process. Without a TTY on both ends (tests, pipes) there is no terminal to
 	// lose, so a closed stdin must never take the process down.
 	const ownsProcessTerminal =
@@ -115,15 +129,31 @@ export function createTerminalDriver(
 		!options.stdout &&
 		process.stdin.isTTY === true &&
 		process.stdout.isTTY === true;
+	// A console whose terminal stops reading blocks every thread start, and JSC waits for the GC/JIT
+	// helper threads it starts lazily (as does the pool behind the sink's async writes): without this
+	// a stalled terminal froze the whole process.
+	if (process.platform === "win32" && process.stdout.isTTY === true && !isolateThreadStartsFromConsole()) {
+		logger.debug("thread starts still wait on the console: unexpected KernelBase loader entry");
+	}
+	// Our own descriptor of that terminal: fd 1 goes to the log while we run, so frames, geometry and
+	// resizes come from here. Without one (Windows, a descriptor that cannot be reopened) fd 1 stays ours.
+	const outputFd = ownsProcessTerminal ? terminalOutputFd() : null;
+	const terminalOutput = outputFd === null ? undefined : (new tty.WriteStream(outputFd) as TerminalOutput);
+	const output = terminalOutput ?? process.stdout;
+	const refreshSize = (): void => terminalOutput?._refreshSize();
 	// The sink is built before the input half (which writes through it), so its closures reach the half lazily.
 	const half: { input?: TerminalInput } = {};
+	const onStdoutError = (error: unknown): void => disconnected("stdout failed", error);
 	const stream: StreamSink | undefined = options.sink
 		? "pending" in options.sink
 			? (options.sink as StreamSink)
 			: undefined
-		: streamSink(process.stdout, {
+		: streamSink(output, {
 				conpty: () => half.input?.identity.conpty ?? false,
 				logPath: env.PI_TUI_WRITE_LOG || undefined,
+				onError: error => {
+					if (running) onStdoutError(error);
+				},
 			});
 	const base: OutputSink = options.sink ?? stream!;
 	// Hosts reset bracketed paste (iTerm2's state toggle, tmux panes): re-assert it with output.
@@ -132,7 +162,9 @@ export function createTerminalDriver(
 		flush: () => base.flush(),
 	};
 	const port: TerminalPort = { write: data => sink.write(data) };
-	const terminal = options.input?.(port) ?? createProcessInput(port, options);
+	const terminal =
+		options.input?.(port) ??
+		createProcessInput(port, terminalOutput ? { ...options, stdout: terminalOutput } : options);
 	half.input = terminal;
 	const capabilities: Signal<TerminalCapabilities> = signal(terminal.capabilities);
 	const replayListeners = new Set<ReplayListener>();
@@ -150,6 +182,8 @@ export function createTerminalDriver(
 		options.resizeScrollback ?? SCROLLBACK_MODES[env.PI_TUI_RESIZE_SCROLLBACK ?? ""] ?? "preserve";
 	const forcedInPlace = options.inPlaceResize ?? envFlag(env.PI_TUI_RESIZE_IN_PLACE);
 	const multiplexed = (): boolean => terminal.identity.multiplexer !== null;
+	// Inside a multiplexer the mux, not conhost, owns the grid and answers the cursor report.
+	const hostOwnsGrid = (): boolean => terminal.identity.conpty && !multiplexed();
 	const warp = (): boolean => terminal.identity.id === "warp";
 
 	const kittyReady = signal(true);
@@ -218,19 +252,26 @@ export function createTerminalDriver(
 	};
 	// Frames skipped while the terminal is not draining wait for its drain, then repaint.
 	let deferred = false;
+	let restoredNow = false;
+	let pendingNativeClose = "";
 	const backlogged = (): boolean => {
 		if (!stream) return false;
 		const pending = stream.pending();
 		sampleStall(pending);
-		if (pending <= BACKLOG_DEFER_BYTES) return false;
+		// ConPTY can resize while an async write is in flight. Don't queue more frames against
+		// the submitted grid; redraw at the current geometry once the outstanding bytes drain.
+		if (pending === 0 || (!hostOwnsGrid() && pending <= BACKLOG_DEFER_BYTES)) return false;
 		if (!deferred) {
 			deferred = true;
+			let waiting = false;
 			stream.onDrain(() => {
 				deferred = false;
-				emitResize();
+				if (waiting) emitResize();
 			});
+			waiting = true;
 		}
-		return true;
+		// A stream without fd backpressure can report itself drained synchronously.
+		return deferred;
 	};
 
 	const emitResize = (): void => {
@@ -242,14 +283,22 @@ export function createTerminalDriver(
 		rows: terminal.rows,
 		synchronizedOutput: () => terminal.capabilities.synchronizedOutput,
 		multiplexer: multiplexed,
-		// Inside a multiplexer the mux, not conhost, owns the grid and answers the cursor report.
-		hostOwnsGrid: () => terminal.identity.conpty && !multiplexed(),
+		hostOwnsGrid,
 		warp,
 		// Herdr: an alt-screen switch toggles its scrollbar gutter (#8433), changing pane width by one
 		// column and looping resize -> ?1049h/l -> SIGWINCH. Repaint in place like Warp outside muxes.
+		// Herdr desktop (herdr-core) keeps each terminal's history server-side; ED3 plus a replay
+		// would erase it, leaving only the screen (#21099). Excluded: a grid-owning mux inside it
+		// (Orca, an outer app, is none, as in TerminalInput's pty-size check) and native Windows
+		// ConPTY, whose conhost re-emits the viewport as for Warp. In WSL the core's own Linux pty,
+		// not conhost, sits in between.
 		inPlaceResize: () =>
 			forcedInPlace ??
-			((warp() && !multiplexed() && !terminal.identity.conpty) || terminal.identity.multiplexer === "herdr"),
+			((warp() && !multiplexed() && !terminal.identity.conpty) ||
+				terminal.identity.multiplexer === "herdr" ||
+				(isHerdrDesktopTerminal(env) &&
+					(terminal.identity.multiplexer === null || terminal.identity.multiplexer === "orca") &&
+					!(terminal.identity.conpty && !isWsl(env, process.platform)))),
 		resizeAvoidsAlternate: () =>
 			forcedInPlace !== false &&
 			resizeScrollback === "rebuild" &&
@@ -259,8 +308,14 @@ export function createTerminalDriver(
 		growsBeforeResize: tmux,
 		resizeScrollback,
 		settleMs: options.resizeSettleMs,
-		queryCursor: () => terminal.queryCursor(),
-		keyboardScreenModes: () => terminal.keyboardScreenModes(),
+		queryCursor: () => {
+			if (stream && stream.pending() > 0) {
+				const epoch = sessionEpoch;
+				return stream.flush().then(() => (running && epoch === sessionEpoch ? terminal.queryCursor() : null));
+			}
+			return terminal.queryCursor();
+		},
+		switchScreen: alternate => terminal.switchScreen(alternate),
 		images,
 		canReplay: () => replayListeners.size > 0,
 		onInvalidate: (request, cause) => {
@@ -276,36 +331,116 @@ export function createTerminalDriver(
 	});
 	terminal.onCapabilities(next => capabilities.set(next));
 	terminal.onDisconnect(reason => disconnected(reason));
-	const onStdoutError = (error: unknown): void => disconnected("stdout failed", error);
 
 	let running = false;
+	let handingBack = false;
+	let released = false;
+	let sessionEpoch = 0;
 	let stopping: Promise<void> | undefined;
 	const stopWriter = (emergency = false): void => {
 		cancelKittyHold?.();
 		stopStallPoll();
 		writer.stop(emergency);
 	};
+	const waitBounded = async (ms: number, pending?: Promise<void>): Promise<void> => {
+		const slice = Promise.withResolvers<void>();
+		const timer = setTimeout(slice.resolve, ms);
+		timer.unref?.();
+		try {
+			await (pending ? Promise.race([pending, slice.promise]) : slice.promise);
+		} finally {
+			clearTimeout(timer);
+		}
+	};
+	const reemitPostStopRestore = (idempotentOnly: boolean, nativeClose: string): void => {
+		pendingNativeClose = "";
+		if (!idempotentOnly && nativeClose) sink.write(nativeClose);
+		writer.reemitRestore(idempotentOnly ? "idempotent" : "full");
+		const inputRestore = terminal.restoreSequence?.(idempotentOnly ? { idempotentOnly: true } : undefined) ?? "";
+		if (inputRestore) sink.write(inputRestore);
+	};
 	const release = (): void => {
+		if (released) return;
+		released = true;
 		try {
 			terminal.stop();
 		} finally {
 			releaseTerminal(driver);
 			if (ownsProcessTerminal) {
-				process.stdout.off("error", onStdoutError);
-				restoreTerminalStderr();
+				output.off("error", onStdoutError);
+				process.off("SIGWINCH", refreshSize);
+				releaseTerminalOutput();
 			}
 		}
 	};
 	const handBack = async (emergency: boolean): Promise<void> => {
+		handingBack = true;
 		try {
 			stopWriter(emergency);
 		} finally {
 			try {
-				if (terminal.drainInput) await terminal.drainInput(() => sink.flush());
+				if (terminal.drainInput) {
+					let flushed = false;
+					let flushPromise: Promise<void> | undefined;
+					const flush = (): Promise<void> => {
+						const pending = sink.flush();
+						flushPromise = pending;
+						void pending.then(
+							() => {
+								flushed = true;
+								pendingNativeClose = "";
+								writer.clearPendingRestore();
+							},
+							() => {},
+						);
+						return pending;
+					};
+					try {
+						await terminal.drainInput(flush);
+						if (!flushed && !restoredNow) {
+							if (stream?.pending) {
+								let lastPending = stream.pending();
+								let lastProgressAt = performance.now();
+								while (!flushed && !restoredNow) {
+									await waitBounded(200, flushPromise);
+									if (flushed || restoredNow) break;
+									const currentPending = stream.pending();
+									if (currentPending < lastPending) {
+										lastPending = currentPending;
+										lastProgressAt = performance.now();
+									} else if (performance.now() - lastProgressAt >= 3000) {
+										break;
+									}
+								}
+							} else if (flushPromise) {
+								await waitBounded(1000, flushPromise);
+							}
+							if (!flushed && !restoredNow) {
+								// Dropping the queue resolves its drain callbacks, which would forget the undelivered close.
+								const nativeClose = pendingNativeClose;
+								const outcome = stream?.dropQueued ? stream.dropQueued() : stream?.syncWrites?.("drop");
+								if (outcome === "dropped" || outcome === "in-flight") {
+									reemitPostStopRestore(outcome === "in-flight", nativeClose);
+								}
+								// A kept tail still drains asynchronously; give it the same bounded wait.
+								if (outcome !== undefined && stream?.dropQueued) {
+									await waitBounded(250, sink.flush());
+								}
+							}
+						}
+					} finally {
+						release();
+					}
+				} else {
+					try {
+						release();
+					} finally {
+						await sink.flush();
+					}
+				}
 			} finally {
-				release();
+				handingBack = false;
 			}
-			if (!terminal.drainInput) await sink.flush();
 		}
 	};
 	const stop = (emergency: boolean): Promise<void> => {
@@ -341,12 +476,23 @@ export function createTerminalDriver(
 			if (stopping) await stopping;
 			stopping = undefined;
 			running = true;
-			claimTerminal(driver, restoreOwner);
+			released = false;
+			claimTerminal(driver, restoreOwner, ownsProcessTerminal ? terminal.stdinListeners?.() : undefined);
 			dead = false;
-			// Keep native fd-2 writes off the viewport while we own the terminal; a failing stdout means it is gone.
+			restoredNow = false;
+			pendingNativeClose = "";
+			sessionEpoch++;
+			stream?.asyncWrites?.();
+			// Keep foreign fd-1/fd-2 writes off the viewport while we own the terminal; a failing output means
+			// it is gone. The private stream re-reads its size before the input half (whose SIGWINCH listener
+			// registers in `terminal.start()`) reads it, and catches up on a resize made while stopped.
 			if (ownsProcessTerminal) {
-				suppressTerminalStderr();
-				process.stdout.on("error", onStdoutError);
+				guardTerminalOutput({ stdout: terminalOutput !== undefined });
+				output.on("error", onStdoutError);
+				if (terminalOutput) {
+					refreshSize();
+					process.on("SIGWINCH", refreshSize);
+				}
 			}
 			await terminal.start();
 			if (!running) return;
@@ -377,12 +523,25 @@ export function createTerminalDriver(
 		},
 		stop: () => stop(false),
 		restoreNow() {
-			if (!running && !stopping) return;
+			if (!running && !handingBack) return;
+			// A stop in progress already queued its teardown (screen, cursor, input modes) and cannot write it
+			// again: it goes out. A running session drops its stale frames and tears down afresh.
+			restoredNow = true;
 			try {
 				stopRenderer?.();
 			} finally {
 				running = false;
 				try {
+					const nativeClose = pendingNativeClose;
+					if (handingBack) {
+						if (stream?.syncWrites?.("flush") === "in-flight") {
+							reemitPostStopRestore(true, nativeClose);
+						}
+					} else if (stream?.syncWrites?.("drop") === "dropped") {
+						pendingNativeClose = "";
+						if (nativeClose) sink.write(nativeClose);
+						writer.reemitRestore("leave-alt");
+					}
 					stopWriter(true);
 				} finally {
 					release();
@@ -398,7 +557,19 @@ export function createTerminalDriver(
 		viewportRow: row => writer.viewportRow(row),
 		replaysOnResize: () => writer.replaysOnWidthChange(),
 		writeRaw: (data: string) => {
-			if (running) writer.writeRaw(data);
+			if (!running) return;
+			writer.writeRaw(data);
+			// A surface close the queue has not drained yet is replayed if teardown drops the queue; register
+			// after the write so an idle queue does not report it drained before it was queued.
+			if (stream && data.startsWith(TSP_CLOSE_PREFIX)) {
+				pendingNativeClose += data;
+				const tracked = pendingNativeClose;
+				stream.onDrain(() => {
+					if (pendingNativeClose === tracked) pendingNativeClose = "";
+				});
+			}
+			// Native (TSP) frames never pass `present`: a terminal that stopped reading them must still read as gone.
+			if (stream) sampleStall(stream.pending());
 		},
 		onInput(listener) {
 			inputListeners.add(listener);

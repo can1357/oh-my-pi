@@ -99,7 +99,23 @@ export function encodeTsp(
 
 /** Encode `value` as a JSON-bodied message. */
 export function encodeTspJson(verb: TspVerb | "t", value: unknown, limit?: number): string {
-	return encodeTsp(verb, JSON.stringify(value), undefined, limit);
+	return encodeTsp(verb, stringifyTspJson(value), undefined, limit);
+}
+
+/** An escaped backslash, or a `\uXXXX` escape of a surrogate; the alternation keeps `\\ud800` (literal text) intact. */
+const SURROGATE_ESCAPE = /\\\\|\\ud[89a-f][0-9a-f]{2}/g;
+
+/**
+ * `JSON.stringify` for the wire. JavaScript strings may hold lone UTF-16
+ * surrogates, which `JSON.stringify` emits as `\udXXX` escapes; strict
+ * decoders (Tern) reject those and drop the whole message. Well-formed pairs
+ * are emitted raw, so every surrogate escape in the output is a lone one and
+ * becomes U+FFFD.
+ */
+export function stringifyTspJson(value: unknown): string {
+	const json = JSON.stringify(value);
+	if (!json.includes("\\ud")) return json;
+	return json.replace(SURROGATE_ESCAPE, match => (match.length === 2 ? match : "\\ufffd"));
 }
 
 const PARAM = /^([A-Za-z0-9_]+)=([^;]*);/;
@@ -216,6 +232,7 @@ const EVENT_SHAPES = {
 	],
 	select: [{ ...UI, item: isString }],
 	activate: [{ ...UI, item: isString }],
+	range: [{ ...UI, from: isNumber, to: isNumber }],
 	action: [
 		{ ...UI, act: isString, value: optional(isString), mods: optional(isStrings), checked: optional(isBoolean) },
 	],

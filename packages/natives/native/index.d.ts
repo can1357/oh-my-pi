@@ -29,6 +29,15 @@ export declare class AudioPlayback {
   stop(): void
 }
 
+/** Reads the stdin console's input on a native thread until stopped. */
+export declare class ConsoleInputReader {
+  /**
+   * Stop reading. Input not yet read stays in the console for the next
+   * reader (another program after a handoff). Idempotent.
+   */
+  stop(): void
+}
+
 /** Persistent, serialized native desktop capture/input/accessibility session. */
 export declare class DesktopSession {
   constructor(options?: DesktopSessionOptions | undefined | null)
@@ -348,6 +357,12 @@ export declare class HighlightStream {
   get supported(): boolean
   /** Highlight the next chunk and advance parser state. */
   push(chunk: string): string
+  /**
+   * Highlight a provisional tail without consuming it. The next push still
+   * starts at the last committed line, even if the provisional line opened a
+   * string or comment.
+   */
+  preview(chunk: string): string
 }
 
 /** One accepted or dialed IPC connection. */
@@ -620,16 +635,16 @@ export declare class PhononTts {
 }
 
 /**
- * The output of one shell run that never reaches its own stdout, during and
- * after the run: the bytes crossing its pipeline pipes, and the files its
- * commands redirect their output into.
+ * Captured streams of a run or tracked background job, during and after
+ * execution.
  *
  * For `cargo build 2>&1 | tail -5`, stream 1 holds what `cargo` has written
  * so far while `tail` still holds it back; for `cargo build > build.log`,
  * stream 1 reads `build.log`. Create one per run and pass it as
- * [`ShellRunOptions::streams`]. Streams are numbered from 1 in the order the
- * run opened them; each keeps (a file: reads) its most recent 1 MiB, and a
- * run keeps its 4 newest finished pipes and its 8 newest files.
+ * [`ShellRunOptions::streams`]. Pipes and files are numbered from 1; stream 0
+ * is a tracked job's own output. Byte reads retain the newest 1 MiB; line
+ * reads of files can page back to the beginning. A run keeps its 4 newest
+ * finished pipes and its 8 newest files.
  */
 export declare class PipeStreams {
   constructor()
@@ -641,6 +656,10 @@ export declare class PipeStreams {
    * keeps.
    */
   read(id: number, from?: number | undefined | null): PipeStreamChunk | null
+  /** `list()` after indexing redirected files' new bytes. */
+  scan(): Promise<Array<PipeStreamInfo>>
+  /** Read complete lines by absolute line number. */
+  readLines(id: number, request: PipeStreamLineRequest): Promise<PipeStreamLines | null>
 }
 
 /**
@@ -837,6 +856,11 @@ export declare class RunTrace {
    * roundtrip.
    */
   present(options: ShellVizOptions): string
+  /**
+   * Render a finished run off the UI thread. Callers polling snapshots of a
+   * running command use `present` so a poll never waits behind this work.
+   */
+  presentAsync(options: ShellVizOptions): Promise<string>
 }
 
 /** Persistent embedded bash engine shell session. */
@@ -896,6 +920,31 @@ export declare class Shell {
    */
   heldProcesses(): Array<HeldProcess>
   /**
+   * Receives every tracked unit's settle and (when watched) output events,
+   * from any run of this shell and later sessions. The callback never keeps
+   * the process alive. `null` removes it.
+   */
+  onJobEvent(callback?: ((error: Error | null, event: ShellJobEvent) => void) | undefined | null): void
+  /**
+   * The settle of a tracked unit, kept until `releaseJob`; null while live or
+   * unknown. Sync, never waits for a running command.
+   */
+  jobExit(token: number): ShellJobExit | null
+  /**
+   * TERM, then KILL after 1 s, to the unit's whole tree, `nohup` included.
+   * False when unknown or already settled. Works during another run.
+   */
+  cancelJob(token: number): boolean
+  /**
+   * Stop observing the unit (a live one keeps running) and free its tombstone
+   * and streams.
+   */
+  releaseJob(token: number): void
+  /** The unit's streams (0 = its own output); null when unknown or released. */
+  jobStreams(token: number): PipeStreams | null
+  /** Turn throttled `output` events for the unit on or off. */
+  watchJobOutput(token: number, on: boolean): void
+  /**
    * Pids of the still-alive processes spawned by this session's in-flight
    * `run`, in spawn order: foreground commands, pipeline stages, and `&`
    * jobs started by that run. Builtins run in-process and never appear.
@@ -907,12 +956,37 @@ export declare class Shell {
 }
 
 /**
+ * A run's deadline the host can suspend while the run waits on the user.
+ *
+ * Paused time (a tool command waiting on a verdict) does not count, and a
+ * resume continues with the time that was left. Pass it as
+ * [`ShellRunOptions::deadline`]; pauses nest.
+ */
+export declare class ShellDeadline {
+  /** A deadline `timeout_ms` from now. */
+  constructor(timeoutMs: number)
+  /** Stop the clock until the matching `resume()`. */
+  pause(): void
+  /**
+   * End one `pause()`; the last one restarts the clock with the time that was
+   * left.
+   */
+  resume(): void
+  /** Milliseconds left before the deadline elapses; `null` while paused. */
+  remainingMs(): number | null
+}
+
+/**
  * Persisted native visualization, restored once rather than reparsed on each
  * frame.
  */
 export declare class ShellVisualization {
   constructor(snapshot: string)
+  /** Decode a persisted trace without blocking the UI thread. */
+  static restore(snapshot: string): Promise<ShellVisualization>
   present(options: ShellVizOptions): string
+  /** Reduce and render the stored trace off the UI thread. */
+  presentAsync(options: ShellVizOptions): Promise<string>
 }
 
 /** One word-completion engine running on its own thread. */
@@ -962,39 +1036,52 @@ export declare class TextPredictor {
   persist(): Promise<void>
 }
 
+export declare class TouchBroker {
+  static listen(endpoint: string, token: string, onLivenessChange: () => void): Promise<TouchBroker>
+  get active(): boolean
+  stopIfIdle(): boolean
+  stopAccepting(): void
+  close(): Promise<void>
+}
+
+/** Authenticated owner of routes whose writers report to this process. */
+export declare class TouchOwner {
+  /**
+   * Connect to a local broker and complete the versioned hello before
+   * exposing the session.
+   */
+  static connect(endpoint: string, token: string): Promise<TouchOwner>
+  get closed(): boolean
+  /** Reserve one route for a step; the returned opaque ID goes to its writers. */
+  open(step: string): Promise<string>
+  revoke(id: string): void
+  close(): void
+}
+
 /**
- * Dedicated, cancellable terminal writer.
- *
- * The destination must be a TTY (reopened independently when possible, else
- * duplicated) on unix or a console on Windows; pipes and files are
- * deliberately rejected.
+ * Tracks pre-write touches and committed splices for an eval cell. `flush()`
+ * (a mid-cell sync) or `close()` (the cell's end) returns eligible changes,
+ * as `ShellFilesystem.onFileChange` reports a command's changes. Only small
+ * non-ignored host text files inside a destination Git worktree qualify;
+ * new and unindexed files are eligible.
  */
-export declare class TtyWriter {
+export declare class TouchSession {
+  /** Registers the eval collector for a daemon-assigned touch route. */
+  static open(id: string, privacy?: FileChangePrivacy | undefined | null): TouchSession
+  /** Snapshot a path before a host-side write, without registering a route. */
+  static snapshot(path: string, privacy?: FileChangePrivacy | undefined | null): Promise<TouchSession>
   /**
-   * Start a writer on its own handle to the terminal. onDrain runs when the
-   * pending bound crosses from above drainThreshold to at/below it, and on
-   * fatal writes even below the threshold. It does not retain the event loop.
+   * Snapshot one write independently, sharing this cell's destination
+   * worktree and privacy policy without draining its pending changes.
    */
-  constructor(fd: number, drainThreshold: number, onDrain: () => void)
+  beforeWrite(path: string): Promise<TouchSession>
   /**
-   * Copy UTF-16 into pooled storage without UTF-8 sizing or transcoding on
-   * JS's thread. Returns a conservative pending UTF-8 byte upper bound.
+   * Returns tracked changes so far without closing the route. A path
+   * reported again is snapshotted afresh.
    */
-  write(data: string): number
-  /** Conservative UTF-8 bytes not yet written (tightened by the worker). */
-  pending(): number
-  /** True after a terminal write failed; all pending output is dropped. */
-  get dead(): boolean
-  /** Wait for queued output until the deadline. False on timeout or failure. */
-  flushSync(timeoutMs: number): boolean
-  /**
-   * Drain until the deadline, then cancel and join. Nothing is written after
-   * return, except one chunk whose write could not be aborted (a Windows
-   * console refusing to, a blocking duplicate on unix). Already
-   * queued JS callbacks may still run; callers must ignore callbacks from a
-   * stopped writer.
-   */
-  stop(flushTimeoutMs: number): void
+  flush(): Promise<Array<ShellFileChange>>
+  /** Unregisters the route and returns tracked changes since the last flush. */
+  close(): Promise<Array<ShellFileChange>>
 }
 
 /** In-process Git repository handle. */
@@ -1061,6 +1148,8 @@ export declare class VcsGitRepo {
   logSubjects(count: number, signal?: unknown | undefined | null): Promise<Array<string>>
   /** Recent one-line commits. */
   logOnelines(count: number, signal?: unknown | undefined | null): Promise<Array<string>>
+  /** Structured commit log with optional range, path, and grep filters. */
+  logCommits(options: VcsLogOptions, signal?: unknown | undefined | null): Promise<Array<VcsLogEntry>>
   /** Commits in a range. */
   revListRange(base: string, head: string, signal?: unknown | undefined | null): Promise<Array<string>>
   /** Best common ancestor of two revisions. */
@@ -1077,6 +1166,18 @@ export declare class VcsGitRepo {
   submodulePaths(signal?: unknown | undefined | null): Promise<Array<string>>
   /** Read blob bytes. */
   showBlob(spec: string, maxBytes?: number | undefined | null, signal?: unknown | undefined | null): Promise<VcsShowResult>
+  /** Inspect a single entry in the tree at `rev` without reading blob bytes. */
+  treeEntryInfo(rev: string, path: string, signal?: unknown | undefined | null): Promise<VcsTreeEntryInfo | undefined | null>
+  /**
+   * List immediate children of a directory inside the tree at `rev`, sorted
+   * by name.
+   */
+  readTreeDir(rev: string, dirPath: string, signal?: unknown | undefined | null): Promise<Array<VcsTreeDirEntry>>
+  /**
+   * Read a blob or symlink target inside the tree at `rev`, optionally capped
+   * at `maxBytes`.
+   */
+  readTreeBlob(rev: string, path: string, maxBytes?: number | undefined | null, signal?: unknown | undefined | null): Promise<VcsShowResult>
   /** Write bytes as a blob and return its full object id. */
   writeBlob(data: Uint8Array, signal?: unknown | undefined | null): Promise<string>
   /**
@@ -1327,9 +1428,10 @@ export interface ApplicationQuery {
  *
  * Accepts HDIFFSF20 patches, zstd-compressed or uncompressed; `outPath` is
  * created or truncated. Resolves to the result's size in bytes. Rejects on I/O
- * failure, a damaged or unsupported patch, or a patch made for other old data.
+ * failure, a damaged or unsupported patch, a patch made for other old data, or
+ * one whose result would not be `expectedSize` bytes (checked before writing).
  */
-export declare function applyBinaryPatch(oldPath: string, patchPath: string, outPath: string): Promise<number>
+export declare function applyBinaryPatch(oldPath: string, patchPath: string, outPath: string, expectedSize: number): Promise<number>
 
 export interface ApprovalAndClause {
   text: string
@@ -1738,6 +1840,45 @@ export interface CaptureRegion {
   height: number
 }
 
+/**
+ * Chrome's device id for preference authenticators
+ * (`services/preferences/tracked/device_id_*.cc`).
+ *
+ * The `IOPlatformUUID` on macOS, the machine SID on Windows; empty on Linux,
+ * where Chrome has none, and when the lookup fails, as in Chrome.
+ */
+export declare function chromiumDeviceId(): string
+
+/**
+ * Asks every running instance of the browser at `executable` to quit the way
+ * its own Exit does; returns how many instances it reached.
+ *
+ * Instances are its processes without `--type=`. Exiting saves every window
+ * for session restore first, and "Leave site?" prompts can still hold the
+ * browser open. Windows gets Chrome's `IDC_EXIT` command: `WM_CLOSE` would
+ * close windows one by one as the user would, dropping all but the last from
+ * the session. macOS gets a quit Apple event, Linux SIGTERM.
+ */
+export declare function chromiumExit(executable: string, binaryName: string): number
+
+/** A running process of a Chromium browser. */
+export interface ChromiumProcess {
+  pid: number
+  /** Full command line; empty when unreadable. */
+  command: string
+}
+
+/**
+ * The caller's processes of the browser installed at `executable`, with
+ * their command lines; `binary_name` names the browser's own image (Linux).
+ *
+ * Windows matches processes in the caller's session whose image is
+ * `executable` (compared case-insensitively), macOS those whose image lies in
+ * its app bundle (helpers included), Linux those whose image is the browser
+ * rather than its launcher, and those whose command line names `executable`.
+ */
+export declare function chromiumProcesses(executable: string, binaryName: string): Array<ChromiumProcess>
+
 /** Clipboard image payload encoded as PNG bytes. */
 export interface ClipboardImage {
   /** PNG-encoded image bytes. */
@@ -1755,6 +1896,19 @@ export interface ClipboardImage {
  * the host calls this from its exit handler.
  */
 export declare function closeDesktopEventTaps(): void
+
+/**
+ * One batch of console input: the text typed or pasted, and the window size
+ * when the batch resized the console.
+ */
+export interface ConsoleInputChunk {
+  /** Characters the batch typed, in order; empty for a resize alone. */
+  text: string
+  /** The console window's new column count; absent unless it resized. */
+  columns?: number
+  /** The console window's new row count; absent unless it resized. */
+  rows?: number
+}
 
 /** A context line (before or after a match). */
 export interface ContextLine {
@@ -1849,7 +2003,11 @@ export interface DesktopCapabilities {
   capturePermission: string
   inputPermission: string
   axPermission: string
-  displayCount: number
+  /**
+   * Displays capture and coordinate input can use; absent while the backend
+   * cannot tell yet: Wayland learns its monitor from the first capture.
+   */
+  displayCount?: number
   /**
    * The session is locked, or on Windows disconnected or on a secure
    * desktop. Linux reports `false`.
@@ -1935,6 +2093,13 @@ export interface DesktopDragResult {
    * [`DesktopFocusReturn`].
    */
   focusReturn?: DesktopFocusReturn
+  /**
+   * What the drag found about its outcome that it does not show by itself:
+   * on macOS, the value a web slider with no thumb position reads after the
+   * drag or after a press on its track at the path's end, and the
+   * straight-line value under the path's end when the two differ.
+   */
+  note?: string
 }
 
 /**
@@ -2300,6 +2465,12 @@ export declare function editAutoGeneratedMessage(absolutePath: string, displayPa
 /** Tool description markdown for `mode`. */
 export declare function editDescription(mode: string): string
 
+/**
+ * Render a numbered diff on the blocking pool, or `null` if it exceeds the
+ * line edit budget.
+ */
+export declare function editDiffPreview(oldText: string, newText: string, path: string, maxEdits: number): Promise<EditDiffResult | null>
+
 /** Numbered unified diff plus the first changed line. */
 export interface EditDiffResult {
   diff: string
@@ -2588,7 +2759,7 @@ export declare function executeShell(options: ShellExecuteOptions, onChunk?: ((e
 /** Expand Windows 8.3 components without resolving symlinks or junctions. */
 export declare function expandWindowsLongPath(path: string): string
 
-/** Locate `*** Edit File: path` payloads the model emitted as plain text. */
+/** Locate `@@:open path` payloads the model emitted as plain text. */
 export declare function extractInlineSloppyRegions(text: string): Array<InlineSloppyRegion>
 
 /**
@@ -2609,6 +2780,19 @@ export interface ExtractSegmentsResult {
   after: string
   /** Visible width of the `after` segment. */
   afterWidth: number
+}
+
+/**
+ * Host storage excluded from automatic shell and eval snapshots, including
+ * relocated session files.
+ */
+export interface FileChangePrivacy {
+  /** Private state directories, except for strictly nested work roots. */
+  stateRoots: Array<string>
+  /** Managed work directories which may live inside private state or a cache. */
+  workRoots: Array<string>
+  /** Always private, including descendants. Overrides a work root. */
+  privatePaths: Array<string>
 }
 
 /** Resolved filesystem entry kind for glob filters and match metadata. */
@@ -2948,6 +3132,13 @@ export declare function hashlineStripPrefixes(lines: Array<string>): Array<strin
 export declare function hasMatch(content: string | Uint8Array, pattern: string | Uint8Array, ignoreCase?: boolean | undefined | null, multiline?: boolean | undefined | null): boolean
 
 /**
+ * Whether the embedded shell traces external writes through Linux
+ * `seccomp_unotify`, requiring no `PYTHONPATH`/`NODE_OPTIONS`/`BUN_OPTIONS`
+ * hook injection for bash runs.
+ */
+export declare function hasSeccompTracking(): boolean
+
+/**
  * How `path` is held by this process: open through another descriptor and
  * locked. `null` when it is not, and always outside Linux.
  *
@@ -2975,6 +3166,8 @@ export interface HeldProcess {
    * does not mask `SIGHUP`, so this is how such a process is told apart.
    */
   detached: boolean
+  /** Token of the tracked unit this process belongs to. */
+  job?: number
 }
 
 /**
@@ -3091,6 +3284,9 @@ export interface IpcListenOptions {
    */
   maxFrameBytes?: number
 }
+
+/** Shared credential basename policy for host change tracking and jfind. */
+export declare function isCredentialFileName(name: string): boolean
 
 /** Kind enum of the backend selected by default for this build target. */
 export declare function isoBackend(): IsoBackendKind
@@ -3225,20 +3421,9 @@ export declare enum KeyEventType {
  * signalled.
  *
  * One process-table snapshot, the ppid walk plus every group/session a
- * member leads, then SIGCONT the stopped ones. With `spareHangupIgnoring`,
- * members ignoring SIGHUP and everything descended (ppid chain) from them
- * are left alone. Windows kills each pid's tree.
+ * member leads, then SIGCONT the stopped ones. Windows kills each pid's tree.
  */
-export declare function killProcessFamily(pids: Array<number>, options?: KillProcessFamilyOptions | undefined | null): number
-
-/** Options for [`kill_process_family`]. */
-export interface KillProcessFamilyOptions {
-  /**
-   * Leave members ignoring SIGHUP (`nohup`) and everything descended from
-   * them alive.
-   */
-  spareHangupIgnoring?: boolean
-}
+export declare function killProcessFamily(pids: Array<number>): number
 
 /**
  * Matches of one [`LineMatcher::match_lines`] call, column-wise.
@@ -3627,6 +3812,12 @@ export interface OpenedApplication {
   running: boolean
   pid?: number
   window?: DesktopWindow
+  /**
+   * On macOS, the application that was in front when an open without
+   * `activate` or `reveal` started, when the opened application is in
+   * front instead once the open returns; absent otherwise.
+   */
+  inFrontOf?: Application
 }
 
 /** Check syntax through the shared parse cache without constructing a summary. */
@@ -3751,8 +3942,12 @@ export interface PipeStreamChunk {
 
 /** A tapped pipe or redirected file of a run. */
 export interface PipeStreamInfo {
-  /** Stream number, from 1. */
+  /**
+   * Stream number: 0 = a job's own stdout+stderr, then pipes and redirected
+   * files from 1.
+   */
   id: number
+  kind: 'output' | 'pipe' | 'file'
   /**
    * Source text of the stage writing into the pipe, or of the command whose
    * redirection opened the file.
@@ -3764,14 +3959,12 @@ export interface PipeStreamInfo {
    */
   consumer: string
   /**
-   * Bytes written so far, including those no longer retained; a file's
-   * size now.
+   * Bytes written so far, including those no longer retained. A file opened
+   * for append excludes the bytes that predate the tap.
    */
   total: number
   /** Whether bytes may still arrive; for a file, whether the run goes on. */
   open: boolean
-  /** The stream is a file a command redirected its output into. */
-  file: boolean
   /**
    * Run-trace node key (`unit:0:node`) of the stage writing into the pipe,
    * or of the command whose redirection opened the file. Absent when the
@@ -3784,6 +3977,49 @@ export interface PipeStreamInfo {
    * unreadable).
    */
   modified: number
+  /**
+   * Complete LF-terminated lines so far (absolute; for a file, as of the last
+   * scan).
+   */
+  lines: number
+  /** Bytes after the last LF are pending. */
+  partial: boolean
+  /** Smallest line number still readable (≥ 1). */
+  firstKeptLine: number
+  /** A NUL byte was seen; no lines are read. */
+  binary: boolean
+  /** The file was truncated or replaced; its continuation is this stream. */
+  replacedBy?: number
+}
+
+/** A range of complete lines to read from a stream. */
+export interface PipeStreamLineRequest {
+  /** First wanted absolute line number (≥ 1). */
+  from: number
+  max: number
+  /**
+   * Return the newest `max` complete lines numbered ≥ `from` instead of the
+   * first.
+   */
+  newest?: boolean
+  /** Per-line byte cut; default 4096. */
+  maxLineBytes?: number
+}
+
+/** Complete lines retained in a stream at read time. */
+export interface PipeStreamLines {
+  id: number
+  /** Absolute number of `lines[0]` (meaningful when `lines` is non-empty). */
+  from: number
+  lines: Array<string>
+  /** Absolute numbers of lines cut at `maxLineBytes`. */
+  clipped: Array<number>
+  firstKeptLine: number
+  /** Watermark (`PipeStreamInfo.lines`) at read time. */
+  total: number
+  partial: boolean
+  open: boolean
+  binary: boolean
 }
 
 export interface PointerOptions {
@@ -4236,10 +4472,13 @@ export interface ReplayPlan {
 }
 
 /**
- * Select one installed face covering every supplied printable character. The
- * caller supplies distinct scalars, without synthetic markers or controls.
+ * Select one installed face covering every supplied printable character.
+ *
+ * Runs on a worker: the first call reads every installed face's `cmap` and
+ * parses covering faces' outlines. The caller supplies distinct scalars,
+ * without synthetic markers or controls.
  */
-export declare function resolveSnapcompactFont(chars: string): number | null
+export declare function resolveSnapcompactFont(chars: string): Promise<number | null>
 
 /**
  * Put back a stdin console mode `enableConsoleVtInput` returned. False when
@@ -4312,6 +4551,19 @@ export interface SearchResult {
 }
 
 export declare function setHangulCompatJamoWidthOverride(value: number): void
+
+/**
+ * The kind of work a command did through the shell's filesystem, least to
+ * most consequential, as `onAccess` receives it.
+ */
+export declare enum ShellAccess {
+  /** Read a file's content or listed a directory. */
+  Read = 'read',
+  /** Created, wrote, renamed or removed an entry. */
+  Write = 'write',
+  /** Ran a program outside the process. */
+  Execute = 'execute',
+}
 
 /**
  * The commands the embedded shell adds to bash's own builtins, sorted.
@@ -4412,14 +4664,28 @@ export interface ShellFilesystem {
    * injected filesystem and receives every path, host paths included.
    */
   nativeLocalPaths?: boolean
+  /** Host-private files and state directories excluded from change reports. */
+  changePrivacy?: FileChangePrivacy
   /**
    * Called for each host text file a command changed itself: a builtin's
    * write, rename or removal (`sed -i`, `cp`, `mv`, `rm`, `tee`) and the
-   * target of a redirection, once the command is done with it. Only files
-   * git would track are reported (in a work tree, not ignored), at most
-   * 4 MiB each; what a spawned program writes on its own is not.
+   * target of a redirection, once the command is done with it. Eligible
+   * non-ignored host text files in Git worktrees are reported, at most
+   * 4 MiB each. Spawned programs report writes through Linux syscall
+   * tracking or the shared daemon route (`PI_TOUCH_SOCK`, `PI_TOUCH_ID`)
+   * exposed to interpreter hooks and cooperative commands such as ovnfs.
    */
   onFileChange?: (error: Error | null, change: ShellFileChange) => void
+  /**
+   * Called each time the run's work escalates: first `read` (a file read
+   * or a directory listed), then `write` (an entry created, written,
+   * renamed or removed), then `execute` (a program launched outside the
+   * process), each at most once and only upward: a run that writes
+   * before it reads reports `write` alone. Every path counts, host or
+   * URL, tracked by git or not; devices, FIFOs and sockets (`/dev/null`,
+   * a pipe) do not.
+   */
+  onAccess?: (error: Error | null, access: ShellAccess) => void
 }
 
 /** Permissions probed by an `access` request. */
@@ -4721,6 +4987,40 @@ export interface ShellFsStatFs {
   nameMax?: number | bigint
 }
 
+/** A unit settled or the line watermark of a watched stream changed. */
+export interface ShellJobEvent {
+  token: number
+  kind: 'settled' | 'output'
+  /** kind 'settled'. */
+  exit?: ShellJobExit
+  /** kind 'settled': live child units, to publish before settling the parent. */
+  children?: Array<ShellJobInfo>
+  /** kind 'output'. */
+  stream?: number
+  lines?: number
+  modified?: number
+}
+
+/** The terminal state of a tracked unit. */
+export interface ShellJobExit {
+  kind: 'exited' | 'signaled' | 'cancelled' | 'lost'
+  status?: number
+  signal?: string
+  endedAt: number
+}
+
+/** One background unit still live at its parent's boundary. */
+export interface ShellJobInfo {
+  token: number
+  parent?: number
+  command: string
+  pid?: number
+  number?: number
+  detached: boolean
+  /** ms since the UNIX epoch. */
+  startedAt: number
+}
+
 /** Options for configuring a persistent shell session. */
 export interface ShellOptions {
   /** Environment variables to apply once per session. */
@@ -4756,6 +5056,11 @@ export interface ShellRunOptions {
   env?: Record<string, string>
   /** Timeout in milliseconds before cancelling the command. */
   timeoutMs?: number
+  /**
+   * A deadline the host may pause while the run waits on the user; used in
+   * place of `timeout_ms` when given.
+   */
+  deadline?: ShellDeadline
   /** Abort signal for cancelling the operation. */
   signal?: unknown
   /**
@@ -4778,6 +5083,16 @@ export interface ShellRunOptions {
   streams?: PipeStreams
   /** Folds the run's engine events into a live model of the command. */
   trace?: RunTrace
+  /**
+   * Track background units (`cmd &`) this run leaves: capture their output,
+   * report them in `ShellRunResult.jobs`, settle them through `onJobEvent`.
+   */
+  observeJobs?: boolean
+  /**
+   * With `observeJobs`: most simultaneously-live tracked units this run may
+   * create (nested included); one more fails in the shell with status 1.
+   */
+  jobLimit?: number
 }
 
 /** Result of running a shell command. */
@@ -4812,6 +5127,18 @@ export interface ShellRunResult {
    * with it off.
    */
   errexit: boolean
+  /**
+   * The output callback stopped receiving output before the command's
+   * output ended: a forward stalled past the per-chunk deadline or the
+   * callback failed, and later output was discarded so the child could not
+   * wedge. The exit status is still the command's own.
+   */
+  outputIncomplete: boolean
+  /**
+   * With `observeJobs`: tracked units still live at the run's end. Empty
+   * otherwise.
+   */
+  jobs: Array<ShellJobInfo>
 }
 
 /** The application's speech synthesizer, injected into a shell run. */
@@ -4900,6 +5227,8 @@ export interface ShellVizOptions {
   speed: number
   selectedNode?: string
   expandedNodes: Array<string>
+  /** The caller supplies live output separately. */
+  omitOutput?: boolean
   /**
    * The script is a command still streaming in, not yet run: its
    * unfinished end is drawn as it will most likely continue.
@@ -4997,6 +5326,16 @@ export interface SpellingRange {
   /** UTF-16 length of the misspelled span. */
   length: number
 }
+
+/**
+ * Start reading the stdin console's input in batches, `callback` hearing each.
+ *
+ * Call after `enableConsoleVtInput`: without VT input the console reports
+ * keys without the sequences a terminal sends. `null` when stdin is not a
+ * console, and always off Windows; stop the reader before anything else reads
+ * stdin.
+ */
+export declare function startConsoleInputReader(callback: (err: null | Error, chunk: ConsoleInputChunk) => void): ConsoleInputReader | null
 
 /**
  * Unified-diff hunks with jsdiff
@@ -5509,6 +5848,20 @@ export interface VcsDiffOptions {
    * (a `u32` field would wrap it); values beyond `usize` saturate.
    */
   maxBytes?: number
+  /**
+   * Pre-render input blob memory guard in bytes on the in-process `gix`
+   * renderer (`rendered_so_far + old_blob + new_blob` when `skipLargeFiles`
+   * is false; per-file `old_blob + new_blob` when `skipLargeFiles` is true).
+   * Ignored on reftable repos, where `git diff` runs in a subprocess and
+   * `maxBytes` caps captured stdout.
+   */
+  maxInputBytes?: number
+  /**
+   * When `true`, individual files whose input blobs exceed `maxInputBytes`
+   * emit a skip notice instead of failing the diff (in-process `gix`
+   * renderer only).
+   */
+  skipLargeFiles?: boolean
 }
 
 /** Discover the repository owning a directory. */
@@ -5524,7 +5877,18 @@ export declare function vcsDiscoverForDisplay(dir: string): VcsRepo | null
 export declare function vcsGitClone(url: string, target: string, options: VcsCloneOptions, signal?: unknown | undefined | null): Promise<void>
 
 /** Discover the Git checkout containing a directory. */
-export declare function vcsGitDiscover(dir: string): VcsGitRepo | null
+export declare function vcsGitDiscover(dir: string, options?: VcsGitDiscoverOptions | undefined | null): VcsGitRepo | null
+
+/** Git discovery options. */
+export interface VcsGitDiscoverOptions {
+  /**
+   * Stop at a git directory (a bare repository, or a `.git` directory) the
+   * walk reaches, as git does, instead of climbing to an enclosing checkout.
+   * The repository found that way has no work tree: use it only for
+   * operations that need none, such as `worktreeAdd`.
+   */
+  gitDirs?: boolean
+}
 
 /** Discover Git metadata without opening the repository. */
 export declare function vcsGitRepoInfo(dir: string): VcsGitRepoInfo | null
@@ -5577,11 +5941,36 @@ export interface VcsLinkedWorktree {
   primaryRoot: string
 }
 
+/** Commit log entry. */
+export interface VcsLogEntry {
+  sha: string
+  shortSha: string
+  authorName: string
+  date: string
+  subject: string
+}
+
+/** Commit log query options. */
+export interface VcsLogOptions {
+  rev?: string
+  base?: string
+  path?: string
+  grep?: string
+  limit?: number
+}
+
 /** Per-file line counts. */
 export interface VcsNumstatEntry {
   path: string
+  /** `undefined` for binary or skipped files. */
   added?: number
+  /** `undefined` for binary or skipped files. */
   removed?: number
+  /**
+   * Not counted because its input exceeded `maxInputBytes` with
+   * `skipLargeFiles`.
+   */
+  skipped: boolean
 }
 
 /** Push options. */
@@ -5627,6 +6016,12 @@ export interface VcsStatusSummary {
   untracked: number
 }
 
+/** Immediate child entry of a git tree directory. */
+export interface VcsTreeDirEntry {
+  name: string
+  kind: VcsTreeNodeKind
+}
+
 /** One blob or symlink of a tree listing. */
 export interface VcsTreeEntry {
   path: string
@@ -5635,6 +6030,20 @@ export interface VcsTreeEntry {
    * `120000`.
    */
   mode: string
+}
+
+/** Metadata for a single entry inside a git tree. */
+export interface VcsTreeEntryInfo {
+  kind: VcsTreeNodeKind
+  size: number
+}
+
+/** Entry kind inside a git tree. */
+export declare enum VcsTreeNodeKind {
+  Blob = 'blob',
+  Tree = 'tree',
+  Symlink = 'symlink',
+  Submodule = 'submodule',
 }
 
 /** Validate hunk selections. */

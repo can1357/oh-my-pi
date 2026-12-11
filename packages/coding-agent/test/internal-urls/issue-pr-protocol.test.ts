@@ -579,7 +579,7 @@ describe("issue:// / pr:// listing", () => {
 
 		const args = spy.mock.calls[0]?.[1] as string[];
 		expect(args).toEqual(expect.arrayContaining(["--state", "merged"]));
-		expect(args).toEqual(expect.arrayContaining(["--limit", "5"]));
+		expect(args).toEqual(expect.arrayContaining(["--limit", "6"]));
 		expect(args).toEqual(expect.arrayContaining(["--author", "alice"]));
 		expect(args).toEqual(expect.arrayContaining(["--label", "bug"]));
 	});
@@ -593,6 +593,44 @@ describe("issue:// / pr:// listing", () => {
 		);
 		await expect(router.resolve("pr://owner/example?limit=abc")).rejects.toThrow(/Invalid pr:\/\/ list limit 'abc'/);
 		expect(spy).not.toHaveBeenCalled();
+	});
+
+	it("rejects page/offset instead of returning the first page again (regression #17536)", async () => {
+		const spy = vi.spyOn(github, "json").mockResolvedValue([] as never);
+
+		const router = InternalUrlRouter.instance();
+		await expect(router.resolve("pr://owner/example?limit=100&page=2")).rejects.toThrow(
+			/Unsupported pr:\/\/ list parameter 'page'.*do not paginate/,
+		);
+		await expect(router.resolve("issue://owner/example?offset=100")).rejects.toThrow(
+			/Unsupported issue:\/\/ list parameter 'offset'/,
+		);
+		expect(spy).not.toHaveBeenCalled();
+	});
+
+	it("says the list is truncated only when more matches exist than the limit", async () => {
+		const item = (number: number) => ({
+			number,
+			title: `PR ${number}`,
+			state: "OPEN",
+			author: { login: "alice" },
+			labels: [],
+			createdAt: "2026-04-01T08:00:00Z",
+			updatedAt: "2026-04-01T09:00:00Z",
+			url: `https://github.com/owner/example/pull/${number}`,
+		});
+		const spy = vi.spyOn(github, "json").mockResolvedValueOnce([item(1), item(2), item(3)] as never);
+
+		const router = InternalUrlRouter.instance();
+		const truncated = await router.resolve("pr://owner/example?limit=2");
+		expect(truncated.content).toContain("pr://owner/example/2");
+		expect(truncated.content).not.toContain("pr://owner/example/3");
+		expect(truncated.content).toContain("More than 2 matches; list truncated.");
+
+		spy.mockResolvedValueOnce([item(1), item(2)] as never);
+		const complete = await router.resolve("pr://owner/example?limit=2");
+		expect(complete.content).toContain("pr://owner/example/2");
+		expect(complete.content).not.toContain("truncated");
 	});
 
 	it("treats `diff` as a repository name in repo-scoped listing URLs", async () => {
@@ -615,5 +653,36 @@ describe("issue:// / pr:// listing", () => {
 		vi.spyOn(github, "text").mockRejectedValue(new Error("not a git repository"));
 		const router = InternalUrlRouter.instance();
 		await expect(router.resolve("issue://")).rejects.toThrow(/could not resolve a default repo/);
+	});
+});
+
+describe("GitHub URLs without a repository", () => {
+	it.each([
+		["issue://", "# Issues in owner/example"],
+		["issue://42?comments=0", "Issue from the child checkout"],
+		["pr://77?comments=0", "Pull request from the child checkout"],
+		["pr://77/diff", "Pull Request Diff: owner/example#77"],
+	])("resolves %s in the session's active child checkout", async (url, expected) => {
+		const repoDir = path.join(tempDir, "repo");
+		vi.spyOn(github, "text").mockImplementation(async (cwd, args) => {
+			if (args[0] === "repo" && cwd === repoDir) return "https://github.com/owner/example";
+			if (args[0] === "pr" && args[1] === "diff" && args.includes("owner/example")) {
+				return makePrDiff([{ name: "child.ts", adds: 1 }]);
+			}
+			throw new Error("not a git repository");
+		});
+		vi.spyOn(github, "json").mockImplementation(async (_cwd, args) => {
+			if (!args.includes("owner/example")) throw new Error("not a git repository");
+			if (args[1] === "list") return [] as never;
+			if (args[0] === "issue") return issuePayload(42, "Issue from the child checkout") as never;
+			return {
+				...prPayload(77, "Pull request from the child checkout"),
+				baseRefOid: "base-a",
+				headRefOid: "head-a",
+			} as never;
+		});
+
+		const result = await InternalUrlRouter.instance().resolve(url, { cwd: tempDir, activeRepoRoot: repoDir });
+		expect(result.content).toContain(expected);
 	});
 });

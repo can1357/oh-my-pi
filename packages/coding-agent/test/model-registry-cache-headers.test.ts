@@ -9,7 +9,7 @@ import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { modelHeader, offlineFetch, providerIds, useRegistryFixture, writeProviders } from "./helpers/t-model-3";
 
 describe("startup model cache header restoration (#5780)", () => {
-	const fx = useRegistryFixture("@pi-test-cache-headers-");
+	const fx = useRegistryFixture("pi-test-cache-headers-");
 	const open = (modelsPath: string, fetch: FetchImpl = offlineFetch, cacheDbPath?: string) =>
 		new ModelRegistry(fx.auth, modelsPath, { fetch, cacheDbPath });
 	const bearer = (registry: ModelRegistry) => modelHeader(registry, "probe", "probe-model", "Authorization");

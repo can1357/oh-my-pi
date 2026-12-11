@@ -1,4 +1,3 @@
-import { beamState } from "./helpers/Umnemopi1";
 import type { Database } from "bun:sqlite";
 import { afterEach, describe, expect, it } from "bun:test";
 import {
@@ -13,19 +12,28 @@ import {
 	sleep,
 	sleepAllSessions,
 } from "@oh-my-pi/pi-mnemopi/core/beam/consolidate";
+import { recall } from "@oh-my-pi/pi-mnemopi/core/beam/recall";
 import type { BeamMemoryState } from "@oh-my-pi/pi-mnemopi/core/beam/types";
 import { REGEX_EXTRACTION_MAX_INPUT_CHARS } from "@oh-my-pi/pi-mnemopi/core/entities";
 import { closeQuietly } from "@oh-my-pi/pi-mnemopi/db";
+import { beamState } from "./helpers/Umnemopi1";
 
 function oldIso(hours = 20): string {
 	return new Date(Date.now() - hours * 60 * 60 * 1000).toISOString();
 }
 
-function insertWorking(db: Database, id: string, sessionId: string, content: string, source = "conversation"): void {
+function insertWorking(
+	db: Database,
+	id: string,
+	sessionId: string,
+	content: string,
+	source = "conversation",
+	memoryType = "unknown",
+): void {
 	db.run(
-		`INSERT INTO working_memory (id, content, source, timestamp, session_id, importance, veracity, scope, created_at)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		[id, content, source, oldIso(), sessionId, 0.7, "true", "session", oldIso()],
+		`INSERT INTO working_memory (id, content, source, timestamp, session_id, importance, veracity, scope, memory_type, created_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		[id, content, source, oldIso(), sessionId, 0.7, "true", "session", memoryType, oldIso()],
 	);
 }
 
@@ -115,42 +123,88 @@ describe("beam consolidation free functions", () => {
 		});
 		expect(getConsolidationLog(beam, 1)[0]?.items_consolidated).toBe(2);
 	});
-	it("sleep caps oversized episodes before extraction and embedding", () => {
-		const beam = trackedState();
-		beam.config.maxEpisodeChars = 512;
-		const transcript = "[role: user] progress output with noisy tool transcript ".repeat(40);
-		insertWorking(beam.db, "wm-big", "s1", transcript, "conversation");
 
-		const result = sleep(beam, false);
+	it("recalls sleep-consolidated transcript prose and commands verbatim (#19477)", async () => {
+		const beam = trackedState();
+		const source = "coding-agent-transcript";
+		const transcript = [
+			"[role: user]",
+			"Посмотри, что там пишут 🔐",
+			"[user:end]",
+			"[role: assistant]",
+			"Someone could be eavesdropping on you right now.",
+			"The fingerprint for the RSA key sent by the remote host is ...",
+			"grep -r -- 'foo in src and docs or tests' .",
+			"[assistant:end]",
+		].join("\n");
+		insertWorking(beam.db, "wm-transcript", "s1", transcript, source, "episode");
+
+		expect(sleep(beam)).toMatchObject({ status: "consolidated", method: "verbatim" });
+		const results = await recall(beam, "eavesdropping", 10, { includeWorking: false, queryEmbedding: null });
+		expect(results).toContainEqual(
+			expect.objectContaining({
+				tier: "episodic",
+				source: "sleep_consolidation",
+				content: `[${source}] ${transcript}`,
+			}),
+		);
+	});
+
+	it("compacts only explicitly typed fact lines in a mixed sleep episode", () => {
+		const beam = trackedState();
+		const source = "coding-agent-retain";
+		insertWorking(beam.db, "wm-fact", "s1", "TASK: backup working correctly", source, "fact");
+		expect(sleep(beam, true)).toMatchObject({ method: "aaak" });
+		const plain = "The run completed on Friday";
+		const multiline = "Check the server in staging:\n  printf '%s, %s' one two";
+		insertWorking(beam.db, "wm-plain", "s1", plain, source);
+		insertWorking(beam.db, "wm-multiline", "s1", multiline, source, "fact");
+
+		expect(sleep(beam)).toMatchObject({ method: "mixed", summaries_created: 1 });
+		const row = beam.db
+			.query<{ content: string }, []>("SELECT content FROM episodic_memory WHERE source = 'sleep_consolidation'")
+			.get();
+		expect(row?.content).toContain("TASK: backup OK");
+		expect(row?.content).toContain(plain);
+		expect(row?.content).toContain(multiline);
+		expect(getConsolidationLog(beam, 1)[0]?.summary_preview).toContain("(mixed)");
+	});
+
+	it.each([
+		["with marker", "\n[... sleep_consolidation episode truncated by maxEpisodeChars ...]"],
+		["without marker", ""],
+	] as const)("sleep caps oversized episodes without splitting Unicode (%s)", (_label, marker) => {
+		const beam = trackedState();
+		const source = "conversation";
+		const opening = "🔐 progress ";
+		const transcript = `${opening}🧪${"x".repeat(120)}`;
+		const expected = `[${source}] ${opening}${marker}`;
+		const maxChars = expected.length + 1; // The cut falls between the two code units of 🧪.
+		beam.config.maxEpisodeChars = maxChars;
+		insertWorking(beam.db, "wm-big", "s1", transcript, source);
+
+		expect(sleep(beam).status).toBe("consolidated");
 		const row = beam.db
 			.query(
-				`SELECT content, length(content) AS chars, json_extract(metadata_json, '$.truncated') AS truncated,
+				`SELECT content, json_extract(metadata_json, '$.truncated') AS truncated,
 				 json_extract(metadata_json, '$.original_chars') AS original_chars,
 				 json_extract(metadata_json, '$.max_chars') AS max_chars
 				 FROM episodic_memory WHERE source = 'sleep_consolidation'`,
 			)
-			.get() as {
-			content: string;
-			chars: number;
-			truncated: number;
-			original_chars: number;
-			max_chars: number;
-		} | null;
-
-		expect(result.status).toBe("consolidated");
-		expect(row).not.toBeNull();
-		expect(row?.chars).toBeLessThanOrEqual(512);
-		expect(row?.content.includes("sleep_consolidation episode truncated")).toBe(true);
-		expect(row?.truncated).toBe(1);
-		expect(row?.original_chars).toBeGreaterThan(512);
-		expect(row?.max_chars).toBe(512);
+			.get();
+		expect(row).toEqual({
+			content: expected,
+			truncated: 1,
+			original_chars: transcript.length,
+			max_chars: maxChars,
+		});
 	});
 
 	it("sleep consolidates embedText projections instead of raw working content", () => {
 		const beam = trackedState();
 		const raw =
-			"[role: user]\nI always prefer tabs\n[user:end]\n\n[role: assistant]\nthe parser never initializes\n[assistant:end]";
-		const clean = "I always prefer tabs\n\nthe parser never initializes";
+			"[role: user]\nI always prefer tabs, even in tests\n[user:end]\n\n[role: assistant]\nthe parser never initializes\n[assistant:end]";
+		const clean = "I always prefer tabs, even in tests\n\nthe parser never initializes";
 		beam.db.run(
 			`INSERT INTO working_memory
 			 (id, content, embed_text, source, timestamp, session_id, importance, veracity, scope, created_at)
@@ -164,8 +218,7 @@ describe("beam consolidation free functions", () => {
 		} | null;
 
 		expect(result.status).toBe("consolidated");
-		expect(row?.content).toContain("I always prefer tabs");
-		expect(row?.content).toContain("the parser never initializes");
+		expect(row?.content).toBe(`[coding-agent-transcript] ${clean}`);
 		expect(row?.content).not.toContain("[role:");
 		expect(row?.content).not.toContain(":end]");
 		expect(beam.db.query("SELECT rowid FROM fts_episodes WHERE fts_episodes MATCH ?").all("tabs")).toHaveLength(1);

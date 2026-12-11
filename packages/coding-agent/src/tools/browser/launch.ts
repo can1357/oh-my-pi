@@ -14,6 +14,7 @@ import {
 	withTimeout,
 } from "@oh-my-pi/pi-utils";
 import type * as BrowsersNs from "@oh-my-pi/pi-utils/browsers";
+import { chromeUserAgent } from "@oh-my-pi/pi-utils/headers";
 import type { BunFile } from "bun";
 import type {
 	Browser,
@@ -619,10 +620,7 @@ async function userAgentArgs(executablePath: string | undefined): Promise<string
 	if (!executablePath || isMicrosoftEdgeExecutable(executablePath)) return [];
 	const major = await chromiumMajorVersion(executablePath);
 	if (!major) return [];
-	const system = process.platform === "darwin" ? "Macintosh; Intel Mac OS X 10_15_7" : "Windows NT 10.0; Win64; x64";
-	return [
-		`--user-agent=Mozilla/5.0 (${system}) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${major}.0.0.0 Safari/537.36`,
-	];
+	return [`--user-agent=${chromeUserAgent(process.platform === "darwin" ? "macos" : "windows", major)}`];
 }
 
 /** Flatpak application id published by the Ungoogled Chromium project. */
@@ -1142,9 +1140,8 @@ function resolveHostBitness(): string {
 async function resolveUserAgentOverride(page: Page): Promise<UserAgentOverride> {
 	const rawUserAgent = await page.browser().userAgent();
 	let userAgent = rawUserAgent.replace("HeadlessChrome/", "Chrome/");
-	if (userAgent.includes("Linux") && !userAgent.includes("Android")) {
-		userAgent = userAgent.replace(/\(([^)]+)\)/, "(Windows NT 10.0; Win64; x64)");
-	}
+	const spoofsWindows = userAgent.includes("Linux") && !userAgent.includes("Android");
+	if (spoofsWindows) userAgent = userAgent.replace(/\(([^)]+)\)/, "(Windows NT 10.0; Win64; x64)");
 
 	const uaVersionMatch = userAgent.match(/Chrome\/([\d|.]+)/);
 	const browserVersionMatch = (await page.browser().version()).match(/\/([\d|.]+)/);
@@ -1156,15 +1153,19 @@ async function resolveUserAgentOverride(page: Page): Promise<UserAgentOverride> 
 	const isWindows = userAgent.includes("Windows");
 	const platform = isMac ? "MacIntel" : isAndroid ? "Android" : userAgent.includes("Linux") ? "Linux" : "Win32";
 	const platformFull = isMac ? "macOS" : isAndroid ? "Android" : userAgent.includes("Linux") ? "Linux" : "Windows";
+	// A spoofed Windows reports what Chrome on an x64 Windows 11 (24H2) does, not the host's arm
+	// architecture or the UA token's `10.0`: UA-CH platform versions are always `x.y.z`.
 	const platformVersion = isMac
 		? await resolveMacOsProductVersion()
 		: userAgent.includes("Android ")
 			? (userAgent.match(/Android ([^;]+)/)?.[1] ?? "")
-			: isWindows
-				? (userAgent.match(/Windows NT ([\d.]+)/)?.[1] ?? "")
-				: "";
-	const architecture = isAndroid ? "" : resolveHostArchitecture();
-	const bitness = isAndroid ? "" : resolveHostBitness();
+			: spoofsWindows
+				? "19.0.0"
+				: isWindows
+					? (userAgent.match(/Windows NT ([\d.]+)/)?.[1] ?? "")
+					: "";
+	const architecture = isAndroid ? "" : spoofsWindows ? "x86" : resolveHostArchitecture();
+	const bitness = isAndroid ? "" : spoofsWindows ? "64" : resolveHostBitness();
 	const model = isAndroid ? (userAgent.match(/Android.*?;\s([^)]+)/)?.[1] ?? "") : "";
 
 	const brandOrders = [
@@ -1212,11 +1213,10 @@ function wrapSession(session: CDPSession): PuppeteerCdpClient {
 }
 
 async function sendUserAgentOverride(client: PuppeteerCdpClient, override: UserAgentOverride): Promise<void> {
-	try {
-		await client.send("Network.enable");
-	} catch {}
+	// This command redirects to Emulation in CDP; it does not require subscribing to Network events.
 	try {
 		await client.send("Network.setUserAgentOverride", override as unknown as Record<string, unknown>);
+		return;
 	} catch (error) {
 		logger.debug("Failed to apply Network user agent override", {
 			error: error instanceof Error ? error.message : String(error),
@@ -1656,15 +1656,4 @@ export function systemChromiumCandidatesForTest(
 
 export async function chromiumExecutableProbeForTest(executablePath: string): Promise<boolean> {
 	return isChromiumExecutable(executablePath);
-}
-
-export function targetSupportsUserAgentOverrideForTest(target: Target): boolean {
-	return targetSupportsUserAgentOverride(target);
-}
-export async function configureUserAgentTargetsForTest(
-	browser: Browser,
-	state: { browserSession: CDPSession | null; override: UserAgentOverride },
-	targetTimeoutMs?: number,
-): Promise<void> {
-	await configureUserAgentTargets(browser, state, targetTimeoutMs);
 }

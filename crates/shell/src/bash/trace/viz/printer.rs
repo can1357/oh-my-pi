@@ -376,6 +376,29 @@ fn physical_rows(rows: Vec<Row>) -> Vec<Row> {
 	result
 }
 
+/// Each run of one setter binds anew (a command prefix per run, a function
+/// body per subshell): only the latest binding of each variable a setter
+/// assigns annotates it, in the place of its first. Watches are in setter
+/// order; an unlocated one names no setter and stays.
+fn latest_bindings(watches: &[Watch]) -> Vec<&Watch> {
+	let mut latest: Vec<&Watch> = Vec::with_capacity(watches.len());
+	let mut setters: HashMap<(NodeKey, &str, Option<&str>), usize> = HashMap::new();
+	for watch in watches {
+		let Some(node) = watch.node else {
+			latest.push(watch);
+			continue;
+		};
+		match setters.entry((node, watch.name.as_str(), watch.scope.as_deref())) {
+			Entry::Occupied(slot) => latest[*slot.get()] = watch,
+			Entry::Vacant(slot) => {
+				slot.insert(latest.len());
+				latest.push(watch);
+			},
+		}
+	}
+	latest
+}
+
 fn attach_annotations(
 	rows: &mut Vec<Row>,
 	watches: &[Watch],
@@ -383,7 +406,10 @@ fn attach_annotations(
 	analysis: &Analysis,
 ) {
 	let mut unlocated = Vec::new();
-	for watch in watches {
+	// Rows already noting a local without binding identity, by id: one note per
+	// row, however many of its locals lack one.
+	let mut noted: HashSet<String> = HashSet::new();
+	for watch in latest_bindings(watches) {
 		let Some(key) = watch.node else {
 			unlocated.push(watch.clone());
 			continue;
@@ -409,7 +435,9 @@ fn attach_annotations(
 					.scope_id
 					.as_deref()
 					.is_none_or(|s| s.contains("unknown"))
+				&& !noted.contains(&row.id)
 			{
+				noted.insert(row.id.clone());
 				row.detail
 					.get_or_insert_with(String::new)
 					.push_str("\nLocal binding identity unavailable; no function frame inferred.");
@@ -1147,7 +1175,7 @@ impl<S: VizSource> Printer<'_, S> {
 					prev_stderr = stage.pipe_stderr();
 					let mut prefix = link.to_owned();
 					if si == 0 && p.bang() {
-						prefix.push_str("not ");
+						prefix.push('!');
 					}
 					if si == 0 && p.time().is_some() {
 						prefix.push_str("timed ");
@@ -1166,7 +1194,7 @@ impl<S: VizSource> Printer<'_, S> {
 	fn pipeline(&self, p: Pipeline<'_>, c: &Context<'_>) -> Vec<Segment> {
 		let mut out = Vec::new();
 		if p.bang() {
-			out.push(self.segment(c, p.id(), p.span(), "not ", "kw", false));
+			out.push(self.segment(c, p.id(), p.span(), "!", "op", false));
 		}
 		if p.time().is_some() {
 			out.push(self.segment(c, p.id(), p.span(), "timed ", "badge", false));
@@ -1658,9 +1686,8 @@ impl<S: VizSource> Printer<'_, S> {
 			},
 			CommandKind::While(v) => {
 				let cond = v.cond();
-				let mut seg =
-					head(self, (if v.until() { "while not " } else { "while " }).into(), "kw");
-				let read = single_list(cond).and_then(|cmd| {
+				let mut seg = head(self, (if v.until() { "until " } else { "while " }).into(), "kw");
+				let read = single_list(cond).filter(|_| !v.until()).and_then(|cmd| {
 					if let CommandKind::Simple(s) = cmd.kind() {
 						(command_name(s).as_deref() == Some("read")).then_some((cmd, s))
 					} else {
@@ -3565,7 +3592,7 @@ fn test_words(words: Seq<'_, Word<'_>>, p: &WordPrinter<'_>) -> String {
 			return format!("{} {} \"\"", values[1], if op == "-n" { "!=" } else { "==" });
 		}
 		if op == "!" {
-			return format!("not {}", values[1]);
+			return format!("!{}", values[1]);
 		}
 	}
 	if words.len() == 3 {

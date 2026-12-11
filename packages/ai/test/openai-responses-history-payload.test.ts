@@ -65,14 +65,14 @@ const APPLY_PATCH_OUTPUT = "patch applied";
 const PNG_URL = "data:image/png;base64,ZmFrZQ==";
 const REBUILT = "generic assistant that should be rebuilt";
 const SUMMARY = "summary that should be preserved";
-const DEFAULT_MODEL = { openai: "gpt-5-mini", "openai-codex": "gpt-5.5", "github-copilot": "gpt-5.4" } as const;
+const DEFAULT_MODEL = { openai: "gpt-5-mini", "openai-codex": "gpt-5.5", "github-copilot": "gpt-5.2" } as const;
 const cost = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
 const zeroUsage = { ...cost, totalTokens: 0, cost: { ...cost, total: 0 } };
 
 const bundled = (provider: GeneratedProvider, id: string): ResponsesModel =>
 	getBundledModel<"openai-responses">(provider, id);
 const gpt5Mini = bundled("openai", "gpt-5-mini");
-const copilot = bundled("github-copilot", "gpt-5.4");
+const copilot = bundled("github-copilot", "gpt-5.2");
 const xai = bundled("xai-oauth", "grok-4.7");
 
 function customModel(id: string, provider: string, baseUrl: string, extra: Partial<Spec> = {}): ResponsesModel {
@@ -738,6 +738,62 @@ describe("OpenAI responses history payload", () => {
 			const payload = await capture(model, context, undefined, { reasoning: Effort.Medium });
 			expect(reasoningItems(payload.input)).toEqual([reasoningItem]);
 		});
+
+		it.each(["anthropic/claude-fable-5.2", "anthropic/claude-opus-5.5"])(
+			"does not synthesize or duplicate foreign reasoning items on OpenRouter %s",
+			async id => {
+				// Rebuilt via buildModel (live KDL rules.json) rather than bundled JSON snapshot.
+				const model = buildModel({
+					id,
+					name: id,
+					api: "openrouter",
+					provider: "openrouter",
+					baseUrl: "https://openrouter.ai/api/v1",
+					reasoning: true,
+					input: ["text"],
+					cost,
+					contextWindow: 200_000,
+					maxTokens: 16_000,
+				}) as unknown as ResponsesModel;
+				const structuredNote = "- `src/abi.h:12`: `OvnfsCtrlHdr` is 16 bytes";
+				const foreignWithSpec = assistant(
+					[
+						thinkingBlock(`WHOA!\n${structuredNote}`),
+						{ type: "toolCall", id: "call_spec", name: "read", arguments: { path: "abi.h" } },
+					],
+					{ api: "openrouter", provider: "openrouter", model: "google/gemini-4-neon", stopReason: "toolUse" },
+				);
+				const foreignProseOnly = assistant(
+					[
+						thinkingBlock("Let's check the next file!"),
+						{ type: "toolCall", id: "call_prose", name: "read", arguments: { path: "next.h" } },
+					],
+					{ api: "openrouter", provider: "openrouter", model: "google/gemini-4-neon", stopReason: "toolUse" },
+				);
+				const nativeOwnItem = { type: "reasoning", encrypted_content: "enc_claude_own", summary: [] };
+				const context: Context = {
+					messages: [
+						user("Inspect abi.h"),
+						foreignWithSpec,
+						toolResult("call_spec", "read", "abi.h contents"),
+						foreignProseOnly,
+						toolResult("call_prose", "read", "next.h contents"),
+						readTurn(model, nativeOwnItem),
+						toolResult("call_a", "read", "A"),
+					],
+				};
+
+				const payload = await capture(model, context, undefined, {
+					reasoning: Effort.Medium,
+				});
+				// Only the same-model Claude turn's native encrypted reasoning item replays;
+				// zero synthetic "reasoning unavailable" items and zero duplicate foreign reasoning items.
+				expect(reasoningItems(payload.input)).toEqual([nativeOwnItem]);
+				const outputs = (payload.input ?? []).filter(item => item.type === "function_call_output");
+				expect(String(outputs[0]?.output ?? "")).toBe("abi.h contents");
+				expect(String(outputs[1]?.output ?? "")).toBe("next.h contents");
+			},
+		);
 	});
 
 	describe("DeepSeek Responses reasoning_text synthesis", () => {
@@ -1050,6 +1106,35 @@ describe("OpenAI responses history payload", () => {
 			wireUser("follow-up user"),
 		]);
 		expect(items).toEqual(stored);
+	});
+
+	it("replays Codex call and message statuses, which GPT-6.2 binds later reasoning to", async () => {
+		// A side request or a reconnect replays the history the chained main turns left on the server;
+		// a call replayed without its status reads as an edited prefix (`prefix_mismatch`).
+		const model = createCodexModel("gpt-6.2-sol");
+		const status = "completed";
+		const items: Item[] = [
+			{ type: "reasoning", id: "rs_1", summary: [], encrypted_content: "enc_1" },
+			{ ...nativeAssistant("Reading the file."), id: "msg_1", phase: "commentary", status },
+			{ type: "function_call", id: "fc_1", call_id: "call_1", name: "read", arguments: '{"path":"a"}', status },
+			{ type: "custom_tool_call", id: "ctc_2", call_id: "call_2", name: "apply_patch", input: EMPTY_PATCH, status },
+		];
+		const context: Context = {
+			messages: [
+				user("start"),
+				nativeTurn(items, { provider: "openai-codex", model: model.id, incremental: true }),
+				toolResult("call_1", "read", "contents"),
+				toolResult("call_2", "edit", APPLY_PATCH_OUTPUT),
+				user("side question"),
+			],
+		};
+		const body = await buildTransformedCodexRequestBody(model, context, undefined);
+		const statuses = records(body.input).flatMap(item => (item.status ? [[item.type, item.status]] : []));
+		expect(statuses).toEqual([
+			["message", status],
+			["function_call", status],
+			["custom_tool_call", status],
+		]);
 	});
 
 	it.each([

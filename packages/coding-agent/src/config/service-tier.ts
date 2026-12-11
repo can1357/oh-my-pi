@@ -2,7 +2,12 @@ import type { Model, ServiceTier, ServiceTierByFamily, ServiceTierFamily } from 
 // Setting declarations (`session/settings.ts`) pull this module into CLI startup; import the classifier
 // from the dependency-free types module so the `pi-ai` index (and the native
 // addon behind it) stays lazy.
-import { SERVICE_TIER_FAMILIES, serviceTierFamily } from "@oh-my-pi/pi-ai/types";
+import {
+	realizesPriorityServiceTier,
+	SERVICE_TIER_FAMILIES,
+	serviceTierFamily,
+	shouldSendServiceTier,
+} from "@oh-my-pi/pi-ai/types";
 import type { SubmenuOption } from "./settings-defs";
 
 /** Service tiers that the session displays as Fast or Ultrafast. */
@@ -209,6 +214,52 @@ export function serviceTierForAllFamilies(tier: ServiceTier | undefined): Servic
 export function resolveSubagentServiceTier(setting: string, inherited: ServiceTierByFamily): ServiceTierByFamily {
 	if (setting === "inherit") return inherited;
 	return serviceTierForAllFamilies(serviceTierSettingToTier(setting));
+}
+
+const MODEL_SPEEDS = ["fast", "ultrafast", "slow", "std"] as const;
+
+/** A `:<speed>` selector suffix (`^opus:fast`, `--model opus:fast`): the service tier the model runs on. */
+export type ModelSpeed = (typeof MODEL_SPEEDS)[number];
+
+/** Service-tier setting each speed selects for the model's family; `std` clears it. */
+export const MODEL_SPEED_TIERS: Readonly<Record<ModelSpeed, ServiceTierInheritSettingValue>> = {
+	fast: "priority",
+	ultrafast: "ultrafast",
+	slow: "flex",
+	std: "none",
+};
+
+/** Parse a `:<speed>` segment, accepting unambiguous abbreviations of two or more characters like efforts do. */
+export function parseModelSpeed(value: string): ModelSpeed | undefined {
+	const exact = MODEL_SPEEDS.find(speed => speed === value);
+	if (exact || value.length < 2) return exact;
+	const matches = MODEL_SPEEDS.filter(speed => speed.startsWith(value));
+	return matches.length === 1 ? matches[0] : undefined;
+}
+
+/** Speeds `model` realizes, in suffix-completion order. */
+export function supportedModelSpeeds(model: Model): ModelSpeed[] {
+	return MODEL_SPEEDS.filter(speed => realizesServiceTierSetting(MODEL_SPEED_TIERS[speed], model));
+}
+
+/** Why `model` cannot run `speed`, or `undefined` when it can. */
+export function modelSpeedError(model: Model, speed: ModelSpeed): string | undefined {
+	if (supportedModelSpeeds(model).includes(speed)) return undefined;
+	return `${model.provider}/${model.id} cannot run at the "${speed}" speed.`;
+}
+
+/**
+ * Whether setting `model`'s family tier to `setting` changes what it sends: the model needs a tier
+ * family, and a concrete tier needs that family's knob and the model's serving path. Speed suffixes
+ * (`^model:fast`, `--model opus:fast`) accept only the settings that pass.
+ */
+export function realizesServiceTierSetting(setting: ServiceTierInheritSettingValue, model: Model): boolean {
+	const family = serviceTierFamily(model);
+	if (!family) return false;
+	const tier = serviceTierSettingToTier(setting);
+	if (!tier) return true;
+	if (!isServiceTierForFamily(family, tier)) return false;
+	return tier === "priority" ? realizesPriorityServiceTier(tier, model) : shouldSendServiceTier(tier, model);
 }
 
 /**

@@ -14,12 +14,14 @@
  *
  * Terminal looks: `src/ui/styles/messages/notice.ts`.
  */
-import { type JSXNode, nativeRendering, type Reactive, read } from "@oh-my-pi/pi-tui";
+import { actionRef, type JSXNode, nativeRendering, type Reactive, read, signal } from "@oh-my-pi/pi-tui";
 import { stripEscapes } from "@oh-my-pi/pi-tui/text/ansi";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
-import { formatDuration } from "@oh-my-pi/pi-utils";
+import { formatDuration, formatNumber } from "@oh-my-pi/pi-utils";
 import type { TspChecklistItem, TspPreview, TspSpan, TspText, TspTone } from "@oh-my-pi/pi-wire";
 import type { BackgroundTanDispatchDetails, TanResultDetails } from "../../../session/transcript/messages";
+import { formatCost } from "../../../modes/view-model/overlays/agent-hub-renderer";
+import { TanNote, type TangentView } from "../../fleet/tangent";
 import type { NotificationRule } from "../../../session/transcript/ttsr-notification";
 import { expandKeyLabel } from "../../keys/hints";
 import { cardExpansion } from "../expansion";
@@ -217,11 +219,17 @@ function previewWork(work: string): string {
 /** A `/tan` background dispatch breadcrumb: one compact line, never shown to the model. */
 export function TangentDispatch(props: { details?: Partial<BackgroundTanDispatchDetails> }): JSXNode {
 	const jobId = props.details?.jobId ?? "unknown";
+	// Breadcrumbs recorded before they carried the clone's id name its job.
+	const agentId = props.details?.agentId;
 	const work = props.details?.work ? previewWork(props.details.work) : undefined;
 	const symbols = currentTheme().symbols;
-	const message: TspSpan[] = [{ t: "Tangent dispatched" }, { t: " · ", s: "dim" }, { t: `task ${jobId}`, s: "dim" }];
+	const message: TspSpan[] = [
+		{ t: "Tangent dispatched" },
+		{ t: " · ", s: "dim" },
+		{ t: agentId ?? `task ${jobId}`, s: "dim" },
+	];
 	if (work) message.push({ t: " · ", s: "dim" }, { t: work, s: "dim" });
-	return (
+	const block = (
 		<StatusBlock
 			rows={[
 				{
@@ -230,8 +238,8 @@ export function TangentDispatch(props: { details?: Partial<BackgroundTanDispatch
 							text: `${symbols.icon("output")} Tangent dispatched`,
 							color: "muted",
 						},
-						{ text: "[task]", color: "dim" },
-						{ text: jobId, color: "accent" },
+						agentId ? undefined : { text: "[task]", color: "dim" },
+						{ text: agentId ?? jobId, color: "accent" },
 						work ? { text: `${symbols.symbol("format.dash")} ${work}`, color: "dim" } : undefined,
 					],
 					native: { tone: "info", icon: "output", message },
@@ -239,38 +247,74 @@ export function TangentDispatch(props: { details?: Partial<BackgroundTanDispatch
 			]}
 		/>
 	);
+	// Natively a named tangent is its card: live at the transcript's end, then its result's.
+	return agentId === undefined ? block : <col hidden={() => nativeRendering() || undefined}>{block}</col>;
 }
 
-/** A finished `/tan` breadcrumb: one compact line, never shown to the model; its output lives in the Agent Hub. */
-export function TangentResult(props: { details?: Partial<TanResultDetails> }): JSXNode {
-	const jobId = props.details?.jobId ?? "unknown";
-	const work = props.details?.work ? previewWork(props.details.work) : undefined;
-	const duration =
-		typeof props.details?.durationMs === "number" ? formatDuration(props.details.durationMs) : undefined;
-	const failed = props.details?.failed === true;
+/**
+ * A finished `/tan` breadcrumb (or a tangent's reply to a message from Main), never shown to the
+ * model: natively the tangent's card with its report in full ({@link TanNote}), one compact line
+ * in a text terminal. The card folds in place; its other acts go to `tangents`.
+ */
+export function TangentResult(props: { details?: Partial<TanResultDetails>; tangents?: TangentView }): JSXNode {
+	const details = props.details;
+	const name = details?.agentId ?? details?.jobId ?? "unknown";
+	const work = details?.work ? previewWork(details.work) : undefined;
+	const duration = typeof details?.durationMs === "number" ? formatDuration(details.durationMs) : undefined;
+	const failed = details?.failed === true;
 	const title = failed ? "Tangent failed" : "Tangent finished";
+	const report = details?.report ?? "";
+	const meta = [
+		duration,
+		details?.tokens ? `${formatNumber(details.tokens)} tok` : undefined,
+		details?.cost ? formatCost(details.cost) : undefined,
+	]
+		.filter(Boolean)
+		.join(" · ");
 	const symbols = currentTheme().symbols;
-	const message: TspSpan[] = [{ t: title }, { t: " · ", s: "dim" }, { t: `task ${jobId}`, s: "dim" }];
-	if (work) message.push({ t: " · ", s: "dim" }, { t: work, s: "dim" });
-	if (duration) message.push({ t: " · ", s: "dim" }, { t: duration, s: "dim" });
+	// The terminal reads only the parts (`paintStatusBlock`); natively the card stands for the row.
+	const parts: StatusRow["parts"] = [
+		{
+			text: `${symbols.symbol(failed ? "status.error" : "status.success")} ${title}`,
+			color: failed ? "error" : "success",
+		},
+		{ text: name, color: "accent" },
+		work ? { text: `${symbols.symbol("format.dash")} ${work}`, color: "dim" } : undefined,
+		duration ? { text: `(${duration})`, color: "dim" } : undefined,
+	];
+	const folded = signal(false);
+	const onAction = (act: string, value: string | undefined): void => {
+		const { name: verb, ref } = actionRef(act, value);
+		switch (verb) {
+			case "tan.fold":
+				folded.set(true);
+				return;
+			case "tan.expand":
+				folded.set(false);
+				return;
+			case "tan.copy":
+				props.tangents?.copy(report);
+				return;
+			default:
+				props.tangents?.act(verb, ref);
+		}
+	};
 	return (
-		<StatusBlock
-			rows={[
-				{
-					parts: [
-						{
-							text: `${symbols.symbol(failed ? "status.error" : "status.success")} ${title}`,
-							color: failed ? "error" : "success",
-						},
-						{ text: "[task]", color: "dim" },
-						{ text: jobId, color: "accent" },
-						work ? { text: `${symbols.symbol("format.dash")} ${work}`, color: "dim" } : undefined,
-						duration ? { text: `(${duration})`, color: "dim" } : undefined,
-					],
-					native: { tone: failed ? "error" : "success", message },
-				},
-			]}
-		/>
+		<col role="omp.status-block" term={{ rows: [{ parts }] }} onAction={(act, event) => onAction(act, event.value)}>
+			{() => (
+				<TanNote
+					card={{
+						id: name,
+						status: failed ? "failed" : "done",
+						work: details?.work ?? "",
+						meta,
+						body: { kind: "report", text: report },
+						folded: folded(),
+						focused: props.tangents?.focused() === name,
+					}}
+				/>
+			)}
+		</col>
 	);
 }
 
@@ -400,9 +444,9 @@ function ruleDescription(rule: NotificationRule): string | undefined {
 
 /** The terminal box of a TTSR notice. */
 function ttsrBox(rules: readonly NotificationRule[], expanded: boolean): NoticeBox {
-	const bold = (text: string) => `\x1b[1m${text}\x1b[22m`;
-	const italic = (text: string) => `\x1b[3m${text}\x1b[23m`;
 	const theme = currentTheme();
+	const bold = (text: string) => `\x1b[1m${text}\x1b[22m`;
+	const italic = (text: string) => theme.style("em", text);
 	const rewind = theme.symbols.icon("rewind");
 	const expandHint = expanded ? "" : ` (${expandKeyLabel(theme)} to expand)`;
 	if (rules.length === 1) {
@@ -535,7 +579,7 @@ export function TodoReminder(props: {
 				box: {
 					icon: "status.warning",
 					header,
-					body: [`\x1b[3m${list}\x1b[23m`],
+					body: [currentTheme().style("em", list)],
 				},
 				severity: "warning",
 				leadingSpace: true,

@@ -108,11 +108,8 @@ describe("setup wizard scene selection", () => {
 	});
 
 	it("drops the glyph scene once the terminal renders omp's bundled icons in-band", async () => {
-		const identity = terminalSession.terminalIdentity();
-		vi.spyOn(terminalSession, "terminalIdentity").mockReturnValue({
-			...identity,
-			glyphs: true,
-		});
+		const capabilities = terminalSession.terminalCapabilities();
+		vi.spyOn(terminalSession, "terminalCapabilities").mockReturnValue({ ...capabilities, glyphs: true });
 		const scenes = await mounted(0, { isTTY: true });
 		expect(scenes.map(scene => scene.id)).toEqual(
 			ALL_SCENES.map(scene => scene.id).filter(id => id !== "glyph-mode"),
@@ -190,7 +187,13 @@ describe("setup wizard persistence", () => {
 		const settings = Settings.isolated();
 		const playWelcomeIntro = mock(() => {});
 		const theme = ALL_SCENES.find(scene => scene.id === "theme")!;
-		const ctx = { settings, playWelcomeIntro, shell: { native: () => true } } as unknown as InteractiveModeContext;
+		const ctx = {
+			settings,
+			playWelcomeIntro,
+			shell: { native: () => true },
+			statusLine: { refresh: () => {} },
+			updateEditorBorderColor: () => {},
+		} as unknown as InteractiveModeContext;
 		await runSetupWizard(ctx, [theme], complete ? undefined : { markComplete: false, playWelcomeIntro: false });
 		expect(cfgSetupVersion.get(settings)).toBe(complete ? CURRENT_SETUP_VERSION : 0);
 		expect(playWelcomeIntro).toHaveBeenCalledTimes(complete ? 1 : 0);

@@ -335,7 +335,6 @@ describe("resolved compat detection", () => {
 	const dsReasoner = { id: "deepseek-v4-flash", reasoning: true };
 	const loopback = "http://127.0.0.1:8080/v1";
 	const litellm = { provider: "litellm", baseUrl: "http://127.0.0.1:4000/v1" };
-	const morph = "https://api.morphllm.com/v1";
 	const dsml = { streamMarkupHealingPattern: "dsml" };
 	const thinkingHealer = { streamMarkupHealingPattern: "thinking" };
 	const clamp = { clampOutputToModelMax: true };
@@ -388,9 +387,6 @@ describe("resolved compat detection", () => {
 				...noClamp,
 			},
 		],
-		// Morph is reached only through custom providers, so the base URL alone identifies it.
-		[chatSpec({ baseUrl: morph }), { promptCacheSessionHeader: "x-session-id" }],
-		[respSpec({ baseUrl: morph }), { promptCacheSessionHeader: "x-session-id" }],
 		[respSpec(), { promptCacheSessionHeader: undefined }],
 		[chatSpec({ provider: "firepass" }), { wireModelIdMode: "firepass" }],
 		[chatSpec(hosts.fireworks), { wireModelIdMode: "fireworks", dropThinkingWhenReasoningEffort: true }],
@@ -433,9 +429,31 @@ describe("resolved compat detection", () => {
 		],
 		[chatSpec({ baseUrl: "https://proxy.example/mistral.ai/v1" }), { requiresAssistantAfterToolResult: true }],
 		// Gemini 4 answers user text after a function response with MALFORMED_RESPONSE; 3.x does not.
-		[routerSpec({ id: "google/gemini-4-neon" }), { foldUserAfterToolResult: true }],
-		[respSpec({ id: "gemini-4-neon", baseUrl: "https://proxy.example/v1" }), { foldUserAfterToolResult: true }],
-		[routerSpec({ id: "google/gemini-3.1-pro" }), { foldUserAfterToolResult: false }],
+		// OpenRouter's Gemini translator fuzzy-parses raw string tool outputs unless wrapped as JSON objects;
+		// Gemma and non-Gemini OpenRouter models, and non-OpenRouter Gemini hosts, stay unwrapped.
+		[
+			routerSpec({ id: "google/gemini-4-neon" }),
+			{ foldUserAfterToolResult: true, wrapToolResultJson: true, reasoningOpaqueReplay: false },
+		],
+		[
+			chatSpec({ provider: "github-copilot", id: "gemini-4-neon", baseUrl: "https://api.githubcopilot.com" }),
+			{ foldUserAfterToolResult: true, wrapToolResultJson: false, reasoningOpaqueReplay: true },
+		],
+		[
+			respSpec({ id: "gemini-4-neon", baseUrl: "https://proxy.example/v1" }),
+			{ foldUserAfterToolResult: true, wrapToolResultJson: false },
+		],
+		[routerSpec({ id: "google/gemini-3.1-pro" }), { foldUserAfterToolResult: false, wrapToolResultJson: true }],
+		[
+			chatSpec({
+				provider: "openrouter",
+				id: "google/gemini-2.5-flash-lite",
+				baseUrl: "https://openrouter.ai/api/v1",
+			}),
+			{ wrapToolResultJson: true },
+		],
+		[routerSpec({ id: "google/gemma-3-12b-it" }), { wrapToolResultJson: false }],
+		[routerSpec({ id: "openai/gpt-5" }), { wrapToolResultJson: false }],
 		// vLLM's Llama 3 templates reject multi-call assistant turns; Llama 4 takes parallel calls.
 		[routerSpec({ id: "meta-llama/llama-3.1-8b-instruct" }), { splitToolCalls: true }],
 		[chatSpec({ id: "llama3.3:70b", baseUrl: "http://localhost:8000/v1" }), { splitToolCalls: true }],
@@ -515,7 +533,12 @@ describe("resolved compat detection", () => {
 		[grok("grok-build"), effortOmitted],
 		[grok("grok-code-fast-1", "xai"), effortOmitted],
 		[{ ...grok("grok-build"), compat: { supportsReasoningEffort: true } }, { supportsReasoningEffort: true }],
-		[{ ...grok("grok-build"), ...hosts.openai }, { supportsReasoningEffort: true }],
+		// The dial is Grok lineage: a relay or custom gateway inherits it.
+		[{ ...grok("grok-code-fast-1"), ...hosts.openrouter }, effortOmitted],
+		[
+			{ ...grok("x-ai/grok-4.6"), provider: "my-gateway", baseUrl: GATEWAY },
+			{ reasoningEffortMap: { minimal: "low" } },
+		],
 	];
 
 	const label = ({ api, provider, id, baseUrl, reasoning, compat }: ModelSpec) =>
@@ -526,6 +549,15 @@ describe("resolved compat detection", () => {
 			expectFields(resolveModelPolicy(modelSpec).compat, expected);
 		},
 	);
+
+	it("omits reasoningOpaqueReplay on Copilot responses specs", () => {
+		expect(
+			"reasoningOpaqueReplay" in
+				resolveModelPolicy(
+					respSpec({ provider: "github-copilot", id: "gemini-4-neon", baseUrl: "https://api.githubcopilot.com" }),
+				).compat,
+		).toBe(false);
+	});
 
 	it("turns configuration_update on for GPT-6 on any host except OpenRouter, with spec overrides last", () => {
 		const proxy = { provider: "astra-proxy", baseUrl: "https://proxy.example.com/v1", reasoning: true };

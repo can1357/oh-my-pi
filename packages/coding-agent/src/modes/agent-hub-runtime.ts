@@ -1,7 +1,8 @@
 import * as fs from "node:fs";
+import { isRecord } from "@oh-my-pi/pi-utils";
 import type { AgentHubRemote } from "./view-model/overlays/agent-hub";
 import { type AgentCostSnapshot, type AgentTreeSpend, aggregateCost } from "./view-model/overlays/agent-hub-projection";
-import type { AgentTranscriptSource } from "./view-model/overlays/agent-transcript-viewer";
+import type { AgentTranscriptEntry, AgentTranscriptSource } from "./view-model/overlays/agent-transcript-viewer";
 import type { ObservableSession, SessionObserverRegistry } from "../task/session-observer-registry";
 import { AgentActivityIndex } from "../activity";
 import { getRoleInfo } from "../config/model-roles";
@@ -13,17 +14,52 @@ import { isSessionTreeRef, registerPersistedSubagents } from "../registry/persis
 import { type AiuTotals, sessionAiu } from "../session/aiu-billing";
 import type { UsageStatistics } from "../session/session-entries";
 import { normalizeAssistantUsage, parseSessionEntries } from "../session/session-loader";
+import { IDLE_COMPACTION_MARKER_MESSAGE_TYPE, isIdleCompactionMarkerInfo } from "../session/compaction/labels";
+import { SHAKE_DELTA_TYPE } from "../session/compaction/types";
+import { createCompactionMarker } from "../session/transcript/idle-compaction-marker";
+import { customMessageEntryMessage } from "../session/transcript/transcript-entry";
+import { jobResultOf } from "../session/transcript/tool-execution";
 import type { AgentHubProps } from "../ui/overlays/pickers/agent-hub";
 
 /** Filesystem and parser used by local and host-backed transcript viewers. */
 export const agentTranscriptSource: AgentTranscriptSource = {
 	fs,
 	parseEntries: text => {
-		const entries = parseSessionEntries(text).filter(
-			entry => entry.type === "message" || entry.type === "model_change",
-		);
-		for (const entry of entries) {
-			if (entry.type === "message" && entry.message.role === "assistant") normalizeAssistantUsage(entry.message);
+		const entries: AgentTranscriptEntry[] = [];
+		for (const entry of parseSessionEntries(text)) {
+			if (entry.type === "message") {
+				if (entry.message.role === "assistant") normalizeAssistantUsage(entry.message);
+				entries.push(entry);
+			} else if (
+				entry.type === "compaction" ||
+				entry.type === "model_change" ||
+				(entry.type === "custom" && jobResultOf(entry))
+			) {
+				entries.push(entry);
+			} else if (
+				entry.type === "custom_message" &&
+				entry.display !== false &&
+				(entry.customType === "handoff" || entry.customType === IDLE_COMPACTION_MARKER_MESSAGE_TYPE)
+			) {
+				const message = customMessageEntryMessage(entry);
+				if (message) {
+					const { id, parentId, timestamp } = entry;
+					entries.push({ type: "message", id, parentId, timestamp, message });
+				}
+			} else if (
+				entry.type === "custom" &&
+				entry.customType === SHAKE_DELTA_TYPE &&
+				isRecord(entry.data) &&
+				isIdleCompactionMarkerInfo(entry.data.marker)
+			) {
+				entries.push({
+					type: "message",
+					id: entry.id,
+					parentId: entry.parentId,
+					timestamp: entry.timestamp,
+					message: createCompactionMarker(entry.data.marker, entry.timestamp),
+				});
+			}
 		}
 		return entries;
 	},
@@ -39,6 +75,8 @@ export function createAgentHubRuntime(
 		remote?: AgentHubRemote;
 		settings?: Settings;
 		sessionFile?: string | null;
+		/** Id of the session whose tree the hub lists; refs whose record names it are in scope. */
+		sessionId?: string | null;
 	} = {},
 ): Pick<
 	AgentHubProps<AgentRef>,
@@ -46,6 +84,7 @@ export function createAgentHubRuntime(
 > & { transcript: AgentTranscriptSource } {
 	const registry = options.registry ?? AgentRegistry.global();
 	const rootSessionFile = options.sessionFile?.endsWith(".jsonl") ? options.sessionFile : undefined;
+	const rootSessionId = options.sessionId ?? undefined;
 	// Keyed by id and source transcript, not ref identity: reviving a killed copy
 	// (`AgentRegistry.reopen`) swaps in a new ref on the same transcript.
 	const copied = new Set<string>();
@@ -53,10 +92,15 @@ export function createAgentHubRuntime(
 	return {
 		registry,
 		// Local roster only: a collab guest mirrors the host's registry, whose
-		// transcript paths never sit under the guest's replica session.
+		// transcript paths never sit under the guest's replica session. A ref that
+		// names this session as its root belongs wherever its transcript lives
+		// (a security scan keeps its tree in the security store).
 		inSession:
 			rootSessionFile && !options.remote
-				? ref => isSessionTreeRef(ref, rootSessionFile) || copied.has(copyKey(ref))
+				? ref =>
+						(rootSessionId !== undefined && ref.history?.rootSessionId === rootSessionId) ||
+						isSessionTreeRef(ref, rootSessionFile) ||
+						copied.has(copyKey(ref))
 				: undefined,
 		lifecycle: () => options.lifecycle ?? AgentLifecycleManager.global(),
 		irc: options.irc ?? IrcBus.global(),
@@ -97,9 +141,14 @@ export function sumSubagentTreeCost(args: {
 	const observedById = new Map<string, ObservableSession>();
 	// Multi-session hosts (ACP, SDK) register each root as `kind: "main"` under
 	// its own id, not `MAIN_AGENT_ID`. A root and its advisors are billed apart
-	// from the tree, and a root's transcript always belongs to itself.
+	// from the tree, and a root's transcript always belongs to itself. A `main`
+	// session that names this tree's root (a security scan) is a member, not a root.
 	const mainIds = new Set([MAIN_AGENT_ID]);
-	for (const ref of args.refs) if (ref.kind === "main") mainIds.add(ref.id);
+	for (const ref of args.refs) {
+		if (ref.kind === "main" && (rootSessionId === undefined || ref.history?.rootSessionId !== rootSessionId)) {
+			mainIds.add(ref.id);
+		}
+	}
 	for (const ref of args.refs) {
 		if (mainIds.has(ref.id)) continue;
 		if (ref.kind === "advisor" && mainIds.has(ref.parentId ?? MAIN_AGENT_ID)) continue;

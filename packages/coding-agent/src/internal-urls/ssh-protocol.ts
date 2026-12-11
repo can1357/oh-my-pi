@@ -23,7 +23,9 @@ import { type ShellFsDirEntry, ShellFsFileType } from "@oh-my-pi/pi-natives";
 import { $which } from "@oh-my-pi/pi-utils";
 import * as capability from "../capability";
 import { type SSHHost, sshCapability } from "../capability/ssh";
+import type { ScopeLike } from "../config/registry";
 import type { SSHConnectionTarget } from "../ssh/connection-manager";
+import { cfgSshMultiplexing } from "../ssh/settings";
 import {
 	listRemoteDir,
 	peekRemoteHomeDirectory,
@@ -206,7 +208,7 @@ function formatHostIndex(hosts: readonly SSHHost[]): string {
  * otherwise treated as an opaque OpenSSH destination, so `~/.ssh/config`
  * aliases take overrides the way `ssh -p 2222 root@alias` does.
  */
-async function resolveTarget(url: InternalUrl, cwd?: string): Promise<SSHConnectionTarget> {
+async function resolveDestination(url: InternalUrl, cwd?: string): Promise<SSHConnectionTarget> {
 	// `parseInternalUrl` falls back to a lenient regex parse when WHATWG `new URL`
 	// rejects the input. For ssh:// that only happens on a malformed authority — an
 	// invalid or out-of-range port (`prod:abc`, `host:65536`) or a bad IPv6 literal —
@@ -333,6 +335,18 @@ async function resolveTarget(url: InternalUrl, cwd?: string): Promise<SSHConnect
 	return { name: rawAuthority, host: isIpv6Literal ? sshHost : rawAuthority };
 }
 
+/** {@link resolveDestination} plus the caller's `ssh.multiplexing` opt-out (#17532). */
+async function resolveTarget(
+	url: InternalUrl,
+	cwd: string | undefined,
+	scope: ScopeLike | undefined,
+): Promise<SSHConnectionTarget> {
+	const target = await resolveDestination(url, cwd);
+	// Without a caller scope only the env var can opt out.
+	const multiplexing = scope ? cfgSshMultiplexing.get(scope) : cfgSshMultiplexing.envValue() !== false;
+	return multiplexing ? target : { ...target, multiplexing: false };
+}
+
 export class SshProtocolHandler implements ProtocolHandler {
 	readonly scheme = "ssh";
 	readonly spec: SchemeSpec = {
@@ -351,7 +365,7 @@ export class SshProtocolHandler implements ProtocolHandler {
 	 */
 	readonly edit: RemoteEditHooks = {
 		locate: async (url, context, options) => {
-			const target = await resolveTarget(url, context?.cwd);
+			const target = await resolveTarget(url, context?.cwd, context?.settings);
 			const { homeRelative, decoded } = parseRemotePath(url);
 			if (!homeRelative) return sshEditLocation(url, target, decoded);
 			const home = options?.localOnly
@@ -361,7 +375,7 @@ export class SshProtocolHandler implements ProtocolHandler {
 			return sshEditLocation(url, target, joinRemoteHome(home, decoded));
 		},
 		fetch: async (url, context) => {
-			const target = await resolveTarget(url, context?.cwd);
+			const target = await resolveTarget(url, context?.cwd, context?.settings);
 			const remotePath = await remotePathFromUrl(url, target, context?.signal);
 			const location = sshEditLocation(url, target, remotePath);
 			const canonical = location.url;
@@ -385,7 +399,7 @@ export class SshProtocolHandler implements ProtocolHandler {
 			return { ...location, content, checksum: posixCksum(file.bytes) };
 		},
 		update: async (url, content, checksum, context) => {
-			const target = await resolveTarget(url, context?.cwd);
+			const target = await resolveTarget(url, context?.cwd, context?.session);
 			const remotePath = await remotePathFromUrl(url, target, context?.signal);
 			try {
 				await updateRemoteFileIfUnchanged(target, remotePath, new TextEncoder().encode(content), checksum, {
@@ -419,7 +433,7 @@ export class SshProtocolHandler implements ProtocolHandler {
 			}
 			return this.#resolveHostIndex(url, context?.cwd);
 		}
-		const target = await resolveTarget(url, context?.cwd);
+		const target = await resolveTarget(url, context?.cwd, context?.settings);
 		const remotePath = await remotePathFromUrl(url, target, context?.signal);
 		// Classify before reading. A FIFO with no writer would block `head` until the
 		// timeout, and a device (e.g. /dev/zero) would stream the whole probe, so a
@@ -495,7 +509,7 @@ export class SshProtocolHandler implements ProtocolHandler {
 
 	/** Immediate remote entries for native traversal; paths and results remain ssh:// URLs. */
 	async readDirectory(url: InternalUrl, context?: ResolveContext): Promise<ShellFsDirEntry[]> {
-		const target = await resolveTarget(url, context?.cwd);
+		const target = await resolveTarget(url, context?.cwd, context?.settings);
 		const remotePath = await remotePathFromUrl(url, target, context?.signal);
 		return listRemoteDir(target, remotePath, { signal: context?.signal });
 	}
@@ -523,7 +537,7 @@ export class SshProtocolHandler implements ProtocolHandler {
 	}
 
 	async write(url: InternalUrl, content: string, context?: WriteContext): Promise<void> {
-		const target = await resolveTarget(url, context?.cwd);
+		const target = await resolveTarget(url, context?.cwd, context?.session);
 		const remotePath = await remotePathFromUrl(url, target, context?.signal);
 		await writeRemoteFile(target, remotePath, new TextEncoder().encode(content), { signal: context?.signal });
 	}

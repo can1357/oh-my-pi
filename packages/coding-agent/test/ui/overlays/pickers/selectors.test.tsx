@@ -1,10 +1,7 @@
 /** @jsxImportSource @oh-my-pi/pi-tui */
 import type { SessionPinAccount } from "../../../../src/modes/view-model/overlays/session-account-selector";
 import type { ConfiguredThinkingLevel } from "../../../../src/utils/render-utils";
-import { QueueModeSelector } from "../../../../src/ui/overlays/pickers/queue-mode-selector";
 import { SessionAccountSelector } from "../../../../src/ui/overlays/pickers/session-account-selector";
-import { ShowImagesSelector } from "../../../../src/ui/overlays/pickers/show-images-selector";
-import { ThemeSelector } from "../../../../src/ui/overlays/pickers/theme-selector";
 import { ThinkingSelector } from "../../../../src/ui/overlays/pickers/thinking-selector";
 import { type Driver, pickerSuite } from "./harness";
 
@@ -40,49 +37,6 @@ pickerSuite({
 		) as ConfiguredThinkingLevel[];
 		return {
 			view: () => <ThinkingSelector current={current} levels={levels} onSelect={noop} onCancel={noop} />,
-			steps: listSteps(true),
-		};
-	},
-});
-
-pickerSuite({
-	dir: "overlays/queue-mode-selector",
-	mount(caseName) {
-		const current = caseName === "queue" ? "all" : "one-at-a-time";
-		return {
-			view: () => <QueueModeSelector current={current} onSelect={noop} onCancel={noop} />,
-			steps: listSteps(true),
-		};
-	},
-});
-
-pickerSuite({
-	dir: "overlays/show-images-selector",
-	mount(caseName) {
-		return {
-			view: () => <ShowImagesSelector current={caseName === "show-images-yes"} onSelect={noop} onCancel={noop} />,
-			steps: listSteps(true),
-		};
-	},
-});
-
-const THEMES = [
-	"dark",
-	"light",
-	"alpha",
-	"beta",
-	"a-very-long-theme-name-that-overflows-narrow-widths",
-	"日本語テーマ",
-];
-
-pickerSuite({
-	dir: "overlays/theme-selector",
-	mount(caseName) {
-		const [current, themes] = caseName === "theme" ? ["light", THEMES] : ["x", []];
-		return {
-			view: () => (
-				<ThemeSelector current={current} themes={themes} onSelect={noop} onCancel={noop} onPreview={noop} />
-			),
 			steps: listSteps(true),
 		};
 	},

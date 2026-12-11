@@ -1,5 +1,6 @@
 import type { ImageContent } from "@oh-my-pi/pi-ai";
 import type { OutputMeta } from "../output-meta-format";
+import type { ToolCommandRenderDispatch } from "./tool-commands";
 import { type ConfiguredThinkingLevel } from "../../utils/render-utils";
 
 /** Runtime backend that an eval cell dispatches to. */
@@ -49,7 +50,7 @@ export interface EvalCellResult {
 	title?: string;
 	code: string;
 	language?: EvalLanguage;
-	/** What the model saw: the cell's printed text plus image notes. */
+	/** The cell's printed text plus image notes; the model's result adds the `log()` lines of `statusEvents`. */
 	output: string;
 	/** Pretty views of spans of `output`, in print order. */
 	views?: EvalViewEntry[];
@@ -74,6 +75,14 @@ export interface EvalToolDetails {
 	statusEventsElided?: number;
 	/** Text the cell's tool calls sent to `out://`, oldest first; transcripts draw each as a reply after the call. */
 	replies?: string[];
+	/**
+	 * The files the cell changed outside the edit tools (its own file I/O, `sh()`, `write()`), each as the
+	 * edit or write call that would have made the change; transcripts draw each as that card after the call.
+	 * At most 32 cards and 256 KiB of card text, in the order first changed.
+	 */
+	changes?: ToolCommandRenderDispatch[];
+	/** Changed files past the {@link changes} caps, which got no card; absent when every change has one. */
+	changesOmitted?: number;
 	isError?: boolean;
 	meta?: OutputMeta;
 	/** First backend that produced cells. Kept for transcript compatibility. */

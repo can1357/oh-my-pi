@@ -5,10 +5,14 @@
  */
 import { expect, test, vi } from "bun:test";
 import { nativeShell } from "../../helpers/native-shell";
+import { getBlob } from "@oh-my-pi/pi-tui/native/blobs";
+import type { TspEditorDecoration, TspSpan } from "@oh-my-pi/pi-wire";
+import { formatAtomChip } from "../../../src/atoms";
 import { paintNode, staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
 import { batch, createRoot, resolveChildren, signal } from "@oh-my-pi/pi-tui";
 import { stripEscapes } from "@oh-my-pi/pi-tui/text/ansi";
 import { styledSpans } from "@oh-my-pi/pi-tui/text/styled-spans";
+import { sliceCells } from "@oh-my-pi/pi-tui/text/width";
 import { loadThemeSync } from "@oh-my-pi/pi-tui/theme/loader";
 import { CORPUS_NOW } from "@oh-my-pi/pi-tui/testing/corpus";
 import { createTestTerminal } from "@oh-my-pi/pi-tui/testing/terminal";
@@ -52,6 +56,8 @@ interface FormTermOptions {
 	vim?: boolean;
 	/** Places the dialog in a covering dock column above this many widget rows. */
 	widgets?: number;
+	/** `showHardwareCursor`: whether the terminal's cursor marks the caret. */
+	terminalCursor?: () => boolean;
 }
 
 /** A focused HTML form dialog in a test terminal; dispose with `using`. */
@@ -70,6 +76,7 @@ function formTerm(html: string, options: FormTermOptions = {}) {
 			model={model}
 			terminalRows={() => terminalRows}
 			skipNotice={skipNotice === undefined ? undefined : () => skipNotice}
+			terminalCursor={options.terminalCursor}
 		/>
 	);
 	const widgets = options.widgets;
@@ -102,6 +109,13 @@ function formTerm(html: string, options: FormTermOptions = {}) {
 				.screen()
 				.slice(-rows)
 				.some(row => row.includes(text)),
+		/** The hardware cursor's row as plain text, split at the cursor: the cells before it and `cells` under it. */
+		caret(cells = 1): { before: string; at: string } | undefined {
+			const cursor = term.cursor();
+			if (!cursor) return undefined;
+			const row = stripEscapes(term.rows()[cursor.row] ?? "");
+			return { before: sliceCells(row, 0, cursor.col).text, at: sliceCells(row, cursor.col, cells).text };
+		},
 		/** Dispatches the keys in one reactive batch, so the card paints only after the last of them. */
 		burst(...ids: string[]) {
 			batch(() => {
@@ -167,9 +181,107 @@ test("native form checkboxes and option-note menus reach the submitted answers",
 	ui.send({ ev: "activate", sf: ui.sf, id: list.id, item: ui.node("item", "o1").id });
 	expect(ui.node("item", "o1").p.icon).toBe("check");
 	ui.click("button", "submit");
-	expect(onSubmit).toHaveBeenCalledWith({ parts: ["leg"] }, [
-		expect.objectContaining({ name: "parts", value: "leg", text: "repair" }),
+	expect(onSubmit).toHaveBeenCalledWith({
+		data: { parts: ["leg"] },
+		notes: [expect.objectContaining({ name: "parts", value: "leg", text: "repair" })],
+	});
+});
+
+const NATIVE_IMAGE = {
+	type: "image",
+	mimeType: "image/png",
+	data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAAAAAA6fptVAAAACklEQVR4nGNgAAAAAgABSK+kcQAAAABJRU5ErkJggg==",
+} as const;
+
+function expectNativeImageEditor(props: Record<string, unknown>, prefix: string): void {
+	const atom = { type: "image", n: 1, dims: { w: 1, h: 1 } } as const;
+	const chip = formatAtomChip(atom);
+	const text = prefix + chip.label;
+	expect(props.text).toBe(text);
+	expect(props.cursor).toBe(text.length);
+	expect(props.decor).toEqual([
+		{
+			from: prefix.length,
+			to: text.length,
+			atom: true,
+			richAtom: atom,
+			s: chip.style,
+			plain: "",
+			blob: expect.any(String),
+		},
 	]);
+	const [{ blob }] = props.decor as [TspEditorDecoration];
+	expect(Buffer.from(getBlob(blob!)!.bytes).toString("base64")).toBe(NATIVE_IMAGE.data);
+}
+
+/** Native icon normalization can split a Nerd Font icon off from the number and drop its padding space. */
+function expectNativeImageSpans(value: unknown): void {
+	const chip = formatAtomChip({ type: "image", n: 1 });
+	const colored = (value as TspSpan[]).filter(span => span.fg === chip.fg && span.s?.includes("strong"));
+	expect(
+		colored
+			.map(span => span.t)
+			.join("")
+			.replaceAll(" ", ""),
+	).toBe(chip.label.replaceAll(" ", ""));
+}
+
+test.each([
+	["input", `<input name="answer">`],
+	["editor", `<textarea name="answer"></textarea>`],
+])("native %s decorates only the owned chip, at UTF-16 offsets, and retains it in the fold", async (kind, control) => {
+	await using ui = await nativeShell();
+	const model = new HtmlFormModel(parseHtmlForm(`<form>${control}<input name="next"></form>`), {
+		onSubmit: noop,
+		onCancel: noop,
+		onPasteImage: noop,
+	});
+	ui.shell.dock.slot("ask").set(() => HtmlFormDialog({ model }));
+	const prefix = `🌳 ${formatAtomChip({ type: "image", n: 1 }).label} `;
+	ui.send({
+		ev: "edit",
+		sf: ui.sf,
+		id: ui.node(kind).id,
+		from: 0,
+		to: 0,
+		len: 0,
+		text: prefix,
+		cursor: prefix.length,
+	});
+	model.attachImage(NATIVE_IMAGE, { width: 1, height: 1 });
+	expectNativeImageEditor(ui.node(kind).p, prefix);
+	ui.click("col", "g1");
+	expectNativeImageSpans(ui.node("text", "g0.summary").p.spans);
+});
+
+test("native Other, saved option notes and their folded previews retain the composer image chip", async () => {
+	await using ui = await nativeShell();
+	const model = new HtmlFormModel(
+		parseHtmlForm(
+			`<form>${choice("checkbox", "parts", "arm", "Arm", true)}${choice("checkbox", "parts", "leg", "Leg")}<input name="next"></form>`,
+		),
+		{ onSubmit: noop, onCancel: noop, onPasteImage: noop },
+	);
+	ui.shell.dock.slot("ask").set(() => HtmlFormDialog({ model }));
+	ui.send({ ev: "select", sf: ui.sf, id: ui.node("list", "f0").id, item: ui.node("item", "other").id });
+	model.attachImage(NATIVE_IMAGE, { width: 1, height: 1 });
+	expectNativeImageEditor(ui.node("input").p, "");
+	expectNativeImageSpans(ui.node("item", "other").p.label);
+
+	const option = ui.node("item", "o0");
+	ui.send({ ev: "action", sf: ui.sf, id: option.id, act: (option.p.actions as { menu: string[] }).menu[0]! });
+	model.attachImage(NATIVE_IMAGE, { width: 1, height: 1 });
+	expectNativeImageEditor(ui.node("editor", "input").p, "");
+	ui.click("button", "save-note");
+	expectNativeImageSpans(ui.node("item", "o0").p.detail);
+
+	ui.click("col", "g1");
+	const folded = ui.children(ui.node("row", "g0.summary"));
+	expectNativeImageSpans(folded.find(node => node.p.role === "omp.ask.fold.note")?.p.spans);
+	const other = folded.find(node => node.p.title === `Other: ${formatAtomChip({ type: "image", n: 1 }).label}`)!;
+	expectNativeImageSpans(other.p.spans);
+	ui.click("text", other.id.split("/").at(-1)!);
+	expectNativeImageSpans(ui.node("item", "other").p.label);
 });
 
 test.each<[string, string, number, string[]]>([
@@ -200,6 +312,26 @@ test("terminal: a table cell's <mark> sits on the measured column width", () => 
 	expect(painted.map(row => stripEscapes(row).trimEnd()).join("\n")).toContain("Review stale x  a");
 });
 
+test("terminal: a table wider than the dialog wraps every cell in its column instead of cutting rows", () => {
+	const first =
+		"A. A long option description that runs well past the width of the dialog, the way decision forms often do";
+	const second = "Low, because the existing rule already covers it";
+	const painted = rows(
+		`<form><table><tr><th>Option</th><th>Risk</th><th>Gap left</th></tr><tr><td>${first}</td><td>${second}<br>Second line</td><td>None</td></tr></table>${choice("radio", "x", "a", "A", true)}</form>`,
+		80,
+	).map(row => stripEscapes(row).trimEnd());
+	// Each cell wraps inside its column, a row is as tall as its tallest cell and the <br> starts a line.
+	expect(painted.slice(1, 8)).toEqual([
+		"│ Option                                         Risk                    Gap   │",
+		"│                                                                        left  │",
+		"│ ──────────────────────────────────────────────────────────────────────────── │",
+		"│ A. A long option description that runs well    Low, because the        None  │",
+		"│ past the width of the dialog, the way          existing rule already         │",
+		"│ decision forms often do                        covers it                     │",
+		"│                                                Second line                   │",
+	]);
+});
+
 test.each([
 	["a paragraph", `<p><mark>${WORDS}</mark></p>`],
 	["an option row", choice("radio", "r", "fix", `<mark>${WORDS}</mark>`, true)],
@@ -221,6 +353,23 @@ test("terminal: wrapping and detached labels with for each appear once", () => {
 	expect(text.match(/Anything to add\?|Who owns this\?/g)).toEqual(["Anything to add?", "Who owns this?"]);
 });
 
+test.each([
+	["a text input", `<input name="when">`],
+	["a dropdown", `<select name="when"><option>Tonight</option><option>Weekend</option></select>`],
+])("terminal: the open field's long label wraps in full instead of ending in … (%s)", (_label, control) => {
+	const question =
+		"The migration rewrites every row of the ledger table, which takes about forty minutes on production and locks writes for the whole run. Should it run tonight or wait for the weekend window?";
+	const painted = rows(`<form><label>${question} ${control}</label></form>`, 60).map(row => stripEscapes(row));
+	const text = painted.join("\n");
+	expect(text).not.toContain("…");
+	expect(
+		painted
+			.map(row => row.replace(/^│\s*(❯\s)?|\s*│$/g, "").trim())
+			.filter(row => row !== "")
+			.join(" "),
+	).toContain(question);
+});
+
 test("terminal: a multi-line textarea placeholder paints on one row", () => {
 	const painted = rows(
 		`<form><label>Copy<textarea name="copy" placeholder="A2 → one&#10;A5 → two&#10;A8 → three"></textarea></label></form>`,
@@ -239,6 +388,7 @@ test("wraps a long textarea line and keeps the caret row visible in a short term
 	term.type(start);
 	expect(f.shows("Use the marked trail")).toBe(true);
 	expect(f.shows("the road.▏")).toBe(true);
+	expect(f.caret()?.before).toMatch(/│ .*the road\.$/);
 	expect(f.text()).not.toContain("…");
 
 	// Up steps to the wrapped row above, keeping the caret's column, instead of leaving the field.
@@ -253,10 +403,10 @@ test("wraps a long textarea line and keeps the caret row visible in a short term
 	expect(f.text()).toContain("Use the mXarked trail");
 	expect(f.text()).not.toContain("at sunrise.");
 	term.press("enter");
-	expect(f.onSubmit).toHaveBeenCalledWith({ notes: start.replace("Use the m", "Use the mX") + suffix }, []);
+	expect(f.onSubmit).toHaveBeenCalledWith({ data: { notes: start.replace("Use the m", "Use the mX") + suffix } });
 });
 
-test.each(["radio", "checkbox"])("keeps a long %s Other answer visible and editable at both ends", type => {
+test.each(["radio", "checkbox"])("wraps a long %s Other answer and keeps it editable at both ends", type => {
 	using f = formTerm(
 		`<form>${choice(type, "route", "road", "Road", true)}${choice(type, "route", "river", "River")}</form>`,
 		{ dark: true },
@@ -265,32 +415,188 @@ test.each(["radio", "checkbox"])("keeps a long %s Other answer visible and edita
 	term.press("down");
 	term.press("down");
 	term.paste(`${ANSWER}界`);
-	expect(f.text()).toMatch(/Other: ‹.*at sunrise界/);
+	const screen = term.screen();
+	const first = screen.find(row => row.includes("Other: Use the marked"))!;
+	const last = screen.find(row => row.includes("sunrise界"))!;
+	// The continuation starts under the answer's first character.
+	expect(last.match(/^│ +/)![0].length).toBe(first.indexOf("Use"));
+	expect(f.text()).not.toMatch(/[‹›]/);
 	term.press("left");
 	expect(highlighted(term.rows())).toContain("界");
-	term.resize(16, 16);
-	expect(highlighted(term.rows().filter(row => row.includes("Other:")))).toEqual([" "]);
-	term.resize(42, 16);
+	expect(f.caret(2)?.at).toBe("界");
 	term.press("delete");
 	term.type("!");
 	term.press("home");
-	expect(f.text()).toMatch(/Other: Use the marked trail.*›/);
+	expect(f.caret()).toEqual({ before: expect.stringMatching(/Other: $/), at: "U" });
 	term.type("Please ");
 	term.press("enter");
 	const edited = `Please ${ANSWER}!`;
-	expect(f.onSubmit).toHaveBeenCalledWith({ route: type === "checkbox" ? ["road", edited] : edited }, []);
+	expect(f.onSubmit).toHaveBeenCalledWith({ data: { route: type === "checkbox" ? ["road", edited] : edited } });
 });
 
-test("keeps a long ordinary input visible and editable at both ends", () => {
+test("wraps a long ordinary input under its bar and keeps it editable at both ends", () => {
 	using f = formTerm(`<form><label>Route <input name="route"></label></form>`);
 	f.term.paste(ANSWER);
-	expect(f.text()).toMatch(/│ ‹.*at sunrise/);
+	const screen = f.term.screen();
+	const first = screen.find(row => row.includes("│ Use the marked trail"))!;
+	const next = screen.find(row => row.includes("│ river and meet at sunrise"))!;
+	// The continuation sits under the answer, after its own bar.
+	expect(next.indexOf("river")).toBe(first.indexOf("Use"));
+	expect(f.text()).not.toMatch(/[‹›]/);
+	expect(f.caret()).toEqual({ before: expect.stringMatching(/│ river and meet at sunrise$/), at: " " });
 	f.term.type("!");
 	f.term.press("home");
-	expect(f.text()).toMatch(/│ Use the marked trail.*›/);
+	expect(f.caret()).toEqual({ before: expect.stringMatching(/│ $/), at: "U" });
 	f.term.type("Please ");
 	f.term.press("enter");
-	expect(f.onSubmit).toHaveBeenCalledWith({ route: `Please ${ANSWER}!` }, []);
+	expect(f.onSubmit).toHaveBeenCalledWith({ data: { route: `Please ${ANSWER}!` } });
+});
+
+test("puts the hardware cursor on a CJK input's caret so an IME composes in the field", () => {
+	using f = formTerm(`<form><label>Name <input name="name"></label></form>`);
+	expect(f.caret()).toEqual({ before: expect.stringMatching(/│ $/), at: " " });
+	f.term.type("日本語");
+	f.term.press("home");
+	f.term.press("right");
+	expect(f.caret(2)).toEqual({ before: expect.stringMatching(/│ 日$/), at: "本" });
+	// Another node (an overlay) takes the terminal's focus: its cursor, not the form's.
+	f.term.focus(null);
+	f.term.render();
+	expect(f.term.cursor()).toBeNull();
+	f.term.focus(f.term.surface.dock()[0]!);
+	// The composer holds the keys: its cursor, not the form's.
+	f.model.focused.set(false);
+	f.term.render();
+	expect(f.term.cursor()).toBeNull();
+});
+
+test.each([
+	["an unwrapped", "abc"],
+	["a wrapped", "this is not an email address but a rather long sentence"],
+])("keeps %s input's label on top and its error in the card under a long intro", (_label, value) => {
+	using f = formTerm(
+		`<form>${paragraphs(9, i => `Intro ${i + 1}`)}<label>Mail <input type="email" name="mail" required></label><label>Name <input name="name"></label></form>`,
+		{ rows: 14, columns: 42 },
+	);
+	f.term.paste(value);
+	f.term.press("tab");
+	f.term.press("tab");
+	f.term.press("enter");
+	f.term.press("shift+tab");
+	f.term.press("shift+tab");
+	const screen = f.term.screen();
+	const label = screen.findIndex(row => row.includes("❯ Mail *"));
+	expect(screen[label + 1]).toContain(`│ ${value.slice(0, 3)}`);
+	expect(screen.slice(label + 2).some(row => row.includes(f.model.error(0)!))).toBe(true);
+});
+
+test("keeps the input row and the cursor in the card when the group's top fits only down to the label", () => {
+	using f = formTerm(
+		`<form>${paragraphs(5, i => `Intro ${i + 1}`)}<label>Mail <input name="mail"></label><label>Name <input name="name"></label></form>`,
+		{ rows: 18 },
+	);
+	f.term.type("abc");
+	expect(f.caret()).toEqual({ before: expect.stringMatching(/│ abc$/), at: " " });
+});
+
+test.each([
+	["an input", `<input name="a">`],
+	["a textarea", `<textarea name="a"></textarea>`],
+])("puts the hardware cursor on a combining grapheme the caret sits inside in %s", (_label, control) => {
+	using f = formTerm(`<form><label>A ${control}</label></form>`);
+	f.term.paste("\u0301X");
+	f.term.press("home");
+	// The caret lands between `e` and its accent: the painted caret marks the whole `é`.
+	f.term.paste("e");
+	expect(f.caret()).toEqual({ before: expect.stringMatching(/│ $/), at: "é" });
+});
+
+test("puts a narrow Other answer under its label so CJK stays visible", () => {
+	using f = formTerm(`<form>${choice("radio", "r", "a", "A", true)}${choice("radio", "r", "b", "B")}</form>`, {
+		columns: 16,
+	});
+	f.term.press("down");
+	f.term.press("down");
+	f.term.paste("日本");
+	expect(f.text()).toMatch(/│ +日本 +│/);
+	expect(f.caret()).toEqual({ before: expect.stringMatching(/│ +日本$/), at: " " });
+});
+
+test("keeps a CJK answer visible in an input on the narrowest card", () => {
+	using f = formTerm(`<form><label>A <input name="a"></label></form>`, { columns: 9 });
+	f.term.paste("日本");
+	expect(f.text()).toMatch(/│ 日 +│\n│ +│ 本 +│/);
+	expect(f.caret()).toEqual({ before: expect.stringMatching(/│ 本$/), at: " " });
+});
+
+test("a paste scrolls a wrapped input back to its caret", () => {
+	using f = formTerm(`<form><label>Route <input name="route"></label></form>`, { columns: 20, rows: 10 });
+	f.term.paste(`${ANSWER} ${ANSWER}`);
+	repeatUntil(
+		() => f.term.press("up"),
+		() => f.term.cursor() === null,
+	);
+	expect(f.term.cursor()).toBeNull();
+	f.term.paste("Z");
+	expect(f.caret()?.before).toMatch(/Z$/);
+});
+
+test("draws no caret of its own while the terminal's cursor marks it, following the setting live", () => {
+	const terminalCursor = signal(true);
+	using f = formTerm(
+		`<form><label>A <input name="a"></label><label>B <textarea name="b"></textarea></label><label>C <input name="c" placeholder="your name"></label></form>`,
+		{ dark: true, terminalCursor },
+	);
+	f.term.type("日本");
+	f.term.press("left");
+	expect(f.caret(2)).toEqual({ before: expect.stringMatching(/│ 日$/), at: "本" });
+	expect(highlighted(f.term.rows())).toEqual([]);
+	terminalCursor.set(false);
+	f.term.render();
+	expect(highlighted(f.term.rows())).toEqual(["本"]);
+	terminalCursor.set(true);
+	f.term.press("tab");
+	expect(f.text()).not.toContain("▏");
+	expect(f.caret()?.before).toMatch(/│ $/);
+	// The cursor sits on a blank cell before an empty input's placeholder, not on its first letter.
+	f.term.press("tab");
+	expect(f.caret()).toEqual({ before: expect.stringMatching(/│ $/), at: " " });
+	expect(f.text()).toContain("│  your name");
+});
+
+test("keeps the form's rows under a long skip notice when the scroll bar moves an Other answer under its label", () => {
+	using f = formTerm(`<form>${choice("radio", "r", "a", "A", true)}${choice("radio", "r", "b", "B")}</form>`, {
+		columns: 23,
+		rows: 20,
+		skipNotice: "Sending your message skips these questions and sends the draft as it stands now. ".repeat(4),
+	});
+	f.term.press("down");
+	f.term.press("down");
+	f.term.paste("aaaaaa bbbbbb cccccc dddddd eeeeee ffffff gggggg hhhhhh");
+	expect(f.caret()?.before).toMatch(/hhhhhh$/);
+});
+
+test("keeps the card's height when moving onto a long Other answer that the scroll bar moves under its label", () => {
+	using f = formTerm(`<form>${choice("radio", "r", "a", "A", true)}${choice("radio", "r", "b", "B")}</form>`, {
+		columns: 23,
+		rows: 20,
+	});
+	f.term.press("down");
+	f.term.press("down");
+	f.term.paste("aaaaaa bbbbbb cccccc dddddd eeeeee ffffff gggggg hhhhhh iiiiii");
+	const height = f.term.rows().length;
+	f.term.press("up");
+	expect(f.term.rows().length).toBe(height);
+	f.term.press("down");
+	expect(f.term.rows().length).toBe(height);
+});
+
+test("puts the hardware cursor on an option note's caret", () => {
+	using f = formTerm(`<form>${choice("radio", "r", "keep", "Keep", true)}</form>`, { rows: 24 });
+	f.term.press("n");
+	f.term.type("日本");
+	f.term.press("left");
+	expect(f.caret(2)).toEqual({ before: expect.stringMatching(/^│ +日$/), at: "本" });
 });
 
 test("keeps a full-width option note caret visible with the draft warning", () => {
@@ -358,7 +664,7 @@ test("places the masked password caret after one bullet for an emoji", () => {
 	).toMatch(/│ •$/);
 	term.type("x");
 	term.press("enter");
-	expect(f.onSubmit).toHaveBeenCalledWith({ code: "😀xab" }, []);
+	expect(f.onSubmit).toHaveBeenCalledWith({ data: { code: "😀xab" } });
 });
 
 test("Up at the top of a question taller than the card scrolls up through its text before leaving it", () => {
@@ -727,9 +1033,11 @@ corpusSuite({
 		const model = new HtmlFormModel(
 			form,
 			{
-				onSubmit: (data, notes) => void events.push(`submit ${JSON.stringify({ data, notes })}`),
+				onSubmit: result =>
+					void events.push(`submit ${JSON.stringify({ data: result.data, notes: result.notes ?? [] })}`),
 				onCancel: () => void events.push("cancel"),
-				onTimeout: (data, notes) => void events.push(`timeout ${JSON.stringify({ data, notes })}`),
+				onTimeout: result =>
+					void events.push(`timeout ${JSON.stringify({ data: result.data, notes: result.notes ?? [] })}`),
 				releaseKeys: () => void events.push("releaseKeys"),
 				claimKeys: () => void events.push("claimKeys"),
 			},

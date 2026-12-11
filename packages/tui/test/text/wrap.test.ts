@@ -1,5 +1,5 @@
 import { describe, expect, it } from "bun:test";
-import { visibleWidth, wrap, wrapBeside, wrapChars, wrapHanging } from "@oh-my-pi/pi-tui/text/width";
+import { visibleWidth, wrap, wrapChars } from "@oh-my-pi/pi-tui/text/width";
 
 const UNDERLINE_ON = "\x1b[4m";
 const UNDERLINE_OFF = "\x1b[24m";
@@ -62,30 +62,5 @@ describe("wrapChars", () => {
 		const rows = wrapChars("\x1b[31mabcdef", 3);
 		expect(rows).toHaveLength(2);
 		expect(rows[1]!.startsWith("\x1b[31m")).toBe(true);
-	});
-});
-
-describe("hanging wraps", () => {
-	it("indents continuation rows under the line's own leading whitespace", () => {
-		expect(wrapHanging("    one two three four five six", 16)).toEqual([
-			"    one two",
-			"    three four",
-			"    five six",
-		]);
-		expect(wrapHanging("\tone two three four", 12)).toEqual(["\tone two", "   three", "   four"]);
-	});
-
-	it("hangs after an explicit number of cells", () => {
-		expect(wrapHanging("1. alpha beta gamma delta", 12, 3)).toEqual(["1. alpha", "   beta", "   gamma", "   delta"]);
-	});
-
-	it("falls back to a plain wrap when the hang would take over half the row", () => {
-		expect(wrapHanging("          alpha beta", 12)).toEqual(wrap("          alpha beta", 12));
-		expect(wrapHanging("  short", 20)).toEqual(["  short"]);
-	});
-
-	it("wraps content beside a prefix with a custom continuation", () => {
-		expect(wrapBeside(" 12│", "alpha beta gamma", 10, "   │")).toEqual([" 12│alpha", "   │beta", "   │gamma"]);
-		expect(wrapBeside("- ", "alpha beta", 7)).toEqual(["- alpha", "  beta"]);
 	});
 });

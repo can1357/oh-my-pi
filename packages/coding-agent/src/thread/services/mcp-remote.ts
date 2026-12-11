@@ -16,7 +16,7 @@ import type {
 	MCPToolScope,
 } from "../../mcp/manager";
 import type {
-	MCPRequestOptions,
+	MCPInputRequestOptions,
 	MCPResource,
 	MCPResourceReadResult,
 	MCPResourceTemplate,
@@ -58,7 +58,7 @@ export type McpManagerProtocol = {
 	ensureServerResources: RpcMethod<[name: string], void>;
 	waitForPendingConnections: RpcMethod<[], void>;
 	readServerResource: RpcMethod<
-		[name: string, uri: string, options: MCPRequestOptions | undefined],
+		[name: string, uri: string, options: MCPInputRequestOptions | undefined],
 		MCPResourceReadResult | undefined
 	>;
 	serverInstructions: RpcMethod<[], Map<string, string>>;

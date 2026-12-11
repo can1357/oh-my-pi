@@ -280,6 +280,21 @@ describe("OutputSink", () => {
 		expect(claims).toBe(1);
 	});
 
+	test("masks a secret split across chunks before any spill writes", async () => {
+		const { sink, file, artifact } = await spillingSink("masked", {
+			spillThreshold: 16,
+			sanitizeOutput: text => text.replaceAll("private-value", "@@keyed@@"),
+		});
+		sink.push("prefix private-");
+		sink.push("value");
+		await flush();
+		const onDisk = Bun.file(file);
+		if (await onDisk.exists()) expect(await onDisk.text()).toBe("");
+		expect(sink.preview()).toBe("ix @@keyed@@");
+		expect((await sink.dump()).artifactId).toBe("masked");
+		expect(await artifact()).toBe("prefix @@keyed@@");
+	});
+
 	test("chunks pushed while the spill file is claimed reach it in order", async () => {
 		const { file, artifact } = await spillingSink("late");
 		const claim = Promise.withResolvers<{ id: string; path: string }>();

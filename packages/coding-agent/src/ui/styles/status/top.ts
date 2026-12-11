@@ -8,7 +8,8 @@
  * - `top-band` (band): the same, opened flush left by the soft band cap and
  *   without the session title (the working row carries it).
  * - `top-rule-chip` (claude, rule): the right group alone as a chip on the
- *   status background, joined by the status separator, no caps.
+ *   status background, joined by the plain glyph of the configured separator
+ *   (the theme's dot for the powerline styles), no caps.
  *
  * The gauge is a rule in the session accent up to the context share and in
  * the border color after it. With `contextLine: "embedded"` (default) the
@@ -25,7 +26,10 @@ import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
 import { adjustHsv, formatNumber } from "@oh-my-pi/pi-utils";
 import type { StatusLineSeparatorStyle } from "../../../config/status-line-schema";
 import { sessionAccentHex } from "../../status/accent";
+import type { StatusContext } from "../../status/facts";
+import { compactionMark } from "../../status/format";
 import type { StatusTopLook } from "../../status/status-line";
+import { plainSeparator } from "./status-line";
 
 const RESET = "\x1b[0m";
 const BG_DEFAULT = "\x1b[49m";
@@ -73,9 +77,15 @@ function embeddedPercent(percent: number): string {
 	return `${percent > 0 && percent < 1 ? percent.toFixed(1) : Math.round(percent)}%`;
 }
 
+/** The gauge's window label: `1M`, `1M ×2` once compacted twice. */
+function windowLabelOf(context: StatusContext): string {
+	return formatNumber(context.window) + compactionMark(context);
+}
+
 /** Cells the embedded gauge needs for its labels (the window label alone while usage is unknown). */
-function embeddedWidth(percent: number | null, window: number): number {
-	return (percent === null ? 0 : embeddedPercent(percent).length + 2) + formatNumber(window).length + 2;
+function embeddedWidth(context: StatusContext): number {
+	const { percent } = context;
+	return (percent === null ? 0 : embeddedPercent(percent).length + 2) + windowLabelOf(context).length + 2;
 }
 
 /** The gauge rule of `width` cells between the groups. */
@@ -95,9 +105,9 @@ function gauge(look: StatusTopLook, width: number, embedded: boolean, cx: PaintC
 	let percentStart = -1;
 	let windowStart = -1;
 	let scale = width;
-	if (embedded && width >= embeddedWidth(percent, window)) {
+	if (embedded && width >= embeddedWidth(look.context)) {
 		percentLabel = percent === null ? "" : embeddedPercent(overflow ? percent : clamped);
-		windowLabel = formatNumber(window);
+		windowLabel = windowLabelOf(look.context);
 		if (overflow) {
 			percentStart = width - percentLabel.length;
 			windowStart = percentStart - 1 - windowLabel.length;
@@ -190,22 +200,21 @@ function paintTop(node: UiNode, cx: PaintContext): Block {
 	const { theme, width } = cx;
 	const chip = look.attachment === "top-rule-chip";
 	const band = look.attachment === "top-band";
-	const sep: Separator = chip ? { left: "·", right: "·" } : separatorOf(look.separator, theme);
+	const sep: Separator = chip ? plainSeparator(look.separator, theme) : separatorOf(look.separator, theme);
 	const bg = look.transparent ? BG_DEFAULT : bgSgr(theme, "statusLineBg");
 	const caps = sep.caps && !look.transparent ? sep.caps : undefined;
 	const bandCap = band && caps ? theme.symbols.symbol("sep.powerlineCapLeft") : "";
 
 	let segs = look.segs;
 	if (band) segs = segs.filter(seg => seg.key() !== "session_name");
-	const { percent, window } = look.context;
 	const embedded =
 		!chip &&
 		look.contextLine === "embedded" &&
-		window > 0 &&
+		look.context.window > 0 &&
 		segs.some(isContext) &&
 		segs.some(seg => !isContext(seg) && !BADGES.has(seg.key() ?? ""));
 	if (embedded) segs = segs.filter(seg => !isContext(seg));
-	const gaugeWidth = embedded ? embeddedWidth(percent, window) : 0;
+	const gaugeWidth = embedded ? embeddedWidth(look.context) : 0;
 
 	const fit = fitStatus(cx, segs, {
 		separatorWidth: visibleWidth(sep.left),

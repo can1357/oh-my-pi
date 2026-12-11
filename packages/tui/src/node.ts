@@ -44,6 +44,8 @@ export interface UiHandlers {
 	onToggle?: (collapsed: boolean, event: Extract<UiEvent, { type: "toggle" }>) => void;
 	onSelect?: (item: string, event: Extract<UiEvent, { type: "select" }>) => void;
 	onActivate?: (item: string, event: Extract<UiEvent, { type: "activate" }>) => void;
+	/** A windowed picker asks for entries `from … to - 1` of its list (see `TspPickerProps.window`). */
+	onRange?: (from: number, to: number, event: Extract<UiEvent, { type: "range" }>) => void;
 	onAction?: (act: string, event: Extract<UiEvent, { type: "action" }>) => void;
 	onChange?: (event: Extract<UiEvent, { type: "change" }>) => void;
 	onEdit?: (event: Extract<UiEvent, { type: "edit" }>) => void;
@@ -62,6 +64,7 @@ const HANDLER_NAMES: Readonly<Record<string, true>> = {
 	onToggle: true,
 	onSelect: true,
 	onActivate: true,
+	onRange: true,
 	onAction: true,
 	onChange: true,
 	onEdit: true,
@@ -278,18 +281,20 @@ type DerivedSource<K extends UiKind> = Pick<UiNode<K>, "props" | "children" | "k
 
 /**
  * A view of `node` with its props mapped by `map` (a transient mark laid on a block built
- * elsewhere): a node of its own with `node`'s kind, key and children, and `handlers` (default:
- * `node`'s) on the event path. Describe one or the other, never both under one surface.
+ * elsewhere): a node of its own with `node`'s kind, key and children (or `children`, views of
+ * them), and `handlers` (default: `node`'s) on the event path. Describe one or the other, never
+ * both under one surface.
  */
 export function derivedNode<K extends UiKind>(
 	node: UiNode<K>,
 	map: (props: Readonly<UiProps<K>>) => Readonly<UiProps<K>>,
 	handlers: UiHandlers = node.handlers,
+	children: Accessor<readonly UiNode[]> = node.children,
 ): UiNode<K> {
 	const props = computed(() => map(node.props()), { equals: shallowEqual });
 	return new UiNode(node.kind, handlers as Props, undefined, {
 		props,
-		children: node.children,
+		children,
 		key: node.key,
 		reveal: node.reveal,
 		scroll: node.scroll,

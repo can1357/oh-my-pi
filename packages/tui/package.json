@@ -1,6 +1,6 @@
 {
 	"name": "@oh-my-pi/pi-tui",
-	"version": "19.4.0",
+	"version": "19.5.0",
 	"description": "TSP-first terminal UI: one component tree, rendered natively over the Tern Surface Protocol or as terminal rows",
 	"keywords": [
 		"cli",
@@ -50,7 +50,8 @@
 		"fix": "oxlint --fix --fix-suggestions . && bun run fmt",
 		"fmt": "oxfmt --no-error-on-unmatched-pattern 'src/**/*.{ts,tsx}' '{test,bench,examples,scripts}/**/*.{ts,tsx}' '*.ts'",
 		"gen:glyphs": "bun scripts/gen-glyphs.ts",
-		"bench": "bun bench/engine.tsx"
+		"bench": "bun bench/engine.tsx",
+		"bench:scenarios": "bun bench/scenarios.tsx"
 	},
 	"dependencies": {
 		"@oh-my-pi/pi-natives": "catalog:",

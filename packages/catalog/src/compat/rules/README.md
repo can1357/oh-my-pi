@@ -136,7 +136,8 @@ discovery {
     borrow-responses-route "opencode-go" "opencode-zen"
     billing-variant-suffix "-free" "-contributor"
     trailing-marker "nitro" "fp8"
-    reference-only-trailing-marker "search"
+    reference-only-trailing-marker "search" "tee"
+    frontier-fold-trailing-marker "tee"
     pro-reasoning-alias "openai" "gpt-5.6-luna" "gpt-5.6-sol" "gpt-5.6-terra"
     pro-reasoning-sweep "openai" "openai-codex"
     canonical-family-token "claude" "gemini" "gpt"
@@ -146,7 +147,7 @@ discovery {
 ```
 
 `recover-canonical-params` names providers whose runtime discovery recovers intrinsic base-model parameters from the bundled canonical reference index. `borrow-responses-route` declares sibling-gateway groups whose bundled catalogs hint the responses route; a provider may belong to at most one group. `responses-route-models` pins exact ids onto a provider's responses route. `billing-variant-suffix` declares suffixes (`-free`, `-contributor`) that share a transport with their base id; nothing else — pricing in particular — is derived from the base SKU.
-`trailing-marker` declares routing/quantization markers (`[-:]<marker>$`) a reseller appends without changing model identity; `reference-only-trailing-marker` markers are stripped only when recovering bundled metadata for a proxied id, never during canonical coalescing. `pro-reasoning-alias` names the reviewed base ids the generator projects `-pro` reasoning aliases from, per provider; `pro-reasoning-sweep` names providers swept for stale generated aliases during regeneration.
+`trailing-marker` declares routing/quantization markers (`[-:]<marker>$`) a reseller appends without changing model identity; `reference-only-trailing-marker` markers are stripped only when recovering bundled metadata for a proxied id or matching catalog metrics (`int`/`tps`), never during canonical coalescing. `frontier-fold-trailing-marker` names the reference-only markers, declared before it, whose routes the model frontier chart plots as the model they serve; these routes are separately priced, so a custom model's cost fallback never borrows a price across one. A reference-only marker left out (`search`) keeps its own point and still lends pricing. `pro-reasoning-alias` names the reviewed base ids the generator projects `-pro` reasoning aliases from, per provider; `pro-reasoning-sweep` names providers swept for stale generated aliases during regeneration.
 `canonical-family-token` lists the vendor-lineage tokens that anchor generator-side canonical-family extraction and attached-version separator insertion (`gpt5` → `gpt-5`) — deliberately broader than the class taxonomy so open-weight lineages without a compat class still coalesce. `wrapper-prefix` and `synthetic-prefix` declare reseller wrapper (`duo-chat-`) and synthetic namespace (`hf:`) prefixes stripped during canonical candidate expansion; the candidate-generation and scoring algorithms stay in `scripts/equivalence.ts`, but every authored token they consume lives here.
 
 ## Cascade grammar
@@ -246,7 +247,9 @@ One object axis carries a computed form: `long-context-cost` accepts either the 
 
 `prompt-cache-lookback` is how many block positions back from a cache breakpoint the model's prompt cache looks for an earlier request's entry (Claude: 20, counting the breakpoint; a run of consecutive `tool_use` or `tool_result` blocks is one position). The coding agent reads it through `resolvePromptCacheLookback` and keeps warm-cache tool-result pruning inside the window; unassigned means no known bound.
 
-`prompt-cache-prewarm #true` marks a provider whose own endpoint accepts a `max_tokens: 0` pre-warm request: it reads the prompt, writes or refreshes the cache at its breakpoints, and returns usage with empty content and no output billed (Anthropic; rejected with streaming, budget thinking, forced `tool_choice`, and structured outputs). The coding agent's cache warmer reads it through `isPromptCachePrewarmSupported` and refreshes entries with it instead of a one-token replay, falling back to the replay for the rest of the session when the endpoint rejects it; a custom `baseUrl` reusing the provider id does not qualify. Unassigned means no pre-warm request.
+`prompt-cache-refresh` names how a provider's endpoint refreshes a prompt-cache entry without a real reply. `"prewarm"`: a `max_tokens: 0` request reads the prompt, writes or refreshes the cache at its breakpoints, and returns usage with empty content and no output billed (Anthropic; rejected with streaming, budget thinking, forced `tool_choice`, and structured outputs); only the provider's own endpoint qualifies, a custom `baseUrl` reusing the provider id does not. `"replay"`: re-send with a one-token output cap the wire enforces, read to its terminal usage (Bedrock Converse); any base URL qualifies. The coding agent's cache warmer reads it through `promptCacheRefresh`. Unassigned means no refresh: the entry expires.
+
+`remote-image-urls #false` marks a provider that rejects remote https image URLs and accepts only inline base64 data URLs. The coding agent's image broker reads it through `rejectsRemoteImageUrls` and never attaches mirror URLs for that provider. Unassigned means the API shape decides.
 
 `prompt-cache-persistent #true` marks a provider whose own endpoint keeps prompt-cache entries indefinitely (logged-in Codex accounts). The coding agent reads it through `isPromptCachePersistent` and skips idle compaction, which would only discard a prefix that stays warm; a custom `baseUrl` reusing the provider id does not qualify. Unassigned means entries expire.
 
@@ -261,7 +264,11 @@ Opted in: Muse Code `muse-spark-1.3`, `muse-spark-1.3-contributor`, and the four
 
 `image-max-edge` is the longest image edge, in pixels, a host passes to the model; it downscales larger images to fit first (Cursor: 1024 for Claude and GPT). Snapcompact reads it through `resolveImageMaxEdge` and renders frames no wider, so their glyphs reach the model at the size they were drawn; unassigned means the host keeps the image's size.
 
-`snapcompact-image-reads #true` opts a reader in to getting a fresh `read` result as snapcompact frames when `snapcompact.toolResults` is on. Frames collapse whitespace, so snapcompact draws each row's leading indentation as a count bracket (`[»2]`, `[·4]`) and keeps the `[path#TAG]` header as text beside them. On 3–4 frame reads Opus 5.5 then made exact first edits from frames within one of text (38 vs 39 of 40), so Opus 5.5+ opts in ([`classes/anthropic.kdl`](classes/anthropic.kdl)); Sonnet 5.5 (37 vs 40) and Haiku 5.5 (35 vs 40) still miscounted deep tab indents. Unassigned: `read` results stay text; other tools' results are imaged either way.
+`snapcompact-variant`, `snapcompact-frame-size`, and `snapcompact-dense-max-frame-size` set the frames a reader's snapcompact archive is drawn in: the grid (one of the `SHAPE_VARIANTS` names in `@oh-my-pi/snapcompact`), for a resolution tier that reads larger frames at no extra cost their edge in pixels, and the largest edge at which foveated middle frames may step down to the wire family's dense grid (`8on16-bw`). Snapcompact reads them through `resolveSnapcompactVariant`, `resolveSnapcompactFrameSize`, and `resolveSnapcompactDenseMaxFrameSize`. Lineage rules live in `classes/*.kdl`; [`providers/snapcompact-shape.kdl`](providers/snapcompact-shape.kdl) holds the residue. Unassigned: the wire API's grid at its own size (and its dense companion at any frame size); frames never exceed `image-max-edge`. A model's configured `snapcompactShape` overrides `snapcompact-variant` and `snapcompact-frame-size`, and an explicit setting overrides both; `snapcompact-dense-max-frame-size` still governs whether foveated middle frames step down at the resulting edge.
+
+`snapcompact-image-reads #true` opts a reader in to getting a fresh `read` result as snapcompact frames when `snapcompact.toolResults` is on; `"catalog-endpoint"` restricts that opt-in to direct requests against the provider's own catalog endpoint (`isCatalogEndpointUrl`, excluding `transport: "pi-native"`). Frames collapse whitespace, so snapcompact draws each row's leading indentation as a count bracket (`[»2]`, `[·4]`) and keeps the `[path#TAG]` header as text beside them. On 3–4 frame reads Opus 5.5 then made exact first edits from frames within one of text (38 vs 39 of 40), so Opus 5.5+ opts in class-wide ([`classes/anthropic.kdl`](classes/anthropic.kdl)); Sonnet 5.5 (37 vs 40) and Haiku 5.5 (35 vs 40) still miscounted deep tab indents. Google AI Ultra Gemini 4 Carbon (`google-interactions`) opts in with `"catalog-endpoint"` ([`classes/gemini.kdl`](classes/gemini.kdl)): 77/80 vs 79/80 exact first edits at 2048px with 82.6% fewer input tokens. Unassigned: `read` results stay text; other tools' results are imaged either way.
+
+`snapcompact-text-archive #true` gives a reader its snapcompact archive's kept text in place of the frames, the view a reader without image input gets, and its own snapcompact compaction sizes the archive by that text. DeepSeek V4.1 Flash bills images by area and cannot read 8px glyphs, so no frame layout matched its text recall at fewer tokens; it opts in on every host, as does the V4.1 Flash DeepSeek's API serves under its V4.0 ids ([`classes/deepseek.kdl`](classes/deepseek.kdl)). Gemini 3.5 Flash-Lite (`family "lite"`, `revision ">=3.5 <3.6"`) also opts in class-wide ([`classes/gemini.kdl`](classes/gemini.kdl)): on Google AI Ultra real archives its recall collapsed on frames (`0.019` at 2048px, `0.310` even at 1568px with high thinking and ultra-high media resolution, `0.000` on exact identifiers) versus `0.835` (`1.000` on exact identifiers) as plain text. Other images it is sent stay images. Unassigned: frames.
 
 The routed-subscription registry axes (`upstream-rotation`, `region-upstreams-global|us|eu`, `region-limits-eu`, `credit-rates`, `list-price-from`, `routing-family`, `policy-aliases`, `entitlement`, `default-reasoning-off`) describe a gateway whose proxy fans one model out to several upstreams. They are read through `src/compat/factory-droid.ts` by Factory Droid discovery and its request provider, not materialized by `buildModel`. A provider-wide `region-upstreams-*` rule is the upstream serving table and a model rule replaces it for that region. `list-price-from "<provider>" ["<id>"]` shows a bundled row's list price beside the subscription's own billing; unlike seed values it is resolved at runtime and degrades to the seed's zero cost when the row is gone. See [`providers/factory-droid.kdl`](providers/factory-droid.kdl), whose wire and billing pool per model are `api-routes` and `quota-tiers` rules in `runtime/behavior.kdl`.
 
@@ -375,7 +382,7 @@ behavior {
 
 ## Auth grammar
 
-Every provider has exactly one `auth "<id>" { … }` node under `auth/`; `auth/_order.kdl` holds a single `login-order "id" …` node pinning the `/login` roster order (every provider with a `login` and `show-in-login-list` unset/true must appear; providers without a login sort alphabetically after it). Runtime accessors live in `src/compat/auth.ts`. Every catalog provider (a `providers/<id>.kdl` with `default-model`) needs an auth node; `gen:compat` rejects one without.
+Every provider has exactly one `auth "<id>" { … }` node under `auth/`; `auth/_order.kdl` holds a single `login-order "id" …` node pinning the `/login` roster order (every provider with a `login` and `show-in-login-list` unset/true must appear; providers without a login sort alphabetically after it) and the `login-group` menus described below. Runtime accessors live in `src/compat/auth.ts`. Every catalog provider (a `providers/<id>.kdl` with `default-model`) needs an auth node; `gen:compat` rejects one without.
 
 ```kdl
 auth "anthropic" {
@@ -391,7 +398,7 @@ auth "anthropic" {
         state "hex"                              // hex | uuid | none
         authorize-params { code "true" }         // standard=#false drops client_id/response_type/redirect_uri/scope/PKCE/state
         instructions "Complete login in your browser…"
-        callback port=54545 path="/callback" hostname="localhost" redirect-uri="…" redirect-uri-env="VAR" port-fallback=#true manual-only=#false native-scheme=#false
+        callback port=54545 path="/callback" hostname="localhost" redirect-uri="…" redirect-uri-env="VAR" port-fallback=#true fallback-port=54546 manual-only=#false native-scheme=#false   // fallback-port: a second registered port tried when `port` is busy
         token url="https://api.anthropic.com/v1/oauth/token" body="json" { params { state "{state}" } headers { X "y" } }
         credential {
             access "access_token"                // dot path; `claim="a|b"` reads JWT claims; `literal="…"` pins a value
@@ -427,9 +434,10 @@ auth "anthropic" {
     native-auth-api "bedrock-converse-stream"     // provider transport resolves auth; scan plans pin this API without secrets
     available #false
     show-in-login-list #false
-    disabled "Why it is paused, shown to users"  // turns the provider off: no login, no credential reaches it
+    listed-from "2026-12-02T18:00:00Z"           // login pickers leave it out until this ISO UTC instant
+    disabled "Why it is paused, shown to users" from="2026-12-18T00:00:00Z" // turns the provider off: no login, no credential reaches it; from= optional
     login-warning "Account risk to accept"       // a new login asks the user to type "yes" first
-    login-group "Acme" "Acme (plan or API key)" order=1 // group related sign-in methods
+    logo "acme"                                  // show another provider's brand logo (regional or alternate deployment)
     connected-name "Acme Pro plan"               // what linked-account surfaces call the provider; `name` stays the `/login` label
     active-notice "Using your Acme Pro plan"     // transcript line when a session starts using one of the provider's models
     login-notice "Requests follow Acme's terms"  // shown once after each successful sign-in
@@ -442,15 +450,19 @@ auth "anthropic" {
 
 `login-subscription #true` marks login-sourced API keys as subscription billing, leaving pasted and environment keys metered; absent or `#false` keeps all API keys metered.
 
-`disabled "<reason>"` turns a provider off without removing its code or anyone's stored credentials: it leaves the built-in login roster, `login` and token refresh refuse it, usage probes skip it, and no key source (runtime, `models.yml`, stored, broker, env) resolves for it, so nothing calls the provider; a request names the reason. An extension that registers its own OAuth login under the paused id takes the id back, since that is the end user's choice, as does listing the id in the coding agent's `auth.unpausedProviders` setting (`setUnpausedProviders` in `@oh-my-pi/pi-ai/oauth`). Delete the line to turn it back on for everyone — stored logins come back as they were.
+`disabled "<reason>"` turns a provider off without removing its code or anyone's stored credentials: it leaves the built-in login roster, `login` and token refresh refuse it, usage probes skip it, and no key source (runtime, `models.yml`, stored, broker, env) resolves for it, so nothing calls the provider; a request names the reason. An optional `from="<instant>"` (same ISO UTC form as `listed-from`) schedules the pause: the provider works as usual until that instant, then turns off in running sessions too — loaded credential pools refilter on their next read. Use it for announced shutdowns. An extension that registers its own OAuth login under the paused id takes the id back, since that is the end user's choice, as does listing the id in the coding agent's `auth.unpausedProviders` setting (`setUnpausedProviders` in `@oh-my-pi/pi-ai/oauth`). Delete the line to turn it back on for everyone — stored logins come back as they were.
 
 `login-warning "<text>"` keeps a provider usable but makes every new login accept a risk first: the login list marks it "(at your own risk)", and `login` shows the text and starts the flow only after the user types `yes`; any other answer or a cancel stores nothing. Stored logins, token refresh and requests are not asked again. An extension that registers its own OAuth login under the id owns that prompt instead.
 
-`login-group "<menu title>" "<parent row label>" order=<positive integer>` puts related sign-in methods under one row in the interactive picker. Members share the same menu title and parent label and appear in ascending `order`. A linked member uses its `connected-name`; before sign-in it uses `name`.
+`listed-from "<instant>"` (ISO UTC, `YYYY-MM-DDTHH:mm:ssZ` or with three fractional-second digits) holds a launch: until that instant the provider is left out of every login picker — `/login`, setup, `omp login`, `omp auth-broker login`/`list` and RPC `get_login_providers`. A machine that already holds a login for it lists it as before. Nothing else waits: `/login <id>` still reaches it, and stored logins, token refresh, requests and `/logout` work as usual. An extension that registers its own OAuth login under the id is listed at once. A login group left with one listed member shows that member in its place.
+
+`login-group "<id>" "<id>" … title="<menu title>" label="<row label>"` in `auth/_order.kdl` puts one vendor's sign-in methods, regions and plans under one row of the interactive picker, placed where the first member sits in `login-order`; opening it lists the members in the order given under `title`. The row shows the first member's logo and the first configured member's credential state. Members must have a listed login and belong to one group; a group needs two. A linked member uses its `connected-name`; before sign-in it uses `name`. A group left with one listed member shows that member in its place.
+
+`logo "<provider id>"` makes the provider show another provider's brand logo wherever provider marks appear (pickers, the composer chip, notices), for a regional or alternate deployment whose own id has no logo (`kimi-code-global` → `kimi-code`, `siliconflow-cn` → `siliconflow`). Absent, the provider's own id names its logo.
 
 `connected-name "<text>"` names the provider on every surface after an account is linked — login success lines, model picker provider scopes, logout and account rows, usage and status output — while `name` stays the pre-sign-in label in the `/login` list. Absent, those surfaces keep showing the provider id (title-cased where they already did). `active-notice "<text>"` adds one dim transcript line, `<text> · <model name>`, when the session switches to one of the provider's models or first runs a turn on one; it shows once per model per session.
 
-`login-notice "<text>"` adds a dim line under the login success line. `manage-url "<url>" label="<text>"` is the host's page where the user turns the app's access on or off; `label` is optional. Login output links it, and the model picker can open it. A `label` on `sign-out hook="…"` tells the account picker to offer two distinct actions: signing out on this device (without running the hook) and disconnecting the account (running the hook and removing the stored login). The same picker links to `manage-url`. Without a sign-out label, the existing sign-out action still runs the hook when present. `required-scope "<scope>"` names the OAuth scope a login must hold to serve requests; a login whose granted `scope` lacks it stays signed in, but the provider appears off.
+`login-notice "<text>"` adds a warning-toned line under the login success line. `manage-url "<url>" label="<text>"` is the host's page where the user turns the app's access on or off; `label` is optional. Login output links it, and the model picker can open it. A `label` on `sign-out hook="…"` tells the account picker to offer two distinct actions: signing out on this device (without running the hook) and disconnecting the account (running the hook and removing the stored login). The same picker links to `manage-url`. Without a sign-out label, the existing sign-out action still runs the hook when present. `required-scope "<scope>"` names the OAuth scope a login must hold to serve requests; a login whose granted `scope` lacks it stays signed in, but the provider appears off.
 
 Login kinds:
 
@@ -502,6 +514,23 @@ provider "muse-code" {
     }
 }
 ```
+
+`endpoint-type "engine"` or `endpoint-type "gateway"` at a provider root makes the id a models.yml endpoint `type`: a custom provider naming it gets `providerType: "<id>"`, so this file's rules apply under the custom provider's name. Wire-compat-only files may declare it (`providers/sglang.kdl`); it compiles into `endpointTypes` in `rules.json`, read through `endpointTypes()`. Adding an engine is one file: the marker plus its `on-api "openai-completions"` dialect. An `alias "<name>" …` child under the marker names other engines that serve the same wire (e.g. `aphrodite` under `vllm`); a models.yml `type` naming one resolves to the marked id. Aliases compile into `endpointTypeAliases` (`endpointTypeAliases()`); an alias may not repeat or name another endpoint type.
+
+`detect` children under the marker fingerprint the type for custom providers that declare no `type`. Detection makes only GETs, never inference: `{base}/models` plus every path a `detect` names, under the server root (the base URL minus a trailing `/v1`; `endpointProbePlan` / `endpointRootUrl` in `src/compat/endpoint-detection.ts`). One `detect` is one sufficient signal; its properties must all hold, and a type matches when any of its `detect` nodes does:
+
+```kdl
+endpoint-type "engine" {
+    detect owned-by="vllm"                                       // every /models entry's owned_by
+    detect owned-by="organization_owner" entry-keys="id object owned_by"  // entry-keys: exact keyset; entry-has: required keys
+    detect server="llama.cpp"                                    // some probed response's Server header starts with this
+    detect header-prefix="x-litellm-"                            // some probed response has a header name with this prefix (lowercase)
+    detect get="/live" json-key="message" json-equals="Service is live"  // root-relative GET, 2xx, dotted JSON key (equals / present)
+    detect get="/" text-prefix="Ollama is running"               // …or a text-prefix body; `get` alone needs a 2xx JSON body
+}
+```
+
+Entry properties read every entry of a successful, non-empty listing. `detectEndpointType` keeps only the strongest matching level — server identity (`server`, `header-prefix`, `get`) over card owner (`owned-by`) over card shape (`entry-keys`, `entry-has`) — and yields no type when two types match there. So a gateway's headers or a frontend's own route beat the card of an engine behind it; encode a weak signal (a generic owner literal, a stock `Server` header, a bare keyset) only together with the signal that makes it specific. Rules compile into `endpointTypeDetection`; the compiler rejects unknown or empty properties, positional values, body checks without `get`, `json-equals` without `json-key`, a `get` path not starting with `/`, a `detect` outside `endpoint-type`, and one rule declared for two types. Probe outcomes are cached per provider and base URL (`readEndpointTypeDetection` / `writeEndpointTypeDetection`): a detected type for 7 days, no match for 1 day, transport failures not at all.
 
 Only `discovery` enrolls a provider in `generate-models.ts`; providers without it are never fetched at generation time (see the `charm-hyper` entry for why a live gateway deliberately omits it).
 

@@ -155,23 +155,6 @@ export function parseXAIAccessTokenPayload(jwt: string): Record<string, unknown>
 	}
 }
 
-/**
- * Check whether a JWT access token is at or past its `exp` claim (with an
- * optional refresh-skew margin).
- *
- * Returns `false` for malformed input because this is a refresh-trigger check,
- * not token validation.
- */
-export function isXAIAccessTokenExpiring(jwt: string, skewSeconds: number = 0): boolean {
-	const payload = parseXAIAccessTokenPayload(jwt);
-	if (!payload) return false;
-	const exp = payload.exp;
-	if (typeof exp !== "number" || !Number.isFinite(exp)) return false;
-	const now = Math.floor(Date.now() / 1000);
-	const skew = Math.max(0, Math.floor(skewSeconds));
-	return exp <= now + skew;
-}
-
 /** Extract the stable xAI subject UUID from an access token. */
 export function extractXAIAccessTokenSubject(jwt: string): string | undefined {
 	const sub = parseXAIAccessTokenPayload(jwt)?.sub;

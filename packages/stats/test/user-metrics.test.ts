@@ -1,9 +1,5 @@
 import { describe, expect, it } from "bun:test";
-import {
-	computeUserMessageMetrics,
-	EMPTY_USER_METRICS,
-	type UserMessageMetrics,
-} from "@oh-my-pi/omp-stats/user-metrics";
+import { computeUserMessageMetrics, type UserMessageMetrics } from "@oh-my-pi/omp-stats/user-metrics";
 
 type Signal = keyof Omit<UserMessageMetrics, "chars" | "words">;
 
@@ -120,11 +116,6 @@ describe("computeUserMessageMetrics", () => {
 			expect(computeUserMessageMetrics(text)[signal]).toBe(expected);
 		});
 	}
-
-	it("returns zeros for empty / whitespace-only text", () => {
-		expect(computeUserMessageMetrics("")).toEqual({ ...EMPTY_USER_METRICS });
-		expect(computeUserMessageMetrics("   \n\t ")).toEqual({ ...EMPTY_USER_METRICS });
-	});
 
 	it("zeros out behavior signals on long structured prompts but still counts the raw text", () => {
 		// >= 3 non-empty prose lines after stripping = deliberate prompt, not a tantrum.

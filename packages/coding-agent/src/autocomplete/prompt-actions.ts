@@ -8,6 +8,7 @@ import {
 	type InternalUrlCallerContext,
 	isInternalUrlPrefix,
 } from "../internal-urls/completion";
+import { modelMentionSelector } from "../session/model-mention-syntax";
 import { formatKeyHints } from "../ui/keys/hints";
 import {
 	type AutocompleteItem,
@@ -29,20 +30,15 @@ import {
 } from "./model-mention";
 
 import {
+	extractSecretMentionPrefix,
 	type MentionCategoryId,
 	type MentionItem,
 	type ModelsMentionHost,
+	type SecretsMentionHost,
 	UnifiedMentionEngine,
 	type UnifiedMentionSnapshot,
 } from "./mentions";
 import { getPromptActionPrefix } from "./tokens";
-
-let emojiAutocompleteEnabled = true;
-
-/** Default for standalone providers; an interactive session reads its own live setting. */
-export function setEmojiAutocompleteEnabled(enabled: boolean): void {
-	emojiAutocompleteEnabled = enabled;
-}
 
 interface PromptActionDefinition {
 	id: string;
@@ -57,6 +53,44 @@ interface PromptActionAutocompleteItem extends AutocompleteItem {
 	execute: (prefix: string) => void;
 }
 
+/** A slash command's argument at the caret: `/switch opu` → the `switch` command and `opu`. */
+interface SlashArgument {
+	command: SlashCommand;
+	argument: string;
+}
+
+/** Whether `command` consumes argument text, which then stays out of prompt-text completion. */
+function acceptsArguments(command: SlashCommand): boolean {
+	return !("allowArgs" in command) || command.allowArgs !== false;
+}
+
+/**
+ * The model selector a `/model`-style argument is being typed as (`/switch opu` → `opu`). `@` role
+ * aliases stay with the command's own argument completions.
+ */
+function modelArgumentOf(slash: SlashArgument | undefined): string | undefined {
+	if (!slash?.command.modelArgument || /\s/.test(slash.argument) || slash.argument.startsWith("@")) return undefined;
+	return slash.argument;
+}
+
+/** The `^` mention a model argument is queried as (`opus` → `^opus`). */
+function modelArgumentMention(argument: string): string {
+	return argument.startsWith("^") ? argument : `^${argument}`;
+}
+
+/**
+ * Present a `^` model snapshot as the completion of a slash command's model `argument`: rows insert
+ * the bare selector, and no scope bar shows, whose scopes would rewrite the argument into an `@` token.
+ */
+function asModelArgument(snapshot: UnifiedMentionSnapshot, argument: string): UnifiedMentionSnapshot {
+	return {
+		...snapshot,
+		prefix: argument,
+		items: snapshot.items.map(item => ({ ...item, insertText: modelMentionSelector(item.insertText) })),
+		mention: { ...snapshot.mention, prefix: argument, scopes: [], scope: undefined },
+	};
+}
+
 interface PromptActionAutocompleteOptions {
 	commands: SlashCommand[];
 	basePath: string;
@@ -68,6 +102,8 @@ interface PromptActionAutocompleteOptions {
 	modelMentions?: ModelMentionCandidateSource;
 	/** Host powering the unified `@` / `^` / `#<N>` mention palette's models source. */
 	mentionModels?: ModelsMentionHost;
+	/** Metadata-only host for the `@s:` mention scope. */
+	secrets?: SecretsMentionHost;
 	/** Recently accessed workspace files to boost in unified `@` mention results. */
 	recentFiles?: () => readonly string[];
 	/** Pre-configured unified mention engine (overrides default construction). */
@@ -137,9 +173,10 @@ export class PromptActionAutocompleteProvider implements AutocompleteProvider {
 		commandUsage?: (name: string) => number,
 		internalUrlCaller?: () => InternalUrlCallerContext,
 		modelMentions?: ModelMentionCandidateSource,
-		emojiAutocomplete: () => boolean = () => emojiAutocompleteEnabled,
+		emojiAutocomplete: () => boolean = () => true,
 		mentionOptions?: {
 			mentionModels?: ModelsMentionHost;
+			secrets?: SecretsMentionHost;
 			recentFiles?: () => readonly string[];
 			unifiedMentions?: UnifiedMentionEngine;
 		},
@@ -152,11 +189,12 @@ export class PromptActionAutocompleteProvider implements AutocompleteProvider {
 		this.#actions = actions;
 		this.#unifiedMentions =
 			mentionOptions?.unifiedMentions ??
-			(mentionOptions?.mentionModels
+			(mentionOptions?.mentionModels || mentionOptions?.secrets
 				? new UnifiedMentionEngine({
 						getBasePath: () => this.#internalUrlCaller().cwd ?? basePath,
 						getCurrentSessionId: () => this.#internalUrlCaller().sessionId,
 						models: mentionOptions.mentionModels,
+						secrets: mentionOptions.secrets,
 						recentFiles: mentionOptions.recentFiles,
 					})
 				: undefined);
@@ -164,6 +202,10 @@ export class PromptActionAutocompleteProvider implements AutocompleteProvider {
 
 	warmMentions(): void {
 		this.#unifiedMentions?.warm();
+	}
+
+	invalidateSecrets(): void {
+		this.#unifiedMentions?.invalidateSecrets();
 	}
 
 	trySyncMentionCompletion(
@@ -174,7 +216,14 @@ export class PromptActionAutocompleteProvider implements AutocompleteProvider {
 	): UnifiedMentionSnapshot | null {
 		if (!this.#unifiedMentions) return null;
 		const textBeforeCursor = (lines[cursorLine] ?? "").slice(0, cursorCol);
-		if (this.#isInSlashCommandArguments(lines, cursorLine, textBeforeCursor)) return null;
+		const slash = this.#slashArgument(lines, cursorLine, textBeforeCursor);
+		const model = modelArgumentOf(slash);
+		if (model !== undefined) {
+			const mention = modelArgumentMention(model);
+			const snapshot = this.#unifiedMentions.querySync([mention], 0, mention.length);
+			return snapshot && asModelArgument(snapshot, model);
+		}
+		if (slash && acceptsArguments(slash.command)) return null;
 		return this.#unifiedMentions.querySync(lines, cursorLine, cursorCol, lock);
 	}
 
@@ -188,7 +237,21 @@ export class PromptActionAutocompleteProvider implements AutocompleteProvider {
 	): Promise<UnifiedMentionSnapshot | null> {
 		if (!this.#unifiedMentions) return Promise.resolve(null);
 		const textBeforeCursor = (lines[cursorLine] ?? "").slice(0, cursorCol);
-		if (this.#isInSlashCommandArguments(lines, cursorLine, textBeforeCursor)) return Promise.resolve(null);
+		const slash = this.#slashArgument(lines, cursorLine, textBeforeCursor);
+		const model = modelArgumentOf(slash);
+		if (model !== undefined) {
+			const mention = modelArgumentMention(model);
+			return this.#unifiedMentions
+				.queryAsync(
+					[mention],
+					0,
+					mention.length,
+					signal,
+					onPartial && (partial => onPartial(asModelArgument(partial, model))),
+				)
+				.then(snapshot => snapshot && asModelArgument(snapshot, model));
+		}
+		if (slash && acceptsArguments(slash.command)) return Promise.resolve(null);
 		return this.#unifiedMentions.queryAsync(lines, cursorLine, cursorCol, signal, onPartial, lock);
 	}
 
@@ -223,6 +286,8 @@ export class PromptActionAutocompleteProvider implements AutocompleteProvider {
 				return snapshot.items.length > 0 ? { items: [...snapshot.items], prefix: snapshot.prefix } : null;
 			}
 		}
+		// If unified completion is absent or not applicable, never fall back to Files for `@s:`.
+		if (extractSecretMentionPrefix(textBeforeCursor)) return null;
 		if (!this.#outranksModelMention(lines, cursorLine, textBeforeCursor)) {
 			const modelMention = await this.#modelMentionSuggestions(textBeforeCursor, signal, onPartial);
 			if (modelMention) return modelMention;
@@ -289,16 +354,22 @@ export class PromptActionAutocompleteProvider implements AutocompleteProvider {
 	}
 
 	#isInSlashCommandArguments(lines: string[], cursorLine: number, textBeforeCursor: string): boolean {
+		const slash = this.#slashArgument(lines, cursorLine, textBeforeCursor);
+		return slash !== undefined && acceptsArguments(slash.command);
+	}
+
+	/** The command and argument text when the caret is past a leading `/command ` on the prompt's first line. */
+	#slashArgument(lines: string[], cursorLine: number, textBeforeCursor: string): SlashArgument | undefined {
 		const leadingSlashStart = findLeadingSlashCommandStart(textBeforeCursor);
 		if (leadingSlashStart === null || lines.slice(0, cursorLine).some(line => (line || "").trim() !== "")) {
-			return false;
+			return undefined;
 		}
 		const commandText = textBeforeCursor.slice(leadingSlashStart);
 		const spaceIndex = commandText.indexOf(" ");
-		if (spaceIndex === -1) return false;
+		if (spaceIndex === -1) return undefined;
 		const commandName = commandText.slice(1, spaceIndex);
 		const command = this.#commands.find(cmd => cmd.name === commandName || cmd.aliases?.includes(commandName));
-		return command !== undefined && (!("allowArgs" in command) || command.allowArgs !== false);
+		return command && { command, argument: commandText.slice(spaceIndex + 1) };
 	}
 
 	#outranksModelMention(lines: string[], cursorLine: number, textBeforeCursor: string): boolean {
@@ -353,6 +424,9 @@ export class PromptActionAutocompleteProvider implements AutocompleteProvider {
 	}
 
 	getForceFileSuggestions(lines: string[], line: number, col: number, signal?: AbortSignal) {
+		if (extractSecretMentionPrefix((lines[line] ?? "").slice(0, col))) {
+			return this.getSuggestions(lines, line, col, signal);
+		}
 		return this.#baseProvider.getForceFileSuggestions(lines, line, col, signal);
 	}
 
@@ -362,6 +436,9 @@ export class PromptActionAutocompleteProvider implements AutocompleteProvider {
 
 	getInlineHint(lines: string[], cursorLine: number, cursorCol: number): string | null {
 		return this.#baseProvider.getInlineHint?.(lines, cursorLine, cursorCol) ?? null;
+	}
+	trySyncMidPromptSlashCompletion(lines: string[], cursorLine: number, cursorCol: number) {
+		return this.#baseProvider.trySyncMidPromptSlashCompletion(lines, cursorLine, cursorCol);
 	}
 	trySyncSlashCompletion(textBeforeCursor: string): { items: AutocompleteItem[]; prefix: string } | null {
 		return this.#baseProvider.trySyncSlashCompletion?.(textBeforeCursor) ?? null;
@@ -462,9 +539,10 @@ export function createPromptActionAutocompleteProvider(
 		options.internalUrlCaller,
 		options.modelMentions,
 		options.emojiAutocomplete,
-		options.mentionModels || options.unifiedMentions || options.recentFiles
+		options.mentionModels || options.unifiedMentions || options.recentFiles || options.secrets
 			? {
 					mentionModels: options.mentionModels,
+					secrets: options.secrets,
 					recentFiles: options.recentFiles,
 					unifiedMentions: options.unifiedMentions,
 				}

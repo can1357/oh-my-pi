@@ -5,6 +5,8 @@ import { Agent, AgentBusyError, ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
+import * as registry from "@oh-my-pi/pi-coding-agent/collab/registry";
+import { MAX_REPLICATED_PAYLOAD_BYTES } from "@oh-my-pi/pi-coding-agent/collab/replication-shrink";
 import { KeybindingsManager, setKeybindings } from "@oh-my-pi/pi-coding-agent/config/keybindings/keybindings";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -33,8 +35,10 @@ import * as clipboard from "@oh-my-pi/pi-coding-agent/utils/clipboard";
 import { formatNumber, TempDir } from "@oh-my-pi/pi-utils";
 import { PlanReviewModel } from "../src/ui/overlays/panels/plan-review-model";
 import { initTheme } from "../src/ui/theme/service";
+import { installInMemoryRelay, uninstallInMemoryRelay } from "./collab/helpers/in-memory-relay";
 import { createInteractiveModeContext, renderTranscript } from "./helpers/interactive-mode-context";
 import { createModeTerminal, type ModeTerminal, pressKey, renderRows } from "./helpers/mode-terminal";
+import { joinWelcomed, runDeferred, startHost } from "./helpers/tcodingagen21";
 
 const PLAN = "local://PLAN.md";
 const SONNET = "anthropic/claude-sonnet-4-5";
@@ -185,7 +189,7 @@ describe("InteractiveMode plan review rendering", () => {
 	beforeAll(async () => {
 		initTheme();
 		resetSettingsForTest();
-		sharedTempDir = TempDir.createSync("@pi-plan-review-shared-");
+		sharedTempDir = TempDir.createSync("pi-plan-review-shared-");
 		await Settings.init({ inMemory: true, cwd: sharedTempDir.path() });
 		authStorage = await AuthStorage.create(path.join(sharedTempDir.path(), "testauth.db"));
 		authStorage.keys.setRuntime("anthropic", "test-key");
@@ -205,7 +209,7 @@ describe("InteractiveMode plan review rendering", () => {
 	}
 
 	beforeEach(async () => {
-		tempDir = TempDir.createSync("@pi-plan-review-");
+		tempDir = TempDir.createSync("pi-plan-review-");
 		const model = modelRegistry.find("anthropic", SONNET_ID);
 		if (!model) throw new Error("Expected claude-sonnet-4-5 to exist in registry");
 		session = new AgentSession({
@@ -361,7 +365,6 @@ describe("InteractiveMode plan review rendering", () => {
 			confirms ? [["Exit plan mode?", "This exits plan mode without approving a plan."]] : [],
 		);
 		expect(mode.planModeEnabled).toBe(confirms);
-		expect(mode.planModePaused).toBe(!confirms);
 	});
 
 	it("forwards each submitted plan to the review overlay", async () => {
@@ -374,6 +377,185 @@ describe("InteractiveMode plan review rendering", () => {
 		expect(review.mock.calls[0]?.[0]).toContain("First plan");
 		expect(review.mock.calls[1]?.[0]).toContain("Second plan");
 		expect(review.mock.calls[1]?.[0]).not.toContain("First plan");
+	});
+
+	describe("collab plan review", () => {
+		beforeEach(() => {
+			installInMemoryRelay();
+			const publish = registry.publishCollabHost;
+			vi.spyOn(registry, "publishCollabHost").mockImplementation((source, options) =>
+				publish(source, { ...options, dir: tempDir.path() }),
+			);
+		});
+
+		afterEach(async () => {
+			await runDeferred();
+			uninstallInMemoryRelay();
+		});
+
+		it("offers the plan only to writers and executes their enabled pick once", async () => {
+			const plan = "# Retire a worker\n\nDrain it before shutdown.";
+			await planReady(plan);
+			contextUsage(9600, 10_000);
+			const clear = stubClear();
+			const prompt = stubPrompt();
+			const host = await startHost(mode);
+			const { settled } = await openReview();
+			expect(host.inputRequired).toBe(true);
+			const reader = await joinWelcomed(host.viewLink);
+			reader.barrier();
+			await reader.expect("error"); // No pending review in the reader's welcome.
+			const writer = await joinWelcomed(host.link);
+			const { request } = await writer.expect("ui-request");
+			if (request.kind !== "select") throw new Error("expected plan choices");
+			expect(request.approval).toBe(true);
+			expect(request.title).toContain("Drain it before shutdown.");
+			const labels = request.options.map(option => (typeof option === "string" ? option : option.label));
+			expect(labels).toContain("Approve and execute");
+			expect(labels).not.toContain("Approve and keep context");
+			writer.send({ t: "ui-response", reqId: request.reqId, value: "Approve and execute" });
+			await settled;
+			pressKey(mode.shell, "enter");
+			expect(clear).toHaveBeenCalledTimes(1);
+			expect(prompt.mock.calls.filter(isPlanApprovedCall)).toHaveLength(1);
+			expect(mode.shell.overlays.open()).toBe(false);
+			expect(host.inputRequired).toBe(false);
+		});
+
+		it("withdraws a locally dismissed review and ignores its late guest approval", async () => {
+			await planReady();
+			const prompt = stubPrompt();
+			const host = await startHost(mode);
+			const writer = await joinWelcomed(host.link);
+			const { settled } = await openReview();
+			expect(host.inputRequired).toBe(true);
+			const { request } = await writer.expect("ui-request");
+			pressKey(mode.shell, "escape");
+			await settled;
+			expect((await writer.expect("ui-request-end")).reqId).toBe(request.reqId);
+			writer.send({ t: "ui-response", reqId: request.reqId, value: "Approve and execute" });
+			await writer.expect("ui-request-end");
+			expect(mode.planModeEnabled).toBe(true);
+			expect(prompt).not.toHaveBeenCalled();
+			expect(host.inputRequired).toBe(false);
+		});
+
+		it("requires a fresh guest approval for the disk revision and execution tier", async () => {
+			await openTieredPlanReview();
+			const draft = "# Retire the worker\n\nShut it down.";
+			const revised = "# Retain the worker\n\nKeep it running.";
+			await writePlan(draft);
+			const dispatched: Array<{ prompt: string; model?: string }> = [];
+			vi.spyOn(session, "prompt").mockImplementation(async (text, options) => {
+				if (options?.synthetic) dispatched.push({ prompt: text, model: session.model?.id });
+				return true;
+			});
+			stubClear();
+			const host = await startHost(mode);
+			const writer = await joinWelcomed(host.link);
+			const { settled } = await openReview();
+			const first = (await writer.expect("ui-request")).request;
+			expect(first.title).toContain(draft);
+			await writePlan(revised);
+			writer.send({ t: "ui-response", reqId: first.reqId, value: "Approve and execute" });
+			const fresh = await Promise.race([writer.until("ui-request"), settled.then(() => undefined)]);
+			expect(dispatched).toEqual([]);
+			if (fresh?.request.kind !== "select") throw new Error("expected a fresh review of the disk revision");
+			expect(fresh.request.title).toContain(revised);
+			expect(fresh.request.title).toContain("default:");
+			const labels = (options: Array<string | { label: string }>) =>
+				options.map(option => (typeof option === "string" ? option : option.label));
+			expect(labels(fresh.request.options).some(label => label.includes("keep context"))).toBe(false);
+
+			pressKey(mode.shell, "right");
+			expect((await writer.expect("ui-request-end")).reqId).toBe(fresh.request.reqId);
+			const changed = (await writer.expect("ui-request")).request;
+			if (changed.kind !== "select") throw new Error("expected a tier selection");
+			expect(changed.title).toContain("slow:");
+			const keep = labels(changed.options).find(label => label.includes("keep context"));
+			if (!keep) throw new Error("Keep Context missing on the larger tier");
+			writer.send({ t: "ui-response", reqId: fresh.request.reqId, value: "Approve and execute" });
+			expect((await writer.expect("ui-request-end")).reqId).toBe(fresh.request.reqId);
+			expect(dispatched).toEqual([]);
+			writer.send({ t: "ui-response", reqId: changed.reqId, value: keep });
+			await settled;
+			expect(dispatched).toEqual([{ prompt: expect.stringContaining(revised), model: "claude-opus-4-6" }]);
+			expect(dispatched[0]?.prompt).not.toContain(draft);
+		});
+
+		it("keeps an oversized review local for both connected and joining writers", async () => {
+			// Fits in UTF-16 code units but not the relay's UTF-8 byte budget.
+			const plan = `# Rollout\n\n${"界".repeat(Math.ceil(MAX_REPLICATED_PAYLOAD_BYTES / 3))}\nFinal step.`;
+			await planReady(plan);
+			stubClear();
+			const prompt = stubPrompt();
+			const host = await startHost(mode);
+			const warnings: string[] = [];
+			const writer = await joinWelcomed(host.link, {
+				onFrame: frame => {
+					if (frame.t === "event" && frame.event.type === "notice" && frame.event.level === "warning")
+						warnings.push(frame.event.message);
+				},
+			});
+			const { settled } = await openReview();
+			expect(host.inputRequired).toBe(false);
+			const lateWriter = await joinWelcomed(host.link);
+			for (const peer of [writer, lateWriter]) {
+				peer.barrier();
+				await peer.expect("error"); // No live or replayed request precedes the barrier.
+			}
+			expect(warnings.some(message => message.includes("host terminal"))).toBe(true);
+			pressKey(mode.shell, "enter");
+			await settled;
+			expect(prompt).toHaveBeenCalledWith(expect.stringContaining(plan), { synthetic: true });
+		});
+
+		it("replaces a review after an edit and rejects approvals of the earlier text", async () => {
+			await planReady("# First revision\n\nDo the thing.");
+			const prompt = stubPrompt();
+			const host = await startHost(mode);
+			const writer = await joinWelcomed(host.link);
+			const review = catchReview();
+			const { settled } = await openReview();
+			const first = (await writer.expect("ui-request")).request;
+			pressKey(mode.shell, "down");
+			review.current!.setPlanContent("# Second revision\n\nDo not do the thing.");
+			expect((await writer.expect("ui-request-end")).reqId).toBe(first.reqId);
+			const second = (await writer.expect("ui-request")).request;
+			expect(second.title).toContain("Second revision");
+			expect(second.reqId).not.toBe(first.reqId);
+			writer.send({ t: "ui-response", reqId: first.reqId, value: "Approve and execute" });
+			expect((await writer.expect("ui-request-end")).reqId).toBe(first.reqId);
+			expect(host.inputRequired).toBe(true);
+			writer.send({ t: "ui-response", reqId: second.reqId });
+			await settled;
+			expect(mode.planModeEnabled).toBe(true);
+			expect(prompt).not.toHaveBeenCalled();
+			expect(mode.shell.overlays.open()).toBe(false);
+		});
+
+		it("saves from a writer without resolving the plan or opening a local path picker", async () => {
+			const plan = "# Rollout\n\nUse two stages.";
+			await planReady(plan);
+			const saved = Promise.withResolvers<void>();
+			vi.spyOn(mode, "showStatus").mockImplementation(message => {
+				if (message.startsWith("Saved plan to")) saved.resolve();
+			});
+			const host = await startHost(mode);
+			const writer = await joinWelcomed(host.link);
+			const { settled } = await openReview();
+			const { request } = await writer.expect("ui-request");
+			writer.send({ t: "ui-response", reqId: request.reqId, value: "Save" });
+			const next = (await writer.until("ui-request")).request;
+			const file = Bun.file(path.join(tempDir.path(), planSaveFileName("Plan")));
+			await saved.promise;
+			expect(await file.text()).toBe(plan);
+			expect(host.inputRequired).toBe(true);
+			writer.send({ t: "ui-response", reqId: next.reqId });
+			await settled;
+			expect(mode.shell.overlays.open()).toBe(false);
+			expect(mode.planModeEnabled).toBe(true);
+		});
 	});
 
 	it("keeps the review open when a remote answer is stale, disabled, incomplete, or names no selectable tier", async () => {
@@ -675,7 +857,7 @@ describe("InteractiveMode plan review rendering", () => {
 		await secondApproval;
 	});
 
-	it("pausing plan mode closes an open review so it cannot approve the paused plan", async () => {
+	it("exiting plan mode closes an open review and keeps the unapproved draft", async () => {
 		await enterPlanMode({}, "# Plan\n\nEdit files.");
 		const prompt = stubPrompt();
 		vi.spyOn(mode, "showHookConfirm").mockResolvedValue(true);
@@ -686,12 +868,13 @@ describe("InteractiveMode plan review rendering", () => {
 		term.press("enter");
 		await settled;
 
-		expect(mode.planModePaused).toBe(true);
+		expect(session.getPlanModeState()).toBeUndefined();
+		expect(await Bun.file(localPath(PLAN)).text()).toBe("# Plan\n\nEdit files.");
 		expect(mode.shell.overlays.open()).toBe(false);
 		expect(prompt).not.toHaveBeenCalled();
 	});
 
-	it("a dismissed review cannot inject an approved plan after /plan pauses", async () => {
+	it("a dismissed review cannot inject an approved plan after /plan exits", async () => {
 		mode.stop();
 		await mode.shell.stop();
 		term.dispose();
@@ -731,7 +914,7 @@ describe("InteractiveMode plan review rendering", () => {
 		await mode.handlePlanModeCommand();
 		await session.prompt("What does the second step mean?");
 
-		expect(session.sessionManager.buildSessionContext().mode).toBe("plan_paused");
+		expect(session.sessionManager.buildSessionContext().mode).toBe("none");
 		expect(messageCounts).toEqual([1]);
 	});
 
@@ -1287,7 +1470,7 @@ describe("InteractiveMode plan review rendering", () => {
 
 	interface TierCase {
 		name: string;
-		plan: string;
+		plan?: string;
 		tier?: string;
 		model: string;
 		auto?: boolean;
@@ -1299,11 +1482,19 @@ describe("InteractiveMode plan review rendering", () => {
 		{ name: "keeps the plan model when the slider picks the plan tier", plan: OPUS, tier: "slow", model: OPUS_ID },
 		{ name: "keeps DEFAULT(auto) on the default tier", plan: OPUS, tier: "default", model: SONNET_ID, auto: true },
 		{ name: "applies the tier after compaction", plan: OPUS, tier: "default", model: SONNET_ID, choice: "compact" },
+		// Without a plan role, plan mode records no pre-plan model to restore; the picked tier still applies (#22392).
+		{
+			name: "applies the tier after compaction without a plan role",
+			tier: "slow",
+			model: OPUS_ID,
+			choice: "compact",
+		},
 		// A lone plan role yields a singleton tier: no slider, no selection, so the pre-plan model returns.
 		{ name: "restores the pre-plan model when no slider is shown", plan: OPUS, model: SONNET_ID },
 	])("$name", async ({ plan, tier, model, auto, choice = "keep" }) => {
 		if (auto) session.setThinkingLevel(AUTO_THINKING, true);
-		await enterPlanMode(tier ? { default: SONNET, slow: OPUS, plan } : { plan });
+		const planRole: Record<string, string> = plan ? { plan } : {};
+		await enterPlanMode(tier ? { default: SONNET, slow: OPUS, ...planRole } : planRole);
 		contextUsage(undefined);
 		stubPrompt();
 		vi.spyOn(mode, "handleCompactCommand").mockResolvedValue("ok");
@@ -1383,6 +1574,26 @@ describe("InteractiveMode plan review rendering", () => {
 			expect(session.isPlanInternalAbortPending).toBe(false);
 		},
 	);
+
+	it("executes on the pre-plan model when approve-and-compact finds nothing to compact", async () => {
+		await enterPlanMode({ default: SONNET, plan: OPUS });
+		// Two short messages pass the command's gate but fit the kept tail: session.compact() rejects as a no-op.
+		session.sessionManager.appendMessage({ role: "user", content: "seed one", timestamp: Date.now() - 2 });
+		session.sessionManager.appendMessage({ role: "user", content: "seed two", timestamp: Date.now() - 1 });
+		pick("compact");
+		let executedOn: string | undefined;
+		vi.spyOn(session, "prompt").mockImplementation(async () => {
+			executedOn = session.model?.id;
+			return undefined as never;
+		});
+		const error = vi.spyOn(mode, "showError");
+
+		await approve();
+
+		expect(error).not.toHaveBeenCalled();
+		expect(executedOn).toBe(SONNET_ID);
+		expect(session.model?.id).toBe(SONNET_ID);
+	});
 
 	it("surfaces a compaction throw and still clears the internal-abort flag", async () => {
 		await planReady();

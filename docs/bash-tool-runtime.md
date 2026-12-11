@@ -10,7 +10,7 @@ There are two different bash execution surfaces in coding-agent:
 
 1. **Tool-call surface** (`toolName: "bash"`): used when the model calls the bash tool.
    - Entry point: `BashTool.execute()`.
-   - Parameters include `command`, optional `timeout`, `pty`, and, when `async.enabled` is true, `async`. With `launch.enabled` (default `true`), `name` and `ready` select managed service execution. `notify` is present with either. There is no model-facing `env` parameter.
+   - Parameters include `command`, optional `timeout`, `pty` and `notify`. With `launch.enabled`, `name` and `ready` select supervised service execution. There is no model-facing `env` parameter.
 2. **User bang-command surface** (`!cmd` from interactive input or RPC `bash` command): session-level helper path.
    - Entry point: `AgentSession.executeBash()`.
 
@@ -26,11 +26,11 @@ Set `bash.enabled: false` in settings to remove the model-facing `bash` tool fro
 
 - trims service names and normalizes empty readiness fields,
 - extracts a leading single-line `cd <path> && ...` into the working directory, unless the path needs shell expansion,
-- treats a nonblank `notify` regex without a service name as `async: true`, and rejects either when `async.enabled` is false,
+- a nonblank `notify` subscribes to matching lines once backgrounded; it does not change execution mode,
 - rejects a `notify` regex that does not compile, or a session that cannot take its notices, before running anything,
 - passes `notify` with a service name to the launch broker, which reports the service's matching output,
 - defaults finite-command `timeout` to 300 seconds; `0` explicitly disables the command deadline,
-- ignores `async: true` and any supplied `timeout` in named-service mode, adding a notice for each; readiness uses `ready.timeout`,
+- a named service has no command timeout; readiness uses `ready.timeout`,
 - ignores `ready` without a nonblank `name`, adding a notice.
 
 There are no structured `head` or `tail` parameters. Command text is never rewritten for internal URLs. The embedded shell and its in-process coreutils resolve `scheme://` paths through an injected async filesystem (`InternalUrlFilesystem`) at the moment of each operation, so URLs built from variables, redirections, globs, and `cd` into a URL all work. File-backed schemes operate on their backing files, and `ln -s` from one to a host path stores the backing file's path; rendered resources are read-only. An external program has no view of that filesystem, so the program path, every argument (`skill://example-skill/tool.py`, `--index=skill://example-skill/data`), and the working directory it is spawned with are translated to the files they alias. Translation covers whole arguments and `--option=URL` values only; a bare scheme root (`local://`), a root followed by words (`skill:// external command`), and URLs embedded in other text stay literal, as do schemes the filesystem does not route (`https://`, `s3://`) and arguments naming a scheme that aliases no file (`omp://`, `history://`). A URL the provider rejects (an unknown skill, a path escaping its root) fails the command with the provider's error. External programs cannot start in a scheme that aliases no file, nor in a read-only one (`skill://`), since the child could write anywhere under its working directory; read-only is otherwise enforced only for builtins, so an external program handed a translated read-only path can still write it. `xargs`, `find -exec`/`-execdir`, and `ifne` run their commands through the shell's own dispatch in a subshell, so `… | xargs cat` reaches the in-process `cat` and its URL arguments. The finite-command routes also load configured direnv/devenv changes. SDK callers of the executor can supply an `env` overlay; the bash tool itself uses shell assignments for per-command variables.
@@ -75,7 +75,7 @@ Default rule patterns (defined in code) target common misuses:
 - file finders (`find`, `fd`, ...)
 - in-place editors (`sed -i`, `perl -i`, `awk -i inplace`)
 - shell redirection writes (`echo ... > file`, heredoc redirection)
-- unmanaged background syntax and common services/watchers/debuggers (suggesting `bash` with `name`)
+- common services/watchers/debuggers (suggesting `bash` with `name`; shell background syntax alone is not a reason to redirect)
 
 Named-service calls omit the rules whose suggested tool is `bash`, so service commands do not intercept themselves.
 
@@ -90,7 +90,7 @@ A hoisted host `cd` target is resolved relative to session cwd and validated via
 - missing path -> `ToolError("Working directory does not exist: ...")`
 - non-directory -> `ToolError("Working directory is not a directory: ...")`
 
-The default timeout is 300 seconds. `timeout: 0` disables the deadline. Other values are clamped to `[1, 3600]` seconds and by a positive `tools.maxTimeout` ceiling; a clamp notice and both requested/resolved values are recorded when they differ.
+The default timeout is 300 seconds. `timeout: 0` disables the deadline unless a positive `tools.maxTimeout` is set, which then becomes the deadline. Other values are clamped to `[1, 3600]` seconds and by a positive `tools.maxTimeout` ceiling; a clamp notice and both requested/resolved values are recorded when they differ.
 
 ## 4) Artifact allocation
 
@@ -111,13 +111,13 @@ If `pty` is requested but unavailable, the call falls back to non-PTY and append
 
 A pty command runs as a shell process (`src/exec/shell-process.ts`): the embedded engine with the tool profile in a process of its own, leading the overlay's pseudo-terminal, so its programs own that terminal (`/dev/tty`, terminal signals, resize). It starts from the session shell's exports, functions and aliases, and its `local://` (spills included), `skill://` and `attachment://` paths resolve to the session's host files; other schemes are missing there.
 
-Before the local PTY/non-PTY choice, a foreground (`async: false`) call can route to a managed background job (auto-backgrounding; see below) or — when the session's client advertises a terminal capability (`clientBridge.capabilities.terminal` + `createTerminal`, with `pty` false) — to a **client-bridge editor terminal** that runs the command remotely (streaming `terminalId` updates, killing on timeout, mapping a signal kill to exit code `128` plus the signal's number, so SIGTERM gives `143`. The mapping applies only when the exit code is absent: a supplied exit code is kept as it is, and a signal name the OS table does not contain gives `128` alone). Otherwise it uses non-interactive `executeBash()`.
+A client that supplies a terminal capability and `createTerminal` can run a non-PTY tool call remotely. The call streams terminal updates, kills on timeout, and uses the client’s exit status. Otherwise a non-PTY command runs on the embedded engine. Client terminals and PTYs do not publish shell-child IDs.
 
 Print mode and non-UI RPC/tool contexts cannot use the local interactive overlay. Named services have their own broker-owned PTY and do not require a TUI.
 
 ## Managed service execution
 
-A nonblank `name` routes to `startService()` before finite-command timeout, async, terminal, or output-sink selection.
+A nonblank `name` routes to `startService()` before command timeout, terminal or output-sink selection.
 
 - Names are 1–48 characters: an initial letter or digit, followed by letters, digits, dots, underscores, or hyphens. Names are project-broker scoped; starting an existing live name replaces that process.
 - Services run as a shell process too (the embedded engine with the tool profile, started by the broker), with the configured shell prefix, from the session shell's exports, functions and aliases plus `PI_SESSION_ID`/`PI_SESSION_FILE`/`PI_TOOL_CALL_ID`. Their `local://` (spills included), `skill://` and `attachment://` paths resolve to the owning session's host files; other schemes are missing there.
@@ -131,11 +131,11 @@ The result carries `details.service` (`name`, `state`, `ready`, `timedOut`, opti
 
 ### The `o2ctl` shell command
 
-While services can launch or the session has MCP, the embedded shell also has an `o2ctl` command (`src/o2ctl/`, installed with the session's tool commands for each run; a mounted tool named `o2ctl` keeps the name). It serves only the namespaces the session enables: `services` while services can launch, `mcp` while the session has an MCP manager. A disabled or unknown namespace prints usage naming the enabled ones and exits 2. The command exists only in the embedded shell, not in a `pty` command, a service's own shell, or the user's shell.
+The embedded `o2ctl` shell command serves only enabled namespaces: `services` only on an interactive host that can launch services, `mcp` when the session has an MCP manager. An unknown namespace prints usage naming the enabled ones and exits 2. The command exists only in the embedded shell, not in a PTY command or a service’s own shell.
 
 #### `o2ctl services`
 
-The `services` namespace reaches the same project-scoped registry as `name`:
+The interactive `services` namespace reaches the same project-scoped registry as `name`. When adoption succeeds for a published shell child, `services add` names the transfer and retires the bash ID. The service now owns cancellation; adoption itself is not a successful command exit. If the daemon refuses the adoption, the bash ID and its deadline stay in effect.
 
 - `o2ctl services add <name> <pid|%job>` adopts an intentionally backgrounded process (`cmd &`, `nohup cmd &`) as service `<name>` without restarting it (`adoptService()`; the daemon's `open` with `adopt: <pid>`). A `%job` spec names a job of the calling shell that runs a program (the shell passes the program's pid with the request, as `jobs -x` would substitute it). The service is owned by the session and held like a started one (session lifetime, or persistent under `launch.persist`); it is never restarted. The daemon watches it by pid like a detached service, and when its stdout (else stderr) is a regular file (`nohup.out`, `> log`), that file is linked in as the service's output log, so `read proc://<name>` and the service output view show it. Fails when the name belongs to a live service, the pid is not a live process of the user, or it is already a service's process.
 - `o2ctl services list` (or `ls`) lists the project's services; `status <name>` shows one service's current state.
@@ -174,8 +174,8 @@ The `mcp` namespace (`src/o2ctl/mcp.ts`) mounts MCP servers on the session's sha
 
 Session-level bang-command executions pass the session ID captured when execution starts, preserving result ownership across a branch or session transition.
 
-Tool-call executions pass `sessionKey: this.session.getSessionId?.()`, when available, including calls that start in the foreground on the auto-background path, so variables, functions, and shell options carry over between calls. A managed job that starts in the background (`async: true`, or no foreground wait) uses a per-job `<session>:async:<jobId>` key instead, so it never holds the session's shell. In both surfaces, a session key isolates shell reuse per session; without one, reuse falls back to shell config/snapshot/env.
-Concurrent calls never share one `Shell`: the native session runs one command at a time and `Shell.abort()` kills every in-flight run on it. `executeBash()` tracks in-flight keys in `shellSessionsInUse`; while a key is busy, overlapping calls skip the cache and run in a one-shot `Shell.fork()` of the session's shell, which starts from its state before the running command. When a fork's run settles, `executeBash()` hands it to `Shell.adopt()`: what it set (variables, functions, aliases, options, traps; not the working directory or the hash table) carries back into the session's shell at the end of its running command (at once when it is idle) and into every later fork; a name both set keeps the value of the command that ended last. A fork that left background jobs running is retained while they run, as a released session is. `BashResult.fork` reports both; `BashTool` adds a notice only when the state could not be carried back or background jobs stay in the fork. A call that moves to the background keeps the session's shell until it finishes. Only the owning call releases the in-use flag or deletes the cached session in its `finally`.
+Tool calls use the initiating session’s persistent shell even when a command outlasts its foreground window. Variables, functions and shell options carry across calls. A session key isolates shell state; without one, reuse falls back to shell config/snapshot/env.
+Concurrent commands on one session run on separate shells. A busy session gives the next command a fork of its state before the running command. At completion, changes to variables, functions, aliases, options and traps carry back; if both calls set one name, the last finisher wins. Jobs stay in the shell that created them. A surviving fork job is still waitable and cancellable through its own `proc://` ID.
 
 `exit`, errexit (`set -e`), and a stray top-level `return`/`break` end the command, not the native session; `exit` and errexit mark the tool result with `[ended by exit/errexit]`, which names how the call ended without claiming what was left, so the model can tell the abort from a plain exit status. A timeout, cancellation, or failed run quarantines the session and the next call starts a fresh one.
 
@@ -204,6 +204,21 @@ Unless `PI_DISABLE_UUTILS_BUILTINS` is truthy, the non-PTY native shell register
 
 Known differences from jq 1.8.2: `--debug-trace` prints no bytecode, unbounded recursion (`def f: 1 + f; f`) fails with `filter recursion too deep` instead of exhausting memory, and math builtins jq takes from the C library (`gamma`, `lgamma`, `j0`, …) may differ from it in the last digit.
 
+## Warm Python interpreters
+
+A `python`, `python3` or `python3.N` command does not wait for Python to start: the shell keeps an interpreter it started ahead of time, with the standard modules short scripts import (`json`, `re`, `subprocess`, `pathlib`, `typing`, …) already loaded, and hands it the command. That interpreter becomes the command's process, so every command still gets a process of its own: imports, patches, threads and memory never carry over to the next command, and the shell starts the next interpreter in the background. Output, exit status, tracebacks, `sys.argv`, `sys.path`, `__main__`, the standard streams, signals, umask and descriptors match a freshly started interpreter, and so do `ps`, `pgrep -f` and `pkill -f`. An interpreter waiting for a command shows as `omp: idle interpreter`.
+
+A waiting interpreter serves a command for the same interpreter binary, options and environment; per-command variables (`PI_*`, `OMP_*`, `PWD`, `OLDPWD`) may differ. These start Python the ordinary way instead:
+
+- the first command for an interpreter and environment, and one that arrives while the next interpreter is still starting;
+- CPython before 3.10 and other implementations (PyPy), and a `python` that is a script (pyenv and asdf shims);
+- interactive sessions (`-i`, `PYTHONINSPECT`, a terminal on stdin with no program), `-v`, `-x`, `-X importtime`, long options;
+- a program directory holding a module named like a preloaded one (`json.py`), and an import directory changed since the interpreter started (a `pip install`);
+- `ulimit` limits, and Linux while file-change tracking is on;
+- `PI_DISABLE_WARM_PYTHON=1` in the command's environment.
+
+At most two interpreters wait at a time; one unused for 10 minutes exits.
+
 ## Shell config, direnv, and snapshot behavior
 
 At each call, the executor loads settings shell config (`shell`, `env`, optional `prefix`) and runs `applyDirenvPreflight()`.
@@ -231,6 +246,7 @@ The per-command child environment is then built by `buildNonInteractiveEnv()` (`
 - pagers disabled (`PAGER=cat`, `GIT_PAGER=cat`, … and `LESS=FRX`),
 - editor prompts disabled (`GIT_EDITOR=true`, `GIT_SEQUENCE_EDITOR=true`, `EDITOR=true`, `VISUAL=true`),
 - terminal/credential prompts reduced (`TERM=dumb`, `GIT_TERMINAL_PROMPT=0`, `GCM_INTERACTIVE=never`, `SSH_ASKPASS` set to the resolved `false` executable or `"false"`, `NO_COLOR=1`, `CI=true` unless `PI_BASH_NO_CI`/`CLAUDE_BASH_NO_CI` is set),
+- `PYTHONUNBUFFERED=2`, so Python output reaches the preview as it is written. `2` marks the value as the agent's: the shell passes it only to a Python launcher it starts (`python`, `python3`, `python3.N`, `pypy3`, `py`, `uv`, `uvx`, or a script whose `#!` line runs one), and omp's Python hooks (the file-change hook's `sitecustomize`, a warm interpreter) drop it from that program's environment, so the processes it starts do not inherit it. A value the command sets itself (`PYTHONUNBUFFERED=1 make`) reaches every program; after `unset PYTHONUNBUFFERED`, none does,
 - package-manager/tooling automation flags for non-interactive behavior (npm/pnpm/yarn/pip/cargo/terraform/gh, …),
 - locale pinned to `LANG=C.UTF-8`/`LC_ALL=C.UTF-8` (byte-order collation, `C` numbers and messages, UTF-8 text) over any inherited locale, unless the caller or direnv env sets `LANG` or an `LC_*` variable; macOS ships no `C.UTF-8`, so there `LANG` and every `LC_*` category are `C` except `LC_CTYPE=en_US.UTF-8`, under an empty `LC_ALL`; user `!` commands keep the inherited locale, with the UTF-8 default applied on Windows only when none is set,
 - on Windows, Python UTF-8 stdio defaults (`PYTHONIOENCODING`, `PYTHONUTF8`) are added when neither is inherited or passed.
@@ -308,11 +324,19 @@ For non-PTY foreground execution, `BashTool` passes an `onPreview` callback to `
 
 For PTY execution, live rendering is handled by custom UI overlay, not by `onUpdate` text chunks.
 
-When `async.enabled` is true and the call passes `async: true`, `BashTool` starts a managed bash job immediately, returns a running result with a job id, and stores completion through the session job manager. Auto-backgrounding (`bash.autoBackground.enabled`, default `true`) can also use this path after `bash.autoBackground.thresholdMs` (default 60,000 ms); it is skipped for PTY and client-bridge terminal routes and falls back to foreground execution when the job manager is at capacity. A queued steering message can background a still-running auto-background candidate early.
+An ordinary command stays inline for up to 60 s (or until 1 s before its deadline). With a free slot, a command that outlasts the window returns a running job ID and later its result. A steer or an approval prompt may background it early. Print/JSON without async wake keeps ordinary commands inline. A foreground PTY stays attached.
+
+In the embedded shell, `a & b & echo started` returns the launcher’s output and status, plus one `proc://` ID per still-live child. Pipelines and compound commands are jobs, not one row per stage. An in-command `wait` that finishes leaves no new job. `disown` and `nohup` do not hide children. `wait` observes the jobs owned by the caller; `write proc://<id>/kill` cancels only that tree. A timer-promoted command publishes its children before its own completion. At the job limit the shell refuses the extra launch instead of losing track of it. Eval `sh()` uses the same child publication while continuing to wait for the root command.
+
+An omitted `timeout` limits the root command to 300 s by default. Surviving children are observed without a run hold, subject only to a positive `tools.maxTimeout`. A positive explicit timeout gives each child the time remaining on the launching command. Strict workers (cannot hand off their jobs) give all survivors the finite command budget and reject explicitly unbounded unnamed work. Other workers can hand their running bash jobs to the parent. Quick, unattended successes need not start a turn; `wait` and `proc://` still expose the outcome.
+
+On an interactive host, unregistered children survive turns but end with the session, `nohup` included. A non-interactive host does not issue leftover notices or kill children at disconnect, and no shell child keeps its final answer open. An external program started with `&` can keep running after omp exits; it does not need `nohup`. Redirect its output to a file if it will keep writing.
+
+Shell loops and bare `sh -c` normally run inside omp’s embedded shell and stop when omp exits. To keep a loop running on POSIX, launch a separate OS shell, for example `/bin/sh -c 'while ./step; do sleep 1; done' >run.log 2>&1 &`. Use `name` for a supervised service in a durable workspace.
 
 ### Pipe streams (`proc://<id>/streams`)
 
-Every managed bash job passes a native `PipeStreams` to the embedded shell (`ShellRunOptions.streams`). The engine mirrors the bytes written into each `|` pipe of the run into a per-stream ring (newest 1 MiB; a run keeps up to 16 streams, 4 of them finished) without changing pipe semantics: backpressure, EOF, and an early-exiting consumer (`| head`) widowing the producer behave as on a plain pipe (`omp_shell::bash::Host::pipe_tap`, `crates/shell/src/bash/mem.rs`, `crates/shell/src/taps.rs`). `read proc://<id>/streams` lists them (stream `n` is what stage `n` reads) and `proc://<id>/streams/<n>` returns the decoded, sanitized text, so `cmd | tail -5` can be followed while `tail` holds `cmd`'s output back. The streams stay with the job row until it is evicted. User-shell (zsh/fish) and PTY runs are not tapped, and each stage's stderr still goes to the job's own output.
+`read proc://<id>/streams` lists stdout/stderr (stream 0), captured pipes and redirected files. `read proc://<id>/streams/<n>` reads normalized lines at their absolute offsets. Captured streams retain recent bytes; the source reports lines no longer kept. Redirected streams read the originally opened file. An elapsed `wait` shows the newest complete lines since that reader’s last tail, not a repeatedly sampled log. User-shell and PTY runs are not tapped.
 
 ### Job widgets
 

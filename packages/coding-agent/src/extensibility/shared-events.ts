@@ -289,13 +289,13 @@ export interface TurnEndEvent {
 export interface AutoCompactionStartEvent {
 	type: "auto_compaction_start";
 	reason: "threshold" | "overflow" | "idle" | "incomplete";
-	action: "context-full" | "remote" | "handoff" | "shake" | "snapcompact";
+	action: "context-full" | "remote" | "handoff" | "shake" | "spotlight" | "smolscan" | "snapcompact";
 }
 
 /** Fired when auto-compaction ends */
 export interface AutoCompactionEndEvent {
 	type: "auto_compaction_end";
-	action: "context-full" | "remote" | "handoff" | "shake" | "snapcompact";
+	action: "context-full" | "remote" | "handoff" | "shake" | "spotlight" | "smolscan" | "snapcompact";
 	result: CompactionResult | undefined;
 	aborted: boolean;
 	willRetry: boolean;
@@ -464,7 +464,7 @@ export interface ToolCallEventResult {
 	 * revisions (each sees the original `event.input`). Not applied to `computer` tool calls.
 	 *
 	 * For model-issued tool calls the event fires at arg-prep time in the agent loop, before
-	 * concurrency scheduling, `tool_execution_start`, and the approval gate: the revision is
+	 * access scheduling, `tool_execution_start`, and the approval gate: the revision is
 	 * revalidated against the tool schema and becomes what the loop schedules, displays, persists,
 	 * and executes — the user always approves what actually runs. For dispatches the loop never
 	 * sees (a tool command run inside a `bash` call, Cursor direct execution) the tool wrapper applies
@@ -556,9 +556,9 @@ export interface SessionBeforeSwitchResult {
 export interface CacheWarmingDecisionEvent {
 	type: "cache_warming_decision";
 	/**
-	 * How the refresh would be sent: "prewarm" (`max_tokens: 0`, no output billed) or "replay" (one-token
-	 * replay cut off at its first output). Absent when the request cannot be refreshed without changing its
-	 * cache key.
+	 * How the refresh would be sent: "prewarm" (`max_tokens: 0`, no output billed) or "replay" (under a
+	 * one-token output cap the wire enforces). Absent when the request cannot be refreshed: refreshing would
+	 * change its cache key, or the endpoint refuses its pre-warm.
 	 */
 	method?: CacheWarmingRentMethod;
 	/** Price of this refresh: a cache read of the prompt, plus the expected billed output for a replay. */

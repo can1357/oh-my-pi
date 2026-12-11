@@ -1,3 +1,5 @@
+import type { Dirent } from "node:fs";
+import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { FileType, type GlobMatch, listWorkspace } from "@oh-my-pi/pi-natives";
 import { sanitizeDisplayWarning, TRUNCATE_LENGTHS } from "./utils/render-utils";
@@ -69,8 +71,10 @@ export async function buildDirectoryTree(cwd: string, options: BuildDirectoryTre
 		pruneExcludedDirs: false,
 		reportDirectoryErrors: true,
 	});
+	const unreadable = new Set(result.unreadableDirectories.map(dir => dir.path));
 
 	return assembleTree(rootPath, result.entries, {
+		special: await listSpecialEntries(rootPath, result.entries, maxDepth, unreadable),
 		perDirLimit,
 		rootLimit,
 		lineCap: options.lineCap === undefined ? null : options.lineCap,
@@ -136,6 +140,8 @@ interface Node {
 	droppedCount: number;
 	/** Why this directory's contents could not be listed. */
 	unreadable?: string;
+	/** Set for sockets, FIFOs, and devices; rendered in place of the size. */
+	special?: SpecialKind;
 }
 
 interface RenderedLine {
@@ -151,6 +157,8 @@ interface AssembleOptions {
 	rootLimit: number | null;
 	lineCap: number | null;
 	nativeTruncated: boolean;
+	/** Sockets, FIFOs, and devices merged into their parent directories. */
+	special?: readonly SpecialEntry[];
 	/** Relative directory path → listing error, rendered on that directory's line. */
 	unreadable?: ReadonlyMap<string, string>;
 	/**
@@ -190,23 +198,35 @@ function assembleTree(rootPath: string, entries: readonly GlobMatch[], opts: Ass
 	// any order across worker threads, so we group by string key and sort once
 	// per directory below.
 	const byParent = new Map<string, Node[]>();
-	for (const entry of entries) {
-		const slash = entry.path.lastIndexOf("/");
-		const name = slash === -1 ? entry.path : entry.path.slice(slash + 1);
-		const parentPath = slash === -1 ? "" : entry.path.slice(0, slash);
+	const addNode = (
+		entryPath: string,
+		isDir: boolean,
+		mtimeMs: number,
+		size: number,
+		special: SpecialKind | undefined,
+	): void => {
+		const slash = entryPath.lastIndexOf("/");
+		const parentPath = slash === -1 ? "" : entryPath.slice(0, slash);
 		const node: Node = {
-			name,
-			isDir: entry.fileType === FileType.Dir,
-			mtimeMs: entry.mtime ?? 0,
-			size: entry.size ?? 0,
+			name: slash === -1 ? entryPath : entryPath.slice(slash + 1),
+			isDir,
+			mtimeMs,
+			size,
 			depth: parentPath ? parentPath.split("/").length + 1 : 1,
 			children: [],
 			droppedCount: 0,
-			unreadable: opts.unreadable?.get(entry.path),
+			unreadable: opts.unreadable?.get(entryPath),
+			special,
 		};
 		const bucket = byParent.get(parentPath);
 		if (bucket) bucket.push(node);
 		else byParent.set(parentPath, [node]);
+	};
+	for (const entry of entries) {
+		addNode(entry.path, entry.fileType === FileType.Dir, entry.mtime ?? 0, entry.size ?? 0, undefined);
+	}
+	for (const entry of opts.special ?? []) {
+		addNode(entry.path, false, entry.mtimeMs, 0, entry.kind);
 	}
 
 	const root: Node = {
@@ -271,7 +291,8 @@ function byRecency(a: Node, b: Node): number {
 function makeAgeFormatter(mode: "relative" | "absolute"): (mtimeMs: number) => string {
 	if (mode === "absolute") return formatMtimeStable;
 	const nowMs = Date.now();
-	return (mtimeMs: number) => formatAge(Math.max(0, Math.floor((nowMs - mtimeMs) / 1000)));
+	// An entry modified this second still reads "just now": an empty age would drop its size and kind columns.
+	return (mtimeMs: number) => formatAge(Math.max(1, Math.floor((nowMs - mtimeMs) / 1000)));
 }
 
 /** Deterministic, render-time-independent timestamp: UTC `YYYY-MM-DD HH:MM`. */
@@ -291,7 +312,7 @@ function renderNode(node: Node, formatNodeAge: (mtimeMs: number) => string, out:
 			label: `${indent}- ${node.name}${suffix}${unreadable}`,
 			depth: node.depth,
 			isRoot: false,
-			size: node.isDir ? undefined : formatBytes(node.size),
+			size: node.isDir ? undefined : (node.special ?? formatBytes(node.size)),
 			age: formatNodeAge(node.mtimeMs),
 		});
 	}
@@ -342,6 +363,70 @@ function applyLineCap(
 		isRoot: false,
 	});
 	return { lines: kept, elidedCount: removable.length };
+}
+
+type SpecialKind = "socket" | "fifo" | "char-device" | "block-device";
+
+/** A socket, FIFO, or device; the native scan only reports files, dirs, and symlinks. */
+interface SpecialEntry {
+	/** Forward-slash path relative to the scan root. */
+	path: string;
+	kind: SpecialKind;
+	mtimeMs: number;
+}
+
+function specialKindOf(dirent: Dirent): SpecialKind | undefined {
+	if (dirent.isSocket()) return "socket";
+	if (dirent.isFIFO()) return "fifo";
+	if (dirent.isCharacterDevice()) return "char-device";
+	if (dirent.isBlockDevice()) return "block-device";
+	return undefined;
+}
+
+/**
+ * Find sockets, FIFOs, and devices in every directory the native scan listed.
+ * The native listing layer drops them by design (search and glob must never
+ * open them), but a directory listing that hides them reads as complete and
+ * misleads cleanup decisions. Windows has no such entries.
+ */
+async function listSpecialEntries(
+	rootPath: string,
+	entries: readonly GlobMatch[],
+	maxDepth: number,
+	unreadable: ReadonlySet<string>,
+): Promise<SpecialEntry[]> {
+	if (process.platform === "win32" || maxDepth < 1) return [];
+	const dirs = [""];
+	for (const entry of entries) {
+		if (entry.fileType !== FileType.Dir || unreadable.has(entry.path)) continue;
+		if (entry.path.split("/").length < maxDepth) dirs.push(entry.path);
+	}
+	const perDir = await Promise.all(
+		dirs.map(async relDir => {
+			const absDir = relDir ? path.join(rootPath, relDir) : rootPath;
+			let dirents: Dirent[];
+			try {
+				dirents = await fs.readdir(absDir, { withFileTypes: true });
+			} catch {
+				// The native scan already listed this directory or reported it
+				// unreadable; a failure here is a race with its removal.
+				return [];
+			}
+			const found: SpecialEntry[] = [];
+			for (const dirent of dirents) {
+				const kind = specialKindOf(dirent);
+				if (!kind) continue;
+				const stat = await fs.lstat(path.join(absDir, dirent.name)).catch(() => undefined);
+				found.push({
+					path: relDir ? `${relDir}/${dirent.name}` : dirent.name,
+					kind,
+					mtimeMs: stat?.mtimeMs ?? 0,
+				});
+			}
+			return found;
+		}),
+	);
+	return perDir.flat();
 }
 
 function emptyTree(rootPath: string): DirectoryTree {

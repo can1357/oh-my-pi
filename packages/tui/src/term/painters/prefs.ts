@@ -528,10 +528,15 @@ interface EditorRows {
 	optionCount?: number;
 }
 
+/**
+ * A choice menu's field. While the program filters it (`filter`, the open menu's draft and caret), a
+ * search line heads the options, which the program already narrowed to the matches.
+ */
 function choiceEditor(
 	theme: Theme,
 	row: TspPrefsRow,
 	option: string | undefined,
+	filter: { text: string; cursor: number } | undefined,
 	width: number,
 	preview: readonly string[] | undefined,
 	hover: number | undefined,
@@ -541,20 +546,31 @@ function choiceEditor(
 		0,
 		options.findIndex(candidate => candidate.value === option),
 	);
-	const list = selectList(theme, options, selected, width, MENU_ROWS, hover);
+	const list =
+		filter && options.length === 0
+			? { rows: [theme.fg("muted", "  No matches")], first: 0 }
+			: selectList(theme, options, selected, width, MENU_ROWS, hover);
+	const search = filter ? [menuFilterLine(theme, filter, width)] : [];
 	const field = formField(theme, width, {
 		label: row.label,
 		description: row.hint,
 		preview,
-		control: list.rows,
+		control: [...search, ...list.rows],
 		hint: `  ${caps(theme, "select.confirm")} to select · ${caps(theme, "select.cancel")} to go back`,
 	});
 	return {
 		rows: field.rows,
-		optionsAt: field.controlAt,
+		optionsAt: field.controlAt + search.length,
 		firstOption: list.first,
 		optionCount: Math.min(options.length, MENU_ROWS),
 	};
+}
+
+/** An open menu's filter: the search icon, then the text around its caret. */
+function menuFilterLine(theme: Theme, filter: { text: string; cursor: number }, width: number): string {
+	const prefix = ` ${theme.fg("accent", theme.symbols.icon("search"))} `;
+	const field = inputLine(filter.text, filter.cursor, Math.max(4, width - visibleWidth(prefix)), "");
+	return truncate(`${prefix}${theme.style("strong", field)}`, width);
 }
 
 function multiEditor(
@@ -584,7 +600,7 @@ function multiEditor(
 	const back = `${caps(theme, "select.cancel")} to go back`;
 	const hint = ordered
 		? `  Click to toggle · drag selected items to reorder · ${keyCapsFor(theme, ["left", "right"])} move · 1-9 place · ${back}`
-		: `  Click/${caps(theme, "select.confirm")}/${keyCapsFor(theme, ["space"])} to toggle · ${back}`;
+		: `  ${["Click", caps(theme, "select.confirm"), keyCapsFor(theme, ["space"])].filter(part => part !== "").join("/")} to toggle · ${back}`;
 	const field = formField(theme, width, { label: row.label, description: row.hint, control: list.rows, hint });
 	return {
 		rows: field.rows,
@@ -634,10 +650,20 @@ function footerHint(
 	const close = `${cancel} to close`;
 	if (isSearching(props)) return `${confirm} to change · ${tab} to jump tabs · ${cancel} to exit search`;
 	if (term?.body) return `${tab} to switch tabs · ${close}`;
-	if (term?.sectionFocus)
-		return `${caps(theme, "select.up")}/${caps(theme, "select.down")} to jump sections · ${tab}/${confirm} to settings · ${switchTabs} · ${close}`;
+	if (term?.sectionFocus) {
+		const jump = [caps(theme, "select.up"), caps(theme, "select.down")].filter(part => part !== "").join("/");
+		const settings = [tab, confirm].filter(part => part !== "").join("/");
+		const phrases = [
+			jump === "" ? "" : `${jump} to jump sections`,
+			settings === "" ? "" : `${settings} to settings`,
+			switchTabs,
+			close,
+		];
+		return phrases.filter(part => part !== "").join(" · ");
+	}
 	const nav = runs.length >= 2 ? `${tab} to jump sections · ${switchTabs}` : `${tab} to switch tabs`;
-	return `${confirm}/${keyCapsFor(theme, ["space"])} to change · ${nav} · Type to search · ${close}`;
+	const changeKeys = [confirm, keyCapsFor(theme, ["space"])].filter(part => part !== "").join("/");
+	return `${changeKeys} to change · ${nav} · Type to search · ${close}`;
 }
 
 // ─── Page strip ─────────────────────────────────────────────────────────────
@@ -733,7 +759,10 @@ function paintWindow(node: UiNode, cx: PaintContext): Block {
 			const menuPreview = term?.menuPreview?.rows.includes(editingRow.id)
 				? wrap(styledText(theme, term.menuPreview.line), inner)
 				: undefined;
-			editor = choiceEditor(theme, editingRow, editing.option, inner, menuPreview, optionHover);
+			const filter = editing.draft
+				? { text: editing.draft, cursor: editing.cursor ?? editing.draft.length }
+				: undefined;
+			editor = choiceEditor(theme, editingRow, editing.option, filter, inner, menuPreview, optionHover);
 		}
 		const footerNode =
 			control.k === "text" || control.k === "multi"

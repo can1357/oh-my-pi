@@ -14,6 +14,7 @@ import * as openUtils from "@oh-my-pi/pi-coding-agent/utils/open";
 import type { MCPServerConfig } from "@oh-my-pi/pi-coding-agent/mcp/types";
 import { runO2ctlCommand } from "@oh-my-pi/pi-coding-agent/o2ctl/index";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
+import * as ternUserPage from "@oh-my-pi/pi-coding-agent/tools/browser/tern/user-page";
 
 const SHELL_CWD = path.resolve("/work/project");
 const BOTH = { services: true, mcp: true };
@@ -179,6 +180,8 @@ describe("o2ctl mcp mount", () => {
 			return { config: found.config, persisted: false, oauth: {} as never, credentialId: "mcp_oauth:h.test" };
 		});
 		const opened = Promise.withResolvers<string>();
+		// Outside a Tern pane: run from one, the page would open in the user's real Tern instead.
+		vi.spyOn(ternUserPage, "openTernPage").mockResolvedValue(null);
 		vi.spyOn(openUtils, "openPath").mockImplementation(url => opened.resolve(url));
 		vi.spyOn(clipboard, "copyToClipboard").mockResolvedValue(undefined);
 		let attempts = 0;
@@ -216,9 +219,22 @@ describe("o2ctl mcp mount", () => {
 });
 
 describe("o2ctl namespaces", () => {
+	it("refuses services on an external host without disabling mcp", async () => {
+		const { session, mounts } = mcpSession();
+		const external: ToolSession = { ...session, backgroundLifecycle: "externalHost" };
+		const refused = await runO2ctlCommand(external, { ...request([]), argv: ["services", "list"] }, BOTH);
+		expect(refused.exitCode).toBe(2);
+		expect(refused.stderr).toContain("unknown namespace `services` (available: `mcp`)");
+		expect(refused.stderr).not.toContain("o2ctl services");
+		const mounted = await runO2ctlCommand(external, request(["mount", "local", "--", "server"]), BOTH);
+		expect(mounted.exitCode).toBe(0);
+		expect(mounts.map(call => call.name)).toEqual(["local"]);
+	});
+
 	it("answers a disabled mcp namespace with usage naming the enabled ones", async () => {
 		const { session, mounts } = mcpSession();
-		const result = await runO2ctlCommand(session, request(["mount", "x", "--", "cmd"]), {
+		const interactive: ToolSession = { ...session, backgroundLifecycle: "interactive" };
+		const result = await runO2ctlCommand(interactive, request(["mount", "x", "--", "cmd"]), {
 			services: true,
 			mcp: false,
 		});

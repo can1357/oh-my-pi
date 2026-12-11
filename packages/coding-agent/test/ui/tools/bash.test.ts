@@ -41,6 +41,18 @@ test("service results paint the preset's compact PID marker in the footer", () =
 	expect(plainToolRows(call, env).findLast(Boolean)).toContain("51234");
 });
 
+test("folded output counts wrapped and blank rows above its visible tail", () => {
+	const env = staticEnvironment(loadThemeSync("dark"));
+	const call = new ToolCall({ id: "fold", name: "bash", presenter: bashPresenter, args: { command: "my-report" } });
+	const tail = Array.from({ length: 10 }, (_, i) => `visible row ${i}`);
+	const text = ["界".repeat(80), "", ...tail].join("\n");
+	call.updateResult({ content: [{ type: "text", text }] }, false);
+	const rows = plainToolRows(call, env, 100).join("\n");
+	expect(rows).toContain("3 earlier lines, showing 10 of 13");
+	expect(rows).toContain(tail[0]!);
+	expect(rows).not.toContain("界");
+});
+
 test.each(["local://7.log", "local://7.log:raw"])("moves a persisted %s spill notice into the footer", url => {
 	const env = staticEnvironment(loadThemeSync("dark", { symbolPreset: "nerd" }));
 	const call = new ToolCall({ id: "bash-1", name: "bash", presenter: bashPresenter, args: { command: "ls" } });
@@ -69,30 +81,46 @@ test.each([
 	// The prefix leads on its own row above the traced script, not the raw command line.
 	[";", /\$ cd \S*hoisted-target;(?! *echo)/],
 	[undefined, /\$ cd \S*hoisted-target &&(?! *echo)/],
-] as const)("a traced script keeps the leading cd (%s) the executor hoisted into its cwd", async (separator, prefix) => {
-	const env = staticEnvironment(loadThemeSync("dark"));
-	// The executor ran only `echo built` after hoisting the cd; the raw args still carry it.
-	const run = await executeBash("echo built", { cwd: os.tmpdir(), timeout: 5000, onTrace: () => {} });
-	const ranIn = path.join(os.tmpdir(), "hoisted-target");
-	const call = new ToolCall({
-		id: "bash-1",
-		name: "bash",
-		presenter: bashPresenter,
-		args: { command: `cd ${ranIn}${separator ?? " &&"} echo built` },
-	});
-	call.setExecutionStarted();
-	const hoisted = { cwd: ranIn, ...(separator ? { cdSeparator: separator } : {}) };
-	// Before the first trace the card presents the raw command, which still carries the cd: no second one.
-	call.updateResult({ content: [{ type: "text", text: "" }], details: hoisted }, true);
-	expect(plainToolRows(call, env).join("\n")).not.toMatch(/\$ cd /);
-	expect(shellNodeCwd(call)).toBeUndefined();
-	call.updateResult({ content: [{ type: "text", text: "built" }], details: { ...hoisted, trace: run.trace } }, true);
-	expect(plainToolRows(call, env).join("\n")).toMatch(prefix);
-	expect(shellNodeCwd(call)).toContain("hoisted-target");
-	// An aborted run's error result carries no details; the card keeps the trace and where it ran.
-	call.updateResult({ content: [{ type: "text", text: "Command aborted" }], isError: true }, false);
-	expect(plainToolRows(call, env).join("\n")).toMatch(prefix);
-	expect(shellNodeCwd(call)).toContain("hoisted-target");
-});
+] as const)(
+	"a traced script keeps the leading cd (%s) the executor hoisted into its cwd",
+	async (separator, prefix) => {
+		const env = staticEnvironment(loadThemeSync("dark"));
+		// The executor ran only `echo built` after hoisting the cd; the raw args still carry it.
+		const run = await executeBash("echo built", { cwd: os.tmpdir(), timeout: 5000, onTrace: () => {} });
+		const ranIn = path.join(os.tmpdir(), "hoisted-target");
+		const call = new ToolCall({
+			id: "bash-1",
+			name: "bash",
+			presenter: bashPresenter,
+			args: { command: `cd ${ranIn}${separator ?? " &&"} echo built` },
+		});
+		call.setExecutionStarted();
+		const hoisted = { cwd: ranIn, ...(separator ? { cdSeparator: separator } : {}) };
+		// Before the first trace the card presents the raw command, which still carries the cd: no second one.
+		call.updateResult({ content: [{ type: "text", text: "" }], details: hoisted }, true);
+		expect(plainToolRows(call, env).join("\n")).not.toMatch(/\$ cd /);
+		expect(shellNodeCwd(call)).toBeUndefined();
+		call.updateResult(
+			{ content: [{ type: "text", text: "built" }], details: { ...hoisted, trace: run.trace } },
+			true,
+		);
+		expect(plainToolRows(call, env).join("\n")).toMatch(prefix);
+		expect(shellNodeCwd(call)).toContain("hoisted-target");
+		// An aborted run's error result carries no details; the card keeps the trace and where it ran.
+		call.updateResult({ content: [{ type: "text", text: "Command aborted" }], isError: true }, false);
+		expect(plainToolRows(call, env).join("\n")).toMatch(prefix);
+		expect(shellNodeCwd(call)).toContain("hoisted-target");
+	},
+);
 
 export type { BashArgs };
+
+test("names the changed files a run lists no card for", () => {
+	const env = staticEnvironment(loadThemeSync("dark"));
+	const call = new ToolCall({ id: "rm", name: "bash", presenter: bashPresenter, args: { command: "rm -rf build" } });
+	call.updateResult(
+		{ content: [{ type: "text", text: "" }], details: { access: "write", changesOmitted: 1968 } },
+		false,
+	);
+	expect(plainToolRows(call, env).join("\n")).toContain("+1968 more files changed");
+});

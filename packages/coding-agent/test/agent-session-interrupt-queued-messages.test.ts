@@ -146,7 +146,9 @@ describe("AgentSession editor-restoring interrupt", () => {
 		expect(restored.steering).toHaveLength(1);
 		expect(restored.steering[0]!.text).toBe("typed steer");
 		expect(restored.steering[0]!.images).toHaveLength(1);
-		expect(restored.followUp).toEqual([{ text: "typed follow-up", images: undefined }]);
+		expect(restored.followUp).toEqual([
+			{ text: "typed follow-up", images: undefined, richText: ["typed follow-up"] },
+		]);
 		const recorded = session.agent.state.messages.filter(
 			message => message.role === "user" && JSON.stringify(message.content).includes("notice from a bridge"),
 		);
@@ -179,7 +181,7 @@ describe("AgentSession editor-restoring interrupt", () => {
 
 		const restored = await interrupt(session, mock, running);
 
-		expect(restored.steering).toEqual([{ text: "typed prompt", images: undefined }]);
+		expect(restored.steering).toEqual([{ text: "typed prompt", images: undefined, richText: ["typed prompt"] }]);
 		expect(transcript(sessionManager)).toEqual([
 			"user: first task",
 			"custom/ultrathink-notice: notice for the agent prompt",

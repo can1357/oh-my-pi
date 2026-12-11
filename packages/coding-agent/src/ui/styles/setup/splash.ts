@@ -9,7 +9,7 @@ import { type Block, defineRolePainter, type PaintContext } from "@oh-my-pi/pi-t
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
 import { truncate, visibleWidth } from "@oh-my-pi/pi-tui/text/width";
 import { gradientArt, LOGO, LOGO_WIDTH } from "../../welcome/logo";
-import { formatKey } from "@oh-my-pi/pi-tui/theme/keys";
+import { formatKey, keyStyleOf } from "@oh-my-pi/pi-tui/theme/keys";
 
 /** Terminal facts of the splash: the clock time the animation counts from. */
 export type SplashTerm = { readonly start: number };
@@ -78,10 +78,8 @@ export function splashRows(theme: Theme, width: number, height: number, t: numbe
 	const art = gradientArt(logo, "truecolor");
 	const logoWidth = Math.max(...logo.map(row => row.length));
 	const top = Math.max(0, Math.floor(height * 0.15));
-	const hint = theme.fg(
-		"muted",
-		`press ${formatKey("enter", { preset: theme.symbols.preset, platform: process.platform })} to skip`,
-	);
+	const enter = formatKey("enter", keyStyleOf(theme.symbols, process.platform));
+	const hint = theme.fg("muted", enter === "" ? "to skip" : `press ${enter} to skip`);
 	const rows: string[] = [];
 	for (let y = 0; y < height; y++) {
 		if (y === height - 1 || (height < 3 && y === 0)) {

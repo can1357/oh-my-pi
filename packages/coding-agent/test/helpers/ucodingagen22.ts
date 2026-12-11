@@ -1,31 +1,39 @@
 import { afterEach, beforeEach, expect, vi } from "bun:test";
-import * as path from "node:path";
 import { type ConfigCommandArgs, runConfigCommand } from "@oh-my-pi/pi-coding-agent/cli/config-cli";
 import { resetSettingsForTest } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AgentStorage } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
-import { getConfigRootDir, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
+import { __saveDirsForTests, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
+import { restoreEnvValue } from "./settings-test-state";
 
-/** Points the agent dir at a fresh temp dir for each test; returns its path getter. */
+/**
+ * Points the agent dir at a fresh temp dir for each test, then puts back the profile and dirs state it found; returns
+ * the temp dir's path getter. `setAgentDir` drops the active profile and both profile variables and replaces the
+ * pre-profile agent dir, and the env alone cannot rebuild them, so the teardown restores a snapshot instead. Tests run
+ * with `PI_CONFIG_FILES` unset so a shell overlay cannot leak into the settings they read.
+ */
 export function useTempAgentDir(prefix: string): () => string {
-	const originalAgentDir = process.env.PI_CODING_AGENT_DIR;
 	let dir: TempDir | undefined;
+	let restoreDirs: (() => void) | undefined;
+	let configFiles: string | undefined;
 	beforeEach(() => {
+		restoreDirs = __saveDirsForTests();
+		configFiles = process.env.PI_CONFIG_FILES;
+		restoreEnvValue("PI_CONFIG_FILES", undefined);
 		resetSettingsForTest();
 		dir = TempDir.createSync(prefix);
 		setAgentDir(dir.path());
 	});
 	afterEach(async () => {
-		vi.restoreAllMocks();
-		AgentStorage.close();
-		resetSettingsForTest();
-		if (originalAgentDir) {
-			setAgentDir(originalAgentDir);
-		} else {
-			setAgentDir(path.join(getConfigRootDir(), "agent"));
-			delete process.env.PI_CODING_AGENT_DIR;
+		try {
+			vi.restoreAllMocks();
+			AgentStorage.close();
+			resetSettingsForTest();
+		} finally {
+			restoreDirs?.();
+			restoreEnvValue("PI_CONFIG_FILES", configFiles);
+			await dir?.remove().catch(() => {});
+			dir = undefined;
 		}
-		await dir?.remove().catch(() => {});
-		dir = undefined;
 	});
 	return () => dir!.path();
 }

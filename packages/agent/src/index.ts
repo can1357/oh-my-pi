@@ -20,7 +20,7 @@ export * from "./replay-policy";
 export * from "./run-collector";
 // Tool definitions remembered for Anthropic inactive-tool re-declaration
 export * from "./sent-tool-definitions";
-// Speculative execution coordinator
+// Tool-owned stream speculation coordinator
 export * from "./speculative-execution";
 // Telemetry
 export * from "./telemetry";

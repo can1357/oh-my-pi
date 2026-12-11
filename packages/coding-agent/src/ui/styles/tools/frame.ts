@@ -2,10 +2,11 @@
  * Shared pieces of the `omp.tool.*` terminal looks: the rounded frame with a
  * head in its top edge, labelled section dividers and a footer in its bottom
  * edge; status glyphs (spinner while running); the expand hints collapsed
- * bodies end with.
+ * bodies end with; the bounds of JSON bodies.
  */
 import type { UiNode } from "@oh-my-pi/pi-tui";
 import type { PaintContext } from "@oh-my-pi/pi-tui/term/paint";
+import type { JsonLimits } from "@oh-my-pi/pi-tui/term/painters/json";
 import { spinnerIndex } from "@oh-my-pi/pi-tui/term/painters/spinner";
 import { padTo, replaceTabs, truncate, visibleWidth, wrap } from "@oh-my-pi/pi-tui/text/width";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
@@ -127,6 +128,11 @@ export function frameRows(theme: Theme, width: number, spec: FrameSpec, rowTags?
 	);
 }
 
+/** JSON body of a collapsed tool: one level of wide containers open, six rows. */
+export const COLLAPSED_JSON: JsonLimits = { open: 1, rows: 6, scalar: 60 };
+/** JSON body of an expanded tool, and a tool's args. */
+export const EXPANDED_JSON: JsonLimits = { open: 5, rows: 200, scalar: 2000 };
+
 /** The bracketed hint to expand tool output, dim. */
 export function expandHint(theme: Theme): string {
 	return theme.fg("dim", bracketed(theme, `${expandKeyLabel(theme)}: Expand`));
@@ -182,6 +188,7 @@ export function statusGlyph(node: UiNode, cx: PaintContext): string {
 
 /** Ms a running tool has been running at the terminal clock (its `age` when no start time is known). */
 export function runningMs(props: ToolProps, cx: PaintContext): number {
+	if (!isActive(props)) return props.took ?? 0;
 	const startedAt = props.term?.startedAt;
 	return startedAt === undefined ? (props.age ?? 0) : Math.max(0, cx.now() - startedAt);
 }
@@ -256,16 +263,31 @@ export function capLines(theme: Theme, lines: readonly string[], max: number): s
  * rows kept below the hidden line count and the tool expansion hint.
  */
 export function tailRows(theme: Theme, lines: readonly string[], limit: number, width: number): string[] {
-	const rows: string[] = [];
-	for (const line of lines) {
-		const wrapped = wrap(line, Math.max(1, width));
-		rows.push(...(wrapped.length > 0 ? wrapped : [""]));
+	limit = Math.max(0, limit);
+	const columns = Math.max(1, width);
+	const shown: string[] = [];
+	let hidden = 0;
+	for (let i = lines.length - 1; i >= 0; i--) {
+		const line = lines[i]!;
+		const remaining = limit - shown.length;
+		if (!remaining && visibleWidth(line) <= columns) {
+			hidden++;
+			continue;
+		}
+
+		const wrapped = wrap(line, columns);
+		const first = Math.max(0, wrapped.length - remaining);
+		hidden += first;
+		for (let j = wrapped.length - 1; j >= first; j--) shown.push(wrapped[j]!);
 	}
-	if (rows.length <= limit) return rows;
-	const shown = limit <= 0 ? [] : rows.slice(rows.length - limit);
-	const hidden = rows.length - shown.length;
-	const marker = theme.fg("dim", `… (${hidden} earlier lines, showing ${shown.length} of ${rows.length})`);
-	return [`${marker} ${expandHint(theme)}`, ...shown];
+	if (hidden) {
+		const marker = theme.fg(
+			"dim",
+			`… (${hidden} earlier lines, showing ${shown.length} of ${hidden + shown.length})`,
+		);
+		shown.push(`${marker} ${expandHint(theme)}`);
+	}
+	return shown.reverse();
 }
 
 /** `⟦text⟧` with the theme's brackets. */

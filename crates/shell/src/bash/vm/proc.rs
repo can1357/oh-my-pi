@@ -20,6 +20,37 @@ use crate::bash::{
 	syntax::Pos,
 };
 
+/// All descendants with the same host lineage share one immutable record.
+/// A vproc needs only the pointer, including after its root run has ended.
+#[derive(Clone, Default)]
+pub struct ProcLineage(Option<Arc<(crate::bash::Lineage, RunId)>>);
+
+impl ProcLineage {
+	const PLAIN: crate::bash::Lineage =
+		crate::bash::Lineage { label: 0, detached: false, unit: None };
+
+	pub fn run(&self) -> RunId {
+		self.0.as_deref().map_or(RunId(0), |p| p.1)
+	}
+
+	pub fn set(&mut self, value: crate::bash::Lineage, run: RunId) {
+		let next = (value, run);
+		match &mut self.0 {
+			Some(p) if **p != next => *Arc::make_mut(p) = next,
+			None if next != (Self::PLAIN, RunId(0)) => self.0 = Some(Arc::new(next)),
+			_ => {},
+		}
+	}
+}
+
+impl std::ops::Deref for ProcLineage {
+	type Target = crate::bash::Lineage;
+
+	fn deref(&self) -> &Self::Target {
+		self.0.as_deref().map_or(&Self::PLAIN, |p| &p.0)
+	}
+}
+
 /// A green thread: its scripts, frames, fds, cwd and global state.
 pub struct Vproc {
 	pub vpid:            Vpid,
@@ -86,7 +117,7 @@ pub struct Vproc {
 	pub rlimits:         Vec<(crate::bash::host::Rlimit, Option<u64>, Option<u64>)>,
 	/// Host lineage, inherited from the parent (set by
 	/// [`super::ShellApi::run_subshell_in`]) and passed to externals.
-	pub lineage:         crate::bash::host::Lineage,
+	pub lineage:         ProcLineage,
 	/// Private input of a source loader in this command tree, if any.
 	pub source_snapshot: Option<Arc<omp_builtins::extras::SourceSnapshot>>,
 	/// Resource usage of the externals this vproc waited for and of its
@@ -748,6 +779,10 @@ pub enum BangStage {
 	/// `nohup`); unless it does, the alias settles virtual when the host
 	/// steps the shell again.
 	Callout,
+	/// A [`Self::Callout`] whose utility hands its one command over on a
+	/// later turn (`env`, [`crate::bash::ShellApi::hold_callout`]): it stays
+	/// open until that handoff, a release, or the call's answer.
+	CalloutHeld,
 	/// The job's body is a pipeline: its last stage, once started, decides
 	/// as a job body of its own would (`$!` names the last process).
 	Pipeline,
@@ -1418,7 +1453,9 @@ pub enum Probe {
 	Access { path: BString, mode: u8 },
 	/// PATH search for a command name over `$PATH` = `path`.
 	Path { name: BString, path: BString },
-	/// Whole-file read (`source`).
+	/// Whole-file read (`source`); past
+	/// [`EngineConfig::input_limit`](crate::bash::EngineConfig::input_limit)
+	/// bytes it answers `Bytes(Err(_))`.
 	Read { path: BString },
 	/// Bounded prefix read (shebang and binary-header inspection): at most
 	/// `max` bytes from the start of `path`. An fd path (`/dev/stdin`,
@@ -1435,12 +1472,16 @@ pub enum Probe {
 	/// bytes as one: bash's `read` drops NULs (a `\` before a run still
 	/// takes the first), so an endless NUL source (`/dev/zero`) is not kept.
 	/// `span_parts` makes the parts of one read share the deadline the first
-	/// sets: bash's `read -t` limits the whole command, whose parts end at
-	/// each continuation line and each NUL `-n` drops.
+	/// sets and the bound on input: bash's `read -t` limits the whole
+	/// command, whose parts end at each continuation line and each NUL `-n`
+	/// drops, and `mapfile` with a count or a callback reads its lines in
+	/// parts.
 	/// Nothing past the end is consumed: a regular file's read-ahead is given
 	/// back, other fds are read a byte at a time. `fd`
 	/// [`Probe::TERMINAL_FD`] reads the shell's terminal
-	/// ([`super::jobctl::open_key_terminal`]).
+	/// ([`super::jobctl::open_key_terminal`]). Input past
+	/// [`EngineConfig::input_limit`](crate::bash::EngineConfig::input_limit)
+	/// bytes answers `Bytes(Err(_))`.
 	Input {
 		fd:          i32,
 		delim:       Option<u8>,
@@ -1824,7 +1865,7 @@ impl Live {
 // zsh support added the boxed zsh side table `Vproc::zsh` (8 B; `Frame` is
 // unchanged, its zsh state lives there and in `FrameKind`): the memory
 // bench measured 1,785 B per idle vproc with it (target ≤ 2,048).
-// Host lineage (`Vproc::lineage`, 8 B: a `u32` label and a flag) added at
+// Host lineage (`Vproc::lineage`, now a pointer to shared run lineage) added at
 // most 8 B to that, still under 2,048. The resumable `mapfile -C` counter
 // (`ExecState::resumed`, 368 → 376 B): the bench measured 1,832 B per idle
 // vproc with both. The line editor's boxed state (`Vproc::zle`, 8 B) brings

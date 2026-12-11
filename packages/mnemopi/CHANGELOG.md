@@ -2,6 +2,45 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed vector-only recall dropping relevant memories for Qwen3 and Harrier embedders, whose cosine scores run below the fixed 0.65 floor; the floor is now 0.5 for those models and configurable via `MNEMOPI_DENSE_MIN_COSINE` or `embeddings.denseMinCosine` ([#21805](https://github.com/can1357/oh-my-pi/issues/21805)).
+
+## [19.4.10] - 2026-12-09
+
+### Fixed
+
+- Fixed slow local embeddings for short recall queries, reducing automatic recall timeouts that caused fallback to keyword-only results ([#22355](https://github.com/can1357/oh-my-pi/issues/22355)).
+
+## [19.4.8] - 2026-12-07
+
+### Fixed
+
+- Fixed terminal freezes of up to a minute when recalling or saving memories. The memory graph now limits links per memory and gradually trims excess links from existing memories during normal use ([#22061](https://github.com/can1357/oh-my-pi/issues/22061)).
+
+## [19.4.4] - 2026-12-04
+
+### Fixed
+
+- Fixed the on-demand fastembed runtime install failing permanently on Linux x64 when the onnxruntime-node CUDA postinstall download 404s: the fastembed runtime install now skips the CUDA download unless explicitly opted in, detects an incomplete install via a missing `onnxruntime-node` and retries it, and reports runtime-install failures at warn level (#21731) ([#21740](https://github.com/can1357/oh-my-pi/pull/21740) by [@koeria](https://github.com/koeria)).
+
+## [19.4.2] - 2026-12-03
+
+### Fixed
+
+- Fixed an issue where a single memory rejected by a hosted embedding provider could prevent other memories in the batch from being embedded and block switching embedding models. Rejected memories remain searchable by keyword and are retried only when their text or the embedding model changes ([#21162](https://github.com/can1357/oh-my-pi/issues/21162)).
+
+## [19.4.1] - 2026-12-01
+
+### Added
+
+- Added `Mnemopi.embedQuery()`, which returns the query embedding that `recallEnhanced()` would compute. Pass it to `recallEnhanced()` as `queryEmbedding` to limit how long recall waits for embeddings ([#21173](https://github.com/can1357/oh-my-pi/issues/21173)).
+
+### Fixed
+
+- Fixed recall previews of long memories showing only the first 500 characters. Previews now show the part of the memory that best matches the query. If no later part matches better, they show the beginning ([#21203](https://github.com/can1357/oh-my-pi/pull/21203) by [@itskaism](https://github.com/itskaism)).
+- Fixed sleep consolidation changing transcripts and other free-form text. Commands and punctuation are now kept, and Unicode characters are no longer split when episode size is limited ([#21142](https://github.com/can1357/oh-my-pi/pull/21142) by [@J4ck1e2000](https://github.com/J4ck1e2000)).
+
 ## [19.4.0] - 2026-11-30
 
 ### Fixed

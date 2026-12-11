@@ -82,7 +82,7 @@ function makeSession(testDir: string, textOnlyModel = false): ToolSession {
 	const artifactsDir = sessionFile.slice(0, -6);
 	const model = createMockModel({ id: textOnlyModel ? "text-only" : "vision" });
 	if (!textOnlyModel) model.input.push("image");
-	const settings = Settings.isolated({ "images.autoResize": false });
+	const settings = Settings.isolated({ "images.noAutoResize": true });
 	settings.setModelRole("vision", `${model.provider}/${model.id}`);
 	return toolSession(testDir, {
 		getSessionFile: () => sessionFile,

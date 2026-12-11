@@ -36,10 +36,11 @@ use windows_sys::{
 				BM_CLICK, BM_GETCHECK, BS_AUTO3STATE, BS_AUTOCHECKBOX, BS_AUTORADIOBUTTON,
 				BS_OWNERDRAW, CWP_SKIPDISABLED, CWP_SKIPINVISIBLE, CWP_SKIPTRANSPARENT,
 				ChildWindowFromPointEx, EnumChildWindows, EnumWindows, GA_PARENT, GA_ROOT,
-				GUITHREADINFO, GWL_EXSTYLE, GWL_STYLE, GetAncestor, GetClassNameW, GetForegroundWindow,
-				GetGUIThreadInfo, GetLayeredWindowAttributes, GetWindowLongW, GetWindowRect,
-				GetWindowThreadProcessId, IsChild, IsIconic, IsWindowVisible, LWA_ALPHA, LWA_COLORKEY,
-				SetForegroundWindow, WS_EX_LAYERED,
+				GUITHREADINFO, GW_OWNER, GWL_EXSTYLE, GWL_STYLE, GetAncestor, GetClassNameW,
+				GetForegroundWindow, GetGUIThreadInfo, GetLayeredWindowAttributes, GetWindow,
+				GetWindowLongW, GetWindowRect, GetWindowThreadProcessId, IsChild, IsIconic,
+				IsWindowVisible, LWA_ALPHA, LWA_COLORKEY, SetForegroundWindow, WS_EX_LAYERED,
+				WS_EX_NOACTIVATE, WS_POPUP,
 			},
 		},
 	},
@@ -516,21 +517,33 @@ pub(super) fn uipi_block(hwnd: HWND) -> Option<String> {
 		return Some("the target's owning process is no longer available".to_string());
 	}
 	// SAFETY: the pseudo-handle for the current process needs no cleanup.
-	let Some(own) = integrity_level(unsafe { GetCurrentProcess() }) else {
-		return Some(
-			"cannot establish this process's integrity level; no input was sent".to_string(),
-		);
+	let own = match integrity_level(unsafe { GetCurrentProcess() }) {
+		Ok(own) => own,
+		Err(failure) => {
+			return Some(format!(
+				"cannot establish this process's integrity level ({failure}); no input was sent"
+			));
+		},
 	};
 	// SAFETY: scalar arguments; a null result is handled below.
 	let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
 	if process.is_null() {
-		return Some(format!("cannot inspect process {pid}'s integrity level; no input was sent"));
+		let failure = std::io::Error::last_os_error();
+		return Some(format!(
+			"cannot inspect process {pid}'s integrity level (OpenProcess: {failure}); \
+			 {UNREADABLE_TARGET_HINT}"
+		));
 	}
 	let target = integrity_level(process);
 	// SAFETY: `process` was opened above and is closed exactly once.
 	unsafe { CloseHandle(process) };
-	let Some(target) = target else {
-		return Some(format!("cannot read process {pid}'s integrity token; no input was sent"));
+	let target = match target {
+		Ok(target) => target,
+		Err(failure) => {
+			return Some(format!(
+				"cannot read process {pid}'s integrity token ({failure}); {UNREADABLE_TARGET_HINT}"
+			));
+		},
 	};
 	(target > own).then(|| {
 		format!(
@@ -542,14 +555,22 @@ pub(super) fn uipi_block(hwnd: HWND) -> Option<String> {
 	})
 }
 
-/// Mandatory integrity-level RID of `process`, or `None` when its token is
-/// unreadable.
-fn integrity_level(process: HANDLE) -> Option<u32> {
+/// Explains a refusal whose target integrity is unknown: names the usual
+/// causes and the route that does not depend on synthetic input.
+const UNREADABLE_TARGET_HINT: &str = "the target may run elevated, as another user or service, or \
+                                      as a protected or restricted process, and Windows would \
+                                      silently discard input it cannot deliver, so no input was \
+                                      sent. Run omp at the target's integrity level and user, or \
+                                      use an accessibility action the app exposes instead";
+
+/// Mandatory integrity-level RID of `process`, or the failing Win32 call and
+/// its OS error when the token is unreadable.
+fn integrity_level(process: HANDLE) -> Result<u32, String> {
 	let mut token: HANDLE = null_mut();
 	// SAFETY: `token` is writable; `process` is a live handle owned by the
 	// caller.
 	if unsafe { OpenProcessToken(process, TOKEN_QUERY, &mut token) } == 0 {
-		return None;
+		return Err(format!("OpenProcessToken: {}", std::io::Error::last_os_error()));
 	}
 	// A mandatory label is a TOKEN_MANDATORY_LABEL followed by a
 	// one-subauthority SID; the u64 array provides the pointer alignment.
@@ -565,10 +586,12 @@ fn integrity_level(process: HANDLE) -> Option<u32> {
 			&mut written,
 		)
 	} != 0;
+	// Capture the error before CloseHandle can overwrite it.
+	let read_failure = (!read).then(std::io::Error::last_os_error);
 	// SAFETY: `token` was opened above and is closed exactly once.
 	unsafe { CloseHandle(token) };
-	if !read {
-		return None;
+	if let Some(failure) = read_failure {
+		return Err(format!("GetTokenInformation: {failure}"));
 	}
 	// SAFETY: GetTokenInformation filled `label` with a TOKEN_MANDATORY_LABEL
 	// whose SID points into the same still-live buffer.
@@ -576,15 +599,22 @@ fn integrity_level(process: HANDLE) -> Option<u32> {
 	// SAFETY: `sid` is a valid SID inside `label`.
 	let count = unsafe { GetSidSubAuthorityCount(sid) };
 	if count.is_null() {
-		return None;
+		return Err("the integrity label has no SID".to_string());
 	}
 	// SAFETY: a non-null count pointer addresses the SID header inside `label`.
 	let count = unsafe { *count };
-	let last = u32::from(count.checked_sub(1)?);
+	let last = u32::from(
+		count
+			.checked_sub(1)
+			.ok_or_else(|| "the integrity label SID has no subauthority".to_string())?,
+	);
 	// SAFETY: `last` indexes an existing subauthority of `sid`.
 	let rid = unsafe { GetSidSubAuthority(sid, last) };
+	if rid.is_null() {
+		return Err("the integrity label SID has no subauthority".to_string());
+	}
 	// SAFETY: a non-null result addresses the subauthority inside `label`.
-	(!rid.is_null()).then(|| unsafe { *rid })
+	Ok(unsafe { *rid })
 }
 
 const fn integrity_name(rid: u32) -> &'static str {
@@ -674,12 +704,43 @@ pub(super) fn wait_for_foreground(target: HWND, timeout: Duration) -> CoreResult
 	}
 }
 
+/// Whether the user has `target` in front: it holds the foreground, or it is
+/// a non-activating popup (`WS_POPUP` with `WS_EX_NOACTIVATE`, as a WPF menu
+/// is) owned, directly or through such popups, by the foreground window.
+/// Other owned windows, such as a modeless dialog, can activate themselves.
+fn in_front(target: HWND, foreground: HWND) -> bool {
+	if foreground.is_null() {
+		return false;
+	}
+	let mut window = root(target);
+	if root(foreground) == window {
+		return true;
+	}
+	// A WPF submenu's popup is owned by its parent menu's popup.
+	for _ in 0..8 {
+		// SAFETY: these calls validate the handle and only read from it.
+		let (style, extended) = unsafe {
+			(GetWindowLongW(window, GWL_STYLE) as u32, GetWindowLongW(window, GWL_EXSTYLE) as u32)
+		};
+		if style & WS_POPUP == 0 || extended & WS_EX_NOACTIVATE == 0 {
+			return false;
+		}
+		// SAFETY: GetWindow validates the handle.
+		window = unsafe { GetWindow(window, GW_OWNER) };
+		if window == foreground {
+			return true;
+		}
+	}
+	false
+}
+
 /// Known self-activating providers cannot be made background-safe by changing
 /// `WS_EX_NOACTIVATE` (explicit `SetForegroundWindow` bypasses it), disabling
 /// foreign windows (synchronous, racy and potentially permanent on a hang), or
 /// restoring focus afterward (already disturbed the user and changed z-order).
 pub(super) fn ensure_pattern_safe(root: HWND) -> CoreResult<()> {
-	if !owns_foreground(root)
+	// SAFETY: GetForegroundWindow has no preconditions.
+	if !in_front(root, unsafe { GetForegroundWindow() })
 		&& (is_xaml_host(root)
 			|| with_class_name(root, |class| is_chromium_class(class) || is_wpf_class(class))
 			|| has_chromium_descendant(root))
@@ -843,7 +904,12 @@ pub(super) fn click_button(hwnd: HWND, top: HWND) -> CoreResult<()> {
 
 #[cfg(test)]
 pub(super) mod tests {
-	use std::cell::Cell;
+	use std::{
+		cell::Cell,
+		io::{BufRead, BufReader},
+		process::{Child, Command, Stdio},
+		sync::Arc,
+	};
 
 	use windows_sys::Win32::{
 		Foundation::{HWND, LPARAM, LRESULT, WPARAM},
@@ -855,18 +921,22 @@ pub(super) mod tests {
 			WindowsAndMessaging::{
 				BM_CLICK, BM_GETCHECK, BN_CLICKED, BS_AUTOCHECKBOX, BS_GROUPBOX, BS_OWNERDRAW,
 				BS_PUSHBUTTON, CallWindowProcW, CreateWindowExW, DefWindowProcW, DestroyWindow,
-				GWL_STYLE, GWLP_WNDPROC, GetClassInfoW, GetParent, HWND_TOPMOST, RegisterClassW,
-				SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SendMessageW,
-				SetLayeredWindowAttributes, SetParent, SetWindowLongPtrW, SetWindowLongW, SetWindowPos,
-				WM_COMMAND, WM_LBUTTONDOWN, WM_LBUTTONUP, WNDCLASSW, WNDPROC, WS_CHILD,
-				WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_OVERLAPPED, WS_OVERLAPPEDWINDOW, WS_POPUP,
+				GWL_STYLE, GWLP_WNDPROC, GetClassInfoW, GetParent, HWND_TOPMOST, PostMessageW,
+				RegisterClassW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
+				SendMessageW, SetLayeredWindowAttributes, SetParent, SetWindowLongPtrW, SetWindowLongW,
+				SetWindowPos, WM_APP, WM_COMMAND, WM_LBUTTONDOWN, WM_LBUTTONUP, WNDCLASSW, WNDPROC,
+				WS_CHILD, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_OVERLAPPED, WS_OVERLAPPEDWINDOW,
+				WS_POPUP,
 			},
 		},
 	};
 
-	use super::{
-		super::{super::error::ErrorCode, capture},
-		*,
+	use super::{super::capture, *};
+	use crate::desktop::{
+		Request, Response, Worker,
+		control::{self, CancellationSource},
+		error::ErrorCode,
+		types::{AxQuery, DisplaySelector, Target},
 	};
 
 	/// Owns fixture windows on a pumping thread, separate from the caller
@@ -1372,5 +1442,415 @@ pub(super) mod tests {
 		assert_eq!(native_button(pushed), None);
 		// SAFETY: this thread owns parent and its child.
 		unsafe { DestroyWindow(parent) };
+	}
+
+	/// A hidden popup with `extended` styles, owned by `owner`.
+	fn popup(owner: HWND, extended: u32) -> HWND {
+		// SAFETY: the strings outlive the synchronous call.
+		let hwnd = unsafe {
+			CreateWindowExW(
+				extended,
+				wide("STATIC").as_ptr(),
+				wide("").as_ptr(),
+				WS_POPUP,
+				0,
+				0,
+				100,
+				100,
+				owner,
+				std::ptr::null_mut(),
+				std::ptr::null_mut(),
+				std::ptr::null(),
+			)
+		};
+		assert!(!hwnd.is_null());
+		hwnd
+	}
+
+	#[test]
+	fn non_activating_popups_owned_by_the_foreground_are_in_front() {
+		let (main, other) = (top_level(), top_level());
+		let menu = popup(main, WS_EX_NOACTIVATE);
+		let submenu = popup(menu, WS_EX_NOACTIVATE);
+		let dialog = popup(main, 0);
+		let dialog_menu = popup(dialog, WS_EX_NOACTIVATE);
+		let foreign = popup(other, WS_EX_NOACTIVATE);
+		assert!(in_front(main, main));
+		assert!(in_front(menu, main));
+		assert!(in_front(submenu, main));
+		assert!(!in_front(dialog, main));
+		assert!(!in_front(dialog_menu, main));
+		assert!(!in_front(foreign, main));
+		assert!(!in_front(menu, null_mut()));
+		// SAFETY: this thread owns both windows; destroying one destroys the
+		// popups it owns.
+		unsafe {
+			DestroyWindow(main);
+			DestroyWindow(other);
+		}
+	}
+
+	/// Posted to the WPF window: it prints `mark` after queued WPF clicks.
+	const MARK: u32 = WM_APP + 7;
+	/// Posted to the WPF window: it opens its context menu.
+	const OPEN_MENU: u32 = WM_APP + 9;
+	/// Posted to the WPF window: it activates its unrelated window (`wParam`
+	/// 0) or itself (1), as the user switching windows would.
+	const ACTIVATE: u32 = WM_APP + 10;
+	/// Posted to the WPF window: the next UI Automation pattern query on the
+	/// `Mark` item activates the unrelated window before it answers, as the
+	/// user switching windows while the provider answers would. It prints
+	/// `armed`.
+	const SWITCH_ON_LOOKUP: u32 = WM_APP + 11;
+	/// Posted to the WPF window: it prints `menu open` while its context menu
+	/// is open, or `menu closed` once its `Closed` has fired, after the menu's
+	/// window is gone (a closing fade can outlast `IsOpen`).
+	const MENU_STATE: u32 = WM_APP + 12;
+
+	/// A WPF window whose context menu holds a `Mark` item, with an activatable
+	/// popup it owns and an unrelated window of the same app, in its own
+	/// `PowerShell` process as an app's would be. It prints `ready` and the
+	/// three windows' handles once they show; `opened` and the screen centre of
+	/// the `Mark` item when the menu opens; `activated` or `deactivated` and a
+	/// window's name whenever one of the three gains or loses activation; and
+	/// what each command did.
+	const WPF_MENU: &str = r#"
+Add-Type -ReferencedAssemblies PresentationFramework,PresentationCore,WindowsBase,System.Xaml,UIAutomationProvider,UIAutomationTypes -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+using System.Windows;
+using System.Windows.Automation.Peers;
+using System.Windows.Controls;
+using System.Windows.Interop;
+using System.Windows.Threading;
+public class SwitchingItem : MenuItem {
+	protected override AutomationPeer OnCreateAutomationPeer() { return new SwitchingPeer(this); }
+}
+public class SwitchingPeer : MenuItemAutomationPeer {
+	public SwitchingPeer(MenuItem owner) : base(owner) {}
+	public override object GetPattern(PatternInterface pattern) {
+		if (Fixture.switchOnLookup) {
+			Fixture.switchOnLookup = false;
+			Fixture.other.Activate();
+		}
+		return base.GetPattern(pattern);
+	}
+}
+public static class Fixture {
+	[DllImport("user32.dll")] static extern int GetWindowLong(IntPtr hwnd, int index);
+	[DllImport("user32.dll")] static extern int SetWindowLong(IntPtr hwnd, int index, int value);
+	[DllImport("user32.dll")] static extern IntPtr GetWindow(IntPtr hwnd, int command);
+	public static bool switchOnLookup;
+	public static Window other;
+	static Window window;
+	static ContextMenu menu;
+	static bool menuClosed, closedWanted;
+	static void Say(string line) { Console.Out.WriteLine(line); Console.Out.Flush(); }
+	static IntPtr Hook(IntPtr hwnd, int message, IntPtr w, IntPtr l, ref bool handled) {
+		if (message == 0x8007) window.Dispatcher.BeginInvoke(DispatcherPriority.Background, new Action(() => Say("mark")));
+		else if (message == 0x8009) { menu.IsOpen = false; menu.IsOpen = true; }
+		else if (message == 0x800A) Say((w == IntPtr.Zero ? other : window).Activate() ? "switch succeeded" : "switch failed");
+		else if (message == 0x800B) { switchOnLookup = true; Say("armed"); }
+		else if (message == 0x800C) {
+			if (menu.IsOpen) Say("menu open");
+			else if (menuClosed) Say("menu closed");
+			else closedWanted = true;
+		}
+		return IntPtr.Zero;
+	}
+	static IntPtr Handle(Window window) { return new WindowInteropHelper(window).Handle; }
+	static void Watch(Window window, string name) {
+		window.Activated += (sender, e) => Say("activated " + name);
+		window.Deactivated += (sender, e) => Say("deactivated " + name);
+	}
+	public static void Run() {
+		var item = new SwitchingItem { Header = "Mark" };
+		item.Click += (sender, e) => Say("marked");
+		menu = new ContextMenu { StaysOpen = true };
+		menu.Items.Add(item);
+		var deep = new MenuItem { Header = "Deep" };
+		deep.Click += (sender, e) => Say("deep marked");
+		var more = new MenuItem { Header = "More" };
+		more.Items.Add(deep);
+		more.SubmenuOpened += (sender, e) => more.Dispatcher.BeginInvoke(DispatcherPriority.Loaded, new Action(() => {
+			var centre = deep.PointToScreen(new Point(deep.ActualWidth / 2, deep.ActualHeight / 2));
+			var popup = ((HwndSource)PresentationSource.FromVisual(deep)).Handle;
+			Say("submenu " + (int)centre.X + " " + (int)centre.Y + " " + (GetWindow(popup, 4) == Handle(window) ? "window" : "popup"));
+		}));
+		menu.Items.Add(more);
+		menu.Closed += (sender, e) => {
+			menuClosed = true;
+			if (closedWanted) { closedWanted = false; Say("menu closed"); }
+		};
+		menu.Opened += (sender, e) => menuClosed = false;
+		menu.Opened += (sender, e) => menu.Dispatcher.BeginInvoke(DispatcherPriority.Loaded, new Action(() => {
+			var centre = item.PointToScreen(new Point(item.ActualWidth / 2, item.ActualHeight / 2));
+			var next = more.PointToScreen(new Point(more.ActualWidth / 2, more.ActualHeight / 2));
+			Say("opened " + (int)centre.X + " " + (int)centre.Y + " " + (int)next.X + " " + (int)next.Y);
+		}));
+		var target = new Button { Content = "Target", ContextMenu = menu };
+		menu.PlacementTarget = target;
+		window = new Window { Title = "omp test: wpf menu", Left = 40, Top = 40, Width = 300, Height = 200, Content = target };
+		var press = new Button { Content = "Dialog button" };
+		press.Click += (sender, e) => Say("dialog pressed");
+		var dialog = new Window { Title = "omp test: wpf dialog", ShowActivated = false, Left = 360, Top = 40, Width = 240, Height = 140, Content = press };
+		dialog.SourceInitialized += (sender, e) => {
+			var hwnd = Handle(dialog);
+			SetWindowLong(hwnd, -16, GetWindowLong(hwnd, -16) | unchecked((int)0x80000000));
+		};
+		other = new Window { Title = "omp test: wpf other", ShowActivated = false, Left = 360, Top = 220, Width = 240, Height = 140 };
+		Watch(window, "main");
+		window.SourceInitialized += (sender, e) => HwndSource.FromHwnd(Handle(window)).AddHook(Hook);
+		window.ContentRendered += (sender, e) => {
+			// An owner must have been shown before a window can take it.
+			dialog.Owner = window;
+			dialog.Show();
+			other.Show();
+			Watch(dialog, "dialog");
+			Watch(other, "other");
+			Say("ready " + Handle(window) + " " + Handle(dialog) + " " + Handle(other));
+		};
+		window.ShowDialog();
+	}
+}
+'@
+[Fixture]::Run()
+"#;
+
+	struct WpfMenu {
+		host:  Child,
+		lines: std::sync::mpsc::Receiver<String>,
+	}
+
+	impl WpfMenu {
+		fn line(&self) -> Vec<String> {
+			let line = self
+				.lines
+				.recv_timeout(Duration::from_secs(60))
+				.expect("the WPF window closed or printed nothing for 60 s");
+			line.split_whitespace().map(str::to_string).collect()
+		}
+
+		/// What `window` printed before a dispatcher mark queued below Render,
+		/// after the WPF clicks queued before the mark was posted.
+		fn printed(&self, window: HWND) -> Vec<String> {
+			// SAFETY: a plain message to a window this test's fixture owns.
+			assert_ne!(unsafe { PostMessageW(window, MARK, 0, 0) }, 0, "posting mark failed");
+			let mut lines = Vec::new();
+			loop {
+				let line = self.line().join(" ");
+				if line == "mark" {
+					return lines;
+				}
+				lines.push(line);
+			}
+		}
+
+		/// The lines printed before `wanted`.
+		fn until(&self, wanted: &str) -> Vec<String> {
+			let mut lines = Vec::new();
+			loop {
+				let line = self.line().join(" ");
+				assert_ne!(line, "switch failed", "the fixture could not activate its window");
+				if line == wanted {
+					return lines;
+				}
+				lines.push(line);
+			}
+		}
+	}
+
+	impl Drop for WpfMenu {
+		fn drop(&mut self) {
+			let _ = self.host.kill();
+			let _ = self.host.wait();
+		}
+	}
+
+	#[test]
+	#[ignore = "moves the foreground between windows it opens; run with --ignored from a focused \
+	            terminal in a signed-in desktop session"]
+	fn an_item_of_the_open_context_menu_of_the_window_in_front_is_pressed() {
+		let _serial = control::OWNERSHIP_TEST.lock();
+		let mut host = Command::new("powershell")
+			.args(["-NoProfile", "-Command", WPF_MENU])
+			.stdout(Stdio::piped())
+			.spawn()
+			.unwrap();
+		let output = host.stdout.take().unwrap();
+		let (send, lines) = std::sync::mpsc::channel();
+		std::thread::spawn(move || {
+			for line in BufReader::new(output).lines().map_while(Result::ok) {
+				if send.send(line).is_err() {
+					break;
+				}
+			}
+		});
+		// From here a failed assertion still closes the windows.
+		let app = WpfMenu { host, lines };
+		let handle = |word: &str| {
+			with_exposed_provenance_mut::<std::ffi::c_void>(word.parse::<usize>().unwrap())
+		};
+		let ready = loop {
+			let line = app.line();
+			if line.first().is_some_and(|word| word == "ready") {
+				break line;
+			}
+		};
+		let (main, dialog, other) = (handle(&ready[1]), handle(&ready[2]), handle(&ready[3]));
+		let mut worker = Worker::new(DisplaySelector::Active, Arc::default(), Arc::default());
+		let token = CancellationSource::default().token();
+		// SAFETY: GetForegroundWindow has no preconditions.
+		let foreground = || unsafe { GetForegroundWindow() };
+		// A titled window's element by its name.
+		let named = |worker: &mut Worker, window: HWND, title: &str| {
+			let query = AxQuery { title: Some(title.to_string()), ..AxQuery::default() };
+			let request = Request::AxQuery {
+				target: Target::Window(window.expose_provenance().to_string()),
+				query,
+				reply: flume::unbounded().0,
+			};
+			let Response::Nodes(nodes) = worker.execute(&request, &token).unwrap() else {
+				panic!("AxQuery returns nodes");
+			};
+			nodes[0].ref_.clone()
+		};
+		// The menu's popup has no title, so its item is found by its point:
+		// the element there is the item's text, inside the item.
+		let at = |worker: &mut Worker, (x, y): (f64, f64)| {
+			let request =
+				Request::AxElementAt { target: Target::Desktop, x, y, reply: flume::unbounded().0 };
+			let Response::Node(Some(mut node)) = worker.execute(&request, &token).unwrap() else {
+				panic!("AxElementAt finds an element on the menu item");
+			};
+			for _ in 0..4 {
+				if node.role == "menuitem" {
+					return node.ref_;
+				}
+				let request =
+					Request::AxParent { reference: node.ref_, reply: flume::unbounded().0 };
+				let Response::Node(Some(parent)) = worker.execute(&request, &token).unwrap() else {
+					panic!("the element under the point has a parent");
+				};
+				node = parent;
+			}
+			panic!("no menu item holds the point: {node:?}");
+		};
+		let press = |worker: &mut Worker, reference: String| {
+			let request = Request::AxPerform {
+				reference,
+				action: "press".to_string(),
+				menu: None,
+				reply: flume::unbounded().0,
+			};
+			worker.execute(&request, &token).map(drop)
+		};
+		let open_menu = || {
+			// SAFETY: a plain message to a window this test's fixture owns.
+			assert_ne!(unsafe { PostMessageW(main, OPEN_MENU, 0, 0) }, 0, "posting open menu failed");
+			let opened = app.line();
+			let [word, x, y, more_x, more_y] = opened.as_slice() else {
+				panic!("{opened:?}")
+			};
+			assert_eq!(word, "opened", "{opened:?}");
+			let point =
+				|x: &String, y: &String| (x.parse::<f64>().unwrap(), y.parse::<f64>().unwrap());
+			(point(x, y), point(more_x, more_y))
+		};
+
+		assert_eq!(
+			foreground(),
+			main,
+			"the WPF window did not come to the front: run from a focused terminal"
+		);
+		app.printed(main);
+		// Each check below also sees that none of the app's windows gained or
+		// lost activation during the call.
+		let item = at(&mut worker, open_menu().0);
+		press(&mut worker, item).unwrap();
+		assert_eq!(app.printed(main), ["marked"]);
+		assert_eq!(foreground(), main);
+
+		// A submenu's popup is owned by the menu's popup, not the window:
+		// pressed.
+		let more = at(&mut worker, open_menu().1);
+		press(&mut worker, more).unwrap();
+		let submenu = loop {
+			let line = app.line();
+			if line.first().is_some_and(|word| word == "submenu") {
+				break line;
+			}
+		};
+		assert_eq!(submenu[3], "popup", "{submenu:?}");
+		let deep = at(&mut worker, (submenu[1].parse().unwrap(), submenu[2].parse().unwrap()));
+		press(&mut worker, deep).unwrap();
+		assert_eq!(app.printed(main), ["deep marked"]);
+		assert_eq!(foreground(), main);
+
+		// The owned popup can activate itself despite being shown without
+		// activation: refused, unlike the menu's WS_EX_NOACTIVATE popup.
+		// SAFETY: these queries read the fixture's live popup handle.
+		unsafe {
+			assert_ne!(GetWindowLongW(dialog, GWL_STYLE) as u32 & WS_POPUP, 0);
+			assert_eq!(GetWindowLongW(dialog, GWL_EXSTYLE) as u32 & WS_EX_NOACTIVATE, 0);
+			assert_eq!(GetWindow(dialog, GW_OWNER), foreground());
+		}
+		let button = named(&mut worker, dialog, "Dialog button");
+		let error = press(&mut worker, button).unwrap_err();
+		assert_eq!(error.code, ErrorCode::BackgroundUnavailable, "{error}");
+		assert_eq!(app.printed(main), Vec::<String>::new());
+		assert_eq!(foreground(), main);
+
+		// The user switches windows while the item's provider answers the
+		// pattern query: refused before anything is sent.
+		let item = at(&mut worker, open_menu().0);
+		// SAFETY: a plain message to a window this test's fixture owns.
+		assert_ne!(unsafe { PostMessageW(main, SWITCH_ON_LOOKUP, 0, 0) }, 0, "posting arm failed");
+		app.until("armed");
+		let error = press(&mut worker, item).unwrap_err();
+		assert_eq!(error.code, ErrorCode::BackgroundUnavailable, "{error}");
+		let printed = app.printed(main);
+		assert!(
+			printed.contains(&"activated other".to_string())
+				&& !printed.contains(&"marked".to_string()),
+			"{printed:?}"
+		);
+		assert_eq!(foreground(), other);
+		// SAFETY: a plain message to a window this test's fixture owns.
+		assert_ne!(unsafe { PostMessageW(main, ACTIVATE, 1, 0) }, 0, "posting activation failed");
+		app.until("switch succeeded");
+		app.printed(main);
+		assert_eq!(foreground(), main);
+
+		// With another window in front, the menu is behind it: refused.
+		let item = at(&mut worker, open_menu().0);
+		// SAFETY: a plain message to a window this test's fixture owns.
+		assert_ne!(unsafe { PostMessageW(main, ACTIVATE, 0, 0) }, 0, "posting activation failed");
+		app.until("switch succeeded");
+		app.printed(main);
+		assert_eq!(foreground(), other);
+		// SAFETY: a plain message to a window this test's fixture owns.
+		assert_ne!(unsafe { PostMessageW(main, MENU_STATE, 0, 0) }, 0, "posting menu query failed");
+		let mut seen = Vec::new();
+		let menu_open = loop {
+			match app.line().join(" ").as_str() {
+				"menu open" => break true,
+				"menu closed" => break false,
+				line => seen.push(line.to_string()),
+			}
+		};
+		assert_eq!(seen, Vec::<String>::new());
+		let error = press(&mut worker, item).unwrap_err();
+		if menu_open {
+			assert_eq!(error.code, ErrorCode::BackgroundUnavailable, "{error}");
+		} else {
+			// Where Windows closes the menu once another window of the app
+			// activates, its closing has finished and the item has no host
+			// window left: refused before any pattern lookup.
+			assert_eq!(error.code, ErrorCode::AxFailed, "{error}");
+			assert!(error.message.contains("cannot establish the native window"), "{error}");
+		}
+		assert_eq!(app.printed(main), Vec::<String>::new());
+		assert_eq!(foreground(), other);
 	}
 }

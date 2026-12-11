@@ -37,8 +37,6 @@ function createSession(directory: string): ToolSession {
 		getSessionFile: () => null,
 		getSessionSpawns: () => "*",
 		settings: Settings.isolated({
-			"async.enabled": false,
-			"bash.autoBackground.enabled": false,
 			"bashInterceptor.enabled": false,
 			"fetch.enabled": true,
 		}),
@@ -166,7 +164,7 @@ describe("a read beside an earlier writing call", () => {
 			index: 1,
 			total: 2,
 			toolCalls: [],
-			earlierEffectsSettled: neverSettles,
+			earlierSettled: () => neverSettles,
 		};
 
 		const read = new ReadTool(createSession(directory)).execute(

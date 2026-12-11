@@ -1,11 +1,21 @@
 import { type } from "@oh-my-pi/omptype";
 import type { AgentToolResult } from "@oh-my-pi/pi-agent-core";
 import { isRecord, logger, untilAborted } from "@oh-my-pi/pi-utils";
-import type { EvalPreludeContext } from "../../eval/preludes";
+import type { EvalPreludeCallInfo, EvalPreludeContext } from "../../eval/preludes";
 import type { ToolSession } from "../../sdk";
+import { AgentRegistry } from "../../registry/agent-registry";
+import { sessionFileBelongsToRoot } from "../../registry/persisted-agents";
 import { enforceInlineByteCap, saveOutputArtifact } from "../streaming-output";
 import { CmuxUnavailableError } from "./cmux/rpc";
-import { type CdpTarget, describeCdpTargets, findRelayForTarget, listCdpTargets } from "./attach";
+import { answerChromeDialog, listChromeDialogs } from "./chrome-dialogs";
+import {
+	type CdpTarget,
+	dedupeRelayTargets,
+	describeCdpTargets,
+	findRelayForTarget,
+	listCdpTargetEntries,
+	listCdpTargets,
+} from "./attach";
 import {
 	acquireBrowser,
 	browserKey,
@@ -15,7 +25,7 @@ import {
 	normalizeConnectedCdpUrl,
 	releaseBrowser,
 } from "./registry";
-import { chromiumNeedsDownload, ensureChromiumExecutable } from "./launch";
+import { browserConnection, chromiumNeedsDownload, ensureChromiumExecutable } from "./launch";
 import { type EmulationViewport, viewportSchema } from "./viewport";
 import { sameAddress } from "./navigation";
 import { resolveInitScriptSources } from "./open-options";
@@ -35,6 +45,7 @@ import {
 	type AcquireTabResult,
 	acquireTab,
 	cancelIdleCloseForOwner,
+	claimTabName,
 	getTab,
 	listTabs,
 	releaseAllTabs,
@@ -42,6 +53,8 @@ import {
 	releaseIdleTabsForOwner,
 	releaseTab,
 	runInTab,
+	sameAllowedDomains,
+	type TabOpener,
 	type TabSession,
 	type TernTabSession,
 	ternBlocksTaken,
@@ -78,7 +91,9 @@ const tabCallStepSchema = type({
 });
 
 const browserSchema = type({
-	action: type("'open' | 'close' | 'run' | 'call' | 'act' | 'expect' | 'tabs' | 'targets'").describe("operation"),
+	action: type(
+		"'open' | 'close' | 'run' | 'call' | 'act' | 'expect' | 'tabs' | 'targets' | 'chromeDialogs' | 'answerChromeDialog' | 'allowDownloads'",
+	).describe("operation"),
 	"name?": type("string").describe("tab id (default 'main')"),
 	"url?": type("string").describe("url to open"),
 	"app?": type("string").describe(
@@ -115,6 +130,9 @@ const browserSchema = type({
 	"persist?": type("boolean").describe(
 		"keep tab live across turn settle and idle close; on a relay tab omp opened, keep it open after the session ends",
 	),
+	"dialog?": type("string").describe("answerChromeDialog: the popup id browser.chromeDialogs() listed"),
+	"button?": type("string").describe("answerChromeDialog: the button to press, or 'Escape'"),
+	"origin?": type("string").describe("allowDownloads: the site (origin or URL) that may download several files"),
 });
 
 export type BrowserParams = typeof browserSchema.infer;
@@ -159,6 +177,63 @@ export function describeBrowserCall(parameters: unknown, result: AgentToolResult
 			return "tabs";
 		case "targets":
 			return "targets";
+		case "chromeDialogs":
+			return "chromeDialogs";
+		case "answerChromeDialog":
+			return `answerChromeDialog(${JSON.stringify(parsed.dialog ?? "")}, ${JSON.stringify(parsed.button ?? "")})`;
+		case "allowDownloads":
+			return `allowDownloads(${JSON.stringify(parsed.origin ?? "")})`;
+	}
+}
+
+/**
+ * How long a `run` or `call` may take past its budget: the supervisor's grace for the run to stop, then recycling
+ * or tearing down a timed-out tab, each bounded by its own few-second deadline.
+ */
+const BROWSER_CALL_CLEANUP_MS = 15_000;
+
+/** Budget in ms of browser call `params`: its own `timeout`, else for a `run` or `call` the cell's, else the tool default. */
+function browserCallTimeoutMs(
+	session: ToolSession,
+	params: Pick<BrowserParams, "action" | "timeout" | "chain">,
+	cellTimeoutMs: number | undefined,
+): number {
+	const requested =
+		params.timeout ??
+		(params.action === "call" || params.action === "run"
+			? tabCallBudgetSeconds(params.chain, cellTimeoutMs)
+			: undefined);
+	return clampTimeout("browser", requested, cfgToolsMaxTimeout.get(session.settings)) * 1000;
+}
+
+/**
+ * Browser call `parameters` as the cell wrote it, with the budget the eval bridge holds it to. Only a `run` or `call`
+ * is bounded there: an `open` may install a browser first, and `act`/`expect` consult a model.
+ */
+export function describeBrowserCallBudget(
+	session: ToolSession,
+	parameters: unknown,
+	cellTimeoutMs: number | undefined,
+): EvalPreludeCallInfo {
+	const parsed = browserSchema(withStringApp(parameters));
+	if (parsed instanceof type.errors) return { call: "browser call" };
+	const tab = `tab ${JSON.stringify(parsed.name ?? DEFAULT_TAB_NAME)}`;
+	switch (parsed.action) {
+		case "run":
+		case "call": {
+			const method =
+				parsed.action === "run" ? "run()" : (parsed.chain ?? []).map(step => `${step.method}()`).join(".");
+			return {
+				call: `tab.${method} on ${tab}`,
+				budgetMs: browserCallTimeoutMs(session, parsed, cellTimeoutMs),
+				cleanupMs: BROWSER_CALL_CLEANUP_MS,
+			};
+		}
+		case "act":
+		case "expect":
+			return { call: `tab.${parsed.action}() on ${tab}` };
+		default:
+			return { call: `browser.${parsed.action}()` };
 	}
 }
 
@@ -222,13 +297,7 @@ export async function invokeBrowser(
 
 	try {
 		throwIfAborted(context.signal);
-		const requested =
-			parsed.timeout ??
-			(parsed.action === "call" || parsed.action === "run"
-				? tabCallBudgetSeconds(parsed.chain, context.cellTimeoutMs)
-				: undefined);
-		const timeoutSeconds = clampTimeout("browser", requested, cfgToolsMaxTimeout.get(session.settings));
-		const timeoutMs = timeoutSeconds * 1000;
+		const timeoutMs = browserCallTimeoutMs(session, parsed, context.cellTimeoutMs);
 		const name = parsed.name ?? DEFAULT_TAB_NAME;
 		const details: BrowserPreludeDetails = { action: parsed.action, name };
 
@@ -242,9 +311,20 @@ export async function invokeBrowser(
 				return toolResult(details).done();
 			case "targets":
 				return await listTargets(session, parsed, details, timeoutMs, context.signal);
+			case "chromeDialogs":
+				details.value = await listChromeDialogs();
+				return toolResult(details).done();
+			case "answerChromeDialog":
+				if (parsed.dialog === undefined || parsed.button === undefined) {
+					throw new ToolError("browser.answerChromeDialog() needs a popup id and a button name");
+				}
+				details.value = await answerChromeDialog(parsed.dialog, parsed.button);
+				return toolResult(details).done();
+			case "allowDownloads":
+				return await allowDownloads(session, parsed, details, timeoutMs, context.signal);
 			case "run":
 			case "call":
-				return await runBrowser(session, name, parsed, details, timeoutMs, context.signal);
+				return await runBrowser(session, name, parsed, details, timeoutMs, context);
 			case "act": {
 				if (parsed.intent === undefined) throw new ToolError("tab.act() needs an intent");
 				assertActEnabled(session, "tab.act");
@@ -339,6 +419,11 @@ async function openBrowser(
 	timeoutMs: number,
 	signal?: AbortSignal,
 ): Promise<AgentToolResult<unknown>> {
+	const opener = tabOpener(session);
+	const held = getTab(name);
+	// Another agent's tab under the name is refused before an engine is installed or a browser discovered, and so is an
+	// ancestor's that the open would close to reopen.
+	if (held) claimTabName(held, opener, replacesTab(held, params) ? "replace" : "reuse");
 	const webkitDownloadFailure = await installWebKitForOpen(session, params, signal);
 	const resolved = await resolveBrowserKind(params, session);
 	const autoTern = resolved.kind === "tern" && params.app !== "tern" && params.target === undefined;
@@ -422,7 +507,7 @@ async function openBrowser(
 		);
 		const remainingMs = Math.max(1, timeoutMs - (performance.now() - startedAt));
 		try {
-			return await openOnKind(session, name, params, details, kind, remainingMs, notes, signal);
+			return await openOnKind(session, opener, name, params, details, kind, remainingMs, notes, signal);
 		} catch (error) {
 			if (signal?.aborted) throw error;
 			let next: BrowserKind;
@@ -439,8 +524,11 @@ async function openBrowser(
 				throw error;
 			}
 			// A Tern, WebKit or cmux tab under this name whose window or host went away still holds the
-			// name: release that one (and only that one) so the next browser's tab can take it.
-			if (getTab(name)?.kindTag === kind.kind) {
+			// name: release that one (and only that one) so the next browser's tab can take it. Another
+			// agent may have opened it meanwhile: that tab is not this open's to release.
+			const stale = getTab(name);
+			if (stale?.kindTag === kind.kind) {
+				claimTabName(stale, opener, "replace");
 				await releaseTab(name, { kill: false, timeoutMs }).catch(() => false);
 			}
 			logger.debug("Browser backend unavailable; falling back", {
@@ -523,18 +611,76 @@ function automaticWslRelay(kind: BrowserKind, session: ToolSession): RelayKind |
 	return getWslNetworkingMode() === "mirrored" ? kind : undefined;
 }
 
-function matchingTab(name: string, kind: BrowserKind): TabSession | undefined {
+/**
+ * The tab an open of `name` on `kind` reuses. Another agent's tab is refused (`claimTabName`), and so is a tab on
+ * another browser, which the caller is told to close only when it is its own.
+ */
+function matchingTab(name: string, kind: BrowserKind, opener: TabOpener): TabSession | undefined {
 	const existing = getTab(name);
-	if (existing && browserKey(existing.browser.kind) !== browserKey(kind)) {
-		throw new ToolError(
-			`Tab ${JSON.stringify(name)} is bound to a different browser (${describeKind(existing.browser.kind)}, not ${describeKind(kind)}). Close it first, or reopen it with the app and headed it was opened with.`,
-		);
+	if (!existing) return undefined;
+	if (browserKey(existing.browser.kind) === browserKey(kind)) {
+		claimTabName(existing, opener, "reuse");
+		return existing;
 	}
-	return existing;
+	claimTabName(existing, opener, "replace");
+	throw new ToolError(
+		`Tab ${JSON.stringify(name)} is bound to a different browser (${describeKind(existing.browser.kind)}, not ${describeKind(kind)}). Close it first, or reopen it with the app and headed it was opened with.`,
+	);
+}
+
+/**
+ * Whether an open with `params` closes `tab` to reopen it, as far as the parameters alone tell: another browser for
+ * an explicit `app: "webkit"`, worker-init options, or another dialog policy or domain list.
+ */
+function replacesTab(tab: TabSession, params: BrowserParams): boolean {
+	return (
+		(params.app === "webkit" && tab.kindTag !== "webkit") ||
+		(params.init_scripts?.length ?? 0) > 0 ||
+		params.downloads !== undefined ||
+		params.user_agent !== undefined ||
+		params.insecure === true ||
+		(params.dialogs !== undefined && params.dialogs !== tab.dialogPolicy) ||
+		(params.allowed_domains !== undefined && !sameAllowedDomains(params.allowed_domains, tab.allowedDomains))
+	);
+}
+
+/**
+ * The calling agent as `acquireTab` records and checks it: its owner ids and the live agents it descends from, by
+ * their session keys. Those are the live agents whose current transcript tree holds the caller's, at any depth and
+ * whatever happened to the agents between them (parked, revived, restored, or the ancestor resuming another
+ * conversation), and, for agents without transcripts, the chain of live spawners (`parentSessionKey`). A registry id
+ * alone proves nothing: ids are reused after an agent ends, and separate registries each hold a `Main`.
+ */
+function tabOpener(session: ToolSession): TabOpener {
+	const ownerAgentId = session.getAgentId?.() ?? undefined;
+	const ownerAgentKey = session.getAgentSession?.()?.instanceKey;
+	const registry = session.agentRegistry ?? AgentRegistry.global();
+	const ancestorAgentKeys: string[] = [];
+	let ref = ownerAgentId === undefined ? undefined : registry.get(ownerAgentId);
+	if (ref?.session?.instanceKey !== ownerAgentKey) ref = undefined;
+	while (ref?.parentId !== undefined && ref.parentSessionKey !== undefined) {
+		const key = ref.parentSessionKey;
+		const parent = registry.get(ref.parentId);
+		if (parent?.session?.instanceKey !== key || ancestorAgentKeys.includes(key)) break;
+		ancestorAgentKeys.push(key);
+		ref = parent;
+	}
+	const sessionFile = session.getSessionFile();
+	if (sessionFile) {
+		for (const agent of registry.list()) {
+			const key = agent.session?.instanceKey;
+			const file = agent.session?.sessionFile;
+			if (!key || !file || file === sessionFile || key === ownerAgentKey || ancestorAgentKeys.includes(key))
+				continue;
+			if (sessionFileBelongsToRoot(sessionFile, file)) ancestorAgentKeys.push(key);
+		}
+	}
+	return { ownerSessionId: tabOwnerId(session), ownerAgentId, ownerAgentKey, ancestorAgentKeys };
 }
 
 async function openOnKind(
 	session: ToolSession,
+	opener: TabOpener,
 	name: string,
 	params: BrowserParams,
 	details: BrowserPreludeDetails,
@@ -547,9 +693,12 @@ async function openOnKind(
 	details.browser = kind.kind;
 
 	const wslRelay = automaticWslRelay(kind, session);
+	const bound = getTab(name);
+	// Another agent's tab is refused here, with the name read: a WSL relay probe below would otherwise advise closing it.
+	if (bound) claimTabName(bound, opener, "reuse");
 	// A name bound to a non-relay browser cannot match whatever discovery finds: fail before discovering.
-	const boundKind = getTab(name)?.browser.kind;
-	let existing = wslRelay && (!boundKind || boundKind.kind === "relay") ? undefined : matchingTab(name, kind);
+	const boundKind = bound?.browser.kind;
+	if (!wslRelay || (boundKind !== undefined && boundKind.kind !== "relay")) matchingTab(name, kind, opener);
 	// Chrome's extension debugger API exposes no Security domain, so the relay cannot honor the override.
 	if (params.insecure && kind.kind === "relay") {
 		throw new ToolError(
@@ -559,7 +708,7 @@ async function openOnKind(
 	// Chrome never lets an extension choose where downloads go. Refused here, before an existing tab is closed to reopen.
 	if (params.downloads !== undefined && kind.kind === "relay") {
 		throw new ToolError(
-			"The omp browser relay cannot choose where Chrome saves downloads: open the tab without `downloads`, and tab.waitForDownload() and tab.downloads() report where Chrome saved each file.",
+			"The omp browser relay cannot point a tab's downloads at a folder: open the tab without `downloads`, and pass `{ dir, filename }` to tab.waitForDownload() to have each file named and moved; tab.downloads() reports where each file is.",
 		);
 	}
 
@@ -589,7 +738,7 @@ async function openOnKind(
 	try {
 		if (wslRelay) {
 			kind = await resolveWslRelay(wslRelay, openSignal, boundKind?.kind === "relay" ? boundKind : undefined);
-			existing = matchingTab(name, kind);
+			matchingTab(name, kind, opener);
 			stage = `launching or connecting to the browser (${describeKind(kind)})`;
 		}
 		const browser = await untilAborted(openSignal, () =>
@@ -623,14 +772,17 @@ async function openOnKind(
 				resolveInitScriptSources(params.init_scripts, session.cwd),
 			);
 			// Worker-init options cannot be applied to a live tab: recycle it so the
-			// reopened tab starts with them.
-			if (
-				existing &&
-				(initScripts.length > 0 ||
-					params.downloads !== undefined ||
-					params.user_agent !== undefined ||
-					params.insecure === true)
-			) {
+			// reopened tab starts with them. The tab is read again here: the one checked
+			// above may have closed since and another agent's taken the name.
+			const recycled =
+				initScripts.length > 0 ||
+				params.downloads !== undefined ||
+				params.user_agent !== undefined ||
+				params.insecure === true
+					? matchingTab(name, kind, opener)
+					: undefined;
+			if (recycled) {
+				claimTabName(recycled, opener, "replace");
 				stage = `closing tab ${JSON.stringify(name)} to reopen it`;
 				await untilAborted(openSignal, () => releaseTab(name, { kill: false, timeoutMs }));
 				stage = `opening tab ${JSON.stringify(name)}`;
@@ -652,7 +804,7 @@ async function openOnKind(
 					insecure: params.insecure,
 					visible: params.headed ?? !cfgBrowserHeadless.get(session.settings),
 					signal: openSignal,
-					ownerSessionId: tabOwnerId(session),
+					...opener,
 					// Omitted stays undefined: creation defaults it to false
 					// while reuse by the owner leaves a set value alone.
 					persist: params.persist,
@@ -676,9 +828,10 @@ async function openOnKind(
 		const tab = result.tab;
 		const url = tab.info.url;
 		const title = tab.info.title ?? "";
-		// Both the open line and the persisted Eval status use this display URL: a relay page is the user's own
-		// browser, whose redirects can carry auth state in the query.
-		details.url = kind.kind === "relay" ? redactUrlForLog(url, "omit") : url;
+		// Both the open line and the persisted Eval status use this display URL, which an Eval cell prints even when
+		// it never shows the tab: query, fragment and userinfo are dropped, as redirects and signed links carry
+		// tokens there. The full address stays readable through `tab.url()`.
+		details.url = redactUrlForLog(url, "omit");
 		details.viewport = tab.info.viewport;
 		const verb = result.created ? "Opened" : "Reused";
 		// One line: the tab and its browser, where it landed unless that is the URL the call asked for, and its title.
@@ -767,6 +920,72 @@ async function listTargets(
 	}
 }
 
+/**
+ * Let `params.origin` start several downloads in the user's Chrome without its "download multiple files" prompt:
+ * the relay sets Chrome's automatic-downloads setting for the site. Only the relay reaches Chrome's settings.
+ */
+async function allowDownloads(
+	session: ToolSession,
+	params: BrowserParams,
+	details: BrowserPreludeDetails,
+	timeoutMs: number,
+	signal?: AbortSignal,
+): Promise<AgentToolResult<unknown>> {
+	let origin = "null";
+	try {
+		origin = new URL(params.origin ?? "").origin;
+	} catch {}
+	if (origin === "null") {
+		throw new ToolError(
+			`browser.allowDownloads() expects a site, such as "https://bank.example", got ${JSON.stringify(params.origin ?? "")}`,
+		);
+	}
+	const resolved = await resolveBrowserKind(params, session);
+	if (resolved.kind !== "relay") {
+		throw new ToolError(
+			`browser.allowDownloads() sets the user's Chrome's automatic-downloads setting through the omp relay (app: "relay"); ${describeKind(resolved)} asks nobody before a download, so it has no such setting.`,
+		);
+	}
+	details.browser = resolved.kind;
+	const timeoutSignal = AbortSignal.timeout(timeoutMs);
+	const callSignal = signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal;
+	try {
+		const wslRelay = automaticWslRelay(resolved, session);
+		const kind = wslRelay ? await resolveWslRelay(wslRelay, callSignal) : resolved;
+		const handle = await untilAborted(callSignal, () =>
+			acquireBrowser(kind, { cwd: session.cwd, signal: callSignal }),
+		);
+		holdBrowser(handle);
+		try {
+			if (!("browser" in handle)) throw new ToolError(`${describeKind(kind)} has no download settings.`);
+			const connection = browserConnection(handle.browser);
+			// Puppeteer's protocol map cannot express the relay-private method; the send signature is otherwise the same.
+			const send = connection.send as unknown as (
+				this: typeof connection,
+				method: string,
+				params: Record<string, unknown>,
+			) => Promise<unknown>;
+			const reply = await untilAborted(callSignal, () => send.call(connection, "OMP.allowDownloads", { origin }));
+			const settings = isRecord(reply) && Array.isArray(reply.settings) ? reply.settings : [];
+			details.value = settings;
+			const unknown = settings.some(setting => isRecord(setting) && setting.setting === null);
+			const blocked = settings.some(setting => isRecord(setting) && setting.setting === "block");
+			const text = blocked
+				? `Chrome still blocks ${origin} from starting several downloads: a policy holds the setting.`
+				: unknown
+					? `Chrome exposes no content settings to the omp extension in this browser, so omp could not change the setting for ${origin}; run \`omp browser-relay install\` and reload the extension in chrome://extensions.`
+					: `${origin} may now download several files without Chrome's "download multiple files" prompt.`;
+			return toolResult(details).text(text).done();
+		} finally {
+			await releaseBrowser(handle, { kill: false });
+		}
+	} catch (error) {
+		if (signal?.aborted) throw error instanceof ToolAbortError ? error : new ToolAbortError();
+		if (timeoutSignal.aborted) throw new ToolError(`browser.allowDownloads() timed out after ${timeoutMs}ms`);
+		throw error;
+	}
+}
+
 /** Whether `app` names a browser by URL (a CDP endpoint, or a relay's URL). */
 function appNamesUrl(params: BrowserParams): boolean {
 	return params.app !== undefined && URL_SCHEME.test(params.app);
@@ -797,14 +1016,14 @@ async function listRelayPages(
 		const targets = await listCdpTargets(preferred, signal);
 		return { targets, text: describeCdpTargets(targets, "Chrome pages via the relay") };
 	}
-	const pages = await Promise.all(
+	const listings = await Promise.all(
 		relays.map(async relay => {
 			try {
-				return { relay, targets: await listCdpTargets(relay, signal), answering: true };
+				return { relay, targets: await listCdpTargetEntries(relay, signal), answering: true };
 			} catch (error) {
 				throwIfAborted(signal);
 				if (relay === preferred) throw error;
-				return { relay, targets: [] as CdpTarget[], answering: false };
+				return { relay, targets: [], answering: false };
 			}
 		}),
 	);
@@ -812,7 +1031,7 @@ async function listRelayPages(
 	const lines = [
 		`Chrome pages via the relay. ${relays.length} relays are running, one per Chrome profile with the omp extension: target adopts a page from any of them, and a new tab opens in the first unless app is another relay's URL.`,
 	];
-	for (const { relay, targets: listed, answering } of pages) {
+	for (const { relay, pages: listed, answering } of dedupeRelayTargets(listings)) {
 		for (const page of listed) targets.push({ ...page, relay });
 		const source = `relay ${relay}${relay === preferred ? " (new tabs open here)" : ""}`;
 		lines.push(
@@ -865,8 +1084,9 @@ async function runBrowser(
 	params: BrowserParams,
 	details: BrowserPreludeDetails,
 	timeoutMs: number,
-	signal?: AbortSignal,
+	context: EvalPreludeContext,
 ): Promise<AgentToolResult<unknown>> {
+	const { signal, print } = context;
 	const callChain = params.action === "call" ? (params.chain ?? []) : undefined;
 	let code: string | undefined;
 	if (callChain !== undefined) {
@@ -880,6 +1100,7 @@ async function runBrowser(
 		details.url = tab.info.url;
 	}
 
+	const onNotice = print && ((text: string) => print(`${text}\n`));
 	const { displays, returnValue, screenshots } = await runInTab(
 		name,
 		callChain !== undefined
@@ -889,12 +1110,14 @@ async function runBrowser(
 					signal,
 					session,
 					waitsForDownload: callChain[0]?.method === "waitForDownload",
+					onNotice,
 				}
 			: {
 					code: code!,
 					timeoutMs,
 					signal,
 					session,
+					onNotice,
 				},
 	);
 

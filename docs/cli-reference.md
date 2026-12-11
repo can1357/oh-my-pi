@@ -87,21 +87,23 @@ Argument handling:
 | `--resume [id]`, `-r`, `--session [id]` | Resume a session by ID prefix or path, or open the picker when no value is given.                                                                                                                                                                                                                             |
 | `--restore [id]`                        | Resume a session as `--resume` does, then go on with what its last process left unfinished when it crashed or was killed: the interrupted turn and the subagents it was running. Interactive only; takes no prompt. See [session operations](./session-operations-export-share-fork-resume.md#cli---restore). |
 | `--fork <session>`                      | Fork a saved session (by ID prefix or path) into a new session. See [session operations](./session-operations-export-share-fork-resume.md).                                                                                                                                                                   |
+| `--session-id <uuid>`                   | Open the saved session with this ID (a lowercase UUID) as `--resume <uuid>` does, or start a new session under it when none exists, so a launcher can pass the same ID every time. With `--session-dir`, it looks only there. `--fork` and `--no-session` always start a session under the ID, which must then be unused. Fails beside `--continue`, `--resume` or `--restore`, or when the ID is unused where it looked but taken elsewhere. The provider session ID follows it unless `--provider-session-id` is set. |
 | `--from-claude`                         | Import a Claude Code session into OMP.                                                                                                                                                                                                                                                                        |
 | `--from-codex`                          | Import a Codex session into OMP.                                                                                                                                                                                                                                                                              |
+| `--from-agy`                            | Import an Antigravity CLI (`agy`) session into OMP.                                                                                                                                                                                                                                                           |
 | `--export <session>`                    | Export a session file to HTML and exit.                                                                                                                                                                                                                                                                       |
 | `--no-title`                            | Disable title auto-generation (equivalent to the `PI_NO_TITLE` [environment variable](./environment-variables.md)).                                                                                                                                                                                           |
 
 `--continue`, `--resume`, `--restore`, `--fork`, and foreign-session imports require
-persistence and cannot use `--no-session`. `--from-claude` and `--from-codex`
-are mutually exclusive and cannot be combined with `--continue`, `--resume`,
+persistence and cannot use `--no-session`. `--from-claude`, `--from-codex`, and
+`--from-agy` are mutually exclusive and cannot be combined with `--continue`, `--resume`,
 or `--fork`.
 
 #### Model selection
 
 | Flag                         | Description                                                                                                                |
 | ---------------------------- | -------------------------------------------------------------------------------------------------------------------------- |
-| `--model <id-or-role>` | Model or configured role to use (role: `slow` or `@slow`; fuzzy model match: `opus`, `gpt-5.2`; with a provider the id must be exact: `openai/gpt-5.2`). |
+| `--model <id-or-role>` | Model or configured role to use (role: `slow` or `@slow`; fuzzy model match: `opus`, `gpt-5.2`; with a provider the id must be exact: `openai/gpt-5.2`). Optional `:level` and `:speed` suffixes in either order: `opus:high:fast` (speeds: `fast`, `ultrafast`, `slow`, `std`). |
 | `--smol <id>`                | Smol/fast model for lightweight tasks (or `PI_SMOL_MODEL`).                                                                |
 | `--slow <id>`                | Slow/reasoning model for thorough analysis (or `PI_SLOW_MODEL`).                                                           |
 | `--plan <id>`                | Plan model for architectural planning (or `PI_PLAN_MODEL`).                                                                |
@@ -143,14 +145,16 @@ See [providers](./providers.md) and [models](./models.md) for model resolution.
 | Flag                       | Description                                                                                                                                                                                          |
 | -------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `--tools <a,b,c>`          | Comma-separated list of tools to enable (default: tools enabled in settings; a tool whose setting is off stays off).                                                                                 |
-| `--no-tools`               | Restrict the session to the built-in tools named in `--tools` (none without it). Nothing else is loaded: no MCP servers, LSP, extensions (including extension-registered providers and hooks), custom tools, memory backend, auto-learn, Auto-QA or IRC. Subagents inherit the restriction. Goal and plan mode are unavailable. Cannot be combined with `--extension`, `--hook` or `--trusted-extension`. |
+| `--no-tools`               | Restrict the session to the built-in tools named in `--tools` (none without it). Nothing else is loaded: no MCP servers, LSP, extensions (including extension-registered providers and hooks), custom tools, memory backend, auto-learn, Auto-QA or IRC. Subagents inherit the restriction. With `--output-schema`, `yield` is also kept. Goal and plan mode are unavailable. Cannot be combined with `--extension`, `--hook` or `--trusted-extension`. |
 | `--no-lsp`                 | Disable LSP tools, formatting, and diagnostics.                                                                                                                                                      |
 | `--no-pty`                 | Disable PTY-based interactive bash execution.                                                                                                                                                        |
 | `--approval-mode <mode>`   | Override `tools.approvalMode` for this session (`always-ask`, `always-ask-cached`, `write`, or `yolo`). See [approval mode](./approval-mode.md).                                                     |
 | `--auto-approve`, `--yolo` | Force yolo tier approval; explicit tool/user policies and provider safety checks still apply.                                                                                                        |
 | `--advisor`                | Enable the advisor runtime (passively reviews each turn and injects notes). See [advisor / watchdog](./advisor-watchdog.md).                                                                         |
-| `--wait-async`             | Print mode: wait for this run's background jobs and start another turn in the same session with each result, even when `async.printWake` is off (the default is on). See [Headless / print mode](#headless--print-mode). |
+| `--wait-async` | Print mode: keep the run open for ordinary backgrounded calls and subagent results, even when `async.printWake` is off. See [Headless / print mode](#headless--print-mode). |
 | `--max-time <duration>`    | Stop the session after this duration (e.g. `600`, `10m`, `1h`).                                                                                                                                      |
+| `--output-schema <json\|path>` | Headless runs only: end the run with a `yield` whose data matches this schema (JTD or JSON Schema), given inline (a value starting with `{`) or as a file path. See [structured output](#structured-output---output-schema). |
+| `--output-schema-mode <mode>` | With `--output-schema`: `strict` (default) fails a result that violates the schema; `permissive` accepts data the `yield` tool let through after its retries, with a warning on stderr. |
 | `--motion <mode>`          | Animation preset: `full` (default), `reduced` (250 ms spinners, no shimmer or blink/fade) or `none` (static spinners and title). Streaming text is unaffected; see `--max-fps`. Overrides `tui.motion` and `PI_MOTION` for this run.                  |
 | `--spinner-interval <ms>`  | Milliseconds between spinner frames, terminal title included (default `80`, terminal title `250`; `0` = static). Overrides `tui.spinnerInterval` and `PI_SPINNER_INTERVAL` for this run.                                                                                  |
 | `--max-fps <n>`            | Repaint ceiling in frames per second (default `30`; `1`–`120`), streaming text included; keystroke echo keeps 30 fps. Overrides `tui.maxFps` and `PI_MAX_FPS` for this run.                                                                          |
@@ -168,6 +172,8 @@ See [providers](./providers.md) and [models](./models.md) for model resolution.
 | `--plugin-dir <dir>`              | Add a local plugin directory to discovery (repeatable).                                                                                                                                   |
 | `--no-extensions`                 | Disable extension, custom tool, and custom command module discovery (explicit `-e` paths still work).                                                                                                                             |
 | `--skills <globs>`                | Comma-separated glob patterns to filter [skills](./skills.md) (e.g. `git-*,docker`).                                                                                                      |
+| `--skill <path>`                  | Load a skill directory, `SKILL.md` file, or skills root outside discovery (repeatable); works under `--no-skills` and replaces a discovered skill of the same name. |
+| `--only-mcp <names>`              | Comma-separated MCP server names; load only these and skip every other discovered server. Overrides `mcp.allowedServers` for this run; see [Scoping a session to named servers](./mcp-config.md#scoping-a-session-to-named-servers). |
 | `--no-skills`                     | Disable skills discovery and loading.                                                                                                                                                     |
 | `--no-rules`                      | Disable rules discovery and loading. See [context files](./context-files.md).                                                                                                             |
 | `--no-context-files`              | Disable [context files](./context-files.md) (`AGENTS.md`, `CLAUDE.md`, ...) for the working directory and every `--add-dir` root. Subagents inherit it.                                   |
@@ -178,6 +184,7 @@ See [providers](./providers.md) and [models](./models.md) for model resolution.
 | ------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | `--system-prompt <text\|file>`        | Plain-text system prompt override (default: coding assistant prompt). See [system prompt customization](./system-prompt-customization.md).                                     |
 | `--system-prompt-template <path>`     | Strictly read `<path>` as a system-prompt template; mutually exclusive with `--system-prompt`. See [system prompt customization](./system-prompt-customization.md). |
+| `--agent-name <name>` | Agent name that rule `agents` frontmatter is matched against (default `main`), so a standalone `--mode rpc` or `-p` process can load the rules scoped to a named agent such as `implementer`. Only rule scoping changes: tools, model, prompt and main-session behaviour stay the same. |
 | `--append-system-prompt <text\|file>` | Append plain text or file contents to the system prompt.                                                                                                                       |
 
 #### Output mode
@@ -222,27 +229,34 @@ Related flags for headless runs:
 - `--mode json` — emit structured events instead of rendered text.
 - `--no-title` — skip title auto-generation (also `PI_NO_TITLE`).
 - `--max-time <duration>` — bound the run.
-- `--wait-async` — keep the run alive for its background jobs even when `async.printWake` is off (below).
+- `--wait-async` — keep the run open for ordinary backgrounded calls and subagent results even when `async.printWake` is off (below).
 - `--warn-cost <usd>` / `--max-cost <usd>` — warn at, or stop sending model requests from, a spend.
 
-Print mode does not exit while the run's background jobs (`bash` or `task`
-calls run asynchronously, or slow calls auto-backgrounded) are still running:
-each job's result is delivered to the same session as it is in the TUI,
-starting another turn, and a turn may start further jobs (or child agents that
-message back). The process exits once the run ends — nothing streaming and
-nothing left that could resume it — and text mode prints the answer of the
-last turn. Bound unattended runs with `--max-time`.
+By default, print and JSON runs stay open for ordinary commands and eval cells
+that move to the background, and for background subagents. A result can start
+another turn in the same session. Text mode prints the answer of the last turn.
+Use `--max-time` to bound unattended runs.
 
-With `async.printWake: false`, print mode is single-shot: once its prompts are
-answered it disposes the session, which cancels background jobs the run
-started. Because no job result could reach the model, slow `bash` and `eval`
-calls are then not auto-backgrounded (`bash.autoBackground.enabled` and
-`eval.autoBackground.enabled` are forced off); they run in the foreground until
-their own timeout. `--wait-async` restores the waiting behavior for one run.
+With `async.printWake: false`, print and JSON runs return once their prompts are
+answered. Slow `bash` and `eval` calls stay in the foreground instead of moving
+to the background on a timer. `--wait-async` restores the default behavior for
+one run.
+
+When a shell command returns, any jobs it leaves running (such as `cmd &` or
+`nohup cmd &`) get their own job IDs. They do not keep a non-interactive run
+open, except that with `--wait-async` a job given a finite `timeout` holds a print
+run until it completes and its result reaches the model. Use `wait` before
+answering if you need any other job's results.
+
+Interactive sessions stop unregistered background work at session end, even
+with `nohup` or `disown`. Print, JSON, RPC, and ACP do not perform this cleanup
+and do not offer `o2ctl services`. Shell builtins still running in the background
+end when omp exits. Named services launched with bash's `name` option are
+available in every mode when `launch.enabled` is on.
 
 ```sh
-# Start a long build in the background, then react to its result in the same session
-omp -p --max-time 2h "Run the integration suite in the background and fix what fails"
+# Run a long command directly and use its result in the same session
+omp -p --max-time 2h "Run the integration suite and fix what fails"
 ```
 
 `--mode json` emits a session header followed by events as JSON lines.
@@ -252,8 +266,43 @@ Terminal turn failures produce a nonzero exit status in both text and JSON modes
 A run stopped by `--max-cost` exits with status `3`: the cap message goes to
 stderr (a `cost-gate` notice in JSON mode) and no answer is printed.
 
+#### Structured output (`--output-schema`)
+
+`--output-schema <json|path>` makes a headless run (`-p`, piped stdin, or
+`--mode text|json`) end with the `yield` tool, whose `data` is checked against the
+schema. Interactive, `rpc`, `rpc-ui` and `acp` launches are refused, and so is a
+launch that would open the session picker: pass a session id to `--resume`. Under
+`--no-tools` the run keeps the tools named in `--tools` plus `yield`; `todo` stays
+out while `yield` is required, unless prewalk claims it. `task` subagents the run
+starts default to the same schema and mode.
+
+```sh
+omp -p --no-tools --output-schema schema.json "Classify this change: $(git diff)" > result.json
+```
+
+- Text mode prints only the result as JSON and a newline on stdout; trust it only
+  at exit status `0`.
+- `--mode json` adds no event. The result is the `data` of the last successful
+  `yield` event (`tool_execution_end` with `toolName: "yield"`, `isError: false`
+  and `details.status: "success"`), valid only at exit status `0`. When that event
+  is a section (`type` is a list) or carries no `data`, the model answered in
+  sections: the result is their assembly, which only text mode prints.
+- A model that stops without calling `yield` gets up to three reminders; the last
+  one forces the tool.
+
+| Status | Meaning |
+| ------ | ------- |
+| `0` | A valid result was printed (in `permissive` mode it may still violate the schema; stderr says so). |
+| `1` | `--max-time` stopped a turn or the wait for background jobs, a turn failed, or a deliberate stop (Esc, an extension's `ctx.abort()`), as for any print run; also a refused command or a persistence failure after a valid result, which is still printed. |
+| `2` | Usage error, including an unreadable or invalid schema. |
+| `3` | `--max-cost` stopped the run. |
+| `4` | The run ended without a valid result, even if a command was refused or persistence failed too: no `yield` in time, a `yield` with an error, a result that fails the schema (`permissive` accepts only what the `yield` tool let through after its retries), a `yield` outdated by a later background result or any new input after it (a steer, a follow-up) and never replaced, a model whose `yield` calls are rejected 6 times in a row, a startup that ends without running (bare `--resume` with no sessions, an import with no sessions to import, a declined move), or a run that still has background work (jobs, subagents or pending results) with `async.printWake` off. |
+
 `plan.defaultOnStartup` is ignored in print mode because there is no plan-review
 UI. Use `--plan-yolo` for unattended planning and implementation.
+
+In print mode the system prompt omits TUI-only guidance (visuals, LaTeX/color
+formatting, emoji reactions, personality).
 
 The [advisor / watchdog](./advisor-watchdog.md#headless-runs) doc describes
 print-mode disposal semantics when the advisor runtime is enabled.
@@ -325,12 +374,62 @@ Run `omp <command> --help` for each command's own flags and examples.
 | `toks`                      | Count file or text tokens with the embedded offline tokenizers.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |                                                                                                                                                      |
 | `ttsr`                      | Inspect and test Time-Traveling Stream Rules (TTSR). (Covers the CLI command; the [TTSR feature](./ttsr-injection-lifecycle.md) is documented separately.)                                                                                                                                                                                                                                                                                                                                                                                                                                                             |                                                                                                                                                      |
 | `worktree`, `wt`            | Add, list, or clear git worktrees; uses clone-first behavior when enabled.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |                                                                                                                                                      |
+| `wm-bench`                  | Estimate reliable working-memory span by filtering and sorting shuffled lists of Korean and Chinese names. | [Working-memory benchmark](#working-memory-benchmark) |
+| `size-bench`                | Estimate model parameter count and parametric memory profile via incompressible Wikidata facts and public-domain text memorization. | [Parameter-size benchmark](#parameter-size-benchmark) |
 | `search`, `q`, `web-search` | Test web search providers from the CLI.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                | [web_search tool](./tools/web_search.md)                                                                                                             |
 
 > `install`, `join`, `browser-relay`, `auth-gateway`, and `tiny-models` are also
 > reachable through related mechanisms (the `plugin` command, the `/join` slash
 > command, and so on). The table lists each as it is registered in
 > `packages/coding-agent/src/cli-commands.ts`.
+
+### Working-memory benchmark
+
+```bash
+omp wm-bench opus:off sonnet:off --seed 42
+```
+
+Each model or effort gets the same seeded lists in fresh requests, starting at
+`--start` (default: 8) and doubling until the first non-pass or `--max`
+(default: 6,000 names), then bisecting between the last pass and first task
+failure (`--refine`, default: 2 steps) to narrow the cutoff. Each list mixes
+Korean names in Hangul and Chinese names in Hanzi in `[N] Name` form; the task
+is to copy only the Korean entries, sorted by their original numeric labels.
+
+The output reports the estimated reliable working-memory span (`~N` items),
+whether the model solved it via direct attention (`direct`) or chain-of-thought
+(`CoT`), the failure's set-match fidelity or ordering breakdown, and where the
+span lands relative to calibrated open-weight reference models in the same mode.
+Token-limit and provider errors report a lower bound (`≥N`) rather than a
+measured upper cutoff. `--json` includes attempted fixtures, replies, span
+estimates, and token counts.
+
+### Parameter-size benchmark
+
+```bash
+omp size-bench opus sonnet haiku
+```
+
+Estimates total parameter count from two deterministic, zero-judge probe sets
+grounded in incompressible knowledge capacity scaling (Allen-Zhu & Li 2024;
+arXiv:2604.24827; arXiv:2605.29223):
+
+1. **Wikidata founding years** (96 probes stratified across 6 Wikipedia
+   sitelink tiers, from globally famous institutions to 1–2 sitelink long-tail
+   entities).
+2. **Public-domain text memorization** (96 unique mid-text next-word probes
+   across 16 Project Gutenberg classics).
+
+Reasoning is disabled by default so scores measure static weight capacity
+rather than test-time compute (pass an explicit suffix such as `opus:high` to
+override). The calibration curve was fit on 30 open-weight models (3B–1T across
+7 vendors: combined LOO $R^2 = 0.87$, 1.41× median fold error; dense LOO
+$R^2 = 0.88$, 100% within 2×). Alongside the estimated parameter band and
+dense/MoE equivalents, output reports epistemic refusal deflation (flagging
+heavy refusers as lower bounds with a refusal-immune verbatim-only estimate),
+median year miss on wrong guesses, encyclopedic-vs-verbatim corpus skew, and
+the `T1→T6` frequency-tier recall curve. Use `--probes 48` for a faster
+stratified half-run.
 
 `__complete` is an internal, hidden subcommand used by shell completion scripts.
 

@@ -13,16 +13,16 @@ use super::{
 	clipboard::validate_clipboard_sequence,
 	input::{Parsed, Patch, PatchSection},
 	messages::{
-		HEADTAIL_DRIFT_WARNING, RevealedLine, UnseenLinesReveal, path_recovered_from_tag_message,
-		stale_unseen_lines_message, unseen_lines_message, unverified_wide_lines_message,
-		wide_unseen_lines_message,
+		HEADTAIL_DRIFT_WARNING, anchored_context_lines, format_context_rows,
+		path_recovered_from_tag_message, stale_unseen_lines_message, unseen_lines_message,
+		unverified_wide_lines_message, wide_unseen_lines_message,
 	},
 	mismatch::{
-		MismatchDetails, format_header_only_message, mismatch_error, tag_from_other_file_error,
-		tag_path_missing_error,
+		MismatchDetails, format_header_only_message, mismatch_context_lines, mismatch_error,
+		tag_from_other_file_error, tag_path_missing_error,
 	},
-	parser::{ParseFailure, parse_patch},
-	recovery::{RecoveryArgs, current_line_map, try_recover},
+	parser::ParseFailure,
+	recovery::{RecoveryArgs, Relocation, current_line_map, relocate_lines, try_recover},
 	types::{ApplyResult, BlockOpKind, BlockResolution, Edit, FileOp},
 };
 use crate::{
@@ -34,6 +34,9 @@ use crate::{
 };
 
 const SEEN_LINE_REVEAL_CAP: usize = 40;
+/// Most rows an unseen-lines reply prints with their context; past it the reply
+/// shows the unseen lines alone.
+const SEEN_LINE_REVEAL_ROW_CAP: usize = 2 * SEEN_LINE_REVEAL_CAP;
 const SEEN_LINE_REVEAL_MAX_COLUMNS: usize = 512;
 
 #[allow(
@@ -44,7 +47,7 @@ fn parse_with_range_diagnostics(
 	section: &PatchSection,
 	files: &mut dyn FileSource,
 ) -> Result<Parsed, EditError> {
-	match parse_patch(&section.diff) {
+	match section.parse_body(false) {
 		Ok(parsed) => Ok(parsed),
 		Err(ParseFailure::InvalidAbsoluteRange(error)) => {
 			let enriched = files.read(&section.path).ok().and_then(|read| {
@@ -106,26 +109,95 @@ pub(crate) fn mismatch(
 ) -> EditError {
 	let actual = file_hash(normalized);
 	let file_lines: Vec<String> = normalized.split('\n').map(str::to_owned).collect();
-	let anchor_lines = section.collect_anchor_lines().unwrap_or_default();
-	// The reply hands back the current tag and prints the rows around each
-	// anchor in full, so those rows count as seen for a resend under it.
-	record_reply_provenance(store, canonical, normalized, || {
-		super::messages::anchored_context_lines(&anchor_lines, file_lines.len())
-			.into_iter()
-			.collect()
-	});
+	let authored_anchors = section.collect_anchor_lines().unwrap_or_default();
+	let previous = store.by_hash(canonical, expected);
+	// Anchors marked `*` in the reply: where the anchored lines sit now.
+	let mut anchor_lines = Vec::new();
+	let mut moved_anchors = Vec::new();
+	let mut changed_anchors = Vec::new();
+	let mut removed_anchors = Vec::new();
+	// Authored numbers whose line now sits elsewhere: under the current tag
+	// they name a different row, so a resend reusing them would edit it.
+	let mut withheld = BTreeSet::new();
+	match &previous {
+		// A stale tag this session issued names the content the anchors were
+		// numbered against, so show the rows where those lines sit now, not the
+		// rows that now hold the old numbers.
+		Some(previous) => {
+			let relocated = relocate_lines(&previous.text, normalized, &authored_anchors);
+			for (&old, relocation) in authored_anchors.iter().zip(relocated) {
+				match relocation {
+					Relocation::Exact(new) => {
+						anchor_lines.push(new);
+						if new != old {
+							moved_anchors.push((old, new));
+							withheld.insert(old);
+						}
+					},
+					// Rewritten: the rows nearest to where the line was are
+					// shown. When that is the old number itself (a rewrite in
+					// place), the reply prints the rewrite in full, so it counts
+					// as seen like any printed row.
+					Relocation::Changed(near) => {
+						changed_anchors.push((old, near));
+						if near != old {
+							withheld.insert(old);
+						}
+					},
+					// Removed: even when a neighbour slid into the old number,
+					// that row is an unrelated line.
+					Relocation::Removed(near) => {
+						removed_anchors.push((old, near));
+						withheld.insert(old);
+					},
+				}
+			}
+			anchor_lines.sort_unstable();
+			anchor_lines.dedup();
+			for line in &anchor_lines {
+				withheld.remove(line);
+			}
+		},
+		None => anchor_lines = authored_anchors,
+	}
 	// When the tag isn't from this exact path, list the other paths in this
 	// session that *did* issue the same tag — so the rejection can name the
 	// file the tag was actually for and the model doesn't follow a wrong-tree
 	// suggestion.
+	let tag_origin_paths = tag_origin_paths(store, canonical, expected);
+	// A tag this path issued but no longer retains gets the stale-tag reply
+	// only when no other read file holds it. Otherwise the tag may have been
+	// pasted from that file, and the other-file reply names it. Both checks run
+	// before the reply records the current version: issuing its tag can evict
+	// the oldest tag the path remembers, which may be the one this edit names.
+	let hash_recognized =
+		previous.is_some() || (tag_origin_paths.is_empty() && store.issued_hash(canonical, expected));
+	// The reply hands back the current tag and prints the rows around each
+	// anchor in full, so those rows count as seen for a resend under it, minus
+	// the withheld authored numbers: a shift of one or two keeps them inside
+	// the printed window.
+	record_reply_provenance(store, canonical, normalized, || {
+		mismatch_context_lines(
+			&anchor_lines,
+			changed_anchors.iter().chain(&removed_anchors),
+			file_lines.len(),
+		)
+		.difference(&withheld)
+		.copied()
+		.collect()
+	});
 	mismatch_error(&MismatchDetails {
 		path: Some(section.path.clone()),
 		expected_file_hash: expected.to_owned(),
 		actual_file_hash: actual,
 		file_lines,
 		anchor_lines,
-		hash_recognized: store.has_hash(canonical, expected),
-		tag_origin_paths: tag_origin_paths(store, canonical, expected),
+		moved_anchors,
+		changed_anchors,
+		removed_anchors,
+		hash_recognized,
+		anchors_relocated: previous.is_some(),
+		tag_origin_paths,
 	})
 }
 
@@ -486,6 +558,7 @@ fn assert_seen_lines(
 		.copied()
 		.filter(|line| !seen.contains(line))
 		.collect::<Vec<_>>();
+	drop(seen);
 	if unseen.is_empty() {
 		return Ok(());
 	}
@@ -502,15 +575,23 @@ fn assert_seen_lines(
 		}
 	}
 	let source = snapshot.text.split('\n').collect::<Vec<_>>();
-	let mut revealed = Vec::new();
-	for &line in &unseen {
-		let Some(value) = usize::try_from(line)
+	let line_text = |line: u32| {
+		usize::try_from(line)
 			.ok()
 			.and_then(|n| n.checked_sub(1))
 			.and_then(|n| source.get(n))
-		else {
+			.copied()
+	};
+	// Some display cut a line the reply cannot reveal whole: a plain re-read
+	// cuts it again, so the reply asks for `:raw`.
+	let mut cut = false;
+	let mut truncated = unseen.len() > SEEN_LINE_REVEAL_CAP;
+	for &line in &unseen {
+		let Some(value) = line_text(line) else {
+			truncated = true;
 			continue;
 		};
+		cut |= max_columns != 0 && value.len() > max_columns;
 		if value.chars().count() > SEEN_LINE_REVEAL_MAX_COLUMNS {
 			if let Some(current) = current {
 				return Err(stale_unseen_rejection(
@@ -523,35 +604,40 @@ fn assert_seen_lines(
 			));
 		}
 	}
-	for &line in unseen.iter().take(SEEN_LINE_REVEAL_CAP) {
-		let Some(value) = usize::try_from(line)
-			.ok()
-			.and_then(|n| n.checked_sub(1))
-			.and_then(|n| source.get(n))
-		else {
-			continue;
-		};
-		revealed.push(RevealedLine { line, text: (*value).to_owned() });
-	}
-	let truncated = unseen.len() > revealed.len();
 	if truncated && let Some(current) = current {
 		return Err(stale_unseen_rejection(
-			section, &unseen, &guarded, expected, canonical, store, text, current, false,
+			section, &unseen, &guarded, expected, canonical, store, text, current, cut,
 		));
 	}
+	let marked = &unseen[..unseen.len().min(SEEN_LINE_REVEAL_CAP)];
+	let displayed = if truncated {
+		marked
+			.iter()
+			.copied()
+			.filter(|&line| line_text(line).is_some())
+			.collect()
+	} else {
+		// Context only surrounds physical rows, but a valid range can end on
+		// the empty row after a trailing newline. Always keep its unseen anchors.
+		let line_count = source.len() - usize::from(snapshot.text.ends_with('\n'));
+		let mut displayed = anchored_context_lines(&unseen, line_count);
+		displayed.retain(|&line| {
+			line_text(line).is_some_and(|value| value.chars().count() <= SEEN_LINE_REVEAL_MAX_COLUMNS)
+		});
+		displayed.extend(&unseen);
+		if displayed.len() > SEEN_LINE_REVEAL_ROW_CAP {
+			displayed.retain(|line| unseen.binary_search(line).is_ok());
+		}
+		displayed
+	};
+	let rows = format_context_rows(&displayed, marked, &source);
+	let truncated_after = truncated.then_some(displayed.len());
 	if !truncated {
-		store.record_seen_lines(
-			canonical,
-			expected,
-			&revealed.iter().map(|item| item.line).collect::<Vec<_>>(),
-		);
+		store.record_seen_lines_for_content(canonical, &snapshot.text, displayed);
 	}
 	Err(EditError::rejected(
 		Rejection::UnseenLines,
-		unseen_lines_message(section.path.as_str(), &unseen, expected, &UnseenLinesReveal {
-			lines: revealed,
-			truncated,
-		}),
+		unseen_lines_message(section.path.as_str(), &unseen, expected, &rows, truncated_after, cut),
 	))
 }
 
@@ -1094,7 +1180,7 @@ mod tests {
 
 #[cfg(test)]
 mod lifecycle {
-	use std::path::PathBuf;
+	use std::{fmt::Write as _, path::PathBuf};
 
 	use async_trait::async_trait;
 	use tempfile::TempDir;
@@ -1279,6 +1365,198 @@ mod lifecycle {
 		assert_eq!(ctx.text("case-b.ts"), before);
 	}
 
+	/// Another writer inserts lines above the anchor and changes the anchored
+	/// line. The stale rejection names the line as changed and shows, unmarked,
+	/// the row it became; under the live tag a resend at the old number (now an
+	/// unrelated line) is refused, and one at the shown row applies.
+	#[tokio::test]
+	async fn stale_conflict_shows_the_moved_line_not_the_old_number() {
+		let ctx = Lifecycle::new("case-m.ts", 30);
+		let tag0 = ctx.read("case-m.ts", &all_seen(30));
+		let shifted = ctx
+			.text("case-m.ts")
+			.replacen("let v0001 = 1;\n", "let v0001 = 1;\n// a\n// b\n// c\n// d\n// e\n", 1)
+			.replace("let v0020 = 20;", "let v0020 = 2020;");
+		ctx.write_text("case-m.ts", &shifted);
+		let err = ctx
+			.edit(&format!("[case-m.ts#{tag0}]\nPUT 20.=20:\n+let v0020 = 21;\n"))
+			.await
+			.unwrap_err();
+		assert!(err.contains("file changed between read and edit"), "unexpected error: {err}");
+		assert!(err.contains("\n 25:let v0020 = 2020;"), "nearest row not shown unmarked: {err}");
+		assert!(err.contains("Changed since #"), "change not named: {err}");
+		assert!(err.contains(": line 20 (nearest current row 25)."), "changed line not named: {err}");
+		assert!(!err.contains("20:let v0015 = 15;"), "old-number row shown: {err}");
+
+		let live = crate::store::file_hash(&shifted);
+		let err = ctx
+			.edit(&format!("[case-m.ts#{live}]\nPUT 20.=20:\n+let v0020 = 21;\n"))
+			.await
+			.unwrap_err();
+		assert!(err.contains("never displayed"), "unexpected error: {err}");
+		assert_eq!(ctx.text("case-m.ts"), shifted);
+
+		ctx.edit(&format!("[case-m.ts#{live}]\nPUT 25.=25:\n+let v0020 = 21;\n"))
+			.await
+			.unwrap();
+		assert_eq!(ctx.text("case-m.ts"), shifted.replace("let v0020 = 2020;", "let v0020 = 21;"));
+	}
+
+	/// Another writer rewrites the anchored line in place. The stale rejection
+	/// prints that row's current text, so a resend under the live tag at the
+	/// same number applies without another round trip.
+	#[tokio::test]
+	async fn stale_conflict_on_a_line_rewritten_in_place_accepts_the_same_number() {
+		let ctx = Lifecycle::new("case-r.ts", 30);
+		let tag0 = ctx.read("case-r.ts", &all_seen(30));
+		let rewritten = ctx
+			.text("case-r.ts")
+			.replace("let v0020 = 20;", "let v0020 = 2020;");
+		ctx.write_text("case-r.ts", &rewritten);
+		let err = ctx
+			.edit(&format!("[case-r.ts#{tag0}]\nPUT 20.=20:\n+let v0020 = 21;\n"))
+			.await
+			.unwrap_err();
+		assert!(err.contains(": line 20 (nearest current row 20)."), "change not named: {err}");
+		assert!(err.contains("\n 20:let v0020 = 2020;"), "rewritten row not shown: {err}");
+
+		let live = crate::store::file_hash(&rewritten);
+		ctx.edit(&format!("[case-r.ts#{live}]\nPUT 20.=20:\n+let v0020 = 21;\n"))
+			.await
+			.unwrap();
+		assert_eq!(ctx.text("case-r.ts"), rewritten.replace("let v0020 = 2020;", "let v0020 = 21;"));
+	}
+
+	/// Another writer deletes the anchored line, so the line below slides into
+	/// its number. The stale rejection names the line as removed; under the
+	/// live tag a resend at that number (now the unrelated line below) is
+	/// refused and the file is left alone.
+	#[tokio::test]
+	async fn stale_conflict_on_a_removed_line_refuses_the_number_its_neighbour_took() {
+		let ctx = Lifecycle::new("case-d.ts", 30);
+		let tag0 = ctx.read("case-d.ts", &all_seen(30));
+		let removed = ctx.text("case-d.ts").replace("let v0020 = 20;\n", "");
+		ctx.write_text("case-d.ts", &removed);
+		let err = ctx
+			.edit(&format!("[case-d.ts#{tag0}]\nPUT 20.=20:\n+let v0020 = 21;\n"))
+			.await
+			.unwrap_err();
+		assert!(err.contains("Removed since #"), "removal not named: {err}");
+		assert!(err.contains(": line 20 (nearest current row 20)."), "removal not located: {err}");
+		assert!(err.contains("\n 20:let v0021 = 21;"), "bracketing row not shown unmarked: {err}");
+
+		let live = crate::store::file_hash(&removed);
+		let err = ctx
+			.edit(&format!("[case-d.ts#{live}]\nPUT 20.=20:\n+let v0020 = 21;\n"))
+			.await
+			.unwrap_err();
+		assert!(err.contains("never displayed"), "unexpected error: {err}");
+		assert_eq!(ctx.text("case-d.ts"), removed);
+	}
+
+	/// Another writer deletes the file's last line. The final newline opens no
+	/// row in its place, so the stale rejection reports it removed next to the
+	/// new last line (not changed, at a row past the end), and a resend at the
+	/// old number under the live tag is refused.
+	#[tokio::test]
+	async fn stale_conflict_on_a_removed_last_line_refuses_its_old_number() {
+		let ctx = Lifecycle::new("case-e.ts", 30);
+		let tag0 = ctx.read("case-e.ts", &all_seen(30));
+		let removed = ctx.text("case-e.ts").replace("let v0030 = 30;\n", "");
+		ctx.write_text("case-e.ts", &removed);
+		let err = ctx
+			.edit(&format!("[case-e.ts#{tag0}]\nPUT 30.=30:\n+let v0030 = 31;\n"))
+			.await
+			.unwrap_err();
+		assert!(err.contains("Removed since #"), "removal not named: {err}");
+		assert!(err.contains(": line 30 (nearest current row 29)."), "removal not located: {err}");
+
+		let live = crate::store::file_hash(&removed);
+		let result = ctx
+			.edit(&format!("[case-e.ts#{live}]\nPUT 30.=30:\n+let v0030 = 31;\n"))
+			.await;
+		assert!(result.is_err(), "stale edit applied at the old number");
+		assert_eq!(ctx.text("case-e.ts"), removed);
+	}
+
+	/// The anchored lines survive untouched but shift by `shift`, and their
+	/// neighbours change, so recovery refuses. The rejection marks the lines at
+	/// their new numbers; for a shift of one or two the old numbers fall inside
+	/// the printed window, yet a resend at them under the live tag is refused
+	/// (it would overwrite the line above) while one at the new numbers
+	/// applies. With two anchors and a shift of one, the second anchor's old
+	/// number is the first anchor's new one and stays editable.
+	async fn untouched_shifted_anchors_reject_old_numbers(shift: u32, first: u32, last: u32) {
+		let file = format!("case-s{shift}-{first}-{last}.ts");
+		let ctx = Lifecycle::new(&file, 30);
+		let tag0 = ctx.read(&file, &all_seen(30));
+		let mut inserted = String::new();
+		for i in 0..shift {
+			writeln!(inserted, "// ins {i}").unwrap();
+		}
+		let before = first - 1;
+		let after = last + 1;
+		let shifted = ctx
+			.text(&file)
+			.replacen("let v0001 = 1;\n", &format!("let v0001 = 1;\n{inserted}"), 1)
+			.replace(&format!("let v{before:04} = {before};"), &format!("let v{before:04} = 0;"))
+			.replace(&format!("let v{after:04} = {after};"), &format!("let v{after:04} = 0;"));
+		ctx.write_text(&file, &shifted);
+		let mut body = String::new();
+		for n in first..=last {
+			writeln!(body, "+let v{n:04} = -{n};").unwrap();
+		}
+		let err = ctx
+			.edit(&format!("[{file}#{tag0}]\nPUT {first}.={last}:\n{body}"))
+			.await
+			.unwrap_err();
+		assert!(err.contains("file changed between read and edit"), "unexpected error: {err}");
+		let (new_first, new_last) = (first + shift, last + shift);
+		let moves = if first == last {
+			format!("{first}→{new_first}")
+		} else {
+			format!("{first}-{last}→{new_first}-{new_last}")
+		};
+		assert!(err.contains(&moves), "move not named: {err}");
+		assert!(
+			err.contains(&format!("*{new_first}:let v{first:04} = {first};")),
+			"moved line not marked: {err}"
+		);
+
+		let live = crate::store::file_hash(&shifted);
+		let err = ctx
+			.edit(&format!("[{file}#{live}]\nPUT {first}.={last}:\n{body}"))
+			.await
+			.unwrap_err();
+		assert!(err.contains("never displayed"), "unexpected error: {err}");
+		assert_eq!(ctx.text(&file), shifted);
+
+		ctx.edit(&format!("[{file}#{live}]\nPUT {new_first}.={new_last}:\n{body}"))
+			.await
+			.unwrap();
+		let mut expected = shifted.clone();
+		for n in first..=last {
+			expected =
+				expected.replace(&format!("let v{n:04} = {n};"), &format!("let v{n:04} = -{n};"));
+		}
+		assert_eq!(ctx.text(&file), expected);
+	}
+
+	#[tokio::test]
+	async fn stale_conflict_withholds_an_old_number_one_row_off() {
+		untouched_shifted_anchors_reject_old_numbers(1, 20, 20).await;
+	}
+
+	#[tokio::test]
+	async fn stale_conflict_withholds_an_old_number_two_rows_off() {
+		untouched_shifted_anchors_reject_old_numbers(2, 20, 20).await;
+	}
+
+	#[tokio::test]
+	async fn stale_conflict_withholds_old_numbers_overlapping_moved_anchors() {
+		untouched_shifted_anchors_reject_old_numbers(1, 20, 21).await;
+	}
+
 	/// Pure insertions carry no replaced content to evidence the boundary
 	/// against, so an insert after a shifted line stays rejected.
 	#[tokio::test]
@@ -1377,10 +1655,10 @@ mod lifecycle {
 			.unwrap_err();
 		assert!(err.contains("never displayed"), "unexpected error: {err}");
 		assert!(
-			!err.lines().any(|line| line.starts_with("  20:")),
+			!err.lines().any(|line| line.starts_with("*20:")),
 			"faithful line leaked into reveal: {err}"
 		);
-		assert!(err.contains("  18:let v0016 = 16;"), "stale line missing from reveal: {err}");
+		assert!(err.contains("*18:let v0016 = 16;"), "stale line missing from reveal: {err}");
 	}
 	/// A file whose old lines 16 and 18 carry identical content, for the
 	/// repeated-content ambiguity probes below.
@@ -1620,12 +1898,12 @@ mod lifecycle {
 			 = 250;\n"
 		);
 		let err = ctx.edit(&patch).await.unwrap_err();
-		assert!(err.contains("  20:let v0020 = 20;"), "one.ts not revealed: {err}");
-		assert!(err.contains("  25:var v0025 = 25;"), "two.ts not revealed: {err}");
+		assert!(err.contains("*20:let v0020 = 20;"), "one.ts not revealed: {err}");
+		assert!(err.contains("*25:var v0025 = 25;"), "two.ts not revealed: {err}");
 		assert_eq!((ctx.text("one.ts"), ctx.text("two.ts")), before);
 
 		let err = ctx
-			.edit(&format!("[two.ts#{two}]\nPUT 26.=26:\n+var v0026 = 260;\n"))
+			.edit(&format!("[two.ts#{two}]\nPUT 28.=28:\n+var v0028 = 280;\n"))
 			.await
 			.unwrap_err();
 		assert!(err.contains("never displayed"), "unexpected error: {err}");
@@ -1651,7 +1929,7 @@ mod lifecycle {
 			))
 			.await
 			.unwrap_err();
-		assert!(err.contains("  20:let v0020 = 20;"), "one.ts not revealed: {err}");
+		assert!(err.contains("*20:let v0020 = 20;"), "one.ts not revealed: {err}");
 		assert!(err.contains("[two.ts]: "), "two.ts rejection missing: {err}");
 		assert_eq!((ctx.text("one.ts"), ctx.text("two.ts")), before);
 	}
@@ -1669,7 +1947,7 @@ mod lifecycle {
 		let two = ctx.read("two.ts", &seen);
 		let patch = format!("[one.ts#{one}]\nCUT 20.=20\n[two.ts#{two}]\nPUT <1\n");
 		let err = ctx.edit(&patch).await.unwrap_err();
-		assert!(err.contains("  20:let v0020 = 20;"), "one.ts not revealed: {err}");
+		assert!(err.contains("*20:let v0020 = 20;"), "one.ts not revealed: {err}");
 		assert!(!err.contains(super::super::messages::EMPTY_PASTE), "bogus paste error: {err}");
 
 		ctx.edit(&patch).await.unwrap();

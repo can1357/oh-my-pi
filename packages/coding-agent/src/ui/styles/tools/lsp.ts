@@ -11,6 +11,7 @@ import { highlightCode, supportsLanguage } from "@oh-my-pi/pi-tui/text/highlight
 import { languageFromPath } from "@oh-my-pi/pi-tui/text/lang";
 import { replaceTabs, wrap } from "@oh-my-pi/pi-tui/text/width";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
+import { countNewlines } from "@oh-my-pi/pi-utils";
 import type { LspDiagnostic, LspLocationFile, LspTerm } from "../../tools/lsp";
 import { expandHint, hangingWrap, spinnerGlyph } from "./frame";
 import { defineToolLook, toolProps } from "./look";
@@ -41,19 +42,21 @@ function diagnosticItem(theme: Theme, diagnostic: LspDiagnostic, expanded: boole
 	return expanded ? [head, message] : [`${head} ${message}`];
 }
 
-/** Hover markdown as rows: docs muted, the fenced signature highlighted. */
-function hoverRows(theme: Theme, markdown: string): { readonly rows: string[]; readonly first: string } {
+/** Docs flank the highlighted signature; a folded hover paints only its first signature row. */
+function hoverRows(theme: Theme, markdown: string, expanded: boolean): { rows: string[]; hidden: number } {
 	const fence = /```(\w*)\n([\s\S]*?)```/.exec(markdown);
+	const before = (fence ? markdown.slice(0, fence.index) : markdown).trim();
+	const code = fence?.[2]?.trim();
+	const after = fence ? markdown.slice(fence.index + fence[0].length).trim() : "";
+	const text = code ?? before;
+	const newline = expanded ? -1 : text.indexOf("\n");
+	const shown = newline < 0 ? text : text.slice(0, newline);
 	const docs = (doc: string) => (doc ? doc.split("\n").map(line => theme.fg("muted", replaceTabs(line))) : []);
-	if (!fence) {
-		const rows = docs(markdown.trim());
-		return { rows, first: rows[0] ?? "" };
-	}
-	const code = highlightCode(replaceTabs(fence[2]!.trim()), fence[1] || undefined, theme);
-	const before = markdown.slice(0, fence.index).trim();
-	const after = markdown.slice(fence.index + fence[0].length).trim();
-	const rows = [...docs(before), ...code, ...docs(after)];
-	return { rows, first: code[0] ?? rows[0] ?? "" };
+	const rows = code === undefined ? docs(shown) : highlightCode(replaceTabs(shown), fence?.[1] || undefined, theme);
+	if (expanded) return { rows: fence ? [...docs(before), ...rows, ...docs(after)] : rows, hidden: 0 };
+	const hidden =
+		countNewlines(text) + (fence && before ? 1 + countNewlines(before) : 0) + (after ? 1 + countNewlines(after) : 0);
+	return { rows, hidden };
 }
 
 function paintLsp(node: UiNode, cx: PaintContext): Block {
@@ -117,15 +120,12 @@ function paintLsp(node: UiNode, cx: PaintContext): Block {
 		}
 		body = treeRows(theme, items, cx.width, theme.symbols.ellipsis);
 	} else if (term.hover !== undefined) {
-		const hover = hoverRows(theme, term.hover);
-		const hidden = hover.rows.length - 1;
-		if (!expanded && hidden > 0) {
+		const { rows, hidden } = hoverRows(theme, term.hover, expanded);
+		body = rows;
+		if (hidden > 0) {
 			head += expandHint(theme);
-			body = [
-				hover.first,
-				theme.fg("muted", `${theme.symbols.ellipsis} ${hidden} more ${hidden === 1 ? "line" : "lines"}`),
-			];
-		} else body = hover.rows;
+			body.push(theme.fg("muted", `${theme.symbols.ellipsis} ${hidden} more ${hidden === 1 ? "line" : "lines"}`));
+		}
 		body = body.flatMap(row => wrap(row, cx.width));
 	} else if (term.lines) {
 		const all = term.lines;

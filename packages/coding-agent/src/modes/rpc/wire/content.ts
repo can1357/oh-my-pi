@@ -83,6 +83,7 @@ export const messageDefs = {
 		"credits?": JSON_OBJECT,
 		"aiu?": JSON_OBJECT,
 		"aiuMissing?": doc("boolean", "The model reports AI credits and this call's billing frame never arrived."),
+		"tokensMissing?": doc("boolean", "The provider reported no token counts: they and `cost` are unknown, not zero."),
 		cost: "UsageCost",
 	},
 
@@ -141,6 +142,7 @@ export const messageDefs = {
 		"attribution?": "Attribution",
 		"prunedAt?": "number",
 		"useless?": "boolean",
+		"noop?": "boolean",
 		timestamp: "number",
 	},
 	BashExecutionMessage: {

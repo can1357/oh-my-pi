@@ -214,6 +214,8 @@ function serveAuthStorage(state: PeerAuthState): RpcServe<AuthStorage, AuthStora
 		"credentials.remove": (storage, provider) => storage.credentials.remove(provider),
 		"credentials.removeById": (storage, provider, id) => storage.credentials.removeById(provider, id),
 		"credentials.disable": (storage, id, cause) => storage.credentials.disable(id, cause),
+		"credentials.disableIfWireMatches": (storage, id, expectedWireData, cause) =>
+			storage.credentials.disableIfWireMatches(id, expectedWireData, cause),
 		"credentials.listDisabled": (storage, provider, signal) => storage.credentials.listDisabled(provider, signal),
 		"credentials.snapshot": storage => storage.credentials.snapshot(),
 
@@ -293,6 +295,7 @@ function serveAuthStorage(state: PeerAuthState): RpcServe<AuthStorage, AuthStora
 			storage.usage.reportingModelIds(provider, modelIds, reports),
 		"usage.setProvider": (storage, provider, usageProvider, apiKey) =>
 			storage.usage.setProvider(provider, usageProvider, apiKey),
+		"usage.setRefreshInterval": (storage, intervalMs) => storage.usage.setRefreshInterval(intervalMs),
 		"usage.removeProvider": (storage, provider) => storage.usage.removeProvider(provider),
 		"usage.replaceConfiguredProviders": (storage, providers) =>
 			storage.usage.replaceConfiguredProviders(new Map(providers)),
@@ -304,6 +307,8 @@ function serveAuthStorage(state: PeerAuthState): RpcServe<AuthStorage, AuthStora
 			return storage.health.check({ ...rest, baseUrlResolver: tableResolver(baseUrls) });
 		},
 
+		"limits.credentialBlocks": (storage, provider, sessionId, modelId) =>
+			storage.limits.credentialBlocks(provider, sessionId, modelId),
 		"limits.markReached": (storage, provider, sessionId, options) =>
 			storage.limits.markReached(provider, sessionId, options),
 		"limits.rotate": (storage, provider, sessionId, options) => storage.limits.rotate(provider, sessionId, options),
@@ -394,9 +399,9 @@ function serveModelRegistry(state: PeerAuthState): RpcServe<ModelRegistry, Model
 function mirrorModelRegistry(remote: RemoteObject<ModelRegistryProtocol>): ModelRegistry {
 	// Batches arrive as later link messages, never during this synchronous build, so `registry` exists by then.
 	const wire = remote.callSync("mirror", batch => {
-		registry.applyMirrorBatch(fromWireMirrorBatch(batch));
-		// Key config (models.yml `apiKey`, runtime providers) changes with the batches.
+		// A replay that reads keys must see main's updated models.yml/runtime config.
 		invalidateRemoteAuthAvailability(registry.authStorage);
+		registry.applyMirrorBatch(fromWireMirrorBatch(batch));
 	});
 	const registry = new ModelRegistry(wire.authStorage, wire.modelsPath, {
 		ignoreLocalModelConfig: wire.ignoreLocalModelConfig,

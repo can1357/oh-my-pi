@@ -26,6 +26,11 @@ Type checks use Bun's built-in checker (`bun check --no-script`); the explicit
 flag bypasses each package's `check` script. Stable TypeScript is retained only
 for publishing declarations and JavaScript, which `bun check` does not emit.
 Use `bun run check` for the full typecheck/lint gate.
+Run `bun install --frozen-lockfile` at the repo root (without `--ignore-scripts`)
+after pulling lockfile changes or in a new worktree — including copy-on-write
+clones, which inherit stale `node_modules/` from the source checkout — before
+treating `oxfmt`, `oxlint`, or `check:types` failures on untouched files as
+pre-existing.
 
 After changing export HTML/CSS/JS, web themes, or the shared tool/trace renderers, run
 `bun run gen:export-viewer`. It writes the content-addressed JS to `export-assets/` and
@@ -44,12 +49,17 @@ Scope fake timers to the deadline a test exercises, then restore real timers
 before real socket listeners are started. Bun's mocked clock can defer
 `server.listen` callbacks, leaving registry publication and teardown waiting.
 
-Tests that call `setAgentDir()` must snapshot and restore `PI_CODING_AGENT_DIR`,
-`OMP_PROFILE`, and `PI_PROFILE` for each test, then call
-`__resetDirsFromEnvForTests()` after restoration. Home-directory discovery fixtures
-must clear and restore `PI_CODING_AGENT_DIR` so inherited overrides cannot bypass
-the fixture. Reuse `restoreEnvValue()` from `test/helpers/settings-test-state.ts`
-to preserve unset values.
+Tests that call `setAgentDir()` or `setProfile()` must save the whole resolver
+state with `__saveDirsForTests()` from `@oh-my-pi/pi-utils` and call the function
+it returns afterwards. Restoring `PI_CODING_AGENT_DIR`, `OMP_PROFILE` and
+`PI_PROFILE` and then calling `__resetDirsFromEnvForTests()` is not enough there:
+it activates an `OMP_PROFILE` that was only in the environment, and it loses a
+saved pre-profile agent dir. A test that changes those variables without calling
+`setAgentDir()` or `setProfile()` snapshots and restores them for each test, then
+calls `__resetDirsFromEnvForTests()`; reuse `restoreEnvValue()` from
+`test/helpers/settings-test-state.ts` to preserve unset values. Home-directory
+discovery fixtures must clear and restore `PI_CODING_AGENT_DIR` so inherited
+overrides cannot bypass the fixture.
 
 ## Boot flow
 

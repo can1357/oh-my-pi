@@ -54,7 +54,7 @@ describe("AgentSession prewalk", () => {
 	let session: AgentSession | undefined;
 
 	beforeAll(() => {
-		tempDir = TempDir.createSync("@pi-prewalk-");
+		tempDir = TempDir.createSync("pi-prewalk-");
 		authStorage = createInMemoryAuthStorage();
 		authStorage.keys.setRuntime("anthropic", "test-key");
 		modelRegistry = new ModelRegistry(authStorage, path.join(tempDir.path(), "models.yml"));
@@ -161,6 +161,8 @@ describe("AgentSession prewalk", () => {
 			registry?: AgentTool[];
 			settings?: Record<string, unknown>;
 			toolChoice?: boolean;
+			/** Defaults to the suite's registry. */
+			modelRegistry?: ModelRegistry;
 		} = {},
 	) {
 		const primary = options.primary ?? modelOrThrow("claude-sonnet-4-5");
@@ -210,7 +212,7 @@ describe("AgentSession prewalk", () => {
 			agent,
 			sessionManager: options.sessionManager ?? SessionManager.inMemory(tempDir.path()),
 			settings,
-			modelRegistry,
+			modelRegistry: options.modelRegistry ?? modelRegistry,
 			toolRegistry: new Map(registry.map(tool => [tool.name, tool])),
 			thinkingLevel: effort,
 			prewalk:
@@ -235,7 +237,7 @@ describe("AgentSession prewalk", () => {
 			settings: created.settings,
 			collabGuest: false,
 			showStatus,
-			composer: { setText: vi.fn() },
+			composer: { clearDraft: vi.fn() },
 			refreshSlashCommandState: vi.fn(),
 		} as unknown as InteractiveModeContext;
 		const runtime = { ctx } satisfies TuiSlashCommandRuntime;
@@ -343,16 +345,32 @@ describe("AgentSession prewalk", () => {
 	});
 
 	it("journals a session-fitted prewalk target and restores its source and effort on /new", async () => {
-		const row = modelRegistry.find("openai", "gpt-5.6-terra");
-		if (!row) throw new Error("Expected bundled gpt-5.6-terra");
+		// A custom row with its own window tiers, on a registry whose settings keep it standard: neither
+		// bundled catalog windows nor process-global settings decide the fit.
+		const modelsPath = path.join(tempDir.path(), "prewalk-fit-models.yml");
+		const proxy = {
+			baseUrl: "https://proxy.example/v1",
+			api: "openai-completions",
+			auth: "none",
+			models: [{ id: "terra", contextWindow: 128_000, maxContextWindow: 512_000, maxTokens: 64_000 }],
+		};
+		await Bun.write(modelsPath, Bun.YAML.stringify({ providers: { "prewalk-proxy": proxy } }));
+		const registry = new ModelRegistry(authStorage, modelsPath, {
+			settings: Settings.isolated({ extendedContext: false }),
+		});
+		const row = registry.find("prewalk-proxy", "terra");
+		if (!row) throw new Error("Expected the custom prewalk-proxy/terra row");
 		const target = { ...row, baseUrl: "https://prewalk.example/v1", requestModelId: "routed-terra" };
-		authStorage.keys.setRuntime("openai", "test-key");
-		const created = createSession(run("t", "todo", "write"), { target, extendedContext: true });
+		const created = createSession(run("t", "todo", "write"), {
+			target,
+			extendedContext: true,
+			modelRegistry: registry,
+		});
 		// Match the SDK's adoption path rather than mocking or copying a fitted model.
-		created.session.agent.setModelResolver(model => modelRegistry.fitContextWindow(model, created.settings));
-		const fitted = modelRegistry.fitContextWindow(target, created.settings);
-		expect(fitted).not.toBe(target);
-		expect(fitted.contextWindow).toBeGreaterThan(target.contextWindow ?? 0);
+		created.session.agent.setModelResolver(model => registry.fitContextWindow(model, created.settings));
+		const fitted = registry.fitContextWindow(target, created.settings);
+		expect(target.contextWindow).toBe(128_000);
+		expect(fitted.contextWindow).toBe(512_000);
 
 		await created.session.prompt("task");
 
@@ -1163,6 +1181,80 @@ describe("AgentSession prewalk", () => {
 			const text = created.contexts.flatMap(messages => messages.map(messageText)).join("\n---\n");
 			expect(text.includes("write complete plan")).toBe(plan);
 			expect(text.includes("You MUST call") && text.includes("first in this turn")).toBe(!plan);
+		});
+	});
+
+	describe("prewalk-continue loop cap", () => {
+		it("fires prewalk-continue at most once when read-only/bash turns alternate with text replies", async () => {
+			const created = createSession(
+				[
+					toolCall("b-1", "bash"),
+					say("summary 1"),
+					toolCall("b-2", "bash"),
+					say("summary 2"),
+					// Should never be reached once the single continue nudge has been spent.
+					toolCall("b-3", "bash"),
+					say("summary 3"),
+				],
+				{ tools: [bashTool, todoTool, writeTool] },
+			);
+
+			await created.session.prompt("check deployment status");
+
+			expect(created.requested).toEqual(seq(created, "PPPP"));
+			const continueCount = created.nudges.at(-1)?.filter(n => n === "prewalk-continue").length ?? 0;
+			expect(continueCount).toBe(1);
+			expect(created.session.model?.id).toBe(created.primary.id);
+		});
+
+		it("caps prewalk-continue even when todo calls keep alternating with text replies", async () => {
+			const created = createSession(
+				[
+					toolCall("t-1", "todo"),
+					say("summary 1"),
+					toolCall("t-2", "todo"),
+					say("summary 2"),
+					toolCall("t-3", "todo"),
+					say("summary 3"),
+					// Should never be reached once the cap (2) is exhausted.
+					toolCall("t-4", "todo"),
+					say("summary 4"),
+				],
+				{ tools: [todoTool, writeTool] },
+			);
+
+			await created.session.prompt("inspect todo list");
+
+			expect(created.requested).toEqual(seq(created, "PPPPPP"));
+			const continueCount = created.nudges.at(-1)?.filter(n => n === "prewalk-continue").length ?? 0;
+			expect(continueCount).toBe(2);
+		});
+
+		it("resets the continue nudge cap on a new top-level user task so a later edit task still hands off", async () => {
+			const created = createSession(
+				[
+					// Task 1: read-only, spends its single prewalk-continue nudge and stops.
+					toolCall("ro-1", "bash"),
+					say("ro summary 1"),
+					toolCall("ro-2", "bash"),
+					say("ro summary 2"),
+					// Task 2: planning pause gets a fresh continue nudge, then writes and hands off.
+					toolCall("ed-1", "todo"),
+					say("plan ready"),
+					toolCall("ed-2", "write"),
+					say("edit done"),
+				],
+				{ tools: [bashTool, todoTool, writeTool] },
+			);
+
+			await created.session.prompt("inspect first");
+			const boundary = created.requested.length;
+			expect(boundary).toBe(4);
+			expect(created.session.model?.id).toBe(created.primary.id);
+
+			await created.session.prompt("now edit the file");
+			expect(created.requested.slice(boundary)).toEqual(seq(created, "PPPT"));
+			expect(created.session.model?.id).toBe(created.target.id);
 		});
 	});
 });

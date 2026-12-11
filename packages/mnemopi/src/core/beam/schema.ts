@@ -305,6 +305,17 @@ function applyBeamSchema(db: Database): void {
 			created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 		)
 	`);
+	// Texts the embedding provider refused under a model (see `recordRefusedEmbeddings`), so a store
+	// open does not re-send them. Keyed to the text's digest: an edit or another model retries it.
+	// `reconcileEmbeddingModel` drops the rows of other models and of memories no longer live.
+	db.run(`
+		CREATE TABLE IF NOT EXISTS embedding_refusals (
+			memory_id TEXT NOT NULL,
+			model TEXT NOT NULL,
+			content_digest TEXT NOT NULL,
+			PRIMARY KEY (memory_id, model)
+		)
+	`);
 
 	addColumnIfMissing(db, "working_memory", "recall_count", "INTEGER DEFAULT 0");
 	addColumnIfMissing(db, "working_memory", "last_recalled", "TIMESTAMP DEFAULT NULL");

@@ -1,11 +1,15 @@
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import type { Args } from "@oh-my-pi/pi-coding-agent/cli/args";
 import type { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { EVAL_STATE_CONTEXT_TYPE } from "@oh-my-pi/pi-coding-agent/eval/state";
 import { createSessionManager } from "@oh-my-pi/pi-coding-agent/main";
-import { openRpcSession, type RpcOpenSessionSession } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-mode";
+import {
+	findRpcOpenSessionTarget,
+	openRpcSession,
+	type RpcOpenSessionSession,
+} from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-mode";
 import { SESSION_EXIT_CUSTOM_TYPE } from "@oh-my-pi/pi-coding-agent/session/exit-diagnostics";
 import { findSessionContinuation, type SessionContinuation } from "@oh-my-pi/pi-coding-agent/session/session-listing";
 import { readSessionHeaderId } from "@oh-my-pi/pi-coding-agent/session/session-loader";
@@ -13,6 +17,7 @@ import { SessionManager, type SessionPersistenceNotice } from "@oh-my-pi/pi-codi
 import { writeTerminalBreadcrumb } from "@oh-my-pi/pi-coding-agent/session/session-paths";
 import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { __resetDirsFromEnvForTests, getTerminalSessionsDir, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
+import { IsolatedDaemon } from "../fixtures/daemon-harness";
 
 const SESSION_MANAGER_MODULE = path.join(import.meta.dir, "../../src/session/session-manager.ts");
 const EXIT_DIAGNOSTICS_MODULE = path.join(import.meta.dir, "../../src/session/exit-diagnostics.ts");
@@ -53,10 +58,16 @@ const stubSettings = { get: () => undefined } as unknown as Settings;
 const originalAgentDir = process.env.PI_CODING_AGENT_DIR;
 let agentDir: TempDir;
 let tempDir: TempDir;
+// Session ownership is a daemon lease; this process and every holder share one isolated daemon.
+let daemon: IsolatedDaemon;
+beforeAll(async () => {
+	daemon = await IsolatedDaemon.running();
+});
+afterAll(() => daemon.dispose());
 
 beforeEach(() => {
-	agentDir = TempDir.createSync("@omp-resume-continuation-agent-");
-	tempDir = TempDir.createSync("@omp-resume-continuation-");
+	agentDir = TempDir.createSync("omp-resume-continuation-agent-");
+	tempDir = TempDir.createSync("omp-resume-continuation-");
 	setAgentDir(agentDir.join("agent"));
 });
 
@@ -255,7 +266,8 @@ async function rpcOpens(): Promise<string[]> {
 		newSession: async () => true,
 		switchSession: async (sessionPath: string) => switchedTo.push(sessionPath) > 0,
 	} as unknown as RpcOpenSessionSession;
-	expect((await openRpcSession(host, tempDir.path())).resumed).toBe(true);
+	const target = await findRpcOpenSessionTarget(host, { sessionDir: tempDir.path() });
+	expect((await openRpcSession(host, target)).resumed).toBe(true);
 	return switchedTo;
 }
 
@@ -490,7 +502,7 @@ describe("--resume of a session that continued in a sibling file", () => {
 		const { original, continuation } = await moveOff();
 		const byId = await argsFor("id", original);
 		// Another session's journal now sits at the original's path.
-		using otherDir = TempDir.createSync("@omp-resume-continuation-other-");
+		using otherDir = TempDir.createSync("omp-resume-continuation-other-");
 		await Bun.write(original, await Bun.file(await createSession(otherDir)).text());
 		const otherId = await readSessionHeaderId(original);
 		expect(otherId).not.toBe(byId.resume);

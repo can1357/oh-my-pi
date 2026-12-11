@@ -2,7 +2,8 @@
  * Compiles `rules/auth/*.kdl` into {@link CompiledAuth}: one `auth "<id>"`
  * node per provider describing display metadata, env-var fallbacks and the
  * declarative login / refresh flow interpreted by `@oh-my-pi/pi-ai`'s
- * registry engines. `auth/_order.kdl` pins `/login` display order.
+ * registry engines. `auth/_order.kdl` pins `/login` display order and the
+ * menus that gather related sign-in methods.
  */
 import type {
 	CompiledApiKeyLogin,
@@ -21,6 +22,7 @@ import type {
 	CompiledRefresh,
 	CompiledUserinfo,
 } from "../../src/compat/types";
+import { utcInstant } from "../../src/utils";
 import {
 	CompatCompileError,
 	type KdlNodeView,
@@ -36,7 +38,8 @@ import {
 } from "./kdl-reader";
 
 const ORDER_FILE = "auth/_order.kdl";
-const HOOK_NAME = /^[a-z0-9][a-z0-9-]*$/;
+/** Hook names and logo ids. */
+const SLUG = /^[a-z0-9][a-z0-9-]*$/;
 const CREDENTIAL_FIELDS = {
 	email: "email",
 	"account-id": "accountId",
@@ -100,7 +103,7 @@ function singleInt(node: KdlNodeView): number {
 
 function hookName(node: KdlNodeView, name: string): string {
 	const value = requiredProp(node, name);
-	if (!HOOK_NAME.test(value)) malformed(node, `${node.name} ${name}`);
+	if (!SLUG.test(value)) malformed(node, `${node.name} ${name}`);
 	return value;
 }
 
@@ -113,7 +116,7 @@ function authValue(node: KdlNodeView, extraProps: readonly string[] = []): Compi
 	const result: CompiledAuthValue = {};
 	const hook = propString(node, "hook");
 	if (hook !== undefined) {
-		if (!HOOK_NAME.test(hook) || node.args.length > 0) malformed(node);
+		if (!SLUG.test(hook) || node.args.length > 0) malformed(node);
 		result.hook = hook;
 	} else {
 		result.value = singleString(node);
@@ -171,7 +174,7 @@ function request(node: KdlNodeView, defaults?: Partial<CompiledOAuthRequest>): C
 	const urlHook = propString(node, "url-hook");
 	const urlEnv = propString(node, "url-env");
 	if (urlHook !== undefined) {
-		if (urlProp !== undefined || !HOOK_NAME.test(urlHook)) malformed(node);
+		if (urlProp !== undefined || !SLUG.test(urlHook)) malformed(node);
 		url = { hook: urlHook };
 	} else if (urlProp !== undefined) {
 		if (!urlProp) malformed(node);
@@ -440,6 +443,7 @@ function callback(node: KdlNodeView): CompiledCallback {
 		"redirect-uri",
 		"redirect-uri-env",
 		"port-fallback",
+		"fallback-port",
 		"manual-only",
 		"native-scheme",
 	]);
@@ -459,6 +463,8 @@ function callback(node: KdlNodeView): CompiledCallback {
 		if (!portEnv) malformed(node);
 		result.portEnv = portEnv;
 	}
+	const fallbackPort = propInt(node, "fallback-port");
+	if (fallbackPort !== undefined) result.fallbackPort = fallbackPort;
 	const redirectUri = propString(node, "redirect-uri");
 	const redirectUriEnv = propString(node, "redirect-uri-env");
 	if (redirectUri !== undefined || redirectUriEnv !== undefined) {
@@ -587,7 +593,7 @@ function deviceCodeLogin(node: KdlNodeView): CompiledDeviceCodeLogin {
 			case "headers-hook":
 				leaf(child, []);
 				login.headersHook = singleString(child);
-				if (!HOOK_NAME.test(login.headersHook)) malformed(child);
+				if (!SLUG.test(login.headersHook)) malformed(child);
 				break;
 			case "device":
 				login.device = request(child);
@@ -714,7 +720,7 @@ function refreshNode(node: KdlNodeView, login: CompiledLogin | undefined): Compi
 			case "headers-hook":
 				leaf(child, []);
 				refresh.headersHook = singleString(child);
-				if (!HOOK_NAME.test(refresh.headersHook)) malformed(child);
+				if (!SLUG.test(refresh.headersHook)) malformed(child);
 				break;
 			default:
 				unexpected(child, "refresh");
@@ -774,24 +780,35 @@ function provider(node: KdlNodeView): CompiledAuthProvider {
 			case "show-in-login-list":
 				result.showInLoginList = singleBool(child);
 				break;
-			case "disabled":
+			case "listed-from": {
 				leaf(child, []);
+				const instant = utcInstant(singleString(child));
+				if (instant === undefined) malformed(child);
+				result.listedFrom = instant;
+				break;
+			}
+			case "disabled": {
+				leaf(child, ["from"]);
 				result.disabled = singleString(child);
 				if (!result.disabled.trim()) malformed(child);
+				const from = propString(child, "from");
+				if (from !== undefined) {
+					const instant = utcInstant(from);
+					if (instant === undefined) malformed(child);
+					result.disabledFrom = instant;
+				}
 				break;
+			}
 			case "login-warning":
 				leaf(child, []);
 				result.loginWarning = singleString(child);
 				if (!result.loginWarning.trim()) malformed(child);
 				break;
-			case "login-group": {
-				leaf(child, ["order"]);
-				const [title, label, ...extra] = positionalStrings(child);
-				const order = propInt(child, "order");
-				if (!title?.trim() || !label?.trim() || extra.length || order === undefined || order < 1) malformed(child);
-				result.loginGroup = { title, label, order };
+			case "logo":
+				leaf(child, []);
+				result.logo = singleString(child);
+				if (!SLUG.test(result.logo) || result.logo === id) malformed(child);
 				break;
-			}
 			case "connected-name":
 				leaf(child, []);
 				result.connectedName = singleString(child);
@@ -893,14 +910,52 @@ function provider(node: KdlNodeView): CompiledAuthProvider {
 	return result as CompiledAuthProvider;
 }
 
+/**
+ * Applies a `login-group "<id>" … title="…" label="…"` node: its members, in
+ * menu order, share one row of the interactive `/login` picker.
+ *
+ * @throws {CompatCompileError} for a blank title or label, a repeated title,
+ * fewer than two members, or a member that is unknown, has no listed login,
+ * or already belongs to a group.
+ */
+function applyLoginGroup(
+	node: KdlNodeView,
+	providers: ReadonlyMap<string, CompiledAuthProvider>,
+	titles: Set<string>,
+): void {
+	leaf(node, ["title", "label"]);
+	const title = requiredProp(node, "title");
+	const label = requiredProp(node, "label");
+	const members = positionalStrings(node);
+	if (!title.trim() || !label.trim() || members.length < 2) malformed(node);
+	if (titles.has(title)) throw new CompatCompileError(node.file, node.line, `duplicate login-group "${title}"`);
+	titles.add(title);
+	for (const [index, id] of members.entries()) {
+		const entry = providers.get(id);
+		if (!entry?.login || entry.showInLoginList === false || entry.loginGroup) {
+			throw new CompatCompileError(
+				node.file,
+				node.line,
+				`login-group "${title}" names unknown, unlisted or already grouped provider "${id}"`,
+			);
+		}
+		entry.loginGroup = { title, label, order: index + 1 };
+	}
+}
+
 /** Compiles the auth sources (`auth/*.kdl`) into display-ordered providers. */
 export function compileAuth(sources: { file: string; text: string }[]): CompiledAuth {
 	const providers = new Map<string, CompiledAuthProvider>();
+	const groups: KdlNodeView[] = [];
 	let order: string[] | undefined;
 	let orderFile: { file: string; line: number } | undefined;
 	for (const source of sources) {
 		for (const node of parseKdl(source.file, source.text)) {
 			if (source.file === ORDER_FILE) {
+				if (node.name === "login-group") {
+					groups.push(node);
+					continue;
+				}
 				if (node.name !== "login-order" || order) malformed(node);
 				leaf(node, []);
 				order = positionalStrings(node);
@@ -915,6 +970,8 @@ export function compileAuth(sources: { file: string; text: string }[]): Compiled
 			providers.set(compiled.id, compiled);
 		}
 	}
+	const titles = new Set<string>();
+	for (const node of groups) applyLoginGroup(node, providers, titles);
 	const ordered: CompiledAuthProvider[] = [];
 	const placed = new Set<string>();
 	for (const id of order ?? []) {

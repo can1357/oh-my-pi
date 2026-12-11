@@ -15,7 +15,7 @@ import * as path from "node:path";
 import { createSurface, type JSXNode, jsx } from "@oh-my-pi/pi-tui";
 import { NativeBackend } from "@oh-my-pi/pi-tui/native/backend";
 import { TspConnection } from "@oh-my-pi/pi-tui/native/connection";
-import type { TspFrame } from "@oh-my-pi/pi-wire";
+import type { TspFrame, TspTapeCommand, TspTrayStatus } from "@oh-my-pi/pi-wire";
 import { FakeTern, ManualClock } from "../../tui/test/native/fake-tern";
 import type { AsyncJob } from "../src/async/job-manager";
 import { fleetMarks } from "../src/modes/fleet-threads";
@@ -23,14 +23,23 @@ import { TrayFeed, type TrayHost, type TrayInput, trayAgentDetail } from "../src
 import type { AgentRecordLike } from "../src/registry/agent-hub-types";
 import type { ObservableSession } from "../src/task/session-observer-registry";
 import type { AgentProgress } from "../src/task/task-details";
-import type { JobWidgetView } from "../src/tools/details/job-widget";
 import { Composer } from "../src/ui/composer/composer";
-import { mentionChipAtomizer } from "../src/ui/composer/mention-chips";
-import { isActive, Tape, Tray, TrayModel } from "../src/ui/dock";
+import {
+	isActive,
+	JobLines,
+	JobLinesModel,
+	jobLines,
+	StatusHud,
+	StatusHudModel,
+	Tape,
+	Tray,
+	TrayModel,
+} from "../src/ui/dock";
 import { FleetReceipt, FleetSent } from "../src/ui/fleet/thread";
 import type { AgentThread, FleetView } from "../src/ui/fleet/types";
 import { sheetView } from "../src/ui/overlays/sheet";
 import { taskPresenter } from "../src/ui/tools/task";
+import { AsyncResult } from "../src/ui/transcript/messages/async-cards";
 import { toolNodeProps } from "../src/ui/transcript/tool-block";
 
 /** The scenario's clock: minute 0, and now (minute 12). */
@@ -50,6 +59,18 @@ interface Call {
 	readonly isError?: boolean;
 	readonly added?: number;
 	readonly removed?: number;
+	/** The programs a bash call runs. */
+	readonly commands?: readonly Command[];
+}
+
+/** One program a bash call runs, from minute `from` to minute `to` (running past now). */
+interface Command {
+	readonly name: string;
+	readonly label: string;
+	readonly from: number;
+	readonly to: number;
+	readonly runs?: number;
+	readonly isError?: boolean;
 }
 
 /** One agent of the scenario. */
@@ -105,7 +126,18 @@ const AGENTS: readonly Agent[] = [
 				added: 26,
 				removed: 23,
 			},
-			{ tool: "bash", args: "cargo test -p stencil-tern prefs", argsKey: "command", from: 9.5, to: 11.5 },
+			{
+				tool: "bash",
+				args: "cargo build -p stencil-tern 2>&1 | tail -3 && cargo test -p stencil-tern prefs",
+				argsKey: "command",
+				from: 9.5,
+				to: 11.5,
+				commands: [
+					{ name: "cargo", label: "cargo build -p stencil-tern 2>&1", from: 9.52, to: 10.6 },
+					{ name: "tail", label: "tail -3", from: 9.52, to: 10.6 },
+					{ name: "cargo", label: "cargo test -p stencil-tern prefs", from: 10.6, to: 11.48 },
+				],
+			},
 		],
 	},
 	{
@@ -127,11 +159,15 @@ const AGENTS: readonly Agent[] = [
 			},
 			{
 				tool: "bash",
-				args: "cargo check -p stencil-tern",
+				args: "rg -n 'fn scale' crates/tern/src/view/charts; cargo check -p stencil-tern",
 				argsKey: "command",
 				from: 4.2,
 				to: 5.4,
 				isError: true,
+				commands: [
+					{ name: "rg", label: "rg -n 'fn scale' crates/tern/src/view/charts", from: 4.21, to: 4.22 },
+					{ name: "cargo", label: "cargo check -p stencil-tern", from: 4.22, to: 5.39, isError: true },
+				],
 			},
 		],
 	},
@@ -153,7 +189,17 @@ const AGENTS: readonly Agent[] = [
 				added: 31,
 				removed: 12,
 			},
-			{ tool: "bash", args: "cargo test -p stencil-tern phone", argsKey: "command", from: 8, to: 99 },
+			{
+				tool: "bash",
+				args: "cargo build -p stencil-tern && cargo test -p stencil-tern phone",
+				argsKey: "command",
+				from: 8,
+				to: 99,
+				commands: [
+					{ name: "cargo", label: "cargo build -p stencil-tern", from: 8.02, to: 9.6 },
+					{ name: "cargo", label: "cargo test -p stencil-tern phone", from: 9.6, to: 99 },
+				],
+			},
 		],
 	},
 	{
@@ -190,6 +236,17 @@ const AGENTS: readonly Agent[] = [
 		calls: [
 			{ tool: "read", args: "crates/kit/src/components/dialog.rs", argsKey: "path", from: 9, to: 9.3 },
 			{
+				tool: "bash",
+				args: `for f in crates/tern/styles/*.css; do rg -c 'border-radius' "$f"; done; python3 - <<'PY'`,
+				argsKey: "command",
+				from: 9.32,
+				to: 9.47,
+				commands: [
+					{ name: "rg", label: `rg -c 'border-radius' "$f"`, from: 9.33, to: 9.37, runs: 14 },
+					{ name: "python3", label: "python3 - <<'PY'", from: 9.37, to: 9.46 },
+				],
+			},
+			{
 				tool: "edit",
 				args: "crates/tern/styles/dialog.css",
 				argsKey: "path",
@@ -211,7 +268,6 @@ interface Job {
 	readonly start: number;
 	readonly end?: { readonly at: number; readonly error: string };
 	readonly output: string;
-	readonly widget?: JobWidgetView;
 }
 
 const JOBS: readonly Job[] = [
@@ -229,13 +285,6 @@ const JOBS: readonly Job[] = [
 		command: "cargo bench -p stencil-verb --bench verb",
 		start: 7.7,
 		output: "pass 2: 1,092 req/s · p99 191 ms\npass 3: 1,104 req/s · p99 187 ms",
-		widget: {
-			title: "verb-bench",
-			headline: { text: "1.10k req/s" },
-			blocks: [{ kind: "stat", items: [{ label: "p99", text: "187 ms" }] }],
-			state: "live",
-			updatedAt: NOW,
-		},
 	},
 	{
 		id: "bg_7",
@@ -247,6 +296,23 @@ const JOBS: readonly Job[] = [
 ];
 
 const at = (minute: number): number => Math.round(T0 + minute * MIN);
+
+/** The programs `call` has started by `now`, as its progress frames carry them. */
+function commandsAt(call: Call, now: number): TspTapeCommand[] | undefined {
+	return call.commands
+		?.filter(command => at(command.from) <= now)
+		.map(command => {
+			const done = command.to < 99 && at(command.to) <= now;
+			return {
+				t0: at(command.from),
+				...(done ? { t1: at(command.to) } : {}),
+				state: !done ? "run" : command.isError ? "err" : "ok",
+				name: command.name,
+				label: command.label,
+				...(command.runs ? { runs: command.runs } : {}),
+			};
+		});
+}
 
 /** Agent `agent`'s observer session at time `now`, its calls so far and the one it is in. */
 function sessionAt(agent: Agent, now: number): ObservableSession {
@@ -270,6 +336,7 @@ function sessionAt(agent: Agent, now: number): ObservableSession {
 					currentToolArgs: current.args,
 					currentToolArgsKey: current.argsKey,
 					currentToolStartMs: at(current.from),
+					currentToolCommands: commandsAt(current, now),
 				}
 			: {}),
 		recentTools: done
@@ -282,6 +349,7 @@ function sessionAt(agent: Agent, now: number): ObservableSession {
 				isError: call.isError,
 				added: call.added,
 				removed: call.removed,
+				commands: commandsAt(call, now),
 				endMs: at(call.to),
 			})),
 		recentOutput: ended && agent.output ? [agent.output] : [],
@@ -329,6 +397,7 @@ function jobAt(job: Job, now: number): AsyncJob {
 	const ended = job.end && at(job.end.at) <= now ? job.end : undefined;
 	return {
 		id: job.id,
+		generation: 1,
 		type: "bash",
 		status: ended ? "failed" : "running",
 		startTime: at(job.start),
@@ -347,6 +416,7 @@ function agentJobAt(agent: Agent, now: number): AsyncJob {
 	const ended = agent.end && at(agent.end.at) <= now ? agent.end : undefined;
 	return {
 		id: agent.id,
+		generation: 1,
 		type: "task",
 		status: ended ? ended.status : "running",
 		startTime: at(agent.start),
@@ -373,7 +443,6 @@ function inputAt(now: number): TrayInput {
 		},
 		jobs,
 		consumed: () => false,
-		widget: job => JOBS.find(candidate => candidate.id === job.id)?.widget,
 		showAgents: true,
 		canOpen: () => true,
 		reviving: () => false,
@@ -406,7 +475,9 @@ function scenario(main: (model: TrayModel) => JSXNode = () => undefined, dock?: 
 		retryAgent: () => {},
 		retryJob: () => {},
 		cancelJob: () => {},
-		openThread: () => false,
+		openThread: () => {},
+		canOpenThread: () => false,
+		sheetJobs: () => new Set(),
 		showTape: () => {},
 	};
 	const feed = new TrayFeed(host, model);
@@ -421,19 +492,16 @@ function scenario(main: (model: TrayModel) => JSXNode = () => undefined, dock?: 
  * threads of the agents in `open` (their closer-look tail and their output).
  */
 function fleetView(model: TrayModel, open: ReadonlySet<string>): FleetView {
-	const known = new Map(
-		model.items
-			.peek()
-			.filter(item => item.item !== "done")
-			.map(item => [
-				item.ref,
-				{ kind: item.item === "job" ? ("job" as const) : ("agent" as const), status: item.status },
-			]),
-	);
+	const known = new Map<string, { kind: "agent" | "job"; status: TspTrayStatus }>();
+	for (const item of model.items.peek()) {
+		if (item.item === "agent") known.set(item.ref, { kind: "agent", status: item.status });
+	}
+	for (const job of model.jobs.peek()) known.set(job.ref, { kind: "job", status: job.status });
 	return {
 		status: id => known.get(id)?.status,
-		marks: text => fleetMarks(text, known),
-		openThread: () => {},
+		marks: (text, taken) => fleetMarks(text, known, taken),
+		openMention: () => {},
+		job: () => undefined,
 		thread: (id): AgentThread | undefined => {
 			if (!open.has(id)) return undefined;
 			const item = model.items.peek().find(candidate => candidate.ref === id);
@@ -506,6 +574,33 @@ function assistant(model: TrayModel, text: string): JSXNode {
 	});
 }
 
+/**
+ * The activity line while main waits on its jobs, and under it the job lines: the scenario's
+ * running jobs and one more, so two lines show and the third is counted. `idle` ends the turn: the
+ * working row leaves and the lines stand alone.
+ */
+function waitingDock(): { readonly dock: () => JSXNode; readonly idle: () => void } {
+	const status = new StatusHudModel();
+	status.row.set({
+		kind: "working",
+		spec: { label: "Wait for the build and the lint", startedAt: NOW - 38_000, interruptKey: "escape" },
+	});
+	const running = JOBS.filter(job => !job.end).map(job => jobAt(job, NOW));
+	const lint: AsyncJob = {
+		...jobAt({ id: "bg_9", label: "Lint the stylesheets", command: "just lint", start: 9.6, output: "" }, NOW),
+		queued: true,
+	};
+	const jobs = new JobLinesModel(() => (status.current()?.kind === "working" ? "working" : "none"));
+	jobs.lines.set(jobLines([...running, lint], () => undefined));
+	return {
+		dock: () => [
+			jsx(StatusHud, { key: "status", model: status, now: () => NOW }),
+			jsx(JobLines, { key: "jobs", model: jobs, now: () => NOW }),
+		],
+		idle: () => status.row.set(undefined),
+	};
+}
+
 /** One logged message, as Tern's fixtures record them. */
 interface Line {
 	readonly t: number;
@@ -570,9 +665,21 @@ async function record(fixture: Fixture, steps: readonly (() => void)[] = []): Pr
 	return lines;
 }
 
-/** The theme message omp's sessions open with (Tern colors the document by it). */
-function themeLine(): Line | undefined {
-	const source = "/work/stencil/crates/tern/goldens/fixtures/omp-tray.jsonl";
+/** `lines` and one more frame: the keyboard in the tray (⌘.), its first card ringed. */
+function focusTray(lines: readonly Line[]): Line[] {
+	const last = lines.findLast(line => line.verb === "f")?.body as TspFrame | undefined;
+	if (!last) throw new Error("no frame to focus the tray after");
+	const s = last.s + 1;
+	return [
+		...lines,
+		{ t: NOW, dir: "out", verb: "f", body: { sf: last.sf, s, ops: [["set", "dock/0", { focus: 1 }]] } },
+		{ t: NOW, dir: "in", verb: "e", params: {}, body: { ev: "ack", sf: last.sf, s } },
+	];
+}
+
+/** The theme message omp's sessions open with (Tern colors the document by it), from `omp-tray.jsonl` in `dir`. */
+function themeLine(dir: string): Line | undefined {
+	const source = path.join(dir, "omp-tray.jsonl");
 	if (!fs.existsSync(source)) return undefined;
 	for (const raw of fs.readFileSync(source, "utf8").split("\n")) {
 		if (!raw.trim()) continue;
@@ -583,7 +690,7 @@ function themeLine(): Line | undefined {
 }
 
 function write(dir: string, name: string, lines: readonly Line[]): string {
-	const theme = themeLine();
+	const theme = themeLine(dir);
 	const out = theme
 		? [lines[0]!, { ...theme, body: { ...(theme.body as object), sf: "s:1" } }, ...lines.slice(1)]
 		: lines;
@@ -596,11 +703,15 @@ async function main(): Promise<void> {
 	const dir = process.argv[2] ?? "/tmp/fleet/fixtures";
 	fs.mkdirSync(dir, { recursive: true });
 	const written: string[] = [];
-	written.push(write(dir, "fleet-glance", await record(scenario())));
+	written.push(write(dir, "fleet-glance", focusTray(await record(scenario()))));
 	const tape = scenario();
 	written.push(write(dir, "fleet-tape", await record(tape, [() => tape.feed.act("fleet.tape", "on")])));
 	written.push(
-		write(dir, "fleet-thread", await record(scenario(model => taskCard(model, new Set(["UxPhone", "UxDialogs"]))))),
+		write(
+			dir,
+			"fleet-thread-omp",
+			await record(scenario(model => taskCard(model, new Set(["UxPhone", "UxDialogs"])))),
+		),
 	);
 	written.push(write(dir, "fleet-mention", await record(scenario(model => assistant(model, MENTION)))));
 	written.push(
@@ -611,7 +722,6 @@ async function main(): Promise<void> {
 				scenario(() => [
 					jsx(FleetReceipt, {
 						details: {
-							fleetId: "receipt:UxCharts:1",
 							ref: "UxCharts",
 							kind: "agent",
 							name: "UxCharts",
@@ -625,7 +735,6 @@ async function main(): Promise<void> {
 					}),
 					jsx(FleetReceipt, {
 						details: {
-							fleetId: "receipt:UxSettings:2",
 							ref: "UxSettings",
 							kind: "agent",
 							name: "UxSettings",
@@ -637,6 +746,37 @@ async function main(): Promise<void> {
 							summary: "Added Files & Editor settings page; 14/14 prefs tests pass.",
 						},
 					}),
+					// Two commands finishing together: one delivery, its receipts one list.
+					jsx(AsyncResult, {
+						message: {
+							customType: "async-result",
+							content: "",
+							details: {
+								jobs: [
+									{
+										jobId: "bg_2",
+										type: "bash",
+										status: "completed",
+										label: "cargo nextest run -p stencil-surface stylesheets_parse",
+										intent: "Does the stylesheet parse test pass with the new rules?",
+										durationMs: 2 * MIN + 55_000,
+									},
+									{
+										jobId: "bg_4",
+										type: "bash",
+										status: "failed",
+										label: "just check-windows",
+										intent: "Windows clippy",
+										exitCode: 101,
+										durationMs: 6 * MIN + 12_000,
+										meta: { artifactError: "write" },
+									},
+								],
+							},
+						},
+						expanded: false,
+						visible: true,
+					}),
 				]),
 			),
 		),
@@ -646,8 +786,10 @@ async function main(): Promise<void> {
 		id === "UxDialogs" ? { status: "running", doing: "running · Edit prefs.css" } : undefined,
 	);
 	// As the live composer: the leading mention is a chip.
-	composer.setAtomizer(mentionChipAtomizer({ localAgentLabel: id => id }));
-	composer.setCollapsedText("agent://UxDialogs tighten the footer gap to 8px");
+	composer.setRichText([
+		{ type: "mention", url: "agent://UxDialogs", category: "chat", label: "UxDialogs", agent: "UxDialogs" },
+		" tighten the footer gap to 8px",
+	]);
 	written.push(
 		write(
 			dir,
@@ -656,13 +798,15 @@ async function main(): Promise<void> {
 				scenario(
 					() =>
 						jsx(FleetSent, {
-							details: { fleetId: "sent:1", ref: "UxDialogs", text: "use the 260px alert width from the audit" },
+							details: { ref: "UxDialogs", text: "use the 260px alert width from the audit" },
 						}),
 					() => composer.node,
 				),
 			),
 		),
 	);
+	const waiting = waitingDock();
+	written.push(write(dir, "fleet-jobs", await record(scenario(undefined, waiting.dock), [waiting.idle])));
 	for (const file of written) console.log(file);
 }
 

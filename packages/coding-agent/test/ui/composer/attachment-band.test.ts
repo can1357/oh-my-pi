@@ -36,7 +36,7 @@ const blobBase64 = (blob: unknown) => Buffer.from(getBlob(String(blob))?.bytes ?
 function attached(annotate?: () => boolean) {
 	const composer = new Composer();
 	const original: DraftImage = { type: "image", data: PNG_1PX, mimeType: "image/png" };
-	composer.insertAtom(composer.chipLabel("image", 1), "[Image #1, 640x480]", { kind: "image", image: original });
+	composer.attachImage(original, { size: { w: 640, h: 480 } });
 	const band: JSXNode = ComposerChips({ composer, annotate });
 	if (!isUiNode(band)) throw new Error("the band is one node");
 	const env = staticEnvironment(currentTheme());
@@ -70,7 +70,7 @@ describe("attachment band", () => {
 			const { composer, env, card } = attached();
 			const [picture, caption] = card()?.c ?? [];
 			expect(card()?.c?.map(child => child.k)).toEqual(["image", "text"]);
-			expect(picture?.p).toMatchObject({ w: 640, h: 480, alt: composer.chipLabel("image", 1) });
+			expect(picture?.p).toMatchObject({ w: 640, h: 480, alt: composer.chips()[0]?.label });
 			expect(caption?.p).toMatchObject({ spans: [{ t: "640x480" }] });
 			expect(card()?.p?.kind).toBe("image");
 			expect(card()?.p).not.toHaveProperty("expansion");
@@ -80,13 +80,22 @@ describe("attachment band", () => {
 			// The bytes are registered, and the token in the draft names the same blob (copying it copies the image).
 			expect(blobBase64(picture?.p?.blob)).toBe(PNG_1PX);
 			const field = nodes(describeTree(composer.node, env) as NativeNode).find(node => node.k === "editor");
-			expect(field?.p?.decor).toEqual([expect.objectContaining({ blob: String(picture?.p?.blob) })]);
+			expect(field?.p?.decor).toEqual([
+				expect.objectContaining({
+					from: 0,
+					to: composer.chips()[0]!.to,
+					atom: true,
+					richAtom: { type: "image", n: 1, dims: { w: 640, h: 480 } },
+					plain: "",
+					blob: String(picture?.p?.blob),
+				}),
+			]);
 			dispose();
 		}));
 
 	test("the card draws the picture between its borders as cells of text, and the chip glyph where the terminal has none", () =>
 		createRoot(dispose => {
-			const { composer, band } = attached();
+			const { band } = attached();
 			const caps = signal<TerminalCapabilities>({
 				truecolor: true,
 				colors: 16_777_216,
@@ -98,16 +107,19 @@ describe("attachment band", () => {
 				background: null,
 				dark: true,
 				cell: { w: 10, h: 20 },
+				cellAspect: null,
 				multiplexer: null,
 				textSizing: false,
 				tsp: false,
 				emoji: CONSERVATIVE_EMOJI,
 				styledUnderlines: false,
+				italics: true,
+				glyphs: false,
 			});
 			const placeholders = signal(false);
 			const images = new TerminalImages({ capabilities: caps, placeholders });
 			const env = staticEnvironment(currentTheme(), { images: driverImages(images, caps) });
-			const glyph = composer.chipLabel("image", 1).split(" ")[0]!;
+			const glyph = currentTheme().symbols.symbol("chip.image");
 			/** The four rows between the card's top and bottom borders. */
 			const interior = (): string[] => paintNode(env, band, 40).rows.slice(1, 5);
 
@@ -128,11 +140,13 @@ describe("attachment band", () => {
 		createRoot(dispose => {
 			const composer = new Composer();
 			const pasted = "one\ntwo\nthree\nfour\nfive\nsix";
-			composer.insertAtom(composer.chipLabel("paste", 1), pasted, { kind: "paste" });
+			composer.insertTextAttachment(pasted);
 			const band: JSXNode = ComposerChips({ composer });
 			if (!isUiNode(band)) throw new Error("the band is one node");
 			const [card] = (describeTree(band, staticEnvironment(currentTheme())) as NativeNode).c ?? [];
-			expect(card?.p).toMatchObject({ kind: "paste", expansion: pasted });
+			expect(card?.p?.kind).toBe("paste");
+			expect(card?.c?.[0]?.p?.spans).toEqual([{ s: "muted", t: "one\ntwo\nthree\nfour" }]);
+			expect(submitted(composer)?.text).toBe(`${pasted} `);
 			dispose();
 		}));
 });
@@ -148,11 +162,9 @@ describe("annotating an image chip", () => {
 			expect(card()?.c?.[0]?.p).toMatchObject({ actions: { click: "annotate" }, title: "Annotate" });
 			change({ type: "change", key: "", value: { ...value, data: ANNOTATED } });
 
-			const marker = `[Image #1, ${value.w}x${value.h}]`;
+			const marker = `<IMG id="1" size="${value.w}x${value.h}"/>`;
 			const annotated = { data: ANNOTATED, mimeType: value.mime };
-			expect(composer.chips().map(chip => [chip.label, chip.expansion])).toEqual([
-				[composer.chipLabel("image", 1), marker],
-			]);
+			expect(composer.richText()[0]).toMatchObject({ type: "image", n: 1, dims: { w: value.w, h: value.h } });
 			const [picture, caption] = card()?.c ?? [];
 			expect(blobBase64(picture?.p?.blob)).toBe(ANNOTATED);
 			expect(picture?.p).toMatchObject({ w: value.w, h: value.h, actions: { click: "annotate" } });

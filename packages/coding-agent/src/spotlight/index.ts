@@ -25,7 +25,7 @@ import {
 import { formatOutputNotice, type OutputMeta } from "../tools/output-meta-format";
 import { isRecord, logger } from "@oh-my-pi/pi-utils";
 import type { ToolSession } from "../tools";
-import { buildCallContext, callSummary } from "./context";
+import { buildCallContext, callCommand, callSummary } from "./context";
 import { RecordingScorer, SCORE_FREE_SCORER } from "./scorer";
 import { SpotlightExperiment } from "./session";
 import { countTokens, noteCall, type ShapedBlock, shapeBlock, syncSeen, traceUnchanged } from "./shape";
@@ -183,7 +183,7 @@ export async function shapeToolBlocks(
 		// What counts as seen is what is in the model's context now, whatever left it since the last result.
 		const context = session.getContextMessages?.();
 		if (context) syncSeen(state, context);
-		noteCall(state, ctx, call.tool, call.command ?? "", toolCallId);
+		const cuts = noteCall(state, ctx, call.tool, call.command ?? "", toolCallId);
 		const shapedBlocks: ShapedBlock[] = [];
 		for (const [i, block] of blocks.entries()) {
 			const tokens = plainTokens[i];
@@ -193,6 +193,7 @@ export async function shapeToolBlocks(
 					ctx,
 					coins.scoreFree ? SCORE_FREE_SCORER : scorer,
 					state,
+					cuts,
 					experiment.sink,
 					signal,
 					coins.holdout,
@@ -321,7 +322,7 @@ async function originalOf(
 			...(trace.rank ? { rank: trace.rank } : {}),
 			...(read && !read.selected ? { wholeFile: true as const } : {}),
 		});
-		heat += encodeHeat(trace.scores).padEnd(lines, "-");
+		heat += encodeHeat(trace.scores, SPOTLIGHT_VIEW_LINES).padEnd(lines, "-");
 		kept.push(...trace.kept);
 		why.push(...trace.why);
 		at += lines;
@@ -523,7 +524,14 @@ export async function shapeCalledTool(session: ToolSession, call: CalledToolResu
 		const shaped = await shapeToolText(
 			session,
 			toolCallId,
-			{ tool, text, plain, command: source, source, ...(path !== undefined ? { path } : {}) },
+			{
+				tool,
+				text,
+				plain,
+				command: callCommand(tool, call.args) ?? source,
+				source,
+				...(path !== undefined ? { path } : {}),
+			},
 			call.signal,
 		);
 		if (shaped.text === text) {
