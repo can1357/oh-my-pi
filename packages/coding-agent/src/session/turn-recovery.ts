@@ -22,6 +22,7 @@ import type {
 } from "@oh-my-pi/pi-ai";
 import { calculateRateLimitBackoffMs, isBillingCapUsageLimit, parseRateLimitReason } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
+import { failedRequestCredential } from "@oh-my-pi/pi-ai/auth/request-provenance";
 import { shouldDropTruncatedThinkingOnlyAssistant } from "@oh-my-pi/pi-ai/providers/transform-messages";
 import { extractProviderRetryHint } from "@oh-my-pi/pi-ai/utils/retry-after";
 import { resolveCatalogPolicy } from "@oh-my-pi/pi-catalog/compat/catalog-policy";
@@ -1039,6 +1040,7 @@ export class TurnRecovery {
 							modelScoped: AIError.isModelScopedLimit(message),
 							baseUrl: activeModel.baseUrl,
 							modelId: activeModel.id,
+							...failedRequestCredential(message),
 							signal: bookkeepingTimeout,
 						},
 					);
@@ -3418,6 +3420,8 @@ export class TurnRecovery {
 						error: message.errorClassificationMessage ?? errorMessage,
 						modelId: currentModel.id,
 						baseUrl: currentModel.baseUrl,
+						// A models.yml key list blocks the entry that served this request.
+						configEntryId: failedRequestCredential(message).configEntryId,
 						signal: rotateAbortController.signal,
 						waitForSibling: rotationsRemaining > 0,
 					},

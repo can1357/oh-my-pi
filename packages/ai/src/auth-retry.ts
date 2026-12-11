@@ -56,6 +56,11 @@ export interface ResolvedApiKey {
 	/** Durable row id of the credential that supplied this bearer, when known. */
 	credentialId?: number;
 	/**
+	 * Non-secret id of the config-list entry that supplied this bearer: a hash of the entry
+	 * text, never the text itself, which may be a literal key. Not set with `credentialId`.
+	 */
+	configEntryId?: string;
+	/**
 	 * The OAuth access token behind this bearer, when the bearer came from a
 	 * stored OAuth credential. A provider whose API key wraps the token in a
 	 * structured document makes the two differ, so a 401 recovery names this

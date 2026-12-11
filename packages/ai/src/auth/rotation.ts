@@ -390,6 +390,12 @@ export class RateLimits implements LimitsApi {
 		options?: MarkUsageLimitOptions,
 	): Promise<UsageLimitMarkResult> {
 		await this.#deps.pool.adoptExternalChanges();
+		// A models.yml key list blocks the entry that served the failed request.
+		if (options?.credentialId === undefined) {
+			const requestedBlockedUntilMs = Date.now() + (options?.retryAfterMs ?? DEFAULT_BLOCK_MS);
+			const configMark = await this.#deps.overrides.blockConfigEntry(provider, options, requestedBlockedUntilMs);
+			if (configMark) return { ...configMark, requestedBlockedUntilMs };
+		}
 		const sessionCredential = await this.#resolveCredentialTarget(provider, sessionId, {
 			credentialId: options?.credentialId,
 			apiKey: options?.apiKey,
@@ -600,7 +606,23 @@ export class RateLimits implements LimitsApi {
 		if (AIError.isMismatchedModelEntitlementDenial(error, provider, options?.modelId)) return { switched: false };
 		const modelPolicy = AIError.isModelEntitlementDenial(error, provider, options?.modelId);
 		const accountPolicy = modelPolicy || AIError.isAccountPolicyError(error);
-		if (!accountPolicy && (AIError.isUsageLimit(error) || isUsageLimitOutcome(status, message))) {
+		const usageLimit = !accountPolicy && (AIError.isUsageLimit(error) || isUsageLimitOutcome(status, message));
+		// A models.yml key list moves to its next entry on an auth failure or an
+		// account-policy denial. A usage limit reaches the same block through
+		// `markReached` below, which carries the provider's reset hint.
+		if (!usageLimit && options?.credentialId === undefined) {
+			const configMark = await this.#deps.overrides.blockConfigEntry(
+				provider,
+				options,
+				Date.now() + DEFAULT_BLOCK_MS,
+			);
+			if (configMark) {
+				return accountPolicy
+					? awaitSiblingUnblock(configMark, options?.signal, options?.waitForSibling)
+					: { switched: configMark.switched };
+			}
+		}
+		if (usageLimit) {
 			// Thread the provider-specified reset window (e.g. Devin "Your limit
 			// will reset in 13 minutes") into the block duration so the credential
 			// is not reselected and hammered while the cap remains active.
@@ -613,6 +635,7 @@ export class RateLimits implements LimitsApi {
 				modelId: options?.modelId,
 				apiKey: options?.apiKey,
 				credentialId: options?.credentialId,
+				configEntryId: options?.configEntryId,
 				signal: options?.signal,
 			});
 			return awaitSiblingUnblock(mark, options?.signal, options?.waitForSibling);
