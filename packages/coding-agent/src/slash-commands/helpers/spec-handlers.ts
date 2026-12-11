@@ -24,9 +24,9 @@ export function clearThen(action: TuiAction): TuiHandler {
 	};
 }
 
-type Reply = string | { error: string } | undefined;
+type Reply = string | { result: string } | { error: string } | undefined;
 
-/** A success message, an operation error, or `undefined` for invalid arguments. */
+/** A confirmation, a result that stays visible regardless of confirmation settings, an error, or `undefined` for invalid arguments. */
 export type CommandReply = (
 	args: string,
 	session: AgentSession,
@@ -46,13 +46,15 @@ export function replyHandlers(
 	return {
 		handle: async (command, runtime) => {
 			const message = await reply(command.args, runtime.session, runtime.settings, false);
-			if (typeof message !== "string") return usage(message?.error ?? usageText, runtime);
-			await runtime.output(message, ...status);
+			if (typeof message === "string") await runtime.output(message, ...status);
+			else if (message && "result" in message) await runtime.output(message.result);
+			else return usage(message?.error ?? usageText, runtime);
 		},
 		handleTui: thenClear(async (ctx, command) => {
 			const message = await reply(command.args, ctx.session, ctx.settings, true);
 			ctx.statusLine.refresh();
 			if (typeof message === "string") ctx.showStatus(message, ...status);
+			else if (message && "result" in message) ctx.showStatus(message.result);
 			else ctx.showWarning(message?.error ?? usageText);
 		}),
 	};

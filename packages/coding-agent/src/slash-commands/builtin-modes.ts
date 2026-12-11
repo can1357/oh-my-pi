@@ -195,13 +195,16 @@ function speedToggle(name: "fast" | "ultrafast", description: string): SlashComm
 				const applied = ultra
 					? (!enable && !ultrafastEnabled) || session.setUltrafastMode(enable)
 					: session.setFastMode(enable);
+				const model = session.model;
 				if (!applied) {
-					const model = session.model;
 					let error = `${tier} is unavailable for ${model?.id ?? "the current model"}.`;
 					if (ultra && model && realizesServiceTierSetting("priority", model)) {
 						error += session.isFastModeActive() ? " Fast is already on." : " Use /fast on.";
 					}
 					return { error };
+				}
+				if (ultra && enable && model && session.effectiveServiceTier(model) === "priority") {
+					return { result: `Ultrafast is unavailable on ${model.id}; fell back to Fast.` };
 				}
 				return `${tier} mode ${enable ? "enabled" : "disabled"}.`;
 			},

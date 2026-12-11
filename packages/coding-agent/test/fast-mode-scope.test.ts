@@ -250,7 +250,7 @@ describe("/fast targets the current model's service-tier family", () => {
 		const session = createSession(codexModel(["priority"], "gpt-6.3-astra"));
 		const { result, outputs } = await runCommand(session, "/ultrafast");
 		expect(result).not.toMatchObject({ failed: true });
-		expect(outputs[0]).toBe("Ultrafast mode enabled.");
+		expect(outputs[0]).toContain("fell back to Fast");
 		// The family keeps the stronger selection; the request carries the Fast fallback.
 		expect(session.serviceTierByFamily).toEqual({ openai: "ultrafast" });
 		expect(session.isFastModeActive()).toBe(true);
@@ -259,6 +259,7 @@ describe("/fast targets the current model's service-tier family", () => {
 
 		const legacy = await runCommand(session, "/fast ultra");
 		expect(legacy.result).not.toMatchObject({ failed: true });
+		expect(legacy.outputs[0]).toContain("fell back to Fast");
 		expect(session.serviceTierByFamily).toEqual({ openai: "ultrafast" });
 	});
 
@@ -275,7 +276,8 @@ describe("/fast targets the current model's service-tier family", () => {
 		const session = createSession(codexModel(["priority", "ultrafast"]));
 		await runCommand(session, "/fast");
 		expect(session.serviceTierByFamily).toEqual({ openai: "priority" });
-		await runCommand(session, "/ultrafast");
+		const ultra = await runCommand(session, "/ultrafast");
+		expect(ultra.outputs[0]).toMatch(/Ultrafast.*enabled/);
 		expect(session.serviceTierByFamily).toEqual({ openai: "ultrafast" });
 		const { outputs } = await runCommand(session, "/session info");
 		expect(outputs[0]).toContain("Fast tier: Ultrafast");
