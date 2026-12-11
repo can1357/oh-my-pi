@@ -47,7 +47,7 @@ import {
 	stripFireworksDeepSeekThinkingToggle,
 } from "../src/provider-models/openai-compat";
 import { type OpenAICodexAccount, openaiCodexModelManagerOptions } from "../src/provider-models/special";
-import type { Api, Model, ModelSpec } from "../src/types";
+import { type Api, INPUT_MODALITIES, type InputModality, type Model, type ModelSpec } from "../src/types";
 import { cleanModelName } from "../src/utils";
 import { mergeCopilotApiHeaders } from "../src/wire/github-copilot";
 import {
@@ -320,6 +320,27 @@ function createGlobalModelsDevReferenceMap(modelsDevModels: readonly ModelSpec[]
 	return references;
 }
 
+function mergeCrossProviderInputCapabilities(
+	current: readonly InputModality[],
+	reference: readonly InputModality[],
+): InputModality[] {
+	if (current.length === 0) {
+		const fallback = INPUT_MODALITIES.filter(
+			modality => (modality === "text" || modality === "image") && reference.includes(modality),
+		);
+		return fallback.length > 0 ? fallback : ["text"];
+	}
+	// Preserve explicit non-text rows (e.g. audio-only STT endpoints) verbatim rather than
+	// inventing text/image capabilities from an unrelated provider's models.dev entry.
+	if (!current.includes("text")) {
+		return INPUT_MODALITIES.filter(modality => current.includes(modality));
+	}
+	const merged = new Set<InputModality>(current);
+	if (reference.includes("image")) {
+		merged.add("image");
+	}
+	return INPUT_MODALITIES.filter(modality => merged.has(modality));
+}
 export function applyGlobalModelsDevFallback(
 	models: readonly ModelSpec[],
 	modelsDevModels: readonly ModelSpec[],
@@ -362,7 +383,7 @@ export function applyGlobalModelsDevFallback(
 			...model,
 			name: reference.name,
 			reasoning: reference.reasoning,
-			input: reference.input,
+			input: mergeCrossProviderInputCapabilities(model.input, reference.input),
 			// Fill unknown endpoint limits from same-id stencil.so references, but keep
 			// provider-specific values when discovery returned them explicitly.
 			contextWindow: model.contextWindow ?? reference.contextWindow,
@@ -720,15 +741,6 @@ async function generateModels(selectedProvider?: string) {
 		}
 	}
 
-	// Sort providers alphabetically and models within each provider by ID
-	const sortObj = <V>(o: Record<string, V>): Record<string, V> => {
-		return Object.fromEntries(
-			Object.entries(o)
-				.sort(([a], [b]) => a.localeCompare(b))
-				.map(([id, model]) => [id, model]),
-		);
-	};
-
 	const modelSpecs: Record<string, Record<string, ModelSpec>> = sortObj(providers);
 	// Validated against the generated rows, not a descriptor list, so every
 	// source kind (descriptor, special discovery, models.dev, seed) is selectable
@@ -819,9 +831,45 @@ export function buildGeneratedModel(model: ModelSpec<Api>): Model<Api> {
 	return buildModel(spec);
 }
 
+function sortObj<V>(o: Record<string, V>): Record<string, V> {
+	return Object.fromEntries(
+		Object.entries(o)
+			.sort(([a], [b]) => a.localeCompare(b))
+			.map(([id, model]) => [id, model]),
+	);
+}
+
+async function rebakeModels(selectedProvider?: string): Promise<void> {
+	if (selectedProvider !== undefined && prevModelsJson[selectedProvider] === undefined) {
+		throw new Error(`No bundled catalog rows found for provider: ${selectedProvider}`);
+	}
+	const models: Record<string, Record<string, Model<Api>>> = selectedProvider === undefined
+		? {}
+		: { ...prevModelsJson };
+	let count = 0;
+	for (const [provider, providerModels] of Object.entries(prevModelsJson)) {
+		if (selectedProvider !== undefined && provider !== selectedProvider) continue;
+		models[provider] = Object.fromEntries(
+			Object.entries(sortObj(providerModels)).map(([id, model]) => {
+				count++;
+				return [id, buildGeneratedModel(toModelSpec(model))];
+			}),
+		);
+	}
+	await Bun.write(path.join(packageRoot, "src/models.json"), encodeModelCatalog(sortObj(models)));
+	console.log(`Rebaked ${count} models into src/models.json`);
+}
+
 if (import.meta.main) {
-	const { values } = parseArgs({ args: Bun.argv.slice(2), options: { provider: { type: "string" } } });
-	generateModels(values.provider).catch(error => {
+	const { values } = parseArgs({
+		args: Bun.argv.slice(2),
+		options: {
+			provider: { type: "string" },
+			rebake: { type: "boolean", default: false },
+		},
+	});
+	const run = values.rebake ? rebakeModels(values.provider) : generateModels(values.provider);
+	run.catch(error => {
 		console.error(error);
 		process.exitCode = 1;
 	});

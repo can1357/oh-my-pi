@@ -72,6 +72,8 @@ provider "opencode-go" {
 		thinking-mode "google-level"
 		thinking-efforts "low" "medium" "high"
 		thinking-requires-effort #true
+		// The Go proxy is not known to forward inline audio or video, so Argon stays text and image
+		// here even though the Gemini class declares both.
 		input-modalities "text" "image"
 		limits-patch {
 			context-window 1048576

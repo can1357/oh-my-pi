@@ -113,4 +113,27 @@ describe("Baseten provider discovery", () => {
 			}
 		});
 	});
+
+	test("preserves reported audio and video input modalities", async () => {
+		const { models } = await discover(
+			row("Qwen/Qwen3-Omni-30B-A3B", { input_modalities: ["text", "image", "audio", "video"] }),
+			row("Qwen/Qwen2.5-VL-72B-Instruct", { input_modalities: ["text", "image"] }),
+			row("audio-only-model", { input_modalities: ["text", "audio"] }),
+		);
+		expect(models?.find(m => m.id === "Qwen/Qwen3-Omni-30B-A3B")?.input).toEqual(["text", "image", "audio", "video"]);
+		expect(models?.find(m => m.id === "Qwen/Qwen2.5-VL-72B-Instruct")?.input).toEqual(["text", "image"]);
+		expect(models?.find(m => m.id === "audio-only-model")?.input).toEqual(["text", "audio"]);
+	});
+
+	test("lets a live input_modalities list narrow a bundled row of the same id", async () => {
+		await withTempDir(async dir => {
+			const fetch: FetchImpl = async () =>
+				Response.json({ data: [row("moonshotai/Kimi-K3", { input_modalities: ["text"] })] });
+			const resolved = await resolveProviderModels(
+				{ ...basetenModelManagerOptions({ apiKey, fetch }), cacheDbPath: path.join(dir, "models.db") },
+				"online",
+			);
+			expect(resolved.models.find(model => model.id === "moonshotai/Kimi-K3")?.input).toEqual(["text"]);
+		});
+	});
 });

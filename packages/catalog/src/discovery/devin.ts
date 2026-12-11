@@ -1,7 +1,7 @@
 import { logger, slugify } from "@oh-my-pi/pi-utils";
 import { collapseVariants, type EffortVariantFamily } from "../compat/collapse";
 import { Effort, STANDARD_EFFORTS } from "../effort";
-import type { DevinCompat, FetchImpl, ModelCost, ModelSpec } from "../types";
+import type { DevinCompat, FetchImpl, InputModality, ModelCost, ModelSpec } from "../types";
 import { discoveryFetch } from "../utils";
 import { DEVIN_DEFAULT_BASE_URL, devinDiscoveryMetadata } from "../wire/devin";
 import { decodeDevinUnaryMessage } from "../wire/devin-proto";
@@ -388,7 +388,7 @@ function devinModelSpec(
 	const features = config.modelInfo?.modelFeatures;
 	const supportsImages =
 		(features !== undefined ? features.supportsImages : config.supportsImages) && !DEVIN_IMAGE_BLIND_UIDS.has(uid);
-	const input: ("text" | "image")[] = supportsImages ? ["text", "image"] : ["text"];
+	const input: InputModality[] = supportsImages ? ["text", "image"] : ["text"];
 	const compat: DevinCompat = {};
 	if (isAssignModelRouter) compat.modelRouter = true;
 	if (features?.supportsParallelToolCalls === true) compat.supportsParallelToolCalls = true;

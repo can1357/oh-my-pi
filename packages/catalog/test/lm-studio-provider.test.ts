@@ -1,7 +1,9 @@
 import { describe, expect, test } from "bun:test";
+import * as path from "node:path";
+import { resolveProviderModels } from "@oh-my-pi/pi-catalog/model-manager";
 import { lmStudioModelManagerOptions } from "@oh-my-pi/pi-catalog/provider-models/openai-compat";
 import type { FetchImpl } from "@oh-my-pi/pi-catalog/types";
-import { discoverById, jsonFetch } from "./helpers/ucatalog2";
+import { discoverById, jsonFetch, withTempDir } from "./helpers/ucatalog2";
 
 const v1List = (...ids: string[]) => ({ data: ids.map(id => ({ id, object: "model" })) });
 
@@ -107,5 +109,29 @@ describe("lm studio local provider discovery", () => {
 		expect(catalogStartedBeforeAbort).toBe(true);
 		expect(nativeAborted).toBe(true);
 		expect(models.get("omlx-model")?.input).toEqual(["text"]);
+	});
+
+	test("a refresh drops cached media inputs when the same id now serves a text-only checkpoint", async () => {
+		let capabilities = ["vision", "audio", "video"];
+		const fetch: FetchImpl = async input => {
+			const url = String(input);
+			if (url.endsWith("/api/v0/models")) {
+				return Response.json({ data: [{ id: "local/omni", type: "llm", capabilities }] });
+			}
+			if (url.endsWith("/v1/models") && !url.includes("/api/")) return Response.json(v1List("local/omni"));
+			return Response.json({ models: [] });
+		};
+		await withTempDir(async dir => {
+			const resolve = async () =>
+				(
+					await resolveProviderModels(
+						{ ...lmStudioModelManagerOptions({ fetch }), cacheDbPath: path.join(dir, "models.db") },
+						"online",
+					)
+				).models.find(model => model.id === "local/omni")?.input;
+			expect(await resolve()).toEqual(["text", "image", "audio", "video"]);
+			capabilities = [];
+			expect(await resolve()).toEqual(["text"]);
+		});
 	});
 });

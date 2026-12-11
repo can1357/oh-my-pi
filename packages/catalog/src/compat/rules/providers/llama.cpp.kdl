@@ -14,6 +14,9 @@ provider "llama.cpp" {
 	supports-named-tool-choice #false
 	// Model load and prompt prefill stream nothing for minutes: no first-event deadline.
 	stream-first-event-timeout-ms 0
+	openai-audio-input-format "input-audio"
+	openai-audio-formats "wav" "mp3"
+	openai-video-input-format "input-video-raw"
 
 	class "qwen" {
 		// Responses cannot encode the template's thinking controls.
