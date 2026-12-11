@@ -7,9 +7,16 @@ import { isNameClaimedByAuthoredSkill } from "../extensibility/skills";
 import { isGlobalMemoryScopeAvailable } from "../memory-backend/global-scope";
 import { localBackend } from "../memory-backend/local-backend";
 import { cfgMemoryBackend } from "../memory-backend/settings";
+import { note as optmemNote } from "../optmem/store";
 import learnDescription from "../prompts/tools/learn.md" with { type: "text" };
 import type { ToolSession } from ".";
-import { hasRecallBackend, rememberToolFact, requireHindsight, requireMnemopi } from "./memory-tool-support";
+import {
+	hasRecallBackend,
+	optmemConfig,
+	rememberToolFact,
+	requireHindsight,
+	requireMnemopi,
+} from "./memory-tool-support";
 
 const lessonFields = {
 	memory: type("string").describe("the durable, self-contained lesson to remember (what, when, why)"),
@@ -126,6 +133,14 @@ export class LearnTool implements AgentTool<LearnSchema> {
 		const backend = cfgMemoryBackend.get(this.session.settings);
 		if (params.scope === "global" && backend !== "mnemopi" && backend !== "hindsight") {
 			throw new Error(`Global memory scope is not available with the ${backend} memory backend.`);
+		}
+		if (backend === "optmem") {
+			try {
+				const saved = optmemNote(optmemConfig(this.session), params.memory);
+				return `Lesson stored as #${saved.id}${saved.next ? `\n\n${saved.next}` : ""}`;
+			} catch (error) {
+				throw new Error(`OptMem did not store the lesson: ${errorMessage(error)}`, { cause: error });
+			}
 		}
 		if (backend === "mnemopi") {
 			const state = requireMnemopi(this.session);

@@ -14,7 +14,7 @@ import { releaseSharpshooterSession } from "../sharpshooter/backend";
 import { cfgMemoryBackend } from "../memory-backend/settings";
 
 /** Id prefixes of the memory backends' own settings; their live edits reconfigure the active backend. */
-const MEMORY_BACKEND_SETTING_PREFIXES: readonly string[] = ["hindsight.", "mnemopi.", "sharpshooter."];
+const MEMORY_BACKEND_SETTING_PREFIXES: readonly string[] = ["hindsight.", "mnemopi.", "sharpshooter.", "optmem."];
 
 let memorySettings: Derived<Record<string, unknown>> | undefined;
 

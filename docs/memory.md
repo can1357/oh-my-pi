@@ -1,6 +1,6 @@
 # Autonomous Memory
 
-omp supports five memory modes. Memory is disabled by default; select one backend via `/settings` or `config.yml`:
+omp supports six memory modes. Memory is disabled by default; select one backend via `/settings` or `config.yml`:
 
 | `memory.backend` | Storage and behavior                                                                               | Guide                                                   |
 | ---------------- | -------------------------------------------------------------------------------------------------- | ------------------------------------------------------- |
@@ -9,6 +9,7 @@ omp supports five memory modes. Memory is disabled by default; select one backen
 | `hindsight`      | Remote, bank-scoped Hindsight memory                                                               | [Hindsight](#hindsight-remote-backend)                  |
 | `mnemopi`        | Local Mnemopi SQLite memory                                                                        | [Mnemopi memory backend](./mnemosyne-memory-backend.md) |
 | `sharpshooter`   | Friction-gated project decision files (architecture/product/style), consolidated in the background | [Sharpshooter](#sharpshooter-backend)                   |
+| `optmem`         | Append-only permanent memory with a rebuildable binary summary tree                                | [OptMem backend](./memory-optmem.md)                    |
 
 Enable the local summary pipeline:
 
@@ -194,9 +195,37 @@ sharpshooter:
 | `sharpshooter.intervalMinutes`     | `5`     | Minimum minutes between consolidation runs                                                                                                                                                                                                                                         |
 | `sharpshooter.injectionTokenLimit` | `15000` | Approximate token cap for the decision files injected into the system prompt                                                                                                                                                                                                       |
 
+## OptMem backend
+
+OptMem is one global, append-only identity per agent directory. The raw log is the only source of truth; one-line summaries are a rebuildable cache. There is no background work: compressions arrive one at a time in `retain` or `memory_compress` output.
+
+```yaml
+memory:
+   backend: optmem
+optmem:
+   dir: ~/.omp/agent/memories/optmem
+   wakeLines: 96
+   entryBytes: 280
+```
+
+The first prompt of a main session gets the memory tree: recent memories verbatim, older ones as summaries, within `optmem.wakeLines`. Resuming a session resends the recorded block instead of waking from a changed store, so the provider prompt cache stays stable. `/memory wake` is not a command: the agent calls `memory_wake` when it needs the current tree.
+
+| Tool              | Effect                                                        |
+| ----------------- | ------------------------------------------------------------- |
+| `retain`          | Append one or more durable one-line memories                  |
+| `recall`          | Search every memory; regex, or literal if it does not compile |
+| `memory_wake`     | Re-read the tree, or continue a paged snapshot                |
+| `memory_zoom`     | Open a summary node into its two halves                       |
+| `memory_compress` | Settle the pending compression, in order                      |
+| `memory_forget`   | Drop a bad summary; the log is untouched                      |
+
+Subagents are inert: they neither recall nor write. `/memory clear` removes the log, tree, and lock but keeps the store directory. See [memory-optmem.md](./memory-optmem.md) for storage layout and design notes.
+
 ## Key files
 
 - `packages/coding-agent/src/memories/index.ts` — pipeline orchestration, injection, clear/enqueue entry points (the `/memory` command routes here via `packages/coding-agent/src/memory-backend/local-backend.ts`)
 - `packages/coding-agent/src/memories/storage.ts` — SQLite-backed job queue and thread registry
 - `packages/coding-agent/src/prompts/memories/` — memory prompt templates
 - `packages/coding-agent/src/internal-urls/memory-protocol.ts` — `memory://` URL handler
+- `packages/coding-agent/src/optmem/` — OptMem backend, store, session wake state, settings
+- `packages/coding-agent/src/tools/memory-{wake,zoom,compress,forget}.ts` — OptMem admin tools

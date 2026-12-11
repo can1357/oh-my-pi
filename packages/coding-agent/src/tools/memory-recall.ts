@@ -5,7 +5,8 @@ import { formatCurrentTime, formatMemories } from "../hindsight/content";
 import recallDescription from "../prompts/tools/recall.md" with { type: "text" };
 import type { ToolSession } from ".";
 import { cfgMemoryBackend } from "../memory-backend/settings";
-import { hasRecallBackend, logFailure, requireHindsight, requireMnemopi } from "./memory-tool-support";
+import { recall as recallOptmem } from "../optmem/store";
+import { hasRecallBackend, logFailure, optmemConfig, requireHindsight, requireMnemopi } from "./memory-tool-support";
 
 const memoryRecallSchema = type({
 	query: type("string").describe("natural language search query"),
@@ -18,7 +19,9 @@ export class MemoryRecallTool implements AgentTool<typeof memoryRecallSchema> {
 	readonly approval = "read" as const;
 	readonly label = "Recall";
 	get description(): string {
-		return prompt.render(recallDescription);
+		return prompt.render(recallDescription, {
+			optmem: cfgMemoryBackend.get(this.session.settings) === "optmem",
+		});
 	}
 	readonly parameters = memoryRecallSchema;
 	readonly strict = true;
@@ -43,6 +46,12 @@ export class MemoryRecallTool implements AgentTool<typeof memoryRecallSchema> {
 
 	/** The backend's matches, formatted; `undefined` when nothing matched. */
 	#recall(query: string): Promise<{ count: number; formatted: string } | undefined> {
+		if (cfgMemoryBackend.get(this.session.settings) === "optmem") {
+			const found = recallOptmem(optmemConfig(this.session), query);
+			if (found.total === 0) return Promise.resolve(undefined);
+			const formatted = found.entries.map(entry => `#${entry.id} ${entry.date} ${entry.text}`).join("\n");
+			return Promise.resolve({ count: found.total, formatted });
+		}
 		if (cfgMemoryBackend.get(this.session.settings) === "mnemopi") {
 			const state = requireMnemopi(this.session);
 			return logFailure("recall", { backend: "mnemopi", bank: state.config.bank }, async () => {
