@@ -14,6 +14,7 @@
 - Default Anthropic requests finish loading their transport before final admission, so a state change during loading cannot send a stale request ([#22228](https://github.com/can1357/oh-my-pi/pull/22228) by [@sjawhar](https://github.com/sjawhar))
 - Outbound Responses and Codex WebSocket frame observers run only after successful socket handoff; synchronous send failures produce no outbound event ([#22228](https://github.com/can1357/oh-my-pi/pull/22228) by [@sjawhar](https://github.com/sjawhar))
 - Nested requests preserve the original refusal, including string and `undefined` values, instead of replacing it with cancellation; retained transport observers no longer receive cancellation as a dispatch refusal ([#22228](https://github.com/can1357/oh-my-pi/pull/22228) by [@sjawhar](https://github.com/sjawhar))
+- Refusal observers that throw unprintable values no longer replace the request's refusal or prevent later owners from being notified ([#22228](https://github.com/can1357/oh-my-pi/pull/22228) by [@sjawhar](https://github.com/sjawhar))
 - On macOS, resuming, forking, rewinding, or running `/btw` on an Antigravity CLI conversation whose `agy` process has exited now restores the saved conversation instead of replaying the whole transcript, which failed outright once the transcript passed the replay size limit ([#22434](https://github.com/can1357/oh-my-pi/pull/22434) by [@wolfiesch](https://github.com/wolfiesch))
 
 ## [19.4.10] - 2026-12-09

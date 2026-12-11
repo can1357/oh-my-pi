@@ -16,6 +16,7 @@
 - A refused request keeps its original refusal through delayed provider results, approvals, result transforms and cleanup failures, starts no later tool or subagent work, and preserves tool results completed before the refusal ([#22228](https://github.com/can1357/oh-my-pi/pull/22228) by [@sjawhar](https://github.com/sjawhar))
 - Bedrock Mantle compaction checks admission after credential resolution and signing, once per inference attempt and not for credential traffic ([#22228](https://github.com/can1357/oh-my-pi/pull/22228) by [@sjawhar](https://github.com/sjawhar))
 - Input a dequeue hook refuses stays queued for later explicit input even if it was not claimed yet; cancellation after the refusal cannot release it for automatic delivery ([#22228](https://github.com/can1357/oh-my-pi/pull/22228) by [@sjawhar](https://github.com/sjawhar))
+- Interrupting a paused `wait` tool no longer hangs the agent; a request refused while paused still cannot start the tool ([#22228](https://github.com/can1357/oh-my-pi/pull/22228) by [@sjawhar](https://github.com/sjawhar))
 
 ## [19.4.10] - 2026-12-09
 

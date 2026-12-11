@@ -41,7 +41,7 @@ This is not context-overflow or payload-rejection handling and does not establis
 
 - assistant `stopReason === "error"`
 - message is **not** context overflow
-- not a usage-preflight block, the specially handled full-replay Responses body-read timeout, or an Anthropic HTTP 400 rejecting mutation of latest-assistant thinking
+- not a terminal admission refusal (`stopReason === "error"` and `errorDispatchRefused === true`, as checked by `TurnRecovery.isTerminalRefusal`), the specially handled full-replay Responses body-read timeout, or an Anthropic HTTP 400 rejecting mutation of latest-assistant thinking
 - one of:
    - the stop is a classifier refusal (`stopDetails.type` is `"refusal"` or `"sensitive"`)
    - the error is an account-scoped policy denial eligible for credential rotation
@@ -69,6 +69,8 @@ The normalized classifier recognizes the transient categories above from structu
 Beyond `isRetryableError(...)`, empty generic aborts may enter the same retry engine when no user, dispose, or streaming-edit-guard abort is in progress. An interrupted turn whose tool calls already have matching results can also be continued safely: the failed assistant/tool-result sequence is preserved so completed side effects are not replayed. Resolved stream stalls and HTTP/2 stream resets (`NGHTTP2_INTERNAL_ERROR`, `NGHTTP2_REFUSED_STREAM`, `HTTP2StreamReset`) use the same preserve-and-continue path. Cursor idle-stall recovery continues after every emitted tool call has a result; the Connect stream is already closed by the idle abort. An HTTP/2 RST is the same: the stream is already dead. A text-only turn (no tool calls) that fails mid-stream after its reply text rendered cannot be replayed without duplicating that text, so it keeps the partial turn and continues with a developer reminder (`stream-stall-continue.md`) to resume where it stopped, up to 3 attempts per prompt while auto-retry is enabled (`TurnRecovery.handleCommittedTextStreamStall`).
 
 Non-retryable hard errors may consult a configured fallback chain when switching models is the recovery; without a successful switch they do not back off and retry the same failing model. `retry.fallbackOn` narrows which errors consult a chain: `usage-limit` keeps every other error on the current model (retryable ones back off and retry until the budget runs out, hard errors surface), and `except-usage-limit` keeps usage limits off the chain. Fireworks Fast-to-base degradation is an intrinsic one-shot safety net and can run even when `retry.enabled` is false.
+
+A terminal admission refusal never retries, consults the hard-error fallback chain, or degrades Fireworks Fast to its base model. This covers memory, usage-preflight, queued-preparation and send-time refusals, including a refused live-steering frame; error text does not determine refusal status. A later explicit request is a new request.
 
 Malformed-function failures that cannot replay their committed text preserve the turn and append a corrective developer reminder, capped at three continuations per prompt. These terminal-stop continuations are separate from the standard retry lifecycle.
 
@@ -280,6 +282,7 @@ Error messages omit local HTTP request diagnostics. The agent buffers these live
 
 Retry stops and will not auto-continue when any of these occur:
 
+- the request ended with a terminal admission refusal (`TurnRecovery.isTerminalRefusal`), regardless of retry or fallback settings
 - `retry.enabled` is false (except intrinsic Fireworks Fast-to-base degradation and independent terminal-stop handling)
 - error is not retry-classified and no eligible hard-error model switch succeeds
 - error is context overflow (delegated to compaction path)

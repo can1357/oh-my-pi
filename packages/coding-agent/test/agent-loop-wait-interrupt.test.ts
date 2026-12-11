@@ -1,9 +1,10 @@
-import { afterEach, expect, it, vi } from "bun:test";
+import { afterEach, describe, expect, it, vi } from "bun:test";
 import { type } from "@oh-my-pi/omptype";
 import { agentLoop, agentPauseGate, type AgentTool, TOOL_INTERRUPT_ABORT_REASON } from "@oh-my-pi/pi-agent-core";
 import type { AgentLoopConfig, AgentToolContext } from "@oh-my-pi/pi-agent-core/types";
 import type { Message, ToolResultMessage, UserMessage } from "@oh-my-pi/pi-ai";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
+import { createDispatchRefusalRecord } from "@oh-my-pi/pi-ai/utils/transport-fetch";
 import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async/job-manager";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { applyToolProxy } from "@oh-my-pi/pi-coding-agent/extensibility/tool-proxy";
@@ -192,4 +193,49 @@ it.each(cancellations)("honors external cancellation of a %s wake %s %j", async 
 	expect(execute).not.toHaveBeenCalled();
 	expect(consumed).not.toHaveBeenCalled();
 	expect(manager.isJobResultConsumed(jobId)).toBe(false);
+});
+
+describe("refusal while a tool is paused", () => {
+	it("ends the park without resuming the gate or executing the wait", async () => {
+		const refusal = new Error("paused tool owner refused");
+		const lifetime = new AbortController();
+		const record = createDispatchRefusalRecord(() => lifetime.abort());
+		const runRefusal = Object.assign(record, { refusalSignal: lifetime.signal });
+		const execute = vi.fn(async () => ({ content: [] }));
+		const wait: AgentTool = { ...toolBase, name: "wait", interruptible: true, handlesToolInterrupt: true, execute };
+		const mock = createMockModel({
+			responses: [
+				() => {
+					agentPauseGate.pause();
+					return { content: [{ type: "toolCall", name: wait.name, arguments: {} }] };
+				},
+			],
+		});
+		let parked = false;
+		const stream = agentLoop(
+			[userMessage("Wait.")],
+			{ systemPrompt: ["Test"], messages: [], tools: [wait] },
+			{
+				model: mock.model,
+				convertToLlm: messages => messages as Message[],
+				runRefusal,
+				onPauseChange: paused => {
+					if (!paused) return;
+					parked = true;
+					runRefusal.refuse(refusal);
+				},
+			},
+			undefined,
+			mock.stream,
+		);
+		const outcome = await Array.fromAsync(stream).then(
+			() => ({ rejected: false, error: undefined }),
+			error => ({ rejected: true, error }),
+		);
+		expect(parked).toBe(true);
+		expect(agentPauseGate.paused).toBe(true);
+		expect(outcome).toEqual({ rejected: true, error: refusal });
+		expect(execute).not.toHaveBeenCalled();
+		expect(mock.calls).toHaveLength(1);
+	});
 });

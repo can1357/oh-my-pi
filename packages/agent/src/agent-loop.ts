@@ -3930,7 +3930,7 @@ async function executeToolCalls(
 		// engaged. Tools already executing are unaffected (pausing never aborts);
 		// a batch interrupted mid-pause unwinds via the signal checks below.
 		const pauseSignal = agentPauseGate.paused ? AbortSignal.any([record.signal, owner.signal]) : undefined;
-		while (agentPauseGate.paused && !isToolAborted(record)) {
+		while (pauseSignal && agentPauseGate.paused && !pauseSignal.aborted) {
 			refreshPauseState();
 			await agentPauseGate.waitUntilResumed(pauseSignal);
 		}

@@ -859,3 +859,67 @@ describe("default Anthropic transport", () => {
 		expect(outcome).toMatchObject({ message: "stub transport: no network" });
 	});
 });
+
+describe("unprintable refusal observer failures", () => {
+	const failures = [
+		["Error", new Error("observer failed")],
+		["null-prototype", Object.create(null) as object],
+		[
+			"throwing-toString",
+			{
+				toString(): string {
+					throw new Error("observer conversion failed");
+				},
+			},
+		],
+	] as const;
+
+	it.each(failures)("keeps direct admission's refusal when its observer throws %s", (_label, failure) => {
+		const refusal = new RangeError("direct admission refused");
+		const observed: unknown[] = [];
+		let outcome: unknown;
+		try {
+			admitDispatch(refusingAdmission(refusal).beforeDispatch, error => {
+				observed.push(error);
+				throw failure;
+			});
+		} catch (error) {
+			outcome = error;
+		}
+		expect(outcome).toBe(refusal);
+		expect(observed).toEqual([refusal]);
+	});
+
+	it.each(failures)(
+		"keeps a request-root refusal and notifies every later owner after an observer throws %s",
+		async (_label, failure) => {
+			const model = fixtureModel("unprintable-observer");
+			const refusal = new RangeError("request admission refused");
+			const send = mock(async () => chatSse());
+			const observed: unknown[][] = [[], [], []];
+			const throwing = transportFetch(model, send, refusingAdmission(refusal).beforeDispatch, error => {
+				observed[0].push(error);
+				throw failure;
+			});
+			const { root, options } = rootDispatchOptions(
+				{
+					fetch: transportFetch(model, throwing, undefined, error => observed[1].push(error)),
+					onDispatchRefusal: (error: unknown) => {
+						observed[2].push(error);
+						throw failure;
+					},
+				},
+				undefined,
+			);
+			const sendThrough = admittedFetch(model, options.fetch, root?.beforeDispatch, options.onDispatchRefusal);
+			const outcome = await sendThrough(`${model.baseUrl}/responses/compact`, { method: "POST" }).catch(
+				(error: unknown) => error,
+			);
+			expect(outcome).toBe(refusal);
+			expect(observed).toEqual([[refusal], [refusal], [refusal]]);
+			expect(root?.outcome(new Error("later cleanup failed"))).toBe(refusal);
+			expect(root?.signal.aborted).toBe(true);
+			expect(send).not.toHaveBeenCalled();
+		},
+	);
+});

@@ -32,6 +32,7 @@ import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { DroppedPrompt } from "@oh-my-pi/pi-coding-agent/session/agent-session-types";
 import { SessionAdvisors } from "@oh-my-pi/pi-coding-agent/session/session-advisors";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import * as maintenanceModule from "@oh-my-pi/pi-coding-agent/session/session-maintenance";
 import { sharpshooterMemoryFilePath } from "@oh-my-pi/pi-coding-agent/sharpshooter/paths";
 import { getAgentDir, logger, setAgentDir, TempDir, withTimeout } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
@@ -2818,5 +2819,362 @@ describe("a host prompt builder that stamps no memory read", () => {
 		await hosted.prompt("After the clear.");
 		expect(mock.calls).toHaveLength(1);
 		expect(hosted.messages.at(-1)).toMatchObject({ role: "assistant", stopReason: "stop" });
+	});
+});
+
+describe("compaction refusal settlement and display", () => {
+	/** Configure the supported host while retaining the real session's lifecycle, persistence and transports. */
+	function configureMaintenance(
+		configure: (host: maintenanceModule.SessionMaintenanceHost) => maintenanceModule.SessionMaintenanceHost,
+	) {
+		const RealMaintenance = maintenanceModule.SessionMaintenance;
+		const captured: { maintenance?: maintenanceModule.SessionMaintenance } = {};
+		vi.spyOn(maintenanceModule, "SessionMaintenance").mockImplementation(function (
+			host: maintenanceModule.SessionMaintenanceHost,
+		) {
+			const maintenance = new RealMaintenance(configure(host));
+			captured.maintenance = maintenance;
+			return maintenance;
+		} as never);
+		return captured;
+	}
+
+	type FailureStage = "abort before commit" | "commit" | "onComplete" | "onError" | "notification";
+
+	async function postPrimaryFailure(
+		lane: "manual" | "automatic",
+		stage: FailureStage,
+		primaryRefused: boolean,
+		recursive = false,
+	) {
+		tempDir = TempDir.createSync("pi-memory-primary-settlement-");
+		vi.spyOn(localBackend, "start").mockImplementation(() => {});
+		let turns = 0;
+		captureMemoryRequests({
+			respond: async () => ({ content: [++turns === 1 ? "old answer ".repeat(4_000) : "retained answer"] }),
+		});
+		let active = false;
+		let primarySends = 0;
+		const refusal = new Error(primaryRefused ? "primary admission refused" : "optional display refused");
+		const failure = new Error(`${stage} failed after the primary`);
+		const callbackFailure = new Error("onError callback failed after the primary");
+		const observerFailure = new Error("notification observer failed after the primary");
+		const recorded: unknown[] = [];
+		const wire: string[] = [];
+		const fetch = asGlobalFetch(async (input, init) => {
+			wire.push(String(input));
+			if (String(input) === "https://settlement.invalid/summary") {
+				if (lane === "manual") throw new Error("outer remote method failed");
+				const body = JSON.parse(requestBodyText(init) ?? "{}") as { maxTokens: number };
+				return Response.json({
+					summary: body.maxTokens === 512 ? "Remote display." : "inflated summary ".repeat(20_000),
+				});
+			}
+			primarySends++;
+			return anthropicAnswer("A compact primary summary.");
+		});
+		configureMaintenance(host => ({
+			...host,
+			prepareMemoryRequest: async (signal, onRefusal) => {
+				const ready = await host.prepareMemoryRequest(signal, onRefusal);
+				return () => {
+					ready();
+					if (!active || (!primaryRefused && (primarySends === 0 || recorded.length > 0))) return;
+					recorded.push(refusal);
+					onRefusal?.(refusal);
+					throw refusal;
+				};
+			},
+			sideStreamFn: (model, context, options) =>
+				active ? streamSimple(model, context, { ...options, fetch }) : host.sideStreamFn(model, context, options),
+		}));
+		const { session: advised } = await startAdvised("local", {
+			inMemory: true,
+			overrides: {
+				"compaction.enabled": true,
+				"compaction.asyncEnabled": false,
+				"compaction.keepRecentTokens": 1_000,
+				"compaction.autoContinue": false,
+				"compaction.methodOrder": recursive ? ["remote", "soft"] : ["soft"],
+				"compaction.idleMethodOrder": recursive ? ["remote", "soft"] : ["soft"],
+				"compaction.remoteEndpoint": recursive ? "https://settlement.invalid/summary" : undefined,
+				"retry.enabled": false,
+			},
+			extensions:
+				stage === "notification"
+					? [
+							pi => {
+								pi.on("auto_compaction_end", event => {
+									if (active && event.action !== "remote") throw failure;
+								});
+							},
+						]
+					: [],
+		});
+		advised.setAdvisorEnabled(false);
+		await advised.prompt("First turn to compact.");
+		await advised.prompt("A retained second turn.");
+		const ends: { aborted: boolean; errorMessage?: string }[] = [];
+		advised.subscribe(event => {
+			if (
+				(lane === "manual" && event.type === "manual_compaction_end") ||
+				(lane === "automatic" && event.type === "auto_compaction_end")
+			)
+				ends.push(event);
+		});
+		const runner = advised.extensionRunner;
+		const unsubscribe = runner?.onError(event => {
+			if (event.event === "auto_compaction_end") throw observerFailure;
+		});
+		const compact = compactionModule.compact;
+		vi.spyOn(compactionModule, "compact").mockImplementation(
+			async (preparation, model, apiKey, instructions, signal, options) => {
+				const result = await compact(preparation, model, apiKey, instructions, signal, { ...options, fetch });
+				if (active && stage === "abort before commit") advised.abortCompaction();
+				return result;
+			},
+		);
+		const commit =
+			stage === "commit" || stage === "onError"
+				? vi.spyOn(advised.sessionManager, "appendCompaction").mockImplementation(() => {
+						throw failure;
+					})
+				: undefined;
+		const reported: Error[] = [];
+		active = true;
+		try {
+			const operation =
+				lane === "manual"
+					? advised.compact(undefined, {
+							onComplete: () => {
+								if (stage === "onComplete") throw failure;
+							},
+							onError: error => {
+								reported.push(error);
+								if (stage === "onError") throw callbackFailure;
+							},
+						})
+					: advised.runIdleCompaction();
+			const outcome = await operation.then(
+				() => ({ rejected: false, reason: undefined }),
+				reason => ({ rejected: true, reason }),
+			);
+			expect(recorded).toEqual([refusal]);
+			expect(primarySends).toBe(primaryRefused ? 0 : 1);
+			expect(wire.includes("https://settlement.invalid/summary")).toBe(recursive && !primaryRefused);
+			if (primaryRefused) {
+				if (lane === "manual" || (stage === "notification" && !recursive)) {
+					expect(outcome.rejected).toBe(true);
+					expect(outcome.reason).toBe(refusal);
+				}
+				expect(ends.at(-1)).toMatchObject({
+					aborted: false,
+					errorMessage: expect.stringContaining(refusal.message),
+				});
+				if (commit) expect(commit).not.toHaveBeenCalled();
+			} else {
+				expect(ends.some(end => end.errorMessage?.includes(refusal.message))).toBe(false);
+				if (lane === "manual") {
+					expect(outcome.rejected).toBe(true);
+					if (stage === "abort before commit") {
+						expect(outcome.reason).toBeInstanceOf(CompactionCancelledError);
+						expect(ends.at(-1)?.aborted).toBe(true);
+					} else {
+						expect(outcome.reason).toBe(stage === "onError" ? callbackFailure : failure);
+						expect(reported).toEqual([failure]);
+					}
+				} else if (stage === "commit") {
+					expect(ends.at(-1)?.errorMessage).toContain(failure.message);
+				} else {
+					if (!recursive) expect(outcome.rejected).toBe(true);
+					if (outcome.rejected) expect(outcome.reason).toBe(observerFailure);
+				}
+			}
+			expect(advised.isCompacting).toBe(false);
+			active = false;
+			commit?.mockRestore();
+			await advised.prompt("Usable after settlement.");
+			await advised.waitForIdle();
+			expect(
+				recordedUserMessages(advised.sessionManager.buildSessionContext().messages, "Usable after settlement."),
+			).toBe(1);
+		} finally {
+			unsubscribe?.();
+		}
+	}
+
+	for (const stage of ["abort before commit", "commit", "onComplete", "onError"] as const) {
+		it.each([false, true])(
+			`manual ${stage} is owned by the primary outcome, not an optional refusal (primary refused: %s)`,
+			primaryRefused => postPrimaryFailure("manual", stage, primaryRefused),
+		);
+	}
+	for (const stage of ["commit", "notification"] as const) {
+		it.each([false, true])(
+			`automatic ${stage} is owned by the primary outcome, not an optional refusal (primary refused: %s)`,
+			primaryRefused => postPrimaryFailure("automatic", stage, primaryRefused),
+		);
+	}
+	for (const lane of ["manual", "automatic"] as const) {
+		it.each([false, true])(
+			`${lane} recursive frames retire an inner optional refusal together (primary refused: %s)`,
+			primaryRefused =>
+				postPrimaryFailure(lane, lane === "manual" ? "abort before commit" : "notification", primaryRefused, true),
+		);
+	}
+
+	const values = [
+		["Error", new Error("custom host refused"), "custom host refused"],
+		["string", "custom host refused", "custom host refused"],
+		["undefined", undefined, "undefined"],
+		["null-prototype", Object.create(null) as object, "compaction failed"],
+		[
+			"throwing-toString",
+			{
+				toString(): string {
+					throw new Error("refusal conversion failed");
+				},
+			},
+			"compaction failed",
+		],
+	] as const;
+
+	for (const lane of ["manual", "automatic", "speculative"] as const) {
+		it.each(values)(
+			`${lane} displays a custom host's %s refusal without replacing it`,
+			async (_label, refusal, text) => {
+				tempDir = TempDir.createSync("pi-memory-refusal-display-");
+				vi.spyOn(localBackend, "start").mockImplementation(() => {});
+				captureMemoryRequests();
+				let active = false;
+				const captured = configureMaintenance(host => ({
+					...host,
+					prepareMemoryRequest: async (signal, onRefusal) => {
+						if (!active) return host.prepareMemoryRequest(signal, onRefusal);
+						onRefusal?.(refusal);
+						throw refusal;
+					},
+				}));
+				const notificationFailure = new Error("display notification failed");
+				const { session: advised } = await startAdvised("local", {
+					inMemory: true,
+					overrides: {
+						"compaction.enabled": true,
+						"compaction.asyncEnabled": lane === "speculative",
+						"compaction.thresholdTokens": 20_000,
+						"compaction.keepRecentTokens": 1,
+						"compaction.autoContinue": false,
+						"compaction.methodOrder": ["soft"],
+						"compaction.idleMethodOrder": ["soft"],
+						"retry.enabled": false,
+					},
+					extensions:
+						lane === "automatic"
+							? [
+									pi => {
+										pi.on("auto_compaction_end", () => {
+											throw notificationFailure;
+										});
+									},
+								]
+							: [],
+				});
+				advised.setAdvisorEnabled(false);
+				await advised.prompt("First turn.");
+				await advised.prompt("A retained second turn.");
+				const ends: { errorMessage?: string; aborted: boolean }[] = [];
+				advised.subscribe(event => {
+					if (event.type === "manual_compaction_end" || event.type === "auto_compaction_end") ends.push(event);
+				});
+				const unsubscribe = advised.extensionRunner?.onError(() => {
+					throw notificationFailure;
+				});
+				const reported: Error[] = [];
+				const logs = vi.spyOn(logger, "debug");
+				active = true;
+				try {
+					if (lane === "speculative") {
+						const maintenance = captured.maintenance;
+						if (!maintenance) throw new Error("Expected the real session maintenance");
+						maintenance.maybeStartSpeculativeCompaction(19_000, model.contextWindow);
+						const completion = maintenance.speculationCompletion();
+						expect(completion, "Expected speculative compaction to start").toBeDefined();
+						const outcome = await completion?.then(
+							() => ({ rejected: false }),
+							() => ({ rejected: true }),
+						);
+						expect(outcome).toEqual({ rejected: false });
+						expect(advised.compactionSpeculation).not.toBe("running");
+						expect(logs.mock.calls).toContainEqual([
+							"Speculative compaction failed",
+							{ method: "soft", error: text },
+						]);
+					} else {
+						const operation =
+							lane === "manual"
+								? advised.compact(undefined, {
+										onError: error => {
+											reported.push(error);
+										},
+									})
+								: advised.runIdleCompaction();
+						const outcome = await operation.then(
+							() => ({ rejected: false, reason: undefined }),
+							reason => ({ rejected: true, reason }),
+						);
+						expect(outcome.rejected).toBe(true);
+						expect(outcome.reason).toBe(refusal);
+						if (lane === "manual") expect(reported.map(error => error.message)).toEqual([text]);
+						const display =
+							refusal === undefined ? (lane === "manual" ? "Compaction failed" : "compaction failed") : text;
+						expect(ends.at(-1)).toMatchObject({
+							aborted: false,
+							errorMessage: lane === "manual" ? display : `Auto-compaction failed: ${display}`,
+						});
+					}
+					expect(advised.isCompacting).toBe(false);
+					active = false;
+					await advised.prompt("Usable after refusal display.");
+					await advised.waitForIdle();
+					expect(recordedUserMessages(advised.messages, "Usable after refusal display.")).toBe(1);
+				} finally {
+					unsubscribe?.();
+				}
+			},
+		);
+	}
+
+	it("keeps the base automatic message for a genuine non-Error failure", async () => {
+		tempDir = TempDir.createSync("pi-memory-ordinary-auto-display-");
+		vi.spyOn(localBackend, "start").mockImplementation(() => {});
+		captureMemoryRequests();
+		let failing = false;
+		configureMaintenance(host => ({
+			...host,
+			prepareMemoryRequest: async (signal, onRefusal) => {
+				if (failing) throw "ordinary non-Error failure";
+				return host.prepareMemoryRequest(signal, onRefusal);
+			},
+		}));
+		const { session: advised } = await startAdvised("local", {
+			inMemory: true,
+			overrides: {
+				"compaction.keepRecentTokens": 1,
+				"compaction.autoContinue": false,
+				"compaction.idleMethodOrder": ["soft"],
+				"retry.enabled": false,
+			},
+		});
+		advised.setAdvisorEnabled(false);
+		await advised.prompt("First turn.");
+		await advised.prompt("A retained second turn.");
+		const errors: string[] = [];
+		advised.subscribe(event => {
+			if (event.type === "auto_compaction_end" && event.errorMessage) errors.push(event.errorMessage);
+		});
+		failing = true;
+		await advised.runIdleCompaction();
+		expect(errors).toEqual(["Auto-compaction failed: compaction failed"]);
+		expect(advised.isCompacting).toBe(false);
 	});
 });

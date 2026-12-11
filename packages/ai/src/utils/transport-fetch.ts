@@ -84,7 +84,7 @@ function tellRefusal(onRefusal: ((error: unknown) => void) | undefined, error: u
 	try {
 		onRefusal?.(error);
 	} catch (observerError) {
-		logger.debug("Dispatch refusal observer threw", { error: String(observerError) });
+		logger.debug("Dispatch refusal observer threw", { error: observerError });
 	}
 }
 
