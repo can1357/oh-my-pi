@@ -2610,11 +2610,12 @@ export class ModelRegistry {
 	}
 
 	#descriptorBaseUrl(providerId: string): string | undefined {
-		return (
-			this.#runtimeProviderOverrides.get(providerId)?.baseUrl ??
-			this.#providerOverrides.get(providerId)?.baseUrl ??
-			(this.#hasFullSnapshot ? this.getProviderBaseUrl(providerId) : undefined)
-		);
+		const explicit =
+			this.#runtimeProviderOverrides.get(providerId)?.baseUrl ?? this.#providerOverrides.get(providerId)?.baseUrl;
+		if (explicit !== undefined) return explicit;
+		// Discovery needs a chat endpoint. A judge-only roster (SubQ Snap) stores
+		// the judge host, which is not a Chat Completions base.
+		return this.#hasFullSnapshot ? this.#firstModelBaseUrl(providerId, true) : undefined;
 	}
 
 	/**
@@ -5614,11 +5615,14 @@ export class ModelRegistry {
 		const override =
 			this.#runtimeProviderOverrides.get(provider)?.baseUrl ?? this.#providerOverrides.get(provider)?.baseUrl;
 		if (override !== undefined) return override;
+		return this.#firstModelBaseUrl(provider, false);
+	}
+	#firstModelBaseUrl(provider: string, chatOnly: boolean): string | undefined {
 		let fallback: string | undefined;
 		for (const model of this.#modelsForProviderLookup(provider)) {
 			if (model.provider !== provider || !model.baseUrl) continue;
 			if (modelKind(model) === "chat") return model.baseUrl;
-			fallback ??= model.baseUrl;
+			if (!chatOnly) fallback ??= model.baseUrl;
 		}
 		return fallback;
 	}
