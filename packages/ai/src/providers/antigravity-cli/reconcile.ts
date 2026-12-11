@@ -5,6 +5,7 @@ import { matchesShakenText } from "@oh-my-pi/pi-utils/shake-text";
 import { PROVIDER_IMAGE_OMISSION_TEXT, parseProviderImageOmission } from "../../images/shared";
 import type {
 	AntigravityCliCheckpoint,
+	AssistantMessage,
 	DeveloperMessage,
 	ImageContent,
 	Message,
@@ -184,11 +185,7 @@ export function replayPrompt(replay: readonly Message[]): ContentBlock[] {
 	let activeRangeStart = 0;
 	for (let index = split - 1; index >= 0; index--) {
 		const message = history[index]!;
-		if (
-			message.role === "assistant" &&
-			message.stopReason !== "toolUse" &&
-			(message.stopReason !== "stop" || !message.content.some(part => part.type === "toolCall"))
-		) {
+		if (message.role === "assistant" && !continuesTurn(message)) {
 			activeRangeStart = index + 1;
 			break;
 		}
@@ -199,6 +196,11 @@ export function replayPrompt(replay: readonly Message[]): ContentBlock[] {
 		const message = history[index]!;
 		if (isInputMessage(message) && !isHistorySummary(message)) latestActiveInput = index;
 		if (activeTask < 0 && message.role === "user" && !isHistorySummary(message)) activeTask = index;
+	}
+	// Compaction can summarize the turn's start, leaving the summary as the only copy of its request.
+	if (activeTask < 0 && !replay.slice(split).some(message => message.role === "user")) {
+		const summary = history.findLastIndex(isHistorySummary);
+		if (summary >= 0) pinned.add(summary);
 	}
 	if (input.length > 0 && activeRangeStart === split) {
 		pinned.add(split - 1);
@@ -423,6 +425,15 @@ function textBytes(blocks: readonly ContentBlock[]): number {
 /** A compaction or branch summary standing in for older history. */
 function isHistorySummary(message: Message): boolean {
 	return message.role === "user" && message.attribution === "agent" && message.historyRewriteAt !== undefined;
+}
+
+/** The agent loop continues this reply's turn: its tool calls get results, or the provider paused it. */
+function continuesTurn(message: AssistantMessage): boolean {
+	return (
+		message.stopReason === "toolUse" ||
+		message.stopDetails?.type === "pause_turn" ||
+		message.content.some(part => part.type === "toolCall")
+	);
 }
 
 /** Supply the actual delayed result only after agy's old prompt has confirmed cancellation. */
