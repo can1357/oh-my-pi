@@ -10,6 +10,7 @@
 
 - When a watchdog timeout returns an empty error, the agent now preserves streamed assistant output and discards unfinished tool calls before recovering the turn ([#22511](https://github.com/can1357/oh-my-pi/pull/22511) by [@yeongjunyoo](https://github.com/yeongjunyoo)).
 - Context compaction now keeps collapsed tool exchanges visible to the model as placeholders, counts those placeholders toward the token budget, and avoids counting the same savings twice. `elidedOutputTokens` reports only the removed tool-call arguments.
+- Fixed output-token fitting skipping the earlier conversation when the last response billed tokens but reported zero context occupancy ([#22573](https://github.com/can1357/oh-my-pi/pull/22573) by [@itskaism](https://github.com/itskaism)).
 
 ## [19.5.0] - 2026-12-11
 

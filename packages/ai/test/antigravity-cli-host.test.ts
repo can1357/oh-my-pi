@@ -403,6 +403,8 @@ describe("AgyHost usage of prompts that end without a live step", () => {
 				cacheRead: 14_811,
 				totalTokens: 4_349 + 262 + 14_811,
 				reasoningTokens: 170,
+				// agy reported no occupancy for this prompt yet, so the step must not anchor context accounting.
+				contextTokens: 0,
 			});
 			expect(late.output.usage.cost.total).toBeCloseTo(0.01919865, 9);
 			messages.push(late.output, readResult(late, "B"));
@@ -436,6 +438,9 @@ describe("AgyHost usage of prompts that end without a live step", () => {
 						return { stopReason: "cancelled", usage: EARLIER };
 					},
 					async sessionId => {
+						// Parks before this prompt reports usage, so only the model check keeps the old totals off it.
+						announce(options, sessionId, "t2");
+						await options.onCall("read", { path: "b" }, sessionId);
 						harness.emitText(options, sessionId, "done");
 						return { stopReason: "end_turn", usage: LATER };
 					},
@@ -446,16 +451,23 @@ describe("AgyHost usage of prompts that end without a live step", () => {
 			},
 		});
 		try {
-			const messages: Message[] = [user("read a")];
+			const messages: Message[] = [user("read a, then b")];
 			const parked = await step(host, messages);
 			const hold = harness.timers.find(timer => timer.delayMs === holdLimitMs && !timer.cancelled);
 			hold!.callback();
 			await detached.promise;
 			messages.push(parked.output, readResult(parked, "A"));
 
-			const last = await step(host, messages, otherModel);
+			const switched = await step(host, messages, otherModel);
 			expect(harness.sessions).toHaveLength(1);
-			expect(last.output.model).toBe("agy-test-other");
+			expect(switched.output.model).toBe("agy-test-other");
+			expect(switched.output.stopReason).toBe("toolUse");
+			expect(switched.output.usage.totalTokens).toBe(0);
+			expect(switched.output.usage.cost.total).toBe(0);
+			messages.push(switched.output, readResult(switched, "B"));
+
+			const last = await step(host, messages, otherModel);
+			expect(last.output.stopReason).toBe("stop");
 			expect(last.output.usage).toMatchObject({ input: 995, output: 823, cacheRead: 34_492, totalTokens: 36_310 });
 		} finally {
 			host.close();
