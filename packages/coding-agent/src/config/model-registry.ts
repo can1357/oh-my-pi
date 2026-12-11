@@ -2618,6 +2618,17 @@ export class ModelRegistry {
 	}
 
 	/**
+	 * API scope of the `baseUrl` {@link #descriptorBaseUrl} actually returns.
+	 * The authored snapshot URL is provider-wide, so it has no scope.
+	 */
+	#descriptorBaseUrlApis(providerId: string): readonly Api[] | undefined {
+		const runtime = this.#runtimeProviderOverrides.get(providerId);
+		if (runtime?.baseUrl !== undefined) return runtime.baseUrlApis;
+		const configured = this.#providerOverrides.get(providerId);
+		return configured?.baseUrl !== undefined ? configured.baseUrlApis : undefined;
+	}
+
+	/**
 	 * Credential-less cache namespace. Wrong for credential-scoped providers
 	 * (`isCredentialScopedModelCacheProvider`), whose discovery writes hash the
 	 * credential in; those load only through their model manager.
@@ -4179,6 +4190,7 @@ export class ModelRegistry {
 		const discoveryConfig = {
 			apiKey: isDiscoveryBearerApiKey(apiKey) ? apiKey : undefined,
 			baseUrl: this.#descriptorBaseUrl(descriptor.providerId),
+			baseUrlApis: this.#descriptorBaseUrlApis(descriptor.providerId),
 			fetch: this.#fetch,
 			region: identity?.region,
 			inferenceRegion: identity?.inferenceRegion,

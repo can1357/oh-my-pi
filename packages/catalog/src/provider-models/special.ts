@@ -6,7 +6,12 @@ import { type CodexModelDiscoveryResult, fetchCodexModels } from "../discovery/c
 import type { DevinModelDiscoveryOptions } from "../discovery/devin";
 import { fetchKiroModels } from "../discovery/kiro";
 import { fetchPiNativeModels, type PiNativeModelDiscoveryOptions } from "../discovery/pi-native";
-import { fetchSubqModels, normalizeSubqBaseUrl, normalizeSubqSystemOneBaseUrl } from "../discovery/subq";
+import {
+	SUBQ_API_BASE_URL,
+	fetchSubqModels,
+	normalizeSubqBaseUrl,
+	normalizeSubqSystemOneBaseUrl,
+} from "../discovery/subq";
 import { decodeKiroCredential } from "../wire/kiro";
 
 import {
@@ -473,12 +478,16 @@ export function naceModelManagerOptions(): ModelManagerOptions<"nace-systemone">
  * and the discovery probe to the proxy.
  */
 export function subqModelManagerOptions(config: ModelManagerConfig = {}): ModelManagerOptions<Api> {
-	const { apiKey, fetch } = config;
+	const { apiKey, fetch, baseUrlApis } = config;
 	const baseUrl = normalizeSubqBaseUrl(config.baseUrl);
-	const systemOneBaseUrl = normalizeSubqSystemOneBaseUrl(baseUrl);
+	const moves = (api: Api): boolean => baseUrlApis === undefined || baseUrlApis.includes(api);
+	const chatBaseUrl = moves("openai-completions") ? baseUrl : undefined;
+	// A provider `baseUrl` scoped away from the System One API must not drag
+	// Snap judgments to a chat-only proxy; they keep the authored SubQ root.
+	const systemOneBaseUrl = normalizeSubqSystemOneBaseUrl(moves("subq-systemone") ? baseUrl : SUBQ_API_BASE_URL);
 	const staticModels = seedModels<Api>("subq").map(model => ({
 		...model,
-		baseUrl: model.api === "subq-systemone" ? systemOneBaseUrl : baseUrl,
+		baseUrl: model.api === "subq-systemone" ? systemOneBaseUrl : (chatBaseUrl ?? model.baseUrl),
 	}));
 	return {
 		providerId: "subq",
@@ -487,7 +496,8 @@ export function subqModelManagerOptions(config: ModelManagerConfig = {}): ModelM
 		...(apiKey
 			? {
 					dynamicModelsAuthoritative: true,
-					fetchDynamicModels: signal => fetchSubqModels({ apiKey, baseUrl, signal, fetch }),
+					fetchDynamicModels: signal =>
+						fetchSubqModels({ apiKey, baseUrl: chatBaseUrl, systemOneBaseUrl, signal, fetch }),
 				}
 			: undefined),
 	};

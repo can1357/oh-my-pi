@@ -22,6 +22,8 @@ export function normalizeSubqSystemOneBaseUrl(baseUrl: string): string {
 export interface SubqModelDiscoveryOptions {
 	apiKey: string;
 	baseUrl?: string;
+	/** Root for `subq-systemone` rows; derived from `baseUrl` when omitted. */
+	systemOneBaseUrl?: string;
 	signal?: AbortSignal;
 	fetch?: FetchImpl;
 }
@@ -29,7 +31,7 @@ export interface SubqModelDiscoveryOptions {
 /** Fetch SubQ's roster; `null` when the endpoint could not be read. */
 export async function fetchSubqModels(options: SubqModelDiscoveryOptions): Promise<ModelSpec<Api>[] | null> {
 	const baseUrl = normalizeSubqBaseUrl(options.baseUrl);
-	const systemOneBaseUrl = normalizeSubqSystemOneBaseUrl(baseUrl);
+	const systemOneBaseUrl = options.systemOneBaseUrl ?? normalizeSubqSystemOneBaseUrl(baseUrl);
 	return fetchOpenAICompatibleModels<Api>({
 		api: "openai-completions",
 		provider: "subq",

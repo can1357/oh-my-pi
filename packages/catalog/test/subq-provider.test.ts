@@ -75,6 +75,25 @@ describe("SubQ native provider", () => {
 		expect(models.get("subq-snap-1.3")?.baseUrl).toBe("https://proxy.example/subq");
 	});
 
+	test("keeps Snap rows on the authored root when the base URL is chat-scoped", async () => {
+		const baseUrl = "https://proxy.example/subq/v1";
+		const { fetch, calls } = listFetch([{ id: "subq-savant-1.4" }, { id: "subq-snap-1.3" }]);
+		const options = subqModelManagerOptions({
+			apiKey: "subq-test-key",
+			baseUrl,
+			baseUrlApis: ["openai-completions"],
+			fetch,
+		});
+		const models = await discoverById(options);
+
+		expect(calls).toMatchObject([{ url: `${baseUrl}/models`, authorization: "Bearer subq-test-key" }]);
+		// Chat rows follow the proxy; Snap judgment stays on SubQ's own host.
+		expect(models.get("subq-savant-1.4")?.baseUrl).toBe(baseUrl);
+		expect(models.get("subq-snap-1.3")?.baseUrl).toBe("https://api.subq.ai");
+		expect(options.staticModels?.find(model => model.id === "subq-savant-1.4")?.baseUrl).toBe(baseUrl);
+		expect(options.staticModels?.find(model => model.id === "subq-snap-1.3")?.baseUrl).toBe("https://api.subq.ai");
+	});
+
 	test("applies the Savant effort ladder to discovered and bundled rows", () => {
 		const expected = {
 			mode: "effort",
