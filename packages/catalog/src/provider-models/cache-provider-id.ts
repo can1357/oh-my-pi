@@ -58,6 +58,9 @@ const CREDENTIAL_SCOPED_MODEL_CACHE_PROVIDERS: Readonly<Record<string, true>> = 
 	// account rates, and discovery is authoritative.
 	refuseless: true,
 	verda: true,
+	// An UncensoredLabs Bearer key restricts `/v1/models` to its model allowlist,
+	// and discovery is authoritative.
+	uncensoredlabs: true,
 };
 
 /**
@@ -234,7 +237,8 @@ export function resolveModelCacheProviderId(providerId: string, options: ModelCa
 		case "arkanecloud":
 		case "bifrost":
 		case "refuseless":
-		case "verda": {
+		case "verda":
+		case "uncensoredlabs": {
 			const baseUrl = options.baseUrl ?? getDefaultModelDiscoveryBaseUrl(providerId)!;
 			const scope = `${options.apiKey ?? ""}\u0000${baseUrl}`;
 			return `${providerId}:models-v1:${Bun.hash(scope).toString(36)}`;
