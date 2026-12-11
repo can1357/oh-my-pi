@@ -255,6 +255,7 @@ function launchSessionStatsDashboard(
 		onUsage: journalJudgmentUsage(owner.sessionManager),
 		telemetry: owner.session.agent.telemetry,
 		cache: sharedJudgmentCache(),
+		obfuscator: () => owner.session.obfuscator,
 	});
 	return launchStatsDashboard(args, async () => judge);
 }

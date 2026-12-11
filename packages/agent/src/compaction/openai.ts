@@ -36,7 +36,7 @@ import {
 	parseAzureDeploymentNameMap,
 	parseTextSignature,
 } from "@oh-my-pi/pi-ai/providers/openai-shared";
-import { transformMessages } from "@oh-my-pi/pi-ai/providers/transform-messages";
+import { redactSensitiveCredentials, transformMessages } from "@oh-my-pi/pi-ai/providers/transform-messages";
 import type {
 	AssistantMessage,
 	CodexCompactionContext,
@@ -946,6 +946,7 @@ export async function requestOpenAiRemoteCompaction(
 		rewriteOutputs?: boolean;
 	},
 ): Promise<OpenAiRemoteCompactionResponse> {
+	instructions = redactSensitiveCredentials(instructions);
 	model = await withResolvedHeaders(model, signal);
 	let fetchImpl: FetchImpl = opts?.fetch ?? fetch;
 	if (isBedrockOpenAIUrl(model.baseUrl)) {
@@ -1170,13 +1171,17 @@ export async function requestRemoteCompaction(
 		? {
 				model: opts?.model ? resolveOpenAiCompactModel(opts.model) : undefined,
 				messages: [
-					{ role: "system", content: request.systemPrompt },
-					{ role: "user", content: request.prompt },
+					{ role: "system", content: redactSensitiveCredentials(request.systemPrompt) },
+					{ role: "user", content: redactSensitiveCredentials(request.prompt) },
 				],
 				stream: false,
 				max_tokens: request.maxTokens,
 			}
-		: { systemPrompt: request.systemPrompt, prompt: request.prompt, maxTokens: request.maxTokens };
+		: {
+				systemPrompt: redactSensitiveCredentials(request.systemPrompt),
+				prompt: redactSensitiveCredentials(request.prompt),
+				maxTokens: request.maxTokens,
+			};
 	const replacement = await opts?.onPayload?.(body, opts.model, signal);
 	if (replacement !== undefined) body = replacement;
 

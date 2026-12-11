@@ -523,7 +523,7 @@ import {
 	ovnfsCommand,
 } from "./task/settings";
 
-const NON_DEOBFUSCATED_TOOLS = new Set(["task", "ask", "report_issue"]);
+const NON_DEOBFUSCATED_TOOLS = new Set(["task", "ask", "report_issue", "advise"]);
 
 /** Agent-level tool-call switches, snapshotted by the agent loop per prompt run. */
 const cfgToolCallSwitches = combine({
@@ -2917,6 +2917,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			getApiKey: options.getApiKey,
 			getCredentialSourceSessionId: options.getApiKey ? undefined : () => agent.sessionId,
 			obfuscate: text => secrets.obfuscator?.obfuscate(text) ?? text,
+			getObfuscator: () => secrets.obfuscator,
 			get additionalDirectories() {
 				return sessionManager.getAdditionalDirectories();
 			},
@@ -3065,9 +3066,33 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			getToolCallIntent: toolCallId => resolveToolCallIntent(session?.messages ?? [], toolCallId),
 			getCallContext: (toolCallId, source) => {
 				const messages = session?.messages ?? [];
-				return buildCallContext(messages, toolCallId, source, resolveToolCallIntent(messages, toolCallId));
+				const obfuscator = secrets.obfuscator;
+				if (!obfuscator?.obfuscates()) {
+					return buildCallContext(messages, toolCallId, source, resolveToolCallIntent(messages, toolCallId));
+				}
+				return obfuscator.batch(() => {
+					const converted = convertToLlm(messages, session?.model, obfuscator);
+					const safeMessages = obfuscateMessages(obfuscator, converted);
+					const rawIntent = resolveToolCallIntent(messages, toolCallId);
+					const ctx = buildCallContext(
+						safeMessages,
+						toolCallId,
+						obfuscator.obfuscate(source),
+						rawIntent !== undefined ? obfuscator.obfuscate(rawIntent) : undefined,
+					);
+					return {
+						task: obfuscator.obfuscate(ctx.task),
+						said: obfuscator.obfuscate(ctx.said),
+						intent: obfuscator.obfuscate(ctx.intent),
+						commands: ctx.commands.map(cmd => obfuscator.obfuscate(cmd)),
+						source: obfuscator.obfuscate(ctx.source),
+					};
+				});
 			},
-			getContextMessages: () => convertToLlm(session?.messages ?? [], session?.model, secrets.obfuscator),
+			getContextMessages: () => {
+				const converted = convertToLlm(session?.messages ?? [], session?.model, secrets.obfuscator);
+				return secrets.obfuscator?.obfuscates() ? obfuscateMessages(secrets.obfuscator, converted) : converted;
+			},
 			noteEvalPreludeCall: name => session?.noteEvalPreludeCall(name),
 			setWorkPoolYieldItems: items => session.setWorkPoolYieldItems(items),
 			getCheckpointState: () => session.getCheckpointState(),
@@ -6043,6 +6068,10 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			onResponse,
 			sideStreamFn: settingsAwareStreamFn,
 			advisorStreamFn: settingsAwareStreamFn,
+			transformToolCallArguments,
+			prepareToolExecutionArguments,
+			transformToolResult,
+			sanitizeToolText,
 			convertToLlm: convertToLlmFinal,
 			rebuildSystemPrompt,
 			systemPromptSources,
