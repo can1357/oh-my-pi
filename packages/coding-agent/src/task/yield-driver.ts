@@ -7,7 +7,7 @@ import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import { isRecord, prompt } from "@oh-my-pi/pi-utils";
 import submitReminderTemplate from "../prompts/system/subagent-yield-reminder.md" with { type: "text" };
 import type { AgentSession, PromptOptions } from "../session/agent-session";
-import { ASYNC_RESULT_MESSAGE_TYPE } from "../session/async-job-delivery";
+import { ASYNC_RESULT_MESSAGE_TYPE } from "../session/transcript/messages";
 import { isUserInterruptAbort } from "../session/messages";
 import { buildNamedToolChoice } from "../utils/tool-choice";
 import type { YieldItem } from "./task-details";
