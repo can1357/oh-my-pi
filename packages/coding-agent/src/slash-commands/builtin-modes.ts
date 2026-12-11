@@ -41,6 +41,7 @@ import { inlineChoice, replyHandlers, subcommands, thenClear, toggleTarget } fro
 import { buildArgumentCompletions, buildEffortArgumentCompletions } from "./builtin-completions";
 import type { SlashCommandResult, SlashCommandRuntime, SlashCommandSpec, TuiSlashCommandRuntime } from "./types";
 import { cfgComputerEnabled, cfgRatchetEnabled } from "../tools/settings";
+import { COMPUTER_PRELUDE, switchPrelude } from "../eval/mentionable-preludes";
 import { cfgPrewalkFrom, cfgPrewalkInto, cfgSkillful } from "../session/settings";
 import { formatSlowModeResetClock } from "../session/anthropic-slow-mode";
 import { cfgExtendedContext } from "../session/context-settings";
@@ -562,14 +563,9 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 		// Session-scoped override, never persisted; the session's setting listener reconciles
 		// the prompt without a mid-session cache-busting rebuild.
 		handle: replyHandlers("Usage: /computer [on|off]\nCheck status with /session info.", (args, session) => {
-			const previous = cfgComputerEnabled.get(session.settings);
-			const enable = toggleTarget(args.toLowerCase(), previous);
+			const enable = toggleTarget(args.toLowerCase(), cfgComputerEnabled.get(session.settings));
 			if (enable === undefined) return undefined;
-			cfgComputerEnabled.override(session.settings, enable);
-			if (enable && !session.getEvalPreludes().some(definition => definition.name === "computer")) {
-				cfgComputerEnabled.override(session.settings, previous);
-				return "Computer use is unavailable in this session.";
-			}
+			if (!switchPrelude(session, COMPUTER_PRELUDE, enable)) return "Computer use is unavailable in this session.";
 			return `Computer use ${enable ? "enabled" : "disabled"} for this session.`;
 		}).handle,
 	},

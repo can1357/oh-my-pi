@@ -2,8 +2,13 @@
 
 ## [Unreleased]
 
+### Breaking Changes
+
+- The `@mcp:` mention scope is now `@int:` (Integrations), and the theme symbol `mention.mcp` is now `mention.integration`
+
 ### Added
 
+- Mention computer use to bring it into a session: `@computer` (or `@int:`) offers **Computer use**, and sending the prompt turns it on as `/computer on` does
 - Right-click a running or queued job under Tern’s working row to open its details or cancel just that job.
 
 - Repeated thinking-only reasoning-extraction refusals can recover without sharing tool output with another model: omp tries configured fallbacks first, then one lower-effort request when available. The next tool round uses the original effort.
