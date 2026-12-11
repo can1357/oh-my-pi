@@ -5603,6 +5603,10 @@
 				},
 				"timeout": {
 					"type": "integer"
+				},
+				"toolCallId": {
+					"type": "string",
+					"description": "Tool call awaiting approval, matching the session's `tool_approval_requested` entry when known."
 				}
 			},
 			"required": [

@@ -1422,6 +1422,8 @@ export interface SelectUiRequest {
 	/** The select asks for a permission (such as a tool approval), not an answer. Omitted otherwise. */
 	approval?: boolean;
 	timeout?: number;
+	/** Tool call awaiting approval, matching the session's `tool_approval_requested` entry when known. */
+	toolCallId?: string;
 }
 
 export interface ConfirmUiRequest {

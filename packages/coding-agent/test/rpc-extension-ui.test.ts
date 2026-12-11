@@ -9,6 +9,7 @@ import { MAX_RPC_FRAME_BYTES } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-fra
 import {
 	type PendingExtensionRequest,
 	type RpcExtensionUIResponse,
+	requestRpcApproval,
 	requestRpcAskDialog,
 	requestRpcDialog,
 	requestRpcFormDialog,
@@ -541,6 +542,142 @@ export default function (pi) {
 		).toEqual([answered, answered]);
 	}, 60_000);
 
+	it("marks tool-approval select requests with approval and toolCallId matching the session journal", async () => {
+		await using temp = await TempDir.create("@rpc-approval-select-");
+		const sessionDir = temp.join("sessions");
+		const extensionPath = temp.join("scripted-approval.ts");
+		await Bun.write(
+			extensionPath,
+			`
+import { createAssistantMessageEventStream } from "@oh-my-pi/pi-ai";
+export default function (pi) {
+	pi.registerCommand("pick", {
+		handler: async (_args, ctx) => {
+			const choice = await ctx.ui.select("Ordinary choice", ["Alpha", "Beta"]);
+			ctx.ui.notify("picked:" + String(choice));
+		},
+	});
+	pi.registerProvider("scripted", {
+		baseUrl: "http://127.0.0.1:9/v1",
+		apiKey: "scripted-key",
+		api: "scripted-approval",
+		models: [{ id: "writer", name: "Scripted writer", reasoning: false, input: ["text"], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: 32768, maxTokens: 1024 }],
+		streamSimple: (model, context) => {
+			const stream = createAssistantMessageEventStream();
+			const last = context.messages.findLast(entry => entry.role === "user" || entry.role === "toolResult");
+			const text = last?.role === "user" ? last.content.map(part => part.text ?? "").join("") : "";
+			const match = /write:([^:\\s]+):([^:\\s]+):([^\\n]+)/.exec(text);
+			const message = {
+				role: "assistant", api: model.api, provider: model.provider, model: model.id,
+				usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+				timestamp: Date.now(), content: [{ type: "text", text: "done" }], stopReason: "stop",
+			};
+			stream.push({ type: "start", partial: message });
+			if (match) {
+				const [, toolCallId, filePath, content] = match;
+				const toolCall = { type: "toolCall", id: toolCallId, name: "write", arguments: { path: filePath, content } };
+				message.content = [toolCall];
+				message.stopReason = "toolUse";
+				stream.push({ type: "toolcall_start", contentIndex: 0, partial: message });
+				stream.push({ type: "toolcall_end", contentIndex: 0, toolCall, partial: message });
+			}
+			stream.push({ type: "done", reason: message.stopReason, message });
+			return stream;
+		},
+	});
+}
+`,
+		);
+		const child = spawnChild(
+			temp,
+			[
+				CLI,
+				"--trusted-extension",
+				extensionPath,
+				"--mode",
+				"rpc",
+				"--approval-mode",
+				"always-ask",
+				"--session-dir",
+				sessionDir,
+			],
+			30_000,
+		);
+		const selectFrames: Frame[] = [];
+		const rpc = rpcClient(child, frame => {
+			if (frame.method !== "select") return undefined;
+			selectFrames.push(frame);
+			if (frame.title === "Ordinary choice") return { value: "Alpha" };
+			const options = Array.isArray(frame.options) ? (frame.options as string[]) : [];
+			const approveLabel = options.find(option => option === "Approve" || option === "Approve Once");
+			return { value: frame.toolCallId === "call-approve-1" ? (approveLabel ?? "Approve") : "Deny" };
+		});
+		let sessionFile = "";
+		try {
+			expect(
+				await rpc.request({
+					type: "set_model",
+					id: "model",
+					provider: "scripted",
+					modelId: "writer",
+				}),
+			).toMatchObject({ success: true });
+			const state = await rpc.request({ type: "get_state", id: "state" });
+			sessionFile = String((state.data as Frame).sessionFile);
+			await rpc.request({ type: "prompt", id: "ordinary", message: "/pick" }, "prompt_result");
+			await rpc.request(
+				{ type: "prompt", id: "approve", message: "write:call-approve-1:approved.txt:allowed" },
+				"prompt_result",
+			);
+			await rpc.request(
+				{ type: "prompt", id: "deny", message: "write:call-deny-2:denied.txt:blocked" },
+				"prompt_result",
+			);
+		} finally {
+			await rpc.close();
+		}
+
+		expect(
+			selectFrames.map(frame => ({
+				method: frame.method,
+				title: frame.title,
+				approval: frame.approval,
+				toolCallId: frame.toolCallId,
+			})),
+		).toEqual([
+			{ method: "select", title: "Ordinary choice", approval: undefined, toolCallId: undefined },
+			{
+				method: "select",
+				title: expect.stringContaining("Allow tool: write"),
+				approval: true,
+				toolCallId: "call-approve-1",
+			},
+			{
+				method: "select",
+				title: expect.stringContaining("Allow tool: write"),
+				approval: true,
+				toolCallId: "call-deny-2",
+			},
+		]);
+		// Ordinary select omits approval and toolCallId keys on the wire.
+		expect(selectFrames[0]).toMatchObject({ method: "select", title: "Ordinary choice", options: ["Alpha", "Beta"] });
+		expect(Object.hasOwn(selectFrames[0]!, "approval")).toBe(false);
+		expect(Object.hasOwn(selectFrames[0]!, "toolCallId")).toBe(false);
+
+		// Approved write succeeded; denied write did not touch disk.
+		expect(await Bun.file(temp.join("approved.txt")).text()).toBe("allowed");
+		expect(await Bun.file(temp.join("denied.txt")).exists()).toBe(false);
+
+		// Session journal tool_approval_requested entries correlate by toolCallId.
+		const requestedIds: string[] = [];
+		for await (const entry of readJsonl<Frame>(Bun.file(sessionFile).stream())) {
+			if (entry.type === "custom" && entry.customType === "tool_approval_requested" && isRecord(entry.data)) {
+				requestedIds.push(String(entry.data.toolCallId));
+			}
+		}
+		expect(requestedIds).toEqual(["call-approve-1", "call-deny-2"]);
+	}, 60_000);
+
 	it("marks a tool approval's select prompt as an approval on the wire", async () => {
 		await using temp = await TempDir.create("rpc-tool-approval-");
 		const extensionPath = temp.join("scripted-bash.ts");
@@ -677,6 +814,99 @@ describe("RPC select, input, and dialog requests", () => {
 		dialog.respond({ value: "Approve" });
 		expect(await result).toBe("Approve");
 	});
+
+	it.each([
+		["once", { value: "Approve Once" }, "once"],
+		["session", { value: "Approve write for this session" }, "session"],
+		["grant", { value: "Always Approve Directory: ~/src" }, { grant: "folder", always: true }],
+		["cancel as deny", { cancelled: true }, "deny"],
+	] as const)("approval select resolves %s and omits toolCallId when absent", async (_label, response, expected) => {
+		const dialog = dialogHarness();
+		const prompt = {
+			full: "Allow tool: write\nPath: src/app.ts",
+			compact: "Allow tool: write",
+			session: "Approve write for this session",
+			grants: [
+				{
+					scope: "folder" as const,
+					label: "Approve Directory: ~/src",
+					alwaysLabel: "Always Approve Directory: ~/src",
+				},
+			],
+		};
+		const result = requestRpcApproval(dialog.pendingRequests, dialog.output, prompt);
+		expect(dialog.wire()).toEqual({
+			type: "extension_ui_request",
+			id: dialog.frame().id,
+			method: "select",
+			title: prompt.full,
+			options: [
+				"Approve Directory: ~/src",
+				"Always Approve Directory: ~/src",
+				"Approve Once",
+				"Approve write for this session",
+				"Deny",
+			],
+			approval: true,
+		});
+		expect(Object.hasOwn(dialog.frame(), "toolCallId")).toBe(false);
+		dialog.respond(response);
+		expect(await result).toEqual(expected);
+	});
+
+	it("approval select forwards toolCallId and cancels the remote dialog on abort", async () => {
+		const dialog = dialogHarness();
+		const controller = new AbortController();
+		const result = requestRpcApproval(
+			dialog.pendingRequests,
+			dialog.output,
+			{ full: "Allow tool: bash\nCommand: echo hi", compact: "Allow tool: bash" },
+			{ signal: controller.signal, toolCallId: "call_bash_1" },
+		);
+		const id = dialog.frame().id;
+		expect(dialog.wire()).toEqual({
+			type: "extension_ui_request",
+			id,
+			method: "select",
+			title: "Allow tool: bash\nCommand: echo hi",
+			options: ["Approve", "Deny"],
+			approval: true,
+			toolCallId: "call_bash_1",
+		});
+		controller.abort();
+		expect(await result).toBe("deny");
+		expect(dialog.frame(1)).toEqual({
+			type: "extension_ui_request",
+			id: expect.any(String),
+			method: "cancel",
+			targetId: id,
+		});
+		expect(dialog.pendingRequests.size).toBe(0);
+	});
+
+	it.each([
+		["explicit undefined", { toolCallId: undefined }, false],
+		["empty string", { toolCallId: "" }, true],
+	] as const)(
+		"approval select handles %s toolCallId consistently with !== undefined",
+		async (_label, dialogOptions, expectedPresent) => {
+			const dialog = dialogHarness();
+			const result = requestRpcApproval(
+				dialog.pendingRequests,
+				dialog.output,
+				{ full: "Allow tool: bash", compact: "Allow tool: bash" },
+				dialogOptions,
+			);
+			expect(Object.hasOwn(dialog.frame(), "toolCallId")).toBe(expectedPresent);
+			if (expectedPresent) {
+				expect(dialog.wire()).toMatchObject({ approval: true, toolCallId: dialogOptions.toolCallId });
+			} else {
+				expect(Object.hasOwn(dialog.wire(), "toolCallId")).toBe(false);
+			}
+			dialog.respond({ value: "Approve" });
+			expect(await result).toBe("once");
+		},
+	);
 
 	it.each([undefined, true, false])("input carries secret=%p on the wire only when given", async secret => {
 		const dialog = dialogHarness();

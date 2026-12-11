@@ -4759,6 +4759,9 @@ pub struct SelectUiRequest {
 	pub approval: Option<bool>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub timeout: Option<i64>,
+	/// Tool call awaiting approval, matching the session's `tool_approval_requested` entry when known.
+	#[serde(rename = "toolCallId", default, skip_serializing_if = "Option::is_none")]
+	pub tool_call_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

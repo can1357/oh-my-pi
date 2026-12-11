@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- RPC tool-approval `select` requests now include `approval: true` and, when known, `toolCallId`, so RPC clients can correlate them with `tool_approval_requested` journal entries ([#22046](https://github.com/can1357/oh-my-pi/issues/22046), [#22135](https://github.com/can1357/oh-my-pi/pull/22135) by [@kvnloo](https://github.com/kvnloo))
+
 ## [19.5.1] - 2026-12-11
 
 ### Added

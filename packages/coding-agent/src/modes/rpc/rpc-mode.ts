@@ -22,6 +22,9 @@ import { routedModelsAreEqual } from "@oh-my-pi/pi-catalog/models";
 import { $env, isRecord, logger, Snowflake, stringifyJsonLine, toError } from "@oh-my-pi/pi-utils";
 import { clearPluginRootsAndCaches, resolveActiveProjectRegistryPath } from "../../discovery/helpers";
 import {
+	type ExtensionApprovalAnswer,
+	type ExtensionApprovalDialogOptions,
+	type ExtensionApprovalPrompt,
 	type ExtensionAskDialogQuestion,
 	type ExtensionAskDialogResult,
 	type ExtensionAskDialogSubmitResult,
@@ -81,6 +84,7 @@ import { executeAcpBuiltinSlashCommand } from "../../slash-commands/acp-builtins
 import { buildAvailableSlashCommands } from "../../slash-commands/available-commands";
 import { listLogoutAccounts, logoutCredential } from "../../slash-commands/helpers/logout";
 import { cfgSttEnabled } from "../../stt/settings";
+import { approvalAnswerForChoice, approvalChoiceLabels } from "../../tools/approval";
 import { defaultLoadModeForToolName } from "../../tools/essential-tools";
 import type { EventBus } from "../../utils/event-bus";
 import { selectRpcEntries } from "./rpc-compat";
@@ -1203,6 +1207,7 @@ export function requestRpcSelect(
 	title: string,
 	options: ExtensionUISelectItem[],
 	dialogOptions?: ExtensionUIDialogOptions,
+	extra?: { readonly approval?: true; readonly toolCallId?: string },
 ): Promise<string | undefined> {
 	// oxlint-disable-next-line unicorn/no-new-array -- length preallocation
 	const labels = new Array<string>(options.length);
@@ -1233,8 +1238,26 @@ export function requestRpcSelect(
 			markableCount: dialogOptions?.markableCount,
 			...(dialogOptions?.approval ? { approval: true } : {}),
 			timeout: dialogOptions?.timeout,
+			...(extra?.approval ? { approval: true } : {}),
+			...(extra?.toolCallId !== undefined ? { toolCallId: extra.toolCallId } : {}),
 		},
 		response => parseValueDialogResponse(response, dialogOptions),
+	);
+}
+
+/** Sends a tool-approval prompt as an RPC `select` request marked with `approval: true`. */
+export async function requestRpcApproval(
+	pendingRequests: Map<string, PendingExtensionRequest>,
+	output: RpcOutput,
+	prompt: ExtensionApprovalPrompt,
+	dialogOptions?: ExtensionApprovalDialogOptions,
+): Promise<ExtensionApprovalAnswer> {
+	return approvalAnswerForChoice(
+		prompt,
+		await requestRpcSelect(pendingRequests, output, prompt.full, approvalChoiceLabels(prompt), dialogOptions, {
+			approval: true,
+			toolCallId: dialogOptions?.toolCallId,
+		}),
 	);
 }
 
@@ -1895,6 +1918,13 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			dialogOptions?: ExtensionUIDialogOptions,
 		): Promise<string | undefined> {
 			return requestRpcSelect(this.pendingRequests, this.output, title, options, dialogOptions);
+		}
+
+		approve(
+			prompt: ExtensionApprovalPrompt,
+			dialogOptions?: ExtensionApprovalDialogOptions,
+		): Promise<ExtensionApprovalAnswer> {
+			return requestRpcApproval(this.pendingRequests, this.output, prompt, dialogOptions);
 		}
 
 		confirm(title: string, message: string, dialogOptions?: ExtensionUIDialogOptions): Promise<boolean> {

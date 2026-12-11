@@ -860,6 +860,8 @@ export type RpcExtensionUIRequest =
 			/** The select asks for a permission (such as a tool approval), not an answer. Omitted otherwise. */
 			approval?: boolean;
 			timeout?: number;
+			/** Tool call awaiting approval, matching the session's `tool_approval_requested` entry when known. */
+			toolCallId?: string;
 	  }
 	| { type: "extension_ui_request"; id: string; method: "confirm"; title: string; message: string; timeout?: number }
 	| {

@@ -188,6 +188,10 @@ export const frameDefs = {
 			"The select asks for a permission (such as a tool approval), not an answer. Omitted otherwise.",
 		),
 		"timeout?": "number.integer",
+		"toolCallId?": doc(
+			"string",
+			"Tool call awaiting approval, matching the session's `tool_approval_requested` entry when known.",
+		),
 	},
 	ConfirmUiRequest: {
 		type: UI,

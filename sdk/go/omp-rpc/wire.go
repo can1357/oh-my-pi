@@ -6030,6 +6030,8 @@ type SelectUiRequest struct {
 	// The select asks for a permission (such as a tool approval), not an answer. Omitted otherwise.
 	Approval *bool  `json:"approval,omitempty"`
 	Timeout  *int64 `json:"timeout,omitempty"`
+	// Tool call awaiting approval, matching the session's `tool_approval_requested` entry when known.
+	ToolCallID *string `json:"toolCallId,omitempty"`
 }
 
 func (v *SelectUiRequest) UnmarshalJSON(data []byte) error {
@@ -6051,6 +6053,7 @@ func (v *SelectUiRequest) decodeFrom(raw map[string]json.RawMessage) error {
 	d.optional("markableCount", &out.MarkableCount)
 	d.optional("approval", &out.Approval)
 	d.optional("timeout", &out.Timeout)
+	d.optional("toolCallId", &out.ToolCallID)
 	if d.err != nil {
 		return d.err
 	}

@@ -217,6 +217,7 @@ async function approvePreludeInvocation(
 		requestApproval(ui, subject, parameters, {
 			reason: resolved.reason,
 			signal: context.signal,
+			toolCallId: context.toolCallId,
 			broker: broker
 				? {
 						broker,
