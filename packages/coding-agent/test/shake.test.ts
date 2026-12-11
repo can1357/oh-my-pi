@@ -258,6 +258,25 @@ describe("AgentSession shake", () => {
 			expect(rewrite).not.toHaveBeenCalled();
 		});
 
+		it("elides history behind an OpenAI remote compaction that the active model reads instead of replaying", async () => {
+			seedToolResult("X".repeat(4000));
+			const keptId = sessionManager.appendMessage(userText("kept", Date.now()));
+			const compactionItem = { type: "compaction", encrypted_content: "opaque-native-state" };
+			sessionManager.appendCompaction("Remote compaction placeholder", "Remote compaction", keptId, 10_000, {
+				method: "remote",
+				preserveData: {
+					openaiRemoteCompaction: { provider: "openai", replacementHistory: [compactionItem], compactionItem },
+				},
+			});
+			appendRecentProtectedTail();
+			syncAgent();
+
+			const result = await session.shake("elide");
+
+			expect(result).toMatchObject({ mode: "elide", toolResultsDropped: 1 });
+			expect(branchToolResults()[0]!.prunedAt).toBeGreaterThan(0);
+		});
+
 		it("does not commit an asynchronous shake to a different branch", async () => {
 			seedToolResult("X".repeat(4_000));
 			appendRecentProtectedTail();
