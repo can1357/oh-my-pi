@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed long sessions in Tern losing recent prompts and replies while keeping old tool cards.
+
 ## [19.5.1] - 2026-12-11
 
 ### Added
