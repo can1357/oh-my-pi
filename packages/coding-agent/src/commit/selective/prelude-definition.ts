@@ -113,7 +113,8 @@ export function createCommitPrelude(session: ToolSession): HostEvalPreludeDefini
 		let chars = 0;
 		for (const entry of drafts.values()) chars += entry.draft.textChars;
 		for (const [id, entry] of drafts) {
-			if (id === keepId || (drafts.size <= MAX_DRAFTS && chars <= MAX_DRAFT_CHARS)) break;
+			if (drafts.size <= MAX_DRAFTS && chars <= MAX_DRAFT_CHARS) break;
+			if (id === keepId) continue;
 			drafts.delete(id);
 			chars -= entry.draft.textChars;
 		}
@@ -144,9 +145,12 @@ export function createCommitPrelude(session: ToolSession): HostEvalPreludeDefini
 		const { draft, scope } = lookup(params.draft);
 		switch (params.action) {
 			case "show": {
-				const text = await draft.show(params.path, signal);
-				trim(draft.id);
-				return { text, details: undefined };
+				try {
+					const text = await draft.show(params.path, signal);
+					return { text, details: undefined };
+				} finally {
+					trim(draft.id);
+				}
 			}
 			case "diff": {
 				const patch = draft.diff();
@@ -159,9 +163,12 @@ export function createCommitPrelude(session: ToolSession): HostEvalPreludeDefini
 			case "take":
 			case "drop": {
 				const target = { path: params.path, units: params.units, grep: params.grep };
-				const message = params.action === "take" ? await draft.take(target, signal) : draft.drop(target);
-				trim(draft.id);
-				return { text: `${message}\n${draft.summary()}`, details: undefined };
+				try {
+					const message = params.action === "take" ? await draft.take(target, signal) : draft.drop(target);
+					return { text: `${message}\n${draft.summary()}`, details: undefined };
+				} finally {
+					trim(draft.id);
+				}
 			}
 			case "commit": {
 				const outcome = await commitSelection(
