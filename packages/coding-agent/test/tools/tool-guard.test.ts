@@ -264,7 +264,7 @@ describe("tool guard", () => {
 		const judgedState = async (session: AgentSession): Promise<unknown> => {
 			session.agent.appendMessage(answered);
 			const requests = judge.requests.length;
-			await session.extensionRunner!.runToolGuard(bash, { command: "git push --force origin main" }, "exec");
+			await session.extensionRunner!.runToolGuard(call(bash, { command: "git push --force origin main" }, "exec"));
 			return judge.requests[requests].state;
 		};
 		const settings = { "tools.guard.enabled": true };
@@ -588,7 +588,7 @@ describe("tool guard", () => {
 			hasUI: false,
 			skills: [],
 			getSessionFile: () => null,
-			settings: Settings.isolated({ "async.enabled": false, "bashInterceptor.enabled": false }),
+			settings: Settings.isolated({ "bashInterceptor.enabled": false }),
 			getClientBridge: () => undefined,
 		} as unknown as ToolSession);
 		// `execute` takes the bash tool's own input type; the guard never runs it, it reads its name and directory.
