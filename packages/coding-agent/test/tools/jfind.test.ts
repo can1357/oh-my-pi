@@ -30,6 +30,7 @@ import * as jfindTree from "@oh-my-pi/pi-coding-agent/tools/jfind/tree";
 import { resolveSearchResultPath } from "@oh-my-pi/pi-coding-agent/tools/path-utils";
 import { cfgFindTimeoutMs } from "@oh-my-pi/pi-coding-agent/tools/settings";
 import { ToolAbortError } from "@oh-my-pi/pi-coding-agent/tools/tool-errors";
+import * as natives from "@oh-my-pi/pi-natives";
 import { formatDuration, removeWithRetries } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
 import { rejectionOf } from "../helpers/rejection";
@@ -579,6 +580,83 @@ describe("jfind cascade", () => {
 		return tick.promise;
 	};
 
+	function stubPhaseTimeout() {
+		let phase: AbortController;
+		vi.spyOn(AbortSignal, "timeout").mockImplementation(() => {
+			phase = new AbortController();
+			return phase.signal;
+		});
+		return () => phase.abort();
+	}
+
+	it("keeps streamed keyword counts when a stalled scan reaches its share of the deadline", async () => {
+		const dir = await fillerTree();
+		const expire = stubPhaseTimeout();
+		vi.spyOn(natives, "grep").mockImplementation(async options => {
+			options.onMatches!([{ path: fillerName(29), lineNumber: 1, line: "token" }]);
+			expire();
+			options.onMatches!([{ path: fillerName(28), lineNumber: 1, line: "token token" }]);
+			throw new Error("scan cancelled");
+		});
+		const result = await cascade(dir, {
+			judge: new FakeJudge(request => (stateOf(request).file === fillerName(29) ? 1 : 0.5)),
+			deadline: new AbortController().signal,
+			deadlineAt: performance.now() + 20_000,
+		});
+		expect(result.coverage).toBe("partial");
+		expect(result.ranking.read[0]).toBe(fillerName(29));
+		expect(result.hits[0]?.rel).toBe(fillerName(29));
+		expect(result.stats.failed).toBe(0);
+	});
+
+	it.each(["tree", "files"])("reserves verification time when %s ranking stalls", async wave => {
+		const dir = await tree({ "token.ts": "export const token = 1;\n" });
+		const expire = stubPhaseTimeout();
+		const deadline = new AbortController();
+		const answers = new FakeJudge(request => {
+			if (waveOf(request) !== wave) return 0.9;
+			// A judge that ignores cancellation must not veto a later verification.
+			expire();
+			return 0;
+		});
+		const result = await cascade(dir, {
+			judge: answers,
+			deadline: deadline.signal,
+			deadlineAt: performance.now() + 20_000,
+		});
+		expect(result.hits.map(hit => hit.rel)).toEqual(["token.ts"]);
+		expect(result.coverage).toBe("partial");
+		expect(result.stats.failed).toBe(1);
+		expect(result.timeout).toBeUndefined();
+	});
+
+	it("verifies strong sketches before an unanswered batch can exhaust the deadline or passage cap", async () => {
+		// 60 windows. The first 46 lose their sketch request, including the first 15 files.
+		const files: Record<string, string> = {};
+		for (let i = 0; i < 20; i++) files[fillerName(i)] = `${"x".repeat(4095)}\n`.repeat(3);
+		const dir = await tree(files);
+		const deadline = new AbortController();
+		const judge = new FakeJudge((request, key) => {
+			if (waveOf(request) === "tree") return 0.5;
+			const state = stateOf(request);
+			const names = state.files as Record<string, string>;
+			if (names.f0) return new Error("sketch batch lost");
+			const [id] = (state.passages as Record<string, [string, string]>)[key]!;
+			return names[id] === fillerName(19) ? 0.95 : 0.6;
+		});
+		const verifyJudge = new FakeJudge(() => 1);
+		const verify = verifyJudge.judge.bind(verifyJudge);
+		vi.spyOn(verifyJudge, "judge").mockImplementation(async request => {
+			if (stateOf(request).file === fillerName(19)) return verify(request);
+			await macrotask();
+			deadline.abort();
+			throw new Error("interrupted");
+		});
+		const result = await cascade(dir, { judge, verifyJudge, deadline: deadline.signal });
+		expect(result.hits.map(hit => hit.rel)).toEqual([fillerName(19)]);
+		expect(result.timeout).toEqual({ verified: 3, passages: 40 });
+	});
+
 	it("returns the hits verified before find's deadline, marked partial", async () => {
 		const dir = await tree({
 			"a.ts": "export function refreshToken() { return 1; }\n",
@@ -738,17 +816,15 @@ describe("jfind cascade", () => {
 
 	it("times out Spotlight before the find deadline so the judge can still return hits", async () => {
 		const dir = await tree({ "match.ts": "export const match = 1;\n" });
-		const reserved = new AbortController();
-		const realTimeout = AbortSignal.timeout.bind(AbortSignal);
-		vi.spyOn(AbortSignal, "timeout").mockImplementation(ms => (ms <= 10_000 ? reserved.signal : realTimeout(ms)));
+		const expire = stubPhaseTimeout();
 		const { spotlight } = fakeSpotlight(() => {
-			reserved.abort();
+			expire();
 			return new Error("ranking cancelled");
 		});
 		const result = await cascade(dir, {
 			judge: new FakeJudge(() => 0.9),
 			spotlight,
-			deadline: realTimeout(20_000),
+			deadline: new AbortController().signal,
 			deadlineAt: performance.now() + 20_000,
 		});
 		expect(result.ranking.spotlight?.error).toContain("no answer within");
