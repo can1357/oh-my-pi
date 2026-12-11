@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [19.5.0] - 2026-12-11
+
 ### Breaking Changes
 
 - Removed `getSessionOwnersDir()`. The daemon now tracks live session ownership, so there is no longer a per-session lock directory to inspect.

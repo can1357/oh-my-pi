@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [19.5.0] - 2026-12-11
+
 ### Breaking Changes
 
 - Use `@int:` (Integrations) in place of `@mcp:` and rename the theme symbol `mention.mcp` to `mention.integration`.
