@@ -17,6 +17,10 @@
 - When a hashline edit anchors on lines no read showed, the rejection prints the rows around them too and every shown row counts as read, so an edit off by a row or two applies on the resend; a header with no ops now names the op forms to put under it
 - `git://diff` and `git://commit` no longer drop patches on large files and automatically spill patches over 64 KiB to `local://<N>.log` ([#22496](https://github.com/can1357/oh-my-pi/pull/22496) by [@asuffield](https://github.com/asuffield)).
 
+### Changed
+
+- On macOS, an automatic retry now waits for the machine to fully wake when it would run during a Power Nap or maintenance dark wake with the lid closed, instead of sending a request that stalls and re-writes the prompt cache; `power.sleepPrevention = "system"` keeps retrying as before ([#19543](https://github.com/can1357/oh-my-pi/issues/19543))
+
 ### Fixed
 
 - The status line draws the auto thinking marker and the resolved level icon with a space between them instead of touching as one glyph ([#22512](https://github.com/can1357/oh-my-pi/pull/22512) by [@akainth015](https://github.com/akainth015))
