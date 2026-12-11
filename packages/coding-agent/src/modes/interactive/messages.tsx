@@ -212,6 +212,7 @@ function customFace(
 					content={skill.content}
 					details={skill.details}
 					imageLinks={imageLinks}
+					magicKeywords={env.magicKeywords}
 					{...(fold ?? { expanded: env.expanded })}
 				/>
 			),
