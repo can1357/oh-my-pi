@@ -4915,9 +4915,9 @@ export class SessionMaintenance {
 
 			hookContext = result?.context;
 			hookPrompt = result?.prompt;
-			// Extensions may not supply engine-owned provider replay or snapcompact archive keys.
+			// Extensions may not supply engine-owned provider replay, snapcompact archive or retained-prompt budget keys.
 			preserveData = snapcompact.stripProviderCompactionPreserveData(result?.preserveData);
-			preserveData = snapcompact.stripPreservedArchive(preserveData);
+			preserveData = stripSnapcompactState(preserveData);
 		}
 
 		if (hookCompaction) {
