@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Qwen-Coder models on Ollama no longer leak their chat-template `<tool_call><function=…><parameter=…>` markup into visible text: the qwen scanner heals it into a real tool call, keeps HTML inside parameter values from becoming phantom calls, and parses the hermes-JSON `<tool_call>` shape natively ([#22285](https://github.com/can1357/oh-my-pi/issues/22285))
+
 ## [19.4.10] - 2026-12-09
 
 ### Added
