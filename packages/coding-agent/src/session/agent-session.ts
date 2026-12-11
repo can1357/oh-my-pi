@@ -17289,7 +17289,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// A guest replica would run the turn with guest credentials; the IRC bus refuses it before enqueueing.
 		if (this.isCollabReplica()) {
 			return Promise.reject(
-				new Error("Collab guest replica cannot receive IRC messages: a local turn would run with guest credentials."),
+				new Error(
+					"Collab guest replica cannot receive IRC messages: a local turn would run with guest credentials.",
+				),
 			);
 		}
 		// The sender's context is active here; the delivery is the recipient's work.
