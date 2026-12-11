@@ -3,7 +3,7 @@
 // text: it is stored as redacted thinking and replayed on the reasoning field,
 // which SubQ decrypts back into its prompt.
 import { expect, it } from "bun:test";
-import { convertMessages } from "@oh-my-pi/pi-ai/providers/openai-completions";
+import { convertMessages, streamOpenAICompletions } from "@oh-my-pi/pi-ai/providers/openai-completions";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai/types";
 import { assistantMessage } from "./helpers/tai8";
 import { scriptedChat, testModel } from "./helpers/uai7";
@@ -88,4 +88,68 @@ it("still replays non-trace redacted blocks as LiteLLM thinking_blocks", () => {
 	expect(assistant).toMatchObject({
 		thinking_blocks: [{ type: "redacted_thinking", data: "QUJDREVGRw==" }],
 	});
+});
+
+const otherModel = testModel({
+	id: "other-model",
+	api: "openai-completions",
+	provider: "other",
+	baseUrl: "https://other.example/v1",
+	reasoning: true,
+	compat: { reasoningContentField: "reasoning" },
+});
+
+it("leaves trace-shaped reasoning untouched on a provider without the trace policy", async () => {
+	const { result } = await scriptedChat(otherModel, { reasoning: "low" }, [
+		{ reasoning: "rt1.0.QUJD" },
+		{ reasoning: "REVGRw==" },
+		{ content: "done" },
+	]);
+	expect(result.stopReason).toBe("stop");
+	expect(result.content.some(block => block.type === "redactedThinking")).toBe(false);
+	expect(result.content).toContainEqual(
+		expect.objectContaining({ type: "thinking", thinking: trace, thinkingSignature: "reasoning" }),
+	);
+});
+
+it("replays a trace-shaped redacted block as thinking_blocks without the trace policy", () => {
+	const turn = assistantMessage(
+		[
+			{ type: "redactedThinking", data: trace },
+			{ type: "text", text: "ready" },
+		],
+		{
+			api: otherModel.api,
+			provider: otherModel.provider,
+			model: otherModel.id,
+		},
+	);
+	const messages = convertMessages(otherModel, { messages: [turn] }, otherModel.compat);
+	const assistant = messages.find(message => message.role === "assistant");
+	expect((assistant as Record<string, unknown> | undefined)?.reasoning).toBeUndefined();
+	expect(assistant).toMatchObject({ thinking_blocks: [{ type: "redacted_thinking", data: trace }] });
+});
+
+it("reports a truncated trace-only stream as incomplete instead of completing", async () => {
+	const chunk = {
+		id: "chatcmpl-test",
+		object: "chat.completion.chunk",
+		created: 0,
+		model: model.id,
+		choices: [{ index: 0, delta: { reasoning: trace } }],
+	};
+	const result = await streamOpenAICompletions(
+		model,
+		{ messages: [{ role: "user", content: [{ type: "text", text: "hi" }], timestamp: Date.now() }] },
+		{
+			apiKey: "test-key",
+			reasoning: "low",
+			fetch: async () =>
+				new Response(`data: ${JSON.stringify(chunk)}\n\n`, {
+					headers: { "content-type": "text/event-stream" },
+				}),
+		},
+	).result();
+	expect(result.stopReason).toBe("error");
+	expect(result.errorMessage).toContain("finish_reason");
 });

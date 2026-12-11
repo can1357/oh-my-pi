@@ -310,7 +310,7 @@ export const subqWire: JudgmentWire = {
 		mimeTypes: ["image/png", "image/jpeg", "image/webp"],
 		maxCount: 16,
 		maxBytes: 4 * 1024 * 1024,
-		maxTotalBytes: 8 * 1024 * 1024,
+		maxTotalBytes: 23 * 1024 * 1024,
 	},
 	ignoresImageDetail: true,
 	encode(request, model) {

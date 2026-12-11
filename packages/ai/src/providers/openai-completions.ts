@@ -438,14 +438,17 @@ export function isLiteLLMThinkingSignature(signature: string | undefined): signa
  * signatures and redacted blocks on cross-model replays, so only the issuing
  * model ever receives them back.
  */
-function encodeLiteLLMThinkingBlocks(content: AssistantMessage["content"]): LiteLLMThinkingBlock[] {
+function encodeLiteLLMThinkingBlocks(
+	content: AssistantMessage["content"],
+	skipEncryptedTraces: boolean,
+): LiteLLMThinkingBlock[] {
 	const blocks: LiteLLMThinkingBlock[] = [];
 	for (const block of content) {
 		if (block.type === "thinking") {
 			const signature = block.thinkingSignature;
 			if (!isLiteLLMThinkingSignature(signature)) continue;
 			blocks.push({ type: "thinking", thinking: block.thinking, signature });
-		} else if (block.type === "redactedThinking" && !isEncryptedReasoningTrace(block.data)) {
+		} else if (block.type === "redactedThinking" && !(skipEncryptedTraces && isEncryptedReasoningTrace(block.data))) {
 			blocks.push({ type: "redacted_thinking", data: block.data });
 		}
 	}
@@ -1080,6 +1083,7 @@ const streamOpenAICompletionsOnce = (
 			let activeReasoningEffortFallbackKey: string | undefined;
 			let activeRequestParams: OpenAICompletionsParams | undefined;
 			let reasoningOpaqueReplay = false;
+			let encryptedReasoningTrace = false;
 			const providerSessionState = getOpenAICompletionsProviderSessionState(
 				model,
 				baseUrl,
@@ -1096,6 +1100,7 @@ const streamOpenAICompletionsOnce = (
 				const builtParams = buildParams(model, context, options, effectiveToolStrictModeOverride);
 				appliedStrictTools = builtParams.strictToolsApplied;
 				reasoningOpaqueReplay = builtParams.reasoningOpaqueReplay;
+				encryptedReasoningTrace = builtParams.encryptedReasoningTrace;
 				let params = builtParams.params;
 				// Tool-triggered suppression is a hard wire constraint; cached
 				// enabled-effort negotiation must not overwrite its `none`.
@@ -1488,6 +1493,10 @@ const streamOpenAICompletionsOnce = (
 			const appendReasoningFieldDelta = (thinking: string, field: string): void => {
 				if (explicitReasoningDeltasMayBeCumulative) {
 					appendThinkingDelta(thinking, field, "cumulative");
+					return;
+				}
+				if (!encryptedReasoningTrace) {
+					appendThinkingDelta(thinking, field);
 					return;
 				}
 				const held = heldEncryptedReasoning;
@@ -2121,7 +2130,11 @@ const streamOpenAICompletionsOnce = (
 			// `[DONE]` alone, so finalize those as the default `stop`
 			// (mapStopReason(null)) instead of surfacing a false incomplete-stream
 			// error and retrying every turn.
-			if (streamFinishedAt === undefined && !sawDoneSentinel && output.content.length > 0) {
+			if (
+				streamFinishedAt === undefined &&
+				!sawDoneSentinel &&
+				(output.content.length > 0 || heldEncryptedReasoning !== undefined)
+			) {
 				throw new AIError.ProviderResponseError(
 					"OpenAI completions stream closed before a finish_reason was received",
 					{ provider: model.provider, kind: "incomplete-stream" },
@@ -2461,6 +2474,7 @@ function buildParams(
 	strictToolsApplied: boolean;
 	reasoningEffortFallbackAllowed: boolean;
 	reasoningOpaqueReplay: boolean;
+	encryptedReasoningTrace: boolean;
 } {
 	const initialPolicy = resolveOpenAICompatForRequest(model, options, Boolean(context.tools?.length));
 	const initialCompat = initialPolicy.compat as ResolvedOpenAICompat;
@@ -2664,6 +2678,7 @@ function buildParams(
 		strictToolsApplied,
 		reasoningEffortFallbackAllowed: finalPolicy.reasoning.disableReason !== "tools",
 		reasoningOpaqueReplay: compat.reasoningOpaqueReplay,
+		encryptedReasoningTrace: compat.encryptedReasoningTrace === true,
 	};
 }
 
@@ -3125,7 +3140,10 @@ export function convertMessages(
 				}
 			}
 
-			const liteLLMThinkingBlocks = encodeLiteLLMThinkingBlocks(msg.content);
+			const liteLLMThinkingBlocks = encodeLiteLLMThinkingBlocks(
+				msg.content,
+				compat.encryptedReasoningTrace === true,
+			);
 			if (liteLLMThinkingBlocks.length > 0) assistantMsg.thinking_blocks = liteLLMThinkingBlocks;
 			// Replay encrypted traces on the configured reasoning field: the
 			// endpoint decrypts them back into its prompt. They are stored as
@@ -3134,7 +3152,7 @@ export function convertMessages(
 			const encryptedReasoningTraces = msg.content.flatMap(block =>
 				block.type === "redactedThinking" && isEncryptedReasoningTrace(block.data) ? [block.data] : [],
 			);
-			if (encryptedReasoningTraces.length > 0) {
+			if (compat.encryptedReasoningTrace && encryptedReasoningTraces.length > 0) {
 				const reasoningField = compat.reasoningContentField ?? "reasoning_content";
 				if (!assistantMsg[reasoningField]) assistantMsg[reasoningField] = encryptedReasoningTraces.join("\n");
 			}

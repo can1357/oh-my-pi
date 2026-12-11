@@ -1337,6 +1337,16 @@ describe("NativeJudge Workers AI, Liquid AI and Nace Drex dialects", () => {
 		expect(sent).toHaveLength(0);
 	});
 
+	it("accepts a SubQ image batch above the retired 8 MiB total cap", async () => {
+		const { sent, fetch } = recorder(() => Response.json(jsonAnswer));
+		const images = [png(3 * 1024 * 1024), png(3 * 1024 * 1024), png(3 * 1024 * 1024)];
+
+		await createNativeJudge(subq, { apiKey: "subq_sk_test", fetch }).judge({ state, questions: URGENT, images });
+
+		expect(sent).toHaveLength(1);
+		expect(sent[0].url).toBe("https://api.subq.ai/v1/systemone");
+	});
+
 	it("posts Workers AI to a base URL without <account> with no account id, decoding the bare System One body", async () => {
 		const { sent, fetch } = recorder(() => Response.json(jsonAnswer));
 		const judge = createNativeJudge(proxiedClef, { apiKey: "proxy-token", fetch });
