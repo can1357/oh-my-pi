@@ -3,6 +3,9 @@ import * as vm from "node:vm";
 import { $which } from "@oh-my-pi/pi-utils";
 import { type Document, parseHTML } from "@oh-my-pi/pi-utils/dom";
 import { Marked } from "@oh-my-pi/pi-utils/marked";
+import { PYTHON_INTERRUPT_EVENT_ENV, WindowsInterruptEvent } from "../../src/eval/py/windows-interrupt";
+import { compactionEntryLabel } from "../../src/session/compaction/transcript-label";
+import { portableCompactionSymbols } from "../../src/session/compaction/portable-symbols";
 
 /** One NDJSON frame the Python eval runner writes to stdout. */
 export interface RunnerFrame {
@@ -13,6 +16,7 @@ export interface RunnerFrame {
 	cancelled?: boolean;
 	ename?: string;
 	evalue?: string;
+	traceback?: string[];
 }
 
 export const pythonPath = Bun.env.PYTHON ?? ($which("python3") ? "python3" : "python");
@@ -25,6 +29,8 @@ export interface PyRunner extends AsyncDisposable {
 	nextFrame(): Promise<RunnerFrame>;
 	/** Frames tagged `id`, through its done frame; frames of other ids are skipped. */
 	framesOf(id: string): Promise<RunnerFrame[]>;
+	/** Interrupts cell `id` as the host does: an `interrupt` request on POSIX, the named event on Windows. */
+	interrupt(id: string): void;
 	/** Sends `{ id, code, ...extra }` and returns {@link framesOf} that id. */
 	cell(id: string, code: string, extra?: Record<string, unknown>): Promise<RunnerFrame[]>;
 	/** Asks the runner to exit and resolves its exit code. */
@@ -32,13 +38,21 @@ export interface PyRunner extends AsyncDisposable {
 	stderr: Promise<string>;
 }
 
+let runnerCount = 0;
+
 export function spawnRunner(): PyRunner {
+	const env: Record<string, string | undefined> = { ...process.env, PYTHONUNBUFFERED: "1", PYTHONIOENCODING: "utf-8" };
+	const interruptEvent =
+		process.platform === "win32"
+			? WindowsInterruptEvent.create(`Local\\omp-test-python-interrupt-${process.pid}-${++runnerCount}`)
+			: null;
+	if (interruptEvent) env[PYTHON_INTERRUPT_EVENT_ENV] = interruptEvent.name;
 	const proc = Bun.spawn([pythonPath, "-u", runnerPath], {
 		cwd: repoRoot,
 		stdin: "pipe",
 		stdout: "pipe",
 		stderr: "pipe",
-		env: { ...process.env, PYTHONUNBUFFERED: "1", PYTHONIOENCODING: "utf-8" },
+		env,
 	});
 	const stderr = new Response(proc.stderr).text();
 	const reader = proc.stdout.getReader();
@@ -77,6 +91,10 @@ export function spawnRunner(): PyRunner {
 		nextFrame,
 		framesOf,
 		stderr,
+		interrupt(id) {
+			if (interruptEvent) interruptEvent.set();
+			else send({ id, type: "interrupt" });
+		},
 		cell(id, code, extra) {
 			send({ id, code, ...extra });
 			return framesOf(id);
@@ -99,6 +117,8 @@ export function spawnRunner(): PyRunner {
 				// Reader may already be released.
 			}
 			proc.kill("SIGKILL");
+			await proc.exited;
+			interruptEvent?.close();
 		},
 	};
 }
@@ -164,6 +184,8 @@ export function renderExportViewer(
 		window,
 		document,
 		ompMarkdown: { Marked },
+		ompCompactionEntryLabel: (entry: Parameters<typeof compactionEntryLabel>[0]) =>
+			compactionEntryLabel(entry, portableCompactionSymbols),
 		hljs: { getLanguage: () => false, highlight: () => ({ value: "" }), highlightAuto: () => ({ value: "" }) },
 		URL,
 		URLSearchParams,

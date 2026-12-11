@@ -2,6 +2,26 @@
 
 ## [Unreleased]
 
+### Changed
+
+- `readerImagesReadResults()` now supports `"catalog-endpoint"` rules from `snapcompact-image-reads`, restricting host-scoped `read`-result imaging to direct requests against the provider's own catalog endpoint ([#22401](https://github.com/can1357/oh-my-pi/pull/22401) by [@will-bogusz](https://github.com/will-bogusz))
+
+### Fixed
+
+- Foveated snapcompact archives now respect per-reader maximum frame-size limits for dense middle frames, keeping 2048px Gemini middle frames legible (`256x93`) instead of rendering `8on16-bw` (`256x128`) grids ([#22399](https://github.com/can1357/oh-my-pi/pull/22399) by [@will-bogusz](https://github.com/will-bogusz))
+
+## [19.4.5] - 2026-12-05
+
+### Added
+
+- Added `setFallbackProviderImageBudget()`: overrides the 5-image budget for deployments no catalog rule names, or lifts it with `"off"` ([#20477](https://github.com/can1357/oh-my-pi/issues/20477))
+- Added `readerTakesArchiveText()`: whether a model reads an archive's kept text in place of its frames (catalog `snapcompact-text-archive`) ([#21647](https://github.com/can1357/oh-my-pi/pull/21647) by [@will-bogusz](https://github.com/will-bogusz))
+- Added `archiveInShape()`, which tells whether an archive's frames are drawn in a given shape ([#19620](https://github.com/can1357/oh-my-pi/pull/19620) by [@will-bogusz](https://github.com/will-bogusz))
+
+### Changed
+
+- Snapcompact frame shapes now follow the catalog's classification of the reading model instead of matching its id: a custom model gets its lineage's (one classified as Gemini gets Gemini's 2048px frames), and OpenAI o-series models on Anthropic and Bedrock wires and Abliteration's GLM models now get their lineage's grid instead of their wire's ([#19880](https://github.com/can1357/oh-my-pi/pull/19880) by [@will-bogusz](https://github.com/will-bogusz))
+
 ## [19.4.2] - 2026-12-03
 
 ### Breaking Changes

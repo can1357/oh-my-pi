@@ -174,6 +174,8 @@ export interface CompiledDiscovery {
 	trailingMarkers: string[];
 	/** Markers stripped only for proxy-reference recovery, never canonical coalescing. */
 	referenceOnlyTrailingMarkers: string[];
+	/** The reference-only markers the frontier chart folds into the model they serve. */
+	frontierTrailingMarkers: string[];
 	/** Provider → reviewed base ids the generator projects `-pro` reasoning aliases from. */
 	proReasoningAliases: Record<string, string[]>;
 	/** Providers swept for stale generated pro aliases during regeneration. */
@@ -492,6 +494,8 @@ export interface CompiledCallback {
 	hostname: string;
 	redirectUri?: CompiledAuthValue;
 	portFallback: boolean;
+	/** Second port the provider has also registered for this redirect URI. */
+	fallbackPort?: number;
 	manualOnly: boolean;
 	/** Temporarily receive a custom-scheme redirect through the native OS handler. */
 	nativeScheme: boolean;
@@ -623,6 +627,8 @@ export interface CompiledAuthProvider {
 	listedFrom?: number;
 	/** Why the provider is turned off: no login, and no credential of any source reaches it. */
 	disabled?: string;
+	/** When {@link disabled} takes effect (`disabled … from="<instant>"`, Unix ms); always in effect when absent. */
+	disabledFrom?: number;
 	/**
 	 * The `/login` menu this provider shares with related sign-in methods
 	 * (`login-group` in `auth/_order.kdl`): `title` heads the menu, `label` is

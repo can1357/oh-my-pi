@@ -43,10 +43,10 @@ function themeSymbols(): AtomSymbols {
 }
 
 function mentionAppearance(atom: Extract<RichTextAtom, { type: "mention" }>): { glyph: string; color: string } {
+	// A card-form title (a peer's or a past session's) brings its own icon.
 	if (atom.url.startsWith("agent://")) {
-		return atom.agent
-			? { glyph: "mention.agent", color: "statusLineSubagents" }
-			: { glyph: "mention.peer", color: "customMessageLabel" };
+		if (atom.agent) return { glyph: "mention.agent", color: "statusLineSubagents" };
+		return { glyph: splitCardTitle(atom.label) ? "" : "mention.peer", color: "customMessageLabel" };
 	}
 	const kind = /^(?:git:\/\/(diff|branch|commit|tag)(?:\/|$)|(pr|issue):\/\/)/.exec(atom.url);
 	const style = mentionStyle(atom.category);

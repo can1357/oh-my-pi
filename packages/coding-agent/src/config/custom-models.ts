@@ -2,6 +2,7 @@ import type { Api, Model, ModelSpec, RemoteCompactionConfig } from "@oh-my-pi/pi
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { getVariantAliasSources, resolveVariantSelector } from "@oh-my-pi/pi-catalog/compat/collapse";
 import {
+	costReference,
 	getBundledModelReferenceIndex,
 	inheritReferenceThinking,
 	resolveModelReference,
@@ -115,13 +116,32 @@ export function buildCustomModelOverlay(
 	};
 }
 
+/**
+ * Whether `reasoning_effort` is sent, and which wire value each tier maps to,
+ * are host contracts, not model facts: the global reference may belong to
+ * another provider, so only a same-provider reference lends them, as with its
+ * thinking.
+ */
+function referenceCompatForProvider(
+	reference: Model<Api> | undefined,
+	provider: string,
+): Model<Api>["compatConfig"] | undefined {
+	const compat = reference?.compatConfig;
+	if (!compat || reference.provider === provider) return compat;
+	const lent: Record<string, unknown> = { ...compat };
+	delete lent.supportsReasoningEffort;
+	delete lent.omitReasoningEffort;
+	delete lent.reasoningEffortMap;
+	return lent as Model<Api>["compatConfig"];
+}
+
 export function finalizeCustomModel(resolvedModel: CustomModelOverlay, options: CustomModelBuildOptions): Model<Api> {
 	const reference = options.useDefaults
 		? resolveModelReference(resolvedModel.id, getBundledModelReferenceIndex())
 		: undefined;
 	const cost =
 		resolvedModel.cost ??
-		reference?.cost ??
+		costReference(resolvedModel.id, reference)?.cost ??
 		(options.useDefaults ? { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } : undefined);
 	const input = resolvedModel.input ?? reference?.input ?? (options.useDefaults ? ["text"] : undefined);
 	const supportsTools = resolvedModel.supportsTools ?? reference?.supportsTools;
@@ -154,7 +174,10 @@ export function finalizeCustomModel(resolvedModel: CustomModelOverlay, options: 
 		resolveHeaders: resolvedModel.resolveHeaders,
 		omitMaxOutputTokens: resolvedModel.omitMaxOutputTokens ?? reference?.omitMaxOutputTokens,
 		preferWebsockets: resolvedModel.preferWebsockets,
-		compat: mergeCompat(reference?.compatConfig, resolvedModel.compat),
+		compat: mergeCompat(
+			referenceCompatForProvider(reference, resolvedModel.providerType ?? resolvedModel.provider),
+			resolvedModel.compat,
+		),
 		tokenizer: resolvedModel.tokenizer,
 		contextPromotionTarget: resolvedModel.contextPromotionTarget,
 		compactionModel: resolvedModel.compactionModel,

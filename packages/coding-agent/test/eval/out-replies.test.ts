@@ -13,7 +13,7 @@ const sandbox = evalToolSandbox("eval-out-replies");
 function makeSession(): ToolSession {
 	const tools = new Map<string, Tool>();
 	const session = sandbox.session(
-		{ "async.enabled": false, "bash.autoBackground.enabled": false, "bashInterceptor.enabled": false },
+		{ "bashInterceptor.enabled": false },
 		{ tuiTranscript: true, getToolByName: name => tools.get(name) },
 	);
 	tools.set("write", new WriteTool(session));

@@ -9,6 +9,11 @@
  *   (once the block closes). A settled reply's ```svg fences become rasters
  *   in a terminal; a native terminal keeps them in its Markdown and draws
  *   them itself.
+ * - A standalone `<img>` / `<iframe>` line leaves the Markdown as an embed:
+ *   in a terminal once the reply settles, in a native terminal as soon as
+ *   its tag closes (so a picture streams in at the size it keeps). There,
+ *   consecutive pictures share a `col` (role `omp.embeds`) Tern lays out
+ *   side by side.
  * - Thinking is a quiet collapsible `section`: "Thinking…" with a starburst,
  *   a ticking timer and tok/s while it streams, then "Thought for 12s"
  *   (folded unless thinking stays expanded). Hidden thinking shows only the
@@ -16,8 +21,12 @@
  * - Images, then tool-result images, then the turn-ending error (an error
  *   card with the status chip and Retry / Copy error / Switch model, the
  *   abort label, or the recovered-retry note).
- * - Markers (served model, cache miss), the `↺ rewound` tag and the turn's
- *   usage line close the turn.
+ * - While the reply shows no progress, the connection line follows its
+ *   provider request (`request-line.tsx`); a settled reply whose request
+ *   retried or stalled keeps a request note among its markers.
+ * - Markers (served model, cache miss, request), the `↺ rewound` tag and the
+ *   turn's usage line close the turn; the usage line's hover adds the
+ *   request's first-token time, duration and request id.
  * - A reply that opens with an emoji reacts on the prompt before it: the
  *   emoji leaves the prose (`onReaction`).
  *
@@ -29,6 +38,7 @@ import {
 	computed,
 	effect,
 	For,
+	Index,
 	type JSXNode,
 	nativeRendering,
 	onCleanup,
@@ -54,12 +64,15 @@ import {
 	formatThinkingForDisplay,
 	hasDisplayableThinking,
 } from "../../../session/transcript/thinking-display";
-import { resolveAssistantErrorPresentation } from "../../../session/transcript/transcript-render-helpers";
+import {
+	assistantShowsError,
+	resolveAssistantErrorPresentation,
+} from "../../../session/transcript/transcript-render-helpers";
 import type { AssistantTextRenderer, AssistantThinkingRenderer } from "../../../extensibility/extensions/render-types";
 import { extensionTheme, renderExtension } from "../../extensions/render-output";
 import type { WireReferenceResolver } from "../../../atoms";
 import { type EmbedHost, EmbedFigure, parseEmbed } from "../figures/embed";
-import { figureSegments, mightHaveFigures, SvgFence } from "../figures/figure-markdown";
+import { figureSegments, holdPartialEmbed, mightHaveFigures, SvgFence } from "../figures/figure-markdown";
 import type { FigureCell } from "../figures/svg";
 import { ChartFigure } from "../figures/table-chart";
 import "../../styles/figures/figure";
@@ -69,6 +82,9 @@ import { ImageNode } from "./image";
 import { ReadGallery } from "./read-gallery";
 import { rewriteLinkDestinations } from "./links";
 import { CacheMissMarker, ServedModelMarker } from "./markers";
+import { RequestLine, RequestNote, requestDiagnostics, requestFacts, requestNote } from "./request-line";
+import type { RequestTrace } from "../../../session/request-trace";
+import { cardExpansion } from "../expansion";
 import { turnHoldEntries } from "./turn-actions";
 import type { FleetView } from "../../fleet/types";
 
@@ -128,6 +144,10 @@ export interface AssistantMessageModel {
 	readonly cacheInvalidation?: Reactive<CacheInvalidation | undefined>;
 	readonly servedModelMismatch?: Reactive<ServedModelMismatch | undefined>;
 	readonly turnUsage?: Reactive<TurnUsageSummary | undefined>;
+	/** The provider request the reply streams from, while the connection line follows it. */
+	readonly request?: Reactive<RequestTrace | undefined>;
+	/** Show the connection line's details (the transcript-wide expand). */
+	readonly requestExpanded?: Reactive<boolean>;
 	/** A TTSR rule rewound this partial answer. */
 	readonly rewound?: Reactive<boolean>;
 	/** Whether a host handles transcript actions (controls are only shown when one does). */
@@ -196,6 +216,8 @@ type Part =
 	| { kind: "chart"; source: string | Promise<void> }
 	| { kind: "svg"; source: string }
 	| { kind: "embed"; html: string }
+	/** Consecutive `<img>` embeds a native terminal lays out side by side. */
+	| { kind: "embeds"; html: readonly string[] }
 	| {
 			kind: "thinking";
 			index: number;
@@ -489,18 +511,26 @@ export function AssistantMessageBlock(props: { model: AssistantMessageModel }): 
 					continue;
 				}
 				const candidate = mightHaveFigures(rendered, renderSvg, renderEmbeds);
-				if (!candidate || live) {
+				// A terminal keeps a streaming reply one run: its figures would commit placeholders to scrollback.
+				if (!candidate || (live && !native)) {
 					markdown(rendered, streaming, candidate);
 					continue;
 				}
-				const figures = figureSegments(rendered, { charts: false, showImages, renderSvg, renderEmbeds });
+				const text = streaming && renderEmbeds ? holdPartialEmbed(rendered) : rendered;
+				const figures = figureSegments(text, { charts: false, showImages, renderSvg, renderEmbeds });
 				if (figures.every(figure => figure.kind === "md")) {
-					markdown(rendered, false);
+					if (text.trim()) markdown(text, streaming);
 					continue;
 				}
-				for (const figure of figures) {
-					if (figure.kind === "md") markdown(figure.text, false);
-					else if (figure.kind !== "chart") out.set(`${figure.kind}:${slot()}`, figure);
+				let pictures: string[] | undefined;
+				for (const [at, figure] of figures.entries()) {
+					const picture = native && figure.kind === "embed" && parseEmbed(figure.html)?.kind === "img";
+					if (!picture) pictures = undefined;
+					if (figure.kind === "md") markdown(figure.text, streaming && at === figures.length - 1);
+					else if (picture) {
+						if (pictures) pictures.push(figure.html);
+						else out.set(`embeds:${slot()}`, { kind: "embeds", html: (pictures = [figure.html]) });
+					} else if (figure.kind !== "chart") out.set(`${figure.kind}:${slot()}`, figure);
 				}
 			} else if (content.type === "thinking") {
 				// A display message's thinking (`rawThinking` set) is already formatted: formatting it again
@@ -516,7 +546,7 @@ export function AssistantMessageBlock(props: { model: AssistantMessageModel }): 
 				} else if (clock && clock.end === undefined) {
 					clock.end = untrack(now);
 				}
-				if (hide && !thinkingLive) continue;
+				if (hide) continue;
 				const source = text.trim();
 				const shown = providerTextView(source, obfuscator, streaming, wireRefs);
 				out.set(`k${i}`, {
@@ -569,6 +599,20 @@ export function AssistantMessageBlock(props: { model: AssistantMessageModel }): 
 	});
 
 	const answered = (): boolean => reply()?.answer.content.some(hasVisibleText) ?? false;
+	const requestFold = cardExpansion(model.requestExpanded ?? false);
+	const showsContent = (): boolean =>
+		reply()?.answer.content.some(
+			block =>
+				block.type === "toolCall" ||
+				hasVisibleText(block) ||
+				(block.type === "thinking" && canonicalizeMessage(block.thinking) !== ""),
+		) ?? false;
+	// A reply split around tool calls keeps its request's note on its first block.
+	const note = computed(() => {
+		const message = reply()?.raw;
+		if (!message || !flag(model.finalized, false) || (model.contentOffset ?? 0) > 0) return undefined;
+		return requestNote(message);
+	});
 	const rewound = (): boolean => flag(model.rewound, false);
 	const actions = (): boolean => flag(model.actions, false);
 	const usage = (): TurnUsageSummary | undefined => read(model.turnUsage);
@@ -612,6 +656,9 @@ export function AssistantMessageBlock(props: { model: AssistantMessageModel }): 
 				} else if (act === "copy-error") {
 					const part = parts().get("error");
 					if (part?.kind === "error" && part.error.kind === "failed") model.onAction?.(act, part.error.text);
+				} else if (act === "copy-request") {
+					const trace = read(model.request);
+					if (trace) model.onAction?.(act, requestDiagnostics(trace));
 				} else if (act === "copy-answer") {
 					const obfuscator = model.obfuscator?.();
 					const wireRefs = model.wireRefs?.();
@@ -625,6 +672,10 @@ export function AssistantMessageBlock(props: { model: AssistantMessageModel }): 
 				} else model.onAction?.(act);
 			}}
 			onToggle={(collapsed, event) => {
+				if (event.key === "request") {
+					requestFold.toggle(collapsed);
+					return;
+				}
 				if (!event.key.startsWith("k")) return;
 				const index = Number(event.key.slice(1));
 				if (!Number.isInteger(index)) return;
@@ -650,6 +701,13 @@ export function AssistantMessageBlock(props: { model: AssistantMessageModel }): 
 					/>
 				)}
 			</For>
+			<RequestLine
+				trace={() => read(model.request)}
+				content={showsContent}
+				finalized={() => flag(model.finalized, false)}
+				expanded={requestFold.expanded}
+				actions={actions}
+			/>
 			{() => {
 				const info = read(model.servedModelMismatch);
 				return info && <ServedModelMarker info={info} />;
@@ -658,13 +716,25 @@ export function AssistantMessageBlock(props: { model: AssistantMessageModel }): 
 				const info = read(model.cacheInvalidation);
 				return info && <CacheMissMarker info={info} />;
 			}}
+			{() => {
+				const label = note();
+				return label && <RequestNote label={label} />;
+			}}
 			{() => rewound() && <badge key="rewound" text="↺ rewound" tone="muted" role="omp.assistant.rewound-tag" />}
 			{() => {
 				const summary = usage();
 				if (!summary) return undefined;
 				const line = formatTurnUsage(summary);
+				const message = reply()?.raw;
+				const facts = message && requestFacts(message);
 				return (
-					<row key="turn-usage" role="omp.turn.usage" gap="xs" align="center" title={line.title}>
+					<row
+						key="turn-usage"
+						role="omp.turn.usage"
+						gap="xs"
+						align="center"
+						title={facts ? `${line.title} · ${facts}` : line.title}
+					>
 						{answered() &&
 							actions() && [
 								<icon
@@ -701,7 +771,7 @@ function errorPart(message: AssistantMessage, model: AssistantMessageModel): Err
 			note: providerDisplayText(text, obfuscator),
 		};
 	}
-	if (presentation.kind !== "full" || message.content.some(content => content.type === "toolCall")) return undefined;
+	if (presentation.kind !== "full" || !assistantShowsError(message)) return undefined;
 	const preview = providerDisplayText(presentation.text, obfuscator);
 	if (message.stopReason === "aborted") return { kind: "abort", text: preview };
 	const { code, detail } = errorParts(preview);
@@ -748,8 +818,12 @@ function ReplyPart(props: {
 				marks={() => {
 					const part = text();
 					if (!part) return undefined;
-					const fleet = part.stream ? undefined : props.fleet?.marks(part.native);
-					return part.marks?.length ? (fleet?.length ? [...part.marks, ...fleet] : part.marks) : fleet;
+					const own = part.marks;
+					// A mention inside one of the text's own marks stays that mark's text.
+					const fleet = part.stream ? undefined : props.fleet?.marks(part.native, own);
+					if (!own?.length) return fleet;
+					if (!fleet?.length) return own;
+					return [...own, ...fleet].sort((a, b) => (a.from ?? 0) - (b.from ?? 0));
 				}}
 				stream={() => (text()?.stream ? true : undefined)}
 				// Held before it was trimmed: a second hold would take the finished row for a partial one.
@@ -811,6 +885,30 @@ function ReplyPart(props: {
 				maxRows={props.figureRows}
 				theme={currentTheme}
 			/>
+		);
+	}
+	if (kind === "embeds") {
+		const html = (): readonly string[] => {
+			const part = props.part();
+			return part?.kind === "embeds" ? part.html : [];
+		};
+		// By position: a streaming reply only appends pictures, so each keeps its node (and its loaded blob).
+		return (
+			<col key={slot} role="omp.embeds">
+				<Index each={html}>
+					{(source, n) => (
+						<EmbedFigure
+							embed={computed(() => parseEmbed(source()))}
+							nodeKey={`${slot}.${n}`}
+							showImages={props.showFigureImages}
+							host={props.embedHost}
+							cell={props.figureCell}
+							maxRows={props.figureRows}
+							theme={currentTheme}
+						/>
+					)}
+				</Index>
+			</col>
 		);
 	}
 	if (kind === "thinking") {

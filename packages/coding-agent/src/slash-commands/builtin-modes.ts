@@ -16,6 +16,7 @@ import type { Settings } from "../config/settings";
 import {
 	applyModelPreset,
 	deleteModelPreset,
+	findActiveModelPreset,
 	formatModelPresetSwitch,
 	getModelPresetNames,
 	isCleanModelPresetSwitch,
@@ -36,9 +37,11 @@ import { getConfiguredThinkingLevelMetadata } from "../thinking/levels";
 import { noThinkingMessage, resolveThinkingArgument } from "./helpers/effort";
 import { parseSubcommand, usage } from "./helpers/parse";
 import { handleSecurityCommand } from "./helpers/security";
-import { replyHandlers, subcommands, thenClear, toggleTarget } from "./helpers/spec-handlers";
+import { inlineChoice, replyHandlers, subcommands, thenClear, toggleTarget } from "./helpers/spec-handlers";
+import { buildArgumentCompletions, buildEffortArgumentCompletions } from "./builtin-completions";
 import type { SlashCommandResult, SlashCommandRuntime, SlashCommandSpec, TuiSlashCommandRuntime } from "./types";
 import { cfgComputerEnabled, cfgRatchetEnabled } from "../tools/settings";
+import { COMPUTER_PRELUDE, switchPrelude } from "../eval/mentionable-preludes";
 import { cfgPrewalkFrom, cfgPrewalkInto, cfgSkillful } from "../session/settings";
 import { formatSlowModeResetClock } from "../session/anthropic-slow-mode";
 import { cfgExtendedContext } from "../session/context-settings";
@@ -152,10 +155,14 @@ function speedTierEnabled(
 	return ultra ? session.isUltrafastModeEnabled() : !session.isUltrafastModeEnabled() && session.isFastModeEnabled();
 }
 
+const completeToggle = buildArgumentCompletions(subcommands({ on: "Enable this mode", off: "Disable this mode" }));
+
 /** Fast and Ultrafast toggle their own tier; the legacy `/fast ultra` always enables Ultrafast. */
 function speedToggle(name: "fast" | "ultrafast", description: string): SlashCommandSpec {
 	return {
 		name,
+		inline: true,
+		inlineArgumentCompleter: () => completeToggle,
 		icon: name === "ultrafast" ? "rocket" : "fast",
 		description,
 		allowArgs: true,
@@ -276,6 +283,7 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 	},
 	{
 		name: "settings",
+		inline: true,
 		icon: "settings",
 		description: "Open settings menu",
 		handleTui: thenClear(ctx => ctx.showSettingsSelector()),
@@ -368,7 +376,7 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 		name: "loop",
 		icon: "loop",
 		get description() {
-			return `Toggle loop mode. While enabled, the next prompt you send re-submits after every yield. Bound it with a count/duration, or gate it with \`--until '<cmd>'\` / \`--while '<cmd>'\` — the command's exit status decides whether the next iteration runs. ${formatKeyHint("escape")} suspends the ongoing loop; /loop again to disable.`;
+			return `Toggle loop mode. While enabled, the next prompt you send re-submits after every yield. Bound it with a count/duration, or gate it with \`--until '<cmd>'\` / \`--while '<cmd>'\` — the command's exit status decides whether the next iteration runs. ${formatKeyHint("escape")} suspends the ongoing loop. While a loop runs, typed messages steer it once; /loop <prompt> replaces its prompt and a bare /loop disables it.`;
 		},
 		inlineHint: "[count|duration] [--while|--until '<cmd>'] [prompt]",
 		allowArgs: true,
@@ -406,6 +414,7 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 	},
 	{
 		name: "model",
+		inline: true,
 		aliases: ["models"],
 		icon: "model",
 		description: "Switch model for this session",
@@ -445,6 +454,7 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 	},
 	{
 		name: "switch",
+		inline: true,
 		icon: "swap",
 		get description() {
 			return `Switch model for this session (same as ${formatKeyHint("alt+p")}); accepts fuzzy ids, provider/id, @role, :level, :speed`;
@@ -482,6 +492,8 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 	speedToggle("ultrafast", "Toggle Ultrafast service on supported OpenAI-family models"),
 	{
 		name: "slow",
+		inline: true,
+		inlineArgumentCompleter: () => completeToggle,
 		icon: "fast",
 		description:
 			"Toggle slow mode: flex tier on OpenAI/Google; on Anthropic, continue at low priority after the Claude session limit",
@@ -490,14 +502,15 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 	},
 	{
 		name: "skillful",
+		inline: true,
 		icon: "compass",
 		description: "Toggle listing available skills in the system prompt (session only)",
 		acpDescription: "Toggle skill listing",
 		acpInputHint: "[on|off|status]",
 		subcommands: subcommands({
-			on: "List skills in the prompt for this session",
-			off: "Omit the skills listing for this session",
-			status: "Show skill listing status",
+			on: inlineChoice("List skills in the prompt for this session"),
+			off: inlineChoice("Omit the skills listing for this session"),
+			status: inlineChoice("Show skill listing status"),
 		}),
 		allowArgs: true,
 		getTuiAutocompleteDescription: runtime =>
@@ -517,14 +530,15 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 	},
 	{
 		name: "extended-context",
+		inline: true,
 		icon: "expand",
 		description: "Toggle extended context windows",
 		acpDescription: "Toggle extended context",
 		acpInputHint: "[on|off|status]",
 		subcommands: subcommands({
-			on: "Enable larger context windows",
-			off: "Use default or standard-pricing context windows",
-			status: "Show extended context status",
+			on: inlineChoice("Enable larger context windows"),
+			off: inlineChoice("Use default or standard-pricing context windows"),
+			status: inlineChoice("Show extended context status"),
 		}),
 		allowArgs: true,
 		getTuiAutocompleteDescription: runtime =>
@@ -541,20 +555,17 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 	},
 	{
 		name: "computer",
+		inline: true,
+		inlineArgumentCompleter: () => completeToggle,
 		icon: "computer",
 		description: "Toggle computer use for this session",
 		allowArgs: true,
 		// Session-scoped override, never persisted; the session's setting listener reconciles
 		// the prompt without a mid-session cache-busting rebuild.
 		handle: replyHandlers("Usage: /computer [on|off]\nCheck status with /session info.", (args, session) => {
-			const previous = cfgComputerEnabled.get(session.settings);
-			const enable = toggleTarget(args.toLowerCase(), previous);
+			const enable = toggleTarget(args.toLowerCase(), cfgComputerEnabled.get(session.settings));
 			if (enable === undefined) return undefined;
-			cfgComputerEnabled.override(session.settings, enable);
-			if (enable && !session.getEvalPreludes().some(definition => definition.name === "computer")) {
-				cfgComputerEnabled.override(session.settings, previous);
-				return "Computer use is unavailable in this session.";
-			}
+			if (!switchPrelude(session, COMPUTER_PRELUDE, enable)) return "Computer use is unavailable in this session.";
 			return `Computer use ${enable ? "enabled" : "disabled"} for this session.`;
 		}).handle,
 	},
@@ -691,7 +702,17 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 					ctx.showStatus(NO_PRESETS_MESSAGE);
 					return;
 				}
-				const picked = await ctx.showHookSelector("Switch to model preset", names);
+				const active = findActiveModelPreset(ctx.settings);
+				// Opens on the preset in use; typing filters, as in the other pickers.
+				const picked = await ctx.showHookSelector(
+					"Switch to model preset",
+					names,
+					{
+						initialIndex: active === undefined ? undefined : Math.max(0, names.indexOf(active)),
+						searchable: true,
+					},
+					{ kind: "user" },
+				);
 				if (picked === undefined) return;
 				args = `switch ${picked}`;
 			}
@@ -706,6 +727,7 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 	},
 	{
 		name: "sampling",
+		inline: true,
 		icon: "gauge",
 		description: "Show or set sampling overrides for this session (provider support varies)",
 		inlineHint: "[parameter] [value|default]",
@@ -715,6 +737,7 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 			name,
 			description,
 			usage: "[value|default]",
+			inline: true,
 		})),
 		handle: async (command, runtime) => {
 			const { verb, rest } = parseSubcommand(command.args);
@@ -744,6 +767,8 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 	},
 	{
 		name: "effort",
+		inline: true,
+		inlineArgumentCompleter: buildEffortArgumentCompletions,
 		icon: "gauge",
 		get description() {
 			return `Set reasoning effort (thinking level, intelligence) for this session; ${formatKeyHint("shift+tab")} cycles levels`;

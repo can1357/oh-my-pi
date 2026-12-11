@@ -185,6 +185,7 @@ export const AXES: Readonly<Record<string, AxisDef>> = {
 	"synthetic-reasoning-content-fallback": wire("syntheticReasoningContentFallback", ["openai"]),
 	"requires-assistant-after-tool-result": wire("requiresAssistantAfterToolResult", ["openai"]),
 	"fold-user-after-tool-result": wire("foldUserAfterToolResult", OAI),
+	"wrap-tool-result-json": wire("wrapToolResultJson", OAI),
 	"split-tool-calls": wire("splitToolCalls", OAI),
 	"requires-assistant-content-for-tool-calls": wire("requiresAssistantContentForToolCalls", OAI),
 	"requires-mistral-tool-ids": wire("requiresMistralToolIds", ["openai"]),
@@ -221,7 +222,7 @@ export const AXES: Readonly<Record<string, AxisDef>> = {
 	"supports-prompt-cache-key": wire("supportsPromptCacheKey", ["openai"]),
 	"supports-reasoning-effort": wire("supportsReasoningEffort", OAI),
 	"supports-reasoning-params": wire("supportsReasoningParams", OAI),
-	"supports-reasoning-summary": wire("supportsReasoningSummary", ["openai-responses"]),
+	"supports-reasoning-summary": wire("supportsReasoningSummary", ["openai-responses", "bedrock"]),
 	"store-responses": wire("storeResponses", ["openai-responses"]),
 	"tool-name-prefix": wire("toolNamePrefix", ["openai-responses"], "scalar", ["_"]),
 	"reasoning-summary-default": wire("reasoningSummaryDefault", ["openai-responses"], "scalar", [
@@ -255,6 +256,7 @@ export const AXES: Readonly<Record<string, AxisDef>> = {
 		"fireworks",
 		"openrouter",
 	]),
+	"zai-preserved-thinking": wire("zaiPreservedThinking", ["openai"]),
 	"zai-reasoning-effort-dialect": wire("zaiReasoningEffortDialect", ["openai"]),
 
 	// ── wire: anthropic-messages ──
@@ -543,14 +545,41 @@ export const AXES: Readonly<Record<string, AxisDef>> = {
 	 */
 	"official-image-count-budget": { key: "officialImageCountBudget", set: "catalog", shape: "scalar" },
 	/**
+	 * Opt-in: the reader gets its snapcompact archive's kept text in place of the
+	 * frames, as a reader without image input does, because it reads that text
+	 * better per billed token than any frame layout. Other images it is sent stay
+	 * images. Unassigned: frames.
+	 */
+	"snapcompact-text-archive": {
+		key: "snapcompactTextArchive",
+		set: "catalog",
+		shape: "scalar",
+		values: [true, false],
+	},
+	/**
 	 * Opt-in: the reader may get a fresh `read` result as snapcompact frames
 	 * (`snapcompact.toolResults`), because it edits as exactly from frames as
-	 * from text. Unassigned: `read` results stay text, since a reader that
-	 * misreads indentation in frames makes inexact edits.
+	 * from text. `"catalog-endpoint"` restricts the opt-in to the provider's own
+	 * direct endpoint (`isCatalogEndpointUrl`, excluding `transport: "pi-native"`),
+	 * for routes verified only on one provider's endpoint. Unassigned: `read`
+	 * results stay text, since a reader that misreads indentation in frames
+	 * makes inexact edits.
 	 */
-	"snapcompact-image-reads": { key: "snapcompactImageReads", set: "catalog", shape: "scalar", values: [true, false] },
+	"snapcompact-image-reads": {
+		key: "snapcompactImageReads",
+		set: "catalog",
+		shape: "scalar",
+		values: [true, false, "catalog-endpoint"],
+	},
 	/** Benchmarked Snapcompact grid override; frame size still follows the reader's resolution tier. */
 	"snapcompact-variant": { key: "snapcompactVariant", set: "catalog", shape: "scalar" },
+	/** Largest frame edge, in pixels, at which foveated archives may use a denser middle grid; larger frames keep the high grid. */
+	"snapcompact-dense-max-frame-size": { key: "snapcompactDenseMaxFrameSize", set: "catalog", shape: "scalar" },
+	/**
+	 * Snapcompact frame edge, in pixels, for the reader's resolution tier: set where it reads frames larger than its
+	 * grid's own at no extra cost. Unassigned: the grid's own size. Frames never exceed `image-max-edge`.
+	 */
+	"snapcompact-frame-size": { key: "snapcompactFrameSize", set: "catalog", shape: "scalar" },
 	"image-model": { key: "imageModel", set: "catalog", shape: "scalar" },
 	/** Longest image edge the host passes to the model: it downscales larger images to fit first. */
 	"image-max-edge": { key: "imageMaxEdge", set: "catalog", shape: "scalar" },
@@ -636,14 +665,28 @@ export const AXES: Readonly<Record<string, AxisDef>> = {
 	 */
 	"prompt-cache-persistent": { key: "promptCachePersistent", set: "catalog", shape: "scalar", values: [true, false] },
 	/**
-	 * The provider's own endpoint accepts a `max_tokens: 0` pre-warm request
-	 * (Anthropic Messages): it reads the prompt, writes or refreshes the cache at
-	 * its breakpoints, and returns usage with no output billed. The coding
-	 * agent's cache warmer refreshes entries with it instead of a one-token
-	 * replay. Read through `compat/prompt-cache-prewarm.ts`. Unassigned: no
-	 * pre-warm request.
+	 * How the provider's endpoint refreshes a prompt-cache entry without a real
+	 * reply. "prewarm": a `max_tokens: 0` request reads the prompt, refreshes
+	 * the cache, and bills no output (first-party endpoint only). "replay":
+	 * re-send with a one-token output cap the wire enforces, read to terminal
+	 * usage. The coding agent's cache warmer reads it through
+	 * `compat/prompt-cache-refresh.ts`. Unassigned: no refresh, the entry
+	 * expires.
 	 */
-	"prompt-cache-prewarm": { key: "promptCachePrewarm", set: "catalog", shape: "scalar", values: [true, false] },
+	"prompt-cache-refresh": {
+		key: "promptCacheRefresh",
+		set: "catalog",
+		shape: "scalar",
+		values: ["prewarm", "replay"],
+	},
+	/**
+	 * Whether the provider fetches remote https image URLs (`image_url` with an
+	 * http(s) URL, Anthropic url sources, Gemini `fileData`). `#false` marks a
+	 * host that 400s on them and needs inline base64 data URLs, so the coding
+	 * agent's image broker never attaches mirror URLs for it. Read through
+	 * `compat/remote-image-urls.ts`. Unassigned: decided by API shape.
+	 */
+	"remote-image-urls": { key: "remoteImageUrls", set: "catalog", shape: "scalar", values: [true, false] },
 	/** The provider reports a distinct server-side AI-credit charge on usage (`usage.aiu`); a reply without it is unknown, not free. */
 	"reports-aiu": { key: "reportsAiu", set: "catalog", shape: "scalar", values: [true, false] },
 	"long-usage-limit-fallback": { key: "longUsageLimitFallback", set: "catalog", shape: "scalar" },
@@ -665,6 +708,15 @@ export const AXES: Readonly<Record<string, AxisDef>> = {
 		set: "catalog",
 		shape: "scalar",
 		values: ["free", "included", "variable", "unknown"],
+	},
+	/**
+	 * Cursor turns of this model rebuild their reasoning from the stored thinking blocks, so `hideThinkingSummary`
+	 * must keep that thinking. Read by the Cursor provider for both decisions.
+	 */
+	"replays-cursor-thinking-from-content": {
+		key: "replaysCursorThinkingFromContent",
+		set: "catalog",
+		shape: "scalar",
 	},
 	"requires-cursor-tool-schema-projection": {
 		key: "requiresCursorToolSchemaProjection",

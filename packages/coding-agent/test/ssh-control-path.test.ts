@@ -60,7 +60,7 @@ describe("assertOwnerPrivateDir", () => {
 	const posixIt = it.skipIf(process.platform === "win32");
 
 	posixIt("normalizes loose permissions on the real directory in place", () => {
-		using root = TempDir.createSync("@omp-ssh-guard-");
+		using root = TempDir.createSync("omp-ssh-guard-");
 		const dir = root.join("ctl");
 		fs.mkdirSync(dir);
 		fs.chmodSync(dir, 0o755);
@@ -69,7 +69,7 @@ describe("assertOwnerPrivateDir", () => {
 	});
 
 	posixIt("refuses a symlinked final component even when its target is valid", () => {
-		using root = TempDir.createSync("@omp-ssh-guard-");
+		using root = TempDir.createSync("omp-ssh-guard-");
 		const victim = root.join("victim");
 		const link = root.join("ctl");
 		fs.mkdirSync(victim, { mode: 0o700 });
@@ -78,7 +78,7 @@ describe("assertOwnerPrivateDir", () => {
 	});
 
 	it("refuses a non-directory", () => {
-		using root = TempDir.createSync("@omp-ssh-guard-");
+		using root = TempDir.createSync("omp-ssh-guard-");
 		const file = root.join("ctl");
 		fs.writeFileSync(file, "");
 		expect(() => assertOwnerPrivateDir(file, "SSH control directory")).toThrow("is not a directory");

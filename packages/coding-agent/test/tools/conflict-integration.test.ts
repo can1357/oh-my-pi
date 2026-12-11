@@ -70,7 +70,7 @@ async function setup(files: Record<string, string> = {}, overrides: Partial<Tool
 		enableLsp: false,
 		getSessionFile: () => null,
 		getSessionSpawns: () => "*",
-		settings: Settings.isolated(),
+		settings: Settings.isolated({ "edit.mode": "hashline" }),
 		...overrides,
 	} as unknown as ToolSession;
 	// Only the tools under test: building every builtin factory is pure overhead here.

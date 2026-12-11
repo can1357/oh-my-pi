@@ -2,22 +2,28 @@
  * The model switcher's frontier card data: the picker's model rows folded to
  * one point per model (one model reached through several providers, or in
  * several thinking/effort variants, is one point), each with a nice name, its
- * family, blended list price, intelligence and speed, plus the extremes'
- * tags (`smartest`, `cheapest`, `fastest`).
+ * family, blended list price, intelligence and speed, and the roles each model holds.
  */
 import { getEffectiveTokenCost } from "@oh-my-pi/pi-catalog/models";
-import { billingVariantPlain, routingVariantPlain } from "@oh-my-pi/pi-catalog/compat/taxonomy";
+import { billingVariantPlain, frontierMarkerPlain, routingVariantPlain } from "@oh-my-pi/pi-catalog/compat/taxonomy";
 import {
 	bareModelId,
 	buildModelProviderPriorityRank,
 	stripBracketedModelIdAffixes,
 } from "@oh-my-pi/pi-catalog/identity";
-import type { TspChartPoint, TspTone } from "@oh-my-pi/pi-wire";
+import type { TspChartPoint } from "@oh-my-pi/pi-wire";
 import { connectedProviderName } from "../chrome/format";
-import { formatCostLeg, type ModelBrowserItem } from "./model-browser";
-
-/** The extremes a point can be tagged with. */
-export type FrontierTag = "smartest" | "cheapest" | "fastest";
+import {
+	formatCostLeg,
+	heldRolesByModel,
+	type ModelBrowserItem,
+	type ModelBrowserSource,
+	measuredPerf,
+	modelIdentityKey,
+	type RoleAssignments,
+	roleChipLabel,
+	tieredPerf,
+} from "./model-browser";
 
 /** One model as the frontier chart shows it. */
 export interface FrontierModel {
@@ -37,7 +43,6 @@ export interface FrontierModel {
 	readonly providers: readonly string[];
 	/** Picker item ids of every route, preferred first. */
 	readonly routes: readonly string[];
-	readonly tags: readonly FrontierTag[];
 }
 
 export interface FrontierOptions {
@@ -47,11 +52,19 @@ export interface FrontierOptions {
 	readonly speedOf?: (item: ModelBrowserItem) => number | undefined;
 }
 
-const TAG_TONES: Readonly<Record<FrontierTag, TspTone>> = {
-	smartest: "accent",
-	cheapest: "success",
-	fastest: "warning",
-};
+/** The roles a model holds through any of its charted routes, as chip labels, built-in order first. */
+export interface FrontierRoles {
+	/** Configured roles: the point joins {@link ROLE_GROUP}, the tooltip names them. */
+	readonly assigned: readonly string[];
+	/** Roles that fell back to auto-selection: named in the tooltip only. */
+	readonly auto: readonly string[];
+}
+
+/**
+ * The legend group of models holding a configured role. It leads the points, so it takes the
+ * chart's first color (the accent), apart from every family.
+ */
+const ROLE_GROUP = "Assigned";
 
 /** Family nice names by taxonomy class. */
 const CLASS_NAMES: Readonly<Record<string, string>> = {
@@ -91,7 +104,7 @@ const REGIONS: Readonly<Record<string, true>> = {
 	ca: true,
 	"us-gov": true,
 };
-/** Version tails that do not change the model: Bedrock's `-v1:0` and Vertex's `@default` / `@20250514`. */
+/** Version tails that do not change the model: Bedrock's `-v1:0`, Vertex's `@default` / `@20250514`. */
 const VERSION_TAIL = /(?:-v\d+:\d+|@[\w.-]+)$/;
 /** Colon tags naming a route of the same model: `:0`, `:cloud`, OpenRouter's `:batch`, `:nitro`. */
 const COLON_TAG = /:(?:\d+|cloud|latest|batch|exacto|nitro|floor|online|extended|beta|thinking)$/;
@@ -122,7 +135,10 @@ function modelStem(item: ModelBrowserItem): { stem: string; variant: boolean } {
 	}
 	// Bedrock's `deepseek.r1` names the model after the vendor: `deepseek-r1`, as everyone else writes it.
 	if (vendor && !REGIONS[vendor] && !stem.startsWith(vendor) && !/^[a-z]{3}/.test(stem)) stem = `${vendor}-${stem}`;
-	stem = stem.replace(VERSION_TAIL, "").replace(COLON_TAG, "").replace(/:/g, "-");
+	stem = stem.replace(VERSION_TAIL, "");
+	// Frontier-fold markers (`:tee`, `-TEE`, `-maas`) name a route of the model the catalog already scores the row as.
+	stem = frontierMarkerPlain(stem) ?? stem;
+	stem = stem.replace(COLON_TAG, "").replace(/:/g, "-");
 	for (;;) {
 		let plain = stem.replace(SNAPSHOT_TAIL, "");
 		if (plain === stem) {
@@ -256,7 +272,7 @@ export function frontierModels(items: readonly ModelBrowserItem[], options: Fron
 		rank.get(item.provider.trim().toLowerCase()) ?? Number.MAX_SAFE_INTEGER;
 	const speedOf = options.speedOf ?? ((item: ModelBrowserItem) => item.model.tps ?? undefined);
 
-	const models: Omit<FrontierModel, "tags">[] = [];
+	const models: FrontierModel[] = [];
 	for (const group of groups.values()) {
 		const routes = group.routes
 			.slice()
@@ -299,33 +315,7 @@ export function frontierModels(items: readonly ModelBrowserItem[], options: Fron
 			routes: routes.map(({ item }) => item.selector),
 		});
 	}
-	return tagExtremes(models);
-}
-
-/**
- * `models` with the extremes tagged: the highest Int, the lowest price and
- * the highest t/s; a tie goes to the model better on the other axes.
- */
-function tagExtremes(models: readonly Omit<FrontierModel, "tags">[]): FrontierModel[] {
-	type Entry = Omit<FrontierModel, "tags">;
-	const speed = (model: Entry) => model.tps ?? -1;
-	const pick = (better: (a: Entry, b: Entry) => number): Entry | undefined => {
-		let best: Entry | undefined;
-		for (const model of models) if (!best || better(model, best) < 0) best = model;
-		return best;
-	};
-	const smartest = pick((a, b) => b.int - a.int || a.price - b.price || speed(b) - speed(a));
-	const cheapest = pick((a, b) => a.price - b.price || b.int - a.int || speed(b) - speed(a));
-	const fastest = models.some(model => model.tps !== undefined)
-		? pick((a, b) => speed(b) - speed(a) || b.int - a.int || a.price - b.price)
-		: undefined;
-	return models.map(model => {
-		const tags: FrontierTag[] = [];
-		if (model === smartest) tags.push("smartest");
-		if (model === cheapest) tags.push("cheapest");
-		if (model === fastest) tags.push("fastest");
-		return { ...model, tags };
-	});
+	return models;
 }
 
 /** Providers a tooltip names before counting the rest. */
@@ -336,28 +326,35 @@ const GROUP_COLORS = 10;
 
 /**
  * The families that keep a group of their own, each to its rank: most models first (name on a
- * tie), as many as there are colors, one kept for Other when anything falls there.
+ * tie), as many as the `colors` left, one kept for Other when anything falls there.
  */
-function familyRanks(models: readonly FrontierModel[]): Map<string, number> {
+function familyRanks(models: readonly FrontierModel[], colors: number): Map<string, number> {
 	const counts = new Map<string, number>();
 	for (const model of models) counts.set(model.family, (counts.get(model.family) ?? 0) + 1);
 	const other = counts.delete(OTHER_FAMILY);
 	const ranked = [...counts].sort(([a, m], [b, n]) => n - m || a.localeCompare(b));
-	const own = other || ranked.length > GROUP_COLORS ? GROUP_COLORS - 1 : ranked.length;
+	const own = other || ranked.length > colors ? colors - 1 : ranked.length;
 	return new Map(ranked.slice(0, own).map(([family], rank) => [family, rank]));
 }
 
 /**
- * The scatter chart's points: x price, y Int, size t/s, the tags drawn with their tones. Grouped
- * by family in rank order, as Tern colors groups by first appearance: the largest families take
- * the first colors and families past the palette join Other, so no two groups share a color.
+ * The scatter chart's points: x price, y Int, size t/s. Models holding a configured role form
+ * {@link ROLE_GROUP} first; the rest group by family in rank order, as Tern colors groups by
+ * first appearance: the largest families take the next colors and families past the palette
+ * join Other, so no two groups share a color. The tooltip names the roles.
  */
-export function frontierPoints(models: readonly FrontierModel[]): TspChartPoint[] {
-	const ranks = familyRanks(models);
-	const rank = (model: FrontierModel): number => ranks.get(model.family) ?? ranks.size;
+export function frontierPoints(
+	models: readonly FrontierModel[],
+	roles: ReadonlyMap<string, FrontierRoles> = new Map(),
+): TspChartPoint[] {
+	const assigned = (model: FrontierModel): boolean => (roles.get(model.id)?.assigned.length ?? 0) > 0;
+	const unassigned = models.filter(model => !assigned(model));
+	const ranks = familyRanks(unassigned, unassigned.length < models.length ? GROUP_COLORS - 1 : GROUP_COLORS);
+	const rank = (model: FrontierModel): number => (assigned(model) ? -1 : (ranks.get(model.family) ?? ranks.size));
 	return models
 		.toSorted((a, b) => rank(a) - rank(b))
 		.map(model => {
+			const held = roles.get(model.id);
 			const title = [
 				model.name,
 				`Int ${Math.round(model.int)}`,
@@ -367,19 +364,76 @@ export function frontierPoints(models: readonly FrontierModel[]): TspChartPoint[
 					: []),
 				`$${formatCostLeg(model.price)}/M`,
 				`via ${model.providers.slice(0, TITLE_PROVIDERS).join(", ")}${model.providers.length > TITLE_PROVIDERS ? ` +${model.providers.length - TITLE_PROVIDERS}` : ""}`,
+				...(held && held.assigned.length > 0 ? [`role ${held.assigned.join(", ")}`] : []),
+				...(held && held.auto.length > 0 ? [`auto ${held.auto.join(", ")}`] : []),
 			].join(" · ");
-			const tag = model.tags[0];
 			return {
 				id: model.id,
 				x: model.price,
 				y: model.int,
 				...(model.tps !== undefined ? { size: model.tps } : {}),
 				label: model.name,
-				group: ranks.has(model.family) ? model.family : OTHER_FAMILY,
-				...(tag ? { tag: model.tags.join(" · "), tone: TAG_TONES[tag] } : {}),
+				group: assigned(model) ? ROLE_GROUP : ranks.has(model.family) ? model.family : OTHER_FAMILY,
 				title,
 			};
 		});
+}
+
+/** A frontier chart's points and the lookups between them and picker rows. */
+export interface FrontierChart {
+	readonly points: TspChartPoint[];
+	/** Each picker row id (every route) → its point's id. */
+	readonly pointIds: ReadonlyMap<string, string>;
+	/** Each point's id → its model's routes, preferred first: where a click on the point lands. */
+	readonly routes: ReadonlyMap<string, readonly string[]>;
+}
+
+/**
+ * The frontier chart over `items`, each point tagged with the `roles` its routes hold; speed
+ * prefers the measured t/s, else the catalog's.
+ */
+export function frontierChart(
+	items: readonly ModelBrowserItem[],
+	source: Pick<ModelBrowserSource, "modelPerf" | "modelProviderOrder" | "serviceTierFor" | "getRoleInfo">,
+	roles: RoleAssignments = {},
+): FrontierChart {
+	const perf = source.modelPerf;
+	const tiers = tieredPerf(perf);
+	const models = frontierModels(items, {
+		providerOrder: source.modelProviderOrder,
+		speedOf: item =>
+			measuredPerf(perf, item, source.serviceTierFor?.(item.model), tiers)?.perf.tps ?? item.model.tps ?? undefined,
+	});
+	return {
+		points: frontierPoints(models, frontierRoles(models, items, roles, source)),
+		pointIds: frontierPointIds(models),
+		routes: new Map(models.map(model => [model.id, model.routes])),
+	};
+}
+
+/** Each model's held roles over all its routes, keyed by point id; models holding none are absent. */
+function frontierRoles(
+	models: readonly FrontierModel[],
+	items: readonly ModelBrowserItem[],
+	roles: RoleAssignments,
+	source: Pick<ModelBrowserSource, "getRoleInfo">,
+): Map<string, FrontierRoles> {
+	const out = new Map<string, FrontierRoles>();
+	const byModel = heldRolesByModel(roles, source);
+	if (byModel.size === 0) return out;
+	const bySelector = new Map(items.map(item => [item.selector, item]));
+	for (const model of models) {
+		const assigned = new Set<string>();
+		const auto = new Set<string>();
+		for (const route of model.routes) {
+			const item = bySelector.get(route);
+			if (!item) continue;
+			for (const { role, assignment } of byModel.get(modelIdentityKey(item.model)) ?? [])
+				(assignment.autoSelected ? auto : assigned).add(roleChipLabel(role, source));
+		}
+		if (assigned.size > 0 || auto.size > 0) out.set(model.id, { assigned: [...assigned], auto: [...auto] });
+	}
+	return out;
 }
 
 /** Each picker row id (every route) → the id of its model's point, for the chart's `selected`. */

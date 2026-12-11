@@ -22,21 +22,32 @@ describe("bounded body reads", () => {
 		expect(whole?.truncated).toBe(false);
 	});
 
-	it("rejects oversized JSON, cancelling the body when Content-Length already exceeds the cap", async () => {
-		const streamed = await readBoundedJson(chunked(['{"a":', '"bcdef"}']), 5).catch(caught => caught);
-		expect((streamed as BoundedJsonReadError).kind).toBe("size");
-
+	it.each(["streamed", "declared"])("reports %s JSON overflow without waiting for cancellation", async overflow => {
+		const cancellation = Promise.withResolvers<void>();
 		let cancelled = false;
 		const body = new ReadableStream<Uint8Array>({
+			start(controller) {
+				if (overflow === "streamed") controller.enqueue(new TextEncoder().encode("0 "));
+			},
 			cancel() {
 				cancelled = true;
+				return cancellation.promise;
 			},
 		});
-		const response = new Response(body, { headers: { "content-length": "1000" } });
-		const error = await readBoundedJson(response, 5).catch(caught => caught);
-		expect(error).toBeInstanceOf(BoundedJsonReadError);
-		expect((error as BoundedJsonReadError).kind).toBe("size");
-		expect(cancelled).toBe(true);
+		const headers = overflow === "declared" ? { "content-length": "2" } : undefined;
+		const result = readBoundedJson(new Response(body, { headers }), 1).catch((error: unknown) => error);
+		const nextTurn = Promise.withResolvers<"pending">();
+		setImmediate(() => nextTurn.resolve("pending"));
+		try {
+			const error = await Promise.race([result, nextTurn.promise]);
+			expect(error).toBeInstanceOf(BoundedJsonReadError);
+			expect((error as BoundedJsonReadError).kind).toBe("size");
+			expect(cancelled).toBe(true);
+			expect(body.locked).toBe(false);
+		} finally {
+			cancellation.resolve();
+			await result;
+		}
 	});
 
 	it("stops waiting on a stalled body once the signal aborts", async () => {

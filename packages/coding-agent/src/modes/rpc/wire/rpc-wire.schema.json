@@ -1211,6 +1211,10 @@
 				"aiuMissing": {
 					"type": "boolean",
 					"description": "The model reports AI credits and this call's billing frame never arrived."
+				},
+				"tokensMissing": {
+					"type": "boolean",
+					"description": "The provider reported no token counts: they and `cost` are unknown, not zero."
 				}
 			},
 			"required": [
@@ -2725,6 +2729,13 @@
 					"$ref": "#/$defs/InterruptMode",
 					"default": "immediate"
 				},
+				"continueShortcuts": {
+					"type": "array",
+					"items": {
+						"type": "string"
+					},
+					"description": "Texts that, submitted alone, are omp's continue shortcut: clients send `resume` instead of a prompt. Absent from hosts that predate it, where they are `.` and `c`."
+				},
 				"sessionFile": {
 					"type": "string"
 				},
@@ -2841,6 +2852,39 @@
 				"sessionId"
 			]
 		},
+		"PublishedShellJob": {
+			"type": "object",
+			"properties": {
+				"id": {
+					"type": "string"
+				},
+				"token": {
+					"type": "integer"
+				},
+				"label": {
+					"type": "string"
+				},
+				"observeOnly": {
+					"type": "boolean"
+				},
+				"streams": {
+					"type": "boolean"
+				},
+				"pid": {
+					"type": "integer"
+				},
+				"deadlineAt": {
+					"type": "number"
+				}
+			},
+			"required": [
+				"id",
+				"token",
+				"label",
+				"observeOnly",
+				"streams"
+			]
+		},
 		"BashResult": {
 			"type": "object",
 			"properties": {
@@ -2864,6 +2908,13 @@
 				},
 				"outputBytes": {
 					"type": "integer"
+				},
+				"backgroundJobs": {
+					"type": "array",
+					"items": {
+						"$ref": "#/$defs/PublishedShellJob"
+					},
+					"description": "Jobs the command left running, independent of its own exit code."
 				},
 				"exitCode": {
 					"type": "integer"
@@ -3427,6 +3478,10 @@
 				"credits": {
 					"$ref": "#/$defs/SessionCredits"
 				},
+				"tokensMissingCalls": {
+					"type": "integer",
+					"description": "Calls whose provider reported no token counts: `tokens` and `cost` undercount them."
+				},
 				"aiu": {
 					"$ref": "#/$defs/SessionAiu",
 					"description": "Server-reported AI credits of the session and its subagent tree."
@@ -3926,6 +3981,8 @@
 				"remote",
 				"handoff",
 				"shake",
+				"spotlight",
+				"smolscan",
 				"snapcompact"
 			],
 			"type": "string"
@@ -4520,6 +4577,38 @@
 				"type"
 			]
 		},
+		"AdvisorCatchupStartEvent": {
+			"type": "object",
+			"properties": {
+				"type": {
+					"const": "advisor_catchup_start"
+				},
+				"advisors": {
+					"type": "array",
+					"items": {
+						"type": "string"
+					},
+					"description": "Named advisors being waited on; the default advisor is not listed."
+				}
+			},
+			"required": [
+				"type",
+				"advisors"
+			],
+			"description": "The primary loop is parked at a turn boundary until its advisors catch up on review."
+		},
+		"AdvisorCatchupEndEvent": {
+			"type": "object",
+			"properties": {
+				"type": {
+					"const": "advisor_catchup_end"
+				}
+			},
+			"required": [
+				"type"
+			],
+			"description": "The wait announced by the matching `advisor_catchup_start` ended."
+		},
 		"TtsrTriggeredEvent": {
 			"type": "object",
 			"properties": {
@@ -4771,6 +4860,12 @@
 				},
 				{
 					"$ref": "#/$defs/AdvisorYieldedEvent"
+				},
+				{
+					"$ref": "#/$defs/AdvisorCatchupStartEvent"
+				},
+				{
+					"$ref": "#/$defs/AdvisorCatchupEndEvent"
 				},
 				{
 					"$ref": "#/$defs/TtsrTriggeredEvent"
@@ -5501,6 +5596,10 @@
 				"markableCount": {
 					"type": "integer",
 					"description": "Leading options that get a marker; trailing ones are actions. Defaults to all options when `selectionMarker` is set."
+				},
+				"approval": {
+					"type": "boolean",
+					"description": "The select asks for a permission (such as a tool approval), not an answer. Omitted otherwise."
 				},
 				"timeout": {
 					"type": "integer"

@@ -242,7 +242,7 @@ const outputCases: Array<{ cmd: string; failed?: boolean; out: Array<string | Re
 		out: ["Memory stats is not available for the local backend."],
 		setup: t => cfgMemoryBackend.set(t.runtime.settings, "local"),
 	},
-	{ cmd: "/compact", out: ["Compaction complete."] },
+	{ cmd: "/compact", out: ["Compacted."] },
 	{
 		// Print mode maps the `failed` marker to a nonzero exit.
 		cmd: "/compact",
@@ -677,7 +677,7 @@ describe("ACP builtin slash commands", () => {
 
 describe("session lifecycle commands", () => {
 	it("/session delete moves the live session and keeps the next turn resumable", async () => {
-		using tempDir = TempDir.createSync("@pi-acp-session-delete-");
+		using tempDir = TempDir.createSync("pi-acp-session-delete-");
 		const manager = SessionManager.create(tempDir.path(), tempDir.path());
 		try {
 			manager.appendMessage({ role: "user", content: "first turn", timestamp: 1 });
@@ -756,7 +756,7 @@ describe("/todo", () => {
 			(dir: string) => ({ arg: ` "${path.join(dir, "a b.md")}"`, target: path.join(dir, "a b.md") }),
 		],
 	])("export and import round-trip through %s", async (_name, resolve) => {
-		using tmp = TempDir.createSync("@pi-todo-io-");
+		using tmp = TempDir.createSync("pi-todo-io-");
 		const { arg, target } = resolve(tmp.path());
 		const exporter = createRuntime();
 		exporter.fakeSessionManager._cwd = tmp.path();
@@ -775,7 +775,7 @@ describe("/todo", () => {
 	});
 
 	it("import reports parse errors without committing", async () => {
-		using tmp = TempDir.createSync("@pi-todo-import-invalid-");
+		using tmp = TempDir.createSync("pi-todo-import-invalid-");
 		await Bun.write(tmp.join("TODO.md"), "# Imported\nnot a todo\n");
 		const { output, session, fakeSessionManager, runtime } = createRuntime();
 		fakeSessionManager._cwd = tmp.path();
@@ -805,10 +805,10 @@ describe("/todo", () => {
 describe("/move", () => {
 	// The fake has no switchSession: switching to an empty target session instead of moving would throw.
 	it("relocates the current session after flushing settings, instead of switching to an empty target session", async () => {
-		using target = TempDir.createSync("@omp-move-target-");
+		using target = TempDir.createSync("omp-move-target-");
 		const targetDir = target.path();
 		const originalProjectDir = process.cwd();
-		const { output, runtime, fakeSessionManager } = createRuntime();
+		const { output, runtime, fakeSessionManager, session } = createRuntime();
 		const flush = spyOn(runtime.settings, "flush").mockResolvedValue(undefined);
 		const reloadForCwd = spyOn(runtime.settings, "reloadForCwd");
 		let configNotified = 0;
@@ -820,6 +820,8 @@ describe("/move", () => {
 			expect(reloadForCwd).toHaveBeenCalledWith(targetDir);
 			expect(configNotified).toBe(1);
 			expect(output[0]).toContain(`Moved to ${targetDir}.`);
+			// Nothing happened in the session yet: the model needs no notice.
+			expect(session._sentMessages).toEqual([]);
 			// Bash tools and discovery must run in the new project.
 			expect(getProjectDir()).toBe(path.resolve(targetDir));
 		} finally {
@@ -828,7 +830,7 @@ describe("/move", () => {
 	});
 
 	it("interrupts a running turn instead of refusing, and records the move for the model", async () => {
-		using target = TempDir.createSync("@omp-acp-move-streaming-");
+		using target = TempDir.createSync("omp-acp-move-streaming-");
 		const targetDir = target.path();
 		const originalProjectDir = process.cwd();
 		const { runtime, fakeSessionManager, session, output } = createRuntime();
@@ -864,7 +866,7 @@ describe("/move", () => {
 	});
 
 	it("aborts when pending settings flush fails", async () => {
-		using target = TempDir.createSync("@omp-acp-move-");
+		using target = TempDir.createSync("omp-acp-move-");
 		const { output, fakeSessionManager, runtime } = createRuntime();
 		spyOn(runtime.settings, "flush").mockRejectedValue(new Error("disk full"));
 
@@ -874,7 +876,7 @@ describe("/move", () => {
 	});
 
 	it("disposes the session when headless workspace rollback cannot recover", async () => {
-		using target = TempDir.createSync("@omp-acp-move-fatal-");
+		using target = TempDir.createSync("omp-acp-move-fatal-");
 		const originalProjectDir = getProjectDir();
 		const { output, runtime, session } = createRuntime();
 		const dispose = spyOn(session, "dispose");
@@ -894,7 +896,7 @@ describe("/wt", () => {
 	async function withRepo(
 		fn: (repo: { root: string; repoDir: string; git: (...args: string[]) => Promise<string> }) => Promise<void>,
 	) {
-		await using tmp = await TempDir.create("@omp-wt-");
+		await using tmp = await TempDir.create("omp-wt-");
 		const root = tmp.path();
 		const repoDir = path.join(root, "repo");
 		const originalProjectDir = process.cwd();
@@ -932,7 +934,7 @@ describe("/wt", () => {
 	}
 
 	it("refuses outside a git checkout", async () => {
-		using plain = TempDir.createSync("@omp-wt-plain-");
+		using plain = TempDir.createSync("omp-wt-plain-");
 		const { output, runtime, fakeSessionManager } = wtRuntime(plain.path());
 		expect(await run("/wt feature", runtime)).toEqual(FAILED);
 		expect(output[0]).toContain("Not inside a git repository");

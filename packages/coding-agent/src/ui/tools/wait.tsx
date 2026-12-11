@@ -28,7 +28,7 @@ import type { ToolPresenter, ToolResult, ToolView, ToolViewState } from "./contr
 import { resultText } from "./default";
 import { type JobTile, JobTiles, type TileClick } from "./jobs/widget";
 import { registerToolPresenter } from "./registry";
-import { NoteText, RunBox, RunFoot, RunInput, RunOutput, type RunState } from "./run";
+import { NoteText, RunBox, RunFoot, RunOutput, type RunState } from "./run";
 
 /** Tiles a wait card shows before it counts the rest. */
 const TILES_SHOWN = 9;
@@ -120,16 +120,14 @@ function tileClick(job: JobSnapshot, context: WaitContext): TileClick | undefine
 	};
 }
 
-/** A job's console: its command, what it printed (following the tail) and a foot with its state and time. */
-function JobConsole(props: { readonly job: JobSnapshot; readonly run: JobRun }): JSXNode {
-	const { job, run } = props;
-	const state = RUN_STATE[run.status];
+/** A job's console: the executing shell step, output tail and status. Untraced jobs show no command header. */
+function JobConsole(props: { readonly job: JobSnapshot; readonly run: JobRun; readonly live: boolean }): JSXNode {
+	const { job, run, live } = props;
+	const state = !live && run.status === "running" ? "cancelled" : RUN_STATE[run.status];
 	const output = run.output.trimEnd();
 	return (
 		<RunBox nodeKey={`console:${job.id}`} tone={state === "failed" ? "error" : undefined}>
-			{job.type === "bash" ? (
-				<RunInput source={plainText(job.label)} role="omp.wait.command" lang="bash" wrap />
-			) : undefined}
+			{run.step && <code key="input" role="omp.wait.command" text={plainText(run.step)} lang="bash" wrap />}
 			{output ? (
 				<RunOutput output={output} role="omp.wait.output" previewLines={CONSOLE_PREVIEW_LINES} />
 			) : (
@@ -178,7 +176,8 @@ function resultView(result: ToolResult<CoordinationDetails>, state: ToolViewStat
 	const details = result.details;
 	const jobs = details?.jobs ?? [];
 	const agents = details?.agents ?? [];
-	const spinning = state.isPartial;
+	const live = state.isPartial && !state.cancelled;
+	const spinning = live;
 	if (result.isError) {
 		return {
 			label: waitHead(),
@@ -220,6 +219,7 @@ function resultView(result: ToolResult<CoordinationDetails>, state: ToolViewStat
 		open &&
 		(context.fleet?.job(open.id) ?? {
 			status: open.status,
+			step: open.step,
 			output: open.resultText ?? open.errorText ?? "",
 			...(open.exitCode === undefined ? {} : { exitCode: open.exitCode }),
 			durationMs: open.durationMs,
@@ -231,13 +231,13 @@ function resultView(result: ToolResult<CoordinationDetails>, state: ToolViewStat
 		// The tiles are what a wait shows: clamping the body by lines would cut them.
 		preview: "children",
 		// While it waits, the host's jobs tray already shows these jobs live: the card starts folded.
-		...(state.isPartial ? { folded: true } : {}),
+		...(live ? { folded: true } : {}),
 		inline: false,
 		body: [
 			shown.length > 0 ? (
 				<JobTiles
 					nodeKey="tiles"
-					tiles={shown.map(job => jobTile(job, state.isPartial))}
+					tiles={shown.map(job => jobTile(job, live))}
 					click={tile => {
 						const job = shown.find(candidate => candidate.id === tile.id);
 						return job && tileClick(job, context);
@@ -245,14 +245,14 @@ function resultView(result: ToolResult<CoordinationDetails>, state: ToolViewStat
 					open={open?.id}
 				/>
 			) : undefined,
-			open && run ? <JobConsole job={open} run={run} /> : undefined,
+			open && run ? <JobConsole job={open} run={run} live={live} /> : undefined,
 			rest > 0 ? (
 				<text
 					role="omp.wait.more"
 					spans={[{ s: "dim", t: `+${rest} more ${rest === 1 ? "job" : "jobs"} · /jobs` }]}
 				/>
 			) : undefined,
-			...agents.map(agent => <AgentRow agent={agent} live={state.isPartial} />),
+			...agents.map(agent => <AgentRow agent={agent} live={live} />),
 		],
 		term: { look: "wait", spinning, wait: jobsTerm(result) },
 	};
