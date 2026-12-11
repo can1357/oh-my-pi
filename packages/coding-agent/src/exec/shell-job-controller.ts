@@ -256,11 +256,11 @@ export class ShellJobController {
 		const label = formatAsyncJobLabel(command);
 		const streams = shell.jobStreams(token) ?? undefined;
 		const outputs = shellJobOutputs(shell, token, launch.sanitize);
-		// A finite deadline holds an interactive run, or an external host's that asked to wait
-		// (`-p --wait-async`, #22422); strict scope always holds. Otherwise the job is observe-only.
+		// Only an interactive host, or an external one that asked to wait (`-p --wait-async`, #22422),
+		// holds a run for a strict-scope or finite-deadline job. Otherwise the job is observe-only.
 		const holdsRun =
-			launch.strictScope ||
-			(launch.timeout.kind === "finite" && (launch.lifecycle === "interactive" || launch.waitShellJobs === true));
+			(launch.lifecycle === "interactive" || launch.waitShellJobs === true) &&
+			(launch.strictScope || launch.timeout.kind === "finite");
 		const parent = launch.parentJobId ? manager.getJob(launch.parentJobId) : undefined;
 		if (launch.parentJobId && !parent) throw new Error(RETIRED_SHELL_PARENT);
 		const ownerId = parent ? parent.ownerId : launch.ownerId;
