@@ -169,21 +169,20 @@ export class CatalogMetricsIndex {
 			else this.#exact.set(exactKey, [{ metrics, identity: model.identity }]);
 
 			const canonical = canonicalKey(model.id);
-			const scoredEntries = this.#canonical.get(canonical);
-			if (!scoredEntries) {
-				this.#canonical.set(canonical, [{ ...metrics, identity: model.identity }]);
-				if (model.identity.class !== "unknown") this.#scoredClasses.add(model.identity.class);
-			} else {
-				// Fill only from a row that may be the same model; an id two providers classify apart keeps two entries.
+			// Canonical lookup matches classified identities only, so an unknown row scores by exact id alone.
+			if (model.identity.class !== "unknown") {
+				let scoredEntries = this.#canonical.get(canonical);
+				if (!scoredEntries) this.#canonical.set(canonical, (scoredEntries = []));
+				// Fill only from a row the lookup would treat as the same model; an id two providers classify apart keeps two entries.
 				let target = scoredEntries.findIndex(entry => sameIdentity(entry.identity, model.identity));
-				if (target < 0) target = scoredEntries.findIndex(entry => exactHitAgrees(model.identity, entry.identity));
+				if (target < 0) target = scoredEntries.findIndex(entry => identitiesAgree(model.identity, entry.identity));
 				if (target >= 0) {
 					const scored = scoredEntries[target];
 					if (scored.int === undefined || scored.tps === undefined)
 						scoredEntries[target] = { ...metrics, ...scored };
 				} else {
 					scoredEntries.push({ ...metrics, identity: model.identity });
-					if (model.identity.class !== "unknown") this.#scoredClasses.add(model.identity.class);
+					this.#scoredClasses.add(model.identity.class);
 				}
 			}
 

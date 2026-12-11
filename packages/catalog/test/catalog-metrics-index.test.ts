@@ -109,6 +109,18 @@ describe("CatalogMetricsIndex", () => {
 		expect(index.resolve({ ...row, id: "opaque", identity: { class: "unknown" } })?.int).toBe(10);
 	});
 
+	test("an unknown row sharing a canonical key never absorbs or fills a classified row, in either order", () => {
+		const classified = model("openai", "gpt-5.5", { int: 10 });
+		const unknown = { ...model("custom", "GPT-5.5", { int: 5, tps: 50 }), identity: { class: "unknown" } };
+		for (const rows of [
+			[unknown, classified],
+			[classified, unknown],
+		]) {
+			const resolved = new CatalogMetricsIndex(rows).resolve(model("openrouter", "openai/gpt-5.5"));
+			expect([resolved?.int, resolved?.tps]).toEqual([10, undefined]);
+		}
+	});
+
 	test("a dated snapshot fills only fields the bare id lacks, and two snapshots fill nothing", () => {
 		const index = new CatalogMetricsIndex([
 			model("deepseek", "deepseek-v4.1-flash", { tps: 204.3 }),

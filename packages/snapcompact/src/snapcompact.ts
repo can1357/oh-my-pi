@@ -55,7 +55,6 @@
 
 import { type } from "@oh-my-pi/omptype";
 import type { Api, ImageContent, Message, Model, TextContent } from "@oh-my-pi/pi-ai";
-import { getCustomApi } from "@oh-my-pi/pi-ai/api-registry";
 import { getProviderHooks } from "@oh-my-pi/pi-ai/provider-hooks";
 import { reachesBudgetedHost } from "@oh-my-pi/pi-ai/providers/anthropic-state";
 import { isCatalogEndpointUrl } from "@oh-my-pi/pi-catalog/compat/catalog-endpoint";
@@ -582,10 +581,7 @@ export function readerImagesReadResults(model: Model): boolean {
 	if (policy === true) return true;
 	if (policy === "catalog-endpoint") {
 		return (
-			!model.transport &&
-			!getProviderHooks(model.provider)?.stream &&
-			getCustomApi(model.api) === undefined &&
-			isCatalogEndpointUrl(model, model.baseUrl)
+			!model.transport && !getProviderHooks(model.provider)?.stream && isCatalogEndpointUrl(model, model.baseUrl)
 		);
 	}
 	return false;

@@ -1313,6 +1313,19 @@ describe("ModelRegistry", () => {
 			expect(custom("fireworks")).toMatchObject({ supportsReasoningEffort: false });
 		});
 
+		test("custom-model cost fallback never borrows a price across a TEE or MaaS route", () => {
+			const cost = (id: string) =>
+				finalizeCustomModel(
+					{ id, provider: "my-gateway", api: "openai-completions", baseUrl: "https://gateway.example/v1" },
+					{ useDefaults: true },
+				).cost;
+			// Only the base model's row matches: its price is not the route's.
+			expect(cost("kimi-k3.1-pro:tee").input).toBe(0);
+			expect(cost("deepseek-v4-flash-maas").input).toBe(0);
+			// A bundled row on the same route still prices it.
+			expect(cost("glm-5.1:tee").input).toBeGreaterThan(0);
+		});
+
 		test("an api change moves a custom model to a kind the new api serves and keeps one it still serves", () => {
 			const registry = create({
 				gateway: {
