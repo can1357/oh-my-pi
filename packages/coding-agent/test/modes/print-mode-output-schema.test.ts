@@ -355,6 +355,158 @@ describe("print mode with an output schema", () => {
 		expect(mock.calls).toHaveLength(3);
 	});
 
+	/** Queues an extension-style custom message the moment the yield's tool result is recorded. */
+	const queueOnYieldResult = (session: AgentSession, deliverAs: "steer" | "followUp"): void => {
+		let queued = false;
+		session.subscribe(event => {
+			if (queued || event.type !== "message_end" || event.message.role !== "toolResult") return;
+			queued = true;
+			void session.sendCustomMessage(
+				{ customType: "ext-note", content: "new input", display: false },
+				{ deliverAs },
+			);
+		});
+	};
+
+	it.each(["steer", "followUp"] as const)(
+		"does not print a yield outdated by a %s queued after the yield's end",
+		async deliverAs => {
+			const replies: Array<() => MockResponse> = [
+				() => yieldCall({ answer: "stale" }),
+				() => prose("on it, in prose"),
+				() => yieldCall({ answer: "fresh" }),
+			];
+			const mock = createMockModel({ handler: () => replies.shift()?.() ?? prose("done") });
+			const code = await run(mock, { onSession: session => queueOnYieldResult(session, deliverAs) });
+			expect(code).toBe(0);
+			expect(stdout.join("")).toBe('{"answer":"fresh"}\n');
+			expect(mock.calls).toHaveLength(3);
+		},
+	);
+
+	it("keeps the forced last reminder's yield though a steer runs a loop after it", async () => {
+		let session: AgentSession | undefined;
+		const replies: Array<() => MockResponse> = [
+			() => prose("one"),
+			() => prose("two"),
+			() => prose("three"),
+			() => {
+				void session!.sendCustomMessage(
+					{ customType: "ext-note", content: "new input", display: false },
+					{ deliverAs: "steer" },
+				);
+				return yieldCall({ answer: "forced" });
+			},
+		];
+		const mock = createMockModel({ handler: () => replies.shift()?.() ?? prose("after the steer") });
+		const code = await run(mock, {
+			onSession: opened => {
+				session = opened;
+			},
+		});
+		expect(code).toBe(0);
+		expect(stdout.join("")).toBe('{"answer":"forced"}\n');
+	});
+
+	it("keeps accepted sections when a steer outdates the finalize, so a bare finalize completes them", async () => {
+		let session: AgentSession | undefined;
+		const replies: Array<() => MockResponse> = [
+			() => yieldSection("a", "1"),
+			() => yieldSection("b", "2"),
+			() => {
+				void session!.sendCustomMessage(
+					{ customType: "ext-note", content: "new input", display: false },
+					{ deliverAs: "steer" },
+				);
+				return yieldRaw({ type: "result" });
+			},
+			() => prose("noted"),
+			() => yieldRaw({ type: "result" }),
+		];
+		const mock = createMockModel({ handler: () => replies.shift()?.() ?? prose("done") });
+		const code = await run(mock, {
+			schema: SECTIONS_SCHEMA,
+			onSession: opened => {
+				session = opened;
+			},
+		});
+		expect(code).toBe(0);
+		expect(stdout.join("")).toBe('{"a":"1","b":"2"}\n');
+		// The steered loop's prose owes a finalize again: the reminder asks for it.
+		expect(mock.calls).toHaveLength(5);
+	});
+
+	it("still asks for the result when async.printWake is off and a steer outdated the yield", async () => {
+		let session: AgentSession | undefined;
+		const replies: Array<() => MockResponse> = [
+			() => {
+				void session!.sendCustomMessage(
+					{ customType: "ext-note", content: "new input", display: false },
+					{ deliverAs: "steer" },
+				);
+				return yieldCall({ answer: "stale" });
+			},
+			() => prose("on it, in prose"),
+			() => yieldCall({ answer: "fresh" }),
+		];
+		const mock = createMockModel({ handler: () => replies.shift()?.() ?? prose("done") });
+		const code = await run(mock, {
+			printWake: false,
+			onSession: opened => {
+				session = opened;
+			},
+		});
+		expect(code).toBe(0);
+		expect(stdout.join("")).toBe('{"answer":"fresh"}\n');
+	});
+
+	it("ends the whole run at the rejected-yield cap: no wait for jobs, no later prompt", async () => {
+		let session: AgentSession | undefined;
+		const mock = createMockModel({
+			handler: () => {
+				return conflictingYield;
+			},
+		});
+		const code = await run(mock, {
+			messages: ["second question"],
+			deadline: Date.now() + 60_000,
+			onSession: opened => {
+				session = opened;
+				opened.asyncJobManager!.register(
+					"bash",
+					"holding",
+					({ signal }) => {
+						const gate = Promise.withResolvers<string>();
+						signal.addEventListener("abort", () => gate.reject(signal.reason));
+						return gate.promise;
+					},
+					{ ownerId: "Main" },
+				);
+			},
+		});
+		expect(session).toBeDefined();
+		expect(code).toBe(4);
+		expect(mock.calls).toHaveLength(MAX_YIELD_TOOL_ERRORS);
+		expect(stderr.join("")).toContain("invalid yield results 6 times");
+		expect(stderr.join("")).not.toContain("--max-time");
+	});
+
+	it("counts rejected yields per prompt", async () => {
+		const replies: MockResponse[] = [
+			...Array.from({ length: MAX_YIELD_TOOL_ERRORS - 1 }, () => conflictingYield),
+			prose("gave up"),
+			prose("gave up"),
+			prose("gave up"),
+			prose("gave up"),
+			conflictingYield,
+			yieldCall({ answer: "second" }),
+		];
+		const mock = createMockModel({ handler: () => replies.shift() ?? prose("done") });
+		const code = await run(mock, { messages: ["second question"] });
+		expect(code).toBe(0);
+		expect(stdout.join("")).toBe('{"answer":"second"}\n');
+	});
+
 	it("fails a later prompt that never yields instead of printing the earlier prompt's yield", async () => {
 		const mock = createMockModel({
 			responses: [yieldCall({ answer: "first" })],
