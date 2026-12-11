@@ -20,6 +20,7 @@ import { renderDemotedThinking } from "../dialect/demotion";
 import * as AIError from "../error";
 import { parseToolCallArguments } from "../utils/tool-call-arguments";
 import { resolveAwsBearerToken } from "../registry/aws";
+import { withSupportedSamplingParams } from "../stream";
 import type {
 	Api,
 	AssistantMessage,
@@ -949,13 +950,14 @@ export const streamBedrock: StreamFunction<"bedrock-converse-stream"> = (
 				);
 			}
 
+			const sampling = withSupportedSamplingParams(model, options);
 			let commandInput: ConverseStreamRequest = {
 				messages: convertedMessages,
 				system: buildSystemPrompt(context.systemPrompt, promptCachePolicy),
 				inferenceConfig: {
 					maxTokens: options.maxTokens,
-					temperature: options.temperature,
-					topP: options.topP,
+					temperature: sampling.temperature,
+					topP: sampling.topP,
 				},
 				toolConfig,
 				guardrailConfig: buildGuardrailConfig(options),

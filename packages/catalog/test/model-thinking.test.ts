@@ -405,6 +405,8 @@ describe("thinking-related compat", () => {
 		[mk("o3-mini", "openai-responses", "openai"), { supportsSamplingParams: false }],
 		[mk("gpt-4o", "openai-responses", "openai", { reasoning: false }), { supportsSamplingParams: true }],
 		[mk("kimi-k2.6", "openai-completions", "moonshot"), { supportsSamplingParams: true }],
+		// Converse rejects temperature and top_p on Grok 4.6+ with a 400 (#13730).
+		...["us.xai.grok-4.6", "us.xai.grok-4.7"].map((id): Row => [bedrock(id), { supportsSamplingParams: false }]),
 		...compaction(
 			true,
 			["claude-opus-4-6", "claude-sonnet-4-6", "claude-sonnet-5", "claude-fable-5", "claude-mythos-5"].map(id =>
