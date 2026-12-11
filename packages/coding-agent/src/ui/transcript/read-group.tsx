@@ -20,7 +20,7 @@
  * Terminal look: `read-group` (`src/ui/styles/transcript/read-group.ts`), fed by {@link ReadGroupTerm}.
  */
 import * as path from "node:path";
-import { type Accessor, computed, type JSXNode, type Signal, signal } from "@oh-my-pi/pi-tui";
+import { type Accessor, batch, computed, type JSXNode, type Signal, signal } from "@oh-my-pi/pi-tui";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { formatDuration, formatNumber, isUrlLikePath, sanitizeText } from "@oh-my-pi/pi-utils";
 import type { TspCardStatus, TspPropNode, TspSpan, TspText, TspTone } from "@oh-my-pi/pi-wire";
@@ -34,7 +34,7 @@ import { presenterRows } from "./figures/presented-block";
 import { readPeek } from "./messages/read-gallery";
 import { providerDisplayData } from "./provider-text";
 import type { HubRecentLine } from "../styles/pickers/agent-hub";
-import { type CompactRow, conciseActivityLine, type ToolPresentation } from "./tool-block";
+import { type CompactRow, conciseActivityLine, sameToolResult, type ToolPresentation } from "./tool-block";
 
 /** A read's state in the group. */
 export type ReadStatus = "pending" | "success" | "warning" | "error";
@@ -77,11 +77,7 @@ export interface ReadEntry {
 	readonly contentType?: string;
 	readonly codeStartLine?: number;
 	readonly codeLineNumbers?: readonly (number | null)[];
-	readonly result?: {
-		readonly content: readonly unknown[];
-		readonly details?: unknown;
-		readonly isError?: boolean;
-	};
+	readonly result?: ReadResult;
 	/** The user opened it: it draws in full, its preview unclamped. */
 	readonly expanded: boolean;
 	/** Wall-clock ms the model made the call (its concise row's clock). */
@@ -382,11 +378,48 @@ export interface ReadGroupOptions {
 	readonly obfuscator?: () => SecretObfuscator | undefined;
 }
 
+type ReadArgs = { readonly path?: unknown; readonly file_path?: unknown; readonly raw?: unknown };
+
+const kSourceArgs = Symbol("omp.readArgs");
+const kSourceResult = Symbol("omp.readResult");
+const kProjection = Symbol("omp.readProjection");
+
+interface GroupEntry extends ReadEntry {
+	readonly [kSourceArgs]: ReadArgs;
+	readonly [kSourceResult]?: ReadResult;
+	readonly [kProjection]?: object;
+}
+
+/** Authoritative inputs collected while the parked group stays untouched. */
+interface GroupRepair {
+	readonly reads: Map<string, { args: ReadArgs; timestamp?: number; result?: ReadResult }>;
+	readonly usage: Map<string, ReadUsageRow>;
+	readonly batch: Map<string, string>;
+	unattached?: Map<string, ReadResult>;
+	sealed: boolean;
+}
+
+/** Usage and unattached notices render in insertion order, not just by key. */
+function sameOrderedRows<T>(a: ReadonlyMap<string, T> | undefined, b: ReadonlyMap<string, T> | undefined): boolean {
+	if (a === b) return true;
+	if (!a || !b || a.size !== b.size) return false;
+	const next = b.entries();
+	for (const [id, row] of a) {
+		const other = next.next().value!;
+		if (id !== other[0] || !Bun.deepEquals(row, other[1], true)) return false;
+	}
+	return true;
+}
+
 /** A read run's state: its reads, their usage, expansion, visibility and presenters. */
 export class ReadGroup {
 	readonly showContentPreview: boolean;
 	readonly #obfuscator: ReadGroupOptions["obfuscator"];
-	readonly #entries: Signal<readonly ReadEntry[]> = signal<readonly ReadEntry[]>([]);
+	readonly #entries: Signal<readonly GroupEntry[]> = signal<readonly GroupEntry[]>([]);
+	#repair?: GroupRepair;
+	/** A clipped transcript can start at a read's result: its notice has no member row. */
+	readonly #unattached = signal<ReadonlyMap<string, ReadResult> | undefined>(undefined);
+	readonly unattached: Accessor<ReadonlyMap<string, ReadResult> | undefined> = this.#unattached;
 	/** Usage rows by anchor read id. */
 	readonly #usage: Signal<ReadonlyMap<string, ReadUsageRow>> = signal<ReadonlyMap<string, ReadUsageRow>>(new Map());
 	/** The usage anchor of each attached read. */
@@ -406,11 +439,11 @@ export class ReadGroup {
 	readonly entries: Accessor<readonly ReadEntry[]> = () => this.#entries();
 	/** Reads every source the drawing depends on (components run untracked). */
 	readonly track = (): void => {
-		this.#entries();
+		const entries = this.#entries();
 		this.#usage();
 		this.#batch();
 		this.#activityVisible();
-		this.#sealed();
+		if (entries.some(read => read.status === "pending")) this.#sealed();
 		this.#presenter();
 		this.#presentationEpoch();
 	};
@@ -422,36 +455,48 @@ export class ReadGroup {
 		return entries.length > 0 && entries.every(entry => this.presentation(entry) !== "full");
 	});
 
-	#update(id: string, change: (entry: ReadEntry) => ReadEntry): void {
-		this.#entries.set(this.#entries().map(entry => (entry.id === id ? change(entry) : entry)));
+	#update(id: string, change: (entry: GroupEntry) => GroupEntry): boolean {
+		const entries = this.#entries.peek();
+		const index = entries.findIndex(entry => entry.id === id);
+		if (index < 0) return false;
+		const next = entries.slice();
+		next[index] = change(entries[index]!);
+		this.#entries.set(next);
+		return true;
 	}
 
-	/** A read's args streamed in (adds the read when new, made at `timestamp`, default now). */
-	updateArgs(
-		args: {
-			readonly path?: unknown;
-			readonly file_path?: unknown;
-			readonly raw?: unknown;
-		},
-		id: string,
-		timestamp?: number,
-	): void {
-		const shown = providerDisplayData(args, this.#obfuscator?.());
+	#argFields(args: ReadArgs) {
+		const obfuscator = this.#obfuscator?.();
+		const shown = providerDisplayData(args, obfuscator);
 		const raw =
 			typeof shown.file_path === "string" ? shown.file_path : typeof shown.path === "string" ? shown.path : "";
 		const pathChanged = shown.file_path !== args.file_path || shown.path !== args.path;
-		const fields = {
+		return {
+			[kSourceArgs]: args,
+			[kProjection]: obfuscator?.projectionKey,
 			path: sanitizeText(raw),
 			raw: args.raw === true,
 			args: shown,
 			// The file, not its selector: `/abs/a.ts:5-9` links `/abs/a.ts` (at line 5).
 			...(!pathChanged && path.isAbsolute(raw) ? { linkPath: splitTarget(raw).path } : {}),
 		};
+	}
+
+	/** A read's args streamed in (adds the read when new, made at `timestamp`, default now). */
+	updateArgs(args: ReadArgs, id: string, timestamp?: number): void {
+		if (this.#repair) {
+			const known = this.#repair.reads.get(id);
+			if (known) known.args = args;
+			else this.#repair.reads.set(id, { args, timestamp });
+			return;
+		}
+		const fields = this.#argFields(args);
 		const existing = this.#entries().find(entry => entry.id === id);
 		if (existing) {
 			this.#update(id, entry => {
 				const { linkPath: _linkPath, ...rest } = entry;
-				return { ...rest, ...fields };
+				// An update after a result may retain facts computed from the preceding args.
+				return { ...rest, ...fields, [kSourceResult]: undefined };
 			});
 			return;
 		}
@@ -482,7 +527,28 @@ export class ReadGroup {
 
 	/** A read's final result (partial results are ignored). */
 	updateResult(result: ReadResult, isPartial: boolean, id: string): void {
-		if (isPartial || !this.#entries().some(entry => entry.id === id)) return;
+		if (isPartial) return;
+		if (this.#repair) {
+			const read = this.#repair.reads.get(id);
+			if (read) {
+				read.result = result;
+				this.#repair.unattached?.delete(id);
+			} else {
+				(this.#repair.unattached ??= new Map()).set(id, providerDisplayData(result, this.#obfuscator?.()));
+			}
+			return;
+		}
+		const unattached = this.#unattached.peek();
+		if (!this.#update(id, entry => this.#withResult(entry, result))) {
+			this.#unattached.set(new Map(unattached).set(id, providerDisplayData(result, this.#obfuscator?.())));
+		} else if (unattached?.has(id)) {
+			const remaining = new Map(unattached);
+			remaining.delete(id);
+			this.#unattached.set(remaining.size ? remaining : undefined);
+		}
+	}
+
+	#withResult(entry: GroupEntry, result: ReadResult): GroupEntry {
 		const obfuscator = this.#obfuscator?.();
 		const shown = providerDisplayData(result, obfuscator);
 		const details = shown.details as ReadToolDetails | undefined;
@@ -508,51 +574,52 @@ export class ReadGroup {
 			typeof details?.conflictCount === "number" && details.conflictCount > 0 ? details.conflictCount : undefined;
 		const text = shown.content.find(block => block.type === "text")?.text;
 		const display = details?.displayContent;
-		this.#update(id, entry => {
-			const link = (realLink === displayLink ? displayLink : undefined) ?? entry.linkPath;
-			let shownPath = entry.path;
-			if (suffix) {
-				const sel = splitTarget(entry.path).sel;
-				shownPath = sanitizeText(!sel || splitTarget(suffix.to).sel ? suffix.to : `${suffix.to}:${sel}`);
-			}
-			const {
-				displayPaths: _paths,
-				correctedFrom: _from,
-				conflictCount: _conflicts,
-				contentText: _text,
-				codeStartLine: _start,
-				codeLineNumbers: _numbers,
-				linkPath: _link,
-				contentType: _type,
-				...rest
-			} = entry;
-			const hasContent = display !== undefined || text !== undefined;
-			return {
-				...rest,
-				path: shownPath,
-				...(link ? { linkPath: link } : {}),
-				...(suffix ? { correctedFrom: suffix.from } : targets.length > 0 ? { displayPaths: targets } : {}),
-				...(conflicts ? { conflictCount: conflicts } : {}),
-				status: result.isError ? "error" : suffix ? "warning" : "success",
-				result: {
-					content: shown.content,
-					details: shown.details,
-					...(shown.isError ? { isError: true } : {}),
-				},
-				...(details?.contentType ? { contentType: details.contentType } : {}),
-				...(hasContent
-					? {
-							contentText: display?.text ?? text,
-							...(display?.startLine !== undefined ? { codeStartLine: display.startLine } : {}),
-							...(display?.lineNumbers ? { codeLineNumbers: display.lineNumbers } : {}),
-						}
-					: {
-							...(entry.contentText !== undefined ? { contentText: entry.contentText } : {}),
-							...(entry.codeStartLine !== undefined ? { codeStartLine: entry.codeStartLine } : {}),
-							...(entry.codeLineNumbers ? { codeLineNumbers: entry.codeLineNumbers } : {}),
-						}),
-			};
-		});
+		const link = (realLink === displayLink ? displayLink : undefined) ?? entry.linkPath;
+		let shownPath = entry.path;
+		if (suffix) {
+			const sel = splitTarget(entry.path).sel;
+			shownPath = sanitizeText(!sel || splitTarget(suffix.to).sel ? suffix.to : `${suffix.to}:${sel}`);
+		}
+		const {
+			displayPaths: _paths,
+			correctedFrom: _from,
+			conflictCount: _conflicts,
+			contentText: _text,
+			codeStartLine: _start,
+			codeLineNumbers: _numbers,
+			linkPath: _link,
+			contentType: _type,
+			...rest
+		} = entry;
+		const hasContent = display !== undefined || text !== undefined;
+		return {
+			...rest,
+			// A repeated result can inherit preview/link facts. Don't certify that mixture as the
+			// projection of a single authoritative result.
+			[kSourceResult]: !entry.result && entry[kProjection] === obfuscator?.projectionKey ? result : undefined,
+			path: shownPath,
+			...(link ? { linkPath: link } : {}),
+			...(suffix ? { correctedFrom: suffix.from } : targets.length > 0 ? { displayPaths: targets } : {}),
+			...(conflicts ? { conflictCount: conflicts } : {}),
+			status: result.isError ? "error" : suffix ? "warning" : "success",
+			result: {
+				content: shown.content,
+				details: shown.details,
+				...(shown.isError ? { isError: true } : {}),
+			},
+			...(details?.contentType ? { contentType: details.contentType } : {}),
+			...(hasContent
+				? {
+						contentText: display?.text ?? text,
+						...(display?.startLine !== undefined ? { codeStartLine: display.startLine } : {}),
+						...(display?.lineNumbers ? { codeLineNumbers: display.lineNumbers } : {}),
+					}
+				: {
+						...(entry.contentText !== undefined ? { contentText: entry.contentText } : {}),
+						...(entry.codeStartLine !== undefined ? { codeStartLine: entry.codeStartLine } : {}),
+						...(entry.codeLineNumbers ? { codeLineNumbers: entry.codeLineNumbers } : {}),
+					}),
+		};
 	}
 
 	/** One request's usage, under the last of its reads in the group. */
@@ -564,14 +631,13 @@ export class ReadGroup {
 		timestamp?: number,
 		turnElapsedMs?: number,
 	): boolean {
-		const present = new Set(this.#entries().map(entry => entry.id));
+		const present = this.#repair?.reads ?? new Set(this.#entries().map(entry => entry.id));
 		const attached = ids.filter(id => present.has(id));
 		const anchor = attached[attached.length - 1];
 		if (!anchor) return false;
-		const batch = new Map(this.#batch());
+		const batch = this.#repair?.batch ?? new Map(this.#batch());
 		for (const id of attached) batch.set(id, anchor);
-		this.#batch.set(batch);
-		const rows = new Map(this.#usage());
+		const rows = this.#repair?.usage ?? new Map(this.#usage());
 		rows.set(anchor, {
 			ids: attached,
 			usage,
@@ -580,7 +646,10 @@ export class ReadGroup {
 			timestamp,
 			turnElapsedMs,
 		});
-		this.#usage.set(rows);
+		if (!this.#repair) {
+			this.#batch.set(batch);
+			this.#usage.set(rows);
+		}
 		return true;
 	}
 
@@ -599,7 +668,63 @@ export class ReadGroup {
 
 	/** The turn ended: a still-pending read is cancelled. */
 	seal(): void {
-		this.#sealed.set(true);
+		if (this.#repair) this.#repair.sealed = true;
+		else this.#sealed.set(true);
+	}
+
+	get repairing(): boolean {
+		return this.#repair !== undefined;
+	}
+
+	beginRepair(): void {
+		this.#repair = { reads: new Map(), usage: new Map(), batch: new Map(), sealed: false };
+	}
+
+	cancelRepair(): void {
+		this.#repair = undefined;
+	}
+
+	/** Publish exact membership, results and usage in one batch, retaining each unchanged read's projected data. */
+	finishRepair(): void {
+		const repair = this.#repair;
+		if (!repair) return;
+		this.#repair = undefined;
+		const entries = this.#entries.peek();
+		const previous = new Map<string, GroupEntry>();
+		for (const entry of entries) previous.set(entry.id, entry);
+		const next: GroupEntry[] = [];
+		const obfuscator = this.#obfuscator?.();
+		for (const [id, { args, result, timestamp }] of repair.reads) {
+			const old = previous.get(id);
+			if (
+				old &&
+				!!old.result === !!result &&
+				Bun.deepEquals(old[kSourceArgs], args, true) &&
+				sameToolResult(old[kSourceResult], result) &&
+				(old[kProjection] === obfuscator?.projectionKey ||
+					(Bun.deepEquals(old.args, providerDisplayData(args, obfuscator), true) &&
+						sameToolResult(old.result, providerDisplayData(result, obfuscator))))
+			) {
+				next.push(timestamp === undefined || timestamp === old.timestamp ? old : { ...old, timestamp });
+				continue;
+			}
+			const entry: GroupEntry = {
+				id,
+				status: "pending",
+				expanded: old?.expanded ?? this.#expanded.peek(),
+				timestamp: timestamp ?? old?.timestamp ?? Date.now(),
+				...this.#argFields(args),
+			};
+			next.push(result ? this.#withResult(entry, result) : entry);
+		}
+		batch(() => {
+			if (entries.length !== next.length || next.some((entry, i) => entry !== entries[i])) this.#entries.set(next);
+			if (!sameOrderedRows(this.#usage.peek(), repair.usage)) this.#usage.set(repair.usage);
+			if (!Bun.deepEquals(this.#batch.peek(), repair.batch, true)) this.#batch.set(repair.batch);
+			const unattached = repair.unattached?.size ? repair.unattached : undefined;
+			if (!sameOrderedRows(this.#unattached.peek(), unattached)) this.#unattached.set(unattached);
+			this.#sealed.set(repair.sealed);
+		});
 	}
 
 	/** The extension presenters (undefined: every read in full). */

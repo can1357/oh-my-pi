@@ -79,13 +79,6 @@ No `read` needed before first use; the guide follows the first call's result (fu
 {% endfor %}
 {% endif %}
 </namespaces>
-{% for inlinePrelude in inlinePreludes %}
-
-<{{ inlinePrelude.name }}>
-Global `{{ inlinePrelude.name }}`, documented here in full (no `read` needed):
-{{ inlinePrelude.documentation }}
-</{{ inlinePrelude.name }}>
-{% endfor %}
 {% endif %}
 
 <critical>

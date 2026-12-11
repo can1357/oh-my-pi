@@ -4,7 +4,29 @@
 
 ### Fixed
 
-- On macOS, resuming, forking, rewinding, or running `/btw` on an Antigravity CLI conversation whose `agy` process has exited now restores the saved conversation instead of replaying the whole transcript, which failed outright once the transcript passed the replay size limit ([#22434](https://github.com/can1357/oh-my-pi/pull/22434) by [@wolfiesch](https://github.com/wolfiesch))
+- Fixed a Cowork HTTPS request that is rejected before it is sent throwing an uncaught ReferenceError when its caller later aborts ([#22421](https://github.com/can1357/oh-my-pi/pull/22421) by [@sjawhar](https://github.com/sjawhar))
+- An Antigravity CLI turn compacted while it was still running now keeps working on the latest request instead of treating the whole conversation as finished history and asking what to work on ([#22492](https://github.com/can1357/oh-my-pi/pull/22492) by [@Dvitash](https://github.com/Dvitash))
+- Qwen-Coder models on Ollama no longer leak their chat-template `<tool_call><function=…><parameter=…>` markup into visible text: the qwen scanner heals it into a real tool call, keeps string-typed parameter values verbatim instead of decoding them as JSON, keeps HTML inside parameter values from becoming phantom calls, and parses the hermes-JSON `<tool_call>` shape natively ([#22285](https://github.com/can1357/oh-my-pi/issues/22285), [#22359](https://github.com/can1357/oh-my-pi/pull/22359) by [@koeria](https://github.com/koeria))
+
+## [19.5.0] - 2026-12-11
+
+### Breaking Changes
+
+- Removed `StreamOptions.relocateDemotedReasoning`. When switching to Claude, reasoning from other providers is no longer added to tool results.
+
+### Added
+
+- Added `claudeCacheKeepaliveHeldUntil(sessionId, requestId)` to report when an active Anthropic prompt-cache keepalive expires for a request.
+- Enable `StreamOptions.dumpRefusals` to save refused Anthropic requests and any reply streamed before the refusal to `~/.omp/logs/http-400-requests/`. The error includes the dump path. Refusal diagnostics include the request ID, stop details, and an event timeline without payloads, even for long streams. The dump itself can contain private request and reply content.
+
+### Fixed
+
+- On macOS, resuming, forking, rewinding, or running `/btw` after Antigravity CLI exits now restores the saved conversation, even if it exceeds the transcript replay limit ([#22434](https://github.com/can1357/oh-my-pi/pull/22434) by [@wolfiesch](https://github.com/wolfiesch)).
+- Fixed an invalid schema for MCP tools with a parameter named `properties` that caused OpenAI Codex to reject every turn ([#22536](https://github.com/can1357/oh-my-pi/issues/22536)).
+
+### Removed
+
+- Anthropic subscription replies no longer continue automatically after a server pause or when an output or time limit is reached. The partial reply is returned instead.
 
 ## [19.4.10] - 2026-12-09
 
@@ -2293,14 +2315,4 @@
 - Fixed an issue in `AuthStorage.refreshStoredOAuthCredential` where expired OAuth credentials were returned without being refreshed when a credential mismatch occurred, which previously resulted in misleading "No API key found" errors.
 - Fixed Cursor history replay issues by preserving structured message order for assistant tool calls/results, retaining Kimi K3 thinking blocks, and preventing unsafe mid-session switches to K3.
 
-## [17.2.1] - 2026-07-30
-
-### Added
-
-- Added exact OAuth credential-row resolution by durable credential id. The targeted path refreshes only that row and never ranks, rotates, or falls back to sibling accounts.
-
-### Changed
-
-- Anthropic OAuth requests now reproduce Cowork's current `claude-desktop` request profile, including client/runtime metadata, beta selection, system and billing attestation, the 64K output cap, and stable HTTP/1.1 header ordering.
-
-Older entries are archived in [packages/ai/CHANGELOG.md@18b6e96cb664](https://github.com/can1357/oh-my-pi/blob/18b6e96cb664018b3154b5176f04bfa0740a36e3/packages/ai/CHANGELOG.md).
+Older entries are archived in [packages/ai/CHANGELOG.md@44738b3fa5d2](https://github.com/can1357/oh-my-pi/blob/44738b3fa5d2e15d5c0f4bf688091c3c64ec7ca3/packages/ai/CHANGELOG.md).

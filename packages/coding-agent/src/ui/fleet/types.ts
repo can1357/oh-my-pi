@@ -23,6 +23,8 @@ export interface AgentThread {
 /** A background job's run as a wait card's console shows it. */
 export interface JobRun {
 	readonly status: JobSnapshot["status"];
+	/** The traced shell step for the wait console, never the job's clipped label. */
+	readonly step?: string;
 	/** What it printed: its output so far while it runs, then its result (a failure's error). */
 	readonly output: string;
 	readonly exitCode?: number;

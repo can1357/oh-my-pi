@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed web guests seeing every option of a host question unselected: the preselected or recommended choice is now marked, and action rows such as Other and Chat no longer show a choice marker ([#22250](https://github.com/can1357/oh-my-pi/issues/22250), [#22381](https://github.com/can1357/oh-my-pi/pull/22381) by [@itsvedantkumar](https://github.com/itsvedantkumar)).
+
 ## [19.4.10] - 2026-12-09
 
 ### Fixed

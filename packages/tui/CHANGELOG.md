@@ -2,6 +2,22 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added support for `TERN_TSP=0`, Tern's per-run switch for native surfaces: omp skips the Tern Surface Protocol probe and draws its text interface (as with `PI_TUI_NATIVE=0`), even when `PI_TUI_NATIVE=1` is set
+
+## [19.5.0] - 2026-12-11
+
+### Added
+
+- Added `Host.presentNow()` to display pending changes immediately, before synchronous work can delay the next frame.
+- Added `SurfaceTemplate.coverInline` to let a view temporarily replace Tern’s inline transcript without discarding it. The covering view appears as a chat positioned at its latest message; when Tern’s `inline` feature is disabled, the view appears within the inline transcript instead.
+
+### Fixed
+
+- Fixed stray `$` or `$$` appearing in streamed Markdown after text that resembles the start of a math expression.
+- Fixed stale-width TUI frames piling up during Windows terminal resizes, including when opening or closing Herdr’s Files panel ([#22445](https://github.com/can1357/oh-my-pi/issues/22445)).
+
 ## [19.4.11] - 2026-12-10
 
 ### Fixed
