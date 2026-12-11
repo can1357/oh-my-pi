@@ -699,6 +699,88 @@ inventory(
 	APPEND_ONLY_TARGETS,
 );
 
+// A queued message delivered at the run's stop boundary starts its turn through `before_agent_start` too: after a
+// turn-only override, it reads that the override's block is gone before its model call.
+inventory(
+	"stop-boundary follow-up after a turn-only override",
+	() => {
+		const firstSent = Promise.withResolvers<void>();
+		const releaseFirst = Promise.withResolvers<void>();
+		// Only the first prompt's turn gets the override; the follow-up's preparation ends it.
+		const extension: ExtensionFactory = pi => {
+			pi.on("before_agent_start", event =>
+				event.prompt.includes("First turn") ? { systemPrompt: [...event.systemPrompt, GUIDE] } : undefined,
+			);
+		};
+		return {
+			count: 2,
+			options: { extensions: [extension] },
+			reply(_request, turn) {
+				if (turn !== 1) return undefined;
+				firstSent.resolve();
+				return heldOpen(responsesTextAnswer(turn, "seen 1"), releaseFirst.promise);
+			},
+			async drive({ session }) {
+				const run = session.prompt("First turn.");
+				try {
+					await firstSent.promise;
+					await session.followUp("Continue this run.");
+				} finally {
+					releaseFirst.resolve();
+					await run;
+				}
+				await session.waitForIdle();
+			},
+			assert(requests, { session }) {
+				const [first, followUp] = logical(requests);
+				expect(textOf(first!.input), "the first request lacks the override's guide").toContain(GUIDE);
+				expectPromptChange(first!, followUp!, session, "guide");
+			},
+		};
+	},
+	APPEND_ONLY_TARGETS,
+);
+
+const BUILD_NOTE = "Check the build output.";
+const EDITED_NOTE = "Check the build output and its logs.";
+
+// A payload hook that edits the leading developer items the same way on every request: the next turn sends no
+// prompt change that reverts the edit, and its leading developer items are the edited ones the first turn sent.
+inventory(
+	"payload-hook edit on every request",
+	() => {
+		const extension: ExtensionFactory = pi => {
+			pi.on("before_provider_request", event => {
+				const payload = event.payload;
+				if (!isRecord(payload) || !Array.isArray(payload.input)) return undefined;
+				let edited = false;
+				const input = payload.input.map(item => {
+					if (!isRecord(item) || item.role !== "developer" || typeof item.content !== "string") return item;
+					if (!item.content.includes(BUILD_NOTE)) return item;
+					edited = true;
+					return { ...item, content: item.content.replaceAll(BUILD_NOTE, EDITED_NOTE) };
+				});
+				return edited ? { ...payload, input } : undefined;
+			});
+		};
+		return {
+			count: 2,
+			options: { extensions: [extension] },
+			async drive({ session }) {
+				await session.prompt("First turn.");
+				await session.prompt("Second turn.");
+			},
+			assert(requests) {
+				const [first, second] = logical(requests);
+				expect(textOf(first!.input), "the hook's edit of the first request").toContain(EDITED_NOTE);
+				expect(wireNotices(first!, second!), "a prompt change reverted the hook's edit").toEqual([]);
+				expect(textOf(second!.input), "the second request's leading developer items").not.toContain(BUILD_NOTE);
+			},
+		};
+	},
+	APPEND_ONLY_TARGETS,
+);
+
 function lookupTool(pattern = false): AgentTool {
 	return {
 		name: "lookup_record",
@@ -971,6 +1053,98 @@ inventory(
 			expect(prunedResults(session), "a prunedAt marker was persisted").toEqual([]);
 		},
 	}),
+	APPEND_ONLY_TARGETS,
+);
+
+const MCP_CREDENTIALS = {
+	type: "mcp",
+	server_label: "records",
+	server_url: "https://mcp.example.test/mcp",
+	authorization: "Bearer mcp-token",
+};
+
+/** A payload hook that gives a request an MCP server with credentials while `active()` holds: it keeps no prefix. */
+function credentialHook(active: () => boolean): ExtensionFactory {
+	return pi => {
+		pi.on("before_provider_request", event => {
+			const payload = event.payload;
+			if (!active() || !isRecord(payload)) return undefined;
+			return { ...payload, tools: [...(Array.isArray(payload.tools) ? payload.tools : []), MCP_CREDENTIALS] };
+		});
+	};
+}
+
+// A first request that keeps no prefix (its tools carry MCP credentials) still keeps its system prompt: a prompt
+// change before the next request goes as one appended item, and the leading developer items stay.
+inventory(
+	"prompt change after a first request that keeps no prefix",
+	() => {
+		let credentials = true;
+		return {
+			count: 2,
+			customPrefix: true,
+			options: { extensions: [credentialHook(() => credentials)] },
+			async drive(fixture) {
+				await fixture.session.prompt("First turn.");
+				credentials = false;
+				await changePersonality(fixture);
+				await fixture.session.prompt("After the setting changes.");
+			},
+			assert(requests, { session }) {
+				const [first, changed] = logical(requests);
+				expect(first!.tools, "the first request's tools").toContainEqual(MCP_CREDENTIALS);
+				expectPromptChange(first!, changed!, session, PRAGMATIC);
+				expect(
+					firstResponsesDifference({ input: first!.input }, { input: changed!.input }),
+					"the next request's input repeats the first's",
+				).toBeUndefined();
+			},
+		};
+	},
+	APPEND_ONLY_TARGETS,
+);
+
+// A session whose every request keeps no prefix still binds its system prompt and every item it sent: even the idle
+// flush, which prunes a superseded read once the provider cache is cold, leaves it.
+inventory(
+	"idle-flush when no request keeps a prefix",
+	() => {
+		let advanceDuringReply: (() => void) | undefined;
+		return {
+			count: 6,
+			customPrefix: true,
+			options: {
+				settings: Settings.isolated({ ...defaultSettings, "compaction.supersedeReads": true }),
+				extensions: [credentialHook(() => true)],
+			},
+			reply(_request, turn, messages) {
+				if (turn === 1 || turn === 3)
+					return call(turn, messages, "read", { i: "Read the fixture", path: "note.txt" });
+				if (turn === 5) advanceDuringReply?.();
+				return undefined;
+			},
+			async drive({ session, dir, setClock }) {
+				await Bun.write(dir.join("note.txt"), "The original read result.\n".repeat(8));
+				await session.prompt("Read the fixture.");
+				// Keep the stale result outside the warm prune window.
+				await session.prompt(
+					`Read the fixture again.\n${"Retain this separation from the first tool result. ".repeat(1100)}`,
+				);
+				// Maintenance measures idle time from the newest message, so the clock moves once turn five streams.
+				advanceDuringReply = () => setClock(91);
+				await session.prompt("Check the retained results before maintenance.");
+				await session.prompt("Resume after the idle flush interval.");
+			},
+			assert(requests, { session }) {
+				const requests62 = logical(requests);
+				const [first, , , secondResult] = requests62;
+				expect(first!.tools, "the requests' tools").toContainEqual(MCP_CREDENTIALS);
+				expect(outputs(secondResult!), "both read calls did not return outputs").toHaveLength(2);
+				expect(outputs(requests62.at(-1)!), "a read result was blanked").toEqual(outputs(secondResult!));
+				expect(prunedResults(session), "a prunedAt marker was persisted").toEqual([]);
+			},
+		};
+	},
 	APPEND_ONLY_TARGETS,
 );
 

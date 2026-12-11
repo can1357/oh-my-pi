@@ -2,9 +2,10 @@
  * Wire rows for a GPT-6.2 Responses request, whose reasoning binds the input prefix: a prompt change and an
  * added tool go as input items at their transcript place, and a session's kept request fields (tools,
  * reasoning, `text.format`, the leading developer items) survive later requests and every payload-hook
- * attempt. A request that carries MCP credentials or forces a tool its host cannot name sends its own fields and
- * records nothing, and a stream that rejects the request in its first event records nothing. Ordinary developer
- * notices keep the user role, as before.
+ * attempt, put back once in place whatever form a payload hook returns them in. A request that carries MCP
+ * credentials or forces a tool its host cannot name sends its own fields and records only its system prompt, which
+ * the next request keeps, and a stream that rejects the request in its first event records nothing. Ordinary
+ * developer notices keep the user role, as before.
  */
 import { describe, expect, test } from "bun:test";
 import {
@@ -27,6 +28,7 @@ import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import type {
 	OpenAIResponsesPrefix,
 	OpenAIResponsesPrefixStore,
+	OpenAIResponsesSystemPrompt,
 } from "@oh-my-pi/pi-ai/providers/openai-responses-prefix";
 
 const OPENAI = "https://api.openai.com/v1";
@@ -44,7 +46,10 @@ const MCP_SERVER = { type: "mcp", server_label: "records", server_url: "https://
 /** The request fields a session keeps for a prefix-bound Responses model, as the provider records them. */
 type ResponsesPrefix = OpenAIResponsesPrefix;
 
-/** The session's store of the kept fields: the record so far, and each record the provider writes. */
+/**
+ * The session's store of the kept fields: the record so far, the system prompt kept so far (also by a request that
+ * keeps no fields), and each record the provider writes.
+ */
 type ResponsesPrefixStore = OpenAIResponsesPrefixStore;
 
 /** Stream options with the session's prefix store, which a prefix-bound request reads and writes. */
@@ -177,6 +182,20 @@ function toolNames(body: Body | undefined): unknown[] | undefined {
 	return body?.tools?.map(declaration => declaration.name);
 }
 
+/** The text of a developer input item, in the string or the explicit `input_text` form. */
+function developerText(item: unknown): string | undefined {
+	if (typeof item !== "object" || item === null || !("role" in item) || item.role !== "developer") return undefined;
+	const content = "content" in item ? item.content : undefined;
+	if (typeof content === "string") return content;
+	if (!Array.isArray(content)) return undefined;
+	return content.map(part => (typeof part === "object" && part !== null && "text" in part ? part.text : "")).join("");
+}
+
+/** The input items of a request that carry the system prompt block `text`, in either form. */
+function copiesOf(body: Body | undefined, text: string): unknown[] {
+	return inputOf(body).filter(item => developerText(item) === text);
+}
+
 /** The `configuration_update` items of a request's input. */
 function effortUpdates(body: Body | undefined): unknown[] {
 	return inputOf(body).filter(
@@ -224,11 +243,18 @@ function harness(
 ) {
 	const sent: Body[] = [];
 	const records: ResponsesPrefix[] = [];
+	const prompts: OpenAIResponsesSystemPrompt[] = [];
 	const store: ResponsesPrefixStore = {
 		previous: undefined,
+		previousSystemPrompt: undefined,
 		record(prefix) {
 			records.push(prefix);
 			store.previous = prefix;
+			store.previousSystemPrompt = prefix;
+		},
+		recordSystemPrompt(prompt) {
+			prompts.push(prompt);
+			store.previousSystemPrompt = prompt;
 		},
 	};
 	const fetch = (async (_input: string | URL | Request, init?: RequestInit) => {
@@ -237,7 +263,7 @@ function harness(
 		return refuse?.(body, sent.length) ?? sse(`resp_${sent.length}`, `Answer ${sent.length}`);
 	}) as FetchImpl;
 	const providerSessionState = new Map<string, ProviderSessionState>();
-	const send = (messages: Context["messages"], extra: AppendOnlyOptions = {}) => {
+	const send = (messages: Context["messages"], extra: AppendOnlyOptions = {}, prompt = systemPrompt) => {
 		const options: AppendOnlyOptions = {
 			apiKey: "k",
 			sessionId: "append-only-session",
@@ -247,14 +273,14 @@ function harness(
 			openAIResponsesPrefix: store,
 			...extra,
 		};
-		return streamOpenAIResponses(model, { systemPrompt, messages, tools }, options).result();
+		return streamOpenAIResponses(model, { systemPrompt: prompt, messages, tools }, options).result();
 	};
-	const run = async (messages: Context["messages"], extra: AppendOnlyOptions = {}) => {
-		const result = await send(messages, extra);
+	const run = async (messages: Context["messages"], extra: AppendOnlyOptions = {}, prompt = systemPrompt) => {
+		const result = await send(messages, extra, prompt);
 		expect(result.stopReason, result.errorMessage).toBe("stop");
 		return result;
 	};
-	return { sent, records, store, send, run };
+	return { sent, records, prompts, store, send, run };
 }
 
 const REPORT_FORMAT = {
@@ -453,6 +479,41 @@ for (const baseUrl of [OPENAI, GATEWAY]) {
 			]);
 		});
 
+		test("a payload hook's explicit developer message is replaced in place, not sent twice", async () => {
+			const { sent, run } = harness(boundModel(baseUrl));
+			const explicit = (payload: unknown) => {
+				const body = payload as Body;
+				return {
+					...body,
+					input: inputOf(body).map(item =>
+						developerText(item) === SYSTEM
+							? { type: "message", role: "developer", content: [{ type: "input_text", text: SYSTEM }] }
+							: item,
+					),
+				};
+			};
+			const firstUser = user(FIRST, 1);
+			const answer = await run([firstUser]);
+			await run([firstUser, answer, user(NEXT, 3)], { onPayload: explicit });
+			expect(copiesOf(sent[1], SYSTEM), "the kept developer item's copies").toHaveLength(1);
+			expectAppendedInput(sent[0], sent[1]);
+		});
+
+		test("a payload hook's item put in front leaves the kept developer item in place, sent once", async () => {
+			const { sent, run } = harness(boundModel(baseUrl));
+			const front = { role: "user", content: "Read the hook's notes first." };
+			const putInFront = (payload: unknown) => ({
+				...(payload as Body),
+				input: [front, ...inputOf(payload as Body)],
+			});
+			const firstUser = user(FIRST, 1);
+			const answer = await run([firstUser]);
+			await run([firstUser, answer, user(NEXT, 3)], { onPayload: putInFront });
+			expect(copiesOf(sent[1], SYSTEM), "the kept developer item's copies").toHaveLength(1);
+			const earlier = inputOf(sent[0]);
+			expectInput([front, ...earlier], inputOf(sent[1]).slice(0, earlier.length + 1));
+		});
+
 		test("a 200 stream whose first event rejects the request records nothing", async () => {
 			let rejecting = true;
 			const { sent, records, send, run } = harness(boundModel(baseUrl), () =>
@@ -561,5 +622,31 @@ for (const baseUrl of [OPENAI, GATEWAY]) {
 			expectAppendedInput(sent[0], sent[1]);
 			expectAppendedInput(sent[1], sent[2]);
 		});
+
+		for (const kind of ["MCP credentials", "a forced tool the host cannot name"] as const) {
+			test(`a first request with ${kind} keeps its system prompt for the next request`, async () => {
+				const credentials = kind === "MCP credentials";
+				const { sent, records, prompts, run } = harness(boundModel(baseUrl, true, credentials), undefined, [
+					tool(false),
+					INSPECT,
+				]);
+				const exceptional: AppendOnlyOptions = credentials
+					? { extraBody: { tools: [{ ...MCP_SERVER, authorization: "Bearer mcp-token" }] } }
+					: { toolChoice: { type: "tool", name: INSPECT.name } };
+				const firstUser = user(FIRST, 1);
+				const first = await run([firstUser], exceptional);
+				const change: AppendOnlyDeveloperMessage = {
+					role: "developer",
+					content: CHANGE,
+					timestamp: 2,
+					promptChange: true,
+				};
+				await run([firstUser, first, change, user(NEXT, 3)], {}, [SECOND_SYSTEM]);
+				expect(inputOf(sent[1])[0], "the next request's leading developer item").toEqual(systemItem);
+				expectAppendedInput(sent[0], sent[1]);
+				expect(prompts, "the system prompt the first request kept").toEqual([{ systemPrompt: [SYSTEM] }]);
+				expect(records, "the next request starts the record").toMatchObject([{ systemPrompt: [SYSTEM] }]);
+			});
+		}
 	});
 }
