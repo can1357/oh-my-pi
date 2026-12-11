@@ -15,6 +15,7 @@ import {
 import { resolveSessionCwd } from "@oh-my-pi/pi-coding-agent/tools/browser/relay/panel-sessions";
 import { requestRelayRestart, waitForRelayExtension } from "@oh-my-pi/pi-coding-agent/tools/browser/relay/probe";
 import { RELAY_RESTART_PATH, type TabSnapshot } from "@oh-my-pi/pi-coding-agent/tools/browser/relay/protocol";
+import { logger } from "@oh-my-pi/pi-utils";
 import * as dirs from "@oh-my-pi/pi-utils/dirs";
 import type { FromNativeHost, ToNativeHost } from "../../../browser-relay/extension/messages";
 import { discoverRelayEndpoints } from "../../src/tools/browser/relay/discovery";
@@ -779,6 +780,8 @@ describe("native host link numbers", () => {
 
 	// Tabs 1 and 5: the count skips the 1,001 events sent before the tab read, so tab 5's later creation still applies.
 	it("keeps the hello's count across the bound before a chat link's hello", async () => {
+		const debug = spyOn(logger, "debug").mockImplementation(() => {});
+		cleanups.push(async () => debug.mockRestore());
 		const host = await startHost();
 		startChat(host);
 		await host.waitFor("linked");
@@ -790,10 +793,20 @@ describe("native host link numbers", () => {
 		rpc(host, "quit");
 		await host.done;
 		expect(tabIds).toEqual([1, 5]);
+		expect(
+			debug.mock.calls
+				.filter(([message]) => message === "browser relay: dropping early extension events")
+				.map(([, data]) => data),
+		).toEqual([expect.objectContaining({ tabEvents: 1_000, otherEvents: 0 })]);
+		expect(debug.mock.calls.filter(([message]) => message === "browser relay: lost early extension events")).toEqual(
+			[],
+		);
 	}, 20_000);
 
 	// Tabs 1 and 5: tab 2's dropped removal retires the tab the hello still lists, and the bound event creates tab 5.
 	it("keeps a removal dropped at the bound before a chat link's hello", async () => {
+		const debug = spyOn(logger, "debug").mockImplementation(() => {});
+		cleanups.push(async () => debug.mockRestore());
 		const host = await startHost();
 		startChat(host);
 		await host.waitFor("linked");
@@ -807,6 +820,16 @@ describe("native host link numbers", () => {
 		rpc(host, "quit");
 		await host.done;
 		expect(tabIds).toEqual([1, 5]);
+		expect(
+			debug.mock.calls
+				.filter(([message]) => message === "browser relay: dropping early extension events")
+				.map(([, data]) => data),
+		).toEqual([expect.objectContaining({ tabEvents: 1_000, otherEvents: 0 })]);
+		expect(
+			debug.mock.calls
+				.filter(([message]) => message === "browser relay: lost early extension events")
+				.map(([, data]) => data),
+		).toEqual([expect.objectContaining({ tabEvents: 1, otherEvents: 0 })]);
 	}, 20_000);
 
 	it.each([{ mode: "lead" }, { mode: "follow" }])(
