@@ -502,6 +502,21 @@ describe("antigravity-cli replayPrompt", () => {
 		expect(bytes(blocks)).toBeLessThanOrEqual(LIMIT);
 	});
 
+	it("rejects an unfinished turn instead of dropping an earlier steering message", () => {
+		const history: Message[] = [
+			user("task"),
+			assistantMessage([{ type: "toolCall", id: "one", name: "read", arguments: {} }]),
+			toolResultMessage("one", "first result"),
+			{ role: "developer", content: "constraint ".repeat(550), timestamp: 0 },
+			assistantMessage([{ type: "toolCall", id: "two", name: "read", arguments: {} }]),
+			toolResultMessage("two", "second result"),
+			{ role: "developer", content: "Later steer.", timestamp: 0 },
+			assistantMessage([{ type: "toolCall", id: "three", name: "read", arguments: {} }]),
+			toolResultMessage("three", "r".repeat(146_000)),
+		];
+		expect(() => replayPrompt(history)).toThrow(/required context.*prompt was not sent/);
+	});
+
 	it("resumes the running turn when a mid-turn transcript ends in a tool result", () => {
 		const blocks = replayPrompt(turn().slice(0, 3));
 		const last = blocks.at(-1);
