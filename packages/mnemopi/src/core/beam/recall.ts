@@ -820,7 +820,7 @@ function scoreCandidate(
 	const searchableContent = asString(candidate.row.embed_text) || content;
 	const lexical = lexicalGroupRelevance(queryGroups, searchableContent);
 	const minRel = minimumRelevance(queryTokens);
-	if (lexical < minRel && candidate.signals.dense < denseFloor) return null;
+	if (lexical < minRel && (candidate.signals.dense === 0 || candidate.signals.dense < denseFloor)) return null;
 	const [vecWeight, ftsWeight, importanceWeight] = weights;
 	const importance = asNumber(candidate.row.importance, 0.5);
 	const decay =
@@ -1363,6 +1363,7 @@ function enhancedRecallCacheScope(
 		sessionId: beam.sessionId,
 		polyphonic,
 		topK,
+		denseMinCosine: effectiveDenseMinCosine(currentEmbeddingModel()),
 	};
 	const record = options as Record<string, unknown>;
 	for (const key of Object.keys(record).sort()) {

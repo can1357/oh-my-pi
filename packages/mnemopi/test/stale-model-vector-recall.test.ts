@@ -8,6 +8,7 @@ import { currentEmbeddingModel, denseMinCosineForModel } from "@oh-my-pi/pi-mnem
 import { Mnemopi } from "@oh-my-pi/pi-mnemopi/core/memory";
 import { PolyphonicRecallEngine } from "@oh-my-pi/pi-mnemopi/core/polyphonic-recall";
 import { openDatabase } from "@oh-my-pi/pi-mnemopi/db";
+import { environment } from "./helpers/Umnemopi1";
 import { beamState, closing } from "./helpers/Umnemopi2";
 import { withMnemopiRuntimeOptions } from "../src/core/runtime-options";
 
@@ -105,6 +106,7 @@ function seedBand(db: Database, beam: BeamMemoryState, model: string): void {
 }
 
 async function bandRecall(model: string, denseMinCosine?: number) {
+	using _isolated = environment({ MNEMOPI_DENSE_MIN_COSINE: undefined, MNEMOPI_VOICE_VECTOR: undefined });
 	using db = closing(openDatabase(":memory:"));
 	initBeam(db);
 	const beam = beamState(db, "test-session");
@@ -139,6 +141,14 @@ describe("per-model dense cosine floor (#21805)", () => {
 		const { linear, voice } = await bandRecall(OLD_MODEL);
 		expect(linear).not.toContain("relevant");
 		expect(voice).not.toContain("relevant");
+	});
+
+	it("bge model: a NaN or 0 override is ignored, so the same 0.60 hit stays below the 0.65 floor", async () => {
+		for (const override of [Number.NaN, 0]) {
+			const { linear, voice } = await bandRecall(OLD_MODEL, override);
+			expect(linear).not.toContain("relevant");
+			expect(voice).not.toContain("relevant");
+		}
 	});
 
 	it("constructor plumbing: embeddings.denseMinCosine reaches recall through Mnemopi options", async () => {
