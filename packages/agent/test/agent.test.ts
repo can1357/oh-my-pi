@@ -30,7 +30,7 @@ import { kCursorExecResolved } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { logger } from "@oh-my-pi/pi-utils";
-import { refusalRows } from "../../ai/test/helpers/refusing-admission";
+import { refusalRows, settled as settleOutcome } from "../../ai/test/helpers/refusing-admission";
 import {
 	afterQueuedJobs,
 	createAssistantMessage,
@@ -39,6 +39,7 @@ import {
 	onceStringifiedRefusal,
 	refusalDisplayRows,
 	gate,
+	refusedTurns,
 	withToolCall,
 } from "./helpers";
 
@@ -1163,9 +1164,8 @@ describe("Agent", () => {
 					const agent = scriptedAgent(
 						(stream, options) => {
 							refuse = options?.onDispatchRefusal;
-							cursorResult = Promise.resolve(options?.cursorOnToolResult?.(resultFor(call, "original"))).then(
-								() => ({ rejected: false, error: undefined }),
-								error => ({ rejected: true, error }),
+							cursorResult = settleOutcome(
+								Promise.resolve(options?.cursorOnToolResult?.(resultFor(call, "original"))),
 							);
 							stream.push({ type: "start", partial: createAssistantMessage([call]) });
 							stream.fail(providerFailure);
@@ -1197,10 +1197,7 @@ describe("Agent", () => {
 						refuse(new Error("later refusal"));
 						if (order === "refusal first") agent.abort("caller cancelled later");
 						finalizing.release();
-						const completion = await running.then(
-							() => ({ rejected: false, error: undefined }),
-							error => ({ rejected: true, error }),
-						);
+						const completion = await settleOutcome(running);
 						await cursorResult;
 						if (order === "cancellation first" && settlement === "rejected") {
 							expect(completion.rejected).toBe(true);
@@ -1356,10 +1353,7 @@ describe("Agent", () => {
 					},
 				},
 			);
-			const completion = agent.prompt("trigger").then(
-				() => ({ rejected: false, error: undefined }),
-				error => ({ rejected: true, error }),
-			);
+			const completion = settleOutcome(agent.prompt("trigger"));
 			try {
 				await rejecting.entered;
 				await remaining.entered;
@@ -1440,10 +1434,7 @@ describe("Agent", () => {
 			});
 			const events = record(agent);
 			try {
-				const completion = await agent.prompt("refuse while live").then(
-					() => ({ rejected: false, error: undefined }),
-					error => ({ rejected: true, error }),
-				);
+				const completion = await settleOutcome(agent.prompt("refuse while live"));
 
 				expect(offered).toBe(true);
 				expect(completion.rejected).toBe(false);
@@ -1481,18 +1472,13 @@ describe("Agent", () => {
 				else finish(stream, createAssistantMessage([{ type: "text", text: "later request answered" }]));
 			});
 			const events = record(agent);
-			const completion = await agent.prompt("ordinary failure").then(
-				() => ({ rejected: false, error: undefined }),
-				error => ({ rejected: true, error }),
-			);
+			const completion = await settleOutcome(agent.prompt("ordinary failure"));
 
 			expect(completion.rejected).toBe(true);
 			if (conversionError) expect(completion.error).toBe(conversionError);
 			else expect(completion.error).toBeInstanceOf(TypeError);
 			expect(events.filter(event => event.type === "agent_end")).toHaveLength(0);
-			expect(
-				agent.state.messages.some(message => message.role === "assistant" && message.errorDispatchRefused),
-			).toBe(false);
+			expect(refusedTurns(agent.state.messages).length > 0).toBe(false);
 			expect(agent.state.isStreaming).toBe(false);
 			await agent.prompt("later explicit input");
 			expect(calls).toBe(2);
@@ -1562,10 +1548,7 @@ describe("Agent", () => {
 			const checkpoint = events.length;
 			try {
 				finalizing.release();
-				const completion = await firstRun.then(
-					() => ({ rejected: false, error: undefined }),
-					error => ({ rejected: true, error }),
-				);
+				const completion = await settleOutcome(firstRun);
 				await cursorResult;
 
 				expect(completion.rejected).toBe(false);

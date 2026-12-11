@@ -1,3 +1,4 @@
+import type { AgentMessage } from "@oh-my-pi/pi-agent-core/types";
 import type { AgentToolContext, ToolCallContext } from "@oh-my-pi/pi-agent-core/types";
 import type { AssistantMessage, Model, Usage, UserMessage } from "@oh-my-pi/pi-ai";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
@@ -9,6 +10,11 @@ export function afterQueuedJobs(): Promise<void> {
 	const { promise, resolve } = Promise.withResolvers<void>();
 	setImmediate(resolve);
 	return promise;
+}
+
+/** Assistant turns whose request ended at a recorded dispatch refusal. */
+export function refusedTurns(messages: readonly AgentMessage[]) {
+	return messages.filter(message => message.role === "assistant" && message.errorDispatchRefused === true);
 }
 
 /** Refusal values that exercise ordinary Error display and failed string conversion. */

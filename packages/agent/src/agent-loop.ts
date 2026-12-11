@@ -1327,9 +1327,7 @@ function resolveAsides(entries: AsideMessage[] | undefined, record: DispatchRefu
 			const entry = entries[consumed];
 			if (typeof entry !== "function") out.push(entry);
 		}
-		const reason = record.refusal ? refusalDiscardError(record.refusal.error) : toError(error);
-		discardAsides(out, reason);
-		throw record.outcome(error);
+		discardAsidesAndThrow(out, record, error);
 	}
 	return out;
 }
@@ -1342,6 +1340,15 @@ function discardAsides(messages: readonly AgentMessage[], error: Error): void {
 			logger.error("Aside discard hook threw", { error: discardError });
 		}
 	}
+}
+
+function discardAsidesAndThrow(
+	messages: readonly AgentMessage[],
+	record: DispatchRefusalRecord,
+	error: unknown,
+): never {
+	discardAsides(messages, record.refusal ? refusalDiscardError(record.refusal.error) : toError(error));
+	throw record.outcome(error);
 }
 
 async function runLoopBody(
@@ -2112,9 +2119,7 @@ async function runLoopBody(
 				followUpMessages = signal?.aborted ? [] : (await config.getFollowUpMessages?.(signal)) || [];
 				owner.complete();
 			} catch (error) {
-				const reason = record.refusal ? refusalDiscardError(record.refusal.error) : toError(error);
-				discardAsides(asideMessages, reason);
-				throw record.outcome(error);
+				discardAsidesAndThrow(asideMessages, record, error);
 			}
 			yieldLaps.lap("followUpMs");
 			if (lateSteering.length > 0 || asideMessages.length > 0 || followUpMessages.length > 0) {

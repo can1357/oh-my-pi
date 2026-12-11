@@ -24,7 +24,7 @@ import { convertToLlm, USER_INTERRUPT_LABEL } from "@oh-my-pi/pi-coding-agent/se
 import { SessionMemory } from "@oh-my-pi/pi-coding-agent/session/session-memory";
 import { TurnRecovery } from "@oh-my-pi/pi-coding-agent/session/turn-recovery";
 import { createTestSession, disposeTestSessions } from "./helpers/t-agent-session-7";
-import { refuseFirstPreparation } from "../../agent/test/helpers";
+import { refusedTurns, refuseFirstPreparation } from "../../agent/test/helpers";
 import { refusalRows, refusingAdmission } from "../../ai/test/helpers/refusing-admission";
 import {
 	hold,
@@ -303,11 +303,6 @@ describe("AgentSession live steering a refused request touched", () => {
 	const sentCount = (call: MockCall | undefined, text: string) =>
 		JSON.stringify(call?.context.messages.filter(message => message.role === "user")).split(text).length - 1;
 
-	const refusedTurns = (target: AgentSession) =>
-		target.agent.state.messages.filter(
-			message => message.role === "assistant" && message.errorDispatchRefused === true,
-		);
-
 	/** Asserts one refused request, no request after it, and the steer still queued; then a later prompt sends it once. */
 	async function expectRetainedUntilExplicitRequest(
 		target: AgentSession,
@@ -315,8 +310,8 @@ describe("AgentSession live steering a refused request touched", () => {
 		text: string,
 	) {
 		await target.waitForIdle();
-		expect(refusedTurns(target)).toHaveLength(1);
-		expect(refusedTurns(target)[0]).toMatchObject({ stopReason: "error", errorMessage: text });
+		expect(refusedTurns(target.agent.state.messages)).toHaveLength(1);
+		expect(refusedTurns(target.agent.state.messages)[0]).toMatchObject({ stopReason: "error", errorMessage: text });
 		expect(provider.calls).toHaveLength(1);
 		expect(target.getQueuedMessages()).toMatchObject({ steering: ["use tabs"], followUp: [], liveSteered: 0 });
 
@@ -325,7 +320,7 @@ describe("AgentSession live steering a refused request touched", () => {
 		expect(provider.calls).toHaveLength(2);
 		expect(sentCount(provider.calls[1], "use tabs")).toBe(1);
 		expect(target.getQueuedMessages()).toMatchObject(EMPTY);
-		expect(refusedTurns(target)).toHaveLength(1);
+		expect(refusedTurns(target.agent.state.messages)).toHaveLength(1);
 	}
 
 	// Failure mode: the agent restores the steer its refused request touched, and the session's settle drain sends it
@@ -372,7 +367,7 @@ describe("AgentSession live steering a refused request touched", () => {
 		await target.steer("use tabs");
 		await running;
 		await target.waitForIdle();
-		expect(refusedTurns(target)).toHaveLength(1);
+		expect(refusedTurns(target.agent.state.messages)).toHaveLength(1);
 
 		await target.followUp("unrelated");
 		await target.waitForIdle();
@@ -410,7 +405,7 @@ describe("AgentSession live steering a refused request touched", () => {
 		await running;
 		await target.waitForIdle();
 
-		expect(refusedTurns(target)).toHaveLength(1);
+		expect(refusedTurns(target.agent.state.messages)).toHaveLength(1);
 		expect(sentCount(provider.calls.at(-1), "use tabs")).toBe(1);
 		expect(sentCount(provider.calls.at(-1), "also lint")).toBe(1);
 		expect(target.getQueuedMessages()).toMatchObject(EMPTY);
@@ -428,7 +423,7 @@ describe("AgentSession live steering a refused request touched", () => {
 		await running;
 		await target.waitForIdle();
 
-		expect(refusedTurns(target)).toEqual([]);
+		expect(refusedTurns(target.agent.state.messages)).toEqual([]);
 		expect(provider.calls).toHaveLength(2);
 		expect(sentCount(provider.calls[1], "use tabs")).toBe(1);
 		expect(target.getQueuedMessages()).toMatchObject(EMPTY);
@@ -446,7 +441,7 @@ describe("AgentSession live steering a refused request touched", () => {
 		await running;
 		await target.waitForIdle();
 
-		expect(refusedTurns(target)).toEqual([]);
+		expect(refusedTurns(target.agent.state.messages)).toEqual([]);
 		expect(provider.calls).toHaveLength(2);
 		expect(sentCount(provider.calls[1], "use tabs")).toBe(1);
 		expect(target.getQueuedMessages()).toMatchObject(EMPTY);
@@ -481,7 +476,7 @@ describe("AgentSession live steering a refused request touched", () => {
 		await running;
 		await target.waitForIdle();
 
-		expect(refusedTurns(target)).toEqual([]);
+		expect(refusedTurns(target.agent.state.messages)).toEqual([]);
 		expect(provider.calls).toHaveLength(2);
 		expect(sentCount(provider.calls[1], "use tabs")).toBe(1);
 		expect(target.getQueuedMessages()).toMatchObject(EMPTY);
@@ -540,7 +535,7 @@ describe("AgentSession live steering a refused request touched", () => {
 		await target.waitForIdle();
 
 		const recordedSteers = (text: string) => recordedUserMessages(target.agent.state.messages, text);
-		expect(refusedTurns(target)).toHaveLength(1);
+		expect(refusedTurns(target.agent.state.messages)).toHaveLength(1);
 		expect(provider.calls).toHaveLength(1);
 		expect(recordedSteers("use tabs")).toBe(1);
 		expect(target.getQueuedMessages()).toMatchObject({ steering: ["also lint"], followUp: [], liveSteered: 0 });
@@ -655,9 +650,7 @@ describe("AgentSession queued preparation refused around an interrupt", () => {
 		await running;
 		await target.waitForIdle();
 
-		expect(
-			target.agent.state.messages.filter(message => message.role === "assistant" && message.errorDispatchRefused),
-		).toEqual([]);
+		expect(refusedTurns(target.agent.state.messages)).toEqual([]);
 		await target.prompt("next");
 		await target.waitForIdle();
 		expect(deliveries(target, QUEUED)).toBe(1);
@@ -828,9 +821,7 @@ describe("AgentSession cohort release ownership", () => {
 		await target.waitForIdle();
 		const before = target.getSessionStatsWithoutAiu().userMessages;
 		const instruction = "a new steering instruction";
-		// A variable preserves the runtime origin field at the anchor, whose SteerOptions predates that field.
-		const options = { origin: row.origin, attribution: row.attribution };
-		await target.steer(instruction, undefined, options);
+		await target.steer(instruction, undefined, { origin: row.origin, attribution: row.attribution });
 		await target.waitForIdle();
 
 		expect(recordedUserMessages(target.messages, RETAINED)).toBe(row.releases ? 1 : 0);

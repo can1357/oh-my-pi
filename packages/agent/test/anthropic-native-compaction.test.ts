@@ -34,7 +34,7 @@ import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import type { ModelSpec } from "@oh-my-pi/pi-catalog/types";
 import * as snapcompact from "@oh-my-pi/snapcompact";
-import { refusalRows, refusingAdmission } from "../../ai/test/helpers/refusing-admission";
+import { refusalRows, refusingAdmission, settled as settleOutcome } from "../../ai/test/helpers/refusing-admission";
 import { sse } from "../../ai/test/helpers/tai10-copilot";
 import { createAssistantMessage } from "./helpers";
 
@@ -349,10 +349,7 @@ describe("compact() Anthropic native lane", () => {
 					undefined,
 					options,
 				);
-			const outcome = await run().then(
-				() => ({ rejected: false, error: undefined }),
-				(error: unknown) => ({ rejected: true, error }),
-			);
+			const outcome = await settleOutcome(run());
 			expect(bodies).toHaveLength(0);
 			expect(retried).toBe(false);
 			expect(admission.calls()).toBe(1);

@@ -6,10 +6,13 @@ import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream"
 import { transportFetch } from "@oh-my-pi/pi-ai/utils/transport-fetch";
 import { classifyModel } from "@oh-my-pi/pi-catalog/compat/taxonomy";
 
-import { refusalRows, refusingAdmission } from "./helpers/refusing-admission";
+import { refusalRows, refusingAdmission, settled as settleOutcome } from "./helpers/refusing-admission";
 import { chatSse } from "./helpers/tai12";
 import { assistant } from "./helpers/tai7";
 import { modelFixture, userContext } from "./helpers/uai9";
+
+const context = userContext("summarize", 1);
+const TRANSIENT = "503 service unavailable: overloaded_error";
 
 function message(overrides: Partial<AssistantMessage> = {}): AssistantMessage {
 	return assistant([], { model: "claude-sonnet-4-6", ...overrides });
@@ -249,8 +252,6 @@ describe("retryTransientCompletion of a held completion", () => {
 		maxTokens: 100,
 		identity: classifyModel("held-provider", "held-model"),
 	} as Model<Api>;
-	const context = userContext("summarize", 1);
-	const TRANSIENT = "503 service unavailable: overloaded_error";
 
 	afterEach(() => {
 		unregisterCustomApis(SOURCE);
@@ -351,8 +352,6 @@ describe("retryTransientCompletion of a completion whose fetch retained an admis
 		provider: "test-oneshot-retained",
 		baseUrl: "https://oneshot-retained.invalid/v1",
 	});
-	const context = userContext("summarize", 1);
-	const TRANSIENT = "503 service unavailable: overloaded_error";
 
 	/** One completion through the retry over a `fetch` an earlier pass stamped an admission on; the call adds none. */
 	function complete(fetch: FetchImpl, onRetry?: (info: OneshotRetryInfo) => void) {
@@ -366,21 +365,20 @@ describe("retryTransientCompletion of a completion whose fetch retained an admis
 	// Failure mode: only each attempt's stream root hears the retained admission's refusal, so the retry reads a
 	// transient-worded refusal as a failed attempt, backs off and sends once the admission passes; an `undefined`
 	// refusal reads as a missing message (a TypeError) instead of surfacing.
-	it.each([
-		["a transient-looking Error", Object.assign(new Error(TRANSIENT), { status: 503 })],
-		["a transient-looking string", TRANSIENT],
-		["undefined", undefined],
-	])(
+	it.each(
+		refusalRows(Object.assign(new Error(TRANSIENT), { status: 503 }), [
+			"a transient-looking Error",
+			"a transient-looking string",
+			"undefined",
+		]),
+	)(
 		"ends a completion its retained admission refused with %s, unretried, with the refused value",
 		async (_, refusal) => {
 			const send = mock(async () => chatSse());
 			const retained = refusingAdmission(refusal);
 			const fetch = transportFetch(model, send, retained.beforeDispatch);
 			const retries: OneshotRetryInfo[] = [];
-			const outcome = await complete(fetch, info => retries.push(info)).then(
-				() => ({ rejected: false, error: undefined }),
-				(error: unknown) => ({ rejected: true, error }),
-			);
+			const outcome = await settleOutcome(complete(fetch, info => retries.push(info)));
 			expect(retries).toEqual([]);
 			expect(send).not.toHaveBeenCalled();
 			expect(retained.calls()).toBe(1);

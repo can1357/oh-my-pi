@@ -49,7 +49,7 @@ import * as harmonyLeak from "@oh-my-pi/pi-ai/utils/harmony-leak";
 import { createDispatchRefusalRecord } from "@oh-my-pi/pi-ai/utils/transport-fetch";
 import { logger } from "@oh-my-pi/pi-utils";
 import { INTENT_FIELD } from "@oh-my-pi/pi-wire";
-import { refusalRows } from "../../ai/test/helpers/refusing-admission";
+import { refusalRows, settled as settleOutcome } from "../../ai/test/helpers/refusing-admission";
 import { toLlm as identityConverter } from "./helpers/uagent2";
 import {
 	afterQueuedJobs,
@@ -3889,10 +3889,7 @@ describe("tool starts owned by a refused run", () => {
 					signal: controller.signal,
 					...(hook === "opening steering" ? { getSteeringMessages: reject } : { beforeModelCall: reject }),
 				});
-				const finished = Array.fromAsync(loop.stream).then(
-					() => ({ rejected: false, error: undefined }),
-					error => ({ rejected: true, error }),
-				);
+				const finished = settleOutcome(Array.fromAsync(loop.stream));
 				try {
 					await settlement.entered;
 					controller.abort(new Error("external cancellation after refusal"));
@@ -4008,10 +4005,7 @@ describe("tool starts owned by a refused run", () => {
 			controller.signal,
 			mock.stream,
 		);
-		const outcome = await Array.fromAsync(stream).then(
-			() => ({ rejected: false, error: undefined }),
-			error => ({ rejected: true, error }),
-		);
+		const outcome = await settleOutcome(Array.fromAsync(stream));
 
 		expect(outcome.rejected).toBe(true);
 		expect(outcome.error).toBe(refusal);
@@ -4151,10 +4145,7 @@ describe("tool starts owned by a refused run", () => {
 						route === "prompt"
 							? agentLoop([prompt], context, config, undefined, mock.stream)
 							: agentLoopContinue({ ...context, messages: [prompt] }, config, undefined, mock.stream);
-					const outcome = Array.fromAsync(stream).then(
-						() => ({ rejected: false, error: undefined }),
-						error => ({ rejected: true, error }),
-					);
+					const outcome = settleOutcome(Array.fromAsync(stream));
 					await finalizing.entered;
 					runRefusal.refuse(refusal);
 					runRefusal.refuse(new Error("later refusal"));
@@ -4192,10 +4183,7 @@ describe("tool starts owned by a refused run", () => {
 					speculativeToolExecution: { enabled: true },
 					transformAssistantMessage: transforming.wait,
 				});
-				const outcome = Array.fromAsync(loop.stream).then(
-					() => ({ rejected: false, error: undefined }),
-					error => ({ rejected: true, error }),
-				);
+				const outcome = settleOutcome(Array.fromAsync(loop.stream));
 				await transforming.entered;
 				runRefusal.refuse(refusal);
 				transforming.release();
@@ -4242,10 +4230,7 @@ describe("tool starts owned by a refused run", () => {
 					boundary === "turn"
 						? agentLoop([prompt], { messages: [], systemPrompt: [""] }, config, undefined, mock.stream)
 						: agentLoopContinue({ messages: [prompt], systemPrompt: [""] }, config, undefined, mock.stream);
-				const outcome = Array.fromAsync(stream).then(
-					() => ({ rejected: false, error: undefined }),
-					error => ({ rejected: true, error }),
-				);
+				const outcome = settleOutcome(Array.fromAsync(stream));
 				try {
 					await parked.promise;
 					runRefusal.refuse(refusal);
@@ -4385,10 +4370,7 @@ describe("tool starts owned by a refused run", () => {
 						return [];
 					},
 				});
-				const outcome = Array.fromAsync(loop.stream).then(
-					() => ({ rejected: false, error: undefined }),
-					error => ({ rejected: true, error }),
-				);
+				const outcome = settleOutcome(Array.fromAsync(loop.stream));
 				await settling.entered;
 				runRefusal.refuse(refusal);
 				settling.release();
@@ -4588,10 +4570,7 @@ describe("tool starts owned by a refused run", () => {
 					},
 				});
 				const deadlineTimer = timers.mock.results[0]?.value;
-				const outcome = Array.fromAsync(loop.stream).then(
-					() => ({ rejected: false, error: undefined }),
-					error => ({ rejected: true, error }),
-				);
+				const outcome = settleOutcome(Array.fromAsync(loop.stream));
 				try {
 					await draining.entered;
 					draining.release();
@@ -4638,10 +4617,7 @@ describe("tool starts owned by a refused run", () => {
 					throw refusal;
 				},
 			});
-			const completion = Array.fromAsync(loop.stream).then(
-				() => ({ rejected: false, error: undefined }),
-				error => ({ rejected: true, error }),
-			);
+			const completion = settleOutcome(Array.fromAsync(loop.stream));
 			await followingUp.entered;
 			followingUp.release();
 			const settled = await completion;
@@ -4674,10 +4650,7 @@ describe("tool starts owned by a refused run", () => {
 					},
 				],
 			});
-			const settled = await Array.fromAsync(loop.stream).then(
-				() => ({ rejected: false, error: undefined }),
-				error => ({ rejected: true, error }),
-			);
+			const settled = await settleOutcome(Array.fromAsync(loop.stream));
 
 			expect(settled.rejected).toBe(true);
 			if (conversionError) expect(settled.error).toBe(conversionError);

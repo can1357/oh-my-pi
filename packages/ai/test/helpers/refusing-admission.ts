@@ -20,3 +20,11 @@ export function refusalRows(
 		[labels[2], undefined, "undefined"],
 	];
 }
+
+/** Records whether a request rejected and its original error, including `undefined`. */
+export function settled(promise: Promise<unknown>): Promise<{ rejected: boolean; error: unknown }> {
+	return promise.then(
+		() => ({ rejected: false, error: undefined }),
+		(error: unknown) => ({ rejected: true, error }),
+	);
+}

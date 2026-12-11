@@ -23,6 +23,7 @@ import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { setStreamingPartialJson } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { createDispatchRefusalRecord } from "@oh-my-pi/pi-ai/utils/transport-fetch";
+import { refusalRows } from "../../../ai/test/helpers/refusing-admission";
 import {
 	assistantStop,
 	mockDiscovery,
@@ -217,11 +218,7 @@ describe("task speculative launch", () => {
 		await spawn("Alpha").aborted.promise;
 		expect([...startedIds]).toEqual(["Alpha"]);
 	});
-	const refusalValues: [string, unknown][] = [
-		["Error", new RangeError("request owner refused")],
-		["string", "request owner refused"],
-		["undefined", undefined],
-	];
+	const refusalValues = refusalRows(new RangeError("request owner refused"), ["Error", "string", "undefined"]);
 	for (const order of [
 		"refuse before authorization",
 		"launch before refusal",

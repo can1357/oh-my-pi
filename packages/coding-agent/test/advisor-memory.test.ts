@@ -246,6 +246,34 @@ function failingRepair(
 	return repair;
 }
 
+/** Clears memory on the next armed send, then makes its repair fail before answering. */
+function clearOnFirstSend(live: { session?: AgentSession }, repair: { failing: boolean }, answer: () => MockResponse) {
+	const clear = {
+		armed: false,
+		respond: async (): Promise<MockResponse | undefined> => {
+			const advised = live.session;
+			if (!clear.armed || !advised) return undefined;
+			clear.armed = false;
+			await localBackend.clear(tempDir.path(), tempDir.path(), advised);
+			repair.failing = true;
+			return answer();
+		},
+	};
+	return clear;
+}
+
+/** Captures each refusal produced by the real publication helper. */
+function recordProducedRefusals(): Error[] {
+	const produced: Error[] = [];
+	const refuse = publication.refuseMemoryRequest;
+	vi.spyOn(publication, "refuseMemoryRequest").mockImplementation(onRefusal => {
+		const error = refuse(onRefusal);
+		produced.push(error);
+		return error;
+	});
+	return produced;
+}
+
 /** A queued follow-up encounters the memory clear after its running turn's request was sent. */
 async function memoryRefusedFollowUp(summary: string) {
 	const live: { session?: AgentSession } = {};
@@ -1059,19 +1087,12 @@ describe("advisor memory context", () => {
 			await Bun.write(notes, "Tool output.");
 			const live: { session?: AgentSession } = {};
 			const repair = failingRepair();
-			let clearOnSend = false;
-			const requests = captureMemoryRequests({
-				respond: async () => {
-					const advised = live.session;
-					if (!clearOnSend || !advised) return undefined;
-					clearOnSend = false;
-					await localBackend.clear(tempDir.path(), tempDir.path(), advised);
-					repair.failing = true;
-					return lane === "retry"
-						? { stopReason: "error", errorMessage: "503 Service Unavailable: upstream connect error" }
-						: { content: [{ type: "toolCall", name: "read", arguments: { path: notes } }] };
-				},
-			});
+			const clear = clearOnFirstSend(live, repair, () =>
+				lane === "retry"
+					? { stopReason: "error", errorMessage: "503 Service Unavailable: upstream connect error" }
+					: { content: [{ type: "toolCall", name: "read", arguments: { path: notes } }] },
+			);
+			const requests = captureMemoryRequests({ respond: clear.respond });
 			vi.spyOn(localBackend, "start").mockImplementation(() => {});
 			await Bun.write(summaryFile(), "CLEARED-LOOP-MEMORY");
 			const { session: advised } = await startAdvised("local", {
@@ -1084,7 +1105,7 @@ describe("advisor memory context", () => {
 			});
 			live.session = advised;
 			advised.setAdvisorEnabled(false);
-			clearOnSend = true;
+			clear.armed = true;
 			await advised.prompt("First attempt.");
 			await advised.waitForIdle();
 			expect(requests).toHaveLength(1);
@@ -1108,17 +1129,10 @@ describe("advisor memory context", () => {
 			await Bun.write(notes, "Tool output.");
 			const live: { session?: AgentSession } = {};
 			const repair = failingRepair();
-			let clearOnSend = false;
-			const requests = captureMemoryRequests({
-				respond: async () => {
-					const advised = live.session;
-					if (!clearOnSend || !advised) return undefined;
-					clearOnSend = false;
-					await localBackend.clear(tempDir.path(), tempDir.path(), advised);
-					repair.failing = true;
-					return { content: [{ type: "toolCall", name: "read", arguments: { path: notes } }] };
-				},
-			});
+			const clear = clearOnFirstSend(live, repair, () => ({
+				content: [{ type: "toolCall", name: "read", arguments: { path: notes } }],
+			}));
+			const requests = captureMemoryRequests({ respond: clear.respond });
 			vi.spyOn(localBackend, "start").mockImplementation(() => {});
 			await Bun.write(summaryFile(), "CLEARED-STOP-HOOK-MEMORY");
 			const continuation = "STOP-HOOK-CONTINUATION";
@@ -1138,7 +1152,7 @@ describe("advisor memory context", () => {
 			const { session: advised } = await startAdvised("local", { inMemory: true, extensions: [hook] });
 			live.session = advised;
 			advised.setAdvisorEnabled(false);
-			clearOnSend = true;
+			clear.armed = true;
 			await advised.prompt("First attempt.");
 			await advised.waitForIdle();
 			expect(requests).toHaveLength(1);
@@ -1170,17 +1184,10 @@ describe("advisor memory context", () => {
 			authStorage.keys.setRuntime("fireworks", "test-key");
 			const live: { session?: AgentSession } = {};
 			const repair = failingRepair(lane === "transient repair failure" ? "socket hang up" : undefined);
-			let clearOnSend = false;
-			const requests = captureMemoryRequests({
-				respond: async () => {
-					const advised = live.session;
-					if (!clearOnSend || !advised) return undefined;
-					clearOnSend = false;
-					await localBackend.clear(tempDir.path(), tempDir.path(), advised);
-					repair.failing = true;
-					return { content: [{ type: "toolCall", name: "read", arguments: { path: notes } }] };
-				},
-			});
+			const clear = clearOnFirstSend(live, repair, () => ({
+				content: [{ type: "toolCall", name: "read", arguments: { path: notes } }],
+			}));
+			const requests = captureMemoryRequests({ respond: clear.respond });
 			vi.spyOn(localBackend, "start").mockImplementation(() => {});
 			await Bun.write(summaryFile(), "CLEARED-REFUSED-TURN-MEMORY");
 			const fast = getBundledModel("fireworks", "kimi-k3-fast");
@@ -1205,7 +1212,7 @@ describe("advisor memory context", () => {
 			advised.subscribe(event => {
 				if (event.type === "auto_retry_start") retries.push(event.errorMessage);
 			});
-			clearOnSend = true;
+			clear.armed = true;
 			await advised.prompt("Refused after its tool call.");
 			await advised.waitForIdle();
 			expect(requests).toHaveLength(1);
@@ -1233,17 +1240,10 @@ describe("advisor memory context", () => {
 			await Bun.write(notes, "RETAINED-TOOL-OUTPUT");
 			const live: { session?: AgentSession } = {};
 			const repair = failingRepair();
-			let clearOnSend = false;
-			const requests = captureMemoryRequests({
-				respond: async () => {
-					const advised = live.session;
-					if (!clearOnSend || !advised) return undefined;
-					clearOnSend = false;
-					await localBackend.clear(tempDir.path(), tempDir.path(), advised);
-					repair.failing = true;
-					return { content: [{ type: "toolCall", name: "read", arguments: { path: notes } }] };
-				},
-			});
+			const clear = clearOnFirstSend(live, repair, () => ({
+				content: [{ type: "toolCall", name: "read", arguments: { path: notes } }],
+			}));
+			const requests = captureMemoryRequests({ respond: clear.respond });
 			vi.spyOn(localBackend, "start").mockImplementation(() => {});
 			await Bun.write(summaryFile(), "CLEARED-HOOK-REFUSAL-MEMORY");
 			const continuation = "STOP-HOOK-CONTINUATION";
@@ -1276,7 +1276,7 @@ describe("advisor memory context", () => {
 			advised.subscribe(event => {
 				if (event.type === "auto_retry_start" || event.type === "auto_compaction_start") automatic.push(event.type);
 			});
-			clearOnSend = true;
+			clear.armed = true;
 			await advised.prompt("Refused after its tool call.");
 			await advised.waitForIdle();
 			const refused = advised.messages.at(-1);
@@ -1969,17 +1969,11 @@ describe("advisor memory context", () => {
 			tempDir = TempDir.createSync("pi-memory-compaction-refusal-final-");
 			const live: { session?: AgentSession } = {};
 			const repair = failingRepair();
-			let clearOnSend = false;
-			const requests = captureMemoryRequests({
-				respond: async () => {
-					const advised = live.session;
-					if (!clearOnSend || !advised) return undefined;
-					clearOnSend = false;
-					await localBackend.clear(tempDir.path(), tempDir.path(), advised);
-					repair.failing = true;
-					return { content: ["Answer past the compaction threshold."], usage: { input: 25_000 } };
-				},
-			});
+			const clear = clearOnFirstSend(live, repair, () => ({
+				content: ["Answer past the compaction threshold."],
+				usage: { input: 25_000 },
+			}));
+			const requests = captureMemoryRequests({ respond: clear.respond });
 			const wire: string[] = [];
 			vi.spyOn(globalThis, "fetch").mockImplementation(
 				asGlobalFetch(async (_input, init) => {
@@ -2024,7 +2018,7 @@ describe("advisor memory context", () => {
 			let outcome: unknown;
 			if (lane === "automatic") {
 				// The turn's own request leaves before the clear; its post-turn threshold compaction is refused.
-				clearOnSend = true;
+				clear.armed = true;
 				await advised.prompt("A turn past the threshold.");
 				await advised.waitForIdle();
 			} else {
@@ -2093,13 +2087,7 @@ describe("advisor memory context", () => {
 				observed.push(event.error);
 				throw observerFailure;
 			});
-			const produced: Error[] = [];
-			const refuse = publication.refuseMemoryRequest;
-			vi.spyOn(publication, "refuseMemoryRequest").mockImplementation(onRefusal => {
-				const error = refuse(onRefusal);
-				produced.push(error);
-				return error;
-			});
+			const produced = recordProducedRefusals();
 			const warnings = vi.spyOn(logger, "warn");
 			try {
 				await advised.prompt("First turn to compact.");
@@ -2169,13 +2157,7 @@ describe("advisor memory context", () => {
 			advised.setAdvisorEnabled(false);
 			await advised.prompt("First turn to compact.");
 			await advised.prompt("A retained second turn.");
-			const produced: Error[] = [];
-			const refuse = publication.refuseMemoryRequest;
-			vi.spyOn(publication, "refuseMemoryRequest").mockImplementation(onRefusal => {
-				const error = refuse(onRefusal);
-				produced.push(error);
-				return error;
-			});
+			const produced = recordProducedRefusals();
 			const warnings = vi.spyOn(logger, "warn");
 			const reported: Error[] = [];
 			const ends: { aborted: boolean; errorMessage?: string }[] = [];
@@ -2329,13 +2311,7 @@ describe("advisor memory context", () => {
 				(preparation, candidate, apiKey, instructions, signal, options) =>
 					compact(preparation, candidate, apiKey, instructions, signal, { ...options, fetch }),
 			);
-			const produced: Error[] = [];
-			const refuse = publication.refuseMemoryRequest;
-			vi.spyOn(publication, "refuseMemoryRequest").mockImplementation(onRefusal => {
-				const error = refuse(onRefusal);
-				produced.push(error);
-				return error;
-			});
+			const produced = recordProducedRefusals();
 			const ends: { action: string; errorMessage?: string; committed: boolean }[] = [];
 			advised.subscribe(event => {
 				if (event.type === "auto_compaction_end")
@@ -2403,17 +2379,11 @@ describe("advisor memory context", () => {
 					return refusal as publication.MemoryPublicationError;
 				});
 			}
-			let clearOnSend = false;
-			const requests = captureMemoryRequests({
-				respond: async () => {
-					const advised = live.session;
-					if (!clearOnSend || !advised) return undefined;
-					clearOnSend = false;
-					await localBackend.clear(tempDir.path(), tempDir.path(), advised);
-					repair.failing = true;
-					return { content: ["Answer past the compaction threshold."], usage: { input: 25_000 } };
-				},
-			});
+			const clear = clearOnFirstSend(live, repair, () => ({
+				content: ["Answer past the compaction threshold."],
+				usage: { input: 25_000 },
+			}));
+			const requests = captureMemoryRequests({ respond: clear.respond });
 			const wire: string[] = [];
 			vi.spyOn(globalThis, "fetch").mockImplementation(
 				asGlobalFetch(async (_input, init) => {
@@ -2456,7 +2426,7 @@ describe("advisor memory context", () => {
 			});
 			await advised.prompt("First turn to compact.");
 			if (lane === "automatic") {
-				clearOnSend = true;
+				clear.armed = true;
 				await advised.prompt("A turn past the threshold.");
 				await advised.waitForIdle();
 			} else {

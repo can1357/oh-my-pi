@@ -2,12 +2,14 @@ import { describe, expect, it } from "bun:test";
 import { type } from "@oh-my-pi/omptype";
 import { Agent, AgentBusyError, type AgentMessage, type AgentOptions, type AgentTool } from "@oh-my-pi/pi-agent-core";
 import { createMockModel, type MockModel } from "@oh-my-pi/pi-ai/providers/mock";
+import { refusalRows } from "../../ai/test/helpers/refusing-admission";
 import {
 	createAssistantMessage,
 	createUserMessage as user,
 	gate,
 	type RefusalGates,
 	refuseFirstPreparation,
+	refusedTurns,
 } from "./helpers";
 
 function userTexts(messages: readonly AgentMessage[]): string[] {
@@ -757,11 +759,7 @@ describe("queued message gate", () => {
 
 describe("queued input a refused dequeue or preparation touched", () => {
 	/** Each value a refusal can carry, and the error text a run it ends shows. */
-	const REFUSALS: [string, unknown, string][] = [
-		["an Error", new RangeError("usage denied"), "usage denied"],
-		["a string", "usage denied", "usage denied"],
-		["undefined", undefined, "undefined"],
-	];
+	const REFUSALS = refusalRows(new RangeError("usage denied"));
 
 	/** A before-dequeue hook that refuses the first dequeue it sees with `refusal`, recorded before it throws; later ones admit. */
 	function refuseFirstDequeue(agent: Agent, refusal: unknown, gates: RefusalGates = {}) {
@@ -775,9 +773,6 @@ describe("queued input a refused dequeue or preparation touched", () => {
 			throw refusal;
 		});
 	}
-
-	const refusedTurns = (agent: Agent) =>
-		agent.state.messages.filter(message => message.role === "assistant" && message.errorDispatchRefused === true);
 
 	/** Settles `run`, returning whether it rejected and with what. */
 	async function outcomeOf(run: Promise<void>): Promise<{ rejected: boolean; reason?: unknown }> {
@@ -809,8 +804,8 @@ describe("queued input a refused dequeue or preparation touched", () => {
 			agent.followUp(followUp);
 			await agent.prompt("ordinary");
 
-			expect(refusedTurns(agent)).toHaveLength(1);
-			expect(refusedTurns(agent)[0]).toMatchObject({ stopReason: "error", errorMessage: text });
+			expect(refusedTurns(agent.state.messages)).toHaveLength(1);
+			expect(refusedTurns(agent.state.messages)[0]).toMatchObject({ stopReason: "error", errorMessage: text });
 			expect(agent.peekFollowUpQueue()).toEqual([followUp]);
 			// What frame rescue and the session's queue drain read before they schedule a run.
 			expect(agent.hasDeliverableQueuedMessages()).toBe(false);
@@ -854,7 +849,7 @@ describe("queued input a refused dequeue or preparation touched", () => {
 		agent.steer(steer);
 		await agent.prompt("ordinary");
 
-		expect(refusedTurns(agent)).toHaveLength(1);
+		expect(refusedTurns(agent.state.messages)).toHaveLength(1);
 		expect(mock.calls).toHaveLength(0);
 		expect(agent.peekSteeringQueue()).toEqual([steer]);
 		expect(agent.hasDeliverableQueuedMessages()).toBe(false);
@@ -892,7 +887,7 @@ describe("queued input a refused dequeue or preparation touched", () => {
 		refuseFirstDequeue(agent, new RangeError("usage denied"), { after: () => agent.steer(later) });
 		agent.followUp(followUp);
 		await agent.prompt("ordinary");
-		expect(refusedTurns(agent)).toHaveLength(1);
+		expect(refusedTurns(agent.state.messages)).toHaveLength(1);
 
 		await agent.continue(undefined, { queuedOnly: true });
 		expect(sent(mock).at(-1)).toContain("later steer");
@@ -1021,7 +1016,7 @@ describe("queued input a refused dequeue or preparation touched", () => {
 
 		expect(mock.calls).toHaveLength(0);
 		expect(agent.state.messages.at(-1)).toMatchObject({ role: "assistant", stopReason: "aborted" });
-		expect(refusedTurns(agent)).toEqual([]);
+		expect(refusedTurns(agent.state.messages)).toEqual([]);
 	});
 
 	// Failure mode: the run is cancelled after the hook recorded its refusal of the follow-up's dequeue; the run ends as
@@ -1040,8 +1035,8 @@ describe("queued input a refused dequeue or preparation touched", () => {
 			settle.release();
 			await running;
 
-			expect(refusedTurns(agent)).toHaveLength(1);
-			expect(refusedTurns(agent)[0]).toMatchObject({ stopReason: "error", errorMessage: text });
+			expect(refusedTurns(agent.state.messages)).toHaveLength(1);
+			expect(refusedTurns(agent.state.messages)[0]).toMatchObject({ stopReason: "error", errorMessage: text });
 			expect(agent.hasDeliverableQueuedMessages()).toBe(false);
 			await expectReleasedOnce(agent, mock, followUp);
 		},
@@ -1059,7 +1054,7 @@ describe("queued input a refused dequeue or preparation touched", () => {
 		entered.release();
 		await running;
 
-		expect(refusedTurns(agent)).toEqual([]);
+		expect(refusedTurns(agent.state.messages)).toEqual([]);
 		expect(agent.hasDeliverableQueuedMessages()).toBe(true);
 		await agent.continue(undefined, { queuedOnly: true });
 		expect(sent(mock).at(-1)).toContain("queued follow-up");

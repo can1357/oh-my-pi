@@ -9,7 +9,6 @@ import {
 	stream,
 	streamSimple,
 } from "@oh-my-pi/pi-ai";
-// A namespace import: a head without the test hook still loads this file, and only the drift check fails.
 import * as streamModule from "@oh-my-pi/pi-ai/stream";
 import {
 	admitDispatch,
@@ -23,8 +22,9 @@ import {
 import { createCodexTestToken, createSseTestModel } from "./helpers/tai5";
 import { chatSse } from "./helpers/tai12";
 import { modelFixture } from "./helpers/uai9";
-import { refusingAdmission } from "./helpers/refusing-admission";
+import { refusalRows, refusingAdmission, settled as settleOutcome } from "./helpers/refusing-admission";
 const TEST_KEY = "test-key";
+const context = { messages: [{ role: "user" as const, content: "hello", timestamp: 1 }] };
 
 function fixtureModel(id: string): Model<Api> {
 	return modelFixture({
@@ -164,7 +164,6 @@ it("admits each HTTP send attempt of a stream once, at the send, and never retri
 	const beforeDispatch = mock(() => {
 		if (withdrawn) throw refusal;
 	});
-	const context = { messages: [{ role: "user" as const, content: "hello", timestamp: 1 }] };
 	const options = { apiKey: TEST_KEY, fetch: send, beforeDispatch };
 	const outcome = await streamSimple(model, context, options)
 		.result()
@@ -194,7 +193,6 @@ it("admits a stream whose fetch already carries the same admission once per POST
 		if (permits-- <= 0) throw new RangeError("one payload spent its admission twice");
 	});
 	const send = mock(async () => chatSse());
-	const context = { messages: [{ role: "user" as const, content: "hello", timestamp: 1 }] };
 	const result = await stream(model, context, {
 		apiKey: TEST_KEY,
 		fetch: transportFetch(model, send, admit),
@@ -209,11 +207,7 @@ it("admits a stream whose fetch already carries the same admission once per POST
 	expect(result.stopReason).toBe("stop");
 });
 
-const REFUSALS = [
-	["an Error", new RangeError("publication withdrawn")],
-	["a string", "publication withdrawn"],
-	["undefined", undefined],
-] as const;
+const REFUSALS = refusalRows();
 
 const NESTED_ROOT_CASES = [2, 3].flatMap(depth =>
 	[true, false].flatMap(identical =>
@@ -230,7 +224,6 @@ function nestedRootRequest(
 	order: "ancestor abort only" | "refusal before cancellation" | "cancellation before refusal",
 ) {
 	const model = fixtureModel("nested-root-refusal");
-	const context = { messages: [{ role: "user" as const, content: "hello", timestamp: 1 }] };
 	const controller = new AbortController();
 	const cancellation = new Error("external cancellation");
 	const retained = mock(() => {
@@ -432,19 +425,13 @@ it.each(
 		const own = mock(() => {});
 		const told: unknown[] = [];
 		const retries: ProviderRetry[] = [];
-		const context = { messages: [{ role: "user" as const, content: "hello", timestamp: 1 }] };
 		const options = {
 			apiKey: TEST_KEY,
 			...compose(model, send, retained.beforeDispatch, own),
 			onDispatchRefusal: (error: unknown) => told.push(error),
 			onProviderRetry: (retry: ProviderRetry) => retries.push(retry),
 		};
-		const outcome = await stream(model, context, options)
-			.result()
-			.then(
-				() => ({ rejected: false, error: undefined }),
-				(error: unknown) => ({ rejected: true, error }),
-			);
+		const outcome = await settleOutcome(stream(model, context, options).result());
 		expect(retries).toEqual([]);
 		expect(retained.calls()).toBe(1);
 		expect(own).toHaveBeenCalledTimes(ownFirst);
@@ -477,7 +464,6 @@ it.each(RETAINED_COMPOSITIONS.filter(([, , ownFirst]) => ownFirst === 0))(
 		});
 		const told: unknown[] = [];
 		const retries: ProviderRetry[] = [];
-		const context = { messages: [{ role: "user" as const, content: "hello", timestamp: 1 }] };
 		const outcome = await stream(model, context, {
 			apiKey: TEST_KEY,
 			...compose(model, send, retained, () => {}),
@@ -513,7 +499,6 @@ it.each(RETAINED_COMPOSITIONS.filter(([, , ownFirst]) => ownFirst === 0))(
 		const retained = mock(() => {});
 		const told: unknown[] = [];
 		const retries: ProviderRetry[] = [];
-		const context = { messages: [{ role: "user" as const, content: "hello", timestamp: 1 }] };
 		const result = await stream(model, context, {
 			apiKey: TEST_KEY,
 			...compose(model, send, retained, () => {}),
@@ -603,7 +588,6 @@ it.each(SEND_ADMITTED_APIS)(
 			if (withdrawn) throw refusal;
 		};
 		const apiKey = api === "openai-codex-responses" ? createCodexTestToken() : "test-key";
-		const context = { messages: [{ role: "user" as const, content: "hello", timestamp: 1 }] };
 		const options = { apiKey, fetch, beforeDispatch };
 		// The admission is withdrawn after the provider entered, while it builds the payload.
 		const withdrawing = {
@@ -654,7 +638,6 @@ it.each(KEPT_OBSERVER_COMPOSITIONS)(
 		});
 		const kept: unknown[] = [];
 		const told: unknown[] = [];
-		const context = { messages: [{ role: "user" as const, content: "hello", timestamp: 1 }] };
 		const outcome = await stream(model, context, {
 			apiKey: TEST_KEY,
 			fetch: transportFetch(model, send, retained, error => kept.push(error)),
@@ -714,18 +697,14 @@ it.each(
 		const send = mock(async () => chatSse());
 		const kept: unknown[] = [];
 		const told: unknown[] = [];
-		const context = { messages: [{ role: "user" as const, content: "hello", timestamp: 1 }] };
-		const outcome = await stream(model, context, {
-			apiKey: TEST_KEY,
-			fetch: transportFetch(model, send, refusingAdmission(refusal).beforeDispatch, error => kept.push(error)),
-			beforeDispatch: owned ? () => {} : undefined,
-			onDispatchRefusal: error => told.push(error),
-		})
-			.result()
-			.then(
-				() => ({ rejected: false, error: undefined }),
-				(error: unknown) => ({ rejected: true, error }),
-			);
+		const outcome = await settleOutcome(
+			stream(model, context, {
+				apiKey: TEST_KEY,
+				fetch: transportFetch(model, send, refusingAdmission(refusal).beforeDispatch, error => kept.push(error)),
+				beforeDispatch: owned ? () => {} : undefined,
+				onDispatchRefusal: error => told.push(error),
+			}).result(),
+		);
 		expect({ kept: kept.length, told: told.length, rejected: outcome.rejected }).toEqual({
 			kept: 1,
 			told: 1,
@@ -749,7 +728,6 @@ it("tells every other owner a refusal the root accepted when one kept observer t
 	const throwing = transportFetch(model, send, refusingAdmission(refusal).beforeDispatch, () => {
 		throw new Error("observer failed");
 	});
-	const context = { messages: [{ role: "user" as const, content: "hello", timestamp: 1 }] };
 	const outcome = await stream(model, context, {
 		apiKey: TEST_KEY,
 		fetch: transportFetch(model, throwing, undefined, error => second.push(error)),
@@ -768,7 +746,6 @@ it("tells no observer of a genuine provider failure of an admitted send", async 
 	const send = mock(async () => Response.json({ error: { message: "rejected by test" } }, { status: 400 }));
 	const kept: unknown[] = [];
 	const told: unknown[] = [];
-	const context = { messages: [{ role: "user" as const, content: "hello", timestamp: 1 }] };
 	const result = await stream(model, context, {
 		apiKey: TEST_KEY,
 		fetch: transportFetch(

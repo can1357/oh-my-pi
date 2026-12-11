@@ -33,6 +33,21 @@ import { asGlobalFetch } from "./helpers/fetch-mock";
 import { mockSchedulerWaitWithClock } from "./helpers/mock-scheduler-clock";
 import { hold, recordedUserMessages } from "./helpers/queued-message-fixtures";
 import { refusalRows } from "../../ai/test/helpers/refusing-admission";
+import { refusedTurns } from "../../agent/test/helpers";
+
+function holdNextTaskReset(resetting: { wait: () => Promise<void> }): void {
+	const begin = PrewalkCoordinator.prototype.beginAutoTask;
+	let resetNext = true;
+	vi.spyOn(PrewalkCoordinator.prototype, "beginAutoTask").mockImplementation(async function (
+		this: PrewalkCoordinator,
+		task,
+	) {
+		await begin.call(this, task);
+		if (!resetNext || !JSON.stringify(task).includes("inspect sync")) return;
+		resetNext = false;
+		await resetting.wait();
+	});
+}
 
 /**
  * `prewalk.auto`: the native judge decides per user task whether to arm the
@@ -590,17 +605,7 @@ describe("AgentSession auto-prewalk", () => {
 					onRefusal?.(refusal);
 					throw refusal;
 				};
-				const begin = PrewalkCoordinator.prototype.beginAutoTask;
-				let resetNext = true;
-				vi.spyOn(PrewalkCoordinator.prototype, "beginAutoTask").mockImplementation(async function (
-					this: PrewalkCoordinator,
-					task,
-				) {
-					await begin.call(this, task);
-					if (!resetNext || !JSON.stringify(task).includes("inspect sync")) return;
-					resetNext = false;
-					await resetting.wait();
-				});
+				holdNextTaskReset(resetting);
 				const warnings = vi.spyOn(logger, "warn");
 				const running = f.session.prompt("explain the engine");
 				try {
@@ -661,17 +666,7 @@ describe("AgentSession auto-prewalk", () => {
 				autoParallel: true,
 			});
 			followUpOnce(f.session, "1. inspect sync\n2. fix cursor");
-			const begin = PrewalkCoordinator.prototype.beginAutoTask;
-			let resetNext = true;
-			vi.spyOn(PrewalkCoordinator.prototype, "beginAutoTask").mockImplementation(async function (
-				this: PrewalkCoordinator,
-				task,
-			) {
-				await begin.call(this, task);
-				if (!resetNext || !JSON.stringify(task).includes("inspect sync")) return;
-				resetNext = false;
-				await resetting.wait();
-			});
+			holdNextTaskReset(resetting);
 			const running = f.session.prompt("explain the engine");
 			try {
 				await resetting.reached;
@@ -684,9 +679,7 @@ describe("AgentSession auto-prewalk", () => {
 				expect(calls).toHaveLength(judgedBeforeAbort);
 				expect(f.requested).toHaveLength(1);
 				expect(recordedUserMessages(f.session.messages, "inspect sync")).toBe(0);
-				expect(
-					f.session.messages.some(message => message.role === "assistant" && message.errorDispatchRefused),
-				).toBe(false);
+				expect(refusedTurns(f.session.messages).length > 0).toBe(false);
 				await f.session.prompt("release the retained task");
 				await f.session.waitForIdle();
 				expect(asked(calls).find(call => call.state.request.includes("inspect sync"))?.state.request).toContain(

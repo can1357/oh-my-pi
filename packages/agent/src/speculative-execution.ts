@@ -62,19 +62,23 @@ class TrackedStreamSession implements ToolSpeculationStreamSession {
 		readonly owner?: AgentOperationOwner,
 	) {}
 
+	#ownerAllows(): boolean {
+		return this.owner?.canStart() !== false;
+	}
+
 	update(toolCall: AgentToolCall, partialJson?: string): void | Promise<void> {
-		if (!this.#closed && this.owner?.canStart() !== false) return this.inner.update(toolCall, partialJson);
+		if (!this.#closed && this.#ownerAllows()) return this.inner.update(toolCall, partialJson);
 	}
 
 	async finalize(context: Parameters<ToolSpeculationStreamSession["finalize"]>[0]): Promise<void> {
-		if (this.#closed || this.#finalized || this.owner?.canStart() === false) return;
+		if (this.#closed || this.#finalized || !this.#ownerAllows()) return;
 		await this.inner.finalize(context);
 		this.#finalized = true;
 	}
 
 	async commit(): Promise<void> {
 		if (this.#closed) return;
-		if (this.owner?.canStart() === false) {
+		if (!this.#ownerAllows()) {
 			await this.discard("request ended before speculative commit");
 			return;
 		}

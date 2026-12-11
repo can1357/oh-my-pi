@@ -5,7 +5,7 @@ import type { Api, Context, Model, SimpleStreamOptions } from "@oh-my-pi/pi-ai/t
 import { Effort, THINKING_EFFORTS } from "@oh-my-pi/pi-catalog/effort";
 import { sseResponse } from "./helpers/tai8";
 import { mockFetch } from "./helpers/fetch-mock";
-import { refusingAdmission } from "./helpers/refusing-admission";
+import { refusalRows, refusingAdmission } from "./helpers/refusing-admission";
 import { readThinkingCapability } from "@oh-my-pi/pi-catalog/thinking-capability";
 import type { ModelSpec } from "@oh-my-pi/pi-catalog/types";
 import { isRecord, TempDir, untilAborted } from "@oh-my-pi/pi-utils";
@@ -597,11 +597,7 @@ describe("unknown-model thinking negotiation", () => {
 describe("thinking negotiation under the request's admission", () => {
 	// Failure mode: a probe the admission refused is read as an inconclusive probe, so negotiation sends the other
 	// probes and the real request once the admission passes, and may save a capability learned around the refusal.
-	it.each([
-		["an Error", new RangeError("publication withdrawn")],
-		["a string", "publication withdrawn"],
-		["undefined", undefined],
-	])(
+	it.each(refusalRows())(
 		"ends a request whose probe its admission refused with %s, probing no further and learning nothing",
 		async (_, refusal) => {
 			await using temp = await TempDir.create("thinking-probe-");

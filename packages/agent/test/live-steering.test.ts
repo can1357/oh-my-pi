@@ -23,12 +23,14 @@ import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream"
 import { logger } from "@oh-my-pi/pi-utils";
 import { refusalRows } from "../../ai/test/helpers/refusing-admission";
 import {
+	afterQueuedJobs,
 	createAssistantMessage,
 	createHarmonyMitigationModel,
 	createUserMessage,
 	gate,
 	refusalDisplayRows,
 	refuseFirstPreparation,
+	refusedTurns,
 } from "./helpers";
 
 /** Marks user text so tests can see the provider received the converted view. */
@@ -397,9 +399,7 @@ describe("live steering a refused request touched", () => {
 
 	/** Asserts the run ended refused, once, with `errorMessage`, keeping `steer` queued with no automatic drain of it. */
 	async function expectWithheld(agent: Agent, mock: MockModel, steer: AgentMessage, errorMessage: string) {
-		const refused = agent.state.messages.filter(
-			message => message.role === "assistant" && message.errorDispatchRefused === true,
-		);
+		const refused = refusedTurns(agent.state.messages);
 		expect(refused).toHaveLength(1);
 		expect(refused[0]).toMatchObject({ stopReason: "error", errorMessage });
 		expect(agent.peekSteeringQueue()).toEqual([steer]);
@@ -590,9 +590,7 @@ describe("live steering a refused request touched", () => {
 		await running;
 
 		expect(agent.state.messages.at(-1)).toMatchObject({ role: "assistant", stopReason: "aborted" });
-		expect(agent.state.messages.some(message => message.role === "assistant" && message.errorDispatchRefused)).toBe(
-			false,
-		);
+		expect(refusedTurns(agent.state.messages).length > 0).toBe(false);
 		expect(agent.peekSteeringQueue()).toEqual([steer]);
 		await agent.continue(undefined, { queuedOnly: true });
 		expect(mock.calls).toHaveLength(2);
@@ -920,9 +918,7 @@ describe("live steering a refused request touched", () => {
 						agent.steer(steer);
 						await finalizing.entered;
 						// Drain the runnable microtasks: the only unfinished provider work is the cursor-result join.
-						const checkpoint = Promise.withResolvers<void>();
-						setImmediate(checkpoint.resolve);
-						await checkpoint.promise;
+						await afterQueuedJobs();
 						await settlePreparation();
 						refusalAccepted = true;
 						finalizing.release();
@@ -979,9 +975,7 @@ describe("live steering a refused request touched", () => {
 		await nextRun;
 
 		expect(agent.state.messages.at(-1)).toMatchObject({ role: "assistant", stopReason: "stop" });
-		expect(agent.state.messages.some(message => message.role === "assistant" && message.errorDispatchRefused)).toBe(
-			false,
-		);
+		expect(refusedTurns(agent.state.messages).length > 0).toBe(false);
 		expect(mock.calls).toHaveLength(2);
 	});
 
@@ -1006,9 +1000,7 @@ describe("live steering a refused request touched", () => {
 			if (order === "refusal first") {
 				await expectWithheld(agent, mock, steer, text);
 			} else {
-				expect(
-					agent.state.messages.some(message => message.role === "assistant" && message.errorDispatchRefused),
-				).toBe(false);
+				expect(refusedTurns(agent.state.messages).length > 0).toBe(false);
 			}
 			await expectTakenOnce(agent, mock, steer);
 		});
@@ -1054,9 +1046,7 @@ describe("live steering a refused request touched", () => {
 		await running;
 
 		expect(agent.state.messages.at(-1)).toMatchObject({ role: "assistant", stopReason: "aborted" });
-		expect(agent.state.messages.some(message => message.role === "assistant" && message.errorDispatchRefused)).toBe(
-			false,
-		);
+		expect(refusedTurns(agent.state.messages).length > 0).toBe(false);
 		await agent.prompt("next");
 		expect(calls).toBe(2);
 		expect(agent.state.messages.filter(message => message === steer)).toHaveLength(1);
@@ -1200,9 +1190,7 @@ describe("live steering a refused request touched", () => {
 		await running;
 
 		expect(agent.state.messages.at(-1)).toMatchObject({ role: "assistant", stopReason: "aborted" });
-		expect(agent.state.messages.some(message => message.role === "assistant" && message.errorDispatchRefused)).toBe(
-			false,
-		);
+		expect(refusedTurns(agent.state.messages).length > 0).toBe(false);
 		expect(agent.peekSteeringQueue()).toEqual([steer]);
 		await agent.continue(undefined, { queuedOnly: true });
 		expect(mock.calls).toHaveLength(2);
@@ -1276,9 +1264,7 @@ describe("live steering a refused request touched", () => {
 						await expectWithheld(agent, mock, steer, text);
 						await expectTakenOnce(agent, mock, steer);
 					} else {
-						expect(
-							agent.state.messages.some(message => message.role === "assistant" && message.errorDispatchRefused),
-						).toBe(false);
+						expect(refusedTurns(agent.state.messages).length > 0).toBe(false);
 						expect(mock.calls).toHaveLength(2);
 						expect(agent.state.messages.filter(message => message === steer)).toHaveLength(1);
 						expect(agent.peekSteeringQueue()).toEqual([]);

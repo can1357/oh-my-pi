@@ -81,6 +81,7 @@ import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { TempDir, withTimeout } from "@oh-my-pi/pi-utils";
 import { restoreEnvValue } from "./helpers/settings-test-state";
 import { hold, recordedUserMessages, requestsCarrying } from "./helpers/queued-message-fixtures";
+import { refusedTurns as recordedRefusedTurns } from "../../agent/test/helpers";
 
 const OVERLOADED_503 = "overloaded_error: provider returned error 503";
 const USAGE_AWARE = { "retry.usageAwareFallback": true };
@@ -1316,9 +1317,7 @@ describe("AgentSession retry fallback", () => {
 
 			expect(health).toHaveBeenCalledTimes(2);
 			expect(requested).toEqual([SONNET]);
-			const refused = agent.state.messages.filter(
-				message => message.role === "assistant" && message.errorDispatchRefused === true,
-			);
+			const refused = recordedRefusedTurns(agent.state.messages);
 			expect(refused).toHaveLength(refusedTurns);
 			for (const message of refused) {
 				expect(message).toMatchObject({
@@ -1467,8 +1466,6 @@ describe("AgentSession retry fallback", () => {
 			return run;
 		}
 
-		/** How many requests carried `text`. */
-		const carrying = requestsCarrying;
 		/** How many times the transcript recorded a user message carrying `text`: once per delivery. */
 		const deliveries = (agent: Agent, text: string) => recordedUserMessages(agent.state.messages, text);
 
@@ -1477,12 +1474,10 @@ describe("AgentSession retry fallback", () => {
 		it("withholds the unclaimed follow-up, keeping it visible and withdrawable", async () => {
 			const { session, agent, contexts } = await denyQueuedFollowUp();
 
-			const refused = agent.state.messages.filter(
-				message => message.role === "assistant" && message.errorDispatchRefused === true,
-			);
+			const refused = recordedRefusedTurns(agent.state.messages);
 			expect(refused).toHaveLength(1);
 			expect(refused[0]).toMatchObject({ errorMessage: expect.stringContaining("reserve policy is fail-closed") });
-			expect(carrying(contexts, FOLLOW_UP)).toBe(0);
+			expect(requestsCarrying(contexts, FOLLOW_UP)).toBe(0);
 			expect(agent.hasDeliverableQueuedMessages()).toBe(false);
 			expect(session.getQueuedMessages().followUp).toEqual([FOLLOW_UP]);
 			expect(session.takeQueuedMessage(FOLLOW_UP, "followUp")).toBeDefined();
@@ -1526,7 +1521,7 @@ describe("AgentSession retry fallback", () => {
 
 			// The route ran a turn of its own.
 			expect(contexts.length).toBeGreaterThan(before);
-			expect(carrying(contexts, FOLLOW_UP)).toBe(0);
+			expect(requestsCarrying(contexts, FOLLOW_UP)).toBe(0);
 			expect(session.getQueuedMessages().followUp).toEqual([FOLLOW_UP]);
 			await turn(session, "Next.");
 			expect(deliveries(agent, FOLLOW_UP)).toBe(1);
