@@ -463,8 +463,7 @@ export interface AdvisorToolSlate {
 	createGrepTool?: (options: { context?: number; totalMatchLimit?: number }) => AgentTool | undefined;
 	/**
 	 * Build the `replace`-mode `edit` a Cursor `pi_edit` frame needs. The
-	 * advisor's own instance follows the configured `edit.mode` (`hashline` by
-	 * default), whose schema the frame's `old_string`/`new_string` args do not
+	 * advisor's own instance follows the configured `edit.mode`, whose schema the frame's `old_string`/`new_string` args do not
 	 * match, so without this every native advisor edit fails validation.
 	 */
 	createEditTool?: () => AgentTool | undefined;
@@ -1510,7 +1509,7 @@ export class SessionAdvisors {
 			const advisorCanMutateFiles = advisorToolMap.has("write") || advisorToolMap.has("edit");
 			// `pi_edit` speaks `replace`'s `old_string`/`new_string` schema, which the
 			// advisor's ordinary `EditTool` (built at the session's configured
-			// `edit.mode`, `hashline` by default) does not accept. The bridge map
+			// `edit.mode`) may not accept. The bridge map
 			// swaps in a `replace` instance for the exec channel only — the
 			// advisor's own loop keeps the tool it was given — and only when
 			// `edit` was actually granted.
@@ -3487,7 +3486,7 @@ export class SessionAdvisors {
 		if (this.#advisors.length === 0) return null;
 		const dump = (a: ActiveAdvisor): string =>
 			options?.compact
-				? formatSessionHistoryMarkdown(a.agent.state.messages)
+				? formatSessionHistoryMarkdown(a.agent.state.messages, { audience: "human" })
 				: formatSessionDumpText({
 						messages: a.agent.state.messages,
 						systemPrompt: a.agent.state.systemPrompt,

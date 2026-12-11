@@ -59,7 +59,6 @@ const RECENT_DIRS_KEY = "omp.recentDirs";
 const CONVERSATIONS_KEY = "omp.panel.conversations";
 const TOAST_MS = 3000;
 const ERROR_TOAST_MS = 6000;
-const COMPACTION_NOTICE = /^(?:compacting context|context compacted|compaction (?:aborted|failed))/i;
 
 /** The tabs a conversation works in and the tab group that holds them. */
 interface Conversation {
@@ -892,7 +891,7 @@ export function App({ worker, windowId }: { worker: WorkerClient; windowId: numb
 
 	const allToasts = useMemo(
 		() =>
-			[...view.notices.filter(notice => !COMPACTION_NOTICE.test(notice.message)), ...toasts]
+			[...view.notices.filter(notice => notice.compaction === undefined || notice.level !== "info"), ...toasts]
 				.filter(notice => !dismissedToasts.has(notice.id))
 				.sort((a, b) => a.at - b.at),
 		[view.notices, toasts, dismissedToasts],

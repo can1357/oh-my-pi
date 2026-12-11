@@ -329,6 +329,13 @@ export async function invokeJsTool(
 	return { ok: true, ...parseEvalToolDescriptors(envelope, "js") };
 }
 
+/** A retained (or starting) VM can still run timers that write its original workspace. */
+export function hasVmContextOwnedBy(owner: string): boolean {
+	for (const vm of sessions.values()) if (vm.ownerIds.has(owner)) return true;
+	for (const startup of startingSessions.values()) if (startup.ownerIds.has(owner)) return true;
+	return false;
+}
+
 /** Whether `sessionKey` has a retained, live JS worker. */
 export function hasLiveVmContext(sessionKey: string): boolean {
 	return sessions.get(sessionKey)?.state === "alive";

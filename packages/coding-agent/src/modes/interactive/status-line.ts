@@ -581,8 +581,7 @@ export class SessionStatusLine implements StatusLineModel {
 	 * entry still warm past its expiry (a warming refresh in flight) needs no wakeup: the refresh's events repaint.
 	 */
 	#syncCacheExpiryTimer(status: StatusFacts["promptCache"], now: number): void {
-		const expiresAt =
-			status?.state === "warm" && status.ttlMs !== undefined ? status.touchedAt + status.ttlMs : undefined;
+		const expiresAt = status?.state === "warm" ? status.expiresAt : undefined;
 		const at = expiresAt !== undefined && expiresAt > now && !this.#disposed ? expiresAt : undefined;
 		if (at === this.#cacheExpiryAt) return;
 		clearTimeout(this.#cacheExpiryTimer);

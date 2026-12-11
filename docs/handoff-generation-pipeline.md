@@ -34,6 +34,8 @@ Does not cover:
 
 `/handoff [focus]` aliases `/compact handoff [focus]`. Both dispatch through the same compaction command handlers. The SDK selects the mode with `session.compact(focus, { mode: "handoff" })`.
 
+`/handoff --local` is the no-inference alternative. It saves the active branch's task requests, counts of observed tool outcomes, and paths named by file tools to a local artifact; it does not compact, switch models, or execute anything. Review the file, start `/new` in the same workspace, and attach it. Reattach any needed images and verify the working tree: a named write path is not proof that the write succeeded. After `/clear`, pre-clear tasks are not exported.
+
 ## End-to-end lifecycle
 
 ### 1) Prepare the commit

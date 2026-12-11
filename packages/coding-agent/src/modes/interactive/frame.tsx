@@ -53,6 +53,8 @@ import {
 	StatusHudModel,
 	SubagentHud,
 	SubagentHudModel,
+	Tangents,
+	TangentsModel,
 	TodoHud,
 	TodoHudModel,
 	Tray,
@@ -252,6 +254,7 @@ export class AppFrame {
 			deferred: new DeferredCommandModel(),
 			pills: new HudPillsModel(),
 			tray: new TrayModel(),
+			tangents: new TangentsModel(),
 		};
 		this.#mountDock();
 		if (!options.quiet) this.showWelcome();
@@ -631,6 +634,7 @@ export class AppFrame {
 		));
 		dock.slot("pills").set(() => <HudPills model={hud.pills} />);
 		dock.slot("tray").set(() => <Tray model={hud.tray} />);
+		dock.slot("tangents").set(() => <Tangents model={hud.tangents} />);
 	}
 }
 

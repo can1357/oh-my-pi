@@ -489,6 +489,8 @@ export interface ProviderResponseMetadata {
 }
 
 export interface RawSseEvent {
+	/** ID of the HTTP response that carried this frame, when the transport exposes it. */
+	requestId?: string;
 	event: string | null;
 	data: string;
 	raw: string[];
@@ -605,12 +607,11 @@ export interface StreamOptions {
 	 */
 	omitDemotedReasoning?: boolean;
 	/**
-	 * On models whose classifier refuses quoted reasoning (Claude), move the
-	 * structured items of other models' reasoning (code blocks, technical notes)
-	 * into the following tool result instead of leaving that reasoning out.
-	 * {@link omitDemotedReasoning} wins.
+	 * Save each refused request, with the reply streamed before the refusal, to
+	 * the rejected-request dumps (`~/.omp/logs/http-400-requests/`). Also attach
+	 * the payload-free refusalTimeline to that reply. Anthropic Messages only.
 	 */
-	relocateDemotedReasoning?: boolean;
+	dumpRefusals?: boolean;
 	/**
 	 * Anthropic on-demand compaction (`compact-2026-09-04` beta). Sends a
 	 * top-level `compaction: { type: "summarize", instructions? }` request; the
@@ -911,7 +912,7 @@ export interface StreamOptions {
 	 * and that usage. Ends in an `error` event, sending nothing, when the
 	 * request has budget thinking, a forced `tool_choice`, or structured
 	 * output, which the endpoint rejects. Other providers ignore the flag and generate normally,
-	 * so callers gate it on `isPromptCachePrewarmSupported`.
+	 * so callers gate it on `promptCacheRefresh` returning "prewarm".
 	 */
 	prewarm?: boolean;
 }
@@ -1509,6 +1510,41 @@ export interface ContextSnapshot {
 	lastMessageTimestamp?: number;
 }
 
+/** A received Anthropic frame or SDK event. Only structural metadata is retained. */
+export interface RefusalStreamEvent {
+	/** Monotonic milliseconds from the request start specified by the timeline's clock. */
+	elapsedMs: number;
+	event: string;
+	index?: number;
+	blockType?: string;
+	deltaType?: string;
+	/** UTF-16 code units in the observed primary block-start or delta string; zero is meaningful. */
+	chars?: number;
+	toolName?: string;
+	toolId?: string;
+	messageId?: string;
+	stopReason?: string;
+	category?: string;
+	inputTokens?: number;
+	cacheReadTokens?: number;
+	cacheWriteTokens?: number;
+	outputTokens?: number;
+	reasoningTokens?: number;
+	replayed?: boolean;
+	incomplete?: boolean;
+}
+
+/** Payload-free arrival log of the physical response that refused an opt-in Anthropic request. */
+export interface RefusalTimeline {
+	/** SSE decoder dispatch versus an already-decoded transport iterator (not reconstructed SSE). */
+	readonly source: "sse" | "sdk";
+	/** Dispatch of the returned response's fetch, or messages.create for an opaque transport. */
+	readonly clock: "fetch" | "client";
+	/** Epoch milliseconds at this response's clock origin (performance.timeOrigin + monotonic start). */
+	readonly startedAt: number;
+	readonly events: readonly RefusalStreamEvent[];
+}
+
 export interface AssistantMessage {
 	role: "assistant";
 	content: (
@@ -1530,6 +1566,8 @@ export interface AssistantMessage {
 	responseId?: string; // Provider-specific response/message identifier when the upstream API exposes one
 	/** Provider request id (Anthropic's `request-id` response header); provider support asks for it when a request is refused or fails. */
 	requestId?: string;
+	/** Payload-free stream observations of this refused response; present only with dumpRefusals. */
+	refusalTimeline?: RefusalTimeline;
 	/**
 	 * Name of the upstream provider an aggregator routed this request to, as
 	 * reported in the response (e.g. OpenRouter's top-level `provider` field:

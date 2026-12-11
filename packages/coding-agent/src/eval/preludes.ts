@@ -84,6 +84,8 @@ export interface EvalPreludeDefinition {
 	 * longer holds it. Sessions that cannot send it list the prelude as read-first.
 	 */
 	firstCallDocumentation?: string;
+	/** The first-call guide is always nonblank; listings need not render a live getter just to check that. */
+	hasFirstCallGuide?: true;
 	/** JavaScript source installed into an ordinary JavaScript eval realm. */
 	javascript: string;
 	/** Python source installed into a Python eval kernel. */
@@ -149,6 +151,13 @@ export function evalPreludeSummary(
 	return doc ? doc.split("\n", 1)[0] : undefined;
 }
 
+/** Whether a first call should trigger a guide, without rendering an unconditionally present guide. */
+export function hasEvalPreludeGuide(
+	definition: Pick<EvalPreludeDefinition, "firstCallDocumentation" | "hasFirstCallGuide">,
+): boolean {
+	return definition.hasFirstCallGuide === true || Boolean(definition.firstCallDocumentation?.trim());
+}
+
 /** Resolve a prelude from the session's live enabled set. Captured stale VM functions therefore fail closed. */
 export function findEnabledEvalPrelude(session: ToolSession, name: string): EvalPreludeDefinition | undefined {
 	const definition = session.getEvalPreludes?.().find(candidate => candidate.name === name);
@@ -170,7 +179,7 @@ export function noteEvalPreludesNamed(code: string, language: "py" | "js", sessi
 	if (!session.noteEvalPreludeCall) return;
 	const bare = code.replace(STRINGS_AND_COMMENTS[language], '""');
 	for (const definition of getEnabledEvalPreludes(session.getEvalPreludes?.() ?? [])) {
-		if (!definition.firstCallDocumentation?.trim()) continue;
+		if (!hasEvalPreludeGuide(definition)) continue;
 		const named =
 			new RegExp(`(?<![\\w$./-])(?:globalThis\\s*\\.\\s*)?${definition.name}(?![\\w$/-]|\\s*:)`).test(bare) ||
 			new RegExp(`\\{[^{}]*\\b${definition.name}\\s*[:,}=][^{}]*\\}\\s*=\\s*globalThis\\b`).test(bare);
@@ -272,6 +281,6 @@ export async function invokeEvalPrelude(
 	}
 	if (!definition.invoke) throw new Error(`Eval prelude "${name}" has no host calls.`);
 	// Even a call that fails shows the model has reached for this prelude, so its guide is due.
-	if (definition.firstCallDocumentation?.trim()) context.session.noteEvalPreludeCall?.(definition.name);
+	if (hasEvalPreludeGuide(definition)) context.session.noteEvalPreludeCall?.(definition.name);
 	return definition.invoke(parameters, context);
 }

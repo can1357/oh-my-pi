@@ -246,7 +246,7 @@ async function loadSessionPicker(init?: { foreign?: boolean }): Promise<SessionP
 				await storage.deleteSessionWithArtifacts(session.path);
 				return true;
 			},
-			// Foreign import pickers list source-owned sessions: rename and pins are native-only.
+			// Foreign import pickers list source-owned sessions, every project's passed in: the rest is native-only.
 			...(init?.foreign
 				? {}
 				: {
@@ -254,8 +254,8 @@ async function loadSessionPicker(init?: { foreign?: boolean }): Promise<SessionP
 							SessionManager.renameSessionTitle(session.path, title, { cwd: session.cwd }),
 						setSessionPinned: (session: SessionInfo, pinned: boolean) => setSessionPinned(session.id, pinned),
 						loadFamilyTree: paths => readFamilyTree(paths, storage),
+						loadAllSessions: () => SessionManager.listAllForPicker(storage),
 					}),
-			loadAllSessions: () => SessionManager.listAllForPicker(storage),
 		});
 	};
 }
@@ -2031,12 +2031,8 @@ export async function runRootCommand(
 		const resumedContinuations: SessionContinuation[] = [];
 		const importForeignSession = async (source: ForeignSessionSource): Promise<SessionManager> => {
 			if (isProtocolMode) throw new SessionResolutionError(`--from-${source} is not supported in ${mode} mode`);
-			const {
-				createForeignSessionStore,
-				foreignSessionInfoToSessionInfo,
-				foreignSessionSourceName,
-				persistForeignSession,
-			} = require("./session/foreign-session-import") as typeof ForeignSessionImport;
+			const { createForeignSessionStore, foreignSessionListings, foreignSessionSourceName, persistForeignSession } =
+				require("./session/foreign-session-import") as typeof ForeignSessionImport;
 			const sourceName = foreignSessionSourceName(source);
 			const store = (deps.createForeignSessionStore ?? createForeignSessionStore)(source);
 			let foreignSessions: ForeignSessionInfo[];
@@ -2047,23 +2043,18 @@ export async function runRootCommand(
 			}
 			if (foreignSessions.length === 0) exitWithNotice(parsedArgs, `No ${sourceName} sessions found`);
 			if (outputSchema !== undefined) throw schemaLaunchPickerError(`--from-${source}`);
+			// As `--resume`: this folder's sessions, Tab for every project's (never switched to on its own, #3099).
+			const { folder, all } = foreignSessionListings(foreignSessions, cwd);
 			pauseStartupWatchdog();
 			let selected: SessionInfo | null;
 			try {
 				const selectSessionImpl = deps.selectSession ?? (await loadSessionPicker({ foreign: true }));
-				selected = await logger.time(
-					`select${sourceName}Session`,
-					selectSessionImpl,
-					foreignSessions.map(foreignSessionInfoToSessionInfo),
-					{
-						title: `Import ${sourceName} Session`,
-						scopeLabel: false,
-						showCwd: true,
-						allowDelete: false,
-						allowGlobalScope: false,
-						historySearch: false,
-					},
-				);
+				selected = await logger.time(`select${sourceName}Session`, selectSessionImpl, folder, {
+					title: `Import ${sourceName} Session`,
+					allSessions: { sessions: all },
+					allowDelete: false,
+					historySearch: false,
+				});
 			} finally {
 				resumeStartupWatchdog();
 			}
