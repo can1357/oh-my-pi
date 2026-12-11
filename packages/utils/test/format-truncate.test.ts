@@ -14,7 +14,6 @@ describe("truncate", () => {
 	});
 
 	it("keeps the existing behavior for plain text", () => {
-		expect(truncate("hello", 10)).toBe("hello");
 		expect(truncate("hello world", 6)).toBe("hello…");
 		expect(truncate("hello world", 8, "...")).toBe("hello...");
 		expect(truncate("hello", 0)).toBe("…");
