@@ -19,7 +19,7 @@ import { toWireEvent } from "../session/loop-end-wire";
 import { COST_GATE_NOTICE_SOURCE } from "../session/cost-gate";
 import { CREDENTIAL_DISABLED_NOTICE_SOURCE } from "../session/credential-disabled-notice";
 import { OUTPUT_SCHEMA_NO_RESULT_EXIT_CODE } from "../cli/output-schema";
-import { isSilentAbort, isUserWrittenPrompt } from "../session/messages";
+import { isSilentAbort, USER_INTERRUPT_LABEL } from "../session/messages";
 import { flushTelemetryExport } from "../telemetry-export";
 import { parseSlashCommand, parseSubcommand } from "../slash-commands/helpers/parse";
 import type { SlashCommandRuntime } from "../slash-commands/types";
@@ -443,11 +443,13 @@ async function runPrintModeCore(
 	 * Records the run's yields and decides when a recorded one stops being the result.
 	 * - A background result that lands after it (`supersedesYield`) makes its payload wrong: the yield is dropped.
 	 * - Any other new model loop that starts while it is recorded (a steer, follow-up, IRC wake or advisor
-	 *   continuation the session runs after a terminal yield) means the result is owed again: only `yielded`
-	 *   clears, so the sections stay and the reminder ladder asks for the finalize. The forced last reminder's
-	 *   yield is exempt.
+	 *   continuation the session runs after a terminal yield) means the result is owed again, so `yielded`
+	 *   clears and a reminder asks for it if the loop ends without one. Sections and data-less finalizes stay,
+	 *   but a complete result (terminal, with `data`) is dropped: a later section must replace it, and the
+	 *   assembly would otherwise keep preferring it. The forced last reminder's yield is exempt, and a section
+	 *   recorded after it does not end that exemption.
 	 * The run's own prompt forgets the previous result first, and reminders are sent while nothing is recorded, so
-	 * neither trips this.
+	 * neither trips this. A loop that starts after the reminder ladder has finished leaves no reminder to ask.
 	 */
 	const trackYield = (event: AgentSessionEvent): void => {
 		if (event.type === "message_start" && (yielded || yieldOutdated) && supersedesYield(event.message)) {
@@ -455,18 +457,22 @@ async function runPrintModeCore(
 		} else if (event.type === "agent_start" && yielded && !yieldedForced) {
 			yielded = false;
 			yieldOutdated = true;
+			const kept = yieldItems.filter(
+				item => (Array.isArray(item.type) && item.type.length > 0) || item.data === undefined,
+			);
+			yieldItems.length = 0;
+			yieldItems.push(...kept);
 		} else if (event.type === "tool_execution_end" && event.toolName === "yield") {
+			// A call cancelled by an abort (Esc, --max-time, a terminal yield's sibling cancel, this run's own stop)
+			// was never rejected by the tool.
+			const cancelled = session.isAborting || isSyntheticToolResultDetails(event.result?.details);
 			if (!event.isError) consecutiveYieldErrors = 0;
-			else if (
-				invalidYieldLoop === undefined &&
-				// A call the loop cancelled (--max-time, an interrupt) was never rejected by the tool.
-				!isSyntheticToolResultDetails(event.result?.details) &&
-				++consecutiveYieldErrors >= MAX_YIELD_TOOL_ERRORS
-			) {
+			else if (invalidYieldLoop === undefined && !cancelled && ++consecutiveYieldErrors >= MAX_YIELD_TOOL_ERRORS) {
 				// Rejected calls spend no schema retry and no reminder, so only this cutoff ends the loop.
 				const lastError = toolResultText(event.result);
 				invalidYieldLoop = `the model submitted invalid yield results ${consecutiveYieldErrors} times; stopped to avoid an infinite submit loop.${lastError ? ` Last yield error: ${singleLine(lastError)}` : ""}`;
-				session.abort().catch(() => {});
+				// A user-interrupt abort also folds a background result into context instead of waking a paid turn.
+				session.abort({ reason: USER_INTERRUPT_LABEL }).catch(() => {});
 			}
 			const item = yieldHandler?.extractData?.({
 				toolName: event.toolName,
@@ -476,9 +482,12 @@ async function runPrintModeCore(
 			});
 			if (isYieldItem(item)) {
 				yieldItems.push(item);
-				yieldOutdated = false;
-				yieldedForced = session.forcedFinalYield;
-				yielded = endsRunOnYield(item, yieldedForced);
+				const ends = endsRunOnYield(item, session.forcedFinalYield);
+				if (ends || !(yielded && yieldedForced)) {
+					yieldOutdated = false;
+					yieldedForced = session.forcedFinalYield;
+					yielded = ends;
+				}
 			}
 		}
 	};
