@@ -2007,17 +2007,22 @@ describe("ExtensionRunner", () => {
 				expect(seen.ctx!.getPendingToolApprovals()).toEqual([]);
 			});
 
-			it("still runs the tool guard on a call an extension approved, but not on one the user approved", async () => {
+			it("judges a call an extension approved as unprompted, and one the user approved as prompted", async () => {
 				const { seen, runner, executed, run } = await setup();
-				const guard = vi.spyOn(runner, "runToolGuard").mockResolvedValue("refused by the tool guard");
+				// Rule gates judge every call; the guard's harm judge skips only a call the user approved.
+				const guard = vi
+					.spyOn(runner, "runToolGuard")
+					.mockImplementation(async call => (call.prompted ? undefined : "refused by the tool guard"));
 				seen.inHandler = "once";
 				await expect(run("call-ext-approved")).rejects.toThrow("refused by the tool guard");
 				expect(guard).toHaveBeenCalledTimes(1);
+				expect(guard.mock.calls[0][0].prompted).toBe(false);
 				expect(executed).not.toHaveBeenCalled();
 
 				seen.inHandler = undefined;
 				await run("call-user-approved");
-				expect(guard).toHaveBeenCalledTimes(1);
+				expect(guard).toHaveBeenCalledTimes(2);
+				expect(guard.mock.calls[1][0].prompted).toBe(true);
 				expect(executed).toHaveBeenCalledTimes(1);
 			});
 
