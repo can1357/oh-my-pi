@@ -8,6 +8,7 @@ import {
 	createUserMessage as user,
 	gate,
 	type RefusalGates,
+	refusalDisplayRows,
 	refuseFirstPreparation,
 	refusedTurns,
 } from "./helpers";
@@ -895,6 +896,46 @@ describe("queued input a refused dequeue or preparation touched", () => {
 		expect(occurrences(agent, later)).toBe(1);
 		expect(agent.peekFollowUpQueue()).toEqual([followUp]);
 	});
+
+	it.each(refusalDisplayRows())(
+		"keeps a queued preparation's refusal and notifies the later queue observer when a %s observer throws",
+		async (_label, failure) => {
+			const { mock, agent } = readySetup();
+			const retained = user("retained follow-up");
+			const refusal = new Error("queued preparation refused");
+			const settle = gate();
+			refuseFirstPreparation(agent, refusal, { after: settle.wait });
+			agent.followUp(retained);
+			let armed = false;
+			let laterSawRestoredQueue = false;
+			const first = agent.onQueueChange(() => {
+				if (armed) throw failure;
+			});
+			const second = agent.onQueueChange(() => {
+				if (armed && agent.peekFollowUpQueue().includes(retained)) laterSawRestoredQueue = true;
+			});
+			const draining = outcomeOf(agent.continue(undefined, { queuedOnly: true }));
+			try {
+				await settle.entered;
+				armed = true;
+				settle.release();
+				const outcome = await draining;
+				expect({ originalRefusal: outcome.rejected && outcome.reason === refusal, laterSawRestoredQueue }).toEqual({
+					originalRefusal: true,
+					laterSawRestoredQueue: true,
+				});
+				expect(agent.peekFollowUpQueue()).toEqual([retained]);
+				expect(agent.hasDeliverableQueuedMessages()).toBe(false);
+				expect(mock.calls).toHaveLength(0);
+			} finally {
+				first();
+				second();
+				settle.release();
+				agent.abort();
+				await draining;
+			}
+		},
+	);
 
 	// Failure mode: the drain is cancelled after the batch's preparation recorded its refusal; the cancellation is read
 	// first, the refusal is dropped, and the batch goes back eligible for the next automatic drain.

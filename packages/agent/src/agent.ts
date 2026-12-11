@@ -1550,7 +1550,7 @@ export class Agent {
 				listener();
 			} catch (err) {
 				logger.warn("Agent queue listener threw", {
-					error: err instanceof Error ? err.message : String(err),
+					error: err,
 				});
 			}
 		}
@@ -1563,7 +1563,7 @@ export class Agent {
 				listener(paused);
 			} catch (err) {
 				logger.warn("Agent pause listener threw", {
-					error: err instanceof Error ? err.message : String(err),
+					error: err,
 				});
 			}
 		}

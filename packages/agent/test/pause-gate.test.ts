@@ -4,7 +4,7 @@ import { Agent, agentLoop, agentPauseGate } from "@oh-my-pi/pi-agent-core";
 import type { AgentLoopConfig, AgentMessage, AgentTool } from "@oh-my-pi/pi-agent-core/types";
 import type { Message } from "@oh-my-pi/pi-ai";
 import { createMockModel, type MockModel } from "@oh-my-pi/pi-ai/providers/mock";
-import { createUserMessage } from "./helpers";
+import { createUserMessage, refusalDisplayRows } from "./helpers";
 
 function identityConverter(messages: AgentMessage[]): Message[] {
 	return messages.filter(m => m.role === "user" || m.role === "assistant" || m.role === "toolResult") as Message[];
@@ -285,22 +285,40 @@ describe("agentPauseGate", () => {
 		expect(agent.state.isStreaming).toBe(false);
 	});
 
-	it("keeps a parked prompt running when a pause listener throws", async () => {
-		const mock = createMockModel({ responses: [{ content: ["done"] }] });
-		const agent = new Agent({ initialState: { model: mock.model }, streamFn: mock.stream });
-		const transitions: boolean[] = [];
-		agent.onPauseChange(paused => {
-			transitions.push(paused);
-			throw new Error("observer failed");
-		});
-		agentPauseGate.pause();
-		const prompt = agent.prompt("hi");
-		await gateWait.parked;
-		expect(agent.isPaused).toBe(true);
-		agentPauseGate.resume();
-		await prompt;
-		expect(transitions).toEqual([true, false]);
-		expect(agent.state.error).toBeUndefined();
-		expect(mock.calls).toHaveLength(1);
-	});
+	it.each(refusalDisplayRows())(
+		"keeps a parked prompt running when a %s pause listener throws",
+		async (_label, failure) => {
+			const mock = createMockModel({ responses: [{ content: ["done"] }] });
+			const agent = new Agent({ initialState: { model: mock.model }, streamFn: mock.stream });
+			const transitions: boolean[] = [];
+			const laterTransitions: boolean[] = [];
+			const first = agent.onPauseChange(paused => {
+				transitions.push(paused);
+				throw failure;
+			});
+			const second = agent.onPauseChange(paused => laterTransitions.push(paused));
+			agentPauseGate.pause();
+			const prompt = agent.prompt("hi").then(
+				() => ({ rejected: false }),
+				() => ({ rejected: true }),
+			);
+			try {
+				await Promise.race([gateWait.parked, prompt]);
+				expect(laterTransitions).toEqual([true]);
+				expect(agent.isPaused).toBe(true);
+				agentPauseGate.resume();
+				expect(await prompt).toEqual({ rejected: false });
+				expect(transitions).toEqual([true, false]);
+				expect(laterTransitions).toEqual([true, false]);
+				expect(agent.state.error).toBeUndefined();
+				expect(mock.calls).toHaveLength(1);
+			} finally {
+				first();
+				second();
+				agentPauseGate.resume();
+				agent.abort();
+				await prompt;
+			}
+		},
+	);
 });
