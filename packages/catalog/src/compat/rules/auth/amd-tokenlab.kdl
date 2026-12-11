@@ -1,0 +1,11 @@
+auth "amd-tokenlab" {
+	name "AMD Token Lab"
+	login "api-key" {
+		auth-url "https://notebooks.amd.com/tokenlab"
+		instructions "Sign in to AMD Token Lab with your AMD AI Developer Program account, create an API key, and paste it here"
+		prompt "Paste your AMD Token Lab API key" placeholder="..."
+		// `/v1/models` answers 401 without a key and with a rejected one
+		// (verified 2026-12-09), so validation spends no usage points.
+		validate "models-endpoint" label="AMD Token Lab" url="https://api.tokenlab.amd.com/v1/models"
+	}
+}

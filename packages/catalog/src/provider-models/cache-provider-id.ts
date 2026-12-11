@@ -212,6 +212,17 @@ export function resolveModelCacheProviderId(providerId: string, options: ModelCa
 			// `/v1`-suffixed one; both must land on one namespace.
 			return `charm-hyper:models-v1:${Bun.hash(normalizeCharmHyperBaseUrl(options.baseUrl)).toString(36)}`;
 		}
+		case "amd-tokenlab": {
+			// Discovery is authoritative, so a fresh roster cached for one endpoint
+			// must never serve another (a `models.yml` base-URL override): the
+			// namespace follows the endpoint. The roster does not vary by key, so the
+			// credential stays out, matching the credential-less startup read. The
+			// default endpoint keeps the plain id, so configuring it explicitly or
+			// not reads one row.
+			const baseUrl = options.baseUrl?.trim().replace(/\/+$/, "");
+			if (!baseUrl || baseUrl === getDefaultModelDiscoveryBaseUrl(providerId)) return providerId;
+			return `${providerId}:models-v1:${Bun.hash(baseUrl).toString(36)}`;
+		}
 		case "kimi-code":
 		case "kimi-code-global": {
 			// The `/coding/v1/models` roster depends on the subscription plan behind

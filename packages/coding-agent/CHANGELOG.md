@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Sign in to AMD Token Lab with `/login amd-tokenlab`, or set `AMD_TOKENLAB_API_KEY` (now listed in `omp --help`) ([#22450](https://github.com/can1357/oh-my-pi/pull/22450) by [@matrived](https://github.com/matrived))
+
 ## [19.5.0] - 2026-12-11
 
 ### Breaking Changes

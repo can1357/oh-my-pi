@@ -5671,6 +5671,32 @@ export function verdaModelManagerOptions(config?: SimpleProviderConfig): ModelMa
 	});
 }
 
+/** AMD Token Lab: the live `/v1/models` chat roster merged onto the authored KDL seed. */
+export function amdTokenLabModelManagerOptions(config?: ProviderConfig): ModelManagerOptions<"openai-completions"> {
+	return createOpenAICompatibleModelManagerOptions({
+		api: "openai-completions",
+		providerId: "amd-tokenlab",
+		defaultBaseUrl: getDefaultModelDiscoveryBaseUrl("amd-tokenlab")!,
+		config,
+		cacheProviderId: resolveModelCacheProviderId("amd-tokenlab", { baseUrl: config?.baseUrl }),
+		dynamicModelsAuthoritative: true,
+		// `architecture.input_modalities` is the deployment's whole truth for image input.
+		dynamicInputAuthoritative: true,
+		requireApiKey: true,
+		filterModel: entry => {
+			// The roster also lists aux routers whose only output is a `decision`.
+			const output = isRecord(entry.architecture) ? entry.architecture.output_modalities : undefined;
+			return !Array.isArray(output) || output.length === 0 || output.includes("text");
+		},
+		mapModel: (entry, defaults, reference) => {
+			const model = mapWithBundledReference(entry, defaults, reference);
+			// The seed's modalities stand in only when the row omits its own.
+			const input = isRecord(entry.architecture) ? entry.architecture.input_modalities : undefined;
+			return Array.isArray(input) ? { ...model, input: toInputCapabilities(input) } : model;
+		},
+	});
+}
+
 /** Otari: the workspace's OpenRouter-style `/models` roster is the whole catalog. */
 export function otariModelManagerOptions(config?: ProviderConfig): ModelManagerOptions<"openai-completions"> {
 	const credential = config?.apiKey ? parseOtariCredential(config.apiKey) : undefined;
