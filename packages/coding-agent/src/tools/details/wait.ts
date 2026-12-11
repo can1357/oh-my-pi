@@ -21,6 +21,8 @@ export interface JobSnapshot {
 	type: "bash" | "task" | "eval" | "extension";
 	status: "running" | "completed" | "failed" | "cancelled";
 	label: string;
+	/** The shell step executing when sampled, or the final step of a settled command. */
+	step?: string;
 	/** What the job is for, in the model's words (a process job's `label` is its command line). */
 	intent?: string;
 	durationMs: number;

@@ -20,6 +20,8 @@ export interface ReadToolDetails {
 	truncation?: ReadTruncationStats;
 	isDirectory?: boolean;
 	resolvedPath?: string;
+	/** Git revision read via `rev` parameter, when reading historical tree objects. */
+	rev?: string;
 	/**
 	 * Absolute path of the disk file whose image this read returned. A native TSP host that
 	 * supports `media` shows the file by path instead of the uploaded image bytes. Unset for

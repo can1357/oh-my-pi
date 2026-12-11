@@ -5,6 +5,9 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { IpcConnection, IpcServer } from "@oh-my-pi/pi-natives";
 import { procmgr, withTimeout } from "@oh-my-pi/pi-utils";
+import { getSessionsDir } from "@oh-my-pi/pi-utils/dirs";
+import { SESSION_LEASES_CAPABILITY } from "../../src/session/move-control";
+import { sessionDirForCwd } from "../../src/session/session-paths";
 import { daemonBuildId } from "../../src/daemon/build";
 import { closeDaemonClient, daemonClient, probeDaemon } from "../../src/daemon/client";
 import {
@@ -82,7 +85,18 @@ function lineReader(stream: ReadableStream<Uint8Array>): (what: string) => Promi
  * each `upgrade` with the next scripted reply. After a `reexec: true` it drops the connection and
  * welcomes later clients with this process's own build. It can also drop the old link after welcome.
  */
-async function scriptedDaemon(replies: Array<DaemonResults["upgrade"]>, { handoverOnWelcome = false } = {}) {
+async function scriptedDaemon(
+	replies: Array<DaemonResults["upgrade"]>,
+	{
+		handoverOnWelcome = false,
+		caps = {},
+		successorCaps = caps,
+	}: {
+		handoverOnWelcome?: boolean;
+		caps?: Record<string, number>;
+		successorCaps?: Record<string, number>;
+	} = {},
+) {
 	let build = "0.0.1+1";
 	let upgrades = 0;
 	const waiters: Array<{ count: number; resolve: () => void }> = [];
@@ -98,12 +112,13 @@ async function scriptedDaemon(replies: Array<DaemonResults["upgrade"]>, { handov
 						JSON.stringify({
 							v: DAEMON_PROTOCOL_VERSION,
 							daemon: { pid: process.pid, build, startedAt: 1 },
-							caps: {},
+							caps,
 						}),
 					);
 					if (handoverOnWelcome) {
 						handoverOnWelcome = false;
 						build = daemonBuildId();
+						caps = successorCaps;
 						connection.end();
 					}
 					return;
@@ -122,6 +137,7 @@ async function scriptedDaemon(replies: Array<DaemonResults["upgrade"]>, { handov
 				}
 				if (reply.reexec) {
 					build = daemonBuildId();
+					caps = successorCaps;
 					connection.end();
 				}
 			},
@@ -145,6 +161,97 @@ async function scriptedDaemon(replies: Array<DaemonResults["upgrade"]>, { handov
 		},
 	};
 }
+
+it("a daemon declining a lease handoff does not block saving a session or moving its journal", async () => {
+	const old = await scriptedDaemon([{ reexec: false, reason: "busy" }]);
+	try {
+		const root = await fs.realpath(harness.dir);
+		const source = path.join(root, "before");
+		const destination = path.join(root, "after");
+		await fs.mkdir(source);
+		const env = { ...parentEnv(), PI_CODING_AGENT_DIR: path.join(harness.dir, "profile") };
+		const writer = Bun.spawn(
+			[
+				process.execPath,
+				"-e",
+				`
+			import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+			const manager = SessionManager.create(process.argv[1]);
+			manager.appendCustomEntry("saved-on-old-daemon", { value: 42 });
+			await manager.ensureOnDisk();
+			await manager.close();
+			process.stdout.write(manager.getSessionId());
+		`,
+				source,
+			],
+			{ env, stdout: "pipe", stderr: "pipe" },
+		);
+		const [code, id, errors] = await Promise.all([
+			writer.exited,
+			new Response(writer.stdout).text(),
+			new Response(writer.stderr).text(),
+		]);
+		expect(code, errors).toBe(0);
+		const writerAttempts = old.upgrades;
+		expect(writerAttempts).toBeGreaterThan(0);
+		const mover = Bun.spawn(
+			[process.execPath, path.join(import.meta.dir, "../../src/cli.ts"), "mv", source, destination],
+			{
+				env,
+				stdout: "pipe",
+				stderr: "pipe",
+			},
+		);
+		const [moved, stdout, stderr] = await Promise.all([
+			mover.exited,
+			new Response(mover.stdout).text(),
+			new Response(mover.stderr).text(),
+		]);
+		expect(moved, stderr).toBe(0);
+		expect(stdout.trim()).toBe(destination);
+		const bucket = sessionDirForCwd(destination, getSessionsDir(env.PI_CODING_AGENT_DIR));
+		const file = (await fs.readdir(bucket)).find(name => name.endsWith(`_${id}.jsonl`));
+		if (!file) throw new Error(`Moved journal missing for ${id}`);
+		expect(await Bun.file(path.join(bucket, file)).text()).toContain("saved-on-old-daemon");
+		expect(old.upgrades).toBeGreaterThan(writerAttempts);
+	} finally {
+		await old.close();
+	}
+});
+
+it("a lease capability probe uses the successor when an older daemon accepts the handoff", async () => {
+	const capability = SESSION_LEASES_CAPABILITY;
+	const old = await scriptedDaemon([{ reexec: true }], { successorCaps: { [capability.kind]: capability.version } });
+	try {
+		const client = await probeDaemon({ strict: true, capability });
+		if (!client) throw new Error("Handoff did not yield a lease-capable connection");
+		try {
+			expect(await client.request({ op: "ping" })).toEqual({ pid: process.pid, build: daemonBuildId() });
+			expect(old.upgrades).toBe(1);
+		} finally {
+			client.close();
+		}
+	} finally {
+		await old.close();
+	}
+});
+
+it("an older daemon that already supports leases is not replaced for a lease probe", async () => {
+	const capability = SESSION_LEASES_CAPABILITY;
+	const daemon = await scriptedDaemon([], { caps: { [capability.kind]: capability.version } });
+	try {
+		const client = await probeDaemon({ strict: true, capability });
+		if (!client) throw new Error("Compatible daemon not returned");
+		try {
+			expect(await client.request({ op: "ping" })).toEqual({ pid: process.pid, build: "0.0.1+1" });
+			expect(daemon.upgrades).toBe(0);
+		} finally {
+			client.close();
+		}
+	} finally {
+		await daemon.close();
+	}
+});
 
 describe("daemon client upgrade deferral", () => {
 	afterEach(() => {

@@ -2,6 +2,28 @@
 
 ## [Unreleased]
 
+## [19.5.1] - 2026-12-11
+
+### Added
+
+- `onTurnEnd` hooks now receive a `continuesTurn` flag that indicates whether the next request resumes the current turn or starts a new one ([#22363](https://github.com/can1357/oh-my-pi/pull/22363) by [@sjawhar](https://github.com/sjawhar)).
+
+### Fixed
+
+- When a watchdog timeout returns an empty error, the agent now preserves streamed assistant output and discards unfinished tool calls before recovering the turn ([#22511](https://github.com/can1357/oh-my-pi/pull/22511) by [@yeongjunyoo](https://github.com/yeongjunyoo)).
+- Context compaction now keeps collapsed tool exchanges visible to the model as placeholders, counts those placeholders toward the token budget, and avoids counting the same savings twice. `elidedOutputTokens` reports only the removed tool-call arguments.
+
+## [19.5.0] - 2026-12-11
+
+### Added
+
+- `Agent.continue()` now accepts `firstRequestEffort` to override the configured effort for the first inference request only. Subsequent tool rounds still use the configured effort.
+
+### Fixed
+
+- Improved Shake planning performance in long sessions by skipping older history that Shake cannot modify after compaction.
+- Pending tool requirements retry without forcing a tool on models that do not support it, and report retries rather than forced turns if the requirement stays unmet ([#22468](https://github.com/can1357/oh-my-pi/issues/22468)).
+
 ## [19.4.10] - 2026-12-09
 
 ### Added

@@ -317,7 +317,7 @@ describe("focused worker end, manual compaction, and focus round-trip", () => {
 			expect(h.workingCalls).toHaveLength(1);
 			const firstCall = h.workingCalls[0]!;
 			expect(firstCall.kind).toBe("maintenance");
-			expect(firstCall.spec.label).toBe("Compacting context…");
+			expect(firstCall.spec.label).toMatch(/Compacting…$/);
 
 			const overlappingCompact = await h.commandController.executeCompaction();
 			expect(overlappingCompact).toBe("failed");
@@ -366,7 +366,7 @@ describe("focused worker end, manual compaction, and focus round-trip", () => {
 
 			const shakeCall = h.workingCalls.at(-1)!;
 			expect(shakeCall.kind).toBe("compaction");
-			expect(shakeCall.spec.label).toBe("Context overflow detected, Auto-shake…");
+			expect(shakeCall.spec.label).toMatch(/^Context overflow detected, .*Shaking…$/);
 			const originalStartedAt = shakeCall.spec.startedAt;
 
 			await h.focusController.focusAgent("Worker");
@@ -374,7 +374,7 @@ describe("focused worker end, manual compaction, and focus round-trip", () => {
 
 			const restoredShake = h.workingCalls.at(-1)!;
 			expect(restoredShake.kind).toBe("compaction");
-			expect(restoredShake.spec.label).toBe("Context overflow detected, Auto-shake…");
+			expect(restoredShake.spec.label).toBe(shakeCall.spec.label);
 			expect(restoredShake.spec.startedAt).toBe(originalStartedAt);
 
 			// 2. Auto-compaction ends while unfocused, then a new remote compaction starts while unfocused.
@@ -395,7 +395,7 @@ describe("focused worker end, manual compaction, and focus round-trip", () => {
 
 			const restoredRemote = h.workingCalls.at(-1)!;
 			expect(restoredRemote.kind).toBe("compaction");
-			expect(restoredRemote.spec.label).toBe("Auto server compaction…");
+			expect(restoredRemote.spec.label).toMatch(/Server compacting…$/);
 
 			// 3. Untracked main compaction (e.g. extension calling session.compact() directly) does not synthesize a stuck row.
 			h.emitMain({
@@ -473,7 +473,7 @@ describe("focused worker end, manual compaction, and focus round-trip", () => {
 			expect(h.ctx.working).toBe("maintenance");
 			const manualCallCount = h.workingCalls.length;
 			expect(h.workingCalls.at(-1)?.kind).toBe("maintenance");
-			expect(h.workingCalls.at(-1)?.spec.label).toBe("Compacting context…");
+			expect(h.workingCalls.at(-1)?.spec.label).toMatch(/Compacting…$/);
 
 			gate.resolve();
 			await blocker;
@@ -495,7 +495,7 @@ describe("focused worker end, manual compaction, and focus round-trip", () => {
 
 			expect(h.ctx.working).toBe("maintenance");
 			expect(h.workingCalls.at(-1)?.kind).toBe("maintenance");
-			expect(h.workingCalls.at(-1)?.spec.label).toBe("Compacting context…");
+			expect(h.workingCalls.at(-1)?.spec.label).toMatch(/Compacting…$/);
 
 			h.mainState.isCompacting = false;
 			compactGate.resolve({ summary: "done", firstKeptEntryId: "e1", tokensBefore: 100 });
@@ -537,7 +537,7 @@ describe("focused worker end, manual compaction, and focus round-trip", () => {
 			await h.settled();
 			expect(h.workingCalls.at(-1)?.kind).toBe("compaction");
 			const original = h.workingCalls.at(-1)!.spec;
-			expect(original.label).toBe("Context overflow detected, Auto-shake…");
+			expect(original.label).toMatch(/^Context overflow detected, .*Shaking…$/);
 
 			// Still compacting on return: the row comes back with its label and elapsed time.
 			await h.focusController.unfocus();
@@ -562,7 +562,7 @@ describe("focused worker end, manual compaction, and focus round-trip", () => {
 			await h.focusController.focusAgent("WorkerB");
 			const next = h.workingCalls.findLast(call => call.kind === "compaction");
 			expect(next?.spec.label).not.toBe(original.label);
-			expect(next?.spec.label).toContain("Auto-snapcompact");
+			expect(next?.spec.label).toContain("Snapcompacting");
 
 			// Compaction ended while another view was shown: no stale row on return.
 			await h.focusController.unfocus();
@@ -606,7 +606,7 @@ describe("focused worker end, manual compaction, and focus round-trip", () => {
 			// Returning to main restores main's compaction row from the off-screen tracker.
 			await h.focusController.unfocus();
 			expect(h.ctx.working).toBe("compaction");
-			expect(h.workingCalls.at(-1)?.spec.label).toBe("Context overflow detected, Auto-shake…");
+			expect(h.workingCalls.at(-1)?.spec.label).toMatch(/^Context overflow detected, .*Shaking…$/);
 		} finally {
 			h.cleanup();
 		}

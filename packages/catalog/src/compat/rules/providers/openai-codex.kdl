@@ -184,6 +184,26 @@ provider "openai-codex" {
 		}
 		max-context-window 922000
 	}
+	// GPT-6.3 Astra keeps GPT-6.2 Astra's credit rates (200/10/1,000 credits per
+	// 1M = $8/$0.40/$40) and its 922K max input of 1.05M total
+	// (https://learn.chatgpt.com/docs/pricing, 2026-12-11).
+	models "gpt-6.3-astra" "gpt-6.3-astra-wm" {
+		cost-patch {
+			input 8.0
+			output 40.0
+			cache-read 0.4
+			cache-write 0
+		}
+		max-context-window 922000
+	}
+	// GPT-6.3 Astra included usage bills Fast at 2x and offers no Ultrafast
+	// (https://learn.chatgpt.com/docs/pricing#speed-multipliers, 2026-12-11).
+	models "gpt-6.3-astra" "gpt-6.3-astra-wm" {
+		service-tier-cost {
+			flex 0.5
+			priority 2
+		}
+	}
 	// GPT-6.2 included usage bills Fast at 2x and Ultrafast at 6x Standard
 	// (https://learn.chatgpt.com/docs/pricing#speed-multipliers, 2026-11-17).
 	models "gpt-6.2-astra" "gpt-6.2-astra-wm" "gpt-6.2-sol" "gpt-6.2-sol-wm" {

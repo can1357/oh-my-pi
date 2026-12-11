@@ -1,6 +1,7 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import type { Agent, AgentMessage, AgentTool, AgentToolContext } from "@oh-my-pi/pi-agent-core";
-import type { Model } from "@oh-my-pi/pi-ai";
+import type { Model, Tool } from "@oh-my-pi/pi-ai";
+import { toolWireSchema } from "@oh-my-pi/pi-ai/utils/schema";
 import { resolveDelegationBias } from "@oh-my-pi/pi-catalog/compat/delegation";
 import { isRecord, logger, prompt, stringProperty, structuredCloneJSON, untilAborted } from "@oh-my-pi/pi-utils";
 import { reset as resetCapabilities } from "../capability";
@@ -48,7 +49,7 @@ import skillNoticePrompt from "../prompts/system/skill-notice.md" with { type: "
 import toolCommandMountNoticePrompt from "../prompts/system/tool-command-mount-notice.md" with { type: "text" };
 import toolRosterNoticePrompt from "../prompts/system/tool-roster-notice.md" with { type: "text" };
 import evalPreludeGuidePrompt from "../prompts/tools/eval-prelude-first-call.md" with { type: "text" };
-import { type BuildSystemPromptResult, toolReadsSkillUris } from "../system-prompt";
+import { type BuildSystemPromptResult, type RenderedToolCatalog, toolReadsSkillUris } from "../system-prompt";
 import { isMCPToolName, normalizeToolNames, presentationOrder } from "../tools/builtin-names";
 import {
 	type ApprovalMode,
@@ -241,6 +242,8 @@ interface SessionToolsOptions {
 	setActiveToolNames?: (names: Iterable<string>) => void;
 	baseSystemPrompt: string[];
 	systemPromptSources?: SystemPromptSources;
+	/** Tool catalog the initial base prompt renders ({@link BuildSystemPromptResult.toolCatalog}). */
+	systemPromptToolCatalog?: RenderedToolCatalog;
 	skills?: Skill[];
 	explicitSkills?: Skill[];
 	skillWarnings?: SkillWarning[];
@@ -396,6 +399,33 @@ function mcpInstructionsSignature(instructions: ReadonlyMap<string, string>): st
 	const entries: string[] = [];
 	for (const [server, text] of instructions) entries.push(`${server}=${text}`);
 	return entries.sort().join("\u0006");
+}
+
+/** Parameter fingerprints by wire schema: `toolWireSchema` returns one cached object per `parameters` value. */
+const wireSchemaFingerprints = new WeakMap<object, string>();
+
+/**
+ * What the tool catalog renders for one tool besides its name: description, parameters and
+ * examples. Parameters hash as JSON, never by object identity, so a getter that builds an equal
+ * schema on every read keeps the shape stable.
+ */
+function catalogEntryShape(tool: Tool): string {
+	const schema = toolWireSchema(tool);
+	let parameters = wireSchemaFingerprints.get(schema);
+	if (parameters === undefined) {
+		parameters = Bun.hash(JSON.stringify(schema)).toString(36);
+		wireSchemaFingerprints.set(schema, parameters);
+	}
+	const examples = tool.examples === undefined ? "" : Bun.hash(JSON.stringify(tool.examples)).toString(36);
+	return `${tool.description ?? ""}\u0000${parameters}\u0000${examples}`;
+}
+
+/** {@link catalogEntryShape} of every entry `catalog` rendered, by tool name; `undefined` without a catalog. */
+function catalogShapes(catalog: RenderedToolCatalog | undefined): ReadonlyMap<string, string> | undefined {
+	if (!catalog) return undefined;
+	const shapes = new Map<string, string>();
+	for (const [name, tool] of catalog.tools) shapes.set(name, catalogEntryShape(tool));
+	return shapes;
 }
 
 /** Preludes whose first-call guide one hidden {@link EVAL_PRELUDE_GUIDE_MESSAGE_TYPE} message carries. */
@@ -555,6 +585,12 @@ export class SessionTools {
 	#lastAppliedToolSignature: string | undefined;
 	/** Tool signature matching the startup `baseSystemPrompt`, used by no-op reconciles before the first commit. */
 	#initialToolSignature: string | undefined;
+	/**
+	 * {@link catalogEntryShape} of each tool the committed base prompt's catalog
+	 * rendered, from the metadata the render used; `undefined` while the prompt
+	 * carries no catalog. See {@link refreshToolCatalog}.
+	 */
+	#promptToolShapes: ReadonlyMap<string, string> | undefined;
 	/** Roster {@link #baseSystemPrompt} rendered; captured only for prefix-bound models. */
 	#basePromptRoster: PromptRoster | undefined;
 	/** A frozen roster change is held out of {@link #baseSystemPrompt}, riding notices instead. */
@@ -679,6 +715,7 @@ export class SessionTools {
 		this.#setActiveToolNames = options.setActiveToolNames;
 		this.#baseSystemPrompt = options.baseSystemPrompt;
 		this.#systemPromptSources = options.systemPromptSources;
+		this.#promptToolShapes = catalogShapes(options.systemPromptToolCatalog);
 		const restoredReply = this.#latestReply();
 		const restoredPromptDigest = restoredReply && this.recordedPromptDigest();
 		this.#restoredTranscript =
@@ -1856,6 +1893,7 @@ export class SessionTools {
 		let rebuiltSystemPrompt: string[] | undefined;
 		let rebuiltSources: SystemPromptSources | undefined;
 		let rebuiltSignature: string | undefined;
+		let rebuiltToolShapes: ReadonlyMap<string, string> | undefined;
 		let frozenSignature: string | undefined;
 		// Trigger of an implicit (non-forced) rebuild, rechecked at commit.
 		let implicitRebuildSignature: string | undefined;
@@ -1924,6 +1962,7 @@ export class SessionTools {
 					rebuiltSources = built.sources;
 					if (refreshMode === "implicit") implicitRebuildSignature = triggerSignature;
 					rebuiltSignature = signature;
+					rebuiltToolShapes = catalogShapes(built.toolCatalog);
 					rebuiltToolCommandCatalogNames = built.toolCommandCatalogNames;
 					candidateSurface = candidate;
 				}
@@ -1979,6 +2018,7 @@ export class SessionTools {
 			this.#applyAgentSystemPrompt(this.#baseSystemPrompt);
 			invalidateToolSchemaMetadata(this.#host.agent.state.tools);
 			this.#lastAppliedToolSignature = rebuiltSignature;
+			this.#promptToolShapes = rebuiltToolShapes;
 			this.#recordPromptRoster(validToolNames);
 			this.#promptModelKey = this.#currentPromptModelKey();
 			this.#promptHiddenSkillNames = this.#hiddenSkillNames;
@@ -3025,6 +3065,33 @@ export class SessionTools {
 		});
 	}
 
+	/**
+	 * Rebuilds the base prompt after a settings change reshaped a tool its catalog
+	 * rendered (`task.steps` swaps the task parameter, `tools.maxTimeout` rewrites
+	 * bash's `timeout`), so the catalog never advertises a shape the wire no longer
+	 * has. Live tools are read against the committed {@link #promptSurface}: state
+	 * that rides notices until the next rebuild (skill and find hints, eval preludes,
+	 * session agents) keeps the prompt byte-stable. Only tools the committed catalog
+	 * rendered count, since roster changes have their own rebuilds and notices; a
+	 * prompt without the catalog never rebuilds here.
+	 */
+	refreshToolCatalog(): Promise<void> {
+		return this.runToolRegistryMutation(async () => {
+			const rendered = this.#promptToolShapes;
+			if (!rendered || this.#host.isDisposed()) return;
+			const reshaped = this.#promptSurfaceScope.run(this.#promptSurface, () => {
+				for (const [name, shape] of rendered) {
+					const tool = this.#toolRegistry.get(name);
+					if (tool && catalogEntryShape(tool) !== shape) return true;
+				}
+				return false;
+			});
+			if (!reshaped) return;
+			const prepared = await this.#prepareBaseSystemPrompt();
+			prepared?.commit?.();
+		});
+	}
+
 	async #prepareBaseSystemPrompt(isCurrent?: () => boolean): Promise<SystemPromptPreparation | undefined> {
 		if (this.#host.isDisposed() || !this.#rebuildSystemPrompt || isCurrent?.() === false) return;
 		// Local alias: closures below cannot observe the field narrowing.
@@ -3089,6 +3156,7 @@ export class SessionTools {
 				this.#promptInlineDescriptors = this.#currentInlineDescriptors();
 				this.#promptTemplate = this.#currentPromptTemplate();
 				this.#lastAppliedToolSignature = signature;
+				this.#promptToolShapes = catalogShapes(built.toolCatalog);
 				this.#recordPromptRoster(activeToolNames);
 				return true;
 			},
@@ -3127,6 +3195,7 @@ export class SessionTools {
 				if (this.#host.isDisposed() || isCurrent?.() === false) return false;
 				if (this.#baseSystemPrompt !== previousBaseSystemPrompt) return true;
 				this.#promptSurface = candidate;
+				this.#promptToolShapes = catalogShapes(built.toolCatalog);
 				this.#host.clearMemoryPromotionSnapshot();
 				this.#applyAgentSystemPrompt(this.#baseSystemPrompt);
 				invalidateToolSchemaMetadata(this.#host.agent.state.tools);
@@ -3231,7 +3300,9 @@ export class SessionTools {
 	 * the next time {@link applyActiveToolsByName} runs. Do not refactor `describeTool`
 	 * to cache per-tool strings without preserving this property.
 	 *
-	 * Inputs NOT covered: tool input schemas; memory instructions read from disk;
+	 * Inputs NOT covered: tool input schemas (a settings change that reshapes a tool
+	 * the committed catalog renders rebuilds through {@link refreshToolCatalog});
+	 * memory instructions read from disk;
 	 * and SDK-init-time closure constants in `sdk.ts` (`inlineToolDescriptors`,
 	 * `eagerTasks`, `intentField`, `mcpDiscoveryEnabled`). The
 	 * closure-captured ones cannot change at runtime regardless of skip behavior.

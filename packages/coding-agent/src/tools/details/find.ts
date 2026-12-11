@@ -28,7 +28,7 @@ export interface FindLexicalMatch {
 	rel: string;
 	/** 1-based line number in the file. */
 	line: number;
-	/** Verbatim source line, trimmed and clipped. */
+	/** Source line clipped to the preview length, with its whitespace intact. */
 	snippet: string;
 }
 

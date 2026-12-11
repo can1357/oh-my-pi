@@ -144,12 +144,7 @@ import {
 	resolveOpenCodeGoCacheAffinity,
 	setHeaderIfAbsent,
 } from "./inference-headers";
-import {
-	type DemotedReasoningOptions,
-	isMalformedToolCallName,
-	isValidToolCallId,
-	transformMessages,
-} from "./transform-messages";
+import { isMalformedToolCallName, isValidToolCallId, transformMessages } from "./transform-messages";
 import { isUnresolvedBlobRef, UNRESOLVED_BLOB_IMAGE_PLACEHOLDER } from "../utils/blob-ref";
 import { joinTextWithImagePlaceholder, NON_VISION_IMAGE_PLACEHOLDER, partitionVisionContent } from "./vision-guard";
 
@@ -190,6 +185,8 @@ export interface OpenAIRequestSetupModel extends OpenAIModelIdentity, CatalogPol
 export interface OpenAICacheOptions {
 	cacheRetention?: CacheRetention;
 	sessionId?: string;
+	/** Conversation a side request branches from; OpenRouter's `session_id` routes by it. */
+	parentSessionId?: string;
 	promptCacheKey?: string;
 }
 
@@ -678,10 +675,11 @@ export function getOpenAIResponsesRoutingSessionId(
 }
 
 export function getOpenRouterResponsesSessionId(
-	options: Pick<OpenAICacheOptions, "cacheRetention" | "sessionId"> | undefined,
+	options: Pick<OpenAICacheOptions, "cacheRetention" | "sessionId" | "parentSessionId"> | undefined,
 ): string | undefined {
 	if (resolveCacheRetention(options?.cacheRetention) === "none") return undefined;
-	return normalizeOpenRouterResponsesSessionId(options?.sessionId);
+	// Sticky-routing key: a side request rides its parent's route to read the parent's prompt cache.
+	return normalizeOpenRouterResponsesSessionId(options?.parentSessionId ?? options?.sessionId);
 }
 
 export function parseAzureDeploymentNameMap(value: string | undefined): Map<string, string> {
@@ -2134,7 +2132,7 @@ export function encodeResponsesToolName(name: string, naming: ResponsesToolNamin
 	return naming.maxLength !== undefined && wire.length > naming.maxLength ? name : wire;
 }
 
-export interface BuildResponsesInputOptions<TApi extends Api> extends DemotedReasoningOptions {
+export interface BuildResponsesInputOptions<TApi extends Api> {
 	model: Model<TApi>;
 	context: Context;
 	strictResponsesPairing: boolean;
@@ -2429,8 +2427,6 @@ export function buildResponsesInput<TApi extends Api>(options: BuildResponsesInp
 		normalizeResponsesToolCallIdForTransform,
 		{
 			targetCompat: filteredCompat,
-			omitDemotedReasoning: options.omitDemotedReasoning,
-			relocateDemotedReasoning: options.relocateDemotedReasoning,
 		},
 	);
 	const filterReasoning = <T extends { type?: string }>(items: T[], dropEncrypted: boolean): T[] =>

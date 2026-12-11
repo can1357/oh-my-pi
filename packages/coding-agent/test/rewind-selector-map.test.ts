@@ -1,9 +1,7 @@
 /** The rewind selector's fork column heads, counting the branches under them. */
 import { afterEach, describe, expect, it } from "bun:test";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
-import { signal } from "@oh-my-pi/pi-tui";
 import type { SessionMessageEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
-import { buildConversationTree, conversationStep } from "@oh-my-pi/pi-coding-agent/session/conversation-tree";
 import { RewindSelector } from "../src/ui/overlays/pickers/rewind-selector";
 import { type LayerTerminal, mountLayer } from "./helpers/layer-terminal";
 
@@ -44,18 +42,11 @@ afterEach(() => {
 });
 
 function mount() {
-	const conversation = signal(
-		buildConversationTree([
-			{ key: "u2", steps: [u1, a1, u2].map(conversationStep) },
-			{ key: "a3", steps: [u1, a1, u3, a3].map(conversationStep) },
-		]),
-	);
 	const selector = mountLayer(
 		() =>
 			RewindSelector({
 				entries: [u1, a1, u2],
 				siblingPaths: id => (id === "u2" ? [{ rootId: "u3", entries: [u3, a3] }] : []),
-				conversation,
 				branchCount: id => (id === "u3" ? 2 : 1),
 				onSelect: () => {},
 				onCancel: () => {},
@@ -76,5 +67,33 @@ describe("rewind map", () => {
 		const rewind = mount();
 		// A regression heads the column `⑂ 2/2 · other` only, hiding that two branches go on from it.
 		expect(rewind.lines().some(line => line.includes("other") && line.includes("2 branches"))).toBe(true);
+	});
+
+	it("shows the branch columns around the one moved into when more part than fit, the rest behind `…`", () => {
+		// Twelve retries of the second prompt: more columns than 120 cells hold.
+		const retries = Array.from({ length: 12 }, (_, at) => entry(`r${at}`, "a1", "user", `retry ${at}`));
+		const selector = mountLayer(
+			() =>
+				RewindSelector({
+					entries: [u1, a1, u2],
+					siblingPaths: id => (id === "u2" ? retries.map(retry => ({ rootId: retry.id, entries: [retry] })) : []),
+					onSelect: () => {},
+					onCancel: () => {},
+				}),
+			{ columns: 120, rows: 40, fullscreen: true },
+		);
+		mounted.push(selector);
+		const head = (): string =>
+			Bun.stripANSI(selector.render(120).join("\n"))
+				.split("\n")
+				.find(line => line.includes("/13"))!;
+		for (let step = 0; step < 11; step++) {
+			selector.handleInput("\x1b[C");
+			selector.render(120);
+		}
+		// A regression draws all 13 columns at their minimum width, the one moved into far past the right edge.
+		expect(head()).toContain("12/13");
+		expect(head()).not.toMatch(/\s1\/13/);
+		expect(head()).toMatch(/…[^⑂]*⑂/);
 	});
 });
