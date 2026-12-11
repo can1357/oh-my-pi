@@ -102,6 +102,7 @@ import {
 	JUDGMENT_BATCH_PROGRESS_EVENT_CHANNEL,
 	type JudgmentBatchProgress,
 } from "../eval/judgment-batch-events";
+import { BROWSER_LIVE_VIEW_EVENT_CHANNEL, isBrowserLiveViewEvent } from "../tools/browser/cloud/live-view";
 import { onDownloadActivity } from "../downloads/activity";
 import { autosaveApprovedPlan, planSaveFileName } from "../plan-mode/plan-autosave";
 import { resolvePlanModelTransition } from "../plan-mode/model-transition";
@@ -1742,6 +1743,14 @@ export class InteractiveMode implements InteractiveModeContext {
 						return;
 					}
 					this.#handleJudgmentBatchProgress(data);
+				}),
+				// A cloud browser tab's live view grants control of its session: it is shown here, never to the model.
+				eventBus.on(BROWSER_LIVE_VIEW_EVENT_CHANNEL, data => {
+					if (!isBrowserLiveViewEvent(data)) return;
+					this.showStatus(
+						`${data.vendor} live view of browser tab ${JSON.stringify(data.tab)} (session ${data.session}), to watch or take over a sign-in, 2FA or captcha; the link controls the session, so keep it private: ${data.url}`,
+						{ dim: false },
+					);
 				}),
 			);
 		}

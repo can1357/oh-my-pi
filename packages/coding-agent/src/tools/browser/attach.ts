@@ -657,6 +657,15 @@ export function describeCdpTargets(targets: readonly CdpTarget[], source: string
 	return `${source} (adopt one with target set to its URL or a title substring):\n${list}`;
 }
 
+/**
+ * Whether `cdpUrl` names a browser websocket (`ws://host:port/devtools/browser/<id>`, a cloud browser's `wss://` URL)
+ * rather than an HTTP CDP discovery endpoint. Such an endpoint may serve no `/json` routes at all: Chrome's and
+ * Edge's built-in remote debugging (`chrome://inspect/#remote-debugging`) answers only the websocket.
+ */
+export function isCdpWebSocketUrl(cdpUrl: string): boolean {
+	return /^wss?:\/\//i.test(cdpUrl);
+}
+
 /** The pages of the CDP browser at `cdpUrl` (its HTTP discovery endpoint, the relay's included) `target` can adopt. */
 export async function listCdpTargets(cdpUrl: string, signal?: AbortSignal): Promise<CdpTarget[]> {
 	return (await listCdpTargetEntries(cdpUrl, signal)).map(entry => entry.target);

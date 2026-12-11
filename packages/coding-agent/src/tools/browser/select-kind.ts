@@ -3,7 +3,7 @@ import type { ToolSession } from "../registry";
 import { resolveToCwd } from "../path-utils";
 import { ToolError } from "../tool-errors";
 import type { BrowserParams } from "./actions";
-import { normalizeAppArgs } from "./attach";
+import { isCdpWebSocketUrl, normalizeAppArgs } from "./attach";
 import { resolveCmuxKind } from "./cmux/rpc";
 import type { BrowserKind, PuppeteerBrowserKind } from "./registry";
 import { isRelayOnly, resolveRelayEndpoint, selectRelayKind } from "./relay/kind";
@@ -20,6 +20,8 @@ import {
 	cfgBrowserTern,
 	cfgBrowserWebKit,
 	cfgBrowserWebKitPath,
+	cfgOperatorBrowserCloudProfile,
+	cfgOperatorBrowserProvider,
 } from "./settings";
 
 /** Browsers `app` names by keyword; any other `app` is a CDP endpoint URL or an executable path. */
@@ -35,8 +37,8 @@ export function configuredRelayUrl(session: ToolSession, env: Record<string, str
 
 /**
  * The browser an open drives, by precedence: an explicit `app` (executable path, CDP URL, or a
- * keyword; `tern`/`webkit` throw when unavailable), the relay, `browser.cdpUrl`, Tern (`target`
- * adopts a block over the `browser.tern` setting; `headed` does not opt out), a cmux surface, then
+ * keyword; `tern`/`webkit` throw when unavailable), the relay, a cloud vendor (`browser.provider`), `browser.cdpUrl`,
+ * Tern (`target` adopts a block over the `browser.tern` setting; `headed` does not opt out), a cmux surface, then
  * {@link ownBrowserKind}. `app: "auto"` skips the relay. Tern and cmux are automatic only while no
  * other omp owns the terminal, and no user surface is automatic for a subagent.
  * `PI_BROWSER_RELAY=only` (side-panel sessions) sends every open to the relay and rejects any other `app`.
@@ -105,6 +107,14 @@ export function selectBrowserKind(
 		const relayKind = selectRelayKind({ settingEnabled: cfgBrowserRelay.get(session.settings), url: relayUrl }, env);
 		if (relayKind) return relayKind;
 	}
+	// A cloud vendor is as deliberate a choice as the relay, and outranks the standing cdpUrl fallback; subagents use
+	// it too, since it is not a surface in anyone's terminal. Only the operator's settings choose it: it bills their
+	// key and keeps their logins, so a project layer naming a vendor or profile is ignored.
+	const provider = cfgOperatorBrowserProvider.get(session.settings);
+	if (provider !== "local") {
+		const profile = cfgOperatorBrowserCloudProfile.get(session.settings)?.trim() || undefined;
+		return { kind: "cloud", provider, profile };
+	}
 	const configuredCdpUrl = cfgBrowserCdpUrl.get(session.settings)?.trim();
 	if (configuredCdpUrl) return { kind: "connected", cdpUrl: configuredCdpUrl.replace(/\/+$/, "") };
 	// Tern and cmux show the tab beside the omp drawn in that terminal. An omp started from that
@@ -136,8 +146,14 @@ export async function resolveBrowserKind(
 	const kind = selectBrowserKind(params, session, env);
 	if (kind.kind === "relay") return resolveRelayEndpoint(kind);
 	// A running relay's URL as `app` drives that relay (one runs per Chrome profile with the
-	// extension), not a bare CDP attach; PI_BROWSER_RELAY=0 leaves it a browser to attach to.
-	if (kind.kind === "connected" && params.app !== undefined && URL_SCHEME.test(params.app)) {
+	// extension), not a bare CDP attach; PI_BROWSER_RELAY=0 leaves it a browser to attach to. A browser websocket
+	// (`ws://…/devtools/browser/<id>`) names a browser to attach to, never a relay.
+	if (
+		kind.kind === "connected" &&
+		params.app !== undefined &&
+		URL_SCHEME.test(params.app) &&
+		!isCdpWebSocketUrl(kind.cdpUrl)
+	) {
 		// The endpoint as discovery spells it, so `localhost:<port>` names the same browser as `targets()` and `relay`.
 		const endpoint = await relayEndpointFor(kind.cdpUrl, cfgBrowserRelayUrl.get(session.settings));
 		const relay = endpoint && selectRelayKind({ settingEnabled: true, url: endpoint }, env);

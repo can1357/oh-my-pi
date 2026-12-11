@@ -39,6 +39,7 @@ import {
 import { stopSharedBrowserIfUnreachable } from "./shared-daemon";
 import {
 	acquireBrowser,
+	cloudEndpointRedactor,
 	type BrowserHandle,
 	type BrowserKindTag,
 	type CmuxBrowserHandle,
@@ -879,7 +880,7 @@ async function acquireTabImpl(
 	const initBudgetMs = opts.timeoutMs + GRACE_MS;
 	let info: ReadyInfo;
 	try {
-		info = await initializeTabWorker(worker, initPayload, initBudgetMs, startedAt);
+		info = await initializeTabWorker(worker, initPayload, initBudgetMs, startedAt, undefined, browser);
 	} catch (error) {
 		// `BuildMessage`-class failures arrive asynchronously via the worker's `error` event,
 		// after `spawnTabWorker`'s synchronous try/catch has already returned. Fall back to
@@ -904,7 +905,7 @@ async function acquireTabImpl(
 		});
 		worker = await spawnInlineWorker();
 		try {
-			info = await initializeTabWorker(worker, initPayload, initBudgetMs, startedAt);
+			info = await initializeTabWorker(worker, initPayload, initBudgetMs, startedAt, undefined, browser);
 		} catch (inlineError) {
 			await worker.terminate().catch(() => undefined);
 			closeAbandonedWorkerPage(browser, worker);
@@ -2231,8 +2232,8 @@ export async function releaseTabsForOwner(ownerId: string, opts: ReleaseTabOptio
  * Conversation end for `persist` tabs (issue #21359). `/new`, `/delete`, `/resume` of
  * another session and `/clear` leave the conversation that opted a tab out of turn settle
  * and idle close; an omp-launched tab must not then pin its host — and WebKit's renderer
- * and network processes — for the rest of the process. Forks and branches continue the
- * conversation and keep the flag. Clears the flag instead of
+ * and network processes, or a cloud vendor's billed session — for the rest of the process.
+ * Forks and branches continue the conversation and keep the flag. Clears the flag instead of
  * closing, so the normal idle sweep reaps the tab once it has no run in flight, and a
  * reuse by the same owner can opt back in. A persist page omp opened in the user's
  * Chrome through the relay is the user's: it is left as it is.
@@ -2242,7 +2243,8 @@ export function demotePersistTabsForOwner(ownerId: string): number {
 	let demoted = 0;
 	for (const tab of tabs.values()) {
 		if (tab.ownerSessionId !== ownerId || tab.persist !== true) continue;
-		if (tab.kindTag !== "headless" && tab.kindTag !== "webkit" && tab.kindTag !== "tern") continue;
+		if (tab.kindTag !== "headless" && tab.kindTag !== "webkit" && tab.kindTag !== "tern" && tab.kindTag !== "cloud")
+			continue;
 		// An adopted Tern block is the user's own PiP: releasing it hands the block back, it is not ours to reap.
 		if (tab.backend === "tern" && tab.ternTab.adopted !== undefined) continue;
 		tab.persist = false;
@@ -2270,13 +2272,14 @@ function isSettleManaged(tab: TabSession): boolean {
  * an adopted user block is released, not closed) and WebKit tabs (never
  * frozen either: the host protocol has no lifecycle op and the page always
  * sees a visible window, so rAF keeps running while idle — idle-close is
- * their only bound; the host process exits with its last tab), minus
- * `persist` opt-outs.
+ * their only bound; the host process exits with its last tab) and cloud tabs
+ * (a vendor bills the session until its last tab closes), minus `persist` opt-outs.
  */
 function isIdleManaged(tab: TabSession): boolean {
 	return (
 		isSettleManaged(tab) ||
-		((tab.backend === "tern" || tab.backend === "webkit") && tab.state === "alive" && !tab.persist)
+		((tab.backend === "tern" || tab.backend === "webkit") && tab.state === "alive" && !tab.persist) ||
+		(tab.backend === "worker" && tab.kindTag === "cloud" && tab.state === "alive" && !tab.persist)
 	);
 }
 
@@ -2621,6 +2624,7 @@ export function frontTabSource(kind: PuppeteerBrowserKind): FrontTabSource | und
 		case "relay":
 			return isLoopbackRelayUrl(kind.cdpUrl) ? "relay" : undefined;
 		case "connected":
+		case "cloud":
 			return undefined;
 	}
 }
@@ -2658,6 +2662,7 @@ async function buildInitPayload(browser: PuppeteerBrowserHandle, opts: AcquireTa
 	} else if (
 		!opts.target &&
 		(browser.kind.kind === "connected" ||
+			browser.kind.kind === "cloud" ||
 			(browser.kind.kind === "spawned" && isChromiumBrowserExecutable(browser.kind.path)))
 	) {
 		// A CDP endpoint is often the user's own browser, and a dedicated Chrome profile can start with no pages:
@@ -3082,7 +3087,10 @@ async function recycleTimedOutWorkerTab(
 	};
 	let worker = await spawnTabWorker();
 	try {
-		return await publish(worker, await initializeTabWorker(worker, payload, timeoutMs, startedAt, opts.signal));
+		return await publish(
+			worker,
+			await initializeTabWorker(worker, payload, timeoutMs, startedAt, opts.signal, tab.browser),
+		);
 	} catch (error) {
 		await worker.terminate().catch(() => undefined);
 		if (opts.signal?.aborted) throw error;
@@ -3096,7 +3104,10 @@ async function recycleTimedOutWorkerTab(
 		}
 		worker = await spawnInlineWorker();
 		try {
-			return await publish(worker, await initializeTabWorker(worker, payload, timeoutMs, startedAt, opts.signal));
+			return await publish(
+				worker,
+				await initializeTabWorker(worker, payload, timeoutMs, startedAt, opts.signal, tab.browser),
+			);
 		} catch (inlineError) {
 			await worker.terminate().catch(() => undefined);
 			const finalError = new ToolError(
@@ -3544,7 +3555,9 @@ async function spawnInlineWorker(): Promise<WorkerHandle> {
  * on microtasks, so a `ready` or `init-failed` emitted right after `setup`
  * (e.g. a fast page-creation failure) could otherwise reach the
  * already-settled setup listener before a phase switch re-listens and be
- * dropped.
+ * dropped. On a cloud `browser` the session's CDP URL (it carries the
+ * session's token) is replaced by the session's name in startup failures and
+ * worker logs: the worker reports the endpoint it failed to reach.
  */
 async function initializeTabWorker(
 	worker: WorkerHandle,
@@ -3552,7 +3565,12 @@ async function initializeTabWorker(
 	timeoutMs: number,
 	deadlineStart: number = performance.now(),
 	signal?: AbortSignal,
+	browser?: BrowserHandle,
 ): Promise<ReadyInfo> {
+	const redact =
+		browser && "cloud" in browser && browser.cloud
+			? cloudEndpointRedactor(browser.cloud, [browser.wsEndpoint, payload.browserWSEndpoint])
+			: undefined;
 	// Derive both phase budgets from the remaining caller budget so a
 	// retried attempt (inline fallback) cannot outlive the caller's timeout.
 	// The floors keep the budgets positive when the remaining time is tiny;
@@ -3579,11 +3597,23 @@ async function initializeTabWorker(
 			setupDone = true;
 			setup.resolve();
 		} else if (msg.type === "ready") ready.resolve(msg.info);
-		else if (msg.type === "init-failed") failStartup(markReportedInitFailure(errorFromPayload(msg.error)));
-		else if (msg.type === "log") logWorkerMessage(msg);
+		else if (msg.type === "init-failed") {
+			const error = errorFromPayload(msg.error);
+			if (redact) {
+				error.message = redact(error.message);
+				if (error.stack) error.stack = redact(error.stack);
+			}
+			failStartup(markReportedInitFailure(error));
+		} else if (msg.type === "log") {
+			logWorkerMessage(
+				redact
+					? { ...msg, msg: redact(msg.msg), meta: msg.meta && JSON.parse(redact(JSON.stringify(msg.meta))) }
+					: msg,
+			);
+		}
 	});
 	const unlistenError = worker.onError(error => {
-		failStartup(new ToolError(`Tab worker failed during startup: ${error.message}`));
+		failStartup(new ToolError(`Tab worker failed during startup: ${redact ? redact(error.message) : error.message}`));
 	});
 	try {
 		worker.send({ type: "init", payload });

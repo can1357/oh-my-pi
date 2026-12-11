@@ -736,6 +736,12 @@ The desktop protocol handler must route the host to the remote machine, percent-
 | `PUPPETEER_PROXY_IGNORE_CERT_ERRORS`   | Boolean-like flag launches Chromium with certificate errors ignored                      |
 | `CMUX_WORKSPACE_ID`, `CMUX_SURFACE_ID` | Target cmux workspace/surface when the browser opens a split                             |
 | `CMUX_RELAY_ID`, `CMUX_RELAY_TOKEN`    | cmux relay identity/auth fallback                                                        |
+| `STEEL_API_KEY`                        | Steel key for `browser.provider: steel` (a stored credential for `steel` wins)           |
+| `BROWSERBASE_API_KEY`                  | Browserbase key for `browser.provider: browserbase`                                      |
+| `BROWSERBASE_PROJECT_ID`               | Browserbase project for sessions and contexts (optional: inferred from the key)          |
+| `KERNEL_API_KEY`                       | Kernel key for `browser.provider: kernel`                                                |
+| `BROWSER_USE_API_KEY`                  | Browser Use key for `browser.provider: browser-use`                                      |
+| `STEEL_BASE_URL`, `BROWSERBASE_BASE_URL`, `KERNEL_BASE_URL`, `BROWSER_USE_BASE_URL` | Cloud browser API endpoint override (a self-hosted Steel, for example) |
 
 ---
 

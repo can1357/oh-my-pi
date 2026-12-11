@@ -4,6 +4,8 @@
 
 ### Added
 
+- Added attaching the browser tool to a `ws://` browser websocket (`app` or `browser.cdpUrl`), as Chrome's and Edge's built-in remote debugging exposes without `/json` routes ([#22065](https://github.com/can1357/oh-my-pi/pull/22065) by [@Xytronix](https://github.com/Xytronix))
+- Added cloud browsers (Steel, Browserbase, Kernel, Browser Use) to the browser tool via `browser.provider`, with saved logins via `browser.cloud.profile` ([#22096](https://github.com/can1357/oh-my-pi/pull/22096) by [@Xytronix](https://github.com/Xytronix))
 - Repeated thinking-only reasoning-extraction refusals can recover without sharing tool output with another model: omp tries configured fallbacks first, then one lower-effort request when available. The next tool round uses the original effort.
 - `/handoff --local` saves a reviewable brief for a fresh session in the same workspace, even if the provider refuses or is offline. It includes the task, tool outcomes and paths named by calls, not assistant reasoning or raw tool output.
 - Turn on `providers.anthropic.dumpRefusals` (Settings → Providers → Privacy → Save Refused Requests) to save each request Claude refuses, with the reply streamed before the refusal, to `~/.omp/logs/http-400-requests/`
