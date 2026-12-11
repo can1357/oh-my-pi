@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [19.5.0] - 2026-12-11
+
 ### Breaking Changes
 
 - Removed `StreamOptions.relocateDemotedReasoning`. When switching to Claude, reasoning from other providers is no longer added to tool results.
