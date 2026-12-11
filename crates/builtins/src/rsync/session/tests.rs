@@ -9,6 +9,7 @@ use std::process::Command;
 use super::*;
 use crate::host::run_util;
 use crate::rsync::Rsync;
+use crate::rsync::checksum;
 
 fn run(argv: &[&str], cwd: &Path) -> (i32, String, String) {
 	let (code, cap) = run_util::<Rsync>(argv, "", cwd);
@@ -391,87 +392,89 @@ fn stats_summary(out: &str) -> (i64, i64) {
 	sent_received(out.lines().find(|l| l.starts_with("sent ")).unwrap())
 }
 
-/// Frame boundaries depend on timing, so repeated copies may differ by a few
-/// whole multiplex headers. Tree comparisons check the payload; the connection
-/// accounting tests below check counters even when they are wrong by a header.
+/// Each --stats snapshot excludes just setup and the final goodbye exchange,
+/// regardless of how scheduling divides the transfer into multiplex frames.
 #[test]
-fn local_copy_byte_totals_differ_only_by_frame_headers() {
-	let dir = tempfile::tempdir().unwrap();
-	let src = dir.path().join("src");
-	make_totals_tree(&src);
-	let mut totals = Vec::new();
-	for copy in 0..5 {
-		let dest = format!("d{copy}/");
-		let (code, out, err) = run(&["-a", "--stats", "src/", &dest], dir.path());
-		assert_eq!((code, err.as_str()), (0, ""), "{out}");
-		assert_same_tree(&src, &dir.path().join(&dest));
-		totals.push(stats_summary(&out));
-	}
-	assert_eq!(header_differences(&totals), Ok(()));
+fn local_copy_stats_match_duplex_bytes() {
+	assert_local_totals(true);
 }
 
-const HEADER_BYTES: i64 = 4;
-
-/// Measured headroom in whole 4-byte multiplex headers, not a protocol guarantee.
-const MAX_HEADER_DIFFERENCE: i64 = 4;
-
-/// Compares each copy with the first, independently in each direction.
-fn header_differences(totals: &[(i64, i64)]) -> Result<(), String> {
-	let Some((first, rest)) = totals.split_first() else {
-		return Err("no copy".to_owned());
+/// setup_protocol exchanges a 4-byte version in each direction, two-byte
+/// compatibility flags (the client advertises v and u), a checksum vstring
+/// each way, and the server's 4-byte seed. start_in/start_out then enable
+/// counting. The test host has no environment overrides; -a does not compress.
+fn local_handshake_bytes() -> (i64, i64) {
+	let checksum_bytes = |server| {
+		let names = checksum::checksum_list(None, server);
+		let len = names.iter().map(|name| name.len()).sum::<usize>() + names.len() - 1;
+		i64::try_from(len + if len < 0x80 { 1 } else { 2 }).unwrap()
 	};
-	for (copy, total) in rest.iter().enumerate() {
-		for (way, diff) in [("sent", total.0 - first.0), ("received", total.1 - first.1)] {
-			if diff % HEADER_BYTES != 0 || diff.abs() > HEADER_BYTES * MAX_HEADER_DIFFERENCE {
-				return Err(format!(
-					"copy {} {way} {diff:+} bytes against copy 0, not a whole number of at most \
-					 {MAX_HEADER_DIFFERENCE} frame headers: {totals:?}",
-					copy + 1
-				));
-			}
-		}
-	}
-	Ok(())
+	(4 + checksum_bytes(false), 4 + 2 + checksum_bytes(true) + 4)
 }
 
-#[test]
-fn header_difference_check_accepts_only_a_few_whole_headers() {
-	assert!(header_differences(&[]).is_err(), "no copies");
-	assert_eq!(header_differences(&[(803_108, 467), (803_116, 471), (803_108, 467)]), Ok(()));
-	assert_eq!(header_differences(&[(803_116, 471), (803_108, 467)]), Ok(()));
-	assert_eq!(header_differences(&[(803_214, 467), (803_210, 467)]), Ok(()));
-	assert!(header_differences(&[(803_108, 467), (803_109, 467)]).is_err(), "one payload byte");
-	assert!(header_differences(&[(803_108, 467), (803_108, 470)]).is_err(), "three bytes");
-	assert!(header_differences(&[(803_108, 467), (803_128, 467)]).is_err(), "five headers");
-}
-
-type Counted = ((i64, i64), (i64, i64));
-
-/// Counts both directions of five pushes independently of the client's log totals.
+/// The reference's flags and checksum list depend on its build. Read only the
+/// setup fields, never a report or a multiplex frame, to locate start_in/out.
 #[cfg(unix)]
-fn counted_pushes(rsync: &Path) -> Vec<Counted> {
+fn push_handshake_bytes(up: &Path, down: &Path) -> (i64, i64) {
+	use std::io::Seek;
+	use crate::rsync::consts::{CF_VARINT_FLIST_FLAGS, MAX_PROTOCOL_VERSION};
+
+	let mut client = fs::File::open(up).unwrap();
+	let mut server = fs::File::open(down).unwrap();
+	assert_eq!(client.read_int().unwrap(), 33);
+	let version = server.read_int().unwrap();
+	assert!((30..=MAX_PROTOCOL_VERSION as i32).contains(&version), "reference protocol {version}");
+	let compat = server.read_varint().unwrap() as u32;
+	if compat & CF_VARINT_FLIST_FLAGS != 0 {
+		client.read_vstring(256, RERR_UNSUPPORTED, ("compat.c", 406)).unwrap();
+		server.read_vstring(256, RERR_UNSUPPORTED, ("compat.c", 406)).unwrap();
+	}
+	server.read_int().unwrap(); // checksum seed
+	(
+		i64::try_from(client.stream_position().unwrap()).unwrap(),
+		i64::try_from(server.stream_position().unwrap()).unwrap(),
+	)
+}
+
+/// Checks five pushes against captured connection bytes, not another copy's log.
+#[cfg(unix)]
+fn assert_push_totals(rsync: &Path) {
 	use std::os::unix::fs::PermissionsExt;
 
 	let dir = tempfile::tempdir().unwrap();
 	let src = dir.path().join("src");
 	make_totals_tree(&src);
-	let push = |copy: usize| {
+	// Five copies expose alternating reporting errors as well as constant bias.
+	for copy in 0..5 {
 		let up = dir.path().join(format!("up{copy}"));
 		let down = dir.path().join(format!("down{copy}"));
 		let rsh = dir.path().join(format!("rsh{copy}"));
 		// The input tee must outlive the shell: the client waits for the shell
 		// before closing its input. The marker lets us wait for that tee later.
+		// Its stderr goes to a file so it cannot keep the shell's stderr open.
+		// A separate output FIFO lets POSIX sh retain the reference's status
+		// while also waiting for and checking the output tee.
 		let fifo = dir.path().join(format!("f{copy}"));
+		let output_fifo = dir.path().join(format!("f{copy}.out"));
 		let done = dir.path().join(format!("up{copy}.done"));
+		let failed = dir.path().join(format!("up{copy}.failed"));
+		let input_err = dir.path().join(format!("up{copy}.err"));
 		fs::write(
 			&rsh,
 			format!(
-				"#!/bin/sh\nshift\nmkfifo '{fifo}'\nexec 4<&0\n{{ tee -a '{up}' > '{fifo}'; : > \
-				 '{done}'; }} <&4 >/dev/null 2>&1 &\n/bin/sh -c \"$*\" < '{fifo}' 4<&- | tee -a \
-				 '{down}' 4<&-\n",
+				"#!/bin/sh\nshift\nmkfifo '{fifo}' '{output_fifo}' || exit $?\nexec 4<&0\n\
+				 {{ if tee -a '{up}' > '{fifo}'; then : > '{done}'; else : > '{failed}'; fi; }} \
+				 <&4 >/dev/null 2>'{input_err}' &\n\
+				 tee -a '{down}' < '{output_fifo}' 4<&- &\noutput=$!\n\
+				 /bin/sh -c \"$*\" < '{fifo}' > '{output_fifo}' 4<&-\nstatus=$?\n\
+				 wait \"$output\"\noutput_status=$?\n\
+				 [ \"$status\" -eq 0 ] || exit \"$status\"\nexit \"$output_status\"\n",
 				fifo = fifo.display(),
+				output_fifo = output_fifo.display(),
 				up = up.display(),
 				done = done.display(),
+				failed = failed.display(),
+				input_err = input_err.display(),
 				down = down.display(),
 			),
 		)
@@ -487,82 +490,85 @@ fn counted_pushes(rsync: &Path) -> Vec<Counted> {
 		let start = Instant::now();
 		while !done.exists() {
 			assert!(
+				!failed.exists(),
+				"copy {copy}: input capture failed: {}",
+				fs::read_to_string(&input_err).unwrap()
+			);
+			assert!(
 				start.elapsed() < Duration::from_secs(10),
 				"copy {copy}: the client never closed its end"
 			);
 			thread::sleep(Duration::from_millis(5));
 		}
-		let totals = log_exit_line(&fs::read_to_string(dir.path().join(format!("c{copy}.log"))).unwrap());
+		let (sent, received) = log_exit_line(&fs::read_to_string(dir.path().join(format!("c{copy}.log"))).unwrap());
 		let bytes = |path: &Path| i64::try_from(fs::metadata(path).unwrap().len()).unwrap();
-		(totals, (bytes(&up), bytes(&down)))
-	};
-	(0..5).map(push).collect()
-}
-
-/// Connection bytes less the client's report, independently in each direction.
-fn uncounted(((sent, received), (up, down)): &Counted) -> (i64, i64) {
-	(up - sent, down - received)
-}
-
-fn assert_same_uncounted(what: &str, copies: &[Counted]) {
-	let first = uncounted(&copies[0]);
-	for (copy, counted) in copies.iter().enumerate() {
 		assert_eq!(
-			uncounted(counted),
-			first,
-			"{what} copy {copy}: connection bytes less the client's totals: {copies:?}"
+			(bytes(&up) - sent, bytes(&down) - received),
+			push_handshake_bytes(&up, &down),
+			"push copy {copy}: connection bytes less the client's log totals"
 		);
 	}
 }
 
-/// Exact residuals catch counter errors of even one whole frame header.
+/// Live log totals must count every byte after setup, even whole frame headers.
 #[cfg(unix)]
 #[test]
 fn a_pushs_totals_move_with_the_bytes_on_the_connection() {
 	let Some(rsync) = reference() else { return };
-	let pushes = counted_pushes(&rsync);
-	assert_same_uncounted("push", &pushes);
+	assert_push_totals(&rsync);
 }
 
-/// Checks local-only counter faults and summary-snapshot faults separately from
-/// the remote push. Summary and live-counter reports each need stable residuals.
+/// Checks the local live-counter path independently of the --stats snapshot.
 #[test]
-fn a_local_copys_totals_move_with_the_bytes_on_its_duplex() {
+fn local_copy_log_totals_match_duplex_bytes() {
+	assert_local_totals(false);
+}
+
+fn assert_local_totals(stats: bool) {
 	let mut capture = transport::duplex_bytes::record();
 	let dir = tempfile::tempdir().unwrap();
 	let src = dir.path().join("src");
 	make_totals_tree(&src);
-	for (stats, prefix) in [(true, "s"), (false, "l")] {
-		let report = if stats { "--stats" } else { "--log-file" };
-		let mut copies: Vec<Counted> = Vec::new();
-		for copy in 0..5 {
-			let log;
-			let flag = if stats {
-				report
-			} else {
-				log = format!("--log-file={prefix}{copy}.log");
-				log.as_str()
-			};
-			let dest = format!("{prefix}{copy}/");
-			let (code, out, err) = run(&["-a", flag, "src/", &dest], dir.path());
-			assert_eq!((code, err.as_str()), (0, ""), "{report} copy {copy}: {out}");
-			assert_same_tree(&src, &dir.path().join(&dest));
-			let pairs = capture.take();
-			let [(to_server, to_client)] = pairs[..] else {
-				panic!(
-					"{report} copy {copy}: not one in-process duplex made on this thread: {pairs:?}"
-				);
-			};
-			let totals = if stats {
-				stats_summary(&out)
-			} else {
-				log_exit_line(
-					&fs::read_to_string(dir.path().join(format!("{prefix}{copy}.log"))).unwrap(),
-				)
-			};
-			copies.push((totals, (i64::try_from(to_server).unwrap(), i64::try_from(to_client).unwrap())));
-		}
-		assert_same_uncounted(report, &copies);
+	let report = if stats { "--stats" } else { "--log-file" };
+	let mut excluded = local_handshake_bytes();
+	if stats {
+		// handle_stats precedes sender_goodbye: a 4-byte MSG_DATA header and
+		// one-byte NDX_DONE go each way. The receiver also sends a 4-byte
+		// MSG_BLOCK_STATS header with an 8-byte block count (protocol 33).
+		let goodbye_bytes = 4 + 1;
+		let block_stats_bytes = 4 + 8;
+		excluded.0 += goodbye_bytes;
+		excluded.1 += block_stats_bytes + goodbye_bytes;
+	}
+	// Five copies expose alternating reporting errors as well as constant bias.
+	for copy in 0..5 {
+		let log;
+		let flag = if stats {
+			report
+		} else {
+			log = format!("--log-file=c{copy}.log");
+			log.as_str()
+		};
+		let dest = format!("d{copy}/");
+		let (code, out, err) = run(&["-a", flag, "src/", &dest], dir.path());
+		assert_eq!((code, err.as_str()), (0, ""), "{report} copy {copy}: {out}");
+		assert_same_tree(&src, &dir.path().join(&dest));
+		let pairs = capture.take();
+		let [(to_server, to_client)] = pairs[..] else {
+			panic!(
+				"{report} copy {copy}: not one in-process duplex made on this thread: {pairs:?}"
+			);
+		};
+		let (sent, received) = if stats {
+			stats_summary(&out)
+		} else {
+			log_exit_line(&fs::read_to_string(dir.path().join(format!("c{copy}.log"))).unwrap())
+		};
+		assert_eq!(
+			(i64::try_from(to_server).unwrap() - sent, i64::try_from(to_client).unwrap() - received),
+			excluded,
+			"{report} copy {copy}: duplex bytes less the client's totals"
+		);
 	}
 }
 
