@@ -508,8 +508,10 @@ export function billingVariantPlain(wireModel: string): string | undefined {
 /**
  * Strips a declared frontier-fold trailing marker (`:tee`, `-tee`, `-maas`)
  * from a wire identifier, returning the id of the model it serves, so the
- * frontier chart plots that route as the model. Reference-only markers outside
- * that set (`-search`) name a distinct model and stay on their own point.
+ * frontier chart plots that route as the model. The route is separately
+ * priced, so a reference found by stripping it lends no cost. Reference-only
+ * markers outside that set (`-search`) name a distinct model and stay on their
+ * own point.
  */
 export function frontierMarkerPlain(wireModel: string): string | undefined {
 	const lower = wireModel.toLowerCase();

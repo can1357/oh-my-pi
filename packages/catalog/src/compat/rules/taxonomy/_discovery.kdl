@@ -49,8 +49,11 @@ discovery {
 	// environment as a separately priced catalog entry, and Vertex AI names
 	// its managed open-model endpoints `<model>-maas`.
 	reference-only-trailing-marker "search" "tee" "maas"
-	// The reference-only markers whose route the frontier chart folds into the
-	// model it serves. `search` stays out: `sonar-pro-search` keeps its own point.
+	// The reference-only markers naming a separately priced serving route of
+	// the model it serves: the frontier chart folds the route into that model,
+	// and custom-model cost fallback never borrows a price across one.
+	// `search` stays out: `sonar-pro-search` keeps its own point and a proxied
+	// `-search` id still inherits upstream pricing.
 	frontier-fold-trailing-marker "tee" "maas"
 	// Vendor-lineage tokens anchoring generator-side canonical-family
 	// extraction and attached-version separator insertion (`gpt5` -> `gpt-5`).
