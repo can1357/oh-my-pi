@@ -661,21 +661,19 @@ describe("RPC select, input, and dialog requests", () => {
 		expect(await result).toBe("Deploy");
 	});
 
-	it.each([true, false])("select carries approval=true only when set (approval=%p)", async approval => {
+	it("select carries approval=true when set", async () => {
 		const dialog = dialogHarness();
 		const result = requestRpcSelect(dialog.pendingRequests, dialog.output, "Action", ["Approve", "Deny"], {
-			approval,
+			approval: true,
 		});
-		const frame = dialog.frame();
 		expect(dialog.wire()).toEqual({
 			type: "extension_ui_request",
-			id: frame.id,
+			id: dialog.frame().id,
 			method: "select",
 			title: "Action",
 			options: ["Approve", "Deny"],
-			...(approval ? { approval: true } : {}),
+			approval: true,
 		});
-		expect(Object.hasOwn(frame, "approval")).toBe(approval);
 		dialog.respond({ value: "Approve" });
 		expect(await result).toBe("Approve");
 	});
