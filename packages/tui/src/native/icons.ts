@@ -19,7 +19,7 @@ const TEXT_FIELDS: Partial<Record<TspKind, readonly string[]>> = {
 	text: ["spans"],
 	shimmer: ["spans"],
 	seg: ["spans"],
-	card: ["head"],
+	card: ["head", "meta"],
 	section: ["head"],
 	overlay: ["head"],
 	rule: ["label"],

@@ -13,6 +13,7 @@ import type * as fs from "node:fs";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import { type Accessor, signal, untrack } from "@oh-my-pi/pi-tui";
 import { formatDuration, logger } from "@oh-my-pi/pi-utils";
+import type { TranscriptFileIdentity } from "@oh-my-pi/pi-wire";
 import { legacyTextToRichText, richTextToPlainCopy } from "../../../atoms";
 import type { Settings } from "../../../config/settings";
 import { formatModelString } from "../../../config/model-resolver";
@@ -27,11 +28,18 @@ import { type TurnUsageSummary, TurnUsageTally } from "../../../modes/view-model
 import { imageContent, type SessionMessageEntryLike, textContent } from "../../../session/transcript/transcript-entry";
 import { resolveEditToolMode } from "../../../utils/edit-mode";
 import { fileChangeCalls } from "../../../session/transcript/file-change-calls";
+import { jobFrameResult, type JobResultData, jobResultOf } from "../../../session/transcript/tool-execution";
 import { fileChangeToolCall, ToolCall, type ToolCallOptions, type ToolCallResult } from "../../transcript/tool-block";
 import type { LineValue } from "./common";
 import { getKeybindings } from "../../../config/keybindings/keybindings";
+import { sendOperatorMessage } from "../../../registry/agent-chat";
 
 export type ViewerAgentStatus = "running" | "idle" | "parked" | "aborted";
+
+/** An entry the viewer replays: a message, or the last frame of a backgrounded call's job ({@link jobResultOf}). */
+type ViewerEntry =
+	| SessionMessageEntryLike
+	| { readonly type: "jobResult"; readonly at: number; readonly data: JobResultData };
 
 /** The registry entry the viewer reads. */
 export interface ViewerAgentRef {
@@ -224,6 +232,8 @@ export class AgentTranscriptViewerModel {
 	#remoteBytes = 0;
 	#remoteInFlight = false;
 	#remoteToken = 0;
+	/** The host file of the last remote read, sent back with the next one. */
+	#remoteFile: TranscriptFileIdentity | undefined;
 
 	#local: LocalState | undefined;
 	#localUnavailable = "";
@@ -448,8 +458,10 @@ export class AgentTranscriptViewerModel {
 		const from = this.#remoteBytes;
 		const token = ++this.#remoteToken;
 		this.#remoteInFlight = true;
+		// `from` is 0 or the end of a whole record parsed: the host starts the viewer over when a rewrite moved it,
+		// or replaced the file `#remoteFile` names.
 		remote
-			.readTranscript(this.deps.agentId, from)
+			.readTranscript(this.deps.agentId, from, { atRecordStart: true, file: this.#remoteFile })
 			.then(result => {
 				if (token !== this.#remoteToken || this.#disposed) return;
 				this.#remoteInFlight = false;
@@ -469,8 +481,9 @@ export class AgentTranscriptViewerModel {
 					return;
 				}
 				if (result.newSize < from) {
-					// The host's transcript rotated: start over.
+					// The host's transcript rotated or was rewritten: start over.
 					this.#remoteBytes = 0;
+					this.#remoteFile = undefined;
 					this.remoteError = "";
 					this.hasRemoteData = false;
 					this.model = undefined;
@@ -483,6 +496,7 @@ export class AgentTranscriptViewerModel {
 				this.hasRemoteData = true;
 				const { complete } = splitComplete(result.text);
 				this.#remoteBytes = from + Buffer.byteLength(complete, "utf-8");
+				this.#remoteFile = result.file;
 				const parsed = complete ? this.#messages(this.deps.transcript.parseEntries(complete)) : [];
 				if (parsed.length > 0) this.#append(parsed);
 				else this.touch();
@@ -493,28 +507,52 @@ export class AgentTranscriptViewerModel {
 			});
 	}
 
-	/** Message entries, noting the model (the first reply's, a model change's). */
-	#messages(entries: readonly AgentTranscriptEntry[]): SessionMessageEntryLike[] {
-		const messages: SessionMessageEntryLike[] = [];
+	/** Message entries and recorded job frames, noting the model (the first reply's, a model change's). */
+	#messages(entries: readonly AgentTranscriptEntry[]): ViewerEntry[] {
+		const messages: ViewerEntry[] = [];
 		for (const entry of entries) {
 			if (entry.type === "message") {
 				messages.push(entry);
 				if (!this.model && entry.message.role === "assistant") this.model = entry.message.model;
 			} else if (entry.type === "model_change") this.model = entry.model;
+			else {
+				const data = jobResultOf(entry);
+				if (data) messages.push({ type: "jobResult", at: Date.parse(entry.timestamp), data });
+			}
 		}
 		return messages;
 	}
 
-	#rebuild(entries: readonly SessionMessageEntryLike[]): void {
+	/** The cards of the files call `toolCallId` changed, listed in `details.changes`, onto `added`. */
+	#addFileChanges(added: ViewerBlock[], toolCallId: string, toolName: string, details: unknown, at: number): void {
+		for (const change of fileChangeCalls(toolCallId, toolName, details)) {
+			const card = fileChangeToolCall(change, at, this.deps.obfuscator);
+			card.setExpanded(untrack(this.expanded));
+			this.#tools.set(change.id, card);
+			added.push({ kind: "tool", id: change.id, call: card });
+		}
+	}
+
+	#rebuild(entries: readonly ViewerEntry[]): void {
 		this.#retireCalls();
 		this.#tally.reset();
 		this.#turnStartedAt = undefined;
 		this.#append(entries);
 	}
 
-	#append(entries: readonly SessionMessageEntryLike[]): void {
+	#append(entries: readonly ViewerEntry[]): void {
 		const added: ViewerBlock[] = [];
 		for (const entry of entries) {
+			if (entry.type === "jobResult") {
+				// The job's last frame supersedes the call's "running" result; its files follow from when it settled.
+				const { toolCallId, toolName, result: frame } = entry.data;
+				const call = this.#tools.get(toolCallId);
+				if (!call) continue;
+				const { result, partial } = jobFrameResult(frame);
+				call.updateResult(result, partial, entry.at);
+				this.#addFileChanges(added, toolCallId, toolName, frame.details, entry.at);
+				continue;
+			}
 			const message = entry.message;
 			switch (message.role) {
 				case "user":
@@ -589,12 +627,7 @@ export class AgentTranscriptViewerModel {
 						false,
 					);
 					call.seal();
-					for (const change of fileChangeCalls(message.toolCallId, message.toolName, message.details)) {
-						const card = fileChangeToolCall(change, message.timestamp, this.deps.obfuscator);
-						card.setExpanded(untrack(this.expanded));
-						this.#tools.set(change.id, card);
-						added.push({ kind: "tool", id: change.id, call: card });
-					}
+					this.#addFileChanges(added, message.toolCallId, message.toolName, message.details, message.timestamp);
 					break;
 				}
 				case "compactionSummary":
@@ -648,9 +681,8 @@ export class AgentTranscriptViewerModel {
 		if (!lifecycle) return;
 		void (async () => {
 			try {
-				// Revives a parked agent; steers a live one mid-turn.
-				const session = await lifecycle().ensureLive(id);
-				await session.prompt(text, { streamingBehavior: "steer" });
+				// Revives a parked agent; steers a live one mid-turn; an extension's agent gets it through its receiver.
+				await sendOperatorMessage(id, text, { lifecycle: lifecycle() });
 			} catch (error) {
 				this.notice = error instanceof Error ? error.message : String(error);
 			}

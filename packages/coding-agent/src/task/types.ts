@@ -291,6 +291,11 @@ export interface AgentDefinition {
 	systemPrompt: string;
 	tools?: string[];
 	spawns?: string[] | "*";
+	/**
+	 * MCP servers (names as configured) whose tools, instructions and resources spawned sessions see,
+	 * narrowed by the spawner's own. Absent = every server the spawner sees; empty = none.
+	 */
+	mcp?: string[];
 	model?: string[];
 	thinkingLevel?: ConfiguredThinkingLevel;
 	/** Service tier the user tagged on a model mention (`^model:fast`); outranks `task.agentServiceTierOverrides`. */

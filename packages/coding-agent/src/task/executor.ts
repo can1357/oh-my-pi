@@ -15,6 +15,7 @@ import type { Api, AssistantMessageEvent, Model, ServiceTierByFamily, ToolCall, 
 import { SERVICE_TIER_FAMILIES } from "@oh-my-pi/pi-ai/types";
 import { isCursorExecResolved } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { flattenLine } from "@oh-my-pi/pi-tui/text/sanitize";
+import { isShellTrace, type ShellTrace, type TspTapeCommand } from "@oh-my-pi/pi-wire";
 import {
 	isRecord,
 	logger,
@@ -38,6 +39,7 @@ import { formatModelSelectorValue } from "../config/model-selector";
 import { previewLine, shortenToolArgumentPaths, TRUNCATE_LENGTHS } from "../utils/render-utils";
 import { replaceTabs, truncateToWidth } from "../utils/text-width";
 import { diffStats, type EditMode, getEditInputPaths } from "../tools/details/edit";
+import { sameCommands, traceCommands } from "../tools/shell-commands";
 import {
 	formatModelStringWithRouting,
 	resolveAgentAdvisorRolePattern,
@@ -56,6 +58,7 @@ import {
 	type ServiceTierInheritSettingValue,
 } from "../config/service-tier";
 import type { CompactionThresholdPair } from "../config/compaction-threshold";
+import type { CacheRetentionSettingValue } from "../config/cache-retention";
 import { type OAuthAccountPools, validateAgentAccountPools } from "../config/account-pools";
 import { type OverlayLayers, Settings } from "../config/settings";
 
@@ -66,10 +69,13 @@ import { buildSkillPromptMessage, filterSkillsByAllowlist, type Skill } from "..
 import type { HindsightSessionStateApi } from "../hindsight/state";
 import type { LocalProtocolOptions } from "../internal-urls";
 import { IrcBus } from "../irc/bus";
+import { parseAgentMcp } from "../discovery/helpers";
 import type { MCPManagerApi, MCPToolGrant, MCPToolScope } from "../mcp/manager";
+import { intersectMCPServers, scopeMCPManager, unscopeMCPManager } from "../mcp/server-scope";
 import type { MnemopiSessionStateApi } from "../mnemopi/state";
 import { initializeExtensions } from "../modes/runtime-init";
 import subagentAsyncPendingTemplate from "../prompts/system/subagent-async-pending.md" with { type: "text" };
+import subagentJobsBlockTemplate from "../prompts/system/subagent-jobs-block.md" with { type: "text" };
 import subagentSystemPromptTemplate from "../prompts/system/subagent-system-prompt.md" with { type: "text" };
 import submitReminderTemplate from "../prompts/system/subagent-yield-reminder.md" with { type: "text" };
 import {
@@ -95,7 +101,7 @@ import {
 	type PromptOptions,
 } from "../session/agent-session";
 import { isLocalAgentSession } from "../session/agent-session-handle";
-import type { AgentSessionDisposeOptions } from "../session/agent-session-types";
+import type { AgentSessionDisposeOptions, HandedOffJob } from "../session/agent-session-types";
 import { type ArtifactManagerApi, writeArtifact } from "../session/artifacts";
 import { ASYNC_RESULT_MESSAGE_TYPE } from "../session/async-job-delivery";
 import type { AuthStorage } from "../session/auth-storage";
@@ -105,6 +111,7 @@ import { SKILL_PROMPT_MESSAGE_TYPE, usageContextTokens } from "../session/messag
 import type { CompletionJournal } from "../session/model-usage-journal";
 import { canArmPrewalkHandoff } from "../session/prewalk";
 import { hasConversationalHistory, SessionManager } from "../session/session-manager";
+import type { SessionStorage } from "../session/session-storage";
 import { truncateTail } from "../tools/streaming-output";
 import {
 	AUTO_THINKING,
@@ -170,22 +177,27 @@ import { assertPerCallModelApproved, PerCallModelError, type PerCallModelGrants 
 import { assembleYieldResult } from "./yield-sections";
 import {
 	cfgTaskPrewalk,
+	cfgTaskAgentMcp,
 	cfgTaskAgentPrewalk,
 	cfgTaskAgentPrewalkAuto,
 	cfgTaskSoftRequestBudgetNotice,
 	cfgTaskSoftRequestBudget,
 	cfgTaskAgentSoftRequestBudget,
 	cfgTaskAgentIdleTtlMs,
+	cfgTaskMaxIdleAgents,
 	cfgTaskMaxRuntimeMs,
 	cfgTaskMaxRecursionDepth,
 	cfgTaskAgentAdvisor,
 	cfgTaskAgentAccountPools,
 	cfgTaskEnableLsp,
+	cfgTaskPendingJobs,
+	type TaskPendingJobs,
 	taskEffortCeiling,
 } from "./settings";
 import {
 	cfgTierSubagent,
 	cfgTiers,
+	cfgProvidersCacheRetention,
 	cfgRetryFallbackChains,
 	cfgDefaultThinkingLevel,
 	cfgPrewalkAutoTarget,
@@ -477,6 +489,8 @@ export function collectIrcPeerRoster(
 
 /** Options for subagent execution */
 export interface ExecutorOptions {
+	backgroundLifecycle?: CreateAgentSessionOptions["backgroundLifecycle"];
+	timedPromotion?: boolean;
 	cwd: string;
 	/** Cost gate of the parent session tree; the subagent's requests count toward it. */
 	costGate?: CostGateApi;
@@ -615,6 +629,8 @@ export interface ExecutorOptions {
 	invokedAt?: number;
 	acquiredAt?: number;
 	sessionFile?: string | null;
+	/** Parent backend for the child's transcript, if the caller has a persisted session. */
+	sessionStorage?: SessionStorage;
 	persistArtifacts?: boolean;
 	artifactsDir?: string;
 	eventBus?: EventBus;
@@ -648,6 +664,8 @@ export interface ExecutorOptions {
 	mcpManager?: MCPManagerApi;
 	/** The spawning session's view of {@link mcpManager}; the child's view starts from it. */
 	mcpToolScope?: MCPToolScope;
+	/** MCP servers the spawning session is limited to (absent = every server); the child's `mcp:` narrows it further. */
+	mcpServers?: readonly string[];
 	/** User-authorized model agents available to this child and its descendants. */
 	inheritedSessionAgents?: CreateAgentSessionOptions["inheritedSessionAgents"];
 	/** Secret tokens the spawning session has authorized for this child. */
@@ -673,6 +691,8 @@ export interface ExecutorOptions {
 	serviceTierOverride?: ServiceTierInheritSettingValue;
 	/** Exact-name `task.agentCompactionThresholdOverrides` pair selected by dispatch. */
 	compactionThresholdOverride?: CompactionThresholdPair;
+	/** Exact-name `task.agentCacheRetentionOverrides` entry selected by dispatch. */
+	cacheRetentionOverride?: CacheRetentionSettingValue;
 	/** Exact-name `task.agentAccountPools` entry selected by dispatch; see `CreateAgentSessionOptions.oauthAccountPools`. */
 	oauthAccountPools?: OAuthAccountPools;
 	/** Override local:// protocol options so subagent shares parent's local:// root */
@@ -795,6 +815,13 @@ export interface FinalizeSubprocessOutputArgs {
 	outputSchema: unknown;
 	outputSchemaMode?: StructuredSubagentSchemaMode;
 	outputSchemaSource?: StructuredSubagentSchemaSource;
+	/**
+	 * Nothing drove the turn to a result: it is an undriven turn of a kept-alive subagent (an IRC wake or a
+	 * focused-session prompt; see {@link attachIrcWakeTurnMonitor}), and no yield reminders ran. When it does not
+	 * yield, its output is a reply and stands as it is: neither an empty final message nor a missing yield fails it,
+	 * so its status agrees with its delivery, which fails such a turn only on an error, an abort or a finalize throw.
+	 */
+	undriven?: boolean;
 }
 
 interface FinalizeSubprocessOutputResult {
@@ -848,7 +875,7 @@ function buildSchemaViolationOutcome(
 
 export function finalizeSubprocessOutput(args: FinalizeSubprocessOutputArgs): FinalizeSubprocessOutputResult {
 	let { rawOutput, exitCode, stderr } = args;
-	const { yieldItems, doneAborted, signalAborted, outputSchema } = args;
+	const { yieldItems, doneAborted, signalAborted, outputSchema, undriven } = args;
 	const mode = args.outputSchemaMode ?? "permissive";
 	const source = args.outputSchemaSource ?? (outputSchema === undefined ? "none" : "session");
 	const includeStructuredOutput = source !== "none";
@@ -942,6 +969,8 @@ export function finalizeSubprocessOutput(args: FinalizeSubprocessOutputArgs): Fi
 				}
 			}
 		}
+	} else if (undriven) {
+		// A reply, not a result (see `undriven` above): the rules below are for a turn that was asked for one.
 	} else if (!usesYield(outputSchema)) {
 		// The final assistant message is the result verbatim; only an empty one fails.
 		if (exitCode === 0 && !rawOutput.trim()) {
@@ -1010,6 +1039,13 @@ function isEditTool(toolName: string): boolean {
 function editResultStats(result: unknown): { added: number; removed: number } | undefined {
 	const details = isRecord(result) ? result.details : undefined;
 	return isRecord(details) && typeof details.diff === "string" && details.diff ? diffStats(details.diff) : undefined;
+}
+
+/** The shell trace a bash call's result or frame carries (`details.trace`), when valid. */
+function resultTrace(result: unknown): ShellTrace | undefined {
+	const details = isRecord(result) ? result.details : undefined;
+	const trace = isRecord(details) ? details.trace : undefined;
+	return isShellTrace(trace) ? trace : undefined;
 }
 
 /** Raw characters a long argument's preview reads first; it reads further only while that cannot fill the row. */
@@ -1364,22 +1400,38 @@ function inheritedSubagentServiceTiers(
 }
 
 /**
- * Compaction thresholds of the root (non-subagent) settings a subagent chain
- * started from. Per-agent `task.agentCompactionThresholdOverrides` entries
- * replace `compaction.threshold*` and switch off `compaction.modelThresholds`
- * only for the agent they name; every other descendant resolves against these
- * root values, not an ancestor's override.
+ * Values of the root (non-subagent) settings a subagent chain started from.
+ * Per-agent entries (`task.agentCompactionThresholdOverrides`,
+ * `task.agentCacheRetentionOverrides`) apply only to the agent they name; every
+ * other descendant resolves against these root values, not an ancestor's override.
  */
-const kRootCompactionThresholds = Symbol("task.rootCompactionThresholds");
+const kChainRoot = Symbol("task.chainRoot");
 
-/** Root compaction thresholds a subagent chain pins (see {@link kRootCompactionThresholds}). */
+/** Root compaction thresholds a subagent chain pins (see {@link kChainRoot}). */
 export interface RootCompactionThresholds extends CompactionThresholdPair {
 	modelThresholdsEnabled: boolean;
 }
 
-/** Settings from {@link createSubagentSettings}, tagged with its chain's root compaction thresholds. */
+/**
+ * The root settings' values for every per-agent override: compaction thresholds and, likewise for a
+ * `task.agentCacheRetentionOverrides` entry, `providers.cacheRetention`. One record, so every path that
+ * moves settings (warm revive, worker placement) carries all of them together.
+ */
+interface SubagentChainRoot {
+	compactionThresholds: RootCompactionThresholds;
+	cacheRetention: CacheRetentionSettingValue;
+}
+
+/** Settings from {@link createSubagentSettings}, tagged with its chain's root values. */
 interface SubagentChainSettings extends Settings {
-	[kRootCompactionThresholds]?: RootCompactionThresholds;
+	[kChainRoot]?: SubagentChainRoot;
+}
+
+/** Settings overrides applying an exact-name prompt-cache retention entry to one subagent. */
+export function cacheRetentionSettings(
+	retention: CacheRetentionSettingValue | undefined,
+): Readonly<Record<string, unknown>> | undefined {
+	return retention === undefined ? undefined : { "providers.cacheRetention": retention };
 }
 
 /**
@@ -1429,11 +1481,16 @@ export function createSubagentSettings(
 	const subagentTiers = resolveSubagentServiceTier(cfgTierSubagent.get(baseSettings), inheritedTiers);
 	// A parent subagent's own per-agent threshold must not leak to its children: descendants
 	// of a subagent pin the root's thresholds. A root parent's children read them through live.
-	const inheritedRootThresholds = baseSettings[kRootCompactionThresholds];
-	const rootThresholds = inheritedRootThresholds ?? {
-		thresholdPercent: cfgCompactionThresholdPercent.get(baseSettings),
-		thresholdTokens: cfgCompactionThresholdTokens.get(baseSettings),
-		modelThresholdsEnabled: cfgCompactionModelThresholdsEnabled.get(baseSettings),
+	// The same holds for a parent subagent's own cache retention entry.
+	const inheritedRoot = baseSettings[kChainRoot];
+	const inheritedRootThresholds = inheritedRoot?.compactionThresholds;
+	const chainRoot: SubagentChainRoot = inheritedRoot ?? {
+		compactionThresholds: {
+			thresholdPercent: cfgCompactionThresholdPercent.get(baseSettings),
+			thresholdTokens: cfgCompactionThresholdTokens.get(baseSettings),
+			modelThresholdsEnabled: cfgCompactionModelThresholdsEnabled.get(baseSettings),
+		},
+		cacheRetention: cfgProvidersCacheRetention.get(baseSettings),
 	};
 	// Every other setting reads through to the parent live; writes on the overlay stay local.
 	const subagentSettings: SubagentChainSettings = baseSettings.overlay(
@@ -1443,6 +1500,7 @@ export function createSubagentSettings(
 				"compaction.thresholdTokens": inheritedRootThresholds.thresholdTokens,
 				"compaction.modelThresholdsEnabled": inheritedRootThresholds.modelThresholdsEnabled,
 			}),
+			...cacheRetentionSettings(inheritedRoot?.cacheRetention),
 			// A subagent's thinking level is chosen at spawn (agent definition, `effort`, or this
 			// snapshot of the parent default); a later parent default edit must not re-steer it.
 			defaultThinkingLevel: cfgDefaultThinkingLevel.get(baseSettings),
@@ -1476,7 +1534,7 @@ export function createSubagentSettings(
 		},
 		{ derived: true },
 	);
-	subagentSettings[kRootCompactionThresholds] = rootThresholds;
+	subagentSettings[kChainRoot] = chainRoot;
 	return subagentSettings;
 }
 
@@ -1548,13 +1606,6 @@ interface SubagentRunMonitor {
 	readonly accumulatedUsage: Usage;
 	hasUsage(): boolean;
 	yieldCalled(): boolean;
-	/**
-	 * Latch or clear the reminder ladder's forced final `yield`. While set, the
-	 * next accepted `yield` is terminal even when it carries incremental
-	 * section labels, so a model pinned to `yield` by `toolChoice` cannot
-	 * satisfy the pin forever without ending the run.
-	 */
-	markFinalYieldForced(forced: boolean): void;
 	/** Epoch ms when the run's terminal `yield` was recorded; undefined while none is latched. */
 	yieldAcceptedAt(): number | undefined;
 	runtimeLimitExceeded(): boolean;
@@ -1727,8 +1778,6 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 	 * run of yield-only turns bypass the budget entirely.
 	 */
 	let budgetCheckDeferred = false;
-	/** True while the reminder ladder's forced final `yield` is outstanding. */
-	let finalYieldForced = false;
 	let yieldInvalidatedByAsync = false;
 	/** Epoch ms the current terminal yield was recorded; cleared when it is invalidated. */
 	let yieldAcceptedAt: number | undefined;
@@ -2207,7 +2256,11 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 			// pinned `toolChoice` to `yield`, an incremental section satisfies
 			// the pin without terminating the run, so re-prompting loops
 			// forever: take the section as the final report it was asked for.
-			yieldCalled = !incremental || finalYieldForced || item?.complete === true || item?.status === "aborted";
+			yieldCalled =
+				!incremental ||
+				(activeSession !== null && activeSession.forcedFinalYield) ||
+				item?.complete === true ||
+				item?.status === "aborted";
 			yieldFailed = item?.status === "aborted";
 			yieldCallPending = false;
 			if (yieldCalled) {
@@ -2228,7 +2281,17 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 	 */
 	const activeTools = new Map<
 		string,
-		{ tool: string; args?: string; argsKey?: string; intent?: string; startMs: number }
+		{
+			tool: string;
+			args?: string;
+			argsKey?: string;
+			intent?: string;
+			startMs: number;
+			/** Epoch ms its shell run started, fixed by the first trace it reported. */
+			runStartMs?: number;
+			/** Programs its shell run started so far. */
+			commands?: TspTapeCommand[];
+		}
 	>();
 	let visibleToolCallId: string | undefined;
 	// Providers that run the tool loop server-side (Cursor) execute tools while
@@ -2324,6 +2387,7 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 				progress.currentToolArgs = preview?.value;
 				progress.currentToolArgsKey = preview?.key;
 				progress.currentToolStartMs = now;
+				progress.currentToolCommands = undefined;
 				const intent = event.intent?.trim() || undefined;
 				// Per call: intent-optional tools (e.g. MCP) start without one, and
 				// `lastIntent` would otherwise label them with the previous call's.
@@ -2358,6 +2422,8 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 				activeTools.delete(event.toolCallId);
 				if (finished) {
 					const changed = !event.isError && isEditTool(event.toolName) ? editResultStats(event.result) : undefined;
+					const trace = event.toolName === "bash" ? resultTrace(event.result) : undefined;
+					const commands = trace && traceCommands(trace, finished.runStartMs ?? now - trace.t_ns / 1e6);
 					const entry = {
 						tool: finished.tool,
 						args: finished.args ?? "",
@@ -2365,6 +2431,7 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 						intent: finished.intent,
 						isError: event.isError,
 						...changed,
+						...(commands?.length ? { commands } : {}),
 						endMs: now,
 					};
 					// Keep only last 5
@@ -2395,6 +2462,7 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 					progress.currentToolArgsKey = visible?.argsKey;
 					progress.currentToolIntent = visible?.intent;
 					progress.currentToolStartMs = visible?.startMs;
+					progress.currentToolCommands = visible?.commands;
 				}
 				// The finalized TaskToolDetails will be captured below into
 				// `extractedToolData.task`; drop the in-flight snapshot so the
@@ -2445,7 +2513,8 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 							result: event.result,
 							isError: event.isError,
 						}) === true;
-					const forcedFinalYield = event.toolName === "yield" && finalYieldForced && yieldCalled;
+					const forcedFinalYield =
+						event.toolName === "yield" && yieldCalled && activeSession !== null && activeSession.forcedFinalYield;
 					endsRun = wantsTerminate || forcedFinalYield;
 					if (
 						endsRun &&
@@ -2471,7 +2540,9 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 					if (endsRun) {
 						if (
 							event.toolName === "yield" &&
-							(activeSession?.wakeSources !== undefined || (stepsHeld && !yieldFailed))
+							(activeSession?.wakeSources !== undefined ||
+								(stepsHeld && !yieldFailed) ||
+								(activeSession?.getAsyncJobSnapshot?.({ recentLimit: 0 })?.running.length ?? 0) > 0)
 						) {
 							// Terminal yield while something can still wake the run, or
 							// a step's yield while later steps remain: park the run behind
@@ -2526,6 +2597,17 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 			}
 
 			case "tool_execution_update": {
+				// A shell run's frames carry its trace: the programs it has started so far.
+				const active = event.toolName === "bash" ? activeTools.get(event.toolCallId) : undefined;
+				const trace = active && resultTrace(event.partialResult);
+				if (active && trace) {
+					active.runStartMs ??= now - trace.t_ns / 1e6;
+					const commands = traceCommands(trace, active.runStartMs);
+					if (!sameCommands(active.commands, commands)) {
+						active.commands = commands;
+						if (visibleToolCallId === event.toolCallId) progress.currentToolCommands = commands;
+					}
+				}
 				// Surface nested-subagent progress mid-flight. The child task
 				// tool emits incremental `onUpdate` calls carrying its current
 				// `TaskToolDetails` (results + progress); we stash the latest
@@ -2859,9 +2941,6 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 		accumulatedUsage,
 		hasUsage: () => hasUsage,
 		yieldCalled: () => yieldCalled,
-		markFinalYieldForced: (forced: boolean) => {
-			finalYieldForced = forced;
-		},
 		yieldAcceptedAt: () => yieldAcceptedAt,
 		runtimeLimitExceeded: () => runtimeLimitExceeded,
 		terminalError: () => terminalError,
@@ -2973,6 +3052,8 @@ interface DriveOutcome {
 	error?: string;
 	aborted: boolean;
 	abortReasonText?: string;
+	/** Bash jobs the run handed to its parent when it finished (`task.pendingJobs: handoff`). */
+	handedOffJobs?: HandedOffJob[];
 }
 
 /**
@@ -3006,6 +3087,29 @@ const MAX_YIELD_RETRIES = 3;
 const MAX_PROMPT_DISPATCH_ATTEMPTS = 4;
 const PROMPT_DISPATCH_IDLE_TIMEOUT_MS = 5_000;
 const UNANSWERED_TOOL_RESULT = "Subagent ended after a tool result without answering or yielding";
+
+/** `id (label), …`: the running jobs a notice names. */
+function formatJobList(jobs: readonly { id: string; label?: string }[]): string {
+	return jobs.map(job => (job.label ? `${job.id} (${job.label})` : job.id)).join(", ");
+}
+
+/** `task.pendingJobs` as one run applies it; see {@link pendingJobsPolicy}. */
+type PendingJobsPolicy = { mode: "block" } | { mode: "handoff"; parentId: string };
+
+/**
+ * How a run treats background jobs still running when it pauses (`task.pendingJobs`): `handoff`
+ * needs a parent to take them and a workspace that outlives the run, so without either the run
+ * waits on its jobs (undefined).
+ */
+function pendingJobsPolicy(
+	settings: Settings,
+	parentId: string | undefined,
+	isolated: boolean,
+): PendingJobsPolicy | undefined {
+	const mode = cfgTaskPendingJobs.get(settings);
+	if (mode === "block") return { mode };
+	return parentId === undefined || isolated ? undefined : { mode, parentId };
+}
 
 class PromptDispatchError extends Error {}
 
@@ -3052,9 +3156,16 @@ async function driveSessionToResult(
 		steps?: StepProgress;
 		/** Where what each prompt before the last delivered goes; unset, the reports go nowhere. */
 		stepReports?: StepReportRoute;
+		/**
+		 * `task.pendingJobs` as the run applies it. `handoff` passes the bash jobs still running at a
+		 * finish to `parentId`; `block` answers every turn end that leaves owned jobs running with a
+		 * reminder. Unset, a paused run waits for its jobs.
+		 */
+		pendingJobs?: PendingJobsPolicy;
 	} = {},
 ): Promise<DriveOutcome> {
-	const { solutionSpace, onPromptBusy, restore, continuing, steps, stepReports } = options;
+	const { solutionSpace, onPromptBusy, restore, continuing, steps, stepReports, pendingJobs } = options;
+	const handedOffJobs: HandedOffJob[] = [];
 	const structured = options.structured !== false;
 	const abortSignal = monitor.abortSignal;
 	let exitCode = 0;
@@ -3092,7 +3203,7 @@ async function driveSessionToResult(
 		{ forceFinalYield = false }: { forceFinalYield?: boolean } = {},
 	): Promise<void> => {
 		for (let attempt = 1; attempt <= MAX_PROMPT_DISPATCH_ATTEMPTS; attempt++) {
-			if (forceFinalYield) monitor.markFinalYieldForced(true);
+			if (forceFinalYield) session.forcedFinalYield = true;
 			try {
 				await awaitAbortable(session.prompt(text, { ...promptOptions, runCommands: false, throwOnDrop: true }));
 				return;
@@ -3101,7 +3212,7 @@ async function driveSessionToResult(
 			}
 			const refusal = costCapRefusal();
 			if (refusal) throw new CostCapError(refusal);
-			if (forceFinalYield) monitor.markFinalYieldForced(false);
+			if (forceFinalYield) session.forcedFinalYield = false;
 			if (attempt === MAX_PROMPT_DISPATCH_ATTEMPTS) {
 				throw new PromptDispatchError(`${label} dropped before provider dispatch after ${attempt} attempts`);
 			}
@@ -3230,7 +3341,7 @@ async function driveSessionToResult(
 				} finally {
 					if (retriesForced) {
 						retriesForced = false;
-						monitor.markFinalYieldForced(false);
+						session.forcedFinalYield = false;
 					}
 				}
 			}
@@ -3256,12 +3367,31 @@ async function driveSessionToResult(
 		// Suppressed (acknowledged / wait-watched) jobs never re-wake the run
 		// and are reaped at teardown.
 		//
-		// Before blocking on running jobs after a yield, tell the model ONCE
-		// what it is waiting on so it can stand by or cancel the job. A turn
-		// without a yield waits for its run to end without an extra notice.
+		// `task.pendingJobs` decides what a paused run does about its own
+		// running jobs. `block` answers every pause with a reminder until they
+		// settle. `handoff` passes its bash jobs to the parent once the run
+		// finished (a yield, or any turn end without `yield`), so the result
+		// returns now; eval cells and child agents cannot outlive the session
+		// and still hold the run. Before blocking on running jobs after a
+		// yield, tell the model ONCE what it is waiting on so it can stand by
+		// or cancel the job. A turn without a yield waits for its run to end
+		// without an extra notice.
 		// Runs that exhaust the ladder once their run ended, or hit a terminal
 		// model error, skip the barrier; teardown reaps their jobs. Each step
 		// settles the same way before the next one is sent.
+		/** Sends a synthetic notice turn and waits for it; a failed turn leaves the run to settle as it is. */
+		const sendNotice = async (text: string, label: string): Promise<void> => {
+			try {
+				await dispatchPrompt(text, { attribution: "agent", synthetic: true }, label);
+				await awaitAbortable(session.waitForIdle());
+			} catch (err) {
+				if (abortSignal.aborted || err instanceof ToolAbortError || endsRun(err)) throw err;
+				logger.warn("Subagent notice turn failed", {
+					label,
+					error: err instanceof Error ? err.message : String(err),
+				});
+			}
+		};
 		const settle = async (): Promise<void> => {
 			let asyncPendingNoticeSent = false;
 			while (!abortSignal.aborted) {
@@ -3269,20 +3399,54 @@ async function driveSessionToResult(
 					await runYieldLadder();
 					if (
 						!monitor.yieldCalled() &&
-						(monitor.budgetStopRequested() ||
-							session.getLastAssistantMessage()?.stopReason === "error" ||
-							!session.isRunActive)
+						(monitor.budgetStopRequested() || session.getLastAssistantMessage()?.stopReason === "error")
 					)
 						break;
 				}
 				// Let the parked yield's turn-stop session abort settle before
 				// prompting again (mirrors waitForBudgetStop).
 				await awaitAbortable(monitor.waitForYieldTurnStop());
-				if (!session.isRunActive) {
-					if (monitor.yieldCalled()) break;
-					continue;
+				const yielded = monitor.yieldCalled();
+				// A turn that failed would fail the reminder too: leave the jobs to settle passively.
+				if (pendingJobs?.mode === "block" && session.getLastAssistantMessage()?.stopReason !== "error") {
+					const running = session.getAsyncJobSnapshot?.()?.running ?? [];
+					if (running.length > 0) {
+						const reminder = prompt.render(subagentJobsBlockTemplate, {
+							count: running.length,
+							multiple: running.length > 1,
+							jobs: formatJobList(running),
+							structured,
+							yielded,
+							workPool: session.getWorkPoolYieldItems().length > 0,
+						});
+						await sendNotice(reminder, "pending-jobs reminder");
+						continue;
+					}
 				}
-				if (!monitor.yieldCalled()) {
+				if (pendingJobs?.mode === "handoff" && (yielded || !structured)) {
+					const jobs = session.handOffBashJobs?.(pendingJobs.parentId) ?? [];
+					if (jobs.length > 0) {
+						handedOffJobs.push(...jobs);
+						if (session.isRunActive) continue;
+					}
+				}
+				if (!session.isRunActive) {
+					// An isolated/no-parent subagent cannot leave a writer in a checkout
+					// that is about to disappear. Its finite strict deadline bounds this join.
+					if (!pendingJobs) {
+						const owned = session.asyncJobManager
+							?.getAllJobs({ ownerId: session.getAgentId() })
+							.filter(
+								job => job.status === "running" || (job.status === "cancelled" && job.endTime === undefined),
+							);
+						if (owned?.length) {
+							await awaitAbortable(Promise.all(owned.map(job => job.promise)));
+							continue;
+						}
+					}
+					break;
+				}
+				if (!yielded) {
 					await awaitAbortable(session.waitForRunEnd());
 					continue;
 				}
@@ -3290,23 +3454,13 @@ async function driveSessionToResult(
 					asyncPendingNoticeSent = true;
 					const running = session.getAsyncJobSnapshot()?.running ?? [];
 					if (running.length > 0) {
-						const jobs = running.map(job => `${job.id}${job.label ? ` (${job.label})` : ""}`).join(", ");
 						const notice = prompt.render(subagentAsyncPendingTemplate, {
 							count: running.length,
 							multiple: running.length > 1,
-							jobs,
+							jobs: formatJobList(running),
 							workPool: session.getWorkPoolYieldItems().length > 0,
 						});
-						try {
-							await dispatchPrompt(notice, { attribution: "agent", synthetic: true }, "async-pending notice");
-							await awaitAbortable(session.waitForIdle());
-						} catch (err) {
-							if (abortSignal.aborted || err instanceof ToolAbortError || endsRun(err)) throw err;
-							// Other notice-turn failures leave the pending jobs to settle passively.
-							logger.warn("Subagent async-pending notice failed", {
-								error: err instanceof Error ? err.message : String(err),
-							});
-						}
+						await sendNotice(notice, "async-pending notice");
 						// Re-evaluate: the notice turn may have cancelled, watched, or
 						// absorbed the jobs — or already re-yielded.
 						continue;
@@ -3434,11 +3588,25 @@ async function driveSessionToResult(
 		}
 	}
 
-	return { exitCode, error, aborted, abortReasonText };
+	return {
+		exitCode,
+		error,
+		aborted,
+		abortReasonText,
+		...(handedOffJobs.length > 0 ? { handedOffJobs } : {}),
+	};
 }
 
 interface FinalizeRunArgs {
 	monitor: SubagentRunMonitor;
+	/**
+	 * Finalize as if the run never yielded when background job results superseded its last yield and it
+	 * submitted no fresh one ({@link SubagentRunMonitor.yieldInvalidatedByAsync}). An IRC wake turn sets it:
+	 * nothing demands a fresh yield there, so the reply it ended on answers those results and the stale
+	 * payload must not replace the accepted artifact. A driven run instead fails on the stale yield and keeps
+	 * it as salvage (see driveSessionToResult).
+	 */
+	discardSupersededYield?: boolean;
 	/**
 	 * The run's outcome. `refused`: the launch was refused the id because another agent or launch holds it, so it
 	 * never held the id and changes nothing keyed by it.
@@ -3450,6 +3618,7 @@ interface FinalizeRunArgs {
 		abortReason?: string;
 		durationMs: number;
 		refused?: boolean;
+		handedOffJobs?: HandedOffJob[];
 	};
 	index: number;
 	id: string;
@@ -3477,6 +3646,8 @@ interface FinalizeRunArgs {
 	 * and cancelled turns; the initial run is unaffected.
 	 */
 	followUpTurn?: boolean;
+	/** An undriven wake or prompt turn; see {@link FinalizeSubprocessOutputArgs.undriven}. */
+	undriven?: boolean;
 	publishMessageResult?: boolean;
 	sessionFile?: string;
 	startTime: number;
@@ -3499,7 +3670,7 @@ async function finalizeRunResult(args: FinalizeRunArgs): Promise<SingleResult> {
 	// the narration of earlier turns.
 	const structured = usesYield(args.outputSchema);
 	let rawOutput = structured ? monitor.rawOutput() : (monitor.lastReportTurnText() ?? "");
-	const yieldItems = recordedYields(progress);
+	const yieldItems = args.discardSupersededYield && monitor.yieldInvalidatedByAsync() ? [] : recordedYields(progress);
 	// Breadcrumb the synchronous yield-payload shaping (O(rawOutput)) so a block
 	// here is attributed to this subagent rather than logged as "unknown".
 	pushLoopPhase(`subagent:${id}`);
@@ -3515,6 +3686,7 @@ async function finalizeRunResult(args: FinalizeRunArgs): Promise<SingleResult> {
 			outputSchema: args.outputSchema,
 			outputSchemaMode: args.outputSchemaMode,
 			outputSchemaSource: args.outputSchemaSource,
+			undriven: args.undriven,
 		});
 	} finally {
 		popLoopPhase();
@@ -3544,8 +3716,9 @@ async function finalizeRunResult(args: FinalizeRunArgs): Promise<SingleResult> {
 	// Write output artifact (input and jsonl already written in real-time).
 	// Compute output metadata for agent:// URL integration.
 	//
-	// Structured follow-ups need a real yield so conversational wakes cannot
-	// replace the accepted artifact with a missing-yield warning (issue #9518).
+	// Structured follow-ups need a real yield so a turn that did not yield (a
+	// conversational wake, or a driven follow-up that ended without one) cannot
+	// replace the accepted artifact (issue #9518).
 	// Message-result agents publish successful reports the parent or the user
 	// asked for, not conversational replies to peers or cancelled follow-ups.
 	let outputMeta: { lineCount: number; charCount: number } | undefined;
@@ -3700,6 +3873,7 @@ async function finalizeRunResult(args: FinalizeRunArgs): Promise<SingleResult> {
 		extractedToolData: progress.extractedToolData,
 		retryFailure: progress.retryFailure,
 		outputMeta,
+		handedOffJobs: done.handedOffJobs,
 	};
 }
 
@@ -3937,7 +4111,16 @@ async function raceAbort<T>(promise: Promise<T>, signal: AbortSignal, checkAbort
 	}
 }
 
-/** Publish a subagent's `started` lifecycle frame on both buses; returns it so a later turn can republish it. */
+/** A published `started` frame: republishes it, or settles it when finalization never did. */
+interface StartedSubagentLifecycle {
+	republishStarted(): void;
+	/** Finalization published the settled frame; the fallback does nothing after this. */
+	markSettled(): void;
+	/** Settle the run on both buses unless finalization already did, so trackers never stay `started`. */
+	emitFallbackSettled(status: SubagentRunEnd, description?: string): void;
+}
+
+/** Publish a subagent's `started` lifecycle frame on both buses; returns a handle for republishing or fallback settlement. */
 function emitSubagentStarted(
 	options: {
 		eventBus?: EventBus;
@@ -3947,7 +4130,7 @@ function emitSubagentStarted(
 	},
 	agent: Pick<AgentDefinition, "name" | "source">,
 	start: { id: string; detached?: boolean; sessionFile?: string; index: number },
-): SubagentLifecyclePayload {
+): StartedSubagentLifecycle {
 	const payload: SubagentLifecyclePayload = {
 		id: start.id,
 		agent: agent.name,
@@ -3959,8 +4142,22 @@ function emitSubagentStarted(
 		sessionFile: start.sessionFile,
 		index: start.index,
 	};
-	emitSubagentFrame(options.eventBus, options.subagentEventBus, TASK_SUBAGENT_LIFECYCLE_CHANNEL, payload);
-	return payload;
+	const emit = (frame: SubagentLifecyclePayload) =>
+		emitSubagentFrame(options.eventBus, options.subagentEventBus, TASK_SUBAGENT_LIFECYCLE_CHANNEL, frame);
+	emit(payload);
+	let settled = false;
+	return {
+		// A fresh object: observers dedupe frames by identity across both buses.
+		republishStarted: () => emit({ ...payload }),
+		markSettled: () => {
+			settled = true;
+		},
+		emitFallbackSettled(status, description) {
+			if (settled) return;
+			settled = true;
+			emit({ ...payload, status, ...(description !== undefined ? { description } : {}) });
+		},
+	};
 }
 
 /** Options for {@link observeSubagentRun}. */
@@ -4174,7 +4371,7 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 			onYieldAccepted: registerWakeJob,
 		});
 
-		emitSubagentStarted(options, agent, { id, detached: true, sessionFile, index });
+		const lifecycle = emitSubagentStarted(options, agent, { id, detached: true, sessionFile, index });
 
 		turnMonitor.setActiveSession(session);
 		const unsubscribeTurn = turnMonitor.attach(session);
@@ -4233,11 +4430,9 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 				// even when the run-state mirror never delivers `idle`.
 				AgentRegistry.global().markResultAccepted(id, session, turnMonitor.yieldAcceptedAt());
 			}
-			// Read before finalization: a schema-bearing agent that answered in
-			// prose gets a missing-yield warning prepended to `result.output`.
-			// Like a first run's message result, the answer is the final report
-			// turn; the session's last assistant text stands in only when the
-			// monitor saw no assistant message, never for narration it set aside.
+			// The answer is the final report turn, as a first run's message result
+			// is; the session's last assistant text stands in only when the monitor
+			// saw no assistant message, never for narration it set aside.
 			const turnText =
 				turnMonitor.lastReportTurnText() ??
 				(turnMonitor.sawAssistantMessage() ? undefined : turnMonitor.lastAssistantSalvageText()) ??
@@ -4248,6 +4443,7 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 			try {
 				result = await finalizeRunResult({
 					monitor: turnMonitor,
+					discardSupersededYield: true,
 					done: {
 						exitCode: aborted || error ? 1 : 0,
 						error,
@@ -4270,18 +4466,21 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 					parentToolCallId: options.parentToolCallId,
 					detached: true,
 					followUpTurn: true,
+					undriven: true,
 					publishMessageResult: ownerWoken || ownerPrompted || userPrompted,
 					// A cancelled wake job must not replace the accepted result.
 					signal: jobCancel.signal,
 					sessionFile,
 					startTime: turnStartTime,
 				});
+				lifecycle.markSettled();
 			} catch (caught) {
 				finalizeError = caught;
 				logger.warn("IRC subagent turn finalization failed", {
 					id,
 					error: caught instanceof Error ? caught.message : String(caught),
 				});
+				lifecycle.emitFallbackSettled(aborted ? "aborted" : "failed", turnMonitor.progress.description);
 			} finally {
 				// A focused-user result can complete without a registered wake job;
 				// enqueue its delivery without reserving an execution slot.
@@ -4394,6 +4593,8 @@ export async function finalizeSubagentLifecycle(args: {
 	keepAlive: boolean;
 	isolated: boolean;
 	agentIdleTtlMs: number;
+	/** Cap on finished subagents kept idle with a live session; <= 0 disables. */
+	maxIdleAgents: number;
 	reviveSession: AgentReviver | null;
 	cleanupDeadlineAt?: number;
 	onCleanupDeferred?: (completion: Promise<void>) => void;
@@ -4498,6 +4699,7 @@ export async function finalizeSubagentLifecycle(args: {
 		args.id,
 		{
 			idleTtlMs: args.agentIdleTtlMs,
+			maxIdleAgents: args.maxIdleAgents,
 			revive: args.reviveSession ?? undefined,
 			onRelease: args.onRelease,
 		},
@@ -4706,35 +4908,38 @@ async function driveFollowUpTurn(
 		completionProbe: options.completionProbe ?? false,
 	});
 
-	const startedPayload = emitSubagentStarted(options, agent, { id, detached: true, sessionFile, index });
-
-	monitor.setActiveSession(session);
-	// The batch monitor attaches per attempt; the hook below detaches before each
-	// backoff and reattaches for the retry, so the teardown always releases the
-	// current attempt — including when the drive rejects and no winning attempt
-	// was ever assigned.
-	let outcome: DriveOutcome;
-	// An IRC wake may own the session when this turn dispatches. drive retries the
-	// initial prompt through this hook: detach first so the wake turn's `yield`
-	// neither marks this batch yielded nor leaks into its result, restore the
-	// ordinary contract so the wake cannot consume pooled items, wait it out,
-	// then reinstall and reattach for the retry.
-	let attemptUnsubscribe = attachDrivingMonitor(monitor, session);
-	const structured = usesYield(options.outputSchema);
-	// As in a first run: this turn's monitor would take a wake turn's answer
-	// (or its `yield`) as this turn's result, so non-parent wakes wait for it.
-	const releaseIrcWakes = session.holdIrcWakes();
-	const parentId = AgentRegistry.global().get(id)?.parentId;
+	const lifecycle = emitSubagentStarted(options, agent, { id, detached: true, sessionFile, index });
+	let outcome: DriveOutcome | undefined;
+	let releaseIrcWakes: (() => void) | undefined;
 	try {
+		let attemptUnsubscribe: (() => void) | undefined;
 		try {
+			monitor.setActiveSession(session);
+			// The batch monitor attaches per attempt; the hook below detaches before each
+			// backoff and reattaches for the retry, so the teardown always releases the
+			// current attempt — including when the drive rejects and no winning attempt
+			// was ever assigned.
+			// An IRC wake may own the session when this turn dispatches. drive retries the
+			// initial prompt through this hook: detach first so the wake turn's `yield`
+			// neither marks this batch yielded nor leaks into its result, restore the
+			// ordinary contract so the wake cannot consume pooled items, wait it out,
+			// then reinstall and reattach for the retry.
+			attemptUnsubscribe = attachDrivingMonitor(monitor, session);
+			const structured = usesYield(options.outputSchema);
+			// As in a first run: this turn's monitor would take a wake turn's answer
+			// (or its `yield`) as this turn's result, so non-parent wakes wait for it.
+			releaseIrcWakes = session.holdIrcWakes();
+			const parentId = AgentRegistry.global().get(id)?.parentId;
 			outcome = await driveSessionToResult(session, monitor, message, {
 				structured,
 				restore: options.restore,
 				continuing: options.continuing,
 				steps: options.steps,
 				stepReports: parentId ? { from: id, to: parentId } : undefined,
+				// Isolated agents get no follow-up turns: their workspace is gone after the run.
+				pendingJobs: pendingJobsPolicy(session.settings, parentId, false),
 				onPromptBusy: async () => {
-					attemptUnsubscribe();
+					attemptUnsubscribe?.();
 					logger.debug("Subagent follow-up lost the prompt race to an IRC wake; backing off", { id });
 					await session.setWorkPoolYieldItems([]);
 					// The wake reports its turn (settling this same id) only after the session idles.
@@ -4748,9 +4953,7 @@ async function driveFollowUpTurn(
 					// The wake that won the race has settled this same id by now; republish this
 					// turn's start so observers do not treat its progress as a straggler.
 					// A fresh object: observers dedupe frames by identity across both buses.
-					emitSubagentFrame(options.eventBus, options.subagentEventBus, TASK_SUBAGENT_LIFECYCLE_CHANNEL, {
-						...startedPayload,
-					});
+					lifecycle.republishStarted();
 				},
 			});
 			if (resultDelivered(outcome, monitor, structured)) {
@@ -4764,13 +4967,13 @@ async function driveFollowUpTurn(
 			} catch {
 				// Ignore abort cleanup timeouts; the session stays adopted either way.
 			}
-			attemptUnsubscribe();
+			attemptUnsubscribe?.();
 			const active = monitor.takeActiveSession();
 			if (active) monitor.captureSalvage(active);
 			monitor.finish();
 		}
 
-		return await finalizeRunResult({
+		const result = await finalizeRunResult({
 			monitor,
 			done: { ...outcome, abortReason: outcome.abortReasonText, durationMs: Date.now() - startTime },
 			index,
@@ -4792,8 +4995,13 @@ async function driveFollowUpTurn(
 			sessionFile,
 			startTime,
 		});
+		lifecycle.markSettled();
+		return result;
 	} finally {
-		releaseIrcWakes();
+		const fallbackStatus: SubagentRunEnd =
+			signal?.aborted || outcome?.aborted || monitor.progress.status === "aborted" ? "aborted" : "failed";
+		lifecycle.emitFallbackSettled(fallbackStatus, monitor.progress.description);
+		releaseIrcWakes?.();
 	}
 }
 
@@ -4812,6 +5020,8 @@ interface SubagentPromptInputs {
 	structured: boolean;
 	outputSchema: unknown;
 	outputSchemaOverridesAgent: boolean;
+	/** How the run treats jobs it leaves running (see {@link pendingJobsPolicy}); unset, it waits for them. */
+	pendingJobs?: TaskPendingJobs;
 	ircEnabled: boolean;
 	/** Root resolved by the latest roster ensure; peer rows render scoped to it, so a session switch hides stale parked trees. */
 	ircRoot: { sessionFile?: string };
@@ -4901,6 +5111,7 @@ function buildSubagentSessionOptions(
 				structured: inputs.structured,
 				outputSchema: inputs.outputSchema,
 				outputSchemaOverridesAgent: inputs.outputSchemaOverridesAgent,
+				pendingJobs: inputs.pendingJobs,
 				// Read the live item set through the registry instead of capturing the session, which
 				// would pin its whole graph past park. A revive builds while the registry session is
 				// null, so it renders the cleared set rather than the launch-time pooled instructions.
@@ -4971,6 +5182,7 @@ async function refreshSubagentIrcRoot(
 			sessionFile ??
 			registry.get(inputs.id)?.sessionFile ??
 			registry.get(MAIN_AGENT_ID)?.sessionFile,
+		sessionFile ? sessionManager.getStorage() : undefined,
 	);
 }
 
@@ -4978,22 +5190,23 @@ async function refreshSubagentIrcRoot(
 interface SubagentSettingsRecipe {
 	parent: Settings;
 	layers: OverlayLayers;
-	rootThresholds: RootCompactionThresholds | undefined;
+	chainRoot: SubagentChainRoot | undefined;
 }
 
 function captureSubagentSettings(parent: Settings, settings: SubagentChainSettings): SubagentSettingsRecipe {
-	return { parent, layers: settings.overlayLayers(), rootThresholds: settings[kRootCompactionThresholds] };
+	return { parent, layers: settings.overlayLayers(), chainRoot: settings[kChainRoot] };
 }
 
 function restoreSubagentSettings(recipe: SubagentSettingsRecipe): Settings {
 	const settings: SubagentChainSettings = recipe.parent.restoreOverlay(recipe.layers);
-	settings[kRootCompactionThresholds] = recipe.rootThresholds;
+	settings[kChainRoot] = recipe.chainRoot;
 	return settings;
 }
 
 /** Everything the lifecycle reviver of a kept-alive subagent needs, captured explicitly. */
 interface WarmReviveCapture {
 	sessionFile: string;
+	sessionStorage: SessionStorage;
 	spec: SubagentSessionSpec;
 	/** A per-call worker never switches models; its warm revive keeps only the exact saved model. */
 	perCallModel: boolean;
@@ -5080,7 +5293,7 @@ function createDispatchModelGuard(inputs: DispatchModelGuardInputs): (model: Mod
 function createWarmSubagentReviver(capture: WarmReviveCapture): AgentReviver {
 	return async expectedAgentRef => {
 		const { id } = capture.spec.prompt;
-		const reopened = await SessionManager.open(capture.sessionFile, undefined, undefined, {
+		const reopened = await SessionManager.open(capture.sessionFile, undefined, capture.sessionStorage, {
 			suppressBreadcrumb: true,
 			throwIfMissing: true,
 		});
@@ -5106,7 +5319,7 @@ function createWarmSubagentReviver(capture: WarmReviveCapture): AgentReviver {
 		// the tools its earlier requests rendered.
 		const mcpFollower = mcpManager
 			? followMCPTools(
-					mcpManager,
+					scopeMCPManager(mcpManager, capture.spec.options.mcpServers),
 					{
 						scope: reopened.getSessionId(),
 						grants: expectedAgentRef.history?.mcpToolGrants,
@@ -5198,6 +5411,13 @@ function createWarmSubagentReviver(capture: WarmReviveCapture): AgentReviver {
  * read from `options.settings`; a call without settings runs here.
  */
 export async function runSubprocess(options: ExecutorOptions): Promise<SingleResult> {
+	// A server-scoped manager view never leaves its thread: the run carries the process manager plus the scope as data.
+	if (options.mcpManager) {
+		const { manager, servers } = unscopeMCPManager(options.mcpManager);
+		if (servers !== undefined) {
+			options = { ...options, mcpManager: manager, mcpServers: intersectMCPServers(options.mcpServers, servers) };
+		}
+	}
 	const pool = isMainThread() && options.settings ? subagentWorkerPool(options.settings) : undefined;
 	return pool ? runSubprocessPlaced(pool, options, runSubprocessOnThisThread) : runSubprocessOnThisThread(options);
 }
@@ -5206,20 +5426,20 @@ export async function runSubprocess(options: ExecutorOptions): Promise<SingleRes
 export interface SubagentRunRequest {
 	/** The caller's options, after `bridgeIntegrationOptions`. */
 	readonly options: ExecutorOptions;
-	/** Root compaction thresholds tagged on `options.settings` (a symbol property, which never crosses). */
-	readonly rootThresholds: RootCompactionThresholds | undefined;
+	/** Chain root values tagged on `options.settings` (a symbol property, which never crosses). */
+	readonly chainRoot: SubagentChainRoot | undefined;
 }
 
 /** Package `options` for a worker, carrying what the settings' symbol tag holds explicitly. */
 export function subagentRunRequest(options: ExecutorOptions): SubagentRunRequest {
 	const settings: SubagentChainSettings | undefined = options.settings;
-	return { options, rootThresholds: settings?.[kRootCompactionThresholds] };
+	return { options, chainRoot: settings?.[kChainRoot] };
 }
 
 /** Worker entry of a routed run: re-tag the settings mirror, then run here. */
 export function runSubagentRunRequest(request: SubagentRunRequest): Promise<SingleResult> {
 	const settings: SubagentChainSettings | undefined = request.options.settings;
-	if (settings && request.rootThresholds) settings[kRootCompactionThresholds] = request.rootThresholds;
+	if (settings && request.chainRoot) settings[kChainRoot] = request.chainRoot;
 	return runSubprocessOnThisThread(request.options);
 }
 
@@ -5331,6 +5551,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 		settings,
 		{
 			...compactionThresholdSettings(options.compactionThresholdOverride),
+			...cacheRetentionSettings(options.cacheRetentionOverride),
 			...subagentLspWritethroughSettings(settings),
 			...(agent.readSummarize === false ? { "read.summarize.enabled": false } : undefined),
 			...(agent.memory === false ? MEMORY_OFF_SETTINGS : undefined),
@@ -5348,6 +5569,9 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 	// TTL before an adopted idle subagent is parked by the lifecycle manager.
 	// <= 0 disables parking (the session stays live until process teardown).
 	const agentIdleTtlMs = Math.trunc(Number(cfgTaskAgentIdleTtlMs.get(settings)) || 0);
+	// Beyond this many idle live subagents, the longest-idle are parked at once. <= 0 disables.
+	const maxIdleAgents = Math.trunc(Number(cfgTaskMaxIdleAgents.get(settings)) || 0);
+	const pendingJobs = pendingJobsPolicy(settings, options.parentAgentId, worktree !== undefined);
 	const { softRequestBudget, softRequestBudgetNotice } = softRequestBudgetFor(agent.name, settings);
 	const parentDepth = options.taskDepth ?? 0;
 	const childDepth = parentDepth + 1;
@@ -5472,6 +5696,8 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 	let heldReservation: { registry: AgentRegistryApi; token: string } | undefined;
 	/** Settles once every cleanup the run deferred past its deadline has settled; unset when it deferred none. */
 	let lateCleanupsSettled: Promise<void> | undefined;
+	let lifecycle: StartedSubagentLifecycle | undefined;
+	let runAborted = false;
 
 	const runSubagent = async (): Promise<FinalizeRunArgs["done"]> => {
 		const sessionAbortController = new AbortController();
@@ -5481,6 +5707,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 		let aborted = false;
 		let abortReasonText: string | undefined;
 		let refused = false;
+		let handedOffJobs: HandedOffJob[] | undefined;
 		const checkAbort = () => {
 			if (abortSignal.aborted) {
 				throw new ToolAbortError();
@@ -5679,7 +5906,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 				throw new AgentIdOwnedError(id);
 			}
 			const sessionManagerPromise = sessionFile
-				? SessionManager.open(sessionFile, undefined, undefined, {
+				? SessionManager.open(sessionFile, undefined, options.sessionStorage, {
 						initialCwd: effectiveCwd,
 						parentSession: options.sessionFile ?? undefined,
 						forkTrigger: "task",
@@ -5785,7 +6012,21 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 				}
 			}
 
-			const enableMCP = !restrictToolNames && (options.enableMCP ?? true);
+			// `task.agentMcp` replaces the frontmatter declaration; agents without an entry keep theirs.
+			const mcpOverrides = cfgTaskAgentMcp.get(settings);
+			const declaredMcp = Object.hasOwn(mcpOverrides, agent.name)
+				? parseAgentMcp(mcpOverrides[agent.name])
+				: agent.mcp;
+			const mcpServers = intersectMCPServers(options.mcpServers, declaredMcp);
+			const parentMcp = options.mcpManager;
+			if (declaredMcp?.length && parentMcp) {
+				// Looks up only the declared names: `listServers()` would summarize every server's tools per spawn.
+				const unknown = declaredMcp.filter(name => parentMcp.describeServer(name) === undefined);
+				if (unknown.length > 0) {
+					logger.warn("Agent mcp declaration names unknown MCP servers", { agent: agent.name, servers: unknown });
+				}
+			}
+			const enableMCP = !restrictToolNames && (options.enableMCP ?? true) && mcpServers?.length !== 0;
 			const mcpManager = enableMCP ? options.mcpManager : undefined;
 
 			if (options.parentTelemetry && subagentAgentIdentity) {
@@ -5813,6 +6054,9 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 					getApiKey: options.getApiKey,
 					credentialSourceSessionId: options.credentialSourceSessionId,
 					oauthAccountPools: options.oauthAccountPools,
+					backgroundLifecycle: options.backgroundLifecycle,
+					strictJobScope: pendingJobs?.mode !== "handoff",
+					timedPromotion: options.timedPromotion,
 					inheritedSessionAgents: options.inheritedSessionAgents,
 					inheritedNamedSecrets: options.inheritedNamedSecrets,
 					inheritedSecretKeyDir: options.inheritedSecretKeyDir,
@@ -5883,6 +6127,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 					skipPythonPreflight,
 					enableMCP,
 					mcpManager,
+					mcpServers,
 					// MCP proxies are minted per build as `mcpTools` in buildSubagentSessionOptions.
 					customTools: options.customTools,
 					localProtocolOptions: options.localProtocolOptions,
@@ -5900,6 +6145,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 					structured,
 					outputSchema: normalizedOutputSchema,
 					outputSchemaOverridesAgent: options.outputSchemaOverridesAgent === true,
+					pendingJobs: pendingJobs?.mode,
 					ircEnabled,
 					ircRoot: {},
 					ircRenders: new Map(),
@@ -5919,7 +6165,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 			// session startup is replayed on bind instead of lost.
 			const mcpFollower = mcpManager
 				? followMCPTools(
-						mcpManager,
+						scopeMCPManager(mcpManager, mcpServers),
 						{
 							scope: sessionManager.getSessionId(),
 							seed: options.mcpToolScope,
@@ -6030,6 +6276,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 			if (sessionFile !== null) {
 				const reviveCapture: WarmReviveCapture = {
 					sessionFile,
+					sessionStorage: sessionManager.getStorage(),
 					spec: sessionSpec,
 					perCallModel: perCallModelGrants !== undefined,
 					settings: captureSubagentSettings(settings, subagentSettings),
@@ -6046,7 +6293,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 			}
 
 			// Emit lifecycle start event
-			emitSubagentStarted(options, agent, {
+			lifecycle = emitSubagentStarted(options, agent, {
 				id,
 				detached: options.detached,
 				sessionFile: subtaskSessionFile,
@@ -6088,6 +6335,8 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 							perCallThinkingLevel: session.configuredThinkingLevel() ?? null,
 						}
 					: {}),
+				// An `effort` hint's ceiling must survive a cold revive; a per-call worker's revival applies its own.
+				...(spawnEffortCeiling !== undefined && !perCallModelGrants ? { taskEffortCeiling: true } : {}),
 				// Deferred model resolution installs this role inside createAgentSession,
 				// so read it back from the settings both install paths write.
 				retryFallback: getRetryFallbackRole(subagentSettings, subagentRetryFallbackRole(id)),
@@ -6098,9 +6347,11 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 				...narrowedSkillsInit(agent, sessionSpec.options.skills),
 				advisor: advisorSelection ? (advisorRolePattern ?? "on") : undefined,
 				compactionThreshold: options.compactionThresholdOverride,
+				cacheRetention: options.cacheRetentionOverride,
 				outputSchema,
 				outputSchemaMode: options.outputSchemaMode,
 				restrictToolNames: restrictToolNames || undefined,
+				mcpServers: mcpServers && [...mcpServers],
 				// Isolated runs are never revivable (worktree merged + cleaned):
 				// stamp the contract so cold revival leaves them transcript-only
 				// even when the workspace was retained for recovery.
@@ -6170,6 +6421,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 				structured,
 				steps: options.steps?.length ? { prompts: options.steps, sent: 1 } : undefined,
 				stepReports: options.parentAgentId ? { from: id, to: options.parentAgentId } : undefined,
+				pendingJobs,
 			});
 			// Acceptance boundary (#11079): the run's final result is settled, so
 			// stamp the lifecycle and terminalize a ref the run-state mirror left
@@ -6181,6 +6433,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 			error = outcome.error;
 			aborted = outcome.aborted;
 			abortReasonText = outcome.abortReasonText;
+			handedOffJobs = outcome.handedOffJobs;
 		} catch (err) {
 			exitCode = 1;
 			if (!abortSignal.aborted) {
@@ -6216,6 +6469,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 				}
 				if (exitCode === 0) exitCode = 1;
 			}
+			runAborted = aborted;
 			sessionAbortController.abort();
 			const activeSessionAbort = monitor.waitForActiveSessionAbort();
 			try {
@@ -6249,6 +6503,27 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 			// refused launch started none, so it reaps none.
 			const jobManager = refused ? undefined : options.asyncJobManager;
 			if (jobManager) {
+				// A failed turn can bypass the finish/yield barrier. Keep an isolated
+				// checkout under its finite writers until their native deadlines/exit;
+				// disconnect is not a request to kill them.
+				if (
+					worktree !== undefined &&
+					options.backgroundLifecycle !== "interactive" &&
+					monitor.abortKind() !== "shutdown"
+				) {
+					const filter = { ownerId: id };
+					for (;;) {
+						const writers = jobManager
+							.getAllJobs(filter)
+							.filter(
+								job =>
+									job.origin === "shellChild" &&
+									(job.status === "running" || (job.status === "cancelled" && job.endTime === undefined)),
+							);
+						if (!writers.length) break;
+						await Promise.all(writers.map(job => job.promise));
+					}
+				}
 				const reap = await jobManager.cancelAndReapOwnerJobs(id, cleanupDeadlineAt);
 				if (!reap.settled) {
 					deferCleanup(reap.completion);
@@ -6272,6 +6547,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 					keepAlive: options.keepAlive !== false,
 					isolated: worktree !== undefined,
 					agentIdleTtlMs,
+					maxIdleAgents,
 					reviveSession,
 					cleanupDeadlineAt,
 					onRelease: options.onRelease,
@@ -6344,11 +6620,13 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 			abortReason: aborted ? abortReasonText : undefined,
 			durationMs: Date.now() - startTime,
 			refused,
+			handedOffJobs,
 		};
 	};
 
 	try {
 		const done = await runSubagent();
+		runAborted = Boolean(done.aborted);
 		monitor.finish();
 
 		const result = await finalizeRunResult({
@@ -6373,10 +6651,14 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 			sessionFile: subtaskSessionFile,
 			startTime,
 		});
+		lifecycle?.markSettled();
 		// A launch that never held its id records nothing on the agent that holds it.
 		if (!done.refused) AgentRegistry.global().setHistory(id, { outputPath: result.outputPath });
 		return result;
 	} finally {
+		const fallbackStatus: SubagentRunEnd =
+			signal?.aborted || runAborted || monitor.progress.status === "aborted" ? "aborted" : "failed";
+		lifecycle?.emitFallbackSettled(fallbackStatus, monitor.progress.description);
 		// The result is published: messages held during the run get their own
 		// turns, unless the caller still has work to finish first.
 		if (releaseIrcWakes && options.deferIrcWakeRelease) options.deferIrcWakeRelease(releaseIrcWakes);

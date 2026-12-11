@@ -132,13 +132,11 @@ Each rule accepts `tools` (target tool name or `*` wildcard, or all tools when o
 
 ## Auto-backgrounding
 
-With `eval.autoBackground.enabled` (default `false`), a cell that outlives `eval.autoBackground.thresholdMs` (default 60000 ms) is converted into a managed async job instead of blocking the turn:
+By default, an `eval` cell still running after 60 seconds returns a background job ID and keeps running in the same kernel. The foreground window ends one second before the cell's timeout if that comes sooner. A steering message can also move the cell to the background early. If the job limit is reached, the cell stays in the foreground.
 
-- The tool foreground-waits for `resolveAutoBackgroundWaitMs(thresholdMs, clampedCellTimeoutMs)`: the configured threshold, limited to the effective timeout minus 1 s (floored at zero) when a deadline is enabled. Raising `timeout` does not extend the foreground wait beyond the threshold. A zero wait backgrounds the cell immediately.
-- On backgrounding, the tool returns the live output tail plus `[backgrounded as <id>, deadline <n>s total; …]` — `no deadline` when `timeout: 0` is not overridden by a positive `tools.maxTimeout` — and the no-polling instruction (`formatBackgroundNotice`), stating the cell's clamped timeout, with `details.async = { state: "running", jobId, type: "eval" }`. The number is the active-runtime timeout window, not the wall-clock time remaining. Foreground execution counts against that window while the watchdog is active. Agent/completion handle waits, `judge()`, judgment-batch drains, package installation, delegated `tool.task()`/`tool.wait()`, and browser/computer preludes pause the watchdog; ordinary `tool.*` calls, including MCP tools that report progress, do not. Resuming the watchdog starts a fresh window. The job's completion is delivered later like a backgrounded bash command.
-- A queued user/peer message (steer) arriving mid-wait backgrounds the cell immediately and adds `(incoming message)` after the job ID in the notice.
-- At the async-job manager's running-job capacity the tool falls through to ordinary foreground execution instead of failing.
-- A failed, cancelled, or timed-out cell is reported as a failed background job (an errored execution is re-entered into the job manager's failure path), never as a silent success.
+Use `wait` to get the job's result before relying on changes it makes. Backgrounding does not extend the cell's timeout. In print and JSON modes, turning off `async.printWake` disables timed backgrounding unless the run uses `--wait-async`.
+
+The deadline in the background notice is the active-runtime timeout, not the wall-clock time remaining. Agent and completion handle waits, `judge()`, judgment-batch drains, package installation, `tool.task()`, `tool.wait()`, and browser and computer preludes pause the timeout. Resuming starts a fresh timeout window. Ordinary `tool.*` calls, including MCP calls that report progress, do not pause it.
 
 ## Runtime behavior
 
@@ -154,7 +152,7 @@ With `eval.autoBackground.enabled` (default `false`), a cell that outlives `eval
 ### Python (`py`)
 
 - Retained kernels are keyed by `python:${sessionId}`, normalized cwd, and interpreter. `python.kernelMode="per-call"` instead creates and shuts down a fresh kernel for each invocation.
-- The runner uses one persistent asyncio event loop, so top-level `await` works; `asyncio.run(...)` is invalid there.
+- The runner uses one persistent asyncio event loop, so top-level `await` works. `asyncio.run(...)` also works: the cell blocks while a worker thread runs the coroutine on a fresh loop, so main-thread-only APIs such as `loop.add_signal_handler()` fail inside it. An interrupt cancels the coroutine and settles the cell only once the call has stopped; a coroutine still running a second later gets `KeyboardInterrupt` raised in it, again every second. The call's cleanup is never interrupted, so the cell also waits for jobs the coroutine started with `asyncio.to_thread()` or `run_in_executor(None, …)`; one still running 5 s after the interrupt ends with the kernel.
 - The runner replaces `builtins.print` for stdout: printed images (omp image dicts, matplotlib figures, PIL images, `_repr_png_`/`_repr_jpeg_` objects) attach as images, and DataFrames/Series, Markdown objects, and large dicts/lists/tuples add views. A non-`None` trailing expression prints its `repr` the same way.
 - Interactive stdin is rejected with `[stdin unsupported]`.
 - Synchronous blocks use the default executor with copied ContextVars; Python bytecode still contends on the GIL.
