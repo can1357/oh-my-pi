@@ -400,6 +400,14 @@ export class IrcBus implements IrcBusApi {
 		if (!session) {
 			return { to: message.to, outcome: "failed", error: `Agent "${message.to}" has no live session.` };
 		}
+		// A collab guest replica would run the turn with guest credentials, so refuse before any hand-off or enqueue.
+		if (session.isCollabReplica?.()) {
+			return {
+				to: message.to,
+				outcome: "failed",
+				error: `Agent "${message.to}" is a collab guest replica and cannot receive IRC messages: a local turn would run with guest credentials.`,
+			};
+		}
 
 		try {
 			const delivery = await session.deliverIrcMessage(message);
