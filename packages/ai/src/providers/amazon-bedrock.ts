@@ -12,7 +12,7 @@
  * only AWS's own regional host is re-pointed at the resolved region. SigV4 unaffected.
  */
 
-import type { Effort } from "@oh-my-pi/pi-catalog/effort";
+import type { StandardEffort } from "@oh-my-pi/pi-catalog/effort";
 import { mapEffortToAnthropicAdaptiveEffort, requireSupportedEffort } from "@oh-my-pi/pi-catalog/model-thinking";
 import { calculateCost } from "@oh-my-pi/pi-catalog/models";
 import { $flag, fetchWithRetry, logger, USER_AGENT } from "@oh-my-pi/pi-utils";
@@ -141,7 +141,7 @@ export interface BedrockOptions extends StreamOptions {
 	guardrailTrace?: BedrockGuardrailTrace;
 	toolChoice?: "auto" | "any" | "none" | { type: "tool"; name: string };
 	/* See https://docs.aws.amazon.com/bedrock/latest/userguide/inference-reasoning.html for supported models. */
-	reasoning?: Effort;
+	reasoning?: StandardEffort;
 	/* Custom token budgets per thinking level. Overrides default budgets. */
 	thinkingBudgets?: ThinkingBudgets;
 	/* Only supported by Claude 4.x models, see https://docs.aws.amazon.com/bedrock/latest/userguide/claude-messages-extended-thinking.html#claude-messages-extended-thinking-tool-use-interleaved */
@@ -864,13 +864,13 @@ export const streamBedrock: StreamFunction<"bedrock-converse-stream"> = (
 			},
 			anthropicOptions => {
 				const reasoning = options.reasoning;
-				const reasoningLevel = reasoning === undefined ? undefined : requireSupportedEffort(model, reasoning);
+				if (reasoning !== undefined) requireSupportedEffort(model, reasoning);
 				const effort = reasoning === undefined ? undefined : mapEffortToAnthropicAdaptiveEffort(model, reasoning);
 				const thinkingBudgetTokens =
-					reasoningLevel !== undefined &&
+					reasoning !== undefined &&
 					model.thinking?.mode !== "anthropic-adaptive" &&
 					model.thinking?.mode !== "effort"
-						? (options.thinkingBudgets?.[reasoningLevel] ?? DEFAULT_BEDROCK_THINKING_BUDGETS[reasoningLevel])
+						? (options.thinkingBudgets?.[reasoning] ?? DEFAULT_BEDROCK_THINKING_BUDGETS[reasoning])
 						: undefined;
 				return {
 					...anthropicOptions,
@@ -1763,7 +1763,7 @@ function applyBedrockThinkingBinding(
 	return result;
 }
 
-const DEFAULT_BEDROCK_THINKING_BUDGETS: Record<Effort, number> = {
+const DEFAULT_BEDROCK_THINKING_BUDGETS: Record<StandardEffort, number> = {
 	minimal: 1024,
 	low: 2048,
 	medium: 8192,
@@ -1824,8 +1824,8 @@ function buildAdditionalModelRequestFields(
 		return result;
 	}
 
-	const level = requireSupportedEffort(model, reasoning);
-	const budget = options.thinkingBudgets?.[level] ?? DEFAULT_BEDROCK_THINKING_BUDGETS[level];
+	requireSupportedEffort(model, reasoning);
+	const budget = options.thinkingBudgets?.[reasoning] ?? DEFAULT_BEDROCK_THINKING_BUDGETS[reasoning];
 
 	const result: Record<string, unknown> = {
 		thinking: {

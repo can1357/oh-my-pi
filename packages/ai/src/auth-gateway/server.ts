@@ -273,7 +273,7 @@ function buildStreamOptions(parsed: ParsedFormatRequest, model: Model<Api>, sign
 		opts.thinkingBudgets = { ...opts.thinkingBudgets, ...options.thinkingBudgets };
 	}
 	normalizeGatewayThinking(model, opts);
-	if (options.explicitThinkingBudgetTokens !== undefined) {
+	if (options.explicitThinkingBudgetTokens !== undefined && opts.reasoning !== Effort.Persistent) {
 		// Mirror Rust's `resolve_thinking_budget`: explicit budget pins onto
 		// whichever effort the client requested (or High when unspecified) and
 		// ALSO sets the effort so providers that gate on `reasoning` actually

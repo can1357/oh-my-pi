@@ -106,6 +106,18 @@ describe("/effort slash command", () => {
 		expect(h.effort?.getInlineHint?.("low")).toBeNull();
 	});
 
+	it("offers persistent as an explicit mode only when the model exposes it", async () => {
+		const h = harness({ efforts: [Effort.High, Effort.Max, Effort.Persistent] });
+		expect(await h.completions("per")).toEqual(["persistent"]);
+		await h.tui("/effort persistent");
+		expect(h.level()).toBe(ThinkingLevel.Persistent);
+		expect(h.events).toEqual(["status:Thinking set to persistent."]);
+		const regular = harness({ efforts: [Effort.High, Effort.Max] });
+		expect(await regular.completions("per")).toBeUndefined();
+		await regular.run("persistent");
+		expect(regular.outputs).toEqual([expect.stringContaining("Unknown thinking level: persistent")]);
+	});
+
 	it("rejects levels above the session ceiling and keeps cycling within it", async () => {
 		const h = harness({ ceiling: Effort.Low });
 		expect(await h.completions()).toEqual(["off", "auto", "low"]);

@@ -56,6 +56,7 @@ import type { ToolSession } from "../tools";
 import type { RenderedToolCatalog } from "../system-prompt";
 import type { ToolCommandState } from "../tools/tool-commands";
 import type { CodexAutoRedeemCoordinator } from "./codex-auto-reset";
+import type { PersistentThinking } from "./persistent-thinking";
 import type { SettingsGatedToolDelta, SystemPromptRebuilder } from "./session-tools";
 import type { AdvisorToolFactory } from "./session-advisors";
 import type { CostGateApi } from "./cost-gate";
@@ -363,6 +364,8 @@ export interface AgentSessionConfig {
 	reconcileSettingsGatedTools?: (isBuiltIn: (name: string) => boolean) => Promise<SettingsGatedToolDelta>;
 	/** Current session pre-LLM message transform pipeline. */
 	transformContext?: (messages: AgentMessage[], signal?: AbortSignal) => AgentMessage[] | Promise<AgentMessage[]>;
+	/** Main-loop controls to replay when native compaction rebuilds a previously sent prefix. */
+	persistentThinking?: PersistentThinking;
 	/** Provider request transform applied after message conversion. */
 	transformProviderContext?: (context: Context, model: Model, signal?: AbortSignal) => Context | Promise<Context>;
 	/**

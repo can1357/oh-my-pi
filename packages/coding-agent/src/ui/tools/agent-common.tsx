@@ -5,6 +5,7 @@
  * model badge of subagent rows.
  */
 import type { JSXNode } from "@oh-my-pi/pi-tui";
+import { thinkingColor } from "@oh-my-pi/pi-tui/theme/schema";
 import { stripControl } from "@oh-my-pi/pi-tui/text/sanitize";
 import { replaceTabs, truncateMiddle, visibleWidth } from "@oh-my-pi/pi-tui/text/width";
 import { formatNumber } from "@oh-my-pi/pi-utils";
@@ -13,21 +14,8 @@ import type { ConfiguredThinkingLevel } from "../../utils/render-utils";
 
 /** The theme token an agent row's model chip colors its thinking dot with (`thinkingLow`); none when off. */
 export function thinkingToken(level: ConfiguredThinkingLevel | undefined): string | undefined {
-	switch (level) {
-		case "minimal":
-			return "thinkingMinimal";
-		case "low":
-			return "thinkingLow";
-		case "medium":
-			return "thinkingMedium";
-		case "high":
-			return "thinkingHigh";
-		case "xhigh":
-		case "max":
-			return "thinkingXhigh";
-		default:
-			return undefined;
-	}
+	if (level === undefined || level === "off" || level === "auto" || level === "inherit") return undefined;
+	return thinkingColor(level);
 }
 
 /** An agent row's context fill and its `19K / 200K` label. */

@@ -13,6 +13,8 @@
  * in the background when stale; a refresh error shows in the head.
  */
 import type { Model } from "@oh-my-pi/pi-ai";
+import { Effort } from "@oh-my-pi/pi-catalog/effort";
+import { getSupportedEfforts } from "@oh-my-pi/pi-catalog/model-thinking";
 import { batch, computed, effect, type JSXNode, type KeyEvent, signal } from "@oh-my-pi/pi-tui";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import type { TspPickerLevel, TspPickerScope } from "@oh-my-pi/pi-wire";
@@ -91,6 +93,7 @@ const STEP_LABELS: Readonly<Record<string, string>> = {
 	high: "High",
 	xhigh: "XHigh",
 	max: "Max",
+	persistent: "Persistent",
 };
 
 /** The thinking color of a slider level (`max` falls back to `xhigh` in themes without one). */
@@ -208,18 +211,24 @@ export function ModelPicker(props: ModelPickerProps): JSXNode {
 
 	const mode = (): Mode => (taskMode() ? "task" : roleMode() ? "role" : "session");
 
+	/** A pending opt-in only applies on rows that offer it; it never becomes a request to switch thinking off. */
+	const pendingLevel = (model: Model): ConfiguredThinkingLevel | undefined => {
+		const level = thinking();
+		return level === Effort.Persistent && !getSupportedEfforts(model).includes(level) ? undefined : level;
+	};
+
 	/** The highlighted model's slider; session mode only. */
 	const slider = (): ThinkingSlider | undefined => {
 		const levelFor = options.thinkingLevelFor;
 		if (!levelFor || mode() !== "session") return undefined;
 		const model = browser.selected()?.model;
 		if (!model) return undefined;
-		return thinkingSlider(model, thinking() ?? levelFor(model));
+		return thinkingSlider(model, pendingLevel(model) ?? levelFor(model));
 	};
 
 	/** The pending level as picking `model` applies it; undefined when untouched or the model has no effort. */
 	const pendingThinking = (model: Model): ConfiguredThinkingLevel | undefined => {
-		const pending = thinking();
+		const pending = pendingLevel(model);
 		if (pending === undefined || mode() !== "session") return undefined;
 		const shown = thinkingSlider(model, pending);
 		return shown.disabled ? undefined : shown.value;

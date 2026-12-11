@@ -45,20 +45,20 @@ _STOP_REASON_VALUES: Final[frozenset[str]] = frozenset({"stop", "length", "toolU
 _decode_stop_reason = cast("Decoder[StopReason]", literal(_STOP_REASON_VALUES))
 
 
-Effort: TypeAlias = Literal["minimal", "low", "medium", "high", "xhigh", "max"]
-_EFFORT_VALUES: Final[frozenset[str]] = frozenset({"minimal", "low", "medium", "high", "xhigh", "max"})
+Effort: TypeAlias = Literal["minimal", "low", "medium", "high", "xhigh", "max", "persistent"]
+_EFFORT_VALUES: Final[frozenset[str]] = frozenset({"minimal", "low", "medium", "high", "xhigh", "max", "persistent"})
 _decode_effort = cast("Decoder[Effort]", literal(_EFFORT_VALUES))
 
 
-ThinkingLevel: TypeAlias = Literal["inherit", "off", "minimal", "low", "medium", "high", "xhigh", "max"]
+ThinkingLevel: TypeAlias = Literal["inherit", "off", "minimal", "low", "medium", "high", "xhigh", "max", "persistent"]
 """Thinking selector; `inherit` defers to a higher-level selector."""
-_THINKING_LEVEL_VALUES: Final[frozenset[str]] = frozenset({"inherit", "off", "minimal", "low", "medium", "high", "xhigh", "max"})
+_THINKING_LEVEL_VALUES: Final[frozenset[str]] = frozenset({"inherit", "off", "minimal", "low", "medium", "high", "xhigh", "max", "persistent"})
 _decode_thinking_level = cast("Decoder[ThinkingLevel]", literal(_THINKING_LEVEL_VALUES))
 
 
-ConfiguredThinkingLevel: TypeAlias = Literal["auto", "inherit", "off", "minimal", "low", "medium", "high", "xhigh", "max"]
+ConfiguredThinkingLevel: TypeAlias = Literal["auto", "inherit", "off", "minimal", "low", "medium", "high", "xhigh", "max", "persistent"]
 """User-configured thinking selector, including automatic selection."""
-_CONFIGURED_THINKING_LEVEL_VALUES: Final[frozenset[str]] = frozenset({"auto", "inherit", "off", "minimal", "low", "medium", "high", "xhigh", "max"})
+_CONFIGURED_THINKING_LEVEL_VALUES: Final[frozenset[str]] = frozenset({"auto", "inherit", "off", "minimal", "low", "medium", "high", "xhigh", "max", "persistent"})
 _decode_configured_thinking_level = cast("Decoder[ConfiguredThinkingLevel]", literal(_CONFIGURED_THINKING_LEVEL_VALUES))
 
 

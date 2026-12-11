@@ -1,6 +1,7 @@
 import { resolveCatalogPolicy } from "@oh-my-pi/pi-catalog/compat/catalog-policy";
 import { resolveResponsesWebSocketPreference } from "@oh-my-pi/pi-catalog/compat/responses-websocket";
 import type { Effort } from "@oh-my-pi/pi-catalog/effort";
+import { minimumSupportedEffort } from "@oh-my-pi/pi-catalog/model-thinking";
 import { $flag, cloneJsonTree, isUnexpectedSocketCloseMessage, logger, structuredCloneJSON } from "@oh-my-pi/pi-utils";
 import * as AIError from "../error";
 import { getEnvApiKey } from "../env-api-key";
@@ -153,7 +154,7 @@ export interface OpenAIResponsesOptions extends StreamOptions {
 	 * Pre-send transport failures may fall back to HTTP; sent generations never replay.
 	 */
 	preferWebsockets?: boolean;
-	reasoning?: "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
+	reasoning?: `${Effort}`;
 	reasoningSummary?: "auto" | "detailed" | "concise" | null;
 	serviceTier?: ServiceTier;
 	textVerbosity?: "low" | "medium" | "high";
@@ -1952,7 +1953,7 @@ function minimizedResponsesEffort(
 	model: Model<"openai-responses">,
 	options: OpenAIResponsesOptions | undefined,
 ): ResponsesStableEffort | undefined {
-	const lowest = options?.minimizeEffort ? model.thinking?.efforts[0] : undefined;
+	const lowest = options?.minimizeEffort ? minimumSupportedEffort(model) : undefined;
 	if (lowest === undefined) return undefined;
 	const wire = mapResponsesEffort(model, lowest);
 	return isResponsesStableEffort(wire) ? wire : undefined;

@@ -1,6 +1,6 @@
 import { scheduler } from "node:timers/promises";
 import { type } from "@oh-my-pi/omptype";
-import { getSupportedEfforts } from "@oh-my-pi/pi-catalog/model-thinking";
+import { minimumSupportedEffort } from "@oh-my-pi/pi-catalog/model-thinking";
 import { calculateCost } from "@oh-my-pi/pi-catalog/models";
 import {
 	applyCodexResidencyHeader,
@@ -181,7 +181,7 @@ import {
 import { normalizeToolCallId, redactSensitiveInObject, transformMessages } from "./transform-messages";
 
 export interface OpenAICodexResponsesOptions extends StreamOptions {
-	reasoning?: "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
+	reasoning?: CodexRequestOptions["reasoningEffort"];
 	/**
 	 * Run with the least reasoning the model allows; takes precedence over
 	 * `reasoning`. Sends the `none` tier where the catalog's disable mode is
@@ -1397,7 +1397,7 @@ function codexReasoningControls(
 	if (options?.forceReasoningOff) return { reasoningOff: true };
 	if (!options?.disableReasoning) return { reasoningEffort: options?.reasoning };
 	if (model.reasoning && model.compat.reasoningDisableMode === "none-effort") return { reasoningOff: true };
-	return { reasoningEffort: getSupportedEfforts(model)[0] };
+	return { reasoningEffort: minimumSupportedEffort(model) };
 }
 
 /** Serialize normal Codex turns and V2 compaction with the same cacheable prefix. */

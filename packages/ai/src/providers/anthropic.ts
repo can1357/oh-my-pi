@@ -7,7 +7,11 @@ import {
 import { isKimiCodeEndpoint } from "@oh-my-pi/pi-catalog/compat/kimi-code";
 import { hostMatchesUrl, isVertexRawPredictUrl, modelMatchesHost } from "@oh-my-pi/pi-catalog/hosts";
 import type { Effort } from "@oh-my-pi/pi-catalog/effort";
-import { mapEffortToAnthropicAdaptiveEffort } from "@oh-my-pi/pi-catalog/model-thinking";
+import {
+	getSupportedStandardEfforts,
+	mapEffortToAnthropicAdaptiveEffort,
+	minimumSupportedEffort,
+} from "@oh-my-pi/pi-catalog/model-thinking";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import type { ModelSpec } from "@oh-my-pi/pi-catalog/types";
 import { calculateCost, getBundledModel } from "@oh-my-pi/pi-catalog/models";
@@ -3840,11 +3844,12 @@ export function resolveAnthropicCompactionEffort(
 	const records = collectAnthropicControlRecords(messages);
 	if (!records.some(record => record.controls.effort)) return requested;
 	const inForce = planAnthropicEffortControls(undefined, messages, records, true, undefined, false).record?.tail;
-	if (!inForce) return requested && (model.thinking?.efforts.at(-1) ?? requested);
+	if (!inForce) return requested && (getSupportedStandardEfforts(model).at(-1) ?? requested);
 	if (requested && mapEffortToAnthropicAdaptiveEffort(model, requested) === inForce) return requested;
 	return (
-		model.thinking?.efforts?.findLast(effort => mapEffortToAnthropicAdaptiveEffort(model, effort) === inForce) ??
-		requested
+		getSupportedStandardEfforts(model).findLast(
+			effort => mapEffortToAnthropicAdaptiveEffort(model, effort) === inForce,
+		) ?? requested
 	);
 }
 
@@ -4177,9 +4182,8 @@ function buildParams(
 		? { model: effectiveModel, legacy: !compactionRequest && !signedReplay }
 		: undefined;
 	// `minimizeEffort` lowers only an effort a per-message control can carry.
-	const lowestEffort = model.thinking?.efforts[0];
+	const lowestEffort = options?.minimizeEffort ? minimumSupportedEffort(model) : undefined;
 	const minimizedEffort =
-		options?.minimizeEffort &&
 		outputConfigEffort !== undefined &&
 		lowestEffort !== undefined &&
 		model.compat.supportsPerMessageEffort === true &&

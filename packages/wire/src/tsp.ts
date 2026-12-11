@@ -1346,7 +1346,7 @@ export interface TspAgentProps {
  * turns into a flickering fireball at `max`. Leaf; the terminal draws everything.
  */
 export interface TspEffortProps {
-	/** `off`, `minimal`, `low`, `medium`, `high`, `xhigh` or `max`; anything else (e.g. `auto`) draws an empty dashed ring. */
+	/** `off` through `max` fill the ring. Non-depth selectors (`auto`, `persistent`) draw an empty dashed ring. */
 	level: string;
 }
 

@@ -151,7 +151,7 @@ export interface ThinkingConfig {
 	/** Provider-specific transport used to encode the selected effort. */
 	mode: ThinkingControlMode;
 	/**
-	 * Supported user-facing efforts, ordered least → most intensive. Never
+	 * Supported depths, least → most intensive, then any opt-in mode. Never
 	 * empty: a reasoning model without a controllable effort surface carries
 	 * `thinking: undefined` instead of an empty list.
 	 */
@@ -1967,6 +1967,10 @@ export interface Model<TApi extends Api = Api> {
 	 * Informational: omp's turns and compaction both use full Responses unless `PI_CODEX_RESPONSES_LITE` opts in.
 	 */
 	useResponsesLite?: boolean;
+	/** Explicit Codex `supported_reasoning_levels` evidence. Absent lists defer to the bundled policy. */
+	supportsPersistentThinking?: boolean;
+	/** Codex turn budget for a user-selected persistent turn, in seconds. */
+	persistentTurnBudget?: { budgetSeconds: number; refreshIntervalSeconds?: number };
 	/**
 	 * Service-tier ids the provider advertises for this model (Codex discovery
 	 * `service_tiers[].id`, or an OpenAI-compatible `/v1/models` row's

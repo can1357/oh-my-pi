@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Choose `/effort persistent` or `--thinking persistent` on supported Codex models such as GPT-6.3 Astra for long-running work with a renewable task deadline.
+
 ### Changed
 
 - `/fast` and `/ultrafast` autocomplete now indicate when the current model has no matching speed tier

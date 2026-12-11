@@ -2104,7 +2104,8 @@
 				"medium",
 				"high",
 				"xhigh",
-				"max"
+				"max",
+				"persistent"
 			],
 			"type": "string"
 		},
@@ -2117,7 +2118,8 @@
 				"medium",
 				"high",
 				"xhigh",
-				"max"
+				"max",
+				"persistent"
 			],
 			"type": "string",
 			"description": "Thinking selector; `inherit` defers to a higher-level selector."
@@ -2132,7 +2134,8 @@
 				"medium",
 				"high",
 				"xhigh",
-				"max"
+				"max",
+				"persistent"
 			],
 			"type": "string",
 			"description": "User-configured thinking selector, including automatic selection."
