@@ -184,6 +184,7 @@ The variables below supply credentials after runtime/config overrides and stored
 | `otari`                          | `OTARI_API_KEY`                                                                     |
 | `verda`                          | `VERDA_INFERENCE_API_KEY`                                                           |
 | `sarvam`                         | `SARVAM_API_KEY`                                                                    |
+| `malibu`                         | `MALIBU_API_KEY`                                                                    |
 | `aimlapi`                        | `AIMLAPI_API_KEY`                                                                   |
 | `gitlab-duo`, `gitlab-duo-agent` | `GITLAB_TOKEN`                                                                      |
 | `opencode-zen`, `opencode-go`    | `OPENCODE_API_KEY`                                                                  |

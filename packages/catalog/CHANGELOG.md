@@ -5,6 +5,7 @@
 ### Added
 
 - Added the `fireworks-nexus` provider: the `auto` router plus the open models and serving lanes your Nexus plan includes ([#23851](https://github.com/can1357/oh-my-pi/pull/23851) by [@eggpeat](https://github.com/eggpeat)).
+- Added the Malibu (`malibu`) provider (`https://api.malibu.tech/v1`) with live `/v1/models` capabilities and `/v1/rate-card` pricing discovery. Sign in with `/login malibu` or set `MALIBU_API_KEY` ([#22405](https://github.com/can1357/oh-my-pi/pull/22405) by [@Augustas11](https://github.com/Augustas11)).
 
 ## [19.8.9] - 2026-12-22
 
