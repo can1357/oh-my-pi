@@ -47,6 +47,33 @@ describe("getEditorConfigFormatting", () => {
 		expect(getEditorConfigFormatting(path.join(tempDir, "a.yaml")).tabSize).toBe(2);
 	});
 
+	it("lets `unset` clear values from an earlier section or a parent .editorconfig", async () => {
+		await fs.writeFile(
+			path.join(tempDir, ".editorconfig"),
+			["root = true", "[*]", "indent_style = space", "indent_size = 4", "tab_width = 4", ""].join("\n"),
+		);
+		await fs.mkdir(path.join(tempDir, "go"));
+		await fs.writeFile(
+			path.join(tempDir, "go", ".editorconfig"),
+			["[*.go]", "indent_style = unset", "indent_size = unset", "tab_width = unset", ""].join("\n"),
+		);
+		expect(getEditorConfigFormatting(path.join(tempDir, "go", "main.go"))).toEqual({});
+		expect(getEditorConfigFormatting(path.join(tempDir, "go", "notes.txt"))).toEqual({
+			tabSize: 4,
+			insertSpaces: true,
+		});
+
+		// Within one file, a later section's `unset` clears an earlier section's value.
+		await fs.mkdir(path.join(tempDir, "docs"));
+		await fs.writeFile(
+			path.join(tempDir, "docs", ".editorconfig"),
+			["root = true", "[*]", "indent_style = tab", "indent_size = 2", "[*.md]", "indent_size = unset", ""].join(
+				"\n",
+			),
+		);
+		expect(getEditorConfigFormatting(path.join(tempDir, "docs", "README.md"))).toEqual({ insertSpaces: false });
+	});
+
 	it("never throws on null/empty paths or paths with overlong components", () => {
 		expect(getEditorConfigFormatting(null)).toEqual({});
 		expect(getEditorConfigFormatting("")).toEqual({});
