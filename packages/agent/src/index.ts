@@ -2,6 +2,8 @@
 export * from "./agent";
 // Loop functions
 export * from "./agent-loop";
+// Owner-worded tool descriptions a fork sends to share its owner's cached prefix
+export * from "./inherited-tool-descriptions";
 // Append-only context mode
 export * from "./append-only-context";
 // Compaction
@@ -18,7 +20,7 @@ export * from "./replay-policy";
 export * from "./run-collector";
 // Tool definitions remembered for Anthropic inactive-tool re-declaration
 export * from "./sent-tool-definitions";
-// Speculative execution coordinator
+// Tool-owned stream speculation coordinator
 export * from "./speculative-execution";
 // Telemetry
 export * from "./telemetry";
@@ -32,5 +34,3 @@ export * from "./tokenizer";
 export * from "./tool-arguments";
 // Types
 export * from "./types";
-// Yield utilities for Bun event-loop busy-wait prevention
-export * from "./utils/yield";

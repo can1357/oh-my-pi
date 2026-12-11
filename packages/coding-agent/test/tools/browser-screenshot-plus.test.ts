@@ -1,40 +1,16 @@
 import { afterAll, describe, expect, test } from "bun:test";
 import * as fs from "node:fs/promises";
-import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import type { Model } from "@oh-my-pi/pi-ai";
+import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { disposeAllVmContexts } from "@oh-my-pi/pi-coding-agent/eval/js/context-manager";
 import { createBrowserPrelude } from "@oh-my-pi/pi-coding-agent/tools/browser";
 import { releaseAllTabs } from "@oh-my-pi/pi-coding-agent/tools/browser/tab-supervisor";
+import { EvalTool } from "@oh-my-pi/pi-coding-agent/tools/eval";
 import type { ScreenshotResult } from "@oh-my-pi/pi-coding-agent/tools/browser/tab-protocol";
-import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools/index";
+import { browserHarness, browserSession, resultText, browserValue, htmlUrl } from "../helpers/Ucodingagen5";
 import { chromiumAvailable } from "./chromium-probe";
 
 const CHROMIUM_AVAILABLE = await chromiumAvailable();
-
-function createHost() {
-	const session: ToolSession = {
-		cwd: process.cwd(),
-		hasUI: false,
-		getSessionFile: () => null,
-		getSessionSpawns: () => "*",
-		settings: Settings.isolated({
-			"browser.enabled": true,
-			"browser.headless": true,
-			"browser.cmux": false,
-			"browser.tern": false,
-			"tools.maxTimeout": 0,
-		}),
-	};
-	const prelude = createBrowserPrelude(session);
-	return (parameters: unknown) =>
-		prelude.invoke(parameters, { session, toolCallId: `browser-screenshot-plus-${crypto.randomUUID()}` });
-}
-
-function valueFrom<T>(result: { details?: unknown }): T {
-	if (!result.details || typeof result.details !== "object" || !("value" in result.details)) {
-		throw new Error("Browser result did not include a value");
-	}
-	return result.details.value as T;
-}
 
 afterAll(async () => {
 	await releaseAllTabs({ kill: true });
@@ -43,8 +19,9 @@ afterAll(async () => {
 
 describe.skipIf(!CHROMIUM_AVAILABLE)("browser screenshot parity", () => {
 	test("annotates observed ids, detects pixel changes, writes JPEG screenshots, and prints PDF", async () => {
-		const invoke = createHost();
+		const { invoke, tab: forTab } = browserHarness();
 		const name = `screenshot-plus-${crypto.randomUUID()}`;
+		const tab = forTab(name);
 		const html = `<!doctype html><html><head><style>
 body { margin: 0; width: 800px; height: 600px; background: white; }
 button { margin: 80px; width: 180px; height: 60px; }
@@ -52,108 +29,55 @@ button { margin: 80px; width: 180px; height: 60px; }
 </style></head><body>
 <button onclick="document.title='clicked'">Submit</button><div id="change"></div>
 </body></html>`;
-		await invoke({
-			action: "open",
-			name,
-			url: `data:text/html,${encodeURIComponent(html)}`,
-			viewport: { width: 800, height: 600 },
-		});
+		await tab.open(htmlUrl(html), { width: 800, height: 600 });
 		try {
-			const observed = valueFrom<{ elements: Array<{ id: number; role: string; name?: string }> }>(
-				await invoke({ action: "call", name, chain: [{ method: "observe", args: [] }] }),
+			const observed = browserValue<{ elements: Array<{ id: number; role: string; name?: string }> }>(
+				await tab.call("observe"),
 			);
 			const button = observed.elements.find(element => element.role === "button" && element.name === "Submit");
-			expect(button).toBeDefined();
+			if (!button) throw new Error("Submit button was not observed");
 
 			// Regression: puppeteer returns a Uint8Array; encoding it with
 			// `toString("base64")` produced decimal text that decoded to garbage
 			// (0x0 dimensions, "image decoder failed", corrupt file on disk).
-			const plain = await invoke({ action: "call", name, chain: [{ method: "screenshot", args: [] }] });
-			const plainText = plain.content
-				.filter(block => block.type === "text")
-				.map(block => block.text)
-				.join("\n");
+			const plain = await tab.call("screenshot");
+			const plainText = resultText(plain);
 			expect(plainText).not.toContain("image decoder failed");
-			expect(plainText).toMatch(/Dimensions: [1-9]\d*x[1-9]\d*/);
-			const plainShots =
-				plain.details && typeof plain.details === "object" && "screenshots" in plain.details
-					? plain.details.screenshots
-					: undefined;
-			// The prelude reports the worker's ScreenshotResult[] verbatim under details.screenshots.
-			const plainInfo = Array.isArray(plainShots) ? (plainShots as ScreenshotResult[])[0] : undefined;
+			expect(plainText.split("\n")[0]).toMatch(/^Screenshot [1-9]\d*x[1-9]\d*\./);
+			const [plainInfo] = screenshots(plain);
 			if (!plainInfo) throw new Error("Expected one screenshot result");
-			expect(plainInfo.width).toBeGreaterThan(0);
-			const plainMeta = await new Bun.Image(await fs.readFile(plainInfo.dest)).metadata();
+			const plainMeta = await new Bun.Image(await Bun.file(plainInfo.dest).bytes()).metadata();
 			expect(plainMeta.width).toBe(plainInfo.width);
 
-			const annotated = await invoke({
-				action: "call",
-				name,
-				chain: [{ method: "screenshot", args: [{ annotate: true }] }],
-			});
-			const legendText = annotated.content
-				.filter(block => block.type === "text")
-				.map(block => block.text)
-				.join("\n");
-			expect(legendText).toContain(`[${button?.id}] button "Submit"`);
+			const annotated = await tab.call("screenshot", { annotate: true });
+			const legendText = resultText(annotated);
+			expect(legendText).toContain(`[${button.id}] button "Submit"`);
 			await invoke({
 				action: "call",
 				name,
 				chain: [
-					{ method: "id", args: [button?.id] },
+					{ method: "id", args: [button.id] },
 					{ method: "click", args: [] },
 				],
 			});
-			expect(valueFrom<string>(await invoke({ action: "call", name, chain: [{ method: "title", args: [] }] }))).toBe(
-				"clicked",
-			);
+			expect(browserValue<string>(await tab.call("title"))).toBe("clicked");
 
 			type ChangeResult = { path?: string; changed: boolean; revision: number; pixelChangeRatio: number };
-			const first = valueFrom<ChangeResult>(
-				await invoke({
-					action: "call",
-					name,
-					chain: [{ method: "screenshot", args: [{ ifChanged: true, silent: true }] }],
-				}),
-			);
-			const staticCapture = valueFrom<ChangeResult>(
-				await invoke({
-					action: "call",
-					name,
-					chain: [{ method: "screenshot", args: [{ ifChanged: true, silent: true }] }],
-				}),
+			const first = browserValue<ChangeResult>(await tab.call("screenshot", { ifChanged: true, silent: true }));
+			const staticCapture = browserValue<ChangeResult>(
+				await tab.call("screenshot", { ifChanged: true, silent: true }),
 			);
 			expect(first).toMatchObject({ changed: true, revision: 1 });
 			expect(staticCapture).toEqual({ changed: false, revision: 1, pixelChangeRatio: 0 });
-			const baselinePath = valueFrom<string>(
-				await invoke({
-					action: "call",
-					name,
-					chain: [{ method: "screenshot", args: [{ format: "png", silent: true }] }],
-				}),
-			);
+			const baselinePath = browserValue<string>(await tab.call("screenshot", { format: "png", silent: true }));
 
-			await invoke({
-				action: "call",
-				name,
-				chain: [{ method: "evaluate", args: ["document.querySelector('#change').style.background = '#e62929'"] }],
-			});
-			const changed = valueFrom<ChangeResult>(
-				await invoke({
-					action: "call",
-					name,
-					chain: [{ method: "screenshot", args: [{ ifChanged: true, silent: true }] }],
-				}),
-			);
+			await tab.call("evaluate", "document.querySelector('#change').style.background = '#e62929'");
+			const changed = browserValue<ChangeResult>(await tab.call("screenshot", { ifChanged: true, silent: true }));
 			expect(changed.changed).toBe(true);
 			expect(changed.revision).toBe(2);
 			expect(changed.pixelChangeRatio).toBeGreaterThan(0);
-			const diff = valueFrom<{ pixelChangeRatio: number; changed: boolean; diffPath: string }>(
-				await invoke({
-					action: "call",
-					name,
-					chain: [{ method: "diffScreenshot", args: [baselinePath] }],
-				}),
+			const diff = browserValue<{ pixelChangeRatio: number; changed: boolean; diffPath: string }>(
+				await tab.call("diffScreenshot", baselinePath),
 			);
 			expect(diff.changed).toBe(true);
 			expect(diff.pixelChangeRatio).toBeGreaterThan(0);
@@ -173,40 +97,158 @@ button { margin: 80px; width: 180px; height: 60px; }
 					},
 				],
 			});
-			const suppressed = valueFrom<ChangeResult>(
-				await invoke({
-					action: "call",
-					name,
-					chain: [{ method: "screenshot", args: [{ threshold: 0.1, silent: true }] }],
-				}),
-			);
+			const suppressed = browserValue<ChangeResult>(await tab.call("screenshot", { threshold: 0.1, silent: true }));
 			expect(suppressed.changed).toBe(false);
 			expect(suppressed.pixelChangeRatio).toBeGreaterThan(0);
 			expect(suppressed.pixelChangeRatio).toBeLessThan(0.1);
 
-			const jpegPath = valueFrom<string>(
-				await invoke({
-					action: "call",
-					name,
-					chain: [{ method: "screenshot", args: [{ format: "jpeg", quality: 75, silent: true }] }],
-				}),
+			const jpegPath = browserValue<string>(
+				await tab.call("screenshot", { format: "jpeg", quality: 75, silent: true }),
 			);
 			expect(jpegPath.endsWith(".jpg")).toBe(true);
 			const jpeg = await fs.readFile(jpegPath);
 			expect([...jpeg.subarray(0, 2)]).toEqual([0xff, 0xd8]);
 
-			const pdfPath = valueFrom<string>(
-				await invoke({
-					action: "call",
-					name,
-					chain: [{ method: "pdf", args: [{ printBackground: true }] }],
-				}),
-			);
+			const pdfPath = browserValue<string>(await tab.call("pdf", { printBackground: true }));
 			const pdf = await fs.readFile(pdfPath);
-			expect(pdf.byteLength).toBeGreaterThan(100);
 			expect(pdf.subarray(0, 4).toString()).toBe("%PDF");
 		} finally {
-			await invoke({ action: "close", name, kill: true }).catch(() => undefined);
+			await tab.close();
 		}
 	}, 30_000);
+
+	/** A page whose 40px button at (`left`, `top`) titles the document "hit"; a click anywhere else titles it "miss x,y". */
+	function targetPage(left: number, top: number): string {
+		const html = `<!doctype html><html><head><style>
+body { margin: 0; }
+#target { position: absolute; left: ${left}px; top: ${top}px; width: 40px; height: 40px; }
+</style></head><body>
+<button id="target" onclick="event.stopPropagation(); document.title = 'hit'">Go</button>
+<script>document.addEventListener("click", event => { document.title = "miss " + event.clientX + "," + event.clientY; });</script>
+</body></html>`;
+		return htmlUrl(html);
+	}
+
+	function screenshots(shot: { details?: unknown }): ScreenshotResult[] {
+		return shot.details && typeof shot.details === "object" && "screenshots" in shot.details
+			? (shot.details.screenshots as ScreenshotResult[])
+			: [];
+	}
+
+	function shownSize(shot: { details?: unknown }): [number, number] {
+		const [image] = screenshots(shot);
+		return [image?.width ?? 0, image?.height ?? 0];
+	}
+
+	/** Run `body` with opens going to headless Chromium: backend overrides would send them to a relay or cmux surface. */
+	async function withoutBackendOverrides(body: () => Promise<void>): Promise<void> {
+		const savedEnv = { ...process.env };
+		for (const key of ["PI_BROWSER_RELAY", "PI_BROWSER_CMUX", "PI_BROWSER_TERN"]) delete process.env[key];
+		try {
+			await body();
+		} finally {
+			Object.assign(process.env, savedEnv);
+		}
+	}
+
+	function coordinateTest(
+		viewport: { width: number; height: number; scale: number },
+		center: readonly [number, number],
+		size: readonly [number, number],
+		model?: Model,
+		extra?: (fixture: {
+			click: (coords: readonly number[], options?: { css: boolean }) => Promise<void>;
+			call: (method: string, ...args: unknown[]) => Promise<unknown>;
+			caption: string;
+			position: number[];
+		}) => Promise<void>,
+	) {
+		return withoutBackendOverrides(async () => {
+			const { tab: forTab } = browserHarness(browserSession({}, { getActiveModel: () => model }));
+			const tab = forTab(`screenshot-click-${crypto.randomUUID()}`);
+			try {
+				await tab.open(targetPage(center[0] - 20, center[1] - 20), viewport);
+				const shot = await tab.call("screenshot");
+				expect(shownSize(shot)).toEqual([...size]);
+				const position = [
+					Math.round((center[0] * size[0]) / viewport.width),
+					Math.round((center[1] * size[1]) / viewport.height),
+				];
+				const click = async (coords: readonly number[], options?: { css: boolean }) => {
+					await tab.call("clickAt", ...coords, ...(options ? [options] : []));
+					expect(browserValue(await tab.call("title"))).toBe("hit");
+				};
+				await click(position);
+				await extra?.({ click, call: tab.call, caption: resultText(shot), position });
+			} finally {
+				await tab.close();
+			}
+		});
+	}
+
+	// Scale 0 keeps the browser's own device scale (1 in headless Chromium).
+	test.each([1.25, 0])(
+		"at device scale %p the screenshot uses CSS pixels",
+		scale => coordinateTest({ width: 1200, height: 700, scale }, [720, 520], [1200, 700]),
+		30_000,
+	);
+
+	test("sizes the screenshot to Claude's image patch budget before reporting a position", async () => {
+		const model = getBundledModel("anthropic", "claude-sonnet-4-6");
+		if (!model) throw new Error("Expected bundled anthropic/claude-sonnet-4-6");
+		await coordinateTest({ width: 1440, height: 900, scale: 1 }, [1400, 860], [1389, 868], model);
+	}, 30_000);
+
+	test("a 1920x1080 screenshot passes through an Eval cell at full size, with no second resize", async () => {
+		await withoutBackendOverrides(async () => {
+			const session = browserSession(
+				{},
+				{
+					getSessionSpawns: () => null,
+					getEvalSessionId: () => "browser-screenshot-eval",
+					getEvalPreludes: () => [prelude],
+				},
+			);
+			const prelude = createBrowserPrelude(session);
+			const name = `screenshot-eval-${crypto.randomUUID()}`;
+			// Eval shrinks any other cell image past 1568px and says so in a note of its own.
+			const result = await new EvalTool(session).execute("browser-screenshot-eval", {
+				language: "js",
+				timeout: 30,
+				code: `const tab = await browser.open({ name: ${JSON.stringify(name)}, url: ${JSON.stringify(targetPage(700, 500))}, viewport: { width: 1920, height: 1080, scale: 1 } });
+await tab.screenshot();
+await tab.close();`,
+			});
+			const images = result.content.filter(block => block.type === "image");
+			expect(images).toHaveLength(1);
+			const [image] = images;
+			if (image?.type !== "image") throw new Error("The cell showed no screenshot");
+			const shown = await new Bun.Image(Buffer.from(image.data, "base64")).metadata();
+			expect([shown.width, shown.height]).toEqual([1920, 1080]);
+			const text = resultText(result);
+			expect(text).toContain("Screenshot 1920x1080.");
+			expect(text).not.toContain("displayed at");
+		});
+	}, 30_000);
+
+	test(
+		"keeps scaled and explicit CSS clicks distinct and rejects stale image coordinates",
+		() =>
+			coordinateTest(
+				{ width: 2500, height: 1500, scale: 1 },
+				[1720, 1120],
+				[2000, 1200],
+				undefined,
+				async ({ click, call, caption, position }) => {
+					expect(caption).toContain("2500x1500 viewport");
+					await call("evaluate", "document.title = ''");
+					await click([1720, 1120], { css: true });
+					await call("emulate", { viewport: { width: 1000, height: 600 } });
+					const failure: unknown = await call("clickAt", ...position).catch(error => error);
+					if (!(failure instanceof Error)) throw new Error("clickAt accepted coordinates from a stale screenshot");
+					expect(failure.message).toContain("new screenshot");
+				},
+			),
+		60_000,
+	);
 });

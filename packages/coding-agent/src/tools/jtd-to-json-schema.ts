@@ -1,13 +1,7 @@
 /**
- * Convert JSON Type Definition (JTD) to JSON Schema.
- *
- * JTD (RFC 8927) is a simpler schema format. This converter allows users to
- * write schemas in JTD and have them converted to JSON Schema for model APIs.
- *
- * @see https://jsontypedef.com/
+ * Convert JSON Type Definition (JTD, RFC 8927) schemas to JSON Schema for model APIs.
  * @see https://datatracker.ietf.org/doc/html/rfc8927
  */
-
 import { isRecord } from "@oh-my-pi/pi-utils";
 import type { JTDPrimitive } from "./jtd-utils.js";
 import {
@@ -34,6 +28,11 @@ const primitiveMap: Record<JTDPrimitive, string> = {
 	uint32: "integer",
 };
 
+/** JTD primitives JSON Schema never names (`int32`, `float64`, …). */
+function isJTDOnlyType(type: unknown): boolean {
+	return typeof type === "string" && type !== "boolean" && type !== "string" && Object.hasOwn(primitiveMap, type);
+}
+
 function convertSchema(schema: unknown): unknown {
 	if (schema === null || typeof schema !== "object") return {};
 	const converted = convertSchemaForm(schema);
@@ -41,347 +40,165 @@ function convertSchema(schema: unknown): unknown {
 }
 
 function convertSchemaForm(schema: unknown): unknown {
-	// Enum form: { enum: ["a", "b"] } → { enum: ["a", "b"] }
-	if (isJTDEnum(schema)) {
-		return { enum: schema.enum };
-	}
-
-	// Elements form: { elements: { type: "string" } } → { type: "array", items: ... }
-	if (isJTDElements(schema)) {
-		return {
-			type: "array",
-			items: convertSchema(schema.elements),
-		};
-	}
-
-	// Type form: { type: "string" } → { type: "string" }
-	if (isJTDType(schema)) {
-		const jsonType = primitiveMap[schema.type as JTDPrimitive];
-		if (!jsonType) {
-			return { type: schema.type };
-		}
-		return { type: jsonType };
-	}
-	// Values form: { values: { type: "string" } } → { type: "object", additionalProperties: ... }
-	if (isJTDValues(schema)) {
-		return {
-			type: "object",
-			additionalProperties: convertSchema(schema.values),
-		};
-	}
-
-	// Properties form: { properties: {...}, optionalProperties: {...} }
+	if (isJTDEnum(schema)) return { enum: schema.enum };
+	if (isJTDElements(schema)) return { type: "array", items: convertSchema(schema.elements) };
+	if (isJTDType(schema)) return { type: primitiveMap[schema.type as JTDPrimitive] ?? schema.type };
+	if (isJTDValues(schema)) return { type: "object", additionalProperties: convertSchema(schema.values) };
 	if (isJTDProperties(schema)) {
 		const properties: Record<string, unknown> = {};
-		const required: string[] = [];
-
-		// Required properties
-		if (schema.properties) {
-			for (const [key, value] of Object.entries(schema.properties)) {
-				properties[key] = convertSchema(value);
-				required.push(key);
-			}
+		const declared: Record<string, unknown> = { ...schema.properties, ...schema.optionalProperties };
+		for (const key in declared) {
+			if (Object.hasOwn(declared, key)) properties[key] = convertSchema(declared[key]);
 		}
-
-		// Optional properties
-		if (schema.optionalProperties) {
-			for (const [key, value] of Object.entries(schema.optionalProperties)) {
-				properties[key] = convertSchema(value);
-			}
-		}
-
-		const result: Record<string, unknown> = {
-			type: "object",
-			properties,
-			additionalProperties: false,
-		};
-
-		if (required.length > 0) {
-			result.required = required;
-		}
-
-		return result;
+		const required = Object.keys(schema.properties ?? {});
+		return { type: "object", properties, additionalProperties: false, ...(required.length > 0 ? { required } : {}) };
 	}
-
-	// Discriminator form: { discriminator: "type", mapping: { ... } }
 	if (isJTDDiscriminator(schema)) {
-		const oneOf: unknown[] = [];
-
-		for (const [tag, props] of Object.entries(schema.mapping)) {
+		const { discriminator } = schema;
+		const oneOf = Object.entries(schema.mapping).map(([tag, props]) => {
 			const converted = convertSchema(props) as Record<string, unknown>;
-			// Add the discriminator property
 			const properties = (converted.properties || {}) as Record<string, unknown>;
-			properties[schema.discriminator] = { const: tag };
-
+			properties[discriminator] = { const: tag };
 			const required = ((converted.required as string[]) || []).slice();
-			if (!required.includes(schema.discriminator)) {
-				required.push(schema.discriminator);
-			}
-
-			oneOf.push({
-				...converted,
-				properties,
-				required,
-			});
-		}
-
+			if (!required.includes(discriminator)) required.push(discriminator);
+			return { ...converted, properties, required };
+		});
 		return { oneOf };
 	}
-
-	// Ref form: { ref: "MyType" } → { $ref: "#/$defs/MyType" }
-	if (isJTDRef(schema)) {
-		return { $ref: `#/$defs/${schema.ref}` };
-	}
-
-	// Empty form: {} → {} (accepts anything)
+	if (isJTDRef(schema)) return { $ref: `#/$defs/${schema.ref}` };
+	// Empty form accepts anything.
 	return {};
 }
 
-const jtdOnlyPrimitiveTypes: Record<string, true> = {
-	timestamp: true,
-	float32: true,
-	float64: true,
-	int8: true,
-	uint8: true,
-	int16: true,
-	uint16: true,
-	int32: true,
-	uint32: true,
-};
+/** Whether `test` holds for every own entry of `record`. */
+function everyOwn(record: Record<string, unknown>, test: (value: unknown, key: string) => boolean): boolean {
+	for (const key in record) {
+		if (Object.hasOwn(record, key) && !test(record[key], key)) return false;
+	}
+	return true;
+}
 
-/** Every keyword RFC 8927 defines. A member outside this set proves the document is JSON Schema. */
-const jtdKeywords: Record<string, true> = {
-	definitions: true,
-	metadata: true,
-	nullable: true,
-	ref: true,
-	type: true,
-	enum: true,
-	elements: true,
-	properties: true,
-	optionalProperties: true,
-	additionalProperties: true,
-	values: true,
-	discriminator: true,
-	mapping: true,
-};
+const isJTDSchemaMap = (map: unknown): boolean => map === undefined || (isRecord(map) && everyOwn(map, isJTDDocument));
+const isString = (value: unknown): boolean => typeof value === "string";
 
-/** JTD sub-schema maps, recursed by {@link isJTDDocument}. `metadata` stays opaque: it holds arbitrary user data. */
-const jtdSchemaMaps = ["properties", "optionalProperties", "definitions", "mapping"] as const;
+/** RFC 8927 keywords whose values are constrained; `metadata` alone is opaque. */
+const jtdKeywordValues: Record<string, (value: unknown) => boolean> = {
+	type: value => typeof value === "string" && Object.hasOwn(primitiveMap, value),
+	enum: value => Array.isArray(value) && value.every(isString),
+	ref: isString,
+	discriminator: isString,
+	nullable: value => typeof value === "boolean",
+	additionalProperties: value => typeof value === "boolean",
+	elements: isJTDDocument,
+	values: isJTDDocument,
+	properties: isJTDSchemaMap,
+	optionalProperties: isJTDSchemaMap,
+	definitions: isJTDSchemaMap,
+	mapping: isJTDSchemaMap,
+};
+const jtdValueKeys = Object.keys(jtdKeywordValues);
 
 /**
- * Check that `schema` and every sub-schema it reaches stay inside the JTD grammar
- * (RFC 8927 §2): known keywords only, `type` limited to the JTD primitives, and the
- * scalar keywords carrying their declared value types.
- *
- * Used to resolve documents whose root parses as both formats. JSON Schema reaches
- * here through keywords JTD never defines (`items`, `required`, `$ref`, `anyOf`, …)
- * or through `type` values JTD never allows (`"object"`, `"array"`, `"integer"`), so
- * one such node rules the whole document out.
+ * Whether `schema` and every sub-schema stay inside the JTD grammar (RFC 8927 §2). Resolves
+ * documents whose root parses as both formats: one JSON Schema-only keyword (`items`, `$ref`, …)
+ * or `type` (`"object"`, `"integer"`, …) anywhere rules the whole document out.
  */
 function isJTDDocument(schema: unknown): boolean {
 	if (!isRecord(schema)) return false;
-
 	for (const key in schema) {
-		if (!Object.hasOwn(schema, key)) continue;
-		if (!Object.hasOwn(jtdKeywords, key)) return false;
+		if (Object.hasOwn(schema, key) && key !== "metadata" && !Object.hasOwn(jtdKeywordValues, key)) return false;
 	}
-
-	if ("type" in schema && !(typeof schema.type === "string" && Object.hasOwn(primitiveMap, schema.type))) return false;
-	if ("enum" in schema && !(Array.isArray(schema.enum) && schema.enum.every(value => typeof value === "string"))) {
-		return false;
+	// Known keywords constrain the declaration even when supplied by its prototype or non-enumerable.
+	for (const key of jtdValueKeys) {
+		if (key in schema && !jtdKeywordValues[key](schema[key])) return false;
 	}
-	if ("ref" in schema && typeof schema.ref !== "string") return false;
-	if ("discriminator" in schema && typeof schema.discriminator !== "string") return false;
-	if ("nullable" in schema && typeof schema.nullable !== "boolean") return false;
-	if ("additionalProperties" in schema && typeof schema.additionalProperties !== "boolean") return false;
-	if ("elements" in schema && !isJTDDocument(schema.elements)) return false;
-	if ("values" in schema && !isJTDDocument(schema.values)) return false;
-
-	for (const mapKeyword of jtdSchemaMaps) {
-		const map = schema[mapKeyword];
-		if (map === undefined) continue;
-		if (!isRecord(map)) return false;
-		for (const name in map) {
-			if (!Object.hasOwn(map, name)) continue;
-			if (!isJTDDocument(map[name])) return false;
-		}
-	}
-
 	return true;
 }
 
-/**
- * Detect if a schema is JTD format (vs JSON Schema).
- *
- * JTD schemas use: type (primitives), properties, optionalProperties, elements, values, enum, discriminator, ref
- * JSON Schema uses: type: "object", type: "array", items, additionalProperties, etc.
- */
+/** Detect whether a schema is JTD (vs JSON Schema). */
 export function isJTDSchema(schema: unknown): boolean {
-	if (schema === null || typeof schema !== "object") {
-		return false;
-	}
-
+	if (schema === null || typeof schema !== "object") return false;
 	const obj = schema as Record<string, unknown>;
+	if (["elements", "values", "optionalProperties", "discriminator", "ref"].some(key => key in obj)) return true;
+	if (isJTDOnlyType(obj.type)) return true;
+	// `properties` without `type` parses as both. Only the whole document separates them, because the
+	// JTD reading is destructive: `convertSchema` keeps JTD keywords alone and drops the rest (#12893).
+	return "properties" in obj && !("type" in obj) && isJTDDocument(obj);
+}
 
-	// JTD-specific keywords
-	if ("elements" in obj) return true;
-	if ("values" in obj) return true;
-	if ("optionalProperties" in obj) return true;
-	if ("discriminator" in obj) return true;
-	if ("ref" in obj) return true;
-
-	// JTD type primitives (JSON Schema doesn't have int32, float64, etc.)
-	if (typeof obj.type === "string" && Object.hasOwn(jtdOnlyPrimitiveTypes, obj.type)) {
+function isUnambiguousJTDSchema(schema: Record<string, unknown>): boolean {
+	if (
+		isRecord(schema.elements) ||
+		isRecord(schema.values) ||
+		isRecord(schema.optionalProperties) ||
+		typeof schema.ref === "string" ||
+		isJTDOnlyType(schema.type)
+	) {
 		return true;
 	}
-
-	// `properties` without `type` parses as both JTD and JSON Schema. Only the whole
-	// document separates them, because the JTD reading is destructive: `convertSchema`
-	// rebuilds the node from JTD keywords alone and drops everything else (#12893).
-	if ("properties" in obj && !("type" in obj)) {
-		return isJTDDocument(obj);
-	}
-
-	return false;
+	if (typeof schema.discriminator !== "string" || !isRecord(schema.mapping)) return false;
+	return everyOwn(schema.mapping, variant => {
+		if (!isRecord(variant)) return false;
+		const forms = ["properties", "optionalProperties"].filter(key => Object.hasOwn(variant, key));
+		return forms.length > 0 && forms.every(key => isRecord(variant[key]));
+	});
 }
 
-function isUnambiguousJTDSchema(schema: unknown): boolean {
-	if (!isRecord(schema)) return false;
-
-	if (isRecord(schema.elements) || isRecord(schema.values) || isRecord(schema.optionalProperties)) {
-		return true;
+/** Map every own entry of an array or record, copying the container only when an entry changes. */
+function mapEntries<T extends object>(container: T, map: (value: unknown, key: string) => unknown): T {
+	let copy: Record<string, unknown> | undefined;
+	for (const key in container) {
+		if (!Object.hasOwn(container, key)) continue;
+		const value: unknown = container[key];
+		const mapped = map(value, key);
+		if (mapped === value) continue;
+		copy ??= (Array.isArray(container) ? container.slice() : { ...container }) as Record<string, unknown>;
+		copy[key] = mapped;
 	}
-	if (typeof schema.ref === "string") return true;
-	if (typeof schema.type === "string" && Object.hasOwn(jtdOnlyPrimitiveTypes, schema.type)) {
-		return true;
-	}
-	if (typeof schema.discriminator !== "string" || !isRecord(schema.mapping)) {
-		return false;
-	}
-
-	for (const key in schema.mapping) {
-		if (!Object.hasOwn(schema.mapping, key)) continue;
-		const mapping = schema.mapping[key];
-		if (!isRecord(mapping)) return false;
-
-		let hasSchemaProperties = false;
-		if (Object.hasOwn(mapping, "properties")) {
-			if (!isRecord(mapping.properties)) return false;
-			hasSchemaProperties = true;
-		}
-		if (Object.hasOwn(mapping, "optionalProperties")) {
-			if (!isRecord(mapping.optionalProperties)) return false;
-			hasSchemaProperties = true;
-		}
-		if (!hasSchemaProperties) return false;
-	}
-
-	return true;
+	return (copy ?? container) as T;
 }
 
-function normalizeJsonSchemaArray(value: unknown): unknown {
-	if (!Array.isArray(value)) return value;
-
-	let normalized: unknown[] | undefined;
-	for (let index = 0; index < value.length; index++) {
-		const item = value[index];
-		const converted = normalizeJsonSchemaNode(item);
-		if (converted === item) continue;
-		normalized ??= value.slice();
-		normalized[index] = converted;
-	}
-	return normalized ?? value;
-}
-
-function normalizeJsonSchemaMap(value: unknown): unknown {
-	if (!isRecord(value)) return value;
-
-	let normalized: Record<string, unknown> | undefined;
-	for (const key in value) {
-		if (!Object.hasOwn(value, key)) continue;
-		const item = value[key];
-		const converted = normalizeJsonSchemaNode(item);
-		if (converted === item) continue;
-		normalized ??= { ...value };
-		normalized[key] = converted;
-	}
-	return normalized ?? value;
-}
+/** JSON Schema keywords holding a sub-schema, a list of them, or a map of them. */
+const SUBSCHEMA_KEYWORDS = new Set([
+	"not",
+	"if",
+	"then",
+	"else",
+	"items",
+	"contains",
+	"propertyNames",
+	"additionalProperties",
+	"unevaluatedProperties",
+	"unevaluatedItems",
+	"contentSchema",
+]);
+const SUBSCHEMA_LIST_KEYWORDS = new Set(["allOf", "anyOf", "oneOf", "prefixItems"]);
+const SUBSCHEMA_MAP_KEYWORDS = new Set(["properties", "patternProperties", "$defs", "definitions", "dependentSchemas"]);
 
 function normalizeJsonSchemaNode(schema: unknown): unknown {
 	if (!isRecord(schema)) return schema;
 	if (isUnambiguousJTDSchema(schema)) return convertSchema(schema);
-
-	let normalized: Record<string, unknown> | undefined;
-	for (const key in schema) {
-		if (!Object.hasOwn(schema, key)) continue;
-
-		const value = schema[key];
-		let converted: unknown;
-		switch (key) {
-			case "not":
-			case "if":
-			case "then":
-			case "else":
-			case "items":
-			case "contains":
-			case "propertyNames":
-			case "additionalProperties":
-			case "unevaluatedProperties":
-			case "unevaluatedItems":
-			case "contentSchema":
-				converted = normalizeJsonSchemaNode(value);
-				break;
-			case "allOf":
-			case "anyOf":
-			case "oneOf":
-			case "prefixItems":
-				converted = normalizeJsonSchemaArray(value);
-				break;
-			case "properties":
-			case "patternProperties":
-			case "$defs":
-			case "definitions":
-			case "dependentSchemas":
-				converted = normalizeJsonSchemaMap(value);
-				break;
-			default:
-				continue;
-		}
-
-		if (converted === value) continue;
-		normalized ??= { ...schema };
-		normalized[key] = converted;
-	}
-
-	return normalized ?? schema;
+	return mapEntries(schema, (value, key) => {
+		if (SUBSCHEMA_KEYWORDS.has(key)) return normalizeJsonSchemaNode(value);
+		if (SUBSCHEMA_LIST_KEYWORDS.has(key) && Array.isArray(value)) return mapEntries(value, normalizeJsonSchemaNode);
+		if (SUBSCHEMA_MAP_KEYWORDS.has(key) && isRecord(value)) return mapEntries(value, normalizeJsonSchemaNode);
+		return value;
+	});
 }
 
-/**
- * Convert JTD schema to JSON Schema.
- * If already JSON Schema, returns as-is.
- */
+/** Convert a JTD schema to JSON Schema; JSON Schema passes through with embedded JTD nodes converted. */
 export function jtdToJsonSchema(schema: unknown): unknown {
-	if (isJTDSchema(schema)) {
-		// convertSchema is recursive; re-walking its JSON Schema output caused #1345.
-		return convertSchema(schema);
-	}
-	return normalizeJsonSchemaNode(schema);
+	// convertSchema is recursive; re-walking its JSON Schema output caused #1345.
+	return isJTDSchema(schema) ? convertSchema(schema) : normalizeJsonSchemaNode(schema);
 }
 
-/**
- * Normalize a schema input that may be a JSON string, object, or null/undefined.
- * Returns { normalized } on success, or { error } if JSON parsing fails.
- */
+/** Normalize a schema given as a JSON string, object, or null/undefined; `error` carries a JSON parse failure. */
 export function normalizeSchema(schema: unknown): { normalized?: unknown; error?: string } {
 	if (schema === undefined || schema === null) return {};
-	if (typeof schema === "string") {
-		try {
-			return { normalized: JSON.parse(schema) };
-		} catch (err) {
-			return { error: err instanceof Error ? err.message : String(err) };
-		}
+	if (typeof schema !== "string") return { normalized: schema };
+	try {
+		return { normalized: JSON.parse(schema) };
+	} catch (err) {
+		return { error: err instanceof Error ? err.message : String(err) };
 	}
-	return { normalized: schema };
 }

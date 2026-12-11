@@ -18,14 +18,23 @@ import type {
 	AssistantMessage,
 	CollabUiRequest,
 	CollabUiResponseValue,
+	CompactionEntry,
 	HostFrame,
+	ImageContent,
 	SessionEntry,
 	SessionHeader,
 	SessionState,
 	SubagentLifecyclePayload,
 	SubagentProgressPayload,
 } from "@oh-my-pi/pi-wire";
+import { takeAutoRejoin } from "@oh-my-pi/pi-wire";
+import {
+	IDLE_COMPACTION_MARKER_MESSAGE_TYPE,
+	type IdleCompactionMarkerInfo,
+	isIdleCompactionMarkerInfo,
+} from "../../../coding-agent/src/session/compaction/labels";
 import { importRoomKey } from "./codec";
+import { compactionNotice } from "./compaction";
 import { COLLAB_PROTO, encodeBase64Url, parseCollabLink } from "./link";
 import { CollabSocket } from "./socket";
 
@@ -45,6 +54,8 @@ export interface Notice {
 	level: "info" | "warning" | "error";
 	message: string;
 	at: number;
+	/** Lets progress indicators track a pass independently of its displayed method or outcome. */
+	compaction?: "running" | "ended";
 }
 
 export interface GuestSnapshot {
@@ -125,6 +136,7 @@ export class GuestClient {
 	#noticeSeq = 0;
 	#everConnected = false;
 	#welcomed = false;
+	#autoRejoins: number[] = [];
 	#welcomeTimer: Timer | null = null;
 	#snapshotProgressTimer: Timer | null = null;
 
@@ -155,6 +167,8 @@ export class GuestClient {
 	#uiRequest: CollabUiRequest | null = null;
 	#uiRequestQueue: CollabUiRequest[] = [];
 	#notices: readonly Notice[] = [];
+	/** Undefined between passes; null until a live entry identifies what this pass actually committed. */
+	#compactionRecord: CompactionEntry | IdleCompactionMarkerInfo | null | undefined;
 	#snapshot: GuestSnapshot;
 	/**
 	 * Published entries array, cached across commits: rebuilt only when
@@ -213,8 +227,17 @@ export class GuestClient {
 		return this.#snapshot;
 	}
 
-	sendPrompt(text: string): void {
-		this.#socket.send({ t: "prompt", text });
+	/**
+	 * Prompts the host; `images` ride in the same `prompt` frame (omitted when empty). `followUp` waits for the
+	 * running turn instead of steering it.
+	 */
+	sendPrompt(text: string, images?: readonly ImageContent[], options?: { followUp?: boolean }): void {
+		this.#socket.send({
+			t: "prompt",
+			text,
+			...(images && images.length > 0 ? { images: [...images] } : {}),
+			...(options?.followUp ? { followUp: true } : {}),
+		});
 	}
 
 	sendUiResponse(reqId: number, value?: CollabUiResponseValue): void {
@@ -227,6 +250,16 @@ export class GuestClient {
 
 	sendAbort(): void {
 		this.#socket.send({ t: "abort" });
+	}
+
+	/** The `.`/`c` continue shortcut: the host resumes its agent, interrupting a running turn first. */
+	sendResume(): void {
+		this.#socket.send({ t: "resume" });
+	}
+
+	/** Empty Enter: the host interrupts a run that has queued input and continues it with that input. */
+	sendDeliverQueue(): void {
+		this.#socket.send({ t: "deliver-queue" });
 	}
 
 	sendAgentCmd(cmd: "chat" | "kill" | "revive", agentId: string, text?: string): void {
@@ -262,15 +295,48 @@ export class GuestClient {
 
 	#handleOpen(): void {
 		this.#socket.send({ t: "hello", proto: COLLAB_PROTO, name: this.#name, writeToken: this.#writeToken });
+		// Before the first welcome, connect()'s timer already covers this hello.
+		if (this.#welcomed) this.#armRejoinTimer();
 		this.#phase = this.#everConnected ? "reconnecting" : "waiting";
 		this.#everConnected = true;
 		this.#commit();
+	}
+
+	/**
+	 * Say hello again after the host dropped this guest, within the auto-rejoin
+	 * budget. A welcome that does not follow retries through the same budget. Once
+	 * the budget is spent the session ends, leaving the rejoin to the user.
+	 */
+	#rejoin(message: string): void {
+		if (!takeAutoRejoin(this.#autoRejoins)) {
+			this.#end(message);
+			return;
+		}
+		this.#clearSnapshotProgressTimer();
+		this.#pendingSnapshot = null;
+		this.#clearUiRequests();
+		this.#phase = "reconnecting";
+		this.#socket.send({ t: "hello", proto: COLLAB_PROTO, name: this.#name, writeToken: this.#writeToken });
+		this.#armRejoinTimer();
+		this.#commit();
+	}
+
+	/** A post-join hello the host never welcomes retries through the rejoin budget. */
+	#armRejoinTimer(): void {
+		this.#clearWelcomeTimer();
+		this.#welcomeTimer = setTimeout(() => {
+			this.#welcomeTimer = null;
+			if (this.#phase === "live" || this.#phase === "ended") return;
+			this.#rejoin("timed out waiting for the host's welcome");
+		}, WELCOME_TIMEOUT_MS);
 	}
 
 	#handleClose(reason: string, willReconnect: boolean): void {
 		this.#clearSnapshotProgressTimer();
 		if (this.#phase === "ended") return;
 		if (willReconnect) {
+			// The reopened socket's hello arms its own timer.
+			if (this.#welcomed) this.#clearWelcomeTimer();
 			this.#phase = "reconnecting";
 			// The next welcome restarts the snapshot; drop the partial one.
 			this.#pendingSnapshot = null;
@@ -325,8 +391,13 @@ export class GuestClient {
 			this.#applyFrame(frame);
 		} catch (err) {
 			console.warn("collab: failed to apply frame", frame.t, err);
-			if (frame.t === "welcome" && !this.#welcomed) {
-				this.#end(`failed to apply session snapshot: ${err instanceof Error ? err.message : String(err)}`);
+			if (frame.t === "welcome") {
+				const reason = `failed to apply session snapshot: ${err instanceof Error ? err.message : String(err)}`;
+				// A failed welcome must never go live through its snapshot chunks. A
+				// guest already in the session says hello again instead, which also
+				// drops any earlier welcome's snapshot and timer.
+				if (this.#welcomed) this.#rejoin(reason);
+				else this.#end(reason);
 				return;
 			}
 			this.#pushNotice("error", `failed to apply ${frame.t} frame`);
@@ -336,7 +407,11 @@ export class GuestClient {
 
 	#applyFrame(frame: HostFrame): void {
 		switch (frame.t) {
-			case "welcome":
+			case "welcome": {
+				// Read every field that can throw on a malformed frame before any
+				// state changes, so a failed welcome leaves the guest as it was.
+				const agents = [...frame.agents];
+				const working = frame.state.isStreaming;
 				// A fresh welcome (first join or reconnect) restarts the snapshot.
 				// Entries already on screen stay until the new snapshot replaces
 				// them once complete, so a resync never blanks the transcript.
@@ -349,14 +424,15 @@ export class GuestClient {
 					this.#pendingSnapshot = { entries: [], live: [], total: frame.entryCount };
 				}
 				this.#state = frame.state;
-				this.#agents = [...frame.agents];
+				this.#agents = agents;
 				this.#stream = null;
 				this.#streamDone = false;
 				this.#activeTools = new Map();
 				this.#progress = new Map();
 				this.#lifecycle = new Map();
 				this.#unlistedBusIds.clear();
-				this.#working = frame.state.isStreaming;
+				this.#working = working;
+				this.#compactionRecord = undefined;
 				this.#readOnly = frame.readOnly === true;
 				this.#clearUiRequests();
 				this.#welcomed = true;
@@ -369,6 +445,7 @@ export class GuestClient {
 				}
 				this.#endedReason = null;
 				break;
+			}
 			case "snapshot-chunk": {
 				// Buffer fragments and publish the transcript once, when the
 				// snapshot completes (as the TUI guest does). Intermediate chunks
@@ -392,6 +469,18 @@ export class GuestClient {
 				break;
 			}
 			case "entry":
+				if (this.#compactionRecord !== undefined) {
+					const entry = frame.entry;
+					if (entry.type === "compaction") this.#compactionRecord = entry;
+					else if (
+						entry.type === "custom_message" &&
+						entry.customType === IDLE_COMPACTION_MARKER_MESSAGE_TYPE &&
+						entry.display &&
+						isIdleCompactionMarkerInfo(entry.details)
+					) {
+						this.#compactionRecord = entry.details;
+					}
+				}
 				// The committed row supersedes the finished stream ghost, even when
 				// the row is buffered behind an in-flight snapshot.
 				if (this.#streamDone && frame.entry.type === "message" && frame.entry.message.role === "assistant") {
@@ -463,6 +552,13 @@ export class GuestClient {
 				this.#end(frame.reason);
 				return; // #end already committed
 			case "error":
+				if (frame.resync) {
+					// The host dropped this guest but the relay link is intact. A hello
+					// still awaiting its welcome is retried by the welcome timer.
+					if (this.#phase === "ended" || this.#welcomeTimer !== null) break;
+					this.#rejoin(frame.message);
+					return; // #rejoin or #end already committed
+				}
 				if (!this.#welcomed) {
 					// Pre-welcome errors are the host's targeted reply to our
 					// hello (e.g. protocol mismatch): no welcome will follow.
@@ -580,28 +676,20 @@ export class GuestClient {
 				if (!event.success) this.#pushNotice("error", event.finalError ?? "retry failed");
 				break;
 			case "auto_compaction_start":
-				this.#pushNotice("info", `compacting context (${event.reason})`);
+			case "auto_compaction_end": {
+				const notice = compactionNotice(event, this.#compactionRecord ?? undefined);
+				this.#compactionRecord = event.type === "auto_compaction_start" ? null : undefined;
+				this.#pushNotice(notice.level, notice.message, notice.compaction);
 				break;
-			case "auto_compaction_end":
-				if (!event.skipped) {
-					this.#pushNotice(
-						"info",
-						event.aborted
-							? "compaction aborted"
-							: event.errorMessage
-								? `compaction failed: ${event.errorMessage}`
-								: "context compacted",
-					);
-				}
-				break;
+			}
 			default:
 				// turn_start/turn_end/thinking_level_changed/unknown — ignore
 				break;
 		}
 	}
 
-	#pushNotice(level: Notice["level"], message: string): void {
-		const notice: Notice = { id: ++this.#noticeSeq, level, message, at: Date.now() };
+	#pushNotice(level: Notice["level"], message: string, compaction?: Notice["compaction"]): void {
+		const notice: Notice = { id: ++this.#noticeSeq, level, message, at: Date.now(), compaction };
 		const next = [...this.#notices, notice];
 		if (next.length > MAX_NOTICES) next.splice(0, next.length - MAX_NOTICES);
 		this.#notices = next;

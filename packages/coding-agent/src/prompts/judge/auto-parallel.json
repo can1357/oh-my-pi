@@ -1,0 +1,13 @@
+{
+	"role": {
+		"instructions": "Classify item [{{item}}] of `request` by its role.",
+		"criteria": {
+			"context": "Asks for no work of its own: background, a goal statement, framing (\"i want to add X\", \"can you:\", \"we use bun\", how things work now), or a lead-in whose instruction applies to each of the items listed after it (\"update these docs:\", \"add X for these providers:\").",
+			"task": "Asks for work: a change, fix, design, investigation, or answer — including a detail or constraint of such work, or one entry of a list a lead-in applies to.",
+			"wrapup": "A follow-up over the whole request that runs after every other item: run the test suite or checks, commit, changelog or docs for everything."
+		}
+	},
+	"coupled": {
+		"instructions": "Under `guide`, are items [{{a}}] and [{{b}}] of `request` coupled?"
+	}
+}

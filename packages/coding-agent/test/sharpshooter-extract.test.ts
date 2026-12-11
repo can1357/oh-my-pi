@@ -1,5 +1,4 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
-import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
@@ -11,38 +10,30 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import {
 	buildSharpshooterEnvelope,
+	flushSharpshooterExtraction,
 	maybeStartSharpshooterExtraction,
 } from "@oh-my-pi/pi-coding-agent/sharpshooter/extract";
 import { listSharpshooterDeltas } from "@oh-my-pi/pi-coding-agent/sharpshooter/queue";
+import type { SharpshooterDelta } from "@oh-my-pi/pi-coding-agent/sharpshooter/types";
+
+import { TempDir } from "@oh-my-pi/pi-utils";
+import { createAssistantMessage } from "./helpers/agent-session-setup";
 
 function message(role: "user" | "assistant", content: unknown): AgentMessage {
 	return { role, content, timestamp: Date.now() } as unknown as AgentMessage;
 }
 
-function assistantResponse(content: AssistantMessage["content"]): AssistantMessage {
-	return {
-		role: "assistant",
-		content,
-		api: "anthropic-messages",
-		provider: "anthropic",
-		model: "claude-haiku-4-5",
-		stopReason: "stop",
-		usage: {
-			input: 0,
-			output: 0,
-			cacheRead: 0,
-			cacheWrite: 0,
-			totalTokens: 0,
-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-		},
-		timestamp: Date.now(),
-	};
-}
+const noToolReply = () => createAssistantMessage("No tool call.");
 
-function extractionDependencies(cwd: string, messages: AgentMessage[], sessionId = "session-extract") {
+function extractionDependencies(
+	cwd: string,
+	prompt: string,
+	sessionId = "session-extract",
+	overrides: Record<string, unknown> = {},
+) {
 	const model = getBundledModel("anthropic", "claude-haiku-4-5");
 	if (!model) throw new Error("Expected bundled Claude Haiku model");
-	const settings = Settings.isolated({ "sharpshooter.model": `${model.provider}/${model.id}` });
+	const settings = Settings.isolated({ "sharpshooter.model": `${model.provider}/${model.id}`, ...overrides });
 	const modelRegistry = {
 		getAll: () => [model],
 		getAvailable: () => [model],
@@ -50,18 +41,11 @@ function extractionDependencies(cwd: string, messages: AgentMessage[], sessionId
 	} as unknown as ModelRegistry;
 	const session = {
 		isDisposed: false,
-		messages,
+		messages: [message("user", prompt)],
 		sessionId,
 		sessionManager: { getCwd: () => cwd },
 	} as unknown as AgentSession;
 	return { modelRegistry, session, settings };
-}
-
-async function waitFor(predicate: () => boolean | Promise<boolean>, message: string): Promise<void> {
-	for (let attempt = 0; attempt < 200; attempt++) {
-		if (await predicate()) return;
-	}
-	if (!(await predicate())) throw new Error(message);
 }
 
 afterEach(() => {
@@ -111,125 +95,78 @@ describe("buildSharpshooterEnvelope", () => {
 describe("maybeStartSharpshooterExtraction", () => {
 	it("allows only one in-flight extraction for a session", async () => {
 		const cwd = path.join(os.tmpdir(), "sharpshooter-in-flight-project");
-		const deps = extractionDependencies(cwd, [
-			message("user", [{ type: "text", text: "Keep this product behavior stable across every release." }]),
-		]);
+		const deps = extractionDependencies(cwd, "Preserve this product behavior across releases.");
 		const pending = Promise.withResolvers<AssistantMessage>();
-		const completion = vi.spyOn(ai, "completeSimple").mockImplementation(() => pending.promise);
+		const called = Promise.withResolvers<void>();
+		const completion = vi.spyOn(ai, "completeSimple").mockImplementation(() => {
+			called.resolve();
+			return pending.promise;
+		});
 
-		maybeStartSharpshooterExtraction({
-			agentDir: path.join(os.tmpdir(), "sharpshooter-in-flight-agent"),
-			modelRegistry: deps.modelRegistry,
-			session: deps.session,
-			settings: deps.settings,
-		});
-		await waitFor(() => completion.mock.calls.length === 1, "first completion was not called");
-		maybeStartSharpshooterExtraction({
-			agentDir: path.join(os.tmpdir(), "sharpshooter-in-flight-agent"),
-			modelRegistry: deps.modelRegistry,
-			session: deps.session,
-			settings: deps.settings,
-		});
+		maybeStartSharpshooterExtraction({ agentDir: path.join(os.tmpdir(), "sharpshooter-in-flight-agent"), ...deps });
+		await called.promise;
+		maybeStartSharpshooterExtraction({ agentDir: path.join(os.tmpdir(), "sharpshooter-in-flight-agent"), ...deps });
 
 		expect(completion).toHaveBeenCalledTimes(1);
-		pending.resolve(assistantResponse([{ type: "text", text: "No tool call." }]));
-		await pending.promise;
-		await Promise.resolve();
-		await Promise.resolve();
+		pending.resolve(noToolReply());
+		await flushSharpshooterExtraction(deps.session);
 	});
 
-	it("queues only deltas whose evidence is a verbatim prompt substring", async () => {
-		const root = await fs.mkdtemp(path.join(os.tmpdir(), "sharpshooter-extract-"));
-		try {
-			const cwd = path.join(root, "project");
-			const agentDir = path.join(root, "agent");
-			const currentPrompt = "Keep the cyan status indicator and never replace it with magenta.";
-			const deps = extractionDependencies(cwd, [message("user", [{ type: "text", text: currentPrompt }])]);
-			vi.spyOn(ai, "completeSimple").mockResolvedValue(
-				assistantResponse([
-					{
-						type: "toolCall",
-						id: "call-record",
-						name: "record_deltas",
-						arguments: {
-							deltas: [
-								{
-									kind: "style_decision",
-									statement: "Status indicator uses cyan rather than magenta.",
-									rejectedAlternative: "Magenta status indicator",
-									rationale: "The cyan treatment is intentional.",
-									source: "explicit_user",
-									evidence: "cyan status indicator",
-									friction: { corrective: true, regression: false, subtle: true },
-								},
-								{
-									kind: "product_decision",
-									statement: "The status indicator is always green.",
-									source: "explicit_user",
-									evidence: "always green",
-									friction: { corrective: false, regression: false, subtle: false },
-								},
-							],
-						},
-					},
-				]),
-			);
+	it("gates short prompts on sharpshooter.minPromptLength, counting user-perceived characters", async () => {
+		const cwd = path.join(os.tmpdir(), "sharpshooter-min-length-project");
+		const agentDir = path.join(os.tmpdir(), "sharpshooter-min-length-agent");
+		const completion = vi.spyOn(ai, "completeSimple").mockResolvedValue(noToolReply());
 
-			maybeStartSharpshooterExtraction({
-				agentDir,
-				modelRegistry: deps.modelRegistry,
-				session: deps.session,
-				settings: deps.settings,
-			});
-			await waitFor(async () => (await listSharpshooterDeltas(agentDir, cwd)).length === 1, "delta was not queued");
+		// Await the session's in-flight extraction (none when the gate drops the prompt) before counting calls.
+		const extractionStarts = async (text: string, overrides: Record<string, unknown> = {}): Promise<boolean> => {
+			completion.mockClear();
+			const deps = extractionDependencies(cwd, text, `session-${text}`, overrides);
+			maybeStartSharpshooterExtraction({ agentDir, ...deps });
+			await flushSharpshooterExtraction(deps.session);
+			return completion.mock.calls.length === 1;
+		};
 
-			const groups = await listSharpshooterDeltas(agentDir, cwd);
-			expect(groups).toHaveLength(1);
-			expect(groups[0]?.deltas).toHaveLength(1);
-			expect(groups[0]?.deltas[0]?.delta).toEqual({
-				v: 1,
-				kind: "style_decision",
-				statement: "Status indicator uses cyan rather than magenta.",
-				rejectedAlternative: "Magenta status indicator",
-				rationale: "The cyan treatment is intentional.",
-				source: "explicit_user",
-				evidence: "cyan status indicator",
-				friction: { corrective: true, regression: false, subtle: true },
-				sessionId: "session-extract",
-				ts: expect.any(Number),
-			});
-		} finally {
-			await fs.rm(root, { recursive: true, force: true });
-		}
+		expect(await extractionStarts("用方案二")).toBe(false);
+		expect(await extractionStarts("用方案二", { "sharpshooter.minPromptLength": 4 })).toBe(true);
+		// Values below the floor of 2 still drop one-character acks.
+		expect(await extractionStarts("好", { "sharpshooter.minPromptLength": 0 })).toBe(false);
+		// "👍" is one character even though its UTF-16 length is 2.
+		expect(await extractionStarts("👍", { "sharpshooter.minPromptLength": 2 })).toBe(false);
 	});
 
-	it("ignores a non-tool text response without writing queue files", async () => {
-		const root = await fs.mkdtemp(path.join(os.tmpdir(), "sharpshooter-extract-text-"));
-		try {
-			const cwd = path.join(root, "project");
-			const agentDir = path.join(root, "agent");
-			const deps = extractionDependencies(cwd, [
-				message("user", [{ type: "text", text: "Preserve this product behavior exactly as it is." }]),
-			]);
-			const completion = vi
-				.spyOn(ai, "completeSimple")
-				.mockResolvedValue(assistantResponse([{ type: "text", text: "No tool call." }]));
-
-			expect(() =>
-				maybeStartSharpshooterExtraction({
-					agentDir,
-					modelRegistry: deps.modelRegistry,
-					session: deps.session,
-					settings: deps.settings,
-				}),
-			).not.toThrow();
-			await waitFor(() => completion.mock.calls.length === 1, "completion was not called");
-			await Promise.resolve();
-			await Promise.resolve();
-
-			expect(await listSharpshooterDeltas(agentDir, cwd)).toEqual([]);
-		} finally {
-			await fs.rm(root, { recursive: true, force: true });
-		}
+	it.each([false, true])("only stores queued deltas with verbatim evidence (tool response: %s)", async toolCall => {
+		using temp = TempDir.createSync("sharpshooter-extract-");
+		const cwd = temp.join("project");
+		const agentDir = temp.join("agent");
+		const deps = extractionDependencies(cwd, "Keep the cyan status indicator and never replace it with magenta.");
+		const accepted: Omit<SharpshooterDelta, "v" | "sessionId" | "ts"> = {
+			kind: "style_decision",
+			statement: "Status indicator uses cyan.",
+			rejectedAlternative: "Magenta",
+			rationale: "Cyan is intentional.",
+			source: "explicit_user",
+			evidence: "cyan status indicator",
+			friction: { corrective: true, regression: false, subtle: true },
+		};
+		const invented = { ...accepted, statement: "Status indicator uses green.", evidence: "always green" };
+		const reply = noToolReply();
+		if (toolCall)
+			reply.content = [
+				{
+					type: "toolCall",
+					id: "call-record",
+					name: "record_deltas",
+					arguments: { deltas: [accepted, invented] },
+				},
+			];
+		const complete = vi.spyOn(ai, "completeSimple").mockResolvedValue(reply);
+		maybeStartSharpshooterExtraction({ agentDir, ...deps });
+		await flushSharpshooterExtraction(deps.session);
+		expect(complete).toHaveBeenCalledTimes(1);
+		const groups = await listSharpshooterDeltas(agentDir, cwd);
+		expect(groups).toHaveLength(toolCall ? 1 : 0);
+		expect(groups.flatMap(group => group.deltas.map(entry => entry.delta))).toEqual(
+			toolCall ? [{ ...accepted, v: 1, sessionId: "session-extract", ts: expect.any(Number) }] : [],
+		);
 	});
 });

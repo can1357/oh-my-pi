@@ -1,23 +1,15 @@
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import {
-	HL_FILE_HASH_LENGTH,
-	HL_FILE_HASH_SEP,
-	HL_FILE_PREFIX,
-	HL_FILE_SUFFIX,
-} from "@oh-my-pi/pi-tui/tools/hashline-format";
 import { isEnoent } from "@oh-my-pi/pi-utils";
 import { InternalUrlRouter } from "../internal-urls";
 import { sessionResolveContext } from "../internal-urls/context";
 import type { ToolSession } from ".";
+import { unwrapHashlineHeaderPath } from "./hashline-header-path";
 import { resolveToCwd } from "./path-utils";
-import { ToolError } from "@oh-my-pi/pi-tui/tools/tool-errors";
+import { ToolError } from "./tool-errors";
 
-const HL_TRAILING_TAG_RE = new RegExp(`${HL_FILE_HASH_SEP}[0-9A-Fa-f]{${HL_FILE_HASH_LENGTH}}$`);
-
-/** Where a write to `absolutePath` lands: its deepest existing ancestor realpathed, with
- *  the missing tail re-appended. `undefined` when the path goes through a dangling
- *  symlink (the write would follow it somewhere unknowable) or cannot be inspected. */
+/** Where a write lands: its deepest existing ancestor realpathed plus the missing tail; `undefined`
+ *  through a dangling symlink (the write would follow it somewhere unknowable) or on inspect failure. */
 async function canonicalWritePath(absolutePath: string): Promise<string | undefined> {
 	const tail: string[] = [];
 	for (let current = absolutePath; ; current = path.dirname(current)) {
@@ -37,46 +29,8 @@ async function canonicalWritePath(absolutePath: string): Promise<string | undefi
 	}
 }
 
-/** True when `absolutePath` resolves inside `root` (== root or under it). */
-function isWithinRoot(absolutePath: string, root: string): boolean {
-	if (absolutePath === root) return true;
-	const sep = `${root}${path.sep}`;
-	return absolutePath.startsWith(sep);
-}
-
-/** Strip the hashline `[path#TAG]` wrapper from a write/edit target so the inner
- *  filesystem path drives both authorization and resolution. Only unwraps inputs
- *  that match the strict hashline header shape (`[path]` or `[path#XXXX]` with a
- *  4-hex tag); anything else returns the original string so the downstream
- *  resolver surfaces the real error. A valid tag disambiguates a `#` inside the
- *  path (yadm alt files: `conf.yaml##hostname.home`), matching the Rust
- *  tokenizer. Exported for callers (e.g. `write`) that make scheme/bridge-routing
- *  decisions before {@link resolvePlanPath} runs. */
-export function unwrapHashlineHeaderPath(targetPath: string): string {
-	const trimmed = targetPath.trimEnd();
-	if (
-		trimmed.length < HL_FILE_PREFIX.length + HL_FILE_SUFFIX.length ||
-		trimmed[0] !== HL_FILE_PREFIX ||
-		trimmed[trimmed.length - 1] !== HL_FILE_SUFFIX
-	) {
-		return targetPath;
-	}
-	const inner = trimmed.slice(HL_FILE_PREFIX.length, trimmed.length - HL_FILE_SUFFIX.length);
-	const tagMatch = HL_TRAILING_TAG_RE.exec(inner);
-	const pathPart = tagMatch ? inner.slice(0, tagMatch.index) : inner;
-	// A valid header is exactly `PATH` or `PATH#XXXX`; reject any other shape
-	// (selectors, non-hex tags, untagged `#`) so we never silently rewrite a
-	// path the model did not author.
-	if (pathPart.length === 0 || (!tagMatch && pathPart.includes(HL_FILE_HASH_SEP))) return targetPath;
-	return pathPart;
-}
-
-/** True when `targetPath` resolves into the session-local artifact sandbox.
- *  Routes through {@link resolvePlanPath} so the guard and the eventual write
- *  always agree on the absolute target (including bracketed hashline headers,
- *  internal URLs, and bare absolute paths). Files inside the sandbox are not
- *  part of the working tree, so plan mode treats them as freely writable
- *  scratch/plan space — and tag-based path recovery may rebind onto them. */
+/** True when `targetPath` resolves (via {@link resolvePlanPath}, like the eventual write) into the
+ *  session-local artifact sandbox, which plan mode treats as freely writable scratch/plan space. */
 export async function targetsLocalSandbox(
 	session: ToolSession,
 	targetPath: string,
@@ -84,32 +38,22 @@ export async function targetsLocalSandbox(
 ): Promise<boolean> {
 	const roots = InternalUrlRouter.instance().sandboxRoots(sessionResolveContext(session, { signal }));
 	if (roots.length === 0) return false;
-	let resolved: string;
-	try {
-		resolved = await resolvePlanPath(session, targetPath, signal);
-	} catch {
-		return false;
-	}
-	if (!path.isAbsolute(resolved)) return false;
-	// Compare where the write actually lands (symlinked ancestors, `/tmp` vs
-	// `/private/tmp` on macOS) against the equally canonicalized roots.
+	const resolved = await resolvePlanPath(session, targetPath, signal).catch(() => undefined);
+	if (resolved === undefined || !path.isAbsolute(resolved)) return false;
+	// Compare canonical paths: symlinked ancestors, `/tmp` vs `/private/tmp` on macOS.
 	const target = await canonicalWritePath(path.resolve(resolved));
 	if (target === undefined) return false;
 	for (const root of roots) {
 		const realRoot = await canonicalWritePath(root);
-		if (realRoot !== undefined && isWithinRoot(target, realRoot)) return true;
+		if (realRoot !== undefined && (target === realRoot || target.startsWith(`${realRoot}${path.sep}`))) return true;
 	}
 	return false;
 }
 
 /**
- * Resolve a write/edit target to its absolute filesystem path. Internal URLs
- * locate through their scheme handler (the entry need not exist yet); URLs no
- * local file backs throw the router's uniform error. Plain paths resolve
- * against the session cwd. Bracketed hashline headers (`[path#TAG]`) are
- * unwrapped first so the inner filesystem path drives resolution — keeping the
- * plan-mode guard and the eventual write in lockstep. Locating uses the session's
- * read context (same `local://` mapping), and `signal` aborts a vault root lookup.
+ * Resolve a write/edit target (hashline header `[path#TAG]` unwrapped) to its absolute path:
+ * internal URLs locate through their scheme handler (entry need not exist; non-local URLs throw),
+ * plain paths resolve against the session cwd. `signal` aborts a vault root lookup.
  */
 export async function resolvePlanPath(session: ToolSession, targetPath: string, signal?: AbortSignal): Promise<string> {
 	const router = InternalUrlRouter.instance();
@@ -120,28 +64,15 @@ export async function resolvePlanPath(session: ToolSession, targetPath: string, 
 	return resolveToCwd(normalized, session.cwd);
 }
 
-/**
- * Plan mode keeps the working tree read-only while letting the agent draft its
- * plan. Writes and edits to the `local://` artifact sandbox are allowed (that is
- * where the plan and any scratch notes live); anything that would touch the
- * working tree — or rename/delete a file — is rejected.
- */
+/** Plan mode: only writes into the `local://` artifact sandbox pass; working-tree writes, renames and deletes throw. */
 export async function enforcePlanModeWrite(
 	session: ToolSession,
 	targetPath: string,
 	options?: { move?: string; op?: "create" | "update" | "delete"; signal?: AbortSignal },
 ): Promise<void> {
-	const state = session.getPlanModeState?.();
-	if (!state?.enabled) return;
-
-	if (options?.move) {
-		throw new ToolError("Plan mode: renaming files is not allowed.");
-	}
-
-	if (options?.op === "delete") {
-		throw new ToolError("Plan mode: deleting files is not allowed.");
-	}
-
+	if (!session.getPlanModeState?.()?.enabled) return;
+	if (options?.move) throw new ToolError("Plan mode: renaming files is not allowed.");
+	if (options?.op === "delete") throw new ToolError("Plan mode: deleting files is not allowed.");
 	if (await targetsLocalSandbox(session, targetPath, options?.signal)) return;
 
 	throw new ToolError(

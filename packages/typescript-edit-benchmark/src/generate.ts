@@ -24,9 +24,9 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { parseArgs } from "node:util";
+import { diffLines } from "@oh-my-pi/pi-natives";
 import { prompt, TempDir } from "@oh-my-pi/pi-utils";
 import { $ } from "bun";
-import { diffLines } from "diff";
 import { formatContent } from "./formatter";
 import {
 	commonPrefixLength,
@@ -46,7 +46,7 @@ import mutationTaskTemplate from "./prompts/mutation-task.md" with { type: "text
 import structuralTaskTemplate from "./prompts/structural-task.md" with { type: "text" };
 
 const SUPPORTED_EXTENSIONS = new Set([".js", ".jsx", ".ts", ".tsx"]);
-using DEFAULT_SOURCE_REPO_DIR = TempDir.createSync("@pi-mono-source");
+using DEFAULT_SOURCE_REPO_DIR = TempDir.createSync("pi-mono-source");
 const DEFAULT_OUTPUT = path.join(import.meta.dir, "../fixtures.tar.gz");
 /** Default when no `--typescript-dir` is passed: shallow-clone this repo and scan `packages/`. */
 const DEFAULT_SOURCE_REPO_URL = "https://github.com/badlogic/pi-mono.git";
@@ -453,10 +453,6 @@ function recordRegion(usedLines: Map<string, number[]>, filePath: string, lineNu
 	usedLines.set(filePath, used);
 }
 
-function escapeRegExp(value: string): string {
-	return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-}
-
 /** Where a bug sits for medium prompts: containing function, else file-third region. */
 function locateBug(
 	content: string,
@@ -485,7 +481,7 @@ function buildIdentifierPrompt(
 ): string | null {
 	const pair = info.identifier;
 	if (!pair) return null;
-	const wordRe = new RegExp(`(?<![A-Za-z0-9_$])${escapeRegExp(pair.misspelled)}(?![A-Za-z0-9_$])`, "g");
+	const wordRe = new RegExp(`(?<![A-Za-z0-9_$])${RegExp.escape(pair.misspelled)}(?![A-Za-z0-9_$])`, "g");
 	if (input.replace(wordRe, pair.correct) !== expected) return null;
 
 	const affectedLines: number[] = [];

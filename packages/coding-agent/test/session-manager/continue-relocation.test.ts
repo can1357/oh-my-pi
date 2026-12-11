@@ -1,64 +1,88 @@
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, setSystemTime } from "bun:test";
 import * as fs from "node:fs";
 import * as fsp from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import type { SessionHeader } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { loadEntriesFromFile } from "@oh-my-pi/pi-coding-agent/session/session-loader";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { writeTerminalBreadcrumb } from "@oh-my-pi/pi-coding-agent/session/session-paths";
 import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
-import { getTerminalId } from "@oh-my-pi/pi-tui";
+import { getTerminalId } from "@oh-my-pi/pi-coding-agent/utils/ttyid";
 import { getConfigRootDir, getTerminalSessionsDir, setAgentDir } from "@oh-my-pi/pi-utils";
 
 import { makeAssistantMessage } from "./helpers";
 
-function getHeader(entries: unknown[]): SessionHeader | undefined {
-	return entries.find(
-		(e): e is SessionHeader =>
-			typeof e === "object" && e !== null && "type" in e && (e as { type: unknown }).type === "session",
-	);
+let root: string;
+let cwdA: string;
+let cwdB: string;
+
+/** Persist a one-turn session for `cwd`, its turn sent at `timestamp`; returns its file. */
+async function persist(cwd: string, sessionDir?: string, timestamp = 1): Promise<string> {
+	const session = SessionManager.create(cwd, sessionDir);
+	session.appendMessage({ role: "user", content: "turn", timestamp });
+	session.appendMessage(makeAssistantMessage());
+	await session.flush();
+	const file = session.getSessionFile();
+	if (!file) throw new Error("Expected persisted session file");
+	await session.close();
+	return file;
 }
 
-function writeBreadcrumb(cwd: string, sessionFile: string, fresh = false): string {
-	const terminalId = getTerminalId();
-	if (!terminalId) throw new Error("Expected a terminal id for breadcrumb test");
-	writeTerminalBreadcrumb(cwd, sessionFile, fresh);
-	return path.join(getTerminalSessionsDir(), terminalId);
+/** Record `file` as this terminal's session in cwdA, then move cwdA to cwdB (`mv`: same inode) or delete it. */
+async function leaveA(file: string, how: "move" | "delete"): Promise<void> {
+	writeTerminalBreadcrumb(cwdA, file);
+	await fsp.rm(how === "move" ? cwdB : cwdA, { recursive: true, force: true });
+	if (how === "move") await fsp.rename(cwdA, cwdB);
 }
 
-/** Simulate `mv` / `git worktree move`: same directory inode at a new path. */
-async function renameProjectDir(from: string, to: string): Promise<void> {
-	await fsp.rm(to, { recursive: true, force: true });
-	await fsp.rename(from, to);
-}
-
-function stripHeaderCwd(file: string): void {
-	const lines = fs.readFileSync(file, "utf8").split("\n");
-	const rewritten = lines.map(line => {
-		if (!line.trim()) return line;
-		const obj = JSON.parse(line) as { type?: string; cwd?: unknown };
-		if (obj.type === "session") delete obj.cwd;
-		return JSON.stringify(obj);
+/** `continueRecent` from `cwd`; returns what it opened, already closed. */
+async function continueFrom(cwd: string, sessionDir?: string, storage?: FileSessionStorage, followed?: string[]) {
+	const resumed = await SessionManager.continueRecent(cwd, sessionDir, storage, {
+		onSessionContinuation: c => followed?.push(c.session.path),
 	});
-	fs.writeFileSync(file, rewritten.join("\n"));
+	const opened = {
+		file: resumed.getSessionFile(),
+		cwd: resumed.getCwd(),
+		id: resumed.getSessionId(),
+		entries: resumed.getEntries(),
+	};
+	await resumed.close();
+	return opened;
+}
+
+/** Order sessions by mtime: a later `day` is newer. */
+function setMtime(file: string, day: number): void {
+	const time = new Date(`2026-02-0${day}T00:00:00.000Z`);
+	fs.utimesSync(file, time, time);
+}
+
+async function header(file: string | undefined) {
+	const entry = (await loadEntriesFromFile(file ?? "")).find(e => e.type === "session");
+	return entry?.type === "session" ? entry : undefined;
+}
+const headerCwd = async (file: string | undefined) => (await header(file))?.cwd;
+const headerId = async (file: string) => (await header(file))?.id;
+
+/** Storage on which another live process owns session `ownedId`. */
+function ownedElsewhere(ownedId: string | undefined): FileSessionStorage {
+	return new (class extends FileSessionStorage {
+		override claimSession(sessionId: string, sessionPath: string): (() => void) | null {
+			return sessionId === ownedId ? null : super.claimSession(sessionId, sessionPath);
+		}
+	})();
 }
 
 describe("SessionManager.continueRecent relocation", () => {
-	let testAgentDir: string;
-	let cwdA: string;
-	let cwdB: string;
 	const originalAgentDir = process.env.PI_CODING_AGENT_DIR;
 	const originalTmuxPane = process.env.TMUX_PANE;
-	const fallbackAgentDir = path.join(getConfigRootDir(), "agent");
 
 	beforeEach(async () => {
 		// Force a deterministic, non-TTY terminal id so breadcrumb read/write is stable.
 		process.env.TMUX_PANE = "%relocation-test";
-		testAgentDir = await fsp.mkdtemp(path.join(os.tmpdir(), "omp-reloc-test-"));
-		setAgentDir(testAgentDir);
-		cwdA = path.join(testAgentDir, "worktree-old");
-		cwdB = path.join(testAgentDir, "worktree-new");
+		root = await fsp.mkdtemp(path.join(os.tmpdir(), "omp-reloc-test-"));
+		setAgentDir(root);
+		cwdA = path.join(root, "worktree-old");
+		cwdB = path.join(root, "worktree-new");
 		fs.mkdirSync(cwdA, { recursive: true });
 		fs.mkdirSync(cwdB, { recursive: true });
 	});
@@ -66,424 +90,214 @@ describe("SessionManager.continueRecent relocation", () => {
 	afterEach(async () => {
 		if (originalTmuxPane === undefined) delete process.env.TMUX_PANE;
 		else process.env.TMUX_PANE = originalTmuxPane;
-		if (originalAgentDir) {
-			setAgentDir(originalAgentDir);
+		setAgentDir(originalAgentDir ?? path.join(getConfigRootDir(), "agent"));
+		if (!originalAgentDir) delete process.env.PI_CODING_AGENT_DIR;
+		await fsp.rm(root, { recursive: true, force: true });
+	});
+
+	it.each<[string, () => Promise<{ oldFile: string; from: string; storage?: FileSessionStorage }>]>([
+		[
+			"does not re-root into an unrelated cwd when the breadcrumb directory is merely missing",
+			async () => {
+				const unrelated = path.join(root, "elsewhere", "unrelated-project");
+				fs.mkdirSync(unrelated, { recursive: true });
+				const oldFile = await persist(cwdA);
+				// Deleted / offline / never-mounted: absence is not evidence of a move.
+				await leaveA(oldFile, "delete");
+				return { oldFile, from: unrelated };
+			},
+		],
+		[
+			"does not re-root from a two-line breadcrumb that recorded no directory identity",
+			async () => {
+				const oldFile = await persist(cwdA);
+				const terminalId = getTerminalId();
+				if (!terminalId) throw new Error("Expected a terminal id");
+				fs.writeFileSync(path.join(getTerminalSessionsDir(), terminalId), `${cwdA}\n${oldFile}\n`);
+				await fsp.rename(cwdA, cwdB);
+				return { oldFile, from: cwdB };
+			},
+		],
+		[
+			"does not hijack the session when the recorded directory still exists (plain cd)",
+			async () => {
+				const oldFile = await persist(cwdA);
+				writeTerminalBreadcrumb(cwdA, oldFile);
+				return { oldFile, from: cwdB };
+			},
+		],
+		[
+			"starts without re-rooting when another live process still writes the moved session",
+			async () => {
+				const oldFile = await persist(cwdA);
+				const storage = ownedElsewhere(await headerId(oldFile));
+				await leaveA(oldFile, "move");
+				// The omp that was running in the renamed directory still holds the session.
+				return { oldFile, from: cwdB, storage };
+			},
+		],
+	])("%s", async (_name, setup) => {
+		const { oldFile, from, storage } = await setup();
+		const resumed = await continueFrom(from, undefined, storage);
+		expect(resumed.file).not.toBe(oldFile);
+		expect(resumed.cwd).toBe(path.resolve(from));
+		expect(resumed.entries).toHaveLength(0);
+		// The old session is left where it was, still rooted in its recorded directory.
+		expect(fs.existsSync(oldFile)).toBe(true);
+		expect(await headerCwd(oldFile)).toBe(path.resolve(cwdA));
+	});
+
+	it.each([
+		["keeps a same-cwd breadcrumb to a foreign sessionDir out of", "foreign-sessions", "existing"],
+		["ignores a foreign fresh breadcrumb with", "foreign-sessions", "fresh"],
+		["honors an in-directory fresh breadcrumb with", "intended-sessions", "fresh"],
+	] as const)("%s an explicit sessionDir", async (_name, crumbDir, crumb) => {
+		const explicitDir = path.join(root, "intended-sessions");
+		const intendedFile = await persist(cwdB, explicitDir);
+		if (crumb === "existing") {
+			writeTerminalBreadcrumb(cwdB, await persist(cwdB, path.join(root, crumbDir)));
 		} else {
-			setAgentDir(fallbackAgentDir);
-			delete process.env.PI_CODING_AGENT_DIR;
+			fs.mkdirSync(path.join(root, crumbDir), { recursive: true });
+			writeTerminalBreadcrumb(cwdB, path.join(root, crumbDir, "missing.jsonl"), true);
 		}
-		await fsp.rm(testAgentDir, { recursive: true, force: true });
+		const resumed = await continueFrom(cwdB, explicitDir);
+		if (crumbDir === "intended-sessions") {
+			// A fresh breadcrumb inside the sessionDir records a deliberately new session.
+			expect(resumed.file).not.toBe(intendedFile);
+			expect(resumed.entries).toHaveLength(0);
+		} else {
+			expect(resumed.file).toBe(intendedFile);
+		}
 	});
 
-	it("does not re-root into an unrelated cwd when the breadcrumb directory is merely missing", async () => {
-		const oldProject = path.join(testAgentDir, "projects", "old-project");
-		const unrelated = path.join(testAgentDir, "elsewhere", "unrelated-project");
-		fs.mkdirSync(oldProject, { recursive: true });
-		fs.mkdirSync(unrelated, { recursive: true });
+	it.each<[string, string | undefined, (dir?: string) => Promise<{ movedFile: string; localFile: string }>]>([
+		[
+			"does not re-root when the new directory already has its own sessions",
+			undefined,
+			async () => ({ movedFile: await persist(cwdA), localFile: await persist(cwdB) }),
+		],
+		[
+			"prefers an existing current-cwd session over a newer moved one in a shared explicit sessionDir",
+			"shared-sessions",
+			async dir => ({ localFile: await persist(cwdB, dir), movedFile: await persist(cwdA, dir, 2) }),
+		],
+		[
+			"skips an empty local stub when the breadcrumb file is newest",
+			"shared-sessions",
+			async dir => {
+				const files = { movedFile: await persist(cwdA, dir), localFile: await persist(cwdB, dir) };
+				const stub = SessionManager.create(cwdB, dir);
+				await stub.ensureOnDisk();
+				const stubFile = stub.getSessionFile();
+				if (!stubFile) throw new Error("Expected materialized stub file");
+				await stub.close();
+				// Newest first: breadcrumb target, then the empty stub, then the answered local transcript.
+				setMtime(files.movedFile, 3);
+				setMtime(stubFile, 2);
+				setMtime(files.localFile, 1);
+				return files;
+			},
+		],
+	])("%s", async (_name, sharedDir, setup) => {
+		const dir = sharedDir && path.join(root, sharedDir);
+		const { movedFile, localFile } = await setup(dir);
+		await leaveA(movedFile, "delete");
+		const resumed = await continueFrom(cwdB, dir);
+		expect(resumed.file).toBe(path.resolve(localFile));
+		expect(resumed.cwd).toBe(path.resolve(cwdB));
+		expect(fs.existsSync(movedFile)).toBe(true);
+	});
 
-		const session = SessionManager.create(oldProject);
-		session.appendMessage({ role: "user", content: "original project", timestamp: 1 });
-		session.appendMessage(makeAssistantMessage());
-		await session.flush();
-		const oldFile = session.getSessionFile();
-		if (!oldFile) throw new Error("Expected persisted session file");
-		await session.close();
+	it.each<
+		[
+			string,
+			string | undefined,
+			(dir?: string) => Promise<string | string[]>,
+			(file: string, oldFile: string) => void,
+		]
+	>([
+		[
+			"re-roots the terminal's session when its directory was moved/renamed",
+			undefined,
+			dir => persist(cwdA, dir),
+			(file, oldFile) => {
+				expect(file).not.toBe(oldFile);
+				expect(fs.existsSync(oldFile)).toBe(false);
+			},
+		],
+		[
+			"moves a relocated breadcrumb session into an explicit sessionDir",
+			"custom-sessions",
+			() => persist(cwdA),
+			(file, oldFile) => {
+				expect(path.dirname(file)).toBe(path.join(root, "custom-sessions"));
+				expect(fs.existsSync(oldFile)).toBe(false);
+			},
+		],
+		[
+			"re-roots in place when the stale breadcrumb file is already in the explicit sessionDir",
+			"custom-sessions",
+			dir => persist(cwdA, dir),
+			(file, oldFile) => expect(file).toBe(oldFile),
+		],
+		[
+			"re-roots past a cwd-less legacy session in a shared explicit sessionDir",
+			"custom-sessions",
+			async dir => {
+				const legacyFile = await persist(cwdB, dir);
+				const legacy = fs
+					.readFileSync(legacyFile, "utf8")
+					.trim()
+					.split("\n")
+					.map(line => JSON.parse(line));
+				for (const record of legacy) if (record.type === "session") delete record.cwd;
+				fs.writeFileSync(legacyFile, `${legacy.map(record => JSON.stringify(record)).join("\n")}\n`);
+				return [await persist(cwdA, dir, 2), legacyFile];
+			},
+			(file, oldFile) => expect(file).toBe(oldFile),
+		],
+	])("%s", async (_name, sessionDir, setup, expectFile) => {
+		const dir = sessionDir && path.join(root, sessionDir);
+		// Files after the first are other sessions the re-root must leave alone.
+		const [oldFile, ...untouched] = [await setup(dir)].flat();
+		await leaveA(oldFile, "move");
+		const resumed = await continueFrom(cwdB, dir);
+		if (!resumed.file) throw new Error("Expected re-rooted session file");
+		expectFile(resumed.file, oldFile);
+		for (const file of untouched) expect(fs.existsSync(file)).toBe(true);
+		expect(resumed.cwd).toBe(path.resolve(cwdB));
+		const entries = await loadEntriesFromFile(resumed.file);
+		expect(await headerCwd(resumed.file)).toBe(path.resolve(cwdB));
+		expect(entries.filter(e => e.type === "message" && e.message.role === "user")).toHaveLength(1);
+	});
 
-		writeBreadcrumb(oldProject, oldFile);
-		// Deleted / offline / never-mounted: absence is not evidence of a move.
-		await fsp.rm(oldProject, { recursive: true, force: true });
-
-		const resumed = await SessionManager.continueRecent(unrelated);
+	it("re-roots the copy the breadcrumb session went on in, not the file it names", async () => {
+		// Both files' last turns land in the same millisecond, as on a fast machine.
+		setSystemTime(new Date("2026-02-01T00:00:00.000Z"));
 		try {
-			expect(fs.existsSync(oldFile)).toBe(true);
-			expect(resumed.getSessionFile()).not.toBe(oldFile);
-			const oldHeader = getHeader(await loadEntriesFromFile(oldFile));
-			expect(oldHeader?.cwd).toBe(path.resolve(oldProject));
-			expect(oldHeader?.cwd).not.toBe(path.resolve(unrelated));
-			expect(resumed.getCwd()).toBe(path.resolve(unrelated));
-			expect(resumed.getEntries()).toHaveLength(0);
+			await reRootsContinuation();
 		} finally {
-			await resumed.close();
+			setSystemTime();
 		}
 	});
 
-	it("does not re-root from a two-line breadcrumb that recorded no directory identity", async () => {
-		const session = SessionManager.create(cwdA);
-		session.appendMessage({ role: "user", content: "legacy crumb", timestamp: 1 });
-		session.appendMessage(makeAssistantMessage());
-		await session.flush();
-		const oldFile = session.getSessionFile();
-		if (!oldFile) throw new Error("Expected persisted session file");
-		await session.close();
+	async function reRootsContinuation(): Promise<void> {
+		const oldFile = await persist(cwdA);
+		// A write while another live process owns the session moves it off to a sibling that continues it.
+		const owner = await SessionManager.open(oldFile, undefined, ownedElsewhere(await headerId(oldFile)));
+		owner.appendMessage({ role: "user", content: "after the move-off", timestamp: 2 });
+		await owner.close();
+		const sibling = owner.getSessionFile() ?? "";
+		const newId = owner.getSessionId();
+		expect(sibling).not.toBe(oldFile);
+		await leaveA(oldFile, "move");
 
-		const terminalId = getTerminalId();
-		if (!terminalId) throw new Error("Expected a terminal id for breadcrumb test");
-		fs.writeFileSync(path.join(getTerminalSessionsDir(), terminalId), `${cwdA}\n${oldFile}\n`);
-		await renameProjectDir(cwdA, cwdB);
-
-		const resumed = await SessionManager.continueRecent(cwdB);
-		try {
-			expect(fs.existsSync(oldFile)).toBe(true);
-			expect(getHeader(await loadEntriesFromFile(oldFile))?.cwd).toBe(path.resolve(cwdA));
-			expect(resumed.getEntries()).toHaveLength(0);
-		} finally {
-			await resumed.close();
-		}
-	});
-
-	it("re-roots the terminal's session when its directory was moved/renamed", async () => {
-		const session = SessionManager.create(cwdA);
-		session.appendMessage({ role: "user", content: "before move", timestamp: 1 });
-		session.appendMessage(makeAssistantMessage());
-		await session.flush();
-		const oldFile = session.getSessionFile();
-		if (!oldFile) throw new Error("Expected persisted session file");
-		await session.close();
-
-		// Breadcrumb points at the old session, recorded under the old cwd.
-		writeBreadcrumb(cwdA, oldFile);
-		// Real move/rename: the continue cwd is the same directory inode.
-		await renameProjectDir(cwdA, cwdB);
-
-		const resumed = await SessionManager.continueRecent(cwdB);
-		try {
-			// The relocated session is adopted, not discarded for a fresh one.
-			expect(resumed.getCwd()).toBe(path.resolve(cwdB));
-			const newFile = resumed.getSessionFile();
-			if (!newFile) throw new Error("Expected re-rooted session file");
-			expect(newFile).not.toBe(oldFile);
-			expect(fs.existsSync(oldFile)).toBe(false);
-
-			const entries = await loadEntriesFromFile(newFile);
-			expect(getHeader(entries)?.cwd).toBe(path.resolve(cwdB));
-			const userMessages = entries.filter(e => e.type === "message" && e.message.role === "user");
-			expect(userMessages).toHaveLength(1);
-		} finally {
-			await resumed.close();
-		}
-	});
-
-	it("starts without re-rooting when another live process still writes the moved session", async () => {
-		const session = SessionManager.create(cwdA);
-		session.appendMessage({ role: "user", content: "before move", timestamp: 1 });
-		session.appendMessage(makeAssistantMessage());
-		await session.flush();
-		const oldFile = session.getSessionFile();
-		const ownedId = session.getSessionId();
-		if (!oldFile) throw new Error("Expected persisted session file");
-		await session.close();
-		writeBreadcrumb(cwdA, oldFile);
-		await renameProjectDir(cwdA, cwdB);
-
-		// The omp that was running in the renamed directory still holds the session.
-		class OwnedElsewhereStorage extends FileSessionStorage {
-			override claimSession(sessionId: string, sessionPath: string): (() => void) | null {
-				return sessionId === ownedId ? null : super.claimSession(sessionId, sessionPath);
-			}
-		}
-		const resumed = await SessionManager.continueRecent(cwdB, undefined, new OwnedElsewhereStorage());
-		try {
-			// Startup goes on, and the owner's file is not moved out from under it.
-			expect(resumed.getSessionFile()).not.toBe(oldFile);
-			expect(fs.existsSync(oldFile)).toBe(true);
-		} finally {
-			await resumed.close();
-		}
-	});
-
-	it("does not hijack the session when the recorded directory still exists (plain cd)", async () => {
-		const session = SessionManager.create(cwdA);
-		session.appendMessage({ role: "user", content: "other project", timestamp: 1 });
-		session.appendMessage(makeAssistantMessage());
-		await session.flush();
-		const oldFile = session.getSessionFile();
-		if (!oldFile) throw new Error("Expected persisted session file");
-		await session.close();
-
-		// Breadcrumb from a still-existing different project; user just cd'd elsewhere.
-		writeBreadcrumb(cwdA, oldFile);
-
-		const resumed = await SessionManager.continueRecent(cwdB);
-		try {
-			// Old project's session is left untouched; a fresh session starts in cwdB.
-			expect(fs.existsSync(oldFile)).toBe(true);
-			expect(resumed.getSessionFile()).not.toBe(oldFile);
-			expect(resumed.getEntries()).toHaveLength(0);
-		} finally {
-			await resumed.close();
-		}
-	});
-
-	it("keeps same-cwd breadcrumbs inside an explicit sessionDir", async () => {
-		const explicitSessionDir = path.join(testAgentDir, "intended-sessions");
-		const foreignSessionDir = path.join(testAgentDir, "foreign-sessions");
-		const intended = SessionManager.create(cwdB, explicitSessionDir);
-		intended.appendMessage({ role: "user", content: "intended session", timestamp: 1 });
-		intended.appendMessage(makeAssistantMessage());
-		await intended.flush();
-		const intendedFile = intended.getSessionFile();
-		if (!intendedFile) throw new Error("Expected persisted intended session file");
-		await intended.close();
-
-		const foreign = SessionManager.create(cwdB, foreignSessionDir);
-		foreign.appendMessage({ role: "user", content: "foreign session", timestamp: 2 });
-		foreign.appendMessage(makeAssistantMessage());
-		await foreign.flush();
-		const foreignFile = foreign.getSessionFile();
-		if (!foreignFile) throw new Error("Expected persisted foreign session file");
-		await foreign.close();
-
-		writeBreadcrumb(cwdB, foreignFile);
-
-		const resumed = await SessionManager.continueRecent(cwdB, explicitSessionDir);
-		try {
-			expect(resumed.getSessionFile()).toBe(intendedFile);
-		} finally {
-			await resumed.close();
-		}
-	});
-
-	it("ignores foreign fresh breadcrumbs with an explicit sessionDir", async () => {
-		const explicitSessionDir = path.join(testAgentDir, "intended-sessions");
-		const intended = SessionManager.create(cwdB, explicitSessionDir);
-		intended.appendMessage({ role: "user", content: "intended session", timestamp: 1 });
-		intended.appendMessage(makeAssistantMessage());
-		await intended.flush();
-		const intendedFile = intended.getSessionFile();
-		if (!intendedFile) throw new Error("Expected persisted intended session file");
-		await intended.close();
-
-		const foreignMissingFile = path.join(testAgentDir, "foreign-sessions", "missing.jsonl");
-		fs.mkdirSync(path.dirname(foreignMissingFile), { recursive: true });
-		writeBreadcrumb(cwdB, foreignMissingFile, true);
-
-		const resumed = await SessionManager.continueRecent(cwdB, explicitSessionDir);
-		try {
-			expect(resumed.getSessionFile()).toBe(intendedFile);
-		} finally {
-			await resumed.close();
-		}
-	});
-
-	it("honors in-directory fresh breadcrumbs with an explicit sessionDir", async () => {
-		const explicitSessionDir = path.join(testAgentDir, "intended-sessions");
-		const prior = SessionManager.create(cwdB, explicitSessionDir);
-		prior.appendMessage({ role: "user", content: "prior session", timestamp: 1 });
-		prior.appendMessage(makeAssistantMessage());
-		await prior.flush();
-		const priorFile = prior.getSessionFile();
-		if (!priorFile) throw new Error("Expected persisted prior session file");
-		await prior.close();
-
-		const freshMissingFile = path.join(explicitSessionDir, "missing.jsonl");
-		fs.mkdirSync(path.dirname(freshMissingFile), { recursive: true });
-		writeBreadcrumb(cwdB, freshMissingFile, true);
-
-		const resumed = await SessionManager.continueRecent(cwdB, explicitSessionDir);
-		try {
-			expect(resumed.getSessionFile()).not.toBe(priorFile);
-			expect(resumed.getEntries()).toHaveLength(0);
-		} finally {
-			await resumed.close();
-		}
-	});
-
-	it("does not re-root when the new directory already has its own sessions", async () => {
-		const moved = SessionManager.create(cwdA);
-		moved.appendMessage({ role: "user", content: "moved", timestamp: 1 });
-		moved.appendMessage(makeAssistantMessage());
-		await moved.flush();
-		const movedFile = moved.getSessionFile();
-		if (!movedFile) throw new Error("Expected persisted session file");
-		await moved.close();
-
-		// cwdB already owns a local session.
-		const local = SessionManager.create(cwdB);
-		local.appendMessage({ role: "user", content: "local", timestamp: 2 });
-		local.appendMessage(makeAssistantMessage());
-		await local.flush();
-		const localFile = local.getSessionFile();
-		if (!localFile) throw new Error("Expected persisted local session file");
-		await local.close();
-
-		writeBreadcrumb(cwdA, movedFile);
-		await fsp.rm(cwdA, { recursive: true, force: true });
-
-		const resumed = await SessionManager.continueRecent(cwdB);
-		try {
-			// Prefer cwdB's own recent session over re-rooting the moved one.
-			expect(resumed.getSessionFile()).toBe(localFile);
-			expect(fs.existsSync(movedFile)).toBe(true);
-		} finally {
-			await resumed.close();
-		}
-	});
-	it("skips an empty local stub when the breadcrumb file is newest", async () => {
-		// Explicit session dir shared by both projects so the breadcrumb file
-		// can be newest there while cwdB owns its own sessions.
-		const explicitSessionDir = path.join(testAgentDir, "shared-sessions");
-		const moved = SessionManager.create(cwdA, explicitSessionDir);
-		moved.appendMessage({ role: "user", content: "moved", timestamp: 1 });
-		moved.appendMessage(makeAssistantMessage());
-		await moved.flush();
-		const movedFile = moved.getSessionFile();
-		if (!movedFile) throw new Error("Expected persisted session file");
-		await moved.close();
-
-		const local = SessionManager.create(cwdB, explicitSessionDir);
-		local.appendMessage({ role: "user", content: "local", timestamp: 2 });
-		local.appendMessage(makeAssistantMessage());
-		await local.flush();
-		const localFile = local.getSessionFile();
-		if (!localFile) throw new Error("Expected persisted local session file");
-		await local.close();
-		// Untitled header-only stub in the shared dir, newer than the answered
-		// local transcript: the shape where the fallback could pick wrong.
-		const stub = SessionManager.create(cwdB, explicitSessionDir);
-		await stub.ensureOnDisk();
-		const sharedStub = stub.getSessionFile();
-		if (!sharedStub) throw new Error("Expected materialized stub file");
-		await stub.close();
-		expect(fs.existsSync(sharedStub)).toBe(true);
-		// Order newest-first: breadcrumb target, then the empty stub, then the
-		// answered local transcript — the fallback only runs on this shape.
-		const newestFirst = new Date("2026-02-03T00:00:00.000Z");
-		const middle = new Date("2026-02-02T00:00:00.000Z");
-		const oldest = new Date("2026-02-01T00:00:00.000Z");
-		fs.utimesSync(movedFile, newestFirst, newestFirst);
-		fs.utimesSync(sharedStub, middle, middle);
-		fs.utimesSync(localFile, oldest, oldest);
-		// Breadcrumb cwd gone; breadcrumb file newest in the shared dir.
-		writeBreadcrumb(cwdA, movedFile);
-		await fsp.rm(cwdA, { recursive: true, force: true });
-
-		const resumed = await SessionManager.continueRecent(cwdB, explicitSessionDir);
-		try {
-			// The empty stub must not shadow cwdB's latest answered transcript.
-			expect(resumed.getSessionFile()).toBe(path.resolve(localFile));
-			expect(fs.existsSync(movedFile)).toBe(true);
-		} finally {
-			await resumed.close();
-		}
-	});
-
-	it("moves a relocated breadcrumb session into an explicit sessionDir", async () => {
-		const session = SessionManager.create(cwdA);
-		session.appendMessage({ role: "user", content: "explicit dir", timestamp: 1 });
-		session.appendMessage(makeAssistantMessage());
-		await session.flush();
-		const oldFile = session.getSessionFile();
-		if (!oldFile) throw new Error("Expected persisted session file");
-		await session.close();
-
-		const explicitSessionDir = path.join(testAgentDir, "custom-sessions");
-		writeBreadcrumb(cwdA, oldFile);
-		await renameProjectDir(cwdA, cwdB);
-
-		const resumed = await SessionManager.continueRecent(cwdB, explicitSessionDir);
-		try {
-			const newFile = resumed.getSessionFile();
-			if (!newFile) throw new Error("Expected re-rooted session file");
-			expect(path.dirname(newFile)).toBe(path.resolve(explicitSessionDir));
-			expect(fs.existsSync(oldFile)).toBe(false);
-			expect(getHeader(await loadEntriesFromFile(newFile))?.cwd).toBe(path.resolve(cwdB));
-		} finally {
-			await resumed.close();
-		}
-	});
-
-	it("re-roots when the stale breadcrumb file is already in the explicit sessionDir", async () => {
-		const explicitSessionDir = path.join(testAgentDir, "shared-custom-sessions");
-		const session = SessionManager.create(cwdA, explicitSessionDir);
-		session.appendMessage({ role: "user", content: "same explicit dir", timestamp: 1 });
-		session.appendMessage(makeAssistantMessage());
-		await session.flush();
-		const oldFile = session.getSessionFile();
-		if (!oldFile) throw new Error("Expected persisted session file");
-		expect(path.dirname(oldFile)).toBe(path.resolve(explicitSessionDir));
-		await session.close();
-
-		writeBreadcrumb(cwdA, oldFile);
-		await renameProjectDir(cwdA, cwdB);
-
-		const resumed = await SessionManager.continueRecent(cwdB, explicitSessionDir);
-		try {
-			const newFile = resumed.getSessionFile();
-			if (!newFile) throw new Error("Expected re-rooted session file");
-			expect(newFile).toBe(oldFile);
-			expect(resumed.getCwd()).toBe(path.resolve(cwdB));
-			expect(getHeader(await loadEntriesFromFile(newFile))?.cwd).toBe(path.resolve(cwdB));
-		} finally {
-			await resumed.close();
-		}
-	});
-
-	it("prefers an existing current-cwd session in a shared explicit sessionDir", async () => {
-		const explicitSessionDir = path.join(testAgentDir, "shared-current-sessions");
-		const local = SessionManager.create(cwdB, explicitSessionDir);
-		local.appendMessage({ role: "user", content: "local current cwd", timestamp: 1 });
-		local.appendMessage(makeAssistantMessage());
-		await local.flush();
-		const localFile = local.getSessionFile();
-		if (!localFile) throw new Error("Expected persisted local session file");
-		await local.close();
-
-		// Ensure the stale moved session is newer than the local current-cwd session.
-		await new Promise(resolve => setTimeout(resolve, 20));
-		const moved = SessionManager.create(cwdA, explicitSessionDir);
-		moved.appendMessage({ role: "user", content: "newer stale moved cwd", timestamp: 2 });
-		moved.appendMessage(makeAssistantMessage());
-		await moved.flush();
-		const movedFile = moved.getSessionFile();
-		if (!movedFile) throw new Error("Expected persisted moved session file");
-		await moved.close();
-
-		writeBreadcrumb(cwdA, movedFile);
-		await fsp.rm(cwdA, { recursive: true, force: true });
-
-		const resumed = await SessionManager.continueRecent(cwdB, explicitSessionDir);
-		try {
-			expect(resumed.getSessionFile()).toBe(localFile);
-			expect(resumed.getCwd()).toBe(path.resolve(cwdB));
-			expect(fs.existsSync(movedFile)).toBe(true);
-		} finally {
-			await resumed.close();
-		}
-	});
-
-	it("re-roots past a cwd-less legacy session in a shared explicit sessionDir", async () => {
-		const explicitSessionDir = path.join(testAgentDir, "shared-legacy-sessions");
-		const legacy = SessionManager.create(cwdB, explicitSessionDir);
-		legacy.appendMessage({ role: "user", content: "legacy without cwd", timestamp: 1 });
-		legacy.appendMessage(makeAssistantMessage());
-		await legacy.flush();
-		const legacyFile = legacy.getSessionFile();
-		if (!legacyFile) throw new Error("Expected persisted legacy session file");
-		await legacy.close();
-		stripHeaderCwd(legacyFile);
-
-		// Ensure the stale moved session is newer than the cwd-less legacy session.
-		await new Promise(resolve => setTimeout(resolve, 20));
-		const moved = SessionManager.create(cwdA, explicitSessionDir);
-		moved.appendMessage({ role: "user", content: "newer stale moved cwd", timestamp: 2 });
-		moved.appendMessage(makeAssistantMessage());
-		await moved.flush();
-		const movedFile = moved.getSessionFile();
-		if (!movedFile) throw new Error("Expected persisted moved session file");
-		await moved.close();
-
-		writeBreadcrumb(cwdA, movedFile);
-		await renameProjectDir(cwdA, cwdB);
-
-		const resumed = await SessionManager.continueRecent(cwdB, explicitSessionDir);
-		try {
-			// The moved session is re-rooted; the cwd-less legacy session is not hijacked.
-			expect(resumed.getSessionFile()).toBe(movedFile);
-			expect(resumed.getCwd()).toBe(path.resolve(cwdB));
-			expect(fs.existsSync(legacyFile)).toBe(true);
-			expect(getHeader(await loadEntriesFromFile(movedFile))?.cwd).toBe(path.resolve(cwdB));
-		} finally {
-			await resumed.close();
-		}
-	});
+		const followed: string[] = [];
+		const resumed = await continueFrom(cwdB, undefined, undefined, followed);
+		expect(followed).toEqual([sibling]);
+		expect(resumed.id).toBe(newId);
+		expect(resumed.cwd).toBe(path.resolve(cwdB));
+		expect(JSON.stringify(resumed.entries)).toContain("after the move-off");
+		expect(fs.existsSync(oldFile)).toBe(true);
+	}
 });

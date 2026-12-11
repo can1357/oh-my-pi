@@ -13,6 +13,8 @@ import {
 	type AuthStorage,
 	type DisabledCredentialSummary,
 	type OAuthAccountIdentity,
+	type OAuthAccountSummary,
+	type ResetCreditRedeemOutcome,
 	isWithinUsageReserve,
 	resolveCredentialIdentityKey,
 	resolveUsedFraction,
@@ -20,21 +22,53 @@ import {
 	type UsageLimit,
 	type UsageReport,
 	type UsageUnit,
+	usageSubscriptionPlan,
 } from "@oh-my-pi/pi-ai";
-import { AuthBrokerClient, AuthBrokerError } from "@oh-my-pi/pi-ai/auth-broker";
+import { AuthBrokerClient } from "@oh-my-pi/pi-ai/auth-broker";
+import { AuthBrokerError } from "@oh-my-pi/pi-ai/error";
+import { OAUTH_ORG_POLICY_BLOCK_SCOPE } from "@oh-my-pi/pi-ai/auth-storage";
 import type { ClientUsageClientSummary } from "@oh-my-pi/pi-ai/usage";
-import { formatProviderName } from "@oh-my-pi/pi-tui/chrome/format";
-import { formatDuration, formatNumber, getProjectDir, sanitizeText } from "@oh-my-pi/pi-utils";
+import { formatProviderName } from "../modes/view-model/chrome/format";
+import { peakBuckets, sparkline } from "@oh-my-pi/pi-tui/term/painters/chart";
+import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
+import { errorMessage, formatDuration, formatNumber, getProjectDir, sanitizeText } from "@oh-my-pi/pi-utils";
 import chalk from "@oh-my-pi/pi-utils/chalk";
 import { ModelRegistry } from "../config/model-registry";
+import { isManagedMCPOAuthCredentialId } from "../mcp/oauth-flow";
 import { Settings } from "../config/settings";
 import { discoverAuthStorage, loadCliExtensionProviders } from "../sdk";
 import { resolveAuthBrokerConfig } from "../session/auth-broker-config";
-import { collapseSharedUsageReports, summarizeUsageResetCredits } from "@oh-my-pi/pi-tui/overlays/usage-display";
-import { formatCodexUsageReportLabel } from "../slash-commands/helpers/active-oauth-account";
+import { resetAccountLockKey } from "../session/codex-auto-reset";
+import {
+	checkCodexBalance,
+	logResetSpend,
+	type ResetMarker,
+	resetLockPath,
+	withResetFence,
+} from "../session/reset-fence";
+import { collapseSharedUsageReports, shownWindowLabel, summarizeUsageResetCredits } from "../session/usage-display";
+import { reportMatchesStatus } from "../session/claude-auto-reset";
+import {
+	classifyResetExpiry,
+	type ResetExpiryWarning,
+	type ResetSpendVerdict,
+	resetSpendVerdict,
+} from "../session/reset-expiry";
+import { formatCodexUsageReportLabel, usageReportIdentity } from "../slash-commands/helpers/active-oauth-account";
+import {
+	describeRedeemOutcome,
+	formatResetProviderName,
+	formatResetUsageAccountLine,
+	normalizeResetProvider,
+	oneLine,
+	parseResetUsageTarget,
+	resolveResetUsageTarget,
+	toResetUsageAccount,
+} from "../slash-commands/helpers/reset-usage";
 import {
 	accountIdentityLabel,
 	collectStoredAccounts,
+	usageAuthRejectedHint,
 	collectUnreportedAccounts,
 	selectReportableAccounts,
 	type UsageAccountIdentity,
@@ -48,6 +82,8 @@ export interface UsageCommandArgs {
 	action?: string;
 	json?: boolean;
 	provider?: string;
+	/** `<provider>/<credential id>` saved reset to spend (with the `reset` action). */
+	target?: string;
 	redact?: boolean;
 	/** Show recorded usage-limit history instead of a live snapshot. */
 	history?: boolean;
@@ -64,6 +100,13 @@ export interface UsagePolicyDiagnosticsOptions {
 	globalReservePct: number;
 	/** Delegates selector matching to AuthStorage's authoritative policy matcher. */
 	getAccountPolicy: (provider: string, identity: OAuthAccountIdentity) => AuthAccountPolicy | undefined;
+}
+
+export interface UsageResetExpiryOptions {
+	/** Settings that decide whether an expiring saved reset is spent automatically. */
+	settings: Settings;
+	/** Stored OAuth accounts, as `/usage reset <provider>/<credential id>` addresses them. */
+	accounts: (provider: string) => readonly OAuthAccountSummary[];
 }
 
 /**
@@ -214,7 +257,8 @@ function aggregateStatus(limits: UsageLimit[]): LimitStatus {
 
 function formatUnitValue(value: number, unit: UsageUnit): string {
 	if (unit === "usd") return `$${value.toFixed(2)}`;
-	return formatNumber(value);
+	// Metered balances (e.g. Codex spend-cap credits) arrive as fractional floats.
+	return formatNumber(value, 2);
 }
 
 const UNIT_SUFFIX: Record<UsageUnit, string> = {
@@ -272,11 +316,8 @@ function limitTitle(limit: UsageLimit): string {
 	let label = limit.label;
 	const tier = limit.scope.tier;
 	if (tier && !label.toLowerCase().includes(tier.toLowerCase())) label = `${label} (${tier})`;
-	const windowLabel = limit.window?.label ?? limit.scope.windowId;
-	if (!windowLabel) return label;
-	if (windowLabel.toLowerCase() === "quota window") return label;
-	if (label.toLowerCase().includes(windowLabel.toLowerCase())) return label;
-	return `${label} (${windowLabel})`;
+	const windowLabel = shownWindowLabel(label, limit.window?.label ?? limit.scope.windowId);
+	return windowLabel ? `${label} (${windowLabel})` : label;
 }
 
 function reportAccountLabel(report: UsageReport, index: number): string {
@@ -304,6 +345,25 @@ function formatQualifiedIdentity(
 	return `${chalk.bold(identity)}${chalk.dim(rendered.slice(identity.length))}`;
 }
 
+/** Account identity as the breakdown shows it: bold label, then the dim organization and plan. */
+function formatReportIdentity(
+	report: UsageReport,
+	peers: readonly UsageReport[],
+	index: number,
+	redaction?: Map<string, string>,
+): string {
+	const label = reportAccountLabel(report, index);
+	if (report.provider === "openai-codex") return formatQualifiedIdentity(report, peers, label, redaction);
+	let identity = chalk.bold(redaction?.get(label) ?? label);
+	const metaOrgName = report.metadata?.orgName;
+	const metaOrgId = report.metadata?.orgId;
+	const org = typeof metaOrgName === "string" && metaOrgName ? metaOrgName : metaOrgId;
+	if (typeof org === "string" && org && org !== label) identity += chalk.dim(` · ${redaction?.get(org) ?? org}`);
+	const plan = usageSubscriptionPlan(report) ?? report.metadata?.planType;
+	if (typeof plan === "string" && plan.trim()) identity += chalk.dim(` · plan: ${plan.trim()}`);
+	return identity;
+}
+
 function formatAccountHeader(
 	report: UsageReport,
 	peers: readonly UsageReport[],
@@ -312,19 +372,7 @@ function formatAccountHeader(
 	redaction?: Map<string, string>,
 ): string {
 	const status = aggregateStatus(report.limits);
-	const icon = STATUS_COLOR[status]("●");
-	const label = reportAccountLabel(report, index);
-	let header = `${icon} ${chalk.bold(redaction?.get(label) ?? label)}`;
-	if (report.provider === "openai-codex") {
-		header = `${icon} ${formatQualifiedIdentity(report, peers, label, redaction)}`;
-	} else {
-		const metaOrgName = report.metadata?.orgName;
-		const metaOrgId = report.metadata?.orgId;
-		const org = typeof metaOrgName === "string" && metaOrgName ? metaOrgName : metaOrgId;
-		if (typeof org === "string" && org && org !== label) header += chalk.dim(` · ${redaction?.get(org) ?? org}`);
-		const plan = report.metadata?.planType;
-		if (typeof plan === "string" && plan.trim()) header += chalk.dim(` · plan: ${plan.trim()}`);
-	}
+	let header = `${STATUS_COLOR[status]("●")} ${formatReportIdentity(report, peers, index, redaction)}`;
 	if (report.metadata?.daybreak === true) header += chalk.cyan(" · daybreak");
 	const resets = summarizeUsageResetCredits(report.resetCredits, nowMs);
 	if (resets && resets.bankedCount > 0) {
@@ -332,7 +380,14 @@ function formatAccountHeader(
 		if (resets.redeemableCount !== resets.bankedCount) {
 			header += chalk.dim(` · ${resets.redeemableCount} usable now`);
 		}
-		if (resets.soonestExpiry) {
+		const expiring = classifyResetExpiry(report, nowMs);
+		if (expiring) {
+			const text = ` · ▲ ${formatExpiringResets(expiring, nowMs)}`;
+			header +=
+				expiring.tier === "imminent"
+					? chalk.red(text)
+					: chalk.yellow(`${text} (${new Date(expiring.expiresAtMs).toISOString().slice(0, 10)})`);
+		} else if (resets.soonestExpiry) {
 			const expiryMs = Date.parse(resets.soonestExpiry);
 			if (expiryMs > nowMs) {
 				header += chalk.dim(
@@ -380,7 +435,7 @@ interface ProviderLimitTemplate {
  * One row per meter (label and window), not per limit id: Codex ids name a slot, and an
  * account without a 5-hour window reports its 7-day one as `primary`. Most providers put the
  * subscription plan in the tier (see {@link meterForLimit}), so the tier joins the key only for
- * meters a single report repeats per tier (e.g. Antigravity's `Usage (<tier>)` rows).
+ * meters a single report repeats per tier (e.g. per-tier `Usage (<tier>)` rows).
  */
 function meterKey(limit: UsageLimit): string {
 	return `${limit.label}|${limit.window?.id ?? limit.scope.windowId ?? ""}`;
@@ -452,9 +507,12 @@ export interface ProviderWindowStat {
  * reporting it separately keeps a spent scoped cap visible next to the umbrella remainder.
  * Only Anthropic and Codex use `tier` for such a pool; other providers (Copilot, Devin, Muse Code)
  * put the subscription plan there, which must not split one window per plan. Codex meters that
- * carry no tier fall back to the limit-id slug.
+ * carry no tier fall back to the limit-id slug. Google AI Ultra answers its allowance once per
+ * model and the answers differ (a model spent on an account whose other models are untouched),
+ * so each model id is its own meter.
  */
 function meterForLimit(report: UsageReport, limit: UsageLimit): string | undefined {
+	if (report.provider === "google-ai-ultra") return limit.scope.modelId;
 	if (report.provider !== "anthropic" && report.provider !== "openai-codex") return undefined;
 	const tier = limit.scope.tier?.trim().toLowerCase();
 	if (tier) return tier;
@@ -468,8 +526,9 @@ function meterForLimit(report: UsageReport, limit: UsageLimit): string | undefin
  *
  * Limits are bucketed by window duration (5h, 7d, ...). Within a bucket each
  * account contributes its single highest used fraction. Limits that hold their
- * own pool inside a window keep their own bucket: a model-scoped tier cap, and
- * Codex chat versus Spark, which can share a window duration.
+ * own pool inside a window keep their own bucket: a model-scoped tier cap,
+ * Codex chat versus Spark, which can share a window duration, and each Google
+ * AI Ultra model's allowance.
  */
 export function computeProviderWindowStats(reports: UsageReport[]): ProviderWindowStat[] {
 	const buckets = new Map<string, { window: string; durationMs?: number; meter?: string; fractions: number[] }>();
@@ -518,31 +577,64 @@ const RELOGIN_WARN_WINDOW_MS = 7 * 24 * 60 * 60 * 1000;
 
 /**
  * Re-login deadline line for providers whose OAuth grants expire a fixed
- * period after the interactive login (today: Anthropic, ~30 days regardless
- * of refresh rotation). Silent until the deadline is under a week out — a
- * nudge before the broker auto-disables the row, not a permanent countdown.
+ * period after the interactive login (today: Anthropic). The grant ends when
+ * the server said at login, else ~30 days after it regardless of refresh
+ * rotation. The current access token keeps working past the grant's end, so
+ * whichever lasts longer sets the deadline — for a long-lived login, the
+ * token's own expiry a year out. Silent until the deadline is under a week
+ * out — a nudge before the broker auto-disables the row, not a permanent
+ * countdown.
  */
 function formatReloginDeadline(
 	account: UsageAccountIdentity,
 	nowMs: number,
 	redaction?: Map<string, string>,
 ): string | undefined {
-	if (account.provider !== "anthropic" || account.type !== "oauth" || !account.authorizedAt) return undefined;
-	const remaining = account.authorizedAt + ANTHROPIC_OAUTH_GRANT_TTL_MS - nowMs;
+	if (account.provider !== "anthropic" || account.type !== "oauth") return undefined;
+	const stated = account.refreshExpires !== undefined;
+	const grantEnd =
+		account.refreshExpires ??
+		(account.authorizedAt ? account.authorizedAt + ANTHROPIC_OAUTH_GRANT_TTL_MS : undefined);
+	if (grantEnd === undefined) return undefined;
+	const deadline = Math.max(grantEnd, account.expires ?? 0);
+	const tokenBound = deadline > grantEnd;
+	const remaining = deadline - nowMs;
 	if (remaining > RELOGIN_WARN_WINDOW_MS) return undefined;
 	const label = accountIdentityLabel(account, redaction);
 	if (remaining <= 0) {
-		return `  ${chalk.red(`⚠ ${label} — grant is past Anthropic's ~30d lifetime; re-login now`)}`;
+		const reason = tokenBound
+			? "access token expired"
+			: stated
+				? "refresh token expired"
+				: "grant is past Anthropic's ~30d lifetime";
+		return `  ${chalk.red(`${currentTheme().symbols.symbol("status.warning")} ${label} — ${reason}; re-login now`)}`;
 	}
-	return `  ${chalk.yellow(`⚠ ${label} — re-login within ${formatDuration(remaining)} (Anthropic expires OAuth grants ~30d after login)`)}`;
+	const reason = tokenBound
+		? "access token expires"
+		: stated
+			? "refresh token expires"
+			: "Anthropic expires OAuth grants ~30d after login";
+	return `  ${chalk.yellow(`${currentTheme().symbols.symbol("status.warning")} ${label} — re-login within ${formatDuration(remaining)} (${reason})`)}`;
 }
 
 /**
  * Tombstones worth a row in `omp usage`: OAuth credentials torn down
- * automatically (refresh failure, upstream invalidation). Rows the user
- * replaced or deleted deliberately are lifecycle noise, not lost capacity.
+ * automatically (refresh failure, upstream invalidation) and not since
+ * restored. Rows the user replaced or deleted deliberately are lifecycle
+ * noise, not lost capacity.
+ *
+ * `activeAccounts` MUST be every active stored credential, not only the
+ * usage-reportable ones: a re-login restores a tombstone whether or not its
+ * provider has a usage endpoint (e.g. `mcp_oauth:*` servers).
  */
-function isActionableDisable(summary: DisabledCredentialSummary, activeAccounts: UsageAccountIdentity[] = []): boolean {
+export function actionableDisables(
+	disabled: DisabledCredentialSummary[],
+	activeAccounts: UsageAccountIdentity[],
+): DisabledCredentialSummary[] {
+	return disabled.filter(summary => isActionableDisable(summary, activeAccounts));
+}
+
+function isActionableDisable(summary: DisabledCredentialSummary, activeAccounts: UsageAccountIdentity[]): boolean {
 	if (summary.type !== "oauth") return false;
 	if (/^(replaced by|deleted by user)/i.test(summary.cause)) return false;
 
@@ -551,13 +643,21 @@ function isActionableDisable(summary: DisabledCredentialSummary, activeAccounts:
 	const summaryEmail = summary.email?.toLowerCase();
 	const summaryAccountId = summary.accountId?.toLowerCase();
 	const summaryOrgId = summary.orgId?.toLowerCase();
+	// A managed MCP OAuth provider id names one server login, so an identity-less
+	// tombstone there is restored by any identity-less login of that provider.
+	// Elsewhere identity-less logins can coexist (e.g. two Devin browser logins)
+	// and a sibling is not a re-login.
+	const anonymousRestorable =
+		!summaryEmail && !summaryAccountId && !summaryOrgId && isManagedMCPOAuthCredentialId(summary.provider);
 
 	const matchesActive = activeAccounts.some(account => {
-		if (account.provider !== summary.provider) return false;
+		if (account.provider !== summary.provider || account.type !== "oauth") return false;
 
 		const accountEmail = account.email?.toLowerCase();
 		const accountAccountId = account.accountId?.toLowerCase();
 		const accountOrgId = account.orgId?.toLowerCase();
+
+		if (anonymousRestorable && !accountEmail && !accountAccountId && !accountOrgId) return true;
 
 		// If email or accountId match, it's the same identity
 		if (summaryEmail && accountEmail && summaryEmail === accountEmail) return true;
@@ -590,28 +690,6 @@ function disabledIdentityLabel(summary: DisabledCredentialSummary, redaction?: M
 	return `${masked} · ${redaction?.get(org) ?? org}`;
 }
 
-function metadataIdentity(report: UsageReport): OAuthAccountIdentity {
-	const metadata = report.metadata ?? {};
-	const read = (key: keyof OAuthAccountIdentity): string | undefined => {
-		const value = metadata[key];
-		return typeof value === "string" && value.length > 0 ? value : undefined;
-	};
-	const firstScoped = (key: "accountId" | "projectId" | "orgId"): string | undefined => {
-		for (const limit of report.limits) {
-			const value = limit.scope[key];
-			if (value) return value;
-		}
-		return undefined;
-	};
-	return {
-		email: read("email"),
-		accountId: read("accountId") ?? firstScoped("accountId"),
-		projectId: read("projectId") ?? firstScoped("projectId"),
-		orgId: read("orgId") ?? firstScoped("orgId"),
-		orgName: read("orgName"),
-	};
-}
-
 function accountOAuthIdentity(account: UsageAccountIdentity): OAuthAccountIdentity {
 	return {
 		email: account.email,
@@ -635,47 +713,190 @@ function policyEnabledProviders(
 		}
 	}
 	for (const report of reports) {
-		if (options.getAccountPolicy(report.provider, metadataIdentity(report))) providers.add(report.provider);
+		if (options.getAccountPolicy(report.provider, usageReportIdentity(report))) providers.add(report.provider);
 	}
 	return providers;
 }
 
-function formatPolicyLine(
+/** Optional per-account JSON field on reports and accountsWithoutUsage; the text view's policy line renders it. */
+export type UsagePolicyDiagnostics = {
+	priority: number;
+	reservePct: number;
+	reserveSource: "global" | "override";
+	reclaimAbovePct?: number;
+	/** Ids of exhausted limits outside the shared pool (a model-scoped weekly row); they gate only their own requests. */
+	scopedExhausted?: string[];
+} & (
+	| { state: "unknown"; remainingPct?: never }
+	| { state: "exhausted"; remainingPct?: number }
+	| { state: "eligible" | "inside-reserve"; remainingPct: number }
+);
+
+function computePolicyDiagnostics(
 	provider: string,
 	identity: OAuthAccountIdentity,
 	limits: UsageLimit[] | undefined,
 	options: UsagePolicyDiagnosticsOptions,
-): string {
+): UsagePolicyDiagnostics {
 	const policy = options.getAccountPolicy(provider, identity);
-	const priority = policy?.priority ?? 0;
 	const configuredReservePct = policy?.reservePct;
-	const inherited = configuredReservePct === undefined;
 	const reservePct = Math.max(0, Math.min(100, configuredReservePct ?? options.globalReservePct));
-	const reserveLabel = `${reservePct}% ${inherited ? "(global)" : "(override)"}`;
 	// `omp usage` has no model/session context, so report the conservative
-	// account-wide state from the most-consumed visible window. Actual routing
-	// still scopes limits and selection in AuthStorage.
+	// account-wide state from the most-consumed account-wide window. Rows
+	// outside those windows (a Claude Fable or Opus weekly counter) gate only
+	// their own models in AuthStorage, so they are listed separately instead.
+	// A `sharedGroup` row is one subpool's quota and a shared row naming a
+	// `modelId` is one model's meter (Codex Spark), not account-wide windows;
+	// a provider that marks no account-wide window keeps every row.
+	const reported = limits ?? [];
+	const accountWide = reported.filter(
+		limit =>
+			limit.scope.shared === true && limit.scope.sharedGroup === undefined && limit.scope.modelId === undefined,
+	);
+	const pool = accountWide.length > 0 ? accountWide : reported;
+	const scopedExhausted = reported
+		.filter(limit => !pool.includes(limit) && resolveStatus(limit) === "exhausted")
+		.map(limit => limit.id);
 	// Exhaustion follows the same status-first rule as the limit rows and routing's
 	// `isUsageLimitReached`: a provider-reported "exhausted" wins over the fraction.
-	const exhausted = (limits ?? []).some(limit => resolveStatus(limit) === "exhausted");
-	const usedFractions = (limits ?? [])
+	const exhausted = pool.some(limit => resolveStatus(limit) === "exhausted");
+	const usedFractions = pool
 		.map(resolveUsedFraction)
 		.filter((fraction): fraction is number => fraction !== undefined && Number.isFinite(fraction));
-	if (usedFractions.length === 0) {
-		const unmeasured = exhausted ? "exhausted" : "reserve unknown";
-		return `policy: priority ${priority} · reserve ${reserveLabel} · ${unmeasured}`;
-	}
+	const base = {
+		priority: policy?.priority ?? 0,
+		reservePct,
+		reserveSource: configuredReservePct === undefined ? "global" : "override",
+		...(policy?.reclaimAbovePct === undefined ? {} : { reclaimAbovePct: policy.reclaimAbovePct }),
+		...(scopedExhausted.length === 0 ? {} : { scopedExhausted }),
+	} as const;
+	if (usedFractions.length === 0) return { ...base, state: exhausted ? "exhausted" : "unknown" };
 	const remainingFraction = Math.max(0, 1 - Math.max(...usedFractions));
-	let state = "eligible";
-	if (exhausted || remainingFraction <= 0) state = "exhausted";
-	else if (isWithinUsageReserve(remainingFraction, reservePct / 100)) state = "inside reserve";
-	return `policy: priority ${priority} · reserve ${reserveLabel} · ${state} · ${(remainingFraction * 100).toFixed(1)}% left`;
+	const state =
+		exhausted || remainingFraction <= 0
+			? "exhausted"
+			: isWithinUsageReserve(remainingFraction, reservePct / 100)
+				? "inside-reserve"
+				: "eligible";
+	// Rounded exactly as the text view prints it (`toFixed(1)`), so JSON carries 9 rather than 8.999999999999996.
+	return { ...base, state, remainingPct: Number((remainingFraction * 100).toFixed(1)) };
+}
+
+function formatPolicyLine(policy: UsagePolicyDiagnostics, limits?: UsageLimit[]): string {
+	const reclaimLabel = policy.reclaimAbovePct === undefined ? "" : ` · reclaim above ${policy.reclaimAbovePct}%`;
+	const prefix = `policy: priority ${policy.priority} · reserve ${policy.reservePct}% (${policy.reserveSource})${reclaimLabel}`;
+	const scopedLabel = (limits ?? [])
+		.filter(limit => policy.scopedExhausted?.includes(limit.id))
+		.map(limit => ` · ${limitTitle(limit)} exhausted`)
+		.join("");
+	if (policy.remainingPct === undefined) {
+		return `${prefix} · ${policy.state === "exhausted" ? "exhausted" : "reserve unknown"}${scopedLabel}`;
+	}
+	const state = policy.state === "inside-reserve" ? "inside reserve" : policy.state;
+	return `${prefix} · ${state} · ${policy.remainingPct.toFixed(1)}% left${scopedLabel}`;
+}
+
+/** Add policy only where the text view displays it (providers with a configured account policy). */
+export function annotateUsagePolicy(
+	reports: UsageReport[],
+	unreported: UsageAccountIdentity[],
+	accounts: UsageAccountIdentity[],
+	options: UsagePolicyDiagnosticsOptions,
+): {
+	reports: (UsageReport & { policy?: UsagePolicyDiagnostics })[];
+	accountsWithoutUsage: (UsageAccountIdentity & { policy?: UsagePolicyDiagnostics })[];
+} {
+	const enabled = policyEnabledProviders(reports, accounts, options);
+	return {
+		reports: reports.map(report =>
+			enabled.has(report.provider)
+				? {
+						...report,
+						policy: computePolicyDiagnostics(
+							report.provider,
+							usageReportIdentity(report),
+							report.limits,
+							options,
+						),
+					}
+				: report,
+		),
+		accountsWithoutUsage: unreported.map(account =>
+			enabled.has(account.provider) && account.type === "oauth"
+				? {
+						...account,
+						policy: computePolicyDiagnostics(account.provider, accountOAuthIdentity(account), undefined, options),
+					}
+				: account,
+		),
+	};
+}
+
+/** `1 expires in 6h`, or `2 expire, soonest in 6h`. */
+function formatExpiringResets(warning: ResetExpiryWarning, nowMs: number): string {
+	const due = formatDuration(warning.expiresAtMs - nowMs);
+	return warning.count === 1 ? `1 expires in ${due}` : `${warning.count} expire, soonest in ${due}`;
+}
+
+function formatResetSpendVerdict(verdict: ResetSpendVerdict): string {
+	const outcome =
+		verdict.kind === "auto"
+			? "an open interactive omp session spends it by its last 5 min if eligible then"
+			: verdict.kind === "ask"
+				? "an open interactive omp session asks before spending it"
+				: "not spent automatically";
+	return `→ ${outcome}  (${verdict.setting}: ${verdict.mode})${verdict.eligibleNow ? "" : " · not eligible now"}`;
+}
+
+/**
+ * Saved resets expiring within 24 hours on accounts worth restoring: what the
+ * governing window's auto-redeem setting does with each one, whether it is
+ * eligible now, and the `/usage reset` target that spends it now when the provider allows.
+ */
+function formatResetExpiryBanner(
+	expiring: readonly { report: UsageReport; warning: ResetExpiryWarning }[],
+	reportsByProvider: ReadonlyMap<string, UsageReport[]>,
+	nowMs: number,
+	redaction: Map<string, string> | undefined,
+	options: UsageResetExpiryOptions,
+): string[] {
+	const verdicts = expiring.map(({ report, warning }) => resetSpendVerdict(report, warning, options.settings, nowMs));
+	const count = expiring.reduce((sum, { warning }) => sum + warning.count, 0);
+	const lost = verdicts.every(verdict => verdict.kind === "off");
+	const lines = [
+		chalk.red.bold(
+			`▲ ${count} saved reset${count === 1 ? " expires" : "s expire"} within 24h${lost ? " and will be lost" : ""}`,
+		),
+	];
+	expiring.forEach(({ report, warning }, index) => {
+		const peers = reportsByProvider.get(report.provider) ?? [report];
+		const identity = formatReportIdentity(report, peers, peers.indexOf(report), redaction);
+		const expiry = new Date(warning.expiresAtMs);
+		const expiresAt = `${expiry.toLocaleDateString(undefined, { month: "short", day: "numeric" })} ${expiry.toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit", hourCycle: "h23" })}`;
+		const used = `${limitTitle(warning.limit)} ${Math.round(warning.usedFraction * 100)}% used`;
+		lines.push(
+			`  ${formatResetProviderName(warning.provider)} · ${identity} · ${formatExpiringResets(warning, nowMs)} (${expiresAt}) · ${used}`,
+		);
+		lines.push(`    ${chalk.dim(formatResetSpendVerdict(verdicts[index]!))}`);
+		if (!warning.usableNow) return;
+		// Codex usage reports carry no credential id; the stored account with the same identity has it.
+		const stored = options
+			.accounts(warning.provider)
+			.filter(account => reportMatchesStatus(report, { ...account, provider: warning.provider }));
+		const command =
+			stored.length === 1 ? `/usage reset ${warning.provider}/${stored[0]!.credentialId}` : "/usage reset";
+		lines.push(
+			`    ${verdicts[index]!.kind === "off" ? "spend it" : "or now"}:  ${chalk.cyan(command)} ${chalk.dim("in omp")}`,
+		);
+	});
+	return lines;
 }
 
 /**
  * Render the full text breakdown: per provider, per account, every limit
  * with a bar, amounts, and reset times; unattributed credentials trail
- * each provider section as "no usage data" rows.
+ * each provider section as "no usage data" rows. `disabled` is rendered as
+ * given; filter it through {@link actionableDisables} first.
  */
 export function formatUsageBreakdown(
 	reports: UsageReport[],
@@ -684,6 +905,7 @@ export function formatUsageBreakdown(
 	redaction?: Map<string, string>,
 	disabled: DisabledCredentialSummary[] = [],
 	policyOptions?: UsagePolicyDiagnosticsOptions,
+	resetOptions?: UsageResetExpiryOptions,
 ): string {
 	const displayReports = collapseSharedUsageReports(reports);
 	const reportsByProvider = new Map<string, UsageReport[]>();
@@ -702,7 +924,6 @@ export function formatUsageBreakdown(
 	}
 	const disabledByProvider = new Map<string, DisabledCredentialSummary[]>();
 	for (const summary of disabled) {
-		if (!isActionableDisable(summary, accounts)) continue;
 		const list = disabledByProvider.get(summary.provider) ?? [];
 		list.push(summary);
 		disabledByProvider.set(summary.provider, list);
@@ -716,6 +937,13 @@ export function formatUsageBreakdown(
 	const latestFetchedAt = Math.max(0, ...displayReports.map(report => report.fetchedAt ?? 0));
 	const headerSuffix = latestFetchedAt ? chalk.dim(` · fetched ${formatDuration(nowMs - latestFetchedAt)} ago`) : "";
 	lines.push(`${chalk.bold("Usage")}${headerSuffix}`);
+	const expiring = displayReports.flatMap(report => {
+		const warning = classifyResetExpiry(report, nowMs);
+		return warning?.tier === "imminent" ? [{ report, warning }] : [];
+	});
+	if (resetOptions && expiring.length > 0) {
+		lines.push("", ...formatResetExpiryBanner(expiring, reportsByProvider, nowMs, redaction, resetOptions));
+	}
 
 	for (const provider of providers) {
 		const providerReports = reportsByProvider.get(provider) ?? [];
@@ -743,7 +971,7 @@ export function formatUsageBreakdown(
 			lines.push(`  ${formatAccountHeader(report, providerReports, index, nowMs, redaction)}`);
 			if (policyOptions && policyProviders.has(provider)) {
 				lines.push(
-					`      ${chalk.dim(formatPolicyLine(provider, metadataIdentity(report), report.limits, policyOptions))}`,
+					`      ${chalk.dim(formatPolicyLine(computePolicyDiagnostics(provider, usageReportIdentity(report), report.limits, policyOptions), report.limits))}`,
 				);
 			}
 			if (report.limits.length === 0) {
@@ -763,10 +991,15 @@ export function formatUsageBreakdown(
 
 		for (const account of providerUnreported) {
 			const label = accountIdentityLabel(account, redaction);
-			lines.push(`  ${chalk.dim("○")} ${chalk.dim(`${label} — no usage data`)}`);
+			const rejected = usageAuthRejectedHint(account);
+			lines.push(
+				rejected
+					? `  ${chalk.red(`${currentTheme().symbols.symbol("status.warning")} ${label} — ${rejected}`)}`
+					: `  ${chalk.dim("○")} ${chalk.dim(`${label} — no usage data`)}`,
+			);
 			if (policyOptions && account.type === "oauth" && policyProviders.has(provider)) {
 				lines.push(
-					`      ${chalk.dim(formatPolicyLine(provider, accountOAuthIdentity(account), undefined, policyOptions))}`,
+					`      ${chalk.dim(formatPolicyLine(computePolicyDiagnostics(provider, accountOAuthIdentity(account), undefined, policyOptions)))}`,
 				);
 			}
 		}
@@ -787,9 +1020,13 @@ export function formatUsageBreakdown(
 
 		const stats = computeProviderWindowStats(providerReports);
 		if (stats.length > 0) {
+			const limits = providerReports.flatMap(report => report.limits);
 			const parts = stats.map(stat => {
+				// A model's own allowance goes by its rows' title (`Carbon`), other meters by window and meter.
+				const model = stat.meter && limits.find(limit => !limit.scope.tier && limit.scope.modelId === stat.meter);
 				const meterLabel = stat.meter ? ` (${stat.meter.charAt(0).toUpperCase()}${stat.meter.slice(1)})` : "";
-				return `${stat.window}${meterLabel} → ${stat.usedAccounts.toFixed(2)}/${stat.accounts} ${stat.accounts === 1 ? "account" : "accounts"} used (${stat.remainingAccounts.toFixed(2)}× quota left)`;
+				const name = model ? limitTitle(model) : `${stat.window}${meterLabel}`;
+				return `${name} → ${stat.usedAccounts.toFixed(2)}/${stat.accounts} ${stat.accounts === 1 ? "account" : "accounts"} used (${stat.remainingAccounts.toFixed(2)}× quota left)`;
 			});
 			lines.push(`  ${chalk.dim(`capacity: ${parts.join(" · ")}`)}`);
 		}
@@ -799,7 +1036,6 @@ export function formatUsageBreakdown(
 }
 
 const HISTORY_SPARK_WIDTH = 48;
-const SPARK_LEVELS = ["▁", "▂", "▃", "▄", "▅", "▆", "▇", "█"] as const;
 
 interface HistorySeries {
 	title: string;
@@ -818,12 +1054,8 @@ interface HistoryAccount {
 
 /** Mirror of {@link limitTitle} for history rows (no scope/tier available). */
 function historySeriesTitle(entry: UsageHistoryEntry): string {
-	const label = entry.label;
-	const windowLabel = entry.windowLabel;
-	if (!windowLabel) return label;
-	if (windowLabel.toLowerCase() === "quota window") return label;
-	if (label.toLowerCase().includes(windowLabel.toLowerCase())) return label;
-	return `${label} (${windowLabel})`;
+	const windowLabel = shownWindowLabel(entry.label, entry.windowLabel);
+	return windowLabel ? `${entry.label} (${windowLabel})` : entry.label;
 }
 
 function historyAccount(entry: UsageHistoryEntry): HistoryAccount {
@@ -857,24 +1089,15 @@ function historyStatus(fraction: number | undefined, status: UsageHistoryEntry["
 
 /** Peak-per-bucket sparkline over [sinceMs, nowMs]; empty buckets render dim dots. */
 function renderHistorySparkline(entries: UsageHistoryEntry[], sinceMs: number, nowMs: number): string {
-	const span = Math.max(1, nowMs - sinceMs);
-	// oxlint-disable-next-line unicorn/no-new-array -- length preallocation
-	const buckets: Array<number | undefined> = new Array(HISTORY_SPARK_WIDTH).fill(undefined);
-	for (const entry of entries) {
-		if (entry.usedFraction === undefined) continue;
-		const offset = Math.floor(((entry.recordedAt - sinceMs) / span) * HISTORY_SPARK_WIDTH);
-		const index = Math.min(HISTORY_SPARK_WIDTH - 1, Math.max(0, offset));
-		const prev = buckets[index];
-		buckets[index] = prev === undefined ? entry.usedFraction : Math.max(prev, entry.usedFraction);
-	}
-	return buckets
-		.map(fraction => {
-			if (fraction === undefined) return chalk.dim("·");
-			const clamped = Math.min(Math.max(fraction, 0), 1);
-			const level = SPARK_LEVELS[Math.min(SPARK_LEVELS.length - 1, Math.floor(clamped * SPARK_LEVELS.length))];
-			return STATUS_COLOR[historyStatus(clamped, undefined)](level);
-		})
-		.join("");
+	const points = entries.flatMap(entry =>
+		entry.usedFraction === undefined ? [] : [{ at: entry.recordedAt, value: entry.usedFraction }],
+	);
+	return sparkline(peakBuckets(points, sinceMs, nowMs, HISTORY_SPARK_WIDTH), {
+		min: 0,
+		max: 1,
+		gap: chalk.dim("·"),
+		style: (glyph, _value, fraction) => STATUS_COLOR[historyStatus(fraction, undefined)](glyph),
+	});
 }
 
 /** Identity strings a history rendering could surface — input for {@link buildRedactionMap}. */
@@ -971,7 +1194,7 @@ async function loadUsageSources(
 	settings: Settings,
 	authStorage: AuthStorage,
 ): Promise<ModelRegistry> {
-	const modelRegistry = new ModelRegistry(authStorage);
+	const modelRegistry = new ModelRegistry(authStorage, undefined, { settings });
 	// Extensions contribute usage providers via `registerProvider(name, { usage })`;
 	// without loading them their accounts land in `accountsWithoutUsage`.
 	await loadCliExtensionProviders(modelRegistry, settings, getProjectDir(), {
@@ -991,6 +1214,65 @@ async function loadUsageSources(
 	return modelRegistry;
 }
 
+interface OrgPolicyRejectedAccount extends UsageAccountIdentity {
+	status: "rejected by org policy";
+	eligible: false;
+	blockedUntilMs: number;
+}
+
+/** Match persisted blocks by credential row, not email or usage report identity. */
+function collectOrgPolicyRejectedAccounts(
+	authStorage: AuthStorage,
+	provider: string | undefined,
+): OrgPolicyRejectedAccount[] {
+	const oauthRows = authStorage.credentials
+		.list()
+		.filter(
+			row => row.credential.type === "oauth" && (provider === undefined || row.provider.toLowerCase() === provider),
+		);
+	const blocks = new Map(
+		authStorage.blocks
+			.list(oauthRows.map(row => row.id))
+			.filter(block => block.blockScope === OAUTH_ORG_POLICY_BLOCK_SCOPE)
+			.map(block => [block.credentialId, block]),
+	);
+	const rejected: OrgPolicyRejectedAccount[] = [];
+	for (const { id, provider: rowProvider, credential } of oauthRows) {
+		const block = blocks.get(id);
+		if (credential.type !== "oauth" || block?.providerKey !== `${rowProvider}:oauth`) continue;
+		const { email, accountId, projectId, enterpriseUrl, orgId, orgName } = credential;
+		rejected.push({
+			provider: rowProvider,
+			type: "oauth",
+			email,
+			accountId,
+			projectId,
+			enterpriseUrl,
+			orgId,
+			orgName,
+			status: "rejected by org policy",
+			eligible: false,
+			blockedUntilMs: block.blockedUntilMs,
+		});
+	}
+	return rejected;
+}
+
+function formatOrgPolicyRejections(
+	rejected: OrgPolicyRejectedAccount[],
+	nowMs: number,
+	redaction?: Map<string, string>,
+): string {
+	return [
+		chalk.bold("OAuth eligibility"),
+		...rejected.map(account => {
+			const label = accountIdentityLabel(account, redaction);
+			const wait = formatDuration(account.blockedUntilMs - nowMs);
+			return `  ${formatProviderName(account.provider)} · ${label} — ${chalk.red(account.status)} ${chalk.dim(`(retry in ${wait})`)}`;
+		}),
+	].join("\n");
+}
+
 /** Name the providers that do hold credentials so a mistyped `--provider` id is easy to correct. */
 function formatNoProviderCredentials(provider: string, storedAccounts: UsageAccountIdentity[]): string {
 	const stored = [...new Set(storedAccounts.map(account => account.provider))].sort();
@@ -1004,6 +1286,18 @@ function formatNoProviderCredentials(provider: string, storedAccounts: UsageAcco
 /** Apply a redaction mask to an optional identity field. */
 function maskIdentity(redaction: Map<string, string>, value: string | undefined): string | undefined {
 	return value === undefined ? undefined : (redaction.get(value) ?? value);
+}
+
+function redactUsageAccountForJson<T extends UsageAccountIdentity>(account: T, redaction: Map<string, string>): T {
+	return {
+		...account,
+		email: maskIdentity(redaction, account.email),
+		accountId: maskIdentity(redaction, account.accountId),
+		projectId: maskIdentity(redaction, account.projectId),
+		enterpriseUrl: maskIdentity(redaction, account.enterpriseUrl),
+		orgId: maskIdentity(redaction, account.orgId),
+		orgName: maskIdentity(redaction, account.orgName),
+	};
 }
 
 const IDENTITY_METADATA_KEYS = ["email", "accountId", "projectId", "orgId", "orgName"] as const;
@@ -1159,6 +1453,231 @@ function formatOAuthIdentityKeys(rows: readonly OAuthIdentityKeyRow[]): string {
 	return lines.join("\n");
 }
 
+const RESET_COMMAND = "omp usage reset";
+
+function failUsageReset(message: string): void {
+	process.stderr.write(chalk.red(`${message}\n`));
+	process.exitCode = 1;
+}
+
+/**
+ * Mask each identity wherever it appears inside free text (`--redact`):
+ * its stored spelling or its lowercase form, case-insensitively, in one pass so
+ * a mask is never matched again; the longest identity wins an overlap.
+ */
+function identityTextMasker(redaction: Map<string, string>): (text: string) => string {
+	if (redaction.size === 0) return text => text;
+	const byLowerCase = new Map([...redaction].map(([value, mask]) => [value.toLowerCase(), mask]));
+	const pattern = new RegExp(
+		[...new Set([...redaction.keys(), ...byLowerCase.keys()])]
+			.sort((a, b) => b.length - a.length)
+			.map(value => RegExp.escape(value))
+			.join("|"),
+		"gi",
+	);
+	return text => text.replace(pattern, value => redaction.get(value) ?? byLowerCase.get(value.toLowerCase()) ?? value);
+}
+
+/**
+ * `omp usage reset [<provider>/<credential id>]`: list every stored Codex and
+ * Claude account's saved resets, or spend one on the named account. Both run in
+ * this process with the store's tokens, so a broker client works like the host.
+ */
+async function runUsageResetCommand(
+	cmd: UsageCommandArgs,
+	settings: Settings,
+	authStorage: AuthStorage,
+): Promise<void> {
+	let providers = ["openai-codex", "anthropic"];
+	if (cmd.target) {
+		const target = parseResetUsageTarget(cmd.target, RESET_COMMAND);
+		if ("error" in target) {
+			failUsageReset(target.error);
+			return;
+		}
+		if (target.account === "active") {
+			failUsageReset(
+				`\`${RESET_COMMAND}\` runs outside a session, so no account is active. Name one by the credential id \`${RESET_COMMAND}\` lists.`,
+			);
+			return;
+		}
+		providers = [target.provider];
+	} else if (cmd.provider) {
+		const provider = normalizeResetProvider(cmd.provider);
+		if (!provider) {
+			failUsageReset(
+				"Saved resets exist only for Codex and Claude accounts. Use --provider openai-codex or anthropic.",
+			);
+			return;
+		}
+		providers = [provider];
+	}
+	const modelRegistry = await loadUsageSources(cmd, settings, authStorage);
+	const baseUrlResolver = (provider: string) => modelRegistry.getProviderBaseUrl(provider);
+	// Codex's listing requests carry no timeout of their own (Claude's discovery
+	// bounds each request), so a stalled endpoint cannot hang a script.
+	const statuses = (
+		await Promise.all(
+			providers.map(provider =>
+				authStorage.resets.list({
+					provider,
+					baseUrlResolver,
+					signal: provider === "openai-codex" ? AbortSignal.timeout(10_000) : undefined,
+				}),
+			),
+		)
+	).flat();
+	const redaction = cmd.redact
+		? buildRedactionMap(
+				statuses.flatMap(status =>
+					[status.email, status.accountId, status.orgId, status.orgName].filter(
+						(value): value is string => !!value,
+					),
+				),
+			)
+		: new Map<string, string>();
+	const maskText = identityTextMasker(redaction);
+	const maskOptionalText = (text: string | undefined) => (text === undefined ? undefined : maskText(text));
+	// Rows are built and judged from the stored statuses; `--redact` then masks only
+	// what is printed (identities and provider free text such as credit titles,
+	// reasons and errors), so provider, credential and credit ids stay canonical.
+	const accounts = statuses.map(status => {
+		const account = toResetUsageAccount(status);
+		return {
+			...account,
+			label: maskText(account.label),
+			error: maskOptionalText(account.error),
+			unavailableReason: maskOptionalText(account.unavailableReason),
+		};
+	});
+
+	if (!cmd.target) {
+		if (cmd.json) {
+			const rows = statuses.map((status, index) => {
+				const account = accounts[index];
+				return {
+					provider: status.provider,
+					credentialId: status.credentialId,
+					email: maskIdentity(redaction, status.email),
+					accountId: maskIdentity(redaction, status.accountId),
+					orgId: maskIdentity(redaction, status.orgId),
+					orgName: maskIdentity(redaction, status.orgName),
+					availableCount: account.availableCount,
+					redeemableCount: account.redeemableCount,
+					nextCreditId: status.nextCreditId,
+					soonestExpiry: account.expiresAt,
+					unavailableReason: account.unavailableReason,
+					error: account.error,
+					// Typed credit fields only, so untyped provider text never reaches the output.
+					credits: status.credits.map(credit => ({
+						id: credit.id,
+						title: maskOptionalText(credit.title),
+						program: credit.program,
+						status: credit.status,
+						remainingCount: credit.remainingCount,
+						usable: credit.usable,
+						requiresLimit: credit.requiresLimit,
+						clears: credit.clears,
+						blocking: credit.blocking,
+						usedFractions: credit.usedFractions,
+						grantedAt: credit.grantedAt,
+						expiresAt: credit.expiresAt,
+					})),
+				};
+			});
+			process.stdout.write(`${JSON.stringify({ generatedAt: Date.now(), accounts: rows }, null, 2)}\n`);
+			return;
+		}
+		if (accounts.length === 0) {
+			const names = providers.map(formatResetProviderName).join(" or ");
+			process.stderr.write(chalk.yellow(`No ${names} accounts found. Run \`omp\` and use /login to add one.\n`));
+			process.exitCode = 1;
+			return;
+		}
+		const lines = ["Saved rate-limit resets:", ...accounts.map(formatResetUsageAccountLine)];
+		lines.push("", `Spend one with \`${RESET_COMMAND} <provider>/<credential id>\`.`);
+		process.stdout.write(`${lines.join("\n")}\n`);
+		return;
+	}
+
+	const resolved = resolveResetUsageTarget(accounts, cmd.target, RESET_COMMAND);
+	if ("error" in resolved) {
+		failUsageReset(resolved.error);
+		return;
+	}
+	const { label, provider, availableCount, target } = resolved.account;
+	const who = `${oneLine(label)} (${formatResetProviderName(provider)})`;
+	const lockKey = resetAccountLockKey(target);
+	if (!lockKey) {
+		failUsageReset(
+			`${who}: this login stores no account id or email to fence the spend against other omp processes, so nothing was spent. Run \`omp\` and use /login to sign in to it again.`,
+		);
+		return;
+	}
+	// The record's code where it differs from the outcome the command reports.
+	let recorded: { code: "balance_spent" } | { code: "error"; error: string } | undefined;
+	// The fence a session's automatic spend takes: neither spends while the
+	// other's attempt is in flight or within a minute of it.
+	const result = await withResetFence<ResetCreditRedeemOutcome | ResetMarker>(
+		resetLockPath(lockKey),
+		async marker => marker,
+		async markedRedeem => {
+			if (provider === "openai-codex") {
+				const live = await authStorage.resets.list({
+					provider,
+					baseUrlResolver,
+					signal: AbortSignal.timeout(10_000),
+				});
+				const balance = checkCodexBalance(live, target.credentialId, availableCount);
+				if (balance === "spent") {
+					recorded = { code: "balance_spent" };
+					return { ok: false, code: "offer_changed", provider };
+				}
+				if (balance) return { ok: false, code: balance, provider };
+			}
+			const { outcome } = await markedRedeem(async () => {
+				try {
+					// Bounded like the session executor's redeem: the fence is held until it settles.
+					return await authStorage.resets.redeem({ target, baseUrlResolver, signal: AbortSignal.timeout(15_000) });
+				} catch (error) {
+					// A transport failure can land after the provider applied the reset.
+					recorded = { code: "error", error: String(error) };
+					return { ok: false, code: "network_error", provider, reason: errorMessage(error) };
+				}
+			});
+			return outcome;
+		},
+	).catch(error => {
+		// The marker write after a spend can fail too; the attempt still gets its record.
+		logResetSpend({ trigger: "manual", target, code: "error", error: String(error) });
+		throw error;
+	});
+	if ("state" in result) {
+		logResetSpend({ trigger: "manual", target, code: "fenced", marker: result.state });
+		const ago = formatDuration(Date.now() - result.atMs);
+		failUsageReset(
+			result.state === "reset"
+				? `${who}: another omp process spent a saved reset on this account ${ago} ago, so this one was not spent. Check \`omp usage\` before spending another.`
+				: `${who}: another omp process started spending a saved reset on this account ${ago} ago, so nothing was spent. Try again in a minute.`,
+		);
+		return;
+	}
+	logResetSpend({
+		trigger: "manual",
+		target,
+		code: result.code,
+		creditId: result.creditId,
+		cleared: result.cleared,
+		...recorded,
+	});
+	const message = oneLine(describeRedeemOutcome({ ...result, reason: maskOptionalText(result.reason) }, label));
+	if (result.ok) {
+		process.stdout.write(`${message}\n`);
+	} else {
+		failUsageReset(message);
+	}
+}
+
 export async function runUsageCommand(cmd: UsageCommandArgs): Promise<void> {
 	const settings = await Settings.loadReadOnly();
 	const authStorage = await discoverAuthStorage(undefined, { settings });
@@ -1219,6 +1738,10 @@ export async function runUsageCommand(cmd: UsageCommandArgs): Promise<void> {
 				return;
 			}
 			process.stdout.write(`${formatOAuthIdentityKeys(rows)}\n`);
+			return;
+		}
+		if (cmd.action === "reset") {
+			await runUsageResetCommand(cmd, settings, authStorage);
 			return;
 		}
 		if (cmd.action === "clients") {
@@ -1303,7 +1826,7 @@ export async function runUsageCommand(cmd: UsageCommandArgs): Promise<void> {
 		// missing. Best-effort: a broker predating the endpoint yields [].
 		let disabled: DisabledCredentialSummary[] = [];
 		try {
-			disabled = await authStorage.credentials.listDisabled();
+			disabled = actionableDisables(await authStorage.credentials.listDisabled(), storedAccounts);
 		} catch {
 			// Usage output must not fail because tombstone listing did.
 		}
@@ -1314,27 +1837,29 @@ export async function runUsageCommand(cmd: UsageCommandArgs): Promise<void> {
 			accounts = accounts.filter(account => account.provider.toLowerCase() === wanted);
 			disabled = disabled.filter(summary => summary.provider.toLowerCase() === wanted);
 		}
+		const nowMs = Date.now();
+		const orgPolicyRejectedAccounts = collectOrgPolicyRejectedAccounts(authStorage, cmd.provider?.toLowerCase());
 
 		const redaction = cmd.redact
-			? buildRedactionMap(collectIdentityStrings(filteredReports, accounts, disabled))
+			? buildRedactionMap(
+					collectIdentityStrings(filteredReports, [...accounts, ...orgPolicyRejectedAccounts], disabled),
+				)
 			: undefined;
 
 		if (cmd.json) {
-			// Drop the heavy provider-specific `raw` payload — same shape as the
-			// broker/gateway `/v1/usage` endpoints.
-			let trimmed = filteredReports.map(({ raw: _raw, ...rest }) => rest);
-			let unreportedAccounts = collectUnreportedAccounts(filteredReports, accounts);
+			// Compute policy against original identities before masking, then drop
+			// the heavy provider-specific `raw` payload.
+			const annotated = annotateUsagePolicy(
+				filteredReports,
+				collectUnreportedAccounts(filteredReports, accounts),
+				accounts,
+				policyOptions,
+			);
+			let trimmed = annotated.reports.map(({ raw: _raw, ...rest }) => rest);
+			let unreportedAccounts = annotated.accountsWithoutUsage;
 			if (redaction) {
 				trimmed = trimmed.map(report => redactReportForJson(report, redaction));
-				unreportedAccounts = unreportedAccounts.map(account => ({
-					...account,
-					email: maskIdentity(redaction, account.email),
-					accountId: maskIdentity(redaction, account.accountId),
-					projectId: maskIdentity(redaction, account.projectId),
-					enterpriseUrl: maskIdentity(redaction, account.enterpriseUrl),
-					orgId: maskIdentity(redaction, account.orgId),
-					orgName: maskIdentity(redaction, account.orgName),
-				}));
+				unreportedAccounts = unreportedAccounts.map(account => redactUsageAccountForJson(account, redaction));
 			}
 			const capacity: Record<string, ProviderWindowStat[]> = {};
 			for (const report of filteredReports) {
@@ -1342,7 +1867,7 @@ export async function runUsageCommand(cmd: UsageCommandArgs): Promise<void> {
 				const stats = computeProviderWindowStats(filteredReports.filter(peer => peer.provider === report.provider));
 				if (stats.length > 0) capacity[report.provider] = stats;
 			}
-			let disabledForJson = disabled.filter(summary => isActionableDisable(summary, accounts));
+			let disabledForJson = disabled;
 			if (redaction) {
 				disabledForJson = disabledForJson.map(summary => ({
 					...summary,
@@ -1353,17 +1878,23 @@ export async function runUsageCommand(cmd: UsageCommandArgs): Promise<void> {
 				}));
 			}
 			const payload = {
-				generatedAt: Date.now(),
+				generatedAt: nowMs,
 				reports: trimmed,
 				accountsWithoutUsage: unreportedAccounts,
 				disabledCredentials: disabledForJson,
 				capacity,
+				orgPolicyRejectedAccounts:
+					orgPolicyRejectedAccounts.length === 0
+						? undefined
+						: redaction
+							? orgPolicyRejectedAccounts.map(account => redactUsageAccountForJson(account, redaction))
+							: orgPolicyRejectedAccounts,
 			};
 			process.stdout.write(`${JSON.stringify(payload, null, 2)}\n`);
 			return;
 		}
 
-		if (filteredReports.length === 0 && accounts.length === 0) {
+		if (filteredReports.length === 0 && accounts.length === 0 && orgPolicyRejectedAccounts.length === 0) {
 			// An explicit --provider keeps every stored account of that provider, so
 			// reaching here with one means none is stored for it. Without one,
 			// credentials may exist only for providers without a usage endpoint.
@@ -1380,9 +1911,17 @@ export async function runUsageCommand(cmd: UsageCommandArgs): Promise<void> {
 			return;
 		}
 
-		process.stdout.write(
-			`${formatUsageBreakdown(filteredReports, accounts, Date.now(), redaction, disabled, policyOptions)}\n`,
-		);
+		const resetOptions: UsageResetExpiryOptions = {
+			settings,
+			accounts: provider => authStorage.oauth.accounts(provider),
+		};
+		const sections = [
+			formatUsageBreakdown(filteredReports, accounts, nowMs, redaction, disabled, policyOptions, resetOptions),
+		];
+		if (orgPolicyRejectedAccounts.length > 0) {
+			sections.push(formatOrgPolicyRejections(orgPolicyRejectedAccounts, nowMs, redaction));
+		}
+		process.stdout.write(`${sections.join("\n\n")}\n`);
 	} catch (error) {
 		// Broker-backed reads (`clients`, `--history`) fail on an unreachable or
 		// pre-endpoint broker; report one line instead of a stack dump.

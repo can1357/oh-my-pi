@@ -1,0 +1,210 @@
+---
+group: Get started
+slug: install
+title: Install & update
+lede: Install omp on macOS, Linux, or Windows, keep it updated, and remove it cleanly.
+---
+
+omp ships as a standalone prebuilt binary and through Homebrew, Bun, Nix, and mise. The standalone binary is the default install method because it verifies downloads with SHA-256 checksums and updates itself with binary delta patches.
+
+## Supported platforms
+
+- **macOS:** Apple Silicon (`arm64`) and Intel (`x86_64`)
+- **Linux:** `x86_64` and `arm64`, both glibc and musl (Alpine)
+- **Windows:** `x86_64` and `arm64`, with Windows PowerShell 5.1 or PowerShell 7+
+- **Bun / source installs:** require Bun 1.4.4 or newer
+
+**Note:** On Alpine Linux or other musl distributions, the prebuilt musl binary links `libstdc++` and `libgcc` dynamically. Install them before running omp: `apk add libstdc++ libgcc`.
+
+## Install omp
+
+### Standalone binary (recommended)
+
+On macOS or Linux:
+
+```sh
+curl -fsSL https://omp.sh/install | sh
+```
+
+On Windows (PowerShell):
+
+```powershell
+irm https://omp.sh/install.ps1 | iex
+```
+
+The installer places `omp` in `~/.local/bin/omp` on macOS and Linux (or `%LOCALAPPDATA%\omp\omp.exe` on Windows and adds it to your user `PATH`). Set `PI_INSTALL_DIR` to install into a different directory.
+
+The installer only installs a release whose build manifest is signed by Stencil's release key, and checks the binary against it; on macOS and Linux that check needs `openssl`.
+
+To pin a specific release tag (19.4.11 or later: earlier releases have no signed manifest):
+
+```sh
+# macOS / Linux
+curl -fsSL https://omp.sh/install | sh -s -- --binary --ref v19.4.11
+```
+
+```powershell
+# Windows (PowerShell)
+& ([scriptblock]::Create((irm https://omp.sh/install.ps1))) -Binary -Ref v19.4.11
+```
+
+To install from source via Bun instead (installing Bun if needed, and allowing branch or commit refs):
+
+```sh
+curl -fsSL https://omp.sh/install | sh -s -- --source
+```
+
+```powershell
+& ([scriptblock]::Create((irm https://omp.sh/install.ps1))) -Source
+```
+
+### Package managers
+
+**Homebrew (macOS and Linux):**
+
+```sh
+brew install can1357/tap/omp
+```
+
+**Bun (global package):**
+
+```sh
+bun install -g @oh-my-pi/pi-coding-agent
+```
+
+**Nix:**
+
+```sh
+# Run without installing
+nix run github:can1357/oh-my-pi
+
+# Install into your active profile (Nix < 2.30: nix profile install)
+nix profile add github:can1357/oh-my-pi
+```
+
+Flake consumers can also use `packages.<system>.omp`, `overlays.default`, `nixosModules.default`, or `homeManagerModules.default` (which exposes `programs.omp.enable` and `programs.omp.settings`).
+
+**mise (pinned versions):**
+
+```sh
+mise use -g github:can1357/oh-my-pi
+```
+
+### Verify the install
+
+```sh
+omp --version
+```
+
+If your shell reports that `omp` is not found, run the `PATH` command printed by the installer, open a new terminal, and run `omp --version` again.
+
+### Shell completions
+
+omp generates completions for `zsh`, `bash`, and `fish` directly from its live command metadata, including model catalog names and on-disk sessions for `--resume`:
+
+```sh
+# zsh — add to ~/.zshrc
+eval "$(omp completions zsh)"
+
+# bash — add to ~/.bashrc
+eval "$(omp completions bash)"
+
+# fish
+omp completions fish > ~/.config/fish/completions/omp.fish
+```
+
+## First-run setup
+
+Running `omp` for the first time in an interactive terminal launches the six-step setup wizard:
+
+1. **Sign in to your providers** — connect one or more OAuth/subscription providers, or press `Esc` if you use API-key environment variables.
+2. **Choose your default model** — confirm the auto-selected model or search for another.
+3. **Choose glyph mode** — pick **Nerd Font**, **Unicode**, or **ASCII** based on what renders cleanly in your terminal.
+4. **Choose composer shape** — pick the prompt and status-line layout.
+5. **Pick a theme** — preview and save a color theme (**Match terminal**, **Titanium**, **Light**, **Colorblind colors**, **ANSI-safe**, or **Browse all…**).
+6. **Keep omp up to date** — choose **Update automatically** or **Notify me**.
+
+Re-run the wizard anytime with `omp setup` from your shell or `/setup` inside a session.
+
+To install optional dependencies for Python `eval` kernels or local speech features, run:
+
+```sh
+omp setup python
+omp setup speech
+```
+
+Add `--check` (or `--json`) to inspect dependency status without installing.
+
+## Update omp
+
+Run `omp update` to check for and install the latest release:
+
+```sh
+omp update
+```
+
+`omp update` detects how the running executable was installed and updates it through the same mechanism: binary delta patches for standalone binaries, or `brew`, `mise`, `bun`, or `npm` for package-manager installs. Nix installs and source checkouts are updated through Nix or git instead.
+
+| Command | What it does |
+|---|---|
+| `omp update` | Install the latest release on your active channel |
+| `omp update --check` (`-c`) | Check whether a newer version is available without installing |
+| `omp update --force` (`-f`) | Reinstall even if you are already on the latest version |
+| `omp update --plugins` (`-l`) | Update installed plugins (combine with `--check` for a dry run) |
+| `omp update --canary` | Switch to the `canary` channel and update |
+| `omp update --stable` | Switch back to the `stable` channel and update |
+
+### Auto-update settings
+
+Configure update behavior in `/settings` under **Startup & Updates** or in `~/.omp/agent/config.yml`:
+
+| Setting | Default | What it does |
+|---|---|---|
+| `startup.checkUpdate` | `true` | Check for a newer omp release on startup and show a notice |
+| `update.auto` | `false` | Download and install updates in the background on startup; the next launch runs the new version |
+| `update.channel` | `stable` | Release channel (`stable` or `canary`) |
+| `marketplace.autoUpdate` | `notify` | Plugin update check on startup (`off`, `notify`, or `auto`) |
+| `startup.changelogMode` | `summary` | How release notes appear after an update (`summary`, `expanded`, or `hidden`) |
+
+## Uninstall omp
+
+Run the installer script with `--uninstall` (macOS/Linux) or `-Uninstall` (Windows):
+
+```sh
+curl -fsSL https://omp.sh/install | sh -s -- --uninstall
+```
+
+```powershell
+& ([scriptblock]::Create((irm https://omp.sh/install.ps1))) -Uninstall
+```
+
+The uninstaller removes the standalone binary (`~/.local/bin/omp` or `$PI_INSTALL_DIR/omp`; on Windows `%LOCALAPPDATA%\omp\omp.exe` and the user `PATH` entry added by the installer) as well as any global Bun or npm install of `@oh-my-pi/pi-coding-agent`. If you installed via Homebrew, run `brew uninstall omp`.
+
+omp stores sessions, settings, credentials, caches, and created worktrees in `~/.omp` (or `$HOME/$PI_CONFIG_DIR`, plus `$XDG_*_HOME/omp` if you ran `omp config init-xdg`). Uninstalling keeps that state by default: interactive runs prompt before deleting it, and `curl ... | sh` never deletes state on its own. Pass `--purge` (PowerShell: `-Purge`) to uninstall and delete all omp state without prompting.
+
+## Terminal requirements
+
+- **Color:** Any 24-bit color (truecolor) terminal renders full themes. Basic terminals can choose **ANSI-safe** in the theme step or `/settings`.
+- **Fonts:** A Nerd Font enables file icons and box glyphs. If glyphs look broken, switch to **Unicode** or **ASCII** in `omp setup` or `/settings`.
+- **Keyboard shortcuts:** Terminals that forward modified Enter keys (Kitty, Ghostty, WezTerm, iTerm2, Tern) support `Shift+Enter` for newlines and `Ctrl+Enter` for follow-ups and approvals. On terminals that do not distinguish those chords, use these built-in fallbacks:
+  - Newline: `Ctrl+J` or `Alt+Enter`
+  - Follow-up or approve pending tool call (Windows Terminal): `Ctrl+Q`
+  - Dequeue message (macOS Terminal.app, where Option composes characters): `Shift+Up`
+  - Paste clipboard image on Windows when `Ctrl+V` is captured: `Alt+V`
+- **Native surface features:** Running omp inside [Tern](/docs/tern) adds live subagent cards, inline plan comments, and split-pane session forks.
+
+## Troubleshooting
+
+| Symptom | Fix |
+|---|---|
+| `omp: command not found` after install | Add `~/.local/bin` (or `$PI_INSTALL_DIR`) to `PATH` using the line printed by the installer, then open a new shell |
+| Standalone binary exits with missing `libstdc++` or `libgcc` on Alpine | Run `apk add libstdc++ libgcc` and start `omp` again |
+| Another `omp` binary on `PATH` shadows the new install | Run `which -a omp` (macOS/Linux) or `where.exe omp` (Windows), remove the older install, or place `~/.local/bin` earlier in `PATH` |
+| `omp update` says it cannot self-update | Update through the package manager that owns the install (`nix`, `brew`, or `git pull` for a source checkout) |
+
+## Related
+
+- [Quickstart](/docs/quickstart): sign in, pick a model, and finish your first task.
+- [Providers](/docs/providers): connect OAuth accounts, API keys, and local model servers.
+- [Keybindings](/docs/keybindings): view all default shortcuts and remap chords for your terminal.
+- [Tern](/docs/tern): use omp's native terminal for live cards and panes.

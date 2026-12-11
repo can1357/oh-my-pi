@@ -1,4 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
+import * as os from "node:os";
+import * as path from "node:path";
+import { TRUNCATE_LENGTHS } from "@oh-my-pi/pi-coding-agent/utils/render-utils";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import * as evalIndex from "@oh-my-pi/pi-coding-agent/eval";
 import * as pyKernel from "@oh-my-pi/pi-coding-agent/eval/py/kernel";
@@ -9,6 +12,7 @@ import { ToolAbortError } from "@oh-my-pi/pi-coding-agent/tools/tool-errors";
 
 import { cfgEvalJs, cfgEvalPy } from "@oh-my-pi/pi-coding-agent/eval/settings";
 import { cfgToolsMaxTimeout } from "@oh-my-pi/pi-coding-agent/tools/settings";
+import { evalResult, toolSession } from "../helpers/ucodingagen7";
 
 let originalPiPy: string | undefined;
 let originalPiJs: string | undefined;
@@ -21,27 +25,10 @@ function restoreEnv(name: "PI_PY" | "PI_JS", value: string | undefined): void {
 	Bun.env[name] = value;
 }
 function makeSession(settings = Settings.isolated()): ToolSession {
-	return {
-		cwd: "/tmp/eval-test",
-		hasUI: false,
-		getSessionFile: () => null,
-		getSessionSpawns: () => null,
-		settings,
-	};
+	return toolSession("/tmp/eval-test", { settings });
 }
 
-const mockResult = {
-	output: "ok",
-	exitCode: 0,
-	cancelled: false,
-	truncated: false,
-	artifactId: undefined,
-	totalLines: 1,
-	totalBytes: 2,
-	outputLines: 1,
-	outputBytes: 2,
-	displayOutputs: [],
-};
+const mockResult = evalResult("ok");
 
 describe("EvalTool language dispatch", () => {
 	beforeEach(() => {
@@ -57,55 +44,60 @@ describe("EvalTool language dispatch", () => {
 		restoreEnv("PI_JS", originalPiJs);
 	});
 
-	it('dispatches to the JS backend when cell.language === "js"', async () => {
-		const jsExecuteSpy = vi.spyOn(evalIndex.jsBackend, "execute").mockResolvedValue(mockResult);
-		const pythonExecuteSpy = vi.spyOn(evalIndex.pythonBackend, "execute");
-
-		const tool = new EvalTool(makeSession());
-		await tool.execute("call-js", {
-			language: "js",
-			code: "const x = 1;",
-		});
-
-		expect(jsExecuteSpy).toHaveBeenCalledTimes(1);
-		expect(pythonExecuteSpy).not.toHaveBeenCalled();
-	});
-
-	it('dispatches to the Python backend when cell.language === "py"', async () => {
+	it("dispatches each cell only to its selected backend, even within one session", async () => {
 		vi.spyOn(pyKernel, "checkPythonKernelAvailability").mockResolvedValue({ ok: true });
-		vi.spyOn(evalIndex.pythonBackend, "isAvailable").mockResolvedValue(true);
-		const pythonExecuteSpy = vi.spyOn(evalIndex.pythonBackend, "execute").mockResolvedValue(mockResult);
-		const jsExecuteSpy = vi.spyOn(evalIndex.jsBackend, "execute");
-
+		vi.spyOn(evalIndex.pythonBackend, "checkAvailability").mockResolvedValue({ ok: true });
+		const js = vi.spyOn(evalIndex.jsBackend, "execute").mockResolvedValue(mockResult);
+		const py = vi.spyOn(evalIndex.pythonBackend, "execute").mockResolvedValue(mockResult);
 		const tool = new EvalTool(makeSession());
-		await tool.execute("call-py", {
-			language: "py",
-			code: "print('hi')",
-		});
-
-		expect(pythonExecuteSpy).toHaveBeenCalledTimes(1);
-		expect(jsExecuteSpy).not.toHaveBeenCalled();
+		await tool.execute("dispatch-js", { language: "js", code: "x = 1" });
+		expect(js).toHaveBeenCalledTimes(1);
+		expect(py).not.toHaveBeenCalled();
+		await tool.execute("dispatch-py", { language: "py", code: "x = 1" });
+		expect(js).toHaveBeenCalledTimes(1);
+		expect(py).toHaveBeenCalledTimes(1);
 	});
 
-	it("bounds backend probing by the effective global eval timeout", async () => {
+	it("bounds backend probing by the effective global eval timeout and surfaces the probe reason", async () => {
 		const settings = Settings.isolated();
 		cfgToolsMaxTimeout.set(settings, 1);
-		const probeSpy = vi.spyOn(evalIndex.pythonBackend, "isAvailable").mockResolvedValue(false);
+		const reason = "No working Python interpreter found. Tried: /shims/python (exit code 1)";
+		const probeSpy = vi.spyOn(evalIndex.pythonBackend, "checkAvailability").mockResolvedValue({ ok: false, reason });
 
 		const tool = new EvalTool(makeSession(settings));
-		await expect(tool.execute("call-py-probe-timeout", { language: "py", code: "never runs" })).rejects.toThrow(
-			/Python backend is unavailable/,
-		);
+		const execution = tool.execute("call-py-probe-timeout", { language: "py", code: "never runs" });
+		await expect(execution).rejects.toThrow(/Python backend is unavailable/);
+		await expect(execution).rejects.toThrow(reason);
 
 		expect(probeSpy.mock.calls[0]?.[1]).toMatchObject({ timeoutMs: 1_000 });
+	});
+
+	it("shortens home paths and bounds a failed Python probe list in the eval error", async () => {
+		const home = os.homedir();
+		const reason = `No working Python interpreter found. Tried: ${path.join(home, ".local", "share", "mise", "shims", "python")} (exit code 1);\t${Array.from({ length: 40 }, (_, index) => `/opt/broken-${index}/python (exit code 1)`).join("; ")}`;
+		vi.spyOn(evalIndex.pythonBackend, "checkAvailability").mockResolvedValue({ ok: false, reason });
+
+		let message = "";
+		try {
+			await new EvalTool(makeSession()).execute("call-py-probe-failure", { language: "py", code: "never runs" });
+		} catch (err) {
+			if (err instanceof Error) message = err.message;
+		}
+
+		expect(message).toContain("~/.local/share/mise/shims/python (exit code 1)");
+		expect(message).not.toContain(home);
+		expect(message).not.toContain("\t");
+		const lines = message.split("\n");
+		expect(lines).toHaveLength(2);
+		expect(Bun.stringWidth(lines[1])).toBeLessThanOrEqual(TRUNCATE_LENGTHS.RECAP);
 	});
 
 	it("preserves caller cancellation during py availability probing", async () => {
 		const settings = Settings.isolated();
 		const controller = new AbortController();
-		vi.spyOn(evalIndex.pythonBackend, "isAvailable").mockImplementation(async () => {
+		vi.spyOn(evalIndex.pythonBackend, "checkAvailability").mockImplementation(async () => {
 			controller.abort();
-			return false;
+			return { ok: false };
 		});
 
 		const tool = new EvalTool(makeSession(settings));
@@ -114,42 +106,10 @@ describe("EvalTool language dispatch", () => {
 		).rejects.toBeInstanceOf(ToolAbortError);
 	});
 
-	it("dispatches each call to the backend named by its language", async () => {
-		vi.spyOn(pyKernel, "checkPythonKernelAvailability").mockResolvedValue({ ok: true });
-		vi.spyOn(evalIndex.pythonBackend, "isAvailable").mockResolvedValue(true);
-		const pythonExecuteSpy = vi.spyOn(evalIndex.pythonBackend, "execute").mockResolvedValue(mockResult);
-		const jsExecuteSpy = vi.spyOn(evalIndex.jsBackend, "execute").mockResolvedValue(mockResult);
-
-		const tool = new EvalTool(makeSession());
-		await tool.execute("call-py", { language: "py", code: "x = 1" });
-		await tool.execute("call-js", { language: "js", code: "const y = 2;" });
-
-		expect(pythonExecuteSpy).toHaveBeenCalledTimes(1);
-		expect(jsExecuteSpy).toHaveBeenCalledTimes(1);
-	});
-
-	it("rejects py cells when eval.py is disabled", async () => {
-		const settings = Settings.isolated();
-		cfgEvalPy.set(settings, false);
+	it.each(["py", "js"] as const)("rejects %s cells when that backend is disabled", async language => {
+		const settings = Settings.isolated({ [`eval.${language}`]: false });
 		const tool = new EvalTool(makeSession(settings));
-		await expect(
-			tool.execute("call-py-disabled", {
-				language: "py",
-				code: "print('hi')",
-			}),
-		).rejects.toThrow(/eval\.py = false/);
-	});
-
-	it("rejects js cells when eval.js is disabled", async () => {
-		const settings = Settings.isolated();
-		cfgEvalJs.set(settings, false);
-		const tool = new EvalTool(makeSession(settings));
-		await expect(
-			tool.execute("call-js-disabled", {
-				language: "js",
-				code: "const x = 1;",
-			}),
-		).rejects.toThrow(/eval\.js = false/);
+		await expect(tool.execute("disabled", { language, code: "x = 1" })).rejects.toThrow(`eval.${language} = false`);
 	});
 
 	it("uses settings for eval backends whose env flag is unset", () => {

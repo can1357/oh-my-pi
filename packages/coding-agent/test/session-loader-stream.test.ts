@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it, spyOn } from "bun:test";
+import { afterAll, describe, expect, it } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -6,249 +6,109 @@ import type { FileEntry } from "@oh-my-pi/pi-coding-agent/session/session-entrie
 import * as sessionLoader from "@oh-my-pi/pi-coding-agent/session/session-loader";
 import { serializeTitleSlot } from "@oh-my-pi/pi-coding-agent/session/session-title-slot";
 
-// Parity contract for the ≥8MiB streaming loader (now Bun.JSONL-based): it must
-// produce the SAME entries + titleSlot as the common-path parser
-// (parseSessionContent, which uses parseJsonlLenient) on identical content —
-// including a first-line title slot, blank lines, and malformed JSON lines that
-// must be skipped rather than thrown on. loadEntriesFromFileStream works on any
-// file size (the 8MiB threshold is only the routing decision in
-// loadEntriesFromFile), so a small fixture exercises the full code path.
+// Parity contract for the ≥8MiB streaming loader: it must produce the SAME entries + titleSlot as
+// parseSessionContent on identical content. loadEntriesFromFileStream works on any file size (8MiB is only
+// the routing decision in loadEntriesFromFile), so small fixtures exercise the full code path.
 
 const ISO = "2026-06-29T12:00:00.000Z";
 const HEADER = { type: "session", version: 3, id: "s1", timestamp: ISO, cwd: "/tmp" };
+const HEADER_LINE = JSON.stringify(HEADER);
+const slot = (title: string) => serializeTitleSlot({ title, source: "user", updatedAt: ISO });
+const msg = (id: string, parentId: string, text: string) =>
+	JSON.stringify({
+		type: "message",
+		id,
+		parentId,
+		timestamp: ISO,
+		message: { role: "user", content: [{ type: "text", text }], timestamp: 0 },
+	});
+const ids = (entries: FileEntry[]) => entries.map(entry => entry.id);
 
-const msg = (id: string, parentId: string, text: string) => ({
-	type: "message",
-	id,
-	parentId,
-	timestamp: ISO,
-	message: { role: "user", content: [{ type: "text", text }], timestamp: 0 },
-});
-
-let dir: string | undefined;
-afterEach(() => {
-	if (dir) {
-		fs.rmSync(dir, { recursive: true, force: true });
-		dir = undefined;
-	}
-});
-
-async function writeTemp(content: string): Promise<string> {
-	dir = fs.mkdtempSync(path.join(os.tmpdir(), "sess-loader-test-"));
-	const file = path.join(dir, "session.jsonl");
+const dir = fs.mkdtempSync(path.join(os.tmpdir(), "sess-loader-test-"));
+afterAll(() => fs.rmSync(dir, { recursive: true, force: true }));
+let fileIndex = 0;
+function writeTemp(content: string): string {
+	const file = path.join(dir, `session-${fileIndex++}.jsonl`);
 	fs.writeFileSync(file, content);
 	return file;
 }
 
-function entryTypes(entries: FileEntry[]): string[] {
-	return entries.map(entry => entry.type);
+async function visit(content: string, options?: sessionLoader.VisitEntriesFromFileStreamOptions) {
+	const visited: FileEntry[] = [];
+	let malformed = 0;
+	const titleSlot = await sessionLoader.visitEntriesFromFileStream(
+		writeTemp(content),
+		entry => void visited.push(entry),
+		{
+			...options,
+			onMalformedRecord: () => {
+				malformed++;
+			},
+		},
+	);
+	return { visited, malformed, titleSlot };
 }
 
-function entryIds(entries: FileEntry[]): string[] {
-	return entries.map(entry => entry.id);
-}
-
-function messageIds(entries: FileEntry[]): string[] {
-	return entries.filter(entry => entry.type === "message").map(entry => entry.id);
-}
-
-function messageTexts(entries: FileEntry[]): string[] {
-	const texts: string[] = [];
-	for (const entry of entries) {
-		if (entry.type !== "message") continue;
-		const message: unknown = entry.message;
-		if (!message || typeof message !== "object" || !("content" in message)) continue;
-		const content = message.content;
-		if (!Array.isArray(content)) continue;
-		const first = content[0];
-		if (
-			first &&
-			typeof first === "object" &&
-			"type" in first &&
-			first.type === "text" &&
-			"text" in first &&
-			typeof first.text === "string"
-		) {
-			texts.push(first.text);
-		}
-	}
-	return texts;
+const multibyte = "✓ checkmark, 🚀 emoji, こんにちは unicode ✓ ".repeat(20);
+function multibyteJournal(): string {
+	const lines = [HEADER_LINE];
+	for (let i = 1; i <= 3_000; i++) lines.push(msg(`m${i}`, i === 1 ? "s1" : `m${i - 1}`, multibyte));
+	return lines.join("\n");
 }
 
 describe("loadEntriesFromFileStream (Bun.JSONL parity)", () => {
-	it("visits entries incrementally while skipping malformed lines", async () => {
-		const slotLine = serializeTitleSlot({ title: "Visitor", source: "user", updatedAt: ISO });
-		const content = [
-			slotLine,
-			JSON.stringify(HEADER),
-			JSON.stringify(msg("m1", "s1", "first")),
-			"{ this is not valid json",
-			JSON.stringify(msg("m2", "m1", "second")),
-		].join("\n");
-		const file = await writeTemp(content);
-		const visited: FileEntry[] = [];
-		const titleSlot = await sessionLoader.visitEntriesFromFileStream(file, entry => {
-			visited.push(entry);
-		});
-
-		expect(titleSlot?.title).toBe("Visitor");
-		expect(entryIds(visited)).toEqual(["s1", "m1", "m2"]);
-		expect(visited[0]).toMatchObject({ title: "Visitor", titleSource: "user" });
-		expect((await sessionLoader.loadEntriesFromFileStream(file)).malformedRecords).toBe(1);
-	});
-
-	it("visits a large journal before reading its tail", async () => {
-		const largeText = "x".repeat(1024 * 1024);
-		const slotLine = serializeTitleSlot({ title: "Visitor", source: "user", updatedAt: ISO });
-		const lines = [slotLine, JSON.stringify({ ...HEADER, title: "stale", titleSource: "generated" })];
-		for (let index = 1; index <= 9; index++) {
-			lines.push(JSON.stringify(msg(`m${index}`, index === 1 ? "s1" : `m${index - 1}`, largeText)));
-		}
-		const file = await writeTemp(`${lines.join("\n")}\n`);
-		expect(fs.statSync(file).size).toBeGreaterThan(8 * 1024 * 1024);
-
-		let visited = 0;
-		let headerTitle: string | undefined;
-		let headerTitleSource: string | undefined;
-		await sessionLoader.visitEntriesFromFile(file, entry => {
-			visited++;
-			if (entry.type === "session") {
-				headerTitle = entry.title;
-				headerTitleSource = entry.titleSource;
-			}
-			if (visited === 1) fs.truncateSync(file, 0);
-		});
-
-		// A collecting load reads the tail before the first callback and would
-		// still visit every in-memory entry after the file is truncated.
-		expect(visited).toBeLessThan(10);
-		expect(headerTitle).toBe("Visitor");
-		expect(headerTitleSource).toBe("user");
-	});
-
-	it("does not revisit entries before a malformed line spanning stream chunks", async () => {
-		const content = [
-			JSON.stringify(HEADER),
-			JSON.stringify(msg("m1", "s1", "first")),
-			`{ this is not valid json ${"x".repeat(256 * 1024)}`,
-			JSON.stringify(msg("m2", "m1", "second")),
-		].join("\n");
-		const file = await writeTemp(content);
-		const visited: FileEntry[] = [];
-
-		await sessionLoader.visitEntriesFromFileStream(file, entry => {
-			visited.push(entry);
-		});
-
-		expect(entryIds(visited)).toEqual(["s1", "m1", "m2"]);
-	});
-
-	it("bounds visitor scans by physical records, including malformed lines", async () => {
-		const content = [
-			JSON.stringify(HEADER),
-			"{ malformed one",
-			"{ malformed two",
-			"{ malformed three",
-			JSON.stringify(msg("after-bad", "s1", "must not be visited")),
-		].join("\n");
-		const file = await writeTemp(content);
-		const visited: FileEntry[] = [];
-
-		await sessionLoader.visitEntriesFromFileStream(
-			file,
-			entry => {
-				visited.push(entry);
-			},
-			{ maxRecords: 2 },
-		);
-
-		expect(entryIds(visited)).toEqual(["s1"]);
-	});
-
-	it("propagates ENOENT errors thrown by the visitor", async () => {
-		const file = await writeTemp(`${JSON.stringify(HEADER)}\n`);
-		const failure = Object.assign(new Error("visitor failed"), { code: "ENOENT" });
-
-		await expect(
-			sessionLoader.visitEntriesFromFileStream(file, () => {
-				throw failure;
-			}),
-		).rejects.toBe(failure);
-	});
-
-	it("matches parseSessionContent on title slot + valid + malformed + blank lines", async () => {
-		const slotLine = serializeTitleSlot({ title: "Hello world", source: "user", updatedAt: ISO });
-		// title slot | header | valid | blank | malformed | valid | malformed-no-newline-at-EOF
-		const lines = [
-			slotLine,
-			JSON.stringify(HEADER),
-			JSON.stringify(msg("m1", "s1", "first")),
-			"",
-			"{ this is not valid json",
-			JSON.stringify(msg("m2", "m1", "second after bad line")),
-		];
-		const content = lines.join("\n"); // no trailing newline on the last line
-		const file = await writeTemp(content);
-
-		const stream = await sessionLoader.loadEntriesFromFileStream(file);
-		const reference = sessionLoader.parseSessionContent(content);
-
-		// Parity: the stream path must agree with the common path exactly.
-		expect(stream).toEqual(reference);
-		// And the concrete contracts that parity implies:
-		expect(stream.titleSlot?.title).toBe("Hello world"); // title slot peeled + folded
-		expect(entryTypes(stream.entries)).toEqual(["session", "message", "message"]);
-		const ids = messageIds(stream.entries);
-		expect(ids).toEqual(["m1", "m2"]); // valid entries kept in order, malformed skipped
-		expect(stream.malformedRecords).toBe(1);
-	});
-
-	it("matches parseSessionContent when there is no title slot (header is the first line)", async () => {
-		const lines = [
-			JSON.stringify(HEADER),
-			JSON.stringify(msg("m1", "s1", "first")),
-			"",
-			JSON.stringify(msg("m2", "m1", "second")),
-		];
-		const content = lines.join("\n");
-		const file = await writeTemp(content);
-
-		const stream = await sessionLoader.loadEntriesFromFileStream(file);
-		const reference = sessionLoader.parseSessionContent(content);
-
-		expect(stream).toEqual(reference);
-		expect(stream.titleSlot).toBeUndefined();
-		expect(entryIds(stream.entries)).toEqual(["s1", "m1", "m2"]);
+	it.each([
+		// title slot | header | valid | blank | malformed | valid, no trailing newline
+		[
+			"title slot + valid + malformed + blank lines",
+			[slot("Hello world"), HEADER_LINE, msg("m1", "s1", "first"), "", "{ not json", msg("m2", "m1", "second")].join(
+				"\n",
+			),
+			["s1", "m1", "m2"],
+			1,
+		],
+		[
+			"no title slot",
+			[HEADER_LINE, msg("m1", "s1", "first"), "", msg("m2", "m1", "second")].join("\n"),
+			["s1", "m1", "m2"],
+			0,
+		],
+		[
+			"an unfinished value across embedded newlines",
+			`${HEADER_LINE}\n{\n"type":"message","id":"multiline","parentId":"s1","timestamp":"${ISO}","message":{"role":"user","content":"continued","timestamp":0}}`,
+			["s1", "multiline"],
+			0,
+		],
+		[
+			"an unfinished malformed record across chunks before a valid trailing record",
+			`${HEADER_LINE}\n{${" ".repeat(2 * 1024 * 1024)}\n${msg("tail", "s1", "x".repeat(128 * 1024))}\n`,
+			["s1", "tail"],
+			1,
+		],
+		// parseChunk reports "incomplete" rather than a syntax error; the fragment must still be counted.
+		["a truncated header-only file", HEADER_LINE.slice(0, 30), [], 1],
+		[
+			"an unterminated truncated tail record",
+			`${HEADER_LINE}\n${msg("tail", "s1", "cut short").slice(0, 40)}`,
+			["s1"],
+			1,
+		],
+	])("matches parseSessionContent on %s", async (_name, content, expectedIds, malformed) => {
+		const stream = await sessionLoader.loadEntriesFromFileStream(writeTemp(content));
+		expect(stream).toEqual(sessionLoader.parseSessionContent(content));
+		expect(ids(stream.entries)).toEqual(expectedIds);
+		expect(stream.malformedRecords).toBe(malformed);
 	});
 
 	it("matches parseSessionContent on multibyte UTF-8 spanning many stream chunks", async () => {
-		// Fixture larger than Bun's default stream chunk (~64KiB) with multibyte
-		// content (✓ is 3 bytes, emoji 4) that must survive chunk-boundary splits
-		// without U+FFFD corruption — the regression this path had when the buffer
-		// was a decoded string concatenated per chunk.
-		const multibyte = "✓ checkmark, 🚀 emoji, こんにちは unicode ✓ ".repeat(20);
-		const lines: string[] = [JSON.stringify(HEADER)];
-		for (let i = 1; lines.join("\n").length < 128 * 1024; i++) {
-			lines.push(JSON.stringify(msg(`m${i}`, i === 1 ? "s1" : `m${i - 1}`, multibyte)));
-		}
-		const content = lines.join("\n");
-		const file = await writeTemp(content);
-
-		const stream = await sessionLoader.loadEntriesFromFileStream(file);
-		const reference = sessionLoader.parseSessionContent(content);
-
-		// Parity (a corrupted multibyte sequence would diverge here) ...
-		expect(stream).toEqual(reference);
-		// ... and explicitly: every entry's text round-trips intact, no U+FFFD.
-		for (const text of messageTexts(stream.entries)) {
-			expect(text).toBe(multibyte);
-			expect(text.includes("\uFFFD")).toBe(false);
-		}
+		// Regression: decoding per chunk split multibyte sequences into U+FFFD.
+		const content = multibyteJournal();
+		const stream = await sessionLoader.loadEntriesFromFileStream(writeTemp(content));
+		expect(stream).toEqual(sessionLoader.parseSessionContent(content));
+		expect(JSON.stringify(stream.entries)).not.toContain("\uFFFD");
 	});
 
 	it("preserves a large multibyte record and its signature around malformed records", async () => {
-		const text = "✓🚀こんにちは".repeat(256 * 1024);
-		const signature = "signed-provider-payload";
 		const largeMessage: FileEntry = {
 			type: "message",
 			id: "large",
@@ -256,104 +116,148 @@ describe("loadEntriesFromFileStream (Bun.JSONL parity)", () => {
 			timestamp: ISO,
 			message: {
 				role: "user",
-				content: [{ type: "text", text, textSignature: signature }],
+				content: [{ type: "text", text: "✓🚀こんにちは".repeat(256 * 1024), textSignature: "signed" }],
 				timestamp: 0,
 			},
 		};
 		const content = [
-			JSON.stringify(HEADER),
+			HEADER_LINE,
 			JSON.stringify(largeMessage),
 			`{ malformed ${"x".repeat(256 * 1024)}`,
-			JSON.stringify(msg("tail", "large", "after large record")),
+			msg("tail", "large", "t"),
 		].join("\n");
-		const file = await writeTemp(content);
-		const loaded = await sessionLoader.loadEntriesFromFileStream(file);
-
-		expect(entryIds(loaded.entries)).toEqual(["s1", "large", "tail"]);
-		expect(messageTexts(loaded.entries)).toEqual([text, "after large record"]);
+		const loaded = await sessionLoader.loadEntriesFromFileStream(writeTemp(content));
+		expect(ids(loaded.entries)).toEqual(["s1", "large", "tail"]);
 		expect(loaded.entries[1]).toEqual(largeMessage);
 		expect(loaded.malformedRecords).toBe(1);
 	});
 
-	it("counts an incomplete large record at the byte limit without visiting the file tail", async () => {
-		const prefix = `${JSON.stringify(HEADER)}\n`;
-		const content = `${prefix}${JSON.stringify(msg("large", "s1", "🚀".repeat(256 * 1024)))}\n${JSON.stringify(msg("tail", "large", "outside byte limit"))}`;
-		const file = await writeTemp(content);
+	it("returns empty for a missing file (ENOENT)", async () => {
+		const stream = await sessionLoader.loadEntriesFromFileStream(path.join(dir, "does-not-exist.jsonl"));
+		expect(stream).toMatchObject({ entries: [], titleSlot: undefined, malformedRecords: 0 });
+	});
+});
+
+describe("visitEntriesFromFileStream", () => {
+	it("visits each entry once, skipping a chunk-spanning malformed line and folding the title slot into the header", async () => {
+		const content = [
+			slot("Visitor"),
+			HEADER_LINE,
+			msg("m1", "s1", "first"),
+			`{ not json ${"x".repeat(2 * 1024 * 1024)}`,
+			msg("m2", "m1", "second"),
+		].join("\n");
+		const { visited, malformed, titleSlot } = await visit(content);
+		expect(titleSlot?.title).toBe("Visitor");
+		expect(ids(visited)).toEqual(["s1", "m1", "m2"]);
+		expect(visited[0]).toMatchObject({ title: "Visitor", titleSource: "user" });
+		expect(malformed).toBe(1);
+	});
+
+	it("leaves records appended while visiting for the next load", async () => {
+		const file = writeTemp(`${HEADER_LINE}\n${msg("m1", "s1", "first")}\n`);
 		const visited: FileEntry[] = [];
-		let malformedRecords = 0;
-		await sessionLoader.visitEntriesFromFileStream(file, entry => void visited.push(entry), {
-			maxBytes: Buffer.byteLength(prefix) + 256 * 1024 + 1,
-			onMalformedRecord: () => {
-				malformedRecords++;
+		await sessionLoader.visitEntriesFromFileStream(file, entry => {
+			visited.push(entry);
+			if (entry.id === "m1") fs.appendFileSync(file, `${msg("m2", "m1", "appended")}\n`);
+		});
+		expect(ids(visited)).toEqual(["s1", "m1"]);
+	});
+
+	it("bounds visitor scans by physical records, including malformed lines", async () => {
+		const content = [HEADER_LINE, "{ bad one", "{ bad two", "{ bad three", msg("after-bad", "s1", "x")].join("\n");
+		expect(ids((await visit(content, { maxRecords: 2 })).visited)).toEqual(["s1"]);
+	});
+
+	it.each([
+		["an incomplete large record", msg("large", "s1", "🚀".repeat(256 * 1024)), 256 * 1024 + 1],
+		["an incomplete small record", msg("tail", "s1", "cut short"), 40],
+	])("counts %s left by the byte limit without visiting the tail", async (_name, record, cut) => {
+		const prefix = `${HEADER_LINE}\n`;
+		const { visited, malformed } = await visit(`${prefix}${record}\n${msg("tail2", "s1", "outside")}`, {
+			maxBytes: Buffer.byteLength(prefix) + cut,
+		});
+		expect(ids(visited)).toEqual(["s1"]);
+		expect(malformed).toBe(1);
+	});
+
+	it("ends at a byte limit well inside the file when no record completes before it", async () => {
+		const file = writeTemp(`{\n  "results": [\n${'    "row",\n'.repeat(160_000)}    "end"\n  ]\n}\n`);
+		let bytesRead = 0;
+		await sessionLoader.visitEntriesFromFileStream(file, () => {}, {
+			maxBytes: 1024 * 1024,
+			onBytesConsumed: bytes => {
+				bytesRead += bytes;
 			},
 		});
-
-		expect(entryIds(visited)).toEqual(["s1"]);
-		expect(malformedRecords).toBe(1);
+		expect(bytesRead).toBe(1024 * 1024);
+		expect(await sessionLoader.readSessionHeaderId(file)).toBeUndefined();
 	});
 
-	it("stops after the first chunk of a delimiter-free file when the record cap is zero", async () => {
-		// No newline until EOF: the streaming loop's delimiter-free fast path skips
-		// the parser, so the record cap has to be enforced before buffering or the
-		// whole journal is read despite a zero budget.
-		const content = `{"type":"session","version":3,"id":"s1","timestamp":"${ISO}","cwd":"/tmp","pad":"${"z".repeat(4 * 1024 * 1024)}"}`;
-		expect(content).not.toInclude("\n");
-		const file = await writeTemp(content);
+	it("propagates ENOENT errors thrown by the visitor", async () => {
+		const failure = Object.assign(new Error("visitor failed"), { code: "ENOENT" });
+		const run = sessionLoader.visitEntriesFromFileStream(writeTemp(`${HEADER_LINE}\n`), () => {
+			throw failure;
+		});
+		await expect(run).rejects.toBe(failure);
+	});
 
+	it("stops after the first read of a delimiter-free file when the record cap is zero", async () => {
+		// The delimiter-free fast path skips the parser, so the cap must be enforced before buffering.
+		const content = `{"type":"session","version":3,"id":"s1","timestamp":"${ISO}","cwd":"/tmp","pad":"${"z".repeat(4 * 1024 * 1024)}"}`;
+		let reads = 0;
 		let bytesRead = 0;
-		let firstChunkBytes = 0;
-		const realBunFile = Bun.file.bind(Bun);
-		const bunFileSpy = spyOn(Bun, "file").mockImplementation((arg: unknown, opts?: BlobPropertyBag) => {
-			const handle = realBunFile(arg as string, opts);
-			const realStream = handle.stream.bind(handle);
-			// An async generator, not a piped stream: it is strictly pull-driven, so
-			// the count reflects what the loader asked for and not read-ahead.
-			handle.stream = () =>
-				(async function* () {
-					for await (const chunk of realStream() as AsyncIterable<Uint8Array>) {
-						if (firstChunkBytes === 0) firstChunkBytes = chunk.byteLength;
-						bytesRead += chunk.byteLength;
-						yield chunk;
-					}
-				})() as unknown as ReadableStream<Uint8Array<ArrayBuffer>>;
-			return handle;
+		const visited: FileEntry[] = [];
+		await sessionLoader.visitEntriesFromFileStream(writeTemp(content), entry => void visited.push(entry), {
+			maxRecords: 0,
+			onBytesConsumed: bytes => {
+				reads++;
+				bytesRead += bytes;
+			},
+		});
+		expect(visited).toEqual([]);
+		expect(reads).toBe(1);
+		expect(bytesRead).toBeLessThan(Buffer.byteLength(content));
+	});
+});
+
+describe("visitEntriesFromFile", () => {
+	it("visits a large journal before reading its tail", async () => {
+		const largeText = "x".repeat(1024 * 1024);
+		const lines = [slot("Visitor"), JSON.stringify({ ...HEADER, title: "stale", titleSource: "generated" })];
+		for (let i = 1; i <= 9; i++) lines.push(msg(`m${i}`, i === 1 ? "s1" : `m${i - 1}`, largeText));
+		const file = writeTemp(`${lines.join("\n")}\n`);
+		expect(fs.statSync(file).size).toBeGreaterThan(8 * 1024 * 1024);
+
+		let visited = 0;
+		let header: FileEntry | undefined;
+		await sessionLoader.visitEntriesFromFile(file, entry => {
+			if (entry.type === "session") header = entry;
+			if (++visited === 1) fs.truncateSync(file, 0);
 		});
 
-		try {
-			const visited: FileEntry[] = [];
-			await sessionLoader.visitEntriesFromFileStream(file, entry => void visited.push(entry), { maxRecords: 0 });
-
-			expect(visited).toEqual([]);
-			expect(firstChunkBytes).toBeLessThan(Buffer.byteLength(content));
-			expect(bytesRead).toBe(firstChunkBytes);
-		} finally {
-			bunFileSpy.mockRestore();
-		}
+		// A collecting load reads the tail before the first callback and would still visit every entry.
+		expect(visited).toBeLessThan(10);
+		expect(header).toMatchObject({ title: "Visitor", titleSource: "user" });
 	});
+});
 
-	it("retains an unfinished value across embedded newlines before the trailing fragment", async () => {
-		const content = `${JSON.stringify(HEADER)}\n{\n"type":"message","id":"multiline","parentId":"s1","timestamp":"${ISO}","message":{"role":"user","content":"continued","timestamp":0}}`;
-		const file = await writeTemp(content);
-		const loaded = await sessionLoader.loadEntriesFromFileStream(file);
-
-		expect(entryIds(loaded.entries)).toEqual(["s1", "multiline"]);
-		expect(loaded.malformedRecords).toBe(0);
-	});
-
-	it("counts an unfinished malformed record across chunks before a valid trailing record", async () => {
-		const content = `${JSON.stringify(HEADER)}\n{${" ".repeat(128 * 1024)}\n${JSON.stringify(msg("tail", "s1", "x".repeat(128 * 1024)))}\n`;
-		const file = await writeTemp(content);
-		const loaded = await sessionLoader.loadEntriesFromFileStream(file);
-
-		expect(entryIds(loaded.entries)).toEqual(["s1", "tail"]);
-		expect(loaded.malformedRecords).toBe(1);
-	});
-
-	it("returns empty for a missing file (ENOENT)", async () => {
-		const missing = path.join(os.tmpdir(), `does-not-exist-${Date.now()}.jsonl`);
-		const stream = await sessionLoader.loadEntriesFromFileStream(missing);
-		expect(stream.entries).toEqual([]);
-		expect(stream.titleSlot).toBeUndefined();
-		expect(stream.malformedRecords).toBe(0);
+describe("readSessionHeaderId", () => {
+	const wideCwd = `/${"d".repeat(40 * 1024)}`;
+	const trailing = `${msg("m1", "s1", "x".repeat(64 * 1024))}\n`;
+	it.each([
+		[
+			"after a title slot and past the first read window",
+			`${slot("Wide")}\n${JSON.stringify({ ...HEADER, cwd: wideCwd })}\n${trailing}`,
+		],
+		["with no trailing newline", HEADER_LINE],
+		// Braces and escaped quotes inside a string value must not end the header early.
+		["of a pretty-printed header", `${JSON.stringify({ ...HEADER, cwd: '/a}b"{' }, null, 2)}\n${trailing}`],
+		[
+			"of a pretty-printed header past the first read window",
+			`${JSON.stringify({ ...HEADER, cwd: wideCwd }, null, 2)}\n${trailing}`,
+		],
+	])("reads the session id %s", async (_name, content) => {
+		expect(await sessionLoader.readSessionHeaderId(writeTemp(content))).toBe("s1");
 	});
 });

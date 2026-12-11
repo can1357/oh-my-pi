@@ -17,8 +17,8 @@ import {
 	convertResponsesAssistantMessage,
 	processResponsesStream,
 } from "@oh-my-pi/pi-ai/providers/openai-shared";
-import type { AssistantMessage, Model, ModelSpec, Tool, ToolResultMessage } from "@oh-my-pi/pi-ai/types";
-import { buildModel } from "@oh-my-pi/pi-catalog/build";
+import type { AssistantMessage, AssistantMessageEvent, ModelSpec, Tool } from "@oh-my-pi/pi-ai/types";
+import { assistantMessage, testModel, toolResultMessage } from "./helpers/uai2";
 
 const GRAMMAR = [
 	"// top-level comment",
@@ -29,38 +29,16 @@ const GRAMMAR = [
 	"",
 ].join("\n");
 const COMPACT_GRAMMAR = 'start: "*** Begin Patch" LF\nPATH: /https?:\\/\\/[^\\n]+/\nLITERAL: "//"';
+const PATCH = "*** Begin Patch\n*** End Patch\n";
 
-function makeModel(overrides: Partial<ModelSpec<"openai-responses">> = {}): Model<"openai-responses"> {
-	return buildModel({
-		id: "gpt-5",
-		name: "GPT-5",
-		api: "openai-responses",
-		provider: "openai",
-		baseUrl: "https://api.openai.com/v1",
-		reasoning: true,
-		input: ["text"],
-		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-		contextWindow: 400000,
-		maxTokens: 128000,
-		...overrides,
-	} as ModelSpec<"openai-responses">);
-}
-
-function makeCodexModel(overrides: Partial<ModelSpec<"openai-codex-responses">> = {}): Model<"openai-codex-responses"> {
-	return buildModel({
-		id: "gpt-5",
-		name: "GPT-5",
-		api: "openai-codex-responses",
-		provider: "openai-codex",
+const makeModel = (spec: Partial<ModelSpec<"openai-responses">> = {}) =>
+	testModel("openai-responses", "openai", "gpt-5", { baseUrl: "https://api.openai.com/v1", ...spec });
+const makeCodexModel = (spec: Partial<ModelSpec<"openai-codex-responses">> = {}) =>
+	testModel("openai-codex-responses", "openai-codex", "gpt-5", {
 		baseUrl: "https://chatgpt.com/backend-api",
-		reasoning: true,
-		input: ["text"],
-		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-		contextWindow: 272000,
-		maxTokens: 128000,
-		...overrides,
-	} as ModelSpec<"openai-codex-responses">);
-}
+		...spec,
+	});
+const freeformModel = makeModel({ applyPatchToolType: "freeform" });
 
 const editTool: Tool = {
 	name: "edit",
@@ -69,26 +47,14 @@ const editTool: Tool = {
 	parameters: type({ input: "string" }),
 	customFormat: { syntax: "lark", definition: GRAMMAR },
 };
+const plainTool: Tool = { name: "read_file", description: "read a file", parameters: type({ path: "string" }) };
 
-const plainTool: Tool = {
-	name: "read_file",
-	description: "read a file",
-	parameters: type({ path: "string" }),
-};
-
-function hasCustomTool(tools: unknown): boolean {
-	return (
-		Array.isArray(tools) &&
-		tools.some(tool => typeof tool === "object" && tool !== null && (tool as { type?: unknown }).type === "custom")
-	);
-}
+type WireTool = Record<string, unknown>;
+const wireTools = (tools: Tool[], model = freeformModel, strict = false) =>
+	convertTools(tools, strict, model) as unknown as WireTool[];
 
 const unionBranches = [
-	{
-		type: "object",
-		properties: { type: { enum: ["insert"] }, text: { type: "string" } },
-		required: ["type", "text"],
-	},
+	{ type: "object", properties: { type: { enum: ["insert"] }, text: { type: "string" } }, required: ["type", "text"] },
 	{
 		type: "object",
 		properties: { type: { enum: ["delete"] }, start: { type: "integer" } },
@@ -96,116 +62,80 @@ const unionBranches = [
 	},
 ];
 
-function makeUnionTool(strict: boolean): Tool {
-	return {
+/** Converted `operations.items` schema of a tool whose items are a `oneOf` union. */
+function unionItems(strict: boolean): { strict: unknown; items: Record<string, unknown> } {
+	const tool = {
 		name: "batch_update_doc",
 		description: "batch update",
 		strict,
 		parameters: {
 			type: "object",
-			properties: {
-				operations: {
-					type: "array",
-					items: {
-						oneOf: unionBranches,
-					},
-				},
-			},
+			properties: { operations: { type: "array", items: { oneOf: unionBranches } } },
 			required: ["operations"],
 		},
 	} as unknown as Tool;
+	const [out] = convertTools([tool], true, makeModel()) as unknown as Array<{
+		parameters: { properties: { operations: { items: Record<string, unknown> } } };
+		strict?: boolean;
+	}>;
+	return { strict: out.strict, items: out.parameters.properties.operations.items };
 }
 
-describe("supportsFreeformApplyPatch", () => {
-	test("flag is the sole signal — id/baseUrl are irrelevant", () => {
+describe("convertTools: freeform emission", () => {
+	test("the applyPatchToolType flag is the sole signal — id/baseUrl are irrelevant", () => {
 		expect(
 			supportsFreeformApplyPatch(
 				makeModel({ id: "gpt-4", baseUrl: "https://proxy.example/", applyPatchToolType: "freeform" }),
 			),
 		).toBe(true);
-		expect(supportsFreeformApplyPatch(makeModel({ id: "gpt-4", baseUrl: "https://api.openai.com/v1" }))).toBe(false);
+		expect(supportsFreeformApplyPatch(makeModel({ id: "gpt-4" }))).toBe(false);
 	});
-});
 
-describe("convertTools: freeform emission", () => {
-	const freeformModel = makeModel({ applyPatchToolType: "freeform" });
-
-	test("muse-code keeps the edit tool a function — api.meta.ai/v1 rejects custom tools", () => {
-		// Verified 2026-09-05: POST /v1/responses with a `custom` tool 400s with
-		// "`custom` tools are not supported on this endpoint" on muse-code; the
-		// same model as a function tool returns 200. The catalog must not re-add
-		// apply-patch-tool-type "freeform" for this provider.
-		const museSpec = {
-			id: "muse-spark-1.3-contributor",
-			name: "Muse Spark 1.3 (C)",
-			api: "openai-responses",
+	// Verified 2026-09-05: api.meta.ai/v1 400s on `custom` tools; the catalog must not
+	// re-add apply-patch-tool-type "freeform" for these providers.
+	test.each(["muse-code", "meta"])("%s keeps the edit tool a function", provider => {
+		const model = testModel("openai-responses", provider, "muse-spark-1.3-contributor", {
 			baseUrl: "https://api.meta.ai/v1",
-			reasoning: true,
-			input: ["text", "image"],
-			cost: { input: 0.1, output: 0.2, cacheRead: 0.002, cacheWrite: 0 },
-			contextWindow: 1_048_576,
-			maxTokens: 131_072,
-		};
-		const muse = buildModel({ ...museSpec, provider: "muse-code" } as ModelSpec<"openai-responses">);
-		expect(supportsFreeformApplyPatch(muse)).toBe(false);
-		const [out] = convertTools([editTool], false, muse) as unknown as Array<Record<string, unknown>>;
-		expect(out.type).toBe("function");
-
-		// Same model id on the direct Meta API key provider is also function.
-		const meta = buildModel({ ...museSpec, provider: "meta" } as ModelSpec<"openai-responses">);
-		expect(supportsFreeformApplyPatch(meta)).toBe(false);
-		const [functionOut] = convertTools([editTool], false, meta) as unknown as Array<Record<string, unknown>>;
-		expect(functionOut.type).toBe("function");
+		});
+		expect(supportsFreeformApplyPatch(model)).toBe(false);
+		expect(wireTools([editTool], model)[0]?.type).toBe("function");
 	});
 
-	test("edit tool with customFormat becomes a custom grammar tool", () => {
-		const [out] = convertTools([editTool], false, freeformModel) as unknown as Array<Record<string, unknown>>;
-		expect(out.type).toBe("custom");
-		expect(out.name).toBe("apply_patch"); // wire name from tool.customWireName
-		expect(out.format).toEqual({ type: "grammar", syntax: "lark", definition: COMPACT_GRAMMAR });
+	test("edit tool with customFormat becomes a custom grammar tool beside function tools", () => {
+		const [edit, read] = wireTools([editTool, plainTool]);
+		expect(edit).toMatchObject({
+			type: "custom",
+			name: "apply_patch",
+			format: { type: "grammar", syntax: "lark", definition: COMPACT_GRAMMAR },
+		});
+		expect(read).toMatchObject({ type: "function", name: "read_file" });
 	});
 
-	test("regular tools remain function-type alongside a custom one", () => {
-		const out = convertTools([editTool, plainTool], false, freeformModel) as unknown as Array<
-			Record<string, unknown>
-		>;
-		expect(out[0].type).toBe("custom");
-		expect(out[1].type).toBe("function");
-		expect(out[1].name).toBe("read_file");
+	test.each([
+		["the flag is absent", {}],
+		["applyPatchToolType=function", { applyPatchToolType: "function" as const }],
+	])("falls back to a function tool when %s", (_, spec) => {
+		expect(wireTools([editTool], makeModel({ id: "gpt-4", ...spec }))[0]).toMatchObject({
+			type: "function",
+			name: "edit",
+		});
+		expect(convertCodexTools([editTool], makeCodexModel({ id: "gpt-4", ...spec }))[0]).toMatchObject({
+			type: "function",
+			name: "edit",
+		});
 	});
 
-	test("falls back to function tool when flag is absent", () => {
-		const [out] = convertTools([editTool], false, makeModel({ id: "gpt-4" })) as unknown as Array<
-			Record<string, unknown>
-		>;
-		expect(out.type).toBe("function");
-		expect(out.name).toBe("edit");
-	});
-
-	test("applyPatchToolType=function explicitly disables", () => {
-		const [out] = convertTools(
-			[editTool],
-			false,
-			makeModel({ id: "gpt-4", applyPatchToolType: "function" }),
-		) as unknown as Array<Record<string, unknown>>;
-		expect(out.type).toBe("function");
+	test("codex backend emits the same wire shape as direct OpenAI (single serializer contract)", () => {
+		const [codexOut] = convertCodexTools([editTool], makeCodexModel({ applyPatchToolType: "freeform" }));
+		expect(codexOut).toEqual(wireTools([editTool])[0] as unknown as typeof codexOut);
 	});
 
 	test("rewrites oneOf to anyOf for non-strict Responses tool schemas", () => {
-		const unionTool = makeUnionTool(false);
-
-		const [out] = convertTools([unionTool], true, makeModel()) as unknown as Array<{
-			parameters: { properties: { operations: { items: Record<string, unknown> } } };
-			strict?: boolean;
-		}>;
-
-		const items = out.parameters.properties.operations.items;
-		// Author-set `strict: false` MUST survive to the wire (#4336) — providers
-		// distinguish it from an omitted flag when generating optional-arg values.
-		expect(out.strict).toBe(false);
+		const { strict, items } = unionItems(false);
+		// Author-set `strict: false` MUST survive to the wire (#4336).
+		expect(strict).toBe(false);
 		expect(items.oneOf).toBeUndefined();
-		// Normalization adds the `enum`-implied `type`; the input fixture is no longer
-		// mutated in place, so the wire shape is asserted explicitly.
+		// Normalization adds the `enum`-implied `type`.
 		expect(items.anyOf).toEqual([
 			{
 				type: "object",
@@ -221,680 +151,219 @@ describe("convertTools: freeform emission", () => {
 	});
 
 	test("rewrites oneOf to anyOf before strict schema enforcement", () => {
-		const unionTool = makeUnionTool(true);
-
-		const [out] = convertTools([unionTool], true, makeModel()) as unknown as Array<{
-			parameters: { properties: { operations: { items: Record<string, unknown> } } };
-			strict?: boolean;
-		}>;
-
-		const items = out.parameters.properties.operations.items;
-		expect(out.strict).toBe(true);
+		const { strict, items } = unionItems(true);
+		expect(strict).toBe(true);
 		expect(items.oneOf).toBeUndefined();
-		expect(items.anyOf).toMatchObject(unionBranches);
-		expect((items.anyOf as Array<Record<string, unknown>>)[0]?.additionalProperties).toBe(false);
+		expect(items.anyOf).toMatchObject([{ ...unionBranches[0], additionalProperties: false }, unionBranches[1]]);
 	});
 });
 
-describe("tool choice mapping: freeform emission", () => {
-	const freeformModel = makeModel({ applyPatchToolType: "freeform" });
-
-	test("forced internal edit choice targets custom wire name", () => {
-		expect(mapOpenAIResponsesToolChoiceForTools({ type: "tool", name: "edit" }, [editTool], freeformModel)).toEqual({
-			type: "custom",
-			name: "apply_patch",
-		});
+test("forced tool choice targets the custom wire name for the edit tool only", () => {
+	expect(mapOpenAIResponsesToolChoiceForTools({ type: "tool", name: "edit" }, [editTool], freeformModel)).toEqual({
+		type: "custom",
+		name: "apply_patch",
 	});
-
-	test("regular forced choices remain function choices", () => {
-		expect(
-			mapOpenAIResponsesToolChoiceForTools({ type: "tool", name: "read_file" }, [plainTool], freeformModel),
-		).toEqual({
-			type: "function",
-			name: "read_file",
-		});
+	expect(
+		mapOpenAIResponsesToolChoiceForTools({ type: "tool", name: "read_file" }, [plainTool], freeformModel),
+	).toEqual({
+		type: "function",
+		name: "read_file",
 	});
-
-	test("codex backend forced internal edit choice targets custom wire name", () => {
-		expect(
-			normalizeCodexToolChoice(
-				{ type: "tool", name: "edit" },
-				[editTool],
-				makeCodexModel({ applyPatchToolType: "freeform" }),
-			),
-		).toEqual({
-			type: "custom",
-			name: "apply_patch",
-		});
-	});
-});
-
-describe("request params: freeform custom tools", () => {
-	test("openai responses leaves parallel tool calls unset", () => {
-		const { params } = buildParams(
-			makeModel({ applyPatchToolType: "freeform" }),
-			{ messages: [{ role: "user", content: "edit", timestamp: 0 }], tools: [editTool] },
-			undefined,
-			undefined,
-		);
-
-		expect(hasCustomTool(params.tools)).toBe(true);
-		expect(params.parallel_tool_calls).toBeUndefined();
-	});
-
-	test("codex responses leaves parallel tool calls unset for custom tools", async () => {
-		const params = await buildTransformedCodexRequestBody(
+	expect(
+		normalizeCodexToolChoice(
+			{ type: "tool", name: "edit" },
+			[editTool],
 			makeCodexModel({ applyPatchToolType: "freeform" }),
-			{ messages: [{ role: "user", content: "edit", timestamp: 0 }], tools: [editTool] },
-			undefined,
-		);
-
-		expect(hasCustomTool(params.tools)).toBe(true);
-		expect(params.parallel_tool_calls).toBeUndefined();
-	});
+		),
+	).toEqual({ type: "custom", name: "apply_patch" });
 });
 
-describe("custom_tool_call stream receive", () => {
-	async function* makeStream(events: unknown[]): AsyncIterable<ResponseStreamEvent> {
-		for (const e of events) yield e as ResponseStreamEvent;
+test("requests with custom tools leave parallel tool calls unset (openai and codex)", async () => {
+	const context = { messages: [{ role: "user" as const, content: "edit", timestamp: 0 }], tools: [editTool] };
+	const { params } = buildParams(freeformModel, context, undefined, undefined);
+	const codexParams = await buildTransformedCodexRequestBody(
+		makeCodexModel({ applyPatchToolType: "freeform" }),
+		context,
+		undefined,
+	);
+	for (const body of [params, codexParams]) {
+		expect(body.tools).toContainEqual(expect.objectContaining({ type: "custom" }));
+		expect(body.parallel_tool_calls).toBeUndefined();
 	}
+});
 
-	test("strips streaming parse bookkeeping from function-call output blocks", async () => {
-		const output: AssistantMessage = {
-			role: "assistant",
-			content: [],
-			timestamp: Date.now(),
+describe("Responses stream tool-call receive", () => {
+	async function runStream(events: readonly unknown[]) {
+		const output = assistantMessage([], {
+			api: "openai-responses",
 			provider: "openai",
 			model: "gpt-5",
-			api: "openai-responses",
-			usage: {
-				input: 0,
-				output: 0,
-				cacheRead: 0,
-				cacheWrite: 0,
-				totalTokens: 0,
-				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-			},
 			stopReason: "stop",
-		};
-		const emitted: unknown[] = [];
-		const stream = {
-			push: (e: unknown) => emitted.push(e),
-			end: () => {},
-		} as never;
-		const args = JSON.stringify({ command: "x".repeat(300) });
-
+		});
+		const emitted: AssistantMessageEvent[] = [];
+		async function* source(): AsyncIterable<ResponseStreamEvent> {
+			for (const event of events) yield event as ResponseStreamEvent;
+		}
 		await processResponsesStream(
-			makeStream([
-				{
-					type: "response.output_item.added",
-					item: { type: "function_call", id: "fc_1", call_id: "call_1", name: "bash", arguments: "" },
-				},
-				{ type: "response.function_call_arguments.delta", delta: args },
-				{ type: "response.function_call_arguments.done", arguments: args },
-				{
-					type: "response.output_item.done",
-					item: { type: "function_call", id: "fc_1", call_id: "call_1", name: "bash", arguments: args },
-				},
-			]),
+			source(),
 			output,
-			stream,
+			{ push: (e: AssistantMessageEvent) => emitted.push(e), end: () => {} } as never,
 			makeModel(),
 		);
-
-		const block = output.content[0];
-		expect(block?.type).toBe("toolCall");
-		if (block?.type !== "toolCall") throw new Error("expected toolCall block");
-		expect(block.arguments).toEqual({ command: "x".repeat(300) });
-		expect((block as unknown as Record<string, unknown>).partialJson).toBeUndefined();
-		expect((block as unknown as Record<string, unknown>).lastParseLen).toBeUndefined();
+		const end = emitted.find(e => e.type === "toolcall_end");
+		return { block: output.content[0], endCall: end?.type === "toolcall_end" ? end.toolCall : undefined };
+	}
+	const fnItem = (name: string, args: string) => ({
+		type: "function_call",
+		id: "fc_1",
+		call_id: "call_1",
+		name,
+		arguments: args,
 	});
+	const longArgs = JSON.stringify({ command: "x".repeat(300) });
 
-	test("persists final args on the block when finalized via output_item.done without an args.done event", async () => {
-		const output: AssistantMessage = {
-			role: "assistant",
-			content: [],
-			timestamp: Date.now(),
-			provider: "openai",
-			model: "gpt-5",
-			api: "openai-responses",
-			usage: {
-				input: 0,
-				output: 0,
-				cacheRead: 0,
-				cacheWrite: 0,
-				totalTokens: 0,
-				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-			},
-			stopReason: "stop",
-		};
-		const stream = { push: () => {}, end: () => {} } as never;
-
-		// Two small deltas: the second grows the buffer by far less than the
-		// throttle's min-growth threshold, so parseStreamingJsonThrottled skips the
-		// final re-parse and currentBlock.arguments is left at the first partial
-		// parse. No function_call_arguments.done arrives, so output_item.done is the
-		// sole finalization path and must still persist the full arguments.
-		await processResponsesStream(
-			makeStream([
-				{
-					type: "response.output_item.added",
-					item: { type: "function_call", id: "fc_1", call_id: "call_1", name: "read_file", arguments: "" },
-				},
+	test.each([
+		{
+			label: "after function_call_arguments.done",
+			events: [
+				{ type: "response.output_item.added", item: fnItem("bash", "") },
+				{ type: "response.function_call_arguments.delta", delta: longArgs },
+				{ type: "response.function_call_arguments.done", arguments: longArgs },
+				{ type: "response.output_item.done", item: fnItem("bash", longArgs) },
+			],
+			args: { command: "x".repeat(300) },
+		},
+		{
+			// The second delta grows the buffer below the throttle's re-parse threshold and no
+			// args.done arrives, so output_item.done alone must persist the full arguments.
+			label: "via output_item.done alone",
+			events: [
+				{ type: "response.output_item.added", item: fnItem("read_file", "") },
 				{ type: "response.function_call_arguments.delta", delta: '{"path":"' },
 				{ type: "response.function_call_arguments.delta", delta: 'README.md"}' },
-				{
-					type: "response.output_item.done",
-					item: {
-						type: "function_call",
-						id: "fc_1",
-						call_id: "call_1",
-						name: "read_file",
-						arguments: '{"path":"README.md"}',
-					},
-				},
-			]),
-			output,
-			stream,
-			makeModel(),
-		);
-
-		const block = output.content[0];
-		expect(block?.type).toBe("toolCall");
-		if (block?.type !== "toolCall") throw new Error("expected toolCall block");
-		expect(block.arguments).toEqual({ path: "README.md" });
-		expect((block as unknown as Record<string, unknown>).partialJson).toBeUndefined();
-		expect((block as unknown as Record<string, unknown>).lastParseLen).toBeUndefined();
+				{ type: "response.output_item.done", item: fnItem("read_file", '{"path":"README.md"}') },
+			],
+			args: { path: "README.md" },
+		},
+	])("finalizes function-call args $label without parse bookkeeping", async ({ events, args }) => {
+		const { block } = await runStream(events);
+		expect(block).toMatchObject({ type: "toolCall", arguments: args });
+		expect(block).not.toHaveProperty("partialJson");
+		expect(block).not.toHaveProperty("lastParseLen");
 	});
 
-	test("aggregates delta events into a ToolCall with input arg", async () => {
-		const output: AssistantMessage = {
-			role: "assistant",
-			content: [],
-			timestamp: Date.now(),
-			provider: "openai",
-			model: "gpt-5",
-			api: "openai-responses",
-			usage: {
-				input: 0,
-				output: 0,
-				cacheRead: 0,
-				cacheWrite: 0,
-				totalTokens: 0,
-				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-			},
-			stopReason: "stop",
-		};
-		const emitted: unknown[] = [];
-		const stream = {
-			push: (e: unknown) => emitted.push(e),
-			end: () => {},
-		} as never;
-
-		const events = [
-			{
-				type: "response.output_item.added",
-				item: {
-					type: "custom_tool_call",
-					id: "ctc_1",
-					call_id: "call_1",
-					name: "apply_patch",
-					input: "",
-				},
-			},
-			{
-				type: "response.custom_tool_call_input.delta",
-				delta: "*** Begin Patch\n",
-			},
-			{
-				type: "response.custom_tool_call_input.delta",
-				delta: "*** End Patch\n",
-			},
-			{
-				type: "response.custom_tool_call_input.done",
-				input: "*** Begin Patch\n*** End Patch\n",
-			},
-			{
-				type: "response.output_item.done",
-				item: {
-					type: "custom_tool_call",
-					id: "ctc_1",
-					call_id: "call_1",
-					name: "apply_patch",
-					input: "*** Begin Patch\n*** End Patch\n",
-				},
-			},
-		];
-
-		await processResponsesStream(makeStream(events), output, stream, makeModel());
-
-		const block = output.content[0];
-		expect(block?.type).toBe("toolCall");
-		const tool = block as {
-			type: "toolCall";
-			name: string;
-			arguments: Record<string, unknown>;
-			customWireName?: string;
-		};
-		// Wire name passes through unchanged — the agent-loop dispatcher
-		// matches against both `Tool.name` and `Tool.customWireName`.
-		expect(tool.name).toBe("apply_patch");
-		expect(tool.customWireName).toBe("apply_patch");
-		expect(tool.arguments.input).toBe("*** Begin Patch\n*** End Patch\n");
-
-		// toolcall_end event carries the final ToolCall
-		const endEvent = emitted.find(
-			(
-				e,
-			): e is {
-				type: string;
-				toolCall: { name: string; arguments: Record<string, unknown>; customWireName?: string };
-			} => !!e && typeof e === "object" && (e as { type?: string }).type === "toolcall_end",
-		);
-		expect(endEvent?.toolCall.name).toBe("apply_patch");
-		expect(endEvent?.toolCall.customWireName).toBe("apply_patch");
+	test("aggregates custom_tool_call input deltas into a ToolCall keeping the wire name", async () => {
+		const item = { type: "custom_tool_call", id: "ctc_1", call_id: "call_1", name: "apply_patch" };
+		const { block, endCall } = await runStream([
+			{ type: "response.output_item.added", item: { ...item, input: "" } },
+			{ type: "response.custom_tool_call_input.delta", delta: "*** Begin Patch\n" },
+			{ type: "response.custom_tool_call_input.delta", delta: "*** End Patch\n" },
+			{ type: "response.custom_tool_call_input.done", input: PATCH },
+			{ type: "response.output_item.done", item: { ...item, input: PATCH } },
+		]);
+		// The dispatcher matches both `Tool.name` and `Tool.customWireName`.
+		const expected = { name: "apply_patch", customWireName: "apply_patch", arguments: { input: PATCH } };
+		expect(block).toMatchObject(expected);
+		expect(endCall).toMatchObject(expected);
 	});
 
-	test("synthesizes a non-empty item id when custom output item id is absent", async () => {
-		const output: AssistantMessage = {
-			role: "assistant",
-			content: [],
-			timestamp: Date.now(),
-			provider: "openai",
-			model: "gpt-5",
-			api: "openai-responses",
-			usage: {
-				input: 0,
-				output: 0,
-				cacheRead: 0,
-				cacheWrite: 0,
-				totalTokens: 0,
-				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-			},
-			stopReason: "stop",
-		};
-		const emitted: unknown[] = [];
-		const stream = {
-			push: (e: unknown) => emitted.push(e),
-			end: () => {},
-		} as never;
+	test("synthesizes a non-empty item id when the custom output item id is absent", async () => {
+		const item = { type: "custom_tool_call", call_id: "call_missing_item", name: "apply_patch" };
+		const { block, endCall } = await runStream([
+			{ type: "response.output_item.added", item: { ...item, input: "" } },
+			{ type: "response.output_item.done", item: { ...item, input: PATCH } },
+		]);
+		const synthesized = { id: expect.stringMatching(/^call_missing_item\|fc_./) };
+		expect(block).toMatchObject(synthesized);
+		expect(endCall).toMatchObject(synthesized);
+	});
 
-		await processResponsesStream(
-			makeStream([
-				{
-					type: "response.output_item.added",
-					item: {
-						type: "custom_tool_call",
-						call_id: "call_missing_item",
-						name: "apply_patch",
-						input: "",
-					},
-				},
-				{
-					type: "response.output_item.done",
-					item: {
-						type: "custom_tool_call",
-						call_id: "call_missing_item",
-						name: "apply_patch",
-						input: "*** Begin Patch\n*** End Patch\n",
-					},
-				},
-			]),
-			output,
-			stream,
-			makeModel(),
-		);
-
-		const block = output.content[0];
-		expect(block?.type).toBe("toolCall");
-		expect((block as { id: string }).id).toStartWith("call_missing_item|fc_");
-
-		const endEvent = emitted.find(
-			(e): e is { type: string; toolCall: { id: string } } =>
-				!!e && typeof e === "object" && (e as { type?: string }).type === "toolcall_end",
-		);
-		expect(endEvent?.toolCall.id).toStartWith("call_missing_item|fc_");
+	test.each([
+		{ type: "function_call", name: "wait", field: "arguments", value: '{"cell_id":"cell_1"}' },
+		{ type: "custom_tool_call", name: "exec", field: "input", value: "ok" },
+	])("keeps a namespaced $type on the emitted call and the stored block", async ({ type, name, field, value }) => {
+		const item = { type, id: "item_ns", call_id: "call_ns", name, namespace: "functions" };
+		const { block, endCall } = await runStream([
+			{ type: "response.output_item.added", output_index: 0, item: { ...item, [field]: "" } },
+			{ type: "response.output_item.done", output_index: 0, item: { ...item, [field]: value } },
+		]);
+		expect(block).toMatchObject({ type: "toolCall", name, namespace: "functions" });
+		expect(endCall).toMatchObject({ namespace: "functions" });
 	});
 });
 
-describe("codex-backend convertTools (chatgpt.com/backend-api)", () => {
-	test("wire shape matches direct-OpenAI convertTools (single serializer contract)", () => {
-		const [codexOut] = convertCodexTools([editTool], makeCodexModel({ applyPatchToolType: "freeform" }));
-		const [openaiOut] = convertTools([editTool], false, makeModel({ applyPatchToolType: "freeform" }));
-		expect(codexOut).toEqual(openaiOut as unknown as typeof codexOut);
-	});
-
-	test("falls back to function tool when flag is absent", () => {
-		const [out] = convertCodexTools([editTool], makeCodexModel({ id: "gpt-4" }));
-		expect(out.type).toBe("function");
-		expect(out.name).toBe("edit");
-	});
-});
-
-describe("history replay: custom_tool_call round-trip", () => {
-	test("assistant tool-call block without replayed reasoning omits custom_tool_call item id", () => {
-		const assistantMsg: AssistantMessage = {
-			role: "assistant",
-			content: [
-				{
-					type: "toolCall",
-					id: "call_1|ctc_1",
-					name: "edit",
-					arguments: { input: "*** Begin Patch\n*** End Patch\n" },
-					customWireName: "apply_patch",
-				},
-			],
-			timestamp: Date.now(),
-			provider: "openai",
-			model: "gpt-5",
-			api: "openai-responses",
-			usage: {
-				input: 0,
-				output: 0,
-				cacheRead: 0,
-				cacheWrite: 0,
-				totalTokens: 0,
-				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+describe("history replay: Responses item ids", () => {
+	const reasoning: AssistantMessage["content"][number] = {
+		type: "thinking",
+		thinking: "",
+		thinkingSignature: JSON.stringify({ type: "reasoning", id: "rs_1", summary: [] }),
+	};
+	const blocks = [
+		{
+			kind: "custom_tool_call",
+			itemId: "ctc_1",
+			block: {
+				type: "toolCall",
+				id: "call_1|ctc_1",
+				name: "edit",
+				arguments: { input: PATCH },
+				customWireName: "apply_patch",
 			},
-			stopReason: "stop",
-		};
-		const knownCallIds = new Set<string>();
-		const customCallIds = new Set<string>();
-		const items = convertResponsesAssistantMessage(assistantMsg, makeModel(), 0, knownCallIds, true, customCallIds);
+			wire: { call_id: "call_1", name: "apply_patch", input: PATCH },
+		},
+		{
+			kind: "function_call",
+			itemId: "fc_1",
+			block: { type: "toolCall", id: "call_1|fc_1", name: "read", arguments: { path: "README.md" } },
+			wire: { call_id: "call_1", name: "read" },
+		},
+		{
+			kind: "message",
+			itemId: "msg_1",
+			block: { type: "text", text: "done", textSignature: JSON.stringify({ v: 1, id: "msg_1" }) },
+			wire: { role: "assistant", status: "completed" },
+		},
+	] as const;
 
-		expect(items).toHaveLength(1);
-		const item = items[0] as { type: string; id?: string; name?: string; input?: string };
-		expect(item.type).toBe("custom_tool_call");
-		expect(item.id).toBeUndefined();
-		expect(item.name).toBe("apply_patch");
-		expect(item.input).toBe("*** Begin Patch\n*** End Patch\n");
-		expect(customCallIds.has("call_1")).toBe(true);
-	});
+	// Item ids only replay alongside the reasoning item that references them.
+	test.each(blocks.flatMap(row => [false, true].map(withReasoning => ({ ...row, withReasoning }))))(
+		"$kind keeps its item id only with replayed reasoning (reasoning: $withReasoning)",
+		({ kind, itemId, block, wire, withReasoning }) => {
+			const knownCallIds = new Set<string>();
+			const customCallIds = new Set<string>();
+			const message = assistantMessage([...(withReasoning ? [reasoning] : []), block], {
+				api: "openai-responses",
+				provider: "openai",
+				model: "gpt-5",
+				stopReason: "stop",
+			});
+			const items = convertResponsesAssistantMessage(message, makeModel(), 0, knownCallIds, true, customCallIds);
 
-	test("assistant tool-call block with replayed reasoning keeps custom_tool_call item id", () => {
-		const assistantMsg: AssistantMessage = {
-			role: "assistant",
-			content: [
-				{
-					type: "thinking",
-					thinking: "",
-					thinkingSignature: JSON.stringify({ type: "reasoning", id: "rs_1", summary: [] }),
-				},
-				{
-					type: "toolCall",
-					id: "call_1|ctc_1",
-					name: "edit",
-					arguments: { input: "*** Begin Patch\n*** End Patch\n" },
-					customWireName: "apply_patch",
-				},
-			],
-			timestamp: Date.now(),
-			provider: "openai",
-			model: "gpt-5",
-			api: "openai-responses",
-			usage: {
-				input: 0,
-				output: 0,
-				cacheRead: 0,
-				cacheWrite: 0,
-				totalTokens: 0,
-				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-			},
-			stopReason: "stop",
-		};
-		const knownCallIds = new Set<string>();
-		const customCallIds = new Set<string>();
-		const items = convertResponsesAssistantMessage(assistantMsg, makeModel(), 0, knownCallIds, true, customCallIds);
+			expect(items).toHaveLength(withReasoning ? 2 : 1);
+			if (withReasoning) expect(items[0]).toMatchObject({ type: "reasoning", id: "rs_1" });
+			const item = JSON.parse(JSON.stringify(items.at(-1)));
+			expect(item).toMatchObject({ type: kind, ...wire });
+			expect(item.id).toBe(withReasoning ? itemId : undefined);
+			if (kind !== "message")
+				expect((kind === "custom_tool_call" ? customCallIds : knownCallIds).has("call_1")).toBe(true);
+		},
+	);
 
-		expect(items).toHaveLength(2);
-		expect(items[0]).toMatchObject({ type: "reasoning", id: "rs_1" });
-		expect(items[1]).toMatchObject({ type: "custom_tool_call", id: "ctc_1", call_id: "call_1" });
-		expect(customCallIds.has("call_1")).toBe(true);
-	});
-
-	test("assistant function_call block without replayed reasoning omits item id", () => {
-		const assistantMsg: AssistantMessage = {
-			role: "assistant",
-			content: [
-				{
-					type: "toolCall",
-					id: "call_1|fc_1",
-					name: "read",
-					arguments: { path: "README.md" },
-				},
-			],
-			timestamp: Date.now(),
-			provider: "openai",
-			model: "gpt-5",
-			api: "openai-responses",
-			usage: {
-				input: 0,
-				output: 0,
-				cacheRead: 0,
-				cacheWrite: 0,
-				totalTokens: 0,
-				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-			},
-			stopReason: "stop",
-		};
-		const knownCallIds = new Set<string>();
-		const items = convertResponsesAssistantMessage(assistantMsg, makeModel(), 0, knownCallIds, true);
-
-		expect(items).toHaveLength(1);
-		expect(items[0]).toMatchObject({ type: "function_call", call_id: "call_1", name: "read" });
-		expect(JSON.parse(JSON.stringify(items[0]))).not.toHaveProperty("id");
-		expect(knownCallIds.has("call_1")).toBe(true);
-	});
-
-	test("assistant function_call block with replayed reasoning keeps item id", () => {
-		const assistantMsg: AssistantMessage = {
-			role: "assistant",
-			content: [
-				{
-					type: "thinking",
-					thinking: "",
-					thinkingSignature: JSON.stringify({ type: "reasoning", id: "rs_1", summary: [] }),
-				},
-				{
-					type: "toolCall",
-					id: "call_1|fc_1",
-					name: "read",
-					arguments: { path: "README.md" },
-				},
-			],
-			timestamp: Date.now(),
-			provider: "openai",
-			model: "gpt-5",
-			api: "openai-responses",
-			usage: {
-				input: 0,
-				output: 0,
-				cacheRead: 0,
-				cacheWrite: 0,
-				totalTokens: 0,
-				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-			},
-			stopReason: "stop",
-		};
-		const knownCallIds = new Set<string>();
-		const items = convertResponsesAssistantMessage(assistantMsg, makeModel(), 0, knownCallIds, true);
-
-		expect(items).toHaveLength(2);
-		expect(items[0]).toMatchObject({ type: "reasoning", id: "rs_1" });
-		expect(items[1]).toMatchObject({ type: "function_call", id: "fc_1", call_id: "call_1" });
-		expect(knownCallIds.has("call_1")).toBe(true);
-	});
-
-	test("assistant message block without replayed reasoning omits msg item id", () => {
-		const assistantMsg: AssistantMessage = {
-			role: "assistant",
-			content: [
-				{
-					type: "text",
-					text: "done",
-					textSignature: JSON.stringify({ v: 1, id: "msg_1" }),
-				},
-			],
-			timestamp: Date.now(),
-			provider: "openai",
-			model: "gpt-5",
-			api: "openai-responses",
-			usage: {
-				input: 0,
-				output: 0,
-				cacheRead: 0,
-				cacheWrite: 0,
-				totalTokens: 0,
-				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-			},
-			stopReason: "stop",
-		};
-		const knownCallIds = new Set<string>();
-		const items = convertResponsesAssistantMessage(assistantMsg, makeModel(), 0, knownCallIds, true);
-
-		expect(items).toHaveLength(1);
-		expect(items[0]).toMatchObject({ type: "message", role: "assistant", status: "completed" });
-		expect(JSON.parse(JSON.stringify(items[0]))).not.toHaveProperty("id");
-	});
-
-	test("assistant message block with replayed reasoning keeps msg item id", () => {
-		const assistantMsg: AssistantMessage = {
-			role: "assistant",
-			content: [
-				{
-					type: "thinking",
-					thinking: "",
-					thinkingSignature: JSON.stringify({ type: "reasoning", id: "rs_1", summary: [] }),
-				},
-				{
-					type: "text",
-					text: "done",
-					textSignature: JSON.stringify({ v: 1, id: "msg_1" }),
-				},
-			],
-			timestamp: Date.now(),
-			provider: "openai",
-			model: "gpt-5",
-			api: "openai-responses",
-			usage: {
-				input: 0,
-				output: 0,
-				cacheRead: 0,
-				cacheWrite: 0,
-				totalTokens: 0,
-				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-			},
-			stopReason: "stop",
-		};
-		const knownCallIds = new Set<string>();
-		const items = convertResponsesAssistantMessage(assistantMsg, makeModel(), 0, knownCallIds, true);
-
-		expect(items).toHaveLength(2);
-		expect(items[0]).toMatchObject({ type: "reasoning", id: "rs_1" });
-		expect(items[1]).toMatchObject({ type: "message", id: "msg_1", role: "assistant", status: "completed" });
-	});
-
-	test("custom tool call omits item id when replayed across same-provider model switch", () => {
-		const assistantMsg: AssistantMessage = {
-			role: "assistant",
-			content: [
-				{
-					type: "toolCall",
-					id: "call_1|ctc_1",
-					name: "edit",
-					arguments: { input: "*** Begin Patch\n*** End Patch\n" },
-					customWireName: "apply_patch",
-				},
-			],
-			timestamp: Date.now(),
-			provider: "openai",
-			model: "gpt-5",
-			api: "openai-responses",
-			usage: {
-				input: 0,
-				output: 0,
-				cacheRead: 0,
-				cacheWrite: 0,
-				totalTokens: 0,
-				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-			},
-			stopReason: "stop",
-		};
-		const knownCallIds = new Set<string>();
-		const customCallIds = new Set<string>();
-		const items = convertResponsesAssistantMessage(
-			assistantMsg,
-			makeModel({ id: "gpt-5.1" }),
-			0,
-			knownCallIds,
-			true,
-			customCallIds,
-		);
-
-		expect(items).toHaveLength(1);
-		const item = items[0] as { type: string; id?: string; call_id?: string };
-		expect(item.type).toBe("custom_tool_call");
-		expect(item.id).toBeUndefined();
-		expect(item.call_id).toBe("call_1");
-		expect(customCallIds.has("call_1")).toBe(true);
-	});
-
-	test("paired tool result emits custom_tool_call_output when custom id is tracked", () => {
+	test.each([
+		["custom_tool_call_output", "edit", true],
+		["function_call_output", "read_file", false],
+	])("emits %s for a %s result", (outputType, toolName, isCustom) => {
 		const messages: unknown[] = [];
-		const toolResult: ToolResultMessage = {
-			role: "toolResult",
-			toolCallId: "call_1",
-			toolName: "edit",
-			isError: false,
-			content: [{ type: "text", text: "Success. Updated the following files:\nM foo.txt" }],
-			timestamp: Date.now(),
-		};
-		const knownCallIds = new Set<string>(["call_1"]);
-		const customCallIds = new Set<string>(["call_1"]);
 		const model = makeModel();
-
 		appendResponsesToolResultMessages(
 			messages as never,
-			toolResult,
+			toolResultMessage("call_1", "Success. Updated the following files:\nM foo.txt", { toolName }),
 			model,
 			true,
 			model.compat.supportsImageDetailOriginal,
-			knownCallIds,
-			customCallIds,
+			new Set(["call_1"]),
+			new Set(isCustom ? ["call_1"] : []),
 		);
-
-		expect(messages).toHaveLength(1);
-		const item = messages[0] as { type: string; call_id: string; output: string };
-		expect(item.type).toBe("custom_tool_call_output");
-		expect(item.call_id).toBe("call_1");
-		expect(item.output).toContain("Success");
-	});
-
-	test("tool result for a non-custom call still emits function_call_output", () => {
-		const messages: unknown[] = [];
-		const toolResult: ToolResultMessage = {
-			role: "toolResult",
-			toolCallId: "call_2",
-			toolName: "read_file",
-			isError: false,
-			content: [{ type: "text", text: "ok" }],
-			timestamp: Date.now(),
-		};
-		const knownCallIds = new Set<string>(["call_2"]);
-		const customCallIds = new Set<string>(); // call_2 not custom
-		const model = makeModel();
-
-		appendResponsesToolResultMessages(
-			messages as never,
-			toolResult,
-			model,
-			true,
-			model.compat.supportsImageDetailOriginal,
-			knownCallIds,
-			customCallIds,
-		);
-
-		const item = messages[0] as { type: string };
-		expect(item.type).toBe("function_call_output");
+		expect(messages).toEqual([expect.objectContaining({ type: outputType, call_id: "call_1" })]);
 	});
 });

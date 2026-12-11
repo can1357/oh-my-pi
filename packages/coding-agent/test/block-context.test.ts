@@ -18,16 +18,18 @@ describe("block context for partial reads", () => {
 
 	it("finds all lexical bracket pairs while ignoring comments and quoted brackets", () => {
 		const lines = ["/* { */", "'['", '"("', "(", "plain", ")", "[", "plain", "]", "{", "plain", "}"];
-		expect([...findBlockContextLines(lines, [4, 7, 10])]).toEqual([
-			[6, ")"],
-			[9, "]"],
-			[12, "}"],
-		]);
-		expect([...findBlockContextLines(lines, [6, 9, 12])]).toEqual([
-			[4, "("],
-			[7, "["],
-			[10, "{"],
-		]);
+		for (const [selected, expected] of [
+			[
+				[4, 7, 10],
+				[6, 9, 12],
+			],
+			[
+				[6, 9, 12],
+				[4, 7, 10],
+			],
+		]) {
+			expect([...findBlockContextLines(lines, selected)]).toEqual(expected.map(line => [line, lines[line - 1]]));
+		}
 	});
 
 	it("retains native indentation boundaries for Python without brackets", () => {

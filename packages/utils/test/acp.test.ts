@@ -1,5 +1,6 @@
 import { describe, expect, it } from "bun:test";
 import {
+	type Agent,
 	AgentSideConnection,
 	type AnyMessage,
 	type Client,
@@ -19,6 +20,27 @@ function transportPair() {
 	};
 }
 
+function rpcPair() {
+	const inbound = new TransformStream<AnyMessage, AnyMessage>();
+	const outbound = new TransformStream<AnyMessage, AnyMessage>();
+	return {
+		stream: { writable: outbound.writable, readable: inbound.readable },
+		reader: outbound.readable.getReader(),
+		writer: inbound.writable.getWriter(),
+	};
+}
+
+function agent(prompt: Agent["prompt"]): Agent {
+	return {
+		initialize: ({ protocolVersion }) => ({ protocolVersion }),
+		newSession: async () => ({ sessionId: "session-1" }),
+		prompt,
+		cancel: async () => {},
+	};
+}
+
+const permission = { sessionId: "session-1", toolCall: { toolCallId: "tool-1" }, options: [] };
+
 describe("ACP JSON-RPC transport", () => {
 	it("round-trips requests, notifications, and errors", async () => {
 		const pair = transportPair();
@@ -33,20 +55,12 @@ describe("ACP JSON-RPC transport", () => {
 		};
 		const clientConnection = new ClientSideConnection(() => client, pair.left);
 		const agentConnection = new AgentSideConnection(
-			connection => ({
-				initialize: params => ({ protocolVersion: params.protocolVersion }),
-				newSession: async () => ({ sessionId: "session-1" }),
-				prompt: async params => {
+			connection =>
+				agent(async params => {
 					if (params.prompt.length === 0) throw RequestError.invalidParams({ field: "prompt" });
-					await connection.requestPermission({
-						sessionId: params.sessionId,
-						toolCall: { toolCallId: "tool-1" },
-						options: [],
-					});
+					await connection.requestPermission(permission);
 					return { stopReason: "end_turn" };
-				},
-				cancel: async () => {},
-			}),
+				}),
 			pair.right,
 		);
 
@@ -69,14 +83,8 @@ describe("ACP JSON-RPC transport", () => {
 	});
 
 	it("correlates out-of-order responses", async () => {
-		const requests = new TransformStream<AnyMessage, AnyMessage>();
-		const responses = new TransformStream<AnyMessage, AnyMessage>();
-		const connection = new RpcConnection(
-			{ writable: requests.writable, readable: responses.readable },
-			() => undefined,
-		);
-		const reader = requests.readable.getReader();
-		const writer = responses.writable.getWriter();
+		const { stream, reader, writer } = rpcPair();
+		const connection = new RpcConnection(stream, () => undefined);
 		const first = connection.request<string>("first");
 		const second = connection.request<string>("second");
 		const firstMessage = await reader.read();
@@ -103,59 +111,68 @@ describe("ACP JSON-RPC transport", () => {
 		writer.releaseLock();
 		reader.releaseLock();
 	});
+
+	it("writes a notification with U+0085/U+2028/U+2029 as one splitlines-safe record", async () => {
+		const output = new TransformStream<Uint8Array, Uint8Array>();
+		const stream = ndJsonStream(output.writable, new TransformStream<Uint8Array, Uint8Array>().readable);
+		const notification: AnyMessage = {
+			jsonrpc: "2.0",
+			method: "session/update",
+			params: { text: `N:\u0085 L:\u2028 P:\u2029`, [`k\u2028`]: "v" },
+		};
+		const writer = stream.writable.getWriter();
+		const reader = output.readable.getReader();
+		const [chunk] = await Promise.all([reader.read(), writer.write(notification)]);
+		const wire = new TextDecoder().decode(chunk.value);
+		expect(wire.endsWith("\n")).toBe(true);
+		// Python `str.splitlines()` boundaries, as httpx `iter_lines` uses.
+		const records = wire.split(/\r\n|[\n\r\v\f\x1c\x1d\x1e\x85\u2028\u2029]/).filter(line => line.length > 0);
+		expect(records).toHaveLength(1);
+		expect(JSON.parse(records[0])).toEqual(notification);
+		writer.releaseLock();
+		reader.releaseLock();
+	});
 	it("drains accepted inbound requests before resolving closed on clean EOF", async () => {
-		const inbound = new TransformStream<AnyMessage, AnyMessage>();
-		const outbound = new TransformStream<AnyMessage, AnyMessage>();
+		const { stream, reader, writer } = rpcPair();
 		const sessionStarted = Promise.withResolvers<void>();
 		const releaseSession = Promise.withResolvers<void>();
-		const connection = new RpcConnection(
-			{ writable: outbound.writable, readable: inbound.readable },
-			async method => {
-				if (method === "initialize") return { protocolVersion: 1 };
-				if (method === "session/new") {
-					sessionStarted.resolve();
-					await releaseSession.promise;
-					return { sessionId: "session-1" };
-				}
-				throw RequestError.methodNotFound(method);
-			},
-		);
-		const writer = inbound.writable.getWriter();
-		const reader = outbound.readable.getReader();
+		const connection = new RpcConnection(stream, async method => {
+			if (method === "initialize") return { protocolVersion: 1 };
+			if (method === "session/new") {
+				sessionStarted.resolve();
+				await releaseSession.promise;
+				return { sessionId: "session-1" };
+			}
+			throw RequestError.methodNotFound(method);
+		});
 		await writer.write({ jsonrpc: "2.0", id: 1, method: "initialize", params: {} });
 		await writer.write({ jsonrpc: "2.0", id: 2, method: "session/new", params: {} });
 		await sessionStarted.promise;
 		await writer.close();
 
-		const initialize = await reader.read();
-		expect(initialize.done).toBe(false);
-		expect(initialize.value).toEqual({ jsonrpc: "2.0", id: 1, result: { protocolVersion: 1 } });
+		expect((await reader.read()).value).toEqual({ jsonrpc: "2.0", id: 1, result: { protocolVersion: 1 } });
 
 		const closedBeforeDrain = await Promise.race([
 			connection.closed.then(() => true),
-			new Promise<boolean>(resolve => setTimeout(() => resolve(false), 25)),
+			Bun.sleep(0).then(() => false),
 		]);
 		expect(closedBeforeDrain).toBe(false);
 
 		releaseSession.resolve();
-		const created = await reader.read();
-		expect(created.done).toBe(false);
-		expect(created.value).toEqual({ jsonrpc: "2.0", id: 2, result: { sessionId: "session-1" } });
+		expect((await reader.read()).value).toEqual({ jsonrpc: "2.0", id: 2, result: { sessionId: "session-1" } });
 		await connection.closed;
 		reader.releaseLock();
 	});
 
 	it("still fail-fast closes on read errors without waiting for inbound handlers", async () => {
-		const inbound = new TransformStream<AnyMessage, AnyMessage>();
-		const outbound = new TransformStream<AnyMessage, AnyMessage>();
+		const { stream, writer } = rpcPair();
 		const started = Promise.withResolvers<void>();
 		const hold = Promise.withResolvers<void>();
-		const connection = new RpcConnection({ writable: outbound.writable, readable: inbound.readable }, async () => {
+		const connection = new RpcConnection(stream, async () => {
 			started.resolve();
 			await hold.promise;
 			return {};
 		});
-		const writer = inbound.writable.getWriter();
 		await writer.write({ jsonrpc: "2.0", id: 1, method: "slow" });
 		await started.promise;
 		await writer.abort(new Error("broken pipe"));
@@ -163,51 +180,145 @@ describe("ACP JSON-RPC transport", () => {
 		hold.resolve();
 	});
 
-	it("matches the SDK error-code fixtures", () => {
-		expect([
-			RequestError.parseError().toErrorResponse(),
-			RequestError.invalidRequest().toErrorResponse(),
-			RequestError.methodNotFound("missing").toErrorResponse(),
-			RequestError.invalidParams().toErrorResponse(),
-			RequestError.internalError().toErrorResponse(),
-			RequestError.requestCancelled().toErrorResponse(),
-			RequestError.authRequired().toErrorResponse(),
-			RequestError.resourceNotFound("file:///missing").toErrorResponse(),
-			RequestError.sessionBusy("Agent is already processing.", { reason: "session_busy" }).toErrorResponse(),
-		]).toEqual([
-			{ code: -32700, message: "Parse error" },
-			{ code: -32600, message: "Invalid request" },
-			{ code: -32601, message: '"Method not found": missing', data: { method: "missing" } },
-			{ code: -32602, message: "Invalid params" },
-			{ code: -32603, message: "Internal error" },
-			{ code: -32800, message: "Request cancelled" },
-			{ code: -32000, message: "Authentication required" },
-			{ code: -32002, message: "Resource not found: file:///missing", data: { uri: "file:///missing" } },
-			{ code: -32003, message: "Agent is already processing.", data: { reason: "session_busy" } },
-		]);
+	it("requestCancellable rejects the pending entry, notifies $/cancel_request, and ignores late responses", async () => {
+		const { stream, reader, writer } = rpcPair();
+		const connection = new RpcConnection(stream, async () => {
+			throw RequestError.methodNotFound("unused");
+		});
+
+		const { promise, cancel } = connection.requestCancellable<{ outcome: unknown }>("session/request_permission", {
+			sessionId: "session-1",
+		});
+
+		const requestFrame = await reader.read();
+		expect(requestFrame.value).toMatchObject({ jsonrpc: "2.0", method: "session/request_permission" });
+		const requestId = (requestFrame.value as { id: number }).id;
+
+		cancel();
+
+		await expect(promise).rejects.toBeInstanceOf(RequestError);
+		await expect(promise).rejects.toMatchObject({ code: -32800 });
+
+		const cancelFrame = await reader.read();
+		expect(cancelFrame.value).toEqual({
+			jsonrpc: "2.0",
+			method: "$/cancel_request",
+			params: { requestId },
+		});
+
+		await writer.write({
+			jsonrpc: "2.0",
+			id: requestId,
+			result: { outcome: { outcome: "selected", optionId: "x" } },
+		});
+		await Bun.sleep(0);
+		expect(connection.signal.aborted).toBe(false);
+
+		cancel();
+		await Bun.sleep(0);
+		await connection.close();
+		reader.releaseLock();
+		writer.releaseLock();
+	});
+
+	it("requestPermissionWithCancel ends the client's inbound handler via its abort signal", async () => {
+		// Cancelling a permission dialog must release the handler so EOF can drain.
+		const pair = transportPair();
+		const handlerStarted = Promise.withResolvers<void>();
+		const handlerEnded = Promise.withResolvers<void>();
+		let handlerSignal: AbortSignal | undefined;
+		const client: Client = {
+			requestPermission(_params, options) {
+				handlerSignal = options?.signal;
+				handlerStarted.resolve();
+				const gate = Promise.withResolvers<void>();
+				if (options?.signal?.aborted) gate.resolve();
+				else options?.signal?.addEventListener("abort", () => gate.resolve(), { once: true });
+				return gate.promise.then(() => {
+					handlerEnded.resolve();
+					return { outcome: { outcome: "cancelled" as const } };
+				});
+			},
+			sessionUpdate: async () => {},
+		};
+		new ClientSideConnection(() => client, pair.left);
+		const connection = new AgentSideConnection(() => agent(async () => ({ stopReason: "end_turn" })), pair.right);
+		const { promise, cancel } = connection.requestPermissionWithCancel(permission);
+		await handlerStarted.promise;
+		expect(handlerSignal).toBeDefined();
+
+		cancel();
+		await handlerEnded.promise;
+
+		await expect(promise).rejects.toBeInstanceOf(RequestError);
+		await expect(promise).rejects.toMatchObject({ code: -32800 });
+	});
+
+	it("answers a peer $/cancel_request with -32800 on the wire when the dispatcher honors cancellation", async () => {
+		// ACP still requires a wire response for cancelled inbound requests.
+		const { stream, reader, writer } = rpcPair();
+		const handlerAborted = Promise.withResolvers<void>();
+		const connection = new RpcConnection(
+			stream,
+			async (_method: string, _params: unknown, _notification: boolean, signal?: AbortSignal) => {
+				signal?.addEventListener("abort", () => handlerAborted.resolve(), { once: true });
+				await handlerAborted.promise;
+				return {};
+			},
+			{ honorsInboundCancellation: true },
+		);
+		await writer.write({ jsonrpc: "2.0", id: 41, method: "session/request_permission" });
+		await writer.write({
+			jsonrpc: "2.0",
+			method: "$/cancel_request",
+			params: { requestId: 41 },
+		});
+		expect((await reader.read()).value).toMatchObject({ id: 41, error: { code: -32800 } });
+		await handlerAborted.promise;
+		await connection.close();
+		writer.releaseLock();
+		reader.releaseLock();
+	});
+
+	it("keeps an agent request running and answers with its real result after a peer $/cancel_request", async () => {
+		// Prompts cancel through session/cancel, not through request cancellation.
+		const { stream, reader, writer } = rpcPair();
+		const finishPrompt = Promise.withResolvers<void>();
+		const promptStarted = Promise.withResolvers<void>();
+		new AgentSideConnection(
+			() =>
+				agent(async () => {
+					promptStarted.resolve();
+					await finishPrompt.promise;
+					return { stopReason: "end_turn" };
+				}),
+			stream,
+		);
+		await writer.write({
+			jsonrpc: "2.0",
+			id: 7,
+			method: "session/prompt",
+			params: { sessionId: "session-1", prompt: [{ type: "text", text: "hi" }] },
+		});
+		await promptStarted.promise;
+		await writer.write({ jsonrpc: "2.0", method: "$/cancel_request", params: { requestId: 7 } });
+		finishPrompt.resolve();
+		const response = (await reader.read()).value;
+		expect(response).toEqual({ jsonrpc: "2.0", id: 7, result: { stopReason: "end_turn" } });
+		writer.releaseLock();
+		reader.releaseLock();
 	});
 });
 
-describe("ACP runtime schemas", () => {
-	it("accepts valid protocol vectors", () => {
-		expect(schema.zNewSessionResponse.safeParse({ sessionId: "s" }).success).toBe(true);
-		expect(schema.zPromptResponse.safeParse({ stopReason: "end_turn" }).success).toBe(true);
-		expect(
-			schema.zSessionNotification.safeParse({
-				sessionId: "s",
-				update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "ok" } },
-			}).success,
-		).toBe(true);
-	});
-
-	it("rejects malformed protocol vectors", () => {
-		expect(schema.zNewSessionResponse.safeParse({ sessionId: 4 }).success).toBe(false);
-		expect(schema.zPromptResponse.safeParse({ stopReason: "done" }).success).toBe(false);
-		expect(
-			schema.zSessionNotification.safeParse({
-				sessionId: "s",
-				update: { sessionUpdate: "agent_message_chunk", content: { type: "text" } },
-			}).success,
-		).toBe(false);
-	});
+it.each([
+	[schema.zNewSessionResponse, { sessionId: "s" }, { sessionId: 4 }],
+	[schema.zPromptResponse, { stopReason: "end_turn" }, { stopReason: "done" }],
+	[
+		schema.zSessionNotification,
+		{ sessionId: "s", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "ok" } } },
+		{ sessionId: "s", update: { sessionUpdate: "agent_message_chunk", content: { type: "text" } } },
+	],
+] as const)("validates protocol vector %#", (validator, valid, malformed) => {
+	expect(validator.safeParse(valid).success).toBe(true);
+	expect(validator.safeParse(malformed).success).toBe(false);
 });

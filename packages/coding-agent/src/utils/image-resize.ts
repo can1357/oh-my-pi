@@ -1,5 +1,7 @@
-import type { ImageContent } from "@oh-my-pi/pi-ai";
-import { shortenPath } from "@oh-my-pi/pi-tui/render/render-utils";
+import type { BoxEdges, ImageContent } from "@oh-my-pi/pi-ai";
+import { JUDGMENT_IMAGE_PATCH_SIDE, judgmentImagePatches } from "@oh-my-pi/pi-catalog/compat/judgment-images";
+import { parseImageMetadata } from "@oh-my-pi/pi-utils/mime";
+import { encodeRawPng } from "./png-encode";
 
 export interface ImageResizeOptions {
 	maxWidth?: number;
@@ -23,6 +25,8 @@ export interface ResizedImage {
 	height: number;
 	wasResized: boolean;
 	decodeFailed?: boolean;
+	/** Bounds of the source content when an extreme aspect ratio required padding. */
+	paddedContent?: BoxEdges;
 	get data(): string;
 }
 
@@ -40,12 +44,15 @@ export interface ImageBytesInput {
 // binding constraint once images are downsized to 1568px (Anthropic's internal threshold).
 const DEFAULT_MAX_BYTES = 500 * 1024;
 
-// Smallest edge length (px) vision backends reliably accept. They tile images into
-// fixed patches (Anthropic uses 28px) and reject degenerate sub-patch images — e.g.
-// the 1x1 PNG an empty chart render emits — with a hard 400 ("Could not process
-// image") that can poison the whole request. 200px is the smallest size Anthropic
-// documents as valid (200x200 = 64 visual tokens); undersized images are scaled up.
-const DEFAULT_MIN_DIMENSION = 200;
+/**
+ * Smallest edge length (px) vision backends reliably accept. They tile images into
+ * fixed patches (Anthropic uses 28px) and reject degenerate sub-patch images — e.g.
+ * the 1x1 PNG an empty chart render emits — with a hard 400 ("Could not process
+ * image") that can poison the whole request. 200px is the smallest size Anthropic
+ * documents as valid (200x200 = 64 visual tokens); {@link resizeImage} scales
+ * undersized images up.
+ */
+export const DEFAULT_MIN_DIMENSION = 200;
 
 const DEFAULT_OPTIONS: Required<Omit<ImageResizeOptions, "excludeWebP">> = {
 	// Anthropic's "internal recommended size" — Claude internally caps images at
@@ -57,7 +64,8 @@ const DEFAULT_OPTIONS: Required<Omit<ImageResizeOptions, "excludeWebP">> = {
 	minDimension: DEFAULT_MIN_DIMENSION,
 };
 
-interface ImageHeaderDimensions {
+/** An image's size and format as its header declares them. */
+export interface ImageHeaderDimensions {
 	width: number;
 	height: number;
 	mimeType: string;
@@ -91,6 +99,143 @@ function readPngHeaderDimensions(buffer: Uint8Array): ImageHeaderDimensions | un
 	const height = readUint32BE(buffer, 20);
 	if (width === 0 || height === 0) return undefined;
 	return { width, height, mimeType: "image/png" };
+}
+
+/**
+ * Whether `input`'s container can hold translucent pixels: anything but a JPEG or a PNG
+ * without an alpha channel or `tRNS` transparency.
+ */
+function mayHaveAlpha(input: Uint8Array): boolean {
+	if (input[0] === 0xff && input[1] === 0xd8) return false;
+	if (!readPngHeaderDimensions(input)) return true;
+	const colorType = input[25];
+	if (colorType === 4 || colorType === 6) return true;
+	for (let offset = 33; offset + 8 <= input.length; offset += 12 + readUint32BE(input, offset)) {
+		const type = String.fromCharCode(...input.subarray(offset + 4, offset + 8));
+		if (type === "tRNS") return true;
+		if (type === "IDAT") return false;
+	}
+	return false;
+}
+
+/** 8-bit RGBA pixels, row-major. */
+export interface RgbaPixels {
+	width: number;
+	height: number;
+	pixels: Uint8Array;
+}
+
+/**
+ * `image`'s pixels as RGBA (opaque when it decodes to RGB). `Bun.Image` has no raw output,
+ * so this reads its uncompressed PNG, whose rows it leaves unfiltered; `undefined` for any
+ * other layout.
+ */
+export async function readRgba(image: Bun.Image): Promise<RgbaPixels | undefined> {
+	const png = (await image.png({ compressionLevel: 0 }).bytes()) as Uint8Array<ArrayBuffer>;
+	const width = readUint32BE(png, 16);
+	const height = readUint32BE(png, 20);
+	const channels = png[25] === 6 ? 4 : png[25] === 2 ? 3 : 0;
+	if (!channels || png[24] !== 8 || png[28] !== 0) return undefined;
+	// Bun emits many small IDAT chunks. The PNG is private to this readback; gather
+	// their zlib stream in its own buffer, always writing behind the next chunk.
+	let length = 0;
+	for (let offset = 33; offset + 12 <= png.length;) {
+		const size = readUint32BE(png, offset);
+		if (readUint32BE(png, offset + 4) === 0x49444154) {
+			png.copyWithin(length, offset + 8, offset + 8 + size);
+			length += size;
+		}
+		offset += 12 + size;
+	}
+	const stride = width * channels;
+	// This is our native encoder's zlib stream, not untrusted input. Skip its
+	// two-byte header and four-byte Adler-32 footer for one-shot raw inflate.
+	const raw = Bun.inflateSync(png.subarray(2, length - 4), { library: "libdeflate" });
+	if (raw.length !== (stride + 1) * height) return undefined;
+	if (channels === 4) {
+		for (let y = 0; y < height; y++) {
+			const row = y * (stride + 1);
+			if (raw[row] !== 0) return undefined;
+			raw.copyWithin(y * stride, row + 1, row + 1 + stride);
+		}
+		return { width, height, pixels: raw.subarray(0, height * stride) };
+	}
+	const pixels = new Uint8Array(width * 4 * height);
+	let out = 0;
+	for (let row = 0; row < raw.length; row += stride + 1) {
+		if (raw[row] !== 0) return undefined;
+		for (let i = row + 1, end = i + stride; i < end; i += 3) {
+			pixels[out++] = raw[i];
+			pixels[out++] = raw[i + 1];
+			pixels[out++] = raw[i + 2];
+			pixels[out++] = 255;
+		}
+	}
+	return { width, height, pixels };
+}
+
+/**
+ * `input` scaled to fit a `side`×`side` square without distorting it, centered on
+ * transparency, as PNG (avatars and logos): a 300×100 banner becomes 64×21 in the
+ * middle of a 64×64 canvas.
+ *
+ * @throws when the image cannot be decoded.
+ */
+export async function squareImagePng(input: Uint8Array, side: number): Promise<Uint8Array> {
+	const { width, height } = await new Bun.Image(input).metadata();
+	const scale = side / Math.max(width, height);
+	const scaledWidth = Math.max(1, Math.min(side, Math.round(width * scale)));
+	const scaledHeight = Math.max(1, Math.min(side, Math.round(height * scale)));
+	const premultiplied = mayHaveAlpha(input) ? await premultipliedPng(input) : undefined;
+	const resized = await readRgba(new Bun.Image(premultiplied ?? input).resize(scaledWidth, scaledHeight));
+	if (!resized) throw new Error("squareImagePng: the resized image did not read back as RGB(A)");
+	if (premultiplied) unpremultiply(resized.pixels);
+	const canvas = new Uint8Array(side * side * 4);
+	const left = (side - resized.width) >> 1;
+	const top = (side - resized.height) >> 1;
+	const stride = resized.width * 4;
+	for (let y = 0; y < resized.height; y++) {
+		canvas.set(resized.pixels.subarray(y * stride, (y + 1) * stride), ((top + y) * side + left) * 4);
+	}
+	return encodeRawPng(canvas, side, side, 4);
+}
+
+/**
+ * The pixels of an encoded image (any format `Bun.Image` reads) fitted inside `maxSide` px, never enlarged,
+ * for callers that draw it themselves (the swipe deck's terminal cards). Rejects when the bytes do not
+ * decode; undefined for a pixel layout other than 8-bit RGB(A).
+ */
+export async function decodePixels(bytes: Uint8Array, maxSide: number): Promise<RgbaPixels | undefined> {
+	return readRgba(new Bun.Image(bytes).resize(maxSide, maxSide, { fit: "inside", withoutEnlargement: true }));
+}
+
+/**
+ * `input` with its color premultiplied by alpha, as an uncompressed PNG for `Bun.Image` to
+ * resample, when some pixel is translucent; `undefined` when every pixel is opaque.
+ */
+async function premultipliedPng(input: Uint8Array): Promise<Uint8Array | undefined> {
+	const source = await readRgba(new Bun.Image(input));
+	if (!source) return undefined;
+	const { pixels } = source;
+	let translucent = false;
+	for (let i = 0; i < pixels.length; i += 4) {
+		const alpha = pixels[i + 3];
+		if (alpha === 255) continue;
+		translucent = true;
+		for (let c = i; c < i + 3; c++) pixels[c] = Math.round((pixels[c] * alpha) / 255);
+	}
+	return translucent ? encodeRawPng(pixels, source.width, source.height, 4, 0) : undefined;
+}
+
+/** Undoes premultiplication on resampled RGBA; a channel the kernel's overshoot left above alpha clamps to full. */
+function unpremultiply(pixels: Uint8Array): void {
+	for (let i = 0; i < pixels.length; i += 4) {
+		const alpha = pixels[i + 3];
+		if (alpha === 255) continue;
+		for (let c = i; c < i + 3; c++) {
+			pixels[c] = alpha === 0 ? 0 : Math.min(255, Math.round((pixels[c] * 255) / alpha));
+		}
+	}
 }
 
 function isJpegStartOfFrame(marker: number): boolean {
@@ -130,8 +275,19 @@ function readJpegHeaderDimensions(buffer: Uint8Array): ImageHeaderDimensions | u
 	return undefined;
 }
 
-function readImageHeaderDimensions(buffer: Uint8Array): ImageHeaderDimensions | undefined {
-	return readPngHeaderDimensions(buffer) ?? readJpegHeaderDimensions(buffer);
+function readWebpOrGifHeaderDimensions(buffer: Uint8Array): ImageHeaderDimensions | undefined {
+	const metadata = parseImageMetadata(buffer);
+	if (metadata?.mimeType !== "image/webp" && metadata?.mimeType !== "image/gif") return undefined;
+	const { width, height, mimeType } = metadata;
+	if (!width || !height) return undefined;
+	return { width, height, mimeType };
+}
+
+/** The size an image header declares, without decoding the image; `undefined` when unavailable. */
+export function readImageHeaderDimensions(buffer: Uint8Array): ImageHeaderDimensions | undefined {
+	if (buffer[0] === 0x89) return readPngHeaderDimensions(buffer);
+	if (buffer[0] === 0xff) return readJpegHeaderDimensions(buffer);
+	return readWebpOrGifHeaderDimensions(buffer);
 }
 
 /**
@@ -200,6 +356,11 @@ function encodedResult(
  *
  * The source is decoded and resized once per target size; the format/quality ladder
  * re-encodes from a lossless intermediate at that size.
+ *
+ * A source with translucent pixels keeps its alpha: it resizes premultiplied (`Bun.Image`
+ * resamples straight alpha, bleeding the color under transparent pixels into the edges)
+ * and never becomes JPEG (which would show that color, usually black). Without WebP it
+ * stays PNG and only the dimension ladder shrinks it.
  *
  * Accepts an `ImageContent` (base64), raw bytes, or {@link ImageBytesInput}; passing
  * bytes avoids a base64 round-trip when the caller already holds them.
@@ -284,10 +445,8 @@ export async function resizeImage(
 			targetHeight = opts.maxHeight;
 		}
 
-		// Lift undersized inputs toward the minimum with a uniform scale that never
-		// crosses a cap (icons, the 1x1 chart). A strip too wide or tall for both
-		// (a toolbar crop) keeps its aspect ratio and ends with its short edge below
-		// the floor; stretching it would distort what the model sees.
+		// Lift undersized inputs toward the minimum while keeping their aspect ratio.
+		// If a cap stops the short edge below the floor, fitImageBytes pads it instead.
 		if (targetWidth < minDimension || targetHeight < minDimension) {
 			const shortEdge = Math.min(targetWidth, targetHeight);
 			const upscale = Math.min(minDimension / shortEdge, opts.maxWidth / targetWidth, opts.maxHeight / targetHeight);
@@ -296,13 +455,49 @@ export async function resizeImage(
 				targetHeight = Math.min(opts.maxHeight, Math.round(targetHeight * upscale));
 			}
 		}
+		if (targetWidth < minDimension || targetHeight < minDimension) {
+			const fitted = await fitImageBytes(
+				inputBuffer,
+				{ width: originalWidth, height: originalHeight },
+				{ minSide: minDimension, maxSide: Math.min(opts.maxWidth, opts.maxHeight), maxBytes: opts.maxBytes },
+			);
+			return {
+				...encodedResult(
+					{ buffer: fitted.buffer, mimeType: fitted.mimeType },
+					originalWidth,
+					originalHeight,
+					fitted.width,
+					fitted.height,
+				),
+				paddedContent: fitted.content,
+			};
+		}
+
+		const premultiplied = mayHaveAlpha(inputBuffer) ? await premultipliedPng(inputBuffer) : undefined;
+		const translucent = premultiplied !== undefined;
+		// No lossy format keeps a translucent image's alpha once WebP is excluded.
+		const lossy = !(translucent && opts.excludeWebP);
+
+		// The source at `width`×`height` as PNG with straight alpha; `compressionLevel` 0
+		// for ladder intermediates.
+		async function resizedPng(width: number, height: number, compressionLevel?: number): Promise<Uint8Array> {
+			if (!premultiplied) {
+				const image = new Bun.Image(inputBuffer).resize(width, height);
+				return (compressionLevel === undefined ? image.png() : image.png({ compressionLevel })).bytes();
+			}
+			const resized = await readRgba(new Bun.Image(premultiplied).resize(width, height));
+			if (!resized) throw new Error("resizeImage: a translucent resize lost its alpha channel");
+			unpremultiply(resized.pixels);
+			return encodeRawPng(resized.pixels, width, height, 4, compressionLevel);
+		}
 
 		// Lossy encoder for quality/dimension fallback ladders. PNG is excluded since
 		// it's lossless and doesn't respond to quality parameters. WebP is included
-		// unless OMP_NO_WEBP is set (llama.cpp STB incompatibility). Ladder steps pass a
-		// lossless PNG already at the target size, so each step only decodes that small
-		// intermediate instead of re-decoding and re-resizing the source; when
-		// `width`/`height` are given the source is resized first.
+		// unless OMP_NO_WEBP is set (llama.cpp STB incompatibility); JPEG unless the
+		// image is translucent. Ladder steps pass a lossless PNG already at the target
+		// size, so each step only decodes that small intermediate instead of re-decoding
+		// and re-resizing the source; when `width`/`height` are given the source is
+		// resized first. Call only when `lossy`.
 		async function encodeLossy(
 			source: Uint8Array,
 			quality: number,
@@ -314,10 +509,14 @@ export async function resizeImage(
 				return width === undefined || height === undefined ? image : image.resize(width, height);
 			};
 			const candidates = await Promise.all([
-				pipeline()
-					.jpeg({ quality })
-					.bytes()
-					.then(b => ({ buffer: b, mimeType: "image/jpeg" })),
+				...(translucent
+					? []
+					: [
+							pipeline()
+								.jpeg({ quality })
+								.bytes()
+								.then(b => ({ buffer: b, mimeType: "image/jpeg" })),
+						]),
 				...(opts.excludeWebP
 					? []
 					: [
@@ -341,37 +540,55 @@ export async function resizeImage(
 		// smallest. PNG wins for line art / few-color UI; JPEG wins for photographic
 		// content; WebP usually beats JPEG by 25–35% but is disabled when OMP_NO_WEBP is
 		// set because many local inference backends (llama.cpp STB) don't decode it.
-		// The lossless PNG doubles as the intermediate for the quality ladder below.
-		const [targetPng, firstLossy] = await Promise.all([
-			new Bun.Image(inputBuffer).resize(targetWidth, targetHeight).png().bytes(),
-			encodeLossy(inputBuffer, opts.jpegQuality, targetWidth, targetHeight),
-		]);
-		let best = pickSmallest({ buffer: targetPng, mimeType: "image/png" }, firstLossy);
+		// The lossless PNG doubles as the intermediate for the quality ladder below. A
+		// translucent image's lossy encode starts from its premultiplied resize, so waits for it.
+		let targetPng: Uint8Array;
+		let firstLossy: EncodedCandidate | undefined;
+		if (translucent) {
+			targetPng = await resizedPng(targetWidth, targetHeight);
+			firstLossy = lossy ? await encodeLossy(targetPng, opts.jpegQuality) : undefined;
+		} else {
+			[targetPng, firstLossy] = await Promise.all([
+				resizedPng(targetWidth, targetHeight),
+				encodeLossy(inputBuffer, opts.jpegQuality, targetWidth, targetHeight),
+			]);
+		}
+		let best: EncodedCandidate = { buffer: targetPng, mimeType: "image/png" };
+		if (firstLossy) best = pickSmallest(best, firstLossy);
 		if (best.buffer.length <= opts.maxBytes) {
 			return encodedResult(best, originalWidth, originalHeight, finalWidth, finalHeight);
 		}
 
 		// Still too large — lossy JPEG (+ WebP) ladder with decreasing quality
-		for (const quality of qualitySteps) {
+		for (const quality of lossy ? qualitySteps : []) {
 			best = await encodeLossy(targetPng, quality);
 			if (best.buffer.length <= opts.maxBytes) {
 				return encodedResult(best, originalWidth, originalHeight, finalWidth, finalHeight);
 			}
 		}
 
-		// Still too large — reduce dimensions progressively with the lossy ladder
+		// Still too large — reduce dimensions progressively with the lossy ladder (PNG
+		// alone when nothing lossy applies)
 		for (const scale of scaleSteps) {
-			finalWidth = Math.round(targetWidth * scale);
-			finalHeight = Math.round(targetHeight * scale);
-
-			if (finalWidth < 100 || finalHeight < 100) {
+			// The first PNG candidate was this size.
+			if (!lossy && scale === 1) continue;
+			const width = Math.round(targetWidth * scale);
+			const height = Math.round(targetHeight * scale);
+			// Rejected before encoding: the reported size stays the last encoded one.
+			if (width < 100 || height < 100) {
 				break;
 			}
+			finalWidth = width;
+			finalHeight = height;
 
-			const resized =
-				scale === 1
-					? targetPng
-					: await new Bun.Image(inputBuffer).resize(finalWidth, finalHeight).png({ compressionLevel: 0 }).bytes();
+			if (!lossy) {
+				best = { buffer: await resizedPng(finalWidth, finalHeight), mimeType: "image/png" };
+				if (best.buffer.length <= opts.maxBytes) {
+					return encodedResult(best, originalWidth, originalHeight, finalWidth, finalHeight);
+				}
+				continue;
+			}
+			const resized = scale === 1 ? targetPng : await resizedPng(finalWidth, finalHeight, 0);
 			for (const quality of qualitySteps) {
 				best = await encodeLossy(resized, quality);
 				if (best.buffer.length <= opts.maxBytes) {
@@ -408,6 +625,159 @@ export async function resizeImage(
 	}
 }
 
+/** Inclusive bounds {@link fitImage} sizes an image into; an unset field does not constrain. */
+export interface ImageFitBounds {
+	minSide?: number;
+	maxSide?: number;
+	minPixels?: number;
+	maxPixels?: number;
+	/** Encoded bytes. */
+	maxBytes?: number;
+	/** {@link judgmentImagePatches} of the scaled image. */
+	maxPatches?: number;
+}
+
+/** An image re-encoded by {@link fitImage}. */
+export interface FittedImage {
+	image: ImageContent;
+	/** The source's edges on `image`, as fractions of its size; padding lies outside them. Maps answers that locate things on `image` back to the source. */
+	content: BoxEdges;
+}
+
+/** JPEG qualities {@link fitImage} steps through when the PNG exceeds its byte cap. */
+const FIT_JPEG_QUALITIES = [90, 80, 70, 60, 50, 40];
+
+/**
+ * Re-encode `img` within `bounds` without distorting it, for APIs that reject out-of-bounds images
+ * instead of resizing them (TypeSafe Jev). It scales down past a maximum, or up toward a minimum as far
+ * as the maximums allow, then pads with its top-left pixel when an extreme aspect ratio still leaves a
+ * side or the area short: under 280–1568 px sides, a 401x41 toolbar strip becomes 1568x160 centered on
+ * 1568x280, whose content edges are top 60/280 and bottom 220/280. Output is PNG, or JPEG when the PNG
+ * exceeds `maxBytes`.
+ *
+ * @throws when the image cannot be decoded or no encoding fits `maxBytes`.
+ */
+export async function fitImage(img: ImageContent, bounds: ImageFitBounds): Promise<FittedImage> {
+	const input = Buffer.from(img.data, "base64");
+	const dimensions = await new Bun.Image(input).metadata();
+	const fitted = await fitImageBytes(input, dimensions, bounds);
+	return {
+		image: { ...img, data: fitted.buffer.toBase64(), mimeType: fitted.mimeType },
+		content: fitted.content,
+	};
+}
+
+async function fitImageBytes(
+	input: Uint8Array,
+	{ width, height }: { width: number; height: number },
+	bounds: ImageFitBounds,
+): Promise<{ buffer: Uint8Array; mimeType: string; width: number; height: number; content: BoxEdges }> {
+	const {
+		minSide = 1,
+		maxSide = Infinity,
+		minPixels = 1,
+		maxPixels = Infinity,
+		maxBytes = Infinity,
+		maxPatches = Infinity,
+	} = bounds;
+	const area = width * height;
+	const patch = JUDGMENT_IMAGE_PATCH_SIDE;
+	const ceiling = Math.min(
+		maxSide / Math.max(width, height),
+		Math.sqrt(maxPixels / area),
+		Math.sqrt((maxPatches * patch * patch) / area),
+	);
+	const floor = Math.max(minSide / Math.min(width, height), Math.sqrt(minPixels / area));
+	// Reaching a minimum never crosses a maximum; padding below covers what scaling leaves short.
+	const scale = floor > 1 ? Math.min(floor, ceiling) : Math.min(1, ceiling);
+	let scaledWidth = Math.min(maxSide, Math.max(1, Math.round(width * scale)));
+	let scaledHeight = Math.min(maxSide, Math.max(1, Math.round(height * scale)));
+	// Rounding both sides up can overshoot the area cap by a sliver; trim the longer side.
+	if (scaledWidth * scaledHeight > maxPixels) {
+		if (scaledWidth >= scaledHeight) scaledWidth = Math.floor(maxPixels / scaledHeight);
+		else scaledHeight = Math.floor(maxPixels / scaledWidth);
+	}
+	// Partial patches count whole, so a size within the patch area can still cover one row or column too
+	// many; trim the longer side to the whole patches the shorter side leaves.
+	if (judgmentImagePatches(scaledWidth, scaledHeight) > maxPatches) {
+		if (scaledWidth >= scaledHeight) {
+			scaledWidth = Math.max(1, patch * Math.floor(maxPatches / Math.ceil(scaledHeight / patch)));
+		} else {
+			scaledHeight = Math.max(1, patch * Math.floor(maxPatches / Math.ceil(scaledWidth / patch)));
+		}
+	}
+
+	let canvasWidth = Math.max(scaledWidth, minSide);
+	let canvasHeight = Math.max(scaledHeight, minSide);
+	if (canvasWidth * canvasHeight < minPixels) {
+		if (canvasWidth >= canvasHeight) canvasHeight = Math.ceil(minPixels / canvasWidth);
+		else canvasWidth = Math.ceil(minPixels / canvasHeight);
+	}
+	const left = (canvasWidth - scaledWidth) >> 1;
+	const top = (canvasHeight - scaledHeight) >> 1;
+
+	const resized = new Bun.Image(input).resize(scaledWidth, scaledHeight);
+	let png: Uint8Array;
+	if (canvasWidth === scaledWidth && canvasHeight === scaledHeight) {
+		png = await resized.png().bytes();
+	} else {
+		const source = await readRgba(resized);
+		if (!source) throw new Error("fitImage: the resized image did not read back as RGBA");
+		png = padRgba(source, canvasWidth, canvasHeight, left, top);
+	}
+
+	let encoded = png;
+	let mimeType = "image/png";
+	for (const quality of FIT_JPEG_QUALITIES) {
+		if (encoded.length <= maxBytes) break;
+		encoded = await new Bun.Image(png).jpeg({ quality }).bytes();
+		mimeType = "image/jpeg";
+	}
+	if (encoded.length > maxBytes) throw new Error(`fitImage: no encoding fits ${maxBytes} bytes`);
+	return {
+		buffer: encoded,
+		mimeType,
+		width: canvasWidth,
+		height: canvasHeight,
+		content: {
+			top: top / canvasHeight,
+			bottom: (top + scaledHeight) / canvasHeight,
+			left: left / canvasWidth,
+			right: (left + scaledWidth) / canvasWidth,
+		},
+	};
+}
+
+/** `source` at (`left`, `top`) on a `width`×`height` canvas filled with its top-left pixel, as PNG. */
+function padRgba(source: RgbaPixels, width: number, height: number, left: number, top: number): Uint8Array {
+	const canvas = new Uint8Array(width * height * 4);
+	// Both views use platform byte order, so the fill keeps the pixel's channel order.
+	new Uint32Array(canvas.buffer).fill(new Uint32Array(source.pixels.slice(0, 4).buffer)[0]);
+	const stride = source.width * 4;
+	for (let y = 0; y < source.height; y++) {
+		canvas.set(source.pixels.subarray(y * stride, (y + 1) * stride), ((top + y) * width + left) * 4);
+	}
+	return encodeRawPng(canvas, width, height, 4);
+}
+
+/**
+ * How to map positions on a padded image to `target`: through `content`, the source's rectangle on it, and
+ * `scale`, the source pixels per target pixel. Shared by {@link formatDimensionNote} and browser screenshots.
+ */
+export function paddedMapping(result: ResizedImage, content: BoxEdges, scale: number, target: string): string {
+	const left = Math.round(content.left * result.width);
+	const top = Math.round(content.top * result.height);
+	const contentWidth = (content.right - content.left) * result.width;
+	const contentHeight = (content.bottom - content.top) * result.height;
+	const xFactor = (result.originalWidth / contentWidth / scale).toFixed(2);
+	const yFactor = (result.originalHeight / contentHeight / scale).toFixed(2);
+	return `Subtract padding offset (${left}, ${top}), then multiply x by ${xFactor} and y by ${yFactor} to map to ${target}.`;
+}
+
+function paddedCoordinateNote(result: ResizedImage, content: BoxEdges, scale: number, target: string): string {
+	return `[Image: original ${result.originalWidth}x${result.originalHeight}, displayed at ${result.width}x${result.height} with padding. ${paddedMapping(result, content, scale, target)}]`;
+}
+
 /**
  * Format a dimension note for resized images.
  * This helps the model understand the coordinate mapping.
@@ -422,36 +792,9 @@ export function formatDimensionNote(result: ResizedImage): string | undefined {
 	if (result.width === result.originalWidth && result.height === result.originalHeight) {
 		return undefined;
 	}
+	if (result.paddedContent) {
+		return paddedCoordinateNote(result, result.paddedContent, 1, "original image coordinates");
+	}
 	const scale = result.originalWidth / result.width;
 	return `[Image: original ${result.originalWidth}x${result.originalHeight}, displayed at ${result.width}x${result.height}. Multiply coordinates by ${scale.toFixed(2)} to map to original image.]`;
-}
-
-/** Format screenshot metadata and coordinate mapping for tool output. */
-export function formatScreenshot(opts: {
-	saveFullRes: boolean;
-	savedMimeType: string;
-	savedByteLength: number;
-	dest: string;
-	resized: ResizedImage;
-}): string[] {
-	const lines = ["Screenshot captured"];
-	if (opts.saveFullRes) {
-		lines.push(
-			`Saved: ${opts.savedMimeType} (${(opts.savedByteLength / 1024).toFixed(2)} KB) to ${shortenPath(opts.dest)}`,
-		);
-		lines.push(
-			`Model: ${opts.resized.mimeType} (${(opts.resized.buffer.length / 1024).toFixed(2)} KB, ${opts.resized.width}x${opts.resized.height})`,
-		);
-	} else {
-		lines.push(`Format: ${opts.resized.mimeType} (${(opts.resized.buffer.length / 1024).toFixed(2)} KB)`);
-		lines.push(`Dimensions: ${opts.resized.width}x${opts.resized.height}`);
-	}
-	if (opts.resized.decodeFailed) {
-		lines.push("Resize: image decoder failed; using original image bytes");
-	}
-	const dimensionNote = formatDimensionNote(opts.resized);
-	if (dimensionNote) {
-		lines.push(dimensionNote);
-	}
-	return lines;
 }

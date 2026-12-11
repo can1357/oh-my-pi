@@ -1,23 +1,24 @@
-/**
- * Contract: `createSettingsAwareStreamFn` layers session provider settings
- * (`providers.openrouterVariant`, `providers.antigravityEndpoint`,
- * `providers.stream*TimeoutSeconds`, `providers.maxInFlightRequests`,
- * `model.loopGuard.*`, `textVerbosity` for Responses-family requests)
- * options win — the same wiring the main agent and the advisor agent share so
- * OpenRouter sticky-routing / response caching behaves the same on advisor turns
- * (can1357/oh-my-pi#3639).
- */
 import { describe, expect, it } from "bun:test";
 import type { StreamFn } from "@oh-my-pi/pi-agent-core";
 import { type Context, type Model, type SimpleStreamOptions, streamSimple } from "@oh-my-pi/pi-ai";
-import { configureProviderStoreResponses } from "@oh-my-pi/pi-ai/providers/openai-responses";
+import { configureProviderStoreResponses } from "@oh-my-pi/pi-ai/providers/openai-responses-state";
 import type { FetchImpl } from "@oh-my-pi/pi-ai/types";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { bindEffects } from "@oh-my-pi/pi-coding-agent/config/registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { cfgProvidersMuseCodeStoreResponses } from "@oh-my-pi/pi-coding-agent/session/settings";
-import { createSettingsAwareStreamFn } from "@oh-my-pi/pi-coding-agent/session/settings-stream-fn";
+import {
+	createSettingsAwareStreamFn,
+	resolveWebsocketPreference,
+} from "@oh-my-pi/pi-coding-agent/session/settings-stream-fn";
+
+/** Settings whose global (persisted) layer holds `storeResponses`; a runtime override would outrank the env var. */
+function persistedStore(value: boolean | undefined): Settings {
+	const settings = Settings.isolated();
+	if (value !== undefined) cfgProvidersMuseCodeStoreResponses.set(settings, value);
+	return settings;
+}
 
 function captureBase(): { fn: StreamFn; calls: Array<{ options?: SimpleStreamOptions }> } {
 	const calls: Array<{ options?: SimpleStreamOptions }> = [];
@@ -33,149 +34,145 @@ const stubCodexModel = { api: "openai-codex-responses" } as unknown as Model;
 const stubResponsesModel = { api: "openai-responses" } as unknown as Model;
 const stubContext = { messages: [], tools: [], systemPrompt: [] } as unknown as Context;
 
+function captureOptions(initial: Readonly<Record<string, unknown>> = {}, disableServerSideFallback = false) {
+	const { fn, calls } = captureBase();
+	const wrapped = createSettingsAwareStreamFn(Settings.isolated(initial), fn, { disableServerSideFallback });
+	return (options?: SimpleStreamOptions, model = stubModel, context = stubContext) => {
+		wrapped(model, context, options);
+		return calls.at(-1)?.options;
+	};
+}
+
+/** Base64 PNG whose IHDR declares `width`x`height`; the pixel data is irrelevant to sizing. */
+function pngWithSize(width: number, height: number): string {
+	const bytes = Buffer.alloc(64);
+	Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).copy(bytes, 0);
+	bytes.writeUInt32BE(13, 8);
+	bytes.write("IHDR", 12, "ascii");
+	bytes.writeUInt32BE(width, 16);
+	bytes.writeUInt32BE(height, 20);
+	bytes[24] = 8;
+	bytes[25] = 6;
+	return bytes.toString("base64");
+}
+
+/** A rebuilt history holding one `producer` turn whose native payload replays 5,000 reasoning tokens. */
+function replayedReasoningContext(producer: Model): Context {
+	const reasoningItem = { type: "reasoning", id: "rs_1", summary: [], encrypted_content: "e".repeat(16_000) };
+	return {
+		messages: [
+			// A rewrite marker newer than the turn makes its usage stale, so every
+			// request is counted locally (a rebuilt history).
+			{ role: "user", content: "summary", historyRewriteAt: 10, timestamp: 10 },
+			{
+				role: "assistant",
+				content: [{ type: "text", text: "Done." }],
+				api: producer.api,
+				provider: producer.provider,
+				model: producer.id,
+				providerPayload: {
+					type: "openaiResponsesHistory",
+					provider: producer.provider,
+					dt: true,
+					items: [
+						reasoningItem,
+						{ type: "message", role: "assistant", content: [{ type: "output_text", text: "Done." }] },
+					],
+				},
+				usage: {
+					input: 9_000,
+					output: 6_000,
+					cacheRead: 0,
+					cacheWrite: 0,
+					totalTokens: 15_000,
+					reasoningTokens: 5_000,
+					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+				},
+				stopReason: "stop",
+				timestamp: 1,
+			},
+		],
+	} as unknown as Context;
+}
+
 describe("createSettingsAwareStreamFn", () => {
-	it("applies provider settings to the forwarded options when caller omits them", () => {
-		const settings = Settings.isolated({
+	it("keeps the WebSocket setting exclusive to Codex", () => {
+		for (const setting of ["auto", "on", "off"] as const) {
+			const settings = Settings.isolated({ "providers.openaiWebsockets": setting });
+			expect(resolveWebsocketPreference(settings, stubCodexModel)).toBe(
+				setting === "on" ? true : setting === "off" ? false : undefined,
+			);
+			for (const api of ["openrouter", "anthropic-messages"] as const) {
+				expect(resolveWebsocketPreference(settings, { api } as Model)).toBeUndefined();
+			}
+			expect(resolveWebsocketPreference(settings, stubResponsesModel)).toBe(false);
+			expect(resolveWebsocketPreference(settings, undefined)).toBeUndefined();
+		}
+	});
+
+	it("treats standard Responses settings, model and request false as independent vetoes", () => {
+		const enabled = Settings.isolated({ "providers.openaiResponsesWebsockets": true });
+		const disabled = Settings.isolated({ "providers.openaiResponsesWebsockets": false });
+		expect(resolveWebsocketPreference(disabled, { ...stubResponsesModel, preferWebsockets: true }, true)).toBe(false);
+		expect(resolveWebsocketPreference(enabled, { ...stubResponsesModel, preferWebsockets: false }, true)).toBe(false);
+		expect(resolveWebsocketPreference(enabled, { ...stubResponsesModel, preferWebsockets: true }, false)).toBe(false);
+		expect(resolveWebsocketPreference(enabled, stubResponsesModel)).toBe(true);
+	});
+
+	it("adds session transport defaults and merges caller overrides", () => {
+		const send = captureOptions({
 			"providers.openrouterVariant": "floor",
-			"providers.antigravityEndpoint": "sandbox",
 			"providers.maxInFlightRequests": { openrouter: 4 },
 			"model.loopGuard.enabled": true,
 			"model.loopGuard.checkAssistantContent": true,
-		});
-		const { fn: base, calls } = captureBase();
-		const wrapped = createSettingsAwareStreamFn(settings, base);
-
-		wrapped(stubModel, stubContext, { apiKey: "k" });
-
-		const options = calls[0]?.options;
-		expect(options?.openrouterVariant).toBe("floor");
-		expect(options?.antigravityEndpointMode).toBe("sandbox");
-		expect(options?.maxInFlightRequests).toEqual({ openrouter: 4 });
-		expect(options?.loopGuard).toEqual({ enabled: true, checkAssistantContent: true });
-		// caller's own option is preserved
-		expect(options?.apiKey).toBe("k");
-	});
-
-	it("forwards configured hidden thinking summaries", () => {
-		const settings = Settings.isolated({ omitThinking: true });
-		const { fn: base, calls } = captureBase();
-		const wrapped = createSettingsAwareStreamFn(settings, base);
-
-		wrapped(stubModel, stubContext, undefined);
-
-		expect(calls[0]?.options?.hideThinkingSummary).toBe(true);
-	});
-
-	it("applies Codex text verbosity only when settings or caller options configure it", () => {
-		const unconfiguredSettings = Settings.isolated({});
-		const { fn: unconfiguredBase, calls: unconfiguredCalls } = captureBase();
-		const unconfiguredWrapped = createSettingsAwareStreamFn(unconfiguredSettings, unconfiguredBase);
-
-		unconfiguredWrapped(stubCodexModel, stubContext, undefined);
-		unconfiguredWrapped(stubCodexModel, stubContext, { textVerbosity: "medium" });
-
-		expect(unconfiguredCalls[0]?.options?.textVerbosity).toBeUndefined();
-		expect(unconfiguredCalls[1]?.options?.textVerbosity).toBe("medium");
-
-		const settings = Settings.isolated({ textVerbosity: "low" });
-		const { fn: base, calls } = captureBase();
-		const wrapped = createSettingsAwareStreamFn(settings, base);
-
-		wrapped(stubCodexModel, stubContext, undefined);
-		wrapped(stubResponsesModel, stubContext, undefined);
-		wrapped(stubResponsesModel, stubContext, { textVerbosity: "medium" });
-
-		expect(calls[0]?.options?.textVerbosity).toBe("low");
-		expect(calls[1]?.options?.textVerbosity).toBe("low");
-		expect(calls[2]?.options?.textVerbosity).toBe("medium");
-	});
-
-	it("forwards configured stream watchdog budgets while preserving caller overrides", () => {
-		const settings = Settings.isolated({
 			"providers.streamFirstEventTimeoutSeconds": 600,
 			"providers.streamIdleTimeoutSeconds": 300,
+			"retry.maxDelayMs": 300_000,
+			"providers.cacheRetention": "long",
+			omitThinking: true,
 		});
-		const { fn: base, calls } = captureBase();
-		const wrapped = createSettingsAwareStreamFn(settings, base);
-
-		wrapped(stubModel, stubContext, undefined);
-		wrapped(stubModel, stubContext, {
-			streamFirstEventTimeoutMs: 15_000,
-			streamIdleTimeoutMs: 10_000,
+		expect(send({ apiKey: "k" })).toMatchObject({
+			apiKey: "k",
+			openrouterVariant: "floor",
+			maxInFlightRequests: { openrouter: 4 },
+			loopGuard: { enabled: true, checkAssistantContent: true },
+			streamFirstEventTimeoutMs: 600_000,
+			streamIdleTimeoutMs: 300_000,
+			maxRetryDelayMs: 300_000,
+			cacheRetention: "long",
+			hideThinkingSummary: true,
 		});
-
-		expect(calls[0]?.options?.streamFirstEventTimeoutMs).toBe(600_000);
-		expect(calls[0]?.options?.streamIdleTimeoutMs).toBe(300_000);
-		expect(calls[1]?.options?.streamFirstEventTimeoutMs).toBe(15_000);
-		expect(calls[1]?.options?.streamIdleTimeoutMs).toBe(10_000);
-	});
-
-	it("forwards retry.maxDelayMs while preserving caller overrides", () => {
-		const settings = Settings.isolated({ "retry.maxDelayMs": 300_000 });
-		const { fn: base, calls } = captureBase();
-		const wrapped = createSettingsAwareStreamFn(settings, base);
-
-		wrapped(stubModel, stubContext, undefined);
-		wrapped(stubModel, stubContext, { maxRetryDelayMs: 5_000 });
-
-		expect(calls[0]?.options?.maxRetryDelayMs).toBe(300_000);
-		expect(calls[1]?.options?.maxRetryDelayMs).toBe(5_000);
-	});
-
-	it("treats the default openrouterVariant as absent so the base call carries no variant", () => {
-		const settings = Settings.isolated({ "providers.openrouterVariant": "default" });
-		const { fn: base, calls } = captureBase();
-		const wrapped = createSettingsAwareStreamFn(settings, base);
-
-		wrapped(stubModel, stubContext, undefined);
-
-		expect(calls[0]?.options?.openrouterVariant).toBeUndefined();
-	});
-
-	it("forwards configured cache retention, leaves auto unset, and lets callers override", () => {
-		const auto = captureBase();
-		createSettingsAwareStreamFn(Settings.isolated({}), auto.fn)(stubModel, stubContext, undefined);
-		// auto must stay unset so provider defaults and PI_CACHE_RETENTION apply
-		expect(auto.calls[0]?.options?.cacheRetention).toBeUndefined();
-
-		const long = captureBase();
-		const settings = Settings.isolated({ "providers.cacheRetention": "long" });
-		const wrapped = createSettingsAwareStreamFn(settings, long.fn);
-		wrapped(stubModel, stubContext, undefined);
-		expect(long.calls[0]?.options?.cacheRetention).toBe("long");
-
-		wrapped(stubModel, stubContext, { cacheRetention: "none" });
-		expect(long.calls[1]?.options?.cacheRetention).toBe("none");
-	});
-
-	it("lets caller-supplied options override the session settings", () => {
-		const settings = Settings.isolated({
-			"providers.openrouterVariant": "floor",
-			"providers.antigravityEndpoint": "sandbox",
-			"providers.maxInFlightRequests": { openrouter: 4 },
-			"model.loopGuard.enabled": true,
-		});
-		const { fn: base, calls } = captureBase();
-		const wrapped = createSettingsAwareStreamFn(settings, base);
-
-		wrapped(stubModel, stubContext, {
+		const overrides: SimpleStreamOptions = {
 			openrouterVariant: "nitro",
-			antigravityEndpointMode: "production",
 			maxInFlightRequests: { openrouter: 1 },
 			loopGuard: { enabled: false },
+			streamFirstEventTimeoutMs: 15_000,
+			streamIdleTimeoutMs: 10_000,
+			maxRetryDelayMs: 5_000,
+			cacheRetention: "none",
 			hideThinkingSummary: false,
+		};
+		expect(send(overrides)).toMatchObject({
+			...overrides,
+			loopGuard: { enabled: false, checkAssistantContent: true },
 		});
-
-		const options = calls[0]?.options;
-		expect(options?.openrouterVariant).toBe("nitro");
-		expect(options?.antigravityEndpointMode).toBe("production");
-		expect(options?.maxInFlightRequests).toEqual({ openrouter: 1 });
-		// Loop guard merges per-field: caller wins on `enabled`, settings fill
-		// the rest (the inline closure the main agent used has the same shape).
-		expect(options?.loopGuard?.enabled).toBe(false);
-		expect(options?.loopGuard?.checkAssistantContent).toBe(true);
-		expect(options?.hideThinkingSummary).toBe(false);
 	});
+
+	it("leaves automatic cache retention and routing to the provider", () => {
+		const options = captureOptions({ "providers.openrouterVariant": "default" })();
+		expect(options?.openrouterVariant).toBeUndefined();
+		expect(options?.cacheRetention).toBeUndefined();
+	});
+
+	it.each([stubCodexModel, stubResponsesModel])(
+		"sets text verbosity for $api with caller and session precedence",
+		model => {
+			expect(captureOptions()(undefined, model)?.textVerbosity).toBe("low");
+			const send = captureOptions({ textVerbosity: "medium" });
+			expect(send(undefined, model)?.textVerbosity).toBe("medium");
+			expect(send({ textVerbosity: "high" }, model)?.textVerbosity).toBe("high");
+		},
+	);
 
 	it("lowers the output cap so prompt plus output fits the model's context window", () => {
 		// The reported DeepSeek /btw 400: a 666k-token prompt plus the model's
@@ -202,92 +199,114 @@ describe("createSettingsAwareStreamFn", () => {
 		expect(calls[1]?.options?.maxTokens).toBeUndefined();
 	});
 
-	describe("providers.anthropic.serverSideFallback (opt-in)", () => {
-		const stubFableModel = {
-			api: "anthropic-messages",
-			provider: "anthropic",
-			id: "claude-fable-5",
-		} as unknown as Model;
-		const stubOpusModel = {
-			api: "anthropic-messages",
-			provider: "anthropic",
-			id: "claude-opus-4-8",
-		} as unknown as Model;
-		const stubFable51Model = {
-			api: "anthropic-messages",
-			provider: "anthropic",
-			id: "claude-fable-5-1",
-		} as unknown as Model;
-		const stubMythosModel = {
-			api: "anthropic-messages",
-			provider: "anthropic",
-			id: "claude-mythos-5-1",
-		} as unknown as Model;
-		const stubBedrockFableModel = {
-			api: "bedrock-converse-stream",
-			provider: "amazon-bedrock",
-			id: "anthropic.claude-fable-5-1",
-		} as unknown as Model;
+	it("fits the output cap at the called model's prices, not an earlier model's", () => {
+		// Gemini bills any image a flat 1,120 tokens; GPT-6.1 bills this one 4,763.
+		const gemini = getBundledModel("google", "gemini-3-pro-preview") as Model;
+		const codex: Model = { ...getBundledModel("openai-codex", "gpt-6.1-sol"), contextWindow: 10_000 };
+		const image = { type: "image", data: pngWithSize(2000, 2000), mimeType: "image/png", detail: "original" };
+		const context = { messages: [{ role: "user", content: [image], timestamp: 0 }] } as unknown as Context;
+		const { fn: base, calls } = captureBase();
+		const wrapped = createSettingsAwareStreamFn(Settings.isolated({}), base);
+		const fresh = captureBase();
 
-		it("stays off by default: no fallbacks injected on any model", () => {
-			const settings = Settings.isolated({});
-			const { fn: base, calls } = captureBase();
-			const wrapped = createSettingsAwareStreamFn(settings, base);
+		wrapped(gemini, stubContext, { maxTokens: 8_000 });
+		wrapped(codex, context, { maxTokens: 8_000 });
+		createSettingsAwareStreamFn(Settings.isolated({}), fresh.fn)(codex, context, { maxTokens: 8_000 });
 
-			wrapped(stubFableModel, stubContext, { apiKey: "k" });
+		const fitted = calls[1]?.options?.maxTokens ?? Number.POSITIVE_INFINITY;
+		expect(fitted).toBe(fresh.calls[0]?.options?.maxTokens ?? Number.NaN);
+		expect(4_763 + fitted).toBeLessThanOrEqual(10_000);
+	});
 
-			expect(calls[0]?.options?.fallbacks).toBeUndefined();
-		});
+	it("recounts replayed reasoning for a model it does not replay to", () => {
+		// Same encoding, different Responses reader: only the producing model
+		// replays the turn's 5,000 reasoning tokens.
+		const sol: Model = { ...getBundledModel("openai-codex", "gpt-6.1-sol"), contextWindow: 10_000, maxTokens: 9_000 };
+		const other: Model = { ...getBundledModel("openai-codex", "gpt-6-sol"), contextWindow: 10_000, maxTokens: 9_000 };
+		const context = replayedReasoningContext(sol);
+		const { fn: base, calls } = captureBase();
+		const wrapped = createSettingsAwareStreamFn(Settings.isolated({}), base);
 
-		// Targets must be in the model's `allowed_fallback_models`; Fable 5 / 5.1
-		// publish ["claude-opus-4-8", "claude-opus-5"] and reject claude-opus-5-5
-		// with a 400 (#13059).
-		it.each([
-			["Fable 5", stubFableModel],
-			["Fable 5.1", stubFable51Model],
-			["Mythos 5.1", stubMythosModel],
-		])("injects an allowed Opus 5 fallback for %s when the setting is on", (_label, model) => {
-			const settings = Settings.isolated({ "providers.anthropic.serverSideFallback": true });
-			const { fn: base, calls } = captureBase();
-			const wrapped = createSettingsAwareStreamFn(settings, base);
+		wrapped(sol, context, { apiKey: "k" });
+		wrapped(other, context, { apiKey: "k" });
 
-			wrapped(model, stubContext, { apiKey: "k" });
+		// The producing model's prompt carries the reasoning, so its cap is fitted.
+		expect(calls[0]?.options?.maxTokens).toBeLessThan(9_000);
+		// The other model's prompt is a few tokens, so it keeps the transport default.
+		expect(calls[1]?.options?.maxTokens).toBeUndefined();
+	});
 
-			expect(calls[0]?.options?.fallbacks).toEqual([{ model: "claude-opus-5" }]);
-		});
+	it("does not fit the output cap over reasoning a cold Responses session leaves out", () => {
+		const copilot: Model = {
+			...getBundledModel("github-copilot", "gpt-5.2"),
+			contextWindow: 10_000,
+			maxTokens: 9_000,
+		};
+		const context = replayedReasoningContext(copilot);
+		const { fn: base, calls } = captureBase();
+		const wrapped = createSettingsAwareStreamFn(Settings.isolated({}), base);
 
-		it("does NOT inject fallbacks for Fable off first-party Anthropic even when the setting is on", () => {
-			const settings = Settings.isolated({ "providers.anthropic.serverSideFallback": true });
-			const { fn: base, calls } = captureBase();
-			const wrapped = createSettingsAwareStreamFn(settings, base);
+		// Fresh session state on a connection-bound host: the first request rebuilds
+		// the turn from its text, so its prompt is a few tokens.
+		wrapped(copilot, context, { apiKey: "k", providerSessionState: new Map() });
+		// Without session state the request replays the reasoning.
+		wrapped(copilot, context, { apiKey: "k" });
 
-			wrapped(stubBedrockFableModel, stubContext, { apiKey: "k" });
+		expect(calls[0]?.options?.maxTokens).toBeUndefined();
+		expect(calls[1]?.options?.maxTokens).toBeLessThan(9_000);
+	});
 
-			expect(calls[0]?.options?.fallbacks).toBeUndefined();
-		});
+	it("fits a cold request that may wait for a provider slot as replaying", () => {
+		const copilot: Model = {
+			...getBundledModel("github-copilot", "gpt-5.2"),
+			contextWindow: 10_000,
+			maxTokens: 9_000,
+		};
+		const context = replayedReasoningContext(copilot);
+		const { fn: base, calls } = captureBase();
+		const queued = createSettingsAwareStreamFn(
+			Settings.isolated({ "providers.maxInFlightRequests": { "github-copilot": 1 } }),
+			base,
+		);
 
-		it("does NOT inject fallbacks on non-Fable/Mythos Anthropic models even when the setting is on", () => {
-			const settings = Settings.isolated({ "providers.anthropic.serverSideFallback": true });
-			const { fn: base, calls } = captureBase();
-			const wrapped = createSettingsAwareStreamFn(settings, base);
+		// The request is built when it gets a slot, after a concurrent response may
+		// have warmed the session, so the cap leaves room for the replayed reasoning.
+		queued(copilot, context, { apiKey: "k", providerSessionState: new Map() });
+		// Control: a limit on another provider does not hold this request back.
+		const elsewhere = createSettingsAwareStreamFn(
+			Settings.isolated({ "providers.maxInFlightRequests": { openrouter: 1 } }),
+			base,
+		);
+		elsewhere(copilot, context, { apiKey: "k", providerSessionState: new Map() });
+		// Explicit transport preference cannot change native-history accounting.
+		queued(copilot, context, { apiKey: "k", providerSessionState: new Map(), preferWebsockets: true });
 
-			wrapped(stubOpusModel, stubContext, { apiKey: "k" });
+		expect(calls[0]?.options?.maxTokens).toBeLessThan(9_000);
+		expect(calls[1]?.options?.maxTokens).toBeUndefined();
+		expect(calls[2]?.options?.maxTokens).toBeLessThan(9_000);
+	});
 
-			expect(calls[0]?.options?.fallbacks).toBeUndefined();
-		});
-
-		it("caller-supplied fallbacks always win over the settings default", () => {
-			const settings = Settings.isolated({ "providers.anthropic.serverSideFallback": true });
-			const { fn: base, calls } = captureBase();
-			const wrapped = createSettingsAwareStreamFn(settings, base);
-
-			wrapped(stubFableModel, stubContext, {
-				apiKey: "k",
-				fallbacks: [{ model: "claude-sonnet-5" }],
-			});
-
-			expect(calls[0]?.options?.fallbacks).toEqual([{ model: "claude-sonnet-5" }]);
-		});
+	// #13059: fallback targets must be among the model's allowed_fallback_models.
+	it.each([
+		["claude-fable-5", true, false, undefined, "claude-opus-5"],
+		["claude-fable-5-1", true, false, undefined, "claude-opus-5"],
+		["claude-mythos-5-1", true, false, undefined, "claude-opus-5"],
+		["claude-opus-4-8", true, false, undefined, undefined],
+		["anthropic.claude-fable-5-1", true, false, undefined, undefined],
+		["claude-fable-5", false, false, undefined, undefined],
+		["claude-fable-5", true, true, undefined, undefined],
+		["claude-fable-5", true, false, "claude-sonnet-5", "claude-sonnet-5"],
+		["claude-fable-5", true, true, "claude-sonnet-5", undefined],
+	] as const)("fallback: %s, enabled=%p, worker=%p, caller=%p", (id, enabled, disabled, caller, expected) => {
+		const bedrock = id.startsWith("anthropic.");
+		const model = {
+			id,
+			api: bedrock ? "bedrock-converse-stream" : "anthropic-messages",
+			provider: bedrock ? "amazon-bedrock" : "anthropic",
+		} as Model;
+		const send = captureOptions(enabled ? { "providers.anthropic.serverSideFallback": true } : {}, disabled);
+		const options = send({ apiKey: "k", ...(caller ? { fallbacks: [{ model: caller }] } : {}) }, model);
+		expect(options?.fallbacks).toEqual(expected ? [{ model: expected }] : undefined);
 	});
 
 	describe("providers.muse-code.storeResponses (opt-in)", () => {
@@ -354,16 +373,11 @@ describe("createSettingsAwareStreamFn", () => {
 		};
 
 		it.each([
-			["stays off by default", {}, undefined, false],
-			["stores when the setting is on", { "providers.muse-code.storeResponses": true }, undefined, true],
-			[
-				"lets PI_MUSE_STORE_RESPONSES=1 override the setting",
-				{ "providers.muse-code.storeResponses": false },
-				"1",
-				true,
-			],
-		] as const)("%s", async (_label, values, env, expected) => {
-			expect(await wireStore(env, viaSession(Settings.isolated(values), museModel))).toBe(expected);
+			["stays off by default", undefined, undefined, false],
+			["stores when the setting is on", true, undefined, true],
+			["lets PI_MUSE_STORE_RESPONSES=1 override the setting", false, "1", true],
+		] as const)("%s", async (_label, stored, env, expected) => {
+			expect(await wireStore(env, viaSession(persistedStore(stored), museModel))).toBe(expected);
 		});
 
 		it("does not opt other storing hosts into retention", async () => {
@@ -386,6 +400,57 @@ describe("createSettingsAwareStreamFn", () => {
 			} finally {
 				release();
 				configureProviderStoreResponses(undefined);
+			}
+		});
+	});
+
+	describe("providers.openai-codex.daybreak", () => {
+		// Unique: rejection drops are process-wide per (account, model), and other suites reject theirs.
+		const accountId = "acct-daybreak-settings-stream-fn";
+		const bundled = getBundledModel("openai-codex", "gpt-6-sol");
+		if (!bundled) throw new Error("Expected bundled openai-codex model");
+		const codexModel = {
+			...bundled,
+			preferWebsockets: false,
+			accountAccess: { [accountId]: { cyberPrograms: ["standard", "daybreak_blue"] } },
+		} as Model;
+		const payload = Buffer.from(
+			JSON.stringify({ "https://api.openai.com/auth": { chatgpt_account_id: accountId } }),
+		).toBase64();
+		const completedSse = `data: ${JSON.stringify({
+			type: "response.completed",
+			response: { status: "completed", usage: { input_tokens: 1, output_tokens: 1, total_tokens: 2 } },
+		})}\n\n`;
+
+		/** Run one turn through `settings`' stream fn; return the wire `access_programs`. */
+		async function wireAccessPrograms(settings: Settings): Promise<unknown> {
+			const sent: unknown[] = [];
+			const fetch = (async (_url: unknown, init?: RequestInit) => {
+				const body = init?.body;
+				const text =
+					body instanceof Uint8Array ? new TextDecoder().decode(Bun.zstdDecompressSync(body)) : String(body);
+				sent.push((JSON.parse(text) as Record<string, unknown>).access_programs);
+				return new Response(completedSse, { headers: { "content-type": "text/event-stream" } });
+			}) as FetchImpl;
+			const stream = await createSettingsAwareStreamFn(settings)(
+				codexModel,
+				{ messages: [{ role: "user", content: "hi", timestamp: 0 }] },
+				{ apiKey: `aaa.${payload}.bbb`, fetch },
+			);
+			await stream.result();
+			return sent[0];
+		}
+
+		it("keeps a session's opt-out when another session drives the process default", async () => {
+			const optedOut = Settings.isolated({ "providers.openai-codex.daybreak": false });
+			const other = Settings.isolated();
+			// The newest session binds effects, so the process-wide default is on.
+			const release = bindEffects(other);
+			try {
+				expect(await wireAccessPrograms(optedOut)).toBeUndefined();
+				expect(await wireAccessPrograms(other)).toEqual({ cyber: "daybreak_blue" });
+			} finally {
+				release();
 			}
 		});
 	});

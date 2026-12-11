@@ -1,12 +1,14 @@
-import { transcriptEntryMessage } from "@oh-my-pi/pi-tui/chat/transcript-entry";
-import { type CopyPickSource, CopySelectorComponent } from "@oh-my-pi/pi-tui/overlays/copy-selector";
-import { assistantText } from "@oh-my-pi/pi-tui/overlays/copy-targets";
+import { transcriptEntryMessage } from "../../../../session/transcript/transcript-entry";
+import { jsx } from "@oh-my-pi/pi-tui";
+import { CopySelector } from "../../../../ui/overlays/pickers/copy-selector";
+import { openPath } from "../../../../utils/open";
+import { type CopyPickSource } from "../../../../modes/view-model/overlays/copy-selector";
 import type { CustomCommandContext } from "../../../../extensibility/custom-commands/types";
 import { isTranscriptEntry } from "../../../../session/session-context";
-import type { SessionEntry } from "../../../../session/session-entries";
-import type { TextReviewSource } from "@oh-my-pi/pi-tui/overlays/annotation-types";
+import type { TextReviewSource } from "./annotation-types";
+import { latestAssistantEntry, latestAssistantTextReviewSource } from "./direct-source";
 
-export type AnnotationSourceKind = "code-review" | "last" | "session" | "file" | "prompt";
+export type AnnotationSourceKind = "code-review" | "last" | "session" | "file" | "prompt" | "draft";
 
 export const ANNOTATION_SOURCE_CHOICES = [
 	{
@@ -34,6 +36,11 @@ export const ANNOTATION_SOURCE_CHOICES = [
 		label: "Text prompt",
 		description: "Enter text directly for annotation",
 	},
+	{
+		kind: "draft",
+		label: "Saved draft",
+		description: "Resume notes kept when an annotation was closed without sending them",
+	},
 ] as const satisfies ReadonlyArray<{ kind: AnnotationSourceKind; label: string; description: string }>;
 
 export async function selectAnnotationSourceKind(
@@ -50,16 +57,6 @@ export async function selectAnnotationSourceKind(
 export interface SessionPick extends CopyPickSource {
 	content: string;
 	label: string;
-}
-
-function latestAssistantEntry(branch: readonly SessionEntry[]): { id: string; text: string } | undefined {
-	for (let index = branch.length - 1; index >= 0; index--) {
-		const entry = branch[index];
-		if (entry?.type !== "message") continue;
-		const text = assistantText(entry.message);
-		if (text) return { id: entry.id, text };
-	}
-	return undefined;
 }
 
 function sourceKind(selection: SessionPick): TextReviewSource["kind"] {
@@ -91,6 +88,9 @@ function sourceFromSelection(
 		kind,
 		label: selection.label,
 		text: selection.content,
+		...(selection.block?.language !== undefined && (kind === "code" || kind === "command")
+			? { language: selection.block.language }
+			: {}),
 		provenance: isLatestWholeAssistant ? { kind: "latest-assistant", entryId } : { kind: "session", entryId },
 		sessionId: ctx.sessionManager.getSessionId(),
 	};
@@ -102,37 +102,34 @@ export async function selectSessionTextReviewSource(
 	options?: { autoSelect?: "latest-assistant" },
 ): Promise<TextReviewSource | undefined> {
 	const branch = ctx.sessionManager.getBranch();
-	const latest = latestAssistantEntry(branch);
 	if (options?.autoSelect === "latest-assistant") {
-		if (!latest) {
-			ctx.ui.notify("No non-empty assistant reply is available on the active session branch.", "warning");
-			return undefined;
-		}
-		return {
-			id: `message:${latest.id}`,
-			kind: "message",
-			label: "Latest assistant reply",
-			text: latest.text,
-			provenance: { kind: "latest-assistant", entryId: latest.id },
-			sessionId: ctx.sessionManager.getSessionId(),
-		};
+		const source = latestAssistantTextReviewSource(branch, ctx.sessionManager.getSessionId());
+		if (!source) ctx.ui.notify("No non-empty assistant reply is available on the active session branch.", "warning");
+		return source;
 	}
+	const latest = latestAssistantEntry(branch);
 
 	const entries = branch.filter(isTranscriptEntry);
 	if (entries.length === 0) {
 		ctx.ui.notify("No messages to annotate yet.", "warning");
 		return undefined;
 	}
-	const selection = await ctx.ui.custom<SessionPick | undefined>((tui, _theme, _keybindings, done) => {
-		return new CopySelectorComponent(entries, {
-			ui: tui,
-			cwd: ctx.sessionManager.getCwd?.() ?? ctx.cwd,
-			title: "Select message to annotate",
-			actionLabel: "select",
-			requestRender: () => tui.requestRender(),
-			onPick: (content, label, source) => done({ content, label, ...source }),
-			onCancel: () => done(undefined),
-		});
-	});
+	const selection = await ctx.ui.custom<SessionPick | undefined>(
+		(ui, _theme, _keybindings, done) =>
+			jsx(CopySelector, {
+				entries,
+				terminalRows: () => ui.size().rows,
+				title: "Select message to annotate",
+				actionLabel: "select",
+				onPick: (content: string, label: string, source: CopyPickSource) => done({ content, label, ...source }),
+				onOpen: (href: string, label: string) => {
+					done(undefined);
+					openPath(href);
+					ctx.ui.notify(`Opening ${label}: ${href}`, "info");
+				},
+				onCancel: () => done(undefined),
+			}),
+		{ overlay: true, fullscreen: true },
+	);
 	return selection ? sourceFromSelection(ctx, selection, latest?.id) : undefined;
 }

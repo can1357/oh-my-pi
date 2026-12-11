@@ -1,0 +1,133 @@
+%YAML 1.2
+---
+# Stencil's own WGSL (WebGPU Shading Language) grammar: nesting block
+# comments, @attributes, declarations, template lists (`var<storage,
+# read_write>`, `array<vec4f, 4>`), built-in types, calls and suffixed
+# numeric literals. Capitalized names that are not all caps read as types.
+name: WGSL
+file_extensions:
+  - wgsl
+scope: source.wgsl
+
+variables:
+  ident: '[A-Za-z_][A-Za-z0-9_]*'
+  # A `<` opening a template list: right after a name, with a `>` ahead on
+  # the line past only names, numbers, commas and nested lists (so `a < b;`
+  # and `a < b && c > d` stay comparisons).
+  template_open: '(?<=\w)\s*<(?![<=])(?=[\w\s,<>]*>)'
+
+contexts:
+  main:
+    - include: comments
+    - include: attributes
+    - include: declarations
+    - include: keywords
+    - include: types
+    - include: literals
+    - include: calls
+    - include: templates
+    - include: operators
+    - include: punctuation
+
+  comments:
+    - match: //.*$\n?
+      scope: comment.line.double-slash.wgsl
+    - match: /\*
+      push: block-comment
+
+  block-comment:
+    # Block comments nest in WGSL.
+    - meta_scope: comment.block.wgsl
+    - match: /\*
+      push: block-comment
+    - match: \*/
+      pop: true
+
+  attributes:
+    - match: '@\s*{{ident}}'
+      scope: storage.modifier.attribute.wgsl
+
+  declarations:
+    - match: \b(fn)\s+({{ident}})
+      captures:
+        1: keyword.declaration.function.wgsl
+        2: entity.name.function.wgsl
+    - match: \b(struct)\s+({{ident}})
+      captures:
+        1: keyword.declaration.struct.wgsl
+        2: entity.name.struct.wgsl
+    - match: \b(alias)\s+({{ident}})
+      captures:
+        1: keyword.declaration.type.wgsl
+        2: entity.name.type.wgsl
+
+  keywords:
+    - match: \b(?:if|else|switch|case|default|loop|continuing|for|while|break|continue|return|discard)\b
+      scope: keyword.control.wgsl
+    - match: \b(?:fn|struct|alias|var|let|const|override)\b
+      scope: keyword.declaration.wgsl
+    - match: \b(?:enable|requires|diagnostic|const_assert)\b
+      scope: keyword.other.wgsl
+    - match: \b(?:true|false)\b
+      scope: constant.language.boolean.wgsl
+
+  types:
+    - match: \b(?:bool|f16|f32|i32|u32)\b
+      scope: storage.type.wgsl
+    - match: \b(?:vec[234][fhiu]?|mat[234]x[234][fh]?|array|atomic|ptr|sampler(?:_comparison)?|texture_(?:1d|2d(?:_array)?|3d|cube(?:_array)?|multisampled_2d|external|depth_(?:2d(?:_array)?|cube(?:_array)?|multisampled_2d)|storage_(?:1d|2d(?:_array)?|3d)))\b
+      scope: support.type.wgsl
+    # Struct names by convention (`VertexOutput`, not `MAX_LIGHTS`); not
+    # after a `.`, where they are members.
+    - match: (?<!\.)\b[A-Z][A-Z0-9_]*[a-z][A-Za-z0-9_]*
+      scope: entity.name.type.wgsl
+
+  literals:
+    - match: \b0[xX](?:[0-9a-fA-F]+\.?[0-9a-fA-F]*|\.[0-9a-fA-F]+)(?:[pP][+-]?[0-9]+)?[fhiu]?(?!\w)
+      scope: constant.numeric.hex.wgsl
+    - match: (?<![\w.])(?:[0-9]+\.?[0-9]*|\.[0-9]+)(?:[eE][+-]?[0-9]+)?[fhiu]?(?!\w)
+      scope: constant.numeric.decimal.wgsl
+
+  calls:
+    - match: \bbitcast\b
+      scope: support.function.builtin.wgsl
+    - match: '\b{{ident}}(?=\s*\()'
+      scope: variable.function.wgsl
+
+  templates:
+    - match: '{{template_open}}'
+      scope: punctuation.definition.generic.begin.wgsl
+      push: template
+
+  template:
+    - meta_scope: meta.generic.wgsl
+    - match: '>'
+      scope: punctuation.definition.generic.end.wgsl
+      pop: true
+    # A malformed list ends with its statement instead of leaking past it.
+    - match: (?=[;{}])
+      pop: true
+    - match: \b(?:function|private|workgroup|uniform|storage|handle|read|write|read_write)\b
+      scope: storage.modifier.wgsl
+    - match: \b(?:(?:r|rg|rgba|bgra)(?:8|16|32)(?:unorm|snorm|uint|sint|float)|rgb10a2(?:uint|unorm)|rg11b10ufloat)\b
+      scope: constant.language.texel-format.wgsl
+    - include: main
+
+  operators:
+    - match: '->'
+      scope: punctuation.separator.return-type.wgsl
+    - match: '<<=?|>>=?|&&|\|\||\+\+|--|[-+*/%&|^~!<>=]=?'
+      scope: keyword.operator.wgsl
+
+  punctuation:
+    - match: '\.'
+      scope: punctuation.accessor.dot.wgsl
+    - match: '[{}]'
+      scope: punctuation.section.block.wgsl
+    - match: '[()]'
+      scope: punctuation.section.group.wgsl
+    - match: '[\[\]]'
+      scope: punctuation.section.brackets.wgsl
+    - match: '[,:]'
+      scope: punctuation.separator.wgsl
+    - match: ;
+      scope: punctuation.terminator.wgsl

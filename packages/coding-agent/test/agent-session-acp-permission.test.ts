@@ -1,21 +1,22 @@
 /**
- * Tests for the ACP permission gate in AgentSession.
- *
- * Verifies that tools with a real ACP approval policy (bash/delete/move) are gated behind
- * `ClientBridge.requestPermission`, while regular file-editing tools keep the same no-approval
- * behavior they have in the TUI.
+ * ACP permission gate in AgentSession: tools with a real ACP approval policy (bash/delete/move) are gated
+ * behind `ClientBridge.requestPermission`; regular file-editing tools keep their TUI no-approval behavior.
  */
 import { afterAll, afterEach, beforeAll, expect, it, spyOn } from "bun:test";
 import { type } from "@oh-my-pi/omptype";
-import { Agent, type AgentTool } from "@oh-my-pi/pi-agent-core";
-import { createMockModel, type MockModelOptions } from "@oh-my-pi/pi-ai/providers/mock";
+import { Agent, type AgentTool, type AgentToolContext } from "@oh-my-pi/pi-agent-core";
+import { createMockModel, type MockHandler, type MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { EditTool } from "@oh-my-pi/pi-coding-agent/edit";
+import { callSessionTool } from "@oh-my-pi/pi-coding-agent/eval/js/tool-bridge";
 import type { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
 import { ExtensionToolWrapper } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/wrapper";
+import { createMCPToolName } from "@oh-my-pi/pi-coding-agent/mcp/tool-bridge";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import type {
 	ClientBridge,
 	ClientBridgePermissionOutcome,
@@ -24,22 +25,30 @@ import type {
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
-import { dispatchXdevTool, resolveMountedXdevExecutable, type XdevState } from "@oh-my-pi/pi-coding-agent/tools/xdev";
-import { TempDir } from "@oh-my-pi/pi-utils";
-
-// ---------------------------------------------------------------------------
-// Shared setup
-// ---------------------------------------------------------------------------
+import { ApprovalBroker } from "@oh-my-pi/pi-coding-agent/tools/approval";
+import { BashTool } from "@oh-my-pi/pi-coding-agent/tools/bash";
+import { computerTurnInFlight, registerComputerController } from "@oh-my-pi/pi-coding-agent/tools/computer/supervisor";
+import { EvalTool } from "@oh-my-pi/pi-coding-agent/tools/eval";
+import {
+	dispatchToolCommand,
+	resolveMountedToolCommandExecutable,
+	type ToolCommandState,
+} from "@oh-my-pi/pi-coding-agent/tools/tool-commands";
+import { TempDir, withTimeout } from "@oh-my-pi/pi-utils";
 
 let tempDir: TempDir;
 let session: AgentSession | undefined;
+let callSeq = 0;
+const authStorages: AuthStorage[] = [];
+const openDialogs: Array<PromiseWithResolvers<ClientBridgePermissionOutcome>> = [];
 
-const boundaryCases: Array<[decision: "allow_always" | "reject_always", transition: "new" | "switch"]> = [
-	["allow_always", "new"],
-	["allow_always", "switch"],
-	["reject_always", "new"],
-	["reject_always", "switch"],
-];
+const OLD = "/tmp/old.ts";
+const NEW = "/tmp/new.ts";
+const GONE = "/tmp/gone.ts";
+
+type Decision = "allow_once" | "allow_always" | "reject_once" | "reject_always";
+const selected = (kind: Decision): ClientBridgePermissionOutcome => ({ outcome: "selected", optionId: kind, kind });
+
 /** Fake tool that records execute calls. */
 function makeFakeTool(name: string): AgentTool & { executeCalls: number } {
 	const tool = {
@@ -71,590 +80,683 @@ function makeToolSession(bridge: ClientBridge): ToolSession {
 	} as unknown as ToolSession;
 }
 
-/** Build a minimal ClientBridge whose requestPermission resolves to the given outcome. */
-function makeBridge(outcome: ClientBridgePermissionOutcome): ClientBridge {
+/** Tool session whose eval bridge resolves through the current AgentSession. */
+function evalToolSession(bridge: ClientBridge = makeBridge({ outcome: "cancelled" })): ToolSession {
+	const toolSession = makeToolSession(bridge);
+	toolSession.getToolForEvalBridge = name => session!.getToolForEvalBridge(name);
+	return toolSession;
+}
+
+/** ClientBridge that records every permission request and answers with `outcome`. */
+function makeBridge(
+	outcome: ClientBridgePermissionOutcome = selected("allow_once"),
+): ClientBridge & { requests: ClientBridgePermissionToolCall[] } {
+	const requests: ClientBridgePermissionToolCall[] = [];
 	return {
+		requests,
 		capabilities: { requestPermission: true },
-		async requestPermission(_toolCall, _options, _signal) {
+		async requestPermission(toolCall) {
+			requests.push(toolCall);
 			return outcome;
 		},
 	};
 }
 
-async function createSession(
-	tools: AgentTool[],
-	bridge?: ClientBridge,
-	settingsOverrides: Record<string, unknown> = {},
-	options?: {
-		xdev?: XdevState;
-		builtInToolNames?: string[];
-		persist?: boolean;
-	},
-): Promise<AgentSession> {
-	const model = getBundledModel("anthropic", "claude-sonnet-4-5");
-	if (!model) throw new Error("Expected claude-sonnet-4-5 model to exist");
-
-	const settings = Settings.isolated({ "compaction.enabled": false, ...settingsOverrides });
-	const sessionManager = options?.persist
-		? SessionManager.create(tempDir.path(), `${tempDir.path()}/sessions`)
-		: SessionManager.inMemory(tempDir.path());
-
-	const agent = new Agent({
-		getApiKey: () => "test-key",
-		initialState: {
-			model,
-			systemPrompt: ["Test"],
-			tools,
-			messages: [],
+/** ClientBridge whose permission dialog stays open until the test (or afterEach) answers it. */
+function dialogBridge() {
+	const pending = Promise.withResolvers<ClientBridgePermissionOutcome>();
+	const opened = Promise.withResolvers<void>();
+	openDialogs.push(pending);
+	const bridge: ClientBridge = {
+		capabilities: { requestPermission: true },
+		async requestPermission() {
+			opened.resolve();
+			return await pending.promise;
 		},
-		convertToLlm,
-		streamFn: () => new AssistantMessageEventStream(),
-	});
-
-	const toolRegistry = options?.xdev?.tools ?? new Map<string, AgentTool>();
-	for (const tool of tools) toolRegistry.set(tool.name, tool);
-	const sess = new AgentSession({
-		agent,
-		sessionManager,
-		settings,
-		modelRegistry: {} as never,
-		toolRegistry,
-		xdev: options?.xdev,
-		builtInToolNames: options?.builtInToolNames,
-	});
-
-	if (bridge) sess.setClientBridge(bridge);
-	return sess;
+	};
+	return { bridge, opened: opened.promise };
 }
 
-async function createSessionWithMockModel(
-	tools: AgentTool[],
-	bridge: ClientBridge,
-	responses: NonNullable<MockModelOptions["responses"]>,
-): Promise<AgentSession> {
-	const mock = createMockModel({ responses });
-	const settings = Settings.isolated({ "compaction.enabled": false });
-	const sessionManager = SessionManager.inMemory(tempDir.path());
-	const agent = new Agent({
-		getApiKey: () => "test-key",
-		initialState: {
-			model: mock.model,
-			systemPrompt: ["Test"],
-			tools,
-			messages: [],
+/**
+ * Wrap a tool exactly as an ACP session does: no interactive UI (so the inner
+ * tier gate fails closed) and no event handlers.
+ */
+function wrapWithoutUi(tool: AgentTool): AgentTool {
+	const runner = {
+		hasHandlers: () => false,
+		approvalBroker: new ApprovalBroker({
+			hasHandlers: () => false,
+			emit: async () => {},
+			records: () => SessionManager.inMemory(),
+		}),
+		consumeToolCallEmitted: () => false,
+		hasUI: () => false,
+		hasSessionApproval: () => false,
+		sessionId: "acp-permission-test",
+		runScoped<T>(fn: () => T): T {
+			return fn();
 		},
-		convertToLlm,
-		streamFn: mock.stream,
-	});
+	} as unknown as ExtensionRunner;
+	return new ExtensionToolWrapper(tool, runner) as unknown as AgentTool;
+}
 
-	const sess = new AgentSession({
-		agent,
-		sessionManager,
-		settings,
-		modelRegistry: { getApiKey: () => "test-key" } as never,
-		toolRegistry: new Map(tools.map(t => [t.name, t])),
+interface SessionOptions {
+	bridge?: ClientBridge;
+	settings?: Record<string, unknown>;
+	toolCommands?: ToolCommandState;
+	builtInToolNames?: string[];
+	persist?: boolean;
+	/** Drive the agent with a scripted mock model instead of a silent bundled one. */
+	responses?: MockHandler[];
+	getApiKey?: () => Promise<string> | string;
+	/** Run tool calls under a ctx carrying this steering signal, the path the production loop wires. */
+	loopSteeringSignal?: AbortSignal;
+	extensionRunner?: ExtensionRunner;
+}
+
+async function createSession(tools: AgentTool[], options: SessionOptions = {}): Promise<AgentSession> {
+	const mock = options.responses && createMockModel({ responses: options.responses });
+	const model = mock?.model ?? getBundledModel("anthropic", "claude-sonnet-4-5");
+	if (!model) throw new Error("Expected claude-sonnet-4-5 model to exist");
+	const getApiKey = options.getApiKey ?? (() => "test-key");
+	const steeringSignal = options.loopSteeringSignal;
+	const agent = new Agent({
+		getApiKey,
+		...(steeringSignal ? { getToolContext: (() => ({ toolCall: { steeringSignal } }) as never) as never } : {}),
+		initialState: { model, systemPrompt: ["Test"], tools, messages: [] },
+		convertToLlm,
+		streamFn: mock?.stream ?? (() => new AssistantMessageEventStream()),
 	});
-	sess.setClientBridge(bridge);
-	return sess;
+	const toolRegistry = options.toolCommands?.tools ?? new Map<string, AgentTool>();
+	for (const tool of tools) toolRegistry.set(tool.name, tool);
+	const authStorage = await AuthStorage.create(":memory:");
+	authStorages.push(authStorage);
+	session = new AgentSession({
+		agent,
+		sessionManager: options.persist
+			? SessionManager.create(tempDir.path(), `${tempDir.path()}/sessions`)
+			: SessionManager.inMemory(tempDir.path()),
+		settings: Settings.isolated({ "compaction.enabled": false, ...options.settings }),
+		modelRegistry: mock ? ({ getApiKey } as never) : new ModelRegistry(authStorage, tempDir.join("models.yml")),
+		toolRegistry,
+		toolCommands: options.toolCommands,
+		builtInToolNames: options.builtInToolNames,
+		extensionRunner: options.extensionRunner,
+	});
+	if (options.bridge) session.setClientBridge(options.bridge);
+	return session;
+}
+
+/** Session with every given tool active behind the bridge's permission gate. */
+async function gate(tools: AgentTool[], bridge: ClientBridge, settings: Record<string, unknown> = {}) {
+	await createSession(tools, { bridge, settings });
+	await session!.setActiveToolsByName(tools.map(tool => tool.name));
+}
+
+/** Execute the session's wrapped (gated) tool by name. */
+function run(
+	name: string,
+	input: Record<string, unknown>,
+	opts: { id?: string; ctx?: AgentToolContext; signal?: AbortSignal } = {},
+) {
+	const tool = session!.agent.state.tools.find(t => t.name === name);
+	if (!tool) throw new Error(`Missing wrapped ${name} tool`);
+	return tool.execute(opts.id ?? `call-${++callSeq}`, input, opts.signal, undefined, opts.ctx);
+}
+
+const toolCallResponse = (id: string, name: string, args: Record<string, unknown>): MockResponse => ({
+	content: [{ type: "toolCall", id, name, arguments: args }],
+});
+const deleteResponse = toolCallResponse("call-delete-1", "delete", { path: GONE });
+
+/** Model response that holds until released. */
+function heldResponse(response: MockResponse) {
+	const started = Promise.withResolvers<void>();
+	const release = Promise.withResolvers<void>();
+	const handler: MockHandler = async () => {
+		started.resolve();
+		await release.promise;
+		return response;
+	};
+	return { handler, started: started.promise, release: () => release.resolve() };
+}
+
+/** Proving a promise has NOT settled has no signal to await; a short real wait is the only probe. */
+function settlesWithin(promise: Promise<unknown>, ms: number): Promise<boolean> {
+	return Promise.race([promise.catch(() => {}).then(() => true), Bun.sleep(ms).then(() => false)]);
+}
+
+function commandState(tools: AgentTool[], isActive: (name: string) => boolean, builtIn: string[] = []) {
+	const state: ToolCommandState = {
+		tools: new Map(tools.map(tool => [tool.name, tool])),
+		mountedNames: new Set(),
+		builtInNames: new Set(builtIn),
+		isActive,
+	};
+	return state;
+}
+
+function messageIndex(role: "user" | "assistant", needle: string): number {
+	return session!.agent.state.messages.findIndex(
+		message => message.role === role && JSON.stringify(message.content).includes(needle),
+	);
 }
 
 beforeAll(() => {
-	tempDir = TempDir.createSync("@pi-acp-permission-test-");
+	tempDir = TempDir.createSync("pi-acp-permission-test-");
 });
 
 afterEach(async () => {
+	for (const dialog of openDialogs) dialog.resolve({ outcome: "cancelled" });
+	openDialogs.length = 0;
 	await session?.dispose();
 	session = undefined;
+	for (const authStorage of authStorages) authStorage.close();
+	authStorages.length = 0;
 });
 
 afterAll(async () => {
 	await tempDir.remove();
 });
 
-it("eval bridge dispatch uses the same ACP gate as a direct tool call", async () => {
-	const bashTool = makeFakeTool("bash");
-	const bridge = makeBridge({ outcome: "selected", optionId: "allow_once", kind: "allow_once" });
-	const permissionSpy = spyOn(bridge, "requestPermission");
-	session = await createSession([bashTool], bridge);
+// Eval bridge resolution
 
-	await session.setActiveToolsByName(["bash"]);
-	const bridgedBash = session.getToolForEvalBridge("bash");
-	await bridgedBash!.execute("call-bridge", { command: "echo hi" }, undefined, undefined as never, undefined as never);
+it("eval applies a custom-wire patch exactly once through the canonical tool's ACP gate", async () => {
+	const bridge = makeBridge();
+	const toolSession = evalToolSession(bridge);
+	const editTool = new EditTool(toolSession);
+	const executeSpy = spyOn(editTool, "execute");
+	await createSession([editTool as AgentTool], { bridge, settings: { "tools.approval": { edit: "prompt" } } });
+	toolSession.getAdvertisedEvalToolNames = () => session!.getAdvertisedEvalToolNames();
+	await Bun.write(tempDir.join("eval-wire-old.txt"), "old\n");
+	const input =
+		"*** Begin Patch\n*** Add File: eval-wire.txt\n+ok\n*** Delete File: eval-wire-old.txt\n*** End Patch\n";
 
-	expect(permissionSpy).toHaveBeenCalledTimes(1);
-	expect(bashTool.executeCalls).toBe(1);
-});
+	await callSessionTool("apply_patch", { input }, { session: toolSession });
 
-it("explicit yolo approval mode skips the ACP permission gate", async () => {
-	const bashTool = makeFakeTool("bash");
-	const bridge = makeBridge({ outcome: "selected", optionId: "allow_once", kind: "allow_once" });
-	const permissionSpy = spyOn(bridge, "requestPermission");
-	session = await createSession([bashTool], bridge, { "tools.approvalMode": "yolo" });
-
-	await session.setActiveToolsByName(["bash"]);
-	const wrappedBash = session.agent.state.tools.find(t => t.name === "bash");
-
-	await wrappedBash!.execute("call-1", { command: "echo hi" }, undefined, undefined as never, undefined as never);
-
-	expect(permissionSpy).not.toHaveBeenCalled();
-	expect(bashTool.executeCalls).toBe(1);
-});
-
-it("explicit yolo still gates tools whose per-tool policy requires a prompt", async () => {
-	const bashTool = makeFakeTool("bash");
-	const bridge = makeBridge({ outcome: "selected", optionId: "allow_once", kind: "allow_once" });
-	const permissionSpy = spyOn(bridge, "requestPermission");
-	session = await createSession([bashTool], bridge, {
-		"tools.approvalMode": "yolo",
-		"tools.approval": { bash: "prompt" },
+	expect(await Bun.file(tempDir.join("eval-wire.txt")).text()).toBe("ok\n");
+	expect(await Bun.file(tempDir.join("eval-wire-old.txt")).exists()).toBe(false);
+	expect(executeSpy).toHaveBeenCalledTimes(1);
+	expect(executeSpy.mock.calls[0]?.[1]).toEqual({ input });
+	expect(bridge.requests).toHaveLength(1);
+	expect(session!.getToolForEvalBridge("edit")?.name).toBe("edit");
+	expect(session!.getEvalBridgeToolNames()).toEqual(["edit", "apply_patch"]);
+	expect(new EvalTool(toolSession).description).toContain("edit, apply_patch");
+	// Resolving the wire alias keeps raw patch validation.
+	expect(await callSessionTool("apply_patch", { input: "not a patch" }, { session: toolSession })).toMatchObject({
+		hasError: true,
 	});
-
-	await session.setActiveToolsByName(["bash"]);
-	const wrappedBash = session.agent.state.tools.find(t => t.name === "bash");
-
-	await wrappedBash!.execute("call-1", { command: "echo hi" }, undefined, undefined as never, undefined as never);
-
-	expect(permissionSpy).toHaveBeenCalledTimes(1);
-	expect(bashTool.executeCalls).toBe(1);
 });
 
-/**
- * Minimal runner for wrapping a tool exactly as an ACP session does: no
- * interactive UI (so the inner tier gate fails closed) and no event handlers.
- */
-function noUiRunner(): ExtensionRunner {
-	return {
-		hasHandlers: () => false,
+it("eval resolves nothing for disabled, ambiguous, or direct-result-only tools", async () => {
+	await createSession([
+		{ ...makeFakeTool("edit"), customWireName: "apply_patch" },
+		makeFakeTool("read"),
+		{ ...makeFakeTool("first"), customWireName: "shared" },
+		{ ...makeFakeTool("second"), customWireName: "shared" },
+		{ ...makeFakeTool("checkpoint"), customWireName: "savepoint" },
+		{ ...makeFakeTool("rewind"), customWireName: "restorepoint" },
+	]);
+	await session!.setActiveToolsByName(["read", "first", "second", "checkpoint", "rewind"]);
+
+	for (const name of ["edit", "apply_patch", "shared"]) expect(session!.getToolForEvalBridge(name)).toBeUndefined();
+	expect(session!.getEvalBridgeToolNames()).toEqual(["first", "read", "second"]);
+});
+
+it("eval gives an exact custom name precedence even when that exact tool is disabled", async () => {
+	const edit = { ...makeFakeTool("edit"), customWireName: "apply_patch" };
+	const exact = makeFakeTool("apply_patch");
+	await createSession([edit, exact], { builtInToolNames: ["edit"] });
+
+	await session!.getToolForEvalBridge("apply_patch")!.execute("exact", {});
+	expect(exact.executeCalls).toBe(1);
+	expect(edit.executeCalls).toBe(0);
+	expect(session!.hasBuiltInTool("apply_patch")).toBe(false);
+	await session!.setActiveToolsByName(["edit"]);
+	expect(session!.getToolForEvalBridge("apply_patch")).toBeUndefined();
+	expect(session!.getEvalBridgeToolNames()).toEqual(["edit"]);
+});
+
+it("eval applies direct-only restrictions to the resolved tool rather than its wire spelling", async () => {
+	const tool = Object.assign(makeFakeTool("savepoint"), { customWireName: "checkpoint" });
+	await createSession([tool]);
+
+	expect(session!.getEvalBridgeToolNames()).toEqual(["savepoint", "checkpoint"]);
+	await callSessionTool("checkpoint", {}, { session: evalToolSession() });
+	expect(tool.executeCalls).toBe(1);
+});
+
+it("eval resolves canonical and Claude Code MCP spellings over enabled tools only", async () => {
+	const tools = ["read", "mcp__srv_active", "mcp__srv_idle", "lsp", "ast_grep"].map(makeFakeTool);
+	const toolCommands = commandState(tools, name => session?.getActiveToolNames().includes(name) ?? false);
+	await createSession(tools, { toolCommands });
+	await session!.setActiveToolsByName(["read", "mcp__srv_active"]);
+	toolCommands.mountedNames.add("lsp");
+	const toolSession = evalToolSession();
+	toolSession.getToolByName = name => session!.getToolByName(name);
+	const call = (name: string) => callSessionTool(name, {}, { session: toolSession });
+
+	await call("mcp__srv__active");
+	await call("lsp");
+	await call("read");
+	expect(tools.map(tool => tool.executeCalls)).toEqual([1, 1, 0, 1, 0]);
+	await expect(call("mcp__srv__idle")).rejects.toThrow("registered but not available");
+	await expect(call("ast_grep")).rejects.toThrow("registered but not available");
+	await expect(call("nope")).rejects.toThrow("Unknown tool");
+});
+
+it("eval leaves a Claude Code MCP spelling unresolved when mounted and active tools both answer it", async () => {
+	const emitted = "mcp__foo__bar__foo_bar_baz";
+	const active = makeFakeTool(createMCPToolName("foo__bar", "foo_bar_baz"));
+	const mounted = makeFakeTool(createMCPToolName("foo", "bar__foo_bar_baz"));
+	const toolCommands = commandState([active, mounted], name => name === active.name);
+	await createSession([active, mounted], { toolCommands });
+	await session!.setActiveToolsByName([active.name]);
+	toolCommands.mountedNames.add(mounted.name);
+
+	expect(session!.getToolForEvalBridge(emitted)).toBeUndefined();
+	toolCommands.mountedNames.delete(mounted.name);
+	expect(session!.getToolForEvalBridge(emitted)?.name).toBe(active.name);
+});
+
+// Which calls are gated
+
+// Explicit yolo skips the gate unless a per-tool policy demands a prompt; file editors are never gated.
+it.each<[string, Record<string, unknown>, number, Record<string, unknown>]>([
+	["bash", { "tools.approvalMode": "yolo" }, 0, { command: "echo hi" }],
+	["bash", { "tools.approvalMode": "yolo", "tools.approval": { bash: "prompt" } }, 1, { command: "echo hi" }],
+	["read", {}, 0, {}],
+	["edit", {}, 0, { path: "/tmp/foo.ts" }],
+	["write", {}, 0, { path: "/tmp/foo.ts" }],
+	["ast_edit", {}, 0, { paths: ["/tmp/foo.ts"] }],
+])("%s under %j requests ACP permission %d time(s)", async (name, settings, expectedRequests, input) => {
+	const tool = makeFakeTool(name);
+	const bridge = makeBridge();
+	await gate([tool], bridge, settings);
+
+	await run(name, input);
+
+	expect(bridge.requests).toHaveLength(expectedRequests);
+	expect(tool.executeCalls).toBe(1);
+});
+
+it("emits approval events to extensions while an ACP permission request waits, without holding the dialog", async () => {
+	const events: Array<{ type: string; approved?: boolean }> = [];
+	const requestedHeld = Promise.withResolvers<void>();
+	const runner = {
 		consumeToolCallEmitted: () => false,
 		hasUI: () => false,
+		hasSessionApproval: () => false,
 		sessionId: "acp-permission-test",
-		runScoped<T>(fn: () => T): T {
-			return fn();
+		runScoped: <T>(fn: () => T): T => fn(),
+		hasHandlers: (type: string) => type === "tool_approval_requested" || type === "tool_approval_resolved",
+		async emit(event: { type: string; approved?: boolean }) {
+			events.push(
+				event.type === "tool_approval_resolved"
+					? { type: event.type, approved: event.approved }
+					: { type: event.type },
+			);
+			if (event.type === "tool_approval_requested") await requestedHeld.promise;
 		},
 	} as unknown as ExtensionRunner;
-}
-
-it("always-ask: an ACP grant satisfies the inner wrapper's explicit prompt policy", async () => {
-	// In a real ACP session every registry tool is wrapped by ExtensionToolWrapper,
-	// then again by the ACP permission gate. The client has answered the explicit
-	// prompt, so the inner wrapper must not request the unavailable interactive UI.
 	const bashTool = makeFakeTool("bash");
-	const wrapped = new ExtensionToolWrapper(bashTool, noUiRunner()) as unknown as AgentTool;
-	const bridge = makeBridge({ outcome: "selected", optionId: "allow_once", kind: "allow_once" });
-	const permissionSpy = spyOn(bridge, "requestPermission");
-	const approvalSettings: Record<string, unknown> = {
-		"tools.approvalMode": "always-ask",
-		"tools.approval": { bash: "prompt" },
-	};
-	session = await createSession([wrapped], bridge, approvalSettings);
+	const { bridge, opened } = dialogBridge();
+	const settings = { "tools.approvalMode": "always-ask" };
+	await createSession([new ExtensionToolWrapper(bashTool, runner) as unknown as AgentTool], {
+		bridge,
+		settings,
+		extensionRunner: runner,
+	});
+	await session!.setActiveToolsByName(["bash"]);
 
-	await session.setActiveToolsByName(["bash"]);
-	const gatedBash = session.agent.state.tools.find(t => t.name === "bash");
-	const ctx = { settings: Settings.isolated(approvalSettings) } as never;
-
-	await gatedBash!.execute("call-1", { command: "echo hi" }, undefined, undefined as never, ctx);
-
-	expect(permissionSpy).toHaveBeenCalledTimes(1);
+	const call = run("bash", { command: "echo hi" }, { ctx: { settings: Settings.isolated(settings) } as never });
+	// The client dialog opens while the extension's requested handler still holds.
+	await opened;
+	expect(events).toEqual([{ type: "tool_approval_requested" }]);
+	openDialogs.at(-1)!.resolve(selected("allow_once"));
+	await withTimeout(call, 1_000, "ACP-approved call waited on a held extension handler");
 	expect(bashTool.executeCalls).toBe(1);
+	expect(events).toEqual([{ type: "tool_approval_requested" }, { type: "tool_approval_resolved", approved: true }]);
+	requestedHeld.resolve();
 });
 
-it("always-ask: an ordinary edit without an ACP grant still faces the inner approval gate", async () => {
-	const editTool = makeFakeTool("edit");
-	editTool.approval = "write";
-	const wrapped = new ExtensionToolWrapper(editTool, noUiRunner()) as unknown as AgentTool;
-	const bridge = makeBridge({ outcome: "selected", optionId: "allow_once", kind: "allow_once" });
-	const permissionSpy = spyOn(bridge, "requestPermission");
-	session = await createSession([wrapped], bridge, { "tools.approvalMode": "always-ask" });
+it.each<[string, ClientBridgePermissionOutcome, boolean, RegExp | undefined]>([
+	["approves", selected("allow_once"), true, undefined],
+	["rejects", selected("reject_once"), false, /rejected by user/],
+	["cancels", { outcome: "cancelled" }, false, /Permission request cancelled/],
+	[
+		"answers with an unknown option quoting a secret",
+		{ outcome: "selected", optionId: "opt-hunter2", kind: "allow_once" } as ClientBridgePermissionOutcome,
+		false,
+		/unknown option ID: opt-<redacted>/,
+	],
+])(
+	"journals one requested and one resolved record when the ACP client %s",
+	async (_case, outcome, approved, reason) => {
+		const bashTool = makeFakeTool("bash");
+		await gate([bashTool], makeBridge(outcome));
+		const ctx = {
+			toolSecrets: { sanitizeText: (text: string) => text.replaceAll("hunter2", "<redacted>") },
+		} as never;
 
-	await session.setActiveToolsByName(["edit"]);
-	const gatedEdit = session.agent.state.tools.find(t => t.name === "edit");
-	const ctx = { settings: Settings.isolated({ "tools.approvalMode": "always-ask" }) } as never;
+		const call = run("bash", { command: "echo hi" }, { ctx });
+		if (approved) await call;
+		else await expect(call).rejects.toThrow();
+
+		const records = session!.sessionManager
+			.getEntries()
+			.flatMap(entry =>
+				entry.type === "custom" && entry.customType.startsWith("tool_approval_")
+					? [{ type: entry.customType, ...(entry.data as Record<string, unknown>) }]
+					: [],
+			);
+		expect(records.map(record => record.type)).toEqual(["tool_approval_requested", "tool_approval_resolved"]);
+		expect(records[1]).toMatchObject({ toolName: "bash", approved, by: "local" });
+		if (reason) expect(records[1]).toMatchObject({ reason: expect.stringMatching(reason) });
+		expect(JSON.stringify(records)).not.toContain("hunter2");
+		expect(bashTool.executeCalls).toBe(approved ? 1 : 0);
+	},
+);
+
+it("rejects intercepted bash command before invoking ACP requestPermission", async () => {
+	const bridge = makeBridge();
+	const realBashTool = new BashTool({
+		...makeToolSession(bridge),
+		settings: Settings.isolated({ "bashInterceptor.enabled": true }),
+		isToolActive: (name: string) => name === "read" || name === "bash",
+	});
+	await gate([realBashTool as AgentTool, makeFakeTool("read")], bridge, { "bashInterceptor.enabled": true });
 
 	await expect(
-		gatedEdit!.execute("call-edit", { path: "/tmp/foo.ts" }, undefined, undefined as never, ctx),
-	).rejects.toThrow(/requires approval but no interactive UI/);
+		run("bash", { command: "cat file.txt" }, { ctx: { toolNames: ["read", "bash"] } as AgentToolContext }),
+	).rejects.toThrow("Use the `read` tool instead of cat/head/tail");
+	expect(bridge.requests).toHaveLength(0);
+});
 
-	expect(permissionSpy).not.toHaveBeenCalled();
+it("rejects whenPolicy: 'prompt' toolInterceptor rule before invoking ACP requestPermission", async () => {
+	const bridge = makeBridge();
+	const bashTool = makeFakeTool("bash");
+	await gate([bashTool], bridge, {
+		"toolInterceptor.enabled": true,
+		"toolInterceptor.rules": [
+			{
+				tools: ["bash"],
+				whenPolicy: "prompt",
+				pattern: "\\becho\\b",
+				message: "Intercepted before ACP permission prompt.",
+			},
+		],
+	});
+
+	await expect(
+		run("bash", { command: "echo hi" }, { ctx: { toolNames: ["bash"] } as AgentToolContext }),
+	).rejects.toThrow("Intercepted before ACP permission prompt.");
+	expect(bridge.requests).toHaveLength(0);
+	expect(bashTool.executeCalls).toBe(0);
+});
+
+it("preserves acpBypass for real EditTool delete patches when whenPolicy: 'allow' interceptor rule is active", async () => {
+	const targetFile = tempDir.join("acp-edit-target.txt");
+	await Bun.write(targetFile, "hello\n");
+	const settingsOverrides = {
+		"edit.mode": "apply_patch",
+		"toolInterceptor.enabled": true,
+		"toolInterceptor.rules": [
+			{
+				tools: ["edit", "apply_patch"],
+				whenPolicy: "allow",
+				pattern: "acp-edit-target\\.txt",
+				message: "Allow-only rule should not fire on freshly ACP-approved edit.",
+			},
+		],
+	};
+	const bridge = makeBridge();
+	const editTool = new EditTool({ ...makeToolSession(bridge), settings: Settings.isolated(settingsOverrides) });
+	await gate([editTool as AgentTool], bridge, settingsOverrides);
+
+	await run(
+		"edit",
+		{ input: "*** Begin Patch\n*** Delete File: acp-edit-target.txt\n*** End Patch" },
+		{ ctx: { toolNames: ["edit"] } as AgentToolContext },
+	);
+
+	expect(bridge.requests).toHaveLength(1);
+	expect(await Bun.file(targetFile).exists()).toBe(false);
+});
+
+it("short-circuits non-bash tools.approval deny before toolInterceptor or ACP requestPermission", async () => {
+	const bridge = makeBridge();
+	const editTool = makeFakeTool("edit");
+	await gate([editTool], bridge, {
+		"tools.approval.edit": "deny",
+		"toolInterceptor.enabled": true,
+		"toolInterceptor.rules": [
+			{ tools: ["edit"], pattern: "blocked", message: "Tool interceptor should not run after user deny." },
+		],
+	});
+
+	await expect(
+		run("edit", { command: "blocked" }, { ctx: { toolNames: ["edit"] } as AgentToolContext }),
+	).rejects.toThrow('Tool "edit" is blocked by user policy.');
+	expect(bridge.requests).toHaveLength(0);
 	expect(editTool.executeCalls).toBe(0);
 });
 
-it("delete and move tools request ACP permission before executing", async () => {
-	const deleteTool = makeFakeTool("delete");
-	const moveTool = makeFakeTool("move");
-	const requests: ClientBridgePermissionToolCall[] = [];
-	const bridge: ClientBridge = {
-		capabilities: { requestPermission: true },
-		async requestPermission(toolCall, _options, _signal) {
-			requests.push(toolCall);
-			return { outcome: "selected", optionId: "allow_once", kind: "allow_once" };
-		},
+it("always-ask ACP bash: grants satisfy the inner prompt, patterns decide, persistent grants skip critical commands", async () => {
+	// In a real ACP session every registry tool is wrapped by ExtensionToolWrapper,
+	// then again by the ACP permission gate. Once the client has answered the
+	// explicit prompt, the inner wrapper must not request the unavailable UI.
+	const settingsOverrides = {
+		"tools.approvalMode": "always-ask",
+		"tools.approval": { bash: "prompt" },
+		"bash.patterns": [
+			{ match: "echo safe*", approval: "allow" },
+			{ match: "echo denied*", approval: "deny" },
+		],
 	};
-	session = await createSession([deleteTool, moveTool], bridge);
+	const settings = Settings.isolated(settingsOverrides);
+	const bridge = makeBridge(selected("allow_always"));
+	const bashTool = makeFakeTool("bash");
+	bashTool.approval = new BashTool({ ...makeToolSession(bridge), settings }).approval;
+	const editTool = makeFakeTool("edit");
+	editTool.approval = "write";
+	await gate([wrapWithoutUi(bashTool), wrapWithoutUi(editTool)], bridge, settingsOverrides);
+	const ctx = { settings } as never;
+	const bash = (command: string) => run("bash", { command }, { ctx });
+	const asked = () =>
+		bridge.requests.map(({ rawInput }) =>
+			rawInput && typeof rawInput === "object" && "command" in rawInput ? rawInput.command : undefined,
+		);
 
-	await session.setActiveToolsByName(["delete", "move"]);
-	const wrappedDelete = session.agent.state.tools.find(t => t.name === "delete");
-	const wrappedMove = session.agent.state.tools.find(t => t.name === "move");
-
-	await wrappedDelete!.execute(
-		"call-delete",
-		{ path: "/tmp/gone.ts" },
-		undefined,
-		undefined as never,
-		undefined as never,
+	await bash("echo safe-read");
+	await expect(bash("echo denied-write")).rejects.toThrow(/blocked by tool policy/);
+	expect(asked()).toEqual([]);
+	await bash("echo probe-1");
+	await bash("echo probe-2");
+	// "Always allow" covers later ordinary commands, as before.
+	expect(asked()).toEqual(["echo probe-1"]);
+	await bash("rm -rf /");
+	await bash("rm -rf /");
+	// Critical commands ask on every call, whatever was granted.
+	expect(asked()).toEqual(["echo probe-1", "rm -rf /", "rm -rf /"]);
+	expect(bashTool.executeCalls).toBe(5);
+	// An ordinary edit has no ACP grant, so it still faces the inner approval gate.
+	await expect(run("edit", { path: "/tmp/foo.ts" }, { ctx })).rejects.toThrow(
+		/requires approval but no interactive UI/,
 	);
-	await wrappedMove!.execute(
-		"call-move",
-		{ oldPath: "/tmp/old.ts", newPath: "/tmp/new.ts" },
-		undefined,
-		undefined as never,
-		undefined as never,
-	);
+	expect(bridge.requests).toHaveLength(3);
+	expect(editTool.executeCalls).toBe(0);
+});
 
-	expect(requests.map(({ toolName, title, locations }) => ({ toolName, title, locations }))).toEqual([
-		{ toolName: "delete", title: "Delete /tmp/gone.ts", locations: [{ path: "/tmp/gone.ts" }] },
+// Destructive operations: request shape and delete-over-move precedence
+
+const del = (path: string) => ({ title: `Delete ${path}`, locations: [{ path }] });
+const mv = (from: string, to: string) => ({
+	title: `Move ${from} to ${to}`,
+	locations: [{ path: from }, { path: to }],
+});
+const renameOp = { op: "update", rename: NEW };
+
+it.each<[string, string, Record<string, unknown>, Array<{ title: string; locations: Array<{ path: string }> }>]>([
+	["delete tool", "delete", { path: GONE }, [del(GONE)]],
+	["move tool", "move", { oldPath: OLD, newPath: NEW }, [mv(OLD, NEW)]],
+	["edit delete op", "edit", { path: GONE, edits: [{ op: "delete" }] }, [del(GONE)]],
+	["edit rename op", "edit", { path: OLD, edits: [renameOp] }, [mv(OLD, NEW)]],
+	["edit delete over stale rename", "edit", { path: GONE, edits: [{ op: "delete", rename: OLD }] }, [del(GONE)]],
+	["patch-mode delete over an earlier move", "edit", { path: OLD, edits: [renameOp, { op: "delete" }] }, [del(OLD)]],
+	[
+		"apply_patch delete over an earlier move",
+		"edit",
 		{
-			toolName: "move",
-			title: "Move /tmp/old.ts to /tmp/new.ts",
-			locations: [{ path: "/tmp/old.ts" }, { path: "/tmp/new.ts" }],
+			input: `*** Begin Patch\n*** Update File: ${OLD}\n*** Move to: ${NEW}\n@@\n-old\n+new\n*** Delete File: ${GONE}\n*** End Patch`,
 		},
-	]);
-	expect(deleteTool.executeCalls).toBe(1);
-	expect(moveTool.executeCalls).toBe(1);
-});
+		[del(GONE)],
+	],
+	[
+		"edit create with rename metadata (no request)",
+		"edit",
+		{ path: NEW, edits: [{ op: "create", rename: "/tmp/ignored.ts", diff: "export {};" }] },
+		[],
+	],
+])("%s: ACP permission request before executing", async (_label, name, input, expected) => {
+	const tool = makeFakeTool(name);
+	const bridge = makeBridge();
+	await gate([tool], bridge);
 
-it("top-level fallback preserves ACP permission for mounted destructive tools", async () => {
-	const readTool = makeFakeTool("read");
-	const writeTool = makeFakeTool("write");
-	const deleteTool = makeFakeTool("delete");
-	deleteTool.loadMode = "discoverable";
-	const bridge = makeBridge({ outcome: "selected", optionId: "allow_once", kind: "allow_once" });
-	const permissionSpy = spyOn(bridge, "requestPermission");
-	const tools = new Map([readTool, writeTool].map(tool => [tool.name, tool]));
-	const xdev: XdevState = {
-		tools,
-		mountedNames: new Set(),
-		builtInNames: new Set(["read", "write"]),
-		isActive: name => name === "read" || name === "write",
-	};
-	session = await createSession([readTool, writeTool], bridge, {}, { xdev, builtInToolNames: ["read", "write"] });
+	await run(name, input);
 
-	await session.refreshRpcHostTools([deleteTool]);
-	expect(xdev.mountedNames.has("delete")).toBe(true);
-	expect(session.getActiveToolNames()).not.toContain("delete");
-	const fallbackTool = resolveMountedXdevExecutable(xdev, "delete");
-	await fallbackTool!.execute(
-		"call-mounted-delete",
-		{ path: "/tmp/gone.ts" },
-		undefined,
-		undefined as never,
-		undefined as never,
+	expect(bridge.requests.map(({ toolName, title, locations }) => ({ toolName, title, locations }))).toEqual(
+		expected.map(request => ({ toolName: name, ...request })),
 	);
-
-	expect(permissionSpy).toHaveBeenCalledTimes(1);
-	expect(deleteTool.executeCalls).toBe(1);
+	expect(tool.executeCalls).toBe(1);
 });
 
-it("startup-mounted destructive tools gain the ACP permission gate when the bridge attaches", async () => {
-	const readTool = makeFakeTool("read");
-	const writeTool = makeFakeTool("write");
-	const deleteTool = makeFakeTool("delete");
-	deleteTool.loadMode = "discoverable";
-	const bridge = makeBridge({ outcome: "selected", optionId: "allow_once", kind: "allow_once" });
-	const permissionSpy = spyOn(bridge, "requestPermission");
-	const tools = new Map([readTool, writeTool, deleteTool].map(tool => [tool.name, tool]));
-	const xdev: XdevState = {
-		tools,
-		mountedNames: new Set(["delete"]),
-		builtInNames: new Set(["read", "write"]),
-		isActive: name => name === "read" || name === "write",
-	};
-	session = await createSession(
-		[readTool, writeTool, deleteTool],
-		bridge,
-		{},
-		{ xdev, builtInToolNames: ["read", "write"] },
-	);
-
-	await dispatchXdevTool(xdev, "delete", JSON.stringify({ path: "/tmp/gone.ts" }), "call-startup-delete");
-
-	expect(permissionSpy).toHaveBeenCalledTimes(1);
-	expect(deleteTool.executeCalls).toBe(1);
-});
-it("edit, write, and ast_edit do not request ACP permission", async () => {
+it.each<[string, Record<string, unknown>]>([
+	["a later edit delete", { path: GONE, edits: [{ op: "delete" }] }],
+	["a patch-mode move+delete", { path: GONE, edits: [{ op: "update", rename: "/tmp/x.ts" }, { op: "delete" }] }],
+])("always-allowing edit moves does not bypass %s", async (_label, deleteInput) => {
 	const editTool = makeFakeTool("edit");
-	const writeTool = makeFakeTool("write");
-	const astEditTool = makeFakeTool("ast_edit");
-	const bridge = makeBridge({ outcome: "cancelled" });
-	const permissionSpy = spyOn(bridge, "requestPermission");
-	session = await createSession([editTool, writeTool, astEditTool], bridge);
+	const bridge = makeBridge(selected("allow_always"));
+	await gate([editTool], bridge);
 
-	await session.setActiveToolsByName(["edit", "write", "ast_edit"]);
-	const wrappedEdit = session.agent.state.tools.find(t => t.name === "edit");
-	const wrappedWrite = session.agent.state.tools.find(t => t.name === "write");
-	const wrappedAstEdit = session.agent.state.tools.find(t => t.name === "ast_edit");
+	await run("edit", { path: OLD, edits: [renameOp] });
+	await run("edit", deleteInput);
 
-	await wrappedEdit!.execute("call-edit", { path: "/tmp/foo.ts" }, undefined, undefined as never, undefined as never);
-	await wrappedWrite!.execute(
-		"call-write",
-		{ path: "/tmp/foo.ts" },
-		undefined,
-		undefined as never,
-		undefined as never,
-	);
-	await wrappedAstEdit!.execute(
-		"call-ast",
-		{ paths: ["/tmp/foo.ts"] },
-		undefined,
-		undefined as never,
-		undefined as never,
-	);
-
-	expect(permissionSpy).toHaveBeenCalledTimes(0);
-	expect(editTool.executeCalls).toBe(1);
-	expect(writeTool.executeCalls).toBe(1);
-	expect(astEditTool.executeCalls).toBe(1);
-});
-
-it("edit delete and move operations request ACP permission before executing", async () => {
-	const editTool = makeFakeTool("edit");
-	const requests: ClientBridgePermissionToolCall[] = [];
-	const bridge: ClientBridge = {
-		capabilities: { requestPermission: true },
-		async requestPermission(toolCall, _options, _signal) {
-			requests.push(toolCall);
-			return { outcome: "selected", optionId: "allow_once", kind: "allow_once" };
-		},
-	};
-	session = await createSession([editTool], bridge);
-
-	await session.setActiveToolsByName(["edit"]);
-	const wrappedEdit = session.agent.state.tools.find(t => t.name === "edit");
-
-	await wrappedEdit!.execute(
-		"call-edit-delete",
-		{ path: "/tmp/gone.ts", edits: [{ op: "delete" }] },
-		undefined,
-		undefined as never,
-		undefined as never,
-	);
-	await wrappedEdit!.execute(
-		"call-edit-move",
-		{ path: "/tmp/old.ts", edits: [{ op: "update", rename: "/tmp/new.ts" }] },
-		undefined,
-		undefined as never,
-		undefined as never,
-	);
-
-	expect(requests.map(({ title, locations }) => ({ title, locations }))).toEqual([
-		{ title: "Delete /tmp/gone.ts", locations: [{ path: "/tmp/gone.ts" }] },
-		{ title: "Move /tmp/old.ts to /tmp/new.ts", locations: [{ path: "/tmp/old.ts" }, { path: "/tmp/new.ts" }] },
-	]);
+	expect(bridge.requests.map(({ title }) => title)).toEqual([mv(OLD, NEW).title, del(GONE).title]);
 	expect(editTool.executeCalls).toBe(2);
 });
 
-it("edit delete operations take precedence over stale rename metadata", async () => {
+it("ordinary edit calls still bypass ACP permission after rejecting edit moves forever", async () => {
 	const editTool = makeFakeTool("edit");
-	const requests: ClientBridgePermissionToolCall[] = [];
-	const bridge: ClientBridge = {
-		capabilities: { requestPermission: true },
-		async requestPermission(toolCall, _options, _signal) {
-			requests.push(toolCall);
-			return { outcome: "selected", optionId: "allow_once", kind: "allow_once" };
-		},
-	};
-	session = await createSession([editTool], bridge);
+	const bridge = makeBridge(selected("reject_always"));
+	await gate([editTool], bridge);
 
-	await session.setActiveToolsByName(["edit"]);
-	const wrappedEdit = session.agent.state.tools.find(t => t.name === "edit");
+	await expect(run("edit", { path: OLD, edits: [renameOp] })).rejects.toThrow(/rejected by user/);
+	await run("edit", { path: "/tmp/foo.ts" });
 
-	await wrappedEdit!.execute(
-		"call-edit-delete-with-rename",
-		{ path: "/tmp/gone.ts", edits: [{ op: "delete", rename: "/tmp/stale.ts" }] },
-		undefined,
-		undefined as never,
-		undefined as never,
-	);
-
-	expect(requests.map(({ title, locations }) => ({ title, locations }))).toEqual([
-		{ title: "Delete /tmp/gone.ts", locations: [{ path: "/tmp/gone.ts" }] },
-	]);
-	expect(editTool.executeCalls).toBe(1);
-});
-
-it("apply_patch delete operations take precedence over earlier moves", async () => {
-	const editTool = makeFakeTool("edit");
-	const requests: ClientBridgePermissionToolCall[] = [];
-	const bridge: ClientBridge = {
-		capabilities: { requestPermission: true },
-		async requestPermission(toolCall, _options, _signal) {
-			requests.push(toolCall);
-			return { outcome: "selected", optionId: "allow_once", kind: "allow_once" };
-		},
-	};
-	session = await createSession([editTool], bridge);
-
-	await session.setActiveToolsByName(["edit"]);
-	const wrappedEdit = session.agent.state.tools.find(t => t.name === "edit");
-
-	await wrappedEdit!.execute(
-		"call-apply-patch-delete-after-move",
-		{
-			input: [
-				"*** Begin Patch",
-				"*** Update File: /tmp/old.ts",
-				"*** Move to: /tmp/new.ts",
-				"@@",
-				"-old",
-				"+new",
-				"*** Delete File: /tmp/gone.ts",
-				"*** End Patch",
-			].join("\n"),
-		},
-		undefined,
-		undefined as never,
-		undefined as never,
-	);
-
-	expect(requests.map(({ title, locations }) => ({ title, locations }))).toEqual([
-		{ title: "Delete /tmp/gone.ts", locations: [{ path: "/tmp/gone.ts" }] },
-	]);
+	expect(bridge.requests).toHaveLength(1);
 	expect(editTool.executeCalls).toBe(1);
 });
 
 it("apply_patch custom-wire delete requests ACP permission through agent dispatch", async () => {
-	const requests: ClientBridgePermissionToolCall[] = [];
-	const bridge: ClientBridge = {
-		capabilities: { requestPermission: true },
-		async requestPermission(toolCall, _options, _signal) {
-			requests.push(toolCall);
-			return { outcome: "selected", optionId: "allow_once", kind: "allow_once" };
-		},
-	};
-	const editTool = new EditTool(makeToolSession(bridge));
-	session = await createSessionWithMockModel([editTool as AgentTool], bridge, [
-		{
-			content: [
-				{
-					type: "toolCall",
-					id: "call-custom-apply-patch",
-					name: "apply_patch",
-					arguments: {
-						input: ["*** Begin Patch", "*** Delete File: /tmp/gone.ts", "*** End Patch"].join("\n"),
-					},
-				},
-			],
-		},
-		{ content: ["done"] },
-	]);
+	const bridge = makeBridge();
+	const input = `*** Begin Patch\n*** Delete File: ${GONE}\n*** End Patch`;
+	await createSession([new EditTool(makeToolSession(bridge)) as AgentTool], {
+		bridge,
+		responses: [toolCallResponse("call-custom-apply-patch", "apply_patch", { input }), { content: ["done"] }],
+	});
 
-	await session.prompt("delete with custom apply_patch");
+	await session!.prompt("delete with custom apply_patch");
 
-	expect(requests.map(({ toolCallId, title, locations }) => ({ toolCallId, title, locations }))).toEqual([
-		{
-			toolCallId: "call-custom-apply-patch",
-			title: "Delete /tmp/gone.ts",
-			locations: [{ path: "/tmp/gone.ts" }],
-		},
+	expect(bridge.requests.map(({ toolCallId, title, locations }) => ({ toolCallId, title, locations }))).toEqual([
+		{ toolCallId: "call-custom-apply-patch", ...del(GONE) },
 	]);
 });
 
-it("patch-mode delete operations take precedence over earlier moves", async () => {
-	const editTool = makeFakeTool("edit");
-	const requests: ClientBridgePermissionToolCall[] = [];
-	const bridge: ClientBridge = {
-		capabilities: { requestPermission: true },
-		async requestPermission(toolCall, _options, _signal) {
-			requests.push(toolCall);
-			return { outcome: "selected", optionId: "allow_once", kind: "allow_once" };
-		},
-	};
-	session = await createSession([editTool], bridge);
+// Mounted (discoverable) destructive tools
 
-	await session.setActiveToolsByName(["edit"]);
-	const wrappedEdit = session.agent.state.tools.find(t => t.name === "edit");
+async function mountedDeleteSession(mountedAtStartup: boolean) {
+	const builtIn = ["read", "write", "bash"];
+	const deleteTool = makeFakeTool("delete");
+	deleteTool.loadMode = "discoverable";
+	const registered = [...builtIn.map(makeFakeTool), ...(mountedAtStartup ? [deleteTool] : [])];
+	const bridge = makeBridge();
+	const toolCommands = commandState(registered, name => builtIn.includes(name), builtIn);
+	if (mountedAtStartup) toolCommands.mountedNames.add("delete");
+	await createSession(registered, { bridge, toolCommands, builtInToolNames: builtIn });
+	return { deleteTool, bridge, toolCommands };
+}
 
-	await wrappedEdit!.execute(
-		"call-patch-delete-after-move",
-		{
-			path: "/tmp/old.ts",
-			edits: [{ op: "update", rename: "/tmp/new.ts" }, { op: "delete" }],
-		},
-		undefined,
-		undefined as never,
-		undefined as never,
-	);
+it("top-level fallback preserves ACP permission for mounted destructive tools", async () => {
+	const { deleteTool, bridge, toolCommands } = await mountedDeleteSession(false);
 
-	expect(requests.map(({ title, locations }) => ({ title, locations }))).toEqual([
-		{ title: "Delete /tmp/old.ts", locations: [{ path: "/tmp/old.ts" }] },
-	]);
-	expect(editTool.executeCalls).toBe(1);
+	await session!.refreshRpcHostTools([deleteTool]);
+	expect(toolCommands.mountedNames.has("delete")).toBe(true);
+	expect(session!.getActiveToolNames()).not.toContain("delete");
+	await resolveMountedToolCommandExecutable(toolCommands, "delete")!.execute("call-mounted-delete", { path: GONE });
+
+	expect(bridge.requests).toHaveLength(1);
+	expect(deleteTool.executeCalls).toBe(1);
 });
 
-it("always-allowing edit moves does not bypass patch-mode calls that also delete", async () => {
-	const editTool = makeFakeTool("edit");
-	const requests: ClientBridgePermissionToolCall[] = [];
-	const bridge: ClientBridge = {
-		capabilities: { requestPermission: true },
-		async requestPermission(toolCall, _options, _signal) {
-			requests.push(toolCall);
-			return { outcome: "selected", optionId: "allow_always", kind: "allow_always" };
-		},
-	};
-	session = await createSession([editTool], bridge);
+it("startup-mounted destructive tools gain the ACP permission gate when the bridge attaches", async () => {
+	const { deleteTool, bridge, toolCommands } = await mountedDeleteSession(true);
 
-	await session.setActiveToolsByName(["edit"]);
-	const wrappedEdit = session.agent.state.tools.find(t => t.name === "edit");
+	const { result, dispatch } = await dispatchToolCommand(toolCommands, "delete", { path: GONE }, "call-delete");
 
-	await wrappedEdit!.execute(
-		"call-edit-move",
-		{ path: "/tmp/old.ts", edits: [{ op: "update", rename: "/tmp/new.ts" }] },
-		undefined,
-		undefined as never,
-		undefined as never,
-	);
-	await wrappedEdit!.execute(
-		"call-patch-delete-after-move",
-		{
-			path: "/tmp/another-old.ts",
-			edits: [{ op: "update", rename: "/tmp/another-new.ts" }, { op: "delete" }],
-		},
-		undefined,
-		undefined as never,
-		undefined as never,
-	);
-
-	expect(requests.map(({ title }) => title)).toEqual([
-		"Move /tmp/old.ts to /tmp/new.ts",
-		"Delete /tmp/another-old.ts",
-	]);
-	expect(editTool.executeCalls).toBe(2);
+	expect(result.isError).toBeUndefined();
+	expect(dispatch).toMatchObject({ tool: "delete", mode: "execute", exitCode: 0 });
+	expect(bridge.requests).toHaveLength(1);
+	expect(deleteTool.executeCalls).toBe(1);
 });
 
-it("bash permission requests include execute metadata and command content", async () => {
+// Bridge lifecycle and decisions
+
+it("lets the computer display sleep while the ACP client asks the user for permission", async () => {
 	const bashTool = makeFakeTool("bash");
-	const requests: ClientBridgePermissionToolCall[] = [];
+	const releases: number[] = [];
+	let owner = "";
+	let asked: { turn: number | undefined; releases: number[] } | undefined;
 	const bridge: ClientBridge = {
 		capabilities: { requestPermission: true },
-		async requestPermission(toolCall, _options, _signal) {
-			requests.push(toolCall);
-			return { outcome: "selected", optionId: "allow_once", kind: "allow_once" };
+		async requestPermission() {
+			asked = { turn: computerTurnInFlight(owner), releases: [...releases] };
+			return selected("allow_once");
 		},
 	};
-	session = await createSession([bashTool], bridge);
+	await createSession([bashTool], {
+		bridge,
+		responses: [toolCallResponse("call-bash", "bash", { command: "echo hi" }), { content: ["done"] }],
+	});
+	owner = session!.getEvalKernelOwnerId();
+	const unregister = registerComputerController(owner, {
+		run: () => Promise.reject(new Error("not used")),
+		capabilities: async () => undefined,
+		releaseDisplay: turn => releases.push(turn),
+		reset: async () => {},
+		close: async () => {},
+	});
+	try {
+		await session!.prompt("run it");
+	} finally {
+		unregister();
+	}
 
-	await session.setActiveToolsByName(["bash"]);
-	const wrappedBash = session.agent.state.tools.find(t => t.name === "bash");
+	expect(asked).toEqual({ turn: undefined, releases: [1] });
+	expect(bashTool.executeCalls).toBe(1);
+	expect(releases).toEqual([1, 2]);
+});
 
-	await wrappedBash!.execute(
-		"call-bash-rich",
-		{ command: "git status --short" },
-		undefined,
-		undefined as never,
-		undefined as never,
-	);
+it("setClientBridge gates already-active tools; bash requests carry execute metadata and command content", async () => {
+	const bashTool = makeFakeTool("bash");
+	const bridge = makeBridge();
+	await createSession([bashTool]);
 
-	expect(requests).toHaveLength(1);
-	expect(requests[0]).toMatchObject({
+	session!.setClientBridge(bridge);
+	await run("bash", { command: "git status --short" }, { id: "call-bash-rich" });
+
+	expect(bridge.requests).toHaveLength(1);
+	expect(bridge.requests[0]).toMatchObject({
 		toolCallId: "call-bash-rich",
 		toolName: "bash",
 		title: "git status --short",
@@ -666,264 +768,229 @@ it("bash permission requests include execute metadata and command content", asyn
 	expect(bashTool.executeCalls).toBe(1);
 });
 
-it("ordinary edit calls still bypass ACP permission after rejecting edit moves forever", async () => {
-	const editTool = makeFakeTool("edit");
-	const bridge = makeBridge({ outcome: "selected", optionId: "reject_always", kind: "reject_always" });
-	const permissionSpy = spyOn(bridge, "requestPermission");
-	session = await createSession([editTool], bridge);
-
-	await session.setActiveToolsByName(["edit"]);
-	const wrappedEdit = session.agent.state.tools.find(t => t.name === "edit");
-
-	await expect(
-		wrappedEdit!.execute(
-			"call-edit-move",
-			{ path: "/tmp/old.ts", edits: [{ op: "update", rename: "/tmp/new.ts" }] },
-			undefined,
-			undefined as never,
-			undefined as never,
-		),
-	).rejects.toThrow(/rejected by user/);
-	await wrappedEdit!.execute(
-		"call-edit-update",
-		{ path: "/tmp/foo.ts" },
-		undefined,
-		undefined as never,
-		undefined as never,
-	);
-
-	expect(permissionSpy).toHaveBeenCalledTimes(1);
-	expect(editTool.executeCalls).toBe(1);
-});
-
-it("edit create operations with rename metadata do not request ACP move permission", async () => {
-	const editTool = makeFakeTool("edit");
-	const bridge = makeBridge({ outcome: "cancelled" });
-	const permissionSpy = spyOn(bridge, "requestPermission");
-	session = await createSession([editTool], bridge);
-
-	await session.setActiveToolsByName(["edit"]);
-	const wrappedEdit = session.agent.state.tools.find(t => t.name === "edit");
-
-	await wrappedEdit!.execute(
-		"call-edit-create",
-		{ path: "/tmp/new.ts", edits: [{ op: "create", rename: "/tmp/ignored.ts", diff: "export {};" }] },
-		undefined,
-		undefined as never,
-		undefined as never,
-	);
-
-	expect(permissionSpy).toHaveBeenCalledTimes(0);
-	expect(editTool.executeCalls).toBe(1);
-});
-
-it("always-allowing edit moves does not bypass later edit delete permission", async () => {
-	const editTool = makeFakeTool("edit");
-	const requests: ClientBridgePermissionToolCall[] = [];
-	const bridge: ClientBridge = {
-		capabilities: { requestPermission: true },
-		async requestPermission(toolCall, _options, _signal) {
-			requests.push(toolCall);
-			return { outcome: "selected", optionId: "allow_always", kind: "allow_always" };
-		},
-	};
-	session = await createSession([editTool], bridge);
-
-	await session.setActiveToolsByName(["edit"]);
-	const wrappedEdit = session.agent.state.tools.find(t => t.name === "edit");
-
-	await wrappedEdit!.execute(
-		"call-edit-move",
-		{ path: "/tmp/old.ts", edits: [{ op: "update", rename: "/tmp/new.ts" }] },
-		undefined,
-		undefined as never,
-		undefined as never,
-	);
-	await wrappedEdit!.execute(
-		"call-edit-delete",
-		{ path: "/tmp/gone.ts", edits: [{ op: "delete" }] },
-		undefined,
-		undefined as never,
-		undefined as never,
-	);
-
-	expect(requests.map(({ title }) => title)).toEqual(["Move /tmp/old.ts to /tmp/new.ts", "Delete /tmp/gone.ts"]);
-	expect(editTool.executeCalls).toBe(2);
-});
-
-it("setClientBridge wraps tools that were already active", async () => {
-	const bashTool = makeFakeTool("bash");
-	const bridge = makeBridge({ outcome: "selected", optionId: "allow_once", kind: "allow_once" });
-	const permissionSpy = spyOn(bridge, "requestPermission");
-	session = await createSession([bashTool]);
-
-	session.setClientBridge(bridge);
-	const wrappedBash = session.agent.state.tools.find(t => t.name === "bash");
-
-	await wrappedBash!.execute("call-1", { command: "echo hi" }, undefined, undefined as never, undefined as never);
-
-	expect(permissionSpy).toHaveBeenCalledTimes(1);
-	expect(bashTool.executeCalls).toBe(1);
-});
-
 it("aborting an open permission request rejects without executing the tool", async () => {
 	const bashTool = makeFakeTool("bash");
-	const pending = Promise.withResolvers<ClientBridgePermissionOutcome>();
-	const bridge: ClientBridge = {
-		capabilities: { requestPermission: true },
-		requestPermission: async () => pending.promise,
-	};
-	session = await createSession([bashTool], bridge);
-	await session.setActiveToolsByName(["bash"]);
-	const wrappedBash = session.agent.state.tools.find(t => t.name === "bash");
-
+	await gate([bashTool], dialogBridge().bridge);
 	const abortController = new AbortController();
-	const execution = wrappedBash!.execute(
-		"call-1",
-		{ command: "echo hi" },
-		abortController.signal,
-		undefined as never,
-		undefined as never,
-	);
+
+	const execution = run("bash", { command: "echo hi" }, { signal: abortController.signal });
 	abortController.abort();
 
 	await expect(execution).rejects.toThrow(/Permission request cancelled/);
 	expect(bashTool.executeCalls).toBe(0);
-	pending.resolve({ outcome: "cancelled" });
 });
 
-// ---------------------------------------------------------------------------
-// 2. Reject once: throws, underlying execute never called
-// ---------------------------------------------------------------------------
-
-it("reject_once: throws ToolError and never calls underlying execute", async () => {
+it.each<[string, ClientBridgePermissionOutcome, RegExp]>([
+	["reject_once", selected("reject_once"), /rejected by user/],
+	["an unknown selected option ID", { outcome: "selected", optionId: "allow_typo" }, /unknown option ID/],
+])("%s fails closed without executing", async (_label, outcome, error) => {
 	const bashTool = makeFakeTool("bash");
-	const bridge = makeBridge({ outcome: "selected", optionId: "reject_once", kind: "reject_once" });
-	session = await createSession([bashTool], bridge);
+	await gate([bashTool], makeBridge(outcome));
 
-	await session.setActiveToolsByName(["bash"]);
-	const wrappedBash = session.agent.state.tools.find(t => t.name === "bash");
-
-	await expect(
-		wrappedBash!.execute("call-1", { command: "echo hi" }, undefined, undefined as never, undefined as never),
-	).rejects.toThrow(/rejected by user/);
-
+	await expect(run("bash", { command: "echo hi" })).rejects.toThrow(error);
 	expect(bashTool.executeCalls).toBe(0);
 });
 
-it("unknown selected permission option ID fails closed without executing", async () => {
+it.each<["allow_always" | "reject_always", "new" | "switch"]>([
+	["allow_always", "new"],
+	["allow_always", "switch"],
+	["reject_always", "new"],
+	["reject_always", "switch"],
+])("%s permission decisions prompt again after a successful %s session boundary", async (decision, transition) => {
 	const bashTool = makeFakeTool("bash");
-	const bridge = makeBridge({ outcome: "selected", optionId: "allow_typo" });
-	session = await createSession([bashTool], bridge);
+	const bridge = makeBridge(selected(decision));
+	await createSession([bashTool], { bridge, persist: true });
+	await session!.setActiveToolsByName(["bash"]);
+	const call = async () => {
+		const execution = run("bash", { command: "echo boundary" });
+		if (decision === "reject_always") await expect(execution).rejects.toThrow(/rejected by user/);
+		else await execution;
+	};
 
-	await session.setActiveToolsByName(["bash"]);
-	const wrappedBash = session.agent.state.tools.find(t => t.name === "bash");
+	await call();
+	if (transition === "new") {
+		expect(await session!.newSession()).toBe(true);
+	} else {
+		const id = `permission-target-${Bun.nanoseconds()}`;
+		const targetPath = `${tempDir.path()}/${id}.jsonl`;
+		const header = { type: "session", version: 3, id, timestamp: new Date().toISOString(), cwd: tempDir.path() };
+		await Bun.write(targetPath, `${JSON.stringify(header)}\n`);
+		expect(await session!.switchSession(targetPath)).toBe(true);
+	}
+	await call();
 
-	await expect(
-		wrappedBash!.execute("call-unknown", { command: "echo hi" }, undefined, undefined as never, undefined as never),
-	).rejects.toThrow(/unknown option ID/);
-	expect(bashTool.executeCalls).toBe(0);
-});
-
-// ---------------------------------------------------------------------------
-// 3. Always allow caches: bridge called exactly once across two executions
-// ---------------------------------------------------------------------------
-
-it("allow_always: caches decision and calls bridge only once for subsequent executes", async () => {
-	const bashTool = makeFakeTool("bash");
-	const bridge = makeBridge({ outcome: "selected", optionId: "allow_always", kind: "allow_always" });
-	const permissionSpy = spyOn(bridge, "requestPermission");
-	session = await createSession([bashTool], bridge);
-
-	await session.setActiveToolsByName(["bash"]);
-	const wrappedBash = session.agent.state.tools.find(t => t.name === "bash");
-
-	// First call — bridge is consulted, decision cached.
-	await wrappedBash!.execute("call-1", { command: "echo a" }, undefined, undefined as never, undefined as never);
-	// Second call — must skip the bridge entirely.
-	await wrappedBash!.execute("call-2", { command: "echo b" }, undefined, undefined as never, undefined as never);
-
-	expect(permissionSpy).toHaveBeenCalledTimes(1);
-	expect(bashTool.executeCalls).toBe(2);
-});
-
-it.each(boundaryCases)(
-	"%s permission decisions prompt again after a successful %s session boundary",
-	async (decision, transition) => {
-		const bashTool = makeFakeTool("bash");
-		const bridge = makeBridge({ outcome: "selected", optionId: decision, kind: decision });
-		const permissionSpy = spyOn(bridge, "requestPermission");
-		session = await createSession([bashTool], bridge, {}, { persist: true });
-
-		await session.setActiveToolsByName(["bash"]);
-		const wrappedBash = session.agent.state.tools.find(tool => tool.name === "bash");
-		if (!wrappedBash) throw new Error("Expected wrapped bash tool");
-
-		for (let callIndex = 0; callIndex < 2; callIndex++) {
-			if (callIndex === 1) {
-				if (transition === "new") {
-					expect(await session.newSession()).toBe(true);
-				} else {
-					const targetId = `permission-target-${Bun.nanoseconds()}`;
-					const targetPath = `${tempDir.path()}/${targetId}.jsonl`;
-					await Bun.write(
-						targetPath,
-						`${JSON.stringify({
-							type: "session",
-							version: 3,
-							id: targetId,
-							timestamp: new Date().toISOString(),
-							cwd: tempDir.path(),
-						})}\n`,
-					);
-					expect(await session.switchSession(targetPath)).toBe(true);
-				}
-			}
-
-			const execution = wrappedBash.execute(
-				`call-${callIndex}`,
-				{ command: "echo boundary" },
-				undefined,
-				undefined as never,
-				undefined as never,
-			);
-			if (decision === "reject_always") {
-				await expect(execution).rejects.toThrow(/rejected by user/);
-			} else {
-				await execution;
-			}
-		}
-
-		expect(permissionSpy).toHaveBeenCalledTimes(2);
-		expect(bashTool.executeCalls).toBe(decision === "allow_always" ? 2 : 0);
-	},
-);
-
-// ---------------------------------------------------------------------------
-// 4. Read tool not gated: bridge never called even when bridge is set
-// ---------------------------------------------------------------------------
-
-it("read tool: requestPermission is never called for non-gated tools", async () => {
-	const readTool = makeFakeTool("read");
-	const bridge = makeBridge({ outcome: "selected", optionId: "allow_once", kind: "allow_once" });
-	const permissionSpy = spyOn(bridge, "requestPermission");
-	session = await createSession([readTool], bridge);
-
-	await session.setActiveToolsByName(["read"]);
-	const wrappedRead = session.agent.state.tools.find(t => t.name === "read");
-
-	await wrappedRead!.execute("call-1", {}, undefined, undefined as never, undefined as never);
-
-	expect(permissionSpy).toHaveBeenCalledTimes(0);
-	expect(readTool.executeCalls).toBe(1);
+	expect(bridge.requests).toHaveLength(2);
+	expect(bashTool.executeCalls).toBe(decision === "allow_always" ? 2 : 0);
 });
 
 it("setActiveToolsByName normalizes legacy tool names", async () => {
-	const grepTool = makeFakeTool("grep");
-	const globTool = makeFakeTool("glob");
-	session = await createSession([grepTool, globTool]);
+	await createSession([makeFakeTool("grep"), makeFakeTool("glob")]);
 
-	await session.setActiveToolsByName(["Search", "glob", "grep"]);
+	await session!.setActiveToolsByName(["Search", "glob", "grep"]);
 
-	expect(session.getActiveToolNames()).toEqual(["grep", "glob"]);
+	expect(session!.getActiveToolNames().toSorted()).toEqual(["glob", "grep"]);
+});
+
+// Steering supersedes an open permission dialog (ACP `_session/steering`)
+
+const userSteer = (text: string) => async () => {
+	expect(await session!.joinActiveTurn(text)).toBe(true);
+};
+/** Agent-authored steers never fire the steering-arrival signal. */
+function agentSteer(text: string): void {
+	session!.agent.steer({ role: "user", content: [{ type: "text", text }], timestamp: Date.now() });
+}
+
+it("keeps the dialog open when an agent-authored steer queues mid-dialog", async () => {
+	const deleteTool = makeFakeTool("delete");
+	const { bridge, opened } = dialogBridge();
+	// Aborting the loop steering signal on command mimics the loop's any-source steering poll.
+	const loopSteering = new AbortController();
+	await createSession([deleteTool], {
+		bridge,
+		responses: [deleteResponse, { content: ["done"] }],
+		loopSteeringSignal: loopSteering.signal,
+	});
+	const promptDone = session!.prompt("delete something else");
+	await opened;
+
+	// The loop signal aborts for the agent-authored steer, but no user steering
+	// arrival fired, so the dialog must stay open.
+	agentSteer("agent-authored aside while the dialog is open");
+	loopSteering.abort();
+	expect(await settlesWithin(promptDone, 50)).toBe(false);
+
+	// A user steer through the arrival channel supersedes the dialog: the elicit is
+	// abandoned and the steer is injected at the next batch boundary.
+	await userSteer("wait — the user changed their mind")();
+	await promptDone;
+	expect(deleteTool.executeCalls).toBe(0);
+	expect(messageIndex("user", "the user changed their mind")).toBeGreaterThanOrEqual(0);
+});
+
+it.each<[string, (() => Promise<void>) | undefined, () => Promise<void>, [earlier: string, later: string]]>([
+	// The superseding steer is prioritized (agent.prioritizeSteering, as for the TUI dialog's denying steer).
+	[
+		"the superseding steer ahead of an older queued steer",
+		userSteer("older question about the batch"),
+		userSteer("why this deletion?"),
+		["why this deletion?", "older question about the batch"],
+	],
+	// Regression: the gate promoted *any* queued message older than the dialog-open
+	// baseline, including agent-enqueued steers.
+	[
+		"the superseding user steer ahead of an agent-authored steer",
+		undefined,
+		async () => {
+			agentSteer("agent-authored steer");
+			await userSteer("user steer superseding the dialog")();
+		},
+		["user steer superseding the dialog", "agent-authored steer"],
+	],
+	// Both admissions land before the gate's abort wake runs: promotion is FIFO
+	// within the window, not shadowed by the second group's latest-slot write.
+	[
+		"two steers admitted in one dialog window first-arrival-first",
+		undefined,
+		async () => {
+			const first = session!.joinActiveTurn("first steering question");
+			const second = session!.joinActiveTurn("second steering question");
+			expect(await first).toBe(true);
+			expect(await second).toBe(true);
+		},
+		["first steering question", "second steering question"],
+	],
+])("supersedes an open permission dialog, delivering %s", async (_label, beforeDialog, duringDialog, order) => {
+	const deleteTool = makeFakeTool("delete");
+	const { bridge, opened } = dialogBridge();
+	const held = heldResponse(deleteResponse);
+	await createSession([deleteTool], { bridge, responses: [held.handler, { content: ["a"] }, { content: ["b"] }] });
+
+	const promptDone = session!.prompt("delete something");
+	await withTimeout(held.started, 5_000, "Held turn stream never started");
+	await beforeDialog?.();
+	held.release();
+	await opened;
+	await duringDialog();
+	await promptDone;
+	await session!.waitForIdle();
+
+	expect(deleteTool.executeCalls).toBe(0);
+	const earlierIndex = messageIndex("user", order[0]);
+	expect(earlierIndex).toBeGreaterThanOrEqual(0);
+	expect(messageIndex("user", order[1])).toBeGreaterThan(earlierIndex);
+});
+
+it("parks a steer that lands mid-dispatch until the owning prompt goes live, then injects it", async () => {
+	// A steer arriving while the owning prompt is reserved but still dispatching
+	// must neither be refused (agent-shell would interrupt the very turn it
+	// targeted) nor injected mid-dispatch: it parks, admits when the run goes
+	// live, and the loop's boundary poll delivers it into that run.
+	const keyGate = Promise.withResolvers<void>();
+	const dispatched = Promise.withResolvers<void>();
+	let keyCalls = 0;
+	const getApiKey = (): Promise<string> | string => {
+		if (++keyCalls > 1) return "test-key";
+		dispatched.resolve();
+		return keyGate.promise.then(() => "test-key");
+	};
+	await createSession([], {
+		bridge: { capabilities: {} },
+		responses: [{ content: ["first"] }, { content: ["steer answer"] }],
+		getApiKey,
+	});
+
+	const promptDone = session!.prompt("first");
+	await dispatched.promise;
+	expect(session!.isStreaming).toBe(true);
+	expect(session!.agent.state.isStreaming).toBe(false);
+	const admitted = session!.joinActiveTurn("steer the dispatching turn");
+	expect(await settlesWithin(admitted, 40)).toBe(false);
+
+	keyGate.resolve();
+	expect(await admitted).toBe(true);
+	await promptDone;
+	await session!.waitForIdle();
+
+	const steerIndex = messageIndex("user", "steer the dispatching turn");
+	expect(steerIndex).toBeGreaterThanOrEqual(0);
+	expect(messageIndex("assistant", "steer answer")).toBeGreaterThan(steerIndex);
+});
+
+it("refuses a steer into an agent-initiated turn whose output has no client forwarder", async () => {
+	// An idle `triggerTurn` custom message starts a turn no client prompt owns,
+	// so its output has no forwarder: a mid-run steer is refused (the host
+	// resubmits via session/prompt) instead of being admitted and dropped.
+	const held = heldResponse({ content: ["agent-initiated done"] });
+	await createSession([], { bridge: { capabilities: {} }, responses: [held.handler] });
+	const sent = session!.sendCustomMessage(
+		{ customType: "background", content: "do work", display: false },
+		{ deliverAs: "nextTurn", triggerTurn: true },
+	);
+	await held.started;
+	expect(session!.agent.state.isStreaming).toBe(true);
+	expect(session!.isStreaming).toBe(true);
+
+	expect(await session!.joinActiveTurn("steer the agent-initiated turn")).toBe(false);
+	expect(session!.getQueuedMessages().steering).toEqual([]);
+	held.release();
+	await sent;
+	await session!.waitForIdle();
+	expect(messageIndex("user", "steer the agent-initiated turn")).toBe(-1);
+});
+
+it("parks a steer submitted before the owning prompt's dispatch preprocessing", async () => {
+	// The submission's synchronous prefix reserves the client claim before any
+	// preprocessing await, so a steer in that window parks and injects instead of
+	// being declined (which made the host's resubmission cancel the prompt).
+	await createSession([makeFakeTool("noop")], {
+		bridge: makeBridge({ outcome: "cancelled" }),
+		responses: [{ content: ["ok"] }],
+	});
+
+	const dispatched = session!.prompt("hello there");
+	const steer = session!.joinActiveTurn("steer the dispatching prompt");
+	expect(await steer).toBe(true);
+	expect(await dispatched).toBe(true);
+	await session!.waitForIdle();
 });

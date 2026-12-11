@@ -3,7 +3,7 @@
  * (`rules/runtime/behavior.kdl`): provider/model heuristics that run before
  * or outside exact bundled-model lookup — responses routing, API routing,
  * quota tiers, plan requirements, model limits, roster and discovery-mode
- * exclusions, hosted defaults, and pricing peers.
+ * exclusions, hosted defaults, pricing peers, and per-role default models.
  */
 import { globMatch } from "./cascade";
 import rules from "./rules.json";
@@ -35,52 +35,6 @@ export function isLikelyOpenAIResponsesId(model: string): boolean {
 	return rule.includePrefixes.some(prefix => model.startsWith(prefix));
 }
 
-/**
- * Additional catalog-declared operations for a discovered provider/model pair
- * (e.g. `generate_image`), augmenting provider discovery metadata.
- */
-export function modelOperationOverrides(provider: string, model: string): readonly string[] {
-	const lower = model.toLowerCase();
-	const out: string[] = [];
-	for (const rule of behavior.modelOperations) {
-		if (rule.provider !== provider || !matchesList(rule.models, lower, lower)) continue;
-		for (const operation of rule.operations) {
-			if (!out.includes(operation)) out.push(operation);
-		}
-	}
-	return out;
-}
-
-/**
- * Splits a Cursor effort-suffixed OpenAI sibling id into its base id and
- * declared effort tier. The family gate requires the declared marker
- * (`gpt-`) followed immediately by an ASCII digit; matching stays
- * case-sensitive to preserve Cursor wire-id behavior.
- */
-export function cursorEffortSuffix(model: string): { base: string; tier: string } | undefined {
-	const rule = behavior.cursorEffort;
-	if (!rule) return undefined;
-	for (const tier of rule.tiers) {
-		if (!model.endsWith(tier)) continue;
-		const prefix = model.slice(0, model.length - tier.length);
-		if (!prefix.endsWith("-")) continue;
-		const base = prefix.slice(0, -1);
-		let family = false;
-		let index = base.indexOf(rule.familyMarker);
-		while (index !== -1) {
-			const next = base.charCodeAt(index + rule.familyMarker.length);
-			if (next >= 48 && next <= 57) {
-				family = true;
-				break;
-			}
-			index = base.indexOf(rule.familyMarker, index + 1);
-		}
-		if (!family) return undefined;
-		return { base, tier };
-	}
-	return undefined;
-}
-
 /** Fixed Cursor `requestedModel` parameters declared for an exact wire model. */
 export function cursorModelParameters(model: string): readonly { id: string; value: string }[] {
 	return behavior.cursorParameters.filter(parameter => parameter.model === model);
@@ -103,19 +57,28 @@ export function quotaTierFor(provider: string, model: string): string | undefine
 	return rule.defaultTier;
 }
 
-/** UTC offset for a provider's timezone-naive absolute retry-reset timestamps. */
-export function retryResetTimezoneOffsetFor(provider: string): string | undefined {
-	return behavior.retryResetTimezones.find(rule => rule.provider === provider)?.offset;
+/** Every quota scope a provider's `quota-tiers` rule declares (tiers, fallbacks, default), in authored order. */
+export function quotaTierLabels(provider: string): readonly string[] {
+	const rule = behavior.quotaTiers.find(candidate => candidate.provider === provider);
+	if (!rule) return [];
+	const labels = new Set<string>();
+	for (const tier of rule.tiers) labels.add(tier.label);
+	for (const fallback of rule.fallbacks) labels.add(fallback.label);
+	if (rule.defaultTier !== undefined) labels.add(rule.defaultTier);
+	return [...labels];
 }
 
-/** Whether a provider has catalog-authored model quota scopes. */
-export function hasQuotaTierPolicy(provider: string): boolean {
-	return behavior.quotaTiers.some(rule => rule.provider === provider);
-}
-
-/** The provider-default wire model for a model-less hosted operation. */
-export function hostedDefaultModel(provider: string): string | undefined {
-	return behavior.hostedDefaults.find(entry => entry.provider === provider)?.model;
+/** UTC offset for a provider's timezone-naive reset stamps, including its declared upstream endpoint. */
+export function retryResetTimezoneOffsetFor(provider: string, baseUrl?: string): string | undefined {
+	const direct = behavior.retryResetTimezones.find(rule => rule.provider === provider);
+	if (direct) return direct.offset;
+	if (baseUrl === undefined) return undefined;
+	// Custom providers keep the configured spelling; the completions transport
+	// strips trailing slashes before issuing the request, so match the same way.
+	const normalizedBaseUrl = baseUrl.replace(/\/+$/, "");
+	return behavior.retryResetTimezones.find(
+		rule => rule.baseUrl !== undefined && rule.baseUrl.replace(/\/+$/, "") === normalizedBaseUrl,
+	)?.offset;
 }
 
 /** One resolved API route for a provider model id. */
@@ -124,6 +87,8 @@ export interface ApiRouteMatch {
 	api: string;
 	/** Wire id after prefix stripping, when the route declares `strip-prefix`. */
 	requestModelId?: string;
+	/** True when no explicit `route` matched and the table's `default` API was returned. */
+	isDefault?: true;
 }
 
 /**
@@ -144,7 +109,7 @@ export function apiRouteFor(provider: string, model: string): ApiRouteMatch | un
 		}
 		return out;
 	}
-	return table.default !== undefined ? { api: table.default } : undefined;
+	return table.default !== undefined ? { api: table.default, isDefault: true } : undefined;
 }
 
 /** Exact model ids named by a provider's api-routes rules (cache-migration drop lists). */
@@ -204,6 +169,11 @@ export function isBareIdReferenceProvider(provider: string): boolean {
 	return !behavior.referenceIsolatedProviders.includes(provider);
 }
 
+/** Whether a host's prefix cache should use append-only conversation context by default. */
+export function prefersAppendOnlyContext(provider: string): boolean {
+	return behavior.appendOnlyContextProviders.includes(provider);
+}
+
 /** The declared subscription tier required to use a provider model id, if any. */
 export function planRequirementFor(provider: string, model: string): string | undefined {
 	const rule = behavior.planRequirements.find(candidate => candidate.provider === provider);
@@ -224,4 +194,12 @@ export function pricingPeerFor(
 	if (!rule) return undefined;
 	const alias = rule.aliases.find(candidate => candidate.model === model);
 	return { peers: rule.peers, peerId: alias?.peerId ?? model };
+}
+
+/**
+ * Built-in default model selector chains per agent role (`smol`, `slow`,
+ * `image`, …), most preferred first, in declaration order.
+ */
+export function roleDefaultModels(): Readonly<Record<string, readonly string[]>> {
+	return behavior.roleDefaults;
 }

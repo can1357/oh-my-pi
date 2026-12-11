@@ -5,21 +5,21 @@
  * recognize a worker before importing protocol/runtime graphs whose top-level
  * evaluation is unnecessary in an ordinary interactive process.
  */
-/** Blob-broker selector shared by the CLI dispatcher and worker launcher. */
-export const BLOB_BROKER_WORKER_ARG = "__omp_worker_blob_broker";
+/** Background self-update selector shared by the CLI dispatcher and `cli/auto-update.ts`. */
+export const AUTO_UPDATE_WORKER_ARG = "__omp_worker_auto_update";
 /** Computer-worker selector shared by the CLI dispatcher and worker launcher. */
 export const COMPUTER_WORKER_ARG = "__omp_worker_computer";
-/** Daemon-broker selector shared by the CLI dispatcher and worker launcher. */
-export const DAEMON_BROKER_WORKER_ARG = "__omp_worker_daemon_broker";
-/** IDA-host selector shared by the CLI dispatcher and the broker daemon spec. */
-export const IDA_HOST_WORKER_ARG = "__omp_worker_ida_host";
-/** LSP-multiplexer selector shared by the CLI dispatcher and worker launcher. */
-export const LSP_MUX_WORKER_ARG = "__omp_worker_lsp_mux";
 /** Parent-death watchdog thread selector shared by the CLI dispatcher and `startParentWatchdog`. */
 export const PARENT_WATCHDOG_WORKER_ARG = "__omp_worker_parent_watchdog";
+/** Subagent host worker selector shared by the CLI dispatcher and `SubagentWorker`. */
+export const SUBAGENT_WORKER_ARG = "__omp_worker_subagent";
 /** Activity-worker selector shared by the CLI dispatcher and worker launcher. */
 export const STATS_ACTIVITY_WORKER_ARG = "__omp_worker_stats_activity";
-/** Text-prediction daemon selector shared by the CLI dispatcher and the broker daemon spec. */
-export const TEXT_PREDICT_WORKER_ARG = "__omp_worker_text_predict";
-/** Terminal-output selector shared by the CLI dispatcher and worker launcher. */
-export const TERMINAL_OUTPUT_WORKER_ARG = "__omp_worker_terminal_output";
+/** Background judgment cache migration and compaction. */
+export const JUDGMENT_CACHE_WORKER_ARG = "__omp_worker_judgment_cache";
+/** Mnemopi store worker selector shared by the CLI dispatcher and `mnemopi/bank.ts`. */
+export const MNEMOPI_STORE_WORKER_ARG = "__omp_worker_mnemopi_store";
+/** Transcript-index worker selector shared by the CLI dispatcher and `transcript-index-client.ts`. */
+export const TRANSCRIPT_INDEX_WORKER_ARG = "__omp_worker_transcript_index";
+/** Probe-only session ownership and move-control daemon bridge. */
+export const SESSION_LEASE_WORKER_ARG = "__omp_worker_session_lease";

@@ -10,7 +10,11 @@ const DAY = 24 * HOUR;
 export function formatDuration(ms: number): string {
 	if (!Number.isFinite(ms) || ms <= 0) return "0ms";
 	if (ms < SEC) return `${Math.floor(ms)}ms`;
-	if (ms < MIN) return `${(ms / SEC).toFixed(1)}s`;
+	if (ms < MIN) {
+		// Round to tenths first: `toFixed(1)` alone turns 59.95s+ into an impossible `60.0s`.
+		const tenths = Math.round(ms / 100);
+		return tenths < 600 ? `${(tenths / 10).toFixed(1)}s` : "1m";
+	}
 	if (ms < HOUR) {
 		const mins = Math.floor(ms / MIN);
 		const secs = Math.floor((ms % MIN) / SEC);
@@ -29,10 +33,14 @@ export function formatDuration(ms: number): string {
 /**
  * Format a number with K/M/B suffix for compact display.
  * Uses 1 decimal for small leading digits when non-zero, rounded otherwise.
+ * Values below 1,000 print as-is unless `maxFractionDigits` caps their decimals.
  * Examples: "999", "1K", "1.5K", "25K", "1M", "1.5M", "25M", "1.5B"
  */
-export function formatNumber(n: number): string {
-	if (n < 1_000) return n.toString();
+export function formatNumber(n: number, maxFractionDigits?: number): string {
+	if (n < 1_000) {
+		if (maxFractionDigits === undefined || Number.isInteger(n)) return n.toString();
+		return Number(n.toFixed(maxFractionDigits)).toString();
+	}
 	if (n < 10_000) return `${trim1(n / 1_000)}K`;
 	if (n < 1_000_000) return `${Math.round(n / 1_000)}K`;
 	if (n < 10_000_000) return `${trim1(n / 1_000_000)}M`;
@@ -76,7 +84,7 @@ export function countNewlines(text: string): number {
 
 /**
  * Truncate a string to maxLen characters, appending an ellipsis if truncated.
- * For display-width-aware truncation (terminals), use truncateToWidth from @oh-my-pi/pi-tui.
+ * For display-width-aware truncation (terminals), use `truncate` from @oh-my-pi/pi-tui/text/width.
  */
 export function truncate(str: string, maxLen: number, ellipsis = "…"): string {
 	if (str.length <= maxLen) return str;
@@ -102,13 +110,31 @@ export function formatAge(ageSeconds: number | null | undefined): string {
 	const days = Math.floor(hours / 24);
 	const weeks = Math.floor(days / 7);
 	const months = Math.floor(days / 30);
+	const years = Math.floor(days / 365);
 
+	if (years > 0) return `${years}y ago`;
 	if (months > 0) return `${months}mo ago`;
 	if (weeks > 0) return `${weeks}w ago`;
 	if (days > 0) return `${days}d ago`;
 	if (hours > 0) return `${hours}h ago`;
 	if (mins > 0) return `${mins}m ago`;
 	return "just now";
+}
+
+/**
+ * Compact suffix-free age of a span of at least a minute (`5m`, `3h`, `2d`, `1w`, `4mo`, `1y`),
+ * shared by dense UI columns that print ages without "ago".
+ */
+export function formatCompactAge(seconds: number): string {
+	const minutes = Math.floor(seconds / 60);
+	if (minutes < 60) return `${minutes}m`;
+	const hours = Math.floor(minutes / 60);
+	if (hours < 24) return `${hours}h`;
+	const days = Math.floor(hours / 24);
+	if (days < 7) return `${days}d`;
+	if (days < 30) return `${Math.floor(days / 7)}w`;
+	if (days < 365) return `${Math.floor(days / 30)}mo`;
+	return `${Math.floor(days / 365)}y`;
 }
 
 /**
@@ -119,6 +145,35 @@ export function pluralize(label: string, count: number): string {
 	if (/(?:ch|sh|s|x|z)$/i.test(label)) return `${label}es`;
 	if (/[^aeiou]y$/i.test(label)) return `${label.slice(0, -1)}ies`;
 	return `${label}s`;
+}
+
+const ROMAN_NUMERALS: readonly (readonly [number, string])[] = [
+	[1000, "M"],
+	[900, "CM"],
+	[500, "D"],
+	[400, "CD"],
+	[100, "C"],
+	[90, "XC"],
+	[50, "L"],
+	[40, "XL"],
+	[10, "X"],
+	[9, "IX"],
+	[5, "V"],
+	[4, "IV"],
+	[1, "I"],
+];
+
+/** One-based ASCII roman numeral (I, II, IV, …; "" below 1); shared by every todo phase header renderer. */
+export function romanNumeral(oneBasedIndex: number): string {
+	let out = "";
+	let rest = oneBasedIndex;
+	for (const [value, symbol] of ROMAN_NUMERALS) {
+		while (rest >= value) {
+			out += symbol;
+			rest -= value;
+		}
+	}
+	return out;
 }
 
 /**

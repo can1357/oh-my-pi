@@ -3,6 +3,8 @@ import type { AuthCredential, OAuthCredential } from "./types";
 import type { CredentialPool } from "./pool";
 import type { Provider } from "../types";
 import type { UsageCredential, UsageProvider, UsageReport } from "../usage";
+import { DEFAULT_CLAUDE_API_BASE_URL, normalizeClaudeApiBaseUrl } from "../usage/claude-api";
+import { isRecord } from "../utils";
 
 const USAGE_CACHE_PREFIX = "usage_cache:";
 const USAGE_FORCE_REFRESH_CACHE_PREFIX = "force-refresh:";
@@ -29,11 +31,31 @@ const USAGE_FORCE_REFRESH_TTL_MS = 5 * 60_000;
 export const DEFAULT_USAGE_REQUEST_TIMEOUT_MS = 10_000;
 
 /** A single usage fetch target; used by usage probes and the cache. */
-export type UsageRequestDescriptor = { provider: Provider; credential: UsageCredential; baseUrl?: string };
+export type UsageRequestDescriptor = {
+	provider: Provider;
+	credential: UsageCredential;
+	baseUrl?: string;
+	/**
+	 * Durable storage row id of the credential this probe runs as, when the
+	 * request came from a stored row. Attribution metadata only: deliberately
+	 * excluded from {@link UsageCache.reportKey}/{@link UsageCache.reportsKey},
+	 * which key by credential material so cached reports stay shared across
+	 * row-id changes.
+	 */
+	credentialId?: number;
+};
 /** Forced-refresh markers active for one reports pass; used by UsageService. */
 export type ForcedUsageRefresh = { all: boolean; providers: Set<Provider> };
 /** Cached value and its logical expiry; used by UsageService. */
 export type UsageCacheEntry<T> = { value: T; expiresAt: number };
+/**
+ * A confirmed saved-reset spend; used by ResetCredits to invalidate the spent
+ * account's snapshot. Without `credentialId` no snapshot is rewritten: the call
+ * is a plain invalidate. `cleared` holds the restored limit ids when the
+ * provider named them. `spentAt` bounds when a spend that was confirmed late
+ * happened: a report fetched after it may already show the spend.
+ */
+export type SpentReset = { credentialId?: number; cleared?: readonly string[]; spentAt?: number };
 
 function parseUsageCacheEntry<T>(raw: string): UsageCacheEntry<T> | undefined {
 	try {
@@ -51,6 +73,32 @@ function withoutRawPayload(value: unknown): unknown {
 	if (value === null || typeof value !== "object" || !("raw" in value)) return value;
 	const { raw: _raw, ...rest } = value;
 	return rest;
+}
+
+/**
+ * What survives of a report once its account spends a saved reset: the spent
+ * inventory and the restored limits go. Without the restored limit ids no
+ * quota value is known to still hold, so nothing survives. A report fetched
+ * after the spend is kept: its limits may already be used up again. Both stamps
+ * have millisecond resolution, and a report fetched in the millisecond the
+ * claim was sent cannot reflect it, so a tie counts as pre-spend.
+ */
+function withoutSpentReset(report: UsageReport, { cleared, spentAt }: SpentReset): UsageReport | null {
+	if (spentAt !== undefined && report.fetchedAt > spentAt) return report;
+	if (!cleared) return null;
+	const { resetCredits: _spent, ...rest } = report;
+	return { ...rest, limits: report.limits.filter(limit => !cleared.includes(limit.id)) };
+}
+
+/**
+ * End of a cached value's durable retention. A report is retained for 24h past
+ * its last successful fetch, so re-storing it as a failure fallback never
+ * extends that window; other values are retained for 24h from now.
+ */
+function retentionDeadline(value: unknown): number {
+	const fetchedAt = isRecord(value) ? value.fetchedAt : undefined;
+	const start = typeof fetchedAt === "number" && Number.isFinite(fetchedAt) && fetchedAt > 0 ? fetchedAt : Date.now();
+	return start + USAGE_LAST_GOOD_RETENTION_MS;
 }
 
 /** Convert a stored credential for usage providers; used by usage and health services. */
@@ -73,6 +121,7 @@ export function buildUsageCredential(credential: AuthCredential): UsageCredentia
 		orgName: credential.orgName,
 		enterpriseUrl: credential.enterpriseUrl,
 		apiEndpoint: credential.apiEndpoint,
+		kiroProfileArn: credential.kiroProfileArn,
 		region: credential.region,
 		inferenceRegion: credential.inferenceRegion,
 		activeOrganizationId: credential.activeOrganizationId,
@@ -161,10 +210,6 @@ export class UsageCache {
 		return this.#epoch;
 	}
 
-	bumpEpoch(): void {
-		this.#epoch += 1;
-	}
-
 	/** Identifies confirmed recoveries that supersede an in-flight failed probe. */
 	recoveryEpoch(provider: Provider): number {
 		return this.#recoveryEpochs.get(provider) ?? 0;
@@ -203,15 +248,19 @@ export class UsageCache {
 		return parseUsageCacheEntry<T>(raw);
 	}
 
+	/** Last successful report under `key` while inside its retention window; the failure-path fallback. */
+	lastGood(key: string): UsageReport | null {
+		const report = this.getStale<UsageReport | null>(key)?.value;
+		return report && Date.now() < retentionDeadline(report) ? report : null;
+	}
+
 	set<T>(key: string, entry: UsageCacheEntry<T>): void {
 		const value = withoutRawPayload(entry.value);
-		const payload = JSON.stringify({
-			value,
-			expiresAt: entry.expiresAt,
-		});
-		const durableExpiresAt =
-			value === null ? entry.expiresAt : Math.max(entry.expiresAt, Date.now() + USAGE_LAST_GOOD_RETENTION_MS);
-		this.#store.setCache(`${USAGE_CACHE_PREFIX}${key}`, payload, Math.floor(durableExpiresAt / 1000));
+		const deadline = value === null ? undefined : retentionDeadline(value);
+		// Failure cooldowns must not make a last-good report fresh beyond retention.
+		const expiresAt = deadline === undefined ? entry.expiresAt : Math.min(entry.expiresAt, deadline);
+		const payload = JSON.stringify({ value, expiresAt });
+		this.#store.setCache(`${USAGE_CACHE_PREFIX}${key}`, payload, Math.floor((deadline ?? expiresAt) / 1000));
 	}
 
 	deletePrefix(prefix: string): boolean {
@@ -220,8 +269,19 @@ export class UsageCache {
 		return true;
 	}
 
-	#normalizeUsageBaseUrl(baseUrl?: string): string {
-		return baseUrl?.trim().replace(/\/+$/, "") ?? "";
+	/**
+	 * Claude serves usage from its API root, so `/v1` and `/api/oauth` base URLs share one report.
+	 * The default root keeps the `default` key reports were cached under before this normalization.
+	 */
+	#reportBaseUrl(request: Pick<UsageRequestDescriptor, "provider" | "baseUrl">): string {
+		if (request.provider !== "anthropic") return request.baseUrl?.trim().replace(/\/+$/, "") || "default";
+		const root = normalizeClaudeApiBaseUrl(request.baseUrl);
+		return root === DEFAULT_CLAUDE_API_BASE_URL ? "default" : root;
+	}
+
+	/** Endpoint-wide 429 cooldown: the usage endpoint limits per source IP, not per account. */
+	throttleKey(request: Pick<UsageRequestDescriptor, "provider" | "baseUrl">): string {
+		return `usage-throttle:${this.#usageCacheProviderKey(request.provider)}:${this.#reportBaseUrl(request)}`;
 	}
 
 	#usageCacheProviderKey(provider: Provider): string {
@@ -278,7 +338,7 @@ export class UsageCache {
 	}
 
 	reportKey(request: UsageRequestDescriptor): string {
-		const baseUrl = this.#normalizeUsageBaseUrl(request.baseUrl) || "default";
+		const baseUrl = this.#reportBaseUrl(request);
 		const identity = usageCacheIdentity(request.credential);
 		const providerKey = this.#usageCacheProviderKey(request.provider);
 		const cacheKey = `${USAGE_REPORT_KEY_PREFIX}${providerKey}:${baseUrl}:${identity}`;
@@ -292,7 +352,7 @@ export class UsageCache {
 		const snapshot = requests
 			.map(request => {
 				const providerKey = this.#usageCacheProviderKey(request.provider);
-				return `${providerKey}:${this.#normalizeUsageBaseUrl(request.baseUrl) || "default"}:${usageCacheIdentity(request.credential)}`;
+				return `${providerKey}:${this.#reportBaseUrl(request)}:${usageCacheIdentity(request.credential)}`;
 			})
 			.sort()
 			.join("\n");
@@ -302,27 +362,25 @@ export class UsageCache {
 	/**
 	 * Force the next usage fetch for `provider` to bypass the 5-min cache, so
 	 * `/usage` reflects a freshly-redeemed reset instead of stale numbers.
-	 * `resetSpentCredentialId` also forgets that credential's cached saved-reset
-	 * block, so a failed follow-up reset probe cannot carry the pre-spend
-	 * inventory forward.
+	 * `spentReset` also rewrites that credential's snapshot with
+	 * {@link withoutSpentReset}, so a failed follow-up probe can neither carry
+	 * the pre-spend inventory forward nor keep selection gating on the limits
+	 * the reset restored.
 	 */
-	invalidate(provider: string, baseUrl?: string, options?: { resetSpentCredentialId?: number }): void {
+	invalidate(provider: string, baseUrl?: string, spentReset?: SpentReset): void {
 		this.#epoch += 1;
 		const expired = Date.now() - 1;
 		for (const entry of this.#pool.entries(provider)) {
 			if (entry.credential.type !== "oauth") continue;
 			const cacheKey = this.reportKey(oauthUsageRequest(provider, entry.credential, baseUrl));
 			let value = this.getStale<UsageReport | null>(cacheKey)?.value ?? null;
-			if (value?.resetCredits && entry.id === options?.resetSpentCredentialId) {
-				const { resetCredits: _spent, ...rest } = value;
-				value = rest;
-			}
+			if (value && entry.id === spentReset?.credentialId) value = withoutSpentReset(value, spentReset);
 			this.set(cacheKey, { value, expiresAt: expired });
 		}
 	}
 
 	/** A confirmed reset permits one fresh probe even during a pre-reset failure cooldown. */
-	invalidateAfterReset(provider: Provider, baseUrl?: string, options?: { resetSpentCredentialId?: number }): void {
+	invalidateAfterReset(provider: Provider, baseUrl: string | undefined, spentReset: SpentReset): void {
 		this.#recoveryEpochs.set(provider, this.recoveryEpoch(provider) + 1);
 		this.#bumpRefreshEpoch(provider);
 		if (!this.deletePrefix(`failure:report:${this.#usageCacheProviderKey(provider)}:`)) {
@@ -332,7 +390,10 @@ export class UsageCache {
 			}
 			for (const key of keys) this.set(this.failureKey(key), { value: null, expiresAt: 0 });
 		}
-		this.invalidate(provider, baseUrl, options);
+		if (!this.deletePrefix(`usage-throttle:${this.#usageCacheProviderKey(provider)}:`)) {
+			this.set(this.throttleKey({ provider, baseUrl }), { value: null, expiresAt: 0 });
+		}
+		this.invalidate(provider, baseUrl, spentReset);
 	}
 
 	/**

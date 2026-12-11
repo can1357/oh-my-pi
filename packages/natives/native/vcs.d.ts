@@ -1,5 +1,6 @@
 import type {
 	VcsCloneOptions,
+	VcsGitDiscoverOptions,
 	VcsGitRepo,
 	VcsGitRepoInfo,
 	VcsHunkSelection,
@@ -22,6 +23,7 @@ export interface VcsError extends Error {
 	code:
 		| "NotARepository"
 		| "RefNotFound"
+		| "HeadMoved"
 		| "ObjectNotFound"
 		| "EmptyCherryPick"
 		| "Conflict"
@@ -45,7 +47,7 @@ export declare function isVcsError(error: unknown): error is VcsError;
 export declare function isEmptyCherryPick(error: unknown): error is VcsError & { code: "EmptyCherryPick" };
 
 /** Discover the git repository containing `dir`; `null` outside any checkout. */
-export declare function git(dir: string): VcsGitRepo | null;
+export declare function git(dir: string, options?: VcsGitDiscoverOptions): VcsGitRepo | null;
 /** Discover the repository owning `dir`; `null` outside any repository. */
 export declare function repo(dir: string): VcsRepo | null;
 /** Like {@link repo}, but equal-root jj+git ties prefer Jujutsu for display. Git-safe automation must keep using {@link repo}. */
@@ -55,7 +57,7 @@ export declare function repoForDisplay(dir: string): VcsRepo | null;
 export declare function require(dir: string, ...features: VcsFeature[]): VcsRepo;
 
 /** Like {@link git}, but throws a `NotARepository` {@link VcsError}. */
-export declare function requireGit(dir: string): VcsGitRepo;
+export declare function requireGit(dir: string, options?: VcsGitDiscoverOptions): VcsGitRepo;
 
 /** Repository metadata only (cheap fs walk) — for synchronous render paths. */
 export declare function gitInfo(dir: string): VcsGitRepoInfo | null;
@@ -81,6 +83,9 @@ export declare function detachGitDir(
 	signal?: AbortSignal,
 ): Promise<"no-git" | "independent" | "detached">;
 
+/** Preserve isolation-local Git objects in the source without changing its refs or index. */
+export declare function copyGitObjects(isolationRoot: string, sourceRoot: string): Promise<void>;
+
 /** Run Git's checkout hook in a new linked worktree and return its output and exit status. */
 export declare function runPostCheckoutHook(
 	worktreeRoot: string,
@@ -95,9 +100,3 @@ export declare function validateHunkSelections(
 	rawDiff: string,
 	selections: VcsHunkSelection[],
 ): VcsHunkSelectionError[];
-
-/** Stat-poll interval for {@link watch}. */
-export declare const HEAD_WATCH_INTERVAL_MS: number;
-
-/** Watch a repository for head changes; returns a disposer. */
-export declare function watch(repo: VcsRepo, onChange: () => void, intervalMs?: number): () => void;

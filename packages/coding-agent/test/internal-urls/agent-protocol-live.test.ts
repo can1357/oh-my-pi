@@ -1,20 +1,16 @@
-/**
- * `read agent://<id>` for agents that have not published `<id>.md` yet. The
- * id resolves through the same registry `write agent://<id>` messages, so a
- * running agent answers with its status and progress instead of `Not found`.
- */
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { InternalUrlRouter } from "@oh-my-pi/pi-coding-agent/internal-urls";
 import { resetRegisteredArtifactDirsForTests } from "@oh-my-pi/pi-coding-agent/internal-urls/registry-helpers";
+import * as mesh from "@oh-my-pi/pi-coding-agent/irc/mesh";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
-import { CURRENT_SESSION_VERSION } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { ReadTool } from "@oh-my-pi/pi-coding-agent/tools/read";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import { readText, sessionJsonl, userMessage } from "../helpers/ucodingagen8";
 
 let tempDir: TempDir;
 let rootSessionFile: string;
@@ -24,7 +20,7 @@ function liveSession(messages: unknown[]): AgentSession {
 	return { messages, sessionManager: { getArtifactsDir: () => artifactsDir } } as unknown as AgentSession;
 }
 
-function assistantText(text: string): unknown {
+function assistantText(text: string) {
 	return { role: "assistant", content: [{ type: "text", text }], timestamp: 1 };
 }
 
@@ -52,30 +48,32 @@ function registerSub(id: string, parentId: string, session: AgentSession, status
 	});
 }
 
-async function readText(url: string): Promise<string> {
+async function read(url: string, settings = Settings.isolated()): Promise<string> {
 	const session: ToolSession = {
 		cwd: tempDir.path(),
 		hasUI: false,
 		getSessionFile: () => rootSessionFile,
 		getSessionSpawns: () => "*",
 		getArtifactsDir: () => artifactsDir,
-		allocateOutputArtifact: async toolType => ({
+		allocateOutputArtifact: async () => ({
 			id: "agent-read",
-			path: path.join(artifactsDir, `agent-read.${toolType}.log`),
+			path: path.join(artifactsDir, `agent-read.log`),
 		}),
-		settings: Settings.isolated(),
+		settings,
 	};
 	const result = await new ReadTool(session).execute("agent-read", { path: url });
-	const output = result.content.find(part => part.type === "text");
-	if (output?.type !== "text") throw new Error("Expected text output");
-	return output.text;
+	return readText(result);
+}
+
+function reset() {
+	AgentRegistry.resetGlobalForTests();
+	InternalUrlRouter.resetForTests();
+	resetRegisteredArtifactDirsForTests();
 }
 
 describe("agent:// for agents without a published output", () => {
 	beforeEach(async () => {
-		AgentRegistry.resetGlobalForTests();
-		InternalUrlRouter.resetForTests();
-		resetRegisteredArtifactDirsForTests();
+		reset();
 		tempDir = TempDir.createSync("omp-agent-live-");
 		rootSessionFile = path.join(tempDir.path(), "session.jsonl");
 		artifactsDir = rootSessionFile.slice(0, -6);
@@ -90,16 +88,15 @@ describe("agent:// for agents without a published output", () => {
 	});
 
 	afterEach(() => {
-		InternalUrlRouter.resetForTests();
-		AgentRegistry.resetGlobalForTests();
-		resetRegisteredArtifactDirsForTests();
+		vi.restoreAllMocks();
+		reset();
 		tempDir.removeSync();
 	});
 
 	it("reads a running agent with no output artifact as its status and latest text", async () => {
 		registerSub("Builder", "Main", liveSession([assistantText("compiling the folder sources")]));
 
-		const text = await readText("agent://Builder");
+		const text = await read("agent://Builder");
 
 		expect(text).toContain("Builder (running)");
 		expect(text).toContain("compiling the folder sources");
@@ -109,12 +106,9 @@ describe("agent:// for agents without a published output", () => {
 		registerSub("Builder", "Main", liveSession([]));
 		registerSub("Builder.Child", "Builder", liveSession([assistantText("child is scanning")]));
 
-		const resource = await InternalUrlRouter.instance().resolve("agent://Builder.Child", {
-			sessionFile: rootSessionFile,
-		});
-
-		expect(resource.content).toContain("Builder.Child (running)");
-		expect(resource.content).toContain("child is scanning");
+		const text = await read("agent://Builder.Child");
+		expect(text).toContain("Builder.Child (running)");
+		expect(text).toContain("child is scanning");
 	});
 
 	it("shows every accepted non-terminal yield section of a running agent", async () => {
@@ -127,7 +121,7 @@ describe("agent:// for agents without a published output", () => {
 			]),
 		);
 
-		const text = await readText("agent://CodeBuildFolderSources");
+		const text = await read("agent://CodeBuildFolderSources");
 
 		expect(text).toContain("code-ready");
 		expect(text).toContain('"src/b.ts"');
@@ -136,18 +130,14 @@ describe("agent:// for agents without a published output", () => {
 	});
 
 	it("reads a parked agent's progress from its retained session file", async () => {
-		const timestamp = new Date().toISOString();
-		const entry = (id: string, parentId: string | null, message: unknown) =>
-			JSON.stringify({ type: "message", id, parentId, timestamp, message });
 		const transcript = path.join(artifactsDir, "Parked.jsonl");
 		await Bun.write(
 			transcript,
-			[
-				JSON.stringify({ type: "session", version: CURRENT_SESSION_VERSION, id: "parked", timestamp, cwd: "/tmp" }),
-				entry("m1", null, { role: "user", content: "go", timestamp: 1 }),
-				entry("m2", "m1", yieldResult(["code-ready"], { files: ["src/parked.ts"] })),
-				entry("m3", "m2", { ...(assistantText("parked mid-run") as object), stopReason: "stop" }),
-			].join("\n"),
+			sessionJsonl("parked", [
+				{ type: "message", id: "m1", message: userMessage("go") },
+				{ type: "message", id: "m2", message: yieldResult(["code-ready"], { files: ["src/parked.ts"] }) },
+				{ type: "message", id: "m3", message: { ...assistantText("parked mid-run"), stopReason: "stop" } },
+			]),
 		);
 		AgentRegistry.global().register({
 			id: "Parked",
@@ -159,11 +149,40 @@ describe("agent:// for agents without a published output", () => {
 			status: "parked",
 		});
 
-		const text = await readText("agent://Parked");
+		const text = await read("agent://Parked");
 
 		expect(text).toContain("Parked (parked)");
 		expect(text).toContain('"src/parked.ts"');
 		expect(text).toContain("parked mid-run");
+	});
+
+	// Regression: a main agent never writes `<id>.md`, yet its progress view said its run
+	// would publish one and its JSON-path read said the output was "not published yet".
+	it("reads the main agent without promising an output it never publishes", async () => {
+		const text = await read("agent://Main");
+
+		expect(text).toContain("Main (running)");
+		expect(text).not.toMatch(/No final output yet|until the run publishes/);
+		await expect(
+			InternalUrlRouter.instance().resolve("agent://Main/files", { sessionFile: rootSessionFile }),
+		).rejects.toThrow("Main is a main agent; it publishes no output");
+	});
+
+	it("reads another instance's main agent without promising an output it never publishes", async () => {
+		const peerSession = path.join(tempDir.path(), "peer.jsonl");
+		await Bun.write(
+			peerSession,
+			sessionJsonl("peer", [{ type: "message", id: "m1", message: assistantText("peer is working") }]),
+		);
+		const peer = { pid: 4242, status: "running", sessionFile: peerSession, agents: [] };
+		vi.spyOn(mesh, "agentMesh").mockReturnValue({
+			peer: (pid: number) => (pid === peer.pid ? peer : undefined),
+		} as never);
+
+		const text = await read("agent://4242", Settings.isolated({ "task.crossInstance": true }));
+
+		expect(text).toContain("peer is working");
+		expect(text).not.toMatch(/No final output yet|until the run publishes/);
 	});
 
 	it("serves the published output over progress once <id>.md exists", async () => {

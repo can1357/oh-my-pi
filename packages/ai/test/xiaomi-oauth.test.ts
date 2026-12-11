@@ -1,56 +1,47 @@
-import { describe, expect, it, vi } from "bun:test";
+import { expect, it, spyOn } from "bun:test";
 import { loginXiaomi } from "@oh-my-pi/pi-ai/registry/oauth/xiaomi";
-import type { FetchImpl } from "@oh-my-pi/pi-ai/types";
+import * as authRules from "@oh-my-pi/pi-catalog/compat/auth";
+import { captureFetch, expectBearerProbe } from "./helpers/uai9";
 
-describe("xiaomi oauth validation", () => {
-	it("uses a fresh AbortSignal per endpoint so SGP timeout doesn't abort AMS fallback", async () => {
-		const capturedSignals: (AbortSignal | undefined)[] = [];
-		const fetchMock: FetchImpl = vi.fn(async (_input, init) => {
-			capturedSignals.push(init?.signal ?? undefined);
-			if (capturedSignals.length === 1) {
-				// Simulate SGP timing out: throw an AbortError as AbortSignal.timeout would.
-				throw new DOMException("The operation was aborted due to timeout.", "AbortError");
-			}
-			return new Response("{}", { status: 200, headers: { "Content-Type": "application/json" } });
-		});
+const authPolicyFor = authRules.authPolicyFor;
+const regions = ["sgp", "ams", "cn"];
+const probeUrl = (region: string) => `https://${region}-probe.invalid/v1`;
+const probeModel = (region: string) => `${region}-plan-validation`;
 
-		await loginXiaomi({
-			onPrompt: async () => "tp-test-key",
-			onAuth: () => {},
-			fetch: fetchMock,
-		});
-
-		expect(fetchMock).toHaveBeenCalledTimes(2);
-		expect(capturedSignals[0]).toBeInstanceOf(AbortSignal);
-		expect(capturedSignals[1]).toBeInstanceOf(AbortSignal);
-		// Two distinct signals — proves a fresh timeout was created for AMS.
-		expect(capturedSignals[0]).not.toBe(capturedSignals[1]);
-		// And the AMS signal is not aborted (would be if the timeout signal were shared).
-		expect(capturedSignals[1]?.aborted).toBe(false);
+it("tries each region's auth probe rather than the catalog model endpoint", async () => {
+	using _spy = spyOn(authRules, "authPolicyFor").mockImplementation(provider => {
+		const policy = authPolicyFor(provider);
+		const region = regions.find(region => provider === `xiaomi-token-plan-${region}`);
+		if (!region || policy?.login?.kind !== "api-key" || policy.login.validate?.kind !== "chat-completions")
+			return policy;
+		const validate = { ...policy.login.validate, baseUrl: probeUrl(region), model: probeModel(region) };
+		return { ...policy, login: { ...policy.login, validate } };
 	});
+	const { fetch, requests } = captureFetch(
+		({ url }) => new Response("{}", { status: url.startsWith(probeUrl("cn")) ? 200 : 401 }),
+	);
+	await loginXiaomi({ onPrompt: async () => "tp-test-key", fetch });
+	expect(requests.map(({ url, body }) => [url, (body as { model: string }).model])).toEqual(
+		regions.map(region => [`${probeUrl(region)}/chat/completions`, probeModel(region)]),
+	);
+});
 
-	it("sends Authorization: Bearer for standard sk- keys as well", async () => {
-		const capturedHeaders: Record<string, string>[] = [];
-		const capturedUrls: string[] = [];
-		const capturedBodies: string[] = [];
-		const fetchMock: FetchImpl = vi.fn(async (input, init) => {
-			capturedUrls.push(typeof input === "string" ? input : input.toString());
-			capturedHeaders.push((init?.headers ?? {}) as Record<string, string>);
-			capturedBodies.push(String(init?.body));
-			return new Response("{}", { status: 200, headers: { "Content-Type": "application/json" } });
-		});
-
-		await loginXiaomi({
-			onPrompt: async () => "sk-test-key",
-			onAuth: () => {},
-			fetch: fetchMock,
-		});
-
-		expect(fetchMock).toHaveBeenCalledTimes(1);
-		expect(capturedUrls[0]).toBe("https://api.xiaomimimo.com/v1/chat/completions");
-		expect(JSON.parse(capturedBodies[0]).model).toBe("mimo-v2.5");
-		const headers = capturedHeaders[0];
-		expect(headers.Authorization).toBe("Bearer sk-test-key");
-		expect(headers["x-api-key"]).toBeUndefined();
+it("gives AMS its own fresh timeout signal after the SGP probe times out", async () => {
+	const { fetch, requests } = captureFetch(() => {
+		if (requests.length === 1) throw new DOMException("The operation timed out", "AbortError");
+		return Response.json({});
 	});
+	await loginXiaomi({ onPrompt: async () => "tp-test-key", fetch });
+	const signals = requests.map(request => request.signal);
+	expect(signals).toEqual([expect.any(AbortSignal), expect.any(AbortSignal)]);
+	expect(signals[0]).not.toBe(signals[1]);
+	expect(signals[1]?.aborted).toBe(false);
+});
+
+it("uses the live MiMo model and Bearer auth for ordinary sk- keys", async () => {
+	const { fetch, requests } = captureFetch(() => Response.json({}));
+	await loginXiaomi({ onPrompt: async () => "sk-test-key", fetch });
+	expectBearerProbe(requests, "https://api.xiaomimimo.com/v1/chat/completions", "sk-test-key", "POST");
+	expect(requests[0]?.body).toMatchObject({ model: "mimo-v2.6-flash" });
+	expect(requests[0]?.headers.has("x-api-key")).toBe(false);
 });

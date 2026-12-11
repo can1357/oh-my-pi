@@ -1,100 +1,70 @@
 import * as os from "node:os";
 import * as path from "node:path";
-
+import { type } from "@oh-my-pi/omptype";
 import { isRecord, untilAborted } from "@oh-my-pi/pi-utils";
-import { ToolError } from "@oh-my-pi/pi-tui/tools/tool-errors";
 import type { Cookie, CookieParam, Page } from "puppeteer-core";
 import { resolveToCwd } from "../path-utils";
-import { throwIfAborted } from "../tool-errors";
+import { ToolError, throwIfAborted } from "../tool-errors";
 
 /** Web Storage area exposed by the browser helpers. */
 export type StorageKind = "local" | "session";
 
+type SameSite = "Strict" | "Lax" | "None";
+
 /** Cookie fields returned by tab.cookies() and persisted in storage state files. */
 export interface BrowserCookie {
-	/** Cookie name. */
 	name: string;
-	/** Cookie value. */
 	value: string;
-	/** Cookie domain. */
 	domain: string;
-	/** Cookie path. */
 	path: string;
 	/** Expiration time in Unix seconds, or -1 for a session cookie. */
 	expires: number;
-	/** Whether JavaScript is denied access to the cookie. */
 	httpOnly: boolean;
-	/** Whether the cookie is limited to secure transports. */
 	secure: boolean;
-	/** Effective SameSite policy. */
-	sameSite: "Strict" | "Lax" | "None";
+	sameSite: SameSite;
 }
 
-/** Cookie accepted by tab.setCookies(). */
-export interface BrowserCookieInput {
-	/** Cookie name. */
+/** Cookie accepted by tab.setCookies(); `url` infers domain, path, and scheme. */
+export interface BrowserCookieInput extends Partial<Omit<BrowserCookie, "name" | "value">> {
 	name: string;
-	/** Cookie value. */
 	value: string;
-	/** Cookie domain override. */
-	domain?: string;
-	/** Cookie path override. */
-	path?: string;
-	/** URL used to infer domain, path, and scheme. */
 	url?: string;
-	/** Expiration time in Unix seconds. */
-	expires?: number;
-	/** Deny JavaScript access to the cookie. */
-	httpOnly?: boolean;
-	/** Limit the cookie to secure transports. */
-	secure?: boolean;
-	/** Cookie SameSite policy. */
-	sameSite?: "Strict" | "Lax" | "None";
 }
 
 /** Default domain or URL applied to imported cookie header entries. */
 export interface CookieScope {
-	/** Default domain for imported cookie pairs. */
 	domain?: string;
-	/** Default URL for imported cookie pairs. */
 	url?: string;
 }
 
-/** Cookie lookup options. */
+/** Cookie lookup options: URLs whose matching cookies should be returned. */
 export interface CookieQueryOptions {
-	/** URLs whose matching cookies should be returned. */
 	urls?: string[];
 }
 
-/** Cookie deletion options. */
+/** Cookie deletion options: names to delete; omission deletes every current-page cookie. */
 export interface ClearCookiesOptions {
-	/** Cookie names to delete; omission deletes every current-page cookie. */
 	names?: string[];
 }
 
+type StoragePair = { name: string; value: string };
+
 /** One origin's Web Storage entries in an omp storage state file. */
 export interface StorageStateOrigin {
-	/** Serialized origin. */
 	origin: string;
-	/** Local Storage pairs for the origin. */
-	localStorage: Array<{ name: string; value: string }>;
-	/** Session Storage pairs for the origin. */
-	sessionStorage?: Array<{ name: string; value: string }>;
+	localStorage: StoragePair[];
+	sessionStorage?: StoragePair[];
 }
 
 /** Playwright-compatible browser state with sessionStorage as an omp extension. */
 export interface BrowserStorageState {
-	/** Serialized browser cookies. */
 	cookies: BrowserCookie[];
-	/** Serialized per-origin Web Storage. */
 	origins: StorageStateOrigin[];
 }
 
-/** Summary of origins restored or skipped by tab.loadState(). */
+/** Summary of origins restored or skipped (safe hidden navigation unavailable or failed) by tab.loadState(). */
 export interface LoadStateResult {
-	/** Origins whose Web Storage was restored. */
 	loadedOrigins: string[];
-	/** Origins skipped because safe hidden navigation was unavailable or failed. */
 	skippedOrigins: string[];
 }
 
@@ -126,10 +96,7 @@ function cookieView(cookie: Cookie): BrowserCookie {
 		expires: cookie.expires,
 		httpOnly: cookie.httpOnly ?? false,
 		secure: cookie.secure,
-		sameSite:
-			cookie.sameSite === "Strict" || cookie.sameSite === "Lax" || cookie.sameSite === "None"
-				? cookie.sameSite
-				: "Lax",
+		sameSite: cookie.sameSite === "Strict" || cookie.sameSite === "None" ? cookie.sameSite : "Lax",
 	};
 }
 
@@ -138,40 +105,42 @@ function isScope(value: unknown): value is CookieScope {
 	return Object.keys(value).every(key => key === "domain" || key === "url");
 }
 
-function parseCookieObject(value: unknown): BrowserCookieInput {
-	if (!isRecord(value) || typeof value.name !== "string" || typeof value.value !== "string") {
-		throw new ToolError(COOKIE_PARSE_ERROR);
+/** Cookie objects come from caller scripts, so absent fields may be present as `undefined`. */
+const CookieObject = type({
+	"+": "delete",
+	name: type("string").narrow(name => COOKIE_NAME_RE.test(name)),
+	value: "string",
+	"domain?": "string | undefined",
+	"path?": "string | undefined",
+	"url?": "string | undefined",
+	"httpOnly?": "boolean | undefined",
+	"secure?": "boolean | undefined",
+	"expires?": "number | undefined",
+	"sameSite?": "'Strict' | 'Lax' | 'None' | undefined",
+});
+
+const COOKIE_SHAPES =
+	"Pass cookie objects ({ name, value, domain?, path?, url?, expires?, httpOnly?, secure?, sameSite? }), an array of them as tab.cookies() returns, a Cookie header, a cURL dump, or a JSON array string.";
+
+/** Parse one cookie object; `index` names it in the error, which never echoes cookie values. */
+function parseCookieObject(value: unknown, index: number): BrowserCookieInput {
+	const cookie = CookieObject(value);
+	if (cookie instanceof type.errors) {
+		const fields = [...new Set(cookie.map(error => String(error.path[0] ?? "")))].filter(Boolean);
+		const problem = fields.length > 0 ? `has an invalid or missing ${fields.join(", ")}` : "is not a cookie object";
+		throw new ToolError(`${COOKIE_PARSE_ERROR}: item ${index} ${problem}. ${COOKIE_SHAPES}`);
 	}
-	if (!COOKIE_NAME_RE.test(value.name)) throw new ToolError(COOKIE_PARSE_ERROR);
-	const cookie: BrowserCookieInput = { name: value.name, value: value.value };
-	for (const key of ["domain", "path", "url"] as const) {
-		const field = value[key];
-		if (field !== undefined && typeof field !== "string") throw new ToolError(COOKIE_PARSE_ERROR);
-		if (field !== undefined) cookie[key] = field;
-	}
-	for (const key of ["httpOnly", "secure"] as const) {
-		const field = value[key];
-		if (field !== undefined && typeof field !== "boolean") throw new ToolError(COOKIE_PARSE_ERROR);
-		if (field !== undefined) cookie[key] = field;
-	}
-	if (value.expires !== undefined) {
-		if (typeof value.expires !== "number" || !Number.isFinite(value.expires)) throw new ToolError(COOKIE_PARSE_ERROR);
-		cookie.expires = value.expires;
-	}
-	if (value.sameSite !== undefined) {
-		if (value.sameSite !== "Strict" && value.sameSite !== "Lax" && value.sameSite !== "None") {
-			throw new ToolError(COOKIE_PARSE_ERROR);
-		}
-		cookie.sameSite = value.sameSite;
+	// The result is a fresh object. An absent field must not shadow the scope merged in after it (`{ ...scope, ...cookie }`).
+	const fields: Record<string, unknown> = cookie;
+	for (const key in fields) {
+		if (fields[key] === undefined) delete fields[key];
 	}
 	return cookie;
 }
 
 function parseCookieHeader(header: string): BrowserCookieInput[] {
-	const parts = header.split(";");
-	if (parts.length === 0) throw new ToolError(COOKIE_PARSE_ERROR);
 	const cookies: BrowserCookieInput[] = [];
-	for (const part of parts) {
+	for (const part of header.split(";")) {
 		const separator = part.indexOf("=");
 		if (separator <= 0) throw new ToolError(COOKIE_PARSE_ERROR);
 		const name = part.slice(0, separator).trim();
@@ -205,7 +174,7 @@ function parseCookieString(source: string): BrowserCookieInput[] {
 			throw new ToolError(COOKIE_PARSE_ERROR);
 		}
 		if (!Array.isArray(parsed) || parsed.length === 0) throw new ToolError(COOKIE_PARSE_ERROR);
-		return parsed.map(parseCookieObject);
+		return parsed.map((cookie: unknown, index) => parseCookieObject(cookie, index));
 	}
 	const curlHeaders = extractCurlCookieHeaders(trimmed);
 	if (curlHeaders.length > 0) return curlHeaders.flatMap(parseCookieHeader);
@@ -214,13 +183,19 @@ function parseCookieString(source: string): BrowserCookieInput[] {
 
 /** Parse `tab.setCookies()` arguments (objects, Cookie headers, cURL dumps, JSON arrays, trailing scope). */
 export function normalizeCookieArguments(args: unknown[]): CookieParam[] {
-	if (args.length === 0) throw new ToolError(COOKIE_PARSE_ERROR);
-	const items = [...args];
+	// `tab.cookies()` returns an array, so `setCookies(await other.cookies())` passes every cookie as one argument.
+	const items = args.flat();
 	const trailing = items.at(-1);
 	const scope = isScope(trailing) ? (items.pop() as CookieScope) : undefined;
-	if (items.length === 0) throw new ToolError(COOKIE_PARSE_ERROR);
-	const parsed = items.flatMap(item =>
-		typeof item === "string" ? parseCookieString(item) : [parseCookieObject(item)],
+	if (items.length === 0) {
+		// Usually `setCookies(await other.cookies())` where the other tab had none for its page.
+		throw new ToolError(
+			"tab.setCookies() received no cookies (an empty list: a tab.cookies() read returns only the cookies for its page's URL, or for the urls passed to it). " +
+				COOKIE_SHAPES,
+		);
+	}
+	const parsed = items.flatMap((item, index) =>
+		typeof item === "string" ? parseCookieString(item) : [parseCookieObject(item, index)],
 	);
 	return parsed.map(cookie => ({ ...scope, ...cookie }));
 }
@@ -231,9 +206,7 @@ export function storageValue(value: unknown): string {
 	let serialized: string | undefined;
 	try {
 		serialized = JSON.stringify(value);
-	} catch {
-		throw new ToolError("tab.setStorage() could not serialize a supplied value");
-	}
+	} catch {}
 	if (serialized === undefined) throw new ToolError("tab.setStorage() could not serialize a supplied value");
 	return serialized;
 }
@@ -249,9 +222,11 @@ export function storageEntries(value: unknown): Array<[string, string]> {
 }
 
 /** Reject storage kinds other than `local`/`session`. */
-export function assertStorageKind(kind: string): asserts kind is StorageKind {
+export function assertStorageKind(kind: unknown): asserts kind is StorageKind {
 	if (kind !== "local" && kind !== "session") {
-		throw new ToolError('Storage kind must be "local" or "session"');
+		throw new ToolError(
+			`Storage kind must be "local" or "session"; got ${kind === undefined ? "none" : JSON.stringify(kind)}. Pass it first: tab.storage("local"), tab.setStorage("session", key, value), tab.clearStorage("local").`,
+		);
 	}
 }
 
@@ -263,8 +238,8 @@ export function readOriginStorageInPage(): StorageStateOrigin | null {
 		sessionStorage: BrowserStorageArea;
 	};
 	if (scope.location.origin === "null") return null;
-	const entries = (store: BrowserStorageArea): Array<{ name: string; value: string }> => {
-		const result: Array<{ name: string; value: string }> = [];
+	const entries = (store: BrowserStorageArea): StoragePair[] => {
+		const result: StoragePair[] = [];
 		for (let index = 0; index < store.length; index++) {
 			const name = store.key(index);
 			if (name !== null) result.push({ name, value: store.getItem(name) ?? "" });
@@ -280,10 +255,7 @@ export function readOriginStorageInPage(): StorageStateOrigin | null {
 
 /** Page function: replace the current origin's Web Storage with `state`. */
 export function restoreOriginStorageInPage(state: StorageStateOrigin): void {
-	const scope = globalThis as unknown as {
-		localStorage: BrowserStorageArea;
-		sessionStorage: BrowserStorageArea;
-	};
+	const scope = globalThis as unknown as { localStorage: BrowserStorageArea; sessionStorage: BrowserStorageArea };
 	scope.localStorage.clear();
 	for (const entry of state.localStorage) scope.localStorage.setItem(entry.name, entry.value);
 	scope.sessionStorage.clear();
@@ -291,13 +263,20 @@ export function restoreOriginStorageInPage(state: StorageStateOrigin): void {
 }
 
 /** Page function: every pair of one storage area, or one key's value. */
-export function readStorageInPage(area: StorageKind, key: string | undefined): Record<string, string> | string | null {
-	const scope = globalThis as unknown as {
-		localStorage: BrowserStorageArea;
-		sessionStorage: BrowserStorageArea;
-	};
-	const store = area === "local" ? scope.localStorage : scope.sessionStorage;
-	if (key !== undefined) return store.getItem(key);
+export function readStorageInPage(
+	area: StorageKind,
+	key: string | undefined | null,
+	options?: { pageBindings?: boolean; keyProvided?: boolean },
+): Record<string, string> | string | null {
+	const scope = globalThis as unknown as { localStorage: BrowserStorageArea; sessionStorage: BrowserStorageArea };
+	const store = options?.pageBindings
+		? area === "local"
+			? localStorage
+			: sessionStorage
+		: area === "local"
+			? scope.localStorage
+			: scope.sessionStorage;
+	if (key != null || options?.keyProvided) return store.getItem(String(key));
 	const result: Record<string, string> = {};
 	for (let index = 0; index < store.length; index++) {
 		const name = store.key(index);
@@ -308,32 +287,28 @@ export function readStorageInPage(area: StorageKind, key: string | undefined): R
 
 /** Page function: store `pairs` in one storage area. */
 export function writeStorageInPage(area: StorageKind, pairs: Array<[string, string]>): void {
-	const scope = globalThis as unknown as {
-		localStorage: BrowserStorageArea;
-		sessionStorage: BrowserStorageArea;
-	};
+	const scope = globalThis as unknown as { localStorage: BrowserStorageArea; sessionStorage: BrowserStorageArea };
 	const store = area === "local" ? scope.localStorage : scope.sessionStorage;
 	for (const [key, entry] of pairs) store.setItem(key, entry);
 }
 
 /** Page function: clear one storage area. */
 export function clearStorageInPage(area: StorageKind): void {
-	const scope = globalThis as unknown as {
-		localStorage: BrowserStorageArea;
-		sessionStorage: BrowserStorageArea;
-	};
+	const scope = globalThis as unknown as { localStorage: BrowserStorageArea; sessionStorage: BrowserStorageArea };
 	(area === "local" ? scope.localStorage : scope.sessionStorage).clear();
-}
-
-async function readOriginStorage(page: Page, signal?: AbortSignal): Promise<StorageStateOrigin | null> {
-	return await untilAborted(signal, () => page.evaluate(readOriginStorageInPage));
 }
 
 async function restoreOriginStorage(page: Page, origin: StorageStateOrigin, signal?: AbortSignal): Promise<void> {
 	await untilAborted(signal, () => page.evaluate(restoreOriginStorageInPage, origin));
 }
 
-function parseStorageEntries(value: unknown): Array<{ name: string; value: string }> {
+async function pageOrigin(page: Page, signal?: AbortSignal): Promise<string> {
+	return await untilAborted(signal, () =>
+		page.evaluate(() => (globalThis as unknown as { location: { origin: string } }).location.origin),
+	);
+}
+
+function parseStorageEntries(value: unknown): StoragePair[] {
 	if (!Array.isArray(value)) throw new ToolError(STORAGE_STATE_ERROR);
 	return value.map(entry => {
 		if (!isRecord(entry) || typeof entry.name !== "string" || typeof entry.value !== "string") {
@@ -347,8 +322,8 @@ function parseStorageState(value: unknown): BrowserStorageState {
 	if (!isRecord(value) || !Array.isArray(value.cookies) || !Array.isArray(value.origins)) {
 		throw new ToolError(STORAGE_STATE_ERROR);
 	}
-	const cookies = value.cookies.map(cookie => {
-		const parsed = parseCookieObject(cookie);
+	const cookies = value.cookies.map((cookie: unknown, index) => {
+		const parsed = parseCookieObject(cookie, index);
 		if (!parsed.domain || !parsed.path || parsed.expires === undefined) throw new ToolError(STORAGE_STATE_ERROR);
 		return {
 			...parsed,
@@ -481,7 +456,7 @@ export async function saveStorageState(
 	const destination = storageStatePath(name, requestedPath, cwd);
 	const [browserCookies, origin] = await Promise.all([
 		untilAborted(signal, () => page.browserContext().cookies()),
-		readOriginStorage(page, signal),
+		untilAborted(signal, () => page.evaluate(readOriginStorageInPage)),
 	]);
 	const state: BrowserStorageState = { cookies: browserCookies.map(cookieView), origins: origin ? [origin] : [] };
 	await untilAborted(signal, () => Bun.write(destination, `${JSON.stringify(state, null, 2)}\n`));
@@ -522,12 +497,7 @@ export async function loadStorageState(
 			throw new ToolError("tab.loadState() could not restore cookies from the browser state file");
 		}
 	}
-	const currentOrigin = await untilAborted(options.signal, () =>
-		page.evaluate(() => {
-			const scope = globalThis as unknown as { location: { origin: string } };
-			return scope.location.origin;
-		}),
-	);
+	const currentOrigin = await pageOrigin(page, options.signal);
 	const loadedOrigins: string[] = [];
 	const skippedOrigins: string[] = [];
 	for (const origin of state.origins) {
@@ -537,27 +507,19 @@ export async function loadStorageState(
 			continue;
 		}
 		if (!options.allowOtherOrigins || (origin.sessionStorage?.length ?? 0) > 0) {
-			// Closing a temporary page discards its sessionStorage, so only localStorage-only
-			// origins can be restored without disturbing the caller's current page.
+			// Closing a temporary page discards its sessionStorage: only localStorage-only origins can be restored.
 			skippedOrigins.push(origin.origin);
 			continue;
 		}
 		let temporary: Page | undefined;
 		try {
 			temporary = await untilAborted(options.signal, () => page.browserContext().newPage());
+			const navigationTimeoutMs = options.navigationTimeoutMs;
 			await untilAborted(options.signal, () =>
-				temporary!.goto(`${origin.origin}/`, {
-					waitUntil: "domcontentloaded",
-					timeout: options.navigationTimeoutMs,
-				}),
+				temporary!.goto(`${origin.origin}/`, { waitUntil: "domcontentloaded", timeout: navigationTimeoutMs }),
 			);
-			const navigatedOrigin = await untilAborted(options.signal, () =>
-				temporary!.evaluate(() => {
-					const scope = globalThis as unknown as { location: { origin: string } };
-					return scope.location.origin;
-				}),
-			);
-			if (navigatedOrigin !== origin.origin) throw new ToolError("Browser state origin redirected");
+			if ((await pageOrigin(temporary, options.signal)) !== origin.origin)
+				throw new ToolError("Browser state origin redirected");
 			await restoreOriginStorage(temporary, origin, options.signal);
 			loadedOrigins.push(origin.origin);
 		} catch {

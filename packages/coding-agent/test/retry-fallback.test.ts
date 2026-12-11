@@ -1,79 +1,134 @@
 import { describe, expect, it } from "bun:test";
 import { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
+import { buildModel } from "@oh-my-pi/pi-catalog/build";
+import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import type { Model, ModelKind } from "@oh-my-pi/pi-catalog/types";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import {
 	expandDefaultRetryFallbackChains,
 	findRetryFallbackCandidates,
 	type RetryFallbackResolutionContext,
+	parseRetryFallbackSelector,
 	resolveRetryFallbackChainKey,
 	validateRetryFallbackChains,
 } from "@oh-my-pi/pi-coding-agent/session/retry-fallback-chains";
+import { resolveProviderModelReference } from "@oh-my-pi/pi-coding-agent/config/model-resolver";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 
 function createContext(
 	chains: RetryFallbackResolutionContext["chains"],
 	roles: Record<string, string> = {},
+	modelLookup = bundledLookup,
 ): RetryFallbackResolutionContext {
-	const models = [
-		getBundledModel("google", "gemini-2.5-flash"),
-		getBundledModel("google-vertex", "gemini-2.5-flash"),
-		getBundledModel("openrouter", "google/gemini-2.5-flash"),
-		getBundledModel("openai", "gpt-4o-mini"),
-		getBundledModel("xai-oauth", "grok-4.7"),
-	].filter(model => model !== undefined);
+	return { chains, getModelRole: role => roles[role], modelLookup };
+}
+
+function lookup(models: Model[]): NonNullable<RetryFallbackResolutionContext["modelLookup"]> {
 	return {
-		chains,
-		getModelRole: role => roles[role],
-		modelLookup: {
-			find: (provider, id) => models.find(model => model.provider === provider && model.id === id),
-			hasProvider: provider => models.some(model => model.provider === provider),
-		},
+		find: (provider, id) => resolveProviderModelReference(provider, id, models),
+		hasProvider: provider => models.some(model => model.provider === provider),
 	};
 }
 
+const bundledLookup = lookup(
+	[
+		getBundledModel("google", "gemini-3.5-flash"),
+		getBundledModel("google-vertex", "gemini-3.5-flash"),
+		getBundledModel("openrouter", "google/gemini-3.5-flash"),
+		getBundledModel("openai", "gpt-4o-mini"),
+		getBundledModel("xai-oauth", "grok-4.7"),
+	].filter(model => model !== undefined),
+);
+
 describe("retry fallback selector resolution", () => {
-	it("resolves chain keys by exact model, longest wildcard, role, then default", () => {
-		const selector = "openrouter/google/gemini-2.5-flash";
-		const exactContext = createContext(
-			{
-				default: ["openai/gpt-4o-mini"],
-				task: ["google/gemini-2.5-flash"],
-				"openrouter/*": ["openai/gpt-4o-mini"],
-				"openrouter/google/*": ["google-vertex/*"],
-				[selector]: ["google/gemini-2.5-flash"],
+	it("chooses exact model, longest wildcard, role and default in order", () => {
+		const selector = "openrouter/google/gemini-3.5-flash";
+		const priority = ["default", "task", "openrouter/*", "openrouter/google/*", selector];
+		const chains = Object.fromEntries(priority.map(key => [key, ["openai/gpt-4o-mini"]]));
+		const context = createContext(chains, { task: selector });
+		for (const key of priority.toReversed()) {
+			expect(resolveRetryFallbackChainKey(context, selector, undefined, "task")).toBe(key);
+			delete chains[key];
+		}
+	});
+
+	it("matches keys and entries by catalog identity across dotted and dashed spellings", () => {
+		const sonnet = getBundledModel("anthropic", "claude-sonnet-5-5");
+		const models = [sonnet, getBundledModel("openai", "gpt-4o-mini")].filter(model => model !== undefined);
+		expect(models).toHaveLength(2);
+		const modelLookup = lookup(models);
+		const live = "anthropic/claude-sonnet-5-5";
+
+		// The registry accepts the dotted key, so it must outrank the provider wildcard.
+		const keyed = createContext(
+			{ "anthropic/*": ["openai/gpt-4o-mini:high"], "anthropic/claude-sonnet-5.5": ["openai/gpt-4o-mini"] },
+			{},
+			modelLookup,
+		);
+		const key = resolveRetryFallbackChainKey(keyed, live, sonnet);
+		expect(key).toBe("anthropic/claude-sonnet-5.5");
+		expect(findRetryFallbackCandidates(keyed, key!, live, sonnet).map(candidate => candidate.raw)).toEqual([
+			"openai/gpt-4o-mini",
+		]);
+
+		// A dotted entry naming the live model is the live model: never a candidate for itself.
+		const listed = createContext({ default: ["anthropic/claude-sonnet-5.5", "openai/gpt-4o-mini"] }, {}, modelLookup);
+		expect(
+			findRetryFallbackCandidates(listed, "default", live, sonnet, { allowMissingPrimary: true }).map(
+				candidate => candidate.raw,
+			),
+		).toEqual(["openai/gpt-4o-mini"]);
+	});
+
+	it("keeps effort-routed wire ids distinct from their logical model", () => {
+		const mythos = buildModel({
+			id: "claude-mythos-9",
+			name: "claude-mythos-9",
+			api: "devin-agent",
+			provider: "devin",
+			baseUrl: "https://server.codeium.com",
+			reasoning: true,
+			input: ["text"],
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			contextWindow: 200_000,
+			maxTokens: 64_000,
+			requestModelId: "claude-mythos-9-medium",
+			thinking: {
+				mode: "effort",
+				efforts: [Effort.Medium, Effort.High],
+				effortRouting: { [Effort.Medium]: "claude-mythos-9-medium", [Effort.High]: "claude-mythos-9-high" },
+				requiresEffort: true,
 			},
-			{ task: selector },
-		);
-		expect(resolveRetryFallbackChainKey(exactContext, selector, undefined, "task")).toBe(selector);
+		});
+		const modelLookup = lookup([mythos]);
 
-		const wildcardContext = createContext(
-			{
-				default: ["openai/gpt-4o-mini"],
-				task: ["google/gemini-2.5-flash"],
-				"openrouter/*": ["openai/gpt-4o-mini"],
-				"openrouter/google/*": ["google-vertex/*"],
-			},
-			{ task: selector },
+		// An effort-downgrade chain keeps its lower tier as a fallback.
+		const downgrade = createContext(
+			{ default: ["devin/claude-mythos-9-high", "devin/claude-mythos-9-medium"] },
+			{},
+			modelLookup,
 		);
-		expect(resolveRetryFallbackChainKey(wildcardContext, selector, undefined, "task")).toBe("openrouter/google/*");
+		expect(
+			findRetryFallbackCandidates(downgrade, "default", "devin/claude-mythos-9-high", mythos).map(
+				candidate => candidate.raw,
+			),
+		).toEqual(["devin/claude-mythos-9-medium"]);
 
-		const roleContext = createContext(
-			{ default: ["openai/gpt-4o-mini"], task: ["google/gemini-2.5-flash"] },
-			{ task: selector },
+		// A key naming the high tier does not capture medium-effort turns.
+		const tierKey = createContext(
+			{ "devin/claude-mythos-9-high": ["openai/gpt-4o-mini"], "devin/*": ["openai/gpt-4o-mini:high"] },
+			{},
+			modelLookup,
 		);
-		expect(resolveRetryFallbackChainKey(roleContext, selector, undefined, "task")).toBe("task");
-
-		const defaultContext = createContext({ default: ["openai/gpt-4o-mini"] });
-		expect(resolveRetryFallbackChainKey(defaultContext, selector)).toBe("default");
+		expect(resolveRetryFallbackChainKey(tierKey, "devin/claude-mythos-9:medium", mythos)).toBe("devin/*");
 	});
 
 	it("does not let a later shared-assignment role steal the default chain", () => {
-		const selector = "openrouter/google/gemini-2.5-flash";
+		const selector = "openrouter/google/gemini-3.5-flash";
 		const context = createContext(
 			{
 				vision: ["openai/gpt-4o-mini"],
-				default: ["google/gemini-2.5-flash"],
+				default: ["google/gemini-3.5-flash"],
 			},
 			{ default: selector, vision: selector },
 		);
@@ -103,135 +158,99 @@ describe("retry fallback selector resolution", () => {
 
 	it("stops a role chain when its primary assignment is removed at runtime", () => {
 		const context = createContext({
-			slow: ["google/gemini-2.5-flash", "openai/gpt-4o-mini"],
+			slow: ["google/gemini-3.5-flash", "openai/gpt-4o-mini"],
 		});
-		expect(findRetryFallbackCandidates(context, "slow", "google/gemini-2.5-flash")).toEqual([]);
+		expect(findRetryFallbackCandidates(context, "slow", "google/gemini-3.5-flash")).toEqual([]);
 	});
 
 	it("expands wildcard candidates from the current selector", () => {
-		const selector = "openrouter/google/gemini-2.5-flash";
+		const selector = "openrouter/google/gemini-3.5-flash";
 		const context = createContext({ "openrouter/google/*": ["google-vertex/*"] });
 		const candidates = findRetryFallbackCandidates(context, "openrouter/google/*", selector);
 		expect(candidates).toEqual([
 			{
-				raw: "google-vertex/gemini-2.5-flash",
+				raw: "google-vertex/gemini-3.5-flash",
 				provider: "google-vertex",
-				id: "gemini-2.5-flash",
+				id: "gemini-3.5-flash",
 				thinkingLevel: undefined,
 			},
 		]);
 	});
 
-	it("carries per-entry thinking levels while bare entries inherit", () => {
-		const context = createContext({ default: ["openai/gpt-4o-mini:low", "google/gemini-2.5-flash"] });
-		const candidates = findRetryFallbackCandidates(context, "default", "openai/gpt-4o-mini");
-		expect(candidates.map(candidate => candidate.raw)).toEqual(["openai/gpt-4o-mini:low", "google/gemini-2.5-flash"]);
-		expect(candidates[0]?.thinkingLevel).toBe(ThinkingLevel.Low);
-		// Bare entries carry no level so the failing turn's effort applies at switch time.
-		expect(candidates[1]?.thinkingLevel).toBeUndefined();
+	it("keeps fixed and automatic effort distinct from inherited effort", () => {
+		const entries = ["openai/gpt-4o-mini:low", "openai/gpt-4o-mini:auto", "google/gemini-3.5-flash"];
+		const context = createContext({ default: entries });
+		const expected = [ThinkingLevel.Low, "auto", undefined] as const;
+		expect(entries.map(entry => parseRetryFallbackSelector(entry, context.modelLookup)?.thinkingLevel)).toEqual([
+			...expected,
+		]);
+		const candidates = findRetryFallbackCandidates(context, "default", "xai-oauth/grok-4.7:high");
+		expect(candidates.map(candidate => candidate.raw)).toEqual(entries);
+		expect(candidates.map(candidate => candidate.thinkingLevel)).toEqual([...expected]);
+	});
+
+	it("matches an auto-keyed primary at any effort without demoting it behind a fixed effort", () => {
+		const model = getBundledModel("anthropic", "claude-sonnet-4-5");
+		if (!model) throw new Error("Expected bundled model claude-sonnet-4-5");
+		const auto = "anthropic/claude-sonnet-4-5:auto";
+		const low = "anthropic/claude-sonnet-4-5:low";
+		const context = createContext({
+			[auto]: ["openai/gpt-4o-mini"],
+			[low]: ["google/gemini-3.5-flash"],
+		});
+		expect(resolveRetryFallbackChainKey(context, auto, model)).toBe(auto);
+		expect(resolveRetryFallbackChainKey(context, low, model)).toBe(low);
+		expect(resolveRetryFallbackChainKey(context, "anthropic/claude-sonnet-4-5:high", model)).toBe(auto);
 	});
 
 	it("inherits the default chain only for chat roles and preserves explicit empty kind chains", () => {
 		const defaultChain = ["openai/gpt-4o-mini"];
 		const expanded = expandDefaultRetryFallbackChains(
-			{ default: defaultChain, slow: ["google/gemini-2.5-flash"], judge: [] },
+			{ default: defaultChain, slow: ["google/gemini-3.5-flash"], judge: [] },
 			["default", "task", "slow", "judge", "image", "web"],
 		);
 		expect(expanded.task).toBe(defaultChain);
-		expect(expanded.slow).toEqual(["google/gemini-2.5-flash"]);
+		expect(expanded.slow).toEqual(["google/gemini-3.5-flash"]);
 		expect(expanded.judge).toEqual([]);
 		expect(expanded.image).toBeUndefined();
 		expect(expanded.web).toBeUndefined();
 	});
 
-	it("prefers an exact model+effort key over a different-effort key regardless of object order", () => {
-		const model = getBundledModel("google", "gemini-2.5-flash");
-		const low = "google/gemini-2.5-flash:low";
-		const max = "google/gemini-2.5-flash:max";
-
-		const maxFirst = createContext({ [max]: ["openai/gpt-4o-mini:max"], [low]: ["openai/gpt-4o-mini:low"] });
-		expect(resolveRetryFallbackChainKey(maxFirst, low, model)).toBe(low);
-		expect(findRetryFallbackCandidates(maxFirst, low, low, model).map(candidate => candidate.raw)).toEqual([
-			"openai/gpt-4o-mini:low",
-		]);
-
-		const lowFirst = createContext({ [low]: ["openai/gpt-4o-mini:low"], [max]: ["openai/gpt-4o-mini:max"] });
-		expect(resolveRetryFallbackChainKey(lowFirst, low, model)).toBe(low);
-	});
-
-	it("lets a suffixless key match any effort but an exact effort key still wins", () => {
-		const model = getBundledModel("google", "gemini-2.5-flash");
-		const low = "google/gemini-2.5-flash:low";
-		const suffixless = "google/gemini-2.5-flash";
-
-		const baseOnly = createContext({ [suffixless]: ["openai/gpt-4o-mini"] });
-		expect(resolveRetryFallbackChainKey(baseOnly, low, model)).toBe(suffixless);
-
-		const suffixlessFirst = createContext({
-			[suffixless]: ["openai/gpt-4o-mini"],
-			[low]: ["openai/gpt-4o-mini:low"],
-		});
-		expect(resolveRetryFallbackChainKey(suffixlessFirst, low, model)).toBe(low);
-	});
-
-	it("never escalates to a different-effort chain when no matching effort is configured", () => {
-		const model = getBundledModel("google", "gemini-2.5-flash");
-		const low = "google/gemini-2.5-flash:low";
-		const max = "google/gemini-2.5-flash:max";
-
-		const maxOnly = createContext({ [max]: ["openai/gpt-4o-mini:max"] });
-		expect(resolveRetryFallbackChainKey(maxOnly, low, model)).toBeUndefined();
-
-		const maxWithDefault = createContext({ [max]: ["openai/gpt-4o-mini:max"], default: ["openai/gpt-4o-mini"] });
-		expect(resolveRetryFallbackChainKey(maxWithDefault, low, model)).toBe("default");
-
-		const maxWithHint = createContext({ [max]: ["openai/gpt-4o-mini:max"], smol: ["openai/gpt-4o-mini:medium"] });
-		expect(resolveRetryFallbackChainKey(maxWithHint, low, model, "smol")).toBe("smol");
-	});
-
-	it("treats effort aliases as equivalent to their canonical form when matching keys", () => {
-		const model = getBundledModel("google", "gemini-2.5-flash");
-		const canonicalHigh = "google/gemini-2.5-flash:high";
-		const aliasKey = "google/gemini-2.5-flash:hi";
-
-		const context = createContext({ [aliasKey]: ["openai/gpt-4o-mini:high"] });
-		expect(resolveRetryFallbackChainKey(context, canonicalHigh, model)).toBe(aliasKey);
-		expect(
-			findRetryFallbackCandidates(context, aliasKey, canonicalHigh, model).map(candidate => candidate.raw),
-		).toEqual(["openai/gpt-4o-mini:high"]);
-	});
-
-	it("matches a requested effort key to the active model's clamped effort", () => {
-		const model = getBundledModel("google", "gemini-2.5-flash");
-		const high = "google/gemini-2.5-flash:high";
-		const max = "google/gemini-2.5-flash:max";
-
-		const maxOnly = createContext({ [max]: ["openai/gpt-4o-mini:max"] });
-		expect(resolveRetryFallbackChainKey(maxOnly, high, model)).toBe(max);
-		expect(findRetryFallbackCandidates(maxOnly, max, high, model).map(candidate => candidate.raw)).toEqual([
-			"openai/gpt-4o-mini:max",
-		]);
-
-		const exactHigh = createContext({
-			[max]: ["openai/gpt-4o-mini:max"],
-			[high]: ["openai/gpt-4o-mini:high"],
-		});
-		expect(resolveRetryFallbackChainKey(exactHigh, high, model)).toBe(high);
+	const gemini = getBundledModel("google", "gemini-3.5-flash");
+	const base = "google/gemini-3.5-flash";
+	const low = `${base}:low`;
+	const high = `${base}:high`;
+	const max = `${base}:max`;
+	const alias = `${base}:hi`;
+	it.each([
+		["exact effort beats first different effort", [max, low], low, undefined, low],
+		["exact effort beats later different effort", [low, max], low, undefined, low],
+		["bare key matches any effort", [base], low, undefined, base],
+		["explicit effort beats bare key", [base, low], low, undefined, low],
+		["different effort is not adopted", [max], low, undefined, undefined],
+		["different effort falls back to default", [max, "default"], low, undefined, "default"],
+		["different effort falls back to hinted role", [max, "smol"], low, "smol", "smol"],
+		["alias matches canonical effort", [alias], high, undefined, alias],
+		["unsupported effort clamps to active effort", [max], high, undefined, max],
+		["exact effort beats a clamped match", [max, high], high, undefined, high],
+	] as const)("%s", (_name, keys, live, hint, expected) => {
+		const context = createContext(Object.fromEntries(keys.map(key => [key, ["openai/gpt-4o-mini"]])));
+		expect(resolveRetryFallbackChainKey(context, live, gemini, hint)).toBe(expected);
 	});
 
 	it("uses the default chain when the live model matches no role primary (#12421)", () => {
-		const live = "openrouter/google/gemini-2.5-flash";
+		const live = "openrouter/google/gemini-3.5-flash";
 		const context = createContext(
 			{
-				default: ["openai/gpt-4o-mini", "google/gemini-2.5-flash"],
+				default: ["openai/gpt-4o-mini", "google/gemini-3.5-flash"],
 				slow: ["openai/gpt-4o-mini"],
 			},
-			{ default: "google/gemini-2.5-flash", slow: "openai/gpt-4o-mini" },
+			{ default: "google/gemini-3.5-flash", slow: "openai/gpt-4o-mini" },
 		);
 		expect(resolveRetryFallbackChainKey(context, live)).toBe("default");
 		// The effective chain leads with `default`'s primary, then the configured entries.
 		expect(findRetryFallbackCandidates(context, "default", live).map(candidate => candidate.raw)).toEqual([
-			"google/gemini-2.5-flash",
+			"google/gemini-3.5-flash",
 			"openai/gpt-4o-mini",
 		]);
 	});
@@ -259,6 +278,66 @@ describe("retry fallback selector resolution", () => {
 		const modelKey = createContext({ [high]: ["openai/gpt-4o-mini"] });
 		expect(resolveRetryFallbackChainKey(modelKey, xhigh, model)).toBeUndefined();
 	});
+
+	it("does not adopt a model-kind role's chain for a chat session on the same model", () => {
+		const model = getBundledModel("google", "gemini-3.8-flash");
+		const webModel = getBundledModel("web", "parallel");
+		if (!model || !webModel) throw new Error("Expected bundled Gemini and web-search test models");
+		const live = "google/gemini-3.8-flash:medium";
+		const models = [model, webModel];
+		const roleModels: Record<string, string> = {
+			web: "google/gemini-3.8-flash:minimal",
+			task: live,
+		};
+		const withWebChain = (chains: RetryFallbackResolutionContext["chains"]) =>
+			createContext(chains, roleModels, lookup(models));
+
+		// `web` owns the live model at a different effort; its chain is search providers.
+		const webOnly = withWebChain({ web: ["web/parallel"] });
+		expect(resolveRetryFallbackChainKey(webOnly, live, model)).toBeUndefined();
+
+		// A matching chat role or `default` is still found past the kind role.
+		const withTask = withWebChain({ web: ["web/parallel"], task: ["google/gemini-3.5-flash"] });
+		expect(resolveRetryFallbackChainKey(withTask, live, model)).toBe("task");
+		const withDefault = withWebChain({ web: ["web/parallel"], default: ["google/gemini-3.5-flash"] });
+		expect(resolveRetryFallbackChainKey(withDefault, live, model)).toBe("default");
+
+		// A web-search caller names its role explicitly and keeps its own chain.
+		expect(resolveRetryFallbackChainKey(webOnly, live, model, "web")).toBe("web");
+	});
+});
+
+describe("retry fallback route validation", () => {
+	it("accepts upstream-pinned keys and entries without credentials or the full catalog but warns for unknown models", () => {
+		const model = getBundledModel("openrouter", "qwen/qwen3-coder");
+		if (!model) throw new Error("Expected bundled OpenRouter test model");
+		const models = [model];
+		const registry = {
+			find: (provider: string, id: string) => resolveProviderModelReference(provider, id, models),
+			hasProvider: (provider: string) => provider === "openrouter",
+			getProviderModels: (provider: string) => models.filter(candidate => candidate.provider === provider),
+			getAll: (): Model[] => {
+				throw new Error("Route validation must not compose the full catalog");
+			},
+		};
+		const pinned = "openrouter/qwen/qwen3-coder:exacto@cerebras";
+		const unknown = "openrouter/unknown-model:exacto@cerebras";
+		const settings = Settings.isolated({
+			"retry.fallbackChains": {
+				[pinned]: [],
+				[unknown]: [],
+				default: [pinned, "openrouter/qwen/qwen3-coder:high@cerebras", unknown],
+			},
+		});
+		const warnings: string[] = [];
+
+		validateRetryFallbackChains(settings, registry, warning => warnings.push(warning));
+
+		expect(warnings).toEqual([
+			`retry.fallbackChains key references unknown model: ${unknown}`,
+			`Fallback chain for role 'default' references unknown model: ${unknown}`,
+		]);
+	});
 });
 
 describe("retry fallback kind-role validation", () => {
@@ -270,51 +349,35 @@ describe("retry fallback kind-role validation", () => {
 	const registry = {
 		getAll: (kind: ModelKind | "all" = "chat") =>
 			kind === "all" ? models : models.filter(model => (model.kind ?? "chat") === kind),
-		getAvailable: (kind: ModelKind | "all" = "chat") =>
-			kind === "all" ? models : models.filter(model => (model.kind ?? "chat") === kind),
 		find: (provider: string, id: string) => models.find(model => model.provider === provider && model.id === id),
 		hasProvider: (provider: string) => models.some(model => model.provider === provider),
 		getProviderModels: (provider: string) => models.filter(model => model.provider === provider),
 	};
 
-	it("accepts aliases and fuzzy patterns that resolve to the role's model kind", () => {
-		const settings = Settings.isolated({
-			modelRoles: { judge: `${judgeModel.provider}/${judgeModel.id}` },
-			"retry.fallbackChains": { judge: ["@judge", "test-judge"] },
-		});
+	function warningsFor(chains: Record<string, string[]>, modelRoles: Record<string, string> = {}, pending = false) {
 		const warnings: string[] = [];
+		validateRetryFallbackChains(
+			Settings.isolated({ "retry.fallbackChains": chains, modelRoles }),
+			registry,
+			warning => warnings.push(warning),
+			{ isDiscoveryPending: provider => pending && provider === "litellm" },
+		);
+		return warnings;
+	}
 
-		validateRetryFallbackChains(settings, registry, warning => warnings.push(warning));
-
-		expect(warnings).toEqual([]);
+	it("accepts aliases and fuzzy kind selectors without provider credentials", () => {
+		expect(
+			warningsFor({ judge: ["@judge", "test-judge"] }, { judge: `${judgeModel.provider}/${judgeModel.id}` }),
+		).toEqual([]);
 	});
 
-	it("validates compatibility without requiring provider credentials or availability", () => {
-		const settings = Settings.isolated({
-			modelRoles: { image: `${imageModel.provider}/${imageModel.id}` },
-			"retry.fallbackChains": { image: ["@image", "test-image"] },
-		});
-		const warnings: string[] = [];
-
-		const unavailableRegistry = { ...registry, getAvailable: () => [] };
-		validateRetryFallbackChains(settings, unavailableRegistry, warning => warnings.push(warning));
-
-		expect(warnings).toEqual([]);
-	});
-
-	it("warns when kind-role entries resolve to the wrong kind or no model", () => {
-		const wrongKindSelector = `${imageModel.provider}/${imageModel.id}`;
-		const missingSelector = `${chatModel.provider}/missing-judge`;
-		const settings = Settings.isolated({
-			"retry.fallbackChains": { judge: [wrongKindSelector, missingSelector] },
-		});
-		const warnings: string[] = [];
-
-		validateRetryFallbackChains(settings, registry, warning => warnings.push(warning));
-
-		expect(warnings).toHaveLength(2);
-		expect(warnings[0]).toContain(wrongKindSelector);
-		expect(warnings[1]).toContain(missingSelector);
+	it("warns for wrong-kind or unknown selectors but defers pending discovery", () => {
+		const wrong = `${imageModel.provider}/${imageModel.id}`;
+		const missing = `${chatModel.provider}/missing-judge`;
+		expect(warningsFor({ judge: [wrong, missing, "litellm/pending-judge"] }, {}, true)).toEqual([
+			expect.stringContaining(wrong),
+			expect.stringContaining(missing),
+		]);
 	});
 
 	it("validates provider-qualified kind-role entries without composing the full catalog", () => {
@@ -344,18 +407,5 @@ describe("retry fallback kind-role validation", () => {
 		);
 		expect(warnings).toEqual([]);
 		expect(fullCatalogReads).toBe(1);
-	});
-
-	it("keeps pending-discovery suppression for unresolved kind-role entries", () => {
-		const settings = Settings.isolated({
-			"retry.fallbackChains": { judge: ["litellm/pending-judge"] },
-		});
-		const warnings: string[] = [];
-
-		validateRetryFallbackChains(settings, registry, warning => warnings.push(warning), {
-			isDiscoveryPending: provider => provider === "litellm",
-		});
-
-		expect(warnings).toEqual([]);
 	});
 });

@@ -1,160 +1,334 @@
 /**
- * Focused subagent views are chat-only, except for viewer-scoped commands: `/btw`
- * asks a side question about the focused transcript, `/export` writes the focused
- * agent's own transcript (with its nested subagents), and `/usage` reports
- * account-wide limits. Everything else still requires returning to main.
- *
- * Failure mode if this regresses: these commands silently do nothing (or steer the
- * agent) in a focused view, or `/export` writes the main session instead of the viewed one.
+ * Focused subagent views run the commands that act on the viewed session: `/btw`
+ * asks about the focused transcript, `/copy` picks from it, `/export` writes it,
+ * `/jobs` lists its background jobs, `/usage` reports account-wide limits, and the
+ * model and thinking controls (`/model`, `/effort`, their keys) and `/retry` act on
+ * it. Session reports (`/tools`, `/dump`, `/context`, `/session info`, `/stats`,
+ * `/trace`, `/share`, `/dirs`, `/todo`, `/advisor status`, `/memory view`,
+ * `/rename`, `/changelog`) run their text handler bound to the viewed session.
+ * Host-only, workspace-relocation, main-mode and mutating forms (`/compact`,
+ * `/usage reset`, `/jobs kill`, `/session delete`) still require returning to main.
  */
-import { afterEach, describe, expect, it, vi } from "bun:test";
-import { AgentBusyError } from "@oh-my-pi/pi-agent-core";
+import { afterEach, describe, expect, it, spyOn, vi } from "bun:test";
+import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
+import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { CommandController } from "@oh-my-pi/pi-coding-agent/modes/controllers/command-controller";
 import { InputController } from "@oh-my-pi/pi-coding-agent/modes/controllers/input-controller";
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
-import manualContinuePrompt from "../src/prompts/system/manual-continue.md" with { type: "text" };
+import { buildTuiBuiltinSlashCommands } from "@oh-my-pi/pi-coding-agent/slash-commands/builtin-registry";
+import * as clipboard from "@oh-my-pi/pi-coding-agent/utils/clipboard";
+import { beginSettingsTest, restoreSettingsTestState } from "./helpers/settings-test-state";
+import { createInputContext } from "./helpers/tcodingagen16";
 
-function createFocusedContext() {
-	let editorText = "";
-	const editor = {
-		setText(text: string) {
-			editorText = text;
-		},
-		getText() {
-			return editorText;
-		},
-		setCollapsedText(text: string) {
-			editorText = text;
-		},
-		composerChips() {
-			return [];
-		},
-		addToHistory: vi.fn(),
-		imageLinks: undefined,
-		pendingImages: [],
-		pendingImageLinks: [],
-		clearDraft: vi.fn(),
+function createFocused<V extends object = object, S extends object = object>(
+	view: V = {} as V,
+	ctx: object = {},
+	session: S = {} as S,
+) {
+	const viewSession = {
+		isStreaming: false,
+		queuedMessageCount: 0,
+		prompt: vi.fn(async () => {}),
+		resume: vi.fn(async () => {}),
+		abort: vi.fn(async () => {}),
+		...view,
 	};
-	const prompt = vi.fn(async () => {});
-	const ctx = {
-		editor,
-		ui: { requestRender: vi.fn() },
-		session: {
-			isStreaming: false,
-			isCompacting: false,
-			extensionRunner: undefined,
-			queuedMessageCount: 0,
-			customCommands: [],
-			promptTemplates: [],
-		},
-		viewSession: { isStreaming: false, queuedMessageCount: 0, prompt, abort: vi.fn(async () => {}) },
-		focusedAgentId: "Worker",
-		skillCommands: new Map(),
-		fileSlashCommands: new Set<string>(),
-		collabGuest: false,
-		compactionQueuedMessages: [],
-		locallySubmittedUserSignatures: new Set<string>(),
-		showStatus: vi.fn(),
-		showError: vi.fn(),
-		updatePendingMessagesDisplay: vi.fn(),
+	const handlers = {
 		handleUsageCommand: vi.fn(async () => {}),
-		handleExportCommand: vi.fn(async () => {}),
-		handleBtwCommand: vi.fn(async () => {}),
+		handleExportCommand: vi.fn(async (_text: string) => {}),
+		handleJobsCommand: vi.fn(async (_options: unknown) => {}),
 		showResetUsageSelector: vi.fn(async () => {}),
-		withLocalSubmission: vi.fn(async <T>(_text: string, fn: () => Promise<T>) => fn()),
 	};
-	return { ctx: ctx as unknown as InteractiveModeContext, raw: ctx, editor, prompt };
+	const t = createInputContext({
+		ctx: {
+			viewSession,
+			focusedAgentId: "Worker",
+			collabGuest: false,
+			withLocalSubmission: vi.fn(async <T>(_text: string, run: () => Promise<T>) => run()),
+			...handlers,
+			...ctx,
+		},
+		session,
+	});
+	const controller = new InputController(t.ctx);
+	controller.setupEditorSubmitHandler();
+	const submit = async (text: string) => {
+		t.editor.setText(text);
+		t.editor.submit();
+		await controller.waitForSubmissionDispatches();
+	};
+	const mocks = { ...handlers, handleBtwCommand: t.fn.handleBtwCommand, showModelSelector: t.fn.showModelSelector };
+	return { ...t, controller, view: viewSession, mocks, submit };
 }
 
-async function submit(text: string) {
-	const focused = createFocusedContext();
-	const controller = new InputController(focused.ctx);
-	controller.setupEditorSubmitHandler();
-	focused.editor.setText(text);
-	await focused.ctx.editor.onSubmit?.(text);
-	return focused;
+async function submitFocused(text: string) {
+	const t = createFocused();
+	await t.submit(text);
+	return t;
 }
+
+afterEach(() => {
+	vi.restoreAllMocks();
+});
 
 describe("focused subagent view slash commands", () => {
-	afterEach(() => {
-		vi.restoreAllMocks();
-	});
-
-	it("continues the focused session with a synthetic directive for . and c", async () => {
+	it("resumes the focused session for . and c", async () => {
 		for (const shortcut of [".", "c"]) {
-			const { prompt, editor, raw } = await submit(shortcut);
-			expect(prompt).toHaveBeenCalledWith(manualContinuePrompt, {
-				synthetic: true,
-				userInitiated: true,
-			});
-			expect(editor.clearDraft).toHaveBeenCalledWith(shortcut);
-			expect(raw.withLocalSubmission).not.toHaveBeenCalled();
+			const t = await submitFocused(shortcut);
+			expect(t.view.resume).toHaveBeenCalledTimes(1);
+			expect(t.view.prompt).not.toHaveBeenCalled();
+			expect(t.addToHistory.mock.calls.map(([text]) => text)).toContain(shortcut);
+			expect(t.editor.text()).toBe("");
+			expect(t.ctx.withLocalSubmission).not.toHaveBeenCalled();
 		}
 	});
 
-	it("restores a focused continue shortcut when the target is busy", async () => {
-		const { ctx, raw, editor, prompt } = createFocusedContext();
-		prompt.mockRejectedValueOnce(new AgentBusyError());
-		const controller = new InputController(ctx);
-		controller.setupEditorSubmitHandler();
-		await ctx.editor.onSubmit?.(".");
-
-		expect(editor.getText()).toBe(".");
-		expect(raw.showError).toHaveBeenCalledTimes(1);
-		expect(prompt).toHaveBeenCalledWith(manualContinuePrompt, { synthetic: true, userInitiated: true });
+	it.each([
+		["/usage", "handleUsageCommand", []],
+		["/jobs", "handleJobsCommand", [{ full: false }]],
+		["/jobs full", "handleJobsCommand", [{ full: true }]],
+		["/export out.html", "handleExportCommand", ["/export out.html"]],
+		["/btw what is it doing?", "handleBtwCommand", ["what is it doing?", undefined]],
+		["/models", "showModelSelector", []],
+	] as const)("runs %p from the focused view instead of steering the agent", async (text, handler, args) => {
+		const t = await submitFocused(text);
+		const calls: unknown[] = t.mocks[handler].mock.calls;
+		expect(calls).toEqual([args]);
+		expect(t.view.prompt).not.toHaveBeenCalled();
+		expect(t.editor.text()).toBe("");
 	});
 
-	it("runs /usage from the focused view", async () => {
-		const { raw, prompt } = await submit("/usage");
-		expect(raw.handleUsageCommand).toHaveBeenCalledTimes(1);
-		expect(prompt).not.toHaveBeenCalled();
+	it("retries the focused agent's failed turn with /retry, leaving the main session alone", async () => {
+		const t = createFocused({ retry: vi.fn(async () => true) });
+		await t.submit("/retry");
+		expect(t.view.retry).toHaveBeenCalledTimes(1);
+		expect(t.session.retry).not.toHaveBeenCalled();
+		expect(t.view.prompt).not.toHaveBeenCalled();
+		expect(t.ctx.showStatus).not.toHaveBeenCalled();
 	});
 
-	it("runs /export with its arguments from the focused view", async () => {
-		const { raw, prompt } = await submit("/export out.html");
-		expect(raw.handleExportCommand).toHaveBeenCalledWith("/export out.html");
-		expect(prompt).not.toHaveBeenCalled();
+	it("copies the focused agent's last code block with /copy code", async () => {
+		const copy = spyOn(clipboard, "copyToClipboard").mockResolvedValue(undefined);
+		const codeMessage = (code: string) =>
+			({
+				role: "assistant",
+				content: [{ type: "text", text: `\`\`\`ts\n${code}\n\`\`\`` }],
+			}) as unknown as AgentMessage;
+		const t = createFocused(
+			{ messages: [codeMessage("const worker = 1;")] },
+			{},
+			{ messages: [codeMessage("const main = 1;")] },
+		);
+		await t.submit("/copy code");
+		expect(copy).toHaveBeenCalledWith("const worker = 1;");
+		expect(t.view.prompt).not.toHaveBeenCalled();
 	});
 
-	it("runs /btw with its question from the focused view instead of steering the agent", async () => {
-		const { raw, prompt } = await submit("/btw what is it doing?");
-		expect(raw.handleBtwCommand).toHaveBeenCalledWith("what is it doing?");
-		expect(prompt).not.toHaveBeenCalled();
+	it("answers a side file command from the focused view, but not one that shadows a main-only builtin", async () => {
+		const side = (name: string, content: string) => ({
+			name,
+			description: "",
+			content,
+			side: true,
+			source: "via OMP User",
+		});
+		const t = createFocused(
+			{},
+			{ fileSlashCommands: new Set(["sitrep", "clear"]) },
+			{ slashCommands: [side("sitrep", "Report. Focus: $ARGUMENTS"), side("clear", "Side")] },
+		);
+		await t.submit("/sitrep the migration");
+		expect(t.ctx.handleBtwCommand).toHaveBeenCalledWith(
+			"Report. Focus: the migration",
+			undefined,
+			"/sitrep the migration",
+		);
+		expect(t.editor.text()).toBe("");
+
+		await t.submit("/clear");
+		expect(t.ctx.handleBtwCommand).toHaveBeenCalledTimes(1);
+		expect(t.ctx.showStatus).toHaveBeenCalledTimes(1);
+		expect(t.editor.text()).toBe("/clear");
+		expect(t.view.prompt).not.toHaveBeenCalled();
 	});
 
-	it("keeps other commands gated to the main session, draft intact", async () => {
-		const { editor, prompt } = await submit("/compact");
-		expect(editor.getText()).toBe("/compact");
-		expect(prompt).not.toHaveBeenCalled();
+	it("sets the focused agent's thinking level with /effort, leaving the main session alone", async () => {
+		const t = createFocused(
+			{
+				model: { provider: "anthropic", id: "claude-sonnet", reasoning: true },
+				getAvailableEffortSelectors: () => ["off", "auto", "low", "medium", "high"],
+				setThinkingLevel: vi.fn(),
+			},
+			{},
+			{ setThinkingLevel: vi.fn() },
+		);
+		await t.submit("/effort high");
+		expect(t.view.setThinkingLevel).toHaveBeenCalledWith("high");
+		expect(t.session.setThinkingLevel).not.toHaveBeenCalled();
+		expect(t.view.prompt).not.toHaveBeenCalled();
 	});
 
-	it("keeps the mutating /usage reset form gated to the main session", async () => {
-		for (const text of ["/usage reset", "/usage reset anthropic/active"]) {
-			const { raw, editor } = await submit(text);
-			expect(raw.showResetUsageSelector).not.toHaveBeenCalled();
-			expect(raw.handleUsageCommand).not.toHaveBeenCalled();
-			expect(editor.getText()).toBe(text);
+	it("cycles the focused agent's thinking level and role model, not the main session's", async () => {
+		const cycles = () => ({
+			cycleThinkingLevel: vi.fn(() => "high"),
+			cycleRoleModels: vi.fn(async () => ({ role: "slow" })),
+		});
+		const main = cycles();
+		const t = createFocused(cycles(), { statusLine: { refresh: vi.fn() }, showModelCycleTrack: vi.fn() }, main);
+		const settingsState = beginSettingsTest();
+		try {
+			await Settings.init({ inMemory: true });
+			t.controller.cycleThinkingLevel();
+			await t.controller.cycleRoleModel("forward");
+		} finally {
+			restoreSettingsTestState(settingsState);
 		}
+		expect(t.view.cycleThinkingLevel).toHaveBeenCalledTimes(1);
+		expect(t.view.cycleRoleModels).toHaveBeenCalledTimes(1);
+		expect(main.cycleThinkingLevel).not.toHaveBeenCalled();
+		expect(main.cycleRoleModels).not.toHaveBeenCalled();
+	});
+
+	it.each(["/compact", "/usage reset", "/usage reset anthropic/active", "/jobs kill all", "/jobs kill job-1"])(
+		"keeps %p gated to the main session, draft intact",
+		async text => {
+			const t = await submitFocused(text);
+			expect(t.editor.text()).toBe(text);
+			expect(t.view.prompt).not.toHaveBeenCalled();
+			for (const handler of ["showResetUsageSelector", "handleUsageCommand", "handleJobsCommand"] as const)
+				expect(t.mocks[handler]).not.toHaveBeenCalled();
+			if (text.startsWith("/jobs")) expect(t.ctx.showStatus).toHaveBeenCalled();
+		},
+	);
+
+	it("answers /tools for the focused agent's session, not the main one", async () => {
+		const t = createFocused(
+			{
+				settings: {},
+				sessionManager: { getCwd: () => "/worker" },
+				getActiveToolNames: () => ["read"],
+				getAllToolNames: () => ["read"],
+				getToolCommandEntries: () => [],
+			},
+			{},
+			{
+				getActiveToolNames: () => ["bash"],
+				getAllToolNames: () => ["bash"],
+				getToolCommandEntries: () => [],
+			},
+		);
+		await t.submit("/tools");
+		expect(t.ctx.showStatus).toHaveBeenCalledWith("* read");
+		expect(t.view.prompt).not.toHaveBeenCalled();
+	});
+
+	it("dumps the focused agent's transcript with /dump, not the main one's", async () => {
+		const t = createFocused(
+			{
+				settings: {},
+				sessionManager: { getCwd: () => "/worker" },
+				formatSessionAsText: () => "focused transcript",
+				dumpLlmRequestToTmpDir: vi.fn(async () => undefined),
+			},
+			{},
+			{ formatSessionAsText: () => "main transcript" },
+		);
+		await t.submit("/dump");
+		expect(t.ctx.showStatus).toHaveBeenCalledWith("focused transcript");
+		expect(t.view.prompt).not.toHaveBeenCalled();
+	});
+
+	it("toggles the focused agent's speed mode, leaving the main session alone", async () => {
+		const view = {
+			settings: {},
+			sessionManager: { getCwd: () => "/worker" },
+			isFastModeEnabled: () => false,
+			isUltrafastModeEnabled: () => false,
+			setFastMode: vi.fn(() => true),
+			setUltrafastMode: vi.fn(() => true),
+		};
+		const main = {
+			settings: {},
+			sessionManager: { getCwd: () => "/main" },
+			isFastModeEnabled: () => false,
+			isUltrafastModeEnabled: () => false,
+			setFastMode: vi.fn(() => true),
+			setUltrafastMode: vi.fn(() => true),
+		};
+		const t = createFocused(view, {}, main);
+
+		await t.submit("/fast");
+		expect(view.setFastMode).toHaveBeenCalledWith(true);
+		expect(main.setFastMode).not.toHaveBeenCalled();
+		expect(t.view.prompt).not.toHaveBeenCalled();
+
+		await t.submit("/ultrafast");
+		expect(view.setUltrafastMode).toHaveBeenCalledTimes(1);
+		t.editor.setText("pending draft");
+		await t.controller.runInlineBuiltin("ultrafast");
+		expect(t.editor.text()).toBe("pending draft");
+		expect(view.setUltrafastMode).toHaveBeenCalledTimes(2);
+		expect(view.setUltrafastMode).toHaveBeenCalledWith(true);
+		expect(main.setUltrafastMode).not.toHaveBeenCalled();
+		expect(t.view.prompt).not.toHaveBeenCalled();
+	});
+
+	it("filters main-only advisor configure in a focused picker and refuses it at dispatch", async () => {
+		const showAdvisorConfigure = vi.fn();
+		const t = createFocused({}, { showAdvisorConfigure });
+		const commands = buildTuiBuiltinSlashCommands(
+			{ ctx: t.ctx },
+			(name, arg) => void t.controller.runInlineBuiltin(name, arg),
+		);
+		const complete = commands.find(cmd => cmd.name === "advisor")!.getInlineArgumentCompletions!;
+		expect(complete("")?.map(row => row.value)).toEqual(["on", "off", "status", "dump"]);
+		t.editor.setText("pending draft");
+		await t.controller.runInlineBuiltin("advisor", "configure");
+		expect(t.ctx.showStatus).toHaveBeenCalledWith(expect.stringContaining("return first"));
+		expect(showAdvisorConfigure).not.toHaveBeenCalled();
+		expect(t.editor.text()).toBe("pending draft");
+	});
+
+	it("does not bypass guest restrictions through a focused inline action", async () => {
+		const view = { setUltrafastMode: vi.fn(() => true) };
+		const t = createFocused(view, { collabGuest: { readOnly: true } });
+		t.editor.setText("pending draft");
+		await t.controller.runInlineBuiltin("ultrafast", "on");
+		expect(t.ctx.showStatus).toHaveBeenCalledWith("/ultrafast is host-only during a collab session");
+		expect(view.setUltrafastMode).not.toHaveBeenCalled();
+		expect(t.editor.text()).toBe("pending draft");
+	});
+
+	it("leaves an inline main-only menu in the main session, without steering the worker", async () => {
+		const showSettingsSelector = vi.fn();
+		const t = createFocused({}, { showSettingsSelector });
+		t.editor.setText("pending draft");
+		await t.controller.runInlineBuiltin("settings");
+		expect(t.ctx.showStatus).toHaveBeenCalledWith(expect.stringContaining("return first"));
+		expect(showSettingsSelector).not.toHaveBeenCalled();
+		expect(t.view.prompt).not.toHaveBeenCalled();
+		expect(t.editor.text()).toBe("pending draft");
+	});
+
+	it("keeps /session delete gated to the main session, draft intact", async () => {
+		const t = await submitFocused("/session delete");
+		expect(t.editor.text()).toBe("/session delete");
+		expect(t.view.prompt).not.toHaveBeenCalled();
 	});
 
 	it("exports the viewed (focused) session rather than the main session", async () => {
-		const mainExport = vi.fn(async () => "main.html");
-		const viewExport = vi.fn(async () => "worker.html");
-		const showStatus = vi.fn();
 		const ctx = {
-			session: { exportToHtml: mainExport },
-			viewSession: { exportToHtml: viewExport },
-			showStatus,
+			session: { exportToHtml: vi.fn(async () => "main.html") },
+			viewSession: { exportToHtml: vi.fn(async () => "worker.html") },
+			showStatus: vi.fn(),
 			showError: vi.fn(),
 			showWarning: vi.fn(),
-		} as unknown as InteractiveModeContext;
-		const controller = new CommandController(ctx);
+		};
+		const controller = new CommandController(ctx as unknown as InteractiveModeContext);
 		vi.spyOn(controller, "openInBrowser").mockImplementation(() => {});
-
 		await controller.handleExportCommand("/export");
-
-		expect(viewExport).toHaveBeenCalledTimes(1);
-		expect(mainExport).not.toHaveBeenCalled();
-		expect(showStatus).toHaveBeenCalledWith("Session exported to: worker.html");
+		expect(ctx.viewSession.exportToHtml).toHaveBeenCalledTimes(1);
+		expect(ctx.session.exportToHtml).not.toHaveBeenCalled();
+		expect(ctx.showStatus).toHaveBeenCalledWith("Session exported to: worker.html");
 	});
 });

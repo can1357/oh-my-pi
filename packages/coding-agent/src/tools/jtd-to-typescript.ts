@@ -1,11 +1,4 @@
-/**
- * Convert JSON Type Definition (JTD) to TypeScript interface notation.
- *
- * Produces human-readable TypeScript for embedding in system prompts,
- * helping models understand expected output structure.
- */
-
-import type { JTDPrimitive } from "./jtd-utils.js";
+/** Renders JSON Type Definition (JTD) schemas as TypeScript notation for system prompts. */
 import {
 	isJTDDiscriminator,
 	isJTDElements,
@@ -14,6 +7,7 @@ import {
 	isJTDRef,
 	isJTDType,
 	isJTDValues,
+	type JTDPrimitive,
 } from "./jtd-utils.js";
 
 const primitiveMap: Record<JTDPrimitive, string> = {
@@ -30,107 +24,48 @@ const primitiveMap: Record<JTDPrimitive, string> = {
 	uint32: "number",
 };
 
-function convertToTypeScript(schema: unknown, inline = false): string {
+function convertToTypeScript(schema: unknown, inline: boolean): string {
 	if (schema === null || schema === undefined || (typeof schema === "object" && Object.keys(schema).length === 0)) {
 		return "unknown";
 	}
-
-	if (isJTDType(schema)) {
-		const tsType = primitiveMap[schema.type as JTDPrimitive];
-		return tsType ?? "unknown";
-	}
-
-	if (isJTDEnum(schema)) {
-		return schema.enum.map(v => `"${v}"`).join(" | ");
-	}
-
+	if (isJTDType(schema)) return primitiveMap[schema.type] ?? "unknown";
+	if (isJTDEnum(schema)) return schema.enum.map(v => `"${v}"`).join(" | ");
 	if (isJTDElements(schema)) {
 		const itemType = convertToTypeScript(schema.elements, true);
-		if (itemType.includes("\n") || itemType.length > 40) {
-			return `Array<${itemType}>`;
-		}
-		return `${itemType}[]`;
+		return itemType.includes("\n") || itemType.length > 40 ? `Array<${itemType}>` : `${itemType}[]`;
 	}
-
-	if (isJTDValues(schema)) {
-		const valueType = convertToTypeScript(schema.values, true);
-		return `Record<string, ${valueType}>`;
-	}
-
+	if (isJTDValues(schema)) return `Record<string, ${convertToTypeScript(schema.values, true)}>`;
 	if (isJTDProperties(schema)) {
-		const lines: string[] = [];
-		lines.push("{");
-
-		if (schema.properties) {
-			for (const [key, value] of Object.entries(schema.properties)) {
-				const propType = convertToTypeScript(value, true);
+		const props: string[] = [];
+		for (const [fields, mark] of [
+			[schema.properties, ""],
+			[schema.optionalProperties, "?"],
+		] as const) {
+			if (!fields) continue;
+			for (const [key, field] of Object.entries(fields)) {
 				const safeName = /^[a-zA-Z_$][a-zA-Z0-9_$]*$/.test(key) ? key : `"${key}"`;
-				lines.push(`  ${safeName}: ${propType};`);
+				props.push(`${safeName}${mark}: ${convertToTypeScript(field, true)};`);
 			}
 		}
-
-		if (schema.optionalProperties) {
-			for (const [key, value] of Object.entries(schema.optionalProperties)) {
-				const propType = convertToTypeScript(value, true);
-				const safeName = /^[a-zA-Z_$][a-zA-Z0-9_$]*$/.test(key) ? key : `"${key}"`;
-				lines.push(`  ${safeName}?: ${propType};`);
-			}
-		}
-
-		lines.push("}");
-
-		if (inline && lines.length <= 4) {
-			// Compact single-line for small objects
-			const props = lines.slice(1, -1).map(l => l.trim());
-			if (props.join(" ").length < 60) {
-				return `{ ${props.join(" ")} }`;
-			}
-		}
-
-		return lines.join("\n");
+		// Small inline objects collapse onto one line.
+		if (inline && props.length <= 2 && props.join(" ").length < 60) return `{ ${props.join(" ")} }`;
+		return ["{", ...props.map(prop => `  ${prop}`), "}"].join("\n");
 	}
-
 	if (isJTDDiscriminator(schema)) {
 		const variants: string[] = [];
-		for (const [tag, props] of Object.entries(schema.mapping)) {
-			const propsType = convertToTypeScript(props, true);
-			if (propsType === "{}") {
-				variants.push(`{ ${schema.discriminator}: "${tag}" }`);
-			} else {
-				// Merge discriminator into props
-				const inner = propsType.slice(1, -1).trim();
-				variants.push(`{ ${schema.discriminator}: "${tag}"; ${inner} }`);
-			}
+		for (const [tag, variant] of Object.entries(schema.mapping)) {
+			const propsType = convertToTypeScript(variant, true);
+			// Merge the discriminator into the variant's properties.
+			const inner = propsType === "{}" ? "" : `; ${propsType.slice(1, -1).trim()}`;
+			variants.push(`{ ${schema.discriminator}: "${tag}"${inner} }`);
 		}
 		return variants.join(" | ");
 	}
-
-	if (isJTDRef(schema)) {
-		return schema.ref;
-	}
-
+	if (isJTDRef(schema)) return schema.ref;
 	return "unknown";
 }
 
-/**
- * Convert JTD schema to TypeScript interface string.
- *
- * @example
- * ```ts
- * const schema = {
- *   properties: {
- *     name: { type: "string" },
- *     count: { type: "int32" }
- *   }
- * };
- * jtdToTypeScript(schema);
- * // Returns:
- * // {
- * //   name: string;
- * //   count: number;
- * // }
- * ```
- */
+/** Convert a JTD schema to a TypeScript type string (multi-line object notation at the top level). */
 export function jtdToTypeScript(schema: unknown): string {
 	return convertToTypeScript(schema, false);
 }

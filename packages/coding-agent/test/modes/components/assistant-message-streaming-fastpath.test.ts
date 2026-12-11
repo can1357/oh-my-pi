@@ -1,159 +1,154 @@
-import { afterEach, beforeAll, beforeEach, describe, expect, it } from "bun:test";
+import { afterAll, afterEach, beforeEach, describe, expect, it } from "bun:test";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { AssistantMessageComponent } from "@oh-my-pi/pi-tui/chat/assistant-message";
-import { initTheme } from "@oh-my-pi/pi-tui/theme";
-import { type Component, Container, Markdown } from "@oh-my-pi/pi-tui";
+import { type Signal, signal } from "@oh-my-pi/pi-tui";
+import { createTestTerminal, type TestTerminal } from "@oh-my-pi/pi-tui/testing/terminal";
+import { loadThemeSync } from "@oh-my-pi/pi-tui/theme/loader";
+import { currentTheme, setCurrentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
+import "../../../src/ui/styles/messages";
+import { AssistantMessageBlock } from "../../../src/ui/transcript/messages/assistant-message";
+import { assistantMessage } from "../../helpers/ucodingagen12";
 
-const W = 100;
-
-function msg(content: AssistantMessage["content"], extra: Partial<AssistantMessage> = {}): AssistantMessage {
-	return {
-		role: "assistant",
-		content,
-		api: "anthropic-messages",
-		provider: "anthropic",
-		model: "m",
-		usage: {
-			input: 0,
-			output: 0,
-			cacheRead: 0,
-			cacheWrite: 0,
-			totalTokens: 0,
-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-		},
-		stopReason: "stop",
-		timestamp: 0,
-		...extra,
-	};
-}
-
-/** Render `m` on a brand-new component, which always takes the teardown path. */
-function teardownRender(m: AssistantMessage): string {
-	const fresh = new AssistantMessageComponent();
-	fresh.updateContent(m);
-	return fresh.render(W).join("\n");
-}
-
-beforeAll(async () => {
-	await initTheme(false);
-});
+const restoreTheme = currentTheme();
+afterAll(() => setCurrentTheme(restoreTheme));
 
 beforeEach(async () => {
 	resetSettingsForTest();
 	await Settings.init({ inMemory: true });
 });
+afterEach(() => resetSettingsForTest());
 
-afterEach(() => {
-	resetSettingsForTest();
-});
+const DARK = loadThemeSync("dark");
+type Content = AssistantMessage["content"];
+const msg = (content: Content, extra: Partial<AssistantMessage> = {}) =>
+	assistantMessage(content, { model: "m", ...extra });
 
-// Contract: the streaming fast path (a component reused across updateContent
-// calls, which reuses Markdown children via setText) MUST render byte-identical
-// output to the teardown path (a fresh component that rebuilds every child) for
-// the same message — at every step. If they ever diverge, the optimization
-// silently corrupts the transcript.
-describe("AssistantMessageComponent streaming fast path", () => {
-	it("replays retired thinking prefixes after cache eviction, reflow, and finalization", () => {
-		const component = new AssistantMessageComponent();
-		const widths = [36, W];
-		const prefixes: Array<{ count: number; rows: readonly string[][] }> = [];
-		let thinking = "";
-		for (let step = 0; step < 80; step++) {
-			thinking += `Paragraph ${step} has **emphasis** and enough words to wrap at narrow widths.\n\n`;
-			component.updateContent(msg([{ type: "thinking", thinking: `${thinking}Pending paragraph` }]), {
-				transient: true,
-			});
-			component.render(W);
-			const count = component.getTranscriptStableRows().length;
-			if (count > (prefixes.at(-1)?.count ?? 0)) {
-				prefixes.push({
-					count,
-					rows: widths.map(width => [...component.renderTranscriptStableRows(count, width)]),
-				});
-			}
+interface Flags {
+	hideThinking?: boolean;
+	transient?: boolean;
+}
+
+interface Block {
+	term: TestTerminal;
+	message: Signal<AssistantMessage | undefined>;
+	transient: Signal<boolean>;
+	hideThinking: Signal<boolean>;
+	/** Paint and return the rows, escapes kept. */
+	rows(): string;
+	plain(): string;
+}
+
+/** An assistant block on a terminal, its reply and display flags movable. */
+function block(flags: Flags = {}): Block {
+	const message = signal<AssistantMessage | undefined>(undefined);
+	const transient = signal(flags.transient ?? false);
+	const hideThinking = signal(flags.hideThinking ?? false);
+	const term = createTestTerminal(
+		() => ({ main: AssistantMessageBlock({ model: { message, transient, hideThinking } }) }),
+		{ columns: 100, rows: 80, theme: DARK },
+	);
+	const rows = () => {
+		term.render();
+		return term.rows().join("\n");
+	};
+	return { term, message, transient, hideThinking, rows, plain: () => Bun.stripANSI(rows()) };
+}
+
+/** `m` drawn by a brand-new block. */
+function freshRender(m: AssistantMessage, flags: Flags = {}): string {
+	const fresh = block(flags);
+	try {
+		fresh.message.set(m);
+		return fresh.rows();
+	} finally {
+		fresh.term.dispose();
+	}
+}
+
+/** Feed `steps` to one block, expecting each paint to equal a fresh block's; then run `after` on it. */
+function expectFollowsFresh(steps: AssistantMessage[], flags: Flags = {}, after?: (live: Block) => void) {
+	const live = block(flags);
+	try {
+		for (const step of steps) {
+			live.message.set(step);
+			expect(live.rows()).toBe(freshRender(step, flags));
 		}
-		expect(prefixes.length).toBeGreaterThan(64);
-		const keys = component.getTranscriptStableRows().map(row => row.key);
-		expect(keys.reduce((length, key) => length + key.length, 0)).toBeLessThan(keys.length * 32);
-		component.updateContent(
+		after?.(live);
+	} finally {
+		live.term.dispose();
+	}
+}
+
+const thought = (thinking: string) => ({ type: "thinking", thinking }) as const;
+const said = (text: string) => ({ type: "text", text }) as const;
+
+// Contract: a block that follows a streaming reply through every update MUST draw
+// exactly what a fresh block draws for the same reply — at every step. If they
+// ever diverge, the live transcript silently shows something the reply is not.
+describe("assistant message block across streaming updates", () => {
+	const thinking = "Reasoning about the **problem** with `code` and a list:\n- a\n- b";
+	const growing = [
+		"He",
+		"Hello, ",
+		"Hello, world.",
+		"Hello, world.\n\n## Heading\n\nSome `inline` and **bold** text.",
+		"Hello, world.\n\n## Heading\n\nSome `inline` and **bold** text.\n\n```ts\nconst x = 1;\n```",
+	];
+	it.each([
+		["a growing thinking + text stream", growing.map(text => msg([thought(thinking), said(text)]))],
+		[
+			// A redactedThinking block appears at index 0, pushing thinking->1, text->2.
+			"a redactedThinking block shifting indices",
+			[
+				msg([thought("step one details here"), said("answer one")]),
+				msg([{ type: "redactedThinking", data: "opaque-blob" }, thought("step two"), said("answer two is longer")]),
+			],
+		],
+		[
+			"an error trailer appearing after streamed text",
+			[
+				msg([said("partial answer in progress")]),
+				msg([said("partial answer in progress")], { stopReason: "error", errorMessage: "upstream 502" }),
+			],
+		],
+		[
+			"an empty trailing block gaining content",
+			[msg([thought("thinking out loud"), said("")]), msg([thought("thinking out loud"), said("now an answer")])],
+		],
+	])("matches a fresh render across %s", (_, steps) => expectFollowsFresh(steps));
+
+	it("matches a cold paint at recorded reveal frames with completed thinking and prose siblings", () => {
+		// Text and frame boundaries captured from an actual terminal stream.
+		const source = [
+			"The Unix shell began as a pragmatic answer to a narrow problem: how to let a user talk to a machine that ran one program at a time.",
+			'In the earliest days at Bell Labs, the "shell" was the Thompson shell, written by Ken Thompson for the PDP-7 and later distributed with Version 6 and Version 7 Unix.',
+			"It was a small program that read a line, split it into a command and arguments, and executed it.",
+			"It had redirection with `<` and `>`, pipes, and a few built-ins like `cd`.",
+		].join(" ");
+		const frames = [20, 73, 119, 169, 213, 250, 294, 332, 376, 413, 458].map(end =>
 			msg([
-				{ type: "thinking", thinking },
-				{ type: "text", text: "Final answer" },
+				thought("A completed **thinking** block."),
+				said("An earlier `prose` block."),
+				said(source.slice(0, end)),
 			]),
 		);
-		component.markTranscriptBlockFinalized();
-		for (const prefix of prefixes) {
-			for (const [index, width] of widths.entries()) {
-				expect(component.renderTranscriptStableRows(prefix.count, width)).toEqual(prefix.rows[index]);
-			}
-		}
-		expect(component.getTranscriptStableRows().map(row => row.key)).toEqual(keys);
+		expectFollowsFresh(frames, { transient: true }, live => {
+			live.transient.set(false);
+			expect(live.rows()).toBe(freshRender(live.message()!));
+		});
 	});
 
-	it("keeps earlier block boundaries immutable when later thinking blocks grow or revise", () => {
-		const component = new AssistantMessageComponent();
-		const first = "First reasoning paragraph.\n\nSecond paragraph.\n\nStill thinking";
-		component.updateContent(msg([{ type: "thinking", thinking: first }]), { transient: true });
-		component.render(W);
-		const firstCount = component.getTranscriptStableRows().length;
-		expect(firstCount).toBeGreaterThan(0);
-		const firstRows = [...component.renderTranscriptStableRows(firstCount, 40)];
-		const content: AssistantMessage["content"] = [
-			{ type: "thinking", thinking: first },
-			{ type: "thinking", thinking: "Another block.\n\nMore reasoning.\n\nPending" },
-		];
-		component.updateContent(msg(content), { transient: true });
-		component.render(W);
-		const count = component.getTranscriptStableRows().length;
-		expect(count).toBeGreaterThan(firstCount);
-		const rows = [...component.renderTranscriptStableRows(count, 40)];
-		component.updateContent(msg([{ type: "thinking", thinking: `Rewritten ${first}` }]), { transient: true });
-		component.render(W);
-		expect(component.getTranscriptStableRows()).toHaveLength(count);
-		component.renderTranscriptStableRows(count, 60);
-		component.renderTranscriptStableRows(count, 80);
-		expect(component.renderTranscriptStableRows(firstCount, 40)).toEqual(firstRows);
-		expect(component.renderTranscriptStableRows(count, 40)).toEqual(rows);
-		component.setHideThinkingBlock(true);
-		component.resetTranscriptStableRows();
-		component.updateContent(msg(content), { transient: true });
-		component.render(W);
-		expect(component.getTranscriptStableRows()).toEqual([]);
-		expect(component.renderTranscriptStableRows(count, 40)).toEqual([]);
-		component.markTranscriptBlockFinalized();
-	});
-
-	it("matches teardown output across a growing thinking + text stream", () => {
-		const reused = new AssistantMessageComponent();
-		const thinking = "Reasoning about the **problem** with `code` and a list:\n- a\n- b";
-		const steps = [
-			"He",
-			"Hello, ",
-			"Hello, world.",
-			"Hello, world.\n\n## Heading\n\nSome `inline` and **bold** text.",
-			"Hello, world.\n\n## Heading\n\nSome `inline` and **bold** text.\n\n```ts\nconst x = 1;\n```",
-		];
-		for (const text of steps) {
-			const m = msg([
-				{ type: "thinking", thinking },
-				{ type: "text", text },
-			]);
-			reused.updateContent(m);
-			expect(reused.render(W).join("\n")).toBe(teardownRender(m));
-		}
-	});
-
-	it("does not render dot-only reasoning placeholders", () => {
-		const rendered = teardownRender(
-			msg([
-				{ type: "thinking", thinking: ". . .", thinkingSignature: "reasoning_content" },
-				{ type: "text", text: "answer" },
-			]),
+	it("matches fresh live output across hidden thinking emptiness transitions and reveal", () => {
+		// A comment is raw-nonempty but display-empty; whitespace is canonically empty.
+		// Neither transition may leave the live pulse missing or stale.
+		const steps = ["", "<!-- -->", " \n", "Latest canonical reasoning"].map(t =>
+			msg([said("Visible answer"), thought(t)]),
 		);
-
-		expect(rendered).toContain("answer");
-		expect(rendered).not.toContain(". . .");
+		expectFollowsFresh(steps, { hideThinking: true, transient: true }, live => {
+			live.hideThinking.set(false);
+			expect(live.plain()).toContain("Latest canonical reasoning");
+			expect(live.plain()).toContain("Visible answer");
+		});
 	});
 
 	it("repairs Gemini's lone closing fence when the streamed turn becomes final", () => {
@@ -168,161 +163,36 @@ Average Latency: 1,240 ms
 | Workload | Pod Status |
 | :--- | :--- |
 | google-scraper | **1/1 Running** |`;
-		const message = msg([{ type: "text", text }]);
-		const component = new AssistantMessageComponent();
-
-		component.updateContent(message, { transient: true });
-		expect(Bun.stripANSI(component.render(W).join("\n"))).toContain("| :--- | :--- |");
-
-		component.updateContent(message);
-		const finalized = Bun.stripANSI(component.render(W).join("\n"));
-		expect(finalized).not.toContain("| :--- | :--- |");
-		expect(finalized).toContain("google-scraper");
-		expect(finalized).toContain("1/1 Running");
-	});
-
-	// Regression: theme/symbol changes reach the component via invalidate()
-	// (InteractiveMode clears the markdown render cache and invalidates the
-	// tree). Reused fast-path children captured getMarkdownTheme() at
-	// construction, so invalidate() MUST drop them and rebuild — otherwise a
-	// theme switch keeps rendering stale symbols until the message shape
-	// changes. Child identity is the load-bearing mechanism here: a kept
-	// instance is exactly a kept stale theme.
-	it("invalidate() rebuilds Markdown children instead of reusing fast-path state", () => {
-		const collectMarkdown = (component: Container): Markdown[] => {
-			const found: Markdown[] = [];
-			const walk = (node: Component): void => {
-				if (node instanceof Markdown) found.push(node);
-				if (node instanceof Container) for (const child of node.children) walk(child);
-			};
-			walk(component);
-			return found;
-		};
-
-		const reused = new AssistantMessageComponent();
-		reused.updateContent(msg([{ type: "text", text: "Hello **world**, part one." }]));
-		reused.updateContent(msg([{ type: "text", text: "Hello **world**, part one and two." }]));
-		const before = collectMarkdown(reused);
-		expect(before.length).toBeGreaterThan(0);
-
-		// Sanity: a same-shape streaming update reuses the children (fast path on).
-		reused.updateContent(msg([{ type: "text", text: "Hello **world**, part one, two, three." }]));
-		const streamed = collectMarkdown(reused);
-		expect(streamed.length).toBe(before.length);
-		for (let i = 0; i < streamed.length; i++) {
-			expect(streamed[i]).toBe(before[i]);
-		}
-
-		reused.invalidate();
-		const rebuilt = collectMarkdown(reused);
-		expect(rebuilt.length).toBe(before.length);
-		for (let i = 0; i < rebuilt.length; i++) {
-			expect(rebuilt[i]).not.toBe(before[i]);
-		}
-	});
-
-	// Regression: #fastPathItems are keyed by raw content index, but a
-	// `redactedThinking` block is not rendered. If one appears mid-stream it
-	// shifts the indices of the visible blocks; the shape key must reflect that
-	// (or the fast path must fail closed) so children are not mis-targeted.
-	it("matches teardown when a redactedThinking block shifts indices mid-stream", () => {
-		const reused = new AssistantMessageComponent();
-		const a = msg([
-			{ type: "thinking", thinking: "step one details here" },
-			{ type: "text", text: "answer one" },
-		]);
-		reused.updateContent(a);
-		expect(reused.render(W).join("\n")).toBe(teardownRender(a));
-
-		// A redactedThinking block appears at index 0, pushing thinking->1, text->2.
-		const b = msg([
-			{ type: "redactedThinking", data: "opaque-blob" },
-			{ type: "thinking", thinking: "step two with more detail" },
-			{ type: "text", text: "answer two is longer now" },
-		]);
-		reused.updateContent(b);
-		expect(reused.render(W).join("\n")).toBe(teardownRender(b));
-	});
-
-	it("matches teardown when an error trailer appears after streamed text", () => {
-		const reused = new AssistantMessageComponent();
-		const ok = msg([{ type: "text", text: "partial answer in progress" }]);
-		reused.updateContent(ok);
-		expect(reused.render(W).join("\n")).toBe(teardownRender(ok));
-
-		const errored = msg([{ type: "text", text: "partial answer in progress" }], {
-			stopReason: "error",
-			errorMessage: "upstream 502",
-		});
-		reused.updateContent(errored);
-		expect(reused.render(W).join("\n")).toBe(teardownRender(errored));
-	});
-
-	it("matches teardown when a block visibility toggles (empty -> non-empty)", () => {
-		const reused = new AssistantMessageComponent();
-		// First an empty trailing text block (not rendered), then it gains content.
-		const empty = msg([
-			{ type: "thinking", thinking: "thinking out loud" },
-			{ type: "text", text: "" },
-		]);
-		reused.updateContent(empty);
-		expect(reused.render(W).join("\n")).toBe(teardownRender(empty));
-
-		const filled = msg([
-			{ type: "thinking", thinking: "thinking out loud" },
-			{ type: "text", text: "now there is an answer" },
-		]);
-		reused.updateContent(filled);
-		expect(reused.render(W).join("\n")).toBe(teardownRender(filled));
-	});
-
-	it("matches fresh live output across hidden thinking emptiness transitions and reveal", () => {
-		const reused = new AssistantMessageComponent(undefined, true);
-		const latestReasoning = "Latest canonical reasoning";
+		const live = block({ transient: true });
 		try {
-			// A comment is raw-nonempty but display-empty; whitespace is canonically empty.
-			// Neither transition may leave the live pulse missing or stale.
-			for (const thinking of ["", "<!-- -->", " \n", latestReasoning]) {
-				const message = msg([
-					{ type: "text", text: "Visible answer" },
-					{ type: "thinking", thinking },
-				]);
-				const fresh = new AssistantMessageComponent(undefined, true);
-				try {
-					reused.updateContent(message, { transient: true });
-					fresh.updateContent(message, { transient: true });
-					expect(reused.render(W).join("\n")).toBe(fresh.render(W).join("\n"));
-				} finally {
-					fresh.dispose();
-				}
-			}
-
-			reused.setHideThinkingBlock(false);
-			reused.invalidate();
-			const revealed = Bun.stripANSI(reused.render(W).join("\n"));
-			expect(revealed).toContain(latestReasoning);
-			expect(revealed).toContain("Visible answer");
+			live.message.set(msg([said(text)]));
+			expect(live.plain()).toContain("| :--- | :--- |");
+			live.transient.set(false);
+			const finalized = live.plain();
+			expect(finalized).not.toContain("| :--- | :--- |");
+			expect(finalized).toContain("google-scraper");
+			expect(finalized).toContain("1/1 Running");
 		} finally {
-			reused.dispose();
+			live.term.dispose();
 		}
+	});
+
+	it("does not render dot-only reasoning placeholders", () => {
+		const content: Content = [
+			{ type: "thinking", thinking: ". . .", thinkingSignature: "reasoning_content" },
+			said("answer"),
+		];
+		const rendered = Bun.stripANSI(freshRender(msg(content)));
+		expect(rendered).toContain("answer");
+		expect(rendered).not.toContain(". . .");
 	});
 
 	it("does not re-format an already-display thinking block (rawThinking set)", () => {
-		// buildDisplayMessage emits a thinking block whose `thinking` is already the
-		// formatted display text and stamps the original under `rawThinking`.
-		// resolveThinkingDisplay must treat `thinking` as display-ready and NOT
-		// re-run the fence-stripping formatter — otherwise the fenced content
-		// ("keep me") is stripped a second time.
-		const m = msg([
-			{
-				type: "thinking",
-				thinking: "Visible\n```\nkeep me\n```",
-				rawThinking: "raw",
-			},
-		] as unknown as AssistantMessage["content"]);
-		const component = new AssistantMessageComponent();
-		component.updateContent(m);
-		const rendered = Bun.stripANSI(component.render(W).join("\n"));
-		expect(rendered).toContain("keep me");
+		// A display message's `thinking` is already formatted (the original under `rawThinking`):
+		// the fenced content must not be stripped a second time.
+		const content = [
+			{ type: "thinking", thinking: "Visible\n```\nkeep me\n```", rawThinking: "raw" },
+		] as unknown as Content;
+		expect(Bun.stripANSI(freshRender(msg(content)))).toContain("keep me");
 	});
 });

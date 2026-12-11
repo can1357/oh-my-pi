@@ -1,11 +1,24 @@
 import type { WebSearchGrounding } from "@oh-my-pi/pi-catalog/types";
-import type { SearchProviderId, SearchResponse } from "@oh-my-pi/pi-tui/tools/web-search-types";
+import type { SearchProviderId, SearchResponse } from "./provider-types";
 
-export * from "@oh-my-pi/pi-tui/tools/web-search-types";
+export * from "./provider-types";
+
+/** One provider that failed before another answered, or before the search gave up. */
+export interface SearchFailureDetail {
+	/** Provider id (`brave`, `openai`, …), or the catalog model id when the provider never loaded. */
+	provider: string;
+	label: string;
+	/** Flattened, length-capped reason, as the LLM-facing fallback note quotes it. */
+	reason: string;
+	/** HTTP-style status the provider error carried (204 marks a sourceless answer, e.g. a refusal). */
+	status?: number;
+}
 
 export interface SearchResultDetails {
 	response: SearchResponse;
 	error?: string;
+	/** Providers that failed, in chain order; absent when the first candidate answered. */
+	failures?: SearchFailureDetail[];
 }
 
 /** Default hard timeout for each web-search provider transport. */
@@ -56,20 +69,41 @@ export interface AnthropicContentBlock {
 	name?: string;
 	/** Tool input (for type="server_tool_use") */
 	input?: { query: string };
-	/** Search results (for type="web_search_tool_result") */
-	content?: AnthropicSearchResult[];
+	/** Search results (for type="web_search_tool_result"); a single error object when the search failed. */
+	content?: AnthropicSearchResult[] | AnthropicSearchToolError;
+}
+
+/** `web_search_tool_result` content when a search failed (still an HTTP 200). */
+export interface AnthropicSearchToolError {
+	type: "web_search_tool_result_error";
+	error_code: string;
+}
+
+/** Present when `stop_reason` is `"refusal"` (safety classifier decline). */
+export interface AnthropicStopDetails {
+	type: "refusal";
+	category: string | null;
+	explanation: string | null;
 }
 
 export interface AnthropicApiResponse {
 	id: string;
 	model: string;
 	content: AnthropicContentBlock[];
+	stop_reason?: string | null;
+	stop_details?: AnthropicStopDetails | null;
 	usage: {
 		input_tokens: number;
 		output_tokens: number;
 		cache_read_input_tokens?: number;
 		cache_creation_input_tokens?: number;
 		server_tool_use?: { web_search_requests: number };
+		/**
+		 * One entry per sampling step of the turn, across every model that ran it.
+		 * Top-level counts cover only the model that served the turn, so a refusal
+		 * fallback's declined attempt is counted only here.
+		 */
+		iterations?: { input_tokens: number; output_tokens: number }[] | null;
 	};
 }
 
@@ -140,14 +174,6 @@ export interface PerplexityReasoningStepInput {
 	execute_python?: PerplexityExecutePythonStepDetails | null;
 }
 
-export interface PerplexityReasoningStepOutput {
-	thought: string;
-	type?: string | null;
-	web_search?: PerplexitySearchStepDetails | null;
-	fetch_url_content?: PerplexityFetchUrlContentStepDetails | null;
-	execute_python?: PerplexityExecutePythonStepDetails | null;
-}
-
 export interface PerplexityToolCallFunction {
 	name?: string | null;
 	arguments?: string | null;
@@ -166,16 +192,6 @@ export interface PerplexityMessageInput {
 	tool_calls?: PerplexityToolCall[] | null;
 	tool_call_id?: string | null;
 }
-
-export interface PerplexityMessageOutput {
-	role: PerplexityChatMessageRole;
-	content: string | PerplexityContentChunk[] | null;
-	reasoning_steps?: PerplexityReasoningStepOutput[] | null;
-	tool_calls?: PerplexityToolCall[] | null;
-	tool_call_id?: string | null;
-}
-
-export type PerplexityMessage = PerplexityMessageInput;
 
 export interface PerplexityResponseFormatText {
 	type: "text";
@@ -309,50 +325,4 @@ export interface PerplexitySearchResult {
 	last_updated?: string | null;
 	snippet?: string;
 	source?: "web" | "attachment";
-}
-
-export interface PerplexityCost {
-	input_tokens_cost: number;
-	output_tokens_cost: number;
-	reasoning_tokens_cost?: number | null;
-	request_cost?: number | null;
-	citation_tokens_cost?: number | null;
-	search_queries_cost?: number | null;
-	total_cost: number;
-}
-
-export interface PerplexityUsageInfo {
-	prompt_tokens: number;
-	completion_tokens: number;
-	total_tokens: number;
-	search_context_size?: string | null;
-	citation_tokens?: number | null;
-	num_search_queries?: number | null;
-	reasoning_tokens?: number | null;
-	cost: PerplexityCost;
-}
-
-export type PerplexityCompletionResponseType = "message" | "info" | "end_of_stream";
-
-export type PerplexityCompletionResponseStatus = "PENDING" | "COMPLETED";
-
-export interface PerplexityChoice {
-	index: number;
-	finish_reason?: "stop" | "length" | null;
-	message: PerplexityMessageOutput;
-	delta: PerplexityMessageOutput;
-}
-
-export interface PerplexityResponse {
-	id: string;
-	model: string;
-	created: number;
-	usage?: PerplexityUsageInfo | null;
-	object?: string;
-	choices: PerplexityChoice[];
-	citations?: string[] | null;
-	search_results?: PerplexitySearchResult[] | null;
-	related_questions?: string[] | null;
-	type?: PerplexityCompletionResponseType | null;
-	status?: PerplexityCompletionResponseStatus | null;
 }

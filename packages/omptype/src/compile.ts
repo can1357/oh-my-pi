@@ -18,6 +18,8 @@ import { MISSING, OmpErrors } from "./errors";
 import { canRefineUnionFailure, materializeDefault, unionFail, walk } from "./interp";
 import { expectedOf, hasMorph, type IR, type MorphContext, type PropIR, type TupleIR } from "./ir";
 
+type ObjectIR = Extract<IR, { k: "object" }>;
+
 const own = Object.prototype.hasOwnProperty;
 const IDENT = /^[A-Za-z_$][\w$]*$/;
 
@@ -45,6 +47,15 @@ function isPrimitiveLiteral(node: IR): node is LiteralIR {
 }
 
 /** Whether `undefined` necessarily fails, allowing property-presence checks to be elided. */
+/** Whether the collect emitters hand object `node` to the interpreter (pattern or symbol keys). */
+function collectsObjectByDelegate(node: ObjectIR): boolean {
+	return (
+		node.patternIndexes !== undefined ||
+		node.symbolIndex !== undefined ||
+		node.props.some(prop => typeof prop.key === "symbol")
+	);
+}
+
 function rejectsUndefined(node: IR): boolean {
 	switch (node.k) {
 		case "unknown":
@@ -244,28 +255,91 @@ class Builder {
 					);
 				}
 				if (node.extras === "reject") {
-					const patternMatch =
-						node.patternIndexes?.map(pattern => `(${this.predicate(pattern.key, stringKey)})`).join("||") ??
-						"false";
-					if (node.index === undefined) {
-						checks.push(
-							`(()=>{for(const ${stringKey} in ${v})if(own.call(${v},${stringKey})&&!(${this.declaredCheck(node.props, stringKey)})&&!(${patternMatch}))return false;return true})()`,
-						);
-					}
-					if (node.symbolIndex === undefined) {
-						const symbol = this.next("s");
-						checks.push(
-							`(()=>{for(const ${symbol} of Object.getOwnPropertySymbols(${v}))if(Object.prototype.propertyIsEnumerable.call(${v},${symbol})&&!(${this.declaredCheck(node.props, symbol)}))return false;return true})()`,
-						);
+					for (const rejection of this.#extraKeyRejections(node, v, stringKey)) {
+						checks.push(`(()=>{${rejection}return true})()`);
 					}
 				}
 				return `(${checks.join("&&")})`;
 			}
 			case "sub":
 				return `!(${this.ref(node.schema.run)}(${v}) instanceof AE)`;
+			case "refine":
+				if (node.check !== undefined) return `(${this.predicate(node.base, v)})&&${this.ref(node.check)}(${v})`;
+				return `!(${this.ref(boundWalk(node))}(${v}) instanceof AE)`;
 			default:
 				return `!(${this.ref(boundWalk(node))}(${v}) instanceof AE)`;
 		}
+	}
+
+	/** `else if` checks for `node.min`/`node.max` length bounds on `v` (arrays and strings). */
+	#pushLengthBounds(node: { min?: number; max?: number }, v: string, segs: PathSeg[], errors: string): void {
+		if (node.min !== undefined) {
+			this.push(
+				`else if(${v}.length<${node.min}){${this.appendError(
+					errors,
+					this.error(segs, `at least length ${node.min}`, `${v}.length`),
+				)}}`,
+			);
+		}
+		if (node.max !== undefined) {
+			this.push(
+				`else if(${v}.length>${node.max}){${this.appendError(
+					errors,
+					this.error(segs, `at most length ${node.max}`, `${v}.length`),
+				)}}`,
+			);
+		}
+	}
+
+	/** Declares where tuple `v`'s postfix starts and how many prefix items it holds (literals when static). */
+	#tupleIndexes(node: TupleIR, v: string, requiredPrefix: number): { postfixStart: string; prefixCount: string } {
+		let postfixStart = `${v}.length`;
+		if (node.postfix.length > 0) {
+			postfixStart = this.next("p");
+			this.push(`const ${postfixStart}=${v}.length-${node.postfix.length};`);
+		}
+		let prefixCount = String(node.prefix.length);
+		if (requiredPrefix !== node.prefix.length) {
+			prefixCount = this.next("n");
+			this.push(`const ${prefixCount}=Math.min(${node.prefix.length},${postfixStart});`);
+		}
+		return { postfixStart, prefixCount };
+	}
+
+	/** Records a `removed` error for each undeclared own key of object `v` (string keys only without an index signature). */
+	#pushRejectedExtras(node: ObjectIR, v: string, segs: PathSeg[], errors: string): void {
+		if (node.index === undefined) {
+			const key = this.next("k");
+			this.push(
+				`for(const ${key} in ${v})if(own.call(${v},${key})&&!(${this.declaredCheck(node.props, key)})){${this.appendError(
+					errors,
+					this.error([...segs, { d: key }], "removed", `${v}[${key}]`),
+				)}}`,
+			);
+		}
+		const symbol = this.next("s");
+		this.push(
+			`for(const ${symbol} of Object.getOwnPropertySymbols(${v}))if(Object.prototype.propertyIsEnumerable.call(${v},${symbol})&&!(${this.declaredCheck(node.props, symbol)})){${this.appendError(errors, this.error([...segs, { d: symbol }], "removed", `${v}[${symbol}]`))}}`,
+		);
+	}
+
+	/** Loops that `return false` on an undeclared key of `object` not covered by an index signature. */
+	#extraKeyRejections(node: ObjectIR, object: string, stringKey: string): string[] {
+		const rejections: string[] = [];
+		if (node.index === undefined) {
+			const patternMatch =
+				node.patternIndexes?.map(pattern => `(${this.predicate(pattern.key, stringKey)})`).join("||") ?? "false";
+			rejections.push(
+				`for(const ${stringKey} in ${object})if(own.call(${object},${stringKey})&&!(${this.declaredCheck(node.props, stringKey)})&&!(${patternMatch}))return false;`,
+			);
+		}
+		if (node.symbolIndex === undefined) {
+			const symbol = this.next("s");
+			rejections.push(
+				`for(const ${symbol} of Object.getOwnPropertySymbols(${object}))if(Object.prototype.propertyIsEnumerable.call(${object},${symbol})&&!(${this.declaredCheck(node.props, symbol)}))return false;`,
+			);
+		}
+		return rejections;
 	}
 
 	declaredCheck(props: PropIR[], keyVar: string): string {
@@ -323,22 +397,7 @@ class Builder {
 				this.push(
 					`if(!Array.isArray(${v})){${this.appendError(errors, this.error(segs, "an array", failureData))}}`,
 				);
-				if (node.min !== undefined) {
-					this.push(
-						`else if(${v}.length<${node.min}){${this.appendError(
-							errors,
-							this.error(segs, `at least length ${node.min}`, `${v}.length`),
-						)}}`,
-					);
-				}
-				if (node.max !== undefined) {
-					this.push(
-						`else if(${v}.length>${node.max}){${this.appendError(
-							errors,
-							this.error(segs, `at most length ${node.max}`, `${v}.length`),
-						)}}`,
-					);
-				}
+				this.#pushLengthBounds(node, v, segs, errors);
 				this.push("else{");
 				const index = this.next("i");
 				this.push(`for(let ${index}=0;${index}<${v}.length;${index}++){`);
@@ -369,16 +428,7 @@ class Builder {
 						)}}else{`,
 					);
 				}
-				let postfixStart = `${v}.length`;
-				if (node.postfix.length > 0) {
-					postfixStart = this.next("p");
-					this.push(`const ${postfixStart}=${v}.length-${node.postfix.length};`);
-				}
-				let prefixCount = String(node.prefix.length);
-				if (requiredPrefix !== node.prefix.length) {
-					prefixCount = this.next("n");
-					this.push(`const ${prefixCount}=Math.min(${node.prefix.length},${postfixStart});`);
-				}
+				const { postfixStart, prefixCount } = this.#tupleIndexes(node, v, requiredPrefix);
 				for (let index = 0; index < node.prefix.length; index++) {
 					if (index >= requiredPrefix) this.push(`if(${index}<${prefixCount}){`);
 					this.emitCollectCheck(node.prefix[index].val, `${v}[${index}]`, [...segs, { d: String(index) }], errors);
@@ -400,11 +450,7 @@ class Builder {
 				return;
 			}
 			case "object": {
-				if (
-					node.patternIndexes !== undefined ||
-					node.symbolIndex !== undefined ||
-					node.props.some(prop => typeof prop.key === "symbol")
-				) {
+				if (collectsObjectByDelegate(node)) {
 					this.emitCollectDelegate(node, v, segs, errors);
 					return;
 				}
@@ -437,20 +483,8 @@ class Builder {
 					this.push(`for(const ${key} in ${v})if(own.call(${v},${key})){`);
 					this.emitCollectCheck(node.index, `${v}[${key}]`, [...segs, { d: key }], errors);
 					this.push("}");
-				} else if (node.extras === "reject") {
-					const key = this.next("k");
-					this.push(
-						`for(const ${key} in ${v})if(own.call(${v},${key})&&!(${this.declaredCheck(node.props, key)})){`,
-					);
-					this.push(this.appendError(errors, this.error([...segs, { d: key }], "removed", `${v}[${key}]`)));
-					this.push("}");
 				}
-				if (node.extras === "reject") {
-					const symbol = this.next("s");
-					this.push(
-						`for(const ${symbol} of Object.getOwnPropertySymbols(${v}))if(Object.prototype.propertyIsEnumerable.call(${v},${symbol})&&!(${this.declaredCheck(node.props, symbol)})){${this.appendError(errors, this.error([...segs, { d: symbol }], "removed", `${v}[${symbol}]`))}}`,
-					);
-				}
+				if (node.extras === "reject") this.#pushRejectedExtras(node, v, segs, errors);
 				this.push("}");
 				return;
 			}
@@ -465,22 +499,7 @@ class Builder {
 				this.push(
 					`if(typeof ${v}!=="string"){${this.appendError(errors, this.error(segs, "a string", failureData))}}`,
 				);
-				if (node.min !== undefined) {
-					this.push(
-						`else if(${v}.length<${node.min}){${this.appendError(
-							errors,
-							this.error(segs, `at least length ${node.min}`, `${v}.length`),
-						)}}`,
-					);
-				}
-				if (node.max !== undefined) {
-					this.push(
-						`else if(${v}.length>${node.max}){${this.appendError(
-							errors,
-							this.error(segs, `at most length ${node.max}`, `${v}.length`),
-						)}}`,
-					);
-				}
+				this.#pushLengthBounds(node, v, segs, errors);
 				if (node.url) {
 					this.push(
 						`else if(!URL.canParse(${v})){${this.appendError(
@@ -611,17 +630,7 @@ class Builder {
 				)}break ${brk};}`,
 			);
 		}
-		let postfixStart = `${v}.length`;
-		if (node.postfix.length > 0) {
-			postfixStart = this.next("p");
-			this.push(`const ${postfixStart}=${v}.length-${node.postfix.length};`);
-		}
-		let prefixCount = String(node.prefix.length);
-		if (requiredPrefix !== node.prefix.length) {
-			prefixCount = this.next("n");
-			this.push(`const ${prefixCount}=Math.min(${node.prefix.length},${postfixStart});`);
-		}
-		return { postfixStart, prefixCount, requiredPrefix };
+		return { ...this.#tupleIndexes(node, v, requiredPrefix), requiredPrefix };
 	}
 
 	/** Fill `target` with a validated default (factory output revalidated per call). */
@@ -833,11 +842,7 @@ class Builder {
 				return;
 			}
 			case "object": {
-				if (
-					node.patternIndexes !== undefined ||
-					node.symbolIndex !== undefined ||
-					node.props.some(prop => typeof prop.key === "symbol")
-				) {
+				if (collectsObjectByDelegate(node)) {
 					this.emitCollectDelegate(node, v, segs, errors, brk, out);
 					return;
 				}
@@ -887,21 +892,8 @@ class Builder {
 						this.emitCollectCheck(node.index, `${v}[${key}]`, [...segs, { d: key }], errors);
 					}
 					this.push("}}");
-				} else if (node.extras === "reject") {
-					const key = this.next("k");
-					this.push(
-						`for(const ${key} in ${v})if(own.call(${v},${key})&&!(${this.declaredCheck(node.props, key)})){${this.appendError(
-							errors,
-							this.error([...segs, { d: key }], "removed", `${v}[${key}]`),
-						)}}`,
-					);
 				}
-				if (node.extras === "reject") {
-					const symbol = this.next("s");
-					this.push(
-						`for(const ${symbol} of Object.getOwnPropertySymbols(${v}))if(Object.prototype.propertyIsEnumerable.call(${v},${symbol})&&!(${this.declaredCheck(node.props, symbol)})){${this.appendError(errors, this.error([...segs, { d: symbol }], "removed", `${v}[${symbol}]`))}}`,
-					);
-				}
+				if (node.extras === "reject") this.#pushRejectedExtras(node, v, segs, errors);
 				this.push(`${out}=${object};`);
 				return;
 			}
@@ -1018,20 +1010,7 @@ class Builder {
 					this.push("}");
 				}
 				if (node.extras === "reject") {
-					const patternMatch =
-						node.patternIndexes?.map(pattern => `(${this.predicate(pattern.key, stringKey)})`).join("||") ??
-						"false";
-					if (node.index === undefined) {
-						this.push(
-							`for(const ${stringKey} in ${object})if(own.call(${object},${stringKey})&&!(${this.declaredCheck(node.props, stringKey)})&&!(${patternMatch}))return false;`,
-						);
-					}
-					if (node.symbolIndex === undefined) {
-						const symbol = this.next("s");
-						this.push(
-							`for(const ${symbol} of Object.getOwnPropertySymbols(${object}))if(Object.prototype.propertyIsEnumerable.call(${object},${symbol})&&!(${this.declaredCheck(node.props, symbol)}))return false;`,
-						);
-					}
+					for (const rejection of this.#extraKeyRejections(node, object, stringKey)) this.push(rejection);
 				}
 				return;
 			}
@@ -1095,6 +1074,21 @@ function resolvedRoot(ir: IR): IR {
 	return ir.k === "alias" ? ir.resolve() : ir;
 }
 
+/** Set once the runtime refuses code generation from strings (strict CSP); the interpreter serves from then on. */
+let jitBlocked = false;
+
+/** Build with `build`, or `undefined` when code generation from strings is forbidden. */
+function tryBuild<T>(build: () => T): T | undefined {
+	if (jitBlocked) return undefined;
+	try {
+		return build();
+	} catch (error) {
+		if (!(error instanceof EvalError)) throw error;
+		jitBlocked = true;
+		return undefined;
+	}
+}
+
 const compiledCache = new WeakMap<IR, (value: unknown) => unknown>();
 const allowsCache = new WeakMap<IR, (value: unknown) => value is unknown>();
 
@@ -1109,8 +1103,9 @@ export function compile(ir: IR): (value: unknown) => unknown {
 		// fresh one forever. The wrapper resolves to the built validator by call
 		// time; the interpreter is a safety net that never triggers post-build.
 		const built: { value?: (value: unknown) => unknown } = {};
-		compiledCache.set(root, value => (built.value === undefined ? walk(root, value) : built.value(value)));
-		const compiled = new Builder().build(root);
+		const deferred = (value: unknown) => (built.value === undefined ? walk(root, value) : built.value(value));
+		compiledCache.set(root, deferred);
+		const compiled = tryBuild(() => new Builder().build(root)) ?? ((value: unknown) => walk(root, value));
 		built.value = compiled;
 		compiledCache.set(root, compiled);
 		return compiled;
@@ -1128,23 +1123,12 @@ export function compileAllows(ir: IR): (value: unknown) => value is unknown {
 			built.value === undefined ? !(walk(root, value) instanceof OmpErrors) : built.value(value)) as (
 			value: unknown,
 		) => value is unknown);
-		const compiled = new Builder().buildAllows(root);
+		const compiled =
+			tryBuild(() => new Builder().buildAllows(root)) ??
+			((value: unknown): value is unknown => !(walk(root, value) instanceof OmpErrors));
 		built.value = compiled;
 		allowsCache.set(root, compiled);
 		return compiled;
 	}
 	return validator;
-}
-
-/** Generated source for inspection/debugging. */
-export function compileToSource(ir: IR): string {
-	const root = resolvedRoot(ir);
-	const builder = new Builder();
-	if (hasMorph(root)) {
-		builder.push("let o;");
-		builder.emitCollectProduce(root, "v", [], "o", "e", "L0");
-		return `function(v){/* refs elided */return o}`;
-	}
-	builder.emitCollectCheck(root, "v", [], "e");
-	return `function(v){/* refs elided */return v}`;
 }

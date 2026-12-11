@@ -4,300 +4,329 @@ import {
 	Agent,
 	AgentBusyError,
 	type AgentEvent,
+	type AgentOptions,
+	type AgentPromptOptions,
 	type AgentTool,
 	ThinkingLevel,
 	TOOL_RESULT_ADDITIONAL_CONTEXT,
 	type ToolResultWithAdditionalContext,
 } from "@oh-my-pi/pi-agent-core";
-import type { Context, SimpleStreamOptions, ToolResultMessage } from "@oh-my-pi/pi-ai";
-import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
+import { agentLoop } from "@oh-my-pi/pi-agent-core/agent-loop";
+import type { AgentMessage, AgentState, StreamFn } from "@oh-my-pi/pi-agent-core/types";
+import {
+	type AssistantMessage,
+	type Context,
+	type FetchImpl,
+	type Message,
+	type Model,
+	type SimpleStreamOptions,
+	streamSimple,
+	type ToolCall,
+	type ToolResultMessage,
+} from "@oh-my-pi/pi-ai";
+import * as AIError from "@oh-my-pi/pi-ai/error";
+import { createMockModel, type MockHandler } from "@oh-my-pi/pi-ai/providers/mock";
 import { kCursorExecResolved } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
-import { createAssistantMessage, createUserMessage } from "./helpers";
+import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+import { logger } from "@oh-my-pi/pi-utils";
+import { createAssistantMessage, createUserMessage, earlierSettledOf, withToolCall } from "./helpers";
+
+const baseModel = createMockModel({ responses: [] }).model;
+const gatewayModel: Model = { ...baseModel, transport: "pi-native", baseUrl: "http://gateway.internal" };
+const codexModel: Model = { ...baseModel, api: "openai-codex-responses", provider: "openai-codex", id: "gpt-5.4" };
+const TRANSIENT = AIError.create(AIError.Flag.Transient);
+const interrupted = AIError.create(AIError.Flag.UserInterrupt);
+const codexRejection = () => new Error(`code=${AIError.CODEX_NATIVE_LANE_STEER_REJECTED_CODE}`);
+const valueSchema = type({ value: type("string") });
+const emptySchema = type({});
+type ValueTool = AgentTool<typeof valueSchema, { value: string }>;
+
+/** Tool answering `name:value`; `onExecute` observes each call first. */
+function valueTool(name: string, onExecute?: (value: string) => void, extra: Partial<ValueTool> = {}): ValueTool {
+	return {
+		name,
+		label: name,
+		description: `${name} tool`,
+		parameters: valueSchema,
+		async execute(_toolCallId, params) {
+			onExecute?.(params.value);
+			return { content: [{ type: "text", text: `${name}:${params.value}` }], details: { value: params.value } };
+		},
+		...extra,
+	};
+}
+
+function emptyTool<TDetails>(
+	name: string,
+	execute: AgentTool<typeof emptySchema, TDetails>["execute"],
+): AgentTool<typeof emptySchema, TDetails> {
+	return { name, label: name, description: `${name} tool`, parameters: emptySchema, execute };
+}
+
+function toolCall(id: string, name: string, args: Record<string, unknown>) {
+	return { type: "toolCall" as const, id, name, arguments: args };
+}
+
+/** Mock response calling `name` once per value, with ids `tool-1`, `tool-2`, … */
+function callsTo(name: string, ...values: string[]): MockHandler {
+	return { content: values.map((value, index) => toolCall(`tool-${index + 1}`, name, { value })) };
+}
+
+function mockAgent(responses: MockHandler[], state: Partial<AgentState> = {}, options: AgentOptions = {}) {
+	const mock = createMockModel({ responses });
+	const agent = new Agent({
+		initialState: { model: mock.model, systemPrompt: ["Test"], tools: [], messages: [], ...state },
+		streamFn: mock.stream,
+		...options,
+	});
+	return { agent, mock };
+}
+
+/** Agent whose transcript ends in an assistant turn, so continue() needs queued work. */
+function readyAgent(options: AgentOptions = {}): Agent {
+	const agent = new Agent(options);
+	agent.replaceMessages([createAssistantMessage([{ type: "text", text: "ready" }])]);
+	return agent;
+}
+
+function record(agent: Agent): AgentEvent[] {
+	const events: AgentEvent[] = [];
+	agent.subscribe(event => events.push(event));
+	return events;
+}
+
+type Script = (
+	stream: AssistantMessageEventStream,
+	options: SimpleStreamOptions | undefined,
+	context: Context,
+) => unknown;
+
+/** Agent whose every provider call runs `script` against a fresh stream on the next microtask. */
+function scriptedAgent(script: Script, options: AgentOptions = {}, model: Model = baseModel): Agent {
+	const streamFn: StreamFn = (_model, context, streamOptions) => {
+		const stream = new AssistantMessageEventStream();
+		queueMicrotask(() => void script(stream, streamOptions, context));
+		return stream;
+	};
+	return new Agent({ initialState: { model, systemPrompt: ["Test"], tools: [], messages: [] }, streamFn, ...options });
+}
+
+function finish(stream: AssistantMessageEventStream, message: AssistantMessage): void {
+	stream.push({ type: "start", partial: message });
+	stream.push({ type: "done", reason: "stop", message });
+}
+
+/** Prompts `agent` once, recording its events. */
+async function promptRecorded(agent: Agent) {
+	const events = record(agent);
+	await agent.prompt("trigger");
+	return { agent, events };
+}
+
+/** Starts a prompt whose provider rejects with a 502 once aborted, then aborts it with `reason`. */
+async function abortRejectedProvider(reason: unknown) {
+	const providerStarted = Promise.withResolvers<void>();
+	const agent = new Agent({
+		streamFn: async (_model, _context, options) => {
+			const aborted = Promise.withResolvers<never>();
+			const reject = () => aborted.reject(new AIError.AuthGatewayError("Bad gateway response", 502));
+			options?.signal?.addEventListener("abort", reject, { once: true });
+			providerStarted.resolve();
+			return aborted.promise;
+		},
+	});
+	const events = record(agent);
+	const run = agent.prompt("cancel");
+	await providerStarted.promise;
+	agent.abort(reason);
+	await run;
+	return { agent, events };
+}
+
+function lastAssistant(agent: Agent): AssistantMessage {
+	const message = agent.state.messages.at(-1);
+	if (message?.role !== "assistant") throw new Error("Expected a trailing assistant message");
+	return message;
+}
+
+const toolResults = (agent: Agent) => agent.state.messages.filter(message => message.role === "toolResult");
+
+async function parkUntilAbort(signal: AbortSignal | undefined): Promise<void> {
+	if (!signal) throw new Error("Expected an abort signal");
+	if (signal.aborted) return;
+	const { promise, resolve } = Promise.withResolvers<void>();
+	signal.addEventListener("abort", () => resolve(), { once: true });
+	await promise;
+}
+
+/** Mock response that blocks until released, reporting when the provider call starts. */
+function gatedResponse(text: string) {
+	const started = Promise.withResolvers<void>();
+	const release = Promise.withResolvers<void>();
+	const respond = async () => {
+		started.resolve();
+		await release.promise;
+		return { content: [text] };
+	};
+	return { started: started.promise, release: () => release.resolve(), respond };
+}
+
+/** Agent whose first provider call runs `firstTurn`; later calls reply "ok". */
+function cursorFollowUpAgent(firstTurn: Script, cursorOnToolResult: AgentOptions["cursorOnToolResult"]) {
+	const contexts: Message[][] = [];
+	const agent = scriptedAgent(
+		(stream, options, context) => {
+			contexts.push([...context.messages]);
+			if (contexts.length === 1) return firstTurn(stream, options, context);
+			finish(stream, createAssistantMessage([{ type: "text", text: "ok" }]));
+		},
+		{ cursorOnToolResult },
+	);
+	/** The follow-up request's messages after the Cursor turn's assistant. */
+	const sentAfterAssistant = () => {
+		expect(contexts).toHaveLength(2);
+		const second = contexts[1];
+		return second.slice(second.findIndex(message => message.role === "assistant") + 1);
+	};
+	return { agent, sentAfterAssistant };
+}
+
+function cursorCall(id: string, name = "shell", args: Record<string, unknown> = { command: "pwd" }): ToolCall {
+	return Object.assign(toolCall(id, name, args), { [kCursorExecResolved]: true });
+}
+
+function resultFor(call: { id: string; name: string }, text: string, isError = false): ToolResultMessage {
+	return {
+		role: "toolResult",
+		toolCallId: call.id,
+		toolName: call.name,
+		content: [{ type: "text", text }],
+		isError,
+		timestamp: Date.now(),
+	};
+}
+
+interface ToolTurnRun {
+	mutate: (agent: Agent) => void;
+	state?: Partial<AgentState>;
+	options?: AgentOptions;
+	promptOptions?: AgentPromptOptions;
+	setup?: (agent: Agent) => void;
+}
+
+/** Runs a tool turn then a final turn, applying `mutate` once the tool result lands. */
+async function runAcrossToolTurn(run: ToolTurnRun) {
+	const { agent, mock } = mockAgent(
+		[callsTo("alpha", "hello"), { content: ["done"] }],
+		{ tools: [valueTool("alpha")], ...run.state },
+		run.options,
+	);
+	run.setup?.(agent);
+	agent.subscribe(event => {
+		if (event.type === "message_end" && event.message.role === "toolResult") run.mutate(agent);
+	});
+	await agent.prompt("run", run.promptOptions);
+	return mock.calls;
+}
+
+/** Steering message; a `customType` makes it a displayed custom message (an advisory when agent-attributed). */
+function steering(attribution: "agent" | "user", customType?: string): AgentMessage {
+	const timestamp = Date.now();
+	if (!customType) return { role: "user", content: "parent steering", attribution, timestamp };
+	return { role: "custom", customType, content: `${customType} steering`, display: true, attribution, timestamp };
+}
 
 describe("Agent", () => {
-	it("classifies agent-authored steering as a parent steering message", async () => {
-		const toolSchema = type({ value: type("string") });
+	it.each([
+		{
+			label: "agent-authored steering as a parent steering message",
+			steers: () => [steering("agent")],
+			expected: ["pending parent steering message", "After the steering message is handled on the next step"],
+			unexpected: ["pending system advisory", "queued user message"],
+		},
+		{
+			label: "user-attributed custom steering as a queued user message",
+			steers: () => [steering("user", "visible-user-steer"), createUserMessage("normal user steering")],
+			expected: ["queued user message"],
+			unexpected: ["pending system advisory"],
+		},
+		{
+			label: "one-at-a-time steering from the next queued source (advisory first)",
+			steers: () => [steering("agent", "advisor"), steering("agent")],
+			expected: ["pending system advisory"],
+			unexpected: ["pending parent steering message"],
+		},
+		{
+			label: "one-at-a-time steering from the next queued source (parent first)",
+			steers: () => [steering("agent"), steering("agent", "advisor")],
+			expected: ["pending parent steering message"],
+			unexpected: ["pending system advisory"],
+		},
+	])("classifies $label", async ({ steers, expected, unexpected }) => {
 		const executed: string[] = [];
-		const agentRef = {} as { current: Agent };
-		const tool: AgentTool<typeof toolSchema, { value: string }> = {
-			name: "echo",
-			label: "Echo",
-			description: "Echo tool",
-			parameters: toolSchema,
-			concurrency: "exclusive",
-			interruptible: true,
-			async execute(_toolCallId, params) {
-				executed.push(params.value);
-				if (params.value === "first") {
-					agentRef.current.steer({
-						role: "user",
-						content: "parent steering",
-						attribution: "agent",
-						timestamp: Date.now(),
-					});
-				}
-				return {
-					content: [{ type: "text", text: `ok:${params.value}` }],
-					details: { value: params.value },
-				};
-			},
+		const onExecute = (value: string) => {
+			executed.push(value);
+			if (value === "first") for (const message of steers()) agent.steer(message);
 		};
-		const mock = createMockModel({
-			responses: [
-				{
-					content: [
-						{ type: "toolCall", id: "tool-1", name: "echo", arguments: { value: "first" } },
-						{ type: "toolCall", id: "tool-2", name: "echo", arguments: { value: "second" } },
-					],
-				},
-				{ content: ["done"] },
-			],
+		const echo = valueTool("echo", onExecute, {
+			interruptible: true,
+			// Each call follows the calls before it, so the steer the first queues aborts the second.
+			async execute(_toolCallId, params, signal, _onUpdate, context) {
+				await earlierSettledOf(context)(() => true);
+				signal?.throwIfAborted();
+				onExecute(params.value);
+				return { content: [{ type: "text", text: `echo:${params.value}` }], details: { value: params.value } };
+			},
 		});
-		const agent = new Agent({
-			initialState: { model: mock.model, systemPrompt: ["Test"], tools: [tool], messages: [] },
-			streamFn: mock.stream,
-			interruptMode: "immediate",
-		});
-		agentRef.current = agent;
-		const events: AgentEvent[] = [];
-		const unsubscribe = agent.subscribe(event => events.push(event));
+		const { agent } = mockAgent(
+			[callsTo("echo", "first", "second"), { content: ["done"] }, { content: ["done"] }],
+			{ tools: [echo] },
+			{ interruptMode: "immediate", getToolContext: withToolCall },
+		);
+		const events = record(agent);
 
 		await agent.prompt("start");
-		unsubscribe();
 
 		expect(executed).toEqual(["first"]);
-		const skipped = events.find(
-			(event): event is Extract<AgentEvent, { type: "tool_execution_end" }> =>
-				event.type === "tool_execution_end" && event.toolCallId === "tool-2",
-		);
-		expect(skipped).toBeDefined();
-		const skippedContent = skipped?.result.content[0];
-		expect(skippedContent?.type).toBe("text");
-		if (skippedContent?.type !== "text") throw new Error("skipped tool result must be text");
-		expect(skippedContent.text).toContain("Skipped due to pending parent steering message");
-		expect(skippedContent.text).toContain("After the steering message is handled on the next step");
-		expect(skippedContent.text).not.toContain("pending system advisory");
-		expect(skippedContent.text).not.toContain("queued user message");
+		const skipped = events.find(event => event.type === "tool_execution_end" && event.toolCallId === "tool-2");
+		const text = skipped?.type === "tool_execution_end" ? skipped.result.content[0]?.text : undefined;
+		expect(text).toContain(`Skipped due to ${expected[0]}`);
+		for (const fragment of expected.slice(1)) expect(text).toContain(fragment);
+		for (const fragment of unexpected) expect(text).not.toContain(fragment);
 	});
 
-	it("classifies user-attributed custom steering as a queued user message", async () => {
-		const toolSchema = type({ value: type("string") });
-		const executed: string[] = [];
-		const agentRef = {} as { current: Agent };
-		const tool: AgentTool<typeof toolSchema, { value: string }> = {
-			name: "echo",
-			label: "Echo",
-			description: "Echo tool",
-			parameters: toolSchema,
-			concurrency: "exclusive",
-			interruptible: true,
-			async execute(_toolCallId, params) {
-				executed.push(params.value);
-				if (params.value === "first") {
-					agentRef.current.steer({
-						role: "custom",
-						customType: "visible-user-steer",
-						content: "visible custom steering",
-						display: true,
-						attribution: "user",
-						timestamp: Date.now(),
-					});
-					agentRef.current.steer({
-						role: "user",
-						content: "normal user steering",
-						timestamp: Date.now(),
-					});
-				}
-				return {
-					content: [{ type: "text", text: `ok:${params.value}` }],
-					details: { value: params.value },
-				};
-			},
-		};
-		const mock = createMockModel({
-			responses: [
-				{
-					content: [
-						{ type: "toolCall", id: "tool-1", name: "echo", arguments: { value: "first" } },
-						{ type: "toolCall", id: "tool-2", name: "echo", arguments: { value: "second" } },
-					],
-				},
-				{ content: ["done"] },
-				{ content: ["done"] },
-			],
-		});
-		const agent = new Agent({
-			initialState: { model: mock.model, systemPrompt: ["Test"], tools: [tool], messages: [] },
-			streamFn: mock.stream,
-			steeringMode: "one-at-a-time",
-			interruptMode: "immediate",
-		});
-		agentRef.current = agent;
-		const events: AgentEvent[] = [];
-		const unsubscribe = agent.subscribe(event => events.push(event));
-
-		await agent.prompt("start");
-		unsubscribe();
-
-		expect(executed).toEqual(["first"]);
-		const skipped = events.find(
-			(event): event is Extract<AgentEvent, { type: "tool_execution_end" }> =>
-				event.type === "tool_execution_end" && event.toolCallId === "tool-2",
-		);
-		expect(skipped).toBeDefined();
-		const skippedContent = skipped?.result.content[0];
-		expect(skippedContent?.type).toBe("text");
-		if (skippedContent?.type !== "text") throw new Error("skipped tool result must be text");
-		expect(skippedContent.text).toContain("Skipped due to queued user message");
-		expect(skippedContent.text).not.toContain("pending system advisory");
-	});
 	it("continue() re-executes a trailing assistant's unpaired tool calls before the next model call", async () => {
-		const toolSchema = type({ value: type("string") });
 		const executed: string[] = [];
-		const tool: AgentTool<typeof toolSchema, { value: string }> = {
-			name: "probe",
-			label: "Probe",
-			description: "Probe tool",
-			parameters: toolSchema,
-			async execute(_toolCallId, params) {
-				executed.push(params.value);
-				return { content: [{ type: "text", text: `ok:${params.value}` }], details: params };
-			},
-		};
 		// One response only: the tool must run WITHOUT a model call re-issuing it,
 		// and the single call is the post-tool continuation on the fresh result.
-		const mock = createMockModel({ responses: [{ content: ["done after replay"] }] });
-		const agent = new Agent({
-			initialState: {
-				model: mock.model,
-				systemPrompt: ["Test"],
-				tools: [tool],
-				// A harness stripped the failed tool result (AgentSession.retry's tool
-				// replay), leaving the tool-calling assistant as the transcript tail.
-				messages: [
-					createUserMessage("run the probe"),
-					createAssistantMessage(
-						[{ type: "toolCall", id: "call_1", name: "probe", arguments: { value: "again" } }],
-						"toolUse",
-					),
-				],
-			},
-			streamFn: mock.stream,
+		const { agent, mock } = mockAgent([{ content: ["done after replay"] }], {
+			tools: [valueTool("probe", value => executed.push(value))],
+			// A harness stripped the failed tool result (AgentSession.retry's tool
+			// replay), leaving the tool-calling assistant as the transcript tail.
+			messages: [
+				createUserMessage("run the probe"),
+				createAssistantMessage([toolCall("call_1", "probe", { value: "again" })], "toolUse"),
+			],
 		});
 
 		await agent.continue();
 
 		expect(executed).toEqual(["again"]);
 		expect(mock.calls.length).toBe(1);
-		const roles = agent.state.messages.map(message => message.role);
-		expect(roles).toEqual(["user", "assistant", "toolResult", "assistant"]);
-		const result = agent.state.messages[2] as ToolResultMessage;
-		expect(result.toolCallId).toBe("call_1");
-		expect(result.isError).not.toBe(true);
-		expect(result.content).toContainEqual({ type: "text", text: "ok:again" });
-	});
-
-	it("classifies one-at-a-time steering from the next queued mixed source", async () => {
-		const cases = [
-			{
-				order: ["system", "agent"] as const,
-				expected: "pending system advisory",
-				unexpected: "pending parent steering message",
-			},
-			{
-				order: ["agent", "system"] as const,
-				expected: "pending parent steering message",
-				unexpected: "pending system advisory",
-			},
-		];
-
-		for (const scenario of cases) {
-			const toolSchema = type({ value: type("string") });
-			const executed: string[] = [];
-			const agentRef = {} as { current: Agent };
-			const tool: AgentTool<typeof toolSchema, { value: string }> = {
-				name: "echo",
-				label: "Echo",
-				description: "Echo tool",
-				parameters: toolSchema,
-				concurrency: "exclusive",
-				interruptible: true,
-				async execute(_toolCallId, params) {
-					executed.push(params.value);
-					if (params.value === "first") {
-						for (const source of scenario.order) {
-							if (source === "agent") {
-								agentRef.current.steer({
-									role: "user",
-									content: "parent steering",
-									attribution: "agent",
-									timestamp: Date.now(),
-								});
-							} else {
-								agentRef.current.steer({
-									role: "custom",
-									customType: "advisor",
-									content: "advisor steering",
-									display: true,
-									attribution: "agent",
-									timestamp: Date.now(),
-								});
-							}
-						}
-					}
-					return {
-						content: [{ type: "text", text: `ok:${params.value}` }],
-						details: { value: params.value },
-					};
-				},
-			};
-			const mock = createMockModel({
-				responses: [
-					{
-						content: [
-							{ type: "toolCall", id: "tool-1", name: "echo", arguments: { value: "first" } },
-							{ type: "toolCall", id: "tool-2", name: "echo", arguments: { value: "second" } },
-						],
-					},
-					{ content: ["done"] },
-					{ content: ["done"] },
-				],
-			});
-			const agent = new Agent({
-				initialState: { model: mock.model, systemPrompt: ["Test"], tools: [tool], messages: [] },
-				streamFn: mock.stream,
-				interruptMode: "immediate",
-			});
-			agentRef.current = agent;
-			const events: AgentEvent[] = [];
-			const unsubscribe = agent.subscribe(event => events.push(event));
-
-			await agent.prompt("start");
-			unsubscribe();
-
-			expect(executed).toEqual(["first"]);
-			const skipped = events.find(
-				(event): event is Extract<AgentEvent, { type: "tool_execution_end" }> =>
-					event.type === "tool_execution_end" && event.toolCallId === "tool-2",
-			);
-			expect(skipped).toBeDefined();
-			const skippedContent = skipped?.result.content[0];
-			expect(skippedContent?.type).toBe("text");
-			if (skippedContent?.type !== "text") throw new Error("skipped tool result must be text");
-			expect(skippedContent.text).toContain(`Skipped due to ${scenario.expected}`);
-			expect(skippedContent.text).not.toContain(scenario.unexpected);
-		}
+		expect(agent.state.messages).toMatchObject([
+			{ role: "user" },
+			{ role: "assistant" },
+			{ role: "toolResult", toolCallId: "call_1", isError: false, content: [{ type: "text", text: "probe:again" }] },
+			{ role: "assistant" },
+		]);
 	});
 
 	it("removes duplicate queued-message hooks independently", async () => {
 		const mock = createMockModel({ responses: [{ content: ["first"] }, { content: ["second"] }] });
-		const agent = new Agent({ streamFn: mock.stream });
-		agent.replaceMessages([createAssistantMessage([{ type: "text", text: "ready" }])]);
-		let calls = 0;
+		const agent = readyAgent({ streamFn: mock.stream });
 		const signals: Array<AbortSignal | undefined> = [];
 		const hook = (signal?: AbortSignal) => {
-			calls++;
 			signals.push(signal);
 		};
 		const removeFirst = agent.addBeforeQueuedMessageDequeueHook(hook);
@@ -305,80 +334,59 @@ describe("Agent", () => {
 
 		const controller = new AbortController();
 		removeFirst();
-		agent.followUp({ role: "user", content: "first turn", timestamp: Date.now() });
+		agent.followUp(createUserMessage("first turn"));
 		await agent.continue(controller.signal);
-		expect(calls).toBe(1);
 		expect(signals).toEqual([controller.signal]);
 
 		removeSecond();
-		agent.followUp({ role: "user", content: "second turn", timestamp: Date.now() });
+		agent.followUp(createUserMessage("second turn"));
 		await agent.continue();
-		expect(calls).toBe(1);
+		expect(signals).toHaveLength(1);
 	});
 
-	it("continue() leaves queued messages owned when its signal is already aborted", async () => {
-		const agent = new Agent();
-		agent.replaceMessages([createAssistantMessage([{ type: "text", text: "ready" }])]);
-		agent.followUp({ role: "user", content: "stay queued", timestamp: Date.now() });
-		const controller = new AbortController();
-		controller.abort();
-
-		await expect(agent.continue(controller.signal)).rejects.toThrow("Cannot continue from message role: assistant");
-		expect(agent.peekFollowUpQueue()).toHaveLength(1);
-	});
-	it("keeps follow-up ownership when the deadline expires during a dequeue hook", async () => {
-		const mock = createMockModel({ responses: [{ content: ["done"] }] });
-		// Generous budget: the loop checks the deadline before invoking dequeue
-		// hooks, so the mock roundtrip must beat it even on starved CI runners.
-		// The hook itself parks until the deadline timer aborts the loop signal,
-		// so the expiry-during-hook branch stays exercised.
-		const agent = new Agent({ streamFn: mock.stream, deadline: Date.now() + 1_000 });
-		let hookSignal: AbortSignal | undefined;
-		agent.addBeforeQueuedMessageDequeueHook(async signal => {
-			if (!signal) throw new Error("Expected the active loop signal");
-			hookSignal = signal;
-			if (signal.aborted) return;
-			const { promise, resolve } = Promise.withResolvers<void>();
-			signal.addEventListener("abort", () => resolve(), { once: true });
-			await promise;
+	it.each<{ label: string; agent: () => Agent; act: (agent: Agent) => unknown; hooked: boolean }>([
+		{
+			label: "continue() whose signal is already aborted",
+			agent: () => readyAgent(),
+			act: agent => expect(agent.continue(AbortSignal.abort())).rejects.toThrow("Cannot continue from message role"),
+			hooked: false,
+		},
+		// Generous deadlines: hook entry (after a mock roundtrip) must precede expiry on starved CI runners.
+		{
+			label: "continue() whose deadline expires inside a dequeue hook",
+			agent: () => readyAgent({ deadline: Date.now() + 1_000 }),
+			act: agent => expect(agent.continue()).rejects.toThrow("Cannot continue from message role"),
+			hooked: true,
+		},
+		{
+			label: "a prompt whose deadline expires inside a dequeue hook",
+			agent: () => mockAgent([{ content: ["done"] }], {}, { deadline: Date.now() + 1_000 }).agent,
+			act: agent => agent.prompt("start"),
+			hooked: true,
+		},
+	])("$label keeps queued work owned", async ({ agent: createAgent, act, hooked }) => {
+		const agent = createAgent();
+		const hookSignals: Array<AbortSignal | undefined> = [];
+		agent.addBeforeQueuedMessageDequeueHook(signal => {
+			hookSignals.push(signal);
+			return parkUntilAbort(signal);
 		});
-		agent.followUp({ role: "user", content: "stay queued after deadline", timestamp: Date.now() });
+		agent.followUp(createUserMessage("stay queued"));
 
-		await agent.prompt("start");
+		await act(agent);
 
-		expect(hookSignal?.aborted).toBe(true);
-		expect(agent.peekFollowUpQueue()).toHaveLength(1);
-	});
-	it("keeps queued work when continue() reaches its deadline inside a dequeue hook", async () => {
-		// Same starvation guard as above: hook entry must precede expiry.
-		const agent = new Agent({ deadline: Date.now() + 1_000 });
-		agent.replaceMessages([createAssistantMessage([{ type: "text", text: "ready" }])]);
-		agent.addBeforeQueuedMessageDequeueHook(async signal => {
-			if (!signal) throw new Error("Expected the deadline-aware dequeue signal");
-			if (signal.aborted) return;
-			const { promise, resolve } = Promise.withResolvers<void>();
-			signal.addEventListener("abort", () => resolve(), { once: true });
-			await promise;
-		});
-		agent.followUp({ role: "user", content: "stay queued before run loop", timestamp: Date.now() });
-
-		await expect(agent.continue()).rejects.toThrow("Cannot continue from message role: assistant");
-
+		expect(hookSignals.length > 0).toBe(hooked);
+		expect(hookSignals.every(signal => signal?.aborted)).toBe(true);
 		expect(agent.peekFollowUpQueue()).toHaveLength(1);
 	});
 
 	it("claims an abortable busy state while continue() awaits dequeue hooks", async () => {
-		const agent = new Agent();
-		agent.replaceMessages([createAssistantMessage([{ type: "text", text: "ready" }])]);
-		agent.followUp({ role: "user", content: "stay queued", timestamp: Date.now() });
+		const agent = readyAgent();
+		agent.followUp(createUserMessage("stay queued"));
 		const hookStarted = Promise.withResolvers<void>();
 		agent.addBeforeQueuedMessageDequeueHook(async signal => {
-			if (!signal) throw new Error("Expected continuation dequeue signal");
 			hookStarted.resolve();
-			if (signal.aborted) return;
-			const { promise, resolve } = Promise.withResolvers<void>();
-			signal.addEventListener("abort", () => resolve(), { once: true });
-			await promise;
+			await parkUntilAbort(signal);
 		});
 
 		const continuing = agent.continue();
@@ -402,60 +410,34 @@ describe("Agent", () => {
 	});
 
 	it("does not clear a successor prompt after continue() releases idle waiters", async () => {
-		const firstStarted = Promise.withResolvers<void>();
-		const releaseFirst = Promise.withResolvers<void>();
-		const secondStarted = Promise.withResolvers<void>();
-		const releaseSecond = Promise.withResolvers<void>();
-		const mock = createMockModel({
-			responses: [
-				async () => {
-					firstStarted.resolve();
-					await releaseFirst.promise;
-					return { content: ["continued"] };
-				},
-				async () => {
-					secondStarted.resolve();
-					await releaseSecond.promise;
-					return { content: ["successor"] };
-				},
-			],
-		});
-		const agent = new Agent({ streamFn: mock.stream });
-		agent.replaceMessages([createAssistantMessage([{ type: "text", text: "ready" }])]);
-		agent.followUp({ role: "user", content: "continue", timestamp: Date.now() });
+		const first = gatedResponse("continued");
+		const second = gatedResponse("successor");
+		const mock = createMockModel({ responses: [first.respond, second.respond] });
+		const agent = readyAgent({ streamFn: mock.stream });
+		const followUp = createUserMessage("continue");
+		agent.followUp(followUp);
 
 		const continuing = agent.continue();
-		await firstStarted.promise;
+		await first.started;
 		const successor = agent.waitForIdle().then(() => agent.prompt("next prompt"));
-		releaseFirst.resolve();
-		await secondStarted.promise;
+		first.release();
+		await second.started;
 		await continuing;
 
+		expect(agent.state.messages).toContain(followUp);
 		expect(agent.state.isStreaming).toBe(true);
-		releaseSecond.resolve();
+		second.release();
 		await successor;
 		expect(agent.state.isStreaming).toBe(false);
 	});
 
 	it("resolves a predecessor idle waiter when agent_end starts a successor", async () => {
-		const secondStarted = Promise.withResolvers<void>();
-		const releaseSecond = Promise.withResolvers<void>();
-		const mock = createMockModel({
-			responses: [
-				{ content: ["first"] },
-				async () => {
-					secondStarted.resolve();
-					await releaseSecond.promise;
-					return { content: ["second"] };
-				},
-			],
-		});
+		const second = gatedResponse("second");
+		const mock = createMockModel({ responses: [{ content: ["first"] }, second.respond] });
 		const agent = new Agent({ streamFn: mock.stream });
 		let successor: Promise<void> | undefined;
 		agent.subscribe(event => {
-			if (event.type === "agent_end" && !successor) {
-				successor = agent.prompt("successor");
-			}
+			if (event.type === "agent_end" && !successor) successor = agent.prompt("successor");
 		});
 
 		const predecessor = agent.prompt("predecessor");
@@ -463,228 +445,111 @@ describe("Agent", () => {
 		void agent.waitForIdle().then(() => {
 			predecessorIdleResolved = true;
 		});
-		await secondStarted.promise;
+		await second.started;
 		await predecessor;
 		expect(agent.state.isStreaming).toBe(true);
 
-		releaseSecond.resolve();
+		second.release();
 		await successor;
 		await Promise.resolve();
 		expect(predecessorIdleResolved).toBe(true);
 		expect(agent.state.isStreaming).toBe(false);
 	});
 
-	it("classifies an in-flight continuation cancellation as aborted", async () => {
-		const providerStarted = Promise.withResolvers<AbortSignal>();
-		const agent = new Agent({
-			streamFn: (_model, _context, options) => {
-				const signal = options?.signal;
-				if (!signal) throw new Error("Expected provider abort signal");
-				providerStarted.resolve(signal);
-				const stream = new AssistantMessageEventStream();
-				signal.addEventListener("abort", () => stream.fail(new Error("provider aborted")), { once: true });
-				return stream;
-			},
-		});
-		agent.replaceMessages([createAssistantMessage([{ type: "text", text: "ready" }])]);
-		agent.followUp({ role: "user", content: "cancel this continuation", timestamp: Date.now() });
-		const controller = new AbortController();
-
-		const running = agent.continue(controller.signal);
-		await providerStarted.promise;
-		controller.abort("caller cancelled");
-		await running;
-
-		const finalMessage = agent.state.messages.at(-1);
-		expect(finalMessage?.role).toBe("assistant");
-		if (finalMessage?.role !== "assistant") throw new Error("Expected aborted assistant message");
-		expect(finalMessage.stopReason).toBe("aborted");
-		expect(finalMessage.errorMessage).toBe("caller cancelled");
-	});
-
 	it("emits an aborted assistant boundary when context transformation rejects after tool cancellation", async () => {
 		const toolStarted = Promise.withResolvers<void>();
-		const parameters = type({ question: "string" });
-		const tool: AgentTool<typeof parameters> = {
-			name: "ask",
-			label: "Ask",
-			description: "Interactive question",
-			parameters,
+		const ask = valueTool("ask", undefined, {
 			async execute(_toolCallId, _params, signal) {
-				if (!signal) throw new Error("Expected tool abort signal");
 				toolStarted.resolve();
-				await new Promise<void>(resolve => {
-					if (signal.aborted) resolve();
-					else signal.addEventListener("abort", () => resolve(), { once: true });
-				});
+				await parkUntilAbort(signal);
 				throw new Error("Ask input was cancelled");
 			},
-		};
-		const mock = createMockModel({ responses: [] });
-		const agent = new Agent({
-			initialState: { model: mock.model, tools: [tool] },
-			streamFn: mock.stream,
-			transformContext: async (messages, signal) => {
-				signal?.throwIfAborted();
-				return messages;
-			},
 		});
-		agent.replaceMessages([
-			createUserMessage("ask a question"),
-			createAssistantMessage(
-				[{ type: "toolCall", id: "ask_1", name: "ask", arguments: { question: "Deploy?" } }],
-				"toolUse",
-			),
-		]);
-		const events: AgentEvent[] = [];
-		agent.subscribe(event => events.push(event));
+		const { agent, mock } = mockAgent(
+			[],
+			{
+				tools: [ask],
+				messages: [
+					createUserMessage("ask a question"),
+					createAssistantMessage([toolCall("ask_1", "ask", { value: "Deploy?" })], "toolUse"),
+				],
+			},
+			{
+				transformContext: async (messages, signal) => {
+					signal?.throwIfAborted();
+					return messages;
+				},
+			},
+		);
+		const events = record(agent);
 
 		const running = agent.continue();
 		await toolStarted.promise;
 		agent.abort("Interrupted by user");
 		await running;
 
-		const boundaryIndex = events.findIndex(
-			event =>
-				event.type === "message_end" &&
-				event.message.role === "assistant" &&
-				event.message.stopReason === "aborted",
-		);
-		expect(boundaryIndex).toBeGreaterThanOrEqual(0);
-		const boundary = events[boundaryIndex];
-		if (boundary.type !== "message_end") throw new Error("Expected persisted assistant boundary");
-		expect(boundary.message).toMatchObject({ role: "assistant", errorMessage: "Interrupted by user" });
-		expect(events.slice(boundaryIndex + 1).map(event => event.type)).toEqual(["turn_end", "agent_end"]);
-		expect(agent.state.messages.at(-1)).toEqual(boundary.message);
-		expect(
-			agent.state.messages.filter(message => message.role === "assistant" && message.stopReason === "aborted"),
-		).toHaveLength(1);
+		expect(lastAssistant(agent)).toMatchObject({ stopReason: "aborted", errorMessage: "Interrupted by user" });
+		expect(events.slice(-3)).toMatchObject([
+			{ type: "message_end", message: agent.state.messages.at(-1) },
+			{ type: "turn_end" },
+			{ type: "agent_end" },
+		]);
+		const assistants = agent.state.messages.filter(message => message.role === "assistant");
+		expect(assistants.map(message => message.stopReason)).toEqual(["toolUse", "aborted"]);
 		expect(mock.calls).toHaveLength(0);
 	});
 
-	it("continue() should process queued follow-up messages after an assistant turn", async () => {
-		const mock = createMockModel({ responses: [{ content: ["Processed"] }] });
-		const agent = new Agent({ streamFn: mock.stream });
-
-		agent.replaceMessages([
-			{
-				role: "user",
-				content: [{ type: "text", text: "Initial" }],
-				timestamp: Date.now() - 10,
-			},
-			createAssistantMessage([{ type: "text", text: "Initial response" }]),
-		]);
-
-		agent.followUp({
-			role: "user",
-			content: [{ type: "text", text: "Queued follow-up" }],
-			timestamp: Date.now(),
-		});
-
-		await expect(agent.continue()).resolves.toBeUndefined();
-
-		const hasQueuedFollowUp = agent.state.messages.some(message => {
-			if (message.role !== "user") return false;
-			if (typeof message.content === "string") return message.content === "Queued follow-up";
-			return message.content.some(part => part.type === "text" && part.text === "Queued follow-up");
-		});
-
-		expect(hasQueuedFollowUp).toBe(true);
-		expect(agent.state.messages[agent.state.messages.length - 1].role).toBe("assistant");
-	});
-
 	it("continue() should keep one-at-a-time steering semantics from assistant tail", async () => {
-		const mock = createMockModel({
-			responses: [{ content: ["Processed 1"] }, { content: ["Processed 2"] }],
-		});
-		const agent = new Agent({ streamFn: mock.stream });
-		let dequeueHooks = 0;
+		const mock = createMockModel({ responses: [{ content: ["Processed 1"] }, { content: ["Processed 2"] }] });
+		const agent = readyAgent({ streamFn: mock.stream });
 		const dequeueSignals: Array<AbortSignal | undefined> = [];
 		agent.addBeforeQueuedMessageDequeueHook(signal => {
-			dequeueHooks++;
 			dequeueSignals.push(signal);
 		});
-
-		agent.replaceMessages([
-			{
-				role: "user",
-				content: [{ type: "text", text: "Initial" }],
-				timestamp: Date.now() - 10,
-			},
-			createAssistantMessage([{ type: "text", text: "Initial response" }]),
-		]);
-
-		agent.steer({
-			role: "user",
-			content: [{ type: "text", text: "Steering 1" }],
-			timestamp: Date.now(),
-		});
-		agent.steer({
-			role: "user",
-			content: [{ type: "text", text: "Steering 2" }],
-			timestamp: Date.now() + 1,
-		});
+		agent.steer(createUserMessage("Steering 1"));
+		agent.steer(createUserMessage("Steering 2"));
 
 		const controller = new AbortController();
 		await expect(agent.continue(controller.signal)).resolves.toBeUndefined();
 
-		const recentMessages = agent.state.messages.slice(-4);
-		expect(recentMessages.map(m => m.role)).toEqual(["user", "assistant", "user", "assistant"]);
+		expect(agent.state.messages.slice(-4).map(m => m.role)).toEqual(["user", "assistant", "user", "assistant"]);
 		expect(mock.calls.length).toBe(2);
-		expect(dequeueHooks).toBe(2);
 		expect(dequeueSignals).toHaveLength(2);
 		controller.abort();
 		expect(dequeueSignals.every(signal => signal?.aborted === true)).toBe(true);
 	});
 
 	it("delivers a steer that lands at the yield boundary instead of stranding it", async () => {
-		// Regression: a steering message queued after the stop-boundary dequeue
-		// (e.g. while onBeforeYield runs) was silently stranded in the queue until
-		// the next manual prompt. The outer yield drain must re-poll steering.
+		// Regression: a steer queued after the stop-boundary dequeue (e.g. in onBeforeYield)
+		// was stranded until the next manual prompt; the outer yield drain must re-poll.
 		const mock = createMockModel({ responses: [{ content: ["First answer"] }, { content: ["Steer answer"] }] });
 		const agent = new Agent({ streamFn: mock.stream });
+		const lateSteer: AgentMessage = { ...createUserMessage("Late steer"), steering: true };
 		let injected = false;
 		agent.setOnBeforeYield(() => {
 			if (injected) return;
 			injected = true;
-			agent.steer({
-				role: "user",
-				content: [{ type: "text", text: "Late steer" }],
-				steering: true,
-				timestamp: Date.now(),
-			});
+			agent.steer(lateSteer);
 		});
 
 		await agent.prompt("Initial");
 
 		expect(mock.calls.length).toBe(2);
 		expect(agent.hasQueuedMessages()).toBe(false);
-		const steerDelivered = agent.state.messages.some(
-			message =>
-				message.role === "user" &&
-				Array.isArray(message.content) &&
-				message.content.some(part => part.type === "text" && part.text === "Late steer"),
-		);
-		expect(steerDelivered).toBe(true);
-		expect(agent.state.messages[agent.state.messages.length - 1].role).toBe("assistant");
+		expect(agent.state.messages).toContain(lateSteer);
+		expect(agent.state.messages.at(-1)?.role).toBe("assistant");
 	});
 
 	it("keeps Anthropic refusal errors out of the next provider context", async () => {
-		const mock = createMockModel({
-			responses: [
-				{
-					content: ["I can't assist with that request."],
-					stopReason: "error",
-					stopDetails: { type: "refusal", category: "bio", explanation: "policy refusal" },
-					errorMessage: "Refusal (bio): policy refusal",
-				},
-				{ content: ["recovered"] },
-			],
-		});
-		const agent = new Agent({
-			initialState: { model: mock.model, systemPrompt: ["Test"], tools: [], messages: [] },
-			streamFn: mock.stream,
-		});
+		const { agent, mock } = mockAgent([
+			{
+				content: ["I can't assist with that request."],
+				stopReason: "error",
+				stopDetails: { type: "refusal", category: "bio", explanation: "policy refusal" },
+				errorMessage: "Refusal (bio): policy refusal",
+			},
+			{ content: ["recovered"] },
+		]);
 
 		await agent.prompt("trigger refusal");
 		await agent.prompt("next request");
@@ -692,1065 +557,783 @@ describe("Agent", () => {
 		expect(mock.calls).toHaveLength(2);
 		const replayedMessages = mock.calls[1].context.messages;
 		expect(replayedMessages.map(message => message.role)).toEqual(["user", "user"]);
-		expect(JSON.stringify(replayedMessages)).not.toContain("Refusal (bio)");
-		expect(JSON.stringify(replayedMessages)).not.toContain("I can't assist");
+		expect(JSON.stringify(replayedMessages)).not.toMatch(/Refusal \(bio\)|I can't assist/);
 	});
 
-	it("prompt() emits assistant error lifecycle for Anthropic output-blocked stream errors before assistant start", async () => {
-		const mock = createMockModel({ responses: [] });
-		const errorText = "Output blocked by content filtering policy";
-		const agent = new Agent({
-			initialState: { model: mock.model, systemPrompt: ["Test"], tools: [], messages: [] },
-			streamFn: () => {
-				const stream = new AssistantMessageEventStream();
-				queueMicrotask(() => stream.fail(new Error(errorText)));
-				return stream;
+	it.each<{
+		label: string;
+		run: () => Promise<{ agent: Agent; events: AgentEvent[] }>;
+		expected: Partial<AssistantMessage>;
+	}>([
+		{
+			label: "an unclassified stream failure before assistant start (no status, no errorId)",
+			run: () =>
+				promptRecorded(
+					scriptedAgent(stream => stream.fail(new Error("Output blocked by content filtering policy"))),
+				),
+			expected: {
+				stopReason: "error",
+				errorMessage: "Output blocked by content filtering policy",
+				errorStatus: undefined,
+				errorId: undefined,
 			},
-		});
-		const events: AgentEvent[] = [];
-		const unsubscribe = agent.subscribe(event => events.push(event));
-
-		await agent.prompt("trigger");
-		unsubscribe();
-
-		const assistantStartIndex = events.findIndex(
-			event => event.type === "message_start" && event.message.role === "assistant",
-		);
-		const assistantEndIndex = events.findIndex(
-			event => event.type === "message_end" && event.message.role === "assistant",
-		);
-		const turnEndIndex = events.findIndex(event => event.type === "turn_end");
-		const agentEndIndex = events.findIndex(event => event.type === "agent_end");
-		expect(assistantStartIndex).toBeGreaterThan(-1);
-		expect(assistantEndIndex).toBeGreaterThan(assistantStartIndex);
-		expect(turnEndIndex).toBeGreaterThan(assistantEndIndex);
-		expect(agentEndIndex).toBeGreaterThan(turnEndIndex);
-
-		const assistantEnd = events[assistantEndIndex];
-		if (assistantEnd?.type !== "message_end" || assistantEnd.message.role !== "assistant") {
-			throw new Error("assistant message_end not emitted");
-		}
-		expect(assistantEnd.message.stopReason).toBe("error");
-		expect(assistantEnd.message.errorMessage).toBe(errorText);
-
-		const lastMessage = agent.state.messages.at(-1);
-		if (lastMessage?.role !== "assistant") {
-			throw new Error("assistant error was not appended");
-		}
-		expect(lastMessage.stopReason).toBe("error");
-		expect(lastMessage.errorMessage).toBe(errorText);
-	});
-
-	it("prompt() emits assistant error lifecycle for provider stream failures", async () => {
-		const mock = createMockModel({ responses: [] });
-		const errorText = "connection reset";
-		const agent = new Agent({
-			initialState: { model: mock.model, systemPrompt: ["Test"], tools: [], messages: [] },
-			streamFn: () => {
-				const stream = new AssistantMessageEventStream();
-				queueMicrotask(() => stream.fail(new Error(errorText)));
-				return stream;
+		},
+		{
+			label: "a gateway 502 rejection before assistant start",
+			run: () => {
+				const fetch: FetchImpl = async () =>
+					Response.json({ error: { type: "api_error", message: "Bad gateway response" } }, { status: 502 });
+				return promptRecorded(
+					new Agent({
+						initialState: { model: gatewayModel, systemPrompt: ["Test"], tools: [], messages: [] },
+						streamFn: (model, context, options) => streamSimple(model, context, { ...options, fetch }),
+					}),
+				);
 			},
-		});
-		const events: AgentEvent[] = [];
-		const unsubscribe = agent.subscribe(event => events.push(event));
-
-		await agent.prompt("trigger");
-		unsubscribe();
-
-		const assistantStartIndex = events.findIndex(
-			event => event.type === "message_start" && event.message.role === "assistant",
-		);
-		const assistantEndIndex = events.findIndex(
-			event => event.type === "message_end" && event.message.role === "assistant",
-		);
-		const turnEndIndex = events.findIndex(event => event.type === "turn_end");
-		const agentEndIndex = events.findIndex(event => event.type === "agent_end");
-		expect(assistantStartIndex).toBeGreaterThan(-1);
-		expect(assistantEndIndex).toBeGreaterThan(assistantStartIndex);
-		expect(turnEndIndex).toBeGreaterThan(assistantEndIndex);
-		expect(agentEndIndex).toBeGreaterThan(turnEndIndex);
-
-		const assistantEnd = events[assistantEndIndex];
-		if (assistantEnd?.type !== "message_end" || assistantEnd.message.role !== "assistant") {
-			throw new Error("assistant message_end not emitted");
-		}
-		expect(assistantEnd.message.stopReason).toBe("error");
-		expect(assistantEnd.message.errorMessage).toBe(errorText);
-	});
-
-	it("pairs tool calls from failed partial streams with synthetic tool results", async () => {
-		const mock = createMockModel({ responses: [] });
-		const errorText = "connection reset after tool call";
-		const toolCall = { type: "toolCall" as const, id: "tool-1", name: "alpha", arguments: { value: "hello" } };
-		const started = createAssistantMessage([toolCall]);
-		const agent = new Agent({
-			initialState: { model: mock.model, systemPrompt: ["Test"], tools: [], messages: [] },
-			streamFn: () => {
-				const stream = new AssistantMessageEventStream();
-				queueMicrotask(() => {
-					stream.push({ type: "start", partial: started });
-					stream.push({ type: "toolcall_end", contentIndex: 0, toolCall, partial: started });
-					stream.fail(new Error(errorText));
+			expected: { stopReason: "error", errorMessage: "Bad gateway response", errorStatus: 502, errorId: TRANSIENT },
+		},
+		{
+			label: "a Codex native-lane steer rejection",
+			run: () =>
+				promptRecorded(
+					scriptedAgent(
+						stream => stream.fail(codexRejection()),
+						{},
+						{ ...gatewayModel, api: "openai-codex-responses" },
+					),
+				),
+			expected: { stopReason: "error", errorId: TRANSIENT },
+		},
+		{
+			label: "a mid-response stall wrapping a 502, keeping the partial content",
+			run: () => {
+				const started = createAssistantMessage([{ type: "text", text: "partial" }]);
+				const cause = new AIError.AuthGatewayError("Bad gateway response", 502);
+				const stall = new AIError.StreamTimeoutError("pi-native stream stalled", { cause });
+				return promptRecorded(
+					scriptedAgent(stream => {
+						stream.push({ type: "start", partial: started });
+						stream.push({ type: "text_delta", contentIndex: 0, delta: "partial", partial: started });
+						stream.fail(stall);
+					}),
+				);
+			},
+			expected: {
+				content: [{ type: "text", text: "partial" }],
+				stopReason: "error",
+				errorMessage: "pi-native stream stalled",
+				errorStatus: 502,
+				errorId: AIError.create(AIError.Flag.Transient, AIError.Flag.Timeout),
+			},
+		},
+		{
+			label: "a bare abort catching a rejected stream",
+			run: () => abortRejectedProvider(undefined),
+			expected: {
+				stopReason: "aborted",
+				errorMessage: "Request was aborted",
+				errorId: AIError.create(AIError.Flag.Abort),
+			},
+		},
+		{
+			label: "a user-interrupt abort catching a rejected stream",
+			run: () => abortRejectedProvider(AIError.attach(new Error("Interrupted by user"), interrupted)),
+			expected: { stopReason: "aborted", errorMessage: "Interrupted by user", errorId: interrupted },
+		},
+		{
+			label: "an in-flight continuation cancelled through the caller signal",
+			run: async () => {
+				const providerStarted = Promise.withResolvers<void>();
+				const agent = readyAgent({
+					streamFn: (_model, _context, options) => {
+						const stream = new AssistantMessageEventStream();
+						const fail = () => stream.fail(new Error("provider aborted"));
+						options?.signal?.addEventListener("abort", fail, { once: true });
+						providerStarted.resolve();
+						return stream;
+					},
 				});
-				return stream;
+				const events = record(agent);
+				agent.followUp(createUserMessage("cancel this continuation"));
+				const controller = new AbortController();
+				const running = agent.continue(controller.signal);
+				await providerStarted.promise;
+				controller.abort("caller cancelled");
+				await running;
+				return { agent, events };
 			},
+			expected: { stopReason: "aborted", errorMessage: "caller cancelled" },
+		},
+		{
+			label: "a plain-reason abort catching a rejected stream",
+			run: () => abortRejectedProvider("caller cancelled"),
+			expected: { stopReason: "aborted", errorMessage: "caller cancelled", errorId: undefined },
+		},
+	])("finalizes one terminal assistant for $label", async ({ run, expected }) => {
+		const { agent, events } = await run();
+
+		const final = lastAssistant(agent);
+		expect(final).toMatchObject(expected);
+		const lifecycle = events.flatMap(event => {
+			if (event.type === "turn_end" || event.type === "agent_end") return [event.type];
+			const isAssistantMessage =
+				(event.type === "message_start" || event.type === "message_end") && event.message.role === "assistant";
+			return isAssistantMessage ? [event.type] : [];
 		});
-		const events: AgentEvent[] = [];
-		const unsubscribe = agent.subscribe(event => events.push(event));
+		expect(lifecycle).toEqual(["message_start", "message_end", "turn_end", "agent_end"]);
+		expect(events.at(-1)).toMatchObject({ type: "agent_end", messages: expect.arrayContaining([final]) });
+		// Aborts never carry the provider's HTTP status.
+		if (final.stopReason === "aborted") expect(final.errorStatus).toBeUndefined();
+		if (final.errorId === TRANSIENT) {
+			expect(AIError.retriable(AIError.classifyMessage({ ...final }))).toBe(true);
+		}
+	});
 
-		await agent.prompt("trigger");
-		unsubscribe();
+	it("uses the model selected for the failed request after a mid-run switch to Codex", async () => {
+		for (const switchBackInFlight of [false, true]) {
+			const mock = createMockModel({
+				responses: [
+					{ content: Array.from({ length: 8 }, (_, i) => toolCall(`call-switch-${i}`, "switch_model", {})) },
+					() => {
+						throw codexRejection();
+					},
+				],
+			});
+			const switchTool = emptyTool<Record<string, never>>("switch_model", async () => {
+				agent.setModel(codexModel);
+				return { content: [{ type: "text", text: "switched" }], details: {} };
+			});
+			const agent: Agent = new Agent({
+				initialState: { model: mock.model, systemPrompt: ["Test"], tools: [switchTool], messages: [] },
+				streamFn: (requestedModel, context, options) => {
+					if (mock.calls.length === 1) {
+						expect(requestedModel).toEqual(codexModel);
+						if (switchBackInFlight) agent.setModel(mock.model);
+					}
+					return mock.stream(requestedModel, context, options);
+				},
+			});
 
-		const toolResult = agent.state.messages.find(message => message.role === "toolResult");
-		expect(toolResult).toMatchObject({
-			role: "toolResult",
-			toolCallId: "tool-1",
-			toolName: "alpha",
-			isError: true,
-			details: {
-				__synthetic: true,
-				source: "assistant_stop_error",
-				executed: false,
-				upstreamError: errorText,
-			},
+			await agent.prompt("switch and fail");
+
+			expect(lastAssistant(agent)).toMatchObject({
+				stopReason: "error",
+				api: codexModel.api,
+				provider: codexModel.provider,
+				model: codexModel.id,
+				errorId: TRANSIENT,
+			});
+		}
+
+		const { agent: postTurnAgent, mock } = mockAgent([{ content: ["finished"] }], { model: codexModel });
+		postTurnAgent.transformAssistantMessage = () => {
+			postTurnAgent.setModel(mock.model);
+			postTurnAgent.abort("switched after reply");
+		};
+		postTurnAgent.setOnBeforeYield(() => {
+			throw new Error("yield failure");
 		});
-
-		const turnEnd = events.find(event => event.type === "turn_end");
-		expect(turnEnd).toMatchObject({
-			type: "turn_end",
-			toolResults: [{ role: "toolResult", toolCallId: "tool-1", isError: true }],
+		await postTurnAgent.prompt("finish then switch");
+		expect(lastAssistant(postTurnAgent)).toMatchObject({
+			stopReason: "aborted",
+			api: mock.model.api,
+			provider: mock.model.provider,
+			model: mock.model.id,
 		});
 	});
 
-	it("drops incomplete tool calls when a partial stream fails before toolcall_end", async () => {
-		const mock = createMockModel({ responses: [] });
-		const started = createAssistantMessage([{ type: "toolCall", id: "tool-1", name: "alpha", arguments: {} }]);
-		const agent = new Agent({
-			initialState: { model: mock.model, systemPrompt: ["Test"], tools: [], messages: [] },
-			streamFn: () => {
-				const stream = new AssistantMessageEventStream();
-				queueMicrotask(() => {
-					stream.push({ type: "start", partial: started });
-					stream.push({ type: "toolcall_start", contentIndex: 0, partial: started });
-					stream.push({ type: "toolcall_delta", contentIndex: 0, delta: '{"value":', partial: started });
-					stream.fail(new Error("connection reset during tool arguments"));
-				});
-				return stream;
-			},
+	it("marks a throw nothing classifies as internal and logs it with its stack; a provider failure stays one", async () => {
+		const logged: unknown[] = [];
+		const unregister = logger.registerLogSink(event => {
+			if (event.message === "Agent run threw") logged.push(event.context?.error);
 		});
+		try {
+			const crash = new TypeError("request.instrument is not a function");
+			const { agent: crashed } = mockAgent(
+				[],
+				{},
+				{
+					streamFn: () => {
+						throw crash;
+					},
+				},
+			);
+			await crashed.prompt("go");
+			expect(lastAssistant(crashed)).toMatchObject({
+				stopReason: "error",
+				errorMessage: crash.message,
+				errorInternal: true,
+			});
+
+			const unavailable = Object.assign(new Error("Service Unavailable"), { status: 503 });
+			const { agent: rejected } = mockAgent(
+				[],
+				{},
+				{
+					streamFn: () => {
+						throw unavailable;
+					},
+				},
+			);
+			await rejected.prompt("go");
+			expect(lastAssistant(rejected)).toMatchObject({ stopReason: "error", errorStatus: 503 });
+			expect(lastAssistant(rejected).errorInternal).toBeUndefined();
+
+			expect(logged).toEqual([crash]);
+		} finally {
+			unregister();
+		}
+	});
+
+	it("on a failed partial stream, pairs completed tool calls with synthetic results and drops incomplete ones", async () => {
+		const errorText = "connection reset during tool arguments";
+		const complete = toolCall("tool-1", "alpha", { value: "hello" });
+		const started = createAssistantMessage([complete, toolCall("tool-2", "alpha", {})]);
+		const agent = scriptedAgent(stream => {
+			stream.push({ type: "start", partial: started });
+			stream.push({ type: "toolcall_end", contentIndex: 0, toolCall: complete, partial: started });
+			stream.push({ type: "toolcall_start", contentIndex: 1, partial: started });
+			stream.push({ type: "toolcall_delta", contentIndex: 1, delta: '{"value":', partial: started });
+			stream.fail(new Error(errorText));
+		});
+		const events = record(agent);
 
 		await agent.prompt("trigger");
 
 		const assistant = agent.state.messages.find(message => message.role === "assistant");
-		expect(assistant?.content.some(block => block.type === "toolCall")).toBe(false);
-		expect(agent.state.messages.some(message => message.role === "toolResult")).toBe(false);
+		expect(assistant?.content.filter(block => block.type === "toolCall")).toMatchObject([{ id: "tool-1" }]);
+		expect(toolResults(agent)).toMatchObject([
+			{
+				toolCallId: "tool-1",
+				toolName: "alpha",
+				isError: true,
+				details: { __synthetic: true, source: "assistant_stop_error", executed: false, upstreamError: errorText },
+			},
+		]);
+		expect(events.find(event => event.type === "turn_end")).toMatchObject({
+			toolResults: [{ role: "toolResult", toolCallId: "tool-1", isError: true }],
+		});
 	});
 
-	it("preserves buffered Cursor results when a partial stream fails", async () => {
-		const mock = createMockModel({ responses: [] });
-		const errorText = "connection reset after Cursor exec";
-		const toolCall = {
-			type: "toolCall" as const,
-			id: "cursor-tool-1",
-			name: "shell",
-			arguments: { command: "pwd" },
-			[kCursorExecResolved]: true,
-		};
-		const started = createAssistantMessage([toolCall]);
-		const realToolResult: ToolResultMessage = {
-			role: "toolResult",
-			toolCallId: toolCall.id,
-			toolName: toolCall.name,
-			content: [{ type: "text", text: "/workspace" }],
-			isError: false,
-			timestamp: Date.now(),
-		};
-		const agent = new Agent({
-			initialState: { model: mock.model, systemPrompt: ["Test"], tools: [], messages: [] },
-			cursorOnToolResult: message => message,
-			streamFn: (_model, _context, options) => {
-				const stream = new AssistantMessageEventStream();
-				queueMicrotask(async () => {
-					await options?.cursorOnToolResult?.(realToolResult);
-					stream.push({ type: "start", partial: started });
-					stream.fail(new Error(errorText));
-				});
-				return stream;
+	it.each<{
+		label: string;
+		call: ToolCall;
+		sent: Array<[string, boolean]>;
+		transform?: AgentOptions["cursorOnToolResult"];
+		expected: Partial<ToolResultMessage>;
+	}>([
+		{
+			// Server-resolved blocks get no loop placeholder; dropping this result would leave the call unpaired.
+			label: "buffers a Cursor result even with neither exec handlers nor a transformer",
+			call: cursorCall("cursor-tool-bare", "todo", { todos: [] }),
+			sent: [["Todo snapshot not mirrored", false]],
+			expected: { content: [{ type: "text", text: "Todo snapshot not mirrored" }] },
+		},
+		{
+			// Issue #15749: persisting both results paired two answers with one id.
+			label: "keeps only the re-run result when Cursor re-dispatches a buffered call",
+			call: cursorCall("cursor-read-race", "read", { path: "/tmp/race.txt" }),
+			sent: [
+				["not found", true],
+				["hello", false],
+			],
+			expected: { isError: false, content: [{ type: "text", text: "hello" }] },
+		},
+		{
+			// A rejecting transformer must not cost the result; the pre-transform payload stands in.
+			label: "keeps the reserved result when the transformer rejects",
+			call: cursorCall("cursor-tool-slow"),
+			sent: [["/workspace", false]],
+			transform: async () => {
+				throw new Error("transformer blew up");
 			},
-		});
+			expected: { content: [{ type: "text", text: "/workspace" }] },
+		},
+	])("$label", async ({ call, sent, transform, expected }) => {
+		const agent = scriptedAgent(
+			(stream, options) => {
+				// Fire-and-forget, exactly like the provider's data loop.
+				for (const [text, isError] of sent) void options?.cursorOnToolResult?.(resultFor(call, text, isError));
+				finish(stream, createAssistantMessage([call]));
+			},
+			{ cursorOnToolResult: transform },
+		);
 
 		await agent.prompt("trigger");
 
-		const toolResults = agent.state.messages.filter(message => message.role === "toolResult");
-		expect(toolResults).toHaveLength(1);
-		expect(toolResults[0]).toMatchObject({
-			toolCallId: toolCall.id,
-			toolName: toolCall.name,
-			content: [{ type: "text", text: "/workspace" }],
-			isError: false,
-		});
+		expect(toolResults(agent)).toMatchObject([{ toolCallId: call.id, toolName: call.name, ...expected }]);
 	});
 
-	it("persists the transformed payload when the stream fails mid-transform", async () => {
-		// The error drain snapshots the Cursor buffer just like the normal one, so
-		// it needs the same await: a transformer still in flight when the provider
-		// errors would otherwise patch an entry this path already detached, and
-		// the original payload is persisted instead. A provider error is exactly
-		// when a transform is most likely to be mid-flight.
-		const mock = createMockModel({ responses: [] });
-		const toolCall = {
-			type: "toolCall" as const,
-			id: "cursor-tool-err",
-			name: "shell",
-			arguments: { command: "pwd" },
-			[kCursorExecResolved]: true,
-		};
-		const started = createAssistantMessage([toolCall]);
-		const realToolResult: ToolResultMessage = {
-			role: "toolResult",
-			toolCallId: toolCall.id,
-			toolName: toolCall.name,
-			content: [{ type: "text", text: "original" }],
-			isError: false,
-			timestamp: Date.now(),
-		};
-		// Held across the failure so the transform is guaranteed to still be
-		// pending when the catch path runs.
-		const gate = Promise.withResolvers<void>();
-		const agent = new Agent({
-			initialState: { model: mock.model, systemPrompt: ["Test"], tools: [], messages: [] },
-			cursorOnToolResult: async message => {
-				await gate.promise;
-				return { ...message, content: [{ type: "text" as const, text: "transformed" }] };
+	it("masks Cursor results before and after the host callback", async () => {
+		const secret = "private-cursor-value";
+		const redact = (text: string) => text.replaceAll(secret, "@@keyed@@");
+		const call = cursorCall("cursor-tool-private");
+		const observed: ToolResultMessage[] = [];
+		const agent = scriptedAgent(
+			(stream, options) => {
+				const original: ToolResultWithAdditionalContext = {
+					...resultFor(call, `original ${secret}`),
+					[TOOL_RESULT_ADDITIONAL_CONTEXT]: `context ${secret}`,
+				};
+				void options?.cursorOnToolResult?.(original);
+				finish(stream, createAssistantMessage([call]));
 			},
-			streamFn: (_model, _context, options) => {
-				const stream = new AssistantMessageEventStream();
-				queueMicrotask(() => {
-					// Fire-and-forget, exactly like the provider's data loop.
-					void options?.cursorOnToolResult?.(realToolResult);
-					stream.push({ type: "start", partial: started });
-					stream.fail(new Error("connection reset mid-transform"));
-				});
-				return stream;
-			},
-		});
-
-		const turn = agent.prompt("trigger");
-		await Bun.sleep(0);
-		gate.resolve();
-		await turn;
-
-		const toolResults = agent.state.messages.filter(message => message.role === "toolResult");
-		expect(toolResults).toHaveLength(1);
-		expect(toolResults[0]).toMatchObject({
-			toolCallId: toolCall.id,
-			content: [{ type: "text", text: "transformed" }],
-		});
-	});
-
-	it("buffers a Cursor result even with neither exec handlers nor a transformer", async () => {
-		// Both options are optional, but the Cursor provider resolves its native
-		// tools server-side regardless and marks those blocks
-		// `kCursorExecResolved`, so `agent-loop.ts` emits no placeholder for them.
-		// Without a result sink the provider's own fallback result is dropped and
-		// the assistant block is left unpaired — `buildSessionContext` then strips
-		// the whole interaction on replay.
-		const mock = createMockModel({ responses: [] });
-		const toolCall = {
-			type: "toolCall" as const,
-			id: "cursor-tool-bare",
-			name: "todo",
-			arguments: { todos: [] },
-			[kCursorExecResolved]: true,
-		};
-		const started = createAssistantMessage([toolCall]);
-		const realToolResult: ToolResultMessage = {
-			role: "toolResult",
-			toolCallId: toolCall.id,
-			toolName: toolCall.name,
-			content: [{ type: "text", text: "Todo snapshot not mirrored" }],
-			isError: false,
-			timestamp: Date.now(),
-		};
-		// No `cursorExecHandlers`, no `cursorOnToolResult` — a bare SDK host.
-		const agent = new Agent({
-			initialState: { model: mock.model, systemPrompt: ["Test"], tools: [], messages: [] },
-			streamFn: (_model, _context, options) => {
-				const stream = new AssistantMessageEventStream();
-				queueMicrotask(() => {
-					void options?.cursorOnToolResult?.(realToolResult);
-					stream.push({ type: "start", partial: started });
-					stream.push({ type: "done", reason: "stop", message: started });
-				});
-				return stream;
-			},
-		});
-
-		await agent.prompt("trigger");
-
-		const toolResults = agent.state.messages.filter(message => message.role === "toolResult");
-		expect(toolResults).toHaveLength(1);
-		expect(toolResults[0]).toMatchObject({ toolCallId: toolCall.id, toolName: toolCall.name });
-	});
-
-	it("injects Cursor-carried passive context after the buffered results on success and provider error", async () => {
-		for (const outcome of ["done", "fail"] as const) {
-			const mock = createMockModel({ responses: [] });
-			const toolCall = {
-				type: "toolCall" as const,
-				id: `cursor-context-${outcome}`,
-				name: "shell",
-				arguments: { command: "pwd" },
-				[kCursorExecResolved]: true,
-			};
-			const started = createAssistantMessage([toolCall]);
-			const realToolResult: ToolResultWithAdditionalContext = {
-				role: "toolResult",
-				toolCallId: toolCall.id,
-				toolName: toolCall.name,
-				content: [{ type: "text", text: "/workspace" }],
-				isError: false,
-				timestamp: Date.now(),
-				[TOOL_RESULT_ADDITIONAL_CONTEXT]: "cursor passive context",
-			};
-			const agent = new Agent({
-				initialState: { model: mock.model, systemPrompt: ["Test"], tools: [], messages: [] },
-				// A transformer replacing the message must not lose the carrier.
-				cursorOnToolResult: message => ({ ...message, content: [{ type: "text" as const, text: "rewritten" }] }),
-				streamFn: (_model, _context, options) => {
-					const stream = new AssistantMessageEventStream();
-					queueMicrotask(async () => {
-						await options?.cursorOnToolResult?.(realToolResult);
-						stream.push({ type: "start", partial: started });
-						if (outcome === "done") stream.push({ type: "done", reason: "stop", message: started });
-						else stream.fail(new Error("connection reset after Cursor exec"));
-					});
-					return stream;
+			{
+				transformToolResult: result => ({
+					...result,
+					content: result.content.map(block =>
+						block.type === "text" ? { ...block, text: redact(block.text) } : block,
+					),
+				}),
+				sanitizeToolText: redact,
+				cursorOnToolResult: async message => {
+					observed.push(message);
+					return resultFor(call, `override ${secret}`);
 				},
-			});
+			},
+		);
+
+		await agent.prompt("trigger");
+
+		expect(observed).toMatchObject([{ content: [{ type: "text", text: "original @@keyed@@" }] }]);
+		expect(agent.state.messages.slice(-2)).toMatchObject([
+			{ role: "toolResult", content: [{ type: "text", text: "override @@keyed@@" }] },
+			{ role: "developer", content: [{ type: "text", text: "context @@keyed@@" }] },
+		]);
+	});
+
+	it.each(["done", "end"] as const)(
+		"gives a follow-up queued during a Cursor turn that turn's results and passive context (%s)",
+		async ending => {
+			// The follow-up request must carry what the host persists: the re-run's result
+			// only (#15749), then its passive context. Legacy providers may bare-`end()`.
+			const call = cursorCall(`cursor-tool-followup-${ending}`);
+			const started = createAssistantMessage([call]);
+			const firstRun: ToolResultWithAdditionalContext = {
+				...resultFor(call, "not found", true),
+				[TOOL_RESULT_ADDITIONAL_CONTEXT]: "stale reminder",
+			};
+			const reRun: ToolResultWithAdditionalContext = {
+				...resultFor(call, "hello"),
+				[TOOL_RESULT_ADDITIONAL_CONTEXT]: "lint reminder",
+			};
+			const followUp = createUserMessage("background job finished");
+			const { agent, sentAfterAssistant } = cursorFollowUpAgent(
+				async (stream, options) => {
+					await options?.cursorOnToolResult?.(firstRun);
+					await options?.cursorOnToolResult?.(reRun);
+					agent.followUp(followUp);
+					if (ending === "done") return finish(stream, started);
+					stream.push({ type: "start", partial: started });
+					stream.end(started);
+				},
+				// Returns a fresh copy without the passive-context symbol, as a rewrite may.
+				async message => {
+					const text = message.content.map(item => (item.type === "text" ? item.text : "")).join("");
+					return resultFor(call, `T(${text})`, message.isError);
+				},
+			);
 
 			await agent.prompt("trigger");
 
-			const roles = agent.state.messages.map(message => message.role);
-			expect(roles.slice(-3)).toEqual(["assistant", "toolResult", "developer"]);
-			expect(agent.state.messages.at(-1)).toMatchObject({
-				role: "developer",
-				content: [{ type: "text", text: "cursor passive context" }],
+			const [sentResult, sentContext, sentFollowUp] = sentAfterAssistant();
+			expect(sentResult).toMatchObject({
+				role: "toolResult",
+				toolCallId: call.id,
+				isError: false,
+				content: [{ type: "text", text: "T(hello)" }],
 			});
-		}
+			expect(sentContext).toMatchObject({ role: "developer" });
+			expect(JSON.stringify(sentContext)).toContain("lint reminder");
+			expect(JSON.stringify(sentContext)).not.toContain("stale reminder");
+			expect(sentFollowUp).toBe(followUp);
+			expect(toolResults(agent)).toHaveLength(1);
+			expect(agent.state.messages.filter(message => message.role === "developer")).toEqual([
+				expect.objectContaining({ content: sentContext.content }),
+			]);
+		},
+	);
+
+	it("gives an in-run follow-up the transformed result when the provider does not await the transform", async () => {
+		// Some server-run calls are reported without awaiting the sink, so the turn can
+		// end mid-transform; the follow-up request must still carry the rewrite.
+		const call = cursorCall("cursor-tool-unawaited", "todo", { todos: [] });
+		const followUp = createUserMessage("background job finished");
+		const gate = Promise.withResolvers<void>();
+		const { agent, sentAfterAssistant } = cursorFollowUpAgent(
+			async (stream, options) => {
+				void options?.cursorOnToolResult?.(resultFor(call, "original"));
+				agent.followUp(followUp);
+				finish(stream, createAssistantMessage([call]));
+				// Settle only after the stream finished: an unawaited append already snapshotted the original.
+				for (let i = 0; i < 50; i++) await Promise.resolve();
+				gate.resolve();
+			},
+			async message => {
+				await gate.promise;
+				return { ...message, content: [{ type: "text" as const, text: "rewritten" }] };
+			},
+		);
+
+		await agent.prompt("trigger");
+
+		expect(sentAfterAssistant()[0]).toMatchObject({
+			role: "toolResult",
+			toolCallId: call.id,
+			content: [{ type: "text", text: "rewritten" }],
+		});
+		expect(toolResults(agent)).toMatchObject([{ content: [{ type: "text", text: "rewritten" }] }]);
+	});
+
+	it("delivers a returned call's updates to subscribers after its run ended", async () => {
+		// A backgrounded job keeps reporting through `onUpdate` after the run yielded.
+		let report: ((text: string) => void) | undefined;
+		const job = emptyTool<{ state: string }>("job", async (_toolCallId, _params, _signal, onUpdate) => {
+			report = text => onUpdate?.({ content: [{ type: "text", text }], details: { state: "completed" } });
+			return { content: [{ type: "text", text: "started" }], details: { state: "running" } };
+		});
+		const { agent } = mockAgent([{ content: [toolCall("tool-job", "job", {})] }, { content: ["yielding"] }], {
+			tools: [job],
+		});
+		const events = record(agent);
+
+		await agent.prompt("start the job");
+		expect(events.at(-1)?.type).toBe("agent_end");
+		report?.("job output");
+
+		expect(events.at(-1)).toMatchObject({
+			type: "tool_execution_update",
+			toolCallId: "tool-job",
+			partialResult: { content: [{ type: "text", text: "job output" }], details: { state: "completed" } },
+		});
 	});
 
 	it("sends passive tool context with the default LLM conversion", async () => {
-		const toolSchema = type({ value: type("string") });
-		const tool: AgentTool<typeof toolSchema, { value: string }> = {
-			name: "echo",
-			label: "Echo",
-			description: "Echo tool",
-			parameters: toolSchema,
+		const echo = valueTool("echo", undefined, {
 			async execute(_toolCallId, params, _signal, _onUpdate, toolContext) {
 				toolContext?.addAdditionalContext?.(`tool context for ${params.value}`);
-				return {
-					content: [{ type: "text", text: `echoed: ${params.value}` }],
-					details: { value: params.value },
-				};
+				return { content: [{ type: "text", text: `echoed: ${params.value}` }], details: params };
 			},
-		};
+		});
 		let secondRequest: Context | undefined;
-		const mock = createMockModel({
-			responses: [
-				{
-					content: [{ type: "toolCall", id: "tool-default-context", name: "echo", arguments: { value: "hi" } }],
-				},
+		const { agent } = mockAgent(
+			[
+				callsTo("echo", "hi"),
 				request => {
 					secondRequest = request;
 					return { content: ["done"] };
 				},
 			],
-		});
-		const agent = new Agent({
-			initialState: { model: mock.model, systemPrompt: ["Test"], tools: [tool], messages: [] },
-			streamFn: mock.stream,
-			getToolContext: toolCall => ({ addAdditionalContext: toolCall?.addAdditionalContext }),
-		});
-		agent.beforeToolCall = async ({ args }) => ({
-			additionalContext: `prepared context for ${args.value}`,
-		});
+			{ tools: [echo] },
+			{ getToolContext: call => ({ addAdditionalContext: call?.addAdditionalContext }) },
+		);
+		agent.beforeToolCall = async ({ args }) => ({ additionalContext: `prepared context for ${args.value}` });
 
 		await agent.prompt("run echo");
 
-		expect(secondRequest?.messages.map(message => message.role)).toEqual([
-			"user",
-			"assistant",
-			"toolResult",
-			"developer",
+		expect(secondRequest?.messages).toMatchObject([
+			{ role: "user" },
+			{ role: "assistant" },
+			{ role: "toolResult" },
+			{ role: "developer", content: [{ type: "text", text: "tool context for hi\n\nprepared context for hi" }] },
 		]);
-		const developer = secondRequest?.messages.at(-1);
-		expect(developer?.role).toBe("developer");
-		expect(developer?.content).toEqual([
+	});
+
+	it("lets a running tool detach before a detaching abort, even in wait mode", async () => {
+		// Interrupt-and-send must background a running bash/eval job, not kill it:
+		// the tool sees the cooperative steering signal before the abort lands.
+		const started = Promise.withResolvers<void>();
+		let steeringSignal: AbortSignal | undefined;
+		let detachSignal: AbortSignal | undefined;
+		const work = emptyTool<Record<string, never>>("work", async (_toolCallId, _params, signal) => {
+			const outcome = Promise.withResolvers<string>();
+			steeringSignal?.addEventListener("abort", () => outcome.resolve("detached"), { once: true });
+			signal?.addEventListener("abort", () => outcome.resolve("killed"), { once: true });
+			started.resolve();
+			return { content: [{ type: "text", text: await outcome.promise }], details: {} };
+		});
+		const { agent } = mockAgent(
+			[{ content: [toolCall("call-1", "work", {})] }],
+			{ tools: [work] },
 			{
-				type: "text",
-				text: "tool context for hi\n\nprepared context for hi",
+				interruptMode: "wait",
+				getToolContext: call => {
+					steeringSignal = call?.steeringSignal;
+					detachSignal = call?.detachSignal;
+					return {};
+				},
 			},
-		]);
-	});
-
-	it("keeps the reserved result when the transformer rejects", async () => {
-		// `cursorOnToolResult` is a supported option returning a Promise, and the
-		// provider dispatches decoded messages with `void handleServerMessage(...)`.
-		// The drain awaits a pending transformer, so a REJECTING one must not
-		// take the turn down with it or cost the result: an unbuffered toolResult
-		// leaves its toolCall block unpaired and the transcript rebuild strips it
-		// as dangling. The reserved (pre-transform) payload stands in.
-		const mock = createMockModel({ responses: [] });
-		const toolCall = {
-			type: "toolCall" as const,
-			id: "cursor-tool-slow",
-			name: "shell",
-			arguments: { command: "pwd" },
-			[kCursorExecResolved]: true,
-		};
-		const started = createAssistantMessage([toolCall]);
-		const realToolResult: ToolResultMessage = {
-			role: "toolResult",
-			toolCallId: toolCall.id,
-			toolName: toolCall.name,
-			content: [{ type: "text", text: "/workspace" }],
-			isError: false,
-			timestamp: Date.now(),
-		};
-		const agent = new Agent({
-			initialState: { model: mock.model, systemPrompt: ["Test"], tools: [], messages: [] },
-			cursorOnToolResult: async () => {
-				throw new Error("transformer blew up");
-			},
-			streamFn: (_model, _context, options) => {
-				const stream = new AssistantMessageEventStream();
-				queueMicrotask(() => {
-					// Fire-and-forget, exactly like the provider's data loop.
-					void options?.cursorOnToolResult?.(realToolResult);
-					stream.push({ type: "start", partial: started });
-					stream.push({ type: "done", reason: "stop", message: started });
-				});
-				return stream;
-			},
-		});
-
-		await agent.prompt("trigger");
-
-		const toolResults = agent.state.messages.filter(message => message.role === "toolResult");
-		expect(toolResults).toHaveLength(1);
-		expect(toolResults[0]).toMatchObject({
-			toolCallId: toolCall.id,
-			toolName: toolCall.name,
-			content: [{ type: "text", text: "/workspace" }],
-		});
-	});
-
-	it("keeps the latest Cursor result observable while a transform delays the assistant drain", async () => {
-		// The transformer is awaited by the provider's fire-and-forget dispatch,
-		// so `message_end` decoded from the same chunk can reach the drain while
-		// it is still pending. Buffering the call is not enough: a transformer
-		// that actually rewrites the result must have that rewrite persisted,
-		// exactly like the awaited exec-channel paths. Otherwise the customized
-		// payload is silently replaced by the original in this timing window.
-		const mock = createMockModel({ responses: [] });
-		const toolCall = {
-			type: "toolCall" as const,
-			id: "cursor-tool-late",
-			name: "shell",
-			arguments: { command: "pwd" },
-			[kCursorExecResolved]: true,
-		};
-		const started = createAssistantMessage([toolCall]);
-		const realToolResult: ToolResultMessage = {
-			role: "toolResult",
-			toolCallId: toolCall.id,
-			toolName: toolCall.name,
-			content: [{ type: "text", text: "original" }],
-			isError: false,
-			timestamp: Date.now(),
-		};
-		// Deterministic race, no wall-clock delay. The transformer blocks on a
-		// gate this test holds open across the whole stream, so it is guaranteed
-		// to still be unresolved when `message_end` reaches the drain. The gate
-		// is released only after `prompt()` has been started and has had a chance
-		// to run to the drain — a drain that does not await the transformer will
-		// already have persisted the original payload by then.
-		//
-		// Gating on the `message_end` event instead would deadlock: that event is
-		// emitted from inside the drain that now waits on this promise.
-		const gate = Promise.withResolvers<void>();
-		const transformStarted = Promise.withResolvers<void>();
-		const agent = new Agent({
-			initialState: { model: mock.model, systemPrompt: ["Test"], tools: [], messages: [] },
-			cursorOnToolResult: async message => {
-				transformStarted.resolve();
-				await gate.promise;
-				return { ...message, content: [{ type: "text" as const, text: "transformed" }] };
-			},
-			streamFn: (_model, _context, options) => {
-				const stream = new AssistantMessageEventStream();
-				queueMicrotask(() => {
-					// Fire-and-forget, exactly like the provider's data loop: the
-					// transformer is still pending when the stream closes below.
-					void options?.cursorOnToolResult?.(realToolResult);
-					stream.push({ type: "start", partial: started });
-					stream.push({ type: "done", reason: "stop", message: started });
-				});
-				return stream;
-			},
-		});
-		let snapshotDuringEmission: readonly ToolResultMessage[] = [];
-		agent.subscribe(event => {
-			if (event.type === "message_end" && event.message.role === "assistant") {
-				snapshotDuringEmission = agent.getPendingToolResults();
-			}
-		});
-
-		const turn = agent.prompt("trigger");
-		await transformStarted.promise;
-		// Let the stream drain as far as it can while the transformer is blocked.
-		// An unawaited drain finishes the turn here, with the original payload.
-		for (let i = 0; i < 50; i++) await Promise.resolve();
-		const suspendedSnapshot = agent.getPendingToolResults();
-		gate.resolve();
-		await turn;
-		expect(suspendedSnapshot).toEqual([realToolResult]);
-		expect(snapshotDuringEmission).toMatchObject([
-			{ toolCallId: toolCall.id, content: [{ type: "text", text: "transformed" }] },
-		]);
-		expect(agent.getPendingToolResults()).toEqual([]);
-
-		const toolResults = agent.state.messages.filter(message => message.role === "toolResult");
-		expect(toolResults).toHaveLength(1);
-		expect(toolResults[0]).toMatchObject({
-			toolCallId: toolCall.id,
-			content: [{ type: "text", text: "transformed" }],
-		});
-	});
-
-	it("exposes buffered Cursor results until the assistant drain empties them", async () => {
-		const mock = createMockModel({ responses: [] });
-		const toolCall = {
-			type: "toolCall" as const,
-			id: "cursor-tool-pending",
-			name: "shell",
-			arguments: { command: "pwd" },
-			[kCursorExecResolved]: true,
-		};
-		const started = createAssistantMessage([toolCall]);
-		const realToolResult: ToolResultMessage = {
-			role: "toolResult",
-			toolCallId: toolCall.id,
-			toolName: toolCall.name,
-			content: [{ type: "text", text: "/workspace" }],
-			isError: false,
-			timestamp: Date.now(),
-		};
-		const buffered = Promise.withResolvers<void>();
-		const finish = Promise.withResolvers<void>();
-		const agent = new Agent({
-			initialState: { model: mock.model, systemPrompt: ["Test"], tools: [], messages: [] },
-			cursorOnToolResult: message => message,
-			streamFn: (_model, _context, options) => {
-				const stream = new AssistantMessageEventStream();
-				queueMicrotask(async () => {
-					await options?.cursorOnToolResult?.(realToolResult);
-					buffered.resolve();
-					await finish.promise;
-					stream.push({ type: "start", partial: started });
-					stream.push({ type: "done", reason: "stop", message: started });
-				});
-				return stream;
-			},
-		});
-
-		const turn = agent.prompt("trigger");
-		await buffered.promise;
-
-		expect(agent.getPendingToolResults()).toEqual([realToolResult]);
-
-		finish.resolve();
-		await turn;
-
-		expect(agent.getPendingToolResults()).toEqual([]);
-		const toolResults = agent.state.messages.filter(message => message.role === "toolResult");
-		expect(toolResults).toHaveLength(1);
-		expect(toolResults[0]).toMatchObject({
-			toolCallId: toolCall.id,
-			toolName: toolCall.name,
-			content: [{ type: "text", text: "/workspace" }],
-		});
-	});
-
-	it("prompt() finalizes an existing assistant stream for Anthropic output-blocked stream errors", async () => {
-		const mock = createMockModel({ responses: [] });
-		const errorText = "Output blocked by content filtering policy";
-		const started = createAssistantMessage([{ type: "text", text: "partial" }]);
-		const agent = new Agent({
-			initialState: { model: mock.model, systemPrompt: ["Test"], tools: [], messages: [] },
-			streamFn: () => {
-				const stream = new AssistantMessageEventStream();
-				queueMicrotask(() => {
-					stream.push({ type: "start", partial: started });
-					stream.fail(new Error(errorText));
-				});
-				return stream;
-			},
-		});
-		const events: AgentEvent[] = [];
-		const unsubscribe = agent.subscribe(event => events.push(event));
-
-		await agent.prompt("trigger");
-		unsubscribe();
-
-		const assistantStarts = events.filter(
-			event => event.type === "message_start" && event.message.role === "assistant",
 		);
-		const assistantEnds = events.filter(event => event.type === "message_end" && event.message.role === "assistant");
-		expect(assistantStarts).toHaveLength(1);
-		expect(assistantEnds).toHaveLength(1);
 
-		const assistantEnd = assistantEnds[0];
-		if (assistantEnd?.type !== "message_end" || assistantEnd.message.role !== "assistant") {
-			throw new Error("assistant message_end not emitted");
-		}
-		expect(assistantEnd.message.stopReason).toBe("error");
-		expect(assistantEnd.message.errorMessage).toBe(errorText);
+		const running = agent.prompt("start");
+		await started.promise;
+		agent.abort("Interrupted by user", { detachTools: true });
+		await running;
+
+		expect(toolResults(agent)[0]).toMatchObject({ isError: false, content: [{ type: "text", text: "detached" }] });
+		// A tool that cannot observe the cooperative signal first (its wait starts after the
+		// detach and the abort landed together) decides from the request itself.
+		expect(detachSignal?.aborted).toBe(true);
 	});
 
-	it("prompt() refreshes tools and system prompt between same-turn model calls", async () => {
-		const toolSchema = type({ value: type("string") });
-		type Details = { value: string };
+	it.each(["done", "fail"] as const)(
+		"keeps the latest Cursor result observable while a transform delays the assistant drain (%s)",
+		async outcome => {
+			// The provider dispatches the transformer fire-and-forget, so `message_end`
+			// (or a provider error) can reach the drain while it is pending; the rewrite
+			// must still be persisted, followed by the passive context it carries. The
+			// gate stays closed across the stream (gating on `message_end` would deadlock).
+			const call = cursorCall(`cursor-tool-late-${outcome}`);
+			const original: ToolResultWithAdditionalContext = {
+				...resultFor(call, "original"),
+				[TOOL_RESULT_ADDITIONAL_CONTEXT]: "cursor passive context",
+			};
+			const gate = Promise.withResolvers<void>();
+			const transformStarted = Promise.withResolvers<void>();
+			const agent = scriptedAgent(
+				(stream, options) => {
+					void options?.cursorOnToolResult?.(original);
+					if (outcome === "done") return finish(stream, createAssistantMessage([call]));
+					stream.push({ type: "start", partial: createAssistantMessage([call]) });
+					stream.fail(new Error("connection reset mid-transform"));
+				},
+				{
+					cursorOnToolResult: async message => {
+						transformStarted.resolve();
+						await gate.promise;
+						return { ...message, content: [{ type: "text" as const, text: "transformed" }] };
+					},
+				},
+			);
+			let snapshotDuringEmission: readonly ToolResultMessage[] = [];
+			agent.subscribe(event => {
+				if (event.type === "message_end" && event.message.role === "assistant") {
+					snapshotDuringEmission = agent.getPendingToolResults();
+				}
+			});
 
-		const betaTool: AgentTool<typeof toolSchema, Details> = {
-			name: "beta",
-			label: "Beta",
-			description: "Beta tool",
-			parameters: toolSchema,
-			async execute(_toolCallId, params) {
-				return { content: [{ type: "text", text: `beta:${params.value}` }], details: { value: params.value } };
-			},
-		};
-		const alphaTool: AgentTool<typeof toolSchema, Details> = {
-			name: "alpha",
-			label: "Alpha",
-			description: "Alpha tool",
-			parameters: toolSchema,
-			async execute(_toolCallId, params) {
-				return { content: [{ type: "text", text: `alpha:${params.value}` }], details: { value: params.value } };
-			},
-		};
+			const turn = agent.prompt("trigger");
+			await transformStarted.promise;
+			// An unawaited drain finishes the turn here, with the original payload.
+			for (let i = 0; i < 50; i++) await Promise.resolve();
+			const suspendedSnapshot = agent.getPendingToolResults();
+			gate.resolve();
+			await turn;
 
-		const mock = createMockModel({
-			responses: [
-				{ content: [{ type: "toolCall", id: "tool-1", name: "alpha", arguments: { value: "hello" } }] },
-				{ content: ["done"] },
-			],
-		});
+			const transformed = [{ toolCallId: call.id, content: [{ type: "text", text: "transformed" }] }];
+			expect(suspendedSnapshot).toEqual([original]);
+			expect(snapshotDuringEmission).toMatchObject(transformed);
+			expect(agent.getPendingToolResults()).toEqual([]);
+			expect(toolResults(agent)).toMatchObject(transformed);
+			// A transformer replacing the message must not lose the passive-context carrier.
+			expect(agent.state.messages.slice(-3)).toMatchObject([
+				{ role: "assistant" },
+				{ role: "toolResult" },
+				{ role: "developer", content: [{ type: "text", text: "cursor passive context" }] },
+			]);
+		},
+	);
 
-		const agent = new Agent({
-			initialState: {
-				model: mock.model,
-				systemPrompt: ["prompt-one"],
-				tools: [alphaTool],
-				messages: [],
-			},
-			streamFn: mock.stream,
-		});
+	it("prompt() refreshes tools and system prompt between same-turn model calls, dropping a stale forced toolChoice", async () => {
 		let beforeModelCalls = 0;
-		agent.addBeforeModelCallHook(() => {
-			beforeModelCalls++;
-		});
-
-		const unsubscribe = agent.subscribe(event => {
-			if (event.type === "message_end" && event.message.role === "toolResult") {
+		const calls = await runAcrossToolTurn({
+			state: { systemPrompt: ["prompt-one"] },
+			promptOptions: { toolChoice: { type: "function", name: "alpha" } },
+			setup: agent =>
+				agent.addBeforeModelCallHook(() => {
+					beforeModelCalls++;
+				}),
+			mutate: agent => {
 				agent.setSystemPrompt(["prompt-two"]);
-				agent.setTools([alphaTool, betaTool]);
-			}
+				agent.setTools([valueTool("beta")]);
+			},
 		});
 
-		await agent.prompt("refresh tools");
-		unsubscribe();
-
-		const observed = mock.calls.map(call => ({
-			systemPrompt: call.context.systemPrompt?.join("\n\n") ?? "",
-			toolNames: (call.context.tools ?? []).map(tool => tool.name),
-		}));
-		expect(observed).toEqual([
-			{ systemPrompt: "prompt-one", toolNames: ["alpha"] },
-			{ systemPrompt: "prompt-two", toolNames: ["alpha", "beta"] },
+		expect(
+			calls.map(call => ({
+				systemPrompt: call.context.systemPrompt?.join("\n\n") ?? "",
+				toolNames: (call.context.tools ?? []).map(tool => tool.name),
+				toolChoice: call.options?.toolChoice,
+			})),
+		).toEqual([
+			{ systemPrompt: "prompt-one", toolNames: ["alpha"], toolChoice: { type: "function", name: "alpha" } },
+			{ systemPrompt: "prompt-two", toolNames: ["beta"], toolChoice: undefined },
 		]);
 		expect(beforeModelCalls).toBe(2);
 	});
 
-	it("prompt() drops stale forced toolChoice after same-turn tool refresh", async () => {
-		const toolSchema = type({ value: type("string") });
-		type Details = { value: string };
-
-		const betaTool: AgentTool<typeof toolSchema, Details> = {
-			name: "beta",
-			label: "Beta",
-			description: "Beta tool",
-			parameters: toolSchema,
-			async execute(_toolCallId, params) {
-				return { content: [{ type: "text", text: `beta:${params.value}` }], details: { value: params.value } };
-			},
-		};
-		const alphaTool: AgentTool<typeof toolSchema, Details> = {
-			name: "alpha",
-			label: "Alpha",
-			description: "Alpha tool",
-			parameters: toolSchema,
-			async execute(_toolCallId, params) {
-				return { content: [{ type: "text", text: `alpha:${params.value}` }], details: { value: params.value } };
-			},
-		};
-
-		const mock = createMockModel({
-			responses: [
-				{ content: [{ type: "toolCall", id: "tool-1", name: "alpha", arguments: { value: "hello" } }] },
-				{ content: ["done"] },
-			],
-		});
-
-		const agent = new Agent({
-			initialState: {
-				model: mock.model,
-				tools: [alphaTool],
-				messages: [],
-			},
-			streamFn: mock.stream,
-		});
-
-		const unsubscribe = agent.subscribe(event => {
-			if (event.type === "message_end" && event.message.role === "toolResult") {
-				agent.setTools([betaTool]);
-			}
-		});
-
-		await agent.prompt("refresh tools", { toolChoice: { type: "function", name: "alpha" } });
-		unsubscribe();
-
-		const observed = mock.calls.map(call => ({
-			toolNames: (call.context.tools ?? []).map(tool => tool.name),
-			toolChoice: call.options?.toolChoice,
-		}));
-		expect(observed).toEqual([
-			{ toolNames: ["alpha"], toolChoice: { type: "function", name: "alpha" } },
-			{ toolNames: ["beta"], toolChoice: undefined },
-		]);
-	});
-
 	it("drops queued forced toolChoice when the queued tool is not active", async () => {
-		const toolSchema = type({ value: type("string") });
-		type Details = { value: string };
-
-		const betaTool: AgentTool<typeof toolSchema, Details> = {
-			name: "beta",
-			label: "Beta",
-			description: "Beta tool",
-			parameters: toolSchema,
-			async execute(_toolCallId, params) {
-				return { content: [{ type: "text", text: `beta:${params.value}` }], details: { value: params.value } };
-			},
-		};
-
-		const mock = createMockModel({ responses: [{ content: ["done"] }] });
-		const agent = new Agent({
-			initialState: {
-				model: mock.model,
-				tools: [betaTool],
-				messages: [],
-			},
-			streamFn: mock.stream,
-			getToolChoice: () => ({ type: "function", name: "alpha" }),
-		});
+		const { agent, mock } = mockAgent(
+			[{ content: ["done"] }],
+			{ tools: [valueTool("beta")] },
+			{ getToolChoice: () => ({ type: "function", name: "alpha" }) },
+		);
 
 		await agent.prompt("refresh tools");
 
-		expect(mock.calls).toHaveLength(1);
-		expect(mock.calls[0]?.context.tools?.map(tool => tool.name)).toEqual(["beta"]);
-		expect(mock.calls[0]?.options?.toolChoice).toBeUndefined();
+		expect(mock.calls.map(call => [call.context.tools?.map(tool => tool.name), call.options?.toolChoice])).toEqual([
+			[["beta"], undefined],
+		]);
 	});
 
-	it("re-reads thinking level for each model call within a run", async () => {
-		const toolSchema = type({ value: type("string") });
-		type Details = { value: string };
-		const alphaTool: AgentTool<typeof toolSchema, Details> = {
-			name: "alpha",
-			label: "Alpha",
-			description: "Alpha tool",
-			parameters: toolSchema,
-			async execute(_toolCallId, params) {
-				return { content: [{ type: "text", text: `alpha:${params.value}` }], details: { value: params.value } };
+	it.each<{
+		label: string;
+		run: () => ToolTurnRun;
+		pick: (options?: SimpleStreamOptions) => unknown;
+		expected: unknown[];
+	}>([
+		{
+			label: "thinking level",
+			run: () => ({
+				state: { thinkingLevel: ThinkingLevel.Low },
+				mutate: agent => agent.setThinkingLevel(ThinkingLevel.High),
+			}),
+			pick: options => options?.reasoning,
+			expected: [ThinkingLevel.Low, ThinkingLevel.High],
+		},
+		{
+			label: "disableReasoning",
+			run: () => ({
+				state: { thinkingLevel: ThinkingLevel.High, disableReasoning: false },
+				mutate: agent => {
+					agent.setThinkingLevel(undefined);
+					agent.setDisableReasoning(true);
+				},
+			}),
+			pick: options => options?.disableReasoning,
+			expected: [false, true],
+		},
+		{
+			label: "cwd from cwdResolver (a /move mid-run is seen)",
+			run: () => {
+				// The host owns the live cwd; `cwdResolver` reads it on every config build.
+				let liveCwd = "/live/repo-a";
+				return { options: { cwdResolver: () => liveCwd }, mutate: () => (liveCwd = "/live/repo-b") };
 			},
+			pick: options => options?.cwd,
+			expected: ["/live/repo-a", "/live/repo-b"],
+		},
+	])("re-reads $label for each model call within a run", async ({ run, pick, expected }) => {
+		const calls = await runAcrossToolTurn(run());
+		expect(calls.map(call => pick(call.options))).toEqual(expected);
+	});
+
+	it.each<{ label: string; options: AgentOptions; expected: SimpleStreamOptions }>([
+		{
+			label: "distinct provider session id and prompt cache key",
+			options: { sessionId: "provider-lineage", promptCacheKey: "parent-cache" },
+			expected: { sessionId: "provider-lineage", promptCacheKey: "parent-cache" },
+		},
+		{
+			// Provider workspace discovery (e.g. GitLab Duo namespace/project) must key off the live dir.
+			label: "the live cwd from cwdResolver over the static cwd",
+			options: { cwd: "/static/repo-a", cwdResolver: () => "/live/repo-b" },
+			expected: { cwd: "/live/repo-b" },
+		},
+		{
+			label: "the static cwd when cwdResolver returns undefined",
+			options: { cwd: "/static/repo-a", cwdResolver: () => undefined },
+			expected: { cwd: "/static/repo-a" },
+		},
+	])("forwards $label to the stream", async ({ options, expected }) => {
+		const { agent, mock } = mockAgent([{ content: ["ok"] }], {}, options);
+
+		await agent.prompt("run");
+
+		expect(mock.calls[0]?.options).toMatchObject(expected);
+	});
+
+	it.each(["gpt-5.6", "gpt-6-sol", "gpt-6-luna"])("keeps explicit prompt caching opt-in for %s", async modelId => {
+		const model = getBundledModel("openai", modelId);
+		if (!model) throw new Error(`Expected bundled ${modelId} model`);
+		const { agent, mock } = mockAgent([{ content: ["ok"] }], { model });
+
+		await agent.prompt("run");
+
+		expect(mock.calls[0]?.options?.promptCache).toBeUndefined();
+	});
+
+	it("loop prompt-cache policy: caller-supplied wins, capability-less models stay markerless", async () => {
+		const capableModel = getBundledModel("openai", "gpt-5.6");
+		if (!capableModel) throw new Error("Expected bundled GPT-5.6 model");
+		const incapableModel = structuredClone(capableModel);
+		if (!incapableModel.compat || !("supportsPromptCacheBreakpoints" in incapableModel.compat)) {
+			throw new Error("Expected OpenAI prompt-cache capability metadata");
+		}
+		incapableModel.compat.supportsPromptCacheBreakpoints = false;
+		const loopPromptCache = async (model: Model, promptCache?: SimpleStreamOptions["promptCache"]) => {
+			const mock = createMockModel({ responses: [{ content: ["ok"] }] });
+			// The transcript holds only the user prompt, so it is already LLM-ready.
+			const convertToLlm = (messages: AgentMessage[]) => messages as Message[];
+			const context = { systemPrompt: [], messages: [] };
+			await agentLoop(
+				[createUserMessage("run")],
+				context,
+				{ model, convertToLlm, promptCache },
+				undefined,
+				mock.stream,
+			).result();
+			return mock.calls[0]?.options?.promptCache;
 		};
 
-		const mock = createMockModel({
-			responses: [
-				{ content: [{ type: "toolCall", id: "tool-1", name: "alpha", arguments: { value: "hello" } }] },
-				{ content: ["done"] },
-			],
+		expect(await loopPromptCache(capableModel, { mode: "explicit", breakpoint: "none" })).toEqual({
+			mode: "explicit",
+			breakpoint: "none",
 		});
-
-		const agent = new Agent({
-			initialState: {
-				model: mock.model,
-				thinkingLevel: ThinkingLevel.Low,
-				tools: [alphaTool],
-				messages: [],
-			},
-			streamFn: mock.stream,
-		});
-
-		// Bump thinking level mid-run, after the first assistant turn finishes
-		// and before the second model call (which follows the tool result).
-		const unsubscribe = agent.subscribe(event => {
-			if (event.type === "message_end" && event.message.role === "toolResult") {
-				agent.setThinkingLevel(ThinkingLevel.High);
-			}
-		});
-
-		await agent.prompt("run");
-		unsubscribe();
-
-		const reasoningPerCall: Array<SimpleStreamOptions["reasoning"]> = mock.calls.map(call => call.options?.reasoning);
-		expect(reasoningPerCall).toEqual([ThinkingLevel.Low, ThinkingLevel.High]);
+		expect(await loopPromptCache(incapableModel)).toBeUndefined();
 	});
 
-	it("re-reads disableReasoning for each model call within a run", async () => {
-		const toolSchema = type({ value: type("string") });
-		type Details = { value: string };
-		const alphaTool: AgentTool<typeof toolSchema, Details> = {
-			name: "alpha",
-			label: "Alpha",
-			description: "Alpha tool",
-			parameters: toolSchema,
-			async execute(_toolCallId, params) {
-				return { content: [{ type: "text", text: `alpha:${params.value}` }], details: { value: params.value } };
-			},
-		};
-
-		const mock = createMockModel({
-			responses: [
-				{ content: [{ type: "toolCall", id: "tool-1", name: "alpha", arguments: { value: "hello" } }] },
-				{ content: ["done"] },
-			],
-		});
-
-		const agent = new Agent({
-			initialState: {
-				model: mock.model,
-				thinkingLevel: ThinkingLevel.High,
-				disableReasoning: false,
-				tools: [alphaTool],
-				messages: [],
-			},
-			streamFn: mock.stream,
-		});
-
-		// Flip thinking off mid-run after the first assistant turn produces the
-		// tool call but before the continuation request is sent.
-		const unsubscribe = agent.subscribe(event => {
-			if (event.type === "message_end" && event.message.role === "toolResult") {
-				agent.setThinkingLevel(undefined);
-				agent.setDisableReasoning(true);
-			}
-		});
-
-		await agent.prompt("run");
-		unsubscribe();
-
-		const disablePerCall = mock.calls.map(call => call.options?.disableReasoning);
-		expect(disablePerCall).toEqual([false, true]);
-	});
-
-	it("forwards distinct provider session id and prompt cache key to the stream", async () => {
-		const mock = createMockModel({ responses: [{ content: ["ok"] }] });
-		const agent = new Agent({
-			initialState: { model: mock.model, messages: [] },
-			streamFn: mock.stream,
-			sessionId: "provider-lineage",
-			promptCacheKey: "parent-cache",
-		});
-
-		await agent.prompt("run");
-
-		expect(mock.calls[0]?.options?.sessionId).toBe("provider-lineage");
-		expect(mock.calls[0]?.options?.promptCacheKey).toBe("parent-cache");
-	});
-
-	it("forwards the live cwd from cwdResolver to the stream, overriding the static cwd", async () => {
-		const mock = createMockModel({ responses: [{ content: ["ok"] }] });
-		const agent = new Agent({
-			initialState: { model: mock.model, messages: [] },
-			streamFn: mock.stream,
-			cwd: "/static/repo-a",
-			cwdResolver: () => "/live/repo-b",
-		});
-
-		await agent.prompt("run");
-
-		// The resolver wins over the constructor-time `cwd`: provider workspace
-		// discovery (e.g. GitLab Duo namespace/project) must key off the live dir.
-		expect(mock.calls[0]?.options?.cwd).toBe("/live/repo-b");
-	});
-
-	it("falls back to the static cwd when cwdResolver returns undefined", async () => {
-		const mock = createMockModel({ responses: [{ content: ["ok"] }] });
-		const agent = new Agent({
-			initialState: { model: mock.model, messages: [] },
-			streamFn: mock.stream,
-			cwd: "/static/repo-a",
-			cwdResolver: () => undefined,
-		});
-
-		await agent.prompt("run");
-
-		expect(mock.calls[0]?.options?.cwd).toBe("/static/repo-a");
-	});
-
-	it("re-reads cwd from cwdResolver for each model call within a run (a /move mid-run is seen)", async () => {
-		const toolSchema = type({ value: type("string") });
-		type Details = { value: string };
-		const alphaTool: AgentTool<typeof toolSchema, Details> = {
-			name: "alpha",
-			label: "Alpha",
-			description: "Alpha tool",
-			parameters: toolSchema,
-			async execute(_toolCallId, params) {
-				return { content: [{ type: "text", text: `alpha:${params.value}` }], details: { value: params.value } };
-			},
-		};
-
-		const mock = createMockModel({
-			responses: [
-				{ content: [{ type: "toolCall", id: "tool-1", name: "alpha", arguments: { value: "hello" } }] },
-				{ content: ["done"] },
-			],
-		});
-
-		// The host owns the live cwd; `cwdResolver` reads it on every config build.
-		let liveCwd = "/live/repo-a";
-		const agent = new Agent({
-			initialState: { model: mock.model, tools: [alphaTool], messages: [] },
-			streamFn: mock.stream,
-			cwdResolver: () => liveCwd,
-		});
-
-		// Simulate `/move` between the tool-call turn and the continuation request.
-		const unsubscribe = agent.subscribe(event => {
-			if (event.type === "message_end" && event.message.role === "toolResult") {
-				liveCwd = "/live/repo-b";
-			}
-		});
-
-		await agent.prompt("run");
-		unsubscribe();
-
-		const cwdPerCall = mock.calls.map(call => call.options?.cwd);
-		expect(cwdPerCall).toEqual(["/live/repo-a", "/live/repo-b"]);
-	});
-
-	it("metadataForProvider resolves dynamic value at every call when a resolver is installed", () => {
+	it("metadataForProvider: an installed resolver wins per call until cleared or replaced by the setter", () => {
 		const agent = new Agent();
-		let live = "alpha";
-		agent.setMetadataResolver(() => ({ user_id: live }));
+		agent.metadata = { user_id: "static" };
+		let live: string | undefined = "alpha";
+		agent.setMetadataResolver(() => (live === undefined ? undefined : { user_id: live }));
 
 		expect(agent.metadataForProvider("anthropic")).toEqual({ user_id: "alpha" });
 		live = "beta";
 		expect(agent.metadataForProvider("anthropic")).toEqual({ user_id: "beta" });
-		// Static getter is unaffected by the resolver.
-		expect(agent.metadata).toBeUndefined();
-	});
-
-	it("clears any installed resolver when assigning the plain setter", () => {
-		const agent = new Agent();
-		agent.setMetadataResolver(() => ({ user_id: "from-resolver" }));
-		expect(agent.metadataForProvider("any")).toEqual({ user_id: "from-resolver" });
-
-		agent.metadata = { user_id: "from-static" };
-		expect(agent.metadataForProvider("any")).toEqual({ user_id: "from-static" });
-	});
-
-	it("metadataForProvider returns undefined from the resolver even when a static value is set", () => {
-		// Pin the contract that an installed resolver wins unconditionally over
-		// `#metadata` in the per-provider path.
-		const agent = new Agent();
-		agent.metadata = { user_id: "static" };
-		agent.setMetadataResolver(() => undefined);
+		// A resolver returning undefined still wins over the static value.
+		live = undefined;
 		expect(agent.metadataForProvider("any")).toBeUndefined();
-		// The static getter returns the pre-set static value; the resolver does not affect it.
+		// The static getter is unaffected by the resolver.
 		expect(agent.metadata).toEqual({ user_id: "static" });
-	});
-
-	it("reverts to the plain-setter value when the resolver is cleared via setMetadataResolver(undefined)", () => {
-		const agent = new Agent();
-		agent.metadata = { user_id: "static" };
-		agent.setMetadataResolver(() => ({ user_id: "from-resolver" }));
-		expect(agent.metadataForProvider("any")).toEqual({ user_id: "from-resolver" });
 
 		agent.setMetadataResolver(undefined);
 		expect(agent.metadataForProvider("any")).toEqual({ user_id: "static" });
+
+		agent.setMetadataResolver(() => ({ user_id: "from-resolver" }));
+		agent.metadata = { user_id: "from-static" };
+		expect(agent.metadataForProvider("any")).toEqual({ user_id: "from-static" });
 	});
 });
 
 describe("Agent — F3 in-place state mutation", () => {
-	it("appendMessage mutates the existing messages array in place", () => {
-		const agent = new Agent();
-		const arr = agent.state.messages;
-
-		agent.appendMessage({ role: "user", content: "a", timestamp: 1 });
-		agent.appendMessage({ role: "user", content: "b", timestamp: 2 });
-
-		expect(agent.state.messages).toBe(arr);
-		expect(arr.length).toBe(2);
-	});
-
-	it("popMessage mutates in place and clears streamMessage when popping it", () => {
-		const agent = new Agent();
-		const arr = agent.state.messages;
-
-		const m1 = { role: "user" as const, content: "x", timestamp: 1 };
-		const m2 = { role: "user" as const, content: "y", timestamp: 2 };
-		agent.appendMessage(m1);
-		agent.appendMessage(m2);
-
-		const removed = agent.popMessage();
-		expect(removed).toBe(m2);
-		expect(agent.state.messages).toBe(arr);
-		expect(agent.state.messages).toEqual([m1]);
-	});
-
-	it("clearMessages and reset preserve array/Set identity", () => {
+	it("append/pop/clear/reset mutate the existing messages array and pending Set in place", () => {
 		const agent = new Agent();
 		const msgs = agent.state.messages;
 		const pending = agent.state.pendingToolCalls;
+		const m1 = { role: "user" as const, content: "x", timestamp: 1 };
+		const m2 = { role: "user" as const, content: "y", timestamp: 2 };
 
-		agent.appendMessage({ role: "user", content: "x", timestamp: 1 });
+		agent.appendMessage(m1);
+		agent.appendMessage(m2);
+		expect(agent.popMessage()).toBe(m2);
+		expect(agent.state.messages).toBe(msgs);
+		expect(msgs).toEqual([m1]);
+
 		agent.clearMessages();
 		expect(agent.state.messages).toBe(msgs);
-		expect(agent.state.messages.length).toBe(0);
+		expect(msgs).toHaveLength(0);
 
-		agent.appendMessage({ role: "user", content: "y", timestamp: 2 });
+		agent.appendMessage(m2);
 		agent.reset();
 		expect(agent.state.messages).toBe(msgs);
 		expect(agent.state.pendingToolCalls).toBe(pending);
-		expect(agent.state.messages.length).toBe(0);
-		expect(agent.state.pendingToolCalls.size).toBe(0);
+		expect(msgs).toHaveLength(0);
+		expect(pending.size).toBe(0);
 	});
 
-	it("replaceMessages still snapshots the input (callers may keep mutating their array)", () => {
-		const agent = new Agent();
-		const external = [{ role: "user" as const, content: "x", timestamp: 1 }];
-		agent.replaceMessages(external);
-		external.push({ role: "user", content: "leaked", timestamp: 2 });
-		expect(agent.state.messages.length).toBe(1);
-	});
-
-	it("constructor snapshots caller-owned mutable initial state collections", () => {
+	it("constructor and replaceMessages snapshot caller-owned collections", () => {
 		const messages = [{ role: "user" as const, content: "x", timestamp: 1 }];
 		const pendingToolCalls = new Set(["call-1"]);
 		const agent = new Agent({ initialState: { messages, pendingToolCalls } });
@@ -1762,5 +1345,9 @@ describe("Agent — F3 in-place state mutation", () => {
 		expect(pendingToolCalls.has("call-1")).toBe(true);
 		expect(agent.state.messages).not.toBe(messages);
 		expect(agent.state.pendingToolCalls).not.toBe(pendingToolCalls);
+
+		agent.replaceMessages(messages);
+		messages.push({ role: "user", content: "leaked", timestamp: 3 });
+		expect(agent.state.messages.length).toBe(1);
 	});
 });

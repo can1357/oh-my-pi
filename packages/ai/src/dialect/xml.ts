@@ -1,22 +1,7 @@
-import type { Message, ToolCall } from "../types";
-import { AnthropicInbandScanner } from "./anthropic";
-import { buildArgShapes } from "./coercion";
+import { AnthropicInbandScanner, invokeDialectRenderers } from "./anthropic";
 import { DeepSeekInbandScanner } from "./deepseek";
-import {
-	renderDelimitedThinking,
-	renderInvoke,
-	renderInvokes,
-	renderLegacyTextTranscript,
-	renderToolResponseResults,
-} from "./rendering";
-import type {
-	DialectDefinition,
-	DialectRenderOptions,
-	DialectToolResult,
-	InbandScanEvent,
-	InbandScanner,
-	InbandScannerOptions,
-} from "./types";
+import { renderToolResponseResults } from "./rendering";
+import type { DialectDefinition, InbandScanEvent, InbandScanner, InbandScannerOptions } from "./types";
 import dialectPrompt from "./xml.md" with { type: "text" };
 
 export class XmlInbandScanner implements InbandScanner {
@@ -36,39 +21,11 @@ export class XmlInbandScanner implements InbandScanner {
 	}
 }
 
-function renderToolCall(call: ToolCall, options: DialectRenderOptions = {}): string {
-	return renderInvoke(call, buildArgShapes(options.tools).get(call.name));
-}
-
-function renderAssistantToolCalls(calls: readonly ToolCall[], options: DialectRenderOptions = {}): string {
-	return renderInvokes(calls, options.tools ?? []);
-}
-
-function renderToolResults(results: readonly DialectToolResult[]): string {
-	return renderToolResponseResults(results);
-}
-
-function renderThinking(text: string): string {
-	return renderDelimitedThinking("<thinking>", "</thinking>", text);
-}
-
-function renderTranscript(messages: readonly Message[], options: DialectRenderOptions = {}): string {
-	return renderLegacyTextTranscript(messages, options, {
-		renderThinking,
-		renderCalls: renderAssistantToolCalls,
-		renderResults: renderToolResults,
-	});
-}
-
 const definition: DialectDefinition = {
 	dialect: "xml",
 	prompt: dialectPrompt,
 	createScanner: options => new XmlInbandScanner(options),
-	renderToolCall,
-	renderAssistantToolCalls,
-	renderToolResults,
-	renderThinking,
-	renderTranscript,
+	...invokeDialectRenderers(undefined, renderToolResponseResults),
 };
 
 export default definition;

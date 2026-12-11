@@ -1,43 +1,33 @@
 import { describe, expect, it } from "bun:test";
 import { postmortem } from "@oh-my-pi/pi-utils";
 
-// Regression for #11789: host-owned hard exits (composer double-Ctrl-C,
-// input-controller stuck-teardown) can fire while an extension-load
-// `withHostGuard` window has swapped process.exit/process.reallyExit for stubs
-// that throw ExtensionExitError. `postmortem.exitProcess` must terminate the
-// process through the native primitive even when the exit chain is poisoned by
-// nested guard stubs, instead of re-entering the guard and looping the
-// unhandled-rejection storm.
+// Regression for #11789: host-owned hard exits (composer double-Ctrl-C, input-controller stuck-teardown) can fire while
+// an extension-load `withHostGuard` window has swapped process.exit/process.reallyExit for stubs that throw
+// ExtensionExitError. `postmortem.exitProcess` must terminate through the native primitive even when the exit chain is
+// poisoned by nested guard stubs, instead of re-entering the guard and looping the unhandled-rejection storm.
 
-const NATIVE = postmortem.NATIVE_PROCESS_EXIT;
 const directFlag = "--guard-exit-direct-child";
 const fatalFlag = "--guard-exit-fatal-child";
 
 /**
- * Install a two-level poisoned exit chain: each global becomes
- * `outerStub -> innerStub -> native`. A single unwrap lands on `innerStub`
- * (still a throwing stub); only a full chain walk reaches native.
+ * Makes each exit global `outerStub -> innerStub -> native`: a single unwrap lands on a still-throwing stub; only a
+ * full chain walk reaches native.
  */
 function poisonExitChain(): void {
-	const stub = (message: string) =>
-		((_code?: number) => {
-			const err = new Error(message);
-			err.name = "ExtensionExitError";
-			throw err;
-		}) as (code?: number) => never;
-
-	if (typeof process.reallyExit === "function") {
-		const inner = stub("inner reallyExit stub");
-		Reflect.set(inner, NATIVE, process.reallyExit);
-		const outer = stub("outer reallyExit stub");
-		Reflect.set(outer, NATIVE, inner);
-		process.reallyExit = outer as typeof process.reallyExit;
+	for (const name of ["reallyExit", "exit"] as const) {
+		if (typeof process[name] !== "function") continue;
+		let target: unknown = process[name];
+		for (const level of ["inner", "outer"]) {
+			const stub = () => {
+				const err = new Error(`${level} ${name} stub`);
+				err.name = "ExtensionExitError";
+				throw err;
+			};
+			Reflect.set(stub, postmortem.NATIVE_PROCESS_EXIT, target);
+			target = stub;
+		}
+		Reflect.set(process, name, target);
 	}
-	const innerExit = stub("inner exit stub");
-	Reflect.set(innerExit, NATIVE, process.exit);
-	const outerExit = stub("outer exit stub");
-	Reflect.set(outerExit, NATIVE, innerExit);
-	process.exit = outerExit as typeof process.exit;
 }
 
 if (process.argv.includes(directFlag)) {
@@ -46,19 +36,17 @@ if (process.argv.includes(directFlag)) {
 	postmortem.exitProcess(130);
 	process.stderr.write("REACHED-END\n");
 } else if (process.argv.includes(fatalFlag)) {
-	// Raw guard throw reaching the global fatal handler, whose exitProcess(1) must
-	// terminate cleanly rather than re-throwing into an unhandled-rejection loop.
+	postmortem.installProcessHandlers();
+	// A raw guard throw reaches the global fatal handler, whose exitProcess(1) must terminate rather than re-throw.
 	poisonExitChain();
 	const err = new Error("Module called process.exit(130) during guarded extension/hook loading");
 	err.name = "ExtensionExitError";
 	void Promise.reject(err);
 	await Promise.withResolvers<never>().promise;
-}
-
-if (!process.argv.includes(directFlag) && !process.argv.includes(fatalFlag)) {
+} else {
 	describe("postmortem guard-window exit (#11789)", () => {
-		it("exits with the requested code through a poisoned guard chain", async () => {
-			const child = Bun.spawn([process.execPath, "run", import.meta.path, directFlag], {
+		async function runChild(flag: string) {
+			const child = Bun.spawn([process.execPath, "run", import.meta.path, flag], {
 				stdin: "ignore",
 				stdout: "pipe",
 				stderr: "pipe",
@@ -68,31 +56,23 @@ if (!process.argv.includes(directFlag) && !process.argv.includes(fatalFlag)) {
 				new Response(child.stdout).text(),
 				new Response(child.stderr).text(),
 			]);
-			expect(exitCode).toBe(130);
-			expect(stdout).toBe("");
-			expect(stderr).not.toContain("REACHED-END");
-			expect(stderr).not.toContain("ExtensionExitError");
+			return { exitCode, stdout, stderr };
+		}
+
+		it("exits with the requested code through a poisoned guard chain", async () => {
+			const result = await runChild(directFlag);
+			expect(result.exitCode).toBe(130);
+			expect(result.stdout).toBe("");
+			expect(result.stderr).not.toContain("REACHED-END");
+			expect(result.stderr).not.toContain("ExtensionExitError");
 		});
 
 		it("bounds the fatal path to a single rejection instead of an ExtensionExitError storm", async () => {
-			// The fix guarantees a bounded exit; an unfixed exitProcess re-throws and
-			// loops, in which case the child never exits and bun's per-test timeout
-			// surfaces the regression. No wall-clock watchdog is needed here.
-			const child = Bun.spawn([process.execPath, "run", import.meta.path, fatalFlag], {
-				stdin: "ignore",
-				stdout: "pipe",
-				stderr: "pipe",
-			});
-			try {
-				const [exitCode, stderr] = await Promise.all([child.exited, new Response(child.stderr).text()]);
-				const rejections = stderr.split("[Unhandled Rejection]").length - 1;
-				expect(exitCode).toBe(1);
-				expect(rejections).toBe(1);
-				expect(stderr).toContain("ExtensionExitError");
-			} finally {
-				child.kill();
-				await child.exited;
-			}
+			// An unfixed exitProcess re-throws and loops; the child never exits and bun's per-test timeout surfaces it.
+			const result = await runChild(fatalFlag);
+			expect(result.exitCode).toBe(1);
+			expect(result.stderr.split("[Unhandled Rejection]")).toHaveLength(2);
+			expect(result.stderr).toContain("ExtensionExitError");
 		});
 	});
 }

@@ -1,6 +1,48 @@
 // Model-lineage compat for "xai"; regenerated from the frozen census using class taxonomy selectors.
 
 class "xai" {
+	// Grok's reasoning-effort dial is lineage, not a host contract: api.x.ai
+	// answers 400 to an effort field on every reasoning Grok except grok-3-mini,
+	// 4.3 through 4.7 and the multi-agent SKUs, which serve low/medium/high
+	// (4.6, 4.7 and multi-agent add xhigh). Every host relaying Grok, a custom
+	// gateway included, inherits it.
+	family "grok" {
+		reasoning-effort-map {
+			minimal "low"
+			xhigh "high"
+			max "high"
+		}
+		omit-reasoning-effort #true
+		supports-reasoning-effort #false
+		// Revisions also match vendor spellings such as `grok-4-3`.
+		revision ">=4.3 <4.20" {
+			omit-reasoning-effort #false
+			supports-reasoning-effort #true
+		}
+		// `grok-latest` follows the current flagship, which takes the dial.
+		// Globs lead with `*` to match vendor-prefixed ids (`x-ai/grok-3-mini`).
+		models "*grok-3-mini*" "*grok-4.20-multi-agent*" "*grok-latest" {
+			omit-reasoning-effort #false
+			supports-reasoning-effort #true
+		}
+		// 4.6, 4.7 and multi-agent serve xhigh natively.
+		revision ">=4.6 <4.20" {
+			reasoning-effort-map {
+				minimal "low"
+			}
+		}
+		models "*grok-4.20-multi-agent*" {
+			reasoning-effort-map {
+				minimal "low"
+			}
+		}
+		// residue: dial-less rows the revision range admits (reasoning-suffixed
+		// SKUs, grok-build, grok-code-fast, composer).
+		models "*reasoning" "*grok-build*" "*grok-code-fast*" "*composer*" {
+			omit-reasoning-effort #true
+			supports-reasoning-effort #false
+		}
+	}
 	// SuperGrok serves the >200K prompt tier at 2x the row's live list price
 	// on both the API and OAuth surfaces; the multiplier form tracks
 	// stencil.so price updates. Zero-cost subscription rows carry no tier.
@@ -10,6 +52,24 @@ class "xai" {
 				input-threshold 200000
 				input-threshold-inclusive #true
 				multiplier 2.0
+			}
+		}
+	}
+	// stencil.so prices the grok-4.20 `-beta-latest` aliases at the retired
+	// 4.5-generation card ($2 input / $6 output) instead of the 4.20-0309
+	// generation they resolve to; docs.x.ai/developers/pricing lists every 0309
+	// variant at $1.25 input / $0.20 cached / $2.50 output below 200K prompt
+	// tokens. The `grok-4.20-multi-agent-0309` entry is SuperGrok's id for the
+	// paid `grok-4.20-multi-agent-beta-latest` row its pricing peer mirrors, so
+	// both surfaces carry the same card (#18404).
+	on "xai" "xai-oauth" {
+		models "grok-4.20-beta-latest-reasoning" "grok-4.20-beta-latest-non-reasoning" \
+			"grok-4.20-multi-agent-beta-latest" "grok-4.20-multi-agent-0309" {
+			cost-patch {
+				input 1.25
+				output 2.5
+				cache-read 0.2
+				cache-write 0
 			}
 		}
 	}
@@ -34,14 +94,33 @@ class "xai" {
 			}
 		}
 	}
-	on "xai-oauth" {
-		family "grok" {
-			revision ">=0.1 <4.3" {
-				supports-reasoning-effort #false
+	// Grok bills 32px patches plus ~30–40 tokens per image, resizing past
+	// 2,401 patches at every detail level; the 1.017 multiplier carries the
+	// per-image tokens at full size (small images bill slightly more).
+	// verified: billing matched this rule on Grok 4.6, 4.7 and 4.20.
+	family "grok" {
+		revision ">=4.6 <=4.20" {
+			image-tokenization {
+				regime "openai-patch"
+				verified #true
+				multiplier 1.017
+				auto "original"
+				low {
+					max-edge 65535
+					patch-budget 2401
+				}
+				high {
+					max-edge 65535
+					patch-budget 2401
+				}
+				original {
+					max-edge 65535
+					patch-budget 2401
+				}
 			}
 		}
 	}
-	thinking-loop-guard "xai"
+	thinking-loop-guard "semantic"
 }
 
 // Same-provider swap targets for hosted search and image generation.

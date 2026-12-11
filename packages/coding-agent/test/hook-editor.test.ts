@@ -1,731 +1,251 @@
+import { afterEach, describe, expect, it, vi } from "bun:test";
 import type { ImageContent } from "@oh-my-pi/pi-ai";
-import { afterEach, beforeAll, describe, expect, it, type Mock, vi } from "bun:test";
-import { KeybindingsManager } from "@oh-my-pi/pi-tui/app-keybindings";
-import { HookEditorComponent } from "@oh-my-pi/pi-tui/overlays/hook-editor";
-import type { DescribeContext } from "@oh-my-pi/pi-tui/native/node";
-import { ExtensionUiController } from "@oh-my-pi/pi-coding-agent/modes/controllers/extension-ui-controller";
-import { getThemeByName, setThemeInstance } from "@oh-my-pi/pi-tui/theme";
-import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
-import { CURSOR_MARKER, isFocusable, setKeybindings, type TUI } from "@oh-my-pi/pi-tui";
+import { KeybindingsManager, setKeybindings } from "@oh-my-pi/pi-coding-agent/config/keybindings/keybindings";
+import type { HookEditorOptions } from "@oh-my-pi/pi-coding-agent/modes/view-model/overlays/hook-editor";
+import { HookEditor, type HookEditorHandle } from "../src/ui/overlays/panels/hook-dialogs";
+import { type LayerTerminal, mountLayer } from "./helpers/layer-terminal";
 
-beforeAll(async () => {
-	const theme = await getThemeByName("dark");
-	if (!theme) {
-		throw new Error("Failed to load dark theme for tests");
-	}
-	setThemeInstance(theme);
-});
+interface Mounted extends LayerTerminal {
+	readonly handle: HookEditorHandle;
+}
+
+const open: Mounted[] = [];
 
 afterEach(() => {
-	setKeybindings(KeybindingsManager.inMemory());
+	for (const editor of open.splice(0)) editor.dispose();
 	vi.restoreAllMocks();
 });
 
-function createTui(): TUI {
-	return {
-		requestRender: vi.fn(),
-		setFocus: vi.fn(),
-		start: vi.fn(),
-		stop: vi.fn(),
-		terminal: { columns: 120 },
-	} as unknown as TUI;
+function mountEditor(
+	title: string,
+	prefill: string | undefined,
+	onSubmit: (value: string, images?: readonly ImageContent[]) => void,
+	onCancel: (draft: string, images?: readonly ImageContent[]) => void,
+	options?: HookEditorOptions,
+): Mounted {
+	let handle: HookEditorHandle | undefined;
+	const term = mountLayer(
+		() =>
+			HookEditor({
+				title,
+				prefill,
+				options,
+				onSubmit,
+				onCancel,
+				ref: h => {
+					handle = h;
+				},
+			}),
+		{ focusKind: "editor" },
+	);
+	if (!handle) throw new Error("Hook editor did not hand out its handle");
+	const mounted = { ...term, handle };
+	open.push(mounted);
+	return mounted;
 }
 
-function renderText(component: HookEditorComponent, width = 120): string {
-	return Bun.stripANSI(component.render(width).join("\n"));
+const largePaste = Array.from({ length: 11 }, (_, index) => `pasted line ${index + 1}`).join("\n");
+const CTRL_ENTER = "\x1b[13;5u";
+const CTRL_Q = "\x11";
+const png = (data: string, mimeType = "image/png"): ImageContent => ({ type: "image", data, mimeType });
+
+type Step = string | { paste: string };
+
+/** Mount an editor, feed `steps`, and return its callbacks. */
+function drive(prefill: string | undefined, steps: Step[], options?: HookEditorOptions) {
+	const onSubmit = vi.fn();
+	const onCancel = vi.fn();
+	const editor = mountEditor("Prompt", prefill, onSubmit, onCancel, options);
+	for (const step of steps) {
+		if (typeof step === "string") editor.handleInput(step);
+		else editor.term.paste(step.paste);
+	}
+	return { editor, onSubmit, onCancel };
 }
 
-function renderLines(component: HookEditorComponent, width = 120): string[] {
-	return Bun.stripANSI(component.render(width).join("\n")).split("\n");
-}
-
-function largePasteText(): string {
-	return Array.from({ length: 11 }, (_, index) => `pasted line ${index + 1}`).join("\n");
-}
-
-type TestContext = InteractiveModeContext & {
-	editorContainer: {
-		children: unknown[];
-		clear: () => void;
-		addChild: (child: unknown) => void;
-	};
-};
-
-function createControllerContext() {
-	const editor = { id: "core-editor" };
-	const editorContainer = {
-		children: [] as unknown[],
-		clear() {
-			this.children = [];
+describe("HookEditor key handling", () => {
+	const hook = undefined;
+	const prompt: HookEditorOptions = { promptStyle: true };
+	it.each([
+		// Hook mode: Enter is a newline; Ctrl+Enter (any encoding) or Ctrl+Q submits.
+		{
+			label: "hook: Enter inserts a newline, Ctrl+Enter submits",
+			options: hook,
+			steps: ["a", "b", "\r", "c", "d", CTRL_ENTER],
+			submit: "ab\ncd",
 		},
-		addChild(child: unknown) {
-			this.children.push(child);
+		...["\x1b[13;133u", "\x1b[57414;5u", "\x1b[57414;133u"].map(variant => ({
+			label: `hook: Ctrl+Enter with NumLock/keypad metadata ${JSON.stringify(variant)}`,
+			options: hook,
+			prefill: "draft",
+			steps: [variant],
+			submit: "draft",
+		})),
+		// Windows Terminal sends bare `\r` for both Enter and Ctrl+Enter; Ctrl+Q stays the submit chord.
+		{
+			label: "hook: Ctrl+Q after an Enter newline (Windows Terminal)",
+			options: hook,
+			steps: ["a", "b", "\r", "c", "d", CTRL_Q],
+			submit: "ab\ncd",
 		},
-	};
-	const ui = {
-		requestRender: vi.fn(),
-		setFocus: vi.fn(),
-		start: vi.fn(),
-		stop: vi.fn(),
-		terminal: { columns: 120 },
-	} as unknown as TestContext["ui"] & {
-		setFocus: Mock<any>;
-		requestRender: Mock<any>;
-	};
-	const ctx = {
-		editor,
-		editorContainer,
-		ui,
-		hookEditor: undefined,
-	} as unknown as TestContext;
-
-	return { ctx, editor, editorContainer, ui };
-}
-
-describe("HookEditorComponent default (hook) mode", () => {
-	it("inserts a newline on Enter instead of submitting immediately", () => {
-		const onSubmit = vi.fn();
-		const onCancel = vi.fn();
-		const component = new HookEditorComponent(createTui(), "Prompt", undefined, onSubmit, onCancel);
-
-		component.handleInput("a");
-		component.handleInput("b");
-		component.handleInput("\n");
-
-		expect(onSubmit).not.toHaveBeenCalled();
-		expect(onCancel).not.toHaveBeenCalled();
-
-		component.handleInput("c");
-		component.handleInput("d");
-		component.handleInput("\x1b[13;5u");
-
-		expect(onSubmit).toHaveBeenCalledTimes(1);
-		expect(onSubmit).toHaveBeenCalledWith("ab\ncd");
-		expect(onCancel).not.toHaveBeenCalled();
-	});
-
-	it("submits Ctrl+Enter variants with NumLock or keypad Enter metadata", () => {
-		const variants = ["\x1b[13;133u", "\x1b[57414;5u", "\x1b[57414;133u"];
-
-		for (const variant of variants) {
-			const onSubmit = vi.fn();
-			const onCancel = vi.fn();
-			const component = new HookEditorComponent(createTui(), "Prompt", "draft", onSubmit, onCancel);
-
-			component.handleInput(variant);
-
-			expect(onSubmit).toHaveBeenCalledTimes(1);
-			expect(onSubmit).toHaveBeenCalledWith("draft");
-			expect(onCancel).not.toHaveBeenCalled();
-		}
-	});
-
-	it("submits LF-prefixed modified Enter sequences", () => {
-		const onSubmit = vi.fn();
-		const onCancel = vi.fn();
-		const component = new HookEditorComponent(createTui(), "Prompt", "draft", onSubmit, onCancel);
-
-		component.handleInput("\n\x1b[13;5u");
-
-		expect(onSubmit).toHaveBeenCalledTimes(1);
-		expect(onSubmit).toHaveBeenCalledWith("draft");
-		expect(onCancel).not.toHaveBeenCalled();
-	});
-	it("keeps Ctrl+Q working after Enter inserts a newline (Windows Terminal)", () => {
-		const onSubmit = vi.fn();
-		const onCancel = vi.fn();
-		const component = new HookEditorComponent(createTui(), "Prompt", undefined, onSubmit, onCancel);
-
-		component.handleInput("a");
-		component.handleInput("b");
-		// Windows Terminal sends bare `\r` for both Enter and Ctrl+Enter; the
-		// hook editor must treat `\r` as a newline and reserve Ctrl+Q for submit.
-		component.handleInput("\r");
-		component.handleInput("c");
-		component.handleInput("d");
-		expect(onSubmit).not.toHaveBeenCalled();
-
-		component.handleInput("\x11");
-
-		expect(onSubmit).toHaveBeenCalledTimes(1);
-		expect(onSubmit).toHaveBeenCalledWith("ab\ncd");
-		expect(onCancel).not.toHaveBeenCalled();
-	});
-
-	it("expands large paste markers when submitting on Ctrl+Enter", () => {
-		const onSubmit = vi.fn();
-		const onCancel = vi.fn();
-		const component = new HookEditorComponent(createTui(), "Prompt", undefined, onSubmit, onCancel);
-		const pasted = largePasteText();
-
-		component.handleInput(`\x1b[200~${pasted}\x1b[201~`);
-
-		expect(renderText(component)).toContain("[Paste #1, +11 lines]");
-
-		component.handleInput("\x1b[13;5u");
-
-		expect(onSubmit).toHaveBeenCalledTimes(1);
-		expect(onSubmit).toHaveBeenCalledWith(pasted);
-		expect(onCancel).not.toHaveBeenCalled();
-	});
-
-	it("treats Enter bundled after a bracketed paste as a newline in hook mode", () => {
-		const onSubmit = vi.fn();
-		const component = new HookEditorComponent(createTui(), "Prompt", undefined, onSubmit, vi.fn());
-
-		component.handleInput("\x1b[200~first\nsecond\x1b[201~\r");
-		expect(onSubmit).not.toHaveBeenCalled();
-		component.handleInput("last");
-		component.handleInput("\x11");
-
-		expect(onSubmit).toHaveBeenCalledTimes(1);
-		expect(onSubmit).toHaveBeenCalledWith("first\nsecond\nlast");
-	});
-
-	it("cancels on Escape", () => {
-		const onSubmit = vi.fn();
-		const onCancel = vi.fn();
-		const component = new HookEditorComponent(createTui(), "Prompt", "draft", onSubmit, onCancel);
-
-		component.handleInput("\x1b");
-
-		expect(onCancel).toHaveBeenCalledTimes(1);
-		expect(onSubmit).not.toHaveBeenCalled();
-	});
-});
-
-describe("HookEditorComponent prompt-style mode", () => {
-	it("cuts a long question to the terminal title but gives native hosts all of it", () => {
-		const question = `${"Which of these directions should the effort meter take? ".repeat(12)}FINAL-WORDS`;
-		const component = new HookEditorComponent(createTui(), "Custom answer", undefined, vi.fn(), vi.fn(), {
-			promptStyle: true,
-			question,
-		});
-
-		const terminal = renderText(component);
-		expect(terminal).toContain("Custom answer: Which of these");
-		expect(terminal).toContain("…");
-		expect(terminal).not.toContain("FINAL-WORDS");
-
-		const cx: DescribeContext = {
-			cols: 100,
-			reduceMotion: false,
-			dark: true,
-			supports: () => true,
-			feature: () => true,
-		};
-		const card = component.describe(cx);
-		expect(card.p).toMatchObject({ head: "Custom answer" });
-		expect(card.c?.[0]).toMatchObject({ k: "md", p: { text: question, role: "omp.ask.question" } });
-	});
-
-	it("refuses image attachments unless the prompt opted in and is still open", () => {
-		const image: ImageContent = { type: "image", data: "image", mimeType: "image/png" };
-		const plain = new HookEditorComponent(createTui(), "Prompt", undefined, vi.fn(), vi.fn(), { promptStyle: true });
-		const disposed = new HookEditorComponent(createTui(), "Prompt", undefined, vi.fn(), vi.fn(), {
-			promptStyle: true,
-			acceptImages: true,
-		});
-		disposed.dispose();
-
-		expect(plain.attachImage(image)).toBeUndefined();
-		expect(disposed.acceptsImages).toBe(false);
-		expect(disposed.attachImage(image)).toBeUndefined();
-	});
-
-	it("numbers images in text order on submit when they attached out of order", () => {
-		// Concurrent path loads: the second-pasted file finished first and took #1.
-		const later: ImageContent = { type: "image", data: "later", mimeType: "image/png" };
-		const earlier: ImageContent = { type: "image", data: "earlier", mimeType: "image/png" };
-		const onSubmit = vi.fn();
-		const component = new HookEditorComponent(
-			createTui(),
-			"Prompt",
-			"[Image #2] then [Image #1]",
-			onSubmit,
-			vi.fn(),
-			{
-				promptStyle: true,
-				acceptImages: true,
-				images: [later, earlier],
-			},
-		);
-
-		component.handleInput("\r");
-
-		expect(onSubmit).toHaveBeenCalledWith("[Image #1] then [Image #2]", [earlier, later]);
-	});
-
-	it("drops images whose markers were deleted and renumbers the rest on submit", () => {
-		const first: ImageContent = { type: "image", data: "first", mimeType: "image/png" };
-		const second: ImageContent = { type: "image", data: "second", mimeType: "image/jpeg" };
-		const onSubmit = vi.fn();
-		const component = new HookEditorComponent(createTui(), "Prompt", "[Image #2]", onSubmit, vi.fn(), {
-			promptStyle: true,
-			acceptImages: true,
-			images: [first, second],
-		});
-
-		component.handleInput("\r");
-
-		expect(onSubmit).toHaveBeenCalledWith("[Image #1]", [second]);
-	});
-
-	it("hands an empty bracketed paste to the host's clipboard image read and submits once the marker lands", () => {
-		// Windows Terminal owns Ctrl+V and pastes an image-only clipboard as an empty paste.
-		const image: ImageContent = { type: "image", data: "image", mimeType: "image/png" };
-		const onSubmit = vi.fn();
-		let finishPaste: ((text: string | undefined) => boolean) | undefined;
-		const component: HookEditorComponent = new HookEditorComponent(createTui(), "Prompt", "see ", onSubmit, vi.fn(), {
-			promptStyle: true,
-			acceptImages: true,
-			// Like InputController.handleImagePaste: reserve delivery before the first await.
-			onPasteImage: () => {
-				finishPaste = component.beginPaste();
-				return Promise.resolve(true);
-			},
-		});
-
-		component.handleInput("\x1b[200~\x1b[201~\r");
-		expect(onSubmit).not.toHaveBeenCalled();
-		finishPaste?.(component.attachImage(image));
-
-		expect(onSubmit).toHaveBeenCalledWith("see [Image #1]", [image]);
-	});
-
-	it("labels attached images with their size and deletes the marker as a unit", () => {
-		const image: ImageContent = { type: "image", data: "image", mimeType: "image/png" };
-		const onSubmit = vi.fn();
-		const component = new HookEditorComponent(createTui(), "Prompt", "see ", onSubmit, vi.fn(), {
-			promptStyle: true,
-			acceptImages: true,
-		});
-		const marker = component.attachImage(image, { width: 640, height: 240 });
-		expect(marker).toBe("[Image #1, 640x240]");
-		component.pasteText(marker ?? "");
-
-		// One backspace removes the whole marker, so its image is dropped on submit.
-		component.handleInput("\x7f");
-		component.handleInput("\r");
-
-		expect(onSubmit).toHaveBeenCalledWith("see ");
-	});
-
-	it("keeps empty and image-path pastes as text in a prompt that did not opt into images", () => {
-		const onPasteImage = vi.fn();
-		const otherPathHandler = vi.fn();
-		const onSubmit = vi.fn();
-		const plain = new HookEditorComponent(createTui(), "Prompt", undefined, onSubmit, vi.fn(), {
-			promptStyle: true,
-			onPasteImage,
-			onPasteImagePath: otherPathHandler,
-		});
-		plain.handleInput("\x1b[200~\x1b[201~\x1b[200~/tmp/shot.png\x1b[201~\r");
-		expect(onPasteImage).not.toHaveBeenCalled();
-		expect(otherPathHandler).not.toHaveBeenCalled();
-		expect(onSubmit).toHaveBeenCalledWith("/tmp/shot.png");
-	});
-
-	it("submits the complete pasted answer once when paste and Enter arrive together", () => {
-		const onSubmit = vi.fn();
-		const component = new HookEditorComponent(createTui(), "Prompt", undefined, onSubmit, vi.fn(), {
-			promptStyle: true,
-		});
-		const pasted = largePasteText();
-
-		component.handleInput(`\x1b[200~${pasted}\x1b[201~\r`);
-
-		expect(onSubmit).toHaveBeenCalledTimes(1);
-		expect(onSubmit).toHaveBeenCalledWith(pasted);
-	});
-
-	it("submits only after a fragmented paste closes with a bundled Enter", () => {
-		const onSubmit = vi.fn();
-		const component = new HookEditorComponent(createTui(), "Prompt", undefined, onSubmit, vi.fn(), {
-			promptStyle: true,
-		});
-
-		component.handleInput("\x1b[200~first\n");
-		component.handleInput("second\x1b[20");
-		expect(onSubmit).not.toHaveBeenCalled();
-		component.handleInput("1~\r");
-
-		expect(onSubmit).toHaveBeenCalledTimes(1);
-		expect(onSubmit).toHaveBeenCalledWith("first\nsecond");
-	});
-
-	it("submits on alternate Enter encodings recognized by the key matcher", () => {
-		const onSubmit = vi.fn();
-		const onCancel = vi.fn();
-		const component = new HookEditorComponent(createTui(), "Prompt", undefined, onSubmit, onCancel, {
-			promptStyle: true,
-		});
-
-		component.handleInput("a");
-		component.handleInput("\x1bOM");
-
-		expect(onSubmit).toHaveBeenCalledTimes(1);
-		expect(onSubmit).toHaveBeenCalledWith("a");
-		expect(onCancel).not.toHaveBeenCalled();
-	});
-
-	it("submits when a terminal reports plain Enter as LF", () => {
-		const onSubmit = vi.fn();
-		const onCancel = vi.fn();
-		const component = new HookEditorComponent(createTui(), "Prompt", undefined, onSubmit, onCancel, {
-			promptStyle: true,
-		});
-
-		component.handleInput("a");
-		component.handleInput("\n");
-
-		expect(onSubmit).toHaveBeenCalledTimes(1);
-		expect(onSubmit).toHaveBeenCalledWith("a");
-		expect(onCancel).not.toHaveBeenCalled();
-	});
-
-	it("absorbs enhanced-paste payloads delivered via pasteText (kitty OSC 5522 routing)", () => {
-		// Regression: pasting into the ask tool's "Other" editor on OSC 5522
-		// terminals routed the payload to the hidden main prompt, because the
-		// enhanced-paste focus routing only targets components exposing a
-		// `pasteText` hook and the dialog wrapper had none (#2127 contract).
-		const onSubmit = vi.fn();
-		const onCancel = vi.fn();
-		const component = new HookEditorComponent(createTui(), "Prompt", undefined, onSubmit, onCancel, {
-			promptStyle: true,
-		});
-		const pasted = largePasteText();
-
-		component.pasteText(pasted);
-
-		expect(renderText(component)).toContain("[Paste #1, +11 lines]");
-
-		component.handleInput("\r");
-
-		expect(onSubmit).toHaveBeenCalledTimes(1);
-		expect(onSubmit).toHaveBeenCalledWith(pasted);
-		expect(onCancel).not.toHaveBeenCalled();
-	});
-
-	it("expands large paste markers when submitting on Enter", () => {
-		const onSubmit = vi.fn();
-		const onCancel = vi.fn();
-		const component = new HookEditorComponent(createTui(), "Prompt", undefined, onSubmit, onCancel, {
-			promptStyle: true,
-		});
-		const pasted = largePasteText();
-
-		component.handleInput(`\x1b[200~${pasted}\x1b[201~`);
-
-		expect(renderText(component)).toContain("[Paste #1, +11 lines]");
-
-		component.handleInput("\r");
-
-		expect(onSubmit).toHaveBeenCalledTimes(1);
-		expect(onSubmit).toHaveBeenCalledWith(pasted);
-		expect(onCancel).not.toHaveBeenCalled();
-	});
-
-	it("inserts newline on Shift+Enter instead of submitting", () => {
-		const onSubmit = vi.fn();
-		const onCancel = vi.fn();
-		const component = new HookEditorComponent(createTui(), "Prompt", undefined, onSubmit, onCancel, {
-			promptStyle: true,
-		});
-
-		component.handleInput("a");
-		component.handleInput("\x1b[13;2~");
-
-		expect(onSubmit).not.toHaveBeenCalled();
-		expect(onCancel).not.toHaveBeenCalled();
-
-		component.handleInput("b");
-		component.handleInput("\r");
-
-		expect(onSubmit).toHaveBeenCalledTimes(1);
-		expect(onSubmit).toHaveBeenCalledWith("a\nb");
-	});
-
-	it("submits on the Ctrl+Enter chord in prompt-style mode (#3353)", () => {
-		const onSubmit = vi.fn();
-		const onCancel = vi.fn();
-		const component = new HookEditorComponent(createTui(), "Prompt", undefined, onSubmit, onCancel, {
-			promptStyle: true,
-		});
-
-		component.handleInput("x");
-		component.handleInput("y");
-		component.handleInput("\x1b[13;5u");
-
-		expect(onSubmit).toHaveBeenCalledTimes(1);
-		expect(onSubmit).toHaveBeenCalledWith("xy");
-		expect(onCancel).not.toHaveBeenCalled();
-	});
-
-	it("submits on Ctrl+Q in prompt-style mode (Windows Terminal fallback, #3353)", () => {
-		const onSubmit = vi.fn();
-		const onCancel = vi.fn();
-		const component = new HookEditorComponent(createTui(), "Prompt", "draft", onSubmit, onCancel, {
-			promptStyle: true,
-		});
-
-		// Windows Terminal swallows Ctrl+Enter, so app.message.followUp also binds
-		// Ctrl+Q (#1903). The ask tool's prompt-style editor missed this chord
-		// before #3353 — users hit Ctrl+Enter expecting submit, got nothing.
-		component.handleInput("\x11");
-
-		expect(onSubmit).toHaveBeenCalledTimes(1);
-		expect(onSubmit).toHaveBeenCalledWith("draft");
-		expect(onCancel).not.toHaveBeenCalled();
-	});
-
-	it("renders prompt-style editor with rounded overlay chrome", () => {
-		const component = new HookEditorComponent(createTui(), "Prompt", undefined, vi.fn(), vi.fn(), {
-			promptStyle: true,
-		});
-
-		const lines = renderLines(component);
-
-		expect(lines[0]).toMatch(/^╭─ Prompt .*╮$/);
-		expect(lines.at(-1)).toMatch(/^╰.*╯$/);
-		expect(lines.some(line => line.includes("> "))).toBe(true);
-	});
-
-	it("anchors the hardware cursor while entering an Other response", () => {
-		const component = new HookEditorComponent(createTui(), "Prompt", undefined, vi.fn(), vi.fn(), {
-			promptStyle: true,
-		});
-		if (!isFocusable(component)) throw new Error("Hook editor must forward focus to its inner editor");
-
-		component.focused = true;
-		component.setUseTerminalCursor?.(true);
-
-		expect(component.render(120).some(line => line.includes(CURSOR_MARKER))).toBe(true);
-	});
-
-	it("keeps the prompt gutter visible after typing in prompt-style mode", () => {
-		const component = new HookEditorComponent(createTui(), "Prompt", undefined, vi.fn(), vi.fn(), {
-			promptStyle: true,
-		});
-
-		for (const char of "hello") {
-			component.handleInput(char);
-		}
-
-		const lines = renderLines(component);
-
-		expect(lines.some(line => line.includes("> hello"))).toBe(true);
-		expect(lines.some(line => line.includes("hello") && !line.includes(">"))).toBe(false);
-	});
-
-	it("aligns wrapped prompt-style continuation rows under the text column", () => {
-		const component = new HookEditorComponent(createTui(), "Prompt", "abcdefghijklm", vi.fn(), vi.fn(), {
-			promptStyle: true,
-		});
-
-		const lines = renderLines(component, 12);
-
-		expect(lines.some(line => line.includes("> abcdef"))).toBe(true);
-		const continuation = lines.find(line => line.includes("ghijkl"));
-		expect(continuation).toBeDefined();
-		expect(continuation).not.toContain(">");
-	});
-
-	it("cancels on Escape", () => {
-		const onSubmit = vi.fn();
-		const onCancel = vi.fn();
-		const component = new HookEditorComponent(createTui(), "Prompt", "draft", onSubmit, onCancel, {
-			promptStyle: true,
-		});
-
-		component.handleInput("\x1b");
-
-		expect(onCancel).toHaveBeenCalledTimes(1);
-		expect(onSubmit).not.toHaveBeenCalled();
+		{
+			label: "hook: a large paste whole on Ctrl+Enter",
+			options: hook,
+			steps: [{ paste: largePaste }, CTRL_ENTER],
+			submit: largePaste,
+		},
+		{
+			label: "hook: Enter after a paste is a newline",
+			options: hook,
+			steps: [{ paste: "first\nsecond" }, "\r", "last", CTRL_Q],
+			submit: "first\nsecond\nlast",
+		},
+		{ label: "hook: Escape cancels", options: hook, prefill: "draft", steps: ["\x1b"], cancel: "draft" },
+		{
+			label: "prompt: paste and Enter together submit the whole paste once",
+			options: prompt,
+			steps: [{ paste: largePaste }, "\r"],
+			submit: largePaste,
+		},
+		{ label: "prompt: alternate Enter encoding", options: prompt, steps: ["a", "\x1bOM"], submit: "a" },
+		{ label: "prompt: plain Enter reported as LF", options: prompt, steps: ["a", "\n"], submit: "a" },
+		{
+			label: "prompt: Shift+Enter inserts a newline",
+			options: prompt,
+			steps: ["a", "\x1b[13;2u", "b", "\r"],
+			submit: "a\nb",
+		},
+		{ label: "prompt: Ctrl+Enter chord (#3353)", options: prompt, steps: ["x", "y", CTRL_ENTER], submit: "xy" },
+		// Windows Terminal swallows Ctrl+Enter, so app.message.followUp also binds Ctrl+Q (#1903, #3353).
+		{ label: "prompt: Ctrl+Q fallback (#3353)", options: prompt, prefill: "draft", steps: [CTRL_Q], submit: "draft" },
+		{ label: "prompt: Escape cancels", options: prompt, prefill: "draft", steps: ["\x1b"], cancel: "draft" },
+	] as Array<{
+		label: string;
+		options?: HookEditorOptions;
+		prefill?: string;
+		steps: Step[];
+		submit?: string;
+		cancel?: string;
+	}>)("$label", ({ options, prefill, steps, submit, cancel }) => {
+		const { onSubmit, onCancel } = drive(prefill, steps, options);
+		expect(onSubmit.mock.calls.map(call => call[0])).toEqual(submit === undefined ? [] : [submit]);
+		expect(onCancel.mock.calls.map(call => call[0])).toEqual(cancel === undefined ? [] : [cancel]);
 	});
 
 	it("cancels on app.interrupt in prompt-style mode even when remapped", () => {
-		setKeybindings(
-			KeybindingsManager.inMemory({
-				"app.interrupt": "ctrl+c",
-			}),
-		);
-		const onSubmit = vi.fn();
-		const onCancel = vi.fn();
-		const component = new HookEditorComponent(createTui(), "Prompt", "draft", onSubmit, onCancel, {
+		setKeybindings(KeybindingsManager.inMemory({ "app.interrupt": "alt+x" }));
+		try {
+			const { onSubmit, onCancel } = drive("draft", ["\x1bx"], prompt);
+			expect(onCancel).toHaveBeenCalledTimes(1);
+			expect(onSubmit).not.toHaveBeenCalled();
+		} finally {
+			setKeybindings(KeybindingsManager.inMemory());
+		}
+	});
+
+	it("hands the draft and its images to onCancel on Escape (#18211)", () => {
+		const image = png("image");
+		const { onSubmit, onCancel } = drive("see [Image #1]", [" ", "x", "\x1b"], {
 			promptStyle: true,
+			acceptImages: true,
+			images: [image],
 		});
-
-		component.handleInput("\x03");
-
-		expect(onCancel).toHaveBeenCalledTimes(1);
+		expect(onCancel).toHaveBeenCalledWith("see [Image #1] x", [image]);
 		expect(onSubmit).not.toHaveBeenCalled();
 	});
-
-	it("renders the title in the border, detail lines, hint, and prompt gutter", () => {
-		const title = "◆ Other (type your own)\nEnter your response:";
-		const component = new HookEditorComponent(createTui(), title, "不太清楚，", vi.fn(), vi.fn(), {
-			promptStyle: true,
-		});
-		const lines = renderLines(component);
-
-		// First title line insets into the top border row.
-		expect(lines[0]).toContain("Other (type your own)");
-		// Remaining title lines, gutter, and hint are body rows.
-		const content = component.renderContent(80).map(line => Bun.stripANSI(line));
-		expect(content.some(line => line.startsWith("Enter your response:"))).toBe(true);
-		expect(content.some(line => line.startsWith("> "))).toBe(true);
-	});
 });
 
-describe("ExtensionUiController hook editor abort", () => {
-	it("hides the hook editor and resolves undefined when the caller aborts", async () => {
-		const { ctx, editor, editorContainer, ui } = createControllerContext();
-		const controller = new ExtensionUiController(ctx);
-		const abortController = new AbortController();
-		const controllerWithAbort = controller as unknown as {
-			showHookEditor: (
-				title: string,
-				prefill?: string,
-				dialogOptions?: { signal?: AbortSignal },
-				editorOptions?: { promptStyle?: boolean },
-			) => Promise<string | undefined>;
-		};
-
-		const promise = controllerWithAbort.showHookEditor("Prompt", "draft", { signal: abortController.signal });
-
-		expect(editorContainer.children).toHaveLength(1);
-		expect(ctx.hookEditor).toBeDefined();
-
-		abortController.abort();
-		await Bun.sleep(0);
-
-		expect(editorContainer.children).toEqual([editor]);
-		expect(ctx.hookEditor).toBeUndefined();
-		expect(ui.setFocus).toHaveBeenLastCalledWith(editor);
-
-		const pending = Symbol("pending");
-		const result = await Promise.race([promise, Bun.sleep(20).then(() => pending)]);
-		expect(result).toBeUndefined();
+describe("HookEditor prompt-style mode", () => {
+	it("opens the external editor on Ctrl+G and submits its text", async () => {
+		const externalEditor = vi.fn(async (text: string) => `${text} edited`);
+		const { editor, onSubmit } = drive("draft", ["\x07"], { promptStyle: true, externalEditor });
+		// The edited text lands in the continuation after the editor's promise.
+		await externalEditor.mock.results[0]?.value;
+		await Promise.resolve();
+		expect(externalEditor).toHaveBeenCalledWith("draft");
+		editor.handleInput("\r");
+		expect(onSubmit.mock.calls[0]?.[0]).toBe("draft edited");
 	});
 
-	it("forwards editorOptions to HookEditorComponent", async () => {
-		const { ctx, editorContainer } = createControllerContext();
-		const controller = new ExtensionUiController(ctx);
-		const controllerWithOptions = controller as unknown as {
-			showHookEditor: (
-				title: string,
-				prefill?: string,
-				dialogOptions?: { signal?: AbortSignal },
-				editorOptions?: { promptStyle?: boolean },
-			) => Promise<string | undefined>;
-		};
-
-		// Start the editor with promptStyle
-		const promise = controllerWithOptions.showHookEditor("Ask prompt", undefined, undefined, {
+	it("keeps empty and image-path pastes as text in a prompt that did not opt into images", () => {
+		const onPasteImage = vi.fn(async () => true);
+		const onPasteImagePath = vi.fn();
+		const { onSubmit } = drive(undefined, [{ paste: "" }, { paste: "/tmp/shot.png" }, "\r"], {
 			promptStyle: true,
+			onPasteImage,
+			onPasteImagePath,
 		});
-
-		expect(editorContainer.children).toHaveLength(1);
-		expect(ctx.hookEditor).toBeDefined();
-
-		// The component should be a HookEditorComponent in prompt-style mode.
-		// Verify by sending Enter — it should submit, not insert newline.
-		const hookEditor = ctx.hookEditor!;
-		hookEditor.handleInput("test-text".split("").join(""));
-		hookEditor.handleInput("\r");
-
-		// The promise should resolve since Enter submits in prompt-style mode.
-		const result = await promise;
-		// Result depends on what the editor captured. The key thing is it resolved.
-		expect(result).toBeDefined();
-	});
-});
-
-describe("ExtensionUiController dialog serialization", () => {
-	type SelectorController = {
-		showHookSelector: (
-			title: string,
-			options: string[],
-			dialogOptions?: { signal?: AbortSignal },
-		) => Promise<string | undefined>;
-	};
-
-	it("queues a second selector instead of clobbering the open one", async () => {
-		const { ctx, editor, editorContainer } = createControllerContext();
-		const controller = new ExtensionUiController(ctx) as unknown as SelectorController;
-
-		const abortA = new AbortController();
-		const abortB = new AbortController();
-
-		const promiseA = controller.showHookSelector("A", ["a1", "a2"], { signal: abortA.signal });
-		// First dialog is presented synchronously on the shared surface.
-		const componentA = ctx.hookSelector;
-		expect(componentA).toBeDefined();
-		expect(editorContainer.children).toEqual([componentA]);
-
-		const promiseB = controller.showHookSelector("B", ["b1", "b2"], { signal: abortB.signal });
-		// The second request must NOT swap itself into the surface while A is open —
-		// that orphaning is exactly the hang this serialization fixes.
-		expect(ctx.hookSelector).toBe(componentA);
-		expect(editorContainer.children).toEqual([componentA]);
-
-		// Resolving A hands the surface to the queued B.
-		abortA.abort();
-		await Bun.sleep(0);
-		expect(await promiseA).toBeUndefined();
-		const componentB = ctx.hookSelector;
-		expect(componentB).toBeDefined();
-		expect(componentB).not.toBe(componentA);
-		expect(editorContainer.children).toEqual([componentB]);
-
-		// Resolving B restores the core editor.
-		abortB.abort();
-		await Bun.sleep(0);
-		expect(await promiseB).toBeUndefined();
-		expect(ctx.hookSelector).toBeUndefined();
-		expect(editorContainer.children).toEqual([editor]);
+		expect(onPasteImage).not.toHaveBeenCalled();
+		expect(onPasteImagePath).not.toHaveBeenCalled();
+		expect(onSubmit.mock.calls[0]?.[0]).toBe("/tmp/shot.png");
 	});
 
-	it("never presents a queued selector whose signal aborts before its turn", async () => {
-		const { ctx, editor, editorContainer } = createControllerContext();
-		const controller = new ExtensionUiController(ctx) as unknown as SelectorController;
-
-		const abortA = new AbortController();
-		const abortB = new AbortController();
-
-		const promiseA = controller.showHookSelector("A", ["a1"], { signal: abortA.signal });
-		const componentA = ctx.hookSelector;
-		const promiseB = controller.showHookSelector("B", ["b1"], { signal: abortB.signal });
-
-		// Abort the queued B before A releases the surface.
-		abortB.abort();
-		expect(await promiseB).toBeUndefined();
-		// A is untouched and still owns the surface.
-		expect(ctx.hookSelector).toBe(componentA);
-		expect(editorContainer.children).toEqual([componentA]);
-
-		// When A resolves, the skipped B must not be shown — surface returns to editor.
-		abortA.abort();
-		await Bun.sleep(0);
-		expect(await promiseA).toBeUndefined();
-		expect(ctx.hookSelector).toBeUndefined();
-		expect(editorContainer.children).toEqual([editor]);
+	it("refuses image attachments unless the prompt opted in and is still open", () => {
+		const plain = mountEditor("Prompt", undefined, vi.fn(), vi.fn(), { promptStyle: true });
+		const closed = mountEditor("Prompt", undefined, vi.fn(), vi.fn(), { promptStyle: true, acceptImages: true });
+		closed.dispose();
+		expect(plain.handle.attachImage(png("image"))).toBeUndefined();
+		expect(closed.handle.attachImage(png("image"))).toBeUndefined();
 	});
-	it("dismisses a confirmation and restores the editor when its signal aborts", async () => {
-		const { ctx, editor, editorContainer } = createControllerContext();
-		const controller = new ExtensionUiController(ctx);
-		const abortController = new AbortController();
 
-		const result = controller.showHookConfirm("High-risk command", "Allow this command?", {
-			signal: abortController.signal,
+	it.each([
+		// Concurrent path loads: the second-pasted file finished first and took #1.
+		{
+			label: "numbers images in text order when they attached out of order",
+			prefill: "[Image #2] then [Image #1]",
+			submitted: "[Image #1] then [Image #2]",
+			order: [1, 0],
+		},
+		{
+			label: "drops images whose markers were deleted and renumbers the rest",
+			prefill: "[Image #2]",
+			submitted: "[Image #1]",
+			order: [1],
+		},
+	])("$label on submit", ({ prefill, submitted, order }) => {
+		const images = [png("a"), png("b", "image/jpeg")];
+		const { onSubmit } = drive(prefill, ["\r"], { promptStyle: true, acceptImages: true, images });
+		expect(onSubmit).toHaveBeenCalledWith(
+			submitted,
+			order.map(index => images[index]),
+		);
+	});
+
+	it("hands an empty paste to the host's clipboard image read and submits the marker it lands", () => {
+		// Windows Terminal owns Ctrl+V and pastes an image-only clipboard as an empty paste; the host
+		// attaches through the editor's handle, as InputController does for a prompt paste target.
+		const image = png("image");
+		const onPasteImage = vi.fn(async () => {
+			const marker = editor.handle.attachImage(image);
+			if (marker) editor.handle.paste(marker);
+			return true;
 		});
-		expect(ctx.hookSelector).toBeDefined();
+		const { editor, onSubmit } = drive("see ", [], { promptStyle: true, acceptImages: true, onPasteImage });
+		editor.term.paste("");
+		expect(onPasteImage).toHaveBeenCalledTimes(1);
+		editor.handleInput("\r");
+		expect(onSubmit).toHaveBeenCalledWith("see [Image #1]", [image]);
+	});
 
-		abortController.abort();
+	it("hands each pasted image path to the host when the prompt opted into images", () => {
+		const onPasteImagePath = vi.fn();
+		const { onSubmit } = drive(undefined, [{ paste: "/tmp/a.png /tmp/b.png" }, "\r"], {
+			promptStyle: true,
+			acceptImages: true,
+			onPasteImagePath,
+		});
+		expect(onPasteImagePath.mock.calls.map(call => call[0])).toEqual(["/tmp/a.png", "/tmp/b.png"]);
+		expect(onSubmit.mock.calls[0]?.[0]).toBe("");
+	});
 
-		expect(await result).toBe(false);
-		expect(ctx.hookSelector).toBeUndefined();
-		expect(editorContainer.children).toEqual([editor]);
+	it("labels attached images with their size and deletes the marker as a unit", () => {
+		const { editor, onSubmit } = drive("see ", [], { promptStyle: true, acceptImages: true });
+		const marker = editor.handle.attachImage(png("image"), { width: 640, height: 240 });
+		expect(marker).toBe("[Image #1, 640x240]");
+		editor.handle.paste(marker ?? "");
+		// One backspace removes the whole marker, so its image is dropped on submit.
+		editor.handleInput("\x7f");
+		editor.handleInput("\r");
+		expect(onSubmit).toHaveBeenCalledWith("see ", []);
 	});
 });

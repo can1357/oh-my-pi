@@ -24,7 +24,7 @@
  * (sections follow `TAB_GROUPS`), and `config/all-settings.ts` imports every domain in that order.
  */
 import { logger, parseFlag } from "@oh-my-pi/pi-utils";
-import type { AnyUiMetadata, SubmenuOption, UiBase } from "@oh-my-pi/pi-tui/overlays/settings-defs";
+import type { AnyUiMetadata, SubmenuOption, UiBase } from "./settings-defs";
 import type { SettingProvenance, Settings } from "./settings";
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -56,8 +56,10 @@ export interface UiString extends UiBase {
 }
 
 export interface UiArray extends UiBase {
-	/** Membership choices. Without options, an array setting has no UI representation (config-file only). */
+	/** Membership choices. Without options or a JSON editor, the array stays config-file only. */
 	options?: ReadonlyArray<SubmenuOption>;
+	/** Opt in to free-form JSON editing instead of a membership picker. */
+	editor?: "json";
 	/** Selection order is meaningful; the editor renders positions and supports reordering. */
 	ordered?: boolean;
 }
@@ -96,9 +98,10 @@ interface DefinitionBase {
 	/**
 	 * Array entries may be objects scoping values to working-directory prefixes
 	 * (`{ path(s)/pathPrefix(es), values | items | <valuesKey> }`, see `config/settings.ts`);
-	 * `valuesKey` names the domain-specific alias for the values list (e.g. `models`).
+	 * `valuesKey` names the domain-specific alias for the values list (e.g. `models`, `patterns`),
+	 * and `itemType` selects whether unscoped/nested entries are strings (default) or rule objects.
 	 */
-	pathScoped?: { valuesKey: string };
+	pathScoped?: { valuesKey: string; itemType?: "string" | "object" };
 	/**
 	 * Protocol hosts (RPC/ACP embedders) that start from this setting's default rather than the local
 	 * user's interactive preference: at startup the default is pinned as a runtime override unless
@@ -106,10 +109,22 @@ interface DefinitionBase {
 	 */
 	protocolDefault?: readonly ProtocolHost[];
 	/**
+	 * The prepaint frame (`modes/startup-composer.ts`) draws this setting from the last launch's
+	 * startup cache before settings load, so a `--config` / `PI_CONFIG_FILES` overlay configuring it
+	 * skips that frame (`overlaysKeepPrepaint`). Declare it only in `modes/settings.ts`: the CLI loads
+	 * that module alone to find these.
+	 */
+	prepaint?: true;
+	/**
 	 * Rejects a malformed configured value with a descriptive error. Runs on every load/reload and
 	 * before every write, so a typo fails loudly instead of silently reading as the default.
 	 */
 	validate?: (raw: unknown) => void;
+	/**
+	 * Rejects malformed raw layer structures (e.g. non-array scoped containers) before
+	 * {@link configuredValue} flattens path-scoped entries on file load/reload.
+	 */
+	validateRaw?: (raw: unknown) => void;
 	/**
 	 * Canonicalizes a value on its way in — text parsed by {@link Setting.parse} and every
 	 * `set`/`override` — e.g. flooring request limits. May throw like `validate`.
@@ -146,10 +161,22 @@ export interface EnumDefinition<T extends readonly string[] = readonly string[]>
 	ui?: UiEnum<T>;
 }
 
+export type ArrayMergeStrategy = "replace" | "prepend" | "append";
+
 export interface ArrayDefinition<T = unknown> extends DefinitionBase {
 	type: "array";
 	default: readonly T[];
 	env?: SettingEnv<readonly T[]>;
+	/**
+	 * How higher-precedence config layers (`project`, `--config` overlay) combine with lower
+	 * layers (`global`):
+	 *  - `"replace"` (default): a configured array replaces lower layers wholesale.
+	 *  - `"prepend"`: higher-layer entries are placed before lower-layer entries.
+	 *  - `"append"`: higher-layer entries are placed after lower-layer entries.
+	 *
+	 * Runtime overrides (`Setting.override`) still replace the effective list wholesale.
+	 */
+	merge?: ArrayMergeStrategy;
 	/**
 	 * Closed vocabulary for the entries (`label` names one entry in messages, e.g. "status line
 	 * segment"). Writes naming an unknown entry are rejected; configured values that already contain
@@ -327,8 +354,9 @@ export abstract class Derived<T> {
 
 /**
  * Deep equality of setting values that, unlike `Bun.deepEquals`, also compares the key order of
- * plain objects: record order carries precedence (`edit.modelVariants` takes the first match), so a
- * reorder is a change. Values other than plain objects and arrays compare with `Bun.deepEquals`.
+ * plain objects: record order breaks ties between equal-length model patterns (`edit.modelVariants`,
+ * `systemPromptTemplates`), so a reorder is a change. Values other than plain objects and arrays
+ * compare with `Bun.deepEquals`.
  */
 export function settingValuesEqual(a: unknown, b: unknown): boolean {
 	if (Object.is(a, b)) return true;
@@ -393,6 +421,37 @@ class MappedValue<S, T> extends Derived<T> {
 	}
 }
 
+class OperatorValue<T> extends Derived<T> {
+	readonly #source: Derived<T>;
+
+	constructor(source: Derived<T>) {
+		super();
+		this.#source = source;
+	}
+
+	get sources(): readonly AnySetting[] {
+		return this.#source.sources;
+	}
+
+	inputs(settings: Settings): readonly unknown[] {
+		return [this.#source.get(settings.grantAuthority())];
+	}
+
+	compute(inputs: readonly unknown[]): T {
+		return inputs[0] as T;
+	}
+}
+
+/**
+ * `source` as the operator configured it ({@link Settings.grantAuthority}: global, `--config` and
+ * runtime layers, never a project layer), for settings a repository must not control because the
+ * agent can write its settings files. Listeners and effects fire when the merged value changes, so
+ * pair it with a settings-panel condition that hides the row while a project layer supplies it.
+ */
+export function operatorValue<T>(source: Derived<T>): Derived<T> {
+	return new OperatorValue(source);
+}
+
 /** Value types of a record of derivations. */
 export type DerivedValues<R extends Record<string, Derived<unknown>>> = {
 	[K in keyof R]: R[K] extends Derived<infer V> ? V : never;
@@ -449,8 +508,9 @@ export function combine<R extends Record<string, Derived<unknown>>, T>(
 }
 
 /**
- * Handle for one registered setting. Reads resolve, in precedence order: the definition's
- * environment variable, runtime override, `--config` overlay, project, global, then the default.
+ * Handle for one registered setting. Reads resolve, in precedence order: runtime override (CLI
+ * flags, session-only writes, SDK overrides), the definition's environment variable, `--config`
+ * overlay, project, global, then the default.
  */
 export class Setting<T, Id extends string = string> extends Derived<T> {
 	readonly id: Id;
@@ -522,11 +582,15 @@ export class Setting<T, Id extends string = string> extends Derived<T> {
 		return this.#envParsed;
 	}
 
-	/** Env value that currently takes effect in `scope`: a fallback env yields to a configured layer. */
+	/**
+	 * Env value that currently takes effect in `scope`: a runtime override (a CLI flag, a session-only
+	 * write) outranks it, and a fallback env also yields to every configured layer.
+	 */
 	#effectiveEnv(scope: ScopeLike): T | undefined {
 		const value = this.envValue();
-		if (value === undefined || !this.envFallback) return value;
+		if (value === undefined) return undefined;
 		const settings = settingsOf(scope);
+		if (!this.envFallback) return settings.hasRuntimeOverride(this) ? undefined : value;
 		if (this.envFallback === true) return settings.isConfigured(this) ? undefined : value;
 		const configured = settings.rawValue(this);
 		return configured === undefined || (typeof configured === "string" && configured.trim() === "")
@@ -668,6 +732,15 @@ export class Setting<T, Id extends string = string> extends Derived<T> {
 			const expected = this.enumValues ? `one of ${this.enumValues.join(", ")}` : `a ${this.definition.type}`;
 			throw new Error(`Invalid value for ${this.id}: ${Bun.inspect(value)} (expected ${expected})`);
 		}
+	}
+
+	/**
+	 * Registry plumbing run by `Settings` on every load/reload for the merged, not yet path-scope-resolved value.
+	 *
+	 * @throws Error when `raw` fails `validateRaw`.
+	 */
+	checkRaw(raw: unknown): void {
+		this.definition.validateRaw?.(raw);
 	}
 
 	/**
@@ -861,21 +934,65 @@ export function inheritWarnings(target: Settings, source: Settings): void {
 // ═══════════════════════════════════════════════════════════════════════════
 
 interface EffectEntry {
-	/** Subscribes the effect to `settings`, applying the current value right away; returns the unsubscribe. */
-	bind(settings: Settings): () => void;
-	/** Applies the value `defaults` yields when the process last applied a different one (test reset). */
+	bind(settings: Settings): void;
+	unbind(): void;
 	reset(defaults: Settings): void;
 }
 
-interface EffectBinding {
-	settings: Settings;
-	stops: Map<EffectEntry, () => void>;
+const neverApplied = Symbol("unapplied setting effect");
+
+class SettingEffect<T> implements EffectEntry {
+	readonly #value: Derived<T>;
+	readonly #apply: (next: T) => void | Promise<void>;
+	#applied: T | typeof neverApplied = neverApplied;
+	#stop?: () => void;
+
+	constructor(value: Derived<T>, apply: (next: T) => void | Promise<void>) {
+		this.#value = value;
+		this.#apply = apply;
+	}
+
+	bind(settings: Settings): void {
+		// Registration during another effect's apply binds immediately. The outer loop
+		// may visit that new entry too, but must not subscribe or apply it twice.
+		if (this.#stop) return;
+		let current = this.#value.get(settings);
+		this.#stop = settings.onEffectiveChange(this.#value.sources, () => {
+			const next = this.#value.get(settings);
+			if (settingValuesEqual(next, current)) return;
+			current = next;
+			this.#run(next);
+		});
+		this.#run(current);
+	}
+
+	unbind(): void {
+		this.#stop?.();
+		this.#stop = undefined;
+	}
+
+	reset(defaults: Settings): void {
+		if (this.#applied === neverApplied) return;
+		const next = this.#value.get(defaults);
+		if (!settingValuesEqual(next, this.#applied)) this.#run(next);
+	}
+
+	#run(next: T): void {
+		this.#applied = next;
+		try {
+			const apply = this.#apply;
+			const result = apply(next);
+			if (result instanceof Promise) result.catch(error => reportListenerError(this.#value.sources, error));
+		} catch (error) {
+			reportListenerError(this.#value.sources, error);
+		}
+	}
 }
 
 const effects = new Set<EffectEntry>();
 /** Outstanding {@link bindEffects} holds, oldest first; the last one drives effects. */
 const effectHolds: { settings: Settings }[] = [];
-let effectBinding: EffectBinding | undefined;
+let effectBinding: Settings | undefined;
 
 /**
  * Declares a process-wide side effect of a setting (theme, credential redaction, request limits…).
@@ -887,40 +1004,12 @@ let effectBinding: EffectBinding | undefined;
  * (module-level declarations never call it; test-scoped effects do).
  */
 export function effect<T>(value: Derived<T>, apply: (value: T) => void | Promise<void>): () => void {
-	let applied: { value: T } | undefined;
-	const run = (next: T) => {
-		applied = { value: next };
-		try {
-			const result = apply(next);
-			if (result instanceof Promise) result.catch(error => reportListenerError(value.sources, error));
-		} catch (error) {
-			reportListenerError(value.sources, error);
-		}
-	};
-	const entry: EffectEntry = {
-		bind: settings => {
-			let current = value.get(settings);
-			const unsubscribe = settings.onEffectiveChange(value.sources, () => {
-				const next = value.get(settings);
-				if (settingValuesEqual(next, current)) return;
-				current = next;
-				run(next);
-			});
-			run(current);
-			return unsubscribe;
-		},
-		reset: defaults => {
-			if (!applied) return;
-			const next = value.get(defaults);
-			if (!settingValuesEqual(next, applied.value)) run(next);
-		},
-	};
+	const entry = new SettingEffect(value, apply);
 	effects.add(entry);
-	effectBinding?.stops.set(entry, entry.bind(effectBinding.settings));
+	if (effectBinding) entry.bind(effectBinding);
 	return () => {
 		effects.delete(entry);
-		effectBinding?.stops.get(entry)?.();
-		effectBinding?.stops.delete(entry);
+		entry.unbind();
 	};
 }
 
@@ -946,26 +1035,25 @@ export function bindEffects(settings: Settings): () => void {
 /** Points effects at the newest hold's instance, re-subscribing only when that instance changed. */
 function syncEffectBinding(): void {
 	const settings = effectHolds.at(-1)?.settings;
-	if (effectBinding?.settings === settings) return;
+	if (effectBinding === settings) return;
 	stopEffectBinding();
 	if (!settings) return;
-	const binding: EffectBinding = { settings, stops: new Map() };
-	effectBinding = binding;
-	// An effect declared while binding binds itself (see `effect`); the guard skips it here.
+	effectBinding = settings;
 	for (const entry of effects) {
-		if (!binding.stops.has(entry)) binding.stops.set(entry, entry.bind(settings));
+		if (effectBinding !== settings) break; // An effect bound another instance during its apply.
+		entry.bind(settings);
 	}
 }
 
 function stopEffectBinding(): void {
-	const binding = effectBinding;
+	if (!effectBinding) return;
 	effectBinding = undefined;
-	for (const stop of binding?.stops.values() ?? []) stop();
+	for (const entry of effects) entry.unbind();
 }
 
 /** Instance currently driving effects, if any. */
 export function effectsSettings(): Settings | undefined {
-	return effectBinding?.settings;
+	return effectBinding;
 }
 
 /** Drops every {@link bindEffects} hold, so no instance drives effects (test teardown). */

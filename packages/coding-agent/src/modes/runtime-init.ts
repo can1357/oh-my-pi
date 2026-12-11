@@ -6,10 +6,12 @@
  * behavior, and UI context differ between callers — those stay as
  * caller-supplied hooks.
  */
+import { toError } from "@oh-my-pi/pi-utils";
 import { runExtensionCompact, runExtensionSetModel } from "../extensibility/extensions/compact-handler";
 import { getSessionSlashCommands } from "../extensibility/extensions/get-commands-handler";
 import type { ExtensionError, ExtensionMode, ExtensionUIContext } from "../extensibility/extensions/types";
 import type { AgentSession } from "../session/agent-session";
+import { computeSessionContextBreakdownWithSavings } from "../session/context-usage-runtime";
 import { USER_INTERRUPT_LABEL } from "../session/messages";
 
 /** Action name for an extension-originated send failure. */
@@ -101,7 +103,7 @@ export async function initializeExtensions(session: AgentSession, options: Initi
 					}
 				}
 				sendTask.catch(e => {
-					reportSendError("extension_send", e instanceof Error ? e : new Error(String(e)));
+					reportSendError("extension_send", toError(e));
 				});
 			},
 			sendUserMessage: (content, sendOptions) => {
@@ -113,8 +115,9 @@ export async function initializeExtensions(session: AgentSession, options: Initi
 					markAgentInvokingMessage?.();
 				}
 				sendTask.catch(e => {
-					reportSendError("extension_send_user", e instanceof Error ? e : new Error(String(e)));
+					reportSendError("extension_send_user", toError(e));
 				});
+				return sendTask;
 			},
 			appendEntry: (customType, data) => {
 				session.sessionManager.appendCustomEntry(customType, data);
@@ -146,6 +149,9 @@ export async function initializeExtensions(session: AgentSession, options: Initi
 			shutdown,
 			getContextUsage: () => session.getContextUsage(),
 			getSystemPrompt: () => session.systemPrompt,
+			getSkills: () => session.skills,
+			setSkillHidden: (name, hidden) => session.setSkillHidden(name, hidden),
+			getContextBreakdown: () => computeSessionContextBreakdownWithSavings(session),
 			runEphemeralTurn: args => session.runEphemeralTurn(args),
 			compact: instructionsOrOptions => runExtensionCompact(session, instructionsOrOptions),
 		},

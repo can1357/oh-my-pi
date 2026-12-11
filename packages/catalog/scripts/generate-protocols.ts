@@ -31,6 +31,8 @@ const DEVIN_MESSAGES = [
 	"exa.chat_pb.ChatToolDefinition",
 	"exa.codeium_common_pb.ClientModelConfig",
 	"exa.codeium_common_pb.CompletionConfiguration",
+	"exa.seat_management_pb.ExchangePKCEAuthorizationCodeRequest",
+	"exa.seat_management_pb.ExchangePKCEAuthorizationCodeResponse",
 	"exa.api_server_pb.GetChatMessageRequest",
 	"exa.api_server_pb.GetChatMessageResponse",
 	"exa.api_server_pb.GetCliModelConfigsRequest",
@@ -59,6 +61,8 @@ const DEVIN_ENUMS = [
 async function collectCursorMessages(): Promise<string[]> {
 	const symbols = new Set<string>();
 	const importPattern = /import(?:\s+type)?\s*\{([^}]*)\}\s*from\s*["']([^"']+)["'];/g;
+	const namespacePattern = /import(?:\s+type)?\s+\*\s+as\s+([\w$]+)\s+from\s*["']([^"']+)["'];/g;
+	const addSymbol = (symbol: string) => symbols.add(symbol.endsWith("Schema") ? symbol.slice(0, -6) : symbol);
 	const sourceFiles = await collectTypeScriptFiles(CURSOR_CONSUMER_DIRS);
 
 	for (const sourceFile of sourceFiles) {
@@ -72,7 +76,14 @@ async function collectCursorMessages(): Promise<string[]> {
 					.replace(/^type\s+/, "")
 					.replace(/\s+as\s+.+$/, "");
 				if (!symbol) continue;
-				symbols.add(symbol.endsWith("Schema") ? symbol.slice(0, -6) : symbol);
+				addSymbol(symbol);
+			}
+		}
+		for (const [, namespace, modulePath] of source.matchAll(namespacePattern)) {
+			if (!modulePath.endsWith("cursor-proto")) continue;
+			const alias = namespace.replaceAll("$", "\\$");
+			for (const [, member] of source.matchAll(new RegExp(`(?<![\\w$.])${alias}\\.([\\w$]+)`, "g"))) {
+				addSymbol(member);
 			}
 		}
 	}

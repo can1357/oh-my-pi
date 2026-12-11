@@ -36,7 +36,8 @@
  * listing the packages that failed or were blocked.
  *
  * Intended for CI. Mutates `package.json` in place — if you run this
- * locally, expect a dirty working tree and `git restore` after.
+ * locally, expect a dirty working tree and `git restore` after. Publishing
+ * needs `OMP_NPM_NODE` (see `npmCommand`).
  */
 
 import * as fs from "node:fs/promises";
@@ -53,7 +54,7 @@ export interface PublishPackage {
 	preBuild?: readonly (readonly string[])[];
 	/** Extra entries to splice into `files`. */
 	extraFiles?: readonly string[];
-	/** Extra tsgo invocations beyond `tsconfig.publish.json`. */
+	/** Extra compiler invocations beyond `tsconfig.publish.json`. */
 	extraTypeConfigs?: readonly string[];
 	/**
 	 * Also emit transpiled JS to `dist/js` (via `tsconfig.publish.js.json`)
@@ -91,13 +92,12 @@ interface PackageManifest {
 const repoRoot = path.join(import.meta.dir, "..");
 const isDryRun = process.argv.includes("--dry-run");
 const MIT_LICENSE = "LICENSE";
-const THIRD_PARTY_NOTICES = "THIRD-PARTY-NOTICES.txt";
 
 /** Selects the legal payload contract for a publishable first-party package. */
-export function legalPayloadFiles(license: string | undefined): string[] {
+function legalPayloadFiles(license: string | undefined): string[] {
 	switch (license) {
 		case "MIT":
-			return [MIT_LICENSE, THIRD_PARTY_NOTICES];
+			return [MIT_LICENSE];
 		default:
 			throw new Error(`Unsupported package license: ${license ?? "<missing>"}`);
 	}
@@ -105,10 +105,10 @@ export function legalPayloadFiles(license: string | undefined): string[] {
 
 /**
  * Materialize the legal payload beside a package manifest before packing.
- * Package-local license/notice files win; missing files fall back to the
+ * Package-local license files win; missing files fall back to the
  * repository payload so generated and source packages follow one contract.
  */
-export async function stageLegalPayloads(
+async function stageLegalPayloads(
 	pkgDir: string,
 	license: string | undefined,
 	write: boolean,
@@ -145,7 +145,7 @@ const nativeLeafTag = nativeLeafTagFromArgs(process.argv.slice(2));
  * Choose npm's dist-tag from a package manifest version. Unknown prereleases
  * are rejected rather than accidentally publishing them on the stable channel.
  */
-export function npmDistTag(version: string): string {
+function npmDistTag(version: string): string {
 	if (/^\d+\.\d+\.\d+-canary\./.test(version)) return "canary";
 	if (/^\d+\.\d+\.\d+-/.test(version)) {
 		throw new Error(`Unsupported prerelease version for npm publish: ${version}`);
@@ -237,7 +237,7 @@ function rewriteExports(exports: JsonValue, publishJs: boolean): JsonValue {
 }
 
 /** Compute (and optionally write) the published manifest for a package. */
-export async function rewriteManifest(pkg: PublishPackage, write: boolean): Promise<PackageManifest> {
+async function rewriteManifest(pkg: PublishPackage, write: boolean): Promise<PackageManifest> {
 	const manifestPath = path.join(repoRoot, pkg.dir, "package.json");
 	const manifest = (await Bun.file(manifestPath).json()) as PackageManifest;
 	if (pkg.publishBin) manifest.bin = { ...pkg.publishBin };
@@ -268,12 +268,12 @@ async function preparePackage(pkg: PublishPackage): Promise<PackageManifest> {
 	for (const argv of pkg.preBuild ?? []) {
 		await $`${argv}`.cwd(pkgDir);
 	}
-	await $`bun x tsgo -p tsconfig.publish.json`.cwd(pkgDir);
+	await $`bun x tsc -p tsconfig.publish.json`.cwd(pkgDir);
 	for (const cfg of pkg.extraTypeConfigs ?? []) {
-		await $`bun x tsgo -p ${cfg}`.cwd(pkgDir);
+		await $`bun x tsc -p ${cfg}`.cwd(pkgDir);
 	}
 	if (pkg.publishJs) {
-		await $`bun x tsgo -p tsconfig.publish.js.json`.cwd(pkgDir);
+		await $`bun x tsc -p tsconfig.publish.js.json`.cwd(pkgDir);
 	}
 	const sourceManifest = (await Bun.file(path.join(pkgDir, "package.json")).json()) as PackageManifest;
 	await stageLegalPayloads(pkgDir, sourceManifest.license, !isDryRun);
@@ -331,12 +331,17 @@ export async function prepareNativeCorePackage(pkgDir: string, write: boolean): 
 		"native/version-sentinel.d.ts",
 		"native/loader-state.js",
 		"native/loader-state.d.ts",
+		"native/file-poll.js",
+		"native/file-poll.d.ts",
 		"native/path.js",
 		"native/path.d.ts",
+		"native/sqlite-locks.js",
+		"native/sqlite-locks.d.ts",
 		"native/vcs.js",
 		"native/vcs.d.ts",
 		"native/embedded-addon.js",
 		"README.md",
+		"THIRD-PARTY-NOTICES.txt",
 		...legalFiles,
 	];
 	if (write) await Bun.write(manifestPath, `${JSON.stringify(manifest, null, "\t")}\n`);
@@ -385,7 +390,7 @@ export type PublishLog = (line: string) => void;
 /** Runs `fn` exclusively among callers sharing `key`; unkeyed callers never wait. */
 export type KeyedMutex = <T>(key: string | undefined, fn: () => Promise<T>) => Promise<T>;
 
-export function createKeyedMutex(): KeyedMutex {
+function createKeyedMutex(): KeyedMutex {
 	const tails = new Map<string, Promise<void>>();
 	return async (key, fn) => {
 		if (key === undefined) return fn();
@@ -409,6 +414,23 @@ interface PublishTarget {
 	packLock?: string;
 	/** Workspace packages this one depends on; it publishes only after they did. */
 	dependsOn?: readonly string[];
+}
+
+/**
+ * npm's command line, run under the Node.js binary named by `OMP_NPM_NODE`.
+ * A package script started with `bun run` finds Bun's `node` shim first on
+ * PATH (bunfig `run.bun`), and npm under Bun ran out of memory building the
+ * publish body of the 141 MB linux-x64 leaf (v19.4.0). CI exports
+ * setup-node's binary before `bun run` shadows it.
+ *
+ * @throws when `OMP_NPM_NODE` is unset or npm is not on PATH.
+ */
+function npmCommand(): string[] {
+	const node = Bun.env.OMP_NPM_NODE;
+	if (!node) throw new Error("OMP_NPM_NODE is unset; point it at the Node.js binary npm must run under");
+	const npm = Bun.which("npm");
+	if (!npm) throw new Error("npm is not on PATH");
+	return [node, npm];
 }
 
 /**
@@ -459,15 +481,16 @@ function publishTargetJob(target: PublishTarget, packLocks: KeyedMutex): Publish
 			if (!packed) throw new Error(`${name} was not packed`);
 			try {
 				const tag = npmDistTag(packed.version);
+				const npm = npmCommand();
 				// Preflight the exact packed version so reruns skip deterministically.
 				// Fail open on lookup errors; only a confirmed published version may skip publishing.
-				const preflight = await $`npm view ${`${packed.name}@${packed.version}`} version`.quiet().nothrow();
+				const preflight = await $`${npm} view ${`${packed.name}@${packed.version}`} version`.quiet().nothrow();
 				if (preflight.exitCode === 0 && preflight.stdout.toString().trim()) {
 					log(`Skipping ${packed.name} (version already published)`);
 					return;
 				}
 				log(`Publishing ${packed.name}…`);
-				const result = await $`npm publish ${packed.path} --access public --tag ${tag}`.quiet().nothrow();
+				const result = await $`${npm} publish ${packed.path} --access public --tag ${tag}`.quiet().nothrow();
 				const output = `${result.stdout.toString()}${result.stderr.toString()}`.trim();
 				if (output) log(output);
 				if (result.exitCode !== 0) {
@@ -497,7 +520,7 @@ export function isVersionAlreadyPublished(output: string): boolean {
 	);
 }
 
-export interface PublishJob {
+interface PublishJob {
 	name: string;
 	/** Names of jobs that must publish successfully first; unknown names are ignored. */
 	dependsOn?: readonly string[];
@@ -553,7 +576,7 @@ function assertAcyclic(jobs: readonly PublishJob[]): void {
  * order does not need to be topological. Each job's output is buffered and
  * written as one block when it settles. Returns failed job names in input order.
  */
-export async function runPublishJobs(
+async function runPublishJobs(
 	jobs: readonly PublishJob[],
 	concurrency: number,
 	write: (block: string) => void = block => process.stdout.write(block),

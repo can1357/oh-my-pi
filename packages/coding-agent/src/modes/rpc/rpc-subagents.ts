@@ -1,10 +1,10 @@
 import * as fs from "node:fs/promises";
 import { isEnoent } from "@oh-my-pi/pi-utils";
 import { type AgentRef, AgentRegistry } from "../../registry/agent-registry";
-import type { AgentSession } from "../../session/agent-session";
+import type { AgentSessionHandle } from "../../session/agent-session-handle";
 import type { FileEntry, SessionMessageEntry } from "../../session/session-entries";
 import { parseSessionEntries } from "../../session/session-loader";
-import { type AgentProgress } from "@oh-my-pi/pi-tui/tools/task";
+import { type AgentProgress } from "../../task/task-details";
 import {
 	type SubagentEventPayload,
 	type SubagentLifecyclePayload,
@@ -281,7 +281,7 @@ export class RpcSubagentRegistry {
 /** A running subagent from this session's roster, bound to its live registry ref. */
 export interface RpcOwnedSubagent {
 	ref: AgentRef;
-	session: AgentSession;
+	session: AgentSessionHandle;
 }
 
 /**
@@ -300,13 +300,24 @@ export function resolveOwnedLiveSubagent(
 	subagentRegistry: Pick<RpcSubagentRegistry, "getSubagents">,
 	subagentId: string,
 ): RpcOwnedSubagent | undefined {
+	const ref = resolveOwnedRunningSubagent(subagentRegistry, subagentId);
+	return ref?.session ? { ref, session: ref.session } : undefined;
+}
+
+/**
+ * {@link resolveOwnedLiveSubagent}, also accepting a running agent an extension runs elsewhere, which has no local
+ * session and is reached through its job and bus receiver instead. A local spawn still opening its session is not
+ * accepted.
+ */
+export function resolveOwnedRunningSubagent(
+	subagentRegistry: Pick<RpcSubagentRegistry, "getSubagents">,
+	subagentId: string,
+): AgentRef | undefined {
 	const snapshot = subagentRegistry.getSubagents().find(candidate => candidate.id === subagentId);
 	// Progress can briefly report a terminal status before the terminal
 	// lifecycle frame prunes the snapshot; treat that as not running.
 	if ((snapshot?.status !== "running" && snapshot?.status !== "pending") || !snapshot.sessionFile) return undefined;
 	const ref = AgentRegistry.global().get(subagentId);
-	if (ref?.kind !== "sub" || ref.status !== "running" || !ref.session || ref.sessionFile !== snapshot.sessionFile) {
-		return undefined;
-	}
-	return { ref, session: ref.session };
+	if (ref?.kind !== "sub" || ref.status !== "running" || ref.sessionFile !== snapshot.sessionFile) return undefined;
+	return ref.session || ref.runsElsewhere ? ref : undefined;
 }

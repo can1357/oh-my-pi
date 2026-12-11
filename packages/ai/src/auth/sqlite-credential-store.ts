@@ -9,16 +9,27 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { authPolicyFor } from "@oh-my-pi/pi-catalog/compat/auth";
 import { parseAlibabaTokenPlanCredential } from "@oh-my-pi/pi-catalog/wire/alibaba-token-plan";
-import { parseCloudflareAiGatewayCredential } from "@oh-my-pi/pi-catalog/wire/cloudflare-ai-gateway";
+import { parseCloudflareCredential } from "@oh-my-pi/pi-catalog/wire/cloudflare";
+import { parseOtariCredential } from "@oh-my-pi/pi-catalog/wire/otari";
 import {
 	getAgentDbPath,
 	getDbBusyTimeoutMs,
+	initializeSqliteSchema,
 	isSqliteBusyError,
 	isSqliteCorruptionError,
 	logger,
+	openQuarantinedStoreForSalvage,
 	openSqliteDatabase,
+	readSalvageableRows,
 } from "@oh-my-pi/pi-utils";
-import type { AuthCredentialStore, CredentialRefreshLeaseFence } from "./store";
+import {
+	CredentialCipher,
+	credentialVaultAvailable,
+	loadCredentialCipher,
+	readCredentialMasterKey,
+	storeCredentialMasterKey,
+} from "./credential-cipher";
+import type { AuthCredentialStore, CredentialRefreshLeaseFence, CredentialRefreshLeaseHolder } from "./store";
 import type {
 	AuthCredential,
 	DisabledCredentialSummary,
@@ -35,6 +46,36 @@ import type {
 	UsageHistoryEntry,
 	UsageHistoryQuery,
 } from "../usage";
+
+/**
+ * `rekey` stored the new master key but could not commit the re-sealed rows, nor
+ * put the previous key back in the vault: the rows stay sealed under
+ * `previousMasterKey` (base64), its only remaining copy. Kept out of `message` and
+ * off the error's own properties, so logging the error does not leak it.
+ */
+export class CredentialRekeyError extends Error {
+	readonly #previousMasterKey: string;
+
+	constructor(previousMasterKey: string, cause: unknown) {
+		super(
+			"The OS vault now holds the new master key, but the credentials are still sealed under the previous one, which could not be put back",
+			{ cause },
+		);
+		this.name = "CredentialRekeyError";
+		this.#previousMasterKey = previousMasterKey;
+	}
+
+	get previousMasterKey(): string {
+		return this.#previousMasterKey;
+	}
+}
+
+/** A sealed row of `auth_credentials` or `user_secrets` and its plaintext. */
+interface OpenedSealedRow {
+	table: "auth_credentials" | "user_secrets";
+	id: number | string;
+	plaintext: string;
+}
 
 // 5 min stale tolerance. Anthropic / OpenAI rate-limit /usage hard at the IP
 // level so we can't fetch all N credentials every cycle; with a long cache
@@ -61,12 +102,17 @@ const CLIENT_USAGE_BUCKET_MS = 5 * 60_000;
 // SqliteAuthCredentialStore
 // ─────────────────────────────────────────────────────────────────────────────
 
-/** Row shape for auth_credentials table queries */
+/**
+ * Row shape for auth_credentials table queries. `data` is the credential JSON;
+ * a non-NULL `salt` marks it sealed (see {@link CredentialCipher}) until
+ * `SqliteAuthCredentialStore.#reveal` opens it.
+ */
 type AuthRow = {
 	id: number;
 	provider: string;
 	credential_type: string;
 	data: string;
+	salt: string | null;
 	disabled_cause: string | null;
 	identity_key: string | null;
 };
@@ -93,6 +139,7 @@ type CredentialStateRow = {
 	provider: string;
 	credential_type: string;
 	data: string;
+	salt: string | null;
 	identity_key: string | null;
 	disabled_cause: string | null;
 };
@@ -105,7 +152,7 @@ function storesSerializedCredential(row: CredentialStateRow, serialized: Seriali
 	);
 }
 
-const AUTH_SCHEMA_VERSION = 8;
+const AUTH_SCHEMA_VERSION = 9;
 const SQLITE_NOW_EPOCH = "CAST(strftime('%s','now') AS INTEGER)";
 const LEGACY_CODEX_BLOCK_PROVIDER_KEY = "openai-codex:oauth";
 const LEGACY_CODEX_BLOCK_SCOPE = "shared";
@@ -157,6 +204,23 @@ export function serializeCredential(provider: string, credential: AuthCredential
 	return null;
 }
 
+/**
+ * Whether `credential` serializes to the same stored `data` as `expectedData`, the
+ * compare-and-set guard of `tryDisableAuthCredentialIfMatches`/`tryUpdateAuthCredentialIfMatches`.
+ * Re-serializing drops fields kept in columns (`type`) and fixes spacing; the parsed
+ * comparison then ignores key order.
+ */
+export function credentialDataMatches(provider: string, credential: AuthCredential, expectedData: string): boolean {
+	const canonical = serializeCredential(provider, credential)?.data;
+	if (!canonical) return false;
+	if (canonical === expectedData) return true;
+	try {
+		return Bun.deepEquals(JSON.parse(canonical), JSON.parse(expectedData));
+	} catch {
+		return false;
+	}
+}
+
 function deserializeCredential(row: AuthRow): AuthCredential | null {
 	let parsed: unknown;
 	try {
@@ -189,9 +253,9 @@ function toStoredAuthCredential(row: AuthRow, credential: AuthCredential): Store
 	return { id: row.id, provider: row.provider, credential, disabledCause: row.disabled_cause };
 }
 
-function resolveProviderCredentialIdentityKey(provider: string, identifiers: string[]): string | null {
+function resolveProviderCredentialIdentityKey(orgScoped: boolean, identifiers: string[]): string | null {
 	const emailIdentifier = identifiers.find(identifier => identifier.startsWith("email:"));
-	if (authPolicyFor(provider)?.orgScopedIdentity === true) {
+	if (orgScoped) {
 		// One account email can hold several organizations/workspaces (e.g. a
 		// Team seat plus a personal plan), each with its own org-scoped token
 		// and limit pools. Scope identity by org so both subscriptions can be
@@ -225,7 +289,20 @@ function resolveProviderCredentialIdentityKey(provider: string, identifiers: str
  */
 export function resolveCredentialIdentityKey(provider: string, credential: AuthCredential): string | null {
 	if (credential.type === "api_key") return null;
-	return resolveProviderCredentialIdentityKey(provider, extractOAuthCredentialIdentifiers(credential));
+	// Explicit fields precede token claims of the same kind. When the policy's
+	// preferred field is present no JWT claim can change the resulting key.
+	const orgScoped = authPolicyFor(provider)?.orgScopedIdentity === true;
+	if (orgScoped) {
+		const email = normalizeStoredEmail(credential.email);
+		if (email) {
+			const org = normalizeStoredAccountId(credential.orgId);
+			return org ? `email:${email}|org:${org}` : `email:${email}`;
+		}
+	} else {
+		const account = normalizeStoredAccountId(credential.accountId);
+		if (account) return `account:${account}`;
+	}
+	return resolveProviderCredentialIdentityKey(orgScoped, extractOAuthCredentialIdentifiers(credential));
 }
 
 function resolveRowCredentialIdentityKey(provider: string, row: AuthRow): string | null {
@@ -235,7 +312,11 @@ function resolveRowCredentialIdentityKey(provider: string, row: AuthRow): string
 	return credential?.type === "oauth" ? resolveCredentialIdentityKey(provider, credential) : null;
 }
 
-function matchesReplacementCredential(
+/**
+ * Whether upserting `incoming` replaces the active row holding `existing` (stored
+ * under `existingIdentityKey`) instead of inserting a new row beside it.
+ */
+export function matchesReplacementCredential(
 	provider: string,
 	existing: AuthCredential | null,
 	existingIdentityKey: string | null,
@@ -250,15 +331,23 @@ function matchesReplacementCredential(
 			const incomingToken = parseAlibabaTokenPlanCredential(incoming.key)?.token;
 			return existingToken !== undefined && existingToken === incomingToken;
 		}
-		if (provider === "cloudflare-ai-gateway") {
-			const existingToken = parseCloudflareAiGatewayCredential(existing.key)?.token;
-			const incomingToken = parseCloudflareAiGatewayCredential(incoming.key)?.token;
+		if (provider === "otari") {
+			const existingToken = parseOtariCredential(existing.key)?.token;
+			const incomingToken = parseOtariCredential(incoming.key)?.token;
+			return existingToken !== undefined && existingToken === incomingToken;
+		}
+		if (provider === "cloudflare-ai-gateway" || provider === "cloudflare-workers-ai") {
+			const existingToken = parseCloudflareCredential(existing.key)?.token;
+			const incomingToken = parseCloudflareCredential(incoming.key)?.token;
 			return existingToken !== undefined && existingToken === incomingToken;
 		}
 		return false;
 	}
 	const incomingIdentifiers = extractOAuthCredentialIdentifiers(incoming);
-	const incomingIdentityKey = resolveProviderCredentialIdentityKey(provider, incomingIdentifiers);
+	const incomingIdentityKey = resolveProviderCredentialIdentityKey(
+		authPolicyFor(provider)?.orgScopedIdentity === true,
+		incomingIdentifiers,
+	);
 	if (incomingIdentityKey === null) return false;
 	if (incomingIdentityKey === existingIdentityKey) return true;
 	if (existingIdentityKey === null) return false;
@@ -304,6 +393,23 @@ function matchesReplacementCredential(
 		if (existingIdentifiers?.includes(identifier)) return true;
 	}
 	return false;
+}
+
+/**
+ * Whether two OAuth credentials belong to the same account of the same organization,
+ * whichever identity key each is stored under. The email decides when both carry one;
+ * otherwise a matching account id does, unless it is the organization's own id (a
+ * ChatGPT workspace id shared by every member). Project ids are shared between users
+ * and never count.
+ */
+export function isSameOAuthAccount(a: OAuthCredential, b: OAuthCredential): boolean {
+	const orgId = normalizeStoredAccountId(a.orgId);
+	if (orgId !== normalizeStoredAccountId(b.orgId)) return false;
+	const emailA = normalizeStoredEmail(a.email);
+	const emailB = normalizeStoredEmail(b.email);
+	if (emailA !== null && emailB !== null) return emailA === emailB;
+	const accountId = normalizeStoredAccountId(a.accountId);
+	return accountId !== null && accountId !== orgId && accountId === normalizeStoredAccountId(b.accountId);
 }
 
 function extractOAuthCredentialIdentifiers(credential: OAuthCredential): string[] {
@@ -370,15 +476,49 @@ function extractOAuthTokenIdentifiers(token: string | undefined): string[] | und
 	}
 }
 /**
+ * Whether a store seals new writes: `true` always (generating the master key on
+ * first use), `false` never and unseals rows sealed earlier, `"auto"` per
+ * {@link SqliteAuthCredentialStore.unlock}.
+ */
+export type CredentialEncryption = boolean | "auto";
+
+/** A credential row's id with its sealed `data` column and salt. */
+interface SealedRow {
+	id: number;
+	data: string;
+	salt: string;
+}
+
+/** How a {@link SqliteAuthCredentialStore} treats sealed credential rows. */
+export interface SqliteAuthCredentialStoreOptions {
+	/** Opens sealed rows; without it they read as unparsable and are skipped. */
+	cipher?: CredentialCipher;
+	/** Seal new writes with `cipher`; otherwise they are stored in plaintext. */
+	encrypt?: boolean;
+	/** Finalize this store's statements on close without closing the caller's database. */
+	borrowConnection?: boolean;
+}
+
+/**
  * Default SQLite-backed implementation of {@link AuthCredentialStore}.
  *
  * Used by the pi-ai CLI and as the default store for `AuthStorage.create()`.
  * Also exposes convenience methods (`saveOAuth`, `getOAuth`, `saveApiKey`,
  * `getApiKey`, `listProviders`, `deleteProvider`) that callers can use directly
  * without going through `AuthStorage`.
+ *
+ * Credential rows may be sealed under the OS-vault master key
+ * ({@link CredentialCipher}): {@link unlock} loads the key, `encrypt` seals new
+ * writes, and rows written in plaintext stay readable.
  */
 export class SqliteAuthCredentialStore implements AuthCredentialStore {
 	#db: Database;
+	readonly #borrowConnection: boolean;
+	readonly #statements: Statement[] = [];
+	#cipher: CredentialCipher | undefined;
+	#encrypt: boolean;
+	/** One warning per store for rows sealed under a key this machine does not hold. */
+	#warnedUnopenable = false;
 	#listActiveStmt: Statement;
 	#listActiveByProviderStmt: Statement;
 	#listDisabledStmt: Statement;
@@ -386,8 +526,6 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 	#insertStmt: Statement;
 	#updateStmt: Statement;
 	#deleteStmt: Statement;
-	#deleteIfMatchesStmt: Statement;
-	#updateIfMatchesStmt: Statement;
 	#deleteByProviderStmt: Statement;
 	#hardDeleteStmt: Statement;
 	#getCacheStmt: Statement;
@@ -395,8 +533,6 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 	#upsertCacheStmt: Statement;
 	#deleteCachePrefixStmt: Statement;
 	#deleteExpiredCacheStmt: Statement;
-	#updateIfMatchesWithLeaseStmt: Statement;
-	#deleteIfMatchesWithLeaseStmt: Statement;
 	#getCredentialBlockStmt: Statement;
 	#listCredentialBlockScopesStmt: Statement;
 	#listCredentialBlocksStmt: Statement;
@@ -408,6 +544,8 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 	#lastCredentialBlockSweepMs = Number.NEGATIVE_INFINITY;
 	#acquireCredentialRefreshLeaseStmt: Statement;
 	#getCredentialRefreshLeaseStmt: Statement;
+	#getCredentialRefreshLeaseHolderStmt: Statement;
+	#handBackCredentialRefreshLeaseStmt: Statement;
 	#renewCredentialRefreshLeaseStmt: Statement;
 	#releaseCredentialRefreshLeaseStmt: Statement;
 	#getCredentialStateStmt: Statement;
@@ -422,141 +560,140 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 	#localAuthRevision: number;
 	#closed = false;
 
-	constructor(db: Database) {
+	constructor(db: Database, options: SqliteAuthCredentialStoreOptions = {}) {
 		this.#db = db;
+		this.#borrowConnection = options.borrowConnection === true;
+		this.#cipher = options.cipher;
+		this.#encrypt = options.encrypt === true && options.cipher !== undefined;
 		this.#initializeSchema();
 		this.#dataVersion = this.#readDataVersion();
 		this.#authRevision = this.#readAuthRevision();
 		this.#localAuthRevision = this.#readLocalAuthRevision();
 
-		this.#listActiveStmt = this.#db.prepare(
-			"SELECT id, provider, credential_type, data, disabled_cause, identity_key FROM auth_credentials WHERE disabled_cause IS NULL ORDER BY id ASC",
-		);
-		this.#listActiveByProviderStmt = this.#db.prepare(
-			"SELECT id, provider, credential_type, data, disabled_cause, identity_key FROM auth_credentials WHERE provider = ? AND disabled_cause IS NULL ORDER BY id ASC",
-		);
-		this.#listDisabledStmt = this.#db.prepare(
-			"SELECT id, provider, credential_type, data, disabled_cause, identity_key, updated_at FROM auth_credentials WHERE disabled_cause IS NOT NULL ORDER BY id ASC",
-		);
-		this.#listDisabledByProviderStmt = this.#db.prepare(
-			"SELECT id, provider, credential_type, data, disabled_cause, identity_key, updated_at FROM auth_credentials WHERE provider = ? AND disabled_cause IS NOT NULL ORDER BY id ASC",
-		);
-		this.#insertStmt = this.#db.prepare(
-			`INSERT INTO auth_credentials (provider, credential_type, data, identity_key, created_at, updated_at) VALUES (?, ?, ?, ?, ${SQLITE_NOW_EPOCH}, ${SQLITE_NOW_EPOCH}) RETURNING id`,
-		);
-		this.#updateStmt = this.#db.prepare(
-			`UPDATE auth_credentials SET credential_type = ?, data = ?, identity_key = ?, updated_at = ${SQLITE_NOW_EPOCH} WHERE id = ?`,
-		);
-		this.#updateIfMatchesStmt = this.#db.prepare(
-			`UPDATE auth_credentials SET credential_type = ?, data = ?, identity_key = ?, updated_at = ${SQLITE_NOW_EPOCH} WHERE id = ? AND data = ? AND disabled_cause IS NULL`,
-		);
-		this.#updateIfMatchesWithLeaseStmt = this.#db.prepare(
-			`UPDATE auth_credentials
-			SET credential_type = ?, data = ?, identity_key = ?, updated_at = ${SQLITE_NOW_EPOCH}
-			WHERE id = ? AND data = ? AND disabled_cause IS NULL
-				AND EXISTS (
-					SELECT 1 FROM auth_credential_refresh_leases
-					WHERE credential_id = ? AND owner = ? AND expires_at_ms > ?
-				)`,
-		);
-		this.#deleteStmt = this.#db.prepare(
-			`UPDATE auth_credentials SET disabled_cause = ?, updated_at = ${SQLITE_NOW_EPOCH} WHERE id = ? AND disabled_cause IS NULL`,
-		);
-		this.#deleteIfMatchesStmt = this.#db.prepare(
-			`UPDATE auth_credentials SET disabled_cause = ?, updated_at = ${SQLITE_NOW_EPOCH} WHERE id = ? AND data = ? AND disabled_cause IS NULL`,
-		);
-		this.#deleteIfMatchesWithLeaseStmt = this.#db.prepare(
-			`UPDATE auth_credentials
-			SET disabled_cause = ?, updated_at = ${SQLITE_NOW_EPOCH}
-			WHERE id = ? AND data = ? AND disabled_cause IS NULL
-				AND EXISTS (
-					SELECT 1 FROM auth_credential_refresh_leases
-					WHERE credential_id = ? AND owner = ? AND expires_at_ms > ?
-				)`,
-		);
-		this.#deleteByProviderStmt = this.#db.prepare(
-			`UPDATE auth_credentials SET disabled_cause = ?, updated_at = ${SQLITE_NOW_EPOCH} WHERE provider = ? AND disabled_cause IS NULL`,
-		);
-		this.#hardDeleteStmt = this.#db.prepare("DELETE FROM auth_credentials WHERE id = ?");
-		this.#getCacheStmt = this.#db.prepare(
-			`SELECT value FROM cache WHERE key = ? AND expires_at > ${SQLITE_NOW_EPOCH}`,
-		);
-		this.#getCacheIncludingExpiredStmt = this.#db.prepare("SELECT value FROM cache WHERE key = ?");
-		this.#upsertCacheStmt = this.#db.prepare(
-			"INSERT INTO cache (key, value, expires_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value, expires_at = excluded.expires_at",
-		);
-		this.#deleteCachePrefixStmt = this.#db.prepare("DELETE FROM cache WHERE substr(key, 1, ?) = ?");
-		this.#deleteExpiredCacheStmt = this.#db.prepare(`DELETE FROM cache WHERE expires_at <= ${SQLITE_NOW_EPOCH}`);
-		this.#getCredentialBlockStmt = this.#db.prepare(
-			"SELECT blocked_until_ms, updated_at FROM auth_credential_blocks WHERE credential_id = ? AND provider_key = ? AND block_scope = ? AND blocked_until_ms > ?",
-		);
-		this.#listCredentialBlockScopesStmt = this.#db.prepare(
-			"SELECT block_scope, blocked_until_ms FROM auth_credential_blocks WHERE credential_id = ? AND provider_key = ? AND blocked_until_ms > ?",
-		);
-		// One statement for any number of ids: `json_each` keeps the caller's id
-		// order (`ids.key`) and the per-credential provider/scope order.
-		this.#listCredentialBlocksStmt = this.#db.prepare(
-			`SELECT b.credential_id, b.provider_key, b.block_scope, b.blocked_until_ms, b.updated_at
+		const prepare = (sql: string) => {
+			const stmt = db.prepare(sql);
+			this.#statements.push(stmt);
+			return stmt;
+		};
+		try {
+			this.#listActiveStmt = prepare(
+				"SELECT id, provider, credential_type, data, salt, disabled_cause, identity_key FROM auth_credentials WHERE disabled_cause IS NULL ORDER BY id ASC",
+			);
+			this.#listActiveByProviderStmt = prepare(
+				"SELECT id, provider, credential_type, data, salt, disabled_cause, identity_key FROM auth_credentials WHERE provider = ? AND disabled_cause IS NULL ORDER BY id ASC",
+			);
+			this.#listDisabledStmt = prepare(
+				"SELECT id, provider, credential_type, data, salt, disabled_cause, identity_key, updated_at FROM auth_credentials WHERE disabled_cause IS NOT NULL ORDER BY id ASC",
+			);
+			this.#listDisabledByProviderStmt = prepare(
+				"SELECT id, provider, credential_type, data, salt, disabled_cause, identity_key, updated_at FROM auth_credentials WHERE provider = ? AND disabled_cause IS NOT NULL ORDER BY id ASC",
+			);
+			this.#insertStmt = prepare(
+				`INSERT INTO auth_credentials (provider, credential_type, data, salt, identity_key, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ${SQLITE_NOW_EPOCH}, ${SQLITE_NOW_EPOCH}) RETURNING id`,
+			);
+			this.#updateStmt = prepare(
+				`UPDATE auth_credentials SET credential_type = ?, data = ?, salt = ?, identity_key = ?, updated_at = ${SQLITE_NOW_EPOCH} WHERE id = ?`,
+			);
+			this.#deleteStmt = prepare(
+				`UPDATE auth_credentials SET disabled_cause = ?, updated_at = ${SQLITE_NOW_EPOCH} WHERE id = ? AND disabled_cause IS NULL`,
+			);
+			this.#deleteByProviderStmt = prepare(
+				`UPDATE auth_credentials SET disabled_cause = ?, updated_at = ${SQLITE_NOW_EPOCH} WHERE provider = ? AND disabled_cause IS NULL`,
+			);
+			this.#hardDeleteStmt = prepare("DELETE FROM auth_credentials WHERE id = ?");
+			this.#getCacheStmt = prepare(`SELECT value FROM cache WHERE key = ? AND expires_at > ${SQLITE_NOW_EPOCH}`);
+			this.#getCacheIncludingExpiredStmt = prepare("SELECT value FROM cache WHERE key = ?");
+			this.#upsertCacheStmt = prepare(
+				"INSERT INTO cache (key, value, expires_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value, expires_at = excluded.expires_at",
+			);
+			this.#deleteCachePrefixStmt = prepare("DELETE FROM cache WHERE substr(key, 1, ?) = ?");
+			this.#deleteExpiredCacheStmt = prepare(`DELETE FROM cache WHERE expires_at <= ${SQLITE_NOW_EPOCH}`);
+			this.#getCredentialBlockStmt = prepare(
+				"SELECT blocked_until_ms, updated_at FROM auth_credential_blocks WHERE credential_id = ? AND provider_key = ? AND block_scope = ? AND blocked_until_ms > ?",
+			);
+			this.#listCredentialBlockScopesStmt = prepare(
+				"SELECT block_scope, blocked_until_ms FROM auth_credential_blocks WHERE credential_id = ? AND provider_key = ? AND blocked_until_ms > ?",
+			);
+			// One statement for any number of ids: `json_each` keeps the caller's id
+			// order (`ids.key`) and the per-credential provider/scope order.
+			this.#listCredentialBlocksStmt = prepare(
+				`SELECT b.credential_id, b.provider_key, b.block_scope, b.blocked_until_ms, b.updated_at
 			FROM json_each(?) AS ids
 			JOIN auth_credential_blocks AS b ON b.credential_id = ids.value
 			WHERE b.blocked_until_ms > ?
 				AND NOT (b.provider_key = ? AND b.block_scope = ?)
 			ORDER BY ids.key ASC, b.provider_key ASC, b.block_scope ASC`,
-		);
-		this.#upsertCredentialBlockStmt = this.#db.prepare(
-			`INSERT INTO auth_credential_blocks (credential_id, provider_key, block_scope, blocked_until_ms, updated_at)
+			);
+			this.#upsertCredentialBlockStmt = prepare(
+				`INSERT INTO auth_credential_blocks (credential_id, provider_key, block_scope, blocked_until_ms, updated_at)
 			VALUES (?, ?, ?, ?, ${SQLITE_NOW_EPOCH})
 			ON CONFLICT(credential_id, provider_key, block_scope) DO UPDATE SET
 				blocked_until_ms = MAX(blocked_until_ms, excluded.blocked_until_ms),
 				updated_at = excluded.updated_at`,
-		);
-		this.#deleteCredentialBlocksStmt = this.#db.prepare("DELETE FROM auth_credential_blocks WHERE credential_id = ?");
-		this.#deleteCredentialBlockStmt = this.#db.prepare(
-			"DELETE FROM auth_credential_blocks WHERE credential_id = ? AND provider_key = ? AND block_scope = ?",
-		);
-		this.#deleteExpiredCredentialBlocksStmt = this.#db.prepare(
-			"DELETE FROM auth_credential_blocks WHERE blocked_until_ms <= ?",
-		);
-		this.#acquireCredentialRefreshLeaseStmt = this.#db.prepare(
-			`INSERT INTO auth_credential_refresh_leases (credential_id, owner, expires_at_ms, updated_at)
+			);
+			this.#deleteCredentialBlocksStmt = prepare("DELETE FROM auth_credential_blocks WHERE credential_id = ?");
+			this.#deleteCredentialBlockStmt = prepare(
+				"DELETE FROM auth_credential_blocks WHERE credential_id = ? AND provider_key = ? AND block_scope = ?",
+			);
+			this.#deleteExpiredCredentialBlocksStmt = prepare(
+				"DELETE FROM auth_credential_blocks WHERE blocked_until_ms <= ?",
+			);
+			this.#acquireCredentialRefreshLeaseStmt = prepare(
+				`INSERT INTO auth_credential_refresh_leases (credential_id, owner, expires_at_ms, updated_at)
 			VALUES (?, ?, ?, ${SQLITE_NOW_EPOCH})
 			ON CONFLICT(credential_id) DO UPDATE SET
 				owner = excluded.owner,
 				expires_at_ms = excluded.expires_at_ms,
 				updated_at = excluded.updated_at
 			WHERE auth_credential_refresh_leases.expires_at_ms <= ?`,
-		);
-		this.#getCredentialRefreshLeaseStmt = this.#db.prepare(
-			"SELECT expires_at_ms FROM auth_credential_refresh_leases WHERE credential_id = ?",
-		);
-		this.#renewCredentialRefreshLeaseStmt = this.#db.prepare(
-			`UPDATE auth_credential_refresh_leases SET expires_at_ms = ?, updated_at = ${SQLITE_NOW_EPOCH} WHERE credential_id = ? AND owner = ?`,
-		);
-		this.#releaseCredentialRefreshLeaseStmt = this.#db.prepare(
-			"DELETE FROM auth_credential_refresh_leases WHERE credential_id = ? AND owner = ?",
-		);
-		this.#getCredentialStateStmt = this.#db.prepare(
-			"SELECT provider, credential_type, data, identity_key, disabled_cause FROM auth_credentials WHERE id = ?",
-		);
-		this.#holdsCredentialRefreshLeaseStmt = this.#db.prepare(
-			"SELECT 1 FROM auth_credential_refresh_leases WHERE credential_id = ? AND owner = ? AND expires_at_ms > ?",
-		);
-		this.#insertUsageHistoryStmt = this.#db.prepare(
-			"INSERT INTO usage_history (recorded_at, provider, account_key, email, account_id, limit_id, label, window_label, used_fraction, status, resets_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-		);
-		this.#lastUsageHistoryStmt = this.#db.prepare(
-			"SELECT id, recorded_at FROM usage_history WHERE provider = ? AND account_key = ? AND limit_id = ? ORDER BY recorded_at DESC LIMIT 1",
-		);
-		this.#updateUsageHistoryStmt = this.#db.prepare(
-			"UPDATE usage_history SET recorded_at = ?, email = ?, account_id = ?, label = ?, window_label = ?, used_fraction = ?, status = ?, resets_at = ? WHERE id = ?",
-		);
-		this.#listUsageHistoryStmt = this.#db.prepare(
-			"SELECT recorded_at, provider, account_key, email, account_id, limit_id, label, window_label, used_fraction, status, resets_at FROM usage_history WHERE recorded_at >= ? AND (? IS NULL OR provider = ?) ORDER BY recorded_at ASC",
-		);
+			);
+			this.#getCredentialRefreshLeaseStmt = prepare(
+				"SELECT expires_at_ms FROM auth_credential_refresh_leases WHERE credential_id = ?",
+			);
+			this.#getCredentialRefreshLeaseHolderStmt = prepare(
+				"SELECT owner, expires_at_ms FROM auth_credential_refresh_leases WHERE credential_id = ?",
+			);
+			this.#handBackCredentialRefreshLeaseStmt = prepare(
+				`UPDATE auth_credential_refresh_leases SET owner = ?, expires_at_ms = ?, updated_at = ${SQLITE_NOW_EPOCH} WHERE credential_id = ? AND owner = ?`,
+			);
+			this.#renewCredentialRefreshLeaseStmt = prepare(
+				`UPDATE auth_credential_refresh_leases SET expires_at_ms = ?, updated_at = ${SQLITE_NOW_EPOCH} WHERE credential_id = ? AND owner = ?`,
+			);
+			this.#releaseCredentialRefreshLeaseStmt = prepare(
+				"DELETE FROM auth_credential_refresh_leases WHERE credential_id = ? AND owner = ?",
+			);
+			this.#getCredentialStateStmt = prepare(
+				"SELECT provider, credential_type, data, salt, identity_key, disabled_cause FROM auth_credentials WHERE id = ?",
+			);
+			this.#holdsCredentialRefreshLeaseStmt = prepare(
+				"SELECT 1 FROM auth_credential_refresh_leases WHERE credential_id = ? AND owner = ? AND expires_at_ms > ?",
+			);
+			this.#insertUsageHistoryStmt = prepare(
+				"INSERT INTO usage_history (recorded_at, provider, account_key, email, account_id, limit_id, label, window_label, used_fraction, status, resets_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+			);
+			this.#lastUsageHistoryStmt = prepare(
+				"SELECT id, recorded_at FROM usage_history WHERE provider = ? AND account_key = ? AND limit_id = ? ORDER BY recorded_at DESC LIMIT 1",
+			);
+			this.#updateUsageHistoryStmt = prepare(
+				"UPDATE usage_history SET recorded_at = ?, email = ?, account_id = ?, label = ?, window_label = ?, used_fraction = ?, status = ?, resets_at = ? WHERE id = ?",
+			);
+			this.#listUsageHistoryStmt = prepare(
+				"SELECT recorded_at, provider, account_key, email, account_id, limit_id, label, window_label, used_fraction, status, resets_at FROM usage_history WHERE recorded_at >= ? AND (? IS NULL OR provider = ?) ORDER BY recorded_at ASC",
+			);
+		} catch (error) {
+			for (const stmt of this.#statements) stmt.finalize();
+			throw error;
+		}
 	}
 
-	/** Opens credential storage with bounded busy retries and one-shot corruption recovery. */
-	static async open(dbPath: string = getAgentDbPath()): Promise<SqliteAuthCredentialStore> {
+	/**
+	 * Opens credential storage with bounded busy retries and one-shot corruption recovery,
+	 * then {@link unlock}s it: `encrypt` decides whether new writes are sealed.
+	 */
+	static async open(
+		dbPath: string = getAgentDbPath(),
+		options: { encrypt?: CredentialEncryption } = {},
+	): Promise<SqliteAuthCredentialStore> {
 		const dir = path.dirname(dbPath);
 		const dirExists = await fs
 			.stat(dir)
@@ -566,7 +703,8 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 			await fs.mkdir(dir, { recursive: true, mode: 0o700 });
 		}
 
-		return openSqliteDatabase(
+		let preservedPath: string | undefined;
+		const store = await openSqliteDatabase(
 			dbPath,
 			async db => {
 				try {
@@ -577,8 +715,339 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 				SqliteAuthCredentialStore.#ensureAuthCredentialRefreshLeasesTable(db);
 				return new SqliteAuthCredentialStore(db);
 			},
-			{ recoverCorruption: true },
+			{
+				recoverCorruption: true,
+				onCorruptionPreserved: backupPath => {
+					preservedPath = backupPath;
+				},
+			},
 		);
+		if (preservedPath) store.salvageQuarantinedCredentials(preservedPath);
+		await store.unlock(options);
+		return store;
+	}
+
+	/**
+	 * Load the OS-vault master key: needed to read sealed rows and to seal new
+	 * writes. Sealing follows `encrypt`; `"auto"` keeps a store as it is: one
+	 * holding sealed rows keeps sealing, one holding only plaintext rows stays
+	 * plaintext, and an empty store seals only when the vault answers without
+	 * prompting ({@link credentialVaultAvailable}; never on headless hosts).
+	 * Without sealing the vault is touched only to read sealed rows; `false`
+	 * rewrites those it opens in plaintext, so later opens never read the vault.
+	 * A host without a vault keeps writing plaintext.
+	 */
+	async unlock(options: { encrypt?: CredentialEncryption } = {}): Promise<void> {
+		const sealedRows = this.#db.query("SELECT 1 FROM auth_credentials WHERE salt IS NOT NULL LIMIT 1").get() !== null;
+		let encrypt = options.encrypt === true;
+		if (options.encrypt === "auto") {
+			encrypt =
+				sealedRows ||
+				(this.#db.query("SELECT 1 FROM auth_credentials LIMIT 1").get() === null &&
+					(await credentialVaultAvailable()));
+		}
+		if (!this.#cipher && (encrypt || sealedRows)) {
+			this.#cipher = await loadCredentialCipher({ create: encrypt });
+		}
+		this.#encrypt = encrypt && this.#cipher !== undefined;
+		if (options.encrypt === false && sealedRows && this.#cipher) this.#unseal(this.#cipher);
+	}
+
+	/** Rewrite every row `cipher` opens in plaintext; rows sealed under another key stay sealed. */
+	#unseal(cipher: CredentialCipher): void {
+		this.#db
+			.transaction(() => {
+				const rows = this.#db
+					.query<SealedRow, []>("SELECT id, data, salt FROM auth_credentials WHERE salt IS NOT NULL")
+					.all();
+				for (const row of rows) {
+					let data: string;
+					try {
+						data = cipher.open(row);
+					} catch {
+						continue;
+					}
+					this.#db.run("UPDATE auth_credentials SET data = ?, salt = NULL WHERE id = ?", [data, row.id]);
+				}
+				if (this.#hasUserSecretsTable()) {
+					const secretRows = this.#db
+						.query<{ id: string; data: string; salt: string }, []>(
+							"SELECT id, data, salt FROM user_secrets WHERE salt IS NOT NULL",
+						)
+						.all();
+					for (const row of secretRows) {
+						let data: string;
+						try {
+							data = cipher.open(row);
+						} catch {
+							continue;
+						}
+						this.#db.run("UPDATE user_secrets SET data = ?, salt = NULL WHERE id = ?", [data, row.id]);
+					}
+				}
+			})
+			.immediate();
+	}
+
+	#hasUserSecretsTable(): boolean {
+		return (
+			this.#db.query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'user_secrets' LIMIT 1").get() !==
+			null
+		);
+	}
+
+	/**
+	 * Make `masterKey` this machine's credential master key: every sealed row is
+	 * re-sealed under it and the OS vault stores it. A row already sealed under
+	 * `masterKey` (a database copied with its key) is kept.
+	 *
+	 * The vault is written first, outside any database transaction: a vault call can
+	 * wait on a keyring prompt indefinitely, and must never pin the agent.db write
+	 * lock while it does (#21953). Rows that then fail to commit put the previous key
+	 * back in the vault. With no previous key, the new one stays: every sealed row
+	 * already opens under it. A process killed between the vault write and the
+	 * commit leaves rows under the previous key; `rekey` with that key repairs it.
+	 * @returns the number of rows re-sealed
+	 * @throws {Error} when a sealed row opens under neither the current key nor
+	 * `masterKey`, the vault refuses the key, or the rows cannot be written. When the
+	 * rows fail and the previous key cannot be put back either, a
+	 * {@link CredentialRekeyError} carrying that key, the only remaining copy.
+	 */
+	async rekey(masterKey: Uint8Array): Promise<number> {
+		const next = new CredentialCipher(masterKey);
+		this.#cipher ??= await loadCredentialCipher();
+		const current = this.#cipher;
+		// A row neither key opens fails here, before the vault changes.
+		this.#openSealedRows(current, next);
+		const previousKey = current ? await readCredentialMasterKey() : null;
+		const stored = await storeCredentialMasterKey(masterKey);
+		let resealed: number;
+		try {
+			resealed = this.#db
+				.transaction(() => {
+					const rows = this.#openSealedRows(current, next);
+					for (const row of rows) {
+						const sealed = next.seal(row.plaintext);
+						this.#db.run(`UPDATE ${row.table} SET data = ?, salt = ? WHERE id = ?`, [
+							sealed.data,
+							sealed.salt,
+							row.id,
+						]);
+					}
+					return rows.length;
+				})
+				.immediate();
+		} catch (error) {
+			if (previousKey !== null) {
+				try {
+					await storeCredentialMasterKey(Buffer.from(previousKey, "base64"));
+				} catch (restoreError) {
+					logger.error("Could not put the previous credential master key back in the OS vault", {
+						error: restoreError,
+					});
+					throw new CredentialRekeyError(previousKey, error);
+				}
+			}
+			throw error;
+		}
+		this.#cipher = stored;
+		return resealed;
+	}
+
+	/** Every sealed row, opened. @throws {Error} when a row opens under neither cipher. */
+	#openSealedRows(current: CredentialCipher | undefined, next: CredentialCipher): OpenedSealedRow[] {
+		const opened: OpenedSealedRow[] = [];
+		const tables = this.#hasUserSecretsTable()
+			? (["auth_credentials", "user_secrets"] as const)
+			: (["auth_credentials"] as const);
+		for (const table of tables) {
+			const rows = this.#db
+				.query<{ id: number | string; data: string; salt: string }, []>(
+					`SELECT id, data, salt FROM ${table} WHERE salt IS NOT NULL`,
+				)
+				.all();
+			for (const row of rows) {
+				let plaintext: string | undefined;
+				for (const cipher of [current, next]) {
+					if (!cipher || plaintext !== undefined) continue;
+					try {
+						plaintext = cipher.open(row);
+					} catch {}
+				}
+				if (plaintext === undefined) {
+					const kind = table === "auth_credentials" ? "Credential" : "Named secret";
+					throw new Error(`${kind} ${row.id} is sealed under a key that is neither the current nor the new one`);
+				}
+				opened.push({ table, id: row.id, plaintext });
+			}
+		}
+		return opened;
+	}
+
+	/** `row` with sealed `data` opened; a row this machine cannot open reads as unparsable, like a corrupt one. */
+	#reveal<T extends { data: string; salt: string | null }>(row: T): T {
+		if (row.salt === null) return row;
+		try {
+			if (this.#cipher) return { ...row, data: this.#cipher.open({ data: row.data, salt: row.salt }) };
+		} catch {}
+		if (!this.#warnedUnopenable) {
+			this.#warnedUnopenable = true;
+			logger.warn(
+				"Stored credentials are sealed under a master key this machine's credential vault does not hold; log in again to replace them",
+			);
+		}
+		return { ...row, data: "" };
+	}
+
+	#activeRows(provider?: string): AuthRow[] {
+		const rows = (provider ? this.#listActiveByProviderStmt.all(provider) : this.#listActiveStmt.all()) as AuthRow[];
+		return rows.map(row => this.#reveal(row));
+	}
+
+	#disabledRows(provider?: string): DisabledAuthRow[] {
+		const rows = (
+			provider ? this.#listDisabledByProviderStmt.all(provider) : this.#listDisabledStmt.all()
+		) as DisabledAuthRow[];
+		return rows.map(row => this.#reveal(row));
+	}
+
+	#credentialState(id: number): CredentialStateRow | null {
+		const row = this.#getCredentialStateStmt.get(id) as CredentialStateRow | null;
+		return row && this.#reveal(row);
+	}
+
+	/** `data` as written: sealed when this store encrypts. */
+	#seal(data: string): { data: string; salt: string | null } {
+		return this.#encrypt && this.#cipher ? this.#cipher.seal(data) : { data, salt: null };
+	}
+
+	#insertRow(provider: string, serialized: SerializedCredentialRecord): number | null {
+		const { data, salt } = this.#seal(serialized.data);
+		const row = this.#insertStmt.get(provider, serialized.credentialType, data, salt, serialized.identityKey) as
+			| { id?: number }
+			| undefined;
+		return row?.id ?? null;
+	}
+
+	#updateRow(id: number, serialized: SerializedCredentialRecord): void {
+		const { data, salt } = this.#seal(serialized.data);
+		this.#updateStmt.run(serialized.credentialType, data, salt, serialized.identityKey, id);
+	}
+
+	/**
+	 * Copies the credentials still readable in a quarantined store into this one, keeping
+	 * their ids so block and lease rows keep pointing at them. Never throws and never stays
+	 * silent: a failed salvage is logged as an error naming the quarantined path, which
+	 * keeps the original bytes for `sqlite3 <path> '.recover'`.
+	 * @returns the number of credentials restored
+	 */
+	salvageQuarantinedCredentials(backupPath: string): number {
+		const columns = [
+			"id",
+			"provider",
+			"credential_type",
+			"data",
+			"salt",
+			"disabled_cause",
+			"disabled",
+			"identity_key",
+			"created_at",
+			"updated_at",
+		];
+		try {
+			using source = openQuarantinedStoreForSalvage(backupPath);
+			const present = new Set(
+				source.db
+					.query<{ name: string }, []>("PRAGMA table_info(auth_credentials)")
+					.all()
+					.map(column => column.name),
+			);
+			if (!["id", "provider", "credential_type", "data"].every(column => present.has(column))) {
+				throw new Error("quarantined store has no readable auth_credentials table");
+			}
+			const rows = readSalvageableRows<Record<string, unknown>>(
+				source.db,
+				"auth_credentials",
+				columns.filter(column => present.has(column)).join(", "),
+			).filter(
+				row =>
+					Number.isSafeInteger(row.id) &&
+					typeof row.provider === "string" &&
+					typeof row.credential_type === "string" &&
+					typeof row.data === "string",
+			);
+			const text = (value: unknown): string | null => (typeof value === "string" ? value : null);
+			const epoch = (value: unknown): number | null => (Number.isSafeInteger(value) ? (value as number) : null);
+			// Every non-NULL cause disables a row at runtime; a damaged non-text cause must not revive it.
+			const disabledCause = (value: unknown): string | null =>
+				value === null || value === undefined ? null : typeof value === "string" ? value : "disabled";
+			let restored = 0;
+			this.#db.transaction(() => {
+				using insert = this.#db.prepare(
+					`INSERT OR IGNORE INTO auth_credentials (id, provider, credential_type, data, salt, disabled_cause, identity_key, created_at, updated_at)
+					VALUES (?, ?, ?, ?, ?, ?, ?, COALESCE(?, ${SQLITE_NOW_EPOCH}), COALESCE(?, ${SQLITE_NOW_EPOCH}))`,
+				);
+				for (const row of rows) {
+					const result = insert.run(
+						row.id as number,
+						row.provider as string,
+						row.credential_type as string,
+						row.data as string,
+						text(row.salt),
+						present.has("disabled_cause")
+							? disabledCause(row.disabled_cause)
+							: row.disabled === 1
+								? "disabled"
+								: null,
+						text(row.identity_key),
+						epoch(row.created_at),
+						epoch(row.updated_at),
+					);
+					restored += result.changes;
+				}
+			})();
+			// Logins an auth broker does not serve stay local; without their markers the
+			// hybrid store would route the restored credentials back to the broker.
+			try {
+				const providers = readSalvageableRows<Record<string, unknown>>(
+					source.db,
+					"auth_broker_local_providers",
+					"provider, created_at",
+				);
+				for (const row of providers) {
+					if (typeof row.provider !== "string") continue;
+					this.#db.run(
+						`INSERT OR IGNORE INTO auth_broker_local_providers (provider, created_at) VALUES (?, COALESCE(?, ${SQLITE_NOW_EPOCH}))`,
+						[row.provider, epoch(row.created_at)],
+					);
+				}
+			} catch (error) {
+				logger.debug("No local-provider markers salvaged from the quarantined auth database", {
+					error: error instanceof Error ? error.message : String(error),
+				});
+			}
+			// The replacement is already at the current schema, so rows from an older
+			// store never pass through the migration that renamed their provider.
+			if (rows.some(row => row.provider === "singularityapi")) this.#migrateAuthSchemaV7ToV8();
+			const log = restored > 0 ? logger.warn : logger.error;
+			log("Restored credentials from the quarantined auth database", {
+				quarantinedPath: backupPath,
+				restored,
+				readable: rows.length,
+				headerRepaired: source.headerRepaired,
+			});
+			return restored;
+		} catch (error) {
+			logger.error(
+				"Could not restore credentials from the quarantined auth database; stored credentials are missing until you log in again or recover them manually",
+				{
+					quarantinedPath: backupPath,
+					error: error instanceof Error ? error.message : String(error),
+					recover: `sqlite3 '${backupPath}' '.recover'`,
+				},
+			);
+			return 0;
+		}
 	}
 
 	static #ensureAuthCredentialRefreshLeasesTable(db: Database): void {
@@ -612,9 +1081,14 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 		// `SQLITE_BUSY` / `SQLITE_BUSY_RECOVERY`. Re-setting when opened via
 		// `open()` (which already installed it) is idempotent. See issue #2421.
 		SqliteAuthCredentialStore.#installBusyTimeout(this.#db);
+		this.#db.run("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;");
+		// A current schema is only read, so a peer's open write transaction cannot fail this start.
+		initializeSqliteSchema(this.#db, () => this.#applySchema());
+		this.#createLocalChangeTrackingObjects();
+	}
+
+	#applySchema(): void {
 		this.#db.run(`
-			PRAGMA journal_mode=WAL;
-			PRAGMA synchronous=NORMAL;
 			CREATE TABLE IF NOT EXISTS auth_schema_version (
 				id INTEGER PRIMARY KEY CHECK (id = 1),
 				version INTEGER NOT NULL
@@ -625,6 +1099,10 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 				expires_at INTEGER NOT NULL
 			);
 			CREATE INDEX IF NOT EXISTS idx_cache_expires ON cache(expires_at);
+			CREATE TABLE IF NOT EXISTS auth_broker_local_providers (
+				provider TEXT PRIMARY KEY,
+				created_at INTEGER NOT NULL
+			);
 			CREATE TABLE IF NOT EXISTS usage_history (
 				id INTEGER PRIMARY KEY AUTOINCREMENT,
 				recorded_at INTEGER NOT NULL,
@@ -644,6 +1122,7 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 			CREATE TABLE IF NOT EXISTS clients (
 				install_id TEXT PRIMARY KEY,
 				hostname TEXT,
+				version TEXT,
 				first_seen INTEGER NOT NULL,
 				last_seen INTEGER NOT NULL
 			);
@@ -664,7 +1143,8 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 			CREATE INDEX IF NOT EXISTS idx_client_usage_series ON client_usage(install_id, provider, model, recorded_at);
 			CREATE INDEX IF NOT EXISTS idx_client_usage_recorded ON client_usage(recorded_at);
 		`);
-		this.#ensureClientUsageAppColumn();
+		this.#ensureColumn("client_usage", "app", "TEXT NOT NULL DEFAULT ''");
+		this.#ensureColumn("clients", "version", "TEXT");
 
 		if (!this.#authCredentialsTableExists()) {
 			this.#createAuthCredentialsTable();
@@ -686,6 +1166,7 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 		} else if (schemaVersion < AUTH_SCHEMA_VERSION) {
 			this.#migrateAuthSchema(schemaVersion);
 		}
+		this.#ensureAuthCredentialSaltColumn();
 
 		this.#createAuthCredentialIndexes();
 		this.#createAuthCredentialBlocksTable();
@@ -761,6 +1242,7 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 				provider TEXT NOT NULL,
 				credential_type TEXT NOT NULL,
 				data TEXT NOT NULL,
+				salt TEXT DEFAULT NULL,
 				disabled_cause TEXT DEFAULT NULL,
 				identity_key TEXT DEFAULT NULL,
 				created_at INTEGER NOT NULL DEFAULT (${SQLITE_NOW_EPOCH}),
@@ -797,13 +1279,11 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 				id INTEGER PRIMARY KEY CHECK (id = 1),
 				revision INTEGER NOT NULL
 			);
-			INSERT OR IGNORE INTO auth_change_revision (id, revision) VALUES (1, 0);
-			CREATE TEMP TABLE IF NOT EXISTS auth_local_change_revision (
-				id INTEGER PRIMARY KEY CHECK (id = 1),
-				revision INTEGER NOT NULL
-			);
-			INSERT OR IGNORE INTO auth_local_change_revision (id, revision) VALUES (1, 0);
 		`);
+		// `INSERT OR IGNORE` takes the write lock even when the row exists; read first.
+		if (this.#db.query("SELECT 1 FROM auth_change_revision WHERE id = 1").get() === null) {
+			this.#db.run("INSERT INTO auth_change_revision (id, revision) VALUES (1, 0)");
+		}
 		for (const table of ["auth_credentials", "auth_credential_blocks"] as const) {
 			for (const event of ["INSERT", "UPDATE", "DELETE"] as const) {
 				this.#db.run(`
@@ -813,6 +1293,21 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 						UPDATE auth_change_revision SET revision = revision + 1 WHERE id = 1;
 					END;
 				`);
+			}
+		}
+	}
+
+	/** This connection's own change counter: TEMP objects, which never lock the shared database. */
+	#createLocalChangeTrackingObjects(): void {
+		this.#db.run(`
+			CREATE TEMP TABLE IF NOT EXISTS auth_local_change_revision (
+				id INTEGER PRIMARY KEY CHECK (id = 1),
+				revision INTEGER NOT NULL
+			);
+			INSERT OR IGNORE INTO auth_local_change_revision (id, revision) VALUES (1, 0);
+		`);
+		for (const table of ["auth_credentials", "auth_credential_blocks"] as const) {
+			for (const event of ["INSERT", "UPDATE", "DELETE"] as const) {
 				this.#db.run(`
 					CREATE TEMP TRIGGER IF NOT EXISTS auth_local_change_revision_${table}_${event.toLowerCase()}
 					AFTER ${event} ON main.${table}
@@ -1019,6 +1514,7 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 		if (fromVersion < 8) {
 			this.#migrateAuthSchemaV7ToV8();
 		}
+		// v8 → v9 (the `salt` column) runs on every open in #initializeSchema.
 	}
 
 	#migrateAuthSchemaV0ToV1(): void {
@@ -1230,13 +1726,27 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 		migrate.immediate();
 	}
 
+	/**
+	 * Add the per-row `salt` that marks a sealed `data` column (auth schema v9).
+	 * Checked on every open, not gated on the recorded version: every credential
+	 * read selects `salt`, and stores exist that record v9 without the column,
+	 * which trusting the version row would leave unopenable. Tables rebuilt by
+	 * the v1–v4 migrations already have it (they use the current DDL).
+	 */
+	#ensureAuthCredentialSaltColumn(): void {
+		const columns = this.#db.query("PRAGMA table_info(auth_credentials)").all() as Array<{ name: string }>;
+		if (!columns.some(column => column.name === "salt")) {
+			this.#db.run("ALTER TABLE auth_credentials ADD COLUMN salt TEXT DEFAULT NULL");
+		}
+	}
+
 	#backfillCredentialIdentityKeys(): void {
 		const selectRowsStmt = this.#db.prepare(
-			"SELECT id, provider, credential_type, data, disabled_cause, identity_key FROM auth_credentials WHERE identity_key IS NULL ORDER BY id ASC",
+			"SELECT id, provider, credential_type, data, salt, disabled_cause, identity_key FROM auth_credentials WHERE credential_type = 'oauth' AND identity_key IS NULL ORDER BY id ASC",
 		);
 		let rows: AuthRow[];
 		try {
-			rows = selectRowsStmt.all() as AuthRow[];
+			rows = (selectRowsStmt.all() as AuthRow[]).map(row => this.#reveal(row));
 		} finally {
 			selectRowsStmt.finalize();
 		}
@@ -1260,13 +1770,20 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 	// ─── AuthCredentialStore interface ──────────────────────────────────────
 
 	listAuthCredentials(provider?: string): StoredAuthCredential[] {
-		const rows =
-			(provider
-				? (this.#listActiveByProviderStmt.all(provider) as AuthRow[])
-				: (this.#listActiveStmt.all() as AuthRow[])) ?? [];
-
 		const results: StoredAuthCredential[] = [];
-		for (const row of rows) {
+		for (const row of this.#activeRows(provider)) {
+			const credential = deserializeCredential(row);
+			if (!credential) continue;
+			results.push(toStoredAuthCredential(row, credential));
+		}
+		return results;
+	}
+
+	/** Active and disabled logins alike, in id order; `AgentStorage.listAuthCredentials(…, includeDisabled)`. */
+	listAllAuthCredentials(provider?: string): StoredAuthCredential[] {
+		const rows: AuthRow[] = [...this.#activeRows(provider), ...this.#disabledRows(provider)];
+		const results: StoredAuthCredential[] = [];
+		for (const row of rows.sort((a, b) => a.id - b.id)) {
 			const credential = deserializeCredential(row);
 			if (!credential) continue;
 			results.push(toStoredAuthCredential(row, credential));
@@ -1275,12 +1792,8 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 	}
 
 	async listDisabledCredentials(provider?: string): Promise<DisabledCredentialSummary[]> {
-		const rows =
-			(provider
-				? (this.#listDisabledByProviderStmt.all(provider) as DisabledAuthRow[])
-				: (this.#listDisabledStmt.all() as DisabledAuthRow[])) ?? [];
 		const results: DisabledCredentialSummary[] = [];
-		for (const row of rows) {
+		for (const row of this.#disabledRows(provider)) {
 			const credential = deserializeCredential(row);
 			const summary: DisabledCredentialSummary = {
 				id: row.id,
@@ -1304,8 +1817,7 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 
 	async replaceAuthCredentials(provider: string, credentials: AuthCredential[]): Promise<StoredAuthCredential[]> {
 		const replace = this.#db.transaction((providerName: string, items: AuthCredential[]) => {
-			const existingRows = this.#listActiveByProviderStmt.all(providerName) as AuthRow[];
-			const existing = existingRows.map(row => ({
+			const existing = this.#activeRows(providerName).map(row => ({
 				id: row.id,
 				credential: deserializeCredential(row),
 				identityKey: resolveRowCredentialIdentityKey(providerName, row),
@@ -1324,17 +1836,12 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 				);
 				if (match) {
 					matchedExistingIds.add(match.id);
-					this.#updateStmt.run(serialized.credentialType, serialized.data, serialized.identityKey, match.id);
+					this.#updateRow(match.id, serialized);
 					result.push({ id: match.id, provider: providerName, credential, disabledCause: null });
 				} else {
-					const row = this.#insertStmt.get(
-						providerName,
-						serialized.credentialType,
-						serialized.data,
-						serialized.identityKey,
-					) as { id?: number } | undefined;
-					if (row?.id) {
-						result.push({ id: row.id, provider: providerName, credential, disabledCause: null });
+					const id = this.#insertRow(providerName, serialized);
+					if (id) {
+						result.push({ id, provider: providerName, credential, disabledCause: null });
 					}
 				}
 			}
@@ -1350,6 +1857,7 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 
 		const result = replace(provider, credentials);
 		this.#purgeSupersededDisabledRows(provider, result);
+		this.#purgeAnonymousOAuthTombstones(provider, result);
 		return result;
 	}
 
@@ -1357,8 +1865,7 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 		const upsert = this.#db.transaction((providerName: string, item: AuthCredential) => {
 			const serialized = serializeCredential(providerName, item);
 			if (!serialized) return this.listAuthCredentials(providerName);
-			const existingRows = this.#listActiveByProviderStmt.all(providerName) as AuthRow[];
-			const existing = existingRows.map(row => ({
+			const existing = this.#activeRows(providerName).map(row => ({
 				id: row.id,
 				credential: deserializeCredential(row),
 				identityKey: resolveRowCredentialIdentityKey(providerName, row),
@@ -1377,30 +1884,14 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 				if (!matchesReplacementCredential(providerName, row.credential, row.identityKey, item)) continue;
 				if (targetId === null) {
 					targetId = row.id;
-					this.#updateStmt.run(serialized.credentialType, serialized.data, serialized.identityKey, row.id);
+					this.#updateRow(row.id, serialized);
 					continue;
 				}
 				this.#deleteStmt.run("replaced by newer credential", row.id);
 			}
 
-			if (targetId === null) {
-				const row = this.#insertStmt.get(
-					providerName,
-					serialized.credentialType,
-					serialized.data,
-					serialized.identityKey,
-				) as { id?: number } | undefined;
-				targetId = row?.id ?? null;
-			}
-
-			const activeRows = this.#listActiveByProviderStmt.all(providerName) as AuthRow[];
-			const result: StoredAuthCredential[] = [];
-			for (const row of activeRows) {
-				const activeCredential = deserializeCredential(row);
-				if (!activeCredential) continue;
-				result.push(toStoredAuthCredential(row, activeCredential));
-			}
-			return result;
+			if (targetId === null) this.#insertRow(providerName, serialized);
+			return this.listAuthCredentials(providerName);
 		});
 
 		const result = upsert(provider, credential);
@@ -1429,8 +1920,7 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 			}
 			if (!hasActiveApiKey && activeIdentityKeys.size === 0) return;
 
-			const disabledRows = this.#listDisabledByProviderStmt.all(provider) as AuthRow[];
-			for (const row of disabledRows) {
+			for (const row of this.#disabledRows(provider)) {
 				if (hasActiveApiKey && row.credential_type === "api_key") {
 					this.#hardDeleteStmt.run(row.id);
 					continue;
@@ -1461,18 +1951,41 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 	}
 
 	/**
+	 * Hard-deletes identity-less disabled OAuth rows once a full replacement stored an
+	 * identity-less OAuth credential (e.g. an `mcp_oauth:*` re-login, where the provider
+	 * id is the only identity). {@link replaceAuthCredentials} declares the provider's
+	 * complete credential set, so such a row is superseded just as an unmatched active
+	 * row is. Additive writes (upsert, refresh) never call this: a sibling identity-less
+	 * login there, such as a second Devin browser login, is not a replacement.
+	 */
+	#purgeAnonymousOAuthTombstones(provider: string, stored: StoredAuthCredential[]): void {
+		const storedAnonymous = stored.some(
+			row => row.credential.type === "oauth" && resolveCredentialIdentityKey(provider, row.credential) === null,
+		);
+		if (!storedAnonymous) return;
+		try {
+			for (const row of this.#listDisabledByProviderStmt.all(provider) as AuthRow[]) {
+				if (row.credential_type === "api_key") continue;
+				if (resolveRowCredentialIdentityKey(provider, row) === null) this.#hardDeleteStmt.run(row.id);
+			}
+		} catch {
+			// Best-effort cleanup; don't let it break the main operation
+		}
+	}
+
+	/**
 	 * Rewrites a row only when its persisted bytes change: an identical write would
 	 * still bump `updated_at` and `auth_change_revision`, making every peer process
 	 * reload credentials for nothing.
 	 */
 	updateAuthCredential(id: number, credential: AuthCredential): void {
 		try {
-			const row = this.#getCredentialStateStmt.get(id) as CredentialStateRow | null;
+			const row = this.#credentialState(id);
 			const provider = row?.provider ?? "";
 			const serialized = serializeCredential(provider, credential);
 			if (!serialized) return;
 			if (row && storesSerializedCredential(row, serialized)) return;
-			this.#updateStmt.run(serialized.credentialType, serialized.data, serialized.identityKey, id);
+			this.#updateRow(id, serialized);
 			if (provider) {
 				this.#purgeSupersededDisabledRows(provider, this.listAuthCredentials(provider));
 			}
@@ -1481,49 +1994,44 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 		}
 	}
 
+	/**
+	 * Whether `row`'s opened `data` is the credential `expectedData` serializes. An external writer
+	 * can store the same credential with other formatting (Python `json.dumps()` spacing,
+	 * pretty-printing, key order); comparing bytes alone would refuse every CAS against such a row.
+	 */
+	#rowDataMatches(id: number, row: CredentialStateRow, expectedData: string): boolean {
+		if (row.data === expectedData) return true;
+		const credential = deserializeCredential({ id, ...row });
+		return credential !== null && credentialDataMatches(row.provider, credential, expectedData);
+	}
+
 	tryUpdateAuthCredentialIfMatches(
 		id: number,
 		expectedData: string,
 		credential: AuthCredential,
 		lease?: CredentialRefreshLeaseFence,
 	): boolean {
-		const row = this.#getCredentialStateStmt.get(id) as CredentialStateRow | null;
-		const provider = row?.provider ?? "";
-		const serialized = serializeCredential(provider, credential);
-		if (!serialized) return false;
-		if (
-			row &&
-			row.disabled_cause === null &&
-			serialized.data === expectedData &&
-			storesSerializedCredential(row, serialized)
-		) {
-			// The row already holds exactly this credential: the CAS (and lease fence)
-			// matches, but rewriting identical bytes would only churn the revision.
-			return !lease || Boolean(this.#holdsCredentialRefreshLeaseStmt.get(id, lease.owner, lease.nowMs));
+		// Sealed rows differ byte-wise on every write, so the compare-and-set runs on
+		// opened `data` under the write lock instead of in the UPDATE's WHERE clause.
+		let rewrittenProvider: string | undefined;
+		const matched = this.#db
+			.transaction((): boolean => {
+				const row = this.#credentialState(id);
+				if (!row || row.disabled_cause !== null || !this.#rowDataMatches(id, row, expectedData)) return false;
+				if (lease && !this.#holdsCredentialRefreshLeaseStmt.get(id, lease.owner, lease.nowMs)) return false;
+				const serialized = serializeCredential(row.provider, credential);
+				if (!serialized) return false;
+				// Rewriting identical bytes would only churn the revision.
+				if (storesSerializedCredential(row, serialized)) return true;
+				this.#updateRow(id, serialized);
+				rewrittenProvider = row.provider;
+				return true;
+			})
+			.immediate();
+		if (rewrittenProvider) {
+			this.#purgeSupersededDisabledRows(rewrittenProvider, this.listAuthCredentials(rewrittenProvider));
 		}
-		const result = lease
-			? (this.#updateIfMatchesWithLeaseStmt.run(
-					serialized.credentialType,
-					serialized.data,
-					serialized.identityKey,
-					id,
-					expectedData,
-					id,
-					lease.owner,
-					lease.nowMs,
-				) as { changes: number })
-			: (this.#updateIfMatchesStmt.run(
-					serialized.credentialType,
-					serialized.data,
-					serialized.identityKey,
-					id,
-					expectedData,
-				) as { changes: number });
-		if (result.changes === 0) return false;
-		if (provider) {
-			this.#purgeSupersededDisabledRows(provider, this.listAuthCredentials(provider));
-		}
-		return true;
+		return matched;
 	}
 
 	async deleteAuthCredential(id: number, disabledCause: string): Promise<boolean> {
@@ -1537,7 +2045,7 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 	}
 
 	/**
-	 * CAS-style disable: only soft-deletes the row when its `data` column still
+	 * CAS-style disable: only soft-deletes the row when its (opened) `data` still
 	 * matches `expectedData` and the row has not already been disabled. Used by
 	 * the OAuth refresh-failure path to avoid clobbering a peer that rotated the
 	 * row between our pre-check and the disable.
@@ -1548,19 +2056,14 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 		disabledCause: string,
 		lease?: CredentialRefreshLeaseFence,
 	): boolean {
-		const result = lease
-			? (this.#deleteIfMatchesWithLeaseStmt.run(
-					normalizeDisabledCause(disabledCause),
-					id,
-					expectedData,
-					id,
-					lease.owner,
-					lease.nowMs,
-				) as { changes: number })
-			: (this.#deleteIfMatchesStmt.run(normalizeDisabledCause(disabledCause), id, expectedData) as {
-					changes: number;
-				});
-		return result.changes > 0;
+		return this.#db
+			.transaction((): boolean => {
+				const row = this.#credentialState(id);
+				if (!row || row.disabled_cause !== null || !this.#rowDataMatches(id, row, expectedData)) return false;
+				if (lease && !this.#holdsCredentialRefreshLeaseStmt.get(id, lease.owner, lease.nowMs)) return false;
+				return this.#deleteStmt.run(normalizeDisabledCause(disabledCause), id).changes > 0;
+			})
+			.immediate();
 	}
 	async deleteAuthCredentials(provider: string, disabledCause: string): Promise<void> {
 		try {
@@ -1764,6 +2267,24 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 		return result.changes === 1;
 	}
 
+	getCredentialRefreshLeaseHolder(credentialId: number): CredentialRefreshLeaseHolder | undefined {
+		const row = this.#getCredentialRefreshLeaseHolderStmt.get(credentialId) as
+			| { owner?: string; expires_at_ms?: number }
+			| undefined;
+		if (typeof row?.owner !== "string" || typeof row.expires_at_ms !== "number") return undefined;
+		return { owner: row.owner, expiresAtMs: row.expires_at_ms };
+	}
+
+	handBackCredentialRefreshLease(credentialId: number, owner: string, holder: CredentialRefreshLeaseHolder): boolean {
+		const result = this.#handBackCredentialRefreshLeaseStmt.run(
+			holder.owner,
+			holder.expiresAtMs,
+			credentialId,
+			owner,
+		) as { changes: number };
+		return result.changes === 1;
+	}
+
 	releaseCredentialRefreshLease(credentialId: number, owner: string): void {
 		try {
 			this.#releaseCredentialRefreshLeaseStmt.run(credentialId, owner);
@@ -1847,14 +2368,14 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 	}
 
 	/**
-	 * Add the `app` attribution column to `client_usage` tables created before
-	 * it existed. `CREATE TABLE IF NOT EXISTS` skips established broker DBs, so
-	 * the column arrives via ALTER; legacy rows keep the `''` (unlabeled) app.
+	 * Add a column to a table created before it existed. `CREATE TABLE IF NOT
+	 * EXISTS` skips established broker DBs, so the column arrives via ALTER and
+	 * legacy rows take its default (`client_usage.app` `''` reads as unlabeled).
 	 */
-	#ensureClientUsageAppColumn(): void {
-		const columns = this.#db.query("PRAGMA table_info(client_usage)").all() as Array<{ name: string }>;
-		if (!columns.some(column => column.name === "app")) {
-			this.#db.run("ALTER TABLE client_usage ADD COLUMN app TEXT NOT NULL DEFAULT ''");
+	#ensureColumn(table: "client_usage" | "clients", column: string, definition: string): void {
+		const columns = this.#db.query(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>;
+		if (!columns.some(existing => existing.name === column)) {
+			this.#db.run(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
 		}
 	}
 
@@ -1862,10 +2383,11 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 		const now = Date.now();
 		this.#db
 			.query(
-				`INSERT INTO clients (install_id, hostname, first_seen, last_seen) VALUES (?, ?, ?, ?)
-				 ON CONFLICT(install_id) DO UPDATE SET hostname = COALESCE(excluded.hostname, hostname), last_seen = excluded.last_seen`,
+				`INSERT INTO clients (install_id, hostname, version, first_seen, last_seen) VALUES (?, ?, ?, ?, ?)
+				 ON CONFLICT(install_id) DO UPDATE SET hostname = COALESCE(excluded.hostname, hostname),
+				 version = COALESCE(excluded.version, version), last_seen = excluded.last_seen`,
 			)
-			.run(report.installId, report.hostname ?? null, now, now);
+			.run(report.installId, report.hostname ?? null, report.version ?? null, now, now);
 		const app = report.app?.trim() ?? "";
 		const findBucket = this.#db.query(
 			`SELECT id FROM client_usage
@@ -1984,8 +2506,7 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 	 * Get OAuth credentials for a provider.
 	 */
 	getOAuth(provider: string): OAuthCredentials | null {
-		const rows = this.#listActiveByProviderStmt.all(provider) as AuthRow[];
-		for (const row of rows) {
+		for (const row of this.#activeRows(provider)) {
 			const credential = deserializeCredential(row);
 			if (credential && credential.type === "oauth") {
 				const { type: _type, ...oauth } = credential;
@@ -2007,8 +2528,7 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 	 * Get API key for a provider.
 	 */
 	getApiKey(provider: string): string | null {
-		const rows = this.#listActiveByProviderStmt.all(provider) as AuthRow[];
-		for (const row of rows) {
+		for (const row of this.#activeRows(provider)) {
 			const credential = deserializeCredential(row);
 			if (credential && credential.type === "api_key") {
 				return credential.key;
@@ -2037,13 +2557,66 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 	}
 
 	/**
+	 * Providers whose logins this machine keeps although an auth broker is
+	 * configured: the broker stored them but would not serve them back.
+	 * Maintained by `HybridAuthCredentialStore`.
+	 */
+	listBrokerLocalProviders(): string[] {
+		const rows = this.#db.query<{ provider: string }, []>("SELECT provider FROM auth_broker_local_providers").all();
+		return rows.map(row => row.provider);
+	}
+
+	/**
+	 * Read persisted broker-local routes and their active rows in one snapshot. The
+	 * left join keeps routes with no usable credential: they still hide broker rows.
+	 */
+	readBrokerLocalSnapshot(deviceBoundProviders: readonly string[]): {
+		providers: Set<string>;
+		credentials: StoredAuthCredential[];
+	} {
+		const providers = new Set(deviceBoundProviders);
+		const credentials: StoredAuthCredential[] = [];
+		for (const provider of deviceBoundProviders) {
+			for (const row of this.listAuthCredentials(provider)) credentials.push(row);
+		}
+		const rows = this.#db
+			.query<AuthRow | { provider: string; id: null }, []>(`
+				SELECT p.provider, c.id, c.credential_type, c.data, c.salt, c.disabled_cause, c.identity_key
+				FROM auth_broker_local_providers p LEFT JOIN auth_credentials c ON c.provider = p.provider AND c.disabled_cause IS NULL
+				ORDER BY p.provider, c.id
+			`)
+			.all();
+		for (const row of rows) {
+			providers.add(row.provider);
+			if (row.id === null || deviceBoundProviders.includes(row.provider)) continue;
+			const credential = deserializeCredential(this.#reveal(row));
+			if (credential) credentials.push(toStoredAuthCredential(row, credential));
+		}
+		return { providers, credentials };
+	}
+
+	/** Record `provider` in {@link listBrokerLocalProviders}; a no-op when already listed. */
+	markBrokerLocalProvider(provider: string): void {
+		this.#db
+			.query(
+				`INSERT OR IGNORE INTO auth_broker_local_providers (provider, created_at) VALUES (?, ${SQLITE_NOW_EPOCH})`,
+			)
+			.run(provider);
+	}
+
+	/** Drop `provider` from {@link listBrokerLocalProviders}, so its next login tries the broker again. */
+	unmarkBrokerLocalProvider(provider: string): void {
+		this.#db.query("DELETE FROM auth_broker_local_providers WHERE provider = ?").run(provider);
+	}
+
+	/**
 	 * SQLite increments `data_version` when another connection commits. Own
 	 * writes leave it unchanged and already notify AuthStorage directly.
 	 */
 	pollExternalChanges(): boolean {
-		this.#acknowledgeLocalAuthChanges();
 		const dataVersion = this.#readDataVersion();
 		if (dataVersion === this.#dataVersion) return false;
+		this.#acknowledgeLocalAuthChanges();
 		this.#dataVersion = dataVersion;
 		const authRevision = this.#readAuthRevision();
 		if (authRevision === this.#authRevision) return false;
@@ -2083,41 +2656,7 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 	close(): void {
 		if (this.#closed) return;
 		this.#closed = true;
-		this.#listActiveStmt.finalize();
-		this.#listActiveByProviderStmt.finalize();
-		this.#listDisabledStmt.finalize();
-		this.#listDisabledByProviderStmt.finalize();
-		this.#insertStmt.finalize();
-		this.#updateStmt.finalize();
-		this.#deleteStmt.finalize();
-		this.#deleteIfMatchesStmt.finalize();
-		this.#deleteByProviderStmt.finalize();
-		this.#hardDeleteStmt.finalize();
-		this.#getCacheStmt.finalize();
-		this.#getCacheIncludingExpiredStmt.finalize();
-		this.#upsertCacheStmt.finalize();
-		this.#deleteExpiredCacheStmt.finalize();
-		this.#getCredentialBlockStmt.finalize();
-		this.#listCredentialBlockScopesStmt.finalize();
-		this.#listCredentialBlocksStmt.finalize();
-		this.#upsertCredentialBlockStmt.finalize();
-		this.#deleteCredentialBlocksStmt.finalize();
-		this.#deleteCredentialBlockStmt.finalize();
-		this.#deleteExpiredCredentialBlocksStmt.finalize();
-		this.#insertUsageHistoryStmt.finalize();
-		this.#lastUsageHistoryStmt.finalize();
-		this.#listUsageHistoryStmt.finalize();
-		this.#updateUsageHistoryStmt.finalize();
-		this.#updateIfMatchesStmt.finalize();
-		this.#updateIfMatchesWithLeaseStmt.finalize();
-		this.#deleteIfMatchesWithLeaseStmt.finalize();
-		this.#deleteCachePrefixStmt.finalize();
-		this.#acquireCredentialRefreshLeaseStmt.finalize();
-		this.#getCredentialRefreshLeaseStmt.finalize();
-		this.#renewCredentialRefreshLeaseStmt.finalize();
-		this.#releaseCredentialRefreshLeaseStmt.finalize();
-		this.#getCredentialStateStmt.finalize();
-		this.#holdsCredentialRefreshLeaseStmt.finalize();
-		this.#db.close();
+		for (const stmt of this.#statements) stmt.finalize();
+		if (!this.#borrowConnection) this.#db.close();
 	}
 }

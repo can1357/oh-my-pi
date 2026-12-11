@@ -1,4 +1,4 @@
-import { type CSSProperties, type ReactNode, useEffect, useRef, useState } from "react";
+import { type ReactNode, useEffect, useRef, useState } from "react";
 import { Sparkline } from "../charts/Sparkline";
 
 export interface StatDelta {
@@ -58,10 +58,7 @@ export interface StatGridProps {
 /** Tiles sharing one card, separated by hairlines. */
 export function StatGrid({ min, children }: StatGridProps) {
 	return (
-		<div
-			className="stat-grid rise"
-			style={min !== undefined ? ({ "--stat-min": `${min}px` } as CSSProperties) : undefined}
-		>
+		<div className="stat-grid rise" style={min !== undefined ? { "--stat-min": `${min}px` } : undefined}>
 			{children}
 		</div>
 	);
@@ -80,12 +77,6 @@ export function Delta({ change, good = "up" }: StatDelta) {
 			{pct >= 100 ? pct.toFixed(0) : pct.toFixed(1)}%
 		</span>
 	);
-}
-
-/** Relative change from `previous` to `current`; `null` when there is no baseline. */
-export function relativeChange(current: number, previous: number): number | null {
-	if (previous === 0) return current === 0 ? 0 : null;
-	return (current - previous) / previous;
 }
 
 function useChangeFlash(value: string | number | null): boolean {

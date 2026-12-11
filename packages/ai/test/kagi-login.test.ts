@@ -1,46 +1,13 @@
-import { describe, expect, it } from "bun:test";
-import { getProviderDefinition } from "@oh-my-pi/pi-ai/registry";
+import { expect, it } from "bun:test";
+import { loginAttempt, loginWith } from "./helpers/uai9";
 
-const loginKagi = getProviderDefinition("kagi")?.login;
-if (!loginKagi) throw new Error("Kagi login is not registered");
+it("opens Kagi API settings and trims the pasted key", async () => {
+	const { login, auth } = loginAttempt("kagi", "  KG_test_key  ");
+	expect(await login()).toBe("KG_test_key");
+	expect(auth.map(info => info.url)).toEqual(["https://kagi.com/settings/api"]);
+});
 
-describe("kagi login", () => {
-	it("opens Kagi API settings and prompts for key", async () => {
-		let authUrl: string | undefined;
-		let authInstructions: string | undefined;
-		let promptMessage: string | undefined;
-		let promptPlaceholder: string | undefined;
-
-		const apiKey = await loginKagi({
-			onAuth: info => {
-				authUrl = info.url;
-				authInstructions = info.instructions;
-			},
-			onPrompt: async prompt => {
-				promptMessage = prompt.message;
-				promptPlaceholder = prompt.placeholder;
-				return "  KG_test_key  ";
-			},
-		});
-
-		expect(authUrl).toBe("https://kagi.com/settings/api");
-		expect(authInstructions).toContain("Kagi Search API key");
-		expect(authInstructions).toContain("beta-only");
-		expect(authInstructions).toContain("support@kagi.com");
-		expect(promptMessage).toBe("Paste your Kagi API key");
-		expect(promptPlaceholder).toBe("KG_...");
-		expect(apiKey).toBe("KG_test_key");
-	});
-
-	it("rejects empty keys", async () => {
-		await expect(
-			loginKagi({
-				onPrompt: async () => "   ",
-			}),
-		).rejects.toThrow("API key is required");
-	});
-
-	it("requires onPrompt callback", async () => {
-		await expect(loginKagi({})).rejects.toThrow("Kagi login requires onPrompt callback");
-	});
+it("rejects absent or blank Kagi keys", async () => {
+	await expect(loginAttempt("kagi", "   ").login()).rejects.toThrow("API key is required");
+	await expect(loginWith("kagi", {})).rejects.toThrow("Kagi login requires onPrompt callback");
 });

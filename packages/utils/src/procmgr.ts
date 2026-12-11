@@ -1,11 +1,10 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { Process, ProcessStatus } from "@oh-my-pi/pi-natives";
-import type { Subprocess } from "bun";
-import { getAgentDir, getProjectDir, MAIN_CONFIG_FILENAMES } from "./dirs";
+import { getAgentDir, MAIN_CONFIG_FILENAMES } from "./dirs";
+import { getDotenvProjectDir } from "./dotenv-pin";
 import { $env, filterChildShellEnv } from "./env";
 import { isExecutable } from "./executable";
-import { $which } from "./which";
+import { $which, $whichAll } from "./which";
 
 export { isExecutable };
 export interface ShellConfig {
@@ -29,22 +28,14 @@ let cachedCustomShellConfig: ShellConfig | null = null;
  * until the first refresh, so spawn environments are built from the live environment.
  */
 let capturedChildShellEnv: Record<string, string> | undefined;
-/**
- * Project whose dotenv values the spawn environment filters out: the one current
- * when it was first built or captured.
- * That is normally the launch project, whose dotenv files Bun and omp load into
- * `process.env`; a later session in another project must not receive them.
- */
-let spawnEnvProjectDir: string | undefined;
 
 /**
  * Build the spawn environment (cached).
  */
 function buildSpawnEnv(shell: string): Record<string, string> {
 	const noCI = $env.PI_BASH_NO_CI || $env.CLAUDE_BASH_NO_CI;
-	spawnEnvProjectDir ??= getProjectDir();
 	return {
-		...(capturedChildShellEnv ?? filterChildShellEnv(Bun.env, spawnEnvProjectDir)),
+		...(capturedChildShellEnv ?? filterChildShellEnv(Bun.env, getDotenvProjectDir())),
 		SHELL: shell,
 		GIT_EDITOR: "true",
 		GPG_TTY: "not a tty",
@@ -142,7 +133,7 @@ export function resolveBasicShell(): string | undefined {
  * Resolve the external shell to advertise on Windows.
  *
  * A host bash is OPTIONAL: bash tool commands always execute in the embedded
- * brush-core shell. The resolved binary only serves the spawn-a-shell paths
+ * bash engine. The resolved binary only serves the spawn-a-shell paths
  * (interactive PTY sessions, ACP client terminals, SHELL env), so this
  * prefers a real Git Bash when one exists and otherwise falls back to
  * cmd.exe — it never fails.
@@ -151,7 +142,7 @@ export function resolveBasicShell(): string | undefined {
  * 1. Git for Windows install roots (machine + per-user installers)
  * 2. scoop installs — scoop's git manifest sets GIT_INSTALL_ROOT and shims
  *    sh.exe/git.exe but never bash.exe, so PATH lookup alone misses it
- * 3. bash.exe on PATH (Cygwin, MSYS2, ...)
+ * 3. bash.exe on PATH (Cygwin, MSYS2, ...), skipping the WSL launcher
  * 4. sh.exe on PATH (Git for Windows' sh.exe is bash; prefer a sibling
  *    bash.exe when present)
  * 5. cmd.exe from ComSpec
@@ -173,7 +164,13 @@ export function resolveWindowsShell(env: Record<string, string | undefined> = Bu
 		if (fs.existsSync(candidate)) return candidate;
 	}
 
-	const bashOnPath = $which("bash.exe");
+	// `System32\bash.exe` (and its WindowsApps alias) launches WSL: a Linux shell that cannot run
+	// Windows paths or programs as given.
+	const systemRoot = `${(env.SystemRoot || env.windir || "C:\\Windows").toLowerCase()}\\`;
+	const bashOnPath = $whichAll("bash.exe").find(candidate => {
+		const lower = candidate.toLowerCase();
+		return !lower.startsWith(systemRoot) && !lower.includes("\\microsoft\\windowsapps\\");
+	});
 	if (bashOnPath) return bashOnPath;
 
 	const shOnPath = $which("sh.exe");
@@ -223,8 +220,7 @@ export function getShellConfig(customShellPath?: string, options: ShellConfigOpt
  * session-scoped variables; later writes reach child shells only at the next call.
  */
 export function refreshShellConfigCache(): void {
-	spawnEnvProjectDir ??= getProjectDir();
-	capturedChildShellEnv = filterChildShellEnv(Bun.env, spawnEnvProjectDir);
+	capturedChildShellEnv = filterChildShellEnv(Bun.env, getDotenvProjectDir());
 	cachedDefaultShellConfig = null;
 	cachedCustomShellConfig = null;
 }
@@ -236,7 +232,6 @@ export function refreshShellConfigCache(): void {
  */
 export function __resetShellConfigCacheForTests(): void {
 	capturedChildShellEnv = undefined;
-	spawnEnvProjectDir = undefined;
 	cachedDefaultShellConfig = null;
 	cachedCustomShellConfig = null;
 }
@@ -256,28 +251,4 @@ function resolveDefaultShell(): string {
 
 	// 4. Fallback: use basic shell
 	return resolveBasicShell() ?? "sh";
-}
-
-/**
- * Check if a process is running.
- */
-export function isPidRunning(pid: number | Subprocess): boolean {
-	if (typeof pid !== "number") {
-		if (pid.killed) return false;
-		if (pid.exitCode !== null) return false;
-		return true;
-	}
-
-	return Process.fromPid(pid)?.status() === ProcessStatus.Running;
-}
-
-export async function onProcessExit(proc: Subprocess | number, abortSignal?: AbortSignal): Promise<boolean> {
-	if (typeof proc !== "number") {
-		return proc.exited.then(
-			() => true,
-			() => true,
-		);
-	}
-
-	return (await Process.fromPid(proc)?.waitForExit({ signal: abortSignal })) ?? true;
 }

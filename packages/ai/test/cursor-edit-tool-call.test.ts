@@ -9,6 +9,7 @@ import {
 	processInteractionUpdate,
 	type ToolCallState,
 } from "@oh-my-pi/pi-ai/providers/cursor";
+import { CursorExecOrder } from "@oh-my-pi/pi-ai/providers/cursor/exec-order";
 import type {
 	AssistantMessage,
 	CursorExecHandlers,
@@ -19,12 +20,15 @@ import { kCursorExecResolved, kStreamingBlockKind } from "@oh-my-pi/pi-ai/utils/
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import {
 	AgentClientMessageSchema,
+	type AgentServerMessage,
 	AgentServerMessageSchema,
 	EditErrorSchema,
 	EditResultSchema,
 	EditToolCallSchema,
+	type ExecServerMessage,
 	ExecServerMessageSchema,
 	ReadArgsSchema,
+	ShellArgsSchema,
 	ToolCallSchema,
 	WriteArgsSchema,
 } from "@oh-my-pi/pi-catalog/discovery/cursor-proto";
@@ -34,207 +38,143 @@ const EDIT_ID = "tool_7aef3020-f275-4579-887c-34106e146f7";
 const ENVELOPE_ID = "call-edit-1";
 const TARGET = "/tmp/omp-cursor-edit-probe/note.txt";
 
-function cursorAssistantMessage(): AssistantMessage {
-	return {
+function toolResult(toolCallId: string, toolName: string, text = "ok"): ToolResultMessage {
+	return { role: "toolResult", toolCallId, toolName, content: [{ type: "text", text }], isError: false, timestamp: 1 };
+}
+
+/** The StrReplace call as the server reports it; `error` attaches a failed EditResult. */
+function editToolCall(error?: string) {
+	const result =
+		error === undefined
+			? undefined
+			: create(EditResultSchema, {
+					result: { case: "error", value: create(EditErrorSchema, { path: TARGET, error }) },
+				});
+	const value = create(EditToolCallSchema, { args: { path: TARGET, streamContent: "orange" }, result });
+	return create(ToolCallSchema, { toolCallId: EDIT_ID, tool: { case: "editToolCall", value } });
+}
+
+let execSeq = 0;
+function exec(message: ExecServerMessage["message"]) {
+	execSeq++;
+	const value = create(ExecServerMessageSchema, { id: execSeq, execId: `exec-${execSeq}`, message });
+	return create(AgentServerMessageSchema, { message: { case: "execServerMessage", value } });
+}
+const execRead = (value: { path: string; toolCallId: string; offset?: number; limit?: number }) =>
+	exec({ case: "readArgs", value: create(ReadArgsSchema, value) });
+const execWrite = (fileText = "orange\n") =>
+	exec({ case: "writeArgs", value: create(WriteArgsSchema, { path: TARGET, toolCallId: EDIT_ID, fileText }) });
+const execShell = (command: string, toolCallId = "call-shell") =>
+	exec({ case: "shellArgs", value: create(ShellArgsSchema, { toolCallId, command }) });
+
+/**
+ * One Cursor run with production exec ordering: default handlers log their kind; captures tool results,
+ * settled edit cards, and wire frames written back.
+ */
+function harness(overrides: CursorExecHandlers = {}) {
+	const log: string[] = [];
+	const logged =
+		(kind: string, toolName = kind) =>
+		async (args: { toolCallId: string }) => {
+			log.push(kind);
+			return toolResult(args.toolCallId, toolName);
+		};
+	const handlers = { read: logged("read"), shell: logged("shell", "bash"), write: logged("write"), ...overrides };
+	const zero = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
+	const output: AssistantMessage = {
 		role: "assistant",
 		content: [],
 		api: "cursor-agent",
 		provider: "cursor",
 		model: "cursor-composer-2.5",
-		usage: {
-			input: 0,
-			output: 0,
-			cacheRead: 0,
-			cacheWrite: 0,
-			totalTokens: 0,
-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-		},
+		usage: { ...zero, totalTokens: 0, cost: { ...zero, total: 0 } },
 		stopReason: "stop",
 		timestamp: 0,
 	};
-}
-
-function newBlockState(onToolResult?: CursorToolResultHandler): BlockState {
-	let textBlock: BlockState["currentTextBlock"] = null;
-	let thinkingBlock: BlockState["currentThinkingBlock"] = null;
-	let toolCall: ToolCallState | null = null;
-	return {
-		get currentTextBlock() {
-			return textBlock;
-		},
-		get currentThinkingBlock() {
-			return thinkingBlock;
-		},
-		get currentToolCall() {
-			return toolCall;
-		},
+	const stream = new AssistantMessageEventStream();
+	const results: ToolResultMessage[] = [];
+	const settled: ToolResultMessage[] = [];
+	const written: Uint8Array[] = [];
+	const record: CursorToolResultHandler = result => {
+		results.push(result);
+		return result;
+	};
+	const state: BlockState = {
+		currentTextBlock: null,
+		currentThinkingBlock: null,
+		currentToolCall: null,
 		openToolCalls: new Map(),
 		resolvedMcpToolCallIds: new Set(),
 		firstTokenTime: undefined,
 		setTextBlock: b => {
-			textBlock = b;
+			state.currentTextBlock = b;
 		},
 		setThinkingBlock: b => {
-			thinkingBlock = b;
+			state.currentThinkingBlock = b;
 		},
 		setToolCall: t => {
-			toolCall = t;
+			state.currentToolCall = t;
 		},
 		setFirstTokenTime: () => {},
-		onToolResult,
+		onToolResult: record,
+		onEditSettled: result => settled.push(result),
+		execOrder: new CursorExecOrder(),
 	};
-}
-
-function editToolCall(path: string, streamContent?: string) {
+	const writer = { write: (frame: Uint8Array) => void written.push(frame) };
+	const update = (message: unknown) =>
+		processInteractionUpdate({ message }, output, stream, state, { sawTokenDelta: false });
 	return {
-		toolCallId: EDIT_ID,
-		tool: {
-			case: "editToolCall" as const,
-			value: { args: { path, streamContent } },
-		},
-	};
-}
-
-function startEdit(output: AssistantMessage, stream: AssistantMessageEventStream, state: BlockState): void {
-	processInteractionUpdate(
-		{
-			message: {
-				case: "toolCallStarted",
-				value: { callId: ENVELOPE_ID, toolCall: editToolCall(TARGET, "orange") },
-			},
-		},
-		output,
-		stream,
+		log,
 		state,
-		{ sawTokenDelta: false },
-	);
-}
-
-function mockH2() {
-	const written: unknown[] = [];
-	return {
+		results,
+		settled,
 		written,
-		h2Request: {
-			write: (chunk: unknown) => {
-				written.push(chunk);
-				return true;
-			},
-		} as unknown as Parameters<typeof handleServerMessage>[5],
+		update,
+		dispatch: (msg: AgentServerMessage) =>
+			handleServerMessage(
+				msg,
+				output,
+				stream,
+				state,
+				new Map(),
+				writer,
+				handlers,
+				record,
+				{ sawTokenDelta: false },
+				[],
+			),
+		start: () => update({ case: "toolCallStarted", value: { callId: ENVELOPE_ID, toolCall: editToolCall() } }),
+		complete: (toolCall: unknown = editToolCall()) =>
+			update({ case: "toolCallCompleted", value: { callId: ENVELOPE_ID, toolCall } }),
+		flush: () => flushOpenToolCalls(output, stream, state),
+		toolCalls: () => output.content.filter((block): block is ToolCallState => block.type === "toolCall"),
 	};
 }
 
-function execRead(value: { path?: string; toolCallId?: string }) {
-	return create(AgentServerMessageSchema, {
-		message: {
-			case: "execServerMessage",
-			value: create(ExecServerMessageSchema, {
-				id: 1,
-				execId: "exec-readArgs",
-				message: { case: "readArgs", value: create(ReadArgsSchema, value) },
-			}),
-		},
-	});
-}
-
-function execWrite(value: { path?: string; fileText?: string; toolCallId?: string }) {
-	return create(AgentServerMessageSchema, {
-		message: {
-			case: "execServerMessage",
-			value: create(ExecServerMessageSchema, {
-				id: 1,
-				execId: "exec-writeArgs",
-				message: { case: "writeArgs", value: create(WriteArgsSchema, value) },
-			}),
-		},
-	});
-}
+const errorSummary = (results: ToolResultMessage[]) =>
+	results.map(result => [result.toolCallId, result.toolName, result.isError]);
 
 describe("cursor native editToolCall (StrReplace)", () => {
 	it("opens one edit block and does not synthesize read/write cards for its materialization", async () => {
-		const output = cursorAssistantMessage();
-		const stream = new AssistantMessageEventStream();
-		const toolResults: ToolResultMessage[] = [];
-		const state = newBlockState(result => {
-			toolResults.push(result);
-			return result;
-		});
 		const readPaths: string[] = [];
-		const { h2Request } = mockH2();
-		const execHandlers: CursorExecHandlers = {
-			async read(args) {
+		const frames: unknown[] = [];
+		const run = harness({
+			async read(args, frame) {
 				readPaths.push(args.path);
-				return {
-					role: "toolResult",
-					toolCallId: args.toolCallId,
-					toolName: "read",
-					content: [{ type: "text", text: "Hello from OMP probe.\nThe fruit is apple.\nGoodbye.\n" }],
-					isError: false,
-					timestamp: 1,
-				} satisfies ToolResultMessage;
+				frames.push(frame);
+				return toolResult(args.toolCallId, "read", "The fruit is apple.\n");
 			},
-			async write(args) {
-				return {
-					role: "toolResult",
-					toolCallId: args.toolCallId,
-					toolName: "write",
-					content: [{ type: "text", text: "wrote" }],
-					isError: false,
-					timestamp: 2,
-				} satisfies ToolResultMessage;
+			async write(args, frame) {
+				frames.push(frame);
+				return toolResult(args.toolCallId, "write", "wrote");
 			},
-		};
+		});
+		run.start();
+		await run.dispatch(execRead({ path: TARGET, toolCallId: EDIT_ID }));
+		await run.dispatch(execWrite("The fruit is orange.\n"));
+		run.complete();
 
-		startEdit(output, stream, state);
-
-		await handleServerMessage(
-			execRead({ path: TARGET, toolCallId: EDIT_ID }),
-			output,
-			stream,
-			state,
-			new Map(),
-			h2Request,
-			execHandlers,
-			result => {
-				toolResults.push(result);
-				return result;
-			},
-			{ sawTokenDelta: false },
-			[],
-		);
-		await handleServerMessage(
-			execWrite({
-				path: TARGET,
-				toolCallId: EDIT_ID,
-				fileText: "Hello from OMP probe.\nThe fruit is orange.\nGoodbye.\n",
-			}),
-			output,
-			stream,
-			state,
-			new Map(),
-			h2Request,
-			execHandlers,
-			result => {
-				toolResults.push(result);
-				return result;
-			},
-			{ sawTokenDelta: false },
-			[],
-		);
-
-		processInteractionUpdate(
-			{
-				message: {
-					case: "toolCallCompleted",
-					value: { callId: ENVELOPE_ID, toolCall: editToolCall(TARGET, "orange") },
-				},
-			},
-			output,
-			stream,
-			state,
-			{ sawTokenDelta: false },
-		);
-
-		const calls = output.content.filter((block): block is ToolCallState => block.type === "toolCall");
+		const calls = run.toolCalls();
 		expect(calls).toHaveLength(1);
 		expect(calls[0]?.name).toBe("edit");
 		expect(calls[0]?.id).toBe(EDIT_ID);
@@ -242,47 +182,76 @@ describe("cursor native editToolCall (StrReplace)", () => {
 		expect(calls[0]?.[kCursorExecResolved]).toBe(true);
 		expect(calls[0]?.arguments).toEqual({ path: TARGET, stream_content: "orange" });
 		expect(readPaths).toEqual([`${TARGET}:raw`]);
-		expect(toolResults.map(result => result.toolName)).toEqual(["edit"]);
-		expect(toolResults[0]?.toolCallId).toBe(EDIT_ID);
-		expect(toolResults[0]?.isError).toBe(false);
+		expect(frames).toEqual([{ editMaterialization: true }, { editMaterialization: true }]);
+		expect(errorSummary(run.results)).toEqual([[EDIT_ID, "edit", false]]);
+		// The write landed, so the completion leaves the live card to the write's result.
+		expect(run.settled).toEqual([]);
 	});
 
-	it("still synthesizes a read block when the exec id is not an editToolCall", async () => {
-		const output = cursorAssistantMessage();
-		const stream = new AssistantMessageEventStream();
-		const { h2Request } = mockH2();
-		const readPaths: string[] = [];
-		const execHandlers: CursorExecHandlers = {
-			async read(args) {
-				readPaths.push(args.path);
-				return {
-					role: "toolResult",
-					toolCallId: args.toolCallId,
-					toolName: "read",
-					content: [{ type: "text", text: "plain" }],
-					isError: false,
-					timestamp: 1,
-				} satisfies ToolResultMessage;
+	it("does not invent a closed-connection error after writeArgs already paired", async () => {
+		const run = harness();
+		run.start();
+		await run.dispatch(execWrite());
+		run.flush();
+		expect(run.results.map(result => result.isError)).toEqual([false]);
+	});
+
+	it.each([
+		["a wire EditResult error", editToolCall("permission denied"), "permission denied"],
+		["a completion with no EditResult", editToolCall(), "no result"],
+	])("pairs %s as a failed edit and settles its live card", (_label, completed, message) => {
+		const run = harness();
+		run.start();
+		run.complete(completed);
+		expect(errorSummary(run.results)).toEqual([[EDIT_ID, "edit", true]]);
+		expect(run.results[0]?.content.some(part => part.type === "text" && part.text.includes(message))).toBe(true);
+		expect(run.settled).toEqual(run.results);
+	});
+
+	it("pairs an interrupted cursor-edit when the transport dies before writeArgs", () => {
+		const run = harness();
+		run.start();
+		expect(run.results).toHaveLength(0);
+		run.flush();
+		expect(errorSummary(run.results)).toEqual([[EDIT_ID, "edit", true]]);
+		// The materializing read surfaced no call, so the flush must end the live card itself.
+		expect(run.settled).toEqual(run.results);
+	});
+
+	it("appends streamContentDelta onto the open edit block", () => {
+		const run = harness();
+		run.start();
+		run.update({
+			case: "toolCallDelta",
+			value: {
+				callId: ENVELOPE_ID,
+				toolCallDelta: { delta: { case: "editToolCallDelta", value: { streamContentDelta: " peel" } } },
 			},
-		};
+		});
+		expect(run.toolCalls()[0]?.arguments.stream_content).toBe("orange peel");
+	});
 
-		await handleServerMessage(
-			execRead({ path: TARGET, toolCallId: "call-read-plain" }),
-			output,
-			stream,
-			newBlockState(),
-			new Map(),
-			h2Request,
-			execHandlers,
-			undefined,
-			{ sawTokenDelta: false },
-			[],
-		);
-
-		const calls = output.content.filter(block => block.type === "toolCall");
-		expect(calls).toHaveLength(1);
-		expect(calls[0]?.name).toBe("read");
-		expect(readPaths).toEqual([`${TARGET}:raw`]);
+	it.each([
+		["still synthesizes a read card for a non-edit exec id", "call-read-plain", {}, ":raw", ["edit", "read"]],
+		[
+			"composes a ranged edit-owned read as one :raw selector",
+			EDIT_ID,
+			{ offset: 2, limit: 1 },
+			":raw:2+1",
+			["edit"],
+		],
+	])("%s", async (_label, toolCallId, range, selector, calls) => {
+		const reads: unknown[] = [];
+		const run = harness({
+			async read(args) {
+				reads.push([args.path, args.offset, args.limit]);
+				return toolResult(args.toolCallId, "read", "line");
+			},
+		});
+		run.start();
+		await run.dispatch(execRead({ path: TARGET, toolCallId, ...range }));
+		expect(reads).toEqual([[`${TARGET}${selector}`, undefined, undefined]]);
+		expect(run.toolCalls().map(call => call.name)).toEqual(calls);
 	});
 
 	/** Materialize `fullText` through a capped local read and return Cursor's decoded read result. */
@@ -291,41 +260,19 @@ describe("cursor native editToolCall (StrReplace)", () => {
 		try {
 			const target = path.join(dir, "big.txt");
 			await Bun.write(target, fullText);
-			const output = cursorAssistantMessage();
-			const stream = new AssistantMessageEventStream();
-			const state = newBlockState();
-			const { h2Request, written } = mockH2();
-			startEdit(output, stream, state);
-			await handleServerMessage(
-				execRead({ path: target, toolCallId: EDIT_ID }),
-				output,
-				stream,
-				state,
-				new Map(),
-				h2Request,
-				{
-					async read() {
-						return {
-							role: "toolResult",
-							toolCallId: EDIT_ID,
-							toolName: "read",
-							content: [{ type: "text", text: fullText.split("\n").slice(0, 300).join("\n") }],
-							details: {
-								fileSize: Buffer.byteLength(fullText),
-								truncation: { truncated: true },
-								meta: { source: { type: "path", value: target } },
-							},
-							isError: false,
-							timestamp: 1,
-						};
+			const run = harness({
+				read: async () => ({
+					...toolResult(EDIT_ID, "read", fullText.split("\n").slice(0, 300).join("\n")),
+					details: {
+						fileSize: Buffer.byteLength(fullText),
+						truncation: { truncated: true },
+						meta: { source: { type: "path", value: target } },
 					},
-				},
-				undefined,
-				{ sawTokenDelta: false },
-				[],
-			);
-			const frame = written[0];
-			if (!Buffer.isBuffer(frame)) throw new Error("expected Cursor response bytes");
+				}),
+			});
+			run.start();
+			await run.dispatch(execRead({ path: target, toolCallId: EDIT_ID }));
+			const frame = Buffer.from(run.written[0]);
 			const answer = fromBinary(AgentClientMessageSchema, frame.subarray(5, 5 + frame.readUInt32BE(1)));
 			if (answer.message.case !== "execClientMessage" || answer.message.value.message.case !== "readResult") {
 				throw new Error("expected read result");
@@ -345,223 +292,110 @@ describe("cursor native editToolCall (StrReplace)", () => {
 	});
 
 	it("fails StrReplace materialization instead of loading a file past the size cap", async () => {
-		const line = `${"x".repeat(1023)}\n`;
-		const result = await materializeCappedRead(line.repeat(4 * 1024 + 1));
+		const result = await materializeCappedRead(`${"x".repeat(1023)}\n`.repeat(4 * 1024 + 1));
 		if (result.case !== "error") throw new Error(`expected read error, got ${result.case}`);
 		expect(result.value.error).toContain("line-range read");
 	});
+});
 
-	it("appends streamContentDelta onto the open edit block", () => {
-		const output = cursorAssistantMessage();
-		const stream = new AssistantMessageEventStream();
-		const state = newBlockState();
-		startEdit(output, stream, state);
-
-		processInteractionUpdate(
-			{
-				message: {
-					case: "toolCallDelta",
-					value: {
-						callId: ENVELOPE_ID,
-						toolCallDelta: {
-							delta: { case: "editToolCallDelta", value: { streamContentDelta: " peel" } },
-						},
-					},
-				},
-			},
-			output,
-			stream,
-			state,
-			{ sawTokenDelta: false },
-		);
-
-		const block = output.content[0];
-		expect(block?.type).toBe("toolCall");
-		if (block?.type !== "toolCall") throw new Error("expected edit block");
-		expect(block.arguments.stream_content).toBe("orange peel");
-	});
-
-	it("pairs a wire EditResult error as a failed edit, not Edit completed", () => {
-		const output = cursorAssistantMessage();
-		const stream = new AssistantMessageEventStream();
-		const toolResults: ToolResultMessage[] = [];
-		const state = newBlockState(result => {
-			toolResults.push(result);
-			return result;
-		});
-		startEdit(output, stream, state);
-
-		const completed = create(ToolCallSchema, {
-			toolCallId: EDIT_ID,
-			tool: {
-				case: "editToolCall",
-				value: create(EditToolCallSchema, {
-					args: { path: TARGET, streamContent: "orange" },
-					result: create(EditResultSchema, {
-						result: {
-							case: "error",
-							value: create(EditErrorSchema, { path: TARGET, error: "permission denied" }),
-						},
-					}),
-				}),
-			},
-		});
-		processInteractionUpdate(
-			{ message: { case: "toolCallCompleted", value: { callId: ENVELOPE_ID, toolCall: completed } } },
-			output,
-			stream,
-			state,
-			{ sawTokenDelta: false },
-		);
-
-		expect(toolResults).toHaveLength(1);
-		expect(toolResults[0]?.toolName).toBe("edit");
-		expect(toolResults[0]?.isError).toBe(true);
-		expect(
-			toolResults[0]?.content.some(part => part.type === "text" && part.text.includes("permission denied")),
-		).toBe(true);
-	});
-
-	it("pairs an interrupted cursor-edit when the transport dies before writeArgs", () => {
-		const output = cursorAssistantMessage();
-		const stream = new AssistantMessageEventStream();
-		const toolResults: ToolResultMessage[] = [];
-		const state = newBlockState(result => {
-			toolResults.push(result);
-			return result;
-		});
-		startEdit(output, stream, state);
-		expect(toolResults).toHaveLength(0);
-
-		flushOpenToolCalls(output, stream, state);
-
-		expect(toolResults).toHaveLength(1);
-		expect(toolResults[0]?.toolCallId).toBe(EDIT_ID);
-		expect(toolResults[0]?.toolName).toBe("edit");
-		expect(toolResults[0]?.isError).toBe(true);
-	});
-
-	it("treats a completion with no EditResult as a failed edit", () => {
-		const output = cursorAssistantMessage();
-		const stream = new AssistantMessageEventStream();
-		const toolResults: ToolResultMessage[] = [];
-		const state = newBlockState(result => {
-			toolResults.push(result);
-			return result;
-		});
-		startEdit(output, stream, state);
-
-		processInteractionUpdate(
-			{
-				message: {
-					case: "toolCallCompleted",
-					value: { callId: ENVELOPE_ID, toolCall: editToolCall(TARGET, "orange") },
-				},
-			},
-			output,
-			stream,
-			state,
-			{ sawTokenDelta: false },
-		);
-
-		expect(toolResults).toHaveLength(1);
-		expect(toolResults[0]?.isError).toBe(true);
-		expect(toolResults[0]?.content.some(part => part.type === "text" && part.text.includes("no result"))).toBe(true);
-	});
-
-	it("does not invent a closed-connection error after writeArgs already paired", async () => {
-		const output = cursorAssistantMessage();
-		const stream = new AssistantMessageEventStream();
-		const toolResults: ToolResultMessage[] = [];
-		const state = newBlockState(result => {
-			toolResults.push(result);
-			return result;
-		});
-		const { h2Request } = mockH2();
-		const execHandlers: CursorExecHandlers = {
+describe("cursor exec frames keep tool-batch order", () => {
+	it("runs a call issued after a StrReplace against the written file", async () => {
+		const run = harness({
 			async write(args) {
-				return {
-					role: "toolResult",
-					toolCallId: args.toolCallId,
-					toolName: "write",
-					content: [{ type: "text", text: "wrote" }],
-					isError: false,
-					timestamp: 2,
-				} satisfies ToolResultMessage;
+				run.log.push("write");
+				await Bun.sleep(5);
+				run.log.push("written");
+				return toolResult(args.toolCallId, "write");
 			},
-		};
-		startEdit(output, stream, state);
-		await handleServerMessage(
-			execWrite({ path: TARGET, toolCallId: EDIT_ID, fileText: "orange\n" }),
-			output,
-			stream,
-			state,
-			new Map(),
-			h2Request,
-			execHandlers,
-			result => {
-				toolResults.push(result);
-				return result;
-			},
-			{ sawTokenDelta: false },
-			[],
-		);
-		expect(toolResults).toHaveLength(1);
-		expect(toolResults[0]?.isError).toBe(false);
+		});
+		run.start();
+		const read = run.dispatch(execRead({ path: TARGET, toolCallId: EDIT_ID }));
+		const shell = run.dispatch(execShell("luac -p note.txt"));
+		await read;
+		expect(run.log).toEqual(["read"]);
 
-		flushOpenToolCalls(output, stream, state);
-
-		expect(toolResults).toHaveLength(1);
-		expect(toolResults[0]?.isError).toBe(false);
+		await Promise.all([run.dispatch(execWrite()), shell]);
+		expect(run.log).toEqual(["read", "write", "written", "shell"]);
 	});
 
-	it("composes a ranged edit-owned read as one :raw selector", async () => {
-		const output = cursorAssistantMessage();
-		const stream = new AssistantMessageEventStream();
-		const { h2Request } = mockH2();
-		const readPaths: string[] = [];
-		const execHandlers: CursorExecHandlers = {
-			async read(args) {
-				readPaths.push(args.path);
-				expect(args.offset).toBeUndefined();
-				expect(args.limit).toBeUndefined();
-				return {
-					role: "toolResult",
-					toolCallId: args.toolCallId,
-					toolName: "read",
-					content: [{ type: "text", text: "line" }],
-					isError: false,
-					timestamp: 1,
-				} satisfies ToolResultMessage;
+	it("reads a StrReplace's file only after a call issued before it finished", async () => {
+		const { promise: shellGate, resolve: openShell } = Promise.withResolvers<void>();
+		const run = harness({
+			async shell(args) {
+				run.log.push("shell");
+				await shellGate;
+				run.log.push("shell done");
+				return toolResult(args.toolCallId, "bash");
 			},
-		};
-		const state = newBlockState();
-		startEdit(output, stream, state);
-		await handleServerMessage(
-			create(AgentServerMessageSchema, {
-				message: {
-					case: "execServerMessage",
-					value: create(ExecServerMessageSchema, {
-						id: 1,
-						execId: "exec-read-range",
-						message: {
-							case: "readArgs",
-							value: create(ReadArgsSchema, { path: TARGET, toolCallId: EDIT_ID, offset: 2, limit: 1 }),
-						},
-					}),
-				},
-			}),
-			output,
-			stream,
-			state,
-			new Map(),
-			h2Request,
-			execHandlers,
-			undefined,
-			{ sawTokenDelta: false },
-			[],
-		);
+		});
+		const shell = run.dispatch(execShell("sed -i s/apple/orange/ note.txt"));
+		run.start();
+		const read = run.dispatch(execRead({ path: TARGET, toolCallId: EDIT_ID }));
+		await Bun.sleep(5);
+		expect(run.log).toEqual(["shell"]);
 
-		expect(readPaths).toEqual([`${TARGET}:raw:2+1`]);
+		openShell();
+		await Promise.all([shell, read]);
+		expect(run.log).toEqual(["shell", "shell done", "read"]);
+	});
+
+	it("runs two shell frames together", async () => {
+		const { promise: gate, resolve: open } = Promise.withResolvers<void>();
+		const run = harness({
+			async shell(args) {
+				run.log.push(`start ${args.toolCallId}`);
+				await gate;
+				return toolResult(args.toolCallId, "bash");
+			},
+		});
+		const first = run.dispatch(execShell("sleep 1", "call-a"));
+		const second = run.dispatch(execShell("sleep 1", "call-b"));
+		await Bun.sleep(0); // one macrotask: a frame free to start reaches its handler
+		expect(run.log).toEqual(["start call-a", "start call-b"]);
+		open();
+		await Promise.all([first, second]);
+	});
+
+	it("runs a plain read frame only after an earlier shell frame finished", async () => {
+		const { promise: gate, resolve: open } = Promise.withResolvers<void>();
+		const run = harness({
+			async shell(args) {
+				run.log.push("shell");
+				await gate;
+				run.log.push("shell done");
+				return toolResult(args.toolCallId, "bash");
+			},
+		});
+		const shell = run.dispatch(execShell("echo hi > note.txt"));
+		const read = run.dispatch(execRead({ path: TARGET, toolCallId: "call-read" }));
+		await Bun.sleep(0);
+		expect(run.log).toEqual(["shell"]);
+		open();
+		await Promise.all([shell, read]);
+		expect(run.log).toEqual(["shell", "shell done", "read"]);
+	});
+
+	type End = (run: { state: BlockState; complete: (toolCall: unknown) => void }) => void;
+	it.each<[string, string, End, string[], string[]]>([
+		["drops", "the run ends", run => run.state.execOrder?.close(), ["read"], ["edit"]],
+		[
+			"releases",
+			"the server completes it without writing",
+			run => run.complete(editToolCall("no match")),
+			["read", "shell"],
+			["edit", "bash"],
+		],
+	])("%s the calls waiting behind a StrReplace when %s", async (_verb, _when, end, expectedLog, expectedCalls) => {
+		const run = harness();
+		run.start();
+		await run.dispatch(execRead({ path: TARGET, toolCallId: EDIT_ID }));
+		const shell = run.dispatch(execShell("cat note.txt"));
+		await Bun.sleep(5);
+		expect(run.log).toEqual(["read"]);
+
+		end(run);
+		await shell;
+		expect(run.log).toEqual(expectedLog);
+		expect(run.toolCalls().map(call => call.name)).toEqual(expectedCalls);
 	});
 });

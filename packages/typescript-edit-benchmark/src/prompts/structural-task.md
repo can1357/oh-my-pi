@@ -1,37 +1,31 @@
 # Fix a bug in `{{filename}}`
 
-{{#when kind "==" "case-label"}}
+{% if kind == "case-label" %}
 In this file's `switch`, the value in `{{label}}` must be handled exactly like the case after it: add a fall-through `{{label}}` label directly before `{{before}}`.
-{{/when}}
-{{#when kind "==" "duplicate-block"}}
+{% elif kind == "duplicate-block" %}
 The block starting with `{{head}}` appears twice in a row — the second copy is a copy-paste accident. Delete the second copy and keep the first.
-{{/when}}
-{{#when kind "==" "move-block"}}
+{% elif kind == "move-block" %}
 The block starting with `{{head}}` was moved to the wrong place — it currently sits after `{{currentPrev}}`. Move it back so it comes directly before `{{destination}}`.
-{{/when}}
-{{#when kind "==" "wrap-if"}}
+{% elif kind == "wrap-if" %}
 A leftover debugging wrapper is redundant: remove the `if (true) {` on line {{wrapperLine}} together with its closing brace, and dedent the wrapped body one level.
-{{/when}}
-{{#when kind "==" "swap-blocks"}}
+{% elif kind == "swap-blocks" %}
 Two adjacent blocks are in the wrong order: the block starting with `{{secondHead}}` belongs before the block starting with `{{firstHead}}`. Swap the two blocks.
-{{/when}}
-{{#when kind "==" "swap-lines"}}
+{% elif kind == "swap-lines" %}
 Two adjacent statements are in the wrong order: `{{secondHead}}` belongs before `{{firstHead}}`. Swap the two statements.
-{{/when}}
-{{#when kind "==" "swap-if-else"}}
+{% elif kind == "swap-if-else" %}
 The branch bodies of `{{condition}}` are swapped: the current `else` body belongs under the `if`, and vice versa. Swap the two branch bodies.
-{{/when}}
+{% endif %}
 
-After the fix, the affected {{#when hunkCount ">" 1}}regions must{{else}}region must{{/when}} read exactly:
-{{#each hunks}}
-{{#if startLine}}
+After the fix, the affected {% if hunkCount > 1 %}regions must{% else %}region must{% endif %} read exactly:
+{% for hunk in hunks %}
+{% if hunk.startLine %}
 
-Around line {{startLine}}:
-{{/if}}
+Around line {{ hunk.startLine }}:
+{% endif %}
 
-{{../fence}}{{../language}}
-{{newCode}}
-{{../fence}}
-{{/each}}
+{{fence}}{{language}}
+{{ hunk.newCode }}
+{{fence}}
+{% endfor %}
 
 Make exactly this change; do not modify anything else.

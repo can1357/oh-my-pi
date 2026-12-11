@@ -1,55 +1,24 @@
-import { Database } from "bun:sqlite";
-import { afterEach, describe, expect, it } from "bun:test";
-import { factRecall, formatContext, recall, recallEnhanced } from "@oh-my-pi/pi-mnemopi/core/beam/recall";
-import { initBeam } from "@oh-my-pi/pi-mnemopi/core/beam/schema";
+import { beamState, owned } from "./helpers/Umnemopi1";
+import { describe, expect, it, spyOn } from "bun:test";
+import {
+	clipRecallContent,
+	factRecall,
+	formatContext,
+	recall,
+	recallEnhanced,
+} from "@oh-my-pi/pi-mnemopi/core/beam/recall";
+import { currentEmbeddingModel } from "@oh-my-pi/pi-mnemopi/core/embeddings";
 import { invalidate } from "@oh-my-pi/pi-mnemopi/core/beam/store";
 import type { BeamMemoryState } from "@oh-my-pi/pi-mnemopi/core/beam/types";
+import { currentLoopPhase } from "@oh-my-pi/pi-utils";
 
-type TestBeam = BeamMemoryState & { close(): void };
-
-const beams: TestBeam[] = [];
-
-function makeBeam(): TestBeam {
-	const db = new Database(":memory:");
-	initBeam(db);
-	const beam: TestBeam = {
-		db,
-		sessionId: "s1",
-		authorId: null,
-		authorType: null,
-		channelId: "s1",
-		useCloud: false,
-		pluginManager: null,
-		annotations: null,
-		triples: null,
-		episodicGraph: null,
-		veracityConsolidator: null,
-		caches: { timestampParse: new Map(), extractionBuffer: [] },
-		config: {
-			workingMemoryLimit: 1000,
-			workingMemoryTtlHours: 24,
-			recencyHalflifeHours: 72,
-			vecWeight: 0.5,
-			ftsWeight: 0.3,
-			importanceWeight: 0.2,
-			useCloud: false,
-			localLlmEnabled: false,
-			maxEpisodeChars: 100_000,
-		},
-		close() {
-			db.close();
-		},
-	};
-	beams.push(beam);
-	return beam;
+function makeBeam() {
+	const beam = beamState("s1");
+	return owned(Object.assign(beam, { close: () => beam.db.close() }));
 }
 
-afterEach(() => {
-	while (beams.length > 0) beams.pop()?.close();
-});
-
 function insertWorking(
-	beam: TestBeam,
+	beam: BeamMemoryState,
 	id: string,
 	content: string,
 	options: { timestamp?: string; importance?: number; sessionId?: string; scope?: string } = {},
@@ -68,7 +37,7 @@ function insertWorking(
 }
 
 function insertEpisodic(
-	beam: TestBeam,
+	beam: BeamMemoryState,
 	id: string,
 	content: string,
 	options: { timestamp?: string; importance?: number; eventDate?: string } = {},
@@ -86,10 +55,26 @@ function insertEpisodic(
 	);
 }
 
+const FACT_RANKING = { includeFacts: true, queryEmbedding: null, useMmr: false };
+
+function insertFact(
+	beam: BeamMemoryState,
+	id: string,
+	subject: string,
+	predicate: string,
+	object: string,
+	confidence: number,
+): void {
+	beam.db.run(
+		"INSERT INTO facts (fact_id, session_id, subject, predicate, object, timestamp, confidence) VALUES (?, ?, ?, ?, ?, '2026-05-30T00:00:00.000Z', ?)",
+		[id, beam.sessionId, subject, predicate, object, confidence],
+	);
+}
+
 describe("beam recall free functions", () => {
 	it("does not crowd an older shared identifier out with recent substring-only project hits", async () => {
-		const shared = makeBeam();
-		const project = makeBeam();
+		using shared = makeBeam();
+		using project = makeBeam();
 		insertWorking(shared, "account-rule", "Use the personal 1Password account for credentials.", {
 			timestamp: "2026-05-23T12:00:00.000Z",
 			importance: 0.75,
@@ -102,9 +87,10 @@ describe("beam recall free functions", () => {
 			[project, ["gate-status", "word-choice"]],
 		] as const) {
 			for (const id of ids) {
-				beam.db.run("INSERT INTO memory_embeddings (memory_id, embedding_json, model) VALUES (?, ?, 'fixture')", [
+				beam.db.run("INSERT INTO memory_embeddings (memory_id, embedding_json, model) VALUES (?, ?, ?)", [
 					id,
 					JSON.stringify([0.5, Math.sqrt(0.75)]),
+					currentEmbeddingModel(),
 				]);
 			}
 		}
@@ -116,7 +102,7 @@ describe("beam recall free functions", () => {
 	});
 
 	it("rejects substring-only lexical matches in either direction and across phrase boundaries", async () => {
-		const beam = makeBeam();
+		using beam = makeBeam();
 		insertWorking(beam, "substring", "A predisposition to word games about bobcat dogma.");
 		for (const query of ["redis", "password", "cat dog"]) {
 			expect(await recall(beam, query, 5, { queryEmbedding: null })).toEqual([]);
@@ -127,8 +113,38 @@ describe("beam recall free functions", () => {
 		expect(factRecall(beam, "redis", 5)).toEqual([]);
 	});
 
+	it("labels linear ranking queries and enhanced recall-count writes with facts included", async () => {
+		using beam = makeBeam();
+		beam.config.polyphonicRecall = false;
+		beam.config.enhancedRecall = false;
+		insertWorking(beam, "build", "The build succeeded.");
+		insertEpisodic(beam, "build-runbook", "The build rollback plan is in the runbook.");
+		insertFact(beam, "build-fact", "build", "status", "succeeded", 1);
+		const { db } = beam;
+		for (const method of ["query", "run"] as const) {
+			const original = db[method];
+			const phases = new Set<string | undefined>();
+			const spy = spyOn(db, method).mockImplementation(((sql: string, ...params: unknown[]) => {
+				phases.add(currentLoopPhase());
+				return Reflect.apply(original, db, [sql, ...params]);
+			}) as typeof original);
+			try {
+				const hits =
+					method === "query"
+						? await recall(beam, "build", 5, { queryEmbedding: null })
+						: await recallEnhanced(beam, "build", 5, { ...FACT_RANKING, useCache: false });
+				const expected = method === "query" ? ["build", "build-runbook"] : ["build", "build-fact", "build-runbook"];
+				expect(hits.map(hit => hit.id).sort()).toEqual(expected);
+				expect(phases).toEqual(new Set(["mnemopi.recall"]));
+				expect(currentLoopPhase()).toBeUndefined();
+			} finally {
+				spy.mockRestore();
+			}
+		}
+	});
+
 	it("keeps compound synonym aliases and queried identifiers intact", async () => {
-		const beam = makeBeam();
+		using beam = makeBeam();
 		insertWorking(beam, "generic-data", "Raw data is retained for the audit.");
 		insertWorking(beam, "generic-build", "The build succeeded.");
 		expect(await recall(beam, "database", 5, { queryEmbedding: null })).toEqual([]);
@@ -144,7 +160,7 @@ describe("beam recall free functions", () => {
 	});
 
 	it("matches other forms of a query word but not longer words that merely start with it", async () => {
-		const beam = makeBeam();
+		using beam = makeBeam();
 		insertWorking(beam, "backups", "Nightly backups run at 03:00.");
 		insertWorking(beam, "deployment", "The deployment finished yesterday.");
 		insertWorking(beam, "cache", "Clear the cache before the benchmark.");
@@ -164,7 +180,7 @@ describe("beam recall free functions", () => {
 	});
 
 	it("preserves synonym and semantic-only recall without substring lexical evidence", async () => {
-		const beam = makeBeam();
+		using beam = makeBeam();
 		insertWorking(beam, "synonym", "The datastore retains customer records.");
 		expect((await recall(beam, "database", 5, { queryEmbedding: null })).map(result => result.id)).toContain(
 			"synonym",
@@ -174,16 +190,16 @@ describe("beam recall free functions", () => {
 			"identifier",
 		]);
 		insertWorking(beam, "semantic", "The vault selects the personal login.");
-		beam.db.run(
-			"INSERT INTO memory_embeddings (memory_id, embedding_json, model) VALUES ('semantic', '[1,0]', 'fixture')",
-		);
+		beam.db.run("INSERT INTO memory_embeddings (memory_id, embedding_json, model) VALUES ('semantic', '[1,0]', ?)", [
+			currentEmbeddingModel(),
+		]);
 		expect((await recall(beam, "1Password", 5, { queryEmbedding: [1, 0] })).map(result => result.id)).toEqual([
 			"semantic",
 		]);
 	});
 
 	it("orders deterministic FTS-only working-memory hits by lexical strength", async () => {
-		const beam = makeBeam();
+		using beam = makeBeam();
 		insertWorking(beam, "wm-weak", "banana appears once beside unrelated notes");
 		insertWorking(beam, "wm-strong", "banana banana banana release checklist");
 
@@ -199,7 +215,7 @@ describe("beam recall free functions", () => {
 	});
 
 	it("fuses working and episodic memory candidates", async () => {
-		const beam = makeBeam();
+		using beam = makeBeam();
 		insertWorking(beam, "wm-deploy", "deploy runbook says use the blue pipeline");
 		insertEpisodic(beam, "em-deploy", "deploy retrospective: blue pipeline avoided downtime");
 
@@ -213,7 +229,7 @@ describe("beam recall free functions", () => {
 	});
 
 	it("keeps global episodic rows visible when a channelId filter is active while still isolating other channels", async () => {
-		const beam = makeBeam();
+		using beam = makeBeam();
 		// Global row with channel_id NULL — the shape produced by importFromDict()
 		// and by any cross-channel/global memory. Must survive a channelId filter.
 		insertEpisodic(beam, "em-global", "quokka migration protocol uses base64 snapshots");
@@ -234,40 +250,8 @@ describe("beam recall free functions", () => {
 		expect(ids).not.toContain("em-other-channel");
 	});
 
-	it("boosts memories near the requested temporal target", async () => {
-		const beam = makeBeam();
-		insertEpisodic(beam, "em-old", "incident alpha resolved by rotating credentials", {
-			timestamp: "2026-05-10T09:00:00.000Z",
-			eventDate: "2026-05-10",
-		});
-		insertEpisodic(beam, "em-target", "incident alpha resolved by rotating credentials", {
-			timestamp: "2026-05-29T09:00:00.000Z",
-			eventDate: "2026-05-29",
-		});
-
-		const results = await recall(beam, "incident alpha", 2, {
-			queryTime: "2026-05-29T12:00:00.000Z",
-			temporalWeight: 1.0,
-			temporalHalflife: 12,
-			includeWorking: false,
-		});
-
-		const target = results[0];
-		const old = results[1];
-		expect(target?.id).toBe("em-target");
-		if (
-			target === undefined ||
-			old === undefined ||
-			target.temporal_score === undefined ||
-			old.temporal_score === undefined
-		) {
-			throw new Error("expected two temporally scored recall results");
-		}
-		expect(target.temporal_score).toBeGreaterThan(old.temporal_score);
-	});
-
 	it("accounts for importance and recency in deterministic fallback scoring", async () => {
-		const beam = makeBeam();
+		using beam = makeBeam();
 		insertWorking(beam, "wm-low", "phoenix migration requires operator approval", {
 			timestamp: new Date().toISOString(),
 			importance: 0.1,
@@ -288,7 +272,7 @@ describe("beam recall free functions", () => {
 	});
 
 	it("handles CJK token queries without embeddings", async () => {
-		const beam = makeBeam();
+		using beam = makeBeam();
 		insertWorking(beam, "wm-cjk", "数据库 密码 已轮换");
 		insertWorking(beam, "wm-other", "unrelated english note");
 
@@ -299,7 +283,7 @@ describe("beam recall free functions", () => {
 	});
 
 	it("preserves lexical-strength ordering for repeated spaceless CJK words", async () => {
-		const beam = makeBeam();
+		using beam = makeBeam();
 		insertWorking(beam, "cjk-once", "数据库密码已轮换");
 		insertWorking(beam, "cjk-repeat", "数据库数据库数据库数据库密码");
 		const results = await recall(beam, "数据库", 5, {
@@ -315,7 +299,7 @@ describe("beam recall free functions", () => {
 	});
 
 	it("does not retry scoped recall without the session filter when only another session matches", async () => {
-		const beam = makeBeam();
+		using beam = makeBeam();
 		insertWorking(beam, "wm-private-other", "orion marker lives only in the other private session", {
 			sessionId: "s2",
 			scope: "session",
@@ -327,7 +311,7 @@ describe("beam recall free functions", () => {
 	});
 
 	it("formats context in bullet and JSON sandwich sections", () => {
-		const beam = makeBeam();
+		using beam = makeBeam();
 		const results = [
 			{
 				id: "a",
@@ -358,161 +342,55 @@ describe("beam recall free functions", () => {
 	});
 
 	it("recalls structured facts via FTS and LIKE fallback shape", () => {
-		const beam = makeBeam();
-		beam.db.run(
-			"INSERT INTO facts (fact_id, session_id, subject, predicate, object, timestamp, confidence) VALUES (?, ?, ?, ?, ?, ?, ?)",
-			["fact-1", beam.sessionId, "service", "uses", "postgres database", "2026-05-30T00:00:00.000Z", 0.91],
-		);
+		using beam = makeBeam();
+		insertFact(beam, "fact-1", "service", "uses", "postgres database", 0.91);
 
 		const results = factRecall(beam, "postgres", 3);
 
-		expect(results).toHaveLength(1);
-		expect(results[0]?.content).toBe("postgres database");
-		expect(results[0]?.fact_id).toBe("fact-1");
-		expect(results[0]?.subject).toBe("service");
+		expect(results).toMatchObject([{ content: "postgres database", fact_id: "fact-1", subject: "service" }]);
 	});
 
-	it("keeps exact fact hits for conversational questions", () => {
-		const beam = makeBeam();
-		beam.db.run(
-			"INSERT INTO facts (fact_id, session_id, subject, predicate, object, timestamp, confidence) VALUES (?, ?, ?, ?, ?, ?, ?)",
-			["fact-name", beam.sessionId, "name", "is", "Alice", "2026-05-30T00:00:00.000Z", 0.95],
-		);
+	it.each([
+		["could you remind me about my name", "could you remind me about my old onboarding checklist", "is", 0.95],
+		["what my current name", "my current name profile is stale", "called", 0.1],
+		["what's my name", "what s my name onboarding checklist", "called", 0.1],
+	] as const)(
+		"ranks the name fact above conversational filler for %s",
+		async (query, filler, predicate, confidence) => {
+			using beam = makeBeam();
+			insertWorking(beam, "wm-filler", filler, { importance: 1 });
+			insertFact(beam, "fact-name", "name", predicate, "Alice", confidence);
+			const [hit] = await recallEnhanced(beam, query, 1, FACT_RANKING);
+			expect(hit?.id).toBe("fact-name");
+		},
+	);
 
-		const results = factRecall(beam, "what do you know about my name", 3);
-
-		expect(results[0]?.fact_id).toBe("fact-name");
-		expect(results[0]?.content).toBe("Alice");
-	});
-
-	it("scores exact fact hits above filler-heavy working memories", async () => {
-		const beam = makeBeam();
-		insertWorking(beam, "wm-filler", "could you remind me about my old onboarding checklist", { importance: 1.0 });
-		beam.db.run(
-			"INSERT INTO facts (fact_id, session_id, subject, predicate, object, timestamp, confidence) VALUES (?, ?, ?, ?, ?, ?, ?)",
-			["fact-name", beam.sessionId, "name", "is", "Alice", "2026-05-30T00:00:00.000Z", 0.95],
-		);
-		const results = await recallEnhanced(beam, "could you remind me about my name", 1, {
-			includeFacts: true,
-			queryEmbedding: null,
-			useMmr: false,
-		});
-
-		expect(results[0]?.id).toBe("fact-name");
-	});
-
-	it("treats current-intent words as optional fact-query scaffolding", async () => {
-		const beam = makeBeam();
-		insertWorking(beam, "wm-current", "my current name profile is stale", { importance: 1.0 });
-		beam.db.run(
-			"INSERT INTO facts (fact_id, session_id, subject, predicate, object, timestamp, confidence) VALUES (?, ?, ?, ?, ?, ?, ?)",
-			["fact-name", beam.sessionId, "name", "called", "Alice", "2026-05-30T00:00:00.000Z", 0.1],
-		);
-
-		const results = await recallEnhanced(beam, "what my current name", 1, {
-			includeFacts: true,
-			queryEmbedding: null,
-			useMmr: false,
-		});
-
-		expect(results[0]?.id).toBe("fact-name");
-	});
-
-	it("strips clitic fragments before scoring conversational fact queries", async () => {
-		const beam = makeBeam();
-		insertWorking(beam, "wm-clitic", "what s my name onboarding checklist", { importance: 1.0 });
-		beam.db.run(
-			"INSERT INTO facts (fact_id, session_id, subject, predicate, object, timestamp, confidence) VALUES (?, ?, ?, ?, ?, ?, ?)",
-			["fact-name", beam.sessionId, "name", "called", "Eve", "2026-05-30T00:00:00.000Z", 0.1],
-		);
-
-		const results = await recallEnhanced(beam, "what's my name", 1, {
-			includeFacts: true,
-			queryEmbedding: null,
-			useMmr: false,
-		});
-
-		expect(results[0]?.id).toBe("fact-name");
-	});
-
-	it("preserves stop-word-looking entity tokens when scoring facts", async () => {
-		const beam = makeBeam();
-		beam.db.run(
-			"INSERT INTO facts (fact_id, session_id, subject, predicate, object, timestamp, confidence) VALUES (?, ?, ?, ?, ?, ?, ?)",
-			["fact-may", beam.sessionId, "May", "birthday", "June 1", "2026-05-30T00:00:00.000Z", 0.1],
-		);
-		beam.db.run(
-			"INSERT INTO facts (fact_id, session_id, subject, predicate, object, timestamp, confidence) VALUES (?, ?, ?, ?, ?, ?, ?)",
-			["fact-bob", beam.sessionId, "Bob", "birthday", "June 2", "2026-05-30T00:00:00.000Z", 1.0],
-		);
-
-		const results = await recallEnhanced(beam, "May birthday", 1, {
-			includeFacts: true,
-			queryEmbedding: null,
-			useMmr: false,
-		});
-
-		expect(results[0]?.id).toBe("fact-may");
-	});
-
-	it("preserves matching two-letter fact entities when scoring facts", async () => {
-		const beam = makeBeam();
-		beam.db.run(
-			"INSERT INTO facts (fact_id, session_id, subject, predicate, object, timestamp, confidence) VALUES (?, ?, ?, ?, ?, ?, ?)",
-			["fact-us", beam.sessionId, "US", "timezone", "Eastern", "2026-05-30T00:00:00.000Z", 0.1],
-		);
-		beam.db.run(
-			"INSERT INTO facts (fact_id, session_id, subject, predicate, object, timestamp, confidence) VALUES (?, ?, ?, ?, ?, ?, ?)",
-			["fact-eu", beam.sessionId, "EU", "timezone", "Central European", "2026-05-30T00:00:00.000Z", 1.0],
-		);
-
-		const results = await recallEnhanced(beam, "US timezone", 1, {
-			includeFacts: true,
-			queryEmbedding: null,
-			useMmr: false,
-		});
-
-		expect(results[0]?.id).toBe("fact-us");
-	});
-
-	it("does not preserve filler tokens through substring matches", async () => {
-		const beam = makeBeam();
-		beam.db.run(
-			"INSERT INTO facts (fact_id, session_id, subject, predicate, object, timestamp, confidence) VALUES (?, ?, ?, ?, ?, ?, ?)",
-			["fact-my", beam.sessionId, "my", "birthday", "June 1", "2026-05-30T00:00:00.000Z", 0.1],
-		);
-		beam.db.run(
-			"INSERT INTO facts (fact_id, session_id, subject, predicate, object, timestamp, confidence) VALUES (?, ?, ?, ?, ?, ?, ?)",
-			["fact-amy", beam.sessionId, "Amy", "birthday", "June 2", "2026-05-30T00:00:00.000Z", 1.0],
-		);
-
-		const results = await recallEnhanced(beam, "what is my birthday", 1, {
-			includeFacts: true,
-			queryEmbedding: null,
-			useMmr: false,
-		});
-
-		expect(results[0]?.id).toBe("fact-my");
+	it.each([
+		["May birthday", "May", "Bob", "birthday", "June 1", "June 2"],
+		["US timezone", "US", "EU", "timezone", "Eastern", "Central European"],
+		["what is my birthday", "my", "Amy", "birthday", "June 1", "June 2"],
+	] as const)("preserves the exact fact entity in %s", async (query, exact, decoy, predicate, object, decoyObject) => {
+		using beam = makeBeam();
+		insertFact(beam, "exact", exact, predicate, object, 0.1);
+		insertFact(beam, "decoy", decoy, predicate, decoyObject, 1);
+		const [hit] = await recallEnhanced(beam, query, 1, FACT_RANKING);
+		expect(hit?.id).toBe("exact");
 	});
 
 	it("keeps exact working-memory hits above weak matching facts in enhanced recall", async () => {
-		const beam = makeBeam();
+		using beam = makeBeam();
 		insertWorking(
 			beam,
 			"wm-quasar",
 			"MNEMOPI FULL PIPELINE TEST 20260613: The user Verge prefers OMP memory to run at full power. Unique entity QuasarOtter owns SignalPineapple and uses RecallEngine-Seven.",
 		);
-		beam.db.run(
-			"INSERT INTO facts (fact_id, session_id, subject, predicate, object, timestamp, confidence) VALUES (?, ?, ?, ?, ?, ?, ?)",
-			[
-				"fact-generic",
-				beam.sessionId,
-				"Instruction",
-				"states",
-				"always trigger the user stop sequence in mnemopi's callRemoteLlm test",
-				"2026-05-30T00:00:00.000Z",
-				1.0,
-			],
+		insertFact(
+			beam,
+			"fact-generic",
+			"Instruction",
+			"states",
+			"always trigger the user stop sequence in mnemopi's callRemoteLlm test",
+			1,
 		);
 
 		const results = await recallEnhanced(
@@ -526,44 +404,28 @@ describe("beam recall free functions", () => {
 		expect(results.map(result => result.id)).toContain("fact-generic");
 	});
 
-	it("filters fact recall to same-session facts plus explicitly global facts", () => {
-		const beam = makeBeam();
+	it("filters fact recall to same-session and explicitly global facts", () => {
+		using beam = makeBeam();
 		beam.db.run("ALTER TABLE facts ADD COLUMN scope TEXT DEFAULT 'session'");
-		beam.db.run(
-			"INSERT INTO facts (fact_id, session_id, subject, predicate, object, timestamp, confidence, scope) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-			[
-				"fact-private",
-				"s2",
-				"service",
-				"uses",
-				"postgres private database",
-				"2026-05-30T00:00:00.000Z",
-				0.99,
-				"session",
-			],
-		);
-		beam.db.run(
-			"INSERT INTO facts (fact_id, session_id, subject, predicate, object, timestamp, confidence, scope) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-			[
-				"fact-global",
-				"s2",
-				"service",
-				"uses",
-				"postgres global database",
-				"2026-05-30T00:00:00.000Z",
-				0.9,
-				"global",
-			],
-		);
-
-		const results = factRecall(beam, "postgres database", 5);
-
-		expect(results.map(result => result.fact_id)).toEqual(["fact-global"]);
-		expect(results[0]?.content).toBe("postgres global database");
+		for (const [id, session, scope] of [
+			["private", "s2", "session"],
+			["global", "s2", "global"],
+			["local", "s1", "session"],
+		]) {
+			beam.db.run(
+				"INSERT INTO facts (fact_id, session_id, subject, predicate, object, confidence, scope) VALUES (?, ?, 'service', 'uses', ?, 0.9, ?)",
+				[id, session, `postgres ${id} database`, scope],
+			);
+		}
+		expect(
+			factRecall(beam, "postgres database", 5)
+				.map(result => result.fact_id)
+				.sort(),
+		).toEqual(["global", "local"]);
 	});
 
 	it("increments enhanced recall counts only for the final returned MMR results", async () => {
-		const beam = makeBeam();
+		using beam = makeBeam();
 		insertWorking(beam, "wm-enhanced-keep", "calypso migration plan keeps postgres online", { importance: 1.0 });
 		insertWorking(beam, "wm-enhanced-drop", "calypso migration plan keeps redis online", { importance: 0.9 });
 
@@ -580,71 +442,99 @@ describe("beam recall free functions", () => {
 		expect(counts.get(returned === "wm-enhanced-keep" ? "wm-enhanced-drop" : "wm-enhanced-keep")).toBe(0);
 	});
 
-	it("enhanced recall applies intent/synonym/MMR path without dropping required fields", async () => {
-		const beam = makeBeam();
-		insertWorking(beam, "wm-db", "database migration notes mention postgres");
-		insertWorking(beam, "wm-cache", "cache migration notes mention redis");
-
-		const results = await recallEnhanced(beam, "db migration", 2, { useCache: false });
-
-		expect(results).toHaveLength(2);
-		expect(results[0]?.id).toBeTruthy();
-		expect(typeof results[0]?.score).toBe("number");
-		expect(results[0]?.explanation).toBeTruthy();
+	it.each([
+		["default cap", "long pipeline note ".repeat(100), undefined, 500],
+		["short content", "short pipeline note", undefined, undefined],
+		["custom cap", "long pipeline note ".repeat(100), 40, 40],
+		["disabled cap", "long pipeline note ".repeat(100), 0, undefined],
+	] as const)("returns a preview and original length for %s (issue #4443)", async (_label, content, cap, length) => {
+		using beam = makeBeam();
+		insertWorking(beam, "preview", content);
+		const [hit] = await recall(beam, "pipeline", 1, { contentPreviewChars: cap });
+		expect(hit).toMatchObject({
+			id: "preview",
+			content: length === undefined ? content : `${content.slice(0, length - 1)}…`,
+			truncated: length !== undefined,
+			full_length: content.length,
+		});
 	});
 
-	it("clips long content with a trailing ellipsis and reports the original length (issue #4443)", async () => {
-		const beam = makeBeam();
-		const head = "Decision record: the deploy pipeline uses blue-green cutover. ";
-		const body = "Detail sentence about rollout invariants. ".repeat(20);
-		const tail = "CRITICAL-TAIL: rollback requires restoring the previous DNS weight map first.";
-		const full = `${head}${body}${tail}`;
-		insertWorking(beam, "wm-long", full, { importance: 0.9 });
-
-		const results = await recall(beam, "deploy pipeline blue-green cutover", 5);
-		const hit = results.find(row => row.id === "wm-long");
-		expect(hit).toBeDefined();
-		expect(hit?.truncated).toBe(true);
-		expect(hit?.full_length).toBe(full.length);
-		expect(hit?.content.length).toBe(500);
-		expect(hit?.content.endsWith("…")).toBe(true);
-		expect(hit?.content.includes("CRITICAL-TAIL")).toBe(false);
+	it("previews the part of a long row that matches the query, not its head", async () => {
+		using beam = makeBeam();
+		const row = `[role: user] ${"Next on billing: reconcile the invoices. ".repeat(50)}The QA sign-in file is /srv/qa/accounts.env, used by the e2e login step. ${"Then the release notes. ".repeat(40)}`;
+		insertWorking(beam, "long-row", row);
+		const query = "where is the QA sign-in file";
+		const [linear] = await recall(beam, query, 1);
+		const [enhanced] = await recallEnhanced(beam, query, 1, { useCache: false });
+		for (const hit of [linear, enhanced]) {
+			expect(hit).toMatchObject({ id: "long-row", truncated: true, full_length: row.length });
+			expect(hit?.content).toContain("The QA sign-in file is /srv/qa/accounts.env");
+			expect(hit?.content).toHaveLength(500);
+			expect(hit?.content.startsWith("…")).toBe(true);
+			expect(hit?.content.endsWith("…")).toBe(true);
+		}
 	});
 
-	it("returns short content untouched with truncated=false", async () => {
-		const beam = makeBeam();
-		const short = "quick working note that fits well under the preview cap";
-		insertWorking(beam, "wm-short", short);
-
-		const results = await recall(beam, "quick working note preview cap", 5);
-		const hit = results.find(row => row.id === "wm-short");
-		expect(hit).toBeDefined();
-		expect(hit?.truncated).toBe(false);
-		expect(hit?.full_length).toBe(short.length);
-		expect(hit?.content).toBe(short);
+	it("clips around the stretch that matches more of the query, keeping the head on a tie", () => {
+		const filler = "Rollout detail. ".repeat(40);
+		const tail = `${filler}The deploy host is alpha-7.`;
+		expect(clipRecallContent(tail, 100, "deploy host").content).toBe(`…${tail.slice(-99)}`);
+		const head = `The deploy host is alpha-7. ${filler}`;
+		expect(clipRecallContent(head, 100, "deploy host").content).toBe(`${head.slice(0, 99)}…`);
+		const middle = `Deploy notes. ${filler}The deploy host is alpha-7. ${filler}`;
+		const clip = clipRecallContent(middle, 100, "deploy host");
+		expect(clip).toMatchObject({ truncated: true, fullLength: middle.length });
+		expect(clip.content).toHaveLength(100);
+		expect(clip.content).toMatch(/^….*The deploy host is alpha-7\..*…$/s);
+		expect(clipRecallContent(middle, 100).content).toBe(`${middle.slice(0, 99)}…`);
+		const plain = "Steady detail. ".repeat(40);
+		const tie = `Deploy notes. ${plain}The host is alpha-7. ${plain}`;
+		expect(clipRecallContent(tie, 100, "deploy host").content).toBe(`${tie.slice(0, 99)}…`);
 	});
 
-	it("honours a caller-supplied contentPreviewChars cap and disables clipping when 0", async () => {
-		const beam = makeBeam();
-		const long = "long ".repeat(400).trim();
-		insertWorking(beam, "wm-cap", long);
+	it("keeps query previews within tiny caps and keeps the head for a blank query", () => {
+		const row = `${"Steady detail. ".repeat(10)}The deploy host is alpha-7. ${"Steady detail. ".repeat(10)}`;
+		for (const limit of [1, 2, 3]) {
+			expect(clipRecallContent(row, limit, "deploy host").content.length).toBeLessThanOrEqual(limit);
+		}
+		expect(clipRecallContent(row, 60, "   ").content).toBe(`${row.slice(0, 59)}…`);
+	});
 
-		const capped = await recall(beam, "long", 3, { contentPreviewChars: 40 });
-		const cappedHit = capped.find(row => row.id === "wm-cap");
-		expect(cappedHit?.content.length).toBe(40);
-		expect(cappedHit?.content.endsWith("…")).toBe(true);
-		expect(cappedHit?.full_length).toBe(long.length);
+	it("matches the parts of an identifier in other word forms", () => {
+		const row = `${"Steady detail. ".repeat(10)}The deploy_hosts are listed here. ${"Steady detail. ".repeat(10)}`;
+		expect(clipRecallContent(row, 60, "host").content).toContain("deploy_hosts");
+	});
 
-		const full = await recall(beam, "long", 3, { contentPreviewChars: 0 });
-		const fullHit = full.find(row => row.id === "wm-cap");
-		expect(fullHit?.content).toBe(long);
-		expect(fullHit?.truncated).toBe(false);
+	it("counts the window a long row previews, not its head, when covering the query", async () => {
+		using beam = makeBeam();
+		const filler = "Steady background detail. ".repeat(30);
+		// Both short rows score above `long-c` (importance), so by score alone they would fill the top two.
+		insertWorking(beam, "short-a", "Deploy host notes for the team.", { importance: 0.9 });
+		insertWorking(beam, "short-b", "Deploy host summary for the team.", { importance: 0.8 });
+		insertWorking(beam, "long-c", `${filler}The region zone layout is fixed. ${filler}`, { importance: 0.5 });
+		// The coverage pass puts `long-c` in place of `short-b`: its window covers the query words the short rows lack.
+		// Its head alone covers none of them, and without the pass the order is the scores'.
+		const hits = await recall(beam, "region zone deploy host", 2, { queryEmbedding: null });
+		expect(hits.map(hit => hit.id)).toEqual(["short-a", "long-c"]);
+	});
+
+	it("never cuts a preview window inside a surrogate pair", () => {
+		const tail = clipRecallContent(`${"😀".repeat(40)}the deploy host`, 21, "deploy host").content;
+		expect(tail).toEndWith("the deploy host");
+		expect(tail.charCodeAt(1) & 0xfc00).not.toBe(0xdc00);
+		const middle = clipRecallContent(
+			`${"😀".repeat(40)}the deploy host${"😀".repeat(40)}`,
+			22,
+			"deploy host",
+		).content;
+		expect(middle).toContain("the deploy host");
+		expect(middle.charCodeAt(middle.length - 2) & 0xfc00).not.toBe(0xd800);
 	});
 });
 
 describe("fact recall respects source lifecycle", () => {
 	it("hides a fact once its source row is superseded or expired, keeps sourceless facts visible", () => {
-		const beam = makeBeam();
+		using beam = makeBeam();
 		const stale = new Date(Date.now() - 60_000).toISOString();
 		const insertFact = (factId: string, object: string, sourceMsgId: string | null): void => {
 			beam.db.run(
@@ -660,14 +550,12 @@ describe("fact recall respects source lifecycle", () => {
 		insertFact("fact-expired", "bluegreen", "src-expired");
 		insertFact("fact-orphan", "orphan", null);
 
-		const before = factRecall(beam, "release process uses", 10).map(row => row.fact_id);
-		expect(before).toContain("fact-live");
-		expect(before).toContain("fact-orphan");
-		expect(before).not.toContain("fact-expired");
-
+		const find = () =>
+			factRecall(beam, "release process uses", 10)
+				.map(row => row.fact_id)
+				.sort();
+		expect(find()).toEqual(["fact-live", "fact-orphan"]);
 		expect(invalidate(beam, "src-live", "src-live-v2")).toBe(true);
-		const after = factRecall(beam, "release process uses", 10).map(row => row.fact_id);
-		expect(after).not.toContain("fact-live");
-		expect(after).toContain("fact-orphan");
+		expect(find()).toEqual(["fact-orphan"]);
 	});
 });

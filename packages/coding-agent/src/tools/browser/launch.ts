@@ -3,24 +3,32 @@ import * as os from "node:os";
 import * as path from "node:path";
 import {
 	$which,
+	compareVersions,
 	getPuppeteerDir,
+	isEnoent,
 	isRecord,
 	logger,
 	removeWithRetries,
 	toError,
 	untilAborted,
+	withTimeout,
 } from "@oh-my-pi/pi-utils";
 import type * as BrowsersNs from "@oh-my-pi/pi-utils/browsers";
+import { chromeUserAgent } from "@oh-my-pi/pi-utils/headers";
+import type { BunFile } from "bun";
 import type {
 	Browser,
 	CDPSession,
+	Connection,
 	ConnectOptions,
 	Device,
 	JSHandle,
 	NetworkConditions,
 	Page,
 	default as Puppeteer,
+	TimeoutError,
 	Target,
+	Viewport,
 } from "puppeteer-core";
 import stealthTamperingScript from "../puppeteer/00_stealth_tampering.txt" with { type: "text" };
 import stealthActivityScript from "../puppeteer/01_stealth_activity.txt" with { type: "text" };
@@ -36,18 +44,21 @@ import stealthPluginsScript from "../puppeteer/10_stealth_plugins.txt" with { ty
 import stealthHardwareScript from "../puppeteer/11_stealth_hardware.txt" with { type: "text" };
 import stealthCodecsScript from "../puppeteer/12_stealth_codecs.txt" with { type: "text" };
 import stealthWorkerScript from "../puppeteer/13_stealth_worker.txt" with { type: "text" };
-import { ToolError } from "@oh-my-pi/pi-tui/tools/tool-errors";
+import { ToolError } from "../tool-errors";
 import { withDownload } from "../../downloads/activity";
+import { TOOL_TIMEOUTS } from "../tool-timeouts";
+import { findUserDataDirInArgs, gracefulKillTreeOnce, killTreeOnce, probeCdpResponse } from "./attach";
 
 export const DEFAULT_VIEWPORT = { width: 1365, height: 768, deviceScaleFactor: 1.25 };
 
-/**
- * Per-CDP-message timeout applied to every puppeteer launch/connect. Set above
- * `TOOL_TIMEOUTS.browser.max` (30s) so the agent-side wall-clock is the canonical
- * limit; this constant only catches genuinely stuck CDP sockets (renderer wedged,
- * connection dropped, etc.).
- */
+/** Short handshake budget for launch and registry connections. */
 export const BROWSER_PROTOCOL_TIMEOUT_MS = 60_000;
+
+/**
+ * Keep CDP requests alive through the largest browser call budget; the
+ * supervisor owns the execution deadline and recovers a stalled worker.
+ */
+export const BROWSER_PAGE_PROTOCOL_TIMEOUT_MS = TOOL_TIMEOUTS.browser.max * 1000 + 1_000;
 const ENABLE_AUTOMATION_FLAG = "--enable-automation";
 // Automation-tell launch flags that puppeteer-core adds by default. We suppress
 // them via `ignoreDefaultArgs` (the supported escape hatch) to mirror xxxx's
@@ -76,22 +87,67 @@ function isMicrosoftEdgeExecutable(executablePath: string | undefined): boolean 
 	if (!executablePath) return false;
 	const normalizedPath = executablePath.replaceAll("\\", "/").toLowerCase();
 	const executableName = normalizedPath.slice(normalizedPath.lastIndexOf("/") + 1);
-	return (
-		executableName === "msedge.exe" ||
-		executableName === "microsoft edge" ||
-		executableName.startsWith("microsoft-edge")
-	);
+	// Windows ships every channel as msedge.exe; macOS bundles use "Microsoft Edge[ Beta|Dev|Canary]",
+	// Linux packages "microsoft-edge[-stable|-beta|-dev]".
+	return executableName === "msedge.exe" || /^microsoft[ -]edge(?:$|[ -])/.test(executableName);
 }
 
-function stealthIgnoreDefaultArgs(executablePath: string | undefined): string[] {
+/**
+ * Puppeteer default args to pass as `ignoreDefaultArgs` so Chromium does not run in
+ * automation mode. Used by the browser tool and the sign-in browser, where Google
+ * rejects automation-controlled browsers as insecure.
+ */
+export function stealthIgnoreDefaultArgs(executablePath: string | undefined): string[] {
 	if (!isMicrosoftEdgeExecutable(executablePath)) return [...STEALTH_IGNORE_DEFAULT_ARGS];
 	return STEALTH_IGNORE_DEFAULT_ARGS.filter(arg => arg !== ENABLE_AUTOMATION_FLAG);
 }
 
+/** Launch arg that keeps `navigator.webdriver` false; pair with {@link stealthIgnoreDefaultArgs}. */
+export const DISABLE_AUTOMATION_CONTROLLED_ARG = "--disable-blink-features=AutomationControlled";
+
+/**
+ * Chromium switches that keep every renderer at normal scheduling priority. On macOS, Chromium up
+ * to M152 moves the renderers of background tabs and spare processes into the Darwin background
+ * band (priority 4) behind `MacAllowBackgroundingRenderProcesses`, ignoring Puppeteer's
+ * `--disable-renderer-backgrounding`. On a busy host the kernel then barely runs them: Tracing.start
+ * waits out Chromium's 10s ack timeout for them, and CDP calls into a tab opened beside another
+ * stall. Unknown feature names are ignored, so builds without the feature are unaffected; Puppeteer
+ * merges every `--disable-features` switch it is given.
+ */
+export const RENDERER_PRIORITY_ARGS: readonly string[] =
+	process.platform === "darwin" ? ["--disable-features=MacAllowBackgroundingRenderProcesses"] : [];
+
 const STEALTH_ACCEPT_LANGUAGE = "en-US,en";
 
 const USER_AGENT_TARGET_TIMEOUT_MS = 5_000;
-const USER_AGENT_TARGET_TYPES = new Set(["page", "webview", "background_page"]);
+// Dedicated workers inherit their page's override; shared and service workers are targets of their own.
+const USER_AGENT_TARGET_TYPES = new Set(["page", "webview", "background_page", "shared_worker", "service_worker"]);
+
+/**
+ * Height a stock Chrome window spends on its tab strip and toolbar. Headless draws none, so its
+ * window is this much taller than the emulated viewport, keeping `outerHeight` above `innerHeight`
+ * as in a real browser.
+ */
+const BROWSER_CHROME_HEIGHT = 88;
+
+/**
+ * `--screen-info` value for headless Chromium, which otherwise reports an 800x600 screen smaller
+ * than its own window. Models a common display of the platform the user agent claims (Linux hosts
+ * claim Windows). Its menu bar or taskbar inset shows in `screen.availHeight` only on pages without
+ * viewport emulation, which reports the whole screen as available.
+ */
+function headlessScreenInfo(window: { width: number; height: number }, platform: NodeJS.Platform): string {
+	// MacBook Pro 16" default scaled mode under its menu bar; a 1440p monitor at 125% above the taskbar.
+	const mac = platform === "darwin";
+	const reserved = mac ? 38 : 48;
+	const width = Math.max(mac ? 1728 : 2048, window.width);
+	const height = Math.max(mac ? 1117 : 1152, window.height + reserved);
+	return `--screen-info={0,0 ${width}x${height} ${mac ? "workAreaTop" : "workAreaBottom"}=${reserved}}`;
+}
+/** How long a pipe-launched Chromium may take to publish its DevTools port after launch. */
+const DEVTOOLS_ACTIVE_PORT_TIMEOUT_MS = 10_000;
+/** Upper bound on `browser.close()`, which resolves only once Chromium exits; a wedged one never does (issue #5260). */
+const HEADLESS_CLOSE_TIMEOUT_MS = 5_000;
 
 /**
  * Lazy-import puppeteer while hiding the user's cwd from cosmiconfig. The
@@ -101,12 +157,39 @@ const USER_AGENT_TARGET_TYPES = new Set(["page", "webview", "background_page"]);
 let puppeteerCwdFailed = false;
 let puppeteerCwdFailure: unknown;
 let jsHandleConstructor: typeof JSHandle | undefined;
+let timeoutErrorConstructor: typeof TimeoutError | undefined;
+/** Puppeteer exports `TargetCloseError` at runtime but leaves it out of its public types. */
+let targetCloseErrorConstructor: unknown;
 let knownDevices: Readonly<Record<string, Device>> | undefined;
 let predefinedNetworkConditions: Readonly<Record<string, NetworkConditions>> | undefined;
 
 /** Identify handles using the lazily loaded Puppeteer instance without triggering an early import. */
 export function isPuppeteerHandle(value: unknown): value is JSHandle {
 	return jsHandleConstructor !== undefined && value instanceof jsHandleConstructor;
+}
+
+/**
+ * Recognize Puppeteer's `TimeoutError` by class identity: release builds minify class names,
+ * so its `name` reads like `Og` there and never equals "TimeoutError".
+ */
+export function isPuppeteerTimeout(error: unknown): boolean {
+	return timeoutErrorConstructor !== undefined && error instanceof timeoutErrorConstructor;
+}
+
+/** Recognize Puppeteer's error for a command whose session closed under it, by class identity like {@link isPuppeteerTimeout}. */
+export function isPuppeteerTargetClose(error: unknown): boolean {
+	return typeof targetCloseErrorConstructor === "function" && error instanceof targetCloseErrorConstructor;
+}
+
+/**
+ * Build Puppeteer's `TimeoutError` for a deadline omp enforces in place of one of Puppeteer's waits.
+ * Its `name` stays "TimeoutError" in release builds: back/forward/reload pass this error to the agent's cell as is.
+ */
+export function puppeteerTimeoutError(message: string): Error {
+	if (!timeoutErrorConstructor) throw new Error("Puppeteer is not loaded");
+	const error = new timeoutErrorConstructor(message);
+	error.name = "TimeoutError";
+	return error;
 }
 async function importPuppeteerWithSafeCwd(safeDir: string): Promise<typeof Puppeteer> {
 	const cwdDescriptor = Object.getOwnPropertyDescriptor(process, "cwd");
@@ -132,6 +215,8 @@ async function importPuppeteerWithSafeCwd(safeDir: string): Promise<typeof Puppe
 			const module = await import("puppeteer-core");
 			loaded = module.default;
 			jsHandleConstructor = module.JSHandle;
+			timeoutErrorConstructor = module.TimeoutError;
+			targetCloseErrorConstructor = Reflect.get(module, "TargetCloseError");
 			knownDevices = module.KnownDevices;
 			predefinedNetworkConditions = module.PredefinedNetworkConditions;
 		} catch (error) {
@@ -199,11 +284,76 @@ export async function connectPuppeteer(puppeteer: typeof Puppeteer, options: Con
 	} catch (error) {
 		// The WebSocket transports can reject with ErrorEvent rather than Error.
 		// Its message includes the actual debugger endpoint and handshake failure.
-		if (!(error instanceof Error) && isRecord(error) && typeof error.message === "string") {
-			throw new Error(error.message, { cause: error });
+		const failure =
+			!(error instanceof Error) && isRecord(error) && typeof error.message === "string"
+				? new Error(error.message, { cause: error })
+				: toError(error);
+		// Bun's `ws` shim (1.4.4+) rejects a refused upgrade with only "Unexpected server response: <status>";
+		// name the debugger endpoint the way Bun's native WebSocket error does.
+		if (failure.message.startsWith("Unexpected server response: ")) {
+			const endpoint =
+				options.browserWSEndpoint ??
+				(options.browserURL && (await debuggerEndpointOf(options.browserURL))) ??
+				options.browserURL;
+			if (endpoint)
+				throw new Error(`WebSocket connection to '${endpoint}' failed: ${failure.message}`, { cause: failure });
 		}
-		throw toError(error);
+		throw failure;
 	}
+}
+
+/** The `webSocketDebuggerUrl` a CDP HTTP endpoint advertises, or undefined when it does not answer with one. */
+async function debuggerEndpointOf(browserURL: string): Promise<string | undefined> {
+	const response = await probeCdpResponse(`${browserURL.replace(/\/+$/, "")}/json/version`, { timeoutMs: 1500 });
+	if (response?.status !== 200) return undefined;
+	try {
+		const parsed: unknown = JSON.parse(response.body);
+		return isRecord(parsed) && typeof parsed.webSocketDebuggerUrl === "string"
+			? parsed.webSocketDebuggerUrl
+			: undefined;
+	} catch {
+		return undefined;
+	}
+}
+
+/**
+ * The connection's root session, which answers browser-level `Target.*` commands. The omp relay serves
+ * those but exposes no attachable browser target, so `browser.target().createCDPSession()` fails there.
+ */
+export function browserConnection(browser: Browser): Connection {
+	// Puppeteer's CDP browser keeps its connection behind an internal getter.
+	const connection = "_connection" in browser ? browser._connection : undefined;
+	if (!isCdpConnection(connection)) throw new ToolError("Puppeteer browser exposes no CDP connection");
+	return connection;
+}
+
+function isCdpConnection(value: unknown): value is Connection {
+	return isRecord(value) && typeof value.send === "function" && typeof value.createSession === "function";
+}
+
+/** CDP target id; puppeteer keeps it private (`_targetId`). */
+export function privateTargetId(target: Target): string | undefined {
+	const raw = target as unknown as { _targetId?: unknown };
+	return typeof raw._targetId === "string" ? raw._targetId : undefined;
+}
+
+/** CDP target id of `target`: Puppeteer's private field when present, else `Target.getTargetInfo`. */
+export async function targetIdForTarget(target: Target, options?: { allowEmpty?: boolean }): Promise<string> {
+	const fastTargetId = privateTargetId(target);
+	if (fastTargetId || (fastTargetId === "" && options?.allowEmpty)) return fastTargetId;
+	const session = await target.createCDPSession();
+	try {
+		const info = (await session.send("Target.getTargetInfo")) as { targetInfo?: { targetId?: string } };
+		if (info.targetInfo?.targetId) return info.targetInfo.targetId;
+		throw new ToolError("Target id unavailable from CDP target info");
+	} finally {
+		await session.detach().catch(() => undefined);
+	}
+}
+
+/** CDP target id of `page`'s target. */
+export async function targetIdForPage(page: Page): Promise<string> {
+	return await targetIdForTarget(page.target(), { allowEmpty: true });
 }
 
 /** Return device descriptors from the already-loaded Puppeteer module. */
@@ -256,21 +406,88 @@ export async function ensureChromiumExecutable(): Promise<string | undefined> {
 		if (sysChrome) return sysChrome;
 	}
 
-	chromiumExecutablePromise ??= (async () => {
-		const browsers = await loadBrowsers();
-		const platform = browsers.detectBrowserPlatform();
-		if (!platform) {
+	chromiumExecutablePromise ??= ensureManagedChromium().catch(async err => {
+		// Cache a successful fallback too: the open preflight and the actual
+		// launch both resolve the executable. Otherwise an unavailable download
+		// is retried inside the open deadline immediately after preflight.
+		if (preferManagedChromium) {
+			const sysChrome = await resolveSystemChromium();
+			if (sysChrome) {
+				logger.warn(
+					"Chrome for Testing unavailable; falling back to the system Chrome bundle. On macOS this can let the " +
+						"headless browser daemon capture your link clicks (#8673). Set PUPPETEER_EXECUTABLE_PATH to a " +
+						"dedicated Chromium to avoid this.",
+					{ path: sysChrome, error: (err as Error).message },
+				);
+				return sysChrome;
+			}
+		}
+		chromiumExecutablePromise = undefined;
+		throw new ToolError(
+			`Failed to install Chromium for puppeteer: ${(err as Error).message}. ` +
+				"Set PUPPETEER_EXECUTABLE_PATH to use an existing Chrome/Chromium binary, or install one manually.",
+		);
+	});
+
+	return await chromiumExecutablePromise;
+}
+
+/**
+ * Resolve the executable for interactive sign-in windows. Microsoft Edge needs
+ * Puppeteer's `--enable-automation` to launch (see {@link stealthIgnoreDefaultArgs}),
+ * and Google sign-in rejects automation-controlled browsers, so an Edge
+ * resolution is replaced with Chrome for Testing.
+ *
+ * Throws when Edge is the only local browser and Chrome for Testing cannot be installed.
+ */
+export async function ensureSignInChromiumExecutable(): Promise<string | undefined> {
+	const executablePath = await ensureChromiumExecutable();
+	if (!isMicrosoftEdgeExecutable(executablePath)) return executablePath;
+	try {
+		return await ensureManagedChromium();
+	} catch (err) {
+		throw new Error(
+			`Browser sign-in cannot use Microsoft Edge and Chrome for Testing is unavailable: ${(err as Error).message}. ` +
+				"Set PUPPETEER_EXECUTABLE_PATH to a Chrome or Chromium binary.",
+		);
+	}
+}
+
+/**
+ * Whether launching managed Chromium would first download Chrome for Testing,
+ * as {@link ensureChromiumExecutable} decides: no `PUPPETEER_EXECUTABLE_PATH`,
+ * no usable system Chrome where one is preferred (every platform but macOS),
+ * and no Chrome for Testing under ~/.omp/puppeteer yet.
+ */
+export async function chromiumNeedsDownload(): Promise<boolean> {
+	if (process.env.PUPPETEER_EXECUTABLE_PATH) return false;
+	if (process.platform !== "darwin" && (await resolveSystemChromium())) return false;
+	const managed = await managedChromiumLocation();
+	return managed !== undefined && !fs.existsSync(managed.executablePath);
+}
+
+/** Where this host's Chrome for Testing build lives under ~/.omp/puppeteer; undefined when platform detection fails. */
+async function managedChromiumLocation() {
+	const browsers = await loadBrowsers();
+	const platform = browsers.detectBrowserPlatform();
+	if (!platform) return undefined;
+	const cacheDir = getPuppeteerDir();
+	const { PUPPETEER_REVISIONS } = await import("puppeteer-core/internal/revisions.js");
+	const buildId = PUPPETEER_REVISIONS.chrome;
+	const executablePath = browsers.computeExecutablePath({ buildId, cacheDir, platform });
+	return { browsers, platform, cacheDir, buildId, executablePath };
+}
+
+let managedChromiumPromise: Promise<string | undefined> | undefined;
+/** Chrome for Testing under ~/.omp/puppeteer, downloaded on first use; undefined when platform detection fails. */
+function ensureManagedChromium(): Promise<string | undefined> {
+	managedChromiumPromise ??= (async () => {
+		const managed = await managedChromiumLocation();
+		if (!managed) {
 			logger.warn("Could not detect browser platform; relying on puppeteer default resolution");
 			return undefined;
 		}
-		const cacheDir = getPuppeteerDir();
-		const { PUPPETEER_REVISIONS } = await import("puppeteer-core/internal/revisions.js");
-		const buildId = PUPPETEER_REVISIONS.chrome;
-		const executablePath = browsers.computeExecutablePath({
-			buildId,
-			cacheDir,
-			platform,
-		});
+		const { browsers, platform, cacheDir, buildId, executablePath } = managed;
 		if (fs.existsSync(executablePath)) return executablePath;
 
 		logger.warn("Downloading Chromium for puppeteer (first browser use)", {
@@ -298,30 +515,11 @@ export async function ensureChromiumExecutable(): Promise<string | undefined> {
 			}),
 		);
 		return executablePath;
-	})().catch(async err => {
-		// Cache a successful fallback too: the open preflight and the actual
-		// launch both resolve the executable. Otherwise an unavailable download
-		// is retried inside the open deadline immediately after preflight.
-		if (preferManagedChromium) {
-			const sysChrome = await resolveSystemChromium();
-			if (sysChrome) {
-				logger.warn(
-					"Chrome for Testing unavailable; falling back to the system Chrome bundle. On macOS this can let the " +
-						"headless browser daemon capture your link clicks (#8673). Set PUPPETEER_EXECUTABLE_PATH to a " +
-						"dedicated Chromium to avoid this.",
-					{ path: sysChrome, error: (err as Error).message },
-				);
-				return sysChrome;
-			}
-		}
-		chromiumExecutablePromise = undefined;
-		throw new ToolError(
-			`Failed to install Chromium for puppeteer: ${(err as Error).message}. ` +
-				"Set PUPPETEER_EXECUTABLE_PATH to use an existing Chrome/Chromium binary, or install one manually.",
-		);
+	})().catch(err => {
+		managedChromiumPromise = undefined;
+		throw err;
 	});
-
-	return await chromiumExecutablePromise;
+	return managedChromiumPromise;
 }
 
 let resolvedChromium: string | null | undefined; // undefined = unchecked; null = not found
@@ -367,6 +565,62 @@ async function isChromiumExecutable(p: string): Promise<boolean> {
 	} catch {
 		return false;
 	}
+}
+
+const chromiumMajorVersions = new Map<string, Promise<number | undefined>>();
+
+/**
+ * Major version of a Chromium executable, read from its bundle metadata without opening a window:
+ * the macOS bundle's Info.plist, the version directory beside a Windows `chrome.exe`, and
+ * `--version` on Linux (the same probe {@link isChromiumExecutable} runs). Undefined when unknown.
+ */
+function chromiumMajorVersion(executablePath: string): Promise<number | undefined> {
+	let version = chromiumMajorVersions.get(executablePath);
+	if (!version) {
+		version = readChromiumVersion(executablePath).then(
+			text => Number.parseInt(text?.match(/(\d+)\.\d+\.\d+\.\d+/)?.[1] ?? "", 10) || undefined,
+			() => undefined,
+		);
+		chromiumMajorVersions.set(executablePath, version);
+	}
+	return version;
+}
+
+async function readChromiumVersion(executablePath: string): Promise<string | undefined> {
+	if (process.platform === "darwin") {
+		const contents = executablePath.match(/^(.*\.app\/Contents)\//)?.[1];
+		if (!contents) return undefined;
+		const plist = await Bun.file(path.join(contents, "Info.plist")).text();
+		return plist.match(/<key>CFBundleShortVersionString<\/key>\s*<string>([^<]+)<\/string>/)?.[1];
+	}
+	if (process.platform === "win32") {
+		const entries = await fs.promises.readdir(path.dirname(executablePath));
+		return entries
+			.filter(entry => /^\d+\.\d+\.\d+\.\d+$/.test(entry))
+			.sort(compareVersions)
+			.at(-1);
+	}
+	const proc = Bun.spawn([executablePath, "--version"], {
+		stdout: "pipe",
+		stderr: "ignore",
+		signal: AbortSignal.timeout(3000),
+		killSignal: "SIGKILL",
+	});
+	const stdout = await new Response(proc.stdout).text();
+	return (await proc.exited) === 0 ? stdout : undefined;
+}
+
+/**
+ * `--user-agent` switch carrying the desktop Chrome user agent omp presents (Linux hosts present
+ * Windows, as {@link resolveUserAgentOverride} does). Shared and service workers ignore CDP user
+ * agent overrides and would otherwise report `HeadlessChrome`. Empty for Edge, whose user agent
+ * names Edge, and for executables whose version is unknown.
+ */
+async function userAgentArgs(executablePath: string | undefined): Promise<string[]> {
+	if (!executablePath || isMicrosoftEdgeExecutable(executablePath)) return [];
+	const major = await chromiumMajorVersion(executablePath);
+	if (!major) return [];
+	return [`--user-agent=${chromeUserAgent(process.platform === "darwin" ? "macos" : "windows", major)}`];
 }
 
 /** Flatpak application id published by the Ungoogled Chromium project. */
@@ -467,9 +721,7 @@ async function resolveSystemChromium(): Promise<string | undefined> {
 /** Per-process launch features controlled by browser.open options. */
 export interface HeadlessLaunchFeatures {
 	/** Trust invalid HTTPS certificates in this Chromium process. */
-	ignoreHttpsErrors?: boolean;
-	/** Permit file: documents to read other local files. */
-	allowFileAccess?: boolean;
+	insecure?: boolean;
 }
 
 /** Options shared by headless Chromium consumers. */
@@ -485,6 +737,8 @@ export interface LaunchHeadlessOptions extends HeadlessLaunchFeatures {
 /** Result of a headless Chromium launch. */
 export interface LaunchHeadlessResult {
 	browser: Browser;
+	/** Browser-level WebSocket endpoint for other CDP clients, such as tab workers. */
+	wsEndpoint: string;
 	/**
 	 * OMP-owned temporary Chromium profile directory to remove after the browser
 	 * process tree exits, or `undefined` when the caller supplied its own
@@ -495,23 +749,37 @@ export interface LaunchHeadlessResult {
 
 /**
  * Base Chromium argv shared by process-local puppeteer launches and the
- * broker-owned shared browser: sandbox/stealth flags, window size, and
+ * daemon-owned shared browser unit: sandbox/stealth flags, window size, and
  * PUPPETEER_PROXY* env-derived proxy flags.
  */
 export function buildHeadlessLaunchArgs(
 	viewport: { width: number; height: number },
-	features: HeadlessLaunchFeatures = {},
+	features: HeadlessLaunchFeatures & { headless?: boolean; platform?: NodeJS.Platform } = {},
 ): string[] {
+	const platform = features.platform ?? process.platform;
+	// The emulated viewport fills a headless window minus the browser chrome it would draw.
+	const window = features.headless
+		? { width: viewport.width, height: viewport.height + BROWSER_CHROME_HEIGHT }
+		: viewport;
 	const launchArgs = [
 		"--no-sandbox",
 		"--disable-setuid-sandbox",
-		"--disable-blink-features=AutomationControlled",
+		DISABLE_AUTOMATION_CONTROLLED_ARG,
+		"--allow-file-access-from-files",
 		"--hide-scrollbars",
-		"--enable-features=WebMCPTesting,DevToolsWebMCPSupport",
-		`--window-size=${viewport.width},${viewport.height}`,
+		// Chromium 157 removed `WebMCPTesting`, which used to imply `WebMCP`.
+		"--enable-features=WebMCP,WebMCPTesting,DevToolsWebMCPSupport",
+		`--window-size=${window.width},${window.height}`,
+		...RENDERER_PRIORITY_ARGS,
 	];
-	if (features.ignoreHttpsErrors) launchArgs.push("--ignore-certificate-errors");
-	if (features.allowFileAccess) launchArgs.push("--allow-file-access-from-files");
+	if (features.headless) launchArgs.push(headlessScreenInfo(window, platform));
+	// Unified headless Chrome still owns a hidden native window; some Windows
+	// builds compose it as a blank white window (Chromium 359921643). Park it
+	// off the visible desktop.
+	if (features.headless && platform === "win32") {
+		launchArgs.push("--window-position=-10000,-10000");
+	}
+	if (features.insecure) launchArgs.push("--ignore-certificate-errors");
 	const proxy = process.env.PUPPETEER_PROXY;
 	if (proxy) {
 		launchArgs.push(`--proxy-server=${proxy}`);
@@ -541,8 +809,8 @@ export async function launchHeadlessBrowser(opts: LaunchHeadlessOptions): Promis
 	};
 	const puppeteer = await loadPuppeteer();
 	const launchArgs = buildHeadlessLaunchArgs(initialViewport, {
-		ignoreHttpsErrors: opts.ignoreHttpsErrors,
-		allowFileAccess: opts.allowFileAccess,
+		headless: opts.headless,
+		insecure: opts.insecure,
 	});
 	for (const arg of opts.args ?? []) {
 		if (!launchArgs.includes(arg)) launchArgs.push(arg);
@@ -554,12 +822,33 @@ export async function launchHeadlessBrowser(opts: LaunchHeadlessOptions): Promis
 	// unhandled EBUSY when Chromium still holds the profile lock on Windows
 	// (issue #7058). `removeUserDataDir` cleans it up on our terms instead.
 	let userDataDir: string | undefined;
-	if (!launchArgs.some(arg => arg.startsWith("--user-data-dir"))) {
+	let profileDir = findUserDataDirInArgs(launchArgs);
+	if (!profileDir) {
 		userDataDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "omp-chrome-profile-"));
+		profileDir = userDataDir;
 		launchArgs.push(`--user-data-dir=${userDataDir}`);
 	}
+	// Puppeteer picks the pipe transport from `--remote-debugging-pipe`. Chromium
+	// exits when the pipe closes, so it dies with this process even on SIGKILL;
+	// over a WebSocket it runs detached in its own process group and outlives
+	// it. The free port serves the WebSocket that tab workers attach through.
+	// A port the caller picked keeps the WebSocket launch, which fails when
+	// another process holds that port; over the pipe Chromium would run on
+	// without it, and the port would answer for the other process. Chromium
+	// reads the port only inline: after a bare switch the value is a URL to open.
+	if (!launchArgs.some(arg => arg.startsWith("--remote-debugging-port=") && Number(arg.split("=")[1]) > 0)) {
+		launchArgs.push("--remote-debugging-pipe", "--remote-debugging-port=0");
+	}
+	const pipe = launchArgs.includes("--remote-debugging-pipe");
+	const activePortFile = Bun.file(path.join(profileDir, "DevToolsActivePort"));
 	try {
+		// A reused profile can hold the file of a browser that was killed.
+		const staleActivePort = pipe ? await readActivePort(activePortFile) : undefined;
+		if (userDataDir) await seedOwnedProfilePreferences(userDataDir);
 		const executablePath = await ensureChromiumExecutable();
+		if (!launchArgs.some(arg => arg.startsWith("--user-agent="))) {
+			launchArgs.push(...(await userAgentArgs(executablePath)));
+		}
 		const browser = await puppeteer.launch({
 			headless: opts.headless,
 			defaultViewport: opts.headless ? initialViewport : null,
@@ -570,22 +859,155 @@ export async function launchHeadlessBrowser(opts: LaunchHeadlessOptions): Promis
 			],
 			protocolTimeout: BROWSER_PROTOCOL_TIMEOUT_MS,
 		});
-		return { browser, userDataDir };
+		try {
+			const wsEndpoint = pipe ? await activePortEndpoint(activePortFile, staleActivePort) : browser.wsEndpoint();
+			return { browser, wsEndpoint, userDataDir };
+		} catch (error) {
+			await closeLaunchedBrowser({ browser, userDataDir });
+			throw error;
+		}
 	} catch (error) {
 		if (userDataDir) await removeUserDataDir(userDataDir);
 		throw error;
 	}
 }
 
-/** Fully resolved executable and argv for a broker-spawned shared Chromium. */
+/**
+ * Close a browser {@link launchHeadlessBrowser} started.
+ *
+ * With an omp-owned `userDataDir` (deleted next) a graceful shutdown saves
+ * nothing that survives, so the process tree is killed outright. That also
+ * spares builds whose graceful shutdown never finishes (observed: Chrome for
+ * Testing 150 on macOS 27 outlives both `Browser.close` and SIGTERM) the close
+ * timeout plus the SIGTERM grace on every close. A caller-supplied profile
+ * (`userDataDir` undefined) gets `browser.close()` first, force-killing the
+ * tree when that hangs.
+ */
+export async function closeLaunchedBrowser({
+	browser,
+	userDataDir,
+}: Pick<LaunchHeadlessResult, "browser" | "userDataDir">): Promise<void> {
+	const pid = browser.process()?.pid;
+	if (userDataDir !== undefined && pid !== undefined) {
+		await killTreeOnce(pid).catch(() => undefined);
+		return;
+	}
+	try {
+		await withTimeout(browser.close(), HEADLESS_CLOSE_TIMEOUT_MS, "Timed out closing headless browser");
+	} catch (err) {
+		logger.debug("Failed to close headless browser; force-killing", { error: toError(err).message });
+		if (pid !== undefined) await gracefulKillTreeOnce(pid).catch(() => undefined);
+	}
+}
+
+/**
+ * The browser WebSocket endpoint Chromium publishes in `DevToolsActivePort` (port,
+ * then browser target path) once its `--remote-debugging-port=0` server listens.
+ * Every launch publishes a new browser target path, so `stale`, the file found
+ * before the launch, is never this browser's.
+ */
+async function activePortEndpoint(file: BunFile, stale: string | undefined): Promise<string> {
+	const deadline = Date.now() + DEVTOOLS_ACTIVE_PORT_TIMEOUT_MS;
+	for (;;) {
+		const published = await readActivePort(file);
+		if (published !== undefined && published !== stale) {
+			const [port, browserPath] = published.split("\n");
+			if (port && browserPath) return `ws://127.0.0.1:${port}${browserPath}`;
+		}
+		if (Date.now() >= deadline) throw new Error(`Chromium did not publish its DevTools port in ${file.name}`);
+		await Bun.sleep(50);
+	}
+}
+
+async function readActivePort(file: BunFile): Promise<string | undefined> {
+	try {
+		return await file.text();
+	} catch (error) {
+		if (isEnoent(error)) return undefined;
+		throw error;
+	}
+}
+
+/**
+ * Pin automation-safe preferences in a Chromium profile OMP owns. Password leak
+ * detection answers a password form submit with a tab-modal "Change your
+ * password" dialog; while it is open Chromium drops `Input.dispatchMouseEvent`
+ * input for the tab, and a hidden browser offers no way to close it. A page's
+ * `window.print()` opens Chrome's print preview, which holds the page's script
+ * until someone closes it, so input, navigation and most evaluations stall;
+ * with printing off, `print()` returns at once and `Page.printToPDF` still works.
+ * Chromium reads `Preferences` only at startup and rewrites it from memory, so
+ * call this before a Chromium process starts on the profile. Best-effort: the
+ * preferences only suppress dialogs, so a failure is logged and never blocks the launch.
+ */
+export async function seedOwnedProfilePreferences(userDataDir: string): Promise<void> {
+	try {
+		await writeOwnedProfilePreferences(path.join(userDataDir, "Default", "Preferences"));
+	} catch (error) {
+		logger.warn("Could not seed browser profile preferences", {
+			userDataDir,
+			error: error instanceof Error ? error.message : String(error),
+		});
+	}
+}
+
+async function writeOwnedProfilePreferences(file: string): Promise<void> {
+	let prefs: Record<string, unknown> = {};
+	try {
+		const parsed: unknown = JSON.parse(await fs.promises.readFile(file, "utf8"));
+		if (isRecord(parsed)) prefs = parsed;
+	} catch (error) {
+		// Fresh profiles have no file yet; Chromium discards an unparseable one on startup anyway.
+		if (!isEnoent(error) && !(error instanceof SyntaxError)) throw error;
+	}
+	const profile = isRecord(prefs.profile) ? prefs.profile : {};
+	const printing = isRecord(prefs.printing) ? prefs.printing : {};
+	if (profile.password_manager_leak_detection === false && printing.enabled === false) return;
+	profile.password_manager_leak_detection = false;
+	printing.enabled = false;
+	prefs.profile = profile;
+	prefs.printing = printing;
+	const staged = `${file}.omp-${process.pid}`;
+	try {
+		await Bun.write(staged, JSON.stringify(prefs));
+		await fs.promises.rename(staged, file);
+	} catch (error) {
+		await fs.promises.rm(staged, { force: true });
+		throw error;
+	}
+}
+
+/**
+ * Discard Chromium's session-restore state in a persistent profile OMP owns.
+ * When the first window of a new Chromium process opens, it reopens every page
+ * recorded in `Default/Sessions`, however the previous process exited. On the
+ * project-shared browser that resurrects whatever was open when its
+ * predecessor stopped or was killed, and no omp process owns those pages:
+ * target ownership dies with the browser instance, so neither idle-close nor
+ * the orphan reaper ever closes them. Call this before a Chromium process
+ * starts on the profile. Best-effort: a failure is logged and never blocks the
+ * launch.
+ */
+export async function discardOwnedProfileSessions(userDataDir: string): Promise<void> {
+	try {
+		await removeWithRetries(path.join(userDataDir, "Default", "Sessions"));
+	} catch (error) {
+		logger.warn("Could not discard browser profile session state", {
+			userDataDir,
+			error: error instanceof Error ? error.message : String(error),
+		});
+	}
+}
+
+/** Fully resolved executable and argv for a daemon-spawned shared Chromium. */
 export interface SharedBrowserLaunchSpec {
 	executablePath: string;
 	args: string[];
 }
 
 /**
- * Resolve the executable and complete argv for a shared Chromium the daemon
- * broker spawns directly (no puppeteer inside the broker). Mirrors
+ * Resolve the executable and complete argv for a shared Chromium the daemon's
+ * browser unit spawns directly (no puppeteer inside the daemon). Mirrors
  * `launchHeadlessBrowser` flag assembly — puppeteer's default args minus the
  * stealth-suppressed set — suppresses Puppeteer's unowned startup window, and
  * exposes CDP on an ephemeral port. Returns null when no executable resolves;
@@ -603,7 +1025,7 @@ export async function resolveSharedBrowserLaunchSpec(opts: {
 	const ignored = new Set(stealthIgnoreDefaultArgs(executablePath));
 	const defaults = await puppeteer.defaultArgs({
 		headless: opts.headless,
-		args: buildHeadlessLaunchArgs(vp),
+		args: [...buildHeadlessLaunchArgs(vp, { headless: opts.headless }), ...(await userAgentArgs(executablePath))],
 		userDataDir: opts.userDataDir,
 	});
 	return {
@@ -631,28 +1053,29 @@ export async function removeUserDataDir(dir: string): Promise<void> {
 	}
 }
 
-export async function applyViewport(
-	page: Page,
-	viewport?: { width: number; height: number; deviceScaleFactor?: number },
-): Promise<void> {
-	if (!viewport) {
-		await page.setViewport(DEFAULT_VIEWPORT);
-		return;
-	}
-	await page.setViewport({
-		width: viewport.width,
-		height: viewport.height,
-		deviceScaleFactor: viewport.deviceScaleFactor ?? DEFAULT_VIEWPORT.deviceScaleFactor,
-	});
+export async function applyViewport(page: Page, viewport?: Viewport): Promise<void> {
+	const applied = viewport
+		? {
+				width: viewport.width,
+				height: viewport.height,
+				deviceScaleFactor: viewport.deviceScaleFactor ?? DEFAULT_VIEWPORT.deviceScaleFactor,
+				isMobile: viewport.isMobile,
+				hasTouch: viewport.hasTouch,
+			}
+		: DEFAULT_VIEWPORT;
+	await page.setViewport(applied);
 }
 
-/** The emulated viewport, else the window's own: connected and visible browsers emulate none. */
+/**
+ * The emulated viewport, else the window's own: connected and visible browsers emulate none, and an
+ * emulated scale of 0 keeps the window's own device scale.
+ */
 export async function readPageViewport(
 	page: Page,
 	signal?: AbortSignal,
 ): Promise<{ width: number; height: number; deviceScaleFactor?: number }> {
 	const emulated = page.viewport();
-	if (emulated) return emulated;
+	if (emulated && emulated.deviceScaleFactor !== 0) return emulated;
 	return await untilAborted(signal, () =>
 		page.evaluate(() => {
 			const win = globalThis as unknown as { innerWidth: number; innerHeight: number; devicePixelRatio: number };
@@ -717,9 +1140,8 @@ function resolveHostBitness(): string {
 async function resolveUserAgentOverride(page: Page): Promise<UserAgentOverride> {
 	const rawUserAgent = await page.browser().userAgent();
 	let userAgent = rawUserAgent.replace("HeadlessChrome/", "Chrome/");
-	if (userAgent.includes("Linux") && !userAgent.includes("Android")) {
-		userAgent = userAgent.replace(/\(([^)]+)\)/, "(Windows NT 10.0; Win64; x64)");
-	}
+	const spoofsWindows = userAgent.includes("Linux") && !userAgent.includes("Android");
+	if (spoofsWindows) userAgent = userAgent.replace(/\(([^)]+)\)/, "(Windows NT 10.0; Win64; x64)");
 
 	const uaVersionMatch = userAgent.match(/Chrome\/([\d|.]+)/);
 	const browserVersionMatch = (await page.browser().version()).match(/\/([\d|.]+)/);
@@ -731,15 +1153,19 @@ async function resolveUserAgentOverride(page: Page): Promise<UserAgentOverride> 
 	const isWindows = userAgent.includes("Windows");
 	const platform = isMac ? "MacIntel" : isAndroid ? "Android" : userAgent.includes("Linux") ? "Linux" : "Win32";
 	const platformFull = isMac ? "macOS" : isAndroid ? "Android" : userAgent.includes("Linux") ? "Linux" : "Windows";
+	// A spoofed Windows reports what Chrome on an x64 Windows 11 (24H2) does, not the host's arm
+	// architecture or the UA token's `10.0`: UA-CH platform versions are always `x.y.z`.
 	const platformVersion = isMac
 		? await resolveMacOsProductVersion()
 		: userAgent.includes("Android ")
 			? (userAgent.match(/Android ([^;]+)/)?.[1] ?? "")
-			: isWindows
-				? (userAgent.match(/Windows NT ([\d.]+)/)?.[1] ?? "")
-				: "";
-	const architecture = isAndroid ? "" : resolveHostArchitecture();
-	const bitness = isAndroid ? "" : resolveHostBitness();
+			: spoofsWindows
+				? "19.0.0"
+				: isWindows
+					? (userAgent.match(/Windows NT ([\d.]+)/)?.[1] ?? "")
+					: "";
+	const architecture = isAndroid ? "" : spoofsWindows ? "x86" : resolveHostArchitecture();
+	const bitness = isAndroid ? "" : spoofsWindows ? "64" : resolveHostBitness();
 	const model = isAndroid ? (userAgent.match(/Android.*?;\s([^)]+)/)?.[1] ?? "") : "";
 
 	const brandOrders = [
@@ -787,11 +1213,10 @@ function wrapSession(session: CDPSession): PuppeteerCdpClient {
 }
 
 async function sendUserAgentOverride(client: PuppeteerCdpClient, override: UserAgentOverride): Promise<void> {
-	try {
-		await client.send("Network.enable");
-	} catch {}
+	// This command redirects to Emulation in CDP; it does not require subscribing to Network events.
 	try {
 		await client.send("Network.setUserAgentOverride", override as unknown as Record<string, unknown>);
+		return;
 	} catch (error) {
 		logger.debug("Failed to apply Network user agent override", {
 			error: error instanceof Error ? error.message : String(error),
@@ -806,40 +1231,60 @@ async function sendUserAgentOverride(client: PuppeteerCdpClient, override: UserA
 	}
 }
 
-export interface UserAgentSession {
-	override: UserAgentOverride;
-	browserSession: CDPSession | null;
-}
-
 /** Configure UA override on the browser + auto-attach to new targets. */
 async function configureUserAgentTargets(
 	browser: Browser,
-	state: { browserSession: CDPSession | null; override: UserAgentOverride },
+	state: { browserSession: CDPSession | null; override: UserAgentOverride; stealthSource?: string },
 	targetTimeoutMs = USER_AGENT_TARGET_TIMEOUT_MS,
 ): Promise<void> {
 	if (!state.browserSession) {
 		state.browserSession = await browser.target().createCDPSession();
+		// New targets hold before their first script until resumed, so a worker never reads the
+		// headless user agent before its override lands.
 		await state.browserSession.send("Target.setAutoAttach", {
 			autoAttach: true,
-			waitForDebuggerOnStart: false,
+			waitForDebuggerOnStart: true,
 			flatten: true,
 		});
 		state.browserSession.on(
 			"Target.attachedToTarget",
-			async (event: { sessionId: string; targetInfo?: { type?: string } }) => {
-				if (!targetInfoSupportsUserAgentOverride(event.targetInfo)) return;
-				const connection = state.browserSession?.connection();
-				const session = connection?.session(event.sessionId);
+			async (event: { sessionId: string; targetInfo?: { type?: string }; waitingForDebugger?: boolean }) => {
+				const session = state.browserSession?.connection()?.session(event.sessionId);
 				if (!session) return;
-				await withSoftTimeout(
-					sendUserAgentOverride(wrapSession(session), state.override),
-					targetTimeoutMs,
-					"new target user-agent override",
-				);
+				try {
+					// A cross-origin frame is its own target: `Page.addScriptToEvaluateOnNewDocument`
+					// on the page never reaches it, so replay the bootstrap on the paused frame.
+					if (event.targetInfo?.type === "iframe" && state.stealthSource) {
+						await session
+							.send("Page.addScriptToEvaluateOnNewDocument", { source: state.stealthSource })
+							.catch(() => undefined);
+					}
+					if (targetInfoSupportsUserAgentOverride(event.targetInfo)) {
+						await withSoftTimeout(
+							sendUserAgentOverride(wrapSession(session), state.override),
+							targetTimeoutMs,
+							"new target user-agent override",
+						);
+					}
+				} finally {
+					if (event.waitingForDebugger)
+						await session.send("Runtime.runIfWaitingForDebugger").catch(() => undefined);
+				}
 			},
 		);
 	}
 
+	if (state.stealthSource) {
+		for (const target of browser.targets()) {
+			if ((target.type() as string) !== "iframe") continue;
+			const session = await target.createCDPSession().catch(() => undefined);
+			if (!session) continue;
+			await session
+				.send("Page.addScriptToEvaluateOnNewDocument", { source: state.stealthSource })
+				.catch(() => undefined);
+			await session.detach().catch(() => undefined);
+		}
+	}
 	const targets = browser.targets().filter(targetSupportsUserAgentOverride);
 	await Promise.all(
 		targets.map(async target => {
@@ -890,6 +1335,24 @@ async function withSoftTimeout<T>(promise: Promise<T>, timeoutMs: number, label:
 	}
 }
 
+/** Every patch, by the tell it corrects; tests exercise them one at a time. */
+export const STEALTH_SCRIPTS = {
+	tampering: stealthTamperingScript,
+	activity: stealthActivityScript,
+	hairline: stealthHairlineScript,
+	botd: stealthBotdScript,
+	iframe: stealthIframeScript,
+	webgl: stealthWebglScript,
+	screen: stealthScreenScript,
+	fonts: stealthFontsScript,
+	audio: stealthAudioScript,
+	locale: stealthLocaleScript,
+	plugins: stealthPluginsScript,
+	hardware: stealthHardwareScript,
+	codecs: stealthCodecsScript,
+	worker: stealthWorkerScript,
+} as const;
+
 const STEALTH_PATCH_SCRIPTS = [
 	stealthTamperingScript,
 	stealthActivityScript,
@@ -907,8 +1370,17 @@ const STEALTH_PATCH_SCRIPTS = [
 	stealthWorkerScript,
 ];
 
+/**
+ * Page bootstrap carrying the stealth patches: pristine natives from a throwaway iframe, the
+ * patches, then a `Function.prototype.toString` proxy over whatever they replaced.
+ *
+ * Nothing is patched unless it has to be, so the mask itself exists only when a patch ran: on a
+ * browser whose native values already look right, `Function.prototype.toString` stays native and
+ * no patched-native tell remains.
+ */
 function buildStealthInjectionScript(scripts: readonly string[] = STEALTH_PATCH_SCRIPTS): string {
-	const joint = scripts
+	const patches = scripts.filter(script => script !== stealthTamperingScript);
+	const joint = patches
 		.map(
 			script => `
 		try {
@@ -922,6 +1394,7 @@ function buildStealthInjectionScript(scripts: readonly string[] = STEALTH_PATCH_
 				const Page_Function_toString = Function.prototype.toString;
 				const Page_FunctionToStringDescriptor = Object.getOwnPropertyDescriptor(Function.prototype, "toString");
 				const Page_Proxy = Proxy;
+				const Page_registryKey = Symbol.for("omp.stealth.registry");
 				const Page_WeakMap = WeakMap;
 				const Page_WeakMap_get = Page_WeakMap.prototype.get;
 				const Page_WeakMap_set = Page_WeakMap.prototype.set;
@@ -981,14 +1454,39 @@ function buildStealthInjectionScript(scripts: readonly string[] = STEALTH_PATCH_
 					const Intl_DateTimeFormat = nativeWindow.Intl.DateTimeFormat;
 					const Date_constructor = nativeWindow.Date;
 
-					const nativeFunctionSources = new Page_WeakMap();
+					// Same-origin frames get this bootstrap too, so a detector's throwaway iframe is a
+					// patched realm, not a pristine one: share one source registry between them and a
+					// parent-registered function keeps its native name there instead of leaking its body.
+					const nativeFunctionSources = (() => {
+						try {
+							const top = window.top;
+							if (!top) return new Page_WeakMap();
+							const shared = top[Page_registryKey];
+							if (shared) return shared;
+							const created = new Page_WeakMap();
+							Object_defineProperty(top, Page_registryKey, { value: created, configurable: true });
+							return created;
+						} catch (e) {
+							return new Page_WeakMap();
+						}
+					})();
+					let patchedNatives = 0;
 					const makeNativeString = (name) => "function " + (name || "") + "() { [native code] }";
 					const registerNativeSource = (fn, source) => {
-						if (typeof fn === "function") Reflect_apply(Page_WeakMap_set, nativeFunctionSources, [fn, source]);
+						if (typeof fn === "function") {
+							Reflect_apply(Page_WeakMap_set, nativeFunctionSources, [fn, source]);
+							patchedNatives += 1;
+						}
 						return fn;
 					};
 					const patchToString = (fn, name) => registerNativeSource(fn, makeNativeString(name));
-					if (${scripts.length > 0 ? "true" : "false"}) {
+					${joint}
+
+					// A tell only exists once something was replaced: until then leave toString alone.
+					if (patchedNatives > 0) {
+						try {
+							${stealthTamperingScript};
+						} catch (e) {}
 						const functionToStringProxy = new Page_Proxy(Page_Function_toString, {
 							apply(target, thisArg, args) {
 								const source = Reflect_apply(Page_WeakMap_get, nativeFunctionSources, [thisArg]);
@@ -1009,28 +1507,113 @@ function buildStealthInjectionScript(scripts: readonly string[] = STEALTH_PATCH_
 							value: functionToStringProxy,
 						});
 					}
-
-					${joint}
 				} finally {
 					if (iframe && iframe.parentNode) iframe.parentNode.removeChild(iframe);
 				}})();`;
 }
 
-async function injectStealthScripts(page: Page): Promise<void> {
-	await page.evaluateOnNewDocument(buildStealthInjectionScript());
-}
-
-/** Builds the browser-page stealth bootstrap source for regression tests. */
+/** Builds the bootstrap for a chosen set of patches, for regression tests. */
 export function buildStealthInjectionScriptForTest(scripts: readonly string[] = STEALTH_PATCH_SCRIPTS): string {
 	return buildStealthInjectionScript(scripts);
 }
 
+/** Values the patches correct, read from the live browser before the tab's first navigation. */
+const STEALTH_PROBE = `(() => {
+	const gl = document.createElement("canvas").getContext("webgl");
+	const info = gl && gl.getExtension("WEBGL_debug_renderer_info");
+	const hairline = document.createElement("div");
+	hairline.style.border = ".5px solid transparent";
+	document.documentElement?.append(hairline);
+	const hairlineHeight = hairline.offsetHeight;
+	hairline.remove();
+	const video = document.createElement("video");
+	return {
+		webgl: info ? String(gl.getParameter(info.UNMASKED_RENDERER_WEBGL)) : "",
+		plugins: navigator.plugins?.length ?? 0,
+		cores: navigator.hardwareConcurrency,
+		language: navigator.languages?.[0] ?? navigator.language,
+		h264: video.canPlayType('video/mp4; codecs="avc1.42E01E"'),
+		webdriver: navigator.webdriver,
+		focused: document.hasFocus(),
+		hairlineHeight,
+		outerWidth: window.outerWidth,
+		outerHeight: window.outerHeight,
+		innerWidth: window.innerWidth,
+		innerHeight: window.innerHeight,
+		screenWidth: window.screen?.width ?? 0,
+		screenHeight: window.screen?.height ?? 0,
+	};
+})()`;
+
+interface StealthProbe {
+	webgl: string;
+	plugins: number;
+	cores: number;
+	language: string;
+	h264: string;
+	webdriver: boolean;
+	focused: boolean;
+	hairlineHeight: number;
+	outerWidth: number;
+	outerHeight: number;
+	innerWidth: number;
+	innerHeight: number;
+	screenWidth: number;
+	screenHeight: number;
+}
+
+/** Whether the real WebGL renderer would give the browser away: software, or a GPU the claim cannot have. */
+function webglBetrays(renderer: string, platform: string): boolean {
+	if (!renderer) return false;
+	if (/swiftshader|llvmpipe|lavapipe|software|mesa offscreen/.test(renderer)) return true;
+	if (platform === "Win32") return /apple|mesa|opengl engine/.test(renderer);
+	if (platform === "MacIntel") return /direct3d|d3d|mesa/.test(renderer);
+	return /direct3d|d3d|apple/.test(renderer);
+}
+
+/**
+ * The patches a page needs, chosen from what the browser actually reports. A native value that
+ * already looks right gets no patch, which is what keeps a patched native (and the `toString` mask
+ * that hides it) from becoming a tell of its own.
+ */
+function stealthScriptsFor(probe: StealthProbe, platform: string): readonly string[] {
+	const scripts: string[] = [];
+	if (webglBetrays(probe.webgl.toLowerCase(), platform)) scripts.push(stealthWebglScript);
+	if (probe.plugins === 0) scripts.push(stealthPluginsScript);
+	// A single-core report is the usual headless tell; the worker needs the same answer.
+	if (probe.cores > 0 && probe.cores < 4) scripts.push(stealthHardwareScript, stealthWorkerScript);
+	const language = STEALTH_ACCEPT_LANGUAGE.split(",")[0];
+	if (probe.language !== language) scripts.push(stealthLocaleScript, stealthWorkerScript);
+	if (!probe.h264) scripts.push(stealthCodecsScript);
+	if (
+		probe.outerHeight <= probe.innerHeight ||
+		probe.outerWidth < probe.innerWidth ||
+		probe.screenWidth < probe.outerWidth ||
+		probe.screenHeight < probe.outerHeight
+	) {
+		scripts.push(stealthScreenScript);
+	}
+	// `--disable-blink-features=AutomationControlled` already reports `webdriver: false`; the botd
+	// patch only adds a fabricated `chrome.runtime` plus permission shims, which its audit found
+	// more telling than native APIs. It stays available for tests but is not selected.
+	// if (probe.webdriver !== false) scripts.push(stealthBotdScript);
+	if (probe.hairlineHeight === 0) scripts.push(stealthHairlineScript);
+	if (!probe.focused) scripts.push(stealthActivityScript);
+	return [...new Set(scripts)];
+}
+
+/** Per-browser stealth state {@link applyStealthPatches} fills in on first use and reuses after. */
+export interface StealthState {
+	browserSession: CDPSession | null;
+	override: UserAgentOverride | null;
+	/** Patches this page needs, chosen once from {@link STEALTH_PROBE}. */
+	stealthScripts?: readonly string[];
+	/** Bootstrap replayed into cross-origin (out-of-process) frames, which page-level injection misses. */
+	stealthSource?: string;
+}
+
 /** Apply stealth patches + UA override to a headless page. Idempotent within a tab. */
-export async function applyStealthPatches(
-	browser: Browser,
-	page: Page,
-	state: { browserSession: CDPSession | null; override: UserAgentOverride | null },
-): Promise<void> {
+export async function applyStealthPatches(browser: Browser, page: Page, state: StealthState): Promise<void> {
 	if (!state.override) {
 		state.override = await resolveUserAgentOverride(page);
 	}
@@ -1040,10 +1623,26 @@ export async function applyStealthPatches(
 	if (client) {
 		await sendUserAgentOverride(client, state.override);
 	}
-	const targetState = { browserSession: state.browserSession, override: state.override };
+	state.stealthScripts ??= stealthScriptsFor(await probeStealth(page), state.override.platform);
+	const scripts = state.stealthScripts ?? [];
+	state.stealthSource = scripts.length > 0 ? buildStealthInjectionScript(scripts) : undefined;
+	const targetState = {
+		browserSession: state.browserSession,
+		override: state.override,
+		stealthSource: state.stealthSource,
+	};
 	await configureUserAgentTargets(browser, targetState);
 	state.browserSession = targetState.browserSession;
-	await injectStealthScripts(page);
+	state.stealthScripts ??= stealthScriptsFor(await probeStealth(page), state.override.platform);
+	// No patch needed means no bootstrap at all: every native the page can inspect stays native.
+	if (state.stealthScripts.length > 0) {
+		await page.evaluateOnNewDocument(buildStealthInjectionScript(state.stealthScripts));
+	}
+}
+
+async function probeStealth(page: Page): Promise<StealthProbe> {
+	const probed = await page.evaluate(STEALTH_PROBE).catch(() => undefined);
+	return { ...(probed as StealthProbe) };
 }
 
 /** Exposes executable candidates for detection tests. */
@@ -1057,19 +1656,4 @@ export function systemChromiumCandidatesForTest(
 
 export async function chromiumExecutableProbeForTest(executablePath: string): Promise<boolean> {
 	return isChromiumExecutable(executablePath);
-}
-
-export function stealthIgnoreDefaultArgsForTest(executablePath: string | undefined): string[] {
-	return stealthIgnoreDefaultArgs(executablePath);
-}
-
-export function targetSupportsUserAgentOverrideForTest(target: Target): boolean {
-	return targetSupportsUserAgentOverride(target);
-}
-export async function configureUserAgentTargetsForTest(
-	browser: Browser,
-	state: { browserSession: CDPSession | null; override: UserAgentOverride },
-	targetTimeoutMs?: number,
-): Promise<void> {
-	await configureUserAgentTargets(browser, state, targetTimeoutMs);
 }

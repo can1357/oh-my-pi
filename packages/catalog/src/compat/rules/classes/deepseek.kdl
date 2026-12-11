@@ -59,6 +59,10 @@ class "deepseek" {
 	on "alibaba-token-plan" "deepseek" {
 		supports-developer-role #false
 	}
+	// Replaces the provider-keyed leaked chat-template special-token strip.
+	on "nvidia" "deepseek" {
+		strip-deepseek-special-tokens #true
+	}
 	on "deepseek" "opencode-go" {
 		family "pro" {
 			max-tokens-field "max_tokens"
@@ -66,6 +70,11 @@ class "deepseek" {
 			requires-reasoning-content-for-tool-calls #true
 		}
 	}
+	// The DeepSeek encoder parses `<｜…｜>` in message text as special tokens, and
+	// V4.1's rejects its image placeholder outright ("Message content contains
+	// image special token"); a tool result quoting the chat template would
+	// otherwise fail every later request. Source: https://github.com/jundot/omlx/issues/4010
+	neutralize-deepseek-special-tokens #true
 	strip-image-input #true
 	models token="ocr" {
 		strip-image-input #false
@@ -76,20 +85,25 @@ class "deepseek" {
 	// DeepSeek V4.1 Flash is natively multimodal (image-text-to-text), but its
 	// id carries no `vision` token, so the class-wide strip above dropped
 	// attachments the model reads on every deployment without its own carve-out.
-	// The glob also spans `-vision`/`-ocr` ids, which already set the same value
-	// below, so the explicit priority resolves that equal-rank tie instead of
-	// throwing AmbiguousOverlapError. Only the strip is disabled; the declared
+	// Keyed on the classified family/revision, not the id spelling, so dotted
+	// (`v4.1-flash`) and hyphenated (`v4-1-flash`) release ids both match.
+	// The selector also spans `-vision`/`-ocr` ids, which already set the same
+	// value above, so the explicit priority resolves that equal-rank tie instead
+	// of throwing AmbiguousOverlapError. Only the strip is disabled; the declared
 	// modality stays host-derived, so endpoints whose OpenAI-compatible surface
 	// rejects `image_url` keep their text-only contract.
-	models "*v4.1-flash*" priority=10 {
-		strip-image-input #false
+	family "flash" {
+		revision ">=4.1 <4.2" priority=10 {
+			strip-image-input #false
+		}
 	}
 	// V4.1 Flash is natively multimodal (vision encoder + projector, image-text
 	// pre-training) but its release id carries no `vision` token to key on.
+	// The leading glob also covers publisher-namespaced ids (`ds/deepseek-flash`).
 	// Same priority as the V4.1 Flash carve-out: the OpenCode Go provider rule
 	// declares the same value for its `deepseek-flash` lane and would otherwise
 	// tie at equal rank.
-	models "deepseek-flash" priority=10 {
+	models "*deepseek-flash" priority=10 {
 		strip-image-input #false
 	}
 	// DSML is the model's own tool-call grammar, not a host quirk: any server
@@ -97,5 +111,55 @@ class "deepseek" {
 	// leaks it into content — hosted gateways, local backends, and custom
 	// providers alike. On hosts that parse it the healer sees no markup.
 	stream-markup-healing-pattern "dsml"
-	thinking-loop-guard "deepseek"
+	thinking-loop-guard "semantic"
+	// V4 reasoning reaches omp as its plaintext trace on every host, and the
+	// revision pins the weights (flash 4.0 / 4.1, pro 4.0). Earlier lineages
+	// classify too coarsely to carry: `r1` also matches the R1 distills.
+	revision ">=4" {
+		portable-reasoning #true
+	}
+	// V4.1 Flash's vision config (patch 14, 3x3 merge, 1024-token cap, 544²
+	// floor). verified: OpenRouter billing matched it exactly on Fireworks and
+	// DeepInfra and within one token on Together, 256px to 4000px.
+	// Later Flash releases stay on their wire fallback until measured.
+	// Snapcompact archive as text: V4.1 Flash bills images by area (~1,690 px²
+	// per token) and barely reads 8px glyphs, so no frame layout reaches its text
+	// recall for fewer tokens. On real transcripts text scored F1 .893, the
+	// unassigned `8on22-bw` at 1568px .587, and the best layout tried (16x26
+	// cells at 1092px) .886 at text's token cost.
+	family "flash" {
+		revision ">=4.1 <4.2" {
+			image-tokenization {
+				regime "deepseek-patch"
+				verified #true
+				patch-size 14
+				downsample 3
+				max-tokens 1024
+				min-pixels 295936
+			}
+			snapcompact-text-archive #true
+		}
+	}
+	// DeepSeek's API retired the V4.0 Flash ids and serves both with the
+	// current multimodal Flash (api-docs.deepseek.com/guides/vision; the
+	// response reports `model: deepseek-flash`), so neither may inherit the
+	// V4.0 text-only strip. Hosts that still run V4.0 weights or the preview
+	// keep their fallback. Live rows already reach this through the V4.1
+	// revision block (taxonomy/deepseek.kdl); bundled rows keep their baked
+	// V4.0 identity until models.json is regenerated, so this repeats it until
+	// then.
+	on "deepseek" {
+		models "deepseek-v4-flash" "deepseek-v4-flash-vision-exp" {
+			strip-image-input #false
+			image-tokenization {
+				regime "deepseek-patch"
+				verified #true
+				patch-size 14
+				downsample 3
+				max-tokens 1024
+				min-pixels 295936
+			}
+			snapcompact-text-archive #true
+		}
+	}
 }

@@ -1,48 +1,34 @@
 import { Database } from "bun:sqlite";
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
-import { mkdirSync } from "node:fs";
+import * as fsSync from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { computeMnemopiBankScope, extendRecallWithLegacyBanks } from "@oh-my-pi/pi-coding-agent/mnemopi/config";
 import { removeWithRetries, TempDir } from "@oh-my-pi/pi-utils";
 
-// Set up a fixture filesystem we can reuse across the two regression
-// suites — same shape as `~/.omp/memories/mnemopi/` on a real install.
+// Same shape as `~/.omp/memories/mnemopi/` on a real install.
 let rootDir: TempDir;
 let dbDir: string;
 let banksDir: string;
 let mainDbPath: string;
 
 beforeAll(async () => {
-	rootDir = await TempDir.create("@mnemopi-bank-derivation-");
+	rootDir = await TempDir.create("mnemopi-bank-derivation-");
 	dbDir = rootDir.join("mnemopi");
 	banksDir = path.join(dbDir, "banks");
 	await fs.mkdir(banksDir, { recursive: true });
 	mainDbPath = path.join(dbDir, "mnemopi.db");
 });
 
-afterAll(async () => {
-	await Bun.sleep(0);
-	await rootDir.remove();
-});
+afterAll(() => rootDir.remove());
 
-// Schema mirrors the subset of `packages/mnemopi/src/core/beam/schema.ts`
-// that this code path needs to probe. We deliberately do not run the
-// full schema setup — the cwd-probing query only touches working_memory.
+/** A bank holding only the `working_memory` columns the cwd probe reads. */
 function createBankFixture(bank: string, metadataRows: readonly Record<string, unknown>[]): void {
-	const bankDir = path.join(banksDir, bank);
-	const dbPath = path.join(bankDir, "mnemopi.db");
-	mkdirSync(bankDir, { recursive: true });
-	const db = new Database(dbPath, { create: true });
+	fsSync.mkdirSync(path.join(banksDir, bank), { recursive: true });
+	const db = new Database(path.join(banksDir, bank, "mnemopi.db"), { create: true });
 	try {
-		db.exec(`
-			CREATE TABLE IF NOT EXISTS working_memory (
-				id TEXT PRIMARY KEY,
-				content TEXT,
-				metadata_json TEXT
-			)
-		`);
-		const insert = db.prepare("INSERT INTO working_memory (id, content, metadata_json) VALUES (?, ?, ?)");
+		db.exec("CREATE TABLE working_memory (id TEXT PRIMARY KEY, content TEXT, metadata_json TEXT)");
+		using insert = db.prepare("INSERT INTO working_memory (id, content, metadata_json) VALUES (?, ?, ?)");
 		for (const [index, meta] of metadataRows.entries()) {
 			insert.run(`row-${bank}-${index}`, "content", JSON.stringify(meta));
 		}
@@ -52,52 +38,30 @@ function createBankFixture(bank: string, metadataRows: readonly Record<string, u
 }
 
 describe("computeMnemopiBankScope (#2412)", () => {
-	// Regression: same cwd must hash to the same bank no matter what the
-	// ambient git layout looks like. The previous derivation walked
-	// `git.repo.resolveSync(cwd)?.repoRoot ?? path.resolve(cwd)`, so a
-	// disappearing/appearing ancestor `.git` repointed the same conversation
-	// directory to a different bank and stranded its memories.
+	// An ancestor `.git` appearing or disappearing used to repoint the same cwd to another bank.
 	it("returns the same per-project bank for one cwd regardless of git state", async () => {
-		const baseDir = await TempDir.create("@mnemopi-stable-bank-");
-		try {
-			const project = baseDir.join("projects", "omp-workstation");
-			await fs.mkdir(project, { recursive: true });
-			const withoutGit = computeMnemopiBankScope(undefined, project, "per-project").bank;
-
-			// Plant an ancestor `.git` marker — the old code path resolved
-			// `project` to `baseDir/projects` via this file, producing a
-			// `projects-<hash>` bank id distinct from the cwd-derived one.
-			await fs.mkdir(baseDir.join("projects"), { recursive: true });
-			await fs.writeFile(baseDir.join("projects", ".git"), "gitdir: /dev/null\n");
-			const withAncestorGit = computeMnemopiBankScope(undefined, project, "per-project").bank;
-			expect(withAncestorGit).toBe(withoutGit);
-
-			await removeWithRetries(baseDir.join("projects", ".git"));
-			const afterGitRemoved = computeMnemopiBankScope(undefined, project, "per-project").bank;
-			expect(afterGitRemoved).toBe(withoutGit);
-		} finally {
-			await Bun.sleep(0);
-			await baseDir.remove();
-		}
-	});
-
-	it("derives different banks for different cwds (sanity)", () => {
-		const a = computeMnemopiBankScope(undefined, "/projects/repo-a", "per-project").bank;
-		const b = computeMnemopiBankScope(undefined, "/projects/repo-b", "per-project").bank;
-		expect(a).not.toBe(b);
+		await using baseDir = await TempDir.create("mnemopi-stable-bank-");
+		const project = baseDir.join("projects", "omp-workstation");
+		await fs.mkdir(project, { recursive: true });
+		const bank = () => computeMnemopiBankScope(undefined, project, "per-project").bank;
+		const banks = [bank()];
+		await Bun.write(baseDir.join("projects", ".git"), "gitdir: /dev/null\n");
+		banks.push(bank());
+		await removeWithRetries(baseDir.join("projects", ".git"));
+		banks.push(bank());
+		expect(new Set(banks).size).toBe(1);
+		expect(computeMnemopiBankScope(undefined, "/projects/repo-b", "per-project").bank).not.toBe(banks[0]);
 	});
 
 	it("per-project-tagged opens both the project bank and the shared default", () => {
 		const scope = computeMnemopiBankScope(undefined, "/projects/repo", "per-project-tagged");
 		expect(scope.retainBank).toBe(scope.bank);
-		expect(scope.recallBanks).toContain(scope.bank);
-		expect(scope.recallBanks).toContain("default");
+		expect(scope.recallBanks).toEqual(expect.arrayContaining([scope.bank, "default"]));
 	});
 
 	it("global ignores the cwd entirely", () => {
 		const here = computeMnemopiBankScope(undefined, "/projects/here", "global");
-		const there = computeMnemopiBankScope(undefined, "/elsewhere", "global");
-		expect(here).toEqual(there);
+		expect(computeMnemopiBankScope(undefined, "/elsewhere", "global")).toEqual(here);
 		expect(here.bank).toBe("default");
 	});
 });
@@ -107,10 +71,7 @@ describe("extendRecallWithLegacyBanks (#2412)", () => {
 		const activeCwd = path.join(rootDir.path(), "projects", "myrepo");
 		createBankFixture("legacy-A", [{ session_id: "old", cwd: activeCwd }]);
 		createBankFixture("unrelated-B", [{ session_id: "other", cwd: path.join(rootDir.path(), "other", "place") }]);
-		const extended = extendRecallWithLegacyBanks(["active-bank"], mainDbPath, activeCwd);
-		expect(extended).toContain("active-bank");
-		expect(extended).toContain("legacy-A");
-		expect(extended).not.toContain("unrelated-B");
+		expect(extendRecallWithLegacyBanks(["active-bank"], mainDbPath, activeCwd)).toEqual(["active-bank", "legacy-A"]);
 	});
 
 	it("skips mixed-cwd legacy banks because recall cannot filter rows by cwd", () => {
@@ -124,26 +85,100 @@ describe("extendRecallWithLegacyBanks (#2412)", () => {
 	});
 });
 
-describe("extendRecallWithLegacyBanks edge cases", () => {
-	it("ignores banks already in the recall set", () => {
-		const cwd = path.join(rootDir.path(), "projects", "already-in-set");
-		createBankFixture("already-in-set", [{ cwd }]);
-		const extended = extendRecallWithLegacyBanks(["already-in-set"], mainDbPath, cwd);
-		expect(extended).toEqual(["already-in-set"]);
+describe("legacy WAL bank recall (#16694)", () => {
+	it("does not create databases in empty bank directories", async () => {
+		await using dir = await TempDir.create("mnemopi-missing-bank-");
+		const bankDir = dir.join("banks", "empty");
+		await fs.mkdir(bankDir, { recursive: true });
+		expect(extendRecallWithLegacyBanks(["active"], dir.join("mnemopi.db"), dir.join("project"))).toEqual(["active"]);
+		expect(await fs.readdir(bankDir)).toEqual([]);
 	});
 
-	it("returns the input unchanged when banks/ does not exist", () => {
+	it("recalls a checkpointed WAL bank without sidecar files", async () => {
+		await using dir = await TempDir.create("mnemopi-wal-recall-");
+		const bankDir = dir.join("banks", "legacy");
+		await fs.mkdir(bankDir, { recursive: true });
+		const bankPath = path.join(bankDir, "mnemopi.db");
+		const cwd = dir.join("project");
+		const db = new Database(bankPath, { create: true });
+		try {
+			db.exec("PRAGMA journal_mode=WAL");
+			db.exec("CREATE TABLE working_memory (metadata_json TEXT)");
+			db.run("INSERT INTO working_memory VALUES (?)", [JSON.stringify({ cwd })]);
+			db.query("PRAGMA wal_checkpoint(TRUNCATE)").all();
+		} finally {
+			db.close();
+		}
+		await fs.rm(`${bankPath}-wal`, { force: true });
+		await fs.rm(`${bankPath}-shm`, { force: true });
+		expect(extendRecallWithLegacyBanks(["active"], dir.join("mnemopi.db"), cwd)).toContain("legacy");
+	});
+
+	it("does not recall a bank with another cwd in a live WAL", async () => {
+		await using dir = await TempDir.create("mnemopi-live-wal-");
+		const bankDir = dir.join("banks", "legacy");
+		await fs.mkdir(bankDir, { recursive: true });
+		const bankPath = path.join(bankDir, "mnemopi.db");
+		const cwd = dir.join("project");
+		const db = new Database(bankPath, { create: true });
+		try {
+			db.exec("PRAGMA journal_mode=WAL");
+			db.exec("CREATE TABLE working_memory (metadata_json TEXT)");
+			db.run("INSERT INTO working_memory VALUES (?)", [JSON.stringify({ cwd })]);
+			db.query("PRAGMA wal_checkpoint(TRUNCATE)").all();
+			db.run("INSERT INTO working_memory VALUES (?)", [JSON.stringify({ cwd: dir.join("other") })]);
+			expect(extendRecallWithLegacyBanks(["active"], dir.join("mnemopi.db"), cwd)).not.toContain("legacy");
+		} finally {
+			db.close();
+		}
+	});
+});
+
+describe("extendRecallWithLegacyBanks edge cases", () => {
+	it("ignores banks already in the recall set and a missing banks/ dir", () => {
+		const cwd = path.join(rootDir.path(), "projects", "already-in-set");
+		createBankFixture("already-in-set", [{ cwd }]);
+		expect(extendRecallWithLegacyBanks(["already-in-set"], mainDbPath, cwd)).toEqual(["already-in-set"]);
 		const missingRoot = rootDir.join("no-such-mnemopi", "mnemopi.db");
-		const out = extendRecallWithLegacyBanks(["one"], missingRoot, "/home/user/anywhere");
-		expect(out).toEqual(["one"]);
+		expect(extendRecallWithLegacyBanks(["one"], missingRoot, "/home/user/anywhere")).toEqual(["one"]);
 	});
 
 	it("tolerates a corrupt bank database without throwing", async () => {
-		const corruptDir = path.join(banksDir, "corrupt-C");
-		await fs.mkdir(corruptDir, { recursive: true });
-		await fs.writeFile(path.join(corruptDir, "mnemopi.db"), "not a sqlite file");
+		await Bun.write(path.join(banksDir, "corrupt-C", "mnemopi.db"), "not a sqlite file");
 		const out = extendRecallWithLegacyBanks(["active"], mainDbPath, path.join(rootDir.path(), "some", "cwd"));
 		expect(out).toContain("active");
 		expect(out).not.toContain("corrupt-C");
+	});
+
+	// An unfinalized prepared statement makes close() fail silently (the probe swallows
+	// it), leaving the bank database open until GC; on Windows that blocks deleting it.
+	const canObserveOpenFiles = process.platform === "win32" || fsSync.existsSync("/proc/self/fd");
+	it.skipIf(!canObserveOpenFiles)("closes every legacy bank database it probes", () => {
+		const cwd = path.join(rootDir.path(), "projects", "fd-leak");
+		createBankFixture("fd-leak-A", [{ cwd }]);
+		createBankFixture("fd-leak-B", [{ cwd }]);
+		// Legacy banks follow readdir order, which is filesystem-dependent.
+		expect([...extendRecallWithLegacyBanks(["active"], mainDbPath, cwd)].sort()).toEqual([
+			"active",
+			"fd-leak-A",
+			"fd-leak-B",
+		]);
+		const probed = ["fd-leak-A", "fd-leak-B"].map(bank => path.join(banksDir, bank, "mnemopi.db"));
+		if (process.platform === "win32") {
+			// Windows refuses to delete a file another handle still holds open.
+			for (const dbPath of probed) fsSync.rmSync(dbPath);
+			return;
+		}
+		const open = fsSync
+			.readdirSync("/proc/self/fd")
+			.map(fd => {
+				try {
+					return fsSync.readlinkSync(`/proc/self/fd/${fd}`);
+				} catch {
+					return "";
+				}
+			})
+			.filter(target => probed.includes(target));
+		expect(open).toEqual([]);
 	});
 });

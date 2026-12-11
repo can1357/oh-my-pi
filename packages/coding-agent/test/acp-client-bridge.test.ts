@@ -1,39 +1,54 @@
-import { describe, expect, it } from "bun:test";
+import { expect, it } from "bun:test";
 import { createAcpClientBridge } from "@oh-my-pi/pi-coding-agent/modes/acp/acp-client-bridge";
-import type { AgentSideConnection, RequestPermissionRequest } from "@oh-my-pi/pi-utils/acp";
+import {
+	RequestError,
+	type AgentSideConnection,
+	type RequestPermissionRequest,
+	type RequestPermissionResponse,
+} from "@oh-my-pi/pi-utils/acp";
 
-describe("ACP client bridge permission requests", () => {
-	it("forwards pending tool-call status to session/request_permission", async () => {
-		let request: RequestPermissionRequest | undefined;
-		const connection = {
-			async requestPermission(params: RequestPermissionRequest) {
-				request = params;
-				return { outcome: { outcome: "selected" as const, optionId: "allow_once" } };
-			},
-		} as unknown as AgentSideConnection;
+it("cancels an ACP permission request on steer and preserves the pending tool-call wire fields", async () => {
+	const requests: RequestPermissionRequest[] = [];
+	let cancellations = 0;
+	let answer: RequestPermissionResponse | undefined = undefined;
+	const connection = {
+		requestPermissionWithCancel(params: RequestPermissionRequest) {
+			requests.push(params);
+			const wire = Promise.withResolvers<RequestPermissionResponse>();
+			if (answer) wire.resolve(answer);
+			return {
+				promise: wire.promise,
+				cancel() {
+					cancellations++;
+					wire.reject(RequestError.requestCancelled());
+				},
+			};
+		},
+	} as unknown as AgentSideConnection;
+	const bridge = createAcpClientBridge(connection, "session-1", {});
+	const { requestPermission } = bridge;
+	if (!requestPermission) throw new Error("Missing ACP permission bridge");
+	const toolCall = {
+		toolCallId: "call-1",
+		title: "echo hi",
+		kind: "execute",
+		status: "pending",
+		rawInput: { command: "echo hi" },
+		content: [{ type: "content", content: { type: "text", text: "$ echo hi" } }],
+	} as const;
+	const options = [{ optionId: "allow_once", name: "Allow once", kind: "allow_once" as const }];
+	const ask = (signal?: AbortSignal) =>
+		requestPermission({ ...toolCall, toolName: "bash", content: [...toolCall.content] }, options, undefined, signal);
+	const steer = new AbortController();
 
-		const bridge = createAcpClientBridge(connection, "session-1", {});
+	const pending = ask(steer.signal);
+	expect(requests.at(-1)?.toolCall).toMatchObject(toolCall);
+	steer.abort();
+	await expect(pending).resolves.toEqual({ outcome: "cancelled" });
+	expect(cancellations).toBe(1);
+	await expect(ask(steer.signal)).resolves.toEqual({ outcome: "cancelled" });
+	expect(cancellations).toBe(2);
 
-		await bridge.requestPermission!(
-			{
-				toolCallId: "call-1",
-				toolName: "bash",
-				title: "echo hi",
-				kind: "execute",
-				status: "pending",
-				rawInput: { command: "echo hi" },
-				content: [{ type: "content", content: { type: "text", text: "$ echo hi" } }],
-			},
-			[{ optionId: "allow_once", name: "Allow once", kind: "allow_once" }],
-		);
-
-		expect(request?.toolCall).toMatchObject({
-			toolCallId: "call-1",
-			title: "echo hi",
-			kind: "execute",
-			status: "pending",
-			rawInput: { command: "echo hi" },
-			content: [{ type: "content", content: { type: "text", text: "$ echo hi" } }],
-		});
-	});
+	answer = { outcome: { outcome: "selected", optionId: "allow_once" } };
+	await expect(ask()).resolves.toEqual({ outcome: "selected", optionId: "allow_once", kind: "allow_once" });
 });

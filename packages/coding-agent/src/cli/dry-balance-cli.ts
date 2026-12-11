@@ -1,10 +1,8 @@
 import type {
 	Api,
 	ApiKeyResolver,
-	AssistantMessage,
 	AssistantMessageEvent,
 	AssistantMessageEventStream,
-	AuthCredentialSnapshotEntry,
 	Context,
 	Model,
 	OAuthAccess,
@@ -12,11 +10,10 @@ import type {
 	SimpleStreamOptions,
 } from "@oh-my-pi/pi-ai";
 import { streamSimple } from "@oh-my-pi/pi-ai";
-import { replaceTabs, truncateToWidth } from "@oh-my-pi/pi-tui";
-import { SPINNER_FRAMES } from "@oh-my-pi/pi-tui/theme/symbols";
-import { formatDuration, getProjectDir } from "@oh-my-pi/pi-utils";
+import { replaceTabs, truncateToWidth } from "../utils/text-width";
+import { SPINNER_FRAMES } from "../modes/view-model/theme/symbols";
+import { formatDuration } from "@oh-my-pi/pi-utils";
 import chalk from "@oh-my-pi/pi-utils/chalk";
-import { ModelRegistry } from "../config/model-registry";
 import {
 	formatModelString,
 	getModelMatchPreferences,
@@ -25,8 +22,9 @@ import {
 	resolveModelRoleValue,
 } from "../config/model-resolver";
 import { Settings } from "../config/settings";
+import { installDaemonProviderSlotBroker } from "../daemon/modules/provider-slots";
+import { type BenchOutputDeps, createDefaultBenchRuntime, drainBenchStream, resolveBenchOutput } from "./bench-runtime";
 import dryBalanceBenchPrompt from "../prompts/dry-balance-bench.md" with { type: "text" };
-import { discoverAuthStorage, loadCliExtensionProviders } from "../sdk";
 
 const DEFAULT_SAMPLE_COUNT = 100;
 const DEFAULT_CONCURRENCY = 32;
@@ -58,13 +56,17 @@ export interface DryBalanceAuthOptions {
 export interface DryBalanceAuthStorage {
 	readonly oauth: {
 		access(provider: string, sessionId?: string, options?: DryBalanceAuthOptions): Promise<OAuthAccess | undefined>;
-		accessAll?(provider: string, options?: DryBalanceAuthOptions): Promise<OAuthAccessResolution[]>;
+		accessAll(provider: string, options?: DryBalanceAuthOptions): Promise<OAuthAccessResolution[]>;
 		/**
-		 * Force-refresh a single credential by id (step (b) of the auth-retry
-		 * policy). The bench re-mints the failing account's token in place on a
-		 * 401 rather than rotating accounts — it is measuring each account.
+		 * Force-refresh one credential by id (step (b) of the auth-retry policy).
+		 * The bench re-mints the failing account's token in place on a 401 rather
+		 * than rotating accounts — it is measuring each account.
 		 */
-		refresh?(id: number, signal?: AbortSignal): Promise<AuthCredentialSnapshotEntry>;
+		accessById(
+			provider: string,
+			credentialId: number,
+			options?: { forceRefresh?: boolean },
+		): Promise<OAuthAccessResolution | undefined>;
 	};
 }
 
@@ -146,12 +148,9 @@ type DryBalanceStreamSimple = (
 	options?: SimpleStreamOptions,
 ) => AssistantMessageEventStream;
 
-export interface DryBalanceDependencies {
+export interface DryBalanceDependencies extends BenchOutputDeps {
 	createRuntime?: () => Promise<DryBalanceRuntime>;
 	randomSessionId?: () => string;
-	writeStdout?: (text: string) => void;
-	writeStderr?: (text: string) => void;
-	setExitCode?: (code: number) => void;
 	streamSimple?: DryBalanceStreamSimple;
 	now?: () => number;
 	stdoutIsTTY?: boolean;
@@ -186,7 +185,7 @@ type DryBalanceBenchTarget =
 	| {
 			ok: true;
 			account: string;
-			accessToken: string;
+			apiKey: string;
 			credentialId?: number;
 	  }
 	| {
@@ -402,17 +401,16 @@ async function runBenchRequest(
 	streamFn: DryBalanceStreamSimple,
 	now: () => number,
 ): Promise<DryBalanceBenchResult> {
-	const { account, accessToken, credentialId } = target;
+	const { account, apiKey: initialKey, credentialId } = target;
 	const startedAt = now();
-	let firstTokenAt: number | undefined;
 	// Re-mint the cached token on a 401: a peer/broker may have rotated it out
 	// from under our snapshot (Anthropic rotates refresh tokens on every use).
 	// The bench measures one account, so the switch step intentionally declines.
 	const apiKey: ApiKeyResolver = async ({ lastChance, error }) => {
-		if (error === undefined) return accessToken;
-		if (lastChance || credentialId === undefined || !authStorage.oauth.refresh) return undefined;
-		const refreshed = await authStorage.oauth.refresh(credentialId);
-		return refreshed.credential.type === "oauth" ? refreshed.credential.access : undefined;
+		if (error === undefined) return initialKey;
+		if (lastChance || credentialId === undefined) return undefined;
+		const refreshed = await authStorage.oauth.accessById(model.provider, credentialId, { forceRefresh: true });
+		return refreshed?.ok ? refreshed.apiKey : undefined;
 	};
 	try {
 		const context: Context = {
@@ -433,22 +431,9 @@ async function runBenchRequest(
 			disableReasoning: true,
 			hideThinkingSummary: true,
 		});
-		let message: AssistantMessage | undefined;
-		for await (const event of stream) {
-			if (firstTokenAt === undefined && isBenchFirstTokenEvent(event)) {
-				firstTokenAt = now();
-			}
-			if (event.type === "error") {
-				return { ok: false, account, error: event.error.errorMessage ?? "request failed" };
-			}
-			if (event.type === "done") {
-				message = event.message;
-			}
-		}
-		message ??= await stream.result();
-		if (message.stopReason === "error" || message.errorMessage) {
-			return { ok: false, account, error: message.errorMessage ?? "request failed" };
-		}
+		const drained = await drainBenchStream(stream, now, isBenchFirstTokenEvent);
+		if (!drained.ok) return { ok: false, account, error: drained.error };
+		const { message, firstTokenAt } = drained;
 		const durationMs = normalizeBenchMs(message.duration ?? now() - startedAt);
 		const ttftMs = normalizeBenchMs(
 			message.ttft ?? (firstTokenAt === undefined ? durationMs : firstTokenAt - startedAt),
@@ -472,17 +457,10 @@ async function resolveBenchTargets(
 	model: Model<Api>,
 	authStorage: DryBalanceAuthStorage,
 ): Promise<DryBalanceBenchTarget[]> {
-	const resolved = authStorage.oauth.accessAll
-		? await authStorage.oauth.accessAll(model.provider, {
-				baseUrl: model.baseUrl,
-				modelId: model.id,
-			})
-		: await authStorage.oauth
-				.access(model.provider, undefined, {
-					baseUrl: model.baseUrl,
-					modelId: model.id,
-				})
-				.then(access => (access ? [{ ok: true as const, ...access }] : []));
+	const resolved = await authStorage.oauth.accessAll(model.provider, {
+		baseUrl: model.baseUrl,
+		modelId: model.id,
+	});
 	const targets: DryBalanceBenchTarget[] = [];
 	const seen = new Set<string>();
 	for (const entry of resolved) {
@@ -491,7 +469,7 @@ async function resolveBenchTargets(
 		seen.add(key);
 		const account = extractAccount(entry);
 		if (entry.ok) {
-			targets.push({ ok: true, account, accessToken: entry.accessToken, credentialId: entry.credentialId });
+			targets.push({ ok: true, account, apiKey: entry.apiKey, credentialId: entry.credentialId });
 		} else {
 			targets.push({ ok: false, account, error: entry.error });
 		}
@@ -525,25 +503,6 @@ async function runBenchTargets(
 			return result;
 		}),
 	);
-}
-
-async function createDefaultRuntime(configFiles: string[] | undefined): Promise<DryBalanceRuntime> {
-	const cwd = getProjectDir();
-	const settings = await Settings.init({ cwd, configFiles });
-	const authStorage = await discoverAuthStorage(undefined, { settings });
-	try {
-		const modelRegistry = new ModelRegistry(authStorage);
-		await modelRegistry.hydrateCredentialScopedModelCaches();
-		await loadCliExtensionProviders(modelRegistry, settings, cwd);
-		return {
-			modelRegistry,
-			settings,
-			close: () => authStorage.close(),
-		};
-	} catch (error) {
-		authStorage.close();
-		throw error;
-	}
 }
 
 async function resolveDryBalanceModel(
@@ -781,22 +740,17 @@ export async function runDryBalanceCommand(
 	command: DryBalanceCommandArgs,
 	deps: DryBalanceDependencies = {},
 ): Promise<DryBalanceSummary> {
+	installDaemonProviderSlotBroker();
 	const isBench = command.flags.bench === true;
 	const samples = isBench ? 0 : normalizePositiveInteger("count", command.flags.count, DEFAULT_SAMPLE_COUNT);
 	const concurrency = isBench
 		? 0
 		: Math.min(samples, normalizePositiveInteger("concurrency", command.flags.concurrency, DEFAULT_CONCURRENCY));
 	const randomSessionId = deps.randomSessionId ?? (() => Bun.randomUUIDv7());
-	const writeStdout = deps.writeStdout ?? ((text: string) => process.stdout.write(text));
-	const writeStderr = deps.writeStderr ?? ((text: string) => process.stderr.write(text));
-	const setExitCode =
-		deps.setExitCode ??
-		((code: number) => {
-			process.exitCode = code;
-		});
+	const { writeStdout, writeStderr, setExitCode } = resolveBenchOutput(deps);
 	const streamFn = deps.streamSimple ?? streamSimple;
 	const now = deps.now ?? (() => performance.now());
-	const runtime = await (deps.createRuntime?.() ?? createDefaultRuntime(command.flags.config));
+	const runtime = await (deps.createRuntime?.() ?? createDefaultBenchRuntime(command.flags.config));
 	let progress: DryBalanceBenchProgressSink | undefined;
 	let progressClosed = false;
 	const closeProgress = (): void => {

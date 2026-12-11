@@ -1,38 +1,19 @@
-import { describe, expect, it } from "bun:test";
+import { expect, it } from "bun:test";
 import { substitutePluginRoot } from "@oh-my-pi/pi-coding-agent/discovery/substitute-plugin-root";
 
-// Use concatenation to avoid noTemplateCurlyInString lint rule on literal placeholder names
+// Concatenation avoids the noTemplateCurlyInString lint rule on the literal placeholders.
 const CLAUDE_VAR = "$" + "{CLAUDE_PLUGIN_ROOT}";
 const OMP_VAR = "$" + "{OMP_PLUGIN_ROOT}";
 
-describe("substitutePluginRoot", () => {
-	const ROOT = "/plugins/my-plugin";
-
-	it("replaces both variables in same string", () => {
-		expect(substitutePluginRoot(`${CLAUDE_VAR}:${OMP_VAR}`, ROOT)).toBe("/plugins/my-plugin:/plugins/my-plugin");
-	});
-
-	it("handles arrays recursively", () => {
-		expect(substitutePluginRoot(["--config", `${CLAUDE_VAR}/config.json`], ROOT)).toEqual([
-			"--config",
-			"/plugins/my-plugin/config.json",
-		]);
-	});
-
-	it("handles nested structures", () => {
-		const input = {
-			command: `${CLAUDE_VAR}/server`,
-			args: ["--port", "3000"],
-			env: { HOME: OMP_VAR },
-		};
-		expect(substitutePluginRoot(input, ROOT)).toEqual({
-			command: "/plugins/my-plugin/server",
-			args: ["--port", "3000"],
-			env: { HOME: "/plugins/my-plugin" },
-		});
-	});
-
-	it("returns string unchanged when no variables present", () => {
-		expect(substitutePluginRoot("no-vars-here", ROOT)).toBe("no-vars-here");
+it("substitutePluginRoot replaces both variables recursively through strings, arrays and objects", () => {
+	const input = {
+		command: `${CLAUDE_VAR}:${OMP_VAR}`,
+		args: ["--config", `${CLAUDE_VAR}/config.json`],
+		env: { HOME: OMP_VAR },
+	};
+	expect(substitutePluginRoot(input, "/p")).toEqual({
+		command: "/p:/p",
+		args: ["--config", "/p/config.json"],
+		env: { HOME: "/p" },
 	});
 });

@@ -1,11 +1,3 @@
-/**
- * Regression test for #3680: third-party extension / hook modules that call
- * `process.exit()` at the top level must not terminate the host OMP process.
- *
- * The harness intercepts the load via `withHostGuard`; this test pins that the
- * intercepted error surfaces as a per-module load failure (so OMP keeps going)
- * instead of crashing the test runner.
- */
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
@@ -15,20 +7,18 @@ import { ExtensionExitError, withHostGuard } from "@oh-my-pi/pi-coding-agent/ext
 import { TempDir } from "@oh-my-pi/pi-utils";
 
 describe("extension/hook loader process.exit guard (#3680)", () => {
-	let project: TempDir | undefined;
+	let project: TempDir;
 
 	beforeEach(() => {
-		project = TempDir.createSync("@omp-exit-guard-");
+		project = TempDir.createSync("omp-exit-guard-");
 	});
 
 	afterEach(() => {
 		project?.removeSync();
-		project = undefined;
 	});
 
 	const writeModule = (relativePath: string, source: string): string => {
-		expect(project).toBeDefined();
-		const filePath = path.join(project!.path(), relativePath);
+		const filePath = project.join(relativePath);
 		fs.mkdirSync(path.dirname(filePath), { recursive: true });
 		fs.writeFileSync(filePath, source);
 		return filePath;
@@ -69,6 +59,7 @@ describe("extension/hook loader process.exit guard (#3680)", () => {
 		return runProbe(`
 import { postmortem } from "@oh-my-pi/pi-utils";
 import { withHostGuard } from "@oh-my-pi/pi-coding-agent/extensibility/utils";
+postmortem.installProcessHandlers();
 
 postmortem.register("probe-cleanup", reason => {
 	process.stdout.write(\`cleanup:\${reason}\\n\`);
@@ -83,70 +74,49 @@ void withHostGuard(async () => {
 	};
 
 	it("converts extension and hook exits into load errors without blocking siblings", async () => {
-		const topLevelExtension = writeModule("top-level-exit-extension.ts", "process.exit(0)\n");
-		const factoryExtension = writeModule(
-			"factory-exit-extension.ts",
-			"export default function(pi) { process.exit(31); }\n",
-		);
-		const reallyExitExtension = writeModule(
-			"factory-really-exit-extension.ts",
-			"export default function(pi) { process.reallyExit(33); }\n",
-		);
-		const goodExtension = writeModule(
-			"good-extension.ts",
-			"export default function(pi) { pi.registerCommand('ok', { handler: async () => {} }); }\n",
-		);
-		const topLevelHook = writeModule("top-level-exit-hook.ts", "process.exit(42)\n");
-		const factoryHook = writeModule("factory-exit-hook.ts", "export default function(pi) { process.exit(32); }\n");
-		const cwd = project!.path();
+		const paths = (kind: string, fixtures: [string, string][]) =>
+			fixtures.map(([name, source]) => writeModule(`${kind}-${name}.ts`, source));
+		const extensions = paths("extension", [
+			["top", "process.exit(0)"],
+			["factory", "export default pi => process.exit(31)"],
+			["native", "export default pi => process.reallyExit(33)"],
+			["good", "export default pi => pi.registerCommand('ok', { handler: async () => {} });"],
+		]);
+		const hooks = paths("hook", [
+			["top", "process.exit(42)"],
+			["factory", "export default pi => process.exit(32)"],
+		]);
 		const originalExit = process.exit;
 		const originalReallyExit = process.reallyExit;
-
-		const extensionResult = await loadExtensions(
-			[topLevelExtension, factoryExtension, reallyExitExtension, goodExtension],
-			cwd,
-		);
-		const hookResult = await loadHooks([topLevelHook, factoryHook], cwd);
+		const extensionResult = await loadExtensions(extensions, project.path());
+		const hookResult = await loadHooks(hooks, project.path());
 
 		expect(process.exit).toBe(originalExit);
 		expect(process.reallyExit).toBe(originalReallyExit);
-		expect(extensionResult.extensions.map(extension => path.basename(extension.path))).toEqual(["good-extension.ts"]);
-		expect(
-			extensionResult.errors.map(({ path: modulePath, error }) => [
-				modulePath,
-				error.match(/process\.(?:exit|reallyExit)\(\d+\)/)?.[0],
-			]),
-		).toEqual([
-			[topLevelExtension, "process.exit(0)"],
-			[factoryExtension, "process.exit(31)"],
-			[reallyExitExtension, "process.reallyExit(33)"],
-		]);
+		expect(extensionResult.extensions.map(extension => path.basename(extension.path))).toEqual(["extension-good.ts"]);
 		expect(hookResult.hooks).toEqual([]);
-		expect(
-			hookResult.errors.map(({ path: modulePath, error }) => [modulePath, error.match(/process\.exit\(\d+\)/)?.[0]]),
-		).toEqual([
-			[topLevelHook, "process.exit(42)"],
-			[factoryHook, "process.exit(32)"],
+		const errors = [...extensionResult.errors, ...hookResult.errors].map(({ path, error }) => [
+			path,
+			error.match(/process\.(?:exit|reallyExit)\(\d+\)/)?.[0],
+		]);
+		expect(errors).toEqual([
+			[extensions[0], "process.exit(0)"],
+			[extensions[1], "process.exit(31)"],
+			[extensions[2], "process.reallyExit(33)"],
+			[hooks[0], "process.exit(42)"],
+			[hooks[1], "process.exit(32)"],
 		]);
 	});
 
-	it("restores process.exit after a synchronous throw inside the guarded callback", async () => {
+	it("restores process.exit after plain throws and intercepted exits", async () => {
 		const originalExit = process.exit;
-
 		await expect(
 			withHostGuard(async () => {
 				throw new Error("boom");
 			}),
 		).rejects.toThrow("boom");
-
 		expect(process.exit).toBe(originalExit);
-	});
-
-	it("raises ExtensionExitError when the guarded callback calls process.exit", async () => {
-		const originalExit = process.exit;
-
 		await expect(withHostGuard(async () => process.exit(7))).rejects.toBeInstanceOf(ExtensionExitError);
-
 		expect(process.exit).toBe(originalExit);
 	});
 
@@ -165,6 +135,52 @@ try {
 		expect(exitCode).toBe(0);
 		expect(stdout).toContain("ExtensionExitError:ExtensionExitError: Module called process.exit(37)");
 		expect(stderr).toBe("");
+	});
+
+	it("exits cleanly on Ctrl+D while deferred extension loading guards process.exit", async () => {
+		const { exitCode, stdout, stderr } = await runProbe(`
+import * as path from "node:path";
+import { Agent } from "@oh-my-pi/pi-agent-core";
+import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
+import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { withHostGuard } from "@oh-my-pi/pi-coding-agent/extensibility/utils";
+import { InteractiveMode } from "@oh-my-pi/pi-coding-agent/modes/interactive-mode";
+import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { initTheme } from "@oh-my-pi/pi-coding-agent/ui/theme/service";
+import { postmortem, TempDir } from "@oh-my-pi/pi-utils";
+
+const dir = TempDir.createSync("omp-deferred-quit-");
+await Settings.init({ inMemory: true, cwd: dir.path() });
+initTheme();
+const auth = await AuthStorage.create(path.join(dir.path(), "auth.db"));
+const registry = new ModelRegistry(auth);
+const model = registry.find("anthropic", "claude-sonnet-4-5");
+if (!model) throw new Error("expected bundled model");
+const session = new AgentSession({
+	agent: new Agent({ initialState: { model, systemPrompt: ["test"], tools: [], messages: [] } }),
+	sessionManager: SessionManager.inMemory(dir.path()),
+	settings: Settings.isolated(),
+	modelRegistry: registry,
+});
+const mode = new InteractiveMode(session, "test");
+postmortem.register("probe-cleanup", () => {
+	auth.close();
+	dir.removeSync();
+	process.stdout.write("cleanup:manual\\n");
+});
+void withHostGuard(async () => {
+	mode.handleCtrlD();
+	// A real child needs a live event-loop handle until shutdown reaches guarded quit.
+	await Bun.sleep(10_000);
+});
+`);
+
+		expect(exitCode).toBe(0);
+		expect(stdout).toContain("cleanup:manual\n");
+		expect(stderr).not.toContain("[Unhandled Rejection]");
+		expect(stderr).not.toContain("ExtensionExitError");
 	});
 
 	// Windows cannot deliver a catchable SIGINT via process.kill: libuv terminates the process outright.
@@ -194,13 +210,9 @@ try {
 	it.skipIf(process.platform === "win32")(
 		"exits cleanly on host SIGHUP when postmortem initialized inside a guard window (#7393)",
 		async () => {
-			// Mirror the shipped bundle: postmortem's exit primitive is first resolved
-			// while withHostGuard has replaced process.reallyExit with a throwing stub.
-			// A preload swaps reallyExit before the entry's static postmortem import
-			// evaluates; the entry then restores it (as the guard's finally does) and
-			// self-SIGHUPs (the TUI terminal-disconnect path). A lazily resolved exit
-			// primitive must pick up the restored native reallyExit and exit 129
-			// instead of looping on ExtensionExitError.
+			// Mirror the shipped bundle: install handlers while the preload guards
+			// process.reallyExit, then restore it before the SIGHUP exit path resolves
+			// the native primitive.
 			const preload = writeModule(
 				"guard-init-preload.ts",
 				"globalThis.__ompNativeReallyExit = process.reallyExit;\n" +
@@ -209,6 +221,7 @@ try {
 			const { exitCode, stdout, stderr } = await runProbe(
 				`
 import { postmortem } from "@oh-my-pi/pi-utils";
+postmortem.installProcessHandlers();
 postmortem.register("probe", reason => process.stdout.write(\`cleanup:\${reason}\\n\`));
 process.reallyExit = globalThis.__ompNativeReallyExit;
 process.stdout.write("armed\\n");
@@ -242,5 +255,102 @@ await Bun.sleep(10_000);
 		});
 
 		expect(process.exit).toBe(originalExit);
+	});
+
+	it("skips restoring stdin listeners when activeTerminalDriver() changes during withHostGuard", async () => {
+		const { exitCode, stdout, stderr } = await runProbe(`
+import { withHostGuard } from "@oh-my-pi/pi-coding-agent/extensibility/utils";
+import { activeTerminalDriver, claimTerminal, releaseTerminal } from "@oh-my-pi/pi-tui/driver/session";
+import { ProcessTerminalInput } from "@oh-my-pi/pi-tui/driver/process/terminal-input";
+
+const fakeDriver = { stop: () => Promise.resolve() };
+
+// (a) null -> fakeDriver: driver listener survives on stdin while extension listener is removed.
+const driverListenerA = () => {};
+const extListenerA = () => {};
+await withHostGuard(async () => {
+	claimTerminal(fakeDriver, async () => {}, { data: driverListenerA });
+	process.stdin.on("data", driverListenerA);
+	process.stdin.on("data", extListenerA);
+});
+if (activeTerminalDriver() !== fakeDriver) throw new Error("expected fakeDriver to remain active");
+if (!process.stdin.rawListeners("data").includes(driverListenerA)) {
+	throw new Error("expected driverListenerA to survive null -> fakeDriver");
+}
+if (process.stdin.rawListeners("data").includes(extListenerA)) {
+	throw new Error("expected extListenerA to be removed on null -> fakeDriver");
+}
+process.stdin.removeListener("data", driverListenerA);
+
+// (b) fakeDriver -> null: active driver stops inside withHostGuard, removing its own
+// driverListener and pausing stdin, while a module adds extListener and calls resume().
+const driverListener = () => {};
+const extListener = () => {};
+process.stdin.on("data", driverListener);
+process.stdin.resume();
+await withHostGuard(async () => {
+	releaseTerminal(fakeDriver);
+	process.stdin.removeListener("data", driverListener);
+	process.stdin.pause();
+	process.stdin.on("data", extListener);
+	process.stdin.resume();
+});
+if (activeTerminalDriver() !== null) throw new Error("expected activeTerminalDriver() to be null");
+if (process.stdin.rawListeners("data").includes(extListener)) {
+	throw new Error("expected extListener to be removed");
+}
+if (process.stdin.rawListeners("data").includes(driverListener)) {
+	throw new Error("expected driverListener not to be re-added");
+}
+if (!process.stdin.isPaused()) {
+	throw new Error("expected stdin.isPaused() to be true");
+}
+
+// (c) null -> fakeDriver -> null: innerListener added during withHostGuard is stripped.
+const innerListener = () => {};
+await withHostGuard(async () => {
+	claimTerminal(fakeDriver, async () => {});
+	releaseTerminal(fakeDriver);
+	process.stdin.on("data", innerListener);
+});
+if (process.stdin.rawListeners("data").includes(innerListener)) {
+	throw new Error("expected innerListener to be stripped on null -> fakeDriver -> null");
+}
+
+// (d) ProcessTerminalInput.stdinListeners() is non-empty before start() and preserved across withHostGuard.
+const input = new ProcessTerminalInput(
+	{ write: () => {} },
+	{
+		stdin: process.stdin,
+		stdout: { columns: 80, rows: 24, on: () => {}, off: () => {} },
+		probeTimeoutMs: 5,
+	},
+);
+const listeners = input.stdinListeners();
+if (!listeners.data || !listeners.end || !listeners.close || !listeners.error) {
+	throw new Error("expected ProcessTerminalInput.stdinListeners() to return { data, end, close, error } before start()");
+}
+const extListenerD = () => {};
+try {
+	await withHostGuard(async () => {
+		claimTerminal(fakeDriver, async () => {}, listeners);
+		await input.start();
+		process.stdin.on("data", extListenerD);
+	});
+	if (!process.stdin.rawListeners("data").includes(listeners.data)) {
+		throw new Error("expected ProcessTerminalInput data listener to survive withHostGuard");
+	}
+	if (process.stdin.rawListeners("data").includes(extListenerD)) {
+		throw new Error("expected extListenerD to be removed after withHostGuard");
+	}
+} finally {
+	input.stop();
+	releaseTerminal(fakeDriver);
+}
+process.stdout.write("ok\\n");
+`);
+		expect(stderr).toBe("");
+		expect(exitCode).toBe(0);
+		expect(stdout).toContain("ok");
 	});
 });

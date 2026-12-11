@@ -15,13 +15,12 @@ import { DAY_MS, HOUR_MS } from "./shared";
 
 const OPENCODE_GO_PROVIDER = "opencode-go";
 const DEFAULT_ENDPOINT = "https://opencode.ai/zen/go";
+const FIRST_PARTY_HOST = "opencode.ai";
 const USAGE_PATH = "/v1/usage";
 
 /**
- * `GET /zen/go/v1/usage` response windows. The route is first-party but
- * undocumented (`anomalyco/opencode` `packages/console/app/src/routes/zen/go/v1/usage.ts`)
- * and its shape changed once on merge day, so each window is decoded
- * defensively and malformed windows are skipped rather than failing the report.
+ * `GET /zen/go/v1/usage` response windows. The account endpoint remains on
+ * Zen even though inference and model discovery use `/inference/go/v1`.
  *
  * Per window: `status` is `"ok" | "rate-limited"`, `percent` is a floored,
  * clamped integer 0-100, and `resetsAt` is an ISO timestamp computed server
@@ -35,12 +34,14 @@ const OPENCODE_GO_WINDOWS = [
 ] as const;
 
 function normalizeBaseUrl(baseUrl?: string): string {
-	if (!baseUrl?.trim()) return DEFAULT_ENDPOINT;
-	// Strip a trailing `/v1` (models.json carries both `zen/go` and
-	// `zen/go/v1` base URLs) so the usage path doesn't double it, while
-	// preserving any path-mounted gateway prefix.
-	const withoutTrailingSlash = baseUrl.trim().replace(/\/+$/, "");
-	return withoutTrailingSlash.replace(/\/v1$/i, "") || DEFAULT_ENDPOINT;
+	const trimmed = baseUrl?.trim().replace(/\/+$/, "");
+	if (!trimmed) return DEFAULT_ENDPOINT;
+	// Go models live under several first-party prefixes (`/inference/go`,
+	// `/inference/google/v1beta`, `/inference/systemone`, ...), but the account
+	// endpoint exists only at `/zen/go`. Any first-party URL maps there; custom
+	// gateways keep their own prefix.
+	if (URL.parse(trimmed)?.hostname === FIRST_PARTY_HOST) return DEFAULT_ENDPOINT;
+	return trimmed.replace(/\/v1$/i, "") || DEFAULT_ENDPOINT;
 }
 
 function resolveStatus(windowStatus: unknown, usedFraction: number): UsageStatus {

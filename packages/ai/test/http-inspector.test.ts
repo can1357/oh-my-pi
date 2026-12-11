@@ -1,14 +1,16 @@
-import { afterEach, describe, expect, it } from "bun:test";
+import { describe, expect, it } from "bun:test";
 import * as fs from "node:fs/promises";
-import * as os from "node:os";
 import * as path from "node:path";
 import {
 	buildHttp400DumpPayload,
+	type CapturedHttpErrorResponse,
+	finalizeErrorMessage,
 	pruneHttpRequestDumps,
 	type RawHttpRequestDump,
 	rewriteClinePassError,
 	shouldDumpRejectedRequest,
 } from "@oh-my-pi/pi-ai/utils/http-inspector";
+import { TempDir } from "@oh-my-pi/pi-utils/temp";
 
 class HttpError extends Error {
 	constructor(
@@ -18,6 +20,22 @@ class HttpError extends Error {
 		super(message);
 	}
 }
+
+const MUSE_DENIAL_BODY =
+	"This API key is billed to a Muse Code subscription. Muse Code subscriptions cover requests from the Muse Code client only. Use it in Muse Code, or use a pay-as-you-go API key for other clients.";
+const MUSE_DENIAL_SUFFIX = " (type=permission_error param=client_attestation_denied)";
+const MUSE_DENIAL_PAYLOAD = {
+	error: {
+		message: MUSE_DENIAL_BODY,
+		type: "permission_error",
+		param: "client_attestation_denied",
+	},
+};
+const MUSE_DENIAL_RESPONSE: CapturedHttpErrorResponse = {
+	status: 403,
+	bodyText: JSON.stringify(MUSE_DENIAL_PAYLOAD),
+	bodyJson: MUSE_DENIAL_PAYLOAD,
+};
 
 const dump: RawHttpRequestDump = {
 	provider: "anthropic",
@@ -29,77 +47,57 @@ const dump: RawHttpRequestDump = {
 	body: { messages: [{ role: "user", content: "hi" }] },
 };
 
-describe("buildHttp400DumpPayload", () => {
-	it("keeps request fields top-level and records the provider error response", () => {
+describe("HTTP request dumps", () => {
+	it("keeps the request top-level and records the rejection status and message", () => {
 		const message = "400 image exceeds 5 MB limit";
 		const payload = buildHttp400DumpPayload(dump, new HttpError(400, message), message);
-
-		expect(payload.provider).toBe("anthropic");
-		expect(payload.url).toBe("https://api.anthropic.com/v1/messages");
-		expect(payload.body).toEqual({ messages: [{ role: "user", content: "hi" }] });
-		expect(payload.errorResponse).toEqual({ status: 400, message });
+		expect(payload).toMatchObject({
+			provider: dump.provider,
+			url: dump.url,
+			body: dump.body,
+			errorResponse: { status: 400, message },
+		});
 	});
 
 	it("records the same message-derived status that enables dumping", () => {
 		const message = "400 Bad Request: image exceeds 5 MB limit";
 		const error = new Error(message);
-
 		expect(shouldDumpRejectedRequest(error)).toBe(true);
 		expect(buildHttp400DumpPayload(dump, error, message).errorResponse).toEqual({ status: 400, message });
 	});
 
-	it("redacts sensitive request headers while keeping the rest", () => {
-		const payload = buildHttp400DumpPayload(dump, new HttpError(400, "x"), "x");
+	it.each(["x-api-key", "x-goog-api-key", "x-amz-security-token"])(
+		"redacts %s and URL queries but retains content type",
+		header => {
+			const endpoint = "https://gateway.example.com/bedrock/model/anthropic.claude-opus-4-8/converse-stream";
+			const payload = buildHttp400DumpPayload(
+				{
+					...dump,
+					url: `${endpoint}?code=secret-token`,
+					headers: { [header]: "secret", "content-type": "application/json" },
+				},
+				new HttpError(400, "rejected"),
+				"rejected",
+			);
+			expect(payload.url).toBe(`${endpoint}[redacted-query]`);
+			expect(payload.headers?.[header]).toBe("[redacted]");
+			expect(payload.headers?.["content-type"]).toBe("application/json");
+		},
+	);
 
-		expect(payload.headers?.["x-api-key"]).toBe("[redacted]");
-		expect(payload.headers?.["content-type"]).toBe("application/json");
-	});
-
-	it("redacts a query string carried by a configurable baseUrl (e.g. Bedrock gateway routing)", () => {
-		const gatewayDump: RawHttpRequestDump = {
-			...dump,
-			url: "https://gateway.example.com/bedrock/model/anthropic.claude-opus-4-8/converse-stream?code=secret-token",
-		};
-		const payload = buildHttp400DumpPayload(gatewayDump, new HttpError(400, "x"), "x");
-
-		expect(payload.url).not.toContain("secret-token");
-		expect(payload.url).toBe(
-			"https://gateway.example.com/bedrock/model/anthropic.claude-opus-4-8/converse-stream[redacted-query]",
-		);
-	});
-
-	it("redacts provider-specific auth headers the fixed list never named", () => {
-		const googleDump: RawHttpRequestDump = {
-			provider: "google",
-			api: "google-generative-ai",
-			model: "gemini-2.5-flash",
-			method: "POST",
-			url: "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:streamGenerateContent",
-			headers: {
-				"x-goog-api-key": "AIzaSy-live-google-key",
-				"x-amz-security-token": "aws-session-token",
-				"content-type": "application/json",
-			},
-			body: { generationConfig: {} },
-		};
-		const payload = buildHttp400DumpPayload(googleDump, new HttpError(400, "x"), "x");
-
-		expect(payload.headers?.["x-goog-api-key"]).toBe("[redacted]");
-		expect(payload.headers?.["x-amz-security-token"]).toBe("[redacted]");
-		expect(payload.headers?.["content-type"]).toBe("application/json");
-	});
-});
-
-describe("shouldDumpRejectedRequest", () => {
-	it("captures request-content rejections (400 bad request, 413 payload too large)", () => {
-		expect(shouldDumpRejectedRequest(new HttpError(400, "bad request"))).toBe(true);
-		expect(shouldDumpRejectedRequest(new HttpError(413, "payload too large"))).toBe(true);
-	});
-
-	it("skips auth, not-found, rate-limit, and retried 5xx errors that would spam dumps", () => {
-		for (const status of [401, 403, 404, 429, 500, 502, 503, 504]) {
-			expect(shouldDumpRejectedRequest(new HttpError(status, "x"))).toBe(false);
-		}
+	it.each([
+		[400, true],
+		[413, true],
+		[401, false],
+		[403, false],
+		[404, false],
+		[429, false],
+		[500, false],
+		[502, false],
+		[503, false],
+		[504, false],
+	] as const)("sets dump eligibility for HTTP %d to %j", (status, eligible) => {
+		expect(shouldDumpRejectedRequest(new HttpError(status, "failed"))).toBe(eligible);
 	});
 
 	it("skips errors without an HTTP status", () => {
@@ -108,59 +106,84 @@ describe("shouldDumpRejectedRequest", () => {
 });
 
 describe("rewriteClinePassError", () => {
-	it("rewrites not-subscribed into free-tier guidance", () => {
-		const rewritten = rewriteClinePassError("the user is not subscribed to required model plan", "cline-pass");
-		expect(rewritten).toContain("requires a ClinePass subscription");
-		expect(rewritten).toContain("free");
-	});
-
-	it("rewrites the alternate not-subscribed phrasing", () => {
-		const rewritten = rewriteClinePassError(
-			"No access to ClinePass subscription models yet. Subscribe to ClinePass",
-			"cline-pass",
-		);
-		expect(rewritten).toContain("requires a ClinePass subscription");
-	});
-
-	it("rewrites organization-account restriction", () => {
-		const rewritten = rewriteClinePassError(
+	it.each<[string, ...string[]]>([
+		["the user is not subscribed to required model plan", "requires a ClinePass subscription", "free"],
+		["No access to ClinePass subscription models yet. Subscribe to ClinePass", "requires a ClinePass subscription"],
+		[
 			"organization accounts cannot use individual model inference subscriptions",
-			"cline-pass",
-		);
-		expect(rewritten).toContain("organization accounts");
-		expect(rewritten).toContain("personal Cline API key");
-	});
-
-	it("rewrites roster-rotation model-not-found into reselection guidance", () => {
-		const rewritten = rewriteClinePassError("model not found", "cline-pass");
-		expect(rewritten).toContain("removed this model from the roster");
-		expect(rewritten).toContain("/model");
-	});
-
-	it("rewrites the client-surface gate into actionable guidance", () => {
-		const rewritten = rewriteClinePassError(
+			"organization accounts",
+			"personal Cline API key",
+		],
+		["model not found", "removed this model from the roster", "/model"],
+		[
 			"Error 403: deepseek/deepseek-v4-flash is only available via Cline product surfaces. If you are using an old version of Cline, please update to the latest version",
-			"cline-pass",
-		);
-		expect(rewritten).toContain("official product surfaces");
-		expect(rewritten).toContain("/model");
+			"official product surfaces",
+			"/model",
+		],
+	])("adds actionable guidance for %j", (message, ...parts) => {
+		const rewritten = rewriteClinePassError(message, "cline-pass");
+		for (const part of parts) expect(rewritten).toContain(part);
 	});
 
-	it("leaves other providers untouched — the marker is too generic for them", () => {
-		expect(rewriteClinePassError("model not found", "openrouter")).toBe("model not found");
+	it.each([
+		["model not found", "openrouter"],
+		["500 internal server error", "cline-pass"],
+	] as const)("leaves %j untouched on %s", (message, provider) => {
+		expect(rewriteClinePassError(message, provider)).toBe(message);
+	});
+});
+
+describe("finalizeErrorMessage", () => {
+	it.each([
+		["without error metadata", MUSE_DENIAL_BODY],
+		["with metadata already present", `${MUSE_DENIAL_BODY}${MUSE_DENIAL_SUFFIX}`],
+		["with the provider text truncated", MUSE_DENIAL_BODY.slice(0, 60)],
+	])("prints the complete body and suffix once when thrown %s", async (_name, body) => {
+		const message = await finalizeErrorMessage(new Error(`403 ${body}`), undefined, MUSE_DENIAL_RESPONSE);
+		expect(message).toBe(`403 ${MUSE_DENIAL_BODY}${MUSE_DENIAL_SUFFIX}`);
 	});
 
-	it("leaves unrelated cline-pass errors untouched", () => {
-		expect(rewriteClinePassError("500 internal server error", "cline-pass")).toBe("500 internal server error");
+	it("prints a truncated body once when a retry header is present, with the hint last", async () => {
+		const core = "slow down ".repeat(500);
+		const payload = { error: { message: core, type: "rate_limit" } };
+		const captured: CapturedHttpErrorResponse = {
+			status: 429,
+			bodyText: JSON.stringify(payload),
+			bodyJson: payload,
+			headers: new Headers({ "retry-after-ms": "1000" }),
+		};
+		const message = await finalizeErrorMessage(new Error(`429 ${core.slice(0, 4096)}`), undefined, captured);
+
+		expect(message).toBe(`429 ${core} (type=rate_limit) retry-after-ms=1000`);
+	});
+
+	it("keeps the retry hint when a bodyless status line is replaced by the captured payload", async () => {
+		const headers = new Headers({ "retry-after-ms": "250" });
+		const captured: CapturedHttpErrorResponse = { ...MUSE_DENIAL_RESPONSE, headers };
+		const message = await finalizeErrorMessage(new Error("403 status code (no body)"), undefined, captured);
+
+		expect(message).toBe(`403 status code: ${MUSE_DENIAL_BODY}${MUSE_DENIAL_SUFFIX} retry-after-ms=250`);
+	});
+
+	it("restores a truncated body that starts like the status code without touching the status code", async () => {
+		const core = "403 forbidden by upstream policy";
+		const payload = { error: { message: core, type: "permission_error" } };
+		const captured: CapturedHttpErrorResponse = { status: 403, bodyText: JSON.stringify(payload), bodyJson: payload };
+		const message = await finalizeErrorMessage(new Error("403 403"), undefined, captured);
+
+		expect(message).toBe(`403 ${core} (type=permission_error)`);
+	});
+
+	it("joins a provider body the thrown message does not carry", async () => {
+		const payload = { message: "upstream exploded" };
+		const captured: CapturedHttpErrorResponse = { status: 500, bodyText: JSON.stringify(payload), bodyJson: payload };
+		const message = await finalizeErrorMessage(new Error("500 boom"), undefined, captured);
+
+		expect(message).toBe("500 boom\nupstream exploded");
 	});
 });
 
 describe("pruneHttpRequestDumps", () => {
-	const roots: string[] = [];
-	afterEach(async () => {
-		await Promise.all(roots.splice(0).map(root => fs.rm(root, { recursive: true, force: true })));
-	});
-
 	const DAY_MS = 24 * 60 * 60 * 1000;
 	const now = Date.UTC(2026, 9, 1);
 
@@ -172,8 +195,8 @@ describe("pruneHttpRequestDumps", () => {
 	}
 
 	it("deletes dumps past the age limit and the oldest dumps beyond the size cap", async () => {
-		const dir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-http-dumps-"));
-		roots.push(dir);
+		await using temp = await TempDir.create("omp-http-dumps-");
+		const dir = temp.path();
 		await writeDump(dir, "newest.json", 400, 1_000);
 		await writeDump(dir, "recent.json", 400, DAY_MS);
 		await writeDump(dir, "older.json", 400, 2 * DAY_MS);
@@ -186,8 +209,8 @@ describe("pruneHttpRequestDumps", () => {
 	});
 
 	it("never deletes the dump it was asked to keep, even past the caps", async () => {
-		const dir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-http-dumps-keep-"));
-		roots.push(dir);
+		await using temp = await TempDir.create("omp-http-dumps-keep-");
+		const dir = temp.path();
 		await writeDump(dir, "just-written.json", 2_000, 0);
 		await writeDump(dir, "previous.json", 10, DAY_MS);
 

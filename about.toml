@@ -1,3 +1,21 @@
+# Policy for the RUST CRATE LICENSES section of
+# packages/natives/THIRD-PARTY-NOTICES.txt. Dev-dependencies never ship in the
+# addon.
+ignore-dev-dependencies = true
+
+# The targets the addon ships for (BUILD.bazel's _ADDONS): a crate only other
+# targets build never ships, so it is not credited.
+targets = [
+    "aarch64-apple-darwin",
+    "aarch64-pc-windows-msvc",
+    "aarch64-unknown-linux-gnu",
+    "aarch64-unknown-linux-musl",
+    "x86_64-apple-darwin",
+    "x86_64-pc-windows-msvc",
+    "x86_64-unknown-linux-gnu",
+    "x86_64-unknown-linux-musl",
+]
+
 # cargo-about 0.8.2 resolves OR expressions in this priority order. The
 # generated notice therefore chooses a permissive branch where one exists,
 # while cargo-deny's clarifications retain every AND obligation.
@@ -12,20 +30,11 @@ accepted = [
     "Zlib",
     "0BSD",
     "BSL-1.0",
+    "bzip2-1.0.6",
     "CC0-1.0",
     "MIT-0",
 ]
 
 # Package-scoped reviews. No copyleft license is globally accepted.
-[inferno]
-accepted = ["CDDL-1.0"]
-
-[terminfo]
-accepted = ["WTFPL"]
-
-[tree-sitter-graphql.clarify]
-license = "MIT"
-
-[[tree-sitter-graphql.clarify.files]]
-path = "LICENSE"
-checksum = "5ea7d9ec06cb21ca0a800b69cd954e346bafba94620eb115c4b1fead3f3b30f8"
+[uluru]
+accepted = ["MPL-2.0"]

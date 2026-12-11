@@ -1,126 +1,203 @@
 /**
- * `omp browser-relay` implementation: serve the local CDP relay and install
- * its Chrome extension. Standalone CLI command — console output here is
- * intentional user-facing output.
+ * `omp browser-relay` implementation: install and sync the omp Chrome extension, restart Chrome without the debugging
+ * infobar, and run its native host (which serves the browser relay while Chrome runs). Standalone CLI command —
+ * console output here is intentional user-facing output.
  */
-import * as path from "node:path";
-import { getBrowserRelayDir } from "@oh-my-pi/pi-utils";
-import { probeRelayServer } from "../tools/browser/relay/daemon";
-import backgroundJs from "../tools/browser/relay/extension-assets/background.js.txt" with { type: "text" };
-import licenseText from "../tools/browser/relay/extension-assets/LICENSE.txt" with { type: "text" };
-import manifestJson from "../tools/browser/relay/extension-assets/manifest.json.txt" with { type: "text" };
-import optionsHtml from "../tools/browser/relay/extension-assets/options.html.txt" with { type: "text" };
-import optionsJs from "../tools/browser/relay/extension-assets/options.js.txt" with { type: "text" };
-import thirdPartyNotices from "../tools/browser/relay/extension-assets/THIRD-PARTY-NOTICES.txt" with { type: "text" };
-import { DEFAULT_RELAY_URL } from "../tools/browser/relay/kind";
-import { type RelayServer, startRelayServer } from "../tools/browser/relay/server";
 
-export const BROWSER_RELAY_ACTIONS = ["serve", "install"] as const;
+import { Settings } from "../config/settings";
+import { installRelayInChrome, resolveChromeInstallTarget } from "../tools/browser/relay/chrome";
+import {
+	browserRunsWith,
+	findUnpackedInstalls,
+	readUnpackedInstall,
+	relayBrowserName,
+	relayChromiumBrowser,
+	startBrowser,
+	stopBrowser,
+} from "../tools/browser/relay/chromium-profiles";
+import { defaultRelayExtensionDir, extensionIdForPath } from "../tools/browser/relay/extension-files";
+import { installRelayExtension, registeredRelayExtensionIds, syncRelayInstalls } from "../tools/browser/relay/installs";
+import { runNativeHost } from "../tools/browser/relay/native-host";
+import { registerRelayNativeHost } from "../tools/browser/relay/native-host-manifest";
+import { cfgBrowserRelayBrowser, type RelayBrowserPreference } from "../tools/browser/settings";
+
+/** Subcommands supported by `omp browser-relay`. */
+export const BROWSER_RELAY_ACTIONS = ["install", "sync", "chill", "native-host"] as const;
+
+/** Chrome switch that hides the "started debugging this browser" infobar from `chrome.debugger` extensions. */
+const SILENT_DEBUGGER_SWITCH = "--silent-debugger-extension-api";
+
+/** Selected browser-relay subcommand. */
 export type BrowserRelayAction = (typeof BROWSER_RELAY_ACTIONS)[number];
 
+/** Parsed browser-relay command and options. */
 export interface BrowserRelayCommandArgs {
 	action: BrowserRelayAction;
-	port: number;
-	token?: string;
 	/** Install target directory; defaults to ~/.omp/browser-relay/extension. */
 	dir?: string;
-	/** Gather tabs the agent actively drives into an 'omp' Chrome tab group (default true). */
-	group?: boolean;
-	verbose?: boolean;
+	/** Install into real Chrome profiles (default true; `--no-chrome` falls back to the manual steps). */
+	chrome?: boolean;
+	/** Chrome profile directory name for the unattended install (default: last used). */
+	profile?: string;
 }
 
-const EXTENSION_FILES: Record<string, string> = {
-	"background.js": backgroundJs,
-	LICENSE: licenseText,
-	"manifest.json": manifestJson,
-	"options.html": optionsHtml,
-	"options.js": optionsJs,
-	"THIRD-PARTY-NOTICES.txt": thirdPartyNotices,
-};
-
-/** Default port of the relay endpoint (kept in sync with DEFAULT_RELAY_URL). */
-export const DEFAULT_RELAY_PORT = Number(new URL(DEFAULT_RELAY_URL).port);
-
+/** Run a relay lifecycle command or the native messaging host. */
 export async function runBrowserRelayCommand(args: BrowserRelayCommandArgs): Promise<void> {
-	if (args.action === "install") {
-		await runInstall(args.dir);
+	switch (args.action) {
+		case "install":
+			return runInstall(args);
+		case "sync":
+			return runSync();
+		case "chill":
+			return runChill();
+		case "native-host":
+			return runNativeHost();
+	}
+}
+
+async function runSync(): Promise<void> {
+	const results = await syncRelayInstalls();
+	if (results.length === 0) {
+		console.log("No omp extension directories registered. Use `omp browser-relay install` to register one.");
 		return;
 	}
-	await runServe(args);
-}
-
-async function runInstall(dirOverride: string | undefined): Promise<void> {
-	const dir = dirOverride ? path.resolve(dirOverride) : path.join(getBrowserRelayDir(), "extension");
-	for (const name in EXTENSION_FILES) {
-		await Bun.write(path.join(dir, name), EXTENSION_FILES[name]!);
-	}
-	console.log(`Installed the OMP Browser Relay extension to ${dir}`);
-	console.log("");
-	console.log("Finish setup in Chrome:");
-	console.log("  1. Open chrome://extensions and enable Developer mode.");
-	console.log(`  2. Click "Load unpacked" and select: ${dir}`);
-	console.log("  3. Enable the mode:  omp config set browser.relay true");
-	console.log("");
-	console.log("omp starts the relay automatically when the browser prelude needs it;");
-	console.log("run `omp browser-relay` yourself only for --token or --no-group.");
-	console.log("The extension badge shows 'on' once it reaches a relay.");
-	console.log(
-		"Old connection-refused entries in chrome://extensions > Errors may persist after reconnect; use Clear all.",
-	);
-}
-
-async function runServe(args: BrowserRelayCommandArgs): Promise<void> {
-	const log = args.verbose
-		? (message: string, data?: Record<string, unknown>) => {
-				console.error(`[relay] ${message}${data ? ` ${JSON.stringify(data)}` : ""}`);
-			}
-		: undefined;
-	let relay: RelayServer;
-	try {
-		relay = startRelayServer({ port: args.port, token: args.token, group: args.group !== false, log });
-	} catch (err) {
-		// The port is machine-global while relays can be started by any project's
-		// broker (or by hand): losing the bind to a live relay is success.
-		if (err instanceof Error && "code" in err && err.code === "EADDRINUSE") {
-			if (await probeRelayServer(`http://127.0.0.1:${args.port}`)) {
-				console.log(`omp browser relay already running on http://127.0.0.1:${args.port}; nothing to do.`);
-				return;
-			}
-			console.error(`Port ${args.port} is in use by something that is not an omp browser relay.`);
-			process.exit(1);
+	let failed = false;
+	for (const result of results) {
+		if (result.status === "failed") {
+			failed = true;
+			console.error(`${result.dir}: failed (${result.error})`);
+		} else {
+			console.log(`${result.dir}: ${result.status}`);
 		}
-		throw err;
+	}
+	if (failed) process.exitCode = 1;
+}
+
+/** Why no browser was selected: none is installed, or not the one `browser.relayBrowser` names. */
+function missingBrowserMessage(preference: RelayBrowserPreference): string {
+	if (preference === "auto") return "No supported Chromium browser was found.";
+	return `${relayBrowserName(preference)} is not installed (browser.relayBrowser is "${preference}").`;
+}
+
+/**
+ * Restarts the relay browser with {@link SILENT_DEBUGGER_SWITCH}, restoring its tabs. Quits gracefully and gives up
+ * rather than kill a browser held open by a "Leave site?" dialog.
+ */
+async function runChill(): Promise<void> {
+	const preference = cfgBrowserRelayBrowser.get(await Settings.init());
+	const browser = await relayChromiumBrowser(preference);
+	if (!browser) {
+		console.error(missingBrowserMessage(preference));
+		process.exitCode = 1;
+		return;
+	}
+	let restarted: boolean;
+	try {
+		restarted = await stopBrowser(browser, { timeoutMs: 20_000, force: false });
+	} catch (error) {
+		console.error(error instanceof Error ? error.message : String(error));
+		process.exitCode = 1;
+		return;
+	}
+	await startBrowser(browser, [SILENT_DEBUGGER_SWITCH, "--restore-last-session"]);
+	const deadline = Date.now() + 10_000;
+	while (!browserRunsWith(browser, SILENT_DEBUGGER_SWITCH)) {
+		if (Date.now() >= deadline) {
+			console.error(
+				`${browser.name} launched, but ${SILENT_DEBUGGER_SWITCH} was not detected; check chrome://version.`,
+			);
+			process.exitCode = 1;
+			return;
+		}
+		await Bun.sleep(250);
+	}
+	console.log(`${restarted ? "Restarted" : "Started"} ${browser.name} with ${SILENT_DEBUGGER_SWITCH}.`);
+}
+
+async function runInstall(args: BrowserRelayCommandArgs): Promise<void> {
+	const preference = cfgBrowserRelayBrowser.get(await Settings.init());
+	const dir = await installRelayExtension(args.dir ?? defaultRelayExtensionDir());
+	await registerRelayNativeHost(await registeredRelayExtensionIds());
+	console.log(`Installed the omp extension to ${dir}`);
+	const extensionId = extensionIdForPath(dir);
+	const browserName = preference === "auto" ? "Chrome" : relayBrowserName(preference);
+	const requestedProfile = args.chrome === false ? undefined : args.profile;
+	const target =
+		requestedProfile === undefined ? undefined : await resolveChromeInstallTarget(preference, requestedProfile);
+	const targetLabel =
+		requestedProfile === undefined
+			? undefined
+			: target
+				? `${target.browser.name} (${requestedProfile})`
+				: `${browserName} profile "${requestedProfile}"`;
+	const readProfiles = async () => {
+		if (target) return [await readUnpackedInstall(extensionId, target.browser, target.profileDir)];
+		// A named browser is installed into whether or not another browser already loads the extension.
+		return requestedProfile === undefined ? findUnpackedInstalls(extensionId, {}, preference) : [];
+	};
+	let profiles = await readProfiles();
+
+	if (args.chrome !== false && !profiles.some(profile => profile.loaded)) {
+		try {
+			const installTarget = requestedProfile === undefined ? await resolveChromeInstallTarget(preference) : target;
+			if (installTarget) {
+				const restarted = await installRelayInChrome(dir, installTarget);
+				console.log(
+					`Registered in ${installTarget.browser.name} (${installTarget.profileDir})` +
+						`${restarted ? `; ${installTarget.browser.name} was restarted` : ""}.`,
+				);
+				const deadline = Date.now() + 8_000;
+				for (;;) {
+					profiles = await readProfiles();
+					if (profiles.some(profile => profile.loaded) || Date.now() >= deadline) break;
+					await Bun.sleep(250);
+				}
+				if (targetLabel && !profiles.some(profile => profile.loaded)) {
+					console.error(`Could not detect the extension in ${targetLabel} after registration.`);
+				}
+			} else if (targetLabel || preference !== "auto") {
+				console.error(
+					`Could not register the extension${targetLabel ? ` in ${targetLabel}` : ""}: ${missingBrowserMessage(preference)}`,
+				);
+			}
+		} catch (error) {
+			console.error(
+				`Could not register the extension in ${targetLabel ?? browserName}: ${error instanceof Error ? error.message : String(error)}`,
+			);
+		}
 	}
 
-	console.log(`omp browser relay listening on http://127.0.0.1:${args.port}`);
-	console.log(`  extension endpoint  ws://127.0.0.1:${args.port}/ext${args.token ? "?token=***" : ""}`);
-	if (args.port === DEFAULT_RELAY_PORT) {
-		console.log("  enable with         omp config set browser.relay true");
-	} else {
+	const loaded = profiles.filter(profile => profile.loaded);
+	for (const { browser, profile, enabled } of loaded) {
+		const name =
+			requestedProfile !== undefined && profile !== requestedProfile ? `${profile}; ${requestedProfile}` : profile;
 		console.log(
-			`  enable with         omp config set browser.relay true && omp config set browser.relayUrl http://127.0.0.1:${args.port}`,
+			enabled
+				? `${browser} (${name}) has it loaded and reloads into this build by itself once idle.`
+				: `${browser} (${name}) has it loaded but switched off; turn it on in chrome://extensions.`,
 		);
 	}
-	console.log("Waiting for the OMP Browser Relay extension to connect (omp browser-relay install)...");
-
-	let announced = false;
-	const readiness = setInterval(() => {
-		if (relay.bridge.ready && !announced) {
-			announced = true;
-			console.log("Extension connected. The omp browser prelude can now drive your tabs.");
-		} else if (!relay.bridge.ready && announced) {
-			announced = false;
-			console.log("Extension disconnected; waiting for it to reconnect...");
-		}
-	}, 500);
-
-	const shutdown = () => {
-		clearInterval(readiness);
-		relay.stop();
-		process.exit(0);
-	};
-	process.on("SIGINT", shutdown);
-	process.on("SIGTERM", shutdown);
-	// Serve runs until SIGINT/SIGTERM; keep the process alive.
-	await new Promise<never>(() => {});
+	if (loaded.length > 0) {
+		console.log("");
+		console.log(
+			`Optional: \`omp config set browser.relay true\` makes the browser tool drive this ${browserName} by default.`,
+		);
+		return;
+	}
+	const developerMode = profiles.some(profile => profile.developerMode);
+	console.log("");
+	console.log(
+		targetLabel
+			? `To load the extension manually in ${targetLabel}:`
+			: `No ${browserName} profile has it loaded yet. ${browserName} reserves that for you, once:`,
+	);
+	console.log(
+		`  open chrome://extensions${developerMode ? "" : ", turn on Developer mode"}, click "Load unpacked" and pick ${dir}`,
+	);
+	console.log(
+		"From then on omp updates and reloads it by itself. Its toolbar badge shows 'on' while its native host serves the relay.",
+	);
+	console.log(
+		`Optional: \`omp config set browser.relay true\` makes the browser tool drive this ${browserName} by default.`,
+	);
 }

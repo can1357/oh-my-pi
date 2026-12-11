@@ -1,6 +1,5 @@
 import * as path from "node:path";
-
-import { ToolError } from "@oh-my-pi/pi-tui/tools/tool-errors";
+import { ToolError } from "../../../tools/tool-errors";
 import type { JsStatusEvent } from "./types";
 
 export interface HelperOptions {
@@ -22,6 +21,11 @@ export interface HelperContext {
 	 * `<root>/x.md` before any filesystem op; unknown schemes are rejected.
 	 */
 	localRoots(): Record<string, string>;
+	/**
+	 * Write text to an absolute path through the host, which journals it for `commit.draft()`;
+	 * binary writes stay local, since the journal records only text.
+	 */
+	writeText(filePath: string, text: string): Promise<void>;
 	emitStatus(event: JsStatusEvent): void;
 }
 
@@ -31,7 +35,8 @@ export interface HelperContext {
  * onto the global scope.
  */
 export interface HelperBundle {
-	read(rawPath: string, options?: HelperOptions): Promise<string>;
+	/** Resolves to `undefined` for a directory; the prelude then asks the read tool for its listing. */
+	read(rawPath: string, options?: HelperOptions): Promise<string | undefined>;
 	writeFile(rawPath: string, data: unknown): Promise<string>;
 	env(key?: string, value?: string): string | Record<string, string> | undefined;
 	/** Whether `rawPath` is an internal URL whose scheme has an injected root (served by these helpers, not delegated to the read tool). */
@@ -43,7 +48,9 @@ const utf8Encoder = new TextEncoder();
 export function createHelpers(ctx: HelperContext): HelperBundle {
 	return {
 		read: async (rawPath, options = {}) => {
-			const { filePath, file, size } = await resolveRegularFile(ctx, rawPath);
+			const resolved = await resolveRegularFile(ctx, rawPath);
+			if (!resolved) return undefined;
+			const { filePath, file, size } = resolved;
 			let text = await file.text();
 			const offset = typeof options.offset === "number" ? options.offset : 1;
 			const limit = typeof options.limit === "number" ? options.limit : undefined;
@@ -61,7 +68,9 @@ export function createHelpers(ctx: HelperContext): HelperBundle {
 				throw new ToolError("write() expects string, Blob, ArrayBuffer, or TypedArray data");
 			}
 			const filePath = resolveHelperPath(ctx, rawPath, "write");
-			if (typeof data === "string" || data instanceof Blob || data instanceof ArrayBuffer) {
+			if (typeof data === "string") {
+				await ctx.writeText(filePath, data);
+			} else if (data instanceof Blob || data instanceof ArrayBuffer) {
 				await Bun.write(filePath, data);
 			} else {
 				await Bun.write(filePath, new Uint8Array(data.buffer, data.byteOffset, data.byteLength));
@@ -152,13 +161,11 @@ function resolveUnderRoot(scheme: string, root: string, rawRelative: string, raw
 async function resolveRegularFile(
 	ctx: HelperContext,
 	rawPath: string,
-): Promise<{ filePath: string; file: Bun.BunFile; size: number }> {
+): Promise<{ filePath: string; file: Bun.BunFile; size: number } | undefined> {
 	const filePath = resolveHelperPath(ctx, rawPath, "read");
 	const file = Bun.file(filePath);
 	const stat = await file.stat();
-	if (stat.isDirectory()) {
-		throw new ToolError(`Directory paths are not supported by read(): ${filePath}`);
-	}
+	if (stat.isDirectory()) return undefined;
 	return { filePath, file, size: stat.size };
 }
 

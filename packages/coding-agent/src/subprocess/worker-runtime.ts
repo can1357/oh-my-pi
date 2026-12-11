@@ -1,15 +1,15 @@
 import * as fsp from "node:fs/promises";
 import { createRequire } from "node:module";
 import * as path from "node:path";
-import type { ProgressInfo } from "@huggingface/transformers";
 import {
 	ensureRuntimeInstalled,
+	errorMessage,
 	getTinyModelsCacheDir,
 	installRuntimeModuleResolver,
-	isCompiledBinary,
 	resolveRuntimeModule,
+	runAsBun,
 } from "@oh-my-pi/pi-utils";
-import packageJson from "../../package.json" with { type: "json" };
+import type { ProgressInfo } from "./transformers-types";
 
 /**
  * Child-side scaffolding shared by the ONNX inference worker bodies
@@ -27,7 +27,8 @@ import packageJson from "../../package.json" with { type: "json" };
  */
 
 export const TRANSFORMERS_PACKAGE = "@huggingface/transformers";
-const COMPILED_TRANSFORMERS_VERSION = process.env.PI_TINY_TRANSFORMERS_VERSION;
+/** Exact Transformers.js version installed on first use by the speech and tiny workers. */
+export const TRANSFORMERS_VERSION = "4.3.2";
 const ONNX_RUNTIME_NODE_PACKAGE = "onnxruntime-node";
 const ONNX_RUNTIME_CUDA_INSTALL = "cuda12";
 const ONNX_RUNTIME_CUDA_PROVIDER_FILES = [
@@ -37,16 +38,10 @@ const ONNX_RUNTIME_CUDA_PROVIDER_FILES = [
 ] as const;
 const LINUX_X64_ONNX_RUNTIME_CUDA_PROVIDER_DIR = path.join("bin", "napi-v6", "linux", "x64");
 
-const sourceRequire = createRequire(import.meta.url);
-
 // ── Error serialization ─────────────────────────────────────────────
 
 export function errorText(error: unknown): string {
 	return error instanceof Error ? (error.stack ?? error.message) : String(error);
-}
-
-export function errorMessage(error: unknown): string {
-	return error instanceof Error ? error.message : String(error);
 }
 
 // ── Structured logging ──────────────────────────────────────────────
@@ -193,11 +188,6 @@ async function missingOnnxRuntimeCudaProviderFiles(binDir: string): Promise<stri
 	return missing;
 }
 
-async function readPipe(stream: ReadableStream<Uint8Array> | null): Promise<string> {
-	if (!stream) return "";
-	return new Response(stream).text();
-}
-
 async function installOnnxRuntimeCudaProviders(packageDir: string, runtimeDir: string, binDir: string): Promise<void> {
 	const script = path.join(packageDir, "script", "install.js");
 	try {
@@ -208,19 +198,11 @@ async function installOnnxRuntimeCudaProviders(packageDir: string, runtimeDir: s
 		);
 	}
 
-	const proc = Bun.spawn([process.execPath, script], {
+	const { exitCode, output } = await runAsBun([script], {
 		cwd: runtimeDir,
-		env: { ...Bun.env, BUN_BE_BUN: "1", ONNXRUNTIME_NODE_INSTALL: ONNX_RUNTIME_CUDA_INSTALL },
-		stdout: "pipe",
-		stderr: "pipe",
+		env: { ONNXRUNTIME_NODE_INSTALL: ONNX_RUNTIME_CUDA_INSTALL },
 	});
-	const [stdout, stderr, exitCode] = await Promise.all([
-		readPipe(proc.stdout as ReadableStream<Uint8Array> | null),
-		readPipe(proc.stderr as ReadableStream<Uint8Array> | null),
-		proc.exited,
-	]);
 	if (exitCode !== 0) {
-		const output = `${stdout}\n${stderr}`.trim();
 		throw new Error(
 			`Failed to install ONNX Runtime CUDA provider binaries into ${binDir} with ${process.execPath} ${script} (exit ${exitCode}). Remove the tiny-model side runtime cache at ${runtimeDir} and retry with network access. ${output}`,
 		);
@@ -254,44 +236,14 @@ export async function ensureOnnxRuntimeCudaProviders(
 }
 
 /**
- * Prepare a freshly-installed compiled runtime for loading and return the
+ * Prepare a runtime installation for loading and return the
  * absolute entrypoint of `packageName` to `require`.
  */
-async function prepareCompiledRuntime(runtimeDir: string, packageName: string): Promise<string> {
+async function prepareInstalledRuntime(runtimeDir: string, packageName: string): Promise<string> {
 	const nodeModules = await installSharpStubResolver(runtimeDir);
 	const entry = resolveRuntimeModule(nodeModules, packageName);
-	if (!entry) throw new Error(`Unable to resolve ${packageName} in compiled runtime at ${nodeModules}`);
+	if (!entry) throw new Error(`Unable to resolve ${packageName} in runtime at ${nodeModules}`);
 	return entry;
-}
-
-// ── Transformers version resolution ─────────────────────────────────
-
-function resolveTransformersVersionSpec(): string {
-	const manifest = packageJson as {
-		optionalDependencies?: Record<string, string>;
-		dependencies?: Record<string, string>;
-	};
-	const versionSpec =
-		manifest.optionalDependencies?.[TRANSFORMERS_PACKAGE] ?? manifest.dependencies?.[TRANSFORMERS_PACKAGE];
-	if (!versionSpec) throw new Error(`${TRANSFORMERS_PACKAGE} is missing from package.json optionalDependencies`);
-	if (!versionSpec.startsWith("catalog:")) return versionSpec;
-	if (COMPILED_TRANSFORMERS_VERSION) return COMPILED_TRANSFORMERS_VERSION;
-	const installed = sourceRequire(`${TRANSFORMERS_PACKAGE}/package.json`) as { version: string };
-	return installed.version;
-}
-
-let cachedTransformersVersionSpec: string | undefined;
-
-/**
- * Lazily resolve (and memoize) the transformers version spec. In the `catalog:`
- * case {@link resolveTransformersVersionSpec} `require`s the installed
- * `@huggingface/transformers/package.json`, so it is only ever touched on the
- * compiled-binary runtime-install path — loading a worker (smoke-test ping,
- * online path) never triggers the transformers resolve/install dance.
- */
-export function getTransformersVersionSpec(): string {
-	cachedTransformersVersionSpec ??= resolveTransformersVersionSpec();
-	return cachedTransformersVersionSpec;
 }
 
 // ── Transformers runtime loader ─────────────────────────────────────
@@ -437,9 +389,8 @@ export class MemoizedRuntime<T> {
 }
 
 /**
- * Load the `@huggingface/transformers` runtime into `holder` (memoized): from
- * the ambient install when running from source, or from a version-keyed side
- * runtime (resolved lazily at `runtimeDir()`) when running as a compiled binary.
+ * Install and load the pinned Transformers.js runtime into `holder` on first
+ * use, from a version-keyed cache resolved lazily at `runtimeDir()`.
  * The result is cast to the caller's concrete runtime type `T`.
  */
 export function loadTransformersRuntime<T extends ConfigurableTransformers, K>(
@@ -449,46 +400,49 @@ export function loadTransformersRuntime<T extends ConfigurableTransformers, K>(
 	modelKey: K,
 	runtimeDir: () => string,
 ): Promise<T> {
-	return holder.load(async () => {
-		if (!isCompiledBinary()) {
-			const entry = sourceRequire.resolve(TRANSFORMERS_PACKAGE);
-			return attachTransformersRuntimeMetadata(configureTransformers(sourceRequire(entry) as T), {
-				__ompTransformersEntry: entry,
+	return holder
+		.load(async () => {
+			const installedDir = await ensureRuntimeInstalled({
+				runtimeDir: runtimeDir(),
+				install: {
+					dependencies: { [TRANSFORMERS_PACKAGE]: TRANSFORMERS_VERSION },
+					trustedDependencies: ["onnxruntime-node"],
+				},
+				// A failed install can leave transformers extracted without onnxruntime-node
+				// (its postinstall downloads native binaries); probe both so it reinstalls.
+				probePackage: [TRANSFORMERS_PACKAGE, ONNX_RUNTIME_NODE_PACKAGE],
+				onPhase: phase =>
+					transport.send({
+						type: "progress",
+						id: requestId,
+						event: {
+							modelKey,
+							status: phase,
+							name: `${TRANSFORMERS_PACKAGE}@${TRANSFORMERS_VERSION}`,
+						},
+					}),
 			});
-		}
-		const installedDir = await ensureRuntimeInstalled({
-			runtimeDir: runtimeDir(),
-			install: {
-				dependencies: { [TRANSFORMERS_PACKAGE]: getTransformersVersionSpec() },
-				trustedDependencies: ["onnxruntime-node"],
-			},
-			probePackage: TRANSFORMERS_PACKAGE,
-			onPhase: phase =>
-				transport.send({
-					type: "progress",
-					id: requestId,
-					event: {
-						modelKey,
-						status: phase,
-						name: `${TRANSFORMERS_PACKAGE}@${getTransformersVersionSpec()}`,
-					},
-				}),
+			let cudaRepairError: string | undefined;
+			try {
+				await ensureOnnxRuntimeCudaProviders(installedDir);
+			} catch (repairError) {
+				// Deferred failure: keep loading Transformers so `loadPipelineWithDeviceFallback`
+				// still gets its CUDA→CPU retry. The error is surfaced through the CUDA
+				// diagnostics attached to the runtime metadata.
+				cudaRepairError = errorMessage(repairError);
+			}
+			const entry = await prepareInstalledRuntime(installedDir, TRANSFORMERS_PACKAGE);
+			const require_ = createRequire(entry);
+			return attachTransformersRuntimeMetadata(configureTransformers(require_(entry) as T), {
+				__ompRuntimeNodeModules: path.join(installedDir, "node_modules"),
+				__ompTransformersEntry: entry,
+				__ompCudaRepairError: cudaRepairError,
+			});
+		})
+		.catch(error => {
+			throw new Error(
+				`Unable to install or load ${TRANSFORMERS_PACKAGE}@${TRANSFORMERS_VERSION}: ${errorMessage(error)}`,
+				{ cause: error },
+			);
 		});
-		let cudaRepairError: string | undefined;
-		try {
-			await ensureOnnxRuntimeCudaProviders(installedDir);
-		} catch (repairError) {
-			// Deferred failure: keep loading Transformers so `loadPipelineWithDeviceFallback`
-			// still gets its CUDA→CPU retry. The error is surfaced through the CUDA
-			// diagnostics attached to the runtime metadata.
-			cudaRepairError = errorMessage(repairError);
-		}
-		const entry = await prepareCompiledRuntime(installedDir, TRANSFORMERS_PACKAGE);
-		const require_ = createRequire(entry);
-		return attachTransformersRuntimeMetadata(configureTransformers(require_(entry) as T), {
-			__ompRuntimeNodeModules: path.join(installedDir, "node_modules"),
-			__ompTransformersEntry: entry,
-			__ompCudaRepairError: cudaRepairError,
-		});
-	});
 }

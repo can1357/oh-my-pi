@@ -3,6 +3,7 @@ from __future__ import annotations
 import base64
 import binascii
 import json
+import math
 import os
 import queue
 import signal
@@ -350,10 +351,10 @@ class HostToolCompletedEvent:
     """A registered host tool's `execute()` returned without raising.
 
     Emitted by `RpcClient.on_host_tool_completed` for every dispatch path —
-    top-level call, `xd://` device write, or the eval bridge — unlike
-    `tool_execution_end`, which only names the transport tool the agent
-    invoked. `tool_call_id` is the id omp dispatched with; for eval-bridged
-    calls it is synthetic and matches no `tool_execution_*` event.
+    top-level call, a tool command run inside a `bash` call, or the eval
+    bridge — unlike `tool_execution_end`, which only names the transport tool
+    the agent invoked. `tool_call_id` is the id omp dispatched with; for
+    eval-bridged calls it is synthetic and matches no `tool_execution_*` event.
     """
 
     tool_name: str
@@ -467,6 +468,7 @@ class RpcClient(WireClient):
         thinking: ThinkingLevel | None = None,
         append_system_prompt: str | None = None,
         provider_session_id: str | None = None,
+        session_id: str | None = None,
         tools: Sequence[str] | None = None,
         custom_tools: Sequence[HostTool[Any, Any]] | None = None,
         host_uris: Sequence[HostUri[Any]] | None = None,
@@ -495,6 +497,7 @@ class RpcClient(WireClient):
         self._thinking = thinking
         self._append_system_prompt = append_system_prompt
         self._provider_session_id = provider_session_id
+        self._session_id = session_id
         self._tools = tuple(tools) if tools is not None else None
         self._custom_tools = tuple(custom_tools) if custom_tools is not None else ()
         self._host_uris = tuple(host_uris) if host_uris is not None else ()
@@ -594,6 +597,11 @@ class RpcClient(WireClient):
     def listener_errors(self) -> tuple[ListenerErrorEvent, ...]:
         with self._state_lock:
             return self._listener_errors.snapshot()
+
+    @property
+    def ready(self) -> ReadyEvent | None:
+        """The server's startup `ready` frame; `None` before `start()` receives it."""
+        return self._ready_event
 
     def start(self) -> RpcClient:
         if self._process is not None:
@@ -910,7 +918,7 @@ class RpcClient(WireClient):
                 else:
                     self.cancel_ui_request(request.id)
                 return
-            if request.method == "ask":
+            if request.method in ("ask", "form"):
                 self.cancel_ui_request(request.id)
 
         return self.on_ui_request(handle)
@@ -946,6 +954,33 @@ class RpcClient(WireClient):
             wire_answers.append(entry)
         self._send_notification(
             {"type": "extension_ui_response", "id": request_id, "answers": wire_answers}
+        )
+
+    def send_ui_data(self, request_id: str, data: Mapping[str, str | bool | int | float | Sequence[str]]) -> None:
+        """Answer a `form` request with the submitted values by control `name`.
+
+        Use booleans for `<booldeck>` cards and omit skipped cards. Raises
+        `TypeError` for unsupported values or non-string sequence members,
+        and `ValueError` for non-finite floats, which JSON cannot carry.
+        """
+        wire_data: JsonObject = {}
+        for name, value in data.items():
+            if isinstance(value, float) and not math.isfinite(value):
+                raise ValueError(f"form field {name!r} must be a finite number, not {value!r}")
+            if isinstance(value, (str, bool, int, float)):
+                wire_data[name] = value
+                continue
+            if not isinstance(value, Sequence):
+                raise TypeError(
+                    f"form field {name!r} must be a string, a boolean, a number or a list of strings, not {type(value).__name__}"
+                )
+            # Members are checked too: a NaN inside a list would write invalid JSON the server cannot parse.
+            members = list(value)
+            if not all(isinstance(member, str) for member in members):
+                raise TypeError(f"form field {name!r} must be a list of strings, not {members!r}")
+            wire_data[name] = members
+        self._send_notification(
+            {"type": "extension_ui_response", "id": request_id, "data": wire_data}
         )
 
     def cancel_ui_request(self, request_id: str, *, timed_out: bool = False) -> None:
@@ -1500,16 +1535,17 @@ class RpcClient(WireClient):
     def _normalize_host_tool_event(self, payload: JsonObject) -> None:
         """Rename transport tool events for in-flight host-tool dispatches.
 
-        With `tools.xdev` enabled, omp mounts custom tools as `xd://` devices
-        and the agent invokes them through the `write` tool, so
-        `tool_execution_update`/`tool_execution_end` events report the
-        transport tool (`write`) rather than the host tool that actually ran.
+        With `tools.commands` enabled, omp mounts custom tools as commands in
+        the embedded bash engine and the agent runs them inside a `bash` call,
+        so `tool_execution_update`/`tool_execution_end` events report the
+        transport tool (`bash`) rather than the host tool that actually ran.
         The `host_tool_call` frame carries the outer call's `toolCallId` (the
-        device dispatch forwards it verbatim), which lets events for that call
-        be renamed to the executed host tool — consumers observe the same tool
-        names regardless of transport. A top-level call (xdev off) maps the
-        name onto itself. `tool_execution_start` precedes the `host_tool_call`
-        frame on the wire, so start events keep the transport name.
+        bash run forwards it verbatim), which lets events for that call be
+        renamed to the executed host tool — consumers observe the same tool
+        names regardless of dispatch path. A top-level call (tool commands off)
+        maps the name onto itself. `tool_execution_start` precedes the
+        `host_tool_call` frame on the wire, so start events keep the transport
+        name.
         """
         tool_call_id = payload.get("toolCallId")
         if not isinstance(tool_call_id, str):
@@ -1756,13 +1792,10 @@ class RpcClient(WireClient):
         def wire_item(
             content: str,
             status: TodoStatus,
-            blocker: object,
             details: object,
             notes: object,
         ) -> JsonObject:
             item: JsonObject = {"content": content, "status": status}
-            if isinstance(blocker, str):
-                item["blocker"] = blocker
             if isinstance(details, str):
                 item["details"] = details
             if isinstance(notes, str):
@@ -1778,7 +1811,7 @@ class RpcClient(WireClient):
             if isinstance(seed, TodoItem):
                 if seed.status not in _TODO_STATUS_VALUES:
                     raise RpcError(f"Unsupported todo status: {seed.status}")
-                return wire_item(seed.content, seed.status, seed.blocker, seed.details, seed.notes)
+                return wire_item(seed.content, seed.status, seed.details, seed.notes)
 
             content = seed.get("content")
             if not isinstance(content, str) or not content.strip():
@@ -1791,9 +1824,7 @@ class RpcClient(WireClient):
                 status: TodoStatus = cast(TodoStatus, raw_status)
             else:
                 status = "pending"
-            return wire_item(
-                content, status, seed.get("blocker"), seed.get("details"), seed.get("notes")
-            )
+            return wire_item(content, status, seed.get("details"), seed.get("notes"))
 
         def is_phase_seed(seed: TodoSeed | TodoPhaseSeed) -> bool:
             if isinstance(seed, TodoPhase):
@@ -1856,6 +1887,8 @@ class RpcClient(WireClient):
             command.extend(["--append-system-prompt", self._append_system_prompt])
         if self._provider_session_id is not None:
             command.extend(["--provider-session-id", self._provider_session_id])
+        if self._session_id is not None:
+            command.extend(["--session-id", self._session_id])
         if self._tools is not None:
             if len(self._tools) == 0:
                 command.append("--no-tools")

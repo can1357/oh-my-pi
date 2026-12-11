@@ -1,0 +1,1243 @@
+{
+ "cases": [
+  {
+   "name": "an interior End Patch ends a replacement row, not the whole input",
+   "files": {
+    "a.txt": "@@:open decoy.txt\n\\@@:find\n",
+    "café all": "red\nred\n",
+    "decoy.txt": "untouched\n"
+   },
+   "args": {
+    "input": "@@:open a.txt\n@@:find\n\\@@:open decoy.txt\n\\\\@@:find\n@@:rep\n*** Edit File: decoy.txt\n*** Find\n @@:open decoy.txt\n@@:Find\n\\@@:opener\n*** End Patch\n@@:open \"caf\\u00e9 all\"\n@@:find\nred\n@@:repn\nblue\n*** End Patch\n"
+   },
+   "expect": {
+    "files": {
+     "a.txt": "*** Edit File: decoy.txt\n*** Find\n @@:open decoy.txt\n@@:Find\n\\@@:opener\n*** End Patch\n",
+     "café all": "blue\nblue\n",
+     "decoy.txt": "untouched\n"
+    },
+    "writes": 2
+   }
+  },
+  {
+   "name": "replaces a unique match",
+   "files": {
+    "a.ts": "const timeout = 1000;\nstart();\n"
+   },
+   "args": {
+    "input": "@@:open a.ts\n@@:find\nconst timeout = 1000;\n@@:rep\nconst timeout = 5000;\n"
+   },
+   "expect": {
+    "files": {
+     "a.ts": "const timeout = 5000;\nstart();\n"
+    }
+   }
+  },
+  {
+   "name": "an empty replacement deletes the match",
+   "files": {
+    "a.ts": "keep();\ndebugLog(request);\nfinish();\n"
+   },
+   "args": {
+    "input": "@@:open a.ts\n@@:find\ndebugLog(request);\n@@:rep\n"
+   },
+   "expect": {
+    "files": {
+     "a.ts": "keep();\nfinish();\n"
+    },
+    "textContains": [
+     "deleted 1 line(s)"
+    ]
+   }
+  },
+  {
+   "name": "@@:repn rewrites each matched fragment",
+   "files": {
+    "a.ts": "logger.debug(a);\nlogger.debug(b);\n"
+   },
+   "args": {
+    "input": "@@:open a.ts\n@@:find\nlogger.debug(\n@@:repn\nlogger.trace(\n"
+   },
+   "expect": {
+    "files": {
+     "a.ts": "logger.trace(a);\nlogger.trace(b);\n"
+    }
+   }
+  },
+  {
+   "name": "multiple replacements in one file apply together",
+   "files": {
+    "a.ts": "const a = 1;\nconst b = 2;\n"
+   },
+   "args": {
+    "input": "@@:open a.ts\n@@:find\nconst a = 1;\n@@:rep\nconst a = 10;\n@@:find\nconst b = 2;\n@@:rep\nconst b = 20;\n"
+   },
+   "expect": {
+    "files": {
+     "a.ts": "const a = 10;\nconst b = 20;\n"
+    }
+   }
+  },
+  {
+   "name": "raw content is not entity-decoded",
+   "files": {
+    "a.ts": "if (a < b && c) { run(); }\n"
+   },
+   "args": {
+    "input": "@@:open a.ts\n@@:find\nif (a < b && c) { run(); }\n@@:rep\nif (a < b && c) { stop(); }\n"
+   },
+   "expect": {
+    "files": {
+     "a.ts": "if (a < b && c) { stop(); }\n"
+    }
+   }
+  },
+  {
+   "name": "reports unmatched literals without guessing",
+   "files": {
+    "a.ts": "const value = oldValue;\nreport(value);\n"
+   },
+   "args": {
+    "input": "@@:open a.ts\n@@:find\nmissingCall();\n@@:rep\nnewCall();\n"
+   },
+   "expect": {
+    "error": "Operation 1 did not match a.ts"
+   }
+  },
+  {
+   "name": "applies sections to multiple files in one call",
+   "files": {
+    "a.ts": "const a = 1;\n",
+    "b.ts": "const b = 2;\n"
+   },
+   "args": {
+    "input": "@@:open a.ts\n@@:find\nconst a = 1;\n@@:rep\nconst a = 10;\n@@:open b.ts\n@@:find\nconst b = 2;\n@@:rep\nconst b = 20;\n"
+   },
+   "expect": {
+    "files": {
+     "a.ts": "const a = 10;\n",
+     "b.ts": "const b = 20;\n"
+    },
+    "writes": 2
+   }
+  },
+  {
+   "name": "writes a section beside a sibling whose operations are all rejected",
+   "files": {
+    "a.ts": "const a = 1;\n",
+    "b.ts": "const b = 2;\n"
+   },
+   "args": {
+    "input": "@@:open a.ts\n@@:find\nconst a = 1;\n@@:rep\nconst a = 10;\n@@:open b.ts\n@@:find\nmissing\n@@:rep\nnew\n"
+   },
+   "expect": {
+    "textContains": [
+     "[b.ts]\nRejected the operations below",
+     "Operation 1 did not match b.ts"
+    ],
+    "files": {
+     "a.ts": "const a = 10;\n",
+     "b.ts": "const b = 2;\n"
+    },
+    "writes": 1
+   }
+  },
+  {
+   "name": "applies the other operations and reports a rejected one against the written file",
+   "files": {
+    "a.ts": "first();\nsecond();\n"
+   },
+   "args": {
+    "input": "@@:open a.ts\n@@:find\nfirst();\n@@:rep\nchanged();\n@@:find\nmissing();\n@@:rep\nx();\n"
+   },
+   "expect": {
+    "textContains": [
+     "Rejected the operations below",
+     "Operation 2 did not match a.ts",
+     "1: changed();"
+    ],
+    "files": {
+     "a.ts": "changed();\nsecond();\n"
+    },
+    "writes": 1
+   }
+  },
+  {
+   "name": "rewrites a token with sparse context and preserves a captured gap",
+   "files": {
+    "a.ts": "const timeout = readConfig().timeout ?? 1000;\nrun(timeout);\n"
+   },
+   "args": {
+    "input": "@@:open a.ts\n@@:find\ntimeout = …1000;\nrun(timeout)\n@@:rep\ntimeout = …5000;\nrun(timeout)\n"
+   },
+   "expect": {
+    "files": {
+     "a.ts": "const timeout = readConfig().timeout ?? 5000;\nrun(timeout);\n"
+    }
+   }
+  },
+  {
+   "name": "re-emits a same-line captured argument",
+   "files": {
+    "a.ts": "const value = oldCall(options);\nreport(value);\n"
+   },
+   "args": {
+    "input": "@@:open a.ts\n@@:find\noldCall(…)\n@@:rep\nnewCall(…) ?? fallback\n"
+   },
+   "expect": {
+    "files": {
+     "a.ts": "const value = newCall(options) ?? fallback;\nreport(value);\n"
+    }
+   }
+  },
+  {
+   "name": "inserts an addition after shared context",
+   "files": {
+    "a.ts": "anyhow = { workspace = true }\nitertools = { workspace = true }\ntokio = { workspace = true }\n"
+   },
+   "args": {
+    "input": "@@:open a.ts\n@@:find\nitertools = { workspace = true }\n@@:rep\nitertools = { workspace = true }\njiff = { workspace = true }\n"
+   },
+   "expect": {
+    "files": {
+     "a.ts": "anyhow = { workspace = true }\nitertools = { workspace = true }\njiff = { workspace = true }\ntokio = { workspace = true }\n"
+    }
+   }
+  },
+  {
+   "name": "keeps a run of additions in authored order",
+   "files": {
+    "a.ts": "first();\nlast();\n"
+   },
+   "args": {
+    "input": "@@:open a.ts\n@@:find\nfirst();\nlast();\n@@:rep\nfirst();\nsecond();\nthird();\nlast();\n"
+   },
+   "expect": {
+    "files": {
+     "a.ts": "first();\nsecond();\nthird();\nlast();\n"
+    }
+   }
+  },
+  {
+   "name": "deletes successive rows between shared lines",
+   "files": {
+    "a.ts": "first();\nold();\nolder();\nlast();\n"
+   },
+   "args": {
+    "input": "@@:open a.ts\n@@:find\nfirst();\nold();\nolder();\nlast();\n@@:rep\nfirst();\nlast();\n"
+   },
+   "expect": {
+    "files": {
+     "a.ts": "first();\nlast();\n"
+    }
+   }
+  },
+  {
+   "name": "changes the middle of a range with common context",
+   "files": {
+    "a.ts": "start();\nold();\nend();\n"
+   },
+   "args": {
+    "input": "@@:open a.ts\n@@:find\nstart();\nold();\nend();\n@@:rep\nstart();\nfresh();\nend();\n"
+   },
+   "expect": {
+    "files": {
+     "a.ts": "start();\nfresh();\nend();\n"
+    }
+   }
+  },
+  {
+   "name": "deletes an indented row beside tab-indented context",
+   "files": {
+    "a.ts": "fn main() {\n\tsetup();\n\trun();\n}\n"
+   },
+   "args": {
+    "input": "@@:open a.ts\n@@:find\n\tsetup();\n\trun();\n@@:rep\n\tsetup();\n"
+   },
+   "expect": {
+    "files": {
+     "a.ts": "fn main() {\n\tsetup();\n}\n"
+    }
+   }
+  },
+  {
+   "name": "replaces a sparse range without re-emitting its gap",
+   "files": {
+    "a.ts": "function choose() {\n  if (legacy) {\n    return oldValue;\n  }\n}\n"
+   },
+   "args": {
+    "input": "@@:open a.ts\n@@:find\n  if (legacy) {\n…\n  }\n@@:rep\n  return newValue;\n"
+   },
+   "expect": {
+    "files": {
+     "a.ts": "function choose() {\n  return newValue;\n}\n"
+    }
+   }
+  },
+  {
+   "name": "keeps a substring replacement inline",
+   "files": {
+    "a.ts": "const value = compute(input);\nreport(value);\n"
+   },
+   "args": {
+    "input": "@@:open a.ts\n@@:find\ncompute(input)\n@@:rep\nawait compute(input)\n"
+   },
+   "expect": {
+    "files": {
+     "a.ts": "const value = await compute(input);\nreport(value);\n"
+    }
+   }
+  },
+  {
+   "name": "deletes a whole matched line",
+   "files": {
+    "a.ts": "function runTask() {\n  prepare();\n  debugLog(request);\n  return result;\n}\n"
+   },
+   "args": {
+    "input": "@@:open a.ts\n@@:find\ndebugLog(request);\n@@:rep\n"
+   },
+   "expect": {
+    "files": {
+     "a.ts": "function runTask() {\n  prepare();\n  return result;\n}\n"
+    }
+   }
+  },
+  {
+   "name": "@@:repn rewrites a bare identifier everywhere",
+   "files": {
+    "a.ts": "const first = avlue;\nconst second = avlue;\nconst third = avlue;\n"
+   },
+   "args": {
+    "input": "@@:open a.ts\n@@:find\navlue\n@@:repn\nvalue\n"
+   },
+   "expect": {
+    "files": {
+     "a.ts": "const first = value;\nconst second = value;\nconst third = value;\n"
+    }
+   }
+  },
+  {
+   "name": "@@:repn fails with zero matches",
+   "files": {
+    "a.ts": "const value = presentValue;\n"
+   },
+   "args": {
+    "input": "@@:open a.ts\n@@:find\nmissingValue\n@@:repn\nnextValue\n"
+   },
+   "expect": {
+    "error": "(@@:repn) found 0 matches"
+   }
+  },
+  {
+   "name": "replaces a fragment of a line",
+   "files": {
+    "a.ts": "const value = oldValue;\n"
+   },
+   "args": {
+    "input": "@@:open a.ts\n@@:find\noldValue\n@@:rep\nnextValue\n"
+   },
+   "expect": {
+    "files": {
+     "a.ts": "const value = nextValue;\n"
+    }
+   }
+  },
+  {
+   "name": "accepts sparse whole-region replacement without selection markers",
+   "files": {
+    "a.ts": "function read() {\n  prepare();\n  return oldValue;\n}\n"
+   },
+   "args": {
+    "input": "@@:open a.ts\n@@:find\nfunction read() {…\n  return oldValue;\n}\n@@:rep\nfunction read() {\n  return newValue;\n}\n"
+   },
+   "expect": {
+    "files": {
+     "a.ts": "function read() {\n  return newValue;\n}\n"
+    }
+   }
+  },
+  {
+   "name": "applies a de-indented multiline rewrite verbatim",
+   "files": {
+    "a.ts": "function outer() {\n  if (ready) {\n    oldCall();\n    keep();\n  }\n}\n"
+   },
+   "args": {
+    "input": "@@:open a.ts\n@@:find\n  if (ready) {\n    oldCall();\n    keep();\n  }\n@@:rep\nif (ready) {\n  newCall();\n  keep();\n}\n"
+   },
+   "expect": {
+    "files": {
+     "a.ts": "function outer() {\nif (ready) {\n  newCall();\n  keep();\n}\n}\n"
+    }
+   }
+  },
+  {
+   "name": "applies an authored indentation-only replacement verbatim",
+   "files": {
+    "a.ts": "function run() {\n    const getContrastVsWhite = () => value;\n}\n"
+   },
+   "args": {
+    "input": "@@:open a.ts\n@@:find\n    const getContrastVsWhite = () => value;\n@@:rep\n\tconst getContrastVsWhite = () => value;\n"
+   },
+   "expect": {
+    "files": {
+     "a.ts": "function run() {\n\tconst getContrastVsWhite = () => value;\n}\n"
+    }
+   }
+  },
+  {
+   "name": "never fuzzy-matches different operator sequences",
+   "files": {
+    "a.ts": "const shouldRun = left || right;\n"
+   },
+   "args": {
+    "input": "@@:open a.ts\n@@:find\nleft && right\n@@:rep\nleft ?? right\n"
+   },
+   "expect": {
+    "error": "did not match a.ts"
+   }
+  },
+  {
+   "name": "applies an op overlapping an earlier op to the earlier op's result",
+   "files": {
+    "a.ts": "const { header, entries } = data;\nconst main = { entries };\nrender(main);\nlog(main);\n"
+   },
+   "args": {
+    "input": "@@:open a.ts\n@@:find\nconst { header, entries } = data;\nconst main = { entries };\n@@:rep\nlet { header, entries } = data;\nlet context = { entries };\n@@:open a.ts\n@@:find\nmain\n@@:repn\ncontext\n"
+   },
+   "expect": {
+    "files": {
+     "a.ts": "let { header, entries } = data;\nlet context = { entries };\nrender(context);\nlog(context);\n"
+    },
+    "textContains": [
+     "operation 2 overlaps operation 1"
+    ]
+   }
+  },
+  {
+   "name": "entity-escaped content is not decoded and fails to match",
+   "files": {
+    "a.ts": "if (a < b) { run(); }\n"
+   },
+   "args": {
+    "input": "@@:open a.ts\n@@:find\nif (a &lt; b) { run(); }\n@@:rep\nif (a > b) { run(); }\n"
+   },
+   "expect": {
+    "error": "did not match"
+   }
+  },
+  {
+   "name": "rewrites a function while re-emitting its elided body",
+   "files": {
+    "a.ts": "function legacy(a) {\n  stage(a);\n  commit(a);\n}\n"
+   },
+   "args": {
+    "input": "@@:open a.ts\n@@:find\nfunction legacy(a) {\n…\n}\n@@:rep\nfunction modern(a) {\n…\n}\n"
+   },
+   "expect": {
+    "files": {
+     "a.ts": "function modern(a) {\n  stage(a);\n  commit(a);\n}\n"
+    }
+   }
+  },
+  {
+   "name": "fails closed on a whole-line rewrite gap when the pattern captured none",
+   "files": {
+    "a.ts": "use std::time::Duration;\n\nfn combined() {}\n"
+   },
+   "args": {
+    "input": "@@:open a.ts\n@@:find\nuse std::time::Duration;\n@@:rep\nuse std::{sync::Arc, time::Duration};\n…\nfn combined() {}\n"
+   },
+   "expect": {
+    "error": "whole-line …"
+   }
+  },
+  {
+   "name": "inserts beside a captured gap",
+   "files": {
+    "a.ts": "use std::{\n\tfs,\n\titer,\n};\n\nfn main() {\n\trun();\n}\n"
+   },
+   "args": {
+    "input": "@@:open a.ts\n@@:find\n\tfs,\n…\nfn main() {\n@@:rep\n\tfs,\n\tio,\n…\nfn main() {\n"
+   },
+   "expect": {
+    "files": {
+     "a.ts": "use std::{\n\tfs,\n\tio,\n\titer,\n};\n\nfn main() {\n\trun();\n}\n"
+    }
+   }
+  },
+  {
+   "name": "inserts literal selection-looking marker text",
+   "files": {
+    "a.ts": "run();\ndone();\n"
+   },
+   "args": {
+    "input": "@@:open a.ts\n@@:find\nrun();\n@@:rep\nrun();\nconst sel = '⟪a│b⟫';\n"
+   },
+   "expect": {
+    "files": {
+     "a.ts": "run();\nconst sel = '⟪a│b⟫';\ndone();\n"
+    }
+   }
+  },
+  {
+   "name": "preserves authored tabs on added rows",
+   "files": {
+    "a.ts": "export interface RetryPolicy {\n\tlimit: number;\n\tjitter: boolean;\n}\n"
+   },
+   "args": {
+    "input": "@@:open a.ts\n@@:find\n\tlimit: number;\n\tjitter: boolean;\n@@:rep\n\tlimit: number;\n\t/** Delay between attempts in ms */\n\tdelayMs: number;\n\tjitter: boolean;\n"
+   },
+   "expect": {
+    "files": {
+     "a.ts": "export interface RetryPolicy {\n\tlimit: number;\n\t/** Delay between attempts in ms */\n\tdelayMs: number;\n\tjitter: boolean;\n}\n"
+    }
+   }
+  },
+  {
+   "name": "keeps a blank context row after an insertion",
+   "files": {
+    "a.ts": "function run() {\n  start();\n\n  end();\n}\n"
+   },
+   "args": {
+    "input": "@@:open a.ts\n@@:find\n  start();\n\n  end();\n@@:rep\n  start();\n  inserted();\n\n  end();\n"
+   },
+   "expect": {
+    "files": {
+     "a.ts": "function run() {\n  start();\n  inserted();\n\n  end();\n}\n"
+    }
+   }
+  },
+  {
+   "name": "inserts an authored tab after context",
+   "files": {
+    "a.ts": "function dispatch(request: Request) {\n\treturn send(request);\n}\n"
+   },
+   "args": {
+    "input": "@@:open a.ts\n@@:find\nfunction dispatch(request: Request) {\n\treturn send(request);\n@@:rep\nfunction dispatch(request: Request) {\n\tvalidate(request);\n\treturn send(request);\n"
+   },
+   "expect": {
+    "files": {
+     "a.ts": "function dispatch(request: Request) {\n\tvalidate(request);\n\treturn send(request);\n}\n"
+    }
+   }
+  },
+  {
+   "name": "preserves blank rows outside a deleted range",
+   "files": {
+    "a.ts": "before();\n\nconst removed = true;\n\nafter();\n"
+   },
+   "args": {
+    "input": "@@:open a.ts\n@@:find\nconst removed = true;\n@@:rep\n"
+   },
+   "expect": {
+    "files": {
+     "a.ts": "before();\n\n\nafter();\n"
+    }
+   }
+  },
+  {
+   "name": "a changed overlapping match fails without reverting earlier work",
+   "files": {
+    "a.ts": "const value = oldValue;\n"
+   },
+   "args": {
+    "input": "@@:open a.ts\n@@:find\nconst value = oldValue;\n@@:rep\nconst value = newValue;\n@@:find\noldValue\n@@:rep\nnewerValue\n"
+   },
+   "expect": {
+    "textContains": [
+     "Operation 2 did not match a.ts"
+    ],
+    "files": {
+     "a.ts": "const value = newValue;\n"
+    },
+    "writes": 1
+   }
+  },
+  {
+   "name": "applies multiple disjoint replacements despite earlier byte offsets changing",
+   "files": {
+    "a.ts": "start();\nconst removed = true;\nmiddle();\nconst target = oldValue;\nend();\n"
+   },
+   "args": {
+    "input": "@@:open a.ts\n@@:find\nconst removed = true;\n@@:rep\n@@:find\nmiddle();\n@@:rep\nmiddleChanged();\n@@:find\nconst target = oldValue;\n@@:rep\nconst target = newValue;\n"
+   },
+   "expect": {
+    "files": {
+     "a.ts": "start();\nmiddleChanged();\nconst target = newValue;\nend();\n"
+    }
+   }
+  },
+  {
+   "name": "a unique close punctuation match applies the authored rewrite",
+   "files": {
+    "a.ts": "for (let i = 0; i < 100; i--) {\n  run();\n}\n"
+   },
+   "args": {
+    "input": "@@:open a.ts\n@@:find\nfor (let i = 0; i < 100; i--;) {\n@@:rep\nfor (let i = 0; i < 10; i--) {\n"
+   },
+   "expect": {
+    "files": {
+     "a.ts": "for (let i = 0; i < 10; i--) {\n  run();\n}\n"
+    }
+   }
+  },
+  {
+   "name": "accepts a small fragment typo only when the fuzzy tuple is unique",
+   "files": {
+    "a.ts": "const result = calculateValue(input);\nreport(result);\n"
+   },
+   "args": {
+    "input": "@@:open a.ts\n@@:find\ncalculateVale(input)\n@@:rep\ncalculateFast(input)\n"
+   },
+   "expect": {
+    "files": {
+     "a.ts": "const result = calculateFast(input);\nreport(result);\n"
+    }
+   }
+  },
+  {
+   "name": "matches normalized Unicode punctuation",
+   "files": {
+    "a.ts": "throw new Error(\"not-ready\");\nhandleFailure(error);\n"
+   },
+   "args": {
+    "input": "@@:open a.ts\n@@:find\nthrow new Error(“not—ready”);\n@@:rep\nthrow new Error(\"ready\");\n"
+   },
+   "expect": {
+    "files": {
+     "a.ts": "throw new Error(\"ready\");\nhandleFailure(error);\n"
+    }
+   }
+  },
+  {
+   "name": "treats rewrite ellipses beyond the capture count as literal",
+   "files": {
+    "a.ts": "const value = oldCall(options);\nreport(value);\n"
+   },
+   "args": {
+    "input": "@@:open a.ts\n@@:find\noldCall(…);\n@@:rep\nnewCall(…) ?? […fallback]\n"
+   },
+   "expect": {
+    "files": {
+     "a.ts": "const value = newCall(options) ?? […fallback]\nreport(value);\n"
+    }
+   }
+  },
+  {
+   "name": "replaces and inserts lines below a common context row",
+   "files": {
+    "a.ts": "function greet(name) {\n  console.log(\"hi \" + name);\n  return name;\n}\n"
+   },
+   "args": {
+    "input": "@@:open a.ts\n@@:find\nfunction greet(name) {\n  console.log(\"hi \" + name);\n@@:rep\nfunction greet(name) {\n  console.log(\"hello \" + name);\n  audit(name);\n"
+   },
+   "expect": {
+    "files": {
+     "a.ts": "function greet(name) {\n  console.log(\"hello \" + name);\n  audit(name);\n  return name;\n}\n"
+    }
+   }
+  },
+  {
+   "name": "applies disjoint insertion and replacement operations",
+   "files": {
+    "a.ts": "alpha();\nbeta();\ngamma();\n"
+   },
+   "args": {
+    "input": "@@:open a.ts\n@@:find\nalpha();\n@@:rep\nalpha();\ninserted();\n@@:find\ngamma();\n@@:rep\ndelta();\n"
+   },
+   "expect": {
+    "files": {
+     "a.ts": "alpha();\ninserted();\nbeta();\ndelta();\n"
+    }
+   }
+  },
+  {
+   "name": "rejects an ambiguous replacement",
+   "files": {
+    "a.ts": "function first() {\n  return value;\n}\nfunction second() {\n  return value;\n}\n"
+   },
+   "args": {
+    "input": "@@:open a.ts\n@@:find\nreturn value;\n@@:rep\nreturn next;\n"
+   },
+   "expect": {
+    "error": "ambiguous"
+   }
+  },
+  {
+   "name": "ignores the transport newline at EOF",
+   "files": {
+    "a.ts": "const value = oldValue;\n"
+   },
+   "args": {
+    "input": "@@:open a.ts\n@@:find\nconst value = oldValue;\n@@:rep\nconst value = newValue;\n"
+   },
+   "expect": {
+    "files": {
+     "a.ts": "const value = newValue;\n"
+    }
+   }
+  },
+  {
+   "name": "keeps a mid-line ellipsis in REWRITE literal when the capture is multi-line",
+   "files": {
+    "a.ts": "function f() {\n  a();\n  b();\n}\n"
+   },
+   "args": {
+    "input": "@@:open a.ts\n@@:find\nfunction f() {\n…\n}\n@@:rep\nfunction f() {\n  return `${x}[… ]${y}`;\n}\n"
+   },
+   "expect": {
+    "files": {
+     "a.ts": "function f() {\n  return `${x}[… ]${y}`;\n}\n"
+    }
+   }
+  },
+  {
+   "name": "replaces a line containing a literal backslash",
+   "files": {
+    "a.ts": "  screen = [y -> Blank],  \\* viewport\nnext();\n"
+   },
+   "args": {
+    "input": "@@:open a.ts\n@@:find\n  screen = [y -> Blank],  \\* viewport\n@@:rep\n  screen = [y -> IF y = 1 THEN SRow ELSE Blank],  \\* row 1 is shell\n"
+   },
+   "expect": {
+    "files": {
+     "a.ts": "  screen = [y -> IF y = 1 THEN SRow ELSE Blank],  \\* row 1 is shell\nnext();\n"
+    }
+   }
+  },
+  {
+   "name": "grounds no-change errors at the matched region instead of file head",
+   "files": {
+    "a.ts": "first();\nsecond();\nconst value = current;\nlast();\n"
+   },
+   "args": {
+    "input": "@@:open a.ts\n@@:find\nconst value = current;\n@@:rep\nconst value = current;\n"
+   },
+   "expect": {
+    "error": "Current file content near the closest match"
+   }
+  },
+  {
+   "name": "preserves two blank context lines",
+   "files": {
+    "a.ts": "over\ntime.\n\n\n### Builtins\n#### Bash\n"
+   },
+   "args": {
+    "input": "@@:open a.ts\n@@:find\ntime.\n\n\n### Builtins\n@@:rep\ntime.\n#### Intent injection\n\n\n### Builtins\n"
+   },
+   "expect": {
+    "files": {
+     "a.ts": "over\ntime.\n#### Intent injection\n\n\n### Builtins\n#### Bash\n"
+    }
+   }
+  },
+  {
+   "name": "a raw insertion preserves the next indented line",
+   "files": {
+    "a.ts": "fn main() {\n\tsetup();\n\trun();\n}\n"
+   },
+   "args": {
+    "input": "@@:open a.ts\n@@:find\nsetup();\n@@:after\nprobe();\n"
+   },
+   "expect": {
+    "files": {
+     "a.ts": "fn main() {\n\tsetup();\nprobe();\n\trun();\n}\n"
+    }
+   }
+  },
+  {
+   "name": "requires a unique ordered tuple for sparse context",
+   "files": {
+    "a.ts": "function first() {\n  return value;\n  audit();\n}\nfunction second() {\n  return value;\n  audit();\n}\n"
+   },
+   "args": {
+    "input": "@@:open a.ts\n@@:find\nfunction …\nreturn value;…\naudit();\n@@:rep\nfunction …\nreturn nextValue;…\naudit();\n"
+   },
+   "expect": {
+    "error": "ambiguous"
+   }
+  },
+  {
+   "name": "does not use punctuation tolerance when more than one candidate aligns",
+   "files": {
+    "a.ts": "for (let i = 0; i < 100; i--) runFirst();\nfor (let i = 0; i < 100; i--) runSecond();\n"
+   },
+   "args": {
+    "input": "@@:open a.ts\n@@:find\nfor (let i = 0; i < 100; i--;)\n@@:rep\nfor (let i = 0; i < 10; i--)\n"
+   },
+   "expect": {
+    "error": "did not match"
+   }
+  },
+  {
+   "name": "applies a non-overlapping batch and accepts an EOF transport newline",
+   "files": {
+    "a.ts": "const status = oldStatus;\nreport(status);\ndebugLog(status);\nfinish(status);\n"
+   },
+   "args": {
+    "input": "@@:open a.ts\n@@:find\nconst status = oldStatus;\n@@:rep\nconst status = newStatus;\n@@:find\ndebugLog(status);\n@@:rep\n"
+   },
+   "expect": {
+    "files": {
+     "a.ts": "const status = newStatus;\nreport(status);\nfinish(status);\n"
+    }
+   }
+  },
+  {
+   "name": "preserves a long gap outside a short rewrite",
+   "files": {
+    "a.ts": "class ReportBuilder {\n  step0();\n  step1();\n  step2();\n  step3();\n  step4();\n  step5();\n  step6();\n  step7();\n  step8();\n  step9();\n  step10();\n  step11();\n  step12();\n  step13();\n  step14();\n  step15();\n  step16();\n  step17();\n  step18();\n  step19();\n  step20();\n  step21();\n  step22();\n  step23();\n  step24();\n  step25();\n  step26();\n  step27();\n  step28();\n  step29();\n  render(legacyFormatter);\n  finalize(report);\n}\n"
+   },
+   "args": {
+    "input": "@@:open a.ts\n@@:find\nclass ReportBuilder {\n…\n  render(legacyFormatter);\n  finalize(\n@@:rep\nclass ReportBuilder {\n…\n  render(streamingFormatter);\n  finalize(\n"
+   },
+   "expect": {
+    "files": {
+     "a.ts": "class ReportBuilder {\n  step0();\n  step1();\n  step2();\n  step3();\n  step4();\n  step5();\n  step6();\n  step7();\n  step8();\n  step9();\n  step10();\n  step11();\n  step12();\n  step13();\n  step14();\n  step15();\n  step16();\n  step17();\n  step18();\n  step19();\n  step20();\n  step21();\n  step22();\n  step23();\n  step24();\n  step25();\n  step26();\n  step27();\n  step28();\n  step29();\n  render(streamingFormatter);\n  finalize(report);\n}\n"
+    }
+   }
+  },
+  {
+   "name": "maps multiple rewrite gaps and drops an omitted capture",
+   "files": {
+    "a.ts": "function load() {\n  const a = first();\n  const b = legacy(id);\n}\n"
+   },
+   "args": {
+    "input": "@@:open a.ts\n@@:find\n  const a = …\n  const b = legacy(…);\n@@:rep\n  const a = …\n  const b = modern(id);\n"
+   },
+   "expect": {
+    "files": {
+     "a.ts": "function load() {\n  const a = first();\n  const b = modern(id);\n}\n"
+    }
+   }
+  },
+  {
+   "name": "re-emits multiple captured gaps in old and new sides",
+   "files": {
+    "a.ts": "function loadUser(id: string) {\n  const cached = cache.get(id);\n  if (cached) return cached;\n  const user = legacyStore.read(id);\n  return user;\n}\n"
+   },
+   "args": {
+    "input": "@@:open a.ts\n@@:find\n  const cached = …\n  const user = legacyStore.read(…);\n  return user;\n@@:rep\n  const cached = …\n  const user = await database.users.read(…);\n  return user;\n"
+   },
+   "expect": {
+    "files": {
+     "a.ts": "function loadUser(id: string) {\n  const cached = cache.get(id);\n  if (cached) return cached;\n  const user = await database.users.read(id);\n  return user;\n}\n"
+    }
+   }
+  },
+  {
+   "name": "re-emits an open trailing line-end gap as nothing",
+   "files": {
+    "a.ts": "  const x = 1;\n  return `<button class=\"file-row${sel}\" data-id=\"${file.id}\">${name}</button>`;\n  done();\n"
+   },
+   "args": {
+    "input": "@@:open a.ts\n@@:find\n  return `<button class=\"file-row…\n@@:rep\n  return `<button class=\"row…\n"
+   },
+   "expect": {
+    "files": {
+     "a.ts": "  const x = 1;\n  return `<button class=\"row${sel}\" data-id=\"${file.id}\">${name}</button>`;\n  done();\n"
+    }
+   }
+  },
+  {
+   "name": "an open trailing gap on both sides does not change content",
+   "files": {
+    "a.ts": "  const x = 1;\n  return `<button class=\"file-row${sel}\" data-id=\"${file.id}\">${name}</button>`;\n  done();\n"
+   },
+   "args": {
+    "input": "@@:open a.ts\n@@:find\n  return `<button class=\"file-row…\n@@:rep\n  return `<button class=\"file-row…\n"
+   },
+   "expect": {
+    "error": "Operation 1 makes no change to a.ts.",
+    "writes": 0
+   }
+  },
+  {
+   "name": "re-emits open whole-line edge gaps as nothing around an inner capture",
+   "files": {
+    "a.ts": "before();\nfunction legacy(a) {\n  stage(a);\n}\nafter();\n"
+   },
+   "args": {
+    "input": "@@:open a.ts\n@@:find\n…\nfunction legacy(a) {\n…\n}\n…\n@@:rep\n…\nfunction modern(a) {\n…\n}\n…\n"
+   },
+   "expect": {
+    "files": {
+     "a.ts": "before();\nfunction modern(a) {\n  stage(a);\n}\nafter();\n"
+    }
+   }
+  },
+  {
+   "name": "leaves the newline joining a whole-line edge gap to its anchor in the file",
+   "files": {
+    "a.ts": "before();\nconst value = old;\nafter();\n"
+   },
+   "args": {
+    "input": "@@:open a.ts\n@@:find\nconst value = old;\n…\n@@:rep\nconst value = new;\n"
+   },
+   "expect": {
+    "files": {
+     "a.ts": "before();\nconst value = new;\nafter();\n"
+    }
+   }
+  },
+  {
+   "name": "keeps CRLF intact when whole-line edge gaps are re-emitted",
+   "files": {
+    "a.ts": "a\r\nconst value = old;\r\nb\r\n"
+   },
+   "args": {
+    "input": "@@:open a.ts\n@@:find\n…\r\nconst value = old;\r\n…\n@@:rep\n…\r\nconst value = new;\r\n…\n"
+   },
+   "expect": {
+    "files": {
+     "a.ts": "a\r\nconst value = new;\r\nb\r\n"
+    }
+   }
+  },
+  {
+   "name": "rejects a replacement made only of edge ellipses",
+   "files": {
+    "a.ts": "before();\nconst value = old;\nafter();\n"
+   },
+   "args": {
+    "input": "@@:open a.ts\n@@:find\n…\nconst value = old;\n…\n@@:rep\n…\n…\n"
+   },
+   "expect": {
+    "error": "whole-line …",
+    "writes": 0
+   }
+  },
+  {
+   "name": "optional @@:begin is ignored while applying the edit",
+   "files": {
+    "a.ts": "old();\n"
+   },
+   "args": {
+    "input": "@@:begin\n@@:open a.ts\n@@:find\nold();\n@@:rep\nnew();\n@@:end"
+   },
+   "expect": {
+    "files": {
+     "a.ts": "new();\n"
+    }
+   }
+  },
+  {
+   "name": "empty replacements delete before another anchor and at EOF",
+   "files": {
+    "a.ts": "first();\nsecond();\nthird();\n"
+   },
+   "args": {
+    "input": "@@:open a.ts\n@@:find\nfirst();\n@@:rep\n@@:find\nsecond();\n@@:rep\nchanged();\n@@:find\nthird();\n@@:rep"
+   },
+   "expect": {
+    "files": {
+     "a.ts": "changed();\n"
+    }
+   }
+  },
+  {
+   "name": "an empty replacement deletes before the next file section",
+   "files": {
+    "a.ts": "remove();\n",
+    "b.ts": "old();\n"
+   },
+   "args": {
+    "input": "@@:open a.ts\n@@:find\nremove();\n@@:rep\n@@:open b.ts\n@@:find\nold();\n@@:rep\nnew();"
+   },
+   "expect": {
+    "files": {
+     "a.ts": "",
+     "b.ts": "new();\n"
+    },
+    "writes": 2
+   }
+  },
+  {
+   "name": "old XML-looking lines remain literal edit content",
+   "files": {
+    "a.ts": "before();\n<Replace>\n</Find>\nafter();\n"
+   },
+   "args": {
+    "input": "@@:open a.ts\n@@:find\n<Replace>\n</Find>\n@@:rep\nliteral();"
+   },
+   "expect": {
+    "files": {
+     "a.ts": "before();\nliteral();\nafter();\n"
+    }
+   }
+  },
+  {
+   "name": "an anchor starting with a number and || is code, not a line number",
+   "files": {
+    "a.ts": "if (code !== 0 ?? !stdout.trim()) {\n  run();\n}\n"
+   },
+   "args": {
+    "input": "@@:open a.ts\n@@:find\n0 ?? !stdout\n@@:rep\n0 || !stdout\n"
+   },
+   "expect": {
+    "files": {
+     "a.ts": "if (code !== 0 || !stdout.trim()) {\n  run();\n}\n"
+    }
+   }
+  },
+  {
+   "name": "a block range ends at the block's own closing line, not at } else {",
+   "files": {
+    "a.ts": "function f() {\n  if (x) {\n    a();\n  } else {\n    b();\n  }\n  done();\n}\n"
+   },
+   "args": {
+    "input": "@@:open a.ts\n@@:find\n  if (x) {\n…\n  }\n@@:rep\n"
+   },
+   "expect": {
+    "files": {
+     "a.ts": "function f() {\n  done();\n}\n"
+    }
+   }
+  },
+  {
+   "name": "a block range skips a nested closing line",
+   "files": {
+    "a.ts": "function f() {\n  if (x) {\n    if (y) {\n      a();\n    }\n    b();\n  }\n  done();\n}\n"
+   },
+   "args": {
+    "input": "@@:open a.ts\n@@:find\n  if (x) {\n…\n  }\n@@:rep\n  c();\n"
+   },
+   "expect": {
+    "files": {
+     "a.ts": "function f() {\n  c();\n  done();\n}\n"
+    }
+   }
+  },
+  {
+   "name": "a block range typed without indentation closes at the opening line's depth",
+   "files": {
+    "a.ts": "function f() {\n  if (x) {\n    if (y) {\n      a();\n    }\n    b();\n  }\n  done();\n}\n"
+   },
+   "args": {
+    "input": "@@:open a.ts\n@@:find\nif (x) {\n…\n}\n@@:rep\n  c();\n"
+   },
+   "expect": {
+    "files": {
+     "a.ts": "function f() {\n  c();\n  done();\n}\n"
+    }
+   }
+  },
+  {
+   "name": "@@:repn changes the scope of one operation only",
+   "files": {
+    "a.ts": "a = old;\nb = old;\nc = keep;\nd = keep;\n"
+   },
+   "args": {
+    "input": "@@:open a.ts\n@@:find\nold\n@@:repn\nnew\n@@:find\nc = keep\n@@:rep\nc = kept\n"
+   },
+   "expect": {
+    "files": {
+     "a.ts": "a = new;\nb = new;\nc = kept;\nd = keep;\n"
+    }
+   }
+  },
+  {
+   "name": "@@:repn on a bare identifier renames whole words only",
+   "files": {
+    "a.ts": "const id = width;\nconst idx = id + 1;\n"
+   },
+   "args": {
+    "input": "@@:open a.ts\n@@:find\nid\n@@:repn\nkey\n"
+   },
+   "expect": {
+    "files": {
+     "a.ts": "const key = width;\nconst idx = key + 1;\n"
+    }
+   }
+  },
+  {
+   "name": "an identifier rename with no whole-word match does not change longer names",
+   "files": {
+    "a.ts": "let nuinstallStep = 1;\nrun(nuinstallStep);\n"
+   },
+   "args": {
+    "input": "@@:open a.ts\n@@:find\nnuinstall\n@@:repn\nuninstall\n"
+   },
+   "expect": {
+    "files": {
+     "a.ts": "let nuinstallStep = 1;\nrun(nuinstallStep);\n"
+    },
+    "error": "(@@:repn) found 0 matches"
+   }
+  },
+  {
+   "name": "an indented new side states the replacement line indentation",
+   "files": {
+    "a.ts": "function f() {\n    a();\n    b();\n}\n"
+   },
+   "args": {
+    "input": "@@:open a.ts\n@@:find\na();\nb();\n@@:rep\n    x();\n    y();\n"
+   },
+   "expect": {
+    "files": {
+     "a.ts": "function f() {\n    x();\n    y();\n}\n"
+    }
+   }
+  },
+  {
+   "name": "reports a no-op replacement beside a changing operation",
+   "files": {
+    "a.ts": "function get(name) {\n  if (Object.hasOwn(scope.vars, name)) return scope.vars[name];\n  return parent;\n}\n"
+   },
+   "args": {
+    "input": "@@:open a.ts\n@@:find\n  return parent;\n@@:rep\n  return parent?.get(name);\n@@:find\n  if (Object.hasOwn(scope.vars, name)) return scope.vars[name];\n@@:rep\n  if (Object.hasOwn(scope.vars, name)) return scope.vars[name];\n"
+   },
+   "expect": {
+    "files": {
+     "a.ts": "function get(name) {\n  if (Object.hasOwn(scope.vars, name)) return scope.vars[name];\n  return parent?.get(name);\n}\n"
+    },
+    "textContains": [
+     "Operation 2 makes no change"
+    ]
+   }
+  },
+  {
+   "name": "a stale second deletion is reported without reverting the first",
+   "files": {
+    "r.py": "import numpy as np\nfrom numba import njit\n\n\ndef keep():\n    return 1\n"
+   },
+   "args": {
+    "input": "@@:open r.py\n@@:find\nfrom numba import njit\n@@:rep\n@@:find\ndef gone():\n    return 0\n@@:rep\n"
+   },
+   "expect": {
+    "files": {
+     "r.py": "import numpy as np\n\n\ndef keep():\n    return 1\n"
+    },
+    "textContains": [
+     "Operation 2 did not match r.py"
+    ]
+   }
+  },
+  {
+   "name": "two deletions apply when the second ends at an elided range",
+   "files": {
+    "q.py": "import numpy as np\nfrom numba import njit\n\n\n@njit(cache=True)\ndef _set_ring(edges, start, column, value):\n    edges[start, column] = value\n    fe[l], fe[r] = e, es\n\n\ndef keep():\n    return 1\n"
+   },
+   "args": {
+    "input": "@@:open q.py\n@@:find\nfrom numba import njit\n@@:rep\n@@:find\n@njit(cache=True)\ndef _set_ring(edges, start, column, value):\n…\n    fe[l], fe[r] = e, es\n\n@@:rep"
+   },
+   "expect": {
+    "files": {
+     "q.py": "import numpy as np\n\n\n\ndef keep():\n    return 1\n"
+    }
+   }
+  },
+  {
+   "name": "removes an explicitly deleted trailing blank row",
+   "files": {
+    "a.py": "run(x)\n\n\n\n# next\n"
+   },
+   "args": {
+    "input": "@@:open a.py\n@@:find\nrun(x)\n\n\n\n@@:rep\nrun(x)\n\n\n"
+   },
+   "expect": {
+    "files": {
+     "a.py": "run(x)\n\n\n# next\n"
+    }
+   }
+  },
+  {
+   "name": "adds an explicitly added trailing blank row",
+   "files": {
+    "a.rs": "fn a() {}\nfn b() {}\n"
+   },
+   "args": {
+    "input": "@@:open a.rs\n@@:find\nfn a() {}\n@@:rep\nfn a() {}\n\n"
+   },
+   "expect": {
+    "files": {
+     "a.rs": "fn a() {}\n\nfn b() {}\n"
+    }
+   }
+  },
+  {
+   "name": "a range's last line may be the tail of a file line it occurs in once",
+   "files": {
+    "r.md": "### 2e. old\n\ntext\n\n### 2f. heading here\n\nsome text that ends for words other than \"more\".\n\n### 2g. next\n"
+   },
+   "args": {
+    "input": "@@:open r.md\n@@:find\n### 2f. heading here\n…\nfor words other than \"more\".\n@@:rep\n### 2f. new heading\n\nnew text.\n"
+   },
+   "expect": {
+    "files": {
+     "r.md": "### 2e. old\n\ntext\n\n### 2f. new heading\n\nnew text.\n\n### 2g. next\n"
+    }
+   }
+  },
+  {
+   "name": "a range's last line may be the head of a file line it occurs in once",
+   "files": {
+    "s.zig": "fn rayBox(a: f32) bool {\n    return a > 0;\n}\n\nexport fn surface_profile_depth(a: f32) f32 {\n    return a;\n}\n"
+   },
+   "args": {
+    "input": "@@:open s.zig\n@@:find\nfn rayBox(a: f32) bool {\n…\nexport fn surface_profile_depth(\n@@:rep\nfn rayBox2() bool {\n    return true;\n}\n\nexport fn surface_profile_depth(\n"
+   },
+   "expect": {
+    "files": {
+     "s.zig": "fn rayBox2() bool {\n    return true;\n}\n\nexport fn surface_profile_depth(a: f32) f32 {\n    return a;\n}\n"
+    }
+   }
+  },
+  {
+   "name": "a range whose last line repeats inside lines names that line as the failed fragment",
+   "files": {
+    "t.md": "{% if a %}\n<x>one {{e}}</x>\n{% elif b %}\n<x>two {{e}}{% if c %}</x>{% endif %}\n{% endif %}</x>\n"
+   },
+   "args": {
+    "input": "@@:open t.md\n@@:find\n{% elif b %}\n…\n</x>\n@@:rep\n{% elif b %}\n<x>three</x>\n"
+   },
+   "expect": {
+    "error": "Failed fragment: \"</x>\" could not align: after \"{% elif b %}\", it is never the whole line closing the block that line opens, and its 3 occurrences leave the range's end open."
+   }
+  },
+  {
+   "name": "a range whose last line is missing names that line as the failed fragment",
+   "files": {
+    "a.rs": "fn a() {\n\tx();\n}\n"
+   },
+   "args": {
+    "input": "@@:open a.rs\n@@:find\nfn a() {\n…\nmissing_line();\n@@:rep\nfn a() {}\n"
+   },
+   "expect": {
+    "error": "Failed fragment: \"missing_line();\" has 0 occurrences."
+   }
+  },
+  {
+   "name": "an edit the file already shows fails as already applied",
+   "files": {
+    "k.go": "package checkout\n\nimport (\n\t\"fmt\"\n\t\"sort\"\n)\n\nvar _ = fmt.Sprint\nvar _ = sort.Ints\n"
+   },
+   "args": {
+    "input": "@@:open k.go\n@@:find\nimport \"fmt\"\n@@:rep\nimport (\n\t\"fmt\"\n\t\"sort\"\n)\n"
+   },
+   "expect": {
+    "files": {
+     "k.go": "package checkout\n\nimport (\n\t\"fmt\"\n\t\"sort\"\n)\n\nvar _ = fmt.Sprint\nvar _ = sort.Ints\n"
+    },
+    "error": "Operation 1 is already applied"
+   }
+  },
+  {
+   "name": "an already applied edit beside a changing one is a note",
+   "files": {
+    "k.go": "package checkout\n\nimport (\n\t\"fmt\"\n\t\"sort\"\n)\n\nvar _ = fmt.Sprint\nvar _ = sort.Ints\n"
+   },
+   "args": {
+    "input": "@@:open k.go\n@@:find\nimport \"fmt\"\n@@:rep\nimport (\n\t\"fmt\"\n\t\"sort\"\n)\n@@:find\nvar _ = sort.Ints\n@@:rep\nvar _ = sort.Strings\n"
+   },
+   "expect": {
+    "files": {
+     "k.go": "package checkout\n\nimport (\n\t\"fmt\"\n\t\"sort\"\n)\n\nvar _ = fmt.Sprint\nvar _ = sort.Strings\n"
+    },
+    "textContains": [
+     "Note: operation 1 is already applied"
+    ]
+   }
+  }
+ ]
+}

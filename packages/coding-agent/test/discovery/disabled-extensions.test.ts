@@ -1,165 +1,152 @@
-import { afterEach, beforeEach, describe, expect, test, vi } from "bun:test";
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import * as fs from "node:fs/promises";
-import * as os from "node:os";
 import * as path from "node:path";
 import { type ContextFile, contextFileCapability } from "@oh-my-pi/pi-coding-agent/capability/context-file";
+import type { EffectiveExtensionRoots } from "@oh-my-pi/pi-coding-agent/capability/types";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { initializeWithSettings, loadCapability } from "@oh-my-pi/pi-coding-agent/discovery";
-import { isShadowedExtension } from "@oh-my-pi/pi-tui/overlays/extensions/types";
+import {
+	disableProvider,
+	enableProvider,
+	initializeWithSettings,
+	loadCapability,
+} from "@oh-my-pi/pi-coding-agent/discovery";
+import { discoverExtensionPaths } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
+import { type ExtensionState, isShadowedExtension } from "@oh-my-pi/pi-coding-agent/extensibility/inventory/types";
 import { loadAllExtensions } from "@oh-my-pi/pi-coding-agent/modes/components/extensions/state-manager";
-import { __resetDirsFromEnvForTests, removeWithRetries, setAgentDir } from "@oh-my-pi/pi-utils";
-
-function restoreEnvValue(key: string, value: string | undefined): void {
-	if (value === undefined) {
-		delete process.env[key];
-		delete Bun.env[key];
-		return;
-	}
-	process.env[key] = value;
-	Bun.env[key] = value;
-}
+import { useTempHome, writeFiles } from "../helpers/tcodingagen30-discovery-plugins";
 
 describe("disabledExtensions runtime filtering", () => {
-	let tempDir = "";
-	let tempHomeDir = "";
-	let originalHome: string | undefined;
-	let originalAgentDirEnv: string | undefined;
-	let originalOmpProfileEnv: string | undefined;
-	let originalPiProfileEnv: string | undefined;
-	let originalUserProfile: string | undefined;
-	let originalClaudeConfigDir: string | undefined;
+	const ctx = useTempHome("omp-disabled-ext-home-");
+	let project = "";
+	const loadContextFiles = (includeDisabled?: boolean) =>
+		loadCapability<ContextFile>(contextFileCapability.id, { cwd: project, includeDisabled });
+	/** Dashboard states of the project AGENTS.md (at `agentsRel`) and .claude/CLAUDE.md rows. */
+	const dashboardStates = async (disabledIds: string[] | undefined, agentsRel = "AGENTS.md") => {
+		const dashboard = await loadAllExtensions(project, disabledIds);
+		const agents = dashboard.find(row => row.path === path.join(project, agentsRel));
+		const claude = dashboard.find(row => row.path === path.join(project, ".claude", "CLAUDE.md"));
+		return { agents, claude, states: [agents?.state, claude?.state] };
+	};
+	/** Replaces .omp/AGENTS.md with a lower-priority root AGENTS.md competing against .claude/CLAUDE.md. */
+	const useClaudeCompetitor = async () => {
+		await fs.rm(path.join(project, ".omp", "AGENTS.md"));
+		await writeFiles(project, { "AGENTS.md": "# agents\n", ".claude/CLAUDE.md": "# claude\n" });
+	};
 
 	beforeEach(async () => {
 		resetSettingsForTest();
-		originalClaudeConfigDir = process.env.CLAUDE_CONFIG_DIR;
-		delete process.env.CLAUDE_CONFIG_DIR;
-		delete Bun.env.CLAUDE_CONFIG_DIR;
-		originalAgentDirEnv = process.env.PI_CODING_AGENT_DIR;
-		originalOmpProfileEnv = process.env.OMP_PROFILE;
-		originalPiProfileEnv = process.env.PI_PROFILE;
-		originalHome = process.env.HOME;
-		originalUserProfile = process.env.USERPROFILE;
-		tempHomeDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-disabled-ext-home-"));
-		process.env.HOME = tempHomeDir;
-		process.env.USERPROFILE = tempHomeDir;
-		vi.spyOn(os, "homedir").mockReturnValue(tempHomeDir);
-		setAgentDir(path.join(tempHomeDir, ".omp", "agent"));
-		tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-disabled-ext-"));
-		await fs.mkdir(path.join(tempDir, ".omp"), { recursive: true });
-		await fs.writeFile(path.join(tempDir, ".omp", "AGENTS.md"), "# project instructions\n");
-
-		const settings = await Settings.init({
-			inMemory: true,
-			cwd: tempDir,
-			overrides: {
-				disabledExtensions: ["context-file:project:AGENTS.md"],
-			},
-		});
-		initializeWithSettings(settings);
+		project = path.join(ctx.home, "project");
+		await Bun.write(path.join(project, ".omp", "AGENTS.md"), "# project instructions\n");
+		const overrides = { disabledExtensions: ["context-file:project:AGENTS.md"] };
+		initializeWithSettings(await Settings.init({ inMemory: true, cwd: project, overrides }));
 	});
+	afterEach(resetSettingsForTest);
 
-	afterEach(async () => {
-		resetSettingsForTest();
-		vi.restoreAllMocks();
-		restoreEnvValue("HOME", originalHome);
-		restoreEnvValue("OMP_PROFILE", originalOmpProfileEnv);
-		restoreEnvValue("PI_PROFILE", originalPiProfileEnv);
-		restoreEnvValue("PI_CODING_AGENT_DIR", originalAgentDirEnv);
-		restoreEnvValue("USERPROFILE", originalUserProfile);
-		restoreEnvValue("CLAUDE_CONFIG_DIR", originalClaudeConfigDir);
-		__resetDirsFromEnvForTests();
-		await removeWithRetries(tempHomeDir);
-		await removeWithRetries(tempDir);
-	});
-
-	test("hides disabled context files from runtime loads by default", async () => {
-		const result = await loadCapability<ContextFile>(contextFileCapability.id, { cwd: tempDir });
-
-		expect(result.items).toHaveLength(0);
-	});
-
-	test("can include disabled context files for dashboard-style loads", async () => {
-		const result = await loadCapability<ContextFile>(contextFileCapability.id, {
-			cwd: tempDir,
-			includeDisabled: true,
-		});
-
-		expect(result.items).toHaveLength(1);
-		expect(path.basename(result.items[0]!.path)).toBe("AGENTS.md");
+	test("hides disabled context files from runtime loads unless includeDisabled", async () => {
+		expect((await loadContextFiles()).items).toHaveLength(0);
+		const dashboard = await loadContextFiles(true);
+		expect(dashboard.items.map(file => path.basename(file.path))).toEqual(["AGENTS.md"]);
 	});
 
 	test("keeps the runtime context winner active in the dashboard when its competitor is disabled", async () => {
-		await fs.rm(path.join(tempDir, ".omp", "AGENTS.md"));
-		await fs.writeFile(path.join(tempDir, "AGENTS.md"), "# active project instructions\n");
-		await fs.mkdir(path.join(tempDir, ".gemini"), { recursive: true });
-		await fs.writeFile(path.join(tempDir, ".gemini", "GEMINI.md"), "# disabled project instructions\n");
+		await useClaudeCompetitor();
+		const disabledIds = ["context-file:project:CLAUDE.md", "context-file:user:CLAUDE.md"];
+		initializeWithSettings(Settings.isolated({ disabledExtensions: disabledIds }));
 
-		const disabledExtensions = ["context-file:project:GEMINI.md", "context-file:user:GEMINI.md"];
-		const settings = Settings.isolated({ disabledExtensions });
-		initializeWithSettings(settings);
-
-		const runtime = await loadCapability<ContextFile>(contextFileCapability.id, { cwd: tempDir });
-		const dashboard = await loadAllExtensions(tempDir, disabledExtensions);
-		const agents = dashboard.find(extension => extension.path === path.join(tempDir, "AGENTS.md"));
-		const gemini = dashboard.find(extension => extension.path === path.join(tempDir, ".gemini", "GEMINI.md"));
-
-		expect(runtime.items.map(file => path.basename(file.path))).toContain("AGENTS.md");
-		expect(agents?.state).toBe("active");
-		expect(gemini?.state).toBe("disabled");
+		expect((await loadContextFiles()).items.map(file => path.basename(file.path))).toContain("AGENTS.md");
+		expect((await dashboardStates(disabledIds)).states).toEqual(["active", "disabled"]);
 	});
 
-	test("deduplicates against the caller's session-local disabled list, not global settings", async () => {
-		await fs.rm(path.join(tempDir, ".omp", "AGENTS.md"));
-		await fs.writeFile(path.join(tempDir, "AGENTS.md"), "# active project instructions\n");
-		await fs.mkdir(path.join(tempDir, ".gemini"), { recursive: true });
-		await fs.writeFile(path.join(tempDir, ".gemini", "GEMINI.md"), "# session-disabled project instructions\n");
-
-		// Process-global settings disable nothing; the disablement is session-local.
-		initializeWithSettings(Settings.isolated({ disabledExtensions: [] }));
-
-		const disabledIds = ["context-file:project:GEMINI.md", "context-file:user:GEMINI.md"];
-		const dashboard = await loadAllExtensions(tempDir, disabledIds);
-		const agents = dashboard.find(extension => extension.path === path.join(tempDir, "AGENTS.md"));
-		const gemini = dashboard.find(extension => extension.path === path.join(tempDir, ".gemini", "GEMINI.md"));
-
-		expect(agents?.state).toBe("active");
-		expect(gemini?.state).toBe("disabled");
-	});
-
-	test("deduplicates against an empty snapshot when the caller omits disabled IDs", async () => {
-		await fs.rm(path.join(tempDir, ".omp", "AGENTS.md"));
-		await fs.writeFile(path.join(tempDir, "AGENTS.md"), "# lower-priority project instructions\n");
-		await fs.mkdir(path.join(tempDir, ".gemini"), { recursive: true });
-		await fs.writeFile(path.join(tempDir, ".gemini", "GEMINI.md"), "# higher-priority project instructions\n");
-
-		initializeWithSettings(Settings.isolated({ disabledExtensions: ["context-file:project:GEMINI.md"] }));
-
-		const dashboard = await loadAllExtensions(tempDir);
-		const agents = dashboard.find(extension => extension.path === path.join(tempDir, "AGENTS.md"));
-		const gemini = dashboard.find(extension => extension.path === path.join(tempDir, ".gemini", "GEMINI.md"));
-
-		expect(agents?.state).toBe("shadowed");
-		expect(gemini?.state).toBe("active");
+	test.each<[string[], string[] | undefined, ExtensionState[]]>([
+		// The caller's session-local list wins over process-global settings that disable nothing.
+		[[], ["context-file:project:CLAUDE.md", "context-file:user:CLAUDE.md"], ["active", "disabled"]],
+		// Omitted caller IDs mean an empty snapshot, not the global disabled list.
+		[["context-file:project:CLAUDE.md"], undefined, ["shadowed", "active"]],
+	])("global %j + caller %j dashboard states %j", async (globalIds, callerIds, expected) => {
+		await useClaudeCompetitor();
+		initializeWithSettings(Settings.isolated({ disabledExtensions: globalIds }));
+		expect((await dashboardStates(callerIds)).states).toEqual(expected);
 	});
 
 	test("marks a disabled lower-priority row shadowed when an enabled higher-priority item owns the key", async () => {
-		// Enabled builtin .omp/AGENTS.md (priority 100) already exists at project
-		// depth 0 from beforeEach; add a lower-priority .gemini/GEMINI.md at the
-		// same depth and disable it.
-		await fs.mkdir(path.join(tempDir, ".gemini"), { recursive: true });
-		await fs.writeFile(path.join(tempDir, ".gemini", "GEMINI.md"), "# disabled lower-priority instructions\n");
-
-		const disabledIds = ["context-file:project:GEMINI.md"];
+		// Enabled .omp/AGENTS.md (priority 100) owns project depth 0; disable a lower-priority CLAUDE.md there.
+		await Bun.write(path.join(project, ".claude", "CLAUDE.md"), "# disabled lower-priority instructions\n");
+		const disabledIds = ["context-file:project:CLAUDE.md"];
 		initializeWithSettings(Settings.isolated({ disabledExtensions: disabledIds }));
 
-		const dashboard = await loadAllExtensions(tempDir, disabledIds);
-		const agents = dashboard.find(extension => extension.path === path.join(tempDir, ".omp", "AGENTS.md"));
-		const gemini = dashboard.find(extension => extension.path === path.join(tempDir, ".gemini", "GEMINI.md"));
+		const { claude, states } = await dashboardStates(disabledIds, path.join(".omp", "AGENTS.md"));
+		expect(states).toEqual(["active", "disabled"]);
+		// Stays shadowed so the dashboard does not offer it as an independently toggleable row.
+		expect(claude && isShadowedExtension(claude)).toBe(true);
+	});
 
-		expect(agents?.state).toBe("active");
-		expect(gemini?.state).toBe("disabled");
-		// The disabled loser must stay shadowed so the dashboard does not treat
-		// it as an independently toggleable row.
-		expect(gemini && isShadowedExtension(gemini)).toBe(true);
+	test("lists configured package modules exactly as the loader gates them (#17736)", async () => {
+		const fleet = path.join(project, "fleet");
+		const hello = path.join(fleet, "extensions", "hello.ts");
+		const loose = path.join(project, "loose.ts");
+		await writeFiles(project, {
+			"fleet/package.json": JSON.stringify({ omp: { extensions: ["./extensions/hello.ts"] } }),
+			"fleet/extensions/hello.ts": "export default function hello() {}\n",
+			"loose.ts": "export default function loose() {}\n",
+		});
+		const roots: EffectiveExtensionRoots = {
+			explicit: [],
+			mode: "merge",
+			configured: [fleet, loose],
+			configuredLevel: "project",
+		};
+		const moduleRows = async (disabledIds: string[]) =>
+			(await loadAllExtensions(project, disabledIds, roots)).filter(row => row.kind === "extension-module");
+
+		// The provider switch does not stop the loader importing configured modules, so rows stay active.
+		disableProvider("omp-plugins");
+		try {
+			const rows = await moduleRows([]);
+			expect(rows.map(row => [row.id, row.path, row.source.provider, row.source.level, row.state])).toEqual([
+				["extension-module:hello", hello, "omp-plugins", "project", "active"],
+			]);
+		} finally {
+			enableProvider("omp-plugins");
+		}
+
+		// The row id removes the module from the load set; the configured file path always loads (no row).
+		const disabledIds = ["extension-module:hello"];
+		const [disabledRow] = await moduleRows(disabledIds);
+		expect([disabledRow?.state, disabledRow?.disabledReason]).toEqual(["disabled", "item-disabled"]);
+		const loaded = await discoverExtensionPaths([...roots.configured], project, disabledIds);
+		expect(loaded).not.toContain(hello);
+		expect(loaded).toContain(loose);
+	});
+
+	test("omits a package module the package's hook factory already loads", async () => {
+		const fleet = path.join(project, "fleet");
+		const guard = path.join(fleet, "hooks", "pre", "guard.ts");
+		await writeFiles(project, {
+			"fleet/package.json": JSON.stringify({ omp: { extensions: ["./hooks/pre/guard.ts"] } }),
+			"fleet/hooks/pre/guard.ts": "export default function guard() {}\n",
+		});
+		// The loader's hook discovery reads configured package roots from disk.
+		await Bun.write(path.join(ctx.home, ".omp", "agent", "config.yml"), `extensions:\n  - ${fleet}\n`);
+		const roots: EffectiveExtensionRoots = {
+			explicit: [],
+			mode: "merge",
+			configured: [fleet],
+			configuredLevel: "user",
+		};
+		const moduleIds = async (disabledIds: string[]) =>
+			(await loadAllExtensions(project, disabledIds, roots))
+				.filter(row => row.kind === "extension-module")
+				.map(row => row.id);
+
+		// Hook discovery adds the file first, so the module id cannot unload it: no row.
+		expect(await discoverExtensionPaths([fleet], project, ["extension-module:guard"])).toContain(guard);
+		expect(await moduleIds([])).toEqual([]);
+
+		// With the hook disabled, only the package lane loads the file and the module id gates it.
+		const hookOff = ["hook:pre:guard:guard.ts"];
+		expect(await moduleIds(hookOff)).toEqual(["extension-module:guard"]);
+		expect(await discoverExtensionPaths([fleet], project, [...hookOff, "extension-module:guard"])).not.toContain(
+			guard,
+		);
 	});
 });

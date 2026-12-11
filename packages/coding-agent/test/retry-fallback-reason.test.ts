@@ -10,23 +10,14 @@ test("does not describe plan-ineligible accounts as exhausted quota", () => {
 
 test("reports the earliest future reset instead of an expired or invalid account reset", () => {
 	const now = 1_900_000_000_000;
-	const clock = vi.spyOn(Date, "now").mockReturnValue(now);
-	try {
-		const reason = describeUsageFallback(
-			{
-				state: "depleted",
-				accounts: [now - 60_000, Infinity, NaN, now + 120_000, now + 60_000].map((resetsAt, credentialId) => ({
-					credentialId,
-					credentialType: "oauth",
-					state: "depleted",
-					resetsAt,
-				})),
-			},
-			30,
-		);
-		expect(reason).toMatch(/reset in 1m\b/);
-		expect(reason).not.toMatch(/2m|0ms|NaN|Infinity/);
-	} finally {
-		clock.mockRestore();
-	}
+	using _clock = vi.spyOn(Date, "now").mockReturnValue(now);
+	const accounts = [now - 60_000, Infinity, NaN, now + 120_000, now + 60_000].map((resetsAt, credentialId) => ({
+		credentialId,
+		credentialType: "oauth" as const,
+		state: "depleted" as const,
+		resetsAt,
+	}));
+	const reason = describeUsageFallback({ state: "depleted", accounts }, 30);
+	expect(reason).toMatch(/reset in 1m\b/);
+	expect(reason).not.toMatch(/2m|0ms|NaN|Infinity/);
 });

@@ -1,30 +1,34 @@
-import { describe, expect, it } from "bun:test";
-import type { AuthStorage } from "@oh-my-pi/pi-ai";
-import type { Api, FetchImpl, Model } from "@oh-my-pi/pi-ai/types";
-import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
+import { afterEach, describe, expect, it } from "bun:test";
+import { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
+import type { FetchImpl } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
+import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
+import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { getGroundedSearchProvider } from "@oh-my-pi/pi-coding-agent/web/search/provider";
 import type { SearchParams } from "@oh-my-pi/pi-coding-agent/web/search/providers/base";
 import { searchOpenAIResponses } from "@oh-my-pi/pi-coding-agent/web/search/providers/openai";
 import { createInMemoryAuthStorage } from "../../helpers/agent-session-setup";
 
 const API_KEY = "selected-openai-api-key";
+const storages: Array<{ close(): void }> = [];
 
-interface OpenAITestFixture {
-	authStorage: AuthStorage;
-	modelRegistry: ModelRegistry;
-	model: Model<Api>;
-}
+afterEach(() => {
+	for (const storage of storages.splice(0)) storage.close();
+	resetSettingsForTest();
+});
 
-interface OpenAITestModelOptions {
+interface ModelOptions {
+	provider?: string;
 	requestModelId?: string;
 	reasoningMode?: "pro";
 	compat?: { supportsNamedToolChoice: boolean };
 }
 
-function createFixture(modelOptions: OpenAITestModelOptions = {}) {
+/** Search params over a selected OpenAI Responses model whose fetch answers `body` and records requests. */
+function setup(body: unknown | (() => Response), modelOptions: ModelOptions = {}) {
 	const authStorage = createInMemoryAuthStorage();
-	authStorage.keys.setRuntime("openai", API_KEY);
+	storages.push(authStorage);
+	authStorage.keys.setRuntime(modelOptions.provider ?? "openai", API_KEY);
 	const modelRegistry = new ModelRegistry(authStorage, undefined, { ignoreLocalModelConfig: true });
 	const model = buildModel({
 		id: "gpt-5.6-luna",
@@ -40,381 +44,206 @@ function createFixture(modelOptions: OpenAITestModelOptions = {}) {
 		maxTokens: 16_384,
 		...modelOptions,
 	});
-	return { authStorage, modelRegistry, model };
-}
-
-function makeParams(fixture: OpenAITestFixture, fetch: FetchImpl, query = "Bun latest release"): SearchParams {
-	return {
-		query,
+	const seen: { url?: string; headers?: Headers; body?: Record<string, unknown> } = {};
+	const fetch: FetchImpl = async (input, init) => {
+		seen.url = String(input);
+		seen.headers = new Headers(init?.headers);
+		seen.body = JSON.parse(String(init?.body));
+		return typeof body === "function" ? (body as () => Response)() : Response.json(body);
+	};
+	const params: SearchParams = {
+		query: "Bun latest release",
 		systemPrompt: "Use hosted web search and cite sources.",
-		authStorage: fixture.authStorage,
-		modelRegistry: fixture.modelRegistry,
-		model: fixture.model,
+		authStorage,
+		modelRegistry,
+		model,
 		fetch,
 	};
+	return { params, seen };
 }
+
+const searchCall = (action: Record<string, unknown>) => ({ type: "web_search_call", status: "completed", action });
+const answer = (text: string, annotations?: unknown[]) => ({
+	type: "message",
+	content: [{ type: "output_text", text, annotations }],
+});
 
 describe("OpenAI API-billed Responses web search", () => {
 	it("dispatches OpenAI grounding through the selected model and maps search sources, citations, and usage", async () => {
-		const fixture = createFixture();
-		let requestUrl: string | undefined;
-		let requestHeaders: Headers | undefined;
-		let requestBody: Record<string, unknown> | undefined;
-		const fetch: FetchImpl = async (input, init) => {
-			requestUrl = String(input);
-			requestHeaders = new Headers(init?.headers);
-			requestBody = JSON.parse(String(init?.body));
-			return new Response(
-				JSON.stringify({
-					id: "resp-openai-search-1",
-					model: "gpt-5.6-luna",
-					output: [
-						{
-							type: "web_search_call",
-							status: "completed",
-							action: {
-								type: "search",
-								query: '"Responses web search" -legacy site:docs.openai.com after:2026-01-01',
-								sources: [{ type: "url", url: "https://docs.openai.com/search", title: "OpenAI Search Docs" }],
-							},
-						},
-						{
-							type: "message",
-							role: "assistant",
-							content: [
-								{
-									type: "output_text",
-									text: "Bun v1.2 launched.",
-									annotations: [
-										{
-											type: "url_citation",
-											url: "https://docs.openai.com/search",
-											title: "OpenAI Search Docs",
-											start_index: 0,
-											end_index: 18,
-										},
-									],
-								},
-							],
-						},
-					],
-					usage: { input_tokens: 120, output_tokens: 35, total_tokens: 155 },
-				}),
-				{ status: 200, headers: { "Content-Type": "application/json" } },
-			);
-		};
+		const query = '"Responses web search" -legacy site:docs.openai.com after:2026-01-01';
+		const docs = { url: "https://docs.openai.com/search", title: "OpenAI Search Docs" };
+		const { params, seen } = setup({
+			id: "resp-openai-search-1",
+			model: "gpt-5.6-luna",
+			output: [
+				searchCall({ type: "search", query, sources: [{ type: "url", ...docs }] }),
+				answer("Bun v1.2 launched.", [{ type: "url_citation", ...docs, start_index: 0, end_index: 18 }]),
+			],
+			usage: { input_tokens: 120, output_tokens: 35, total_tokens: 155 },
+		});
+		const provider = await getGroundedSearchProvider("openai");
+		const result = await provider.search({
+			...params,
+			query: 'site:docs.openai.com "Responses web search" -legacy after:2026-01-01',
+		});
 
-		try {
-			const provider = await getGroundedSearchProvider("openai");
-			expect(provider.id).toBe("openai");
-			const result = await provider.search(
-				makeParams(fixture, fetch, 'site:docs.openai.com "Responses web search" -legacy after:2026-01-01'),
-			);
+		expect(seen.url).toBe("https://openai-grounding.example.test/v1/responses");
+		expect(seen.headers?.get("authorization")).toBe(`Bearer ${API_KEY}`);
+		expect(seen.headers?.get("x-selected-route")).toBe("catalog-model");
+		expect(seen.body).toMatchObject({
+			model: "gpt-5.6-luna",
+			instructions: "Use hosted web search and cite sources.",
+			input: query,
+			tools: [{ type: "web_search", filters: { allowed_domains: ["docs.openai.com"] } }],
+			tool_choice: { type: "web_search" },
+			include: ["web_search_call.action.sources"],
+			store: false,
+		});
+		expect(result).toMatchObject({
+			provider: "openai",
+			answer: "Bun v1.2 launched.",
+			sources: [{ ...docs, snippet: "Bun v1.2 launched." }],
+			citations: [{ ...docs, citedText: "Bun v1.2 launched." }],
+			searchQueries: [query],
+			usage: { inputTokens: 120, outputTokens: 35, totalTokens: 155, searchRequests: 1 },
+			model: "gpt-5.6-luna",
+			requestId: "resp-openai-search-1",
+			authMode: "api_key",
+		});
+	});
 
-			expect(requestUrl).toBe("https://openai-grounding.example.test/v1/responses");
-			expect(requestHeaders?.get("authorization")).toBe(`Bearer ${API_KEY}`);
-			expect(requestHeaders?.get("x-selected-route")).toBe("catalog-model");
-			expect(requestBody).toMatchObject({
-				model: "gpt-5.6-luna",
-				instructions: "Use hosted web search and cite sources.",
-				input: '"Responses web search" -legacy site:docs.openai.com after:2026-01-01',
-				tools: [{ type: "web_search", filters: { allowed_domains: ["docs.openai.com"] } }],
-				tool_choice: { type: "web_search" },
-				include: ["web_search_call.action.sources"],
-				store: false,
-			});
-			expect(result).toMatchObject({
-				provider: "openai",
-				answer: "Bun v1.2 launched.",
-				sources: [
-					{
-						title: "OpenAI Search Docs",
-						url: "https://docs.openai.com/search",
-						snippet: "Bun v1.2 launched.",
-					},
+	it("sends a string tool_choice to hosts that reject named tool choices", async () => {
+		const source = { url: "https://search.example.test/string-only", title: "String-only result" };
+		const { params, seen } = setup(
+			{
+				output: [
+					searchCall({ type: "search", query: "lookup", sources: [{ type: "url", ...source }] }),
+					answer("Found it."),
 				],
-				citations: [
-					{
-						title: "OpenAI Search Docs",
-						url: "https://docs.openai.com/search",
-						citedText: "Bun v1.2 launched.",
-					},
+			},
+			{ compat: { supportsNamedToolChoice: false } },
+		);
+		const result = await searchOpenAIResponses(params);
+		expect(seen.body).toMatchObject({ tools: [{ type: "web_search" }], tool_choice: "required" });
+		expect(result).toMatchObject({ answer: "Found it.", sources: [source], usage: { searchRequests: 1 } });
+	});
+
+	it.each([
+		{ live: true, tool: { type: "web_search" } },
+		{ live: false, tool: { type: "web_search", external_web_access: false } },
+	])("sends $tool for providers.openaiExternalWebAccess=$live", async ({ live, tool }) => {
+		await Settings.init({ inMemory: true, overrides: { "providers.openaiExternalWebAccess": live } });
+		const { params, seen } = setup({
+			output: [searchCall({ type: "search", query: "lookup" }), answer("Found it.")],
+		});
+		await searchOpenAIResponses(params);
+		expect(seen.body?.tools).toEqual([tool]);
+	});
+
+	it("labels a LiteLLM search with the conversation session header", async () => {
+		const { params, seen } = setup(
+			{ output: [searchCall({ type: "search", query: "Bun latest release" }), answer("Found it.")] },
+			{ provider: "litellm" },
+		);
+		await searchOpenAIResponses({ ...params, sessionId: "session-1" });
+		expect(seen.headers?.get("x-litellm-session-id")).toBe("session-1");
+	});
+
+	it("counts search actions without counting page actions", async () => {
+		const url = "https://search.example.test/result";
+		const { params } = setup({
+			output: [
+				searchCall({ type: "search", query: "mixed", sources: [{ type: "url", url, title: "Search result" }] }),
+				searchCall({ type: "open_page", url }),
+				searchCall({ type: "find_in_page", url, pattern: "result" }),
+				answer("The page contains the result."),
+			],
+		});
+		expect(await searchOpenAIResponses(params)).toMatchObject({
+			answer: "The page contains the result.",
+			sources: [{ url, title: "Search result" }],
+			usage: { searchRequests: 1 },
+		});
+	});
+
+	it("uses the upstream wire id and sends the role's reasoning effort alongside the Pro mode", async () => {
+		const { params, seen } = setup(
+			{
+				output: [
+					searchCall({ query: "grounded model", sources: [{ url: "https://source.test", title: "Source" }] }),
+					answer("Alias answer."),
 				],
-				searchQueries: ['"Responses web search" -legacy site:docs.openai.com after:2026-01-01'],
-				usage: { inputTokens: 120, outputTokens: 35, totalTokens: 155, searchRequests: 1 },
-				model: "gpt-5.6-luna",
-				requestId: "resp-openai-search-1",
-				authMode: "api_key",
-			});
-		} finally {
-			fixture.authStorage.close();
-		}
-	});
-
-	it("sends a string tool_choice to hosts that reject named tool choices and still maps the search response", async () => {
-		const fixture = createFixture({ compat: { supportsNamedToolChoice: false } });
-		let requestBody: Record<string, unknown> | undefined;
-		const fetch: FetchImpl = async (_input, init) => {
-			requestBody = JSON.parse(String(init?.body));
-			return new Response(
-				JSON.stringify({
-					output: [
-						{
-							type: "web_search_call",
-							status: "completed",
-							action: {
-								type: "search",
-								query: "string-only host lookup",
-								sources: [
-									{ type: "url", url: "https://search.example.test/string-only", title: "String-only result" },
-								],
-							},
-						},
-						{ type: "message", content: [{ type: "output_text", text: "Found it." }] },
-					],
-				}),
-				{ status: 200, headers: { "Content-Type": "application/json" } },
-			);
-		};
-
-		try {
-			const result = await searchOpenAIResponses(makeParams(fixture, fetch));
-			expect(requestBody).toMatchObject({ tools: [{ type: "web_search" }], tool_choice: "required" });
-			expect(result).toMatchObject({
-				answer: "Found it.",
-				sources: [{ url: "https://search.example.test/string-only", title: "String-only result" }],
-				usage: { searchRequests: 1 },
-			});
-		} finally {
-			fixture.authStorage.close();
-		}
-	});
-	it("counts search actions without counting page actions in a valid response", async () => {
-		const fixture = createFixture();
-		const fetch: FetchImpl = async () =>
-			new Response(
-				JSON.stringify({
-					output: [
-						{
-							type: "web_search_call",
-							status: "completed",
-							action: {
-								type: "search",
-								query: "mixed-action lookup",
-								sources: [{ type: "url", url: "https://search.example.test/result", title: "Search result" }],
-							},
-						},
-						{
-							type: "web_search_call",
-							status: "completed",
-							action: { type: "open_page", url: "https://search.example.test/result" },
-						},
-						{
-							type: "web_search_call",
-							status: "completed",
-							action: {
-								type: "find_in_page",
-								url: "https://search.example.test/result",
-								pattern: "result",
-							},
-						},
-						{ type: "message", content: [{ type: "output_text", text: "The page contains the result." }] },
-					],
-				}),
-				{ status: 200, headers: { "Content-Type": "application/json" } },
-			);
-
-		try {
-			const result = await searchOpenAIResponses(makeParams(fixture, fetch));
-			expect(result).toMatchObject({
-				answer: "The page contains the result.",
-				sources: [{ url: "https://search.example.test/result", title: "Search result" }],
-				usage: { searchRequests: 1 },
-			});
-		} finally {
-			fixture.authStorage.close();
-		}
-	});
-
-	it("uses the upstream wire id and reasoning mode metadata for a Pro alias", async () => {
-		const fixture = createFixture({ requestModelId: "gpt-5.6-pro", reasoningMode: "pro" });
-		let requestBody: Record<string, unknown> | undefined;
-		const fetch: FetchImpl = async (_input, init) => {
-			requestBody = JSON.parse(String(init?.body));
-			return new Response(
-				JSON.stringify({
-					id: "resp-openai-pro-alias",
-					output: [
-						{
-							type: "web_search_call",
-							status: "completed",
-							action: { query: "grounded model", sources: [{ url: "https://source.test", title: "Source" }] },
-						},
-						{ type: "message", content: [{ type: "output_text", text: "Alias answer." }] },
-					],
-				}),
-				{ status: 200, headers: { "Content-Type": "application/json" } },
-			);
-		};
-
-		try {
-			await searchOpenAIResponses(makeParams(fixture, fetch));
-			expect(requestBody).toMatchObject({
-				model: "gpt-5.6-pro",
-				reasoning: { mode: "pro" },
-				store: false,
-			});
-		} finally {
-			fixture.authStorage.close();
-		}
+			},
+			{ requestModelId: "gpt-5.6-pro", reasoningMode: "pro" },
+		);
+		await searchOpenAIResponses({ ...params, thinkingLevel: ThinkingLevel.High });
+		expect(seen.body).toMatchObject({
+			model: "gpt-5.6-pro",
+			reasoning: { effort: "high", mode: "pro" },
+			store: false,
+		});
 	});
 
 	it("hard-caps sources while keeping annotated answer URLs ahead of consulted sources", async () => {
-		const fixture = createFixture();
-		const citedUrl = "https://cited.example.test/11";
-		const consultedSources = Array.from({ length: 10 }, (_, index) => ({
-			url: `https://results.example.test/${index + 1}`,
-			title: `Result ${index + 1}`,
+		const cited = { url: "https://cited.example.test/11", title: "Answer citation" };
+		const consulted = Array.from({ length: 10 }, (_, i) => ({
+			url: `https://results.example.test/${i + 1}`,
+			title: `Result ${i + 1}`,
 		}));
-		const fetch: FetchImpl = async () =>
-			new Response(
-				JSON.stringify({
-					output: [
-						{ type: "web_search_call", action: { query: "source cap", sources: consultedSources } },
-						{
-							type: "message",
-							content: [
-								{
-									type: "output_text",
-									text: "The answer cites a source beyond the consulted-result cap.",
-									annotations: [{ type: "url_citation", url: citedUrl, title: "Answer citation" }],
-								},
-							],
-						},
-					],
-				}),
-				{ status: 200, headers: { "Content-Type": "application/json" } },
-			);
-
-		try {
-			const result = await searchOpenAIResponses({
-				...makeParams(fixture, fetch),
-				numSearchResults: 10,
-			});
-			expect(result.sources).toHaveLength(10);
-			expect(result.sources[0]).toMatchObject({ url: citedUrl, title: "Answer citation" });
-			expect(result.sources.some(source => source.url === "https://results.example.test/10")).toBe(false);
-			expect(result.citations).toHaveLength(10);
-			expect(result.citations).toContainEqual({ url: citedUrl, title: "Answer citation" });
-		} finally {
-			fixture.authStorage.close();
-		}
+		const { params } = setup({
+			output: [
+				{ type: "web_search_call", action: { query: "source cap", sources: consulted } },
+				answer("The answer cites a source beyond the cap.", [{ type: "url_citation", ...cited }]),
+			],
+		});
+		const result = await searchOpenAIResponses({ ...params, numSearchResults: 10 });
+		expect(result.sources).toHaveLength(10);
+		expect(result.sources[0]).toMatchObject(cited);
+		expect(result.sources.some(source => source.url === "https://results.example.test/10")).toBe(false);
+		expect(result.citations).toHaveLength(10);
+		expect(result.citations).toContainEqual(cited);
 	});
 
-	it("rejects a generated answer that contains no actual web_search_call", async () => {
-		const fixture = createFixture();
-		try {
-			const provider = await getGroundedSearchProvider("openai");
-			await expect(
-				provider.search(
-					makeParams(
-						fixture,
-						async () =>
-							new Response(
-								JSON.stringify({
-									id: "resp-answer-only",
-									output: [
-										{ type: "message", content: [{ type: "output_text", text: "An unsupported answer." }] },
-									],
-								}),
-								{ status: 200, headers: { "Content-Type": "application/json" } },
-							),
-					),
-				),
-			).rejects.toMatchObject({
-				provider: "openai",
-				status: 502,
-				message: expect.stringContaining("no web_search_call"),
-			});
-		} finally {
-			fixture.authStorage.close();
-		}
-	});
-	it("rejects a search call that returned no answer or sources", async () => {
-		const fixture = createFixture();
-		try {
-			await expect(
-				searchOpenAIResponses(
-					makeParams(
-						fixture,
-						async () =>
-							new Response(
-								JSON.stringify({
-									output: [{ type: "web_search_call", action: { query: "search with no results" } }],
-								}),
-								{ status: 200, headers: { "Content-Type": "application/json" } },
-							),
-					),
-				),
-			).rejects.toMatchObject({
-				provider: "openai",
-				status: 502,
-				message: expect.stringContaining("no answer or sources"),
-			});
-		} finally {
-			fixture.authStorage.close();
-		}
+	it.each([
+		{ output: [answer("An unsupported answer.")], message: "no web_search_call" },
+		{ output: [{ type: "web_search_call", action: { query: "no results" } }], message: "no answer or sources" },
+	])("rejects a response with $message", async ({ output, message }) => {
+		const { params } = setup({ output });
+		await expect(searchOpenAIResponses(params)).rejects.toMatchObject({
+			provider: "openai",
+			status: 502,
+			message: expect.stringContaining(message),
+		});
 	});
 
-	it("signals API request failures for fallback without exposing credential-bearing error bodies", async () => {
-		const fixture = createFixture();
-		try {
-			for (const [status, message] of [
-				[400, "OpenAI Responses API rejected the request (400)"],
-				[401, "OpenAI API key was rejected (401)"],
-				[429, "OpenAI API rate limit reached (429)"],
-			] as const) {
-				let error: unknown;
-				try {
-					await searchOpenAIResponses(
-						makeParams(fixture, async () => new Response(`API key ${API_KEY} was rejected`, { status })),
-					);
-				} catch (caught) {
-					error = caught;
-				}
-				expect(error).toMatchObject({ provider: "openai", status, message });
-				expect(error instanceof Error ? error.message : String(error)).not.toContain(API_KEY);
-			}
-
-			let structured: unknown;
-			try {
-				await searchOpenAIResponses(
-					makeParams(
-						fixture,
-						async () =>
-							new Response(
-								JSON.stringify({
-									error: {
-										message: `Incorrect API key provided: ${API_KEY}`,
-										type: "invalid_request_error",
-										code: "invalid_api_key",
-										param: null,
-									},
-								}),
-								{ status: 401, headers: { "Content-Type": "application/json" } },
-							),
-					),
-				);
-			} catch (caught) {
-				structured = caught;
-			}
-			expect(structured).toMatchObject({
-				provider: "openai",
-				status: 401,
-				message: "OpenAI API key was rejected (401): type=invalid_request_error, code=invalid_api_key",
-			});
-		} finally {
-			fixture.authStorage.close();
-		}
-	});
+	it.each([
+		{
+			status: 400,
+			message: "OpenAI Responses API rejected the request (400)",
+			body: `API key ${API_KEY} was rejected`,
+		},
+		{ status: 401, message: "OpenAI API key was rejected (401)", body: `API key ${API_KEY} was rejected` },
+		{ status: 429, message: "OpenAI API rate limit reached (429)", body: `API key ${API_KEY} was rejected` },
+		{
+			status: 401,
+			message: "OpenAI API key was rejected (401): type=invalid_request_error, code=invalid_api_key",
+			body: JSON.stringify({
+				error: {
+					message: `Incorrect API key provided: ${API_KEY}`,
+					type: "invalid_request_error",
+					code: "invalid_api_key",
+					param: null,
+				},
+			}),
+		},
+	])(
+		"maps HTTP $status to a fallback error without the credential-bearing body",
+		async ({ status, message, body }) => {
+			const headers = body.startsWith("{") ? { "Content-Type": "application/json" } : undefined;
+			const { params } = setup(() => new Response(body, { status, headers }));
+			const error = await searchOpenAIResponses(params).catch((caught: unknown) => caught);
+			expect(error).toMatchObject({ provider: "openai", status, message });
+			expect(String((error as Error).message)).not.toContain(API_KEY);
+		},
+	);
 });

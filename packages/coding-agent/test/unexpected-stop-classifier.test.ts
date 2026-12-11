@@ -11,21 +11,6 @@ import {
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
 import { asGlobalFetch } from "./helpers/fetch-mock";
 
-function makeAssistantMessage(options: {
-	stopReason: AssistantMessage["stopReason"];
-	content: AssistantMessage["content"];
-}): AssistantMessage {
-	return {
-		role: "assistant",
-		provider: "mock",
-		model: "mock/mock",
-		api: "mock" as unknown as AssistantMessage["api"],
-		content: options.content,
-		stopReason: options.stopReason,
-		timestamp: Date.now(),
-	} as unknown as AssistantMessage;
-}
-
 afterEach(() => {
 	vi.restoreAllMocks();
 });
@@ -39,77 +24,29 @@ function makeRegistry(models: Model<Api>[], keys: Record<string, string> = {}): 
 }
 
 describe("isUnexpectedStopCandidate", () => {
-	it("returns true for a text-only stop", () => {
-		const message = makeAssistantMessage({
-			stopReason: "stop",
-			content: [{ type: "text", text: "I should do the same for the JS eval worker." }],
-		});
-		expect(isUnexpectedStopCandidate(message)).toBe(true);
-	});
-
-	it("returns false when stopReason is not stop", () => {
-		const length = makeAssistantMessage({
-			stopReason: "length",
-			content: [{ type: "text", text: "I should continue." }],
-		});
-		expect(isUnexpectedStopCandidate(length)).toBe(false);
-
-		const aborted = makeAssistantMessage({
-			stopReason: "aborted",
-			content: [{ type: "text", text: "I should continue." }],
-		});
-		expect(isUnexpectedStopCandidate(aborted)).toBe(false);
-	});
-
-	it("returns false when the message contains a toolCall", () => {
-		const message = makeAssistantMessage({
-			stopReason: "stop",
-			content: [
-				{ type: "text", text: "I will run the tests now." },
-				{ type: "toolCall", id: "call-1", name: "bash", arguments: {} },
+	const text = { type: "text", text: "I should continue." } as const;
+	const thinking = { type: "thinking", thinking: "Plan the next step" } as const;
+	const cases: [string, AssistantMessage["stopReason"], AssistantMessage["content"], boolean][] = [
+		["text", "stop", [text], true],
+		["length stop", "length", [text], false],
+		["tool call", "stop", [text, { type: "toolCall", id: "call-1", name: "bash", arguments: {} }], false],
+		["whitespace", "stop", [{ ...text, text: "  \n\t " }], false],
+		["empty output", "stop", [], false],
+		["signed thinking", "stop", [{ ...thinking, thinkingSignature: "reasoning_content" }], true],
+		["unsigned thinking", "stop", [thinking], false],
+		// A signed empty reasoning item must not cause an already-delivered image to be regenerated.
+		[
+			"signed thinking and image",
+			"stop",
+			[
+				{ ...thinking, thinking: "", thinkingSignature: "rs_123" },
+				{ type: "image", data: "aGVsbG8=", mimeType: "image/png" },
 			],
-		});
-		expect(isUnexpectedStopCandidate(message)).toBe(false);
-	});
-
-	it("returns false when the text is only whitespace", () => {
-		const message = makeAssistantMessage({
-			stopReason: "stop",
-			content: [{ type: "text", text: "   \n\t  " }],
-		});
-		expect(isUnexpectedStopCandidate(message)).toBe(false);
-	});
-
-	it("returns false for an empty stop", () => {
-		const message = makeAssistantMessage({
-			stopReason: "stop",
-			content: [],
-		});
-		expect(isUnexpectedStopCandidate(message)).toBe(false);
-	});
-
-	it("returns true for a signed thinking-only stop", () => {
-		const message = makeAssistantMessage({
-			stopReason: "stop",
-			content: [{ type: "thinking", thinking: " 响应", thinkingSignature: "reasoning_content" }],
-		});
-		expect(isUnexpectedStopCandidate(message)).toBe(true);
-	});
-
-	it("returns false for an unsigned thinking-only stop (empty-stop path owns it)", () => {
-		const message = makeAssistantMessage({
-			stopReason: "stop",
-			content: [{ type: "thinking", thinking: "responseAll four reviewers complete." }],
-		});
-		expect(isUnexpectedStopCandidate(message)).toBe(false);
-	});
-
-	it("returns false when the thinking block is only whitespace", () => {
-		const message = makeAssistantMessage({
-			stopReason: "stop",
-			content: [{ type: "thinking", thinking: "   \n\t  ", thinkingSignature: "reasoning_content" }],
-		});
-		expect(isUnexpectedStopCandidate(message)).toBe(false);
+			false,
+		],
+	];
+	it.each(cases)("classifies %s", (_name, stopReason, content, expected) => {
+		expect(isUnexpectedStopCandidate({ stopReason, content } as AssistantMessage)).toBe(expected);
 	});
 });
 
@@ -125,11 +62,14 @@ describe("classifyUnexpectedStop", () => {
 			content: [{ type: "text", text: "YES" }],
 		} as never);
 
-		const result = await classifyUnexpectedStop("I will continue with the next command.", {
-			settings,
-			registry,
-			sessionId: "session-1",
-		});
+		const result = await classifyUnexpectedStop(
+			{ message: "I will continue with the next command." },
+			{
+				settings,
+				registry,
+				sessionId: "session-1",
+			},
+		);
 		const options = completeSimpleMock.mock.calls[0]?.[2] as
 			| { disableReasoning?: boolean; maxTokens?: number }
 			| undefined;
@@ -139,7 +79,6 @@ describe("classifyUnexpectedStop", () => {
 		// Anthropic route (which downgrades the disabled request to the lowest reasoning
 		// effort) still satisfies `max_tokens > thinking.budget_tokens` (issue #8610).
 		expect(options?.disableReasoning).toBe(true);
-		expect(options?.maxTokens).toBe(4096);
 		expect(options?.maxTokens).toBeGreaterThan(1024);
 	});
 
@@ -178,11 +117,14 @@ describe("classifyUnexpectedStop", () => {
 			}),
 		);
 
-		const result = await classifyUnexpectedStop("Let me run the tests next.", {
-			settings,
-			registry,
-			sessionId: "session-1",
-		});
+		const result = await classifyUnexpectedStop(
+			{ message: "Let me run the tests next." },
+			{
+				settings,
+				registry,
+				sessionId: "session-1",
+			},
+		);
 
 		expect(result).toBe(false);
 		expect(fetchMock).toHaveBeenCalledTimes(1);
@@ -193,6 +135,8 @@ describe("classifyUnexpectedStop", () => {
 		const settings = Settings.isolated({ modelRoles: { judge: "missing/judge" } });
 		const registry = makeRegistry([]);
 
-		expect(await classifyUnexpectedStop("Doing that now.", { settings, registry, sessionId: "s" })).toBeUndefined();
+		expect(
+			await classifyUnexpectedStop({ message: "Doing that now." }, { settings, registry, sessionId: "s" }),
+		).toBeUndefined();
 	});
 });

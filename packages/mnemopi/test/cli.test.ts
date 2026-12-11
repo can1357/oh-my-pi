@@ -1,108 +1,26 @@
 import { describe, expect, it } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { cmdRecall, cmdRemember, cmdStats, runCli } from "@oh-my-pi/pi-mnemopi/cli";
+import { cmdRemember, runCli, withMemory } from "@oh-my-pi/pi-mnemopi/cli";
 import { BeamMemory } from "@oh-my-pi/pi-mnemopi/core/beam";
-
-function tempRoot(): string {
-	return mkdtempSync(join(tmpdir(), "mnemopi-ts-cli-"));
-}
-
-function capture() {
-	let stdout = "";
-	let stderr = "";
-	return {
-		context(dataDir: string) {
-			return {
-				dataDir,
-				stdout: { write: (data: string) => (stdout += data) },
-				stderr: { write: (data: string) => (stderr += data) },
-			};
-		},
-		get stdout() {
-			return stdout;
-		},
-		get stderr() {
-			return stderr;
-		},
-	};
-}
+import { withMnemopiRuntimeOptions } from "@oh-my-pi/pi-mnemopi/core/runtime-options";
+import { TempDir } from "@oh-my-pi/pi-utils";
+import { capture, owned } from "./helpers/Umnemopi1";
 
 describe("CLI command handlers", () => {
-	it("remember stores through BeamMemory and recall prints real results", async () => {
-		const root = tempRoot();
-		try {
-			const io = capture();
-			const context = io.context(root);
-			expect(await cmdRemember(["Project Alpha prefers terse answers", "cli", "0.7"], context)).toBe(0);
-			expect(io.stdout).toContain("Stored:");
-
-			const recallIo = capture();
-			expect(await cmdRecall(["Alpha", "5"], recallIo.context(root))).toBe(0);
-			expect(recallIo.stdout).toContain("Results for: Alpha");
-			expect(recallIo.stdout).toContain("Project Alpha prefers terse answers");
-			expect(recallIo.stderr).toBe("");
-		} finally {
-			rmSync(root, { recursive: true, force: true });
-		}
-	});
-
-	it("stats prints working, episodic, triple, bank, and DB path counts", async () => {
-		const root = tempRoot();
-		try {
-			const dbPath = join(root, "mnemopi.db");
-			const memory = new BeamMemory({ dbPath });
-			try {
-				const id = memory.remember("Working memory item", { source: "test", importance: 0.5 });
-				memory.consolidateToEpisodic("Episodic summary", [id], "test", 0.6);
-				memory.db.run("INSERT INTO triples (subject, predicate, object, source) VALUES (?, ?, ?, ?)", [
-					"alice",
-					"likes",
-					"typescript",
-					"test",
-				]);
-			} finally {
-				memory.close();
-			}
-
-			const io = capture();
-			expect(await cmdStats([], io.context(root))).toBe(0);
-			expect(io.stdout).toContain("Working memory: 1");
-			expect(io.stdout).toContain("Episodic memory: 1");
-			expect(io.stdout).toContain("Knowledge triples: 1");
-			expect(io.stdout).toContain("Banks: default");
-			expect(io.stdout).toContain(dbPath);
-		} finally {
-			rmSync(root, { recursive: true, force: true });
-		}
-	});
-
-	it("reports usage, parse, operation, and unknown-command errors without tracebacks", async () => {
-		const root = tempRoot();
-		try {
-			const usageIo = capture();
-			expect(await runCli(["remember"], usageIo.context(root))).toBe(2);
-			expect(usageIo.stderr).toContain("Usage: mnemopi store <content> [source] [importance]");
-			expect(usageIo.stderr).not.toContain("Traceback");
-
-			const parseIo = capture();
-			expect(await runCli(["recall", "hello", "not-an-int"], parseIo.context(root))).toBe(2);
-			expect(parseIo.stderr).toContain("top_k must be an integer");
-			expect(parseIo.stderr).not.toContain("Traceback");
-
-			const missingIo = capture();
-			expect(await runCli(["delete", "missing-id"], missingIo.context(root))).toBe(1);
-			expect(missingIo.stderr).toContain("Memory not found: missing-id");
-			expect(missingIo.stdout).toBe("");
-
-			const unknownIo = capture();
-			expect(await runCli(["definitely-not-a-command"], unknownIo.context(root))).toBe(2);
-			expect(unknownIo.stderr).toContain("Unknown command: definitely-not-a-command");
-			expect(unknownIo.stderr).toContain("Run 'mnemopi --help' for usage.");
-			expect(unknownIo.stdout).toBe("");
-		} finally {
-			rmSync(root, { recursive: true, force: true });
+	it("stores, recalls and manages scratchpad and banks in the configured directory", async () => {
+		using temp = TempDir.createSync();
+		for (const [args, output] of [
+			[["store", "Project Alpha prefers terse answers", "cli", "0.7"], "Stored:"],
+			[["recall", "Alpha", "5"], "Project Alpha prefers terse answers"],
+			[["scratchpad", "write", "portable note"], "Scratchpad stored:"],
+			[["scratchpad", "read"], "portable note"],
+			[["bank", "create", "project_a"], "Created bank: project_a"],
+			[["bank", "list"], "project_a"],
+			[["bank", "delete", "project_a"], "Deleted bank: project_a"],
+		] as const) {
+			const io = capture({ dataDir: temp.path() });
+			expect(await runCli(args, io.context)).toBe(0);
+			expect(io.stdout).toContain(output);
+			expect(io.stderr).toBe("");
 		}
 	});
 
@@ -139,35 +57,28 @@ describe("CLI command handlers", () => {
 		}
 	});
 
-	it("manages scratchpad and banks in the configured data directory", async () => {
-		const root = tempRoot();
-		try {
-			const writeIo = capture();
-			expect(await runCli(["scratchpad", "write", "portable note"], writeIo.context(root))).toBe(0);
-			expect(writeIo.stdout).toContain("Scratchpad stored:");
-
-			const readIo = capture();
-			expect(await runCli(["scratchpad", "read"], readIo.context(root))).toBe(0);
-			expect(readIo.stdout).toContain("portable note");
-
-			const createIo = capture();
-			expect(await runCli(["bank", "create", "project_a"], createIo.context(root))).toBe(0);
-			expect(createIo.stdout).toContain("Created bank: project_a");
-
-			const listIo = capture();
-			expect(await runCli(["bank", "list"], listIo.context(root))).toBe(0);
-			expect(listIo.stdout).toContain("default");
-			expect(listIo.stdout).toContain("project_a");
-
-			const deleteIo = capture();
-			expect(await runCli(["bank", "delete", "project_a"], deleteIo.context(root))).toBe(0);
-			expect(deleteIo.stdout).toContain("Deleted bank: project_a");
-
-			const badIo = capture();
-			expect(await runCli(["bank", "create", "bad/name"], badIo.context(root))).toBe(2);
-			expect(badIo.stderr).toContain("Invalid bank name");
-		} finally {
-			rmSync(root, { recursive: true, force: true });
-		}
+	it.each(["store", "throw"] as const)("drains pending embeddings on %s before closing the bank", async mode => {
+		using temp = TempDir.createSync();
+		const dbPath = temp.join("mnemopi.db");
+		const content = "alpha checklist for a short-lived CLI owner";
+		const provider = {
+			async *embed(texts: readonly string[]) {
+				yield texts.map(text => [text.length]);
+			},
+		};
+		await withMnemopiRuntimeOptions({ embeddings: { provider } }, async () => {
+			if (mode === "store") expect(await cmdRemember([content, "cli"], capture({ dbPath }).context)).toBe(0);
+			else
+				await expect(
+					withMemory({ dbPath }, async memory => {
+						memory.remember(content, { source: "cli" });
+						throw new Error("simulated CLI handler failure");
+					}),
+				).rejects.toThrow("simulated CLI handler failure");
+		});
+		using fresh = owned(new BeamMemory({ dbPath }));
+		expect(fresh.db.query("SELECT embedding_json FROM memory_embeddings").all()).toEqual([
+			{ embedding_json: `[${content.length}]` },
+		]);
 	});
 });

@@ -8,6 +8,7 @@ import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Protocol
 
 from fastapi import Body, FastAPI, Header, HTTPException, Request, status
@@ -303,6 +304,9 @@ def _build_state(settings: Settings, pool_factory: _PoolFactory) -> dict[str, An
             max_entries_per_repo=settings.natives_cache_max_entries_per_repo,
             max_bytes=settings.natives_cache_max_bytes,
         )
+        seed_dir = Path("/opt/pi-natives-seed")
+        if seed_dir.is_dir():
+            natives_cache.import_image_seed(seed_dir)
     sandbox = SandboxManager(
         settings.workspace_root,
         transport=git_transport,
@@ -413,6 +417,7 @@ def create_app(settings: Settings | None = None, *, pool_factory: _PoolFactory =
             maintainers=cfg.maintainer_logins,
             reviewer_bots=cfg.reviewer_bots,
             pr_review_enabled=cfg.pr_review_enabled,
+            pr_review_skip_bots=cfg.pr_review_skip_bots,
             release_sentinel_enabled=cfg.release_sentinel_enabled,
             release_commit_prefix=cfg.release_commit_prefix,
             resolve_issue_from_pr=_resolve,

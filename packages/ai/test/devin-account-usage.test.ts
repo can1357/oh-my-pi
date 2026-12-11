@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { gzipSync } from "node:zlib";
+import { AuthStorage, SqliteAuthCredentialStore } from "@oh-my-pi/pi-ai/auth-storage";
 import type { FetchImpl } from "@oh-my-pi/pi-ai/types";
 import type { UsageFetchParams, UsageLimit, UsageReport } from "@oh-my-pi/pi-ai/usage";
 import { devinUsageProvider } from "@oh-my-pi/pi-ai/usage/devin";
@@ -15,7 +16,7 @@ import {
 	TimestampSchema,
 	UserStatusSchema,
 } from "@oh-my-pi/pi-catalog/discovery/devin-proto";
-import { create, fromBinary, toBinary } from "@oh-my-pi/pi-catalog/discovery/protobuf";
+import { create, fromBinary, type InferMessage, toBinary } from "@oh-my-pi/pi-catalog/discovery/protobuf";
 
 const USER_STATUS_URL = "https://server.codeium.com/exa.seat_management_pb.SeatManagementService/GetUserStatus";
 const PLAN_START_MS = 1_767_225_600_000;
@@ -32,80 +33,34 @@ function timestampFromMs(timestamp: number) {
 /** Mirrors the provider's `Metadata.os` mapping so the assertion holds on every host. */
 const EXPECTED_OS = process.platform === "darwin" ? "darwin" : process.platform === "win32" ? "windows" : "linux";
 
-interface PlanFixture {
-	planName?: string;
-	teamsTier?: TeamsTier;
-	billingStrategy?: BillingStrategy;
-	monthlyPromptCredits?: number;
-	monthlyFlowCredits?: number;
-	monthlyFlexCreditPurchaseAmount?: number;
-	hideDailyQuota?: boolean;
-	hideWeeklyQuota?: boolean;
-	orgId?: string;
-	accountDisplayName?: string;
-}
+type Plan = Partial<InferMessage<typeof PlanInfoSchema>> & { orgId?: string; accountDisplayName?: string };
+type Status = Partial<InferMessage<typeof UserStatusSchema> & InferMessage<typeof PlanStatusSchema>>;
 
-interface StatusFixture {
-	email?: string;
-	userId?: string;
-	teamId?: string;
-	usedPromptCredits?: number;
-	availablePromptCredits?: number;
-	usedFlowCredits?: number;
-	availableFlowCredits?: number;
-	usedFlexCredits?: number;
-	availableFlexCredits?: number;
-	dailyQuotaRemainingPercent?: number;
-	dailyQuotaResetAtUnix?: bigint;
-	weeklyQuotaRemainingPercent?: number;
-	weeklyQuotaResetAtUnix?: bigint;
-	overageBalanceMicros?: bigint;
-	withPlanPeriod?: boolean;
-}
-
-function userStatusPayload(plan: PlanFixture, status: StatusFixture): Uint8Array {
-	const planInfo = create(PlanInfoSchema, {
-		planName: plan.planName ?? "",
-		teamsTier: plan.teamsTier ?? TeamsTier.UNSPECIFIED,
-		billingStrategy: plan.billingStrategy ?? BillingStrategy.UNSPECIFIED,
-		monthlyPromptCredits: plan.monthlyPromptCredits ?? 0,
-		monthlyFlowCredits: plan.monthlyFlowCredits ?? 0,
-		monthlyFlexCreditPurchaseAmount: plan.monthlyFlexCreditPurchaseAmount ?? 0,
-		hideDailyQuota: plan.hideDailyQuota ?? false,
-		hideWeeklyQuota: plan.hideWeeklyQuota ?? false,
-		isDevin: true,
-		devinInfo: create(DevinPlanInfoSchema, {
-			orgId: plan.orgId ?? "",
-			accountDisplayName: plan.accountDisplayName ?? "",
+function userStatusPayload(
+	{ orgId, accountDisplayName, ...plan }: Plan,
+	{ email, userId, teamId, ...status }: Status,
+): Uint8Array {
+	return toBinary(
+		GetUserStatusResponseSchema,
+		create(GetUserStatusResponseSchema, {
+			planInfo: create(PlanInfoSchema, {
+				...plan,
+				isDevin: true,
+				devinInfo: create(DevinPlanInfoSchema, { orgId, accountDisplayName }),
+			}),
+			userStatus: create(UserStatusSchema, {
+				email,
+				userId,
+				teamId,
+				teamsTier: plan.teamsTier,
+				planStatus: create(PlanStatusSchema, {
+					planStart: timestampFromMs(PLAN_START_MS),
+					planEnd: timestampFromMs(PLAN_END_MS),
+					...status,
+				}),
+			}),
 		}),
-	});
-	const planStatus = create(PlanStatusSchema, {
-		...(status.withPlanPeriod === false
-			? {}
-			: { planStart: timestampFromMs(PLAN_START_MS), planEnd: timestampFromMs(PLAN_END_MS) }),
-		usedPromptCredits: status.usedPromptCredits ?? 0,
-		availablePromptCredits: status.availablePromptCredits ?? 0,
-		usedFlowCredits: status.usedFlowCredits ?? 0,
-		availableFlowCredits: status.availableFlowCredits ?? 0,
-		usedFlexCredits: status.usedFlexCredits ?? 0,
-		availableFlexCredits: status.availableFlexCredits ?? 0,
-		dailyQuotaRemainingPercent: status.dailyQuotaRemainingPercent ?? 0,
-		dailyQuotaResetAtUnix: status.dailyQuotaResetAtUnix ?? 0n,
-		weeklyQuotaRemainingPercent: status.weeklyQuotaRemainingPercent ?? 0,
-		weeklyQuotaResetAtUnix: status.weeklyQuotaResetAtUnix ?? 0n,
-		overageBalanceMicros: status.overageBalanceMicros ?? 0n,
-	});
-	const response = create(GetUserStatusResponseSchema, {
-		userStatus: create(UserStatusSchema, {
-			email: status.email ?? "",
-			userId: status.userId ?? "",
-			teamId: status.teamId ?? "",
-			teamsTier: plan.teamsTier ?? TeamsTier.UNSPECIFIED,
-			planStatus,
-		}),
-		planInfo,
-	});
-	return toBinary(GetUserStatusResponseSchema, response);
+	);
 }
 
 interface Capture {
@@ -177,21 +132,23 @@ describe("Devin account usage", () => {
 		);
 		const capture: Capture = {};
 
-		const report = await devinUsageProvider.fetchUsage(params("raw-token"), {
+		const report = await devinUsageProvider.fetchUsage(params("header.payload.signature"), {
 			fetch: mockFetch(payload, capture),
 		});
 
 		expect(capture.url).toBe(USER_STATUS_URL);
 		expect(capture.headers?.get("content-type")).toBe("application/proto");
 		expect(capture.headers?.get("connect-protocol-version")).toBe("1");
-		expect(capture.metadata?.apiKey).toBe("devin-session-token$raw-token");
-		expect(capture.metadata?.ideName).toBe("devin-cli");
-		expect(capture.metadata?.ideType).toBe("chisel");
-		expect(capture.metadata?.extensionName).toBe("chisel");
-		expect(capture.metadata?.ideVersion).toBe("3000.11.3");
-		expect(capture.metadata?.extensionVersion).toBe("3000.11.3");
-		expect(capture.metadata?.locale).toBe("en");
-		expect(capture.metadata?.os).toBe(EXPECTED_OS);
+		expect(capture.metadata).toMatchObject({
+			apiKey: "devin-session-token$header.payload.signature",
+			ideName: "devin-cli",
+			ideType: "chisel",
+			extensionName: "chisel",
+			ideVersion: "3000.12.57",
+			extensionVersion: "3000.12.57",
+			locale: "en",
+			os: EXPECTED_OS,
+		});
 
 		if (!report) throw new Error("expected a usage report");
 		const prompt = limitById(report, "devin:credits:prompt");
@@ -250,19 +207,21 @@ describe("Devin account usage", () => {
 		expect(report.notes).toEqual(["Overage balance: $2.50"]);
 	});
 
-	test("sends API key credentials without the Devin session-token prefix", async () => {
-		const payload = userStatusPayload(
-			{ planName: "Windsurf Enterprise", monthlyPromptCredits: 500 },
-			{ userId: "legacy-user", usedPromptCredits: 125, availablePromptCredits: 375 },
-		);
-		const capture: Capture = {};
-
-		const report = await devinUsageProvider.fetchUsage(params("legacy-windsurf-key", "api_key"), {
-			fetch: mockFetch(payload, capture),
-		});
-
-		expect(capture.metadata?.apiKey).toBe("legacy-windsurf-key");
-		expect(report?.metadata?.accountId).toBe("legacy-user");
+	test("encodes the credential by its shape, whichever way it is stored", async () => {
+		// OMP's Devin login stores the bare session token as an API key; legacy
+		// Windsurf keys can be stored as either kind and are rejected when prefixed.
+		const payload = userStatusPayload({ planName: "Devin Pro" }, { userId: "user-1" });
+		const sent = async (token: string, type: "oauth" | "api_key") => {
+			const capture: Capture = {};
+			const report = await devinUsageProvider.fetchUsage(params(token, type), {
+				fetch: mockFetch(payload, capture),
+			});
+			expect(report?.metadata?.accountId).toBe("user-1");
+			return capture.metadata?.apiKey;
+		};
+		expect(await sent("header.payload.signature", "api_key")).toBe("devin-session-token$header.payload.signature");
+		expect(await sent("sk-ws-01-legacy", "api_key")).toBe("sk-ws-01-legacy");
+		expect(await sent("sk-ws-01-legacy", "oauth")).toBe("sk-ws-01-legacy");
 	});
 
 	test("decodes a gzip-encoded response body and keeps an already-prefixed session token", async () => {
@@ -342,5 +301,77 @@ describe("Devin account usage", () => {
 		expect(devinUsageProvider.supports?.(params("raw-token", "api_key"))).toBe(true);
 		expect(devinUsageProvider.supports?.(params(""))).toBe(false);
 		expect(devinUsageProvider.supports?.({ ...params("raw-token"), provider: "cursor" })).toBe(false);
+	});
+});
+
+/** Far-future reset so the quota windows stay current whatever the run date. */
+const FUTURE_RESET_SECONDS = 4_102_444_800n;
+
+/**
+ * Stores one Devin login per token, all under one email, and answers each login's
+ * GetUserStatus with its weekly quota left (percent), on-demand balance (micros),
+ * and a plan-period prompt-credit bucket already spent.
+ */
+async function devinLogins(logins: Record<string, [number, bigint]>) {
+	const store = await SqliteAuthCredentialStore.open(":memory:");
+	const tokens = Object.keys(logins);
+	await new AuthStorage(store).credentials.set(
+		"devin",
+		tokens.map(token => ({ type: "oauth" as const, access: token, refresh: token, expires: 4_102_444_800_000 })),
+	);
+	const usageFetch = Object.assign(
+		async (_input: string | URL | Request, init?: RequestInit) => {
+			const request = fromBinary(GetUserStatusRequestSchema, new Uint8Array(init?.body as Uint8Array));
+			const [weeklyQuotaRemainingPercent, overageBalanceMicros] =
+				logins[tokens.find(token => request.metadata?.apiKey.includes(token)) ?? ""];
+			const payload = userStatusPayload(
+				{ billingStrategy: BillingStrategy.QUOTA, hideDailyQuota: true, monthlyPromptCredits: 500 },
+				{
+					email: "will@example.com",
+					userId: "user-1",
+					usedPromptCredits: 500,
+					weeklyQuotaRemainingPercent,
+					weeklyQuotaResetAtUnix: FUTURE_RESET_SECONDS,
+					overageBalanceMicros,
+				},
+			);
+			return new Response(payload, { headers: { "content-type": "application/proto" } });
+		},
+		{ preconnect: fetch.preconnect },
+	);
+	return { store, usageFetch };
+}
+
+describe("Devin login ranking", () => {
+	test("serves sessions from the login with quota left, moving one pinned on a spent login", async () => {
+		const { store, usageFetch } = await devinLogins({ "spent-token": [0, 150_000_000n], "quota-token": [82, 0n] });
+		try {
+			// Without ranking, sessions take the logins in turn; pin one on the spent login.
+			const unranked = new AuthStorage(store, { usageFetch, rankingStrategyResolver: () => undefined });
+			await unranked.reload();
+			let pinned: string | undefined;
+			for (let i = 0; i < 4 && pinned === undefined; i += 1) {
+				if ((await unranked.keys.get("devin", `pinned-${i}`))?.includes("spent-token")) pinned = `pinned-${i}`;
+			}
+			if (pinned === undefined) throw new Error("expected a session on the spent login");
+
+			const storage = new AuthStorage(store, { usageFetch });
+			await storage.reload();
+			expect(await storage.keys.get("devin", pinned)).toContain("quota-token");
+			expect(await storage.keys.get("devin", "fresh")).toContain("quota-token");
+		} finally {
+			store.close();
+		}
+	});
+
+	test("falls back to the login its on-demand balance funds once every quota is spent", async () => {
+		const { store, usageFetch } = await devinLogins({ "empty-token": [0, 0n], "funded-token": [0, 150_000_000n] });
+		try {
+			const storage = new AuthStorage(store, { usageFetch });
+			await storage.reload();
+			expect(await storage.keys.get("devin", "session")).toContain("funded-token");
+		} finally {
+			store.close();
+		}
 	});
 });

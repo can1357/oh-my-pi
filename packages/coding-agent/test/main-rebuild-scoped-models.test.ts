@@ -1,17 +1,21 @@
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
 import type { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
-import type { Api, AuthStorage, Model } from "@oh-my-pi/pi-ai";
+import { type Api, type AuthStorage, Effort, type Model } from "@oh-my-pi/pi-ai";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
+import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { parseArgs } from "@oh-my-pi/pi-coding-agent/cli/args";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
-import { resolveModelScope } from "@oh-my-pi/pi-coding-agent/config/model-resolver";
+import { formatModelStringWithRouting, resolveModelScope } from "@oh-my-pi/pi-coding-agent/config/model-resolver";
+import { cfgEnabledModels, cfgModelProviderOrder } from "@oh-my-pi/pi-coding-agent/config/model-settings";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import {
 	buildSessionOptions,
+	rebuildScopedModels,
 	rebuildScopedModelsAfterDiscovery,
 	resolveScopedModels,
 	type ScopedModelSink,
 	toSessionScopedModels,
+	watchScopedModelSettings,
 } from "@oh-my-pi/pi-coding-agent/main";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { TempDir } from "@oh-my-pi/pi-utils";
@@ -55,12 +59,16 @@ class FakeRegistry {
 	async awaitBackgroundRefresh(): Promise<void> {
 		this.onRefresh?.();
 	}
+	reapplyModelPolicies(): Promise<void> {
+		return this.refresh();
+	}
 }
 
 class FakeSession implements ScopedModelSink {
 	isDisposed = false;
 	scopedModels: ReadonlyArray<{ model: Model; thinkingLevel?: ThinkingLevel }>;
 	setCalls = 0;
+	disposers: Array<() => void> = [];
 	constructor(initial: ReadonlyArray<{ model: Model; thinkingLevel?: ThinkingLevel }>) {
 		this.scopedModels = initial;
 	}
@@ -68,98 +76,153 @@ class FakeSession implements ScopedModelSink {
 		this.setCalls += 1;
 		this.scopedModels = scopedModels;
 	}
+	addDisposer(dispose: () => void): void {
+		this.disposers.push(dispose);
+	}
 }
 
-async function startupScope(
-	patterns: string[],
-	registry: FakeRegistry,
-	settings: Settings,
-): Promise<Array<{ model: Model; thinkingLevel?: ThinkingLevel }>> {
+async function startupScope(patterns: string[], registry: FakeRegistry, settings: Settings) {
 	return toSessionScopedModels(await resolveModelScope(patterns, registry, undefined, settings), settings);
 }
 
-describe("rebuildScopedModelsAfterDiscovery", () => {
-	it("adds an enabledModels model that only materializes after background discovery", async () => {
-		const settings = Settings.isolated({ enabledModels: ["prov/a", "prov/b"] });
-		const registry = new FakeRegistry([model("a")]);
-		// Startup resolves the scope before discovery: `prov/b` is not yet available.
-		const session = new FakeSession(await startupScope(["prov/a", "prov/b"], registry, settings));
-		expect(session.scopedModels.map(s => s.model.id)).toEqual(["a"]);
+const ids = (session: FakeSession) => session.scopedModels.map(entry => entry.model.id);
 
-		// Background discovery completes and populates the registry.
-		registry.available = [model("a"), model("b")];
-		await rebuildScopedModelsAfterDiscovery(session, parseArgs([]), registry, settings);
+describe("watchScopedModelSettings", () => {
+	/** Start watching, apply `change`, let the settings listener run, then dispose the watcher. */
+	async function watch(session: FakeSession, registry: FakeRegistry, settings: Settings, change: () => void) {
+		watchScopedModelSettings(session, parseArgs([]), registry, settings);
+		try {
+			change();
+			const { promise, resolve } = Promise.withResolvers<void>();
+			setImmediate(resolve);
+			await promise;
+		} finally {
+			for (const dispose of session.disposers) dispose();
+		}
+	}
 
-		expect(session.setCalls).toBe(1);
-		expect(session.scopedModels.map(s => s.model.id)).toEqual(["a", "b"]);
-	});
-
-	it("leaves the scope untouched when discovery adds nothing matching", async () => {
-		const settings = Settings.isolated({ enabledModels: ["prov/a", "prov/b"] });
-		const registry = new FakeRegistry([model("a"), model("b")]);
-		const session = new FakeSession(await startupScope(["prov/a", "prov/b"], registry, settings));
-		const before = session.scopedModels;
-
-		// A later discovery pass adds an unrelated, out-of-scope model.
-		registry.available = [model("a"), model("b"), model("c")];
-		await rebuildScopedModelsAfterDiscovery(session, parseArgs([]), registry, settings);
-
-		expect(session.setCalls).toBe(0);
-		expect(session.scopedModels).toBe(before);
-	});
-
-	it("activates a scope that resolved empty once background discovery finds its model", async () => {
-		const settings = Settings.isolated({ enabledModels: ["prov/b"] });
-		const registry = new FakeRegistry([model("a")]);
-		// `prov/b` matches nothing at startup, so the session initially looks unscoped.
-		const session = new FakeSession(await startupScope(["prov/b"], registry, settings));
-		expect(session.scopedModels).toHaveLength(0);
-
-		registry.available = [model("a"), model("b")];
-		await rebuildScopedModelsAfterDiscovery(session, parseArgs([]), registry, settings);
-
-		expect(session.setCalls).toBe(1);
-		expect(session.scopedModels.map(s => s.model.id)).toEqual(["b"]);
-	});
-
-	it("re-resolves an explicit --models scope against the discovery-backed catalog", async () => {
+	it("replaces the scope when an enabled model changes only its upstream pin", async () => {
+		const source = "openrouter/z-ai/glm-4.7@sambanova";
+		const target = "openrouter/z-ai/glm-4.7@cerebras";
 		const settings = Settings.isolated();
-		const registry = new FakeRegistry([model("a")]);
-		const session = new FakeSession(await startupScope(["prov/a", "prov/b"], registry, settings));
-		expect(session.scopedModels.map(s => s.model.id)).toEqual(["a"]);
+		cfgEnabledModels.set(settings, [source]);
+		const registry = new FakeRegistry([getBundledModel("openrouter", "z-ai/glm-4.7")!]);
+		const session = new FakeSession(await startupScope([source], registry, settings));
+		const routed = () => session.scopedModels.map(entry => formatModelStringWithRouting(entry.model));
+		expect(routed()).toEqual([source]);
 
-		registry.available = [model("a"), model("b")];
-		await rebuildScopedModelsAfterDiscovery(session, parseArgs(["--models", "prov/a,prov/b"]), registry, settings);
-
-		expect(session.scopedModels.map(s => s.model.id)).toEqual(["a", "b"]);
+		await watch(session, registry, settings, () => cfgEnabledModels.set(settings, [target]));
+		expect(session.setCalls).toBe(1);
+		expect(routed()).toEqual([target]);
 	});
 
-	it("skips the rebuild once the session is disposed", async () => {
-		const settings = Settings.isolated({ enabledModels: ["prov/a", "prov/b"] });
-		const registry = new FakeRegistry([model("a")]);
-		const session = new FakeSession(await startupScope(["prov/a", "prov/b"], registry, settings));
-		session.isDisposed = true;
+	it("re-resolves an enabledModels role alias when the role is reassigned", async () => {
+		const settings = Settings.isolated({ enabledModels: ["@slow"] });
+		settings.setModelRole("slow", "prov/a");
+		const registry = new FakeRegistry([model("a"), model("b")]);
+		const session = new FakeSession(await startupScope(["@slow"], registry, settings));
+		expect(ids(session)).toEqual(["a"]);
 
-		registry.available = [model("a"), model("b")];
-		await rebuildScopedModelsAfterDiscovery(session, parseArgs([]), registry, settings);
+		await watch(session, registry, settings, () => settings.setModelRole("slow", "prov/b"));
+		expect(ids(session)).toEqual(["b"]);
+	});
 
-		expect(session.setCalls).toBe(0);
-		expect(session.scopedModels.map(s => s.model.id)).toEqual(["a"]);
+	it("updates the cycling scope when provider preference changes an enabled model", async () => {
+		const id = "anthropic/claude-preset-fixture";
+		const settings = Settings.isolated({ enabledModels: [id], modelProviderOrder: ["openrouter"] });
+		const registry = new FakeRegistry(
+			["openrouter", "vercel-ai-gateway"].map(provider => ({ ...model(id), provider })),
+		);
+		const session = new FakeSession(await startupScope([id], registry, settings));
+		const providers = () => session.scopedModels.map(entry => entry.model.provider);
+		expect(providers()).toEqual(["openrouter"]);
+
+		await watch(session, registry, settings, () => cfgModelProviderOrder.override(settings, ["vercel-ai-gateway"]));
+		expect(providers()).toEqual(["vercel-ai-gateway"]);
 	});
 });
 
-describe("resolveScopedModels", () => {
-	it("refreshes a collapsed all-discovery --models scope before session model selection", async () => {
-		const settings = Settings.isolated();
-		const registry = new FakeRegistry([], () => {
-			registry.available = [model("b")];
-		});
+describe("rebuilding the scope once more models are available", () => {
+	const AB = ["prov/a", "prov/b"];
+	const discovery = rebuildScopedModelsAfterDiscovery;
+	const login = rebuildScopedModels;
+	// Defaults: startup scope `prov/a,prov/b` resolved while only `a` existed, then `b` appeared.
+	it.each<{
+		label: string;
+		rebuild?: typeof rebuildScopedModels;
+		enabled?: string[];
+		argv?: string[];
+		startup?: string[];
+		before?: string;
+		after?: string;
+		expected?: string;
+		setCalls?: number;
+		disposed?: boolean;
+	}>([
+		{ label: "discovery adds an enabledModels model that materialized late", enabled: AB },
+		{ label: "discovery adds nothing matching", enabled: AB, before: "a b", after: "a b c", setCalls: 0 },
+		// `prov/b` matched nothing at startup, so the session initially looked unscoped.
+		{
+			label: "discovery activates a scope that resolved empty",
+			enabled: ["prov/b"],
+			startup: ["prov/b"],
+			expected: "b",
+		},
+		{ label: "discovery re-resolves an explicit --models scope", argv: ["--models", "prov/a,prov/b"] },
+		{ label: "discovery skips a disposed session", enabled: AB, expected: "a", setCalls: 0, disposed: true },
+		{
+			label: "login adds a newly allowed model to an explicit --models scope",
+			rebuild: login,
+			argv: ["--models", "prov/a,prov/b"],
+		},
+		{
+			label: "login keeps a new model outside the explicit CLI scope",
+			rebuild: login,
+			enabled: ["prov/*"],
+			argv: ["--models", "prov/a"],
+			startup: ["prov/a"],
+			expected: "a",
+		},
+		{
+			label: "login uses the current enabledModels scope without a CLI scope",
+			rebuild: login,
+			enabled: AB,
+			startup: ["prov/a"],
+		},
+	])(
+		"$label",
+		async ({
+			rebuild = discovery,
+			enabled,
+			argv = [],
+			startup = AB,
+			before = "a",
+			after = "a b",
+			expected = "a b",
+			setCalls = 1,
+			disposed = false,
+		}) => {
+			const settings = Settings.isolated(enabled ? { enabledModels: enabled } : {});
+			const registry = new FakeRegistry(before.split(" ").map(model));
+			const session = new FakeSession(await startupScope(startup, registry, settings));
+			session.isDisposed = disposed;
 
-		const scoped = await resolveScopedModels(parseArgs(["--models", "prov/b"]), registry, settings);
+			registry.available = after.split(" ").map(model);
+			await rebuild(session, parseArgs(argv), registry, settings);
 
-		expect(registry.refreshCalls).toBe(1);
-		expect(scoped.map(entry => entry.model.id)).toEqual(["b"]);
+			expect(ids(session)).toEqual(expected.split(" "));
+			if (rebuild === discovery) expect(session.setCalls).toBe(setCalls);
+		},
+	);
+});
+
+it("resolveScopedModels refreshes a collapsed all-discovery --models scope before session model selection", async () => {
+	const registry = new FakeRegistry([], () => {
+		registry.available = [model("b")];
 	});
+	const scoped = await resolveScopedModels(parseArgs(["--models", "prov/b"]), registry, Settings.isolated());
+	expect(registry.refreshCalls).toBe(1);
+	expect(scoped.map(entry => entry.model.id)).toEqual(["b"]);
 });
 
 describe("buildSessionOptions --models scope selection", () => {
@@ -167,7 +230,7 @@ describe("buildSessionOptions --models scope selection", () => {
 	let authStorage: AuthStorage;
 
 	beforeAll(async () => {
-		tempDir = await TempDir.create("@main-rebuild-scoped-models-");
+		tempDir = await TempDir.create("main-rebuild-scoped-models-");
 		authStorage = createInMemoryAuthStorage();
 	});
 
@@ -176,37 +239,81 @@ describe("buildSessionOptions --models scope selection", () => {
 		await tempDir.remove();
 	});
 
-	function registry(): ModelRegistry {
-		return new ModelRegistry(authStorage, tempDir.join("models.yml"));
+	const registry = () => new ModelRegistry(authStorage, tempDir.join("models.yml"));
+	const anthropic = (id: string) => getBundledModel("anthropic", id);
+
+	/** `--models` resolved against `available` (empty when the scope resolved nothing), then session options built. */
+	async function options(argv: string[], available: Model<Api>[], settings = Settings.isolated()) {
+		const parsed = parseArgs(argv);
+		const scoped = available.length
+			? await resolveModelScope(parsed.models ?? [], { getAvailable: () => available }, undefined)
+			: [];
+		return buildSessionOptions(parsed, scoped, SessionManager.inMemory(), registry(), settings);
 	}
 
 	it("defers a --models scope that resolved empty to the SDK modelPattern path", async () => {
-		const parsed = parseArgs(["--models", "extprov/model-x,extprov/model-y"]);
-
-		// Empty `scopedModels` mimics an all-extension scope: the provider is not
-		// registered until createAgentSession, so nothing matched at startup.
-		const options = await buildSessionOptions(parsed, [], SessionManager.inMemory(), registry(), Settings.isolated());
-
-		expect(options.model).toBeUndefined();
-		expect(options.modelPattern).toEqual(["extprov/model-x", "extprov/model-y"]);
-		expect(options.scopedModels).toBeUndefined();
+		// An all-extension scope: the provider is not registered until createAgentSession.
+		const result = await options(["--models", "extprov/model-x,extprov/model-y"], []);
+		expect(result.model).toBeUndefined();
+		expect(result.modelPattern).toEqual(["extprov/model-x", "extprov/model-y"]);
+		expect(result.scopedModels).toBeUndefined();
 	});
 
 	it("pins the first scoped model and sets no deferred pattern when the scope resolved", async () => {
-		const parsed = parseArgs(["--models", "prov/a"]);
-		const scoped = await resolveModelScope(["prov/a"], { getAvailable: () => [model("a")] }, undefined);
+		const result = await options(["--models", "prov/a"], [model("a")]);
+		expect(result.modelPattern).toBeUndefined();
+		expect(result.model?.id).toBe("a");
+		expect(result.rebindModelAfterDiscovery).toBe(true);
+		expect(result.scopedModels?.map(entry => entry.model.id)).toEqual(["a"]);
+	});
 
-		const options = await buildSessionOptions(
-			parsed,
-			scoped,
-			SessionManager.inMemory(),
-			registry(),
-			Settings.isolated(),
-		);
+	it.each([
+		{
+			label: "seeds the startup thinking level from the scope entry the session starts on",
+			argv: ["--models", "prov/a:low,prov/b:high"],
+			available: () => [model("a"), model("b")],
+			settings: () => Settings.isolated({ modelRoles: { default: "prov/b" } }),
+			id: "b",
+			level: Effort.High,
+		},
+		{
+			label: "keeps the --model thinking level when that model starts outside the scope",
+			argv: ["--model", "anthropic/claude-opus-4-5:medium", "--models", "anthropic/claude-sonnet-4-5:low"],
+			available: () => [anthropic("claude-sonnet-4-5")],
+			id: "claude-opus-4-5",
+			level: Effort.Medium,
+		},
+		{
+			label: "keeps the --model thinking level over the scope entry for the same model",
+			argv: [
+				"--model",
+				"anthropic/claude-opus-4-5:medium",
+				"--models",
+				"anthropic/claude-sonnet-4-5:low,anthropic/claude-opus-4-5:high",
+			],
+			available: () => [anthropic("claude-sonnet-4-5"), anthropic("claude-opus-4-5")],
+			id: "claude-opus-4-5",
+			level: Effort.Medium,
+		},
+	])("$label", async ({ argv, available, settings, id, level }) => {
+		const result = await options([...argv], available(), settings?.());
+		expect(result.model?.id).toBe(id);
+		expect(result.thinkingLevel).toBe(level);
+	});
 
-		expect(options.modelPattern).toBeUndefined();
-		expect(options.model?.id).toBe("a");
-		expect(options.rebindModelAfterDiscovery).toBe(true);
-		expect(options.scopedModels?.map(entry => entry.model.id)).toEqual(["a"]);
+	it("starts on the remembered free variant and its pin when --models also allows the paid model", async () => {
+		const paid = "openrouter/qwen/qwen3-coder";
+		const saved = `${paid}:free@cerebras`;
+		const parsed = parseArgs(["--models", `${paid},${paid}:free`]);
+		const settings = Settings.isolated({ modelRoles: { default: saved } });
+		const modelRegistry = registry();
+		authStorage.keys.setRuntime("openrouter", "test-key");
+		try {
+			const scoped = await resolveScopedModels(parsed, modelRegistry, settings);
+			const result = await buildSessionOptions(parsed, scoped, SessionManager.inMemory(), modelRegistry, settings);
+			expect(result.model && formatModelStringWithRouting(result.model)).toBe(saved);
+		} finally {
+			authStorage.keys.removeRuntime("openrouter");
+		}
 	});
 });

@@ -5,7 +5,7 @@
  * and shared quotas across providers.
  */
 import { type } from "@oh-my-pi/omptype";
-import type { FetchImpl, Provider } from "./types";
+import type { FetchImpl, Provider, ServiceTier } from "./types";
 export type UsageUnit = "percent" | "tokens" | "requests" | "credits" | "usd" | "minutes" | "bytes" | "unknown";
 
 export type UsageStatus = "ok" | "warning" | "exhausted" | "unknown";
@@ -27,6 +27,13 @@ export interface UsageWindow {
 	 */
 	resetLabel?: string;
 }
+
+/**
+ * {@link UsageWindow.id} of limits read off a provider's retry-after refusals
+ * instead of a usage endpoint. All-or-nothing: a blocked account reads
+ * exhausted until the stated reset, its unblocked siblings read 0%.
+ */
+export const RETRY_AFTER_WINDOW_ID = "retry-after";
 
 /** Quantitative usage data. */
 export interface UsageAmount {
@@ -149,8 +156,18 @@ export interface UsageReport {
 	 * requests: N") stay on {@link UsageLimit.notes}.
 	 */
 	notes?: string[];
+	/**
+	 * Provider-specific attributes. `subscriptionPlan` names the account's paid
+	 * plan (e.g. "Max 20x"); read it with {@link usageSubscriptionPlan}.
+	 */
 	metadata?: Record<string, unknown>;
 	raw?: unknown;
+}
+
+/** Subscription plan label a report carries in `metadata.subscriptionPlan`, when the provider resolved one. */
+export function usageSubscriptionPlan(report: Pick<UsageReport, "metadata"> | null | undefined): string | undefined {
+	const plan = report?.metadata?.subscriptionPlan;
+	return typeof plan === "string" && plan.trim() ? plan.trim() : undefined;
 }
 
 /**
@@ -239,6 +256,11 @@ export interface ClientUsageReport {
 	hostname?: string;
 	/** Application label for the process that burned the tokens (e.g. `omp`, `robomp`). */
 	app?: string;
+	/**
+	 * omp version of the process that sent its own report (never a gateway-relayed one). Stored
+	 * per install, so apps sharing a config root leave the last version any of them reported.
+	 */
+	version?: string;
 	entries: ObservedUsageEntry[];
 }
 
@@ -391,6 +413,8 @@ export interface UsageCredential {
 	activeOrganizationId?: string;
 	metadata?: Record<string, unknown>;
 	apiEndpoint?: string;
+	/** Kiro profile ARN the login routes by (see OAuthCredentials.kiroProfileArn). */
+	kiroProfileArn?: string;
 }
 
 /** Parameters provided to a usage fetcher. */
@@ -408,6 +432,8 @@ export interface UsageFetchContext {
 	fetch: FetchImpl;
 	logger?: UsageLogger;
 	retryWait?: (delayMs: number, signal?: AbortSignal) => Promise<void>;
+	/** Report an endpoint-wide 429 and the server's `Retry-After`, so every account on the endpoint backs off. */
+	onRateLimit?: (retryAfter: string | null) => void;
 	/**
 	 * Last report cached for this exact credential cache key, when one exists.
 	 * Lets a fetcher keep a field it could not re-read this time (a failed
@@ -435,12 +461,19 @@ export interface UsageProvider {
 	retainLastGoodOnFailure?: boolean;
 	/** Provider-specific cool-down after a failed refresh. Defaults to the shared short backoff. */
 	failureBackoffMs?: number;
+	/**
+	 * Aggregate collection probes only the API key inference would send (the
+	 * auth cascade) instead of every stored credential.
+	 */
+	usesRequestKey?: boolean;
 }
 
 /** Request context used when ranking usage for a specific model. */
 export interface CredentialRankingContext {
 	/** Provider model id, when the caller is selecting a credential for one model. */
 	modelId?: string;
+	/** Service tier the request will ask for, when selection should prefer accounts that offer it. */
+	serviceTier?: ServiceTier;
 }
 
 /** Classify an account report as eligible, ineligible, or unknown for a model's plan gate. */
@@ -454,6 +487,14 @@ export interface CredentialRankingStrategy {
 	 * `undefined` when every plan may serve the model.
 	 */
 	planGate?(context: CredentialRankingContext): PlanGate | undefined;
+	/**
+	 * Account gate for `context.serviceTier`: a classifier for whether the account behind a usage
+	 * report offers that tier — yes (`true`), no (`false`), or unknown (`undefined`, not reported) —
+	 * or `undefined` when the provider cannot tell accounts apart for it. Unlike {@link planGate}
+	 * this only biases selection: an account without the tier still serves once those with it are
+	 * blocked or spent.
+	 */
+	tierGate?(context: CredentialRankingContext): PlanGate | undefined;
 	/** Idle window after which a session pin stops suppressing usage re-ranking because the provider's prompt cache cannot still be warm; omit for indefinite stickiness. */
 	stickyWarmMs?: number;
 	/** Extract the primary (short) and secondary (long) window limits from a usage report. */
@@ -507,7 +548,13 @@ export interface CredentialRankingStrategy {
 	 * false never heals; true heals even with empty limits; absent requires
 	 * non-empty limits with none exhausted.
 	 */
-	healableBlockScopes?(report: UsageReport): { blockScope: string; limits: UsageLimit[]; healthy?: boolean }[];
+	healableBlockScopes?(report: UsageReport): {
+		blockScope: string;
+		limits: UsageLimit[];
+		healthy?: boolean;
+		/** Allow an incomplete report only when a shared (`scope.shared`) limit reset matches the stored block deadline. */
+		resetMatchRequired?: boolean;
+	}[];
 	/** Whether fresh reports can heal legacy account-wide quota backoffs. */
 	healsGlobalBlocks?: boolean;
 	/** Fallback window durations (ms) when limits don't specify durationMs. */

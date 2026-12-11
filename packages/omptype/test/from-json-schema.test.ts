@@ -1,7 +1,30 @@
 import { describe, expect, it } from "bun:test";
 import { fromJsonSchema, OmpErrors, type } from "../src";
+import { expectAllows } from "./helpers/tomptype1";
 
 describe("fromJsonSchema", () => {
+	it("resolves escaped, empty and externally supplied $ref targets", () => {
+		expectAllows(
+			fromJsonSchema({
+				$defs: { "a%2Fb /~1 空\n": { type: "string" }, "a/b /~1 空\n": { type: "boolean" } },
+				$ref: "#/$defs/a%252Fb%20~1~01%20%E7%A9%BA%0A",
+			}),
+			["valid"],
+			[false],
+		);
+		expectAllows(fromJsonSchema({ definitions: { "": { type: "integer" } }, $ref: "#/definitions/" }), [2], [2.5]);
+		const remote = "https://example.com/schema#/$defs/value";
+		const schemas = { "https://example.com/schema": { $defs: { value: { type: "string" } } } };
+		expectAllows(fromJsonSchema({ $ref: remote }, { schemas }), ["x"], [1]);
+	});
+
+	it("rejects malformed fragments and references to documents it was not given", () => {
+		const $defs = { "%E0%A4%A": { type: "string" }, value: { type: "string" } };
+		expect(() => fromJsonSchema({ $defs, $ref: "#/$defs/%E0%A4%A" })).toThrow("invalid $ref: #/$defs/%E0%A4%A");
+		const remote = "https://example.com/schema#/$defs/value";
+		expect(() => fromJsonSchema({ $defs, $ref: remote })).toThrow(`unresolved $ref: ${remote}`);
+	});
+
 	it("round-trips schemas emitted by toJsonSchema", () => {
 		const original = type({
 			name: "1 <= string <= 32",
@@ -12,10 +35,16 @@ describe("fromJsonSchema", () => {
 		const imported = fromJsonSchema(original.toJsonSchema());
 		const valid = { name: "job", mode: "read", tags: ["a"] };
 		expect(imported(valid)).toEqual(valid);
-		expect(imported({ name: "job", mode: "delete", tags: [] })).toBeInstanceOf(OmpErrors);
-		expect(imported({ name: "", mode: "read", tags: [] })).toBeInstanceOf(OmpErrors);
-		expect(imported({ mode: "read", tags: [] })).toBeInstanceOf(OmpErrors);
-		expect(imported({ name: "job", mode: "read", tags: [1] })).toBeInstanceOf(OmpErrors);
+		expectAllows(
+			imported,
+			[],
+			[
+				{ name: "job", mode: "delete", tags: [] },
+				{ name: "", mode: "read", tags: [] },
+				{ mode: "read", tags: [] },
+				{ name: "job", mode: "read", tags: [1] },
+			],
+		);
 	});
 
 	it("treats defaulted properties as fillable, matching emitted required semantics", () => {
@@ -29,30 +58,33 @@ describe("fromJsonSchema", () => {
 	});
 
 	it("supports enum, const, unions, intersections, and boolean schemas", () => {
-		expect(fromJsonSchema({ enum: ["a", "b"] })("a")).toBe("a");
-		expect(fromJsonSchema({ enum: ["a", "b"] })("c")).toBeInstanceOf(OmpErrors);
-		expect(fromJsonSchema({ const: 5 })(5)).toBe(5);
-		expect(fromJsonSchema({ anyOf: [{ type: "string" }, { type: "null" }] })(null)).toBe(null);
-		const bounded = fromJsonSchema({
-			allOf: [
-				{ type: "number", minimum: 0 },
-				{ type: "number", maximum: 3 },
-			],
-		});
-		expect(bounded(2)).toBe(2);
-		expect(bounded(4)).toBeInstanceOf(OmpErrors);
-		expect(fromJsonSchema(true)("anything")).toBe("anything");
-		expect(fromJsonSchema(false)("anything")).toBeInstanceOf(OmpErrors);
+		expectAllows(fromJsonSchema({ enum: ["a", "b"] }), ["a"], ["c"]);
+		expectAllows(fromJsonSchema({ const: 5 }), [5], [6]);
+		expectAllows(fromJsonSchema({ anyOf: [{ type: "string" }, { type: "null" }] }), [null], [1]);
+		expectAllows(
+			fromJsonSchema({
+				allOf: [
+					{ type: "number", minimum: 0 },
+					{ type: "number", maximum: 3 },
+				],
+			}),
+			[2],
+			[4],
+		);
+		expectAllows(fromJsonSchema(true), ["anything"]);
+		expectAllows(fromJsonSchema(false), [], ["anything"]);
 	});
 
-	it("validates string formats and patterns", () => {
-		const email = fromJsonSchema({ type: "string", format: "email" });
-		expect(email("a@omp.sh")).toBe("a@omp.sh");
-		expect(email("nope")).toBeInstanceOf(OmpErrors);
-		const patterned = fromJsonSchema({ type: "string", pattern: "^G-[A-Z0-9]+$", minLength: 3 });
-		expect(patterned("G-X1")).toBe("G-X1");
-		expect(patterned("bad")).toBeInstanceOf(OmpErrors);
-		expect(patterned("G-")).toBeInstanceOf(OmpErrors);
+	it("asserts formats only when given a check, and always validates patterns", () => {
+		const schema = { type: "string", format: "email" };
+		expectAllows(fromJsonSchema(schema), ["nope"]);
+		expectAllows(
+			fromJsonSchema(schema, { formats: { email: value => value.includes("@") } }),
+			["a@omp.sh"],
+			["nope"],
+		);
+		expectAllows(fromJsonSchema({ format: "email" }, { formats: { email: () => false } }), [42]);
+		expectAllows(fromJsonSchema({ type: "string", pattern: "^G-[A-Z0-9]+$", minLength: 3 }), ["G-X1"], ["bad", "G-"]);
 	});
 
 	it("resolves recursive $defs references", () => {
@@ -79,53 +111,43 @@ describe("fromJsonSchema", () => {
 			minItems: 1,
 			items: { type: "boolean" },
 		});
-		expect(pair(["x", 1, true])).toEqual(["x", 1, true]);
-		expect(pair(["x"])).toEqual(["x"]);
-		expect(pair([1])).toBeInstanceOf(OmpErrors);
-
+		expectAllows(pair, [["x", 1, true], ["x"]], [[1]]);
 		const closed = fromJsonSchema({
 			type: "object",
 			properties: { a: { type: "string" } },
 			required: ["a"],
 			additionalProperties: false,
 		});
-		expect(closed({ a: "x" })).toEqual({ a: "x" });
-		expect(closed({ a: "x", b: 1 })).toBeInstanceOf(OmpErrors);
+		expectAllows(closed, [{ a: "x" }], [{ a: "x", b: 1 }]);
 	});
 
 	it("emits recursive scopes as $defs/$ref and round-trips them", () => {
 		const Node = type.scope({ Node: { value: "number", "next?": "Node" } }).export().Node;
 		const emitted = Node.toJsonSchema({ target: "draft-2020-12" });
 		expect(JSON.stringify(emitted)).toContain("#/$defs/");
-		expect(emitted.$defs).toBeDefined();
-
 		const imported = fromJsonSchema(emitted);
-		expect(imported({ value: 1, next: { value: 2, next: { value: 3 } } })).toEqual({
-			value: 1,
-			next: { value: 2, next: { value: 3 } },
-		});
+		const valid = { value: 1, next: { value: 2, next: { value: 3 } } };
+		expect(imported(valid)).toEqual(valid);
 		expect(imported({ value: 1, next: { value: "two" } })).toBeInstanceOf(OmpErrors);
 
-		const draft7 = Node.toJsonSchema({ target: "draft-07" });
-		expect(JSON.stringify(draft7)).toContain("#/definitions/");
-		expect(JSON.stringify(draft7)).not.toContain("$defs");
+		const draft7 = JSON.stringify(Node.toJsonSchema({ target: "draft-07" }));
+		expect(draft7).toContain("#/definitions/");
+		expect(draft7).not.toContain("$defs");
 	});
 
 	it("emits io-aware schemas: input keeps morph sources and optional defaults, output the reverse", () => {
 		const S = type({ port: "number = 8080", raw: "string.integer.parse" });
-
 		const input = S.toJsonSchema({ io: "input" });
 		const inputProps = input.properties as Record<string, Record<string, unknown>>;
 		expect(inputProps.raw.type).toBe("string");
-		expect(input.required).toEqual(["raw"]);
 		expect(inputProps.port.default).toBe(8080);
+		expect(input.required).toEqual(["raw"]);
 
 		const output = S.toJsonSchema({ io: "output" });
-		const outputProps = output.properties as Record<string, Record<string, unknown>>;
-		expect(outputProps.raw.type).toBe("integer");
+		expect((output.properties as Record<string, Record<string, unknown>>).raw.type).toBe("integer");
 		expect(output.required).toEqual(["port", "raw"]);
 
-		// The emitted input schema accepts what the source schema accepts.
+		// the emitted input schema accepts what the source schema accepts
 		const imported = fromJsonSchema(input);
 		expect(imported({ raw: "42" })).toEqual({ raw: "42", port: 8080 });
 		expect(imported({ raw: 42 })).toBeInstanceOf(OmpErrors);
@@ -138,25 +160,15 @@ describe("fromJsonSchema", () => {
 		expect(Uid.assert("42")).toBe(42);
 		expect(Uid.assert(7n)).toBe(7);
 		expect(Uid(0)).toBeInstanceOf(OmpErrors);
-
-		const output = Uid.toJsonSchema({ io: "output" });
-		expect(output).toEqual({ type: "integer", exclusiveMinimum: 0 });
-
-		const input = Uid.toJsonSchema({ io: "input" });
-		expect(JSON.stringify(input)).toContain("anyOf");
-
-		// A bare pipe AFTER .to() makes the output statically unknown again —
-		// output emission degrades to the unconstrained schema, never the stale
-		// .to target and never the input union.
-		const stringified = Uid.pipe(value => String(value));
-		expect(stringified.toJsonSchema({ io: "output" })).toEqual({});
-
-		// Structural-only schemas keep emitting their own IR for output io.
+		const target = { type: "integer", exclusiveMinimum: 0 };
+		expect(Uid.toJsonSchema({ io: "output" })).toEqual(target);
+		expect(JSON.stringify(Uid.toJsonSchema({ io: "input" }))).toContain("anyOf");
+		// a bare pipe after .to() makes output unknown again: never the stale .to target or the input union
+		expect(Uid.pipe(value => String(value)).toJsonSchema({ io: "output" })).toEqual({});
+		// structural-only schemas keep emitting their own IR for output io
 		expect(type("string").toJsonSchema({ io: "output" })).toEqual({ type: "string" });
-		// Embedded in an object property, the .to target still drives output io.
-		const wrapped = type({ id: Uid });
-		const wrappedOut = wrapped.toJsonSchema({ io: "output" });
-		const props = wrappedOut.properties as Record<string, unknown>;
-		expect(props.id).toEqual({ type: "integer", exclusiveMinimum: 0 });
+		// embedded in an object property, the .to target still drives output io
+		const wrappedOut = type({ id: Uid }).toJsonSchema({ io: "output" });
+		expect((wrappedOut.properties as Record<string, unknown>).id).toEqual(target);
 	});
 });

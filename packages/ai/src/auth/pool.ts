@@ -1,7 +1,10 @@
+import { authPolicyFor } from "@oh-my-pi/pi-catalog/compat/auth";
+import { providerPauseReason, providerPauseRevision } from "../registry/oauth";
 import { logger } from "@oh-my-pi/pi-utils";
-import { resolveCredentialIdentityKey, serializeCredential } from "./sqlite-credential-store";
+import { credentialDataMatches, resolveCredentialIdentityKey, serializeCredential } from "./sqlite-credential-store";
 import type { BlockStoreHealth } from "./blocks";
 import type { AccountPolicies } from "./policy";
+import type { CredentialSources } from "./sources";
 import type { AuthCredentialStore } from "./store";
 import { REMOTE_REFRESH_SENTINEL } from "./types";
 import type {
@@ -12,6 +15,7 @@ import type {
 	AuthCredentialSnapshotEntry,
 	AuthStorageData,
 	CredentialDisabledEvent,
+	CredentialSource,
 	CredentialsApi,
 	DisabledCredentialSummary,
 	OAuthCredential,
@@ -26,6 +30,16 @@ const MAX_PENDING_DISABLED_EVENTS = 32;
 /** SHA-256 bearer fingerprint, so superseded OAuth token bytes never enter the identity cache. */
 function fingerprintOAuthBearer(bearer: string): string {
 	return Bun.SHA256.hash(bearer, "base64url");
+}
+/**
+ * Strip broker-invisible secrets before a credential crosses the wire: the
+ * refresh token becomes the sentinel and the Kiro OIDC client secret and DPoP
+ * key are dropped. Every broker-bound path (snapshot, upsert, refresh reply) uses this.
+ */
+export function redactCredentialForWire(credential: AuthCredential): SnapshotCredential {
+	if (credential.type === "api_key") return credential;
+	const { kiroClientSecret: _kiroClientSecret, dpopKey: _dpopKey, ...withoutSecrets } = credential;
+	return { ...withoutSecrets, refresh: REMOTE_REFRESH_SENTINEL };
 }
 
 /** One stored credential row as cached in memory. */
@@ -82,14 +96,20 @@ function storedCredentialArraysEqual(left: StoredCredential[], right: StoredCred
 export interface CredentialPoolOptions {
 	policies: AccountPolicies;
 	blockHealth: BlockStoreHealth;
+	/** Lent logins, shared across store replacements; the store overlays them on its own rows. */
+	sources: CredentialSources;
 	/** Called whenever a provider's credential set changed locally. */
 	onReset: (provider: string) => void;
 }
 
 /** In-memory credential snapshot over an AuthCredentialStore: CRUD, change detection, events. */
 export class CredentialPool implements CredentialsApi {
-	/** Provider -> credentials cache, populated from store on reload(). */
+	/** Provider -> credentials cache, populated from store on reload(), minus paused providers. */
 	#data: Map<string, StoredCredential[]> = new Map();
+	/** Every loaded row, paused providers included, so a pause change refilters without a reload. */
+	#loaded: Map<string, StoredCredential[]> = new Map();
+	/** {@link providerPauseRevision} `#data` was filtered against. */
+	#pauseRevision = providerPauseRevision();
 	/** Recent bearer fingerprints resolved for each durable OAuth row; used only for delayed usage-limit attribution. */
 	#oauthBearerFingerprints: Map<string, Map<number, string[]>> = new Map();
 	#credentialDisabledListeners: Set<(event: CredentialDisabledEvent) => void | Promise<void>> = new Set();
@@ -118,27 +138,20 @@ export class CredentialPool implements CredentialsApi {
 		return this.#closed;
 	}
 
+	/** Snapshot generation; refilters first so a pause change shows as a new generation. */
 	get generation(): number {
+		this.#syncPause();
 		return this.#generation;
 	}
 
 	providers(): IterableIterator<string> {
+		this.#syncPause();
 		return this.#data.keys();
 	}
 
 	/** Reset session affinity and round-robin state after a local credential change. */
 	reset(provider: string): void {
 		this.#options.onReset(provider);
-	}
-
-	/** Re-list one provider and adopt its persisted rows in memory. */
-	reloadProvider(provider: string): StoredAuthCredential[] {
-		const rows = this.#store.listAuthCredentials(provider);
-		this.replace(
-			provider,
-			rows.map(row => ({ id: row.id, credential: row.credential })),
-		);
-		return rows;
 	}
 
 	/** Persist a login-entered API key. */
@@ -226,9 +239,9 @@ export class CredentialPool implements CredentialsApi {
 		};
 	}
 
-	bump(reason: string): void {
+	bump(reason: string, localMutation = true): void {
 		this.#generation += 1;
-		this.#store.acknowledgeLocalChanges?.();
+		if (localMutation) this.#store.acknowledgeLocalChanges?.();
 		for (const listener of Array.from(this.#generationListeners)) {
 			try {
 				listener(this.#generation);
@@ -297,7 +310,7 @@ export class CredentialPool implements CredentialsApi {
 
 		const dedupedGrouped = new Map<string, StoredCredential[]>();
 		for (const [provider, entries] of grouped.entries()) {
-			const deduped = await this.pruneDuplicates(provider, entries);
+			const deduped = entries.length > 1 ? await this.pruneDuplicates(provider, entries) : entries;
 			this.#options.policies.validateFor(
 				provider,
 				deduped.map(entry => entry.credential),
@@ -307,13 +320,14 @@ export class CredentialPool implements CredentialsApi {
 			}
 		}
 
-		const removedProviders = new Set(this.#data.keys());
+		// Reload only adopts persisted rows. pruneDuplicates acknowledges its own deletes.
+		const removedProviders = new Set(this.#loaded.keys());
 		for (const [provider, entries] of dedupedGrouped) {
-			this.replace(provider, entries);
+			this.replace(provider, entries, false);
 			removedProviders.delete(provider);
 		}
 		for (const provider of removedProviders) {
-			this.replace(provider, []);
+			this.replace(provider, [], false);
 		}
 	}
 
@@ -323,16 +337,44 @@ export class CredentialPool implements CredentialsApi {
 	 * @returns Array of stored credentials, empty if none exist
 	 */
 	entries(provider: string): StoredCredential[] {
+		this.#syncPause();
 		return this.#data.get(provider) ?? [];
 	}
 
 	/**
 	 * Updates in-memory credential cache for a provider.
 	 * Removes the provider entry entirely if credentials array is empty.
+	 * A provider turned off in its auth rules (`disabled "<reason>"`) is kept
+	 * out of the cache: its stored rows stay on disk untouched, but no read,
+	 * selection, refresh, usage probe or broker snapshot sees them until it is
+	 * turned back on (see {@link CredentialPool.#syncPause}).
 	 * @param provider - Provider name (e.g., "anthropic", "openai")
-	 * @param credentials - Array of stored credentials to cache
+	 * @param stored - Array of stored credentials to cache
 	 */
-	replace(provider: string, credentials: StoredCredential[]): void {
+	replace(provider: string, stored: StoredCredential[], localMutation = true): void {
+		if (stored.length === 0) {
+			this.#loaded.delete(provider);
+		} else {
+			this.#loaded.set(provider, stored);
+		}
+		this.#cache(provider, stored, localMutation);
+	}
+
+	/**
+	 * Refilters every loaded provider when which providers are paused changed since the
+	 * last filter (an unpaused list edit, an extension login taking a paused id), so the
+	 * change reaches a loaded pool on its next read without a store reload.
+	 */
+	#syncPause(): void {
+		const revision = providerPauseRevision();
+		if (revision === this.#pauseRevision) return;
+		this.#pauseRevision = revision;
+		for (const [provider, stored] of this.#loaded) this.#cache(provider, stored);
+	}
+
+	/** Caches `stored` for `provider` unless it is paused, bumping the generation on change. */
+	#cache(provider: string, stored: StoredCredential[], localMutation = true): void {
+		const credentials = providerPauseReason(provider) === undefined ? stored : [];
 		const current = this.#data.get(provider) ?? [];
 		if (storedCredentialArraysEqual(current, credentials)) return;
 		const trackedBearerFingerprints = this.#oauthBearerFingerprints.get(provider);
@@ -350,7 +392,7 @@ export class CredentialPool implements CredentialsApi {
 		} else {
 			this.#data.set(provider, credentials);
 		}
-		this.bump("credentials");
+		this.bump("credentials", localMutation);
 	}
 
 	noteBearer(provider: string, bearer: string, credentialId: number | undefined): void {
@@ -401,6 +443,7 @@ export class CredentialPool implements CredentialsApi {
 	}
 
 	async pruneDuplicates(provider: string, entries: StoredCredential[]): Promise<StoredCredential[]> {
+		if (entries.length < 2) return entries;
 		const seen = new Set<string>();
 		const kept: StoredCredential[] = [];
 		const removed: StoredCredential[] = [];
@@ -427,6 +470,7 @@ export class CredentialPool implements CredentialsApi {
 			for (const entry of removed) {
 				await this.#store.deleteAuthCredential(entry.id, "deduplicated duplicate credential");
 			}
+			this.#store.acknowledgeLocalChanges?.();
 			this.reset(provider);
 		}
 		return kept.reverse();
@@ -593,6 +637,7 @@ export class CredentialPool implements CredentialsApi {
 				disabledCause: null,
 			}));
 		}
+		this.#syncPause();
 		const rows: StoredAuthCredential[] = [];
 		for (const [storedProvider, entries] of this.#data) {
 			for (const entry of entries) {
@@ -607,7 +652,8 @@ export class CredentialPool implements CredentialsApi {
 		return rows;
 	}
 
-	async upsertOAuth(provider: string, credential: OAuthCredential): Promise<void> {
+	/** Store an interactively logged-in OAuth credential; resolves with the row id now holding it. */
+	async upsertOAuth(provider: string, credential: OAuthCredential): Promise<number | undefined> {
 		const prospectiveCredentials = this.dedupe(provider, [
 			...this.#store.listAuthCredentials(provider).map(entry => entry.credential),
 			credential,
@@ -623,6 +669,16 @@ export class CredentialPool implements CredentialsApi {
 			stored.map(entry => ({ id: entry.id, credential: entry.credential })),
 		);
 		this.reset(provider);
+		return stored.find(entry => entry.credential.type === "oauth" && entry.credential.access === credential.access)
+			?.id;
+	}
+
+	setSource(provider: string, source: CredentialSource): void {
+		this.#options.sources.set(provider, source);
+	}
+
+	removeSource(provider: string): void {
+		this.#options.sources.remove(provider);
 	}
 
 	/**
@@ -642,11 +698,6 @@ export class CredentialPool implements CredentialsApi {
 		const index = entries.findIndex(entry => entry.id === credentialId);
 		if (index === -1) return false;
 		const remainingEntries = entries.filter((_entry, entryIndex) => entryIndex !== index);
-		this.#options.policies.validateFor(
-			provider,
-			remainingEntries.map(entry => entry.credential),
-		);
-
 		const deleted = await this.#store.deleteAuthCredential(credentialId, "deleted by user");
 		if (!deleted) return false;
 		this.replace(provider, remainingEntries);
@@ -668,6 +719,16 @@ export class CredentialPool implements CredentialsApi {
 		return this.credentials(provider).some(credential => credential.type === "oauth");
 	}
 
+	/** OAuth and provider-opted-in login API keys use subscription billing. */
+	hasSubscription(provider: string): boolean {
+		const credentials = this.credentials(provider);
+		if (credentials.some(credential => credential.type === "oauth")) return true;
+		return (
+			authPolicyFor(provider)?.loginSubscription === true &&
+			credentials.some(credential => credential.type === "api_key" && credential.source === "login")
+		);
+	}
+
 	/**
 	 * Get OAuth credentials for a provider.
 	 */
@@ -681,6 +742,7 @@ export class CredentialPool implements CredentialsApi {
 	 * Get all credentials.
 	 */
 	all(): AuthStorageData {
+		this.#syncPause();
 		const result: AuthStorageData = {};
 		for (const [provider, entries] of this.#data.entries()) {
 			const credentials = entries.map(entry => entry.credential);
@@ -702,12 +764,12 @@ export class CredentialPool implements CredentialsApi {
 	 * (the broker server's HTTP handler does this).
 	 */
 	snapshot(): AuthCredentialSnapshot {
+		this.#syncPause();
 		const entries: AuthCredentialSnapshotEntry[] = [];
 		for (const [provider, stored] of this.#data) {
 			for (const entry of stored) {
 				const credential = entry.credential;
-				const redacted: SnapshotCredential =
-					credential.type === "api_key" ? credential : { ...credential, refresh: REMOTE_REFRESH_SENTINEL };
+				const redacted = redactCredentialForWire(credential);
 				entries.push({
 					id: entry.id,
 					provider,
@@ -751,6 +813,7 @@ export class CredentialPool implements CredentialsApi {
 	 * `POST /v1/credential/:id/disable`. Returns `false` when no such row exists.
 	 */
 	async disable(id: number, disabledCause: string): Promise<boolean> {
+		this.#syncPause();
 		for (const [provider, entries] of this.#data) {
 			const index = entries.findIndex(entry => entry.id === id);
 			if (index === -1) continue;
@@ -762,6 +825,32 @@ export class CredentialPool implements CredentialsApi {
 			return true;
 		}
 		return false;
+	}
+
+	/**
+	 * Compare-and-set disable for the auth-broker `POST
+	 * /v1/credential/:id/disable-if-matches` route. `expectedWireData` is the
+	 * serialized credential a broker client mirrors, i.e. the
+	 * {@link redactCredentialForWire} form, so the row's redacted form is
+	 * compared first; the store CAS then runs against the raw row, so a rotation
+	 * landing between the two also wins.
+	 */
+	disableIfWireMatches(
+		id: number,
+		expectedWireData: string,
+		disabledCause: string,
+	): "disabled" | "mismatch" | "missing" {
+		this.#syncPause();
+		for (const [provider, entries] of this.#data) {
+			const index = entries.findIndex(entry => entry.id === id);
+			if (index === -1) continue;
+			const { credential } = entries[index]!;
+			if (!credentialDataMatches(provider, redactCredentialForWire(credential), expectedWireData)) return "mismatch";
+			return this.#tryDisableCredentialAtIfMatches(provider, index, credential, disabledCause)
+				? "disabled"
+				: "mismatch";
+		}
+		return "missing";
 	}
 
 	/**
@@ -782,8 +871,7 @@ export class CredentialPool implements CredentialsApi {
 		this.reset(provider);
 		return stored.map(entry => {
 			const persisted = entry.credential;
-			const redacted: SnapshotCredential =
-				persisted.type === "api_key" ? persisted : { ...persisted, refresh: REMOTE_REFRESH_SENTINEL };
+			const redacted = redactCredentialForWire(persisted);
 			return {
 				id: entry.id,
 				provider: entry.provider,

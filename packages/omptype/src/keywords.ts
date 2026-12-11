@@ -149,6 +149,20 @@ function instance(ctor: new (...args: never[]) => object, name: string): IR {
 }
 
 const keywordFactories: Record<string, () => IR> = {
+	number: () => ({ k: "number" }),
+	"number.integer": () => ({ k: "number", int: true }),
+	boolean: () => ({ k: "boolean" }),
+	bigint: () => ({ k: "bigint" }),
+	symbol: () => ({ k: "symbol" }),
+	never: () => ({ k: "never" }),
+	null: () => ({ k: "null" }),
+	undefined: () => ({ k: "undefined" }),
+	unknown: () => ({ k: "unknown" }),
+	any: () => ({ k: "unknown" }),
+	object: () => ({ k: "anyobject" }),
+	Date: () => ({ k: "instance", ctor: Date, expected: "a Date" }),
+	true: () => ({ k: "lit", v: true }),
+	false: () => ({ k: "lit", v: false }),
 	string: () => ({ k: "string" }),
 	Key: () => ({ k: "union", members: [{ k: "string" }, { k: "symbol" }] }),
 	"unknown.any": () => ({ k: "unknown" }),
@@ -341,7 +355,7 @@ const keywordFactories: Record<string, () => IR> = {
 
 /** Lower a built-in keyword into fresh validation IR. */
 export function keywordIR(name: string): IR | undefined {
-	return keywordFactories[name]?.();
+	return Object.hasOwn(keywordFactories, name) ? keywordFactories[name]() : undefined;
 }
 
 /** Lower a regular expression into a string refinement. */
@@ -355,7 +369,7 @@ export function templateIR(source: string): IR {
 	let index = 0;
 	const placeholder = /\$\{(string|number|bigint|boolean)\}/g;
 	for (let match = placeholder.exec(source); match; match = placeholder.exec(source)) {
-		patternSource += escapeRegex(source.slice(index, match.index));
+		patternSource += RegExp.escape(source.slice(index, match.index));
 		switch (match[1]) {
 			case "number":
 				patternSource += "[+-]?(?:\\d+(?:\\.\\d*)?|\\.\\d+)";
@@ -371,10 +385,6 @@ export function templateIR(source: string): IR {
 		}
 		index = match.index + match[0].length;
 	}
-	patternSource += `${escapeRegex(source.slice(index))}$`;
+	patternSource += `${RegExp.escape(source.slice(index))}$`;
 	return pattern(new RegExp(patternSource), `a string matching \`${source}\``);
-}
-
-function escapeRegex(value: string): string {
-	return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }

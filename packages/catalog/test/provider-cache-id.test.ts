@@ -1,50 +1,48 @@
 import { expect, test } from "bun:test";
 import { PROVIDER_DESCRIPTORS, resolveModelCacheProviderId } from "@oh-my-pi/pi-catalog/provider-models";
 import { openaiCodexModelManagerOptions } from "@oh-my-pi/pi-catalog/provider-models/special";
+import { getCodexClientVersion } from "@oh-my-pi/pi-catalog/wire/codex-version";
 
-test("lightweight cache resolver matches every descriptor default", () => {
+const scope = (providerId: string, apiKey?: string, baseUrl?: string) =>
+	resolveModelCacheProviderId(providerId, { apiKey, baseUrl });
+const jwt = (claims: Record<string, unknown>) =>
+	`${Buffer.from('{"alg":"HS256"}').toString("base64url")}.${Buffer.from(JSON.stringify(claims)).toString("base64url")}.sig`;
+
+test("lightweight cache resolver matches every descriptor default and scoped inputs", () => {
 	for (const descriptor of PROVIDER_DESCRIPTORS) {
 		const options = descriptor.createModelManagerOptions({});
 		expect(resolveModelCacheProviderId(descriptor.providerId)).toBe(options.cacheProviderId ?? descriptor.providerId);
 	}
-});
-
-test("lightweight cache resolver matches scoped descriptor inputs", () => {
-	const cases = [
-		{ providerId: "litellm", baseUrl: "http://litellm.example:4100/v1" },
-		{ providerId: "ollama", baseUrl: "http://ollama.example:11434/v1/" },
-		{ providerId: "muse-code", baseUrl: "https://api.meta.example/subscriber/v1" },
-		{ providerId: "opencode-go", baseUrl: "https://opencode.example/go" },
-		{ providerId: "opencode-zen", baseUrl: "https://opencode.example/zen/v1/" },
-		{ providerId: "vllm", baseUrl: "http://vllm.example:8000/v1" },
-	] as const;
-	for (const { providerId, baseUrl } of cases) {
-		const descriptor = PROVIDER_DESCRIPTORS.find(candidate => candidate.providerId === providerId);
-		if (!descriptor) throw new Error(`Missing descriptor for ${providerId}`);
-		const config = { apiKey: "cache-test-key", baseUrl };
-		const options = descriptor.createModelManagerOptions(config);
+	const scoped = {
+		litellm: "http://litellm.example:4100/v1",
+		ollama: "http://ollama.example:11434/v1/",
+		"muse-code": "https://api.meta.example/subscriber/v1",
+		"opencode-go": "https://opencode.example/go",
+		"opencode-zen": "https://opencode.example/zen/v1/",
+		vllm: "http://vllm.example:8000/v1",
+	};
+	for (const providerId in scoped) {
+		const config = { apiKey: "cache-test-key", baseUrl: scoped[providerId as keyof typeof scoped] };
+		const options = PROVIDER_DESCRIPTORS.find(d => d.providerId === providerId)!.createModelManagerOptions(config);
 		expect(resolveModelCacheProviderId(providerId, config)).toBe(options.cacheProviderId ?? providerId);
 	}
 });
 
-test("Muse Code cache scope changes with subscription credentials and endpoints", () => {
-	const accountA = resolveModelCacheProviderId("muse-code", {
-		apiKey: "account-a-key",
-		baseUrl: "https://api.meta.ai/v1",
-	});
-	expect(accountA).not.toBe(
-		resolveModelCacheProviderId("muse-code", {
-			apiKey: "account-b-key",
-			baseUrl: "https://api.meta.ai/v1",
-		}),
-	);
-	expect(accountA).not.toBe(
-		resolveModelCacheProviderId("muse-code", {
-			apiKey: "account-a-key",
-			baseUrl: "https://proxy.example/meta/v1",
-		}),
-	);
-});
+test.each([
+	["litellm", "https://proxy.example/team/v1", "https://proxy.example/team/v1/", "https://proxy.example/other/v1"],
+	["muse-code", "https://api.meta.ai/v1", "https://api.meta.ai/v1", "https://proxy.example/meta/v1"],
+	["cursor", "https://api2.cursor.sh/", "https://api2.cursor.sh", "https://cursor-proxy.example"],
+])(
+	"%s cache scope isolates credentials and endpoints without exposing the key",
+	(providerId, url, sameUrl, otherUrl) => {
+		const accountA = scope(providerId, "account-a-key", url);
+		expect(accountA).toBe(scope(providerId, "account-a-key", sameUrl));
+		expect(accountA).not.toBe(scope(providerId, "account-b-key", url));
+		expect(accountA).not.toBe(scope(providerId, "account-a-key", otherUrl));
+		expect(accountA).not.toContain("account-a-key");
+		if (providerId === "cursor") expect(accountA).not.toContain("api2.cursor.sh");
+	},
+);
 
 test("canonical-reference consumers invalidate pre-isolation cache rows", () => {
 	for (const providerId of ["gmi-cloud", "siliconflow", "siliconflow-cn"]) {
@@ -53,56 +51,40 @@ test("canonical-reference consumers invalidate pre-isolation cache rows", () => 
 });
 
 test("ollama cache scope preserves reverse-proxy path prefixes", () => {
-	const teamA = resolveModelCacheProviderId("ollama", { baseUrl: "https://proxy.example/team-a/v1/" });
-	expect(teamA).toBe(resolveModelCacheProviderId("ollama", { baseUrl: "https://proxy.example/team-a" }));
-	expect(teamA).toBe(resolveModelCacheProviderId("ollama", { baseUrl: "https://proxy.example/team-a/" }));
-	expect(teamA).not.toBe(resolveModelCacheProviderId("ollama", { baseUrl: "https://proxy.example/team-b/v1" }));
+	const teamA = scope("ollama", undefined, "https://proxy.example/team-a/v1/");
+	expect(scope("ollama", undefined, "https://proxy.example/team-a")).toBe(teamA);
+	expect(scope("ollama", undefined, "https://proxy.example/team-a/")).toBe(teamA);
+	expect(scope("ollama", undefined, "https://proxy.example/team-b/v1")).not.toBe(teamA);
 });
 
-test("cursor cache scope isolates account catalogs without exposing credentials", () => {
-	const accountA = resolveModelCacheProviderId("cursor", {
-		apiKey: "cursor-account-a",
-		baseUrl: "https://api2.cursor.sh/",
-	});
-	expect(accountA).toBe(
-		resolveModelCacheProviderId("cursor", {
-			apiKey: "cursor-account-a",
-			baseUrl: "https://api2.cursor.sh",
-		}),
-	);
-	expect(accountA).not.toBe(
-		resolveModelCacheProviderId("cursor", {
-			apiKey: "cursor-account-b",
-			baseUrl: "https://api2.cursor.sh",
-		}),
-	);
-	expect(accountA).not.toBe(
-		resolveModelCacheProviderId("cursor", {
-			apiKey: "cursor-account-a",
-			baseUrl: "https://cursor-proxy.example",
-		}),
-	);
-	expect(accountA).not.toContain("cursor-account-a");
-	expect(accountA).not.toContain("api2.cursor.sh");
+test.each([
+	["cursor", "https://api2.cursor.sh", { sub: "auth0|user_a" }, { sub: "auth0|user_b" }],
+	["kimi-code", undefined, { sub: "user-a", jti: "token-1" }, { sub: "user-b", jti: "token-1" }],
+])("%s cache scope survives access-token refresh for the same account", (providerId, baseUrl, userA, userB) => {
+	const issued = { exp: 1_900_000_000, iat: 1_800_000_000 };
+	const refreshed = { exp: 1_900_086_400, iat: 1_800_086_400, ...("jti" in userA ? { jti: "token-2" } : {}) };
+	const before = scope(providerId, jwt({ ...userA, ...issued }), baseUrl);
+	expect(scope(providerId, jwt({ ...userA, ...refreshed }), baseUrl)).toBe(before);
+	expect(scope(providerId, jwt({ ...userB, ...issued }), baseUrl)).not.toBe(before);
+	expect(before).not.toContain(userA.sub);
 });
 
-test("cursor cache scope survives access-token refresh for the same account", () => {
-	const jwt = (claims: Record<string, unknown>): string =>
-		`${Buffer.from('{"alg":"HS256"}').toString("base64url")}.${Buffer.from(JSON.stringify(claims)).toString("base64url")}.sig`;
-	const scope = (apiKey: string): string =>
-		resolveModelCacheProviderId("cursor", { apiKey, baseUrl: "https://api2.cursor.sh" });
-	const before = scope(jwt({ sub: "auth0|user_a", exp: 1_900_000_000, iat: 1_800_000_000 }));
-	expect(scope(jwt({ sub: "auth0|user_a", exp: 1_900_086_400, iat: 1_800_086_400 }))).toBe(before);
-	expect(scope(jwt({ sub: "auth0|user_b", exp: 1_900_000_000, iat: 1_800_000_000 }))).not.toBe(before);
-});
-
-test("Codex cache scope follows a gateway baseUrl but keeps the official namespace (#13830)", () => {
+test("Codex cache scope follows a gateway baseUrl and shares one official namespace (#13830)", () => {
 	const official = resolveModelCacheProviderId("openai-codex");
-	// Pre-existing official caches stay readable whether or not the registry passes the bundled baseUrl.
-	expect(resolveModelCacheProviderId("openai-codex", { baseUrl: "https://chatgpt.com/backend-api/" })).toBe(official);
+	// The registry reads the official row whether or not it passes the bundled baseUrl.
+	expect(scope("openai-codex", undefined, "https://chatgpt.com/backend-api/")).toBe(official);
 	const gateway = openaiCodexModelManagerOptions({ baseUrl: "https://codex-proxy.example/backend-api" });
-	expect(gateway.cacheProviderId).toBe(
-		resolveModelCacheProviderId("openai-codex", { baseUrl: "https://codex-proxy.example/backend-api/" }),
-	);
+	expect(gateway.cacheProviderId).toBe(scope("openai-codex", undefined, "https://codex-proxy.example/backend-api/"));
 	expect(gateway.cacheProviderId).not.toBe(official);
+});
+
+test("Codex namespaces that skip the /models fallback move past rows earlier builds wrote; gateway rows stay (#20269)", () => {
+	const legacyHashed = (baseUrl: string) =>
+		`openai-codex:${getCodexClientVersion()}:${Bun.hash(baseUrl).toString(36)}`;
+	// A non-bundled official-host URL also loses the fallback, so its older row may hold the Web roster.
+	const officialSubpath = "https://chatgpt.com/backend-api/codex";
+	expect(scope("openai-codex", undefined, officialSubpath)).not.toBe(legacyHashed(officialSubpath));
+	// A gateway still probes `/models`, so its earlier cached roster stays readable after upgrade.
+	const gateway = "https://codex-proxy.example/backend-api";
+	expect(scope("openai-codex", undefined, gateway)).toBe(legacyHashed(gateway));
 });

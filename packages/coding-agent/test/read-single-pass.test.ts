@@ -1,35 +1,26 @@
 /**
- * The local text read path materializes a file once and derives every view from
- * those bytes: the binary sniff, the rendered window and its byte accounting,
- * bracket context, and the whole-file snapshot hash. These tests pin the parts
- * of that contract a plausible rewrite would silently break — the decode the
- * snapshot tag is hashed from, exact on-disk byte counts, the raw terminal
- * newline sentinel, and the absence of a second whole-file read.
+ * The local text read path materializes a file once and derives every view (binary sniff, window,
+ * byte accounting, bracket context, snapshot hash) from those bytes.
  */
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import * as fs from "node:fs/promises";
-import * as os from "node:os";
 import * as path from "node:path";
 import type { AgentToolResult } from "@oh-my-pi/pi-agent-core";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { EditTool } from "@oh-my-pi/pi-coding-agent/edit";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
-import type { ReadToolDetails } from "@oh-my-pi/pi-tui/tools/read";
+import type { ReadToolDetails } from "@oh-my-pi/pi-coding-agent/tools/details/read";
 import { ReadTool } from "@oh-my-pi/pi-coding-agent/tools/read";
-import { formatBytes } from "@oh-my-pi/pi-tui/render/render-utils";
-import { removeWithRetries } from "@oh-my-pi/pi-utils";
+import { formatBytes, TempDir } from "@oh-my-pi/pi-utils";
 
-import { cfgReadSummarizeEnabled } from "@oh-my-pi/pi-coding-agent/tools/settings";
+import { cfgReadSummarizeEnabled, cfgToolsOutputMaxColumns } from "@oh-my-pi/pi-coding-agent/tools/settings";
 
 function textOutput(result: AgentToolResult<ReadToolDetails>): string {
-	return result.content
-		.filter(c => c.type === "text")
-		.map(c => c.text)
-		.join("\n");
+	return result.content.flatMap(c => (c.type === "text" ? [c.text] : [])).join("\n");
 }
 
 function createSession(cwd: string): ToolSession {
-	const settings = Settings.isolated();
+	const settings = Settings.isolated({ "edit.mode": "hashline" });
 	// Structural summarization would answer whole-file reads from the summarizer
 	// instead of the range path under test.
 	cfgReadSummarizeEnabled.set(settings, false);
@@ -45,15 +36,15 @@ function createSession(cwd: string): ToolSession {
 }
 
 describe("read tool single-pass file access", () => {
+	let tmp: TempDir;
 	let tmpDir: string;
 
-	beforeEach(async () => {
-		tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "read-single-pass-"));
+	beforeEach(() => {
+		tmp = TempDir.createSync("read-single-pass-");
+		tmpDir = tmp.path();
 	});
 
-	afterEach(async () => {
-		await removeWithRetries(tmpDir);
-	});
+	afterEach(() => tmp.remove());
 
 	it("hashes the snapshot from BOM-stripped text so a whole-file tag validates without recovery", async () => {
 		// `Bun.file().text()` strips a leading BOM and the patcher's live read goes
@@ -92,27 +83,28 @@ describe("read tool single-pass file access", () => {
 			]),
 		);
 
-		// `:1-1` keeps the byte budget at its 50KB floor, which the 60KB line exceeds.
-		const text = textOutput(await new ReadTool(createSession(tmpDir)).execute("bytes", { path: `${filePath}:1-1` }));
+		// `:1-1` keeps the byte budget at its 50KB floor, which the 60KB line exceeds when
+		// uncapped (a column-cut line is charged only its cut display).
+		const session = createSession(tmpDir);
+		cfgToolsOutputMaxColumns.set(session.settings, 0);
+		const text = textOutput(await new ReadTool(session).execute("bytes", { path: `${filePath}:1-1` }));
 
 		expect(text).toContain(`[Line 1 is ${formatBytes(lineBytes)}, exceeds ${formatBytes(50 * 1024)} limit`);
 		expect(text).not.toContain(formatBytes(lineBytes + strayBytes * 2));
 	});
 
-	it("counts the terminal newline as an addressable line only in raw mode", async () => {
+	it("counts the terminal newline as a line terminator in raw and non-raw reads", async () => {
 		const filePath = path.join(tmpDir, "trailing.txt");
 		await fs.writeFile(filePath, "alpha\nbeta\n");
 		const tool = new ReadTool(createSession(tmpDir));
 
-		// Non-raw: the trailing LF closes line 2 rather than opening line 3.
-		expect(textOutput(await tool.execute("beyond", { path: `${filePath}:3` }))).toBe(
-			"Line 3 is beyond end of file (2 lines total). Use :1 to read from the start, or :2 to read the last line.",
-		);
-		// Raw: the sentinel is addressable, so line 3 exists and is empty.
-		expect(textOutput(await tool.execute("raw-sentinel", { path: `${filePath}:raw:3` }))).toBe("");
-		expect(textOutput(await tool.execute("raw-beyond", { path: `${filePath}:raw:4` }))).toContain(
-			"beyond end of file (3 lines total)",
-		);
+		// The trailing LF closes line 2 rather than opening an addressable line 3 (#15810).
+		const beyond = textOutput(await tool.execute("beyond", { path: `${filePath}:3` }));
+		expect(beyond).toContain("Line 3 is beyond end of file (2 lines total)");
+		const rawBeyond = await tool.execute("raw-beyond", { path: `${filePath}:raw:3` });
+		expect(textOutput(rawBeyond)).toBe(beyond);
+		// An open raw range reaching EOF still returns the terminal newline verbatim.
+		expect(textOutput(await tool.execute("raw-tail", { path: `${filePath}:raw:2-` }))).toBe("beta\n");
 	});
 
 	it("does not re-read a file it already materialized", async () => {

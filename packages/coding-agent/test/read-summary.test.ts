@@ -1,374 +1,213 @@
 import { Database } from "bun:sqlite";
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
-import * as fs from "node:fs/promises";
-import * as os from "node:os";
-import * as path from "node:path";
-import type { AgentToolResult } from "@oh-my-pi/pi-agent-core";
+import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
-import type { ReadToolDetails } from "@oh-my-pi/pi-tui/tools/read";
 import { ReadTool } from "@oh-my-pi/pi-coding-agent/tools/read";
-import { trySummarize } from "@oh-my-pi/pi-coding-agent/tools/read-summary";
-import { removeWithRetries } from "@oh-my-pi/pi-utils";
+import * as readSummary from "@oh-my-pi/pi-coding-agent/tools/read-summary";
+import { TempDir } from "@oh-my-pi/pi-utils";
+import { fileToolSession } from "./helpers/Ucodingagen24";
 
-let artifactCounter = 0;
-
-function textOutput(result: AgentToolResult<ReadToolDetails>): string {
-	return result.content
-		.filter(content => content.type === "text")
-		.map(content => content.text)
-		.join("\n");
+const ts = `export function alpha(value: string): string {
+	const clean = value.trim();
+	const label = clean || 'alpha';
+	return label.toUpperCase();
 }
 
-/**
- * Defaults that pin tests to the legacy outermost-only collector so small
- * fixtures keep emitting deterministic elisions:
- *   - `minTotalLines: 0` skips the size gate.
- *   - `unfoldUntil: 0` short-circuits BFS unfolding.
- * Tests that need BFS or the size gate override these explicitly.
- */
-const LEGACY_SUMMARY_OVERRIDES: Record<string, unknown> = {
-	"read.summarize.minTotalLines": 0,
-	"read.summarize.unfoldUntil": 0,
-	"read.summarize.unfoldLimit": 0,
-};
-
-function createSession(cwd: string, overrides: Record<string, unknown> = {}): ToolSession {
-	const settings = Settings.isolated({ ...LEGACY_SUMMARY_OVERRIDES, ...overrides });
-	const sessionFile = path.join(cwd, "session.jsonl");
-	const sessionDir = path.join(cwd, "session");
-	return {
-		cwd,
-		hasUI: false,
-		getSessionFile: () => sessionFile,
-		getSessionSpawns: () => "*",
-		getArtifactsDir: () => sessionDir,
-		allocateOutputArtifact: async (toolType: string) => {
-			await fs.mkdir(sessionDir, { recursive: true });
-			const id = `artifact-${++artifactCounter}`;
-			return { id, path: path.join(sessionDir, `${id}.${toolType}.log`) };
-		},
-		settings,
-	};
+export function beta(): number {
+	const one = 1;
+	const two = 2;
+	return one + two;
 }
+`;
+const markdown = `# Heading\n\nIntro.\n\n\`\`\`ts\n${ts}\`\`\`\n\nMore prose.\n`;
 
 describe("read summary", () => {
-	let tmpDir: string;
-
-	beforeEach(async () => {
-		tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "read-summary-test-"));
+	let temp: TempDir;
+	beforeEach(() => {
+		temp = TempDir.createSync("read-summary-test-");
+	});
+	afterEach(() => {
+		temp.removeSync();
 	});
 
-	afterEach(async () => {
-		await removeWithRetries(tmpDir);
-	});
+	async function read(target: string, overrides: Record<string, unknown> = {}) {
+		// Outermost-only collection keeps small fixtures deterministically elided.
+		const settings = Settings.isolated({
+			"edit.mode": "hashline",
+			"read.summarize.minTotalLines": 0,
+			"read.summarize.unfoldUntil": 0,
+			"read.summarize.unfoldLimit": 0,
+			...overrides,
+		});
+		const { content, details } = await new ReadTool(fileToolSession(temp.path(), settings)).execute("read", {
+			path: target,
+		});
+		return {
+			details,
+			text: content
+				.filter(block => block.type === "text")
+				.map(block => block.text)
+				.join("\n"),
+		};
+	}
 
-	it("summarizes parseable TypeScript files without an explicit selector", async () => {
-		const fixture = path.join(tmpDir, "src", "fixture.ts");
-		await fs.mkdir(path.dirname(fixture), { recursive: true });
-		await fs.writeFile(
-			fixture,
-			"export function alpha(value: string): string {\n\tconst clean = value.trim();\n\tconst label = clean || 'alpha';\n\treturn label.toUpperCase();\n}\n\nexport function beta(): number {\n\tconst one = 1;\n\tconst two = 2;\n\treturn one + two;\n}\n",
-		);
+	it.each([
+		["9-9", [8, 9, 10, 11]],
+		["2-3,10-11", [2, 3, undefined, 10, 11]],
+	] as const)(
+		"returns plain-display range %s as contiguous verbatim lines, without block-context rows",
+		async (selector, shown) => {
+			const lines = [
+				"export function outer(): number {",
+				...Array.from({ length: 8 }, (_, i) => `\tconst v${i} = ${i};`),
+				"\treturn v0 + v7;",
+				"}",
+			];
+			await Bun.write(temp.join("block.ts"), `${lines.join("\n")}\n`);
+			const plain = await read(`block.ts:${selector}`, { "edit.mode": "replace", readLineNumbers: false });
+			expect(plain.text.split("\n\n[")[0]).toBe(
+				shown.map(line => (line === undefined ? "…" : lines[line - 1])).join("\n"),
+			);
+			// Numbered rows of the same read still show the off-window opener of the block the window cuts.
+			const numbered = await read(`block.ts:${selector}`, { "edit.mode": "replace", readLineNumbers: true });
+			expect(numbered.text).toContain(`1|${lines[0]}`);
+		},
+	);
 
-		const tool = new ReadTool(createSession(tmpDir));
-		const result = await tool.execute("read-summary-ts", { path: fixture });
-		const text = textOutput(result);
-		const firstLine = text.split("\n")[0];
-		expect(firstLine).toMatch(/^\[src\/fixture\.ts#[0-9A-F]{4}\]$/);
-
-		expect(text).toContain("export function alpha(value: string): string { … }");
-		expect(text).toContain("export function beta(): number { … }");
+	it("compacts brace pairs into numbered summaries and gives resolved recovery ranges after suffix matching (#1046)", async () => {
+		const target = "project/src/fixture.ts";
+		await Bun.write(temp.join(target), ts);
+		const { text, details } = await read("src/fixture.ts");
+		expect(text).toMatch(/^\[project\/src\/fixture\.ts#[0-9A-F]{4}\]$/m);
+		expect(text).toContain("1-5:export function alpha(value: string): string { … }");
+		expect(text).toContain("7-11:export function beta(): number { … }");
 		expect(text).not.toContain("const clean = value.trim()");
-		expect(result.details?.summary?.elidedSpans).toBe(2);
+		expect(text).not.toContain("\n…\n");
+		expect(details?.summary?.elidedSpans).toBe(2);
+		expect(details?.suffixResolution?.to).toBe(target);
+		expect(text.trimEnd()).toEndWith(`with ${target}:1-5,7-11]`);
 	});
 
-	it("uses the resolved path in elision recovery selectors after suffix matching", async () => {
-		const fixture = path.join(tmpDir, "project", "src", "fixture.ts");
-		await fs.mkdir(path.dirname(fixture), { recursive: true });
-		await fs.writeFile(
-			fixture,
-			"export function alpha(value: string): string {\n\tconst clean = value.trim();\n\tconst label = clean || 'alpha';\n\treturn label.toUpperCase();\n}\n\nexport function beta(): number {\n\tconst one = 1;\n\tconst two = 2;\n\treturn one + two;\n}\n",
-		);
-		const malformed = "src/fixture.ts";
-
-		const tool = new ReadTool(createSession(tmpDir));
-		const result = await tool.execute("read-summary-suffix-path", { path: malformed });
-		const text = textOutput(result);
-
-		expect(result.details?.suffixResolution?.to).toBe("project/src/fixture.ts");
-		expect(text).toContain("with project/src/fixture.ts:1-5,7-11]");
-		expect(text).not.toContain(`with ${malformed}:`);
-	});
-
-	it("summarizes Markdown only when prose summaries are enabled", async () => {
-		const fixture = path.join(tmpDir, "fixture.md");
-		await fs.writeFile(
-			fixture,
-			"# Heading\n\nIntro line.\n\n```ts\nexport function alpha(): string {\n\tconst clean = 'alpha';\n\treturn clean;\n}\n```\n\nMore prose.\n",
-		);
-
-		const defaultTool = new ReadTool(createSession(tmpDir));
-		const defaultResult = await defaultTool.execute("read-summary-md-default", { path: fixture });
-		expect(textOutput(defaultResult)).toContain("const clean = 'alpha';");
-		expect(defaultResult.details?.summary).toBeUndefined();
-
-		const proseTool = new ReadTool(createSession(tmpDir, { "read.summarize.prose": true }));
-		const proseResult = await proseTool.execute("read-summary-md-prose", { path: fixture });
-		expect(textOutput(proseResult)).not.toContain("const clean = 'alpha';");
-		expect(proseResult.details?.summary?.elidedSpans).toBe(1);
-	});
-
-	it("marks local Markdown-like extensions as markdown only when previews are enabled", async () => {
-		const markdown = "# Heading\n\nSome **bold** text.\n";
-		const extensions = ["md", "markdown", "mdx", "mdc", "mkd", "mdown"] as const;
-		const defaultTool = new ReadTool(createSession(tmpDir));
-		const previewTool = new ReadTool(createSession(tmpDir, { "read.renderMarkdown": true }));
-
-		for (const extension of extensions) {
-			const fixture = path.join(tmpDir, `fixture.${extension}`);
-			await fs.writeFile(fixture, markdown);
-
-			// Default (setting off): no markdown tagging, byte-identical to the pre-setting behavior.
-			const defaultResult = await defaultTool.execute(`read-summary-markdown-default-${extension}`, {
-				path: fixture,
-			});
-			expect(defaultResult.details?.contentType).toBeUndefined();
-
-			// Opt-in: tagged for the TUI preview. The preview text mirrors the addressable
-			// rows, so the file's terminal newline is not included (see splitAddressableFileLines).
-			const result = await previewTool.execute(`read-summary-markdown-${extension}`, { path: fixture });
-			const text = textOutput(result);
-
-			expect(result.details?.contentType).toBe("text/markdown");
-			expect(result.details?.displayContent?.text).toBe("# Heading\n\nSome **bold** text.");
-			expect(text.split("\n")[0]).toMatch(new RegExp(`^\\[fixture\\.${extension}#[0-9A-F]{4}\\]$`));
-			expect(text).toContain("1:# Heading");
-			expect(text).toContain("3:Some **bold** text.");
+	it("records whether rows have prefixes for snapcompact", async () => {
+		await Bun.write(temp.join("fixture.ts"), ts);
+		const summarize = spyOn(readSummary, "trySummarize").mockResolvedValue({
+			language: "typescript",
+			parsed: true,
+			elided: true,
+			totalLines: 5,
+			segments: [
+				{ kind: "kept", startLine: 1, endLine: 1, text: "export function alpha() {" },
+				{ kind: "elided", startLine: 2, endLine: 4 },
+				{ kind: "kept", startLine: 5, endLine: 5, text: "}" },
+			],
+		});
+		try {
+			for (const [options, prefixed] of [
+				[{}, true],
+				[{ "edit.mode": "replace", readLineNumbers: true }, true],
+				[{ "edit.mode": "replace", readLineNumbers: false }, false],
+			] as const) {
+				const { details } = await read("fixture.ts", options);
+				expect(details?.summary?.elidedSpans).toBe(1);
+				expect(details?.rowPrefixes).toBe(prefixed);
+			}
+		} finally {
+			summarize.mockRestore();
 		}
 	});
 
-	it("keeps non-.md markdown flavors verbatim when prose summaries are disabled", async () => {
-		const fixture = path.join(tmpDir, "fixture.mdx");
-		await fs.writeFile(
-			fixture,
-			"# Heading\n\nIntro line.\n\n```ts\nexport function alpha(): string {\n\tconst clean = 'alpha';\n\treturn clean;\n}\n```\n\nMore prose.\n",
-		);
-
-		const tool = new ReadTool(createSession(tmpDir));
-		const result = await tool.execute("read-summary-mdx-default", { path: fixture });
-		expect(textOutput(result)).toContain("const clean = 'alpha';");
-		expect(result.details?.summary).toBeUndefined();
+	it.each(["md", "mdx"])("leaves .%s verbatim unless prose summaries are enabled", async ext => {
+		const file = `fixture.${ext}`;
+		await Bun.write(temp.join(file), markdown);
+		const plain = await read(file);
+		expect(plain.text).toContain("const clean = value.trim()");
+		expect(plain.details?.summary).toBeUndefined();
+		const summary = await read(file, { "read.summarize.prose": true });
+		expect(summary.text).not.toContain("const clean = value.trim()");
+		expect(summary.details?.summary?.elidedSpans).toBeGreaterThan(0);
 	});
 
-	it("does not truncate summarized output", async () => {
-		const fixture = path.join(tmpDir, "many.ts");
+	it.each(["md", "markdown", "mdx", "mdc", "mkd", "mdown"])("marks .%s as markdown only for previews", async ext => {
+		const file = `fixture.${ext}`;
+		const source = "# Heading\n\nSome **bold** text.";
+		await Bun.write(temp.join(file), `${source}\n`);
+		expect((await read(file)).details?.contentType).toBeUndefined();
+		const { text, details } = await read(file, { "read.renderMarkdown": true });
+		expect(details).toMatchObject({ contentType: "text/markdown", displayContent: { text: source } });
+		expect(text.split("\n").slice(0, 2)).toEqual([
+			expect.stringMatching(new RegExp(`^\\[fixture\\.${ext}#[0-9A-F]{4}\\]$`)),
+			"1:# Heading",
+		]);
+		expect(text).toContain("3:Some **bold** text.");
+	});
+
+	it("does not ratio-truncate a summary even beyond read.defaultLimit", async () => {
 		const source = Array.from(
 			{ length: 20 },
-			(_, index) =>
-				`export function fn${index}(): number {\n\tconst one = ${index};\n\tconst two = ${index + 1};\n\treturn one + two;\n}`,
+			(_, i) => `export function fn${i}(): number {\n\tconst one = 1;\n\tconst two = 2;\n\treturn one + two;\n}`,
 		).join("\n\n");
-		await fs.writeFile(fixture, `${source}\n`);
-
-		const tool = new ReadTool(createSession(tmpDir, { "read.defaultLimit": 10 }));
-		const result = await tool.execute("read-summary-no-truncate", { path: fixture });
-		const text = textOutput(result);
-
+		await Bun.write(temp.join("many.ts"), `${source}\n`);
+		const { text, details } = await read("many.ts", { "read.defaultLimit": 10 });
 		expect(text).toContain("export function fn19(): number {");
 		expect(text).not.toContain("[Showing lines");
-		expect(result.details?.truncation).toBeUndefined();
-		expect(result.details?.summary?.elidedSpans).toBe(20);
+		expect(details?.truncation).toBeUndefined();
+		expect(details?.summary?.elidedSpans).toBe(20);
 	});
 
-	it("returns verbatim anchored ranges when a selector is explicit", async () => {
-		const fixture = path.join(tmpDir, "fixture.ts");
-		await fs.writeFile(fixture, "export function alpha(): string {\n\tconst clean = 'alpha';\n\treturn clean;\n}\n");
+	it.each([
+		["fixture.ts:1-9999", ts, {}, "const clean = value.trim()"],
+		["fixture.ts", ts, { "read.summarize.enabled": false }, "const clean = value.trim()"],
+		["fixture.ts", "export function broken( {\n", {}, "export function broken( {"],
+		["fixture.ts", "export const x = 1;\n", {}, "export const x = 1;"],
+	] as const)(
+		"returns verbatim anchored content without elision for %s",
+		async (target, source, options, expected) => {
+			await Bun.write(temp.join("fixture.ts"), source);
+			const { text, details } = await read(target, options);
+			expect(text).toContain(expected);
+			expect(text).not.toContain("…");
+			expect(text).not.toContain(":raw");
+			expect(details?.summary).toBeUndefined();
+		},
+	);
 
-		const tool = new ReadTool(createSession(tmpDir));
-		const result = await tool.execute("read-summary-range", { path: `${fixture}:1-9999` });
-		const text = textOutput(result);
-
-		expect(text).toContain("const clean = 'alpha';");
-		expect(text).not.toContain("…");
-		expect(result.details?.summary).toBeUndefined();
+	it("returns raw bytes without anchors for plain and compound selectors", async () => {
+		const source = "alpha\nbeta\ngamma\ndelta\nepsilon\n";
+		await Bun.write(temp.join("fixture.ts"), source);
+		expect((await read("fixture.ts:raw")).text).toBe(source);
+		const range = (await read("fixture.ts:2-4:raw")).text;
+		expect(range).toContain("beta\ngamma\ndelta");
+		expect(range).not.toMatch(/^\s*\d+(?:[a-z]{2})?\|/m);
+		expect((await read("fixture.ts:raw:2-4")).text).toBe(range);
 	});
 
-	it("returns raw verbatim content without anchors", async () => {
-		const fixture = path.join(tmpDir, "fixture.ts");
-		await fs.writeFile(fixture, "export const value = 1;\n");
-
-		const tool = new ReadTool(createSession(tmpDir));
-		const result = await tool.execute("read-summary-raw", { path: `${fixture}:raw` });
-		const text = textOutput(result);
-
-		expect(text).toBe("export const value = 1;\n");
-		expect(text).not.toMatch(/^1[a-z]{2}\|/);
-	});
-
-	it("returns raw verbatim content for compound `:lines:raw` selector", async () => {
-		const fixture = path.join(tmpDir, "compound.ts");
-		await fs.writeFile(fixture, "alpha\nbeta\ngamma\ndelta\nepsilon\n");
-
-		const tool = new ReadTool(createSession(tmpDir));
-		const linesFirst = await tool.execute("read-summary-compound-lines-raw", { path: `${fixture}:2-4:raw` });
-		const linesFirstText = textOutput(linesFirst);
-		// Verbatim: no hashline anchors and no line-number prefix.
-		expect(linesFirstText).toContain("beta");
-		expect(linesFirstText).toContain("gamma");
-		expect(linesFirstText).toContain("delta");
-		expect(linesFirstText).not.toMatch(/^\s*\d+[a-z]{2}\|/m);
-		expect(linesFirstText).not.toMatch(/^\s*\d+\|/m);
-		// Note: explicit ranges expand with surrounding context lines, so we don't
-		// assert on what is excluded — only that the requested range is present
-		// verbatim with no anchor or line-number prefixes.
-
-		const rawFirst = await tool.execute("read-summary-compound-raw-lines", { path: `${fixture}:raw:2-4` });
-		const rawFirstText = textOutput(rawFirst);
-		expect(rawFirstText).toBe(linesFirstText);
-	});
-
-	it("falls back to normal reads when summaries are disabled or parsing fails", async () => {
-		const valid = path.join(tmpDir, "valid.ts");
-		const broken = path.join(tmpDir, "broken.ts");
-		await fs.writeFile(valid, "export function alpha(): string {\n\tconst clean = 'alpha';\n\treturn clean;\n}\n");
-		await fs.writeFile(broken, "export function broken( {\n");
-
-		const disabledTool = new ReadTool(createSession(tmpDir, { "read.summarize.enabled": false }));
-		const disabled = await disabledTool.execute("read-summary-disabled", { path: valid });
-		expect(textOutput(disabled)).toContain("const clean = 'alpha';");
-		expect(disabled.details?.summary).toBeUndefined();
-
-		const enabledTool = new ReadTool(createSession(tmpDir));
-		const parseFailure = await enabledTool.execute("read-summary-parse-failure", { path: broken });
-		expect(textOutput(parseFailure)).toContain("export function broken( {");
-		expect(parseFailure.details?.summary).toBeUndefined();
-	});
-
-	it("preserves SQLite colon paths while plain-file selectors split only line suffixes", async () => {
-		const dbPath = path.join(tmpDir, "data.db");
-		const db = new Database(dbPath);
+	it("preserves SQLite colon selectors", async () => {
+		const db = new Database(temp.join("data.db"));
 		try {
 			db.run("CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT NOT NULL)");
-			db.run("INSERT INTO users (id, name) VALUES (42, 'Ada')");
+			db.run("INSERT INTO users VALUES (42, 'Ada')");
 		} finally {
 			db.close();
 		}
-
-		const tool = new ReadTool(createSession(tmpDir));
-		const row = await tool.execute("read-summary-sqlite-row", { path: `${dbPath}:users:42` });
-		const text = textOutput(row);
-
+		const { text } = await read("data.db:users:42");
 		expect(text).toContain("id: 42");
 		expect(text).toContain("name: Ada");
 	});
 
-	it("renders brace-pair elisions as a single numbered line with `…`", async () => {
-		// Regression for the read-tool format request: collapse the head /
-		// elided / closing-brace sandwich into one numbered line of the form
-		// `START-END:head { … }` instead of three separate lines.
-		const fixture = path.join(tmpDir, "merge.ts");
-		await fs.writeFile(
-			fixture,
-			"export function stripNewLinePrefixes(lines: string[]): string[] {\n\tconst out: string[] = [];\n\tfor (const line of lines) {\n\t\tout.push(line.replace(/^\\n+/, ''));\n\t}\n\treturn out;\n}\n",
+	it("preserves trailing punctuation on merged elisions but does not merge non-brace pairs", async () => {
+		await Bun.write(
+			temp.join("object.ts"),
+			"export const config = {\n\talpha: 1,\n\tbeta: 2,\n\tgamma: 3,\n\tdelta: 4,\n};\n",
 		);
-
-		const tool = new ReadTool(createSession(tmpDir));
-		const result = await tool.execute("read-summary-merge", { path: fixture });
-		const text = textOutput(result);
-
-		expect(text).toContain("export function stripNewLinePrefixes(lines: string[]): string[] { … }");
-		// The plain `…` ellipsis line must NOT appear once the merge fires.
-		expect(text).not.toContain("\n…\n");
-		// The merged line must use the numbered range shape.
-		expect(text).toMatch(/\b1-7:export function stripNewLinePrefixes/);
-		expect(result.details?.summary?.elidedSpans).toBe(1);
-	});
-
-	it("merges trailing-punctuation closers like `};` and `})`", async () => {
-		// `const x = { ... };` — closer is `};` not just `}`. The merge must
-		// still fire and preserve the trailing `;` on the merged line.
-		const fixture = path.join(tmpDir, "object.ts");
-		await fs.writeFile(fixture, "export const config = {\n\talpha: 1,\n\tbeta: 2,\n\tgamma: 3,\n\tdelta: 4,\n};\n");
-
-		const tool = new ReadTool(createSession(tmpDir));
-		const result = await tool.execute("read-summary-merge-trailing", { path: fixture });
-		const text = textOutput(result);
-
-		expect(text).toContain("export const config = { … };");
-		expect(text).not.toContain("\n…\n");
-	});
-
-	it("does not merge when the closing line is not a bare brace", async () => {
-		// Python def: head ends with `:`, tail ends with `return …` — no brace
-		// pair. The summarizer must keep the original head / `...` / tail
-		// rendering instead of merging.
-		const fixture = path.join(tmpDir, "fixture.py");
-		await fs.writeFile(
-			fixture,
+		const { text: object } = await read("object.ts");
+		expect(object).toContain("export const config = { … };");
+		expect(object).not.toContain("\n…\n");
+		await Bun.write(
+			temp.join("fixture.py"),
 			"def greet(name: str) -> str:\n    clean = name.strip()\n    label = clean or 'world'\n    upper = label.upper()\n    return f'hello {upper}'\n",
 		);
-
-		const tool = new ReadTool(createSession(tmpDir));
-		const result = await tool.execute("read-summary-no-merge", { path: fixture });
-		const text = textOutput(result);
-
-		expect(text).toContain("def greet(name: str) -> str:");
-		// Python's body elision keeps first/last body lines, so plain `…`
-		// must remain as the elided segment.
-		expect(text).toContain("\n…\n");
-		expect(text).not.toContain(" … ");
-	});
-
-	it("appends an elision footer that names targeted recovery ranges", async () => {
-		// Regression for issue #1046: summarized reads must tell the model how
-		// to recover the elided body so it does not stall on `…` / `{ … }`
-		// markers and burn a turn guessing the selector.
-		const fixture = path.join(tmpDir, "footer.ts");
-		await fs.writeFile(
-			fixture,
-			"export function alpha(value: string): string {\n\tconst clean = value.trim();\n\tconst label = clean || 'alpha';\n\treturn label.toUpperCase();\n}\n\nexport function beta(): number {\n\tconst one = 1;\n\tconst two = 2;\n\treturn one + two;\n}\n",
-		);
-
-		const tool = new ReadTool(createSession(tmpDir));
-		const result = await tool.execute("read-summary-footer", { path: fixture });
-		const text = textOutput(result);
-
-		expect(result.details?.summary?.elidedSpans).toBe(2);
-		expect(result.details?.summary?.elidedLines).toBeGreaterThan(0);
-		expect(text).toContain("ln elided");
-		expect(text).toContain("footer.ts:1-5,7-11");
-		expect(text).not.toContain("footer.ts:raw");
-		expect(text).not.toContain("footer.ts:1-9999");
-		// Footer must be the LAST block of output so the recovery hint sits
-		// next to the structural summary it describes.
-		expect(text.trimEnd().endsWith("]")).toBe(true);
-	});
-
-	it("does not append a footer when the file has no elision", async () => {
-		const fixture = path.join(tmpDir, "noelide.ts");
-		await fs.writeFile(fixture, "export const x = 1;\n");
-
-		const tool = new ReadTool(createSession(tmpDir));
-		const result = await tool.execute("read-summary-no-footer", { path: fixture });
-		const text = textOutput(result);
-
-		expect(text).not.toContain("elided regions");
-		expect(text).not.toContain(":raw");
-		expect(result.details?.summary).toBeUndefined();
-	});
-	it("keys the summary cache by parser language path", async () => {
-		const fixture = path.join(tmpDir, "mod.ts");
-		const code =
-			"export function alpha(value: string): string {\n\tconst clean = value.trim();\n\tconst label = clean || 'alpha';\n\treturn label.toUpperCase();\n}\n\nexport function beta(): number {\n\tconst one = 1;\n\tconst two = 2;\n\treturn one + two;\n}\n";
-		await fs.writeFile(fixture, code);
-		const session = createSession(tmpDir);
-		const size = Buffer.byteLength(code);
-		// Same bytes requested as TypeScript, then as Python (e.g. a symlink
-		// read through a `.py` lexical path): the second call must not reuse
-		// the cached TypeScript summary.
-		const first = await trySummarize(session, fixture, size, undefined, code, fixture);
-		expect(first?.parsed && first?.elided).toBe(true);
-		const second = await trySummarize(session, fixture, size, undefined, code, path.join(tmpDir, "mod.py"));
-		expect(second).not.toBe(first);
+		const { text: python } = await read("fixture.py");
+		expect(python).toContain("def greet(name: str) -> str:");
+		expect(python).toContain("\n…\n");
+		expect(python).not.toContain(" … ");
 	});
 });

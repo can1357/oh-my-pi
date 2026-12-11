@@ -5,20 +5,24 @@
  * untracked file, each binary file — is one independent judgment for the
  * `judge` role (TypeSafe jev when credentialed), scored against the full list
  * of changed paths for contrast and fanned out as a single concurrency-capped
- * wave. Accepted hunks are staged via `git apply --cached`; accepted untracked
- * and binary files are staged whole.
+ * wave. A verification pick can reject them all; then, since a unit judged
+ * alone shows no dependency, each rejected unit sharing names with accepted
+ * ones is asked whether they need it ({@link needQuestions}). Accepted
+ * untracked files are staged whole, then accepted hunks and tracked binaries
+ * via one `git apply --cached`.
  */
 import * as path from "node:path";
-import type { ChoiceQuestion, ScoreQuestion } from "@oh-my-pi/pi-ai";
+import { judgeQuestions } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import type { VcsHunkSelection } from "@oh-my-pi/pi-natives";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
-import { isEnoent, logger } from "@oh-my-pi/pi-utils";
+import { isEnoent, logger, toError } from "@oh-my-pi/pi-utils";
 import { parseFileDiffs, parseFileHunks } from "../../commit/git/diff";
 import { openStandaloneJudge } from "../../judgment/standalone";
+import questionFile from "../../prompts/judge/git-stage.json" with { type: "json" };
 import { mapWithConcurrencyLimitAllSettled } from "../../task/parallel";
-import type { ChangedFile } from "@oh-my-pi/pi-tui/apps/git/state";
-import type { AiStageOutcome } from "@oh-my-pi/pi-tui/apps/git/git-tui";
+import type { ChangedFile } from "./model/state";
+import type { AiStageOutcome } from "./model/git-tui";
 
 /** Judgments in flight at once; System One requests are stateless, so the tree is classified as one wave. */
 const CONCURRENCY = 64;
@@ -33,23 +37,16 @@ const UNIT_CHARS = 2400;
 const STAGE_THRESHOLD = 0.6;
 
 /**
+ * `belongs` scores one unit; `pick` verifies the strongest candidates.
+ *
  * Each unit is judged with the whole changed-path list as contrast. Without
  * it, an isolated yes/no lets anything sharing vocabulary with the instruction
  * drift to 0.55–0.8 (measured on a 278-hunk tree: 105 accepted for a
  * 23-hunk feature); with the tree and an explicit "tangential" level, the same
  * tree yields zero false positives and 16 of the feature's hunks.
  */
-const UNIT_QUESTION: ScoreQuestion = {
-	type: "score",
-	instructions:
-		"The user is staging a git commit out of a working tree with many unrelated changes and described which changes they want. `all_changed_files` lists every changed path for contrast; the state then shows one unit of change: its `path`, its `kind` (`hunk`: the added + and removed − lines of one hunk of a modified file; `deleted file`: the head of the removed − lines of a file being deleted; `new file`: the head of an untracked file; `binary`: path only), and `change`. How much does this unit belong to what the user described?",
-	criteria: [
-		"Unrelated: different work that happens to be in the same tree.",
-		"Tangential: same file, area, or vocabulary, but the user's words do not actually describe this particular change.",
-		"Part of it: the user's words describe this particular change (its content, its kind of edit, or this file by name).",
-	],
-};
-/** Index of the "part of it" level in {@link UNIT_QUESTION}. */
+const QUESTIONS = judgeQuestions(questionFile);
+/** Index of the "part of it" level in the `belongs` question. */
 const PART_OF_IT = "2";
 
 /** Highest-scoring accepted units shown together in the verification pick. */
@@ -66,10 +63,13 @@ const VERIFY_CHARS = 600;
 const NONE_THRESHOLD = 0.5;
 /** Choice key for "the instruction describes none of the candidates". */
 const NONE = "none";
-const VERIFY_INSTRUCTIONS =
-	"The user is staging a git commit and described which changes they want. `candidates` are the changed units in the tree that scored highest for that description, each with its path, kind, and changed lines. Which candidate is most clearly the change the user described — or is none of them actually it?";
-const VERIFY_NONE_CRITERION =
-	"None of the candidates is the change the user described; they only share an area or vocabulary with it.";
+/**
+ * Probability that the accepted units need a rejected one (`needs`) at or
+ * above which it is staged with them. On a 62-unit tree (a shell builtin, its
+ * follow-ups, and unrelated UI work) the imports and callers a signature change
+ * needed scored 0.61–0.87 and the unrelated units sharing names ≤ 0.17.
+ */
+const NEEDED_THRESHOLD = 0.5;
 
 /** Options for {@link aiStage}. */
 export interface AiStageOptions {
@@ -150,12 +150,10 @@ export async function aiStage(options: AiStageOptions): Promise<AiStageOutcome> 
 		const totalHunks = units.reduce((count, unit) => count + (unit.hunk === undefined ? 0 : 1), 0);
 		const allChangedFiles = [...filePaths];
 
-		let settled = 0;
-		onProgress?.(`Judging 0/${units.length} changes…`);
-		const { results, aborted } = await mapWithConcurrencyLimitAllSettled(
+		const scores = await judgeWave(
 			units,
-			CONCURRENCY,
-			async (unit, _index, workerSignal) => {
+			settled => `Judging ${settled}/${units.length} changes…`,
+			async (unit, workerSignal) => {
 				const { answers } = await judge.judge(
 					{
 						state: {
@@ -165,17 +163,14 @@ export async function aiStage(options: AiStageOptions): Promise<AiStageOutcome> 
 							kind: unit.kind,
 							...(unit.change === undefined ? {} : { change: unit.change }),
 						},
-						questions: { belongs: UNIT_QUESTION },
+						questions: { belongs: QUESTIONS.belongs },
 					},
 					{ signal: workerSignal },
 				);
-				onProgress?.(`Judging ${++settled}/${units.length} changes…`);
 				return answers.belongs.probabilities[PART_OF_IT];
 			},
-			signal,
+			{ signal, onProgress },
 		);
-		if (aborted) throw signal?.reason instanceof Error ? signal.reason : new AIError.AbortError("staging aborted");
-		const scores = verdicts(results);
 		const accepted = scores.map(score => score >= STAGE_THRESHOLD);
 
 		// Per-unit scores rank well but have no null hypothesis: when the
@@ -189,7 +184,7 @@ export async function aiStage(options: AiStageOptions): Promise<AiStageOutcome> 
 			.slice(0, VERIFY_CANDIDATES);
 		if (ranked.length > 0) {
 			onProgress?.("Verifying…");
-			const criteria: Record<string, string | null> = { [NONE]: VERIFY_NONE_CRITERION };
+			const criteria: Record<string, string | null> = { ...QUESTIONS.pick.criteria };
 			const candidates = ranked.map(({ unit }, index) => {
 				criteria[`c${index}`] = null;
 				return {
@@ -199,9 +194,8 @@ export async function aiStage(options: AiStageOptions): Promise<AiStageOutcome> 
 					...(unit.change === undefined ? {} : { change: bound(unit.change, VERIFY_CHARS) }),
 				};
 			});
-			const question: ChoiceQuestion = { type: "choice", instructions: VERIFY_INSTRUCTIONS, criteria };
 			const { answers } = await judge.judge(
-				{ state: { instruction, candidates }, questions: { pick: question } },
+				{ state: { instruction, candidates }, questions: { pick: { ...QUESTIONS.pick, criteria } } },
 				{ signal },
 			);
 			if (answers.pick.probabilities[NONE] >= NONE_THRESHOLD) {
@@ -213,6 +207,40 @@ export async function aiStage(options: AiStageOptions): Promise<AiStageOutcome> 
 				accepted.fill(false);
 			}
 		}
+
+		const questions = needQuestions(
+			units.map(unit => unit.change),
+			accepted,
+		);
+		const needed = await judgeWave(
+			questions,
+			settled => `Checking ${settled}/${questions.length} related changes…`,
+			async ({ index, context }, workerSignal) => {
+				const unit = units[index];
+				const staged = context.map(other => ({
+					path: units[other].path,
+					change: bound(units[other].change ?? "", VERIFY_CHARS),
+				}));
+				const { answers } = await judge.judge(
+					{
+						state: {
+							instruction,
+							staged,
+							path: unit.path,
+							kind: unit.kind,
+							...(unit.change === undefined ? {} : { change: unit.change }),
+						},
+						questions: { needs: QUESTIONS.needs },
+					},
+					{ signal: workerSignal },
+				);
+				return answers.needs.noul;
+			},
+			{ signal, onProgress },
+		);
+		needed.forEach((probability, at) => {
+			if (probability >= NEEDED_THRESHOLD) accepted[questions[at].index] = true;
+		});
 
 		const indicesByPath = new Map<string, number[]>();
 		const binaryAccepted: string[] = [];
@@ -244,8 +272,10 @@ export async function aiStage(options: AiStageOptions): Promise<AiStageOutcome> 
 			})),
 		];
 		if (selections.length > 0 || untrackedAccepted.length > 0) onProgress?.("Staging…");
-		if (selections.length > 0) await repo.stageHunks(selections, rawDiff || null, signal);
+		// Each call writes the index once, waiting out another git process's
+		// brief lock; new files go first so a failure there stages nothing.
 		if (untrackedAccepted.length > 0) await repo.stageFiles(untrackedAccepted, signal);
+		if (selections.length > 0) await repo.stageHunks(selections, rawDiff || null, signal);
 
 		return {
 			matchedFiles: matchedPaths.size,
@@ -257,6 +287,81 @@ export async function aiStage(options: AiStageOptions): Promise<AiStageOutcome> 
 	} finally {
 		close();
 	}
+}
+
+/**
+ * Judge `items` at most {@link CONCURRENCY} at a time, reporting
+ * `progress(settled)` as answers arrive; settled per {@link verdicts}.
+ * @throws when the run is aborted or every judgment errors.
+ */
+async function judgeWave<T>(
+	items: T[],
+	progress: (settled: number) => string,
+	ask: (item: T, signal: AbortSignal) => Promise<number>,
+	options: Pick<AiStageOptions, "signal" | "onProgress">,
+): Promise<number[]> {
+	const { signal, onProgress } = options;
+	let settled = 0;
+	if (items.length > 0) onProgress?.(progress(0));
+	const { results, aborted } = await mapWithConcurrencyLimitAllSettled(
+		items,
+		CONCURRENCY,
+		async (item, _index, workerSignal) => {
+			const score = await ask(item, workerSignal);
+			onProgress?.(progress(++settled));
+			return score;
+		},
+		signal,
+	);
+	if (aborted) throw signal?.reason instanceof Error ? signal.reason : new AIError.AbortError("staging aborted");
+	return verdicts(results);
+}
+
+/** A rejected unit the "needed" wave asks about, and the accepted units it may complete. */
+export interface NeedQuestion {
+	/** The rejected unit. */
+	index: number;
+	/** Accepted units shown as what may need it, in unit order. */
+	context: number[];
+}
+
+/**
+ * The "needed" wave's questions over units with `changes` (`undefined` for
+ * binaries), in unit order: each rejected unit with text that shares a name
+ * with an accepted one, with up to {@link VERIFY_CANDIDATES} accepted units
+ * sharing the most with it. A name counts by its rarity across the units, so
+ * one every unit holds counts nothing.
+ */
+export function needQuestions(changes: readonly (string | undefined)[], accepted: readonly boolean[]): NeedQuestion[] {
+	const unitNames = changes.map(change => names(change ?? ""));
+	const holders = new Map<string, number>();
+	for (const set of unitNames) for (const name of set) holders.set(name, (holders.get(name) ?? 0) + 1);
+	const rarity = (name: string): number => Math.log(changes.length / (holders.get(name) ?? changes.length));
+	const staged = unitNames.flatMap((set, index) => (accepted[index] && set.size > 0 ? [index] : []));
+	const questions: NeedQuestion[] = [];
+	unitNames.forEach((set, index) => {
+		if (accepted[index] || set.size === 0) return;
+		const near: { other: number; shared: number }[] = [];
+		for (const other of staged) {
+			let shared = 0;
+			for (const name of set) if (unitNames[other].has(name)) shared += rarity(name);
+			if (shared > 0) near.push({ other, shared });
+		}
+		if (near.length === 0) return;
+		near.sort((a, b) => b.shared - a.shared);
+		const context = near.slice(0, VERIFY_CANDIDATES).map(({ other }) => other);
+		questions.push({ index, context: context.sort((a, b) => a - b) });
+	});
+	return questions;
+}
+
+/** The names (identifier-like words) in `text`. */
+function names(text: string): Set<string> {
+	const found = new Set<string>();
+	for (const word of text.split(/[^\p{L}\p{N}_]+/u)) {
+		if (word.length > 1 && !/^\d/.test(word)) found.add(word);
+	}
+	return found;
 }
 
 /**
@@ -279,7 +384,7 @@ function verdicts(results: readonly (PromiseSettledResult<number> | undefined)[]
 		return 0;
 	});
 	if (results.length > 0 && failures === results.length) {
-		throw firstError instanceof Error ? firstError : new Error(String(firstError));
+		throw toError(firstError);
 	}
 	return out;
 }

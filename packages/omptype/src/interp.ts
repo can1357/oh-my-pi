@@ -46,6 +46,49 @@ function fail(path: PropertyKey[], expected: string, data: unknown): OmpErrors {
 	return new OmpErrors(storedPath, expected, data);
 }
 
+/**
+ * Visits `value` at `key` (pushed onto `path`): a failure merges into `errors`, a pass is stored
+ * at `target[key]` when morphing. Returns the merged errors.
+ */
+function visitInto<K extends PropertyKey>(
+	errors: OmpErrors | undefined,
+	ir: IR,
+	value: unknown,
+	key: K,
+	path: PropertyKey[],
+	target: { [P in K]?: unknown } | undefined,
+): OmpErrors | undefined {
+	path.push(key);
+	const result = visit(ir, value, path);
+	path.pop();
+	return collectVisit(errors, result, key, target);
+}
+
+function collectVisit<K extends PropertyKey>(
+	errors: OmpErrors | undefined,
+	result: unknown,
+	key: K,
+	target: { [P in K]?: unknown } | undefined,
+): OmpErrors | undefined {
+	if (result instanceof OmpErrors) return errors ? errors.append(result) : result;
+	if (target) target[key] = result;
+	return errors;
+}
+
+/** Merges a failure at `key` (pushed onto `path`) into `errors`. */
+function failInto(
+	errors: OmpErrors | undefined,
+	path: PropertyKey[],
+	key: PropertyKey,
+	expected: string,
+	data: unknown,
+): OmpErrors {
+	path.push(key);
+	const error = fail(path, expected, data);
+	path.pop();
+	return errors ? errors.append(error) : error;
+}
+
 /** Pure predicate used for union-member scanning (no morphs, no errors). */
 function checks(ir: IR, v: unknown): boolean {
 	// Cycle guards are only needed when the subtree can revisit nodes through
@@ -182,6 +225,7 @@ function checkNode(ir: IR, v: unknown): boolean {
 			return v instanceof ir.ctor;
 		case "refine":
 			if (!checks(ir.base, v)) return false;
+			if (ir.check !== undefined) return ir.check(v);
 			try {
 				return ir.pred(v) === true;
 			} catch {
@@ -296,16 +340,9 @@ function visitNode(ir: IR, v: unknown, path: PropertyKey[]): unknown {
 			// oxlint-disable-next-line unicorn/no-new-array -- length preallocation
 			const out = morph ? new Array<unknown>(v.length) : v;
 			let errors: OmpErrors | undefined;
+			const target = morph ? out : undefined;
 			for (let index = 0; index < v.length; index++) {
-				path.push(index);
-				const element = visit(ir.el, v[index], path);
-				path.pop();
-				if (element instanceof OmpErrors) {
-					if (errors) errors.append(element);
-					else errors = element;
-				} else if (morph) {
-					out[index] = element;
-				}
+				errors = visitInto(errors, ir.el, v[index], index, path, target);
 			}
 			return errors ?? out;
 		}
@@ -322,67 +359,32 @@ function visitNode(ir: IR, v: unknown, path: PropertyKey[]): unknown {
 			const prefixCount = Math.min(ir.prefix.length, postfixStart);
 			const morph = hasMorph(ir);
 			const output = morph ? [...v] : v;
+			const target = morph ? output : undefined;
 			let errors: OmpErrors | undefined;
 			for (let index = 0; index < prefixCount; index++) {
-				path.push(index);
-				const item = visit(ir.prefix[index].val, v[index], path);
-				path.pop();
-				if (item instanceof OmpErrors) {
-					if (errors) errors.append(item);
-					else errors = item;
-				} else if (morph) {
-					output[index] = item;
-				}
+				errors = visitInto(errors, ir.prefix[index].val, v[index], index, path, target);
 			}
 			for (let index = prefixCount; index < ir.prefix.length; index++) {
 				const item = ir.prefix[index];
 				if (item.hasDefault && morph) {
 					const payload = item.def;
 					if (item.defFactory && typeof payload === "function") {
-						path.push(index);
-						const resolved = visit(item.val, payload(), path);
-						path.pop();
-						if (resolved instanceof OmpErrors) {
-							if (errors) errors.append(resolved);
-							else errors = resolved;
-						} else {
-							output[index] = resolved;
-						}
+						errors = visitInto(errors, item.val, payload(), index, path, output);
 					} else {
 						output[index] = materializeDefault(payload);
 					}
 				} else if (!item.opt) {
-					path.push(index);
-					const error = fail(path, expectedOf(item.val), MISSING);
-					path.pop();
-					if (errors) errors.append(error);
-					else errors = error;
+					errors = failInto(errors, path, index, expectedOf(item.val), MISSING);
 				}
 			}
 			if (ir.variadic !== undefined) {
 				for (let index = prefixCount; index < postfixStart; index++) {
-					path.push(index);
-					const item = visit(ir.variadic, v[index], path);
-					path.pop();
-					if (item instanceof OmpErrors) {
-						if (errors) errors.append(item);
-						else errors = item;
-					} else if (morph) {
-						output[index] = item;
-					}
+					errors = visitInto(errors, ir.variadic, v[index], index, path, target);
 				}
 			}
 			for (let index = 0; index < ir.postfix.length; index++) {
 				const inputIndex = postfixStart + index;
-				path.push(inputIndex);
-				const item = visit(ir.postfix[index], v[inputIndex], path);
-				path.pop();
-				if (item instanceof OmpErrors) {
-					if (errors) errors.append(item);
-					else errors = item;
-				} else if (morph) {
-					output[inputIndex] = item;
-				}
+				errors = visitInto(errors, ir.postfix[index], v[inputIndex], inputIndex, path, target);
 			}
 			return errors ?? output;
 		}
@@ -410,93 +412,47 @@ function visitNode(ir: IR, v: unknown, path: PropertyKey[]): unknown {
 						const payload = p.def;
 						if (p.defFactory && typeof payload === "function") {
 							path.push(p.key);
-							const resolved = visit(p.val, payload(), path);
+							const result = visit(p.val, payload(), path);
 							path.pop();
-							if (resolved instanceof OmpErrors) {
-								if (errors) errors.append(resolved);
-								else errors = resolved;
-							} else {
-								out[p.key] = resolved;
-							}
+							errors = collectVisit(errors, result, p.key, out);
 						} else {
 							out[p.key] = materializeDefault(payload);
 						}
 						continue;
 					}
 					if (p.opt || p.hasDefault) continue;
-					path.push(p.key);
-					const error = fail(path, expectedOf(p.val), MISSING);
-					path.pop();
-					if (errors) errors.append(error);
-					else errors = error;
+					errors = failInto(errors, path, p.key, expectedOf(p.val), MISSING);
 					continue;
 				}
 				path.push(p.key);
 				const result = visit(p.val, rec[p.key], path);
 				path.pop();
-				if (result instanceof OmpErrors) {
-					if (errors) errors.append(result);
-					else errors = result;
-				} else if (out) {
-					out[p.key] = result;
-				}
+				errors = collectVisit(errors, result, p.key, out);
 			}
 			for (const key in rec) {
 				if (!own.call(rec, key)) continue;
 				let indexed = false;
 				if (ir.index !== undefined) {
 					indexed = true;
-					path.push(key);
-					const result = visit(ir.index, rec[key], path);
-					path.pop();
-					if (result instanceof OmpErrors) {
-						if (errors) errors.append(result);
-						else errors = result;
-					} else if (out) {
-						out[key] = result;
-					}
+					errors = visitInto(errors, ir.index, rec[key], key, path, out);
 				}
 				if (ir.patternIndexes !== undefined) {
 					for (const pattern of ir.patternIndexes) {
 						if (!checks(pattern.key, key)) continue;
 						indexed = true;
-						path.push(key);
-						const result = visit(pattern.val, rec[key], path);
-						path.pop();
-						if (result instanceof OmpErrors) {
-							if (errors) errors.append(result);
-							else errors = result;
-						} else if (out) {
-							out[key] = result;
-						}
+						errors = visitInto(errors, pattern.val, rec[key], key, path, out);
 					}
 				}
 				if (ir.extras === "reject" && !indexed && !ir.props.some(prop => prop.key === key)) {
-					path.push(key);
-					const error = fail(path, "removed", rec[key]);
-					path.pop();
-					if (errors) errors.append(error);
-					else errors = error;
+					errors = failInto(errors, path, key, "removed", rec[key]);
 				}
 			}
 			for (const key of Object.getOwnPropertySymbols(rec)) {
 				if (!Object.prototype.propertyIsEnumerable.call(rec, key)) continue;
 				if (ir.symbolIndex !== undefined) {
-					path.push(key);
-					const result = visit(ir.symbolIndex, rec[key], path);
-					path.pop();
-					if (result instanceof OmpErrors) {
-						if (errors) errors.append(result);
-						else errors = result;
-					} else if (out) {
-						out[key] = result;
-					}
+					errors = visitInto(errors, ir.symbolIndex, rec[key], key, path, out);
 				} else if (ir.extras === "reject" && !ir.props.some(prop => prop.key === key)) {
-					path.push(key);
-					const error = fail(path, "removed", rec[key]);
-					path.pop();
-					if (errors) errors.append(error);
-					else errors = error;
+					errors = failInto(errors, path, key, "removed", rec[key]);
 				}
 			}
 			return errors ?? out ?? v;

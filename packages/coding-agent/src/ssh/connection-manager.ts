@@ -11,6 +11,11 @@ export interface SSHConnectionTarget {
 	port?: number;
 	keyPath?: string;
 	compat?: boolean;
+	/**
+	 * `false` (`ssh.multiplexing` off): pass no ControlMaster/ControlPath/ControlPersist
+	 * options, start no master, and let ssh_config apply unmodified (#17532).
+	 */
+	multiplexing?: boolean;
 }
 
 export type SSHHostOs = "windows" | "linux" | "macos" | "unknown";
@@ -184,11 +189,20 @@ async function validateKeyPermissions(keyPath?: string, platform: SshPlatform = 
 	}
 }
 
-function buildCommonArgs(host: SSHConnectionTarget, options?: SSHArgsOptions): string[] {
+/**
+ * Who owns the ControlPath socket for a host: omp's private control directory,
+ * the user's ssh_config, or nobody — no multiplexing because the platform lacks
+ * ControlMaster or the target opted out (see {@link resolveControlPathOwner}).
+ */
+type ControlPathOwner = "omp" | "config" | "none";
+
+function buildCommonArgs(host: SSHConnectionTarget, owner: ControlPathOwner, options?: SSHArgsOptions): string[] {
 	const args = options?.allowStdin ? [] : ["-n"];
 
-	if (supportsSshControlMaster(options?.platform)) {
-		args.push("-o", "ControlMaster=auto", "-o", `ControlPath=${CONTROL_PATH}`, "-o", "ControlPersist=3600");
+	if (owner !== "none") {
+		args.push("-o", "ControlMaster=auto");
+		// A config-owned socket keeps the user's ControlPath and ControlPersist.
+		if (owner === "omp") args.push("-o", `ControlPath=${CONTROL_PATH}`, "-o", "ControlPersist=3600");
 	}
 
 	args.push("-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=accept-new");
@@ -254,6 +268,54 @@ export const _sshHelpersForTests = { runSshSync, runSshCaptureSync };
 function ensureSshBinary(): void {
 	if (!$which("ssh")) {
 		throw new Error("ssh binary not found on PATH");
+	}
+}
+
+/** Per `user@host:port`: pending or settled {@link resolveControlPathOwner} lookup. */
+const controlPathOwners = new Map<string, Promise<ControlPathOwner>>();
+
+/**
+ * Decide whose ControlPath socket `host` uses.
+ *
+ * When the user's ssh_config resolves a `ControlPath` (`ssh -G` reports one
+ * other than `none`), omp defers to it instead of injecting its own, so a
+ * master the user already authenticated — e.g. interactively on an MFA host
+ * that `BatchMode=yes` can never reach — serves omp too (#15974). Cached per
+ * destination for the process lifetime; a failed lookup keeps omp's socket.
+ * Without ControlMaster support or with `host.multiplexing === false` nobody
+ * owns a socket and commands run unmultiplexed.
+ *
+ * Throws when the username or host would be parsed as an ssh option.
+ */
+function resolveControlPathOwner(host: SSHConnectionTarget, platform?: SshPlatform): Promise<ControlPathOwner> {
+	if (host.multiplexing === false || !supportsSshControlMaster(platform)) return Promise.resolve("none");
+	const target = buildSshTarget(host.username, host.host);
+	const key = `${target}:${host.port ?? ""}`;
+	let owner = controlPathOwners.get(key);
+	if (!owner) {
+		owner = lookupControlPathOwner(target, host.port);
+		controlPathOwners.set(key, owner);
+	}
+	return owner;
+}
+
+async function lookupControlPathOwner(target: string, port?: number): Promise<ControlPathOwner> {
+	const args = port ? ["-G", "-p", String(port), target] : ["-G", target];
+	try {
+		const { exitCode, stdout, stderr } = await runSshCaptureSync(args);
+		if (exitCode !== 0) {
+			logger.debug("ssh -G failed; using omp ControlPath", { target, error: stderr });
+			return "omp";
+		}
+		for (const line of stdout.split("\n")) {
+			if (!line.startsWith("controlpath ")) continue;
+			const value = line.slice("controlpath ".length).trim();
+			return value && value !== "none" ? "config" : "omp";
+		}
+		return "omp";
+	} catch (err) {
+		logger.debug("ssh -G failed; using omp ControlPath", { target, error: String(err) });
+		return "omp";
 	}
 }
 
@@ -359,33 +421,26 @@ function shouldRefreshHostInfo(host: SSHConnectionTarget, info: SSHHostInfo): bo
 	return false;
 }
 
-async function loadHostInfoFromDisk(host: SSHConnectionTarget): Promise<SSHHostInfo | undefined> {
-	const path = getHostInfoPath(host.name);
-	try {
-		const raw = await fs.promises.readFile(path, "utf-8");
-		const parsed = parseHostInfo(JSON.parse(raw));
-		if (!parsed) return undefined;
-		const resolved = applyCompatOverride(host, parsed);
-		hostInfoCache.set(host.name, resolved);
-		return resolved;
-	} catch (err) {
-		if (isEnoent(err)) return undefined;
-		logger.warn("Failed to load SSH host info", { host: host.name, error: String(err) });
-		return undefined;
-	}
+/** Parse persisted host-info JSON, apply `host`'s compat override, and cache it; undefined when it is not host info. */
+function cachePersistedHostInfo(host: SSHConnectionTarget, raw: string): SSHHostInfo | undefined {
+	const parsed = parseHostInfo(JSON.parse(raw));
+	if (!parsed) return undefined;
+	const resolved = applyCompatOverride(host, parsed);
+	hostInfoCache.set(host.name, resolved);
+	return resolved;
 }
 
-async function loadHostInfoFromDiskByName(hostName: string): Promise<SSHHostInfo | undefined> {
-	const path = getHostInfoPath(hostName);
+/** Treat a failed host-info cache read as a miss: silent for a missing file, logged otherwise. */
+function hostInfoLoadFailed(hostName: string, err: unknown): undefined {
+	if (!isEnoent(err)) logger.warn("Failed to load SSH host info", { host: hostName, error: String(err) });
+	return undefined;
+}
+
+async function loadHostInfoFromDisk(host: SSHConnectionTarget): Promise<SSHHostInfo | undefined> {
 	try {
-		const raw = await fs.promises.readFile(path, "utf-8");
-		const parsed = parseHostInfo(JSON.parse(raw));
-		if (!parsed) return undefined;
-		return parsed;
+		return cachePersistedHostInfo(host, await fs.promises.readFile(getHostInfoPath(host.name), "utf-8"));
 	} catch (err) {
-		if (isEnoent(err)) return undefined;
-		logger.warn("Failed to load SSH host info", { host: hostName, error: String(err) });
-		return undefined;
+		return hostInfoLoadFailed(host.name, err);
 	}
 }
 
@@ -585,49 +640,6 @@ async function probeHostInfo(host: SSHConnectionTarget): Promise<SSHHostInfo> {
 	return info;
 }
 
-export async function getHostInfo(hostName: string): Promise<SSHHostInfo | undefined> {
-	const cached = hostInfoCache.get(hostName);
-	if (cached) return cached;
-	return loadHostInfoFromDiskByName(hostName);
-}
-
-export async function getHostInfoForHost(host: SSHConnectionTarget): Promise<SSHHostInfo | undefined> {
-	const cached = hostInfoCache.get(host.name);
-	if (cached) {
-		const resolved = applyCompatOverride(host, cached);
-		if (resolved !== cached) hostInfoCache.set(host.name, resolved);
-		return resolved;
-	}
-	return await loadHostInfoFromDisk(host);
-}
-
-/**
- * Synchronous, probe-free host info lookup for startup paths.
- *
- * Checks the in-memory cache, then falls back to a synchronous read of the
- * persisted host-info cache file. Never opens a connection or probes the
- * remote host — callers get `undefined` when nothing is cached yet.
- */
-export function getCachedHostInfoSync(host: SSHConnectionTarget): SSHHostInfo | undefined {
-	const cached = hostInfoCache.get(host.name);
-	if (cached) {
-		const resolved = applyCompatOverride(host, cached);
-		if (resolved !== cached) hostInfoCache.set(host.name, resolved);
-		return resolved;
-	}
-	try {
-		const parsed = parseHostInfo(JSON.parse(fs.readFileSync(getHostInfoPath(host.name), "utf-8")));
-		if (!parsed) return undefined;
-		const resolved = applyCompatOverride(host, parsed);
-		hostInfoCache.set(host.name, resolved);
-		return resolved;
-	} catch (err) {
-		if (isEnoent(err)) return undefined;
-		logger.warn("Failed to load SSH host info", { host: host.name, error: String(err) });
-		return undefined;
-	}
-}
-
 export async function ensureHostInfo(host: SSHConnectionTarget): Promise<SSHHostInfo> {
 	const cached = hostInfoCache.get(host.name);
 	if (cached) {
@@ -649,7 +661,9 @@ export async function buildRemoteCommand(
 	options?: SSHArgsOptions,
 ): Promise<string[]> {
 	await validateKeyPermissions(host.keyPath, options?.platform);
-	return [...buildCommonArgs(host, options), buildSshTarget(host.username, host.host), command];
+	const target = buildSshTarget(host.username, host.host);
+	const owner = await resolveControlPathOwner(host, options?.platform);
+	return [...buildCommonArgs(host, owner, options), target, command];
 }
 
 let registered = false;
@@ -668,7 +682,7 @@ const verifiedConnections = new Map<string, { at: number; fingerprint: string }>
 
 export async function ensureConnection(host: SSHConnectionTarget): Promise<void> {
 	const key = host.name;
-	const fingerprint = `${host.username ?? ""}@${host.host}:${host.port ?? ""}\0${host.keyPath ?? ""}`;
+	const fingerprint = `${host.username ?? ""}@${host.host}:${host.port ?? ""}\0${host.keyPath ?? ""}\0${host.multiplexing !== false}`;
 	const verified = verifiedConnections.get(key);
 	if (
 		verified &&
@@ -679,7 +693,7 @@ export async function ensureConnection(host: SSHConnectionTarget): Promise<void>
 	) {
 		// The socket directory can be replaced after verification; never hand
 		// OpenSSH an untrusted ControlPath.
-		ensureSshControlDir();
+		if (host.multiplexing !== false) ensureSshControlDir();
 		return;
 	}
 	const pending = pendingConnections.get(key);
@@ -690,7 +704,7 @@ export async function ensureConnection(host: SSHConnectionTarget): Promise<void>
 
 	const promise = (async () => {
 		ensureSshBinary();
-		ensureSshControlDir();
+		if (host.multiplexing !== false) ensureSshControlDir();
 		await validateKeyPermissions(host.keyPath);
 
 		if (!registered) {
@@ -701,7 +715,11 @@ export async function ensureConnection(host: SSHConnectionTarget): Promise<void>
 		}
 
 		const target = buildSshTarget(host.username, host.host);
-		if (!supportsSshControlMaster()) {
+		const owner = await resolveControlPathOwner(host);
+		if (owner === "none") {
+			// Multiplexing turned off mid-session: stop the master omp started for the previous target.
+			const previous = activeHosts.get(key);
+			if (previous && previous.multiplexing !== false) await closeConnectionInternal(previous);
 			activeHosts.set(key, host);
 			if (!hostInfoCache.has(key) && !(await loadHostInfoFromDisk(host))) {
 				await probeHostInfo(host);
@@ -709,8 +727,11 @@ export async function ensureConnection(host: SSHConnectionTarget): Promise<void>
 			return;
 		}
 
-		const check = await runSshSync(["-O", "check", ...buildCommonArgs(host), target]);
-		if (check.exitCode === 0) {
+		const commonArgs = buildCommonArgs(host, owner);
+		const check = await runSshSync(["-O", "check", ...commonArgs, target]);
+		if (check.exitCode === 0 || owner === "config") {
+			// Only omp-owned sockets need an explicit master. Configured sockets
+			// use ssh_config's normal connection and ControlPersist policy.
 			activeHosts.set(key, host);
 			if (!hostInfoCache.has(key) && !(await loadHostInfoFromDisk(host))) {
 				await probeHostInfo(host);
@@ -718,7 +739,7 @@ export async function ensureConnection(host: SSHConnectionTarget): Promise<void>
 			return;
 		}
 
-		const start = await runSshSync(["-M", "-N", "-f", ...buildCommonArgs(host), target]);
+		const start = await runSshSync(["-M", "-N", "-f", ...commonArgs, target]);
 		if (start.exitCode !== 0) {
 			const detail = start.stderr ? `: ${start.stderr}` : "";
 			throw new Error(`Failed to start SSH master for ${target}${detail}`);
@@ -758,9 +779,13 @@ export async function invalidateHostMetadata(hostNames: Iterable<string>): Promi
 }
 
 async function closeConnectionInternal(host: SSHConnectionTarget): Promise<void> {
-	if (!supportsSshControlMaster()) return;
+	const owner = await resolveControlPathOwner(host);
+	// Configured sockets may have been replaced by a user's master since the
+	// last check. Never stop a socket that omp doesn't own.
+	if (owner !== "omp") return;
 	const target = buildSshTarget(host.username, host.host);
-	await runSshSync(["-O", "exit", ...buildCommonArgs(host), target]);
+	// Other omp processes may still have active channels on this master
+	await runSshSync(["-O", "stop", ...buildCommonArgs(host, owner), target]);
 }
 
 export async function closeConnection(hostName: string): Promise<void> {
@@ -777,8 +802,4 @@ export async function closeAllConnections(): Promise<void> {
 
 export function getControlPathTemplate(): string {
 	return CONTROL_PATH;
-}
-
-export function getControlDir(): string {
-	return CONTROL_DIR;
 }

@@ -2,7 +2,7 @@ import { CLINEPASS_API_BASE_URL, clinePassClientHeaders } from "@oh-my-pi/pi-cat
 import { ProviderHttpError } from "../error";
 import type { UsageFetchContext, UsageFetchParams, UsageLimit, UsageProvider, UsageReport } from "../usage";
 import { isRecord } from "../utils";
-import { usageStatus } from "./shared";
+import { throwOnUsageAuthFailure, usageStatus } from "./shared";
 
 const PROVIDER = "cline-pass";
 const DEFAULT_BASE_URL = CLINEPASS_API_BASE_URL;
@@ -108,11 +108,12 @@ async function fetchClinePassUsage(params: UsageFetchParams, ctx: UsageFetchCont
 	try {
 		const response = await ctx.fetch(usageUrl, { headers, signal: params.signal });
 		if (!response.ok) {
-			if (response.status === 401 || response.status === 403) {
-				throw new ProviderHttpError(
-					`ClinePass usage endpoint returned ${response.status} ${response.statusText}`.trim(),
-					response.status,
-				);
+			throwOnUsageAuthFailure(response, "ClinePass");
+			// An account that never subscribed to ClinePass (free models and credit only)
+			// answers 404 "no plan history found for user": nothing to meter, not a failure.
+			if (response.status === 404 && /no plan history/i.test(await response.text())) {
+				ctx.logger?.debug("ClinePass account has no plan to meter");
+				return null;
 			}
 			ctx.logger?.warn("ClinePass usage fetch failed", {
 				status: response.status,

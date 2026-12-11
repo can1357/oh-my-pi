@@ -22,6 +22,8 @@ import time
 from collections import Counter, defaultdict
 from pathlib import Path
 
+from sloppy_history import colon_sloppy_verbs, is_colon_sloppy
+
 DB_PATH = Path.home() / ".omp" / "stats.db"
 
 
@@ -521,7 +523,9 @@ _RE_FILE_CHANGED = re.compile(
 _RE_PERM_DENIED = re.compile(r"permission denied|not allowed", re.I)
 _RE_GENERIC_REJECTED = re.compile(r"\b(rejected|failed|error|invalid)\b", re.I)
 _RE_TAG_MISSING = re.compile(
-    r"Missing hashline snapshot tag|from your latest read/search", re.I
+    r"Missing hashline snapshot tag|from your latest read/search|"
+    r"the header needs this file's current tag|no ops follow the header",
+    re.I,
 )
 
 
@@ -637,6 +641,15 @@ _HASHLINE_OP_ALIASES = {
 }
 
 
+_SLOPPY_FILE = re.compile(r"^\*{3} Edit File: ", re.M)
+# Count the action, not its Find anchor. Standalone hunks and retired actions remain visible in archives.
+_SLOPPY_OP = re.compile(
+    r"^\*{3} (?:(ReplaceN?|Cut|(?:Paste|Insert) (?:Before|After))[ \t]*\r?$"
+    r"|(Replace Block|Delete Block|Cut Block|(?:Paste|Insert) (?:Before|After) Block):)",
+    re.M,
+)
+
+
 def _hashline_ops(inp: str) -> list[str]:
     """Op kinds in a hashline edit `input`, excluding body/recovery rows."""
     ops: list[str] = []
@@ -662,6 +675,9 @@ def _detect_edit_format(tool_name: str, args_obj: dict | None) -> str:
         return "ast_edit"
     if not isinstance(args_obj, dict):
         return "unknown"
+    inp = args_obj.get("input")
+    if isinstance(inp, str) and is_colon_sloppy(inp):
+        return "sloppy"
     has = lambda k: k in args_obj  # noqa: E731
     if has("oldText") and has("newText"):
         return "oldText/newText"
@@ -676,7 +692,7 @@ def _detect_edit_format(tool_name: str, args_obj: dict | None) -> str:
     if has("replace") or has("insert"):
         return "replace/insert"
     if has("input") and isinstance(args_obj.get("input"), str):
-        return "hashline"
+        return "sloppy" if _SLOPPY_FILE.search(args_obj["input"]) else "hashline"
     edits = args_obj.get("edits")
     if isinstance(edits, list) and edits and isinstance(edits[0], dict):
         first = edits[0]
@@ -735,7 +751,12 @@ def _classify_edit_args(
     elif tool_name == "edit" and isinstance(args_obj, dict):
         inp = args_obj.get("input")
         if isinstance(inp, str):
-            verbs.extend(_hashline_ops(inp))
+            if is_colon_sloppy(inp):
+                verbs.extend(colon_sloppy_verbs(inp))
+            elif fmt == "sloppy":
+                verbs.extend((m[1] or m[2]) for m in _SLOPPY_OP.finditer(inp))
+            else:
+                verbs.extend(_hashline_ops(inp))
         else:
             edits = args_obj.get("edits")
             if isinstance(edits, list):

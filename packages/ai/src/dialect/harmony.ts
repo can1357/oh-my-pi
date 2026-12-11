@@ -1,6 +1,6 @@
 import type { Message, ToolCall } from "../types";
 import { parseToolCallArguments } from "../utils/tool-call-arguments";
-import { asRecord, mintToolCallId, partialSuffixOverlapAny } from "./coercion";
+import { asRecord, emitTextHolding, mintToolCallId, partialSuffixOverlapAny } from "./coercion";
 import dialectPrompt from "./harmony.md" with { type: "text" };
 import {
 	assistantTranscriptParts,
@@ -68,10 +68,7 @@ export class HarmonyInbandScanner implements InbandScanner {
 			if (this.#state === "outside") {
 				const next = findNextToken(this.#buffer, ALL_TOKENS);
 				if (!next) {
-					const hold = final ? 0 : partialSuffixOverlapAny(this.#buffer, ALL_TOKENS);
-					const emit = this.#buffer.slice(0, this.#buffer.length - hold);
-					if (emit.length > 0) events.push({ type: "text", text: emit });
-					this.#buffer = this.#buffer.slice(this.#buffer.length - hold);
+					this.#buffer = emitTextHolding(this.#buffer, ALL_TOKENS, final, events);
 					break;
 				}
 

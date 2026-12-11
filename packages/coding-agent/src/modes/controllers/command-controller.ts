@@ -1,26 +1,29 @@
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import { CompactionCancelledError, type CompactionOutcome } from "@oh-my-pi/pi-agent-core/compaction";
+import {
+	CompactionCancelledError,
+	type CompactionOutcome,
+	ManualCompactionNoOpError,
+} from "@oh-my-pi/pi-agent-core/compaction";
 import {
 	getEnvApiKey,
 	getProviderDetails,
+	type Model,
 	type ProviderDetails,
 	resolveUsedFraction,
 	type UsageLimit,
 	type UsageReport,
+	usageSubscriptionPlan,
 } from "@oh-my-pi/pi-ai";
-import {
-	type Component,
-	Loader,
-	Markdown,
-	padding,
-	Spacer,
-	Text,
-	visibleWidth,
-	wrapTextWithAnsi,
-} from "@oh-my-pi/pi-tui";
+import { createRoot, type JSXNode, signal, type UiNode, untrack } from "@oh-my-pi/pi-tui";
+import { classifyMultiplexer, type MultiplexerId } from "@oh-my-pi/pi-tui/driver/mux/detect";
+import { staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
+import { renderBlock } from "@oh-my-pi/pi-tui/term/render";
+import { visibleWidth } from "@oh-my-pi/pi-tui/text/width";
 import { formatDuration, logger, Snowflake, sanitizeText } from "@oh-my-pi/pi-utils";
+import type { TspText } from "@oh-my-pi/pi-wire";
+import { getActiveProfile, getConfigDirName } from "@oh-my-pi/pi-utils/dirs";
 import { shouldEnableAppendOnlyContext } from "../../config/append-only-context-mode";
 import { type BashResult, isPersistentShellCdCommand } from "../../exec/bash-executor";
 import { type LoadedCustomShare, loadCustomShare } from "../../export/custom-share";
@@ -29,7 +32,7 @@ import { shareSession } from "../../export/share";
 import type { CompactOptions } from "../../extensibility/extensions/types";
 import {
 	diffMentalModelContent,
-	type HindsightApi,
+	type HindsightClientApi,
 	type HindsightSessionState,
 	loadHindsightConfig,
 	reloadMentalModelsForSession,
@@ -38,47 +41,61 @@ import {
 	summarizeMentalModel,
 } from "../../hindsight";
 import { memoryStatsUnavailableMessage, resolveMemoryBackend } from "../../memory-backend";
-import { BashExecutionComponent, bashPtyViewport } from "@oh-my-pi/pi-tui/chat/bash-execution";
-import { appKey } from "@oh-my-pi/pi-tui/chrome/keybinding-hints";
-import { BorderedLoader } from "@oh-my-pi/pi-tui/overlays/bordered-loader";
-import { EvalExecutionComponent } from "@oh-my-pi/pi-tui/chat/eval-execution";
-import { MoveOverlay, type MoveOverlayResult } from "@oh-my-pi/pi-tui/overlays/move-overlay";
+import { jobDisplayLabel } from "../../async/job-label";
+import { promptCacheDetails } from "../view-model/status-line/prompt-cache";
+import { type MoveOverlayResult } from "../view-model/overlays/move-overlay";
 import { moveDirectorySource } from "../move-directory-source";
-import { getMarkdownTheme, getSymbolTheme, theme, type Theme } from "@oh-my-pi/pi-tui/theme";
 import type { InteractiveModeContext } from "../../modes/types";
-import { ContextUsageView, contextUsageHead } from "@oh-my-pi/pi-tui/status-line/context-usage";
-import type { OverlayHandle } from "@oh-my-pi/pi-tui";
-import { ReportPanel } from "@oh-my-pi/pi-tui/overlays/report-panel";
-import type { TspText } from "@oh-my-pi/pi-wire";
-import { computeSessionContextBreakdown } from "../../session/context-usage-runtime";
-import { buildHotkeysMarkdown, HotkeysSheetComponent } from "@oh-my-pi/pi-tui/hotkeys-markdown";
-import { isNativeRendering } from "@oh-my-pi/pi-tui/native/state";
-import { buildToolsMarkdown } from "@oh-my-pi/pi-tui/prompt/tools-markdown";
+import type { WorkingSpec } from "../../ui/dock";
+import { continuesConversation } from "../utils/conversation-position";
+import { compactionLabel } from "../../session/compaction/labels";
+import { completedCompactionMethod } from "../../session/compaction/presentation";
+import { computeSessionContextBreakdown, estimateSessionSnapcompactSavings } from "../../session/context-usage-runtime";
+import { buildSessionContextView } from "../../session/context-view";
+import { USER_INTERRUPT_LABEL } from "../../session/messages";
+import { announceSessionMove, isEmptySession } from "../../session/session-move-notice";
+import { sessionModeRows } from "../../slash-commands/helpers/session-modes";
+import { buildToolsMarkdown } from "../../slash-commands/helpers/tools-markdown";
 import type { AsyncJobSnapshotItem } from "../../session/agent-session";
+import { buildJobTree, jobTreeGuide, jobTreeIndent } from "../view-model/overlays/job-tree";
 import type { AuthStorage, OAuthAccountIdentity } from "../../session/auth-storage";
-import type { CompactMode } from "../../session/compact-modes";
+import {
+	type CompactMode,
+	countShakenItems,
+	findCompactMode,
+	formatShakeSummary,
+	type ShakeMode,
+	type ShakeResult,
+} from "../../session/compaction";
+import {
+	currentRuntimeIdentity,
+	formatRuntimeIdentity,
+	runtimeIdentityHistory,
+	sameRuntimeIdentity,
+} from "../../session/runtime-identity";
 import type { NewSessionOptions } from "../../session/session-entries";
 import {
 	cleanSourceCheckoutIfConfigured,
 	createSessionWorktree,
 	defaultSessionWorktreeBranch,
 	formatSessionWorktreeSummary,
-	type SessionWorktree,
+	runSessionWorktreeHook,
 } from "../../session/session-worktree";
-import { formatShakeSummary, type ShakeMode, type ShakeResult } from "../../session/shake-types";
+import type { SessionWorktree } from "../../worktree/backend";
 import {
 	codexUsagePlan,
 	formatActiveAccountLabel,
 	formatCodexUsageReportLabel,
 	limitMatchesActiveAccount,
 } from "../../slash-commands/helpers/active-oauth-account";
-import { formatProviderName } from "@oh-my-pi/pi-tui/chrome/format";
-import { formatCompactQuota } from "@oh-my-pi/pi-tui/overlays/advisor-config";
-import { resolveTernPane } from "../../tools/browser/tern/kind";
-import { TernError, type TernErrorKind, TernSocketClient } from "../../tools/browser/tern/wire";
+import { formatProviderName } from "../view-model/chrome/format";
+import { formatCompactQuota } from "../../advisor/advisor-config-types";
+import { resolveTernPane, type TernPane } from "../../tools/browser/tern/kind";
+import { TernError, type TernErrorKind, type TernForked, TernSocketClient } from "../../tools/browser/tern/wire";
 import { outputMeta } from "../../tools/output-meta";
 import { resolveToCwd, stripOuterDoubleQuotes } from "../../tools/path-utils";
-import { replaceTabs, truncateToWidth } from "@oh-my-pi/pi-tui/render/render-utils";
+import { replaceTabs, truncateToWidth, wrapTextWithAnsi } from "../../utils/text-width";
+import { sanitizeDisplayWarning, shortenEmbeddedPaths } from "../../utils/render-utils";
 import {
 	getChangelogPath,
 	parseChangelog,
@@ -87,21 +104,57 @@ import {
 	selectChangelogEntries,
 } from "../../utils/changelog";
 import { copyToClipboard } from "../../utils/clipboard";
-import { formatDumpArchiveReport } from "../../session/session-dump-format";
+import { formatDumpArchiveReport, type SessionDumpArchive } from "../../session/session-dump-format";
 import { openPath } from "../../utils/open";
 import { resumeCommand } from "../../utils/resume-command";
 import { setSessionTerminalTitle } from "../../utils/title-generator";
 import {
+	bindExhaustedUsageWindows,
 	collapseSharedUsageReports,
 	formatLimitTitle,
+	shownWindowLabel,
 	summarizeUsageResetCredits,
-} from "@oh-my-pi/pi-tui/overlays/usage-display";
-import { formatRemainingOnlyTotal, isUsedOnlyAbsoluteAmount } from "@oh-my-pi/pi-tui/prompt/usage-amounts";
-import type { UnavailableUsageAccount } from "@oh-my-pi/pi-tui/overlays/usage-dashboard";
+} from "../../session/usage-display";
+import { formatAiuCredits } from "../../session/aiu-billing";
+import { formatRemainingOnlyTotal, isUsedOnlyAbsoluteAmount } from "../../slash-commands/helpers/usage-amounts";
+import { requestUsageReports } from "../../slash-commands/helpers/usage-report";
+import type { UnavailableUsageAccount } from "../view-model/overlays/usage-dashboard";
 
 import { cfgTerminalShowImages } from "../settings";
 import { cfgProviderAppendOnlyContext } from "../../session/settings";
 import { cfgShareRedactSecrets, cfgShareServerUrl, cfgShareStore } from "../../commands/settings";
+import { flagConsumesValue, restartArgv } from "../../cli/flag-tables";
+import {
+	createDefaultTerminalLaunchRequest,
+	detectTerminalLaunchMultiplexer,
+	getTerminalLaunchPlacement,
+	launchTerminal,
+	TerminalLaunchError,
+	type TerminalLaunchRequest,
+	type TerminalLaunchResult,
+} from "../../subprocess/terminal-launch";
+import { resolveCliEntryCmd } from "../../subprocess/worker-client";
+import { appInterruptKeys } from "../../config/keybindings/matchers";
+import { buildHotkeysMarkdown } from "../../ui/keys/hotkeys";
+import { actionKey } from "../../ui/keys/hints";
+import { ContextViewerModel, contextHead } from "../../ui/overlays/panels/context-viewer";
+import type { OverlayHandle } from "../../ui/shell/overlays";
+import { ExecRun } from "../../ui/transcript/exec-run";
+import {
+	contextViewerView,
+	hotkeysSheetView,
+	loaderView,
+	markdownView,
+	moveOverlayView,
+	reportPanelView,
+	type ReportSheetOptions,
+	reportSheetView,
+	reportTextView,
+	successLineView,
+} from "./command-views";
+import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
+import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
+import { bold } from "@oh-my-pi/pi-tui/theme/theme";
 
 /** How long `/fork` waits for Tern to open the fork's pane. */
 const TERN_FORK_TIMEOUT_MS = 10_000;
@@ -109,114 +162,205 @@ const TERN_FORK_TIMEOUT_MS = 10_000;
 /** Fork failures after which Tern may still open the pane, so `/fork` must not also fork in place. */
 const TERN_FORK_UNCONFIRMED: Partial<Record<TernErrorKind, true>> = { closed: true, timeout: true, protocol: true };
 
+/** Rows `/session` spends on the builds that wrote the session, including the elision row. */
+const MAX_LISTED_BUILDS = 5;
+
 function formatCreditValue(value: number): string {
 	return value.toLocaleString(undefined, { maximumFractionDigits: 4 });
 }
 
+interface ForkTerminalDependencies {
+	classifyMultiplexer: (env: NodeJS.ProcessEnv) => MultiplexerId | null;
+	environment: () => NodeJS.ProcessEnv;
+	launchTerminal: (request: TerminalLaunchRequest) => Promise<TerminalLaunchResult>;
+	resolveCliEntryCmd: typeof resolveCliEntryCmd;
+	getActiveProfile: typeof getActiveProfile;
+	argv: () => string[];
+}
+
+/**
+ * Startup flags the fork child re-supplies from the parent's live state
+ * (`--profile`, `--model`, `--thinking`, `--prompt-cache-key`) or that would
+ * re-point it at a stale scope (`--config`/`--cwd`/`--provider`; the child
+ * gets the effective overlays via `PI_CONFIG_FILES` and the session cwd).
+ */
+const FORK_LAUNCH_OVERRIDES: Readonly<Record<string, true>> = {
+	"--config": true,
+	"--cwd": true,
+	"--model": true,
+	"--profile": true,
+	"--prompt-cache-key": true,
+	"--provider": true,
+	"--thinking": true,
+};
+
+/**
+ * `env` prefix pinning each scope variable for the fork child. Multiplexer
+ * servers keep stale environment snapshots, so every variable is pinned:
+ * defined values are assigned, absent (or empty) ones are unset with `-u`
+ * (which must precede the assignments) rather than exported as empty strings
+ * that `??`-style consumers would treat as a set, relative path.
+ */
+function forkScopeEnvCommand(scope: Readonly<Record<string, string | undefined>>): string[] {
+	const unset: string[] = [];
+	const assignments: string[] = [];
+	for (const [name, value] of Object.entries(scope)) {
+		if (value) assignments.push(`${name}=${value}`);
+		else unset.push("-u", name);
+	}
+	return ["env", ...unset, ...assignments];
+}
+
+function hasForkApiKeyOverride(argv: string[]): boolean {
+	for (let i = 0; i < argv.length; i++) {
+		const arg = argv[i]!;
+		if (arg === "--api-key" || arg.startsWith("--api-key=")) return true;
+		if (flagConsumesValue(arg, argv[i + 1])) i++;
+	}
+	return false;
+}
+
 export class CommandController {
-	/** The open native report sheet. */
-	#reportSheet: OverlayHandle | undefined;
-	/** The editor sat on the bottom row when the text-mode report above it opened. */
-	#reportOpenedAtBottom = false;
+	/** The report shown: docked above the composer, or a focused sheet/page (`sheet`). */
+	#report: { readonly dispose: () => void; readonly sheet?: OverlayHandle } | undefined;
+	/** Bumped when a report opens or the transcript resets; a report built across an await opens only if it is unchanged. */
+	#reportEpoch = 0;
+	#forkTerminalDependencies: ForkTerminalDependencies;
+	/** The watcher serving the queued `/compact`, while one runs. */
+	#yieldCompactionWatcher: Promise<void> | undefined;
 
-	constructor(private readonly ctx: InteractiveModeContext) {}
+	constructor(
+		private readonly ctx: InteractiveModeContext,
+		forkTerminalDependencies: Partial<ForkTerminalDependencies> = {},
+	) {
+		this.#forkTerminalDependencies = {
+			classifyMultiplexer,
+			environment: () => process.env,
+			launchTerminal,
+			resolveCliEntryCmd,
+			getActiveProfile,
+			argv: () => process.argv.slice(2),
+			...forkTerminalDependencies,
+		};
+	}
 
-	/**
-	 * Esc: take away the report shown above the editor (text mode); false when
-	 * none is shown. While open it may have pushed rows into the terminal's
-	 * scrollback that cannot come back, so an editor that sat on the bottom
-	 * row before is pinned there again instead of jumping up the screen.
-	 */
+	/** Esc: take away the report shown above the editor (text mode); false when none is shown. */
 	dismissCommandReport(): boolean {
-		if (!this.#clearReport()) return false;
-		if (this.#reportOpenedAtBottom) this.ctx.pinComposerToBottom();
-		this.#reportOpenedAtBottom = false;
-		return true;
+		return this.#clearReport();
 	}
 
 	/**
 	 * Drop any report — the one above the editor, or a focused sheet/page —
-	 * without pinning anything: the transcript or session under it was reset,
-	 * and its contents describe what is gone.
+	 * because the transcript or session under it was reset, and its contents
+	 * describe what is gone.
 	 */
 	clearCommandReport(): void {
+		this.#reportEpoch++;
 		this.#clearReport();
 		this.#closeReportSheet();
-		this.#reportOpenedAtBottom = false;
 	}
 
 	#clearReport(): boolean {
-		const docked = this.ctx.reportContainer;
-		if (docked.children.length === 0) return false;
-		docked.dispose();
-		docked.clear();
-		this.ctx.ui.requestRender();
+		const report = this.#report;
+		if (!report || report.sheet) return false;
+		this.#report = undefined;
+		this.ctx.shell.dismissDock("report");
+		report.dispose();
 		return true;
 	}
 
 	#closeReportSheet(): void {
-		const sheet = this.#reportSheet;
-		if (!sheet) return;
-		this.#reportSheet = undefined;
-		sheet.hide();
-		this.ctx.ui.setFocus(this.ctx.editorContainer.children[0] ?? this.ctx.editor);
-		this.ctx.ui.requestRender();
+		const report = this.#report;
+		if (!report?.sheet) return;
+		this.#report = undefined;
+		// Closing gives focus back to whatever held it; like the docked report, a closed sheet is never shown again.
+		report.sheet.close();
+		report.dispose();
+	}
+
+	/**
+	 * Open `content` (built in the root `dispose` ends) as a focused sheet: a
+	 * full-screen page on the terminal's alternate screen, or natively a
+	 * centered sheet with its role and title. Keys go to `focus`, else to
+	 * `onKey` on the sheet itself (for content that rebuilds its root). Callers
+	 * close any previous report first.
+	 */
+	#showSheet(content: JSXNode, dispose: () => void, options: ReportSheetOptions & { focus?: UiNode }): void {
+		const { focus, ...frame } = options;
+		const sheet = this.ctx.shell.overlays.show(() => reportSheetView(content, frame), {
+			focus: root => focus ?? root,
+			mouse: "off",
+			// Closed from outside the report (the overlay stack was cleared): forget it.
+			onClose: () => {
+				if (this.#report?.sheet !== sheet) return;
+				this.#report = undefined;
+				dispose();
+			},
+		});
+		this.#report = { dispose, sheet };
+		this.#reportEpoch++;
 	}
 
 	/**
 	 * Show a read-only report, replacing the previous one. In text mode one that
 	 * fits the rows above the editor shows there like `/btw`: the editor keeps
-	 * focus and its Esc takes the report away. A taller one opens as a
+	 * focus and its Esc takes the report away. A taller one (any one in
+	 * fullscreen mode, which leaves it no rows there) opens as a
 	 * full-screen page on the terminal's alternate screen, scrolled with the
 	 * arrow/page keys and the wheel, so the main screen is never touched and
 	 * Esc returns to it as it was. Natively it is a focused sheet like
 	 * `/usage`, its body scrolled by the terminal once it is long, closed by
 	 * Esc or Close.
 	 */
-	showCommandReport(options: { title: string; head?: TspText; body: Component }): void {
-		// A replacement keeps where the editor sat before the first report.
-		const openedAtBottom =
-			this.ctx.reportContainer.children.length > 0 ? this.#reportOpenedAtBottom : this.ctx.composerInputAtBottom();
+	showCommandReport(options: { title: string; head?: TspText; body: () => JSXNode }): void {
 		this.#clearReport();
 		this.#closeReportSheet();
-		const terminal = this.ctx.ui.terminal;
-		const inline = this.ctx.commandReportRows() ?? terminal.rows;
-		let fullScreen = false;
-		const report = new ReportPanel({
-			...options,
-			closeKey: appKey(this.ctx.keybindings, "app.interrupt"),
-			onClose: () => this.#closeReportSheet(),
-			maxRows: () => (fullScreen ? terminal.rows : this.ctx.commandReportRows()),
-		});
-		if (isNativeRendering()) {
-			report.holdFocus();
-			this.#reportSheet = this.ctx.ui.showOverlay(report, { anchor: "center", width: "90%", maxHeight: "90%" });
-			this.ctx.ui.setFocus(report);
-		} else if (report.heightAt(terminal.columns) > inline) {
-			fullScreen = true;
-			report.holdFocus();
-			this.#reportSheet = this.ctx.ui.showOverlay(report, {
-				anchor: "bottom-center",
-				width: "100%",
-				maxHeight: "100%",
-				margin: 0,
-				fullscreen: true,
-			});
-			this.ctx.ui.setFocus(report);
-		} else {
-			this.ctx.reportContainer.addChild(report);
-			this.#reportOpenedAtBottom = openedAtBottom;
+		const native = this.ctx.shell.native();
+		const size = this.ctx.shell.size;
+		/** `measure` sizes the report at its natural height before it is placed. */
+		const placement = signal<"measure" | "inline" | "page" | "sheet">("measure");
+		const { node, dispose } = createRoot(dispose => ({
+			dispose,
+			node: reportPanelView({
+				title: options.title,
+				body: options.body(),
+				closeKey: actionKey("app.interrupt", this.ctx.keybindings),
+				focused: () => placement() === "page" || placement() === "sheet",
+				maxRows: () => {
+					const at = placement();
+					return at === "page" ? size().rows : at === "inline" ? this.ctx.commandReportRows() : undefined;
+				},
+				onClose: () => this.#closeReportSheet(),
+			}) as UiNode,
+		}));
+		if (native) {
+			placement.set("sheet");
+			this.#showSheet(node, dispose, { page: false, head: options.head ?? options.title, focus: node });
+			return;
 		}
-		this.ctx.ui.requestRender();
+		const { columns, rows } = untrack(size);
+		const inline = this.ctx.commandReportRows() ?? rows;
+		const height = renderBlock(node, columns, { env: staticEnvironment(currentTheme()) }).rows.length;
+		if (height > inline) {
+			placement.set("page");
+			this.#showSheet(node, dispose, { page: true, focus: node });
+			return;
+		}
+		placement.set("inline");
+		this.ctx.shell.dock.slot("report").set(() => node);
+		this.#report = { dispose };
+		this.#reportEpoch++;
 	}
 
 	/** A titled markdown report; see {@link showCommandReport}. */
 	#showMarkdownPanel(title: string, markdown: string): void {
-		this.showCommandReport({ title, body: new Markdown(markdown.trim(), 0, 0, getMarkdownTheme()) });
+		this.showCommandReport({ title, body: () => markdownView(markdown.trim()) });
 	}
 
+	/** Roll a failed move back, applying each cwd through `applyCwdChange` as a return to where the session was. */
 	async #restoreAfterMoveFailure(
 		previousState: Parameters<InteractiveModeContext["sessionManager"]["rollbackMove"]>[0],
+		applyCwdChange: (cwd: string, restore: boolean) => Promise<boolean>,
 		initialError?: unknown,
 	): Promise<void> {
 		if (initialError !== undefined) {
@@ -231,13 +375,13 @@ export class CommandController {
 			const actual = this.ctx.sessionManager.getCwd();
 			let realigned = false;
 			try {
-				realigned = await this.ctx.applyCwdChange(actual);
+				realigned = await applyCwdChange(actual, true);
 			} catch {}
 			if (!realigned) {
 				this.ctx.showError(
 					`Failed to roll back move: ${rollbackError instanceof Error ? rollbackError.message : String(rollbackError)} (failed to re-align workspace to ${actual})`,
 				);
-				await this.ctx.shutdown();
+				await this.ctx.shutdown({ cancellable: false });
 				return;
 			}
 			this.ctx.showError(
@@ -248,18 +392,18 @@ export class CommandController {
 
 		let sourceRestored = false;
 		try {
-			sourceRestored = await this.ctx.applyCwdChange(previousState.cwd);
+			sourceRestored = await applyCwdChange(previousState.cwd, true);
 		} catch {}
 		if (sourceRestored) return;
 
 		const actual = this.ctx.sessionManager.getCwd();
 		let realigned = false;
 		try {
-			realigned = await this.ctx.applyCwdChange(actual);
+			realigned = await applyCwdChange(actual, true);
 		} catch {}
 		if (!realigned) {
 			this.ctx.showError(`Failed to restore source workspace after rollback: workspace remains at ${actual}`);
-			await this.ctx.shutdown();
+			await this.ctx.shutdown({ cancellable: false });
 			return;
 		}
 		this.ctx.showError(`Failed to restore source workspace after rollback: workspace remains at ${actual}`);
@@ -334,9 +478,17 @@ export class CommandController {
 		}
 	}
 
-	async handleDumpAllCommand(): Promise<void> {
+	handleDumpAllCommand(): Promise<void> {
+		return this.#writeDumpArchive(() => this.ctx.session.dumpSessionArchiveToTmpDir());
+	}
+
+	handleDumpAnonCommand(): Promise<void> {
+		return this.#writeDumpArchive(() => this.ctx.session.dumpAnonymizedArchiveToTmpDir());
+	}
+
+	async #writeDumpArchive(write: () => Promise<SessionDumpArchive | undefined>): Promise<void> {
 		try {
-			const archive = await this.ctx.session.dumpSessionArchiveToTmpDir();
+			const archive = await write();
 			if (!archive) {
 				this.ctx.showError("No messages to dump yet.");
 				return;
@@ -372,8 +524,15 @@ export class CommandController {
 
 	async handleDebugTranscriptCommand(): Promise<void> {
 		try {
-			const width = Math.max(1, this.ctx.ui.terminal.columns);
-			const renderedLines = this.ctx.chatContainer.render(width).map(line => replaceTabs(Bun.stripANSI(line)));
+			const width = Math.max(1, this.ctx.shell.size().columns);
+			const env = staticEnvironment(currentTheme());
+			const renderedLines: string[] = [];
+			for (const block of this.ctx.shell.transcript.blocks()) {
+				// The terminal draws a blank row between blocks unless both pack as compact rows.
+				if (renderedLines.length > 0 && !block.compact()) renderedLines.push("");
+				for (const row of renderBlock(block.node, width, { env }).rows)
+					renderedLines.push(replaceTabs(Bun.stripANSI(row)));
+			}
 			const rendered = renderedLines.join("\n").trimEnd();
 			if (!rendered) {
 				this.ctx.showError("No messages to dump yet.");
@@ -398,22 +557,15 @@ export class CommandController {
 			return;
 		}
 
-		const loader = new BorderedLoader(this.ctx.ui, theme, "Sharing session...");
-		this.ctx.editorContainer.clear();
-		this.ctx.editorContainer.addChild(loader);
-		this.ctx.ui.setFocus(loader);
-		this.ctx.ui.requestRender();
-
-		const restoreEditor = () => {
-			loader.dispose();
-			this.ctx.editorContainer.clear();
-			this.ctx.editorContainer.addChild(this.ctx.editor);
-			this.ctx.ui.setFocus(this.ctx.editor);
-		};
-		loader.onAbort = () => {
-			restoreEditor();
-			this.ctx.showStatus("Share cancelled");
-		};
+		const loader = new AbortController();
+		const dialog = this.ctx.showEditorAreaDialog(() =>
+			loaderView("Sharing session...", () => {
+				loader.abort();
+				restoreEditor();
+				this.ctx.showStatus("Share cancelled");
+			}),
+		);
+		const restoreEditor = () => dialog.close();
 
 		// Custom share scripts keep their legacy contract: they receive a path
 		// to a standalone HTML export. No fallback to the default flow on error.
@@ -482,12 +634,34 @@ export class CommandController {
 		const normalizedPremiumRequests = Math.round((premiumRequests + Number.EPSILON) * 100) / 100;
 
 		let info = "";
-		info += `${theme.fg("dim", "File:")} ${stats.sessionFile ?? "In-memory"}\n`;
-		info += `${theme.fg("dim", "ID:")} ${stats.sessionId}\n`;
-		info += `\n${theme.bold("Provider")}\n`;
+		info += `${currentTheme().fg("dim", "File:")} ${stats.sessionFile ?? "In-memory"}\n`;
+		info += `${currentTheme().fg("dim", "ID:")} ${stats.sessionId}\n`;
+		info += `${currentTheme().fg("dim", "Local:")} ${this.ctx.session.localRoot}\n`;
+		const builds = runtimeIdentityHistory(this.ctx.session.sessionManager.getEntries());
+		const running = currentRuntimeIdentity();
+		// A source checkout's diff hash changes with each edit, so a long-lived session can collect
+		// many builds: keep the first and the latest few. Every row is keyed so the overlay never
+		// mistakes a colourless continuation row for a section heading.
+		const hidden = builds.length > MAX_LISTED_BUILDS ? builds.length - MAX_LISTED_BUILDS + 1 : 0;
+		for (const [index, build] of builds.entries()) {
+			if (hidden > 0 && index > 0 && index <= hidden) {
+				if (index === 1) info += `${currentTheme().fg("dim", `Builds 2–${hidden + 1}:`)} ${hidden} more\n`;
+				continue;
+			}
+			const key = builds.length === 1 ? "Build:" : `Build ${index + 1}:`;
+			info += `${currentTheme().fg("dim", key)} ${replaceTabs(sanitizeText(formatRuntimeIdentity(build)))}\n`;
+		}
+		if (!sameRuntimeIdentity(builds[builds.length - 1], running)) {
+			info += `${currentTheme().fg("dim", "Running:")} ${replaceTabs(sanitizeText(formatRuntimeIdentity(running)))}\n`;
+		}
+		info += `\n${bold("Modes")}\n`;
+		for (const [label, value] of sessionModeRows(this.ctx.session)) {
+			info += `${currentTheme().fg("dim", `${label}:`)} ${replaceTabs(sanitizeText(value))}\n`;
+		}
+		info += `\n${bold("Provider")}\n`;
 		const model = this.ctx.session.model;
 		if (!model) {
-			info += `${theme.fg("dim", "No model selected")}\n`;
+			info += `${currentTheme().fg("dim", "No model selected")}\n`;
 		} else {
 			const authMode = resolveProviderAuthMode(this.ctx.session.modelRegistry.authStorage, model.provider);
 			const credentialSource = this.ctx.session.modelRegistry.authStorage.keys.describe(
@@ -502,60 +676,89 @@ export class CommandController {
 				preferWebsockets: this.ctx.session.preferWebsockets,
 				providerSessionState: this.ctx.session.providerSessionState,
 			});
-			info += renderProviderSection(providerDetails, theme);
+			info += renderProviderSection(providerDetails, currentTheme());
 			if (stats.routedModels !== undefined) {
 				const routed = Object.entries(stats.routedModels)
 					.sort(([aId, aCount], [bId, bCount]) => bCount - aCount || aId.localeCompare(bId))
 					.map(
-						([id, count]) => `${replaceTabs(sanitizeText(id))}${count > 1 ? theme.fg("dim", ` ×${count}`) : ""}`,
+						([id, count]) =>
+							`${replaceTabs(sanitizeText(id))}${count > 1 ? currentTheme().fg("dim", ` ×${count}`) : ""}`,
 					);
-				info += `${theme.fg("dim", "Served:")} ${routed.join(", ")}\n`;
+				info += `${currentTheme().fg("dim", "Served:")} ${routed.join(", ")}\n`;
 			}
 		}
 		info += `\n`;
-		info += `${theme.bold("Messages")}\n`;
-		info += `${theme.fg("dim", "User:")} ${stats.userMessages}\n`;
-		info += `${theme.fg("dim", "Assistant:")} ${stats.assistantMessages}\n`;
-		info += `${theme.fg("dim", "Tool Calls:")} ${stats.toolCalls}\n`;
-		info += `${theme.fg("dim", "Tool Results:")} ${stats.toolResults}\n`;
-		info += `${theme.fg("dim", "Total:")} ${stats.totalMessages}\n\n`;
+		info += `${bold("Messages")}\n`;
+		info += `${currentTheme().fg("dim", "User:")} ${stats.userMessages}\n`;
+		info += `${currentTheme().fg("dim", "Assistant:")} ${stats.assistantMessages}\n`;
+		info += `${currentTheme().fg("dim", "Tool Calls:")} ${stats.toolCalls}\n`;
+		info += `${currentTheme().fg("dim", "Tool Results:")} ${stats.toolResults}\n`;
+		if (stats.editRejections !== undefined) {
+			const kinds = Object.entries(stats.editRejections).sort(
+				([aKind, aCount], [bKind, bCount]) => bCount - aCount || aKind.localeCompare(bKind),
+			);
+			const total = kinds.reduce((sum, [, count]) => sum + count, 0);
+			const breakdown = kinds
+				.map(([kind, count]) => `${replaceTabs(sanitizeText(kind.replaceAll("_", " ")))} ${count}`)
+				.join(", ");
+			info += `${currentTheme().fg("dim", "Edit Rejections:")} ${total} ${currentTheme().fg("dim", `(${breakdown})`)}\n`;
+		}
+		info += `${currentTheme().fg("dim", "Total:")} ${stats.totalMessages}\n\n`;
 		// Append-only context
 		{
 			const setting = cfgProviderAppendOnlyContext.get(this.ctx.settings);
 			const model = this.ctx.session.model;
 			const mode = shouldEnableAppendOnlyContext(setting, model);
-			const activeLabel = mode ? theme.fg("success", "active") : theme.fg("dim", "inactive");
+			const activeLabel = mode ? currentTheme().fg("success", "active") : currentTheme().fg("dim", "inactive");
 			const settingLabel = setting === "auto" ? `${setting} (${model?.provider ?? "?"})` : setting;
-			info += `${theme.fg("dim", "Append-Only:")} ${activeLabel} (setting: ${settingLabel})\n`;
+			info += `${currentTheme().fg("dim", "Append-Only:")} ${activeLabel} (setting: ${settingLabel})\n`;
 		}
-		info += `${theme.bold("Tokens")}\n`;
-		info += `${theme.fg("dim", "Input:")} ${stats.tokens.input.toLocaleString()}\n`;
-		info += `${theme.fg("dim", "Output:")} ${stats.tokens.output.toLocaleString()}\n`;
+		info += `${bold("Tokens")}\n`;
+		info += `${currentTheme().fg("dim", "Input:")} ${stats.tokens.input.toLocaleString()}\n`;
+		info += `${currentTheme().fg("dim", "Output:")} ${stats.tokens.output.toLocaleString()}\n`;
 		if (stats.tokens.cacheRead > 0) {
-			info += `${theme.fg("dim", "Cache Read:")} ${stats.tokens.cacheRead.toLocaleString()}\n`;
+			info += `${currentTheme().fg("dim", "Cache Read:")} ${stats.tokens.cacheRead.toLocaleString()}\n`;
 		}
 		if (stats.tokens.cacheWrite > 0) {
-			info += `${theme.fg("dim", "Cache Write:")} ${stats.tokens.cacheWrite.toLocaleString()}\n`;
+			info += `${currentTheme().fg("dim", "Cache Write:")} ${stats.tokens.cacheWrite.toLocaleString()}\n`;
 		}
-		info += `${theme.fg("dim", "Total:")} ${stats.tokens.total.toLocaleString()}\n`;
+		info += `${currentTheme().fg("dim", "Total:")} ${stats.tokens.total.toLocaleString()}\n`;
+		if (stats.tokensMissingCalls) {
+			info += `${currentTheme().fg("dim", "Calls without token counts:")} ${stats.tokensMissingCalls.toLocaleString()}\n`;
+		}
 
-		if (stats.cost > 0 || normalizedPremiumRequests > 0 || stats.credits !== undefined) {
-			info += `\n${theme.bold("Cost")}\n`;
+		const cacheStatus = this.ctx.session.getPromptCacheStatus();
+		if (cacheStatus) {
+			info += `\n${bold("Prompt Cache")}\n`;
+			for (const row of promptCacheDetails(cacheStatus, Date.now())) {
+				const value = row.tone === "warning" ? currentTheme().fg("warning", row.value) : row.value;
+				info += `${currentTheme().fg("dim", `${row.label}:`)} ${value}\n`;
+			}
+		}
+
+		if (stats.cost > 0 || normalizedPremiumRequests > 0 || stats.credits !== undefined || stats.aiu !== undefined) {
+			info += `\n${bold("Cost")}\n`;
 			if (stats.cost > 0) {
-				info += `${theme.fg("dim", "Total:")} ${stats.cost.toFixed(4)}\n`;
+				info += `${currentTheme().fg("dim", "Total:")} ${stats.cost.toFixed(4)}\n`;
+			}
+			if (stats.aiu !== undefined) {
+				info += `${currentTheme().fg("dim", "AI Credits (reported):")} ${formatAiuCredits(stats.aiu, 4)}\n`;
+				if (stats.aiu.unknownCalls > 0) {
+					info += `${currentTheme().fg("dim", "Calls without billing frame:")} ${stats.aiu.unknownCalls.toLocaleString()}\n`;
+				}
 			}
 			if (normalizedPremiumRequests > 0) {
-				info += `${theme.fg("dim", "Premium Requests:")} ${normalizedPremiumRequests.toLocaleString()}\n`;
+				info += `${currentTheme().fg("dim", "Premium Requests:")} ${normalizedPremiumRequests.toLocaleString()}\n`;
 			}
 			if (stats.credits !== undefined) {
-				info += `${theme.fg("dim", "Credits:")} ${formatCreditValue(stats.credits.cost)}\n`;
-				info += `${theme.fg("dim", "Committed Credits:")} ${formatCreditValue(stats.credits.committedCost)}\n`;
-				info += `${theme.fg("dim", "Committed ACU:")} ${formatCreditValue(stats.credits.acuCost)}\n`;
+				info += `${currentTheme().fg("dim", "Credits:")} ${formatCreditValue(stats.credits.cost)}\n`;
+				info += `${currentTheme().fg("dim", "Committed Credits:")} ${formatCreditValue(stats.credits.committedCost)}\n`;
+				info += `${currentTheme().fg("dim", "Committed ACU:")} ${formatCreditValue(stats.credits.acuCost)}\n`;
 			}
 		}
 
 		if (this.ctx.lspServers && this.ctx.lspServers.length > 0) {
-			info += `\n${theme.bold("LSP Servers")}\n`;
+			info += `\n${bold("LSP Servers")}\n`;
 			for (const server of this.ctx.lspServers) {
 				const statusColor =
 					server.status === "ready"
@@ -567,20 +770,20 @@ export class CommandController {
 								: "error";
 				const statusText =
 					server.status === "error" && server.error ? `${server.status}: ${server.error}` : server.status;
-				info += `${theme.fg("dim", `${server.name}:`)} ${theme.fg(statusColor, statusText)} ${theme.fg("dim", `(${server.fileTypes.join(", ")})`)}\n`;
+				info += `${currentTheme().fg("dim", `${server.name}:`)} ${currentTheme().fg(statusColor, statusText)} ${currentTheme().fg("dim", `(${server.fileTypes.join(", ")})`)}\n`;
 			}
 		}
 
 		if (this.ctx.mcpManager) {
 			const mcpServers = this.ctx.mcpManager.getConnectedServers();
-			info += `\n${theme.bold("MCP Servers")}\n`;
+			info += `\n${bold("MCP Servers")}\n`;
 			if (mcpServers.length === 0) {
-				info += `${theme.fg("dim", "None connected")}\n`;
+				info += `${currentTheme().fg("dim", "None connected")}\n`;
 			} else {
 				for (const name of mcpServers) {
 					const conn = this.ctx.mcpManager.getConnection(name);
 					const toolCount = conn?.tools?.length ?? 0;
-					info += `${theme.fg("dim", `${name}:`)} ${theme.fg("success", "connected")} ${theme.fg("dim", `(${toolCount} tools)`)}\n`;
+					info += `${currentTheme().fg("dim", `${name}:`)} ${currentTheme().fg("success", "connected")} ${currentTheme().fg("dim", `(${toolCount} tools)`)}\n`;
 				}
 			}
 		}
@@ -607,20 +810,19 @@ export class CommandController {
 	async handleAdvisorStatusCommand(): Promise<void> {
 		const stats = this.ctx.session.getAdvisorStats();
 		if (!stats.configured) {
-			this.showCommandReport({ title: "Advisor Status", body: new Text("Advisor is disabled.", 0, 0) });
+			this.showCommandReport({ title: "Advisor Status", body: () => reportTextView("Advisor is disabled.") });
 			return;
 		}
-		// Fetch live quota data (cached 5 min by the auth-gateway) so we can show
-		// real usage windows/reset timers per advisor provider. Non-fatal when absent.
-		const usageProvider = this.ctx.session as { fetchUsageReports?: () => Promise<UsageReport[] | null> };
-		let usageReports: UsageReport[] | null = null;
-		if (usageProvider.fetchUsageReports) {
-			try {
-				usageReports = await usageProvider.fetchUsageReports();
-			} catch {
-				// Network/auth failure is non-fatal — just skip the quota line.
-			}
-		}
+		// Render cached quota data without waiting for the network. Quota lines
+		// are optional, and the refresh below serves the next invocation.
+		const usageProvider = this.ctx.session as {
+			cachedUsageReports?: UsageReport[];
+			fetchUsageReports?: () => Promise<UsageReport[] | null>;
+		};
+		const usageReports: UsageReport[] | null = usageProvider.cachedUsageReports ?? null;
+		// Warm the snapshot for the next invocation. The fetch logs its own
+		// failures, and a missing quota line is non-fatal by design.
+		void usageProvider.fetchUsageReports?.().catch(() => {});
 		// Resolve the active OAuth identity for each advisor's provider so quota
 		// filtering matches the credential actually in use (not sibling accounts).
 		const resolveActiveAdvisorAccount = (provider: string, sessionId?: string): OAuthAccountIdentity | undefined =>
@@ -640,9 +842,14 @@ export class CommandController {
 						: a.status === "quota_exhausted" || a.status === "error"
 							? "error"
 							: "dim";
-				info += `\n${theme.fg(color, glyph)} ${theme.bold(a.name)} ${theme.fg("dim", `[${label}]`)}\n`;
+				info += `\n${currentTheme().fg(color, glyph)} ${bold(a.name)} ${currentTheme().fg("dim", `[${label}]`)}\n`;
 				if (a.model) {
-					info += `${theme.fg("dim", "Model:")} ${a.model.provider}/${a.model.id}\n`;
+					info += `${currentTheme().fg("dim", "Model:")} ${a.model.provider}/${a.model.id}\n`;
+				} else if (a.unavailableModel !== undefined) {
+					const selector = sanitizeDisplayWarning(a.unavailableModel);
+					info += `${currentTheme().fg("warning", `Configured model "${selector}" is unavailable.`)}\n`;
+				} else if (a.status === "no_model") {
+					info += `${currentTheme().fg("dim", "No model is assigned to the 'advisor' role.")}\n`;
 				}
 				if (a.model && usageReports) {
 					const identity = resolveActiveAdvisorAccount(a.model.provider, a.sessionId);
@@ -652,28 +859,28 @@ export class CommandController {
 						nowMs,
 						(report, limit) => !identity || limitMatchesActiveAccount(report, limit, identity),
 					);
-					if (quota) info += `${theme.fg("dim", quota)}\n`;
+					if (quota) info += `${currentTheme().fg("dim", quota)}\n`;
 				}
 				if (a.status === "running" || a.status === "quota_exhausted") {
 					const ctx =
 						a.contextWindow > 0
 							? `${a.contextTokens.toLocaleString()} / ${a.contextWindow.toLocaleString()} (${Math.round((a.contextTokens / a.contextWindow) * 100)}%)`
 							: `${a.contextTokens.toLocaleString()}`;
-					info += `${theme.fg("dim", "Context:")} ${ctx}\n`;
-					info += `${theme.fg("dim", "Messages:")} ${a.messages.total.toLocaleString()}\n`;
-					info += `${theme.fg("dim", "Spend:")} ${a.tokens.input.toLocaleString()} in / ${a.tokens.output.toLocaleString()} out`;
+					info += `${currentTheme().fg("dim", "Context:")} ${ctx}\n`;
+					info += `${currentTheme().fg("dim", "Messages:")} ${a.messages.total.toLocaleString()}\n`;
+					info += `${currentTheme().fg("dim", "Spend:")} ${a.tokens.input.toLocaleString()} in / ${a.tokens.output.toLocaleString()} out`;
 					if (a.cost > 0) info += `, $${a.cost.toFixed(4)}`;
 					info += "\n";
 				}
 			}
 			if (stats.active) {
-				info += `\n${theme.bold("Totals")}\n`;
-				info += `${theme.fg("dim", "Tokens:")} ${stats.tokens.total.toLocaleString()}\n`;
-				if (stats.cost > 0) info += `${theme.fg("dim", "Cost:")} $${stats.cost.toFixed(4)}\n`;
+				info += `\n${bold("Totals")}\n`;
+				info += `${currentTheme().fg("dim", "Tokens:")} ${stats.tokens.total.toLocaleString()}\n`;
+				if (stats.cost > 0) info += `${currentTheme().fg("dim", "Cost:")} $${stats.cost.toFixed(4)}\n`;
 			}
 			this.showCommandReport({
 				title: `Advisor Status (${stats.advisors.length} advisors)`,
-				body: new Text(info.trim(), 0, 0),
+				body: () => reportTextView(info.trim()),
 			});
 			return;
 		}
@@ -684,11 +891,11 @@ export class CommandController {
 			const a = stats.advisors[0];
 			const glyph = CommandController.#advisorStatusGlyph[a.status] ?? "?";
 			const label = CommandController.#advisorStatusLabel[a.status] ?? a.status;
-			info += `${theme.fg(a.status === "running" ? "success" : "error", glyph)} ${a.name} ${theme.fg("dim", `[${label}]`)}\n\n`;
+			info += `${currentTheme().fg(a.status === "running" ? "success" : "error", glyph)} ${a.name} ${currentTheme().fg("dim", `[${label}]`)}\n\n`;
 		}
 		if (model) {
-			info += `${theme.bold("Provider")}\n`;
-			info += `${theme.fg("dim", "Model:")} ${model.provider}/${model.id}\n`;
+			info += `${bold("Provider")}\n`;
+			info += `${currentTheme().fg("dim", "Model:")} ${model.provider}/${model.id}\n`;
 		}
 		if (model && usageReports) {
 			const identity = resolveActiveAdvisorAccount(model.provider, stats.advisors[0]?.sessionId);
@@ -699,87 +906,92 @@ export class CommandController {
 				(report, limit) => !identity || limitMatchesActiveAccount(report, limit, identity),
 			);
 			if (quota) {
-				info += `\n${theme.bold("Quota")}\n`;
-				info += `${theme.fg("dim", quota)}\n`;
+				info += `\n${bold("Quota")}\n`;
+				info += `${currentTheme().fg("dim", quota)}\n`;
 			}
 		}
-		info += `\n${theme.bold("Messages")}\n`;
-		info += `${theme.fg("dim", "User:")} ${stats.messages.user.toLocaleString()}\n`;
-		info += `${theme.fg("dim", "Assistant:")} ${stats.messages.assistant.toLocaleString()}\n`;
-		info += `${theme.fg("dim", "Total:")} ${stats.messages.total.toLocaleString()}\n`;
-		info += `\n${theme.bold("Context")}\n`;
+		info += `\n${bold("Messages")}\n`;
+		info += `${currentTheme().fg("dim", "User:")} ${stats.messages.user.toLocaleString()}\n`;
+		info += `${currentTheme().fg("dim", "Assistant:")} ${stats.messages.assistant.toLocaleString()}\n`;
+		info += `${currentTheme().fg("dim", "Total:")} ${stats.messages.total.toLocaleString()}\n`;
+		info += `\n${bold("Context")}\n`;
 		if (stats.contextWindow > 0) {
 			const percent = Math.round((stats.contextTokens / stats.contextWindow) * 100);
-			info += `${theme.fg("dim", "Tokens:")} ${stats.contextTokens.toLocaleString()} / ${stats.contextWindow.toLocaleString()} (${percent}%)\n`;
+			info += `${currentTheme().fg("dim", "Tokens:")} ${stats.contextTokens.toLocaleString()} / ${stats.contextWindow.toLocaleString()} (${percent}%)\n`;
 		} else {
-			info += `${theme.fg("dim", "Tokens:")} ${stats.contextTokens.toLocaleString()}\n`;
+			info += `${currentTheme().fg("dim", "Tokens:")} ${stats.contextTokens.toLocaleString()}\n`;
 		}
-		info += `\n${theme.bold("Spend")}\n`;
-		info += `${theme.fg("dim", "Input:")} ${stats.tokens.input.toLocaleString()}\n`;
-		info += `${theme.fg("dim", "Output:")} ${stats.tokens.output.toLocaleString()}\n`;
+		info += `\n${bold("Spend")}\n`;
+		info += `${currentTheme().fg("dim", "Input:")} ${stats.tokens.input.toLocaleString()}\n`;
+		info += `${currentTheme().fg("dim", "Output:")} ${stats.tokens.output.toLocaleString()}\n`;
 		if (stats.tokens.cacheRead > 0) {
-			info += `${theme.fg("dim", "Cache Read:")} ${stats.tokens.cacheRead.toLocaleString()}\n`;
+			info += `${currentTheme().fg("dim", "Cache Read:")} ${stats.tokens.cacheRead.toLocaleString()}\n`;
 		}
-		if (stats.cost > 0) info += `${theme.fg("dim", "Cost:")} $${stats.cost.toFixed(4)}\n`;
-		this.showCommandReport({ title: "Advisor Status", body: new Text(info.trim(), 0, 0) });
+		if (stats.cost > 0) info += `${currentTheme().fg("dim", "Cost:")} $${stats.cost.toFixed(4)}\n`;
+		this.showCommandReport({ title: "Advisor Status", body: () => reportTextView(info.trim()) });
 	}
 
 	/**
 	 * `/jobs`: natively the live jobs sheet the jobs pill opens (inspect and
 	 * cancel included); `/jobs full`, and text mode, a report of the running
-	 * and recent jobs (see {@link showCommandReport}).
+	 * and recent jobs (see {@link showCommandReport}). Both list the viewed
+	 * session's jobs and its subagents' as a tree (see {@link buildJobTree}).
 	 */
 	async handleJobsCommand(options?: { full?: boolean }): Promise<void> {
 		const full = options?.full === true;
-		const snapshot = this.ctx.session.getAsyncJobSnapshot({ recentLimit: 5 });
-		if (!snapshot) {
+		if (full) this.ctx.viewSession.requestJobCaptions();
+		const tree = this.ctx.viewSession.getAsyncJobTree();
+		if (!tree) {
 			this.ctx.showWarning("Async background jobs are unavailable in this session.");
 			return;
 		}
-		if (isNativeRendering() && !full) {
+		if (this.ctx.shell.native() && !full) {
 			this.ctx.showJobsSheet();
 			return;
 		}
 
 		const now = Date.now();
-		const columns = this.ctx.ui.terminal.columns ?? 100;
-		const lineWidth = Math.max(24, columns - 24);
-		let info = `${theme.fg("dim", "Running:")} ${snapshot.running.length}\n`;
-		if (snapshot.running.length === 0 && snapshot.recent.length === 0) {
-			info += `\n${theme.fg("dim", "No async jobs yet.")}`;
-			this.showCommandReport({ title: "Background Jobs", body: new Text(info, 0, 0) });
+		const columns = this.ctx.shell.size().columns;
+		let info = `${currentTheme().fg("dim", "Running:")} ${tree.running.length}\n`;
+		if (tree.running.length === 0 && tree.recent.length === 0) {
+			info += `\n${currentTheme().fg("dim", "No async jobs yet.")}`;
+			this.showCommandReport({ title: "Background Jobs", body: () => reportTextView(info) });
 			return;
 		}
 
-		// Full mode wraps here so every line, including heredoc lines and wrap
-		// continuations, keeps the two-column indent under its job row inside the
-		// report box.
-		const commandWidth = Math.max(1, columns - 6);
-		const describe = (job: AsyncJobSnapshotItem): string => {
-			if (!full) return `  ${theme.fg("dim", truncateJobLabel(job.label, lineWidth))}`;
-			const command = replaceTabs(sanitizeText(job.command ?? job.label));
-			return wrapTextWithAnsi(command, commandWidth)
-				.map(line => `  ${theme.fg("dim", line)}`)
-				.join("\n");
-		};
-
-		if (snapshot.running.length > 0) {
-			info += `\n${theme.bold("Running Jobs")}\n`;
-			for (const job of snapshot.running) {
-				info += `${renderJobLine(job, now)}\n`;
-				info += `${describe(job)}\n`;
+		// Lines under a row hang off its tree rails. Full mode wraps here so
+		// every line, including heredoc lines and wrap continuations, keeps that
+		// indent inside the report box.
+		info += "\n";
+		for (const row of buildJobTree([...tree.running, ...tree.recent], tree.agents, tree.rootId)) {
+			const guide = currentTheme().fg("dim", jobTreeGuide(row, currentTheme().symbols));
+			if (row.kind === "agent") {
+				info += `${guide}${bold(row.agent.id)}\n`;
+				continue;
+			}
+			const { job } = row;
+			// A spawned subagent's task job takes the agent's id as its id and label: name it once.
+			const agent = row.agent && row.agent.id !== job.id ? ` ${bold(row.agent.id)}` : "";
+			info += `${guide}${renderJobLine(job, now)}${agent}\n`;
+			// What the job is for leads; full mode follows it with what the command does and the whole command.
+			const text = full ? (job.command ?? job.label) : jobDisplayLabel(job);
+			if (text === job.id) continue;
+			const indent = jobTreeIndent(row, currentTheme().symbols);
+			const prefix = currentTheme().fg("dim", indent);
+			if (!full) {
+				const label = truncateJobLabel(text, Math.max(24, columns - 22 - visibleWidth(indent)));
+				info += `${prefix}${currentTheme().fg("dim", label)}\n`;
+				continue;
+			}
+			for (const line of wrapTextWithAnsi(
+				shortenEmbeddedPaths(replaceTabs(sanitizeText([job.intent, job.caption, text].filter(Boolean).join("\n")))),
+				Math.max(1, columns - 4 - visibleWidth(indent)),
+			)) {
+				info += `${prefix}${currentTheme().fg("dim", line)}\n`;
 			}
 		}
 
-		if (snapshot.recent.length > 0) {
-			info += `\n${theme.bold("Recent Jobs")}\n`;
-			for (const job of snapshot.recent) {
-				info += `${renderJobLine(job, now)}\n`;
-				info += `${describe(job)}\n`;
-			}
-		}
-
-		this.showCommandReport({ title: "Background Jobs", body: new Text(info.trimEnd(), 0, 0) });
+		this.showCommandReport({ title: "Background Jobs", body: () => reportTextView(info.trimEnd()) });
 	}
 
 	async handleUsageCommand(reports?: UsageReport[] | null): Promise<void> {
@@ -787,17 +999,23 @@ export class CommandController {
 		if (!usageReports) {
 			const provider = this.ctx.session as { fetchUsageReports?: () => Promise<UsageReport[] | null> };
 			if (!provider.fetchUsageReports) {
-				this.ctx.showWarning("Usage reporting is not configured for this session.");
+				const sessionAiu = this.ctx.session.getSessionStats().aiu;
+				if (sessionAiu) this.ctx.showUsageDashboard([], sessionAiu);
+				else this.ctx.showWarning("Usage reporting is not configured for this session.");
 				return;
 			}
 			try {
-				usageReports = await provider.fetchUsageReports();
+				usageReports = await requestUsageReports({
+					settings: this.ctx.session.settings,
+					modelRegistry: this.ctx.session.modelRegistry,
+					fetchUsageReports: provider.fetchUsageReports.bind(provider),
+				});
 			} catch (error) {
 				this.ctx.showError(`Failed to fetch usage data: ${error instanceof Error ? error.message : String(error)}`);
 			}
 		}
 
-		this.ctx.showUsageDashboard(usageReports ?? []);
+		this.ctx.showUsageDashboard(usageReports ?? [], this.ctx.session.getSessionStats().aiu);
 	}
 
 	async handleChangelogCommand(args = ""): Promise<void> {
@@ -824,47 +1042,78 @@ export class CommandController {
 		const hint =
 			view.kind === "full"
 				? ""
-				: `\n\n${theme.fg("dim", "Use")} ${theme.bold("/changelog full")} ${theme.fg("dim", "to view the complete changelog.")}`;
+				: `\n\n${currentTheme().fg("dim", "Use")} ${bold("/changelog full")} ${currentTheme().fg("dim", "to view the complete changelog.")}`;
 
 		this.#showMarkdownPanel(title, changelogMarkdown + hint);
 	}
 
 	handleHotkeysCommand(): void {
-		const bindings = { keybindings: this.ctx.keybindings };
-		if (isNativeRendering()) {
-			// A native terminal gets a dismissable sheet with keycaps instead of a markdown table.
-			const sheet = new HotkeysSheetComponent(bindings, () => {
-				handle.hide();
-				this.ctx.ui.setFocus(this.ctx.editorContainer.children[0] ?? this.ctx.editor);
-				this.ctx.ui.requestRender();
-			});
-			const handle = this.ctx.ui.showOverlay(sheet, { anchor: "center", width: "90%", maxHeight: "90%" });
-			this.ctx.ui.setFocus(sheet);
-			this.ctx.ui.requestRender();
+		if (!this.ctx.shell.native()) {
+			this.#showMarkdownPanel("Keyboard Shortcuts", buildHotkeysMarkdown(this.ctx.keybindings));
 			return;
 		}
-		this.#showMarkdownPanel("Keyboard Shortcuts", buildHotkeysMarkdown(bindings));
+		// A native terminal gets a dismissable sheet with keycaps instead of a markdown table.
+		this.#clearReport();
+		this.#closeReportSheet();
+		const { node, dispose } = createRoot(dispose => ({
+			dispose,
+			node: hotkeysSheetView({
+				keybindings: this.ctx.keybindings,
+				onClose: () => this.#closeReportSheet(),
+			}) as UiNode,
+		}));
+		this.#showSheet(node, dispose, {
+			page: false,
+			role: "omp.overlay.hotkeys",
+			head: "Keyboard shortcuts",
+			focus: node,
+		});
 	}
 
 	handleToolsCommand(): void {
 		const tools = buildToolsMarkdown({
 			tools: this.ctx.session.agent.state.tools,
-			xdevTools: this.ctx.session.getXdevToolEntries(),
+			mountedCommands: this.ctx.session.getToolCommandEntries(),
 		});
 		this.#showMarkdownPanel("Available Tools", tools);
 	}
 
-	handleContextCommand(): void {
-		const breakdown = computeSessionContextBreakdown(this.ctx.session, { snapcompactSavings: true });
-		if (breakdown.contextWindow <= 0) {
+	async handleContextCommand(): Promise<void> {
+		const session = this.ctx.session;
+		if (!session.model) {
 			this.ctx.showWarning("Context usage is unavailable: no model is selected for this session.");
 			return;
 		}
-		// Natively the body is `/context`'s own card (meters, legend, compaction mark).
-		this.showCommandReport({
-			title: "Context Usage",
-			head: contextUsageHead(breakdown),
-			body: new ContextUsageView(breakdown, theme),
+		// The estimate can wait on the first font scan. A report opened or a transcript reset
+		// meanwhile wins; turns landing meanwhile only age the savings lines.
+		const epoch = this.#reportEpoch;
+		const snapcompact = await estimateSessionSnapcompactSavings(session);
+		if (epoch !== this.#reportEpoch || session !== this.ctx.session) return;
+		const breakdown = computeSessionContextBreakdown(session, snapcompact);
+		if (!(breakdown.contextWindow > 0) || !Number.isFinite(breakdown.contextWindow)) {
+			this.ctx.showWarning("Context usage is unavailable: the model's context window is unknown or invalid.");
+			return;
+		}
+		const data = buildSessionContextView(session, breakdown);
+		this.#clearReport();
+		this.#closeReportSheet();
+		const size = this.ctx.shell.size;
+		const model = new ContextViewerModel(
+			data,
+			() => size().rows,
+			() => this.#closeReportSheet(),
+			{ columns: () => size().columns, hour12: this.ctx.shell.hour12 },
+		);
+		// The viewer rebuilds its root as it changes view: its keys are taken on the sheet.
+		const { view, dispose } = createRoot(dispose => ({ dispose, view: contextViewerView(model) }));
+		this.#showSheet(view, dispose, {
+			// A full-screen page in a terminal; natively a sheet titled by the open category.
+			page: !this.ctx.shell.native(),
+			head: () => {
+				model.rev();
+				return contextHead(model);
+			},
+			onKey: key => model.key(key.id),
 		});
 	}
 
@@ -875,7 +1124,12 @@ export class CommandController {
 		const backend = await resolveMemoryBackend(this.ctx.settings);
 
 		if (action === "view") {
-			const payload = await backend.buildDeveloperInstructions(agentDir, this.ctx.settings, this.ctx.session);
+			const payload = await backend.buildDeveloperInstructions(
+				agentDir,
+				this.ctx.sessionManager.getCwd(),
+				this.ctx.settings,
+				this.ctx.session,
+			);
 			if (!payload) {
 				this.ctx.showWarning("Memory payload is empty (memory backend off, disabled, or no memory available).");
 				return;
@@ -1004,7 +1258,7 @@ export class CommandController {
 	}
 
 	async #mmList(state: HindsightSessionState): Promise<void> {
-		const client: HindsightApi = state.client;
+		const client: HindsightClientApi = state.client;
 		try {
 			const response = await client.listMentalModels(state.bankId, { detail: "metadata" });
 			const items = response.items ?? [];
@@ -1137,6 +1391,7 @@ export class CommandController {
 					recallTagsMatch: state.recallTagsMatch,
 				},
 				config.scoping,
+				config.mentalModelMaxTokens,
 			);
 			if (seeds.length === 0) {
 				this.ctx.showStatus(`No built-in seeds apply to scoping=${config.scoping}.`);
@@ -1197,8 +1452,6 @@ export class CommandController {
 	}
 
 	async #runNewSessionFlow(options?: NewSessionOptions, label: string = "New session started"): Promise<void> {
-		this.ctx.clearTransientSessionUi();
-
 		if (this.ctx.session.isCompacting) {
 			this.ctx.session.abortCompaction();
 			while (this.ctx.session.isCompacting) {
@@ -1206,24 +1459,22 @@ export class CommandController {
 			}
 		}
 		if (!(await this.ctx.session.newSession(options))) return;
-		// A focused subagent view keeps its own history: return to the main session
-		// first so the transcript below cannot rebuild from the subagent's surviving
-		// conversation, then drop any turn-scoped anchors (coalescing timers,
-		// in-flight dispatches) the session boundary orphaned.
-		if (this.ctx.focusedAgentId) await this.ctx.unfocusSession();
+		// Unfocus any subagent before resetting the transcript so the new session starts on main.
+		await this.ctx.unfocusSession();
 		this.ctx.eventController.resetTranscriptAnchors();
 		this.ctx.resetObserverRegistry();
 		setSessionTerminalTitle(this.ctx.sessionManager.getSessionName(), this.ctx.sessionManager.getCwd());
 
-		this.ctx.statusLine.invalidate();
+		this.ctx.statusLine.refresh();
 		this.ctx.statusLine.resetActiveTime();
 		this.ctx.updateEditorBorderColor();
-		this.ctx.clearTransientSessionUi();
+		this.ctx.clearTransientSessionUi({ sessionReplaced: true });
 		this.ctx.resetTranscript();
 
-		this.ctx.present([new Spacer(1), new Text(`${theme.fg("accent", `${theme.status.success} ${label}`)}`, 1, 1)]);
+		this.ctx.present(() => successLineView(label));
 		await this.ctx.reloadTodos();
-		this.ctx.ui.requestRender(true, { clearScrollback: true });
+		// The old session's rows leave terminal scrollback too.
+		this.ctx.shell.host?.replayHistory();
 	}
 
 	async handleClearCommand(): Promise<void> {
@@ -1237,8 +1488,7 @@ export class CommandController {
 			return;
 		}
 		const stateLabel = result.closedProviderSessions === 1 ? "provider state" : "provider states";
-		this.ctx.statusLine.invalidate();
-		this.ctx.ui.requestRender();
+		this.ctx.statusLine.refresh();
 		this.ctx.showStatus(`Fresh provider session started (${result.closedProviderSessions} ${stateLabel} pruned).`);
 	}
 
@@ -1257,20 +1507,16 @@ export class CommandController {
 		// Drop the rendered transcript so the UI matches the now-empty model
 		// context (mirrors #runNewSessionFlow's teardown, minus the new session —
 		// the session id, title, and transcript file all survive).
+		this.ctx.eventController.resetTranscriptAnchors();
+		this.ctx.statusLine.refresh();
+		this.ctx.updateEditorBorderColor();
 		this.ctx.clearTransientSessionUi();
 		this.ctx.resetTranscript();
-		this.ctx.statusLine.invalidate();
-		this.ctx.updateEditorBorderColor();
 		const noun = result.droppedCount === 1 ? "message" : "messages";
-		this.ctx.present([
-			new Spacer(1),
-			new Text(
-				`${theme.fg("accent", `${theme.status.success} Context reset — ${result.droppedCount} ${noun} dropped; session continues.`)}`,
-				1,
-				1,
-			),
-		]);
-		this.ctx.ui.requestRender(true, { clearScrollback: true });
+		this.ctx.present(() =>
+			successLineView(`Context reset — ${result.droppedCount} ${noun} dropped; session continues.`),
+		);
+		this.ctx.shell.host?.replayHistory();
 	}
 
 	async handleDeleteCommand(): Promise<void> {
@@ -1281,18 +1527,20 @@ export class CommandController {
 		await this.#runNewSessionFlow({ drop: true }, "Session deleted");
 	}
 
-	async handleForkCommand(): Promise<void> {
-		if (this.ctx.session.isStreaming) {
-			this.ctx.showWarning("Wait for the current response to finish or abort it before forking.");
+	async handleForkCommand(placement?: "pane" | "window"): Promise<void> {
+		if (placement !== undefined) {
+			await this.#handleForkTerminalCommand(placement);
 			return;
 		}
-		if (this.ctx.loadingAnimation) {
-			this.ctx.loadingAnimation.stop();
-			this.ctx.loadingAnimation = undefined;
-		}
-		this.ctx.statusContainer.disposeChildren();
 
-		if (await this.#forkIntoTernPane()) return;
+		// A Tern pane fork leaves this session untouched, so it may run mid-turn.
+		const tern = resolveTernPane(this.#forkTerminalDependencies.environment());
+		if (tern && (await this.#forkIntoTern(tern, "pane")) === undefined) return;
+
+		// An in-place fork moves this process onto the new file; a running turn
+		// would finish there and leave the original transcript cut mid-turn.
+		if (this.ctx.session.isStreaming) await this.ctx.session.abort();
+		this.ctx.clearWorking();
 
 		// After a `/fork`, the current session ID is changed to the forked one,
 		// so the session ID before the fork is the one we want to show in the hint.
@@ -1306,68 +1554,213 @@ export class CommandController {
 			return;
 		}
 
-		this.ctx.statusLine.invalidate();
-		this.ctx.ui.requestRender();
+		this.ctx.statusLine.refresh();
 
-		this.ctx.present([
-			new Spacer(1),
-			new Text(
-				theme.fg(
-					"accent",
-					previousSessionId
-						? `${theme.status.success} Session forked · return to original: ${resumeCommand(previousSessionId)} or /resume ${previousSessionId}`
-						: `${theme.status.success} Session forked`,
-				),
-				1,
-				1,
+		this.ctx.present(() =>
+			successLineView(
+				previousSessionId
+					? `Session forked · return to original: ${resumeCommand(previousSessionId)} or /resume ${previousSessionId}`
+					: `Session forked`,
 			),
-		]);
+		);
+	}
+
+	async #handleForkTerminalCommand(placement: "pane" | "window"): Promise<void> {
+		const dependencies = this.#forkTerminalDependencies;
+		const environment = dependencies.environment();
+		const classified = dependencies.classifyMultiplexer(environment);
+		// Tern is no multiplexer, but opens the fork in a pane or tab of its own.
+		const tern = classified === null ? resolveTernPane(environment) : null;
+		if (tern) {
+			const refusal = await this.#forkIntoTern(tern, placement);
+			if (refusal !== undefined) this.ctx.showError(`Tern could not open the fork: ${refusal}`);
+			return;
+		}
+		const multiplexer = detectTerminalLaunchMultiplexer(environment, classified);
+		const placementInfo = getTerminalLaunchPlacement(multiplexer, placement);
+		if ("error" in placementInfo) {
+			this.ctx.showError(placementInfo.error);
+			return;
+		}
+
+		if (this.ctx.session.isStreaming) {
+			const confirmed = await this.ctx.showHookConfirm(
+				"Fork while a response is running?",
+				"The child may not include the partial response. Continue opening a fork? The current session will keep running here.",
+			);
+			if (!confirmed) return;
+		}
+
+		const initialSessionFile = this.ctx.sessionManager.getSessionFile();
+		if (!initialSessionFile) {
+			this.ctx.showError("Cannot open a fork in another terminal: the current session has not been persisted yet.");
+			return;
+		}
+
+		const childArgs = restartArgv(dependencies.argv(), FORK_LAUNCH_OVERRIDES);
+		if (hasForkApiKeyOverride(childArgs)) {
+			this.ctx.showError(
+				"Cannot open a fork in another terminal when --api-key was supplied at startup; the key cannot be forwarded without exposing it in the multiplexer command. Configure provider credentials in the auth store and retry.",
+			);
+			return;
+		}
+		const shellGrammar = placementInfo.shellGrammar;
+		if (shellGrammar === "posix") {
+			const confirmed = await this.ctx.showHookConfirm(
+				"Confirm destination shell compatibility",
+				"This fork command uses POSIX shell syntax. Continue only if the destination's configured interactive shell accepts POSIX syntax; this cannot be inferred from the current terminal.",
+			);
+			if (!confirmed) {
+				this.ctx.showWarning("Fork cancelled: POSIX shell compatibility was not confirmed for the destination.");
+				return;
+			}
+		}
+
+		let saved: boolean;
+		try {
+			saved = await this.#saveForFork();
+		} catch (error) {
+			logger.error("Failed to flush the session before opening a terminal fork", { error });
+			this.ctx.showError("Cannot open a fork in another terminal: failed to save the current session.");
+			return;
+		}
+
+		const sessionFile = this.ctx.sessionManager.getSessionFile();
+		if (!saved || !sessionFile) {
+			this.ctx.showError("Cannot open a fork in another terminal: the current session is no longer persisted.");
+			return;
+		}
+		const sourceSessionFile = path.resolve(sessionFile);
+		try {
+			await fs.access(sourceSessionFile);
+		} catch {
+			this.ctx.showError("Cannot open a fork in another terminal: the persisted session transcript is unavailable.");
+			return;
+		}
+
+		try {
+			const activeProfile = dependencies.getActiveProfile();
+			const activeModel = this.ctx.session.model;
+			if (activeProfile) childArgs.push("--profile", activeProfile);
+			if (activeModel) childArgs.push("--model", `${activeModel.provider}/${activeModel.id}`);
+			const activeThinkingLevel = this.ctx.session.configuredThinkingLevel();
+			if (activeThinkingLevel !== undefined) childArgs.push("--thinking", activeThinkingLevel);
+			// Forcing --model/--thinking marks the fork's cache shape as changed, which would
+			// drop the inherited key. Automatic candidates travel in the source header;
+			// forwarding them as --prompt-cache-key would bypass their model gate.
+			if (
+				this.ctx.session.agent.promptCacheKey !== undefined ||
+				this.ctx.sessionManager.getHeader()?.taskPromptCacheKey === undefined
+			) {
+				childArgs.push("--prompt-cache-key", this.ctx.session.agent.promptCacheKey ?? this.ctx.session.sessionId);
+			}
+			childArgs.push("--fork", sourceSessionFile);
+			// Pin only non-secret scope variables.
+			const command = [
+				...forkScopeEnvCommand({
+					PI_CODING_AGENT_DIR: this.ctx.settings.getAgentDir(),
+					PI_CONFIG_DIR: getConfigDirName(),
+					OMP_PROFILE: activeProfile,
+					PI_PROFILE: activeProfile,
+					PI_CONFIG_FILES: this.ctx.settings.getConfigFiles().join(path.delimiter),
+					PI_CODING_AGENT_SESSION_DIR: environment.PI_CODING_AGENT_SESSION_DIR,
+					XDG_DATA_HOME: environment.XDG_DATA_HOME,
+					XDG_STATE_HOME: environment.XDG_STATE_HOME,
+					XDG_CACHE_HOME: environment.XDG_CACHE_HOME,
+				}),
+				...dependencies.resolveCliEntryCmd(),
+				...childArgs,
+			];
+			const launchPlan = createDefaultTerminalLaunchRequest(
+				multiplexer,
+				placement,
+				command,
+				this.ctx.sessionManager.getCwd(),
+				shellGrammar,
+			);
+			if ("error" in launchPlan) {
+				this.ctx.showError(launchPlan.error);
+				return;
+			}
+
+			const result = await dependencies.launchTerminal(launchPlan.request);
+			if (result.warning) {
+				this.ctx.showWarning(
+					`Opened a fork in ${placementInfo.displayName}, but ${result.warning} This session continues here.`,
+				);
+				return;
+			}
+			this.ctx.showStatus(
+				`Opened a fork in ${placementInfo.displayName} (${placementInfo.placementLabel}); this session continues here.`,
+			);
+		} catch (error) {
+			logger.error("Failed to open a terminal fork", { multiplexer, error });
+			this.ctx.showError(
+				error instanceof TerminalLaunchError
+					? `Could not open a fork in ${placementInfo.displayName}: ${error.message}`
+					: `Could not open a fork in ${placementInfo.displayName}. See logs for details.`,
+			);
+		}
 	}
 
 	/**
-	 * `/fork` inside a Tern pane: ask Tern to run `omp --fork` of this session in a new pane beside
-	 * this one, which keeps the original session. False means fork in place instead: outside Tern,
-	 * an unsaved session, a Tern without `fork`, or Tern refusing it. Once the request is out, an
-	 * unconfirmed one is reported rather than retried in place, since Tern may still open the pane.
+	 * Write the session file a fork opened in another terminal reads as its omp starts. The file is
+	 * otherwise created only by the first reply, so a fork during the first turn would find none.
+	 * Resolves false when the session is not persisted at all (`--no-session`).
 	 */
-	async #forkIntoTernPane(): Promise<boolean> {
-		const tern = resolveTernPane();
-		if (!tern || !this.ctx.sessionManager.isSessionOnDisk()) return false;
+	async #saveForFork(): Promise<boolean> {
+		await this.ctx.sessionManager.ensureOnDisk();
+		await this.ctx.session.flushToDisk();
+		return this.ctx.sessionManager.isSessionOnDisk();
+	}
+
+	/**
+	 * `/fork` inside Tern pane `tern`: ask Tern to run `omp --fork` of this session in a new pane beside
+	 * this one, or for `window` in a new tab after this one's, which keeps the original session (a Tern
+	 * from before fork tabs opens a pane). Resolves undefined once the fork is Tern's, else why Tern did
+	 * not take it (an unsaved session, Tern unreachable or without `fork`, or Tern refusing it) for bare
+	 * `/fork` to fork in place and `/fork pane|window` to report. Once the request is out, an
+	 * unconfirmed one is reported here rather than retried, since Tern may still open the fork.
+	 */
+	async #forkIntoTern(tern: TernPane, placement: "pane" | "window"): Promise<string | undefined> {
 		const client = new TernSocketClient({ socketPath: tern.socketPath });
+		let forked: TernForked;
 		try {
 			try {
 				await client.connect();
 			} catch (error) {
-				logger.debug("Tern unreachable for /fork; forking in place", {
-					error: error instanceof Error ? error.message : String(error),
-				});
-				return false;
+				const message = error instanceof Error ? error.message : String(error);
+				logger.debug("Tern unreachable for /fork", { error: message });
+				return message;
 			}
-			if (!client.supports("fork")) return false;
-			// The new pane's omp reads the session file as it starts.
-			await this.ctx.session.flushToDisk();
+			if (!client.supports("fork")) return "this Tern build cannot open forks; update Tern";
+			if (!(await this.#saveForFork())) return "the current session is not persisted";
 			try {
-				await client.fork({ block: tern.pane }, { timeoutMs: TERN_FORK_TIMEOUT_MS });
+				forked = await client.fork(
+					placement === "window" ? { block: tern.pane, tab: true } : { block: tern.pane },
+					{ timeoutMs: TERN_FORK_TIMEOUT_MS },
+				);
 			} catch (error) {
 				if (error instanceof TernError && !TERN_FORK_UNCONFIRMED[error.kind]) {
 					const details = { kind: error.kind, error: error.message };
-					if (error.kind === "failed") logger.warn("Tern could not open the fork pane; forking in place", details);
-					else logger.debug("Tern refused the fork; forking in place", details);
-					return false;
+					if (error.kind === "failed") logger.warn("Tern could not open the fork", details);
+					else logger.debug("Tern refused the fork", details);
+					return error.message;
 				}
 				this.ctx.showError(
 					`Tern did not confirm the fork: ${error instanceof Error ? error.message : String(error)}`,
 				);
-				return true;
+				return undefined;
 			}
 		} finally {
 			client.close();
 		}
-		this.ctx.present([
-			new Spacer(1),
-			new Text(theme.fg("accent", `${theme.status.success} Session forked into a new pane`), 1, 1),
-		]);
-		return true;
+		const notes: string[] = [];
+		if (placement === "window" && forked.tab === undefined) notes.push("this Tern opens forks only in panes");
+		if (this.ctx.session.isStreaming) notes.push("the running response continues here, not in the fork");
+		const where = forked.tab === undefined ? "pane" : "tab";
+		this.ctx.present(() => successLineView([`Session forked into a new ${where}`, ...notes].join(" · ")));
+		return undefined;
 	}
 
 	/**
@@ -1378,20 +1771,18 @@ export class CommandController {
 	 * If the target directory does not exist, the user is asked whether to create
 	 * it. The active session file and artifacts are moved into the target
 	 * directory's session bucket so `/resume` from that directory can find it.
+	 * A running turn is interrupted first (see `#relocateSession`), and the move
+	 * leaves a notice in the transcript for the model, except in an empty
+	 * session, which moves without a word, as if it had started there.
 	 */
 	async handleMoveCommand(targetPath?: string): Promise<void> {
-		if (this.ctx.session.isStreaming) {
-			this.ctx.showWarning("Wait for the current response to finish or abort it before moving.");
-			return;
-		}
-
 		let input: string | undefined = targetPath?.trim() || undefined;
 
 		// No argument in TUI mode: open the path autocomplete overlay.
 		if (!input) {
 			const result = await this.ctx.showHookCustom<MoveOverlayResult | undefined>(
-				(_tui, _theme, _keybindings, done) =>
-					new MoveOverlay(this.ctx.sessionManager.getCwd(), done, moveDirectorySource),
+				(_ui, _theme, _keybindings, done) =>
+					moveOverlayView({ cwd: this.ctx.sessionManager.getCwd(), source: moveDirectorySource, onDone: done }),
 				{ overlay: true },
 			);
 			if (!result) return; // cancelled
@@ -1428,6 +1819,8 @@ export class CommandController {
 				return;
 			}
 		}
+		// Read before a running turn is interrupted: an empty session moves without a word.
+		const quiet = isEmptySession(this.ctx.session);
 		const moved = await this.#withSessionMove(async () => {
 			if (!isDirectory) {
 				const confirmed = await this.ctx.showHookConfirm(
@@ -1442,53 +1835,56 @@ export class CommandController {
 					return false;
 				}
 			}
+			// A turn still running would keep issuing tool calls against the directory
+			// being left, so stop it first; the paused drain keeps its withdrawn
+			// messages from restarting a turn in the old cwd while the move lands.
+			if (this.ctx.session.isStreaming) {
+				await this.ctx.session.withQueueDrainPaused(() => this.ctx.session.abort({ reason: USER_INTERRUPT_LABEL }));
+			}
 			return this.#relocateSession(resolvedPath);
 		});
-		if (moved) {
-			this.ctx.present([
-				new Spacer(1),
-				new Text(`${theme.fg("accent", `${theme.status.success} Moved to ${resolvedPath}`)}`, 1, 1),
-			]);
+		if (moved && !quiet) {
+			this.ctx.present(() => successLineView(`Moved to ${resolvedPath}`));
+			await announceSessionMove(this.ctx.session, { fromCwd: cwd, cwd: resolvedPath });
 		}
 	}
 
 	/**
-	 * `/wt [<branch>]` — fork the checkout into a new linked git worktree on
+	 * `/wt [<branch>]` — fork the checkout into a new worktree (an ovnfs
+	 * checkout when ovnfs is found, else a linked git worktree) on
 	 * `branch` (default `wt/<timestamp>`), carrying uncommitted changes along
 	 * unless `keepChanges` is false, then relocate the session there like `/move`.
-	 * Returns the worktree only when the session now lives in it.
+	 * A running turn is interrupted first — creating the worktree and cleaning the
+	 * source checkout rewrite the directory it is working in — and the move leaves
+	 * a notice in the transcript. Returns the worktree only when the session now
+	 * lives in it.
 	 */
 	async handleWorktreeCommand(
 		branch?: string,
 		options: { keepChanges?: boolean } = {},
 	): Promise<SessionWorktree | undefined> {
-		if (this.ctx.session.isStreaming) {
-			this.ctx.showWarning("Wait for the current response to finish or abort it before creating a worktree.");
-			return undefined;
-		}
 		let created: SessionWorktree | undefined;
 		await this.#withSessionMove(async () => {
 			const branchName = branch?.trim() || defaultSessionWorktreeBranch();
 			const cwd = this.ctx.sessionManager.getCwd();
-			this.ctx.statusContainer.disposeChildren();
-			const loader = new Loader(
-				this.ctx.ui,
-				spinner => theme.fg("accent", spinner),
-				text => theme.fg("muted", text),
-				`Creating worktree on ${branchName}…`,
-				getSymbolTheme().spinnerFrames,
-			);
-			this.ctx.statusContainer.addChild(loader);
-			this.ctx.ui.requestRender();
+			// Creating the worktree and cleaning the source checkout rewrite the directory a
+			// running turn works in, so stop it first; the paused drain keeps its withdrawn
+			// messages from restarting a turn in the source checkout while the move lands.
+			if (this.ctx.session.isStreaming) {
+				await this.ctx.session.withQueueDrainPaused(() => this.ctx.session.abort({ reason: USER_INTERRUPT_LABEL }));
+			}
+			this.ctx.showWorking("maintenance", { label: `Creating worktree on ${branchName}…`, startedAt: Date.now() });
 			let worktree: SessionWorktree;
 			try {
-				worktree = await createSessionWorktree(cwd, this.ctx.settings, branchName, options);
+				worktree = await createSessionWorktree(cwd, this.ctx.settings, branchName, {
+					...options,
+					session: this.ctx.sessionManager.getSessionId(),
+				});
 			} catch (err) {
 				this.ctx.showError(`Worktree creation failed: ${err instanceof Error ? err.message : String(err)}`);
 				return false;
 			} finally {
-				loader.stop();
-				this.ctx.statusContainer.disposeChildren();
+				this.ctx.clearWorking("maintenance");
 			}
 			if (worktree.cloneError) {
 				logger.warn("worktree clone fell back to plain checkout", {
@@ -1504,17 +1900,29 @@ export class CommandController {
 			if (cleanup.errorMessage !== undefined) {
 				this.ctx.showWarning(`Worktree created, but cleaning source checkout failed: ${cleanup.errorMessage}`);
 			}
-			this.ctx.present([
-				new Spacer(1),
-				new Text(
-					`${theme.fg("accent", `${theme.status.success} ${formatSessionWorktreeSummary(worktree, cleanup.cleaned)}`)}`,
-					1,
-					1,
-				),
-			]);
+			this.ctx.present(() => successLineView(formatSessionWorktreeSummary(worktree, cleanup.cleaned)));
 			return true;
 		});
+		if (created) await announceSessionMove(this.ctx.session, { fromCwd: created.sourceCwd, cwd: created.path });
 		return created;
+	}
+
+	/**
+	 * Runs the `post-checkout` hook of a worktree `/wt` created under a status spinner, then shows
+	 * its warnings. It removes only its own row, so a turn's working loader survives the hook's end;
+	 * a turn starting or ending during the hook clears the status rows, spinner included.
+	 */
+	async runWorktreeHook(worktree: SessionWorktree): Promise<void> {
+		// The status row is a turn's while one runs: the hook shows there only when it is free.
+		const shown = this.ctx.working === undefined;
+		if (shown) this.ctx.showWorking("maintenance", { label: "Running post-checkout hook…", startedAt: Date.now() });
+		let warnings: string[];
+		try {
+			warnings = await runSessionWorktreeHook(worktree, this.ctx.session);
+		} finally {
+			if (shown) this.ctx.clearWorking("maintenance");
+		}
+		for (const warning of warnings) this.ctx.showWarning(warning);
 	}
 
 	/** Save source settings before acquiring the gate for a complete relocation operation. */
@@ -1540,22 +1948,38 @@ export class CommandController {
 			this.ctx.showError(`Move failed: ${err instanceof Error ? err.message : String(err)}`);
 			return false;
 		}
-		let applied = false;
+		// A failed move applies the source cwd again after rolling the session file back. Only the last
+		// application's memory warning names where the session ends up, so it shows once they all settled.
+		let memoryWarning: string | undefined;
+		const applyCwdChange = (cwd: string, restore: boolean): Promise<boolean> => {
+			memoryWarning = undefined;
+			return this.ctx.applyCwdChange(cwd, {
+				restore,
+				onWarning: warning => {
+					memoryWarning = warning;
+				},
+			});
+		};
 		try {
-			applied = await this.ctx.applyCwdChange(resolvedPath);
-		} catch (error) {
-			await this.#restoreAfterMoveFailure(previousState, error);
-			return false;
-		}
-		if (!applied) {
-			await this.#restoreAfterMoveFailure(previousState);
-			return false;
-		}
+			let applied = false;
+			try {
+				applied = await applyCwdChange(resolvedPath, false);
+			} catch (error) {
+				await this.#restoreAfterMoveFailure(previousState, applyCwdChange, error);
+				return false;
+			}
+			if (!applied) {
+				await this.#restoreAfterMoveFailure(previousState, applyCwdChange);
+				return false;
+			}
 
-		this.ctx.updateEditorBorderColor();
-		await this.ctx.reloadTodos();
-		this.ctx.ui.requestRender();
-		return true;
+			this.ctx.updateEditorBorderColor();
+			await this.ctx.reloadTodos();
+			return true;
+		} finally {
+			// A rollback that ended in shutdown disposed the session; nothing is left to warn about.
+			if (memoryWarning && !this.ctx.session.isDisposed) this.ctx.showWarning(memoryWarning);
+		}
 	}
 
 	async handleRenameCommand(title: string): Promise<void> {
@@ -1609,45 +2033,48 @@ export class CommandController {
 		isDeferred: boolean,
 		shouldPersistCwd: boolean,
 	): Promise<boolean> {
-		this.ctx.bashComponent = new BashExecutionComponent(command, this.ctx.ui, excludeFromContext);
-
-		if (isDeferred) {
-			this.ctx.pendingMessagesContainer.addChild(this.ctx.bashComponent);
-			this.ctx.pendingBashComponents.push(this.ctx.bashComponent);
-		} else {
-			this.ctx.present(this.ctx.bashComponent);
-		}
-		this.ctx.ui.requestRender();
+		const run = new ExecRun({
+			kind: "bash",
+			source: command,
+			excluded: excludeFromContext,
+			ptyViewport: this.#ptyViewport(),
+		});
+		run.setExpanded(this.ctx.toolOutputExpanded);
+		this.ctx.bashRun = run;
+		// Provisional until the session records the run.
+		const presentation = this.ctx.presentExecRun(run, { deferred: isDeferred });
+		let detachInput: (() => void) | undefined;
+		let finished = false;
 
 		try {
-			const result = await this.ctx.session.executeBash(
-				command,
-				chunk => {
-					if (this.ctx.bashComponent) {
-						this.ctx.bashComponent.appendOutput(chunk);
-					}
-				},
-				{
-					excludeFromContext,
-					useUserShell: true,
-					// User-shell zsh/fish `!` commands run on a headless PTY; raw
-					// bytes render through the component's vterm replay (color-safe).
-					pty: {
-						...bashPtyViewport(this.ctx.ui),
-						onChunk: chunk => this.ctx.bashComponent?.appendPtyChunk(chunk),
+			const result = await this.ctx.session.executeBash(command, chunk => run.appendOutput(chunk), {
+				excludeFromContext,
+				onRecorded: message => presentation.record(message),
+				useUserShell: true,
+				// User-shell zsh/fish `!` commands run on a headless PTY; raw
+				// bytes render through the run's vterm replay (color-safe).
+				pty: {
+					...this.#ptyViewport(),
+					onChunk: chunk => void run.appendPtyChunk(chunk),
+					onStdin: write => {
+						if (finished) return;
+						// A TSP field without a mode handles printable keys itself and sends
+						// `edit` packets instead of raw input. Mark it while the PTY owns
+						// the keyboard so Tern delivers those keys to the interceptor.
+						detachInput = this.#forwardKeysToPty(run, write);
+						this.ctx.composer.setKeyPassthrough(true);
 					},
 				},
-			);
-			if (this.ctx.bashComponent) {
-				const meta = outputMeta().truncationFromSummary(result, { direction: "tail" }).get();
-				this.ctx.bashComponent.setComplete(result.exitCode, result.cancelled, {
-					output: result.output,
-					truncation: meta?.truncation,
-					artifactError: meta?.artifactError,
-					images: result.images,
-					showImages: cfgTerminalShowImages.get(this.ctx.settings),
-				});
-			}
+			});
+			const meta = outputMeta().truncationFromSummary(result, { direction: "tail" }).get();
+			run.setComplete(result.exitCode, result.cancelled, {
+				output: result.output,
+				truncation: meta?.truncation,
+				artifactError: meta?.artifactError,
+				minimized: result.minimized,
+				images: result.images,
+				showImages: cfgTerminalShowImages.get(this.ctx.settings),
+			});
 			try {
 				if (shouldPersistCwd) return await this.#applyBashResultCwd(result);
 			} catch (error) {
@@ -1658,15 +2085,44 @@ export class CommandController {
 				);
 			}
 		} catch (error) {
-			if (this.ctx.bashComponent) {
-				this.ctx.bashComponent.setComplete(undefined, false);
-			}
+			run.setComplete(undefined, false);
 			this.ctx.showError(`Bash command failed: ${error instanceof Error ? error.message : "Unknown error"}`);
 		} finally {
-			this.ctx.bashComponent = undefined;
-			this.ctx.ui.requestRender();
+			finished = true;
+			detachInput?.();
+			if (detachInput) this.ctx.composer.setKeyPassthrough(false);
+			if (this.ctx.bashRun === run) this.ctx.bashRun = undefined;
+			// The recorded run is context now (the context meter counts it), and it may have moved HEAD.
+			this.ctx.statusLine.refreshVcs();
 		}
 		return false;
+	}
+
+	/** The PTY size of a `!` run: its frame's inner area on the current terminal. */
+	#ptyViewport(): { cols: number; rows: number } {
+		const { columns, rows } = untrack(this.ctx.shell.size);
+		return { cols: Math.max(20, columns - 2), rows: Math.max(5, rows - 4) };
+	}
+
+	/**
+	 * Routes composer keystrokes to a running `!` command's PTY so it can answer
+	 * its own prompts (`read`, shell-startup questions), like a foreground job.
+	 * The interrupt key still cancels; focused dialogs and mouse reports keep
+	 * their input. Returns the detach function.
+	 */
+	#forwardKeysToPty(run: ExecRun, write: (data: string) => void): () => void {
+		return this.ctx.interceptInput(event => {
+			if (this.ctx.shell.focused() !== this.ctx.composer.field) return false;
+			if (event.type === "paste") {
+				write(`\x1b[200~${event.paste.text}\x1b[201~`);
+				return true;
+			}
+			if (event.type !== "key") return false;
+			if (this.ctx.keybindings.matches(event.key, "app.interrupt")) return false;
+			const bytes = run.ptyInput(event.key);
+			if (bytes) write(bytes);
+			return true;
+		});
 	}
 
 	async #applyBashResultCwd(result: BashResult): Promise<boolean> {
@@ -1689,51 +2145,38 @@ export class CommandController {
 
 	async handlePythonCommand(code: string, excludeFromContext = false): Promise<void> {
 		const isDeferred = this.ctx.session.isStreaming;
-		this.ctx.pythonComponent = new EvalExecutionComponent(code, this.ctx.ui, excludeFromContext);
-
-		if (isDeferred) {
-			this.ctx.pendingMessagesContainer.addChild(this.ctx.pythonComponent);
-			this.ctx.pendingPythonComponents.push(this.ctx.pythonComponent);
-		} else {
-			this.ctx.present(this.ctx.pythonComponent);
-		}
-		this.ctx.ui.requestRender();
+		const run = new ExecRun({ kind: "eval", source: code, excluded: excludeFromContext, language: "python" });
+		run.setExpanded(this.ctx.toolOutputExpanded);
+		this.ctx.pythonRun = run;
+		// Provisional until the session records the cell.
+		const presentation = this.ctx.presentExecRun(run, { deferred: isDeferred });
 
 		try {
-			const result = await this.ctx.session.executePython(
-				code,
-				chunk => {
-					if (this.ctx.pythonComponent) {
-						this.ctx.pythonComponent.appendOutput(chunk);
-					}
-				},
-				{ excludeFromContext },
-			);
-
-			if (this.ctx.pythonComponent) {
-				const meta = outputMeta().truncationFromSummary(result, { direction: "tail" }).get();
-				this.ctx.pythonComponent.setComplete(result.exitCode, result.cancelled, {
-					output: result.output,
-					truncation: meta?.truncation,
-					artifactError: meta?.artifactError,
-				});
-			}
+			const result = await this.ctx.session.executePython(code, chunk => run.appendOutput(chunk), {
+				excludeFromContext,
+				onRecorded: message => presentation.record(message),
+			});
+			const meta = outputMeta().truncationFromSummary(result, { direction: "tail" }).get();
+			run.setComplete(result.exitCode, result.cancelled, {
+				output: result.output,
+				truncation: meta?.truncation,
+				artifactError: meta?.artifactError,
+			});
 		} catch (error) {
-			if (this.ctx.pythonComponent) {
-				this.ctx.pythonComponent.setComplete(undefined, false);
-			}
+			run.setComplete(undefined, false);
 			this.ctx.showError(`Python execution failed: ${error instanceof Error ? error.message : "Unknown error"}`);
 		}
 
-		this.ctx.pythonComponent = undefined;
-		this.ctx.ui.requestRender();
+		if (this.ctx.pythonRun === run) this.ctx.pythonRun = undefined;
+		// The recorded cell is context now (the context meter counts it), and it may have moved HEAD.
+		this.ctx.statusLine.refreshVcs();
 	}
 
 	async handleCompactCommand(
 		customInstructions?: string,
 		mode?: CompactMode,
 		beforeFlush?: (outcome: CompactionOutcome) => void | Promise<void>,
-		internalGuidance?: string,
+		options?: Pick<CompactOptions, "internalGuidance" | "readerModel">,
 	): Promise<CompactionOutcome> {
 		const entries = this.ctx.sessionManager.getEntries();
 		const messageCount = entries.filter(e => e.type === "message").length;
@@ -1751,44 +2194,117 @@ export class CommandController {
 		// through as a CompactOptions field instead. That caller also dispatches
 		// the execution turn itself, so the compaction must not resume the
 		// plan-approval turn it aborted.
-		if (internalGuidance) {
+		if (options?.internalGuidance) {
 			return this.executeCompaction(
-				{ internalGuidance, suppressContinuation: true, ...(mode ? { mode } : {}) },
+				{ internalGuidance: options.internalGuidance, suppressContinuation: true, ...(mode ? { mode } : {}) },
 				false,
 				beforeFlush,
 				mode,
+				options.readerModel,
 			);
 		}
-		return this.executeCompaction(customInstructions, false, beforeFlush, mode);
+		return this.executeCompaction(customInstructions, false, beforeFlush, mode, options?.readerModel);
+	}
+
+	/**
+	 * Run the `/compact` queued for the next yield once the session goes quiet. One watcher serves the
+	 * request from the moment it is queued, so no single event (a setup that bails without an
+	 * `agent_end`) can strand it; later calls join the running watcher.
+	 * Follow-ups queued behind the request wait in `compactionQueuedMessages` and flush once it ends.
+	 */
+	runYieldCompaction(): Promise<void> {
+		this.#yieldCompactionWatcher ??= this.#watchYieldCompaction().finally(() => {
+			this.#yieldCompactionWatcher = undefined;
+		});
+		return this.#yieldCompactionWatcher;
+	}
+
+	async #watchYieldCompaction(): Promise<void> {
+		let request = this.ctx.yieldCompaction;
+		if (!request) return;
+		const session = this.ctx.session;
+		while (true) {
+			await session.waitForIdle();
+			// Input sent before the request reaches the session first, also while it is still dispatching.
+			await this.ctx.waitForSubmissionDispatches();
+			await session.waitForAdmittedSubmissions();
+			// Let a session switch commit or roll back before judging which conversation is live.
+			if (session.isSessionTransitioning) await session.waitForSessionTransition();
+			await session.waitForRunEnd();
+			if (this.ctx.session !== session) return;
+			if (this.ctx.yieldCompaction !== request) {
+				// Dequeued (and maybe queued again): serve whatever request is pending now.
+				if (!this.ctx.yieldCompaction) return;
+				request = this.ctx.yieldCompaction;
+				continue;
+			}
+			// The run yielded only once nothing can continue it: no open run, retry, queued input, pending
+			// submission, or transition. Otherwise something is mid-flight; look again.
+			if (
+				!session.isStreaming &&
+				!session.isRetrying &&
+				!session.isSessionTransitioning &&
+				!session.hasAdmittedSubmission &&
+				!session.isRunActive &&
+				session.queuedMessageCount === 0 &&
+				!this.ctx.hasPendingSubmission()
+			) {
+				break;
+			}
+			await Bun.sleep(10);
+		}
+		if (!continuesConversation(this.ctx.sessionManager, request)) {
+			// Switched sessions or navigated the tree (both may reuse this `AgentSession`): nothing queued
+			// for the old position may compact or run here.
+			this.ctx.restoreCompactionQueueToEditor();
+			return;
+		}
+		this.ctx.yieldCompaction = undefined;
+		// The request leaves; its position stays with the follow-ups it held until they flush.
+		this.ctx.compactionQueueOrigin = { sessionId: request.sessionId, leafId: request.leafId };
+		this.ctx.updatePendingMessagesDisplay();
+		if (session.isCompacting) {
+			// Another pass (auto, or an extension's `ctx.compact()`) already compacts.
+			const label = compactionLabel(request.mode, "pending", currentTheme().symbols);
+			this.ctx.showStatus(`${label} skipped: context is already compacting`);
+			while (session.isCompacting) {
+				await Bun.sleep(10);
+			}
+			await this.ctx.flushCompactionQueue({ willRetry: false });
+			return;
+		}
+		// `executeCompaction` calls the hook right before it flushes the queue; "Nothing to compact"
+		// returns before both, so the held follow-ups are released here instead.
+		let compactionFlushes = false;
+		await this.handleCompactCommand(request.instructions, request.mode, () => {
+			compactionFlushes = true;
+		});
+		if (!compactionFlushes) await this.ctx.flushCompactionQueue({ willRetry: false });
 	}
 
 	/**
 	 * TUI handler for `/shake`. `elide` drops heavy structural content,
-	 * `images` strips image blocks, and `thinking` drops all thinking blocks.
-	 * Rebuilds the chat and reports counts.
+	 * `images` strips image blocks, and `thinking` drops the thinking blocks the
+	 * request rebuilds and clears interrupted-thinking notes, keeping the turns
+	 * it replays natively. Reports counts without changing visible history.
 	 */
 	async handleShakeCommand(mode: ShakeMode): Promise<void> {
 		let result: ShakeResult;
 		try {
 			result = await this.ctx.session.shake(mode);
 		} catch (error) {
-			this.ctx.showError(`Shake failed: ${error instanceof Error ? error.message : String(error)}`);
+			const label = compactionLabel("shake", "pending", currentTheme().symbols);
+			this.ctx.showError(`${label} failed: ${error instanceof Error ? error.message : String(error)}`);
 			return;
 		}
 
-		const dropped =
-			result.toolResultsDropped +
-			result.blocksDropped +
-			(result.imagesDropped ?? 0) +
-			(result.thinkingBlocksDropped ?? 0);
-		if (dropped === 0) {
-			this.ctx.showStatus("Nothing to shake.");
+		if (!countShakenItems(result)) {
+			this.ctx.showStatus(formatShakeSummary(result));
 			return;
 		}
-		this.ctx.rebuildChatFromMessages();
-		this.ctx.statusLine.invalidate();
-		this.ctx.ui.requestRender();
-		this.ctx.showStatus(formatShakeSummary(result));
+		this.ctx.statusLine.refresh();
+		const label = compactionLabel(result.usedSpotlight ? "spotlight" : "shake", "done", currentTheme().symbols);
+		this.ctx.showStatus(formatShakeSummary(result, label));
 	}
 
 	async executeCompaction(
@@ -1796,188 +2312,108 @@ export class CommandController {
 		isAuto = false,
 		beforeFlush?: (outcome: CompactionOutcome) => void | Promise<void>,
 		mode?: CompactMode,
+		readerModel?: Model,
 	): Promise<CompactionOutcome> {
-		if (this.ctx.loadingAnimation) {
-			this.ctx.loadingAnimation.stop();
-			this.ctx.loadingAnimation = undefined;
+		const instructions = typeof customInstructionsOrOptions === "string" ? customInstructionsOrOptions : undefined;
+		const baseOptions = typeof customInstructionsOrOptions === "object" ? customInstructionsOrOptions : undefined;
+		const effectiveMode = mode ?? baseOptions?.mode;
+		const options =
+			baseOptions || effectiveMode || readerModel
+				? { ...baseOptions, mode: effectiveMode, readerModel: readerModel ?? baseOptions?.readerModel }
+				: undefined;
+		const session = this.ctx.session;
+		const background = effectiveMode !== undefined && findCompactMode(effectiveMode)?.background === true;
+		if (
+			session.isBackgroundCompacting ||
+			(background && session.isCompacting) ||
+			// A foreground `/compact` already running on this session (the composer stays usable while
+			// another view is focused).
+			(!background && this.ctx.eventController.compactionWorkingSpec(session)?.kind === "maintenance")
+		) {
+			this.ctx.showWarning("Context compaction is already in progress");
+			return "failed";
 		}
-		this.ctx.statusContainer.disposeChildren();
+		const sessionId = background ? this.ctx.sessionManager.getSessionId() : undefined;
+		const inView = () =>
+			this.ctx.viewSession === session && (!background || this.ctx.sessionManager.getSessionId() === sessionId);
 
-		const cancelHint = `(${appKey(this.ctx.keybindings, "app.interrupt")} to cancel)`;
-		const label = isAuto ? `Auto-compacting context... ${cancelHint}` : `Compacting context... ${cancelHint}`;
-		const compactingLoader = new Loader(
-			this.ctx.ui,
-			spinner => theme.fg("accent", spinner),
-			text => theme.fg("muted", text),
-			label,
-			getSymbolTheme().spinnerFrames,
-		);
-		const compactionStartMs = Date.now();
-		compactingLoader.setWorkingRow(
-			() => ({
-				label: isAuto ? "Auto-compacting context…" : "Compacting context…",
-				startedAt: compactionStartMs,
+		const verb = compactionLabel(effectiveMode, "running", currentTheme().symbols);
+		const label = `${verb}${isAuto ? " automatically" : ""}${background ? " in the background" : ""}`;
+		const startedAt = Date.now();
+		let manualSpec: WorkingSpec | undefined;
+		if (background) {
+			// The composer stays free: the run takes the status row only while no turn holds it.
+			this.ctx.hud.status.background.run.set({
+				label,
+				startedAt,
+				interruptKey: appInterruptKeys(this.ctx.keybindings)[0],
+			});
+		} else {
+			manualSpec = {
+				label: `${label}…`,
+				startedAt,
 				variant: { kind: "compaction" },
 				interruptKey: this.ctx.maintenanceInterruptKey(),
-			}),
-			() => this.ctx.interruptFromPointer(),
-		);
-		this.ctx.statusContainer.addChild(compactingLoader);
-		this.ctx.ui.requestRender();
+			};
+			this.ctx.eventController.setManualCompactionSpec(session, manualSpec);
+			if (this.ctx.viewSession === session) {
+				this.ctx.showWorking("maintenance", manualSpec);
+			}
+		}
 
 		let outcome: CompactionOutcome = "ok";
 		try {
-			const instructions = typeof customInstructionsOrOptions === "string" ? customInstructionsOrOptions : undefined;
-			const baseOptions =
-				customInstructionsOrOptions && typeof customInstructionsOrOptions === "object"
-					? customInstructionsOrOptions
-					: undefined;
-			// The slash path passes `mode` positionally; the extension path carries
-			// it inside the options object. Either source wins over no mode.
-			const effectiveMode = mode ?? baseOptions?.mode;
-			const options =
-				baseOptions || effectiveMode
-					? { ...baseOptions, ...(effectiveMode ? { mode: effectiveMode } : {}) }
-					: undefined;
-			await this.ctx.session.compact(instructions, options);
-
-			compactingLoader.stop();
-			this.ctx.statusContainer.disposeChildren();
-			this.ctx.rebuildChatFromMessages({ reuseSettledComponents: true });
-
-			this.ctx.statusLine.invalidate();
-			// Same pairing as the auto-compaction arm in event-controller: the
-			// rebuild clears the container's emission ledger, so every block
-			// re-emits on this frame while the previous copy is still in native
-			// scrollback — without a clear the collapse-disabled path appends a
-			// duplicate transcript, exactly as `/compact` reproduced (#12140).
-			this.ctx.ui.requestRender(true, { clearScrollback: true });
+			let result;
+			try {
+				result = await session.compact(instructions, options);
+			} finally {
+				if (background) {
+					this.ctx.hud.status.background.run.set(undefined);
+				} else {
+					if (manualSpec) this.ctx.eventController.clearManualCompactionSpec(session, manualSpec);
+					if (this.ctx.viewSession === session) {
+						this.ctx.clearWorking("maintenance");
+					}
+				}
+			}
+			if (inView()) {
+				const method = completedCompactionMethod(result, effectiveMode);
+				if (method !== "shake" && method !== "spotlight") {
+					this.ctx.rebuildChatFromMessages();
+					// Rebuilding resets the transcript's emission ledger (#12140).
+					this.ctx.shell.host?.replayHistory({ preserveDock: true });
+				}
+				this.ctx.statusLine.refresh();
+				this.ctx.showStatus(compactionLabel(method, "done", currentTheme().symbols));
+			}
 		} catch (error) {
-			if (error instanceof CompactionCancelledError) {
+			if (error instanceof ManualCompactionNoOpError) {
+				// Nothing changed and the transcript is already compact: callers proceed as after a summary.
+				if (inView()) this.ctx.showWarning(error.message);
+			} else if (error instanceof CompactionCancelledError) {
 				outcome = "cancelled";
-				this.ctx.showError("Compaction cancelled");
+				if (inView()) {
+					const label = compactionLabel(effectiveMode, "pending", currentTheme().symbols);
+					this.ctx.showError(
+						error.message === "Compaction cancelled"
+							? `${label} cancelled`
+							: `${label} cancelled: ${error.message}`,
+					);
+				}
 			} else {
 				outcome = "failed";
 				const message = error instanceof Error ? error.message : String(error);
-				this.ctx.showError(`Compaction failed: ${message}`);
+				logger.error("Compaction failed", { error: message });
+				if (inView()) {
+					const label = compactionLabel(effectiveMode, "pending", currentTheme().symbols);
+					this.ctx.showError(`${label} failed: ${message}`);
+				}
 			}
-		} finally {
-			compactingLoader.stop();
-			this.ctx.statusContainer.disposeChildren();
 		}
-		// Run the caller's pre-flush hook (e.g. the plan-approval model transition)
-		// before queued user input is dispatched, so any turn queued during
-		// compaction executes on the post-compaction model rather than the model
-		// compaction itself ran on.
+		// A plan approval may switch models before queued input can dispatch.
 		if (beforeFlush) await beforeFlush(outcome);
-		await this.ctx.flushCompactionQueue({ willRetry: false });
+		if (!background) await this.ctx.flushCompactionQueue({ willRetry: false });
 		return outcome;
-	}
-
-	async handleHandoffCommand(customInstructions?: string): Promise<void> {
-		if (this.ctx.session.isStreaming) {
-			this.ctx.showWarning("Wait for the current response to finish or abort it before handing off.");
-			return;
-		}
-		if (this.ctx.session.isCompacting) {
-			this.ctx.showWarning("Wait for context compaction to finish or cancel it before handing off.");
-			return;
-		}
-
-		const entries = this.ctx.sessionManager.getEntries();
-		const messageCount = entries.filter(e => e.type === "message").length;
-
-		if (messageCount < 2) {
-			this.ctx.showWarning("Nothing to hand off (no messages yet)");
-			return;
-		}
-
-		if (this.ctx.loadingAnimation) {
-			this.ctx.loadingAnimation.stop();
-			this.ctx.loadingAnimation = undefined;
-		}
-		this.ctx.statusContainer.disposeChildren();
-
-		const handoffLoader = new Loader(
-			this.ctx.ui,
-			spinner => theme.fg("accent", spinner),
-			text => theme.fg("muted", text),
-			`Generating handoff… (${appKey(this.ctx.keybindings, "app.interrupt")} to cancel)`,
-			getSymbolTheme().spinnerFrames,
-		);
-		this.ctx.statusContainer.addChild(handoffLoader);
-		this.ctx.ui.requestRender();
-
-		try {
-			// Handoff generation runs as a oneshot request; the document is then
-			// committed as a compaction entry on this session.
-			const result = await this.ctx.session.handoff(customInstructions);
-
-			if (!result) {
-				this.ctx.showError("Handoff cancelled");
-				return;
-			}
-
-			// Rebuild chat from the session, which now shows the handoff compaction divider.
-			this.ctx.clearTransientSessionUi();
-			await this.ctx.renderInitialMessages();
-			this.ctx.statusLine.invalidate();
-			this.ctx.updateEditorBorderColor();
-			await this.ctx.reloadTodos();
-
-			this.ctx.present([
-				new Spacer(1),
-				new Text(
-					`${theme.fg("accent", `${theme.status.success} Context handed off and compacted in place`)}`,
-					1,
-					1,
-				),
-			]);
-			if (result.savedPath) {
-				this.ctx.showStatus(`Handoff document saved to: ${result.savedPath}`);
-			}
-		} catch (error) {
-			const message = error instanceof Error ? error.message : String(error);
-			// `session.handoff()` normalizes genuine cancellations to this exact message; a
-			// provider error (even one named AbortError) is re-thrown verbatim so it surfaces
-			// as a real failure instead of a false "cancelled".
-			if (message === "Handoff cancelled") {
-				this.ctx.showError("Handoff cancelled");
-			} else {
-				// Persist the real failure so it is debuggable after the transient
-				// TUI error clears (#7993).
-				logger.error("Handoff failed", { error: message });
-				this.ctx.showError(`Handoff failed: ${message}`);
-			}
-		} finally {
-			this.#finishHandoffUi(handoffLoader);
-			await this.ctx.flushCompactionQueue({ willRetry: false });
-		}
-		this.ctx.ui.requestRender(true, { clearScrollback: true });
-	}
-
-	#finishHandoffUi(handoffLoader: Loader): void {
-		handoffLoader.stop();
-		// A retry/compaction event may replace the handoff overlay while transcript
-		// replay yields. Preserve it only while it still owns the status row; a
-		// reference to a loader disposed earlier must not retain the handoff overlay.
-		const maintenanceLoader = this.ctx.autoCompactionLoader ?? this.ctx.retryLoader;
-		if (maintenanceLoader && this.ctx.statusContainer.children.includes(maintenanceLoader)) return;
-		this.ctx.statusContainer.disposeChildren();
-		// `disposeChildren()` disposed any working loader mounted by a delayed
-		// `agent_start` during transcript replay, which stops its animation timer.
-		// Drop the now-frozen reference so the reconciler below never reattaches it
-		// (`ensureLoadingAnimation()` only re-adds an existing instance, never
-		// restarts it).
-		if (this.ctx.loadingAnimation) {
-			this.ctx.loadingAnimation.stop();
-			this.ctx.loadingAnimation = undefined;
-		}
-		if (this.ctx.session.isStreaming) {
-			// A new turn won the race with handoff cleanup; mount a fresh, running
-			// loader for it now that the stale reference is cleared.
-			this.ctx.ensureLoadingAnimation();
-		}
 	}
 }
 
@@ -1987,14 +2423,14 @@ const COLUMN_WIDTH_MIN = 4;
 function renderJobLine(job: AsyncJobSnapshotItem, now: number): string {
 	const duration = formatDuration(Math.max(0, (job.endTime ?? now) - job.startTime));
 	const status = formatJobStatus(job.status);
-	return `${theme.fg("dim", job.id)} ${theme.fg("dim", `[${job.type}]`)} ${status} ${theme.fg("dim", `(${duration})`)}`;
+	return `${currentTheme().fg("dim", job.id)} ${currentTheme().fg("dim", `[${job.type}]`)} ${status} ${currentTheme().fg("dim", `(${duration})`)}`;
 }
 
 function formatJobStatus(status: AsyncJobSnapshotItem["status"]): string {
-	if (status === "running") return theme.fg("warning", "running");
-	if (status === "completed") return theme.fg("success", "completed");
-	if (status === "cancelled") return theme.fg("dim", "cancelled");
-	return theme.fg("error", "failed");
+	if (status === "running") return currentTheme().fg("warning", "running");
+	if (status === "completed") return currentTheme().fg("success", "completed");
+	if (status === "cancelled") return currentTheme().fg("dim", "cancelled");
+	return currentTheme().fg("error", "failed");
 }
 
 function truncateJobLabel(label: string, maxWidth: number): string {
@@ -2048,19 +2484,17 @@ function resolveProviderUsageTotal(reports: UsageReport[]): number {
 }
 
 function formatWindowSuffix(label: string, windowLabel: string, uiTheme: Theme): string {
-	const normalizedLabel = label.toLowerCase();
-	const normalizedWindow = windowLabel.toLowerCase();
-	if (normalizedWindow === "quota window") return "";
-	if (normalizedLabel.includes(normalizedWindow)) return "";
-	return uiTheme.fg("dim", `(${windowLabel})`);
+	const shown = shownWindowLabel(label, windowLabel);
+	return shown ? uiTheme.fg("dim", `(${shown})`) : "";
 }
 
-/** ` (org)` suffix for providers whose orgName is an organization. */
+/** ` (org · plan)` suffix for providers whose orgName is an organization. */
 function orgSuffix(report: UsageReport): string {
 	const orgName = report.metadata?.orgName;
 	const orgId = report.metadata?.orgId;
 	const org = typeof orgName === "string" && orgName ? orgName : typeof orgId === "string" ? orgId : undefined;
-	return org ? ` (${org})` : "";
+	const detail = [org, usageSubscriptionPlan(report)].filter(Boolean).join(" · ");
+	return detail ? ` (${detail})` : "";
 }
 
 /** Keep the existing TUI `(plan)` layout while using the live Codex usage plan. */
@@ -2167,7 +2601,7 @@ function formatAccountHeaderRow(
 function padColumn(text: string, width: number): string {
 	const visible = visibleWidth(text);
 	if (visible >= width) return text;
-	return `${text}${padding(width - visible)}`;
+	return `${text}${" ".repeat(Math.max(0, width - visible))}`;
 }
 
 type AggregateDisplayStatus = NonNullable<UsageLimit["status"]> | "neutral";
@@ -2246,11 +2680,11 @@ function resolveResetRange(limits: UsageLimit[], nowMs: number): string | null {
 }
 
 function resolveStatusIcon(status: AggregateDisplayStatus, uiTheme: Theme): string {
-	if (status === "neutral") return uiTheme.fg("dim", uiTheme.status.info);
-	if (status === "exhausted") return uiTheme.fg("error", uiTheme.status.error);
-	if (status === "warning") return uiTheme.fg("warning", uiTheme.status.warning);
-	if (status === "ok") return uiTheme.fg("success", uiTheme.status.success);
-	return uiTheme.fg("dim", uiTheme.status.pending);
+	if (status === "neutral") return uiTheme.fg("dim", uiTheme.symbols.symbol("status.info"));
+	if (status === "exhausted") return uiTheme.fg("error", uiTheme.symbols.symbol("status.error"));
+	if (status === "warning") return uiTheme.fg("warning", uiTheme.symbols.symbol("status.warning"));
+	if (status === "ok") return uiTheme.fg("success", uiTheme.symbols.symbol("status.success"));
+	return uiTheme.fg("dim", uiTheme.symbols.symbol("status.pending"));
 }
 
 function resolveStatusColor(status: UsageLimit["status"]): "success" | "warning" | "error" | "dim" {
@@ -2309,11 +2743,11 @@ export function renderUsageReports(
 	usageModelSelectors: readonly string[] = [],
 	unavailableAccounts: readonly UnavailableUsageAccount[] = [],
 ): string {
-	const displayReports = collapseSharedUsageReports(reports);
+	const displayReports = bindExhaustedUsageWindows(collapseSharedUsageReports(reports));
 	const lines: string[] = [];
 	const latestFetchedAt = Math.max(0, ...reports.map(report => report.fetchedAt ?? 0));
 	const headerSuffix = latestFetchedAt ? ` (${formatDuration(nowMs - latestFetchedAt)} ago)` : "";
-	lines.push(uiTheme.bold(uiTheme.fg("accent", `Usage${headerSuffix}`)));
+	lines.push(bold(uiTheme.fg("accent", `Usage${headerSuffix}`)));
 	const grouped = new Map<string, UsageReport[]>();
 	for (const report of displayReports) {
 		const list = grouped.get(report.provider) ?? [];
@@ -2346,7 +2780,14 @@ export function renderUsageReports(
 		for (const report of providerReports) {
 			for (const limit of report.limits) {
 				const windowId = limit.window?.id ?? limit.scope.windowId ?? "default";
-				const key = `${formatLimitTitle(limit)}|${windowId}`;
+				// Distinct buckets can share a label and window (e.g. two weekly
+				// buckets both labelled "Gemini") and must stay separate rows instead of
+				// averaging into "50% free", so the id joins the key. Label and window
+				// stay in it too: some providers build ids positionally or per plan
+				// (kimi's `${index}`, copilot's allowance), where ids differ across
+				// accounts for the same quota. `sharedGroup` keeps the routing copies
+				// of one shared bucket together.
+				const key = limit.scope.sharedGroup ?? `${formatLimitTitle(limit)}|${windowId}|${limit.id}`;
 				const windowLabel = limit.window?.label ?? windowId;
 				const entry = limitGroups.get(key) ?? {
 					label: formatLimitTitle(limit),
@@ -2360,7 +2801,7 @@ export function renderUsageReports(
 			}
 		}
 
-		lines.push(uiTheme.bold(uiTheme.fg("accent", providerName)));
+		lines.push(bold(uiTheme.fg("accent", providerName)));
 		const activeReport =
 			provider === "openai-codex" && activeAccount
 				? ((activeAccount.accountId
@@ -2518,7 +2959,7 @@ export function renderUsageReports(
 			const statusIcon = resolveStatusIcon(status, uiTheme);
 
 			const windowSuffix = formatWindowSuffix(group.label, group.windowLabel, uiTheme);
-			lines.push(`${statusIcon} ${uiTheme.bold(group.label)} ${windowSuffix}`.trim());
+			lines.push(`${statusIcon} ${bold(group.label)} ${windowSuffix}`.trim());
 			const accountLabels = formatAccountHeaderRow(
 				sortedLimits,
 				sortedReports,
@@ -2553,7 +2994,7 @@ export function renderUsageReports(
 			const tierSuffix = typeof tier === "string" && tier ? ` ${uiTheme.fg("dim", `(${tier})`)}` : "";
 			const daybreakSuffix = report.metadata?.daybreak === true ? uiTheme.fg("success", " daybreak") : "";
 			lines.push(
-				`${uiTheme.fg("success", uiTheme.status.success)} ${label}${daybreakSuffix}${tierSuffix} ${uiTheme.fg("dim", "-- no limits")}`,
+				`${uiTheme.fg("success", uiTheme.symbols.symbol("status.success"))} ${label}${daybreakSuffix}${tierSuffix} ${uiTheme.fg("dim", "-- no limits")}`,
 			);
 		}
 		// No per-provider footer; global header shows last check.

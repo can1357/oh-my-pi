@@ -1,21 +1,34 @@
 /**
  * Bash command execution with streaming support and cancellation.
  *
- * Uses brush-core via native bindings for shell execution.
+ * Uses the embedded bash engine through native bindings for shell
+ * execution.
  */
-import { ExponentialYield } from "@oh-my-pi/pi-agent-core/utils/yield";
 import type { ImageContent } from "@oh-my-pi/pi-ai";
 import {
+	hasSeccompTracking,
+	type HeldProcess,
 	type MinimizerOptions,
+	type PipeStreams,
 	PtySession,
+	RunTrace,
 	Shell,
+	type ShellCommands,
+	type ShellDeadline,
 	type ShellFilesystem,
 	type ShellRunResult,
+	type ShellSpeech,
 } from "@oh-my-pi/pi-natives";
+import { isShellTrace, type ShellTrace } from "@oh-my-pi/pi-wire";
+import { logger } from "@oh-my-pi/pi-utils";
+import { formatOutputIncompleteNotice, formatTimeoutNotice } from "../tools/details/bash";
+import { formatRawOutputNotice } from "../tools/output-meta-format";
 import { $env } from "@oh-my-pi/pi-utils/env";
 import { isCmdShell, isExecutable, type ShellConfig } from "@oh-my-pi/pi-utils/procmgr";
+import { TerminalQueryResponder } from "@oh-my-pi/pi-utils/vterm";
 import { Settings } from "../config/settings";
-import { type OutputArtifactError, OutputSink, type OutputSummary } from "@oh-my-pi/pi-tui/tools/streaming-output";
+import type { MinimizedMeta } from "../tools/output-meta-format";
+import { type ArtifactAllocator, OutputSink, type OutputSummary } from "../tools/streaming-output";
 import {
 	resolveOutputMaxColumns,
 	resolveOutputSinkArtifactMaxBytes,
@@ -23,10 +36,22 @@ import {
 } from "../tools/output-meta";
 import { quotePosixArgv } from "../utils/shell-quote";
 import { getOrCreateSnapshot } from "../utils/shell-snapshot";
+import { StreamNewlineNormalizer } from "../utils/stream-newlines";
 import { TerminalGraphicsDecoder } from "../utils/terminal-graphics";
+import { appendImageLinks } from "../utils/image-temp";
 import { loadDirenvEnv } from "./direnv";
+import {
+	hasShellJobTransport,
+	shellJobController,
+	type ShellJobLaunch,
+	type PublishedShellJob,
+	type ShellJobAdmission,
+} from "./shell-job-controller";
+import { attachShellTrace } from "../tools/shell-viz";
 import { buildNonInteractiveEnv } from "./non-interactive-env";
-
+import { openDaemonTouch, type DaemonTouchRoute } from "../daemon/touch-client";
+import { TOUCH_ID_ENV, TOUCH_SOCK_ENV, TOUCH_SYNC_ENV, touchHookEnv } from "../eval/touch-hook/env";
+import { touchHookDir } from "../eval/touch-hook/stage";
 import {
 	cfgBashDirenv,
 	cfgBashDirenvLoadTimeoutMs,
@@ -35,10 +60,35 @@ import {
 	type ShellMinimizerSettings,
 } from "./settings";
 
+/**
+ * Environment naming the agent session a command runs for: `PI_SESSION_ID` and
+ * `PI_SESSION_FILE` (its transcript's absolute path). Every command omp runs
+ * for a session carries it (bash tool calls and their services, eval `sh()`,
+ * `!` commands, loop conditions, autoresearch runs, Git hooks run by the eval
+ * `commit` helper), so programs such as
+ * `ovnfs new` can tie what they create to the session. Both keys are always
+ * set: an empty value replaces a stale one inherited from a parent omp
+ * process, since an env overlay cannot unset.
+ */
+export function sessionShellEnv(session: { id?: string | null; file?: string | null }): {
+	PI_SESSION_ID: string;
+	PI_SESSION_FILE: string;
+} {
+	return { PI_SESSION_ID: session.id ?? "", PI_SESSION_FILE: session.file ?? "" };
+}
+
 export interface BashExecutorOptions {
 	cwd?: string;
 	/** Milliseconds before aborting the command; 0 disables the executor deadline. */
 	timeout?: number;
+	/**
+	 * The run's deadline, built from `timeout` by the caller so it can pause it while the run waits
+	 * on the user ({@link ShellDeadline.pause}); the embedded shell then counts only the rest. Only
+	 * with a positive `timeout`.
+	 */
+	deadline?: ShellDeadline;
+	/** Publish units left by an embedded-shell command before returning its root status. */
+	backgroundJobs?: ShellJobLaunch;
 	onChunk?: (chunk: string) => void;
 	/**
 	 * Receives the sink's current inline view ({@link OutputSink.preview}: the
@@ -50,31 +100,70 @@ export interface BashExecutorOptions {
 	signal?: AbortSignal;
 	/** Session key suffix to isolate shell sessions per agent */
 	sessionKey?: string;
+	/**
+	 * Session key whose persistent shell a new shell for `sessionKey` starts as a copy of
+	 * (variables, functions, aliases, options); what the run sets stays in the copy.
+	 */
+	seedSessionKey?: string;
 	/** Additional environment variables to inject */
 	env?: Record<string, string>;
-	/** Run through the configured user shell instead of brush parsing directly. */
+	/** Run through the configured user shell instead of the embedded shell parsing directly. */
 	useUserShell?: boolean;
 	/** Run supported user shells (zsh/fish) on a headless PTY; requires `useUserShell`. */
 	pty?: BashPtyOptions;
+	/**
+	 * Refuse git commands that discard or move shared work (`bash.gitGuard`),
+	 * enforced by the embedded shell's `git` builtin.
+	 */
+	gitGuard?: boolean;
+	/** ovnfs command for the git guard's separate-checkout guidance. */
+	ovnfs?: string;
 	/**
 	 * Filesystem for `scheme://` paths in this run of the embedded shell (a URL
 	 * `cwd` included). External shells and processes never see it.
 	 */
 	filesystem?: ShellFilesystem;
+	/** Speech synthesizer the embedded shell's `say` speaks through when the session has one set up. */
+	speech?: ShellSpeech;
+	/** Session tool commands the embedded shell resolves during this run. Other shells never see them. */
+	commands?: ShellCommands;
+	/**
+	 * Receives a copy of every byte crossing the command's pipes in the
+	 * embedded shell (`proc://<id>/streams`). The user-shell paths ignore it.
+	 */
+	streams?: PipeStreams;
+	/**
+	 * Receives the embedded shell's live trace of the command (omp-shell's
+	 * `RunTrace` snapshot) every {@link TRACE_POLL_MS} while it changed, and
+	 * once more after the run settles. The PTY path never calls it.
+	 */
+	onTrace?: (trace: ShellTrace) => void;
 	/**
 	 * Invoked once the embedded shell starts the command, with a probe of the
 	 * live pids it spawned (empty once the run ends). Not called on the
 	 * user-shell paths.
 	 */
 	onStart?: (pids: () => readonly number[]) => void;
-	/** Artifact path/id for full output storage */
-	artifactPath?: string;
-	artifactId?: string;
+	/**
+	 * Asked once the run settles: `false` means the agent session that owns
+	 * `sessionKey` was left (new, fork, switch, branch) while the command ran,
+	 * so the persistent shell it used is dropped instead of kept for a next call.
+	 */
+	isSessionCurrent?: () => boolean;
+	/**
+	 * `false` skips the shell output minimizer (`shellMinimizer.*`) for this run: the session's Spotlight
+	 * experiment shapes the output instead. Default: the setting decides.
+	 */
+	minimize?: boolean;
+	/** Claims the spill file for output that overflows the inline view. */
+	allocateArtifact?: ArtifactAllocator;
+	/** Mask captured output before previews or spill files expose it. */
+	sanitizeOutput?: (text: string) => string;
 	/**
 	 * Invoked when the native minimizer rewrote the command's output, giving
 	 * the caller a chance to persist the lossless original capture (typically
-	 * via the session's `ArtifactManager`). The returned id is spliced into
-	 * the sink output as `artifact://<id>` so the agent can retrieve the raw
+	 * via the session's `ArtifactManager`). The returned spill id is spliced
+	 * into the sink output as its spill URL so the agent can retrieve the raw
 	 * bytes. Return `undefined` to skip the footer.
 	 */
 	onMinimizedSave?: (
@@ -89,26 +178,56 @@ export interface BashPtyOptions {
 	rows: number;
 	/** Receives raw PTY bytes (ANSI intact) for virtual-terminal rendering. */
 	onChunk: (chunk: string) => void;
+	/**
+	 * Receives a writer for the PTY's stdin once the command starts, so the user
+	 * can answer prompts (`read`, shell-startup questions). Writes after exit are dropped.
+	 */
+	onStdin?: (write: (data: string) => void) => void;
 }
 
-export interface BashResult {
-	output: string;
+/** A command's captured output (the sink's summary, column-cap and middle-elision fields included) and how it ended. */
+export interface BashResult extends OutputSummary {
+	backgroundJobs?: readonly PublishedShellJob[];
 	exitCode: number | undefined;
 	cancelled: boolean;
 	/** True when the command was killed by its timeout deadline (not a user abort). */
 	timedOut?: boolean;
-	truncated: boolean;
-	totalLines: number;
-	totalBytes: number;
-	outputLines: number;
-	outputBytes: number;
-	artifactId?: string;
-	/** Bytes the artifact cap dropped from the saved file's middle (the artifact is a head/tail sample). */
-	artifactElidedBytes?: number;
-	artifactError?: OutputArtifactError;
+	/** The command ended through `exit` or `set -e`: the termination path, not a claim about what was left; a trailing `exit` sets it too. */
+	exited?: boolean;
+	/** The final trace snapshot of an embedded-shell run started with `onTrace`. */
+	trace?: ShellTrace;
+	/** The native minimizer's rewrite, set when its output replaced the raw stream. */
+	minimized?: MinimizedMeta;
 	workingDir?: string;
+	/** The command ended in another directory than it started in (a `cd` in it); the next command starts in its own `cwd`. */
+	movedCwd?: boolean;
+	/** The command ended with `set -e` on; the next command starts with it off. */
+	errexit?: boolean;
+	/**
+	 * The shell stopped delivering output before the command's output ended (the output
+	 * consumer stalled or failed), so `output` lacks its tail; `exitCode` is still the command's own.
+	 */
+	outputIncomplete?: boolean;
 	/** Terminal graphics extracted from raw stdout before sanitization or truncation. */
 	images?: ImageContent[];
+	/**
+	 * Set when the command overlapped another one on the session's persistent
+	 * shell and so ran in a fork of it, which saw the shell's state as of before
+	 * that command.
+	 */
+	fork?: ShellForkOutcome;
+}
+
+/** How a command that ran in a fork of the busy persistent shell ({@link BashResult.fork}) left the session. */
+export interface ShellForkOutcome {
+	/**
+	 * What it set (variables, functions, aliases, options, traps) carried back into
+	 * the session's shell, a name both set keeping the value of the command that
+	 * ended last; `false`: it stayed in the fork.
+	 */
+	carried: boolean;
+	/** It left background jobs running in the fork, where later commands' `jobs`, `wait` and `%N` miss them. */
+	jobs: boolean;
 }
 
 /** POSIX-safe variable name — gates which direnv unsets we inject into the
@@ -118,6 +237,48 @@ const SAFE_ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
 
 /** A `scheme://` working directory: it exists only in the embedded shell's injected filesystem. */
 const URL_CWD_RE = /^[a-z][a-z0-9+.-]*:\/\//i;
+
+/** Cadence of the `onTrace` poll while an embedded run is in flight. */
+const TRACE_POLL_MS = 80;
+/** Distinguishes embedded shell runs that share an enclosing tool call ID. */
+let touchStepSeq = 0;
+
+/**
+ * Polls `trace` every {@link TRACE_POLL_MS} while the run is in flight and
+ * forwards each changed snapshot, bound to the run so a card presents the
+ * run itself; `stop()` takes the final one.
+ *
+ * An invalid snapshot is logged once and skipped: the poll runs from a timer,
+ * where a throw would escape as an uncaught exception and end the session,
+ * and the trace is only a visualization of the run.
+ */
+function pollRunTrace(trace: RunTrace, onTrace: (trace: ShellTrace) => void): { stop: () => ShellTrace | undefined } {
+	let last = -1;
+	let latest: ShellTrace | undefined;
+	let warned = false;
+	const poll = () => {
+		const version = trace.version();
+		if (version === last) return;
+		last = version;
+		const snapshot: unknown = JSON.parse(trace.snapshot());
+		if (!isShellTrace(snapshot)) {
+			if (!warned) logger.warn("Native shell returned an invalid execution trace", { version });
+			warned = true;
+			return;
+		}
+		latest = snapshot;
+		attachShellTrace(latest, trace);
+		onTrace(latest);
+	};
+	const timer = setInterval(poll, TRACE_POLL_MS);
+	return {
+		stop: () => {
+			clearInterval(timer);
+			poll();
+			return latest;
+		},
+	};
+}
 
 export interface DirenvPreflightOptions {
 	/** Caller-supplied env overlay; these values win over direnv-provided ones. */
@@ -150,7 +311,7 @@ export interface DirenvPreflightOptions {
  * variables the `.envrc` removes (skipping any the caller re-supplied).
  *
  * Returns the possibly-prefixed command plus the merged env, or the inputs
- * unchanged (`env` = `callerEnv`) when direnv is off, absent, or has no `.envrc`.
+ * unchanged (`env` = `callerEnv`) when direnv is off or no trusted environment loaded.
  * Pure transform: does NOT layer non-interactive env defaults — that stays the
  * caller's job (so interactive PTY/ACP paths keep their own env shape).
  */
@@ -166,7 +327,7 @@ export async function applyDirenvPreflight(
 	// backend routes through here, so the clamp lives in one place.
 	const loadTimeoutMs =
 		opts.callerTimeoutMs !== undefined && opts.callerTimeoutMs > 0
-			? Math.min(opts.timeoutMs ?? opts.callerTimeoutMs, opts.callerTimeoutMs)
+			? Math.min(opts.timeoutMs ?? cfgBashDirenvLoadTimeoutMs.default, opts.callerTimeoutMs)
 			: opts.timeoutMs;
 	const direnvDiff =
 		opts.direnvSetting === "off" ? null : await loadDirenvEnv(cwd, { timeoutMs: loadTimeoutMs, signal: opts.signal });
@@ -180,53 +341,98 @@ export async function applyDirenvPreflight(
 	// real `unset` for those — unless the caller re-supplied the same var
 	// explicitly, in which case the caller wins.
 	const direnvUnsets = direnvDiff.unset.filter(
-		name => !(opts.callerEnv && name in opts.callerEnv) && SAFE_ENV_NAME.test(name),
+		name => !(opts.callerEnv && Object.hasOwn(opts.callerEnv, name)) && SAFE_ENV_NAME.test(name),
 	);
 	const unsetPrefix = direnvUnsets.length > 0 ? `unset -v ${direnvUnsets.join(" ")}; ` : "";
 	return { command: `${unsetPrefix}${withPrefix(command)}`, env: mergedEnv };
 }
 
 const shellSessions = new Map<string, Shell>();
-const brokenShellSessions = new Set<string>();
-const shellSessionQuarantines = new Map<string, Promise<unknown>>();
 /** Session keys with a command currently in flight on the persistent Shell. */
 const shellSessionsInUse = new Set<string>();
 
 /**
  * Shells retained past their turn because a background (`nohup`/`&`) job is
- * still running. A per-call `:async:` Shell is normally dropped at teardown,
- * which SIGKILLs its children via kill-on-drop. Keeping the reference alive lets
- * the process survive across turns; the Shell is dropped once its last
+ * still running. A per-call `:async:` Shell or a released one is normally
+ * dropped at teardown, which SIGKILLs its children via kill-on-drop. Keeping
+ * the reference alive lets the process survive across turns; the Shell is
+ * dropped once its last
  * background job exits (reaped by the poll loop below). Children stay
  * kill-on-drop, so they still die when the harness tears the Shell down on exit.
+ * Each maps to the session key it ran under, for {@link heldShellProcesses}.
  */
-const retainedShells = new Set<Shell>();
+const retainedShells = new Map<Shell, string>();
 const RETAIN_REAP_INTERVAL_MS = 5_000;
 // Native cancellation may spend two seconds unwinding the shell before its
 // N-API chunk bridge drains. The JS watchdog must not race that teardown.
 const NATIVE_TIMEOUT_FALLBACK_GRACE_MS = 5_000;
-// Upper bound on how long a quarantined session's cleanup may pend before the
-// record is force-released. Native cancellation normally settles `runPromise`
-// in ~2s, but a wedged native run (e.g. a grandchild holding the stdout pipe)
-// could otherwise leave the run promise pending for the life of the process,
-// leaking the session key in `brokenShellSessions`/`shellSessionQuarantines`
-// (#10308). The backing timer is unref'd so it never keeps the process alive.
-const QUARANTINE_CLEANUP_TIMEOUT_MS = 30_000;
+// Upper bound on how long a cancelled run that returned before its native run
+// settled keeps the persistent session busy. Native cancellation normally
+// settles `runPromise` in ~2s, but a wedged native run (e.g. a grandchild
+// holding the stdout pipe) could otherwise leave it pending for the life of the
+// process, holding the session key in use (#10308); past this bound the session
+// is dropped. The backing timer is unref'd so it never keeps the process alive.
+const CANCELLED_RUN_SETTLE_TIMEOUT_MS = 30_000;
+// Native cancellation drops externals with TERM, then sends KILL from a
+// background thread after the one-second grace. Keep a shutdown barrier even
+// after the bash result has returned, so process exit cannot cut off that KILL.
+const abortedShells = new Map<string, Set<Promise<void>>>();
+const ABORT_KILL_GRACE_MS = 1_250;
+const ABORT_CLEANUP_LIMIT_MS = 5_000;
 
-async function retainShellWithLiveBackgroundJobs(shell: Shell): Promise<void> {
+function trackAbortedShell(
+	agentSessionKey: string | undefined,
+	runPromise: Promise<ShellRunResult>,
+	abortPromise: Promise<void>,
+): void {
+	if (!agentSessionKey) return;
+	const pending = abortedShells.get(agentSessionKey) ?? new Set<Promise<void>>();
+	abortedShells.set(agentSessionKey, pending);
+	const deadline = Promise.withResolvers<void>();
+	const timer = setTimeout(deadline.resolve, ABORT_CLEANUP_LIMIT_MS);
+	timer.unref?.();
+	const cleanup = Promise.race([
+		Promise.allSettled([runPromise, abortPromise]).then(() => Bun.sleep(ABORT_KILL_GRACE_MS)),
+		deadline.promise,
+	]).finally(() => clearTimeout(timer));
+	pending.add(cleanup);
+	void cleanup.then(() => {
+		pending.delete(cleanup);
+		if (pending.size === 0 && abortedShells.get(agentSessionKey) === pending) abortedShells.delete(agentSessionKey);
+	});
+}
+
+/** Wait for an agent session's cancelled commands to finish native TERM→KILL escalation before exit. */
+export async function drainAbortedShells(agentSessionKey: string | undefined): Promise<void> {
+	if (!agentSessionKey) return;
+	const asyncPrefix = `${agentSessionKey}:async:`;
+	const pending: Promise<void>[] = [];
+	for (const [key, cleanups] of abortedShells) {
+		if (isShellSessionOwnedBy(key, agentSessionKey) || key.startsWith(asyncPrefix)) pending.push(...cleanups);
+	}
+	await Promise.all(pending);
+}
+
+/** Keeps `shell` alive while it has live background jobs; whether it had any. */
+async function retainShellWithLiveBackgroundJobs(shell: Shell, sessionKey: string): Promise<boolean> {
+	// Observed jobs have their own pins. A shell shared with unobserved runs (e.g. `!cmd`)
+	// still needs the old retention path if one of those left an external behind.
+	const onlyObserved = () =>
+		hasShellJobTransport(shell) && !shell.heldProcesses().some(proc => proc.job === undefined);
+	if (onlyObserved()) return false;
 	let live: number;
 	try {
 		live = await shell.liveBackgroundJobCount();
 	} catch {
-		return;
+		return false;
 	}
-	if (live <= 0) return;
-	retainedShells.add(shell);
+	if (live <= 0) return false;
+	retainedShells.set(shell, sessionKey);
 	const interval = setInterval(() => {
 		void shell
 			.liveBackgroundJobCount()
 			.then(remaining => {
-				if (remaining > 0) return;
+				if (remaining > 0 && !onlyObserved()) return;
 				clearInterval(interval);
 				retainedShells.delete(shell);
 			})
@@ -236,65 +442,136 @@ async function retainShellWithLiveBackgroundJobs(shell: Shell): Promise<void> {
 			});
 	}, RETAIN_REAP_INTERVAL_MS);
 	interval.unref?.();
+	return true;
 }
 
 /**
- * A timer promise that resolves after {@link QUARANTINE_CLEANUP_TIMEOUT_MS}.
- * Used to bound quarantine cleanup; the timer is unref'd so it never keeps the
- * process alive on its own.
+ * A timer promise that resolves after {@link CANCELLED_RUN_SETTLE_TIMEOUT_MS};
+ * the timer is unref'd so it never keeps the process alive on its own.
  */
-function quarantineCleanupDeadline(): Promise<void> {
+function cancelledRunSettleDeadline(): Promise<void> {
 	const { promise, resolve } = Promise.withResolvers<void>();
-	const timer = setTimeout(resolve, QUARANTINE_CLEANUP_TIMEOUT_MS);
+	const timer = setTimeout(resolve, CANCELLED_RUN_SETTLE_TIMEOUT_MS);
 	timer.unref?.();
 	return promise;
 }
 
-function quarantineShellSession(
-	sessionKey: string,
-	runPromise: Promise<ShellRunResult>,
-	abortCleanupPromise: Promise<void> | undefined,
-): void {
-	brokenShellSessions.add(sessionKey);
-	const settled = abortCleanupPromise
-		? Promise.allSettled([runPromise, abortCleanupPromise])
-		: Promise.allSettled([runPromise]);
-	// Defensive bound: a never-settling `runPromise` must not pin the quarantine
-	// record for the life of the process (#10308).
-	const cleanup = Promise.race([settled, quarantineCleanupDeadline()]);
-	shellSessionQuarantines.set(sessionKey, cleanup);
-	void cleanup
-		.finally(() => {
-			if (shellSessionQuarantines.get(sessionKey) === cleanup) {
-				shellSessionQuarantines.delete(sessionKey);
-				brokenShellSessions.delete(sessionKey);
-			}
-		})
-		.catch(() => undefined);
+/** A persistent Shell whose command ended, and the command's options. */
+interface ShellRelease {
+	sessionKey: string;
+	shell: Shell;
+	options: BashExecutorOptions | undefined;
 }
 
 /**
- * Drops every persistent Shell owned by an agent session (keys built with
- * `agentSessionKey` as the {@link BashExecutorOptions.sessionKey}). The map is
- * process-global, so without this each disposed session keeps its native shell
- * for the life of the process. A Shell with live background jobs is retained
- * until they exit, matching the `:async:` teardown; an in-flight run keeps its
- * own reference and drops the Shell when it settles.
+ * Ends a command's turn on the persistent `shell` cached under `sessionKey`.
+ * The session stays cached, background jobs included, unless `reset` (its state
+ * is unknown: the run failed or never settled), it was released or left while
+ * in use, or it belongs to a single `:async:` job.
  */
-export function releaseShellSessions(agentSessionKey: string | undefined): void {
-	if (!agentSessionKey) return;
-	const prefix = `${agentSessionKey}\n`;
-	for (const [key, shell] of shellSessions) {
-		if (!key.startsWith(prefix)) continue;
-		shellSessions.delete(key);
-		if (!shellSessionsInUse.has(key)) void retainShellWithLiveBackgroundJobs(shell);
+async function releasePersistentShell(
+	{ sessionKey, shell, options }: ShellRelease,
+	{ reset }: { reset: boolean },
+): Promise<void> {
+	shellSessionsInUse.delete(sessionKey);
+	const releasedWhileInUse = shellSessions.get(sessionKey) !== shell;
+	if (
+		!reset &&
+		!releasedWhileInUse &&
+		!options?.sessionKey?.includes(":async:") &&
+		options?.isSessionCurrent?.() !== false
+	) {
+		return;
+	}
+	// `:async:` keys are per-job (jobId is unique), and a left session is never
+	// asked for again, so the Shell would otherwise stay in the process-global
+	// map forever after completion. A session removed by `releaseShellSessions()`
+	// while in use deferred background-job retention until its in-flight command
+	// settled here.
+	if (!releasedWhileInUse) {
+		shellSessions.delete(sessionKey);
+	}
+	// Dropping the only reference to a per-call `:async:` or released Shell
+	// SIGKILLs any `nohup`/`&` children (kill-on-drop). If the command left a live
+	// background job, retain the Shell so the process survives across turns; it is
+	// reaped once its last job exits and still dies with the harness. A reset
+	// session tears down.
+	if (!reset) {
+		await retainShellWithLiveBackgroundJobs(shell, sessionKey);
 	}
 }
 
-function resolveShellCwd(cwd: string | undefined): string | undefined {
-	// Preserve the caller's logical cwd string. Brush uses this value to update `PWD` and its
-	// internal working directory, so realpathing here collapses symlinks before the shell sees them.
-	return cwd;
+/**
+ * {@link releasePersistentShell} for a cancelled command that returned before its
+ * native run settled (an abort, or the JS watchdog): the session stays in use, so
+ * overlapping commands run on forks of it, until the run settles and the session
+ * carries on as after Ctrl+C. A run still pending at the deadline is wedged; its
+ * session is dropped.
+ */
+function releaseOnceSettled(
+	release: ShellRelease,
+	runPromise: Promise<ShellRunResult>,
+	abortCleanupPromise: Promise<void>,
+): void {
+	const settled = Promise.allSettled([runPromise, abortCleanupPromise]).then(() => true);
+	const deadline = cancelledRunSettleDeadline().then(() => false);
+	void Promise.race([settled, deadline]).then(usable => releasePersistentShell(release, { reset: !usable }));
+}
+
+/** A surface label as it appears in a namespaced shell key (`loop-condition`). */
+const SHELL_SESSION_LABEL = /^[A-Za-z][A-Za-z0-9_-]*$/;
+
+/**
+ * Whether a shell cache key belongs to `agentSessionKey`, matching the session
+ * key the shell was cached under: the id itself (the bash tool's own shells) or
+ * one namespace of it, `<label>:<id>` (a `/loop` condition uses
+ * `loop-condition:<id>`). A per-job `<id>:async:<jobId>` key names no session,
+ * and a label must read like one, so a key whose prefix is
+ * a path (`/work/repo:main`) is another session's, not a namespace.
+ * The id itself is matched before any colon is read, so a session whose own id
+ * contains one (a cwd-derived `/work/repo:main`) still releases its shells.
+ */
+function isShellSessionOwnedBy(key: string, agentSessionKey: string): boolean {
+	const sessionField = key.split("\n", 1)[0];
+	if (sessionField === agentSessionKey) return true;
+	const separator = sessionField.indexOf(":");
+	if (separator === -1) return false;
+	if (!SHELL_SESSION_LABEL.test(sessionField.slice(0, separator))) return false;
+	return sessionField.slice(separator + 1) === agentSessionKey;
+}
+
+/**
+ * Drops every persistent Shell owned by an agent session (see
+ * {@link isShellSessionOwnedBy}: the id itself or one namespace of it). The map
+ * is process-global, so without this each disposed session keeps its native
+ * shell for the life of the process. A Shell with live background jobs is
+ * retained until they exit, matching the `:async:` teardown; an in-flight run
+ * keeps its own reference and retains live background jobs when it settles.
+ */
+export function releaseShellSessions(agentSessionKey: string | undefined): void {
+	if (!agentSessionKey) return;
+	for (const [key, shell] of shellSessions) {
+		if (!isShellSessionOwnedBy(key, agentSessionKey)) continue;
+		shellSessions.delete(key);
+		if (!shellSessionsInUse.has(key)) void retainShellWithLiveBackgroundJobs(shell, key);
+	}
+}
+
+/**
+ * Every live external the shells of an agent session hold, in or between runs (`&`/`nohup &`
+ * jobs left running included), with whether the shell's `nohup` started it: its persistent
+ * shells, its per-job `:async:` shells, and the shells retained for their background jobs.
+ * Covers what the `OMP_BASH_SESSION` environment scan cannot see (macOS hides platform
+ * binaries' env), and tells the shell's `nohup` (which does not mask SIGHUP) apart.
+ */
+export function heldShellProcesses(agentSessionKey: string | undefined): HeldProcess[] {
+	if (!agentSessionKey) return [];
+	const asyncPrefix = `${agentSessionKey}:async:`;
+	const owned = (key: string) => isShellSessionOwnedBy(key, agentSessionKey) || key.startsWith(asyncPrefix);
+	const held: HeldProcess[] = [];
+	for (const [key, shell] of shellSessions) if (owned(key)) held.push(...shell.heldProcesses());
+	for (const [shell, key] of retainedShells) if (owned(key)) held.push(...shell.heldProcesses());
+	return held;
 }
 
 /** Translate `ShellMinimizerSettings` into native `MinimizerOptions`, or `undefined` when disabled. */
@@ -469,6 +746,12 @@ async function executeUserShellPty(run: {
 	dump: (notice?: string) => Promise<OutputSummary & { images?: ImageContent[] }>;
 }): Promise<BashResult> {
 	const session = new PtySession();
+	const newlines = new StreamNewlineNormalizer();
+	// Nothing plays terminal behind this PTY, so a probing program (gh, termenv)
+	// waits out its reply timeout (#10214). Answer its queries from the output.
+	// ConPTY answers its own session-start cursor handshake (crates/natives/src/pty.rs),
+	// so that one query stays unanswered on Windows.
+	const responder = new TerminalQueryResponder({ hostCursorHandshake: process.platform === "win32" });
 	const result = await session.startArgv(
 		{
 			application: run.shell,
@@ -482,11 +765,29 @@ async function executeUserShellPty(run: {
 		},
 		(err, chunk) => {
 			if (err || !chunk) return;
+			const reply = responder.feed(chunk);
+			if (reply) {
+				try {
+					session.write(reply);
+				} catch {
+					// The command exited between its output and the reply.
+				}
+			}
 			run.pty.onChunk(chunk);
 			// Preserve raw bytes for the terminal display, but extract graphics
 			// before the transcript sink sanitizes or truncates the clean text.
 			const clean = run.graphics.push(chunk);
-			if (clean) run.sink.push(clean.replace(/\r\n?/gu, "\n"));
+			if (clean) run.sink.push(newlines.push(clean));
+		},
+		err => {
+			if (err) return;
+			run.pty.onStdin?.(data => {
+				try {
+					session.write(data);
+				} catch {
+					// The command exited between the keystroke and the write.
+				}
+			});
 		},
 	);
 	if (result.timedOut) {
@@ -494,18 +795,14 @@ async function executeUserShellPty(run: {
 			exitCode: undefined,
 			cancelled: true,
 			timedOut: true,
-			...(await run.dump(
-				run.timeoutMs !== undefined
-					? `Command timed out after ${Math.round(run.timeoutMs / 1000)} seconds`
-					: "Command timed out",
-			)),
+			...(await run.dump(formatTimeoutNotice(run.timeoutMs))),
 		};
 	}
 	if (result.cancelled) {
 		return {
 			exitCode: undefined,
 			cancelled: true,
-			...(await run.dump("Command cancelled")),
+			...(await run.dump("cancelled")),
 		};
 	}
 	return {
@@ -534,9 +831,11 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 		supportsAutoUserShell(shell) &&
 		$env.PI_NO_PTY !== "1" &&
 		!isPersistentShellCdCommand(command);
-	const minimizer = buildMinimizerOptions(cfgShellMinimizer.get(settings));
+	const minimizer = options?.minimize === false ? undefined : buildMinimizerOptions(cfgShellMinimizer.get(settings));
 
-	const commandCwd = resolveShellCwd(options?.cwd);
+	// Preserve the caller's logical cwd string. The embedded shell uses this value to update `PWD` and its
+	// internal working directory, so realpathing here collapses symlinks before the shell sees them.
+	const commandCwd = options?.cwd;
 	const virtualCwd = commandCwd !== undefined && URL_CWD_RE.test(commandCwd);
 	if (virtualCwd && (usePty || !options?.filesystem)) {
 		throw new Error(`Working directory ${commandCwd} needs the embedded shell with an injected filesystem`);
@@ -559,10 +858,10 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 			commandPrefix: prefix,
 		}),
 	]);
-	const commandEnv = buildNonInteractiveEnv(preflight.env);
+	const commandEnv = buildNonInteractiveEnv(preflight.env, { inheritLocale: options?.useUserShell === true });
 	const runCdInPersistentShell = options?.useUserShell === true && !prefix && isPersistentShellCdCommand(command);
 	// Never wrap in cmd.exe: it is only the Windows no-bash fallback for spawn
-	// paths, and the embedded brush shell runs the POSIX line better directly.
+	// paths, and the embedded shell runs the POSIX line better directly.
 	const finalCommand =
 		options?.useUserShell === true && !bashShell && !isCmdShell(shell) && !runCdInPersistentShell
 			? buildUserShellCommand(shell, args, preflight.command)
@@ -580,8 +879,8 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 						onPreview?.(sink.preview());
 					}
 				: undefined,
-		artifactPath: options?.artifactPath,
-		artifactId: options?.artifactId,
+		allocateArtifact: options?.allocateArtifact,
+		sanitizeOutput: options?.sanitizeOutput,
 		headBytes: resolveOutputSinkHeadBytes(settings),
 		artifactMaxBytes: resolveOutputSinkArtifactMaxBytes(settings),
 		maxColumns: resolveOutputMaxColumns(settings),
@@ -606,8 +905,11 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 			if (tail) sink.push(tail);
 			decodedImages = await graphics.images();
 		}
+		const summary = await sink.dump(notice);
+		const output = await appendImageLinks(summary.output, decodedImages);
 		return {
-			...(await sink.dump(notice)),
+			...summary,
+			output,
 			...(decodedImages.length > 0 ? { images: decodedImages } : {}),
 		};
 	};
@@ -616,7 +918,7 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 		return {
 			exitCode: undefined,
 			cancelled: true,
-			...(await dump("Command cancelled")),
+			...(await dump("cancelled")),
 		};
 	}
 
@@ -641,33 +943,59 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 		}
 	}
 
+	// The embedded shell reads its builtin switches from the session env; a
+	// different env also keys a separate persistent session.
+	const sessionEnv = options?.gitGuard
+		? { ...shellEnv, PI_GIT_GUARD: "1", PI_GIT_GUARD_OVNFS: options.ovnfs ?? "" }
+		: shellEnv;
+	// Daemon-backed commands like ovnfs report over the touch channel even on Linux: the writes
+	// happen outside the invoking process tree. Only interpreter preloads are redundant with seccomp.
+	const touchTracked = Boolean(options?.filesystem?.onFileChange);
+	const seccompTracking = touchTracked && hasSeccompTracking();
+	const preloadHooks = touchTracked && !seccompTracking;
 	const shellOptions = {
-		sessionEnv: shellEnv,
+		sessionEnv,
 		snapshotPath: snapshotPath ?? undefined,
 		minimizer,
 	};
-	const sessionKey = buildSessionKey(shell, prefix, snapshotPath, shellEnv, options?.sessionKey, minimizer);
-	const persistentSessionBroken = brokenShellSessions.has(sessionKey);
-	if (persistentSessionBroken) {
-		shellSessions.delete(sessionKey);
-	}
+	const sessionKey = buildSessionKey(shell, prefix, snapshotPath, sessionEnv, options?.sessionKey, minimizer);
 
 	// A persistent Shell runs one command at a time (the native session is a
 	// mutex-guarded queue and `abort()` kills every in-flight run on it). When
 	// parallel bash calls overlap on the same key, the first one owns the
-	// persistent session; the rest degrade to isolated one-shot shells — the
-	// same path quarantined sessions take.
+	// persistent session; the rest run in one-shot forks of it, which start
+	// from the session's state before the owner's command and carry what they
+	// set back into it once they end. A cancelled command keeps owning the
+	// session until its native run settles.
 	const sessionBusy = shellSessionsInUse.has(sessionKey);
-	let shellSession = persistentSessionBroken || sessionBusy ? undefined : shellSessions.get(sessionKey);
-	if (!shellSession && !persistentSessionBroken && !sessionBusy) {
-		shellSession = new Shell(shellOptions);
+	let shellSession = sessionBusy ? undefined : shellSessions.get(sessionKey);
+	if (!shellSession && !sessionBusy) {
+		const seed =
+			options?.seedSessionKey === undefined
+				? undefined
+				: shellSessions.get(
+						buildSessionKey(shell, prefix, snapshotPath, sessionEnv, options.seedSessionKey, minimizer),
+					);
+		shellSession = seed?.fork() ?? new Shell(shellOptions);
 		shellSessions.set(sessionKey, shellSession);
 	}
-	const executionShell = shellSession ?? new Shell(shellOptions);
-	const ownsPersistentSession = shellSession !== undefined;
-	if (ownsPersistentSession) {
+	const busyShell = sessionBusy ? shellSessions.get(sessionKey) : undefined;
+	const executionShell = shellSession ?? busyShell?.fork() ?? new Shell(shellOptions);
+	if (shellSession) {
 		shellSessionsInUse.add(sessionKey);
 	}
+	// A fork's run settled: carry what it set into the session's shell, and keep
+	// the fork alive while background jobs it started run (dropping it kills them).
+	const launch = options?.useUserShell ? undefined : options?.backgroundJobs;
+	const controller = launch && shellJobController(launch.manager);
+	let admission: ShellJobAdmission | undefined;
+	let published: PublishedShellJob[] | undefined;
+	const settleFork = async (): Promise<{ fork?: ShellForkOutcome }> => {
+		if (!sessionBusy) return {};
+		const carried = busyShell?.adopt(executionShell) ?? false;
+		const jobs = launch ? !!published?.length : await retainShellWithLiveBackgroundJobs(executionShell, sessionKey);
+		return { fork: { carried, jobs } };
+	};
 	const userSignal = options?.signal;
 	const runAbortController = new AbortController();
 	let abortCleanupPromise: Promise<void> | undefined;
@@ -700,28 +1028,94 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 		const fallbackTimeoutMs = nativeOwnsTimeout
 			? deadlineTimeoutMs + NATIVE_TIMEOUT_FALLBACK_GRACE_MS
 			: deadlineTimeoutMs;
-		timeoutTimer = setTimeout(() => {
-			// Explicit timeouts are enforced inside pi-natives via `timeoutMs`.
+		let fallbackAt = performance.now() + fallbackTimeoutMs;
+		const onDeadline = (): void => {
+			// A timer can fire early by the clock the deadline and wall time use: after the
+			// host slept, timers count the sleep while the native deadline does not. Wait out
+			// the rest, or a running command is reported timed out (and the backend hung)
+			// with wall time well under its deadline.
+			const remainingMs = fallbackAt - performance.now();
+			if (remainingMs > 0) {
+				timeoutTimer = setTimeout(onDeadline, remainingMs);
+				return;
+			}
+			// A paused deadline is still running for the native shell: re-check after the grace while
+			// it is paused, and once it runs again, at its own end plus the grace.
+			const deadlineLeftMs = options?.deadline ? options.deadline.remainingMs() : 0;
+			if (deadlineLeftMs !== 0) {
+				const nextMs = (deadlineLeftMs ?? 0) + NATIVE_TIMEOUT_FALLBACK_GRACE_MS;
+				fallbackAt = performance.now() + nextMs;
+				timeoutTimer = setTimeout(onDeadline, nextMs);
+				return;
+			}
+			// Explicit timeouts are enforced inside omp-natives via `timeoutMs`.
 			// Give native cancellation time to flush pipeline output and drain the
-			// N-API bridge before this result-only watchdog quarantines the run.
+			// N-API bridge before this result-only watchdog gives up on the run.
 			if (!nativeOwnsTimeout) {
 				abortCurrentExecution();
 			}
 			timeoutDeferred.resolve("timeout");
-		}, fallbackTimeoutMs);
+		};
+		timeoutTimer = setTimeout(onDeadline, fallbackTimeoutMs);
 	}
 
+	let touchRoute: DaemonTouchRoute | undefined;
 	let resetSession = false;
+	// Set when the command returns before its native run settled.
+	let unsettled: { run: Promise<ShellRunResult>; cleanup: Promise<void> } | undefined;
+	const runTrace = options?.onTrace ? new RunTrace(finalCommand) : undefined;
+	const tracePoll = runTrace && options?.onTrace ? pollRunTrace(runTrace, options.onTrace) : undefined;
+	// The last snapshot once the run settled (any outcome); `stop()` is idempotent past the first call.
+	let finalTrace: ShellTrace | undefined;
+	const settleTrace = (): { trace: ShellTrace } | Record<string, never> => {
+		if (tracePoll) {
+			finalTrace ??= tracePoll.stop();
+		}
+		return finalTrace ? { trace: finalTrace } : {};
+	};
 
 	try {
+		const hooks = preloadHooks ? touchHookEnv(await touchHookDir(), commandEnv) : undefined;
+		if (touchTracked) {
+			const step = commandEnv.PI_TOOL_CALL_ID || "bash";
+			touchRoute = await openDaemonTouch(`${step}:${++touchStepSeq}`);
+		}
+		if (userSignal?.aborted || runAbortController.signal.aborted) {
+			return {
+				exitCode: undefined,
+				cancelled: true,
+				...settleTrace(),
+				...(await dump("cancelled")),
+			};
+		}
+		const runEnv = touchRoute
+			? {
+					...commandEnv,
+					...hooks,
+					[TOUCH_SOCK_ENV]: touchRoute.sock,
+					[TOUCH_ID_ENV]: touchRoute.id,
+					[TOUCH_SYNC_ENV]: "0",
+					...(seccompTracking && options?.ovnfs ? { PI_TOUCH_OVNFS: options.ovnfs } : {}),
+				}
+			: commandEnv;
+		if (controller && launch) {
+			admission = controller.admit(executionShell, launch);
+		}
 		const runPromise = executionShell.run(
 			{
 				command: finalCommand,
 				cwd: commandCwd,
-				env: commandEnv,
+				env: runEnv,
+				observeJobs: admission !== undefined,
+				jobLimit: admission?.jobLimit,
 				timeoutMs: nativeTimeoutMs,
+				deadline: nativeTimeoutMs === undefined ? undefined : options?.deadline,
 				signal: runAbortController.signal,
 				filesystem: options?.filesystem,
+				speech: options?.speech,
+				commands: options?.commands,
+				streams: options?.streams,
+				trace: runTrace,
 			},
 			(err, chunk) => {
 				if (!err) {
@@ -731,8 +1125,7 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 		);
 		options?.onStart?.(() => executionShell.pids());
 
-		const ey = new ExponentialYield();
-		const winner = await ey.race<
+		const winner = await Promise.race<
 			{ kind: "result"; result: ShellRunResult } | { kind: "timeout" } | { kind: "abort" }
 		>([
 			runPromise.then(result => ({ kind: "result" as const, result })),
@@ -743,27 +1136,38 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 		if (winner.kind === "timeout" || winner.kind === "abort") {
 			acceptingChunks = false;
 			const cleanupPromise = abortShell();
-			if (shellSession) {
-				resetSession = true;
-				quarantineShellSession(sessionKey, runPromise, cleanupPromise);
-			} else {
-				void Promise.allSettled([runPromise, cleanupPromise]);
+			if (controller && admission) {
+				const held = admission;
+				admission = undefined;
+				void runPromise
+					.then(
+						result => controller.discard(executionShell, result.jobs),
+						() => {},
+					)
+					.finally(() => held.release());
 			}
-			let notice = "Command cancelled";
+			if (shellSession) {
+				unsettled = { run: runPromise, cleanup: cleanupPromise };
+			} else {
+				void Promise.allSettled([runPromise, cleanupPromise]).then(settleFork);
+			}
+			if (winner.kind === "abort") {
+				trackAbortedShell(options?.sessionKey, runPromise, cleanupPromise);
+			}
+			let notice = "cancelled";
 			if (winner.kind === "timeout" && deadlineTimeoutMs !== undefined) {
-				const seconds = Math.round(deadlineTimeoutMs / 1000);
 				// With an explicit timeout the native shell owns enforcement and
 				// this JS timer is only a backstop. If it still wins, the native
 				// run never returned — any output is stuck in the undrained pipe,
 				// so this is not a confirmed empty run (#10308).
-				notice = nativeOwnsTimeout
-					? `Command timed out after ${seconds} seconds; the shell backend did not respond, so any output above may be incomplete`
-					: `Command timed out after ${seconds} seconds`;
+				notice = formatTimeoutNotice(deadlineTimeoutMs);
+				if (nativeOwnsTimeout) notice += "; shell unresponsive, output may be incomplete";
 			}
 			return {
 				exitCode: undefined,
 				cancelled: true,
 				...(winner.kind === "timeout" ? { timedOut: true } : {}),
+				...settleTrace(),
 				...(await dump(notice)),
 			};
 		}
@@ -772,53 +1176,54 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 			timeoutTimer = undefined;
 		}
 
+		if (controller && launch && admission && winner.result.jobs.length > 0) {
+			if (winner.result.cancelled || winner.result.timedOut) controller.discard(executionShell, winner.result.jobs);
+			else published = controller.publish(executionShell, winner.result.jobs, launch, admission);
+		}
 		// Handle timeout
 		if (winner.result.timedOut) {
-			const annotation = options?.timeout
-				? `Command timed out after ${Math.round(options.timeout / 1000)} seconds`
-				: "Command timed out";
-			resetSession = true;
-			if (shellSession) {
-				quarantineShellSession(sessionKey, runPromise, abortCleanupPromise);
-			}
+			const annotation = formatTimeoutNotice(options?.timeout || undefined);
 			return {
 				exitCode: undefined,
 				cancelled: true,
 				timedOut: true,
+				...settleTrace(),
+				...(await settleFork()),
 				...(await dump(annotation)),
 			};
 		}
 
 		// Handle cancellation
 		if (winner.result.cancelled) {
-			resetSession = true;
-			if (shellSession) {
-				quarantineShellSession(sessionKey, runPromise, abortCleanupPromise);
-			}
 			return {
 				exitCode: undefined,
 				cancelled: true,
-				...(await dump("Command cancelled")),
+				...settleTrace(),
+				...(await settleFork()),
+				...(await dump("cancelled")),
 			};
 		}
 
 		// When the native minimizer rewrote the output, persist the original and
 		// swap the sink's accumulated raw stream for the minimized text with an
-		// `artifact://<id>` footer so the agent can retrieve the raw bytes
+		// `[raw output: <spill url>]` footer so the agent can retrieve the raw bytes
 		// losslessly. The minimized text is a lossy summary, so substitute it
 		// only once the original is addressable — a caller that returns no id
 		// (or an unavailable allocator) must keep the raw stream rather than
 		// silently dropping the diagnostics the summary elided.
 		const minimized = winner.result.minimized;
+		let minimizedMeta: MinimizedMeta | undefined;
 		if (minimized && minimized.text !== minimized.originalText) {
+			const info = {
+				filter: minimized.filter,
+				inputBytes: minimized.inputBytes,
+				outputBytes: minimized.outputBytes,
+			};
 			const artifactId = options?.onMinimizedSave
-				? await options.onMinimizedSave(minimized.originalText, {
-						filter: minimized.filter,
-						inputBytes: minimized.inputBytes,
-						outputBytes: minimized.outputBytes,
-					})
+				? await options.onMinimizedSave(minimized.originalText, info)
 				: undefined;
 			if (artifactId) {
+				minimizedMeta = { ...info, artifactId };
 				// The decoder above already owns image extraction from the streamed
 				// lossless output. Scrub any graphics frames repeated by the native
 				// minimizer without feeding them back into that decoder.
@@ -826,42 +1231,50 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 				const minimizedText = minimizedGraphics.push(minimized.text) + minimizedGraphics.finish();
 				sink.replace(minimizedText);
 				const sep = minimizedText.endsWith("\n") ? "" : "\n";
-				sink.push(`${sep}[raw output: artifact://${artifactId}]\n`);
+				// The label keeps its own line so the `[raw output: …]` line stays parseable.
+				sink.push(
+					`${sep}[output summarized by the ${minimized.filter} filter; pipe through \`| cat\` for verbatim output]\n${formatRawOutputNotice(artifactId)}\n`,
+				);
 			}
 		}
 
-		// Normal completion
+		// Normal completion. A tail the native bridge discarded is surfaced, never passed off as the whole output.
+		// The minimizer's rewrite comes from the native capture, so it is whole even when the stream was not.
+		const outputIncomplete = winner.result.outputIncomplete && !minimizedMeta;
 		return {
 			exitCode: winner.result.exitCode,
 			cancelled: false,
+			...(published && { backgroundJobs: published }),
 			workingDir: winner.result.workingDir,
-			...(await dump()),
+			...(winner.result.movedCwd ? { movedCwd: true } : {}),
+			...(winner.result.errexit ? { errexit: true } : {}),
+			...(winner.result.exited ? { exited: true } : {}),
+			...(minimizedMeta ? { minimized: minimizedMeta } : {}),
+			...(outputIncomplete ? { outputIncomplete: true } : {}),
+			...settleTrace(),
+			...(await settleFork()),
+			...(await dump(outputIncomplete ? formatOutputIncompleteNotice(winner.result.exitCode) : undefined)),
 		};
 	} catch (err) {
 		resetSession = true;
 		throw err;
 	} finally {
+		admission?.release();
+		settleTrace();
 		await sink.dispose();
+		touchRoute?.close();
 		if (timeoutTimer) {
 			clearTimeout(timeoutTimer);
 		}
 		if (userSignal) {
 			userSignal.removeEventListener("abort", abortHandler);
 		}
-		if (ownsPersistentSession) {
-			shellSessionsInUse.delete(sessionKey);
-			if (resetSession || options?.sessionKey?.includes(":async:")) {
-				// `:async:` keys are per-job (jobId is unique), so the Shell would
-				// otherwise stay in the process-global map forever after completion.
-				shellSessions.delete(sessionKey);
-				// Dropping the only reference to a per-call `:async:` Shell SIGKILLs
-				// any `nohup`/`&` children (kill-on-drop). If the command left a live
-				// background job, retain the Shell so the process survives across
-				// turns; it is reaped once its last job exits and still dies with the
-				// harness. Skip on resetSession (cancel/error) — those tear down.
-				if (!resetSession && shellSession) {
-					await retainShellWithLiveBackgroundJobs(shellSession);
-				}
+		if (shellSession) {
+			const release = { sessionKey, shell: shellSession, options };
+			if (unsettled) {
+				releaseOnceSettled(release, unsettled.run, unsettled.cleanup);
+			} else {
+				await releasePersistentShell(release, { reset: resetSession });
 			}
 		}
 	}

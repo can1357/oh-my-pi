@@ -1,3 +1,5 @@
+import { parseStreamingJsonThrottled } from "@oh-my-pi/pi-utils/json-parse";
+
 /** Stores streamed tool-call argument JSON for live renderers and parser recovery. */
 export const kStreamingPartialJson = Symbol("provider.block.partialJson");
 
@@ -24,6 +26,24 @@ export const kStreamingBlockIndex = Symbol("provider.block.index");
 
 /** Stores the last parsed argument prefix length for throttled streaming JSON parsing. */
 export const kStreamingLastParseLen = Symbol("provider.block.lastParseLen");
+
+/** Appends `delta` to a tool call's streamed argument JSON and refreshes its parsed `arguments` (throttled). */
+export function appendStreamingArguments(
+	block: {
+		arguments: Record<string, unknown>;
+		[kStreamingPartialJson]?: string;
+		[kStreamingLastParseLen]?: number;
+	},
+	delta: string,
+): void {
+	const partialJson = (block[kStreamingPartialJson] ?? "") + delta;
+	block[kStreamingPartialJson] = partialJson;
+	const throttled = parseStreamingJsonThrottled(partialJson, block[kStreamingLastParseLen] ?? 0);
+	if (throttled) {
+		block.arguments = throttled.value;
+		block[kStreamingLastParseLen] = throttled.parsedLen;
+	}
+}
 
 /**
  * The Cursor interaction envelope's `call_id` for a streamed tool-call block.
@@ -78,21 +98,59 @@ export function copyCursorExecResolved(target: CursorExecResolvedCarrier, source
 }
 
 /**
+ * Mirrors a source toolCall's streaming symbols (partial JSON, Cursor exec marker) onto a
+ * projected copy, so stream projectors that rebuild blocks keep the state symbol keys carry.
+ */
+export function syncToolCallSymbols(
+	target: StreamingPartialJsonCarrier & CursorExecResolvedCarrier,
+	source: StreamingPartialJsonCarrier & CursorExecResolvedCarrier,
+): void {
+	const partialJson = getStreamingPartialJson(source);
+	if (partialJson === undefined) clearStreamingPartialJson(target);
+	else setStreamingPartialJson(target, partialJson);
+	copyCursorExecResolved(target, source);
+}
+
+/**
  * Marks a text block synthesized by cross-model thinking demotion in
- * `transformMessages`. Converters that flatten adjacent text blocks into one
- * string (openai-completions) insert a paragraph separator after marked
- * blocks; unmarked adjacent blocks keep their original byte sequence.
- * Symbol-keyed so the marker never persists across the JSONL round-trip and
- * never reaches the wire.
+ * `transformMessages`; the value is the source thinking text before dialect
+ * wrapping. Converters that flatten adjacent text blocks into one string
+ * (openai-completions) insert a paragraph separator after marked blocks;
+ * unmarked adjacent blocks keep their original byte sequence. Responses
+ * encoders that must replay a reasoning item for the turn reuse the source
+ * text (see {@link demotedThinkingSource}). Symbol-keyed so the marker never
+ * persists across the JSONL round-trip and never reaches the wire.
  */
 export const kDemotedThinking = Symbol("provider.block.demotedThinking");
 
 /** Carries the demoted-thinking marker without exposing a string-keyed property. */
-export type DemotedThinkingCarrier = object & { [kDemotedThinking]?: boolean };
+export type DemotedThinkingCarrier = object & { [kDemotedThinking]?: string };
 
 /** True for text blocks synthesized by cross-model thinking demotion. */
 export function isDemotedThinking(block: DemotedThinkingCarrier | null | undefined): boolean {
-	return block?.[kDemotedThinking] === true;
+	return typeof block?.[kDemotedThinking] === "string";
+}
+
+/** Unwrapped thinking text a demoted block was rendered from; `undefined` for ordinary text. */
+export function demotedThinkingSource(block: DemotedThinkingCarrier | null | undefined): string | undefined {
+	return block?.[kDemotedThinking];
+}
+
+/**
+ * Marks a thinking block that `transformMessages` carried natively from
+ * another host serving the same model (see `compat/reasoning-carry` in the
+ * catalog). Its host-bound signature and item id are gone, so encoders that
+ * replay reasoning from stored payloads (Responses) emit a plaintext item for
+ * it instead. Symbol-keyed so the marker never persists or reaches the wire.
+ */
+export const kCarriedReasoning = Symbol("provider.block.carriedReasoning");
+
+/** Carries the carried-reasoning marker without exposing a string-keyed property. */
+export type CarriedReasoningCarrier = object & { [kCarriedReasoning]?: boolean };
+
+/** True for thinking blocks carried natively from another host of the same model. */
+export function isCarriedReasoning(block: CarriedReasoningCarrier | null | undefined): boolean {
+	return block?.[kCarriedReasoning] === true;
 }
 
 /**

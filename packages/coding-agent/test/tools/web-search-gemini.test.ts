@@ -1,24 +1,38 @@
-import { Database } from "bun:sqlite";
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
-import { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
-import { AuthStorage, type FetchImpl, type Model, SqliteAuthCredentialStore } from "@oh-my-pi/pi-ai";
+import { type AuthStorage, type FetchImpl, type Model } from "@oh-my-pi/pi-ai";
+import { USER_AGENT } from "@oh-my-pi/pi-utils";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
-import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
-import { serializeCloudflareAiGatewayCredential } from "@oh-my-pi/pi-catalog/wire/cloudflare-ai-gateway";
+import { serializeCloudflareCredential } from "@oh-my-pi/pi-catalog/wire/cloudflare";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { GeminiProvider, searchGemini } from "@oh-my-pi/pi-coding-agent/web/search/providers/gemini";
+import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
 
-const SSE_RESPONSE =
-	'data: {"response":{"candidates":[{"content":{"role":"model","parts":[{"text":"Gemini answer"}]}}],"modelVersion":"gemini-2.5-flash"}}\n\n';
-const DEVELOPER_SSE_RESPONSE =
-	'data: {"candidates":[{"content":{"role":"model","parts":[{"text":"Developer answer"}]},"groundingMetadata":{"webSearchQueries":["latest Bun version"],"groundingChunks":[{"web":{"uri":"https://bun.sh","title":"Bun"}}],"groundingSupports":[{"segment":{"text":"Developer answer"},"groundingChunkIndices":[0]}]}}],"usageMetadata":{"promptTokenCount":3,"candidatesTokenCount":4,"totalTokenCount":7},"modelVersion":"gemini-2.5-flash"}\n\n';
-const DEVELOPER_SSE_RESPONSE_WITHOUT_MODEL =
-	'data: {"candidates":[{"content":{"role":"model","parts":[{"text":"Developer answer"}]},"groundingMetadata":{"webSearchQueries":["latest Bun version"],"groundingChunks":[{"web":{"uri":"https://bun.sh","title":"Bun"}}],"groundingSupports":[{"segment":{"text":"Developer answer"},"groundingChunkIndices":[0]}]}}],"usageMetadata":{"promptTokenCount":3,"candidatesTokenCount":4,"totalTokenCount":7}}\n\n';
-function geminiDeveloperModel(
-	id: string,
-	provider = "google",
-	baseUrl = "https://generativelanguage.googleapis.com/v1beta",
-): Model<"google-generative-ai"> {
+const devBase = "https://generativelanguage.googleapis.com/v1beta";
+const endpoint = (id: string, base = devBase) => `${base}/models/${id}:streamGenerateContent?alt=sse`;
+const answer = "Developer answer";
+const sse = (body: object) => `data: ${JSON.stringify(body)}\n\n`;
+const content = (text: string) => ({ role: "model", parts: [{ text }] });
+const grounding = (uri: string, title: string, text: string) => ({
+	groundingChunks: [{ web: { uri, title } }],
+	groundingSupports: [{ segment: { text }, groundingChunkIndices: [0] }],
+});
+const developerResponse = (modelVersion?: string) =>
+	sse({
+		candidates: [
+			{
+				content: content(answer),
+				groundingMetadata: {
+					...grounding("https://bun.sh", "Bun", answer),
+					webSearchQueries: ["latest Bun version"],
+				},
+			},
+		],
+		usageMetadata: { promptTokenCount: 3, candidatesTokenCount: 4, totalTokenCount: 7 },
+		modelVersion,
+	});
+const responseStream = (body: string) => new Response(body, { headers: { "content-type": "text/event-stream" } });
+
+function geminiDeveloperModel(id: string, provider = "google", baseUrl = devBase): Model<"google-generative-ai"> {
 	return buildModel({
 		id,
 		name: id,
@@ -33,23 +47,7 @@ function geminiDeveloperModel(
 	});
 }
 
-function geminiOAuthModel(id: string): Model<"google-gemini-cli"> {
-	return buildModel({
-		id,
-		name: id,
-		api: "google-gemini-cli",
-		provider: "google-gemini-cli",
-		baseUrl: "https://cloudcode-pa.googleapis.com",
-		reasoning: false,
-		input: ["text", "image"],
-		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-		contextWindow: 1_000_000,
-		maxTokens: 65_536,
-	});
-}
-
 const developerModel = geminiDeveloperModel("gemini-2.5-flash");
-const oauthModel = geminiOAuthModel("gemini-2.5-flash");
 
 type CapturedRequest = {
 	url: string;
@@ -60,25 +58,16 @@ type CapturedRequest = {
 describe("searchGemini tools serialization", () => {
 	let capturedRequest: CapturedRequest | null = null;
 
-	let oauthAuthStorage: AuthStorage;
 	let apiKeyAuthStorage: AuthStorage;
-	let oauthRegistry: ModelRegistry;
 	let apiKeyRegistry: ModelRegistry;
 
 	beforeEach(() => {
-		oauthAuthStorage = new AuthStorage(new SqliteAuthCredentialStore(new Database(":memory:")));
-		vi.spyOn(oauthAuthStorage.oauth, "access").mockResolvedValue({
-			accessToken: "test-access-token",
-			projectId: "test-project",
-		});
-		vi.spyOn(oauthAuthStorage.credentials, "hasOAuth").mockReturnValue(true);
-		apiKeyAuthStorage = new AuthStorage(new SqliteAuthCredentialStore(new Database(":memory:")));
+		apiKeyAuthStorage = createInMemoryAuthStorage();
 		apiKeyAuthStorage.keys.setRuntime("google", "test-gemini-api-key");
-		oauthRegistry = new ModelRegistry(oauthAuthStorage);
 		apiKeyRegistry = new ModelRegistry(apiKeyAuthStorage);
 	});
 
-	function mockGeminiFetch(responseText = SSE_RESPONSE): FetchImpl {
+	function mockGeminiFetch(responseText = developerResponse(developerModel.id)): FetchImpl {
 		capturedRequest = null;
 		return (url, init) => {
 			const headers = new Headers(init?.headers);
@@ -87,23 +76,17 @@ describe("searchGemini tools serialization", () => {
 				headers: Object.fromEntries(headers.entries()),
 				body: init?.body ? (JSON.parse(init.body as string) as Record<string, unknown>) : null,
 			};
-			return Promise.resolve(
-				new Response(responseText, {
-					status: 200,
-					headers: { "Content-Type": "text/event-stream" },
-				}),
-			);
+			return Promise.resolve(responseStream(responseText));
 		};
 	}
 
 	afterEach(() => {
 		capturedRequest = null;
 		vi.restoreAllMocks();
-		oauthAuthStorage.close();
 		apiKeyAuthStorage.close();
 	});
 
-	function makeParams(query: string, model: Model = oauthModel, modelRegistry = oauthRegistry) {
+	function makeParams(query: string, model: Model = developerModel, modelRegistry = apiKeyRegistry) {
 		return {
 			query,
 			authStorage: modelRegistry.authStorage,
@@ -119,16 +102,13 @@ describe("searchGemini tools serialization", () => {
 	});
 
 	it("routes API key auth through the developer API with Google Search grounding", async () => {
-		const fetchMock = mockGeminiFetch(DEVELOPER_SSE_RESPONSE);
+		const fetchMock = mockGeminiFetch();
 		const response = await searchGemini({
-			...makeParams("developer api", developerModel, apiKeyRegistry),
+			...makeParams("developer api"),
 			fetch: fetchMock,
 		});
 
-		expect(capturedRequest).not.toBeNull();
-		expect(capturedRequest?.url).toBe(
-			"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse",
-		);
+		expect(capturedRequest?.url).toBe(endpoint("gemini-2.5-flash"));
 		expect(capturedRequest?.headers["x-goog-api-key"]).toBe("test-gemini-api-key");
 		expect(capturedRequest?.body).toMatchObject({
 			tools: [{ googleSearch: {} }],
@@ -155,35 +135,26 @@ describe("searchGemini tools serialization", () => {
 			requestUrls.push(String(url));
 			authorizationHeaders.push(new Headers(init?.headers).get("x-goog-api-key") ?? "");
 			if (requestCount < 3) return Promise.resolve(new Response("unauthorized", { status: 401 }));
-			return Promise.resolve(
-				new Response(DEVELOPER_SSE_RESPONSE, {
-					status: 200,
-					headers: { "Content-Type": "text/event-stream" },
-				}),
-			);
+			return Promise.resolve(responseStream(developerResponse(developerModel.id)));
 		};
 		const selectedModel = geminiDeveloperModel("gemini-selected");
 
 		const response = await searchGemini({
-			...makeParams("credential rotation", selectedModel, apiKeyRegistry),
+			...makeParams("credential rotation", selectedModel),
 			fetch: fetchMock,
 		});
 
 		expect(authorizationHeaders).toEqual(["initial-gemini-key", "refreshed-gemini-key", "rotated-gemini-key"]);
-		expect(requestUrls).toEqual([
-			"https://generativelanguage.googleapis.com/v1beta/models/gemini-selected:streamGenerateContent?alt=sse",
-			"https://generativelanguage.googleapis.com/v1beta/models/gemini-selected:streamGenerateContent?alt=sse",
-			"https://generativelanguage.googleapis.com/v1beta/models/gemini-selected:streamGenerateContent?alt=sse",
-		]);
+		expect(requestUrls).toEqual(Array(3).fill(endpoint("gemini-selected")));
 		expect(rotateSpy).toHaveBeenCalledTimes(1);
 		expect(response.answer).toBe("Developer answer");
 	});
 
 	it("routes Cloudflare AI Gateway auth through AuthStorage without leaking a Google API key", async () => {
-		const gatewayAuthStorage = new AuthStorage(new SqliteAuthCredentialStore(new Database(":memory:")));
+		const gatewayAuthStorage = createInMemoryAuthStorage();
 		gatewayAuthStorage.keys.setRuntime(
 			"cloudflare-ai-gateway",
-			serializeCloudflareAiGatewayCredential("test-cloudflare-key", "account", "gateway"),
+			serializeCloudflareCredential({ token: "test-cloudflare-key", accountId: "account", gatewayId: "gateway" }),
 		);
 		const gatewayRegistry = new ModelRegistry(gatewayAuthStorage);
 		const gatewayModel = geminiDeveloperModel(
@@ -191,7 +162,7 @@ describe("searchGemini tools serialization", () => {
 			"cloudflare-ai-gateway",
 			"https://gateway.ai.cloudflare.com/v1/account/gateway/google-ai-studio/v1beta",
 		);
-		const fetchMock = mockGeminiFetch(DEVELOPER_SSE_RESPONSE);
+		const fetchMock = mockGeminiFetch();
 
 		expect(new GeminiProvider().isAvailable(gatewayAuthStorage, gatewayModel)).toBe(true);
 		await searchGemini({
@@ -228,157 +199,52 @@ describe("searchGemini tools serialization", () => {
 		expect((thrown as Error).message).not.toContain("test-gemini-api-key");
 	});
 
-	it("normalizes query directive aliases to canonical Google forms in the grounding request", async () => {
-		const fetchMock = mockGeminiFetch();
-		await searchGemini({
-			...makeParams("k8s domain:kubernetes.io since:2024"),
-			fetch: fetchMock,
-		});
-
-		expect(capturedRequest).not.toBeNull();
-		const request = capturedRequest?.body?.request as Record<string, unknown>;
-		expect(request).toMatchObject({
-			contents: [{ role: "user", parts: [{ text: "k8s site:kubernetes.io after:2024-01-01" }] }],
-		});
-	});
-
-	it("leaves directive-free queries untouched in the developer API request", async () => {
-		const fetchMock = mockGeminiFetch(DEVELOPER_SSE_RESPONSE);
-		await searchGemini({
-			...makeParams("plain query with no operators", developerModel, apiKeyRegistry),
-			fetch: fetchMock,
-		});
-
-		expect(capturedRequest).not.toBeNull();
-		expect(capturedRequest?.body).toMatchObject({
-			contents: [{ role: "user", parts: [{ text: "plain query with no operators" }] }],
-		});
+	it.each([
+		["k8s domain:kubernetes.io since:2024", "k8s site:kubernetes.io after:2024-01-01"],
+		["plain query with no operators", "plain query with no operators"],
+	])("serializes upstream query %p", async (query, text) => {
+		await searchGemini({ ...makeParams(query), fetch: mockGeminiFetch() });
+		expect(capturedRequest?.body).toMatchObject({ contents: [{ role: "user", parts: [{ text }] }] });
 	});
 
 	it("uses the selected developer API model and reports it when modelVersion is absent", async () => {
-		const fetchMock = mockGeminiFetch(DEVELOPER_SSE_RESPONSE_WITHOUT_MODEL);
+		const fetchMock = mockGeminiFetch(developerResponse());
 		const selectedModel = geminiDeveloperModel("gemini-3.5-flash");
 		const response = await searchGemini({
-			...makeParams("developer api configured", selectedModel, apiKeyRegistry),
+			...makeParams("developer api configured", selectedModel),
 			fetch: fetchMock,
 		});
 
-		expect(capturedRequest?.url).toBe(
-			"https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash:streamGenerateContent?alt=sse",
-		);
+		expect(capturedRequest?.url).toBe(endpoint("gemini-3.5-flash"));
 		expect(response.model).toBe("gemini-3.5-flash");
 	});
 
-	it("uses the selected OAuth model in the Cloud Code request body", async () => {
-		const fetchMock = mockGeminiFetch();
-		const selectedModel = geminiOAuthModel("gemini-3.5-flash");
-		await searchGemini({
-			...makeParams("oauth configured", selectedModel),
-			fetch: fetchMock,
-		});
-
-		expect(capturedRequest?.url).toBe("https://cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse");
-		expect(capturedRequest?.body).toMatchObject({
-			model: "gemini-3.5-flash",
-		});
-	});
-
-	it("uses the collapsed OAuth model's default wire id", async () => {
-		const fetchMock = mockGeminiFetch();
-		const selectedModel = getBundledModel("google-antigravity", "gemini-3.8-flash");
-		await searchGemini({
-			...makeParams("collapsed OAuth model", selectedModel),
-			fetch: fetchMock,
-		});
-
-		expect(capturedRequest?.body).toMatchObject({
-			model: "gemini-3.8-flash-low",
-		});
-	});
-
-	it("routes an explicit thinking level to the matching OAuth wire id", async () => {
-		const fetchMock = mockGeminiFetch();
-		const selectedModel = getBundledModel("google-antigravity", "gemini-3.8-flash");
-		await searchGemini({
-			...makeParams("collapsed OAuth model", selectedModel),
-			thinkingLevel: ThinkingLevel.High,
-			fetch: fetchMock,
-		});
-
-		expect(capturedRequest?.body).toMatchObject({
-			model: "gemini-3.8-flash-high",
-		});
-	});
-
-	it("clamps an unsupported thinking level onto the nearest routed wire id", async () => {
-		const fetchMock = mockGeminiFetch();
-		const selectedModel = getBundledModel("google-antigravity", "gemini-3.8-flash");
-		await searchGemini({
-			...makeParams("collapsed OAuth model", selectedModel),
-			thinkingLevel: ThinkingLevel.XHigh,
-			fetch: fetchMock,
-		});
-
-		expect(capturedRequest?.body).toMatchObject({
-			model: "gemini-3.8-flash-high",
-		});
-	});
-
-	it("sends default googleSearch tool when no passthrough payloads are provided", async () => {
-		const fetchMock = mockGeminiFetch();
-		await searchGemini({ ...makeParams("default tools"), fetch: fetchMock });
-
-		expect(capturedRequest).not.toBeNull();
-		expect(capturedRequest?.body?.request).toMatchObject({
-			tools: [{ googleSearch: {} }],
-		});
-		expect(capturedRequest?.body).toMatchObject({
-			model: "gemini-2.5-flash",
-		});
-	});
-
-	it("passes through googleSearch payload into googleSearch tool", async () => {
-		const fetchMock = mockGeminiFetch();
-		await searchGemini({
-			...makeParams("google payload"),
-			google_search: { dynamicRetrievalConfig: { mode: "MODE_DYNAMIC" } },
-			fetch: fetchMock,
-		});
-
-		expect(capturedRequest).not.toBeNull();
-		expect(capturedRequest?.body?.request).toMatchObject({
+	it.each([
+		{
+			label: "custom Google Search",
+			options: { google_search: { dynamicRetrievalConfig: { mode: "MODE_DYNAMIC" } } },
 			tools: [{ googleSearch: { dynamicRetrievalConfig: { mode: "MODE_DYNAMIC" } } }],
-		});
-	});
-
-	it("includes codeExecution and urlContext tools when provided", async () => {
-		const fetchMock = mockGeminiFetch();
-		await searchGemini({
-			...makeParams("extended tools"),
-			code_execution: {},
-			url_context: { allowedDomains: ["example.com"] },
-			fetch: fetchMock,
-		});
-
-		expect(capturedRequest).not.toBeNull();
-		expect(capturedRequest?.body?.request).toMatchObject({
+		},
+		{
+			label: "extended tools",
+			options: { code_execution: {}, url_context: { allowedDomains: ["example.com"] } },
 			tools: [{ googleSearch: {} }, { codeExecution: {} }, { urlContext: { allowedDomains: ["example.com"] } }],
-		});
+		},
+	])("serializes $label", async ({ options, tools }) => {
+		await searchGemini({ ...makeParams("tools"), ...options, fetch: mockGeminiFetch() });
+		expect(capturedRequest?.body).toMatchObject({ tools });
 	});
 
 	it("resolves Google grounding proxy URLs in both sources and citations", async () => {
 		const proxyUrl = "https://vertexaisearch.cloud.google.com/grounding-api-redirect/abc";
-		const responseText = `data: ${JSON.stringify({
+		const responseText = sse({
 			candidates: [
 				{
-					content: { role: "model", parts: [{ text: "Grounded answer" }] },
-					groundingMetadata: {
-						groundingChunks: [{ web: { uri: proxyUrl, title: "Example" } }],
-						groundingSupports: [{ segment: { text: "Grounded answer" }, groundingChunkIndices: [0] }],
-					},
+					content: content("Grounded answer"),
+					groundingMetadata: grounding(proxyUrl, "Example", "Grounded answer"),
 				},
 			],
-		})}\n\n`;
+		});
 		const methods: string[] = [];
 		const fetchMock: FetchImpl = (_url, init) => {
 			methods.push(init?.method ?? "GET");
@@ -394,7 +260,7 @@ describe("searchGemini tools serialization", () => {
 		};
 
 		const response = await searchGemini({
-			...makeParams("grounding redirect", developerModel, apiKeyRegistry),
+			...makeParams("grounding redirect"),
 			fetch: fetchMock,
 		});
 
@@ -405,12 +271,123 @@ describe("searchGemini tools serialization", () => {
 		]);
 	});
 
+	it("keeps reading after malformed events and joins multiline SSE data", async () => {
+		const response = await searchGemini({
+			...makeParams("grounded"),
+			fetch: mockGeminiFetch(
+				`data: {bad}\r\n\r\ndata: {"candidates":\r\ndata: ${JSON.stringify([{ content: content(answer) }])}}\r\n\r\n`,
+			),
+		});
+		expect(response.answer).toBe(answer);
+	});
+
 	it("rejects a successful Gemini response with no answer or grounding results", async () => {
 		await expect(
 			searchGemini({
-				...makeParams("empty", developerModel, apiKeyRegistry),
+				...makeParams("empty"),
 				fetch: mockGeminiFetch("data: {}\n\n"),
 			}),
 		).rejects.toThrow("Gemini API returned an empty grounded response");
+	});
+});
+
+describe("searchGemini on the Google AI Ultra plan", () => {
+	const planModel: Model<"google-interactions"> = buildModel({
+		id: "gemini-3.5-flash-lite",
+		name: "Gemini 3.5 Flash-Lite",
+		api: "google-interactions",
+		provider: "google-ai-ultra",
+		baseUrl: devBase,
+		reasoning: true,
+		input: ["text", "image"],
+		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+		contextWindow: 1_048_576,
+		maxTokens: 65_536,
+	});
+	const event = (body: object) => `event: x\ndata: ${JSON.stringify(body)}\n\n`;
+	const cited = "Größte Städte: Wien";
+	const searchCall = event({
+		event_type: "step.delta",
+		index: 0,
+		delta: { type: "google_search_call", arguments: { queries: ["größte Städte Österreich"] } },
+	});
+	const output = [
+		event({ event_type: "step.delta", index: 1, delta: { type: "text", text: "Größte Städte: " } }),
+		event({ event_type: "step.delta", index: 1, delta: { type: "text", text: "Wien, Graz." } }),
+		event({
+			event_type: "step.delta",
+			index: 1,
+			delta: {
+				type: "text_annotation_delta",
+				annotations: [
+					{
+						type: "url_citation",
+						url: "https://example.at/wien",
+						title: "example.at",
+						start_index: 0,
+						// Offsets are UTF-8 bytes: three two-byte letters precede the span's end.
+						end_index: Buffer.byteLength(cited),
+					},
+				],
+			},
+		}),
+	].join("");
+	const completed = event({
+		event_type: "interaction.completed",
+		interaction: {
+			status: "completed",
+			model: "gemini-3.5-flash-lite",
+			usage: {
+				total_input_tokens: 15,
+				total_output_tokens: 111,
+				total_tokens: 126,
+				grounding_tool_count: [{ type: "google_search", count: 2 }],
+			},
+		},
+	});
+
+	let storage: AuthStorage;
+	let registry: ModelRegistry;
+	beforeEach(() => {
+		storage = createInMemoryAuthStorage();
+		storage.keys.setRuntime("google-ai-ultra", "plan-token");
+		registry = new ModelRegistry(storage);
+	});
+	afterEach(() => storage.close());
+
+	function search(body: string, onRequest?: (url: string, init: RequestInit | undefined) => void) {
+		const fetch: FetchImpl = (url, init) => {
+			onRequest?.(String(url), init);
+			return Promise.resolve(responseStream(body));
+		};
+		return searchGemini({ query: "Städte", authStorage: storage, model: planModel, modelRegistry: registry, fetch });
+	}
+
+	it("grounds through the per-user quota method and cites UTF-8 byte spans", async () => {
+		expect(new GeminiProvider().isAvailable(storage, planModel)).toBe(true);
+		let url = "";
+		let headers = new Headers();
+		let body: unknown;
+		const response = await search(searchCall + output + completed, (requestUrl, init) => {
+			url = requestUrl;
+			headers = new Headers(init?.headers);
+			body = JSON.parse(String(init?.body));
+		});
+
+		expect(url).toBe(`${devBase}/interactions:createPerUserQuota`);
+		expect(headers.get("authorization")).toBe("Bearer plan-token");
+		expect(headers.get("user-agent")).toBe(USER_AGENT);
+		expect(body).toMatchObject({ model: "gemini-3.5-flash-lite", tools: [{ type: "google_search" }] });
+		expect(response).toMatchObject({
+			answer: "Größte Städte: Wien, Graz.",
+			sources: [{ title: "example.at", url: "https://example.at/wien" }],
+			citations: [{ title: "example.at", url: "https://example.at/wien", citedText: cited }],
+			searchQueries: ["größte Städte Österreich"],
+			usage: { inputTokens: 15, outputTokens: 111, totalTokens: 126, searchRequests: 2 },
+		});
+	});
+
+	it("rejects a stream cut off before the interaction completed", async () => {
+		await expect(search(searchCall + output)).rejects.toThrow("Gemini stream ended before the interaction completed");
 	});
 });

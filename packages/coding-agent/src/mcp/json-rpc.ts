@@ -6,29 +6,11 @@
  */
 import type { FetchImpl } from "@oh-my-pi/pi-ai";
 import { isRecord, logger, readSseEvents } from "@oh-my-pi/pi-utils";
+import { redactUrlForLog } from "../utils/redact-url";
 import type { JsonRpcResponse } from "./types";
 
 /** Hard ceiling on a single MCP HTTP request when the caller provides no signal. */
 const MCP_DEFAULT_TIMEOUT_MS = 60_000;
-
-const SENSITIVE_QUERY_PARAM = /key|token|secret|auth/i;
-
-/**
- * Redact credential-bearing query params (e.g. `exaApiKey`) so failed
- * requests never write secrets to the persistent log file.
- */
-export function redactUrlForLog(url: string): string {
-	try {
-		const parsed = new URL(url);
-		for (const name of parsed.searchParams.keys()) {
-			if (SENSITIVE_QUERY_PARAM.test(name)) parsed.searchParams.set(name, "[redacted]");
-		}
-		return parsed.toString();
-	} catch {
-		// Unparseable URL — drop the query string entirely rather than risk leaking it.
-		return url.split("?")[0];
-	}
-}
 
 function decodeJsonRpcResponse(message: unknown): JsonRpcResponse | null {
 	if (!isRecord(message) || message.jsonrpc !== "2.0") {

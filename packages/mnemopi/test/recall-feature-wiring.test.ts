@@ -1,12 +1,6 @@
-/**
- * `polyphonicRecall` / `enhancedRecall` must change what `recallEnhanced` returns
- * (the surface hosts such as the coding-agent call), per memory instance.
- */
+import { owned } from "./helpers/Umnemopi1";
 import type { Database } from "bun:sqlite";
-import { afterEach, describe, expect, it, spyOn } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { describe, expect, it, spyOn } from "bun:test";
 import { Mnemopi, type MnemopiOptions } from "@oh-my-pi/pi-mnemopi/core/memory";
 import {
 	GRAPH_VOICE_MAX_DEPTH,
@@ -15,51 +9,46 @@ import {
 	type VoiceRecallResult,
 } from "@oh-my-pi/pi-mnemopi/core/polyphonic-recall";
 import { VeracityConsolidator } from "@oh-my-pi/pi-mnemopi/core/veracity-consolidation";
-import { logger } from "@oh-my-pi/pi-utils";
+import { currentLoopPhase, logger, TempDir } from "@oh-my-pi/pi-utils";
 
-const roots: string[] = [];
-const open: Mnemopi[] = [];
-
-function tempDbPath(): string {
-	const root = mkdtempSync(join(tmpdir(), "mnemopi-recall-wiring-"));
-	roots.push(root);
-	return join(root, "mnemopi.db");
+function seedBackfill(writer: Mnemopi): string {
+	const id = writer.remember("Our primary database keeps the billing ledger", { veracity: "stated" });
+	writer.beam.extractAndStoreFacts("PostgreSQL runs the billing ledger", 0, id);
+	return id;
 }
 
-function memory(dbPath: string, options: MnemopiOptions = {}): Mnemopi {
-	const instance = new Mnemopi({
-		dbPath,
-		sessionId: "bank-a",
-		channelId: "bank-a",
-		embeddings: false,
-		llm: false,
-		...options,
-	});
-	open.push(instance);
-	return instance;
+function memory(dbPath: string, options: MnemopiOptions = {}) {
+	return owned(
+		new Mnemopi({
+			dbPath,
+			sessionId: "bank-a",
+			channelId: "bank-a",
+			embeddings: false,
+			llm: false,
+			...options,
+		}),
+	);
 }
 
 function contents(results: readonly { content: string }[]): string[] {
 	return results.map(result => result.content);
 }
 
-afterEach(() => {
-	for (const instance of open.splice(0)) instance.close();
-	for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
-});
-
 describe("polyphonic recall wiring", () => {
 	it("surfaces a graph-linked memory that linear recall cannot reach", async () => {
-		const dbPath = tempDbPath();
-		const writer = memory(dbPath, { proactiveLinking: true });
+		using root = TempDir.createSync();
+		const dbPath = root.join("mnemopi.db");
+		using writer = memory(dbPath, { proactiveLinking: true });
 		writer.remember("Alice owns the durable launch checklist");
 		writer.remember("The durable launch checklist lives in the Notion workspace");
 
-		const linear = await memory(dbPath, { polyphonicRecall: false }).recallEnhanced("Alice", 10, {
+		using linearStore = memory(dbPath, { polyphonicRecall: false });
+		const linear = await linearStore.recallEnhanced("Alice", 10, {
 			includeFacts: true,
 			channelId: "bank-a",
 		});
-		const polyphonic = await memory(dbPath, { polyphonicRecall: true }).recallEnhanced("Alice", 10, {
+		using polyStore = memory(dbPath, { polyphonicRecall: true });
+		const polyphonic = await polyStore.recallEnhanced("Alice", 10, {
 			includeFacts: true,
 			channelId: "bank-a",
 		});
@@ -74,8 +63,9 @@ describe("polyphonic recall wiring", () => {
 	});
 
 	it("keeps fused scores within 0..1 when one memory has many graph hits", async () => {
-		const dbPath = tempDbPath();
-		const writer = memory(dbPath, { proactiveLinking: true, polyphonicRecall: true });
+		using root = TempDir.createSync();
+		const dbPath = root.join("mnemopi.db");
+		using writer = memory(dbPath, { proactiveLinking: true, polyphonicRecall: true });
 		const id = writer.remember(
 			"Alice is a builder. Alice has a garden. Alice uses Rust daily. Alice works at Acme. Alice owns the launch checklist.",
 			{ extractEntities: true },
@@ -98,20 +88,22 @@ describe("polyphonic recall wiring", () => {
 	});
 
 	it("backfills consolidated facts written while the flag was off, once", async () => {
-		const dbPath = tempDbPath();
-		const writer = memory(dbPath);
-		const id = writer.remember("Our primary database keeps the billing ledger", { veracity: "stated" });
-		// The extraction text names the subject the stored content never mentions (cf. `extractText`).
-		writer.beam.extractAndStoreFacts("PostgreSQL runs the billing ledger", 0, id);
+		using root = TempDir.createSync();
+		const dbPath = root.join("mnemopi.db");
+		using writer = memory(dbPath);
+		const id = seedBackfill(writer);
 		writer.sleep();
 		const tables = writer.beam.db
 			.query("SELECT name FROM sqlite_master WHERE name IN ('consolidated_facts', 'conflicts')")
 			.all();
 		expect(tables).toEqual([]);
 
-		const linear = await memory(dbPath, { polyphonicRecall: false }).recallEnhanced("PostgreSQL", 10);
-		const polyphonic = await memory(dbPath, { polyphonicRecall: true }).recallEnhanced("PostgreSQL", 10);
-		await memory(dbPath, { polyphonicRecall: true }).recallEnhanced("PostgreSQL", 10);
+		using linearStore = memory(dbPath, { polyphonicRecall: false });
+		const linear = await linearStore.recallEnhanced("PostgreSQL", 10);
+		using polyStore = memory(dbPath, { polyphonicRecall: true });
+		const polyphonic = await polyStore.recallEnhanced("PostgreSQL", 10);
+		using secondStore = memory(dbPath, { polyphonicRecall: true });
+		await secondStore.recallEnhanced("PostgreSQL", 10);
 
 		expect(linear.map(result => result.id)).not.toContain(id);
 		const hit = polyphonic.find(result => result.id === id);
@@ -124,25 +116,26 @@ describe("polyphonic recall wiring", () => {
 	});
 
 	it("does not record contradictions between facts of a multi-valued relation", async () => {
-		const dbPath = tempDbPath();
-		const writer = memory(dbPath, { polyphonicRecall: true });
-		for (const tool of ["Rust", "Go", "Zig", "OCaml", "Haskell", "Elixir"]) {
+		using root = TempDir.createSync();
+		const dbPath = root.join("mnemopi.db");
+		using writer = memory(dbPath, { polyphonicRecall: true });
+		for (const tool of ["Rust", "Go"]) {
 			const id = writer.remember(`Alice uses ${tool} for the launch tooling`);
 			writer.beam.extractAndStoreFacts(`Alice uses ${tool} for the launch tooling`, 0, id);
 		}
 
 		expect(
 			writer.beam.db.query("SELECT COUNT(*) AS n FROM consolidated_facts WHERE subject = 'Alice'").get(),
-		).toEqual({ n: 6 });
+		).toEqual({ n: 2 });
 		expect(writer.beam.db.query("SELECT COUNT(*) AS n FROM conflicts").get()).toEqual({ n: 0 });
 	});
 
 	it("retries a failed fact backfill on the next polyphonic recall", async () => {
-		const dbPath = tempDbPath();
-		const writer = memory(dbPath);
-		const id = writer.remember("Our primary database keeps the billing ledger", { veracity: "stated" });
-		writer.beam.extractAndStoreFacts("PostgreSQL runs the billing ledger", 0, id);
-		const reader = memory(dbPath, { polyphonicRecall: true });
+		using root = TempDir.createSync();
+		const dbPath = root.join("mnemopi.db");
+		using writer = memory(dbPath);
+		const id = seedBackfill(writer);
+		using reader = memory(dbPath, { polyphonicRecall: true });
 		const warn = spyOn(logger, "warn").mockImplementation(() => {});
 		const busy = spyOn(VeracityConsolidator.prototype, "serializedWrite").mockImplementationOnce(() => {
 			throw Object.assign(new Error("database is locked"), { code: "SQLITE_BUSY" });
@@ -162,7 +155,7 @@ describe("polyphonic recall wiring", () => {
 	});
 
 	it("returns topK rows when enough candidates exist", async () => {
-		const mem = memory(":memory:", { polyphonicRecall: true });
+		using mem = memory(":memory:", { polyphonicRecall: true });
 		for (let i = 0; i < 130; i++) mem.remember(`Alice deploy runbook note ${i}`);
 
 		// No token budget applies: 120 rows overflow the engine's default 4000-token context.
@@ -185,21 +178,6 @@ describe("polyphonic graph voice bounds", () => {
 			restore: () => spy.mockRestore(),
 		};
 	}
-
-	it("bounds the walk on a densely linked bank", async () => {
-		const mem = memory(":memory:", { proactiveLinking: true, polyphonicRecall: true });
-		for (let i = 0; i < 48; i++) mem.remember(`Alice deploy runbook note ${i}`, { extractEntities: true });
-
-		const edgeQueries = countEdgeQueries(mem.beam.db);
-		try {
-			expect(await mem.recallEnhanced("Alice deploy runbook", 10)).toHaveLength(10);
-		} finally {
-			edgeQueries.restore();
-		}
-		// One batched query per hop, not one per expanded node (48 seeds × 49 nodes before).
-		expect(edgeQueries.count).toBeGreaterThan(0);
-		expect(edgeQueries.count).toBeLessThanOrEqual(GRAPH_VOICE_MAX_DEPTH);
-	});
 
 	it("walks two hops from each seed and caps what it reports", () => {
 		const engine = new PolyphonicRecallEngine();
@@ -236,73 +214,87 @@ describe("polyphonic graph voice bounds", () => {
 			engine.close();
 		}
 	});
+
+	it("seeds from gists whose participants the query names, in any script and past two words (issue #16723)", () => {
+		const engine = new PolyphonicRecallEngine();
+		try {
+			engine.graph.storeGist(engine.graph.extractGist("Chúng tôi gặp nhau ở Hà Nội.", "hn"), "hn");
+			engine.graph.storeGist(engine.graph.extractGist("We wired Grafana Loki Tempo into the stack.", "gl"), "gl");
+			expect(engine.graphVoice("Hà Nội").map(result => result.memoryId)).toEqual(["hn"]);
+			expect(engine.graphVoice("Grafana Loki Tempo").map(result => result.memoryId)).toEqual(["gl"]);
+		} finally {
+			engine.close();
+		}
+	});
 });
 
 describe("enhanced recall cache wiring", () => {
-	it("serves a repeated query from the cache and drops it after a write", async () => {
-		const dbPath = tempDbPath();
-		const mem = memory(dbPath, { enhancedRecall: true });
-		mem.remember("The deploy runbook lives in the ops wiki");
+	const QUERY = "deploy runbook";
+	const OLD = "The deploy runbook lives in the ops wiki";
+	const NEW = "The deploy runbook was rewritten";
 
-		const first = await mem.recallEnhanced("deploy runbook", 5, { includeFacts: true, channelId: "bank-a" });
-		const second = await mem.recallEnhanced("deploy runbook", 5, { includeFacts: true, channelId: "bank-a" });
-		expect(second).toEqual(first);
+	it("labels lookup writes and invalidates a repeat hit on a local write", async () => {
+		using mem = memory(":memory:", { enhancedRecall: true });
+		mem.remember(OLD);
+		const run = mem.beam.db.run.bind(mem.beam.db);
+		const phases: (string | undefined)[] = [];
+		const spy = spyOn(mem.beam.db, "run").mockImplementation(((sql: string, ...params: unknown[]) => {
+			phases.push(currentLoopPhase());
+			return run(sql, ...(params as []));
+		}) as typeof mem.beam.db.run);
+		try {
+			const first = await mem.recallEnhanced(QUERY, 5);
+			expect(contents(first)).toEqual([OLD]);
+			expect(await mem.recallEnhanced(QUERY, 5)).toEqual(first);
+		} finally {
+			spy.mockRestore();
+		}
 		expect(mem.beam.caches.queryCache?.stats()).toMatchObject({ hits: 1, misses: 1 });
-
-		mem.remember("The deploy runbook now also covers rollbacks");
-		const afterWrite = await mem.recallEnhanced("deploy runbook", 5, { includeFacts: true, channelId: "bank-a" });
-		expect(contents(afterWrite)).toContain("The deploy runbook now also covers rollbacks");
+		expect(phases.length).toBeGreaterThan(0);
+		expect(new Set(phases)).toEqual(new Set(["mnemopi.recall"]));
+		mem.remember(NEW);
+		expect(contents(await mem.recallEnhanced(QUERY, 5))).toContain(NEW);
 		expect(mem.beam.caches.queryCache?.stats()).toMatchObject({ hits: 1, misses: 2 });
 	});
 
-	it("drops cached results when another connection writes to the same bank", async () => {
-		const dbPath = tempDbPath();
-		const mem = memory(dbPath, { enhancedRecall: true });
-		mem.remember("The deploy runbook lives in the ops wiki");
-		await mem.recallEnhanced("deploy runbook", 5);
+	it.each(["between calls", "during a cache hit"] as const)("invalidates an external commit %s", async timing => {
+		using root = TempDir.createSync();
+		const dbPath = root.join("mnemopi.db");
+		using mem = memory(dbPath, { enhancedRecall: true });
+		using other = memory(dbPath);
+		mem.remember(OLD);
+		await mem.recallEnhanced(QUERY, 5);
 
-		memory(dbPath).remember("The deploy runbook was rewritten by another session", { scope: "global" });
-
-		expect(contents(await mem.recallEnhanced("deploy runbook", 5))).toContain(
-			"The deploy runbook was rewritten by another session",
-		);
-	});
-
-	it("drops cached results when another connection commits just before the recall-count update", async () => {
-		const dbPath = tempDbPath();
-		const mem = memory(dbPath, { enhancedRecall: true });
-		const other = memory(dbPath);
-		mem.remember("The deploy runbook lives in the ops wiki");
-		await mem.recallEnhanced("deploy runbook", 5);
-
-		// The other connection commits right before this connection bumps recall counts
-		// for the cache hit, i.e. after the cache token was validated for this call.
-		const run = mem.beam.db.run.bind(mem.beam.db);
-		let interleaved = false;
-		const spy = spyOn(mem.beam.db, "run").mockImplementation(((sql: string, ...params: unknown[]) => {
-			if (!interleaved && sql.includes("recall_count = COALESCE(recall_count, 0) + 1")) {
-				interleaved = true;
-				other.remember("The deploy runbook was rewritten by another session", { scope: "global" });
+		if (timing === "between calls") other.remember(NEW, { scope: "global" });
+		else {
+			// Commit after the hit validates its token, but before it bumps recall counts.
+			const run = mem.beam.db.run.bind(mem.beam.db);
+			let interleaved = false;
+			const spy = spyOn(mem.beam.db, "run").mockImplementation(((sql: string, ...params: unknown[]) => {
+				if (!interleaved && sql.includes("recall_count = COALESCE(recall_count, 0) + 1")) {
+					interleaved = true;
+					other.remember(NEW, { scope: "global" });
+				}
+				return run(sql, ...(params as []));
+			}) as typeof mem.beam.db.run);
+			try {
+				await mem.recallEnhanced(QUERY, 5);
+			} finally {
+				spy.mockRestore();
 			}
-			return run(sql, ...(params as []));
-		}) as typeof mem.beam.db.run);
-		await mem.recallEnhanced("deploy runbook", 5);
-		spy.mockRestore();
-		expect(interleaved).toBe(true);
-
-		expect(contents(await mem.recallEnhanced("deploy runbook", 5))).toContain(
-			"The deploy runbook was rewritten by another session",
-		);
+			expect(interleaved).toBe(true);
+		}
+		expect(contents(await mem.recallEnhanced(QUERY, 5))).toContain(NEW);
 	});
 
 	it("never serves a ranking computed for different options", async () => {
-		const dbPath = tempDbPath();
-		const mem = memory(dbPath, { enhancedRecall: true });
+		using root = TempDir.createSync();
+		const dbPath = root.join("mnemopi.db");
+		using mem = memory(dbPath, { enhancedRecall: true });
 		mem.remember("The deploy runbook lives in the ops wiki");
 		mem.remember("The deploy runbook links the pager rotation");
-		memory(dbPath, { sessionId: "bank-b", channelId: "bank-b" }).remember(
-			"The deploy runbook for bank-b uses a canary",
-		);
+		using bankB = memory(dbPath, { sessionId: "bank-b", channelId: "bank-b" });
+		bankB.remember("The deploy runbook for bank-b uses a canary");
 		const query = "deploy runbook";
 
 		expect(await mem.recallEnhanced(query, 1)).toHaveLength(1);

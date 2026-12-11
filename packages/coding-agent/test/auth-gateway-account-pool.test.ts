@@ -32,18 +32,14 @@ describe("auth-gateway account pool", () => {
 		setAgentDir(tempDir);
 		resetSettingsForTest();
 		brokerStore = await SqliteAuthCredentialStore.open(path.join(tempDir, "agent.db"));
-		await brokerStore.saveOAuth("anthropic", {
-			access: "allowed-access",
-			refresh: "allowed-refresh",
-			expires: Date.now() + 120_000,
-			email: "allowed@example.com",
-		});
-		await brokerStore.saveOAuth("anthropic", {
-			access: "excluded-access",
-			refresh: "excluded-refresh",
-			expires: Date.now() + 120_000,
-			email: "excluded@example.com",
-		});
+		for (const account of ["allowed", "excluded"]) {
+			await brokerStore.saveOAuth("anthropic", {
+				access: `${account}-access`,
+				refresh: `${account}-refresh`,
+				expires: Date.now() + 120_000,
+				email: `${account}@example.com`,
+			});
+		}
 		brokerStorage = new AuthStorage(brokerStore);
 		await brokerStorage.credentials.reload();
 		handle = startAuthBroker({
@@ -74,60 +70,38 @@ describe("auth-gateway account pool", () => {
 		setAgentDir(originalAgentDir);
 	});
 
-	test("check probes only credentials selected by the environment pool", async () => {
+	async function check() {
 		let output = "";
 		vi.spyOn(process.stdout, "write").mockImplementation(chunk => {
 			output += typeof chunk === "string" ? chunk : new TextDecoder().decode(chunk);
 			return true;
 		});
-
 		await runAuthGatewayCommand({ action: "check", flags: { json: true } });
+		const result = JSON.parse(output) as { credentials: Array<{ provider: string; type: string; email?: string }> };
+		return result.credentials.map(({ provider, type, email }) => ({ provider, type, email }));
+	}
 
-		const result = JSON.parse(output) as { credentials: Array<{ email?: string }> };
-		expect(result.credentials.map(credential => credential.email)).toEqual(["allowed@example.com"]);
+	const allowed = [{ provider: "anthropic", type: "oauth", email: "allowed@example.com" }];
+
+	test("check probes only credentials selected by the environment pool, skipping hidden API keys and providers", async () => {
+		expect(await check()).toEqual(allowed);
+		await brokerStorage!.credentials.upsert("anthropic", { type: "api_key", key: "hidden-anthropic-key" });
+		await brokerStorage!.credentials.upsert("openrouter", { type: "api_key", key: "hidden-openrouter-key" });
+		await Bun.write(
+			process.env.OMP_AUTH_BROKER_ACCOUNT_POOL_FILE!,
+			JSON.stringify({ "*": false, anthropic: { accounts: ["email:allowed@example.com"], apiKeys: false } }),
+		);
+		expect(await check()).toEqual(allowed);
 	});
 
 	test("check uses effective PI_CONFIG_FILES account policies", async () => {
+		const policy = (email: string, extra: string) =>
+			`auth:\n  accountPolicies:\n    - provider: anthropic\n      account:\n        email: ${email}\n      ${extra}\n`;
 		const overlayPath = path.join(tempDir, "overlay.yml");
-		await Promise.all([
-			Bun.write(
-				path.join(tempDir, "config.yml"),
-				[
-					"auth:",
-					"  accountPolicies:",
-					"    - provider: anthropic",
-					"      account:",
-					"        email: stale@example.com",
-					"      unsupported: true",
-					"",
-				].join("\n"),
-			),
-			Bun.write(
-				overlayPath,
-				[
-					"auth:",
-					"  accountPolicies:",
-					"    - provider: anthropic",
-					"      account:",
-					"        email: allowed@example.com",
-					"      priority: 20",
-					"retry:",
-					"  usageReservePct: 17",
-					"",
-				].join("\n"),
-			),
-		]);
+		await Bun.write(path.join(tempDir, "config.yml"), policy("stale@example.com", "unsupported: true"));
+		await Bun.write(overlayPath, `${policy("allowed@example.com", "priority: 20")}retry:\n  usageReservePct: 17\n`);
 		process.env.PI_CONFIG_FILES = overlayPath;
 		resetSettingsForTest();
-		let output = "";
-		vi.spyOn(process.stdout, "write").mockImplementation(chunk => {
-			output += typeof chunk === "string" ? chunk : new TextDecoder().decode(chunk);
-			return true;
-		});
-
-		await runAuthGatewayCommand({ action: "check", flags: { json: true } });
-
-		const result = JSON.parse(output) as { credentials: Array<{ email?: string }> };
-		expect(result.credentials.map(credential => credential.email)).toEqual(["allowed@example.com"]);
+		expect(await check()).toEqual(allowed);
 	});
 });

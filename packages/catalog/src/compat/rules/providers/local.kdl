@@ -5,14 +5,35 @@ provider "local" {
 	allow-unauthenticated #true
 
 	seed api="local-inference" base-url="local://inference" bundle="always" {
-		model "kokoro" name="Kokoro-82M" {
+		model "phonon-31m" name="Phonon 31M" {
 			reasoning #false
 			input "text"
 			cost input=0 output=0 cache-read=0 cache-write=0
 			limits
 			supports-tools #false
 		}
-		model "parakeet-tdt-0.6b-v3" name="Parakeet TDT 0.6B v3" {
+		model "fluid-speech-pro" name="Fluid Speech Pro" {
+			reasoning #false
+			input "text"
+			cost input=0 output=0 cache-read=0 cache-write=0
+			limits
+			supports-tools #false
+		}
+		model "parakeet-tdt-0.6b-v2" name="Parakeet TDT 0.6B v2 (English)" {
+			reasoning #false
+			input "text"
+			cost input=0 output=0 cache-read=0 cache-write=0
+			limits
+			supports-tools #false
+		}
+		model "gigaam-multilingual-v2" name="GigaAM Multilingual v2" {
+			reasoning #false
+			input "text"
+			cost input=0 output=0 cache-read=0 cache-write=0
+			limits
+			supports-tools #false
+		}
+		model "nemotron-streaming-en-0.6b" name="Nemotron Speech 0.6B (Streaming English)" {
 			reasoning #false
 			input "text"
 			cost input=0 output=0 cache-read=0 cache-write=0
@@ -98,10 +119,10 @@ provider "local" {
 		}
 	}
 
-	models "kokoro" {
+	models "phonon-31m" {
 		kind "tts"
 	}
-	models "parakeet-tdt-0.6b-v3" "whisper-*" {
+	models "fluid-speech-pro" "parakeet-tdt-0.6b-v2" "gigaam-multilingual-v2" "nemotron-streaming-en-0.6b" "whisper-*" {
 		kind "stt"
 	}
 	models "lfm*" "falcon-*" "qwen*" "llama3.2:3b" "gemma-3-1b" {

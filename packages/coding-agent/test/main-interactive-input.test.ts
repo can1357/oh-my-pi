@@ -2,17 +2,16 @@ import { afterEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import type { Skill } from "@oh-my-pi/pi-coding-agent/extensibility/skills";
 import { parseArgs } from "@oh-my-pi/pi-coding-agent/cli/args";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { buildSkillPromptMessage, type Skill } from "@oh-my-pi/pi-coding-agent/extensibility/skills";
 import { buildSessionOptions, readPipedInput, submitInteractiveInput } from "@oh-my-pi/pi-coding-agent/main";
 import type { SubmittedUserInput } from "@oh-my-pi/pi-coding-agent/modes/types";
-import { SKILL_PROMPT_MESSAGE_TYPE } from "@oh-my-pi/pi-coding-agent/session/messages";
-import { discoverTitleSystemPromptFile } from "@oh-my-pi/pi-coding-agent/system-prompt";
-import type { CreateAgentSessionOptions } from "@oh-my-pi/pi-coding-agent/sdk";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
+import { SKILL_PROMPT_MESSAGE_TYPE } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { discoverTitleSystemPromptFile } from "@oh-my-pi/pi-coding-agent/system-prompt";
 import { removeWithRetries } from "@oh-my-pi/pi-utils";
 
 const cleanupDirs: string[] = [];
@@ -22,294 +21,183 @@ afterEach(async () => {
 	vi.restoreAllMocks();
 });
 
-function createInput(overrides: Partial<SubmittedUserInput> = {}): SubmittedUserInput {
+/** A temp dir holding `.omp/<file>` with `content`. */
+async function projectWith(file: string, content: string): Promise<string> {
+	const dir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-main-input-"));
+	cleanupDirs.push(dir);
+	await fs.mkdir(path.join(dir, ".omp"));
+	await fs.writeFile(path.join(dir, ".omp", file), content);
+	return dir;
+}
+
+it("discoverTitleSystemPromptFile finds TITLE_SYSTEM.md in the project omp config directory", async () => {
+	const dir = await projectWith("TITLE_SYSTEM.md", "custom title prompt");
+	expect(discoverTitleSystemPromptFile(dir)).toBe(path.join(dir, ".omp", "TITLE_SYSTEM.md"));
+});
+
+it("readPipedInput reads redirected stdin when Bun reports isTTY as undefined", async () => {
+	const originalIsTTY = process.stdin.isTTY;
+	const readText = vi.spyOn(Bun.stdin, "text").mockResolvedValue("piped prompt\n");
+	Object.defineProperty(process.stdin, "isTTY", { value: undefined, configurable: true });
+	try {
+		expect(await readPipedInput()).toBe("piped prompt\n");
+		expect(readText).toHaveBeenCalledTimes(1);
+	} finally {
+		Object.defineProperty(process.stdin, "isTTY", { value: originalIsTTY, configurable: true });
+	}
+});
+
+it("system prompt CLI resolution keeps a discovered SYSTEM_TEMPLATE.md raw unless a literal prompt overrides it", async () => {
+	const dir = await projectWith("SYSTEM_TEMPLATE.md", "Hello {{model}}");
+	const authStorage = await AuthStorage.create(":memory:");
+	const build = (args: string[]) =>
+		buildSessionOptions(
+			parseArgs(["--cwd", dir, ...args]),
+			[],
+			SessionManager.inMemory(),
+			new ModelRegistry(authStorage),
+			Settings.isolated(),
+		);
+	try {
+		const discovered = await build([]);
+		expect([discovered.systemPromptTemplate, discovered.customSystemPrompt]).toEqual(["Hello {{model}}", undefined]);
+		const literal = await build(["--system-prompt", "inline literal"]);
+		expect([literal.systemPromptTemplate, literal.customSystemPrompt]).toEqual([undefined, "inline literal"]);
+	} finally {
+		authStorage.close();
+	}
+});
+
+function createMode(options: { pendingStart?: boolean; skillCommands?: Map<string, Skill>; loopPrompt?: string } = {}) {
 	return {
+		markPendingSubmissionStarted: vi.fn(() => options.pendingStart ?? true),
+		finishPendingSubmission: vi.fn(),
+		showError: vi.fn(),
+		checkShutdownRequested: vi.fn(async () => {}),
+		skillCommands: options.skillCommands ?? new Map<string, Skill>(),
+		optimisticSkillMessagePending: false,
+		renderOptimisticSkillMessage: vi.fn(),
+		clearOptimisticSkillMessage: vi.fn(),
+		restoreDroppedPrompt: vi.fn(),
+		loopPrompt: options.loopPrompt,
+		pauseLoop: vi.fn(),
+	};
+}
+
+function createSession(prompt: () => Promise<boolean> = async () => true, isStreaming = false) {
+	return {
+		buildUserSkillPrompt: buildSkillPromptMessage,
+		prompt: vi.fn(prompt),
+		promptCustomMessage: vi.fn(async () => true),
+		resume: vi.fn(async () => {}),
+		isStreaming,
+	};
+}
+
+/** Submit `input` and return the mode and session it ran against. */
+async function submit(input: Partial<SubmittedUserInput>, mode = createMode(), session = createSession()) {
+	const submitted: SubmittedUserInput = {
 		text: "hello",
 		images: undefined,
 		cancelled: false,
 		started: false,
-		...overrides,
+		...input,
 	};
-}
-
-describe("discoverTitleSystemPromptFile", () => {
-	it("discovers TITLE_SYSTEM.md from the project omp config directory", async () => {
-		const projectDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-title-system-"));
-		cleanupDirs.push(projectDir);
-		const configDir = path.join(projectDir, ".omp");
-		await fs.mkdir(configDir, { recursive: true });
-		const promptPath = path.join(configDir, "TITLE_SYSTEM.md");
-		await fs.writeFile(promptPath, "custom title prompt");
-
-		expect(discoverTitleSystemPromptFile(projectDir)).toBe(promptPath);
-	});
-});
-
-describe("readPipedInput", () => {
-	it("reads redirected stdin when Bun reports isTTY as undefined", async () => {
-		const originalIsTTY = process.stdin.isTTY;
-		const readText = vi.spyOn(Bun.stdin, "text").mockResolvedValue("piped prompt\n");
-		Object.defineProperty(process.stdin, "isTTY", { value: undefined, configurable: true });
-
-		try {
-			expect(await readPipedInput()).toBe("piped prompt\n");
-			expect(readText).toHaveBeenCalledTimes(1);
-		} finally {
-			Object.defineProperty(process.stdin, "isTTY", { value: originalIsTTY, configurable: true });
-		}
-	});
-});
-
-describe("system prompt template CLI resolution", () => {
-	async function buildPromptOptions(cwd: string, args: string[]): Promise<CreateAgentSessionOptions> {
-		const authStorage = await AuthStorage.create(":memory:");
-		try {
-			return await buildSessionOptions(
-				parseArgs(["--cwd", cwd, ...args]),
-				[],
-				SessionManager.inMemory(),
-				new ModelRegistry(authStorage),
-				Settings.isolated(),
-			);
-		} finally {
-			authStorage.close();
-		}
-	}
-
-	it("discovers SYSTEM_TEMPLATE.md and preserves the raw template", async () => {
-		const projectDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-system-template-"));
-		cleanupDirs.push(projectDir);
-		await fs.mkdir(path.join(projectDir, ".omp"), { recursive: true });
-		await fs.writeFile(path.join(projectDir, ".omp", "SYSTEM_TEMPLATE.md"), "Hello {{model}}");
-
-		const options = await buildPromptOptions(projectDir, []);
-
-		expect(options.systemPromptTemplate).toBe("Hello {{model}}");
-		expect(options.customSystemPrompt).toBeUndefined();
-	});
-
-	it("lets an explicit literal prompt suppress discovered templates", async () => {
-		const projectDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-system-prompt-"));
-		cleanupDirs.push(projectDir);
-		await fs.mkdir(path.join(projectDir, ".omp"), { recursive: true });
-		await fs.writeFile(path.join(projectDir, ".omp", "SYSTEM_TEMPLATE.md"), "discovered");
-
-		const options = await buildPromptOptions(projectDir, ["--system-prompt", "inline literal"]);
-
-		expect(options.customSystemPrompt).toBe("inline literal");
-		expect(options.systemPromptTemplate).toBeUndefined();
-	});
-});
-
-function createMode(options?: { pendingStart?: boolean; skillCommands?: Map<string, Skill> }) {
-	return {
-		markPendingSubmissionStarted: vi.fn(() => options?.pendingStart ?? true),
-		finishPendingSubmission: vi.fn(),
-		showError: vi.fn(),
-		checkShutdownRequested: vi.fn(async () => {}),
-		skillCommands: options?.skillCommands ?? new Map<string, Skill>(),
-		optimisticSkillMessagePending: false,
-		renderOptimisticSkillMessage: vi.fn(),
-		clearOptimisticSkillMessage: vi.fn(),
-	};
+	await submitInteractiveInput(mode, session, submitted);
+	return { mode, session, input: submitted };
 }
 
 describe("submitInteractiveInput", () => {
-	it("routes already-started synthetic continue submissions to a hidden developer prompt", async () => {
-		const mode = createMode({ pendingStart: false });
-		const session = {
-			prompt: vi.fn(async () => true),
-			promptCustomMessage: vi.fn(async () => true),
-			isStreaming: false,
-		};
-		const input = createInput({ text: "resume now", started: true, synthetic: true });
-
-		await submitInteractiveInput(mode, session, input);
-
+	it("routes already-started continue shortcuts to session.resume instead of a prompt", async () => {
+		const { mode, session, input } = await submit(
+			{ text: ".", started: true, resume: true },
+			createMode({ pendingStart: false }),
+		);
 		expect(mode.markPendingSubmissionStarted).not.toHaveBeenCalled();
-		expect(session.prompt).toHaveBeenCalledWith("resume now", { synthetic: true, expandPromptTemplates: false });
+		expect(session.resume).toHaveBeenCalledTimes(1);
+		expect(session.prompt).not.toHaveBeenCalled();
 		expect(mode.finishPendingSubmission).toHaveBeenCalledWith(input);
 		expect(mode.showError).not.toHaveBeenCalled();
 	});
 
 	it("skips prompting when optimistic submission was cancelled before start", async () => {
-		const mode = createMode({ pendingStart: false });
-		const session = {
-			prompt: vi.fn(async () => true),
-			promptCustomMessage: vi.fn(async () => true),
-			isStreaming: false,
-		};
-		const input = createInput();
-
-		await submitInteractiveInput(mode, session, input);
-
+		const { mode, session, input } = await submit({}, createMode({ pendingStart: false }));
 		expect(mode.markPendingSubmissionStarted).toHaveBeenCalledWith(input);
 		expect(session.prompt).not.toHaveBeenCalled();
 		expect(mode.finishPendingSubmission).toHaveBeenCalledWith(input);
-		expect(mode.showError).not.toHaveBeenCalled();
 	});
 
 	it("routes hidden custom submissions through promptCustomMessage with followUp queueing", async () => {
-		const mode = createMode();
-		const session = {
-			prompt: vi.fn(async () => true),
-			promptCustomMessage: vi.fn(async () => true),
-			isStreaming: false,
-		};
-		const input = createInput({ text: "continue goal", customType: "goal-continuation" });
-
-		await submitInteractiveInput(mode, session, input);
-
+		const { mode, session, input } = await submit({ text: "continue goal", customType: "goal-continuation" });
 		expect(session.prompt).not.toHaveBeenCalled();
 		// Even when idle, followUp is passed so a background turn that starts in the
 		// read-vs-dispatch gap queues the message instead of throwing AgentBusyError.
 		expect(session.promptCustomMessage).toHaveBeenCalledWith(
-			{
-				customType: "goal-continuation",
-				content: "continue goal",
-				display: false,
-				attribution: "agent",
-			},
+			{ customType: "goal-continuation", content: "continue goal", display: false, attribution: "agent" },
 			{ streamingBehavior: "followUp" },
 		);
 		expect(mode.finishPendingSubmission).toHaveBeenCalledWith(input);
 		expect(mode.showError).not.toHaveBeenCalled();
 	});
 
-	it("passes followUp on a plain idle submission so a racing turn queues instead of erroring", async () => {
-		const mode = createMode();
-		const session = {
-			prompt: vi.fn(async () => true),
-			promptCustomMessage: vi.fn(async () => true),
-			isStreaming: false,
-		};
-		const input = createInput({ text: "loop prompt" });
-
-		await submitInteractiveInput(mode, session, input);
-
-		expect(session.prompt).toHaveBeenCalledWith("loop prompt", { images: undefined, streamingBehavior: "followUp" });
+	it.each([
+		{ name: "idle submission defaults to followUp", streaming: false, behavior: undefined, expected: "followUp" },
+		{ name: "steer intent (normal Enter) is honored", streaming: true, behavior: "steer", expected: "steer" },
+	] as const)("$name", async ({ streaming, behavior, expected }) => {
+		const { mode, session } = await submit(
+			{ text: "go", streamingBehavior: behavior },
+			createMode(),
+			createSession(undefined, streaming),
+		);
+		expect(session.prompt).toHaveBeenCalledWith("go", { images: undefined, streamingBehavior: expected });
 		expect(mode.showError).not.toHaveBeenCalled();
 	});
 
-	it("honors a steer intent on the submission (normal Enter) instead of forcing followUp", async () => {
-		const mode = createMode();
-		const session = {
-			prompt: vi.fn(async () => true),
-			promptCustomMessage: vi.fn(async () => true),
-			isStreaming: true,
-		};
-		const input = createInput({ text: "interrupt now", streamingBehavior: "steer" });
-
-		await submitInteractiveInput(mode, session, input);
-
-		expect(session.prompt).toHaveBeenCalledWith("interrupt now", {
-			images: undefined,
-			streamingBehavior: "steer",
-		});
+	it.each([
+		{
+			name: "parks the loop when dispatch consumes the armed body locally",
+			text: "/body",
+			forwarded: false,
+			parks: true,
+		},
+		{ name: "keeps the loop armed when dispatch starts a turn", text: "/body", forwarded: true, parks: false },
+		{ name: "ignores local consumption of another body", text: "/other", forwarded: false, parks: false },
+	])("$name", async ({ text, forwarded, parks }) => {
+		const { mode } = await submit(
+			{ text },
+			createMode({ loopPrompt: "/body" }),
+			createSession(async () => forwarded),
+		);
+		expect(mode.pauseLoop).toHaveBeenCalledTimes(parks ? 1 : 0);
 		expect(mode.showError).not.toHaveBeenCalled();
 	});
 
-	it("parks the loop when dispatch consumes the armed body locally", async () => {
-		const mode = {
-			...createMode(),
-			loopPrompt: "/void-cmd",
-			pauseLoop: vi.fn(),
-		};
-		const session = {
-			prompt: vi.fn(async () => false),
-			promptCustomMessage: vi.fn(async () => true),
-			isStreaming: false,
-		};
-		const input = createInput({ text: "/void-cmd" });
-
-		await submitInteractiveInput(mode, session, input);
-
-		expect(session.prompt).toHaveBeenCalledWith("/void-cmd", { images: undefined, streamingBehavior: "followUp" });
-		expect(mode.pauseLoop).toHaveBeenCalledTimes(1);
-		expect(mode.showError).not.toHaveBeenCalled();
-	});
-
-	it("keeps the loop armed when dispatch starts a turn", async () => {
-		const mode = {
-			...createMode(),
-			loopPrompt: "repeat me",
-			pauseLoop: vi.fn(),
-		};
-		const session = {
-			prompt: vi.fn(async () => true),
-			promptCustomMessage: vi.fn(async () => true),
-			isStreaming: false,
-		};
-		const input = createInput({ text: "repeat me" });
-
-		await submitInteractiveInput(mode, session, input);
-
-		expect(mode.pauseLoop).not.toHaveBeenCalled();
-		expect(mode.showError).not.toHaveBeenCalled();
-	});
-
-	it("ignores local consumption when it is not the armed body", async () => {
-		const mode = {
-			...createMode(),
-			loopPrompt: "repeat me",
-			pauseLoop: vi.fn(),
-		};
-		const session = {
-			prompt: vi.fn(async () => false),
-			promptCustomMessage: vi.fn(async () => true),
-			isStreaming: false,
-		};
-		const input = createInput({ text: "/other-cmd" });
-
-		await submitInteractiveInput(mode, session, input);
-
-		expect(mode.pauseLoop).not.toHaveBeenCalled();
-		expect(mode.showError).not.toHaveBeenCalled();
-	});
-
-	it("parks the loop when dispatch rejects the armed body", async () => {
-		const mode = {
-			...createMode(),
-			loopPrompt: "failing body",
-			pauseLoop: vi.fn(),
-		};
-		const session = {
-			prompt: vi.fn(async () => {
+	it("parks the loop and shows the error when dispatch rejects the armed body", async () => {
+		const { mode, input } = await submit(
+			{ text: "failing body" },
+			createMode({ loopPrompt: "failing body" }),
+			createSession(async () => {
 				throw new Error("attachment too large");
 			}),
-			promptCustomMessage: vi.fn(async () => true),
-			isStreaming: false,
-		};
-		const input = createInput({ text: "failing body" });
-
-		await submitInteractiveInput(mode, session, input);
-
+		);
 		expect(mode.pauseLoop).toHaveBeenCalledTimes(1);
 		expect(mode.showError).toHaveBeenCalledWith("attachment too large");
 		expect(mode.finishPendingSubmission).toHaveBeenCalledWith(input);
 	});
 
 	it("routes a resubmitted /skill: prompt through promptCustomMessage instead of raw text (regression for #8137-style loop resubmit)", async () => {
-		const skillDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-skill-command-"));
-		cleanupDirs.push(skillDir);
-		const skillPath = path.join(skillDir, "recap.md");
-		await fs.writeFile(skillPath, "---\nname: recap\n---\nSummarize recent changes.\n");
-		const skill: Skill = { name: "recap", description: "", filePath: skillPath, baseDir: skillDir, source: "test" };
-		const mode = createMode({ skillCommands: new Map([["skill:recap", skill]]) });
-		const session = {
-			prompt: vi.fn(async () => true),
-			promptCustomMessage: vi.fn(async () => true),
-			isStreaming: false,
-		};
-		const input = createInput({ text: "/skill:recap what changed" });
-
-		await submitInteractiveInput(mode, session, input);
-
+		const skillDir = await projectWith("recap.md", "---\nname: recap\n---\nSummarize recent changes.\n");
+		const filePath = path.join(skillDir, ".omp", "recap.md");
+		const skill: Skill = { name: "recap", description: "", filePath, baseDir: skillDir, source: "test" };
+		const { mode, session } = await submit(
+			{ text: "/skill:recap what changed" },
+			createMode({ skillCommands: new Map([["skill:recap", skill]]) }),
+		);
 		expect(session.prompt).not.toHaveBeenCalled();
+		const skillMessage = { customType: SKILL_PROMPT_MESSAGE_TYPE, attribution: "user" };
 		expect(session.promptCustomMessage).toHaveBeenCalledWith(
 			expect.objectContaining({
-				customType: SKILL_PROMPT_MESSAGE_TYPE,
-				attribution: "user",
+				...skillMessage,
 				display: true,
 				details: expect.objectContaining({ name: "recap", args: "what changed" }),
 			}),
@@ -318,11 +206,7 @@ describe("submitInteractiveInput", () => {
 		// The row paints before the awaited dispatch, so a slow preflight does not
 		// leave a loop iteration invisible (issue #8895).
 		expect(mode.renderOptimisticSkillMessage).toHaveBeenCalledWith(
-			expect.objectContaining({
-				role: "custom",
-				customType: SKILL_PROMPT_MESSAGE_TYPE,
-				attribution: "user",
-			}),
+			expect.objectContaining({ role: "custom", ...skillMessage }),
 			expect.anything(),
 		);
 		expect(mode.showError).not.toHaveBeenCalled();

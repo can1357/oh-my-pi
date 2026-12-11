@@ -1,9 +1,11 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import { streamAnthropic } from "@oh-my-pi/pi-ai/providers/anthropic";
 import { AnthropicApiRequest, AnthropicMessages } from "@oh-my-pi/pi-ai/providers/anthropic-client";
-import type { AssistantMessage, Context, Message, Model, ProviderSessionState } from "@oh-my-pi/pi-ai/types";
-import { buildModel } from "@oh-my-pi/pi-catalog/build";
+import type { Context, ProviderSessionState } from "@oh-my-pi/pi-ai/types";
 import { logger } from "@oh-my-pi/pi-utils";
+import { messageEnd, messageStart, textBlock } from "./helpers/tai10-anthropic";
+import { testModel, userMessage } from "./helpers/uai7";
+import { assistantTurn } from "./helpers/uai8";
 
 /**
  * A `drop_block` request whose replayed thinking the API reports as dropped
@@ -12,24 +14,18 @@ import { logger } from "@oh-my-pi/pi-utils";
  * the bytes the dropped request just cached.
  */
 
-const model: Model<"anthropic-messages"> = buildModel({
+const model = testModel({
 	id: "claude-fable-5-1",
-	name: "Claude Fable 5.1",
 	api: "anthropic-messages",
 	provider: "anthropic",
 	baseUrl: "https://api.anthropic.com",
 	reasoning: true,
-	input: ["text"],
-	cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-	contextWindow: 1_000_000,
-	maxTokens: 128_000,
 });
 
 const context: Context = {
 	messages: [
-		{ role: "user", content: "Inspect the repository.", timestamp: 0 },
-		{
-			role: "assistant",
+		userMessage("Inspect the repository."),
+		assistantTurn({
 			content: [
 				{ type: "thinking", thinking: "Look at the tree first.", thinkingSignature: "sig_bound" },
 				{ type: "redactedThinking", data: "redacted_bound" },
@@ -38,19 +34,9 @@ const context: Context = {
 			api: "anthropic-messages",
 			provider: "anthropic",
 			model: model.id,
-			usage: {
-				input: 0,
-				output: 0,
-				cacheRead: 0,
-				cacheWrite: 0,
-				totalTokens: 0,
-				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-			},
-			stopReason: "stop",
-			timestamp: 0,
-		} satisfies AssistantMessage,
-		{ role: "user", content: "Continue.", timestamp: 0 },
-	] satisfies Message[],
+		}),
+		userMessage("Continue."),
+	],
 };
 
 const droppedTransformations = [
@@ -61,32 +47,17 @@ const droppedTransformations = [
 type ReportedAt = "message_start" | "message_delta";
 
 function droppedResponse(reportedAt: ReportedAt) {
-	const usage = { input_tokens: 12, output_tokens: 4, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 };
-	const events = [
-		{
-			type: "message_start",
-			message: {
-				id: "msg_dropped",
-				usage: { ...usage, output_tokens: 0 },
-				...(reportedAt === "message_start" ? { input_transformations: droppedTransformations } : {}),
-			},
-		},
-		{ type: "content_block_start", index: 0, content_block: { type: "text", text: "" } },
-		{ type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "Done." } },
-		{ type: "content_block_stop", index: 0 },
-		{
-			type: "message_delta",
-			delta: { stop_reason: "end_turn" },
-			usage,
-			...(reportedAt === "message_delta" ? { input_transformations: droppedTransformations } : {}),
-		},
-		{ type: "message_stop" },
-	];
-	const body = events.map(event => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join("");
-	return new AnthropicApiRequest(
-		async () =>
-			new Response(body, { status: 200, headers: { "content-type": "text/event-stream", "request-id": "req_ok" } }),
-	);
+	const start = messageStart("msg_dropped");
+	const [delta, stop] = messageEnd();
+	if (reportedAt === "message_start") {
+		start.message = { ...(start.message as object), input_transformations: droppedTransformations };
+	} else {
+		delta.input_transformations = droppedTransformations;
+	}
+	const body = [start, ...textBlock(0, "Done."), delta, stop]
+		.map(event => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`)
+		.join("");
+	return new AnthropicApiRequest(async () => new Response(body, { headers: { "content-type": "text/event-stream" } }));
 }
 
 interface WireBlock {
@@ -126,30 +97,31 @@ describe("anthropic drop_block replay after reported thinking drops", () => {
 				return droppedResponse(reportedAt);
 			});
 			const warn = vi.spyOn(logger, "warn");
+			const debug = vi.spyOn(logger, "debug");
 			const dropWarning = "anthropic: dropped thinking block after conversation prefix changed";
+			const dropWarnings = () => warn.mock.calls.filter(([message]) => message === dropWarning);
 
-			const run = async () => {
-				const stream = streamAnthropic(model, context, { apiKey: "sk-ant-test", providerSessionState });
-				for await (const _ of stream) {
-					/* drain */
-				}
-				return stream.result();
-			};
+			const run = () => streamAnthropic(model, context, { apiKey: "sk-ant-test", providerSessionState }).result();
 
 			const first = await run();
 			expect(first.stopReason).toBe("stop");
 			expect(first.inputTransformations).toEqual(droppedTransformations);
-			expect(warn.mock.calls.filter(([message]) => message === dropWarning)).toHaveLength(2);
+			// Both blocks dropped in one request warn once, with the count and the first path.
+			expect(dropWarnings()).toHaveLength(1);
+			expect(dropWarnings()[0]?.[1]).toMatchObject({ count: 2, path: "messages.1.content.0" });
+			expect(debug).toHaveBeenCalledWith("anthropic: dropped thinking block paths", {
+				model: model.id,
+				paths: ["messages.1.content.0", "messages.1.content.1"],
+			});
 
 			const second = await run();
 			expect(second.stopReason).toBe("stop");
 			expect(payloads).toHaveLength(2);
 			expect(second.inputTransformations).toEqual(droppedTransformations);
 			// The API reports the same drops on every replay; they were already warned about.
-			expect(warn.mock.calls.filter(([message]) => message === dropWarning)).toHaveLength(2);
+			expect(dropWarnings()).toHaveLength(1);
 
 			const [firstPayload, secondPayload] = payloads;
-			if (!firstPayload || !secondPayload) throw new Error("expected two captured requests");
 			expect(replayedReasoning(firstPayload)).toHaveLength(2);
 			expect(replayedReasoning(secondPayload)).toEqual(replayedReasoning(firstPayload));
 			expect(secondPayload.messages).toEqual(firstPayload.messages);

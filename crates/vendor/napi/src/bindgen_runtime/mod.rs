@@ -1,9 +1,14 @@
 use std::ffi::c_void;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 pub use callback_info::*;
 pub use class_accessor::*;
+pub(crate) use class_identity::{check_class_identity, class_id_of, ClassId};
 pub use env::*;
+pub use env_registration::{
+  env_teardown_class_refs_deleted, env_teardown_custom_gc_released,
+  env_teardown_reflect_refs_deleted,
+};
 pub use iterator::Generator;
 pub use js_values::*;
 pub use module_register::*;
@@ -19,7 +24,9 @@ pub mod async_iterator;
 pub use async_iterator::AsyncGenerator;
 mod callback_info;
 mod class_accessor;
+mod class_identity;
 mod env;
+pub(crate) mod env_registration;
 mod error;
 pub mod iterator;
 mod js_values;
@@ -75,7 +82,11 @@ pub(crate) unsafe extern "C" fn raw_finalize_unchecked<T: ObjectFinalize>(
     .with(|cell| cell.borrow_mut(|reference_map| reference_map.remove(&finalize_data)));
   let finalize_result = data.finalize(Env::from_raw(env));
 
-  if let Some((_, ref_val, finalize_callbacks_ptr)) = ref_entry {
+  if let Some(RefEntry {
+    info: (_, ref_val, finalize_callbacks_ptr),
+    ..
+  }) = ref_entry
+  {
     let finalize_callbacks_rc = unsafe { Arc::from_raw(finalize_callbacks_ptr) };
 
     #[cfg(all(debug_assertions, not(target_family = "wasm")))]
@@ -102,6 +113,25 @@ pub(crate) unsafe extern "C" fn raw_finalize_unchecked<T: ObjectFinalize>(
     let e: JsError = err.into();
     unsafe { e.throw_into(env) };
   }
+
+  // Released last so the address cannot be reused while the `REFERENCE_MAP`
+  // entry keyed on it is still being torn down.
+  unsafe { free_empty_class_placeholder::<T>(finalize_data) };
+}
+
+static EXTERNAL_RELEASE_HOOK: OnceLock<fn()> = OnceLock::new();
+
+/// Register a callback run after a GC finalizer frees the Rust allocation
+/// behind an external `Buffer` or typed array. Only the first registration
+/// takes effect.
+pub fn set_external_release_hook(hook: fn()) {
+  let _ = EXTERNAL_RELEASE_HOOK.set(hook);
+}
+
+pub(crate) fn external_released() {
+  if let Some(hook) = EXTERNAL_RELEASE_HOOK.get() {
+    hook();
+  }
 }
 
 /// # Safety
@@ -123,6 +153,7 @@ pub unsafe extern "C" fn drop_buffer(
   unsafe {
     drop(Box::from_raw(finalize_hint as *mut Buffer));
   }
+  external_released();
 }
 
 /// # Safety
@@ -148,13 +179,15 @@ pub unsafe extern "C" fn drop_buffer_slice(
   unsafe {
     drop(Vec::from_raw_parts(finalize_data, len, cap));
   }
+  external_released();
 }
 
 /// Create an object with properties
 ///
-/// When the `experimental` feature is enabled, uses `node_api_create_object_with_properties`
-/// which creates the object with all properties in a single optimized call.
-/// Otherwise falls back to `napi_create_object` + `napi_define_properties`.
+/// Uses `napi_create_object` + `napi_define_properties`, which gives a plain object
+/// (`Object.prototype`, fast properties, one shared map per shape).
+/// `node_api_create_object_with_properties` is not used: V8 builds its objects in
+/// dictionary mode, which makes every property read much slower (nodejs/node#66441).
 #[doc(hidden)]
 #[cfg(not(feature = "noop"))]
 #[inline]
@@ -165,49 +198,6 @@ pub unsafe fn create_object_with_properties(
   use crate::check_status;
 
   let mut obj_ptr = std::ptr::null_mut();
-
-  #[cfg(all(
-    feature = "experimental",
-    feature = "node_version_detect",
-    not(target_family = "wasm")
-  ))]
-  {
-    let node_version = NODE_VERSION.get().unwrap();
-    if !properties.is_empty()
-      && ((node_version.major == 25 && node_version.minor >= 2) || node_version.major > 25)
-    {
-      // Convert property names from C strings to napi_value
-      let mut names: Vec<sys::napi_value> = Vec::with_capacity(properties.len());
-      let mut values: Vec<sys::napi_value> = Vec::with_capacity(properties.len());
-
-      for prop in properties {
-        let mut name_value = std::ptr::null_mut();
-        // utf8name is a null-terminated C string, use -1 to auto-detect length
-        check_status!(
-          sys::napi_create_string_utf8(env, prop.utf8name, -1, &mut name_value),
-          "Failed to create property name string",
-        )?;
-        names.push(name_value);
-        values.push(prop.value);
-      }
-
-      let mut result_obj = std::ptr::null_mut();
-      check_status!(
-        sys::node_api_create_object_with_properties(
-          env,
-          std::ptr::null_mut(), // prototype_or_null
-          names.as_ptr(),
-          values.as_ptr(),
-          properties.len(),
-          &mut result_obj,
-        ),
-        "Failed to create object with properties",
-      )?;
-      return Ok(result_obj);
-    }
-  }
-
-  // Fallback: create object then define properties
   check_status!(
     sys::napi_create_object(env, &mut obj_ptr),
     "Failed to create object",

@@ -2,12 +2,14 @@ import { describe, expect, it } from "bun:test";
 import { type } from "@oh-my-pi/omptype";
 import type { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { streamFactoryDroid } from "../src/providers/factory-droid";
-import type { Context, Message } from "../src/types";
+import type { AssistantMessage, Context, Message } from "../src/types";
 import corpus from "./fixtures/factory-droid-native-requests.json" with { type: "json" };
-import { factoryModel, workosJwt } from "./helpers/factory-droid";
+import { assistantTurn, factoryModel, workosJwt } from "./helpers/factory-droid";
 import {
+	mergeNativeCaptures,
 	NATIVE_CASES,
 	type NativeCapture,
+	type NativeCase,
 	type NativeRequest,
 	projectNativeRequest,
 } from "./helpers/factory-droid-native";
@@ -25,28 +27,13 @@ const opening: Message[] = [{ role: "user", content: "Read probe.txt.", timestam
 
 /** The follow-up history: a (thinking-led, when reasoning is on) tool call and its result. */
 function followUp(capture: NativeCapture, thinking: boolean): Message[] {
+	const content: AssistantMessage["content"] = [
+		...(thinking ? [{ type: "thinking" as const, thinking: "Read it.", thinkingSignature: "sig" }] : []),
+		{ type: "toolCall", id: "call_1", name: "Read", arguments: { path: "probe.txt" } },
+	];
 	return [
 		...opening,
-		{
-			role: "assistant",
-			content: [
-				...(thinking ? [{ type: "thinking" as const, thinking: "Read it.", thinkingSignature: "sig" }] : []),
-				{ type: "toolCall", id: "call_1", name: "Read", arguments: { path: "probe.txt" } },
-			],
-			api: "factory-droid-agent",
-			provider: "factory-droid",
-			model: capture.model,
-			usage: {
-				input: 1,
-				output: 1,
-				cacheRead: 0,
-				cacheWrite: 0,
-				totalTokens: 2,
-				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-			},
-			stopReason: "toolUse",
-			timestamp: 2,
-		},
+		{ ...assistantTurn(content, capture.model), api: "factory-droid-agent" },
 		{
 			role: "toolResult",
 			toolCallId: "call_1",
@@ -58,13 +45,36 @@ function followUp(capture: NativeCapture, thinking: boolean): Message[] {
 	];
 }
 
+/**
+ * A primed case resumes after the round trip ran with reasoning on: the
+ * thinking-led tool call, the answer, and a new user turn.
+ */
+function resumed(capture: NativeCapture): Message[] {
+	const history = followUp(capture, true);
+	const toolTurn = history[1];
+	if (toolTurn.role !== "assistant") throw new Error("expected the tool-call turn");
+	return [
+		...history,
+		{
+			...toolTurn,
+			content: [
+				{ type: "thinking", thinking: "Answer it.", thinkingSignature: "sig-2" },
+				{ type: "text", text: "nonce" },
+			],
+			stopReason: "stop",
+			timestamp: 4,
+		},
+		{ role: "user", content: "Reply with exactly: done", timestamp: 5 },
+	];
+}
+
 async function encode(capture: NativeCapture, turn: 0 | 1): Promise<NativeRequest | undefined> {
 	const model = factoryModel(capture.model, [capture.upstream]);
 	// The capture pinned each upstream through live routing.
 	model.factoryDroidRoutingSource = "configured_order";
 	const disabled = capture.effort === "off" || capture.effort === "none";
 	const context: Context = {
-		messages: turn === 0 ? opening : followUp(capture, !disabled),
+		messages: capture.prime ? resumed(capture) : turn === 0 ? opening : followUp(capture, !disabled),
 		// `bash` is one of the tools omp's Anthropic encoder marks strict; native never does.
 		tools: [
 			{ name: "Read", description: "Read a file", parameters: type({ path: "string" }) },
@@ -81,6 +91,7 @@ async function encode(capture: NativeCapture, turn: 0 | 1): Promise<NativeReques
 				new URL(String(url)).pathname,
 				Object.fromEntries(new Headers(init?.headers)),
 				JSON.parse(String(init?.body)),
+				{ history: capture.prime !== undefined },
 			);
 			return Response.json({ error: { message: "captured" } }, { status: 400 });
 		},
@@ -90,14 +101,40 @@ async function encode(capture: NativeCapture, turn: 0 | 1): Promise<NativeReques
 
 describe("Factory Droid native request parity", () => {
 	it("covers every declared case", () => {
-		expect(captures.map(({ model, upstream, effort }) => ({ model, upstream, effort }))).toEqual([...NATIVE_CASES]);
+		expect(captures.map(({ requests: _requests, ...testCase }): NativeCase => testCase)).toEqual([...NATIVE_CASES]);
 	});
 
-	it.each(captures.map(capture => [`${capture.model}@${capture.upstream} ${capture.effort}`, capture] as const))(
-		"%s matches the native dialect on both turns",
-		async (_label, capture) => {
-			expect(await encode(capture, 0)).toEqual(capture.requests[0]);
-			expect(await encode(capture, 1)).toEqual(capture.requests[1]);
-		},
-	);
+	it.each(
+		captures.map(
+			capture =>
+				[
+					`${capture.model}@${capture.upstream} ${capture.effort}${capture.prime ? ` after ${capture.prime}` : ""}`,
+					capture,
+				] as const,
+		),
+	)("%s matches the native dialect on every recorded turn", async (_label, capture) => {
+		expect(await encode(capture, 0)).toEqual(capture.requests[0]);
+		if (!capture.prime) expect(await encode(capture, 1)).toEqual(capture.requests[1]);
+	});
+});
+
+describe("mergeNativeCaptures", () => {
+	it("replaces recaptured cases, keeps failed or unselected ones from the previous corpus, drops undeclared ones", () => {
+		const entry = (testCase: NativeCase, tag: string): NativeCapture => ({
+			...testCase,
+			requests: [{ path: tag, headers: {}, body: {} }],
+		});
+		// Declared cases that differ only by `prime`, so a recapture of one must not replace the other.
+		const unprimed: NativeCase = { model: "claude-opus-4-8", upstream: "anthropic", effort: "off" };
+		const primed: NativeCase = { ...unprimed, prime: "high" };
+		const previous = [
+			entry(primed, "old"),
+			entry(unprimed, "old"),
+			entry({ model: "retired-model", upstream: "anthropic", effort: "high" }, "old"),
+		];
+		expect(mergeNativeCaptures(previous, [entry(primed, "new")])).toEqual([
+			entry(unprimed, "old"),
+			entry(primed, "new"),
+		]);
+	});
 });

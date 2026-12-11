@@ -1,24 +1,40 @@
-import { beforeAll, describe, expect, it, vi } from "bun:test";
+import { describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import type { BashResult } from "@oh-my-pi/pi-coding-agent/exec/bash-executor";
-import { BashExecutionComponent } from "@oh-my-pi/pi-tui/chat/bash-execution";
+import type { BashPtyOptions, BashResult } from "@oh-my-pi/pi-coding-agent/exec/bash-executor";
 import { CommandController } from "@oh-my-pi/pi-coding-agent/modes/controllers/command-controller";
-import { getThemeByName, setThemeInstance } from "@oh-my-pi/pi-tui/theme";
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
+import type { KeyEvent } from "@oh-my-pi/pi-tui";
+import type { InputEvent } from "@oh-my-pi/pi-tui/driver/contract";
+import { printRows } from "../../../src/ui/print-rows";
+import "../../../src/ui/styles/transcript/exec-run";
+import { type ExecRun, ExecRunBlock } from "../../../src/ui/transcript/exec-run";
 
-function createContainer() {
+/** A key as the driver reports it. */
+function key(id: string, raw: string, text?: string): KeyEvent {
+	return { id, kind: "press", raw, ...(text ? { text } : {}) } as KeyEvent;
+}
+
+/** A successful run ending in `workingDir`, with `fields` overriding the defaults. */
+function bashResult(workingDir: string | undefined, fields: Partial<BashResult> = {}): BashResult {
+	const output = fields.output ?? "";
 	return {
-		children: [] as unknown[],
-		addChild(child: unknown) {
-			this.children.push(child);
-		},
+		output,
+		exitCode: 0,
+		cancelled: false,
+		truncated: false,
+		totalLines: 1,
+		totalBytes: output.length,
+		outputLines: 1,
+		outputBytes: output.length,
+		workingDir,
+		...fields,
 	};
 }
 
-function createCwdContext(sourceDir: string, isStreaming = false, showImages = true) {
+function createCwdContext(sourceDir: string, options: { streaming?: boolean; showImages?: boolean } = {}) {
 	const state = {
 		cwd: sourceDir,
 		workspaceCwd: sourceDir,
@@ -27,25 +43,23 @@ function createCwdContext(sourceDir: string, isStreaming = false, showImages = t
 		completedBtwVisible: true,
 		gateHeld: false,
 	};
-	const executeBash = vi.fn(async (command: string): Promise<BashResult> => {
-		state.executedCwds.push(state.cwd);
-		return {
-			output: command === "pwd" ? `${state.cwd}\n` : "ok",
-			exitCode: 0,
-			cancelled: false,
-			truncated: false,
-			totalLines: 1,
-			totalBytes: state.cwd.length,
-			outputLines: 1,
-			outputBytes: state.cwd.length,
-			workingDir: state.cwd,
-		};
+	const executeBash = vi.fn(
+		async (command: string, _onChunk?: (chunk: string) => void, _options?: { pty?: BashPtyOptions }) => {
+			state.executedCwds.push(state.cwd);
+			return bashResult(state.cwd, { output: command === "pwd" ? `${state.cwd}\n` : "ok" });
+		},
+	);
+	/** Status line refreshes (the context meter reads the session again). */
+	const statusRefresh = vi.fn();
+	/** Every `!` run shown, and whether it waited for the turn to end. */
+	const runs: { run: ExecRun; deferred: boolean }[] = [];
+	const presentExecRun = vi.fn((run: ExecRun, options?: { deferred?: boolean }) => {
+		runs.push({ run, deferred: options?.deferred === true });
+		return { record: vi.fn() };
 	});
-	const pendingMessagesContainer = createContainer();
-	const present = vi.fn();
 	const ctx = {
 		session: {
-			isStreaming,
+			isStreaming: options.streaming ?? false,
 			executeBash,
 			moveSession: vi.fn(async (cwd: string) => {
 				state.cwd = cwd;
@@ -63,12 +77,10 @@ function createCwdContext(sourceDir: string, isStreaming = false, showImages = t
 				state.artifactCwd = snapshot.cwd;
 			}),
 		},
-		chatContainer: createContainer(),
-		pendingMessagesContainer,
-		pendingBashComponents: [],
-		settings: Settings.isolated({ "terminal.showImages": showImages }),
-		ui: { requestRender: vi.fn(), requestComponentRender: vi.fn() },
-		present,
+		settings: Settings.isolated({ "terminal.showImages": options.showImages ?? true }),
+		shell: { size: () => ({ columns: 80, rows: 24 }) },
+		toolOutputExpanded: false,
+		presentExecRun,
 		showError: vi.fn(),
 		showWarning: vi.fn(),
 		applyCwdChange: vi.fn(async (cwd: string) => {
@@ -90,332 +102,273 @@ function createCwdContext(sourceDir: string, isStreaming = false, showImages = t
 		shutdown: vi.fn(async () => {}),
 		updateEditorBorderColor: vi.fn(),
 		reloadTodos: vi.fn(async () => {}),
+		statusLine: { refreshVcs: statusRefresh },
 	} as unknown as InteractiveModeContext;
-	return { ctx, executeBash, pendingMessagesContainer, present, state };
+	/** Every cwd still at `sourceDir`, completed BTW answers kept. */
+	const expectUnmoved = () => {
+		expect(state.cwd).toBe(sourceDir);
+		expect(state.workspaceCwd).toBe(sourceDir);
+		expect(state.artifactCwd).toBe(sourceDir);
+		expect(state.completedBtwVisible).toBe(true);
+	};
+	const run = (...commands: string[]) =>
+		commands.reduce(
+			(previous, command) => previous.then(() => controller.handleBashCommand(command)),
+			Promise.resolve(),
+		);
+	const controller = new CommandController(ctx);
+	return { ctx, executeBash, presentExecRun, runs, state, statusRefresh, expectUnmoved, run };
 }
 
+/** Runs `body` with a temp source directory holding a `child` directory. */
+async function withDirs(body: (sourceDir: string, childDir: string) => Promise<void>): Promise<void> {
+	const sourceDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-bash-cd-"));
+	const childDir = path.join(sourceDir, "child");
+	await fs.mkdir(childDir);
+	try {
+		await body(sourceDir, childDir);
+	} finally {
+		await fs.rm(sourceDir, { recursive: true, force: true });
+	}
+}
+
+/** The output a finished run shows. */
+const finalOutput = (run: ExecRun | undefined) => run?.completion()?.output ?? "";
+
 describe("bash shortcut command", () => {
-	beforeAll(async () => {
-		const theme = await getThemeByName("dark");
-		if (!theme) throw new Error("Expected dark theme");
-		setThemeInstance(theme);
+	it("has the context meter count the run once it is recorded, not before", async () => {
+		const { executeBash, statusRefresh, run } = createCwdContext("/tmp");
+		const running = Promise.withResolvers<void>();
+		const base = executeBash.getMockImplementation()!;
+		executeBash.mockImplementationOnce(async (...args) => {
+			await running.promise;
+			return base(...args);
+		});
+		const done = run("echo hi");
+		await Promise.resolve();
+		expect(statusRefresh).not.toHaveBeenCalled();
+		running.resolve();
+		await done;
+		expect(statusRefresh).toHaveBeenCalledTimes(1);
 	});
 
 	it("persists standalone and bare cd before the next user-shell command", async () => {
-		const sourceDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-bash-cd-source-"));
-		const childDir = path.join(sourceDir, "child");
-		await fs.mkdir(childDir);
-		try {
-			const { ctx, executeBash, state } = createCwdContext(sourceDir);
-			executeBash.mockImplementationOnce(async () => {
-				state.executedCwds.push(state.cwd);
-				return {
-					output: "",
-					exitCode: 0,
-					cancelled: false,
-					truncated: false,
-					totalLines: 0,
-					totalBytes: 0,
-					outputLines: 0,
-					outputBytes: 0,
-					workingDir: childDir,
-				};
-			});
-			executeBash.mockImplementationOnce(async () => {
-				state.executedCwds.push(state.cwd);
-				return {
-					output: "",
-					exitCode: 0,
-					cancelled: false,
-					truncated: false,
-					totalLines: 0,
-					totalBytes: 0,
-					outputLines: 0,
-					outputBytes: 0,
-					workingDir: sourceDir,
-				};
-			});
-			const controller = new CommandController(ctx);
+		await withDirs(async (sourceDir, childDir) => {
+			const { ctx, executeBash, state, run } = createCwdContext(sourceDir);
+			for (const dir of [childDir, sourceDir]) {
+				executeBash.mockImplementationOnce(async () => {
+					state.executedCwds.push(state.cwd);
+					return bashResult(dir);
+				});
+			}
+			await run("cd child", "cd", "pwd");
 
-			await controller.handleBashCommand("cd child");
-			await controller.handleBashCommand("cd");
-			await controller.handleBashCommand("pwd");
-
-			expect(state.cwd).toBe(sourceDir);
-			expect(state.workspaceCwd).toBe(sourceDir);
-			expect(state.artifactCwd).toBe(sourceDir);
+			expect([state.cwd, state.workspaceCwd, state.artifactCwd]).toEqual([sourceDir, sourceDir, sourceDir]);
 			expect(state.completedBtwVisible).toBe(false);
 			expect(ctx.session.moveSession).toHaveBeenNthCalledWith(1, childDir);
 			expect(ctx.session.moveSession).toHaveBeenNthCalledWith(2, sourceDir);
 			expect(state.executedCwds).toEqual([sourceDir, childDir, sourceDir]);
-			expect(executeBash).toHaveBeenCalledTimes(3);
-			expect(executeBash).toHaveBeenNthCalledWith(1, "cd child", expect.any(Function), {
-				excludeFromContext: false,
-				useUserShell: true,
-				pty: {
-					cols: expect.any(Number),
-					rows: expect.any(Number),
-					onChunk: expect.any(Function),
-				},
-			});
-			expect(executeBash).toHaveBeenNthCalledWith(2, "cd", expect.any(Function), {
-				excludeFromContext: false,
-				useUserShell: true,
-				pty: {
-					cols: expect.any(Number),
-					rows: expect.any(Number),
-					onChunk: expect.any(Function),
-				},
-			});
-			expect(ctx.applyCwdChange).toHaveBeenNthCalledWith(1, childDir);
-			expect(ctx.applyCwdChange).toHaveBeenNthCalledWith(2, sourceDir);
+			expect(ctx.applyCwdChange).toHaveBeenNthCalledWith(1, childDir, expect.objectContaining({ restore: false }));
+			expect(ctx.applyCwdChange).toHaveBeenNthCalledWith(2, sourceDir, expect.objectContaining({ restore: false }));
 			expect(ctx.updateEditorBorderColor).toHaveBeenCalledTimes(2);
 			expect(ctx.reloadTodos).toHaveBeenCalledTimes(2);
 			expect(ctx.showError).not.toHaveBeenCalled();
-		} finally {
-			await fs.rm(sourceDir, { recursive: true, force: true });
-		}
+		});
 	});
 
-	it("does not adopt cwd from a non-cd bash command", async () => {
-		const sourceDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-bash-cwd-sync-"));
-		const childDir = path.join(sourceDir, "child");
-		await fs.mkdir(childDir);
-		try {
-			const { ctx, executeBash, state } = createCwdContext(sourceDir);
-			executeBash.mockImplementationOnce(async () => {
-				state.executedCwds.push(state.cwd);
-				return {
-					output: "",
-					exitCode: 0,
-					cancelled: false,
-					truncated: false,
-					totalLines: 0,
-					totalBytes: 0,
-					outputLines: 0,
-					outputBytes: 0,
-					workingDir: childDir,
-				};
-			});
-			const controller = new CommandController(ctx);
-
-			await controller.handleBashCommand("pushd child >/dev/null");
-
+	it.each([false, true])("does not adopt cwd or warn for a non-cd command (streaming: %p)", async streaming => {
+		await withDirs(async (sourceDir, childDir) => {
+			const { ctx, executeBash, runs, state, run } = createCwdContext(sourceDir, { streaming });
+			executeBash.mockResolvedValueOnce(bashResult(childDir));
+			await run("pushd child >/dev/null");
 			expect(state.cwd).toBe(sourceDir);
-			expect(state.executedCwds).toEqual([sourceDir]);
-			expect(executeBash).toHaveBeenCalledTimes(1);
+			expect(runs.map(entry => entry.deferred)).toEqual([streaming]);
 			expect(ctx.withBtwSessionMove).not.toHaveBeenCalled();
 			expect(ctx.applyCwdChange).not.toHaveBeenCalled();
 			expect(ctx.updateEditorBorderColor).not.toHaveBeenCalled();
 			expect(ctx.reloadTodos).not.toHaveBeenCalled();
 			expect(ctx.showWarning).not.toHaveBeenCalled();
 			expect(ctx.showError).not.toHaveBeenCalled();
-		} finally {
-			await fs.rm(sourceDir, { recursive: true, force: true });
-		}
+		});
 	});
 
 	it("rejects simple cd while streaming before queuing a bash block", async () => {
-		const sourceDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-bash-cd-streaming-"));
-		try {
-			const { ctx, executeBash, pendingMessagesContainer, present, state } = createCwdContext(sourceDir, true);
-			const controller = new CommandController(ctx);
-
-			await controller.handleBashCommand("cd child");
-
-			expect(state.cwd).toBe(sourceDir);
-			expect(executeBash).not.toHaveBeenCalled();
-			expect(present).not.toHaveBeenCalled();
-			expect(pendingMessagesContainer.children).toHaveLength(0);
-			expect(ctx.pendingBashComponents).toHaveLength(0);
-			expect(ctx.showWarning).toHaveBeenCalledWith(expect.stringContaining("response"));
-		} finally {
-			await fs.rm(sourceDir, { recursive: true, force: true });
-		}
-	});
-
-	it("does not adopt cwd or warn for a non-cd command while streaming", async () => {
-		const sourceDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-bash-cwd-deferred-"));
-		const childDir = path.join(sourceDir, "child");
-		await fs.mkdir(childDir);
-		try {
-			const { ctx, executeBash, pendingMessagesContainer, state } = createCwdContext(sourceDir, true);
-			executeBash.mockImplementationOnce(async () => ({
-				output: "",
-				exitCode: 0,
-				cancelled: false,
-				truncated: false,
-				totalLines: 0,
-				totalBytes: 0,
-				outputLines: 0,
-				outputBytes: 0,
-				workingDir: childDir,
-			}));
-			const controller = new CommandController(ctx);
-
-			await controller.handleBashCommand("pushd child >/dev/null");
-
-			expect(state.cwd).toBe(sourceDir);
-			expect(ctx.applyCwdChange).not.toHaveBeenCalled();
-			expect(pendingMessagesContainer.children).toHaveLength(1);
-			expect(ctx.pendingBashComponents).toHaveLength(1);
-			expect(ctx.showWarning).not.toHaveBeenCalled();
-		} finally {
-			await fs.rm(sourceDir, { recursive: true, force: true });
-		}
+		const { ctx, executeBash, presentExecRun, state, run } = createCwdContext("/tmp", { streaming: true });
+		await run("cd child");
+		expect(state.cwd).toBe("/tmp");
+		expect(executeBash).not.toHaveBeenCalled();
+		expect(presentExecRun).not.toHaveBeenCalled();
+		expect(ctx.showWarning).toHaveBeenCalledWith(expect.stringContaining("response"));
 	});
 
 	it("renders images extracted from a completed manual Bash command", async () => {
-		const { ctx, executeBash, present } = createCwdContext("/tmp", false, false);
-		executeBash.mockResolvedValueOnce({
-			output: "generated",
-			exitCode: 0,
-			cancelled: false,
-			truncated: false,
-			totalLines: 1,
-			totalBytes: 9,
-			outputLines: 1,
-			outputBytes: 9,
-			workingDir: "/tmp",
-			images: [
-				{
-					type: "image",
-					data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
-					mimeType: "image/png",
-				},
-			],
+		const { executeBash, runs, run } = createCwdContext("/tmp", { showImages: false });
+		executeBash.mockResolvedValueOnce(
+			bashResult("/tmp", {
+				output: "generated",
+				images: [
+					{
+						type: "image",
+						data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
+						mimeType: "image/png",
+					},
+				],
+			}),
+		);
+		await run("emit-image");
+		const shown = runs[0]!.run;
+		const rows = () => Bun.stripANSI(printRows(() => ExecRunBlock({ run: shown }), 80).join("\n"));
+		expect(rows()).toContain("[Image: [image/png] 1x1]");
+		shown.setExpanded(true);
+		expect(rows()).toContain("[Image: [image/png] 1x1]");
+	});
+
+	it("forwards composer keystrokes to a running PTY command until it exits (#17210)", async () => {
+		const { ctx, executeBash, run } = createCwdContext("/tmp");
+		let interceptors: ((event: InputEvent) => boolean)[] = [];
+		let globalExpansions = 0;
+		const ctrlO = key("ctrl+o", "\x0f");
+		// Keys no interceptor takes reach the app-wide shortcuts (Ctrl+O expands tool output).
+		const press = (event: InputEvent): boolean => {
+			if (interceptors.some(handler => handler(event))) return true;
+			if (event.type === "key" && event.key.id === "ctrl+o") globalExpansions++;
+			return false;
+		};
+		const field = {};
+		let passthrough = false;
+		let focused: unknown = field;
+		Object.assign(ctx, {
+			composer: { field, setKeyPassthrough: (on: boolean) => (passthrough = on) },
+			keybindings: { matches: (event: KeyEvent, id: string) => id === "app.interrupt" && event.id === "escape" },
+			shell: { size: () => ({ columns: 80, rows: 24 }), focused: () => focused },
+			interceptInput: (handler: (event: InputEvent) => boolean) => {
+				interceptors = [handler, ...interceptors];
+				return () => {
+					interceptors = interceptors.filter(entry => entry !== handler);
+				};
+			},
 		});
-		const controller = new CommandController(ctx);
+		const written: string[] = [];
+		const pressed: Record<string, boolean> = {};
+		let onStdin: BashPtyOptions["onStdin"];
+		executeBash.mockImplementationOnce(async (_command, _onChunk, options) => {
+			onStdin = options?.pty?.onStdin;
+			onStdin?.(data => written.push(data));
+			expect(passthrough).toBe(true);
+			// The command is blocked on `read` while the user types in the composer.
+			pressed.answer = press({ type: "key", key: key("y", "y", "y") });
+			pressed.nanoWrite = press({ type: "key", key: ctrlO });
+			pressed.paste = press({ type: "paste", paste: { text: "a\nβ\tc" } });
+			pressed.enter = press({ type: "key", key: key("enter", "\r") });
+			pressed.escape = press({ type: "key", key: key("escape", "\x1b") });
+			pressed.mouse = press({
+				type: "mouse",
+				mouse: { kind: "press", button: "left", x: 9, y: 4, mods: [] },
+			} as unknown as InputEvent);
+			focused = {}; // a dialog took focus
+			pressed.dialog = press({ type: "key", key: key("n", "n", "n") });
+			pressed.dialogPaste = press({ type: "paste", paste: { text: "dialog only" } });
+			focused = field;
+			return bashResult(undefined, { output: "ANSWER=y" });
+		});
 
-		await controller.handleBashCommand("emit-image");
-
-		const component = present.mock.calls[0]?.[0];
-		expect(component).toBeInstanceOf(BashExecutionComponent);
-		if (!(component instanceof BashExecutionComponent)) throw new Error("Expected BashExecutionComponent");
-		const bashComponent = component;
-		expect(Bun.stripANSI(bashComponent.render(80).join("\n"))).toContain("[Image: [image/png] 1x1]");
-		bashComponent.setExpanded(true);
-		expect(Bun.stripANSI(bashComponent.render(80).join("\n"))).toContain("[Image: [image/png] 1x1]");
+		await run("read -k 1 answer");
+		expect(passthrough).toBe(false);
+		expect(written).toEqual(["y", "\x0f", "\x1b[200~a\nβ\tc\x1b[201~", "\r"]);
+		expect(globalExpansions).toBe(0);
+		// Esc stays the cancel key; mouse reports and focused dialogs keep their input.
+		expect(pressed).toEqual({
+			answer: true,
+			nanoWrite: true,
+			paste: true,
+			enter: true,
+			escape: false,
+			mouse: false,
+			dialog: false,
+			dialogPaste: false,
+		});
+		// After exit the global Ctrl+O shortcut works again.
+		expect(press({ type: "key", key: ctrlO })).toBe(false);
+		expect(globalExpansions).toBe(1);
+		expect(interceptors).toHaveLength(0);
+		// A native start notification queued behind completion must not reclaim the composer.
+		onStdin?.(data => written.push(data));
+		expect(passthrough).toBe(false);
+		expect(interceptors).toHaveLength(0);
 	});
 
 	it("finalizes successful output before reporting a standalone cd refresh failure", async () => {
-		const sourceDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-bash-cwd-refresh-error-"));
-		const childDir = path.join(sourceDir, "child");
-		await fs.mkdir(childDir);
-		try {
-			const { ctx, executeBash, present, state } = createCwdContext(sourceDir);
-			executeBash.mockImplementationOnce(async () => ({
-				output: "final output",
-				exitCode: 0,
-				cancelled: false,
-				truncated: false,
-				totalLines: 1,
-				totalBytes: 12,
-				outputLines: 1,
-				outputBytes: 12,
-				workingDir: childDir,
-			}));
+		await withDirs(async (sourceDir, childDir) => {
+			const { ctx, executeBash, runs, state, expectUnmoved, run } = createCwdContext(sourceDir);
+			executeBash.mockResolvedValueOnce(bashResult(childDir, { output: "final output" }));
 			ctx.applyCwdChange = vi.fn(async (cwd: string) => {
 				expect(state.gateHeld).toBe(true);
 				if (cwd === childDir) throw new Error("refresh failed");
 				state.workspaceCwd = cwd;
 				return true;
 			});
-			const controller = new CommandController(ctx);
-
-			await controller.handleBashCommand("cd child");
-
-			const component = present.mock.calls[0]?.[0];
-			expect(component).toBeInstanceOf(BashExecutionComponent);
-			expect((component as BashExecutionComponent).getOutput()).toContain("final output");
-			expect(state.cwd).toBe(sourceDir);
-			expect(state.workspaceCwd).toBe(sourceDir);
-			expect(state.artifactCwd).toBe(sourceDir);
-			expect(state.completedBtwVisible).toBe(true);
+			await run("cd child");
+			expect(finalOutput(runs[0]?.run)).toContain("final output");
+			expectUnmoved();
 			expect(ctx.showError).toHaveBeenCalledWith(expect.stringContaining("refresh failed"));
 			expect(ctx.shutdown).not.toHaveBeenCalled();
-			await controller.handleBashCommand("pwd");
+			await run("pwd");
 			expect(state.executedCwds).toEqual([sourceDir]);
-		} finally {
-			await fs.rm(sourceDir, { recursive: true, force: true });
+		});
+	});
+
+	it("keeps the source session and shell output when session move invariants reject cd adoption", async () => {
+		await withDirs(async (sourceDir, childDir) => {
+			const { ctx, executeBash, runs, state, expectUnmoved, run } = createCwdContext(sourceDir);
+			executeBash.mockResolvedValueOnce(bashResult(childDir, { output: "cd output" }));
+			ctx.session.moveSession = vi.fn(async () => {
+				throw new Error("session transition rejected");
+			});
+			await run("cd child", "pwd");
+			expect(state.executedCwds).toEqual([sourceDir]);
+			expectUnmoved();
+			expect(ctx.applyCwdChange).not.toHaveBeenCalled();
+			expect(ctx.showError).toHaveBeenCalledWith(expect.stringContaining("session transition rejected"));
+			expect(finalOutput(runs[0]?.run)).toContain("cd output");
+		});
+	});
+
+	it.each([
+		["the BTW migration gate refuses", undefined],
+		["saving source settings fails", "settings write denied"],
+	])("does not execute or render a persistent cd when %s", async (_label, settingsError) => {
+		const { ctx, executeBash, presentExecRun, expectUnmoved, run } = createCwdContext("/tmp");
+		if (settingsError) vi.spyOn(ctx.settings, "flush").mockRejectedValue(new Error(settingsError));
+		else ctx.withBtwSessionMove = vi.fn(async () => false);
+		await run("cd /");
+		expect(executeBash).not.toHaveBeenCalled();
+		expect(presentExecRun).not.toHaveBeenCalled();
+		expect(ctx.session.moveSession).not.toHaveBeenCalled();
+		expect(ctx.applyCwdChange).not.toHaveBeenCalled();
+		expectUnmoved();
+		if (settingsError) {
+			expect(ctx.withBtwSessionMove).not.toHaveBeenCalled();
+			expect(ctx.showError).toHaveBeenCalledWith(expect.stringContaining(settingsError));
 		}
 	});
 
-	it("does not execute or render a persistent cd when the BTW migration gate refuses", async () => {
-		const { ctx, executeBash, present, state } = createCwdContext("/tmp");
-		ctx.withBtwSessionMove = vi.fn(async () => false);
-
-		await new CommandController(ctx).handleBashCommand("cd /");
-
-		expect(executeBash).not.toHaveBeenCalled();
-		expect(present).not.toHaveBeenCalled();
-		expect(ctx.session.moveSession).not.toHaveBeenCalled();
-		expect(ctx.applyCwdChange).not.toHaveBeenCalled();
-		expect(state.cwd).toBe("/tmp");
-		expect(state.artifactCwd).toBe("/tmp");
-		expect(state.workspaceCwd).toBe("/tmp");
-		expect(state.completedBtwVisible).toBe(true);
-	});
-
-	it("does not execute cd when saving source settings fails", async () => {
-		const { ctx, executeBash, present, state } = createCwdContext("/tmp");
-		vi.spyOn(ctx.settings, "flush").mockRejectedValue(new Error("settings write denied"));
-
-		await new CommandController(ctx).handleBashCommand("cd /");
-
-		expect(executeBash).not.toHaveBeenCalled();
-		expect(present).not.toHaveBeenCalled();
-		expect(ctx.withBtwSessionMove).not.toHaveBeenCalled();
-		expect(state.cwd).toBe("/tmp");
-		expect(state.completedBtwVisible).toBe(true);
-		expect(ctx.showError).toHaveBeenCalledWith(expect.stringContaining("settings write denied"));
-	});
-
 	it("leaves compound cd commands outside persistent cwd migration", async () => {
-		const { ctx, executeBash, state } = createCwdContext("/tmp");
-		executeBash.mockResolvedValueOnce({
-			output: "/",
-			exitCode: 0,
-			cancelled: false,
-			truncated: false,
-			totalLines: 1,
-			totalBytes: 1,
-			outputLines: 1,
-			outputBytes: 1,
-			workingDir: "/",
-		});
-
-		await new CommandController(ctx).handleBashCommand("cd / && pwd");
-
+		const { ctx, executeBash, expectUnmoved, run } = createCwdContext("/tmp");
+		executeBash.mockResolvedValueOnce(bashResult("/", { output: "/" }));
+		await run("cd / && pwd");
 		expect(executeBash).toHaveBeenCalledTimes(1);
 		expect(ctx.withBtwSessionMove).not.toHaveBeenCalled();
 		expect(ctx.session.moveSession).not.toHaveBeenCalled();
-		expect(state.cwd).toBe("/tmp");
-		expect(state.completedBtwVisible).toBe(true);
+		expectUnmoved();
 	});
 
 	it("holds the same migration gate through shell execution and cwd adoption", async () => {
-		const sourceDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-bash-cd-gate-"));
-		const childDir = path.join(sourceDir, "child");
-		await fs.mkdir(childDir);
-		const executionStarted = Promise.withResolvers<void>();
-		const executionResult = Promise.withResolvers<BashResult>();
-		const adoptionStarted = Promise.withResolvers<void>();
-		const adoptionResult = Promise.withResolvers<void>();
-		const result: BashResult = {
-			output: "changed directory",
-			exitCode: 0,
-			cancelled: false,
-			truncated: false,
-			totalLines: 1,
-			totalBytes: 17,
-			outputLines: 1,
-			outputBytes: 17,
-			workingDir: childDir,
-		};
-		let pending: Promise<void> | undefined;
-		try {
-			const { ctx, executeBash, state } = createCwdContext(sourceDir);
+		await withDirs(async (sourceDir, childDir) => {
+			const executionStarted = Promise.withResolvers<void>();
+			const executionResult = Promise.withResolvers<BashResult>();
+			const adoptionStarted = Promise.withResolvers<void>();
+			const adoptionResult = Promise.withResolvers<void>();
+			const { ctx, executeBash, state, run } = createCwdContext(sourceDir);
 			executeBash.mockImplementationOnce(async () => {
 				executionStarted.resolve();
 				return executionResult.promise;
@@ -426,105 +379,44 @@ describe("bash shortcut command", () => {
 				state.workspaceCwd = cwd;
 				return true;
 			});
-			pending = new CommandController(ctx).handleBashCommand("cd child");
+			const pending = run("cd child");
 			await executionStarted.promise;
-			expect(state.gateHeld).toBe(true);
-			expect(state.cwd).toBe(sourceDir);
-			expect(state.completedBtwVisible).toBe(true);
-			executionResult.resolve(result);
+			expect(state).toMatchObject({ gateHeld: true, cwd: sourceDir, completedBtwVisible: true });
+			executionResult.resolve(bashResult(childDir, { output: "changed directory" }));
 			await adoptionStarted.promise;
-			expect(state.gateHeld).toBe(true);
-			expect(state.cwd).toBe(childDir);
-			expect(state.artifactCwd).toBe(childDir);
-			expect(state.workspaceCwd).toBe(sourceDir);
-			expect(state.completedBtwVisible).toBe(true);
+			expect(state).toMatchObject({
+				gateHeld: true,
+				cwd: childDir,
+				artifactCwd: childDir,
+				workspaceCwd: sourceDir,
+				completedBtwVisible: true,
+			});
 			adoptionResult.resolve();
 			await pending;
-			expect(state.gateHeld).toBe(false);
-			expect(state.workspaceCwd).toBe(childDir);
-			expect(state.completedBtwVisible).toBe(false);
+			expect(state).toMatchObject({ gateHeld: false, workspaceCwd: childDir, completedBtwVisible: false });
 			expect(ctx.withBtwSessionMove).toHaveBeenCalledTimes(1);
-		} finally {
-			executionResult.resolve(result);
-			adoptionResult.resolve();
-			await pending;
-			await fs.rm(sourceDir, { recursive: true, force: true });
-		}
+		});
 	});
 
 	it.each(["failed", "cancelled", "unchanged"] as const)(
 		"retains completed BTW and session cwd after a %s standalone cd",
 		async outcome => {
-			const sourceDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-bash-cd-not-moved-"));
-			const childDir = path.join(sourceDir, "child");
-			await fs.mkdir(childDir);
-			try {
-				const { ctx, executeBash, state } = createCwdContext(sourceDir);
-				executeBash.mockResolvedValueOnce({
-					output: outcome === "failed" ? "permission denied" : "",
-					exitCode: outcome === "failed" ? 1 : 0,
-					cancelled: outcome === "cancelled",
-					truncated: false,
-					totalLines: 0,
-					totalBytes: 0,
-					outputLines: 0,
-					outputBytes: 0,
-					workingDir: outcome === "unchanged" ? sourceDir : childDir,
-				});
-
-				await new CommandController(ctx).handleBashCommand(outcome === "unchanged" ? "cd ." : "cd child");
-
+			await withDirs(async (sourceDir, childDir) => {
+				const { ctx, executeBash, state, expectUnmoved, run } = createCwdContext(sourceDir);
+				executeBash.mockResolvedValueOnce(
+					bashResult(outcome === "unchanged" ? sourceDir : childDir, {
+						output: outcome === "failed" ? "permission denied" : "",
+						exitCode: outcome === "failed" ? 1 : 0,
+						cancelled: outcome === "cancelled",
+					}),
+				);
+				await run(outcome === "unchanged" ? "cd ." : "cd child");
 				expect(executeBash).toHaveBeenCalledTimes(1);
-				expect(state.cwd).toBe(sourceDir);
-				expect(state.workspaceCwd).toBe(sourceDir);
-				expect(state.artifactCwd).toBe(sourceDir);
-				expect(state.completedBtwVisible).toBe(true);
+				expectUnmoved();
 				expect(state.gateHeld).toBe(false);
 				expect(ctx.session.moveSession).not.toHaveBeenCalled();
 				expect(ctx.applyCwdChange).not.toHaveBeenCalled();
-			} finally {
-				await fs.rm(sourceDir, { recursive: true, force: true });
-			}
+			});
 		},
 	);
-
-	it("keeps the source session and shell output when session move invariants reject cd adoption", async () => {
-		const sourceDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-bash-cd-move-rejected-"));
-		const childDir = path.join(sourceDir, "child");
-		await fs.mkdir(childDir);
-		try {
-			const { ctx, executeBash, present, state } = createCwdContext(sourceDir);
-			executeBash.mockResolvedValueOnce({
-				output: "cd output",
-				exitCode: 0,
-				cancelled: false,
-				truncated: false,
-				totalLines: 1,
-				totalBytes: 9,
-				outputLines: 1,
-				outputBytes: 9,
-				workingDir: childDir,
-			});
-			ctx.session.moveSession = vi.fn(async () => {
-				throw new Error("session transition rejected");
-			});
-			const controller = new CommandController(ctx);
-
-			await controller.handleBashCommand("cd child");
-			await controller.handleBashCommand("pwd");
-
-			expect(state.executedCwds).toEqual([sourceDir]);
-			expect(state.cwd).toBe(sourceDir);
-			expect(state.artifactCwd).toBe(sourceDir);
-			expect(state.workspaceCwd).toBe(sourceDir);
-			expect(state.completedBtwVisible).toBe(true);
-			expect(ctx.applyCwdChange).not.toHaveBeenCalled();
-			expect(ctx.showError).toHaveBeenCalledWith(expect.stringContaining("session transition rejected"));
-			const component = present.mock.calls[0]?.[0];
-			if (!(component instanceof BashExecutionComponent)) throw new Error("Expected shell output");
-			expect(component.getOutput()).toContain("cd output");
-		} finally {
-			await fs.rm(sourceDir, { recursive: true, force: true });
-		}
-	});
 });

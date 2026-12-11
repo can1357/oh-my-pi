@@ -1,53 +1,34 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as path from "node:path";
 import { Agent } from "@oh-my-pi/pi-agent-core";
-import type { AssistantMessage, Model } from "@oh-my-pi/pi-ai";
-import { buildModel } from "@oh-my-pi/pi-catalog/build";
+import type { Model } from "@oh-my-pi/pi-ai";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { SecretObfuscator } from "@oh-my-pi/pi-coding-agent/secrets";
 import { AgentSession, type AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import type { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { CacheWarmer } from "@oh-my-pi/pi-coding-agent/session/cache-warmer";
-import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
-import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { TempDir } from "@oh-my-pi/pi-utils";
-
 import { cfgCompactionEnabled } from "@oh-my-pi/pi-coding-agent/session/context-settings";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import {
 	cfgProvidersCacheRetention,
 	cfgProvidersCacheWarming,
 	cfgRetryEnabled,
 } from "@oh-my-pi/pi-coding-agent/session/settings";
+import { TempDir } from "@oh-my-pi/pi-utils";
+import { createAssistantMessage, createInMemoryAuthStorage } from "../helpers/agent-session-setup";
 
-function makeConverseModel(): Model {
-	return buildModel({
-		id: "us.anthropic.claude-opus-5-5",
-		name: "Claude Opus 5.5",
-		api: "bedrock-converse-stream",
-		provider: "amazon-bedrock",
-		baseUrl: "https://bedrock-runtime.us-east-1.amazonaws.com",
-		reasoning: false,
-		input: ["text"],
-		cost: { input: 5, output: 25, cacheRead: 0.5, cacheWrite: 6.25 },
-		promptCache: { short: 300, long: 3600 },
-		contextWindow: 200_000,
-		maxTokens: 8_192,
-		compat: {
-			promptCacheMode: "explicit",
-			supportsLongPromptCacheRetention: true,
-			promptCacheMinimumTokens: 0,
-			promptCacheMaximumCheckpoints: 2,
-		},
-	});
+const converseModel = getBundledModel("amazon-bedrock", "global.anthropic.claude-opus-5-5");
+const model = { ...getBundledModel("anthropic", "claude-sonnet-4-5"), promptCache: { short: 11 } } as Model;
+
+async function flushMicrotasks(): Promise<void> {
+	for (let i = 0; i < 100; i++) await Promise.resolve();
 }
 
 /**
- * Regression guard for #11431: `set_auto_compaction`/`set_auto_retry` (which drive
- * `AgentSession.setAutoCompactionEnabled`/`setAutoRetryEnabled`) must configure only
- * the calling session by default, never write the machine-global `config.yml`. The
- * explicit `persist` flag — used by the TUI settings panel — is the only path that
- * mutates durable global state.
+ * Regression guard for #11431: `set_auto_compaction`/`set_auto_retry` configure only the calling
+ * session by default; only the explicit `persist` flag (TUI settings panel) writes global `config.yml`.
  */
 describe("AgentSession auto-maintenance controls and cache-warming retention", () => {
 	let tempDir: TempDir;
@@ -56,19 +37,13 @@ describe("AgentSession auto-maintenance controls and cache-warming retention", (
 	let session: AgentSession;
 	let configPath: string;
 	let warmer: CacheWarmer;
-	let model: Model;
 	let refreshCount: number;
 
 	beforeEach(async () => {
-		tempDir = TempDir.createSync("@pi-auto-scope-");
+		tempDir = TempDir.createSync("pi-auto-scope-");
 		const agentDir = tempDir.path();
 		configPath = path.join(agentDir, "config.yml");
-
-		authStorage = await AuthStorage.create(path.join(agentDir, "auth.db"));
-		authStorage.keys.setRuntime("anthropic", "test-key");
-		const modelRegistry = new ModelRegistry(authStorage);
-
-		model = { ...getBundledModel("anthropic", "claude-sonnet-4-5"), promptCache: { short: 11 } } as Model;
+		authStorage = createInMemoryAuthStorage();
 		settings = await Settings.loadIsolated({ agentDir, cwd: agentDir });
 		refreshCount = 0;
 		warmer = new CacheWarmer({
@@ -76,23 +51,8 @@ describe("AgentSession auto-maintenance controls and cache-warming retention", (
 			getPromptTokens: () => 100_000,
 			stream: () => {
 				refreshCount++;
-				const message: AssistantMessage = {
-					role: "assistant",
-					content: [],
-					api: model.api,
-					provider: model.provider,
-					model: model.id,
-					stopReason: "stop",
-					timestamp: Date.now(),
-					usage: {
-						input: 1,
-						output: 0,
-						cacheRead: 100_000,
-						cacheWrite: 0,
-						totalTokens: 100_001,
-						cost: { input: 0.000003, output: 0, cacheRead: 0.03, cacheWrite: 0, total: 0.030003 },
-					},
-				};
+				const base = createAssistantMessage("");
+				const message = { ...base, usage: { ...base.usage, input: 1, cacheRead: 100_000, totalTokens: 100_001 } };
 				return {
 					async *[Symbol.asyncIterator]() {
 						yield { type: "done" as const, reason: "stop" as const, message };
@@ -101,13 +61,12 @@ describe("AgentSession auto-maintenance controls and cache-warming retention", (
 				};
 			},
 		});
-
 		session = new AgentSession({
 			agent: new Agent({ initialState: { model, systemPrompt: ["Test"], tools: [], messages: [] } }),
 			sessionManager: SessionManager.create(agentDir, agentDir),
 			settings,
 			cacheWarmer: warmer,
-			modelRegistry,
+			modelRegistry: new ModelRegistry(authStorage),
 			obfuscator: new SecretObfuscator([]),
 		});
 	});
@@ -116,108 +75,68 @@ describe("AgentSession auto-maintenance controls and cache-warming retention", (
 		warmer.cancel();
 		vi.useRealTimers();
 		authStorage.close();
-		try {
-			await tempDir.remove();
-		} catch {}
+		await tempDir.remove().catch(() => undefined);
 	});
 
-	it("applies the change in-session without persisting to global config.yml", async () => {
+	it("applies changes in-session only, persisting to global config.yml only when persist=true", async () => {
 		session.setAutoCompactionEnabled(false);
 		session.setAutoRetryEnabled(false);
 		session.setCacheWarmingMode("off");
 		await settings.flush();
-
-		// Value is live for this session.
 		expect(cfgCompactionEnabled.get(settings)).toBe(false);
 		expect(cfgRetryEnabled.get(settings)).toBe(false);
 		expect(cfgProvidersCacheWarming.get(settings)).toBe("off");
-
-		// ...but it never touched the persisted global layer or disk.
 		expect(settings.getGlobalSettings()).toEqual({});
 		expect(await Bun.file(configPath).exists()).toBe(false);
-	});
 
-	it("persists to global config.yml when persist=true (settings panel path)", async () => {
-		session.setAutoCompactionEnabled(false);
-		session.setAutoRetryEnabled(false);
 		session.setAutoCompactionEnabled(true, true);
 		session.setAutoRetryEnabled(true, true);
 		await settings.flush();
 
 		expect(cfgCompactionEnabled.get(settings)).toBe(true);
 		expect(cfgRetryEnabled.get(settings)).toBe(true);
-		expect(settings.getGlobalSettings()).toMatchObject({
-			compaction: { enabled: true },
-			retry: { enabled: true },
-		});
-		const onDisk = await Bun.file(configPath).text();
-		expect(onDisk).toContain("enabled: true");
+		expect(settings.getGlobalSettings()).toMatchObject({ compaction: { enabled: true }, retry: { enabled: true } });
+		expect(await Bun.file(configPath).text()).toContain("enabled: true");
 	});
 
-	it("schedules Converse warming from configured long retention", () => {
-		vi.useFakeTimers();
-		model = makeConverseModel();
-		session.agent.setModel(model);
-		cfgProvidersCacheRetention.override(settings, "long");
-
-		session.startCacheWarming(model, { messages: [] }, {});
-
-		expect(warmer.status.state).toBe("scheduled");
-		expect(warmer.status.nextWarmAt! - Date.now()).toBe(54 * 60_000);
-	});
-
-	it("does not replay requests when retention is configured as none", async () => {
-		vi.useFakeTimers();
-		model = makeConverseModel();
-		session.agent.setModel(model);
-		cfgProvidersCacheRetention.override(settings, "none");
-
-		session.startCacheWarming(model, { messages: [] }, {});
-		expect(warmer.status).toMatchObject({ state: "inactive", reason: "request disabled prompt caching" });
-
-		vi.advanceTimersByTime(60 * 60_000);
-		await Promise.resolve();
-		expect(refreshCount).toBe(0);
-	});
-
-	it("lets explicit per-request short retention override the long setting", () => {
-		vi.useFakeTimers();
-		model = makeConverseModel();
-		session.agent.setModel(model);
-		cfgProvidersCacheRetention.override(settings, "long");
-
-		session.startCacheWarming(model, { messages: [] }, { cacheRetention: "short" });
-
-		expect(warmer.status.state).toBe("scheduled");
-		expect(warmer.status.nextWarmAt! - Date.now()).toBe(4.5 * 60_000);
-	});
-
-	it("leaves auto retention unset so PI_CACHE_RETENTION remains authoritative", () => {
-		const savedRetention = process.env.PI_CACHE_RETENTION;
-		process.env.PI_CACHE_RETENTION = "long";
+	it.each([
+		{ label: "configured long retention", retention: "long", minutes: 54 },
+		{ label: "explicit per-request short over long setting", retention: "long", request: "short", minutes: 4.5 },
+		// `auto` leaves retention unset so PI_CACHE_RETENTION stays authoritative.
+		{ label: "auto deferring to PI_CACHE_RETENTION", retention: "auto", env: "long", minutes: 54 },
+		{ label: "retention none never replays", retention: "none", minutes: null },
+	] as const)("schedules Converse warming: $label", async ({ retention, request, env, minutes }) => {
+		const savedEnv = process.env.PI_CACHE_RETENTION;
+		if (env) process.env.PI_CACHE_RETENTION = env;
 		try {
 			vi.useFakeTimers();
-			model = makeConverseModel();
-			session.agent.setModel(model);
-			cfgProvidersCacheRetention.override(settings, "auto");
+			session.agent.setModel(converseModel);
+			cfgProvidersCacheRetention.override(settings, retention);
 
-			session.startCacheWarming(model, { messages: [] }, {});
+			session.startCacheWarming(converseModel, { messages: [] }, request ? { cacheRetention: request } : {});
 
-			expect(warmer.status.state).toBe("scheduled");
-			expect(warmer.status.nextWarmAt! - Date.now()).toBe(54 * 60_000);
+			if (minutes === null) {
+				expect(warmer.status).toMatchObject({ state: "inactive", reason: "request disabled prompt caching" });
+				vi.advanceTimersByTime(60 * 60_000);
+				await Promise.resolve();
+				expect(refreshCount).toBe(0);
+			} else {
+				expect(warmer.status.state).toBe("scheduled");
+				expect(warmer.status.nextWarmAt! - Date.now()).toBe(minutes * 60_000);
+			}
 		} finally {
-			if (savedRetention === undefined) delete process.env.PI_CACHE_RETENTION;
-			else process.env.PI_CACHE_RETENTION = savedRetention;
+			if (savedEnv === undefined) delete process.env.PI_CACHE_RETENTION;
+			else process.env.PI_CACHE_RETENTION = savedEnv;
 		}
 	});
 
 	it("disabling cache warming cancels the live timer through the settings override", async () => {
 		vi.useFakeTimers();
-		warmer.start({ model, context: { messages: [] }, options: { cacheRetention: "short" } }, () => true);
+		warmer.start({ model, context: { messages: [] }, options: { cacheRetention: "short" } }, () => undefined);
 		session.setCacheWarmingMode("off");
 		expect(warmer.status).toMatchObject({ state: "inactive", reason: "cache warming disabled" });
 		vi.advanceTimersByTime(2_000);
-		for (let i = 0; i < 100; i++) await Promise.resolve();
+		await flushMicrotasks();
 		expect(refreshCount).toBe(0);
 	});
 
@@ -225,22 +144,16 @@ describe("AgentSession auto-maintenance controls and cache-warming retention", (
 		vi.useFakeTimers();
 		const events: AgentSessionEvent[] = [];
 		session.subscribe(event => events.push(event));
-		warmer.start({ model, context: { messages: [] }, options: { cacheRetention: "short" } }, () => true);
+		warmer.start({ model, context: { messages: [] }, options: { cacheRetention: "short" } }, () => undefined);
 		vi.advanceTimersByTime(1_000);
-		for (let i = 0; i < 100; i++) await Promise.resolve();
+		await flushMicrotasks();
 		const entries = session.sessionManager.getEntries().filter(entry => entry.type === "model_usage");
 		expect(entries).toHaveLength(1);
 		expect(entries[0]?.purpose).toBe("cache-warm");
+		const base = { phase: "streaming", method: "prewarm", provider: model.provider, model: model.id } as const;
 		expect(events).toEqual([
-			{ type: "cache_warming_start", phase: "streaming", provider: model.provider, model: model.id },
-			{
-				type: "cache_warming_end",
-				phase: "streaming",
-				provider: model.provider,
-				model: model.id,
-				outcome: "hit",
-				usage: entries[0]?.usage,
-			},
+			{ type: "cache_warming_start", ...base },
+			{ type: "cache_warming_end", ...base, outcome: "hit", usage: entries[0]?.usage },
 		]);
 	});
 });

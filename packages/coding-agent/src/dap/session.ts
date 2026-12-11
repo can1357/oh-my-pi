@@ -11,7 +11,6 @@ import type {
 	DapCapabilities,
 	DapContinueArguments,
 	DapContinueOutcome,
-	DapContinueResponse,
 	DapDataBreakpoint,
 	DapDataBreakpointInfoArguments,
 	DapDataBreakpointInfoResponse,
@@ -310,72 +309,27 @@ export class DapSessionManager {
 		signal?: AbortSignal,
 		timeoutMs: number = 30_000,
 	): Promise<DapSessionSummary> {
-		await this.#ensureLaunchSlot();
-		const client = await DapClient.spawn({ adapter: options.adapter, cwd: options.cwd });
-		const session = this.#registerSession(client, options.adapter, options.cwd, options.program);
-		try {
-			session.capabilities = await client.initialize(
-				this.#buildInitializeArguments(options.adapter),
-				signal,
-				timeoutMs,
-			);
-			session.needsConfigurationDone = session.capabilities.supportsConfigurationDoneRequest === true;
-			const launchArguments: DapLaunchArguments = {
-				...options.adapter.launchDefaults,
-				...options.extraLaunchArguments,
-				program: options.program,
-				cwd: options.cwd,
-				...(options.args !== undefined ? { args: options.args } : {}),
-			};
-			// Subscribe to stop events BEFORE launching so we don't miss
-			// stopOnEntry events that arrive before we start listening.
-			const initialStopPromise = this.#prepareStopOutcome(
-				session,
-				signal,
-				Math.min(timeoutMs, STOP_CAPTURE_TIMEOUT_MS),
-			);
-			// DAP spec: many adapters do not respond to launch until after
-			// configurationDone. Fire launch, complete the config handshake,
-			// then await the launch response.
-			const launchFailure: DapStartRequestFailure = { rejected: false };
-			const launchPromise = trackDapStartRequest(
-				client.sendRequest("launch", launchArguments, signal, timeoutMs),
-				launchFailure,
-			);
-			// Mark handled so a fast error response doesn't become an unhandled
-			// rejection while we await the config handshake. The actual error
-			// still propagates when we await launchPromise below.
-			launchPromise.catch(() => {});
-			try {
-				await this.#completeConfigurationHandshake(session, signal, timeoutMs);
-			} catch (error) {
-				await throwPreferredDapStartError("launch", launchFailure, error);
-			}
-			await launchPromise;
-			// Try to capture initial stopped state (e.g. stopOnEntry).
-			// Timeout is acceptable — the program may simply be running.
-			let resultSession = session;
-			try {
-				await untilAborted(signal, initialStopPromise);
-				const active = this.#getActiveSessionOrNull();
-				if (active && this.#getRootSession(active).id === session.id) {
-					resultSession = active;
-				}
-				if (resultSession.status === "stopped") {
-					await this.#fetchTopFrame(resultSession, signal, Math.min(timeoutMs, STOP_CAPTURE_TIMEOUT_MS));
-				}
-			} catch {
-				if (session.initializedSeen && session.status === "launching") {
-					session.status = session.configurationDoneSent ? "running" : "configuring";
-				}
-			}
-			return buildSummary(resultSession);
-		} catch (error) {
-			await this.#disposeSession(session);
-			const mapped = mapDebugpyMissingModule(options.adapter.name, error);
-			if (mapped) throw mapped;
-			throw error;
-		}
+		return this.#openSession(
+			options.adapter,
+			options.cwd,
+			() => options.program,
+			signal,
+			timeoutMs,
+			session =>
+				this.#sendStartRequest(
+					session,
+					"launch",
+					{
+						...options.adapter.launchDefaults,
+						...options.extraLaunchArguments,
+						program: options.program,
+						cwd: options.cwd,
+						...(options.args !== undefined ? { args: options.args } : {}),
+					} satisfies DapLaunchArguments,
+					signal,
+					timeoutMs,
+				),
+		);
 	}
 
 	async attach(
@@ -383,66 +337,105 @@ export class DapSessionManager {
 		signal?: AbortSignal,
 		timeoutMs: number = 30_000,
 	): Promise<DapSessionSummary> {
-		await this.#ensureLaunchSlot();
-		const client = await DapClient.spawn({ adapter: options.adapter, cwd: options.cwd });
-		const session = this.#registerSession(client, options.adapter, options.cwd);
-		try {
-			session.capabilities = await client.initialize(
-				this.#buildInitializeArguments(options.adapter),
-				signal,
-				timeoutMs,
-			);
-			session.needsConfigurationDone = session.capabilities.supportsConfigurationDoneRequest === true;
+		return this.#openSession(options.adapter, options.cwd, undefined, signal, timeoutMs, async session => {
 			if (options.adapter.attachDefaults.skipAttachRequest === true) {
 				await this.#completeConfigurationHandshake(session, signal, timeoutMs);
 				return buildSummary(session);
 			}
-			const attachArguments: DapAttachArguments = {
-				...options.adapter.attachDefaults,
-				cwd: options.cwd,
-				...(options.pid !== undefined ? { pid: options.pid, processId: options.pid } : {}),
-				...(options.port !== undefined ? { port: options.port } : {}),
-				...(options.host ? { host: options.host } : {}),
-			};
-			const initialStopPromise = this.#prepareStopOutcome(
+			return this.#sendStartRequest(
 				session,
+				"attach",
+				{
+					...options.adapter.attachDefaults,
+					cwd: options.cwd,
+					...(options.pid !== undefined ? { pid: options.pid, processId: options.pid } : {}),
+					...(options.port !== undefined ? { port: options.port } : {}),
+					...(options.host ? { host: options.host } : {}),
+				} satisfies DapAttachArguments,
 				signal,
-				Math.min(timeoutMs, STOP_CAPTURE_TIMEOUT_MS),
+				timeoutMs,
 			);
-			const attachFailure: DapStartRequestFailure = { rejected: false };
-			const attachPromise = trackDapStartRequest(
-				client.sendRequest("attach", attachArguments, signal, timeoutMs),
-				attachFailure,
-			);
-			attachPromise.catch(() => {});
-			try {
-				await this.#completeConfigurationHandshake(session, signal, timeoutMs);
-			} catch (error) {
-				await throwPreferredDapStartError("attach", attachFailure, error);
-			}
-			await attachPromise;
-			let resultSession = session;
-			try {
-				await untilAborted(signal, initialStopPromise);
-				const active = this.#getActiveSessionOrNull();
-				if (active && this.#getRootSession(active).id === session.id) {
-					resultSession = active;
-				}
-				if (resultSession.status === "stopped") {
-					await this.#fetchTopFrame(resultSession, signal, Math.min(timeoutMs, STOP_CAPTURE_TIMEOUT_MS));
-				}
-			} catch {
-				if (session.initializedSeen && session.status === "launching") {
-					session.status = session.configurationDoneSent ? "running" : "configuring";
-				}
-			}
-			return buildSummary(resultSession);
+		});
+	}
+
+	/**
+	 * Spawn and initialize an adapter session, then hand it to `start` (the launch/attach
+	 * sequence). A failure anywhere disposes the session.
+	 */
+	async #openSession(
+		adapter: DapResolvedAdapter,
+		cwd: string,
+		getProgram: (() => string) | undefined,
+		signal: AbortSignal | undefined,
+		timeoutMs: number,
+		start: (session: DapSession) => Promise<DapSessionSummary>,
+	): Promise<DapSessionSummary> {
+		await this.#ensureLaunchSlot();
+		const client = await DapClient.spawn({ adapter, cwd });
+		const session = this.#registerSession(client, adapter, cwd, getProgram?.());
+		try {
+			session.capabilities = await client.initialize(this.#buildInitializeArguments(adapter), signal, timeoutMs);
+			session.needsConfigurationDone = session.capabilities.supportsConfigurationDoneRequest === true;
+			return await start(session);
 		} catch (error) {
 			await this.#disposeSession(session);
-			const mapped = mapDebugpyMissingModule(options.adapter.name, error);
+			const mapped = mapDebugpyMissingModule(adapter.name, error);
 			if (mapped) throw mapped;
 			throw error;
 		}
+	}
+
+	/** Send `launch`/`attach`, complete the configuration handshake, and capture an initial stop. */
+	async #sendStartRequest(
+		session: DapSession,
+		command: "launch" | "attach",
+		args: DapLaunchArguments | DapAttachArguments,
+		signal: AbortSignal | undefined,
+		timeoutMs: number,
+	): Promise<DapSessionSummary> {
+		// Subscribe to stop events BEFORE starting so we don't miss
+		// stopOnEntry events that arrive before we start listening.
+		const initialStopPromise = this.#prepareStopOutcome(
+			session,
+			signal,
+			Math.min(timeoutMs, STOP_CAPTURE_TIMEOUT_MS),
+		);
+		// DAP spec: many adapters do not respond to launch/attach until after
+		// configurationDone. Fire the request, complete the config handshake,
+		// then await its response.
+		const startFailure: DapStartRequestFailure = { rejected: false };
+		const startPromise = trackDapStartRequest(
+			session.client.sendRequest(command, args, signal, timeoutMs),
+			startFailure,
+		);
+		// Mark handled so a fast error response doesn't become an unhandled
+		// rejection while we await the config handshake. The actual error
+		// still propagates when we await startPromise below.
+		startPromise.catch(() => {});
+		try {
+			await this.#completeConfigurationHandshake(session, signal, timeoutMs);
+		} catch (error) {
+			await throwPreferredDapStartError(command, startFailure, error);
+		}
+		await startPromise;
+		// Try to capture initial stopped state (e.g. stopOnEntry).
+		// Timeout is acceptable — the program may simply be running.
+		let resultSession = session;
+		try {
+			await untilAborted(signal, initialStopPromise);
+			const active = this.#getActiveSessionOrNull();
+			if (active && this.#getRootSession(active).id === session.id) {
+				resultSession = active;
+			}
+			if (resultSession.status === "stopped") {
+				await this.#fetchTopFrame(resultSession, signal, Math.min(timeoutMs, STOP_CAPTURE_TIMEOUT_MS));
+			}
+		} catch {
+			if (session.initializedSeen && session.status === "launching") {
+				session.status = session.configurationDoneSent ? "running" : "configuring";
+			}
+		}
+		return buildSummary(resultSession);
 	}
 
 	/**
@@ -469,10 +462,11 @@ export class DapSessionManager {
 		command: string,
 		args: unknown,
 		prepare: (session: DapSession) => void,
-		apply: (session: DapSession, breakpoints: DapBreakpoint[] | undefined) => void,
+		apply: ((session: DapSession, breakpoints: DapBreakpoint[] | undefined) => void) | undefined,
 		signal?: AbortSignal,
 		timeoutMs: number = 30_000,
-	): Promise<void> {
+	): Promise<DapBreakpoint[] | undefined> {
+		let originBreakpoints: DapBreakpoint[] | undefined;
 		const sessions = this.#getTreeSessions(origin).filter(
 			session => session.status !== "terminated" && session.client.isAlive(),
 		);
@@ -487,7 +481,8 @@ export class DapSessionManager {
 					signal,
 					timeoutMs,
 				);
-				apply(origin, response?.breakpoints);
+				originBreakpoints = response?.breakpoints;
+				apply?.(origin, originBreakpoints);
 			},
 			signal,
 		);
@@ -506,19 +501,30 @@ export class DapSessionManager {
 									signal,
 									timeoutMs,
 								);
-								apply(session, response?.breakpoints);
+								apply?.(session, response?.breakpoints);
 							},
 							signal,
 						);
 					} catch (error) {
 						logger.warn("Failed to synchronize breakpoint request with child debug session", {
-							sessionId: session.id,
+							debugSessionId: session.id,
 							command,
 							error: toErrorMessage(error),
 						});
 					}
 				}),
 		);
+		return originBreakpoints;
+	}
+
+	/** The active session, `file` normalized, and a copy of the root session's breakpoints in it minus any at `line`. */
+	#sourceBreakpointsExcept(file: string, line: number) {
+		const session = this.#touchActiveSession();
+		const sourcePath = normalizePath(file);
+		const current = Array.from(this.#getRootSession(session).breakpoints.get(sourcePath) ?? []).filter(
+			entry => entry.line !== line,
+		);
+		return { session, sourcePath, current };
 	}
 
 	async setBreakpoint(
@@ -528,44 +534,25 @@ export class DapSessionManager {
 		signal?: AbortSignal,
 		timeoutMs: number = 30_000,
 	) {
-		const session = this.#touchActiveSession();
-		const sourcePath = normalizePath(file);
-		const root = this.#getRootSession(session);
-		const current = Array.from(root.breakpoints.get(sourcePath) ?? []).filter(entry => entry.line !== line);
+		const { session, sourcePath, current } = this.#sourceBreakpointsExcept(file, line);
 		current.push({ verified: false, line, condition });
 		current.sort((left, right) => left.line - right.line);
-		const args = {
-			source: { path: sourcePath, name: path.basename(sourcePath) },
-			breakpoints: current.map<DapSourceBreakpoint>(entry => ({
-				line: entry.line,
-				...(entry.condition ? { condition: entry.condition } : {}),
-			})),
-		};
-		await this.#syncBreakpointTree(
-			session,
-			"setBreakpoints",
-			args,
-			target =>
-				target.breakpoints.set(
-					sourcePath,
-					current.map(entry => ({ ...entry, verified: false })),
-				),
-			(target, response) => target.breakpoints.set(sourcePath, this.#mapSourceBreakpoints(current, response)),
-			signal,
-			timeoutMs,
-		);
-		return {
-			snapshot: buildSummary(session),
-			breakpoints: session.breakpoints.get(sourcePath) ?? [],
-			sourcePath,
-		};
+		return this.#syncSourceBreakpoints(session, sourcePath, current, signal, timeoutMs);
 	}
 
 	async removeBreakpoint(file: string, line: number, signal?: AbortSignal, timeoutMs: number = 30_000) {
-		const session = this.#touchActiveSession();
-		const sourcePath = normalizePath(file);
-		const root = this.#getRootSession(session);
-		const current = Array.from(root.breakpoints.get(sourcePath) ?? []).filter(entry => entry.line !== line);
+		const { session, sourcePath, current } = this.#sourceBreakpointsExcept(file, line);
+		return this.#syncSourceBreakpoints(session, sourcePath, current, signal, timeoutMs);
+	}
+
+	/** Replace one file's source breakpoints across the session tree with `current` (none deletes the entry). */
+	async #syncSourceBreakpoints(
+		session: DapSession,
+		sourcePath: string,
+		current: DapBreakpointRecord[],
+		signal: AbortSignal | undefined,
+		timeoutMs: number,
+	) {
 		const args = {
 			source: { path: sourcePath, name: path.basename(sourcePath) },
 			breakpoints: current.map<DapSourceBreakpoint>(entry => ({
@@ -605,31 +592,22 @@ export class DapSessionManager {
 		const current = this.#getRootSession(session).functionBreakpoints.filter(entry => entry.name !== name);
 		current.push({ verified: false, name, condition });
 		current.sort((left, right) => left.name.localeCompare(right.name));
-		const args = {
-			breakpoints: current.map<DapFunctionBreakpoint>(entry => ({
-				name: entry.name,
-				...(entry.condition ? { condition: entry.condition } : {}),
-			})),
-		};
-		await this.#syncBreakpointTree(
-			session,
-			"setFunctionBreakpoints",
-			args,
-			target => {
-				target.functionBreakpoints = current.map(entry => ({ ...entry, verified: false }));
-			},
-			(target, response) => {
-				target.functionBreakpoints = this.#mapFunctionBreakpoints(current, response);
-			},
-			signal,
-			timeoutMs,
-		);
-		return { snapshot: buildSummary(session), breakpoints: session.functionBreakpoints };
+		return this.#syncFunctionBreakpoints(session, current, signal, timeoutMs);
 	}
 
 	async removeFunctionBreakpoint(name: string, signal?: AbortSignal, timeoutMs: number = 30_000) {
 		const session = this.#touchActiveSession();
 		const current = this.#getRootSession(session).functionBreakpoints.filter(entry => entry.name !== name);
+		return this.#syncFunctionBreakpoints(session, current, signal, timeoutMs);
+	}
+
+	/** Replace the session tree's function breakpoints with `current`. */
+	async #syncFunctionBreakpoints(
+		session: DapSession,
+		current: DapFunctionBreakpointRecord[],
+		signal: AbortSignal | undefined,
+		timeoutMs: number,
+	) {
 		const args = {
 			breakpoints: current.map<DapFunctionBreakpoint>(entry => ({
 				name: entry.name,
@@ -669,25 +647,7 @@ export class DapSessionManager {
 			const referenceOrder = left.instructionReference.localeCompare(right.instructionReference);
 			return referenceOrder !== 0 ? referenceOrder : (left.offset ?? 0) - (right.offset ?? 0);
 		});
-		const args = { breakpoints: current } satisfies DapSetInstructionBreakpointsArguments;
-		let responseBreakpoints: DapBreakpoint[] | undefined;
-		await this.#syncBreakpointTree(
-			session,
-			"setInstructionBreakpoints",
-			args,
-			target => {
-				target.instructionBreakpoints = current.map(entry => ({ ...entry }));
-			},
-			(target, response) => {
-				if (target === session) responseBreakpoints = response;
-			},
-			signal,
-			timeoutMs,
-		);
-		return {
-			snapshot: buildSummary(session),
-			breakpoints: this.#mapInstructionBreakpoints(current, responseBreakpoints),
-		};
+		return this.#syncInstructionBreakpoints(session, current, signal, timeoutMs);
 	}
 
 	async removeInstructionBreakpoint(
@@ -701,18 +661,24 @@ export class DapSessionManager {
 			if (entry.instructionReference !== instructionReference) return true;
 			return offset !== undefined && entry.offset !== offset;
 		});
-		const args = { breakpoints: current } satisfies DapSetInstructionBreakpointsArguments;
-		let responseBreakpoints: DapBreakpoint[] | undefined;
-		await this.#syncBreakpointTree(
+		return this.#syncInstructionBreakpoints(session, current, signal, timeoutMs);
+	}
+
+	/** Replace the session tree's instruction breakpoints with `current`. */
+	async #syncInstructionBreakpoints(
+		session: DapSession,
+		current: DapInstructionBreakpoint[],
+		signal: AbortSignal | undefined,
+		timeoutMs: number,
+	) {
+		const responseBreakpoints = await this.#syncBreakpointTree(
 			session,
 			"setInstructionBreakpoints",
-			args,
+			{ breakpoints: current } satisfies DapSetInstructionBreakpointsArguments,
 			target => {
 				target.instructionBreakpoints = current.map(entry => ({ ...entry }));
 			},
-			(target, response) => {
-				if (target === session) responseBreakpoints = response;
-			},
+			undefined,
 			signal,
 			timeoutMs,
 		);
@@ -756,42 +722,30 @@ export class DapSessionManager {
 		const current = this.#getRootSession(session).dataBreakpoints.filter(entry => entry.dataId !== dataId);
 		current.push({ dataId, accessType, condition, hitCondition });
 		current.sort((left, right) => left.dataId.localeCompare(right.dataId));
-		const args = { breakpoints: current } satisfies DapSetDataBreakpointsArguments;
-		let responseBreakpoints: DapBreakpoint[] | undefined;
-		await this.#syncBreakpointTree(
-			session,
-			"setDataBreakpoints",
-			args,
-			target => {
-				target.dataBreakpoints = current.map(entry => ({ ...entry }));
-			},
-			(target, response) => {
-				if (target === session) responseBreakpoints = response;
-			},
-			signal,
-			timeoutMs,
-		);
-		return {
-			snapshot: buildSummary(session),
-			breakpoints: this.#mapDataBreakpoints(current, responseBreakpoints),
-		};
+		return this.#syncDataBreakpoints(session, current, signal, timeoutMs);
 	}
 
 	async removeDataBreakpoint(dataId: string, signal?: AbortSignal, timeoutMs: number = 30_000) {
 		const session = this.#touchActiveSession();
 		const current = this.#getRootSession(session).dataBreakpoints.filter(entry => entry.dataId !== dataId);
-		const args = { breakpoints: current } satisfies DapSetDataBreakpointsArguments;
-		let responseBreakpoints: DapBreakpoint[] | undefined;
-		await this.#syncBreakpointTree(
+		return this.#syncDataBreakpoints(session, current, signal, timeoutMs);
+	}
+
+	/** Replace the session tree's data breakpoints with `current`. */
+	async #syncDataBreakpoints(
+		session: DapSession,
+		current: DapDataBreakpoint[],
+		signal: AbortSignal | undefined,
+		timeoutMs: number,
+	) {
+		const responseBreakpoints = await this.#syncBreakpointTree(
 			session,
 			"setDataBreakpoints",
-			args,
+			{ breakpoints: current } satisfies DapSetDataBreakpointsArguments,
 			target => {
 				target.dataBreakpoints = current.map(entry => ({ ...entry }));
 			},
-			(target, response) => {
-				if (target === session) responseBreakpoints = response;
-			},
+			undefined,
 			signal,
 			timeoutMs,
 		);
@@ -929,22 +883,7 @@ export class DapSessionManager {
 	}
 
 	async continue(signal?: AbortSignal, timeoutMs: number = 30_000): Promise<DapContinueOutcome> {
-		const session = this.#touchActiveSession();
-		const threadId = await this.#resolveThreadId(session, signal, timeoutMs);
-		// Reset state and subscribe BEFORE sending continue to avoid missing
-		// events that arrive in the same buffer as the response.
-		session.stop = {};
-		session.lastStackFrames = [];
-		session.status = "running";
-		const outcomePromise = this.#prepareStopOutcome(session, signal, timeoutMs);
-		await this.#sendRequestWithConfig<DapContinueResponse>(
-			session,
-			"continue",
-			{ threadId } satisfies DapContinueArguments,
-			signal,
-			timeoutMs,
-		);
-		return this.#awaitStopOutcome(session, outcomePromise, signal, timeoutMs);
+		return this.#step("continue", signal, timeoutMs);
 	}
 
 	async pause(signal?: AbortSignal, timeoutMs: number = 30_000): Promise<DapSessionSummary> {
@@ -961,7 +900,21 @@ export class DapSessionManager {
 		// the waiter subscribes, burning the whole timeout.
 		const stoppedPromise = session.client.waitForEvent<DapStoppedEventBody>("stopped", undefined, signal, timeoutMs);
 		stoppedPromise.catch(() => {});
-		await this.#sendRequestWithConfig(session, "pause", { threadId } satisfies DapPauseArguments, signal, timeoutMs);
+		try {
+			await this.#sendRequestWithConfig(
+				session,
+				"pause",
+				{ threadId } satisfies DapPauseArguments,
+				signal,
+				timeoutMs,
+			);
+		} catch (error) {
+			// gdb's DAP answers a pause it cannot deliver with the bare reason "notStopped".
+			if (error instanceof Error && error.message.trim() === "notStopped") {
+				throw new Error("The debug adapter refused to pause (notStopped): the target is still running.");
+			}
+			throw error;
+		}
 		if (!isStopped()) {
 			try {
 				await untilAborted(signal, stoppedPromise);
@@ -1014,7 +967,7 @@ export class DapSessionManager {
 				// of degrading a cancelled call into a successful partial result.
 				if (signal?.aborted) throw error;
 				logger.warn("Failed to list threads for debug session", {
-					sessionId: target.id,
+					debugSessionId: target.id,
 					error: toErrorMessage(error),
 				});
 				continue;
@@ -1161,7 +1114,8 @@ export class DapSessionManager {
 
 	#startCleanupTimer(): void {
 		if (this.#cleanupLoopPromise) return;
-		this.#cleanupLoopPromise = this.#runCleanupLoop();
+		// The manager serves every session in the process; its sweep names none.
+		this.#cleanupLoopPromise = logger.withoutContext(() => this.#runCleanupLoop());
 	}
 
 	async #runCleanupLoop(): Promise<void> {
@@ -1259,7 +1213,7 @@ export class DapSessionManager {
 				session.breakpoints.set(sourcePath, this.#mapSourceBreakpoints(entries, response?.breakpoints));
 			} catch (error) {
 				logger.warn("Failed to bind source breakpoints in child debug session", {
-					sessionId: session.id,
+					debugSessionId: session.id,
 					sourcePath,
 					error: toErrorMessage(error),
 				});
@@ -1281,7 +1235,7 @@ export class DapSessionManager {
 				session.functionBreakpoints = this.#mapFunctionBreakpoints(root.functionBreakpoints, response?.breakpoints);
 			} catch (error) {
 				logger.warn("Failed to bind function breakpoints in child debug session", {
-					sessionId: session.id,
+					debugSessionId: session.id,
 					error: toErrorMessage(error),
 				});
 			}
@@ -1297,7 +1251,7 @@ export class DapSessionManager {
 				session.instructionBreakpoints = root.instructionBreakpoints.map(entry => ({ ...entry }));
 			} catch (error) {
 				logger.warn("Failed to bind instruction breakpoints in child debug session", {
-					sessionId: session.id,
+					debugSessionId: session.id,
 					error: toErrorMessage(error),
 				});
 			}
@@ -1313,7 +1267,7 @@ export class DapSessionManager {
 				session.dataBreakpoints = root.dataBreakpoints.map(entry => ({ ...entry }));
 			} catch (error) {
 				logger.debug("Failed to bind data breakpoints in child debug session", {
-					sessionId: session.id,
+					debugSessionId: session.id,
 					error: toErrorMessage(error),
 				});
 			}
@@ -1396,7 +1350,7 @@ export class DapSessionManager {
 				startArgs.configuration && typeof startArgs.configuration === "object" ? startArgs.configuration : {};
 			logger.debug("Adapter requested child debug session", {
 				adapter: session.adapter.name,
-				sessionId: session.id,
+				debugSessionId: session.id,
 				request,
 				name: typeof configuration.name === "string" ? configuration.name : undefined,
 			});
@@ -1556,22 +1510,33 @@ export class DapSessionManager {
 			this.#applyTopFrame(session, session.lastStackFrames[0]);
 		} catch (error) {
 			logger.debug("Failed to capture stopped frame", {
-				sessionId: session.id,
+				debugSessionId: session.id,
 				error: toErrorMessage(error),
 			});
 		}
 	}
 
-	async #step(command: "stepIn" | "stepOut" | "next", signal?: AbortSignal, timeoutMs: number = 30_000) {
+	/** Resume the stopped thread with `command` and wait for the next stop/exit. */
+	async #step(
+		command: "continue" | "stepIn" | "stepOut" | "next",
+		signal?: AbortSignal,
+		timeoutMs: number = 30_000,
+	): Promise<DapContinueOutcome> {
 		const session = this.#touchActiveSession();
 		const threadId = await this.#resolveThreadId(session, signal, timeoutMs);
-		// Reset state and subscribe BEFORE sending the step command to avoid
+		// Reset state and subscribe BEFORE sending the command to avoid
 		// missing events that arrive in the same buffer as the response.
 		session.stop = {};
 		session.lastStackFrames = [];
 		session.status = "running";
 		const outcomePromise = this.#prepareStopOutcome(session, signal, timeoutMs);
-		await this.#sendRequestWithConfig(session, command, { threadId } satisfies DapStepArguments, signal, timeoutMs);
+		await this.#sendRequestWithConfig(
+			session,
+			command,
+			{ threadId } satisfies DapContinueArguments & DapStepArguments,
+			signal,
+			timeoutMs,
+		);
 		return this.#awaitStopOutcome(session, outcomePromise, signal, timeoutMs);
 	}
 

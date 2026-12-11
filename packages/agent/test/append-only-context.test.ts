@@ -6,118 +6,105 @@ import type { AgentContext, AgentTool } from "@oh-my-pi/pi-agent-core/types";
 import type { Message, Tool, ToolExample } from "@oh-my-pi/pi-ai";
 import { INTENT_FIELD } from "@oh-my-pi/pi-wire";
 
-// ---------------------------------------------------------------------------
-// Helpers
-// ---------------------------------------------------------------------------
-
-function makeContext(overrides?: Partial<AgentContext>): AgentContext {
-	return {
-		systemPrompt: ["You are a helpful assistant.", "Be concise."],
-		messages: [],
-		tools: [],
-		...overrides,
-	};
-}
+const makeContext = (overrides?: Partial<AgentContext>): AgentContext => ({
+	systemPrompt: ["You are a helpful assistant.", "Be concise."],
+	messages: [],
+	tools: [],
+	...overrides,
+});
 
 function makeTool(
 	name: string,
-	description?: string,
-	parameters?: Tool["parameters"],
+	description = `Tool ${name}`,
+	parameters: Tool["parameters"] = { type: "object", properties: {} },
 	examples?: readonly ToolExample[],
 ): AgentTool {
 	return {
 		name,
-		description: description ?? `Tool ${name}`,
-		parameters: parameters ?? { type: "object", properties: {} },
+		description,
+		parameters,
 		label: name,
 		examples,
 		execute: async () => ({ content: [{ type: "text", text: "done" }] }),
 	} as AgentTool;
 }
 
-const BUILD_OPTS = { intentTracing: false } as const;
+const OPTS = { intentTracing: false } as const;
 
-// ---------------------------------------------------------------------------
-// StablePrefix
-// ---------------------------------------------------------------------------
+/** Partial message literal: syncMessages digests structural fields only. */
+const msg = (role: string, content: unknown, extra: Record<string, unknown> = {}) =>
+	({ role, content, ...extra }) as unknown as Message;
+
+/** A manager whose prefix is already built from the default context. */
+function syncedManager(): AppendOnlyContextManager {
+	const mgr = new AppendOnlyContextManager();
+	mgr.build(makeContext(), OPTS);
+	return mgr;
+}
+
+const contents = (messages: readonly Message[]) => messages.map(m => m.content);
 
 describe("StablePrefix", () => {
 	it("builds and returns cached system prompt + tools", () => {
 		const p = new StablePrefix();
-		const ctx = makeContext({
-			systemPrompt: ["You are a helpful assistant."],
-			tools: [makeTool("read")],
-		});
-
-		const changed = p.build(ctx, BUILD_OPTS);
-		expect(changed).toBe(true);
+		expect(
+			p.build(makeContext({ systemPrompt: ["You are a helpful assistant."], tools: [makeTool("read")] }), OPTS),
+		).toBe(true);
 		expect(p.built).toBe(true);
-
 		const { systemPrompt, tools } = p.toContext();
 		expect(systemPrompt).toEqual(["You are a helpful assistant."]);
-		expect(tools).toHaveLength(1);
-		expect(tools[0]!.name).toBe("read");
+		expect(tools.map(t => t.name)).toEqual(["read"]);
 	});
 
-	it("returns true when system prompt changes", () => {
+	it.each<[string, Partial<AgentContext>, Partial<AgentContext>]>([
+		["system prompt", { systemPrompt: ["Old prompt"] }, { systemPrompt: ["New prompt"] }],
+		["tool set", { tools: [makeTool("read")] }, { tools: [makeTool("read"), makeTool("write")] }],
+		[
+			"tool description",
+			{ tools: [makeTool("read", "Original desc")] },
+			{ tools: [makeTool("read", "Updated desc")] },
+		],
+	])("rebuilds, bumps version and changes fingerprint when the %s changes", (_name, before, after) => {
 		const p = new StablePrefix();
-		const ctx = makeContext({ systemPrompt: ["Old prompt"] });
-		p.build(ctx, BUILD_OPTS);
-
-		const changed = p.build(makeContext({ systemPrompt: ["New prompt"] }), BUILD_OPTS);
-		expect(changed).toBe(true);
+		expect(p.version).toBe(0);
+		p.build(makeContext(before), OPTS);
+		const fingerprint = p.fingerprint;
+		expect(p.build(makeContext(after), OPTS)).toBe(true);
+		expect(p.version).toBe(2);
+		expect(p.fingerprint).not.toBe(fingerprint);
+		// An unchanged context does not increment the version.
+		expect(p.build(makeContext(after), OPTS)).toBe(false);
+		expect(p.version).toBe(2);
 	});
 
-	it("returns true when tools change", () => {
+	it("invalidate forces rebuild; toContext() throws when not built", () => {
 		const p = new StablePrefix();
-		p.build(makeContext({ tools: [makeTool("read")] }), BUILD_OPTS);
-
-		const changed = p.build(makeContext({ tools: [makeTool("read"), makeTool("write")] }), BUILD_OPTS);
-		expect(changed).toBe(true);
-	});
-
-	it("returns true when tool description changes", () => {
-		const p = new StablePrefix();
-		p.build(makeContext({ tools: [makeTool("read", "Original desc")] }), BUILD_OPTS);
-
-		const changed = p.build(makeContext({ tools: [makeTool("read", "Updated desc")] }), BUILD_OPTS);
-		expect(changed).toBe(true);
-	});
-
-	it("invalidate forces rebuild", () => {
-		const p = new StablePrefix();
+		expect(() => p.toContext()).toThrow("build()");
 		const ctx = makeContext({ systemPrompt: ["Stable"] });
-		p.build(ctx, BUILD_OPTS);
-
+		p.build(ctx, OPTS);
 		p.invalidate();
 		expect(p.built).toBe(false);
-
-		const changed = p.build(ctx, BUILD_OPTS);
-		expect(changed).toBe(true);
+		expect(p.build(ctx, OPTS)).toBe(true);
 	});
 
 	it("skips normalize+stringify when live references are unchanged", () => {
 		const p = new StablePrefix();
 		const ctx = makeContext({ systemPrompt: ["Stable"], tools: [makeTool("read")] });
-		expect(p.build(ctx, BUILD_OPTS)).toBe(true);
+		expect(p.build(ctx, OPTS)).toBe(true);
 		const first = p.toContext();
-
-		expect(p.build(ctx, BUILD_OPTS)).toBe(false);
+		expect(p.build(ctx, OPTS)).toBe(false);
 		// Same cached snapshot object: no rebuild happened at all.
 		expect(p.toContext().tools).toBe(first.tools);
 		expect(p.toContext().systemPrompt).toBe(first.systemPrompt);
 	});
 
-	it("detects swapped tool objects without invalidate", () => {
+	it("detects swapped tool objects in the same array without invalidate", () => {
 		const p = new StablePrefix();
 		const tools = [makeTool("read", "Original desc")];
-		const ctx = makeContext({ systemPrompt: ["Stable"], tools });
-		p.build(ctx, BUILD_OPTS);
-
-		// Same array identity, different tool object: the per-tool
-		// name/description check sees it — no invalidate needed.
+		const ctx = makeContext({ tools });
+		p.build(ctx, OPTS);
 		tools[0] = makeTool("read", "Mutated desc");
-		expect(p.build(ctx, BUILD_OPTS)).toBe(true);
+		expect(p.build(ctx, OPTS)).toBe(true);
 		expect(p.toContext().tools[0]!.description).toBe("Mutated desc");
 	});
 
@@ -129,767 +116,355 @@ describe("StablePrefix", () => {
 		const tool = makeTool("read");
 		Object.defineProperty(tool, "parameters", {
 			configurable: true,
-			get: () =>
-				variant
-					? { type: "object", properties: { extra: { type: "string" } } }
-					: { type: "object", properties: {} },
+			get: () => ({ type: "object", properties: variant ? { extra: { type: "string" } } : {} }),
 		});
-		const ctx = makeContext({ systemPrompt: ["Stable"], tools: [tool] });
-		expect(p.build(ctx, BUILD_OPTS)).toBe(true);
-		expect(p.build(ctx, BUILD_OPTS)).toBe(false);
-
+		const ctx = makeContext({ tools: [tool] });
+		expect(p.build(ctx, OPTS)).toBe(true);
+		expect(p.build(ctx, OPTS)).toBe(false);
 		variant = true;
-		expect(p.build(ctx, BUILD_OPTS)).toBe(true);
+		expect(p.build(ctx, OPTS)).toBe(true);
 	});
 
 	it("detects wire-field swaps that keep name, description, and schema", () => {
-		// Registry replaces the tool object with same name/description and
-		// the SAME parameters object but a different strict/customWireName.
+		// Registry replaces the tool object with the SAME parameters object but a different strict/customWireName.
 		const p = new StablePrefix();
-		const params = { type: "object", properties: {} };
-		const first = { ...makeTool("read"), parameters: params } as never;
-		const ctx = makeContext({ systemPrompt: ["Stable"], tools: [first] });
-		expect(p.build(ctx, BUILD_OPTS)).toBe(true);
-		expect(p.build(ctx, BUILD_OPTS)).toBe(false);
-
-		const second = { ...makeTool("read"), parameters: params, strict: true, customWireName: "read_custom" } as never;
-		const ctx2 = makeContext({ systemPrompt: ["Stable"], tools: [second] });
-		expect(p.build(ctx2, BUILD_OPTS)).toBe(true);
+		const parameters = { type: "object", properties: {} };
+		const first = { ...makeTool("read"), parameters } as never;
+		expect(p.build(makeContext({ tools: [first] }), OPTS)).toBe(true);
+		expect(p.build(makeContext({ tools: [first] }), OPTS)).toBe(false);
+		const second = { ...makeTool("read"), parameters, strict: true, customWireName: "read_custom" } as never;
+		expect(p.build(makeContext({ tools: [second] }), OPTS)).toBe(true);
 		expect(p.toContext().tools[0]!.customWireName).toBe("read_custom");
 	});
 
-	it("detects in-place system-prompt mutation without invalidate", () => {
-		// Same array object, pushed in place (Agent.setSystemPrompt stores
-		// the caller's array). Reference equality holds; joined bytes don't.
+	it("detects in-place system-prompt mutation, including NUL-joined collisions", () => {
+		// Agent.setSystemPrompt stores the caller's array: reference equality holds, the segments don't.
 		const p = new StablePrefix();
 		const prompt = ["Stable"];
 		const ctx = makeContext({ systemPrompt: prompt });
-		expect(p.build(ctx, BUILD_OPTS)).toBe(true);
-		expect(p.build(ctx, BUILD_OPTS)).toBe(false);
+		expect(p.build(ctx, OPTS)).toBe(true);
+		expect(p.build(ctx, OPTS)).toBe(false);
 		prompt.push(" appended in place");
-		expect(p.build(ctx, BUILD_OPTS)).toBe(true);
+		expect(p.build(ctx, OPTS)).toBe(true);
 		expect(p.toContext().systemPrompt).toEqual(["Stable", " appended in place"]);
-	});
 
-	it("toContext() throws when not built", () => {
-		const p = new StablePrefix();
-		expect(() => p.toContext()).toThrow("build()");
-	});
-
-	it("fingerprint changes across rebuilds", () => {
-		const p = new StablePrefix();
-		const ctx1 = makeContext({ systemPrompt: ["Prompt A"] });
-		p.build(ctx1, BUILD_OPTS);
-		const fp1 = p.fingerprint;
-
-		const ctx2 = makeContext({ systemPrompt: ["Prompt B"] });
-		p.build(ctx2, BUILD_OPTS);
-		const fp2 = p.fingerprint;
-
-		expect(fp1).not.toBe(fp2);
-	});
-
-	it("version increases on each rebuild", () => {
-		const p = new StablePrefix();
-		expect(p.version).toBe(0);
-
-		p.build(makeContext({ systemPrompt: ["V1"] }), BUILD_OPTS);
-		expect(p.version).toBe(1);
-
-		p.build(makeContext({ systemPrompt: ["V2"] }), BUILD_OPTS);
-		expect(p.version).toBe(2);
-
-		p.build(makeContext({ systemPrompt: ["V2"] }), BUILD_OPTS);
-		expect(p.version).toBe(2); // unchanged = no increment
+		prompt.splice(0, 2, "Stable\u0000 appended in place");
+		expect(p.build(ctx, OPTS)).toBe(true);
+		expect(p.toContext().systemPrompt).toEqual(["Stable\u0000 appended in place"]);
 	});
 });
 
-// ---------------------------------------------------------------------------
-// AppendOnlyLog
-// ---------------------------------------------------------------------------
+describe("fingerprint determinism", () => {
+	const fingerprint = (ctx: Partial<AgentContext>) => {
+		const p = new StablePrefix();
+		p.build(makeContext(ctx), OPTS);
+		return p.fingerprint;
+	};
+
+	it("identical context produces identical fingerprint", () => {
+		const ctx = { systemPrompt: ["Rule 1", "Rule 2"], tools: [makeTool("read"), makeTool("edit")] };
+		expect(fingerprint(ctx)).toBe(fingerprint(ctx));
+	});
+
+	it.each<[string, Partial<AgentContext>, Partial<AgentContext>]>([
+		["tool order", { tools: [makeTool("a"), makeTool("b")] }, { tools: [makeTool("b"), makeTool("a")] }],
+		// Same joined text, different array structure.
+		["system prompt array structure", { systemPrompt: ["A", "B"] }, { systemPrompt: ["A\nB"] }],
+	])("%s changes fingerprint", (_name, a, b) => {
+		expect(fingerprint(a)).not.toBe(fingerprint(b));
+	});
+});
 
 describe("AppendOnlyLog", () => {
-	it("appends messages", () => {
+	it("appends, extends, replaces the tail, copies on read and clears", () => {
 		const log = new AppendOnlyLog();
-		log.append({ role: "user", content: "hello" } as any);
-		log.append({ role: "assistant", content: "world" } as any);
-		expect(log.length).toBe(2);
-		expect(log.toMessages()).toHaveLength(2);
-	});
-
-	it("toMessages returns a copy of the array", () => {
-		const log = new AppendOnlyLog();
-		const msg = { role: "user", content: "test" };
-		log.append(msg);
-		const msgs = log.toMessages();
-		// Array is a copy — mutating it doesn't affect the log
-		msgs.pop();
-		expect(log.length).toBe(1);
-	});
-
-	it("replaceTail replaces last entry", () => {
-		const log = new AppendOnlyLog();
-		log.append({ role: "user", content: "old" });
-		log.replaceTail({ role: "user", content: "new" });
-		expect(log.toMessages()).toHaveLength(1);
-		expect(log.toMessages()[0]!.content).toBe("new");
-	});
-
-	it("replaceTail is no-op on empty log", () => {
-		const log = new AppendOnlyLog();
-		log.replaceTail({ role: "user", content: "nope" });
+		log.replaceTail(msg("user", "nope"));
 		expect(log.length).toBe(0);
-	});
 
-	it("extend appends multiple messages", () => {
-		const log = new AppendOnlyLog();
-		log.extend([
-			{ role: "user", content: "a" },
-			{ role: "assistant", content: "b" },
-		]);
-		expect(log.length).toBe(2);
-	});
+		log.append(msg("user", "old"));
+		log.replaceTail(msg("user", "new"));
+		log.extend([msg("assistant", "a"), msg("user", "b")]);
+		const messages = log.toMessages();
+		expect(contents(messages)).toEqual(["new", "a", "b"]);
+		messages.pop();
+		expect(log.length).toBe(3);
 
-	it("clear resets the log", () => {
-		const log = new AppendOnlyLog();
-		log.append({ role: "user", content: "x" });
 		log.clear();
 		expect(log.length).toBe(0);
 	});
 });
 
-// ---------------------------------------------------------------------------
-// AppendOnlyContextManager
-// ---------------------------------------------------------------------------
-
 describe("AppendOnlyContextManager", () => {
-	it("build() detects changed system prompt and rebuilds", () => {
+	it("build() rebuilds a changed system prompt and carries appended and replaced messages", () => {
 		const mgr = new AppendOnlyContextManager();
-		mgr.build(makeContext({ systemPrompt: ["Old"] }), BUILD_OPTS);
+		mgr.build(makeContext({ systemPrompt: ["Old"] }), OPTS);
+		expect(mgr.build(makeContext({ systemPrompt: ["New"] }), OPTS).systemPrompt).toEqual(["New"]);
 
-		const result = mgr.build(makeContext({ systemPrompt: ["New"] }), BUILD_OPTS);
-		expect(result.systemPrompt).toEqual(["New"]);
+		mgr.appendMessage(msg("user", "q1"));
+		expect(contents(mgr.build(makeContext(), OPTS).messages)).toEqual(["q1"]);
+		mgr.appendMessage(msg("assistant", "a1"));
+		mgr.replaceTailMessage(msg("assistant", "a1-new"));
+		expect(contents(mgr.build(makeContext(), OPTS).messages)).toEqual(["q1", "a1-new"]);
 	});
 
-	it("appendMessage messages appear in every subsequent build()", () => {
+	it.each([
+		["reset", (mgr: AppendOnlyContextManager, ctx: AgentContext) => mgr.reset(ctx, OPTS)],
+		["invalidateForModelChange", (mgr: AppendOnlyContextManager) => mgr.invalidateForModelChange()],
+	])("%s clears log and prefix, then re-syncs cleanly", (_name, clear) => {
 		const mgr = new AppendOnlyContextManager();
-		mgr.build(makeContext(), BUILD_OPTS);
+		mgr.build(makeContext({ systemPrompt: ["Before"] }), OPTS);
+		mgr.syncMessages([msg("user", "hello")]);
 
-		mgr.appendMessage({ role: "user", content: "q1" });
-		const r1 = mgr.build(makeContext(), BUILD_OPTS);
-		expect(r1.messages).toHaveLength(1);
-
-		mgr.appendMessage({ role: "assistant", content: "a1" });
-		const r2 = mgr.build(makeContext(), BUILD_OPTS);
-		expect(r2.messages).toHaveLength(2);
-		expect(r2.messages[1]!.content).toBe("a1");
-	});
-
-	it("reset clears log and prefix", () => {
-		const mgr = new AppendOnlyContextManager();
-		mgr.build(makeContext({ systemPrompt: ["Original"] }), BUILD_OPTS);
-		mgr.appendMessage({ role: "user", content: "hello" });
-
-		const freshCtx = makeContext({ systemPrompt: ["Fresh start"] });
-		mgr.reset(freshCtx, BUILD_OPTS);
-
-		const result = mgr.build(freshCtx, BUILD_OPTS);
-		expect(result.systemPrompt).toEqual(["Fresh start"]);
-		expect(result.messages).toHaveLength(0);
-	});
-
-	it("replaceTailMessage updates last log entry", () => {
-		const mgr = new AppendOnlyContextManager();
-		mgr.build(makeContext(), BUILD_OPTS);
-		mgr.appendMessage({ role: "user", content: "old" });
-		mgr.replaceTailMessage({ role: "user", content: "new" });
-
-		const result = mgr.build(makeContext(), BUILD_OPTS);
-		expect(result.messages).toHaveLength(1);
-		expect(result.messages[0]!.content).toBe("new");
-	});
-
-	it("build propagates tool spec description default", () => {
-		const mgr = new AppendOnlyContextManager();
-		const toolWithNoDesc = makeTool("bare");
-		delete (toolWithNoDesc as any).description;
-
-		const ctx = makeContext({ tools: [toolWithNoDesc] });
-		const result = mgr.build(ctx, BUILD_OPTS);
-
-		const tool: Tool | undefined = result.tools?.[0];
-		expect(tool).toBeDefined();
-		expect(tool!.description).toBe("");
-	});
-
-	it("tolerates context with no tools", () => {
-		const mgr = new AppendOnlyContextManager();
-		const ctx = makeContext({ tools: undefined as any });
-
-		const result = mgr.build(ctx, BUILD_OPTS);
-		expect(result.tools).toEqual([]);
-	});
-});
-
-// ---------------------------------------------------------------------------
-// Fingerprint determinism
-// ---------------------------------------------------------------------------
-
-describe("fingerprint determinism", () => {
-	it("identical context produces identical fingerprint", () => {
-		const p1 = new StablePrefix();
-		const p2 = new StablePrefix();
-
-		const ctx = makeContext({
-			systemPrompt: ["Rule 1", "Rule 2"],
-			tools: [makeTool("read", "Read files"), makeTool("edit", "Edit files")],
-		});
-
-		p1.build(ctx, BUILD_OPTS);
-		p2.build(ctx, BUILD_OPTS);
-
-		expect(p1.fingerprint).toBe(p2.fingerprint);
-	});
-
-	it("tool order changes fingerprint", () => {
-		const p1 = new StablePrefix();
-		const p2 = new StablePrefix();
-
-		const tools = [makeTool("a", "Tool A"), makeTool("b", "Tool B")];
-		p1.build(makeContext({ tools }), BUILD_OPTS);
-
-		// Create a context where tool b has "Tool B" too
-		// so the fingerprint changes with name order
-		const otherTools = [makeTool("b", "Tool B"), makeTool("a", "Tool A")];
-		p2.build(makeContext({ tools: otherTools }), BUILD_OPTS);
-
-		expect(p1.fingerprint).not.toBe(p2.fingerprint);
-	});
-
-	it("system prompt array structure changes fingerprint", () => {
-		const p1 = new StablePrefix();
-		const p2 = new StablePrefix();
-
-		// ["A", "B"] and ["A\nB"] have the same joined text but different
-		// array structure — must produce different fingerprints.
-		p1.build(makeContext({ systemPrompt: ["A", "B"] }), BUILD_OPTS);
-		p2.build(makeContext({ systemPrompt: ["A\nB"] }), BUILD_OPTS);
-
-		expect(p1.fingerprint).not.toBe(p2.fingerprint);
-	});
-});
-
-// ---------------------------------------------------------------------------
-// AppendOnlyLog message sync
-// ---------------------------------------------------------------------------
-
-describe("message sync", () => {
-	it("syncMessages on subsequent calls only appends delta", () => {
-		const mgr = new AppendOnlyContextManager();
-		mgr.build(makeContext(), BUILD_OPTS);
-
-		mgr.syncMessages([{ role: "user", content: "q1" }]);
-		const r1 = mgr.build(makeContext(), BUILD_OPTS);
-		expect(r1.messages).toHaveLength(1);
-
-		mgr.syncMessages([
-			{ role: "user", content: "q1" },
-			{ role: "assistant", content: "a1" },
-		]);
-		const r2 = mgr.build(makeContext(), BUILD_OPTS);
-		expect(r2.messages).toHaveLength(2);
-		expect(r2.messages[1]!.content).toBe("a1");
-	});
-
-	it("syncMessages resets log when array shrinks (compaction)", () => {
-		const mgr = new AppendOnlyContextManager();
-		mgr.build(makeContext(), BUILD_OPTS);
-
-		mgr.syncMessages([
-			{ role: "user", content: "q1" },
-			{ role: "assistant", content: "a1" },
-			{ role: "user", content: "q2" },
-		]);
-		expect(mgr.log.length).toBe(3);
-
-		// Simulate compaction — array shrinks
-		mgr.syncMessages([{ role: "user", content: "q2" }]);
-		expect(mgr.log.length).toBe(1);
-		expect(mgr.log.toMessages()[0]!.content).toBe("q2");
-	});
-
-	it("resetSyncCursor forces full re-sync on next call", () => {
-		const mgr = new AppendOnlyContextManager();
-		mgr.build(makeContext(), BUILD_OPTS);
-		mgr.syncMessages([{ role: "user", content: "old" }]);
-
-		mgr.resetSyncCursor();
-		// The stale turn must be gone before the next sync, not just overwritten by it.
-		expect(mgr.build(makeContext(), BUILD_OPTS).messages).toHaveLength(0);
-		mgr.syncMessages([{ role: "user", content: "fresh" }]);
-
-		const result = mgr.build(makeContext(), BUILD_OPTS);
-		expect(result.messages).toHaveLength(1);
-		expect(result.messages[0]!.content).toBe("fresh");
-	});
-
-	it("preserves the byte-stable prefix when a deep message is rewritten (#3406)", () => {
-		const mgr = new AppendOnlyContextManager();
-		mgr.build(makeContext(), BUILD_OPTS);
-
-		const original0 = { role: "user", content: "q1" } as any;
-		const original1 = { role: "assistant", content: "original long result" } as any;
-		mgr.syncMessages([original0, original1]);
-		expect(mgr.log.length).toBe(2);
-
-		// Same length, but the second message's content changed (simulates per-turn
-		// tool-output pruning / transformContext re-render).
-		mgr.syncMessages([
-			{ role: "user", content: "q1" },
-			{ role: "assistant", content: "[pruned]" },
-		] as any);
-		expect(mgr.log.length).toBe(2);
-
-		const entries = mgr.log.entries();
-		// The first message MUST keep its on-the-wire identity — that's what
-		// stops llama.cpp from re-prefilling the entire prior context.
-		expect(entries[0]).toBe(original0);
-		// The diverged tail is re-synced with the new bytes.
-		expect((entries[1] as { content: unknown }).content).toBe("[pruned]");
-	});
-
-	it("detects tool-result metadata-only rewrites before preserving a later prefix (#3406)", () => {
-		const mgr = new AppendOnlyContextManager();
-		mgr.build(makeContext(), BUILD_OPTS);
-
-		const original0 = { role: "user", content: "q1" } as any;
-		const original1 = {
-			role: "toolResult",
-			content: [{ type: "text", text: "same output" }],
-			toolCallId: "old-call",
-			toolName: "read",
-			isError: false,
-		} as any;
-		const original2 = { role: "assistant", content: "a1" } as any;
-		mgr.syncMessages([original0, original1, original2]);
-
-		mgr.syncMessages([
-			{ role: "user", content: "q1" },
-			{
-				role: "toolResult",
-				content: [{ type: "text", text: "same output" }],
-				toolCallId: "new-call",
-				toolName: "write",
-				isError: true,
-			},
-			{ role: "assistant", content: "a1-pruned" },
-		] as any);
-
-		const entries = mgr.log.entries();
-		expect(entries).toHaveLength(3);
-		expect(entries[0]).toBe(original0);
-		expect((entries[1] as { toolCallId: unknown }).toolCallId).toBe("new-call");
-		expect((entries[1] as { toolName: unknown }).toolName).toBe("write");
-		expect((entries[1] as { isError: unknown }).isError).toBe(true);
-		expect((entries[2] as { content: unknown }).content).toBe("a1-pruned");
-	});
-
-	it("detects providerPayload-only rewrites before preserving a later prefix (#3406)", () => {
-		const mgr = new AppendOnlyContextManager();
-		mgr.build(makeContext(), BUILD_OPTS);
-
-		const original0 = { role: "user", content: "q1" } as any;
-		const original1 = {
-			role: "assistant",
-			content: [{ type: "text", text: "same visible output" }],
-			id: "assistant-1",
-			providerPayload: {
-				type: "openaiResponsesHistory",
-				provider: "openai",
-				items: [{ type: "message", role: "assistant", content: [{ type: "output_text", text: "old native" }] }],
-			},
-		} as any;
-		const original2 = { role: "user", content: "q2" } as any;
-		mgr.syncMessages([original0, original1, original2]);
-
-		mgr.syncMessages([
-			{ role: "user", content: "q1" },
-			{
-				role: "assistant",
-				content: [{ type: "text", text: "same visible output" }],
-				id: "assistant-1",
-				providerPayload: {
-					type: "openaiResponsesHistory",
-					provider: "openai",
-					items: [{ type: "message", role: "assistant", content: [{ type: "output_text", text: "new native" }] }],
-				},
-			},
-			{ role: "user", content: "q2-rewritten" },
-		] as any);
-
-		const entries = mgr.log.entries();
-		expect(entries).toHaveLength(3);
-		expect(entries[0]).toBe(original0);
-		expect(
-			(entries[1] as { providerPayload?: { items?: Array<{ content?: Array<{ text?: string }> }> } }).providerPayload
-				?.items?.[0]?.content?.[0]?.text,
-		).toBe("new native");
-		expect((entries[2] as { content: unknown }).content).toBe("q2-rewritten");
-	});
-
-	it("does not reuse a stable prefix longer than the current log after direct log clear (#3406)", () => {
-		const mgr = new AppendOnlyContextManager();
-		mgr.build(makeContext(), BUILD_OPTS);
-
-		mgr.syncMessages([
-			{ role: "user", content: "q1" },
-			{ role: "assistant", content: "a1" },
-		] as any);
-		expect(mgr.log.length).toBe(2);
-
-		// Public log clear used by advisor reset: it intentionally empties the
-		// provider-bound message log but does not touch the private sync cursor.
-		mgr.log.clear();
-		expect(mgr.log.length).toBe(0);
-
-		mgr.syncMessages([
-			{ role: "user", content: "q1" },
-			{ role: "assistant", content: "a1-rewritten" },
-		] as any);
-
-		const entries = mgr.log.entries();
-		expect(entries).toHaveLength(2);
-		expect((entries[0] as { content: unknown }).content).toBe("q1");
-		expect((entries[1] as { content: unknown }).content).toBe("a1-rewritten");
-	});
-
-	it("preserves the prefix when the tail is rewritten (#3406)", () => {
-		const mgr = new AppendOnlyContextManager();
-		mgr.build(makeContext(), BUILD_OPTS);
-
-		const original0 = { role: "user", content: "q1" } as any;
-		const original1 = { role: "assistant", content: "a1" } as any;
-		const original2 = { role: "user", content: "q2" } as any;
-		mgr.syncMessages([original0, original1, original2]);
-
-		// Tail-only rewrite (e.g. per-turn pruning of the most recent tool result):
-		// the first two messages MUST stay byte-stable; only the tail re-syncs.
-		mgr.syncMessages([
-			{ role: "user", content: "q1" },
-			{ role: "assistant", content: "a1" },
-			{ role: "user", content: "q2-rewritten" },
-		] as any);
-
-		const entries = mgr.log.entries();
-		expect(entries).toHaveLength(3);
-		expect(entries[0]).toBe(original0);
-		expect(entries[1]).toBe(original1);
-		expect((entries[2] as { content: unknown }).content).toBe("q2-rewritten");
-	});
-
-	it("appended new messages keep the prefix stable even when the prior tail also diverged (#3406)", () => {
-		const mgr = new AppendOnlyContextManager();
-		mgr.build(makeContext(), BUILD_OPTS);
-
-		const original0 = { role: "user", content: "q1" } as any;
-		const original1 = { role: "assistant", content: "a1" } as any;
-		mgr.syncMessages([original0, original1]);
-
-		// Re-sync with: (a) message #1 rewritten in place; (b) a brand-new tail
-		// appended. The prefix [original0] MUST stay byte-stable.
-		mgr.syncMessages([
-			{ role: "user", content: "q1" },
-			{ role: "assistant", content: "a1-pruned" },
-			{ role: "user", content: "q2" },
-		] as any);
-
-		const entries = mgr.log.entries();
-		expect(entries).toHaveLength(3);
-		expect(entries[0]).toBe(original0);
-		expect((entries[1] as { content: unknown }).content).toBe("a1-pruned");
-		expect((entries[2] as { content: unknown }).content).toBe("q2");
-	});
-
-	it("rewriting the first message still re-syncs from scratch", () => {
-		const mgr = new AppendOnlyContextManager();
-		mgr.build(makeContext(), BUILD_OPTS);
-
-		mgr.syncMessages([{ role: "user", content: "hello" }]);
-		expect(mgr.log.length).toBe(1);
-
-		// No byte-stable prefix — the only message diverged.
-		mgr.syncMessages([{ role: "user", content: "world" }]);
-
-		const msgs = mgr.build(makeContext(), BUILD_OPTS).messages;
-		expect(msgs).toHaveLength(1);
-		expect(msgs[0]!.content).toBe("world");
-	});
-
-	it("invalidateForModelChange resets prefix and log", () => {
-		const mgr = new AppendOnlyContextManager();
-		mgr.build(makeContext({ systemPrompt: ["Before"] }), BUILD_OPTS);
-		mgr.syncMessages([{ role: "user", content: "hello" }]);
-
-		mgr.invalidateForModelChange();
-
-		// Should need a fresh build — prefix was invalidated
 		const ctx = makeContext({ systemPrompt: ["After"] });
-		const result = mgr.build(ctx, BUILD_OPTS);
+		clear(mgr, ctx);
+		const result = mgr.build(ctx, OPTS);
 		expect(result.systemPrompt).toEqual(["After"]);
 		expect(result.messages).toHaveLength(0);
 
-		// Re-sync should work cleanly
-		mgr.syncMessages([{ role: "user", content: "new turn" }]);
-		const r2 = mgr.build(ctx, BUILD_OPTS);
-		expect(r2.messages).toHaveLength(1);
-		expect(r2.messages[0]!.content).toBe("new turn");
+		mgr.syncMessages([msg("user", "new turn")]);
+		expect(contents(mgr.build(ctx, OPTS).messages)).toEqual(["new turn"]);
 	});
+
+	it("defaults a missing tool description and tolerates a context without tools", () => {
+		const bare = makeTool("bare");
+		delete (bare as { description?: string }).description;
+		expect(new AppendOnlyContextManager().build(makeContext({ tools: [bare] }), OPTS).tools?.[0]?.description).toBe(
+			"",
+		);
+		const noTools = makeContext({ tools: undefined as unknown as AgentTool[] });
+		expect(new AppendOnlyContextManager().build(noTools, OPTS).tools).toEqual([]);
+	});
+});
+
+describe("message sync", () => {
+	it("appends only the delta on growth and resets when the array shrinks (compaction)", () => {
+		const mgr = syncedManager();
+		const q1 = msg("user", "q1");
+		mgr.syncMessages([q1]);
+		mgr.syncMessages([q1, msg("assistant", "a1"), msg("user", "q2")]);
+		expect(contents(mgr.build(makeContext(), OPTS).messages)).toEqual(["q1", "a1", "q2"]);
+		expect(mgr.log.entries()[0]).toBe(q1);
+
+		mgr.syncMessages([msg("user", "q2")]);
+		expect(contents(mgr.log.toMessages())).toEqual(["q2"]);
+	});
+
+	it("resetSyncCursor drops the stale turn before the next sync", () => {
+		const mgr = syncedManager();
+		mgr.syncMessages([msg("user", "old")]);
+		mgr.resetSyncCursor();
+		expect(mgr.build(makeContext(), OPTS).messages).toHaveLength(0);
+		mgr.syncMessages([msg("user", "fresh")]);
+		expect(contents(mgr.build(makeContext(), OPTS).messages)).toEqual(["fresh"]);
+	});
+
+	// #3406: a rewrite keeps the messages before it on-the-wire identical (that is what stops
+	// llama.cpp from re-prefilling the entire prior context) and re-syncs everything after.
+	const openAiPayload = (text: string) => ({
+		type: "openaiResponsesHistory",
+		provider: "openai",
+		items: [{ type: "message", role: "assistant", content: [{ type: "output_text", text }] }],
+	});
+	const toolResult = (toolCallId: string, toolName: string, isError: boolean) =>
+		msg("toolResult", [{ type: "text", text: "same output" }], { toolCallId, toolName, isError });
+	it.each<[string, Message[], Message[], number]>([
+		[
+			"a deep message rewrite (per-turn pruning)",
+			[msg("user", "q1"), msg("assistant", "original long result")],
+			[msg("user", "q1"), msg("assistant", "[pruned]")],
+			1,
+		],
+		[
+			"a tool-result metadata-only rewrite",
+			[msg("user", "q1"), toolResult("old-call", "read", false), msg("assistant", "a1")],
+			[msg("user", "q1"), toolResult("new-call", "write", true), msg("assistant", "a1-pruned")],
+			1,
+		],
+		[
+			"a providerPayload-only rewrite",
+			[
+				msg("user", "q1"),
+				msg("assistant", [{ type: "text", text: "same" }], { providerPayload: openAiPayload("old native") }),
+				msg("user", "q2"),
+			],
+			[
+				msg("user", "q1"),
+				msg("assistant", [{ type: "text", text: "same" }], { providerPayload: openAiPayload("new native") }),
+				msg("user", "q2-rewritten"),
+			],
+			1,
+		],
+		[
+			"a tail-only rewrite",
+			[msg("user", "q1"), msg("assistant", "a1"), msg("user", "q2")],
+			[msg("user", "q1"), msg("assistant", "a1"), msg("user", "q2-rewritten")],
+			2,
+		],
+		[
+			"a rewrite plus an appended tail",
+			[msg("user", "q1"), msg("assistant", "a1")],
+			[msg("user", "q1"), msg("assistant", "a1-pruned"), msg("user", "q2")],
+			1,
+		],
+		["a rewritten first message", [msg("user", "hello")], [msg("user", "world")], 0],
+	])("keeps the byte-stable prefix across %s", (_name, original, rewritten, stable) => {
+		const mgr = syncedManager();
+		mgr.syncMessages(original);
+		mgr.syncMessages(rewritten);
+		const entries = mgr.log.entries();
+		expect(entries).toHaveLength(rewritten.length);
+		for (let i = 0; i < stable; i++) expect(entries[i]).toBe(original[i]);
+		expect(entries.slice(stable)).toEqual(rewritten.slice(stable));
+	});
+
+	it("does not reuse a stable prefix longer than the current log after direct log clear (#3406)", () => {
+		const mgr = syncedManager();
+		mgr.syncMessages([msg("user", "q1"), msg("assistant", "a1")]);
+		// Public log clear used by advisor reset: empties the log but not the private sync cursor.
+		mgr.log.clear();
+		mgr.syncMessages([msg("user", "q1"), msg("assistant", "a1-rewritten")]);
+		expect(contents(mgr.log.entries())).toEqual(["q1", "a1-rewritten"]);
+	});
+
 	it("keeps sync decisions byte-faithful across steady-state, growth, rewrite, and revert", () => {
-		const mgr = new AppendOnlyContextManager();
-		mgr.build(makeContext(), BUILD_OPTS);
-
-		// Partial message literals — syncMessages digests structural fields only.
+		const mgr = syncedManager();
 		const msgs: Message[] = [];
-		for (let i = 0; i < 4; i++) {
-			msgs.push({ role: "user", content: `q${i}` } as unknown as Message);
-			msgs.push({ role: "assistant", content: `a${i}` } as unknown as Message);
-		}
+		for (let i = 0; i < 4; i++) msgs.push(msg("user", `q${i}`), msg("assistant", `a${i}`));
 		mgr.syncMessages(msgs);
-		expect([...mgr.log.entries()]).toEqual(msgs);
-
-		// Steady state: the pipeline hands back the same converted objects every
-		// call; the on-the-wire history must not move.
+		// Steady state: the same converted objects every call must not move the wire history.
 		mgr.syncMessages(msgs);
 		expect([...mgr.log.entries()]).toEqual(msgs);
 
 		// Growth: prefix entries keep their identity, only the tail is added.
 		const before = [...mgr.log.entries()];
-		const tail = { role: "assistant", content: "new turn" } as unknown as Message;
+		const tail = msg("assistant", "new turn");
 		msgs.push(tail);
 		mgr.syncMessages(msgs);
 		let entries = mgr.log.entries();
-		expect(entries.length).toBe(msgs.length);
-		expect(entries[entries.length - 1]).toBe(tail);
+		expect(entries.at(-1)).toBe(tail);
 		for (let i = 0; i < before.length; i++) expect(entries[i]).toBe(before[i]);
 
-		// Rewrite: one message's bytes change (fresh fragment objects); the log
-		// keeps the byte-stable prefix and replaces everything from the change.
+		// Rewrite with fresh fragment objects: keep the prefix, replace everything from the change.
 		const split = 5;
-		const rewritten = msgs.map((m, i) =>
-			i === split ? ({ role: m.role, content: "[pruned]" } as unknown as Message) : m,
-		);
+		const rewritten = msgs.map((m, i) => (i === split ? msg(m.role, "[pruned]") : m));
 		mgr.syncMessages(rewritten);
 		entries = mgr.log.entries();
 		for (let i = 0; i < split; i++) expect(entries[i]).toBe(before[i]);
 		for (let i = split; i < rewritten.length; i++) expect(entries[i]).toBe(rewritten[i]);
 
-		// Revert: the original bytes return as fresh objects; the wire must show
-		// exactly those bytes again, in order.
+		// Revert: the original bytes return as fresh objects and must reach the wire, in order.
 		const reverted = structuredClone(rewritten);
-		reverted[split] = { role: "assistant", content: "a2" } as unknown as Message;
+		reverted[split] = msg("assistant", "a2");
 		mgr.syncMessages(reverted);
-		expect([...mgr.log.entries()]).toEqual(reverted);
-		const built = mgr.build(makeContext(), BUILD_OPTS);
-		expect(built.messages).toEqual(reverted);
+		expect(mgr.build(makeContext(), OPTS).messages).toEqual(reverted);
 	});
 
 	it("re-syncs an in-place rewritten message once invalidation bumps its version", () => {
-		const mgr = new AppendOnlyContextManager();
-		mgr.build(makeContext(), BUILD_OPTS);
-
+		const mgr = syncedManager();
 		const raw = { role: "assistant", content: [{ type: "text", text: "original" }] };
-		const msg = raw as unknown as Message;
-		mgr.syncMessages([msg]);
-		expect(mgr.log.entries()[0]).toBe(msg);
+		const message = raw as unknown as Message;
+		mgr.syncMessages([message]);
 
-		// Owner-side in-place rewrite under stable identity (prune/shake/
-		// strip-images seam): the log aliases the very object being mutated, so
-		// the memo must not keep serving pre-mutation bytes.
+		// Owner-side in-place rewrite under stable identity (prune/shake/strip-images seam):
+		// the log aliases the mutated object, so the memo must not keep serving pre-mutation bytes.
 		raw.content = [{ type: "text", text: "[redacted]" }];
-		invalidateMessageCache(msg);
-		mgr.syncMessages([msg]);
-		expect(mgr.log.entries()[0]).toBe(msg);
+		invalidateMessageCache(message);
+		mgr.syncMessages([message]);
+		expect(mgr.log.entries()[0]).toBe(message);
 
-		// A later replay restores the ORIGINAL bytes as a fresh object. The
-		// manager must diverge here and put the replayed bytes on the wire —
+		// A later replay restores the ORIGINAL bytes as a fresh object; it must reach the wire,
 		// not the stale aliased object whose digest matched the old bytes.
-		const reverted = {
-			role: "assistant",
-			content: [{ type: "text", text: "original" }],
-		} as unknown as Message;
+		const reverted = msg("assistant", [{ type: "text", text: "original" }]);
 		mgr.syncMessages([reverted]);
-		const built = mgr.build(makeContext(), BUILD_OPTS);
-		expect(built.messages[0]).toBe(reverted);
-		expect(built.messages[0]!.content).toEqual([{ type: "text", text: "original" }]);
+		expect(mgr.build(makeContext(), OPTS).messages[0]).toBe(reverted);
 	});
 
 	it("treats fresh-object clones with identical bytes as stable and still detects real rewrites", () => {
-		const mgr = new AppendOnlyContextManager();
-		mgr.build(makeContext(), BUILD_OPTS);
-
-		const originals = [
-			{ role: "user", content: "q1" },
-			{ role: "assistant", content: "a1" },
-		] as unknown as Message[];
+		const mgr = syncedManager();
+		const originals = [msg("user", "q1"), msg("assistant", "a1")];
 		mgr.syncMessages(originals);
 
-		// Every call can re-normalize history into fresh objects (cerebras
-		// thinking-strip, transformContext re-render); identical bytes must keep
-		// the on-the-wire prefix objects stable.
-		const clones = structuredClone(originals);
-		mgr.syncMessages(clones);
-		let entries = mgr.log.entries();
-		expect(entries[0]).toBe(originals[0]);
-		expect(entries[1]).toBe(originals[1]);
+		// History can be re-normalized into fresh objects every call (cerebras thinking-strip,
+		// transformContext re-render); identical bytes keep the wire prefix objects stable.
+		mgr.syncMessages(structuredClone(originals));
+		expect(mgr.log.entries()).toEqual(originals);
+		expect(mgr.log.entries()[1]).toBe(originals[1]);
 
-		// A real byte rewrite reaches sync as fresh fragment objects (owner
-		// invalidation recomputes the cached conversion) and must still diverge
-		// at exactly the changed message.
 		const rewritten = structuredClone(originals);
-		rewritten[1].content = "[pruned]";
+		rewritten[1]!.content = "[pruned]";
 		mgr.syncMessages(rewritten);
-		entries = mgr.log.entries();
-		expect(entries[0]).toBe(originals[0]);
-		expect(entries[1]).toBe(rewritten[1]);
+		expect(mgr.log.entries()[0]).toBe(originals[0]);
+		expect(mgr.log.entries()[1]).toBe(rewritten[1]);
+	});
+
+	it("rebuilds the log when tool_calls is mutated in place", () => {
+		const mgr = syncedManager();
+		const call = { id: "c1", type: "function", function: { name: "read", arguments: '{"path":"/a"}' } };
+		const msgs = [msg("user", "q"), msg("assistant", null, { tool_calls: [call] })];
+		mgr.syncMessages(msgs);
+
+		// role+content unchanged: only a full digest catches this.
+		call.function.arguments = '{"path":"/b"}';
+		mgr.syncMessages(msgs);
+		expect(mgr.log.length).toBe(2);
+		const rebuilt = mgr.log.toMessages()[1] as unknown as { tool_calls: (typeof call)[] };
+		expect(rebuilt.tool_calls[0]!.function.arguments).toBe('{"path":"/b"}');
 	});
 });
 
-// ---------------------------------------------------------------------------
-// Intent injection
-// ---------------------------------------------------------------------------
+describe("tool schema and example injection through build()", () => {
+	type Params = { properties?: Record<string, unknown>; required?: string[] };
+	const pathParams = { type: "object", properties: { path: { type: "string" } }, required: ["path"] };
+	const buildTool = (tool: AgentTool, intentTracing: boolean) =>
+		new AppendOnlyContextManager().build(makeContext({ tools: [tool] }), { intentTracing }).tools![0]!;
 
-describe("intent injection through build()", () => {
-	it("injects required `i` into tool schemas when intentTracing is true", () => {
-		const mgr = new AppendOnlyContextManager();
-		const tool = makeTool("read", "Read", {
-			type: "object",
-			properties: { path: { type: "string" } },
-			required: ["path"],
-		});
-		const ctx = makeContext({ tools: [tool] });
+	it("injects a required `i` only when intentTracing is true", () => {
+		const traced = buildTool(makeTool("read", "Read", pathParams), true).parameters as Params;
+		expect(traced.properties?.[INTENT_FIELD]).toBeDefined();
+		expect(traced.required).toContain(INTENT_FIELD);
 
-		const result = mgr.build(ctx, { intentTracing: true });
-		const params = result.tools?.[0]?.parameters as { properties?: Record<string, unknown>; required?: string[] };
-		expect(params?.properties).toBeDefined();
-		expect(params!.properties![INTENT_FIELD]).toBeDefined();
-		expect(params!.required).toContain(INTENT_FIELD);
+		const plain = buildTool(makeTool("read", "Read", pathParams), false).parameters as Params;
+		expect(plain.properties?.[INTENT_FIELD]).toBeUndefined();
+		expect(plain.required ?? []).not.toContain(INTENT_FIELD);
 	});
 
 	it("materializes ArkType params and keeps `i` first in authored order", () => {
-		const mgr = new AppendOnlyContextManager();
-		const tool = makeTool("write", "Write", type({ path: "string", content: "string" }));
-		const ctx = makeContext({ tools: [tool] });
-
-		const result = mgr.build(ctx, { intentTracing: true });
-		const params = result.tools?.[0]?.parameters as { properties?: Record<string, unknown>; required?: string[] };
-		// `i` must lead; authored order (path before content) is preserved rather
-		// than ArkType's alphabetized-by-hash order (content, path).
+		const params = buildTool(makeTool("write", "Write", type({ path: "string", content: "string" })), true)
+			.parameters as Params;
+		// Authored order (path before content), not ArkType's alphabetized order.
 		expect(Object.keys(params.properties ?? {})).toEqual([INTENT_FIELD, "path", "content"]);
 		expect(params.required).toContain(INTENT_FIELD);
 	});
 
-	it("omits `i` when intentTracing is false", () => {
-		const mgr = new AppendOnlyContextManager();
-		const tool = makeTool("read", "Read", {
-			type: "object",
-			properties: { path: { type: "string" } },
-			required: ["path"],
-		});
-		const ctx = makeContext({ tools: [tool] });
-
-		const result = mgr.build(ctx, { intentTracing: false });
-		const params = result.tools?.[0]?.parameters as { properties?: Record<string, unknown>; required?: string[] };
-		expect(params?.properties?.[INTENT_FIELD]).toBeUndefined();
-		expect(params?.required ?? []).not.toContain(INTENT_FIELD);
-	});
-
-	it("intentTracing flip invalidates the fingerprint cache", () => {
-		const mgr = new AppendOnlyContextManager();
-		const ctx = makeContext({ tools: [makeTool("read")] });
-
-		mgr.build(ctx, { intentTracing: false });
-		const fpNoIntent = mgr.prefix.fingerprint;
-
-		mgr.build(ctx, { intentTracing: true });
-		const fpWithIntent = mgr.prefix.fingerprint;
-
-		expect(fpNoIntent).not.toBe(fpWithIntent);
-	});
-});
-
-describe("tool examples injection through build()", () => {
 	const findExamples: readonly ToolExample[] = [{ caption: "Find files", call: { paths: ["src/**/*.ts"] } }];
-	const findParams = {
-		type: "object",
-		properties: { paths: { type: "array", items: { type: "string" } } },
-	};
+	const findTool = () =>
+		makeTool(
+			"find",
+			"Find files.",
+			{ type: "object", properties: { paths: { type: "array", items: { type: "string" } } } },
+			findExamples,
+		);
 
-	it("always injects Python-syntax examples", () => {
-		const mgr = new AppendOnlyContextManager();
-		const tool = makeTool("find", "Find files.", findParams, findExamples);
-		const ctx = makeContext({ tools: [tool] });
-
-		const result = mgr.build(ctx, { intentTracing: false });
-		const desc = result.tools?.[0]?.description ?? "";
+	it("injects Python-syntax examples, with the `i` placeholder under intentTracing", () => {
+		const desc = buildTool(findTool(), false).description;
 		expect(desc).toContain("<examples>");
 		expect(desc).toContain("# Find files");
 		expect(desc).toContain('find(paths=["src/**/*.ts"])');
+		expect(buildTool(findTool(), true).description).toContain(`${INTENT_FIELD}="…"`);
 	});
 
-	it("injects the `i` placeholder into examples when intentTracing is on", () => {
+	it("intentTracing and examples presence flips change the fingerprint", () => {
 		const mgr = new AppendOnlyContextManager();
-		const tool = makeTool("find", "Find files.", findParams, findExamples);
-		const ctx = makeContext({ tools: [tool] });
-
-		const result = mgr.build(ctx, { intentTracing: true });
-		const desc = result.tools?.[0]?.description ?? "";
-		expect(desc).toContain(`${INTENT_FIELD}="…"`);
-	});
-
-	it("examples presence flip invalidates the fingerprint cache", () => {
-		const mgr = new AppendOnlyContextManager();
-		const ctx1 = makeContext({ tools: [makeTool("find", "Find files.", undefined, undefined)] });
-		const ctx2 = makeContext({ tools: [makeTool("find", "Find files.", undefined, findExamples)] });
-
-		mgr.build(ctx1, { intentTracing: false });
-		const fpNoExamples = mgr.prefix.fingerprint;
-
-		mgr.invalidate();
-		mgr.build(ctx2, { intentTracing: false });
-		const fpWithExamples = mgr.prefix.fingerprint;
-
-		expect(fpNoExamples).not.toBe(fpWithExamples);
-	});
-});
-
-// ---------------------------------------------------------------------------
-// Tool-call mutation detection
-// ---------------------------------------------------------------------------
-
-describe("syncMessages detects tool_calls mutation", () => {
-	it("rebuilds the log when tool_calls is mutated in place", () => {
-		const mgr = new AppendOnlyContextManager();
-		mgr.build(makeContext(), BUILD_OPTS);
-
-		const assistant: Record<string, unknown> = {
-			role: "assistant",
-			content: null,
-			tool_calls: [{ id: "c1", type: "function", function: { name: "read", arguments: '{"path":"/a"}' } }],
-		};
-		const msgs = [{ role: "user", content: "q" }, assistant] as unknown as Message[];
-		mgr.syncMessages(msgs);
-		expect(mgr.log.length).toBe(2);
-
-		// Mutate tool_calls in place — role+content unchanged, so the old
-		// (role+content-only) digest would miss this. The full digest must catch it.
-		const tcs = assistant.tool_calls as Array<{ function: { arguments: string } }>;
-		tcs[0].function.arguments = '{"path":"/b"}';
-		mgr.syncMessages(msgs);
-
-		// Log was rebuilt → length resets to the new normalized message list length.
-		expect(mgr.log.length).toBe(2);
-		const rebuilt = mgr.log.toMessages()[1] as unknown as Record<string, unknown>;
-		const rebuiltTc = (rebuilt.tool_calls as Array<{ function: { arguments: string } }>)[0];
-		expect(rebuiltTc.function.arguments).toBe('{"path":"/b"}');
+		const fingerprints = new Set<string>();
+		for (const [tool, intentTracing] of [
+			[makeTool("find", "Find files."), false],
+			[makeTool("find", "Find files."), true],
+			[makeTool("find", "Find files.", undefined, findExamples), true],
+		] as const) {
+			mgr.invalidate();
+			mgr.build(makeContext({ tools: [tool] }), { intentTracing });
+			fingerprints.add(mgr.prefix.fingerprint);
+		}
+		expect(fingerprints.size).toBe(3);
 	});
 });
