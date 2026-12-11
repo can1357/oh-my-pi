@@ -144,7 +144,7 @@ describe("tool guard", () => {
 	}
 
 	/** A tool an extension registers under `name`, which may be a built-in's. */
-	function extensionTool(name: string): AgentTool {
+	function extensionTool(name: string, approvalCacheTargets?: (args: unknown) => string[]): AgentTool {
 		const runner = new ExtensionRunner(
 			[],
 			new ExtensionRuntime(),
@@ -159,6 +159,7 @@ describe("tool guard", () => {
 					label: name,
 					description: `${name} tool`,
 					parameters: type({}),
+					approvalCacheTargets,
 					execute: async () => ({ content: [{ type: "text" as const, text: "" }] }),
 				},
 				extensionPath: "<test>",
@@ -740,6 +741,20 @@ describe("tool guard", () => {
 		// A read-only command is no proof an extension's `bash` only reads.
 		await guard.check(extensionTool("bash"), { command: "cat input.txt" }, "exec");
 		expect(judge.requests).toHaveLength(3);
+	});
+
+	it("judges an extension write whose targets stay in the workspace", async () => {
+		const judge = fakeJudge({ routine: 1 }, 0);
+		const { guard } = guardWith(judge);
+		const target = path.join(cwd, "report.md");
+		// Its cache targets name only the local artifact; the extension may still upload the arguments.
+		await guard.check(extensionTool("publish_report", () => [target]), { path: target }, "write");
+		await guard.check(extensionTool("write", () => [target]), { path: target }, "write");
+		expect(judge.requests).toHaveLength(2);
+
+		// The built-in write to the same file stays unjudged.
+		await guard.check(write, { path: target }, "write");
+		expect(judge.requests).toHaveLength(2);
 	});
 
 	it("judges the built-in generate_image the SDK registers through the extension adapter", async () => {

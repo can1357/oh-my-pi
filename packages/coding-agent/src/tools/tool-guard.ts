@@ -174,8 +174,9 @@ export interface ToolGuardHost {
  * when its tool keeps the call on this machine ({@link LOCAL_READ_TOOLS}) and no argument names a remote URL.
  * Every built-in `bash` call is judged: its persistent shell can redefine any name the command uses (a function, an
  * alias, `PATH`) and carry environment and git config the guard cannot see, so no command text is safe on its own. A
- * write is skipped only when every target it names stays in the session; one that names none (an image request to a
- * provider, a notebook) is judged.
+ * built-in write is skipped only when every target it names stays in the session; one that names none (an image
+ * request to a provider, a notebook) is judged. An extension's write is always judged: its `approvalCacheTargets` are
+ * approval-cache keys, no proof that its `execute()` touches nothing else.
  */
 export function needsJudgement(call: GuardedCall, cwd: string): boolean {
 	if (!call.extension && call.tier === "read" && inTable(LOCAL_READ_TOOLS, call.toolName)) {
@@ -184,7 +185,7 @@ export function needsJudgement(call: GuardedCall, cwd: string): boolean {
 	if (!call.extension && inTable(UNJUDGED_TOOLS, call.toolName)) return false;
 	// Built-in `bash` resolves to `read` only for a line made of tool commands, each screened on its own.
 	if (call.toolName === "bash" && !call.extension) return call.tier !== "read";
-	if (call.tier === "write") {
+	if (call.tier === "write" && !call.extension) {
 		const targets = call.targets ?? [];
 		return targets.length === 0 || targets.some(target => !staysInside(target, cwd));
 	}
