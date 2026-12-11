@@ -1,0 +1,486 @@
+---
+group: Build & integrate
+slug: extension-authoring
+title: Authoring extensions
+lede: Write a TypeScript extension that hooks into the session, adds tools and commands, draws its own UI, and ships as a plugin.
+---
+
+An extension is a TypeScript or JavaScript module that runs inside omp. One module can react to session events (hooks), add tools the model can call, add slash commands, and draw custom UI.
+
+Write an extension when configuration is not enough. For reusable instructions, write a [skill](/docs/skills). To expose an existing service, connect an [MCP server](/docs/mcp). An extension is for behavior: blocking a command, adding a tool that needs your code, or changing what the session does at a given moment.
+
+## Write your first extension
+
+Save this as `~/.omp/agent/extensions/hello.ts`:
+
+```ts
+import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
+
+export default function (pi: ExtensionAPI) {
+	const z = pi.zod;
+
+	// Hook: block a dangerous shell command before it runs.
+	pi.on("tool_call", async event => {
+		const command = event.input.command;
+		if (event.toolName === "bash" && typeof command === "string" && command.includes("rm -rf")) {
+			return { block: true, reason: "Blocked by extension policy" };
+		}
+	});
+
+	// Tool: the model can call this.
+	pi.registerTool({
+		name: "word_count",
+		label: "Word Count",
+		description: "Count the words in a string",
+		parameters: z.object({ text: z.string().describe("Text to count") }),
+		async execute(_toolCallId, params) {
+			const count = params.text.split(/\s+/).filter(Boolean).length;
+			return { content: [{ type: "text", text: String(count) }], details: { count } };
+		},
+	});
+
+	// Command: you can type /hello.
+	pi.registerCommand("hello", {
+		description: "Show a greeting",
+		handler: async (args, ctx) => {
+			ctx.ui.notify(`Hello, ${args.trim() || "world"}!`, "info");
+		},
+	});
+}
+```
+
+Restart omp. Type `/hello`, then ask omp to count the words in a sentence.
+
+The module's default export is a factory. omp calls it once with the extension API, here named `pi`. The factory can be `async`. Register everything in the factory, and do the work later, inside handlers.
+
+`@oh-my-pi/pi-coding-agent` resolves to the copy of omp that is running. You do not install it.
+
+## Where omp loads extensions from
+
+| Source | Location |
+|---|---|
+| Your user folder | `~/.omp/agent/extensions/` |
+| The project | `.omp/extensions/` in the directory you start omp from |
+| A setting | The `extensions` list in `config.yml`: files or package folders |
+| The command line | `omp --extension ./my-ext.ts` or `-e ./my-ext.ts`, repeatable |
+| Installed plugins | The entries a plugin declares in its `package.json` |
+
+In an extensions folder, omp loads each `.ts` or `.js` file and each subfolder with an `index.ts`, an `index.js`, or a `package.json` manifest.
+
+While you develop, load one file and nothing else:
+
+```sh
+omp --no-extensions -e ./my-ext.ts
+```
+
+`--no-extensions` skips every discovered extension but still loads the paths you pass. To turn one extension off without deleting it, add it to `disabledExtensions` or switch it off in `/extensions`:
+
+```yaml
+disabledExtensions:
+  - extension-module:hello
+```
+
+The name after the colon is the file name without its extension, or the folder name for an `index.ts`.
+
+Restart omp to pick up changes to extension code.
+
+## React to events
+
+`pi.on(event, handler)` registers a hook. The handler receives the event and a context object, `ctx`. Some events let the handler change what happens by returning a value.
+
+| Event | When it runs | A handler can return |
+|---|---|---|
+| `session_start` | A session opens. | Nothing. |
+| `input` | You submit a prompt, before commands and templates expand. | `{ text }` or `{ images }` to rewrite it, `{ handled: true }` to consume it. |
+| `before_agent_start` | Before the model sees a prompt. | `{ systemPrompt }` to replace the system prompt, `{ message }` to add a message. |
+| `context` | Before each request. | `{ messages }` to change what the model sees. Saved history is untouched. |
+| `tool_call` | Before a tool runs. | `{ block: true, reason }`, a revised `{ input }`, or `{ additionalContext }`. |
+| `tool_result` | After a tool runs. | Replacement `content`, `details`, or `isError`, or `{ additionalContext }`. |
+| `assistant_message` | An assistant message is final. | `{ content }` with edited text blocks. |
+| `turn_start`, `turn_end` | Around each model turn. | Nothing. |
+| `agent_start`, `agent_end` | Around a whole run. | Nothing. |
+| `session_stop` | The main session is about to finish its run. | `{ continue: true, additionalContext }` or `{ decision: "block", reason }` to keep it working. |
+| `session_before_compact` | Before compaction. | `{ cancel: true }` or your own `compaction` result. |
+| `session_before_switch`, `session_before_branch`, `session_before_tree` | Before a session change. | `{ cancel: true }`. |
+| `session_before_shutdown` | You try to quit. | `{ cancel: true }` to stay open. |
+| `before_subagent_spawn` | Before a subagent starts. | `{ model }` to reroute it, `{ block: true, reason }` to refuse. |
+| `session_shutdown` | The session closes. | Nothing. Clean up here. |
+
+There are more events for retries, compaction, plan review, mode changes, MCP notifications, and user `!` commands. The `ExtensionEvent` type lists them all.
+
+### Rewrite a tool result
+
+`tool_result` handlers run in load order, and each sees the changes made by the one before it:
+
+```ts
+pi.on("tool_result", async event => {
+	if (event.toolName !== "bash" || event.isError) return;
+	const content = event.content.map(part =>
+		part.type === "text" ? { ...part, text: part.text.replaceAll(process.env.HOME ?? "", "~") } : part,
+	);
+	return { content };
+});
+```
+
+### Add standing instructions
+
+```ts
+pi.on("before_agent_start", async event => {
+	if (event.reason !== "prompt") return;
+	return { systemPrompt: [...event.systemPrompt, "Always run the linter before you finish."] };
+});
+```
+
+### Rules for handlers
+
+- A `tool_call` handler that throws or times out blocks the tool. The limit is `extensionHandlers.toolCallTimeoutMs`, 30 seconds by default.
+- Other handlers get 30 seconds. `session_shutdown` handlers get 2 seconds.
+- Time the user spends in a dialog you opened does not count.
+- A handler can run more than once for the same prompt. Do not assume side effects happen exactly once.
+- Extensions also load inside subagents. Check `ctx.agent.kind === "sub"` to act only in subagents, or `"main"` to skip them.
+
+## Add a tool
+
+`pi.registerTool` adds a tool the model can call.
+
+```ts
+pi.registerTool({
+	name: "repo_stats",
+	label: "Repo Stats",
+	description: "Count tracked files that match a glob",
+	approval: "read",
+	parameters: pi.zod.object({
+		glob: pi.zod.string().optional().describe("Glob, default **/*.ts"),
+	}),
+	async execute(_toolCallId, params, signal, onUpdate, ctx) {
+		onUpdate?.({ content: [{ type: "text", text: "Scanning..." }], details: { count: 0 } });
+		const result = await pi.exec("git", ["ls-files", params.glob ?? "**/*.ts"], { signal, cwd: ctx.cwd });
+		if (result.code !== 0) throw new Error(result.stderr || "git ls-files failed");
+		const count = result.stdout.split("\n").filter(Boolean).length;
+		return { content: [{ type: "text", text: `Found ${count} files` }], details: { count } };
+	},
+});
+```
+
+| Field | Default | What it does |
+|---|---|---|
+| `name` | required | The name the model calls. Use `snake_case`. It must be unique. |
+| `label` | required | The name shown in the UI. |
+| `description` | required | Tells the model when to use the tool. |
+| `parameters` | required | The input schema. Build it with `pi.zod`. |
+| `execute` | required | Runs the tool. Arguments: `toolCallId`, `params`, `signal`, `onUpdate`, `ctx`. |
+| `approval` | `exec` | The [approval](/docs/approvals) tier: `read`, `write`, or `exec`. |
+| `loadMode` | `discoverable` | `essential` keeps the tool in the model's top-level tool list. |
+| `hidden` | `false` | Leave the tool out unless it is named in `--tools` or a subagent's `tools`. |
+| `defaultInactive` | `false` | Register the tool but leave it off until you call `pi.setActiveTools()`. |
+| `renderCall`, `renderResult` | none | Draw the call and the result. See [Draw custom UI](#draw-custom-ui). |
+
+Rules for `execute`:
+
+- Return `{ content, details }`. `content` goes to the model. `details` is structured data for your renderer and for rebuilding state.
+- Throw to report failure. omp turns the error into a failed tool result.
+- Call `onUpdate` to stream partial results.
+- Pass `signal` to anything long-running so `Esc` cancels it.
+- Call `ctx.addAdditionalContext?.("...")` to give the model an instruction alongside the result.
+
+To wrap a built-in tool, register a tool with the same name and call the original through `ctx.invokeTool`.
+
+## Add a command
+
+```ts
+pi.registerCommand("checkpoint", {
+	description: "Start a fresh session after the current run",
+	handler: async (args, ctx) => {
+		await ctx.waitForIdle();
+		if (await ctx.ui.confirm("New session?", "The current one stays in history.")) {
+			await ctx.newSession();
+		}
+	},
+});
+```
+
+`args` is everything typed after the command name. Command handlers get extra session controls on `ctx`: `waitForIdle()`, `newSession()`, `switchSession()`, `branch()`, `navigateTree()`, and `reload()`.
+
+A command whose name matches a built-in command is skipped.
+
+You can also register a keyboard shortcut and a command-line flag:
+
+```ts
+pi.registerShortcut("ctrl+alt+h", {
+	description: "Say hello",
+	handler: ctx => ctx.ui.notify("Hello", "info"),
+});
+
+pi.registerFlag("strict", { description: "Enable strict policy", type: "boolean", default: false });
+// later, in a handler: pi.getFlag("strict")
+```
+
+omp keeps some chords for itself, such as `ctrl+c`, `escape`, and `enter`. A shortcut on a reserved chord is never bound. Call `pi.getShortcutConflict(chord)` from a handler to check.
+
+## Talk to the user
+
+`ctx.ui` works in every handler:
+
+| Method | What it does |
+|---|---|
+| `notify(message, type)` | Show a notice. `type` is `info`, `warning`, or `error`. |
+| `confirm(title, message)` | Ask yes or no. Resolves to a boolean. |
+| `select(title, options)` | Pick one option. Resolves to its label, or `undefined`. |
+| `input(title, placeholder)` | Ask for one line of text. |
+| `editor(...)` | Ask for longer text. |
+| `setStatus(key, text)` | Show a short status in the status line. Pass `undefined` to clear it. |
+| `setWidget(key, content, options)` | Show lines above or below the prompt. |
+| `setEditorText(text)` | Put text in the prompt. |
+| `custom(factory, options)` | Show your own view with keyboard focus until it calls `done`. |
+
+Not every mode has a screen. `ctx.mode` is `tui`, `rpc`, `json`, or `print`. When `ctx.hasUI` is `false`, dialogs return defaults and the rest do nothing. In RPC mode, dialogs are forwarded to the client and `custom` is unavailable. Guard anything that needs a terminal:
+
+```ts
+if (ctx.mode !== "tui") return;
+```
+
+## Send messages and keep state
+
+Call these from handlers, not from the factory. They throw while extensions are still loading.
+
+| Call | What it does |
+|---|---|
+| `pi.sendUserMessage(text, { deliverAs })` | Submit a prompt as if the user typed it. |
+| `pi.sendMessage(message, options)` | Add a custom message. `{ triggerTurn: true }` starts a turn when omp is idle. |
+| `pi.appendEntry(customType, data)` | Save data in the session that the model never sees. |
+| `pi.exec(command, args, options)` | Run a program. Resolves to `stdout`, `stderr`, `code`, and `killed`. |
+| `pi.setActiveTools(names)` | Change which tools are on. |
+| `pi.setModel(...)`, `pi.setThinkingLevel(...)` | Change the model or thinking level. |
+
+`deliverAs` controls timing while a turn is running: `steer` delivers into the current run, `followUp` waits for it to finish, and `nextTurn` waits for the next turn.
+
+To keep state across restarts, save it with `appendEntry` and rebuild it when the session starts or changes branch:
+
+```ts
+const KEY = "com.example.hello.state";
+
+pi.on("session_start", async (_event, ctx) => {
+	let latest: unknown;
+	for (const entry of ctx.sessionManager.getBranch()) {
+		if (entry.type === "custom" && entry.customType === KEY) latest = entry.data;
+	}
+	// restore from `latest`
+});
+```
+
+Use a name qualified by your package for `customType`. Module-level variables are shared with subagent sessions, so keep per-session state inside the factory.
+
+For background work, use `ctx.setInterval` and `ctx.setTimeout`. They catch errors and stop when the session closes. An error thrown from a plain `setInterval` callback crashes the session.
+
+## Draw custom UI
+
+Renderers decide how your tool calls, tool results, and custom messages look. A renderer returns one of three things:
+
+| Return value | What omp draws |
+|---|---|
+| Nodes | UI elements from `@oh-my-pi/pi-tui`, written as JSX. They draw in any terminal and natively in [Tern](/docs/tern). |
+| A rows object, `{ render(width): string[] }` | The strings you return, one per row. Rows wider than `width` are cut. |
+| `undefined` | Nothing, or omp's default where one exists. |
+
+A renderer that throws is reported, and omp falls back to its generic card.
+
+A rows object needs no imports:
+
+```ts
+pi.registerTool({
+	// name, label, description, parameters, execute as above
+	renderResult: (result, { expanded }, theme) => ({
+		render: width => {
+			const lines = result.content.map(part => (part.type === "text" ? part.text : ""));
+			return expanded ? lines : [theme.fg("muted", `${lines.length} lines`)];
+		},
+	}),
+});
+```
+
+For nodes, put the renderer in a `.tsx` file that starts with the JSX pragma, and import it from your extension:
+
+```tsx
+/** @jsxImportSource @oh-my-pi/pi-tui */
+import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
+
+export function registerSearch(pi: ExtensionAPI) {
+	pi.registerTool({
+		name: "search_notes",
+		label: "Search Notes",
+		description: "Search project notes",
+		parameters: pi.zod.object({ query: pi.zod.string() }),
+		async execute(_id, params) {
+			return { content: [{ type: "text", text: `No notes match ${params.query}` }], details: {} };
+		},
+		renderCall: args => <text spans={[{ t: "search ", s: "toolTitle strong" }, { t: args.query }]} />,
+		renderResult: (result, { expanded }) => (
+			<md text={expanded ? result.content.map(part => ("text" in part ? part.text : "")).join("\n") : "done"} />
+		),
+	});
+}
+```
+
+Lowercase tags are node kinds, such as `col`, `row`, `text`, `md`, `code`, `card`, and `spinner`. A `text` node takes `spans`: pieces of text with theme style tokens. Nodes repaint when a `signal` they read changes.
+
+Every renderer receives the active theme: `theme.fg(color, text)`, `theme.bg(color, text)`, `theme.style(tokens, text)`, `theme.symbols`, and `bold`, `italic`, `underline`, `strikethrough`, and `inverse`. Use theme colors, not fixed ones, so your UI follows the user's [theme](/docs/themes).
+
+Other places you can draw:
+
+| API | Draws |
+|---|---|
+| `pi.registerMessageRenderer(customType, renderer)` | Messages you sent with `pi.sendMessage`. |
+| `ctx.ui.setWidget(key, factory)` | A widget above or below the prompt. |
+| `ctx.ui.custom(factory, options)` | A focused view. `{ overlay: true }` draws over the transcript, `{ fullscreen: true }` takes the screen. |
+| `ctx.ui.composer` | Hooks on the prompt: `addKeyHandler`, `addDecorator`, `setSubmitTransform`, `setShape`. |
+| `pi.registerComposerShape(shape)` | A new layout under **Composer Shape** in `/settings`. |
+| `pi.registerAssistantThinkingRenderer(renderer)` | Extra UI under each thinking block. |
+| `pi.registerAssistantTextRenderer(renderer)` | A display-only rewrite of assistant text. The user must turn on `extensionRenderers.assistantText`. |
+| `pi.registerTranscriptPresenter(presenter)` | Show a transcript block as `full`, `compact`, or `hidden`. The user must turn on `extensionRenderers.transcriptPresenters`. |
+
+### Migrate an older extension
+
+omp replaced its component-based UI library with the node-based `@oh-my-pi/pi-tui`. An extension that imports `@mariozechner/pi-tui`, `@earendil-works/pi-tui`, or a removed part of the old API does not load. The error names the import.
+
+| Before | Now |
+|---|---|
+| `Text`, `Container`, `Box`, `Spacer`, `Markdown` components | JSX nodes such as `<text>`, `<col>`, `<row>`, `<md>`, or a rows object. |
+| A `Component` class with `render(width)` and `handleInput(data)` | Keep it as a rows object. Remove `implements Component` and the import. |
+| `tui.requestRender()` | `ui.requestRender()` for rows objects. Nodes repaint from signals. |
+| `tui.terminal.columns` and `rows` | `ui.size()` |
+| `tui.stop()` and `tui.start()` around an external program | `await ui.suspend(() => run())` |
+| `ctx.ui.custom(..., { overlayOptions })` | `{ overlay: true }` and `{ fullscreen: true }`. Positioning options are gone. |
+| `ctx.ui.setEditorComponent(factory)` | The `ctx.ui.composer` hooks. |
+| `describeCall`, `describeResult` on a tool | Return nodes from `renderCall` and `renderResult`. |
+| `matchesKey(data, "ctrl+c")` | Compare key IDs: `key.id === "ctrl+c"`. |
+| `truncateToWidth`, `wrapTextWithAnsi` | `truncate` and `wrap` from `@oh-my-pi/pi-tui/text/width`. |
+| A global `theme` import | The `theme` argument, or `ctx.ui.theme`. |
+
+## Standalone hook and tool files
+
+Two older layouts still load. Use them for a single small file, and use an extension for anything larger.
+
+**Hook files.** Put a module in `.omp/hooks/pre/` or `.omp/hooks/post/` in the project, or `~/.omp/agent/hooks/pre/` or `post/` for every project. It is loaded as an extension and receives the same API. A file placed directly in `hooks/` is not found. The folder name does not register anything, so the module still calls `pi.on(...)`.
+
+**Tool files.** Put a module in `.omp/tools/` or `~/.omp/agent/tools/`. It exports a factory that returns one tool or an array of tools:
+
+```ts
+import type { CustomToolFactory } from "@oh-my-pi/pi-coding-agent";
+
+const factory: CustomToolFactory = pi => ({
+	name: "today",
+	label: "Today",
+	description: "Return today's date",
+	parameters: pi.zod.object({}),
+	async execute(_toolCallId, _params, _onUpdate, _ctx, _signal) {
+		return { content: [{ type: "text", text: new Date().toDateString() }], details: {} };
+	},
+});
+
+export default factory;
+```
+
+> **Warning:** The argument order differs. A tool file's `execute` takes `(toolCallId, params, onUpdate, ctx, signal)`. A tool registered with `pi.registerTool` takes `(toolCallId, params, signal, onUpdate, ctx)`.
+
+## Package an extension as a plugin
+
+A plugin is a folder with a `package.json` that names its extension entry points:
+
+```json
+{
+  "name": "my-omp-plugin",
+  "version": "1.0.0",
+  "omp": {
+    "extensions": ["./src/main.ts"]
+  }
+}
+```
+
+The same folder can ship other content next to the code. omp picks up `skills/`, `commands/`, `agents/`, `rules/`, `prompts/`, `tools/`, `hooks/pre/` and `hooks/post/`, and a `.mcp.json` with MCP servers.
+
+Test the package the way a user would install it:
+
+```sh
+omp plugin link ./my-omp-plugin
+omp plugin list
+```
+
+`link` installs the folder as a symlink, so your edits are live on the next restart.
+
+## Publish it
+
+| Channel | What users run |
+|---|---|
+| npm | `omp plugin install my-omp-plugin` |
+| A Git repository | `omp plugin install github:you/my-omp-plugin` |
+| A marketplace | `/marketplace add you/my-marketplace`, then `/marketplace install my-omp-plugin@my-marketplace` |
+
+A marketplace is a Git repository with a catalog file and, usually, the plugins themselves:
+
+```text
+my-marketplace/
+  .omp-plugin/
+    marketplace.json
+  plugins/
+    my-omp-plugin/
+      package.json
+      src/main.ts
+```
+
+```json
+{
+  "name": "my-marketplace",
+  "owner": { "name": "Your Name" },
+  "plugins": [
+    {
+      "name": "my-omp-plugin",
+      "description": "What this plugin adds",
+      "version": "1.0.0",
+      "source": "./plugins/my-omp-plugin"
+    }
+  ]
+}
+```
+
+- `name`, `owner.name`, and `plugins` are required. Each plugin needs `name` and `source`.
+- Names use letters, digits, `-`, and `.`, start and end with a letter or digit, and are at most 64 characters.
+- A `source` string starts with `./` and stays inside the repository.
+- To point at another repository, use an object: `{ "source": "github", "repo": "org/repo", "ref": "v1.0.0", "sha": "..." }`. `url` and `git-subdir` sources work the same way. Pin `sha` so installs are reproducible.
+- Set `version`. `/marketplace upgrade` compares it to decide whether a plugin is outdated.
+- To serve Claude Code users from the same repository, put the catalog at `.claude-plugin/marketplace.json`. omp reads it when `.omp-plugin/marketplace.json` is absent.
+
+Test the catalog locally before you push:
+
+```text
+/marketplace add ./my-marketplace
+/marketplace discover my-marketplace
+/marketplace install --scope project my-omp-plugin@my-marketplace
+```
+
+Then push the repository and share its `owner/repo` name.
+
+## Limits
+
+- Extensions run in the omp process with your permissions. There is no sandbox.
+- `omp --no-tools` does not load extensions at all, and it cannot be combined with `-e`.
+- `ctx.ui.setHeader` and `ctx.ui.setFooter` do nothing in the terminal UI.
+
+## Troubleshooting
+
+| Symptom | Fix |
+|---|---|
+| The extension does not load | Read the log in `~/.omp/logs/`. Failed loads are recorded with the path and the error. |
+| The error says an import of `pi-tui` is no longer provided | Port the UI code. See [Migrate an older extension](#migrate-an-older-extension). |
+| **ExtensionRuntimeNotInitializedError** | You called an action such as `pi.sendMessage()` in the factory. Move it into a handler. |
+| A command does not appear | Its name matches a built-in command. Rename it. |
+| A shortcut does nothing | The chord is reserved or taken. Check it with `pi.getShortcutConflict(chord)`. |
+| Every tool call is blocked | A `tool_call` handler throws or times out. Check the log. |
+| It works in the terminal but not in `omp -p` or RPC | Check `ctx.hasUI` and `ctx.mode` before you use dialogs or custom views. |
+| A hook file placed in `hooks/` never runs | Move the file into `hooks/pre/` or `hooks/post/`. |
+
+## Related
+
+- [Ways to extend omp](/docs/extend): check that an extension is the right tool.
+- [Plugins & marketplaces](/docs/plugins): how users install what you publish.
+- [SDK](/docs/sdk): embed omp in your own program instead of extending it.
+- [Tool approvals](/docs/approvals): how the `approval` tier of your tool is enforced.

@@ -6,6 +6,12 @@
 
 - Kept GPT 5.6 Luna, Sol, Terra and Cyber, and GPT 6 Astra, as separate rows in the stats judge panel, and labelled Gemini 4 Argon as `argon 4` ([#16849](https://github.com/can1357/oh-my-pi/issues/16849), [#21391](https://github.com/can1357/oh-my-pi/pull/21391) by [@JamieJ5926](https://github.com/JamieJ5926)).
 
+## [19.4.10] - 2026-12-09
+
+### Fixed
+
+- Fixed an issue where local artifact checkouts with many symlinks or symlink loops could cause `omp stats` to use excessive resources or omit project usage during full syncs and live updates ([#22304](https://github.com/can1357/oh-my-pi/pull/22304) by [@koeria](https://github.com/koeria)).
+
 ## [19.4.1] - 2026-12-01
 
 ### Fixed

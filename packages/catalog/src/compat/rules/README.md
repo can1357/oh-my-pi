@@ -258,6 +258,8 @@ One object axis carries a computed form: `long-context-cost` accepts either the 
 
 `prompt-cache-prewarm #true` marks a provider whose own endpoint accepts a `max_tokens: 0` pre-warm request: it reads the prompt, writes or refreshes the cache at its breakpoints, and returns usage with empty content and no output billed (Anthropic; rejected with streaming, budget thinking, forced `tool_choice`, and structured outputs). The coding agent's cache warmer reads it through `isPromptCachePrewarmSupported` and refreshes entries with it instead of a one-token replay, falling back to the replay for the rest of the session when the endpoint rejects it; a custom `baseUrl` reusing the provider id does not qualify. Unassigned means no pre-warm request.
 
+`remote-image-urls #false` marks a provider that rejects remote https image URLs and accepts only inline base64 data URLs. The coding agent's image broker reads it through `rejectsRemoteImageUrls` and never attaches mirror URLs for that provider. Unassigned means the API shape decides.
+
 `prompt-cache-persistent #true` marks a provider whose own endpoint keeps prompt-cache entries indefinitely (logged-in Codex accounts). The coding agent reads it through `isPromptCachePersistent` and skips idle compaction, which would only discard a prefix that stays warm; a custom `baseUrl` reusing the provider id does not qualify. Unassigned means entries expire.
 
 `shared-prompt-cache #true` marks a lane that rewards routing related requests under one shared prompt-cache key instead of each conversation's own identity. Missing or `#false` keeps per-conversation routing. Two consumers read it against the model each request actually sends (primary turns, handoff, side requests, and remote compaction under its `remoteCompaction.api`/`model` override):
@@ -271,7 +273,11 @@ Opted in: Muse Code `muse-spark-1.3`, `muse-spark-1.3-contributor`, and the four
 
 `image-max-edge` is the longest image edge, in pixels, a host passes to the model; it downscales larger images to fit first (Cursor: 1024 for Claude and GPT). Snapcompact reads it through `resolveImageMaxEdge` and renders frames no wider, so their glyphs reach the model at the size they were drawn; unassigned means the host keeps the image's size.
 
+`snapcompact-variant` and `snapcompact-frame-size` set the frames a reader's snapcompact archive is drawn in: the grid (one of the `SHAPE_VARIANTS` names in `@oh-my-pi/snapcompact`) and, for a resolution tier that reads larger frames at no extra cost, their edge in pixels. Snapcompact reads them through `resolveSnapcompactVariant` and `resolveSnapcompactFrameSize`. Lineage rules live in `classes/*.kdl`; [`providers/snapcompact-shape.kdl`](providers/snapcompact-shape.kdl) holds the residue. Unassigned: the wire API's grid at its own size; frames never exceed `image-max-edge`. A model's configured `snapcompactShape` replaces both, and an explicit `snapcompact.shape` setting replaces that.
+
 `snapcompact-image-reads #true` opts a reader in to getting a fresh `read` result as snapcompact frames when `snapcompact.toolResults` is on. Frames collapse whitespace, so snapcompact draws each row's leading indentation as a count bracket (`[»2]`, `[·4]`) and keeps the `[path#TAG]` header as text beside them. On 3–4 frame reads Opus 5.5 then made exact first edits from frames within one of text (38 vs 39 of 40), so Opus 5.5+ opts in ([`classes/anthropic.kdl`](classes/anthropic.kdl)); Sonnet 5.5 (37 vs 40) and Haiku 5.5 (35 vs 40) still miscounted deep tab indents. Unassigned: `read` results stay text; other tools' results are imaged either way.
+
+`snapcompact-text-archive #true` gives a reader its snapcompact archive's kept text in place of the frames, the view a reader without image input gets, and its own snapcompact compaction sizes the archive by that text. DeepSeek V4.1 Flash bills images by area and cannot read 8px glyphs, so no frame layout matched its text recall at fewer tokens; it opts in on every host, as does the V4.1 Flash DeepSeek's API serves under its V4.0 ids ([`classes/deepseek.kdl`](classes/deepseek.kdl)). Other images it is sent stay images. Unassigned: frames.
 
 The routed-subscription registry axes (`upstream-rotation`, `region-upstreams-global|us|eu`, `region-limits-eu`, `credit-rates`, `list-price-from`, `routing-family`, `policy-aliases`, `entitlement`, `default-reasoning-off`) describe a gateway whose proxy fans one model out to several upstreams. They are read through `src/compat/factory-droid.ts` by Factory Droid discovery and its request provider, not materialized by `buildModel`. A provider-wide `region-upstreams-*` rule is the upstream serving table and a model rule replaces it for that region. `list-price-from "<provider>" ["<id>"]` shows a bundled row's list price beside the subscription's own billing; unlike seed values it is resolved at runtime and degrades to the seed's zero cost when the row is gone. See [`providers/factory-droid.kdl`](providers/factory-droid.kdl), whose wire and billing pool per model are `api-routes` and `quota-tiers` rules in `runtime/behavior.kdl`.
 
@@ -401,7 +407,7 @@ auth "anthropic" {
         state "hex"                              // hex | uuid | none
         authorize-params { code "true" }         // standard=#false drops client_id/response_type/redirect_uri/scope/PKCE/state
         instructions "Complete login in your browser…"
-        callback port=54545 path="/callback" hostname="localhost" redirect-uri="…" redirect-uri-env="VAR" port-fallback=#true manual-only=#false native-scheme=#false
+        callback port=54545 path="/callback" hostname="localhost" redirect-uri="…" redirect-uri-env="VAR" port-fallback=#true fallback-port=54546 manual-only=#false native-scheme=#false   // fallback-port: a second registered port tried when `port` is busy
         token url="https://api.anthropic.com/v1/oauth/token" body="json" { params { state "{state}" } headers { X "y" } }
         credential {
             access "access_token"                // dot path; `claim="a|b"` reads JWT claims; `literal="…"` pins a value
@@ -438,7 +444,7 @@ auth "anthropic" {
     available #false
     show-in-login-list #false
     listed-from "2026-12-02T18:00:00Z"           // login pickers leave it out until this ISO UTC instant
-    disabled "Why it is paused, shown to users"  // turns the provider off: no login, no credential reaches it
+    disabled "Why it is paused, shown to users" from="2026-12-18T00:00:00Z" // turns the provider off: no login, no credential reaches it; from= optional
     login-warning "Account risk to accept"       // a new login asks the user to type "yes" first
     logo "acme"                                  // show another provider's brand logo (regional or alternate deployment)
     connected-name "Acme Pro plan"               // what linked-account surfaces call the provider; `name` stays the `/login` label
@@ -453,7 +459,7 @@ auth "anthropic" {
 
 `login-subscription #true` marks login-sourced API keys as subscription billing, leaving pasted and environment keys metered; absent or `#false` keeps all API keys metered.
 
-`disabled "<reason>"` turns a provider off without removing its code or anyone's stored credentials: it leaves the built-in login roster, `login` and token refresh refuse it, usage probes skip it, and no key source (runtime, `models.yml`, stored, broker, env) resolves for it, so nothing calls the provider; a request names the reason. An extension that registers its own OAuth login under the paused id takes the id back, since that is the end user's choice, as does listing the id in the coding agent's `auth.unpausedProviders` setting (`setUnpausedProviders` in `@oh-my-pi/pi-ai/oauth`). Delete the line to turn it back on for everyone — stored logins come back as they were.
+`disabled "<reason>"` turns a provider off without removing its code or anyone's stored credentials: it leaves the built-in login roster, `login` and token refresh refuse it, usage probes skip it, and no key source (runtime, `models.yml`, stored, broker, env) resolves for it, so nothing calls the provider; a request names the reason. An optional `from="<instant>"` (same ISO UTC form as `listed-from`) schedules the pause: the provider works as usual until that instant, then turns off in running sessions too — loaded credential pools refilter on their next read. Use it for announced shutdowns. An extension that registers its own OAuth login under the paused id takes the id back, since that is the end user's choice, as does listing the id in the coding agent's `auth.unpausedProviders` setting (`setUnpausedProviders` in `@oh-my-pi/pi-ai/oauth`). Delete the line to turn it back on for everyone — stored logins come back as they were.
 
 `login-warning "<text>"` keeps a provider usable but makes every new login accept a risk first: the login list marks it "(at your own risk)", and `login` shows the text and starts the flow only after the user types `yes`; any other answer or a cancel stores nothing. Stored logins, token refresh and requests are not asked again. An extension that registers its own OAuth login under the id owns that prompt instead.
 
@@ -465,7 +471,7 @@ auth "anthropic" {
 
 `connected-name "<text>"` names the provider on every surface after an account is linked — login success lines, model picker provider scopes, logout and account rows, usage and status output — while `name` stays the pre-sign-in label in the `/login` list. Absent, those surfaces keep showing the provider id (title-cased where they already did). `active-notice "<text>"` adds one dim transcript line, `<text> · <model name>`, when the session switches to one of the provider's models or first runs a turn on one; it shows once per model per session.
 
-`login-notice "<text>"` adds a dim line under the login success line. `manage-url "<url>" label="<text>"` is the host's page where the user turns the app's access on or off; `label` is optional. Login output links it, and the model picker can open it. A `label` on `sign-out hook="…"` tells the account picker to offer two distinct actions: signing out on this device (without running the hook) and disconnecting the account (running the hook and removing the stored login). The same picker links to `manage-url`. Without a sign-out label, the existing sign-out action still runs the hook when present. `required-scope "<scope>"` names the OAuth scope a login must hold to serve requests; a login whose granted `scope` lacks it stays signed in, but the provider appears off.
+`login-notice "<text>"` adds a warning-toned line under the login success line. `manage-url "<url>" label="<text>"` is the host's page where the user turns the app's access on or off; `label` is optional. Login output links it, and the model picker can open it. A `label` on `sign-out hook="…"` tells the account picker to offer two distinct actions: signing out on this device (without running the hook) and disconnecting the account (running the hook and removing the stored login). The same picker links to `manage-url`. Without a sign-out label, the existing sign-out action still runs the hook when present. `required-scope "<scope>"` names the OAuth scope a login must hold to serve requests; a login whose granted `scope` lacks it stays signed in, but the provider appears off.
 
 Login kinds:
 

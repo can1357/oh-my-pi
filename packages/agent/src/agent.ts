@@ -354,6 +354,13 @@ export interface AgentPromptOptions {
 	toolChoice?: ToolChoice;
 }
 
+/** Controls a continuation without changing the model or the session's configured reasoning level. */
+export interface AgentContinueOptions {
+	queuedOnly?: boolean;
+	/** Apply to the first model dispatch only, and only if it still targets this model. */
+	firstRequestEffort?: { model: Model; effort: Effort };
+}
+
 /** Buffered Cursor exec-channel tool result waiting to be emitted after the assistant message. */
 interface CursorToolResultEntry {
 	toolResult: ToolResultMessage;
@@ -1598,10 +1605,10 @@ export class Agent {
 		return false;
 	}
 
-	/** Dequeued messages not yet in the transcript, e.g. steering a provider
-	 *  took into its in-flight response via live steering. Aborting the run
-	 *  requeues them, so the session's empty-submit interrupt counts them as
-	 *  pending input even though {@link peekSteeringQueue} no longer does. */
+	/** Dequeued messages not yet in the transcript: steering a provider took into its
+	 *  in-flight response via live steering ({@link peekLiveSteeredMessages}), and messages
+	 *  on their way into the next request ({@link peekDeliveringMessages}). Aborting the run
+	 *  requeues them, though {@link peekSteeringQueue} no longer lists them. */
 	peekUndeliveredQueuedMessages(): AgentMessage[] {
 		return [...this.peekLiveSteeredMessages(), ...this.peekDeliveringMessages()];
 	}
@@ -1850,12 +1857,12 @@ export class Agent {
 	 * Retry the current context or start a turn with queued input. Set `queuedOnly`
 	 * to drain the queue without making a model call on its own when nothing is delivered.
 	 */
-	continue(signal?: AbortSignal, options?: { queuedOnly?: boolean }): Promise<void> {
+	continue(signal?: AbortSignal, options?: AgentContinueOptions): Promise<void> {
 		// Queued-message hooks run before the loop and are this agent's work too.
 		return this.#inLogContext(() => this.#continue(signal, options));
 	}
 
-	async #continue(signal?: AbortSignal, options?: { queuedOnly?: boolean }) {
+	async #continue(signal?: AbortSignal, options?: AgentContinueOptions) {
 		if (this.#state.isStreaming) {
 			throw new AgentBusyError();
 		}
@@ -1905,7 +1912,7 @@ export class Agent {
 				if (literalTail === tail) throw new Error("Cannot continue from message role: assistant");
 			}
 
-			await this.#runLoop(undefined, undefined, signal, true);
+			await this.#runLoop(undefined, options, signal, true);
 		} finally {
 			this.#restoreUndeliveredQueuedMessages(continuationAbortController);
 			resolve();
@@ -1934,7 +1941,7 @@ export class Agent {
 	 */
 	async #runLoop(
 		messages?: AgentMessage[],
-		options?: AgentPromptOptions & { skipInitialSteeringPoll?: boolean },
+		options?: AgentPromptOptions & AgentContinueOptions & { skipInitialSteeringPoll?: boolean },
 		continuationSignal?: AbortSignal,
 		runStateClaimed = false,
 	) {
@@ -2068,6 +2075,8 @@ export class Agent {
 		};
 
 		let requestModel: Model | undefined;
+		let firstRequestEffort = options?.firstRequestEffort;
+		const retryTail = firstRequestEffort ? lastContextMessage(this.#state.messages) : undefined;
 		const config: AgentLoopConfig = {
 			model,
 			reasoning,
@@ -2138,6 +2147,7 @@ export class Agent {
 			intentTracing: this.#intentTracing,
 			intentDescription: this.#intentDescription,
 			pruneToolDescriptions: this.#pruneToolDescriptions,
+			getPruneToolDescriptions: () => this.#pruneToolDescriptions,
 			inheritedToolDescriptions: this.#inheritedToolDescriptions,
 			dialect: this.#dialect,
 			getDialect: this.#dialectResolver,
@@ -2169,7 +2179,16 @@ export class Agent {
 				requestModel = this.#state.model ?? model;
 				return requestModel;
 			},
-			getReasoning: () => this.#state.thinkingLevel,
+			getReasoning: () => {
+				const override = firstRequestEffort;
+				firstRequestEffort = undefined;
+				return override &&
+					override.model === requestModel &&
+					!this.#state.disableReasoning &&
+					lastContextMessage(this.#state.messages) === retryTail
+					? override.effort
+					: this.#state.thinkingLevel;
+			},
 			getDisableReasoning: () => this.#state.disableReasoning,
 			getServiceTier: this.#serviceTierResolver,
 			getSteeringMessages: async signal => {
@@ -2307,6 +2326,14 @@ export class Agent {
 					: AIError.classify(loopSignal.reason) || undefined
 				: AIError.classify(err, errorModel.api) || undefined;
 			const errorFromAgentLoop = (!stoppedForAbort && err instanceof AgentLoopError) || undefined;
+			// A throw nothing marks as a provider failure is the harness's own (a bug, a hook, a gate),
+			// and its message alone does not locate it: the log keeps the stack.
+			const errorInternal =
+				(!stoppedForAbort && !errorFromAgentLoop && errorStatus === undefined && errorId === undefined) ||
+				undefined;
+			if (errorInternal) {
+				logger.warn("Agent run threw", { provider: errorModel.provider, model: errorModel.id, error: err });
+			}
 			const shouldEmitVisibleError = !stoppedForAbort;
 			const assistantPartial = partial?.role === "assistant" ? partial : undefined;
 			const hadAssistantStart = assistantPartial !== undefined;
@@ -2337,6 +2364,7 @@ export class Agent {
 							errorStatus,
 							errorId,
 							errorFromAgentLoop,
+							errorInternal,
 						}
 					: {
 							role: "assistant",
@@ -2357,6 +2385,7 @@ export class Agent {
 							errorStatus,
 							errorId,
 							errorFromAgentLoop,
+							errorInternal,
 							timestamp: Date.now(),
 						};
 
@@ -2450,16 +2479,10 @@ export class Agent {
 			try {
 				const result = listener(e) as unknown;
 				if (isPromise(result)) {
-					result.catch(err => {
-						logger.warn("Agent listener rejected", {
-							error: err instanceof Error ? err.message : String(err),
-						});
-					});
+					result.catch(error => logger.warn("Agent listener rejected", { event: e.type, error }));
 				}
-			} catch (err) {
-				logger.warn("Agent listener threw", {
-					error: err instanceof Error ? err.message : String(err),
-				});
+			} catch (error) {
+				logger.warn("Agent listener threw", { event: e.type, error });
 			}
 		}
 	}

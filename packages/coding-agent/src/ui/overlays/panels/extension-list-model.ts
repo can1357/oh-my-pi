@@ -39,6 +39,8 @@ export interface ExtensionListCallbacks {
 	onSelectionChange?: (extension: Extension | null) => void;
 	onToggle?: (extensionId: string, enabled: boolean) => void;
 	onMasterToggle?: (providerId: string) => void;
+	/** Why the item's switch cannot flip (e.g. a higher settings layer disables it). */
+	blockedReason?: (extension: Extension) => string | undefined;
 	masterSwitchProvider?: string | null;
 	mcpSource?: MCPRuntimeSource;
 	toolSource?: ToolRuntimeSource;
@@ -269,7 +271,7 @@ export class ExtensionListModel {
 		if (row?.type === "master") this.callbacks.onMasterToggle?.(row.providerId);
 		else if (row?.type === "extension") {
 			// A shadowed copy shares the winner's id: toggling it would flip the winner.
-			if (isShadowedExtension(row.item) || this.masterDisabled()) return;
+			if (isShadowedExtension(row.item) || this.masterDisabled() || this.callbacks.blockedReason?.(row.item)) return;
 			this.callbacks.onToggle?.(row.item.id, row.item.state === "disabled");
 		}
 		this.touch();
@@ -371,7 +373,8 @@ export class ExtensionListModel {
 		const on = row.item.state !== "disabled";
 		if (isShadowedExtension(row.item)) return { on, blocked: "Shadowed by another source" };
 		if (this.masterDisabled()) return { on, blocked: "Provider disabled" };
-		return { on };
+		const blocked = this.callbacks.blockedReason?.(row.item);
+		return blocked ? { on, blocked } : { on };
 	}
 
 	#pickerItem(

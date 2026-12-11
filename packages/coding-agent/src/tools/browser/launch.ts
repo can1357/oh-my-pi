@@ -14,6 +14,7 @@ import {
 	withTimeout,
 } from "@oh-my-pi/pi-utils";
 import type * as BrowsersNs from "@oh-my-pi/pi-utils/browsers";
+import { chromeUserAgent } from "@oh-my-pi/pi-utils/headers";
 import type { BunFile } from "bun";
 import type {
 	Browser,
@@ -619,10 +620,7 @@ async function userAgentArgs(executablePath: string | undefined): Promise<string
 	if (!executablePath || isMicrosoftEdgeExecutable(executablePath)) return [];
 	const major = await chromiumMajorVersion(executablePath);
 	if (!major) return [];
-	const system = process.platform === "darwin" ? "Macintosh; Intel Mac OS X 10_15_7" : "Windows NT 10.0; Win64; x64";
-	return [
-		`--user-agent=Mozilla/5.0 (${system}) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${major}.0.0.0 Safari/537.36`,
-	];
+	return [`--user-agent=${chromeUserAgent(process.platform === "darwin" ? "macos" : "windows", major)}`];
 }
 
 /** Flatpak application id published by the Ungoogled Chromium project. */
@@ -1215,11 +1213,10 @@ function wrapSession(session: CDPSession): PuppeteerCdpClient {
 }
 
 async function sendUserAgentOverride(client: PuppeteerCdpClient, override: UserAgentOverride): Promise<void> {
-	try {
-		await client.send("Network.enable");
-	} catch {}
+	// This command redirects to Emulation in CDP; it does not require subscribing to Network events.
 	try {
 		await client.send("Network.setUserAgentOverride", override as unknown as Record<string, unknown>);
+		return;
 	} catch (error) {
 		logger.debug("Failed to apply Network user agent override", {
 			error: error instanceof Error ? error.message : String(error),
