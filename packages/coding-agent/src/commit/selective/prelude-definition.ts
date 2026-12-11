@@ -137,7 +137,7 @@ export function createCommitPrelude(session: ToolSession): HostEvalPreludeDefini
 		const { draft, scope } = lookup(params.draft);
 		switch (params.action) {
 			case "show":
-				return { text: draft.show(params.path), details: undefined };
+				return { text: await draft.show(params.path, signal), details: undefined };
 			case "diff": {
 				const patch = draft.diff();
 				// Printed for reading; the caller still gets the patch itself.
@@ -149,7 +149,7 @@ export function createCommitPrelude(session: ToolSession): HostEvalPreludeDefini
 			case "take":
 			case "drop": {
 				const target = { path: params.path, units: params.units, grep: params.grep };
-				const message = params.action === "take" ? draft.take(target) : draft.drop(target);
+				const message = params.action === "take" ? await draft.take(target, signal) : draft.drop(target);
 				return { text: `${message}\n${draft.summary()}`, details: undefined };
 			}
 			case "commit": {
