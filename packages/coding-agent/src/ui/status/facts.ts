@@ -7,6 +7,7 @@
 import type { Model } from "@oh-my-pi/pi-ai";
 import type { FastServiceTier } from "../../config/service-tier";
 import type { StatusLineSettings } from "../../modes/view-model/status-line/types";
+import type { PlanModeStyle } from "../../plan-mode/state";
 import type { JobWidgetView } from "../../tools/details/job-widget";
 import type { LoopConditionConfig, LoopLimitRuntime } from "../../modes/view-model/status-line/loop";
 import type { PromptCacheStatus, SessionTreePosition } from "../../modes/view-model/status-line/host";
@@ -154,6 +155,7 @@ export interface StatusFacts {
 	/** Wall clock (ms since epoch) for the `time` segment. */
 	readonly now: number;
 	readonly plan?: boolean;
+	readonly planStyle?: PlanModeStyle;
 	readonly prewalk?: boolean;
 	readonly goal?: {
 		readonly enabled: boolean;

@@ -12,6 +12,7 @@ import type { StatusLineSegmentId } from "../../config/status-line-schema";
 import { STATUS_LINE_PRESETS } from "../../modes/view-model/status-line/presets";
 import type { StatusLineSegmentOptions, StatusLineSettings } from "../../modes/view-model/status-line/types";
 import { sanitizeStatusText } from "../../modes/view-model/chrome/shared";
+import { planModeLabel } from "../../plan-mode/state";
 import { truncateToWidth } from "../../utils/text-width";
 import type { SessionSpend } from "../../session/session-entries";
 import { sessionSpend, spendSinceFork } from "../../session/session-spend";
@@ -262,12 +263,13 @@ function modeSeg(input: SegInput): SegView | null {
 	const { facts } = input;
 	const accent = lookAccent(input, "accent");
 	if (facts.plan) {
+		const label = planModeLabel(facts.planStyle);
 		return view(
 			input,
-			[span("Plan", nativeAccent(input, "accent"))],
+			[span(label, nativeAccent(input, "accent"))],
 			[
 				{ icon: "plan", s: accent },
-				{ t: "Plan", s: accent },
+				{ t: label, s: accent },
 			],
 			"plan",
 		);

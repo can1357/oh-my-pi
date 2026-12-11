@@ -45,6 +45,7 @@ import {
 import chalk from "@oh-my-pi/pi-utils/chalk";
 
 import { requestSupervisedRestart } from "../cli/restart-supervisor";
+import { cfgOffline } from "../config/auxiliary-model-policy";
 import type { CollabGuestLink } from "../collab/guest";
 import { CollabController } from "../collab/controller";
 import type { CollabHost } from "../collab/host";
@@ -162,13 +163,16 @@ import {
 	AUTO_THINKING,
 	newSessionThinkingLevel,
 	parseConfiguredThinkingLevel,
+	prewalkWouldBeNoop,
 	resolveConfiguredThinkingLevel,
 } from "../thinking/levels";
 
 import { isMCPToolName } from "../tools/builtin-names";
 import type { LspStartupServerInfo } from "../tools";
 import { listPlanFiles, readPlanFile, resolvePlanFilePath } from "../plan-mode/plan-files";
+import { planModeLabel, type PlanModeStyle } from "../plan-mode/state";
 import { resolveToCwd } from "../tools/path-utils";
+import { canArmPrewalkHandoff } from "../session/prewalk";
 import type { StreamFrameSource } from "../stream/paint-encoder";
 import { StreamPublisher } from "../stream/publisher";
 import { newRecordingPath, SessionRecorder } from "../stream/recording";
@@ -788,6 +792,10 @@ type PlanPreModelState = {
 	thinkingLevel?: ConfiguredThinkingLevel;
 };
 
+function isPlanApprovalChoice(choice: string | undefined): choice is "execute" | "compact" | "keep" | "prewalk" {
+	return choice === "execute" || choice === "compact" || choice === "keep" || choice === "prewalk";
+}
+
 export class InteractiveMode implements InteractiveModeContext {
 	#ownsStartedUi: boolean;
 	#ownsTerminalChrome = false;
@@ -857,6 +865,7 @@ export class InteractiveMode implements InteractiveModeContext {
 	goalModePaused = false;
 	vibeModeEnabled = false;
 	planModePlanFilePath: string | undefined = undefined;
+	planModeStyle: PlanModeStyle | undefined = undefined;
 	loopModeEnabled = false;
 	loopModePaused = false;
 	loopPrompt: string | undefined = undefined;
@@ -3225,7 +3234,11 @@ export class InteractiveMode implements InteractiveModeContext {
 		const goalActive = this.goalModeEnabled || goalState?.mode === "exiting";
 		return {
 			plan: this.planModeEnabled
-				? { status: "active", planFilePath: this.session.getPlanModeState()?.planFilePath }
+				? {
+						status: "active",
+						planFilePath: this.session.getPlanModeState()?.planFilePath,
+						style: this.planModeStyle,
+					}
 				: { status: "inactive" },
 			vibe: { status: this.vibeModeEnabled ? "active" : "inactive" },
 			goal:
@@ -4345,7 +4358,10 @@ export class InteractiveMode implements InteractiveModeContext {
 	}
 
 	#updatePlanModeStatus(): void {
-		this.statusLine.setModes({ plan: this.planModeEnabled });
+		this.statusLine.setModes({
+			plan: this.planModeEnabled,
+			planStyle: this.planModeEnabled ? this.planModeStyle : undefined,
+		});
 		this.#notifyModeChanged();
 	}
 
@@ -4526,6 +4542,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			} finally {
 				this.session.setPlanProposalHandler?.(null);
 				this.planModeEnabled = false;
+				this.planModeStyle = undefined;
 				this.planModePlanFilePath = undefined;
 				this.#planModePreviousToolPresentation = undefined;
 				this.#planModePreviousModelState = undefined;
@@ -4645,8 +4662,10 @@ export class InteractiveMode implements InteractiveModeContext {
 					? sessionContext.modeData.prePlanThinkingLevel
 					: undefined,
 			);
+			const planStyle: PlanModeStyle = sessionContext.modeData?.planStyle === "design" ? "design" : "spec";
 			await this.#enterPlanMode({
 				planFilePath,
+				style: planStyle,
 				preserveRestoredModel: true,
 				previousModelState:
 					typeof prePlanModelIdentity === "string"
@@ -4670,6 +4689,7 @@ export class InteractiveMode implements InteractiveModeContext {
 	async #enterPlanMode(options?: {
 		planFilePath?: string;
 		workflow?: "parallel" | "iterative";
+		style?: PlanModeStyle;
 		preserveRestoredModel?: boolean;
 		previousModelState?: PlanPreModelState;
 	}): Promise<void> {
@@ -4699,8 +4719,10 @@ export class InteractiveMode implements InteractiveModeContext {
 			mounted: previousMountedTools.filter(name => !isMCPToolName(name)),
 			registered: this.session.getAllToolNames(),
 		};
+		const style: PlanModeStyle = options?.style ?? "spec";
 		this.planModePlanFilePath = planFilePath;
 		this.planModeEnabled = true;
+		this.planModeStyle = style;
 		// The system prompt changes: suppress the predictable cache-miss marker on the next turn.
 		this.lastAssistantUsage = undefined;
 
@@ -4710,6 +4732,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			enabled: true,
 			planFilePath,
 			workflow: options?.workflow ?? "parallel",
+			style,
 			reentry: this.#planModeHasEntered,
 		});
 		try {
@@ -4717,6 +4740,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		} catch (error) {
 			this.session.setPlanModeState(previousPlanModeState);
 			this.planModeEnabled = false;
+			this.planModeStyle = undefined;
 			throw error;
 		}
 		this.session.setPlanProposalHandler?.(title => this.session.preparePlanForReview(title));
@@ -4727,7 +4751,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		if (!options?.preserveRestoredModel) await this.#applyPlanModeModel();
 		this.#updatePlanModeStatus();
 		this.sessionManager.appendModeChange("plan", this.#planModeJournalData(planFilePath));
-		this.showStatus(`Plan mode enabled. Plan file: ${planFilePath}`);
+		this.showStatus(`${planModeLabel(style)} mode enabled. Plan file: ${planFilePath}`);
 	}
 
 	#planModeJournalData(planFilePath: string): Record<string, unknown> {
@@ -4736,6 +4760,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			previous?.identity ?? (previous?.model ? formatModelStringWithRouting(previous.model) : undefined);
 		return {
 			planFilePath,
+			...(this.planModeStyle === "design" ? { planStyle: "design" } : {}),
 			...(identity
 				? {
 						prePlanModelIdentity: identity,
@@ -4784,6 +4809,7 @@ export class InteractiveMode implements InteractiveModeContext {
 	}
 
 	async #exitPlanMode(): Promise<void> {
+		const modeLabel = planModeLabel(this.planModeStyle);
 		this.#hidePlanReview();
 		// Abort while the queue drain is paused so a queued turn starts with the normal tools.
 		if (this.session.isStreaming) {
@@ -4794,7 +4820,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		} else {
 			await this.#tearDownPlanMode();
 		}
-		this.showStatus("Plan mode disabled.");
+		this.showStatus(`${modeLabel} mode disabled.`);
 	}
 
 	async #tearDownPlanMode(approval?: { deferModelRestore: boolean }): Promise<void> {
@@ -4840,10 +4866,11 @@ export class InteractiveMode implements InteractiveModeContext {
 		}
 		this.session.setPlanProposalHandler?.(null);
 		this.planModeEnabled = false;
+		this.planModeStyle = undefined;
 		// The system prompt changes: suppress the predictable cache-miss marker on the next turn.
 		this.lastAssistantUsage = undefined;
-		this.planModePlanFilePath = undefined;
 		this.#planModePreviousToolPresentation = undefined;
+		this.planModePlanFilePath = undefined;
 		if (!approval) this.#planModeHasEntered = false;
 		if (!approval?.deferModelRestore || !this.#planModePreviousModelState?.model) {
 			this.#planModePreviousModelState = undefined;
@@ -5078,14 +5105,13 @@ export class InteractiveMode implements InteractiveModeContext {
 		const pick = this.#planReviewPick;
 		if (!pending || pending.request.reviewId !== reviewId || !pick) return false;
 		const option = pending.request.options.find(item => item.id === choice);
-		if (!option) return false;
 		const feedback = input?.feedback;
 		if (choice === "refine" && !feedback?.trim()) return false;
 		if (input?.role !== undefined) {
-			// The tier decides availability (keep-context is measured against its window).
-			const approves = choice === "execute" || choice === "compact" || choice === "keep";
+			// The tier decides availability (keep-context and prewalk depend on the target model/window).
+			const approves = isPlanApprovalChoice(choice);
 			if (!approves || !pending.selectTier?.(input.role, choice)) return false;
-		} else if (option.disabled) {
+		} else if (!option || option.disabled) {
 			return false;
 		}
 		if (choice === "save") {
@@ -5098,14 +5124,15 @@ export class InteractiveMode implements InteractiveModeContext {
 		return false;
 	}
 
-	/** The keep-context approval, measured against `executionModel`'s window; disabled past the threshold. */
-	#planKeepContextChoice(executionModel: Model | undefined): {
-		option: PlanReviewOption;
-		choice: PlanReviewOverlayChoice;
-	} {
-		const contextWindow = executionModel?.contextWindow;
+	/** Build a context-carrying plan approval option/choice pair, disabling it past the context threshold. */
+	#planCarryContextChoice(
+		id: "keep" | "prewalk",
+		label: string,
+		contextWindow: number | null | undefined,
+		detail?: string,
+	): { option: PlanReviewOption; choice: PlanReviewOverlayChoice } {
 		const usage =
-			typeof contextWindow === "number"
+			typeof contextWindow === "number" && contextWindow > 0
 				? this.session.getContextUsage({ contextWindow })
 				: this.session.getContextUsage();
 		// The context carried over (`~378k / 1m`), when known.
@@ -5115,17 +5142,56 @@ export class InteractiveMode implements InteractiveModeContext {
 		const disabled = usage !== undefined && usage.percent > PLAN_KEEP_CONTEXT_DISABLE_THRESHOLD_PERCENT;
 		return {
 			option: {
-				id: "keep",
-				label: meta ? `Approve and keep context (${meta})` : "Approve and keep context",
+				id,
+				label: meta ? `${label} (${meta})` : label,
 				disabled,
 			},
 			choice: {
-				id: "keep",
-				label: "Approve and keep context",
+				id,
+				label,
+				...(detail ? { detail } : {}),
 				meta,
 				disabled: disabled ? `Context is over ${PLAN_KEEP_CONTEXT_DISABLE_THRESHOLD_PERCENT}% full` : undefined,
 			},
 		};
+	}
+
+	/** The keep-context approval, measured against `executionModel`'s window; disabled past the threshold. */
+	#planKeepContextChoice(executionModel: Model | undefined): {
+		option: PlanReviewOption;
+		choice: PlanReviewOverlayChoice;
+	} {
+		return this.#planCarryContextChoice("keep", "Approve and keep context", executionModel?.contextWindow);
+	}
+
+	/** The prewalk approval: stay on the active plan model through todo + first edit, then hand off. */
+	#planPrewalkChoice(
+		targetModel: Model | undefined,
+		targetThinkingLevel: ConfiguredThinkingLevel | undefined,
+	): { option: PlanReviewOption; choice: PlanReviewOverlayChoice } | undefined {
+		const currentModel = this.session.model;
+		if (!currentModel || !targetModel) return undefined;
+		if (cfgOffline.get(this.settings) && targetModel.provider !== currentModel.provider) return undefined;
+		const restoredTools = this.#planModePreviousToolPresentation?.enabled ?? this.session.getEnabledToolNames();
+		const registeredTools = this.#planModePreviousToolPresentation?.registered ?? this.session.getAllToolNames();
+		if (registeredTools.length > 0 && !canArmPrewalkHandoff(restoredTools)) {
+			return undefined;
+		}
+		const currentThinking = this.session.configuredThinkingLevel();
+		if (prewalkWouldBeNoop(currentModel, currentThinking, targetModel, targetThinkingLevel)) return undefined;
+		const windows = [currentModel.contextWindow, targetModel.contextWindow].filter(
+			(window): window is number => typeof window === "number" && window > 0,
+		);
+		const minWindow = windows.length > 0 ? Math.min(...windows) : undefined;
+		const fromName = currentModel.name || currentModel.id;
+		const toName = targetModel.name || targetModel.id;
+		const effortLabel = targetThinkingLevel === ThinkingLevel.Inherit ? "default effort" : targetThinkingLevel;
+		const detail = routedModelsAreEqual(currentModel, targetModel)
+			? effortLabel
+				? `Keep context: start at current effort, then switch to ${effortLabel} after first edit`
+				: "Keep context: start at current effort, then switch effort after first edit"
+			: `Keep context: ${fromName} starts, hands off to ${toName}`;
+		return this.#planCarryContextChoice("prewalk", "Approve and prewalk", minWindow, detail);
 	}
 
 	/** Apply the `tui.vimMode` settings to the composer and route its clipboard registers and history search. */
@@ -5372,6 +5438,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			preserveContext?: boolean;
 			compactBeforeExecute?: boolean;
 			executionModel?: ResolvedRoleModel;
+			prewalkTarget?: { model: Model; thinkingLevel?: ConfiguredThinkingLevel };
 			reviewOwner: object;
 		},
 	): Promise<boolean> {
@@ -5385,8 +5452,9 @@ export class InteractiveMode implements InteractiveModeContext {
 		if (options.compactBeforeExecute) this.session.markPlanInternalAbortPending();
 		let compactOutcome: CompactionOutcome | undefined;
 		try {
-			await this.#tearDownPlanMode({ deferModelRestore: options.compactBeforeExecute === true });
-
+			await this.#tearDownPlanMode({
+				deferModelRestore: options.compactBeforeExecute === true || options.prewalkTarget !== undefined,
+			});
 			if (!options.preserveContext) {
 				const oldLocalRoot = this.#resolveLocalRoot();
 				await this.handleClearCommand();
@@ -5450,14 +5518,30 @@ export class InteractiveMode implements InteractiveModeContext {
 			this.showWarning(`Failed to autosave plan: ${detail}`);
 		}
 
-		// Idempotent re-run of the compact path's before-flush transition (covers compaction never running); a
-		// cancelled compaction still leaves the plan model, only the approval stands.
-		if (options.compactBeforeExecute) {
+		// Prewalk stays on the warm planning model through todo + first edit, then hands off to the target.
+		// Otherwise apply the compact deferred transition or switch to the chosen execution tier immediately.
+		if (options.prewalkTarget) {
+			const previousModelState = this.#planModePreviousModelState;
+			this.#planModePreviousModelState = undefined;
+			const armed = this.session.armPrewalk(options.prewalkTarget.model, options.prewalkTarget.thinkingLevel, {
+				skipPlanNudge: true,
+				replace: true,
+			});
+			if (armed) {
+				if (!this.session.getEnabledToolNames().includes("todo")) {
+					await this.session.reconcileBuiltinTools();
+				}
+			} else if (options.executionModel) {
+				await this.#applyPlanExecutionModel(options.executionModel);
+			} else if (previousModelState) {
+				await this.#restorePlanPreviousModel(previousModelState);
+			}
+			this.statusLine.refresh();
+		} else if (options.compactBeforeExecute) {
 			await this.#applyDeferredPlanModelTransition(compactOutcome, options.executionModel);
 		} else {
 			await this.#applyPlanExecutionModel(options.executionModel);
 		}
-
 		if (compactOutcome === "cancelled") {
 			// Honor the abort; the plan reference stays unsent so the next prompt injects it.
 			this.showWarning(
@@ -5504,7 +5588,19 @@ export class InteractiveMode implements InteractiveModeContext {
 		}
 	}
 
-	async handlePlanModeCommand(initialPrompt?: string, input?: ModePromptInput): Promise<boolean> {
+	handlePlanModeCommand(initialPrompt?: string, input?: ModePromptInput): Promise<boolean> {
+		return this.#handlePlanModeToggle("spec", initialPrompt, input);
+	}
+
+	handleDesignModeCommand(initialPrompt?: string, input?: ModePromptInput): Promise<boolean> {
+		return this.#handlePlanModeToggle("design", initialPrompt, input);
+	}
+
+	async #handlePlanModeToggle(
+		style: PlanModeStyle,
+		initialPrompt?: string,
+		input?: ModePromptInput,
+	): Promise<boolean> {
 		if (this.goalModeEnabled || this.goalModePaused) {
 			this.showWarning("Exit goal mode first.");
 			return false;
@@ -5514,23 +5610,44 @@ export class InteractiveMode implements InteractiveModeContext {
 			return false;
 		}
 		if (this.planModeEnabled) {
-			const planFilePath = this.planModePlanFilePath ?? (await this.#getPlanFilePath());
-			if (await this.#hasPlanModeDraftContent(planFilePath)) {
-				const confirmed = await this.showHookConfirm(
-					"Exit plan mode?",
-					"This exits plan mode without approving a plan.",
-				);
-				if (!confirmed) return false;
+			const currentStyle = this.planModeStyle ?? "spec";
+			if (currentStyle === style) {
+				const planFilePath = this.planModePlanFilePath ?? (await this.#getPlanFilePath());
+				if (await this.#hasPlanModeDraftContent(planFilePath)) {
+					const label = style === "design" ? "design" : "plan";
+					const confirmed = await this.showHookConfirm(
+						`Exit ${label} mode?`,
+						`This exits ${label} mode without approving a plan.`,
+					);
+					if (!confirmed) return false;
+				}
+				await this.#exitPlanMode();
+				return false;
 			}
-			await this.#exitPlanMode();
-			return false;
+			// Switching between /plan and /design in place preserves the active draft and model.
+			const planFilePath = this.planModePlanFilePath ?? (await this.#getPlanFilePath());
+			this.planModeStyle = style;
+			const currentState = this.session.getPlanModeState();
+			this.session.setPlanModeState({
+				enabled: true,
+				planFilePath,
+				workflow: currentState?.workflow ?? "parallel",
+				style,
+				reentry: currentState?.reentry ?? this.#planModeHasEntered,
+			});
+			if (this.session.isStreaming) await this.session.sendPlanModeContext({ deliverAs: "steer" });
+			this.#updatePlanModeStatus();
+			this.sessionManager.appendModeChange("plan", this.#planModeJournalData(planFilePath));
+			this.showStatus(`Switched to ${style === "design" ? "design" : "plan"} mode. Plan file: ${planFilePath}`);
+			if (!initialPrompt && !input?.richText?.length) return false;
+		} else {
+			if (!cfgPlanEnabled.get(this.session.settings)) {
+				this.showWarning("Plan mode is disabled. Enable it in settings (plan.enabled).");
+				return false;
+			}
+			await this.#enterPlanMode({ style });
+			if (!initialPrompt && !input?.richText?.length) return false;
 		}
-		if (!cfgPlanEnabled.get(this.session.settings)) {
-			this.showWarning("Plan mode is disabled. Enable it in settings (plan.enabled).");
-			return false;
-		}
-		await this.#enterPlanMode();
-		if (!initialPrompt && !input?.richText?.length) return false;
 		const text = initialPrompt ?? "";
 		if (isKnownSkillCommand(this, text)) {
 			await invokeSkillCommandFromText(this, text, "steer", {
@@ -6098,28 +6215,59 @@ export class InteractiveMode implements InteractiveModeContext {
 						},
 					}
 				: undefined;
-		// Keep-context follows the executing model: the selected tier, else the pre-plan model. Reported options
-		// keep Refine (an extension brings its own feedback).
+		// Keep-context and prewalk follow the executing model: the selected tier, else the pre-plan model.
+		// Reported options keep Refine (an extension brings its own feedback).
+		const isDesign = this.planModeStyle === "design";
 		const restoredModel = this.#planModePreviousModelState?.model ?? this.session.model;
+		const targetAt = (
+			tierIndex: number,
+		): { model: Model | undefined; thinkingLevel: ConfiguredThinkingLevel | undefined } => {
+			const tierEntry = slider && cycle ? cycle.models[tierIndex] : undefined;
+			const thinkingLevel: ConfiguredThinkingLevel | undefined =
+				tierEntry?.explicitThinkingLevel && tierEntry.thinkingLevel !== undefined
+					? tierEntry.thinkingLevel
+					: this.#planModePreviousModelState
+						? this.#planModePreviousModelState.thinkingLevel !== undefined
+							? this.#planModePreviousModelState.thinkingLevel
+							: tierEntry && !routedModelsAreEqual(tierEntry.model, this.#planModePreviousModelState.model)
+								? (tierEntry.model.thinking?.defaultLevel ?? ThinkingLevel.Inherit)
+								: ThinkingLevel.Inherit
+						: undefined;
+			return {
+				model: tierEntry?.model ?? restoredModel,
+				thinkingLevel,
+			};
+		};
 		const choicesAt = (tierIndex: number): { options: PlanReviewOption[]; choices: PlanReviewOverlayChoice[] } => {
-			const keep = this.#planKeepContextChoice(slider ? cycle!.models[tierIndex]?.model : restoredModel);
+			const target = targetAt(tierIndex);
+			const keep = this.#planKeepContextChoice(target.model);
+			const prewalk = this.#planPrewalkChoice(target.model, target.thinkingLevel);
+			const execute = {
+				option: { id: "execute", label: "Approve and execute", disabled: false } satisfies PlanReviewOption,
+				choice: {
+					id: "execute",
+					label: "Approve and execute",
+					detail: isDesign ? "Start fresh — drops exploration context" : "Start fresh with just the plan",
+				} satisfies PlanReviewOverlayChoice,
+			};
+			const compact = {
+				option: { id: "compact", label: "Approve and compact context", disabled: false } satisfies PlanReviewOption,
+				choice: {
+					id: "compact",
+					label: "Approve and compact context",
+					detail: "Summarize this conversation, then execute",
+				} satisfies PlanReviewOverlayChoice,
+			};
+			const approvals = isDesign
+				? [...(prewalk ? [prewalk] : []), keep, compact, execute]
+				: [execute, compact, keep, ...(prewalk ? [prewalk] : [])];
 			return {
 				options: [
-					{ id: "execute", label: "Approve and execute", disabled: false },
-					{ id: "compact", label: "Approve and compact context", disabled: false },
-					keep.option,
+					...approvals.map(item => item.option),
 					{ id: "refine", label: "Refine plan", disabled: false },
 					{ id: "save", label: "Save", disabled: false },
 				],
-				choices: [
-					{ id: "execute", label: "Approve and execute", detail: "Start fresh with just the plan" },
-					{
-						id: "compact",
-						label: "Approve and compact context",
-						detail: "Summarize this conversation, then execute",
-					},
-					keep.choice,
-				],
+				choices: approvals.map(item => item.choice),
 			};
 		};
 		const initialChoices = choicesAt(startTierIndex);
@@ -6169,8 +6317,9 @@ export class InteractiveMode implements InteractiveModeContext {
 			selectTier: slider
 				? (role, choice) => {
 						const index = cycle!.models.findIndex(entry => entry.role === role);
-						if (index < 0 || choicesAt(index).options.find(option => option.id === choice)?.disabled)
-							return false;
+						if (index < 0) return false;
+						const targetOption = choicesAt(index).options.find(option => option.id === choice);
+						if (!targetOption || targetOption.disabled) return false;
 						this.#planReview?.setSliderIndex(index);
 						return true;
 					}
@@ -6252,7 +6401,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		const requestDelivered = Promise.withResolvers<void>();
 		const choicePromise = this.showPlanReview(
 			planContent,
-			"Plan mode - next step",
+			isDesign ? "Design mode - next step" : "Plan mode - next step",
 			initialChoices.choices,
 			{
 				helpText,
@@ -6303,7 +6452,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		const remote = pending.remote;
 		const closePlanReview = (): void => this.#hidePlanReview(pending);
 
-		if (choice === "execute" || choice === "compact" || choice === "keep") {
+		if (isPlanApprovalChoice(choice)) {
 			try {
 				// In-overlay edits win; one final write makes the plan file and the prompt carry the same text.
 				const latestPlanContent = guestApprovedContent ?? editedContent ?? (await this.#readPlanFile(planFilePath));
@@ -6328,12 +6477,18 @@ export class InteractiveMode implements InteractiveModeContext {
 						: -1;
 				const executionModel =
 					slider && cycle && selectedTierIndex !== restoredIndex ? cycle.models[selectedTierIndex] : undefined;
+				let prewalkTarget: { model: Model; thinkingLevel?: ConfiguredThinkingLevel } | undefined;
+				if (choice === "prewalk") {
+					const target = targetAt(selectedTierIndex);
+					if (target.model) prewalkTarget = { model: target.model, thinkingLevel: target.thinkingLevel };
+				}
 				const executionDispatched = await this.#approvePlan(latestPlanContent, {
 					planFilePath,
 					title: details.title,
 					preserveContext: choice !== "execute",
 					compactBeforeExecute: choice === "compact",
 					executionModel,
+					prewalkTarget,
 					reviewOwner: pending,
 				});
 				if (executionDispatched) this.#planReviewAnnotationState.delete(annotationStateKey);

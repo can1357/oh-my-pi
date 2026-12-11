@@ -30,7 +30,7 @@ import { shortenEmbeddedPaths, shortenPath, TRUNCATE_LENGTHS } from "../utils/re
 import type { PlanProposalHandler } from "../tools/resolve";
 import { TOOL_COMMAND_TRANSPORT_TOOLS, toolCommandDispatches } from "../tools/tool-commands";
 import { ToolError } from "../tools/tool-errors";
-import type { PlanYolo, Prewalk } from "./agent-session-types";
+import type { ArmPrewalkOptions, PlanYolo, Prewalk } from "./agent-session-types";
 import { PREWALK_PLAN_MESSAGE_TYPE } from "./messages";
 import { PREWALK_MODEL_CHANGE_ROLE } from "./session-entries";
 import type { SessionManager } from "./session-manager";
@@ -170,6 +170,7 @@ export class PrewalkCoordinator {
 	#continuePending = false;
 	#continueNudgesSent = 0;
 	#todoSeen = false;
+	#todoReconciled = false;
 	#ownsTodo: boolean;
 	#planYolo: PlanYolo | undefined;
 	#planYoloPreviousNonMCPPresentation: { enabled: string[]; mounted: string[]; registered: string[] } | undefined;
@@ -245,6 +246,7 @@ export class PrewalkCoordinator {
 		this.#continuePending = false;
 		this.#continueNudgesSent = 0;
 		this.#todoSeen = false;
+		this.#todoReconciled = false;
 	}
 
 	/**
@@ -258,6 +260,25 @@ export class PrewalkCoordinator {
 			this.#clearPrewalkState();
 		}
 		this.#handoff = undefined;
+	}
+
+	/** Silently clears active prewalk state on session switch without restoring the outgoing session's model. */
+	async clearForSessionSwitch(): Promise<void> {
+		if (this.#prewalk) {
+			this.#cancelActiveArm(this.#prewalk);
+		} else {
+			this.#scrubPlanNudge(undefined, true);
+			this.#clearPrewalkState();
+		}
+		this.#selectionEpoch++;
+		this.#switching = undefined;
+		this.#handoff = undefined;
+		this.#autoSuppressed = false;
+		this.#warned.clear();
+		if (this.#ownsTodo) {
+			this.#ownsTodo = false;
+			await this.#host.reconcileBuiltinTools();
+		}
 	}
 
 	/** Retire the outgoing cycle and prepare a configured prewalk for a fresh main session. */
@@ -555,9 +576,10 @@ export class PrewalkCoordinator {
 			});
 		}
 
-		if (!this.#planInjected) {
-			// The plan nudge below asks for a todo list, so its turn brings `todo` in; a tool set that still lacks it
-			// (an exact host-provided list) leaves the gate open.
+		if (!this.#todoReconciled) {
+			// The plan nudge (or post-plan prewalk) asks for a todo list, so its turn brings `todo` in;
+			// a tool set that still lacks it (an exact host-provided list) leaves the gate open.
+			this.#todoReconciled = true;
 			this.#ownsTodo = true;
 			if (!this.#host.getActiveToolNames().includes("todo")) {
 				await this.#host.reconcileBuiltinTools();
@@ -689,17 +711,21 @@ export class PrewalkCoordinator {
 		return true;
 	}
 
+	#cancelActiveArm(active: Prewalk): void {
+		this.#scrubPlanNudge(undefined, true);
+		this.#clearPrewalkState();
+		if (this.#switching === active) {
+			// Cancel the switch in flight; the caller reports or replaces it.
+			this.#switching = undefined;
+			this.#selectionEpoch++;
+		}
+	}
+
 	/** Drops a pending prewalk hand-off (e.g. `prewalk.enabled` turned off); no-op when none is armed. */
 	disarm(): void {
 		const active = this.#prewalk;
 		if (!active) return;
-		this.#scrubPlanNudge(undefined, true);
-		this.#clearPrewalkState();
-		if (this.#switching === active) {
-			// Cancel the switch in flight; it stays silent because this notice already reports it.
-			this.#switching = undefined;
-			this.#selectionEpoch++;
-		}
+		this.#cancelActiveArm(active);
 		this.#host.emitNotice(
 			"info",
 			`Prewalk: disarmed; staying on the active model instead of switching to ${active.target.provider}/${active.target.id}.`,
@@ -707,33 +733,60 @@ export class PrewalkCoordinator {
 		);
 	}
 
-	/** Arms a prewalk immediately for an explicit slash-command request; it takes over a matching auto arm. */
-	arm(target: Model, thinkingLevel?: ConfiguredThinkingLevel): boolean {
+	/**
+	 * Arms a prewalk immediately for an explicit slash-command or plan-approval request; takes over a matching
+	 * auto arm, or replaces any active arm when `options.replace` is set.
+	 */
+	arm(target: Model, thinkingLevel?: ConfiguredThinkingLevel, options?: ArmPrewalkOptions): boolean {
 		const active = this.#prewalk;
-		if (active) {
+		if (active && !options?.replace) {
 			this.#host.emitNotice(
 				"info",
 				`Prewalk: already armed for ${formatModelStringWithRouting(active.target)}, waiting for the first edit/write.`,
 				"prewalk",
 			);
-			const matches = routedModelsAreEqual(active.target, target) && active.thinkingLevel === thinkingLevel;
+			const matches =
+				routedModelsAreEqual(active.target, target) &&
+				active.thinkingLevel === thinkingLevel &&
+				!options?.skipPlanNudge;
 			if (matches) this.#autoArm = undefined;
 			return matches;
 		}
-		return this.#armPending(target, thinkingLevel);
+		if (active) {
+			this.#cancelActiveArm(active);
+		}
+		return this.#armPending(target, thinkingLevel, options);
 	}
 
 	/**
 	 * Arms an inactive prewalk; false for a no-op target. Its plan nudge follows the first completed turn, as at
-	 * startup, so the planner investigates before it is told to stop and plan.
+	 * startup, so the planner investigates before it is told to stop and plan. When `skipPlanNudge` is set (an
+	 * approved plan is already active), the deep-plan nudge is skipped while keeping the todo + first-edit gate.
 	 */
-	#armPending(target: Model, thinkingLevel: ConfiguredThinkingLevel | undefined): boolean {
+	#armPending(
+		target: Model,
+		thinkingLevel: ConfiguredThinkingLevel | undefined,
+		options?: ArmPrewalkOptions,
+	): boolean {
 		const candidate = { target, thinkingLevel };
 		if (this.#isNoop(candidate)) {
 			this.#disarmNoop(candidate);
 			return false;
 		}
 		this.#prewalk = candidate;
+		if (options?.skipPlanNudge) {
+			this.#planInjected = true;
+			this.#continuePending = true;
+			this.#ownsTodo = true;
+			const current = this.#host.model();
+			const fromLabel = current ? `${current.provider}/${current.id}` : "the planning model";
+			this.#host.emitNotice(
+				"info",
+				`Prewalk: staying on ${fromLabel} through todo + first edit/write, then switching to ${target.provider}/${target.id}.`,
+				"prewalk",
+			);
+			return true;
+		}
 		this.#host.emitNotice(
 			"info",
 			`Prewalk: armed for ${target.provider}/${target.id} — will switch at the first edit/write once the todo list exists.`,

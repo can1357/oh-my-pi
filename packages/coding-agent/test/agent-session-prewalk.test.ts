@@ -672,6 +672,27 @@ describe("AgentSession prewalk", () => {
 		expect(created.requested).toEqual(seq(created, "TT"));
 	});
 
+	it("switching sessions clears an armed prewalk without restoring the outgoing session's model", async () => {
+		const created = createSession(run("resumed", "write"), {
+			armed: false,
+			sessionManager: SessionManager.create(tempDir.path(), path.join(tempDir.path(), "switch-active")),
+		});
+		expect(created.session.armPrewalk(created.target)).toBe(true);
+		expect(created.session.getPrewalkState()?.target.id).toBe(created.target.id);
+
+		const manager = SessionManager.create(tempDir.path(), path.join(tempDir.path(), "switch-target"));
+		manager.appendModelChange(`${created.target.provider}/${created.target.id}`);
+		manager.appendMessage({ role: "user", content: "target session task", timestamp: Date.now() });
+		await manager.ensureOnDisk();
+		const file = manager.getSessionFile();
+		if (!file) throw new Error("Expected persisted switch fixture");
+		await manager.close();
+
+		expect(await created.session.switchSession(file)).toBe(true);
+		expect(created.session.getPrewalkState()).toBeUndefined();
+		expect(created.session.model?.id).toBe(created.target.id);
+	});
+
 	// Each row scripts one run; `plan` is the model of every request (P = primary, T = target).
 	it.each<{
 		name: string;
@@ -1212,6 +1233,42 @@ describe("AgentSession prewalk", () => {
 			await created.session.prompt("now edit the file");
 			expect(created.requested.slice(boundary)).toEqual(seq(created, "PPPT"));
 			expect(created.session.model?.id).toBe(created.target.id);
+		});
+	});
+
+	describe("armPrewalk({ skipPlanNudge: true })", () => {
+		it("skips prewalk-plan nudge after an approved plan while still gating handoff on todo + first write", async () => {
+			const created = createSession(
+				[
+					// Turn 1: initializes todo and reads without writing — must NOT inject prewalk-plan.
+					toolCall("t-1", "todo"),
+					toolCall("b-1", "bash"),
+					// Turn 3: lands the first write — hands off to target with prewalk-checklist.
+					toolCall("w-1", "write"),
+					say("implemented"),
+				],
+				{ tools: [bashTool, todoTool, writeTool], armed: false },
+			);
+
+			expect(created.session.armPrewalk(created.target, undefined, { skipPlanNudge: true })).toBe(true);
+			await created.session.prompt("Plan approved. Execute step 1.");
+
+			expect(created.requested).toEqual(seq(created, "PPPT"));
+			expect(created.session.model?.id).toBe(created.target.id);
+			expect(created.nudges.flat()).not.toContain("prewalk-plan");
+			expect(created.nudges.at(-1)).toContain("prewalk-checklist");
+		});
+
+		it("requires replace: true to replace an existing pending arm", () => {
+			const created = createSession([say("ok")], { tools: [todoTool, writeTool], armed: false });
+			const alt = modelOrThrow("claude-opus-4-5");
+			expect(created.session.armPrewalk(alt)).toBe(true);
+			expect(created.session.armPrewalk(created.target, undefined, { skipPlanNudge: true })).toBe(false);
+			expect(created.session.getPrewalkState()?.target.id).toBe(alt.id);
+			expect(created.session.armPrewalk(created.target, undefined, { skipPlanNudge: true, replace: true })).toBe(
+				true,
+			);
+			expect(created.session.getPrewalkState()?.target.id).toBe(created.target.id);
 		});
 	});
 });

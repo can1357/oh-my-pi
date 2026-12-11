@@ -57,6 +57,7 @@ import type { LoopConditionConfig } from "../../modes/view-model/status-line/loo
 import type { LivePhase } from "../../modes/view-model/apps/live-visualizer";
 import type { ConfiguredThinkingLevel } from "../../utils/render-utils";
 import type { ContextBreakdown } from "../../session/context-usage";
+import type { PlanModeStyle } from "../../plan-mode/state";
 import type {
 	Api,
 	AssistantMessage,
@@ -1026,7 +1027,7 @@ export interface ExtensionContext {
 	 * file), which may differ from the `planContent` that `plan_review_requested` reported.
 	 * `input.role` selects an approval's execution tier, matched against `plan_review_requested`'s
 	 * `tiers` by role name; without it the approval runs on the tier selected in the
-	 * overlay's model slider. `role` applies only to approvals (`execute`, `compact`, `keep`).
+	 * overlay's model slider. `role` applies only to approvals (`execute`, `compact`, `keep`, `prewalk`).
 	 * False when that review is not open, the choice is disabled (with `input.role`, on that tier) or
 	 * missing its feedback, `input.role` names no selectable tier or accompanies a non-approval choice,
 	 * or the mode has no plan review.
@@ -1734,8 +1735,8 @@ export interface ToolApprovalResolvedEvent {
 	by: "local" | "extension";
 }
 
-/** Stable ids for the interactive plan review's choices; labels may change (keep's label carries a token count). */
-export type PlanReviewChoice = "execute" | "compact" | "keep" | "refine" | "save";
+/** Stable ids for the interactive plan review's choices; labels may change (keep's and prewalk's labels carry a token count). */
+export type PlanReviewChoice = "execute" | "compact" | "keep" | "prewalk" | "refine" | "save";
 /**
  * A choice of the interactive plan review, delivered in order by `plan_review_requested`. The overlay
  * shows `refine` only while the plan has comments; it is always answerable with feedback.
@@ -1766,7 +1767,7 @@ export interface PlanReviewRequestedEvent {
 	title: string;
 	planFilePath: string;
 	planContent: string;
-	/** Availability for the tier selected when the review opened: `keep` is measured against that tier's context window. */
+	/** Availability for the tier selected when the review opened: `keep` is measured against that tier's context window and `prewalk` against the smaller of the source and that tier's windows. */
 	options: PlanReviewOption[];
 	/** Execution tiers in slider order (not selection order); omitted when fewer than two resolve. */
 	tiers?: PlanReviewTier[];
@@ -1799,7 +1800,7 @@ export type SessionModeRequest =
 
 /** Detached snapshot of the built-in session modes. */
 export interface SessionModeState {
-	plan: { status: "inactive" | "active"; planFilePath?: string };
+	plan: { status: "inactive" | "active"; planFilePath?: string; style?: PlanModeStyle };
 	vibe: { status: "inactive" | "active" };
 	goal: { status: "inactive" | "active" | "paused"; objective?: string; tokenBudget?: number };
 	loop: { status: "inactive" | "active" | "paused" };
