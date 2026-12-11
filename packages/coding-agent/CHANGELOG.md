@@ -4,6 +4,8 @@
 
 ### Added
 
+- Added the `lookup` tool (`lookup.enabled`): places, shopping, flights, hotels, images and companies or people as structured results with prices, ratings and links, served by Parallel ([#22072](https://github.com/can1357/oh-my-pi/pull/22072) by [@Xytronix](https://github.com/Xytronix))
+- Added an OpenStreetMap backend (`osm`) for `lookup` places: Nominatim, then an Overpass tag search. `auto` uses it only with a self-hosted Nominatim (`NOMINATIM_URL`); the public instance is used only when `providers.lookup` is set to `osm` ([#22078](https://github.com/can1357/oh-my-pi/pull/22078) by [@Xytronix](https://github.com/Xytronix))
 - Repeated thinking-only reasoning-extraction refusals can recover without sharing tool output with another model: omp tries configured fallbacks first, then one lower-effort request when available. The next tool round uses the original effort.
 - `/handoff --local` saves a reviewable brief for a fresh session in the same workspace, even if the provider refuses or is offline. It includes the task, tool outcomes and paths named by calls, not assistant reasoning or raw tool output.
 - Turn on `providers.anthropic.dumpRefusals` (Settings → Providers → Privacy → Save Refused Requests) to save each request Claude refuses, with the reply streamed before the refusal, to `~/.omp/logs/http-400-requests/`

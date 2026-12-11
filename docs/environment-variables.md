@@ -441,6 +441,8 @@ therefore completes through the paste-code path.
 | `OLLAMA_CLOUD_API_KEY`                              | Ollama web search provider                                                                                                                                     |
 | `SEARXNG_ENDPOINT`, `SEARXNG_TOKEN`                 | SearXNG endpoint and optional bearer token; fallbacks for `searxng.endpoint` / `searxng.token`, used when the setting is unset, `null`, or blank               |
 | `SEARXNG_BASIC_USERNAME`, `SEARXNG_BASIC_PASSWORD`  | SearXNG HTTP Basic Auth credentials; fallbacks used only when the matching `searxng.basic*` setting is unset or `null` (an empty string is a valid credential) |
+| `NOMINATIM_URL`                                     | OpenStreetMap `lookup` places: self-hosted Nominatim base URL; adds `osm` to the automatic order (otherwise only `providers.lookup = osm` uses the public one) |
+| `OVERPASS_URL`                                      | OpenStreetMap `lookup` places: Overpass interpreter URL instead of `https://overpass-api.de/api/interpreter`                                                   |
 
 Keyless Parallel, Exa, and hosted Firecrawl search can run in the automatic chain while `providers.webKeyless` is enabled (the default). Setting `providers.webKeyless=false` skips these keyless paths, including explicit `web` role and fallback entries; only a per-request selector such as `omp q --model web/exa "…"` can still run them. Keenable joins the automatic chain only with a credential; an explicit `web/keenable` candidate uses its public endpoint without one, subject to the same `providers.webKeyless` rule.
 

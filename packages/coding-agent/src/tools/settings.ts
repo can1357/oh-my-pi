@@ -1274,6 +1274,18 @@ export const cfgSecurityEnabled = register({
 	},
 });
 
+export const cfgLookupEnabled = register({
+	id: "lookup.enabled",
+	type: "boolean",
+	default: false,
+	ui: {
+		tab: "tools",
+		group: "Available Tools",
+		label: "Lookup",
+		description: "Enable the lookup tool for places, shopping, flights, hotels, images and entities",
+	},
+});
+
 export const cfgAskEnabled = register({
 	id: "ask.enabled",
 	type: "boolean",
@@ -1571,6 +1583,7 @@ export const cfgBuiltinToolGates = combine({
 	grep: cfgGrepEnabled,
 	launch: cfgLaunchEnabled,
 	lsp: cfgLspEnabled,
+	lookup: cfgLookupEnabled,
 	security: cfgSecurityEnabled,
 	taskMaxRecursionDepth: cfgTaskMaxRecursionDepth,
 	todo: cfgTodoEnabled,
