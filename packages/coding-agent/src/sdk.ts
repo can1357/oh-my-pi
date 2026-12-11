@@ -78,6 +78,7 @@ import { shouldInlineToolDescriptors } from "./config/inline-tool-descriptors-mo
 import { type HydrateStartupModelCaches, isAuthenticated, kNoAuth, ModelRegistry } from "./config/model-registry";
 import {
 	disabledProviderIds,
+	disabledModelPatterns,
 	formatModelString,
 	formatModelStringWithRouting,
 	getModelMatchPreferences,
@@ -89,6 +90,7 @@ import {
 	resolveAllowedModels,
 	resolveCliModel,
 	resolveConfiguredModelPatterns,
+	resolveDisabledModelKeys,
 	type ResolvedModelRoleValue,
 	resolveModelRoleValue,
 	resolveSessionModelSelector,
@@ -4050,6 +4052,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				// `hasModelAuth` decides whether requests can authenticate.
 				const scopedByEnabledModels = (cfgEnabledModels.get(settings)?.length ?? 0) > 0;
 				const disabledProviders = cfgDisabledProviders.get(settings);
+				const disabledPatterns = disabledModelPatterns(settings);
+				let disabledCandidate: string | undefined;
 				for (const candidate of findRetryFallbackCandidates(
 					fallbackContext,
 					chainKey,
@@ -4066,6 +4070,14 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 						);
 					}
 					if (!resolved.model || !hasModelAuth(resolved.model)) continue;
+					if (
+						resolveDisabledModelKeys([resolved.model], disabledPatterns, settings).has(
+							formatModelString(resolved.model),
+						)
+					) {
+						disabledCandidate ??= formatModelString(resolved.model);
+						continue;
+					}
 					model = resolved.model;
 					initialRetryFallback = retryFallback;
 					modelFallbackMessage = undefined;
@@ -4077,6 +4089,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					adoptThinkingForModel(resolved.model);
 					void prewarmModelConnection(resolved.model);
 					return true;
+				}
+				if (disabledCandidate && !modelFallbackMessage) {
+					modelFallbackMessage = `Fallback model ${disabledCandidate} is disabled by disabledModels`;
 				}
 				return false;
 			};
@@ -4125,9 +4140,16 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 							settings,
 							matchPreferences: modelMatchPreferences,
 						}).model;
-						const defaultReason = inCatalog
-							? `Default model ${configuredDefault} is unavailable (no credentials, or not in enabledModels)`
-							: `Default model ${configuredDefault} not found`;
+						const defaultDisabled =
+							inCatalog &&
+							resolveDisabledModelKeys([inCatalog], disabledModelPatterns(settings), settings).has(
+								formatModelString(inCatalog),
+							);
+						const defaultReason = defaultDisabled
+							? `Default model ${configuredDefault} is disabled by disabledModels`
+							: inCatalog
+								? `Default model ${configuredDefault} is unavailable (no credentials, or not in enabledModels)`
+								: `Default model ${configuredDefault} not found`;
 						// Keep an earlier diagnostic (a saved session model that could not be restored).
 						modelFallbackMessage = modelFallbackMessage
 							? `${modelFallbackMessage}. ${defaultReason}`
@@ -4157,7 +4179,10 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				modelRegistry,
 				modelMatchPreferences,
 				disabledProviderIds(settings),
-				{ beforeRefresh: discoveryInFlight ? () => discoveryInFlight : undefined },
+				{
+					beforeRefresh: discoveryInFlight ? () => discoveryInFlight : undefined,
+					settings,
+				},
 			);
 			prewalk = selection.prewalk;
 			deferredPrewalk = undefined;

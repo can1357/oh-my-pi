@@ -20,7 +20,9 @@ import { classifyDifficulty } from "../auto-thinking/classifier";
 import { cfgOffline } from "../config/auxiliary-model-policy";
 import type { ModelRegistry } from "../config/model-registry";
 import {
+	disabledModelPatterns,
 	disabledProviderIds,
+	filterAvailableModelsByDisabledPatterns,
 	filterAvailableModelsByEnabledPatterns,
 	findScopedModelIndex,
 	formatModelStringWithRouting,
@@ -442,7 +444,11 @@ export class ModelControls {
 	 * still guard on `models.length`).
 	 */
 	getRoleModelCycle(roleOrder: readonly string[]): RoleModelCycle | undefined {
-		const availableModels = this.#host.modelRegistry.getAvailable();
+		const availableModels = filterAvailableModelsByDisabledPatterns(
+			this.#host.modelRegistry.getAvailable(),
+			disabledModelPatterns(this.#host.settings),
+			this.#host.settings,
+		);
 		if (availableModels.length === 0 || !this.#model) return undefined;
 		return resolveRoleModelCycle(
 			this.#host.settings,
@@ -535,7 +541,11 @@ export class ModelControls {
 
 	async #cycleAvailableModel(direction: "forward" | "backward"): Promise<ModelCycleResult | undefined> {
 		const previousEditMode = this.#host.resolveActiveEditMode();
-		const availableModels = this.#host.modelRegistry.getAvailable();
+		const availableModels = filterAvailableModelsByDisabledPatterns(
+			this.#host.modelRegistry.getAvailable(),
+			disabledModelPatterns(this.#host.settings),
+			this.#host.settings,
+		);
 		if (availableModels.length <= 1) return undefined;
 
 		const currentModel = this.#model;
@@ -564,15 +574,14 @@ export class ModelControls {
 	}
 
 	/**
-	 * Get all available models with valid API keys, filtered by `enabledModels` when configured.
+	 * Get all available models with valid API keys, filtered by `enabledModels`/`disabledModels` when configured.
 	 * `roleLookup` resolves role aliases in the patterns (default: the current roles).
 	 * See {@link filterAvailableModelsByEnabledPatterns} for supported pattern forms and limitations.
 	 */
 	getAvailableModels(roleLookup?: ModelRoleLookup): Model[] {
 		const all = this.#host.modelRegistry.getAvailable();
 		const patterns = cfgEnabledModels.get(this.#host.settings);
-		if (!patterns || patterns.length === 0) return all;
-		return filterAvailableModelsByEnabledPatterns(all, patterns, this.#host.settings, roleLookup);
+		return filterAvailableModelsByEnabledPatterns(all, patterns ?? [], this.#host.settings, roleLookup);
 	}
 
 	/**

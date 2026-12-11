@@ -1,6 +1,7 @@
 import type { ModelRegistry } from "../config/model-registry";
 import { type ModelMatchPreferences, type ResolveCliModelResult, resolveCliModel } from "../config/model-resolver";
 import { parseModelString } from "../config/model-selector";
+import type { Settings } from "../config/settings";
 import type { Prewalk } from "./agent-session";
 
 /** Resolve prewalk with the same ordering before and after extension registration. */
@@ -13,10 +14,16 @@ export async function resolvePrewalkTarget(
 	{
 		deferUnregistered = false,
 		beforeRefresh,
-	}: { deferUnregistered?: boolean; beforeRefresh?: () => Promise<void> } = {},
+		settings,
+	}: {
+		deferUnregistered?: boolean;
+		beforeRefresh?: () => Promise<void>;
+		settings?: Settings;
+	} = {},
 ): Promise<{ prewalk?: Prewalk; warnings: string[]; deferred: boolean }> {
 	let refreshedProviders: Set<string> | undefined;
-	const resolveCandidate = (pattern: string) => resolveCliModel({ cliModel: pattern, modelRegistry, preferences });
+	const resolveCandidate = (pattern: string) =>
+		resolveCliModel({ cliModel: pattern, modelRegistry, preferences, settings });
 	let authenticated: ResolveCliModelResult | undefined;
 	let firstUnauthenticated: ResolveCliModelResult | undefined;
 	let lastResolution: ResolveCliModelResult | undefined;

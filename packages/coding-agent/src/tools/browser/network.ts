@@ -4,6 +4,7 @@ import * as path from "node:path";
 import { untilAborted } from "@oh-my-pi/pi-utils";
 import type { HTTPRequest, HTTPResponse, Page } from "puppeteer-core";
 import { ToolError } from "../tool-errors";
+import { globToRegExp } from "../../utils/glob";
 
 /** Maximum number of request records retained per tab; the oldest are evicted first. */
 export const REQUEST_LOG_LIMIT = 200;
@@ -690,20 +691,7 @@ export function samePattern(left: NetworkPattern, right: NetworkPattern): boolea
 	return left.source === right.source && left.flags === right.flags;
 }
 
-/** Compile a URL glob (`*` within a path segment, `**` across segments) into an anchored RegExp. */
-export function globToRegExp(glob: string): RegExp {
-	let source = "^";
-	for (let index = 0; index < glob.length; index++) {
-		const character = glob[index]!;
-		if (character === "*") {
-			if (glob[index + 1] === "*") {
-				source += ".*";
-				index++;
-			} else source += "[^/]*";
-		} else source += /[\\^$.*+?()[\]{}|]/.test(character) ? `\\${character}` : character;
-	}
-	return new RegExp(`${source}$`);
-}
+export { globToRegExp };
 
 /**
  * A URL string pattern as URL waits and the request-log filter read it: with a `*` it is a glob, as `tab.route()`

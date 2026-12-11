@@ -45,6 +45,7 @@ import {
 import { modelKind } from "@oh-my-pi/pi-catalog/types";
 import { DEFAULT_MODEL_PER_PROVIDER } from "@oh-my-pi/pi-catalog/provider-models";
 import { fuzzyMatch } from "../utils/fuzzy";
+import { globToRegExp } from "../utils/glob";
 import { logger } from "@oh-my-pi/pi-utils";
 import {
 	AUTO_THINKING,
@@ -2111,8 +2112,9 @@ export function resolveRoleSelection(
 	availableModels: Model<Api>[],
 ): { role: string; model: Model<Api>; thinkingLevel?: ConfiguredThinkingLevel } | undefined {
 	const matchPreferences = getModelMatchPreferences(settings);
+	const pool = filterAvailableModelsByDisabledPatterns(availableModels, disabledModelPatterns(settings), settings);
 	for (const role of roles) {
-		const resolved = resolveModelRoleValue(settings.getModelRole(role), availableModels, {
+		const resolved = resolveModelRoleValue(settings.getModelRole(role), pool, {
 			settings,
 			matchPreferences,
 		});
@@ -2135,7 +2137,8 @@ export function resolveAdvisorRoleSelection(
 	settings: Settings,
 	availableModels: Model<Api>[],
 ): { model: Model<Api>; thinkingLevel?: ConfiguredThinkingLevel } | undefined {
-	const resolved = resolveModelRoleValue(formatModelRoleAlias("advisor"), availableModels, {
+	const pool = filterAvailableModelsByDisabledPatterns(availableModels, disabledModelPatterns(settings), settings);
+	const resolved = resolveModelRoleValue(formatModelRoleAlias("advisor"), pool, {
 		settings,
 		matchPreferences: getModelMatchPreferences(settings),
 	});
@@ -2192,7 +2195,7 @@ export async function resolveModelScope(
 
 	for (const pattern of patterns) {
 		// Check if pattern contains glob characters
-		if (pattern.includes("*") || pattern.includes("?") || pattern.includes("[")) {
+		if (isGlobPattern(pattern)) {
 			// Extract optional thinking level suffix (e.g., "provider/*:high") only
 			// after literal `:max` globs had a chance to match real model IDs.
 			const {
@@ -2263,49 +2266,38 @@ export function disabledModelPatterns(settings?: Settings): readonly string[] {
 	return settings ? cfgDisabledModels.get(settings) : [];
 }
 
+/** Whether a scope pattern is a glob (matches through the glob matchers, not exact/fuzzy). */
+function isGlobPattern(pattern: string): boolean {
+	return pattern.includes("*") || pattern.includes("?") || pattern.includes("[");
+}
+
 /**
  * Models a denylist glob matches when `*` may cross `/`. Aggregator ids embed slashes
  * (`kilo/meta/muse-ember-1.1:free`), which Bun.Glob segment matching cannot express as
  * `kilo/*:free`; selectors are not paths, so `*` matches any characters here.
  */
 function matchingCrossingGlobModels(pattern: string, available: readonly Model<Api>[]): Model<Api>[] {
-	let source = "^";
-	const lower = pattern.toLowerCase();
-	for (let i = 0; i < lower.length; i++) {
-		const char = lower[i];
-		if (char === "*") {
-			source += ".*";
-		} else if (char === "?") {
-			source += ".";
-		} else if (char === "[") {
-			const close = lower.indexOf("]", i + 1);
-			if (close > i + 1) {
-				const body = lower.slice(i + 1, close);
-				source += `[${body.startsWith("!") ? `^${body.slice(1)}` : body}]`;
-				i = close;
-			} else {
-				source += "\\[";
-			}
-		} else {
-			source += char.replace(/[.+^${}()|\\]/g, "\\$&");
-		}
-	}
-	const regex = new RegExp(`${source}$`);
+	const regex = globToRegExp(pattern.toLowerCase(), { starCrossesSlash: true });
 	return available.filter(model => {
 		const fullId = `${model.provider}/${model.id}`.toLowerCase();
 		return regex.test(fullId) || regex.test(model.id.toLowerCase());
 	});
 }
 
+/** Shared matching inputs for denylist patterns, built once per {@link resolveDisabledModelKeys} call. */
+interface DisabledPatternMatchContext {
+	preferenceContext: ModelPreferenceContext;
+	settings?: Settings;
+	roleLookup?: ModelRoleLookup;
+}
+
 /** Concrete models matched by one denylist pattern, through the same matchers as an enabledModels scope. */
 function disabledPatternMatches(
 	pattern: string,
 	available: Model<Api>[],
-	context: ModelPreferenceContext,
-	settings: Settings | undefined,
-	roleLookup: ModelRoleLookup | undefined,
+	matchContext: DisabledPatternMatchContext,
 ): Model<Api>[] {
-	if (pattern.includes("*") || pattern.includes("?") || pattern.includes("[")) {
+	if (isGlobPattern(pattern)) {
 		const byKey = new Map<string, Model<Api>>();
 		for (const model of resolveGlobScopePattern(pattern, available).models) {
 			byKey.set(formatModelString(model), model);
@@ -2315,11 +2307,12 @@ function disabledPatternMatches(
 		}
 		return [...byKey.values()];
 	}
+	const { preferenceContext, settings, roleLookup } = matchContext;
 	if ((roleLookup || settings) && modelRoleAliasPrefixLength(pattern) !== undefined) {
 		const { model } = resolveModelRoleValue(pattern, available, { settings, roleLookup });
 		return model ? [model] : [];
 	}
-	const { model } = matchPatternWithContext(pattern, available, context);
+	const { model } = matchPatternWithContext(pattern, available, preferenceContext);
 	return model ? [model] : [];
 }
 
@@ -2338,12 +2331,16 @@ export function resolveDisabledModelKeys(
 	const disabled = new Set<string>();
 	if (patterns.length === 0) return disabled;
 	const models = [...available];
-	const context = buildPreferenceContext(models, getModelMatchPreferences(settings));
+	const matchContext: DisabledPatternMatchContext = {
+		preferenceContext: buildPreferenceContext(models, getModelMatchPreferences(settings)),
+		settings,
+		roleLookup,
+	};
 	for (const rawPattern of patterns) {
 		const negated = rawPattern.startsWith("!");
 		const pattern = negated ? rawPattern.slice(1) : rawPattern;
 		if (!pattern) continue;
-		for (const model of disabledPatternMatches(pattern, models, context, settings, roleLookup)) {
+		for (const model of disabledPatternMatches(pattern, models, matchContext)) {
 			const key = formatModelString(model);
 			if (negated) disabled.delete(key);
 			else disabled.add(key);
@@ -2444,7 +2441,7 @@ export function filterAvailableModelsByEnabledPatterns(
 	};
 
 	for (const pattern of patterns) {
-		if (pattern.includes("*") || pattern.includes("?") || pattern.includes("[")) {
+		if (isGlobPattern(pattern)) {
 			for (const model of resolveGlobScopePattern(pattern, available).models) {
 				addAllowed(model);
 			}
@@ -2623,26 +2620,29 @@ export function resolveCliModel(options: CliModelOptions): ResolveCliModelResult
 	const blocked = cliProvider
 		? scope.all.find(model => model.provider.toLowerCase() === cliProvider.toLowerCase())?.provider
 		: unfiltered?.provider;
+	const refusal = (
+		error: string,
+		denied: { disabledProvider?: string; disabledModel?: string },
+	): ResolveCliModelResult => ({
+		model: undefined,
+		selector: undefined,
+		thinkingLevel: undefined,
+		warning: enabled.warning,
+		error,
+		...denied,
+	});
 	if (blocked !== undefined && disabled.has(blocked)) {
-		return {
-			model: undefined,
-			selector: undefined,
-			thinkingLevel: undefined,
-			warning: enabled.warning,
-			error: `Provider "${blocked}" is disabled. Remove "${blocked}" from disabledProviders to use "${cliModel.trim()}".`,
-			disabledProvider: blocked,
-		};
+		return refusal(
+			`Provider "${blocked}" is disabled. Remove "${blocked}" from disabledProviders to use "${cliModel.trim()}".`,
+			{ disabledProvider: blocked },
+		);
 	}
 	if (unfiltered && isDisabledModel(unfiltered)) {
 		const selector = formatModelString(unfiltered);
-		return {
-			model: undefined,
-			selector: undefined,
-			thinkingLevel: undefined,
-			warning: enabled.warning,
-			error: `Model "${selector}" is disabled by disabledModels. Remove the matching pattern from disabledModels to use "${cliModel.trim()}".`,
-			disabledModel: selector,
-		};
+		return refusal(
+			`Model "${selector}" is disabled by disabledModels. Remove the matching pattern from disabledModels to use "${cliModel.trim()}".`,
+			{ disabledModel: selector },
+		);
 	}
 	return enabled;
 }

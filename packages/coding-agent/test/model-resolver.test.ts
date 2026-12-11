@@ -31,6 +31,7 @@ import {
 	resolveModelRoleValue,
 	resolveModelScope,
 	resolveRoleChain,
+	resolveRoleSelection,
 	resolveSessionModelSelector,
 	scopeAllowList,
 	rolePriorityDefaults,
@@ -1532,6 +1533,21 @@ describe("disabledModels filtering", () => {
 		const result = cli(SONNET, { settings });
 		expect(route(result.model)).toBe(SONNET);
 		expect(result.error).toBeUndefined();
+	});
+
+	test("the sync enabled-pattern filter applies disabledModels even with no enabled patterns", () => {
+		const settings = Settings.isolated({ disabledModels: [SONNET] });
+		expect(routesOf(filterAvailableModelsByEnabledPatterns(mockModels, [], settings))).toEqual(["openai/gpt-4o"]);
+	});
+
+	test("resolveRoleSelection skips a role whose model is disabled", () => {
+		const settings = Settings.isolated({
+			modelRoles: { slow: SONNET, default: "openai/gpt-4o" },
+			disabledModels: [SONNET],
+		});
+		const resolved = resolveRoleSelection(["slow", "default"], settings, mockModels);
+		expect(resolved?.role).toBe("default");
+		expect(route(resolved?.model)).toBe("openai/gpt-4o");
 	});
 });
 

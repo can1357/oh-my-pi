@@ -6,7 +6,11 @@ import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { parseArgs } from "@oh-my-pi/pi-coding-agent/cli/args";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { formatModelStringWithRouting, resolveModelScope } from "@oh-my-pi/pi-coding-agent/config/model-resolver";
-import { cfgEnabledModels, cfgModelProviderOrder } from "@oh-my-pi/pi-coding-agent/config/model-settings";
+import {
+	cfgDisabledModels,
+	cfgEnabledModels,
+	cfgModelProviderOrder,
+} from "@oh-my-pi/pi-coding-agent/config/model-settings";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import {
 	buildSessionOptions,
@@ -139,6 +143,23 @@ describe("watchScopedModelSettings", () => {
 
 		await watch(session, registry, settings, () => cfgModelProviderOrder.override(settings, ["vercel-ai-gateway"]));
 		expect(providers()).toEqual(["vercel-ai-gateway"]);
+	});
+
+	it("filters disabledModels out of the startup scope", async () => {
+		const settings = Settings.isolated({ enabledModels: ["prov/a", "prov/b"], disabledModels: ["prov/b"] });
+		const registry = new FakeRegistry([model("a"), model("b")]);
+		const scoped = await resolveScopedModels(parseArgs([]), registry, settings);
+		expect(scoped.map(entry => entry.model.id)).toEqual(["a"]);
+	});
+
+	it("removes a model from the scope when disabledModels disables it live", async () => {
+		const settings = Settings.isolated({ enabledModels: ["prov/a", "prov/b"] });
+		const registry = new FakeRegistry([model("a"), model("b")]);
+		const session = new FakeSession(await startupScope(["prov/a", "prov/b"], registry, settings));
+		expect(ids(session)).toEqual(["a", "b"]);
+
+		await watch(session, registry, settings, () => cfgDisabledModels.set(settings, ["prov/a"]));
+		expect(ids(session)).toEqual(["b"]);
 	});
 });
 

@@ -232,7 +232,7 @@ disabledProviders:
 
 Ids are exact and the two namespaces do not collide by accident: `google` disables the Google model backend, while `claude` disables Claude's discovery files. Disabling a discovery provider is heavier than it looks — disabling `claude`, for instance, also drops Claude-discovered MCP servers, commands, skills, hooks, tools, and settings, not only `CLAUDE.md`. To drop the context file alone and keep everything else the provider contributes, use [`disabledExtensions`](#disabling-a-single-context-file) instead.
 
-Only `enabledModels` and `disabledProviders` support **path-scoped** entries, so you can vary provider availability per subtree:
+Only `enabledModels`, `disabledModels`, and `disabledProviders` support **path-scoped** entries, so you can vary provider availability per subtree:
 
 ```yaml
 disabledProviders:
@@ -273,7 +273,7 @@ Two everyday uses:
 - **Non-interactive runs.** A user-level context file written for your own interactive sessions is usually wrong for `-p` runs driven by another program, which arrive with their own instructions. Disabling it in a `--config` overlay keeps your interactive setup untouched.
 - **Delegated work.** When one agent drives another, the caller's own operating instructions travel into the callee's prompt as user-level context and can contradict the task it was actually given.
 
-`disabledExtensions` is not path-scoped: only `enabledModels`, `disabledProviders`, `bash.patterns`, `bashInterceptor.patterns`, and `toolInterceptor.rules` accept the `path:` form. Non-empty project and `--config` lists add to the global list instead of replacing it; an empty `[]` or a session override replaces it. List an id in `enabledExtensions` to keep it on where a lower layer disables it.
+`disabledExtensions` is not path-scoped: only `enabledModels`, `disabledModels`, `disabledProviders`, `bash.patterns`, `bashInterceptor.patterns`, and `toolInterceptor.rules` accept the `path:` form. Non-empty project and `--config` lists add to the global list instead of replacing it; an empty `[]` or a session override replaces it. List an id in `enabledExtensions` to keep it on where a lower layer disables it.
 
 Browse the ids interactively with `/extensions`, which lists every discovered context file with its level, source, and current state, and toggles the same setting.
 
