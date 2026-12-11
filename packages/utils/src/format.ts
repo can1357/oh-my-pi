@@ -42,9 +42,11 @@ export function formatNumber(n: number, maxFractionDigits?: number): string {
 		return Number(n.toFixed(maxFractionDigits)).toString();
 	}
 	if (n < 10_000) return `${trim1(n / 1_000)}K`;
-	if (n < 1_000_000) return `${Math.round(n / 1_000)}K`;
+	// Switch units where the rounded value would reach 1000, not at 1000 exactly:
+	// 999,600 rounds to 1000K, which should read 1M.
+	if (n < 999_500) return `${Math.round(n / 1_000)}K`;
 	if (n < 10_000_000) return `${trim1(n / 1_000_000)}M`;
-	if (n < 1_000_000_000) return `${Math.round(n / 1_000_000)}M`;
+	if (n < 999_500_000) return `${Math.round(n / 1_000_000)}M`;
 	if (n < 10_000_000_000) return `${trim1(n / 1_000_000_000)}B`;
 	return `${Math.round(n / 1_000_000_000)}B`;
 }
@@ -55,15 +57,22 @@ function trim1(n: number): string {
 	return s.endsWith(".0") ? s.slice(0, -2) : s;
 }
 
+const BYTE_UNITS = ["KB", "MB", "GB"] as const;
+
 /**
  * Format a byte count to a human-readable string.
  * Examples: "512B", "1.5KB", "2.3MB", "1.2GB"
  */
 export function formatBytes(bytes: number): string {
 	if (bytes < 1024) return `${bytes}B`;
-	if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)}KB`;
-	if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)}MB`;
-	return `${(bytes / (1024 * 1024 * 1024)).toFixed(1)}GB`;
+	let value = bytes / 1024;
+	let unit = 0;
+	// Move up a unit when the one-decimal value would print as 1024.0 (e.g. 1 MiB - 1 byte).
+	while (unit < BYTE_UNITS.length - 1 && Number(value.toFixed(1)) >= 1024) {
+		value /= 1024;
+		unit++;
+	}
+	return `${value.toFixed(1)}${BYTE_UNITS[unit]}`;
 }
 
 /**
