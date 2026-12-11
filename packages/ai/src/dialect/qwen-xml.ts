@@ -69,13 +69,19 @@ export class QwenXmlInbandScanner implements InbandScanner {
 				break;
 			}
 
+			const singular = this.#sectionClose === SINGULAR_CLOSE;
+			const opener = singular ? SINGULAR_OPEN : PLURAL_OPEN;
 			const close = this.#buffer.indexOf(this.#sectionClose);
 			if (close < 0) {
-				if (flush) this.#buffer = "";
+				// An unterminated section is no call: what the model wrote stays visible.
+				if (flush) {
+					events.push({ type: "text", text: opener + this.#buffer });
+					this.#buffer = "";
+				}
 				break;
 			}
 			const section = this.#buffer.slice(0, close);
-			const singular = this.#sectionClose === SINGULAR_CLOSE;
+			const callsBefore = events.length;
 			// Self-closing call elements (`<read path="…" />`) are a plural-section
 			// shape only. A singular `<tool_call>` body is a function block or a
 			// hermes-JSON object; scanning it for elements would turn any `<br/>`
@@ -103,6 +109,10 @@ export class QwenXmlInbandScanner implements InbandScanner {
 			// routes here. Reuse the hermes parser so those calls are not swallowed.
 			if (singular && !sawFunctionBlock) {
 				emitHermesToolCall(section, `call_${crypto.randomUUID().replace(/-/g, "").slice(0, 24)}`, false, events);
+			}
+			// A section no shape parses is literal text the model wrote, not a call to swallow.
+			if (events.length === callsBefore) {
+				events.push({ type: "text", text: opener + section + this.#sectionClose });
 			}
 			this.#buffer = this.#buffer.slice(close + this.#sectionClose.length);
 			this.#insideSection = false;

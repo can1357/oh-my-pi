@@ -447,10 +447,11 @@ describe("StreamMarkupHealing Qwen XML pattern", () => {
 		}
 	});
 
-	it("preserves text around a complete tool-call section and drops an incomplete one", () => {
+	it("preserves text around a complete tool-call section and shows an unterminated one as text", () => {
 		const events = new StreamMarkupHealing({ pattern: "qwen" }).feedEvents(`Before\n${leaked}\nAfter`);
 		expect(events.map(event => event.type)).toEqual(["text", "toolCall", "text"]);
-		expect(heal("qwen", '<tool_calls><read path="/etc/host')).toEqual({ visible: "", calls: [] });
+		const unterminated = '<tool_calls><read path="/etc/host';
+		expect(heal("qwen", unterminated)).toEqual({ visible: unterminated, calls: [] });
 	});
 });
 
@@ -486,10 +487,19 @@ describe("StreamMarkupHealing Qwen-Coder function-call leak pattern", () => {
 		expect(callArgs(events.flatMap(event => (event.type === "toolCall" ? [event.call] : [])))).toEqual([
 			["bash", { command: "echo PROBE-COMMENT-TRICK", timeout: 15 }],
 		]);
-		expect(heal("qwen", "<tool_call>\n<function=bash>\n<parameter=command>\necho par")).toEqual({
-			visible: "",
-			calls: [],
-		});
+		const unterminated = "<tool_call>\n<function=bash>\n<parameter=command>\necho par";
+		for (const { visible, calls } of healBoth("qwen", unterminated)) {
+			expect(visible).toBe(unterminated);
+			expect(calls).toEqual([]);
+		}
+	});
+
+	it("shows a literal singular section that parses as no call as text", () => {
+		const literal = "Wrap calls like <tool_call>name and args</tool_call> in replies.";
+		for (const { visible, calls } of healBoth("qwen", literal)) {
+			expect(visible).toBe(literal);
+			expect(calls).toEqual([]);
+		}
 	});
 
 	it("keeps a string-typed parameter verbatim even when it parses as JSON", () => {
