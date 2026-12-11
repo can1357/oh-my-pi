@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed background `/compact handoff` summaries being discarded when threshold auto-compaction starts during generation.
+
 ## [19.5.1] - 2026-12-11
 
 ### Added
