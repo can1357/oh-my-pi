@@ -10,7 +10,6 @@ import type { AgentSession, PromptOptions } from "../session/agent-session";
 import { ASYNC_RESULT_MESSAGE_TYPE } from "../session/async-job-delivery";
 import { isUserInterruptAbort } from "../session/messages";
 import { buildNamedToolChoice } from "../utils/tool-choice";
-import type { YieldItem } from "./task-details";
 
 const MAX_YIELD_RETRIES = 3;
 
