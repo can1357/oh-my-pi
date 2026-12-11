@@ -585,3 +585,45 @@ describe("EventController custom queued-message refresh", () => {
 		expect(none.addMessageToChat).toHaveBeenCalledTimes(1);
 	});
 });
+
+describe("compaction skill replay origin release authority", () => {
+	it("releases a refused cohort once when compaction flush replays a skill", async () => {
+		const retained = "retained before compaction skill replay";
+		const replay = hold();
+		const mock = createMockModel({
+			responses: [{ content: ["seeded"] }, replay.response],
+			handler: { content: ["answered"] },
+		});
+		const harness = await createModeHarness({
+			agent: { streamFn: mock.stream, convertToLlm },
+			setup: ({ authStorage }) => authStorage.keys.setRuntime("anthropic", "test-key"),
+			session: () => ({ settings: Settings.isolated({ "compaction.enabled": false, "retry.enabled": false }) }),
+		});
+		const { mode, session } = harness;
+		try {
+			for (const [name, skill] of skillCommands) mode.skillCommands.set(name, skill);
+			await session.prompt("seed");
+			refuseFirstPreparation(session.agent, new RangeError("queued task refused"));
+			await session.followUp(retained);
+			await session.waitForIdle();
+			expect(recordedUserMessages(session.messages, retained)).toBe(0);
+
+			mode.compactionQueuedMessages = [{ text: SKILL_INPUT, mode: "steer" }];
+			await new UiHelpers(mode).flushCompactionQueue({ willRetry: false });
+			await replay.reached;
+			replay.release();
+			await session.waitForIdle();
+
+			expect(mock.calls.some(call => JSON.stringify(call.context.messages).includes("Do the thing."))).toBe(true);
+			expect(recordedUserMessages(session.messages, retained)).toBe(1);
+			expect(mode.compactionQueuedMessages).toEqual([]);
+			await session.followUp("later explicit request");
+			await session.waitForIdle();
+			expect(recordedUserMessages(session.messages, retained)).toBe(1);
+			expect(session.agent.hasQueuedMessages()).toBe(false);
+		} finally {
+			replay.release();
+			await harness.dispose();
+		}
+	});
+});

@@ -38,6 +38,7 @@ import type {
 	UsageFallbackConfirmation,
 } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import {
+	convertToLlm,
 	type CustomMessage,
 	SILENT_ABORT_MARKER,
 	USER_INTERRUPT_LABEL,
@@ -71,6 +72,8 @@ import {
 } from "@oh-my-pi/pi-utils/acp";
 import { TOOL_NAME as DELAYED_MCP_TOOL_NAME } from "./fixtures/delayed-tool-mcp";
 import { createTestSession, disposeTestSessions, harnessDir } from "./helpers/t-agent-session-7";
+import { refuseFirstPreparation } from "../../agent/test/helpers";
+import { recordedUserMessages } from "./helpers/queued-message-fixtures";
 
 import { cfgMcpAcpServers, cfgMcpStartupTimeoutMs } from "@oh-my-pi/pi-coding-agent/mcp/settings";
 import { cfgPlanAutosave, cfgPlanAutosaveDir, cfgPlanEnabled } from "@oh-my-pi/pi-coding-agent/plan-mode/settings";
@@ -181,7 +184,6 @@ class FakeAgentSession {
 	followUpCalls: QueuedText[] = [];
 	joinActiveTurnCalls: Array<QueuedText & { queue: "steering" | "followUp" }> = [];
 	customMessages: Array<{ customType: string; content: CustomMessage["content"]; details?: unknown }> = [];
-	customMessageOptions: Array<{ streamingBehavior?: "steer" | "followUp"; queueChipText?: string } | undefined> = [];
 	skillsSettings = { enableSkillCommands: true };
 	skills: Array<{ name: string; description: string; filePath: string; baseDir: string; source: string }> = [];
 	buildUserSkillPrompt = buildSkillPromptMessage;
@@ -253,12 +255,12 @@ class FakeAgentSession {
 		return true;
 	}
 
-	async promptCustomMessage(
-		message: { customType: string; content: CustomMessage["content"]; details?: unknown },
-		options?: { streamingBehavior?: "steer" | "followUp"; queueChipText?: string },
-	): Promise<void> {
+	async promptCustomMessage(message: {
+		customType: string;
+		content: CustomMessage["content"];
+		details?: unknown;
+	}): Promise<void> {
 		this.customMessages.push(message);
-		this.customMessageOptions.push(options);
 		this.isStreaming = true;
 		const reply = makeAssistantMessage("skill pong");
 		this.finishTurn(reply, [textDelta(reply, "skill pong")]);
@@ -3348,4 +3350,66 @@ describe("ACP agent MCP server configuration (late-connecting servers)", () => {
 			database.close();
 		}
 	}, 20_000);
+});
+
+describe("ACP skill origin release authority", () => {
+	afterEach(async () => {
+		vi.restoreAllMocks();
+		await disposeTestSessions();
+	});
+
+	it("releases a refused cohort once when an ACP client invokes a skill", async () => {
+		const cwd = harnessDir().path();
+		const filePath = harnessDir().join("origin", "SKILL.md");
+		const marker = "ACP-ORIGIN-SKILL-BODY";
+		const retained = "retained before ACP skill";
+		await Bun.write(filePath, `---\nname: origin\ndescription: Origin test\n---\n${marker}\n`);
+		const { session, mock } = createTestSession({
+			mock: { handler: { content: ["answered"] } },
+			agent: { convertToLlm },
+			sessionManager: SessionManager.inMemory(cwd),
+			config: {
+				skillsSettings: { enableSkillCommands: true },
+				skills: [{ name: "origin", description: "", filePath, baseDir: path.dirname(filePath), source: "test" }],
+			},
+		});
+		await session.prompt("seed");
+		refuseFirstPreparation(session.agent, new RangeError("queued task refused"));
+		await session.followUp(retained);
+		await session.waitForIdle();
+		expect(recordedUserMessages(session.messages, retained)).toBe(0);
+		const clientToAgent = new TransformStream<Uint8Array>();
+		const agentToClient = new TransformStream<Uint8Array>();
+		const client = new ClientSideConnection(
+			() => ({
+				requestPermission: async () => ({ outcome: { outcome: "selected", optionId: "allow_once" } }),
+				sessionUpdate: async () => {},
+			}),
+			ndJsonStream(clientToAgent.writable, agentToClient.readable),
+		);
+		const server = createAcpConnection(
+			ndJsonStream(agentToClient.writable, clientToAgent.readable),
+			async () => session,
+		);
+		try {
+			await client.initialize({ protocolVersion: 1, clientCapabilities: {} });
+			const { sessionId } = await client.newSession({ cwd, mcpServers: [] });
+
+			await client.prompt({ sessionId, prompt: [{ type: "text", text: "/skill:origin inspect" }] });
+			await session.waitForIdle();
+
+			expect(mock.calls.some(call => JSON.stringify(call.context.messages).includes(marker))).toBe(true);
+			expect(recordedUserMessages(session.messages, retained)).toBe(1);
+			await client.prompt({ sessionId, prompt: [{ type: "text", text: "later explicit request" }] });
+			await session.waitForIdle();
+			expect(recordedUserMessages(session.messages, retained)).toBe(1);
+			expect(session.agent.hasQueuedMessages()).toBe(false);
+			await client.closeSession({ sessionId });
+		} finally {
+			await clientToAgent.writable.close();
+			await server.closed;
+			await agentToClient.writable.close();
+			await client.closed;
+		}
+	});
 });

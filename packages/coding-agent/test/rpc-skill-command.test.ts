@@ -14,9 +14,15 @@ import {
 } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-prompt-results";
 import type { RpcPromptResultFrame } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-types";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
-import { SKILL_PROMPT_MESSAGE_TYPE, USER_INTERRUPT_LABEL } from "@oh-my-pi/pi-coding-agent/session/messages";
+import {
+	convertToLlm,
+	SKILL_PROMPT_MESSAGE_TYPE,
+	USER_INTERRUPT_LABEL,
+} from "@oh-my-pi/pi-coding-agent/session/messages";
 import * as imageLoading from "@oh-my-pi/pi-coding-agent/utils/image-loading";
 import { removeWithRetries, Snowflake, withTimeout } from "@oh-my-pi/pi-utils";
+import { refuseFirstPreparation } from "../../agent/test/helpers";
+import { recordedUserMessages } from "./helpers/queued-message-fixtures";
 import { createTestSession, disposeTestSessions, holdApiKey, onDispose } from "./helpers/t-agent-session-7";
 
 type PromptCustomMessage = RpcSkillCommandSession["promptCustomMessage"];
@@ -329,5 +335,34 @@ describe("dispatchRpcSkillPrompt", () => {
 		const { session, calls } = recordingSession();
 		expect(await dispatch(session, { images: [image] })).toEqual({ agentInvoked: true });
 		expect(calls[0]?.[0].content).toEqual([{ type: "text", text: expect.stringContaining(BODY) }, image]);
+	});
+});
+
+describe("RPC skill origin release authority", () => {
+	test("releases a refused cohort once when an RPC skill command is dispatched", async () => {
+		const retained = "retained before RPC skill";
+		const { session, mock: model } = createTestSession({
+			mock: { handler: { content: ["answered"] } },
+			agent: { convertToLlm },
+			config: {
+				skillsSettings: { enableSkillCommands: true },
+				skills: [{ name: "reviewer", description: "", filePath: skillPath, baseDir: dir, source: "test" }],
+			},
+		});
+		await session.prompt("seed");
+		refuseFirstPreparation(session.agent, new RangeError("queued task refused"));
+		await session.followUp(retained);
+		await session.waitForIdle();
+		expect(recordedUserMessages(session.messages, retained)).toBe(0);
+
+		await tryRunRpcSkillCommand(session, "/skill:reviewer inspect");
+		await session.waitForIdle();
+
+		expect(model.calls.some(call => JSON.stringify(call.context.messages).includes(BODY))).toBe(true);
+		expect(recordedUserMessages(session.messages, retained)).toBe(1);
+		await session.followUp("later explicit request");
+		await session.waitForIdle();
+		expect(recordedUserMessages(session.messages, retained)).toBe(1);
+		expect(session.agent.hasQueuedMessages()).toBe(false);
 	});
 });

@@ -1,4 +1,4 @@
-import { expect, it } from "bun:test";
+import { afterEach, describe, expect, it, vi } from "bun:test";
 import type { Args } from "@oh-my-pi/pi-coding-agent/cli/args";
 import { buildInitialMessage } from "@oh-my-pi/pi-coding-agent/cli/initial-message";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -7,6 +7,8 @@ import { renderWorkflowNotice } from "@oh-my-pi/pi-coding-agent/modes/magic-keyw
 import { submitCliPrompt } from "@oh-my-pi/pi-coding-agent/modes/skill-command";
 import { SessionSecrets } from "@oh-my-pi/pi-coding-agent/secrets/session-secrets";
 import { SKILL_PROMPT_MESSAGE_TYPE, type SkillPromptDetails } from "@oh-my-pi/pi-coding-agent/session/messages";
+import { refuseFirstPreparation } from "../../agent/test/helpers";
+import { recordedUserMessages } from "./helpers/queued-message-fixtures";
 import { stubTool, useSessionHarness } from "./helpers/agent-session-9";
 
 const h = useSessionHarness();
@@ -144,4 +146,32 @@ it("injects magic keyword notices and turn budgets from user-authored skill args
 	});
 	expect(request).toContain(JSON.stringify(notice).slice(1, -1));
 	expect(session.sessionManager.getTurnBudget()).toEqual({ total: 500_000, spent: 0, hard: true });
+});
+
+describe("CLI skill origin release authority", () => {
+	afterEach(() => vi.restoreAllMocks());
+
+	it("releases a refused cohort once through the CLI custom skill branch", async () => {
+		const retained = "retained before CLI skill";
+		const marker = "CLI-ORIGIN-SKILL-BODY";
+		const { session, mock } = h.create({
+			settings: { "compaction.enabled": false, "retry.enabled": false },
+		});
+		const host = { skillCommands: new Map([await skillCommand("origin", marker)]), session };
+		await session.prompt("seed");
+		refuseFirstPreparation(session.agent, new RangeError("queued task refused"));
+		await session.followUp(retained);
+		await session.waitForIdle();
+		expect(recordedUserMessages(session.messages, retained)).toBe(0);
+
+		await submitCliPrompt(host, "/skill:origin inspect");
+		await session.waitForIdle();
+
+		expect(mock.calls.some(call => JSON.stringify(call.context.messages).includes(marker))).toBe(true);
+		expect(recordedUserMessages(session.messages, retained)).toBe(1);
+		await session.followUp("later explicit request");
+		await session.waitForIdle();
+		expect(recordedUserMessages(session.messages, retained)).toBe(1);
+		expect(session.agent.hasQueuedMessages()).toBe(false);
+	});
 });
