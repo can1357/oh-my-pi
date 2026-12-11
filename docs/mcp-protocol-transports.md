@@ -60,7 +60,7 @@ A handshake-era verdict is rechecked after 7 days, so an upgraded server starts 
 The v1-to-v2 cache upgrade clears old era verdicts once, but keeps cached results.
 
 - **stdio**: the probe writes `initialize` and then `server/discover`; strict handshake-era servers such as rmcp exit unless `initialize` comes first.
-  A discover result that lists `2026-07-28` means modern. If `initialize` succeeds and `server/discover` is refused as an unknown method, a second process is asked `server/discover` first: servers of both eras (TypeScript SDK v2 `serveStdio`) pin the era to the first request. A discover result there means modern; anything else keeps the handshake-era verdict.
+  A discover result that lists `2026-07-28` means modern. If `initialize` succeeds and `server/discover` is refused with any JSON-RPC error, a second process is asked `server/discover` first: servers of both eras (TypeScript SDK v2 `serveStdio`) pin the era to the first request. A discover result there means modern; anything else keeps the handshake-era verdict.
   If `initialize` fails, a discover result or a modern error still means modern.
   Probe processes are always killed.
 - **http**: the probe sends a modern `server/discover` POST.

@@ -64,6 +64,7 @@
 - Fixed UI freezes when another omp process holds the judgment answer cache locked
 - Fixed UI freezes while syntax-highlighting large Git diffs
 - Fixed UI freezes when opening large sessions
+- Fixed stdio MCP servers of both protocol eras built on the Python SDK 2.x (e.g. `mcp-z3-prover`) being recorded as handshake-era and started once per session when they refuse a late `server/discover` with a JSON-RPC error other than method-not-found ([#22041](https://github.com/can1357/oh-my-pi/issues/22041))
 
 ## [19.4.11] - 2026-12-10
 

@@ -6,13 +6,16 @@
  * as an unknown method; opened with `server/discover`, it is 2026-07-28.
  *
  * Used by `upstream-probe.test.ts` to prove such a server is classified
- * modern (#21673).
+ * modern (#21673). `FIXTURE_FAIL_CODE` overrides the -32601 code its refusals
+ * carry, to model servers that refuse with another JSON-RPC error.
  *
  * Speaks newline-delimited JSON-RPC 2.0. Notifications are dropped.
  */
 import * as readline from "node:readline";
 
 export const DUAL_ERA_INSTRUCTIONS = "Dual-era fixture instructions.";
+
+const FAIL_CODE = Number(process.env.FIXTURE_FAIL_CODE ?? "-32601");
 
 type Id = string | number;
 
@@ -21,7 +24,7 @@ function reply(id: Id, result: unknown): void {
 }
 
 function fail(id: Id, message: string): void {
-	process.stdout.write(`${JSON.stringify({ jsonrpc: "2.0", id, error: { code: -32601, message } })}\n`);
+	process.stdout.write(`${JSON.stringify({ jsonrpc: "2.0", id, error: { code: FAIL_CODE, message } })}\n`);
 }
 
 if (import.meta.main) {
