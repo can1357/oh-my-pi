@@ -36,6 +36,7 @@ import { CONSERVATIVE_EMOJI } from "@oh-my-pi/pi-tui/theme/contract";
 import { builtinThemes } from "@oh-my-pi/pi-tui/theme/loader";
 import { currentTheme, setCurrentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { createTheme, type ResolvedTheme } from "@oh-my-pi/pi-tui/theme/theme";
+import chalk from "@oh-my-pi/pi-utils/chalk";
 import {
 	type CapturedOutput,
 	captureOutput,
@@ -548,6 +549,21 @@ describe("formatUsageBreakdown", () => {
 		{ provider: "anthropic", type: "oauth", email: "dummy.secondary@example.test" },
 		{ provider: "cerebras", type: "api_key" },
 	];
+
+	it("keeps an explicitly unknown limit unknown at full usage", () => {
+		const report = makeReport("mistral", "vibe@example.test", [
+			makeLimit("vibe", 1.05, { label: "Vibe", status: "unknown" }),
+		]);
+		const previousLevel = chalk.level;
+		chalk.level = 1;
+		try {
+			const text = formatUsageBreakdown([report], [], NOW);
+			expect(text).toContain(chalk.dim("●"));
+			expect(text).not.toContain(chalk.red("●"));
+		} finally {
+			chalk.level = previousLevel;
+		}
+	});
 
 	it("renders used-only USD spend without fabricating quota data", () => {
 		const spend = {

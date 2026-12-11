@@ -231,7 +231,10 @@ function collectIdentityStrings(
 type LimitStatus = NonNullable<UsageLimit["status"]>;
 
 function resolveStatus(limit: UsageLimit): LimitStatus {
-	if (limit.status && limit.status !== "unknown") return limit.status;
+	// An explicit status wins, including "unknown": a provider that cannot tell
+	// whether pay-as-you-go continues past the allowance must not be rendered
+	// as exhausted from the fraction alone.
+	if (limit.status) return limit.status;
 	const fraction = resolveUsedFraction(limit);
 	if (fraction === undefined) return "unknown";
 	if (fraction >= 1) return "exhausted";
