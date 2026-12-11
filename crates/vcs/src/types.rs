@@ -228,10 +228,13 @@ pub struct TreeDirEntry {
 pub struct NumstatEntry {
 	/// Worktree-relative path (new path for renames).
 	pub path:    String,
-	/// Added lines; `None` for binary files.
+	/// Added lines; `None` for binary or skipped files.
 	pub added:   Option<u32>,
-	/// Removed lines; `None` for binary files.
+	/// Removed lines; `None` for binary or skipped files.
 	pub removed: Option<u32>,
+	/// Not counted because its input blobs exceeded
+	/// [`DiffOptions::max_input_bytes`] with [`DiffOptions::skip_large_files`].
+	pub skipped: bool,
 }
 
 /// One same-path change between blobs already stored in the object database.
@@ -270,7 +273,8 @@ pub struct DiffOptions {
 	pub binary:           bool,
 	/// Refuse with [`crate::Error::OutputTooLarge`] once the rendered patch
 	/// output exceeds this many bytes. Rendering stops at the first change
-	/// that crosses the cap. For pre-render input blob memory guarding, see
+	/// that crosses the cap. Only patch-text operations honor it; numstat
+	/// ignores it. For pre-render input blob memory guarding, see
 	/// [`Self::max_input_bytes`].
 	pub max_bytes:        Option<usize>,
 	/// Pre-render input blob memory guard in bytes on the in-process `gix`

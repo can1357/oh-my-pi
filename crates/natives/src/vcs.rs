@@ -177,8 +177,13 @@ pub struct VcsLogEntry {
 #[napi(object)]
 pub struct VcsNumstatEntry {
 	pub path:    String,
+	/// `undefined` for binary or skipped files.
 	pub added:   Option<u32>,
+	/// `undefined` for binary or skipped files.
 	pub removed: Option<u32>,
+	/// Not counted because its input exceeded `maxInputBytes` with
+	/// `skipLargeFiles`.
+	pub skipped: bool,
 }
 /// One blob or symlink of a tree listing.
 #[napi(object)]
@@ -476,7 +481,7 @@ impl From<core::TreeDirEntry> for VcsTreeDirEntry {
 }
 impl From<core::NumstatEntry> for VcsNumstatEntry {
 	fn from(v: core::NumstatEntry) -> Self {
-		Self { path: v.path, added: v.added, removed: v.removed }
+		Self { path: v.path, added: v.added, removed: v.removed, skipped: v.skipped }
 	}
 }
 impl From<core::ShowResult> for VcsShowResult {
@@ -1153,9 +1158,16 @@ impl VcsGitRepo {
 		options: VcsLogOptions,
 		signal: Option<Unknown>,
 	) -> Promise<Vec<VcsLogEntry>> {
+		const TAG: &str = "vcs.logCommits";
 		let options = options.into();
-		blocking("vcs.logCommits", self.inner.clone(), signal, move |r| {
-			r.log_commits(&options)
+		let repo = self.inner.clone();
+		let ct = task::CancelToken::new(None, signal);
+		task::blocking_mapped(TAG, ct, rich_error, canceled_error, move |ct| {
+			if ct.heartbeat().is_err() {
+				return Err(omp_vcs::Error::Canceled);
+			}
+			let stop = ct.cancellation();
+			catch_panic(TAG, || repo.log_commits(&options, stop.token()))
 				.map(|v| v.into_iter().map(Into::into).collect())
 		})
 	}

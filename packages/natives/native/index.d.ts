@@ -5962,8 +5962,15 @@ export interface VcsLogOptions {
 /** Per-file line counts. */
 export interface VcsNumstatEntry {
   path: string
+  /** `undefined` for binary or skipped files. */
   added?: number
+  /** `undefined` for binary or skipped files. */
   removed?: number
+  /**
+   * Not counted because its input exceeded `maxInputBytes` with
+   * `skipLargeFiles`.
+   */
+  skipped: boolean
 }
 
 /** Push options. */

@@ -178,7 +178,8 @@ async function discoverNestedRepos(repoRoot: string, ownRepos: readonly string[]
  * with an actionable error instead of trapping the host.
  *
  * The staged and unstaged diffs are rendered under this budget inside the
- * native renderer (`diffText({ maxBytes })`): their size is unknowable before
+ * native renderer: `maxInputBytes` refuses before loading blobs past it, and
+ * `maxBytes` stops the patch output at it. Output size is unknowable before
  * rendering and can dwarf the working tree itself (index-vs-HEAD of a jj
  * conflict commit exported to git spans every conflict side), so the cap has
  * to stop the renderer rather than measure its output afterwards. The budget

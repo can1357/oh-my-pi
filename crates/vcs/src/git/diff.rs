@@ -39,6 +39,8 @@ struct Rendered {
 	text:    String,
 	added:   Option<u32>,
 	removed: Option<u32>,
+	/// Not rendered because its input blobs exceeded `max_input_bytes`.
+	skipped: bool,
 }
 
 impl GitRepo {
@@ -139,12 +141,13 @@ impl GitRepo {
 		}
 		let repo = self.gix()?;
 		let changes = collect_changes(&repo, options)?;
+		// `max_bytes` caps patch text, which numstat never returns.
 		let rendered = render_changes(
 			&repo,
 			&changes,
 			0,
 			false,
-			options.max_bytes,
+			None,
 			options.max_input_bytes,
 			options.skip_large_files,
 		)?;
@@ -155,6 +158,7 @@ impl GitRepo {
 				path:    change.new_path,
 				added:   rendered.added,
 				removed: rendered.removed,
+				skipped: rendered.skipped,
 			})
 			.collect())
 	}
@@ -878,6 +882,7 @@ fn parse_numstat_z(stdout: &str) -> Vec<NumstatEntry> {
 			path,
 			added: parse_numstat_count(added_str),
 			removed: parse_numstat_count(removed_str),
+			skipped: false,
 		});
 	}
 	entries
@@ -933,7 +938,7 @@ fn render_changes(
 					{
 						return Err(Error::OutputTooLarge { operation: "diffText", limit });
 					}
-					out.push(Rendered { text, added: None, removed: None });
+					out.push(Rendered { text, added: None, removed: None, skipped: true });
 					continue;
 				}
 			} else if total.saturating_add(input_bytes) > input_limit {
@@ -1064,7 +1069,7 @@ fn render_change(
 			push_new_path(&mut text, change);
 			text.push_str(" differ\n");
 		}
-		return Ok(Rendered { text, added: None, removed: None });
+		return Ok(Rendered { text, added: None, removed: None, skipped: false });
 	}
 	match prepared.operation {
 		Operation::SourceOrDestinationIsBinary => unreachable!("binary content is rendered above"),
@@ -1099,7 +1104,7 @@ fn render_change(
 				.consume()
 				.map_err(|err| map_hunk_error(err, budget))?;
 			}
-			Ok(Rendered { text, added: Some(added), removed: Some(removed) })
+			Ok(Rendered { text, added: Some(added), removed: Some(removed), skipped: false })
 		},
 		Operation::ExternalCommand { .. } => {
 			Err(Error::backend("git diff", "external diff drivers cannot be rendered in-process"))
@@ -1119,7 +1124,7 @@ fn render_gitlink(change: &FileChange) -> Rendered {
 	append_metadata(&mut text, change, similarity, false);
 	if change.old_id == change.new_id {
 		// Pure rename: git emits only the rename header and counts 0/0.
-		return Rendered { text, added: Some(0), removed: Some(0) };
+		return Rendered { text, added: Some(0), removed: Some(0), skipped: false };
 	}
 	text.push_str("--- ");
 	push_old_path(&mut text, change);
@@ -1138,7 +1143,12 @@ fn render_gitlink(change: &FileChange) -> Rendered {
 	if change.new_mode.is_some() {
 		let _ = writeln!(text, "+Subproject commit {}", change.new_id);
 	}
-	Rendered { text, added: change.new_mode.map(|_| 1), removed: change.old_mode.map(|_| 1) }
+	Rendered {
+		text,
+		added: change.new_mode.map(|_| 1),
+		removed: change.old_mode.map(|_| 1),
+		skipped: false,
+	}
 }
 
 fn append_metadata(out: &mut String, change: &FileChange, similarity: Option<u8>, full_ids: bool) {
@@ -2103,6 +2113,7 @@ mod tests {
 					added:   fields.next().and_then(|value| value.parse().ok()),
 					removed: fields.next().and_then(|value| value.parse().ok()),
 					path:    fields.next().unwrap_or_default().to_owned(),
+					skipped: false,
 				}
 			})
 			.collect::<Vec<_>>();
@@ -2246,6 +2257,7 @@ mod tests {
 			path:    "moved".to_owned(),
 			added:   Some(0),
 			removed: Some(0),
+			skipped: false,
 		}]);
 	}
 
@@ -2467,6 +2479,23 @@ mod tests {
 		);
 		assert!(skipped.contains("+two"), "{skipped}");
 		assert!(!skipped.contains("+tail"), "{skipped}");
+		// Numstat marks the skipped file as skipped, not as binary, and the
+		// patch-text cap does not apply to it.
+		let stats_options = DiffOptions { max_bytes: Some(1), ..skip_oversized };
+		assert_eq!(repo.numstat(&stats_options).expect("numstat"), vec![
+			NumstatEntry {
+				path:    "big.txt".to_owned(),
+				added:   None,
+				removed: None,
+				skipped: true,
+			},
+			NumstatEntry {
+				path:    "small.txt".to_owned(),
+				added:   Some(1),
+				removed: Some(0),
+				skipped: false,
+			},
+		]);
 	}
 
 	#[test]
@@ -2747,13 +2776,29 @@ mod tests {
 			"7\t7\t\0truncated/old.rs\0",
 		);
 		assert_eq!(parse_numstat_z(input), vec![
-			NumstatEntry { path: "src/main.rs".to_owned(), added: Some(10), removed: Some(2) },
-			NumstatEntry { path: "assets/logo.png".to_owned(), added: None, removed: None },
-			NumstatEntry { path: "new/name.rs".to_owned(), added: Some(5), removed: Some(3) },
+			NumstatEntry {
+				path:    "src/main.rs".to_owned(),
+				added:   Some(10),
+				removed: Some(2),
+				skipped: false,
+			},
+			NumstatEntry {
+				path:    "assets/logo.png".to_owned(),
+				added:   None,
+				removed: None,
+				skipped: false,
+			},
+			NumstatEntry {
+				path:    "new/name.rs".to_owned(),
+				added:   Some(5),
+				removed: Some(3),
+				skipped: false,
+			},
 			NumstatEntry {
 				path:    "dir/with\ttab.txt".to_owned(),
 				added:   Some(1),
 				removed: Some(0),
+				skipped: false,
 			},
 		]);
 	}

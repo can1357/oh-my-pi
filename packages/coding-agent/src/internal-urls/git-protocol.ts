@@ -4,7 +4,7 @@
  * URL shapes:
  * - `git://` — compact overview: HEAD state, working tree summary, local branches (capped at 20), worktrees, tags, and recent commits.
  * - `git://status` — structured working-tree status (`?untracked=no|normal|all`, `?path=<p>`).
- * - `git://log[/<rev>|<a..b>|<a...b>]` — commit history (`?limit=<n>`, `?path=<p>`, `?grep=<text>`).
+ * - `git://log[/<rev>|<a..b>]` — commit history (`?limit=<n>`, `?path=<p>`, `?grep=<text>`).
  * - `git://commit/<rev>` — commit metadata, diff stats, and patch (`?stat=1`, `?path=<p>`; >64 KiB spills to `local://<N>.log`).
  * - `git://branch/<name>` — branch tip commit, ahead/behind vs default branch, and recent commits.
  * - `git://tag/<name>` — tag target commit details and co-located tags.
@@ -276,7 +276,9 @@ function formatNumstat(entries: readonly VcsNumstatEntry[]): string[] {
 	let totalRemoved = 0;
 	const lines: string[] = [];
 	for (const entry of entries) {
-		if (entry.added === undefined && entry.removed === undefined) {
+		if (entry.skipped) {
+			lines.push(`- \`${entry.path}\` (skipped: exceeds diff input limit)`);
+		} else if (entry.added === undefined && entry.removed === undefined) {
 			lines.push(`- \`${entry.path}\` (binary)`);
 		} else {
 			const added = entry.added ?? 0;
@@ -506,6 +508,25 @@ async function renderPatchSection(
 	}
 }
 
+const STATS_TOO_LARGE = "[Stats unavailable: diff exceeds limits.]";
+
+/**
+ * Per-file stats, or `undefined` when they exceed the backend's capture limit
+ * (the `git diff --numstat` subprocess used for reftable repositories).
+ */
+async function loadNumstat(
+	repo: VcsGitRepo,
+	options: VcsDiffOptions,
+	signal: AbortSignal | undefined,
+): Promise<VcsNumstatEntry[] | undefined> {
+	try {
+		return await repo.numstat(options, signal);
+	} catch (err) {
+		if (!vcs.isVcsError(err) || err.code !== "OutputTooLarge") throw err;
+		return undefined;
+	}
+}
+
 async function resolveCommit(
 	repo: VcsGitRepo,
 	rev: string,
@@ -526,13 +547,12 @@ async function resolveCommit(
 	const diffOptions: VcsDiffOptions = {
 		base: diffBase,
 		head: details.sha,
-		maxBytes: MAX_RENDERED_PATCH_BYTES,
 		maxInputBytes: MAX_DIFF_INPUT_BYTES,
 		skipLargeFiles: true,
 		...(files.length > 0 ? { files } : {}),
 	};
 	const [statsResult, patchResult] = await Promise.all([
-		repo.numstat(diffOptions, signal).then(
+		loadNumstat(repo, diffOptions, signal).then(
 			stats => ({ ok: true as const, stats }),
 			err => ({ ok: false as const, err }),
 		),
@@ -562,16 +582,18 @@ async function resolveCommit(
 	const lines: string[] = [heading, "", ...formatCommitMetadata(details)];
 
 	const notes: string[] = [];
-	if (statsResult.ok) {
+	if (!statsResult.ok) {
+		lines.push("", "## Stats", `[Stats ${unavailable}.]`);
+		notes.push(`Stats ${unavailable}`);
+	} else if (statsResult.stats === undefined) {
+		lines.push("", "## Stats", STATS_TOO_LARGE);
+	} else {
 		const statLines = formatNumstat(statsResult.stats);
 		if (statLines.length > 0) {
 			lines.push("", "## Stats", ...statLines);
 		} else if (files.length > 0) {
 			lines.push("", `No changes matching path filter: ${files.map(file => `\`${file}\``).join(", ")}.`);
 		}
-	} else {
-		lines.push("", "## Stats", `[Stats ${unavailable}.]`);
-		notes.push(`Stats ${unavailable}`);
 	}
 
 	if (patchResult.ok) {
@@ -659,28 +681,17 @@ async function resolveDiff(
 		options.files = files;
 	}
 
-	const numstatOptions: VcsDiffOptions = {
-		...options,
-		maxBytes: MAX_RENDERED_PATCH_BYTES,
-		maxInputBytes: MAX_DIFF_INPUT_BYTES,
-		skipLargeFiles: true,
-	};
-	let stats: VcsNumstatEntry[];
-	let statsUnavailable = false;
-	try {
-		stats = await repo.numstat(numstatOptions, signal);
-	} catch (err) {
-		if (!vcs.isVcsError(err) || err.code !== "OutputTooLarge") throw err;
-		stats = [];
-		statsUnavailable = true;
-	}
+	const stats = await loadNumstat(
+		repo,
+		{ ...options, maxInputBytes: MAX_DIFF_INPUT_BYTES, skipLargeFiles: true },
+		signal,
+	);
 	const lines: string[] = [`# ${heading}`, ""];
-	if (!statsUnavailable && stats.length === 0) {
+	if (stats === undefined) {
+		lines.push(STATS_TOO_LARGE);
+	} else if (stats.length === 0) {
 		lines.push("No changes.");
 		return buildResource(url, lines.join("\n"), { immutable });
-	}
-	if (statsUnavailable) {
-		lines.push("[Stats unavailable: diff exceeds limits.]");
 	} else {
 		lines.push(...formatNumstat(stats));
 	}
