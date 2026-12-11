@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [19.5.1] - 2026-12-11
+
 ### Changed
 
 - Providers with a plan-imposed request cap now default to that cap in a per-credential lane; different credentials do not block each other, and requests still dispatch when no shared slot broker is configured ([#22493](https://github.com/can1357/oh-my-pi/pull/22493) by [@iamtimmy](https://github.com/iamtimmy))
