@@ -12,8 +12,8 @@ import {
 import type { FileEntry } from "./session-entries";
 import { SHAKE_DELTA_TYPE } from "./compaction/types";
 
-const MAX_PERSIST_CHARS = 500_000;
-const TRUNCATION_NOTICE = "\n\n[Session persistence truncated large content]";
+export const MAX_PERSIST_CHARS = 500_000;
+export const TRUNCATION_NOTICE = "\n\n[Session persistence truncated large content]";
 /** Minimum base64 length to externalize to blob store (skip tiny inline images) */
 const BLOB_EXTERNALIZE_THRESHOLD = 1024;
 const TEXT_CONTENT_KEY = "content";
@@ -24,16 +24,18 @@ const TEXT_CONTENT_KEY = "content";
  *  corrupts the base64 the provider decodes on resume. */
 const SNAPCOMPACT_FRAMES_KEY = "frames";
 
-function truncateString(value: string, maxLength: number): string {
-	if (value.length <= maxLength) return value;
-	let truncated = value.slice(0, maxLength);
-	if (truncated.length > 0) {
-		const last = truncated.charCodeAt(truncated.length - 1);
-		if (last >= 0xd800 && last <= 0xdbff) {
-			truncated = truncated.slice(0, -1);
-		}
-	}
-	return truncated;
+/** First unavailable UTF-16 offset when generic text is clipped, preserving surrogate pairs. */
+export function persistedPrefixLength(value: string): number {
+	if (value.length <= MAX_PERSIST_CHARS) return value.length;
+	const limit = MAX_PERSIST_CHARS - TRUNCATION_NOTICE.length;
+	const last = value.charCodeAt(limit - 1);
+	return last >= 0xd800 && last <= 0xdbff ? limit - 1 : limit;
+}
+
+/** Exact on-disk form of a generic unsigned text field, including surrogate-safe clipping. */
+export function persistedText(value: string): string {
+	if (value.length <= MAX_PERSIST_CHARS) return value;
+	return `${value.slice(0, persistedPrefixLength(value))}${TRUNCATION_NOTICE}`;
 }
 
 /** Detect strings damaged by an older persistence pass so loaders can migrate them safely. */
@@ -365,8 +367,7 @@ function truncateForPersistence(obj: unknown, blobStore: BlobStore, key?: string
 			if (key === "thinkingSignature" || key === "thoughtSignature" || key === "textSignature") {
 				return obj;
 			}
-			const limit = Math.max(0, MAX_PERSIST_CHARS - TRUNCATION_NOTICE.length);
-			return `${truncateString(obj, limit)}${TRUNCATION_NOTICE}`;
+			return persistedText(obj);
 		}
 		return obj;
 	}
@@ -671,6 +672,7 @@ function stripSpilledMcpStructuredContent(entry: FileEntry): FileEntry {
 }
 
 export function prepareEntryForPersistence(entry: FileEntry, blobStore: BlobStore): FileEntry {
+	if (entry.type === "custom" && entry.customType === SHAKE_DELTA_TYPE) return entry;
 	const projected = externalizeCursorHistoryRecords(
 		stripSpilledMcpStructuredContent(stripReplayedReasoningSignatures(entry)),
 		blobStore,

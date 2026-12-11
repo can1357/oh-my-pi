@@ -3647,19 +3647,12 @@ export class EventController {
 		if (event.aborted) {
 			this.ctx.showStatus(`${label("pending")} cancelled`);
 		} else if (event.action === "shake" || event.action === "spotlight") {
-			// Shake produces no CompactionResult; rebuild on success, suppress benign skips.
-			// The fallback path (`errorMessage` set, `skipped` false) means shake reclaimed
-			// some tokens before deciding the threshold still wasn't cleared — rebuild so
-			// the chat reflects the dropped regions even though a context-full pass follows.
+			// Model-only edits leave the existing chat and pending reply in place.
 			if (event.errorMessage) {
-				if (!event.skipped) {
-					this.ctx.rebuildChatFromMessages();
-					this.ctx.statusLine.refresh();
-				}
+				if (!event.skipped) this.ctx.statusLine.refresh();
 				this.ctx.showWarning(event.errorMessage);
 			} else if (!event.skipped) {
 				this.ctx.lastAssistantUsage = undefined;
-				this.ctx.rebuildChatFromMessages();
 				this.ctx.statusLine.refresh();
 				this.ctx.showStatus(label("done"));
 			}

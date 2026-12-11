@@ -41,7 +41,7 @@ describe.each([false, true])("compaction scrollback pairing (collapseCompacted=%
 		{ action: "shake" as const, success: "Shaken", errorMessage: undefined },
 		{ action: "spotlight" as const, success: "Spotlighted", errorMessage: undefined },
 		{ action: "spotlight" as const, success: undefined, errorMessage: "Context still exceeds the limit" },
-	])("reports the actual $action outcome ($errorMessage)", async ({ action, success, errorMessage }) => {
+	])("keeps scrollback after $action ($errorMessage)", async ({ action, success, errorMessage }) => {
 		await initSettings();
 		const ctx = createInteractiveModeContext();
 		const controller = new EventController(ctx);
@@ -54,12 +54,14 @@ describe.each([false, true])("compaction scrollback pairing (collapseCompacted=%
 			willRetry: false,
 		});
 		controller.dispose();
+		expect(ctx.rebuildChatFromMessages).not.toHaveBeenCalled();
 		expect(ctx.statusLine.refresh).toHaveBeenCalled();
 		if (errorMessage !== undefined) {
 			expect(ctx.showWarning).toHaveBeenCalledWith(errorMessage);
 			expect(ctx.showStatus).not.toHaveBeenCalled();
 		} else expect(ctx.showStatus).toHaveBeenCalledWith(expect.stringContaining(success!));
 	});
+
 	it("distinguishes known cold compaction from a skipped handoff", async () => {
 		await initSettings();
 		const ctx = createInteractiveModeContext();

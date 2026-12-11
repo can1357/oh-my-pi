@@ -72,10 +72,10 @@ describe("CommandController /shake", () => {
 	it.each([
 		[{ thinkingBlocksDropped: 2, interruptedThinkingNotesDropped: 0 }, "2 thinking blocks"],
 		[{ thinkingBlocksDropped: 0, interruptedThinkingNotesDropped: 1 }, "1 interrupted-thinking note"],
-	])("reports dropping %p and rebuilds the transcript", async (counts, description) => {
+	])("reports dropping %p without replacing the visible transcript", async (counts, description) => {
 		expect(await shakeThinking(counts)).toEqual({
-			redrawn: [1, 1, 1],
-			statuses: [expect.stringContaining(`Shaken: dropped ${description} from this session.`)],
+			redrawn: [0, 1, 0],
+			statuses: [expect.stringContaining(`Shaken: dropped ${description} from the model context.`)],
 		});
 	});
 

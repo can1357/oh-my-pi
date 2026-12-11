@@ -158,14 +158,14 @@ export function formatShakeSummary(result: ShakeResult, doneLabel?: string): str
 	if (result.mode === "images") {
 		const n = result.imagesDropped ?? 0;
 		return n === 0
-			? "No images found in this session."
-			: `${doneLabel ? `${doneLabel}: dropped` : "Dropped"} ${n} image${n === 1 ? "" : "s"} from this session.`;
+			? "No images in the model context."
+			: `${doneLabel ? `${doneLabel}: dropped` : "Dropped"} ${n} image${n === 1 ? "" : "s"} from the model context.`;
 	}
 	if (result.mode === "thinking") {
 		const dropped = result.thinkingBlocksDropped ?? 0;
 		const kept = result.thinkingBlocksKept ?? 0;
 		const notes = result.interruptedThinkingNotesDropped ?? 0;
-		if (dropped === 0 && kept === 0 && notes === 0) return "No thinking blocks found in this session.";
+		if (dropped === 0 && kept === 0 && notes === 0) return "No thinking blocks in the model context.";
 		const keptText = `${kept} thinking block${kept === 1 ? "" : "s"} ${kept === 1 ? "was" : "were"} kept because removing ${
 			kept === 1 ? "it" : "them"
 		} would not change what the model receives`;
@@ -173,7 +173,7 @@ export function formatShakeSummary(result: ShakeResult, doneLabel?: string): str
 		const parts = [];
 		if (dropped > 0) parts.push(`${dropped} thinking block${dropped === 1 ? "" : "s"}`);
 		if (notes > 0) parts.push(`${notes} interrupted-thinking note${notes === 1 ? "" : "s"}`);
-		const droppedText = `${doneLabel ? `${doneLabel}: dropped` : "Dropped"} ${parts.join(" and ")} from this session${result.tokensFreed > 0 ? ` (~${result.tokensFreed} tokens freed)` : ""}`;
+		const droppedText = `${doneLabel ? `${doneLabel}: dropped` : "Dropped"} ${parts.join(" and ")} from the model context${result.tokensFreed > 0 ? ` (~${result.tokensFreed} tokens freed)` : ""}`;
 		return kept === 0 ? `${droppedText}.` : `${droppedText}; ${keptText}.`;
 	}
 	const parts: string[] = [];
