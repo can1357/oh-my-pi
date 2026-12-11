@@ -253,4 +253,25 @@ class "gemini" {
 	snapcompact-variant "8on22-bw"
 	snapcompact-dense-max-frame-size 1568
 	snapcompact-frame-size 2048
+
+	// Gemini 4 Hydrogen hits a 2048px legibility cliff on archive recall
+	// (Google AI Ultra and Devin) and Ultra tool/edit benchmarks; 1568px
+	// restores recall while keeping 8on16-bw foveation legible (`196x98`), and an
+	// explicit 2048px override still honors `snapcompact-dense-max-frame-size 1568`.
+	// residue: Gemini 4 Argon, Carbon, Hydrogen and Neon share one revision rank
+	// and no family, so no rank isolates Hydrogen, and a `*hydrogen*` glob would
+	// also take a namespace (`gemini-4-hydrogen-us/gemini-4-neon`). The list
+	// names each logical id with its effort, `-1m` and `:batch` forms, bare and
+	// behind a gateway prefix.
+	revision ">=4 <5" {
+		models "gemini-4-hydrogen" "gemini-4-hydrogen-low" "gemini-4-hydrogen-medium" "gemini-4-hydrogen-high" "gemini-4-hydrogen-xhigh" "gemini-4-hydrogen-1m" "gemini-4-hydrogen:batch" \
+			"*/gemini-4-hydrogen" "*/gemini-4-hydrogen-low" "*/gemini-4-hydrogen-medium" "*/gemini-4-hydrogen-high" "*/gemini-4-hydrogen-xhigh" "*/gemini-4-hydrogen-1m" "*/gemini-4-hydrogen:batch" {
+			snapcompact-frame-size 1568
+		}
+	}
+	// residue: the rolling alias OpenRouter and Kilo list serves Gemini 4
+	// Hydrogen and carries no revision.
+	models "~google/gemini-hydrogen-latest" {
+		snapcompact-frame-size 1568
+	}
 }
