@@ -2007,6 +2007,25 @@ describe("ExtensionRunner", () => {
 				expect(seen.ctx!.getPendingToolApprovals()).toEqual([]);
 			});
 
+			it("judges a call an extension approved as unprompted, and one the user approved as prompted", async () => {
+				const { seen, runner, executed, run } = await setup();
+				// Rule gates judge every call; the guard's harm judge skips only a call the user approved.
+				const guard = vi
+					.spyOn(runner, "runToolGuard")
+					.mockImplementation(async call => (call.prompted ? undefined : "refused by the tool guard"));
+				seen.inHandler = "once";
+				await expect(run("call-ext-approved")).rejects.toThrow("refused by the tool guard");
+				expect(guard).toHaveBeenCalledTimes(1);
+				expect(guard.mock.calls[0][0].prompted).toBe(false);
+				expect(executed).not.toHaveBeenCalled();
+
+				seen.inHandler = undefined;
+				await run("call-user-approved");
+				expect(guard).toHaveBeenCalledTimes(2);
+				expect(guard.mock.calls[1][0].prompted).toBe(true);
+				expect(executed).toHaveBeenCalledTimes(1);
+			});
+
 			it("an extension's deny fails the call as denied by the extension, and the journal says who answered", async () => {
 				const { seen, executed, run } = await setup();
 				seen.inHandler = "deny";
@@ -2509,6 +2528,30 @@ describe("ExtensionRunner", () => {
 				/requires approval but no interactive UI available/,
 			);
 			expect(executed).toEqual([]);
+		});
+
+		it("skips the tool guard for input the user approved in this call's ACP dialog, not a remembered answer", async () => {
+			const { runner } = await setup({});
+			const guarded: unknown[] = [];
+			runner.setToolGuard({
+				check: async toolCall => {
+					guarded.push(toolCall.args);
+					return toolCall.prompted ? undefined : "refused by the guard";
+				},
+			});
+			const executed: unknown[] = [];
+			const settings = Settings.isolated({ "tools.approvalMode": "always-ask" });
+			const args = { command: "echo approved" };
+
+			await exec(bashTool(executed), runner, args, { settings, acpApprovedArgs: args, acpPrompted: true } as never);
+			// The guard still runs (rule gates judge every call) but sees the call as prompted.
+			expect(executed).toEqual([args]);
+
+			// A remembered Always allow is judged like a native session grant.
+			await expect(
+				exec(bashTool(executed), runner, args, { settings, acpApprovedArgs: args } as never),
+			).rejects.toThrow("refused by the guard");
+			expect(guarded).toEqual([args, args]);
 		});
 
 		it("reports the effective tier after a tool_call handler revises the input", async () => {

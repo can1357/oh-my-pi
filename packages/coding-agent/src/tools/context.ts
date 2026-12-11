@@ -33,6 +33,8 @@ declare module "@oh-my-pi/pi-agent-core" {
 		awaitingVerdict?(): () => void;
 		/** Arguments an ACP client approved: tier and explicit prompts are skipped while the input stays equal. */
 		acpApprovedArgs?: unknown;
+		/** The user approved `acpApprovedArgs` in a permission dialog for this call, not through a remembered answer. */
+		acpPrompted?: boolean;
 		/** Reports the approval tier resolved after an extension rewrites a tool command's input, so dispatch metadata describes the input that ran. */
 		toolCommandTierResolved?(tier: "read" | "write" | "exec"): void;
 		/** Set only after an interactive prompt approves provider computer safety checks. */
