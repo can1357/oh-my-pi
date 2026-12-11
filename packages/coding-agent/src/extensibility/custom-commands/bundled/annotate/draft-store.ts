@@ -3,6 +3,7 @@ import * as path from "node:path";
 import type { AnnotationReviewModel } from "../../../../ui/overlays/panels/annotation-review-model";
 import type { AnnotationOverlayDraft, TextReviewSource } from "./annotation-types";
 import { isEnoent, logger, postmortem, toError } from "@oh-my-pi/pi-utils";
+import { ANNOTATION_DRAFTS_DIR } from "../../../../session/artifacts-dir-entries";
 import type { ReadonlySessionManager } from "../../../../session/session-manager";
 import { writeFileAtomically } from "../../../../utils/atomic-file";
 import { parseReviewDiffSnapshot } from "../review/diff";
@@ -32,7 +33,7 @@ function hash(value: string): string {
 
 function draftDirectory(artifactsDir: string, sessionId: string): string {
 	// Keyed by session id, so the copy a fork makes of the artifacts directory stays inert.
-	return path.join(artifactsDir, "annotation-drafts", /^[\w-]+$/.test(sessionId) ? sessionId : hash(sessionId));
+	return path.join(artifactsDir, ANNOTATION_DRAFTS_DIR, /^[\w-]+$/.test(sessionId) ? sessionId : hash(sessionId));
 }
 
 /** One draft per annotated source: the same text or the same frozen diff reopens it. */

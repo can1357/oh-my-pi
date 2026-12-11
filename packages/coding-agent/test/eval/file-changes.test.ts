@@ -1,12 +1,13 @@
 import { describe, expect, it } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import type { EditToolDetails } from "@oh-my-pi/pi-coding-agent/tools/details/edit";
 import { EvalTool } from "@oh-my-pi/pi-coding-agent/tools/eval";
+import type { FileChange } from "@oh-my-pi/pi-coding-agent/tools/file-changes";
+import { TempDir } from "@oh-my-pi/pi-utils/temp";
 import { evalToolSandbox, PYTHON_INTEGRATION } from "../helpers/codingagen-11";
 import { commitFiles, initRepo } from "../helpers/tcodingagen38";
 
-const sandbox = evalToolSandbox("eval-file-changes");
+const sandbox = evalToolSandbox("eval-file-changes", { trackFileChanges: true });
 
 const CELLS = {
 	js: [
@@ -36,7 +37,7 @@ const SPAWN_CELLS = {
 		'import { execFileSync } from "node:child_process";',
 		"Bun.spawnSync([\"python3\", \"-c\", \"open('py.txt', 'w').write('p\\\\n')\"]);",
 		"execFileSync(\"node\", [\"-e\", \"require('node:fs').writeFileSync('node.txt', 'n\\\\n')\"]);",
-		"await Bun.$`bun -e ${\"await Bun.write('bun.txt', 'b\\\\n')\"}`;",
+		`await Bun.$\`bun -e \${"await Bun.write('bun.txt', 'b\\\\n')"}\`;`,
 		// An explicit environment still gets the cell's log.
 		"Bun.spawnSync([\"node\", \"-e\", \"require('node:fs').writeFileSync('env.txt', 'e\\\\n')\"], { env: { PATH: process.env.PATH } });",
 	].join("\n"),
@@ -90,6 +91,37 @@ describe("eval file changes", () => {
 				);
 			},
 		);
+
+		it.skipIf(language === "py" && !PYTHON_INTEGRATION)(
+			`${language}: snapshots the same path again in the next cell`,
+			async () => {
+				const root = await fs.realpath(sandbox.dir());
+				await initRepo(root);
+				await commitFiles(root, { "a.txt": "one\n" });
+				const tool = new EvalTool(sandbox.session());
+
+				for (const [before, after] of [
+					["one", "two"],
+					["two", "three"],
+				] as const) {
+					const value = JSON.stringify(`${after}\n`);
+					const result = await tool.execute(`call-${after}`, {
+						language,
+						code:
+							language === "py"
+								? `with open("a.txt", "w") as file: file.write(${value})`
+								: `require("node:fs").writeFileSync("a.txt", ${value})`,
+						timeout: 60,
+					});
+					expect(result.isError).not.toBe(true);
+					const changes = result.details?.changes ?? [];
+					expect(changes.map(change => [change.tool, path.basename(String(change.args?.path))])).toEqual([
+						["edit", "a.txt"],
+					]);
+					expect(changes[0]?.inner).toMatchObject({ diff: `-1|${before}\n+1|${after}` });
+				}
+			},
+		);
 	}
 
 	for (const language of ["js", "py"] as const) {
@@ -113,6 +145,62 @@ describe("eval file changes", () => {
 		);
 	}
 
+	it("journals eligible repo text and skips loose datasets, credentials, artifacts and oversized rewrites", async () => {
+		const root = await fs.realpath(sandbox.dir());
+		const cwd = path.join(root, "repo");
+		const artifacts = path.join(cwd, "private-artifacts");
+		await using scratch = await TempDir.create("omp-eval-scratch-");
+		const temporary = scratch.join("note.txt");
+		const csv = path.join(cwd, "small.csv");
+		const large = path.join(cwd, "large.csv");
+		const env = path.join(cwd, ".env.production");
+		const cases = path.join(root, "dataset", "cases");
+		const newFiles = Array.from({ length: 6 }, (_, index) => path.join(cwd, `source-${index}.ts`));
+		const state = path.join(artifacts, "transcript.txt");
+		await fs.mkdir(cwd);
+		await initRepo(cwd);
+		await Bun.write(csv, "old\n");
+		await Bun.write(large, Buffer.alloc(10 * 1024 * 1024, 97));
+		const records: FileChange[] = [];
+		const session = sandbox.session(
+			{},
+			{
+				cwd,
+				getArtifactsDir: () => artifacts,
+				recordFileChange: ({ path, before, after }) => {
+					records.push({ path, before, after });
+				},
+			},
+		);
+		const result = await new EvalTool(session).execute("loose-files", {
+			language: "js",
+			code: [
+				`await Bun.write(${JSON.stringify(csv)}, "new\\n");`,
+				`for (let i = 0; i < 32; i++) await Bun.write(${JSON.stringify(cases)} + "/" + i + "/intent.json", "{}");`,
+				`await write(${JSON.stringify(path.join(cases, "summary.csv"))}, "32");`,
+				`for (const file of ${JSON.stringify(newFiles)}) await write(file, "export {};\\n");`,
+				`await write(${JSON.stringify(env)}, "test-secret");`,
+				`await write(${JSON.stringify(temporary)}, "scratch");`,
+				`await Bun.write(${JSON.stringify(state)}, "test-private");`,
+				`await write(${JSON.stringify(large)}, "short now");`,
+			].join("\n"),
+		});
+		expect(result.isError).not.toBe(true);
+		const eligible = [csv, ...newFiles].sort();
+		expect(records.map(record => record.path).sort()).toEqual(eligible);
+		expect(records.find(record => record.path === csv)).toEqual({ path: csv, before: "old\n", after: "new\n" });
+		expect(result.details?.changes?.map(change => change.args?.path).sort()).toEqual(eligible);
+		// Exclusion affects attribution, not the underlying writes.
+		expect(await Bun.file(path.join(cases, "31", "intent.json")).text()).toBe("{}");
+		expect(await Bun.file(path.join(cases, "summary.csv")).text()).toBe("32");
+		expect(await Promise.all([env, temporary, state, large].map(file => Bun.file(file).text()))).toEqual([
+			"test-secret",
+			"scratch",
+			"test-private",
+			"short now",
+		]);
+	});
+
 	it("js: lists a file the cell changed through both sh() and its own I/O once, with the net diff", async () => {
 		const root = await fs.realpath(sandbox.dir());
 		await initRepo(root);
@@ -132,7 +220,7 @@ describe("eval file changes", () => {
 		expect(changes.map(change => [change.tool, path.basename(String(change.args?.path))])).toEqual([
 			["edit", "a.txt"],
 		]);
-		expect((changes[0]?.inner as EditToolDetails).diff).toBe("-1|one\n+1|1\n 2|two\n+3|three");
+		expect(changes[0]?.inner).toMatchObject({ diff: "-1|one\n+1|1\n 2|two\n+3|three" });
 	});
 
 	it("js: lists on each of two overlapping cells only what the programs it started changed", async () => {
@@ -179,9 +267,10 @@ describe("eval file changes", () => {
 		]);
 		const shown = String(changes[0]?.args?.content);
 		expect(shown.length).toBeLessThan(80_000);
-		expect(shown).toContain("… (truncated,");
+		const truncation = "\n… (truncated)";
+		expect(shown.endsWith(truncation)).toBe(true);
 		// The card shows the file's head.
-		expect(content.startsWith(shown.slice(0, shown.indexOf("\n… (truncated,")))).toBe(true);
+		expect(content.startsWith(shown.slice(0, -truncation.length))).toBe(true);
 		expect(await Bun.file(path.join(root, "big.txt")).text()).toBe(content);
 	});
 });

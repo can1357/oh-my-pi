@@ -119,6 +119,11 @@ export async function relayEndpointFor(cdpUrl: string, configuredUrl?: string): 
 export async function relayEndpointsToSearch(preferred: string, configuredUrl?: string): Promise<string[]> {
 	const configured = configuredUrl?.trim();
 	if (configured) return [trimRelayUrl(configured)];
-	const others = (await discoverRelayEndpoints()).filter(endpoint => endpoint !== preferred);
+	// Discovery spells each relay `http://127.0.0.1:<port>`; `preferred` may name the same one as `localhost` or with
+	// a trailing slash, and listing it twice lists each of its tabs twice.
+	const preferredPort = preferred ? loopbackRelayPort(trimRelayUrl(preferred)) : null;
+	const others = (await discoverRelayEndpoints()).filter(
+		endpoint => endpoint !== preferred && (preferredPort === null || loopbackRelayPort(endpoint) !== preferredPort),
+	);
 	return preferred ? [preferred, ...others] : others;
 }

@@ -39,7 +39,7 @@ const loader = (key: string) => `await BUNDLED_PI_MODULE_LOADERS[${JSON.stringif
 // the `omp-legacy-pi-bundled:` virtual namespace.
 describe("legacy pi compat compiled-mode subpath overrides (issue #3442)", () => {
 	it("does not evaluate unrelated host modules while loading the registry", async () => {
-		using tempDir = TempDir.createSync("@omp-legacy-pi-loaders-");
+		using tempDir = TempDir.createSync("omp-legacy-pi-loaders-");
 		const modules = ["alpha", "beta"].map(key => {
 			const file = tempDir.join(`${key}.ts`);
 			return { key, file, entry: { key, binding: `bundled_${key}`, importSpecifier: url.pathToFileURL(file).href } };
@@ -179,6 +179,23 @@ export const observed = [ui.isUiNode(runtime.jsx("text", { text: "x" })), typeof
 		const overrides = __buildLegacyPiPackageRootOverrides(false);
 		expect(overrides).not.toHaveProperty("@oh-my-pi/pi-ai/oauth");
 		expect(overrides).not.toHaveProperty("@oh-my-pi/pi-coding-agent/tools");
+	});
+
+	it("registers the explicit cli-commands export in the bundled registry (issue #22254)", async () => {
+		// The explicit `./cli-commands` export is what puts the module in the registry;
+		// `coding-agent`'s skipped root `./*` never served it, so an extension importing
+		// `@oh-my-pi/pi-coding-agent/cli-commands` from a compiled binary found no loader.
+		const key = "@oh-my-pi/pi-coding-agent/cli-commands";
+		const entry = bundledEntries.find(candidate => candidate.key === key);
+		if (!entry) throw new Error("Cli-commands import is missing from the bundled registry");
+
+		const observed = await runRegistryProbe(
+			[entry],
+			`const { isSubcommand } = await BUNDLED_PI_MODULE_LOADERS[${JSON.stringify(key)}]();\nexport const observed = [isSubcommand("login"), isSubcommand("nope")];`,
+		);
+		expect(observed).toEqual([true, false]);
+		const overrides = __buildLegacyPiPackageRootOverrides(true, bundledModuleKeys);
+		expect(overrides[key]).toBe(`omp-legacy-pi-bundled:${key}`);
 	});
 
 	it("loads autolearn settings through the bundled registry in compiled mode (issue #16454)", async () => {

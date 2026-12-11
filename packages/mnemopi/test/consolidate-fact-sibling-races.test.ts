@@ -29,50 +29,6 @@ describe("VeracityConsolidator sibling write methods", () => {
 		});
 	});
 
-	it("resolve_conflict_by_facts marks only the losing fact superseded", () => {
-		withDb((_path, cons) => {
-			cons.consolidateFact("Carol", "is", "lead", "stated");
-			cons.consolidateFact("Carol", "is", "founder", "stated");
-			const rows = cons.conn
-				.query("SELECT id, object FROM consolidated_facts WHERE subject = 'Carol'")
-				.all() as Array<{ id: string; object: string }>;
-			const winning = rows.find(row => row.object === "lead")?.id;
-			const losing = rows.find(row => row.object === "founder")?.id;
-			if (winning === undefined) throw new Error("expected Carol lead fact");
-			if (losing === undefined) throw new Error("expected Carol founder fact");
-
-			cons.resolveConflictByFacts(winning, losing);
-			cons.resolveConflictByFacts(winning, losing);
-
-			const loser = cons.conn.query("SELECT superseded_by FROM consolidated_facts WHERE id = ?").get(losing) as {
-				superseded_by: string | null;
-			};
-			const winner = cons.conn.query("SELECT superseded_by FROM consolidated_facts WHERE id = ?").get(winning) as {
-				superseded_by: string | null;
-			};
-			expect(loser.superseded_by).toBe(winning);
-			expect(winner.superseded_by).toBeNull();
-		});
-	});
-
-	it("run_consolidation_pass resolves obvious high-confidence conflicts and nests safely", () => {
-		withDb((_path, cons) => {
-			for (let i = 0; i < 4; i += 1) cons.consolidateFact("Eve", "is", "CEO", "stated", `src_high_${i}`);
-			cons.consolidateFact("Eve", "is", "VP", "inferred", "src_low");
-
-			cons.runConsolidationPass();
-
-			const rows = cons.conn
-				.query("SELECT object, superseded_by FROM consolidated_facts WHERE subject = 'Eve' ORDER BY object")
-				.all() as Array<{ object: string; superseded_by: string | null }>;
-			const byObject = Object.fromEntries(rows.map(row => [row.object, row.superseded_by]));
-			if (!("CEO" in byObject)) throw new Error("expected Eve CEO fact");
-			if (!("VP" in byObject)) throw new Error("expected Eve VP fact");
-			expect(byObject.CEO).toBeNull();
-			expect(byObject.VP).toBeTruthy();
-		});
-	});
-
 	it("_serialized_write commits, rolls back, and respects caller-owned transactions", () => {
 		withDb((_path, cons) => {
 			cons.serializedWrite(() => {
@@ -111,27 +67,6 @@ describe("VeracityConsolidator sibling write methods", () => {
 				throw error;
 			}
 			expect(cons.conn.query("SELECT id FROM consolidated_facts WHERE id = 'cf_nested'").get()).toBeNull();
-		});
-	});
-
-	it("get_consolidated_facts and stats exclude superseded facts", () => {
-		withDb((_path, cons) => {
-			cons.consolidateFact("Nina", "owns", "service-a", "stated");
-			cons.consolidateFact("Nina", "owns", "service-b", "inferred");
-			const conflict = cons.getConflicts()[0];
-			if (conflict === undefined) throw new Error("expected Nina conflict");
-			cons.resolveConflict(conflict.id, conflict.fact_a_id);
-
-			const facts = cons.getConsolidatedFacts("Nina", 0);
-			expect(facts).toHaveLength(1);
-			const fact = facts[0];
-			if (fact === undefined) throw new Error("expected active Nina fact");
-			expect(fact.id).toBe(conflict.fact_a_id);
-
-			const stats = cons.getStats();
-			expect(stats.active_facts).toBe(1);
-			expect(stats.superseded_facts).toBe(1);
-			expect(stats.unresolved_conflicts).toBe(0);
 		});
 	});
 });

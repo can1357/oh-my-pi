@@ -59,7 +59,7 @@ use bstr::BString;
 use omp_builtins::read_process_umask as process_umask;
 use parking_lot::{Condvar, Mutex, MutexGuard};
 
-use super::{Dir, Leftover, Sessions, Shared, child_end};
+use super::{Dir, Leftover, Sessions, Shared, SpawnChanges, child_end};
 use crate::{
 	bash::{
 		ChildRedir, ChildRedirs, EnvView, ExitStatus, ExtProc, OpenFlags, OsHandle, PgroupSpec,
@@ -611,7 +611,7 @@ pub(super) fn spawn(
 	shared: &Arc<Shared>,
 	spec: SpawnSpec<'_>,
 	measured: bool,
-	collector: Option<omp_vfs::ChangeCollector>,
+	changes: Option<SpawnChanges>,
 ) -> io::Result<Box<dyn ExtProc>> {
 	let SpawnSpec {
 		path,
@@ -684,7 +684,7 @@ pub(super) fn spawn(
 	// A setuid program would refuse (or escape) the filter: untracked. A
 	// failed setup only loses the tracking, never the spawn.
 	#[cfg(target_os = "linux")]
-	let (seccomp, channel) = if collector.is_some()
+	let (seccomp, channel) = if changes.is_some()
 		&& seccomp::supported()
 		&& !seccomp::is_setuid_or_setgid(Path::new(OsStr::from_bytes(path)))
 	{
@@ -698,20 +698,40 @@ pub(super) fn spawn(
 	#[cfg(not(target_os = "linux"))]
 	let seccomp: Option<Seccomp> = None;
 	#[cfg(not(target_os = "linux"))]
-	drop(collector);
+	drop(changes);
 	let direct = |fds: &[(i32, Source)]| match &redirs {
 		Some(redirs) => fork_redirs(&program, fds, place, redirs, seccomp.as_ref()),
 		None => launch(&shared.state, &program, fds, place, seccomp.as_ref()),
 	};
+	// A spare runs the program as an already started interpreter: nothing
+	// can apply limits, a terminal, tracking or a measuring helper before
+	// its start-up any more.
 	#[cfg(target_os = "linux")]
-	let (launched, report) = match report {
-		Some(report) => {
+	let tracked = seccomp.is_some() || report.is_some();
+	#[cfg(not(target_os = "linux"))]
+	let tracked = false;
+	let warm = (shared.config.warm_python
+		&& !tracked
+		&& redirs.is_none()
+		&& ctty.is_none()
+		&& tty.is_none()
+		&& rlimits.is_empty()
+		&& place == Place::Session)
+		.then(|| warm::Job::new(path, argv, env, cwd))
+		.flatten()
+		.and_then(|job| warm::claim(shared, &job, &program, &fds))
+		.map(|pid| Ok((pid, Place::Session)));
+	#[cfg(target_os = "linux")]
+	let (launched, report) = match (warm, report) {
+		// A spare is only claimed untracked, so no measuring report exists.
+		(Some(warm), _) => (warm, None),
+		(None, Some(report)) => {
 			report.launch(&shared.state, &program, &mut fds, place, seccomp.as_ref(), direct)
 		},
-		None => (direct(&fds), None),
+		(None, None) => (direct(&fds), None),
 	};
 	#[cfg(not(target_os = "linux"))]
-	let launched = direct(&fds);
+	let launched = warm.unwrap_or_else(|| direct(&fds));
 	// Our copies of the child's ends: pumps see end of file when the child
 	// (and what it forks) closes its own.
 	drop(fds);
@@ -721,7 +741,8 @@ pub(super) fn spawn(
 		// closes our copy of the child socket, so the supervisor sees end of
 		// file at once when no child sent a listener.
 		drop(seccomp);
-		if let (Some(channel), Some(collector)) = (channel, &collector) {
+		if let (Some(channel), Some(changes)) = (channel, &changes) {
+			let (SpawnChanges::Child(collector) | SpawnChanges::Shared(collector)) = changes;
 			channel.start_supervisor(collector.clone());
 		}
 	}
@@ -782,7 +803,10 @@ pub(super) fn spawn(
 		#[cfg(target_os = "linux")]
 		report,
 		#[cfg(target_os = "linux")]
-		collector,
+		collector: changes.and_then(|changes| match changes {
+			SpawnChanges::Child(collector) => Some(collector),
+			SpawnChanges::Shared(_) => None,
+		}),
 	}))
 }
 
@@ -1816,6 +1840,10 @@ impl UnixProc {
 }
 
 impl ExtProc for UnixProc {
+	fn take_custody(&mut self) {
+		self.detached = false;
+	}
+
 	fn pid(&self) -> u32 {
 		self.pid as u32
 	}
@@ -2047,6 +2075,7 @@ pub(super) fn kill_leftovers(shared: &Shared) -> io::Result<Vec<Leftover>> {
 mod measure;
 #[cfg(target_os = "linux")]
 pub(crate) mod seccomp;
+mod warm;
 
 /// Whether spawns can track their process tree's file changes.
 #[allow(clippy::missing_const_for_fn, reason = "probes the kernel at runtime on Linux")]

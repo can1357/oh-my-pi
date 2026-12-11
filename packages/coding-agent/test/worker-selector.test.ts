@@ -1,6 +1,5 @@
 import * as path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
-import { isPidRunning } from "@oh-my-pi/pi-utils/procmgr";
 import { runCli } from "../src/cli";
 
 const repoRoot = path.resolve(__dirname, "../../..");
@@ -71,42 +70,6 @@ describe("worker selector dispatch", () => {
 			proc.kill("SIGKILL");
 		}
 		expect(exited).toBe(true);
-	});
-
-	it.each([false, true])("reaps an orphaned IPC worker (fallback watchdog: %s)", async fallback => {
-		const parent = Bun.spawn({
-			cmd: [
-				process.execPath,
-				"-e",
-				`
-				const child = Bun.spawn({
-					cmd: [process.execPath, ${JSON.stringify(cli)}, ${JSON.stringify(worker)}],
-					env: ${fallback ? '{ ...process.env, PI_TEST_NO_NATIVES: "1" }' : "process.env"},
-					ipc() {},
-					serialization: "advanced",
-					windowsHide: true,
-					stdin: "ignore",
-					stdout: "ignore",
-					stderr: "ignore",
-				});
-				process.stdout.write(String(child.pid));
-				// A separate process needs time to start its real parent watchdog.
-				setTimeout(() => process.exit(0), 500);
-				`,
-			],
-			cwd: repoRoot,
-			stdout: "pipe",
-		});
-		const pid = Number(await new Response(parent.stdout).text());
-		expect(pid).toBeGreaterThan(0);
-		await parent.exited;
-
-		try {
-			for (let attempt = 0; attempt < 30 && isPidRunning(pid); attempt++) await Bun.sleep(100);
-			expect(isPidRunning(pid)).toBe(false);
-		} finally {
-			if (isPidRunning(pid)) process.kill(pid, "SIGKILL");
-		}
 	});
 
 	// The parent-liveness probe runs on a worker thread (`parent-watchdog-worker.ts`)

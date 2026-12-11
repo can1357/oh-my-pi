@@ -35,7 +35,7 @@ function localFile(url: string): string {
 
 beforeEach(async () => {
 	resetSettingsForTest();
-	tmp = TempDir.createSync("@omp-edit-urls-");
+	tmp = TempDir.createSync("omp-edit-urls-");
 	tmpDir = tmp.path();
 	artifactsDir = path.join(tmpDir, "artifacts");
 	await Settings.init({ inMemory: true, cwd: tmpDir });

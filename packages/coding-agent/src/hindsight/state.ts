@@ -470,11 +470,14 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 
 		await ensureBankExists(this.client, this.bankId, this.config, this.banksSet);
 		options.signal?.throwIfAborted();
+		const { conversationTags } = this.config;
 		await this.client.retain(this.bankId, transcript, {
 			documentId,
 			context: this.config.retainContext,
 			metadata: { session_id: this.sessionId },
-			tags: this.retainTags,
+			tags: conversationTags.length
+				? [...new Set([...(this.retainTags ?? []), ...conversationTags])]
+				: this.retainTags,
 			timestamp: sourceTimestamp,
 			async: true,
 			signal: options.signal,
@@ -639,7 +642,10 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 			HINDSIGHT_RECALL_MAX_QUERY_TOKENS,
 		);
 		const { context, ok } = await this.recallForContext(truncated, signal);
-		if (!ok) return undefined;
+		// A cancelled turn sends nothing, so the next prompt is still the first turn.
+		if (signal?.aborted) return undefined;
+		// A failed recall still consumes the first turn: a later success would change the cached system prompt (#21424).
+		if (!ok) return { context: undefined, commit: () => this.#commitRecall(generation, "", false) };
 
 		return {
 			context: context ?? undefined,

@@ -2,7 +2,7 @@
  * Probe entry for browser-relay-background-bootstrap.test.ts, run in a fresh process per scenario (a failed top-level
  * evaluation stays cached in a module registry, and the worker keeps module state). It loads the stubs, then the
  * worker, links the native port it opened, runs one scenario through the worker's own listeners, and prints what the
- * host, the relay, the panel and the tabs saw. Scenario from the environment: `PROBE_DOWNLOADS`, `PROBE_FIND_DOWNLOAD`,
+ * host, the relay, the panel and the tabs saw. Scenario from the environment: `PROBE_DOWNLOADS`, `PROBE_DOWNLOAD_EVENTS`,
  * `PROBE_SCENARIO` (`panel`, `overlay`, `epoch`, `chunk`, `reconnect`, `refused`).
  */
 import { FakePort, probe } from "./browser-relay-background-stubs";
@@ -146,21 +146,21 @@ switch (Bun.env.PROBE_SCENARIO) {
 		break;
 	}
 	case "epoch": {
-		relaySays({ t: "rpc", id: 1, op: "findDownload", guid: "g" });
+		relaySays({ t: "rpc", id: 1, op: "nameDownloads", active: false });
 		// The relay goes away and the next one links before the RPC settles: its answer must not reach the new relay.
 		host().hostSays({ t: "unlinked", reason: "omp relay went away" });
 		host().hostSays({ t: "linked" });
 		await settle();
-		relaySays({ t: "rpc", id: 2, op: "findDownload", guid: "g" });
+		relaySays({ t: "rpc", id: 2, op: "nameDownloads", active: false });
 		await settle();
 		break;
 	}
 	case "chunk": {
-		const line = JSON.stringify({ t: "rpc", id: 1, op: "findDownload", guid: "g" });
+		const line = JSON.stringify({ t: "rpc", id: 1, op: "nameDownloads", active: false });
 		const third = Math.ceil(line.length / 3);
 		host().hostSays({ t: "chunk", id: 9, index: 0, last: false, data: line.slice(0, third) });
 		// A whole line between the pieces is its own message.
-		relaySays({ t: "rpc", id: 2, op: "findDownload", guid: "g" });
+		relaySays({ t: "rpc", id: 2, op: "nameDownloads", active: false });
 		host().hostSays({ t: "chunk", id: 9, index: 1, last: false, data: line.slice(third, 2 * third) });
 		host().hostSays({ t: "chunk", id: 9, index: 2, last: true, data: line.slice(2 * third) });
 		await settle();
@@ -209,12 +209,46 @@ switch (Bun.env.PROBE_SCENARIO) {
 	default: {
 		fire("tabsCreated", { id: 5, url: "https://example.com/", title: "Example", active: true });
 		fire("debuggerOnEvent", { tabId: 5 }, "Page.loadEventFired", {});
-		if (Bun.env.PROBE_FIND_DOWNLOAD === "1") {
-			fire("debuggerOnEvent", { tabId: 1 }, "Page.downloadWillBegin", {
+		if (Bun.env.PROBE_DOWNLOAD_EVENTS === "1") {
+			// The relay asks about the site's automatic-downloads setting, which this browser has no API for.
+			relaySays({ t: "rpc", id: 1, op: "allowDownloads", url: "https://example.com/report" });
+			// A driven tab's page reports a download; Chrome then creates its item and later finishes it.
+			fire("debuggerOnEvent", { tabId: 5 }, "Page.downloadWillBegin", {
 				guid: "g",
 				url: "https://example.com/report.pdf",
 			});
-			relaySays({ t: "rpc", id: 1, op: "findDownload", guid: "g" });
+			const item = {
+				id: 7,
+				url: "https://example.com/report.pdf",
+				finalUrl: "https://example.com/report.pdf",
+				referrer: "https://example.com/",
+				filename: "",
+				mime: "application/pdf",
+				totalBytes: 4,
+				fileSize: -1,
+				bytesReceived: 0,
+				state: "in_progress",
+				danger: "safe",
+				startTime: "2026-12-03T10:00:00.000Z",
+				exists: true,
+			};
+			fire("downloadsOnCreated", item);
+			// Nobody names downloads: Chrome's filename choice is never held.
+			const suggested: unknown[] = [];
+			const held = probe.listeners.downloadsOnDeterminingFilename?.map(listener =>
+				(listener as (...values: unknown[]) => unknown)(
+					{ ...item, filename: "/tmp/report.pdf" },
+					(suggestion?: unknown) => suggested.push(suggestion ?? null),
+				),
+			);
+			report.filenameHeld = held;
+			report.filenameSuggested = suggested;
+			probe.searchResult = [
+				{ ...item, filename: "/tmp/report.pdf", state: "complete", fileSize: 4, bytesReceived: 4 },
+			];
+			fire("downloadsOnChanged", { id: 7, state: { previous: "in_progress", current: "complete" } });
+			// Byte progress alone is no news.
+			fire("downloadsOnChanged", { id: 7, exists: { previous: true, current: false } });
 			await settle();
 		}
 	}

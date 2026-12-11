@@ -2,13 +2,17 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { InputController } from "@oh-my-pi/pi-coding-agent/modes/controllers/input-controller";
+import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
 import { cfgBareExitOnEmptySession, cfgBareSlashCommands } from "@oh-my-pi/pi-coding-agent/modes/settings";
 import {
-	isQueuedMessageList,
 	queueShorthandMarks,
 	splitQueuedMessages,
 } from "@oh-my-pi/pi-coding-agent/modes/view-model/prompt/queue-input";
-import { createInputContext, pngImage } from "./helpers/tcodingagen16";
+import {
+	buildTuiBuiltinSlashCommands,
+	executeInlineBuiltinSlashCommand,
+} from "@oh-my-pi/pi-coding-agent/slash-commands/builtin-registry";
+import { createInputContext, gate, pngImage, submitDraft } from "./helpers/tcodingagen16";
 
 const HISTORY: AgentMessage[] = [{ role: "user", content: "hi", timestamp: 0 }];
 const ID_RUNNER = { getCommand: (name: string) => (name === "id" ? { name } : undefined), hasHandlers: () => false };
@@ -29,10 +33,120 @@ function makeCtx(isStreaming = false, messages: AgentMessage[] = [], session: ob
 	const controller = new InputController(t.ctx);
 	controller.setupEditorSubmitHandler();
 	t.ctx.handleQueueCommand = message => controller.handleQueueCommand(message);
-	const submit = (text: string) => t.editor.onSubmit?.(text);
+	const submit = (text: string) => submitDraft(t.editor, text);
 	const texts = () => onInput.mock.calls.map(call => call[0].text);
-	return { ...t, onInput, sessionManager, submit, texts };
+	return { ...t, controller, onInput, sessionManager, submit, texts };
 }
+
+function inlinePicker(t: { ctx: InteractiveModeContext; controller: InputController }) {
+	let dispatch: Promise<void> | undefined;
+	const commands = buildTuiBuiltinSlashCommands({ ctx: t.ctx }, (name, argument) => {
+		dispatch = t.controller.runInlineBuiltin(name, argument);
+	});
+	return {
+		command: (name: string) => commands.find(cmd => cmd.name === name),
+		dispatched: () => dispatch,
+	};
+}
+
+describe("inline builtin actions", () => {
+	it("opens bare debug without taking images, trailing arguments or edits made while the menu opens", async () => {
+		const t = makeCtx();
+		const menu = gate();
+		t.ctx.showDebugSelector = vi.fn(() => menu.hold());
+		const image = pngImage();
+		t.editor.setRichText(["inspect ", { type: "image", n: 1 }, " trace"], [image], ["local://draft.png"]);
+		const picker = inlinePicker(t);
+		expect(picker.command("tan")!.runInline).toBeUndefined();
+		expect(picker.command("new")!.runInline).toBeUndefined();
+		picker.command("debug")!.runInline!();
+		await menu.entered;
+		t.editor.insertText(" later");
+		menu.release();
+		await picker.dispatched();
+
+		expect(t.editor.expandedText()).toBe('inspect <IMG id="1" path="local://draft.png"/> trace later');
+		expect(t.editor.pendingImages).toEqual([image]);
+		expect(t.editor.pendingImageLinks).toEqual(["local://draft.png"]);
+		expect(t.session.prompt).not.toHaveBeenCalled();
+		expect(t.onInput).not.toHaveBeenCalled();
+	});
+
+	it("runs the selected advisor report without interpreting or clearing other draft text", async () => {
+		const t = makeCtx();
+		const report = gate();
+		t.ctx.handleAdvisorStatusCommand = () => report.hold();
+		t.editor.setText("unrelated /session delete");
+		const picker = inlinePicker(t);
+		const complete = picker.command("advisor")!.getInlineArgumentCompletions!;
+		expect(complete("")?.map(row => row.value)).toEqual(["on", "off", "status", "dump", "configure"]);
+		const [status] = complete("sta")!;
+		expect(picker.dispatched()).toBeUndefined();
+		expect(status!.inlineAction!.accept).toBe("pick");
+		status!.inlineAction!.run();
+		await report.entered;
+		t.editor.insertText(" later");
+		report.release();
+		await picker.dispatched();
+
+		expect(t.editor.text()).toBe("unrelated /session delete later");
+		expect(t.onInput).not.toHaveBeenCalled();
+		expect(t.session.prompt).not.toHaveBeenCalled();
+	});
+
+	it.each([
+		["session", "delete"],
+		["jobs", "kill all"],
+		["usage", "reset"],
+		["todo", "rm"],
+		["debug", "clear-cache"],
+		["sampling", "temperature 0"],
+		["advisor", "dump raw"],
+		["advisor", "sta"],
+		["advisor status", ""],
+	])("neither offers nor dispatches unreviewed /%s %s", async (name, argument) => {
+		const t = makeCtx();
+		const choices = inlinePicker(t).command(name)?.getInlineArgumentCompletions?.("");
+		expect(choices?.some(row => row.value === argument) ?? false).toBe(false);
+		expect(await executeInlineBuiltinSlashCommand(name, argument, t.ctx, "main")).toBe(false);
+		expect(t.ctx.showError).not.toHaveBeenCalled();
+	});
+
+	it("rechecks a picked effort level against the live session, then accepts a supported one", async () => {
+		let levels = ["low", "high"];
+		const setThinkingLevel = vi.fn();
+		const t = makeCtx(false, [], {
+			model: { reasoning: true },
+			getAvailableEffortSelectors: () => levels,
+			configuredThinkingLevel: () => undefined,
+			setThinkingLevel,
+		});
+		const picker = inlinePicker(t);
+		const complete = picker.command("effort")!.getInlineArgumentCompletions!;
+		const [high] = complete("hi")!;
+		levels = ["low"];
+		high!.inlineAction!.run();
+		await picker.dispatched();
+		expect(setThinkingLevel).not.toHaveBeenCalled();
+		expect(t.ctx.showError).not.toHaveBeenCalled();
+		expect(complete("hi")).toBeNull();
+
+		complete("")![0]!.inlineAction!.run();
+		await picker.dispatched();
+		expect(setThinkingLevel).toHaveBeenCalledWith("low");
+	});
+
+	it("reports a failed inline command without restoring its text over the draft", async () => {
+		const t = makeCtx();
+		t.ctx.handleSessionCommand = async () => {
+			throw new Error("session unavailable");
+		};
+		t.editor.setText("unfinished");
+		await t.controller.runInlineBuiltin("session");
+		expect(t.ctx.showError).toHaveBeenCalledWith("session unavailable");
+		expect(t.editor.text()).toBe("unfinished");
+	});
+});
 
 describe("input controller — slash command history (#3148)", () => {
 	it("records handled commands without a per-handler history call, but never a secret-bearing /mcp add", async () => {
@@ -42,7 +156,7 @@ describe("input controller — slash command history (#3148)", () => {
 		await t.submit("/mcp add srv --url http://x --token sk-secret123");
 		// The secret-bearing command still executes.
 		expect(t.ctx.handleMCPCommand).toHaveBeenCalledWith("/mcp add srv --url http://x --token sk-secret123");
-		expect(t.addToHistory.mock.calls).toEqual([["/hotkeys"], ["/mcp list"]]);
+		expect(t.addToHistory.mock.calls.map(([text]) => text)).toEqual(["/hotkeys", "/mcp list"]);
 	});
 
 	it("executes extension commands without rendering them as user prompts or retaining image drafts", async () => {
@@ -52,8 +166,11 @@ describe("input controller — slash command history (#3148)", () => {
 		t.editor.pendingImageLinks.push("file:///draft.png");
 		await t.submit("/id [Image #1]");
 
-		expect(t.session.prompt).toHaveBeenCalledWith("/id [Image #1]", { images: [image] });
-		expect(t.editor.addToHistory).toHaveBeenCalledWith("/id [Image #1]");
+		expect(t.session.prompt).toHaveBeenCalledWith("/id [Image #1]", {
+			images: [image],
+			richText: ["/id ", { type: "image", n: 1, link: "file:///draft.png" }],
+		});
+		expect(t.addToHistory.mock.calls.map(([text]) => text)).toContain("/id [Image #1]");
 		expect(t.onInput).not.toHaveBeenCalled();
 		expect(t.editor.pendingImages).toEqual([]);
 		expect(t.editor.pendingImageLinks).toEqual([]);
@@ -91,7 +208,7 @@ describe("input controller — slash command history (#3148)", () => {
 		t.editor.setText(input);
 		await t.submit(input);
 		expect(t.session.followUp.mock.calls.map(call => call[0])).toEqual(queued);
-		expect(t.editor.addToHistory).toHaveBeenCalledWith(input);
+		expect(t.addToHistory.mock.calls.map(([text]) => text)).toContain(input);
 		expect(t.ctx.showStatus).toHaveBeenCalledWith(status);
 	});
 });
@@ -173,14 +290,14 @@ describe("input controller — bare slash commands opt-in", () => {
 		const t = makeCtx();
 		await t.submit(word);
 		expect(t.ctx.handleHotkeysCommand).toHaveBeenCalledTimes(1);
-		expect(t.editor.addToHistory).toHaveBeenCalledWith("/hotkeys");
+		expect(t.addToHistory.mock.calls.map(([text]) => text)).toContain("/hotkeys");
 		expect(t.onInput).not.toHaveBeenCalled();
 	});
 
 	it("runs a bare extension command locally", async () => {
 		const t = makeCtx(false, [], { extensionRunner: ID_RUNNER });
 		await t.submit("id");
-		expect(t.session.prompt).toHaveBeenCalledWith("/id", { images: undefined });
+		expect(t.session.prompt).toHaveBeenCalledWith("/id", expect.objectContaining({ images: undefined }));
 		expect(t.onInput).not.toHaveBeenCalled();
 	});
 
@@ -194,7 +311,7 @@ describe("input controller — bare slash commands opt-in", () => {
 
 			await t.submit(t.editor.text());
 			expect(t.ctx.handleHotkeysCommand).toHaveBeenCalledTimes(1);
-			expect(t.editor.addToHistory).toHaveBeenCalledWith("/hotkeys");
+			expect(t.addToHistory.mock.calls.map(([text]) => text)).toContain("/hotkeys");
 			expect(t.onInput).not.toHaveBeenCalled();
 		});
 
@@ -295,7 +412,6 @@ describe("yield queue list parsing", () => {
 			"second",
 		]);
 		expect(splitQueuedMessages("1. first\n3. third")).toEqual(["1. first\n3. third"]);
-		expect(isQueuedMessageList("1. first\n2. second\n3. third\n4.")).toBe(true);
 		expect(splitQueuedMessages("1. first\n2. second\n3. third\n4.")).toEqual(["first", "second", "third"]);
 	});
 

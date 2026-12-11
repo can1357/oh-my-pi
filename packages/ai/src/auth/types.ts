@@ -815,12 +815,12 @@ export type MarkUsageLimitOptions = {
 	 */
 	providerTimed?: boolean;
 	/**
-	 * Refusal text. When it names only the requested model (Devin "rate limit
-	 * for this model"), `modelId` is blocked on the credential instead of the
-	 * whole account, whose other models still serve, until the provider-stated
-	 * reset rather than any account usage-report window.
+	 * The limit covers only `modelId` (`AIError.isModelScopedLimit`): block that
+	 * model on the credential instead of the whole account, whose other models
+	 * still serve, until the provider-stated reset rather than any account
+	 * usage-report window.
 	 */
-	errorMessage?: string;
+	modelScoped?: boolean;
 	baseUrl?: string;
 	modelId?: string;
 	apiKey?: string;
@@ -902,6 +902,39 @@ export type OAuthLoginController = OAuthController & {
 	/** onPrompt is required for some providers (github-copilot, openai-codex) */
 	onPrompt: (prompt: OAuthPrompt) => Promise<string>;
 };
+
+/** Tokens and account identity a {@link CredentialSource} lends; never a refresh token. */
+export type SourcedOAuthCredential = Omit<OAuthCredentials, "refresh">;
+
+/** One login a {@link CredentialSource} lends. */
+export interface SourcedCredential {
+	/**
+	 * Stable name of the login within its source (e.g. an upstream file name).
+	 * The row id derives from it, so session pins and blocks survive re-lists.
+	 */
+	key: string;
+	credential: SourcedOAuthCredential;
+}
+
+/**
+ * Lends OAuth logins that something else keeps fresh (a CLIProxyAPI server, a
+ * vault) to one provider's pool; registered with {@link CredentialsApi.setSource}.
+ * The logins rank, rotate, and get rate-limited like stored ones but live only
+ * in this process: omp never persists them, never sends them to an auth broker,
+ * and never refreshes them. When a lent token nears expiry or the provider
+ * rejects it, omp asks {@link CredentialSource.fetch} for the current one.
+ */
+export interface CredentialSource {
+	/** Every login the source lends now. Called on registration, every {@link CredentialSource.pollMs}, and on `credentials.revalidate()`. */
+	list(signal?: AbortSignal): Promise<SourcedCredential[]>;
+	/**
+	 * The source's current tokens for `key`, or `null` once it no longer lends
+	 * that login. A token equal to the one omp holds counts as no renewal.
+	 */
+	fetch(key: string, signal?: AbortSignal): Promise<SourcedOAuthCredential | null>;
+	/** Re-list interval in milliseconds; default 60 000. */
+	pollMs?: number;
+}
 
 /** Stored credential pool operations used by the AuthStorage facade. */
 export interface CredentialsApi {
@@ -1027,6 +1060,14 @@ export interface CredentialsApi {
 	 * (the broker server's HTTP handler does this).
 	 */
 	snapshot(): AuthCredentialSnapshot;
+	/**
+	 * Lend `source`'s logins to `provider`'s pool, replacing the source it had
+	 * (see {@link CredentialSource}). A lent login for an account the store
+	 * already holds stays hidden behind the stored one. Main thread only.
+	 */
+	setSource(provider: string, source: CredentialSource): void;
+	/** Withdraw `provider`'s {@link CredentialSource} and the logins it lent. */
+	removeSource(provider: string): void;
 }
 
 /** Provider API-key resolution and runtime/configuration overrides. */
@@ -1427,6 +1468,15 @@ export interface UsageApi {
 	 * built-in fallback. Removing the override restores that resolver unchanged.
 	 */
 	setProvider(provider: Provider, usageProvider: UsageProvider, apiKey?: string): void;
+	/**
+	 * How long a fetched usage report stays fresh before the next read refetches it
+	 * (default 5 minutes); a shorter interval also shortens reports cached under a
+	 * longer one. `null` turns polling off: reads serve the last known report, and
+	 * a credential is probed only once after each refresh ({@link invalidate}, a
+	 * confirmed reset) or once an exhausted window's reset time has passed. Reports
+	 * a broker-backed store serves follow the broker's schedule.
+	 */
+	setRefreshInterval(intervalMs: number | null): void;
 	/** Remove a runtime usage provider override and restore configured/default resolution. */
 	removeProvider(provider: Provider): void;
 	/**

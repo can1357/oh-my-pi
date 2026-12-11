@@ -468,6 +468,7 @@ class RpcClient(WireClient):
         thinking: ThinkingLevel | None = None,
         append_system_prompt: str | None = None,
         provider_session_id: str | None = None,
+        session_id: str | None = None,
         tools: Sequence[str] | None = None,
         custom_tools: Sequence[HostTool[Any, Any]] | None = None,
         host_uris: Sequence[HostUri[Any]] | None = None,
@@ -496,6 +497,7 @@ class RpcClient(WireClient):
         self._thinking = thinking
         self._append_system_prompt = append_system_prompt
         self._provider_session_id = provider_session_id
+        self._session_id = session_id
         self._tools = tuple(tools) if tools is not None else None
         self._custom_tools = tuple(custom_tools) if custom_tools is not None else ()
         self._host_uris = tuple(host_uris) if host_uris is not None else ()
@@ -954,26 +956,23 @@ class RpcClient(WireClient):
             {"type": "extension_ui_response", "id": request_id, "answers": wire_answers}
         )
 
-    def send_ui_data(self, request_id: str, data: Mapping[str, str | int | float | Sequence[str]]) -> None:
+    def send_ui_data(self, request_id: str, data: Mapping[str, str | bool | int | float | Sequence[str]]) -> None:
         """Answer a `form` request with the submitted values by control `name`.
 
-        Raises `TypeError` for a `bool` (forms submit option values, never booleans),
-        a value that is neither a string, a number nor a sequence of strings (`None`,
-        a mapping, a set), or a list member that is not a string, and `ValueError` for
-        a non-finite float, which JSON cannot carry.
+        Use booleans for `<booldeck>` cards and omit skipped cards. Raises
+        `TypeError` for unsupported values or non-string sequence members,
+        and `ValueError` for non-finite floats, which JSON cannot carry.
         """
         wire_data: JsonObject = {}
         for name, value in data.items():
-            if isinstance(value, bool):
-                raise TypeError(f"form field {name!r} must be a string, a number or a list of strings, not a bool")
             if isinstance(value, float) and not math.isfinite(value):
                 raise ValueError(f"form field {name!r} must be a finite number, not {value!r}")
-            if isinstance(value, (str, int, float)):
+            if isinstance(value, (str, bool, int, float)):
                 wire_data[name] = value
                 continue
             if not isinstance(value, Sequence):
                 raise TypeError(
-                    f"form field {name!r} must be a string, a number or a list of strings, not {type(value).__name__}"
+                    f"form field {name!r} must be a string, a boolean, a number or a list of strings, not {type(value).__name__}"
                 )
             # Members are checked too: a NaN inside a list would write invalid JSON the server cannot parse.
             members = list(value)
@@ -1888,6 +1887,8 @@ class RpcClient(WireClient):
             command.extend(["--append-system-prompt", self._append_system_prompt])
         if self._provider_session_id is not None:
             command.extend(["--provider-session-id", self._provider_session_id])
+        if self._session_id is not None:
+            command.extend(["--session-id", self._session_id])
         if self._tools is not None:
             if len(self._tools) == 0:
                 command.append("--no-tools")

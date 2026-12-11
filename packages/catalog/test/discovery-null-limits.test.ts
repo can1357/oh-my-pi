@@ -1,6 +1,5 @@
 import { afterEach, describe, expect, it } from "bun:test";
 import * as path from "node:path";
-import { __resetExtraCaCache } from "@oh-my-pi/pi-utils";
 import { fetchOpenAICompatibleModels } from "../src/discovery/openai-compatible";
 import type { FetchImpl } from "../src/types";
 import { listFetch, restoreEnvAfterEach, withTempDir } from "./helpers/ucatalog2";
@@ -37,13 +36,11 @@ describe("discovery extra-CA fallback fetch", () => {
 	const originalFetch = globalThis.fetch;
 	restoreEnvAfterEach("NODE_EXTRA_CA_CERTS");
 	afterEach(() => {
-		__resetExtraCaCache();
 		globalThis.fetch = originalFetch;
 	});
 
 	it("carries the NODE_EXTRA_CA_CERTS bundle on the global fallback, never on an injected fetch", async () => {
 		await withTempDir(async dir => {
-			__resetExtraCaCache();
 			Bun.env.NODE_EXTRA_CA_CERTS = path.join(dir, "corp.pem");
 			await Bun.write(Bun.env.NODE_EXTRA_CA_CERTS, SAMPLE_PEM);
 			const global = listFetch([{ id: "some-model" }]);

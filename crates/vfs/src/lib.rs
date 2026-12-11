@@ -39,19 +39,23 @@ mod error;
 mod file;
 mod fs;
 mod metadata;
+pub mod msys;
 mod native;
 mod options;
 mod path;
 mod pool;
 mod provider;
 mod runtime;
-mod touch_server;
 mod types;
 
 #[cfg(test)]
 mod tests;
 
-pub use changes::{ChangeCollector, ChangeGuard, ChangeSink, FileAccess};
+pub use changes::{
+	ChangeCollector, ChangeGuard, ChangeSink, FileAccess, TouchDisposition, TouchRoute, TouchSplice,
+	canonical_host_path, change_path, decode_touch_path, report_filtered_touch, report_splice,
+	report_touch, report_touch_changes,
+};
 pub use dir::{DirEntry, ReadDir};
 pub use error::{
 	cancelled, crosses_devices, invalid_argument, is_a_directory, is_cancelled, no_provider,
@@ -73,5 +77,4 @@ pub use path::{
 	with_file_name,
 };
 pub use provider::FileSystem;
-pub use touch_server::TouchServer;
 pub use types::{FileId, FileKind, FileTime, FileType, NodeKind, Permissions, StatFs, SymlinkKind};

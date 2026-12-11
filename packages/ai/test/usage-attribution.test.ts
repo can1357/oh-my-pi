@@ -291,4 +291,27 @@ describe("Anthropic usage extras", () => {
 		expect(usage.cttl).toBeUndefined();
 		expect(usage.server).toBeUndefined();
 	});
+
+	it.each([
+		[{ thinking_tokens: 412 }, 412],
+		[{ reasoning_tokens: 128 }, 128],
+		[{ thinking_tokens: 412, reasoning_tokens: 128 }, 412],
+		[{ thinking_tokens: 0 }, 0],
+		[{}, 99],
+		[{ thinking_tokens: null }, 99],
+	] as const)("captures output_tokens_details (%j) into reasoningTokens", (output_tokens_details, expected) => {
+		const usage = emptyUsage();
+		Object.assign(usage, { reasoningTokens: 99 });
+		applyAnthropicUsageExtras(usage, { output_tokens_details });
+		expect(usage.reasoningTokens).toBe(expected);
+	});
+
+	it("preserves prior reasoningTokens when output_tokens_details is omitted or null", () => {
+		const usage = emptyUsage();
+		usage.reasoningTokens = 320;
+		applyAnthropicUsageExtras(usage, { server_tool_use: { web_search_requests: 1 } });
+		expect(usage.reasoningTokens).toBe(320);
+		applyAnthropicUsageExtras(usage, { output_tokens_details: null });
+		expect(usage.reasoningTokens).toBe(320);
+	});
 });

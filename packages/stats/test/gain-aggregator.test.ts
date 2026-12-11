@@ -9,7 +9,7 @@ import { getSessionsDir, getStatsDbPath } from "@oh-my-pi/pi-utils";
 import { format } from "@oh-my-pi/pi-utils/dates";
 import { installStatsTestIsolation } from "./helpers/temp-agent";
 
-installStatsTestIsolation("@pi-stats-gain-");
+installStatsTestIsolation("pi-stats-gain-");
 
 function makeMessage(sessionFile: string, folder: string, entryId: string, timestamp: number): MessageStats {
 	return {

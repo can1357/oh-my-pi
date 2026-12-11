@@ -10,7 +10,6 @@ import type {
 import type {
 	AssistantMessage,
 	Context,
-	Effort,
 	ImageContent,
 	Message,
 	MessageAttribution,
@@ -30,6 +29,7 @@ import type { SessionAccountPoolScope } from "../config/account-pools";
 import type { ModelRegistry } from "../config/model-registry";
 import type { PromptTemplate } from "../config/prompt-templates";
 import type { Settings } from "../config/settings";
+import type { ThinkingLevelCeiling } from "../thinking/levels";
 import type { SkillsSettings } from "../extensibility/settings";
 import type { CursorMcpResourceAdapter } from "../cursor";
 import type { RawSseDebugBuffer } from "../debug/raw-sse-buffer";
@@ -45,11 +45,12 @@ import type { MCPEvalNamespaceCatalog } from "../mcp/eval-namespaces";
 import type { Skill, SkillWarning } from "../extensibility/skills";
 import type { FileSlashCommand } from "../extensibility/slash-commands";
 import type { SecretObfuscator } from "../secrets/obfuscator";
+import type { SessionSecrets } from "../secrets/session-secrets";
 import type { ImageDescriptions } from "../utils/image-vision-fallback";
 import type { ConfiguredThinkingLevel } from "../utils/render-utils";
 import type { ShellStream } from "../tools/shell-steps";
 import type { JobWidgetView } from "../tools/details/job-widget";
-import type { ShellTrace } from "@oh-my-pi/pi-wire";
+import type { RichText, RichTextPart, ShellTrace } from "@oh-my-pi/pi-wire";
 import type { SystemPromptSources } from "./context-usage";
 import type { ToolSession } from "../tools";
 import type { ToolCommandState } from "../tools/tool-commands";
@@ -96,7 +97,21 @@ export type AsyncJobSnapshotItem = Pick<
 	command?: string;
 	/** One line on what the command does and when it ends, while widgets are on (`JobWidgetRegistry.caption`). */
 	caption?: string;
+	/**
+	 * A running task job's latest completion self-estimate (0–100) from the subagent
+	 * completion probe (`task.completionProbe`); absent until the first estimate and once settled.
+	 */
+	completionPercent?: number;
 };
+
+/** A background job a finishing subagent handed to its parent (see `AgentSession.handOffBashJobs`). */
+export interface HandedOffJob {
+	deadlineAt?: number;
+	observeOnly?: boolean;
+	id: string;
+	/** The job's command, cut like {@link AsyncJobSnapshotItem.label}. */
+	label: string;
+}
 
 /** One async job as a job inspector (the jobs sheet) shows it beyond its snapshot row. */
 export interface AsyncJobInspection {
@@ -139,7 +154,7 @@ export interface AsyncJobTree {
 	agents: { id: string; parentId?: string }[];
 }
 
-export type { ShakeMode, ShakeResult } from "./shake-types";
+export type { ShakeMode, ShakeResult } from "./compaction";
 
 /**
  * Prewalk switches an active session one-way from its starting model to a
@@ -230,7 +245,7 @@ export interface AgentSessionConfig {
 	/** Initial session thinking selector. */
 	thinkingLevel?: ConfiguredThinkingLevel;
 	/** Hard ceiling on the session's thinking effort (e.g. a task spawn's `task.maxEffort`-capped hint); every later change, including retry-fallback recovery, is re-clamped to it. */
-	thinkingLevelCeiling?: Effort;
+	thinkingLevelCeiling?: ThinkingLevelCeiling;
 	/** Validate a candidate for a model change against the session's dispatch restrictions. */
 	assertDispatchModel?: (model: Model) => void;
 	/**
@@ -280,6 +295,8 @@ export interface AgentSessionConfig {
 	evalToolSession?: ToolSession;
 	/** Loaded skills already discovered by the SDK. */
 	skills?: Skill[];
+	/** Skills named by explicit `skillPaths`; a reload keeps them alongside what it rediscovers. */
+	explicitSkills?: Skill[];
 	/** MCP eval namespace hints; {@link AgentSession.startHintCompression} starts them. */
 	mcpNamespaces?: MCPEvalNamespaceCatalog;
 	/** Skill loading warnings already captured by the SDK. */
@@ -291,6 +308,8 @@ export interface AgentSessionConfig {
 	skillsSettings?: SkillsSettings;
 	/** Tools are exactly the explicit list (`restrictToolNames` session option); goal and plan mode are unavailable. */
 	restrictToolNames?: boolean;
+	/** A restricted session admits its bound extensions' tools (`allowRestrictedExtensionTools` session option). */
+	allowRestrictedExtensionTools?: boolean;
 	/** Whether this session may start memory backends. Defaults to true. */
 	memoryEnabled?: boolean;
 	/** Agent directory used when changing memory backends in a live session. */
@@ -399,6 +418,8 @@ export interface AgentSessionConfig {
 	ttsrManager?: TtsrManager;
 	/** Secret obfuscator for provider and edit content. */
 	obfuscator?: SecretObfuscator;
+	/** Registry and vault lifecycle shared with the SDK's provider and tool boundaries. */
+	secrets?: SessionSecrets;
 	/** Logical owner for retained eval kernels created by this session. */
 	evalKernelOwnerId?: string;
 	/** Async job manager owned and disposed by this session. */
@@ -468,10 +489,17 @@ export interface AgentSessionConfig {
 	 * RPC, ACP, SDK and subagent sessions stay unnamed. Default: false.
 	 */
 	autoTitle?: boolean;
+	/**
+	 * The host shows the main session's title (the TUI, RPC and ACP clients), so a
+	 * todo replan may name an untitled session. `autoTitle` implies it. Default: false.
+	 */
+	showsTitle?: boolean;
 }
 
 /** Options for AgentSession.prompt(). */
 export interface PromptOptions {
+	/** The submitted document. The string input is only its routing projection. */
+	richText?: readonly RichTextPart[];
 	/** Original submission time when the host has already displayed the prompt. */
 	submittedAt?: number;
 	/** Whether to expand file-based prompt templates (default: true). */
@@ -483,8 +511,8 @@ export interface PromptOptions {
 	 */
 	runCommands?: boolean;
 	/**
-	 * Reject with `PromptDroppedError` when the prompt is dropped before
-	 * reaching the agent, instead of resolving `true` (default: false).
+	 * Reject with `PromptDroppedError` when `prompt()` or `promptCustomMessage()`
+	 * drops the prompt before reaching the agent (default: false).
 	 */
 	throwOnDrop?: boolean;
 	/** Image attachments. */
@@ -533,7 +561,7 @@ export interface PromptOptions {
 	 * {@link DroppedPrompt.followUps}. An extension command among them rejects the whole
 	 * prompt before anything is sent.
 	 */
-	followUps?: readonly string[];
+	followUps?: readonly PromptFollowUp[];
 }
 
 /** Payload for {@link AgentSession.setPromptDropped}: a user prompt cancelled
@@ -542,6 +570,8 @@ export interface PromptOptions {
  *  {@link PromptOptions.followUps} is also reported when its setup throws or the
  *  extension command it ran fails, so the follow-ups are never lost with it. */
 export interface DroppedPrompt {
+	/** Original structured draft, when supplied. */
+	richText?: readonly RichTextPart[];
 	/** The prompt exactly as typed, before template/command expansion. */
 	text: string;
 	/** Image attachments submitted with the prompt. */
@@ -549,11 +579,16 @@ export interface DroppedPrompt {
 	/** Why the session refused it (e.g. the cost cap), for hosts to show beside the restored text; absent for an abort. */
 	reason?: string;
 	/** {@link PromptOptions.followUps} that were never sent, in order. */
-	followUps?: string[];
+	followUps?: PromptFollowUp[];
 }
+
+/** One queued list item: plain SDK input or a complete structured composer draft. */
+export type PromptFollowUp = string | { text: string; richText: readonly RichTextPart[]; images?: ImageContent[] };
 
 /** Options for AgentSession.followUp(). */
 export interface FollowUpOptions {
+	/** Structured prompt brought back to the editor on dequeue. */
+	richText?: readonly RichTextPart[];
 	/** Enqueue as a hidden developer message instead of a user follow-up. */
 	synthetic?: boolean;
 	/** Whether to expand file-based prompt templates (default: true). */
@@ -566,6 +601,8 @@ export interface FollowUpOptions {
 
 /** Options for AgentSession.steer(). */
 export interface SteerOptions {
+	/** Structured prompt brought back to the editor on dequeue. */
+	richText?: readonly RichTextPart[];
 	/** Explicit billing/initiator attribution. */
 	attribution?: MessageAttribution;
 	/** Called synchronously with the messages pushed onto the steering queue. See {@link PromptOptions.onPromptQueued}. */
@@ -642,6 +679,8 @@ export interface SessionStats {
 		committedCost: number;
 		acuCost: number;
 	};
+	/** Calls whose provider reported no token counts (`Usage.tokensMissing`): `tokens` and `cost` undercount them. */
+	tokensMissingCalls?: number;
 	/** Server-reported AI credits of the session and its subagent tree; absent until a call reported or missed one. */
 	aiu?: AiuTotals;
 	/** Concrete provider-routed model ids with finalized turn counts. */
@@ -671,7 +710,15 @@ export interface ResetSessionContextResult {
 }
 
 /** Queued user content restored to the editor. */
-export type RestoredQueuedMessage = { text: string; images?: ImageContent[] };
+export type RestoredQueuedMessage = { text: string; richText?: RichText; images?: ImageContent[] };
+
+/** Queue labels for legacy RPC consumers and exact documents for the editor and dock. */
+export interface QueueSnapshot {
+	steering: readonly string[];
+	followUp: readonly string[];
+	liveSteered: number;
+	richText?: { steering: readonly RichText[]; followUp: readonly RichText[] };
+}
 
 /** A queued message the dequeue key took back, tagged with the queue it left so the editor can restore its delivery. */
 export type DequeuedMessage = RestoredQueuedMessage & { queue: "steering" | "followUp" };

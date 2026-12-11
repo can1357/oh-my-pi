@@ -1,69 +1,54 @@
 "use strict";
-// The touch channel client `_omp_touch.cjs` starts in a worker thread: the writing thread blocks in
-// `Atomics.wait` while this one sends `<abs_path>\0` over a persistent connection and waits for the
-// host's 1-byte ACK. The channel is a Unix socket (POSIX) or a named pipe `\\.\pipe\…` (Windows);
-// Node's and Bun's `net.connect(path)` open either. Shared buffer layout: `ctrl` = Int32Array[4]
-// (state: 0 idle, 1 pending, 2 ack, 3 failed; channel path byte length; frame byte length incl. NUL),
-// then the channel path bytes and the frame bytes. Every request leaves state 1 (ack, error or close)
-// and notifies.
+// The writing thread waits for a one-byte FilteredTouch ACK: 0 refused, 1 handled, 3 skip parent.
+// The shared word also uses -1 until the frame is written, -2 while awaiting its ACK, and 2 for a
+// local transport failure.
 const net = require("node:net");
 const { parentPort, workerData } = require("node:worker_threads");
 
-const sab = workerData.sab;
-const ctrl = new Int32Array(sab, 0, 4);
-const data = new Uint8Array(sab, 16);
-
-let conn = null;
-let currentSock;
-let connected = false;
-let queued = null;
+const { sock, sab } = workerData;
+const ack = new Int32Array(sab);
+let conn;
 let pending = false;
+// Counts requests, so a late write callback never marks a later request's frame written.
+let requests = 0;
 
 function settle(state) {
 	if (!pending) return;
 	pending = false;
-	Atomics.store(ctrl, 0, state);
-	Atomics.notify(ctrl, 0);
+	Atomics.store(ack, 0, state);
+	Atomics.notify(ack, 0);
 }
 
-function connect(sockPath) {
-	if (conn) conn.destroy();
-	currentSock = sockPath;
-	connected = false;
-	const socket = net.connect(sockPath);
+function fail(socket) {
+	if (conn !== socket) return;
+	conn = undefined;
+	socket?.destroy();
+	settle(2);
+}
+
+function connect() {
+	const socket = net.connect(sock);
 	conn = socket;
-	socket.on("connect", () => {
+	socket.on("data", data => {
 		if (conn !== socket) return;
-		connected = true;
-		if (queued) {
-			socket.write(queued);
-			queued = null;
-		}
+		if (pending && data.length === 1 && (data[0] === 0 || data[0] === 1 || data[0] === 3)) settle(data[0]);
+		else fail(socket);
 	});
-	socket.on("data", () => {
-		if (conn === socket) settle(2);
-	});
-	const fail = () => {
-		if (conn !== socket) return;
-		conn = null;
-		connected = false;
-		queued = null;
-		settle(3);
-	};
-	socket.on("error", fail);
-	socket.on("close", fail);
+	socket.on("error", () => fail(socket));
+	socket.on("close", () => fail(socket));
+	return socket;
 }
 
-parentPort.on("message", () => {
+parentPort.on("message", frame => {
+	pending = true;
+	const request = ++requests;
 	try {
-		const sockLen = ctrl[1];
-		const sockPath = Buffer.from(data.subarray(0, sockLen)).toString("utf8");
-		const frame = Buffer.from(data.subarray(sockLen, sockLen + ctrl[2]));
-		pending = true;
-		if (sockPath !== currentSock || !conn || conn.destroyed) connect(sockPath);
-		if (connected) conn.write(frame);
-		else queued = frame;
+		(conn ?? connect()).write(frame, error => {
+			if (error || !pending || request !== requests) return;
+			// Only from -1: the ACK may already have landed.
+			if (Atomics.compareExchange(ack, 0, -1, -2) === -1) Atomics.notify(ack, 0);
+		});
 	} catch {
-		settle(3);
+		fail(conn);
 	}
 });

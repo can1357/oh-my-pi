@@ -4,7 +4,7 @@ import * as path from "node:path";
 import { Writable } from "node:stream";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { RpcFrameDecoder, RpcFrameEncoder } from "../src/modes/rpc/rpc-frame";
-import { RpcOutputWriter } from "../src/modes/rpc/rpc-output";
+import { RpcOutputWriter, streamDeltaOf } from "../src/modes/rpc/rpc-output";
 
 afterEach(() => {
 	mock.restore();
@@ -104,12 +104,85 @@ it("delivers ordered v1 and chunked v2 frames through a slow sink before close c
 	expect(errors).toEqual([]);
 });
 
+it("merges streamed increments per block while the reader lags, keeping every other frame in order", async () => {
+	const chunks: Buffer[] = [];
+	// Every write reports backpressure and completes only after the synchronous event burst below.
+	const sink = new Writable({
+		highWaterMark: 1,
+		write(chunk, _encoding, callback) {
+			chunks.push(Buffer.from(chunk));
+			queueMicrotask(() => callback());
+		},
+	});
+	const writer = new RpcOutputWriter(sink, error => {
+		throw error;
+	});
+	const encoder = new RpcFrameEncoder();
+	const encode = (frame: object) => encoder.encodeFrames(frame);
+	const output = (frame: object) => {
+		const delta = streamDeltaOf(frame, encode);
+		if (delta) writer.writeDelta(delta);
+		else writer.write(encode(frame));
+	};
+	const update = (messageId: string, type: string, contentIndex: number, text: string, delta: string) => {
+		const partial = { role: "assistant", content: [{ type: "text", text }] };
+		return {
+			type: "message_update",
+			messageId,
+			message: partial,
+			assistantMessageEvent: { type, contentIndex, delta, partial },
+		};
+	};
+	const subagentUpdate = (id: string, text: string, delta: string) => {
+		const partial = { role: "assistant", content: [{ type: "text", text }] };
+		return {
+			type: "subagent_event",
+			payload: {
+				id,
+				event: {
+					type: "message_update",
+					message: partial,
+					assistantMessageEvent: { type: "text_delta", contentIndex: 0, delta, partial },
+				},
+			},
+		};
+	};
+
+	output({ type: "ready" });
+	let text = "";
+	let sub = "";
+	for (const char of "hello world") {
+		text += char;
+		sub += char.toUpperCase();
+		output(update("m1", "text_delta", 0, text, char));
+		output(subagentUpdate("a", sub, char.toUpperCase()));
+	}
+	output(update("m1", "thinking_delta", 1, text, "t"));
+	output({ type: "tool_execution_start" });
+	output(update("m1", "text_delta", 0, `${text}!`, "!"));
+	await writer.close();
+
+	const frames = Buffer.concat(chunks)
+		.toString()
+		.trimEnd()
+		.split("\n")
+		.map(line => JSON.parse(line));
+	expect(frames).toEqual([
+		{ type: "ready" },
+		update("m1", "text_delta", 0, "hello world", "hello world"),
+		subagentUpdate("a", "HELLO WORLD", "HELLO WORLD"),
+		update("m1", "thinking_delta", 1, "hello world", "t"),
+		{ type: "tool_execution_start" },
+		update("m1", "text_delta", 0, "hello world!", "!"),
+	]);
+});
+
 it.each([
 	["reader disconnect", "reader disconnected"],
 	["spool exhaustion", "disk full"],
 	["truncated spool", "RPC output spool ended before delivery completed"],
 ] as const)("reports %s without leaving spilled output", async (scenario, message) => {
-	await using dir = await TempDir.create("@rpc-output-failure-");
+	await using dir = await TempDir.create("rpc-output-failure-");
 	spyOn(TempDir, "createSync").mockReturnValue(dir);
 	let release: (() => void) | undefined;
 	const sink = new Writable({

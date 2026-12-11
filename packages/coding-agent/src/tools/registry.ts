@@ -2,6 +2,7 @@ import type { AgentOptions, AgentTelemetryConfig, AgentTool, AgentToolContext } 
 import type { ToolConversationState } from "./tool-state";
 import type { FetchImpl, ImageContent, Message, Model, ServiceTierByFamily, ToolChoice } from "@oh-my-pi/pi-ai";
 import { logger } from "@oh-my-pi/pi-utils";
+import type { NamedSecretEntry } from "../secrets/obfuscator";
 import type { AsyncJobManagerApi } from "../async/job-manager";
 import type { NotifyBatch } from "../async/notify";
 import type { Rule } from "../capability/rule";
@@ -65,7 +66,6 @@ import { GithubTool } from "./gh";
 import { GitlabTool } from "./gl";
 import { GlobTool } from "./glob";
 import { GrepTool } from "./grep";
-import { isIrcEnabled } from "../irc/messaging";
 import { FindTool, isFindEnabled } from "./jfind";
 import { LearnTool } from "./learn";
 import { ManageSkillTool } from "./manage-skill";
@@ -89,7 +89,6 @@ import {
 	cfgAskEnabled,
 	cfgAstEditEnabled,
 	cfgAstGrepEnabled,
-	cfgAsyncEnabled,
 	cfgCheckpointEnabled,
 	cfgDebugEnabled,
 	cfgFindEnabled,
@@ -97,7 +96,6 @@ import {
 	cfgGitlabEnabled,
 	cfgGlobEnabled,
 	cfgGrepEnabled,
-	cfgLaunchEnabled,
 	cfgSecurityEnabled,
 	cfgTodoEnabled,
 	cfgToolsCommands,
@@ -174,6 +172,8 @@ export interface FileChangeReport {
 export interface ToolSession {
 	/** Current working directory */
 	cwd: string;
+	/** Child checkout selected for this cwd at the last system-prompt build. Never starts discovery. */
+	getActiveRepoRoot?: () => string | undefined;
 	/** Agent-owned database references, released independently from other sessions. */
 	[DSM_REFERENCES]?: DsmReferenceOwner;
 	/** Cost gate of the session tree, forwarded to subagents. */
@@ -195,6 +195,12 @@ export interface ToolSession {
 	 * false for print, RPC, ACP, and subagent sessions. See `CreateAgentSessionOptions.tuiTranscript`.
 	 */
 	tuiTranscript?: boolean;
+	/** Allow ordinary bash/eval calls to promote after their foreground window (default true). */
+	timedPromotion?: boolean;
+	/** Inherited from the root host, including in subagents. Omitted by headless embeddings. */
+	readonly backgroundLifecycle?: "interactive" | "externalHost";
+	/** A subagent that cannot hand off must finish its anonymous jobs. */
+	readonly strictJobScope?: boolean;
 	/** Whether this session has begun disposal. */
 	isDisposed?: () => boolean;
 	/**
@@ -220,6 +226,8 @@ export interface ToolSession {
 	workspaceTree?: WorkspaceTree;
 	/** Pre-loaded skills */
 	skills?: readonly Skill[];
+	/** Skill names an extension hid from the session's `<skills>` listing; subagents inherit them as hidden. */
+	hiddenSkillNames?: ReadonlySet<string>;
 	/**
 	 * Frozen skill-URI hint visibility: snapshot taken at the last system-prompt
 	 * rebuild. Tools with a provider-side `skill://` hint read this instead of
@@ -306,14 +314,16 @@ export interface ToolSession {
 	outputSchemaMode?: StructuredSubagentSchemaMode;
 	/** Whether to include the yield tool by default */
 	requireYieldTool?: boolean;
-	/** Session starts with a prewalk hand-off armed. Keeps `todo` in yield-gated
-	 *  (subagent) registries: the prewalk plan nudge + todo gate need it. */
-	prewalkArmed?: boolean;
+	/** Prewalk claims `todo` (its plan nudge + todo gate need it): offered whatever `todo.enabled` says,
+	 *  including in yield-gated (subagent) registries. */
+	prewalkOwnsTodo?: boolean;
 	/**
 	 * Constrain the active set to the caller's explicit built-in names (plus a
 	 * required yield tool). Suppresses automatic tool-set expansion.
 	 */
 	restrictToolNames?: boolean;
+	/** Restricted session that admits its bound extensions' tools; restricted task subagents inherit it. */
+	allowRestrictedExtensionTools?: boolean;
 	/** Task recursion depth (0 = top-level, 1 = first child, etc.) */
 	taskDepth?: number;
 	/**
@@ -322,19 +332,29 @@ export interface ToolSession {
 	 * from back-to-back waits like a top-level session.
 	 */
 	tanFork?: boolean;
+	/** This session belongs to an advisor: a subagent at the primary's depth, bound by subagent-only settings. */
+	advisor?: boolean;
 	/** Get this agent's eval executor session ID; keys its retained JS/Python/Ruby/Julia state. */
 	getEvalSessionId?: () => string | null;
 	/** Get session file */
 	getSessionFile: () => string | null;
 	/**
-	 * Owning journal; full SDK managers also supply registered identity and the
-	 * cost ledger (`appendModelUsage`) without changing advisor-local IDs.
+	 * Owning journal; full SDK managers also supply registered identity, the
+	 * cost ledger (`appendModelUsage`) without changing advisor-local IDs, and
+	 * the recap journal the archive's recaps view reads (`getRecapJournalPath`).
 	 */
 	sessionManager?: Pick<SessionManager, "appendCustomEntry" | "ensureOnDisk" | "flush" | "getBranch" | "getEntries"> &
 		Partial<
 			Pick<
 				SessionManager,
-				"getSessionId" | "getLeafId" | "appendModelUsage" | "getArtifactsDir" | "branchNavigationRevision"
+				| "getSessionId"
+				| "getLeafId"
+				| "appendModelUsage"
+				| "getArtifactsDir"
+				| "getSessionStorageDirs"
+				| "getStorage"
+				| "branchNavigationRevision"
+				| "getRecapJournalPath"
 			>
 		>;
 	/**
@@ -404,6 +424,10 @@ export interface ToolSession {
 	getSessionSpawns: () => string | null;
 	/** Session-scoped agent definitions (user-tagged model pseudonyms) merged after discovered agents. */
 	getSessionAgents?: () => readonly AgentDefinition[];
+	/** Explicit grants passed into the child registry, never into its task prompt. */
+	getNamedSecrets?: () => readonly NamedSecretEntry[];
+	/** Parent's placeholder key location, when separate from the installation default. */
+	secretKeyDir?: string;
 	/**
 	 * Session agents baked into the current base prompt surface. The task
 	 * description lists these instead of the live set so tagging a model
@@ -423,9 +447,8 @@ export interface ToolSession {
 	/** Get the current session model string, regardless of how it was chosen */
 	getActiveModelString?: () => string | undefined;
 	/**
-	 * Replace configured secrets in `text` with this session's placeholders. Tool
-	 * arguments arrive deobfuscated, so a tool shipping model-written text off the
-	 * machine (`report_issue`) passes it through here first.
+	 * Replace configured secrets in `text` with this session's placeholders before
+	 * the tool reports text outside the session.
 	 */
 	obfuscate?: (text: string) => string;
 	/** Get the current session model object (provider/api capabilities), regardless of how it was chosen. */
@@ -453,6 +476,8 @@ export interface ToolSession {
 	mcpManager?: MCPManagerApi;
 	/** This session's view of {@link mcpManager}; subagents it spawns start from it. Unset for the owner. */
 	mcpToolScope?: MCPToolScope;
+	/** MCP servers this session is limited to (agent `mcp:`); absent = every server, empty = none. */
+	mcpServers?: readonly string[];
 	/** Brings this session's MCP tools up to its shared manager's current view; set for sessions following a manager they do not own (the owner is refreshed by the manager itself). */
 	syncMCPTools?: () => Promise<void>;
 	/** Local protocol root to propagate to nested subagents and eval-created agents. */
@@ -719,6 +744,7 @@ async function buildBuiltinToolPlan(
 				checkPythonKernelAvailability,
 				session.cwd,
 				cfgPythonInterpreter.get(session.settings)?.trim() || undefined,
+				{ settings: session.settings },
 			);
 			pythonAvailable = availability.ok;
 			if (!availability.ok) {
@@ -818,7 +844,7 @@ async function buildBuiltinToolPlan(
 		if (name === "eval") return allowEval;
 		if (name === "debug") return cfgDebugEnabled.get(session.settings);
 		if (name === "todo")
-			return (!includeYield || session.prewalkArmed === true) && cfgTodoEnabled.get(session.settings);
+			return session.prewalkOwnsTodo === true || (!includeYield && cfgTodoEnabled.get(session.settings));
 		if (name === "glob") return cfgGlobEnabled.get(session.settings);
 		if (name === "grep") return cfgGrepEnabled.get(session.settings);
 		if (name === "find") return isFindEnabled(session);
@@ -837,13 +863,6 @@ async function buildBuiltinToolPlan(
 				cfgCheckpointEnabled.get(session.settings) &&
 				((session.taskDepth ?? 0) === 0 || requestedTools !== undefined)
 			);
-		if (name === "wait") {
-			return (
-				cfgAsyncEnabled.get(session.settings) ||
-				(session.enableIrc !== false && isIrcEnabled(session.settings, session.taskDepth ?? 0)) ||
-				cfgLaunchEnabled.get(session.settings)
-			);
-		}
 		if (name === "retain" || name === "recall" || name === "reflect") {
 			return ["hindsight", "mnemopi"].includes(cfgMemoryBackend.get(session.settings));
 		}

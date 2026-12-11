@@ -1,6 +1,7 @@
 import type { ToolCallContext } from "@oh-my-pi/pi-agent-core";
 
-const LSP_BATCH_TOOLS = new Set(["edit", "write"]);
+/** Tools whose calls of one message share an LSP writethrough batch, flushed by the last of them. */
+export const LSP_BATCH_TOOLS = new Set(["edit", "write"]);
 
 /** Identifies a shared edit/write batch and whether its diagnostics should flush. */
 export interface LspBatchRequest {

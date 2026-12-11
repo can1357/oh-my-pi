@@ -224,8 +224,8 @@ describe("approval prompt formatting", () => {
 	it("the dialog's compact prompt summarizes the details to one row, keeping origin, reason, and appendix", async () => {
 		const { ui, prompts } = recordingUi();
 		const write = tool("mcp__server__write", undefined, () => ["Path: /tmp/out", "Content:\nsecret\nbody"]);
-		const options = { reason: "Critical pattern", appendix: ["Provider safety checks:", "- check"] };
-		expect(await requestApproval(ui, write, {}, options)).toBe("once");
+		const options = { reason: "Critical pattern", appendix: ["Provider safety checks:", "- check"], broker: null };
+		expect((await requestApproval(ui, write, {}, options)).answer).toBe("once");
 		expect(prompts[0]!.compact.split("\n")).toEqual([
 			"Allow tool: mcp__server__write",
 			"Origin: MCP server tool",
@@ -238,7 +238,7 @@ describe("approval prompt formatting", () => {
 		expect(prompts[0]!.full).toContain("Content:\nsecret\nbody");
 		// A detail that fits on its row is shown as is, without an ellipsis.
 		const push = tool("bash", "exec", () => ["Command: git push"]);
-		await requestApproval(ui, push, {});
+		await requestApproval(ui, push, {}, { broker: null });
 		expect(prompts[1]!.compact).toBe("Allow tool: bash\nCommand: git push");
 	});
 
@@ -325,20 +325,21 @@ describe("sloppy edit approval", () => {
 		"sloppy",
 	);
 	const section = (path: string, find = "old", put = "new") =>
-		[`*** Edit File: ${path}`, "*** Find", find, "*** Replace", put].join("\n");
+		`@@:open ${JSON.stringify(path)}\n@@:find\n${find}\n@@:rep\n${put}`;
 
 	it.each([
 		// Section 0 is internal; the workspace section must still force write tier because executeSloppy writes both.
 		["mixed internal+workspace", `${section("local://notes")}\n${section("src/config.go")}`, "write"],
 		["all-internal", `${section("local://notes")}\n${section("local://scratch")}`, "read"],
 		["writable internal target", section("vault://notes/test.md"), "write"],
+		["quoted workspace markers", section("local://notes", "old", "*** Edit File: src/a.ts\n\\@@:open src/b.ts"), "read"],
 		["section body naming an internal path", section("src/config.go", "[local://notes]", "updated"), "write"],
 	] satisfies [string, string, "read" | "write"][])("tiers a %s payload as %s", (_label, input, tier) => {
 		expect(editTool.approval?.({ input })).toBe(tier);
 	});
 
 	it("shows files from sloppy section headers only", () => {
-		expect(formatApprovalPrompt(editTool, { input: section("src/config.go", "[local://notes]") })).toBe(
+		expect(formatApprovalPrompt(editTool, { input: section("src/config.go", "\\@@:open local://notes", "*** Edit File: src/phantom.go") })).toBe(
 			"Allow tool: edit\nFile: src/config.go",
 		);
 		const input = `${section("local://notes")}\n${section("src/config.go")}`;
@@ -878,9 +879,14 @@ describe("compound bash approval prompts", () => {
 
 	it("marks covered and prompted segments in full and compact prompts", async () => {
 		const { ui, prompts } = recordingUi();
-		await requestApproval(ui, bash, {
-			command: "git status && git diff --stat && bun test && go get example.com/mod",
-		});
+		await requestApproval(
+			ui,
+			bash,
+			{
+				command: "git status && git diff --stat && bun test && go get example.com/mod",
+			},
+			{ broker: null },
+		);
 		const expected = segments(
 			"  ✓ git status (allowed: git status*)",
 			"  ✓ git diff --stat (allowed: git diff*)",
@@ -953,7 +959,7 @@ describe("compound bash approval prompts", () => {
 	it("elides excess leading allowed rows in compact view and flags critical segments", async () => {
 		const { ui, prompts } = recordingUi();
 		const longChain = [...Array.from({ length: 7 }, (_, i) => `git status -s dir${i}`), "rm -rf /"].join(" && ");
-		await requestApproval(ui, bash, { command: longChain }, { reason: "Critical pattern detected" });
+		await requestApproval(ui, bash, { command: longChain }, { reason: "Critical pattern detected", broker: null });
 		expect(prompts[0]!.full.split("\n")).toHaveLength(11);
 		expect(prompts[0]!.compact.split("\n")).toEqual([
 			"Allow tool: bash",

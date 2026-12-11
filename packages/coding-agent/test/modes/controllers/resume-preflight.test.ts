@@ -38,7 +38,6 @@ function createResumeContext(opts: { flushFails?: boolean; sourceCwd?: string; p
 	});
 	let picker: SessionSelectorScreen.SessionSelectorProps | undefined;
 	const close = vi.fn();
-	const focus = vi.fn();
 	vi.spyOn(SessionSelectorScreen, "SessionSelector").mockImplementation(props => {
 		picker = props;
 		return [];
@@ -59,6 +58,8 @@ function createResumeContext(opts: { flushFails?: boolean; sourceCwd?: string; p
 		},
 		settings,
 		prepareSessionSwitch: vi.fn(async () => {}),
+		unfocusSession: vi.fn(async () => {}),
+		eventController: { resetTranscriptAnchors: vi.fn() },
 		resetObserverRegistry: vi.fn(() => {
 			state.resets.push(state.file);
 		}),
@@ -71,7 +72,6 @@ function createResumeContext(opts: { flushFails?: boolean; sourceCwd?: string; p
 		showError: vi.fn(),
 		statusLine: { refresh: vi.fn(), resetActiveTime: vi.fn() },
 		shell: {
-			focus,
 			size: () => ({ columns: 80, rows: 24 }),
 			overlays: {
 				show: vi.fn((factory: () => unknown) => {
@@ -105,7 +105,6 @@ function createResumeContext(opts: { flushFails?: boolean; sourceCwd?: string; p
 		moveTo,
 		state,
 		close,
-		focus,
 		flush,
 		switchesTo,
 		openPicker,
@@ -223,7 +222,7 @@ describe("SelectorController.handleResumeSession preflight flush", () => {
 
 	it("keeps the selector open and unlocked for retry when the settings flush fails", async () => {
 		const session = pickerSession("canceled-picker-resume");
-		const { ctx, switchSession, close, focus, flush, openPicker } = createResumeContext();
+		const { ctx, switchSession, close, flush, openPicker } = createResumeContext();
 		flush.mockRejectedValueOnce(new Error("disk full"));
 		const picker = await openPicker(session);
 
@@ -235,7 +234,6 @@ describe("SelectorController.handleResumeSession preflight flush", () => {
 		await Promise.resolve();
 		expect(picker.locked?.()).toBe(false);
 		expect(close).not.toHaveBeenCalled();
-		expect(focus).not.toHaveBeenCalled();
 		expect(switchSession).not.toHaveBeenCalled();
 
 		const closed = nextCall(close);
@@ -245,9 +243,9 @@ describe("SelectorController.handleResumeSession preflight flush", () => {
 		expect(close).toHaveBeenCalledTimes(1);
 	});
 
-	it("closes the selector and restores editor focus when switching rejects after preflight", async () => {
+	it("closes the selector and reports the error when switching rejects after preflight", async () => {
 		const session = pickerSession("rejected-resume");
-		const { ctx, switchSession, close, focus, openPicker } = createResumeContext();
+		const { ctx, switchSession, close, openPicker } = createResumeContext();
 		switchSession.mockRejectedValue(new Error("switch failed"));
 		const picker = await openPicker(session);
 
@@ -261,7 +259,5 @@ describe("SelectorController.handleResumeSession preflight flush", () => {
 			expect.objectContaining({ onCwdChange: expect.any(Function) }),
 		);
 		expect(close).toHaveBeenCalledTimes(1);
-		// The keys go back to the editor area (the composer, or a prompt shown in its place).
-		expect(focus).toHaveBeenLastCalledWith(null);
 	});
 });

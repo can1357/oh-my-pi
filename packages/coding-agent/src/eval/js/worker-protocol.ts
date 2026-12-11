@@ -56,9 +56,8 @@ export type JsToolRequest =
 /** A run's touch log (`eval/touch-log.ts`) and the staged hook directory it logs with (`eval/touch-hook`). */
 export interface RunTouchLog {
 	sock: string;
+	id: string;
 	hook: string;
-	roots?: string[];
-	skip?: string[];
 }
 
 export type WorkerInbound =

@@ -11,6 +11,8 @@ import { resolveOpenAIRequestSetup } from "@oh-my-pi/pi-ai/providers/openai-shar
 import { streamSimple } from "@oh-my-pi/pi-ai/stream";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { Effort, THINKING_EFFORTS } from "@oh-my-pi/pi-catalog/effort";
+import * as bundledReferences from "@oh-my-pi/pi-catalog/identity/bundled";
+import { buildModelReferenceIndex } from "@oh-my-pi/pi-catalog/identity/reference";
 import { writeModelCache } from "@oh-my-pi/pi-catalog/model-cache";
 import { fingerprintStaticModels } from "@oh-my-pi/pi-catalog/model-manager";
 import { getBundledModel, getBundledModels } from "@oh-my-pi/pi-catalog/models";
@@ -19,7 +21,7 @@ import {
 	resolveModelCacheProviderId,
 	resolveOllamaModelCacheProviderId,
 } from "@oh-my-pi/pi-catalog/provider-models";
-import type { ModelKind, ModelSpec } from "@oh-my-pi/pi-catalog/types";
+import type { ModelKind, ModelSpec, OpenAICompat } from "@oh-my-pi/pi-catalog/types";
 import { CODEX_CLIENT_VERSION } from "@oh-my-pi/pi-catalog/wire/codex";
 import { encodeKiroCredential } from "@oh-my-pi/pi-catalog/wire/kiro";
 import {
@@ -38,7 +40,7 @@ import { ProviderDiscoverySchema } from "@oh-my-pi/pi-coding-agent/config/models
 import { resetSettingsForTest } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { resolveDialect } from "@oh-my-pi/pi-coding-agent/sdk";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
-import { removeSyncWithRetries, Snowflake } from "@oh-my-pi/pi-utils";
+import { logger, removeSyncWithRetries, Snowflake } from "@oh-my-pi/pi-utils";
 
 type Json = Record<string, unknown>;
 interface FetchCall {
@@ -450,6 +452,26 @@ describe("ModelRegistry runtime discovery", () => {
 		}
 	});
 
+	test("refreshIfStale refetches a configured discovery provider once its catalog is past the TTL", async () => {
+		writeRawModelsJson({ gw: provider(GW, "openai-models-list") });
+		let served = ["old-model"];
+		const fetch = routes({ [`${GW}/v1/models`]: () => ({ data: served.map(id => ({ id })) }) });
+		const startedAt = Date.now();
+		try {
+			setSystemTime(new Date(startedAt));
+			const session = newRegistry(fetch);
+			await session.refresh("online-if-uncached");
+
+			served = ["old-model", "new-model"];
+			setSystemTime(new Date(startedAt + 3 * 60 * 60 * 1000));
+			expect(await session.refreshIfStale()).toBe(true);
+			expect(fetch.to(`${GW}/v1/models`)).toHaveLength(2);
+			expect(session.find("gw", "new-model")).toBeDefined();
+		} finally {
+			setSystemTime();
+		}
+	});
+
 	test("refreshProvider online refreshes only the target's expired OAuth before model discovery", async () => {
 		const { refreshCalls } = await useAuthStorageWithRefreshTracker();
 		await setOAuth("anthropic", EXPIRED_ANTHROPIC, -60_000);
@@ -597,6 +619,62 @@ describe("ModelRegistry runtime discovery", () => {
 
 		expect(fetch.to(CODEX_MODELS)).toEqual([]);
 		expect(providerIds(registry, "openai-codex").length).toBeGreaterThan(0);
+	});
+
+	test("Codex discovery tags an account a credential source lends after discovery landed", async () => {
+		// Selection prefers tagged accounts and reads each one's Ultrafast offer from its tag.
+		await authStorage.credentials.set("openai-codex", {
+			type: "oauth",
+			access: "stored-codex",
+			refresh: "refresh-stored",
+			expires: Date.now() + 3_600_000,
+			accountId: "acct-stored",
+		});
+		const roster = (serviceTiers: string[]) => ({
+			models: [
+				{
+					slug: "gpt-6.1-sol",
+					display_name: "gpt-6.1-sol",
+					context_window: 272_000,
+					supported_in_api: true,
+					input_modalities: ["text"],
+					service_tiers: serviceTiers.map(id => ({ id, name: id })),
+				},
+			],
+		});
+		const fetch = routes({
+			[`${CODEX_MODELS}*`]: call =>
+				roster(
+					call.headers.get("authorization") === "Bearer lent-codex" ? ["priority", "ultrafast"] : ["priority"],
+				),
+		});
+		const registry = newRegistry(fetch);
+		const accountAccess = () => registry.find("openai-codex", "gpt-6.1-sol")?.accountAccess;
+		await registry.refreshProvider("openai-codex", "online");
+		expect(accountAccess()).toEqual({ "acct-stored": { serviceTiers: ["priority"] } });
+
+		// Every discovery landing reaches the registry's followers as a batch.
+		const lentTagged = Promise.withResolvers<void>();
+		const follower = registry.subscribeMirror(() => {
+			if (accountAccess()?.["acct-lent"] !== undefined) lentTagged.resolve();
+		});
+		authStorage.credentials.setSource("openai-codex", {
+			list: async () => [
+				{
+					key: "lent.json",
+					credential: { access: "lent-codex", expires: Date.now() + 3_600_000, accountId: "acct-lent" },
+				},
+			],
+			fetch: async () => null,
+		});
+		await lentTagged.promise;
+		follower.unsubscribe();
+
+		expect(accountAccess()).toEqual({
+			"acct-stored": { serviceTiers: ["priority"] },
+			"acct-lent": { serviceTiers: ["priority", "ultrafast"] },
+		});
+		expect(auth(fetch.to(CODEX_MODELS)).filter(header => header === "Bearer lent-codex")).toHaveLength(1);
 	});
 
 	test("configured discovery suppresses built-in special OAuth discovery", async () => {
@@ -747,6 +825,114 @@ describe("ModelRegistry runtime discovery", () => {
 		expect(resolved.model).toMatchObject({ provider: "omlx", baseUrl: "http://omlx.lan:11434/v1" });
 	});
 
+	test("implicit local probes share an in-flight reservation and retry after the offline cooldown", async () => {
+		const now = Date.now();
+		const probeStarted = Promise.withResolvers<void>();
+		const refused = Promise.withResolvers<Response>();
+		const lmStudio = "http://127.0.0.1:1234/v1/models";
+		const fallbackLlama = "http://127.0.0.1:9931/models";
+		const warn = vi.spyOn(logger, "warn").mockImplementation(() => {});
+		const unreachable = () => {
+			throw Object.assign(new TypeError("Unable to connect"), { code: "ECONNREFUSED" });
+		};
+		let online = false;
+		const fetch = routes({
+			[`${OLLAMA}/api/tags`]: () => {
+				probeStarted.resolve();
+				return online ? { models: [{ name: "recovered-ollama" }] } : refused.promise;
+			},
+			[`${LLAMA}/models`]: unreachable,
+			[fallbackLlama]: unreachable,
+			[lmStudio]: unreachable,
+		});
+		try {
+			setSystemTime(new Date(now));
+			const first = newRegistry(fetch);
+			first.refreshInBackground();
+			await probeStarted.promise;
+			const concurrent = newRegistry(fetch);
+			const concurrentRefresh = concurrent.refresh();
+			refused.reject(Object.assign(new TypeError("Unable to connect"), { code: "ECONNREFUSED" }));
+			await Promise.all([first.awaitBackgroundRefresh(), concurrentRefresh]);
+
+			const later = newRegistry(fetch);
+			await later.refresh();
+			for (const url of [`${OLLAMA}/api/tags`, `${LLAMA}/models`, fallbackLlama, lmStudio]) {
+				expect(fetch.to(url)).toHaveLength(1);
+			}
+			for (const registry of [first, concurrent, later]) {
+				for (const id of ["ollama", "llama.cpp", "lm-studio"]) {
+					const state = registry.getProviderDiscoveryState(id);
+					expect(state).toMatchObject({ status: "unavailable", optional: true });
+					expect(state?.error).toBeUndefined();
+				}
+			}
+			expect(
+				warn.mock.calls.filter(
+					([message, context]) =>
+						message === "model discovery failed for provider" &&
+						(context?.provider === "ollama" ||
+							context?.provider === "llama.cpp" ||
+							context?.provider === "lm-studio"),
+				),
+			).toEqual([]);
+
+			setSystemTime(new Date(now + 60_001));
+			online = true;
+			await later.retryUnavailableDiscovery();
+			expect(later.find("ollama", "recovered-ollama")).toBeDefined();
+			expect(fetch.to(`${OLLAMA}/api/tags`)).toHaveLength(2);
+		} finally {
+			setSystemTime();
+		}
+	});
+
+	test("a concurrent startup reuses the successful local roster rather than repeating discovery", async () => {
+		const list = Promise.withResolvers<Response>();
+		const started = Promise.withResolvers<void>();
+		const listUrl = `${LLAMA}/models`;
+		const fetch = routes({
+			[listUrl]: () => {
+				started.resolve();
+				return list.promise;
+			},
+		});
+		const first = newRegistry(fetch);
+		const firstRefresh = first.refreshDiscoverableProviders(["llama.cpp"]);
+		await started.promise;
+		const concurrent = newRegistry(fetch);
+		const concurrentRefresh = concurrent.refreshDiscoverableProviders(["llama.cpp"]);
+		list.resolve(Response.json({ data: [{ id: "shared-local" }] }));
+		await Promise.all([firstRefresh, concurrentRefresh]);
+
+		expect(fetch.to(listUrl)).toHaveLength(1);
+		expect(concurrent.find("llama.cpp", "shared-local")).toBeDefined();
+	});
+
+	test("an explicit targeted refresh bypasses the implicit local cooldown and clears it on recovery", async () => {
+		const listUrl = `${OLLAMA}/api/tags`;
+		let online = false;
+		const fetch = routes({
+			[listUrl]: () => {
+				if (!online) throw Object.assign(new TypeError("Unable to connect"), { code: "ECONNREFUSED" });
+				return { models: [{ name: "started-local" }] };
+			},
+		});
+		await newRegistry(fetch).refreshDiscoverableProviders(["ollama"]);
+		online = true;
+		const registry = newRegistry(fetch);
+		await registry.refreshProvider("ollama", "online");
+		expect(registry.find("ollama", "started-local")).toBeUndefined();
+
+		await registry.refreshProvider("ollama", "online", { refreshCommandCredentials: true });
+		expect(registry.find("ollama", "started-local")).toBeDefined();
+		expect(fetch.to(listUrl)).toHaveLength(2);
+		const later = newRegistry(fetch);
+		await later.refreshProvider("ollama", "online");
+		expect(later.find("ollama", "started-local")).toBeDefined();
+		expect(fetch.to(listUrl)).toHaveLength(3);
+	});
+
 	test("warns with the env var only when an env-redirected implicit endpoint fails discovery", async () => {
 		// Echo the request URL like real fetch errors do, so credential leaks through the error are caught too.
 		const unreachable: FetchImpl = async input => {
@@ -754,16 +940,17 @@ describe("ModelRegistry runtime discovery", () => {
 		};
 		const ollamaWarnings = async () => {
 			const registry = newRegistry(unreachable);
-			await registry.refresh();
-			return registry.drainConfigWarnings().filter(warning => warning.includes("ollama"));
+			await registry.refreshDiscoverableProviders(["ollama"]);
+			return registry.drainConfigWarnings();
 		};
 		// The default loopback probe is optional: a missing local Ollama stays silent.
 		expect(await ollamaWarnings()).toEqual([]);
 
-		using _baseUrl = withEnv("OLLAMA_BASE_URL", "http://reviewer:topsecret@ollama.typo:11434");
+		// Even an explicit endpoint with the same normalized URL must be probed.
+		using _baseUrl = withEnv("OLLAMA_BASE_URL", "http://reviewer:topsecret@127.0.0.1:11434");
 		const warnings = await ollamaWarnings();
 		expect(warnings).toHaveLength(1);
-		for (const fragment of ["OLLAMA_BASE_URL", "http://ollama.typo:11434", "EHOSTUNREACH"]) {
+		for (const fragment of ["OLLAMA_BASE_URL", OLLAMA, "EHOSTUNREACH"]) {
 			expect(warnings[0]).toContain(fragment);
 		}
 		expect(warnings[0]).not.toContain("topsecret");
@@ -1002,6 +1189,31 @@ describe("ModelRegistry runtime discovery", () => {
 		expect(state?.models).toContain("local-coder");
 	});
 
+	test("an expired roster without credentials stays cached instead of being fetched unauthenticated", async () => {
+		const endpoint = "http://127.0.0.1:11500";
+		writeRawModelsJson({
+			"custom-local": { baseUrl: `${endpoint}/v1`, api: "openai-completions", discovery: { type: "ollama" } },
+		});
+		const startedAt = Date.now();
+		try {
+			setSystemTime(new Date(startedAt));
+			authStorage.keys.setRuntime("custom-local", "test-key");
+			await newRegistry(routes(ollamaRoutes(["local-coder"], endpoint))).refreshProvider("custom-local");
+
+			authStorage.keys.setRuntime("custom-local", "");
+			setSystemTime(new Date(startedAt + 3 * 60 * 60 * 1000));
+			const fetch = routes(ollamaRoutes(["anonymous-model"], endpoint));
+			const registry = newRegistry(fetch);
+			await registry.refresh("online-if-uncached");
+
+			expect(fetch.to(endpoint)).toHaveLength(0);
+			expect(registry.getProviderDiscoveryState("custom-local")?.status).toBe("unauthenticated");
+			expect(providerIds(registry, "custom-local")).toEqual(["local-coder"]);
+		} finally {
+			setSystemTime();
+		}
+	});
+
 	test.each([
 		["test-llama-key", "Bearer test-llama-key", "test-llama-key"],
 		[undefined, null, kNoAuth],
@@ -1112,26 +1324,44 @@ describe("ModelRegistry runtime discovery", () => {
 		},
 	};
 	const failing8080: Record<string, Route> = { [`${LLAMA}/*`]: () => new Response("internal error", { status: 500 }) };
+	const invalid8080: Record<string, Route> = { [`${LLAMA}/*`]: { data: [{ unrelated: "not a model" }] } };
 	test.each([
-		["falls back to 9931 when 8080 is unreachable", unreachable8080, "ok", true],
-		["does not bypass a failing 8080 server for 9931", failing8080, "unavailable", false],
-	] as const)("implicit llama.cpp discovery %s", async (_label, legacyPort, status, discovered) => {
+		["unreachable", unreachable8080],
+		["serving a failing HTTP app", failing8080],
+		["serving an invalid roster", invalid8080],
+	] as const)("implicit llama.cpp discovery falls back to 9931 when 8080 is %s", async (_label, legacyPort) => {
 		const fetch = routes({
 			...legacyPort,
 			...llamaRoutes([{ id: "gemma-3-4b" }], { n_ctx: 16384 }, {}, "http://127.0.0.1:9931"),
 		});
 		const registry = newRegistry(fetch);
-		await registry.refresh();
+		await registry.refreshDiscoverableProviders(["llama.cpp"]);
 
-		expect(registry.getProviderDiscoveryState("llama.cpp")?.status).toBe(status);
-		if (discovered) {
-			expect(registry.find("llama.cpp", "gemma-3-4b")).toMatchObject({
-				baseUrl: "http://127.0.0.1:9931/v1",
-				contextWindow: 16384,
+		expect(registry.find("llama.cpp", "gemma-3-4b")).toMatchObject({
+			baseUrl: "http://127.0.0.1:9931/v1",
+			contextWindow: 16384,
+		});
+	});
+
+	test.each([
+		["HTTP", failing8080, "HTTP 500"],
+		["malformed roster", invalid8080, "Invalid model list"],
+	] as const)("llama.cpp surfaces %s failures when no fallback succeeds", async (_label, legacyPort, message) => {
+		const fetch = routes({
+			...legacyPort,
+			"http://127.0.0.1:9931/*": () => {
+				throw new TypeError("Unable to connect");
+			},
+		});
+		for (let attempt = 0; attempt < 2; attempt++) {
+			const registry = newRegistry(fetch);
+			await registry.refreshDiscoverableProviders(["llama.cpp"]);
+			expect(registry.getProviderDiscoveryState("llama.cpp")).toMatchObject({
+				status: "unavailable",
+				error: expect.stringContaining(message),
 			});
-		} else {
-			expect(fetch.to("http://127.0.0.1:9931/")).toEqual([]);
 		}
+		expect(fetch.to(`${LLAMA}/models`)).toHaveLength(2);
 	});
 
 	test("implicit llama.cpp discovery reports a 9931 auth rejection as unauthenticated, not an 8080 outage", async () => {
@@ -1537,10 +1767,28 @@ describe("ModelRegistry runtime discovery", () => {
 		const baseUrl = "https://proxy.example/v1";
 		writeRawModelsJson({ "cached-proxy": provider(baseUrl, { type: "proxy", advertisedReasoning }) });
 		const bundled = getBundledModels("openai")[0];
-		cacheModels(`cached-proxy:proxy-v2-${advertisedReasoning ? "" : "advertised-off-"}context-v7`, [
+		cacheModels(`cached-proxy:proxy-v2-${advertisedReasoning ? "" : "advertised-off-"}context-v8`, [
 			{ ...bundled, provider: "cached-proxy", baseUrl, id: "offline-only" },
 		]);
 		expect(newRegistry().find("cached-proxy", "offline-only")?.baseUrl).toBe(baseUrl);
+	});
+
+	test("configured litellm fallback refetches rows cached before a flat context_window was read", async () => {
+		const baseUrl = `${GW}/v1`;
+		writeRawModelsJson({ "litellm-test": provider(baseUrl, "litellm") });
+		cacheModels("litellm-test:litellm-rich-v10", [
+			localModel("litellm-test", "flat-window", {
+				api: "openai-completions",
+				baseUrl,
+				contextWindow: 128_000,
+			}),
+		]);
+		const registry = newRegistry(
+			routes({ [`${baseUrl}/models`]: { data: [{ id: "flat-window", context_window: 1_000_000 }] } }),
+		);
+		await registry.refreshProvider("litellm-test", "online-if-uncached");
+
+		expect(registry.find("litellm-test", "flat-window")?.contextWindow).toBe(1_000_000);
 	});
 
 	test("configured openai-models-list discovery ignores rows cached under the bare provider namespace", async () => {
@@ -1699,6 +1947,33 @@ describe("ModelRegistry runtime discovery", () => {
 			[{ id: "flat-max-tokens", max_tokens: 65_536 }, 65_536],
 			[{ id: "flat-max-tokens-and-context", context_length: 1_048_576, max_tokens: 65_536 }, 65_536, 1_048_576],
 			[{ id: "flat-over-context", context_length: 8_192, max_tokens: 65_536 }, 8_192],
+			// Gateways such as OpenGateway publish a flat `context_window` that the row otherwise omits.
+			[{ id: "flat-window", context_window: 1_000_000, max_output_tokens: 65_536 }, 65_536, 1_000_000],
+			[
+				{
+					id: "flat-window-outranks-sum",
+					context_window: 1_000_000,
+					limits: { max_input_tokens: 922_000, max_output_tokens: 128_000 },
+				},
+				128_000,
+				1_000_000,
+			],
+			[{ id: "length-outranks-flat-window", context_length: 100_000, context_window: 1_000_000 }, 32_768, 100_000],
+			[
+				{ id: "metadata-outranks-flat-window", metadata: { context_window: 200_000 }, context_window: 1_000_000 },
+				32_768,
+				200_000,
+			],
+			[{ id: "malformed-flat-window", context_window: "1M" }, 32_768, 128_000],
+			[
+				{
+					id: "fraction-flat-window",
+					context_window: 0.5,
+					limits: { max_input_tokens: 100_000, max_output_tokens: 32_768 },
+				},
+				32_768,
+				132_768,
+			],
 			[
 				{
 					id: "nested-outranks-flat",
@@ -1762,6 +2037,9 @@ describe("ModelRegistry runtime discovery", () => {
 			[
 				{ id: "nested-limits", ...endpoints, limits: { max_input_tokens: 200_000, max_output_tokens: 200_000 } },
 				{ id: "incomplete-nested-limits", ...endpoints, limits: { max_input_tokens: 200_000 } },
+				// OpenGateway-shaped proxy rows publish the window as a flat `context_window`.
+				{ id: "flat-window", ...endpoints, context_window: 1_000_000 },
+				{ id: "length-outranks-flat-window", ...endpoints, context_length: 100_000, context_window: 1_000_000 },
 			],
 			"proxy",
 		);
@@ -1774,6 +2052,13 @@ describe("ModelRegistry runtime discovery", () => {
 		expect(models.find(model => model.id === "incomplete-nested-limits")).toMatchObject({
 			contextWindow: DISCOVERY_DEFAULT_CONTEXT_WINDOW,
 			maxTokens: 32_768,
+		});
+		expect(models.find(model => model.id === "flat-window")).toMatchObject({
+			contextWindow: 1_000_000,
+			maxTokens: 32_768,
+		});
+		expect(models.find(model => model.id === "length-outranks-flat-window")).toMatchObject({
+			contextWindow: 100_000,
 		});
 	});
 
@@ -1863,6 +2148,74 @@ describe("ModelRegistry runtime discovery", () => {
 		expect(unknown?.compatConfig).not.toMatchObject({ supportsReasoningEffort: false });
 	});
 
+	/** Discover `vendor/host-pinned-model` as provider "custom" against one bundled reference row. */
+	async function discoverWithReference(
+		type: "openai-models-list" | "proxy" | "litellm",
+		referenceProvider: string,
+		compat: OpenAICompat,
+	): Promise<Model> {
+		const reference = buildModel({
+			id: "host-pinned-model",
+			name: "Host Pinned Model",
+			provider: referenceProvider,
+			api: "openai-completions",
+			baseUrl: "https://pinned-host.example/v1",
+			reasoning: true,
+			input: ["text"],
+			cost: ZERO_COST,
+			contextWindow: 128_000,
+			maxTokens: 16_384,
+			compat,
+		});
+		vi.spyOn(bundledReferences, "getBundledModelReferenceIndex").mockReturnValue(
+			buildModelReferenceIndex([reference]),
+		);
+		// A LiteLLM row whose rich metadata answers without `supported_openai_params`.
+		const [model] =
+			type === "litellm"
+				? await discoverLiteLLMModels(
+						{ provider: "custom", baseUrl: GW, api: "openai-completions", discovery: { type } },
+						noKeyCtx(
+							routes({ [`${GW}/model_group/info`]: { data: [{ model_group: "vendor/host-pinned-model" }] } }),
+						),
+					)
+				: await discoverRows([{ id: "vendor/host-pinned-model" }], type);
+		expect(model?.reasoning).toBe(true);
+		return model!;
+	}
+
+	// The reference row's `supportsReasoningEffort: false` is its host's contract,
+	// not the model's: a "custom" reference is the discovering host and binds it,
+	// while a gateway serving another host's model keeps its own default.
+	test.each([
+		["openai-models-list", "pinned-host", "high"],
+		["proxy", "pinned-host", "high"],
+		["litellm", "pinned-host", "high"],
+		["openai-models-list", "custom", undefined],
+		["proxy", "custom", undefined],
+		["litellm", "custom", undefined],
+	] as const)(
+		"%s discovery from a %s reference that omits reasoning_effort sends %p",
+		async (type, referenceProvider, expected) => {
+			const model = await discoverWithReference(type, referenceProvider, { supportsReasoningEffort: false });
+			expect(await sentReasoningEffort(model, { reasoning: Effort.High })).toBe(expected);
+		},
+	);
+
+	// A reference's `reasoningEffortMap` rewrites tiers on its own host's wire only.
+	test.each([
+		["pinned-host", "high"],
+		["custom", "max"],
+	] as const)(
+		"openai-models-list discovery from a %s reference with a reasoning-effort map sends %p",
+		async (referenceProvider, expected) => {
+			const model = await discoverWithReference("openai-models-list", referenceProvider, {
+				reasoningEffortMap: { [Effort.High]: "max" },
+			});
+			expect(await sentReasoningEffort(model, { reasoning: Effort.High })).toBe(expected);
+		},
+	);
+
 	test.each(["openai-models-list", "proxy", "lm-studio"] as const)(
 		"%s discovery distinguishes missing reasoning evidence from advertised true and false",
 		async type => {
@@ -1884,6 +2237,17 @@ describe("ModelRegistry runtime discovery", () => {
 			expectFields(find("unlisted-plain"), { reasoning: false, thinking: undefined });
 		},
 	);
+
+	test("openai-models-list discovery keeps MiMo's effort remap on a custom gateway", async () => {
+		// The remap is MiMo lineage, not a borrowed host contract: without it a gateway sends `minimal`/`xhigh`,
+		// which MiMo does not serve, whenever probing is off.
+		// Venice's vendor-prefixed spelling is MiMo too.
+		const rows = await discoverRows([{ id: "XiaomiMiMo/MiMo-V2.5" }, { id: "xiaomi-mimo-v2-6-flash" }]);
+		expect(rows).toHaveLength(2);
+		for (const mimo of rows) {
+			expect(mimo?.compat).toMatchObject({ reasoningEffortMap: { minimal: "low", xhigh: "high" } });
+		}
+	});
 
 	test("openai-models-list discovery marks advertised reasoning ladders reasoning-capable (codex-lb metadata shape)", async () => {
 		// codex-lb nests `supported_reasoning_levels`, `default_reasoning_level`, identity and window under `metadata`;
@@ -2029,12 +2393,15 @@ describe("ModelRegistry runtime discovery", () => {
 			defaultLevel: Effort.High,
 			effortMap: { minimal: "high", medium: "high", xhigh: "max" },
 			requiresEffort: true,
+			// The listing advertises the ladder, not which request fields the untyped gateway honors.
+			dialectUnverified: true,
 		});
 		expect(optional?.thinking).toEqual({
 			mode: "effort",
 			efforts: [Effort.Low, Effort.High],
 			defaultLevel: Effort.Low,
 			requiresEffort: false,
+			dialectUnverified: true,
 		});
 		expect(registry.find("gw", "acme-locked-thinking")?.thinking?.requiresEffort).toBe(true);
 		expect(registry.find("gw", "acme-unlocked-thinking")?.thinking?.requiresEffort).toBe(false);
@@ -2207,6 +2574,20 @@ describe("ModelRegistry runtime discovery", () => {
 		);
 		await registry.refresh();
 		expect(registry.find("lms", "local-vlm")?.input).toEqual(["text", "image"]);
+	});
+
+	test("lm-studio discovery keeps the loaded context window over a flat architectural one", async () => {
+		writeRawModelsJson({ lms: provider(GW, "lm-studio") });
+		const registry = newRegistry(
+			routes({
+				[`${GW}/v1/models`]: { data: [{ id: "local-llm", context_window: 262_144 }] },
+				[`${GW}/api/v0/models`]: {
+					data: [{ id: "local-llm", type: "llm", state: "loaded", loaded_context_length: 82_000 }],
+				},
+			}),
+		);
+		await registry.refresh();
+		expect(registry.find("lms", "local-llm")?.contextWindow).toBe(82_000);
 	});
 
 	test("lm-studio discovery serves decision models as judges over /v1/decisions", async () => {
@@ -2604,7 +2985,7 @@ describe("ModelRegistry runtime discovery", () => {
 	});
 
 	function copilotBase() {
-		const base = getBundledModel("github-copilot", "gpt-5.6-sol");
+		const base = getBundledModel("github-copilot", "gpt-5.3-codex");
 		if (!base?.headers) throw new Error("Expected bundled Copilot base to carry transport headers");
 		return base;
 	}
@@ -2613,9 +2994,9 @@ describe("ModelRegistry runtime discovery", () => {
 	function copilotLongContextVariant(base: Model) {
 		return buildModel({
 			...(base as ModelSpec<"openai-responses">),
-			id: "gpt-5.6-sol-1m",
-			name: "GPT-5.6 Sol (1M)",
-			requestModelId: "gpt-5.6-sol",
+			id: "gpt-5.3-codex-1m",
+			name: "GPT-5.3 Codex (1M)",
+			requestModelId: "gpt-5.3-codex",
 			contextWindow: 1_050_000,
 		});
 	}
@@ -2634,7 +3015,7 @@ describe("ModelRegistry runtime discovery", () => {
 		const registry = newRegistry();
 		await registry.hydrateCredentialScopedModelCaches();
 
-		expect(registry.find("github-copilot", "gpt-5.6-sol-1m")?.headers).toEqual(base.headers);
+		expect(registry.find("github-copilot", "gpt-5.3-codex-1m")?.headers).toEqual(base.headers);
 	});
 
 	test("repeated Copilot cache hydration keeps the cached catalog with two signed-in accounts", async () => {
@@ -2655,7 +3036,7 @@ describe("ModelRegistry runtime discovery", () => {
 		await registry.hydrateCredentialScopedModelCaches();
 		await registry.hydrateCredentialScopedModelCaches();
 
-		expect(registry.find("github-copilot", "gpt-5.6-sol-1m")?.headers).toEqual(base.headers);
+		expect(registry.find("github-copilot", "gpt-5.3-codex-1m")?.headers).toEqual(base.headers);
 	});
 
 	test("launch cache hydration shares overlapping scopes and rechecks fresh inputs after settling", async () => {

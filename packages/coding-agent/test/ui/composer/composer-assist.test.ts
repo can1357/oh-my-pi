@@ -11,7 +11,6 @@ import { MacOSSpellingProvider, type SpellingBackend } from "../../../src/modes/
 import { Composer, ComposerChips } from "../../../src/ui/composer";
 import { chipHref } from "../../../src/ui/composer/composer";
 import { enabledMagicKeywords, magicKeywordDecorator } from "../../../src/ui/composer/magic-keywords";
-import { skillAtomizer } from "../../../src/ui/composer/skill-chips";
 import { attachSpelling } from "../../../src/ui/composer/spelling";
 import { inTerminal, useTruecolorTheme } from "../../helpers/tcodingagen30-composer";
 import { settle } from "./harness";
@@ -67,12 +66,9 @@ describe("macOS spelling", () => {
 	};
 	/** `composer` with a skill called `skill`. */
 	const withSkill = (composer: Composer, skill: string) => {
-		composer.setAtomizer(
-			skillAtomizer(
-				name => (name === skill ? `/tmp/skills/${skill}/SKILL.md` : undefined),
-				() => "✦",
-			),
-		);
+		composer.setRichTextParser({
+			resolveSkill: name => (name === skill ? `/tmp/skills/${skill}/SKILL.md` : undefined),
+		});
 		return composer;
 	};
 
@@ -99,9 +95,9 @@ describe("macOS spelling", () => {
 				await settle();
 				return decor();
 			};
-			composer.setCollapsedText("/skill:teh now");
+			composer.setDraft("/skill:teh now");
 			expect(await typos()).toEqual([]);
-			composer.setCollapsedText("/skill:teh teh now");
+			composer.setDraft("/skill:teh teh now");
 			const [chip] = composer.chipRanges();
 			expect(await typos()).toEqual([{ from: chip!.to + 1, to: chip!.to + 4, s: "typo" }]);
 		}));
@@ -129,7 +125,7 @@ describe("macOS spelling", () => {
 		inTerminal(async mount => {
 			const composer = withSkill(spelled(false, true), "te");
 			const term = mount(composer);
-			composer.setCollapsedText("/skill:te");
+			composer.setDraft("/skill:te");
 			const label = composer.text();
 			term.type("h ");
 			await settle();
@@ -157,7 +153,7 @@ describe("macOS spelling", () => {
 		inTerminal(async mount => {
 			const composer = withSkill(spelled(true, false), "teh");
 			const term = mount(composer);
-			composer.setCollapsedText("/skill:teh ");
+			composer.setDraft("/skill:teh ");
 			composer.setCursor(composer.chipRanges()[0]!.to + past);
 			await settle();
 			term.press("ctrl+.");
@@ -186,11 +182,7 @@ describe("chip links where the terminal draws links", () => {
 	test("an image chip links to its file in the draft and on its card", () =>
 		inTerminal(mount => {
 			const composer = new Composer();
-			composer.insertAtom("[Image #1]", "[Image #1]", {
-				kind: "image",
-				image: { type: "image", data: "aGk=", mimeType: "image/png" },
-				link: "/tmp/shot.png",
-			});
+			composer.attachImage({ type: "image", data: "aGk=", mimeType: "image/png" }, { link: "/tmp/shot.png" });
 			const term = mount(composer, {
 				main: [ComposerChips({ composer }), composer.node],
 				rows: 12,
@@ -202,15 +194,10 @@ describe("chip links where the terminal draws links", () => {
 
 	test("a skill chip links to its SKILL.md", () =>
 		inTerminal(mount => {
-			const composer = new Composer();
+			const composer = new Composer({ symbol: () => "✦" });
 			const skill = "/tmp/skills/review/SKILL.md";
-			composer.setAtomizer(
-				skillAtomizer(
-					name => (name === "review" ? skill : undefined),
-					() => "✦",
-				),
-			);
-			composer.setCollapsedText("/skill:review now");
+			composer.setRichTextParser({ resolveSkill: name => (name === "review" ? skill : undefined) });
+			composer.setDraft("/skill:review now");
 			const href = RegExp.escape(chipHref(skill)!);
 			const term = mount(composer, { rows: 6, capabilities: { hyperlinks: true } });
 			expect(inputRow(term)).toMatch(
