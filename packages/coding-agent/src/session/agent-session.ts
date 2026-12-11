@@ -1519,6 +1519,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	readonly #stallGuard = new StallGuard();
 	/** Set while an `awaitingAssignment` session has not started its first prompt; see {@link #startIrcWake}. */
 	#ircAwaitingAssignment = false;
+	/** Held by the collab guest link from claim until its local session is restored; see {@link isCollabReplica}. */
+	#collabGuestTenure = false;
 	/** The observation whose monitor is attached; at most one at a time. */
 	#openTurnObservation: TurnObservation | undefined;
 	/** Active {@link ownContinuations} holds: an executor monitor is driving this session's run. */
@@ -2234,8 +2236,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 *  #beginInFlight/#endInFlight so the turn is tracked and its settle re-drains anything that
 	 *  stranded during it. Park follow-ups held by a user interrupt so the wake turn's loop does
 	 *  not consume them. Restore them afterwards; the interrupt still suppresses their auto-resume.
-	 *  Returns whether the wake dispatches: false when it parked or deferred the records instead. */
+	 *  Returns whether the wake dispatches: false when it parked, deferred or dropped the records instead. */
 	#startIrcWake(wakeRecords: AgentMessage[]): boolean {
+		// Every IRC wake reaches a prompt through here, including records queued idle before a collab
+		// switch: a guest replica never runs an IRC turn locally, so they are dropped.
+		if (this.isCollabReplica()) return false;
 		if (this.#queueDrainPauseDepth > 0) {
 			this.#irc.queueAside(wakeRecords);
 			return false;
@@ -15931,9 +15936,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return this.#irc.hasInterrupts();
 	}
 
-	/** Whether this session is a collab guest replica (header `forkTrigger` "collab"). */
+	/** Marks this session as held by the collab guest link (true from claim until local restoration). */
+	setCollabGuestTenure(held: boolean): void {
+		this.#collabGuestTenure = held;
+	}
+
+	/** Whether this session is a collab guest replica: the guest link holds it, or its header is a "collab" fork. */
 	isCollabReplica(): boolean {
-		return this.sessionManager.getHeader()?.forkTrigger === "collab";
+		return this.#collabGuestTenure || this.sessionManager.getHeader()?.forkTrigger === "collab";
 	}
 
 	/** Delivers an IRC message into this recipient session. */

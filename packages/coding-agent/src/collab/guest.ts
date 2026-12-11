@@ -335,6 +335,7 @@ export class CollabGuestLink {
 		this.#returnSessionFile = this.#ctx.sessionManager.getSessionFile() ?? null;
 		// Claim the process before any async setup or replica session transition.
 		this.#ctx.setCollabGuest(this);
+		this.#ctx.session.setCollabGuestTenure(true);
 		let key: CryptoKey;
 		try {
 			key = await importRoomKey(parsed.key);
@@ -1018,6 +1019,7 @@ export class CollabGuestLink {
 		}
 		if (this.#ctx.collabGuest !== this) return false;
 		this.#ctx.setCollabGuest(undefined);
+		this.#ctx.session.setCollabGuestTenure(false);
 		this.#ctx.syncRunningSubagentBadge();
 		return this.#replicaActivated;
 	}
