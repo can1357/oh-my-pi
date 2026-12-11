@@ -155,9 +155,13 @@ The writer is fail-stop: a sink write that throws stops it for good (no later
 write, no acknowledgement of the batch that failed) and rethrows. The process
 driver also stops on a failing or stalled stdout.
 
-On a POSIX TTY the process sink queues writes and hands them to the OS as
-asynchronous fd writes of up to 64 KiB, so a slow terminal never blocks input
-handling; while more than 64 KiB wait, the driver holds frames and repaints once
+On a TTY (a Windows console included) the process sink queues writes and hands
+them to the OS as asynchronous fd writes of up to 64 KiB, so a slow terminal never blocks input
+handling. A write that cannot take the rest of the queue ends between escape
+sequences (past a line end or a string terminator, or before a CSI; ConPTY
+pieces follow the same rule), and TSP messages go out in chunks that fit one
+write, so another process writing to the terminal lands between sequences, never
+inside one. While more than 64 KiB wait, the driver holds frames and repaints once
 the queue drains. A crash or hard exit cannot await the queue: a running
 session drops the stale frame backlog (a short tail still goes out), closes
 whatever the cut left open without moving the cursor, and tears down afresh; a

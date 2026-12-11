@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import { type AuthStorage, type FetchImpl, type Model } from "@oh-my-pi/pi-ai";
+import { USER_AGENT } from "@oh-my-pi/pi-utils";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { serializeCloudflareCredential } from "@oh-my-pi/pi-catalog/wire/cloudflare";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
@@ -272,6 +273,16 @@ describe("searchGemini tools serialization", () => {
 		]);
 	});
 
+	it("keeps reading after malformed events and joins multiline SSE data", async () => {
+		const response = await searchGemini({
+			...makeParams("grounded"),
+			fetch: mockGeminiFetch(
+				`data: {bad}\r\n\r\ndata: {"candidates":\r\ndata: ${JSON.stringify([{ content: content(answer) }])}}\r\n\r\n`,
+			),
+		});
+		expect(response.answer).toBe(answer);
+	});
+
 	it("rejects a successful Gemini response with no answer or grounding results", async () => {
 		await expect(
 			searchGemini({
@@ -416,5 +427,106 @@ describe("web_search with only GOOGLE_CLOUD_API_KEY", () => {
 
 		expect(requestUrl).not.toContain("aiplatform");
 		expect(requestUrl).toBe("");
+	});
+});
+
+describe("searchGemini on the Google AI Ultra plan", () => {
+	const planModel: Model<"google-interactions"> = buildModel({
+		id: "gemini-3.5-flash-lite",
+		name: "Gemini 3.5 Flash-Lite",
+		api: "google-interactions",
+		provider: "google-ai-ultra",
+		baseUrl: devBase,
+		reasoning: true,
+		input: ["text", "image"],
+		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+		contextWindow: 1_048_576,
+		maxTokens: 65_536,
+	});
+	const event = (body: object) => `event: x\ndata: ${JSON.stringify(body)}\n\n`;
+	const cited = "Größte Städte: Wien";
+	const searchCall = event({
+		event_type: "step.delta",
+		index: 0,
+		delta: { type: "google_search_call", arguments: { queries: ["größte Städte Österreich"] } },
+	});
+	const output = [
+		event({ event_type: "step.delta", index: 1, delta: { type: "text", text: "Größte Städte: " } }),
+		event({ event_type: "step.delta", index: 1, delta: { type: "text", text: "Wien, Graz." } }),
+		event({
+			event_type: "step.delta",
+			index: 1,
+			delta: {
+				type: "text_annotation_delta",
+				annotations: [
+					{
+						type: "url_citation",
+						url: "https://example.at/wien",
+						title: "example.at",
+						start_index: 0,
+						// Offsets are UTF-8 bytes: three two-byte letters precede the span's end.
+						end_index: Buffer.byteLength(cited),
+					},
+				],
+			},
+		}),
+	].join("");
+	const completed = event({
+		event_type: "interaction.completed",
+		interaction: {
+			status: "completed",
+			model: "gemini-3.5-flash-lite",
+			usage: {
+				total_input_tokens: 15,
+				total_output_tokens: 111,
+				total_tokens: 126,
+				grounding_tool_count: [{ type: "google_search", count: 2 }],
+			},
+		},
+	});
+
+	let storage: AuthStorage;
+	let registry: ModelRegistry;
+	beforeEach(() => {
+		storage = createInMemoryAuthStorage();
+		storage.keys.setRuntime("google-ai-ultra", "plan-token");
+		registry = new ModelRegistry(storage);
+	});
+	afterEach(() => storage.close());
+
+	function search(body: string, onRequest?: (url: string, init: RequestInit | undefined) => void) {
+		const fetch: FetchImpl = (url, init) => {
+			onRequest?.(String(url), init);
+			return Promise.resolve(responseStream(body));
+		};
+		return searchGemini({ query: "Städte", authStorage: storage, model: planModel, modelRegistry: registry, fetch });
+	}
+
+	it("grounds through the per-user quota method and cites UTF-8 byte spans", async () => {
+		expect(new GeminiProvider().isAvailable(storage, planModel)).toBe(true);
+		let url = "";
+		let headers = new Headers();
+		let body: unknown;
+		const response = await search(searchCall + output + completed, (requestUrl, init) => {
+			url = requestUrl;
+			headers = new Headers(init?.headers);
+			body = JSON.parse(String(init?.body));
+		});
+
+		expect(url).toBe(`${devBase}/interactions:createPerUserQuota`);
+		expect(headers.get("authorization")).toBe("Bearer plan-token");
+		expect(headers.get("user-agent")).toBe(USER_AGENT);
+		expect(body).toMatchObject({ model: "gemini-3.5-flash-lite", tools: [{ type: "google_search" }] });
+		expect(response).toMatchObject({
+			answer: "Größte Städte: Wien, Graz.",
+			sources: [{ title: "example.at", url: "https://example.at/wien" }],
+			citations: [{ title: "example.at", url: "https://example.at/wien", citedText: cited }],
+			searchQueries: ["größte Städte Österreich"],
+			usage: { inputTokens: 15, outputTokens: 111, totalTokens: 126, searchRequests: 2 },
+		});
+	});
+
+	it("rejects a stream cut off before the interaction completed", async () => {
+		await expect(search(searchCall + output)).rejects.toThrow("Gemini stream ended before the interaction completed");
 	});
 });

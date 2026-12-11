@@ -43,7 +43,7 @@ function isInputModalities(value: unknown): value is ("text" | "image")[] {
  * corrections (`cost-patch`, `limits-patch`, `long-context-cost`,
  * `context-window-floor`) overwrite upstream values; selection metadata
  * (`priority`, `apply-patch-tool-type`, `service-tier-cost`,
- * `requires-cursor-tool-schema-projection`, `requires-tool-result-image-hoisting`,
+ * `requires-cursor-tool-schema-projection`, `replays-cursor-thinking-from-content`, `requires-tool-result-image-hoisting`,
  * `supports-assistant-prefill`) is rule-owned; `context-promotion-target` fills
  * only when the spec left it unset.
  */
@@ -115,12 +115,8 @@ function applyCatalogAssignments<TApi extends Api>(model: Model<TApi>, catalog: 
 	) {
 		model.pricingStatus = pricingStatus;
 	}
-	const requiresCursorToolSchemaProjection = catalog.requiresCursorToolSchemaProjection;
-	if (requiresCursorToolSchemaProjection === true) {
-		model.requiresCursorToolSchemaProjection = true;
-	} else {
-		delete model.requiresCursorToolSchemaProjection;
-	}
+	setRuleOwnedFlag(model, "requiresCursorToolSchemaProjection", catalog.requiresCursorToolSchemaProjection);
+	setRuleOwnedFlag(model, "replaysCursorThinkingFromContent", catalog.replaysCursorThinkingFromContent);
 	if (catalog.toolSchemasInContext === false) {
 		model.toolSchemasInContext = false;
 	} else {
@@ -146,6 +142,16 @@ function applyCatalogAssignments<TApi extends Api>(model: Model<TApi>, catalog: 
 	if (typeof contextPromotionTarget === "string" && model.contextPromotionTarget === undefined) {
 		model.contextPromotionTarget = contextPromotionTarget;
 	}
+}
+
+/** A rule-owned flag the row carries only while its rule sets it to `#true`. */
+function setRuleOwnedFlag(
+	model: Model<Api>,
+	key: "requiresCursorToolSchemaProjection" | "replaysCursorThinkingFromContent",
+	value: unknown,
+): void {
+	if (value === true) model[key] = true;
+	else delete model[key];
 }
 
 /** The parsed dated cards of a row's `cost-patch` and `cost-fallback`. */

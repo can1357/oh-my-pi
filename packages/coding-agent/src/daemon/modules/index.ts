@@ -4,11 +4,14 @@ import { agentsModule } from "./agents";
 import { blobModule } from "./blob";
 import { disasmModule } from "./disasm";
 import { inferModule } from "./infer";
+import { judgmentModule } from "./judgment";
 import { lspModule } from "./lsp";
 import { mcpModule } from "./mcp";
 import { mutexModule } from "./mutex";
+import { perfModule } from "./perf";
 import { predictModule } from "./predict";
 import { providerSlotsModule } from "./provider-slots";
+import { sessionLeasesModule } from "./session-leases";
 import { speechModule } from "./speech";
 import { transcriptsModule } from "./transcripts";
 
@@ -24,4 +27,7 @@ export const DAEMON_MODULES: readonly DaemonModule[] = [
 	providerSlotsModule,
 	mcpModule,
 	transcriptsModule,
+	perfModule,
+	judgmentModule,
+	sessionLeasesModule,
 ];
