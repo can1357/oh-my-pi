@@ -51,9 +51,10 @@ export type MCPReconnect = (options?: MCPReconnectOptions) => Promise<MCPServerC
 /**
  * Told about every MCP tool call when it starts, by tool-call id; returns the
  * callback the call awaits before it returns its result. Lets the owning
- * manager settle the tool-list changes the call provoked into the caller's view.
+ * manager settle tool-list changes. Only an upstream reply proves the connection
+ * answered, including a tool-level error. Cancellation and transport failures do not.
  */
-export type MCPToolCallObserver = (toolCallId: string) => () => Promise<void>;
+export type MCPToolCallObserver = (toolCallId: string) => (answered?: MCPServerConnection) => Promise<void>;
 
 /**
  * Network-level and stale-session errors that warrant a reconnect + single retry.
@@ -936,10 +937,14 @@ export class MCPTool implements CustomTool<TSchema, MCPToolDetails> {
 		signal?: AbortSignal,
 	): Promise<CustomToolResult<MCPToolDetails>> {
 		const settle = this.observeCall?.(toolCallId);
+		let answered: MCPServerConnection | undefined;
 		try {
-			return await this.#call(params, onUpdate, ctx, signal);
+			const result = await this.#call(params, onUpdate, ctx, signal);
+			// Only buildResult carries the server's content, even when it is an empty array.
+			if (result.details?.rawContent !== undefined) answered = this.connection;
+			return result;
 		} finally {
-			await settle?.();
+			await settle?.(answered);
 		}
 	}
 

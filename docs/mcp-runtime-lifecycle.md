@@ -47,6 +47,8 @@ There are no deferred or cached tool handles in the session: a server that has n
 
 `getConnectionStatus(name)` reports `connected` once discovery and `tools/list` succeeded on the link's current attachment, `connecting` during a connect, reconnect or re-attach, and `disconnected` otherwise; `waitForStartup` and print-mode readiness use the same test, so a server whose reload failed is not counted as ready even though its previous tools stay registered. `getServerRuntime(name)` returns the host's view (`McpUpstreamStatus`): era, `idle`/`starting`/`running`/`failed`, pid, how many sessions are attached, and the last exit. `/mcp list` shows it.
 
+The host can return a stored catalog before it starts the server. If the server fails before it answers on this attachment, OMP removes its commands and instructions, reports one `failed` status for that server, and shows it as `disconnected`. After you fix the server, run `/mcp reconnect <name>` to restore its commands. A failed restart does not restore them.
+
 ### Tool calls
 
 `MCPTool` calls through the connection's link. Deadlines, progress-based deadline extension and abort live in the link; on abort or deadline it sends `notifications/cancelled`. A failure the host marks retryable (the request never reached the server) is retried once after a reconnect; a request that may have reached the server is never replayed. A tool-result auth challenge can trigger the auth handler and one retry.
@@ -125,7 +127,7 @@ Subprocess units survive a daemon re-exec with their pipes; sessions re-attach a
 | Invalid server config | that server is skipped with a validation error |
 | Server cannot start or connect | error recorded for that server; status `failed` with exit code and stderr tail; others continue |
 | Server slower than the startup window | no tools at startup; they register when it answers |
-| Server exits with requests in flight | those requests fail (non-retryable) with exit code and stderr; the next request starts a new process |
+| Server exits after it has answered on this attachment | commands stay available; requests in flight fail without replay, and the next request starts a new process |
 | Server crashes repeatedly | crash guard: requests fail immediately for 30 s; `/mcp reconnect` clears it |
 | Daemon restarts | links re-attach; in-flight requests fail and are not replayed |
 | Daemon unreachable | the in-process host is used |

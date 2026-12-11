@@ -12,6 +12,7 @@
 
 ### Fixed
 
+- On resume, if an MCP server fails before its first reply, OMP reports the failure and removes that server’s cached commands and instructions ([#22614](https://github.com/can1357/oh-my-pi/pull/22614) by [@Dave3991](https://github.com/Dave3991))
 - `/ultrafast` and a configured `ultrafast` tier now fall back to Fast on models such as GPT-6.3 Astra. `/ultrafast` reports the fallback instead of saying Ultrafast is enabled.
 - rejected `/fast` and `/ultrafast` commands now fail instead of reporting success to ACP hosts
 - Removed `KEY=value` environment-assignment guessing from pasted secret detection; pasting now flags only known credential patterns, connection-URL passwords, and standalone high-entropy tokens.

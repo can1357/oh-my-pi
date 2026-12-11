@@ -38,7 +38,7 @@ import {
 	validateServerConfig,
 } from "./config";
 import { validateServerName } from "./config-writer";
-import { type McpHostAccess, type McpUpstreamStatus, mcpIdentity } from "./host/contract";
+import { type McpHostAccess, type McpUpstreamExit, type McpUpstreamStatus, mcpIdentity } from "./host/contract";
 import type { HostLinkReattach } from "./link";
 import { setGeneratedHeader } from "./host/header-policy";
 import {
@@ -165,6 +165,13 @@ function createMcpStartupFailure(serverName: string, error: string, source?: Sou
 	return source
 		? { type: "failed", serverName, error, sourcePath: source.path }
 		: { type: "failed", serverName, error };
+}
+
+/** Status text for an upstream that failed before it ever answered; never the server's stderr. */
+function describeUnansweredFailure(exit: McpUpstreamExit | undefined): string {
+	if (exit?.code !== undefined) return `MCP server exited with code ${exit.code} before answering`;
+	if (exit?.signal !== undefined) return `MCP server exited on signal ${exit.signal} before answering`;
+	return "MCP server failed to start";
 }
 
 /**
@@ -475,6 +482,18 @@ export class MCPManager implements MCPManagerApi {
 	 * failed) and can keep stale tools without being attached; neither is ready.
 	 */
 	#ready = new Set<string>();
+	/**
+	 * Servers whose upstream answered on their current attachment: a request
+	 * completed while the host reported it running. An upstream failure keeps
+	 * their tools, since the host starts them again on the next request.
+	 */
+	#liveVerified = new Set<string>();
+	/**
+	 * Servers whose tools were withdrawn because the upstream failed before it
+	 * answered on the attachment that mounted them from the host's stored
+	 * catalog. Only a fresh connect or a manual reconnect mounts them again.
+	 */
+	#withdrawn = new Set<string>();
 	/**
 	 * Per server, the scope of its newest connect: aborting it ends that
 	 * connect and whatever reload runs for the server, and callbacks of a link
@@ -1110,7 +1129,7 @@ export class MCPManager implements MCPManagerApi {
 
 			// Skip if already connected
 			if (this.#connections.has(name)) {
-				connectedServers.add(name);
+				if (!this.#withdrawn.has(name)) connectedServers.add(name);
 				continue;
 			}
 
@@ -1216,6 +1235,7 @@ export class MCPManager implements MCPManagerApi {
 					} catch (error) {
 						logger.warn("MCP owner tools-changed notification failed", { path: `mcp:${name}`, error });
 					}
+					if (this.#withdrawn.has(name)) return;
 					try {
 						notify({ type: "connected", serverName: name });
 					} catch (error) {
@@ -1297,7 +1317,7 @@ export class MCPManager implements MCPManagerApi {
 				const { name } = task;
 				if (task.tracked.status === "fulfilled") {
 					const value = task.tracked.value;
-					if (!value) continue;
+					if (!value || this.#withdrawn.has(name)) continue;
 					const { connection, serverTools } = value;
 					connectedServers.add(name);
 					// The startup update publishes them too; a disconnect in between already dropped the server.
@@ -1357,10 +1377,11 @@ export class MCPManager implements MCPManagerApi {
 			const scope = this.#toolCallScopes.get(toolCallId) ?? OWNER_TOOL_SCOPE;
 			const open = this.#toolScopes.get(scope);
 			this.#inFlightToolCalls.set(name, (this.#inFlightToolCalls.get(name) ?? 0) + 1);
-			return async () => {
+			return async answered => {
 				const remaining = (this.#inFlightToolCalls.get(name) ?? 1) - 1;
 				if (remaining > 0) this.#inFlightToolCalls.set(name, remaining);
 				else this.#inFlightToolCalls.delete(name);
+				if (answered && this.#connections.get(name) === answered) this.#noteAnswered(name);
 				// A `list_changed` sent during the call already started this refresh.
 				await this.#toolRefreshes.get(name)?.promise.catch(() => {});
 				this.#grantServerTools(name, scope, open);
@@ -2007,6 +2028,8 @@ export class MCPManager implements MCPManagerApi {
 		this.#pendingResourceRefresh.delete(name);
 		this.#pendingReloads.delete(name);
 		this.#ready.delete(name);
+		this.#liveVerified.delete(name);
+		this.#withdrawn.delete(name);
 		// A connect still in flight holds a unit lease; nothing else would ever give it back.
 		this.#serverScopes.get(name)?.controller.abort();
 		this.#serverScopes.delete(name);
@@ -2082,6 +2105,8 @@ export class MCPManager implements MCPManagerApi {
 		this.#subscribedResources.clear();
 		this.#runtimes.clear();
 		this.#ready.clear();
+		this.#liveVerified.clear();
+		this.#withdrawn.clear();
 		this.#serverScopes.clear();
 		this.#pendingReloads.clear();
 	}
@@ -2197,6 +2222,8 @@ export class MCPManager implements MCPManagerApi {
 				live = await this.#connectAndWireServer(name, config, source, reconnectEpoch);
 			}
 			logger.debug("MCP reconnected", { path: `mcp:${name}`, tools: live.tools?.length ?? 0 });
+			// A withdrawn mount stays withdrawn: its stored catalog proves nothing about the upstream.
+			if (this.#withdrawn.has(name)) return null;
 			this.#emitConnectionStatus({ type: "connected", serverName: name });
 			return live;
 		} catch (error) {
@@ -2241,7 +2268,7 @@ export class MCPManager implements MCPManagerApi {
 		} else if (options.manual || (options.staleSession && link.status?.era === "legacy")) {
 			await link.restart();
 		}
-		await this.#reloadServer(name, connection, signal);
+		await this.#reloadServer(name, connection, signal, options.manual);
 	}
 
 	/**
@@ -2254,11 +2281,15 @@ export class MCPManager implements MCPManagerApi {
 		name: string,
 		connection: HostedMCPConnection,
 		signal?: AbortSignal,
+		manual = false,
 	): Promise<{ catalog: Promise<void> }> {
 		this.#ready.delete(name);
+		this.#liveVerified.delete(name);
 		await discoverServer(connection, { signal });
 		const serverTools = await listTools(connection, { signal });
 		if (this.#connections.get(name) !== connection) return { catalog: Promise.resolve() };
+		// A failed restart must not restore instructions or allow stale list notifications through.
+		if (manual) this.#withdrawn.delete(name);
 		this.#publishServerTools(name, connection, serverTools);
 		this.#notifyOwnerToolsChanged().catch(error => logger.debug("MCP tools-changed handler failed", { error }));
 		// A listing begun before the reload describes what the server offered then.
@@ -2266,14 +2297,45 @@ export class MCPManager implements MCPManagerApi {
 		return { catalog: this.#loadServerResourcesAndPrompts(name, connection) };
 	}
 
-	/** Register `serverTools` as what `name` offers on its current attachment; the server is ready from here. */
+	/**
+	 * Register `serverTools` as what `name` offers on its current attachment; the server is ready from here.
+	 * A withdrawn server registers nothing until a fresh connect or a manual reconnect.
+	 */
 	#publishServerTools(name: string, connection: MCPServerConnection, serverTools: MCPToolDefinition[]): void {
+		if (this.#withdrawn.has(name)) return;
 		const reconnect: MCPReconnect = options => this.reconnectServer(name, options);
 		this.#replaceServerTools(
 			name,
 			MCPTool.fromTools(connection, serverTools, reconnect, this.#observeToolCall(name)),
 		);
 		this.#ready.add(name);
+		this.#noteAnswered(name);
+	}
+
+	/** Count `name` as live once a request completes while the host reports its upstream running. */
+	#noteAnswered(name: string): void {
+		if (this.#runtimes.get(name)?.state === "running") this.#liveVerified.add(name);
+	}
+
+	/**
+	 * The host reports `name`'s upstream failed. A server that has not answered on
+	 * this attachment was mounted from the host's stored catalog alone: its start or
+	 * first run failing means its commands cannot work, so they and its instructions
+	 * are withdrawn and the failure is reported once. A live-verified server keeps
+	 * its tools; the host starts it again on the next request.
+	 */
+	#upstreamFailed(name: string, status: McpUpstreamStatus): void {
+		if (this.#liveVerified.has(name) || this.#withdrawn.has(name)) return;
+		// A connect, reload or reconnect in flight reports its own outcome.
+		if (!this.#ready.has(name) || this.#pendingReconnections.has(name) || !this.#connections.has(name)) return;
+		this.#withdrawn.add(name);
+		this.#ready.delete(name);
+		this.#replaceServerTools(name, []);
+		this.#notifyOwnerToolsChanged().catch(error => logger.debug("MCP tools-changed handler failed", { error }));
+		const event = createMcpStartupFailure(name, describeUnansweredFailure(status.exit), this.getSource(name));
+		// The discovering session's status sink is not a connection status listener; a late failure needs both.
+		this.#discoverOptions?.onStatus?.(event);
+		this.#emitConnectionStatus(event);
 	}
 
 	/**
@@ -2295,6 +2357,8 @@ export class MCPManager implements MCPManagerApi {
 		resolvedConfig: MCPServerConfig,
 		scope: ServerScope,
 	): Promise<HostedMCPConnection> {
+		this.#liveVerified.delete(name);
+		this.#withdrawn.delete(name);
 		return connectToServer(name, resolvedConfig, {
 			signal: scope.signal,
 			cwd: this.cwd,
@@ -2307,7 +2371,11 @@ export class MCPManager implements MCPManagerApi {
 			},
 			// A connect given up on may still attach and report; only the registered one speaks for the server.
 			onStatus: status => {
-				if (this.#serverScopes.get(name) === scope) this.#runtimes.set(name, status);
+				if (this.#serverScopes.get(name) !== scope) return;
+				const previous = this.#runtimes.get(name)?.state;
+				this.#runtimes.set(name, status);
+				// Only a transition: the host repeats an unchanged state whenever its link count changes.
+				if (status.state === "failed" && previous !== "failed") this.#upstreamFailed(name, status);
 			},
 			onReattach: change => this.#linkReattached(name, change),
 			// From the first attach on: the era probe is where a stale token is refused first.
@@ -2474,7 +2542,7 @@ export class MCPManager implements MCPManagerApi {
 
 	async #refreshServerToolsOnce(name: string): Promise<void> {
 		const connection = this.#connections.get(name);
-		if (!connection) return;
+		if (!connection || this.#withdrawn.has(name)) return;
 
 		// Clear cached tools
 		connection.tools = undefined;
@@ -2490,6 +2558,8 @@ export class MCPManager implements MCPManagerApi {
 			if (callProvoked) this.#callProvokedToolRefreshes.add(name);
 			throw error;
 		}
+		if (this.#connections.get(name) !== connection || this.#withdrawn.has(name)) return;
+		this.#noteAnswered(name);
 		const reconnect: MCPReconnect = options => this.reconnectServer(name, options);
 		const customTools = MCPTool.fromTools(connection, serverTools, reconnect, this.#observeToolCall(name));
 		if (callProvoked) this.#scopeAddedTools(name, customTools);
@@ -2692,6 +2762,7 @@ export class MCPManager implements MCPManagerApi {
 	getServerInstructions(): Map<string, string> {
 		const instructions: [string, string][] = [];
 		for (const [name, connection] of this.#connections) {
+			if (this.#withdrawn.has(name)) continue;
 			if (connection.config.instructions !== false && connection.instructions) {
 				instructions.push([name, connection.instructions]);
 			}
