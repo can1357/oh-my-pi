@@ -4,11 +4,14 @@
 
 ### Added
 
-- `Agent.continue()` accepts `firstRequestEffort` to use a different supported effort for one inference without changing the configured effort for subsequent tool rounds.
+- `Agent.continue()` now accepts `firstRequestEffort` to override the configured effort for the first inference request only. Subsequent tool rounds still use the configured effort.
 
 ### Fixed
 
-- Shake planning no longer counts the history before the latest compaction's kept point, which it never shakes; on long sessions that count was most of the planning time.
+- Improved Shake planning performance in long sessions by skipping older history that Shake cannot modify after compaction.
+### Fixed
+
+- Pending tool requirements retry without forcing a tool on models that do not support it, and report retries rather than forced turns if the requirement stays unmet ([#22468](https://github.com/can1357/oh-my-pi/issues/22468)).
 
 ## [19.4.10] - 2026-12-09
 
