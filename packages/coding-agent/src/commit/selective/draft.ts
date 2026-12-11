@@ -790,8 +790,11 @@ export class Draft {
 	readonly skipped: readonly string[];
 	/** Whether the session keeps a change journal; without one nothing is attributed. */
 	readonly journaled: boolean;
-	/** Characters of file text the draft holds (each changed file's HEAD and worktree content); the `commit` prelude budgets its kept drafts by it. */
-	readonly textChars: number;
+	/**
+	 * Characters of file text the draft holds (each changed file's HEAD and worktree content); the
+	 * `commit` prelude budgets its kept drafts by it. Grows when an unread path is read lazily.
+	 */
+	textChars: number;
 	#files: FileChange[];
 	/** Changed paths with no recorded edit that the draft has not read yet, sorted by path. */
 	#unread: UnreadFile[];
