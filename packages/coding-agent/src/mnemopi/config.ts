@@ -46,7 +46,6 @@ export type MnemopiProviderOptions = Pick<
 	| "embeddingModel"
 	| "embeddingApiUrl"
 	| "embeddingApiKey"
-	| "denseMinCosine"
 	| "llm"
 	| "debug"
 >;
@@ -122,11 +121,12 @@ export function loadMnemopiConfig(settings: Settings, agentDir: string): Mnemopi
 			embeddingModel,
 			embeddingApiUrl: cfgMnemopiEmbeddingApiUrl.get(settings),
 			embeddingApiKey: resolveKeyReference(cfgMnemopiEmbeddingApiKey.get(settings)),
-			denseMinCosine: cfgMnemopiDenseMinCosine.get(settings),
 			embeddings: {
 				// A blank prefix is unset; a set one keeps its whitespace (`query: `).
 				queryPrefix: cfgMnemopiEmbeddingQueryPrefix.get(settings) || undefined,
 				inputType: cfgMnemopiEmbeddingInputType.get(settings),
+				// Pass through as-is: `undefined` is unset, and 0 is a valid floor.
+				denseMinCosine: cfgMnemopiDenseMinCosine.get(settings),
 			},
 			llm:
 				llmMode === "remote"
