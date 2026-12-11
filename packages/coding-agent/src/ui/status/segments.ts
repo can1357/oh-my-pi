@@ -784,7 +784,7 @@ export function segmentView(
 		case "cache_write":
 			return statSeg(input, usage.cacheWrite, "cache", "statusLineOutput");
 		case "cache_hit": {
-			const cache = usage.agentCache ?? usage;
+			const cache = usage.agentCache;
 			if (!cache.cacheRead) return null;
 			const denominator = cache.cacheRead + cache.cacheWrite + cache.input;
 			if (!denominator) return null;
