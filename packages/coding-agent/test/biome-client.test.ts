@@ -146,4 +146,30 @@ process.stderr.write("schema version mismatch\\n");
 		});
 		expect(await client(repoBiome!).lint(path.join(dir, "clean.ts"))).toEqual([]);
 	});
+
+	test.skipIf(repoBiome === null)(
+		"ignores excluded files but reports included findings with a real Biome",
+		async () => {
+			await Bun.write(
+				path.join(dir, "biome.json"),
+				JSON.stringify({
+					linter: { enabled: true, rules: { recommended: true } },
+					files: { includes: ["**", "!excluded/**"] },
+				}),
+			);
+			const excludedTarget = path.join(dir, "excluded", "lint-me.ts");
+			const includedTarget = path.join(dir, "included", "lint-me.ts");
+			const content = "const x: number = 1;\nif (x == 2) {\n}\n";
+			await Bun.write(excludedTarget, content);
+			await Bun.write(includedTarget, content);
+			const biome = client(repoBiome!);
+			try {
+				await expect(biome.lint(excludedTarget)).resolves.toEqual([]);
+				const diagnostics = await biome.lint(includedTarget);
+				expect(diagnostics.find(d => d.code === "lint/suspicious/noDoubleEquals")).toBeDefined();
+			} finally {
+				await biome.dispose();
+			}
+		},
+	);
 });

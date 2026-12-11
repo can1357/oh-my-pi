@@ -127,8 +127,9 @@ export class BiomeClient implements LinterClient {
 				if ((await snapshotState(target)) !== state) {
 					throw reportError("cancelled: target was superseded before analysis");
 				}
+				// An explicit path excluded by configuration or VCS ignores is an empty report, not a failure.
 				const result = await runBiome(
-					["lint", "--reporter=json", ...this.#args, target],
+					["lint", "--reporter=json", "--no-errors-on-unmatched", ...this.#args, target],
 					this.cwd,
 					this.#command,
 					scanSignal,
