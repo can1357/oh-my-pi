@@ -107,7 +107,7 @@ type RawRpc = {
 };
 
 async function withRawRpc(run: (rpc: RawRpc) => Promise<void>, { holdFirstSetup = false } = {}): Promise<void> {
-	await using dir = await TempDir.create("@omp-rpc-prompt-drop-");
+	await using dir = await TempDir.create("omp-rpc-prompt-drop-");
 	const child = Bun.spawn(
 		[
 			process.execPath,

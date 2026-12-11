@@ -1747,10 +1747,16 @@ async function updateViaMise(expectedVersion: string, force: boolean): Promise<v
 let updateAttemptSeq = 0;
 
 /**
- * Applies an HDiffPatch single-stream patch to `oldPath`, writing `outPath`;
+ * Applies an HDiffPatch single-stream patch to `oldPath`, writing `outPath`,
+ * refusing a patch whose result is not `expectedSize` bytes before writing any;
  * `applyBinaryPatch` from omp-natives in production.
  */
-export type BinaryPatchApplier = (oldPath: string, patchPath: string, outPath: string) => Promise<number>;
+export type BinaryPatchApplier = (
+	oldPath: string,
+	patchPath: string,
+	outPath: string,
+	expectedSize: number,
+) => Promise<number>;
 
 /** Network and patching seams for installing a {@link BuildAnswer}, plus its progress listener. */
 export interface BuildDownloadOptions {
@@ -1802,7 +1808,7 @@ async function installFromPatch(
 			onProgress: received =>
 				options.onProgress?.({ phase: "downloading", version: build.version, received, total: patch.size }),
 		});
-		await (options.applyPatch ?? applyBinaryPatch)(paths.basePath, paths.patchPath, paths.tempPath);
+		await (options.applyPatch ?? applyBinaryPatch)(paths.basePath, paths.patchPath, paths.tempPath, build.file.size);
 		const result = await fileDigest(paths.tempPath);
 		if (result.size !== build.file.size || result.sha256 !== build.file.sha256) {
 			throw new Error(
@@ -2117,10 +2123,16 @@ function acquireInstallLock(): FileLockHandle {
 /**
  * Print how the offered `version` relates to the running build. Returns false
  * when there is nothing to install: not newer, and neither `--force` nor a
- * channel switch asks for it.
+ * channel switch asks for it. `--force` reinstalls the running version but never
+ * moves to an older one: an update server offering one is either stale or
+ * replaying an old (validly signed) release; only a channel switch downgrades.
  */
 function announceOffer(version: string, request: UpdateRequest): boolean {
 	const comparison = compareVersions(version, VERSION);
+	if (comparison < 0 && request.force && !request.isChannelSwitch) {
+		console.log(chalk.yellow(`Not downgrading to ${version}: the running ${VERSION} is newer`));
+		return false;
+	}
 	if (comparison <= 0 && !request.force && !request.isChannelSwitch) {
 		const icon = currentTheme().symbols.symbol("status.success");
 		console.log(chalk.green(`${icon} Already up to date`));

@@ -66,7 +66,7 @@ test("uses the configured region and Bedrock bearer token", async () => {
 });
 
 test("uses the selected profile region when environment regions are absent", async () => {
-	await using dir = await TempDir.create("@bedrock-mantle-region-");
+	await using dir = await TempDir.create("bedrock-mantle-region-");
 	const config = dir.join("config");
 	await Bun.write(config, "[profile regional]\nregion = eu-west-2\n");
 	const { url } = await direct({

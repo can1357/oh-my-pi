@@ -1,0 +1,17 @@
+/install       https://raw.githubusercontent.com/can1357/oh-my-pi/main/scripts/install.sh    302
+/install.sh    https://raw.githubusercontent.com/can1357/oh-my-pi/main/scripts/install.sh    302
+/install.ps1   https://raw.githubusercontent.com/can1357/oh-my-pi/main/scripts/install.ps1   302
+/changelog     https://github.com/can1357/oh-my-pi/blob/main/packages/coding-agent/CHANGELOG.md   302
+/vs            /                                                                             301
+/vs/*          /                                                                             301
+/clips/*       https://cdn.stencil.so/omp/clips/:splat                                       301
+/docs/agents-and-roles   /docs/roles                  301
+/docs/compaction         /docs/context                301
+/docs/handoff            /docs/context                301
+/docs/debugging          /docs/code-intelligence      301
+/docs/magic-keywords     /docs/prompt-templates       301
+/docs/marketplace        /docs/plugins                301
+/docs/hooks              /docs/extension-authoring    301
+/docs/custom-tools       /docs/extension-authoring    301
+/docs/modes              /docs/headless               301
+/docs/task-agent-discovery   /docs/subagent-authoring   301
