@@ -48,6 +48,17 @@ test("keeps PEM armor and body together while matching only credential values in
 	]);
 });
 
+test("ignores code that reads a credential variable while still matching shell words that end the line or span", () => {
+	const code = [
+		'API_KEY = os.environ.get("OPENAI_API_KEY", "local")',
+		"API_TOKEN = os.environ['OPENAI_API_KEY']",
+	].join("\n");
+	expect(detectPastedSecrets(code)).toEqual([]);
+	expect(detectPastedSecrets("run `export AUTH_TOKEN=bare-secret-value` first").map(({ value }) => value)).toEqual([
+		"bare-secret-value",
+	]);
+});
+
 test("accepts high entropy only for a standalone token and preserves its trimmed offset", () => {
 	expect(detectPastedSecrets(`  ${highEntropy}\r\n`)).toEqual([
 		{ value: highEntropy, kind: "high-entropy", label: "High-entropy token", start: 2, end: 2 + highEntropy.length },

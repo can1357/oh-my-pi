@@ -18,8 +18,9 @@ const PATTERNS = CREDENTIAL_PATTERNS.map(pattern => ({
 	),
 }));
 const URL_PASSWORD_RE = new RegExp(CONNECTION_URL_PASSWORD_RE.source.slice(1), "dgi");
+// An unquoted value must end where a shell word ends; one running into a quote is code (`os.environ.get("…")`).
 const ENV_ASSIGNMENT_RE =
-	/(?:^|[\s;,])(?:export\s+)?([A-Z][A-Z0-9_]*)\s*=\s*(?:"([^"\n]{8,})"|'([^'\n]{8,})'|([^\s"'`;#]{8,}))/dg;
+	/(?:^|[\s;,])(?:export\s+)?([A-Z][A-Z0-9_]*)\s*=\s*(?:"([^"\n]{8,})"|'([^'\n]{8,})'|([^\s"'`;#]{8,})(?=[\s`;#]|$))/dg;
 const PLACEHOLDER_RE = /^\$\$[\s\S]*\$\$$/;
 const ENV_REFERENCE_RE = /^\$(?:[a-z_]\w*|\{[a-z_]\w*\})$/i;
 const DUMMY_VALUE_RE = /^(?:change[-_ ]?me|your[-_ ](?:api[-_ ]?key|token|password)|replace[-_ ]?me|<[^>]*>|(.)\1*)$/iu;

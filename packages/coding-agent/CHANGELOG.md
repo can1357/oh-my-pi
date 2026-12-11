@@ -10,6 +10,7 @@
 
 - `/ultrafast` and a configured `ultrafast` tier now fall back to Fast on models such as GPT-6.3 Astra. `/ultrafast` reports the fallback instead of saying Ultrafast is enabled.
 - rejected `/fast` and `/ultrafast` commands now fail instead of reporting success to ACP hosts
+- Pasting code that reads a credential from the environment, such as `API_KEY = os.environ.get("OPENAI_API_KEY", "local")`, no longer asks to store it as a secret.
 - `/fast` and `/ultrafast` now update the model indicator in Tern without a redundant popup. Unsupported speeds show a warning instead, with `/fast on` suggested when available.
 
 ## [19.5.1] - 2026-12-11
