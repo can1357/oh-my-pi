@@ -63,7 +63,14 @@ describe("InteractiveMode restart", () => {
 		const model = modelRegistry.find("anthropic", "claude-sonnet-4-5");
 		if (!model) throw new Error("expected bundled model");
 		session = new AgentSession({
-			agent: new Agent({ initialState: { model, systemPrompt: ["test"], tools: [], messages: [] } }),
+			agent: new Agent({
+				initialState: {
+					model,
+					systemPrompt: ["test"],
+					tools: [],
+					messages: sessionManager.buildSessionContext().messages,
+				},
+			}),
 			sessionManager,
 			settings: Settings.isolated(),
 			modelRegistry,
