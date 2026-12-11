@@ -194,10 +194,15 @@ export function replayPrompt(replay: readonly Message[]): ContentBlock[] {
 	for (let index = activeRangeStart; index < split; index++) {
 		if (isInputMessage(history[index]!) && !isHistorySummary(history[index]!)) pinned.add(index);
 	}
-	// Without a new user message, the latest user task is still the request. Compaction may have
-	// replaced it with a summary, which then holds the only copy.
-	if (!replay.slice(split).some(message => message.role === "user")) {
-		const latestTask = history.findLastIndex(message => message.role === "user" && !isHistorySummary(message));
+	// A turn whose opening inputs hold no user task continues an earlier request: compaction summarized
+	// its start, or a continue directive opened it. Later user messages only steer that request.
+	const opening = replay.slice(activeRangeStart);
+	let openingEnd = 0;
+	while (openingEnd < opening.length && isInputMessage(opening[openingEnd]!)) openingEnd++;
+	if (!opening.slice(0, openingEnd).some(message => message.role === "user" && !isHistorySummary(message))) {
+		const latestTask = history.findLastIndex(
+			(message, index) => index < activeRangeStart && message.role === "user" && !isHistorySummary(message),
+		);
 		const latestSummary = history.findLastIndex(isHistorySummary);
 		if (latestTask >= 0) pinned.add(latestTask);
 		if (latestSummary > latestTask) pinned.add(latestSummary);
