@@ -12,6 +12,7 @@ import {
 	cfgMnemopiBank,
 	cfgMnemopiDbPath,
 	cfgMnemopiDebug,
+	cfgMnemopiDenseMinCosine,
 	cfgMnemopiEmbeddingApiKey,
 	cfgMnemopiEmbeddingApiUrl,
 	cfgMnemopiEmbeddingInputType,
@@ -40,7 +41,14 @@ export type MnemopiScoping = "global" | "per-project" | "per-project-tagged";
 
 export type MnemopiProviderOptions = Pick<
 	MnemopiOptions,
-	"noEmbeddings" | "embeddings" | "embeddingModel" | "embeddingApiUrl" | "embeddingApiKey" | "llm" | "debug"
+	| "noEmbeddings"
+	| "embeddings"
+	| "embeddingModel"
+	| "embeddingApiUrl"
+	| "embeddingApiKey"
+	| "denseMinCosine"
+	| "llm"
+	| "debug"
 >;
 
 export interface MnemopiBackendConfig {
@@ -114,6 +122,7 @@ export function loadMnemopiConfig(settings: Settings, agentDir: string): Mnemopi
 			embeddingModel,
 			embeddingApiUrl: cfgMnemopiEmbeddingApiUrl.get(settings),
 			embeddingApiKey: resolveKeyReference(cfgMnemopiEmbeddingApiKey.get(settings)),
+			denseMinCosine: cfgMnemopiDenseMinCosine.get(settings),
 			embeddings: {
 				// A blank prefix is unset; a set one keeps its whitespace (`query: `).
 				queryPrefix: cfgMnemopiEmbeddingQueryPrefix.get(settings) || undefined,
