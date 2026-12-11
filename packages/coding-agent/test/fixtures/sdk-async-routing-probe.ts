@@ -77,7 +77,6 @@ const find = registry.find.bind(registry);
 registry.find = (provider, id) => (provider === "mock" && id === model.id ? model : find(provider, id));
 registry.getAvailable = () => [model];
 const settings = Settings.isolated({
-	"async.enabled": true,
 	"task.batch": true,
 	// The correction reaches the parent through a wake-turn re-`yield`.
 	"task.structured": true,

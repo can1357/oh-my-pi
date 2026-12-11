@@ -217,7 +217,7 @@ type AgentConnection = {
 };
 
 /** Current agent.db schema version; bump when schema changes require migration. */
-export const SCHEMA_VERSION = 7;
+export const SCHEMA_VERSION = 8;
 const SQLITE_NOW_EPOCH = "CAST(strftime('%s','now') AS INTEGER)";
 
 /** Singleton instances per database path */
@@ -534,7 +534,35 @@ CREATE TABLE settings (
 		}
 		if (fromVersion < 7) {
 			this.#migrateUsageFrecency(db);
+		} else if (fromVersion < 8) {
+			this.#repairUsageFrecencyColumns(db);
 		}
+	}
+
+	/**
+	 * v7 → v8: earlier v7 builds added `frecency` as a sum of absolute exponentials and grew the
+	 * column set in steps, so a v7 table can miss `frecency_at`, `frecency_count`, or both.
+	 * Whatever is missing is added and the rows reseeded like a v6 upgrade; a table that already
+	 * has the decayed score keeps it.
+	 */
+	#repairUsageFrecencyColumns(db: Database): void {
+		const columns = [
+			["frecency", "REAL NOT NULL DEFAULT 0"],
+			["frecency_at", "INTEGER NOT NULL DEFAULT 0"],
+			["frecency_count", "INTEGER NOT NULL DEFAULT 0"],
+		] as const;
+		const repair = db.transaction(() => {
+			for (const kind of USAGE_KINDS) {
+				const table = `${kind}_usage`;
+				using infoStmt = db.prepare(`PRAGMA table_info(${table})`);
+				const present = new Set((infoStmt.all() as { name: string }[]).map(column => column.name));
+				const missing = columns.filter(([name]) => !present.has(name));
+				if (missing.length === 0) continue;
+				for (const [name, ddl] of missing) db.run(`ALTER TABLE ${table} ADD COLUMN ${name} ${ddl}`);
+				db.run(`UPDATE ${table} SET frecency = count, frecency_at = last_used_at, frecency_count = count`);
+			}
+		});
+		repair();
 	}
 
 	/**

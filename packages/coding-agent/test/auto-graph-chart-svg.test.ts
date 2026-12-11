@@ -1,5 +1,5 @@
 import { describe, expect, it } from "bun:test";
-import { buildChart, planChart } from "@oh-my-pi/pi-coding-agent/auto-graph/chart-plan";
+import { buildChart, guessNaming, planChart, tableTakeaways } from "@oh-my-pi/pi-coding-agent/auto-graph/chart-plan";
 import { renderChartSvg } from "@oh-my-pi/pi-coding-agent/auto-graph/chart-svg";
 import { analyzeTable } from "@oh-my-pi/pi-coding-agent/auto-graph/table-data";
 
@@ -7,6 +7,7 @@ import { analyzeTable } from "@oh-my-pi/pi-coding-agent/auto-graph/table-data";
 const DEJAVU_WIDTH: Record<string, number> = {
 	"supported → insufficient": 157.0,
 	"insufficient → insufficient": 162.6,
+	insufficient: 71.8,
 	"→ insufficient": 86.7,
 	"→ supported": 81.2,
 	"→ contradicted": 97.1,
@@ -21,32 +22,755 @@ const ROWS = [
 	["insufficient → insufficient", "357", "50", "59"],
 ];
 
-/** Category label text nodes (foreground, start-anchored) with their position and weight. */
-function labels(svg: string): { x: number; y: number; content: string; bold: boolean }[] {
+const NETWORK_HEADER = ["Target & path", "Payload", "Cold connect p50", "Echo p50", "RTT", "Throughput"];
+const NETWORK_ROWS = [
+	["xeon.internal · v3 punched direct (by ID, LAN)", "128 MiB", "413 ms", "0.86 ms", "2.3 ms", "848.8 Mbit/s"],
+	["xeon.internal · raw udp:192.168.1.69:18376", "128 MiB", "4.7 ms", "0.51 ms", "1.2 ms", "840.6 Mbit/s"],
+	[
+		"can.internal · v3 punched direct (by ID, closed UDP 18376)",
+		"32 MiB × 3",
+		"456.6 ms",
+		"61.3 ms",
+		"63.9 ms",
+		"32.5 Mbit/s",
+	],
+	["can.internal · v3 punched direct (run 2)", "32 MiB", "455.7 ms", "59.2 ms", "60.4 ms", "31.2 Mbit/s"],
+	[
+		"can.internal · forced relay (--direct none, my.omp.sh)",
+		"32 MiB × 3",
+		"494.7 ms",
+		"72.4 ms",
+		"73.1 ms",
+		"102.5 Mbit/s",
+	],
+	["can.internal · raw udp:65.109.116.51:18376", "—", "timed out", "—", "—", "blocked by firewall"],
+];
+
+/** A category label's painted text and font metrics from the SVG. */
+interface ChartLabel {
+	x: number;
+	y: number;
+	size: number;
+	content: string;
+	bold: boolean;
+}
+
+/** Category label text nodes (foreground, start-anchored) with their position, size, and weight. */
+function labels(svg: string): ChartLabel[] {
 	return [...svg.matchAll(/<text ([^>]*)>([^<]*)<\/text>/g)]
 		.filter(([, attrs]) => attrs!.includes('fill="var(--fg)"') && !attrs!.includes("text-anchor"))
 		.map(([, attrs, content]) => ({
 			x: Number(/x="([\d.]+)"/.exec(attrs!)![1]),
 			y: Number(/y="([\d.]+)"/.exec(attrs!)![1]),
+			size: Number(/font-size="([\d.]+)"/.exec(attrs!)?.[1] ?? 13),
 			content: content!,
 			bold: attrs!.includes('font-weight="600"'),
 		}));
 }
 
 /** Asserts every label left of the bars, at `width`, ends 4 units before them and before the next label on its row. */
-function expectClear(svg: string, width: (label: { content: string; bold: boolean }) => number): void {
+function expectClear(svg: string, width: (label: ChartLabel) => number): void {
 	const plotLeft = Math.min(
 		...[...svg.matchAll(/<rect x="([\d.]+)"[^>]*fill="var\(--c\d\)"/g)].map(([, x]) => Number(x)),
 	);
 	const set = labels(svg).filter(label => label.x < plotLeft);
 	for (const label of set) {
-		const end = label.x + width(label);
+		const end = label.x + width(label) * (label.size / 13);
 		expect(end).toBeLessThan(plotLeft - 4);
 		for (const next of set) if (next.x > label.x && Math.abs(next.y - label.y) < 1) expect(end).toBeLessThan(next.x);
 	}
 }
 
+/** Daily activity spanning a Thursday start, three months, and 13 Monday-first weeks. */
+const DAILY_COMMITS = Array.from({ length: 84 }, (_, day) => {
+	const date = new Date(Date.UTC(2026, 0, day + 1)).toISOString().slice(0, 10);
+	return [date, date === "2026-02-13" ? "25" : String(day % 13)];
+});
+
+/** Day marks by their tooltip date, including zeroes and dates with no reported count. */
+function calendarCells(svg: string) {
+	return new Map(
+		[
+			...svg.matchAll(
+				/<g><title>([\d-]+): [^<]+<\/title><rect x="([\d.]+)" y="([\d.]+)" width="([\d.]+)" height="([\d.]+)"([^<]+)(<rect [^>]+>)?<\/g>/g,
+			),
+		].map(([, date, x, y, width, height, style, outline]) => [
+			date!,
+			{ x: Number(x), y: Number(y), width: Number(width), height: Number(height), style, outline },
+		]),
+	);
+}
+
+it("draws an upper-bound gain as a bar with its bound shown", () => {
+	const table = analyzeTable(
+		["Lever", "Throughput gain"],
+		[
+			["Fewer layers", "~2.3×"],
+			["Batching", "up to ~2.8×"],
+			["FP8", "~2×"],
+		],
+	);
+	const plan = planChart(table)!;
+	expect(plan.kind).toBe("bar");
+
+	const svg = renderChartSvg(buildChart(table, plan)!);
+	const bars = [...svg.matchAll(/<rect x="[\d.]+" y="([\d.]+)" width="([\d.]+)"[^>]*fill="var\(--c\d\)"[^>]*\/>/g)];
+	expect(bars).toHaveLength(3);
+	const longest = bars.reduce((a, b) => (Number(a[2]) > Number(b[2]) ? a : b));
+	const label = /<text [^>]*y="([\d.]+)"[^>]*>≤2\.8×<\/text>/.exec(svg);
+	expect(label).not.toBeNull();
+	expect(Math.abs(Number(label![1]) - Number(longest[1]))).toBeLessThan(14);
+	expect(svg).toContain('stroke-dasharray="3 2"');
+});
+
+describe("calendar chart", () => {
+	it("draws daily counts in Monday-first weeks with month labels and an outlined peak", () => {
+		const table = analyzeTable(["Day", "Commits"], DAILY_COMMITS.toReversed());
+		const plan = planChart(table)!;
+		expect(plan.kind).toBe("calendar");
+		expect(plan.title).toContain("2026-02-13");
+		const svg = renderChartSvg(buildChart(table, plan)!);
+		const marks = calendarCells(svg);
+		expect(marks.size).toBe(84);
+		expect(new Set([...marks.values()].map(({ x }) => x)).size).toBe(13);
+
+		const monday = marks.get("2026-01-05")!;
+		const tuesday = marks.get("2026-01-06")!;
+		const sunday = marks.get("2026-01-04")!;
+		const thursday = marks.get("2026-01-01")!;
+		const friday = marks.get("2026-02-13")!;
+		const row = tuesday.y - monday.y;
+		expect(row).toBeGreaterThan(0);
+		expect(tuesday.x).toBe(monday.x);
+		expect(monday.x).toBeGreaterThan(sunday.x);
+		expect(sunday.y).toBe(monday.y + 6 * row);
+		expect(thursday.y).toBe(monday.y + 3 * row);
+		expect(friday.y).toBe(monday.y + 4 * row);
+		expect(friday.outline).toContain('stroke="var(--fg)"');
+		for (const label of ["Jan", "Feb", "Mar", "Mon", "Wed", "Fri"]) expect(svg).toContain(`>${label}</text>`);
+
+		const [, width, height] = /<svg [^>]*width="(\d+)" height="(\d+)"/.exec(svg)!;
+		const offset = [...svg.matchAll(/transform="translate\(0 ([\d.]+)\)"/g)].at(-1)![1];
+		for (const cell of marks.values()) {
+			expect(cell.x).toBeGreaterThan(0);
+			expect(cell.y).toBeGreaterThan(0);
+			expect(cell.x + cell.width).toBeLessThan(Number(width));
+			expect(Number(offset) + cell.y + cell.height).toBeLessThan(Number(height));
+		}
+	});
+
+	it("distinguishes a missing day and a failed count from a recorded zero", () => {
+		const rows = DAILY_COMMITS.flatMap(row =>
+			row[0] === "2026-01-08" ? [] : [row[0] === "2026-01-09" ? [row[0], "TIMEOUT"] : row],
+		);
+		const table = analyzeTable(["Day", "Commits"], rows);
+		const svg = renderChartSvg(buildChart(table, planChart(table)!)!);
+		const marks = calendarCells(svg);
+		expect(marks.get("2026-01-01")?.style).toContain('fill="var(--border)"');
+		for (const date of ["2026-01-08", "2026-01-09"]) {
+			expect(marks.get(date)?.style).toContain('fill="none"');
+			expect(marks.get(date)?.style).toContain('stroke="var(--border)"');
+		}
+		expect(svg).toContain("<title>2026-01-09: TIMEOUT</title>");
+	});
+
+	it("requires four weeks of real, unique dates and non-negative counts", () => {
+		const fourWeeks = DAILY_COMMITS.slice(0, 28).filter((_, day) => day % 4 !== 1);
+		expect(planChart(analyzeTable(["Day", "Commits"], fourWeeks))?.kind).toBe("calendar");
+		expect(planChart(analyzeTable(["Day", "Commits"], fourWeeks.slice(0, -1)))?.kind).toBe("line");
+		const duplicate = [...DAILY_COMMITS.slice(0, -1), DAILY_COMMITS[0]!];
+		const negative = DAILY_COMMITS.with(30, ["2026-01-31", "-8"]);
+		expect(planChart(analyzeTable(["Day", "Commits"], duplicate))?.kind).toBe("line");
+		expect(planChart(analyzeTable(["Day", "Commits"], negative))?.kind).toBe("line");
+	});
+	it("leaves a week of activity, timestamped rows, and multiple counts as lines", () => {
+		expect(planChart(analyzeTable(["Day", "Commits"], DAILY_COMMITS.slice(0, 7)))?.kind).toBe("line");
+		const timestamps = DAILY_COMMITS.map(([date, count]) => [`${date}T12:00:00Z`, count!]);
+		expect(planChart(analyzeTable(["Time", "Commits"], timestamps))?.kind).toBe("line");
+		const multiple = DAILY_COMMITS.map(([date, count], day) => [date!, count!, String(5 + (day % 7))]);
+		expect(planChart(analyzeTable(["Day", "Commits", "Sessions"], multiple))?.kind).toBe("line");
+	});
+});
+
+describe("chart header key", () => {
+	it("wraps an untitled chart's over-wide legend inside the viewport, telling clashing names apart", () => {
+		const table = analyzeTable(
+			NETWORK_HEADER.filter((_, column) => column !== 1),
+			NETWORK_ROWS.map(cells => cells.filter((_, column) => column !== 1)),
+		);
+		const spec = buildChart(table, { ...planChart(table)!, kind: "multiples", title: undefined })!;
+		const svg = renderChartSvg(spec);
+		const dots = [...svg.matchAll(/<circle cx="(-?[\d.]+)" cy="([\d.]+)" r="4"/g)].map(([, x]) => Number(x));
+		expect(dots).toHaveLength(6);
+		for (const x of dots) expect(x).toBeGreaterThanOrEqual(4);
+		const names = [...svg.matchAll(/<text [^>]*fill="var\(--muted\)"[^>]*>([^<]*)<\/text>/g)]
+			.map(([, content]) => content!)
+			.filter(content => content.includes(".internal"));
+		expect(names).toHaveLength(6);
+		expect(new Set(names).size).toBe(6);
+	});
+});
+
+describe("scorecard", () => {
+	it("keeps all measures and names their winners, without treating packet size as a goal", () => {
+		const table = analyzeTable(NETWORK_HEADER, NETWORK_ROWS);
+		const plan = planChart(table)!;
+		expect(plan.kind).toBe("scorecard");
+		const spec = buildChart(table, plan)!;
+		expect(spec.series.map(entry => entry.name)).toEqual(NETWORK_HEADER.slice(1));
+		expect(spec.series.map(entry => entry.best)).toEqual([undefined, 1, 1, 1, 0]);
+
+		const svg = renderChartSvg(spec);
+		const figures = labels(svg);
+		const dots = [...svg.matchAll(/<circle cx="([\d.]+)" cy="([\d.]+)" [^>]*fill="var\(--success\)"/g)];
+		const marked = dots.map(([, x, y]) =>
+			figures.find(
+				label => label.x > Number(x) && label.x - Number(x) < 10 && label.y >= Number(y) && label.y - Number(y) < 8,
+			),
+		);
+		expect(marked.map(label => label?.content)).toEqual(["4.7 ms", "0.51 ms", "1.2 ms", "848.8 Mbit/s"]);
+		expect(marked.every(label => label?.bold)).toBe(true);
+		expect(svg).toMatch(/fill="var\(--muted\)"[^>]*>[^<]*p50 ↓<\/text>/);
+		expect(svg).toMatch(/fill="var\(--muted\)"[^>]*>Throughput ↑<\/text>/);
+		const failures = [...svg.matchAll(/<text [^>]*fill="var\(--error\)"[^>]*>([^<]*)<\/text>/g)].map(
+			([, content]) => content,
+		);
+		expect(failures).toEqual(["timed out", "blocked by firewall"]);
+		expect(figures.filter(label => label.content === "32 MiB × 3")).toHaveLength(2);
+		expect([...svg.matchAll(/fill="var\(--muted\)"[^>]*>—<\/text>/g)]).toHaveLength(3);
+	});
+
+	it("fits grouped name endings and all bars within the viewport, scaling each measure independently", () => {
+		const table = analyzeTable(NETWORK_HEADER, NETWORK_ROWS);
+		const svg = renderChartSvg(buildChart(table, planChart(table)!)!);
+		const viewport = Number(/<svg[^>]* width="([\d.]+)"/.exec(svg)![1]);
+		const tracks = new Map<number, number>();
+		for (const [, x, width] of svg.matchAll(
+			/<rect x="([\d.]+)" y="[\d.]+" width="([\d.]+)" height="3"[^>]*fill="var\(--border\)"/g,
+		))
+			tracks.set(Number(x), Number(width));
+		expect(tracks.size).toBe(5);
+		const columns = [...tracks];
+		for (const [at, [x, width]] of columns.entries()) {
+			expect(x).toBeGreaterThan(0);
+			expect(x + width).toBeLessThan(columns[at + 1]?.[0] ?? viewport);
+		}
+		const names = labels(svg)
+			.filter(label => label.x < columns[0]![0])
+			.map(label => label.content);
+		expect(names.some(name => name.includes("18376)"))).toBe(true);
+		expect(names.some(name => name.includes("run 2)"))).toBe(true);
+		expect(names.filter(name => name.startsWith("xeon") && !name.includes(" "))).toEqual([
+			expect.stringMatching(/^xeon(?:\.internal|[.\w]*…[.\w]*nal)$/),
+		]);
+		const endpoints = names.filter(name => name.startsWith("udp:"));
+		expect(endpoints).toHaveLength(2);
+		expect(endpoints.every(name => name.endsWith(":18376"))).toBe(true);
+		expect(new Set(endpoints).size).toBe(2);
+		const fractions = new Map<number, number[]>();
+		for (const [, x, width] of svg.matchAll(
+			/<rect x="([\d.]+)" y="[\d.]+" width="([\d.]+)" height="3"[^>]*fill="var\(--accent\)"/g,
+		)) {
+			const at = Number(x);
+			const values = fractions.get(at) ?? [];
+			values.push(Number(width) / tracks.get(at)!);
+			fractions.set(at, values);
+		}
+		const cold = fractions.get(columns[1]![0])!;
+		const throughput = fractions.get(columns[4]![0])!;
+		expect(cold[1]).toBeGreaterThan(0.08); // 4.7 / 494.7 would be under 1% on a linear scale.
+		expect(throughput[3]).toBeCloseTo(31.2 / 848.8, 3);
+	});
+
+	it("uses small multiples for long comparisons and keeps the transposed metric-row chart", () => {
+		const long = analyzeTable(
+			["Implementation", "Latency", "Peak RAM", "Throughput"],
+			Array.from({ length: 13 }, (_, row) => [
+				`Backend ${row}`,
+				`${row + 1} ms`,
+				`${row + 10} MiB`,
+				`${row + 50} Mbit/s`,
+			]),
+		);
+		expect(planChart(long)?.kind).toBe("multiples");
+		const transposed = analyzeTable(
+			["Metric", "Build A", "Build B", "Build C"],
+			[
+				["Startup", "16 ms", "20 ms", "18 ms"],
+				["Disk space", "35 MiB", "42 MiB", "70 MiB"],
+				["Memory", "440 MiB", "294 MiB", "415 MiB"],
+				["Throughput", "220 Mbit/s", "222 Mbit/s", "260 Mbit/s"],
+			],
+		);
+		expect(planChart(transposed)).toMatchObject({ kind: "multiples", transpose: true });
+	});
+});
+
+describe("horizontal chart layout", () => {
+	it.each([
+		{
+			kind: "diverging",
+			table: analyzeTable(
+				["Request", "Change (%)"],
+				[
+					["Fill the distal ridge notch and restore occlusal contacts", "+42.1 / +38.2 / +42.3 / +19.5%"],
+					["Align the buccal contour with the adjoining tooth", "**+64.6 / +25.8 / +32.5 / +41.4%**"],
+					["Broaden the lateral contact without changing the ridge", "−0.8 / −7.3 / −2.6 / −18.0%"],
+					["Extend the margins", "+3.0 / +3.3 / −2.5 / +1.9%"],
+				],
+			),
+		},
+		{
+			kind: "change",
+			table: analyzeTable(
+				["Scenario", "cango without the engine", "cango with the engine"],
+				[
+					["New worktree, as committed", "22.1 s", "21.5 s"],
+					["New worktree, three CARGO_MANIFEST_DIR uses replaced (in the copies only)", "2.4 s", "**1.75 s**"],
+					["No-op rebuild", "0.17–0.25 s", "0.21–0.33 s"],
+				],
+			),
+		},
+	])("keeps the $kind plot wide enough for readable ticks beside long names", ({ kind, table }) => {
+		const plan = planChart(table)!;
+		expect(plan.kind).toBe(kind);
+		const svg = renderChartSvg(buildChart(table, plan)!);
+		const ticks = [
+			...svg.matchAll(/<text x="([\d.]+)"[^>]*font-size="11" text-anchor="middle"[^>]*>([-+−]?\d+%)<\/text>/g),
+		].map(([, x, label]) => {
+			// DejaVu Sans at 11px: digits ~7.0px, percent ~10.5px, plus/minus up to 9.3px.
+			const width = 7.04 * label!.replace(/\D/g, "").length + 10.56 + (/^[-+−]/.test(label!) ? 9.24 : 0);
+			return { x: Number(x), width, label };
+		});
+		expect(ticks.length).toBeGreaterThanOrEqual(3);
+		expect(ticks.some(tick => tick.label === "0%")).toBe(true);
+		expect(ticks.at(-1)!.x - ticks[0]!.x).toBeGreaterThanOrEqual(200);
+		for (const [at, tick] of ticks.entries()) {
+			const left = tick.x - tick.width / 2;
+			const right = tick.x + tick.width / 2;
+			expect(left).toBeGreaterThan(0);
+			expect(right).toBeLessThan(720);
+			if (at > 0) expect(left).toBeGreaterThan(ticks[at - 1]!.x + ticks[at - 1]!.width / 2 + 3);
+		}
+	});
+
+	it("keeps both series' written triplets inside the viewport", () => {
+		const table = analyzeTable(
+			["Cluster", "1 socket, reads/s", "4 sockets, reads/s"],
+			[
+				["8 processes", "421k / 419k / 419k", "392k / 397k / 393k"],
+				["1 process", "174k / 172k / 170k", "165k / 159k / 165k"],
+			],
+		);
+		const plan = planChart(table)!;
+		expect(plan.kind).toBe("paired");
+		const svg = renderChartSvg(buildChart(table, plan)!);
+		const figures = [
+			...svg.matchAll(
+				/<text x="([\d.]+)"[^>]*>(<tspan [^>]+>[^<]+<\/tspan> · <tspan [^>]+>[^<]+<\/tspan>)<\/text>/g,
+			),
+		];
+		expect(figures).toHaveLength(2);
+		for (const [, at, runs] of figures) {
+			const content = runs!.replace(/<[^>]*>/g, "");
+			expect(content).toMatch(/^\d+k \/ \d+k \/ \d+k · \d+k \/ \d+k \/ \d+k$/);
+			// DejaVu Sans: each `...k` ~27.4px, ` / ` ~10.7px and ` · ` ~10.6px.
+			expect(Number(at) + 6 * 27.4 + 4 * 10.7 + 10.6).toBeLessThan(720);
+		}
+	});
+});
+
+describe("treemap", () => {
+	const disk = [
+		["target/", "18.2 GB"],
+		["Docker images", "12.7 GB"],
+		["models", "9.4 GB"],
+		["node_modules", "6.1 GB"],
+		["bun cache", "4.3 GB"],
+		["DerivedData", "3.9 GB"],
+		["rest", "2.4 GB"],
+	];
+
+	it("headlines the largest part's share, writing the total in the table's units", () => {
+		const table = analyzeTable(["Location", "Size"], disk);
+		const plan = planChart(table)!;
+		const takeaway = "target/ holds 32% of 57.0 GB";
+		expect(tableTakeaways(table, plan)[0]?.text).toBe(takeaway);
+		expect(plan.title).toBe(takeaway);
+	});
+
+	it.each([false, true])("gives disk usage proportional, labelled tiles (total row: %s)", total => {
+		const rows = total ? [...disk, ["Total", "57 GB"]] : disk;
+		const table = analyzeTable(["Location", "Size"], rows);
+		const plan = planChart(table)!;
+		expect(plan.kind).toBe("treemap");
+		const svg = renderChartSvg(buildChart(table, plan)!);
+		const tiles = [
+			...svg.matchAll(
+				/<rect x="([\d.]+)" y="([\d.]+)" width="([\d.]+)" height="([\d.]+)"[^>]* fill="var\(--(c\d|border)\)"/g,
+			),
+		].map(([, x, y, w, h, color]) => ({ x: Number(x), y: Number(y), w: Number(w), h: Number(h), color }));
+		expect(tiles).toHaveLength(disk.length);
+		const area = tiles.reduce((sum, tile) => sum + tile.w * tile.h, 0);
+		const ink = [...svg.matchAll(/<text x="([\d.]+)" y="([\d.]+)" fill="var\(--fg\)"([^>]*)>([^<]*)<\/text>/g)];
+		expect(svg).toContain("18.2 GB · 32%");
+		for (const [at, [name, figure]] of disk.entries()) {
+			const tile = tiles[at]!;
+			expect((tile.w * tile.h) / area).toBeCloseTo(Number.parseFloat(figure!) / 57, 3);
+			expect(tile.color).toBe(name === "rest" ? "border" : `c${at + 1}`);
+			for (const content of [name, figure]) {
+				const label = ink.find(([, , , , shown]) => shown === content || shown?.startsWith(`${content} · `))!;
+				expect(label).toBeDefined();
+				const [, x, y, attrs, shown] = label;
+				const cx = Number(x);
+				const baseline = Number(y);
+				const size = Number(/font-size="(\d+)"/.exec(attrs!)?.[1] ?? 13);
+				// Conservative DejaVu Sans advances for these short ASCII labels.
+				const width = shown!.length * (content === name ? 0.75 : 0.64) * size;
+				const left = attrs!.includes('text-anchor="middle"') ? cx - width / 2 : cx;
+				expect(left).toBeGreaterThan(tile.x);
+				expect(left + width).toBeLessThan(tile.x + tile.w);
+				expect(baseline - size).toBeGreaterThan(tile.y);
+				expect(baseline + size / 3).toBeLessThan(tile.y + tile.h);
+			}
+		}
+		if (total) expect(svg).toContain("Total: 57 GB");
+	});
+
+	it("keeps distinguishing path leaves on narrow tiles", () => {
+		const table = analyzeTable(
+			["Location", "Size"],
+			[
+				["~/.omp/agent/sessions", "64 GB"],
+				["OrbStack data", "44 GB"],
+				["~/.cey/db/blob", "31 GB"],
+				["~/.cache/dandy/vcpkg", "20 GB"],
+				["~/.omp/agent/cache", "18 GB"],
+				["~/.omp/agent/idbs", "14 GB"],
+				["~/Library/Caches/bazel", "9 GB"],
+				["~/Library/Developer/CoreSimulator", "9 GB"],
+				["~/.cache/dandy/build-sim", "7 GB"],
+				["Total", "216 GB"],
+			],
+		);
+		const plan = planChart(table)!;
+		expect(plan.kind).toBe("treemap");
+		const svg = renderChartSvg(buildChart(table, plan)!);
+		const names = [...svg.matchAll(/<text x="([\d.]+)"[^>]*text-anchor="middle" font-weight="600">([^<]+)<\/text>/g)];
+		const bazel = names.find(([, , label]) => label === "bazel");
+		const simulator = names.find(([, , label]) => label!.startsWith("CoreSim"));
+		expect(bazel).toBeDefined();
+		expect(simulator).toBeDefined();
+		expect(bazel![1]).not.toBe(simulator![1]);
+	});
+
+	it("keeps a small share bar but gives many written shares a treemap", () => {
+		const small = analyzeTable(
+			["Status", "Count"],
+			[
+				["Ported", "248"],
+				["Redesigned", "125"],
+				["Missing", "786"],
+			],
+		);
+		expect(planChart(small)?.kind).toBe("share");
+
+		const written = analyzeTable(
+			["Component", "Share"],
+			disk.map(([name], at) => [name!, `${[32, 22, 16, 11, 8, 7, 4][at]}%`]),
+		);
+		const plan = planChart(written)!;
+		expect(plan.kind).toBe("treemap");
+		expect(renderChartSvg(buildChart(written, plan)!)).not.toContain("32% · 32%");
+	});
+
+	it("does not turn a list of independent unit prices or a mismatched total into shares", () => {
+		const prices = analyzeTable(
+			["Service", "Price per job"],
+			disk.map(([name], at) => [name!, `$${at + 1}`]),
+		);
+		const subtotal = analyzeTable(["Location", "Size"], [...disk, ["Total", "80 GB"]]);
+		expect(planChart(prices)?.kind).toBe("bar");
+		expect(planChart(subtotal)?.kind).toBe("bar");
+	});
+});
+
+describe("tradeoff chart", () => {
+	it("places every route and its measurements clear of nearby points and other labels", () => {
+		const table = analyzeTable(
+			["Path", "RTT", "Throughput"],
+			[
+				["xeon · v3 direct", "2.3 ms", "848.8 Mbit/s"],
+				["xeon · raw udp", "1.2 ms", "840.6 Mbit/s"],
+				["can · v3 direct", "63.9 ms", "32.5 Mbit/s"],
+				["can · v3 run 2", "60.4 ms", "31.2 Mbit/s"],
+				["can · forced relay", "73.1 ms", "102.5 Mbit/s"],
+				["can · raw udp", "timed out", "blocked by firewall"],
+			],
+		);
+		const plan = planChart(table)!;
+		expect(plan.kind).toBe("scatter");
+		const svg = renderChartSvg(buildChart(table, plan)!);
+		expect(svg).toContain(">RTT (log)</text>");
+		expect(svg).toContain(">Throughput (Mbit/s, log)</text>");
+		for (const tick of ["1ms", "10ms", "100ms", "10", "100", "1k"]) expect(svg).toContain(`>${tick}</text>`);
+		expect(svg).toMatch(/<text [^>]+fill="var\(--muted\)"[^>]*>better<\/text>/);
+
+		const [, offset, plot] = [...svg.matchAll(/<g transform="translate\(0 ([\d.]+)\)">(.+?)<\/g>/g)].at(-1)!;
+		const marks = [...plot!.matchAll(/<circle cx="([\d.]+)" cy="([\d.]+)" r="([\d.]+)" fill="var\(--(c\d)\)"/g)].map(
+			([, x, y, radius, color]) => ({ x: Number(x), y: Number(y), radius: Number(radius), color }),
+		);
+		expect(marks).toHaveLength(5);
+		expect(new Set(marks.map(mark => mark.color)).size).toBe(2);
+		const leaders = [...plot!.matchAll(/<line x1="([\d.]+)" y1="([\d.]+)"[^>]+stroke="var\(--muted\)"/g)];
+		expect(leaders.some(([, x, y]) => marks.some(mark => mark.x === Number(x) && mark.y === Number(y)))).toBe(true);
+
+		// DejaVu Sans advances at the chart's 11px label size.
+		const widths = new Map([
+			["xeon · v3 direct", 86.9],
+			["xeon · raw udp", 83],
+			["can · v3 direct", 79.6],
+			["can · v3 run 2", 78],
+			["can · forced relay", 96.6],
+			["2.3 ms · 848.8 Mbit/s", 120.1],
+			["1.2 ms · 840.6 Mbit/s", 120.1],
+			["63.9 ms · 32.5 Mbit/s", 120.1],
+			["60.4 ms · 31.2 Mbit/s", 120.1],
+			["73.1 ms · 102.5 Mbit/s", 127.1],
+		]);
+		const boxes = [...plot!.matchAll(/<text x="([\d.]+)" y="([\d.]+)"[^>]*>([^<]+)<\/text>/g)].flatMap(
+			([, x, y, content]) => {
+				const width = widths.get(content!);
+				return width === undefined
+					? []
+					: [{ left: Number(x), top: Number(y) - 9, right: Number(x) + width, bottom: Number(y) + 3 }];
+			},
+		);
+		expect(boxes).toHaveLength(widths.size);
+		const [, width, height] = /viewBox="0 0 (\d+) (\d+)"/.exec(svg)!;
+		const plotTop = Number(offset);
+		for (const [at, box] of boxes.entries()) {
+			expect(box.left).toBeGreaterThanOrEqual(0);
+			expect(box.right).toBeLessThanOrEqual(Number(width));
+			expect(plotTop + box.top).toBeGreaterThanOrEqual(0);
+			expect(plotTop + box.bottom).toBeLessThanOrEqual(Number(height));
+			for (const other of boxes.slice(at + 1)) {
+				expect(
+					box.left < other.right && other.left < box.right && box.top < other.bottom && other.top < box.bottom,
+				).toBe(false);
+			}
+			for (const mark of marks) {
+				const x = Math.max(box.left, Math.min(box.right, mark.x));
+				const y = Math.max(box.top, Math.min(box.bottom, mark.y));
+				expect(Math.hypot(x - mark.x, y - mark.y)).toBeGreaterThanOrEqual(mark.radius);
+			}
+		}
+
+		const note =
+			/<text x="[\d.]+" y="([\d.]+)"[^>]+fill="var\(--error\)"[^>]*>can · raw udp: timed out · blocked by firewall<\/text>/.exec(
+				svg,
+			);
+		const xTitle = /<text x="[\d.]+" y="([\d.]+)"[^>]*>RTT \(log\)<\/text>/.exec(svg);
+		expect(Number(note?.[1])).toBeGreaterThan(Number(xTitle?.[1]));
+	});
+
+	it("plots the cost on x even when it follows the outcome, and keeps zero on a linear y axis", () => {
+		const table = analyzeTable(
+			["Model", "Pass rate", "Cost"],
+			[
+				["Nano", "0%", "$0.04"],
+				["Balanced", "15%", "$0.40"],
+				["Thorough", "99%", "$1.71"],
+			],
+		);
+		const plan = planChart(table)!;
+		expect(plan.kind).toBe("scatter");
+		const svg = renderChartSvg(buildChart(table, plan)!);
+		expect(svg).toContain(">Cost (log)</text>");
+		expect(svg).toContain(">Pass rate</text>");
+		expect(svg).toContain(">0%</text>");
+		expect(svg).toContain(">better</text>");
+	});
+
+	it("keeps other units off the throughput axis and names their rows under the plot", () => {
+		const table = analyzeTable(
+			["Kernel", "Latency", "Throughput"],
+			[
+				["Single sequence", "5 ms", "404 TF/s"],
+				["Long batch", "11 ms", "398 TF/s"],
+				["Short batch", "1.5 ms", "378 TF/s"],
+				["Cache write", "0.14 ms", "0.95 TB/s"],
+			],
+		);
+		const plan = planChart(table)!;
+		expect(plan.kind).toBe("scatter");
+		const spec = buildChart(table, plan)!;
+		expect(spec.series[0]?.points.map(point => point?.text ?? null)).toEqual([
+			"404 TF/s",
+			"398 TF/s",
+			"378 TF/s",
+			null,
+		]);
+		const svg = renderChartSvg(spec);
+		expect(svg).toContain("Cache write");
+		expect(svg).toContain("0.95 TB/s");
+	});
+
+	it("still compares measures in the same dimension on a shared axis", () => {
+		const table = analyzeTable(
+			["Engine", "Latency", "Build time"],
+			[
+				["JIT", "44 ms", "71 ms"],
+				["AOT", "18 ms", "115 ms"],
+				["Wasm", "23 ms", "81 ms"],
+			],
+		);
+		expect(planChart(table)?.kind).toBe("grouped");
+	});
+});
+
+describe("Sankey charts", () => {
+	it("draws correctly sized verdict flows with readable totals on both sides", () => {
+		const table = analyzeTable(
+			["参考变化", "对数"],
+			ROWS.map(row => row.slice(0, 2)),
+		);
+		const plan = planChart(table);
+		expect(plan?.kind).toBe("sankey");
+		expect(plan?.title).toBe("357 of 447 stayed insufficient");
+		const svg = renderChartSvg(buildChart(table, plan!)!);
+		const [, width, height] = /viewBox="0 0 (\d+) (\d+)"/.exec(svg)!;
+		const [, plotTop] = [...svg.matchAll(/<g transform="translate\(0 ([\d.]+)\)">/g)].at(-1)!;
+		const nodes = [
+			...svg.matchAll(
+				/<text x="([\d.]+)" y="([\d.]+)" fill="var\(--fg\)"( text-anchor="end")?>([^<]+)<tspan font-weight="600">(\d+)<\/tspan><\/text>/g,
+			),
+		].map(([, x, y, left, name, total]) => ({
+			x: Number(x),
+			y: Number(y) + Number(plotTop),
+			left: Boolean(left),
+			name: name!.trim(),
+			total: Number(total),
+		}));
+		const extent = { supported: 86, contradicted: 105, insufficient: 100 };
+		for (const left of [true, false]) {
+			const side = nodes.filter(node => node.left === left).sort((a, b) => a.y - b.y);
+			expect(side.map(node => [node.name, node.total])).toEqual(
+				left
+					? [
+							["supported", 45],
+							["contradicted", 45],
+							["insufficient", 357],
+						]
+					: [
+							["supported", 9],
+							["contradicted", 9],
+							["insufficient", 429],
+						],
+			);
+			for (const [at, node] of side.entries()) {
+				const room =
+					node.name === "supported"
+						? extent.supported
+						: node.name === "contradicted"
+							? extent.contradicted
+							: extent.insufficient;
+				expect(left ? node.x - room : node.x + room).toBeWithin(0, Number(width));
+				expect(node.y).toBeWithin(12, Number(height) - 4);
+				if (at > 0) expect(node.y - side[at - 1]!.y).toBeGreaterThan(13);
+			}
+		}
+
+		const ribbons = [
+			...svg.matchAll(
+				/<path d="M[\d.]+ [\d.]+ C[^"]+? ([\d.]+) L[\d.]+ ([\d.]+) C[^"]+" fill="var\(--(success|error|muted)\)"[^>]*><title>[^<]+: (\d+)<\/title><\/path>/g,
+			),
+		];
+		expect(ribbons.map(([, , , tone, count]) => [tone, Number(count)])).toEqual([
+			["success", 45],
+			["error", 9],
+			["error", 9],
+			["error", 27],
+			["muted", 357],
+		]);
+		const [, largestTop, largestBottom] = ribbons.at(-1)!;
+		const heightPerUnit = (Number(largestBottom) - Number(largestTop)) / 357;
+		for (const [, top, bottom, , count] of ribbons.slice(0, -1))
+			expect(Math.abs(Number(bottom) - Number(top) - Number(count) * heightPerUnit)).toBeLessThan(0.15);
+		expect(
+			[...svg.matchAll(/font-size="11" text-anchor="end">(\d+)<\/text>/g)].map(([, count]) => Number(count)),
+		).toEqual([45, 27, 357]);
+	});
+
+	it("combines repeated From/To routes and uses the first non-negative amount", () => {
+		const table = analyzeTable(
+			["From", "To", "Delta", "Jobs", "Retries"],
+			[
+				["Queued", "Running", "-2", "6", "5"],
+				["Queued", "Running", "1", "4", "2"],
+				["Running", "Finished", "0", "7", "4"],
+				["Running", "Failed", "1", "2", "1"],
+			],
+		);
+		const plan = planChart(table);
+		expect(plan?.kind).toBe("sankey");
+		const svg = renderChartSvg(buildChart(table, plan!)!);
+		expect([...svg.matchAll(/<path [^>]+><title>([^<]+)<\/title><\/path>/g)].map(([, route]) => route)).toEqual([
+			"Queued → Running: 10",
+			"Running → Finished: 7",
+			"Running → Failed: 2",
+		]);
+		expect(svg).toContain("ribbon width = Jobs");
+	});
+});
+
 describe("chart label column", () => {
+	it("uses the empty side of a diverging plot while keeping the negative row clear of its figure", () => {
+		const positive = "P".repeat(40);
+		const negative = "V".repeat(86);
+		const table = analyzeTable(
+			["Request", "Change (%)"],
+			[
+				[positive, "+64.6%"],
+				["Fill the ridge", "+42.1%"],
+				["Extend the margins", "+3.0%"],
+				[negative, "−18.0%"],
+			],
+		);
+		const plan = planChart(table)!;
+		expect(plan.kind).toBe("diverging");
+		const svg = renderChartSvg(buildChart(table, plan)!);
+		const names = labels(svg);
+		const whole = names.find(label => label.content === positive)!;
+		const shortened = names.find(label => /^V+…$/.test(label.content))!;
+		const zero = Number(/<line x1="([\d.]+)"[^>]*stroke="var\(--fg\)" stroke-width="1\.25"/.exec(svg)![1]);
+		const figureX = Number(/<text x="([\d.]+)"[^>]*text-anchor="end"[^>]*>−18\.0%<\/text>/.exec(svg)![1]);
+		// DejaVu Sans at 13px: P advances 0.603em, V 0.684em, and the ellipsis 1em.
+		expect(whole.x + positive.length * 0.603 * 13 + 10).toBeLessThan(zero);
+		const end = shortened.x + ((shortened.content.length - 1) * 0.684 + 1) * 13;
+		// DejaVu Sans at 11px: −18.0% is 44.2px wide.
+		expect(end + 10).toBeLessThan(figureX - 44.2);
+	});
+
+	it("fits a long name before the start of its bar rather than letting it cross the bar", () => {
+		const name = "V".repeat(86);
+		const table = analyzeTable(
+			["Request", "Count"],
+			[
+				[name, "87"],
+				["Fill the ridge", "42"],
+				["Extend the margins", "3"],
+			],
+		);
+		const plan = planChart(table)!;
+		expect(plan.kind).toBe("bar");
+		const svg = renderChartSvg(buildChart(table, plan)!);
+		const shortened = labels(svg).find(label => /^V+…$/.test(label.content))!;
+		const firstBar = Number(/<rect x="([\d.]+)"[^>]*fill="var\(--c1\)"/.exec(svg)![1]);
+		const end = shortened.x + ((shortened.content.length - 1) * 0.684 + 1) * 13;
+		expect(end + 10).toBeLessThan(firstBar);
+	});
+
 	// Issue #16623: names sized for a narrow UI sans ran into the bars, and a bold group name into its members,
 	// where the chart falls back to DejaVu Sans (Linux).
 	for (const [kind, columns] of [
@@ -59,12 +783,24 @@ describe("chart label column", () => {
 				header,
 				ROWS.map(row => row.slice(0, columns)),
 			);
-			const svg = renderChartSvg(buildChart(table, planChart(table)!)!);
-			expect(
-				labels(svg)
-					.map(label => label.content)
-					.sort(),
-			).toEqual([...Object.keys(DEJAVU_WIDTH), ...Object.keys(DEJAVU_BOLD_WIDTH)].sort());
+			const spec = buildChart(table, {
+				kind,
+				label: table.label?.index,
+				...guessNaming(table, table.label),
+				series: table.measures.map(column => column.index),
+				transpose: false,
+			});
+			const svg = renderChartSvg(spec!);
+			const names = labels(svg);
+			const complete = [
+				"contradicted",
+				"supported → insufficient",
+				"insufficient → insufficient",
+				"→ insufficient",
+				"→ supported",
+				"→ contradicted",
+			];
+			expect(names.flatMap(label => label.content.split(" ")).sort()).toEqual(complete.join(" ").split(" ").sort());
 			expectClear(svg, label => (label.bold ? DEJAVU_BOLD_WIDTH : DEJAVU_WIDTH)[label.content]!);
 		});
 	}
@@ -76,14 +812,22 @@ describe("chart label column", () => {
 			["Name", "Score"],
 			[
 				[`**${name}**`, "**27**"],
-				["alpha", "9"],
+				["W".repeat(26), "9"],
 				["beta", "12"],
 				["gamma", "4"],
 			],
 		);
 		const svg = renderChartSvg(buildChart(table, planChart(table)!)!);
 		expect(labels(svg).find(label => label.content === name)?.bold).toBe(true);
-		expectClear(svg, label => (label.content === name ? 28 * 0.733 * 13 : 0));
+		expectClear(svg, label => {
+			if (label.content === name) return 28 * 0.733 * 13;
+			if (/^W+…?$/.test(label.content))
+				return (
+					(label.content.endsWith("…") ? (label.content.length - 1) * 0.989 + 1 : label.content.length * 0.989) *
+					13
+				);
+			return 0;
+		});
 	});
 
 	it("keeps every grouped bar visible when bold group and member names would exceed the viewport", () => {

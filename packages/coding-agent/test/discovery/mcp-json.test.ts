@@ -22,7 +22,7 @@ describe("MCP config discovery", () => {
 	let tmp: TempDir;
 
 	beforeEach(() => {
-		tmp = TempDir.createSync("@omp-mcp-json-");
+		tmp = TempDir.createSync("omp-mcp-json-");
 		for (const key in ENV) {
 			original[key] = process.env[key];
 			process.env[key] = ENV[key];

@@ -40,7 +40,7 @@ describe("print mode builtin exit codes", () => {
 		{ label: "merged stdin/@file reauth", options: { initialMessage: reauth }, expected: [reauth], code: 0 },
 	];
 	test.each(dispatches)("respects the dispatch boundary for $label", async ({ options, expected, code }) => {
-		using dir = TempDir.createSync("@omp-print-builtin-");
+		using dir = TempDir.createSync("omp-print-builtin-");
 		const stderr: string[] = [];
 		vi.spyOn(process.stderr, "write").mockImplementation(chunk => {
 			stderr.push(String(chunk));
@@ -54,7 +54,7 @@ describe("print mode builtin exit codes", () => {
 	});
 
 	test("prints the answer of a builtin-started turn (/retry)", async () => {
-		using dir = TempDir.createSync("@omp-print-retry-");
+		using dir = TempDir.createSync("omp-print-retry-");
 		const stdout: string[] = [];
 		vi.spyOn(process.stdout, "write").mockImplementation((chunk, callback) => {
 			stdout.push(String(chunk));
