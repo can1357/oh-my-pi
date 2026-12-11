@@ -207,8 +207,10 @@ function authorizationBearer(headers: Record<string, string> | undefined): strin
 }
 
 /**
- * Credential-scoped lane name: one plan slot per credential, across profiles
- * and processes. The credential is the effective outbound bearer: the merged
+ * Credential-scoped lane name: one plan slot per credential across the
+ * processes that share a slot broker (one config root through the daemon;
+ * separate roots, machines, or scripts do not meet). The credential is the
+ * effective outbound bearer: the merged
  * `Authorization` header (model headers, then options `headers` and
  * `extraHeaders`, later winning as on the wire) over the API key.
  */
@@ -222,9 +224,7 @@ function providerSlotScope(
 		authorizationBearer(mergeHeaders(model.headers, options?.headers, options?.extraHeaders)) ??
 		(typeof apiKey === "string" && apiKey ? apiKey : undefined) ??
 		getEnvApiKey(provider);
-	const fingerprint = credential
-		? crypto.createHash("sha256").update(credential).digest("base64url").slice(0, 22)
-		: "anonymous";
+	const fingerprint = credential ? Bun.SHA256.hash(credential, "base64url").slice(0, 22) : "anonymous";
 	return `shared:${provider}:${fingerprint}`;
 }
 

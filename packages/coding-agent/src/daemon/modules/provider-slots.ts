@@ -38,7 +38,6 @@ import { lineReader } from "../../irc/mesh-protocol";
 import { daemonClient, openTunnel } from "../client";
 import type { DaemonModule, ModuleTunnel, ModuleUnit } from "../module";
 import { type DaemonClient, type DaemonTunnel, GLOBAL_SCOPE, type UnitPolicy } from "../protocol";
-import { describeStartFailure, readStartFailure } from "../start-failure";
 
 /** Unit kind and `caps` key. */
 export const PROVIDER_SLOTS_KIND = "provider-slots";
@@ -335,18 +334,10 @@ export class DaemonProviderSlots implements ProviderSlotBroker {
 		return attaching;
 	}
 
-	async #open(): Promise<SlotsLink> {
+	async #open(): Promise<SlotsLink | undefined> {
 		const daemon = await this.#connect();
-		if (!daemon) {
-			const failure = await readStartFailure().catch(() => undefined);
-			throw new Error(failure ? describeStartFailure(failure) : "omp daemon not reachable");
-		}
 		// A daemon of another build may not serve this module or this protocol.
-		const caps = daemon.welcome.caps[PROVIDER_SLOTS_KIND];
-		if (caps !== PROVIDER_SLOTS_VERSION)
-			throw new Error(
-				`omp daemon serves provider-slots protocol ${caps ?? "none"}, this build needs v${PROVIDER_SLOTS_VERSION}`,
-			);
+		if (daemon?.welcome.caps[PROVIDER_SLOTS_KIND] !== PROVIDER_SLOTS_VERSION) return undefined;
 		const { tunnel, lease } = await openTunnel(
 			daemon,
 			{ kind: PROVIDER_SLOTS_KIND, scope: GLOBAL_SCOPE, key: this.#key() },
