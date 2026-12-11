@@ -86,7 +86,7 @@ test("compact automatic thinking distinguishes pending, low and high in the mode
 			const bar = preview(undefined);
 			for (const level of [undefined, "low", "high"]) {
 				facts.set({ ...facts(), autoResolvedLevel: level });
-				const effort = level ? symbols.symbol(`thinking.${level}`).split(" ")[0] : "";
+				const effort = level ? ` ${symbols.symbol(`thinking.${level}`).split(" ")[0]}` : "";
 				expect(Bun.stripANSI(paintNode(env, bar, 40).rows[0] ?? "").trim()).toBe(`${auto}${effort} Opus`);
 			}
 		} finally {
