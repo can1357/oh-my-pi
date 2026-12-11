@@ -4,6 +4,7 @@ import * as Module from "node:module";
 import * as path from "node:path";
 import { withFileLock } from "./file-lock";
 import { isEexist, isEnoent } from "./fs-error";
+import * as postmortem from "./postmortem";
 import * as ptree from "./ptree";
 import { isRecord } from "./type-guards";
 
@@ -434,18 +435,37 @@ export async function runAsBun(
 	args: readonly string[],
 	options: { readonly cwd?: string; readonly env?: Record<string, string>; readonly timeoutMs?: number } = {},
 ): Promise<BunRunResult> {
+	// The child leads its own process group (`detached`) so a timeout can end its whole tree, which
+	// also keeps a terminal's Ctrl-C from reaching it: our exit must end that tree itself, or it keeps
+	// installing beside the next attempt.
+	const abort = new AbortController();
 	// `process.execPath` is plain bun in source/bundle mode and the compiled
 	// binary otherwise; BUN_BE_BUN makes the compiled binary act as bun.
-	const result = await ptree.exec([process.execPath, ...args], {
+	const run = ptree.exec([process.execPath, ...args], {
 		cwd: options.cwd,
 		env: { ...Bun.env, BUN_BE_BUN: "1", ...options.env },
 		timeout: options.timeoutMs,
+		signal: abort.signal,
 		detached: true,
 		subreaper: true,
 		allowNonZero: true,
 		allowAbort: true,
 		stderr: "full",
 	});
+	const unregister = postmortem.register(
+		"runtime-install-bun",
+		async () => {
+			abort.abort();
+			await run;
+		},
+		{ exitOnly: true },
+	);
+	let result: ptree.ExecResult;
+	try {
+		result = await run;
+	} finally {
+		unregister();
+	}
 	const timedOut = result.exitError instanceof ptree.TimeoutError;
 	const exitCode = result.exitCode ?? -1;
 	const output = !timedOut && exitCode === 0 ? "" : `${result.stdout}\n${result.stderr}`.trim();

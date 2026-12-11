@@ -250,6 +250,32 @@ test("terminates descendant processes before returning on timeout", async () => 
 	expect(() => process.kill(childPid, 0)).toThrow();
 });
 
+test("terminates a running install's tree when the process quits", async () => {
+	const cwd = await tempDir();
+	const pidFile = path.join(cwd, "child.pid");
+	const script = [
+		'const fs = require("node:fs");',
+		'const child = Bun.spawn([process.execPath, "-e", "setInterval(() => {}, 1000)"], { stdout: "inherit", stderr: "inherit" });',
+		`fs.writeFileSync(${JSON.stringify(pidFile)}, String(child.pid));`,
+		"setInterval(() => {}, 1000);",
+	].join("\n");
+	// The host starts the run, then quits mid-run the way Ctrl-C does once the detached child cannot see it.
+	const host = [
+		`import * as postmortem from ${JSON.stringify(path.join(import.meta.dir, "../src/postmortem"))};`,
+		`import { runAsBun } from ${JSON.stringify(path.join(import.meta.dir, "../src/runtime-install"))};`,
+		`void runAsBun(["-e", ${JSON.stringify(script)}], { cwd: ${JSON.stringify(cwd)} });`,
+		`while (!(await Bun.file(${JSON.stringify(pidFile)}).exists())) await Bun.sleep(5);`,
+		"await postmortem.quit(0);",
+	].join("\n");
+	const hostFile = path.join(cwd, "host.ts");
+	await Bun.write(hostFile, host);
+	const child = Bun.spawn([process.execPath, hostFile], { stdout: "ignore", stderr: "pipe" });
+	await waitForReadyFile(pidFile, child);
+	expect(await child.exited).toBe(0);
+	const childPid = Number(await Bun.file(pidFile).text());
+	expect(() => process.kill(childPid, 0)).toThrow();
+});
+
 // #10120: process crashes and legacy mkdir locks must not wedge later installs.
 describe("ensureRuntimeInstalled install lock", () => {
 	const probe = "omp-runtime-fixture";
