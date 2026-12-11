@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- New `lsp.minTimeout` setting floors every `lsp` call budget — the agent's per-call `timeout` cannot go below it — and `lsp` timeout errors now name the budget's source ([#19528](https://github.com/can1357/oh-my-pi/issues/19528), [#19568](https://github.com/can1357/oh-my-pi/pull/19568) by [@thekitaev](https://github.com/thekitaev))
+
 ## [19.5.0] - 2026-12-11
 
 ### Breaking Changes
