@@ -101,7 +101,7 @@ Existing eval → reuse its cases, grader, and runner; add only a thin adapter t
    If it exceeds the smallest gain the user would act on, raise reps or cases before approving.
 3. `r.approve("plan", question=…, preview=<will change / won't touch table, goal, cases × reps × model, measured pilot wall-clock scaled to the full set, stop rule>)`.
    This is the last stop.
-4. `r.check("baseline")` → run its `command` with `bash` async → on completion `r.gate("baseline")`. Heed warnings:
+4. `r.check("baseline")` → run its `command` directly in `bash`; if it returns a job ID, `wait` for completion → `r.gate("baseline")`. Heed warnings:
    - near-ceiling baseline → switch the goal to cost/latency
    - train/test mismatch → report it
    - infra errors → fix the runner first.

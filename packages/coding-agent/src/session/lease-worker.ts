@@ -1,0 +1,116 @@
+import { parentPort } from "node:worker_threads";
+import { consumeWorkerInbox } from "@oh-my-pi/pi-utils/worker-host";
+import { DaemonRejectedError, probeDaemon } from "../daemon/client";
+import { DAEMON_DIR_ENV, DAEMON_TCP_ENV, type DaemonClient, type DaemonTunnel } from "../daemon/protocol";
+import { JsonLineDecoder } from "../mcp/host/contract";
+import type { LeaseReply, LeaseRequest, LeaseWorkerEvent, LeaseWorkerInput } from "./lease-client";
+import { type MoveControl, SESSION_LEASES_CAPABILITY, SESSION_LEASES_KIND } from "./move-control";
+
+if (!parentPort) throw new Error("Session lease worker requires a parent port");
+const host = parentPort;
+let replies: MessagePort;
+let state: Int32Array;
+let daemon: DaemonClient | undefined;
+let listener: DaemonTunnel | undefined;
+let lost = false;
+let nextProbeAt = 0;
+
+// A dead control channel invalidates *all* claims from this connection. The
+// host tests the shared flag before each managed append, even mid-event-loop.
+function disconnect(error: unknown): void {
+	if (lost) return;
+	lost = true;
+	Atomics.store(state, 1, 1);
+	listener?.close();
+	daemon?.close();
+	host.postMessage({
+		type: "lost",
+		error: error instanceof Error ? error.message : String(error),
+	} satisfies LeaseWorkerEvent);
+}
+
+async function call(request: LeaseRequest): Promise<boolean | boolean[] | null | undefined> {
+	if (lost) throw new Error("Session lease daemon connection was lost");
+	if (!daemon) {
+		if (performance.now() < nextProbeAt) return null;
+		daemon = await probeDaemon({
+			strict: true,
+			capability: SESSION_LEASES_CAPABILITY,
+			onHandoff: waitMs => Atomics.store(state, 2, waitMs),
+		});
+		if (!daemon) {
+			// A legacy daemon can stay up for hours; don't handshake on every append.
+			nextProbeAt = performance.now() + 1_000;
+			return null;
+		}
+	}
+	if (request.method === "claim" && !listener) {
+		const channel = await daemon.call<string>(SESSION_LEASES_KIND, "listen", {});
+		const { unit } = await daemon.open({ kind: SESSION_LEASES_KIND, scope: { kind: "global" }, key: "room" });
+		listener = await daemon.attach(unit.id, channel);
+		const decoder = new JsonLineDecoder();
+		listener.start(chunk => {
+			try {
+				for (const line of decoder.push(chunk)) {
+					const { id, control } = JSON.parse(line) as { id: string; control: MoveControl };
+					host.postMessage({ type: "control", id, control } satisfies LeaseWorkerEvent);
+				}
+			} catch (error) {
+				disconnect(error);
+			}
+		}, disconnect);
+	}
+	const result = await daemon.call<unknown>(SESSION_LEASES_KIND, request.method, request.params);
+	if (request.method === "release" || request.method === "updateOwner") return undefined;
+	if (request.method === "claim" && typeof result === "boolean") return result;
+	if (
+		request.method === "probe" &&
+		Array.isArray(result) &&
+		result.length === request.params.ids.length &&
+		result.every(v => typeof v === "boolean")
+	)
+		return result;
+	throw new Error(`Invalid daemon session lease ${request.method} reply`);
+}
+
+async function request(message: LeaseRequest): Promise<void> {
+	let reply: LeaseReply;
+	try {
+		reply = { result: await call(message) };
+	} catch (error) {
+		reply = { error: error instanceof Error ? error.message : String(error) };
+		// A refused claim/probe grants nothing; a transport failure can leave
+		// an unanswered claim live until the connection is closed.
+		if (!(error instanceof DaemonRejectedError) || message.method === "release") disconnect(error);
+	}
+	replies.postMessage(reply);
+	Atomics.add(state, 0, 1);
+	Atomics.notify(state, 0);
+}
+
+function receive(data: unknown): void {
+	const message = data as LeaseWorkerInput;
+	switch (message.type) {
+		case "init":
+			replies = message.replies;
+			state = message.state;
+			process.env[DAEMON_DIR_ENV] = message.dir;
+			if (message.tcp) process.env[DAEMON_TCP_ENV] = message.tcp;
+			else delete process.env[DAEMON_TCP_ENV];
+			return;
+		case "request":
+			void request(message);
+			return;
+		case "ack":
+			if (!lost) {
+				void daemon?.call(SESSION_LEASES_KIND, "ack", { id: message.id, error: message.error }).catch(error => {
+					// A timed-out notification can still finish. Keep the listener for
+					// the coordinator's subsequent thaw, even though its old ACK expired.
+					if (!(error instanceof DaemonRejectedError)) disconnect(error);
+				});
+			}
+	}
+}
+const inbox = consumeWorkerInbox();
+if (inbox) inbox.bind(receive);
+else host.on("message", receive);

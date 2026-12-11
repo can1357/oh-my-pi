@@ -7,6 +7,38 @@
 import type { JSXNode } from "@oh-my-pi/pi-tui";
 import { stripControl } from "@oh-my-pi/pi-tui/text/sanitize";
 import { replaceTabs, truncateMiddle, visibleWidth } from "@oh-my-pi/pi-tui/text/width";
+import { formatNumber } from "@oh-my-pi/pi-utils";
+import type { TspAgentProps } from "@oh-my-pi/pi-wire";
+import type { ConfiguredThinkingLevel } from "../../utils/render-utils";
+
+/** The theme token an agent row's model chip colors its thinking dot with (`thinkingLow`); none when off. */
+export function thinkingToken(level: ConfiguredThinkingLevel | undefined): string | undefined {
+	switch (level) {
+		case "minimal":
+			return "thinkingMinimal";
+		case "low":
+			return "thinkingLow";
+		case "medium":
+			return "thinkingMedium";
+		case "high":
+			return "thinkingHigh";
+		case "xhigh":
+		case "max":
+			return "thinkingXhigh";
+		default:
+			return undefined;
+	}
+}
+
+/** An agent row's context fill and its `19K / 200K` label. */
+export function contextStats(
+	tokens: number | undefined,
+	window: number | undefined,
+): Pick<NonNullable<TspAgentProps["stats"]>, "context" | "contextLabel"> {
+	if (!tokens || tokens <= 0) return {};
+	if (!window || window <= 0) return { contextLabel: formatNumber(tokens) };
+	return { context: Math.min(1, tokens / window), contextLabel: `${formatNumber(tokens)} / ${formatNumber(window)}` };
+}
 
 /** Untrusted text as a row shows it: escapes and controls dropped, tabs expanded. */
 export function cleanText(text: string): string {

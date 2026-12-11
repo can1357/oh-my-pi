@@ -22,7 +22,7 @@ describe("logger thread service", () => {
 	let fixture: ServiceWorker<LoggerProbe> | undefined;
 
 	beforeEach(async () => {
-		dir = TempDir.createSync("@pi-logger-bridge-");
+		dir = TempDir.createSync("pi-logger-bridge-");
 		logsDir = path.join(dir.path(), "logs");
 		logger.setTransports({ console: false, file: logsDir });
 		events = [];

@@ -68,7 +68,7 @@ function session(cwd: string): ToolSession {
 }
 
 it.each(["text read", "image read", "write"])("links the resolved file from a real %s result", async operation => {
-	using temp = TempDir.createSync("@omp-hyperlink-");
+	using temp = TempDir.createSync("omp-hyperlink-");
 	const target = temp.join(operation === "image read" ? "task.png" : "task.txt");
 	const args = { path: target };
 	const context = session(temp.path());

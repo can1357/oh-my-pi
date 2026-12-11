@@ -295,6 +295,7 @@ function serveAuthStorage(state: PeerAuthState): RpcServe<AuthStorage, AuthStora
 			storage.usage.reportingModelIds(provider, modelIds, reports),
 		"usage.setProvider": (storage, provider, usageProvider, apiKey) =>
 			storage.usage.setProvider(provider, usageProvider, apiKey),
+		"usage.setRefreshInterval": (storage, intervalMs) => storage.usage.setRefreshInterval(intervalMs),
 		"usage.removeProvider": (storage, provider) => storage.usage.removeProvider(provider),
 		"usage.replaceConfiguredProviders": (storage, providers) =>
 			storage.usage.replaceConfiguredProviders(new Map(providers)),
@@ -398,9 +399,9 @@ function serveModelRegistry(state: PeerAuthState): RpcServe<ModelRegistry, Model
 function mirrorModelRegistry(remote: RemoteObject<ModelRegistryProtocol>): ModelRegistry {
 	// Batches arrive as later link messages, never during this synchronous build, so `registry` exists by then.
 	const wire = remote.callSync("mirror", batch => {
-		registry.applyMirrorBatch(fromWireMirrorBatch(batch));
-		// Key config (models.yml `apiKey`, runtime providers) changes with the batches.
+		// A replay that reads keys must see main's updated models.yml/runtime config.
 		invalidateRemoteAuthAvailability(registry.authStorage);
+		registry.applyMirrorBatch(fromWireMirrorBatch(batch));
 	});
 	const registry = new ModelRegistry(wire.authStorage, wire.modelsPath, {
 		ignoreLocalModelConfig: wire.ignoreLocalModelConfig,
