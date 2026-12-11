@@ -218,3 +218,88 @@ describe("InteractiveMode live working label", () => {
 		expect(row()).toContain("Timing first command");
 	});
 });
+
+describe("InteractiveMode working label under advisor.syncEnd", () => {
+	const reviewerDone = Promise.withResolvers<void>();
+	const catchUpDone = Promise.withResolvers<void>();
+	const h = useModeHarness({
+		setup: ({ authStorage }) => authStorage.keys.setRuntime("anthropic", "test-key"),
+		agent: {
+			getApiKey: () => "test-key",
+			streamFn: createMockModel({ responses: [{ content: ["HELD_ANSWER"], stopReason: "stop" }] }).stream,
+		},
+		session: () => {
+			const settings = Settings.isolated({
+				"compaction.enabled": false,
+				"retry.enabled": false,
+				"advisor.syncEnd": "on",
+				"advisor.syncBacklog": "off",
+			});
+			settings.setModelRole("advisor", "anthropic/claude-sonnet-4-5");
+			const advisor = createMockModel({
+				handler: async context => {
+					const prompt = (context.systemPrompt ?? []).join("\n");
+					await (prompt.includes("CATCH_UP_ADVISOR") ? catchUpDone : reviewerDone).promise;
+					return { content: [] };
+				},
+			});
+			return {
+				settings,
+				advisorStreamFn: advisor.stream,
+				advisorConfigs: [
+					{ name: "reviewer", instructions: "REPLY_REVIEWER", syncEnd: "on" },
+					{ name: "catch-up", instructions: "CATCH_UP_ADVISOR", syncEnd: "off", syncBacklog: "strict" },
+				],
+			};
+		},
+	});
+	afterEach(() => {
+		reviewerDone.resolve();
+		catchUpDone.resolve();
+	});
+
+	const row = () =>
+		renderRows(() => StatusHud({ model: h.mode.hud.status }), 120)
+			.map(line => line.trimEnd())
+			.join("\n");
+
+	it("names the held reply's review over an opted-out advisor's backlog wait, then that wait while it lasts", async () => {
+		expect(h.session.setAdvisorEnabled(true)).toBe(true);
+		h.mode.isInitialized = true;
+		const ec = h.mode.eventController;
+		ec.subscribeToAgent();
+		const reviewing = Promise.withResolvers<void>();
+		const shown = Promise.withResolvers<void>();
+		h.session.onSyncEnd(update => {
+			if (update.phase === "reviewing") reviewing.resolve();
+			else if (update.phase === undefined) shown.resolve();
+		});
+		const catchUps: string[][] = [];
+		const catchingUp = Promise.withResolvers<void>();
+		h.session.subscribe(event => {
+			if (event.type !== "advisor_catchup_start") return;
+			catchUps.push(event.advisors);
+			catchingUp.resolve();
+		});
+
+		const prompted = h.session.prompt("answer");
+		await Promise.all([reviewing.promise, catchingUp.promise]);
+		await ec.runSerialized(async () => {});
+		// The held reply's own review is the sync-end phase, not a catch-up wait; the opted-out advisor's backlog is.
+		expect(catchUps).toEqual([["catch-up"]]);
+		expect(row()).toContain("Reviewing reply…");
+		expect(row()).not.toContain("Waiting for review");
+
+		reviewerDone.resolve();
+		await shown.promise;
+		await ec.runSerialized(async () => {});
+		expect(row()).toContain("Waiting for review by advisor catch-up");
+		expect(row()).not.toContain("Reviewing reply…");
+
+		catchUpDone.resolve();
+		await prompted;
+		await h.session.waitForIdle();
+		await ec.runSerialized(async () => {});
+		expect(row()).not.toContain("Waiting for review");
+	});
+});
