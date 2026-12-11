@@ -77,7 +77,7 @@ import { resolveModelCacheProviderId } from "@oh-my-pi/pi-catalog/provider-model
 import type { ModelSpec } from "@oh-my-pi/pi-catalog/types";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
-import { TempDir, withTimeout, setAgentDir } from "@oh-my-pi/pi-utils";
+import { TempDir, withTimeout } from "@oh-my-pi/pi-utils";
 import { restoreEnvValue } from "./helpers/settings-test-state";
 
 const OVERLOADED_503 = "overloaded_error: provider returned error 503";
@@ -421,7 +421,7 @@ function nextSessionEvent(session: AgentSession, type: AgentSessionEvent["type"]
 
 /** Runs `run` against a throwaway dir and auth DB, isolated from the shared fixture's keys and caches. */
 async function withScratchAuth(run: (dir: TempDir, auth: AuthStorage) => Promise<void>): Promise<void> {
-	using dir = TempDir.createSync("@omp-fallback-scratch-");
+	using dir = TempDir.createSync("omp-fallback-scratch-");
 	const auth = await AuthStorage.create(path.join(dir.path(), "auth.db"));
 	try {
 		await run(dir, auth);
@@ -2158,6 +2158,75 @@ describe("AgentSession retry fallback", () => {
 			demotedReasoningBlocks,
 		});
 
+		it("recovers a repeatedly refused thinking-only turn with one lower-effort call, preserving results and restoring effort", async () => {
+			const model = bundled("anthropic/claude-opus-5-5");
+			const schema = type({});
+			const executed: string[] = [];
+			const tool: AgentTool<typeof schema> = {
+				name: "measure",
+				label: "Measure",
+				description: "Measure the current state",
+				parameters: schema,
+				async execute(id) {
+					executed.push(id);
+					return { content: [{ type: "text", text: `measured ${id}` }], details: {} };
+				},
+			};
+			const run = h.fallback({
+				model,
+				chains: [],
+				settings: { "retry.maxRetries": 3 },
+				session: { thinkingLevel: Effort.Medium },
+				agent: { state: { tools: [tool], thinkingLevel: Effort.Medium } },
+				respond: (_, { attempt }) => {
+					if (attempt === 1 || attempt === 2) return reasoningRefusal(undefined);
+					if (attempt === 0 || attempt === 3)
+						return { content: [{ type: "toolCall", id: `m${attempt}`, name: "measure", arguments: {} }] };
+					return { content: ["Finished"] };
+				},
+			});
+			const send = run.agent.streamFn;
+			const efforts: (Effort | undefined)[] = [];
+			run.agent.streamFn = (target, context, opts) => {
+				efforts.push(opts?.reasoning);
+				return send(target, context, opts);
+			};
+			await turn(run.session, "Measure the state");
+			expect(efforts).toEqual([
+				Effort.Medium,
+				Effort.Medium,
+				Effort.Medium,
+				model.thinking!.efforts[0],
+				Effort.Medium,
+			]);
+			expect(executed).toEqual(["m0", "m3"]);
+			expect(run.contexts[3].messages.find(m => m.role === "toolResult")).toMatchObject({
+				toolCallId: "m0",
+				content: [{ type: "text", text: "measured m0" }],
+			});
+			expect(lastAssistant(run.session).content).toEqual([{ type: "text", text: "Finished" }]);
+		});
+
+		it.each([
+			{ effort: Effort.Medium, attempts: 3 },
+			{ effort: Effort.Low, attempts: 2 },
+		])(
+			"stops a repeated refusal at $effort without looping or retrying an equivalent wire effort",
+			async ({ effort, attempts }) => {
+				const run = h.fallback({
+					model: "anthropic/claude-opus-5-5",
+					chains: [],
+					settings: { "retry.maxRetries": 5 },
+					session: { thinkingLevel: effort },
+					agent: { state: { thinkingLevel: effort } },
+					respond: () => reasoningRefusal(undefined),
+				});
+				await turn(run.session);
+				expect(run.requested).toHaveLength(attempts);
+				expect(run.events("auto_retry_end").at(-1)?.success).toBe(false);
+			},
+		);
+
 		it.each([
 			{
 				name: "retries once on the same model without the reasoning, before the fallback chain, and keeps it out",
@@ -2234,8 +2303,6 @@ describe("AgentSession retry fallback", () => {
 
 		it("keeps the reasoning out after a restart of a session that recorded the refusal", async () => {
 			const dir = path.join(h.tempDir.path(), "omit-restart");
-			// Keep the transcript registration out of the real custom-session-files registry.
-			setAgentDir(path.join(dir, "agent"));
 			const omits: string[] = [];
 			const first: FallbackRun = h.fallback({
 				chains: [MINI],
@@ -2575,8 +2642,7 @@ describe("AgentSession retry fallback", () => {
 	});
 
 	it("starts a fresh refusal walk on the next turn after an abort cut the previous one short", async () => {
-		// An abort during the fallback's request ends the turn without closing the retry saga, and an
-		// extension-started turn skips prompt()'s reset; the aborted turn's walk must still not carry over.
+		// An extension-started turn skips prompt()'s reset, so abort must clear the fallback's refusal walk.
 		const fallbackRequestStarted = Promise.withResolvers<void>();
 		const run: FallbackRun = h.fallback({
 			chains: { [SONNET]: [MINI], [MINI]: [SONNET] },
@@ -3603,8 +3669,6 @@ describe("AgentSession retry fallback", () => {
 
 	it("reports the fallback selector once the target serves a turn and carries it across a fork", async () => {
 		const dir = path.join(h.tempDir.path(), "fork");
-		// Keep the fork's transcript registration out of the real custom-session-files registry.
-		setAgentDir(path.join(dir, "agent"));
 		const { session, sessionManager } = h.fallback({
 			chains: [MINI],
 			respond: { [SONNET]: [{ throw: "rate limit exceeded retry-after-ms=60000" }] },

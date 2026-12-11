@@ -243,7 +243,7 @@ function messageIndex(role: "user" | "assistant", needle: string): number {
 }
 
 beforeAll(() => {
-	tempDir = TempDir.createSync("@pi-acp-permission-test-");
+	tempDir = TempDir.createSync("pi-acp-permission-test-");
 });
 
 afterEach(async () => {
