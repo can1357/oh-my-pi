@@ -412,7 +412,7 @@ class FormBuilder {
 			this.#section = { title: [], blocks: [], fieldset: false };
 			this.#children(card, undefined);
 			this.#flush(false);
-			const owner = card.closest("booldeck") ?? deck;
+			const owner = card.closest("booldeck")!;
 			this.#cards.push({
 				name: card.getAttribute("name") ?? "",
 				blocks: this.#section.blocks,
