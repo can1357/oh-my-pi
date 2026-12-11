@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed retry fallback walks borrowing another role's chain when the session's own role has no chain and no `modelRoles` assignment; the explicit `default` chain still applies ([#21588](https://github.com/can1357/oh-my-pi/issues/21588))
+
 ## [19.4.3] - 2026-12-04
 
 ### Added
@@ -45,7 +49,6 @@
 - Fixed browser `tab.type()` refusing a field whose focus handler opens a picker with its own input; the keys now go to the picker's input, as a user's would
 - Fixed relay `tab.waitForDownload()` returning a download that finished before the wait without letting the site start more downloads, so Chrome's "download multiple files" prompt could still appear
 - Fixed an ACP client disconnecting right after `session/new` causing an unhandled error when omp sent the session's first updates
-- Fixed retry fallback walks borrowing another role's chain when the session's own role has no chain and no `modelRoles` assignment; the explicit `default` chain still applies ([#21588](https://github.com/can1357/oh-my-pi/issues/21588))
 - Fixed `/fork pane` and `/fork tab` in Herdr desktop app terminals reporting that no multiplexer was detected; they now open the fork as a pane of the current tab or a new tab of the current space ([#21387](https://github.com/can1357/oh-my-pi/issues/21387))
 - Fixed thinking, replies and tool-call previews arriving only once each block finished while secret redaction is on; they stream again, holding back only text that may still be part of a secret
 - Fixed the raw SSE debug view staying empty while secret redaction is on; provider frames are now shown with secrets masked
