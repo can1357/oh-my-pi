@@ -95,6 +95,31 @@ test("compact automatic thinking distinguishes pending, low and high in the mode
 	});
 });
 
+test("compact pinned thinking keeps its icon separated from the model name", () => {
+	const env = staticEnvironment(loadThemeSync("dark", { symbolPreset: "nerd" }));
+	const { symbols } = env.theme();
+	const settings: StatusLineSettings = {
+		preset: "custom",
+		leftSegments: ["model"],
+		rightSegments: [],
+		compactThinkingLevel: true,
+	};
+	createRoot(dispose => {
+		try {
+			const { preview } = createStatusLine({
+				settings: () => settings,
+				facts: () => corpusStatusFacts(),
+				placement: () => ({ bar: "full", gap: false, autocomplete: false }),
+			});
+			const bar = preview(undefined);
+			const effort = symbols.symbol("thinking.high").split(" ")[0];
+			expect(Bun.stripANSI(paintNode(env, bar, 40).rows[0] ?? "").trim()).toBe(`${effort} Opus`);
+		} finally {
+			dispose();
+		}
+	});
+});
+
 test("the brand hides the profile when its segment opts out", () => {
 	const env = staticEnvironment(loadThemeSync("dark", { symbolPreset: "nerd" }));
 	const facts = { ...corpusStatusFacts(), profile: "work" };
