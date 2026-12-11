@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed queued ACP prompts hanging when their session is closed.
+
 ## [19.5.1] - 2026-12-11
 
 ### Added
