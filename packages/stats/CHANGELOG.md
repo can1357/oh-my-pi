@@ -2,9 +2,11 @@
 
 ## [Unreleased]
 
+## [19.5.1] - 2026-12-11
+
 ### Fixed
 
-- Aligned the trend charts in each row of the stats overview, including tiles without a hint ([#22432](https://github.com/can1357/oh-my-pi/pull/22432) by [@sincerefly](https://github.com/sincerefly)).
+- Fixed uneven trend chart alignment across tiles in the same row of the stats overview, including tiles without hints ([#22432](https://github.com/can1357/oh-my-pi/pull/22432) by [@sincerefly](https://github.com/sincerefly)).
 
 ## [19.4.10] - 2026-12-09
 

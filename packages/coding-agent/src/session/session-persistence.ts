@@ -671,10 +671,29 @@ function stripSpilledMcpStructuredContent(entry: FileEntry): FileEntry {
 	return { ...entry, message: { ...entry.message, details: persistedDetails } };
 }
 
+/** Bash widgets can include text from tapped pipes and redirected files, not just tool output. */
+function stripWaitBashWidgets(entry: FileEntry): FileEntry {
+	if (entry.type !== "message" || entry.message.role !== "toolResult" || entry.message.toolName !== "wait") {
+		return entry;
+	}
+	const details = entry.message.details;
+	if (!isRecord(details) || !Array.isArray(details.jobs)) return entry;
+	const jobs: readonly unknown[] = details.jobs;
+	let persistedJobs: unknown[] | undefined;
+	for (let i = 0; i < jobs.length; i++) {
+		const job = jobs[i];
+		if (!isRecord(job) || job.type !== "bash" || !Object.hasOwn(job, "widget")) continue;
+		const { widget: _widget, ...persistedJob } = job;
+		(persistedJobs ??= jobs.slice())[i] = persistedJob;
+	}
+	if (!persistedJobs) return entry;
+	return { ...entry, message: { ...entry.message, details: { ...details, jobs: persistedJobs } } };
+}
+
 export function prepareEntryForPersistence(entry: FileEntry, blobStore: BlobStore): FileEntry {
 	if (entry.type === "custom" && entry.customType === SHAKE_DELTA_TYPE) return entry;
 	const projected = externalizeCursorHistoryRecords(
-		stripSpilledMcpStructuredContent(stripReplayedReasoningSignatures(entry)),
+		stripWaitBashWidgets(stripSpilledMcpStructuredContent(stripReplayedReasoningSignatures(entry))),
 		blobStore,
 	);
 	try {

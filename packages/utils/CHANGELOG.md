@@ -2,9 +2,11 @@
 
 ## [Unreleased]
 
+## [19.5.1] - 2026-12-11
+
 ### Fixed
 
-- First-time optional runtime installs now time out after ten minutes instead of waiting indefinitely ([#12276](https://github.com/can1357/oh-my-pi/issues/12276), [#22428](https://github.com/can1357/oh-my-pi/pull/22428) by [@Yahiro025](https://github.com/Yahiro025))
+- First-time installations of optional runtimes now time out after 10 minutes instead of hanging indefinitely ([#12276](https://github.com/can1357/oh-my-pi/issues/12276), [#22428](https://github.com/can1357/oh-my-pi/pull/22428) by [@Yahiro025](https://github.com/Yahiro025)).
 
 ## [19.5.0] - 2026-12-11
 

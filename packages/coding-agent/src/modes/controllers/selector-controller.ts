@@ -122,7 +122,7 @@ import { type ModelRoleSelectionScope } from "../view-model/overlays/model-hub";
 import { createModelBrowserSource } from "../model-browser-source";
 import { formatSessionContinuationNotice } from "../persistence-failure";
 import { type ResetUsageAccount } from "../view-model/overlays/reset-usage-selector";
-import { type BranchVariantPath } from "../view-model/overlays/rewind-selector";
+import type { BranchVariantPath, RewindOpen } from "../view-model/overlays/rewind-selector";
 import type { SubmenuOption } from "../../config/settings-defs";
 import { renderUsageReports } from "./command-controller";
 import type { SessionObserverRegistry } from "../../task/session-observer-registry";
@@ -1561,7 +1561,7 @@ export class SelectorController {
 	}
 
 	/** The rewind selector (Esc Esc), its outline on the latest turn, or on entry `startAt` (a turn's Rewind to here…). */
-	async showUserMessageSelector(startAt?: string): Promise<void> {
+	async showUserMessageSelector(options?: RewindOpen): Promise<void> {
 		const entries = this.ctx.sessionManager.getBranch().filter(isTranscriptEntry);
 		if (!hasRewindPoint(entries)) {
 			this.ctx.showStatus("No messages to branch from");
@@ -1594,7 +1594,7 @@ export class SelectorController {
 							branchesAt: entryId => forkSiblings(branchIndex(), entryId).length + 1,
 							branchCount: entryId =>
 								(leavesUnder ??= sessionLeafCounts(forest, sessionManager.getLeafId())).get(entryId) ?? 1,
-							startAt,
+							...options,
 							terminalRows: () => this.ctx.shell.size().rows,
 							...(native
 								? { replica: (turns, clipped) => this.ctx.createTranscriptReplica(turns, clipped) }
@@ -1602,7 +1602,7 @@ export class SelectorController {
 							onSelect: (entryId, part) =>
 								void this.#rewindTo(entryId, {
 									done,
-									reopen: () => void this.showUserMessageSelector(entryId),
+									reopen: () => void this.showUserMessageSelector({ startAt: entryId }),
 									part,
 								}),
 							onCancel: done,
@@ -1939,7 +1939,7 @@ export class SelectorController {
 			return;
 		}
 		if (turn === "rewind") {
-			await this.showUserMessageSelector(entry.id);
+			await this.showUserMessageSelector({ startAt: entry.id });
 			return;
 		}
 		if (turn === "fork") {
