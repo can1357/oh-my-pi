@@ -31,6 +31,8 @@ export interface ShellJobLaunch {
 	/** In strict scope even the default (or a capped zero) shares the effective, pausable root deadline. */
 	commandDeadline?: ShellDeadline;
 	lifecycle: "interactive" | "externalHost";
+	/** An external host that opted in to waiting for finite-deadline jobs. */
+	waitShellJobs?: boolean;
 	notify?: NotifyPattern;
 	notifyAllowance?: NotifyAllowance;
 	openAsyncNotify?: ToolSession["openAsyncNotify"];
@@ -76,6 +78,7 @@ export function shellJobLaunch(
 		strictScope: !!session.strictJobScope,
 		commandDeadline: session.strictJobScope ? deadline : undefined,
 		lifecycle: session.backgroundLifecycle ?? "externalHost",
+		waitShellJobs: session.waitShellJobs,
 		openAsyncNotify: session.openAsyncNotify?.bind(session),
 	};
 }
@@ -253,11 +256,11 @@ export class ShellJobController {
 		const label = formatAsyncJobLabel(command);
 		const streams = shell.jobStreams(token) ?? undefined;
 		const outputs = shellJobOutputs(shell, token, launch.sanitize);
-		// A finite deadline (or strict scope) holds the owner's run in every lifecycle,
-		// so the job's completion reaches the model: in external hosts (`-p`, RPC) the
-		// async-result wake resumes the run instead of being cleared at idle (#22422).
-		// Without a deadline the job stays observe-only and never holds a run.
-		const holdsRun = launch.strictScope || launch.timeout.kind === "finite";
+		// A finite deadline holds an interactive run, or an external host's that asked to wait
+		// (`-p --wait-async`, #22422); strict scope always holds. Otherwise the job is observe-only.
+		const holdsRun =
+			launch.strictScope ||
+			(launch.timeout.kind === "finite" && (launch.lifecycle === "interactive" || launch.waitShellJobs === true));
 		const parent = launch.parentJobId ? manager.getJob(launch.parentJobId) : undefined;
 		if (launch.parentJobId && !parent) throw new Error(RETIRED_SHELL_PARENT);
 		const ownerId = parent ? parent.ownerId : launch.ownerId;

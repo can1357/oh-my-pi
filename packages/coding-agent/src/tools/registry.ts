@@ -199,6 +199,8 @@ export interface ToolSession {
 	timedPromotion?: boolean;
 	/** Inherited from the root host, including in subagents. Omitted by headless embeddings. */
 	readonly backgroundLifecycle?: "interactive" | "externalHost";
+	/** An external host that waits for shell jobs with a finite `timeout` (`-p --wait-async`). */
+	readonly waitShellJobs?: boolean;
 	/** A subagent that cannot hand off must finish its anonymous jobs. */
 	readonly strictJobScope?: boolean;
 	/** Whether this session has begun disposal. */

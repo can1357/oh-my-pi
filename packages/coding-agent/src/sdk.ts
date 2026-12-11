@@ -1156,6 +1156,8 @@ export interface CreateAgentSessionOptions {
 	tuiTranscript?: boolean;
 	/** Host policy for observing and cleaning up background processes. Defaults to externalHost. */
 	backgroundLifecycle?: ToolSession["backgroundLifecycle"];
+	/** External host only: shell jobs with a finite `timeout` hold the run until they finish. Default: false. */
+	waitShellJobs?: boolean;
 	strictJobScope?: boolean;
 	/**
 	 * A one-shot print run (`-p`, `--mode json`) whose reply is read as plain text: the system prompt
@@ -2914,6 +2916,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			tuiTranscript,
 			timedPromotion: options.timedPromotion ?? (options.printMode !== true || cfgAsyncPrintWake.get(settings)),
 			backgroundLifecycle: options.backgroundLifecycle ?? "externalHost",
+			waitShellJobs: options.waitShellJobs,
 			strictJobScope:
 				options.strictJobScope ??
 				(isSubagentSession && (!options.parentAgentId || cfgTaskPendingJobs.get(settings) === "block")),
