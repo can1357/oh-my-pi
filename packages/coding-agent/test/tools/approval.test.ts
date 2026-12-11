@@ -332,16 +332,22 @@ describe("sloppy edit approval", () => {
 		["mixed internal+workspace", `${section("local://notes")}\n${section("src/config.go")}`, "write"],
 		["all-internal", `${section("local://notes")}\n${section("local://scratch")}`, "read"],
 		["writable internal target", section("vault://notes/test.md"), "write"],
-		["quoted workspace markers", section("local://notes", "old", "*** Edit File: src/a.ts\n\\@@:open src/b.ts"), "read"],
+		[
+			"quoted workspace markers",
+			section("local://notes", "old", "*** Edit File: src/a.ts\n\\@@:open src/b.ts"),
+			"read",
+		],
 		["section body naming an internal path", section("src/config.go", "[local://notes]", "updated"), "write"],
 	] satisfies [string, string, "read" | "write"][])("tiers a %s payload as %s", (_label, input, tier) => {
 		expect(editTool.approval?.({ input })).toBe(tier);
 	});
 
 	it("shows files from sloppy section headers only", () => {
-		expect(formatApprovalPrompt(editTool, { input: section("src/config.go", "\\@@:open local://notes", "*** Edit File: src/phantom.go") })).toBe(
-			"Allow tool: edit\nFile: src/config.go",
-		);
+		expect(
+			formatApprovalPrompt(editTool, {
+				input: section("src/config.go", "\\@@:open local://notes", "*** Edit File: src/phantom.go"),
+			}),
+		).toBe("Allow tool: edit\nFile: src/config.go");
 		const input = `${section("local://notes")}\n${section("src/config.go")}`;
 		expect(promptLines(editTool, { input })).toEqual([
 			"Allow tool: edit",
