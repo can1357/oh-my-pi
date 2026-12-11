@@ -1611,7 +1611,7 @@ interface BenchmarkRun {
 	reportPath: string | null;
 }
 
-export async function runBenchmark(cfg: Config): Promise<BenchmarkRun> {
+async function runBenchmark(cfg: Config): Promise<BenchmarkRun> {
 	if (!Bun.which("harbor")) {
 		throw new Error("harbor not found on PATH. Install with: uv tool install harbor");
 	}
