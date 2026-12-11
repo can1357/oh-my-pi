@@ -3,6 +3,7 @@
 ## [Unreleased]
 
 ### Fixed
+- Fixed reading an image with the `read` tool failing with `422 Provider returned error` on OpenRouter Responses models; the image now follows the tool results as a user message instead of inside the tool output ([#13486](https://github.com/can1357/oh-my-pi/issues/13486), [#19966](https://github.com/can1357/oh-my-pi/pull/19966) by [@JamieJ5926](https://github.com/JamieJ5926))
 
 - Fixed a Cowork HTTPS request that is rejected before it is sent throwing an uncaught ReferenceError when its caller later aborts ([#22421](https://github.com/can1357/oh-my-pi/pull/22421) by [@sjawhar](https://github.com/sjawhar))
 - An Antigravity CLI turn compacted while it was still running now keeps working on the latest request instead of treating the whole conversation as finished history and asking what to work on ([#22492](https://github.com/can1357/oh-my-pi/pull/22492) by [@Dvitash](https://github.com/Dvitash))
