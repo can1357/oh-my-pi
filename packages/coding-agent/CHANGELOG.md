@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Git Guard refusals in linked worktrees of bare repositories now explain why adding another worktree to the same repository won't help ([#22547](https://github.com/can1357/oh-my-pi/issues/22547)).
+
 ## [19.5.0] - 2026-12-11
 
 ### Breaking Changes
