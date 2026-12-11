@@ -194,6 +194,17 @@ function resolveProviderInFlightLimit(
 	return plan === undefined ? configured : Math.min(configured, plan);
 }
 
+/**
+ * Whether requests to `provider` wait for an in-flight slot under `limits`
+ * (`providers.maxInFlightRequests`) or its auth rule's plan cap.
+ */
+export function providerHasInFlightLimit(provider: string, limits: Record<string, number>): boolean {
+	return (
+		resolveProviderInFlightLimit(provider, authPolicyFor(provider)?.maxInFlight, { maxInFlightRequests: limits }) !==
+		undefined
+	);
+}
+
 /** The bearer an explicit `Authorization` header carries, without the scheme; undefined when absent or empty. */
 function authorizationBearer(headers: Record<string, string> | undefined): string | undefined {
 	if (!headers) return undefined;

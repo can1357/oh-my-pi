@@ -375,7 +375,11 @@ function validation(node: KdlNodeView): CompiledAuthValidation {
 			]);
 			const result: CompiledAuthValidation = { kind, ...common, url: requiredProp(node, "url") };
 			const model = propString(node, "model");
-			if (model !== undefined) result.model = model;
+			if (model !== undefined) {
+				// A roster miss is reported as 403; trusting 403s would accept a key the roster does not entitle.
+				if (result.trustForbidden) malformed(node);
+				result.model = model;
+			}
 			const baseUrlEnv = propString(node, "base-url-env");
 			if (baseUrlEnv !== undefined) result.baseUrlEnv = baseUrlEnv;
 			const baseUrlPath = propString(node, "base-url-path");
