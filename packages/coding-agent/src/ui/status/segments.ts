@@ -198,7 +198,10 @@ function modelSeg(input: SegInput): SegView {
 	const pieces: LookPiece[] = [];
 	if (thinking.length > 0 && compact) {
 		const resolved = facts.autoThinking ? facts.autoResolvedLevel : undefined;
-		pieces.push({ ...thinking[0], lead: true, space: resolved ? "none" : "after" });
+		// The auto marker stands beside the level icon once auto resolves, so it
+		// keeps the usual separator: glued together, two preset icons that fill
+		// their cell (`fa-shuffle` + `md-circle_slice_2`) touch as one blob.
+		pieces.push({ ...thinking[0], lead: true });
 		if (resolved) {
 			pieces.push({
 				icon: resolved === "off" ? "status.disabled" : `thinking.${resolved}`,
