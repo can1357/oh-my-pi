@@ -4,7 +4,7 @@ import type { AssistantMessage, Model } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { stripRawHttpRequestDiagnostics } from "@oh-my-pi/pi-ai/utils/http-inspector";
 import { routedModelsAreEqual } from "@oh-my-pi/pi-catalog/models";
-import { getAgentDir, getBlobsDir, isEnoent, logger, type postmortem, prompt, VERSION } from "@oh-my-pi/pi-utils";
+import { errorMessage, getAgentDir, getBlobsDir, isEnoent, logger, type postmortem, prompt, VERSION } from "@oh-my-pi/pi-utils";
 import {
 	type Agent,
 	type AgentSideConnection,
@@ -121,6 +121,7 @@ import {
 } from "./acp-event-mapper";
 import { ACP_TERMINAL_AUTH_FLAG } from "./terminal-auth";
 import { cfgDisabledExtensions, cfgExtensions } from "../../extensibility/settings";
+import { cfgLoopMode } from "../../modes/settings";
 import {
 	cfgMcpAcpServers,
 	cfgMcpAllowedServers,
@@ -2385,6 +2386,31 @@ export class AcpAgent implements Agent {
 		}
 		let invoked: boolean;
 		try {
+			// Honor the `loop.mode` interaction setting between iterations, same as
+			// the TUI loop: compact the context, or roll a new session, before
+			// re-submitting. Failures degrade to a plain re-submit with a notice.
+			const loopAction = cfgLoopMode.get(record.session.settings);
+			if (loopAction === "compact") {
+				try {
+					await record.session.compact();
+					await this.#emitCommandOutput(record, "Loop: context compacted.");
+				} catch (error) {
+					await this.#emitCommandOutput(
+						record,
+						`Loop compaction failed: ${errorMessage(error)} — re-submitting the prompt anyway.`,
+					);
+				}
+			} else if (loopAction === "reset") {
+				try {
+					await record.session.newSession();
+					await this.#emitCommandOutput(record, "Loop: new session started.");
+				} catch (error) {
+					await this.#emitCommandOutput(
+						record,
+						`Loop session reset failed: ${errorMessage(error)} — re-submitting the prompt anyway.`,
+					);
+				}
+			}
 			invoked = await record.session.prompt(prompt, { images: [] });
 		} catch (error) {
 			// A structural busy race (background job grabbed the agent between the

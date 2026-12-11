@@ -74,6 +74,7 @@ import { createTestSession, disposeTestSessions, harnessDir } from "./helpers/t-
 
 import { cfgMcpAcpServers, cfgMcpStartupTimeoutMs } from "@oh-my-pi/pi-coding-agent/mcp/settings";
 import { cfgPlanAutosave, cfgPlanAutosaveDir, cfgPlanEnabled } from "@oh-my-pi/pi-coding-agent/plan-mode/settings";
+import { cfgLoopMode } from "@oh-my-pi/pi-coding-agent/modes/settings";
 
 /** Validates an ACP wire payload against the in-house protocol schemas. */
 function expectAcpStructure(schema: Validator<unknown>, value: unknown): void {
@@ -2015,6 +2016,24 @@ describe("ACP agent", () => {
 		expect(session.promptCalls.filter(call => call === "hi")).toHaveLength(2);
 		await Bun.sleep(1_000);
 		expect(session.promptCalls).toHaveLength(3);
+	});
+
+	it("ACP loop mode: loop.mode=reset rolls a new session between iterations", async () => {
+		const { harness, sessionId, session } = await openSession({}, () => {
+			cfgLoopMode.set(Settings.instance, "reset");
+		});
+		const idBefore = session.sessionManager.getSessionId();
+
+		const response = await promptText(harness, sessionId, "/loop 2 say hi");
+
+		expect(session.promptCalls).toEqual(["say hi", "say hi", "say hi"]);
+		expect(response.stopReason).toBe("end_turn");
+		// Each inter-iteration gap rolled a new durable session; the ACP session
+		// id and the event stream stay stable across the switch.
+		expect(session.sessionManager.getSessionId()).not.toBe(idBefore);
+		expect(chunkTexts(harness, sessionId).filter(text => text === "Loop: new session started.")).toHaveLength(2);
+		expect(chunkTexts(harness, sessionId).some(text => text.includes("Loop limit reached"))).toBe(true);
+		expect(harness.updates.every(update => update.sessionId === sessionId)).toBe(true);
 	});
 
 	it("executes skill commands through custom skill messages", async () => {

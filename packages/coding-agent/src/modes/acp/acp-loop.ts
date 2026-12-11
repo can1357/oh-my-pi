@@ -36,7 +36,7 @@ import {
 	isLoopLimitExhausted,
 	parseLoopArgs,
 } from "../loop-limit";
-import { cfgLoopConditionTimeoutMs, cfgLoopMode } from "../settings";
+import { cfgLoopConditionTimeoutMs } from "../settings";
 import type { LoopConditionConfig, LoopLimitRuntime } from "../view-model/status-line/loop";
 
 export interface AcpLoopCommandResult {
@@ -118,19 +118,13 @@ export const acpLoop = {
 		state.prompt = undefined;
 		state.limit = createLoopLimitRuntime(parsed.limit);
 		state.condition = parsed.condition;
-		const messages: string[] = [];
-		if (cfgLoopMode.get(session.settings) !== "prompt") {
-			messages.push(
-				`Note: loop.mode "${cfgLoopMode.get(session.settings)}" is not supported over ACP; iterations re-submit the prompt.`,
-			);
-		}
 		const limitSuffix = parsed.limit ? ` Limited to ${describeLoopLimit(parsed.limit)}.` : "";
 		const remainingSuffix = state.limit ? ` ${describeLoopLimitRuntime(state.limit)}.` : "";
 		const conditionSuffix = parsed.condition ? ` Continuing ${describeLoopCondition(parsed.condition)}.` : "";
 		const tail = parsed.prompt ? "Repeating it after each turn." : "Your next prompt will repeat after each turn.";
-		messages.push(
+		const messages = [
 			`Loop mode enabled.${limitSuffix}${remainingSuffix}${conditionSuffix} ${tail} Cancel pauses the loop; /loop again to disable.`,
-		);
+		];
 		return { messages, prompt: parsed.prompt };
 	},
 
