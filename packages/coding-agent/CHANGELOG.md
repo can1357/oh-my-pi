@@ -167,6 +167,7 @@
 - `tab.waitForText` accepts regular expressions against rendered page or selector text, and `tab.goto` accepts URLs relative to the current page.
 - `pi.registerProvider` accepts a `credentials` source for externally refreshed OAuth logins alongside locally stored accounts.
 - Set `statusLine.segmentOptions.path.truncate` to `end` to keep the beginning of a shortened path. The default, `start`, still keeps the end ([#22152](https://github.com/can1357/oh-my-pi/pull/22152) by [@ZiwayZhao](https://github.com/ZiwayZhao)).
+- Set `statusLine.segmentOptions.path.collapseDirs` to `true` to collapse every directory component in the `path` segment to its first character, fish-style (`~/p/s/torchtitan`). The leaf, the leading `~`, and any drive letter keep their spelling.
 - `web_search` supports Google Search grounding with a Google AI Ultra login (`google-ai-ultra`).
 - `omp collab list --json` reports `inputKind` (`approval`, `ask`, or `dialog`) while the host is waiting for input ([#22028](https://github.com/can1357/oh-my-pi/pull/22028) by [@alphastorm](https://github.com/alphastorm)).
 - `generate_image` can use an Antigravity CLI login as a fallback after API-key image providers.

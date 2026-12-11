@@ -75,6 +75,47 @@ describe("status line segments under pressure", () => {
 		expect(pathText("start")).toBe(tail);
 	});
 
+	it("collapseDirs shortens every directory component to its first letter, fish-style", () => {
+		const cwd = "/home/user/projects/saforem2/torchtitan";
+		const pathText = (collapseDirs?: boolean) =>
+			segmentText("path", statusFacts({ cwd, home: "/home/user" }), {
+				preset: "custom",
+				segmentOptions: { path: { collapseDirs } },
+			}) ?? "";
+		expect(pathText(undefined)).toBe("~/projects/saforem2/torchtitan");
+		expect(pathText(false)).toBe("~/projects/saforem2/torchtitan");
+		expect(pathText(true)).toBe("~/p/s/torchtitan");
+	});
+
+	it("collapseDirs applies after the home shortening and before maxLength", () => {
+		const cwd = "/home/user/projects/saforem2/torchtitan";
+		expect(
+			segmentText("path", statusFacts({ cwd, home: "/home/user" }), {
+				preset: "custom",
+				segmentOptions: { path: { abbreviate: false, collapseDirs: true } },
+			}),
+		).toBe("/h/u/p/s/torchtitan");
+		expect(
+			segmentText("path", statusFacts({ cwd, home: "/home/user" }), {
+				preset: "custom",
+				segmentOptions: { path: { collapseDirs: true, maxLength: 14 } },
+			}),
+		).toBe("…/s/torchtitan");
+	});
+
+	it("collapseDirs collapses repeated separators, dot segments and a bare leaf", () => {
+		const pathText = (cwd: string) =>
+			segmentText("path", statusFacts({ cwd, home: "/home/user" }), {
+				preset: "custom",
+				segmentOptions: { path: { abbreviate: false, collapseDirs: true } },
+			}) ?? "";
+		expect(pathText("/")).toBe("/");
+		expect(pathText("/leaf")).toBe("/leaf");
+		expect(pathText("/home//user/projects")).toBe("/h/u/projects");
+		expect(pathText("/home/user/.config/app")).toBe("/h/u/.c/app");
+		expect(pathText("/home/user/a/../torchtitan")).toBe("/h/u/a/../torchtitan");
+	});
+
 	it("drops the model segment before the cwd path when both cannot fit", () => {
 		const modelName = `MODEL_SHOULD_DROP_${"x".repeat(24)}`;
 		const settings: StatusLineSettings = {

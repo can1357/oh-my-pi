@@ -142,6 +142,30 @@ function within(root: string, dir: string): string | null {
 	return dir.startsWith(prefix) ? dir.slice(prefix.length) : null;
 }
 
+/**
+ * Collapse every directory component but the last to its first character: a fish-style `~/p/s/torchtitan`.
+ * The leaf, a leading `~`, drive letters (`C:`) and dot segments keep their meaning (`.` and `..` stay, `.config` becomes `.c`).
+ * Separators normalize to `/`; a leading UNC prefix stays as backslashes.
+ */
+export function collapsePathSegments(text: string): string {
+	const unc = /^[\\/]{2}/.exec(text)?.[0];
+	const drive = unc ? undefined : /^[A-Za-z]:/.exec(text)?.[0];
+	const rooted = unc !== undefined || drive !== undefined || text.startsWith("/");
+	const body = (unc ? text.slice(2) : drive ? text.slice(drive.length) : text)
+		.split(/[\\/]+/)
+		.filter(s => s.length > 0);
+	const last = body.length - 1;
+	const collapsed = body.map((segment, index) => {
+		if (index === last || segment === "~" || /^[A-Za-z]:$/.test(segment)) return segment;
+		if (segment.startsWith("..")) return "..";
+		if (segment.startsWith(".")) return segment.slice(0, 2);
+		return segment.slice(0, 1);
+	});
+	if (collapsed.length === 0) return text;
+	const prefix = unc ? "\\\\" : drive ? `${drive}/` : rooted ? "/" : "";
+	return prefix + collapsed.join("/");
+}
+
 /** Directories whose children are throwaway (shown with the scratch icon, relative to the root). */
 function scratchRoots(home: string): string[] {
 	const roots = [os.tmpdir(), path.join(home, "tmp"), "/tmp", "/var/tmp"];
@@ -152,11 +176,11 @@ function scratchRoots(home: string): string[] {
 /**
  * The working directory as the path segment shows it: relative to a scratch
  * root (flagged `scratch`) or to a project root (`~/Projects`, `~/repos`,
- * `/work`) when `strip`, then `~`-shortened when `abbreviate`.
+ * `/work`) when `strip`, then `~`-shortened when `abbreviate`, then fish-style collapsed when `collapse`.
  */
 export function displayCwd(
 	cwd: string,
-	options: { home?: string; strip: boolean; abbreviate: boolean },
+	options: { home?: string; strip: boolean; abbreviate: boolean; collapse?: boolean },
 ): { text: string; scratch: boolean } {
 	const home = options.home ?? os.homedir();
 	const dir = path.resolve(cwd);
@@ -181,7 +205,8 @@ export function displayCwd(
 			}
 		}
 	}
-	return { text: options.abbreviate ? shortenPath(text, home) : text, scratch };
+	const shown = options.abbreviate ? shortenPath(text, home) : text;
+	return { text: options.collapse ? collapsePathSegments(shown) : shown, scratch };
 }
 
 /** `text` kept to `max` characters from its end, led by `…` when cut. */
