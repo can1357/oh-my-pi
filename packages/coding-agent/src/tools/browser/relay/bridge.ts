@@ -66,6 +66,11 @@ import {
 export interface RelaySocket {
 	send(text: string): void;
 	close(): void;
+	/**
+	 * False on a link its host never opens again (a chat port): the bridge then does not close the socket at the bound
+	 * of events before its hello ({@link EARLY_EVENTS_MAX}).
+	 */
+	readonly relinks?: false;
 }
 
 interface CdpCommand {
@@ -637,11 +642,16 @@ const LATE_RPC_KEEP_MS = 60_000;
 const CDP_ERROR_METHOD_NOT_FOUND = -32601;
 const CDP_ERROR_SERVER = -32000;
 /**
- * Events one extension socket may send before its hello: tab events, the debugger events of attachments that outlived
+ * Events one extension socket may hold before its hello: tab events, the debugger events of attachments that outlived
  * the extension's previous socket, and its hidden-frame and download reports. The extension streams them from the
  * moment its socket opens, while it still reads tabs and storage for the hello, which takes milliseconds: a page load
- * is a handful of events, so this holds a burst of a few hundred loads. A socket that sends more and still no hello is
- * closed; the native host then links again, and the extension's hello on the new link lists the tabs as they are.
+ * is a handful of events, so this holds a burst of a few hundred loads. At the bound, a socket whose host links again
+ * is closed; the host then links again, and the extension's hello on the new link lists the tabs as they are. A link
+ * its host never opens again (a chat port, {@link RelaySocket.relinks}) is not closed: the events it holds are dropped
+ * and counted, the tab ids of its dropped removals are kept, and a new buffer starts with the event that hit the
+ * bound. Its hello then records the dropped removals and skips its count minus the dropped tab events, and the relay
+ * logs each drop and each event the drop lost. The kept removals grow by one tab id per dropped removal, the same
+ * per-run growth `removedTabIds` already has, so they add no new bound.
  */
 const EARLY_EVENTS_MAX = 1_000;
 /**
@@ -829,6 +839,11 @@ export class RelayBridge {
 	 * ignores all it sends after that, its hello included, until the socket closes.
 	 */
 	#earlyEvents = new Map<RelaySocket, EarlyEvent[] | null>();
+	/**
+	 * What the bound dropped of the events a socket whose host never links it again sent before its hello
+	 * ({@link EARLY_EVENTS_MAX}): its tab events and other events, counted, and the tab ids of its dropped removals.
+	 */
+	#earlyDropped = new Map<RelaySocket, { tabEvents: number; otherEvents: number; removedTabIds: Set<number> }>();
 	/** Chrome extension id each extension socket's upgrade named in its `Origin`. */
 	#socketExtensionId = new Map<RelaySocket, string>();
 	/** Rewrites the files of the extension with this id to this omp's; resolves whether it did (see {@link RelayBridgeExtensionUpdater}). */
@@ -1124,6 +1139,7 @@ export class RelayBridge {
 
 	extClosed(socket: RelaySocket): void {
 		this.#earlyEvents.delete(socket);
+		this.#earlyDropped.delete(socket);
 		this.#socketExtensionId.delete(socket);
 		const instanceId = this.#socketInstance.get(socket);
 		if (instanceId === undefined) return;
@@ -1246,14 +1262,40 @@ export class RelayBridge {
 		}
 	}
 
-	/** Keep an event `socket` sent before its hello; close the socket once it has sent too many. */
+	/**
+	 * Keep an event `socket` sent before its hello. At {@link EARLY_EVENTS_MAX} held events, close a socket whose host
+	 * links again; on a link its host never opens again, drop the held events into the socket's counts instead.
+	 */
 	#keepEarlyEvent(socket: RelaySocket, event: EarlyEvent): void {
-		const early = this.#earlyEvents.get(socket) ?? [];
-		if (early.length >= EARLY_EVENTS_MAX) {
+		let early = this.#earlyEvents.get(socket) ?? [];
+		if (early.length >= EARLY_EVENTS_MAX && socket.relinks !== false) {
 			this.#earlyEvents.set(socket, null);
 			this.#log("closing extension socket", { reason: `${EARLY_EVENTS_MAX} events and no hello` });
 			socket.close();
 			return;
+		}
+		if (early.length >= EARLY_EVENTS_MAX) {
+			const dropped = this.#earlyDropped.get(socket) ?? {
+				tabEvents: 0,
+				otherEvents: 0,
+				removedTabIds: new Set<number>(),
+			};
+			let tabEvents = 0;
+			for (const held of early) {
+				if (!isTabEvent(held)) continue;
+				tabEvents++;
+				if (held.t === "tabRemoved") dropped.removedTabIds.add(held.tabId);
+			}
+			const otherEvents = early.length - tabEvents;
+			dropped.tabEvents += tabEvents;
+			dropped.otherEvents += otherEvents;
+			this.#earlyDropped.set(socket, dropped);
+			this.#log("dropping early extension events", {
+				reason: `${EARLY_EVENTS_MAX} events and no hello on a link its host never opens again`,
+				tabEvents,
+				otherEvents,
+			});
+			early = [];
 		}
 		early.push(event);
 		this.#earlyEvents.set(socket, early);
@@ -1265,19 +1307,39 @@ export class RelayBridge {
 	 * bring back a tab closed since, or an old URL. The later ones describe changes `tabs` may lack, and the debugger
 	 * events come from attachments that outlived the extension's previous socket. Hidden-frame and download reports,
 	 * which `tabs` never carries, are never skipped: they apply in send order with the debugger events. An older
-	 * extension's hello has no count: then every event applies. The hello whose token is `hello` runs this after its
-	 * attachment bookkeeping and before it retires anything, so the sessions of the tabs its list omits or shows
-	 * discarded, and the children of a tab it shows unattached, still get their events. Each event replays under that
-	 * token, so an object a replayed report creates counts as that hello's.
+	 * extension's hello has no count: then every event applies. The tab events the bound dropped
+	 * ({@link EARLY_EVENTS_MAX}) came before every held one, so they take the first of the count; a removal among them
+	 * is recorded first, and the relay logs the dropped events `tabs` does not show. The hello whose token is `hello`
+	 * runs this after its attachment bookkeeping and before it retires anything, so the sessions of the tabs its list
+	 * omits or shows discarded, and the children of a tab it shows unattached, still get their events. Each event
+	 * replays under that token, so an object a replayed report creates counts as that hello's.
 	 */
 	#applyEarlyEvents(socket: RelaySocket, superseded = 0, hello: number): void {
 		const early = this.#earlyEvents.get(socket);
+		const dropped = this.#earlyDropped.get(socket);
 		const instanceId = this.#socketInstance.get(socket);
 		this.#earlyEvents.delete(socket);
+		this.#earlyDropped.delete(socket);
 		if (!early || instanceId === undefined) return;
 		const inst = this.#instances.get(instanceId);
 		if (!inst || inst.socket !== socket) return;
 		let skip = superseded;
+		if (dropped) {
+			// Chrome removed these ids in the adopted lifetime, inside the count or past it, as for a skipped removal.
+			for (const tabId of dropped.removedTabIds) {
+				inst.removedTabIds.add(tabId);
+				this.#endCleanupAuthority(tabKeyOf(inst.code, tabId));
+			}
+			skip = Math.max(0, superseded - dropped.tabEvents);
+			const tabEvents = Math.max(0, dropped.tabEvents - superseded);
+			if (tabEvents > 0 || dropped.otherEvents > 0) {
+				this.#log("lost early extension events", {
+					reason: `dropped at the bound of ${EARLY_EVENTS_MAX} events before the hello, which does not show them; dropped removals are kept`,
+					tabEvents,
+					otherEvents: dropped.otherEvents,
+				});
+			}
+		}
 		for (const event of early) {
 			if (skip > 0 && isTabEvent(event)) {
 				skip--;

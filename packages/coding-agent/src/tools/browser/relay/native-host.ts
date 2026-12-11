@@ -279,6 +279,8 @@ export async function serveNativeHost(io: NativeHostIo): Promise<void> {
 	const socket: RelaySocket = {
 		send: line => sendLine("relay", line),
 		close: () => queueMicrotask(() => relay?.bridge.extClosed(socket)),
+		// The port's one link: its host never opens another.
+		relinks: false,
 	};
 	try {
 		relay = startRelayServer({ port: 0, chatOnly: true, group: false });
