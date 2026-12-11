@@ -2,14 +2,17 @@
 
 ## [Unreleased]
 
+## [19.5.0] - 2026-12-11
+
 ### Added
 
-- `Host.presentNow()` presents pending changes at once instead of at the frame timer, so they show before synchronous work that would hold the timer back.
-- Set `SurfaceTemplate.coverInline` to show another view in Tern without discarding the inline transcript underneath.
+- Added `Host.presentNow()` to display pending changes immediately, before synchronous work can delay the next frame.
+- Added `SurfaceTemplate.coverInline` to let a view temporarily replace Tern’s inline transcript without discarding it. The covering view appears as a chat positioned at its latest message; when Tern’s `inline` feature is disabled, the view appears within the inline transcript instead.
 
 ### Fixed
 
-- Fixed streamed Markdown showing a stray `$` or `$$` after text that only looks like the start of a formula
+- Fixed stray `$` or `$$` appearing in streamed Markdown after text that resembles the start of a math expression.
+- Fixed stale-width TUI frames piling up during Windows terminal resizes, including when opening or closing Herdr’s Files panel ([#22445](https://github.com/can1357/oh-my-pi/issues/22445)).
 
 ## [19.4.11] - 2026-12-10
 

@@ -15,7 +15,7 @@ installStatsTestIsolation("pi-stats-spotlight-measures-");
 it("attributes colon edits to actual files, raw Find rows and whole-word repn matches", () => {
 	const input = [
 		"@@:begin",
-		"@@:open \" main.ts \"",
+		'@@:open " main.ts "',
 		"@@:find",
 		"*** Edit File: ghost.ts",
 		"*** ReplaceN",
@@ -246,12 +246,29 @@ describe("Spotlight needed lines", () => {
 	);
 
 	it.each([
-		["raw pairs", "*** Find\n-anchor\n*** Update File: literal.ts\n  removed\n*** Replace\nadded\n*** Find\nid\n*** ReplaceN\n-added"],
-		["archived diff hunks", "*** Replace\n -anchor\n *** Update File: literal.ts\n-  removed\n+added\n*** ReplaceN\n-id\n+label"],
-		["archived Find all", "*** Find\n-anchor\n*** Update File: literal.ts\n  removed\n*** Replace\nadded\n*** Find all\nid\n*** Replace\n-added"],
+		[
+			"raw pairs",
+			"*** Find\n-anchor\n*** Update File: literal.ts\n  removed\n*** Replace\nadded\n*** Find\nid\n*** ReplaceN\n-added",
+		],
+		[
+			"archived diff hunks",
+			"*** Replace\n -anchor\n *** Update File: literal.ts\n-  removed\n+added\n*** ReplaceN\n-id\n+label",
+		],
+		[
+			"archived Find all",
+			"*** Find\n-anchor\n*** Update File: literal.ts\n  removed\n*** Replace\nadded\n*** Find all\nid\n*** Replace\n-added",
+		],
 	])("attributes only source rows and whole-word matches from %s", async (_, operations) => {
 		const b = session();
-		const original = ["-anchor", "*** Update File: literal.ts", "  removed", "added", "id()", "const $id = id;", "width()"];
+		const original = [
+			"-anchor",
+			"*** Update File: literal.ts",
+			"  removed",
+			"added",
+			"id()",
+			"const $id = id;",
+			"width()",
+		];
 		await Bun.write(sessionPath(`hunks/local/${spillFileName(0)}`), original.join("\n"));
 		shapedRead(b, "a.ts", { lines: original.length, kept: [[1, 1]] });
 		call(b, "edit", { input: `*** Edit File: a.ts\n${operations}` });

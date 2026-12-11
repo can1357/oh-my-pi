@@ -62,8 +62,10 @@ describe("InteractiveMode restart", () => {
 		const modelRegistry = new ModelRegistry(authStorage);
 		const model = modelRegistry.find("anthropic", "claude-sonnet-4-5");
 		if (!model) throw new Error("expected bundled model");
+		// The agent holds the journal's history, as a resumed session does: /move announces only moves of non-empty sessions.
+		const messages = sessionManager.buildSessionContext().messages;
 		session = new AgentSession({
-			agent: new Agent({ initialState: { model, systemPrompt: ["test"], tools: [], messages: [] } }),
+			agent: new Agent({ initialState: { model, systemPrompt: ["test"], tools: [], messages } }),
 			sessionManager,
 			settings: Settings.isolated(),
 			modelRegistry,

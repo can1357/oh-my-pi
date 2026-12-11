@@ -1458,12 +1458,13 @@ function getBlockTextSlot(entry: SessionMessageEntry | CustomMessageEntry, block
 			};
 		}
 		if (!Array.isArray(message.content)) return undefined;
-		const block = message.content[blockIndex] as TextContent | undefined;
+		const content = message.content;
+		const block = content[blockIndex] as TextContent | undefined;
 		if (block?.type !== "text") return undefined;
 		return {
 			read: () => block.text,
 			write: value => {
-				block.text = value;
+				content[blockIndex] = { ...block, text: value };
 			},
 		};
 	}
@@ -1478,15 +1479,24 @@ function getBlockTextSlot(entry: SessionMessageEntry | CustomMessageEntry, block
 		};
 	}
 	if (!Array.isArray(entry.content)) return undefined;
-	const block = entry.content[blockIndex] as TextContent | undefined;
+	const content = entry.content;
+	const block = content[blockIndex] as TextContent | undefined;
 	if (block?.type !== "text") return undefined;
 	return {
 		read: () => block.text,
 		write: value => {
-			block.text = value;
+			content[blockIndex] = { ...block, text: value };
 		},
 	};
 }
+
+/** Projection needs only location, token accounting and tool-pair identity. */
+export type ShakeApplicationRegion =
+	| Pick<ToolResultShakeRegion, "kind" | "entry">
+	| Pick<ToolCallArgShakeRegion, "kind" | "entry" | "blockIndex" | "argKey" | "tokens">
+	| Pick<ToolExchangeCollapseRegion, "kind" | "entry" | "assistantEntry" | "toolCallId" | "toolName" | "callTokens">
+	| Pick<BlockShakeRegion | ProseShakeRegion, "kind" | "entry" | "blockIndex" | "start" | "end" | "tokens">
+	| Pick<ThinkingShakeRegion, "kind" | "entry">;
 
 /**
  * Pure mutation: replace a single region's content in place.
@@ -1505,10 +1515,11 @@ function getBlockTextSlot(entry: SessionMessageEntry | CustomMessageEntry, block
  *   shifts content indexes, so {@link applyShakeRegions} applies it last.
  */
 export function applyShakeRegion(
-	region: ShakeRegion,
+	region: ShakeApplicationRegion,
 	replacement: string,
 	replacementTokens: number,
 	level: ShakeActionLevel = "elide",
+	now = Date.now(),
 ): void {
 	if (region.kind === "toolResult") {
 		const message = region.entry.message as ToolResultMessage;
@@ -1521,7 +1532,7 @@ export function applyShakeRegion(
 			else if (index === replacementIndex) kept.push({ type: "text", text: replacement });
 		}
 		message.content = kept;
-		if (level === "elide") message.prunedAt = Date.now();
+		if (level === "elide") message.prunedAt = now;
 		invalidateMessageCache(message as AgentMessage);
 		return;
 	}
@@ -1529,13 +1540,16 @@ export function applyShakeRegion(
 		const message = region.entry.message as AssistantMessage;
 		const block = message.content[region.blockIndex];
 		if (block?.type !== "toolCall" || !block.arguments || typeof block.arguments !== "object") return;
-		(block.arguments as Record<string, unknown>)[region.argKey] = replacement;
+		message.content[region.blockIndex] = {
+			...block,
+			arguments: { ...block.arguments, [region.argKey]: replacement },
+		};
 		message.elidedOutputTokens = (message.elidedOutputTokens ?? 0) + Math.max(0, region.tokens - replacementTokens);
 		invalidateMessageCache(message);
 		return;
 	}
 	if (region.kind === "toolExchange") {
-		applyCollapsedExchanges([{ region, replacement, replacementTokens, regionNumber: 1 }]);
+		applyCollapsedExchanges([{ region, replacement, replacementTokens, regionNumber: 1 }], now);
 		return;
 	}
 	if (region.kind === "thinking") {
@@ -1558,15 +1572,20 @@ export function applyShakeRegion(
 
 function applyCollapsedExchanges(
 	exchanges: Array<{
-		region: ToolExchangeCollapseRegion;
+		region: Extract<ShakeApplicationRegion, { kind: "toolExchange" }>;
 		replacement: string;
 		replacementTokens: number;
 		regionNumber?: number;
 	}>,
+	now: number,
 ): void {
 	const byAssistant = new Map<
 		SessionMessageEntry,
-		Array<{ region: ToolExchangeCollapseRegion; replacement: string; regionNumber?: number }>
+		Array<{
+			region: Extract<ShakeApplicationRegion, { kind: "toolExchange" }>;
+			replacement: string;
+			regionNumber?: number;
+		}>
 	>();
 	for (const item of exchanges) {
 		const list = byAssistant.get(item.region.assistantEntry);
@@ -1574,7 +1593,6 @@ function applyCollapsedExchanges(
 		else byAssistant.set(item.region.assistantEntry, [item]);
 	}
 
-	const now = Date.now();
 	for (const [assistantEntry, group] of byAssistant) {
 		const assistant = assistantEntry.message as AssistantMessage;
 		const dropIds = new Set(group.map(item => item.region.toolCallId));
@@ -1598,7 +1616,10 @@ function applyCollapsedExchanges(
 
 		const lastBlock = keptContent.at(-1);
 		if (lastBlock?.type === "text") {
-			lastBlock.text = lastBlock.text.length > 0 ? `${lastBlock.text}\n${note}` : note;
+			keptContent[keptContent.length - 1] = {
+				...lastBlock,
+				text: lastBlock.text.length > 0 ? `${lastBlock.text}\n${note}` : note,
+			};
 		} else {
 			keptContent.push({ type: "text", text: note });
 		}
@@ -1606,6 +1627,15 @@ function applyCollapsedExchanges(
 		assistant.elidedOutputTokens = (assistant.elidedOutputTokens ?? 0) + Math.max(0, callTokensRemoved - 10);
 		invalidateMessageCache(assistant);
 	}
+}
+
+/** Content mutation inputs; planning metadata and original text are unnecessary at replay. */
+export interface ShakeApplicationItem {
+	region: ShakeApplicationRegion;
+	replacement: string;
+	replacementTokens: number;
+	level?: ShakeActionLevel;
+	regionNumber?: number;
 }
 
 /**
@@ -1616,22 +1646,22 @@ function applyCollapsedExchanges(
  * the content indexes other regions address.
  */
 export function applyShakeRegions(
-	items: Array<{
-		region: ShakeRegion;
-		replacement: string;
-		replacementTokens: number;
-		level?: ShakeActionLevel;
-		regionNumber?: number;
-	}>,
+	items: ShakeApplicationItem[],
+	now = Date.now(),
+	// The journal can track the persisted prefix of clipped text through this exact splice order.
+	observeSplice?: (
+		region: Extract<ShakeApplicationRegion, { kind: "block" | "prose" }>,
+		replacement: string,
+	) => (() => void) | undefined,
 ): void {
 	const exchanges: Array<{
-		region: ToolExchangeCollapseRegion;
+		region: Extract<ShakeApplicationRegion, { kind: "toolExchange" }>;
 		replacement: string;
 		replacementTokens: number;
 		regionNumber?: number;
 	}> = [];
 	const others: typeof items = [];
-	const thinking: ThinkingShakeRegion[] = [];
+	const thinking: Extract<ShakeApplicationRegion, { kind: "thinking" }>[] = [];
 	for (const item of items) {
 		if (item.region.kind === "thinking") {
 			thinking.push(item.region);
@@ -1652,8 +1682,11 @@ export function applyShakeRegions(
 		return bStart - aStart;
 	});
 	for (const { region, replacement, replacementTokens, level } of ordered) {
-		applyShakeRegion(region, replacement, replacementTokens, level);
+		const finish =
+			region.kind === "block" || region.kind === "prose" ? observeSplice?.(region, replacement) : undefined;
+		applyShakeRegion(region, replacement, replacementTokens, level, now);
+		finish?.();
 	}
-	if (exchanges.length > 0) applyCollapsedExchanges(exchanges);
-	for (const region of thinking) applyShakeRegion(region, "", 0);
+	if (exchanges.length > 0) applyCollapsedExchanges(exchanges, now);
+	for (const region of thinking) applyShakeRegion(region, "", 0, "elide", now);
 }

@@ -207,7 +207,9 @@ describe("planProgressiveShake", () => {
 				type: "toolCall",
 				id: "e1",
 				name: "edit",
-				arguments: { input: '@@:open "src/app.ts"\n@@:find\nold\n@@:rep\n*** Edit File: src/other.ts\n\\@@:open src/other.ts' },
+				arguments: {
+					input: '@@:open "src/app.ts"\n@@:find\nold\n@@:rep\n*** Edit File: src/other.ts\n\\@@:open src/other.ts',
+				},
 			},
 		]);
 		const editRes = toolResult("edit", multilineOutput("edit-ok", 60), { toolCallId: "e1" });

@@ -65,6 +65,8 @@ export interface PromptCacheStatus {
 	touchedAt: number;
 	/** Lifetime after the last touch; undefined when the provider never expires the entry. */
 	ttlMs?: number;
+	/** When the entry lapses: its lifetime after the last touch, or later while a keepalive holds it. Undefined with `ttlMs`. */
+	expiresAt?: number;
 	/** Prompt tokens of the request that wrote or last read the entry: what a warm cache serves. */
 	cachedTokens: number;
 	/** Estimated prompt tokens of the next request. */

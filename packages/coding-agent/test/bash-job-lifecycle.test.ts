@@ -158,9 +158,11 @@ it.skipIf(process.platform === "win32")(
 	async () => {
 		const script = dir.join("cleanup.sh");
 		const tool = new BashTool(session());
+		// The marker is renamed into place: a `>>` redirect creates it empty first, and Linux
+		// reports that creation to the watcher before the write lands.
 		await Bun.write(
 			script,
-			"trap 'sleep 0.2; printf cleaned >> cleaned; exit 0' TERM\nprintf 'ready\\n'\nwhile :; do :; done\n",
+			"trap 'sleep 0.2; printf cleaned > cleaned.tmp; mv cleaned.tmp cleaned; exit 0' TERM\nprintf 'ready\\n'\nwhile :; do :; done\n",
 		);
 		const ready = Promise.withResolvers<void>();
 		const result = await tool.execute(
