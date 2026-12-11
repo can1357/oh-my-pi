@@ -88,8 +88,6 @@ Global `{{ inlinePrelude.name }}`, documented here in full (no `read` needed):
 {% endfor %}
 {% endif %}
 
-~20+ homogeneous items, one yes/no, bucket or score question → `{% if py %}judge_batch{% else %}judgeBatch{% endif %}`, rubric fixed before reading; NEVER hand-scan the bulk, read only items it flags, doubts or fails on.
-
 <critical>
 NEVER repeat successful setup. Kernel-loss notice means reload setup.
 </critical>
