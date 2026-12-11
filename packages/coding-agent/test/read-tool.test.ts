@@ -169,15 +169,27 @@ describe("ReadTool with rev", () => {
 		expect(result.content.map(c => (c.type === "text" ? c.text : "")).join("\n")).toContain("member text");
 	});
 
-	it("never lets a grant for `notes` at a revision cover a read of `notes:1` there", () => {
+	it("lets a grant for one range at a revision cover every range of that file there", () => {
 		const tool = new ReadTool(makeSession());
-		// The revision may hold a literal `notes:1` entry, which execution would read instead.
 		const grants = getApprovalGrants(dir.join("agent"), "s1");
-		for (const key of tool.approvalCacheTargets({ path: "notes", rev: "HEAD" }) ?? []) {
+		for (const key of tool.approvalCacheTargets({ path: "a.ts:10-20", rev: "HEAD" }) ?? []) {
 			grants.record(approvalGrantKey("read", key), "read", "session");
 		}
 		const resolve = (args: object) => resolveApproval(tool, args, "always-ask-cached", {}, grants).policy;
-		expect(resolve({ path: "notes", rev: "HEAD" })).toBe("allow");
-		expect(resolve({ path: "notes:1", rev: "HEAD" })).toBe("prompt");
+		expect(resolve({ path: "a.ts:30-40", rev: "HEAD" })).toBe("allow");
+		expect(resolve({ path: "a.ts", rev: "HEAD" })).toBe("allow");
+		expect(resolve({ path: "a.ts:30-40", rev: "main" })).toBe("prompt");
+	});
+
+	it("reads a selector-shaped suffix at a revision as a selector even when a literal entry has that name", async () => {
+		const notes = runGitWithInput(repoDir, "first\nsecond\n", "hash-object", "-w", "--stdin");
+		const literal = runGitWithInput(repoDir, "literal entry\n", "hash-object", "-w", "--stdin");
+		const tree = runGitWithInput(repoDir, `100644 blob ${notes}\tnotes\n100644 blob ${literal}\tnotes:1\n`, "mktree");
+		const commit = runGit(repoDir, "commit-tree", tree, "-m", "selector-shaped literal name");
+
+		const result = await new ReadTool(makeSession()).execute("read-selector", { path: "notes:1", rev: commit });
+		const text = result.content.map(c => (c.type === "text" ? c.text : "")).join("\n");
+		expect(text).toContain("first");
+		expect(text).not.toContain("literal entry");
 	});
 });

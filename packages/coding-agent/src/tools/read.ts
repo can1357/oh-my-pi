@@ -977,6 +977,8 @@ const readSchema = type({
 });
 
 const MAX_READ_TREE_BLOB_BYTES = 32 * 1024 * 1024;
+/** A symlink blob holds only its target path; anything larger is not a target worth loading. */
+const MAX_SYMLINK_TARGET_BYTES = 4096;
 
 /** Range and display arguments other harnesses' read tools take, translated into inline `path` selectors. */
 const RANGE_ARGUMENT_KEYS = [
@@ -1564,16 +1566,10 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 			args && typeof args === "object" && "rev" in args && typeof args.rev === "string" ? args.rev.trim() : "";
 		const withoutImageQuestion = splitImageQuestionTarget(rawPath).path;
 		if (rawRev) {
-			// Execution prefers a literal `notes:1` entry in the revision's tree, which this sync hook
-			// cannot probe; a selector-looking suffix keys both readings, so a grant covers whichever
-			// file the read opens.
-			const { path: base, sel } = splitPathAndSel(withoutImageQuestion);
-			const keys: string[] = [];
-			for (const candidate of sel === undefined ? [base] : [withoutImageQuestion, base]) {
-				const key = approvalTargetKey(this.session.cwd, candidate);
-				if (key !== undefined) keys.push(approvalRevKey(rawRev, key));
-			}
-			return keys.length > 0 ? keys : undefined;
+			// At a revision a selector-shaped suffix is always a selector (no literal `notes:1` entry is
+			// probed), so one grant on the base path covers every range of that file at that revision.
+			const key = approvalTargetKey(this.session.cwd, splitPathAndSel(withoutImageQuestion).path);
+			return key === undefined ? undefined : [approvalRevKey(rawRev, key)];
 		}
 		const router = InternalUrlRouter.instance();
 		// Authorization must key what execution reads: an existing literal file like `notes:1` is
@@ -2536,18 +2532,9 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 		const readPath = imageQuestion.path;
 		const question = imageQuestion.question;
 		const gitRev = await resolveGitRev(this.session, rev, signal);
-		const literalAbs = path.resolve(this.session.cwd, expandPath(readPath));
-		const literalRel = toRepoRelPath(gitRev.repoRoot, literalAbs);
-		const literalEntry =
-			literalRel !== "" ? await gitRev.repo.treeEntryInfo(gitRev.commitSha, literalRel, signal) : null;
-		const { path: rawBasePath, sel } = literalEntry ? { path: readPath, sel: undefined } : splitPathAndSel(readPath);
-		if (
-			!literalEntry &&
-			rawBasePath.includes(":") &&
-			archiveFormatFromPath(rawBasePath.split(":", 1)[0]) !== undefined
-		) {
-			throw new ToolError(`Cannot combine \`rev\` with archive paths: ${rawBasePath}`);
-		}
+		// At a revision a selector-shaped suffix is always a selector, never part of a tree entry's name, so
+		// execution reads the file `approvalCacheTargets` keys. Other colons (`backup.zip:notes`) stay in the name.
+		const { path: rawBasePath, sel } = splitPathAndSel(readPath);
 		const parsedSel = parseSel(sel);
 		if (sel !== undefined && parsedSel.kind === "none") {
 			throw new ToolError(
@@ -2560,10 +2547,13 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 
 		const expandedBase = expandPath(rawBasePath);
 		const absPath = path.resolve(this.session.cwd, expandedBase);
-		const rel = literalEntry ? literalRel : toRepoRelPath(gitRev.repoRoot, absPath);
+		const rel = toRepoRelPath(gitRev.repoRoot, absPath);
 
-		const entry = literalEntry ?? (await gitRev.repo.treeEntryInfo(gitRev.commitSha, rel, signal));
+		const entry = await gitRev.repo.treeEntryInfo(gitRev.commitSha, rel, signal);
 		if (!entry) {
+			if (rawBasePath.includes(":") && archiveFormatFromPath(rawBasePath.split(":", 1)[0]) !== undefined) {
+				throw new ToolError(`Cannot combine \`rev\` with archive paths: ${rawBasePath}`);
+			}
 			throw new ToolError(`Path not found at git revision ${gitRev.rev}: ${rel || "."}`);
 		}
 
@@ -2591,7 +2581,12 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 					.done();
 			case VcsTreeNodeKind.Symlink: {
 				if (question !== undefined) throw new ToolError(IMAGE_QUESTION_SELECTOR_ERROR);
-				const linkBlob = await gitRev.repo.readTreeBlob(gitRev.commitSha, rel, 4096, signal);
+				if (entry.size > MAX_SYMLINK_TARGET_BYTES) {
+					throw new ToolError(
+						`Symlink '${rel}' at revision ${gitRev.rev} has a ${formatBytes(entry.size)} target, exceeding the ${formatBytes(MAX_SYMLINK_TARGET_BYTES)} limit.`,
+					);
+				}
+				const linkBlob = await gitRev.repo.readTreeBlob(gitRev.commitSha, rel, MAX_SYMLINK_TARGET_BYTES, signal);
 				const linkTarget = linkBlob.data.toString("utf8");
 				return toolResult<ReadToolDetails>({ rev: gitRev.rev })
 					.text(`Symlink at ${rel} (${gitRev.rev}) -> ${linkTarget}`)

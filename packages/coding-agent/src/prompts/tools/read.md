@@ -27,4 +27,4 @@ Sources:
 - PDF/DOCX/PPTX/XLSX/EPUB: extracted text; notebooks: editable cells; images: decoded inline.
 - Also, with selectors in help://read/sources (read it before first use):
   - SQLite, archives (ZIP, TAR, 7z, RAR and more), JSON/JSONL by jq filter, executable metadata, video, SVG as image, merge conflicts.
-- `rev`: read a file or directory at a git revision (branch, tag, commit SHA) instead of the working tree.
+- `rev`: read a file or directory at a git revision (branch, tag, commit SHA) instead of the working tree. At a revision a selector-shaped suffix is always a selector: `notes:1` selects lines of `notes`, never an entry named `notes:1`.
