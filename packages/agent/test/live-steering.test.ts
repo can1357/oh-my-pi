@@ -20,12 +20,14 @@ import type {
 } from "@oh-my-pi/pi-ai";
 import { createMockModel, type MockModel, type MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
+import { logger } from "@oh-my-pi/pi-utils";
 import { refusalRows } from "../../ai/test/helpers/refusing-admission";
 import {
 	createAssistantMessage,
 	createHarmonyMitigationModel,
 	createUserMessage,
 	gate,
+	refusalDisplayRows,
 	refuseFirstPreparation,
 } from "./helpers";
 
@@ -58,6 +60,7 @@ interface SteeredRunOptions {
 	first?: MockResponse;
 	tools?: AgentTool[];
 	getToolContext?: AgentLoopConfig["getToolContext"];
+	transformContext?: AgentLoopConfig["transformContext"];
 }
 
 /**
@@ -89,6 +92,7 @@ async function runSteered(
 		getSteeringMessages: async () => queue.splice(0),
 		waitForSteeringMessages: async () => {},
 		getToolContext: setup.getToolContext,
+		transformContext: setup.transformContext,
 	};
 	const context: AgentContext = { systemPrompt: [""], messages: [], tools: setup.tools ?? [] };
 	const run = agentLoop([createUserMessage("start")], context, config, undefined, streamFn);
@@ -309,6 +313,56 @@ describe("agent loop live steering", () => {
 		expect(ended.flatMap(userTexts)).toEqual(["start"]);
 		expect(agent.peekSteeringQueue()).toEqual([]);
 	});
+
+	it.each(refusalDisplayRows())(
+		"defers converted steering after a %s provider-view failure instead of rejecting its claim",
+		async (_, failure) => {
+			const steer = createUserMessage("deferred conversion");
+			const later = createUserMessage("later steering");
+			let failed = false;
+			let claimed: { rejected: boolean; claim: LiveSteerClaim | undefined } | undefined;
+			let reclaimed: LiveSteerClaim | undefined;
+			const logged: unknown[] = [];
+			const unregister = logger.registerLogSink(event => {
+				if (event.message === "Live steering conversion failed") logged.push(event.context?.error);
+			});
+			try {
+				const { contexts, transcript, events } = await runSteered(
+					async (live, queue) => {
+						queue.push(steer);
+						claimed = await live.claim(new AbortController().signal).then(
+							claim => ({ rejected: false, claim }),
+							() => ({ rejected: true, claim: undefined }),
+						);
+						queue.push(later);
+						reclaimed = await live.claim(new AbortController().signal);
+						reclaimed?.accept();
+					},
+					{
+						transformContext: async messages => {
+							if (!failed && messages.length === 1 && messages[0] === steer) {
+								failed = true;
+								throw failure;
+							}
+							return messages;
+						},
+					},
+				);
+
+				expect(claimed).toEqual({ rejected: false, claim: undefined });
+				expect(reclaimed).toBeUndefined();
+				expect(contexts).toHaveLength(2);
+				expect(contexts[1].slice(-2)).toEqual(["<user>deferred conversion</user>", "<user>later steering</user>"]);
+				expect(transcript.filter(message => message === steer)).toHaveLength(1);
+				expect(transcript.filter(message => message === later)).toHaveLength(1);
+				expect(events.filter(event => event.type === "agent_end")).toHaveLength(1);
+				expect(logged).toHaveLength(1);
+				expect(logged[0]).toBe(failure);
+			} finally {
+				unregister();
+			}
+		},
+	);
 });
 
 describe("live steering a refused request touched", () => {
@@ -1184,4 +1238,57 @@ describe("live steering a refused request touched", () => {
 			await expectTakenOnce(agent, mock, steer);
 		},
 	);
+
+	for (const refuses of [true, false]) {
+		it.each(refusalDisplayRows())(
+			`restores live steering after a %s dequeue failure (${refuses ? "accepted refusal" : "ordinary error"}) without rejecting its claim`,
+			async (_, failure, text) => {
+				let claimed: { rejected: boolean; claim: LiveSteerClaim | undefined } | undefined;
+				const logged: unknown[] = [];
+				const unregister = logger.registerLogSink(event => {
+					if (event.message === "Live steering dequeue failed") logged.push(event.context?.error);
+				});
+				const { agent, mock, running, opened } = steeredAgent(async (live, signal) => {
+					await live.wait(signal);
+					claimed = await live.claim(signal).then(
+						claim => ({ rejected: false, claim }),
+						() => ({ rejected: true, claim: undefined }),
+					);
+					return { content: ["provider finished"] };
+				});
+				let first = true;
+				agent.prepareQueuedMessages = async (_messages, _signal, _queue, onRefusal) => {
+					if (!first) return undefined;
+					first = false;
+					if (refuses) onRefusal?.(failure);
+					throw failure;
+				};
+				try {
+					await opened;
+					const steer = createUserMessage("restore this steering");
+					agent.steer(steer);
+					await running;
+
+					expect(claimed).toEqual({ rejected: false, claim: undefined });
+					expect(logged).toHaveLength(1);
+					expect(logged[0]).toBe(failure);
+					if (refuses) {
+						await expectWithheld(agent, mock, steer, text);
+						await expectTakenOnce(agent, mock, steer);
+					} else {
+						expect(
+							agent.state.messages.some(message => message.role === "assistant" && message.errorDispatchRefused),
+						).toBe(false);
+						expect(mock.calls).toHaveLength(2);
+						expect(agent.state.messages.filter(message => message === steer)).toHaveLength(1);
+						expect(agent.peekSteeringQueue()).toEqual([]);
+						await agent.prompt("later explicit input");
+						expect(mock.calls).toHaveLength(3);
+					}
+				} finally {
+					unregister();
+				}
+			},
+		);
+	}
 });

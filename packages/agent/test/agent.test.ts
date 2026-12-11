@@ -36,6 +36,8 @@ import {
 	createAssistantMessage,
 	createUserMessage,
 	earlierSettledOf,
+	onceStringifiedRefusal,
+	refusalDisplayRows,
 	gate,
 	withToolCall,
 } from "./helpers";
@@ -1387,6 +1389,115 @@ describe("Agent", () => {
 				rejecting.release();
 				remaining.release();
 			}
+		},
+	);
+
+	it("does not consume a refusal's usable display for absent telemetry", async () => {
+		const { refusal, text } = onceStringifiedRefusal();
+		const logged: unknown[] = [];
+		const unregister = logger.registerLogSink(event => {
+			if (event.message === "Agent run threw") logged.push(event.context?.error);
+		});
+		const agent = scriptedAgent((stream, options) => {
+			options?.onDispatchRefusal?.(refusal);
+			stream.fail(new Error("later provider failure"));
+		});
+		const events = record(agent);
+		try {
+			await agent.prompt("refuse without telemetry");
+
+			expect(lastAssistant(agent)).toMatchObject({
+				stopReason: "error",
+				errorDispatchRefused: true,
+				errorMessage: text,
+			});
+			expect(events.filter(event => event.type === "agent_end")).toHaveLength(1);
+			expect(logged).toHaveLength(1);
+			expect(logged[0]).toBe(refusal);
+		} finally {
+			unregister();
+		}
+	});
+
+	it.each(refusalDisplayRows())(
+		"projects a live provider's %s refusal without losing its original or terminal boundary",
+		async (_, refusal, text) => {
+			let calls = 0;
+			let offered = false;
+			const logged: Array<{ error: unknown; caught: unknown }> = [];
+			const unregister = logger.registerLogSink(event => {
+				if (event.message === "Agent run threw")
+					logged.push({ error: event.context?.error, caught: event.context?.err });
+			});
+			const agent = scriptedAgent((stream, options) => {
+				if (++calls > 1) {
+					finish(stream, createAssistantMessage([{ type: "text", text: "later request answered" }]));
+					return;
+				}
+				offered = typeof options?.onDispatchRefusal === "function";
+				options?.onDispatchRefusal?.(refusal);
+				stream.fail(new Error("later provider failure"));
+			});
+			const events = record(agent);
+			try {
+				const completion = await agent.prompt("refuse while live").then(
+					() => ({ rejected: false, error: undefined }),
+					error => ({ rejected: true, error }),
+				);
+
+				expect(offered).toBe(true);
+				expect(completion.rejected).toBe(false);
+				expect(events.filter(event => event.type === "agent_end")).toHaveLength(1);
+				expect(lastAssistant(agent)).toMatchObject({
+					stopReason: "error",
+					errorDispatchRefused: true,
+					errorMessage: text,
+					errorStatus: undefined,
+					errorId: undefined,
+				});
+				expect(logged).toHaveLength(1);
+				expect(logged[0].error).toBe(refusal);
+				expect(logged[0].caught).toBe(refusal);
+				expect(agent.state.isStreaming).toBe(false);
+				await agent.prompt("later explicit input");
+				expect(calls).toBe(2);
+				expect(events.filter(event => event.type === "agent_end")).toHaveLength(2);
+				expect(lastAssistant(agent)).toMatchObject({
+					stopReason: "stop",
+					content: [{ type: "text", text: "later request answered" }],
+				});
+			} finally {
+				unregister();
+			}
+		},
+	);
+
+	it.each(refusalDisplayRows().slice(1))(
+		"retains ordinary %s provider conversion failure without inventing a refusal",
+		async (_, failure, _text, conversionError) => {
+			let calls = 0;
+			const agent = scriptedAgent(stream => {
+				if (++calls === 1) stream.fail(failure);
+				else finish(stream, createAssistantMessage([{ type: "text", text: "later request answered" }]));
+			});
+			const events = record(agent);
+			const completion = await agent.prompt("ordinary failure").then(
+				() => ({ rejected: false, error: undefined }),
+				error => ({ rejected: true, error }),
+			);
+
+			expect(completion.rejected).toBe(true);
+			if (conversionError) expect(completion.error).toBe(conversionError);
+			else expect(completion.error).toBeInstanceOf(TypeError);
+			expect(events.filter(event => event.type === "agent_end")).toHaveLength(0);
+			expect(
+				agent.state.messages.some(message => message.role === "assistant" && message.errorDispatchRefused),
+			).toBe(false);
+			expect(agent.state.isStreaming).toBe(false);
+			await agent.prompt("later explicit input");
+			expect(calls).toBe(2);
+			expect(events.filter(event => event.type === "agent_end")).toHaveLength(1);
+			expect(lastAssistant(agent)).toMatchObject({ stopReason: "stop" });
 		},
 	);
 

@@ -58,6 +58,7 @@ import {
 	createUserMessage,
 	earlierSettledOf,
 	gate,
+	refusalDisplayRows,
 	withToolCall,
 } from "./helpers";
 
@@ -4466,19 +4467,21 @@ describe("tool starts owned by a refused run", () => {
 	);
 
 	for (const boundary of ["work", "stop"] as const) {
-		it.each(refusals)(
+		it.each([...refusals, ...refusalDisplayRows().slice(1)])(
 			`discards produced ${boundary} asides returned with %s without committing or starting thunks`,
-			async (_, refusal) => {
+			async (_, refusal, text) => {
 				const runRefusal = owner();
 				const returning = gate();
 				const discarded: string[] = [];
+				const discardReasons: Error[] = [];
 				let commits = 0;
 				let thunkCalls = 0;
 				const first = Object.assign(createUserMessage("first ready aside"), {
 					[ASIDE_MESSAGE_COMMIT]: () => {
 						commits++;
 					},
-					[ASIDE_MESSAGE_DISCARD]: () => {
+					[ASIDE_MESSAGE_DISCARD]: (reason: Error) => {
+						discardReasons.push(reason);
 						discarded.push("first");
 					},
 				});
@@ -4486,7 +4489,8 @@ describe("tool starts owned by a refused run", () => {
 					[ASIDE_MESSAGE_COMMIT]: () => {
 						commits++;
 					},
-					[ASIDE_MESSAGE_DISCARD]: () => {
+					[ASIDE_MESSAGE_DISCARD]: (reason: Error) => {
+						discardReasons.push(reason);
 						discarded.push("last");
 					},
 				});
@@ -4531,6 +4535,10 @@ describe("tool starts owned by a refused run", () => {
 				const settled = await outcome;
 
 				expect(discarded).toEqual(["first", "last"]);
+				expect(discardReasons.map(reason => reason.message)).toEqual([text, text]);
+				if (text === "Request refused") {
+					for (const reason of discardReasons) expect(reason.cause).toBe(refusal);
+				}
 				expect(commits).toBe(0);
 				expect(thunkCalls).toBe(0);
 				expect(eventsOf(events, "message_end").map(event => event.message)).not.toContain(first);
@@ -4604,4 +4612,78 @@ describe("tool starts owned by a refused run", () => {
 			},
 		);
 	}
+
+	it.each(refusalDisplayRows().slice(1))(
+		"discards ready asides when a follow-up refuses with %s before rejecting",
+		async (_, refusal, text) => {
+			const runRefusal = owner();
+			const followingUp = gate();
+			const discarded: Error[] = [];
+			let commits = 0;
+			const aside = Object.assign(createUserMessage("ready before follow-up"), {
+				[ASIDE_MESSAGE_COMMIT]: () => {
+					commits++;
+				},
+				[ASIDE_MESSAGE_DISCARD]: (reason: Error) => {
+					discarded.push(reason);
+				},
+			});
+			const loop = startLoop({
+				runRefusal,
+				responses: [DONE],
+				getAsideMessages: async () => [aside],
+				getFollowUpMessages: async () => {
+					await followingUp.wait();
+					runRefusal.refuse(refusal);
+					throw refusal;
+				},
+			});
+			const completion = Array.fromAsync(loop.stream).then(
+				() => ({ rejected: false, error: undefined }),
+				error => ({ rejected: true, error }),
+			);
+			await followingUp.entered;
+			followingUp.release();
+			const settled = await completion;
+
+			expect(discarded).toHaveLength(1);
+			expect(discarded[0].message).toBe(text);
+			expect(discarded[0].cause).toBe(refusal);
+			expect(commits).toBe(0);
+			expect(settled.rejected).toBe(true);
+			expect(settled.error).toBe(refusal);
+			expect(loop.mock.calls).toHaveLength(1);
+		},
+	);
+
+	it.each(refusalDisplayRows().slice(1))(
+		"retains ordinary %s aside conversion failure without a refusal fallback",
+		async (_, failure, _text, conversionError) => {
+			let discarded = false;
+			const aside = Object.assign(createUserMessage("ready before an ordinary thunk error"), {
+				[ASIDE_MESSAGE_DISCARD]: () => {
+					discarded = true;
+				},
+			});
+			const loop = startLoop({
+				responses: [DONE],
+				getAsideMessages: async () => [
+					aside,
+					() => {
+						throw failure;
+					},
+				],
+			});
+			const settled = await Array.fromAsync(loop.stream).then(
+				() => ({ rejected: false, error: undefined }),
+				error => ({ rejected: true, error }),
+			);
+
+			expect(settled.rejected).toBe(true);
+			if (conversionError) expect(settled.error).toBe(conversionError);
+			else expect(settled.error).toBeInstanceOf(TypeError);
+			expect(discarded).toBe(false);
+			expect(loop.mock.calls).toHaveLength(1);
+		},
+	);
 });

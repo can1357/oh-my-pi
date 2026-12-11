@@ -4,6 +4,7 @@
  */
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "bun:test";
 import { type } from "@oh-my-pi/omptype";
+import { Agent } from "@oh-my-pi/pi-agent-core";
 import { agentLoop } from "@oh-my-pi/pi-agent-core/agent-loop";
 import {
 	type ChatUsageEvent,
@@ -29,10 +30,11 @@ import {
 	type MockResponse,
 } from "@oh-my-pi/pi-ai/providers/mock";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
+import { logger } from "@oh-my-pi/pi-utils";
 import { context, SpanStatusCode, trace } from "@opentelemetry/api";
 import { AsyncLocalStorageContextManager } from "@opentelemetry/context-async-hooks";
 import { InMemorySpanExporter, type ReadableSpan, SimpleSpanProcessor, TracerProvider } from "@opentelemetry/sdk-trace";
-import { createUserMessage } from "./helpers";
+import { createUserMessage, onceStringifiedRefusal, refusalDisplayRows } from "./helpers";
 
 const exporter = new InMemorySpanExporter();
 let provider: TracerProvider;
@@ -308,6 +310,69 @@ describe("agent-loop OTEL instrumentation", () => {
 		expect(chat?.status.code).toBe(SpanStatusCode.ERROR);
 		expect(chat?.attributes[GenAIAttr.ErrorType]).toBe("error");
 		expect(chat?.attributes[GenAIAttr.ResponseFinishReasons]).toEqual(["error"]);
+	});
+
+	const singleConversion = onceStringifiedRefusal();
+	it.each([
+		...refusalDisplayRows().map(([label, refusal, text]) => ({ label, refusal, spanText: text, terminalText: text })),
+		{
+			label: "single conversion",
+			refusal: singleConversion.refusal,
+			spanText: singleConversion.text,
+			terminalText: "Request refused",
+		},
+	])("ends the real chat span and refused turn for $label", async ({ refusal, spanText, terminalText }) => {
+		const mock = createMockModel({ handler: { content: ["later answered"] } });
+		const logged: unknown[] = [];
+		const unregister = logger.registerLogSink(event => {
+			if (event.message === "Agent run threw") logged.push(event.context?.error);
+		});
+		let first = true;
+		const agent = new Agent({
+			initialState: { model: mock.model },
+			telemetry: {},
+			streamFn: (model, ctx, options) => {
+				if (!first) return mock.stream(model, ctx, options);
+				first = false;
+				options?.onDispatchRefusal?.(refusal);
+				const stream = new AssistantMessageEventStream();
+				stream.fail(new Error("later provider failure"));
+				return stream;
+			},
+		});
+		const ends: AgentMessage[][] = [];
+		agent.subscribe(event => {
+			if (event.type === "agent_end") ends.push(event.messages);
+		});
+		try {
+			await agent.prompt("refuse with telemetry");
+
+			const chats = spansByName(`chat ${mock.id}`);
+			expect(chats).toHaveLength(1);
+			expect(chats[0].status).toEqual({ code: SpanStatusCode.ERROR, message: spanText });
+			expect(chats[0].attributes[GenAIAttr.ErrorType]).toBe("Error");
+			if (refusal instanceof Error) {
+				expect(chats[0].events.find(event => event.name === "exception")?.attributes).toMatchObject({
+					"exception.type": refusal.name,
+					"exception.message": refusal.message,
+					"exception.stacktrace": refusal.stack,
+				});
+			}
+			expect(agent.state.messages.at(-1)).toMatchObject({
+				role: "assistant",
+				stopReason: "error",
+				errorDispatchRefused: true,
+				errorMessage: terminalText,
+			});
+			expect(ends).toHaveLength(1);
+			expect(logged).toHaveLength(1);
+			expect(logged[0]).toBe(refusal);
+			await agent.prompt("later explicit input");
+			expect(ends).toHaveLength(2);
+			expect(agent.state.messages.at(-1)).toMatchObject({ role: "assistant", stopReason: "stop" });
+		} finally {
+			unregister();
+		}
 	});
 
 	it("captures request/response content when captureMessageContent is true", async () => {

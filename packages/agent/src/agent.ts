@@ -29,7 +29,7 @@ import { createDispatchRefusalRecord, type DispatchRefusalRecord } from "@oh-my-
 import { openAIResponsesReplaysNativeHistory } from "@oh-my-pi/pi-ai/providers/openai-responses-state";
 import type { HarmonyAuditEvent } from "@oh-my-pi/pi-ai/utils/harmony-leak";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
-import { Laps, logger } from "@oh-my-pi/pi-utils";
+import { errorMessage as formatErrorMessage, Laps, logger } from "@oh-my-pi/pi-utils";
 import {
 	AgentLoopError,
 	abortReasonText,
@@ -91,6 +91,15 @@ function defaultConvertToLlm(messages: AgentMessage[]): Message[] {
 				m.role === "assistant" || m.role === "user" || m.role === "developer" || m.role === "toolResult",
 		),
 	);
+}
+
+/** Display text for an accepted refusal whose own string conversion can fail; preserves ordinary messages verbatim. */
+function refusalDisplayMessage(value: unknown): string {
+	try {
+		return formatErrorMessage(value);
+	} catch {
+		return "Request refused";
+	}
 }
 
 /**
@@ -2554,9 +2563,9 @@ export class Agent {
 			const failure = record.outcome(err);
 			const rawErrorMessage = stoppedForAbort
 				? abortReasonText(loopSignal)
-				: failure instanceof Error
-					? failure.message
-					: String(failure);
+				: dispatchRefused
+					? refusalDisplayMessage(failure)
+					: formatErrorMessage(failure);
 			const errorMessage = this.#sanitizeToolText?.(rawErrorMessage) ?? rawErrorMessage;
 			const errorModel = requestModel ?? this.#state.model ?? model;
 			const errorStatus = stoppedForAbort || dispatchRefused ? undefined : AIError.status(err);

@@ -11,6 +11,39 @@ export function afterQueuedJobs(): Promise<void> {
 	return promise;
 }
 
+/** Refusal values that exercise ordinary Error display and failed string conversion. */
+export function refusalDisplayRows(): [string, unknown, string, Error | undefined][] {
+	const conversionError = new Error("refusal conversion failed");
+	return [
+		["Error", new Error("original refusal"), "original refusal", undefined],
+		["null-prototype", Object.create(null), "Request refused", undefined],
+		[
+			"throwing toString",
+			{
+				toString() {
+					throw conversionError;
+				},
+			},
+			"Request refused",
+			conversionError,
+		],
+	];
+}
+
+/** A refusal whose display conversion succeeds once, then fails on any later use. */
+export function onceStringifiedRefusal() {
+	const text = "first refusal display";
+	let converted = false;
+	const refusal = {
+		toString() {
+			if (converted) throw new Error("refusal was already converted");
+			converted = true;
+			return text;
+		},
+	};
+	return { refusal, text };
+}
+
 /** Creates a Codex model whose provider policy enables Harmony leak mitigation. */
 export function createHarmonyMitigationModel(): Model<"openai-codex-responses"> {
 	return buildModel({

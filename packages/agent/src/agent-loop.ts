@@ -57,7 +57,15 @@ import {
 } from "@oh-my-pi/pi-ai/utils/harmony-leak";
 import { isDsmlLeakRecoveryTarget, removeDsmlToolMarkupLeak } from "@oh-my-pi/pi-ai/utils/dsml-leak";
 import { createDispatchRefusalRecord, type DispatchRefusalRecord } from "@oh-my-pi/pi-ai/utils/transport-fetch";
-import { cloneJsonTree, Laps, logger, sanitizeText, structuredCloneJSON, toError } from "@oh-my-pi/pi-utils";
+import {
+	cloneJsonTree,
+	errorMessage,
+	Laps,
+	logger,
+	sanitizeText,
+	structuredCloneJSON,
+	toError,
+} from "@oh-my-pi/pi-utils";
 import { INTENT_FIELD } from "@oh-my-pi/pi-wire";
 import { LiveSteeringChannel } from "./live-steering";
 import { agentPauseGate } from "./pause";
@@ -1274,6 +1282,23 @@ function injectExecutionAdditionalContext(
 	return contextMessage;
 }
 
+function refusalDiscardError(value: unknown): Error {
+	try {
+		return toError(value);
+	} catch {
+		return new Error("Request refused", { cause: value });
+	}
+}
+
+function refusalTelemetryError(value: unknown): unknown {
+	if (value instanceof Error) return value;
+	try {
+		return errorMessage(value);
+	} catch {
+		return "Request refused";
+	}
+}
+
 /**
  * Resolve aside entries at the moment the loop is about to inject them. Each entry
  * is either a ready {@link AgentMessage} or a sync thunk evaluated here so the
@@ -1281,20 +1306,20 @@ function injectExecutionAdditionalContext(
  * up-to-the-injection state — e.g. dropping late diagnostics a newer edit
  * superseded. Kept sync so it can never stall the loop.
  */
-function resolveAsides(entries: AsideMessage[] | undefined, owner: AgentOperationOwner): AgentMessage[] {
+function resolveAsides(entries: AsideMessage[] | undefined, record: DispatchRefusalRecord): AgentMessage[] {
 	if (!entries || entries.length === 0) {
-		owner.complete();
+		record.throwIfRefused();
 		return [];
 	}
 	const out: AgentMessage[] = [];
 	let consumed = 0;
 	try {
 		for (const entry of entries) {
-			owner.complete();
+			record.throwIfRefused();
 			consumed++;
 			const message = typeof entry === "function" ? entry() : entry;
 			if (message) out.push(message);
-			owner.complete();
+			record.throwIfRefused();
 		}
 	} catch (error) {
 		// Ready entries were already produced, even behind a thunk that must not start after refusal.
@@ -1302,8 +1327,9 @@ function resolveAsides(entries: AsideMessage[] | undefined, owner: AgentOperatio
 			const entry = entries[consumed];
 			if (typeof entry !== "function") out.push(entry);
 		}
-		discardAsides(out, toError(error));
-		throw error;
+		const reason = record.refusal ? refusalDiscardError(record.refusal.error) : toError(error);
+		discardAsides(out, reason);
+		throw record.outcome(error);
 	}
 	return out;
 }
@@ -2045,7 +2071,7 @@ async function runLoopBody(
 					if (steering.length > 0) deliveryLaps = steeringLaps;
 					if (hasMoreToolCalls) {
 						// Mid-work: fold any non-interrupting asides into the next turn alongside steering.
-						const asides = signal?.aborted ? [] : resolveAsides(await config.getAsideMessages?.("work"), owner);
+						const asides = signal?.aborted ? [] : resolveAsides(await config.getAsideMessages?.("work"), record);
 						steeringLaps.lap("asidesMs");
 						pendingMessages = asides.length > 0 ? [...steering, ...asides] : steering;
 					} else {
@@ -2079,15 +2105,16 @@ async function runLoopBody(
 			const lateSteering = signal?.aborted ? [] : (await config.getSteeringMessages?.(signal)) || [];
 			owner.complete();
 			yieldLaps.lap("steeringMs");
-			const asideMessages = signal?.aborted ? [] : resolveAsides(await config.getAsideMessages?.("stop"), owner);
+			const asideMessages = signal?.aborted ? [] : resolveAsides(await config.getAsideMessages?.("stop"), record);
 			yieldLaps.lap("asidesMs");
 			let followUpMessages: AgentMessage[];
 			try {
 				followUpMessages = signal?.aborted ? [] : (await config.getFollowUpMessages?.(signal)) || [];
 				owner.complete();
 			} catch (error) {
-				discardAsides(asideMessages, toError(error));
-				throw error;
+				const reason = record.refusal ? refusalDiscardError(record.refusal.error) : toError(error);
+				discardAsides(asideMessages, reason);
+				throw record.outcome(error);
 			}
 			yieldLaps.lap("followUpMs");
 			if (lateSteering.length > 0 || asideMessages.length > 0 || followUpMessages.length > 0) {
@@ -2996,11 +3023,13 @@ async function streamAssistantResponse(
 		owner.complete();
 		return result;
 	} catch (err) {
-		failChatSpan(telemetry, chatSpan, {
-			errorObject: err,
-			responseHeaders: capturedHeaders,
-			baseUrl: model.baseUrl,
-		});
+		if (chatSpan) {
+			failChatSpan(telemetry, chatSpan, {
+				errorObject: record.refusal ? refusalTelemetryError(record.outcome(err)) : err,
+				responseHeaders: capturedHeaders,
+				baseUrl: model.baseUrl,
+			});
+		}
 		throw err;
 	}
 }
