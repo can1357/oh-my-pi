@@ -19,7 +19,7 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import type { VcsGitRepo } from "@oh-my-pi/pi-natives";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
-import { BINARY_SNIFF_BYTES, formatBytes, isEnoent, isProbablyBinaryHeader } from "@oh-my-pi/pi-utils";
+import { BINARY_SNIFF_BYTES, formatBytes, isEnoent, isFsError, isProbablyBinaryHeader } from "@oh-my-pi/pi-utils";
 import { parseDirtyPathsWithStatus } from "../../autoresearch/git";
 import {
 	type Attribution,
@@ -547,6 +547,8 @@ async function loadFile(
 	journal: ChangeJournal | null,
 	signal?: AbortSignal,
 ): Promise<FileChange | PendingFile | "skip" | undefined> {
+	// Checked here, right before the entry is read: a parent swapped for a link after an earlier check would escape.
+	await assertInside(root, file);
 	const absolute = path.join(root, file);
 	if (head.mode === "160000") {
 		const stat = await fs.lstat(absolute).catch(error => {
@@ -722,14 +724,20 @@ function readerOf(
 	};
 }
 
+/** Whether `error` says a path has nothing at it: it is missing, or a parent of it is no directory. */
+function isAbsent(error: unknown): boolean {
+	return isEnoent(error) || (isFsError(error) && error.code === "ENOTDIR");
+}
+
 /**
- * Throws when the directory holding `file` resolves, through a symlinked ancestor, outside `realRoot`
- * (the realpath of the checkout). The final component is not resolved: Git reads it literally.
- * A missing directory holds no file to read.
+ * Throws when the directory holding `file` resolves, through a symlinked ancestor, outside the
+ * checkout `root`. The final component is not resolved: Git reads it literally. A missing directory
+ * holds no file to read.
  */
-async function assertInside(realRoot: string, root: string, file: string): Promise<void> {
+async function assertInside(root: string, file: string): Promise<void> {
+	const realRoot = await fs.realpath(root);
 	const realDir = await fs.realpath(path.dirname(path.join(root, file))).catch(error => {
-		if (isEnoent(error)) return undefined;
+		if (isAbsent(error)) return undefined;
 		throw error;
 	});
 	if (realDir === undefined) return;
@@ -737,6 +745,15 @@ async function assertInside(realRoot: string, root: string, file: string): Promi
 	if (rel === ".." || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) {
 		throw new Error(`${file} lies outside the worktree through a symlinked directory; redraft.`);
 	}
+}
+
+/** Refuses a target's shape and compiles its grep, the checks that come before any file is touched. */
+function targetPattern(target: SelectionTarget): RegExp | undefined {
+	if (target.path === undefined && target.grep === undefined) {
+		throw new Error("Name a path, units, or grep pattern.");
+	}
+	if (target.units?.length && target.path === undefined) throw new Error("Units need a path.");
+	return target.grep === undefined ? undefined : new RegExp(target.grep);
 }
 
 /** The kind of a worktree entry from its git mode: `undefined` for a directory, `null` when absent. */
@@ -916,7 +933,11 @@ export class Draft {
 	 */
 	async take(target: SelectionTarget, signal?: AbortSignal): Promise<string> {
 		if (target.path !== undefined) return this.#select(target, true, await this.#read(target.path, signal));
-		if (target.grep !== undefined) await this.#readAll(signal);
+		if (target.grep !== undefined) {
+			// A bad request is refused before every unread path is loaded.
+			targetPattern(target);
+			await this.#readAll(signal);
+		}
 		return this.#select(target, true, undefined);
 	}
 
@@ -956,12 +977,8 @@ export class Draft {
 
 	/** `named`: what `target.path` resolved to; `undefined` for a target without a path, which covers every file the draft has read. */
 	#select(target: SelectionTarget, take: boolean, named: Named | undefined): string {
-		if (target.path === undefined && target.grep === undefined) {
-			throw new Error("Name a path, units, or grep pattern.");
-		}
-		if (target.units?.length && target.path === undefined) throw new Error("Units need a path.");
+		const pattern = targetPattern(target);
 		const files = named?.files ?? this.#files;
-		const pattern = target.grep === undefined ? undefined : new RegExp(target.grep);
 		// Plan every file before changing any: a unit missing from one file rejects the whole request.
 		const plans = files.map(file => ({ file, ops: this.#targetOps(file, target.units, pattern) }));
 		// A bare path selects every unit of the file, so refuse when that adds lines of no agent in scope.
@@ -990,7 +1007,7 @@ export class Draft {
 				touched++;
 			}
 		}
-		if (pattern && touched === 0 && !plans.some(plan => plan.ops !== "whole")) {
+		if (pattern && touched === 0) {
 			throw new Error(`No change line matches /${target.grep}/.`);
 		}
 		return `${take ? "Selected" : "Deselected"} ${touched} change line(s).`;
@@ -1021,7 +1038,8 @@ export class Draft {
 			if (units?.length && !units.every(unit => unit === "1" || unit === "1a")) {
 				throw new Error(`${file.path} is a whole-file change; it has only unit 1.`);
 			}
-			return "whole";
+			// A grep matches lines of text, and a whole-file change has none: it is never selected by a grep.
+			return pattern ? [] : "whole";
 		}
 		const { hunks } = lineAttribution(file);
 		const ops: ChangeOp[] = [];
@@ -1138,17 +1156,14 @@ export class Draft {
 	}
 
 	/**
-	 * Refuses unread paths that no longer hold what the draft recorded: one reached through a symlinked
-	 * directory that now leads outside the checkout, or one whose kind (absent, symlink, file) changed.
+	 * Refuses unread paths whose kind (absent, symlink, file) changed since the draft was made.
 	 * Content changes of a path that is still a file or symlink are read as they are.
 	 */
 	async #checkUnread(entries: readonly UnreadFile[]): Promise<void> {
-		const realRoot = await fs.realpath(this.root);
 		await Promise.all(
 			entries.map(async entry => {
-				await assertInside(realRoot, this.root, entry.path);
 				const stat = await fs.lstat(path.join(this.root, entry.path)).catch(error => {
-					if (!isEnoent(error)) throw error;
+					if (!isAbsent(error)) throw error;
 					return undefined;
 				});
 				const kind = entryKind(stat ? worktreeMode(stat) : null);
