@@ -280,6 +280,20 @@ function painter(model: SwipeDeckModel, options: { readonly reduceMotion?: boole
 }
 
 describe("swipe deck in the terminal", () => {
+	it.each([
+		["right", "★ Keep"],
+		["left", "− Drop"],
+		["s", "» Skipped"],
+	])("shows the previous card's verdict after pressing %s", (key, verdict) => {
+		const { model, press } = deck(`<form>
+			<booldeck yes="Keep" no="Drop" yes-icon="★" no-icon="−"><card name="draft">Keep draft?</card></booldeck>
+			<booldeck yes-icon="Y" no-icon="N"><card name="next">Continue?</card></booldeck>
+		</form>`);
+		const { rows } = painter(model, { reduceMotion: true });
+		press(key);
+		expect(rows(76).join("\n")).toContain(`${verdict}  Keep draft?`);
+	});
+
 	it("draws the top card's question on its face, what the last card got, and the tally once done", () => {
 		const { model, press } = deck();
 		const { rows } = painter(model, { reduceMotion: true });
@@ -312,7 +326,7 @@ describe("swipe deck in the terminal", () => {
 		expect(rows(76).some(row => row.includes("✎ ship it"))).toBe(true);
 		press("right");
 		const decided = rows(76);
-		expect(decided.some(row => row.includes("♥ Fix ✎  N+1 queries in /orders"))).toBe(true);
+		expect(decided.some(row => row.includes("✓ Fix ✎  N+1 queries in /orders"))).toBe(true);
 		expect(decided.some(row => row.includes("✎ ship it"))).toBe(false);
 	});
 

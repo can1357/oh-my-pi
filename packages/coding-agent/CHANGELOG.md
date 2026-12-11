@@ -21,7 +21,7 @@
 
 ### Changed
 
-- Tern's `<booldeck>` Yes and No buttons show `✓` and `✕` by default and accept custom symbols through `yes-icon` and `no-icon` ([#22471](https://github.com/can1357/oh-my-pi/pull/22471) by [@ATRI-KWAII](https://github.com/ATRI-KWAII))
+- Tern's `<booldeck>` Yes and No buttons and the terminal's previous verdict show `✓` and `✕` by default and accept custom symbols through `yes-icon` and `no-icon`. Cards in nested decks use the nearest deck's labels in tooltips, stamps, and submitted answer text unless the card overrides them. ([#22471](https://github.com/can1357/oh-my-pi/pull/22471) by [@ATRI-KWAII](https://github.com/ATRI-KWAII))
 - Tern renders streamed images at their final size as soon as they appear and places consecutive images side by side.
 - Prompt-cache warming now uses only known low-cost refreshes: first-party Anthropic pre-warming and one-token Amazon Bedrock Converse requests. OpenRouter, gateways and proxies, Factory Droid, and Bedrock’s Anthropic Messages routes let their caches expire instead. If an Anthropic endpoint rejects pre-warming, OMP stops refreshing rather than replaying the request.
 - The `cache` indicator assumes a five-minute prompt-cache lifetime when the model declares none. For Claude subscriptions, `providers.anthropic.cacheKeepalive` is now on by default: while it keeps the cache warm, OMP skips its own refresh requests and does not compact on resume.
