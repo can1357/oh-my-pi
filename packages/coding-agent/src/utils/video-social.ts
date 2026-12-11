@@ -197,7 +197,8 @@ async function fetchMediaFollowing(
 		const location = response.status >= 300 && response.status < 400 ? response.headers.get("location") : null;
 		if (location === null) return { response, url: current };
 		await response.body?.cancel().catch(() => undefined);
-		if (hops >= MAX_MEDIA_REDIRECTS) throw new DownloadRefusedError(`the media of ${post.url} redirects too many times`);
+		if (hops >= MAX_MEDIA_REDIRECTS)
+			throw new DownloadRefusedError(`the media of ${post.url} redirects too many times`);
 		current = mediaUrl(post, URL.parse(location, current)?.href ?? location);
 	}
 }
