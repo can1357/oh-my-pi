@@ -1,4 +1,4 @@
-import { toNumber } from "@oh-my-pi/pi-catalog/utils";
+import { toBoolean, toNumber } from "@oh-my-pi/pi-catalog/utils";
 import { isRecord } from "@oh-my-pi/pi-utils/type-guards";
 import { ProviderHttpError } from "../error";
 import type {
@@ -31,10 +31,6 @@ function sanitizeCode(value: unknown): string | undefined {
 		.trim()
 		.slice(0, 24);
 	return cleaned || undefined;
-}
-
-function optionalBoolean(value: unknown): boolean | undefined {
-	return typeof value === "boolean" ? value : undefined;
 }
 
 function planTitle(subscription: unknown): string | undefined {
@@ -170,13 +166,13 @@ async function fetchMistralUsage(params: UsageFetchParams, ctx: UsageFetchContex
 	// A failed subscription refresh reuses the last known flag so missing data
 	// does not turn a usable account into an exhausted one.
 	const vibePayg =
-		(isRecord(vibeDetail) ? optionalBoolean(vibeDetail.payg_enabled) : undefined) ??
-		(isRecord(subscription) ? optionalBoolean(subscription.vibe_payg_enabled) : undefined) ??
-		optionalBoolean(ctx.previousReport?.metadata?.vibePaygEnabled);
+		toBoolean(isRecord(vibeDetail) ? vibeDetail.payg_enabled : undefined) ??
+		toBoolean(isRecord(subscription) ? subscription.vibe_payg_enabled : undefined) ??
+		toBoolean(ctx.previousReport?.metadata?.vibePaygEnabled);
 	const apiPayg =
-		(isRecord(apiDetail) ? optionalBoolean(apiDetail.payg_enabled) : undefined) ??
-		(isRecord(subscription) ? optionalBoolean(subscription.payg_enabled) : undefined) ??
-		optionalBoolean(ctx.previousReport?.metadata?.apiPaygEnabled);
+		toBoolean(isRecord(apiDetail) ? apiDetail.payg_enabled : undefined) ??
+		toBoolean(isRecord(subscription) ? subscription.payg_enabled : undefined) ??
+		toBoolean(ctx.previousReport?.metadata?.apiPaygEnabled);
 	const limits = [
 		budgetLimit({
 			id: "mistral:vibe-budget",
@@ -205,8 +201,7 @@ async function fetchMistralUsage(params: UsageFetchParams, ctx: UsageFetchContex
 	// official probe failure keeps the prior ID instead of splitting the
 	// workspace into duplicate account columns.
 	const customerId = isRecord(whoami) ? sanitizeCode(whoami.customer_id) : undefined;
-	const accountId =
-		customerId ?? (official ? sanitizeCode(ctx.previousReport?.metadata?.accountId) : undefined);
+	const accountId = customerId ?? (official ? sanitizeCode(ctx.previousReport?.metadata?.accountId) : undefined);
 	if (accountId) metadata.accountId = accountId;
 
 	return {

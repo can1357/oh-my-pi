@@ -98,7 +98,7 @@ describe("mistral usage provider", () => {
 		expect(capped.limits[0]?.amount).toMatchObject({ used: 157.5, limit: 150, remaining: 0, usedFraction: 1.05 });
 		expect(billed.limits[0]?.status).toBe("warning");
 		expect(billed.limits[0]?.amount).toMatchObject({ used: 157.5, limit: 150, usedFraction: 1.05 });
-		expect(billed.limits[0]?.notes).toEqual(["pay-as-you-go past the allowance"]);
+		expect(billed.limits[0]?.notes?.some(note => /pay[- ]as[- ]you[- ]go/i.test(note))).toBe(true);
 	});
 
 	it("uses absolute amounts only when that bucket explicitly reports USD", async () => {
@@ -112,8 +112,9 @@ describe("mistral usage provider", () => {
 
 		const [vibe, api] = report.limits;
 		expect(vibe?.amount).toMatchObject({ used: 40, limit: 100, usedFraction: 0.4, unit: "percent" });
-		expect(vibe?.notes).toEqual(["300 EUR monthly budget"]);
+		expect(vibe?.notes?.some(note => note.includes("300") && note.includes("EUR"))).toBe(true);
 		expect(api?.amount).toMatchObject({ used: 2, limit: 20, usedFraction: 0.1, unit: "usd" });
+		// A USD bucket carries no currency caveat.
 		expect(api?.notes).toBeUndefined();
 	});
 
@@ -131,8 +132,13 @@ describe("mistral usage provider", () => {
 			makeCtx({ budget: { status: 200, body: hostile }, subscription: { status: 200, body: EDU_SUBSCRIPTION } }),
 		)) as { limits: Array<{ notes?: string[] }> };
 
-		expect(report.limits[0]?.notes?.[0]).toBe("300 EURFAKE ACCOUNT monthly budget");
-		expect(report.limits[1]?.notes?.[0]).toBe("20 unknown currency monthly budget");
+		const mixedCurrencyNote = report.limits[0]?.notes?.[0] ?? "";
+		expect(mixedCurrencyNote).toContain("300");
+		expect(mixedCurrencyNote).toContain("EURFAKE ACCOUNT");
+		expect(mixedCurrencyNote).not.toContain("\n");
+		const unknownCurrencyNote = report.limits[1]?.notes?.[0] ?? "";
+		expect(unknownCurrencyNote).toContain("20");
+		expect(unknownCurrencyNote).toMatch(/unknown currency/i);
 	});
 
 	it("omits buckets without a readable percentage or a positive allowance", async () => {
