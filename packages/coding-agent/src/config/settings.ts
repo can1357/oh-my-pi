@@ -907,6 +907,7 @@ export class Settings {
 	#savePromise?: Promise<void>;
 	#projectSaveTimer?: NodeJS.Timeout;
 	#projectSavePromise?: Promise<void>;
+	#projectWritesFrozen = false;
 	/** In-flight layer refresh; concurrent strict reloads share it, others queue behind it. */
 	#activeReload?: { kind: LayerRefreshKind; promise: Promise<void> };
 	/** Whether {@link startWatching} is active. */
@@ -1647,10 +1648,22 @@ export class Settings {
 		this.#syncConfigPolls();
 	}
 
-	/**
-	 * Flush any pending saves to disk.
-	 * Call before exit to ensure all changes are persisted.
-	 */
+	/** Drain debounced writes before journals and their workspace are handed to `omp mv`. */
+	async freezeProjectWrites(): Promise<void> {
+		this.#projectWritesFrozen = true;
+		try {
+			await this.flush();
+		} catch (error) {
+			this.#projectWritesFrozen = false;
+			throw error;
+		}
+	}
+
+	thawProjectWrites(): void {
+		this.#projectWritesFrozen = false;
+	}
+
+	/** Flush pending writes before exit or a change of workspace. */
 	async flush(): Promise<void> {
 		if (this.#mirror) return this.#forwardRefresh(this.#mirror, { op: "flush" });
 		if (this.#saveTimer) {
@@ -2266,6 +2279,7 @@ export class Settings {
 	 * Set a model role in the current project's settings layer.
 	 */
 	setProjectModelRole(role: ModelRole | string, modelId: string): void {
+		if (this.#projectWritesFrozen) throw new Error("Project settings are frozen for a move");
 		if (this.#mirror) return this.#forward(this.#mirror, { op: "setProjectModelRole", role, modelId });
 		this.#setProjectModelRoleValue(role, modelId);
 		this.#captureRuntimeModelRoleOverride(role);
@@ -2275,6 +2289,7 @@ export class Settings {
 	 * Clear a model role from the current project's settings layer.
 	 */
 	clearProjectModelRole(role: ModelRole | string): void {
+		if (this.#projectWritesFrozen) throw new Error("Project settings are frozen for a move");
 		if (this.#mirror) return this.#forward(this.#mirror, { op: "clearProjectModelRole", role });
 		this.#setProjectModelRoleValue(role, null);
 		this.#captureRuntimeModelRoleOverride(role);

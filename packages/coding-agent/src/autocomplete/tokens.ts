@@ -122,6 +122,24 @@ export function hasPromptTextBeforeSlash(
 	return textBeforeCursor.slice(0, slashStart).trim() !== "";
 }
 
+/** A mid-draft `/name subprefix` ending at the caret; paths, later words and partial token spans do not qualify. */
+export function getMidPromptSlashArgument(
+	lines: readonly string[],
+	cursorLine: number,
+	textBeforeCursor: string,
+): { commandName: string; argumentPrefix: string; prefix: string } | null {
+	if (!textBeforeCursor.includes("/") || /\S/.test(lines[cursorLine]?.charAt(textBeforeCursor.length) ?? "")) {
+		return null;
+	}
+	const match = /(?:^|\s)(\/([\w-]+)[ \t]+([\w-]*))$/.exec(textBeforeCursor);
+	if (!match) return null;
+	const prefix = match[1]!;
+	if (!hasPromptTextBeforeSlash(lines, cursorLine, textBeforeCursor, textBeforeCursor.length - prefix.length)) {
+		return null;
+	}
+	return { commandName: match[2]!, argumentPrefix: match[3]!, prefix };
+}
+
 export const MODEL_MENTION_CONTEXT_RE = /(?:^|\s)(\^[^\s]*)$/;
 
 /**
