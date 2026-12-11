@@ -77,6 +77,7 @@ import { MemoryReflectTool } from "./memory-reflect";
 import { MemoryRetainTool } from "./memory-retain";
 import { MemoryWakeTool } from "./memory-wake";
 import { MemoryZoomTool } from "./memory-zoom";
+import { hasOptmemBackend, hasRecallBackend, hasReflectBackend } from "./memory-tool-support";
 import { wrapToolWithMetaNotice } from "./output-meta";
 import { ReadTool } from "./read";
 import { type PlanProposalHandler, specialToolCommands } from "./resolve";
@@ -875,10 +876,12 @@ async function buildBuiltinToolPlan(
 				cfgCheckpointEnabled.get(session.settings) &&
 				((session.taskDepth ?? 0) === 0 || requestedTools !== undefined)
 			);
-		if (name === "retain" || name === "recall" || name === "reflect") {
-			return ["hindsight", "mnemopi"].includes(cfgMemoryBackend.get(session.settings));
-		}
+		if (name === "retain" || name === "recall") return hasRecallBackend(session);
+		if (name === "reflect") return hasReflectBackend(session);
 		if (name === "memory_edit") return cfgMemoryBackend.get(session.settings) === "mnemopi";
+		if (name === "memory_zoom" || name === "memory_compress" || name === "memory_wake" || name === "memory_forget") {
+			return hasOptmemBackend(session);
+		}
 		if (name === "manage_skill")
 			return (
 				cfgAutolearnEnabled.get(session.settings) &&
@@ -888,7 +891,7 @@ async function buildBuiltinToolPlan(
 			return (
 				cfgAutolearnEnabled.get(session.settings) &&
 				((session.taskDepth ?? 0) === 0 || requestedTools !== undefined) &&
-				["hindsight", "mnemopi", "local"].includes(cfgMemoryBackend.get(session.settings))
+				(cfgMemoryBackend.get(session.settings) === "local" || hasRecallBackend(session))
 			);
 		}
 		if (name === "task") return canUseTaskTool(session);
