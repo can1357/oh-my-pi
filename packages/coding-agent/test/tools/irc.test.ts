@@ -34,13 +34,14 @@ interface FakeSession {
 	setError: (error: Error) => void;
 }
 
-function makeFakeSession(): FakeSession {
+function makeFakeSession(options: { collabReplica?: boolean } = {}): FakeSession {
 	let outcome: "injected" | "woken" = "injected";
 	let nextError: Error | null = null;
 	const delivered: IrcMessage[] = [];
 	const relayed: CustomMessage[] = [];
 	const session = {
 		isStreaming: true,
+		isCollabReplica: () => options.collabReplica === true,
 		deliverIrcMessage: async (msg: IrcMessage) => {
 			if (nextError) {
 				const err = nextError;
@@ -396,6 +397,46 @@ describe("IRC", () => {
 			expect(receipt).toEqual({ to: "0-Parked", outcome: "failed", error: "revive exploded" });
 			// Failed revival never enqueues: the message is lost, not buffered.
 			expect(bus.take("0-Parked")).toBeUndefined();
+		});
+
+		it("refuses a collab guest replica before any mailbox takes the message", async () => {
+			const replica = makeFakeSession({ collabReplica: true });
+			registry.register({ id: "0-Replica", displayName: "task", kind: "sub", session: replica.session });
+
+			const receipt = await send("0-Main", "0-Replica", "run with guest creds?");
+			expect(receipt).toEqual({
+				to: "0-Replica",
+				outcome: "failed",
+				error: expect.stringContaining("collab guest replica"),
+			});
+			expect(replica.delivered).toEqual([]);
+			expect(bus.take("0-Replica")).toBeUndefined();
+		});
+
+		it("does not hand a collab guest replica's message to a pending waiter", async () => {
+			const replica = makeFakeSession({ collabReplica: true });
+			registry.register({ id: "0-Replica", displayName: "task", kind: "sub", session: replica.session });
+
+			const controller = new AbortController();
+			let received: unknown = "pending";
+			const waiting = bus.wait("0-Replica", {}, 1000, controller.signal).then(msg => {
+				received = msg;
+				return msg;
+			});
+			const receipt = await send("0-Main", "0-Replica", "run with guest creds?");
+			expect(receipt).toEqual({
+				to: "0-Replica",
+				outcome: "failed",
+				error: expect.stringContaining("collab guest replica"),
+			});
+			await new Promise(resolve => setTimeout(resolve, 5));
+			expect(received).toBe("pending");
+			expect(replica.delivered).toEqual([]);
+			expect(bus.take("0-Replica")).toBeUndefined();
+
+			// Abort cleans up the still-pending waiter.
+			controller.abort(new Error("cancelled"));
+			await expect(waiting).rejects.toThrow("cancelled");
 		});
 	});
 

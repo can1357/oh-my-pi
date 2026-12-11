@@ -100,9 +100,12 @@ export async function executeSend(
 		const recipient = registry.get(to);
 		const unavailable =
 			!recipient || recipient.status === "aborted" || (!recipient.session && !IrcBus.global().hasReceiver(to));
+		// A receipt error is the delivery authority: a recipient that is live remotely has no local pid,
+		// so local registry absence alone must not claim it is not running.
+		const reason = unavailable && !receipt.error ? "is not running" : "could not receive the message";
 		text =
 			receipt.outcome === "failed"
-				? `Failed: ${to} ${unavailable ? "is not running" : "could not receive the message"}. ${receipt.error ?? ""}`.trimEnd()
+				? `Failed: ${to} ${reason}. ${receipt.error ?? ""}`.trimEnd()
 				: receipt.outcome === "revived"
 					? `Queued for ${to} (was parked; revived).`
 					: `Delivered to ${to}.`;
