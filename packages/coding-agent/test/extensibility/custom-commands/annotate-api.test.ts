@@ -456,12 +456,10 @@ describe("annotation delivery release authority", () => {
 								annotations: [{ scope: "file", path: "src/value.ts", occurrence: 1, note }],
 							});
 						}
-						const source =
-							kind === "text"
-								? { kind: "text" as const, text: "reviewed line" }
-								: { kind: "diff" as const, diff: DIFF };
-						if (action === "open") {
-							await api.open({ source, deliver: "send" });
+						if (action === "open" && kind === "text") {
+							await api.open({ source: { kind: "text", text: "reviewed line" }, deliver: "send" });
+						} else if (action === "open") {
+							await api.open({ source: { kind: "diff", diff: DIFF }, deliver: "send" });
 						} else if (kind === "text") {
 							await api.submit({
 								source: { kind: "text", text: "reviewed line" },

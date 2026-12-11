@@ -757,7 +757,8 @@ describe("AgentSession advisor auto-resume suppression", () => {
 
 			const send = session.sendCustomMessage.bind(session);
 			vi.spyOn(session, "sendCustomMessage").mockImplementation(async (message, options) => {
-				if (message.customType !== ADVISOR_TYPE) return send(message, options);
+				if (typeof message === "string" || message.customType !== ADVISOR_TYPE) return send(message, options);
+				if (message.content === undefined) throw new Error("advisor message content missing");
 				// The payload comes from the real advisor's advise tool, not a hand-built test card.
 				const result =
 					route === "streaming delivery"
@@ -795,9 +796,11 @@ describe("AgentSession advisor auto-resume suppression", () => {
 			);
 			expect(advisorMock?.calls.length).toBeGreaterThan(0);
 			expect(recordedUserMessages(session.messages, retained)).toBe(0);
-			expect(session.agent.peekSteeringQueue().map(message => JSON.stringify(message.content))).toEqual([
-				expect.stringContaining(retained),
-			]);
+			expect(
+				session.agent
+					.peekSteeringQueue()
+					.map(message => JSON.stringify("content" in message ? message.content : undefined)),
+			).toEqual([expect.stringContaining(retained)]);
 			expect(session.agent.hasQueuedMessages()).toBe(true);
 			expect(session.agent.hasDeliverableQueuedMessages()).toBe(false);
 			session.setAdvisorEnabled(false);

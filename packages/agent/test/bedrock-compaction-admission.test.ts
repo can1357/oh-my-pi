@@ -13,7 +13,7 @@ import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { TempDir } from "@oh-my-pi/pi-utils/temp";
 import { refusalRows } from "../../ai/test/helpers/refusing-admission";
 import { fixtureModel } from "../../catalog/test/helpers/ucatalog1";
-import { hold } from "../../coding-agent/test/helpers/queued-message-fixtures";
+import { gate } from "./helpers/queued-message-preparation";
 import { compactionSse, v1Response } from "./helpers/compaction-responses";
 import { withEnvValues as withEnv } from "./helpers/uagent2";
 
@@ -296,9 +296,9 @@ async function expectSignedRequest(request: InferenceRequest | undefined, protoc
 
 /** A gate on the Nth STS exchange: `held` resolves once that exchange is waiting, which stays unanswered until `release`. */
 function credentialGate(exchange = 1) {
-	const pending = hold();
+	const pending = gate();
 	return {
-		held: pending.reached,
+		held: pending.entered,
 		release: pending.release,
 		hold: (call: number) => {
 			if (call !== exchange) return undefined;

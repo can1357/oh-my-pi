@@ -34,8 +34,7 @@ interface HostToolContext extends AgentToolContext {
 
 /** `getToolContext` handing each tool its loop call context, as hosts do. */
 export function withToolCall(toolCall?: ToolCallContext): AgentToolContext {
-	const context: HostToolContext = { toolCall };
-	return context;
+	return { toolCall } as AgentToolContext;
 }
 
 /** The `earlierSettled` of the call a tool runs for; the loop config must use {@link withToolCall}. */

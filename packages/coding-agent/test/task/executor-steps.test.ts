@@ -8,7 +8,7 @@ import { afterEach, describe, expect, it, vi } from "bun:test";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async/job-manager";
 import { IrcBus } from "@oh-my-pi/pi-coding-agent/irc/bus";
-import type { AgentSession, AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { AgentSession, type AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { FileEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { type ExecutorOptions, runSubprocess } from "@oh-my-pi/pi-coding-agent/task/executor";
 import { readStepProgress } from "@oh-my-pi/pi-coding-agent/task/steps";
@@ -188,7 +188,7 @@ describe("retained executor assignment authority", () => {
 			});
 			expect(first.exitCode).toBe(0);
 			const worker = AgentRegistry.global().get(id)?.session;
-			if (!worker) throw new Error("retained executor session missing");
+			if (!(worker instanceof AgentSession)) throw new Error("retained executor session missing");
 			refuseFirstPreparation(worker.agent, new RangeError("worker preparation refused"));
 			await worker.followUp(retained);
 			await worker.waitForIdle();
