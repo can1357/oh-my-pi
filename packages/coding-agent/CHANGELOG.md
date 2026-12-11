@@ -4,7 +4,7 @@
 
 ### Added
 
-- Search your Hindsight bank's curated mental models with the new `search_mental_models` tool, available when `memory.backend` is `hindsight`.
+- Search your Hindsight bank's curated mental models with the new `search_mental_models` tool, available when `memory.backend` is `hindsight` ([#22550](https://github.com/can1357/oh-my-pi/pull/22550) by [@clssck](https://github.com/clssck)).
 
 ## [19.5.0] - 2026-12-11
 
