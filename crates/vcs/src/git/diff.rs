@@ -82,6 +82,7 @@ impl GitRepo {
 			options.max_bytes,
 			options.max_input_bytes,
 			options.skip_large_files,
+			true,
 		)?;
 		// Reuse the first patch's allocation; single-file requests need no
 		// joining copy. Reserve the remaining bytes once for multi-file patches.
@@ -141,7 +142,8 @@ impl GitRepo {
 		}
 		let repo = self.gix()?;
 		let changes = collect_changes(&repo, options)?;
-		// `max_bytes` caps patch text, which numstat never returns.
+		// `max_bytes` caps patch text, which numstat never returns; drop each
+		// patch as soon as it is counted so peak memory stays at one file.
 		let rendered = render_changes(
 			&repo,
 			&changes,
@@ -150,6 +152,7 @@ impl GitRepo {
 			None,
 			options.max_input_bytes,
 			options.skip_large_files,
+			false,
 		)?;
 		Ok(changes
 			.into_iter()
@@ -314,7 +317,7 @@ impl GitRepo {
 			None
 		};
 		let changes = tree_changes(&repo, parent_tree.as_ref(), Some(&tree), &[])?;
-		for rendered in render_changes(&repo, &changes, 3, false, None, None, false)? {
+		for rendered in render_changes(&repo, &changes, 3, false, None, None, false, true)? {
 			text.push_str(&rendered.text);
 		}
 
@@ -896,6 +899,7 @@ fn render_changes(
 	max_bytes: Option<usize>,
 	max_input_bytes: Option<usize>,
 	skip_large_files: bool,
+	keep_text: bool,
 ) -> Result<Vec<Rendered>> {
 	let roots = if changes.iter().any(|change| change.worktree_new) {
 		gix::diff::blob::pipeline::WorktreeRoots {
@@ -938,6 +942,7 @@ fn render_changes(
 					{
 						return Err(Error::OutputTooLarge { operation: "diffText", limit });
 					}
+					let text = if keep_text { text } else { String::new() };
 					out.push(Rendered { text, added: None, removed: None, skipped: true });
 					continue;
 				}
@@ -946,13 +951,16 @@ fn render_changes(
 			}
 		}
 		let budget = max_bytes.map(|limit| RenderBudget { limit, already: total });
-		let rendered = render_change(repo, &mut cache, change, context, binary_patch, budget)?;
+		let mut rendered = render_change(repo, &mut cache, change, context, binary_patch, budget)?;
 		cache.clear_resource_cache_keep_allocation();
 		total += rendered.text.len();
 		if let Some(limit) = max_bytes
 			&& total > limit
 		{
 			return Err(Error::OutputTooLarge { operation: "diffText", limit });
+		}
+		if !keep_text {
+			rendered.text = String::new();
 		}
 		out.push(rendered);
 	}

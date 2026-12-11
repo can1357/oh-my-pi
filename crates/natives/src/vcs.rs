@@ -1160,8 +1160,10 @@ impl VcsGitRepo {
 	) -> Promise<Vec<VcsLogEntry>> {
 		const TAG: &str = "vcs.logCommits";
 		let options = options.into();
+		// Same deadline the reftable CLI fallback applies to `git log`.
+		let timeout_ms = u32::try_from(omp_vcs::git::COMMAND_TIMEOUT.as_millis()).unwrap_or(u32::MAX);
 		let repo = self.inner.clone();
-		let ct = task::CancelToken::new(None, signal);
+		let ct = task::CancelToken::new(Some(timeout_ms), signal);
 		task::blocking_mapped(TAG, ct, rich_error, canceled_error, move |ct| {
 			if ct.heartbeat().is_err() {
 				return Err(omp_vcs::Error::Canceled);
