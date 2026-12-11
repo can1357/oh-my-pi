@@ -54,7 +54,7 @@ function budgetLimit(args: {
 	id: string;
 	label: string;
 	detail: unknown;
-	payg: boolean;
+	payg: boolean | undefined;
 	provider: UsageFetchParams["provider"];
 }): UsageLimit | null {
 	if (!isRecord(args.detail) || !Object.keys(args.detail).length) return null;
@@ -74,7 +74,7 @@ function budgetLimit(args: {
 	// Renderers hard-code `$` for `unit: "usd"`: only a bucket that explicitly
 	// reports USD gets absolute amounts, every other currency stays percent.
 	if (currency !== "USD") notes.push(`${budget} ${currency ?? "unknown currency"} monthly budget`);
-	if (args.payg) notes.push("pay-as-you-go past the allowance");
+	if (args.payg === true) notes.push("pay-as-you-go past the allowance");
 	return {
 		id: args.id,
 		label: args.label,
@@ -90,8 +90,17 @@ function budgetLimit(args: {
 						unit: "usd",
 					})
 				: percentUsageAmount(Math.min(pct, 100)),
-		// With pay-as-you-go, usage past 100% bills instead of stopping.
-		status: args.payg && usedFraction >= 1 ? "warning" : usageStatus(usedFraction),
+		// With pay-as-you-go, usage past 100% bills instead of stopping. An
+		// unknown PAYG state past the allowance is reported as unknown, never
+		// as a hard cap the account may not have.
+		status:
+			usedFraction >= 1
+				? args.payg === true
+					? "warning"
+					: args.payg === false
+						? "exhausted"
+						: "unknown"
+				: usageStatus(usedFraction),
 		...(notes.length > 0 ? { notes } : {}),
 	};
 }
@@ -158,14 +167,16 @@ async function fetchMistralUsage(params: UsageFetchParams, ctx: UsageFetchContex
 	const apiDetail = budget.api_budget;
 	// Per Vibe's account view, the budget's own `payg_enabled` wins over the
 	// subscription's; the API budget falls back to the subscription's API flag.
+	// A failed subscription refresh reuses the last known flag so missing data
+	// does not turn a usable account into an exhausted one.
 	const vibePayg =
 		(isRecord(vibeDetail) ? optionalBoolean(vibeDetail.payg_enabled) : undefined) ??
 		(isRecord(subscription) ? optionalBoolean(subscription.vibe_payg_enabled) : undefined) ??
-		false;
+		optionalBoolean(ctx.previousReport?.metadata?.vibePaygEnabled);
 	const apiPayg =
 		(isRecord(apiDetail) ? optionalBoolean(apiDetail.payg_enabled) : undefined) ??
 		(isRecord(subscription) ? optionalBoolean(subscription.payg_enabled) : undefined) ??
-		false;
+		optionalBoolean(ctx.previousReport?.metadata?.apiPaygEnabled);
 	const limits = [
 		budgetLimit({
 			id: "mistral:vibe-budget",
@@ -187,10 +198,16 @@ async function fetchMistralUsage(params: UsageFetchParams, ctx: UsageFetchContex
 	const metadata: Record<string, unknown> = { endpoint: budgetUrl };
 	const plan = planTitle(subscription);
 	if (plan) metadata.subscriptionPlan = plan;
+	if (vibePayg !== undefined) metadata.vibePaygEnabled = vibePayg;
+	if (apiPayg !== undefined) metadata.apiPaygEnabled = apiPayg;
 	// `whoami.customer_id` is the stable workspace identity the billing
-	// payloads lack; mapping it lets same-workspace keys dedupe.
+	// payloads lack; mapping it lets same-workspace keys dedupe. A transient
+	// official probe failure keeps the prior ID instead of splitting the
+	// workspace into duplicate account columns.
 	const customerId = isRecord(whoami) ? sanitizeCode(whoami.customer_id) : undefined;
-	if (customerId) metadata.accountId = customerId;
+	const accountId =
+		customerId ?? (official ? sanitizeCode(ctx.previousReport?.metadata?.accountId) : undefined);
+	if (accountId) metadata.accountId = accountId;
 
 	return {
 		provider: params.provider,

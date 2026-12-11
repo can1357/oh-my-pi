@@ -1,6 +1,6 @@
 import { describe, expect, it } from "bun:test";
 import type { FetchImpl } from "@oh-my-pi/pi-ai";
-import type { UsageFetchContext } from "../src/usage";
+import type { UsageFetchContext, UsageReport } from "../src/usage";
 import { mistralUsageProvider } from "../src/usage/mistral";
 
 // Live `/v1/billing/*` answer shape for a Mistral Education (EDU) plan key.
@@ -185,5 +185,60 @@ describe("mistral usage provider", () => {
 	it("shows no usage when the key may not read the organization's budget", async () => {
 		expect(await fetchUsage(makeCtx({ budget: { status: 403, body: { detail: "Forbidden" } } }))).toBeNull();
 		expect(await fetchUsage(makeCtx({ budget: { status: 404, body: { detail: "Not Found" } } }))).toBeNull();
+	});
+
+	it("keeps the last PAYG state when the subscription refresh fails", async () => {
+		const overBudget = {
+			vibe_budget: { usage_percentage: 105, initial_budget: 150, currency: "USD", reset_at: "2026-12-01T00:00:00Z" },
+			api_budget: { usage_percentage: 0, initial_budget: 0, currency: "USD", reset_at: "2026-12-01T00:00:00Z" },
+		};
+		const previousReport: UsageReport = {
+			provider: "mistral",
+			fetchedAt: 0,
+			limits: [],
+			metadata: { vibePaygEnabled: true },
+		};
+		const freshCtx = makeCtx({
+			budget: { status: 200, body: overBudget },
+			subscription: { status: 500, body: {} },
+		});
+		const retried = (await fetchUsage({ ...freshCtx, previousReport })) as {
+			limits: Array<{ status: string }>;
+			metadata: Record<string, unknown>;
+		};
+		const fresh = (await fetchUsage(freshCtx)) as { limits: Array<{ status: string }> };
+
+		// A failed subscription read cannot turn PAYG into a hard cap.
+		expect(retried.limits[0]?.status).toBe("warning");
+		expect(retried.metadata.vibePaygEnabled).toBe(true);
+		// Without a remembered flag the overage state is unknown, not exhausted.
+		expect(fresh.limits[0]?.status).toBe("unknown");
+	});
+
+	it("keeps the workspace identity when the official whoami probe fails", async () => {
+		const previousReport: UsageReport = {
+			provider: "mistral",
+			fetchedAt: 0,
+			limits: [],
+			metadata: { accountId: "cust_123" },
+		};
+		const failingCtx = {
+			...makeCtx({
+				budget: { status: 200, body: EDU_BUDGET },
+				subscription: { status: 200, body: EDU_SUBSCRIPTION },
+				whoami: { status: 500, body: {} },
+			}),
+			previousReport,
+		};
+		const official = (await fetchUsage(failingCtx, "https://api.mistral.ai/v1")) as {
+			metadata: Record<string, unknown>;
+		};
+		const proxied = (await fetchUsage(failingCtx, "https://proxy.example.com/v1")) as {
+			metadata: Record<string, unknown>;
+		};
+
+		expect(official.metadata.accountId).toBe("cust_123");
+		// A proxy report must not claim the identity learned on the official host.
+		expect(proxied.metadata.accountId).toBeUndefined();
 	});
 });
