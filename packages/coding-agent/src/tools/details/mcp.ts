@@ -1,4 +1,5 @@
-import { sanitizeText } from "@oh-my-pi/pi-utils";
+import type { AgentToolResult } from "@oh-my-pi/pi-agent-core";
+import { isRecord, sanitizeText, tryParseJson } from "@oh-my-pi/pi-utils";
 import type { MCPProgress } from "../mcp-progress";
 import type { OutputMeta } from "../output-meta-format";
 import { flattenLine } from "@oh-my-pi/pi-tui/text/sanitize";
@@ -89,6 +90,24 @@ export interface MCPToolDetails {
 	progress?: MCPProgress;
 	/** Structured output metadata (set by the spill wrapper when output is truncated to an artifact). */
 	meta?: OutputMeta;
+}
+
+/** Shell and eval signal failure separately. Keep the model's marker on diagnostics and mixed replies. */
+export function programmaticMCPErrorText(result: AgentToolResult<unknown>, text: string): string {
+	const { details } = result;
+	const prefix = "Error: ";
+	if (
+		result.content.length !== 1 ||
+		!text.startsWith(prefix) ||
+		!isRecord(details) ||
+		typeof details.serverName !== "string" ||
+		typeof details.mcpToolName !== "string"
+	) {
+		return text;
+	}
+	const payload = text.slice(prefix.length);
+	const start = payload.trimStart()[0];
+	return (start === "{" || start === "[") && tryParseJson(payload) !== null ? payload : text;
 }
 
 /** Registry prefix every minted MCP tool name carries. */
