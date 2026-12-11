@@ -8,7 +8,7 @@
 
 ### Added
 
-- Mention computer use to bring it into a session: `@computer` (or `@int:`) offers **Computer use**, and sending the prompt turns it on as `/computer on` does
+- Mention computer use or the browser to bring it into a session: `@computer` / `@browser` (or `@int:`) offers **Computer use** / **Browser**, and sending the prompt turns it on for the session, as `/computer on` does
 - Right-click a running or queued job under Tern’s working row to open its details or cancel just that job.
 
 - Repeated thinking-only reasoning-extraction refusals can recover without sharing tool output with another model: omp tries configured fallbacks first, then one lower-effort request when available. The next tool round uses the original effort.

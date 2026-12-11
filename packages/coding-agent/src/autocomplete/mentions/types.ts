@@ -14,7 +14,7 @@ import type { AutocompleteItem } from "../autocomplete";
 
 /**
  * Built-in mention categories, with Files first by default. `vcs` holds repository refs and GitHub
- * items alike; `integrations` holds MCP resources and mentionable eval preludes (computer use).
+ * items alike; `integrations` holds MCP resources and mentionable eval preludes (computer, browser).
  */
 export type MentionCategoryId = "files" | "models" | "chat" | "vcs" | "integrations" | "ssh" | "secrets";
 
