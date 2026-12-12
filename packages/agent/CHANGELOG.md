@@ -8,7 +8,7 @@
 
 ### Fixed
 
-- Model requests no longer wait for an extra event-loop turn when subscribers have caught up ([#PRNUM](https://github.com/can1357/oh-my-pi/pull/PRNUM) by [@itskaism](https://github.com/itskaism)).
+- Model requests no longer wait for an extra event-loop turn when subscribers have caught up ([#22674](https://github.com/can1357/oh-my-pi/pull/22674) by [@itskaism](https://github.com/itskaism)).
 - Shake no longer rewrites tool-call arguments with placeholders or compacted excerpts, which models copied into new calls; an oversized call input is reclaimed by collapsing its whole exchange into an emptied call plus a note in its result.
 
 ## [19.5.1] - 2026-12-11
