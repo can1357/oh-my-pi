@@ -27,6 +27,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import IO
 
+from robomp.git_ops import pool_git_identity, robomp_git_dir, robomp_git_env
+
 log = logging.getLogger(__name__)
 
 
@@ -114,20 +116,30 @@ def compute_key(repo_dir: Path, *, target: str | None = None) -> str:
     paths fold in as a fixed null hash so the key remains deterministic
     across repos that don't ship every input file.
 
+    Robomp runs this as itself in a slot's checkout, so git runs with
+    ``robomp_git_env``: it reads no config, hooks or attributes a slot can
+    write (a missing blob would otherwise lazy-fetch with the pool's config).
+    It runs as the pool-git user (``pool_git_identity``), since that lazy
+    fetch writes objects into the pool, and from robomp's own git dir:
+    ``cat-file`` needs no work tree, and that user cannot read the checkout.
+
     Raises ``subprocess.CalledProcessError`` if ``git`` itself fails (e.g.
     not a repo) — callers SHOULD treat that as "no cache" and proceed.
     """
     tgt = target if target is not None else target_triple()
     stdin = "".join(f"HEAD:{p}\n" for p in CACHE_KEY_PATHS)
+    env = {**_git_safe_directory_env(repo_dir), **robomp_git_env(repo_dir)}
+    env.pop("GIT_WORK_TREE", None)
     proc = subprocess.run(
         ["git", "cat-file", "--batch-check"],
         input=stdin,
-        cwd=str(repo_dir),
+        cwd=str(robomp_git_dir(repo_dir)),
         text=True,
         capture_output=True,
         check=True,
-        env=_git_safe_directory_env(repo_dir),
+        env=env,
         timeout=120.0,
+        **pool_git_identity(),
     )
     return _key_from_lines(proc.stdout.splitlines(), tgt)
 

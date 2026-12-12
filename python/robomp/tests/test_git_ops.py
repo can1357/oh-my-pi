@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import os
+import shutil
+import stat
 import subprocess
 from pathlib import Path
 from unittest.mock import Mock
@@ -193,10 +195,13 @@ def test_push_release_rejects_non_fast_forward_without_moving_tag(tmp_path: Path
 
 
 def test_fetch_pr_head_recovers_missing_pull_ref_in_real_repo(tmp_path: Path) -> None:
-    _, work, head = _release_repos(tmp_path)
+    origin, _, head = _release_repos(tmp_path)
+    # A pool git made, where robomp keeps its pools.
+    pool = tmp_path / "root" / "_pool" / "octo__widget"
+    _git(tmp_path, "clone", "--no-tags", str(origin), str(pool))
     # The upstream advertises only main, not refs/pull/7/head.
-    git_ops.fetch_pr_head(work, 7, token=None, head_ref="main", head_sha=head, same_repo=True)
-    assert _git(work, "rev-parse", "FETCH_HEAD") == head
+    git_ops.fetch_pr_head(pool, 7, token=None, head_ref="main", head_sha=head, same_repo=True)
+    assert _git(pool, "rev-parse", "FETCH_HEAD") == head
 
 
 @pytest.fixture
@@ -326,3 +331,160 @@ def test_fetch_pr_head_fallback_requires_head_sha(tmp_path: Path, pr_fetch: tupl
     assert caught.value is original
     run.assert_called_once()
     backfill.assert_not_called()
+
+
+# ---------- robomp's own git dir for a pool clone ----------
+
+
+def _pool_clone(tmp_path: Path) -> tuple[Path, Path, Path]:
+    """Return (robomp's root, upstream, pool clone at <root>/_pool/octo__widget)."""
+    origin, _, _ = _release_repos(tmp_path)
+    root = tmp_path / "root"
+    pool = root / "_pool" / "octo__widget"
+    pool.parent.mkdir(parents=True)
+    root.chmod(0o755)
+    git_ops.clone(pool, clone_url=str(origin), default_branch="main", token=None)
+    return root, origin, pool
+
+
+def test_robomp_git_dir_is_only_its_owners_to_write_and_beside_the_pool(tmp_path: Path) -> None:
+    root, origin, pool = _pool_clone(tmp_path)
+
+    env = git_ops.robomp_git_env(pool)
+
+    own = root / ".robomp-git" / "_pool" / "octo__widget"
+    assert env == {
+        "GIT_DIR": str(pool / ".git"),
+        "GIT_COMMON_DIR": str(own),
+        "GIT_WORK_TREE": str(pool),
+        "GIT_CONFIG_GLOBAL": os.devnull,
+        "XDG_CONFIG_HOME": os.devnull,
+    }
+    assert not own.resolve().is_relative_to(root / "_pool")
+    for path in (root / ".robomp-git", own.parent, own):
+        st = os.lstat(path)
+        assert stat.S_ISDIR(st.st_mode)
+        assert stat.S_IMODE(st.st_mode) == 0o755, path
+    assert stat.S_IMODE(os.lstat(own / "config").st_mode) == 0o644
+    shared = ("gc.log", "gc.pid", "logs", "objects", "packed-refs", "refs", "shallow", "worktrees")
+    # As root, robomp marks there that the pool is the pool-git user's.
+    handed_over = [git_ops._POOL_HANDED_OVER] if git_ops.pool_git_identity() else []
+    assert sorted(p.name for p in own.iterdir()) == sorted(["config", *shared, *handed_over])
+    for name in shared:
+        assert os.readlink(own / name) == str(pool / ".git" / name)
+    assert _git(tmp_path, "config", "--file", str(own / "config"), "remote.origin.url") == str(origin)
+
+
+def test_robomp_git_dir_refuses_a_link_in_its_place(tmp_path: Path) -> None:
+    root, _, pool = _pool_clone(tmp_path)
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir(mode=0o700)
+    shutil.rmtree(root / ".robomp-git")
+    (root / ".robomp-git").symlink_to(elsewhere)
+
+    with pytest.raises(RuntimeError, match="must be a directory"):
+        git_ops.robomp_git_env(pool)
+    assert list(elsewhere.iterdir()) == []
+
+
+def test_robomp_git_dir_refuses_a_root_others_can_write(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    root, _, pool = _pool_clone(tmp_path)
+    root.chmod(0o757)
+    monkeypatch.setattr(git_ops.os, "geteuid", lambda: 0)
+
+    with pytest.raises(RuntimeError, match="must not be writable by others"):
+        git_ops.robomp_git_env(pool)
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="robomp as root needs a root its owner alone can write")
+def test_robomp_git_dir_as_non_root_takes_a_root_another_uid_owns(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Not root, robomp may write its root through its group while another uid
+    owns it; its own dir there is then robomp's, not that uid's. The test user
+    cannot chown, so the root's `os.stat` reports another owner."""
+    root, _, pool = _pool_clone(tmp_path)
+    real_stat = os.stat
+
+    def stat_root_owned_by_another_uid(path, *args, **kwargs):
+        st = real_stat(path, *args, **kwargs)
+        if not isinstance(path, str | os.PathLike) or Path(path) != root:
+            return st
+        fields = list(st[:10])
+        fields[stat.ST_UID] = os.geteuid() + 1
+        return os.stat_result(fields)
+
+    monkeypatch.setattr(git_ops.os, "stat", stat_root_owned_by_another_uid)
+
+    env = git_ops.robomp_git_env(pool)
+
+    assert os.lstat(env["GIT_COMMON_DIR"]).st_uid == os.geteuid()
+
+
+def test_fetch_repair_deletes_only_the_pools_own_checkouts(tmp_path: Path) -> None:
+    """A repository's name may hold `__`: `octo__widget__x__7` is issue 7 of
+    `octo/widget__x`, whose checkout a registration in pool `octo__widget`
+    must not get deleted."""
+    root, _, pool = _pool_clone(tmp_path)
+    other = root / "octo__widget__x__7" / "repo"
+    other.mkdir(parents=True)
+    (other / "keep").write_text("octo/widget__x\n", encoding="utf-8")
+
+    git_ops._remove_worktrees(pool, [str(other)])
+
+    assert (other / "keep").read_text(encoding="utf-8") == "octo/widget__x\n"
+    for name in ("octo__widget__7", "octo__widget__release"):
+        assert git_ops._robomp_checkout(pool, str(root / name / "repo")) == root / name / "repo"
+    for name in ("octo__widget__x__7", "octo__widget__", "octo__widget__7x", "octo__widget__releases", "7"):
+        assert git_ops._robomp_checkout(pool, str(root / name / "repo")) is None
+
+
+def test_reset_shared_origin_url_replaces_a_link_instead_of_following_it(tmp_path: Path) -> None:
+    _, _, pool = _pool_clone(tmp_path)
+    victim = tmp_path / "victim.config"
+    victim.write_text('[remote "origin"]\n\turl = /somewhere/else\n', encoding="utf-8")
+    shared = pool / ".git" / "config"
+    shared.unlink()
+    shared.symlink_to(victim)
+
+    git_ops.reset_shared_origin_url(pool, "/clean/url")
+
+    assert victim.read_text(encoding="utf-8") == '[remote "origin"]\n\turl = /somewhere/else\n'
+    assert shared.is_symlink()
+
+
+def test_reset_shared_origin_url_rewrites_the_slots_copy(tmp_path: Path) -> None:
+    _, _, pool = _pool_clone(tmp_path)
+    shared = pool / ".git" / "config"
+    _git(tmp_path, "config", "--file", str(shared), "remote.origin.url", "https://bot:ghp_x@example.invalid/o/r.git")
+    shared.chmod(0o660)
+
+    git_ops.reset_shared_origin_url(pool, "/clean/url")
+
+    assert not shared.is_symlink()
+    assert stat.S_IMODE(shared.stat().st_mode) == 0o660
+    assert _git(tmp_path, "config", "--file", str(shared), "--get-all", "remote.origin.url") == "/clean/url"
+
+
+def test_pool_git_identity_drops_root_to_the_pool_git_user(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(git_ops.platform, "system", lambda: "Linux")
+    monkeypatch.setattr(git_ops.os, "geteuid", lambda: 0)
+
+    assert git_ops.pool_git_identity() == {"user": 1999, "group": 1999, "extra_groups": [2000], "umask": 0o002}
+
+
+def test_robomp_writes_in_the_pool_do_not_follow_a_linked_git_dir(tmp_path: Path) -> None:
+    """A slot swaps the pool's `.git` for a link to a copy it controls."""
+    _, _, pool = _pool_clone(tmp_path)
+    elsewhere = tmp_path / "elsewhere.git"
+    shutil.copytree(pool / ".git", elsewhere, symlinks=True)
+    shutil.rmtree(elsewhere / "logs")
+    config_before = (elsewhere / "config").read_text(encoding="utf-8")
+    shutil.rmtree(pool / ".git")
+    (pool / ".git").symlink_to(elsewhere)
+
+    git_ops.robomp_git_env(pool)
+    git_ops.reset_shared_origin_url(pool, "/clean/url")
+
+    assert not (elsewhere / "logs").exists()
+    assert (elsewhere / "config").read_text(encoding="utf-8") == config_before

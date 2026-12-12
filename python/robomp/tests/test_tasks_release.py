@@ -286,6 +286,44 @@ async def test_failure_bumps_round_and_runs_agent(
 
 
 @pytest.mark.asyncio
+async def test_release_head_probe_runs_as_the_slot(
+    settings: Settings,
+    db: Database,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The probe of the release checkout's HEAD runs git as the task's slot, as
+    the rest of robomp's git in a checkout does: the checkout's common dir is
+    the pool's, whose config the slots can write."""
+    origin, head = _release_repo(tmp_path)
+    sandbox = SandboxManager(settings.workspace_root)
+    real_probe = tasks.rev_parse_head
+    probes: list[object] = []
+
+    def probe(repo_dir: Path, **kwargs: object) -> str:
+        probes.append(kwargs.get("slot_uid"))
+        return real_probe(repo_dir, **kwargs)  # type: ignore[arg-type]
+
+    async def fake_run_task(*, task_kind: str, inputs) -> None:
+        inputs.db.set_release_state(f"{_REPO}#{_TAG}", "awaiting_ci")
+
+    monkeypatch.setattr(tasks, "rev_parse_head", probe)
+    monkeypatch.setattr(tasks, "run_task", fake_run_task)
+    await tasks.handle_release_ci(
+        settings=settings,
+        db=db,
+        github=_github(head_sha=head, runs=[_run(1, conclusion="failure", head_sha=head)]),
+        sandbox=sandbox,
+        git_transport=sandbox.transport,
+        payload=_payload(head, origin, conclusion="failure"),
+        delivery_id="delivery-1",
+        slot_uid=2001,
+    )
+
+    assert probes == [2001]
+
+
+@pytest.mark.asyncio
 async def test_failure_at_round_cap_marks_failed_without_agent(
     settings: Settings,
     db: Database,

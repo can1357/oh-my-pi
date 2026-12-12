@@ -33,6 +33,12 @@ for i in $(seq 1 "$max_slots"); do
     /usr/sbin/usermod -g "$slot_group" -a -G omp "$user"
 done
 
+# Robomp runs its own git in the pool as `omp-git` (robomp.git_ops.POOL_GIT_UID
+# and POOL_GIT_GID), never as root: in `omp` like the slots, owning nothing else.
+/usr/sbin/groupadd -f -g 1999 omp-git
+id -u omp-git >/dev/null 2>&1 || /usr/sbin/useradd -u 1999 -g omp-git -G omp -M -N -s /usr/sbin/nologin omp-git
+/usr/sbin/usermod -g omp-git -a -G omp omp-git
+
 if [ "$is_proxy_role" -eq 1 ]; then
     exec "$@"
 fi
@@ -44,6 +50,10 @@ if [ ! -d "$PI_ROOT/packages/coding-agent" ]; then
 fi
 
 mkdir -p /data/workspaces /data/workspaces/_pool /data/logs
+# Robomp, as root, refuses a root that a user other than root can write
+# (robomp.git_ops.check_robomp_root); set it here for a volume made earlier too.
+chown root:root /data/workspaces
+chmod 0755 /data/workspaces
 # Persistent build caches under the /data volume. CARGO_HOME,
 # CARGO_TARGET_DIR, and RUSTUP_HOME are pinned to these paths in the image ENV
 # so every per-issue worktree shares one cargo target/toolchain. Bun install
@@ -52,7 +62,9 @@ mkdir -p /data/workspaces /data/workspaces/_pool /data/logs
 mkdir -p /data/cache/cargo /data/cache/cargo-target /data/cache/rustup /data/natives-cache
 chown root:root /data/natives-cache
 chmod 0700 /data/natives-cache
-chown -R root:omp /data/cache /data/workspaces/_pool
+chown -R root:omp /data/cache
+# The pools are the pool-git user's; the slots write them through `omp`.
+chown -R omp-git:omp /data/workspaces/_pool
 find /data/cache /data/workspaces/_pool -type d -exec chmod 2770 {} +
 find /data/cache /data/workspaces/_pool -type f -perm /111 -exec chmod 0770 {} +
 find /data/cache /data/workspaces/_pool -type f ! -perm /111 -exec chmod 0660 {} +
