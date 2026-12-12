@@ -176,25 +176,353 @@ const RM_WORD = /(?!#)(?:[^\s;&|()<>"'`\\]|\\[^\n]|"[^"\\]*(?:\\.[^"\\]*)*"|'[^'
 const RM_PROTECTED_TARGET =
 	/(?:\/+(?:\.\/+)*(?:(?:Applications|bin|boot|dev|etc|lib(?:32|64|x32)?|opt|proc|root|sbin|sys|usr|var|Library|System|(?:home|Users)(?:\/+[^/\s;&|()<>"'`\\]+)?|private(?:\/+(?:etc|var))?)(?:\/+\.)*(?:\/+\*?)?|[.*])?|(?:~|\$(?:HOME|\{HOME\}))(?:\/+\.)*(?:\/+\*?)?)/u;
 const CRITICAL_RM_PATTERN = new RegExp(
-	String.raw`\brm[ \t]+(?:-[^\s;&|()<>"'\x60]+[ \t]+)*(?:-[a-z]*[rf][a-z]*|--recursive|--force)[ \t]+` +
+	String.raw`\brm[ \t]+(?:(?!--[ \t])-[^\s;&|()<>"'\x60]+[ \t]+)*(?:-[a-z]*[rf][a-z]*|--recursive|--force)[ \t]+` +
 		String.raw`(?:${RM_WORD.source}[ \t]+)*?(["']?)${RM_PROTECTED_TARGET.source}\1(?=["'\x60]?(?:[\s;&|()<>]|$))`,
 	"iu",
 );
 
 /**
- * Bash patterns flagged as safety critical for approval policy.
- *
- * Kept intentionally tight: outside yolo, built-in critical patterns force a
- * prompt even when the user allows bash.
- * New patterns should target shapes that are virtually never legitimate in automation.
+ * The rm patterns, matched on raw text. They judge only a command that the simple-command reading
+ * cannot show, see isCriticalRemoval.
  */
-export const CRITICAL_BASH_PATTERNS = [
+const CRITICAL_RM_TEXT_PATTERNS = [
 	// Recursive/forced removal of the filesystem, system-directory, or home roots.
 	CRITICAL_RM_PATTERN,
 	// `--no-preserve-root` defeats coreutils' own refusal to recurse on `/`, so it is critical
 	// wherever it appears — including forms this list would otherwise reach only via the target.
-	/\brm\s+(?:-\S+\s+)*--no-preserve-root\b/i,
+	/\brm\s+(?:(?!--\s)-\S+\s+)*--no-preserve-root\b/i,
 	/\bsudo\s+rm\b/i, // any `sudo rm`.
+];
+
+/** Bash syntax the simple-command reading does not follow: a substitution, a parameter, a backtick, a comment or a continuation. A redirect is cut from its word, see tokenizeArgvWords. */
+const UNREAD_BASH_SYNTAX = /[`$#]|\\\n/;
+
+/** Commands that print, read, move or test text and never run an argument as a command line. `rg` and `git grep` are left out: `--pre` and `-O` run one. `printf` is left out: `printf -v` assigns a string that a later command can run (a zsh function, a bash hash entry). */
+const TEXT_ONLY_COMMANDS = new Set([
+	"cat",
+	"cd",
+	"cmp",
+	"diff",
+	"echo",
+	"egrep",
+	"false",
+	"fgrep",
+	"grep",
+	"head",
+	"ls",
+	"mkdir",
+	"pwd",
+	"sleep",
+	"tail",
+	"test",
+	"touch",
+	"true",
+	"unset",
+	"wc",
+]);
+
+/** `git` subcommands that never run an argument as a command line; `commit` is judged in isJudgedSimpleCommand. */
+const TEXT_ONLY_GIT_SUBCOMMANDS = new Set(["add", "blame", "diff", "log", "show", "status"]);
+
+/** Whether an rm operand is one of the protected roots that RM_PROTECTED_TARGET names. */
+const RM_PROTECTED_OPERAND = new RegExp(`^(?:${RM_PROTECTED_TARGET.source})$`, "u");
+
+/**
+ * Index of the first `<` or `>` in a word's source text that no quote or backslash covers, or -1. The shell ends the
+ * operand there: `/>/dev/null` is the path `/`, while `'/>x'` is the path `/>x`.
+ */
+function unquotedRedirectIndex(raw: string): number {
+	let inSingle = false;
+	let inDouble = false;
+	for (let i = 0; i < raw.length; i++) {
+		const ch = raw[i];
+		if (inSingle) {
+			if (ch === "'") inSingle = false;
+		} else if (inDouble) {
+			if (ch === "\\") i++;
+			else if (ch === '"') inDouble = false;
+		} else if (ch === "'") inSingle = true;
+		else if (ch === '"') inDouble = true;
+		else if (ch === "\\") i++;
+		else if (ch === "<" || ch === ">") return i;
+	}
+	return -1;
+}
+
+/** The text a `$'...'` ANSI-C string stands for, per escape letter. */
+const ANSI_C_ESCAPES = new Map([
+	["a", "\x07"],
+	["b", "\b"],
+	["e", "\x1b"],
+	["E", "\x1b"],
+	["f", "\f"],
+	["n", "\n"],
+	["r", "\r"],
+	["t", "\t"],
+	["v", "\v"],
+	["\\", "\\"],
+	["'", "'"],
+	['"', '"'],
+	["?", "?"],
+]);
+
+/** The text of a `$'...'` body with bash's escapes decoded. An escape bash does not know stays as written. */
+function decodeAnsiCBody(body: string): string {
+	let text = "";
+	for (let i = 0; i < body.length; i++) {
+		const ch = body[i]!;
+		if (ch !== "\\" || i + 1 === body.length) {
+			text += ch;
+			continue;
+		}
+		const next = body[++i]!;
+		const simple = ANSI_C_ESCAPES.get(next);
+		if (simple !== undefined) {
+			text += simple;
+		} else if (/[0-7]/.test(next)) {
+			const digits = /^[0-7]{1,3}/.exec(body.slice(i))![0];
+			text += String.fromCharCode(Number.parseInt(digits, 8));
+			i += digits.length - 1;
+		} else if (next === "x" || next === "u" || next === "U") {
+			const digits = new RegExp(`^[0-9a-fA-F]{1,${next === "x" ? 2 : next === "u" ? 4 : 8}}`).exec(
+				body.slice(i + 1),
+			);
+			if (digits) {
+				text += String.fromCharCode(Number.parseInt(digits[0], 16));
+				i += digits[0].length;
+			} else {
+				text += `\\${next}`;
+			}
+		} else if (next === "c" && i + 1 < body.length) {
+			text += String.fromCharCode(body.charCodeAt(++i) & 0x1f);
+		} else {
+			text += `\\${next}`;
+		}
+	}
+	return text;
+}
+
+/**
+ * The command with the two spellings the shell resolves before it reads words: a backslash-newline continuation
+ * (outside single quotes) is removed, and a `$'...'` ANSI-C string is replaced by the single-quoted text it stands
+ * for, so `rm -rf $'/usr'` reads as `rm -rf '/usr'`. Other text is unchanged.
+ */
+function withShellWordsResolved(command: string): string {
+	let out = "";
+	let quote: "'" | '"' | undefined;
+	for (let i = 0; i < command.length; i++) {
+		const ch = command[i]!;
+		const next = command[i + 1];
+		if (quote === "'") {
+			if (ch === "'") quote = undefined;
+			out += ch;
+		} else if (ch === "\\") {
+			if (next !== "\n") out += ch + (next ?? "");
+			i++;
+		} else if (quote === '"') {
+			if (ch === '"') quote = undefined;
+			out += ch;
+		} else if (ch === "'" || ch === '"') {
+			quote = ch;
+			out += ch;
+		} else if (ch === "$" && next === "'") {
+			let end = i + 2;
+			while (end < command.length && command[end] !== "'") end += command[end] === "\\" ? 2 : 1;
+			if (end < command.length) {
+				out += `'${decodeAnsiCBody(command.slice(i + 2, end)).replace(/'/g, "'\\''")}'`;
+				i = end;
+			} else {
+				out += ch;
+			}
+		} else {
+			out += ch;
+		}
+	}
+	return out;
+}
+
+/**
+ * The words of each simple command as the shell passes them: a word with an unquoted redirect keeps only the text
+ * before it, and a redirect alone is no argument. Otherwise the same as tokenizeShellSegments.
+ */
+function tokenizeArgvWords(command: string): string[][] {
+	const segments: string[][] = [];
+	let current: string[] = [];
+	for (const token of lexShellCommand(withShellWordsResolved(command))) {
+		if (token.kind === "word") {
+			const redirect = unquotedRedirectIndex(token.raw);
+			const first = redirect < 0 ? undefined : lexShellCommand(token.raw.slice(0, redirect))[0];
+			const value = redirect < 0 ? token.value : first?.kind === "word" ? first.value : "";
+			if (value.length > 0) current.push(value);
+		} else if (/[\n;&|()]/.test(token.raw) && current.length > 0) {
+			segments.push(current);
+			current = [];
+		}
+	}
+	if (current.length > 0) segments.push(current);
+	return segments;
+}
+
+/**
+ * Whether one simple command is a critical rm: its command word is rm, and it either passes
+ * `--no-preserve-root` among its options, or takes a recursive or force flag before a protected root.
+ * Options are read as rm reads them, and rm takes options after operands too (`rm /usr -rf`). Every operand is
+ * checked, including those after `--`, because `rm -rf -- -- /` deletes `/`.
+ */
+function isCriticalRmCall(words: readonly string[]): boolean {
+	const [name, ...args] = words;
+	if (name === undefined || name.toLowerCase() !== "rm") return false;
+	let recursiveOrForce = false;
+	let optionsEnded = false;
+	const operands: string[] = [];
+	for (const word of args) {
+		if (!optionsEnded && word === "--") {
+			optionsEnded = true;
+		} else if (!optionsEnded && word.length >= 2 && word.startsWith("-")) {
+			if (word === "--no-preserve-root") return true;
+			if (/^(?:-[a-z]*[rf][a-z]*|--recursive|--force)$/i.test(word)) recursiveOrForce = true;
+		} else {
+			operands.push(word);
+		}
+	}
+	return recursiveOrForce && operands.some(operand => RM_PROTECTED_OPERAND.test(operand));
+}
+
+/**
+ * Commands that run their arguments, or one of them, as a shell line: their words are read joined, because the
+ * shell joins them (`eval 'rm -rf' /`). Any other command's words are read one by one (see isCriticalRemoval).
+ */
+const SHELL_LINE_COMMANDS = new Set([
+	"bash",
+	"busybox",
+	"command",
+	"dash",
+	"doas",
+	"env",
+	"eval",
+	"exec",
+	"ksh",
+	"nice",
+	"nohup",
+	"sh",
+	"ssh",
+	"su",
+	"sudo",
+	"time",
+	"timeout",
+	"watch",
+	"xargs",
+	"zsh",
+]);
+
+/**
+ * A word a critical rm pattern can start at: an rm or a sudo that is a command word, by its name or by a path
+ * (`rm`, `/bin/rm`) or after `$` (`$'rm'`). An argument that only ends in rm, such as `*.rm`, does not.
+ */
+const RM_RUN_WORD = /(?:^|[/$])(?:rm|sudo)$/i;
+
+/**
+ * Whether a bash command runs a critical rm. When every simple command is judged from its words (see
+ * isJudgedSimpleCommand), the rm calls are read from those words, so text quoted inside a grep pattern
+ * or a commit message is not a delete. Otherwise the line may run its text, so the rm text patterns are
+ * matched on the raw command and on each simple command's quote-removed words. A command in SHELL_LINE_COMMANDS
+ * has all its words joined. Any other command's words are matched one by one, and from each word that is an rm
+ * or sudo command (see RM_RUN_WORD) to the end of its simple command, those words joined, so an argument that
+ * quotes rm text, such as `rg 'rm -rf' /tmp/docs`, is not joined with the words after it.
+ */
+function isCriticalRemoval(command: string): boolean {
+	const simple = tokenizeArgvWords(command);
+	if (!UNREAD_BASH_SYNTAX.test(command) && simple.every(isJudgedSimpleCommand)) return simple.some(isCriticalRmCall);
+	return (
+		CRITICAL_RM_TEXT_PATTERNS.some(pattern => pattern.test(command)) ||
+		simple.some(words => {
+			if (isCommitTrailerRm(words)) return true;
+			const name = (words[0] ?? "").toLowerCase().replace(/^.*\//, "");
+			if (SHELL_LINE_COMMANDS.has(name))
+				return CRITICAL_RM_TEXT_PATTERNS.some(pattern => pattern.test(words.join(" ")));
+			return words.some((word, index) =>
+				CRITICAL_RM_TEXT_PATTERNS.some(pattern =>
+					pattern.test(RM_RUN_WORD.test(word) ? words.slice(index).join(" ") : word),
+				),
+			);
+		})
+	);
+}
+
+/**
+ * Whether a git argument is `--trailer`, an unambiguous prefix of it (`--tr` runs the trailer command too), or
+ * `--trailer=value`. git commit runs the command configured as trailer.<key>.command on each trailer value.
+ */
+function isTrailerOption(word: string): boolean {
+	const [option = ""] = word.split("=", 1);
+	return option.length > 2 && "--trailer".startsWith(option);
+}
+
+/**
+ * A recursive or forced rm with an absolute-path operand anywhere after its options. isCriticalRmCall reads a
+ * standalone rm by its protected roots; a trailer value is judged by this wider rule.
+ */
+const RM_ABSOLUTE_TARGET_TEXT = /\brm\s+(?:-\S+\s+)*(?:-[a-z]*[rRfF][a-z]*|--recursive|--force)\s+(?:\S+\s+)*\//i;
+
+/** git options whose next word is literal message or file text, not an option or a trailer. */
+const GIT_COMMIT_TEXT_OPTIONS = new Set(["-m", "-F", "--message", "--file"]);
+
+/**
+ * Whether a git commit passes a trailer value that runs a critical rm. git runs each trailer value through
+ * trailer.<key>.command as a shell line, so the value is judged as one, with its quoting removed. Other
+ * arguments, such as the -m message, are literal data and are not judged. A git prefix (`git -C dir`, `env X=1 git`)
+ * counts as a git command.
+ */
+function isCommitTrailerRm(words: readonly string[]): boolean {
+	if (!words.includes("commit") || !words.some(word => word.split("/").pop()?.toLowerCase() === "git")) return false;
+	for (let index = 0; index < words.length; index++) {
+		const word = words[index]!;
+		if (GIT_COMMIT_TEXT_OPTIONS.has(word)) {
+			index++;
+			continue;
+		}
+		if (!isTrailerOption(word)) continue;
+		const eq = word.indexOf("=");
+		if (eq === -1) index++;
+		const raw = eq === -1 ? (words[index] ?? "") : word.slice(eq + 1);
+		const value = raw.replace(/["'\\]/g, "");
+		if (RM_ABSOLUTE_TARGET_TEXT.test(value) || CRITICAL_RM_TEXT_PATTERNS.some(pattern => pattern.test(value))) {
+			return true;
+		}
+	}
+	return false;
+}
+
+/**
+ * Whether a simple command is judged from its words: a bare rm, or a bare text-only command. A leading
+ * NAME=value is not judged, because its value can be run as a command line (GIT_EDITOR, GIT_EXTERNAL_DIFF),
+ * and a command named by a path is not judged, because a project script such as ./test may run its arguments.
+ */
+function isJudgedSimpleCommand(words: readonly string[]): boolean {
+	const [name, subcommand = ""] = words;
+	if (name === undefined) return true;
+	if (isShellEnvironmentAssignment(name)) return false;
+	return (
+		name.toLowerCase() === "rm" ||
+		TEXT_ONLY_COMMANDS.has(name) ||
+		(name === "git" &&
+			(TEXT_ONLY_GIT_SUBCOMMANDS.has(subcommand) || (subcommand === "commit" && !words.some(isTrailerOption))))
+	);
+}
+
+/** Whether a bash command matches a critical pattern on its text, or runs a critical rm. */
+function isCriticalCommand(command: string): boolean {
+	return CRITICAL_BASH_PATTERNS.some(pattern => pattern.test(command)) || isCriticalRemoval(command);
+}
+
+/**
+ * Bash patterns flagged as safety critical for approval policy.
+ *
+ * Kept intentionally tight — the cost of a false negative is data loss or a compromised host,
+ * while false positives remain actionable through user policy control.
+ * New patterns should target shapes that are virtually never legitimate in automation.
+ */
+export const CRITICAL_BASH_PATTERNS = [
 	/\bchmod\s+-R\s+[0-7]+\s+\//i, // `chmod -R 777 /`.
 	/\bchmod\s+-R\s+[ugoa+\-=rwxXst,]+\s+\//, // `chmod -R u+x /`, `chmod -R u+rwx,o+w /etc` (symbolic mode, root target).
 	/\bchown\s+-R\s+\S+\s+\//i, // `chown -R user /`.
@@ -994,11 +1322,12 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			};
 		}
 		const singleArgvLine = analysis?.valid && analysis.single ? analysis.single.argv.join(" ") : undefined;
+		// The joined argv feeds only CRITICAL_BASH_PATTERNS. An rm is judged on the raw command, where its words stay
+		// separate: joining them would read `rg 'rm -rf' /etc` as a delete.
 		const criticalCommand =
 			command !== "" &&
-			CRITICAL_BASH_PATTERNS.some(
-				pattern => pattern.test(command) || (singleArgvLine !== undefined && pattern.test(singleArgvLine)),
-			);
+			(isCriticalCommand(command) ||
+				(singleArgvLine !== undefined && CRITICAL_BASH_PATTERNS.some(pattern => pattern.test(singleArgvLine))));
 		if (!compoundSegments && criticalCommand) {
 			return { tier: "exec", override: true, reason: "Critical pattern detected" };
 		}
@@ -1070,14 +1399,12 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		const clauseEligibility = clauses.map(clause => isCompoundLiteralClauseEligible(clause));
 		const segmentCritical = clauses.map((clause, idx) => {
 			const literalCommand = clauseEligibility[idx] ? clause.simple!.argv.join(" ") : undefined;
-			return CRITICAL_BASH_PATTERNS.some(
-				pattern => pattern.test(clause.text) || (literalCommand !== undefined && pattern.test(literalCommand)),
+			return (
+				isCriticalCommand(clause.text) ||
+				(literalCommand !== undefined && CRITICAL_BASH_PATTERNS.some(pattern => pattern.test(literalCommand)))
 			);
 		});
-		const wholeChainOnlyCritical =
-			command !== "" &&
-			CRITICAL_BASH_PATTERNS.some(pattern => pattern.test(command)) &&
-			!segmentCritical.some(Boolean);
+		const wholeChainOnlyCritical = command !== "" && isCriticalCommand(command) && !segmentCritical.some(Boolean);
 		if (wholeChainOnlyCritical) return null;
 
 		let chainUntainted = true;
