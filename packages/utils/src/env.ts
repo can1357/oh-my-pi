@@ -1,7 +1,14 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { parseEnv } from "node:util";
-import { getAgentDir, getConfigRootDir, getProjectDir, refreshDirsFromEnv, resolveEquivalentPath } from "./dirs";
+import {
+	getAgentDir,
+	getBootstrapEnvWrites,
+	getConfigRootDir,
+	getProjectDir,
+	refreshDirsFromEnv,
+	resolveEquivalentPath,
+} from "./dirs";
 import { homeDir, launchProjectDir } from "./dotenv-pin";
 import { isBunTestRuntime } from "./test-runtime";
 
@@ -418,7 +425,17 @@ const launchDotenvNameSet: ReadonlySet<string> = (() => {
 	// `${VAR}` expansion against a later-merged `.env` or a mode file it does not read can defeat: every
 	// name the files define is refused, at the cost of a shell export the project's files also name.
 	const dotenvSourced = (dir: string): ((key: string, value?: string) => boolean) => {
-		if (launchEnvValues) return (key, value = Bun.env[key]) => launchEnvValues.get(key) !== value;
+		if (launchEnvValues) {
+			// The CLI bootstrap's `setProfile` wrote some names before this snapshot was read (procfs predates
+			// it, `--no-env-file`'s copy does not): judge both sides by the value the bootstrap replaced, so its
+			// own writes count as the launcher's while a project value it relayed or overwrote still does not.
+			const writes = getBootstrapEnvWrites();
+			const relayed = (key: string, value: string | undefined) => {
+				const write = writes.get(key);
+				return write && write.after === value ? write.before : value;
+			};
+			return (key, value = Bun.env[key]) => relayed(key, launchEnvValues.get(key)) !== relayed(key, value);
+		}
 		const named = new Set<string>();
 		// The files Bun's autoload and OMP's merge can read: `.env`, `.env.local` and each mode's pair
 		// (a `.env.example` documenting names is not loaded, so its names stay usable).

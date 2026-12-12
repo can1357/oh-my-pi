@@ -728,6 +728,29 @@ export function __saveDirsForTests(): () => void {
 	};
 }
 
+/**
+ * Per name {@link setProfile} wrote to the environment: its value before the first write (undefined:
+ * unset) and after the latest (undefined: deleted). The CLI bootstrap calls it before `env.ts` loads,
+ * so a launch snapshot (Linux procfs) predates these writes; `env.ts` judges such a value by what it
+ * relayed (`before`): a launcher's `--profile` or environment, or a project dotenv value.
+ */
+const bootstrapEnvWrites = new Map<string, { before: string | undefined; after: string | undefined }>();
+
+function writeBootstrapEnv(key: string, value: string | undefined): void {
+	const prior = bootstrapEnvWrites.get(key);
+	bootstrapEnvWrites.set(key, { before: prior ? prior.before : process.env[key], after: value });
+	if (value === undefined) delete process.env[key];
+	else process.env[key] = value;
+}
+
+/** @internal The environment values {@link setProfile} replaced and wrote, per name; for `env.ts`. */
+export function getBootstrapEnvWrites(): ReadonlyMap<
+	string,
+	{ before: string | undefined; after: string | undefined }
+> {
+	return bootstrapEnvWrites;
+}
+
 /** Activate a named profile. Passing undefined or "default" returns to the default profile. */
 export function setProfile(profile: string | undefined): void {
 	const next = normalizeProfileName(profile);
@@ -746,18 +769,12 @@ export function setProfile(profile: string | undefined): void {
 	activeProfile = next;
 	if (activeProfile) {
 		dirs = new DirResolver({ profile: activeProfile });
-		process.env.OMP_PROFILE = activeProfile;
-		process.env.PI_PROFILE = activeProfile;
-		process.env.PI_CODING_AGENT_DIR = dirs.agentDir;
+		writeBootstrapEnv("OMP_PROFILE", activeProfile);
+		writeBootstrapEnv("PI_PROFILE", activeProfile);
+		writeBootstrapEnv("PI_CODING_AGENT_DIR", dirs.agentDir);
 	} else {
-		for (const key of PROFILE_ENV_KEYS) {
-			delete process.env[key];
-		}
-		if (preProfileAgentDirEnv === undefined) {
-			delete process.env.PI_CODING_AGENT_DIR;
-		} else {
-			process.env.PI_CODING_AGENT_DIR = preProfileAgentDirEnv;
-		}
+		for (const key of PROFILE_ENV_KEYS) writeBootstrapEnv(key, undefined);
+		writeBootstrapEnv("PI_CODING_AGENT_DIR", preProfileAgentDirEnv);
 		dirs = new DirResolver({ agentDirOverride: preProfileAgentDirEnv });
 	}
 }
