@@ -50,19 +50,21 @@ use crate::{
 
 /// A live engine session and the filesystem it runs on.
 struct ShellSessionCore {
-	session:    Session,
+	session:           Session,
 	/// The engine's filesystem slot (shared with the session's host). Each run
 	/// installs a cancellation-scoped view of the session filesystem, or of
 	/// the run's own override, and restores the session filesystem after it.
-	slot:       VfsFs,
+	slot:              VfsFs,
 	/// Session filesystem.
-	filesystem: Fs,
+	filesystem:        Fs,
 	/// The shell's working directory after the last command.
-	cwd:        BString,
+	cwd:               BString,
 	/// Survivors of the current public command, moved into its result.
-	jobs:       Vec<UnitInfo>,
+	jobs:              Vec<UnitInfo>,
 	/// `errexit` was on when the last run ended.
-	errexit:    bool,
+	errexit:           bool,
+	/// Worktree paths created by `git worktree add` during the current command.
+	created_worktrees: Vec<String>,
 }
 
 impl ShellSessionCore {
@@ -71,6 +73,9 @@ impl ShellSessionCore {
 		self.jobs.append(&mut outcome.units);
 		self.cwd.clone_from(&outcome.cwd);
 		self.errexit = outcome.errexit;
+		self
+			.created_worktrees
+			.extend(outcome.created_worktrees.iter().cloned());
 	}
 }
 
@@ -259,21 +264,24 @@ pub struct MinimizerResult {
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct ShellRunResult {
-	pub jobs:        Vec<UnitInfo>,
-	pub exit_code:   Option<i32>,
-	pub cancelled:   bool,
-	pub timed_out:   bool,
+	pub jobs:              Vec<UnitInfo>,
+	pub exit_code:         Option<i32>,
+	pub cancelled:         bool,
+	pub timed_out:         bool,
 	/// The command ended through `exit` or `set -e`: the termination path,
 	/// not a claim about what was left; a trailing `exit` sets it too.
-	pub exited:      bool,
-	pub minimized:   Option<MinimizerResult>,
-	pub working_dir: Option<String>,
+	pub exited:            bool,
+	pub minimized:         Option<MinimizerResult>,
+	pub working_dir:       Option<String>,
 	/// The command ended in another directory than it started in (a `cd` in
 	/// it); a later command that passes `cwd` starts there instead.
-	pub moved_cwd:   bool,
+	pub moved_cwd:         bool,
 	/// The command ended with `errexit` on; the next command starts with it
 	/// off.
-	pub errexit:     bool,
+	pub errexit:           bool,
+	/// Worktree paths created by `git worktree add` during the command.
+	#[serde(default)]
+	pub created_worktrees: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -668,13 +676,14 @@ const CANCEL_READER_GRACE: Duration = Duration::from_millis(1250);
 
 /// What a run reports when it ends normally.
 struct CommandResult {
-	jobs:        Vec<UnitInfo>,
-	status:      i32,
-	exited:      bool,
-	minimized:   Option<MinimizerResult>,
-	working_dir: String,
-	moved_cwd:   bool,
-	errexit:     bool,
+	jobs:              Vec<UnitInfo>,
+	status:            i32,
+	exited:            bool,
+	minimized:         Option<MinimizerResult>,
+	working_dir:       String,
+	moved_cwd:         bool,
+	errexit:           bool,
+	created_worktrees: Vec<String>,
 }
 
 impl CommandResult {
@@ -695,20 +704,22 @@ impl CommandResult {
 			working_dir: session.cwd.to_str_lossy().into_owned(),
 			moved_cwd: session.cwd != started_in,
 			errexit: session.errexit,
+			created_worktrees: std::mem::take(&mut session.created_worktrees),
 		}
 	}
 
 	fn into_run_result(self) -> ShellRunResult {
 		ShellRunResult {
-			jobs:        self.jobs,
-			exit_code:   Some(self.status),
-			cancelled:   false,
-			timed_out:   false,
-			exited:      self.exited,
-			minimized:   self.minimized,
-			working_dir: Some(self.working_dir),
-			moved_cwd:   self.moved_cwd,
-			errexit:     self.errexit,
+			jobs:              self.jobs,
+			exit_code:         Some(self.status),
+			cancelled:         false,
+			timed_out:         false,
+			exited:            self.exited,
+			minimized:         self.minimized,
+			working_dir:       Some(self.working_dir),
+			moved_cwd:         self.moved_cwd,
+			errexit:           self.errexit,
+			created_worktrees: self.created_worktrees,
 		}
 	}
 }
@@ -716,15 +727,16 @@ impl CommandResult {
 /// The result of a run cancelled by `reason`.
 const fn cancelled_result(reason: AbortReason) -> ShellRunResult {
 	ShellRunResult {
-		jobs:        Vec::new(),
-		exit_code:   None,
-		cancelled:   matches!(reason, AbortReason::Signal),
-		timed_out:   matches!(reason, AbortReason::Timeout),
-		exited:      false,
-		minimized:   None,
-		working_dir: None,
-		moved_cwd:   false,
-		errexit:     false,
+		jobs:              Vec::new(),
+		exit_code:         None,
+		cancelled:         matches!(reason, AbortReason::Signal),
+		timed_out:         matches!(reason, AbortReason::Timeout),
+		exited:            false,
+		minimized:         None,
+		working_dir:       None,
+		moved_cwd:         false,
+		errexit:           false,
+		created_worktrees: Vec::new(),
 	}
 }
 
@@ -1163,6 +1175,7 @@ async fn create_session_as(
 		filesystem: config.filesystem.clone(),
 		cwd,
 		errexit: false,
+		created_worktrees: Vec::new(),
 	};
 
 	// A seed already holds both.
@@ -1231,6 +1244,7 @@ async fn run_process_command(
 	options: &ShellRunConfig,
 	cancel_token: CancellationToken,
 ) -> Result<CommandResult> {
+	session.created_worktrees.clear();
 	install_run_filesystem(session, options, &cancel_token);
 	let result: Result<CommandResult> = async {
 		let cwd = requested_cwd(session, options.cwd.as_deref()).await?;
@@ -1571,6 +1585,7 @@ async fn run_shell_command_in_filesystem(
 	on_chunk: Option<Sender<String>>,
 	cancel_token: CancellationToken,
 ) -> Result<CommandResult> {
+	session.created_worktrees.clear();
 	let cwd = requested_cwd(session, options.cwd.as_deref()).await?;
 	let started_in = cwd.clone().unwrap_or_else(|| session.cwd.clone());
 	let mut scope = CommandScope::new(options, cancel_token);
@@ -2012,6 +2027,7 @@ async fn run_shell_command_streams_in_filesystem(
 	streams: StreamSinks,
 	cancel_token: CancellationToken,
 ) -> Result<CommandResult> {
+	session.created_worktrees.clear();
 	let cwd = requested_cwd(session, options.cwd.as_deref()).await?;
 	let started_in = cwd.clone().unwrap_or_else(|| session.cwd.clone());
 	let scope = CommandScope::new(options, cancel_token.clone());

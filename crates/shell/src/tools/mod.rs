@@ -15,9 +15,11 @@
 //!   the shell is torn down.
 //! - `setsid`: util-linux's options over the same detached tree; `-f` answers
 //!   at once and leaves the tree running.
-//! - `git` (with `PI_SMART_GIT` or `PI_GIT_GUARD`): the [`crate::git`] layers
-//!   on a worker thread, then the git binary found on `PATH`, by absolute path
-//!   so it never resolves back to the tool.
+//! - `git` (with `PI_SMART_GIT`/`PI_GIT_GUARD`, or `git worktree` subcommands):
+//!   the [`crate::git`] layers on a worker thread, then the git binary found on
+//!   `PATH`, by absolute path so it never resolves back to the tool.
+//!   Non-`worktree` invocations defer to `PATH` via `Host::defers_to_path` when
+//!   no layer is on.
 //! - `urlmap`: the session's URL mounts ([`crate::mounts`]), which live with
 //!   its filesystem rather than in any utility.
 //! - pi's extras that run command lines (`env`, `ifne`, `xargs`, `find`): the
@@ -77,8 +79,8 @@ const TIME: ToolRef = ToolRef(6);
 const SETSID: ToolRef = ToolRef(7);
 
 /// pi's tools other than the extras, by name; [`ToolConfig::lookup`] offers
-/// `timeout`, `nohup`, `setsid` and `git` only when the session's switches
-/// turn them on.
+/// `timeout`, `nohup`, `setsid`, and `git` (non-`worktree` calls defer to
+/// `PATH` when no git layer is active).
 const TOOLS: [(&str, ToolRef); 6] = [
 	("time", TIME),
 	("timeout", TIMEOUT),
@@ -141,32 +143,34 @@ pub fn names() -> impl Iterator<Item = &'static str> {
 pub struct ToolConfig {
 	/// `nohup` is the tool (off with `PI_DISABLE_NOHUP_BUILTIN`: the system
 	/// binary runs).
-	pub nohup:          bool,
+	pub nohup:             bool,
 	/// `setsid` is the tool (off with `PI_DISABLE_SETSID_BUILTIN`: the
 	/// system binary runs).
-	pub setsid:         bool,
+	pub setsid:            bool,
 	/// `timeout` is the tool (off with `PI_DISABLE_TIMEOUT_BUILTIN`: the
 	/// system binary runs).
-	pub timeout:        bool,
-	/// The `git` layers on at the start; `git` is the binary when none is.
-	/// Each call reads the layers again from its own environment, so a
-	/// command can turn one off (`PI_GIT_GUARD=0 git …`).
-	pub git:            GitLayers,
+	pub timeout:           bool,
+	/// The `git` layers on at the start; when none is active, non-`worktree`
+	/// invocations defer to `PATH` in `Host::defers_to_path`, while `git
+	/// worktree` still runs through the wrapper to report created worktrees.
+	pub git:               GitLayers,
 	/// The session's filesystem slot ([`VfsFs::filesystem`], read per call):
 	/// what pi's extras run on, and whose native paths in-process `git
 	/// worktree add` may touch. `None` when every path is native (`StdFs`).
-	pub vfs:            Option<VfsFs>,
+	pub vfs:               Option<VfsFs>,
 	/// pi's extras the shell offers (`PI_DISABLE_UUTILS_*`).
-	pub extras:         ExtrasGate,
+	pub extras:            ExtrasGate,
 	/// Where pi's extras run, and with it the extras that run command lines;
 	/// without one those fail.
-	pub runtime:        Option<tokio::runtime::Handle>,
+	pub runtime:           Option<tokio::runtime::Handle>,
 	/// The reported-error flag of the command in flight, for the extras.
-	pub reported_error: ReportedError,
+	pub reported_error:    ReportedError,
 	/// The application's speech synthesizer, for `say`.
-	pub speech:         Speech,
+	pub speech:            Speech,
 	/// The session commands of the run in flight ([`crate::commands`]).
-	pub commands:       CommandSlot,
+	pub commands:          CommandSlot,
+	/// Worktrees created by `git worktree add` during the current command.
+	pub created_worktrees: CreatedWorktrees,
 }
 
 impl ToolConfig {
@@ -195,6 +199,7 @@ impl ToolConfig {
 			reported_error: ReportedError::default(),
 			speech: Speech::default(),
 			commands: CommandSlot::default(),
+			created_worktrees: CreatedWorktrees::default(),
 		}
 	}
 
@@ -208,7 +213,7 @@ impl ToolConfig {
 			Some(NOHUP) => self.nohup.then_some(NOHUP),
 			Some(SETSID) => self.setsid.then_some(SETSID),
 			Some(TIMEOUT) => self.timeout.then_some(TIMEOUT),
-			Some(GIT) => self.git.any().then_some(GIT),
+			Some(GIT) => Some(GIT),
 			Some(tool) => Some(tool),
 			None => self.extra(name),
 		}
@@ -242,6 +247,50 @@ impl ToolConfig {
 			.vfs
 			.as_ref()
 			.is_none_or(|fs| fs.filesystem().is_native_local(path))
+	}
+}
+
+/// Worktree paths created by `git worktree add` during a command, keyed by
+/// [`RunId`]. Only accepts records for active runs so late background
+/// completions cannot leak.
+#[derive(Clone, Default)]
+pub struct CreatedWorktrees(Arc<Mutex<CreatedWorktreesState>>);
+
+#[derive(Default)]
+struct CreatedWorktreesState {
+	active: Option<RunId>,
+	paths:  Vec<std::path::PathBuf>,
+}
+
+impl CreatedWorktrees {
+	/// Marks `run` as the active foreground run, clearing any stale paths from
+	/// an earlier run.
+	pub fn begin_run(&self, run: RunId) {
+		let mut state = self.0.lock();
+		state.active = Some(run);
+		state.paths.clear();
+	}
+
+	/// Records `path` if `run` is the currently active run, ignoring duplicates.
+	pub fn push(&self, run: RunId, path: &std::path::Path) {
+		let mut state = self.0.lock();
+		if state.active == Some(run) && !state.paths.iter().any(|existing| existing == path) {
+			state.paths.push(path.to_path_buf());
+		}
+	}
+
+	/// Takes and clears all recorded paths if `run` is the active run.
+	pub fn take_for_run(&self, run: RunId) -> Vec<String> {
+		let mut state = self.0.lock();
+		if state.active != Some(run) {
+			return Vec::new();
+		}
+		state.active = None;
+		state
+			.paths
+			.drain(..)
+			.map(|path| path.to_string_lossy().into_owned())
+			.collect()
 	}
 }
 
@@ -819,6 +868,16 @@ impl ToolCalls {
 		}
 	}
 
+	/// Mark `run` as active for `git worktree add` attribution.
+	pub fn begin_worktree_run(&self, run: RunId) {
+		self.config.created_worktrees.begin_run(run);
+	}
+
+	/// Drain worktree paths created by `git worktree add` during `run`.
+	pub fn take_created_worktrees(&self, run: RunId) -> Vec<String> {
+		self.config.created_worktrees.take_for_run(run)
+	}
+
 	/// Start the callout `id` the engine returned.
 	pub fn on_call(&mut self, shell: &mut Shell, cx: &mut Cx<'_>, id: CallId, call: ToolCall) {
 		let name = call.argv.first().cloned().unwrap_or_default();
@@ -954,7 +1013,7 @@ mod tests {
 		assert_eq!(plain.lookup("timeout".into()), Some(TIMEOUT));
 		assert_eq!(plain.lookup("nohup".into()), Some(NOHUP));
 		assert_eq!(plain.lookup("setsid".into()), Some(SETSID));
-		assert_eq!(plain.lookup("git".into()), None);
+		assert_eq!(plain.lookup("git".into()), Some(GIT));
 		assert_eq!(plain.lookup("xargs".into()), Some(EXTRA));
 		assert_eq!(plain.lookup("sort".into()), None);
 		assert!(plain.native_extra("sort".into()).is_some());
@@ -969,7 +1028,7 @@ mod tests {
 		assert_eq!(layered.lookup("setsid".into()), None);
 		assert_eq!(layered.lookup("timeout".into()), None);
 		let off = config(&[("PI_SMART_GIT", "false"), ("PI_GIT_GUARD", "0")]);
-		assert_eq!(off.lookup("git".into()), None);
+		assert_eq!(off.lookup("git".into()), Some(GIT));
 		let no_utils = config(&[("PI_DISABLE_UUTILS_BUILTINS", "1")]);
 		assert_eq!(no_utils.lookup("xargs".into()), None);
 		assert!(no_utils.native_extra("sort".into()).is_none());

@@ -943,6 +943,8 @@ pub struct ShellRunResult {
 	/// With `observeJobs`: tracked units still live at the run's end. Empty
 	/// otherwise.
 	pub jobs:              Vec<ShellJobInfo>,
+	/// Worktree paths created by `git worktree add` during the command.
+	pub created_worktrees: Option<Vec<String>>,
 }
 
 impl From<CoreShellRunResult> for ShellRunResult {
@@ -958,6 +960,8 @@ impl From<CoreShellRunResult> for ShellRunResult {
 			errexit:           value.errexit,
 			jobs:              value.jobs.into_iter().map(Into::into).collect(),
 			output_incomplete: false,
+			created_worktrees: (!value.created_worktrees.is_empty())
+				.then_some(value.created_worktrees),
 		}
 	}
 }
@@ -1608,6 +1612,7 @@ mod tests {
 			errexit: false,
 			output_incomplete: false,
 			jobs: Vec::new(),
+			created_worktrees: None,
 		}
 	}
 
