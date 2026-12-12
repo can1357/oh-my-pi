@@ -41,6 +41,9 @@ function createRuntime() {
 			fakeSessionManager._customEntries.push({ customType, data });
 			return "fake-entry-id";
 		},
+		appendMessage(_message: unknown): string {
+			return "fake-message-id";
+		},
 		async moveTo(newCwd: string) {
 			fakeSessionManager._cwd = newCwd;
 			fakeSessionManager._movedTo = newCwd;
@@ -100,6 +103,9 @@ function createRuntime() {
 		commitTodoPhases(phases: TodoPhase[]) {
 			session._todoPhases = phases;
 			fakeSessionManager.appendCustomEntry("user_todo_edit", { phases });
+		},
+		agent: {
+			appendMessage(_message: unknown) {},
 		},
 		getAsyncJobTree: () => null,
 		requestJobCaptions: () => {},

@@ -17,6 +17,7 @@ import {
 	type FileMentionMessage,
 	isUserInvokedSkillPrompt,
 	isUserTurnInitiator,
+	TODO_USER_EDIT_DATA_MESSAGE_TYPE,
 	type SkillPromptDetails,
 } from "./transcript/messages";
 export {
@@ -55,6 +56,7 @@ export {
 	type FileMentionMessage,
 	isUserInvokedSkillPrompt,
 	isUserTurnInitiator,
+	TODO_USER_EDIT_DATA_MESSAGE_TYPE,
 } from "./transcript/messages";
 import { calculateContextTokens } from "@oh-my-pi/pi-agent-core/compaction";
 import {
@@ -1287,7 +1289,21 @@ function convertOne(m: AgentMessage, interruptedNext: boolean, obfuscator?: Secr
 			}
 			// A user-invoked skill is the user's own turn. An agent message is a user turn
 			// authored by that agent: never tool output, never developer or system authority.
+			// Todo user-edit snapshots carry user/file-sourced names and checklist text, so
+			// they stay at user precedence rather than developer precedence.
 			const ircIncoming = m.customType === "irc:incoming";
+			const todoEditData = m.customType === TODO_USER_EDIT_DATA_MESSAGE_TYPE;
+			if (todoEditData) {
+				return [
+					{
+						role: "user",
+						content: customMessageContentToLlmContent(m.content),
+						attribution: "user",
+						synthetic: true,
+						timestamp: m.timestamp,
+					},
+				];
+			}
 			if (ircIncoming || isUserInvokedSkillPrompt(m)) {
 				const details = ircIncoming ? undefined : (m as CustomMessage<SkillPromptDetails>).details;
 				let content: (TextContent | ImageContent)[];
