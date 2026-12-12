@@ -693,6 +693,7 @@ export class ExtensionRunner {
 	#toolRegistrationBarrier: Promise<void> | undefined;
 	/** Latest pending delivery per extension; see {@link #reserveDeliveryTurns}. Absent while idle. */
 	#deliveryTails = new Map<Extension, Promise<void>>();
+	#manualCompactionTails = new Map<Extension, Promise<void>>();
 	#initialized = false;
 	/** Full load order, captured on the first {@link setSuspendedExtensions} call. */
 	#loadOrder: Extension[] | undefined;
@@ -2608,18 +2609,22 @@ export class ExtensionRunner {
 		type: string,
 		timeoutMs: number,
 	): Map<Extension, DeliveryTurn> | undefined {
+		// A manual observer may await the next prompt. Keep the pair ordered, even for
+		// nested ctx.compact(), without putting session_before_compact behind the observer.
+		const manual = type === "manual_compaction_start" || type === "manual_compaction_end";
 		const scope = this.#toolRegistrationScope.getStore();
-		if (scope && !scope.closed) return undefined;
+		if (!manual && scope && !scope.closed) return undefined;
+		const tails = manual ? this.#manualCompactionTails : this.#deliveryTails;
 		const deadline = performance.now() + timeoutMs;
 		let turns: Map<Extension, DeliveryTurn> | undefined;
 		for (const ext of extensions) {
 			if (!ext.handlers.get(type)?.length) continue;
-			const ready = this.#deliveryTails.get(ext);
+			const ready = tails.get(ext);
 			const { promise, resolve } = Promise.withResolvers<void>();
-			this.#deliveryTails.set(ext, promise);
+			tails.set(ext, promise);
 			const release = () => {
 				resolve();
-				if (this.#deliveryTails.get(ext) === promise) this.#deliveryTails.delete(ext);
+				if (tails.get(ext) === promise) tails.delete(ext);
 			};
 			turns ??= new Map();
 			turns.set(ext, { ready, deadline, release });
