@@ -1316,35 +1316,37 @@ export class SessionTools {
 				this.#builtInToolNames.add(tool.name);
 				this.#installedVibeToolNames.add(tool.name);
 			}
+			// `mcp_tools_refreshed` deliveries no handler has started yet wait for vibe exit.
+			if (this.#host.extensionRunner()?.cancelMcpToolsRefreshed()) this.#vibeDeferredMcpRefresh = true;
 
 			await this.#applyActiveToolsByName([...new Set([...baseToolNames, ...vibeToolNames])]);
 		});
 	}
 
 	/** Uninstalls vibe tools and activates the replacement set. */
-	deactivateVibeTools(nextToolNames: string[]): Promise<void> {
-		return this.runToolRegistryMutation(async () => {
+	async deactivateVibeTools(nextToolNames: string[]): Promise<void> {
+		const deferredMcpRefresh = await this.runToolRegistryMutation(async () => {
 			this.#uninstallVibeTools();
-			await this.#applyActiveToolsByName([
-				...nextToolNames,
-				...(this.#vibeDeferredMcpRefresh ? this.#mcpManagerToolNames : []),
-			]);
+			const deferred = this.#vibeDeferredMcpRefresh;
+			await this.#applyActiveToolsByName([...nextToolNames, ...(deferred ? this.#mcpManagerToolNames : [])]);
 			this.#vibeDeferredMcpRefresh = false;
+			return deferred;
 		});
+		if (deferredMcpRefresh) await this.#emitMCPToolsRefreshed();
 	}
 
 	/** Removes vibe tools without restoring a source-session snapshot. */
-	removeVibeToolsPreservingActive(): Promise<void> {
-		return this.runToolRegistryMutation(async () => {
+	async removeVibeToolsPreservingActive(): Promise<void> {
+		const deferredMcpRefresh = await this.runToolRegistryMutation(async () => {
 			const removed = new Set(this.#installedVibeToolNames);
 			this.#uninstallVibeTools();
 			const nextEnabled = this.getEnabledToolNames().filter(name => !removed.has(name));
-			await this.#applyActiveToolsByName([
-				...nextEnabled,
-				...(this.#vibeDeferredMcpRefresh ? this.#mcpManagerToolNames : []),
-			]);
+			const deferred = this.#vibeDeferredMcpRefresh;
+			await this.#applyActiveToolsByName([...nextEnabled, ...(deferred ? this.#mcpManagerToolNames : [])]);
 			this.#vibeDeferredMcpRefresh = false;
+			return deferred;
 		});
+		if (deferredMcpRefresh) await this.#emitMCPToolsRefreshed();
 	}
 
 	#uninstallVibeTools(): void {
@@ -3369,12 +3371,30 @@ export class SessionTools {
 	 * while preserving the selection of existing ones. Refreshes are serialized
 	 * so an older asynchronous prompt rebuild cannot commit after a newer catalog
 	 * snapshot. During vibe mode, new tools wait for vibe exit.
+	 *
+	 * Then emits `mcp_tools_refreshed`. Do not call it inside {@link runToolRegistryMutation}:
+	 * a handler's `setActiveTools` would wait for the outer mutation until the handler timeout.
 	 */
-	refreshMCPTools(mcpTools: CustomTool[]): Promise<void> {
+	async refreshMCPTools(mcpTools: CustomTool[]): Promise<void> {
 		const snapshot = [...mcpTools];
-		return this.runToolRegistryMutation(() =>
-			this.#host.isDisposed() ? Promise.resolve() : this.#applyMCPToolRefresh(snapshot),
-		);
+		// During vibe mode, the event waits for vibe exit, which activates the deferred tools.
+		const emit = await this.runToolRegistryMutation(async () => {
+			if (this.#host.isDisposed()) return false;
+			await this.#applyMCPToolRefresh(snapshot);
+			return this.#installedVibeToolNames.size === 0;
+		});
+		if (emit) await this.#emitMCPToolsRefreshed();
+	}
+
+	/**
+	 * Reports the manager's MCP tools to extensions. Call it after the registry
+	 * mutation settles: the runner can hold this event behind an extension's
+	 * earlier handler, which may itself wait for a registry mutation. Vibe entry
+	 * cancels deliveries still held this way and reports them on vibe exit.
+	 */
+	async #emitMCPToolsRefreshed(): Promise<void> {
+		if (this.#host.isDisposed()) return;
+		await this.#host.extensionRunner()?.emitMcpToolsRefreshed(this.#mcpManagerToolNames);
 	}
 
 	async #applyMCPToolRefresh(mcpTools: CustomTool[]): Promise<void> {

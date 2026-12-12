@@ -4,6 +4,7 @@
 
 ### Added
 
+- Extensions can subscribe to `mcp_tools_refreshed` to adjust the active MCP tools each time MCP servers connect, reconnect, or change their tool lists ([#22583](https://github.com/can1357/oh-my-pi/pull/22583) by [@rjshrjndrn](https://github.com/rjshrjndrn)).
 - Choose `/effort persistent` or `--thinking persistent` on supported Codex models such as GPT-6.3 Astra for long-running work with a renewable task deadline.
 - Read a file or directory at a Git revision with `git://show/<rev>:<path>`, without checking it out.
 

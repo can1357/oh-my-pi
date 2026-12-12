@@ -82,6 +82,21 @@ const lateExt =
 		});
 	};
 
+// Owns the MCP selection: activates every reported MCP tool except `drop`. The MCP part
+// comes from `event.toolNames`; `getActiveTools()` can predate an overlapping refresh.
+const mcpNarrowingExt =
+	(drop: string, refreshed: string[][] = [], onNarrowed?: () => void): ExtensionFactory =>
+	pi => {
+		pi.on("mcp_tools_refreshed", async event => {
+			refreshed.push(event.toolNames);
+			await pi.setActiveTools([
+				...pi.getActiveTools().filter(name => !name.startsWith("mcp__")),
+				...event.toolNames.filter(name => name !== drop),
+			]);
+			onNarrowed?.();
+		});
+	};
+
 const toolActivationExtension = staticExt(
 	def("default_inactive_tool", { defaultInactive: true }),
 	def("default_active_tool"),
@@ -630,6 +645,206 @@ describe("createAgentSession defaultInactive tool activation", () => {
 		await emitStart(session);
 		expect(session.getToolByName(sdkCustomTool.name)?.label).toBe(sdkCustomTool.label);
 		expect(session.getToolByName(rpcHostTool.name)?.label).toBe(rpcHostTool.label);
+	});
+
+	it("lets an mcp_tools_refreshed handler narrow the MCP tools before the refresh settles", async () => {
+		const pinned = mcpDef("mcp__focus_pinned", "focus", "pinned");
+		const other = mcpDef("mcp__focus_other", "focus", "other");
+		const refreshed: string[][] = [];
+		const session = await open({ extensions: [mcpNarrowingExt(other.name, refreshed)] });
+		await initExtensions(session);
+		await session.refreshMCPTools([pinned, other]);
+		expect(refreshed).toHaveLength(1);
+		expect(refreshed[0].toSorted()).toEqual([other.name, pinned.name].toSorted());
+		expect(session.getEnabledToolNames()).toContain(pinned.name);
+		expect(session.getEnabledToolNames()).not.toContain(other.name);
+		expect(promptText(session)).not.toContain(other.name);
+	});
+
+	it("does not stall an MCP refresh behind a session_start handler that changes the active tools", async () => {
+		const timeoutMs = 1_000;
+		testSetExtensionHandlerTimeoutMs(timeoutMs);
+		const pinned = mcpDef("mcp__start_pinned", "start", "pinned");
+		const other = mcpDef("mcp__start_other", "start", "other");
+		// Armed only for the session_start under test: initialize emits its own session_start first.
+		let gate = Promise.resolve();
+		const session = await open({
+			extensions: [
+				pi => {
+					const dropOther = () => pi.setActiveTools(pi.getActiveTools().filter(name => name !== other.name));
+					pi.on("session_start", async () => {
+						await gate;
+						await dropOther();
+					});
+					pi.on("mcp_tools_refreshed", dropOther);
+				},
+			],
+		});
+		const errors: unknown[] = [];
+		await initializeExtensions(session, {
+			reportSendError: vi.fn(),
+			reportRuntimeError: error => errors.push(error),
+		});
+		const release = Promise.withResolvers<void>();
+		gate = release.promise;
+		const startedAt = performance.now();
+		const start = emitStart(session);
+		const refresh = session.refreshMCPTools([pinned, other]);
+		release.resolve();
+		await Promise.all([start, refresh]);
+		expect(errors).toEqual([]);
+		expect(performance.now() - startedAt).toBeLessThan(timeoutMs);
+		expect(session.getEnabledToolNames()).toContain(pinned.name);
+		expect(session.getEnabledToolNames()).not.toContain(other.name);
+	});
+
+	it("lets mcp_tools_refreshed handlers converge when MCP refreshes overlap", async () => {
+		const kept = mcpDef("mcp__overlap_kept", "overlap", "kept");
+		const other = mcpDef("mcp__overlap_other", "overlap", "other");
+		const late = mcpDef("mcp__overlap_late", "overlap", "late");
+		const session = await open({ extensions: [mcpNarrowingExt(other.name)] });
+		await initExtensions(session);
+		await Promise.all([session.refreshMCPTools([kept, other]), session.refreshMCPTools([kept, other, late])]);
+		expect(session.getEnabledToolNames()).toEqual(expect.arrayContaining([kept.name, late.name]));
+		expect(session.getEnabledToolNames()).not.toContain(other.name);
+	});
+
+	it("replays the last MCP refresh to mcp_tools_refreshed handlers once extensions initialize", async () => {
+		const pinned = mcpDef("mcp__early_pinned", "early", "pinned");
+		const other = mcpDef("mcp__early_other", "early", "other");
+		const refreshed: string[][] = [];
+		const narrowed = Promise.withResolvers<void>();
+		const session = await open({ extensions: [mcpNarrowingExt(other.name, refreshed, narrowed.resolve)] });
+		await session.refreshMCPTools([pinned, other]);
+		await session.refreshMCPTools([pinned]);
+		await initExtensions(session);
+		await narrowed.promise;
+		expect(refreshed).toEqual([[pinned.name]]);
+		expect(session.getEnabledToolNames()).toContain(pinned.name);
+	});
+
+	it("drops the pre-initialize MCP refresh when a newer refresh reaches mcp_tools_refreshed handlers first", async () => {
+		const pinned = mcpDef("mcp__race_pinned", "race", "pinned");
+		const other = mcpDef("mcp__race_other", "race", "other");
+		const late = mcpDef("mcp__race_late", "race", "late");
+		const refreshed: string[][] = [];
+		const session = await open({ extensions: [mcpNarrowingExt(other.name, refreshed)] });
+		const runner = session.extensionRunner!;
+		await session.refreshMCPTools([pinned, other, late]);
+		// An older snapshot is still buffered when extensions initialize.
+		await runner.emitMcpToolsRefreshed(new Set([pinned.name, other.name]));
+		const init = initExtensions(session);
+		// A refresh that settles in the same tick as initialize reaches handlers before the replay microtask.
+		const newest = new Set([pinned.name, other.name, late.name]);
+		await runner.emitMcpToolsRefreshed(newest);
+		await init;
+		// Delivery is ordered per extension, so this emit settles after any replay.
+		await runner.emitMcpToolsRefreshed(newest);
+		expect(refreshed).toEqual([[...newest], [...newest]]);
+		expect(session.getEnabledToolNames()).toEqual(expect.arrayContaining([pinned.name, late.name]));
+	});
+
+	it("reports MCP tools deferred during vibe mode to mcp_tools_refreshed handlers on vibe exit", async () => {
+		const pinned = mcpDef("mcp__vibe_focus_pinned", "vibe_focus", "pinned");
+		const other = mcpDef("mcp__vibe_focus_other", "vibe_focus", "other");
+		const session = await open({ extensions: [mcpNarrowingExt(other.name)] });
+		await initExtensions(session);
+		const previousEnabled = session.getEnabledToolNames();
+		await session.activateVibeTools(["read"]);
+		await session.refreshMCPTools([pinned, other]);
+		await session.deactivateVibeTools(previousEnabled);
+		expect(session.getEnabledToolNames()).toContain(pinned.name);
+		expect(session.getEnabledToolNames()).not.toContain(other.name);
+	});
+
+	it("holds an MCP refresh queued behind an earlier event until vibe exit when vibe starts first", async () => {
+		const pinned = mcpDef("mcp__vibe_queued_pinned", "vibe_queued", "pinned");
+		const other = mcpDef("mcp__vibe_queued_other", "vibe_queued", "other");
+		const refreshed: string[][] = [];
+		// Armed only for the session_start under test: initialize emits its own session_start first.
+		let gate = Promise.resolve();
+		const session = await open({
+			extensions: [
+				pi => {
+					mcpNarrowingExt(other.name, refreshed)(pi);
+					pi.on("session_start", async () => {
+						await gate;
+					});
+				},
+			],
+		});
+		const errors: unknown[] = [];
+		await initializeExtensions(session, {
+			reportSendError: vi.fn(),
+			reportRuntimeError: error => errors.push(error),
+		});
+		const runner = session.extensionRunner!;
+		const queued = Promise.withResolvers<void>();
+		const emitRefresh = runner.emitMcpToolsRefreshed.bind(runner);
+		vi.spyOn(runner, "emitMcpToolsRefreshed").mockImplementation((...args) => {
+			const delivery = emitRefresh(...args);
+			queued.resolve();
+			return delivery;
+		});
+		const previousEnabled = session.getEnabledToolNames();
+		const release = Promise.withResolvers<void>();
+		gate = release.promise;
+		const start = emitStart(session);
+		const refresh = session.refreshMCPTools([pinned, other]);
+		// The refresh event now waits behind this extension's session_start.
+		await queued.promise;
+		await session.activateVibeTools(["read"]);
+		release.resolve();
+		await Promise.all([start, refresh]);
+		expect(refreshed).toEqual([]);
+		expect(session.getEnabledToolNames().filter(name => name.startsWith("mcp__"))).toEqual([]);
+		await session.deactivateVibeTools(previousEnabled);
+		expect(refreshed).toEqual([[pinned.name, other.name]]);
+		expect(session.getEnabledToolNames()).toContain(pinned.name);
+		expect(session.getEnabledToolNames()).not.toContain(other.name);
+		expect(errors).toEqual([]);
+	});
+
+	it("holds a pre-initialize MCP refresh replay still queued for a later extension until vibe exit", async () => {
+		const pinned = mcpDef("mcp__vibe_replay_pinned", "vibe_replay", "pinned");
+		const other = mcpDef("mcp__vibe_replay_other", "vibe_replay", "other");
+		const slowStarted = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const refreshed: string[][] = [];
+		const session = await open({
+			extensions: [
+				pi => {
+					pi.on("mcp_tools_refreshed", async () => {
+						slowStarted.resolve();
+						await release.promise;
+					});
+				},
+				pi => {
+					mcpNarrowingExt(other.name, refreshed)(pi);
+					pi.on("session_start", () => {});
+				},
+			],
+		});
+		const previousEnabled = session.getEnabledToolNames();
+		await session.refreshMCPTools([pinned, other]);
+		const errors: unknown[] = [];
+		await initializeExtensions(session, {
+			reportSendError: vi.fn(),
+			reportRuntimeError: error => errors.push(error),
+		});
+		// The replay is now held by the first extension; the second one still waits for it.
+		await slowStarted.promise;
+		await session.activateVibeTools(["read"]);
+		release.resolve();
+		// Delivery is ordered per extension, so this emit settles after the replay passed the second one.
+		await emitStart(session);
+		expect(refreshed).toEqual([]);
+		expect(session.getEnabledToolNames().filter(name => name.startsWith("mcp__"))).toEqual([]);
+		await session.deactivateVibeTools(previousEnabled);
+		expect(refreshed).toEqual([[pinned.name, other.name]]);
+		expect(session.getEnabledToolNames()).toContain(pinned.name);
+		expect(session.getEnabledToolNames()).not.toContain(other.name);
+		expect(errors).toEqual([]);
 	});
 
 	it("serializes late extension activation with MCP refreshes", async () => {
