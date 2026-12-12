@@ -4,6 +4,7 @@ import {
 	parseArchivePathCandidates,
 	sniffArchiveFormat,
 } from "@oh-my-pi/pi-utils/ar";
+import { peekReadableFile } from "../sandbox/file-access";
 import type { ToolSession } from "../sdk";
 import { resolveReadPath } from "./path-utils";
 import {
@@ -29,7 +30,7 @@ const ZIP_DOCUMENT_MEMBER_RE = /\.(?:docx|docm|dotx|xlsx|xlsm|pptx|pptm|odt|ods|
 /** Whether the file's first `length` bytes sniff as `format`; an unreadable file does not. */
 async function hasMagic(absolutePath: string, format: ArchiveFormat, length: number): Promise<boolean> {
 	try {
-		return sniffArchiveFormat(await Bun.file(absolutePath).slice(0, length).bytes()) === format;
+		return await peekReadableFile(absolutePath, length, header => sniffArchiveFormat(header) === format);
 	} catch {
 		return false;
 	}

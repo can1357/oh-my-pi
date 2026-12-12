@@ -1,13 +1,20 @@
 import { type } from "@oh-my-pi/omptype";
-import type { AgentTool, AgentToolContext, AgentToolResult, AgentToolUpdateCallback } from "@oh-my-pi/pi-agent-core";
+import type {
+	AgentTool,
+	AgentToolContext,
+	AgentToolResult,
+	AgentToolUpdateCallback,
+	SandboxSubject,
+} from "@oh-my-pi/pi-agent-core";
 import type { ToolExample } from "@oh-my-pi/pi-ai";
-import { type AstFindMatch, type AstFindOptions, type AstFindResult, astGrep } from "@oh-my-pi/pi-natives";
+import type { AstFindMatch, AstFindOptions, AstFindResult } from "@oh-my-pi/pi-natives";
 import { prompt, untilAborted } from "@oh-my-pi/pi-utils";
 import { earlierCalls, OBSERVED_BY } from "./earlier-calls";
 import { getEditStore } from "../edit/store";
 import { sessionResolveContext } from "../internal-urls/context";
 import { InternalUrlFilesystem } from "../internal-urls/url-filesystem";
 import astGrepDescription from "../prompts/tools/ast-grep.md" with { type: "text" };
+import { containedAstGrep, containToolExecute, recordFileSnapshot } from "../sandbox/file-access";
 import { sessionDelegationBias } from "../task/prompt-policy";
 import { cfgTaskDisabledAgents } from "../task/settings";
 import { isScoutSpawnable } from "../task/spawn-policy";
@@ -18,7 +25,8 @@ import { singleLine } from "../utils/text-width";
 import type { ToolSession } from ".";
 import { resolveToolTier } from "./approval";
 import type { AstGrepToolDetails } from "./details/ast-grep";
-import { materializeReadUrlToFile, parseReadUrlTarget } from "./fetch";
+import { MaterializedUrlFiles, materializeReadUrlToFile, parseReadUrlTarget } from "./fetch";
+import { webUrlSandboxSubjects } from "./web-url-subjects";
 import { formatResultPath, resultSnapshotPath } from "./file-recorder";
 import { type FileMatchSection, formatFileMatches } from "./grouped-file-output";
 import { formatMatchLine } from "./match-line-format";
@@ -75,6 +83,7 @@ async function runMultiTargetAstGrep(
 	base: AstFindOptions,
 	commonBasePath: string,
 	skip: number,
+	urlFiles: MaterializedUrlFiles,
 ): Promise<AstFindResult> {
 	const collected: AstFindMatch[] = [];
 	const capacity = skip + DEFAULT_AST_LIMIT + 1;
@@ -85,13 +94,16 @@ async function runMultiTargetAstGrep(
 	let filesSearched = 0;
 	let limitReached = false;
 	for (const target of targets) {
-		const targetResult = await astGrep({
-			...base,
-			path: target.basePath,
-			glob: target.glob,
-			offset: 0,
-			limit: capacity,
-		});
+		// A fetched web page is omp's own file, outside every container root: it is searched in omp.
+		const targetResult = await urlFiles.search(target.basePath, () =>
+			containedAstGrep({
+				...base,
+				path: target.basePath,
+				glob: target.glob,
+				offset: 0,
+				limit: capacity,
+			}),
+		);
 		totalMatches += targetResult.totalMatches;
 		filesWithMatches += targetResult.filesWithMatches;
 		filesSearched += targetResult.filesSearched;
@@ -129,6 +141,9 @@ export class AstGrepTool implements AgentTool<typeof astGrepSchema, AstGrepToolD
 		const a = args as { pat?: unknown; path?: string } | null | undefined;
 		return searchApprovalDetails(this.session.cwd, toPathList(a?.path), { label: "Pattern", value: a?.pat });
 	};
+	/** A web URL among the roots is fetched by omp outside the OS sandbox: its host is what the sandbox's network policy sees. */
+	readonly sandboxSubjects = (args: unknown): readonly SandboxSubject[] | undefined =>
+		webUrlSandboxSubjects(this, args, toPathList((args as { path?: string } | null | undefined)?.path));
 	readonly label = "AST Grep";
 	readonly summary = "Search code with AST patterns (SHOULD be preferred for structural search)";
 	get description(): string {
@@ -173,6 +188,10 @@ export class AstGrepTool implements AgentTool<typeof astGrepSchema, AstGrepToolD
 
 	constructor(private readonly session: ToolSession) {}
 
+	static {
+		containToolExecute(this, tool => tool.session);
+	}
+
 	async execute(
 		_toolCallId: string,
 		params: typeof astGrepSchema.infer,
@@ -195,6 +214,7 @@ export class AstGrepTool implements AgentTool<typeof astGrepSchema, AstGrepToolD
 				tier: resolveToolTier(this, params),
 			});
 			const filesystem = urlFilesystem.shellFilesystem();
+			const urlFiles = new MaterializedUrlFiles();
 			const { searchPath, scopePath, isDirectory, multiTargets, globFilter } = await resolveToolSearchScope({
 				rawPaths: scopedPaths.length > 0 ? scopedPaths : ["."],
 				cwd: this.session.cwd,
@@ -207,7 +227,9 @@ export class AstGrepTool implements AgentTool<typeof astGrepSchema, AstGrepToolD
 						this.session,
 						{ path: target.path, raw: isRawSelector(target.sel) },
 						signal,
+						this.name,
 					);
+					urlFiles.add(materialized.path);
 					return { sourcePath: materialized.path, immutable: true };
 				},
 			});
@@ -216,8 +238,10 @@ export class AstGrepTool implements AgentTool<typeof astGrepSchema, AstGrepToolD
 			const base: AstFindOptions = { patterns: [pattern], lang: params.lang, includeMeta: true, signal, filesystem };
 			const result = await rerunWithGrammars(() =>
 				multiTargets
-					? runMultiTargetAstGrep(multiTargets, base, searchPath, skip)
-					: astGrep({ ...base, path: searchPath, glob: globFilter, offset: skip }),
+					? runMultiTargetAstGrep(multiTargets, base, searchPath, skip, urlFiles)
+					: urlFiles.search(searchPath, () =>
+							containedAstGrep({ ...base, path: searchPath, glob: globFilter, offset: skip }),
+						),
 			);
 
 			const normalizedParseErrors = (result.parseErrors ?? []).map(
@@ -269,7 +293,7 @@ export class AstGrepTool implements AgentTool<typeof astGrepSchema, AstGrepToolD
 					if (snapshotPath === undefined) continue;
 					// Whole-file content tag: any anchor validates while the file is
 					// unchanged; over-cap / unreadable files get no tag (plain output).
-					const tag = store.recordSnapshotFile(snapshotPath);
+					const tag = await recordFileSnapshot(store, snapshotPath);
 					if (tag) hashContexts.set(fileList[index], { tag, path: snapshotPath });
 				}
 			}

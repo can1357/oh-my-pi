@@ -1,6 +1,7 @@
 // Ported from NousResearch/hermes-agent (MIT) — tools/tts_tool.py L167-171, L896-959.
 // Speech backends are catalog models selected through the speech role chain.
 
+import * as path from "node:path";
 import { type } from "@oh-my-pi/omptype";
 import type { AgentToolResult } from "@oh-my-pi/pi-agent-core";
 import type { Model } from "@oh-my-pi/pi-ai";
@@ -15,10 +16,12 @@ import { roleCandidatePool } from "../config/model-roles";
 import { settings, type Settings } from "../config/settings";
 import type { CustomTool } from "../extensibility/custom-tools/types";
 import ttsDescription from "../prompts/tools/tts.md" with { type: "text" };
+import { type ContainedFileAccessOwner, mutateFile, withContainedFileAccess } from "../sandbox/file-access";
 import { DEFAULT_TTS_VOICE, TTS_LOCAL_VOICES } from "../tts/models";
 import { cfgTtsLocalSpeed, cfgTtsLocalVoice } from "../tts/settings";
 import { ttsClient } from "../tts/tts-client";
 import { encodeWav } from "../tts/wav";
+import { approvalTargetKey } from "./approval-targets";
 import { formatPathRelativeToCwd, resolveToCwd } from "./path-utils";
 
 // Built-in voices per xAI Tier-1 docs (2026-05-16). xAI also accepts custom voice IDs,
@@ -109,10 +112,13 @@ function textResult(text: string, details?: TtsToolDetails): TtsResult {
 		: { isError: true, content: [{ type: "text", text }] };
 }
 
-/** Writes `audio` to `filePath`; overwriting a live SQLite database or `-shm` destroys it (issue #15586). */
+/**
+ * Writes `audio` to `filePath`, in the contained host when the sandbox is active; overwriting a live
+ * SQLite database or `-shm` destroys it (issue #15586).
+ */
 async function writeAudio(filePath: string, audio: Uint8Array): Promise<void> {
 	assertNotHeldOpen(filePath);
-	await Bun.write(filePath, audio);
+	await mutateFile({ kind: "write", path: filePath, data: audio });
 }
 
 export const ttsTool: CustomTool<typeof ttsSchema, TtsToolDetails> = {
@@ -218,3 +224,30 @@ export const ttsTool: CustomTool<typeof ttsSchema, TtsToolDetails> = {
 		return textResult(`Speech synthesis failed for every candidate: ${failures.join("; ")}`);
 	},
 };
+
+/**
+ * The `tts` tool for `owner`'s workspace. Like `write`, it names its `output_path` for approval and
+ * the OS sandbox's path check, and writes the audio in the contained host when the sandbox is active.
+ */
+export function createTtsTool(owner: ContainedFileAccessOwner): CustomTool<typeof ttsSchema, TtsToolDetails> {
+	return {
+		...ttsTool,
+		approvalCacheTargets: args => {
+			const rawPath = args && typeof args === "object" && "output_path" in args ? args.output_path : undefined;
+			if (typeof rawPath !== "string" || rawPath.length === 0) return undefined;
+			const key = approvalTargetKey(owner.cwd, rawPath);
+			if (key === undefined) return undefined;
+			// Internal URLs are omp's own storage, not filesystem paths.
+			if (!path.isAbsolute(key)) return [key];
+			// A backend that cannot write the requested container saves the other codec beside `output_path`:
+			// local synthesis always WAV, a cloud model MP3 for a `.wav` path or WAV for any other.
+			const outputPath = resolveToCwd(rawPath, owner.cwd);
+			const other = approvalTargetKey(
+				owner.cwd,
+				resolveCodecPath(outputPath, outputPath.toLowerCase().endsWith(".wav") ? "mp3" : "wav"),
+			);
+			return other === undefined || other === key ? [key] : [key, other];
+		},
+		execute: (...args) => withContainedFileAccess(owner, () => ttsTool.execute(...args)),
+	};
+}

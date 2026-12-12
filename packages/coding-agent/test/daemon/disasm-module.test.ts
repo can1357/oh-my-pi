@@ -11,6 +11,7 @@ import { afterEach, beforeEach, describe, expect, it, setDefaultTimeout } from "
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { closeDaemonClient, daemonClient } from "@oh-my-pi/pi-coding-agent/daemon/client";
 import { GLOBAL_SCOPE, type UnitSnapshot } from "@oh-my-pi/pi-coding-agent/daemon/protocol";
 import { DisasmDatabase, findDatabaseHandle, releaseDatabases } from "@oh-my-pi/pi-coding-agent/disasm/client";
@@ -20,6 +21,7 @@ import {
 	disasmUnitKey,
 	parseDatabaseHandle,
 } from "@oh-my-pi/pi-coding-agent/disasm/protocol";
+import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { daemonLockHeld, IsolatedDaemon, waitFor } from "../fixtures/daemon-harness";
 
 setDefaultTimeout(60_000);
@@ -207,7 +209,9 @@ describe.skipIf(!PYTHON3 || process.platform === "win32")("daemon disasm module"
 		// Reopened: a new incarnation, so the closed one's handle is rejected.
 		const current = await openDb(key, unitParams(id));
 		expect(current.handle).not.toBe(owner.handle);
-		await expect(findDatabaseHandle(parsedHandle(owner.handle))).rejects.toThrow("dsm handle has expired");
+		await expect(
+			findDatabaseHandle({ cwd: tmp, settings: Settings.isolated() } as ToolSession, parsedHandle(owner.handle)),
+		).rejects.toThrow("dsm handle has expired");
 		await expect(current.retain(owner.handle)).rejects.toThrow("dsm handle has expired");
 		expect((await current.refresh()).references).toBe(0);
 		await current.close({ save: false });
@@ -295,7 +299,11 @@ describe.skipIf(!PYTHON3 || process.platform === "win32")("daemon disasm module"
 		// The restored unit answers `open` once the re-adopted worker confirmed its database.
 		expect((await attachDb(key)).handle).toBe(handle);
 
-		const reopened = await findDatabaseHandle(parsedHandle(handle));
+		// Session settings of its own (sandbox off): the daemon serves it, whatever the user's config says.
+		const reopened = await findDatabaseHandle(
+			{ cwd: tmp, settings: Settings.isolated() } as ToolSession,
+			parsedHandle(handle),
+		);
 		expect(reopened.handle).toBe(handle);
 		expect((await exec(reopened, "after-restart")).pid).toBe(pid);
 		expect(eventsOf("start")).toHaveLength(1);

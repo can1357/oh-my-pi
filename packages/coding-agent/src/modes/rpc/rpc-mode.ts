@@ -75,6 +75,7 @@ import {
 	resolveResumeTarget,
 } from "../../session/session-listing";
 import { probeSessionLeases } from "../../session/session-storage";
+import { SandboxRuntime } from "../../sandbox/runtime";
 import { USER_INTERRUPT_LABEL } from "../../session/messages";
 import { createSkillPromptMessage } from "../skill-command";
 import { executeAcpBuiltinSlashCommand } from "../../slash-commands/acp-builtins";
@@ -101,6 +102,7 @@ import { pageRpcMessages, RPC_MESSAGES_PAGE_BUSY_ERROR, RpcMessagesPageError } f
 import { RpcBtwController } from "./rpc-btw";
 import { RpcGoalController } from "./rpc-goal";
 import { DEFAULT_MODEL_PICKER_LIMIT, RpcModelPicker } from "./rpc-model-picker";
+import { type RpcSandboxCommand, RpcSandboxController, RpcSandboxError } from "./rpc-sandbox";
 import { RpcDictationBridge, type RpcDictationControllerFactory } from "./rpc-dictation";
 import { RpcLiveBridge, type RpcLiveSessionFactory } from "./rpc-live";
 import { RpcOutputWriter, streamDeltaOf } from "./rpc-output";
@@ -455,7 +457,9 @@ export function dispatchRpcControlFrame(parsed: unknown, deps: RpcInputFrameDeps
  * (`prompt`, `steer_subagent`, and `handoff` also run in the background, but start through
  * the serial tail.) `btw_cancel` is synchronous and must overtake a `btw` still
  * starting or a long serial command; `abort_branch_summary` likewise overtakes
- * the `navigate_tree` whose summary it stops.
+ * the `navigate_tree` whose summary it stops; `respond_sandbox_host` and
+ * `respond_sandbox_access` answer a prompt that a running command (a
+ * backgrounded `bash`, a prompt's tool call) is waiting on.
  * A Set, not a Record: `type` is untrusted input and must not hit prototype keys.
  */
 const BACKGROUND_COMMANDS: ReadonlySet<string> = new Set<RpcCommand["type"]>([
@@ -465,6 +469,8 @@ const BACKGROUND_COMMANDS: ReadonlySet<string> = new Set<RpcCommand["type"]>([
 	"live_connect",
 	"btw_cancel",
 	"abort_branch_summary",
+	"respond_sandbox_host",
+	"respond_sandbox_access",
 ]);
 
 /**
@@ -1719,6 +1725,8 @@ export interface RpcModeOptions {
  * Listens for JSON commands on stdin, outputs events and responses on stdout.
  */
 export async function runRpcMode(session: AgentSession, options: RpcModeOptions = {}): Promise<never> {
+	// This runner is the RPC client's `sandbox_request` host; set here so every embedder gets it, not only the CLI.
+	SandboxRuntime.setAccessPromptHost("rpc");
 	const modelPicker = new RpcModelPicker(session);
 	const {
 		setToolUIContext,
@@ -1728,6 +1736,8 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 		createLiveSession,
 		createDictationController,
 	} = options;
+	// A session built before the host was declared left `sandbox_request` out; re-resolve its gated tools.
+	await session.reconcileBuiltinTools({ refreshPrompt: false });
 	// Signal to RPC clients that the server is ready to accept commands
 	// Suppress terminal notifications: they write \x07 (BEL) or OSC sequences directly to
 	// process.stdout with no newline, which the reader merges with the next JSON line and
@@ -1854,6 +1864,12 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			releaseSettle();
 		}
 	};
+	// Sandbox frames go straight to `output`, so `set_event_filter` never drops them.
+	const sandbox = new RpcSandboxController({
+		cwd: () => session.sessionManager.getCwd(),
+		output,
+		waitForUser: dialog => session.waitForUser(dialog),
+	});
 	const subagentRegistry = subagentEventBus ? new RpcSubagentRegistry(subagentEventBus, output) : undefined;
 
 	// Shutdown request flag (wrapped in object to allow mutation with const)
@@ -2187,6 +2203,8 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 	 */
 	const disposeAndExit = async (): Promise<never> => {
 		try {
+			// Deny host prompts a contained command still waits on, and stop sandbox frames.
+			sandbox.dispose();
 			// The process ends regardless; report an unsaved side answer instead of skipping dispose.
 			await btw.close().catch(btwError => {
 				const message = toError(btwError).message;
@@ -2234,6 +2252,8 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 		void emitAvailableCommandsUpdate();
 	});
 	await emitAvailableCommandsUpdate();
+	// A client learns about an enabled (or unavailable) sandbox without asking.
+	sandbox.start().catch(sandboxError => logger.warn("RPC sandbox: startup failed", { error: String(sandboxError) }));
 
 	const inputGate = new RpcUserInputGate();
 	// A pre-clear hook or queued admission can finish *during* reset (e.g. while session_clear
@@ -2334,6 +2354,8 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 						},
 						notifyConfigChanged: async () => {
 							output({ type: "config_update", model: session.model, thinkingLevel: session.thinkingLevel });
+							// `/move` and `/wt` change the session cwd, and with it the sandbox workspace.
+							sandbox.syncWorkspace();
 						},
 					});
 					if (!backgroundedBuiltin) builtinCommandAborts.delete(builtinAbort);
@@ -2385,6 +2407,17 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 	const abortBuiltinCommands = (reason: string): void => {
 		for (const controller of builtinCommandAborts) controller.abort(reason);
 		builtinCommandAborts.clear();
+	};
+
+	const handleSandboxCommand = async (command: RpcSandboxCommand): Promise<RpcResponse> => {
+		try {
+			return success(command.id, command.type, await sandbox.handle(command));
+		} catch (sandboxError) {
+			if (sandboxError instanceof RpcSandboxError) {
+				return error(command.id, command.type, sandboxError.message, sandboxError.code);
+			}
+			throw sandboxError;
+		}
 	};
 
 	// Handle a single command
@@ -2743,6 +2776,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 					})),
 					contextUsage: session.getContextUsage(),
 					goal: session.getGoalModeState() ?? null,
+					sandbox: await sandbox.summary(),
 				};
 				return success(id, "get_state", state);
 			}
@@ -3310,6 +3344,27 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 				return success(id, "get_btw_history", { records: await btw.history() });
 
 			// =================================================================
+			// OS sandbox
+			// =================================================================
+
+			case "get_sandbox":
+			case "set_sandbox_setting":
+			case "reset_sandbox_setting":
+			case "edit_sandbox_list":
+			case "grant_sandbox_host":
+			case "revoke_sandbox_host":
+			case "set_sandbox_host_prompts":
+			case "respond_sandbox_host":
+			case "grant_sandbox_path":
+			case "revoke_sandbox_path":
+			case "revoke_sandbox_exec":
+			case "trust_sandbox_created":
+			case "remove_sandbox_created":
+			case "set_sandbox_access_prompts":
+			case "respond_sandbox_access":
+				return handleSandboxCommand(command);
+
+			// =================================================================
 			// Word prediction
 			// =================================================================
 
@@ -3406,6 +3461,8 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 	// stdin closed — RPC client is gone. Fail pending side-channel requests
 	// first so active/queued commands can settle, then drain accepted work.
 	pendingExtensionRequests.rejectAll("RPC client disconnected before extension UI response completed");
+	// A contained command waiting on a host prompt only the client could answer is denied now.
+	sandbox.dispose();
 	hostToolBridge.close("RPC client disconnected before host tool execution completed");
 	hostUriBridge.clear("RPC client disconnected before host URI request completed");
 	dictationBridge.dispose();

@@ -9,7 +9,7 @@ import { getEnvApiKey, type ImageContent, type TextContent } from "@oh-my-pi/pi-
 import { resolveApiKeyOnce } from "@oh-my-pi/pi-ai/auth-retry";
 import { resolveXaiBaseUrl, XAI_DEFAULT_BASE_URL } from "@oh-my-pi/pi-ai/providers/xai-base-url";
 import { notebookToEditableText, type ReaderRemoteBackend } from "@oh-my-pi/pi-natives";
-import { $env, errorMessage, formatBytes, openSqliteReader, USER_AGENT } from "@oh-my-pi/pi-utils";
+import { $env, errorMessage, formatBytes, openSqliteReader, ptree, USER_AGENT } from "@oh-my-pi/pi-utils";
 import {
 	type ArchiveFormat,
 	formatArchiveEntryLines,
@@ -26,7 +26,11 @@ import { DEFAULT_MAX_BYTES, truncateHead, truncateHeadBytes } from "./streaming-
 import { webpExclusionForModel } from "../utils/image-input";
 import { formatDimensionNote, resizeImage } from "../utils/image-resize";
 import { CONVERTIBLE_EXTENSIONS } from "../utils/markit";
+import { formatSandboxCallDenial } from "../sandbox/gate";
+import type { SandboxAccessDenial } from "../sandbox/runtime";
+import { containingSandbox, outsideContainedFileAccess } from "../sandbox/file-access";
 import { configuredFirecrawlBaseUrl, findFirecrawlApiKey } from "../web/firecrawl";
+import { HostUndecided, primaryRequest, type RequestHostGuard, withRequestHostGuard } from "../web/host-guard";
 import { findParallelApiKey } from "../web/parallel";
 import { type ReadOutput, readUrl } from "../web/read";
 import { decodeBody } from "../web/response-body";
@@ -495,21 +499,65 @@ async function persistReadUrlArtifact(
 	return artifact;
 }
 
-/** Fetch and render a URL for a read or search operation. */
+/**
+ * The sandbox's network policy for every host a read contacts, the URL's own included: the host is checked
+ * like a `host` subject of the call, then, as the egress proxy does, the addresses an allowed name resolves
+ * to. A refusal carries the sandbox's call-denial text naming `toolName`. A name that does not resolve
+ * (within `timeoutSeconds`) or a cancelled `signal` is no refusal: the request fails as a transport error
+ * or the read aborts. `undefined` unless the sandbox is active with a network mode in force that limits
+ * hosts (no backend under `fallback: warn` admits every host, as `allow` does), so requests go out as always.
+ */
+async function sandboxHostGuard(
+	session: ToolSession,
+	toolName: string,
+	signal: AbortSignal | undefined,
+	timeoutSeconds: number,
+): Promise<RequestHostGuard | undefined> {
+	const runtime = await containingSandbox(session.cwd, { settings: session.settings, throwWhenBlocked: false });
+	const status = runtime?.status();
+	if (!runtime || status?.state !== "active" || status.network === "allow") return undefined;
+	return async host => {
+		let denial: SandboxAccessDenial | undefined = runtime.accessDenial([{ kind: "host", target: host }]);
+		if (denial === undefined) {
+			try {
+				denial = await runtime.addressDenial(host, ptree.combineSignals(signal, timeoutSeconds * 1000));
+			} catch (error) {
+				// `addressDenial` rejects with an `Error` only; a cancelled read is reported by the request that fails,
+				// which checks its own signal.
+				throw new HostUndecided(error as Error);
+			}
+		}
+		if (denial === undefined) return;
+		const requestTool = session.isToolActive?.("sandbox_request") === true;
+		throw new ToolError(formatSandboxCallDenial(toolName, denial, requestTool));
+	};
+}
+
+/**
+ * Fetch and render a URL for a read or search operation. `toolName` is the calling tool, named in a sandbox
+ * refusal of a host the read reaches.
+ */
 export async function fetchReadUrl(
 	session: ToolSession,
 	params: { path: string; raw?: boolean },
 	signal?: AbortSignal,
-	options?: { ensureArtifact?: boolean },
+	options?: { ensureArtifact?: boolean; toolName?: string },
 ): Promise<ReadUrlEntry> {
 	const { path: url, raw = false } = params;
 	const timeout = clampTimeout("fetch", 30, cfgToolsMaxTimeout.get(session.settings));
 	if (signal?.aborted) throw new ToolAbortError();
 
 	const ctx: RenderContext = { session, raw, timeout, signal };
-	let result =
-		(raw ? null : ((await renderUrlArchiveMember(url, ctx)) ?? (await renderUrlJsonQuery(url, ctx)))) ??
-		(await renderUrl(url, ctx));
+	// Every request the read makes passes the sandbox's network policy, the URL's own included: the call's
+	// subjects are only an early refusal, and execution may fetch hosts they missed.
+	const guarded = await withRequestHostGuard(
+		await sandboxHostGuard(session, options?.toolName ?? "read", signal, timeout),
+		async () =>
+			(raw ? null : ((await renderUrlArchiveMember(url, ctx)) ?? (await renderUrlJsonQuery(url, ctx)))) ??
+			(await renderUrl(url, ctx)),
+	);
+	let result = guarded.result;
+	if (guarded.skipped.length > 0) result = { ...result, notes: [...result.notes, ...guarded.skipped] };
 	if (result.truncated) {
 		const cutNote = `Response body exceeded ${formatBytes(MAX_BYTES)} and was cut mid-stream; content is incomplete`;
 		result = { ...result, notes: [...result.notes, cutNote] };
@@ -591,7 +639,8 @@ async function renderUrlArchiveMember(url: string, ctx: RenderContext): Promise<
 	);
 	if (!candidate) return null;
 	const { archivePath: archiveUrl, subPath } = candidate;
-	const binary = await fetchBinary(archiveUrl, ctx.timeout, ctx.signal);
+	// The archive is the read: a refusal of its host (or of a redirect's) fails the read.
+	const binary = await primaryRequest(() => fetchBinary(archiveUrl, ctx.timeout, ctx.signal));
 	if (!binary.ok) return null;
 	const format =
 		sniffArchiveFormat(binary.buffer) ??
@@ -620,14 +669,18 @@ async function renderUrlArchiveMember(url: string, ctx: RenderContext): Promise<
 	return result(base, octet, "archive", buildBinaryNotice(url, octet, file.size));
 }
 
-/** Materialize rendered URL body text to a local file for tools that require filesystem paths. */
+/**
+ * Materialize rendered URL body text to a local file for tools that require filesystem paths. `toolName`
+ * is the calling tool, named in a sandbox refusal of a host the read reaches.
+ */
 export async function materializeReadUrlToFile(
 	session: ToolSession,
 	params: { path: string; raw?: boolean },
-	signal?: AbortSignal,
+	signal: AbortSignal | undefined,
+	toolName: string,
 ): Promise<{ path: string; details: ReadUrlToolDetails }> {
 	if (!cfgFetchEnabled.get(session.settings)) throw new ToolError("URL reads are disabled by settings.");
-	const { content, details } = await fetchReadUrl(session, params, signal);
+	const { content, details } = await fetchReadUrl(session, params, signal, { toolName });
 	// Without a session file there is no artifacts dir; a per-process temp dir still gives grep a file.
 	const root = session.getArtifactsDir?.();
 	const dir = root ? path.join(root, URL_SEARCH_DIR) : path.join(os.tmpdir(), "omp-url-search", String(process.pid));
@@ -637,6 +690,23 @@ export async function materializeReadUrlToFile(
 	const contentPath = path.join(dir, `${hash}${/^\.[a-z0-9][a-z0-9+.-]{0,15}$/i.test(ext) ? ext : ".txt"}`);
 	await Bun.write(contentPath, content);
 	return { path: contentPath, details };
+}
+
+/**
+ * The files {@link materializeReadUrlToFile} wrote for one search call: omp's own temp files, holding
+ * only the response body, outside every container root, so a search of one runs in omp.
+ */
+export class MaterializedUrlFiles {
+	readonly #paths = new Set<string>();
+
+	add(file: string): void {
+		this.#paths.add(path.resolve(file));
+	}
+
+	/** `search()`, outside contained file access when `target` is one of these files. */
+	search<T>(target: string, search: () => T): T {
+		return this.#paths.has(path.resolve(target)) ? outsideContainedFileAccess(search) : search();
+	}
 }
 
 export async function executeReadUrl(

@@ -97,15 +97,23 @@ function isReusableStagedPath(target: string, files?: Record<string, string>): b
 	return true;
 }
 
-async function resolveStagingDir(dirName: string): Promise<string> {
+/**
+ * The directory {@link stageRunnerScript} and {@link stageRunnerFiles} stage under for `dirName`:
+ * `os.tmpdir()/<dirName>-<uid>` (the bare `<dirName>` where there is no uid). Deterministic, so a
+ * sandbox policy can name it; a squatted path falls back to a `mkdtemp` sibling that it does not.
+ */
+export function runnerStagingDir(dirName: string): string {
 	const uid = process.getuid?.();
+	return path.join(os.tmpdir(), uid === undefined ? dirName : `${dirName}-${uid}`);
+}
+
+async function resolveStagingDir(dirName: string): Promise<string> {
+	const dir = runnerStagingDir(dirName);
 	// No uid (Windows): the temp dir is already per-user, and O_NOFOLLOW is unavailable.
-	if (uid === undefined) {
-		const dir = path.join(os.tmpdir(), dirName);
+	if (process.getuid === undefined) {
 		await fs.promises.mkdir(dir, { recursive: true });
 		return dir;
 	}
-	const dir = path.join(os.tmpdir(), `${dirName}-${uid}`);
 	try {
 		await fs.promises.mkdir(dir, { recursive: true, mode: 0o700 });
 		assertOwnerPrivateDir(dir, "Runner staging directory");

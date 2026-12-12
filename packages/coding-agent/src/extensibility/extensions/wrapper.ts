@@ -35,6 +35,8 @@ import { checkToolInterception, formatInterceptionDenyReason } from "../../tools
 import { cfgToolInterceptorEnabled, cfgToolInterceptorRules } from "../../tools/settings";
 import { applyToolCallResult, normalizeToolEventInput, resolveToolEventInput } from "../tool-event-input";
 import { applyToolProxy } from "../tool-proxy";
+import { sandboxCallDenial, sandboxSubjects } from "../../sandbox/gate";
+import { SandboxRuntime } from "../../sandbox/runtime";
 import type { ExtensionRunner } from "./runner";
 import type { ExtensionAgentIdentity, RegisteredTool, ToolCallEventResult } from "./types";
 
@@ -458,6 +460,21 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 			cancelPreflight();
 			throw denyError(resolved, this.tool.name);
 		}
+		// The sandbox binds what omp does on the host for this call as it binds contained commands: a
+		// subject outside its policy is refused (whatever the approval mode) until `sandbox_request` grants it.
+		const pendingSandboxDenial = sandboxCallDenial({
+			settings: approvalSettings,
+			workspace: this.runner.cwd,
+			name: this.tool.name,
+			subjects: () => sandboxSubjects(this.tool, resolvedArgs, resolved.tier),
+			requestTool: () => this.runner.hasNativeTool("sandbox_request"),
+		});
+		// Awaited only when there is something to check, so the common path keeps its timing.
+		const sandboxDenial = pendingSandboxDenial && (await pendingSandboxDenial);
+		if (sandboxDenial !== undefined) {
+			cancelPreflight();
+			throw new Error(sandboxDenial);
+		}
 		const pendingSafetyChecks = computerSafetyChecks(context);
 		// Only a prompt `always-ask-cached` itself raised can be remembered by target; provider safety
 		// checks are per-call, so they never offer a grant of any kind.
@@ -642,6 +659,8 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 				isError: true,
 			};
 		}
+		// G7: what a contained command of this call created or replaced is ledgered before its result is seen.
+		SandboxRuntime.checkCreated();
 		if (secrets) result = secrets.transformResult(result, toolName) as typeof result;
 		if (!loopDispatchedToolCall) {
 			const postflight = await this.runner.runToolCallPreflightAfter?.(toolCallId, result, context);

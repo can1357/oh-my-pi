@@ -20,6 +20,7 @@ import { formatDuration, formatNumber, sanitizeText } from "@oh-my-pi/pi-utils";
 import { splitAroundViews } from "@oh-my-pi/pi-utils/view-split";
 import { formatChangesOmitted } from "../../../tools/details/bash";
 import type { EvalStatusEvent } from "../../../tools/details/eval";
+import { SANDBOX_BADGE_TEXT } from "../../../tools/details/sandbox";
 import { formatArtifactErrorNotice, formatTruncationMetaNotice } from "../../../tools/output-meta-format";
 import { FEED_MODEL_BADGE_WIDTH, isFeedModelBadgeEnabled } from "../../../utils/render-utils";
 import { expandKeyLabel } from "../../keys/hints";
@@ -31,6 +32,7 @@ import { resultPictures, withoutDrawnPlaceholders } from "./file-common";
 import { codeCellRows } from "./code-cell";
 import { bracketed, COLLAPSED_JSON, EXPANDED_JSON, frameInner, PREVIEW_WINDOW_ROWS } from "./frame";
 import { defineToolLook, isExpanded, toolProps } from "./look";
+import { isSandboxed, sandboxNoteLines } from "./sandbox";
 
 /** Status lines a collapsed cell shows. */
 const COLLAPSED_STATUS = 3;
@@ -323,6 +325,9 @@ function paintEval(node: UiNode, cx: PaintContext): Block {
 	}
 	const previewLines = Math.min(term.previewLines ?? 10, PREVIEW_WINDOW_ROWS);
 	const notes = callNotes(theme, term);
+	// A contained run: one `⟦sandboxed⟧` marker (clipped to the width), then its warnings wrapped to it.
+	if (isSandboxed(props)) notes.push(truncate(theme.fg("dim", bracketed(theme, SANDBOX_BADGE_TEXT)), width));
+	for (const line of sandboxNoteLines(node, theme)) notes.push(...wrap(line, Math.max(1, width)));
 	if (term.phase === "cells") {
 		const rows: string[] = [];
 		cells.forEach((cell, i) => {

@@ -63,6 +63,9 @@ import { cfgEvalAutoProvision, cfgEvalToolsEnabled } from "../eval/settings";
 import { cfgTaskMaxRecursionDepth, perCallModelEnabled } from "../task/settings";
 import { getPerCallModelAdvertisement } from "../task/model-approval";
 import { shapeToolResult } from "../spotlight";
+import { renderSandboxDenialNotice } from "../sandbox/denial-notice";
+import { EVAL_EGRESS_SCOPE, SandboxRuntime } from "../sandbox/runtime";
+import type { SandboxResultMeta } from "../sandbox/types";
 import { cfgToolsMaxTimeout } from "./settings";
 
 /** Language tokens the eval tool accepts, in stable display order. */
@@ -580,6 +583,9 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 		const { backend, notice, excludeWebP } = cell;
 		if (signal?.aborted) throw new ToolAbortError();
 		session.assertEvalExecutionAllowed?.();
+		// Every cell runs contained when the sandbox applies to `eval`; the card reports it.
+		const evalSandbox = await SandboxRuntime.forScope(session.cwd, "eval");
+		const evalStartedAt = Date.now();
 
 		const languages = [backend.id];
 		const tailBuffer = new TailBuffer(DEFAULT_MAX_BYTES * 2);
@@ -646,6 +652,8 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 		});
 		let dumped: Promise<OutputSummary> | undefined;
 		const finalizeOutput = () => (dumped ??= outputSink.dump());
+		// The refusals of the eval kernels and `sh()` hosts while this call runs are its own.
+		const evalCall = evalSandbox?.beginEgressCall([EVAL_EGRESS_SCOPE]);
 
 		try {
 			// The timeout budgets the runtime's own work; bridge waits pause it (EVAL_TIMEOUT_PAUSE_OP/RESUME_OP), and
@@ -753,10 +761,19 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 			const { exitCode } = result;
 			const failed = result.cancelled || (exitCode !== 0 && exitCode !== undefined);
 			const aborted = failed && (result.cancelled || exitCode === undefined);
+			// A failed call gets only the failing cell's own output, and none for a cancelled cell, as bash does; a
+			// succeeded call names only the hosts refused to its own kernels and shells.
+			const sandboxMeta: SandboxResultMeta | undefined = evalSandbox?.resultMeta(
+				failed
+					? { blockedSince: evalStartedAt, call: evalCall, output: result.cancelled ? undefined : result.output }
+					: { blockedSince: evalStartedAt, call: evalCall },
+			);
+			const denialNotice = aborted ? "" : (renderSandboxDenialNotice(sandboxMeta, session, failed) ?? "");
 			// The text around the log block: the timeout clamp notice and a cancelled cell's raw output (or "[aborted]")
-			// open the result, a nonzero exit's notice closes it.
+			// open the result, the sandbox denial notice and a nonzero exit's notice close it.
 			const leading = aborted ? cellOutput || result.output || "[aborted]" : cellOutput;
-			const trailing = failed && !aborted && exitCode !== undefined ? formatExitCodeNotice(exitCode) : "";
+			const exitNotice = failed && !aborted && exitCode !== undefined ? formatExitCodeNotice(exitCode) : "";
+			const trailing = [denialNotice, exitNotice].filter(Boolean).join("\n\n");
 			// The log block gets what that text, and the blank line joining it to each side, leaves of the inline budget.
 			const logText =
 				loggedLines > 0
@@ -776,11 +793,15 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 			} else {
 				if (cell.environmentChange && cell.environment) this.#environmentModes[backend.id] = cell.environment;
 				cellResult.status = "complete";
-				outputText =
+				outputText = [
 					[cellOutput, logText].filter(Boolean).join("\n\n") ||
-					(images.length > 0
-						? `(${images.length} image${images.length === 1 ? "" : "s"}; no text output)`
-						: "(no output)");
+						(images.length > 0
+							? `(${images.length} image${images.length === 1 ? "" : "s"}; no text output)`
+							: "(no output)"),
+					trailing,
+				]
+					.filter(Boolean)
+					.join("\n\n");
 			}
 			pushUpdate();
 
@@ -794,12 +815,14 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 			// Transcripts draw changed files only after the settled cell.
 			Object.assign(details, await changes.details());
 			if (failed) details.isError = true;
+			if (sandboxMeta) details.sandbox = sandboxMeta;
 			return toolResult(details)
 				.content([{ type: "text", text: notice ? `${notice}\n\n${outputText}` : outputText }, ...images])
 				.truncationFromSummary(summary, { direction: "tail" })
 				.error(failed)
 				.done();
 		} finally {
+			evalCall?.end();
 			clearTimeout(updateTimer);
 			if (!dumped) await finalizeOutput().catch(() => {});
 		}

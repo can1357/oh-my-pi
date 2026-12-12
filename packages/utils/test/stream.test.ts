@@ -1,6 +1,7 @@
 import { describe, expect, it } from "bun:test";
 import {
 	ConcatSink,
+	LineTooLongError,
 	parseJsonlLenient,
 	parseJsonlLenientAsync,
 	readJsonl,
@@ -79,6 +80,45 @@ describe("readLines", () => {
 		}
 		expect(seen).toEqual(["alpha"]);
 		expect(cancelled).toBe(true);
+	});
+});
+
+describe("readLines with maxLineBytes", () => {
+	const capped = async (chunks: string[]) =>
+		(await collect(readLines(streamOf(chunks), undefined, { maxLineBytes: 8 }))).map(line => decoder.decode(line));
+
+	it("caps each line, not the stream: short lines totalling far over the cap all come through", async () => {
+		const chunks = ["abc\nde", "f\nghi\n", "jkl\nmn", "o\npqr\n", "stu\n"];
+		expect(await capped(chunks)).toEqual(["abc", "def", "ghi", "jkl", "mno", "pqr", "stu"]);
+	});
+
+	it("yields a line split across chunks that is exactly the cap", async () => {
+		expect(await capped(["abcd", "efgh", "\nx\n"])).toEqual(["abcdefgh", "x"]);
+	});
+
+	it("throws LineTooLongError exposing the cap for a line one byte over it", async () => {
+		const error = await capped(["abcd", "efghi", "\n"]).catch((caught: unknown) => caught);
+		expect(error).toBeInstanceOf(LineTooLongError);
+		expect((error as LineTooLongError).maxLineBytes).toBe(8);
+	});
+
+	it("throws for a chunk whose newline leaves an over-cap tail", async () => {
+		await expect(capped(["ab\nabcdefghi"])).rejects.toThrow(LineTooLongError);
+	});
+
+	it("throws for a newline-terminated line over the cap inside a single chunk", async () => {
+		await expect(capped(["abcdefghi\nx\n"])).rejects.toThrow(LineTooLongError);
+		await expect(capped(["ok\nabcdefghi\nx\n"])).rejects.toThrow(LineTooLongError);
+	});
+
+	it("throws for an over-cap line split across chunks that ends with its LF", async () => {
+		await expect(capped(["abcd", "efghi\n"])).rejects.toThrow(LineTooLongError);
+		await expect(capped(["abcd", "efg", "hi\nx\n"])).rejects.toThrow(LineTooLongError);
+	});
+
+	it("passes terminated lines of exactly the cap, alone and across chunks", async () => {
+		expect(await capped(["abcdefgh\nijklmnop\n"])).toEqual(["abcdefgh", "ijklmnop"]);
+		expect(await capped(["abcd", "efgh\nx\n"])).toEqual(["abcdefgh", "x"]);
 	});
 });
 

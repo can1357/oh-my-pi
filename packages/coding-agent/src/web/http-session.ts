@@ -4,6 +4,7 @@ import type { ReaderHeader, ReaderResponse } from "@oh-my-pi/pi-natives";
 import { errorMessage, sleepLong, untilAborted } from "@oh-my-pi/pi-utils";
 import { readBoundedBody } from "@oh-my-pi/pi-utils/bounded-json";
 import { BROWSER_ACCEPT_ENCODING } from "@oh-my-pi/pi-utils/headers";
+import { admitRequestHost, HostRefusal, HostUndecided, rethrowOnPrimary } from "./host-guard";
 
 const DEFAULT_TIMEOUT_MS = 20_000;
 const DEFAULT_MAX_BYTES = 50 * 1024 * 1024;
@@ -158,7 +159,10 @@ export class HttpSession {
 			.join("; ");
 	}
 
-	/** Follow validated redirects and read at most `maxBytes`; transport failures use status 0. */
+	/**
+	 * Follow validated redirects and read at most `maxBytes`; transport failures use status 0. Inside a read's
+	 * host guard (`withRequestHostGuard`) every hop's host is admitted before it is contacted.
+	 */
 	async request(request: HttpRequest): Promise<ReaderResponse> {
 		let currentUrl = request.url;
 		let body = request.body;
@@ -176,6 +180,8 @@ export class HttpSession {
 			for (;;) {
 				signal.throwIfAborted();
 				currentUrl = url.href;
+				// The read's host guard, when one is in scope, admits each hop's host before it is contacted.
+				await admitRequestHost(url, signal);
 				const hopHeaders = new Headers(headers);
 				const cookies = this.#cookieHeader(url);
 				if (cookies) {
@@ -255,11 +261,14 @@ export class HttpSession {
 				};
 			}
 		} catch (error) {
+			// A refused host of the read's own page fails the read; any other refusal fails this request.
+			if (error instanceof HostRefusal) rethrowOnPrimary(error);
 			return {
 				status: 0,
 				url: currentUrl,
 				headers: [],
-				error: errorMessage(signal?.aborted ? signal.reason : error),
+				// An undecided host names what it waited for, also when the deadline ended the wait.
+				error: errorMessage(signal?.aborted && !(error instanceof HostUndecided) ? signal.reason : error),
 			};
 		} finally {
 			if (body instanceof ReadableStream) discard(body);

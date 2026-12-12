@@ -45,6 +45,7 @@ import { cursorMcpPrefersReplaceEdit, normalizeCursorReplaceArgs } from "./curso
 import { createCheckoutNotice } from "./edit/checkout-notice";
 import { normalizeToLF, stripBom } from "./edit/normalize";
 import type { MCPResourceReadResult } from "./mcp/types";
+import { sandboxCallDenial } from "./sandbox/gate";
 import {
 	approvalRestrictions,
 	resolveApproval,
@@ -473,11 +474,11 @@ function allowsDirectFileMutation(options: CursorExecBridgeOptions): boolean {
 }
 
 /**
- * Resolve the user's policy for a frame that mutates the filesystem directly.
+ * Resolve the user's policy and the sandbox gate for a frame that mutates the filesystem directly.
  *
  * The native `delete` and `read_mcp_resource` download frames both bypass the
  * registry, so no approval wrapper sits in front of them. `write` is the tier
- * a file creation or removal belongs to. Returns `null` when the call may
+ * a file creation or removal belongs to. Resolves `null` when the call may
  * proceed, or the refusal text to answer with.
  */
 async function refuseByWritePolicy(
@@ -495,17 +496,27 @@ async function refuseByWritePolicy(
 		userPolicies,
 		getApprovalGrants(context?.settings?.getAgentDir(), context?.sessionManager?.getSessionId()),
 	);
+	const cwd = options.getCwd?.() ?? options.cwd;
 	let policy: "allow" | "prompt" = "prompt";
 	if (approval.policy === "allow") {
 		// The frame names its file only in `pathArg`, so the restriction check keys it here.
-		const cwd = options.getCwd?.() ?? options.cwd;
 		const target = approvalTargetKey(cwd, pathArg);
 		const restriction = restrictedFolderReason(
 			{ name: toolName, approvalCacheTargets: () => (target === undefined ? undefined : [target]) },
 			undefined,
 			approvalRestrictions(context?.settings, cwd),
 		);
-		if (restriction === undefined) policy = "allow";
+		if (restriction === undefined) {
+			const sandboxDenial = await sandboxCallDenial({
+				settings: context?.settings,
+				workspace: cwd,
+				name: toolName,
+				subjects: () => [{ kind: "write", target: resolveToCwd(pathArg, cwd) }],
+				requestTool: () => options.tools.has("sandbox_request"),
+			});
+			if (sandboxDenial) return sandboxDenial;
+			policy = "allow";
+		}
 	} else if (approval.policy === "deny") {
 		return `Tool "${toolName}" is blocked by user policy.`;
 	}
