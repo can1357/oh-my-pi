@@ -9,7 +9,7 @@
  * Terminal look: `omp.compaction` / `omp.handoff` / `omp.branch` / `omp.task.context`
  * (`src/ui/styles/messages/summary.ts`).
  */
-import type { IdleCompactionInfo } from "@oh-my-pi/pi-agent-core/compaction/messages";
+import type { IdleCompactionInfo } from "@oh-my-pi/pi-agent-core/compaction/idle";
 import { computed, type JSXNode, type Reactive, read } from "@oh-my-pi/pi-tui";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { formatNumber } from "@oh-my-pi/pi-utils";

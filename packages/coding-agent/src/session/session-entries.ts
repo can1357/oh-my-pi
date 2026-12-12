@@ -3,7 +3,7 @@ import type {
 	BranchSummaryEntry as CoreBranchSummaryEntry,
 	CompactionEntry as CoreCompactionEntry,
 } from "@oh-my-pi/pi-agent-core/compaction/entries";
-import type { IdleCompactionInfo } from "@oh-my-pi/pi-agent-core/compaction/messages";
+import type { IdleCompactionInfo } from "@oh-my-pi/pi-agent-core/compaction/idle";
 import type {
 	ImageContent,
 	MessageAttribution,

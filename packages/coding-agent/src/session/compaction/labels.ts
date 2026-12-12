@@ -1,4 +1,4 @@
-import type { IdleCompactionInfo } from "@oh-my-pi/pi-agent-core/compaction/messages";
+import type { IdleCompactionInfo } from "@oh-my-pi/pi-agent-core/compaction/idle";
 import type { SymbolSet } from "@oh-my-pi/pi-tui/theme/contract";
 import { formatNumber } from "@oh-my-pi/pi-utils/format";
 import type { CompactionMethod } from "./types";
