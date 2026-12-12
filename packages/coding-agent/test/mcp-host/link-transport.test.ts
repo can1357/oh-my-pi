@@ -3,6 +3,7 @@ import type { MCPProgress } from "@oh-my-pi/pi-coding-agent/tools/mcp-progress";
 import { MCPTransportError } from "@oh-my-pi/pi-coding-agent/mcp/errors";
 import {
 	encodeHostError,
+	MCP_LIVE_METHOD,
 	MCP_ROOTS_METHOD,
 	MCP_STATUS_METHOD,
 	type McpUpstreamStatus,
@@ -267,6 +268,60 @@ describe("HostLink", () => {
 		expect(closed).toBe(0);
 		expect(first.released).toBe(true);
 		expect(link.connected).toBe(true);
+	});
+
+	it("counts as live only results the host announced, and keeps that through a later upstream failure", async () => {
+		const link = await connected();
+		const tunnel = host.tunnel;
+
+		const cached = link.request("tools/list");
+		tunnel.push({ id: (await tunnel.next("tools/list")).id, result: { tools: [] } });
+		await cached;
+		expect(link.liveVerified).toBe(false);
+
+		const call = link.request("tools/call", { name: "echo" });
+		const callId = (await tunnel.next("tools/call")).id;
+		tunnel.push({ method: MCP_LIVE_METHOD, params: {} });
+		tunnel.push({ id: callId, result: { content: [], isError: true } });
+		// Already known when the request settles.
+		expect(await call.then(() => link.liveVerified)).toBe(true);
+
+		const verifiedAtFailure: boolean[] = [];
+		link.onStatus = () => verifiedAtFailure.push(link.liveVerified);
+		tunnel.push({
+			method: MCP_STATUS_METHOD,
+			params: { era: "modern", state: "failed", links: 1, exit: { stderr: "" } },
+		});
+		expect(verifiedAtFailure).toEqual([true]);
+		expect(link.liveVerified).toBe(true);
+	});
+
+	it("starts every attachment unverified and ignores what a superseded tunnel still reports", async () => {
+		const link = await connected();
+		const statuses: McpUpstreamStatus[] = [];
+		link.onStatus = status => statuses.push(status);
+		const first = host.tunnel;
+		first.push({ method: MCP_STATUS_METHOD, params: { era: "modern", state: "running", pid: 7, links: 1 } });
+		first.push({ method: MCP_LIVE_METHOD, params: {} });
+		expect(link.liveVerified).toBe(true);
+		expect(link.status?.pid).toBe(7);
+
+		first.drop();
+		const second = await host.attached(2);
+		await second.next(MCP_ROOTS_METHOD);
+		expect(link.liveVerified).toBe(false);
+		expect(link.status).toBeUndefined();
+		first.push({ method: MCP_STATUS_METHOD, params: { era: "modern", state: "failed", links: 1 } });
+		first.push({ method: MCP_LIVE_METHOD, params: {} });
+		expect(link.liveVerified).toBe(false);
+		expect(link.status).toBeUndefined();
+		expect(statuses).toHaveLength(1);
+
+		second.push({ method: MCP_LIVE_METHOD, params: {} });
+		expect(link.liveVerified).toBe(true);
+		await link.retarget({ ...REMOTE_SPEC, headers: { Authorization: "Bearer other" } });
+		expect(host.tunnels).toHaveLength(3);
+		expect(link.liveVerified).toBe(false);
 	});
 
 	it("reports the loss only when it cannot re-attach, and recovers when the host comes back", async () => {

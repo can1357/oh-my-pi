@@ -215,6 +215,13 @@ export const MCP_NO_STORE = "no-store";
 export const MCP_STATUS_METHOD = "omp/status";
 
 /**
+ * Host → session notification without params, sent once per attachment right
+ * before the first response whose result the upstream itself just returned.
+ * Answers from the store, failures and subscriptions never send it.
+ */
+export const MCP_LIVE_METHOD = "omp/live";
+
+/**
  * Session → host notification: stop the upstream now and forget its crash
  * history; the next request starts a fresh one. Sent by a manual reconnect.
  */

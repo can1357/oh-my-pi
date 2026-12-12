@@ -368,13 +368,19 @@ export class MCPConnectionTimeoutError extends Error {
 	}
 }
 
+interface CatalogOptions {
+	signal?: AbortSignal;
+	/** Bypass stored answers for this discovery or listing without changing other requests on the link. */
+	live?: boolean;
+}
+
 /**
  * Params of a discovery or list request: the host's cache hint for this
  * connection, and the page asked for. An empty cursor is a cursor.
  */
-function catalogParams(connection: MCPServerConnection, cursor?: string): Record<string, unknown> {
+function catalogParams(live?: boolean, cursor?: string): Record<string, unknown> {
 	const params: Record<string, unknown> = {
-		_meta: { [OmpMeta.cache]: connection.live ? MCP_NO_STORE : MCP_STALE_OK },
+		_meta: { [OmpMeta.cache]: live ? MCP_NO_STORE : MCP_STALE_OK },
 	};
 	if (cursor !== undefined) params.cursor = cursor;
 	return params;
@@ -409,13 +415,10 @@ function assertComplete(connection: MCPServerConnection, method: string, result:
  *
  * @throws MCPTransportError when the server cannot be reached or answers with something other than a discover result.
  */
-export async function discoverServer(
-	connection: MCPServerConnection,
-	options?: { signal?: AbortSignal },
-): Promise<void> {
+export async function discoverServer(connection: MCPServerConnection, options?: CatalogOptions): Promise<void> {
 	const result = await connection.transport.request<MCPDiscoverResult>(
 		"server/discover",
-		catalogParams(connection),
+		catalogParams(options?.live || connection.live),
 		options,
 	);
 	assertComplete(connection, "server/discover", result);
@@ -530,12 +533,13 @@ async function listAll<R extends { nextCursor?: string }, T>(
 	connection: MCPServerConnection,
 	method: string,
 	items: (page: R) => T[],
-	options: { signal?: AbortSignal } | undefined,
+	options: CatalogOptions | undefined,
 ): Promise<T[]> {
 	const all: T[] = [];
 	let cursor: string | undefined;
 	do {
-		const page = await connection.transport.request<R>(method, catalogParams(connection, cursor), options);
+		const params = catalogParams(options?.live || connection.live, cursor);
+		const page = await connection.transport.request<R>(method, params, options);
 		assertComplete(connection, method, page);
 		all.push(...items(page));
 		cursor = typeof page.nextCursor === "string" ? page.nextCursor : undefined;
@@ -643,10 +647,11 @@ function elicitRequestOf(connection: MCPServerConnection, method: string, params
  */
 export async function listTools(
 	connection: MCPServerConnection,
-	options?: { signal?: AbortSignal },
+	options?: CatalogOptions,
 ): Promise<MCPToolDefinition[]> {
 	if (!connection.capabilities.tools) return [];
-	connection.tools ??= await listAll<MCPToolsListResult, MCPToolDefinition>(
+	if (connection.tools && !options?.live) return connection.tools;
+	connection.tools = await listAll<MCPToolsListResult, MCPToolDefinition>(
 		connection,
 		"tools/list",
 		page => page.tools,

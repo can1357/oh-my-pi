@@ -9,6 +9,7 @@ import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { reset as resetCapabilityCache } from "@oh-my-pi/pi-coding-agent/capability";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { HostLink } from "@oh-my-pi/pi-coding-agent/mcp/link";
 import { MCPManager } from "@oh-my-pi/pi-coding-agent/mcp/manager";
 import {
 	isMcpConnectionStatusEvent,
@@ -483,7 +484,11 @@ describe("createAgentSession MCP server instructions (deferred UI)", () => {
 		// The config stays the same in both runs; only the program it runs breaks.
 		const peersScript = path.join(tempDir, "peers-server.ts");
 		fs.copyFileSync(FIXTURE_PATH, peersScript);
-		writeServers({ instr: server(), peers: { type: "stdio", command: process.execPath, args: [peersScript] } });
+		const extra = "mcp__peers_extra";
+		writeServers({
+			instr: server(),
+			peers: { type: "stdio", command: process.execPath, args: [peersScript, "--two-tools"] },
+		});
 		const model = getBundledModel("openai", "gpt-4o-mini");
 		let sessionFile: string | undefined;
 		await withInteractiveSession(
@@ -492,7 +497,7 @@ describe("createAgentSession MCP server instructions (deferred UI)", () => {
 			async (session, mcpManager, events) => {
 				await eventually(
 					() => mountedMcpNames(session),
-					names => names.length === 2,
+					names => names.length === 3,
 				);
 				expect((await runBash(session, () => [PEERS_TOOL_NAME])).get(PEERS_TOOL_NAME)).toContain(TOOL_RESULT);
 				// The server answered, so its exit keeps the mount and the next call starts it again.
@@ -515,8 +520,11 @@ describe("createAgentSession MCP server instructions (deferred UI)", () => {
 				// Until a start fails, the stored catalog's mount stands.
 				await eventually(
 					() => mountedMcpNames(session),
-					names => names.length === 2,
+					names => names.length === 3,
 				);
+				expect(mountedMcpNames(session)).toContain(extra);
+				await session.setActiveToolsByName(session.getEnabledToolNames().filter(name => name !== extra));
+				expect(mountedMcpNames(session)).toEqual([MCP_TOOL_NAME, PEERS_TOOL_NAME]);
 				expect(failuresIn(events)).toEqual([]);
 				expect((await runBash(session, () => [PEERS_TOOL_NAME])).get(PEERS_TOOL_NAME)).not.toContain(TOOL_RESULT);
 				await eventually(
@@ -539,13 +547,24 @@ describe("createAgentSession MCP server instructions (deferred UI)", () => {
 				expect(retried.get(MCP_TOOL_NAME)).toContain(TOOL_RESULT);
 				expect(failuresIn(events)).toHaveLength(1);
 
+				// A host move takes a new attachment to the same stored catalog, without a restart.
+				const link = mcpManager.getConnection("peers")!.transport;
+				if (!(link instanceof HostLink)) throw new Error("Missing host link");
+				spyOn(link, "hostMoved").mockResolvedValueOnce(true);
 				await expect(mcpManager.restartServer("peers")).rejects.toThrow(/Failed to restart MCP server/);
 				expect(mcpManager.getConnectionStatus("peers")).toBe("disconnected");
 				expect(mcpManager.getServerInstructions().has("peers")).toBe(false);
 				expect(mountedMcpNames(session)).toEqual([MCP_TOOL_NAME]);
+				expect(events.at(-1)).toMatchObject({ type: "failed", serverName: "peers" });
+				// A restart on the same host must not restore the commands either.
+				await expect(mcpManager.restartServer("peers")).rejects.toThrow(/Failed to restart MCP server/);
+				expect(mountedMcpNames(session)).toEqual([MCP_TOOL_NAME]);
 
 				fs.copyFileSync(FIXTURE_PATH, peersScript);
 				await mcpManager.restartServer("peers");
+				expect(events.at(-1)).toEqual({ type: "connected", serverName: "peers" });
+				expect(mcpManager.getTools().map(tool => tool.name)).toContain(extra);
+				expect(session.getEnabledToolNames()).not.toContain(extra);
 				expect(mountedMcpNames(session)).toEqual([MCP_TOOL_NAME, PEERS_TOOL_NAME]);
 				expect(mcpManager.getServerInstructions().has("peers")).toBe(true);
 				expect((await runBash(session, () => [PEERS_TOOL_NAME])).get(PEERS_TOOL_NAME)).toContain(TOOL_RESULT);

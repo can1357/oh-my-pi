@@ -532,6 +532,8 @@ export class SessionTools {
 	#hasNativeTool: SessionToolsOptions["hasNativeTool"];
 	#rpcHostToolNames = new Set<string>();
 	#mcpManagerToolNames = new Set<string>();
+	/** Manager tools the user disabled whose server is withdrawn; they come back disabled. */
+	#withdrawnDisabledMcpToolNames = new Set<string>();
 	#extensionMcpTools = new Map<string, AgentTool>();
 	#toolCommands: ToolCommandState | undefined;
 	#pendingToolRosterDelta: { added: Set<string>; removed: Set<string> } | undefined;
@@ -3369,21 +3371,26 @@ export class SessionTools {
 	 * while preserving the selection of existing ones. Refreshes are serialized
 	 * so an older asynchronous prompt rebuild cannot commit after a newer catalog
 	 * snapshot. During vibe mode, new tools wait for vibe exit.
+	 *
+	 * `withdrawnToolNames` is the manager's snapshot of tool names withdrawn with
+	 * their server: a disabled one stays disabled when it returns, through any
+	 * refreshes in between. Omitted, the retained selection is kept as is.
 	 */
-	refreshMCPTools(mcpTools: CustomTool[]): Promise<void> {
+	refreshMCPTools(mcpTools: CustomTool[], withdrawnToolNames?: ReadonlySet<string>): Promise<void> {
 		const snapshot = [...mcpTools];
 		return this.runToolRegistryMutation(() =>
-			this.#host.isDisposed() ? Promise.resolve() : this.#applyMCPToolRefresh(snapshot),
+			this.#host.isDisposed() ? Promise.resolve() : this.#applyMCPToolRefresh(snapshot, withdrawnToolNames),
 		);
 	}
 
-	async #applyMCPToolRefresh(mcpTools: CustomTool[]): Promise<void> {
+	async #applyMCPToolRefresh(mcpTools: CustomTool[], withdrawnToolNames?: ReadonlySet<string>): Promise<void> {
 		const previousMcpTools = new Map<string, AgentTool>();
 		for (const [name, tool] of this.#toolRegistry) {
 			if (isMCPToolName(name)) previousMcpTools.set(name, tool);
 		}
 		const previousMcpManagerToolNames = new Set(this.#mcpManagerToolNames);
 		const previousActiveMcpToolNames = new Set(this.getEnabledToolNames().filter(isMCPToolName));
+		const vibeActive = this.#installedVibeToolNames.size > 0;
 		const restorePreviousMcpTools = () => {
 			for (const name of this.#toolRegistry.keys()) {
 				if (isMCPToolName(name)) this.#toolRegistry.delete(name);
@@ -3414,13 +3421,15 @@ export class SessionTools {
 		// Refresh replaces implementations, not an extension's selection; the
 		// apply below fixes the presentation order (`presentationOrder`).
 		// Names previously supplied by extensions keep their selection if ownership changes.
-		const vibeActive = this.#installedVibeToolNames.size > 0;
 		const nextActive = this.#getActiveNonMCPToolNames();
 		for (const name of this.#toolRegistry.keys()) {
+			if (!isMCPToolName(name)) continue;
 			if (
-				isMCPToolName(name) &&
-				(previousActiveMcpToolNames.has(name) ||
-					(!vibeActive && this.#mcpManagerToolNames.has(name) && !previousMcpTools.has(name)))
+				previousActiveMcpToolNames.has(name) ||
+				(!vibeActive &&
+					this.#mcpManagerToolNames.has(name) &&
+					!previousMcpTools.has(name) &&
+					!this.#withdrawnDisabledMcpToolNames.has(name))
 			) {
 				nextActive.push(name);
 			}
@@ -3430,6 +3439,20 @@ export class SessionTools {
 			if (this.#host.isDisposed()) {
 				restorePreviousMcpTools();
 			} else {
+				// Consume the old selection only after the registry update commits.
+				for (const name of this.#withdrawnDisabledMcpToolNames) {
+					if (this.#toolRegistry.has(name) || (withdrawnToolNames && !withdrawnToolNames.has(name))) {
+						this.#withdrawnDisabledMcpToolNames.delete(name);
+					}
+				}
+				// Vibe narrows the active set independently of the user's selection.
+				if (withdrawnToolNames && !vibeActive) {
+					for (const name of withdrawnToolNames) {
+						if (previousMcpManagerToolNames.has(name) && !previousActiveMcpToolNames.has(name)) {
+							this.#withdrawnDisabledMcpToolNames.add(name);
+						}
+					}
+				}
 				if (vibeActive) this.#vibeDeferredMcpRefresh = true;
 				// The settled mutation promise may retain this async frame; drop
 				// rollback references as soon as the new generation commits.

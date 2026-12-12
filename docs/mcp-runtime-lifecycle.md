@@ -47,7 +47,7 @@ There are no deferred or cached tool handles in the session: a server that has n
 
 `getConnectionStatus(name)` reports `connected` once discovery and `tools/list` succeeded on the link's current attachment, `connecting` during a connect, reconnect or re-attach, and `disconnected` otherwise; `waitForStartup` and print-mode readiness use the same test, so a server whose reload failed is not counted as ready even though its previous tools stay registered. `getServerRuntime(name)` returns the host's view (`McpUpstreamStatus`): era, `idle`/`starting`/`running`/`failed`, pid, how many sessions are attached, and the last exit. `/mcp list` shows it.
 
-The host can return a stored catalog before it starts the server. If the server fails before it answers on this attachment, OMP removes its commands and instructions, reports one `failed` status for that server, and shows it as `disconnected`. After you fix the server, run `/mcp reconnect <name>` to restore its commands. A failed restart does not restore them.
+The host can return a stored catalog before it starts the server. A cached reply does not prove that the server works, even if another session uses the same process. If the server fails before its first live reply on this attachment, OMP withholds or removes its commands and instructions. OMP reports one failure and shows the server as `disconnected`. A live reply counts as soon as it reaches the session, before OMP renders the result.
 
 ### Tool calls
 
@@ -57,7 +57,7 @@ The host can return a stored catalog before it starts the server. If the server 
 
 There is no reconnect ladder, crash breaker or background retry schedule in the session; restarting servers is the host's job.
 
-- `reconnectServer(name, { manual })` re-resolves credentials. If they changed, the link retargets to the new identity. A manual reconnect (`/mcp reconnect`) additionally sends `omp/restart`, which stops the upstream and clears the host's crash guard; automatic recovery never restarts an upstream, because a modern one is shared with other sessions. Then discovery and catalogs are reloaded.
+- `reconnectServer(name, { manual })` re-resolves credentials. If the credentials or host changed, a manual reconnect (`/mcp reconnect`) moves the link to the new unit. Otherwise it sends `omp/restart` to stop the upstream and clear the crash guard. To restore withdrawn commands, OMP requests discovery and the tool list directly from the server, even after a host change. A successful reconnect clears the failure and preserves disabled commands.
 - If the tunnel is lost (daemon restart), the link fails its in-flight requests as non-retryable, re-attaches, re-sends its roots, and the manager re-opens subscriptions and reloads catalogs.
 - A 401/403 from a remote server, including one from the first era probe, calls the manager's refresh hook once; fresh headers retarget the link and the request is retried once. Resource subscriptions of the old identity are not replayed; the manager re-derives them from the reloaded catalog.
 - A handshake-era HTTP server that expired its session answers 404: the host retires that session and the retried call opens a new one.

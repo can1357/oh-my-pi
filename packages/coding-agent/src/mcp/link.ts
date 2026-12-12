@@ -15,6 +15,7 @@ import {
 	decodeHostError,
 	encodeJsonLine,
 	JsonLineDecoder,
+	MCP_LIVE_METHOD,
 	MCP_RESTART_METHOD,
 	MCP_ROOTS_METHOD,
 	MCP_STATUS_METHOD,
@@ -82,13 +83,17 @@ interface PendingRequest {
 	acknowledged?: () => void;
 }
 
-/** One attachment and the lines waiting for its tunnel to drain. */
+/** One attachment, the lines waiting for its tunnel to drain, and what its host told it. */
 interface Attached {
 	host: McpAttachment;
 	era: McpEra;
 	/** Unwritten lines in order; `id` names the request a line carries, so it can still be withdrawn. */
 	backlog: { line: string; id?: number }[];
 	draining: boolean;
+	/** The latest upstream status the host reported on this attachment. */
+	status?: McpUpstreamStatus;
+	/** The host announced {@link MCP_LIVE_METHOD}: a result on this attachment came from the upstream itself. */
+	live: boolean;
 }
 
 function isRequestId(value: unknown): value is string | number {
@@ -139,7 +144,6 @@ export class HostLink implements MCPTransport {
 	 * instead of minting again.
 	 */
 	#recovering: number | undefined;
-	#status: McpUpstreamStatus | undefined;
 	#lastId = 0;
 	#everAttached = false;
 	#closed = false;
@@ -147,7 +151,7 @@ export class HostLink implements MCPTransport {
 	/** The link lost its attachment and could not take a new one. */
 	onClose?: () => void;
 	onError?: (error: Error) => void;
-	/** Every host notification except status, progress and the end of one of this link's requests. */
+	/** Every host notification except status, live proof, progress and the end of one of this link's requests. */
 	onNotification?: (method: string, params: unknown) => void;
 	/** The upstream's state as the host reports it: after each attach and on every change. */
 	onStatus?: (status: McpUpstreamStatus) => void;
@@ -188,9 +192,19 @@ export class HostLink implements MCPTransport {
 		return this.#spec;
 	}
 
-	/** The latest upstream status the host reported, if any. */
+	/** The latest upstream status the host reported on the current attachment, if any. */
 	get status(): McpUpstreamStatus | undefined {
-		return this.#status;
+		return this.#attached?.status;
+	}
+
+	/**
+	 * Whether the current attachment received a successful result from the
+	 * upstream itself, a tool result with `isError` included. Answers from the
+	 * host's store, failures and subscriptions do not count. A new attachment
+	 * starts unverified; the upstream crashing later does not revoke it.
+	 */
+	get liveVerified(): boolean {
+		return this.#attached?.live === true;
 	}
 
 	/**
@@ -383,7 +397,7 @@ export class HostLink implements MCPTransport {
 			host.release();
 			this.#assertCurrent(generation);
 		}
-		const attached: Attached = { host, era, backlog: [], draining: false };
+		const attached: Attached = { host, era, backlog: [], draining: false, live: false };
 		const decoder = new JsonLineDecoder();
 		this.#attached = attached;
 		this.#everAttached = true;
@@ -554,7 +568,7 @@ export class HostLink implements MCPTransport {
 					);
 					return;
 				}
-				this.#notified(message.method, message.params);
+				this.#notified(attached, message.method, message.params);
 				return;
 			}
 			if (!isRequestId(id)) return;
@@ -581,12 +595,18 @@ export class HostLink implements MCPTransport {
 		return decodeHostError(rpc) ?? createMCPJsonRpcError(this.#kind, rpc);
 	}
 
-	#notified(method: string, params: unknown): void {
+	#notified(attached: Attached, method: string, params: unknown): void {
 		if (method === MCP_STATUS_METHOD) {
+			// A superseded attachment reports on a unit this link no longer reaches.
+			if (this.#attached !== attached) return;
 			const status = UpstreamStatus(params);
 			if (status instanceof type.errors) return;
-			this.#status = status;
+			attached.status = status;
 			this.onStatus?.(status);
+			return;
+		}
+		if (method === MCP_LIVE_METHOD) {
+			attached.live = true;
 			return;
 		}
 		if (method === MCPNotificationMethods.PROGRESS) {

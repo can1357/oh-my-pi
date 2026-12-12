@@ -7,7 +7,12 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { encodeHostError, MCP_RESTART_METHOD, MCP_STATUS_METHOD } from "@oh-my-pi/pi-coding-agent/mcp/host/contract";
+import {
+	encodeHostError,
+	MCP_LIVE_METHOD,
+	MCP_RESTART_METHOD,
+	MCP_STATUS_METHOD,
+} from "@oh-my-pi/pi-coding-agent/mcp/host/contract";
 import { HostLink } from "@oh-my-pi/pi-coding-agent/mcp/link";
 import { MCPManager } from "@oh-my-pi/pi-coding-agent/mcp/manager";
 import { reconnectMcpManagerServer } from "@oh-my-pi/pi-coding-agent/mcp/oauth-reauth";
@@ -122,6 +127,51 @@ describe("MCPManager on a scripted host", () => {
 		answers[method] = (message, tunnel) =>
 			refused.has(tunnel) ? { error: encodeHostError(unauthorized()) } : normally?.(message, tunnel);
 	}
+
+	it("never publishes a stored catalog if the host reports failure before the list arrives", async () => {
+		answers["server/discover"] = () => ({ result: { capabilities: { tools: {} }, instructions: "cached" } });
+		answers["tools/list"] = (_message, tunnel) => {
+			tunnel.push({ method: MCP_STATUS_METHOD, params: { era: "modern", state: "failed", links: 2 } });
+			return { result: TOOLS };
+		};
+		const mounted: string[] = [];
+		manager.setOnToolsChanged(async tools => {
+			for (const tool of tools) mounted.push(tool.name);
+		});
+		const result = await manager.connectServers({ [SERVER]: { type: "http", url: URL } }, {}, undefined, 0);
+		expect(result.connectedServers).toEqual([]);
+		expect(result.errors.has(SERVER)).toBe(true);
+		expect((await manager.waitForStartup(0)).failed.map(entry => entry.name)).toEqual([SERVER]);
+		expect(mounted).toEqual([]);
+		expect(manager.getTools()).toEqual([]);
+		expect(manager.getServerInstructions().has(SERVER)).toBe(false);
+		expect(events.map(event => event.type)).toEqual(["connecting", "failed"]);
+	});
+
+	it.each(["tools/call", "resources/read", "prompts/get"])(
+		"keeps the mount when the upstream exits immediately after a live %s reply",
+		async method => {
+			const tunnel = await connect();
+			answers[method] = () => undefined;
+			const pending =
+				method === "tools/call"
+					? ping()
+					: method === "resources/read"
+						? manager.readServerResource(SERVER, "doc://one")
+						: manager.executePrompt(SERVER, "greet");
+			const { id } = await tunnel.next(method);
+			const result =
+				method === "tools/call" ? PONG : method === "resources/read" ? { contents: [] } : { messages: [] };
+			// The failure arrives before the caller can process or render the reply.
+			tunnel.push({ method: MCP_LIVE_METHOD });
+			tunnel.push({ id, result });
+			tunnel.push({ method: MCP_STATUS_METHOD, params: { era: "modern", state: "failed", links: 1 } });
+			await pending;
+			expect(manager.getTools().map(tool => tool.mcpToolName)).toEqual(["ping"]);
+			expect(manager.getConnectionStatus(SERVER)).toBe("connected");
+			expect(events.some(event => event.type === "failed")).toBe(false);
+		},
+	);
 
 	it("does not call a server connected when the reload after a re-attach failed", async () => {
 		const first = await connect();
