@@ -22,14 +22,23 @@ const model: Model = buildModel({
 	maxTokens: 4096,
 });
 
-function message(text: string, stopReason: "stop" | "error" = "stop"): AssistantMessage {
+function message(
+	text: string,
+	stopReason: "stop" | "error" = "stop",
+	errorOptions?: { errorMessage?: string; errorStatus?: number },
+): AssistantMessage {
 	return {
 		...createAssistantMessage(text),
 		api: model.api,
 		provider: model.provider,
 		model: model.id,
 		stopReason,
-		...(stopReason === "error" ? { errorMessage: "image rejected" } : {}),
+		...(stopReason === "error"
+			? {
+					errorMessage: errorOptions?.errorMessage ?? "image rejected",
+					...(errorOptions?.errorStatus !== undefined ? { errorStatus: errorOptions.errorStatus } : {}),
+				}
+			: {}),
 	};
 }
 
@@ -77,7 +86,10 @@ class FakeFallbackService extends ImageUrlService {
 	}
 }
 
-function scriptedStream(kind: "error" | "success" | "content-error"): AssistantMessageEventStream {
+function scriptedStream(
+	kind: "error" | "success" | "content-error",
+	errorOptions?: { errorMessage?: string; errorStatus?: number },
+): AssistantMessageEventStream {
 	const stream = new AssistantMessageEventStream();
 	queueMicrotask(() => {
 		stream.push({ type: "start", partial: message("") });
@@ -89,7 +101,7 @@ function scriptedStream(kind: "error" | "success" | "content-error"): AssistantM
 			stream.push({ type: "text_start", contentIndex: 0, partial: message("") });
 			stream.push({ type: "text_delta", contentIndex: 0, delta: "partial", partial: message("partial") });
 		}
-		stream.push({ type: "error", reason: "error", error: message("", "error") });
+		stream.push({ type: "error", reason: "error", error: message("", "error", errorOptions) });
 	});
 	return stream;
 }
@@ -170,5 +182,36 @@ describe("provider-file stream fallback", () => {
 		expect(kept.length).toBeGreaterThan(0);
 		expect(kept.length).toBeLessThanOrEqual(withinBudget);
 		expect(kept).toEqual(ids.slice(ids.length - kept.length));
+	});
+
+	it("surfaces transient provider errors instead of falling back, while rejected file references fall back", async () => {
+		const transientCalls: string[] = [];
+		const transientService = new FakeFallbackService();
+		const transientWrapped = wrapStreamFnWithBlobUrlFallback(
+			((_model: Model, context: Context) => {
+				transientCalls.push(channelOf(context));
+				return scriptedStream("error", { errorStatus: 429, errorMessage: "429 Too Many Requests: rate limit" });
+			}) as StreamFn,
+			() => transientService,
+		);
+		expect(await eventTypes(await transientWrapped(model, imageContext("native")))).toEqual(["start", "error"]);
+		expect(transientCalls).toEqual(["native"]);
+		expect(transientService.fallbacks).toEqual([]);
+
+		const rejectedCalls: string[] = [];
+		const rejectedService = new FakeFallbackService();
+		const rejectedWrapped = wrapStreamFnWithBlobUrlFallback(
+			((_model: Model, context: Context) => {
+				const channel = channelOf(context);
+				rejectedCalls.push(channel);
+				return channel === "native"
+					? scriptedStream("error", { errorStatus: 400, errorMessage: "400 Invalid file reference: file_bad" })
+					: scriptedStream("success");
+			}) as StreamFn,
+			() => rejectedService,
+		);
+		expect(await eventTypes(await rejectedWrapped(model, imageContext("native")))).toEqual(["start", "done"]);
+		expect(rejectedCalls).toEqual(["native", "url"]);
+		expect(rejectedService.fallbacks).toEqual(["native"]);
 	});
 });

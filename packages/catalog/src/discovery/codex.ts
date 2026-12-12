@@ -3,7 +3,7 @@ import { compareRevision, parseRevision } from "../compat/revision";
 import { classifyModel } from "../compat/taxonomy";
 import { Effort } from "../effort";
 import { getBundledModel, getBundledModels } from "../models";
-import type { FetchImpl, ModelSpec } from "../types";
+import type { FetchImpl, InputModality, ModelSpec } from "../types";
 import { discoveryFetch, isRecord, parseServiceTierIds } from "../utils";
 import { CODEX_BASE_URL, isOfficialCodexApiUrl, OPENAI_HEADER_VALUES, OPENAI_HEADERS } from "../wire/codex";
 import { getCodexClientVersion } from "../wire/codex-version";
@@ -313,7 +313,7 @@ interface ParsedCodexModelEntry {
 	reasoning: boolean | undefined;
 	supportsPersistentThinking?: boolean;
 	persistentTurnBudget: ModelSpec["persistentTurnBudget"];
-	input: ("text" | "image" | "audio")[];
+	input: InputModality[];
 	preferWebsockets: boolean;
 	useResponsesLite: boolean;
 	priority: number;
@@ -475,15 +475,15 @@ function parsePersistentTurnBudget(messages: unknown): ModelSpec["persistentTurn
 	return { budgetSeconds, ...(isPositiveU32(refresh) && { refreshIntervalSeconds: refresh }) };
 }
 
-function normalizeInputModalities(inputModalities: unknown): ("text" | "image" | "audio")[] {
+function normalizeInputModalities(inputModalities: unknown): InputModality[] {
 	if (!Array.isArray(inputModalities)) {
 		return ["text", "image"];
 	}
 
-	const set = new Set<"text" | "image" | "audio">();
+	const set = new Set<InputModality>();
 	for (const modality of inputModalities) {
 		const normalized = toNonEmptyString(modality)?.toLowerCase();
-		if (normalized === "text" || normalized === "image" || normalized === "audio") {
+		if (normalized === "text" || normalized === "image" || normalized === "audio" || normalized === "video") {
 			set.add(normalized);
 		}
 	}
@@ -492,7 +492,7 @@ function normalizeInputModalities(inputModalities: unknown): ("text" | "image" |
 		return ["text", "image"];
 	}
 
-	const canonical: ("text" | "image" | "audio")[] = ["text", "image", "audio"];
+	const canonical: InputModality[] = ["text", "image", "audio", "video"];
 	return canonical.filter(modality => set.has(modality));
 }
 

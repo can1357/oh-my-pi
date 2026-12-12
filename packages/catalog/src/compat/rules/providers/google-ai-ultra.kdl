@@ -41,28 +41,28 @@ provider "google-ai-ultra" {
 	seed api="google-interactions" base-url="https://generativelanguage.googleapis.com/v1beta" bundle="always" precedence="seed" {
 		model "gemini-4-hydrogen" name="Gemini 4 Hydrogen" {
 			reasoning #true
-			input "text" "image"
+			input "text" "image" "audio" "video"
 			cost input=0 output=0 cache-read=0 cache-write=0
 			limits context=1048576 max-tokens=65536
 			supports-tools #true
 		}
 		model "gemini-4-neon" name="Gemini 4 Neon" {
 			reasoning #true
-			input "text" "image"
+			input "text" "image" "audio" "video"
 			cost input=0 output=0 cache-read=0 cache-write=0
 			limits context=1048576 max-tokens=65536
 			supports-tools #true
 		}
 		model "gemini-4-carbon" name="Gemini 4 Carbon" {
 			reasoning #true
-			input "text" "image"
+			input "text" "image" "audio" "video"
 			cost input=0 output=0 cache-read=0 cache-write=0
 			limits context=1048576 max-tokens=65536
 			supports-tools #true
 		}
 		model "gemini-3.5-flash-lite" name="Gemini 3.5 Flash-Lite" {
 			reasoning #true
-			input "text" "image"
+			input "text" "image" "audio" "video"
 			cost input=0 output=0 cache-read=0 cache-write=0
 			limits context=1048576 max-tokens=65536
 			supports-tools #true

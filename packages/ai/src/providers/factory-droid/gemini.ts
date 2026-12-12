@@ -9,6 +9,7 @@ import type {
 	AssistantMessage,
 	Context,
 	GeminiNativeContentPayload,
+	ImageContent,
 	Message,
 	Model,
 	StreamOptions,
@@ -41,6 +42,7 @@ import { redactSensitiveInObject, transformMessages } from "../transform-message
 import { toolNamesByWire } from "../../utils/tool-names";
 import { sanitizeFactoryDroidToolName } from "./tool-names";
 import { failStream } from "../assistant-stream";
+import { isUnresolvedBlobRef, unresolvedBlobPlaceholder } from "../../utils/blob-ref";
 
 /** Factory's Gemini endpoint speaks native generateContent SSE at `/api/llm/g/v1/generate`. */
 
@@ -73,6 +75,13 @@ const FACTORY_DROID_BLOCK_REASONS: Record<string, true> = {
 	IMAGE_SAFETY: true,
 	IMAGE_PROHIBITED_CONTENT: true,
 };
+
+function convertFactoryGeminiImagePart(item: ImageContent): Part {
+	if (isUnresolvedBlobRef(item.data)) {
+		return { text: unresolvedBlobPlaceholder(item.type) };
+	}
+	return { inlineData: { mimeType: item.mimeType, data: item.data } };
+}
 
 /**
  * Map a generateContent `finishReason` to OMP's StopReason using the CLI's
@@ -266,8 +275,7 @@ function toGeminiContents(
 			} else {
 				for (const block of flattenFallbackMediaBlocks(message.content)) {
 					if (block.type === "text" && block.text) parts.push({ text: block.text });
-					else if (block.type === "image")
-						parts.push({ inlineData: { mimeType: block.mimeType, data: block.data } });
+					else if (block.type === "image") parts.push(convertFactoryGeminiImagePart(block));
 				}
 			}
 			if (parts.length > 0) contents.push({ role: "user", parts });
@@ -312,8 +320,10 @@ function toGeminiContents(
 		const binaryParts: Part[] = [];
 		for (const block of flattenFallbackMediaBlocks(message.content)) {
 			if (block.type === "text" && block.text) textParts.push(block.text);
-			else if (block.type === "image")
-				binaryParts.push({ inlineData: { mimeType: block.mimeType, data: block.data } });
+			else if (block.type === "image") {
+				if (isUnresolvedBlobRef(block.data)) textParts.push(unresolvedBlobPlaceholder(block.type));
+				else binaryParts.push(convertFactoryGeminiImagePart(block));
+			}
 		}
 		const nativeId = nativeCallIds.get(message.toolCallId);
 		const part: Part = {

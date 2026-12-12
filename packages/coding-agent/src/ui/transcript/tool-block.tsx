@@ -55,7 +55,7 @@ import { recentActivityLine } from "../overlays/pickers/agent-hub-model";
 import type { HubRecentLine } from "../styles/pickers/agent-hub";
 import type { ToolTerm } from "../styles/tools/look";
 import type { ToolActivity, ToolPresenter, ToolResult, ToolView, ToolViewState } from "../tools/contract";
-import { defaultPresenter } from "../tools/default";
+import { defaultPresenter, formatMediaPlaceholder } from "../tools/default";
 import { mcpPresenter } from "../tools/mcp";
 import { toolPresenter } from "../tools/registry";
 import { attachedShellVisualization } from "../../tools/shell-viz";
@@ -93,13 +93,21 @@ export interface CompactRow {
  */
 export type ToolPresentation = "full" | "compact" | "concise" | "hidden" | { readonly compact: CompactRow };
 
-/** A tool result as the transcript receives it (images included). */
+/** A tool result as the transcript receives it (images, audio, and video included). */
 export interface ToolCallResult extends ToolResult {
 	readonly content: readonly {
 		readonly type: string;
 		readonly text?: string;
 		readonly data?: string;
 		readonly mimeType?: string;
+		readonly durationSeconds?: number;
+		readonly width?: number;
+		readonly height?: number;
+		readonly metadata?: {
+			readonly durationSeconds?: number;
+			readonly width?: number;
+			readonly height?: number;
+		};
 	}[];
 }
 
@@ -159,7 +167,11 @@ function resultOutput(result: ToolCallResult): string {
 	for (const block of result.content) {
 		if (block.type === "text" && block.text !== undefined) parts.push(block.text);
 	}
-	for (const block of result.content) if (block.type === "image") parts.push(imagePlaceholder(block));
+	for (const block of result.content) {
+		if (block.type === "image" || block.type === "audio" || block.type === "video" || block.type === "video_data") {
+			parts.push(mediaPlaceholder(block));
+		}
+	}
 	return parts.join("\n").trimEnd();
 }
 
@@ -370,7 +382,10 @@ export class ToolCall {
 			let view = call;
 			if (result) {
 				// The generic card names hidden images in its output; presenters get the result as it is.
-				const shown = this.#showImages() || by !== defaultPresenter ? result : withImagesAsText(result);
+				const shown =
+					by === defaultPresenter
+						? withImagesAsText(result, { images: !this.#showImages(), media: true })
+						: result;
 				const outcome = by.result?.(shown, state, args);
 				view = by.merge ? (outcome ?? call) : combineViews(call, outcome);
 			}
@@ -775,12 +790,34 @@ function isInterruptSkip(result: ToolCallResult): boolean {
 }
 
 /** Image blocks as the placeholder text a terminal without images shows. */
-function withImagesAsText(result: ToolCallResult): ToolCallResult {
-	if (!result.content.some(block => block.type === "image")) return result;
+function withImagesAsText(
+	result: ToolCallResult,
+	options: { readonly images: boolean; readonly media: boolean } = { images: true, media: true },
+): ToolCallResult {
+	const shouldReplace = (type: string) =>
+		(options.images && type === "image") ||
+		(options.media && (type === "audio" || type === "video" || type === "video_data"));
 	const content = result.content.map(block =>
-		block.type === "image" ? { type: "text", text: imagePlaceholder(block) } : block,
+		shouldReplace(block.type) ? { type: "text", text: mediaPlaceholder(block) } : block,
 	);
 	return { ...result, content };
+}
+
+/** Placeholder text for image, audio, or video tool result blocks. */
+export function mediaPlaceholder(block: {
+	readonly type: string;
+	readonly data?: string;
+	readonly mimeType?: string;
+	readonly durationSeconds?: number;
+	readonly width?: number;
+	readonly height?: number;
+	readonly metadata?: {
+		readonly durationSeconds?: number;
+		readonly width?: number;
+		readonly height?: number;
+	};
+}): string {
+	return formatMediaPlaceholder(block) ?? imagePlaceholder(block);
 }
 
 /** `[Image: [image/png] 1x1]`. */

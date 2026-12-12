@@ -6,6 +6,7 @@
 
 import type { StreamFn } from "@oh-my-pi/pi-agent-core";
 import type { Context } from "@oh-my-pi/pi-ai";
+import * as AIError from "@oh-my-pi/pi-ai/error";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { logger } from "@oh-my-pi/pi-utils";
 import { clampProviderContextImageBytes } from "../session/provider-image-budget";
@@ -23,9 +24,11 @@ function imageSource(context: Context): ImageSource {
  * Wrap `base` with provider-file then URL then inline recovery. `resolveBroker`
  * is consulted per request so live settings changes swap the service.
  */
+export type BlobUrlFallbackBroker = Pick<ImageUrlService, "fallbackContext" | "quarantine">;
+
 export function wrapStreamFnWithBlobUrlFallback(
 	base: StreamFn,
-	resolveBroker: () => ImageUrlService | undefined,
+	resolveBroker: () => BlobUrlFallbackBroker | undefined,
 ): StreamFn {
 	return (model, context, options) => {
 		if (!contextHasProviderFiles(context) && !contextHasImageUrls(context)) return base(model, context, options);
@@ -52,7 +55,12 @@ export function wrapStreamFnWithBlobUrlFallback(
 						}
 						continue;
 					}
-					if (event.type === "error" && !sawAttemptContent && event.error.stopReason === "error") {
+					if (
+						event.type === "error" &&
+						!sawAttemptContent &&
+						event.error.stopReason === "error" &&
+						!(source === "provider-file" && AIError.retriable(AIError.classifyMessage(event.error)))
+					) {
 						const fallback = clampProviderContextImageBytes(
 							await broker.fallbackContext(attemptContext, model),
 							model,
