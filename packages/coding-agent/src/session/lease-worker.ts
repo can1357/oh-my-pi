@@ -1,6 +1,6 @@
 import { parentPort } from "node:worker_threads";
 import { consumeWorkerInbox } from "@oh-my-pi/pi-utils/worker-host";
-import { DaemonRejectedError, probeDaemon } from "../daemon/client";
+import { DaemonRejectedError, DaemonTimeoutError, probeDaemon } from "../daemon/client";
 import { DAEMON_DIR_ENV, DAEMON_TCP_ENV, type DaemonClient, type DaemonTunnel } from "../daemon/protocol";
 import { JsonLineDecoder } from "../mcp/host/contract";
 import type { LeaseReply, LeaseRequest, LeaseWorkerEvent, LeaseWorkerInput } from "./lease-client";
@@ -78,7 +78,10 @@ async function request(message: LeaseRequest): Promise<void> {
 	try {
 		reply = { result: await call(message) };
 	} catch (error) {
-		reply = { error: error instanceof Error ? error.message : String(error) };
+		reply = {
+			error: error instanceof Error ? error.message : String(error),
+			timedOut: error instanceof DaemonTimeoutError,
+		};
 		// A refused claim/probe grants nothing; a transport failure can leave
 		// an unanswered claim live until the connection is closed.
 		if (!(error instanceof DaemonRejectedError) || message.method === "release") disconnect(error);

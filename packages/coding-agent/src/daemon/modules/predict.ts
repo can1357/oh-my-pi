@@ -12,11 +12,11 @@
  */
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import type { Database } from "bun:sqlite";
 import { type PredictedWord, TextPredictor } from "@oh-my-pi/pi-natives";
-import { isEnoent, isRecord, logger, openSqliteReader } from "@oh-my-pi/pi-utils";
+import { isEnoent, isRecord, logger } from "@oh-my-pi/pi-utils";
 import { blendPredictions } from "../../predict/blend";
 import { readForeignPrompts } from "../../predict/foreign-history";
+import { PredictionHistory } from "../../predict/history-reader";
 import {
 	TEXT_PREDICT_KIND,
 	TEXT_PREDICT_METHODS,
@@ -190,10 +190,10 @@ class Engine {
 	 * Feed history rows past the cursor through `observe`, one ingestion at a
 	 * time; empty state first learns the foreign prompt histories.
 	 */
-	ingest(historyDbPath: string): Promise<number> {
+	ingest(history: PredictionHistory): Promise<number> {
 		// `apple` only wraps the system dictionary; it learns nothing.
 		if (this.method === "apple") return Promise.resolve(0);
-		const run = (): Promise<number> => this.#ingestNow(historyDbPath);
+		const run = (): Promise<number> => this.#ingestNow(history);
 		this.#ingesting = this.#ingesting.then(run, run);
 		return this.#ingesting;
 	}
@@ -212,7 +212,7 @@ class Engine {
 		}
 	}
 
-	async #ingestNow(historyDbPath: string): Promise<number> {
+	async #ingestNow(history: PredictionHistory): Promise<number> {
 		let ingested = 0;
 		if (this.#seed) {
 			const prompts = await readForeignPrompts();
@@ -223,28 +223,13 @@ class Engine {
 			if (prompts.length > 0) this.markDirty();
 			ingested += prompts.length;
 		}
-		let db: Database;
-		try {
-			db = openSqliteReader(historyDbPath);
-		} catch (error) {
-			// No history yet (fresh install) is not an error.
-			if (!isEnoent(error)) logger.debug("text-predict: history unavailable", { error: String(error) });
-			return ingested;
-		}
-		try {
-			const page = db.query<{ id: number; prompt: string }, [number, number]>(
-				"SELECT id, prompt FROM history WHERE id > ? AND typeof(prompt) = 'text' ORDER BY id LIMIT ?",
-			);
-			for (;;) {
-				const rows = page.all(this.cursor, INGEST_BATCH);
-				if (rows.length === 0) break;
-				await this.predictor.observe(rows.map(row => row.prompt));
-				this.cursor = rows.at(-1)?.id ?? this.cursor;
-				ingested += rows.length;
-				if (rows.length < INGEST_BATCH) break;
-			}
-		} finally {
-			db.close();
+		for (;;) {
+			const { prompts, cursor } = await history.read(this.cursor, INGEST_BATCH);
+			if (!prompts.length) break;
+			await this.predictor.observe(prompts);
+			this.cursor = cursor;
+			ingested += prompts.length;
+			if (prompts.length < INGEST_BATCH) break;
 		}
 		return ingested;
 	}
@@ -256,6 +241,7 @@ class PredictUnit implements ModuleUnit {
 	readonly ready = Promise.resolve();
 	readonly exited: Promise<{ exitCode?: number; reason?: string }>;
 	readonly #params: TextPredictOpenParams;
+	readonly #history: PredictionHistory;
 	readonly #engines = new Map<TextPredictMethod, Promise<Engine>>();
 	readonly #failedAt = new Map<TextPredictMethod, number>();
 	/** Engines whose weights were missing, keyed to when that was observed. */
@@ -271,6 +257,7 @@ class PredictUnit implements ModuleUnit {
 
 	constructor(params: TextPredictOpenParams) {
 		this.#params = params;
+		this.#history = new PredictionHistory(params.historyDbPath);
 		this.label = `text prediction (${params.agentDir})`;
 		const { promise, resolve } = Promise.withResolvers<{ exitCode?: number; reason?: string }>();
 		this.exited = promise;
@@ -300,6 +287,7 @@ class PredictUnit implements ModuleUnit {
 		this.#persistCadence.cancel();
 		await this.#persistAll();
 		this.#engines.clear();
+		this.#history.close();
 		this.#resolveExited({ reason });
 	}
 
@@ -351,7 +339,7 @@ class PredictUnit implements ModuleUnit {
 				let ingested = 0;
 				for (const pending of this.#engines.values()) {
 					const engine = await pending.catch(() => undefined);
-					if (engine) ingested += await engine.ingest(this.#params.historyDbPath);
+					if (engine) ingested += await engine.ingest(this.#history);
 				}
 				if (ingested > 0) this.#persistCadence.touch();
 				return { ingested };
@@ -441,7 +429,7 @@ class PredictUnit implements ModuleUnit {
 			cursor = undefined;
 		}
 		const engine = new Engine(method, stateDir, predictor, cursor);
-		const ingested = await engine.ingest(this.#params.historyDbPath);
+		const ingested = await engine.ingest(this.#history);
 		if (ingested > 0) this.#persistCadence.touch();
 		logger.debug("text-predict: engine ready", {
 			method,
