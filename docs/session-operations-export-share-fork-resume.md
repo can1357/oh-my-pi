@@ -460,6 +460,8 @@ Id/filename-prefix match behavior (local or global):
    - A session recorded in a since-removed worktree of the launch checkout's repository is moved into the launch directory without a question, in every mode.
 - If the recorded directory still exists, the matched session is opened directly. Startup later changes the process/project scope to the resumed session's cwd and reloads cwd-scoped settings and plugin caches. It is not implicitly forked.
 
+An explicit `--cwd` naming another directory than an enterable recorded one fails before the session is opened, for an id and a path alike: `Session "<value>" was recorded in <dir>, not in --cwd <cwd>.` Drop `--cwd` to resume in the recorded directory, or use `--fork <value>` with the same `--cwd` to continue the conversation as a new session there. `--restore <value>` and `--session-id` naming a saved session resume the same way. The bare `--resume` picker still switches to the project of the session you pick.
+
 Path-valued resume opens directly rather than using the missing-directory move
 prompt. If its recorded cwd is missing or permission-blocked, startup retains
 the launch cwd without relocating the transcript; a failed cwd switch/rescope

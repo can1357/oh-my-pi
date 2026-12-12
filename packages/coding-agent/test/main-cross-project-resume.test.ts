@@ -13,7 +13,7 @@ import * as modelResolverModule from "@oh-my-pi/pi-coding-agent/config/model-res
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import * as pluginHelpers from "@oh-my-pi/pi-coding-agent/discovery/helpers";
 import { clearOmpExtensionCliRoots } from "@oh-my-pi/pi-coding-agent/discovery/omp-extension-roots";
-import { createSessionManager, runRootCommand } from "@oh-my-pi/pi-coding-agent/main";
+import { createSessionManager, runRootCommand, SessionResolutionError } from "@oh-my-pi/pi-coding-agent/main";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import type { SessionInfo } from "@oh-my-pi/pi-coding-agent/session/session-listing";
 import * as sessionListingModule from "@oh-my-pi/pi-coding-agent/session/session-listing";
@@ -55,10 +55,11 @@ afterEach(async () => {
 	for (const dir of tempRoots.splice(0)) await fsp.rm(dir, { recursive: true, force: true });
 });
 
-function buildArgs(resume: string, sessionDir?: string): Args {
+function buildArgs(resume: string, sessionDir?: string, cwd?: string): Args {
 	return {
 		resume,
 		sessionDir,
+		cwd,
 		messages: [],
 		fileArgs: [],
 		unknownFlags: new Map(),
@@ -142,6 +143,7 @@ describe("runRootCommand — cross-project --resume", () => {
 	let root: string;
 	let launchProject: string;
 	let resumedProject: string;
+	let resumedSession: SessionInfo;
 	let originalProject: string;
 
 	beforeEach(async () => {
@@ -150,7 +152,7 @@ describe("runRootCommand — cross-project --resume", () => {
 		launchProject = path.join(root, "launch");
 		resumedProject = path.join(root, "resumed");
 		await Promise.all([fsp.mkdir(launchProject), fsp.mkdir(resumedProject)]);
-		await mockGlobalMatch(resumedProject);
+		resumedSession = await mockGlobalMatch(resumedProject);
 		setProjectDir(launchProject);
 	});
 
@@ -158,10 +160,17 @@ describe("runRootCommand — cross-project --resume", () => {
 		setProjectDir(originalProject);
 	});
 
-	/** Runs `omp [...] --resume 019e84ed --print`, stopping once session options are built. */
-	async function resume(settings: Settings, launchArgs: string[] = [], onSession?: (cwd?: string) => void) {
+	/** Runs `omp [...] --resume 019e84ed --print` (or `select.args`), stopping once session options are built. */
+	async function resume(
+		settings: Settings,
+		launchArgs: string[] = [],
+		onSession?: (cwd?: string) => void,
+		select: { args: string[]; selectSession?: () => Promise<SessionInfo | null> } = {
+			args: ["--resume", "019e84ed"],
+		},
+	) {
 		const authStorage = await AuthStorage.create(path.join(root, "auth.db"));
-		const rawArgs = [...launchArgs, "--resume", "019e84ed", "--print"];
+		const rawArgs = [...launchArgs, ...select.args, "--print"];
 		const parsed = parseArgs(rawArgs);
 		Object.assign(parsed, { noExtensions: true, noSkills: true, noRules: true, noTools: true, noLsp: true });
 		let manager: SessionManager | undefined;
@@ -169,6 +178,7 @@ describe("runRootCommand — cross-project --resume", () => {
 			await runRootCommand(parsed, rawArgs, {
 				discoverAuthStorage: async () => authStorage,
 				settings,
+				selectSession: select.selectSession,
 				createAgentSession: async options => {
 					manager = options!.sessionManager;
 					onSession?.(options!.cwd);
@@ -195,7 +205,7 @@ describe("runRootCommand — cross-project --resume", () => {
 		const denied = denyProbe("access", target => path.basename(target) === "resumed", 2);
 		let sessionOptionsCwd: string | undefined;
 		let preloadedDestinationAtCreation = false;
-		const { parsed, managerCwd } = await resume(settings, ["--cwd", launchProject], cwd => {
+		const { parsed, managerCwd } = await resume(settings, [], cwd => {
 			sessionOptionsCwd = cwd;
 			// The destination preload is awaited during the switch, so it precedes session creation.
 			preloadedDestinationAtCreation = preloadedCwds.includes(resumedProject);
@@ -207,6 +217,47 @@ describe("runRootCommand — cross-project --resume", () => {
 		expect(reloadForCwd).toHaveBeenCalledWith(resumedProject);
 		expect([managerCwd, parsed.cwd, sessionOptionsCwd]).toEqual([resumedProject, resumedProject, resumedProject]);
 		expect(preloadedDestinationAtCreation).toBe(true);
+	}, 15_000);
+
+	it.each([
+		["the open", 1, true],
+		["the switch", 3, false],
+	] as const)(
+		"stays in an explicit --cwd when access to the recorded directory returns before %s",
+		async (_name, denials, openedInRecorded) => {
+			vi.spyOn(pluginHelpers, "preloadPluginRoots").mockResolvedValue(undefined);
+			const stdout = vi.spyOn(process.stdout, "write");
+			const denied = denyProbe("access", target => path.basename(target) === "resumed", denials);
+			const { parsed, managerCwd } = await resume(isolatedSettings(), ["--cwd", launchProject]);
+			expect(denied.remaining).toBe(0);
+			expect(getProjectDir()).toBe(launchProject);
+			expect([managerCwd, parsed.cwd]).toEqual([launchProject, launchProject]);
+			// Only an open that landed in the recorded directory has something to tell the user.
+			const notices = stdout.mock.calls
+				.map(([chunk]) => String(chunk))
+				.filter(text => text.includes(resumedProject));
+			if (openedInRecorded) {
+				expect(notices).toHaveLength(1);
+				expect(notices[0]).toContain(launchProject);
+			} else {
+				expect(notices).toEqual([]);
+			}
+		},
+		15_000,
+	);
+
+	it("still switches to the project of a session picked past an explicit --cwd", async () => {
+		vi.spyOn(SessionManager, "listForPicker").mockResolvedValue({
+			sessions: [resumedSession],
+			complete: Promise.resolve([resumedSession]),
+		});
+		vi.spyOn(pluginHelpers, "preloadPluginRoots").mockResolvedValue(undefined);
+		const { parsed, managerCwd } = await resume(isolatedSettings(), ["--cwd", launchProject], undefined, {
+			args: ["--resume"],
+			selectSession: async () => resumedSession,
+		});
+		expect(getProjectDir()).toBe(resumedProject);
+		expect([managerCwd, parsed.cwd]).toEqual([resumedProject, resumedProject]);
 	}, 15_000);
 
 	it("re-scopes Settings back to the launch project when destination rescope fails", async () => {
@@ -243,6 +294,97 @@ describe("runRootCommand — cross-project --resume", () => {
 		expect(resolveModelScope).toHaveBeenCalledTimes(1);
 		expect(resolveModelScope.mock.calls[0]?.[0]).toEqual(["model-resumed"]);
 	}, 15_000);
+});
+
+describe("createSessionManager — --resume beside an explicit --cwd", () => {
+	let root: string;
+	let recordedProject: string;
+	let otherProject: string;
+
+	beforeEach(async () => {
+		root = await tempRoot("omp-resume-cwd-");
+		recordedProject = path.join(root, "recorded");
+		otherProject = path.join(root, "other");
+		await Promise.all([fsp.mkdir(recordedProject), fsp.mkdir(otherProject)]);
+	});
+
+	it.each(["id", "path"] as const)(
+		"refuses a session recorded in another existing directory, named by %s, before opening it",
+		async kind => {
+			const session = await mockGlobalMatch(recordedProject);
+			const open = vi.spyOn(SessionManager, "open");
+			const arg = kind === "id" ? "019e84ed" : session.path;
+			const caught = await createSessionManager(
+				buildArgs(arg, undefined, otherProject),
+				otherProject,
+				stubSettings,
+			).catch((err: unknown) => err);
+			if (!(caught instanceof SessionResolutionError))
+				throw new Error(`expected SessionResolutionError, got ${caught}`);
+			expect(caught.message).toContain(recordedProject);
+			expect(caught.message).toContain(otherProject);
+			expect(caught.hint).toContain(`--fork ${arg}`);
+			expect(open).not.toHaveBeenCalled();
+		},
+	);
+
+	it.skipIf(process.platform === "win32")(
+		"resumes when --cwd names the recorded directory through a symlink",
+		async () => {
+			const link = path.join(root, "link");
+			await fsp.symlink(recordedProject, link);
+			const session = await mockGlobalMatch(recordedProject);
+			const result = await createSessionManager(buildArgs("019e84ed", undefined, link), link, stubSettings);
+			if (!result) throw new Error("expected the resumed session");
+			try {
+				expect(result.getSessionFile()).toBe(session.path);
+			} finally {
+				await result.close();
+			}
+		},
+	);
+
+	it("resumes when the recorded directory exists but cannot be entered", async () => {
+		const session = await mockGlobalMatch(recordedProject);
+		denyProbe("access", target => samePath(target, recordedProject));
+		const result = await createSessionManager(
+			buildArgs("019e84ed", undefined, otherProject),
+			otherProject,
+			stubSettings,
+		);
+		if (!result) throw new Error("expected the resumed session");
+		try {
+			expect(result.getSessionFile()).toBe(session.path);
+		} finally {
+			await result.close();
+		}
+	});
+
+	it("reports a missing session path as not found", async () => {
+		const missing = path.join(otherProject, "ghost.jsonl");
+		const caught = await createSessionManager(
+			buildArgs(missing, undefined, otherProject),
+			otherProject,
+			stubSettings,
+		).catch((err: unknown) => err);
+		if (!(caught instanceof SessionResolutionError))
+			throw new Error(`expected SessionResolutionError, got ${caught}`);
+		expect(caught.message).toContain("not found");
+	});
+
+	it("keeps the move prompt for a recorded directory that is gone", async () => {
+		await mockGlobalMatch(path.join(root, "gone"), { write: false });
+		const movePrompt = vi.fn(async () => "declined" as const);
+		expect(
+			await createSessionManager(
+				buildArgs("019e84ed", undefined, otherProject),
+				otherProject,
+				stubSettings,
+				movePrompt,
+			),
+		).toBeUndefined();
+		expect(movePrompt).toHaveBeenCalledTimes(1);
+	});
 });
 
 describe("createSessionManager — cross-project --resume relocation (moved worktree)", () => {
