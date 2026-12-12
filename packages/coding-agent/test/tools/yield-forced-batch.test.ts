@@ -127,7 +127,7 @@ describe("workpool yields under the forced last reminder", () => {
 	});
 
 	it("accepts the resend when a hook turns a yield into an error and replaces its details", async () => {
-		// The reservation is found by the call's own key: the replaced details no longer name the item.
+		// The reservation is found by the call's id: the replaced details no longer name the item.
 		class FlipAndWipeFirstCall extends YieldTool {
 			#flipped = false;
 			override async execute(
@@ -161,7 +161,7 @@ describe("workpool yields under the forced last reminder", () => {
 	});
 
 	it("keeps a resend of the same key reserved when it lands between the rejection and its end event", async () => {
-		// B takes key 1 again right after A's rejection released it; A's end event must not release it a second time.
+		// B takes key 1 again right after A's rejection released it; A's late release finds B as the owner and must leave it.
 		class FlipFirstCallHoldSecond extends YieldTool {
 			readonly #released = Promise.withResolvers<void>();
 			#flipped = false;
@@ -178,8 +178,8 @@ describe("workpool yields under the forced last reminder", () => {
 				this.#flipped = true;
 				return { ...result, isError: true };
 			}
-			override releaseRejected(args: unknown): void {
-				super.releaseRejected(args);
+			override releaseRejected(toolCallId: string): void {
+				super.releaseRejected(toolCallId);
 				this.#released.resolve();
 			}
 		}
@@ -195,6 +195,20 @@ describe("workpool yields under the forced last reminder", () => {
 		expect(ends).toEqual([
 			["a", true],
 			["b", false],
+			["c", false],
+		]);
+		expect(requests).toBe(2);
+	});
+
+	it("keeps the sibling's reservation when the tool itself rejects a duplicate key", async () => {
+		// B repeats A's key and is rejected as already submitted; B never held the reservation, so its error releases nothing.
+		const { ends, requests } = await runForced(2, [
+			[yieldCall("a", { key: 1, data: "one" }), yieldCall("b", { key: 1, data: "again" })],
+			[yieldCall("c", { key: 2, data: "two" })],
+		]);
+		expect(ends).toEqual([
+			["a", false],
+			["b", true],
 			["c", false],
 		]);
 		expect(requests).toBe(2);

@@ -274,14 +274,11 @@ function wrapWorkPoolYieldParameters(items: readonly WorkPoolYieldItem[]): Recor
 	};
 }
 
-function findWorkPoolYieldItem(items: readonly WorkPoolYieldItem[], value: unknown): WorkPoolYieldItem | undefined {
-	return typeof value === "number" && Number.isInteger(value)
-		? items.find(candidate => candidate.index === value)
-		: undefined;
-}
-
 function resolveWorkPoolYieldItem(items: readonly WorkPoolYieldItem[], value: unknown): WorkPoolYieldItem {
-	const item = findWorkPoolYieldItem(items, value);
+	const item =
+		typeof value === "number" && Number.isInteger(value)
+			? items.find(candidate => candidate.index === value)
+			: undefined;
 	if (item) return item;
 	throw new Error(`key must be one of: ${items.map(candidate => candidate.index).join(", ")}`);
 }
@@ -364,7 +361,8 @@ export class YieldTool implements AgentTool<TSchema, YieldDetails> {
 	readonly #session: ToolSession;
 	readonly #parameters: TSchema;
 	#workPoolBatchKey = "";
-	readonly #submittedWorkPoolItems = new Set<string>();
+	/** Item id → id of the tool call whose accepted yield reserved it. Cleared when the batch is replaced. */
+	readonly #workPoolReservations = new Map<string, string>();
 
 	get strict(): boolean {
 		return this.#workPoolItems().length === 0 && this.#schemaStrict;
@@ -491,20 +489,20 @@ export class YieldTool implements AgentTool<TSchema, YieldDetails> {
 		const key = items.map(item => `${item.index}:${item.id}`).join("\0");
 		if (key !== this.#workPoolBatchKey) {
 			this.#workPoolBatchKey = key;
-			this.#submittedWorkPoolItems.clear();
+			this.#workPoolReservations.clear();
 		}
 		return items;
 	}
 
 	async execute(
-		_toolCallId: string,
+		toolCallId: string,
 		params: unknown,
 		signal?: AbortSignal,
 		_onUpdate?: AgentToolUpdateCallback<YieldDetails>,
 		context?: AgentToolContext,
 	): Promise<AgentToolResult<YieldDetails>> {
 		signal?.throwIfAborted();
-		const result = this.#submit(params);
+		const result = this.#submit(toolCallId, params);
 		const forcedFinal = this.#runEndsOnForcedYield();
 		const forcedBatchYield = forcedFinal && this.#workPoolBatchKey !== "";
 		// Under the forced last reminder a keyed yield ends the run only once the whole pool is in; the
@@ -521,9 +519,7 @@ export class YieldTool implements AgentTool<TSchema, YieldDetails> {
 					signal?.throwIfAborted();
 				} catch (error) {
 					// The reserved item was never delivered; a kept-alive worker can retry it.
-					if (batch && batch === this.#workPoolBatchKey && Array.isArray(type)) {
-						this.#submittedWorkPoolItems.delete(type[0]);
-					}
+					this.releaseRejected(toolCallId);
 					throw error;
 				}
 				// An earlier call of the message may have been rejected after this one counted it (its
@@ -533,7 +529,7 @@ export class YieldTool implements AgentTool<TSchema, YieldDetails> {
 					// A replaced batch would read as "every key remaining"; its reservations are gone with it.
 					const remaining =
 						this.#workPoolBatchKey === batch
-							? items.filter(item => !this.#submittedWorkPoolItems.has(item.id))
+							? items.filter(item => !this.#workPoolReservations.has(item.id))
 							: [];
 					if (remaining.length > 0) {
 						result.details.complete = undefined;
@@ -556,15 +552,18 @@ export class YieldTool implements AgentTool<TSchema, YieldDetails> {
 	}
 
 	/**
-	 * Drop the reservation of a yield whose final result is an error after the tool accepted it (an
-	 * extension's `tool_result` hook can flip it): the item was not delivered, so its key must be
-	 * resendable and must not count toward the pool. Found by the call's own arguments, since a hook may
-	 * replace the result's details. A key of a replaced batch names no current item and is ignored.
+	 * Drop the reservation a yield call holds, for a call whose final result is an error after the tool
+	 * accepted it (an extension's `tool_result` hook can flip it) or that was aborted while waiting: the
+	 * item was not delivered, so its key must be resendable and must not count toward the pool. Only the
+	 * call that owns a reservation releases it: a call the tool rejected owns nothing, and a repeated
+	 * release, or one after a resend re-reserved the key under another call, finds no reservation of its
+	 * own. A replaced batch has no reservations left.
 	 */
-	releaseRejected(args: unknown): void {
-		if (!isRecord(args)) return;
-		const item = findWorkPoolYieldItem(this.#workPoolItems(), args.key);
-		if (item) this.#submittedWorkPoolItems.delete(item.id);
+	releaseRejected(toolCallId: string): void {
+		this.#workPoolItems();
+		for (const [itemId, owner] of this.#workPoolReservations) {
+			if (owner === toolCallId) this.#workPoolReservations.delete(itemId);
+		}
 	}
 
 	/** True while the last reminder has pinned `toolChoice` to `yield`: a keyed workpool yield ends the run only when it completes the pool. */
@@ -573,7 +572,7 @@ export class YieldTool implements AgentTool<TSchema, YieldDetails> {
 		return owner !== undefined && isLocalAgentSession(owner) && owner.forcedFinalYield;
 	}
 
-	#submit(params: unknown): AgentToolResult<YieldDetails> & { details: YieldDetails } {
+	#submit(toolCallId: string, params: unknown): AgentToolResult<YieldDetails> & { details: YieldDetails } {
 		if (!isRecord(params)) throw new Error("yield arguments must be an object");
 		const raw = params;
 		const workPoolItems = this.#workPoolItems();
@@ -589,7 +588,7 @@ export class YieldTool implements AgentTool<TSchema, YieldDetails> {
 		if (workPoolItems.length > 0) {
 			const item = resolveWorkPoolYieldItem(workPoolItems, raw.key);
 			workPoolItemId = item.id;
-			if (this.#submittedWorkPoolItems.has(item.id)) {
+			if (this.#workPoolReservations.has(item.id)) {
 				throw new Error(`workpool item ${item.index} was already submitted`);
 			}
 			if (data !== undefined && errorMessage !== undefined) {
@@ -763,8 +762,8 @@ export class YieldTool implements AgentTool<TSchema, YieldDetails> {
 		let remainingWorkPoolItems: readonly WorkPoolYieldItem[] = [];
 		if (workPoolItemId !== undefined) {
 			submittedWorkPoolItem = workPoolItems.find(item => item.id === workPoolItemId);
-			this.#submittedWorkPoolItems.add(workPoolItemId);
-			remainingWorkPoolItems = workPoolItems.filter(item => !this.#submittedWorkPoolItems.has(item.id));
+			this.#workPoolReservations.set(workPoolItemId, toolCallId);
+			remainingWorkPoolItems = workPoolItems.filter(item => !this.#workPoolReservations.has(item.id));
 			workPoolComplete = remainingWorkPoolItems.length === 0;
 		}
 		const responseText =
@@ -832,11 +831,12 @@ function remainingItemsText(index: number | undefined, remaining: readonly WorkP
 }
 
 /**
- * Release the reservation of a yield result that ended as an error, through either a native tool or an
- * `ExtensionToolWrapper` proxy.
+ * Release the reservation a yield call holds when its final result is an error, through either a native
+ * tool or an `ExtensionToolWrapper` proxy.
  */
-export function releaseRejectedYield(tool: AgentTool | undefined, args: unknown): void {
-	if (tool && "releaseRejected" in tool && typeof tool.releaseRejected === "function") tool.releaseRejected(args);
+export function releaseRejectedYield(tool: AgentTool | undefined, toolCallId: string): void {
+	if (tool && "releaseRejected" in tool && typeof tool.releaseRejected === "function")
+		tool.releaseRejected(toolCallId);
 }
 
 interface TurnStateResettable {
