@@ -3417,13 +3417,13 @@ export declare enum KeyEventType {
 }
 
 /**
- * SIGKILL every process of the family of `pids`; returns the number
- * signalled.
+ * SIGKILL the families of `roots`; returns the number signalled.
+ * Pass a scanned identity instead of a bare pid to skip a reused pid.
  *
  * One process-table snapshot, the ppid walk plus every group/session a
  * member leads, then SIGCONT the stopped ones. Windows kills each pid's tree.
  */
-export declare function killProcessFamily(pids: Array<number>): number
+export declare function killProcessFamily(roots: ReadonlyArray<number | ProcessIdentity>): number
 
 /**
  * Matches of one [`LineMatcher::match_lines`] call, column-wise.
@@ -3462,6 +3462,9 @@ export interface LineRange {
  * Empty on platforms without a readable process environment (Windows).
  */
 export declare function listProcessesWithEnvPrefix(name: string, prefix: string): Array<TaggedProcess>
+
+/** Like [`list_processes_with_env_prefix`], but scans on libuv's thread pool. */
+export declare function listProcessesWithEnvPrefixAsync(name: string, prefix: string): Promise<Array<TaggedProcess>>
 
 /**
  * Walk the workspace once and return tree entries plus AGENTS.md candidates.
@@ -4087,11 +4090,20 @@ export interface PredictedWord {
   confidence: number
 }
 
+/** A root from a process scan, including its start time in epoch milliseconds. */
+export interface ProcessIdentity {
+  pid: number
+  startedAt: number
+}
+
 /**
  * The record of each of `pids` that is alive (zombies and unknown pids
  * skipped), from one process-table scan. Empty on Windows.
  */
 export declare function processInfo(pids: Array<number>): Array<TaggedProcess>
+
+/** Like [`process_info`], but scans on libuv's thread pool. */
+export declare function processInfoAsync(pids: Array<number>): Promise<Array<TaggedProcess>>
 
 /**
  * Regular files a process's stdout/stderr (fd 1/2) point at; a field is

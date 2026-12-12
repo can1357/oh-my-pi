@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- `listProcessesWithEnvPrefixAsync` and `processInfoAsync` scan without blocking JavaScript, and `killProcessFamily` accepts scanned identities to skip reused PIDs ([#22683](https://github.com/can1357/oh-my-pi/pull/22683) by [@itskaism](https://github.com/itskaism)).
+
 ## [19.5.1] - 2026-12-11
 
 ### Added
