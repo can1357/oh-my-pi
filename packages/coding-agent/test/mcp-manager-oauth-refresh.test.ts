@@ -176,7 +176,9 @@ describe("MCPManager credential pool freshness", () => {
 	const urlOnly = (url: string): MCPServerConfig => ({ type: "http", url });
 
 	/** A manager over a session's SQLite store, and a second process's view of the same file. */
-	async function withPeerProcess(run: (manager: MCPManager, session: AuthStorage, peer: AuthStorage) => Promise<void>) {
+	async function withPeerProcess(
+		run: (manager: MCPManager, session: AuthStorage, peer: AuthStorage) => Promise<void>,
+	) {
 		const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-mcp-oauth-external-login-"));
 		const dbPath = path.join(tempDir, "agent.db");
 		const session = new AuthStorage(await SqliteAuthCredentialStore.open(dbPath));
@@ -196,7 +198,10 @@ describe("MCPManager credential pool freshness", () => {
 
 	it("sends a login another process bound to the server URL, as `/mcp reauth` does for a definition-only server", async () => {
 		await withPeerProcess(async (manager, _session, peer) => {
-			await peer.credentials.set(oauthFlow.mcpOAuthCredentialId(URL_), { ...FRESH, expires: Date.now() + 3_600_000 });
+			await peer.credentials.set(oauthFlow.mcpOAuthCredentialId(URL_), {
+				...FRESH,
+				expires: Date.now() + 3_600_000,
+			});
 
 			expect(authorization(await manager.prepareConfig(urlOnly(URL_)))).toBe(`Bearer ${FRESH.access}`);
 		});
@@ -204,7 +209,10 @@ describe("MCPManager credential pool freshness", () => {
 
 	it("sends it from every resolution running alongside the one that reloads the pool", async () => {
 		await withPeerProcess(async (manager, session, peer) => {
-			await peer.credentials.set(oauthFlow.mcpOAuthCredentialId(URL_), { ...FRESH, expires: Date.now() + 3_600_000 });
+			await peer.credentials.set(oauthFlow.mcpOAuthCredentialId(URL_), {
+				...FRESH,
+				expires: Date.now() + 3_600_000,
+			});
 			// Hold the session's reload until the other resolution had every chance to finish.
 			const gate = Promise.withResolvers<void>();
 			const reload = session.credentials.reload.bind(session.credentials);
