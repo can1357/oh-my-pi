@@ -6,7 +6,7 @@ import {
 	splitSpeedSuffix,
 	splitUpstreamRouting,
 } from "./model-selector";
-import type { ModelSpeed } from "./service-tier";
+import { type ModelSpeed, parseModelSpeed } from "./service-tier";
 /**
  * Model resolution, scoping, and initial selection.
  *
@@ -28,6 +28,7 @@ import { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { ModelRoleLookup } from "../modes/view-model/overlays/model-browser";
 import type { Api, Model, ModelSpec } from "@oh-my-pi/pi-ai";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
+import type { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { roleDefaultModels } from "@oh-my-pi/pi-catalog/compat/behavior";
 import { resolveBareVariantSelector, resolveVariantSelector } from "@oh-my-pi/pi-catalog/compat/collapse";
 import { cascadeRulesRevision, catalogAxisProviders } from "@oh-my-pi/pi-catalog/compat/cascade";
@@ -51,6 +52,7 @@ import {
 	automaticThinkingLevel,
 	concreteThinkingLevel,
 	parseConfiguredThinkingLevel,
+	parseEffort,
 	resolveThinkingLevelForModel,
 } from "../thinking/levels";
 import { type ConfiguredThinkingLevel } from "../utils/render-utils";
@@ -1366,56 +1368,101 @@ export function rolePriorityDefaults(role: string): string[] {
 	return hasOwnKey(defaults, key) ? normalizeModelPatternList([...defaults[key]]) : [];
 }
 
-/** Resolve aliases inside a configured pattern list without leaking cycles to model matching. */
-function resolveNestedRolePatterns(
-	value: string | string[],
-	roleDefaults: string[],
-	settings: ModelRoleLookup | undefined,
-	visited: Set<string>,
-): string[] {
-	const resolved: string[] = [];
-	for (const pattern of normalizeModelPatternList(value)) {
-		const { base: aliasCandidate, level: thinkingLevel } = splitThinkingSuffix(
-			pattern,
-			modelRoleAliasPrefixLength(pattern) ?? LEGACY_MODEL_ROLE_ALIAS_PREFIX.length,
-			MAX_THINKING_SUFFIX_OPTIONS,
-		);
-		const aliasRole = getModelRoleAlias(aliasCandidate, settings);
-		if (!aliasRole) {
-			resolved.push(pattern);
-			continue;
-		}
-		if (visited.has(aliasRole)) {
-			resolved.push(
-				...(thinkingLevel
-					? roleDefaults.map(defaultPattern => `${defaultPattern}:${thinkingLevel}`)
-					: roleDefaults),
-			);
-			continue;
-		}
+/**
+ * A concrete leaf pattern from role-chain resolution, carrying the hop thinking
+ * suffixes accumulated along the path that produced it, innermost first: the order
+ * the flattened spelling appends them in, so the rightmost (outermost) suffix wins
+ * downstream parses. A leaf reached without any hop suffix has an empty stack.
+ */
+export interface RoleChainLeaf {
+	/** Verbatim leaf pattern — never flattened with hop suffixes. */
+	pattern: string;
+	/** Hop thinking suffixes on this leaf's path, innermost first. */
+	hopLevels: readonly ConfiguredThinkingLevel[];
+}
 
-		const recursed = resolveConfiguredRolePattern(pattern, settings, new Set(visited));
-		if (recursed) resolved.push(...recursed);
+/**
+ * The outcome of binding a configured leaf pattern against a model lookup: the matched
+ * base selector and target, plus the leaf's own configured modifiers. `configuredLevel`
+ * reports the raw thinking suffix in the configured vocabulary (`off`/`inherit`/`auto`
+ * included) whenever one was peeled, because consumers that cannot represent every
+ * level need the raw value to decide. Concrete effort levels are also pre-parsed into
+ * `effort` for consumers in the effort vocabulary.
+ */
+export interface ConfiguredLeafBinding<T> {
+	base: string;
+	target: T;
+	configuredLevel?: ConfiguredThinkingLevel;
+	effort?: Effort;
+	speed?: ModelSpeed;
+}
+
+/**
+ * The one leaf binder every consumer shares.
+ *
+ * Binds a user-written concrete selector against a lookup with the exact-then-peel
+ * discipline: exact selector hits win immediately (literal ids can end in level
+ * spellings, like `d/r:max`), otherwise trailing thinking/speed suffixes peel one per
+ * round with each remainder re-checked, at most one modifier per kind — duplicates
+ * reject the leaf, because role values are user-authored and ambiguous otherwise.
+ * Both completion targeting and mention registration bind through here so a display
+ * row can never advertise a model the mention resolves differently.
+ */
+export function bindConfiguredLeaf<T>(
+	pattern: string,
+	lookup: (selector: string) => T | undefined,
+): ConfiguredLeafBinding<T> | undefined {
+	const exact = lookup(pattern);
+	if (exact !== undefined) return { base: pattern, target: exact };
+	let base = pattern;
+	let configuredLevel: ConfiguredThinkingLevel | undefined;
+	let effort: Effort | undefined;
+	let speed: ModelSpeed | undefined;
+	const seen = new Set<"effort" | "speed">();
+	for (let round = 0; round < 2; round++) {
+		const colon = base.lastIndexOf(":");
+		if (colon <= 0) return undefined;
+		const tail = base.slice(colon + 1);
+		const level = parseThinkingSuffix(tail, MAX_THINKING_SUFFIX_OPTIONS);
+		const tier = level ? undefined : parseModelSpeed(tail);
+		if (!level && !tier) return undefined;
+		const kind = level ? "effort" : "speed";
+		if (seen.has(kind)) return undefined;
+		seen.add(kind);
+		base = base.slice(0, colon);
+		if (level) {
+			configuredLevel = level;
+			effort = parseEffort(level);
+		} else if (tier) {
+			speed = tier;
+		}
+		const target = lookup(base);
+		if (target !== undefined) {
+			return { base, target, configuredLevel, effort, speed };
+		}
 	}
-	return resolved;
+	return undefined;
 }
 
-function resolveDefaultInheritedPatterns(
-	role: ModelRole,
-	configuredDefault: string | undefined,
-	roleDefaults: string[],
+/**
+ * The one role-chain traversal every consumer shares.
+ *
+ * Walks alias chains with the full role grammar (`@role`, `pi/role`, `*`), resolution
+ * order (configured value, configured-fallback chain, default inheritance, priority
+ * defaults), cycle substitution, and visited-set discipline. Instead of flattening
+ * hop suffixes onto leaf text, each leaf carries them as an ordered stack, so:
+ *
+ * - role selection flattens the stack back onto the leaf text when the stacked
+ *   spelling is what downstream parses expect;
+ * - model mentions read the outermost hop (`resolveRoleChainLeaves`) as a modifier,
+ *   keeping it distinguishable from literal id tails like `d/r:max`;
+ * - completion targeting binds leaf bases without a peel cap.
+ */
+function walkRoleChainLeaves(
+	value: string,
 	settings: ModelRoleLookup | undefined,
 	visited: Set<string>,
-): string[] {
-	if (!shouldInheritDefaultBeforePriority(role) || !configuredDefault) return [];
-	return resolveNestedRolePatterns(configuredDefault, roleDefaults, settings, visited);
-}
-
-function resolveConfiguredRolePattern(
-	value: string,
-	settings?: ModelRoleLookup,
-	visited: Set<string> = new Set(),
-): string[] | undefined {
+): RoleChainLeaf[] | undefined {
 	const normalized = value.trim();
 	if (!normalized) return undefined;
 
@@ -1425,39 +1472,102 @@ function resolveConfiguredRolePattern(
 		MAX_THINKING_SUFFIX_OPTIONS,
 	);
 	const role = getModelRoleAlias(aliasCandidate, settings);
-	if (!role) return [normalized];
+	if (!role) return [{ pattern: normalized, hopLevels: [] }];
 	if (visited.has(role)) return undefined;
 	visited.add(role);
 
 	const configured = settings?.getModelRole(role)?.trim();
 	const configuredDefault = settings?.getModelRole(DEFAULT_MODEL_ROLE)?.trim();
-	// Built-in defaults chain to other roles (judge: `@tiny`, `@smol`, `@default`). Left unexpanded, the
-	// matcher reads them as literal ids and `@default` fuzzy-matches Vertex ids like `claude-opus-4-8@default`.
-	const roleDefaults = isModelRole(role)
-		? resolveNestedRolePatterns(rolePriorityDefaults(role), [], settings, visited)
-		: [];
+	// Priority defaults chain to other roles (judge: `@tiny`) — expanded with the same
+	// rules, never treated as leaf text.
+	const roleDefaults = isModelRole(role) ? resolveNestedChain(rolePriorityDefaults(role), [], settings, visited) : [];
 	const configuredFallback = isModelRole(role) ? ROLE_CONFIGURED_FALLBACK[role] : undefined;
 	const fallbackPatterns =
 		configured ||
 		!configuredFallback ||
 		(configuredFallback.configuredOnly && !settings?.getModelRole(configuredFallback.role)?.trim())
 			? undefined
-			: resolveConfiguredRolePattern(formatModelRoleAlias(configuredFallback.role), settings, new Set(visited));
-	const resolved = configured
-		? resolveNestedRolePatterns(configured, roleDefaults, settings, visited)
-		: fallbackPatterns
-			? fallbackPatterns
-			: isModelRole(role)
-				? resolveDefaultInheritedPatterns(role, configuredDefault, roleDefaults, settings, visited)
-				: roleDefaults;
+			: walkRoleChainLeaves(formatModelRoleAlias(configuredFallback.role), settings, new Set(visited));
+	let resolved: RoleChainLeaf[];
+	if (configured) {
+		resolved = resolveNestedChain(configured, roleDefaults, settings, visited);
+	} else if (fallbackPatterns) {
+		resolved = fallbackPatterns;
+	} else if (isModelRole(role) && shouldInheritDefaultBeforePriority(role) && configuredDefault) {
+		resolved = resolveNestedChain(configuredDefault, roleDefaults, settings, visited);
+	} else {
+		resolved = roleDefaults;
+	}
 	if (resolved.length === 0) {
-		resolved.push(...roleDefaults);
+		resolved = roleDefaults;
 	}
 	if (resolved.length === 0) {
 		return undefined;
 	}
+	// The frame's own suffix is outermost relative to everything it expanded: it appends
+	// last, matching the flattened spelling's rightmost-wins downstream parse.
+	return thinkingLevel === undefined
+		? resolved
+		: resolved.map(leaf => ({ ...leaf, hopLevels: [...leaf.hopLevels, thinkingLevel] }));
+}
 
-	return thinkingLevel ? resolved.map(pattern => `${pattern}:${thinkingLevel}`) : resolved;
+function resolveNestedChain(
+	value: string | string[],
+	roleDefaults: RoleChainLeaf[],
+	settings: ModelRoleLookup | undefined,
+	visited: Set<string>,
+): RoleChainLeaf[] {
+	const resolved: RoleChainLeaf[] = [];
+	for (const pattern of normalizeModelPatternList(value)) {
+		const { base: aliasCandidate, level: thinkingLevel } = splitThinkingSuffix(
+			pattern,
+			modelRoleAliasPrefixLength(pattern) ?? LEGACY_MODEL_ROLE_ALIAS_PREFIX.length,
+			MAX_THINKING_SUFFIX_OPTIONS,
+		);
+		const aliasRole = getModelRoleAlias(aliasCandidate, settings);
+		if (!aliasRole) {
+			// Not alias-shaped at all: a verbatim leaf, suffixes and all — literal ids can
+			// end in level spellings, so no modifier interpretation happens here.
+			resolved.push({ pattern, hopLevels: [] });
+			continue;
+		}
+		if (visited.has(aliasRole)) {
+			// Cycle inside a configured list substitutes the current role's already-expanded
+			// defaults, with the cyclic hop's suffix appended over whatever they carry —
+			// mirroring the flattened substitution spelling.
+			resolved.push(
+				...(thinkingLevel === undefined
+					? roleDefaults
+					: roleDefaults.map(leaf => ({ ...leaf, hopLevels: [...leaf.hopLevels, thinkingLevel] }))),
+			);
+			continue;
+		}
+		const recursed = walkRoleChainLeaves(pattern, settings, new Set(visited));
+		if (recursed) resolved.push(...recursed);
+	}
+	return resolved;
+}
+
+function resolveConfiguredRolePattern(
+	value: string,
+	settings?: ModelRoleLookup,
+	visited: Set<string> = new Set(),
+): string[] | undefined {
+	// The flattened spelling: leaf text, then hop suffixes innermost-first, matching the
+	// rightmost-wins parse downstream consumers apply.
+	return walkRoleChainLeaves(value, settings, visited)?.map(leaf =>
+		leaf.hopLevels.reduce((text, level) => `${text}:${level}`, leaf.pattern),
+	);
+}
+
+/**
+ * Resolve a role alias chain into ordered leaves with per-path modifier provenance.
+ * Model mentions consume this so a hop suffix stays a modifier, never flattening into
+ * a literal id tail (`d/r:max` is a real model); role selection keeps the flattened
+ * spelling through {@link resolveConfiguredModelPatterns}.
+ */
+export function resolveRoleChainLeaves(value: string, settings?: ModelRoleLookup): RoleChainLeaf[] | undefined {
+	return walkRoleChainLeaves(value, settings, new Set());
 }
 
 /**
