@@ -281,9 +281,27 @@ describe("provider context image budgets", () => {
 		["Gemini on Devin", DEVIN_GEMINI_MODEL, 60],
 		["Gemini through a Devin gateway", DEVIN_GATEWAY_GEMINI_MODEL, 40],
 		["Claude on Devin", devinModel("claude-haiku-5-5"), 20],
-	] as const)("keeps the newest images up to the count %s allows", (_label, model, budget) => {
+	] as const)("drops a step of the oldest images past the count %s allows", (_label, model, budget) => {
 		const context = ctx(seq(budget + 1, i => user([image(`image-${i}`)], i)));
-		expect(imageData(clampProviderContextImages(context, model))).toEqual(seq(budget, i => `image-${i + 1}`));
+		const clamped = clampProviderContextImages(context, model);
+
+		// One image over the budget drops a whole step: a quarter of the budget, rounded up.
+		const step = Math.ceil(budget / 4);
+		expect(imageData(clamped)).toEqual(seq(budget + 1 - step, i => `image-${i + step}`));
+	});
+
+	it("keeps the evicted prefix identical for consecutive new images within one eviction step", () => {
+		// The official Anthropic budget is 600 images, so an eviction step is a quarter of it: 150.
+		const clampedAt = (count: number) =>
+			clampProviderContextImages(ctx(seq(count, i => user([image(`image-${i}`)], i))), ANTHROPIC_MODEL).messages;
+
+		for (let count = 602; count <= 750; count++) {
+			// Each new image only appends to the request: every earlier message is identical to the last request's.
+			expect(clampedAt(count).slice(0, count - 1)).toEqual(clampedAt(count - 1));
+		}
+		expect(imageData(ctx(clampedAt(750)))[0]).toBe("image-150");
+		// The 751st image crosses the step, so the boundary moves once, by a whole step.
+		expect(imageData(ctx(clampedAt(751)))[0]).toBe("image-300");
 	});
 
 	it("drops the oldest images over DeepSeek's 40 MiB inline-image budget", () => {
@@ -339,7 +357,8 @@ describe("provider context image budgets", () => {
 	it("keeps image-only tool results meaningful when every image block is dropped", () => {
 		const context = ctx(seq(11, i => toolResult(i, [image(`image-${i}`)], { toolName: "read" })));
 		const clamped = clampProviderContextImages(context, UMANS_MODEL);
-		expect(imageData(clamped)).toEqual(seq(10, i => `image-${i + 1}`));
+		// One image over UMANS' 10 drops a whole step of ceil(10 / 4) = 3.
+		expect(imageData(clamped)).toEqual(seq(8, i => `image-${i + 3}`));
 		expect(clamped.messages[0]?.content).toEqual([text(IMAGE_OMITTED)]);
 	});
 
@@ -369,7 +388,7 @@ describe("provider context image budgets", () => {
 		const clamped = clampProviderContextImages(context, UMANS_MODEL);
 		expect(payloads(clamped)).toEqual([undefined, undefined]);
 		expect(payloads(context)).toEqual([userPayload, developerPayload]);
-		expect(imageData(clamped)).toEqual(seq(10, i => `kept-image-${i}`));
+		expect(imageData(clamped)).toEqual(seq(9, i => `kept-image-${i + 1}`));
 	});
 
 	it("charges only input images against the count cap, not assistant outputs", () => {
@@ -387,7 +406,8 @@ describe("provider context image budgets", () => {
 
 		const inputs = ctx([user([text("all of these"), ...seq(202, i => image(`input-${i}`))])]);
 		const clampedInputs = clampProviderContextImages(inputs, OPENAI_RESPONSES_MODEL);
-		expect(imageData(clampedInputs)).toEqual(seq(200, i => `input-${i + 2}`));
+		// Two over OpenAI's 200 rounds up to one eviction step of 50.
+		expect(imageData(clampedInputs)).toEqual(seq(152, i => `input-${i + 50}`));
 	});
 
 	it("retains exactly the configured inline byte budget, then drops oldest images without mutating the context", () => {
@@ -815,8 +835,11 @@ describe("provider context image budgets", () => {
 			seq(11, i => user([text(`ref-${i}`), { ...reference, url: `https://x.example/${i}.png` }], i)),
 		);
 		const countClamped = clampProviderContextImages(references, UMANS_MODEL);
-		expect(imageData(countClamped)).toHaveLength(10);
-		expect(textData(countClamped)).toEqual(["ref-0", omitted(), ...seq(10, i => `ref-${i + 1}`)]);
+		// One image over UMANS' 10 drops a whole step of 3, which strips the images of the first three messages.
+		expect(imageData(countClamped)).toHaveLength(8);
+		expect(textData(countClamped)).toEqual(
+			Array.from({ length: 11 }, (_, index) => (index < 3 ? [`ref-${index}`, omitted()] : [`ref-${index}`])).flat(),
+		);
 	});
 
 	const half = image(HALF_ANTHROPIC_IMAGE_BUDGET);
