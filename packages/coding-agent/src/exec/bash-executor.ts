@@ -40,7 +40,7 @@ import { containedProcessEnv, sandboxProcessEnv } from "../sandbox/env";
 import type { HostRunEgress } from "../sandbox/host-protocol";
 import { sandboxEnabled } from "../sandbox/policy";
 import { EVAL_EGRESS_SCOPE, SandboxRuntime } from "../sandbox/runtime";
-import { releaseSandboxHosts, sandboxShellFactory } from "../sandbox/shell-client";
+import { releaseSandboxHosts, SandboxedShell, sandboxShellFactory } from "../sandbox/shell-client";
 import type { SandboxResultMeta, SandboxScope } from "../sandbox/types";
 import { quotePosixArgv } from "../utils/shell-quote";
 import { getOrCreateSnapshot } from "../utils/shell-snapshot";
@@ -646,7 +646,10 @@ export function heldShellProcesses(agentSessionKey: string | undefined): HeldPro
 	const shells: ExecutionShell[] = [];
 	for (const [key, shell] of shellSessions) if (owned(key)) shells.push(shell);
 	for (const [shell, key] of retainedShells) if (owned(key)) shells.push(shell);
-	return shells.flatMap(shell => shell.heldProcesses());
+	// A sandbox host is untrusted: of what it reports, only its own descendants may be killed.
+	return shells.flatMap(shell =>
+		shell instanceof SandboxedShell ? shell.ownedHeldProcesses() : shell.heldProcesses(),
+	);
 }
 
 /** Translate `ShellMinimizerSettings` into native `MinimizerOptions`, or `undefined` when disabled. */
