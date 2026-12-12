@@ -16,6 +16,8 @@ import {
 	type CloseSessionRequest,
 	type CloseSessionResponse,
 	type CreateElicitationResponse,
+	type DeleteSessionRequest,
+	type DeleteSessionResponse,
 	type ElicitationContentValue,
 	type ElicitationPropertySchema,
 	type ForkSessionRequest,
@@ -82,6 +84,7 @@ import { createSkillPromptMessage } from "../skill-command";
 import type { UsageStatistics } from "../../session/session-entries";
 import { isEmptySession, type SessionInfo as StoredSessionInfo } from "../../session/session-listing";
 import { SessionManager } from "../../session/session-manager";
+import { FileSessionStorage } from "../../session/session-storage";
 import { executeAcpBuiltinSlashCommand } from "../../slash-commands/acp-builtins";
 import { buildAvailableSlashCommands, toAcpAvailableCommands } from "../../slash-commands/available-commands";
 import { DEFAULT_STT_MODEL_KEY, STT_MODELS } from "../../stt/models";
@@ -1115,6 +1118,7 @@ export class AcpAgent implements Agent {
 					fork: {},
 					resume: {},
 					close: {},
+					delete: {},
 				},
 			},
 			// Top-level `_meta` (sibling of `agentCapabilities`) is where
@@ -1219,6 +1223,12 @@ export class AcpAgent implements Agent {
 		record.session.sessionManager.dropOnCloseIfEmpty();
 		await this.#closeManagedSession(params.sessionId, record);
 		return {};
+	}
+
+	/** ACP `session/delete`: closes the session and removes its transcript from the session store. */
+	async deleteSession(params: DeleteSessionRequest): Promise<DeleteSessionResponse> {
+		if (typeof params.sessionId !== "string") throw RequestError.invalidParams(undefined, "sessionId required");
+		return this.#deleteSession(params.sessionId);
 	}
 
 	async setSessionMode(params: SetSessionModeRequest): Promise<SetSessionModeResponse> {
@@ -3731,6 +3741,35 @@ export class AcpAgent implements Agent {
 			mapped[value.name] = value.value;
 		}
 		return mapped;
+	}
+
+	async #deleteSession(sessionId: string): Promise<Record<string, unknown>> {
+		const record = this.#sessions.get(sessionId);
+		if (record) {
+			const manager = record.session.sessionManager;
+			const sessionPath = manager.getSessionFile();
+			await this.#closeManagedSession(sessionId, record);
+			if (sessionPath) await manager.dropSession(sessionPath);
+			return {};
+		}
+		await this.#handleWrites;
+		const moved = (await readAcpSessionHandles())[sessionId];
+		const stored =
+			(moved ? await this.#findStoredSessionById(moved) : undefined) ??
+			(await this.#findStoredSessionById(sessionId));
+		if (!stored) throw RequestError.resourceNotFound(sessionId);
+		const storage = new FileSessionStorage();
+		if (storage.isSessionOwnedElsewhere(stored.path)) {
+			throw RequestError.sessionBusy("Session is open in another omp process", {
+				reason: "session_owned_elsewhere",
+			});
+		}
+		try {
+			await storage.deleteSessionWithArtifacts(stored.path);
+		} catch (error) {
+			if (!isEnoent(error)) throw error;
+		}
+		return {};
 	}
 
 	async #closeManagedSession(sessionId: string, record: ManagedSessionRecord): Promise<void> {
