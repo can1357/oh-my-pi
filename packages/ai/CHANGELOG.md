@@ -6,6 +6,8 @@
 
 - Codex requests and the OpenAI-compatible gateway now accept `persistent` reasoning on supported models such as GPT-6.3 Astra.
 
+- Kept custom gateway credentials out of public Spotlight requests ([#21822](https://github.com/can1357/oh-my-pi/pull/21822) by [@jchanghong023](https://github.com/jchanghong023))
+
 ### Changed
 
 - Google AI Ultra usage now reports one shared monthly allowance per account, with each model's share of usage.

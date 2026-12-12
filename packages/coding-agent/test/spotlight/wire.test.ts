@@ -31,6 +31,7 @@ import { ReadTool } from "@oh-my-pi/pi-coding-agent/tools/read";
 import { reasonShows, type SpotlightReason, spotlightDetails } from "@oh-my-pi/pi-coding-agent/tools/details/spotlight";
 import { formatOutputNotice } from "@oh-my-pi/pi-coding-agent/tools/output-meta-format";
 import { removeWithRetries } from "@oh-my-pi/pi-utils";
+import { DEFAULT_SPOTLIGHT_URL } from "@oh-my-pi/pi-wire";
 import { asGlobalFetch, mockFetch } from "../helpers/fetch-mock";
 
 const tmpDirs: string[] = [];
@@ -85,7 +86,7 @@ function fakeSpotlight(options: {
 }
 
 function spotlightClient(spotlightFetch: typeof fetch, timeoutMs = 2_000): SpotlightClient {
-	const credential = new StencilCredential();
+	const credential = new StencilCredential(undefined, "spotlight-gateway");
 	vi.spyOn(credential, "resolve").mockResolvedValue("test-token");
 	return new SpotlightClient({
 		url: "http://spotlight.test/v1/spotlight",
@@ -108,6 +109,37 @@ async function scoreOnce(client: SpotlightClient) {
 		usage: scorer.usage,
 	};
 }
+
+it("uses distinct credentials for the fixed Spotlight origin and an explicit gateway", async () => {
+	const cloudKey = Bun.env.STENCIL_CLOUD_API_KEY;
+	const genericKey = Bun.env.STENCIL_API_KEY;
+	const sent: [string, string | null][] = [];
+	const reply = fakeSpotlight({ score: () => 0.5 });
+	const capture = (async (input: string | URL | Request, init?: RequestInit) => {
+		sent.push([String(input), new Headers(init?.headers).get("authorization")]);
+		return reply(input, init);
+	}) as typeof fetch;
+	const gatewayUrl = "https://gateway.test/v1/spotlight";
+	const cloud = new SpotlightClient({ timeoutMs: 2_000, fetch: capture });
+	const gateway = new SpotlightClient({ url: gatewayUrl, timeoutMs: 2_000, fetch: capture });
+	try {
+		Bun.env.STENCIL_CLOUD_API_KEY = "public-spotlight-key";
+		Bun.env.STENCIL_API_KEY = "private-gateway-key";
+		expect((await scoreOnce(cloud)).scores).toEqual([0.5]);
+		expect((await scoreOnce(gateway)).scores).toEqual([0.5]);
+		expect(sent).toEqual([
+			[DEFAULT_SPOTLIGHT_URL, "Bearer public-spotlight-key"],
+			[gatewayUrl, "Bearer private-gateway-key"],
+		]);
+	} finally {
+		cloud.close();
+		gateway.close();
+		if (cloudKey === undefined) delete Bun.env.STENCIL_CLOUD_API_KEY;
+		else Bun.env.STENCIL_CLOUD_API_KEY = cloudKey;
+		if (genericKey === undefined) delete Bun.env.STENCIL_API_KEY;
+		else Bun.env.STENCIL_API_KEY = genericKey;
+	}
+});
 
 /** A tool session with the experiment on, shaping the tools `shares.tools` names (default all). */
 async function experimentSession(
@@ -335,7 +367,7 @@ describe("spotlight shaping hooks", () => {
 	});
 
 	it("reports a lost Stencil credential once per loss, not on warm-up, and again after a re-sign-in", async () => {
-		const credential = new StencilCredential();
+		const credential = new StencilCredential(undefined, "spotlight-gateway");
 		const tokens: (string | null)[] = [null, null, null, "test-token", null];
 		vi.spyOn(credential, "resolve").mockImplementation(async () => tokens.shift() ?? null);
 		const client = new SpotlightClient({
@@ -410,7 +442,7 @@ describe("Spotlight request transport", () => {
 
 describe("spotlight access denial", () => {
 	it("stops asking for a waitlisted account, says so once, and asks again for another account", async () => {
-		const credential = new StencilCredential();
+		const credential = new StencilCredential(undefined, "spotlight-gateway");
 		let token = "waitlisted-account";
 		const resolve = vi.spyOn(credential, "resolve").mockImplementation(async () => token);
 		const sent: (string | null)[] = [];
@@ -556,7 +588,7 @@ describe("spotlight refusals from in front of Cloud", () => {
 			message: "spotlight HTTP 403: Cloudflare challenged the request (cf-ray 8f00-AMS)",
 		},
 	])("names $page in one line with its ray instead of dumping HTML", async ({ response, message }) => {
-		const credential = new StencilCredential();
+		const credential = new StencilCredential(undefined, "spotlight-gateway");
 		vi.spyOn(credential, "resolve").mockResolvedValue("token");
 		const client = new SpotlightClient({
 			url: "http://blocked.test/v1/spotlight",

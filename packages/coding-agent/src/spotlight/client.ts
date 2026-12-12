@@ -7,6 +7,8 @@ import type { AgentStorageApi } from "../session/agent-storage";
 import { StencilCredential } from "../stencil/credential";
 import { DEFAULT_SPOTLIGHT_MODEL, type SpotlightThinking } from "./types";
 
+const SPOTLIGHT_CLOUD_ORIGIN = new URL(DEFAULT_SPOTLIGHT_URL).origin;
+
 /** How long a warm-up request may take. */
 const WARM_TIMEOUT_MS = 120_000;
 /** How long a `waitlisted`/`forbidden` answer stands before the same account asks again. */
@@ -187,14 +189,15 @@ export interface SpotlightClientOptions {
 }
 
 /**
- * `POST /v1/spotlight` with the session's Stencil credential (`STENCIL_API_KEY`, else the stencil.so login, the
- * token `omp token stencil` prints). No retries: callers are inside a tool call and fall back to a rule instead.
+ * Ranks against Stencil Cloud or an explicit gateway with a credential for that origin.
+ * No retries: callers are inside a tool call and fall back to a rule instead.
  */
 export class SpotlightClient {
 	readonly url: string;
 	readonly model: string;
 	#timeoutMs: number;
 	#credential: StencilCredential;
+	#cloud: boolean;
 	/** The credential was created here, so close() releases its auth store; an injected one stays the caller's. */
 	#ownsCredential: boolean;
 	#fetch: typeof fetch;
@@ -219,7 +222,9 @@ export class SpotlightClient {
 		this.url = options.url || DEFAULT_SPOTLIGHT_URL;
 		this.model = options.model || DEFAULT_SPOTLIGHT_MODEL;
 		this.#timeoutMs = options.timeoutMs;
-		this.#credential = options.credential ?? new StencilCredential();
+		this.#cloud = URL.canParse(this.url) && new URL(this.url).origin === SPOTLIGHT_CLOUD_ORIGIN;
+		const scope = this.#cloud ? "spotlight-cloud" : "spotlight-gateway";
+		this.#credential = (options.credential ?? new StencilCredential(undefined, scope)).forScope(scope);
 		this.#ownsCredential = options.credential === undefined;
 		this.#fetch = options.fetch ?? fetch;
 		this.#allowRequest = options.allowRequest ?? (() => true);
@@ -244,7 +249,7 @@ export class SpotlightClient {
 				logger.warn("spotlight: no Stencil credential; shaping falls back to unranked rules until sign-in");
 				this.onCredentialMissing?.();
 			}
-			throw new SpotlightError(StencilCredential.missingMessage, 0, "no_credential");
+			throw new SpotlightError(this.#credential.missingMessage, 0, "no_credential");
 		}
 		this.#credentialMissing = false;
 		const pause = this.#activePause(token);
@@ -325,6 +330,8 @@ export class SpotlightClient {
 			}
 			response = await this.#fetch(this.url, {
 				method: "POST",
+				redirect: "error",
+				...(this.#cloud && { tls: { rejectUnauthorized: true } }),
 				headers: {
 					authorization: `Bearer ${token}`,
 					"content-type": "application/json",

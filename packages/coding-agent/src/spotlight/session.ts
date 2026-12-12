@@ -72,7 +72,7 @@ export const SPOTLIGHT_NOTICE_SOURCE = "spotlight";
 
 /** The warning a session shows when Spotlight finds no Stencil credential. */
 export const NO_CREDENTIAL_NOTICE =
-	"No Stencil credential: Spotlight ranking is off, and tool output is cut by the unranked fallback rules. To restore it, run /login and choose Stencil, sign in to Stencil in Tern, or set STENCIL_API_KEY.";
+	"No Stencil credential: Spotlight ranking is off, and tool output is cut by the unranked fallback rules. For Stencil Cloud, run /login and choose Stencil, sign in to Stencil in Tern, or set STENCIL_CLOUD_API_KEY. For a custom gateway, set STENCIL_API_KEY to its credential.";
 
 /** The warning a session shows when Stencil Cloud refuses the account Spotlight access (`waitlisted`/`forbidden`). */
 export function accessDeniedNotice(reason: string): string {
