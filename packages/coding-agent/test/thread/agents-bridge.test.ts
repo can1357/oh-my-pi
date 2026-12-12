@@ -380,8 +380,25 @@ describe("agent bridging across subagent workers", () => {
 		await waitFor(() => remote.closed);
 		expect(worker.load).toBe(1);
 
-		await probe.releaseDispose();
+		await probe.releaseTeardown();
 		await disposing;
+		expect(worker.load).toBe(0);
+	});
+
+	it("holds the home worker while main awaits a worker agent's release hook after its session closed", async () => {
+		const { worker, probe } = await startWorker();
+		await probe.open("Owned", {});
+		await probe.adopt("Owned", { holdRelease: true });
+		const lifecycle = AgentLifecycleManager.global();
+		await waitFor(() => lifecycle.has("Owned"));
+
+		const releasing = lifecycle.release("Owned");
+		// The session's dispose answered and its holds are gone; main now awaits the release hook.
+		await waitFor(() => probe.releasing());
+		expect(worker.load).toBe(1);
+
+		await probe.releaseTeardown();
+		await releasing;
 		expect(worker.load).toBe(0);
 	});
 

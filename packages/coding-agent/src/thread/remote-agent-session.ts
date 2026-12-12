@@ -1272,9 +1272,9 @@ export class RemoteAgentSession implements AgentViewSession {
 		...args: SessionHostProtocol[K]["args"]
 	): Promise<SessionHostProtocol[K]["result"]> {
 		if (this.#closed !== undefined || !this.#host) throw this.#goneError();
-		// The bridge's hold on the home worker ends when the session's dispose begins, before the
-		// home answers this call (a `dispose` always outlives it): without a hold of its own, the
-		// last session's dispose leaves the worker unref'd and the process exits with the call pending.
+		// The bridge's hold on the home worker ends when the session's dispose begins, so a `dispose`
+		// reply always comes after it: without a hold of its own, the last session's dispose leaves
+		// the worker unref'd and the process exits with the call pending.
 		const release = this.#retainHome?.();
 		try {
 			return await this.#host.remote.call(method, ...args);

@@ -82,14 +82,19 @@ export interface AgentsProbe {
 	peerPrompt(id: string, text: string): Promise<{ accepted: boolean }>;
 	/** Event types and run states the peer subscriptions received. */
 	peerSeen(): Promise<{ events: string[]; runStates: string[] }>;
-	/** Adopt `id` into the main lifecycle with a reviver that builds a fresh session here. */
-	adopt(id: string): Promise<void>;
+	/**
+	 * Adopt `id` into the main lifecycle with a reviver that builds a fresh session here; with
+	 * `holdRelease`, its release hook waits for {@link releaseTeardown}.
+	 */
+	adopt(id: string, options?: { holdRelease?: boolean }): Promise<void>;
+	/** Whether a held release hook started. */
+	releasing(): Promise<boolean>;
 	/** Whether the local session of `key` was disposed. */
 	disposed(key: string): Promise<boolean>;
 	/** Hold the dispose of the local session of `id` before it closes its session file, after `closed` went out. */
 	holdDispose(id: string): Promise<void>;
-	/** Let held disposes finish. */
-	releaseDispose(): Promise<void>;
+	/** Let held disposes and release hooks finish. */
+	releaseTeardown(): Promise<void>;
 	/** Whether the worker's lifecycle proxy manages the worker's registry proxy. */
 	manages(): Promise<boolean>;
 	/** Attach a bus receiver for `id` here that records message bodies, refusing `"refuse"`. */
@@ -119,7 +124,8 @@ const peerSeen: { events: string[]; runStates: string[] } = { events: [], runSta
 let threadName = "";
 let gate = Promise.withResolvers<void>();
 let gateOpen = false;
-const disposeGate = Promise.withResolvers<void>();
+const teardownGate = Promise.withResolvers<void>();
+let releaseStarted = false;
 
 async function makeSession(id: string, gated: boolean, options: AgentsProbeOpenOptions = {}): Promise<AgentSession> {
 	const model = getBundledModel("anthropic", "claude-sonnet-4-5");
@@ -269,7 +275,7 @@ const probe: AgentsProbe = {
 		return { accepted: await session.prompt(text) };
 	},
 	peerSeen: async () => ({ events: [...peerSeen.events], runStates: [...peerSeen.runStates] }),
-	adopt: async id => {
+	adopt: async (id, options) => {
 		const registry = AgentRegistry.global();
 		const ref = registry.get(id);
 		if (!ref) throw new Error(`no ref ${id}`);
@@ -278,19 +284,26 @@ const probe: AgentsProbe = {
 			{
 				idleTtlMs: 0,
 				revive: async () => makeSession(id, false),
+				onRelease: options?.holdRelease
+					? async () => {
+							releaseStarted = true;
+							await teardownGate.promise;
+						}
+					: undefined,
 			},
 			ref,
 		);
 	},
+	releasing: async () => releaseStarted,
 	holdDispose: async id => {
 		const manager = local(id).sessionManager;
 		const close = manager.close.bind(manager);
 		manager.close = async () => {
-			await disposeGate.promise;
+			await teardownGate.promise;
 			await close();
 		};
 	},
-	releaseDispose: async () => disposeGate.resolve(),
+	releaseTeardown: async () => teardownGate.resolve(),
 	disposed: async key => {
 		const session = byKey.get(key);
 		if (!session) throw new Error(`no session ${key}`);

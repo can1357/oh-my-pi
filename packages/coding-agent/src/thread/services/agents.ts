@@ -64,6 +64,21 @@ export interface AgentsThreadGlobals {
 	readonly bridge: MainSessionBridge;
 }
 
+/** `fn`, holding `peer`'s worker (and its idle shutdown off) while each call runs there. */
+function holdingWorker<A extends unknown[], R>(
+	peer: WorkerPeer,
+	fn: (...args: A) => Promise<R>,
+): (...args: A) => Promise<R> {
+	return async (...args) => {
+		const release = peer.retain?.();
+		try {
+			return await fn(...args);
+		} finally {
+			release?.();
+		}
+	};
+}
+
 function registerSessionErrors(): void {
 	registerRpcError("PromptDroppedError", message => Object.assign(new PromptDroppedError(), { message }));
 	registerRpcError("SessionBusyError", message => Object.assign(new SessionBusyError("continue"), { message }));
@@ -170,28 +185,23 @@ export class MainSessionBridge {
 
 	/**
 	 * Record a reviver this worker handed to `lifecycle` for `id`; returns the adopt options
-	 * to pass on, whose reviver holds the worker (and its idle shutdown off) while a revive
-	 * runs there. The record is dropped when the adoption lets go of the reviver.
+	 * to pass on, whose reviver and release hook hold the worker (and its idle shutdown off)
+	 * while they run there: main awaits the release hook after the agent's session closed and
+	 * gave up its own hold. The record is dropped when the adoption lets go of the reviver.
 	 */
 	adopted(lifecycle: AgentLifecycleManager, id: string, opts: AdoptOptions): AdoptOptions {
-		const revive = opts.revive;
-		if (!revive) return opts;
 		const peer = this.#peer;
-		const held: AgentReviver = async expected => {
-			const release = peer.retain?.();
-			try {
-				return await revive(expected);
-			} finally {
-				release?.();
-			}
-		};
-		const entry = { lifecycle, id, revive: held };
+		const held = opts.onRelease ? { ...opts, onRelease: holdingWorker(peer, opts.onRelease) } : opts;
+		const revive = held.revive;
+		if (!revive) return held;
+		const heldRevive: AgentReviver = holdingWorker(peer, revive);
+		const entry = { lifecycle, id, revive: heldRevive };
 		this.#revivers.add(entry);
 		const revivers = this.#revivers;
 		const onReviverDropped = opts.onReviverDropped;
 		return {
-			...opts,
-			revive: held,
+			...held,
+			revive: heldRevive,
 			onReviverDropped: () => {
 				revivers.delete(entry);
 				onReviverDropped?.();
