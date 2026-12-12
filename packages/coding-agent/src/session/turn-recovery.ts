@@ -433,6 +433,7 @@ type UsageLimitOutcome = {
 	priorBlockedUntilMs: number | undefined;
 	priorBlockedUntilTimed: boolean | undefined;
 	reportResetAtMs: number | undefined;
+	poolUnavailableReason?: string;
 };
 
 /** Request-time provider for the main Agent; not serialized into session history. */
@@ -1009,6 +1010,9 @@ export class TurnRecovery {
 						priorBlockedUntilMs: outcome.priorBlockedUntilMs,
 						priorBlockedUntilTimed: outcome.priorBlockedUntilTimed,
 						reportResetAtMs: outcome.reportResetAtMs,
+						...(outcome.poolUnavailableReason === undefined
+							? {}
+							: { poolUnavailableReason: outcome.poolUnavailableReason }),
 					};
 					this.#noteUsageLimitResetAt(activeModel.provider, parsedRetryAfterMs, recordedOutcome);
 					return recordedOutcome;
@@ -1030,6 +1034,28 @@ export class TurnRecovery {
 			this.#usageLimitOutcomes.set(message, recorded);
 		}
 		return (await recorded).switchedCredential;
+	}
+
+	/**
+	 * Appends a recorded pool-exhaustion diagnostic to a terminal usage-limit
+	 * turn that settled without retrying (for example, when committed visible
+	 * text vetoed replay or `retry.enabled` is false).
+	 */
+	async attachUsageLimitPoolReason(message: AssistantMessage): Promise<void> {
+		if (message.stopReason !== "error") return;
+		const recordedPromise = this.#usageLimitOutcomes.get(message);
+		if (!recordedPromise) return;
+		const recorded = await recordedPromise;
+		const reason = recorded.poolUnavailableReason;
+		if (!reason || recorded.switchedCredential) return;
+		const requestProvider = (message as IssuedProviderAssistantMessage)[kUsageLimitRequestProvider];
+		const currentModel = this.#host.model();
+		if (requestProvider !== undefined && currentModel !== undefined && requestProvider !== currentModel.provider) {
+			return;
+		}
+		if (message.errorMessage?.includes(reason)) return;
+		const baseError = message.errorMessage || "Unknown error";
+		message.errorMessage = `${baseError}\n\n${reason}`;
 	}
 
 	/** Prompts after transient overlap with a prior agent run. `onClaimed` fires synchronously
@@ -3168,6 +3194,7 @@ export class TurnRecovery {
 				if (usageLimitWaitMs > delayMs) {
 					delayMs = usageLimitWaitMs;
 				}
+				poolUnavailableReason ??= recordedUsageLimitOutcome.poolUnavailableReason;
 			}
 		}
 
@@ -3180,6 +3207,7 @@ export class TurnRecovery {
 			usageLimitWaitMs = undefined;
 			siblingAvailabilityWaitMs = undefined;
 			switchedCredential = false;
+			poolUnavailableReason = undefined;
 			delayMs = calculateRetryBackoffDelayMs(retrySettings.baseDelayMs, this.#retryAttempt);
 		}
 		const allowModelFallback = options?.allowModelFallback !== false && !this.#host.modelFallbackDisabled?.();
@@ -3539,10 +3567,11 @@ export class TurnRecovery {
 			!switchedModel &&
 			!this.isRetryableError(message)
 		) {
+			if (poolUnavailableReason) message.errorMessage = terminalError;
 			// Same auto_retry_end backstop as the classifier-refusal branch above.
 			if (this.#retryAttempt > 1) {
 				await this.#closeRetrySaga(
-					{ success: false, attempt: this.#retryAttempt - 1, finalError: withFitSkipped(errorMessage) },
+					{ success: false, attempt: this.#retryAttempt - 1, finalError: withFitSkipped(terminalError) },
 					{ terminalTurn: message },
 				);
 			}
@@ -3553,6 +3582,7 @@ export class TurnRecovery {
 
 		// The fail-fast cap (`exceedsDelayCap`, defined above the chain consult).
 		if (!switchedCredential && !switchedModel && (billingCap || exceedsDelayCap(delayMs))) {
+			if (poolUnavailableReason) message.errorMessage = terminalError;
 			const attempt = this.#retryAttempt;
 			this.#retryAttempt = 0;
 			await this.#closeRetrySaga(
@@ -3562,8 +3592,8 @@ export class TurnRecovery {
 					// A billing cap has no wait to report — the account is out of
 					// money — so the message the user acts on is the provider's own.
 					finalError: billingCap
-						? errorMessage
-						: `${delayMs === parsedRetryAfterMs ? "Provider requested" : "Retry requires"} ${Math.ceil(delayMs)}ms wait, exceeds retry.maxDelayMs (${maxDelayMs}ms).${fitSkipped ? ` ${fitSkipped}` : ""} Original error: ${errorMessage}`,
+						? terminalError
+						: `${delayMs === parsedRetryAfterMs ? "Provider requested" : "Retry requires"} ${Math.ceil(delayMs)}ms wait, exceeds retry.maxDelayMs (${maxDelayMs}ms).${fitSkipped ? ` ${fitSkipped}` : ""} Original error: ${terminalError}`,
 				},
 				{ terminalTurn: message },
 			);

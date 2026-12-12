@@ -1284,6 +1284,145 @@ describe("AgentSession retry delay cap", () => {
 		}
 	});
 
+	it("explains org-policy-excluded siblings when an unrestricted session fails fast on a 429", async () => {
+		const providerSessionId = "unrestricted-429-with-org-policy-sibling";
+		const now = Date.now();
+		vi.spyOn(Date, "now").mockReturnValue(now);
+		authStorage.keys.removeRuntime("anthropic");
+		await authStorage.credentials.set("anthropic", [
+			{
+				type: "oauth",
+				access: "denied-access",
+				refresh: "denied-refresh",
+				expires: now + 3_600_000,
+				email: "denied@example.test",
+				orgId: "denied-org",
+			},
+			{
+				type: "oauth",
+				access: "spent-access",
+				refresh: "spent-refresh",
+				expires: now + 3_600_000,
+				email: "spent@example.test",
+				orgId: "spent-org",
+			},
+		]);
+		const rows = authStorage.credentials.list("anthropic");
+		const deniedRow = rows.find(row => row.credential.type === "oauth" && row.credential.access === "denied-access");
+		if (!deniedRow) throw new Error("Expected denied OAuth credential");
+		const orgUntil = now + 7 * 24 * 60 * 60_000;
+		authStorage.blocks.upsert({
+			credentialId: deniedRow.id,
+			providerKey: "anthropic:oauth",
+			blockScope: "oauth-org-policy",
+			blockedUntilMs: orgUntil,
+		});
+
+		const rateLimitError =
+			'429 {"type":"error","error":{"type":"rate_limit_error","message":"This request would exceed your account\'s rate limit. Please try again later."}} retry-after-ms=135612000';
+		const keys: string[] = [];
+		const { session, events } = await run({
+			pool: providerSessionId,
+			simple: true,
+			agent: { getApiKey: target => modelRegistry.getApiKey(target, providerSessionId) },
+			settings: { "retry.maxRetries": 1, "retry.maxDelayMs": 60_000, "retry.modelFallback": false },
+			replies: ({ options }) => {
+				keys.push(keyOf(options));
+				return { stopReason: "error", errorMessage: rateLimitError };
+			},
+		});
+
+		expect(keys).toEqual(["spent-access"]);
+		expect(session.isRetrying).toBe(false);
+		const terminal = lastAssistant(session);
+		expect(terminal.stopReason).toBe("error");
+		expect(terminal.errorMessage).toContain(rateLimitError);
+		expect(terminal.errorMessage).toContain("All stored OAuth accounts for anthropic are unusable");
+		expect(terminal.errorMessage).toContain("email:denied@example.test|org:denied-org rejected by org policy");
+		expect(terminal.errorMessage).toContain("Re-run /login");
+		const retryEnd = events("auto_retry_end").at(-1);
+		expect(retryEnd?.finalError).toContain("email:denied@example.test|org:denied-org rejected by org policy");
+	});
+
+	it.each([
+		{
+			name: "visible-text 429 without replay",
+			providerSessionId: "unrestricted-visible-429-with-org-policy-sibling",
+			settings: { "retry.maxRetries": 1, "retry.maxDelayMs": 60_000, "retry.modelFallback": false },
+			content: ["Already visible"],
+		},
+		{
+			name: "429 when retries are disabled",
+			providerSessionId: "unrestricted-disabled-retry-429-with-org-policy-sibling",
+			settings: { "retry.enabled": false, "retry.modelFallback": false },
+			content: undefined,
+		},
+	])("explains org-policy-excluded siblings on a $name", async ({ providerSessionId, settings, content }) => {
+		const now = Date.now();
+		vi.spyOn(Date, "now").mockReturnValue(now);
+		authStorage.keys.removeRuntime("anthropic");
+		await authStorage.credentials.set("anthropic", [
+			{
+				type: "oauth",
+				access: "denied-access",
+				refresh: "denied-refresh",
+				expires: now + 3_600_000,
+				email: "denied@example.test",
+				orgId: "denied-org",
+			},
+			{
+				type: "oauth",
+				access: "spent-access",
+				refresh: "spent-refresh",
+				expires: now + 3_600_000,
+				email: "spent@example.test",
+				orgId: "spent-org",
+			},
+		]);
+		const rows = authStorage.credentials.list("anthropic");
+		const deniedRow = rows.find(row => row.credential.type === "oauth" && row.credential.access === "denied-access");
+		if (!deniedRow) throw new Error("Expected denied OAuth credential");
+		authStorage.blocks.upsert({
+			credentialId: deniedRow.id,
+			providerKey: "anthropic:oauth",
+			blockScope: "oauth-org-policy",
+			blockedUntilMs: now + 7 * 24 * 60 * 60_000,
+		});
+
+		const rateLimitError =
+			'429 {"type":"error","error":{"type":"rate_limit_error","message":"This request would exceed your account\'s rate limit. Please try again later."}} retry-after-ms=135612000';
+		const keys: string[] = [];
+		const { session, events } = await run({
+			pool: providerSessionId,
+			simple: true,
+			agent: { getApiKey: target => modelRegistry.getApiKey(target, providerSessionId) },
+			settings,
+			replies: ({ options }) => {
+				keys.push(keyOf(options));
+				return { ...(content ? { content } : {}), stopReason: "error", errorMessage: rateLimitError };
+			},
+		});
+
+		expect(keys).toEqual(["spent-access"]);
+		expect(events("auto_retry_start")).toHaveLength(0);
+		expect(session.isRetrying).toBe(false);
+		const terminal = lastAssistant(session);
+		expect(terminal.stopReason).toBe("error");
+		expect(terminal.errorMessage).toContain(rateLimitError);
+		expect(terminal.errorMessage).toContain("All stored OAuth accounts for anthropic are unusable");
+		expect(terminal.errorMessage).toContain("email:denied@example.test|org:denied-org rejected by org policy");
+		expect(terminal.errorMessage).toContain("Re-run /login");
+		const persistedError = session.sessionManager
+			.getBranchView()
+			.findLast(entry => entry.type === "message" && entry.message.role === "assistant");
+		if (persistedError?.type !== "message" || persistedError.message.role !== "assistant") {
+			throw new Error("Expected persisted terminal assistant message");
+		}
+		expect(persistedError.message.errorMessage).toContain(
+			"email:denied@example.test|org:denied-org rejected by org policy",
+		);
+	});
+
 	it("skips a short sibling wait after account-policy exhaustion", async () => {
 		const providerSessionId = "spent-policy-account-allowance";
 		const now = Date.now();

@@ -347,6 +347,7 @@
 
 ### Fixed
 
+- Terminal 429 errors in unrestricted sessions (including fail-fast caps, visible-text turns, and disabled retries) now explain when sibling OAuth accounts were skipped due to an organization policy block and how to retry them with `/login` ([#22195](https://github.com/can1357/oh-my-pi/pull/22195) by [@pedropaulovc](https://github.com/pedropaulovc)).
 - Browser number fields accept valid values with surrounding whitespace or a leading plus.
 - Images now work with Refuseless models by being sent inline rather than as remote links.
 - Pasting common code identifiers no longer triggers false secret warnings.
