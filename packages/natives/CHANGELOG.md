@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed X11 takeovers always reporting that focus was not confirmed afterwards: the result now says whether focus returned to your window, read from the window manager's active window once the hand-back finished.
+
 ## [19.5.1] - 2026-12-11
 
 ### Added

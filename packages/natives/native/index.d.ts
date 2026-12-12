@@ -2111,9 +2111,10 @@ export declare function desktopEscapeStops(key: string): number
 /**
  * Where focus ended after a takeover input call.
  *
- * Input calls resolve to it on macOS and Windows when they took over, as
- * the window server reports it; other backends and background delivery
- * resolve to `null`.
+ * Input calls resolve to it on macOS, Windows and X11 when they took over, as
+ * the window server (on X11, the window manager's active window) reports it;
+ * an X11 window manager that names no active window, other backends and
+ * background delivery resolve to `null`.
  */
 export interface DesktopFocusReturn {
   /** Whether the takeover handed the front back to the app front before it. */

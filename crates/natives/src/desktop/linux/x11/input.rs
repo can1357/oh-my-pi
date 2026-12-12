@@ -48,7 +48,7 @@ use crate::desktop::{
 	error::{CoreResult, DesktopError, ErrorCode},
 	keys::KeyName,
 	linux::{CLICK_DELAY, pace_clicks},
-	types::Target,
+	types::{DesktopFocusReturn, Target},
 };
 
 const DRAG_STEP_DELAY: Duration = Duration::from_millis(8);
@@ -556,6 +556,7 @@ impl X11Input {
 					this.restore_core_pointer(pointer);
 				}
 				this.restore_activation(window, ewmh, previous_active, previous_focus);
+				this.report_focus_return(window, previous_active);
 			});
 		})
 	}
@@ -654,6 +655,22 @@ impl X11Input {
 		{
 			let _ = cookie.check();
 		}
+	}
+
+	/// Records for the host where the hand-back left the active window, read
+	/// once [`Self::restore_activation`] stopped waiting for the window manager.
+	/// A window manager that names no active window leaves nothing to report.
+	fn report_focus_return(&self, window: Window, previous_active: Option<Window>) {
+		let wm = self.wm();
+		let Some(active) = wm.active_window() else {
+			return;
+		};
+		control::report_focus_return(DesktopFocusReturn {
+			handed_back:  handed_back(previous_active, window, active),
+			previous_pid: previous_active.and_then(|previous| wm.owning_pid(previous)),
+			front_pid:    wm.owning_pid(active),
+			keyboard:     None,
+		});
 	}
 
 	/// Core pointer position on this screen.
@@ -1505,6 +1522,12 @@ fn input_failed(error: impl std::fmt::Display) -> DesktopError {
 	DesktopError::input_failed(format!("X11 input request failed: {error}"))
 }
 
+/// Whether a takeover handed the active window back: it activated `target`
+/// over `previous`, which is active again.
+fn handed_back(previous: Option<Window>, target: Window, active: Window) -> bool {
+	previous.is_some_and(|previous| previous != target && previous == active)
+}
+
 fn background_unavailable(window: &str, kind: &str, reason: &str) -> DesktopError {
 	DesktopError::background_unavailable(format!(
 		"window {window} drops background {kind} events: {reason}; no input was sent"
@@ -1642,6 +1665,15 @@ mod tests {
 			ensure_mpx(&mut slot, &mut unavailable).is_ok(),
 			"a later action takes the freed pair"
 		);
+	}
+
+	#[test]
+	fn the_active_window_is_handed_back_only_to_the_window_active_before() {
+		let (user, target) = (7, 9);
+		assert!(handed_back(Some(user), target, user));
+		// The window manager kept the target, or the target was already active.
+		assert!(!handed_back(Some(user), target, target));
+		assert!(!handed_back(Some(target), target, target));
 	}
 
 	#[test]
