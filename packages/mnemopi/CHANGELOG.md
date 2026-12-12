@@ -63,6 +63,10 @@
 - Fixed repeated timeouts when rebuilding local embeddings for large memory backlogs ([#18559](https://github.com/can1357/oh-my-pi/issues/18559)).
 - Fixed an issue where some recovered memory databases could exceed the configured working memory limit and retain expired memories ([#20808](https://github.com/can1357/oh-my-pi/pull/20808) by [@sjawhar](https://github.com/sjawhar)).
 
+### Fixed
+
+- Fixed recall failing for concurrent calls when the local embedding model could not load: they now fall back to full-text recall, as `noEmbeddings` does, instead of throwing ([#10241](https://github.com/can1357/oh-my-pi/issues/10241), [#19971](https://github.com/can1357/oh-my-pi/pull/19971) by [@JamieJ5926](https://github.com/JamieJ5926))
+
 ## [19.1.0] - 2026-11-21
 
 ### Fixed
