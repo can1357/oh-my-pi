@@ -2628,7 +2628,15 @@ describe("ExtensionRunner", () => {
 					throw new Error("tool failed");
 				});
 				await expect(exec(failing, runner, {}, recorder(delivered))).rejects.toThrow("tool failed");
-				expect(delivered).toEqual(["inspect the failure before retrying"]);
+				expect(delivered).toEqual(["inspect the failure before retrying", "nested dispatch context"]);
+
+				delivered.length = 0;
+				const errorResult = textTool("error_result_tool", async () => ({
+					content: [{ type: "text" as const, text: "anchor not found" }],
+					isError: true,
+				}));
+				expect(await exec(errorResult, runner, {}, recorder(delivered))).toMatchObject({ isError: true });
+				expect(delivered).toEqual(["inspect the failure before retrying", "nested dispatch context"]);
 			});
 
 			it("defers passive context until the wrapper approval gate succeeds", async () => {

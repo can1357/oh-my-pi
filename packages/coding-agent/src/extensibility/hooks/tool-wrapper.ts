@@ -48,8 +48,9 @@ export class HookToolWrapper<TParameters extends TSchema = TSchema, TDetails = u
 		// Emit tool_call event - hooks can block execution or revise the input the tool runs with.
 		// If hook errors/times out, block by default (fail-safe)
 		let effectiveParams = params;
-		// Forwarded only after the tool returns a non-error result, matching the
-		// extension wrapper and the agent loop.
+		// Forwarded whether the tool returns, throws, or returns `isError: true`. On a
+		// failed call this context is the fact the error is about (a rewritten input
+		// path, a redaction), so the error must not suppress it.
 		let pendingAdditionalContext: string | undefined;
 		if (this.hookRunner.hasHandlers("tool_call")) {
 			try {
@@ -107,7 +108,9 @@ export class HookToolWrapper<TParameters extends TSchema = TSchema, TDetails = u
 					context?.addAdditionalContext?.(resultResult.additionalContext);
 				}
 			}
-			if (result.isError !== true && pendingAdditionalContext !== undefined) {
+			// tool_result context precedes the call's tool_call context; an error result
+			// still carries the context explaining what the error is about.
+			if (pendingAdditionalContext !== undefined) {
 				context?.addAdditionalContext?.(pendingAdditionalContext);
 			}
 
@@ -143,6 +146,11 @@ export class HookToolWrapper<TParameters extends TSchema = TSchema, TDetails = u
 				if (isNonBlankContext(failure?.additionalContext)) {
 					context?.addAdditionalContext?.(failure.additionalContext);
 				}
+			}
+			// The tool_call context explains the failure (the input the tool ran with was
+			// rewritten), so it follows the failure-specific tool_result context.
+			if (pendingAdditionalContext !== undefined) {
+				context?.addAdditionalContext?.(pendingAdditionalContext);
 			}
 			throw err; // Re-throw original error for agent-loop
 		}

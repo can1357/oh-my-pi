@@ -358,10 +358,10 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 		// runs with. Doing this BEFORE the approval gate means approval (below) resolves against the
 		// input that actually executes, closing the "approve one thing, run another" gap: the prompt
 		// text, policy resolution, and provider safety checks all see `effectiveParams`.
-		// Passive context collected here is forwarded only once the call has run
-		// and produced a non-error result: a block, deny, user reject, fail-closed
-		// safety refusal, or failed execution never injects instructions. This
-		// matches the loop's rule for context prepared at arg-prep time.
+		// Passive context collected here is forwarded once the call has run, whether it
+		// succeeded or failed. A block, deny or user reject keeps it out (the tool did
+		// not run, so there is no result to explain), but a failed execution gets it:
+		// the context is what the failure is about (a rewritten input path, redaction).
 		let pendingAdditionalContext: string | undefined;
 		let effectiveParams = params;
 		const cancelPreflight = (): void => {
@@ -686,7 +686,9 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 				// call's model-visible content/details while keeping it an error, flip a
 				// failure to success, or flag a success as an error.
 				const effectiveError = resultResult.isError ?? !!executionError;
-				if (!effectiveError && pendingAdditionalContext !== undefined) {
+				// tool_result context precedes the call's tool_call context; an error result
+				// still carries the context explaining what the error is about.
+				if (pendingAdditionalContext !== undefined) {
 					context?.addAdditionalContext?.(pendingAdditionalContext);
 				}
 
@@ -707,12 +709,13 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 			}
 		}
 
-		// No extension modification
+		// No extension modification. Pending context is delivered before rethrowing: on
+		// a failed call it explains the failure, which is the message the model needs.
+		if (pendingAdditionalContext !== undefined) {
+			context?.addAdditionalContext?.(pendingAdditionalContext);
+		}
 		if (executionError) {
 			throw executionError;
-		}
-		if (result.isError !== true && pendingAdditionalContext !== undefined) {
-			context?.addAdditionalContext?.(pendingAdditionalContext);
 		}
 		return result;
 	}
