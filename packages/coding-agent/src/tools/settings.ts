@@ -1249,6 +1249,19 @@ export const cfgGithubCacheHardTtlSec = register({
 	},
 });
 
+export const cfgGithubPrCheckoutHooks = register({
+	id: "github.prCheckoutHooks",
+	type: "boolean",
+	default: false,
+	ui: {
+		tab: "tools",
+		group: "GitHub",
+		label: "PR Checkout Hooks",
+		description:
+			"Run the post-checkout hook of the worktree pr_checkout creates, retried on later pr_checkout calls until it exits 0. Skipped for fork PRs and hooks directories inside the worktree",
+	},
+});
+
 export const cfgWebSearchEnabled = register({
 	id: "web_search.enabled",
 	type: "boolean",

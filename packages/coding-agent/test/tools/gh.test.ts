@@ -27,7 +27,8 @@ import { github } from "@oh-my-pi/pi-coding-agent/utils/github";
 import { withRepoLock } from "@oh-my-pi/pi-coding-agent/utils/repo-lock";
 import type { VcsGitRepo } from "@oh-my-pi/pi-natives";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
-import { hashPath, normalizePathForComparison, removeWithRetries, spillFileName } from "@oh-my-pi/pi-utils";
+import * as piUtils from "@oh-my-pi/pi-utils";
+import { hashPath, normalizePathForComparison, pathExists, removeWithRetries, spillFileName } from "@oh-my-pi/pi-utils";
 import { mockSchedulerWaitWithClock } from "../helpers/mock-scheduler-clock";
 
 const TINY_PNG_BASE64 =
@@ -986,6 +987,375 @@ process.stdout.write(JSON.stringify(await github.run(process.cwd(), ["--version"
 		} finally {
 			await removeWithRetries(repoRoot);
 		}
+	});
+
+	// Hook scripts are POSIX sh, like the other hook suites.
+	describe.skipIf(process.platform === "win32")("pr_checkout post-checkout hook", () => {
+		let fixture: PrCheckoutFixture;
+		let hookLog: string;
+		beforeEach(async () => {
+			fixture = await createPrFixture();
+			hookLog = path.join(fixture.baseDir, "hook.log");
+		});
+		afterEach(async () => {
+			vi.restoreAllMocks();
+			await fixture.cleanup();
+		});
+
+		async function writeHook(file: string, body: string): Promise<void> {
+			await fs.mkdir(path.dirname(file), { recursive: true });
+			await fs.writeFile(file, `#!/bin/sh\n${body}\n`, { mode: 0o755 });
+		}
+
+		/** The hook the repository's own `.git/hooks` holds, which `git worktree add` would run. */
+		const installGitDirHook = (body: string) =>
+			writeHook(path.join(fixture.repoRoot, ".git", "hooks", "post-checkout"), body);
+
+		/** `gh pr view` metadata of a pull request, from the same repository unless `isCrossRepository`. */
+		const prView = (number: number, isCrossRepository = false) => ({
+			number,
+			title: `PR ${number}`,
+			url: `https://github.com/owner/repo/pull/${number}`,
+			baseRefName: "main",
+			headRefName: fixture.headRefName,
+			headRefOid: fixture.headRefOid,
+			isCrossRepository,
+			maintainerCanModify: true,
+		});
+
+		/** Checks out same-repo PR `number`; the setting `github.prCheckoutHooks` is on unless `hooks` is false. */
+		function checkout(number: number, hooks = true) {
+			vi.spyOn(github, "json").mockResolvedValueOnce(prView(number));
+			const settings = Settings.isolated({ "github.enabled": true, "github.prCheckoutHooks": hooks });
+			return new GithubTool(createSession(fixture.repoRoot, settings)).execute("pr-checkout", {
+				op: "pr_checkout",
+				pr: String(number),
+			});
+		}
+
+		function checkoutFork(number: number) {
+			vi.spyOn(github, "json")
+				.mockResolvedValueOnce({
+					...prView(number, true),
+					headRepository: { nameWithOwner: "contrib/repo" },
+					headRepositoryOwner: { login: "contrib" },
+				})
+				.mockResolvedValueOnce({ nameWithOwner: "contrib/repo", sshUrl: fixture.forkBare, url: fixture.forkBare });
+			const settings = Settings.isolated({ "github.enabled": true, "github.prCheckoutHooks": true });
+			return new GithubTool(createSession(fixture.repoRoot, settings)).execute("pr-checkout", {
+				op: "pr_checkout",
+				pr: String(number),
+			});
+		}
+
+		const worktreeOf = (result: { details?: GhToolDetails }) => result.details?.checkouts?.[0]?.worktreePath ?? "";
+
+		/** The file `pr_checkout` keeps in the worktree's git dir while its hook has not exited 0. */
+		const markerOf = async (result: { details?: GhToolDetails }) =>
+			path.join(runGit(worktreeOf(result), ["rev-parse", "--absolute-git-dir"]), "omp-post-checkout-owed");
+
+		const readHookLines = async (): Promise<string[]> =>
+			((await pathExists(hookLog)) ? await Bun.file(hookLog).text() : "").split("\n").filter(Boolean);
+
+		/** Makes writing the marker file fail with "disk full". */
+		function failMarkerWrite() {
+			const write = Bun.write.bind(Bun);
+			vi.spyOn(Bun, "write").mockImplementation(async (destination, data) => {
+				// Every write on the checkout path takes a string path and string content.
+				if (typeof destination !== "string" || typeof data !== "string") throw new Error("unexpected Bun.write");
+				if (destination.endsWith("omp-post-checkout-owed")) throw new Error("disk full");
+				return write(destination, data);
+			});
+		}
+
+		/** A PR branch that carries its own `.githooks/post-checkout`, pushed to origin. */
+		async function pushPrBranchWithHook(name: string): Promise<{ name: string; oid: string }> {
+			runGit(fixture.repoRoot, ["checkout", "-b", name, fixture.headRefName]);
+			await writeHook(
+				path.join(fixture.repoRoot, ".githooks", "post-checkout"),
+				`echo "pr-controlled" >> "${hookLog}"`,
+			);
+			runGit(fixture.repoRoot, ["add", ".githooks"]);
+			runGit(fixture.repoRoot, ["commit", "-m", "pr hook"]);
+			runGit(fixture.repoRoot, ["push", "origin", name]);
+			const oid = runGit(fixture.repoRoot, ["rev-parse", "HEAD"]);
+			runGit(fixture.repoRoot, ["checkout", "main"]);
+			return { name, oid };
+		}
+
+		it("runs no hook and writes no marker when github.prCheckoutHooks is off, even after turning it on", async () => {
+			await installGitDirHook(`echo ran >> "${hookLog}"`);
+			const first = await checkout(301, false);
+			expect(await readHookLines()).toEqual([]);
+			expect(await pathExists(await markerOf(first))).toBe(false);
+			expect(textOf(first)).not.toContain("Warning:");
+
+			// A worktree made while the setting was off owes nothing once it is on.
+			const second = await checkout(301);
+			expect(await readHookLines()).toEqual([]);
+			expect(textOf(second)).not.toContain("Warning:");
+		}, 30_000);
+
+		it("runs the hook once with git worktree add's arguments and removes the marker when it exits 0", async () => {
+			await installGitDirHook(`echo "$(pwd -P)|$1|$2|$3" >> "${hookLog}"`);
+			const first = await checkout(302);
+			const zeros = "0".repeat(fixture.headRefOid.length);
+			expect(await readHookLines()).toEqual([`${worktreeOf(first)}|${zeros}|${fixture.headRefOid}|1`]);
+			expect(textOf(first)).not.toContain("Warning:");
+			expect(await pathExists(await markerOf(first))).toBe(false);
+
+			const second = await checkout(302);
+			expect(second.details?.checkouts?.[0]?.reused).toBe(true);
+			expect(await readHookLines()).toHaveLength(1);
+			expect(textOf(second)).not.toContain("Warning:");
+		}, 30_000);
+
+		it("runs a hook found through an absolute core.hooksPath outside the worktree", async () => {
+			const hooksDir = path.join(fixture.baseDir, "shared-hooks");
+			await writeHook(path.join(hooksDir, "post-checkout"), `echo shared >> "${hookLog}"`);
+			runGit(fixture.repoRoot, ["config", "core.hooksPath", hooksDir]);
+			await checkout(303);
+
+			expect(await readHookLines()).toEqual(["shared"]);
+		}, 30_000);
+
+		it("runs nothing and says nothing for a worktree without a marker", async () => {
+			const first = await checkout(304, false);
+			await installGitDirHook(`echo ran >> "${hookLog}"`);
+			expect(await pathExists(await markerOf(first))).toBe(false);
+			const second = await checkout(304);
+			expect(await readHookLines()).toEqual([]);
+			expect(textOf(second)).not.toContain("Warning:");
+		}, 30_000);
+
+		it("keeps the marker of a failing hook, warns, and runs the hook again on each pr_checkout until it exits 0", async () => {
+			await installGitDirHook(`echo run >> "${hookLog}"\necho "first line" >&2\necho "boom: nope" >&2\nexit 7`);
+			const retry = "Warning: post-checkout hook failed (will retry on next pr_checkout): exited with 7: boom: nope";
+			const first = await checkout(305);
+			expect(textOf(first)).toContain(retry);
+			expect(await pathExists(await markerOf(first))).toBe(true);
+
+			const second = await checkout(305);
+			expect(second.details?.checkouts?.[0]?.reused).toBe(true);
+			expect(textOf(second)).toContain(retry);
+			expect(await readHookLines()).toEqual(["run", "run"]);
+
+			await installGitDirHook(`echo fixed >> "${hookLog}"`);
+			const third = await checkout(305);
+			expect(textOf(third)).not.toContain("Warning:");
+			expect(await readHookLines()).toEqual(["run", "run", "fixed"]);
+			expect(await pathExists(await markerOf(third))).toBe(false);
+		}, 30_000);
+
+		it("removes the marker and says nothing when there is no hook", async () => {
+			const first = await checkout(306);
+			expect(textOf(first)).not.toContain("Warning:");
+			expect(await pathExists(await markerOf(first))).toBe(false);
+		}, 30_000);
+
+		it("skips the hook for a pull request from a fork, warns once and removes the marker", async () => {
+			await installGitDirHook(`echo fork >> "${hookLog}"`);
+			const first = await checkoutFork(307);
+			expect(await readHookLines()).toEqual([]);
+			expect(textOf(first)).toContain("Warning: post-checkout hook skipped: the PR comes from a fork");
+			expect(await pathExists(await markerOf(first))).toBe(false);
+
+			const second = await checkoutFork(307);
+			expect(textOf(second)).not.toContain("Warning:");
+		}, 30_000);
+
+		it.each([
+			{
+				name: "core.hooksPath is relative",
+				pr: 308,
+				setup: async () => runGit(fixture.repoRoot, ["config", "core.hooksPath", ".githooks"]),
+			},
+			{
+				name: "an absolute core.hooksPath lies inside the worktree",
+				pr: 309,
+				setup: async (pr: number) => {
+					// The worktree does not exist yet, and its directory must stay free for git to create it.
+					await fs.mkdir(fixture.worktreesDir, { recursive: true });
+					const primaryRoot = vcs.requireGit(fixture.repoRoot).primaryRoot() ?? fixture.repoRoot;
+					const worktree = path.join(await fs.realpath(fixture.worktreesDir), `${pr}-${hashPath(primaryRoot)}`);
+					runGit(fixture.repoRoot, ["config", "core.hooksPath", path.join(worktree, ".githooks")]);
+				},
+			},
+		])(
+			"skips the hook, warns once and removes the marker when $name, so the PR's own hook would run",
+			async ({ pr, setup }) => {
+				const branch = await pushPrBranchWithHook("feature/with-hook");
+				await setup(pr);
+				vi.spyOn(github, "json").mockResolvedValueOnce({
+					...prView(pr),
+					headRefName: branch.name,
+					headRefOid: branch.oid,
+				});
+				const settings = Settings.isolated({ "github.enabled": true, "github.prCheckoutHooks": true });
+				const first = await new GithubTool(createSession(fixture.repoRoot, settings)).execute("pr-checkout", {
+					op: "pr_checkout",
+					pr: String(pr),
+				});
+
+				// The PR's hook is really on disk in the worktree, and git would have run it.
+				expect(await pathExists(path.join(worktreeOf(first), ".githooks", "post-checkout"))).toBe(true);
+				expect(await readHookLines()).toEqual([]);
+				expect(textOf(first)).toContain(
+					"Warning: post-checkout hook skipped: core.hooksPath is relative or inside the worktree",
+				);
+				expect(await pathExists(await markerOf(first))).toBe(false);
+			},
+			30_000,
+		);
+
+		it("warns once about a core.hooksPath inside the worktree and runs nothing on the next pr_checkout", async () => {
+			runGit(fixture.repoRoot, ["config", "core.hooksPath", ".githooks"]);
+			const first = await checkout(316);
+			expect(textOf(first)).toContain("Warning: post-checkout hook skipped: core.hooksPath is relative");
+
+			const second = await checkout(316);
+			expect(second.details?.checkouts?.[0]?.reused).toBe(true);
+			expect(textOf(second)).not.toContain("Warning:");
+			expect(await readHookLines()).toEqual([]);
+		}, 30_000);
+
+		it("lets the run of a hook that sets a relative core.hooksPath proceed and skips the retry", async () => {
+			await installGitDirHook(`echo run >> "${hookLog}"\ngit config core.hooksPath .githooks\nexit 3`);
+			const first = await checkout(310);
+			expect(textOf(first)).toContain("post-checkout hook failed (will retry on next pr_checkout): exited with 3");
+			expect(await readHookLines()).toEqual(["run"]);
+
+			const second = await checkout(310);
+			expect(textOf(second)).toContain("post-checkout hook skipped: core.hooksPath is relative or inside");
+			expect(await readHookLines()).toEqual(["run"]);
+			expect(await pathExists(await markerOf(second))).toBe(false);
+		}, 30_000);
+
+		it("warns and still runs the hook when the marker cannot be written", async () => {
+			await installGitDirHook(`echo ran >> "${hookLog}"`);
+			failMarkerWrite();
+			const result = await checkout(311);
+			expect(await readHookLines()).toEqual(["ran"]);
+			expect(textOf(result)).toContain("Warning: post-checkout hook state could not be recorded: disk full");
+		}, 30_000);
+
+		it("promises no retry when the marker cannot be written and the hook fails", async () => {
+			await installGitDirHook(`echo run >> "${hookLog}"\nexit 4`);
+			failMarkerWrite();
+			const result = await checkout(315);
+			expect(textOf(result)).toContain("Warning: post-checkout hook failed: exited with 4");
+			expect(textOf(result)).not.toContain("will retry");
+			expect(await pathExists(await markerOf(result))).toBe(false);
+		}, 30_000);
+
+		it("queues two checkouts of the same PR on the repo lock, so a failing hook runs twice and never at once", async () => {
+			await installGitDirHook(`echo start >> "${hookLog}"\nsleep 0.2\necho end >> "${hookLog}"\nexit 1`);
+			const results = await Promise.all([checkout(312), checkout(312)]);
+			expect(await readHookLines()).toEqual(["start", "end", "start", "end"]);
+			expect(results.map(result => result.details?.checkouts?.[0]?.reused)).toEqual([false, true]);
+		}, 30_000);
+
+		it("keeps an owed marker while the setting is off, then runs the hook once when it is back on", async () => {
+			await installGitDirHook(`echo ran >> "${hookLog}"`);
+			const which = vi.spyOn(piUtils, "$which").mockReturnValue(null);
+			const first = await checkout(314);
+			which.mockRestore();
+			expect(await pathExists(await markerOf(first))).toBe(true);
+
+			const off = await checkout(314, false);
+			expect(await readHookLines()).toEqual([]);
+			expect(textOf(off)).not.toContain("Warning:");
+			expect(await pathExists(await markerOf(off))).toBe(true);
+
+			const on = await checkout(314);
+			expect(await readHookLines()).toEqual(["ran"]);
+			expect(textOf(on)).not.toContain("Warning:");
+			expect(await pathExists(await markerOf(on))).toBe(false);
+		}, 30_000);
+
+		it("records the marker and starts no hook when the call is aborted while the worktree add runs, so the next call runs it", async () => {
+			const controller = new AbortController();
+			const repo: VcsGitRepo = Object.getPrototypeOf(vcs.requireGit(fixture.repoRoot));
+			const worktreeAdd = repo.worktreeAdd;
+			vi.spyOn(repo, "worktreeAdd").mockImplementation(function (
+				this: VcsGitRepo,
+				...args: Parameters<VcsGitRepo["worktreeAdd"]>
+			) {
+				controller.abort();
+				return worktreeAdd.apply(this, args);
+			});
+			vi.spyOn(github, "json").mockResolvedValueOnce(prView(317));
+			const settings = Settings.isolated({ "github.enabled": true, "github.prCheckoutHooks": true });
+			const aborted = new GithubTool(createSession(fixture.repoRoot, settings)).execute(
+				"pr-checkout",
+				{ op: "pr_checkout", pr: "317" },
+				controller.signal,
+			);
+			await expect(aborted).rejects.toThrow();
+			// The call returned at once; its work finishes under the repo lock. A hook that exists only
+			// after that work is done runs on the next call alone if the first one left its marker.
+			await withRepoLock(fixture.repoRoot, async () => {});
+			vi.restoreAllMocks();
+			await installGitDirHook(`echo ran >> "${hookLog}"`);
+			expect(await readHookLines()).toEqual([]);
+
+			const second = await checkout(317);
+			expect(second.details?.checkouts?.[0]?.reused).toBe(true);
+			expect(await readHookLines()).toEqual(["ran"]);
+			expect(await pathExists(await markerOf(second))).toBe(false);
+		}, 30_000);
+
+		it("adds no worktree when the call is aborted before the worktree add starts", async () => {
+			const controller = new AbortController();
+			const mkdir = fs.mkdir;
+			// `ensureCheckoutWorktree` creates the worktrees directory right before the native add starts.
+			vi.spyOn(fs, "mkdir").mockImplementation(async (directory, options): Promise<undefined> => {
+				if (String(directory) === fixture.worktreesDir) controller.abort();
+				await mkdir(directory, options);
+				return undefined;
+			});
+			vi.spyOn(github, "json").mockResolvedValueOnce(prView(318));
+			const settings = Settings.isolated({ "github.enabled": true, "github.prCheckoutHooks": true });
+			const aborted = new GithubTool(createSession(fixture.repoRoot, settings)).execute(
+				"pr-checkout",
+				{ op: "pr_checkout", pr: "318" },
+				controller.signal,
+			);
+			await expect(aborted).rejects.toThrow();
+			await withRepoLock(fixture.repoRoot, async () => {});
+			vi.restoreAllMocks();
+
+			const entries = await fs.readdir(fixture.worktreesDir).catch(() => []);
+			expect(entries).toEqual([]);
+			const listed = runGit(fixture.repoRoot, ["worktree", "list", "--porcelain"]).split("\n");
+			expect(listed.filter(line => line.startsWith("worktree "))).toHaveLength(1);
+		}, 30_000);
+
+		it("warns, keeps the marker and runs nothing when git cannot locate the hooks directory", async () => {
+			await installGitDirHook(`echo ran >> "${hookLog}"`);
+			const exec = piUtils.ptree.exec;
+			vi.spyOn(piUtils.ptree, "exec").mockImplementation(async (command, options) => {
+				if (Array.isArray(command) && command.join(" ") === "git rev-parse --git-path hooks") {
+					return { stdout: "", stderr: "fatal", exitCode: 128, ok: false };
+				}
+				return exec(command, options);
+			});
+			const result = await checkout(319);
+			expect(textOf(result)).toContain(
+				"Warning: post-checkout hook not run (will retry on next pr_checkout): git could not resolve the hooks path",
+			);
+			expect(await readHookLines()).toEqual([]);
+			expect(await pathExists(await markerOf(result))).toBe(true);
+		}, 30_000);
+
+		it("runs nothing and keeps the marker when there is no git executable", async () => {
+			await installGitDirHook(`echo ran >> "${hookLog}"`);
+			vi.spyOn(piUtils, "$which").mockReturnValue(null);
+			const result = await checkout(313);
+			expect(await readHookLines()).toEqual([]);
+			expect(textOf(result)).not.toContain("Warning:");
+			expect(await pathExists(await markerOf(result))).toBe(true);
+		}, 30_000);
 	});
 
 	describe("pr_checkout arrays and pr_push metadata", () => {
