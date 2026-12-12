@@ -394,7 +394,7 @@ describe("agent bridging across subagent workers", () => {
 
 		const releasing = lifecycle.release("Owned");
 		// The session's dispose answered and its holds are gone; main now awaits the release hook.
-		await waitFor(() => probe.releasing());
+		await waitFor(async () => (await probe.held()) === 1);
 		expect(worker.load).toBe(1);
 
 		await probe.releaseTeardown();
@@ -402,34 +402,33 @@ describe("agent bridging across subagent workers", () => {
 		expect(worker.load).toBe(0);
 	});
 
-	it("stops holding the home worker when lifecycle teardown stops waiting for a dispose", async () => {
-		const { worker, probe } = await startWorker();
-		await probe.open("Stuck", {});
-		await probe.adopt("Stuck");
-		const lifecycle = AgentLifecycleManager.global();
-		await waitFor(() => lifecycle.has("Stuck"));
-		await probe.holdDispose("Stuck");
+	it.each([
+		{ held: "its dispose", holdRelease: false, before: undefined },
+		{ held: "its release hook", holdRelease: true, before: undefined },
+		{ held: "the dispose of a park started before teardown", holdRelease: false, before: "park" },
+		{ held: "the dispose of a release started before teardown", holdRelease: false, before: "release" },
+	] as const)(
+		"stops holding the home worker at lifecycle teardown's deadline while $held is held",
+		async ({ holdRelease, before }) => {
+			const { worker, probe } = await startWorker();
+			await probe.open("Stuck", {});
+			await probe.adopt("Stuck", { holdRelease });
+			const lifecycle = AgentLifecycleManager.global();
+			await waitFor(() => lifecycle.has("Stuck"));
+			if (!holdRelease) await probe.holdDispose("Stuck");
+			if (before === "park") void lifecycle.park("Stuck");
+			if (before === "release") void lifecycle.release("Stuck");
+			if (before) await waitFor(async () => (await probe.held()) === 1);
 
-		await lifecycle.dispose(Date.now() + 50);
+			await lifecycle.dispose(Date.now() + 50);
 
-		// The worker's dispose is still held: its answer may never come, so it no longer keeps the worker.
-		expect(worker.load).toBe(0);
-		await probe.releaseTeardown();
-	});
-
-	it("stops holding the home worker when lifecycle teardown stops waiting for a release hook", async () => {
-		const { worker, probe } = await startWorker();
-		await probe.open("Owned", {});
-		await probe.adopt("Owned", { holdRelease: true });
-		const lifecycle = AgentLifecycleManager.global();
-		await waitFor(() => lifecycle.has("Owned"));
-
-		await lifecycle.dispose(Date.now() + 50);
-		await waitFor(() => probe.releasing());
-
-		expect(worker.load).toBe(0);
-		await probe.releaseTeardown();
-	});
+			// The held call never answers before the deadline; past it, it no longer keeps the worker.
+			await waitFor(() => worker.load === 0, 2_000);
+			expect(await probe.held()).toBe(1);
+			expect(worker.alive).toBe(true);
+			await probe.releaseTeardown();
+		},
+	);
 
 	it("detaches refs and rejects in-flight commands when the worker dies", async () => {
 		const { worker, probe } = await startWorker();

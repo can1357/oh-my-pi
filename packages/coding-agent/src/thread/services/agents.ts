@@ -10,7 +10,8 @@
  * - exports a session bridge: the worker's publishers report sessions homed
  *   there (main keeps one `RemoteAgentSession` per open session, strongly,
  *   and retains the worker while any is open or a command main awaits on one
- *   is in flight), and the worker's peer handles
+ *   is in flight, until the agent lifecycle stops waiting at its teardown
+ *   deadline), and the worker's peer handles
  *   read and command sessions homed elsewhere through it.
  * - on worker death: adoptions carrying that worker's revivers are dropped
  *   (the next `ensureLive` cold-revives through the persisted factory), the
@@ -198,11 +199,11 @@ export class MainSessionBridge {
 		const onRelease = opts.onRelease;
 		const held =
 			onRelease && isRpcProxy(onRelease)
-				? { ...opts, onRelease: (wait?: AbortSignal) => holdingWorker(peer, () => onRelease(), wait) }
+				? { ...opts, onRelease: (wait?: AbortSignal) => holdingWorker(peer, () => onRelease(wait), wait) }
 				: opts;
 		const revive = held.revive;
 		if (!revive) return held;
-		const heldRevive: AgentReviver = expected => holdingWorker(peer, () => revive(expected));
+		const heldRevive: AgentReviver = (expected, wait) => holdingWorker(peer, () => revive(expected, wait), wait);
 		const entry = { lifecycle, id, revive: heldRevive };
 		this.#revivers.add(entry);
 		const revivers = this.#revivers;

@@ -221,9 +221,9 @@ export class SubagentWorker implements WorkerPeer {
 	}
 
 	/**
-	 * Hold the worker for a resident (an open session, a revive) or for a command main awaits on a
-	 * session homed here: keeps it and the process alive and its idle shutdown off, without counting
-	 * for placement. The release fn is idempotent.
+	 * Hold the worker for a resident (an open session, a revive) or for a call main awaits here (a
+	 * command to a session homed here, an agent's release hook): keeps it and the process alive and
+	 * its idle shutdown off, without counting for placement. The release fn is idempotent.
 	 */
 	retain(): () => void {
 		this.#holds++;

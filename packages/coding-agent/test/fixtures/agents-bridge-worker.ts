@@ -87,8 +87,8 @@ export interface AgentsProbe {
 	 * `holdRelease`, its release hook waits for {@link releaseTeardown}.
 	 */
 	adopt(id: string, options?: { holdRelease?: boolean }): Promise<void>;
-	/** Whether a held release hook started. */
-	releasing(): Promise<boolean>;
+	/** Held disposes and release hooks waiting for {@link releaseTeardown}. */
+	held(): Promise<number>;
 	/** Whether the local session of `key` was disposed. */
 	disposed(key: string): Promise<boolean>;
 	/** Hold the dispose of the local session of `id` before it closes its session file, after `closed` went out. */
@@ -125,7 +125,16 @@ let threadName = "";
 let gate = Promise.withResolvers<void>();
 let gateOpen = false;
 const teardownGate = Promise.withResolvers<void>();
-let releaseStarted = false;
+let heldTeardowns = 0;
+
+async function heldUntilReleased(): Promise<void> {
+	heldTeardowns++;
+	try {
+		await teardownGate.promise;
+	} finally {
+		heldTeardowns--;
+	}
+}
 
 async function makeSession(id: string, gated: boolean, options: AgentsProbeOpenOptions = {}): Promise<AgentSession> {
 	const model = getBundledModel("anthropic", "claude-sonnet-4-5");
@@ -284,22 +293,17 @@ const probe: AgentsProbe = {
 			{
 				idleTtlMs: 0,
 				revive: async () => makeSession(id, false),
-				onRelease: options?.holdRelease
-					? async () => {
-							releaseStarted = true;
-							await teardownGate.promise;
-						}
-					: undefined,
+				onRelease: options?.holdRelease ? heldUntilReleased : undefined,
 			},
 			ref,
 		);
 	},
-	releasing: async () => releaseStarted,
+	held: async () => heldTeardowns,
 	holdDispose: async id => {
 		const manager = local(id).sessionManager;
 		const close = manager.close.bind(manager);
 		manager.close = async () => {
-			await teardownGate.promise;
+			await heldUntilReleased();
 			await close();
 		};
 	},
