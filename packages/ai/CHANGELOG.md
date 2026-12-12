@@ -13,7 +13,7 @@
 
 ### Fixed
 
-- Fixed Z.ai Coding Plan sign-in failing with `Z.ai api key copy failed: 接口不存在` after Z.ai retired its key-copy endpoint; sign-in now uses Z.ai's short-lived project tokens, which renew automatically
+- Fixed Z.ai Coding Plan sign-in failing with `Z.ai api key copy failed: 接口不存在` after Z.ai retired its key-copy endpoint; sign-in now uses Z.ai's short-lived project tokens, which renew automatically ([#22712](https://github.com/can1357/oh-my-pi/pull/22712) by [@rico-vz](https://github.com/rico-vz))
 - Fixed the OpenAI-compatible Responses gateway ignoring `reasoning.summary` levels and `reasoning.effort: "none"`; requests that only set or hide the summary keep the model's default effort instead of forcing `medium`.
 - Fixed the OpenAI-compatible Responses gateway's `response.completed` output using different item IDs than the streamed `response.output_item.done` events.
 - Fixed OpenRouter side requests (composer predictions, idle recaps) missing the conversation's prompt cache: they now send the parent conversation's `session_id`, so sticky routing reaches the cache-warm provider ([#22582](https://github.com/can1357/oh-my-pi/pull/22582) by [@serverinspector](https://github.com/serverinspector)).
