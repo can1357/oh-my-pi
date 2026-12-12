@@ -87,6 +87,28 @@ export function providerRequiredScope(provider: string): string | undefined {
 }
 
 /**
+ * Whether `provider`'s refresh-holding OAuth rows take the account-first
+ * identity key (`account-first-identity #true`): account id (org-qualified
+ * when present) independent of email, so Personal, each org, and
+ * refresh-less legacy rows stay distinct logins.
+ */
+export function providerAccountFirstIdentity(provider: string): boolean {
+	return byId[provider]?.accountFirstIdentity === true;
+}
+
+/** Compiled sign-out capability flags for `provider` (`sign-out` attributes), when it declares a sign-out hook. */
+export function providerSignOutPolicy(
+	provider: string,
+): { requireRefreshToken: boolean; forbidBrokerRemoval: boolean } | undefined {
+	const signOut = byId[provider]?.signOut;
+	if (signOut === undefined) return undefined;
+	return {
+		requireRefreshToken: signOut.requireRefreshToken === true,
+		forbidBrokerRemoval: signOut.forbidBrokerRemoval === true,
+	};
+}
+
+/**
  * Whether `status` is an account-bound auth denial for `provider`: the
  * provider declares `auth-retry "account-bound"`, so a covered 401/403 must
  * never rotate to a sibling credential (which would silently switch the

@@ -457,3 +457,41 @@ it("propagates caller cancellation during profile enrichment instead of persisti
 		"Login cancelled",
 	);
 });
+
+it("keeps device tokens when profile enrichment finishes after the device-code deadline", async () => {
+	// Real-clock integration: the 1s minimum poll interval and the 2s code
+	// lifetime are platform timers fake time cannot drive (the device poll
+	// sleeps on real timers), so the profile leg uses a genuine delay that
+	// crosses the deadline by a wide margin. The token exchange succeeds at
+	// ~1s; profile returns at ~2.5s, past the 2s expiry. Enrichment must run
+	// under the caller's signal only — the expiry signal would abort it and
+	// discard the valid tokens as a timeout (the caller-abort case above
+	// still rejects).
+	const fetchImpl = (async (input: string | URL | Request, init?: RequestInit) => {
+		const url = String(input);
+		if (url === DEVICE_URL) {
+			return Response.json({
+				device_code: "device-1",
+				user_code: "WDJB-MJHT",
+				verification_uri: `${ISSUER}/device`,
+				expires_in: 2,
+				interval: 1,
+			});
+		}
+		if (url === TOKEN_URL) return Response.json(tokenResponse());
+		if (url === "https://ai-gateway.kilo.ai/api/v1/profile") {
+			await Bun.sleep(1_500);
+			if (init?.signal?.aborted) {
+				const abortError = new Error("The operation was aborted");
+				abortError.name = "AbortError";
+				throw abortError;
+			}
+			return Response.json(nestedProfile);
+		}
+		throw new Error(`Unexpected UTS request: ${url}`);
+	}) as unknown as typeof fetch;
+	const credential = asCredentials(await loginWith("kilo-device", { fetch: fetchImpl }));
+	expect(credential.access).toBe(inferenceAccess);
+	expect(credential.refresh).toBe("refresh-1");
+	expect(credential.email).toBe("profile@example.com");
+}, 15_000);

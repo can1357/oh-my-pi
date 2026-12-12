@@ -10,6 +10,7 @@ import { REMOTE_REFRESH_SENTINEL } from "../../auth/types";
 import * as AIError from "../../error";
 import type { FetchImpl } from "../../types";
 import { getRetryAfterMsFromHeaders } from "../../utils/retry-after";
+import { decodeJwtPayload } from "../engine/common";
 import { OAuthCallbackFlow } from "./callback-server";
 import { pollOAuthDeviceCodeFlow } from "./device-code";
 import { generatePKCE } from "./pkce";
@@ -107,25 +108,18 @@ interface KiloClaims {
 }
 
 export function decodeKiloClaims(accessToken: string): KiloClaims | undefined {
-	const parts = accessToken.split(".");
-	if (parts.length !== 3) return undefined;
-	try {
-		// Identity hints from the TLS token response only: parse the payload
-		// as unknown and validate it; this is not JWT signature verification.
-		const raw: unknown = JSON.parse(
-			new TextDecoder("utf-8").decode(Uint8Array.fromBase64(parts[1], { alphabet: "base64url" })),
-		);
-		const payload = kiloClaimsSchema(raw);
-		if (payload instanceof type.errors || payload.sub.length === 0) return undefined;
-		return {
-			sub: payload.sub,
-			org: payload.org !== undefined && payload.org.length > 0 ? payload.org : undefined,
-			email: payload.email !== undefined && payload.email.length > 0 ? payload.email : undefined,
-			expSeconds: payload.exp,
-		};
-	} catch {
-		return undefined;
-	}
+	// Identity hints from the TLS token response only: decode without
+	// verification and validate the payload shape; never trust it beyond that.
+	const raw = decodeJwtPayload(accessToken);
+	if (raw === null) return undefined;
+	const payload = kiloClaimsSchema(raw);
+	if (payload instanceof type.errors || payload.sub.length === 0) return undefined;
+	return {
+		sub: payload.sub,
+		org: payload.org !== undefined && payload.org.length > 0 ? payload.org : undefined,
+		email: payload.email !== undefined && payload.email.length > 0 ? payload.email : undefined,
+		expSeconds: payload.exp,
+	};
 }
 
 async function readJson(response: Response): Promise<unknown> {
@@ -449,11 +443,15 @@ export async function loginKiloDevice(callbacks: OAuthController): Promise<OAuth
 			}
 			if (response.ok) {
 				const body = await readJson(response);
+				// The token exchange already succeeded: profile enrichment runs
+				// under the caller's signal only, never the device-code expiry
+				// signal, so a slow `/profile` near the deadline cannot abort
+				// and discard valid tokens. Caller cancellation still applies.
 				return {
 					status: "complete" as const,
 					value: await credentialsFromTokenResponse(body, fetchImpl, {
 						enrichProfile: true,
-						signal,
+						signal: callbacks.signal,
 					}),
 				};
 			}

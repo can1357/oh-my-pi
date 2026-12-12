@@ -625,6 +625,13 @@ export interface CompiledAuthProvider {
 	/** Qualify credential and usage-report identity by org when an email may have multiple subscriptions. */
 	orgScopedIdentity?: boolean;
 	/**
+	 * Identity keys lead with the account id (`account:<sub>`, org-qualified
+	 * when present) independent of email, for refresh-holding OAuth rows
+	 * (`account-first-identity #true`). Refresh-less legacy rows fall through
+	 * to the ordinary identity rules so they stay separate logins.
+	 */
+	accountFirstIdentity?: boolean;
+	/**
 	 * Auth-retry policy for this provider's account-bound denials
 	 * (`auth-retry "account-bound"`): a covered 401/403 never rotates to a
 	 * sibling credential, which would silently switch the account/org the
@@ -690,8 +697,13 @@ export interface CompiledAuthProvider {
 	 * nor refreshes them.
 	 */
 	deviceBound?: boolean;
-	/** Revokes the grant at the provider. A `label` opts into separate local sign-out and disconnect actions. */
-	signOut?: { hook: string; label?: string };
+	/**
+	 * Revokes the grant at the provider. A `label` opts into separate local sign-out and disconnect actions.
+	 * `requireRefreshToken` (`require-refresh-token=#true`) gates Disconnect on a
+	 * locally held refresh token; `forbidBrokerRemoval` (`forbid-broker-removal=#true`)
+	 * hides broker/lent sentinel rows and rejects their direct removal.
+	 */
+	signOut?: { hook: string; label?: string; requireRefreshToken?: boolean; forbidBrokerRemoval?: boolean };
 	apiKeyFormat: "bearer" | "structured";
 	expiry?: "jwt-or-never";
 	/** `api-key`: an OAuth login persists only `credentials.access` as a plain API key. */

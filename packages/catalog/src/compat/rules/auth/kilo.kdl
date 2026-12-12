@@ -1,10 +1,11 @@
 auth "kilo" {
 	name "Kilo Gateway"
 	org-scoped-identity #true
+	account-first-identity #true
 	auth-retry "account-bound"
 	login "custom" hook="kilo"
 	refresh hook="kilo"
-	sign-out hook="kilo" label="Disconnect Kilo Gateway"
+	sign-out hook="kilo" label="Disconnect Kilo Gateway" require-refresh-token=#true forbid-broker-removal=#true
 	manage-url "https://uts.kiloapps.io/signin/apps"
 	api-key-format "bearer"
 }

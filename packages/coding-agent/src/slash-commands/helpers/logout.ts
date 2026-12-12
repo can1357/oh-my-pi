@@ -1,5 +1,10 @@
 import { getOAuthCredentialProvider } from "@oh-my-pi/pi-ai/oauth";
-import { authPolicyFor, providerAccessOff } from "@oh-my-pi/pi-catalog/compat/auth";
+import {
+	authPolicyFor,
+	providerAccessOff,
+	providerAccountFirstIdentity,
+	providerSignOutPolicy,
+} from "@oh-my-pi/pi-catalog/compat/auth";
 import { connectedProviderName } from "../../modes/view-model/chrome/format";
 import type { AgentSession } from "../../session/agent-session";
 import {
@@ -22,7 +27,7 @@ function nonEmpty(value: string | undefined): string | undefined {
 	return trimmed && trimmed.length > 0 ? trimmed : undefined;
 }
 
-function oauthLabel(row: StoredAuthCredential, kilo = false): string {
+function oauthLabel(row: StoredAuthCredential, accountFirst = false): string {
 	const credential = row.credential;
 	if (credential.type !== "oauth") return `API key #${row.id}`;
 	const base =
@@ -36,11 +41,12 @@ function oauthLabel(row: StoredAuthCredential, kilo = false): string {
 	const orgName = nonEmpty(credential.orgName);
 	const orgId = nonEmpty(credential.orgId);
 	const org = orgName ?? orgId;
-	if (kilo) {
-		// UTS Kilo logins are bound per account+org. Label Personal explicitly,
-		// orgs as `Organization: <name> [<orgId>]` (ID alone when unnamed), and
-		// refresh-less legacy rows as legacy — so Personal and an org actually
-		// named "Personal" never collide, and duplicate org names stay distinct.
+	if (accountFirst) {
+		// Account-first providers bound each login per account+org. Label
+		// Personal explicitly, orgs as `Organization: <name> [<orgId>]` (ID
+		// alone when unnamed), and refresh-less legacy rows as legacy — so
+		// Personal and an org actually named "Personal" never collide, and
+		// duplicate org names stay distinct.
 		if (credential.refresh.length === 0) return `${base} (legacy)`;
 		if (orgId !== undefined) {
 			return orgName !== undefined
@@ -122,24 +128,35 @@ export function toLogoutAccounts(
 						? { manage: { label: policy.manageLabel ?? "Manage access", url: policy.manageUrl } }
 						: {}),
 				};
-	const kilo = provider === "kilo" || loginProvider === "kilo" || loginProvider === "kilo-device";
+	// Compiled KDL sign-out policy (`sign-out` attributes), resolved for the
+	// login provider and falling back to the stored provider alias.
+	const signOutPolicy = providerSignOutPolicy(loginProvider) ?? providerSignOutPolicy(provider);
+	const accountFirst = providerAccountFirstIdentity(loginProvider) || providerAccountFirstIdentity(provider);
 	return credentials
 		.flatMap(row => {
 			const credential = row.credential;
-			// Broker/lent Kilo rows hold no grant this client can revoke and
-			// must never appear as actionable: removing one would disable the
-			// shared broker credential for every client. Direct/stale logout
-			// by id is rejected in `logoutCredential` with the manage URL.
-			if (kilo && credential.type === "oauth" && credential.refresh === REMOTE_REFRESH_SENTINEL) return [];
-			const legacyKilo = kilo && credential.type === "oauth" && credential.refresh.length === 0;
-			// Only a real local UTS grant (a refresh token this client holds)
-			// may offer Disconnect; a refresh-less legacy row gets the plain
-			// local Sign out and never calls `/revoke`.
+			// Broker/lent sentinel rows hold no grant this client can revoke
+			// and must never appear as actionable: removing one would disable
+			// the shared broker credential for every client. Direct/stale
+			// logout by id is rejected in `logoutCredential` with the manage URL.
+			if (
+				signOutPolicy?.forbidBrokerRemoval === true &&
+				credential.type === "oauth" &&
+				credential.refresh === REMOTE_REFRESH_SENTINEL
+			)
+				return [];
+			const legacyWithoutRefresh =
+				signOutPolicy?.requireRefreshToken === true &&
+				credential.type === "oauth" &&
+				credential.refresh.length === 0;
+			// Only a real locally held grant (a refresh token this client
+			// holds) may offer Disconnect; a refresh-less legacy row gets the
+			// plain local Sign out and never calls the revoke endpoint.
 			const oauthCred = credential.type === "oauth" ? credential : undefined;
 			const rowConnection: LogoutAccount["connection"] =
-				oauthCred !== undefined && connection !== undefined && !legacyKilo ? connection : undefined;
+				oauthCred !== undefined && connection !== undefined && !legacyWithoutRefresh ? connection : undefined;
 			const linked = rowConnection !== undefined && oauthCred !== undefined;
-			const label = kilo
+			const label = accountFirst
 				? oauthLabel(row, true)
 				: linked
 					? (nonEmpty(oauthCred.email) ?? "Account")
@@ -208,22 +225,27 @@ export async function logoutCredential(
 	// Reload so an id stored by another process is found, not reported missing.
 	await authStorage.credentials.reload();
 	const row = authStorage.credentials.list(provider).find(entry => entry.id === credentialId);
-	const kiloRow = loginProvider === "kilo" || loginProvider === "kilo-device" || provider === "kilo";
-	// Broker/lent Kilo rows are never removed from here: `removeById` would
-	// forward a broker-wide disable. Reject before either removal call and
-	// point at the UTS manage page.
-	if (kiloRow && row?.credential.type === "oauth" && row.credential.refresh === REMOTE_REFRESH_SENTINEL) {
-		const manageUrl = authPolicyFor(loginProvider)?.manageUrl ?? authPolicyFor(provider)?.manageUrl;
+	const signOutPolicy = providerSignOutPolicy(loginProvider) ?? providerSignOutPolicy(provider);
+	// Broker/lent sentinel rows are never removed from here: `removeById`
+	// would forward a broker-wide disable. Reject before either removal call
+	// and point at the manage page.
+	if (
+		signOutPolicy?.forbidBrokerRemoval === true &&
+		row?.credential.type === "oauth" &&
+		row.credential.refresh === REMOTE_REFRESH_SENTINEL
+	) {
+		const policy = authPolicyFor(loginProvider) ?? authPolicyFor(provider);
 		return {
 			removed: false,
-			signOutError: `Kilo grant is stored on the auth broker, so this client cannot sign it out. Manage or revoke access at ${manageUrl}.`,
+			signOutError: `${policy?.name ?? provider} grant is stored on the auth broker, so this client cannot sign it out. Manage or revoke access at ${policy?.manageUrl}.`,
 		};
 	}
-	// A refresh-less legacy Kilo row holds no UTS grant: remove it locally
-	// only, never through `/revoke`.
-	const legacyKilo = kiloRow && row?.credential.type === "oauth" && row.credential.refresh.length === 0;
+	// A refresh-less legacy row holds no grant to revoke: remove it locally
+	// only, never through the revoke endpoint.
+	const legacyWithoutRefresh =
+		signOutPolicy?.requireRefreshToken === true && row?.credential.type === "oauth" && row.credential.refresh.length === 0;
 	const { removed, signOutError } =
-		action === "sign-out-local" || legacyKilo
+		action === "sign-out-local" || legacyWithoutRefresh
 			? { removed: await authStorage.credentials.removeById(provider, credentialId), signOutError: undefined }
 			: await authStorage.oauth.signOut(provider, credentialId);
 	if (!removed) return { removed: false };

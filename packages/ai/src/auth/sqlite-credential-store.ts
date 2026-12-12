@@ -7,7 +7,7 @@
 import type { Database, Statement } from "bun:sqlite";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import { authPolicyFor } from "@oh-my-pi/pi-catalog/compat/auth";
+import { authPolicyFor, providerAccountFirstIdentity } from "@oh-my-pi/pi-catalog/compat/auth";
 import { parseAlibabaTokenPlanCredential } from "@oh-my-pi/pi-catalog/wire/alibaba-token-plan";
 import { parseCloudflareCredential } from "@oh-my-pi/pi-catalog/wire/cloudflare";
 import { parseOtariCredential } from "@oh-my-pi/pi-catalog/wire/otari";
@@ -293,14 +293,15 @@ function resolveProviderCredentialIdentityKey(orgScoped: boolean, identifiers: s
  * an OAuth credential without any account, email, project, or org identity.
  */
 /**
- * Stable identity key for a UTS Kilo login: the JWT `sub` (and `org` when an
- * organization login was chosen), independent of email. Broker-redacted rows
- * (`refresh: "__remote__"`) take the same key as the broker host's row with
- * the real grant, so only refresh-less legacy rows (`refresh: ""`, no UTS
- * grant) fall through to the legacy identity and stay separate.
+ * Stable identity key for an account-first provider (`account-first-identity`
+ * in KDL): the JWT `sub` (and `org` when an organization login was chosen),
+ * independent of email. Broker-redacted rows (`refresh: "__remote__"`) take
+ * the same key as the broker host's row with the real grant, so only
+ * refresh-less legacy rows (`refresh: ""`, no grant) fall through to the
+ * legacy identity and stay separate.
  */
-function utsKiloIdentityKey(provider: string, credential: AuthCredential): string | null {
-	if (provider !== "kilo" || credential.type !== "oauth") return null;
+function accountFirstIdentityKey(provider: string, credential: AuthCredential): string | null {
+	if (!providerAccountFirstIdentity(provider) || credential.type !== "oauth") return null;
 	if (!credential.refresh) return null;
 	const sub = normalizeStoredAccountId(credential.accountId);
 	if (!sub) return null;
@@ -310,8 +311,8 @@ function utsKiloIdentityKey(provider: string, credential: AuthCredential): strin
 
 export function resolveCredentialIdentityKey(provider: string, credential: AuthCredential): string | null {
 	if (credential.type === "api_key") return null;
-	const utsKey = utsKiloIdentityKey(provider, credential);
-	if (utsKey !== null) return utsKey;
+	const accountFirstKey = accountFirstIdentityKey(provider, credential);
+	if (accountFirstKey !== null) return accountFirstKey;
 	// Explicit fields precede token claims of the same kind. When the policy's
 	// preferred field is present no JWT claim can change the resulting key.
 	const orgScoped = authPolicyFor(provider)?.orgScopedIdentity === true;
@@ -366,9 +367,9 @@ export function matchesReplacementCredential(
 		}
 		return false;
 	}
-	const utsKey = utsKiloIdentityKey(provider, incoming);
-	if (utsKey !== null) {
-		return existingIdentityKey === utsKey || utsKiloIdentityKey(provider, existing) === utsKey;
+	const accountFirstKey = accountFirstIdentityKey(provider, incoming);
+	if (accountFirstKey !== null) {
+		return existingIdentityKey === accountFirstKey || accountFirstIdentityKey(provider, existing) === accountFirstKey;
 	}
 	const incomingIdentifiers = extractOAuthCredentialIdentifiers(incoming);
 	const incomingIdentityKey = resolveProviderCredentialIdentityKey(
