@@ -22,6 +22,7 @@ import type {
 import {
 	createOpenAIResponsesHistoryPayload,
 	normalizeSystemPrompts,
+	resolveCacheAffinitySessionId,
 	resolveCacheRetention,
 	sanitizeOpenAIResponsesAssistantHistoryItemsForReplay,
 } from "../utils";
@@ -797,7 +798,7 @@ const streamOpenAIResponsesOnce = (
 					// The family affinity key rides only an explicit prompt-cache
 					// identity; the sessionId-derived cache-id fallback never does.
 					promptCacheAffinityKey: options?.promptCacheKey ? promptCacheSessionId : undefined,
-					parentSessionId: options?.parentSessionId,
+					affinitySessionId: resolveCacheAffinitySessionId(options),
 				});
 			const premiumRequestsTotal = copilotPremiumRequests;
 			const providerSessionState = (attemptContext.providerSessionState ??= getOpenAIResponsesProviderSessionState(

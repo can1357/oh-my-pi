@@ -329,7 +329,7 @@ describe("openai-responses cache affinity", () => {
 		expect(body.prompt_cache_key).toBe(cacheKey);
 	});
 
-	it("matches a normalized parent key while sending the same session header as the main request", async () => {
+	it("routes a fork with a long parent id under the main request's session header and cache key", async () => {
 		const parentSessionId = "a".repeat(80);
 		const main = await capture({ sessionId: parentSessionId });
 		const side = await capture({ sessionId: "side", parentSessionId, promptCacheKey: parentSessionId });

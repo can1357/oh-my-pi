@@ -202,7 +202,7 @@ export interface OpenAIRequestSetupModel extends OpenAIModelIdentity, CatalogPol
 export interface OpenAICacheOptions {
 	cacheRetention?: CacheRetention;
 	sessionId?: string;
-	/** Conversation a side request branches from; OpenRouter's `session_id` routes by it. */
+	/** Conversation a side request branches from; routing follows it unless caching is off. */
 	parentSessionId?: string;
 	promptCacheKey?: string;
 }
@@ -221,8 +221,8 @@ export interface OpenAIRequestSetupOptions {
 	};
 	sessionId?: string;
 	promptCacheSessionId?: string;
-	/** Parent conversation for side-request routing (see `applyInferenceHeaders`). */
-	parentSessionId?: string;
+	/** Session routing headers carry (`resolveCacheAffinitySessionId`; see `applyInferenceHeaders`). */
+	affinitySessionId?: string;
 	/**
 	 * Explicit prompt-cache identity only, never the sessionId fallback:
 	 * callers set it from the already-resolved `promptCacheSessionId` when an
@@ -388,8 +388,8 @@ export function resolveOpenAIRequestSetup(
 		query = { "api-version": options.azureChatCompletions.apiVersion };
 	}
 
-	// A Responses fork can share an explicit cache key unrelated to either session id.
-	// Route by the parent while keeping the socket and continuation state on the fork.
+	// The conversation id stays authoritative for identity headers; routing
+	// headers carry the resolved affinity session (a side request's parent).
 	// On Go lanes opted into KDL `shared-prompt-cache`, `x-opencode-session`
 	// carries the explicit shared cache key instead (see
 	// resolveOpenCodeGoCacheAffinity).
@@ -399,12 +399,8 @@ export function resolveOpenAIRequestSetup(
 		providerType: model.providerType,
 		protocol: "openai",
 		sessionId,
-		affinitySessionId:
-			model.api === "openai-responses" && options.promptCacheSessionId !== undefined
-				? options.parentSessionId
-				: undefined,
+		affinitySessionId: options.affinitySessionId,
 		cacheAffinity: resolveOpenCodeGoCacheAffinity(model, options.promptCacheAffinityKey),
-		parentSessionId: options.parentSessionId,
 		compat: model.compat,
 	});
 	if (options.promptCacheSessionId && model.compat?.promptCacheSessionHeader) {
