@@ -35,6 +35,7 @@ import { formatCount } from "@oh-my-pi/pi-utils";
 import { PREVIEW_PENDING_NOTICE, queueResolveHandler } from "./resolve";
 import { ToolError } from "./tool-errors";
 import { toolResult } from "./tool-result";
+import { enforceWriteRootsAbsolute, writeRoots } from "./write-roots-guard";
 
 const astEditOpSchema = type({
 	pat: type("string").describe("ast pattern"),
@@ -360,6 +361,16 @@ export class AstEditTool implements AgentTool<typeof astEditSchema, AstEditToolD
 				const grammarMessage = grammarNote ? `\n${grammarNote}` : "";
 				return toolResult(baseDetails).text(`No replacements made${parseMessage}${grammarMessage}`).done();
 			}
+			// Per-file confinement: resolve every would-be-written file to its backing
+			// absolute (a `local://` result binds to its file) and refuse escapes —
+			// e.g. a symlinked directory under an inside scope pointing outside.
+			if (writeRoots(this.session) !== undefined) {
+				for (const relativePath of fileList) {
+					const backing = await resultSnapshotPath(relativePath, this.session.cwd, resolveContext);
+					if (backing === undefined) continue;
+					await enforceWriteRootsAbsolute(this.session, backing, { authored: relativePath });
+				}
+			}
 
 			const useHashLines = resolveFileDisplayMode(this.session).hashLines;
 			const hashContexts = new Map<string, { tag: string }>();
@@ -470,13 +481,54 @@ export class AstEditTool implements AgentTool<typeof astEditSchema, AstEditToolD
 								if (absolute !== undefined && before) journaled.push({ path: absolute, before });
 							}
 						}
-						const applyResult = await runAstEditOnce(multiTargets, resolvedSearchPath, globFilter, {
-							rewrites: normalizedRewrites,
-							dryRun: false,
-							maxFiles,
-							failOnParseError: false,
-							filesystem: new InternalUrlFilesystem({ context: applyContext, tier }).shellFilesystem(),
-						});
+						// Apply-time confinement, checked BEFORE the real write runs: the
+						// preview's file list is re-checked against the live setting, so a
+						// `tools.writeRoots` change between preview and apply cannot smuggle
+						// a write outside. A ToolError here keeps the preview pending.
+						if (writeRoots(this.session) !== undefined) {
+							for (const relativePath of fileList) {
+								const backing = await resultSnapshotPath(relativePath, this.session.cwd, applyContext);
+								if (backing === undefined) continue;
+								await enforceWriteRootsAbsolute(this.session, backing, { authored: relativePath });
+							}
+						}
+						// Constrain the apply run to the preview's verified file set: the
+						// dry run's scope would otherwise re-discover files added after the
+						// preview (or newly outside narrowed roots) and rewrite them
+						// unchecked. Each verified file re-runs as its own file target so
+						// the native layer never walks the original scope again; URL
+						// results keep their URL identity so handler-backed schemes route
+						// through the filesystem bridge exactly like the dry run did.
+						// Unconfined runs reuse the original scope. Skipping an entry the
+						// check above could not bind fails closed: the stale-preview
+						// comparison below reports the divergence instead of writing it.
+						const confined = writeRoots(this.session) !== undefined;
+						let applyTargets = multiTargets;
+						if (confined) {
+							const router = InternalUrlRouter.instance();
+							applyTargets = [];
+							for (const relativePath of fileList) {
+								if (router.canHandle(relativePath)) {
+									applyTargets.push({ basePath: relativePath, isDirectory: false });
+									continue;
+								}
+								const backing = await resultSnapshotPath(relativePath, this.session.cwd, applyContext);
+								if (backing === undefined) continue;
+								applyTargets.push({ basePath: backing, isDirectory: false });
+							}
+						}
+						const applyResult = await runAstEditOnce(
+							applyTargets,
+							resolvedSearchPath,
+							confined ? undefined : globFilter,
+							{
+								rewrites: normalizedRewrites,
+								dryRun: false,
+								maxFiles,
+								failOnParseError: false,
+								filesystem: new InternalUrlFilesystem({ context: applyContext, tier }).shellFilesystem(),
+							},
+						);
 						for (const { path: file, before } of journaled) {
 							const after = await readSnapshot(file);
 							if (!after || after.text === before.text) continue;

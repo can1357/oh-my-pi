@@ -65,6 +65,7 @@ import { formatPathRelativeToCwd, probeLiteralPathExists, resolveToCwd, specialF
 import { enforcePlanModeWrite, resolvePlanPath } from "./plan-mode-guard";
 import { decodeUtf8Text } from "./read-format";
 import { routeReadThroughBridge } from "./read-summary";
+import { enforceWriteRoots, enforceWriteRootsAbsolute } from "./write-roots-guard";
 import {
 	deleteRowByKey,
 	deleteRowByRowId,
@@ -667,6 +668,11 @@ export class WriteTool implements AgentTool<typeof writeSchema, WriteToolDetails
 					}
 					if (!touchesNoFiles) {
 						await enforcePlanModeWrite(this.session, path, { op: "update", signal });
+						// No roots check here: handler-owned writes bind no backing file
+						// (`resolveWriteTargetAbsolute` only resolves file-backed URLs and
+						// plain paths). The conflict handler enforces roots on its target
+						// file itself; file-backed schemes skip this branch and land in the
+						// file pipeline below with the double roots check.
 					}
 					emitWriteProgress(cleanBytes, path);
 					const handlerResult = await router.write(
@@ -701,6 +707,7 @@ export class WriteTool implements AgentTool<typeof writeSchema, WriteToolDetails
 			if (archive) {
 				const op = archive.exists ? "update" : "create";
 				await enforcePlanModeWrite(this.session, archive.archivePath, { op, signal });
+				await enforceWriteRootsAbsolute(this.session, archive.absolutePath, { authored: path, signal });
 				const displayPath = `${formatPathRelativeToCwd(archive.absolutePath, this.session.cwd)}:${archive.archiveSubPath}`;
 				emitWriteProgress(cleanBytes, displayPath, archive.absolutePath);
 				const result = await this.#writeArchiveEntry(
@@ -718,6 +725,7 @@ export class WriteTool implements AgentTool<typeof writeSchema, WriteToolDetails
 			const sqlite = await this.#resolveSqliteWritePath(path, signal);
 			if (sqlite) {
 				await enforcePlanModeWrite(this.session, sqlite.sqlitePath, { op: "update", signal });
+				await enforceWriteRootsAbsolute(this.session, sqlite.absolutePath, { authored: path, signal });
 				emitWriteProgress(cleanBytes, path, sqlite.absolutePath);
 				const result = await this.#writeSqliteRow(path, cleanContent, sqlite);
 				if (stripped) appendNoteToResult(result, STRIPPED_NOTE);
@@ -727,6 +735,11 @@ export class WriteTool implements AgentTool<typeof writeSchema, WriteToolDetails
 			await assertNotReadSelectorMisfire(path, cleanContent, this.session.cwd);
 			await enforcePlanModeWrite(this.session, path, { op: "create", signal });
 			const absolutePath = await resolvePlanPath(this.session, path, signal);
+			await enforceWriteRootsAbsolute(this.session, absolutePath, { authored: path, signal });
+			// The absolute path above is lexically normalized, but the filesystem
+			// resolves `..` after symlinks — check the authored form too, or a
+			// `link/../outside` write passes the check and lands outside it.
+			await enforceWriteRoots(this.session, [path], signal);
 			// A located URL write keeps its URL identity in progress, results, and the hashline header.
 			const displayPath = target ? path : formatPathRelativeToCwd(absolutePath, this.session.cwd);
 			const batchRequest = getLspBatchRequest(context?.toolCall);

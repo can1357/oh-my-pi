@@ -14,6 +14,10 @@
 - `/fast` and `/ultrafast` autocomplete now indicate when the current model has no matching speed tier
 - Switching models with `/switch` or Alt+P now applies immediately, even when the context exceeds the new model's window. Compaction runs before your next message, starting with spotlight → shake (even below the idle compaction threshold when the new model would compact anyway), and you can dismiss it from the composer. Cancelling compaction no longer cancels the switch.
 
+### Added
+
+- Added the opt-in `tools.writeRoots` setting confining `write`, `edit` (including rename/delete) and `ast_edit` to the listed folders (e.g. `["."]` for the session cwd). Empty (default) leaves writes unrestricted. Confinement is physical (symlinks resolved, dangling links refused) and enforced at tool execution in every approval mode (`yolo` included) and headless runs as a tool error, never a prompt; reads stay unrestricted ([#19011](https://github.com/can1357/oh-my-pi/issues/19011), [#19024](https://github.com/can1357/oh-my-pi/pull/19024) by [@yuzu-octopus](https://github.com/yuzu-octopus))
+
 ### Fixed
 
 - Launches with `--append-system-prompt`, which Tern passes to every omp it starts, show the first frame right away instead of ~300 ms later
