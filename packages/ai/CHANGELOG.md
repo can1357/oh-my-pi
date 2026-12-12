@@ -14,7 +14,7 @@
 
 ### Fixed
 
-- Fixed Codex discarding earlier reasoning when a tool's parameters change during a live GPT-6.3 Astra, GPT-6.2 Astra or GPT-6.2 Sol session.
+- Fixed Codex discarding earlier reasoning when a tool's parameters change during a live GPT-6.3 Astra, GPT-6.2 Astra or GPT-6.2 Sol session ([#22725](https://github.com/can1357/oh-my-pi/pull/22725) by [@will-bogusz](https://github.com/will-bogusz))
 - Fixed Kimi receiving a dot instead of available reasoning on tool calls after a model switch, and Responses repeating that reasoning in visible history.
 - Chat Completions and Ollama now show distinct native and inline thinking together, without repeating mirrored text or showing placeholders.
 - Fixed the OpenAI-compatible Responses gateway ignoring `reasoning.summary` levels and `reasoning.effort: "none"`; requests that only set or hide the summary keep the model's default effort instead of forcing `medium`.

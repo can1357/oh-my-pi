@@ -10,7 +10,7 @@
 
 ### Changed
 
-- Enabled mid-conversation tool updates for GPT-6.3 Astra, GPT-6.2 Astra and GPT-6.2 Sol on the official Codex endpoint.
+- Enabled mid-conversation tool updates for GPT-6.3 Astra, GPT-6.2 Astra and GPT-6.2 Sol on the official Codex endpoint ([#22725](https://github.com/can1357/oh-my-pi/pull/22725) by [@will-bogusz](https://github.com/will-bogusz))
 - Gemini 4 Hydrogen now draws snapcompact frames at 1568px on every provider, recovering recall it lost at 2048px ([#22549](https://github.com/can1357/oh-my-pi/pull/22549) by [@will-bogusz](https://github.com/will-bogusz))
 - Gemini 4 cache writes on the Gemini API (and Neon and Hydrogen on Vertex) are priced at 1.25x input from 2027-01-12; recorded usage costs still exclude this premium because Google reports no cache-write token count ([#22670](https://github.com/can1357/oh-my-pi/pull/22670) by [@zhaob1n](https://github.com/zhaob1n))
 
