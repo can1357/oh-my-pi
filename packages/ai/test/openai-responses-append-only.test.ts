@@ -150,6 +150,23 @@ const VIDEO_READ: Tool = {
 	native: { type: "video_read", execution: "client" },
 };
 
+/** A user turn with an attached video and its 1x1 contact-sheet preview. */
+function videoUser(text: string, timestamp: number): UserMessage {
+	const preview = {
+		type: "image",
+		data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+M8AAAMBAQDJ/pLvAAAAAElFTkSuQmCC",
+		mimeType: "image/png",
+	} as const;
+	const video = {
+		type: "video",
+		videoId: "vid_1",
+		sourcePath: "/tmp/clip.mp4",
+		mimeType: "video/mp4",
+		preview,
+	} as const;
+	return { role: "user", content: [{ type: "text", text }, video], timestamp };
+}
+
 /** GPT-6.3 Astra at `baseUrl`: it binds its prompt prefix and reads attached videos with `video_read`. */
 function astraModel(baseUrl: string, namesTools = true): Model<"openai-responses"> {
 	const model = buildModel({
@@ -744,5 +761,32 @@ for (const baseUrl of [OPENAI, GATEWAY]) {
 				).toEqual([]);
 			});
 		}
+
+		// A request that keeps no prefix from its start (MCP credentials in its extra body) sends the kept conversation's
+		// input as it was: a video that went as its preview, while the kept prefix lacks `video_read`, stays one.
+		test("extra-body MCP credentials keep the video preview of a kept prefix without video_read", async () => {
+			const { sent, records, run } = harness(astraModel(baseUrl), undefined, [tool(false), VIDEO_READ]);
+			const dropVideoRead = (payload: unknown) => {
+				const body = payload as Body;
+				return { ...body, tools: body.tools?.filter(declaration => declaration.type !== "video_read") };
+			};
+			const credentialed = { ...MCP_SERVER, authorization: "Bearer mcp-token" };
+			const firstUser = user(FIRST, 1);
+			const clip = videoUser("Check the attached clip.", 3);
+			const first = await run([firstUser], { onPayload: dropVideoRead });
+			const second = await run([firstUser, first, clip]);
+			await run([firstUser, first, clip, second, user(NEXT, 5)], { extraBody: { tools: [credentialed] } });
+			expect(
+				records.at(-1)?.tools?.filter(declaration => declaration.type === "video_read"),
+				"the kept tools' video_read",
+			).toEqual([]);
+			expect(JSON.stringify(sent[1]?.input), "the video request's preview").toContain('"input_image"');
+			for (const [index, body] of sent.entries()) {
+				expect(JSON.stringify(body.input), `request ${index + 1}'s video references`).not.toContain(
+					"input_video_reference",
+				);
+			}
+			expectAppendedInput(sent[1], sent[2]);
+		});
 	});
 }

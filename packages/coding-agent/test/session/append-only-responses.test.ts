@@ -2112,3 +2112,24 @@ astraRows(
 	},
 	expectVideoAsPreview,
 );
+
+// An epoch's first request whose tools hold no `video_read` (switched off here, or a failed reconcile on a model
+// switch) cannot declare it, and the kept prefix then lacks it: a video on that request goes as its preview too.
+astraRows(
+	"a video on the first request while video_read is off goes as its preview",
+	async ({ session, dir }) => {
+		await session.setActiveToolsByName(session.getActiveToolNames().filter(name => name !== "video_read"));
+		await promptWithVideo(session, dir, "Check the attached clip.");
+		await session.prompt("After the clip.");
+	},
+	requests => {
+		expect(requests, "requests").toHaveLength(2);
+		for (const [index, request] of requests.entries()) {
+			expect(videoReadDeclarations(request), `request ${index + 1}'s video_read declarations`).toEqual([]);
+			expect(videoReferences(request), `request ${index + 1}'s video references`).toEqual([]);
+			expect(carriesImage(request.input ?? []), `request ${index + 1} carries the preview`).toBe(true);
+		}
+		expectKeptTools(requests);
+		expectSequence(requests);
+	},
+);
