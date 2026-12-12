@@ -1523,12 +1523,9 @@ function repeatReadNotice(
 	}
 	entry.count++;
 	if (entry.count < REPEAT_READ_HINT_THRESHOLD) return;
-	const mime = result.details?.contentType;
-	if (mime?.startsWith("audio/") || mime?.startsWith("video/")) {
-		const next = mime.startsWith("audio/") ? "a different excerpt" : "a frame timestamp (e.g. :1s)";
-		return `[You have received this identical output ${entry.count} times. For '${path}', try ${next}, or read again after rendering a new version.]`;
-	}
-	const next = acceptsLineSelector(path) ? "use a narrower selector (path:A-B), or proceed" : "proceed";
+	const next = acceptsLineSelector(path, result.details?.contentType)
+		? "use a narrower selector (path:A-B), or proceed"
+		: "proceed";
 	return `[You have received this identical output ${entry.count} times. Re-reading '${path}' will not change it — ${next} with the edit.]`;
 }
 
@@ -1537,7 +1534,8 @@ function repeatReadNotice(
  * URLs and `lines` schemes do; selector-free schemes (`attachment://`),
  * opaque MCP resources and unregistered schemes would read the tail as part of the URL.
  */
-function acceptsLineSelector(path: string): boolean {
+function acceptsLineSelector(path: string, contentType: string | undefined): boolean {
+	if (contentType?.startsWith("audio/") || contentType?.startsWith("video/")) return false;
 	const router = InternalUrlRouter.instance();
 	if (!router.canResolve(path)) return true;
 	const scheme = extractUriScheme(router.normalize(path));
