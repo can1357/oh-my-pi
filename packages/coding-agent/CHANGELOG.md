@@ -18,6 +18,7 @@
 
 ### Fixed
 
+- In SDK and ACP hosts, subagents on worker threads keep registering with the current session's agent lifecycle after an earlier session was disposed, so they are listed, parked and torn down with that session ([#22720](https://github.com/can1357/oh-my-pi/pull/22720) by [@Dangerboi](https://github.com/Dangerboi))
 - Typing into a cold session no longer offers or starts Spotlight compaction for a Stencil account whose Spotlight access is unconfirmed: the pending-compaction chip shows the next method while omp checks access, then switches to Spotlight once access is confirmed
 - <kbd>Home</kbd>/<kbd>End</kbd> in the Agent Hub now select the first/last agent in the roster and the first/last row in Activity ([#22675](https://github.com/can1357/oh-my-pi/issues/22675))
 - Launches with `--append-system-prompt`, which Tern passes to every omp it starts, show the first frame right away instead of ~300 ms later
