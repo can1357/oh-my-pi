@@ -285,6 +285,26 @@ describe("ACP event mapper", () => {
 		expect(update.locations).toEqual(locations.map(location => ({ path: location })));
 	});
 
+	it.each([
+		["single-file edit", { path: "single.ts", firstChangedLine: 7 }, [{ path: "single.ts", line: 7 }]],
+		[
+			"multi-file edit",
+			{
+				perFileResults: [
+					{ path: "a.ts", firstChangedLine: 3 },
+					{ path: "b.ts", firstChangedLine: 42 },
+				],
+			},
+			[
+				{ path: "a.ts", line: 3 },
+				{ path: "b.ts", line: 42 },
+			],
+		],
+	])("reports the changed line on %s locations", (_name, details, locations) => {
+		const update = one(end("edit", { content: [{ type: "text", text: "applied" }], details }));
+		expect(update.locations).toEqual(locations);
+	});
+
 	it("resolves live image blob refs for ACP content without expanding rawOutput", () => {
 		const blobRef = "blob:sha256:77467fcfe2bbdc034e0eabb4778c9d7de521c0d7c3e0d0a62566468e4d7da3a5";
 		const images = { images: [{ data: blobRef, mimeType: "image/webp" }] };
