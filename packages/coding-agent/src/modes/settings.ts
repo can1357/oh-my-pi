@@ -993,6 +993,20 @@ export const cfgDisplayShowTurnTime = register({
 	},
 });
 
+export const cfgDisplayStepSummaries = register({
+	id: "display.stepSummaries",
+	type: "boolean",
+	default: false,
+	ui: {
+		tab: "appearance",
+		group: "Display",
+		label: "Step Summaries",
+		description:
+			"Caption each tool-calling step in plain English above its usage row; a step of reads folded into a read group has no row of its own and stays uncaptioned. Each caption sends a small request to the tiny role's model, which may be another provider unless models.offline is on. The request carries the step's text and its tool calls and results, but not your request or the model's thinking.",
+		condition: "tokenUsageShown",
+	},
+});
+
 export const cfgDisplayCacheMissMarker = register({
 	id: "display.cacheMissMarker",
 	type: "boolean",

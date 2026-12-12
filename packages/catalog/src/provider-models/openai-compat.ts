@@ -24,11 +24,11 @@ import {
 	type OpenAICompatibleModelRecord,
 	withOpenAICompatibleDiscoveryTimeout,
 } from "../discovery/openai-compatible";
-import { Effort, THINKING_EFFORTS } from "../effort";
+import { Effort, STANDARD_EFFORTS, type StandardEffort } from "../effort";
 import { FIREWORKS_FAST_SUFFIX, toFireworksPublicModelId } from "../fireworks-model-id";
 import { getBundledModelReferenceIndex } from "../identity/bundled";
 import { bareModelId } from "../identity/id";
-import { resolveModelReference } from "../identity/reference";
+import { costReference, resolveModelReference } from "../identity/reference";
 import type { ModelManagerOptions, ModelsDevFallback } from "../model-manager";
 import { type GeneratedProvider, getBundledModel, getBundledModels, getBundledProviders } from "../models";
 import { datedCost } from "../pricing";
@@ -221,7 +221,7 @@ async function fetchCatalogPayload(
 /** The wire values (any array) that name omp effort tiers, in canonical order; `undefined` when none do. */
 function knownEffortLadder(values: unknown): Effort[] | undefined {
 	if (!Array.isArray(values)) return undefined;
-	const ladder = THINKING_EFFORTS.filter(effort => values.includes(effort));
+	const ladder = STANDARD_EFFORTS.filter(effort => values.includes(effort));
 	return ladder.length > 0 ? ladder : undefined;
 }
 
@@ -447,16 +447,20 @@ function mapWithFeatureListMetadata<TApi extends Api>(
 
 /**
  * Rates from an OpenRouter-shaped `pricing` object (USD per token unless the row declares
- * its unit). Missing or non-positive legs (`-1` = router-priced) map to 0 for later fill.
+ * its unit). Missing or invalid legs (`-1` = router-priced) keep the fallback.
  */
-export function perTokenPricingCost(pricing: unknown): TokenCost {
-	if (isRecord(pricing) && pricing.unit === "per_million_tokens") return perMillionPricingCost(pricing);
+export function perTokenPricingCost(pricing: unknown, fallback?: TokenCost): TokenCost {
+	if (isRecord(pricing) && pricing.unit === "per_million_tokens") {
+		return perMillionPricingCost(pricing, fallback, fallback ? toNonNegativeRate : toPositiveNumber);
+	}
 	const rates = isRecord(pricing) && (pricing.unit === undefined || pricing.unit === "per_token") ? pricing : {};
+	const perToken = (value: unknown, fallbackRate: number | undefined) =>
+		toNonNegativeRate(value, fallbackRate, 1_000_000);
 	return {
-		input: toPositiveNumber(rates.prompt, 0) * 1_000_000,
-		output: toPositiveNumber(rates.completion, 0) * 1_000_000,
-		cacheRead: toPositiveNumber(rates.input_cache_read ?? rates.input_cache_reads, 0) * 1_000_000,
-		cacheWrite: toPositiveNumber(rates.input_cache_write ?? rates.input_cache_writes, 0) * 1_000_000,
+		input: perToken(rates.prompt, fallback?.input),
+		output: perToken(rates.completion, fallback?.output),
+		cacheRead: perToken(rates.input_cache_read ?? rates.input_cache_reads, fallback?.cacheRead),
+		cacheWrite: perToken(rates.input_cache_write ?? rates.input_cache_writes, fallback?.cacheWrite),
 	};
 }
 
@@ -464,22 +468,23 @@ export function perTokenPricingCost(pricing: unknown): TokenCost {
 function perMillionPricingCost(
 	pricing: unknown,
 	fallback: TokenCost = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+	readRate: (value: unknown, fallbackRate: number) => number = toPositiveNumber,
 ): TokenCost {
 	if (!isRecord(pricing) || pricing.unit !== "per_million_tokens") return fallback;
 	const perThousand = (value: unknown, fallbackRate: number): number => {
-		const rate = toPositiveNumber(value, 0);
-		return rate > 0 ? rate * 1_000 : fallbackRate;
+		const rate = readRate(value, Number.NaN) * 1_000;
+		return Number.isFinite(rate) ? rate : fallbackRate;
 	};
 	return {
-		input: toPositiveNumber(pricing.prompt, fallback.input),
-		output: toPositiveNumber(pricing.completion, fallback.output),
+		input: readRate(pricing.prompt, fallback.input),
+		output: readRate(pricing.completion, fallback.output),
 		cacheRead: perThousand(
 			pricing.cacheReadInputPer1kTokens,
-			toPositiveNumber(pricing.input_cache_read ?? pricing.input_cache_reads, fallback.cacheRead),
+			readRate(pricing.input_cache_read ?? pricing.input_cache_reads, fallback.cacheRead),
 		),
 		cacheWrite: perThousand(
 			pricing.cacheWriteInputPer1kTokens,
-			toPositiveNumber(pricing.input_cache_write ?? pricing.input_cache_writes, fallback.cacheWrite),
+			readRate(pricing.input_cache_write ?? pricing.input_cache_writes, fallback.cacheWrite),
 		),
 	};
 }
@@ -1282,7 +1287,7 @@ function mapCoralbricksModel(
 			compat = { ...compat, reasoningDisableMode: "none-effort" };
 		}
 	}
-	const input: ("text" | "image")[] =
+	const input: ("text" | "image" | "audio")[] =
 		entry.supports_image_input === true
 			? ["text", "image"]
 			: entry.supports_image_input === false
@@ -1312,11 +1317,19 @@ function mapCoralbricksModel(
 	};
 }
 
-/** CoralBricks: `/v1/models` is key-protected; with a key, live rows are authoritative over the bundle. */
-export function coralbricksModelManagerOptions(config?: ProviderConfig): ModelManagerOptions<"openai-completions"> {
+/**
+ * CoralBricks: `/v1/models` is key-protected; with a key, live rows are
+ * authoritative over the bundle. The subscription plan shares the gateway and
+ * mapping, so it reuses this manager under its own provider id and cache
+ * namespace.
+ */
+export function coralbricksModelManagerOptions(
+	config?: ProviderConfig,
+	providerId: "coralbricks" | "coralbricks-subscription" = "coralbricks",
+): ModelManagerOptions<"openai-completions"> {
 	return createOpenAICompatibleModelManagerOptions({
 		api: "openai-completions",
-		providerId: "coralbricks",
+		providerId,
 		defaultBaseUrl: CORALBRICKS_BASE_URL,
 		config,
 		requireApiKey: true,
@@ -1870,15 +1883,16 @@ function buildClinePassSubscriptionModel(
 	const baseLimitsAreFallback =
 		base.contextWindow === CLINEPASS_FALLBACK_CONTEXT_WINDOW && base.maxTokens === CLINEPASS_FALLBACK_MAX_TOKENS;
 	if (upstream) {
+		const cost = costReference(id, upstream)?.cost ?? base.cost;
 		// Known to the bundle with real limits: overlay the list price only; otherwise enrich fully.
 		return references.has(id) && !baseLimitsAreFallback
-			? { ...base, cost: upstream.cost }
+			? { ...base, cost }
 			: {
 					...base,
 					name: references.has(id) ? base.name : upstream.name,
 					reasoning: upstream.reasoning,
 					input: upstream.input,
-					cost: upstream.cost,
+					cost,
 					contextWindow: upstream.contextWindow,
 					maxTokens: upstream.maxTokens,
 					...(upstream.reasoning ? {} : { thinking: undefined }),
@@ -3813,7 +3827,7 @@ function getLiteLLMMetadataValue(entry: LiteLLMRichModelEntry, key: string): unk
 function getLiteLLMEffortLevels(entry: LiteLLMRichModelEntry): LiteLLMEffortLevels | undefined {
 	const levels = getLiteLLMMetadataValue(entry, "reasoning_effort_levels");
 	if (!Array.isArray(levels) || levels.length === 0) return undefined;
-	return { efforts: THINKING_EFFORTS.filter(effort => levels.includes(effort)), acceptsNone: levels.includes("none") };
+	return { efforts: STANDARD_EFFORTS.filter(effort => levels.includes(effort)), acceptsNone: levels.includes("none") };
 }
 
 /**
@@ -4019,7 +4033,7 @@ function mapLiteLLMRichEntry<TApi extends Api>(
 			thinking: reference?.thinking,
 			cost:
 				reportedCost.input === undefined && reportedCost.output === undefined
-					? (reference?.cost ?? UNKNOWN_PROXY_COST)
+					? (costReference(id, reference)?.cost ?? UNKNOWN_PROXY_COST)
 					: { ...UNKNOWN_PROXY_COST, ...reportedCost },
 			...(supportsTools !== undefined ? { supportsTools } : {}),
 			compat: compat as ModelSpec<TApi>["compat"],
@@ -5185,7 +5199,7 @@ function resolveGoogleVertexApi(modelId: string, raw: ModelsDevModel): { api: Ap
 	return { api: "google-vertex", baseUrl: GOOGLE_VERTEX_BASE_URL };
 }
 
-const CLINEPASS_REASONING_BUDGET_RATIOS: Readonly<Record<Effort, number>> = {
+const CLINEPASS_REASONING_BUDGET_RATIOS: Readonly<Record<StandardEffort, number>> = {
 	[Effort.Minimal]: 0.1,
 	[Effort.Low]: 0.2,
 	[Effort.Medium]: 0.5,
@@ -5209,9 +5223,9 @@ function buildClinePassThinking(raw: ModelsDevModel, model: ModelSpec<Api>): Thi
 	const scale = Math.min(modelMaxTokens, maximum);
 	return {
 		mode: "budget",
-		efforts: THINKING_EFFORTS,
+		efforts: STANDARD_EFFORTS,
 		effortBudgets: Object.fromEntries(
-			THINKING_EFFORTS.map(effort => [
+			STANDARD_EFFORTS.map(effort => [
 				effort,
 				Math.min(Math.max(Math.floor(scale * CLINEPASS_REASONING_BUDGET_RATIOS[effort]), minimum), maximum),
 			]),
@@ -5509,10 +5523,10 @@ export function commandCodeModelManagerOptions(config?: ProviderConfig): ModelMa
 	};
 }
 
-/** Zero is a legitimate rate (free tiers, `cache_create: 0`); only missing or negative legs become 0. */
-function toNonNegativeRate(value: unknown): number {
-	const parsed = toNumber(value);
-	return parsed !== undefined && parsed >= 0 ? parsed : 0;
+/** Zero is a legitimate rate (free tiers, `cache_create: 0`). */
+function toNonNegativeRate(value: unknown, fallback = 0, multiplier = 1): number {
+	const rate = (toNumber(value) ?? Number.NaN) * multiplier;
+	return Number.isFinite(rate) && rate >= 0 ? rate : fallback;
 }
 
 /** Charm Hyper's public, authoritative gateway catalog; rows carry their own capabilities and per-million tariff. */
@@ -5533,7 +5547,7 @@ export function charmHyperModelManagerOptions(config?: ProviderConfig): ModelMan
 				? reasoning.effort_levels.map(level => (isRecord(level) ? level.value : undefined))
 				: [];
 			// `none` is the disable state, not a rung, so it never joins the ladder.
-			const efforts = THINKING_EFFORTS.filter(effort => wireEfforts.includes(effort));
+			const efforts = STANDARD_EFFORTS.filter(effort => wireEfforts.includes(effort));
 			const defaultLevel = efforts.find(effort => effort === reasoning.default_effort_level);
 			const thinking: ThinkingConfig | undefined =
 				efforts.length > 0
@@ -5682,12 +5696,8 @@ function mapBf16Model(
 	const model = mapWithBundledReference(entry, defaults, reference ?? BF16_SEED_BY_ID.get(defaults.id));
 	const bf16Meta = isRecord(entry.bf16) ? entry.bf16 : undefined;
 	const perMillion = bf16Meta && isRecord(bf16Meta.pricing_usd_per_1m) ? bf16Meta.pricing_usd_per_1m : undefined;
-	const pricing = isRecord(entry.pricing) ? entry.pricing : undefined;
-	const perTokenToMillion = (value: unknown): number | undefined => {
-		const parsed = toNumber(value);
-		return parsed !== undefined && parsed >= 0 ? Math.round(parsed * 1_000_000 * 1e6) / 1e6 : undefined;
-	};
-	const input: ("text" | "image")[] = Array.isArray(entry.input_modalities)
+	const fallbackCost = perTokenPricingCost(entry.pricing, model.cost);
+	const input: ModelSpec<"openai-completions">["input"] = Array.isArray(entry.input_modalities)
 		? toInputCapabilities(entry.input_modalities)
 		: typeof entry.supports_vision === "boolean"
 			? entry.supports_vision
@@ -5697,13 +5707,13 @@ function mapBf16Model(
 	return {
 		...model,
 		name: toModelName(entry.name, model.name),
-		reasoning: typeof entry.supports_reasoning === "boolean" ? entry.supports_reasoning : model.reasoning,
+		reasoning: toBoolean(entry.supports_reasoning) ?? model.reasoning,
+		thinking: entry.supports_reasoning === false ? undefined : model.thinking,
 		input,
 		cost: {
-			input: toNumber(perMillion?.input) ?? perTokenToMillion(pricing?.prompt) ?? model.cost.input,
-			output: toNumber(perMillion?.output) ?? perTokenToMillion(pricing?.completion) ?? model.cost.output,
-			cacheRead:
-				toNumber(perMillion?.cached_input) ?? perTokenToMillion(pricing?.input_cache_read) ?? model.cost.cacheRead,
+			input: toNonNegativeRate(perMillion?.input, fallbackCost.input),
+			output: toNonNegativeRate(perMillion?.output, fallbackCost.output),
+			cacheRead: toNonNegativeRate(perMillion?.cached_input, fallbackCost.cacheRead),
 			cacheWrite: 0,
 		},
 		contextWindow: toPositiveNumber(entry.context_window ?? entry.context_length, model.contextWindow),
@@ -5721,8 +5731,10 @@ export function bf16ModelManagerOptions(config?: SimpleProviderConfig): ModelMan
 		config,
 		requireApiKey: true,
 		dynamicModelsAuthoritative: true,
+		dynamicReasoningAuthoritative: true,
 		dynamicInputAuthoritative: true,
 		dynamicCostAuthoritative: true,
+		cacheProviderId: resolveModelCacheProviderId("bf16", { apiKey: config?.apiKey, baseUrl: config?.baseUrl }),
 		mapModel: mapBf16Model,
 		staticModels: seedModels<"openai-completions">("bf16"),
 	});
@@ -5776,7 +5788,7 @@ function modalThinkingConfig(entry: OpenAICompatibleModelRecord): ThinkingConfig
 	for (const option of entry.reasoning_options) {
 		if (!isRecord(option) || option.type !== "effort" || !Array.isArray(option.values)) continue;
 		const efforts = option.values.filter((value): value is Effort =>
-			THINKING_EFFORTS.some(effort => effort === value),
+			STANDARD_EFFORTS.some(effort => effort === value),
 		);
 		if (efforts.length === 0) continue;
 		const thinking: ThinkingConfig = { mode: "effort", efforts };

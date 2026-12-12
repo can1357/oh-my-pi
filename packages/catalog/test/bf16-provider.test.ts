@@ -1,10 +1,21 @@
 import { describe, expect, test } from "bun:test";
+import * as path from "node:path";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { carriesReasoning } from "@oh-my-pi/pi-catalog/compat/reasoning-carry";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
+import { resolveProviderModels } from "@oh-my-pi/pi-catalog/model-manager";
 import { getBundledModel, getBundledModels } from "@oh-my-pi/pi-catalog/models";
 import { bf16ModelManagerOptions } from "@oh-my-pi/pi-catalog/provider-models/openai-compat";
-import { listFetch } from "./helpers/ucatalog2";
+import { listFetch, withTempDir } from "./helpers/ucatalog2";
+
+const SEED_IDS = [
+	"deepseek/deepseek-v4.1-flash-uncensored",
+	"deepseek/deepseek-v4.1-flash-uncensored-fast",
+	"moonshotai/kimi-k3.1-pro-uncensored",
+	"qwen/qwen4-35b-a3b-uncensored",
+	"zai-org/glm-5.3-flash-uncensored",
+	"zai-org/glm-5.3-uncensored",
+];
 
 /** Rows mirror `GET https://api.bf16.ai/v1/models` (2026-12-10). */
 const DEEPSEEK_ROW = {
@@ -60,7 +71,7 @@ const QWEN_ROW = {
 describe("BF16 provider support", () => {
 	test("bundles the 6 GA 1M-context uncensored models with expected lineage", () => {
 		const bundled = getBundledModels("bf16");
-		expect(bundled.length).toBeGreaterThanOrEqual(6);
+		expect(bundled.map(model => model.id).sort()).toEqual(SEED_IDS);
 
 		const kimi = getBundledModel<"openai-completions">("bf16", "moonshotai/kimi-k3.1-pro-uncensored");
 		expect(kimi?.identity).toMatchObject({ class: "kimi", family: "k3", revision: "3.1.0" });
@@ -104,7 +115,7 @@ describe("BF16 provider support", () => {
 			reasoning: true,
 			contextWindow: 1048576,
 			maxTokens: 131072,
-			cost: { input: 1.35, output: 4.2, cacheRead: 0.25, cacheWrite: 0 },
+			cost: { input: expect.closeTo(1.35, 8), output: expect.closeTo(4.2, 8), cacheRead: 0.25, cacheWrite: 0 },
 		});
 
 		expect(models.get(QWEN_ROW.id)).toMatchObject({
@@ -123,10 +134,59 @@ describe("BF16 provider support", () => {
 		});
 	});
 
-	test("falls back to bundled seed without a key", () => {
-		const options = bf16ModelManagerOptions({ fetch: async () => new Response(null, { status: 503 }) });
-		expect(options.fetchDynamicModels).toBeUndefined();
-		expect(options.dynamicModelsAuthoritative).toBe(true);
+	test("keeps an explicit live reasoning false over the seed's reasoning and effort ladder", async () => {
+		const { fetch } = listFetch([{ ...DEEPSEEK_ROW, supports_reasoning: false }, { id: KIMI_ROW.id }]);
+		await withTempDir(async dir => {
+			const options = bf16ModelManagerOptions({ apiKey: "test-key", fetch });
+			const { models } = await resolveProviderModels(
+				{ ...options, cacheDbPath: path.join(dir, "models.db") },
+				"online",
+			);
+			const deepseek = models.find(model => model.id === DEEPSEEK_ROW.id);
+			expect(deepseek?.reasoning).toBe(false);
+			expect(deepseek?.thinking).toBeUndefined();
+			expect(models.find(model => model.id === KIMI_ROW.id)?.reasoning).toBe(true);
+		});
+	});
+
+	test("ignores negative prices per leg, preserves zero, and honors the fallback unit", async () => {
+		const { fetch } = listFetch([
+			{
+				...DEEPSEEK_ROW,
+				bf16: { pricing_usd_per_1m: { input: "-1", output: -1, cached_input: "0" } },
+				pricing: { prompt: "0.0000005", completion: "-1", input_cache_read: "0.0000001" },
+			},
+			{
+				...GLM_FLAGSHIP_ROW,
+				pricing: { unit: "per_million_tokens", prompt: "0", completion: "3.5" },
+			},
+		]);
+		const specs = (await bf16ModelManagerOptions({ apiKey: "test-key", fetch }).fetchDynamicModels?.()) ?? [];
+		const models = new Map(specs.map(spec => [spec.id, buildModel(spec)]));
+
+		expect(models.get(DEEPSEEK_ROW.id)?.cost).toEqual({ input: 0.5, output: 1, cacheRead: 0, cacheWrite: 0 });
+		expect(models.get(GLM_FLAGSHIP_ROW.id)?.cost).toEqual({ input: 0, output: 3.5, cacheRead: 0.25, cacheWrite: 0 });
+	});
+
+	test("isolates authenticated rosters by key and returns the exact seed with no key", async () => {
+		const { fetch, calls } = listFetch([DEEPSEEK_ROW]);
+		await withTempDir(async dir => {
+			const cacheDbPath = path.join(dir, "models.db");
+			const configured = bf16ModelManagerOptions({ apiKey: "test-key", fetch });
+			const live = await resolveProviderModels({ ...configured, cacheDbPath }, "online");
+			expect(live.models.map(model => model.id)).toEqual([DEEPSEEK_ROW.id]);
+
+			const other = listFetch([KIMI_ROW]);
+			const otherKey = bf16ModelManagerOptions({ apiKey: "other-test-key", fetch: other.fetch });
+			const otherLive = await resolveProviderModels({ ...otherKey, cacheDbPath }, "online-if-uncached");
+			expect(otherLive.models.map(model => model.id)).toEqual([KIMI_ROW.id]);
+
+			const noKey = bf16ModelManagerOptions({ fetch });
+			const result = await resolveProviderModels({ ...noKey, cacheDbPath }, "online");
+			expect(result.models.map(model => model.id).sort()).toEqual(SEED_IDS);
+			expect(result.source).toBe("bundled");
+			expect(calls).toHaveLength(1);
+		});
 	});
 
 	test("uncensored reasoning is not carried to the base model's host", () => {

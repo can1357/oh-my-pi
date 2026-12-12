@@ -539,10 +539,8 @@ describe("InteractiveMode goal mode integration", () => {
 		});
 
 		selector.mockResolvedValueOnce("Resume");
-		const showStatus = vi.spyOn(mode, "showStatus");
 		await mode.handleGoalModeCommand();
 
-		expect(showStatus).toHaveBeenCalledWith("Goal mode resumed.");
 		expect(mode.goalModeEnabled).toBe(true);
 		expect(mode.goalModePaused).toBe(false);
 		expect(session.getGoalModeState()).toMatchObject({

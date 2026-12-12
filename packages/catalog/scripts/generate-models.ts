@@ -88,10 +88,12 @@ const DISCOVERY_ONLY_PROVIDERS = new Set(["ollama", "vllm", "lm-studio", "litell
  * providers are never fetched at generation time and their previous-snapshot
  * rows are dropped — the curated static seed is the only bundled surface, and
  * runtime discovery is authoritative per credential (mirrors the GitLab Duo
- * fallback-only policy below).
+ * fallback-only policy below). BF16 also offers an anonymous catalog, but
+ * configured discovery sends a key and must not feed the public bundle.
  */
 const CREDENTIAL_SCOPED_PROVIDERS = new Set([
 	"arkanecloud",
+	"bf16",
 	"devin",
 	"sambanova",
 	"otari",
@@ -106,7 +108,7 @@ const CREDENTIAL_SCOPED_PROVIDERS = new Set([
  * return as a previous-snapshot zombie. `local` lists exactly the on-device
  * workers this build ships, so a replaced one (Kokoro → Phonon) drops out.
  */
-const STATIC_SEED_COMPLETE_PROVIDERS = new Set(["yolo-auto", "coralbricks", "local", "bf16"]);
+const STATIC_SEED_COMPLETE_PROVIDERS = new Set(["yolo-auto", "coralbricks", "coralbricks-subscription", "local"]);
 
 /**
  * The rows one provider's authored seed (`rules/providers/<id>.kdl`) contributes

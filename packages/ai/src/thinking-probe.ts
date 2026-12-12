@@ -1,5 +1,5 @@
-import { Effort, THINKING_EFFORTS } from "@oh-my-pi/pi-catalog/effort";
-import { clampThinkingLevelForModel } from "@oh-my-pi/pi-catalog/model-thinking";
+import { Effort, STANDARD_EFFORTS } from "@oh-my-pi/pi-catalog/effort";
+import { clampThinkingLevelForModel, getSupportedStandardEfforts } from "@oh-my-pi/pi-catalog/model-thinking";
 import {
 	applyThinkingCapability,
 	readThinkingCapability,
@@ -90,7 +90,7 @@ function hypothesis(format: ThinkingProbeFormat): ThinkingEnableCapability {
 	return {
 		checkedAt: Date.now(),
 		format,
-		efforts: TOGGLE_FORMATS[format] ? [Effort.High] : THINKING_EFFORTS,
+		efforts: TOGGLE_FORMATS[format] ? [Effort.High] : STANDARD_EFFORTS,
 		observed: false,
 		attempts: [],
 	};
@@ -216,7 +216,7 @@ function capabilityFor(
 		format,
 		efforts: TOGGLE_FORMATS[format]
 			? [Effort.High]
-			: THINKING_EFFORTS.filter(effort => accepted.some(attempt => attempt.effort === effort)),
+			: STANDARD_EFFORTS.filter(effort => accepted.some(attempt => attempt.effort === effort)),
 		observed: accepted.some(attempt => attempt.observed),
 		attempts,
 	};
@@ -236,7 +236,8 @@ async function probe<TApi extends Api>(
 ): Promise<ProbeSelection> {
 	const batches = formatBatches(model);
 	// A known ladder is lineage truth; only an unverified one tries every tier.
-	const ladder = model.thinking?.unverified ? THINKING_EFFORTS : (model.thinking?.efforts ?? THINKING_EFFORTS);
+	const ladder: readonly Effort[] =
+		model.thinking && !model.thinking.unverified ? getSupportedStandardEfforts(model) : STANDARD_EFFORTS;
 	const requested = options.reasoning ?? Effort.High;
 	const efforts = ladder.includes(requested) ? [requested, ...ladder.filter(effort => effort !== requested)] : ladder;
 	// A toggle sends no tier, but the request must still name one the model serves.
@@ -329,7 +330,7 @@ async function probe<TApi extends Api>(
 			if (TOGGLE_FORMATS[format] || rejected.size === 0) {
 				return { persist: undefined, dispatch: { ...hypothesis(format), attempts } };
 			}
-			const usable = THINKING_EFFORTS.filter(effort => !rejected.has(effort));
+			const usable = STANDARD_EFFORTS.filter(effort => !rejected.has(effort));
 			return {
 				persist: undefined,
 				dispatch: { checkedAt: Date.now(), format, efforts: usable, observed: false, attempts },

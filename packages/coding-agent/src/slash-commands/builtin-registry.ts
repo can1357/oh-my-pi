@@ -1,5 +1,5 @@
 import { clearSubmittedText, restoreDetachedDraft } from "./helpers/draft";
-import type { AutocompleteItem } from "../autocomplete/autocomplete";
+import type { AutocompleteItem, SlashCommand } from "../autocomplete/autocomplete";
 import { COLLAB_GUEST_ALLOWED_COMMANDS } from "../collab/guest";
 import { reportTextView } from "../modes/controllers/command-views";
 import type { InteractiveModeContext } from "../modes/types";
@@ -26,6 +26,7 @@ import { BUILTIN_MODE_SLASH_COMMANDS } from "./builtin-modes";
 import { BUILTIN_SESSION_SLASH_COMMANDS } from "./builtin-session";
 import { BUILTIN_SKILLS_SLASH_COMMANDS } from "./builtin-skills";
 import { parseSlashCommand } from "./helpers/parse";
+import { resolveSubagentCommand } from "./subagent-commands";
 import type {
 	BuiltinSlashCommand,
 	ParsedSlashCommand,
@@ -40,7 +41,8 @@ export type { BuiltinSlashCommand, SubcommandDef } from "./types";
 /** TUI-specific runtime accepted by `executeBuiltinSlashCommand`. */
 export type BuiltinSlashCommandRuntime = TuiSlashCommandRuntime;
 
-export interface TuiBuiltinSlashCommand extends BuiltinSlashCommand {
+export interface TuiBuiltinSlashCommand
+	extends BuiltinSlashCommand, Pick<SlashCommand, "runInline" | "getInlineArgumentCompletions"> {
 	getArgumentCompletions?: (prefix: string) => AutocompleteItem[] | null | Promise<AutocompleteItem[] | null>;
 	getInlineHint?: (argumentText: string) => string | null;
 	getAutocompleteDescription?: () => string | undefined;
@@ -130,8 +132,47 @@ export const BUILTIN_SLASH_COMMANDS: ReadonlyArray<TuiBuiltinSlashCommand> = BUI
 	materializeTuiBuiltinSlashCommand(cmd),
 );
 
-export function buildTuiBuiltinSlashCommands(runtime: TuiSlashCommandRuntime): ReadonlyArray<TuiBuiltinSlashCommand> {
-	return BUILTIN_SLASH_COMMAND_DEFS.map(cmd => materializeTuiBuiltinSlashCommand(cmd, runtime));
+/** Both the picker and dispatch draw from these exact, finite choices. */
+function inlineArgumentCompleter(command: SlashCommandSpec, runtime: TuiSlashCommandRuntime) {
+	if (command.inlineArgumentCompleter) return command.inlineArgumentCompleter(runtime);
+	const reviewed = command.subcommands?.filter(sub => sub.inline);
+	return reviewed?.length ? buildArgumentCompletions(reviewed) : undefined;
+}
+
+export function buildTuiBuiltinSlashCommands(
+	runtime: TuiSlashCommandRuntime,
+	runInline?: (name: string, argument?: string) => void,
+): ReadonlyArray<TuiBuiltinSlashCommand> {
+	return BUILTIN_SLASH_COMMAND_DEFS.map(cmd => {
+		const item = materializeTuiBuiltinSlashCommand(cmd, runtime);
+		const spec = BUILTIN_SLASH_COMMAND_LOOKUP.get(cmd.name)!;
+		if (runInline && spec.inline) {
+			item.runInline = () => runInline(cmd.name);
+			const complete = inlineArgumentCompleter(spec, runtime);
+			if (complete) {
+				item.getInlineArgumentCompletions = prefix => {
+					const { ctx } = runtime;
+					if (ctx.collabGuest && !COLLAB_GUEST_ALLOWED_COMMANDS[cmd.name]) return null;
+					const choices = complete(prefix);
+					if (!choices) return null;
+					const focused = ctx.focusedAgentId && !ctx.approvalOwnsComposer;
+					const rows: AutocompleteItem[] = [];
+					for (const choice of choices) {
+						const argument = choice.value.trimEnd();
+						if (focused && !resolveSubagentCommand(cmd.name, argument)) continue;
+						rows.push({
+							value: argument,
+							label: choice.label,
+							description: choice.description,
+							inlineAction: { accept: "pick", run: () => runInline(cmd.name, argument) },
+						});
+					}
+					return rows.length ? rows : null;
+				};
+			}
+		}
+		return item;
+	});
 }
 
 /**
@@ -151,13 +192,43 @@ export const BUILTIN_SLASH_COMMANDS_INTERNAL: ReadonlyArray<SlashCommandSpec> = 
 export async function executeBuiltinSlashCommand(
 	text: string,
 	runtime: BuiltinSlashCommandRuntime,
+	target: "main" | "focused" = "main",
 ): Promise<string | boolean> {
 	const parsed = parseSlashCommand(text);
-	if (!parsed) return false;
+	return parsed ? dispatchBuiltinSlashCommand(parsed, runtime, target) : false;
+}
 
+/** Dispatch a picked command without interpreting an editor string as an invocation. */
+export function executeInlineBuiltinSlashCommand(
+	name: string,
+	args: string,
+	ctx: InteractiveModeContext,
+	target: "main" | "focused",
+): Promise<string | boolean> {
+	return dispatchBuiltinSlashCommand(
+		{ name, args, text: args ? `/${name} ${args}` : `/${name}` },
+		{ ctx, inline: true },
+		target,
+	);
+}
+
+async function dispatchBuiltinSlashCommand(
+	parsed: ParsedSlashCommand,
+	runtime: BuiltinSlashCommandRuntime,
+	target: "main" | "focused",
+): Promise<string | boolean> {
 	const command = BUILTIN_SLASH_COMMAND_LOOKUP.get(parsed.name);
 	if (!command) return false;
 	if (parsed.args.length > 0 && !command.allowArgs) return false;
+	if (runtime.inline) {
+		if (!command.inline || command.name !== parsed.name) return false;
+		if (parsed.args) {
+			const choices = inlineArgumentCompleter(command, runtime)?.(parsed.args);
+			if (!choices?.some(choice => choice.value.trimEnd() === parsed.args)) return false;
+		}
+	}
+	const focused = target === "focused" ? resolveSubagentCommand(command.name, parsed.args) : undefined;
+	if (target === "focused" && !focused) return false;
 	// Collab guests run a read-mostly replica: session-mutating builtins are
 	// host-only; the allowlist covers purely local/read-only commands.
 	if (runtime.ctx.collabGuest && !COLLAB_GUEST_ALLOWED_COMMANDS[command.name]) {
@@ -174,6 +245,14 @@ export async function executeBuiltinSlashCommand(
 			clearSubmittedText(runtime);
 		}
 		return true;
+	}
+	if (focused && !focused.tui) {
+		const { ctx } = runtime;
+		const session = ctx.viewSession;
+		if (!command.handle || !isLocalAgentSession(session)) return false;
+		const { sessionManager, settings } = session;
+		const facts = { session, sessionManager, settings, cwd: sessionManager.getCwd() };
+		return promptOrConsumed(await command.handle(parsed, buildTuiSlashCommandRuntime(ctx, facts, command, true)));
 	}
 	if (command.handleTui) return promptOrConsumed(await command.handleTui(parsed, runtime));
 	if (command.handle) {
@@ -200,45 +279,6 @@ export async function executeBuiltinSlashCommand(
 }
 
 /**
- * Execute a builtin slash command from a focused subagent view through its
- * text-mode `handle`, bound to the viewed session. Reports such as `/tools`,
- * `/dump` and `/context` then answer for the focused subagent instead of the
- * main session.
- *
- * Returns `false` when the input is not a text-mode builtin, the command
- * rejects the given arguments, or the view session is not a local session (a
- * worker-thread subagent cannot run commands in this process).
- */
-export async function executeViewedBuiltinSlashCommand(
-	text: string,
-	runtime: BuiltinSlashCommandRuntime,
-): Promise<string | boolean> {
-	const parsed = parseSlashCommand(text);
-	if (!parsed) return false;
-	const command = BUILTIN_SLASH_COMMAND_LOOKUP.get(parsed.name);
-	if (!command?.handle) return false;
-	if (parsed.args.length > 0 && !command.allowArgs) return false;
-	const viewed = runtime.ctx.viewSession;
-	if (!isLocalAgentSession(viewed)) return false;
-	const ctx = runtime.ctx;
-	const result = await command.handle(
-		parsed,
-		buildTuiSlashCommandRuntime(
-			ctx,
-			{
-				session: viewed,
-				sessionManager: viewed.sessionManager,
-				settings: viewed.settings,
-				cwd: viewed.sessionManager.getCwd(),
-			},
-			command,
-			true,
-		),
-	);
-	return promptOrConsumed(result);
-}
-
-/**
  * Adapt a builtin's text-mode `handle` to the interactive TUI: output goes to a
  * status line (a titled report panel for multi-line text when `multilineReport`
  * is set, or via `runtime.report`) and the runtime resolves the session facts
@@ -255,10 +295,11 @@ function buildTuiSlashCommandRuntime(
 	};
 	return {
 		...facts,
-		output: (text: string) => {
+		output: (text, ...status) => {
 			if (multilineReport && text.includes("\n")) showReport(command.description, text);
-			else ctx.showStatus(text);
+			else ctx.showStatus(text, ...status);
 		},
+		warn: text => ctx.showWarning(text),
 		report: (title: string, text: string) => showReport(title, text),
 		refreshCommands: () => ctx.refreshSlashCommandState(),
 		reloadPlugins: () => reloadTuiPluginState(ctx),

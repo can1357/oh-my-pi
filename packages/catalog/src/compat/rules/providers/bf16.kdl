@@ -9,9 +9,8 @@ provider "bf16" {
 	skip-cross-provider-reference-fills #true
 	discovery label="BF16"
 
-	// Live lineup from `GET https://api.bf16.ai/v1/models` (2026-12-10), bundled
-	// so the provider works before live discovery runs. Runtime discovery against
-	// `/v1/models` is authoritative once fetched.
+	// Six curated fallback models for use before authenticated discovery.
+	// The live /v1/models response can also include routers and other models.
 	seed api="openai-completions" base-url="https://api.bf16.ai/v1" bundle="always" precedence="seed" {
 		model "deepseek/deepseek-v4.1-flash-uncensored" name="DeepSeek V4.1 Flash (Uncensored)" {
 			reasoning #true
