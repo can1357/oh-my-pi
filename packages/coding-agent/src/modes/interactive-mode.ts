@@ -192,6 +192,7 @@ import { vocalizer } from "../tts/vocalizer";
 
 import type { StartupChangelogSelection } from "../utils/changelog";
 import { copyToClipboard, readTextFromClipboard } from "../utils/clipboard";
+import { resolveSessionMediaPath } from "../utils/media-file";
 import type { EventBus } from "../utils/event-bus";
 import { getEditorCommand, openInEditor } from "../utils/external-editor";
 
@@ -1819,6 +1820,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			onRenderError: (customType, error) =>
 				logger.warn("Extension message renderer failed", { customType, error: String(error) }),
 			imageLinks: (_message, images) => imageLinksForMessage(images, this.viewSession.sessionManager),
+			audioFile: source => resolveSessionMediaPath(source, this.viewSession.sessionManager),
 			showImages: this.#display.showImages,
 			skillPath: name => this.skillCommands.get(`skill:${name}`)?.filePath,
 			actions: () => true,

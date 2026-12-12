@@ -17,7 +17,7 @@
  * Terminal look: `omp.user` (`src/ui/styles/messages/user.ts`).
  */
 import type { ImageContent } from "@oh-my-pi/pi-ai";
-import { For, type JSXNode, type Reactive, read, Show } from "@oh-my-pi/pi-tui";
+import { For, type JSXNode, nativeSupports, type Reactive, read, Show } from "@oh-my-pi/pi-tui";
 import { formatBytes } from "@oh-my-pi/pi-utils";
 import type { RichTextAtom, RichTextPart, TspSpan } from "@oh-my-pi/pi-wire";
 import { expandUnwrappedPastes, richTextToMarkdownView, richTextToPlainCopy } from "../../../atoms";
@@ -52,6 +52,8 @@ export interface UserMessageModel {
 	readonly linkImages?: Reactive<boolean>;
 	/** Whether attached images show as pictures (`terminal.showImages`); shown when absent. */
 	readonly showImages?: Reactive<boolean>;
+	/** Files of attached recordings in chip order; a host that shows `media` plays them in the bubble. */
+	readonly audioFiles?: readonly (string | undefined)[];
 	/** Agent-attributed input: muted, flat prose, no controls. */
 	readonly synthetic?: boolean;
 	/** Delivered into the response that was streaming. */
@@ -226,6 +228,10 @@ export function UserMessage(props: { model: UserMessageModel }): JSXNode {
 	const thumbs = synthetic
 		? []
 		: (model.images ?? []).flatMap((image, i) => (image.mimeType.startsWith("image/") ? [{ image, i }] : []));
+	const players =
+		synthetic || !nativeSupports("media")
+			? []
+			: (model.audioFiles ?? []).flatMap((path, i) => (path ? [{ path, i }] : []));
 	const badges = (): { text: string; steered: boolean }[] => {
 		const out: { text: string; steered: boolean }[] = [];
 		if (model.liveSteered) out.push({ text: "steered", steered: true });
@@ -278,6 +284,13 @@ export function UserMessage(props: { model: UserMessageModel }): JSXNode {
 						))}
 					</row>
 				</Show>
+			)}
+			{players.length > 0 && (
+				<row gap="sm" wrap align="start" role="omp.user.audios">
+					{players.map(({ path, i }) => (
+						<media key={`aud#${i + 1}`} role="omp.user.audio" path={path} />
+					))}
+				</row>
 			)}
 			<md
 				text={display.text}

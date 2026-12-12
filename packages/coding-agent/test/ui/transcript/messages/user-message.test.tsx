@@ -1,6 +1,6 @@
 /** @jsxImportSource @oh-my-pi/pi-tui */
 import { expect, test } from "bun:test";
-import { signal } from "@oh-my-pi/pi-tui";
+import { setNativeRenderingForTest, signal } from "@oh-my-pi/pi-tui";
 import { replaysPromptMarks } from "@oh-my-pi/pi-tui/driver/caps/identity";
 import { createTerminalDriver } from "@oh-my-pi/pi-tui/driver/index";
 import { createSurface, settle } from "@oh-my-pi/pi-tui/surface";
@@ -198,6 +198,33 @@ test("marks the copy an append-mode width change writes below the kept history o
 		expect(output().slice(settled)).not.toContain("\x1b]133;");
 	} finally {
 		await session.dispose();
+	}
+});
+
+// A sent recording used to show only its chip; a host that shows `media` (Tern) plays it in the bubble.
+test("UserMessage plays attached recordings where the host shows media, and leaves terminal rows to the chip", () => {
+	const model: UserMessageModel = {
+		richText: [{ type: "audio", n: 1, duration: 20 }, " whats this"],
+		audioFiles: ["/tmp/song.mp3"],
+	};
+	const players = () => {
+		const surface = createSurface(() => ({ main: <UserMessage model={model} /> }));
+		try {
+			return surface
+				.main()[0]!
+				.children()
+				.flatMap(node => (node.kind === "row" ? node.children().filter(child => child.kind === "media") : []))
+				.map(media => media.props());
+		} finally {
+			surface.dispose();
+		}
+	};
+	expect(players()).toEqual([]);
+	setNativeRenderingForTest(true);
+	try {
+		expect(players()).toEqual([expect.objectContaining({ role: "omp.user.audio", path: "/tmp/song.mp3" })]);
+	} finally {
+		setNativeRenderingForTest(false);
 	}
 });
 
