@@ -9,21 +9,26 @@ import type { HistoryPage, HistoryReply, HistoryRequest } from "./history-worker
 export class PredictionHistory {
 	#worker: Worker | undefined | null;
 	#nextId = 0;
-	readonly #pending = new Map<number, PromiseWithResolvers<HistoryPage>>();
+	// null keeps an expired page outstanding until the worker actually finishes it.
+	readonly #pending = new Map<number, PromiseWithResolvers<HistoryPage> | null>();
 
 	constructor(readonly path: string) {}
 
+	/** Reads may overlap, but new reads fail fast while a timed-out SQLite query is still outstanding. */
 	async read(after: number, limit: number): Promise<HistoryPage> {
 		if (this.#worker === null) throw new Error("Prediction history reader closed");
+		for (const request of this.#pending.values()) {
+			if (request === null) throw new Error("Prediction history worker still busy after timeout");
+		}
 		const worker = (this.#worker ??= this.#spawn());
 		const id = this.#nextId++;
+		worker.postMessage({ id, path: this.path, after, limit } satisfies HistoryRequest);
 		const pending = Promise.withResolvers<HistoryPage>();
 		this.#pending.set(id, pending);
 		try {
-			worker.postMessage({ id, path: this.path, after, limit } satisfies HistoryRequest);
 			return await withTimeout(pending.promise, 30_000, "Prediction history read timed out");
 		} finally {
-			this.#pending.delete(id);
+			if (this.#pending.has(id)) this.#pending.set(id, null);
 		}
 	}
 
@@ -34,6 +39,7 @@ export class PredictionHistory {
 			: new Worker(new URL("./history-worker.ts", import.meta.url).href, { type: "module" });
 		worker.addEventListener("message", ({ data }: MessageEvent<HistoryReply>) => {
 			const pending = this.#pending.get(data.id);
+			this.#pending.delete(data.id);
 			if ("error" in data) pending?.reject(new Error(data.error));
 			else pending?.resolve(data.page);
 		});
@@ -55,7 +61,7 @@ export class PredictionHistory {
 		const worker = this.#worker;
 		this.#worker = undefined;
 		worker?.terminate();
-		for (const pending of this.#pending.values()) pending.reject(error);
+		for (const pending of this.#pending.values()) pending?.reject(error);
 		this.#pending.clear();
 	}
 }

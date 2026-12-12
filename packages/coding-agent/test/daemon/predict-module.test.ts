@@ -12,10 +12,13 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { TextPredictor } from "@oh-my-pi/pi-natives";
+import * as asyncUtils from "@oh-my-pi/pi-utils/async";
 import type { ModuleClient, ModuleContext, ModuleUnit } from "../../src/daemon/module";
 import { predictModule } from "../../src/daemon/modules/predict";
 import { GLOBAL_SCOPE, type UnitSnapshot } from "../../src/daemon/protocol";
 import * as foreignHistory from "../../src/predict/foreign-history";
+import { PredictionHistory } from "../../src/predict/history-reader";
+import type { HistoryReply, HistoryRequest } from "../../src/predict/history-worker";
 import {
 	type TextPredictCallMethod,
 	type TextPredictCalls,
@@ -145,6 +148,38 @@ describe("daemon predict module", () => {
 			expect(await suggestion(unit)).toBe("orbit");
 		} finally {
 			clearImmediate(unlock);
+		}
+	});
+
+	it("refuses new history reads until a timed-out page replies, even with an error", async () => {
+		const dir = await agentDir("timeout", ["first", "second"]);
+		const history = new PredictionHistory(path.join(dir, "history.db"));
+		try {
+			const withTimeout = asyncUtils.withTimeout;
+			let reply!: () => void;
+			{
+				using post = vi.spyOn(Worker.prototype, "postMessage").mockImplementationOnce(function (
+					this: Worker,
+					{ id }: HistoryRequest,
+				) {
+					const data: HistoryReply = { id, error: "locked" };
+					reply = () => this.dispatchEvent(new MessageEvent("message", { data }));
+				});
+				using _timeout = vi
+					.spyOn(asyncUtils, "withTimeout")
+					.mockImplementationOnce((promise, _ms, timeout) => withTimeout(promise, 0, timeout));
+				await expect(history.read(0, 1)).rejects.toThrow(/timed out/);
+				await expect(history.read(0, 1)).rejects.toThrow(/busy/);
+				expect(post).toHaveBeenCalledTimes(1);
+			}
+
+			reply();
+			expect(await Promise.all([history.read(0, 1), history.read(1, 1)])).toEqual([
+				{ cursor: 1, prompts: ["first"] },
+				{ cursor: 2, prompts: ["second"] },
+			]);
+		} finally {
+			history.close();
 		}
 	});
 
