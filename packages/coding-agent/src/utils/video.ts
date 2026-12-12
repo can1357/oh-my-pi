@@ -10,6 +10,7 @@
 import * as path from "node:path";
 import { reachesBudgetedHost, type Model } from "@oh-my-pi/pi-ai";
 import { resolveInlineImageByteBudget } from "@oh-my-pi/pi-catalog/compat/request-size";
+import { isOfficialGeminiModel } from "./gemini-endpoint";
 import { rasterizeSvg } from "@oh-my-pi/pi-natives";
 import { isVideoPath } from "./video-preview";
 import { untilAborted } from "@oh-my-pi/pi-utils/abortable";
@@ -18,6 +19,7 @@ import { $which } from "@oh-my-pi/pi-utils/which";
 
 export const DEFAULT_INLINE_MEDIA_ENCODED_BUDGET_BYTES = 20 * 1024 * 1024;
 export const MAX_INLINE_MEDIA_BYTES = Math.floor((DEFAULT_INLINE_MEDIA_ENCODED_BUDGET_BYTES * 3) / 4);
+export const MAX_GEMINI_MEDIA_UPLOAD_BYTES = 100 * 1024 * 1024;
 
 export const DIRECT_NATIVE_VIDEO_MIMES = new Set(["video/mp4", "video/webm", "video/quicktime"]);
 
@@ -36,7 +38,10 @@ export function inlineMediaEncodedBudgetForModel(model?: Model): number {
 }
 
 /** Maximum raw media payload size accepted for `model` before base64 encoding exceeds the inline wire budget. */
-export function mediaCeilingBytesForModel(model?: Model): number {
+export function mediaCeilingBytesForModel(model?: Model, options?: { allowGeminiFilesUpload?: boolean }): number {
+	if (options?.allowGeminiFilesUpload === true && model && isOfficialGeminiModel(model)) {
+		return MAX_GEMINI_MEDIA_UPLOAD_BYTES;
+	}
 	return Math.floor((inlineMediaEncodedBudgetForModel(model) * 3) / 4);
 }
 

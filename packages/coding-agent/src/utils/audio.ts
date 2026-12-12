@@ -25,11 +25,13 @@ import {
 	isAudioPath,
 	isNativeResponsesAudioMime,
 } from "./audio-preview";
+import { isOfficialGeminiModel } from "./gemini-endpoint";
 import {
 	findMediaBinary,
 	formatByteSize,
 	formatDurationLong,
 	inlineMediaEncodedBudgetForModel,
+	MAX_GEMINI_MEDIA_UPLOAD_BYTES,
 	MediaSizeLimitError,
 	parseMediaTimeRange,
 	runFfmpeg,
@@ -452,11 +454,17 @@ function audioInputFamilyForApi(api: Model["api"]): AudioInputFamily {
 /**
  * The audio contract `model`'s wire enforces: its API family's accepted formats and duration cap, narrowed or
  * widened by a host `openaiAudioFormats` allowlist (which carries no duration cap), and the host's KDL
- * `inline-audio-byte-budget` or else the default inline media budget.
+ * `inline-audio-byte-budget` or else the default inline media budget. With `allowGeminiFilesUpload`, official
+ * Gemini takes recordings up to the Files API upload ceiling, which the request path uploads instead of inlining.
  */
-export function audioInputTargetForModel(model: Model): AudioInputTarget {
+export function audioInputTargetForModel(
+	model: Model,
+	options?: { allowGeminiFilesUpload?: boolean },
+): AudioInputTarget {
 	const maxEncodedBytes =
-		resolveInlineAudioByteBudget(model, reachesBudgetedHost(model)) ?? inlineMediaEncodedBudgetForModel(model);
+		options?.allowGeminiFilesUpload === true && isOfficialGeminiModel(model)
+			? Math.ceil((MAX_GEMINI_MEDIA_UPLOAD_BYTES * 4) / 3)
+			: (resolveInlineAudioByteBudget(model, reachesBudgetedHost(model)) ?? inlineMediaEncodedBudgetForModel(model));
 	const allowed = model.compat && "openaiAudioFormats" in model.compat ? model.compat.openaiAudioFormats : undefined;
 	if (allowed && allowed.length > 0) {
 		return {

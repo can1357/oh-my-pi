@@ -20,6 +20,9 @@ function imageSource(context: Context): ImageSource {
 	return contextHasImageUrls(context) ? "url" : "inline";
 }
 
+/** The fallback surface the stream wrapper needs; `LiveImageUrlService` adds Gemini large-media invalidation. */
+export type BlobUrlFallbackBroker = Pick<ImageUrlService, "fallbackContext" | "quarantine">;
+
 /**
  * Wrap `base` with provider-file then URL then inline recovery. `resolveBroker`
  * is consulted per request so live settings changes swap the service;
@@ -28,7 +31,7 @@ function imageSource(context: Context): ImageSource {
  */
 export function wrapStreamFnWithBlobUrlFallback(
 	base: StreamFn,
-	resolveBroker: () => ImageUrlService | undefined,
+	resolveBroker: () => BlobUrlFallbackBroker | undefined,
 	evictionStepPercent?: () => number,
 ): StreamFn {
 	return (model, context, options) => {
@@ -62,7 +65,8 @@ export function wrapStreamFnWithBlobUrlFallback(
 						event.type === "error" &&
 						!sawAttemptContent &&
 						event.error.stopReason === "error" &&
-						!AIError.isContextOverflow(event.error, model.contextWindow ?? undefined)
+						!AIError.isContextOverflow(event.error, model.contextWindow ?? undefined) &&
+						!(source === "provider-file" && AIError.retriable(AIError.classifyMessage(event.error)))
 					) {
 						// Same byte budgets as the first request: a fallback restores inline image, audio, and video bytes.
 						const fallback = clampProviderContextImageBytes(
