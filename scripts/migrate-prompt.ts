@@ -91,7 +91,7 @@ function quoted(value: string): boolean {
 	return value.length >= 2 && (value[0] === '"' || value[0] === "'") && value.at(-1) === value[0];
 }
 
-function valuePath(value: string, scope: Scope | undefined, predicate: boolean): string {
+function valuePath(value: string, scope: Scope | undefined, predicate: boolean, source: string, tag: Tag): string {
 	if (quoted(value) || /^(?:true|false|none|null|undefined|-?(?:\d+\.?\d*|\.\d+))$/.test(value))
 		return value === "null" || value === "undefined" ? "none" : value;
 	let target = scope;
@@ -104,14 +104,22 @@ function valuePath(value: string, scope: Scope | undefined, predicate: boolean):
 		target = undefined;
 		path = path.slice(6);
 	}
-	if (path === "@index") return target ? "loop.index0" : path;
-	if (path === "@first") return target ? "loop.first" : path;
-	if (path === "@last") return target ? "loop.last" : path;
+	// Handlebars spells a parent data reference @../index, not ../@index.
+	// Neither spelling can use v2's `loop` here: it would read the inner loop.
+	if (path.startsWith("@../") || (path.startsWith("@") && target !== scope))
+		throw new MigrationError(source, tag.start, `cannot migrate outer loop metadata '${value}'`);
+	if (scope) {
+		if (path === "@index") return "loop.index0";
+		if (path === "@first") return "loop.first";
+		if (path === "@last") return "loop.last";
+	}
+	if (path.startsWith("@"))
+		throw new MigrationError(source, tag.start, `unsupported Handlebars data reference '${value}'`);
 	if (path === "this") return target?.name ?? path;
 	if (path.startsWith("this.")) return target ? `${target.name}.${path.slice(5)}` : path;
 	path = path.replace(/\.\[(\d+)\]/g, "[$1]");
 	if (path.endsWith(".length")) {
-		const subject = valuePath(path.slice(0, -7), target, false);
+		const subject = valuePath(path.slice(0, -7), target, false, source, tag);
 		return predicate ? subject : `${subject} | length`;
 	}
 	return target ? `${target.name}.${path}` : path;
@@ -130,7 +138,7 @@ function convertExpression(
 		const [word] = words;
 		return word.startsWith("(") && word.endsWith(")")
 			? convertExpression(source, scope, tag, word.slice(1, -1), predicate)
-			: valuePath(word, scope, predicate);
+			: valuePath(word, scope, predicate, source, tag);
 	}
 	const [helper, ...args] = words;
 	const converted = args.map(arg =>
