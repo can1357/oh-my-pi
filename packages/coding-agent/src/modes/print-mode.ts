@@ -757,6 +757,7 @@ async function runPrintModeCore(
 
 	// An --output-schema run reports its yield, never the assistant's prose.
 	let schemaResult: string | undefined;
+	let schemaData: unknown;
 	let schemaFailed = false;
 	if (schemaRun && answered && !signalTeardownActive()) {
 		const finalized = yielded
@@ -793,7 +794,8 @@ async function runPrintModeCore(
 				schemaFailed = true;
 				writeStderrLine(`Error: ${singleLine(finalized.stderr)}`);
 			} else {
-				schemaResult = JSON.stringify(structured?.data);
+				schemaData = structured?.data;
+				schemaResult = JSON.stringify(schemaData);
 				if (structured?.status === "invalid") {
 					writeStderrLine(
 						`Warning: the result does not match --output-schema: ${singleLine(structured.error ?? "")}`,
@@ -830,6 +832,11 @@ async function runPrintModeCore(
 		}
 		if (schemaResult !== undefined) stdout.writeLine(`${schemaResult}\n`);
 		session.setTextOutputCommitted(true);
+	}
+	// JSON mode reports the result text mode prints as its own event: a result sent in sections is
+	// assembled only here, so no single `yield` event in the stream carries it.
+	if (mode === "json" && schemaResult !== undefined) {
+		stdout.writeLine(`${stringifyJsonLine({ type: "output_schema_result", data: schemaData })}\n`);
 	}
 
 	// A turn-fatal exit cannot hold automation for the full normal drain budget. A run

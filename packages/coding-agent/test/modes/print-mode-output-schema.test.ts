@@ -16,7 +16,7 @@ import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-sessi
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { USER_INTERRUPT_LABEL } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { TempDir } from "@oh-my-pi/pi-utils";
+import { isRecord, TempDir } from "@oh-my-pi/pi-utils";
 import * as telemetryExport from "../../src/telemetry-export";
 import * as toolChoice from "../../src/utils/tool-choice";
 import { bareSessionOptions } from "../helpers/sdk-bare-session";
@@ -28,10 +28,16 @@ const SECTIONS_SCHEMA = {
 	required: ["a", "b"],
 };
 
-interface PrintedEvent {
-	type?: unknown;
-	toolName?: string;
-	result?: { details?: { data?: unknown } };
+/** The JSON lines print mode wrote; a line that is not JSON fails the test. */
+function printedLines(stdout: string[]): unknown[] {
+	const { values, done, error } = Bun.JSONL.parseChunk(stdout.join(""));
+	expect({ done, error }).toEqual({ done: true, error: null });
+	return values;
+}
+
+/** The `output_schema_result` events print mode wrote. */
+function resultEvents(stdout: string[]): unknown[] {
+	return printedLines(stdout).filter(line => isRecord(line) && line.type === "output_schema_result");
 }
 
 const FORCED_YIELD: ToolChoice = { type: "function", name: "yield" };
@@ -142,19 +148,31 @@ describe("print mode with an output schema", () => {
 	}
 
 	it.each([
-		["a valid result", { answer: "42" }, 0],
-		["strict data that never fits", { other: 1 }, 4],
-	])("streams only events in json mode and exits by the yield for %s", async (_name, data, code) => {
+		["a valid result", { answer: "42" }, 0, [{ type: "output_schema_result", data: { answer: "42" } }]],
+		["strict data that never fits", { other: 1 }, 4, []],
+	])("streams only events in json mode and exits by the yield for %s", async (_name, data, code, results) => {
 		const mock = createMockModel({ handler: () => yieldCall(data) });
 		expect(await run(mock, { mode: "json" })).toBe(code);
-		const events = stdout
-			.join("")
-			.split("\n")
-			.filter(line => line.length > 0)
-			.map((line): PrintedEvent => JSON.parse(line));
-		expect(events.every(event => typeof event.type === "string")).toBe(true);
-		const yielded = events.findLast(event => event.type === "tool_execution_end" && event.toolName === "yield");
-		expect(yielded?.result?.details?.data).toEqual(data);
+		const lines = printedLines(stdout);
+		expect(lines.every(line => isRecord(line) && typeof line.type === "string")).toBe(true);
+		const yielded = lines.findLast(
+			line => isRecord(line) && line.type === "tool_execution_end" && line.toolName === "yield",
+		);
+		expect(yielded).toMatchObject({ result: { details: { data } } });
+		expect(resultEvents(stdout)).toEqual(results);
+	});
+
+	it("reports a result sent in sections as one assembled event in json mode", async () => {
+		const mock = createMockModel({
+			responses: [
+				yieldSection("a", "1"),
+				prose("section a sent"),
+				yieldSection("b", "2"),
+				yieldRaw({ type: "result" }),
+			],
+		});
+		expect(await run(mock, { mode: "json", schema: SECTIONS_SCHEMA })).toBe(0);
+		expect(resultEvents(stdout)).toEqual([{ type: "output_schema_result", data: { a: "1", b: "2" } }]);
 	});
 
 	it.each([
@@ -594,6 +612,12 @@ describe("print mode with an output schema", () => {
 		expect(await run(mock, { messages: ["/retry"] })).toBe(code);
 		expect(stdout.join("")).toBe(out);
 		expect(mock.calls).toHaveLength(calls);
+	});
+
+	it("reports the result in json mode though a later /retry with nothing to retry exits 1", async () => {
+		const mock = createMockModel({ handler: () => yieldCall({ answer: "first" }) });
+		expect(await run(mock, { mode: "json", messages: ["/retry"] })).toBe(1);
+		expect(resultEvents(stdout)).toEqual([{ type: "output_schema_result", data: { answer: "first" } }]);
 	});
 
 	/** Runs a session whose first model turn starts a background job and answers with `first`; later turns answer with `later`. */
