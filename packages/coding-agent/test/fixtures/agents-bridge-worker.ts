@@ -84,11 +84,13 @@ export interface AgentsProbe {
 	peerSeen(): Promise<{ events: string[]; runStates: string[] }>;
 	/**
 	 * Adopt `id` into the main lifecycle with a reviver that builds a fresh session here; with
-	 * `holdRelease`, its release hook waits for {@link releaseTeardown}.
+	 * `holdRelease` its release hook, with `holdRevive` its reviver, waits for {@link releaseTeardown}.
 	 */
-	adopt(id: string, options?: { holdRelease?: boolean }): Promise<void>;
-	/** Held disposes and release hooks waiting for {@link releaseTeardown}. */
+	adopt(id: string, options?: { holdRelease?: boolean; holdRevive?: boolean }): Promise<void>;
+	/** Held disposes, release hooks and revives waiting for {@link releaseTeardown}. */
 	held(): Promise<number>;
+	/** How many held release hooks and revives saw the `wait` main passed them abort. */
+	abortsSeen(): Promise<number>;
 	/** Whether the local session of `key` was disposed. */
 	disposed(key: string): Promise<boolean>;
 	/** Hold the dispose of the local session of `id` before it closes its session file, after `closed` went out. */
@@ -126,8 +128,10 @@ let gate = Promise.withResolvers<void>();
 let gateOpen = false;
 const teardownGate = Promise.withResolvers<void>();
 let heldTeardowns = 0;
+let abortsSeen = 0;
 
-async function heldUntilReleased(): Promise<void> {
+async function heldUntilReleased(wait?: AbortSignal): Promise<void> {
+	wait?.addEventListener("abort", () => abortsSeen++, { once: true });
 	heldTeardowns++;
 	try {
 		await teardownGate.promise;
@@ -292,13 +296,17 @@ const probe: AgentsProbe = {
 			id,
 			{
 				idleTtlMs: 0,
-				revive: async () => makeSession(id, false),
+				revive: async (_expected, wait) => {
+					if (options?.holdRevive) await heldUntilReleased(wait);
+					return makeSession(id, false);
+				},
 				onRelease: options?.holdRelease ? heldUntilReleased : undefined,
 			},
 			ref,
 		);
 	},
 	held: async () => heldTeardowns,
+	abortsSeen: async () => abortsSeen,
 	holdDispose: async id => {
 		const manager = local(id).sessionManager;
 		const close = manager.close.bind(manager);

@@ -289,8 +289,8 @@ export class RemoteAgentSession implements AgentViewSession {
 	readonly #retainHome: (() => () => void) | undefined;
 	/** Releases of the home-worker holds of commands in flight. */
 	readonly #holds = new Set<() => void>();
-	/** The `wait` of a {@link dispose} whose abort drops {@link #holds}; watched while any is held. */
-	#abandonOn: AbortSignal | undefined;
+	/** The `wait`s of {@link dispose} calls; the first to abort drops {@link #holds}. Watched while any is held. */
+	readonly #abandonOn = new Set<AbortSignal>();
 	readonly #modelRegistry: ModelRegistry | undefined;
 	readonly #asyncJobs: AsyncJobManagerApi | undefined;
 	#state: PublishedSessionState;
@@ -930,8 +930,8 @@ export class RemoteAgentSession implements AgentViewSession {
 
 	/**
 	 * Dispose on the home worker; a session that is already gone counts as disposed. Once `wait`
-	 * aborts, the commands in flight here (this dispose, and any sent before it, also once the home
-	 * closed the session) stop holding the home worker: their answer may never come.
+	 * aborts, every command in flight here (this dispose included, also once the home closed the
+	 * session) stops holding the home worker: their answer may never come.
 	 */
 	async dispose(options?: AgentSessionDisposeOptions, wait?: AbortSignal): Promise<void> {
 		const disposing = this.#closed === undefined ? this.#command("dispose", options) : undefined;
@@ -949,17 +949,21 @@ export class RemoteAgentSession implements AgentViewSession {
 			this.#dropHolds();
 			return;
 		}
-		if (this.#holds.size === 0 || this.#abandonOn) return;
-		this.#abandonOn = wait;
+		if (this.#holds.size === 0 || this.#abandonOn.has(wait)) return;
+		this.#abandonOn.add(wait);
 		wait.addEventListener("abort", this.#dropHolds, { once: true });
 	}
 
 	readonly #dropHolds = (): void => {
 		for (const release of this.#holds) release();
 		this.#holds.clear();
-		this.#abandonOn?.removeEventListener("abort", this.#dropHolds);
-		this.#abandonOn = undefined;
+		this.#unwatchAbandon();
 	};
+
+	#unwatchAbandon(): void {
+		for (const wait of this.#abandonOn) wait.removeEventListener("abort", this.#dropHolds);
+		this.#abandonOn.clear();
+	}
 
 	/** Bridge only: merge a state patch from the publisher. */
 	applyPatch(patch: Partial<PublishedSessionState>): void {
@@ -1313,10 +1317,7 @@ export class RemoteAgentSession implements AgentViewSession {
 			if (release) {
 				this.#holds.delete(release);
 				release();
-				if (this.#holds.size === 0) {
-					this.#abandonOn?.removeEventListener("abort", this.#dropHolds);
-					this.#abandonOn = undefined;
-				}
+				if (this.#holds.size === 0) this.#unwatchAbandon();
 			}
 		}
 	}

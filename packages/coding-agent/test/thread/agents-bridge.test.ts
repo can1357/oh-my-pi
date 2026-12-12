@@ -403,29 +403,36 @@ describe("agent bridging across subagent workers", () => {
 	});
 
 	it.each([
-		{ held: "its dispose", holdRelease: false, before: undefined },
-		{ held: "its release hook", holdRelease: true, before: undefined },
-		{ held: "the dispose of a park started before teardown", holdRelease: false, before: "park" },
-		{ held: "the dispose of a release started before teardown", holdRelease: false, before: "release" },
+		{ held: "its dispose", hold: "dispose", before: undefined, signalled: 0 },
+		{ held: "its release hook", hold: "release", before: undefined, signalled: 1 },
+		{ held: "the dispose of a park started before teardown", hold: "dispose", before: "park", signalled: 0 },
+		{ held: "the dispose of a release started before teardown", hold: "dispose", before: "release", signalled: 0 },
+		{ held: "a revive started before teardown", hold: "revive", before: "revive", signalled: 1 },
 	] as const)(
 		"stops holding the home worker at lifecycle teardown's deadline while $held is held",
-		async ({ holdRelease, before }) => {
+		async ({ hold, before, signalled }) => {
 			const { worker, probe } = await startWorker();
 			await probe.open("Stuck", {});
-			await probe.adopt("Stuck", { holdRelease });
+			await probe.adopt("Stuck", { holdRelease: hold === "release", holdRevive: hold === "revive" });
 			const lifecycle = AgentLifecycleManager.global();
 			await waitFor(() => lifecycle.has("Stuck"));
-			if (!holdRelease) await probe.holdDispose("Stuck");
+			if (hold === "dispose") await probe.holdDispose("Stuck");
 			if (before === "park") void lifecycle.park("Stuck");
 			if (before === "release") void lifecycle.release("Stuck");
+			if (before === "revive") {
+				await lifecycle.park("Stuck");
+				void lifecycle.ensureLive("Stuck").catch(() => {});
+			}
 			if (before) await waitFor(async () => (await probe.held()) === 1);
 
 			await lifecycle.dispose(Date.now() + 50);
 
 			// The held call never answers before the deadline; past it, it no longer keeps the worker.
+			await waitFor(async () => (await probe.held()) === 1);
 			await waitFor(() => worker.load === 0, 2_000);
-			expect(await probe.held()).toBe(1);
 			expect(worker.alive).toBe(true);
+			// A worker-side hook or reviver gets main's deadline signal over the link.
+			await waitFor(async () => (await probe.abortsSeen()) === signalled);
 			await probe.releaseTeardown();
 		},
 	);
