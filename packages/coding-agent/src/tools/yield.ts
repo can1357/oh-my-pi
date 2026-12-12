@@ -362,8 +362,8 @@ export class YieldTool implements AgentTool<TSchema, YieldDetails> {
 	readonly #parameters: TSchema;
 	#workPoolBatchKey = "";
 	/**
-	 * Item id → id of the tool call whose accepted yield reserved it, or a private token once a later call
-	 * reuses that id. Cleared when the batch is replaced.
+	 * Item id → id of the tool call whose accepted yield reserved it, or a private token once its run has
+	 * ended (see {@link retireReservationOwners}). Cleared when the batch is replaced.
 	 */
 	readonly #workPoolReservations = new Map<string, string | symbol>();
 
@@ -505,11 +505,6 @@ export class YieldTool implements AgentTool<TSchema, YieldDetails> {
 		context?: AgentToolContext,
 	): Promise<AgentToolResult<YieldDetails>> {
 		signal?.throwIfAborted();
-		// Call ids are unique within one run only, and reservations outlive it: a call that reuses an earlier
-		// run's id must not own (and so release) what that finished call reserved.
-		for (const [itemId, owner] of this.#workPoolReservations) {
-			if (owner === toolCallId) this.#workPoolReservations.set(itemId, Symbol(toolCallId));
-		}
 		const result = this.#submit(toolCallId, params);
 		const forcedFinal = this.#runEndsOnForcedYield();
 		const forcedBatchYield = forcedFinal && this.#workPoolBatchKey !== "";
@@ -565,11 +560,23 @@ export class YieldTool implements AgentTool<TSchema, YieldDetails> {
 	 * item was not delivered, so its key must be resendable and must not count toward the pool. Only the
 	 * call that owns a reservation releases it: a call the tool rejected owns nothing, and a repeated
 	 * release, or one after a resend re-reserved the key under another call, finds no reservation of its
-	 * own. A replaced batch has no reservations left.
+	 * own. A replaced batch has no reservations left. Reservations of an earlier run are retired at the run
+	 * boundary, so a call that reuses such a run's id, even one rejected before `execute`, frees nothing.
 	 */
 	releaseRejected(toolCallId: string): void {
 		for (const [itemId, owner] of this.#workPoolReservations) {
 			if (owner === toolCallId) this.#workPoolReservations.delete(itemId);
+		}
+	}
+
+	/**
+	 * Called when a run starts. Provider call ids are unique within one run only, while reservations outlive
+	 * it: re-key every reservation to a private token so a call of the new run that reuses an earlier id
+	 * cannot release what the earlier call reserved.
+	 */
+	retireReservationOwners(): void {
+		for (const [itemId, owner] of this.#workPoolReservations) {
+			if (typeof owner === "string") this.#workPoolReservations.set(itemId, Symbol(owner));
 		}
 	}
 
@@ -844,6 +851,12 @@ function remainingItemsText(index: number | undefined, remaining: readonly WorkP
 export function releaseRejectedYield(tool: AgentTool | undefined, toolCallId: string): void {
 	if (tool && "releaseRejected" in tool && typeof tool.releaseRejected === "function")
 		tool.releaseRejected(toolCallId);
+}
+
+/** Retire the reservation owners of finished runs, through either a native tool or an `ExtensionToolWrapper` proxy. */
+export function retireYieldReservationOwners(tool: AgentTool | undefined): void {
+	if (tool && "retireReservationOwners" in tool && typeof tool.retireReservationOwners === "function")
+		tool.retireReservationOwners();
 }
 
 interface TurnStateResettable {

@@ -306,7 +306,7 @@ import type { ImageAttachmentEntry, ToolSession } from "../tools";
 import { resolveApproval } from "../tools/approval";
 import { type AskToolDetails } from "../tools/details/ask";
 import { recoverAskHtml } from "../tools/ask";
-import { releaseRejectedYield } from "../tools/yield";
+import { releaseRejectedYield, retireYieldReservationOwners } from "../tools/yield";
 import {
 	armIdleCloseForOwner,
 	cancelIdleCloseForOwner,
@@ -5803,6 +5803,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// A fresh run supersedes the previously settled (and pruned) refusal
 		// turn: state-based lookups take over again.
 		if (event.type === "agent_start") {
+			retireYieldReservationOwners(this.getToolByName("yield"));
 			this.#activeAgentPromptGeneration = eventPromptGeneration;
 			// A run resumed from an unpaired assistant tail (retry of a failed tool
 			// batch) executes that turn's calls without a new message_end.

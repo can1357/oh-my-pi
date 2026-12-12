@@ -41,13 +41,42 @@ describe("workpool yields under the forced last reminder", () => {
 		return { ends, requests };
 	}
 
-	it("keeps a reservation when a later run reuses its call id for a rejected duplicate", async () => {
+	it("keeps a reservation when a later run reuses its call id for a call blocked before it executes", async () => {
 		// Providers make call ids unique within one run only; reservations outlive the run.
-		const tool = new YieldTool(toolSession({}, 2));
-		await tool.execute("x", { key: 1, data: "one" });
-		await expect(tool.execute("x", { key: 1, data: "again" })).rejects.toThrow(/already submitted/);
-		tool.releaseRejected("x");
-		await expect(tool.execute("y", { key: 1, data: "again" })).rejects.toThrow(/already submitted/);
+		const owner: { session?: AgentSession } = {};
+		const { session, agent } = harness.create({
+			tools: [new YieldTool(toolSession(owner, 2))],
+			mock: {
+				responses: [
+					[yieldCall("x", { key: 1, data: "one" })],
+					["first run over"],
+					// A hook blocks key 99, so this call never reaches the tool.
+					[yieldCall("x", { key: 99, data: "bad" })],
+					[yieldCall("z", { key: 1, data: "again" })],
+					[yieldCall("w", { key: 2, data: "two" })],
+				].map(content => ({ content })),
+			},
+			agent: { getToolContext: toolContext },
+		});
+		owner.session = session;
+		const sessionHook = agent.beforeToolCall;
+		agent.beforeToolCall = (ctx, signal) =>
+			isRecord(ctx.args) && ctx.args.key === 99
+				? { block: true, reason: "blocked by hook" }
+				: sessionHook?.(ctx, signal);
+		const ends: Array<[string, boolean | undefined]> = [];
+		session.subscribe(event => {
+			if (event.type === "tool_execution_end") ends.push([event.toolCallId, event.isError]);
+		});
+		await session.prompt("first run");
+		session.forcedFinalYield = true;
+		await session.prompt("second run");
+		expect(ends).toEqual([
+			["x", false],
+			["x", true],
+			["z", true],
+			["w", false],
+		]);
 	});
 
 	it("accepts every keyed yield of one message, then ends the run", async () => {
