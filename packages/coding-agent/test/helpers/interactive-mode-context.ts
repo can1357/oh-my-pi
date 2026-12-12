@@ -527,6 +527,7 @@ export function createInteractiveModeContext(overrides: ContextOverrides = {}): 
 				renderer: customType => built.viewSession.extensionRunner?.getMessageRenderer(customType),
 				onRenderError: () => {},
 				imageLinks: () => undefined,
+				audioFile: () => undefined,
 				skillPath: () => undefined,
 				actions: () => false,
 				hour12: () => undefined,

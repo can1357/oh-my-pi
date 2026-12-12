@@ -14,7 +14,7 @@
  *   its tag closes (so a picture streams in at the size it keeps). There,
  *   consecutive pictures share a `col` (role `omp.embeds`) Tern lays out
  *   side by side.
- * - Thinking is a quiet collapsible `section`: "Thinking…" with a starburst,
+ * - A run of thinking items shares one collapsible `section`: "Thinking…" with a starburst,
  *   a ticking timer and tok/s while it streams, then "Thought for 12s"
  *   (folded unless thinking stays expanded). Hidden thinking shows only the
  *   live head.
@@ -32,7 +32,7 @@
  *
  * Terminal look: `omp.assistant` (`src/ui/styles/messages/assistant.ts`).
  */
-import type { AssistantMessage, ImageContent } from "@oh-my-pi/pi-ai";
+import type { AssistantMessage, ImageContent, ThinkingContent } from "@oh-my-pi/pi-ai";
 import { presentNarrationAsAnswer } from "@oh-my-pi/pi-ai/utils/narration";
 import {
 	computed,
@@ -220,7 +220,6 @@ type Part =
 	| { kind: "embeds"; html: readonly string[] }
 	| {
 			kind: "thinking";
-			index: number;
 			text: string;
 			marks?: readonly TspSpan[];
 			termChips?: readonly RichTextTermChip[];
@@ -272,8 +271,26 @@ interface ThinkingClock {
 
 type ThinkingPart = Extract<Part, { kind: "thinking" }>;
 
+/** Display-only: each provider item keeps its own timing, signature and extension context. */
+interface ThinkingRun {
+	first: number;
+	last: number;
+	text: string;
+	took?: number;
+	start?: number;
+	tokens: number;
+	extensions?: Extract<Part, { kind: "thinkingExtension" }>[];
+}
+
 function hasVisibleText(content: AssistantMessage["content"][number]): boolean {
 	return content.type === "text" && canonicalizeMessage(content.text) !== "";
+}
+
+function thinkingText(block: ThinkingContent & { rawThinking?: string }, proseOnly: boolean): string | undefined {
+	// The streaming reveal already folded the displayed prefix. Don't strip its fences a second time.
+	const raw = block.rawThinking;
+	const text = raw === undefined ? formatThinkingForDisplay(block.thinking, proseOnly) : block.thinking;
+	return hasDisplayableThinking(raw ?? block.thinking, text) ? text.trim() : undefined;
 }
 
 /** Index of the thinking block being produced right now, if the tail of an unsettled reply is thinking. */
@@ -410,22 +427,19 @@ export function AssistantMessageBlock(props: { model: AssistantMessageModel }): 
 		const links = read(model.linkTargets);
 		const proseOnly = model.proseOnlyThinking ?? true;
 		let tailIndex = -1;
-		for (let i = 0; i < answer.content.length; i++) {
-			const content = answer.content[i]!;
-			if (hasVisibleText(content) || (content.type === "thinking" && canonicalizeMessage(content.thinking))) {
+		let lastVisible = -1;
+		for (let i = displayed.content.length - 1; i >= 0; i--) {
+			const content = displayed.content[i]!;
+			if (hasVisibleText(content) || (content.type === "thinking" && thinkingText(content, proseOnly))) {
 				tailIndex = i;
+				if (lastVisible < 0) lastVisible = i;
+				break;
+			}
+			if (lastVisible < 0 && content.type === "image" && content.data && content.mimeType && showImages) {
+				lastVisible = i;
 			}
 		}
-		const visibleAfter = (from: number): boolean =>
-			displayed.content
-				.slice(from + 1)
-				.some(
-					c =>
-						hasVisibleText(c) ||
-						(c.type === "image" && !!c.data && !!c.mimeType) ||
-						(c.type === "thinking" &&
-							hasDisplayableThinking(c.thinking, formatThinkingForDisplay(c.thinking, proseOnly))),
-				);
+		const liveThought = live && tail !== undefined ? tailIndex : -1;
 		const toggles = toggled();
 		const tokens = answer.usage.reasoningTokens ?? answer.usage.output;
 		const textRenderers = read(model.textRenderers) ?? [];
@@ -433,11 +447,39 @@ export function AssistantMessageBlock(props: { model: AssistantMessageModel }): 
 		const offset = model.contentOffset ?? 0;
 		let view: AssistantMessage | undefined;
 		let thinkingIndex = 0;
+		let run: ThinkingRun | undefined;
+		const finishThinking = () => {
+			if (!run) return;
+			// Keep the first key (and any fold choice) as the provider opens more reasoning items.
+			const { first, last, text, took, start, tokens, extensions } = run;
+			run = undefined;
+			const streaming = live && last === tailIndex;
+			const thinkingLive = last === liveThought;
+			const shown = providerTextView(text, obfuscator, streaming, wireRefs);
+			out.set(`k${first}`, {
+				kind: "thinking",
+				text: shown?.text ?? text,
+				marks: shown?.marks,
+				termChips: shown?.termChips,
+				live: thinkingLive,
+				stream: streaming,
+				collapsed: toggles.get(first) ?? (!thinkingLive && !expand),
+				tokens,
+				start,
+				took: thinkingLive ? undefined : took,
+				hidden: hide,
+				spaceAfter: lastVisible > last,
+			});
+			if (extensions) {
+				for (const extension of extensions) out.set(`x${extension.contentIndex - offset}`, extension);
+			}
+		};
 		for (let i = 0; i < displayed.content.length; i++) {
 			const content = displayed.content[i]!;
 			const streaming = live && i === tailIndex;
-			if (content.type === "thinking") thinkingIndex++;
-			if (content.type === "text" && canonicalizeMessage(content.text)) {
+			if (content.type === "text" && !canonicalizeMessage(content.text)) continue;
+			if (content.type !== "thinking") finishThinking();
+			if (content.type === "text") {
 				const rendered =
 					textRenderers.length > 0
 						? renderAssistantText(
@@ -533,12 +575,10 @@ export function AssistantMessageBlock(props: { model: AssistantMessageModel }): 
 					} else if (figure.kind !== "chart") out.set(`${figure.kind}:${slot()}`, figure);
 				}
 			} else if (content.type === "thinking") {
-				// A display message's thinking (`rawThinking` set) is already formatted: formatting it again
-				// would strip its fences a second time.
-				const raw = (content as { rawThinking?: string }).rawThinking;
-				const text = raw !== undefined ? content.thinking : formatThinkingForDisplay(content.thinking, proseOnly);
-				if (!hasDisplayableThinking(raw ?? content.thinking, text)) continue;
-				const thinkingLive = streaming && tail === i;
+				const ordinal = thinkingIndex++;
+				const text = thinkingText(content, proseOnly);
+				if (!text) continue;
+				const thinkingLive = i === liveThought;
 				let clock = clocks.get(i);
 				if (thinkingLive) {
 					if (clock) clock.tokens = tokens || clock.tokens;
@@ -547,35 +587,32 @@ export function AssistantMessageBlock(props: { model: AssistantMessageModel }): 
 					clock.end = untrack(now);
 				}
 				if (hide) continue;
-				const source = text.trim();
-				const shown = providerTextView(source, obfuscator, streaming, wireRefs);
-				out.set(`k${i}`, {
-					kind: "thinking",
-					index: i,
-					text: shown?.text ?? source,
-					marks: shown?.marks,
-					termChips: shown?.termChips,
-					live: thinkingLive,
-					stream: streaming,
-					collapsed: toggles.get(i) ?? (hide || (!thinkingLive && !expand)),
-					tokens: thinkingLive ? tokens : (clock?.tokens ?? 0),
-					start: clock?.start,
-					took: content.duration ?? (clock?.end === undefined ? undefined : clock.end - clock.start),
-					hidden: hide,
-					spaceAfter: visibleAfter(i),
-				});
-				if (!hide && thinkingRenderers.length > 0) {
-					out.set(`x${i}`, {
+				const took = content.duration ?? (clock?.end === undefined ? undefined : clock.end - clock.start);
+				const count = thinkingLive ? tokens : (clock?.tokens ?? 0);
+				if (!run) {
+					run = { first: i, last: i, text, took, start: clock?.start, tokens: count };
+				} else {
+					run.last = i;
+					run.text += `\n\n${text}`;
+					run.start ??= clock?.start;
+					if (took !== undefined) run.took = (run.took ?? 0) + took;
+					run.tokens = count || run.tokens;
+				}
+				if (thinkingRenderers.length > 0) {
+					(run.extensions ??= []).push({
 						kind: "thinkingExtension",
 						contentIndex: offset + i,
-						thinkingIndex: thinkingIndex - 1,
+						thinkingIndex: ordinal,
 						text: providerDisplayText(content.thinking, obfuscator, streaming),
 					});
 				}
+				// Plain terminals render independent Markdown blocks, with extension output beneath each.
+				if (!native) finishThinking();
 			} else if (content.type === "image" && content.data && content.mimeType && showImages) {
 				out.set(`i${i}`, { kind: "image", image: content, tool: false });
 			}
 		}
+		finishThinking();
 		// What the turn's reads showed the agent: a gallery on a native host, the images inline on a terminal.
 		const toolMedia = read(model.toolResultMedia);
 		if (toolMedia?.size && showImages && flag(model.showToolResultImages, true)) {

@@ -66,6 +66,6 @@ describe("/pin and /unpin slash commands", () => {
 	])("reports a missing target for session %j and %j", async (active, input, message) => {
 		const h = harness(active);
 		expect(await h.run(input)).toBe(true);
-		expect(h.showStatus).toHaveBeenCalledWith(message);
+		expect(h.showWarning).toHaveBeenCalledWith(message);
 	});
 });

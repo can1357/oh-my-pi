@@ -685,8 +685,9 @@ describe("serviceTierFor", () => {
 			makeModel("openai-codex/gpt-6-astra", { api: "openai-codex-responses", reasoning: true, serviceTiers });
 
 		expect(tierFor(openai, firstParty)).toBe("ultrafast");
-		// Codex realizes it only when discovery advertises it, so the browser must not label a dropped tier.
-		expect(tierFor(openai, codex())).toBeUndefined();
+		// Codex sends Ultrafast only when discovery advertises it; the selection degrades to Fast otherwise.
+		expect(tierFor(openai, codex())).toBe("priority");
+		expect(tierFor(openai, codex(["priority"]))).toBe("priority");
 		expect(tierFor(openai, codex(["ultrafast"]))).toBe("ultrafast");
 		expect(tierFor(openai, anthropic)).toBeUndefined();
 		// Anthropic realizes priority through fast mode, so no served tier is ever recorded for it.

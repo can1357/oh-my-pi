@@ -166,7 +166,7 @@ function blendedPrice(item: ModelBrowserItem): number | undefined {
  * `(Thinking)`, `(xhigh)`); `(Fast)` or `(Preview)` stay, as their rows are models of their own.
  */
 const ROUTE_NOTE =
-	/\s*\((?:thinking|reasoning|non-reasoning|batch|free|exacto|nitro|beta|no zdr|global|us|eu|apac|au|jp|india|canada|govcloud|minimal|low|medium|high|xhigh|max)\)\s*$/i;
+	/\s*\((?:thinking|reasoning|non-reasoning|batch|free|exacto|nitro|beta|no zdr|global|us|eu|apac|au|jp|india|canada|govcloud|minimal|low|medium|high|xhigh|max|persistent)\)\s*$/i;
 
 /** A catalog name without a `Vendor: ` lead, wrapper tags or a trailing route note; undefined when only the id is left. */
 function cleanName(item: ModelBrowserItem): string | undefined {

@@ -167,7 +167,9 @@ or any other official-only behavior. Chaining requires `sessionId` and
 
 ### The effort model
 
-The canonical intensity scale is the `Effort` enum (`packages/catalog/src/effort.ts`): `minimal`, `low`, `medium`, `high`, `xhigh`, `max`.
+The ordinary reasoning depths are `minimal`, `low`, `medium`, `high`, `xhigh`, `max`.
+`persistent` is a separate, opt-in mode. On supported Codex models it maps to wire effort
+`disabled`, not `none`. Neither automatic selection nor a request for the greatest depth activates it.
 
 Per-model capabilities live in `ThinkingConfig` (`packages/catalog/src/types.ts`), resolved at build time by `resolveModelPolicy` (`packages/catalog/src/compat/resolve.ts`). Explicit spec metadata wins; KDL rules and identity/API fallbacks fill absent fields:
 
