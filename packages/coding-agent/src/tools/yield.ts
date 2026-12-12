@@ -362,8 +362,8 @@ export class YieldTool implements AgentTool<TSchema, YieldDetails> {
 	readonly #parameters: TSchema;
 	#workPoolBatchKey = "";
 	/**
-	 * Item id → id of the tool call whose accepted yield reserved it, or a private token once its run has
-	 * ended (see {@link retireReservationOwners}). Cleared when the batch is replaced.
+	 * Item id → id of the tool call whose accepted yield reserved it, or a private token once the next run
+	 * starts (see {@link retireReservationOwners}). Cleared when the batch is replaced.
 	 */
 	readonly #workPoolReservations = new Map<string, string | symbol>();
 

@@ -5803,6 +5803,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// A fresh run supersedes the previously settled (and pruned) refusal
 		// turn: state-based lookups take over again.
 		if (event.type === "agent_start") {
+			// Call ids are unique within one run only. The loop emits agent_start before it requests or
+			// dispatches anything, so no call of this run holds a reservation yet.
 			retireYieldReservationOwners(this.getToolByName("yield"));
 			this.#activeAgentPromptGeneration = eventPromptGeneration;
 			// A run resumed from an unpaired assistant tail (retry of a failed tool
