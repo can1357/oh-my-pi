@@ -12,9 +12,11 @@ Don't trunc output by habit, result will be summarized and saved as an artifact.
 {% if hasLaunch %}
 Long-lived services:
 - Use `name` for a supervised server, `ready` to await startup. No command `timeout`; pty defaults true.
+- Named services run the embedded shell in a separate process: built-in utilities remain available, but session commands such as `o2ctl` and mounted tools do not. To stop a service, use a separate `write` to `proc://<name>/kill`.
 - ready needs log regex or port (both if given); host defaults localhost, ready.timeout 30s.
 - `notify` (regex) sends each matching output line as a follow-up while the service runs.
 {% if canManageServices %}
+- Run `o2ctl services` in a separate ordinary embedded bash call, not inside the service command.
 - `o2ctl services add <name> <pid|%job>` adopts a job you intentionally backgrounded. NEVER adopt another tool's self-managed daemon.
 - `o2ctl services list`, `status <name>`, `logs <name> [--lines N]`, `restart <name>`, `stop <name>`, `detach <name>` (unregisters an adopted service without stopping it).
 {% endif %}
