@@ -4,7 +4,9 @@
  * rest as scrolling details, command segments tinted by whether a rule
  * allowed them), the choices (remember across sessions, per-grant scopes,
  * once, for the session, deny), and Deny/Approve buttons; `Details` swaps in
- * the full prompt when there is one.
+ * the full prompt when there is one. When the prompt already shows every
+ * detail whole (nothing added, no row cut where the terminal painted it),
+ * the expand key stays the transcript's tool-output toggle.
  *
  * Enter and the approve keys are ignored for {@link APPROVE_ARM_MS} after the
  * prompt opens, so a key already in flight cannot answer it. With a draft
@@ -125,8 +127,14 @@ export function ApprovalDialog(props: ApprovalDialogProps): JSXNode {
 	const summary = promptLines(props.prompt);
 	const title = summary[0] ?? "";
 	const full = options.fullPrompt === undefined ? undefined : promptLines(options.fullPrompt).slice(1);
+	const rows = summary.slice(1);
 	const grants = options.grants ?? [];
 	const expanded = signal(false);
+	// Ctrl+O reveals something when the full details add rows, or wrap a row the terminal cut where it last
+	// painted the box (a long command; unpainted, under the native renderer, any row may be cut). Otherwise
+	// (an edit's `File:` row that fits) it stays the transcript's, which grows the call's diff there (#11638).
+	const adds = full !== undefined && full.join("\n") !== rows.join("\n");
+	const clip: { cut?: boolean } = {};
 	const remember = signal(false);
 	const scroll = signal<ScrollRequest>({ by: "start", n: 0 });
 	const ids = [
@@ -194,7 +202,7 @@ export function ApprovalDialog(props: ApprovalDialogProps): JSXNode {
 		expanded.set(!untrack(expanded));
 		offset.set(0);
 	};
-	const details = (): string[] => (expanded() && full ? full : summary.slice(1));
+	const details = (): string[] => (expanded() && full ? full : rows);
 	// The countdown: restarted by every key, it denies when it runs out.
 	const timeout = options.timeout !== undefined && options.timeout > 0 ? options.timeout : undefined;
 	let timer: Timer | undefined;
@@ -226,6 +234,8 @@ export function ApprovalDialog(props: ApprovalDialogProps): JSXNode {
 				draftHost: options.draft !== undefined,
 				strict,
 				expandable: full !== undefined,
+				adds,
+				clip,
 				expanded: expanded(),
 				offset: offset(),
 			})}
@@ -237,7 +247,7 @@ export function ApprovalDialog(props: ApprovalDialogProps): JSXNode {
 					return true;
 				}
 				if (matchesAnyKey(key, appToolsExpandKeys())) {
-					if (!full) return false;
+					if (!full || (!untrack(expanded) && !adds && clip.cut === false)) return false;
 					toggle();
 					return true;
 				}
