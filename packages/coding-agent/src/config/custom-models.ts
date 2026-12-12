@@ -159,7 +159,7 @@ export function finalizeCustomModel(resolvedModel: CustomModelOverlay, options: 
 			reference,
 			resolvedModel.providerType ?? resolvedModel.provider,
 		),
-		input: input as ("text" | "image")[],
+		input: input as ("text" | "image" | "audio")[],
 		imageInputDecoder: resolvedModel.imageInputDecoder,
 		imageCountBudget: resolvedModel.imageCountBudget,
 		snapcompactShape: resolvedModel.snapcompactShape,

@@ -20,7 +20,7 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import type { AgentMessage, AgentState } from "@oh-my-pi/pi-agent-core";
-import type { AssistantMessage, ImageContent, TextContent } from "@oh-my-pi/pi-ai";
+import type { AssistantMessage, UserContentBlock } from "@oh-my-pi/pi-ai";
 import { dropToolCallReasoningDetail } from "@oh-my-pi/pi-ai/providers/openai-completions";
 import { dropReasoningDetailsEnvelopes } from "@oh-my-pi/pi-ai/utils/reasoning-source";
 import { $which, isRecord, logger } from "@oh-my-pi/pi-utils";
@@ -128,7 +128,7 @@ function collectShareRegexSecretValues(o: SecretObfuscator, data: SessionData): 
 		if (!isRecord(value)) return;
 		for (const item of Object.values(value)) addJsonStrings(item);
 	};
-	const addContent = (content: string | (TextContent | ImageContent)[]): void => {
+	const addContent = (content: string | UserContentBlock[]): void => {
 		if (typeof content === "string") {
 			add(content);
 			return;
@@ -152,7 +152,7 @@ function collectShareRegexSecretValues(o: SecretObfuscator, data: SessionData): 
 			case "custom":
 			case "hookMessage":
 			case "toolResult":
-				addContent(message.content as string | (TextContent | ImageContent)[]);
+				addContent(message.content as string | UserContentBlock[]);
 				return;
 			case "assistant":
 				add(message.errorMessage);
@@ -320,7 +320,7 @@ function redactShareEntry(
 		case "custom_message":
 			return {
 				...entry,
-				content: redactShareContent(o, entry.content, sharedRegexSecretValues),
+				content: redactShareContent(o, entry.content, sharedRegexSecretValues) as typeof entry.content,
 				details: undefined,
 			};
 		case "custom":
@@ -361,9 +361,9 @@ function redactShareEntry(
 
 function redactShareContent(
 	o: SecretObfuscator,
-	content: string | (TextContent | ImageContent)[],
+	content: string | UserContentBlock[],
 	sharedRegexSecretValues: ReadonlySet<string>,
-): string | (TextContent | ImageContent)[] {
+): string | UserContentBlock[] {
 	if (typeof content === "string") return o.obfuscate(content, sharedRegexSecretValues);
 	return content.map(block =>
 		block.type === "text" ? { ...block, text: o.obfuscate(block.text, sharedRegexSecretValues) } : block,
@@ -418,7 +418,7 @@ function redactShareMessage(
 			return {
 				...message,
 				details: undefined,
-				content: redactShareContent(o, message.content, sharedRegexSecretValues) as (TextContent | ImageContent)[],
+				content: redactShareContent(o, message.content, sharedRegexSecretValues) as UserContentBlock[],
 			};
 		case "assistant":
 			// Drop opaque provider-replay state (encrypted reasoning / native history) the viewer
@@ -492,7 +492,7 @@ function redactShareMessage(
 				blocks:
 					message.blocks === undefined
 						? undefined
-						: (redactShareContent(o, message.blocks, sharedRegexSecretValues) as (TextContent | ImageContent)[]),
+						: (redactShareContent(o, message.blocks, sharedRegexSecretValues) as typeof message.blocks),
 			};
 		case "fileMention":
 			return {

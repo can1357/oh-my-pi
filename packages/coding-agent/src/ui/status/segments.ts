@@ -6,6 +6,7 @@
 import { pathToFileURL } from "node:url";
 import type { SymbolSet } from "@oh-my-pi/pi-tui/theme/contract";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
+import { thinkingColor } from "@oh-my-pi/pi-tui/theme/schema";
 import { formatDuration, formatNumber } from "@oh-my-pi/pi-utils";
 import type { TspSpan, TspTone } from "@oh-my-pi/pi-wire";
 import type { StatusLineSegmentId } from "../../config/status-line-schema";
@@ -237,8 +238,8 @@ function modelSeg(input: SegInput): SegView {
 
 /** Theme token of a thinking level's color. */
 function thinkingToken(level: string): string {
-	const known = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
-	return known.includes(level) ? `thinking${level[0]!.toUpperCase()}${level.slice(1)}` : "muted";
+	const color = thinkingColor(level);
+	return color === "thinkingOff" && level !== "off" ? "muted" : color;
 }
 
 function loopLimit(limit: NonNullable<StatusFacts["loop"]>["limit"], now: number): string | undefined {

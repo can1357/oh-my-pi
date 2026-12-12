@@ -68,7 +68,7 @@ function requestContent(messages: readonly Message[] = []): { text: string; imag
 	);
 	return {
 		text: blocks.flatMap(block => (block.type === "text" ? [block.text] : [])).join("\n"),
-		images: blocks.flatMap(block => (block.type === "text" ? [] : [block.data])),
+		images: blocks.flatMap(block => (block.type === "image" ? [block.data] : [])),
 	};
 }
 

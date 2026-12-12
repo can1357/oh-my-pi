@@ -6,7 +6,7 @@
  * - `omp --mode json "prompt"` - JSON event stream
  */
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
-import type { ImageContent } from "@oh-my-pi/pi-ai";
+import type { AudioContent, ImageContent } from "@oh-my-pi/pi-ai";
 import { presentNarrationAsAnswer } from "@oh-my-pi/pi-ai/utils/narration";
 import { $flag, isRecord, logger, postmortem, sanitizeText, stringifyJsonLine } from "@oh-my-pi/pi-utils";
 import { getSkillSlashCommandName } from "../extensibility/skills";
@@ -62,6 +62,8 @@ export interface PrintModeOptions {
 	initialMessage?: string;
 	/** Images to attach to the initial message */
 	initialImages?: ImageContent[];
+	/** Audio recordings to attach to the initial message */
+	initialAudios?: AudioContent[];
 	/** Offset in `initialMessage` where the positional prompt starts, after stdin and `@file` text. */
 	initialCommandStart?: number;
 	/** If true, include thinking blocks in text output */
@@ -235,6 +237,7 @@ async function runPrintModeCore(
 		messages = [],
 		initialMessage,
 		initialImages,
+		initialAudios,
 		initialCommandStart,
 		printThoughts,
 		planYolo = false,
@@ -612,6 +615,7 @@ async function runPrintModeCore(
 		text: string,
 		images?: PrintModeOptions["initialImages"],
 		commandStart?: number,
+		audios?: PrintModeOptions["initialAudios"],
 	): Promise<void> => {
 		if (!(await prepareAgentTurn())) return;
 		admittedAgentTurn = true;
@@ -621,13 +625,13 @@ async function runPrintModeCore(
 			forgetYield();
 			consecutiveYieldErrors = 0;
 		}
-		await logger.time("print:prompt", () => submitCliPrompt(cliPromptHost, text, { images, commandStart }));
+		await logger.time("print:prompt", () => submitCliPrompt(cliPromptHost, text, { images, audios, commandStart }));
 	};
 
 	// Inputs run in order. The merged stdin/@file message is never dispatched
 	// (see dispatchCliMessage): it always prompts the model with its text.
 	if (initialMessage !== undefined) {
-		await promptTurn(initialMessage, initialImages, initialCommandStart);
+		await promptTurn(initialMessage, initialImages, initialCommandStart, initialAudios);
 	}
 	// Remaining messages are CLI-authored: dispatch the recovery command as
 	// reached, prompt everything else.

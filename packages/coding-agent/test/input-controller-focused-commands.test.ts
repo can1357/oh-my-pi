@@ -284,7 +284,7 @@ describe("focused subagent view slash commands", () => {
 		expect(complete("")?.map(row => row.value)).toEqual(["on", "off", "status", "dump"]);
 		t.editor.setText("pending draft");
 		await t.controller.runInlineBuiltin("advisor", "configure");
-		expect(t.ctx.showStatus).toHaveBeenCalledWith(expect.stringContaining("return first"));
+		expect(t.ctx.showStatus).toHaveBeenCalledWith(expect.stringContaining("return first"), expect.anything());
 		expect(showAdvisorConfigure).not.toHaveBeenCalled();
 		expect(t.editor.text()).toBe("pending draft");
 	});
@@ -304,7 +304,7 @@ describe("focused subagent view slash commands", () => {
 		const t = createFocused({}, { showSettingsSelector });
 		t.editor.setText("pending draft");
 		await t.controller.runInlineBuiltin("settings");
-		expect(t.ctx.showStatus).toHaveBeenCalledWith(expect.stringContaining("return first"));
+		expect(t.ctx.showStatus).toHaveBeenCalledWith(expect.stringContaining("return first"), expect.anything());
 		expect(showSettingsSelector).not.toHaveBeenCalled();
 		expect(t.view.prompt).not.toHaveBeenCalled();
 		expect(t.editor.text()).toBe("pending draft");
@@ -325,10 +325,9 @@ describe("focused subagent view slash commands", () => {
 			showWarning: vi.fn(),
 		};
 		const controller = new CommandController(ctx as unknown as InteractiveModeContext);
-		vi.spyOn(controller, "openInBrowser").mockImplementation(() => {});
+		const opened = vi.spyOn(controller, "openInBrowser").mockImplementation(() => {});
 		await controller.handleExportCommand("/export");
-		expect(ctx.viewSession.exportToHtml).toHaveBeenCalledTimes(1);
 		expect(ctx.session.exportToHtml).not.toHaveBeenCalled();
-		expect(ctx.showStatus).toHaveBeenCalledWith("Session exported to: worker.html");
+		expect(opened).toHaveBeenCalledWith("worker.html");
 	});
 });

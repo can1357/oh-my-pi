@@ -91,6 +91,7 @@ import {
 	cfgTerminalShowProgress,
 } from "../settings";
 import type { AssistantView, InteractiveModeContext, PendingTool } from "../types";
+import { feedback, noticeFeedback } from "../view-model/chrome/status-notice";
 import { displaceableBy } from "../utils/displaceable";
 import { TurnUsageTally, turnElapsedMs } from "../view-model/overlays/usage-row";
 import { isWarpCliAgentProtocolActive } from "../warp-events";
@@ -1995,7 +1996,7 @@ export class EventController {
 				// Native: the task call's `agent` nodes already settled in place
 				// (its terminal async update); the agent's receipt (with the tray), else
 				// a toast, stands in for the delivery, which draws no task job natively.
-				if (!this.ctx.drawsFleetReceipts()) this.ctx.showStatus(taskJobToast);
+				if (!this.ctx.drawsFleetReceipts()) this.ctx.showStatus(taskJobToast, feedback.hint);
 			} else {
 				this.ctx.addMessageToChat(event.message);
 				if (event.message.role !== "custom" || event.message.display) {
@@ -2430,7 +2431,7 @@ export class EventController {
 		} else if (event.level === "warning") {
 			this.ctx.showWarning(message);
 		} else {
-			this.ctx.showStatus(message);
+			this.ctx.showStatus(message, noticeFeedback(event.source));
 		}
 	}
 
@@ -3660,13 +3661,13 @@ export class EventController {
 			} else if (!event.skipped) {
 				this.ctx.lastAssistantUsage = undefined;
 				this.ctx.statusLine.refresh();
-				this.ctx.showStatus(label("done"));
+				this.ctx.showStatus(label("done"), feedback.state);
 			}
 		} else if (event.result) {
 			this.ctx.rebuildChatFromMessages();
 			this.ctx.statusLine.refresh();
 			if (event.errorMessage) this.ctx.showWarning(event.errorMessage);
-			else if (!event.skipped) this.ctx.showStatus(label("done"));
+			else if (!event.skipped) this.ctx.showStatus(label("done"), feedback.state);
 		} else if (event.errorMessage) {
 			this.ctx.showWarning(event.errorMessage);
 		} else if (event.skipped) {
@@ -3677,7 +3678,7 @@ export class EventController {
 			await this.ctx.renderInitialMessages();
 			this.ctx.statusLine.refresh();
 			await this.ctx.reloadTodos();
-			this.ctx.showStatus(label("done"));
+			this.ctx.showStatus(label("done"), feedback.state);
 		} else {
 			this.ctx.showWarning(`${label("pending")} failed; continuing without maintenance`);
 		}
@@ -3834,7 +3835,7 @@ export class EventController {
 	async #handleRetryFallbackSucceeded(
 		event: Extract<AgentSessionEvent, { type: "retry_fallback_succeeded" }>,
 	): Promise<void> {
-		this.ctx.showStatus(`Fallback succeeded on ${event.model}`);
+		this.ctx.showStatus(`Fallback succeeded on ${event.model}`, feedback.hint);
 	}
 
 	async #handleTtsrTriggered(event: Extract<AgentSessionEvent, { type: "ttsr_triggered" }>): Promise<void> {
