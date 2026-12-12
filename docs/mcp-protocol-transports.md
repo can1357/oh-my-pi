@@ -36,7 +36,7 @@ Declared in `src/mcp/host/contract.ts`; the host strips `omp/*` `_meta` keys bef
 | `_meta["omp/cache"] = "no-store"` | request | ask the server itself and leave the store untouched (connection tests, auth probes, recovery of withdrawn commands) |
 | `_meta["omp/stale"] = true` | result | the served entry was past its TTL |
 | `omp/status` | host → session | era, state (`idle`, `starting`, `running`, `failed`), pid, attached sessions, last exit |
-| `omp/live` | host → session | sent once per attachment, just before the first result from the server itself, never for a cached result |
+| `omp/live` | host → session | sent once per attachment before the first live result and any subsequent exit status, never for a cached result |
 | `omp/restart` | session → host | stop the upstream now and clear its crash history |
 | `omp/roots` | session → host | the session's roots, for a handshake-era server's `roots/list` |
 

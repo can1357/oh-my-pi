@@ -4,6 +4,7 @@ import { MCPTransportError } from "@oh-my-pi/pi-coding-agent/mcp/errors";
 import {
 	decodeHostError,
 	MCP_HOST_ERROR_CODE,
+	MCP_LIVE_METHOD,
 	MCP_RESTART_METHOD,
 	MCP_ROOTS_METHOD,
 	mcpIdentity,
@@ -84,6 +85,7 @@ describe("McpEndpoint upstream lifecycle", () => {
 	afterEach(async () => {
 		for (const endpoint of endpoints) await endpoint.stop("test over");
 		store.close();
+		vi.restoreAllMocks();
 		vi.useRealTimers();
 	});
 
@@ -189,6 +191,38 @@ describe("McpEndpoint upstream lifecycle", () => {
 		await link.status({ state: "idle" });
 	});
 
+	it("delivers a completed shared read before the peer exit, without verifying other links", async () => {
+		const endpoint = unit();
+		const warm = attachLink(endpoint);
+		await warm.call(1, "tools/list");
+		await settle();
+		const peer = upstreams.last;
+		const a = attachLink(endpoint);
+		const b = attachLink(endpoint);
+		const idle = attachLink(endpoint);
+		await idle.call(1, "tools/list");
+
+		// The peer settles its last request and its exit in one turn, as when stdout ends after a reply.
+		const read = Promise.withResolvers<Record<string, unknown>>();
+		const upstream = vi.spyOn(peer, "request").mockReturnValueOnce(read.promise);
+		a.request(1, "resources/read", { uri: "file:///last" });
+		b.request(1, "resources/read", { uri: "file:///last" });
+		await until(() => upstream.mock.calls.length === 1, "shared read");
+		read.resolve({ contents: [{ uri: "file:///last", text: "done" }] });
+		peer.exit({ code: 1, stderr: "gone" });
+
+		for (const link of [a, b]) {
+			const failed = await link.status({ state: "failed" });
+			const answer = await link.response(1);
+			expect(answer.result).toMatchObject({ contents: [{ text: "done" }] });
+			const proof = await link.next(message => message.method === MCP_LIVE_METHOD, "live result");
+			expect(link.messages.indexOf(proof)).toBeLessThan(link.messages.indexOf(answer));
+			expect(link.messages.indexOf(answer)).toBeLessThan(link.messages.indexOf(failed));
+		}
+		await idle.status({ state: "failed" });
+		expect(idle.named(MCP_LIVE_METHOD)).toHaveLength(0);
+	});
+
 	it("fails the in-flight request with the exit of a crashed upstream and reports the failure", async () => {
 		scriptCrashAndSlow();
 		const link = attachLink(unit());
@@ -198,6 +232,7 @@ describe("McpEndpoint upstream lifecycle", () => {
 		expect(decoded.failure).toBe("closed");
 		const status = await link.status({ state: "failed" });
 		expect(status.params).toMatchObject({ exit: { code: 3, stderr: "boom" } });
+		expect(link.named(MCP_LIVE_METHOD)).toHaveLength(0);
 
 		expect(await link.call(2, "tools/call", { name: "alpha" })).toHaveProperty("result");
 		expect(upstreams.peers).toHaveLength(2);

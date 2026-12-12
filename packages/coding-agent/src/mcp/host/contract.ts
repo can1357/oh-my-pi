@@ -28,8 +28,8 @@ import type { JsonRpcError, MCPRequestIdFormat } from "../types";
 
 /** Daemon unit kind and `call` module name. */
 export const MCP_MODULE_KIND = "mcp";
-/** `mcp` module protocol version advertised in the daemon's caps. */
-export const MCP_MODULE_VERSION = 1;
+/** Version 2 requires per-attachment `omp/live` before a result or the exit that follows it. */
+export const MCP_MODULE_VERSION = 2;
 
 /**
  * `call("mcp", MCP_RESOLVE_METHOD, McpServerSpec)`: the server's era, probing

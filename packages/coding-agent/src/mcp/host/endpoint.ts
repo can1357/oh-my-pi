@@ -194,6 +194,9 @@ class Link {
 	closed = false;
 	/** {@link MCP_LIVE_METHOD} was sent: this link already received a result straight from the upstream. */
 	liveSent = false;
+	/** Non-subscription requests that can still deliver this link's first live result. */
+	pendingReplies = 0;
+	deferredExit?: { jsonrpc: string; method: string; params: McpUpstreamStatus };
 	#queue: string[] = [];
 	#blocked = false;
 
@@ -635,7 +638,16 @@ export class McpEndpoint implements ModuleUnit {
 			exit: this.#state === "failed" ? this.#lastExit : undefined,
 		};
 		const message = { jsonrpc: "2.0", method: MCP_STATUS_METHOD, params: status };
-		for (const link of this.#links) link.send(message);
+		for (const link of this.#links) {
+			// A peer can finish a request and exit before its result crosses the shared fetch.
+			// Only that link's outstanding replies can prove it live. A newer state supersedes the exit.
+			if (status.exit && !link.liveSent && link.pendingReplies > 0) {
+				link.deferredExit = message;
+			} else {
+				link.deferredExit = undefined;
+				link.send(message);
+			}
+		}
 	}
 
 	#setState(state: McpUpstreamStatus["state"]): void {
@@ -732,6 +744,7 @@ export class McpEndpoint implements ModuleUnit {
 				: undefined;
 		let response: unknown;
 		let live = false;
+		link.pendingReplies++;
 		try {
 			const answer = await this.#answer(link, method, forwarded, meta[OmpMeta.cache], controller.signal, onProgress);
 			live = answer.live;
@@ -739,15 +752,23 @@ export class McpEndpoint implements ModuleUnit {
 		} catch (error) {
 			response = errorResponse(id, this.#encode(error));
 		}
-		// A cancelled or disconnected request was removed from the table and gets no response.
-		if (link.requests.get(id) !== controller) return;
-		link.requests.delete(id);
-		// Ahead of the response on the same tunnel: the session knows before the request settles.
-		if (live && !link.liveSent) {
-			link.liveSent = true;
-			link.send(notification(MCP_LIVE_METHOD, {}));
+		link.pendingReplies--;
+		// Cancelled or disconnected requests neither receive a response nor prove liveness.
+		const deliver = link.requests.get(id) === controller;
+		if (deliver) link.requests.delete(id);
+		if (deliver && live) {
+			if (!link.liveSent) {
+				link.liveSent = true;
+				link.send(notification(MCP_LIVE_METHOD, {}));
+			}
+			link.send(response);
 		}
-		link.send(response);
+		// Without a live reply, publish the failure before returning a stored result or an error.
+		if (link.deferredExit && (link.liveSent || link.pendingReplies === 0)) {
+			link.send(link.deferredExit);
+			link.deferredExit = undefined;
+		}
+		if (deliver && !live) link.send(response);
 	}
 
 	/** The result for one request of `link`; `live` when the upstream returned it rather than the store. */

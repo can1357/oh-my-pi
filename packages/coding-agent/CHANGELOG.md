@@ -14,12 +14,12 @@
 
 ### Fixed
 
-- On resume, if an MCP server fails before its first reply, OMP reports the failure and removes that server’s cached commands and instructions ([#22614](https://github.com/can1357/oh-my-pi/pull/22614) by [@Dave3991](https://github.com/Dave3991))
 - Shake, spotlight, smolscan, and per-turn pruning now trim history behind an OpenAI remote compaction when the active model reads that history instead of replaying the remote compaction.
 - `/ultrafast` and a configured `ultrafast` tier now fall back to Fast on models such as GPT-6.3 Astra. `/ultrafast` reports the fallback instead of saying Ultrafast is enabled.
 - rejected `/fast` and `/ultrafast` commands now fail instead of reporting success to ACP hosts
 - Removed `KEY=value` environment-assignment guessing from pasted secret detection; pasting now flags only known credential patterns, connection-URL passwords, and standalone high-entropy tokens.
 - Tern shows compaction results once, on the token divider. Model switches, speed changes, tool toggles and settings saves no longer repeat what’s on screen. Command output and warnings stay readable in chat.
+- On resume, if an MCP server fails before its first reply, OMP reports the failure and removes that server’s cached commands and instructions ([#22614](https://github.com/can1357/oh-my-pi/pull/22614) by [@Dave3991](https://github.com/Dave3991))
 
 ### Removed
 

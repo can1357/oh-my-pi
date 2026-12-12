@@ -117,7 +117,7 @@ Subprocess units survive a daemon re-exec with their pipes; sessions re-attach a
 
 ### Where the host runs
 
-`mcpHostAccess()` picks the daemon's `mcp` module when sharing is held on and the daemon advertises the module; otherwise, or on any error, the in-process host (`LocalMcpHost`) runs the same units inside the session, shared only between managers of that process and stopped with their last lease.
+When `mcp.shared` is on, OMP uses the daemon only if its `mcp` module supports the same protocol version. Version 2 reports the first live reply on each attachment. If a busy daemon still runs version 1, OMP hosts MCP servers in-process until a compatible daemon is available. The in-process host shares servers only within that process and stops them with their last lease.
 
 ## Failure modes
 

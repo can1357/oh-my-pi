@@ -127,6 +127,27 @@ describe.skipIf(process.platform === "win32")("MCP through the daemon", () => {
 	}
 
 	it(
+		"hosts MCP locally when a busy daemon still advertises the version without live replies",
+		async () => {
+			// A deferred upgrade leaves this session on the old welcome for the life of the connection.
+			const { caps, daemon } = (await daemonClient()).welcome;
+			harness.track(daemon.pid);
+			const version = caps[MCP_MODULE_KIND];
+			caps[MCP_MODULE_KIND] = 1;
+			try {
+				await manager.connectServers({ [MODERN]: CONFIGS[MODERN] }, {});
+				await manager.waitForStartup(0);
+				const pid = await whoami();
+				expect(manager.getServerRuntime(MODERN)?.pid).toBe(pid);
+				expect(await mcpUnits()).toEqual([]);
+			} finally {
+				caps[MCP_MODULE_KIND] = version;
+			}
+		},
+		DAEMON_TEST_TIMEOUT_MS,
+	);
+
+	it(
 		"lists a manager's servers as leased mcp units carrying the server pids",
 		async () => {
 			await connect();
