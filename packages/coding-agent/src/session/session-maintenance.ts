@@ -410,6 +410,12 @@ const PRUNE_CACHE_WARM_SUFFIX_TOKENS = 8_000;
  */
 const PRUNE_IDLE_FLUSH_MS = 90 * 60_000;
 
+/** How long a cold-resume submission waits for an in-flight Spotlight access probe before deciding without it. */
+const SPOTLIGHT_PROBE_WAIT_MS = 2_000;
+
+/** How long after a Spotlight access probe the next may be sent; a settled verdict needs none. */
+const SPOTLIGHT_PROBE_RETRY_MS = 60_000;
+
 /** Share of the room under the compaction trigger a snapcompact archive may fill; the rest is left for new turns. */
 const SNAPCOMPACT_ARCHIVE_SHARE = 0.5;
 
@@ -652,6 +658,8 @@ export interface SessionMaintenanceHost {
 	getPromptCacheStatus(nowMs?: number): PromptCacheStatus | undefined;
 	/** Whether Spotlight compaction has policy permission, Stencil auth, and no active denial. */
 	isSpotlightCompactionAvailable(): boolean;
+	/** Whether Spotlight is known to serve the session's Stencil account; probes it in the background while unknown. */
+	offersSpotlightCompaction(): boolean;
 	shake(mode: ShakeMode, options?: SessionShakeOptions): Promise<ShakeResult>;
 	dropImages(): Promise<{ removed: number; tokensFreed: number }>;
 	generateHandoffDocument(
@@ -837,6 +845,8 @@ export class SessionMaintenance {
 	#experimentalNotesReminderBoundaryId: string | undefined;
 	/** The {@link probeSpotlightAccess} request in flight. */
 	#spotlightProbe: Promise<void> | undefined;
+	/** When {@link probeSpotlightAccess} may ask again after a probe that left the account's access unknown. */
+	#spotlightProbeRetryAt = 0;
 	/** Each archive's no-reasoning view, rendered (or failed closed) once per compaction entry. */
 	readonly #withoutThinkingViews = new WeakMap<CompactionEntry, Promise<snapcompact.ArchiveView>>();
 	/** Each archive's text view for readers of text in place of frames, keyed by reader, model and text budget
@@ -1468,15 +1478,23 @@ export class SessionMaintenance {
 
 	/**
 	 * Settles, in the background and at most once at a time, whether Spotlight serves the session's Stencil account
-	 * ({@link SpotlightClient.probeAccess}). Called by `/compact` while that is unknown.
+	 * ({@link SpotlightClient.probeAccess}). Called by `/compact` completion and the cold-resume preview while that is
+	 * unknown; a probe that could not settle it (unreachable endpoint) is not repeated for
+	 * {@link SPOTLIGHT_PROBE_RETRY_MS}.
 	 */
 	probeSpotlightAccess(): void {
-		if (this.#spotlightProbe) return;
+		if (this.#spotlightProbe || Date.now() < this.#spotlightProbeRetryAt) return;
 		const client = this.#spotlightClient();
 		this.#spotlightProbe = client.probeAccess().finally(() => {
 			client.close();
 			this.#spotlightProbe = undefined;
+			this.#spotlightProbeRetryAt = Date.now() + SPOTLIGHT_PROBE_RETRY_MS;
 		});
+	}
+
+	/** The {@link probeSpotlightAccess} request in flight, if any; settles once the account's access is known. */
+	get spotlightAccessProbe(): Promise<void> | undefined {
+		return this.#spotlightProbe;
 	}
 
 	/** Provider replay state for {@link #thinkingSavings}, read once per shake pass. */
@@ -3647,7 +3665,11 @@ export class SessionMaintenance {
 			model,
 			settings,
 			contextTokens,
-			spotlightAvailable: this.#isSpotlightAvailable(),
+			// Only an account Spotlight is known to serve: a login alone would show (and start) an Auto-spotlight
+			// that a refused account then abandons for the next method. No probe when the order has no Spotlight.
+			spotlightAvailable:
+				resolveCompactionMethodOrder(settings.idleMethodOrder).includes("spotlight") &&
+				this.#host.offersSpotlightCompaction(),
 			isUserTurn: true,
 			modelSwitched,
 			...(shouldCompact(contextTokens, contextWindow, settings)
@@ -3717,7 +3739,14 @@ export class SessionMaintenance {
 		// the immediate idle timer, running here on cold resumption or a model
 		// switch with the user's actual followup query before the request goes out.
 		if (compactionSettings.idleEnabled && options?.isUserTurn && !suppressed) {
-			const idleDecision = this.#evaluateColdResume(model, contextWindow, compactionSettings, modelSwitched);
+			let idleDecision = this.#evaluateColdResume(model, contextWindow, compactionSettings, modelSwitched);
+			// Access still unknown: the evaluation (or the preview) started a probe; a short wait lets the run use its
+			// verdict.
+			const probe = this.#spotlightProbe;
+			if (probe) {
+				await Promise.race([probe, Bun.sleep(SPOTLIGHT_PROBE_WAIT_MS)]);
+				idleDecision = this.#evaluateColdResume(model, contextWindow, compactionSettings, modelSwitched);
+			}
 			if (idleDecision.shouldRun && idleDecision.mode === "cold-resume") {
 				logger.debug("Cold-resumption idle compaction triggered before prompt", {
 					currentTokens: idleDecision.contextTokens,
@@ -6642,6 +6671,9 @@ export class SessionMaintenance {
 		}
 		// Every threshold caller and strategy goes through here, so the fixed-context gate lives here once.
 		if (reason === "threshold" && !explicitNewContextRequest) {
+			// A competing threshold pass would invalidate the background handoff's snapshot.
+			if (this.isBackgroundCompacting) return COMPACTION_CHECK_NONE;
+
 			const deadEnd = this.#thresholdFixedContextDeadEnd();
 			if (deadEnd) return deadEnd;
 		}
