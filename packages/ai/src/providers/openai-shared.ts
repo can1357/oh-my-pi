@@ -114,6 +114,7 @@ import {
 } from "../utils/harmony-leak";
 import type { CapturedHttpErrorResponse } from "../utils/http-inspector";
 import { getOpenRouterHeaders } from "../utils/openrouter-headers";
+import { isReasoningPlaceholder, SYNTHETIC_REASONING_REPLAY_PLACEHOLDER } from "../utils/reasoning-source";
 import { isForcedToolChoice } from "../utils/tool-choice";
 import {
 	buildCopilotDynamicHeaders,
@@ -2886,20 +2887,6 @@ function parseResponseReasoningReplayItem(signature: string | undefined): Respon
 	}
 }
 
-/**
- * Non-empty `reasoning_text` shipped for a synthesized reasoning item when no
- * thinking text survived history reconstruction. DeepSeek-family Responses
- * targets (e.g. opencode-go) reject BOTH a missing reasoning item and one whose
- * `reasoning_text` is empty — "The reasoning_text in the thinking mode must be
- * passed back to the API" (#8248 covered the missing case, #10690 the empty
- * one). The item's presence plus a non-empty payload is what satisfies the
- * contract. Last resort only: these targets read replayed reasoning, so a
- * placeholder repeated across many turns is a few-shot pattern the model copies
- * into its own reasoning. Kept out of `reasoning_content="."`-territory since
- * DeepSeek rejects the bare-dot synthetic placeholder on the chat-completions path.
- */
-export const SYNTHETIC_REASONING_REPLAY_PLACEHOLDER = "reasoning unavailable";
-
 function createSyntheticResponsesReasoningItem(
 	text = SYNTHETIC_REASONING_REPLAY_PLACEHOLDER,
 	id?: string,
@@ -3025,22 +3012,24 @@ export function convertResponsesAssistantMessage<TApi extends Api>(
 		assistantMsg.stopReason !== "error" &&
 		(requiresReasoningReplayForAllTurns ||
 			(requiresReasoningReplayForToolCalls && assistantMsg.content.some(block => block.type === "toolCall")));
-	let reasoningItemEmitted = false;
+	// A demoted block belongs in the required reasoning item OR in the visible
+	// fallback, never both. Native and carried items take precedence.
+	const synthesizeReasoning =
+		requiresReasoningItem && !hasReplayableReasoningItem && !assistantMsg.content.some(isCarriedReasoning);
 	const carriedReasoningTexts: string[] = [];
 	let synthesizedReasoningItemId: string | undefined;
 
 	for (const block of assistantMsg.content) {
 		if (block.type === "thinking" && assistantMsg.stopReason !== "error") {
-			if (requiresReasoningItem) {
+			if (synthesizeReasoning) {
 				if (block.itemId) synthesizedReasoningItemId ??= block.itemId;
-				if (block.thinking.trim().length > 0) carriedReasoningTexts.push(block.thinking);
+				if (!isReasoningPlaceholder(block.thinking)) carriedReasoningTexts.push(block.thinking);
 			}
 			// Reasoning carried from another host of the same model has no stored
 			// item (its id belonged to that host). Its plaintext item references no
 			// server state, so it replays on a cold session too.
 			if (isCarriedReasoning(block)) {
 				outputItems.push(createSyntheticResponsesReasoningItem(block.thinking));
-				reasoningItemEmitted = true;
 				continue;
 			}
 			if (!includeThinkingSignatures) {
@@ -3049,16 +3038,16 @@ export function convertResponsesAssistantMessage<TApi extends Api>(
 			const reasoningItem = parseResponseReasoningReplayItem(block.thinkingSignature);
 			if (reasoningItem) {
 				outputItems.push(requiresReasoningItem ? withRequiredReasoningText(reasoningItem) : reasoningItem);
-				reasoningItemEmitted = true;
 			}
 			continue;
 		}
 
 		if (block.type === "text") {
-			// Another model's thinking, demoted to text by `transformMessages`:
-			// its source text fills the required reasoning item below.
-			const demotedThinking = requiresReasoningItem ? demotedThinkingSource(block) : undefined;
-			if (demotedThinking) carriedReasoningTexts.push(demotedThinking);
+			const demotedThinking = synthesizeReasoning ? demotedThinkingSource(block) : undefined;
+			if (demotedThinking !== undefined) {
+				if (!isReasoningPlaceholder(demotedThinking)) carriedReasoningTexts.push(demotedThinking);
+				continue;
+			}
 			const parsedSignature = parseTextSignature(block.textSignature);
 			let msgId = parsedSignature?.id;
 			if (!msgId) {
@@ -3211,14 +3200,9 @@ export function convertResponsesAssistantMessage<TApi extends Api>(
 		});
 	}
 
-	if (requiresReasoningItem && !reasoningItemEmitted && outputItems.length > 0) {
-		// Replay the demoted reasoning (already present in `content` as visible
-		// text) as a structured reasoning item so the thinking-mode continuation
-		// carries the `reasoning_text` the provider requires. When no thinking
-		// text survived reconstruction (source turn had none, or reasoning was
-		// dropped by compaction/archive budget) the carried text is empty — and
-		// DeepSeek-family targets reject an empty `reasoning_text` exactly like a
-		// missing item (#10690), so substitute a non-empty placeholder. The
+	if (synthesizeReasoning && (outputItems.length > 0 || carriedReasoningTexts.length > 0)) {
+		// When no reasoning survived reconstruction, use a non-empty filler:
+		// DeepSeek rejects empty `reasoning_text` like a missing item (#10690). The
 		// `id` is only set when an upstream item id survived:
 		// providers that validate reasoning ids against their own store (Meta via
 		// OpenRouter) reject a fabricated `rs_…` with "Referenced reasoning item
