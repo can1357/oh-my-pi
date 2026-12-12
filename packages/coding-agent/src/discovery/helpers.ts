@@ -418,6 +418,12 @@ export interface ScanSkillsFromDirOptions {
 	 */
 	includeSelf?: boolean;
 	/**
+	 * Containment check for a candidate `SKILL.md`, run before the file is read. A plugin caller passes
+	 * its plugin-root check, so a skill that resolves outside the root is skipped with a warning. Unset,
+	 * every existing candidate loads.
+	 */
+	isWithinRoot?: (skillPath: string) => Promise<boolean>;
+	/**
 	 * Registry/CLI origin of the plugin root supplying these skills (`omp`, `plugin-dir`),
 	 * forwarded to {@link SourceMeta.origin}.
 	 */
@@ -491,10 +497,19 @@ export async function scanSkillsFromDir(
 		}
 	};
 
+	const isLoadableSkillFile = async (skillPath: string): Promise<boolean> => {
+		if (!fs.existsSync(skillPath)) return false;
+		if (options.isWithinRoot && !(await options.isWithinRoot(skillPath))) {
+			warnings.push(`Skipping skill at ${skillPath}: SKILL.md resolves outside plugin root`);
+			return false;
+		}
+		return true;
+	};
+
 	const work: Promise<void>[] = [];
 	if (options.includeSelf) {
 		const selfSkillPath = path.join(dir, "SKILL.md");
-		if (fs.existsSync(selfSkillPath)) {
+		if (await isLoadableSkillFile(selfSkillPath)) {
 			work.push(loadSkill(selfSkillPath));
 		}
 	}
@@ -502,7 +517,7 @@ export async function scanSkillsFromDir(
 		if (entry.name.startsWith(".")) continue;
 		if (!entry.isDirectory() && !entry.isSymbolicLink()) continue;
 		const skillPath = path.join(dir, entry.name, "SKILL.md");
-		if (fs.existsSync(skillPath)) {
+		if (await isLoadableSkillFile(skillPath)) {
 			work.push(loadSkill(skillPath));
 		}
 	}
