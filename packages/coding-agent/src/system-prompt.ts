@@ -6,7 +6,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import type { AgentTool } from "@oh-my-pi/pi-agent-core";
 import type { ToolExample, TSchema } from "@oh-my-pi/pi-ai";
-import { renderToolInventory } from "@oh-my-pi/pi-ai/dialect";
+import { type InbandTool, renderToolInventory } from "@oh-my-pi/pi-ai/dialect";
 import type { DelegationBias } from "@oh-my-pi/pi-catalog/compat/delegation";
 import {
 	$env,
@@ -47,8 +47,6 @@ import { expandTilde } from "./tools/path-utils";
 import { matchModelPattern, type ModelPatternEntry } from "./utils/model-patterns";
 import { AGENTS_MD_LIMIT, buildWorkspaceTree, type WorkspaceTree } from "./workspace-tree";
 import { combine } from "./config/registry";
-import { cfgBashAutoBackgroundEnabled } from "./exec/settings";
-import { cfgEvalAutoBackgroundEnabled } from "./eval/settings";
 import { cfgTtsrBuiltinRules, cfgTtsrDisabledRules, cfgTtsrEnabled } from "./export/ttsr-settings";
 import {
 	cfgTuiAutoGraph,
@@ -69,7 +67,6 @@ import {
 import { cfgOvnfsPath, cfgTaskBatch, cfgTaskCrossInstance, cfgTaskEager } from "./task/settings";
 import { cfgBrowserCdpUrl, cfgBrowserRelayUrl } from "./tools/browser/settings";
 import {
-	cfgAsyncEnabled,
 	cfgOutEnabled,
 	cfgToolsIntentTracing,
 	cfgToolsCommandDocs,
@@ -102,9 +99,6 @@ export const cfgSystemPromptInputs = combine({
 	reactions: cfgTuiReactions,
 	// Rendered into the bash/eval/task tool descriptions (inline catalog) or read by
 	// the prompt builder (eager/batch delegation).
-	asyncEnabled: cfgAsyncEnabled,
-	bashAutoBackground: cfgBashAutoBackgroundEnabled,
-	evalAutoBackground: cfgEvalAutoBackgroundEnabled,
 	// Browser endpoint changes can enable pre-call platform safety guidance.
 	browserCdpUrl: cfgBrowserCdpUrl,
 	browserRelayUrl: cfgBrowserRelayUrl,
@@ -677,8 +671,16 @@ export interface BuildSystemPromptResult {
 	 * a catalog the prompt already carries (issue #7139).
 	 */
 	toolCommandCatalogNames?: readonly string[];
-	/** Rendered `toolInventory` text when block 0 carries it; undefined when omitted. */
-	inlinedToolInventory?: string;
+	/** Tool catalog block 0 renders; undefined when omitted. */
+	toolCatalog?: RenderedToolCatalog;
+}
+
+/** The tool catalog (`toolInventory`) a prompt renders: every tool's description and parameters. */
+export interface RenderedToolCatalog {
+	/** Rendered catalog text. */
+	readonly text: string;
+	/** Metadata each entry was rendered from, by internal tool name. */
+	readonly tools: ReadonlyMap<string, InbandTool>;
 }
 
 type SourceIdentity = Pick<SystemPromptSource, "id" | "kind" | "label" | "path">;
@@ -1052,19 +1054,23 @@ export async function buildSystemPrompt(options: BuildSystemPromptOptions = {}):
 		internalName: name,
 		label: tools?.get(name)?.label ?? "",
 	}));
-	const toolInventory = toolListMode
-		? ""
-		: renderToolInventory(
+	const catalogTools = toolListMode
+		? undefined
+		: new Map<string, InbandTool>(
 				inventoryToolNames.map(name => {
 					const meta = tools?.get(name);
-					return {
-						name: toolPromptNames.get(name) ?? name,
-						description: meta?.description ?? "",
-						parameters: meta?.parameters ?? ({ type: "object" } as TSchema),
-						examples: meta?.examples,
-					};
+					return [
+						name,
+						{
+							name: toolPromptNames.get(name) ?? name,
+							description: meta?.description ?? "",
+							parameters: meta?.parameters ?? ({ type: "object" } as TSchema),
+							examples: meta?.examples,
+						},
+					];
 				}),
 			);
+	const toolInventory = catalogTools ? renderToolInventory([...catalogTools.values()]) : "";
 
 	// Filter skills for the rendered system prompt:
 	// - require an active tool that declares `skill://` read capability (any tool
@@ -1229,17 +1235,14 @@ export async function buildSystemPrompt(options: BuildSystemPromptOptions = {}):
 		!resolvedCustomPrompt && toolCommandDocs.length > 0 && rendered.text.includes(toolCommandDocs)
 			? mountedCommands.map(mounted => mounted.name)
 			: undefined;
-	const inlinedToolInventory =
-		inlineToolDescriptors &&
-		!resolvedCustomPrompt &&
-		toolInventory.length > 0 &&
-		rendered.text.includes(toolInventory)
-			? toolInventory
+	const toolCatalog =
+		catalogTools && !resolvedCustomPrompt && toolInventory.length > 0 && rendered.text.includes(toolInventory)
+			? { text: toolInventory, tools: catalogTools }
 			: undefined;
 	return {
 		systemPrompt,
 		toolCommandCatalogNames,
-		inlinedToolInventory,
+		toolCatalog,
 		sources: { blocks: systemPrompt.slice(), sources },
 	};
 }

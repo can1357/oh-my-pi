@@ -1,6 +1,7 @@
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import { customMessageEntryMessage, isUserRequestEntry, textContent } from "./transcript/transcript-entry";
 import { titleTextFromSkillPrompt } from "./transcript/skill-title-input";
+import { diagnosticTranscriptMessage } from "./diagnostic-transcript";
 import {
 	canReplayRemoteCompaction,
 	getAnthropicCompactionPayload,
@@ -33,6 +34,9 @@ import {
 	VIBE_MODE_CONTEXT_MESSAGE_TYPE,
 } from "./messages";
 import { CONTEXT_NOTES_ENTRY_TYPE, getContextNotes, renderContextNotes } from "./context-notes";
+import { projectShakeBranch, SHAKE_DELTA_TYPE } from "./shake-delta";
+import { isIdleCompactionMarkerInfo } from "./compaction/labels";
+import { createCompactionMarker } from "./transcript/idle-compaction-marker";
 import retainedPromptsTemplate from "../prompts/system/retained-prompts.md" with { type: "text" };
 import {
 	type CompactionEntry,
@@ -61,6 +65,50 @@ function isRolloverRequestEntry(entry: SessionEntry): boolean {
 			isRecord(entry.details) &&
 			entry.details.fromParent === true)
 	);
+}
+
+function isRolloverInterjection(entry: SessionEntry): boolean {
+	if (entry.type === "message" && entry.message.role === "user") {
+		// Parent-agent steers can be standalone assignments, not edits to a human request.
+		return entry.message.steering === true && entry.message.attribution !== "agent";
+	}
+	// A user-invoked skill can also be queued as a steer. Unmarked custom
+	// requests (including idle parent IRC and collab) still open a turn.
+	const message = entry.type === "message" ? entry.message : entry.type === "custom_message" ? entry : undefined;
+	return (
+		message !== undefined && "details" in message && isRecord(message.details) && message.details.steering === true
+	);
+}
+
+/**
+ * The initiating request, always kept whole, then the newest interjections that fit `maxTokens` on their
+ * own: a request larger than the budget must not crowd out the cancellation that narrows it.
+ */
+function fitRolloverReplay(
+	request: SessionEntry | undefined,
+	interjectionsOldestFirst: readonly SessionEntry[],
+	maxTokens: number,
+): SessionEntry[] {
+	const tokens = (entry: SessionEntry) => {
+		const message =
+			entry.type === "message"
+				? entry.message
+				: entry.type === "custom_message"
+					? customMessageEntryMessage(entry)
+					: undefined;
+		const text = message ? userWrittenText(message)?.trim() : undefined;
+		return text ? Math.ceil(text.length / 4) : 0;
+	};
+	const kept: SessionEntry[] = [];
+	let remaining = maxTokens;
+	for (let i = interjectionsOldestFirst.length - 1; i >= 0 && remaining > 0; i--) {
+		const cost = tokens(interjectionsOldestFirst[i]);
+		if (cost > remaining) break;
+		kept.push(interjectionsOldestFirst[i]);
+		remaining -= cost;
+	}
+	kept.reverse();
+	return request ? [request, ...kept] : kept;
 }
 
 function hasLegacySnapcompactFrames(archive: snapcompact.Archive): boolean {
@@ -187,6 +235,8 @@ export interface BuildSessionContextOptions {
 	 * latest compacted tail.
 	 */
 	transcript?: boolean;
+	/** In transcript mode, return public display copies for inspection instead of provider-private reasoning. */
+	diagnosticTranscript?: boolean;
 	/** In transcript mode, elide entries replaced by the latest compaction. */
 	collapseCompactedHistory?: boolean;
 	/**
@@ -517,7 +567,14 @@ export function buildSessionContext(
 		current = current.parentId ? byId.get(current.parentId) : undefined;
 	}
 	path.reverse();
+	return buildBranchContext(options?.transcript ? path : projectShakeBranch(path), options);
+}
 
+/** Build messages from an ordered branch: original entries for a transcript, projected entries for model context. */
+export function buildBranchContext(
+	path: readonly SessionEntry[],
+	options?: BuildSessionContextOptions,
+): SessionContext {
 	// Extract settings and find compaction. Thinking is resolved on its own so a
 	// retry-fallback hop cannot outlive resume (see resolveSessionThinking).
 	const resolvedThinking = resolveSessionThinking(path);
@@ -674,6 +731,14 @@ export function buildSessionContext(
 			}
 			const message = customMessageEntryMessage(entry);
 			if (message) pushMessage(message);
+		} else if (
+			options?.transcript &&
+			entry.type === "custom" &&
+			entry.customType === SHAKE_DELTA_TYPE &&
+			isRecord(entry.data) &&
+			isIdleCompactionMarkerInfo(entry.data.marker)
+		) {
+			pushMessage(createCompactionMarker(entry.data.marker, entry.timestamp));
 		} else if (entry.type === "branch_summary" && entry.summary && !rewindSummaryIds.has(entry.id)) {
 			pushMessage(createBranchSummaryMessage(entry.summary, entry.fromId, entry.timestamp));
 		}
@@ -845,27 +910,32 @@ export function buildSessionContext(
 			pushMessage(compactionSummaryMsg);
 		}
 
-		// Notes-backed windows do not summarize a discarded turn prefix. Recover
-		// its latest authoritative request verbatim, independently of the
-		// disposable tail. Parent IRC delivered while idle is persisted as a
-		// custom message, while a mid-stream parent steer is a user message; both
-		// are request candidates, but peer IRC remains ordinary agent context.
-		// Resolve from the branch journal so repeated rollovers and resume retain
-		// it too, without copying messages into compaction metadata or transcripts.
-		// Attribution follows the shared turn-initiator semantics so a
-		// user-invoked skill or writable-collab request is retained like an
-		// ordinary one instead of being skipped for an older plain user message.
+		// A notebook does not summarize the discarded prefix of the current
+		// request. Retain the initiating request and the newest interjections
+		// that fit the retained-message budget by themselves, in journal order. A replacement
+		// payload already carries that prefix; replaying it would send it twice.
+		// An interjection that does not fit drops every older one with it, so a
+		// cancellation is never omitted while an earlier permission remains.
 		if (
 			!options?.transcript &&
+			!replaced &&
 			isRecord(compaction.details) &&
 			compaction.details.kind === "experimental-context-rollover"
 		) {
+			const interjections: SessionEntry[] = [];
+			let request: SessionEntry | undefined;
 			for (let i = compactionIdx - 1; i > resetBoundaryIdx; i--) {
 				const entry = path[i];
 				if (!isRolloverRequestEntry(entry)) continue;
-				if (i < firstKeptIdx) appendMessage(entry);
-				break;
+				if (!isRolloverInterjection(entry)) {
+					if (i < retainedStart) request = entry;
+					break;
+				}
+				if (i < retainedStart) interjections.push(entry);
 			}
+			interjections.reverse();
+			const budget = options?.retainedMessageTokenBudget ?? V2_RETAINED_MESSAGE_TOKEN_BUDGET;
+			for (const entry of fitRolloverReplay(request, interjections, budget)) appendMessage(entry);
 		}
 
 		// The remote replacement payload (OpenAI remote compaction) carries the
@@ -1056,7 +1126,8 @@ export function buildSessionContext(
 	}
 
 	return {
-		messages,
+		messages:
+			options?.transcript && options.diagnosticTranscript ? messages.map(diagnosticTranscriptMessage) : messages,
 		cacheMissExplainedAt: options?.transcript ? cacheMissExplainedAt : undefined,
 		nextCacheMissExplained: options?.transcript ? pendingReset : undefined,
 		thinkingLevel,

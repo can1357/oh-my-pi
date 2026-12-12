@@ -108,6 +108,7 @@ export const IMAGE_GENERATION_APIS = [
 	"openai-responses",
 	"openai-codex-responses",
 	"factory-droid-agent",
+	"antigravity-acp",
 ] as const;
 export type ImageGenerationApi = (typeof IMAGE_GENERATION_APIS)[number];
 
@@ -150,7 +151,7 @@ export interface ThinkingConfig {
 	/** Provider-specific transport used to encode the selected effort. */
 	mode: ThinkingControlMode;
 	/**
-	 * Supported user-facing efforts, ordered least → most intensive. Never
+	 * Supported depths, least → most intensive, then any opt-in mode. Never
 	 * empty: a reasoning model without a controllable effort surface carries
 	 * `thinking: undefined` instead of an empty list.
 	 */
@@ -307,6 +308,12 @@ export interface Usage {
 	 * token, and on transcripts recorded before the frame was read.
 	 */
 	aiuMissing?: boolean;
+	/**
+	 * Set when the provider finished without reporting token counts: the counts, `totalTokens` and `cost` are
+	 * unknown, not zero. `contextTokens` and `credits` may still be reported. Absent on calls that failed before
+	 * producing or billing anything.
+	 */
+	tokensMissing?: boolean;
 	cost: {
 		input: number;
 		output: number;
@@ -618,6 +625,8 @@ export interface OpenAICompat {
 	strictResponsesPairing?: boolean;
 	/** Whether the Responses API accepts the `detail: "original"` image hint. Default: true for OpenAI, Azure OpenAI, and Codex; false for other hosts. Explicit overrides win. */
 	supportsImageDetailOriginal?: boolean;
+	/** Whether the Responses API accepts the native `video_read` tool and `input_video_reference` user inputs. Default: rule-detected (`true` for GPT-6.3 Astra on Responses APIs). */
+	supportsVideoRead?: boolean;
 	/**
 	 * Whether the Responses endpoint accepts `configuration_update` input items
 	 * that change `reasoning.effort` mid-conversation while the request-level
@@ -667,6 +676,8 @@ export interface OpenAICompat {
 	nativeKimiK3Reasoning?: boolean;
 	/** GLM-5.2 accepts Z.ai's `reasoning_effort` dialect alongside binary thinking. */
 	zaiReasoningEffortDialect?: boolean;
+	/** Send `thinking.clear_thinking: false` so Z.ai keeps earlier assistant reasoning in context. */
+	zaiPreservedThinking?: boolean;
 	/** Clamp the requested max output tokens to the model's advertised ceiling. */
 	clampOutputToModelMax?: boolean;
 	/** Strip image inputs before encoding (text-only serving of a multimodal id). */
@@ -1218,6 +1229,7 @@ export type ResolvedOpenAICompat = ResolvedOpenAISharedCompat &
 			| "thinkingKeep"
 			| "strictResponsesPairing"
 			| "supportsImageDetailOriginal"
+			| "supportsVideoRead"
 			| "supportsConfigurationUpdate"
 			| "supportsSteering"
 			| "stripImageInput"
@@ -1247,6 +1259,8 @@ export interface ResolvedOpenAIResponsesCompat extends ResolvedOpenAISharedCompa
 	supportsLongPromptCacheRetention: boolean;
 	strictResponsesPairing: boolean;
 	supportsImageDetailOriginal: boolean;
+	/** Whether the Responses endpoint accepts the native `video_read` tool and `input_video_reference` user inputs. */
+	supportsVideoRead?: boolean;
 	supportsObfuscationOptOut: boolean;
 	/**
 	 * Whether `reasoning.context: "all_turns"` (full cross-turn reasoning
@@ -1531,6 +1545,7 @@ export type CompatConfigOf<TApi extends Api> = TApi extends
 	| "openai-responses"
 	| "azure-openai-responses"
 	| "openai-codex-responses"
+	| "openai-images"
 	? OpenAICompat
 	: TApi extends "anthropic-messages"
 		? AnthropicCompat
@@ -1549,19 +1564,22 @@ export type CompatOf<TApi extends Api> = TApi extends "openrouter"
 	? ResolvedOpenRouterCompat
 	: TApi extends "openai-completions"
 		? ResolvedOpenAICompat
-		: TApi extends "openai-responses" | "azure-openai-responses" | "openai-codex-responses"
-			? ResolvedOpenAIResponsesCompat
-			: TApi extends "anthropic-messages"
-				? ResolvedAnthropicCompat
-				: TApi extends "bedrock-converse-stream"
-					? ResolvedBedrockCompat
-					: TApi extends "devin-agent"
-						? ResolvedDevinCompat
-						: TApi extends "google-generative-ai" | "google-vertex"
-							? ResolvedGoogleCompat
-							: TApi extends "ollama-chat"
-								? ResolvedOllamaCompat
-								: undefined;
+		: // Image rows carry compat only when they configure `extraBody`.
+			TApi extends "openai-images"
+			? ResolvedOpenAICompat | undefined
+			: TApi extends "openai-responses" | "azure-openai-responses" | "openai-codex-responses"
+				? ResolvedOpenAIResponsesCompat
+				: TApi extends "anthropic-messages"
+					? ResolvedAnthropicCompat
+					: TApi extends "bedrock-converse-stream"
+						? ResolvedBedrockCompat
+						: TApi extends "devin-agent"
+							? ResolvedDevinCompat
+							: TApi extends "google-generative-ai" | "google-vertex"
+								? ResolvedGoogleCompat
+								: TApi extends "ollama-chat"
+									? ResolvedOllamaCompat
+									: undefined;
 
 /**
  * A configured snapcompact frame shape: a snapcompact shape variant name
@@ -1799,7 +1817,7 @@ export interface Model<TApi extends Api = Api> {
 	 * the consumer's fallback policy.
 	 */
 	tokenizer?: ModelTokenizer;
-	input: ("text" | "image")[];
+	input: ("text" | "image" | "audio")[];
 	/**
 	 * Decoder family used for image inputs when it has narrower format support
 	 * than OMP's general image pipeline. `stb` local backends reject WebP.
@@ -1954,6 +1972,10 @@ export interface Model<TApi extends Api = Api> {
 	 * Informational: omp's turns and compaction both use full Responses unless `PI_CODEX_RESPONSES_LITE` opts in.
 	 */
 	useResponsesLite?: boolean;
+	/** Explicit Codex `supported_reasoning_levels` evidence. Absent lists defer to the bundled policy. */
+	supportsPersistentThinking?: boolean;
+	/** Codex turn budget for a user-selected persistent turn, in seconds. */
+	persistentTurnBudget?: { budgetSeconds: number; refreshIntervalSeconds?: number };
 	/**
 	 * Service-tier ids the provider advertises for this model (Codex discovery
 	 * `service_tiers[].id`, or an OpenAI-compatible `/v1/models` row's

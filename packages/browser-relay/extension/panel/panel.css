@@ -2583,6 +2583,7 @@ select.pn-field {
 .pn-thinking-slider {
 	display: flex;
 	flex: none;
+	flex-wrap: wrap;
 	align-items: center;
 	gap: 2px;
 	padding: 6px 8px;
@@ -2596,8 +2597,8 @@ select.pn-field {
 }
 
 .pn-thinking-step {
-	flex: 1;
-	min-width: 0;
+	flex: 1 1 auto;
+	min-width: min-content;
 	height: 22px;
 	padding: 0 2px;
 	border: 0;

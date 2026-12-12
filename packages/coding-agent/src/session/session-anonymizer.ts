@@ -12,6 +12,7 @@
  * line and file it processes. Path segments and placeholders share the index space:
  * `name: "Probe"` → `PLACEHOLDER_7` and `agent://Probe` → `agent://seg7`.
  */
+import { THINKING_EFFORTS } from "@oh-my-pi/pi-catalog/effort";
 import { editErrorKinds } from "@oh-my-pi/pi-natives";
 import { isRecord, logger } from "@oh-my-pi/pi-utils";
 import { getBundledAgentsMap } from "../task/agents";
@@ -116,6 +117,7 @@ const FIELD_RULES: Record<string, Rule> = {
 		"errorId",
 		"requestBodyReadTimeoutFullReplay",
 		"errorFromAgentLoop",
+		"errorInternal",
 		"duration",
 		"ttft",
 		"dt",
@@ -224,6 +226,7 @@ const FIELD_RULES: Record<string, Rule> = {
 		"perCallThinkingLevel",
 		"configured",
 		"serviceTier",
+		"cacheRetention",
 		"purpose",
 		"stopReason",
 		"source",
@@ -595,7 +598,7 @@ const TOOL_ENUM_VALUES: Record<string, ReadonlySet<string>> = {
 	storage: new Set(["session", "file"]),
 	agentSource: new Set(["bundled", "user", "project"]),
 	modelRole: new Set(["default", "smol", "slow", "plan", "vision", "commit"]),
-	resolvedThinkingLevel: new Set(["off", "minimal", "low", "medium", "high", "xhigh", "max", "auto"]),
+	resolvedThinkingLevel: new Set(["off", ...THINKING_EFFORTS, "auto"]),
 	outcome: new Set(["injected", "woken", "revived", "failed"]),
 	server: new Set(["typescript-native", "typescript-language-server", "rust-analyzer", "gopls", "pyright", "clangd"]),
 	contentType: MIME_TYPES,
@@ -968,7 +971,7 @@ const SUBCOMMANDS: Record<string, true> = {
 };
 
 /** Prefix programs after which a new command name follows. */
-const COMMAND_PREFIXES = new Set(["sudo", "env", "time", "timeout", "nohup", "xargs", "do", "then", "else"]);
+const COMMAND_PREFIXES = new Set(["sudo", "env", "time", "timeout", "nohup", "setsid", "xargs", "do", "then", "else"]);
 
 /** Programs whose `-N` is a count selector (`head -3`, `git log -3`). */
 const NUMERIC_FLAG_PROGRAMS = new Set(["head", "tail", "git", "jj"]);

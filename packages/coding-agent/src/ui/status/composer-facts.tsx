@@ -58,7 +58,10 @@ const PINNED: Partial<Record<StatusLineSegmentId, true>> = {
 };
 const PINNED_PRIORITY = 1000;
 
-/** Controls on the native composer bar. The effort menu also supplies a level with `thinking.set`. */
+/**
+ * Controls on the native composer bar. The effort menu also supplies a level with `thinking.set`,
+ * and Tern's folder chip the directory it picked with `session.move`.
+ */
 const COMPOSER_BAR_ACTIONS = [
 	"status.model",
 	"status.context",
@@ -70,6 +73,7 @@ const COMPOSER_BAR_ACTIONS = [
 	"status.tree",
 	"thinking.cycle",
 	"thinking.set",
+	"session.move",
 	"dictation.toggle",
 ] as const;
 
