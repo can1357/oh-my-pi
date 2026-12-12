@@ -833,6 +833,13 @@ function* uniqueListedModels(opts: AuthGatewayRouteOptions): Generator<Model<Api
 		yield model;
 	}
 }
+/** Gateway chat parsers only accept text, image, and audio until video transport lands. */
+function gatewayAdvertisedInputs(input: Model<Api>["input"]): ("text" | "image" | "audio")[] {
+	return input.filter(
+		(modality): modality is "text" | "image" | "audio" =>
+			modality === "text" || modality === "image" || modality === "audio",
+	);
+}
 
 function handleModelsList(opts: AuthGatewayRouteOptions): Response {
 	const data: ModelListRow[] = [];
@@ -843,7 +850,7 @@ function handleModelsList(opts: AuthGatewayRouteOptions): Response {
 			owned_by: model.provider,
 			api: model.api,
 			display_name: model.name,
-			input_modalities: model.input,
+			input_modalities: gatewayAdvertisedInputs(model.input),
 		};
 		if (modelKind(model) !== "chat") row.kind = modelKind(model);
 		if (model.contextWindow != null) row.context_length = model.contextWindow;
@@ -856,7 +863,11 @@ function handleModelsList(opts: AuthGatewayRouteOptions): Response {
 
 /** `GET /v1/pi/models`: the `/v1/models` catalog as specs, from which pi-native clients build their rosters. */
 function handlePiNativeModelsList(opts: AuthGatewayRouteOptions): Response {
-	const body: PiNativeModelsResponse = { models: [...uniqueListedModels(opts)].map(toPiNativeModelSpec) };
+	const models = [...uniqueListedModels(opts)].map(model => {
+		const spec = toPiNativeModelSpec(model);
+		return { ...spec, input: gatewayAdvertisedInputs(spec.input) };
+	});
+	const body: PiNativeModelsResponse = { models };
 	return json(200, body);
 }
 
