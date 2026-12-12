@@ -6,6 +6,10 @@
 
 - Use `/fast` and `/ultrafast` in panel-owned chats to toggle speed, or add `on` or `off` to set it explicitly.
 
+### Changed
+
+- Restoring queued prompts in the browser panel now warns when queued audio or video attachments cannot be restored rather than dropping them silently ([#22571](https://github.com/can1357/oh-my-pi/pull/22571) by [@qt715](https://github.com/qt715)).
+
 ## [19.4.9] - 2026-12-08
 
 ### Fixed

@@ -1,7 +1,7 @@
 import * as path from "node:path";
 
 /** Audio container extensions recognized by paste, @mentions, CLI file args, and `read`. */
-const AUDIO_MIME_BY_EXT: Record<string, string> = {
+export const AUDIO_MIME_BY_EXT: Record<string, string> = {
 	".mp3": "audio/mpeg",
 	".wav": "audio/wav",
 	".m4a": "audio/mp4",

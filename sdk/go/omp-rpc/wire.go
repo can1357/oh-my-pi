@@ -3137,6 +3137,10 @@ type RemoveQueuedMessageResult struct {
 	Removed bool `json:"removed"`
 	// The removed message's images, so the client can restore them with its text.
 	Images []ImageContent `json:"images,omitempty"`
+	// The removed message's audio attachments, so the client can restore them with its text.
+	Audios []AudioContent `json:"audios,omitempty"`
+	// The removed message's inline video attachments, so the client can restore them with its text.
+	Videos []VideoDataContent `json:"videos,omitempty"`
 	// Only ever `true`: the images exceeded the transport limit and were omitted; the removal still happened.
 	ImagesDropped *bool `json:"imagesDropped,omitempty"`
 }
@@ -3150,6 +3154,8 @@ func (v *RemoveQueuedMessageResult) decodeFrom(raw map[string]json.RawMessage) e
 	d := fieldDecoder{raw: raw, owner: "RemoveQueuedMessageResult"}
 	d.required("removed", &out.Removed)
 	d.optional("images", &out.Images)
+	d.optional("audios", &out.Audios)
+	d.optional("videos", &out.Videos)
 	d.optional("imagesDropped", &out.ImagesDropped)
 	if d.err != nil {
 		return d.err
@@ -3179,10 +3185,11 @@ func (v *PromoteQueuedMessageResult) decodeFrom(raw map[string]json.RawMessage) 
 
 // Queued user content withdrawn from the queue, as the editor would restore it.
 type RestoredQueuedMessage struct {
-	Text     string          `json:"text"`
-	RichText json.RawMessage `json:"richText,omitempty"`
-	Images   []ImageContent  `json:"images,omitempty"`
-	Audios   []AudioContent  `json:"audios,omitempty"`
+	Text     string             `json:"text"`
+	RichText json.RawMessage    `json:"richText,omitempty"`
+	Images   []ImageContent     `json:"images,omitempty"`
+	Audios   []AudioContent     `json:"audios,omitempty"`
+	Videos   []VideoDataContent `json:"videos,omitempty"`
 }
 
 func (v *RestoredQueuedMessage) UnmarshalJSON(data []byte) error {
@@ -3196,6 +3203,7 @@ func (v *RestoredQueuedMessage) decodeFrom(raw map[string]json.RawMessage) error
 	d.optional("richText", &out.RichText)
 	d.optional("images", &out.Images)
 	d.optional("audios", &out.Audios)
+	d.optional("videos", &out.Videos)
 	if d.err != nil {
 		return d.err
 	}
@@ -8383,7 +8391,11 @@ func (c Commands) NegotiateProtocol(ctx context.Context, p NegotiateProtocolComm
 type PromptCommand struct {
 	Message string `json:"message"`
 	// Images attached to the message.
-	Images            []ImageContent     `json:"images,omitempty"`
+	Images []ImageContent `json:"images,omitempty"`
+	// Audio clips attached to the message.
+	Audios []AudioContent `json:"audios,omitempty"`
+	// Inline or URL video clips attached to the message.
+	Videos            []VideoDataContent `json:"videos,omitempty"`
 	StreamingBehavior *StreamingBehavior `json:"streamingBehavior,omitempty"`
 }
 
@@ -8400,6 +8412,10 @@ type SteerCommand struct {
 	Message string `json:"message"`
 	// Images attached to the message.
 	Images []ImageContent `json:"images,omitempty"`
+	// Audio clips attached to the message.
+	Audios []AudioContent `json:"audios,omitempty"`
+	// Inline or URL video clips attached to the message.
+	Videos []VideoDataContent `json:"videos,omitempty"`
 }
 
 // Steer sends "steer": Queue a steering message.
@@ -8412,6 +8428,10 @@ type FollowUpCommand struct {
 	Message string `json:"message"`
 	// Images attached to the message.
 	Images []ImageContent `json:"images,omitempty"`
+	// Audio clips attached to the message.
+	Audios []AudioContent `json:"audios,omitempty"`
+	// Inline or URL video clips attached to the message.
+	Videos []VideoDataContent `json:"videos,omitempty"`
 }
 
 // FollowUp sends "follow_up": Queue a follow-up message.
@@ -8454,6 +8474,10 @@ type AbortAndPromptCommand struct {
 	Message string `json:"message"`
 	// Images attached to the message.
 	Images []ImageContent `json:"images,omitempty"`
+	// Audio clips attached to the message.
+	Audios []AudioContent `json:"audios,omitempty"`
+	// Inline or URL video clips attached to the message.
+	Videos []VideoDataContent `json:"videos,omitempty"`
 }
 
 // AbortAndPrompt sends "abort_and_prompt": Abort the current run and submit a prompt; completed by its `prompt_result`.

@@ -292,6 +292,14 @@ export const stateDefs = {
 	RemoveQueuedMessageResult: {
 		removed: "boolean",
 		"images?": doc("ImageContent[]", "The removed message's images, so the client can restore them with its text."),
+		"audios?": doc(
+			"AudioContent[]",
+			"The removed message's audio attachments, so the client can restore them with its text.",
+		),
+		"videos?": doc(
+			"VideoDataContent[]",
+			"The removed message's inline video attachments, so the client can restore them with its text.",
+		),
 		"imagesDropped?": doc(
 			"boolean",
 			"Only ever `true`: the images exceeded the transport limit and were omitted; the removal still happened.",
@@ -299,7 +307,13 @@ export const stateDefs = {
 	},
 	PromoteQueuedMessageResult: { promoted: "boolean" },
 	RestoredQueuedMessage: doc(
-		{ text: "string", "richText?": "unknown", "images?": "ImageContent[]", "audios?": "AudioContent[]" },
+		{
+			text: "string",
+			"richText?": "unknown",
+			"images?": "ImageContent[]",
+			"audios?": "AudioContent[]",
+			"videos?": "VideoDataContent[]",
+		},
 		"Queued user content withdrawn from the queue, as the editor would restore it.",
 	),
 	AbortAndRestoreQueueResult: doc(

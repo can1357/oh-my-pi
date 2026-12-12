@@ -715,6 +715,10 @@ export interface RemoveQueuedMessageResult {
 	removed: boolean;
 	/** The removed message's images, so the client can restore them with its text. */
 	images?: ImageContent[];
+	/** The removed message's audio attachments, so the client can restore them with its text. */
+	audios?: AudioContent[];
+	/** The removed message's inline video attachments, so the client can restore them with its text. */
+	videos?: VideoDataContent[];
 	/** Only ever `true`: the images exceeded the transport limit and were omitted; the removal still happened. */
 	imagesDropped?: boolean;
 }
@@ -729,6 +733,7 @@ export interface RestoredQueuedMessage {
 	richText?: unknown;
 	images?: ImageContent[];
 	audios?: AudioContent[];
+	videos?: VideoDataContent[];
 }
 
 /** User-authored queued input withdrawn before the abort, oldest first. */
@@ -1741,6 +1746,10 @@ export interface PromptParams {
 	message: string;
 	/** Images attached to the message. */
 	images?: ImageContent[];
+	/** Audio clips attached to the message. */
+	audios?: AudioContent[];
+	/** Inline or URL video clips attached to the message. */
+	videos?: VideoDataContent[];
 	streamingBehavior?: StreamingBehavior;
 }
 
@@ -1748,12 +1757,20 @@ export interface SteerParams {
 	message: string;
 	/** Images attached to the message. */
 	images?: ImageContent[];
+	/** Audio clips attached to the message. */
+	audios?: AudioContent[];
+	/** Inline or URL video clips attached to the message. */
+	videos?: VideoDataContent[];
 }
 
 export interface FollowUpParams {
 	message: string;
 	/** Images attached to the message. */
 	images?: ImageContent[];
+	/** Audio clips attached to the message. */
+	audios?: AudioContent[];
+	/** Inline or URL video clips attached to the message. */
+	videos?: VideoDataContent[];
 }
 
 export interface RemoveQueuedMessageParams {
@@ -1769,6 +1786,10 @@ export interface AbortAndPromptParams {
 	message: string;
 	/** Images attached to the message. */
 	images?: ImageContent[];
+	/** Audio clips attached to the message. */
+	audios?: AudioContent[];
+	/** Inline or URL video clips attached to the message. */
+	videos?: VideoDataContent[];
 }
 
 export interface AbortAndDeliverQueueResult {

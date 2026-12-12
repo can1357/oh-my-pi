@@ -1,5 +1,5 @@
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
-import type { AssistantMessage, AudioContent, ImageContent } from "@oh-my-pi/pi-ai";
+import type { AssistantMessage, AudioContent, ImageContent, VideoDataContent } from "@oh-my-pi/pi-ai";
 import type { RichTextPart } from "@oh-my-pi/pi-wire";
 import { expandUnwrappedPastes, legacyTextToRichText, richTextToPlainCopy } from "../atoms";
 import { MAGIC_KEYWORDS } from "../modes/magic-keywords";
@@ -36,6 +36,17 @@ function queuedAudioContent(message: AgentMessage): AudioContent[] | undefined {
 		}
 	}
 	return audios.length > 0 ? audios : undefined;
+}
+
+function queuedVideoContent(message: AgentMessage): VideoDataContent[] | undefined {
+	if (!("content" in message) || typeof message.content === "string") return undefined;
+	const videos: VideoDataContent[] = [];
+	for (const part of message.content) {
+		if (part.type === "video_data" && typeof part.data === "string" && typeof part.mimeType === "string") {
+			videos.push(part);
+		}
+	}
+	return videos.length > 0 ? videos : undefined;
 }
 
 /** Whether a queued message should render in the queue UI. */
@@ -186,7 +197,13 @@ export function queueChipText(message: AgentMessage): string {
 	return (
 		customText ??
 		queuedTextContent(message) ??
-		(queuedImageContent(message) ? "[Image]" : queuedAudioContent(message) ? "[Audio]" : "")
+		(queuedImageContent(message)
+			? "[Image]"
+			: queuedAudioContent(message)
+				? "[Audio]"
+				: queuedVideoContent(message)
+					? "[Video]"
+					: "")
 	);
 }
 
@@ -195,5 +212,12 @@ export function toRestoredQueuedMessage(message: AgentMessage): RestoredQueuedMe
 	const richText = queueChipRichText(message);
 	const text = readMessageRichText(message) ? richTextToPlainCopy(richText) : queueChipText(message);
 	const audios = queuedAudioContent(message);
-	return { text, richText, images: queuedImageContent(message), ...(audios ? { audios } : {}) };
+	const videos = queuedVideoContent(message);
+	return {
+		text,
+		richText,
+		images: queuedImageContent(message),
+		...(audios ? { audios } : {}),
+		...(videos ? { videos } : {}),
+	};
 }

@@ -3362,6 +3362,20 @@
 					},
 					"description": "The removed message's images, so the client can restore them with its text."
 				},
+				"audios": {
+					"type": "array",
+					"items": {
+						"$ref": "#/$defs/AudioContent"
+					},
+					"description": "The removed message's audio attachments, so the client can restore them with its text."
+				},
+				"videos": {
+					"type": "array",
+					"items": {
+						"$ref": "#/$defs/VideoDataContent"
+					},
+					"description": "The removed message's inline video attachments, so the client can restore them with its text."
+				},
 				"imagesDropped": {
 					"type": "boolean",
 					"description": "Only ever `true`: the images exceeded the transport limit and were omitted; the removal still happened."
@@ -3399,6 +3413,12 @@
 					"type": "array",
 					"items": {
 						"$ref": "#/$defs/AudioContent"
+					}
+				},
+				"videos": {
+					"type": "array",
+					"items": {
+						"$ref": "#/$defs/VideoDataContent"
 					}
 				}
 			},
@@ -6734,6 +6754,20 @@
 					},
 					"description": "Images attached to the message."
 				},
+				"audios": {
+					"type": "array",
+					"items": {
+						"$ref": "#/$defs/AudioContent"
+					},
+					"description": "Audio clips attached to the message."
+				},
+				"videos": {
+					"type": "array",
+					"items": {
+						"$ref": "#/$defs/VideoDataContent"
+					},
+					"description": "Inline or URL video clips attached to the message."
+				},
 				"streamingBehavior": {
 					"$ref": "#/$defs/StreamingBehavior"
 				}
@@ -6754,6 +6788,20 @@
 						"$ref": "#/$defs/ImageContent"
 					},
 					"description": "Images attached to the message."
+				},
+				"audios": {
+					"type": "array",
+					"items": {
+						"$ref": "#/$defs/AudioContent"
+					},
+					"description": "Audio clips attached to the message."
+				},
+				"videos": {
+					"type": "array",
+					"items": {
+						"$ref": "#/$defs/VideoDataContent"
+					},
+					"description": "Inline or URL video clips attached to the message."
 				}
 			},
 			"required": [
@@ -6772,6 +6820,20 @@
 						"$ref": "#/$defs/ImageContent"
 					},
 					"description": "Images attached to the message."
+				},
+				"audios": {
+					"type": "array",
+					"items": {
+						"$ref": "#/$defs/AudioContent"
+					},
+					"description": "Audio clips attached to the message."
+				},
+				"videos": {
+					"type": "array",
+					"items": {
+						"$ref": "#/$defs/VideoDataContent"
+					},
+					"description": "Inline or URL video clips attached to the message."
 				}
 			},
 			"required": [
@@ -6816,6 +6878,20 @@
 						"$ref": "#/$defs/ImageContent"
 					},
 					"description": "Images attached to the message."
+				},
+				"audios": {
+					"type": "array",
+					"items": {
+						"$ref": "#/$defs/AudioContent"
+					},
+					"description": "Audio clips attached to the message."
+				},
+				"videos": {
+					"type": "array",
+					"items": {
+						"$ref": "#/$defs/VideoDataContent"
+					},
+					"description": "Inline or URL video clips attached to the message."
 				}
 			},
 			"required": [
