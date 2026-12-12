@@ -145,8 +145,8 @@ describe("SubQ native provider", () => {
 	test("falls back to authored rows when discovery is unreachable", async () => {
 		const { fetch } = jsonFetch(() => new Response("unavailable", { status: 503 }));
 		const options = subqModelManagerOptions({ apiKey: "subq-test-key", fetch });
-		await expect(options.fetchDynamicModels?.()).resolves.toBeNull();
-		expect(options.staticModels?.map(model => model.id)).toEqual([
+		const { models } = await resolveProviderModels({ ...options, cacheDbPath: ":memory:" }, "online");
+		expect(models.map(model => model.id)).toEqual([
 			"subq-savant-1.4",
 			"subq-savant-latest",
 			"subq-snap-1.3",

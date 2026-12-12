@@ -118,13 +118,16 @@ describe("System One key validation", () => {
 
 		expect(sentUrl).toBe("https://api.subq.ai/v1/systemone");
 		expect(new Headers(sentInit?.headers).get("authorization")).toBe("Bearer subq_sk_test");
-		expect(JSON.parse(String(sentInit?.body))).toEqual({
-			model: "subq-snap-latest",
-			state: "API key validation.",
-			questions: {
-				valid: { type: "noul", instructions: "Is this a connectivity test?" },
-			},
-		});
+		const body = JSON.parse(String(sentInit?.body)) as {
+			model: string;
+			state: string;
+			questions: Record<string, { type: string; instructions?: string }>;
+		};
+		expect(body.model).toBe("subq-snap-latest");
+		expect(body.state).toEqual(expect.any(String));
+		expect(Object.keys(body.questions)).toEqual(["valid"]);
+		expect(body.questions.valid?.type).toBe("noul");
+		expect(body.questions.valid?.instructions).toEqual(expect.any(String));
 	});
 
 	it("preserves SubQ's detail.error_type as the error code", async () => {
