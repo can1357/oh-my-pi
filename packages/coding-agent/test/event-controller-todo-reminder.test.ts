@@ -44,28 +44,31 @@ describe("EventController todo reminder", () => {
 		expect(ctx.setTodos).toHaveBeenCalledWith(phases);
 	});
 
-	it("does not reveal a dismissed HUD for a read-only todo view", async () => {
-		const { ctx, controller } = createFixture();
-		const details = { op: "view", phases: [{ name: "Done", tasks: [{ content: "ship", status: "completed" }] }] };
+	it.each([{ op: "view" }, { op: "init", superseded: true }])(
+		"does not replace the HUD with a read-only or superseded snapshot: %j",
+		async metadata => {
+			const { ctx, controller } = createFixture();
+			const details = { ...metadata, phases: [{ name: "Done", tasks: [{ content: "ship", status: "completed" }] }] };
 
-		await emit(controller, "tool_execution_end", {
-			toolCallId: "todo-view",
-			toolName: "todo",
-			isError: false,
-			result: { content: [{ type: "text", text: "Done" }], details },
-		});
-		await emit(controller, "message_end", {
-			message: {
-				role: "toolResult",
-				toolName: "todo",
+			await emit(controller, "tool_execution_end", {
 				toolCallId: "todo-view",
-				content: [],
+				toolName: "todo",
 				isError: false,
-				timestamp: 1,
-				details,
-			},
-		});
+				result: { content: [{ type: "text", text: "Done" }], details },
+			});
+			await emit(controller, "message_end", {
+				message: {
+					role: "toolResult",
+					toolName: "todo",
+					toolCallId: "todo-view",
+					content: [],
+					isError: false,
+					timestamp: 1,
+					details,
+				},
+			});
 
-		expect(ctx.setTodos).not.toHaveBeenCalled();
-	});
+			expect(ctx.setTodos).not.toHaveBeenCalled();
+		},
+	);
 });

@@ -198,11 +198,11 @@ function canonicalTodoPhases(entry: SessionEntry): TodoPhase[] | undefined {
 	const message = entry.message as {
 		role?: string;
 		toolName?: string;
-		details?: { op?: unknown; phases?: unknown };
+		details?: { op?: unknown; phases?: unknown; superseded?: unknown };
 		isError?: boolean;
 	};
 	if (message.role !== "toolResult" || message.toolName !== "todo" || message.isError) return undefined;
-	if (message.details?.op === "view") return undefined;
+	if (message.details?.op === "view" || message.details?.superseded === true) return undefined;
 	const phases = message.details?.phases;
 	return Array.isArray(phases) ? withoutBlocked(phases as TodoPhase[]) : undefined;
 }

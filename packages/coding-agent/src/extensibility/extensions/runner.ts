@@ -675,8 +675,8 @@ export class ExtensionRunner {
 		return this.#getSkillsFn().map(readonlySkillCopy);
 	}
 	#setSkillHiddenFn: ExtensionContextActions["setSkillHidden"] = async () => {};
-	#getTodoPhasesFn: ExtensionContextActions["getTodoPhases"] = () => [];
-	#commitTodoPhasesFn: ExtensionContextActions["commitTodoPhases"] = () => {};
+	#todoActions?: Pick<ExtensionContextActions, "getTodoPhases" | "commitTodoPhases">;
+	#todoCommitRevision = 0;
 	#getContextBreakdownFn: () => Promise<ContextBreakdown | undefined> = async () => undefined;
 	#runEphemeralTurnFn?: ExtensionContextActions["runEphemeralTurn"];
 	#startLiveFn?: ExtensionContextActions["startLive"];
@@ -868,6 +868,11 @@ export class ExtensionRunner {
 		resolve: (name: string) => { tool: AgentTool; makeContext: () => AgentToolContext } | undefined,
 	): void {
 		this.#nativeToolResolver = resolve;
+	}
+
+	/** SDK sessions can dispatch commands before a mode binds the rest of the context actions. */
+	setTodoActions(actions: Pick<ExtensionContextActions, "getTodoPhases" | "commitTodoPhases">): void {
+		this.#todoActions = actions;
 	}
 
 	setToolCallPreflight(preflight: ToolCallPreflight | undefined): void {
@@ -1087,8 +1092,7 @@ export class ExtensionRunner {
 		this.#getSystemPromptFn = contextActions.getSystemPrompt;
 		this.#getSkillsFn = contextActions.getSkills;
 		this.#setSkillHiddenFn = contextActions.setSkillHidden;
-		this.#getTodoPhasesFn = contextActions.getTodoPhases;
-		this.#commitTodoPhasesFn = contextActions.commitTodoPhases;
+		this.setTodoActions(contextActions);
 		this.#getContextBreakdownFn = contextActions.getContextBreakdown ?? (async () => undefined);
 		this.#runEphemeralTurnFn = contextActions.runEphemeralTurn;
 		this.#startLiveFn = contextActions.startLive;
@@ -2197,8 +2201,12 @@ export class ExtensionRunner {
 			compact: instructionsOrOptions => this.#compactFn(instructionsOrOptions),
 			getAsyncJobSnapshot: () => this.#asyncJobs?.getSnapshot() ?? null,
 			cancelAsyncJob: id => this.#asyncJobs?.cancel(id) ?? false,
-			getTodoPhases: () => this.#getTodoPhasesFn(),
-			commitTodoPhases: phases => this.#commitTodoPhasesFn(phases),
+			getTodoPhases: () => this.#todoActions?.getTodoPhases() ?? [],
+			commitTodoPhases: phases => {
+				if (!this.#todoActions) throw new Error("Cannot commit todos without a session");
+				this.#todoActions.commitTodoPhases(phases);
+				this.#todoCommitRevision++;
+			},
 			hasUI: this.hasUI(),
 			cwd: this.cwd,
 			sessionManager: this.sessionManager,
@@ -2739,6 +2747,7 @@ export class ExtensionRunner {
 	): Promise<ToolResultEventResult | undefined> {
 		const ctx = this.createContext(undefined, undefined, agent);
 		const currentEvent: ToolResultEvent = { ...event };
+		const todoRevision = this.#todoCommitRevision;
 		let modified = false;
 		const contexts: string[] = [];
 
@@ -2772,6 +2781,18 @@ export class ExtensionRunner {
 					contexts.push(handlerResult.additionalContext);
 				}
 			}
+		}
+
+		// A handler's edit is journaled immediately, before the loop emits this result. Keep the
+		// tool's own snapshot on its card, but don't replay it over the newer edit.
+		if (
+			event.toolName === "todo" &&
+			todoRevision !== this.#todoCommitRevision &&
+			isRecord(currentEvent.details) &&
+			currentEvent.details.op !== "view"
+		) {
+			currentEvent.details = { ...currentEvent.details, superseded: true };
+			modified = true;
 		}
 
 		const additionalContext = joinAdditionalContext(contexts);
