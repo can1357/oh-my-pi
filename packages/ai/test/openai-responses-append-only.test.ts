@@ -234,6 +234,21 @@ function toolNames(body: Body | undefined): unknown[] | undefined {
 	return body?.tools?.map(declaration => declaration.name);
 }
 
+/** A request's `video_read` declarations, which only its top-level tools can carry. */
+function videoReadDeclarations(body: Body | undefined): unknown[] {
+	return body?.tools?.filter(declaration => declaration.type === "video_read") ?? [];
+}
+
+/** No request sends an `input_video_reference` unless it declares `video_read` itself. */
+function expectDeclaredVideoReferences(sent: readonly Body[]): void {
+	for (const [index, body] of sent.entries()) {
+		if (videoReadDeclarations(body).length > 0) continue;
+		expect(JSON.stringify(body.input), `request ${index + 1}'s video references without video_read`).not.toContain(
+			"input_video_reference",
+		);
+	}
+}
+
 /** The text of a developer input item, in the string or the explicit `input_text` form. */
 function developerText(item: unknown): string | undefined {
 	if (typeof item !== "object" || item === null || !("role" in item) || item.role !== "developer") return undefined;
@@ -787,6 +802,48 @@ for (const baseUrl of [OPENAI, GATEWAY]) {
 				);
 			}
 			expectAppendedInput(sent[1], sent[2]);
+		});
+
+		// A request whose own top-level tools lack `video_read` (extra-body MCP credentials replace them, or a forced
+		// tool its host cannot name narrows them) sends its videos as their previews; the requests that keep the prefix
+		// send theirs as before.
+		for (const kind of ["extra-body MCP credentials", "a forced tool the host cannot name"] as const) {
+			test(`a request with ${kind} before a kept prefix sends a video as its preview`, async () => {
+				const credentials = kind === "extra-body MCP credentials";
+				const { sent, run } = harness(astraModel(baseUrl, credentials), undefined, [
+					tool(false),
+					INSPECT,
+					VIDEO_READ,
+				]);
+				const exceptional: AppendOnlyOptions = credentials
+					? { extraBody: { tools: [{ ...MCP_SERVER, authorization: "Bearer mcp-token" }] } }
+					: { toolChoice: { type: "tool", name: INSPECT.name } };
+				const clip = videoUser("Check the attached clip.", 1);
+				const first = await run([clip], exceptional);
+				await run([clip, first, user(NEXT, 3)]);
+				expect(videoReadDeclarations(sent[0]), "the exceptional request's video_read declarations").toEqual([]);
+				expectDeclaredVideoReferences(sent);
+				expect(JSON.stringify(sent[0]?.input), "the exceptional request's preview").toContain('"input_image"');
+				expect(videoReadDeclarations(sent[1]), "the next request's video_read declarations").toHaveLength(1);
+			});
+		}
+
+		test("a forced tool the host cannot name after kept video references sends a video as its preview", async () => {
+			const { sent, run } = harness(astraModel(baseUrl, false), undefined, [tool(false), INSPECT, VIDEO_READ]);
+			const firstUser = user(FIRST, 1);
+			const clip = videoUser("Check the attached clip.", 3);
+			const nextUser = user(NEXT, 5);
+			const first = await run([firstUser]);
+			const second = await run([firstUser, first, clip]);
+			const third = await run([firstUser, first, clip, second, nextUser], {
+				toolChoice: { type: "tool", name: INSPECT.name },
+			});
+			await run([firstUser, first, clip, second, nextUser, third, user("Fourth turn", 7)]);
+			expect(JSON.stringify(sent[1]?.input), "the kept video reference").toContain("input_video_reference");
+			expect(toolNames(sent[2]), "the forced request's tools").toEqual([INSPECT.name]);
+			expectDeclaredVideoReferences(sent);
+			expect(JSON.stringify(sent[2]?.input), "the forced request's preview").toContain('"input_image"');
+			expectAppendedInput(sent[1], sent[3]);
 		});
 	});
 }
