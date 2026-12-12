@@ -4,8 +4,7 @@
  * through CollabHost; a real CollabGuestLink backed by a real AgentSession
  * applies it.
  */
-import { afterAll, afterEach, beforeAll, describe, expect, it, type Mock, spyOn } from "bun:test";
-import * as os from "node:os";
+import { afterAll, afterEach, beforeAll, describe, expect, it } from "bun:test";
 import { Agent } from "@oh-my-pi/pi-agent-core";
 import type { Model, ToolResultMessage } from "@oh-my-pi/pi-ai";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
@@ -15,21 +14,17 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import type { TodoPhase } from "@oh-my-pi/pi-coding-agent/tools/details/todo";
-import { refreshDirsFromEnv, TempDir } from "@oh-my-pi/pi-utils";
+import { TempDir } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
 import { defer, guestContext, hostContext, runDeferred, startHost, until } from "../helpers/tcodingagen21";
 import { installInMemoryRelay, uninstallInMemoryRelay } from "./helpers/in-memory-relay";
 
-// The guest writes its replica under getConfigRootDir(): keep it out of the real ~/.omp.
-const homeDir = TempDir.createSync("pi-collab-guest-todo-home-");
+// installInMemoryRelay() also isolates the home dir the guest writes its replica under.
 const authStorage = createInMemoryAuthStorage();
 let modelRegistry: ModelRegistry;
 let model: Model;
-let homedirSpy: Mock<typeof os.homedir>;
 
 beforeAll(() => {
-	homedirSpy = spyOn(os, "homedir").mockReturnValue(homeDir.path());
-	refreshDirsFromEnv();
 	installInMemoryRelay();
 	authStorage.keys.setRuntime("anthropic", "test-key");
 	modelRegistry = new ModelRegistry(authStorage);
@@ -38,12 +33,9 @@ beforeAll(() => {
 
 afterEach(runDeferred);
 
-afterAll(async () => {
+afterAll(() => {
 	uninstallInMemoryRelay();
 	authStorage.close();
-	homedirSpy.mockRestore();
-	refreshDirsFromEnv();
-	await homeDir.remove().catch(() => {});
 });
 
 const phases = (...tasks: [string, "pending" | "completed"][]): TodoPhase[] => [
