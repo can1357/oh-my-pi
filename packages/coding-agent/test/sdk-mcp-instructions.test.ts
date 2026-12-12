@@ -14,6 +14,7 @@ import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-sessi
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { removeSyncWithRetries, Snowflake } from "@oh-my-pi/pi-utils";
 import { getAgentDir, setAgentDir } from "@oh-my-pi/pi-utils/dirs";
+import { daemonLockHeld, IsolatedDaemon } from "./fixtures/daemon-harness";
 import {
 	BOUNDED_GUIDANCE_MODE,
 	BOUNDED_GUIDANCE_TOOL_COUNT,
@@ -136,6 +137,20 @@ describe("createAgentSession MCP server instructions (deferred UI)", () => {
 			expect(promptOf(session)).not.toContain(INSTRUCTIONS_SECTION);
 			expect(textOf(await session.getToolByName(MCP_TOOL_NAME)?.execute("opted-out", {}))).toBe(TOOL_RESULT);
 		});
+	}, 20_000);
+
+	// A daemon the test runner reached would be the user's: another process re-execs it into
+	// its own build at any time, dropping this session's links mid-connect.
+	it("hosts its MCP servers in-process and never starts a daemon", async () => {
+		const daemon = await IsolatedDaemon.create();
+		try {
+			await withSession({}, async session => {
+				expect(textOf(await session.getToolByName(MCP_TOOL_NAME)?.execute("in-process", {}))).toBe(TOOL_RESULT);
+			});
+			expect(daemonLockHeld()).toBe(false);
+		} finally {
+			await daemon.dispose();
+		}
 	}, 20_000);
 
 	it("keeps other servers' instructions when one server opts out", async () => {

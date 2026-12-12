@@ -43,7 +43,7 @@ import { sendsImageInputOnWire } from "@oh-my-pi/pi-ai/providers/vision-guard";
 import { serviceTierFamily } from "@oh-my-pi/pi-ai/types";
 import { syncOpenAIResponsesHistoryTexts } from "@oh-my-pi/pi-ai/utils";
 import { FALLBACK_DIALECT, preferredDialect } from "@oh-my-pi/pi-catalog/identity";
-import { $env, isInteractiveHost } from "@oh-my-pi/pi-utils/env";
+import { $env, isBunTestRuntime, isInteractiveHost } from "@oh-my-pi/pi-utils/env";
 import { getAgentDir, getHistoryDbPath, getModelDbPath, getProjectDir } from "@oh-my-pi/pi-utils/dirs";
 import * as logger from "@oh-my-pi/pi-utils/logger";
 import * as postmortem from "@oh-my-pi/pi-utils/postmortem";
@@ -3250,8 +3250,10 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		// Daemon-hosted MCP servers (see mcp/host/contract.ts). The mode is process
 		// state read whenever a server is attached, so like the shared-LSP mode below
 		// only a session that binds process state holds it, until disposed. Taken
-		// before discovery so the first connects already go to the shared host.
-		const sharedMcp = bindsProcessState ? holdSharedMcp(enableMCP && cfgMcpShared.get(settings)) : undefined;
+		// before discovery so the first connects already go to the shared host. The test
+		// runner must never reach, or spawn, the user's daemon: its sessions hold sharing off.
+		const mcpShareable = enableMCP && !isBunTestRuntime();
+		const sharedMcp = bindsProcessState ? holdSharedMcp(mcpShareable && cfgMcpShared.get(settings)) : undefined;
 		if (sharedMcp) {
 			// Released on dispose, and by a startup that fails before any session exists to dispose.
 			disposeCallbacks.add(sharedMcp.release);
@@ -6722,7 +6724,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 
 		// Re-applied live on `mcp.shared` changes; attached servers stay where they
 		// are until they are reconnected.
-		if (sharedMcp && enableMCP) cfgMcpShared.listen(session, shared => sharedMcp.set(shared));
+		if (sharedMcp && mcpShareable) cfgMcpShared.listen(session, shared => sharedMcp.set(shared));
 
 		// Start LSP warmup in the background so startup does not block on language server initialization.
 		// With `lsp.lazy` (the default) the warmup is skipped: recognized servers are still discovered and
