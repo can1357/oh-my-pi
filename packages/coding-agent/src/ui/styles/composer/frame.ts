@@ -11,7 +11,14 @@
  * keys are away at an ask above).
  */
 import type { UiNode } from "@oh-my-pi/pi-tui";
-import { type Block, type Cell, defineRolePainter, EMPTY_BLOCK, type PaintContext } from "@oh-my-pi/pi-tui/term/paint";
+import {
+	type Block,
+	type Cell,
+	defineRolePainter,
+	EMPTY_BLOCK,
+	type Hit,
+	type PaintContext,
+} from "@oh-my-pi/pi-tui/term/paint";
 import { sgrPair } from "@oh-my-pi/pi-tui/text/ansi";
 import { visibleWidth } from "@oh-my-pi/pi-tui/text/width";
 import { fgSgr } from "@oh-my-pi/pi-tui/theme/color";
@@ -94,6 +101,7 @@ function paintComposer(node: UiNode, cx: PaintContext): Block {
 	const top = shape.top?.(chrome);
 	if (top !== undefined) rows.push(top);
 	let cursor: Cell | undefined;
+	const hits: Hit[] = [];
 	const fieldRows = block.rows.length > 0 ? block.rows : [""];
 	const imeSafeCursorTail = term.imeSafeCursor === true && shape.sideBorders;
 	for (let i = 0; i < fieldRows.length; i++) {
@@ -109,14 +117,18 @@ function paintComposer(node: UiNode, cx: PaintContext): Block {
 			imeSafeCursorTail: i === fieldRows.length - 1 && imeSafeCursorTail,
 			overflow: Math.max(0, width - contentWidth),
 		});
-		const textFirst = Array.isArray(rendered);
-		if (block.cursor?.row === i) {
-			cursor = {
-				row: rows.length + (textFirst ? 0 : rendered.textRow),
-				col: side + gutterWidth + block.cursor.col,
-			};
-		}
-		rows.push(...(textFirst ? rendered : rendered.rows));
+		const lines = Array.isArray(rendered) ? rendered : rendered.rows;
+		const line = Array.isArray(rendered) ? 0 : rendered.textRow;
+		const textRow = rows.length + line;
+		// Where the row drew the text: the shape reports it, array shapes fall back to their declared widths.
+		const inset = Array.isArray(rendered) ? side + gutterWidth : (rendered.textCol ?? side + gutterWidth);
+		if (block.cursor?.row === i) cursor = { row: textRow, col: inset + block.cursor.col };
+		// The text's cells and its padding reach the field; the frame around them stays inert.
+		if (!term.faint)
+			for (const hit of block.hits ?? [])
+				if (hit.row === i)
+					hits.push({ ...hit, row: textRow, col: inset + hit.col, width: Math.max(width, contentWidth) });
+		rows.push(...lines);
 	}
 	const bottom = shape.bottom?.(chrome);
 	if (bottom !== undefined) rows.push(bottom);
@@ -134,6 +146,7 @@ function paintComposer(node: UiNode, cx: PaintContext): Block {
 		rows: term.faint ? rows.map(faint) : rows,
 		...(covering.length > 0 ? { covering: covering.length } : {}),
 		...(cursor ? { cursor } : {}),
+		...(hits.length > 0 ? { hits } : {}),
 	};
 }
 

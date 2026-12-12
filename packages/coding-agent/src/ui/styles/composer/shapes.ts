@@ -88,6 +88,8 @@ export type ComposerRowRender =
 			readonly rows: readonly string[];
 			/** Zero-based index in `rows` of the row containing the editor text. */
 			readonly textRow: number;
+			/** Cells before the text on its row; the terminal frame puts the caret and row hits there. */
+			readonly textCol?: number;
 	  };
 
 /** A composer shape (see the module docs). */
@@ -236,7 +238,7 @@ const box: ComposerShape = {
 			const right = cx.border(
 				`${" ".repeat(Math.max(0, cells - 2))}${cells >= 2 ? g.horizontal : ""}${g.bottomRight}`,
 			);
-			return [`${left}${cx.text}${cx.pad}${right}`];
+			return { rows: [`${left}${cx.text}${cx.pad}${right}`], textRow: 0, textCol: 2 + Math.max(0, paddingX - 1) };
 		}
 		const left = cx.border(`${g.vertical}${" ".repeat(paddingX)}`);
 		return [`${left}${cx.text}${cx.pad}${cx.border(`${" ".repeat(cells - 1)}${g.vertical}`)}`];
@@ -274,7 +276,7 @@ const claude: ComposerShape = {
 	paddingX: 0,
 	sideWidth: paddingX => paddingX,
 	top: topRule,
-	row: cx => [cx.gutter + cx.text + cx.pad],
+	row: cx => ({ rows: [cx.gutter + cx.text + cx.pad], textRow: 0, textCol: visibleWidth(cx.gutter) }),
 	bottom: fullRule,
 };
 
@@ -318,7 +320,7 @@ const rule: ComposerShape = {
 	paddingX: 0,
 	sideWidth: paddingX => paddingX,
 	top: topRule,
-	row: cx => [cx.gutter + cx.text + cx.pad],
+	row: cx => ({ rows: [cx.gutter + cx.text + cx.pad], textRow: 0, textCol: visibleWidth(cx.gutter) }),
 };
 
 /** A filled field between accent caps. */

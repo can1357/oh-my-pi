@@ -20,6 +20,9 @@
  * - New line (editor only): `shift+enter`, `alt+enter`, `ctrl+enter`, `ctrl+j`.
  * - Printable keys and bracketed paste insert text (an `input` flattens
  *   pasted newlines to spaces).
+ * - Mouse, on the row hits of a field painted with `term.hits`: a left click
+ *   puts the caret on the clicked cell; the wheel scrolls a field taller than
+ *   its window and leaves the caret.
  *
  * The keys above are defaults: each motion and edit follows its `editor.*`
  * action in the widget keymap (`../keymap`); `alt+enter`, `ctrl+enter` and a bare LF
@@ -31,7 +34,19 @@
  */
 import type { KeyEvent, PasteEvent, TextEdit } from "../../events";
 import type { UiNode } from "../../node";
-import { caretCell, caretOf, type EditorProps, graphemes, lastLayout, offsetAt, rowOf } from "../painters/editor";
+import {
+	caretCell,
+	caretOf,
+	type EditorProps,
+	fieldView,
+	graphemes,
+	heldWheel,
+	lastLayout,
+	offsetAt,
+	offsetInView,
+	rowOf,
+	type WheelHold,
+} from "../painters/editor";
 import { type WidgetAction, widgetActionOf, widgetKeyMatches } from "../keymap";
 import { defineWidget, type Widget, type WidgetContext } from "../widgets";
 import { stripControl } from "../../text/sanitize";
@@ -178,14 +193,14 @@ function openField(node: UiNode, cx: WidgetContext): Field {
 	return { node, cx, props, text, cursor, state, selection: node.fieldSelection!, multiline: node.kind === "editor" };
 }
 
-/** Emit an edit replacing `[from, to)` with `insert`, caret to `cursor`; `origin` marks a paste. */
+/** Emit an edit replacing `[from, to)` with `insert`, caret to `cursor`; `origin` marks a paste or a mouse click. */
 function emitEdit(
 	field: Field,
 	from: number,
 	to: number,
 	insert: string,
 	cursor: number,
-	origin: Pick<TextEdit, "paste"> = {},
+	origin: Pick<TextEdit, "paste" | "mouse"> = {},
 ): void {
 	field.cx.emit({
 		type: "edit",
@@ -199,9 +214,9 @@ function emitEdit(
 	});
 }
 
-function moveTo(field: Field, cursor: number, anchor: number | null): void {
+function moveTo(field: Field, cursor: number, anchor: number | null, origin: Pick<TextEdit, "mouse"> = {}): void {
 	const target = Math.max(0, Math.min(field.text.length, cursor));
-	if (target !== field.cursor) emitEdit(field, field.cursor, field.cursor, "", target);
+	if (target !== field.cursor) emitEdit(field, field.cursor, field.cursor, "", target, origin);
 	field.selection.anchor = anchor === target ? null : anchor;
 }
 
@@ -462,15 +477,53 @@ export const fieldWidget: Widget = {
 		settleField(field, "other");
 		return true;
 	},
-	mouse(node, mouse, at, cx) {
-		if (mouse.button !== "left" || mouse.action !== "press") return false;
+	mouse(node, mouse, at, cx, hit) {
+		if (mouse.action !== "press") return false;
+		const painted = fieldView(node, hit);
+		// A painted row hit whose paint is gone: consume a left click, move and focus nothing.
+		if (painted === "stale") return mouse.button === "left";
+		if (painted && (mouse.button === "wheel-up" || mouse.button === "wheel-down")) {
+			const { view } = painted;
+			// Scroll a field taller than its window; the caret stays where it is.
+			if (view.shown >= view.rows) return false;
+			const props = node.props() as EditorProps;
+			const maxTop = view.rows - view.shown;
+			// Ticks before the next paint add up; clamp the held top to the current range before ticking.
+			const from = Math.max(0, Math.min(maxTop, heldWheel(node, view.wrapWidth)?.top ?? view.top));
+			const top = Math.max(0, Math.min(maxTop, from + (mouse.button === "wheel-up" ? -1 : 1)));
+			if (top === from) return false;
+			cx.state<WheelHold | null>("wheel", () => null).set({
+				text: props.text ?? "",
+				cursor: caretOf(props),
+				top,
+				wrapWidth: view.wrapWidth,
+			});
+			// The caret, once it moves, is followed from here.
+			cx.state("scroll", () => 0).set(top);
+			return true;
+		}
+		if (mouse.button !== "left") return false;
+		let target: number;
+		let pinTop: number | undefined;
+		if (painted) {
+			const landed = offsetInView(node, painted.view, painted.row, at.col);
+			// A row a wrapped chip is cut by lands nowhere: consumed, no move, no focus.
+			if (landed === undefined) return true;
+			target = landed;
+			pinTop = painted.view.top;
+		} else {
+			// A caller-supplied hit: the caret goes to the clicked cell of the last layout.
+			const props = node.props() as EditorProps;
+			const rows = lastLayout(node);
+			const top = props.maxLines !== undefined ? (cx.state("scroll", () => 0)() as number) : 0;
+			target = offsetAt(props.text ?? "", rows, Math.min(rows.length - 1, at.row + top), at.col);
+		}
 		const field = openField(node, cx);
 		cx.emit({ type: "focus", key: cx.keypath });
-		const rows = lastLayout(node);
-		const top = field.props.maxLines !== undefined ? (cx.state("scroll", () => 0)() as number) : 0;
-		const row = Math.min(rows.length - 1, at.row + top);
-		moveTo(field, offsetAt(field.text, rows, row, at.col), null);
+		moveTo(field, target, null, { mouse: true });
 		settleField(field, "other");
+		// Keep the window the click was aimed at (a wheel scroll's included).
+		if (pinTop !== undefined) cx.state("scroll", () => 0).set(pinTop);
 		return true;
 	},
 };

@@ -36,6 +36,8 @@
 ### Changed
 
 - JSON views display long arrays more compactly: scalar values appear ten per row, boolean arrays use a ■/□ strip and show counts and positions of the less common value when collapsed, and arrays spanning more than 50 rows are grouped into index ranges with previews.
+- JSON views keep long arrays short: scalars pack ten to a row, booleans draw as a `■`/`□` strip (folded: their counts and where the rarer value is), and more than 50 rows show as index ranges (`0‥99`, `100‥199`) with a preview
+- `editor` `term.hits`: each painted row becomes a mouse target; a click places the caret on the clicked cell (through the prompt, labels, chips and hidden text, as last painted; a click from an older paint or a wrapped chip's row declines instead of guessing), and the wheel scrolls a field taller than its window, keeping the caret until it moves or the text changes ([#17164](https://github.com/can1357/oh-my-pi/issues/17164))
 
 ### Fixed
 

@@ -372,13 +372,19 @@ export class VimEditor {
 	 * with the state `before` it: records the undo step (unless the host does) and follows the
 	 * Insert session for `.`; a bare caret move splits the session, as an arrow key does in Vim.
 	 */
-	edited(before: VimSnapshot): void {
+	edited(before: VimSnapshot, options?: { readonly mouse?: boolean }): void {
 		const host = this.#host;
 		const text = host.text();
 		const changed = text !== before.text;
 		if (changed) {
 			if (!host.recordsUndo) host.history.push(before);
 			this.#overwriting = false;
+		}
+		// A caret a terminal click moved rests on a grapheme in Normal mode, as Normal's own motions do.
+		if (options?.mouse && !changed && host.cursor() !== before.cursor && this.#modeNow() === "normal") {
+			this.#load();
+			this.#clampCursor();
+			this.#commit();
 		}
 		const session = this.#session;
 		if (session === null) return;
