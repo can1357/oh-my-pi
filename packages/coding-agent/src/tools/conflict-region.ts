@@ -17,6 +17,103 @@ export interface ConflictEntry extends ConflictBlock {
 	id: number;
 	absolutePath: string;
 	displayPath: string;
+	/** Index conflict kind of the file, set by `merge://`. */
+	unmerged?: UnmergedKind;
+}
+
+/** How the git index holds an unresolved path (which stages exist). */
+export type UnmergedKind =
+	| "content"
+	| "add-add"
+	| "deleted-by-us"
+	| "deleted-by-them"
+	| "both-deleted"
+	| "added-by-us"
+	| "added-by-them";
+
+/** How a whole unmerged path can be resolved. */
+export type ResolveChoice = "ours" | "theirs" | "base" | "rerere" | "delete" | "worktree" | "union";
+
+/** The operation a checkout is in the middle of, as `merge://` names it. */
+export function describeOperation(operation: string | null | undefined): string {
+	switch (operation) {
+		case "merge":
+		case "rebase":
+		case "cherry-pick":
+		case "revert":
+			return operation;
+		case "am":
+			return "git am";
+		case "unmerged-index":
+			return "index conflict (no operation in progress)";
+		default:
+			return "";
+	}
+}
+
+/** Plain-language meaning of an index conflict kind. */
+export function describeKind(kind: UnmergedKind): string {
+	switch (kind) {
+		case "content":
+			return "both sides changed lines (markers in the file)";
+		case "add-add":
+			return "both sides added the file";
+		case "deleted-by-us":
+			return "we deleted, they modified (their version is in the worktree)";
+		case "deleted-by-them":
+			return "they deleted, we modified (our version is in the worktree)";
+		case "both-deleted":
+			return "both sides deleted the file";
+		case "added-by-us":
+			return "added only on our side";
+		case "added-by-them":
+			return "added only on their side";
+	}
+}
+
+/** Choices that can resolve a path of this kind. */
+export function kindOptions(kind: UnmergedKind): readonly ResolveChoice[] {
+	switch (kind) {
+		case "content":
+		case "add-add":
+			return ["ours", "theirs", "base", "union", "rerere", "worktree"];
+		case "deleted-by-us":
+		case "added-by-them":
+			return ["theirs", "base", "delete"];
+		case "deleted-by-them":
+		case "added-by-us":
+			return ["ours", "delete"];
+		case "both-deleted":
+			return ["base", "delete"];
+	}
+}
+
+/** The command that finishes the operation, or `""` outside one. */
+export function continueCommand(operation: string | null | undefined): string {
+	switch (operation) {
+		case "merge":
+		case "rebase":
+		case "cherry-pick":
+		case "revert":
+		case "am":
+			return `git ${operation} --continue`;
+		default:
+			return "";
+	}
+}
+
+/** The command that abandons the operation, or `""` outside one. */
+export function abortCommand(operation: string | null | undefined): string {
+	switch (operation) {
+		case "merge":
+		case "rebase":
+		case "cherry-pick":
+		case "revert":
+		case "am":
+			return `git ${operation} --abort`;
+		default:
+			return "";
+	}
 }
 
 /** A selectable side of a recorded conflict. */

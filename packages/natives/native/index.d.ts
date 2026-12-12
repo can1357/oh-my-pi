@@ -1255,6 +1255,26 @@ export declare class VcsGitRepo {
   cherryPickAbort(signal?: unknown | undefined | null): Promise<undefined>
   /** Skip cherry-pick. */
   cherryPickSkip(signal?: unknown | undefined | null): Promise<undefined>
+  /**
+   * The unresolved paths of the operation in progress, with its kind, both
+   * side labels, and sequenced progress.
+   */
+  mergeState(signal?: unknown | undefined | null): Promise<VcsMergeState>
+  /** One stage's content for `path` (`stage` 1 base, 2 ours, 3 theirs). */
+  mergeStageContent(path: string, stage: number, signal?: unknown | undefined | null): Promise<VcsMergeStageContent>
+  /** Resolve unmerged paths and stage the results. */
+  mergeResolve(requests: Array<VcsResolveRequest>, signal?: unknown | undefined | null): Promise<VcsResolveReport>
+  /**
+   * The conflicts merging `theirs` into `ours` (default `HEAD`) would
+   * produce, without touching the checkout. `mergeBase` replays one
+   * commit's patch instead of merging whole histories.
+   */
+  mergePreview(theirs: string, ours?: string | undefined | null, mergeBase?: string | undefined | null, signal?: unknown | undefined | null): Promise<VcsMergePreview>
+  /**
+   * Files staged in an in-progress operation whose content still holds
+   * conflict markers, with the block count of each.
+   */
+  mergeMarkerHits(signal?: unknown | undefined | null): Promise<Array<VcsMarkerHit>>
   /** Push stash. */
   stashPush(message?: string | undefined | null, signal?: unknown | undefined | null): Promise<boolean>
   /** Pop stash if cleanly applicable. */
@@ -5959,6 +5979,39 @@ export interface VcsLogOptions {
   limit?: number
 }
 
+/** A staged file that still holds conflict markers. */
+export interface VcsMarkerHit {
+  path: string
+  blocks: number
+}
+
+/** Conflicts a merge would produce, without running it. */
+export interface VcsMergePreview {
+  clean: boolean
+  entries: Array<VcsUnmergedEntry>
+  notes: Array<string>
+  /** Tree written by `git merge-tree`, for chaining previews. */
+  tree?: string
+}
+
+/** A stage's content, bounded. */
+export interface VcsMergeStageContent {
+  bytes: Buffer
+  truncated: boolean
+  binary: boolean
+}
+
+/** Index-backed view of the operation in progress. */
+export interface VcsMergeState {
+  /** Operation kind, or `unmerged-index` for conflicts without state files. */
+  operation?: string
+  ours?: string
+  theirs?: string
+  applied?: number
+  total?: number
+  entries: Array<VcsUnmergedEntry>
+}
+
 /** Per-file line counts. */
 export interface VcsNumstatEntry {
   path: string
@@ -5986,6 +6039,27 @@ export interface VcsReconciledCommit {
   sha: string
   /** Staged changes left in the shared index or publication warnings. */
   indexNotes: Array<string>
+}
+
+/** Result of one path's resolution. */
+export interface VcsResolveOutcome {
+  path: string
+  /** `resolved`, `not-unmerged`, or `refused`. */
+  status: string
+  reason?: string
+}
+
+/** Result of a resolution batch. */
+export interface VcsResolveReport {
+  outcomes: Array<VcsResolveOutcome>
+  remaining: number
+}
+
+/** One path to resolve. */
+export interface VcsResolveRequest {
+  path: string
+  /** `ours`, `theirs`, `delete`, or `worktree`. */
+  choice: string
 }
 
 /** Restore options. */
@@ -6044,6 +6118,24 @@ export declare enum VcsTreeNodeKind {
   Tree = 'tree',
   Symlink = 'symlink',
   Submodule = 'submodule',
+}
+
+/** One path the index holds above stage 0. */
+export interface VcsUnmergedEntry {
+  path: string
+  /**
+   * `content`, `add-add`, `deleted-by-us`, `deleted-by-them`,
+   * `both-deleted`, `added-by-us`, or `added-by-them`.
+   */
+  kind: string
+  stages: Array<VcsUnmergedStage | undefined | null>
+}
+
+/** One stage (1 base, 2 ours, 3 theirs) of an unmerged index entry. */
+export interface VcsUnmergedStage {
+  id: string
+  /** Octal git mode (`100644`). */
+  mode: string
 }
 
 /** Validate hunk selections. */

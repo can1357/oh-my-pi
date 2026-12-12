@@ -25,6 +25,7 @@ import { HistoryProtocolHandler } from "./history-protocol";
 import { IssueProtocolHandler, PrProtocolHandler } from "./issue-pr-protocol";
 import { LocalProtocolHandler } from "./local-protocol";
 import { McpProtocolHandler } from "./mcp-protocol";
+import { MergeProtocolHandler } from "./merge-protocol";
 import { MemoryProtocolHandler } from "./memory-protocol";
 import { MrProtocolHandler } from "./mr-protocol";
 import { OmpProtocolHandler } from "./omp-protocol";
@@ -129,6 +130,7 @@ export class InternalUrlRouter {
 		this.register(new HelpProtocolHandler());
 		this.register(new AttachmentProtocolHandler());
 		this.register(new ConflictProtocolHandler());
+		this.register(new MergeProtocolHandler());
 		this.#builtinSchemes = new Set(this.#handlers.keys());
 	}
 

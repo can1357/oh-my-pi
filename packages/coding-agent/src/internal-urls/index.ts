@@ -19,6 +19,7 @@ export * from "./history-protocol";
 export * from "./issue-pr-protocol";
 export * from "./local-protocol";
 export * from "./mcp-protocol";
+export * from "./merge-protocol";
 export * from "./memory-protocol";
 export * from "./omp-protocol";
 export * from "./omp-scope";

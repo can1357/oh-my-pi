@@ -129,7 +129,9 @@ export async function commitSelection(
 	await assertNotColocatedJj(draft.root);
 	const operation = await repo.operationKind(context.signal);
 	if (operation === "unmerged-index") {
-		throw new Error("The index has unresolved conflicts; resolve them before using commit().");
+		throw new Error(
+			"The index has unresolved conflicts; resolve them before using commit(). `read merge://` lists every unresolved path.",
+		);
 	}
 	if (operation) {
 		throw new Error(

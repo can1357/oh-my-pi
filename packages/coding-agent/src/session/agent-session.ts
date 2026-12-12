@@ -638,6 +638,7 @@ import {
 	type SessionClaimHandle,
 	SessionManager,
 } from "./session-manager";
+import { MERGE_CONFLICTS_NOTICE_TYPE, MergeConflictWatcher } from "./merge-conflict-notice";
 import { customSessionStorage } from "./session-storage";
 import { SessionMemory, type SessionMemoryHost } from "./session-memory";
 import { lookupSessionTitle } from "./session-index";
@@ -1217,6 +1218,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	readonly agent: Agent;
 	readonly sessionManager: SessionManager;
 	readonly settings: Settings;
+	#mergeConflicts = new MergeConflictWatcher(() => this.sessionManager.getCwd());
 	#samplingOverrides: SamplingOverrides | undefined;
 	/** Tools are exactly the explicit list (`--no-tools`, structured children): no goal or plan mode. */
 	readonly restrictToolNames: boolean;
@@ -4856,6 +4858,26 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		);
 	}
 
+	/** One notice per conflicted episode: fired when a bash result leaves the
+	 * checkout with unresolved paths, reset once they are all gone. */
+	async #announceMergeConflicts(): Promise<void> {
+		if (this.#isDisposed) return;
+		try {
+			const content = await this.#mergeConflicts.check();
+			if (!content || this.#isDisposed) return;
+			// An aside queued while idle starts a provider turn of its own: the
+			// detached scan may finish after its originating turn, so join that
+			// run when it is still going and otherwise fold the notice into the
+			// transcript without starting an autonomous turn.
+			await this.sendCustomMessage(
+				{ customType: MERGE_CONFLICTS_NOTICE_TYPE, content, display: false, attribution: "agent" },
+				this.isStreaming ? { deliverAs: "aside" } : { deliverAs: "nextTurn" },
+			);
+		} catch (error) {
+			logger.debug("merge conflict notice failed", { error: String(error) });
+		}
+	}
+
 	async #formatAsyncResultForFollowUp(result: string, meta?: OutputMeta): Promise<string> {
 		if (result.length <= ASYNC_INLINE_RESULT_MAX_CHARS) {
 			return result;
@@ -5919,6 +5941,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#pendingRewindReport = undefined;
 			this.#lastCompletedRewind = undefined;
 			this.agent.steer(checkpointReminder);
+		}
+		if (event.type === "message_end" && event.message.role === "toolResult" && event.message.toolName === "bash") {
+			void this.#announceMergeConflicts();
 		}
 
 		// Local completion time for prompt→yield timing: stamped here, not by the

@@ -2,8 +2,10 @@
 //!
 //! Git subprocesses are reserved for credential-bound network transfers,
 //! reftable repositories, whole-worktree status/untracked walks whose resource
-//! failures must stay outside the driving process, and commit signing, which
-//! must use the user's configured Git signing program.
+//! failures must stay outside the driving process, commit signing, which
+//! must use the user's configured Git signing program, and merge previews:
+//! `git merge-tree` runs git's own `ort` strategy, so rename detection and
+//! directory/file conflicts match the `git merge` it predicts.
 //!
 //! Repository discovery is a pure filesystem walk (no subprocess, no gix open):
 //! it mirrors the battle-tested TypeScript walk it replaces — `.git` pointer
@@ -13,6 +15,7 @@
 mod cli;
 mod diff;
 mod filter;
+mod merge;
 mod mutate;
 mod open;
 mod patch;

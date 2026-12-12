@@ -7,12 +7,14 @@ import {
 import {
 	ConflictHistory,
 	type ConflictReplacement,
+	classifyConflict,
 	expandContentTokens,
 	formatConflictWarning,
 	parseConflictUri,
 	recoverConflictUriPrefix,
 	scanConflictLines,
 	spliceConflict,
+	unionLines,
 } from "@oh-my-pi/pi-coding-agent/tools/conflict-detect";
 import { ToolError } from "@oh-my-pi/pi-coding-agent/tools/tool-errors";
 
@@ -226,6 +228,46 @@ describe("formatConflictWarning", () => {
 	])("shows only the distinct base body: %s", (base, preview) => {
 		const warning = formatConflictWarning([{ ...entry(threeWay), baseLines: [base] }]);
 		expect(warning).toContain(`=== base${preview}>>> theirs`);
+	});
+});
+
+describe("classifyConflict", () => {
+	it("classes a block additive, competing, or unknown", () => {
+		expect(
+			classifyConflict({
+				baseLines: ["keep"],
+				oursLines: ["keep", "ours-add"],
+				theirsLines: ["keep", "theirs-add"],
+			}),
+		).toBe("additive");
+		expect(classifyConflict({ baseLines: ["keep"], oursLines: ["ours-edit"], theirsLines: ["theirs-edit"] })).toBe(
+			"competing",
+		);
+		expect(classifyConflict({ oursLines: ["ours"], theirsLines: ["theirs"] })).toBe("unknown");
+	});
+});
+
+describe("unionLines", () => {
+	it("keeps every import once and inserts theirs-only lines in place", () => {
+		const ours = ["import a.Base", "import a.Main"];
+		const theirs = ["import a.Base", "import a.Topic"];
+		expect(unionLines(ours, theirs)).toEqual(["import a.Base", "import a.Main", "import a.Topic"]);
+	});
+
+	it("unions a registry block: both sides' entries survive", () => {
+		const ours = ["[entries]", 'id = "main"'];
+		const theirs = ["[entries]", 'id = "topic"'];
+		expect(unionLines(ours, theirs)).toEqual(["[entries]", 'id = "main"', 'id = "topic"']);
+	});
+});
+
+describe("register kind preservation", () => {
+	it("keeps `unmerged` when a later registration omits it", () => {
+		const history = new ConflictHistory();
+		const first = history.register({ ...entry(), unmerged: "add-add" });
+		const again = history.register(entry());
+		expect(again.id).toBe(first.id);
+		expect(again.unmerged).toBe("add-add");
 	});
 });
 

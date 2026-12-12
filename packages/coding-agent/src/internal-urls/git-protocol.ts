@@ -149,7 +149,7 @@ export async function listGitTags(repo: VcsGitRepo): Promise<string[]> {
 	}
 }
 
-function decodeTargetPath(url: InternalUrl): string {
+export function decodeTargetPath(url: InternalUrl, scheme = "git"): string {
 	const rawPath = url.rawPathname ?? url.pathname;
 	const stripped = (rawPath.startsWith("/") ? rawPath.slice(1) : rawPath).replace(/\/+$/, "");
 	if (!stripped) return "";
@@ -159,10 +159,10 @@ function decodeTargetPath(url: InternalUrl): string {
 		try {
 			decoded = decodeURIComponent(seg);
 		} catch {
-			throw new Error(`Invalid git:// URL: malformed percent-encoding in '${rawPath}'`);
+			throw new Error(`Invalid ${scheme}:// URL: malformed percent-encoding in '${rawPath}'`);
 		}
 		if (decoded === "") {
-			throw new Error(`Invalid git:// URL: empty path segment in '${rawPath}'`);
+			throw new Error(`Invalid ${scheme}:// URL: empty path segment in '${rawPath}'`);
 		}
 		decodedSegments.push(decoded);
 	}

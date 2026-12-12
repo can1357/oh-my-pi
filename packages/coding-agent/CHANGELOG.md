@@ -6,6 +6,7 @@
 
 - Choose `/effort persistent` or `--thinking persistent` on supported Codex models such as GPT-6.3 Astra for long-running work with a renewable task deadline.
 - Read a file or directory at a Git revision with `git://show/<rev>:<path>`, without checking it out.
+- Added native merge-conflict support: `merge://` lists and resolves every unresolved path of an in-progress merge, `merge://preview/<rev>` previews a merge before running it, and `@union` resolves import and registry conflicts ([#22402](https://github.com/can1357/oh-my-pi/pull/22402) by [@abilliontokens](https://github.com/abilliontokens))
 
 ### Changed
 
