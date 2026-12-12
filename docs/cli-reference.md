@@ -30,6 +30,23 @@ flags accepted by `omp` / `omp launch`) and every top-level **subcommand**.
 Per-subcommand flags (for example `omp auth-broker --json`) are documented by
 each command's `--help`.
 
+## Process control from an OS wrapper
+
+When the first argument to `omp` is exactly `ps`, the invocation controls or
+inspects daemon-supervised processes without launching a coding session. This
+covers bare `omp ps` (the default `list` action) and the `list`, `info`, `logs`,
+`stop`, `kill`, `restart`, `send`, and `mode` actions.
+
+An OS wrapper may admit this form without reserving memory for a coding session.
+Match `ps` as the first argument, not anywhere in argv: `omp -- ps` and
+`omp launch ps` use `ps` as a prompt. This is a routing guarantee, not a memory
+limit; for example, `omp ps restart` starts the supervised process again.
+
+To stop a named service from outside a session, use `omp ps stop <unit>`. Find
+its unit ID with `omp ps --all` if it isn't listed in the current scope.
+`omp services` is not a top-level command; [`o2ctl services`](./bash-tool-runtime.md#o2ctl-services)
+is available inside the embedded shell.
+
 ## Launch (the default command)
 
 `omp` and `omp launch` start a coding session. Positional arguments become the

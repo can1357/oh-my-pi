@@ -285,6 +285,10 @@ See [Collab & streaming](/docs/collab).
 
 ### Background processes, shells, and remote hosts
 
+An OS wrapper may skip its coding-session memory reservation when the first argument to `omp` is exactly `ps`. Bare `omp ps` and its `list`, `info`, `logs`, `stop`, `kill`, `restart`, `send`, and `mode` actions don't launch a coding session. This doesn't bound memory use: `omp ps restart` starts the supervised process again. Don't match `ps` elsewhere in the arguments; `omp -- ps` and `omp launch ps` use it as a prompt.
+
+To stop a named service from outside a session, use `omp ps stop <unit>`. Use `omp ps --all` to find units outside the current scope. `o2ctl services` is an embedded-shell command, not `omp services`.
+
 | Command | What it does |
 |---|---|
 | `omp ps` | List background processes omp is supervising. `-a` includes other projects and sessions. |
