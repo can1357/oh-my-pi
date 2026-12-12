@@ -245,6 +245,8 @@ Valid rule approvals are `allow`, `prompt`, and `deny`. Regardless of the opt-in
 
 Project settings can tighten `bash.patterns` but never loosen them: `deny` and `prompt` rules from the operator's layers (global config, `--config` overlays, and runtime overrides) still apply when a project's `bash.patterns` would allow the command, because repository settings files are writable by the agent.
 
+`omp config get bash.patterns`, `omp config list` and `cfg://bash/patterns` print one list: the session rules first, each tagged `session`, then the operator-layer rules, each tagged `operator`, in their own order. A reader applies first match within each tag. The printed order is not an evaluation order to paste back into a config file. The bash tool enforces the resolved setting (`Setting.get`), not the printed list: a `deny` or `prompt` from either list wins, and an `allow` counts only from the session list. When the project layer sets `bash.patterns: []`, an operator `allow` rule is printed but does not auto-approve a command, because the empty list replaces the operator rules in the session list; with a non-empty project list or no project layer, the operator rules stay in that list and an `allow` can auto-approve.
+
 `bash.patterns` is an approval policy, not containment. An allowed program still has the bash process's filesystem, network, and subprocess access, and a seemingly narrow program can perform broader actions through its own options or configuration. The rules govern the `bash` tool only; they do not cover shells started through `eval`. To close that path, add a `tools.approval.eval` policy (`prompt` or `deny`) as well; see [Tool approval mode](./approval-mode.md).
 
 ### Bash interceptor patterns

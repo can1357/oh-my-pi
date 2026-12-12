@@ -240,8 +240,8 @@ function renderTree(
 			lines.push(`${"  ".repeat(depth)}${segments[depth]}:`);
 			opened.push(segments[depth]!);
 		}
-		const value = setting.get(settings);
-		if (!Bun.deepEquals(value, setting.default)) modified++;
+		if (!Bun.deepEquals(setting.get(settings), setting.default)) modified++;
+		const value = setting.readback(settings);
 		const indent = "  ".repeat(segments.length - 1);
 		lines.push(`${indent}${segments.at(-1)}: ${formatValue(setting, value)}${treeComment(setting, value)}`);
 	}
@@ -249,7 +249,7 @@ function renderTree(
 }
 
 function renderLeaf(settings: Settings, setting: AnySetting): string {
-	const value = setting.get(settings);
+	const value = setting.readback(settings);
 	const lines = [
 		`${setting.id}: ${formatValue(setting, value)}`,
 		`type: ${setting.type}`,
