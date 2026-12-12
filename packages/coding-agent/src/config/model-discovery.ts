@@ -11,6 +11,7 @@ import { getAppleFoundationModelsAvailability } from "@oh-my-pi/pi-ai/providers/
 import type { Api, FetchImpl, Model, RemoteCompactionConfig } from "@oh-my-pi/pi-ai/types";
 import { buildDiscoveredModel, buildModel } from "@oh-my-pi/pi-catalog/build";
 import { AmbiguousIdentityError } from "@oh-my-pi/pi-catalog/compat/taxonomy";
+import { collectGeminiModelPages, geminiSamplingParameters } from "@oh-my-pi/pi-catalog/discovery/gemini";
 import {
 	getBundledModelReferenceIndex,
 	inheritReferenceThinking,
@@ -244,10 +245,10 @@ export interface DiscoveryContext {
 async function withBearerKey<T>(
 	apiKey: ApiKey | undefined,
 	baseHeaders: Record<string, string>,
-	attempt: (headers: Record<string, string>) => Promise<T>,
+	attempt: (headers: Record<string, string>, key?: string) => Promise<T>,
 ): Promise<T> {
 	return apiKey
-		? await withAuth(apiKey, key => attempt({ ...baseHeaders, Authorization: `Bearer ${key}` }))
+		? await withAuth(apiKey, key => attempt({ ...baseHeaders, Authorization: `Bearer ${key}` }, key))
 		: await attempt(baseHeaders);
 }
 
@@ -257,8 +258,9 @@ async function fetchDiscoveryJson(
 	url: string,
 	headers: Record<string, string>,
 	signal: AbortSignal,
+	redirect?: RequestInit["redirect"],
 ): Promise<unknown> {
-	return readDiscoveryJson(await ctx.fetch(url, { headers, signal }), url);
+	return readDiscoveryJson(await ctx.fetch(url, { headers, signal, redirect }), url);
 }
 
 async function readDiscoveryJson(response: Response, url: string): Promise<unknown> {
@@ -1255,45 +1257,79 @@ export async function discoverOpenAIModelsList(
 	const timeoutMs = lmStudio
 		? discoveryProbeTimeoutMs(baseUrl, 250, providerConfig.discovery.timeoutMs)
 		: (providerConfig.discovery.timeoutMs ?? REMOTE_DISCOVERY_TIMEOUT_MS);
-	const attempt = async (h: Record<string, string>) => {
+	const nativeGemini =
+		providerConfig.api === "google-generative-ai" && providerConfig.discovery.type === "openai-models-list";
+	const hasConfiguredAuth = Object.keys(baseHeaders).some(header =>
+		["authorization", "x-goog-api-key"].includes(header.toLowerCase()),
+	);
+	const attempt = async (h: Record<string, string>, key?: string) => {
 		const nativeMetadataPromise = lmStudio
 			? withTimeoutSignal(timeoutMs, signal =>
 					fetchLmStudioNativeModelMetadata(baseUrl, ctx.fetch, { headers: h, signal }),
 				).catch(() => null)
 			: Promise.resolve(null);
+		const asOpenAI = (payload: unknown) => ({
+			openai: payload as {
+				data?: Array<{
+					id?: string;
+					max_model_len?: unknown;
+					context_length?: unknown;
+					context_window?: unknown;
+					max_output_tokens?: unknown;
+					max_completion_tokens?: unknown;
+					max_tokens?: unknown;
+					limits?: unknown;
+					top_provider?: unknown;
+					input?: unknown;
+					input_modalities?: unknown;
+					output?: unknown;
+					output_modalities?: unknown;
+					architecture?: unknown;
+					mode?: unknown;
+					metadata?: unknown;
+					pricing?: unknown;
+					supported_reasoning_levels?: unknown;
+					default_reasoning_level?: unknown;
+					reasoning?: unknown;
+					reasoning_effort_map?: unknown;
+					reasoning_required?: unknown;
+					service_tiers?: unknown;
+				}>;
+			},
+		});
 		const [payload, nativeMetadata] = await Promise.all([
 			(async () => {
-				const payload = lmStudio
-					? await fetchLocalDiscoveryJson(ctx, modelsUrl, h, timeoutMs)
-					: await withTimeoutSignal(timeoutMs, signal => fetchDiscoveryJson(ctx, modelsUrl, h, signal));
-				if (lmStudio) requireLocalRoster(payload, "data", modelsUrl);
-				return payload as {
-					data?: Array<{
-						id?: string;
-						max_model_len?: unknown;
-						context_length?: unknown;
-						context_window?: unknown;
-						max_output_tokens?: unknown;
-						max_completion_tokens?: unknown;
-						max_tokens?: unknown;
-						limits?: unknown;
-						top_provider?: unknown;
-						input?: unknown;
-						input_modalities?: unknown;
-						output?: unknown;
-						output_modalities?: unknown;
-						architecture?: unknown;
-						mode?: unknown;
-						metadata?: unknown;
-						pricing?: unknown;
-						supported_reasoning_levels?: unknown;
-						default_reasoning_level?: unknown;
-						reasoning?: unknown;
-						reasoning_effort_map?: unknown;
-						reasoning_required?: unknown;
-						service_tiers?: unknown;
-					}>;
-				};
+				if (lmStudio) {
+					const payload = await fetchLocalDiscoveryJson(ctx, modelsUrl, h, timeoutMs);
+					requireLocalRoster(payload, "data", modelsUrl);
+					return asOpenAI(payload);
+				}
+				return withTimeoutSignal(timeoutMs, async signal => {
+					let headers = h;
+					let redirect: RequestInit["redirect"];
+					const payload = await fetchDiscoveryJson(ctx, modelsUrl, h, signal).catch(error => {
+						if (!nativeGemini || !key || hasConfiguredAuth || !isDiscoveryAuthRejection(error)) throw error;
+						headers = { ...baseHeaders, "x-goog-api-key": key };
+						// Fetch only strips standard auth headers on cross-origin redirects.
+						redirect = "manual";
+						return fetchDiscoveryJson(ctx, modelsUrl, headers, signal, redirect).catch(() => {
+							signal.throwIfAborted();
+							// The bearer rejection is what drives credential refresh or rotation.
+							throw error;
+						});
+					});
+					if (nativeGemini && isRecord(payload) && !Array.isArray(payload.data) && Array.isArray(payload.models)) {
+						const gemini = await collectGeminiModelPages(async pageToken => {
+							if (!pageToken) return payload;
+							const url = new URL(modelsUrl);
+							url.searchParams.set("pageToken", pageToken);
+							return fetchDiscoveryJson(ctx, url.toString(), headers, signal, redirect);
+						});
+						if (!gemini) throw new Error(`Invalid Gemini model list from ${modelsUrl}`);
+						return { gemini };
+					}
+					return asOpenAI(payload);
+				});
 			})(),
 			nativeMetadataPromise,
 		]);
@@ -1304,7 +1340,36 @@ export async function discoverOpenAIModelsList(
 		baseHeaders,
 		attempt,
 	);
-	const models = payload.data ?? [];
+	if ("gemini" in payload) {
+		const models: Model<Api>[] = [];
+		const trustAdvertisedReasoning = advertisedReasoningEnabled(providerConfig);
+		for (const { advertisedThinking, topK, ...spec } of payload.gemini) {
+			const contextWindow = spec.contextWindow ?? DISCOVERY_DEFAULT_CONTEXT_WINDOW;
+			const chatLimits =
+				(spec.kind ?? "chat") === "chat"
+					? {
+							contextWindow,
+							maxTokens: Math.min(spec.maxTokens ?? DISCOVERY_DEFAULT_MAX_TOKENS, contextWindow),
+						}
+					: {};
+			const model = skipAmbiguousModel(providerConfig.provider, spec.id, () =>
+				buildProviderModel(providerConfig, {
+					...spec,
+					...chatLimits,
+					reasoning: (trustAdvertisedReasoning ? advertisedThinking : undefined) ?? spec.reasoning,
+					compat: { samplingParameters: geminiSamplingParameters(topK) },
+					api: "google-generative-ai",
+					provider: providerConfig.provider,
+					baseUrl,
+					headers: baseHeaders,
+					cost: perTokenPricingCost(undefined),
+				}),
+			);
+			if (model) models.push(model);
+		}
+		return models;
+	}
+	const models = payload.openai.data ?? [];
 	const references = getBundledModelReferenceIndex();
 	const specs: ModelSpec<Api>[] = [];
 	for (const item of models) {

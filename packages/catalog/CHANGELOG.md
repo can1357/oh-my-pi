@@ -90,6 +90,7 @@
 
 ### Added
 
+- Exposed paginated Gemini chat model metadata for gateways that use their own connection settings ([#21560](https://github.com/can1357/oh-my-pi/issues/21560), [#21574](https://github.com/can1357/oh-my-pi/pull/21574) by [@softsock](https://github.com/softsock)).
 - Added the `snapcompact-frame-size` catalog rule and moved snapcompact's remaining per-model frame shapes into `snapcompact-variant` and `snapcompact-frame-size` rules, so a model line or host sets its frames in KDL ([#19880](https://github.com/can1357/oh-my-pi/pull/19880) by [@will-bogusz](https://github.com/will-bogusz))
 - Added the opt-in `snapcompact-text-archive` rule, set for DeepSeek V4.1 Flash on every host: it reads its snapcompact archive as text instead of image frames whose 8px glyphs it can barely read ([#21647](https://github.com/can1357/oh-my-pi/pull/21647) by [@will-bogusz](https://github.com/will-bogusz))
 

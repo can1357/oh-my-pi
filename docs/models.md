@@ -782,6 +782,18 @@ Silent endpoints can inherit bundled-reference limits, reasoning, and input moda
 use 128,000 context and 32,768 output as generic chat defaults. Output caps are bounded by the resolved context;
 Anthropic-routed models use an 8,192-token fallback output cap.
 
+Custom providers with `api: google-generative-ai` can also use `openai-models-list`
+with native Gemini gateways. When the response has a Gemini `models` array, discovery
+follows `nextPageToken` and lists models that advertise `generateContent`, using their
+display names and token limits. An OpenAI-style `data` array takes precedence, even
+when it is empty. For a gateway whose API root ends in `/gemini/v1beta`, set
+`discovery.injectV1: false` to fetch `/gemini/v1beta/models`.
+With a resolved key and no configured auth header, discovery retries a first-page
+401 or 403 using `x-goog-api-key` and uses the same header on later pages.
+Each attempt shares one `discovery.timeoutMs` budget (10 seconds by default)
+across up to 25 pages, including any first-page credential fallback. A page
+failure or timeout fails that refresh without publishing a partial model list.
+
 When neither configuration, discovery nor the catalog establishes reasoning support, thinking is
 **unverified**, not disabled. The first request with a thinking level (including the session default)
 runs small, separate capability probes before sending your turn. The requested level is tried first;
