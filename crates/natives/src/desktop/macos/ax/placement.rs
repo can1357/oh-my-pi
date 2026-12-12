@@ -668,6 +668,9 @@ mod tests {
 		app.hittable.push(web);
 		app.hide(page_button);
 		assert_eq!(app.check(page_button), Ok(()));
+		// Shown again, so the sheet alone refuses it.
+		app.nodes[page_button].hidden = false;
+		app.hittable.push(page_button);
 		let sheet = app.add(Some(window), "AXSheet", "", rect(50.0, 150.0, 300.0, 140.0));
 		let cancel = app.add(Some(sheet), "AXButton", "Cancel", rect(90.0, 200.0, 100.0, 30.0));
 		app.hittable.extend([sheet, cancel]);
