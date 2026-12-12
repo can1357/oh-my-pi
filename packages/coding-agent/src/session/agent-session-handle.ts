@@ -389,7 +389,7 @@ export interface AgentViewSession extends AgentSessionHandle {
 	/** Whether advisors bill through a subscription. */
 	isAdvisorUsingSubscription(): boolean;
 	/** Provider usage reports for the active account. */
-	fetchUsageReports(signal?: AbortSignal): Promise<UsageReport[] | null>;
+	fetchUsageReports(signal?: AbortSignal, background?: boolean): Promise<UsageReport[] | null>;
 	/** Snapshot of the session's async jobs. */
 	getAsyncJobSnapshot(options?: { recentLimit?: number }): AsyncJobSnapshot | null;
 	/** Tree of the session's async jobs. */

@@ -420,13 +420,10 @@ class RemoteUsage
 		this.#availability = availability;
 	}
 
-	reports(options?: {
-		provider?: Provider;
-		baseUrlResolver?: (provider: Provider) => string | undefined;
-		signal?: AbortSignal;
-	}): Promise<UsageReport[] | null> {
+	reports(options?: Parameters<UsageApi["reports"]>[0]): Promise<UsageReport[] | null> {
 		return this.#remote.call("usage.reports", {
 			provider: options?.provider,
+			background: options?.background,
 			signal: options?.signal,
 			baseUrls: baseUrlTable(this.#availability, options?.baseUrlResolver, options?.provider),
 		});

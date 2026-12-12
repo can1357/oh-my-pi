@@ -94,6 +94,7 @@ import type { TokenRateReading } from "../utils/token-rate";
 import type { TranscriptReplica } from "./interactive/transcript-replica";
 import type { EventController } from "./controllers/event-controller";
 import type { OAuthManualInputManager } from "./oauth-manual-input";
+import type { TanDispatch } from "./tangents";
 import type { ConversationPosition } from "./utils/conversation-position";
 import type { ShowStatusOptions } from "./view-model/chrome/status-notice";
 import type { TrackSegment } from "./view-model/chrome/segment-track";
@@ -1160,6 +1161,8 @@ export interface InteractiveModeContext {
 	submitTangentMessage(text: string, images?: ImageContent[], richText?: readonly RichTextPart[]): Promise<void>;
 	/** Esc while the composer talks to a tangent: back to Main; false when it talks to none. */
 	handleTangentEscape(): boolean;
+	/** Draws a `/tan` dispatch's card (Tern) before its agent is named; see {@link TanDispatch}. */
+	dispatchTangent(work: string, start: number): TanDispatch;
 	handleBtwBranchKey(): Promise<boolean>;
 	canBranchBtw(): boolean;
 	handlesBtwBranchKey(): boolean;

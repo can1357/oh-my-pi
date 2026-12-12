@@ -8,6 +8,7 @@
 
 ### Changed
 
+- Google AI Ultra usage now reports one shared monthly allowance per account, with each model's share of usage.
 - `resolveModelServiceTier` degrades an `ultrafast` family selection to `priority` on a model that cannot send Ultrafast but realizes Fast
 
 ### Fixed
