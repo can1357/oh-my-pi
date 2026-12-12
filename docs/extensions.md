@@ -346,6 +346,14 @@ one stable session id to one child conversation, and convert non-zero exits into
 a stream error. `models.yml` remains HTTP/configuration-only; extensions are the
 supported escape hatch for non-HTTP transports.
 
+A provider whose child accepts input while it answers can declare
+`liveSteering: true` beside `streamSimple`. Its stream then receives
+`options.liveSteering` whatever `providers.openaiLiveSteering` is set to: wait
+on it, `claim` the messages the user typed while the response streams, send them
+to the child, and `accept()` the claim so omp records them after the current
+response. `reject()` (or never claiming) leaves them queued for the next
+request, as for providers that do not declare it.
+
 In interactive mode, `input` handlers run before the built-in first-message auto-title check. Extensions that call `await pi.setSessionName(...)` from `input` can set the persisted session name and prevent the default auto-generated title from running for that session.
 
 Also exposed:
