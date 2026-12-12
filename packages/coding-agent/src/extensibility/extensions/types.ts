@@ -1630,8 +1630,8 @@ export interface McpNotificationEvent {
  * activates the MCP tools it adds, so a handler that owns the MCP selection calls
  * `pi.setActiveTools()` here, with MCP names taken from `toolNames` (refreshes can
  * overlap, so `pi.getActiveTools()` may predate the newest one). During vibe mode,
- * the event waits for vibe exit; so does an event still queued behind an
- * extension's earlier handler when vibe starts. The last refresh before extensions initialize is
+ * the event waits for vibe exit; so does a delivery, replay included, that an
+ * extension's handler has not started when vibe starts. The last refresh before extensions initialize is
  * replayed once, after initialize, unless a newer refresh reaches handlers first.
  */
 export interface McpToolsRefreshedEvent {

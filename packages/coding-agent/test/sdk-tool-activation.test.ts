@@ -805,6 +805,48 @@ describe("createAgentSession defaultInactive tool activation", () => {
 		expect(errors).toEqual([]);
 	});
 
+	it("holds a pre-initialize MCP refresh replay still queued for a later extension until vibe exit", async () => {
+		const pinned = mcpDef("mcp__vibe_replay_pinned", "vibe_replay", "pinned");
+		const other = mcpDef("mcp__vibe_replay_other", "vibe_replay", "other");
+		const slowStarted = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const refreshed: string[][] = [];
+		const session = await open({
+			extensions: [
+				pi => {
+					pi.on("mcp_tools_refreshed", async () => {
+						slowStarted.resolve();
+						await release.promise;
+					});
+				},
+				pi => {
+					mcpNarrowingExt(other.name, refreshed)(pi);
+					pi.on("session_start", () => {});
+				},
+			],
+		});
+		const previousEnabled = session.getEnabledToolNames();
+		await session.refreshMCPTools([pinned, other]);
+		const errors: unknown[] = [];
+		await initializeExtensions(session, {
+			reportSendError: vi.fn(),
+			reportRuntimeError: error => errors.push(error),
+		});
+		// The replay is now held by the first extension; the second one still waits for it.
+		await slowStarted.promise;
+		await session.activateVibeTools(["read"]);
+		release.resolve();
+		// Delivery is ordered per extension, so this emit settles after the replay passed the second one.
+		await emitStart(session);
+		expect(refreshed).toEqual([]);
+		expect(session.getEnabledToolNames().filter(name => name.startsWith("mcp__"))).toEqual([]);
+		await session.deactivateVibeTools(previousEnabled);
+		expect(refreshed).toEqual([[pinned.name, other.name]]);
+		expect(session.getEnabledToolNames()).toContain(pinned.name);
+		expect(session.getEnabledToolNames()).not.toContain(other.name);
+		expect(errors).toEqual([]);
+	});
+
 	it("serializes late extension activation with MCP refreshes", async () => {
 		const mcpTool = mcpDef("mcp__serialized_refresh_lookup", "serialized", "refresh_lookup");
 		const session = await open({ extensions: [lateExt(def("serialized_lifecycle_tool"))] });

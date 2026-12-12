@@ -773,6 +773,9 @@ export class ExtensionRunner {
 	 * enough. Replayed once in {@link initialize}.
 	 */
 	#pendingMcpToolsRefreshed: string[] | undefined;
+	/** Aborted by {@link cancelMcpToolsRefreshed}; skips `mcp_tools_refreshed` deliveries not yet started. */
+	#mcpToolsRefreshedCancel = new AbortController();
+	#mcpToolsRefreshedDeliveries = 0;
 
 	/**
 	 * Timers scheduled by extensions through the sanctioned `ctx.setInterval` /
@@ -1155,7 +1158,7 @@ export class ExtensionRunner {
 				const pendingMcpToolNames = this.#pendingMcpToolsRefreshed;
 				this.#pendingMcpToolsRefreshed = undefined;
 				if (!pendingMcpToolNames) return;
-				this.emit({ type: "mcp_tools_refreshed", toolNames: pendingMcpToolNames }).catch((error: unknown) => {
+				this.#deliverMcpToolsRefreshed(pendingMcpToolNames).catch((error: unknown) => {
 					logger.warn("mcp_tools_refreshed handler threw during initialize flush", {
 						error: error instanceof Error ? error.message : String(error),
 					});
@@ -1221,14 +1224,44 @@ export class ExtensionRunner {
 	 * Before {@link initialize}, extension actions such as `getActiveTools` throw, so
 	 * the newest tool names are held and replayed once initialize wires the runtime.
 	 */
-	async emitMcpToolsRefreshed(toolNames: ReadonlySet<string>, cancel?: AbortSignal): Promise<void> {
+	async emitMcpToolsRefreshed(toolNames: ReadonlySet<string>): Promise<void> {
 		if (!this.hasHandlers("mcp_tools_refreshed")) return;
 		if (!this.#initialized) {
 			this.#pendingMcpToolsRefreshed = [...toolNames];
 			return;
 		}
 		this.#pendingMcpToolsRefreshed = undefined;
-		await this.#emitTo(this.extensions, { type: "mcp_tools_refreshed", toolNames: [...toolNames] }, cancel);
+		await this.#deliverMcpToolsRefreshed([...toolNames]);
+	}
+
+	async #deliverMcpToolsRefreshed(toolNames: string[]): Promise<void> {
+		this.#mcpToolsRefreshedDeliveries++;
+		try {
+			await this.#emitTo(
+				this.extensions,
+				{ type: "mcp_tools_refreshed", toolNames },
+				this.#mcpToolsRefreshedCancel.signal,
+			);
+		} finally {
+			this.#mcpToolsRefreshedDeliveries--;
+		}
+	}
+
+	/**
+	 * Drops `mcp_tools_refreshed` deliveries that no handler has started yet: the
+	 * snapshot held for the initialize replay, and each extension still waiting for
+	 * its turn. A handler that already started runs to completion.
+	 *
+	 * @returns whether a delivery was pending, so the caller can report the tools later.
+	 */
+	cancelMcpToolsRefreshed(): boolean {
+		const pending = this.#mcpToolsRefreshedDeliveries > 0 || this.#pendingMcpToolsRefreshed !== undefined;
+		this.#pendingMcpToolsRefreshed = undefined;
+		if (this.#mcpToolsRefreshedDeliveries > 0) {
+			this.#mcpToolsRefreshedCancel.abort();
+			this.#mcpToolsRefreshedCancel = new AbortController();
+		}
+		return pending;
 	}
 
 	/** Emits a session stop pass that can be cancelled with the active settle signal. */

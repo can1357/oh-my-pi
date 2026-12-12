@@ -243,7 +243,7 @@ describe("AgentSession refreshMCPTools rebuild skipping", () => {
 							return { systemPrompt: typeof override === "function" ? override(systemPrompt) : override };
 						},
 						emit: async () => undefined,
-						hasHandlers: () => false,
+						emitMcpToolsRefreshed: async () => undefined,
 					} as unknown as ExtensionRunner)
 				: undefined,
 			rebuildSystemPrompt: async (toolNames, tools, commands) => {

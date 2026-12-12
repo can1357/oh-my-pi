@@ -526,9 +526,6 @@ export class SessionTools {
 	#createThinkTool: SessionToolsOptions["createThinkTool"];
 	#createVideoReadTool: SessionToolsOptions["createVideoReadTool"];
 	#installedVibeToolNames = new Set<string>();
-	/** Aborted on vibe entry: `mcp_tools_refreshed` deliveries still queued then wait for vibe exit. */
-	#mcpRefreshDeliveryCancel = new AbortController();
-	#pendingMcpRefreshDeliveries = 0;
 	/** An MCP refresh landed while vibe narrowed the active set; vibe exit activates its manager tools. */
 	#vibeDeferredMcpRefresh = false;
 	#builtInToolNames: Set<string>;
@@ -1319,11 +1316,8 @@ export class SessionTools {
 				this.#builtInToolNames.add(tool.name);
 				this.#installedVibeToolNames.add(tool.name);
 			}
-			if (this.#pendingMcpRefreshDeliveries > 0) {
-				this.#mcpRefreshDeliveryCancel.abort();
-				this.#mcpRefreshDeliveryCancel = new AbortController();
-				this.#vibeDeferredMcpRefresh = true;
-			}
+			// `mcp_tools_refreshed` deliveries no handler has started yet wait for vibe exit.
+			if (this.#host.extensionRunner()?.cancelMcpToolsRefreshed()) this.#vibeDeferredMcpRefresh = true;
 
 			await this.#applyActiveToolsByName([...new Set([...baseToolNames, ...vibeToolNames])]);
 		});
@@ -3400,14 +3394,7 @@ export class SessionTools {
 	 */
 	async #emitMCPToolsRefreshed(): Promise<void> {
 		if (this.#host.isDisposed()) return;
-		const runner = this.#host.extensionRunner();
-		if (!runner?.hasHandlers("mcp_tools_refreshed")) return;
-		this.#pendingMcpRefreshDeliveries++;
-		try {
-			await runner.emitMcpToolsRefreshed(this.#mcpManagerToolNames, this.#mcpRefreshDeliveryCancel.signal);
-		} finally {
-			this.#pendingMcpRefreshDeliveries--;
-		}
+		await this.#host.extensionRunner()?.emitMcpToolsRefreshed(this.#mcpManagerToolNames);
 	}
 
 	async #applyMCPToolRefresh(mcpTools: CustomTool[]): Promise<void> {
