@@ -17,6 +17,7 @@ import type { ImageContent } from "@oh-my-pi/pi-ai";
 import { type Accessor, type JSXNode, onCleanup, signal, untrack } from "@oh-my-pi/pi-tui";
 import { replaceTabs, truncate } from "@oh-my-pi/pi-tui/text/width";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
+import { clamp } from "@oh-my-pi/pi-utils";
 import type { TspSpan } from "@oh-my-pi/pi-wire";
 import {
 	type AskDialogPrompt,
@@ -108,8 +109,6 @@ export interface AskPill {
 	readonly chosen: boolean;
 	readonly act: string;
 }
-
-const clamp = (value: number, min: number, max: number) => Math.max(min, Math.min(value, max));
 
 /** Whitespace runs as one space, tabs expanded, trimmed. */
 export function inlineText(input: string): string {
