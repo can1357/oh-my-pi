@@ -1,6 +1,7 @@
 import { describe, expect, it } from "bun:test";
 import type { StreamFn } from "@oh-my-pi/pi-agent-core";
-import { type Context, type Model, type SimpleStreamOptions, streamSimple } from "@oh-my-pi/pi-ai";
+import { type Context, type LiveSteering, type Model, type SimpleStreamOptions, streamSimple } from "@oh-my-pi/pi-ai";
+import { registerCustomApi, unregisterCustomApis } from "@oh-my-pi/pi-ai/api-registry";
 import { configureProviderStoreResponses } from "@oh-my-pi/pi-ai/providers/openai-responses-state";
 import type { FetchImpl } from "@oh-my-pi/pi-ai/types";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
@@ -107,6 +108,27 @@ describe("createSettingsAwareStreamFn", () => {
 			}
 			expect(resolveWebsocketPreference(settings, stubResponsesModel)).toBe(false);
 			expect(resolveWebsocketPreference(settings, undefined)).toBeUndefined();
+		}
+	});
+
+	it("offers live steering to custom APIs that declare it, whatever the OpenAI setting", () => {
+		const liveSteering: LiveSteering = { wait: async () => {}, claim: async () => undefined };
+		const stream = () => new AssistantMessageEventStream();
+		registerCustomApi("steerable-api", stream, "live-steering-test", undefined, { liveSteering: true });
+		registerCustomApi("plain-api", stream, "live-steering-test");
+		try {
+			for (const enabled of [false, true]) {
+				const send = captureOptions({ "providers.openaiLiveSteering": enabled });
+				expect(send({ liveSteering }, { api: "steerable-api" } as unknown as Model)?.liveSteering).toBe(
+					liveSteering,
+				);
+				expect(send({ liveSteering }, { api: "plain-api" } as unknown as Model)?.liveSteering).toBe(
+					enabled ? liveSteering : undefined,
+				);
+				expect(send({ liveSteering }, stubCodexModel)?.liveSteering).toBe(enabled ? liveSteering : undefined);
+			}
+		} finally {
+			unregisterCustomApis("live-steering-test");
 		}
 	});
 

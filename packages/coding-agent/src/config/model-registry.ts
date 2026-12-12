@@ -5916,6 +5916,9 @@ export class ModelRegistry {
 		if (config.streamSimple && !config.api) {
 			throw new Error(`Provider ${providerName}: "api" is required when registering streamSimple.`);
 		}
+		if (config.liveSteering && !config.streamSimple) {
+			throw new Error(`Provider ${providerName}: "liveSteering" requires streamSimple.`);
+		}
 
 		validateProviderConfiguration(
 			providerName,
@@ -5933,8 +5936,12 @@ export class ModelRegistry {
 
 		if (config.streamSimple && config.api) {
 			const streamSimple = config.streamSimple;
-			registerCustomApi(config.api, streamSimple, sourceId, (model, context, options) =>
-				streamSimple(model, context, options as SimpleStreamOptions),
+			registerCustomApi(
+				config.api,
+				streamSimple,
+				sourceId,
+				(model, context, options) => streamSimple(model, context, options as SimpleStreamOptions),
+				{ liveSteering: config.liveSteering },
 			);
 		}
 
@@ -6525,6 +6532,11 @@ export interface ProviderConfigInput {
 	/** Serving engine or gateway whose catalog rules this provider's models resolve; `api` defaults to `openai-completions`. */
 	type?: string;
 	streamSimple?: (model: Model<Api>, context: Context, options?: SimpleStreamOptions) => AssistantMessageEventStream;
+	/**
+	 * `streamSimple` takes messages typed while a response streams: it receives `options.liveSteering`
+	 * whatever `providers.openaiLiveSteering` is set to. Requires `streamSimple`.
+	 */
+	liveSteering?: boolean;
 	headers?: Record<string, string>;
 	compat?: ModelSpec<Api>["compat"];
 	remoteCompaction?: RemoteCompactionConfig<Api>;
