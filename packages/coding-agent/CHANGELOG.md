@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed retry fallback walks borrowing another role's chain when the session's own role has no chain and no `modelRoles` assignment; the explicit `default` chain still applies ([#21588](https://github.com/can1357/oh-my-pi/issues/21588))
 ### Added
 
 - Choose `/effort persistent` or `--thinking persistent` on supported Codex models such as GPT-6.3 Astra for long-running work with a renewable task deadline.

@@ -681,7 +681,7 @@ describe("TurnRecovery replay-unsafe output classification", () => {
 		});
 	});
 
-	it.each<[string, Model, string, Record<string, string>, Record<string, string[]>, string]>([
+	it.each<[string, Model, string, Record<string, string>, Record<string, string[]>, string | undefined]>([
 		[
 			"maps an ephemeral fallback hop to default instead of a shared later-listed role",
 			model,
@@ -704,6 +704,25 @@ describe("TurnRecovery replay-unsafe output classification", () => {
 			"vision",
 			{ default: SONNET, vision: MINI },
 			{ vision: [MINI], default: [MINI] },
+			"default",
+		],
+		// #21588: a default session whose recorded role has no modelRoles entry
+		// must not borrow another role's chain by model match — the unconfigured
+		// recorded role still supplies the hint that blocks the borrow.
+		[
+			"a default session without a modelRoles.default does not borrow plan's chain",
+			model,
+			"default",
+			{ plan: SONNET },
+			{ plan: [MINI] },
+			undefined,
+		],
+		[
+			"the same session still recovers onto an explicit default chain",
+			model,
+			"default",
+			{ plan: SONNET },
+			{ plan: [MINI], default: [MINI] },
 			"default",
 		],
 		// #12421: resolving no chain let a wait past retry.maxDelayMs fail fast; the walk that produced the hop stays

@@ -2195,7 +2195,13 @@ export class TurnRecovery {
 		const role = this.#host.sessionManager?.getLastModelChangeRole?.({ skipEphemeral: true });
 		if (!role || !currentModel) return undefined;
 		const configured = this.#host.settings.getModelRole(role);
-		if (!configured) return undefined;
+		if (!configured) {
+			// An unconfigured recorded role (#21588): the session has no primary
+			// assignment to verify, but the hint still matters — without it the
+			// resolver would borrow another role's chain by model match. The
+			// resolver keeps the explicit `default` chain reachable (step 4).
+			return role;
+		}
 		const resolved = resolveModelOverride([configured], this.#host.modelRegistry, this.#host.settings);
 		return resolved.model && routedModelsAreEqual(resolved.model, currentModel) ? role : undefined;
 	}
