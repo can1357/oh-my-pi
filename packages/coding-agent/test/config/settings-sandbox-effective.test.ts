@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { createSettingsHost } from "@oh-my-pi/pi-coding-agent/config/settings-ui";
+import { AgentStorage } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import {
 	beginSettingsTest,
@@ -29,6 +30,7 @@ beforeEach(() => {
 afterEach(() => {
 	restoreSettingsTestState(state);
 	state = undefined;
+	AgentStorage.close();
 	scratch.removeSync();
 });
 

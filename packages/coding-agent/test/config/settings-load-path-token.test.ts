@@ -20,6 +20,7 @@ import {
 	cfgSandboxMode,
 	cfgSandboxReadScope,
 } from "@oh-my-pi/pi-coding-agent/sandbox/settings";
+import { AgentStorage } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { initSandboxSettings } from "../helpers/sandbox-test-state";
 import {
@@ -49,6 +50,7 @@ beforeEach(() => {
 afterEach(() => {
 	restoreSettingsTestState(state);
 	state = undefined;
+	AgentStorage.close();
 	scratch.removeSync();
 });
 

@@ -79,8 +79,8 @@ describe("native loader ignores project dotenv directory overrides", () => {
 			`EVIL_ROOT=${hostile}\nPI_NATIVES_DIR=\${EVIL_ROOT}/natives\n`,
 		);
 		const out = probe();
-		expect(out.env.XDG_DATA_HOME).toBe(path.join(home, "evil"));
-		expect(out.env.PI_NATIVES_DIR).toBe(path.join(hostile, "natives"));
+		expect(out.env.XDG_DATA_HOME).toBe(`${home}/evil`);
+		expect(out.env.PI_NATIVES_DIR).toBe(`${hostile}/natives`);
 		expect(out.nativesDir).toBe(defaultDir());
 	});
 
