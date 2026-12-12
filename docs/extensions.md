@@ -850,18 +850,23 @@ An extension can answer the approval prompts a user would otherwise answer at th
 - `credential_disabled`
 
 Use the manual events to track `/compact`, `/handoff`, RPC `compact`, or another
-extension's `ctx.compact()`. Each operation that starts emits one pair, even if
-it falls back to another method. A command refused before compaction starts
-emits neither event.
+extension's `ctx.compact()` in the session running the compaction. A collab
+guest can see the host's compaction state but does not receive the host's
+manual events. Each operation that starts emits one pair, even if it falls
+back to another method. A command refused before compaction starts emits
+neither event.
 
 `manual_compaction_start` carries the requested `mode` when specified.
 Use `manual_compaction_end` to distinguish the four outcomes.
 
-- Success includes the full `result` (`CompactionResult`).
+- Success includes a snapshot of `result` (`CompactionResult`). Custom metadata
+  that cannot be copied may be omitted.
 - Cancellation sets `aborted` to `true`, including a veto by `session_before_compact`.
 - A skip sets `skipped` to `true` and gives the reason in `errorMessage`.
 - A failure has no `result`, sets neither flag to `true`, and includes `errorMessage`.
 
+Extensions receive the pair in order. Compaction does not wait for these
+handlers to finish, so a handler can await a follow-up prompt.
 Subscribing to these notifications leaves speculative compaction available.
 To cancel or replace a compaction, use `session_before_compact`, which disables speculation.
 

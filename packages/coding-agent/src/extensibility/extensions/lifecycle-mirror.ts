@@ -23,7 +23,9 @@
  * `willContinue` (and `awaitingAsyncWork` when only outside work resumes the
  * run), the session's `agent_end` (the run's end) to a plain `agent_end`.
  */
-import { logger } from "@oh-my-pi/pi-utils";
+import { asRecord, logger } from "@oh-my-pi/pi-utils";
+import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
+import type { CompactionResult } from "@oh-my-pi/pi-agent-core/compaction";
 import type { AgentSessionEvent } from "../../session/agent-session";
 import type { ExtensionRunner } from "./runner";
 import type {
@@ -65,18 +67,30 @@ function cloneNotificationField(value: unknown): unknown {
 		const json = JSON.stringify(value);
 		if (json !== undefined) return JSON.parse(json) as unknown;
 	} catch {}
-	return String(value);
+	try {
+		return String(value);
+	} catch {
+		return undefined;
+	}
 }
 
-/** Build a detached, notification-only snapshot of a message or compaction result. */
-function cloneNotificationPayload<T extends object>(payload: T): T {
+/** Build a detached, notification-only snapshot of an `AgentMessage`. */
+function cloneMessageNotification(message: AgentMessage): AgentMessage {
 	const snapshot: Record<PropertyKey, unknown> = {};
-	for (const key of Reflect.ownKeys(payload)) {
-		const descriptor = Object.getOwnPropertyDescriptor(payload, key);
+	for (const key of Reflect.ownKeys(message)) {
+		const descriptor = Object.getOwnPropertyDescriptor(message, key);
 		if (!descriptor?.enumerable) continue;
-		snapshot[key] = cloneNotificationField(Reflect.get(payload, key));
+		snapshot[key] = cloneNotificationField(Reflect.get(message, key));
 	}
-	return snapshot as T;
+	return snapshot as unknown as AgentMessage;
+}
+
+/** Keep the committed summary even if an extension supplied uncopyable metadata. */
+function cloneCompactionResult(result: CompactionResult): CompactionResult {
+	const snapshot = { ...result };
+	if (result.details !== undefined) snapshot.details = cloneNotificationField(result.details);
+	if (result.preserveData) snapshot.preserveData = asRecord(cloneNotificationField(result.preserveData)) ?? undefined;
+	return snapshot;
 }
 
 /** Extension events `extensionEventFromSessionEvent` maps onto. */
@@ -150,7 +164,7 @@ export function extensionEventFromSessionEvent(
 			// object is rendered from.
 			const messageEnd: MessageEndEvent = {
 				type: "message_end",
-				message: cloneNotificationPayload(event.message),
+				message: cloneMessageNotification(event.message),
 			};
 			return messageEnd;
 		}
@@ -199,8 +213,7 @@ export function extensionEventFromSessionEvent(
 		case "manual_compaction_start":
 			return { ...event };
 		case "manual_compaction_end":
-			// compact() returns this result to its caller after extension handlers run.
-			return event.result ? { ...event, result: cloneNotificationPayload(event.result) } : { ...event };
+			return event.result ? { ...event, result: cloneCompactionResult(event.result) } : { ...event };
 		case "auto_retry_start":
 			return {
 				type: "auto_retry_start",

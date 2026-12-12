@@ -1735,9 +1735,10 @@ export class SessionMaintenance {
 			}
 			if (ownsCompactionController) {
 				manualCompactionStarted = true;
+				// Neither notification may wait for an observer that awaits a prompt parked on our cleanup.
 				await this.#emitLifecycleEvent(
 					{ type: "manual_compaction_start", ...(compactMode ? { mode: compactMode.name } : {}) },
-					false,
+					true,
 				);
 			}
 			const activeModel = this.#model;
@@ -2311,17 +2312,17 @@ export class SessionMaintenance {
 		error: unknown,
 		signalAborted: boolean,
 	): Promise<void> {
-		if (result) return this.#emitLifecycleEvent({ type: "manual_compaction_end", result, aborted: false }, false);
+		if (result) return this.#emitLifecycleEvent({ type: "manual_compaction_end", result, aborted: false }, true);
 		const errorMessage =
 			error instanceof Error ? error.message : error === undefined ? "Compaction failed" : String(error);
 		if (error instanceof ManualCompactionNoOpError) {
 			return this.#emitLifecycleEvent(
 				{ type: "manual_compaction_end", aborted: false, skipped: true, errorMessage },
-				false,
+				true,
 			);
 		}
 		const aborted = signalAborted || error instanceof CompactionCancelledError;
-		return this.#emitLifecycleEvent({ type: "manual_compaction_end", aborted, errorMessage }, false);
+		return this.#emitLifecycleEvent({ type: "manual_compaction_end", aborted, errorMessage }, true);
 	}
 
 	/**

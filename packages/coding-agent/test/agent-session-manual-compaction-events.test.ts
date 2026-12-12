@@ -1,4 +1,5 @@
 import { afterEach, expect, it } from "bun:test";
+import { scheduler } from "node:timers/promises";
 import { CompactionCancelledError, ManualCompactionNoOpError } from "@oh-my-pi/pi-agent-core/compaction";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import type {
@@ -8,6 +9,7 @@ import type {
 } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
 import { initializeExtensions } from "@oh-my-pi/pi-coding-agent/modes/runtime-init";
 import { toError, withTimeout } from "@oh-my-pi/pi-utils";
+import { compactionResult, messageTexts } from "./helpers/agent-session-8";
 import { rejectionOf } from "./helpers/rejection";
 import { createExtensionSession, disposeTestSessions } from "./helpers/t-agent-session-7";
 
@@ -31,7 +33,12 @@ async function observeCompactions(settings: Record<string, unknown> = {}, config
 	await initializeExtensions(session, { reportSendError: () => {}, reportRuntimeError: () => {} });
 	await session.prompt("first turn");
 	await session.prompt("second turn");
-	return { session, events, mock };
+	// The recording handlers are synchronous, but compact() no longer waits for their delivery.
+	const recorded = async () => {
+		await scheduler.yield();
+		return events;
+	};
+	return { session, recorded, mock };
 }
 
 it("reports one result across remote-to-soft fallback and a separate skip on repeat", async () => {
@@ -44,13 +51,13 @@ it("reports one result across remote-to-soft fallback and a separate skip on rep
 			return new Response("unavailable", { status: 400 });
 		},
 	});
-	const { session, events } = await observeCompactions({ "compaction.remoteEndpoint": remote.url.href });
+	const { session, recorded } = await observeCompactions({ "compaction.remoteEndpoint": remote.url.href });
 	const result = await session.compact(undefined, { mode: "remote" });
 	expect(attempted).toBe(true);
 	expect(result.summary).toContain("Plain summary");
 	const skipped = toError(await rejectionOf(session.compact()));
 	expect(skipped).toBeInstanceOf(ManualCompactionNoOpError);
-	expect(events).toEqual([
+	expect(await recorded()).toEqual([
 		{ type: "manual_compaction_start", mode: "remote" },
 		{ type: "manual_compaction_end", result, aborted: false },
 		{ type: "manual_compaction_start" },
@@ -58,12 +65,41 @@ it("reports one result across remote-to-soft fallback and a separate skip on rep
 	]);
 });
 
-it("keeps an observer's edits out of the caller's compaction result", async () => {
-	const { session, events } = await observeCompactions({}, pi => {
-		pi.on("session.compacting", () => ({ preserveData: { note: "saved" } }));
+it("delivers start and end in order when an observer awaits a follow-up behind compaction", async () => {
+	const order: string[] = [];
+	const ended = Promise.withResolvers<void>();
+	const { session, mock } = await observeCompactions({}, pi => {
+		pi.on("manual_compaction_start", async () => {
+			await pi.sendUserMessage("continue from the summary");
+			order.push("follow-up");
+		});
+		pi.on("session_before_compact", () => void order.push("before"));
+		pi.on("manual_compaction_end", () => {
+			order.push("end");
+			ended.resolve();
+		});
+	});
+	mock.push({ content: ["continued"] });
+	await withTimeout(Promise.all([session.compact(), ended.promise]), 2_000, "Observer blocked compaction");
+	expect(order).toEqual(["before", "follow-up", "end"]);
+	expect(messageTexts(mock.calls.at(-1)!.context.messages)).toContain("continue from the summary");
+});
+
+it("delivers a detached result and releases compaction even when custom details cannot be copied", async () => {
+	const { session, recorded } = await observeCompactions({}, pi => {
+		pi.on("session_before_compact", ({ preparation }) => ({
+			compaction: {
+				...compactionResult(preparation),
+				// The journal can omit this value, but neither structured cloning nor String() works.
+				details: { __proto__: null, toJSON: () => undefined },
+				preserveData: { note: "saved" },
+			},
+		}));
 	});
 	const result = await session.compact();
-	const end = events[1];
+	expect(session.isCompacting).toBe(false);
+	const end = (await recorded())[1];
+	expect(end).toMatchObject({ type: "manual_compaction_end", aborted: false, result: { summary: result.summary } });
 	if (end?.type !== "manual_compaction_end" || !end.result?.preserveData) throw new Error("Missing compaction data");
 	end.result.preserveData.note = "edited";
 	expect(result.preserveData).toEqual({ note: "saved" });
@@ -71,7 +107,7 @@ it("keeps an observer's edits out of the caller's compaction result", async () =
 
 it("distinguishes a vetoed handoff from one that produces an invalid document", async () => {
 	let veto = true;
-	const { session, events } = await observeCompactions({}, pi => {
+	const { session, recorded } = await observeCompactions({}, pi => {
 		pi.on("session_before_compact", () => (veto ? { cancel: true } : undefined));
 	});
 	const cancelled = toError(await rejectionOf(session.compact(undefined, { mode: "handoff" })));
@@ -79,7 +115,7 @@ it("distinguishes a vetoed handoff from one that produces an invalid document", 
 	veto = false;
 	const failed = toError(await rejectionOf(session.compact(undefined, { mode: "handoff" })));
 	expect(failed.message).toContain("invalid document");
-	expect(events).toEqual([
+	expect(await recorded()).toEqual([
 		{ type: "manual_compaction_start", mode: "handoff" },
 		{ type: "manual_compaction_end", aborted: true, errorMessage: cancelled.message },
 		{ type: "manual_compaction_start", mode: "handoff" },
@@ -88,7 +124,7 @@ it("distinguishes a vetoed handoff from one that produces an invalid document", 
 });
 
 it("keeps speculation available when the extension only observes manual compaction", async () => {
-	const { session, events, mock } = await observeCompactions({
+	const { session, recorded, mock } = await observeCompactions({
 		"compaction.enabled": true,
 		"compaction.asyncEnabled": true,
 		"compaction.thresholdTokens": 50_000,
@@ -100,7 +136,7 @@ it("keeps speculation available when the extension only observes manual compacti
 	mock.push({ content: ["near threshold"], usage: { input: 45_000, output: 100, totalTokens: 45_100 } });
 	await session.prompt("continue");
 	await withTimeout(armed.promise, 2_000, "Manual listeners prevented speculative compaction from arming");
-	expect(events).toEqual([]);
+	expect(await recorded()).toEqual([]);
 	await session.extensionRunner!.createContext().compact();
-	expect(events.map(event => event.type)).toEqual(["manual_compaction_start", "manual_compaction_end"]);
+	expect((await recorded()).map(event => event.type)).toEqual(["manual_compaction_start", "manual_compaction_end"]);
 });
