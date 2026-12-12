@@ -5,6 +5,14 @@ import { TempDir } from "@oh-my-pi/pi-utils";
 import { SessionManager } from "../src/session/session-manager";
 
 const answer = "Saved answer for the restart regression";
+const resumePrefix = ["omp-wrapper", "--"];
+
+/** Decoded argv of the newest OSC 7577 report in `text`. */
+function lastReportArgv(text: string): string[] | undefined {
+	const report = text.match(/\x1b\]7577;[^\x1b]*\x1b\\/g)?.at(-1);
+	const argv = report?.match(/[;:]argv=([^:]*)/)?.[1];
+	return argv?.split(",").map(part => Buffer.from(part, "base64").toString("utf8"));
+}
 
 async function createJournal(cwd: string): Promise<string> {
 	const session = SessionManager.create(cwd, path.join(cwd, "sessions"));
@@ -36,7 +44,7 @@ async function createJournal(cwd: string): Promise<string> {
 	}
 }
 
-test("two terminal restarts reopen the journal without retaining either previous runtime", async () => {
+test("two terminal restarts reopen the journal, keep the --resume-prefix launch flag, and retain no previous runtime", async () => {
 	using dir = TempDir.createSync("omp-supervised-restart-");
 	const cwd = dir.path();
 	const file = await createJournal(cwd);
@@ -48,6 +56,8 @@ test("two terminal restarts reopen the journal without retaining either previous
 		"--no-context-files",
 		"--prepaint=off",
 		`--resume=${file}`,
+		"--resume-prefix",
+		JSON.stringify(resumePrefix),
 	];
 	if (process.platform !== "win32") args.unshift(path.join(import.meta.dir, "fixtures/restart-supervisor.ts"));
 
@@ -61,7 +71,11 @@ test("two terminal restarts reopen the journal without retaining either previous
 				application: process.execPath,
 				args,
 				cwd,
-				env: { TERM: "xterm-256color", PI_CODING_AGENT_DIR: path.join(cwd, "agent") },
+				env: {
+					TERM: "xterm-256color",
+					PI_CODING_AGENT_DIR: path.join(cwd, "agent"),
+					OSC7577_TOKEN: "supervised-restart-token-0123",
+				},
 				cols: 100,
 				rows: 40,
 				timeoutMs: 20_000,
@@ -97,11 +111,12 @@ test("two terminal restarts reopen the journal without retaining either previous
 				renderedAnswer = previous ? started >= 0 && output.indexOf(answer, started) >= 0 : output.includes(answer);
 				const launcher = Process.fromPid(pty.pid() ?? 0);
 				children = launcher?.children().filter(child => child.status() === ProcessStatus.Running) ?? [];
-				if (renderedAnswer && children.length > 0) break;
+				if (renderedAnswer && children.length > 0 && lastReportArgv(output)) break;
 				await changed.promise;
 				changed = Promise.withResolvers<void>();
 			}
 			if (!renderedAnswer) throw new Error(`Saved answer did not appear after restart: ${output.slice(-1200)}`);
+			expect(lastReportArgv(output)?.slice(0, 2)).toEqual(resumePrefix);
 			expect(children).toHaveLength(1);
 			const runtime = children[0];
 			if (previous) expect(runtime?.pid).not.toBe(previous.pid);

@@ -10,6 +10,7 @@ test.each([
 	[["--extension=empty.ts"], true],
 	[["-e", "empty.ts", "-p", "hello"], false],
 	[["--model", "gpt-5"], false],
+	[["--resume-prefix", '["tern-kata","agent","--"]', "--no-session"], true],
 ])("prepaint evaluates flags independently of extension paths (#20158): %j", (argv, safe) => {
 	expect(scanPrepaintArgv(argv).safe).toBe(safe);
 });
