@@ -305,6 +305,7 @@ export function TangentResult(props: { details?: Partial<TanResultDetails>; tang
 			{() => (
 				<TanNote
 					card={{
+						key: name,
 						id: name,
 						status: failed ? "failed" : "done",
 						work: details?.work ?? "",

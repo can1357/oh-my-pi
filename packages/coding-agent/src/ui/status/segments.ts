@@ -568,7 +568,13 @@ function usageSeg(input: SegInput): SegView | null {
 	if (quota.fiveHour) window("5h", quota.fiveHour.percent, quota.fiveHour.resetMinutes, "m", false);
 	if (quota.daily) window("1d", quota.daily.percent, quota.daily.resetMinutes, "m", false);
 	if (quota.sevenDay) window("7d", quota.sevenDay.percent, quota.sevenDay.resetHours, "h", false);
-	if (quota.monthly) window("mo", quota.monthly.percent, quota.monthly.resetHours, "h", true);
+	if (quota.monthly && input.facts.model?.provider === "google-ai-ultra") {
+		const percent = Math.round(quota.monthly.percent * 10) / 10;
+		const color = percent >= 95 ? "error" : percent >= 80 ? "warning" : "muted";
+		groups.push([span(`${percent}% used`, color)]);
+	} else if (quota.monthly) {
+		window("mo", quota.monthly.percent, quota.monthly.resetHours, "h", true);
+	}
 	if (limited) {
 		const spans = [
 			span("limited "),
