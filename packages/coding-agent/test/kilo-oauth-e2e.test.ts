@@ -157,15 +157,40 @@ afterEach(async () => {
 	cleanup = undefined;
 });
 
-function spawnCli(agentDir: string, args: string[], env: Record<string, string | undefined>) {
+/**
+ * Minimal allowlisted environment for spawned CLI children: nothing is
+ * inherited from the parent process except `PATH` (the child binary is
+ * absolute, but subprocess lookups and the dummy `BROWSER=true` opener need
+ * it). Home and every XDG root point inside the test temp dir, and browser
+ * launching is suppressed (`BROWSER=true` is the no-op `true` binary;
+ * `NO_BROWSER=1` for launchers that honor it) so login flows never open a
+ * real browser on the host.
+ */
+function childEnv(homeDir: string, extra: Record<string, string> = {}): Record<string, string> {
+	return {
+		PATH: process.env.PATH ?? "/usr/bin:/bin",
+		HOME: homeDir,
+		XDG_CONFIG_HOME: path.join(homeDir, ".config"),
+		XDG_DATA_HOME: path.join(homeDir, ".local", "share"),
+		XDG_STATE_HOME: path.join(homeDir, ".local", "state"),
+		XDG_CACHE_HOME: path.join(homeDir, ".cache"),
+		TMPDIR: path.join(homeDir, "tmp"),
+		LANG: "C.UTF-8",
+		BROWSER: "true",
+		NO_BROWSER: "1",
+		PI_TEST_RUNTIME: "1",
+		NO_COLOR: "1",
+		...extra,
+	};
+}
+
+function spawnCli(agentDir: string, args: string[], env: Record<string, string>) {
 	fs.mkdirSync(agentDir, { recursive: true });
-	const cleanEnv: Record<string, string> = {};
-	for (const [key, value] of Object.entries({ ...process.env, ...env })) {
-		if (value !== undefined) cleanEnv[key] = value;
-	}
+	if (env.HOME) fs.mkdirSync(env.HOME, { recursive: true });
+	if (env.TMPDIR) fs.mkdirSync(env.TMPDIR, { recursive: true });
 	return Bun.spawn([process.execPath, "--preload", kiloPreload, cliEntry, ...args], {
 		cwd: agentDir,
-		env: cleanEnv,
+		env,
 		stdin: "pipe",
 		stdout: "pipe",
 		stderr: "pipe",
@@ -184,6 +209,45 @@ async function runToExit(proc: Bun.Subprocess<"pipe", "pipe", "pipe">): Promise<
 }
 
 describe("kilo UTS CLI end-to-end", () => {
+	it("preload blocks fetches to non-loopback hosts", async () => {
+		const proc = Bun.spawn(
+			[process.execPath, "--preload", kiloPreload, "-e", 'await fetch("https://example.com/")'],
+			{
+				env: { PATH: process.env.PATH ?? "", KILO_E2E_FIXTURE_BASE: "http://127.0.0.1:9" },
+				stdout: "pipe",
+				stderr: "pipe",
+				timeout: 30_000,
+			},
+		);
+		const [stderr, code] = await Promise.all([new Response(proc.stderr).text(), proc.exited]);
+		expect(code).not.toBe(0);
+		expect(stderr).toContain("blocked fetch to non-loopback host example.com");
+	});
+
+	it("preload lets loopback fetches through to the real fetch", async () => {
+		const proc = Bun.spawn(
+			[
+				process.execPath,
+				"--preload",
+				kiloPreload,
+				"-e",
+				'try { await fetch("http://127.0.0.1:9/"); } catch (error) { console.log("fetch-attempted:", String(error).includes("blocked")); }',
+			],
+			{
+				env: { PATH: process.env.PATH ?? "", KILO_E2E_FIXTURE_BASE: "http://127.0.0.1:9" },
+				stdout: "pipe",
+				stderr: "pipe",
+				timeout: 30_000,
+			},
+		);
+		const [stdout, stderr, code] = await Promise.all([
+			new Response(proc.stdout).text(),
+			new Response(proc.stderr).text(),
+			proc.exited,
+		]);
+		expect(code, stderr).toBe(0);
+		expect(stdout).toContain("fetch-attempted: false");
+	});
 	it("logs in via loopback, lists and force-refreshes the token, sends inference without an org header, and logs out over RPC", async () => {
 		const fixture = startFixture();
 		const root = TempDir.createSync("omp-kilo-e2e-");
@@ -192,22 +256,14 @@ describe("kilo UTS CLI end-to-end", () => {
 			fixture.server.stop(true);
 			await root.remove();
 		};
-		const baseEnv = {
+		const baseEnv = childEnv(root.join("home"), {
 			PI_CODING_AGENT_DIR: agentDir,
 			KILO_E2E_FIXTURE_BASE: fixture.base,
-			PI_TEST_RUNTIME: "1",
-			NO_COLOR: "1",
-		};
+		});
 
 		// Loopback login (desktop): the authorize URL names the child's
 		// 127.0.0.1 callback; drive it like a browser with the fixture issuer.
-		const login = spawnCli(agentDir, ["login", "kilo"], {
-			...baseEnv,
-			DISPLAY: ":0",
-			SSH_CONNECTION: undefined,
-			SSH_TTY: undefined,
-			CI: undefined,
-		});
+		const login = spawnCli(agentDir, ["login", "kilo"], { ...baseEnv, DISPLAY: ":0" });
 		const loginLines = lineReader(login.stdout);
 		const authorizeLine = await loginLines.nextLine(line => line.startsWith(`${UTS_ISSUER}/authorize?`));
 		const authorize = new URL(authorizeLine.trim());
@@ -292,15 +348,15 @@ describe("kilo UTS CLI end-to-end", () => {
 			fixture.server.stop(true);
 			await root.remove();
 		};
-		const proc = spawnCli(agentDir, ["login", "kilo"], {
-			PI_CODING_AGENT_DIR: agentDir,
-			KILO_E2E_FIXTURE_BASE: fixture.base,
-			PI_TEST_RUNTIME: "1",
-			NO_COLOR: "1",
-			SSH_CONNECTION: "203.0.113.1 22",
-			DISPLAY: undefined,
-			CI: undefined,
-		});
+		const proc = spawnCli(
+			agentDir,
+			["login", "kilo"],
+			childEnv(root.join("home"), {
+				PI_CODING_AGENT_DIR: agentDir,
+				KILO_E2E_FIXTURE_BASE: fixture.base,
+				SSH_CONNECTION: "203.0.113.1 22",
+			}),
+		);
 		const done = await runToExit(proc);
 		expect(done.stdout).toContain(`${UTS_ISSUER}/device`);
 		expect(done.stdout).toContain("Enter code: ABCD-EFGH");

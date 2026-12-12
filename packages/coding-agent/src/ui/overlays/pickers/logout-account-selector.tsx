@@ -40,7 +40,8 @@ export function LogoutAccountSelector(props: LogoutAccountSelectorProps): JSXNod
 		const result = [
 			pickerAction("confirm", connection ? LOCAL_LABEL : "Sign out", confirmKbd(), { primary: true, danger: true }),
 		];
-		if (connection) result.push(pickerAction("disconnect", connection.disconnectLabel, "f5", { danger: true }));
+		if (connection?.disconnectLabel)
+			result.push(pickerAction("disconnect", connection.disconnectLabel, "f5", { danger: true }));
 		if (connection?.manage) result.push(pickerAction("manage", connection.manage.label, "f6"));
 		result.push(closeAction());
 		return result;
@@ -50,7 +51,7 @@ export function LogoutAccountSelector(props: LogoutAccountSelectorProps): JSXNod
 		<SelectSheet
 			title={`${props.provider} accounts`}
 			subtitle={
-				accounts.some(account => account.connection)
+				accounts.some(account => account.connection?.disconnectLabel)
 					? "Sign out here or disconnect on all devices"
 					: "Pick the account to sign out"
 			}
@@ -77,7 +78,7 @@ export function LogoutAccountSelector(props: LogoutAccountSelectorProps): JSXNod
 					rows,
 					empty: [{ t: EMPTY, s: "muted" }],
 					hint: connection
-						? `${selectNavGlyphs()} select · ${confirmKey} ${LOCAL_LABEL} · F5 ${connection.disconnectLabel}${manage ? ` · F6 ${manage.label}` : ""} · ${cancelKey} cancel`
+						? `${selectNavGlyphs()} select · ${confirmKey} ${LOCAL_LABEL}${connection.disconnectLabel ? ` · F5 ${connection.disconnectLabel}` : ""}${manage ? ` · F6 ${manage.label}` : ""} · ${cancelKey} cancel`
 						: `${selectNavGlyphs()} select · ${confirmKey} log out account · ${cancelKey} cancel`,
 					...(connection ? { hintWrap: true } : {}),
 					...(manage ? { notes: [[{ t: manage.url, s: "link" }]] } : {}),
@@ -90,7 +91,7 @@ export function LogoutAccountSelector(props: LogoutAccountSelectorProps): JSXNod
 			}}
 			onAction={act => {
 				const account = selectedAccount();
-				if (act === "disconnect" && account?.connection) props.onSelect(account, "disconnect");
+				if (act === "disconnect" && account?.connection?.disconnectLabel) props.onSelect(account, "disconnect");
 				else if (act === "manage" && account?.connection?.manage)
 					props.onOpenConnection(account.connection.manage.url);
 			}}

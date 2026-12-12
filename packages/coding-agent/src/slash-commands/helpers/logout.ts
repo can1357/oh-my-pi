@@ -2,7 +2,12 @@ import { getOAuthCredentialProvider } from "@oh-my-pi/pi-ai/oauth";
 import { authPolicyFor, providerAccessOff } from "@oh-my-pi/pi-catalog/compat/auth";
 import { connectedProviderName } from "../../modes/view-model/chrome/format";
 import type { AgentSession } from "../../session/agent-session";
-import type { AuthStorage, OAuthAccountIdentity, StoredAuthCredential } from "../../session/auth-storage";
+import {
+	REMOTE_REFRESH_SENTINEL,
+	type AuthStorage,
+	type OAuthAccountIdentity,
+	type StoredAuthCredential,
+} from "../../session/auth-storage";
 
 import type { LogoutAccount, LogoutAccountAction } from "../../modes/view-model/overlays/logout-account-selector";
 
@@ -111,6 +116,18 @@ export function toLogoutAccounts(
 		.map(row => {
 			const credential = row.credential;
 			const linked = credential.type === "oauth" && connection !== undefined;
+			// A broker-redacted Kilo row holds no grant this client can revoke:
+			// offering Disconnect would guarantee a failed revocation. Keep
+			// local Sign Out and Manage Access only (`signOutKilo` still throws
+			// on the sentinel as defense in depth).
+			const brokerHeldKilo = kilo && credential.type === "oauth" && credential.refresh === REMOTE_REFRESH_SENTINEL;
+			const rowConnection: LogoutAccount["connection"] = !linked
+				? undefined
+				: brokerHeldKilo
+					? policy?.manageUrl
+						? { manage: { label: policy.manageLabel ?? "Manage access", url: policy.manageUrl } }
+						: {}
+					: connection;
 			const label = kilo
 				? oauthLabel(row, true)
 				: linked
@@ -132,7 +149,7 @@ export function toLogoutAccounts(
 				detail,
 				type: credential.type,
 				active,
-				...(linked ? { connection } : {}),
+				...(rowConnection ? { connection: rowConnection } : {}),
 			} satisfies LogoutAccount;
 		})
 		.sort((left, right) => {

@@ -85,39 +85,81 @@ describe("kilo UTS refresh checkpoint", () => {
 		const fingerprint = sha256Hex("rt-personal");
 		const now = Date.now();
 
+		// The fence requires a live lease: owner-1 holds it for the whole test.
+		expect(fixture.store.tryAcquireCredentialRefreshLease?.(row.id, "owner-1", now + 120_000)).toBe(true);
+
 		expect(fixture.store.reserveRefreshCheckpoint?.(row.id, fingerprint, "owner-1", now)).toEqual({
 			state: "reserved",
 		});
-		// Unresolved reservation: the token may already be spent, never replay.
+		// A caller that does not hold the lease is stale, never reserved/blocked.
 		expect(fixture.store.reserveRefreshCheckpoint?.(row.id, fingerprint, "owner-2", now)).toEqual({
+			state: "stale",
+		});
+		// Unresolved reservation by the lease holder: the token may already be spent, never replay.
+		expect(fixture.store.reserveRefreshCheckpoint?.(row.id, fingerprint, "owner-1", now)).toEqual({
 			state: "blocked",
 		});
 
 		// A retry recorded by anyone but the reserving owner must not convert
 		// the reservation: the guarded UPDATE only touches the owner's row.
 		fixture.store.recordRefreshCheckpointRetry?.(row.id, fingerprint, "owner-2", 30_000, now);
-		expect(fixture.store.reserveRefreshCheckpoint?.(row.id, fingerprint, "owner-2", now)).toEqual({
+		expect(fixture.store.reserveRefreshCheckpoint?.(row.id, fingerprint, "owner-1", now)).toEqual({
 			state: "blocked",
 		});
 
 		fixture.store.recordRefreshCheckpointRetry?.(row.id, fingerprint, "owner-1", 30_000, now);
-		expect(fixture.store.reserveRefreshCheckpoint?.(row.id, fingerprint, "owner-2", now + 1)).toEqual({
+		expect(fixture.store.reserveRefreshCheckpoint?.(row.id, fingerprint, "owner-1", now + 1)).toEqual({
 			state: "retry",
 			retryAfterMs: 29_999,
 		});
-		expect(fixture.store.reserveRefreshCheckpoint?.(row.id, fingerprint, "owner-2", now + 30_000)).toEqual({
+		expect(fixture.store.reserveRefreshCheckpoint?.(row.id, fingerprint, "owner-1", now + 30_000)).toEqual({
 			state: "reserved",
 		});
 
 		fixture.store.blockRefreshCheckpoint?.(row.id, fingerprint);
-		expect(fixture.store.reserveRefreshCheckpoint?.(row.id, fingerprint, "owner-3", now + 60_000)).toEqual({
+		expect(fixture.store.reserveRefreshCheckpoint?.(row.id, fingerprint, "owner-1", now + 60_000)).toEqual({
 			state: "blocked",
 		});
 		// A blocked checkpoint must never convert back to a retry window.
 		fixture.store.recordRefreshCheckpointRetry?.(row.id, fingerprint, "refresh", 30_000, now + 60_000);
-		expect(fixture.store.reserveRefreshCheckpoint?.(row.id, fingerprint, "owner-3", now + 60_001)).toEqual({
+		expect(fixture.store.reserveRefreshCheckpoint?.(row.id, fingerprint, "owner-1", now + 60_001)).toEqual({
 			state: "blocked",
 		});
+	});
+
+	it("returns stale without touching the checkpoint when the lease is not held, the row rotated, or the row is disabled", async () => {
+		await fixture.store.upsertAuthCredential("kilo", kiloCredential("personal"));
+		const [row] = fixture.store.listAuthCredentials("kilo");
+		if (!row) throw new Error("missing kilo row");
+		const fingerprint = sha256Hex("rt-personal");
+		const now = Date.now();
+		const checkpointCount = () => {
+			using db = new Database(fixture.dbPath, { readonly: true });
+			const count = db.query("SELECT COUNT(*) AS n FROM auth_refresh_checkpoints").get() as { n: number };
+			return count.n;
+		};
+
+		// No lease held: stale, and nothing is written.
+		expect(fixture.store.reserveRefreshCheckpoint?.(row.id, fingerprint, "owner-x", now)).toEqual({
+			state: "stale",
+		});
+		expect(checkpointCount()).toBe(0);
+
+		// Lease held, but the row rotated away from the reserved token: stale.
+		expect(fixture.store.tryAcquireCredentialRefreshLease?.(row.id, "owner-1", now + 60_000)).toBe(true);
+		fixture.store.updateAuthCredential(row.id, kiloCredential("successor"));
+		expect(fixture.store.reserveRefreshCheckpoint?.(row.id, fingerprint, "owner-1", now)).toEqual({
+			state: "stale",
+		});
+		expect(checkpointCount()).toBe(0);
+
+		// Disabled row: stale even for the successor fingerprint.
+		using db = new Database(fixture.dbPath);
+		db.query("UPDATE auth_credentials SET disabled_cause = 'disabled' WHERE id = ?").run(row.id);
+		expect(fixture.store.reserveRefreshCheckpoint?.(row.id, sha256Hex("rt-successor"), "owner-1", now)).toEqual({
+			state: "stale",
+		});
+		expect(checkpointCount()).toBe(0);
 	});
 });
 
@@ -200,6 +242,74 @@ describe("kilo UTS refresh no-replay through AuthStorage", () => {
 		using db = new Database(fixture.dbPath, { readonly: true });
 		const checkpoint = db.query("SELECT COUNT(*) AS n FROM auth_refresh_checkpoints").get() as { n: number };
 		expect(checkpoint.n).toBe(0);
+	});
+
+	it("adopts the successor without POSTing when a peer rotates between read and reserve", async () => {
+		await fixture.store.upsertAuthCredential(
+			"kilo",
+			kiloCredential("personal", { orgId: "org-9", expires: Date.now() - 1000 }),
+		);
+		await fixture.auth.credentials.reload();
+		const [row] = fixture.store.listAuthCredentials("kilo");
+		if (!row) throw new Error("missing kilo row");
+
+		let tokenPosts = 0;
+		globalThis.fetch = (async () => {
+			tokenPosts += 1;
+			return Response.json({
+				refresh_token: "rt-a-rotated",
+				issued_tokens: [
+					{
+						access_token: jwt({ sub: SUB, org: "org-9", exp: 4_102_444_800 }),
+						token_type: "Bearer",
+						scope: "kilo-gateway:inference",
+						audience: "kilo-gateway",
+						expires_in: 3600,
+					},
+				],
+			});
+		}) as unknown as typeof fetch;
+
+		// Pause worker A at its reservation: a peer's lease has expired, the
+		// peer takes over, rotates the row to the successor, clears the
+		// checkpoint, and releases — all before A's reservation lands.
+		const originalReserve = fixture.store.reserveRefreshCheckpoint.bind(fixture.store);
+		let observedState: string | undefined;
+		let peerDone = false;
+		const reserveSpy = vi.spyOn(fixture.store, "reserveRefreshCheckpoint").mockImplementation((...args) => {
+			const [credentialId, fingerprint, , nowMs] = args;
+			if (!peerDone) {
+				peerDone = true;
+				using db = new Database(fixture.dbPath);
+				db.query("UPDATE auth_credential_refresh_leases SET expires_at_ms = ? WHERE credential_id = ?").run(
+					nowMs - 1000,
+					credentialId,
+				);
+				fixture.store.tryAcquireCredentialRefreshLease(credentialId, "peer-owner", nowMs + 60_000);
+				fixture.store.updateAuthCredential(credentialId, kiloCredential("successor", { orgId: "org-9" }));
+				fixture.store.clearRefreshCheckpoint?.(credentialId, fingerprint);
+				fixture.store.releaseCredentialRefreshLease(credentialId, "peer-owner");
+			}
+			const result = originalReserve(...args);
+			observedState = result.state;
+			return result;
+		});
+		try {
+			const result = await fixture.auth.oauth.refresh(row.id);
+			expect(observedState).toBe("stale");
+			expect(tokenPosts).toBe(0);
+			// `oauth.refresh(id)` returns a broker snapshot entry (refresh
+			// redacted to the sentinel); the successor access token proves the
+			// authoritative row was adopted, and the store holds its real grant.
+			expect(result.credential).toMatchObject({ access: "access-successor", orgId: "org-9" });
+			const [adopted] = fixture.store.listAuthCredentials("kilo");
+			expect(adopted?.credential).toMatchObject({ refresh: "rt-successor", access: "access-successor" });
+			using db = new Database(fixture.dbPath, { readonly: true });
+			const count = db.query("SELECT COUNT(*) AS n FROM auth_refresh_checkpoints").get() as { n: number };
+			expect(count.n).toBe(0);
+		} finally {
+			reserveSpy.mockRestore();
+		}
 	});
 
 	it("a throwing checkpoint reservation leaks no renewal timer or rejection", async () => {

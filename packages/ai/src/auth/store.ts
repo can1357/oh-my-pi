@@ -136,11 +136,17 @@ export interface CredentialRefreshLeaseStore {
 	handBackCredentialRefreshLease?(credentialId: number, owner: string, holder: CredentialRefreshLeaseHolder): boolean;
 }
 
-/** Outcome of reserving a strict single-use refresh token for one exchange. */
+/**
+ * Outcome of reserving a strict single-use refresh token for one exchange.
+ * `stale` means the fence failed — the credential row rotated, was disabled,
+ * or the caller no longer holds a live lease since it read the token — so no
+ * checkpoint was written and the caller must reload rather than POST.
+ */
 export type RefreshCheckpointReservation =
 	| { state: "reserved" }
 	| { state: "retry"; retryAfterMs: number }
-	| { state: "blocked" };
+	| { state: "blocked" }
+	| { state: "stale" };
 
 /**
  * Durable no-replay checkpoint for strict single-use rotating refresh tokens

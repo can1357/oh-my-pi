@@ -577,6 +577,7 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 	#releaseCredentialRefreshLeaseStmt: Statement;
 	#getCredentialStateStmt: Statement;
 	#holdsCredentialRefreshLeaseStmt: Statement;
+	#getCredentialForCheckpointStmt: Statement;
 	#getRefreshCheckpointStmt: Statement;
 	#upsertRefreshCheckpointStmt: Statement;
 	#recordRefreshCheckpointRetryStmt: Statement;
@@ -699,6 +700,9 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 			);
 			this.#holdsCredentialRefreshLeaseStmt = prepare(
 				"SELECT 1 FROM auth_credential_refresh_leases WHERE credential_id = ? AND owner = ? AND expires_at_ms > ?",
+			);
+			this.#getCredentialForCheckpointStmt = prepare(
+				"SELECT id, provider, credential_type, data, salt, disabled_cause, identity_key FROM auth_credentials WHERE id = ? AND disabled_cause IS NULL",
 			);
 			this.#getRefreshCheckpointStmt = prepare(
 				"SELECT fingerprint, state, retry_after_ms FROM auth_refresh_checkpoints WHERE credential_id = ?",
@@ -2369,6 +2373,23 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 		nowMs: number,
 	): RefreshCheckpointReservation {
 		const reserve = this.#db.transaction(() => {
+			// Fence: the caller must still hold a live lease for this row and
+			// the active credential must still carry the exact refresh token
+			// being reserved. A peer that took over the lease and rotated (or
+			// a disable) since the caller read the row makes this stale; the
+			// caller reloads the authoritative row instead of POSTing a token
+			// that may already be spent.
+			const credentialRow = this.#getCredentialForCheckpointStmt.get(credentialId) as AuthRow | undefined;
+			if (!credentialRow) return { state: "stale" } as RefreshCheckpointReservation;
+			if (!this.#holdsCredentialRefreshLeaseStmt.get(credentialId, owner, nowMs)) {
+				return { state: "stale" } as RefreshCheckpointReservation;
+			}
+			const credential = deserializeCredential(this.#reveal(credentialRow));
+			if (!credential || credential.type !== "oauth" || credential.refresh.length === 0) {
+				return { state: "stale" } as RefreshCheckpointReservation;
+			}
+			const currentFingerprint = new Bun.CryptoHasher("sha256").update(credential.refresh).digest("hex");
+			if (currentFingerprint !== refreshFingerprint) return { state: "stale" } as RefreshCheckpointReservation;
 			const row = this.#getRefreshCheckpointStmt.get(credentialId) as
 				| { fingerprint: string; state: string; retry_after_ms: number | null }
 				| undefined;

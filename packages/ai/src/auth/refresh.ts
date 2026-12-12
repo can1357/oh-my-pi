@@ -758,6 +758,12 @@ export class OAuthRefresher {
 					owner,
 					Date.now(),
 				);
+				if (reservation.state === "stale") {
+					// The credential rotated/was disabled or this caller lost
+					// the lease since it read the row. Reload the authoritative
+					// credential instead of POSTing a possibly-spent token.
+					return await this.#storedOutcome(provider, row.id, options);
+				}
 				if (reservation.state === "retry") {
 					return { failure: new CheckpointRetryError(reservation.retryAfterMs) };
 				}

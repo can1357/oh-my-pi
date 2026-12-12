@@ -970,6 +970,17 @@ export class TurnRecovery {
 		const id = this.#classifyRetryMessage(message);
 		const activeModel = this.#host.model();
 		if (!activeModel || !AIError.is(id, AIError.Flag.UsageLimit)) return false;
+		// Every Kilo Gateway 403 is bound to the credential's account/org
+		// choice, even when its wording sounds like a usage/rate limit:
+		// recording it as a rotatable quota failure would rotate to a sibling
+		// Personal/Org login and silently switch organizations. Fail closed,
+		// mirroring the stream-layer Kilo 403 veto.
+		if (
+			activeModel.provider === "kilo" &&
+			(message.errorStatus ?? AIError.status({ message: message.errorMessage ?? "" })) === 403
+		) {
+			return false;
+		}
 		if (AIError.isSignedContentRejection(activeModel.api, message)) return false;
 		// Only the request-time provider proves a delayed error belongs to the old pool.
 		const requestProvider = (message as IssuedProviderAssistantMessage)[kUsageLimitRequestProvider];
@@ -3186,7 +3197,13 @@ export class TurnRecovery {
 		const currentSelector = currentModel
 			? formatRetryFallbackSelector(currentModel, this.#host.thinkingLevel())
 			: undefined;
-		if (accountPolicyDenial && currentModel) {
+		// Kilo 403s never rotate to a sibling credential (see
+		// `recordUsageLimitOutcome`): an account-policy classification of a
+		// Kilo 403 must not switch Personal/Org logins either.
+		const kilo403 =
+			currentModel?.provider === "kilo" &&
+			(message.errorStatus ?? AIError.status({ message: message.errorMessage ?? "" })) === 403;
+		if (accountPolicyDenial && currentModel && !kilo403) {
 			const accountPolicyKey = `${currentModel.provider}/${currentModel.id}`;
 			const rotationsRemaining =
 				this.#accountPolicyRotationsRemaining.get(accountPolicyKey) ??

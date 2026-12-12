@@ -8,7 +8,8 @@ export interface LogoutAccount {
 	type: "api_key" | "oauth";
 	active: boolean;
 	connection?: {
-		disconnectLabel: string;
+		/** Absent when this client cannot perform the remote disconnect (e.g. a broker-held Kilo grant) and only local sign-out plus Manage remain. */
+		disconnectLabel?: string;
 		manage?: { label: string; url: string };
 	};
 }
