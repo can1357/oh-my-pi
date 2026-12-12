@@ -64,6 +64,19 @@ function visitInto<K extends PropertyKey>(
 	return collectVisit(errors, result, key, target);
 }
 
+/** Write a result without invoking the inherited `__proto__` setter. */
+export function writeOutputProperty<K extends PropertyKey>(
+	target: { [P in K]?: unknown },
+	key: K,
+	value: unknown,
+): void {
+	if (key === "__proto__") {
+		Object.defineProperty(target, key, { value, enumerable: true, configurable: true, writable: true });
+	} else {
+		target[key] = value;
+	}
+}
+
 function collectVisit<K extends PropertyKey>(
 	errors: OmpErrors | undefined,
 	result: unknown,
@@ -71,7 +84,7 @@ function collectVisit<K extends PropertyKey>(
 	target: { [P in K]?: unknown } | undefined,
 ): OmpErrors | undefined {
 	if (result instanceof OmpErrors) return errors ? errors.append(result) : result;
-	if (target) target[key] = result;
+	if (target) writeOutputProperty(target, key, result);
 	return errors;
 }
 
@@ -416,7 +429,7 @@ function visitNode(ir: IR, v: unknown, path: PropertyKey[]): unknown {
 							path.pop();
 							errors = collectVisit(errors, result, p.key, out);
 						} else {
-							out[p.key] = materializeDefault(payload);
+							writeOutputProperty(out, p.key, materializeDefault(payload));
 						}
 						continue;
 					}

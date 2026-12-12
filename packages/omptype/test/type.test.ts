@@ -92,6 +92,22 @@ it("fills defaults and deletes extra keys without mutating the input", () => {
 	expect(input).toEqual({ extra: "remove" });
 });
 
+it("deletes extras while preserving an own optional __proto__ field before and after warm-up", () => {
+	const schema = type({ "+": "delete", "__proto__?": ["boolean", "|", { marker: "string" }] });
+	for (let i = 0; i < JIT; i++) {
+		for (const value of [false, { marker: "data" }]) {
+			const input = { ["__proto__"]: value, extra: 1 };
+			const output = schema(input);
+			expect(Object.entries(output)).toEqual([["__proto__", value]]);
+			expect(Object.getPrototypeOf(output)).toBe(Object.prototype);
+			expect(Object.entries(input)).toEqual([
+				["__proto__", value],
+				["extra", 1],
+			]);
+		}
+	}
+});
+
 describe("methods", () => {
 	it("supports ArkType-compatible Type checks", () => {
 		const schema = type({ enabled: "boolean = false" });

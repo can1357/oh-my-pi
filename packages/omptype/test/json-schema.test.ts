@@ -1,4 +1,5 @@
 import { expect, it } from "bun:test";
+import { fromJsonSchema } from "../src/from-json-schema";
 import type { EmbeddableSchema, IR } from "../src/ir";
 import { IR_BRAND, parseDef } from "../src/ir";
 import { irToJsonSchema } from "../src/json-schema";
@@ -188,6 +189,14 @@ it("preserves draft-07 property names that match schema keywords while convertin
 		},
 		required: ["prefixItems", "items", "tuple"],
 	});
+});
+
+it.each(["draft-07", "draft-2020-12"])("retains own __proto__ constraints in %s JSON Schema", target => {
+	const original = type({ ["__proto__"]: "string" });
+	const document = JSON.parse(JSON.stringify(original.toJsonSchema({ target })));
+	const imported = fromJsonSchema(document);
+	expect(imported.allows({ ["__proto__"]: "valid" })).toBe(true);
+	expect(imported.allows({ ["__proto__"]: 0 })).toBe(false);
 });
 
 it("leaves schema-like keys in JSON defaults untouched during draft-07 export", () => {
