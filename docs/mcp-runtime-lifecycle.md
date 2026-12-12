@@ -49,6 +49,8 @@ There are no deferred or cached tool handles in the session: a server that has n
 
 The host can return a stored catalog before it starts the server. A cached reply does not prove that the server works, even if another session uses the same process. If the server fails before its first live reply on this attachment, OMP withholds or removes its commands and instructions. OMP reports one failure and shows the server as `disconnected`. A live reply counts as soon as it reaches the session, before OMP renders the result.
 
+While the commands are unavailable, OMP keeps the access grants for each session. After recovery, only the original sessions can use their private commands. OMP discards grants for commands that the server no longer offers.
+
 ### Tool calls
 
 `MCPTool` calls through the connection's link. Deadlines, progress-based deadline extension and abort live in the link; on abort or deadline it sends `notifications/cancelled`. A failure the host marks retryable (the request never reached the server) is retried once after a reconnect; a request that may have reached the server is never replayed. A tool-result auth challenge can trigger the auth handler and one retry.
@@ -59,7 +61,7 @@ There is no reconnect ladder, crash breaker or background retry schedule in the 
 
 - `reconnectServer(name, { manual })` re-resolves credentials. If the credentials or host changed, a manual reconnect (`/mcp reconnect`) moves the link to the new unit. Otherwise it sends `omp/restart` to stop the upstream and clear the crash guard. To restore withdrawn commands, OMP requests discovery and the tool list directly from the server, even after a host change. A successful reconnect clears the failure and preserves disabled commands.
 - If the tunnel is lost (daemon restart), the link fails its in-flight requests as non-retryable, re-attaches, re-sends its roots, and the manager re-opens subscriptions and reloads catalogs.
-- A 401/403 from a remote server, including one from the first era probe, calls the manager's refresh hook once; fresh headers retarget the link and the request is retried once. Resource subscriptions of the old identity are not replayed; the manager re-derives them from the reloaded catalog.
+- After a 401 or 403, OMP refreshes credentials once and retries the request. This includes a refusal during the first protocol probe. If the server failed before its first reply, OMP restores the commands and instructions only after live discovery and a successful tool list. OMP derives resource subscriptions from the new catalog.
 - A handshake-era HTTP server that expired its session answers 404: the host retires that session and the retried call opens a new one.
 - `/mcp test`, the OAuth discovery probe and other one-off connections pass `live: true`, which sends the `no-store` hint so every answer comes from the server, not the store.
 

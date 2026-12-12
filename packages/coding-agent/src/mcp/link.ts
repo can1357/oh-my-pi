@@ -73,6 +73,8 @@ export interface HostLinkReattach {
 	 * one applies. False when the same unit was attached again.
 	 */
 	identityChanged: boolean;
+	/** The link refreshed credentials after a refusal, even if the headers did not change. */
+	authRefreshed: boolean;
 }
 
 interface PendingRequest {
@@ -458,6 +460,7 @@ export class HostLink implements MCPTransport {
 		era?: McpEra,
 	): Promise<void> {
 		const attempt = (async () => {
+			const attaching = this.#spec;
 			try {
 				await this.#attach(generation, signal, !recovery, era);
 			} catch (error) {
@@ -477,7 +480,8 @@ export class HostLink implements MCPTransport {
 			const identityChanged = mcpIdentity(this.#spec) !== mcpIdentity(replaced);
 			let reloaded: Promise<void> = Promise.resolve();
 			try {
-				reloaded = Promise.resolve(this.onReattach?.({ identityChanged }));
+				const authRefreshed = recovery || this.#spec !== attaching;
+				reloaded = Promise.resolve(this.onReattach?.({ identityChanged, authRefreshed }));
 			} catch (error) {
 				logger.debug("MCP re-attach handler failed", { path: `mcp:${this.#name}`, error });
 			}

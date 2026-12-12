@@ -487,7 +487,7 @@ export class MCPManager implements MCPManagerApi {
 	/**
 	 * Servers whose tools were withdrawn because the upstream failed before it
 	 * answered on the attachment that mounted them from the host's stored
-	 * catalog. Only a fresh connect or a manual reconnect mounts them again.
+	 * catalog. Keep their names until a fresh connect or a live recovery.
 	 */
 	#withdrawn = new Map<string, string[]>();
 	/**
@@ -1394,7 +1394,7 @@ export class MCPManager implements MCPManagerApi {
 	 */
 	#grantServerTools(name: string, scope: MCPToolScope, open: number | undefined): void {
 		const scoped = this.#scopedTools.get(name);
-		if (!scoped) return;
+		if (!scoped || this.#withdrawn.has(name)) return;
 		if (scope !== OWNER_TOOL_SCOPE && (open === undefined || this.#toolScopes.get(scope) !== open)) return;
 		let granted = false;
 		for (const { scopes } of scoped.values()) {
@@ -2232,9 +2232,7 @@ export class MCPManager implements MCPManagerApi {
 			}
 			if (this.#withdrawn.has(name) || this.#connections.get(name) !== live) return null;
 			logger.debug("MCP reconnected", { path: `mcp:${name}`, tools: live.tools?.length ?? 0 });
-			const event = { type: "connected", serverName: name } as const;
-			if (recovering) this.#serverScopes.get(name)?.onStatus?.(event);
-			this.#emitConnectionStatus(event);
+			this.#reportReconnected(name, recovering);
 			return live;
 		} catch (error) {
 			if (this.#epoch !== reconnectEpoch || this.#serverConfigs.get(name) !== config) {
@@ -2253,6 +2251,13 @@ export class MCPManager implements MCPManagerApi {
 			this.#emitConnectionStatus({ type: "failed", serverName: name, error: msg });
 			return null;
 		}
+	}
+
+	/** A recovery must clear the failure in the original discovery sink as well as in manager listeners. */
+	#reportReconnected(name: string, recoveredMount: boolean): void {
+		const event = { type: "connected", serverName: name } as const;
+		if (recoveredMount) this.#serverScopes.get(name)?.onStatus?.(event);
+		this.#emitConnectionStatus(event);
 	}
 
 	/** Bring a connected server's link back in line with its config and the current host, then reload what the server offers. */
@@ -2291,11 +2296,11 @@ export class MCPManager implements MCPManagerApi {
 		name: string,
 		connection: HostedMCPConnection,
 		signal?: AbortSignal,
-		manual = false,
+		restoreWithdrawn = false,
 	): Promise<{ catalog: Promise<void> }> {
 		this.#ready.delete(name);
-		// A move to another host does not restart its shared server. Both hosts can see the same store.
-		const live = manual && this.#withdrawn.has(name);
+		// Neither a host move nor an auth refresh proves that the new attachment can serve the catalog.
+		const live = restoreWithdrawn && this.#withdrawn.has(name);
 		const options = { signal, live };
 		await discoverServer(connection, options);
 		const serverTools = await listTools(connection, options);
@@ -2310,7 +2315,7 @@ export class MCPManager implements MCPManagerApi {
 
 	/**
 	 * Register `serverTools` as what `name` offers on its current attachment; the server is ready from here.
-	 * A withdrawn server registers nothing until a fresh connect or a manual reconnect.
+	 * A withdrawn server registers nothing until a fresh connect or a live recovery.
 	 */
 	#publishServerTools(name: string, connection: HostedMCPConnection, serverTools: MCPToolDefinition[]): boolean {
 		// The first status can precede discovery, or revalidation can fail while a cached list is in flight.
@@ -2335,12 +2340,16 @@ export class MCPManager implements MCPManagerApi {
 		const { status, liveVerified } = connection.transport;
 		if (status?.state !== "failed" || liveVerified) return false;
 		const names: string[] = [];
-		for (const tool of this.#tools) {
-			if (tool.mcpServerName === name) names.push(tool.name);
-		}
+		// Withdrawal is not an empty catalog. Keep scope grants until #replaceServerTools can
+		// prune them against the recovered list. A missing scope entry grants access to every view.
+		this.#tools = this.#tools.filter(tool => {
+			if (tool.mcpServerName !== name) return true;
+			names.push(tool.name);
+			return false;
+		});
 		this.#withdrawn.set(name, names);
 		this.#ready.delete(name);
-		this.#replaceServerTools(name, []);
+		this.#emitToolsChanged();
 		this.#notifyOwnerToolsChanged().catch(error => logger.debug("MCP tools-changed handler failed", { error }));
 		const event = createMcpStartupFailure(name, describeUnansweredFailure(status.exit), this.getSource(name));
 		// The discovering session's status sink is not a connection status listener; a late failure needs both.
@@ -2417,11 +2426,12 @@ export class MCPManager implements MCPManagerApi {
 		logger.debug("MCP host link re-attached", { path: `mcp:${name}` });
 		const signal = this.#serverScopes.get(name)?.signal ?? this.#connectAbort.signal;
 		let catalog: Promise<void> = Promise.resolve();
-		const reload: Promise<void> = this.#reloadServer(name, connection, signal)
+		const recovering = change.authRefreshed && this.#withdrawn.has(name);
+		const reload: Promise<void> = this.#reloadServer(name, connection, signal, recovering)
 			.then(
 				loaded => {
 					catalog = loaded.catalog;
-					if (this.#ready.has(name)) this.#emitConnectionStatus({ type: "connected", serverName: name });
+					if (this.#ready.has(name)) this.#reportReconnected(name, recovering);
 				},
 				error => {
 					if (signal.aborted || this.#connections.get(name) !== connection) return;
