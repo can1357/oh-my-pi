@@ -5,7 +5,7 @@
 ### Added
 
 - Codex requests and the OpenAI-compatible gateway now accept `persistent` reasoning on supported models such as GPT-6.3 Astra.
-- Native judges answer through GitHub Copilot decision models (`github-copilot/gpt-6-luna-decisions`, `github-copilot/microsoft-decision-1-1`) with the stored Copilot login.
+- Native judges answer through GitHub Copilot decision models with the stored Copilot login ([#22722](https://github.com/can1357/oh-my-pi/pull/22722) by [@Xytronix](https://github.com/Xytronix))
 
 ### Changed
 

@@ -7,7 +7,7 @@
 - Added Muse Ember 1.1 to Muse Code and corrected its Meta Model API limits, image input, and pricing ([#22576](https://github.com/can1357/oh-my-pi/pull/22576) by [@iliaal](https://github.com/iliaal))
 - Added GPT-6.3 Astra to the bundled `openai`, `openai-codex`, `opencode-zen`, `openrouter`, and `vercel-ai-gateway` models with its long-context pricing above 272K input, plus Codex pricing, 922K max input, and paid-plan gating
 - Added opt-in `persistent` thinking for Codex GPT-6.3 Astra and other Codex models that advertise it
-- Added GitHub Copilot decision models (`gpt-6-luna-decisions` on OpenAI Decisions, `microsoft-decision-1-1` on System One) to Copilot discovery as `judge` models, capped at 256 (OpenAI Decisions) and 255 (System One) questions per request, the limits the Copilot API accepts
+- Added GitHub Copilot decision models (`gpt-6-luna-decisions`, `microsoft-decision-1-1`) as `judge` models ([#22722](https://github.com/can1357/oh-my-pi/pull/22722) by [@Xytronix](https://github.com/Xytronix))
 
 ### Changed
 
