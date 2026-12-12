@@ -1,6 +1,7 @@
-import { describe, expect, it } from "bun:test";
+import { describe, expect, it, spyOn } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import {
 	FileSessionStorage,
 	isSessionLeaseHeld,
@@ -11,6 +12,7 @@ import { getSessionsDir, TempDir } from "@oh-my-pi/pi-utils";
 import { daemonClient } from "../../src/daemon/client";
 import { SESSION_LEASES_KIND, type SessionOwnerInfo } from "../../src/session/move-control";
 import { IsolatedDaemon, waitFor } from "../fixtures/daemon-harness";
+import { createAssistantMessage } from "../helpers/agent-session-setup";
 
 const STORAGE = path.join(import.meta.dir, "../../src/session/session-storage.ts");
 const CLI = path.join(import.meta.dir, "../../src/cli.ts");
@@ -41,6 +43,19 @@ release?.();`,
 		throw new Error(`Could not claim draft: ${await new Response(child.stderr).text()}`);
 	}
 	return child;
+}
+
+/** Expire the synchronous wait whether the idle-draft timer or the write enrolls first. */
+async function timeOutEnrollment(daemon: IsolatedDaemon, write: () => void) {
+	const timeout = spyOn(Atomics, "wait").mockReturnValue("timed-out");
+	try {
+		const peer = await daemonClient();
+		daemon.track(peer.welcome.daemon.pid);
+		write();
+		return peer;
+	} finally {
+		timeout.mockRestore();
+	}
 }
 
 describe("session lease bridge", () => {
@@ -100,6 +115,61 @@ describe("session lease bridge", () => {
 			}
 		} finally {
 			release!();
+		}
+	}, 15_000);
+
+	it("saves the entire draft on the next entry after an enrollment timeout", async () => {
+		await using daemon = await IsolatedDaemon.create();
+		using dir = TempDir.createSync("omp-lease-retry-");
+		const manager = SessionManager.create(dir.path(), dir.path(), new FileSessionStorage());
+		const file = manager.getSessionFile()!;
+		const params = { profile: getSessionsDir(), ids: [manager.getSessionId()] };
+		const errors: string[] = [];
+		manager.onPersistenceError(error => errors.push(error.message));
+		const peer = await timeOutEnrollment(daemon, () => {
+			manager.appendMessage({ role: "user", content: "first", timestamp: Date.now() });
+			manager.appendMessage(createAssistantMessage("second"));
+		});
+		try {
+			expect(errors).toEqual([expect.stringContaining("timed out")]);
+			expect(fs.existsSync(file)).toBe(false);
+			manager.appendMessage({ role: "user", content: "third", timestamp: Date.now() });
+			await manager.flush();
+			expect(await peer.call(SESSION_LEASES_KIND, "probe", params)).toEqual([true]);
+			const saved = await SessionManager.open(file, dir.path(), new FileSessionStorage(), {
+				suppressBreadcrumb: true,
+			});
+			const messages = saved.getEntries().flatMap(entry => (entry.type === "message" ? [entry.message] : []));
+			expect(messages).toMatchObject([
+				{ role: "user", content: "first" },
+				{ role: "assistant", content: [{ type: "text", text: "second" }] },
+				{ role: "user", content: "third" },
+			]);
+			await saved.close();
+		} finally {
+			await manager.close();
+		}
+		expect(await peer.call(SESSION_LEASES_KIND, "probe", params)).toEqual([false]);
+	}, 15_000);
+
+	it("does not turn an explicit refusal after a timeout into an unlocked write", async () => {
+		await using daemon = await IsolatedDaemon.create();
+		using dir = TempDir.createSync("omp-lease-refused-");
+		const storage = new FileSessionStorage();
+		const id = Bun.randomUUIDv7();
+		const file = dir.join("draft.jsonl");
+		const release = storage.claimSession(id, file, { draftCwd: dir.path() })!;
+		try {
+			const params = { profile: getSessionsDir(), key: `session:${id}` };
+			const publish = () => storage.writeTextSync(file, "not ours");
+			const peer = await timeOutEnrollment(daemon, () => expect(publish).toThrow("timed out"));
+			expect(await peer.call(SESSION_LEASES_KIND, "claim", params)).toBe(true);
+			expect(publish).toThrow("Another writer holds");
+			await peer.call(SESSION_LEASES_KIND, "release", params);
+			expect(publish).toThrow("Another writer holds");
+			expect(fs.existsSync(file)).toBe(false);
+		} finally {
+			release();
 		}
 	}, 15_000);
 

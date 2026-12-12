@@ -15,12 +15,21 @@ export type LeaseRequest =
 	| { method: "release"; params: { profile: string; key: string } }
 	| { method: "updateOwner"; params: { profile: string; key: string; session: SessionOwnerInfo } }
 	| { method: "probe"; params: { profile: string; ids: readonly string[] } };
-export type LeaseReply = { result: boolean | boolean[] | null | undefined } | { error: string };
+export type LeaseReply = { result: boolean | boolean[] | null | undefined } | { error: string; timedOut: boolean };
 export type LeaseWorkerInput =
 	| { type: "init"; replies: MessagePort; state: Int32Array; dir: string; tcp?: string }
 	| ({ type: "request" } & LeaseRequest)
 	| { type: "ack"; id: string; error?: string };
 export type LeaseWorkerEvent = { type: "control"; id: string; control: MoveControl } | { type: "lost"; error: string };
+
+class LeaseTimeoutError extends Error {
+	constructor(
+		readonly endpoint: string,
+		message: string,
+	) {
+		super(message);
+	}
+}
 
 // Storage is synchronous. Only this worker runs the asynchronous daemon client; its
 // dedicated reply port and futex do not pump user code inside a storage mutation.
@@ -101,12 +110,16 @@ class LeaseBridge {
 			if (!handoff || Atomics.wait(this.#state, 0, seen, handoff) === "timed-out") {
 				// The daemon could still have acquired a lease. Closing its connection reclaims it.
 				this.close();
-				throw new Error(`Session lease ${request.method} timed out`);
+				throw new LeaseTimeoutError(this.endpoint, `Session lease ${request.method} timed out`);
 			}
 		}
 		const reply: LeaseReply | undefined = receiveMessageOnPort(this.#replies)?.message;
 		if (!reply) throw new Error("Session lease daemon connection was lost");
-		if ("error" in reply) throw new Error(reply.error);
+		if ("error" in reply) {
+			if (!reply.timedOut) throw new Error(reply.error);
+			this.close();
+			throw new LeaseTimeoutError(this.endpoint, reply.error);
+		}
 		return reply.result;
 	}
 }
@@ -158,12 +171,28 @@ function stopEmptyRetry(): void {
 	}
 }
 
+function clearEnrollmentFailure(lease: HeldLease): void {
+	if (!lease.error) return;
+	lease.error = undefined;
+	const failed = failedProfiles.get(lease.profile)!;
+	failed.delete(lease);
+	if (!failed.size) failedProfiles.delete(lease.profile);
+}
+
 function failEnrollment(lease: HeldLease, error: unknown): void {
+	offline.delete(lease);
 	lease.error = error instanceof Error ? error : new Error(String(error));
 	let failed = failedProfiles.get(lease.profile);
 	if (!failed) failedProfiles.set(lease.profile, (failed = new Set()));
 	failed.add(lease);
 	logger.error("Could not enroll an offline session lease", { error: lease.error.message });
+}
+
+function failPending(endpoint: string, error: unknown): void {
+	for (const [lease, address] of offline) {
+		if (address === endpoint) failEnrollment(lease, error);
+	}
+	stopEmptyRetry();
 }
 
 function enrollOffline(client: LeaseBridge): void {
@@ -176,10 +205,16 @@ function enrollOffline(client: LeaseBridge): void {
 			});
 			if (granted === null) return; // Endpoint present but still no running daemon.
 			if (!granted) throw new Error(`Another writer holds ${lease.key}; cannot enroll an offline session`);
-			lease.client = client;
 		} catch (error) {
+			// A timeout closes the connection, invalidating even the earlier grants in this batch.
+			if (error instanceof LeaseTimeoutError) return failPending(client.endpoint, error);
 			failEnrollment(lease, error);
 		}
+	}
+	for (const [lease, endpoint] of offline) {
+		if (endpoint !== client.endpoint) continue;
+		lease.client = client;
+		clearEnrollmentFailure(lease);
 		offline.delete(lease);
 	}
 	stopEmptyRetry();
@@ -196,19 +231,27 @@ function watchOffline(lease: HeldLease, endpoint: string): void {
 				const client = bridge(target);
 				if (client) enrollOffline(client);
 			} catch (error) {
-				for (const [pending, address] of offline) {
-					if (address !== target.endpoint) continue;
-					failEnrollment(pending, error);
-					offline.delete(pending);
-				}
-				stopEmptyRetry();
+				failPending(target.endpoint, error);
 			}
 		}, 500).unref();
 }
 
-function assertProfile(profile: string): void {
+function assertProfile(profile: string, retryTimeouts = true): void {
 	const failed = failedProfiles.get(profile);
-	if (failed) throw failed.values().next().value!.error;
+	if (!failed) return;
+	if (retryTimeouts) {
+		const target = daemonTarget();
+		for (const lease of failed) {
+			if (!(lease.error instanceof LeaseTimeoutError) || lease.error.endpoint !== target.endpoint) throw lease.error;
+		}
+		// Only a positive grant on the same endpoint permits writes again. Never fall back to offline.
+		const client = bridge(target);
+		if (client) {
+			for (const lease of failed) offline.set(lease, target.endpoint);
+			enrollOffline(client);
+		}
+	}
+	if (failed.size) throw failed.values().next().value!.error;
 }
 
 /** A held key can be shared by managers/writers in this realm, but never by a GC reservation. */
@@ -230,7 +273,7 @@ export function claimLease(
 		const client = bridge(target);
 		if (client && offline.size) {
 			enrollOffline(client);
-			assertProfile(profile);
+			assertProfile(profile, false);
 		}
 		const granted = client?.request({ method: "claim", params: { profile, key, session } });
 		if (granted === false) return null;
@@ -254,11 +297,7 @@ export function claimLease(
 			if (--claim.refs !== 0) return;
 			heldKeys.delete(key);
 			if (offline.delete(claim)) stopEmptyRetry();
-			if (claim.error) {
-				const failed = failedProfiles.get(profile)!;
-				failed.delete(claim);
-				if (!failed.size) failedProfiles.delete(profile);
-			}
+			clearEnrollmentFailure(claim);
 			claim.client?.request({ method: "release", params: { profile, key } });
 		},
 	};
@@ -274,7 +313,7 @@ export function updateSessionOwner(profile: string, session: SessionOwnerInfo): 
 		const client = bridge();
 		if (client) {
 			enrollOffline(client);
-			assertProfile(profile);
+			assertProfile(profile, false);
 		}
 	}
 	held.client?.request({ method: "updateOwner", params: { profile, key, session } });

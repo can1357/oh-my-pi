@@ -130,6 +130,24 @@ describe("daemon predict module", () => {
 		expect(await suggestion(unit)).toBe("orbit");
 	});
 
+	it("lets the daemon release a history lock while a sync is waiting for it", async () => {
+		const dir = await agentDir("locked", []);
+		const unit = await openUnit(dir);
+		expect(await suggestion(unit)).not.toBe("orbit");
+		appendHistory(dir, ZQORBIT_PROMPTS);
+
+		using db = new Database(path.join(dir, "history.db"));
+		db.run("BEGIN EXCLUSIVE");
+		// A synchronous SQLite reader on this event loop times out before the commit can run.
+		const unlock = setImmediate(() => db.run("COMMIT"));
+		try {
+			expect(await call(unit, "sync", {})).toEqual({ ingested: ZQORBIT_PROMPTS.length });
+			expect(await suggestion(unit)).toBe("orbit");
+		} finally {
+			clearImmediate(unlock);
+		}
+	});
+
 	it("keeps two agent dirs isolated: one dir's history never leaks into the other's suggestions", async () => {
 		const taught = await agentDir("taught", ZQORBIT_PROMPTS);
 		const fresh = await agentDir("fresh", ["start the build"]);
