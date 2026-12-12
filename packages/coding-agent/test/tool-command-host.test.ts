@@ -298,6 +298,33 @@ describe("createToolCommandHandler after the shell changed directory (#20271)", 
 	});
 
 	it.each([
+		{ areaArgs: [], expected: "All areas: #42, #57" },
+		{ areaArgs: ["--areaPath", "Fabrikam\\Web"], expected: "Web: #42" },
+	])("runs an MCP search after cd with area arguments $areaArgs", async ({ areaArgs, expected }) => {
+		const searchSchema = type({ query: "string", "areaPath?": "string" });
+		const search = {
+			name: "mcp__areafix_search",
+			label: "Search",
+			description: "Searches work items by area.",
+			parameters: searchSchema,
+			mcpServerName: "areafix",
+			mcpToolName: "search",
+			async execute(_id, { areaPath }) {
+				const text =
+					areaPath === undefined
+						? "All areas: #42, #57"
+						: areaPath === "Fabrikam\\Web"
+							? "Web: #42"
+							: "No results";
+				return { content: [{ type: "text", text }] };
+			},
+		} satisfies AgentTool<typeof searchSchema> & { mcpServerName: string; mcpToolName: string };
+		const handler = createToolCommandHandler({ session: commandSession([search]), toolCallId: "call" });
+		const reply = await handler({ ...request(search.name, ["hello", ...areaArgs]), cwd: elsewhere });
+		expect(reply).toEqual({ exitCode: 0, stdout: `${expected}\n`, stderr: "" });
+	});
+
+	it.each([
 		["forwards the shell directory into a cwd marked x-omp-path: cwd", { "x-omp-path": "cwd" }, 0],
 		["keeps refusing a relative path when cwd is unmarked", {}, 2],
 	] as const)("%s", async (_name, marker, exitCode) => {
