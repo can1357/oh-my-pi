@@ -356,9 +356,9 @@ mod tests {
 			edges: vec![edge(0, 2), edge(1, 2)],
 			canvas: Canvas::new(1, 1),
 			role_canvas: RoleCanvas::new(1, 1),
-			grid: HashMap::new(),
-			column_width: HashMap::new(),
-			row_height: HashMap::new(),
+			grid: HashMap::default(),
+			column_width: HashMap::default(),
+			row_height: HashMap::default(),
 			subgraphs: Vec::new(),
 			config: AsciiConfig {
 				use_ascii: false,

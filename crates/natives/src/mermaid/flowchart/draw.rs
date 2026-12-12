@@ -7,10 +7,13 @@ use super::{
 	routing::determine_direction,
 	shapes::{LabelArea, ShapeDimensions, corners::corners, shape_attachment_point},
 };
-use crate::mermaid::{
-	ansi::CharRole,
-	canvas::{Canvas, Cell, CellSurface, DrawingCoord, Layer, RoleCanvas, to_cells},
-	text::{LABEL_SPACE, display_width, grapheme_width, split_lines},
+use crate::{
+	mermaid::{
+		ansi::CharRole,
+		canvas::{Canvas, Cell, CellSurface, DrawingCoord, Layer, RoleCanvas, to_cells},
+		text::{LABEL_SPACE, display_width, grapheme_width, split_lines},
+	},
+	utils::Fx,
 };
 
 /// Draw a node in the dimensions allocated to its grid cell.
@@ -469,7 +472,7 @@ fn shift_stem(
 /// Cells a port in the center column (or row) `at` can move toward `dir`
 /// before it reaches the box corner on that side, or up to the corner's line
 /// with `in_line`.
-fn room(sizes: &HashMap<i32, i32>, at: i32, dir: i32, in_line: bool) -> i32 {
+fn room(sizes: &HashMap<i32, i32, Fx>, at: i32, dir: i32, in_line: bool) -> i32 {
 	let size = |i| sizes.get(&i).copied().unwrap_or(0);
 	let (border, center) = (size(at - 1), size(at));
 	// Offsets from the border column's start: a node box is drawn from the
@@ -487,6 +490,12 @@ fn draw_path(
 	style: EdgeStyle,
 ) -> (Layer, Vec<Vec<DrawingCoord>>, Vec<Dir>) {
 	let mut canvas = Layer::over(&graph.canvas);
+	canvas.reserve(
+		drawing_path
+			.array_windows()
+			.map(|&[a, b]| (a.x.abs_diff(b.x) as usize + a.y.abs_diff(b.y) as usize).saturating_sub(1))
+			.sum(),
+	);
 	let mut lines = Vec::new();
 	let mut directions = Vec::new();
 	let Some(&first) = path.first() else {
@@ -1129,7 +1138,7 @@ fn fill_roles_from_canvas(
 
 fn fill_roles_from_layers(roles: &mut RoleCanvas, layers: &[Layer], role: CharRole) {
 	for layer in layers {
-		for (x, y, cell) in layer.cells() {
+		for (x, y, cell) in layer.unordered_cells() {
 			if !cell.is_space() {
 				roles.set_role(x, y, role);
 			}
@@ -1551,9 +1560,9 @@ mod tests {
 			edges:        Vec::new(),
 			canvas:       Canvas::new(5, 5),
 			role_canvas:  RoleCanvas::new(5, 5),
-			grid:         HashMap::new(),
-			column_width: HashMap::new(),
-			row_height:   HashMap::new(),
+			grid:         HashMap::default(),
+			column_width: HashMap::default(),
+			row_height:   HashMap::default(),
 			subgraphs:    Vec::new(),
 			config:       AsciiConfig {
 				use_ascii,

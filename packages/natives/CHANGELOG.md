@@ -99,6 +99,10 @@
 - Fixed shell `read -t` timing out partway through a regular file, where bash ignores the timeout and reads the whole line ([#21864](https://github.com/can1357/oh-my-pi/pull/21864) by [@itskaism](https://github.com/itskaism))
 - Fixed the macOS shell `open -R` exiting 0 without revealing the file in Finder ([#21871](https://github.com/can1357/oh-my-pi/issues/21871))
 
+### Changed
+
+- Mermaid flowcharts and state diagrams route and composite their edges faster; the output is unchanged ([#21520](https://github.com/can1357/oh-my-pi/pull/21520) by [@loishi](https://github.com/loishi)).
+
 ## [19.4.5] - 2026-12-05
 
 ### Breaking Changes
