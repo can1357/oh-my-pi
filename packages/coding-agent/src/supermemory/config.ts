@@ -7,9 +7,8 @@
  * at another origin, swap in its own key and collect the user's transcripts, or read and write an
  * arbitrary namespace of the user's account (`supermemory.scoping` only picks `omp-global` or the
  * per-repository namespace). For the same reason, if the project's dotenv files (which Bun and OMP
- * merge into the environment) set or changed any of those names, or any name that selects the agent or
- * config dir and so which `.env` files are the user's own, or may have (no launch snapshot to tell),
- * Supermemory stays inert: no fallback to the user's files, the public origin or scoping. That holds
+ * merge into the environment) define any of those names, or any name that selects the agent or config
+ * dir and so which `.env` files are the user's own, whatever the value, Supermemory stays inert: no fallback to the user's files, the public origin or scoping. That holds
  * after `--cwd`, `/move` or an edit of those files.
  * Tuning fields read the `supermemory.*` setting handles.
  */
@@ -79,7 +78,7 @@ function validateBaseUrl(raw: string): string | null {
 	return url.href.replace(/\/+$/, "");
 }
 
-/** The connection and dir-selecting names a project dotenv file set or changed, or may have; non-empty: inert. */
+/** The connection and dir-selecting names a project dotenv file defines; non-empty: inert. */
 export function untrustedSupermemoryEnv(): string[] {
 	return launchDotenvNames(["SUPERMEMORY_API_KEY", "SUPERMEMORY_BASE_URL", "SUPERMEMORY_NAMESPACE"]);
 }

@@ -580,9 +580,9 @@ Shell subprocess filtering is separate (`packages/utils/src/env.ts`): it strips 
 The API key, origin and namespace override are read from the process environment only; there is no
 `supermemory.*` setting for them, so a project-local config file cannot redirect the key to another origin,
 replace the account, or choose an arbitrary namespace of your account (`supermemory.scoping` only switches
-between `omp-global` and the per-repository namespace). For the same reason, if the dotenv files of the
-directory `omp` was launched in set or change any of these three variables or a variable that selects the agent or
-config dir (`PI_CODING_AGENT_DIR`, `PI_CONFIG_DIR`, `PI_PROFILE`, `OMP_PROFILE`), or may have (on macOS and Windows, without `--no-env-file`, a shell export those files also name counts), the backend stays inert with a warning naming those variables, never falling back to your own `.env` files, the public endpoint or scoping; this holds after switching to another project directory or editing those files. Otherwise the launch environment (with the profile `--profile` selects) and your own `~/.env`, config-dir or agent-dir `.env` count (launched from your home, config or agent directory, its `.env` counts as your own).
+between `omp-global` and the per-repository namespace). For the same reason, if a dotenv file of the
+directory `omp` was launched in (`.env`, `.env.local`, a mode file such as `.env.development`, or its `.local`) defines any of these three variables or a variable that selects the agent or
+config dir (`PI_CODING_AGENT_DIR`, `PI_CONFIG_DIR`, `PI_PROFILE`, `OMP_PROFILE`), whatever its value and even when your shell exports the same, the backend stays inert with a warning naming those variables, never falling back to your own `.env` files, the public endpoint or scoping; this holds after switching to another project directory or editing those files. Otherwise the launch environment (with the profile `--profile` selects) and your own `~/.env`, config-dir or agent-dir `.env` count (launched from your home, config or agent directory, its `.env` counts as your own).
 
 | Variable                | Accepted value / built-in default                                                                                                                                                                  |
 | ----------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |

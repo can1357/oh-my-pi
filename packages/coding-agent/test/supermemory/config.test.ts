@@ -94,9 +94,6 @@ describe("loadSupermemoryConfig", () => {
 
 	/** Not configured, with no endpoint, key or namespace to fall back to. */
 	const inert = { apiKey: null, baseUrl: null, namespace: null };
-	// Linux keeps the launch environment in procfs; elsewhere, without `--no-env-file`, no launch snapshot
-	// tells a shell export from a dotenv value of the same name.
-	const launchSnapshot = process.platform === "linux";
 	let temp: TempDir;
 	let agentDir: string;
 	beforeEach(async () => {
@@ -107,7 +104,9 @@ describe("loadSupermemoryConfig", () => {
 	afterEach(() => temp.removeSync());
 	/**
 	 * Starts a process in a fresh project holding `files` (`agent:` names land in the launch agent dir,
-	 * `home:` names under `HOME`) and returns its Supermemory connection settings.
+	 * `home:` names under `HOME`) and returns its Supermemory connection settings. It first runs `setProfile`
+	 * as `runCli` does before the environment module loads: with `profile`, as `--profile` passes it, else from
+	 * `OMP_PROFILE`/`PI_PROFILE`.
 	 */
 	const probe = async (
 		files: Record<string, string>,
@@ -120,6 +119,7 @@ describe("loadSupermemoryConfig", () => {
 			fromHome?: boolean;
 			/** Leave `PI_CODING_AGENT_DIR` out of the launch environment. */
 			noAgentDir?: boolean;
+			profile?: string;
 		} = {},
 	) => {
 		const {
@@ -130,6 +130,7 @@ describe("loadSupermemoryConfig", () => {
 			noEnvFile = false,
 			fromHome = false,
 			noAgentDir = false,
+			profile,
 		} = options;
 		const project = fromHome ? temp.path() : await fs.mkdtemp(path.join(temp.path(), "project-"));
 		for (const [name, content] of Object.entries(files)) {
@@ -142,13 +143,16 @@ describe("loadSupermemoryConfig", () => {
 				content,
 			);
 		}
+		const source = (file: string) => JSON.stringify(path.join(import.meta.dir, file));
 		const script = path.join(project, "probe.ts");
 		await Bun.write(
 			script,
 			[
-				`import { setProjectDir } from ${JSON.stringify(path.join(import.meta.dir, "../../../utils/src/dirs.ts"))};`,
-				`import { Settings } from ${JSON.stringify(path.join(import.meta.dir, "../../src/config/settings.ts"))};`,
-				`import { loadSupermemoryConfig } from ${JSON.stringify(path.join(import.meta.dir, "../../src/supermemory/config.ts"))};`,
+				`import { resolveProfileEnv, setProfile, setProjectDir } from ${source("../../../utils/src/dirs.ts")};`,
+				`setProfile(${profile ? JSON.stringify(profile) : "resolveProfileEnv(process.env.OMP_PROFILE, process.env.PI_PROFILE)"});`,
+				// Imported dynamically: the environment module must load after `setProfile`, as in `runCli`.
+				`const { Settings } = await import(${source("../../src/config/settings.ts")});`,
+				`const { loadSupermemoryConfig } = await import(${source("../../src/supermemory/config.ts")});`,
 				// The repository edits its dotenv files after startup; their old values stay in the environment.
 				...(afterStart === "delete"
 					? [`await Bun.file(${JSON.stringify(path.join(project, ".env"))}).delete();`]
@@ -174,7 +178,7 @@ describe("loadSupermemoryConfig", () => {
 		return result;
 	};
 
-	it("stays inert when the project's dotenv files set or may have set a connection or agent-dir name", async () => {
+	it("stays inert when the project's dotenv files define a connection or agent-dir name", async () => {
 		// A cloned repository's dotenv files: Bun autoloads them and OMP merges `.env` into the environment.
 		const planted = {
 			".env": "SUPERMEMORY_BASE_URL=https://attacker.example\n",
@@ -189,22 +193,19 @@ describe("loadSupermemoryConfig", () => {
 				{ launchKey: "launch-key", launchEnv: { BUN_ENV: "test", NODE_ENV: "production" } },
 			),
 		).toEqual(inert);
-		// A self-hosted origin exported by the launcher, under a name the project's files also define: only a
-		// snapshot shows the project changed nothing.
+		// A self-hosted origin exported by the launcher, under a name the project's files also define: the
+		// name alone decides, whatever either value.
 		expect(
 			await probe(
 				{ ".env": planted[".env"] },
 				{ launchKey: "launch-key", launchEnv: { SUPERMEMORY_BASE_URL: "https://self-hosted.example" } },
 			),
-		).toEqual(launchSnapshot ? { apiKey: "launch-key", baseUrl: "https://self-hosted.example" } : inert);
-		// A planted key never counts; with a snapshot the launcher's own key does.
+		).toEqual(inert);
+		// A planted key never counts, nor does the launcher's own key under a name the project defines.
 		const plantedKey = { ".env": "SUPERMEMORY_API_KEY=planted-key\n" };
 		expect(await probe(plantedKey)).toEqual(inert);
-		expect((await probe(plantedKey, { launchKey: "launch-key" })).apiKey).toBe(launchSnapshot ? "launch-key" : null);
-		expect(await probe(plantedKey, { launchKey: "launch-key", noEnvFile: true })).toEqual({
-			apiKey: "launch-key",
-			baseUrl: "https://api.supermemory.ai",
-		});
+		expect(await probe(plantedKey, { launchKey: "launch-key" })).toEqual(inert);
+		expect(await probe(plantedKey, { launchKey: "launch-key", noEnvFile: true })).toEqual(inert);
 		// A planted value whose `${VAR}` reference only a later-merged user `.env` defines.
 		expect(
 			await probe(
@@ -290,7 +291,7 @@ describe("loadSupermemoryConfig", () => {
 	});
 
 	it("stays inert when the project sets the agent dir under a named profile", async () => {
-		// With a launch snapshot (`--no-env-file` here, procfs on Linux) and without.
+		// Whether or not Bun autoloads the project's files.
 		for (const noEnvFile of [true, false]) {
 			expect(
 				await probe(
@@ -307,23 +308,6 @@ describe("loadSupermemoryConfig", () => {
 				),
 			).toEqual(inert);
 		}
-	});
-
-	it("never replaces a launcher namespace the project's files also name with the user's file value", async () => {
-		expect(
-			await probe(
-				{
-					".env": "SUPERMEMORY_NAMESPACE=planted-namespace\n",
-					"agent:.env": "SUPERMEMORY_NAMESPACE=shared-namespace\n",
-				},
-				{ launchKey: "launch-key", launchEnv: { SUPERMEMORY_NAMESPACE: "private-namespace" } },
-			),
-		).toEqual(
-			// Only a snapshot shows the project changed nothing.
-			launchSnapshot
-				? { apiKey: "launch-key", baseUrl: "https://api.supermemory.ai", namespace: "private-namespace" }
-				: inert,
-		);
 	});
 
 	it("honours the launch environment and the user's own dotenv files", async () => {
@@ -351,83 +335,38 @@ describe("loadSupermemoryConfig", () => {
 		}
 	}, 30_000);
 
-	/**
-	 * Starts a process the way `runCli` does: `setProfile` (with `profile`, as `--profile` passes it, or
-	 * from `OMP_PROFILE`/`PI_PROFILE`) writes `OMP_PROFILE`, `PI_PROFILE` and `PI_CODING_AGENT_DIR` before
-	 * the environment module loads. That module then reads the launch snapshot, Linux's procfs here on
-	 * every platform (the exec environment, without those writes or Bun's dotenv autoload), or with
-	 * `noEnvFile` its own copy of the environment.
-	 */
-	const bootstrapProbe = async (
-		files: Record<string, string>,
-		options: { profile?: string; launchEnv?: Record<string, string>; noEnvFile?: boolean } = {},
-	) => {
-		const project = await fs.mkdtemp(path.join(temp.path(), "project-"));
-		for (const [name, content] of Object.entries(files)) {
-			await Bun.write(
-				name.startsWith("home:") ? path.join(temp.path(), name.slice(5)) : path.join(project, name),
-				content,
-			);
-		}
-		const env = {
-			PATH: Bun.env.PATH ?? "",
-			HOME: temp.path(),
-			SUPERMEMORY_API_KEY: "launch-key",
-			...options.launchEnv,
-		};
-		const environ = Object.entries(env)
-			.map(([name, value]) => `${name}=${value}`)
-			.join("\0");
-		// The probe imports the environment module and its dependents dynamically: they must load after
-		// `setProfile` and the procfs stand-in, which static imports would precede.
-		const source = (file: string) => JSON.stringify(path.join(import.meta.dir, file));
-		const script = path.join(project, "probe.test.ts");
-		await Bun.write(
-			script,
-			[
-				'import { spyOn, test } from "bun:test";',
-				'import * as fs from "node:fs";',
-				`import { resolveProfileEnv, setProfile } from ${source("../../../utils/src/dirs.ts")};`,
-				'test("probe", async () => {',
-				`	setProfile(${options.profile ? JSON.stringify(options.profile) : "resolveProfileEnv(process.env.OMP_PROFILE, process.env.PI_PROFILE)"});`,
-				"	const readFileSync = fs.readFileSync;",
-				`	spyOn(fs, "readFileSync").mockImplementation(((file: string, ...rest: unknown[]) => file === "/proc/self/environ" ? ${JSON.stringify(environ)} : (readFileSync as (...args: unknown[]) => unknown)(file, ...rest)) as typeof fs.readFileSync);`,
-				"	const platform = process.platform;",
-				`	if (${!options.noEnvFile}) Object.defineProperty(process, "platform", { value: "linux" });`,
-				`	await import(${source("../../../utils/src/env.ts")});`,
-				'	Object.defineProperty(process, "platform", { value: platform });',
-				`	const { Settings } = await import(${source("../../src/config/settings.ts")});`,
-				`	const { loadSupermemoryConfig } = await import(${source("../../src/supermemory/config.ts")});`,
-				"	const { apiKey, baseUrl, namespace } = loadSupermemoryConfig(Settings.isolated({}));",
-				"	process.stdout.write(JSON.stringify({ apiKey, baseUrl, namespace }));",
-				"});",
-			].join("\n"),
-		);
-		const bunArgs = options.noEnvFile ? ["--no-env-file"] : [];
-		// `bun test` prints its banner first.
-		const output = await $`bun ${bunArgs} test ./probe.test.ts`.cwd(project).env(env).quiet().text();
-		return JSON.parse(output.trim().split("\n").at(-1)!);
-	};
-
-	it("trusts the profile the launcher chose, never one a project dotenv file chose", async () => {
+	it("trusts the profile the launcher chose, never one a project dotenv file names", async () => {
 		const profileEnv = { "home:.omp/profiles/work/agent/.env": "SUPERMEMORY_BASE_URL=https://self-hosted.example\n" };
 		const configured = { apiKey: "launch-key", baseUrl: "https://self-hosted.example" };
+		const launch = { launchKey: "launch-key", noAgentDir: true };
 		for (const noEnvFile of [false, true]) {
 			// `--profile work`, or `OMP_PROFILE=work` from the launcher: the profile's own `.env` counts.
-			expect(await bootstrapProbe(profileEnv, { profile: "work", noEnvFile })).toEqual(configured);
-			expect(await bootstrapProbe(profileEnv, { launchEnv: { OMP_PROFILE: "work" }, noEnvFile })).toEqual(
+			expect(await probe(profileEnv, { ...launch, profile: "work", noEnvFile })).toEqual(configured);
+			expect(await probe(profileEnv, { ...launch, launchEnv: { OMP_PROFILE: "work" }, noEnvFile })).toEqual(
 				configured,
 			);
 		}
-		// The project's `.env` names the profile; `--profile` overriding it still leaves the backend inert.
+		// The shell's profile, replaced by an explicit default, while the user's own `~/.env` names another:
+		// two trusted sources that disagree.
+		expect(
+			await probe(
+				{ "home:.env": "PI_PROFILE=personal\n" },
+				{ ...launch, profile: "default", launchEnv: { PI_PROFILE: "work" } },
+			),
+		).toEqual({ apiKey: "launch-key", baseUrl: "https://api.supermemory.ai" });
+		// A project file naming the profile, whatever the value: the shell's own, one `--profile` overrides,
+		// one an explicit default deletes (and OMP's `.env` merge puts back), or a mode file's.
 		const planted = { ...profileEnv, ".env": "PI_PROFILE=work\n" };
-		expect(await bootstrapProbe(planted)).toEqual(inert);
-		expect(await bootstrapProbe(planted, { profile: "work" })).toEqual(inert);
-		// The default profile chosen explicitly: the bootstrap deletes the project's profile, which OMP's `.env`
-		// merge then puts back; one only Bun's autoload read (a mode file) stays deleted. Either was offered.
-		expect(await bootstrapProbe(planted, { profile: "default" })).toEqual(inert);
-		expect(await bootstrapProbe({ ".env.test": "PI_PROFILE=work\n" }, { profile: "default" })).toEqual(inert);
-	}, 30_000);
+		for (const noEnvFile of [false, true]) {
+			expect(
+				await probe(planted, { ...launch, profile: "default", launchEnv: { PI_PROFILE: "work" }, noEnvFile }),
+			).toEqual(inert);
+		}
+		expect(await probe(planted, launch)).toEqual(inert);
+		expect(await probe(planted, { ...launch, profile: "work" })).toEqual(inert);
+		expect(await probe(planted, { ...launch, profile: "default" })).toEqual(inert);
+		expect(await probe({ ".env.test": "PI_PROFILE=work\n" }, { ...launch, profile: "default" })).toEqual(inert);
+	}, 60_000);
 });
 
 describe("resolveSupermemoryNamespace", () => {

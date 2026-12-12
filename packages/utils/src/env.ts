@@ -1,14 +1,7 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { parseEnv } from "node:util";
-import {
-	getAgentDir,
-	getBootstrapEnvWrites,
-	getConfigRootDir,
-	getProjectDir,
-	refreshDirsFromEnv,
-	resolveEquivalentPath,
-} from "./dirs";
+import { getAgentDir, getConfigRootDir, getProjectDir, refreshDirsFromEnv, resolveEquivalentPath } from "./dirs";
 import { homeDir, launchProjectDir } from "./dotenv-pin";
 import { isBunTestRuntime } from "./test-runtime";
 
@@ -137,20 +130,7 @@ function readLaunchEnv(): ReadonlyMap<string, string> | undefined {
 		const value = Bun.env[key];
 		if (value !== undefined) values.set(key, value);
 	}
-	// This copy is read after the CLI bootstrap's `setProfile`: undo its writes, so it holds the exec
-	// environment, as procfs does.
-	for (const [key, { before, after }] of getBootstrapEnvWrites()) {
-		if (values.get(key) !== after) continue;
-		if (before === undefined) values.delete(key);
-		else values.set(key, before);
-	}
 	return values;
-}
-
-/** The value `key` held before the CLI bootstrap's `setProfile` replaced it with `value` (which may be a deletion); otherwise `value`. */
-function beforeBootstrap(key: string, value: string | undefined): string | undefined {
-	const write = getBootstrapEnvWrites().get(key);
-	return write && write.after === value ? write.before : value;
 }
 
 const launchEnvValues = readLaunchEnv();
@@ -327,7 +307,7 @@ for (const key of Object.keys(Bun.env)) {
  * inherits them. Read through {@link $otelEnv}; {@link withOmpOtelEnv} exposes
  * them to the OpenTelemetry SDK for the synchronous span of its construction.
  *
- * Keys are folded with {@link foldEnvName}.
+ * Keys are folded with {@link foldOtelEnvName}.
  */
 const ompOtelEnvFileValues = new Map<string, string>();
 
@@ -337,7 +317,7 @@ const ompOtelEnvFileValues = new Map<string, string>();
  * name; match and key them folded there, exactly on POSIX (names are
  * case-sensitive).
  */
-function foldEnvName(name: string, platform: NodeJS.Platform = process.platform): string {
+function foldOtelEnvName(name: string, platform: NodeJS.Platform): string {
 	return platform === "win32" ? name.toUpperCase() : name;
 }
 
@@ -357,7 +337,7 @@ export function claimOmpOtelEnvFileEntry(
 	value: string,
 	platform: NodeJS.Platform = process.platform,
 ): boolean {
-	const key = foldEnvName(name, platform);
+	const key = foldOtelEnvName(name, platform);
 	if (!key.startsWith("OTEL_")) return false;
 	if (!Bun.env[name] && !ompOtelEnvFileValues.get(key)) ompOtelEnvFileValues.set(key, value);
 	return true;
@@ -371,7 +351,7 @@ export function claimOmpOtelEnvFileEntry(
 export function $otelEnv(name: string): string | undefined {
 	const live = Bun.env[name];
 	if (live) return live;
-	return ompOtelEnvFileValues.get(foldEnvName(name)) ?? live;
+	return ompOtelEnvFileValues.get(foldOtelEnvName(name, process.platform)) ?? live;
 }
 
 /**
@@ -400,17 +380,6 @@ export function withOmpOtelEnv<T>(fn: () => T): T {
 	}
 }
 
-/** The names `dirs` reads to choose the agent and config dirs, and so which `.env` files are the user's own. */
-const DIR_SELECTING_ENV_NAMES = ["PI_CODING_AGENT_DIR", "PI_CONFIG_DIR", "PI_PROFILE", "OMP_PROFILE"] as const;
-
-// The values that selected the agent and config dirs above (so `agentEnv` and `piEnv`): the merge below can
-// add more (a profile named in the user's own agent `.env`), which relocated nothing. Taken as they reached
-// the CLI bootstrap: one its `setProfile` replaced or deleted was still offered, by the launcher or a project.
-const dirSelectingEnv = DIR_SELECTING_ENV_NAMES.flatMap(name => {
-	const value = beforeBootstrap(name, Bun.env[name]);
-	return value === undefined ? [] : [[name, value] as const];
-});
-
 for (const file of [projectEnv, agentEnv, piEnv, homeEnv]) {
 	for (const key in file) {
 		if (isMacosMallocStackLoggingEnvName(key)) continue;
@@ -422,75 +391,54 @@ for (const file of [projectEnv, agentEnv, piEnv, homeEnv]) {
 	}
 }
 
-// Names whose startup value came, or may have come, from a dotenv file of the launch project (OMP's merge
-// above) or of the process cwd (Bun's autoload). Captured now: those values stay in `Bun.env` after the
-// project directory changes or the files are edited, and a filter that re-reads the files misses them.
+/** The names `dirs` reads to choose the agent and config dirs, and so which `.env` files are the user's own. */
+const DIR_SELECTING_ENV_NAMES = ["PI_CODING_AGENT_DIR", "PI_CONFIG_DIR", "PI_PROFILE", "OMP_PROFILE"] as const;
+
+// Names a dotenv file of the launch project or the process cwd defines, among the files Bun's autoload or
+// OMP's merge can read. Decided by name alone: values cannot tell a project's value from a launcher's (a
+// shell export and a dotenv entry may agree, and the CLI bootstrap's `setProfile` rewrites the profile
+// names before this module loads). Captured at startup: the values stay in `Bun.env` after the project
+// directory changes or the files are edited.
 const launchDotenvNameSet: ReadonlySet<string> = (() => {
-	const names = new Set<string>();
 	// `homeDir` is `os.homedir()`, which Bun reads from the exec environment or the account database, never
-	// from a dotenv file: a project cannot make its own directory the user's home.
+	// from a dotenv file: a project cannot make its own directory the user's home, whose `.env` is theirs.
 	const home = resolveEquivalentPath(homeDir);
 	const launchDirs = [...new Set([launchProjectDir, process.cwd()].map(dir => resolveEquivalentPath(dir)))].filter(
 		dir => dir !== home,
 	);
-	// Whether a name's startup value may have come from `dir`'s dotenv files. With a launch snapshot, any
-	// value the launcher did not hold did, without reconstructing which files the runtime read (Bun picks
-	// the mode from `BUN_ENV` as well as `NODE_ENV`). Without one, the filter decides by value, which
-	// `${VAR}` expansion against a later-merged `.env` or a mode file it does not read can defeat: every
-	// name the files define is refused, at the cost of a shell export the project's files also name.
-	// Values are judged as they reached the CLI bootstrap (see {@link beforeBootstrap}): its own `setProfile`
-	// writes relay the launcher's `--profile` or environment, or a project value, never a new source.
-	const dotenvSourced = (dir: string): ((key: string, value?: string) => boolean) => {
-		if (launchEnvValues)
-			return (key, value = beforeBootstrap(key, Bun.env[key])) => launchEnvValues.get(key) !== value;
-		const named = new Set<string>();
-		// The files Bun's autoload and OMP's merge can read: `.env`, `.env.local` and each mode's pair
-		// (a `.env.example` documenting names is not loaded, so its names stay usable).
-		const modes = new Set(["development", "production", "test", Bun.env.NODE_ENV]);
-		const files = [".env", ".env.local"];
-		for (const mode of modes) if (mode) files.push(`.env.${mode}`, `.env.${mode}.local`);
-		for (const file of files) for (const key in parseEnvFile(path.join(dir, file))) named.add(foldEnvName(key));
-		const filtered = filterChildShellEnvInternal(Bun.env, dir);
-		return (key, value = beforeBootstrap(key, Bun.env[key])) =>
-			named.has(foldEnvName(key)) || beforeBootstrap(key, filtered[key]) !== value;
-	};
-	const launch = launchDirs.map(dir => ({ dir, plantedIn: dotenvSourced(dir) }));
-	// A dir-selecting value a project file supplied chose the agent and config dirs, and so their `.env`
-	// files, even when `~/.env` names the same value: that file is merged only after the dirs are chosen.
-	// A checkout must not designate its own trusted root.
-	for (const { plantedIn } of launch) {
-		for (const [key, value] of dirSelectingEnv) {
-			if (plantedIn(key, value)) names.add(foldEnvName(key));
-		}
+	// `.env`, `.env.local` and each mode's pair (Bun picks the mode from `BUN_ENV` or `NODE_ENV`); a
+	// `.env.example` documenting names is never loaded.
+	const files = [".env", ".env.local"];
+	for (const mode of new Set(["development", "production", "test", Bun.env.NODE_ENV, Bun.env.BUN_ENV])) {
+		if (mode) files.push(`.env.${mode}`, `.env.${mode}.local`);
 	}
-	const userDirs = new Set([
-		home,
-		...(names.size > 0 ? [] : [getConfigRootDir(), getAgentDir()].map(dir => resolveEquivalentPath(dir))),
-	]);
-	for (const { dir, plantedIn } of launch) {
-		// Launched from the home (or a trusted agent/config) dir: its `.env` is the user's own.
-		if (userDirs.has(dir)) continue;
-		for (const key in Bun.env) {
-			const value = Bun.env[key];
-			// The value of the user's own `.env` is theirs, whichever file also supplied it.
-			if (value === undefined || value === (agentEnv[key] || piEnv[key] || homeEnv[key])) continue;
-			if (plantedIn(key)) names.add(foldEnvName(key));
-		}
-	}
-	return names;
+	const defined = launchDirs.map(dir => ({
+		dir,
+		names: new Set(
+			files
+				.flatMap(file => Object.keys(parseEnvFile(path.join(dir, file))))
+				.map(name => foldOtelEnvName(name, process.platform)),
+		),
+	}));
+	// Launched from the user's agent or config dir: its `.env` is theirs, unless a launch dir's files name a
+	// dir selector, so a checkout cannot designate itself the trusted root.
+	const selects = defined.some(({ names }) =>
+		DIR_SELECTING_ENV_NAMES.some(name => names.has(foldOtelEnvName(name, process.platform))),
+	);
+	const userDirs = new Set(selects ? [] : [getConfigRootDir(), getAgentDir()].map(dir => resolveEquivalentPath(dir)));
+	return new Set(defined.flatMap(({ dir, names }) => (userDirs.has(dir) ? [] : [...names])));
 })();
 
 /**
- * The names among `names`, plus any of {@link DIR_SELECTING_ENV_NAMES}, whose startup value came, or
- * without a launch snapshot may have come, from a project dotenv file (the launch project's or the
- * process cwd's). Unlike `filterChildShellEnv`, this still holds after the project directory changes
- * (`--cwd`, `/move`) or the files are edited. For settings a cloned repository must not control: a
- * non-empty result means neither those values nor the user's own `.env` files (the dir-selecting names
- * choose which those are) can be trusted.
+ * The names among `names`, plus any of {@link DIR_SELECTING_ENV_NAMES}, that a dotenv file of the launch
+ * project or the process cwd defined at startup. Unlike `filterChildShellEnv`, this still holds after the
+ * project directory changes (`--cwd`, `/move`) or the files are edited. For settings a cloned repository
+ * must not control: a non-empty result means neither those values nor the user's own `.env` files (the
+ * dir-selecting names choose which those are) can be trusted.
  */
 export function launchDotenvNames(names: readonly string[]): string[] {
 	return [...new Set([...names, ...DIR_SELECTING_ENV_NAMES])].filter(name =>
-		launchDotenvNameSet.has(foldEnvName(name)),
+		launchDotenvNameSet.has(foldOtelEnvName(name, process.platform)),
 	);
 }
 
