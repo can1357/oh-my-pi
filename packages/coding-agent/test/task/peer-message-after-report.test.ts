@@ -8,6 +8,7 @@ import { afterEach, beforeEach, expect, it, setDefaultTimeout, vi } from "bun:te
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import { type } from "@oh-my-pi/omptype";
 import type { Context } from "@oh-my-pi/pi-ai";
 import { unregisterCustomApis } from "@oh-my-pi/pi-ai/api-registry";
 import { createMockModel, type MockResponse, registerMockApi } from "@oh-my-pi/pi-ai/providers/mock";
@@ -15,6 +16,7 @@ import { closeModelCache } from "@oh-my-pi/pi-catalog/model-cache";
 import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async/job-manager";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import type { ExtensionFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
 import type { Skill } from "@oh-my-pi/pi-coding-agent/extensibility/skills";
 import { IrcBus } from "@oh-my-pi/pi-coding-agent/irc/bus";
 import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
@@ -124,6 +126,7 @@ async function startRun(options: {
 	deferIrcWakeRelease?: (release: () => void) => void;
 	structured?: boolean;
 	skills?: Skill[];
+	extension?: ExtensionFactory;
 }) {
 	const cwd = path.join(root, "home", "work");
 	const artifactsDir = path.join(root, "artifacts");
@@ -178,6 +181,9 @@ async function startRun(options: {
 		enableIrc: true,
 		deferIrcWakeRelease: options.deferIrcWakeRelease,
 		skills: options.skills,
+		preloadedPreparedExtensions: options.extension
+			? [{ path: "<inline-0>", resolvedPath: "<inline-0>", factory: options.extension, error: null }]
+			: undefined,
 	});
 	return {
 		run,
@@ -522,12 +528,29 @@ it("keeps the committed skill listing on the first request after a warm IRC wake
 			source: "test",
 		};
 	});
-	const child = await startRun({ skills });
+	const child = await startRun({
+		skills,
+		extension: pi => {
+			pi.on("before_agent_start", () => {
+				pi.registerTool({
+					name: "late_tool",
+					loadMode: "essential",
+					label: "late_tool",
+					description: "Tool registered at the first turn and on revival",
+					parameters: type({}),
+					async execute() {
+						return { content: [{ type: "text", text: "late_tool ok" }] };
+					},
+				});
+			});
+		},
+	});
 	expect(await child.output()).toBe(REPORT);
 	await settle();
 	const requestPrompt = (index: number) => child.mock.calls[index]!.context.systemPrompt!.join("\n");
 	expect(requestPrompt(0)).toContain("- hidden-on-refresh:");
 	expect(requestPrompt(0)).toContain("- hidden-later:");
+	expect(child.mock.calls[0]!.context.tools?.map(tool => tool.name)).toContain("late_tool");
 
 	const session = localSession(AgentRegistry.global().get(AGENT_ID)!.session!);
 	await session.setSkillHidden("hidden-on-refresh", true);
@@ -540,12 +563,16 @@ it("keeps the committed skill listing on the first request after a warm IRC wake
 
 	// This hide has not been rendered yet; reviving alone must not rewrite the listing.
 	await session.setSkillHidden("hidden-later", true);
-	await AgentLifecycleManager.global().park(AGENT_ID);
-	const warmCall = child.mock.calls.length;
-	expect((await send(PARENT_ID, WAKE_BODY)).outcome).toBe("revived");
-	await settle();
-	expect(requestPrompt(warmCall)).not.toContain("- hidden-on-refresh:");
-	expect(requestPrompt(warmCall)).toContain("- hidden-later:");
+	// A second park also checks that the replay rebuild committed the same listing it rendered.
+	for (let wake = 0; wake < 2; wake++) {
+		await AgentLifecycleManager.global().park(AGENT_ID);
+		const warmCall = child.mock.calls.length;
+		expect((await send(PARENT_ID, WAKE_BODY)).outcome).toBe("revived");
+		await settle();
+		expect(child.mock.calls[warmCall]!.context.tools?.map(tool => tool.name)).toContain("late_tool");
+		expect(requestPrompt(warmCall)).not.toContain("- hidden-on-refresh:");
+		expect(requestPrompt(warmCall)).toContain("- hidden-later:");
+	}
 
 	const revived = localSession(AgentRegistry.global().get(AGENT_ID)!.session!);
 	await revived.refreshBaseSystemPrompt();
