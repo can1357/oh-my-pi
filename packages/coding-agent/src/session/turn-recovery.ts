@@ -435,9 +435,18 @@ type UsageLimitOutcome = {
 	reportResetAtMs: number | undefined;
 };
 
-/** Request-time provider for the main Agent; not serialized into session history. */
-export const kUsageLimitRequestProvider = Symbol("usage-limit-request-provider");
-type IssuedProviderAssistantMessage = AssistantMessage & { [kUsageLimitRequestProvider]?: string };
+/**
+ * The model, effort and fallback routing the session had selected when the
+ * main Agent sent a reply's request.
+ */
+export interface IssuedRequest {
+	readonly model: Model;
+	readonly thinkingLevel: ThinkingLevel | undefined;
+	readonly isFallback: boolean;
+}
+/** Tags an assistant message with its {@link IssuedRequest}; not serialized into session history. */
+export const kIssuedRequest = Symbol("issued-request");
+export type IssuedAssistantMessage = AssistantMessage & { [kIssuedRequest]?: IssuedRequest };
 
 /** Owns terminal-stop recovery, automatic retries, and fallback routing. */
 export class TurnRecovery {
@@ -655,6 +664,11 @@ export class TurnRecovery {
 		this.#acceptTerminalEmptyStopForPrompt = accept;
 	}
 
+	/** The {@link IssuedRequest} for a main-loop request that goes out on `model` now. */
+	issuedRequest(model: Model): IssuedRequest {
+		return { model, thinkingLevel: this.#host.thinkingLevel(), isFallback: this.#fallbackRouted };
+	}
+
 	/** Consumes any queued Anthropic fallback credit handle for the retry turn. */
 	consumeActiveFallbackCreditRedemption(targetModel?: Model): AnthropicFallbackCreditHandle | undefined {
 		const active = this.#activeFallbackCreditRedemption;
@@ -712,15 +726,22 @@ export class TurnRecovery {
 		// shake-and-retry. Back-to-back timeouts never reach this point, so the
 		// one-shot bound on an unchanged-request loop is unaffected.
 		this.#requestBodyReadTimeoutRecoveryPromptSequence = undefined;
-		const model = this.#host.model();
+		// A reply still streaming when the model or effort changed was written
+		// under the selection its request went out with, not the current one.
+		const issued = (message as IssuedAssistantMessage)[kIssuedRequest];
+		const current = this.#host.model();
+		// The same model keeps the live object: its metadata, such as a lazily
+		// probed context window, may be newer.
+		const switched = issued !== undefined && !routedModelsAreEqual(issued.model, current);
+		const model = switched ? issued.model : current;
 		if (model) {
-			const level = this.#host.thinkingLevel();
+			const level = issued ? issued.thinkingLevel : this.#host.thinkingLevel();
 			this.#lastServed = {
 				attribution: {
 					selector: formatRetryFallbackSelector(model, level),
 					modelIdentity: formatModelStringWithRouting(model),
 					thinkingLevel: level,
-					isFallback: this.#fallbackRouted,
+					isFallback: issued ? issued.isFallback : this.#fallbackRouted,
 					contextWindow: model.contextWindow,
 				},
 				sessionId: this.#host.sessionManager.getSessionId(),
@@ -730,7 +751,8 @@ export class TurnRecovery {
 		// before a request without ever incrementing `#retryAttempt`, and it still
 		// owns every turn it serves. Gating this on the saga left such a fallback
 		// permanently unproven, hiding it from observers for the whole session.
-		if (this.#activeRetryFallback && !this.#activeRetryFallback.served && model) {
+		// A reply to an earlier model proves nothing about the armed fallback.
+		if (!switched && this.#activeRetryFallback && !this.#activeRetryFallback.served && model) {
 			this.#activeRetryFallback.served = true;
 			await this.#host.emitSessionEvent({
 				type: "retry_fallback_succeeded",
@@ -972,7 +994,7 @@ export class TurnRecovery {
 		if (!activeModel || !AIError.is(id, AIError.Flag.UsageLimit)) return false;
 		if (AIError.isSignedContentRejection(activeModel.api, message)) return false;
 		// Only the request-time provider proves a delayed error belongs to the old pool.
-		const requestProvider = (message as IssuedProviderAssistantMessage)[kUsageLimitRequestProvider];
+		const requestProvider = (message as IssuedAssistantMessage)[kIssuedRequest]?.model.provider;
 		if (requestProvider !== undefined && requestProvider !== activeModel.provider) return false;
 
 		let recorded = this.#usageLimitOutcomes.get(message);
@@ -3000,7 +3022,7 @@ export class TurnRecovery {
 			transportRetriesExhausted ||
 			this.#retryAttempt > maxRetries ||
 			this.#genericAbortStreak > GENERIC_ABORT_MAX_RETRIES;
-		const requestProvider = (message as IssuedProviderAssistantMessage)[kUsageLimitRequestProvider];
+		const requestProvider = (message as IssuedAssistantMessage)[kIssuedRequest]?.model.provider;
 		const oldProviderLimitFor = (model: Model | undefined): boolean =>
 			requestProvider !== undefined &&
 			model !== undefined &&
