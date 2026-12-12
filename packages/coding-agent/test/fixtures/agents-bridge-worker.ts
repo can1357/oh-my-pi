@@ -86,6 +86,10 @@ export interface AgentsProbe {
 	adopt(id: string): Promise<void>;
 	/** Whether the local session of `key` was disposed. */
 	disposed(key: string): Promise<boolean>;
+	/** Hold the dispose of the local session of `id` before it closes its session file, after `closed` went out. */
+	holdDispose(id: string): Promise<void>;
+	/** Let held disposes finish. */
+	releaseDispose(): Promise<void>;
 	/** Whether the worker's lifecycle proxy manages the worker's registry proxy. */
 	manages(): Promise<boolean>;
 	/** Attach a bus receiver for `id` here that records message bodies, refusing `"refuse"`. */
@@ -115,6 +119,7 @@ const peerSeen: { events: string[]; runStates: string[] } = { events: [], runSta
 let threadName = "";
 let gate = Promise.withResolvers<void>();
 let gateOpen = false;
+const disposeGate = Promise.withResolvers<void>();
 
 async function makeSession(id: string, gated: boolean, options: AgentsProbeOpenOptions = {}): Promise<AgentSession> {
 	const model = getBundledModel("anthropic", "claude-sonnet-4-5");
@@ -277,6 +282,15 @@ const probe: AgentsProbe = {
 			ref,
 		);
 	},
+	holdDispose: async id => {
+		const manager = local(id).sessionManager;
+		const close = manager.close.bind(manager);
+		manager.close = async () => {
+			await disposeGate.promise;
+			await close();
+		};
+	},
+	releaseDispose: async () => disposeGate.resolve(),
 	disposed: async key => {
 		const session = byKey.get(key);
 		if (!session) throw new Error(`no session ${key}`);

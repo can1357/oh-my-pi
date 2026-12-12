@@ -19,21 +19,18 @@ import { SessionManager } from "../../src/session/session-manager";
 import { collectIrcPeerRoster } from "../../src/task/executor";
 import { cfgTaskAgentModelOverrides } from "../../src/task/settings";
 import type { AgentDefinition } from "../../src/task/types";
-import type { RemoteAgentSession } from "../../src/thread/remote-agent-session";
 import { rpcSync } from "../../src/thread/rpc";
 import type { ThreadService } from "../../src/thread/services";
 import { agentsThreadService } from "../../src/thread/services/agents";
 import { identityThreadService } from "../../src/thread/services/identity";
-import { SubagentWorker, type SubagentWorkerOptions } from "../../src/thread/subagent-worker";
+import { SubagentWorker } from "../../src/thread/subagent-worker";
 import { WriteTool } from "../../src/tools/write";
 import type { AgentsProbe, AgentsProbeGlobals } from "../fixtures/agents-bridge-worker";
 import { mirrorOf, useAgentGlobals, waitFor } from "../helpers/t-coding-agen-34";
 
 const cleanups = useAgentGlobals();
 
-async function startWorker(
-	onLoadChange?: SubagentWorkerOptions["onLoadChange"],
-): Promise<{ worker: SubagentWorker; probe: AgentsProbe }> {
+async function startWorker(): Promise<{ worker: SubagentWorker; probe: AgentsProbe }> {
 	const probe = Promise.withResolvers<AgentsProbe>();
 	const probeService: ThreadService = {
 		name: "agents-probe",
@@ -43,7 +40,6 @@ async function startWorker(
 		entry: new URL("../fixtures/agents-bridge-worker.ts", import.meta.url),
 		services: [identityThreadService, agentsThreadService, probeService],
 		initTimeoutMs: 60_000,
-		onLoadChange,
 	});
 	cleanups.push(() => worker.terminate("test end"));
 	await worker.ready;
@@ -373,21 +369,20 @@ describe("agent bridging across subagent workers", () => {
 	});
 
 	it("holds the home worker after a disposing session's last hold ends, until its dispose answers", async () => {
-		const opened: { remote?: RemoteAgentSession } = {};
-		const loadsAfterClose: number[] = [];
-		const { worker, probe } = await startWorker(changed => {
-			if (opened.remote?.closed) loadsAfterClose.push(changed.load);
-		});
+		const { worker, probe } = await startWorker();
 		await probe.open("Only", {});
+		await probe.holdDispose("Only");
 		const remote = mirrorOf(liveRef("Only").session);
-		opened.remote = remote;
 		expect(worker.load).toBe(1);
 
-		await remote.dispose();
+		const disposing = remote.dispose();
+		// `closed` goes out as the home begins disposing and ends the session's own hold.
+		await waitFor(() => remote.closed);
+		expect(worker.load).toBe(1);
 
-		// `closed` arrives as the home begins disposing and ends the session's hold; the dispose
-		// call keeps the worker held (and ref'd) until its answer.
-		expect(loadsAfterClose).toEqual([1, 0]);
+		await probe.releaseDispose();
+		await disposing;
+		expect(worker.load).toBe(0);
 	});
 
 	it("detaches refs and rejects in-flight commands when the worker dies", async () => {

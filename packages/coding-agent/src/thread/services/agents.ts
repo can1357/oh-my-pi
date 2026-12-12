@@ -9,7 +9,8 @@
  *   a worker opens are tracked and dropped when it dies.
  * - exports a session bridge: the worker's publishers report sessions homed
  *   there (main keeps one `RemoteAgentSession` per open session, strongly,
- *   and retains the worker while any is open), and the worker's peer handles
+ *   and retains the worker while any is open or a command main awaits on one
+ *   is in flight), and the worker's peer handles
  *   read and command sessions homed elsewhere through it.
  * - on worker death: adoptions carrying that worker's revivers are dropped
  *   (the next `ensureLive` cold-revives through the persisted factory), the
