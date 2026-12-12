@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Programs the embedded shell starts on Linux x86-64 while it records their file changes no longer copy the memory of the process that starts them: a start now takes about the same time however much memory that process holds, where it took tens of milliseconds more for every GiB held, unless the start changes the umask, resource limits or ignored signals or hands a terminal to the program ([#22226](https://github.com/can1357/oh-my-pi/pull/22226) by [@itskaism](https://github.com/itskaism)).
+
 ## [19.5.1] - 2026-12-11
 
 ### Added

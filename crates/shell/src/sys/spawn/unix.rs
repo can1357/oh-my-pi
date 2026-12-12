@@ -665,22 +665,6 @@ pub(super) fn spawn(
 		}
 		fds.push((fd, child_fd(shared, s, Dir::Probe, &mut pumps, &mut feeds)?));
 	}
-	#[cfg(target_os = "linux")]
-	let report = (measured
-		&& redirs.is_none()
-		&& place != Place::Inherit
-		&& !sigmask_ign.contains(Signal::Chld))
-	.then(|| measure::Report::attach(&mut fds))
-	.flatten();
-	#[cfg(not(target_os = "linux"))]
-	let _ = measured;
-	lift(&mut fds)?;
-	let tracker = Tracker::new(pumps.iter().map(Pump::outputs).sum());
-	// Polled by the `ExtProc`; dropped (stopping every pump) on any failure
-	// below.
-	let pumps = Pumps::new(pumps, feeds, &tracker);
-	let program =
-		Program { path, argv, env, cwd, umask, ign: sigmask_ign, rlimits, tty, closed: &closed };
 	// A setuid program would refuse (or escape) the filter: untracked. A
 	// failed setup only loses the tracking, never the spawn.
 	#[cfg(target_os = "linux")]
@@ -699,6 +683,37 @@ pub(super) fn spawn(
 	let seccomp: Option<Seccomp> = None;
 	#[cfg(not(target_os = "linux"))]
 	drop(changes);
+	#[cfg(target_os = "linux")]
+	let report = (measured
+		&& redirs.is_none()
+		&& place != Place::Inherit
+		&& !sigmask_ign.contains(Signal::Chld))
+	.then(|| measure::Report::attach(&mut fds))
+	.flatten();
+	#[cfg(not(target_os = "linux"))]
+	let _ = measured;
+	let program =
+		Program { path, argv, env, cwd, umask, ign: sigmask_ign, rlimits, tty, closed: &closed };
+	// A tracked spawn the measuring helper does not take starts the program
+	// through the track helper where `launch` would `posix_spawn` it, which
+	// spares the host a fork; a spawn `launch` forks anyway keeps the hook,
+	// as the helper would only add its exec to that fork.
+	#[cfg(all(target_os = "linux", target_env = "gnu"))]
+	let posix = posix_add_chdir(&shared.state, &program).is_some();
+	#[cfg(all(target_os = "linux", not(target_env = "gnu")))]
+	let posix = false;
+	#[cfg(target_os = "linux")]
+	let track = match &seccomp {
+		Some(setup) if posix && report.is_none() && redirs.is_none() => {
+			track::Track::attach(&mut fds, setup)
+		},
+		_ => None,
+	};
+	lift(&mut fds)?;
+	let tracker = Tracker::new(pumps.iter().map(Pump::outputs).sum());
+	// Polled by the `ExtProc`; dropped (stopping every pump) on any failure
+	// below.
+	let pumps = Pumps::new(pumps, feeds, &tracker);
 	let direct = |fds: &[(i32, Source)]| match &redirs {
 		Some(redirs) => fork_redirs(&program, fds, place, redirs, seccomp.as_ref()),
 		None => launch(&shared.state, &program, fds, place, seccomp.as_ref()),
@@ -722,13 +737,16 @@ pub(super) fn spawn(
 		.and_then(|job| warm::claim(shared, &job, &program, &fds))
 		.map(|pid| Ok((pid, Place::Session)));
 	#[cfg(target_os = "linux")]
-	let (launched, report) = match (warm, report) {
+	let (launched, report) = match (warm, report, track) {
 		// A spare is only claimed untracked, so no measuring report exists.
-		(Some(warm), _) => (warm, None),
-		(None, Some(report)) => {
+		(Some(warm), ..) => (warm, None),
+		(None, Some(report), _) => {
 			report.launch(&shared.state, &program, &mut fds, place, seccomp.as_ref(), direct)
 		},
-		(None, None) => (direct(&fds), None),
+		(None, None, Some(track)) => {
+			(track.launch(&shared.state, &program, &mut fds, place, direct), None)
+		},
+		(None, None, None) => (direct(&fds), None),
 	};
 	#[cfg(not(target_os = "linux"))]
 	let launched = warm.unwrap_or_else(|| direct(&fds));
@@ -818,14 +836,11 @@ fn launch(
 	place: Place,
 	seccomp: Option<&Seccomp>,
 ) -> io::Result<(i32, Place)> {
-	// `posix_spawn` cannot set resource limits either, nor hand a terminal
-	// to the child's group before the exec, nor install a seccomp filter.
+	// `posix_spawn` cannot install a seccomp filter either
+	// ([`posix_add_chdir`] names what else it cannot do).
 	#[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
 	if seccomp.is_none()
-		&& prog.rlimits.is_empty()
-		&& prog.tty.is_none()
-		&& state.posix_eligible(prog.umask, prog.ign)
-		&& let Some(add_chdir) = state.add_chdir
+		&& let Some(add_chdir) = posix_add_chdir(state, prog)
 	{
 		let exec = Exec::new(prog)?;
 		return retry_join(place, |p| posix::spawn(&exec, fds, prog.closed, p, prog.ign, add_chdir));
@@ -833,6 +848,17 @@ fn launch(
 	#[cfg(not(any(target_os = "macos", all(target_os = "linux", target_env = "gnu"))))]
 	let _ = state;
 	fork_exec(prog, fds, place, seccomp.cloned())
+}
+
+/// The libc's `addchdir` when `posix_spawn` can start `prog`: no resource
+/// limits and no terminal to hand to the child's group before the exec
+/// (`posix_spawn` cannot do either), the host's umask and ignored signals
+/// ([`State::posix_eligible`]), and a libc that sets the cwd.
+#[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
+fn posix_add_chdir(state: &State, prog: &Program<'_>) -> Option<posix::AddChdir> {
+	(prog.rlimits.is_empty() && prog.tty.is_none() && state.posix_eligible(prog.umask, prog.ign))
+		.then_some(state.add_chdir)
+		.flatten()
 }
 
 /// Run `spawn` at `place`; a join refused with `EPERM` (the group emptied
@@ -2072,9 +2098,13 @@ pub(super) fn kill_leftovers(shared: &Shared) -> io::Result<Vec<Leftover>> {
 }
 
 #[cfg(target_os = "linux")]
+mod helper;
+#[cfg(target_os = "linux")]
 mod measure;
 #[cfg(target_os = "linux")]
 pub(crate) mod seccomp;
+#[cfg(target_os = "linux")]
+mod track;
 mod warm;
 
 /// Whether spawns can track their process tree's file changes.
