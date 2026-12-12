@@ -151,6 +151,7 @@ import {
 	collectDeclaredToolNames,
 	completionsSendsOwnThinking,
 	isSameModelTurn,
+	MAX_TOOL_CALL_ID_LENGTH,
 	transformMessages,
 } from "./transform-messages";
 import {
@@ -2793,9 +2794,15 @@ function normalizeCompletionsToolCallId(
 	// A pipe is a literal part of a same-model Chat Completions correlation ID.
 	const pipe = isSameModelSource ? -1 : id.indexOf("|");
 	if (pipe !== -1) return normalizeToolCallId(id.slice(0, pipe), OPENAI_TOOL_CALL_ID_MAX_LENGTH);
-	return compat?.usesOpenAIToolCallIdLimit && id.length > OPENAI_TOOL_CALL_ID_MAX_LENGTH
-		? id.slice(0, OPENAI_TOOL_CALL_ID_MAX_LENGTH)
-		: id;
+	if (compat?.usesOpenAIToolCallIdLimit)
+		return id.length > OPENAI_TOOL_CALL_ID_MAX_LENGTH ? id.slice(0, OPENAI_TOOL_CALL_ID_MAX_LENGTH) : id;
+	// A foreign gateway id (LiteLLM Vertex signatures run past 1000 characters) must fit the 64-character
+	// limit OpenAI-compatible endpoints enforce. Hashing keeps ids that share a long prefix distinct.
+	if (!isSameModelSource && id.length > MAX_TOOL_CALL_ID_LENGTH) {
+		const hash = Bun.hash(id).toString(36);
+		return `${id.slice(0, MAX_TOOL_CALL_ID_LENGTH - hash.length - 1)}_${hash}`;
+	}
+	return id;
 }
 
 export function convertMessages(
