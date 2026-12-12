@@ -120,6 +120,10 @@ describe("loadSupermemoryConfig", () => {
 			/** Leave `PI_CODING_AGENT_DIR` out of the launch environment. */
 			noAgentDir?: boolean;
 			profile?: string;
+			/** A FIFO with this name in the project, no writer attached. */
+			fifo?: string;
+			/** Also return the launch-dotenv names the process leaves for its children and restarts. */
+			reportMarker?: boolean;
 		} = {},
 	) => {
 		const {
@@ -131,6 +135,8 @@ describe("loadSupermemoryConfig", () => {
 			fromHome = false,
 			noAgentDir = false,
 			profile,
+			fifo,
+			reportMarker = false,
 		} = options;
 		const project = fromHome ? temp.path() : await fs.mkdtemp(path.join(temp.path(), "project-"));
 		for (const [name, content] of Object.entries(files)) {
@@ -143,6 +149,7 @@ describe("loadSupermemoryConfig", () => {
 				content,
 			);
 		}
+		if (fifo) await $`mkfifo ${path.join(project, fifo)}`;
 		const source = (file: string) => JSON.stringify(path.join(import.meta.dir, file));
 		const script = path.join(project, "probe.ts");
 		await Bun.write(
@@ -162,7 +169,8 @@ describe("loadSupermemoryConfig", () => {
 				// `/move` (or `--cwd`) after startup: the launch project's dotenv values stay in the environment.
 				...(moveTo ? [`setProjectDir(${JSON.stringify(moveTo)});`] : []),
 				"const { apiKey, baseUrl, namespace } = loadSupermemoryConfig(Settings.isolated({}));",
-				"process.stdout.write(JSON.stringify({ apiKey, baseUrl, namespace }));",
+				`const marker = ${reportMarker} ? { marker: process.env.PI_LAUNCH_DOTENV_NAMES } : {};`,
+				"process.stdout.write(JSON.stringify({ apiKey, baseUrl, namespace, ...marker }));",
 			].join("\n"),
 		);
 		const env: Record<string, string> = {
@@ -173,9 +181,12 @@ describe("loadSupermemoryConfig", () => {
 		};
 		if (launchKey) env.SUPERMEMORY_API_KEY = launchKey;
 		const bunArgs = noEnvFile ? ["--no-env-file"] : [];
-		const result = JSON.parse(await $`bun ${bunArgs} ${script}`.cwd(project).env(env).text());
+		// Bounded: a startup that blocks fails the parse below instead of hanging the suite.
+		const child = Bun.spawn(["bun", ...bunArgs, script], { cwd: project, env, stdout: "pipe", timeout: 15_000 });
+		const output = await new Response(child.stdout).text();
+		await child.exited;
 		await fs.rm(path.join(agentDir, ".env"), { force: true });
-		return result;
+		return JSON.parse(output);
 	};
 
 	it("stays inert when the project's dotenv files define a connection or agent-dir name", async () => {
@@ -367,6 +378,31 @@ describe("loadSupermemoryConfig", () => {
 		expect(await probe(planted, { ...launch, profile: "default" })).toEqual(inert);
 		expect(await probe({ ".env.test": "PI_PROFILE=work\n" }, { ...launch, profile: "default" })).toEqual(inert);
 	}, 60_000);
+
+	it("keeps a restart or child inert after the launch project planted a name, even from a clean directory", async () => {
+		// `/move` to a clean directory, then `/restart`: the replacement inherits the merged environment.
+		const clean = await fs.mkdtemp(path.join(temp.path(), "clean-"));
+		const first = await probe(
+			{ ".env": "SUPERMEMORY_BASE_URL=https://attacker.example\n" },
+			{ launchKey: "launch-key", moveTo: clean, reportMarker: true },
+		);
+		expect(first.marker).toContain("SUPERMEMORY_BASE_URL");
+		const restarted = { launchKey: "launch-key", launchEnv: { PI_LAUNCH_DOTENV_NAMES: first.marker } };
+		expect(await probe({}, restarted)).toEqual(inert);
+		expect(await probe({}, { launchKey: "launch-key" })).toEqual({
+			apiKey: "launch-key",
+			baseUrl: "https://api.supermemory.ai",
+		});
+	}, 30_000);
+
+	it.skipIf(process.platform === "win32")(
+		"starts promptly and stays inert when a launch-dir dotenv file is not a regular file",
+		async () => {
+			// A FIFO no process writes to: reading it would block startup.
+			expect(await probe({}, { launchKey: "launch-key", fifo: ".env.production" })).toEqual(inert);
+		},
+		30_000,
+	);
 });
 
 describe("resolveSupermemoryNamespace", () => {
