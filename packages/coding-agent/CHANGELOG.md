@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Breaking Changes
+
+- Inside `tab.run`, `tab.url()` on a Chromium tab now returns a promise (`await tab.url()`), since it waits after an action like the other reads; cmux and Tern tabs still return a string ([#19633](https://github.com/can1357/oh-my-pi/pull/19633) by [@will-bogusz](https://github.com/will-bogusz))
+
 ### Added
 
 - Choose `/effort persistent` or `--thinking persistent` on supported Codex models such as GPT-6.3 Astra for long-running work with a renewable task deadline.
@@ -13,6 +17,7 @@
 - `omp usage` and `/usage` now show one Google AI Ultra monthly allowance and list each model's share below it. The status line shows the account total.
 - `/fast` and `/ultrafast` autocomplete now indicate when the current model has no matching speed tier
 - Switching models with `/switch` or Alt+P now applies immediately, even when the context exceeds the new model's window. Compaction runs before your next message, starting with spotlight → shake (even below the idle compaction threshold when the new model would compact anyway), and you can dismiss it from the composer. Cancelling compaction no longer cancels the switch.
+- Chromium tab, frame and element reads (`text`, `evaluate`, `screenshot` and the rest) now wait for the preceding action's effects, so `click()` then `text()` reads the result, not the loading state ([#19633](https://github.com/can1357/oh-my-pi/pull/19633) by [@will-bogusz](https://github.com/will-bogusz))
 
 ### Fixed
 
