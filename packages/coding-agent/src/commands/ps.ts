@@ -6,19 +6,19 @@ import { Args, Command, Flags } from "@oh-my-pi/pi-utils/cli";
 import { psHelp as commandHelp } from "../cli/command-help";
 import { type PsAction, type PsCommandArgs, runPsCommand } from "../cli/ps-cli";
 
-const ACTIONS: PsAction[] = ["list", "info", "logs", "stop", "kill", "restart", "send", "mode"];
+const ACTIONS: PsAction[] = ["list", "info", "logs", "stop", "kill", "restart", "send", "mode", "daemon"];
 
 export default class Ps extends Command {
 	static description = commandHelp.description;
 
 	static args = {
 		action: Args.string({
-			description: "list (default), info, logs, stop, kill, restart, send, or mode",
+			description: "list (default), info, logs, stop, kill, restart, send, mode, or daemon",
 			required: false,
 			options: ACTIONS,
 		}),
 		name: Args.string({
-			description: "Unit id, key, or label (required for every action except list)",
+			description: "Unit id, key, or label (required for every action except list); daemon: stop or restart",
 			required: false,
 		}),
 		value: Args.string({
@@ -50,6 +50,8 @@ export default class Ps extends Command {
 		"omp ps send web --signal SIGINT",
 		"omp ps mode web persist",
 		"omp ps info web",
+		"omp ps daemon stop",
+		"omp ps daemon restart",
 	];
 
 	async run(): Promise<void> {

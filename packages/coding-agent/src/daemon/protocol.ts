@@ -299,18 +299,40 @@ export function projectScope(dir: string): UnitScope {
 
 export const GLOBAL_SCOPE: UnitScope = { kind: "global" };
 
-/** Split a build identity `VERSION+<stamp>` (see `build.ts`); a missing or malformed stamp is 0. */
-export function parseDaemonBuild(build: string): { version: string; stamp: number } {
-	const plus = build.indexOf("+");
-	if (plus < 0) return { version: build, stamp: 0 };
-	const stamp = Number(build.slice(plus + 1));
-	return { version: build.slice(0, plus), stamp: Number.isSafeInteger(stamp) && stamp > 0 ? stamp : 0 };
+/** Suffix of the build identity of an installed omp (compiled binary or package install); a source checkout has none. */
+export const INSTALLED_BUILD_MARK = "+installed";
+
+export interface DaemonBuild {
+	version: string;
+	stamp: number;
+	/** Compiled binary or package install; false for a source checkout and for builds that predate the mark. */
+	installed: boolean;
 }
 
-/** Order two build identities: `VERSION` by semver first, then the stamp. Positive when `left` is newer. */
+/** Split a build identity `VERSION+<stamp>[+installed]` (see `build.ts`); a missing or malformed stamp is 0. */
+export function parseDaemonBuild(build: string): DaemonBuild {
+	const installed = build.endsWith(INSTALLED_BUILD_MARK);
+	const identity = installed ? build.slice(0, -INSTALLED_BUILD_MARK.length) : build;
+	const plus = identity.indexOf("+");
+	if (plus < 0) return { version: identity, stamp: 0, installed };
+	const stamp = Number(identity.slice(plus + 1));
+	return {
+		version: identity.slice(0, plus),
+		stamp: Number.isSafeInteger(stamp) && stamp > 0 ? stamp : 0,
+		installed,
+	};
+}
+
+/**
+ * Order two build identities; positive when `left` is newer. An installed build outranks every source checkout
+ * whatever their versions: a checkout keeps the version of the release it was cut from (and a fork release such as
+ * `19.4.9-spare.2` even sorts below its base `19.4.9`), so by version alone any omp run from source would take over
+ * the user's shared daemon and no release could take it back. Within one kind, `VERSION` by semver, then the stamp.
+ */
 export function compareDaemonBuilds(left: string, right: string): number {
 	const a = parseDaemonBuild(left);
 	const b = parseDaemonBuild(right);
+	if (a.installed !== b.installed) return a.installed ? 1 : -1;
 	const byVersion = Bun.semver.order(a.version, b.version);
 	if (byVersion !== 0) return byVersion;
 	return Math.sign(a.stamp - b.stamp);

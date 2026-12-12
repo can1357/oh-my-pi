@@ -6,6 +6,7 @@
 
 - Choose `/effort persistent` or `--thinking persistent` on supported Codex models such as GPT-6.3 Astra for long-running work with a renewable task deadline.
 - Read a file or directory at a Git revision with `git://show/<rev>:<path>`, without checking it out.
+- `omp ps daemon stop` shuts down the shared omp daemon and `omp ps daemon restart` starts it again from the omp you run; stopping never starts or upgrades a daemon.
 
 ### Changed
 
@@ -23,6 +24,7 @@
 - rejected `/fast` and `/ultrafast` commands now fail instead of reporting success to ACP hosts
 - Removed `KEY=value` environment-assignment guessing from pasted secret detection; pasting now flags only known credential patterns, connection-URL passwords, and standalone high-entropy tokens.
 - Tern shows compaction results once, on the token divider. Model switches, speed changes, tool toggles and settings saves no longer repeat what’s on screen. Command output and warnings stay readable in chat.
+- An omp run from a source checkout no longer takes over the shared daemon of an installed omp, and an installed omp now takes the daemon back from a checkout, whatever their versions.
 
 ### Removed
 

@@ -5,6 +5,7 @@
  * and non-TTY outputs print the static listing. Listing never starts the daemon
  * (it reads the store when none runs); actions go through the shared client,
  * which starts the daemon so it can re-adopt detached units before acting.
+ * `omp ps daemon stop|restart` controls the daemon process itself.
  */
 
 import { truncateToWidth } from "../utils/text-width";
@@ -22,17 +23,21 @@ import {
 import { PsTop, PsTopModel } from "../ui/apps/ps-top";
 import { runStandalone } from "../ui/apps/fullscreen";
 import { type PsTopHost } from "../modes/view-model/apps/ps-top";
-import { formatDuration } from "@oh-my-pi/pi-utils";
+import { formatDuration, isPidAlive } from "@oh-my-pi/pi-utils";
 import chalk from "@oh-my-pi/pi-utils/chalk";
+import { daemonBuildId } from "../daemon/build";
 import { closeDaemonClient, daemonClient, probeDaemon } from "../daemon/client";
-import type { DaemonClient, DaemonSignal, UnitSnapshot } from "../daemon/protocol";
+import type { DaemonClient, DaemonSignal, DaemonWelcome, UnitSnapshot } from "../daemon/protocol";
 import { isSharedBrowserUnit, restartSharedBrowser } from "../tools/browser/shared-daemon";
 import { collectBoard, KILL_GRACE_MS, resolveUnit } from "./ps-data";
 
-export type PsAction = "list" | "info" | "logs" | "stop" | "kill" | "restart" | "send" | "mode";
+export type PsAction = "list" | "info" | "logs" | "stop" | "kill" | "restart" | "send" | "mode" | "daemon";
 
 const SIGNALS: readonly DaemonSignal[] = ["SIGINT", "SIGTERM", "SIGHUP", "SIGQUIT", "SIGKILL"];
 const MODES = ["persist", "session", "detached"] as const;
+const DAEMON_VERBS = ["stop", "restart"] as const;
+/** How long `omp ps daemon` waits for an acknowledged shutdown to end the process; units stop one by one first. */
+const DAEMON_EXIT_TIMEOUT_MS = 60_000;
 
 export interface PsCommandArgs {
 	action: PsAction;
@@ -170,6 +175,10 @@ export async function runPsCommand(cmd: PsCommandArgs): Promise<void> {
 			}
 			return;
 		}
+		if (cmd.action === "daemon") {
+			await runDaemonAction(cmd);
+			return;
+		}
 		if (!cmd.name) {
 			console.error(chalk.red(`${cmd.action} requires a unit name or id. Run \`omp ps\` to list units.`));
 			process.exitCode = 1;
@@ -179,6 +188,56 @@ export async function runPsCommand(cmd: PsCommandArgs): Promise<void> {
 	} finally {
 		await closeDaemonClient();
 	}
+}
+
+/**
+ * `omp ps daemon stop|restart`: shut the running daemon down over its protocol, never spawning or upgrading one;
+ * `restart` then starts a daemon from this omp. Another omp client may start one first: the result names the daemon
+ * that answered, which is then not this build when that client runs another one.
+ */
+async function runDaemonAction(cmd: PsCommandArgs): Promise<void> {
+	try {
+		const verb = DAEMON_VERBS.find(candidate => candidate === cmd.name);
+		if (!verb) throw new Error(`daemon requires one of ${DAEMON_VERBS.join(", ")}`);
+		const stopped = await stopDaemon();
+		const started = verb === "restart" ? (await daemonClient()).welcome.daemon : undefined;
+		if (cmd.flags.json) {
+			console.log(JSON.stringify({ stopped: stopped ?? null, started: started ?? null }, null, 2));
+			return;
+		}
+		console.log(
+			stopped ? `Stopped the omp daemon (pid ${stopped.pid}, ${stopped.build})` : "No omp daemon was running",
+		);
+		if (started) {
+			const foreign = started.build === daemonBuildId() ? "" : ", started by another omp client";
+			console.log(`Started the omp daemon (pid ${started.pid}, ${started.build}${foreign})`);
+		}
+	} catch (error) {
+		console.error(chalk.red(error instanceof Error ? error.message : String(error)));
+		process.exitCode = 1;
+	}
+}
+
+/** Shut down the daemon that answers, if any, and wait for its process to exit. */
+async function stopDaemon(): Promise<DaemonWelcome["daemon"] | undefined> {
+	const probe = await probeDaemon();
+	if (!probe) return undefined;
+	const { daemon } = probe.welcome;
+	try {
+		await probe.request({ op: "shutdown" });
+	} finally {
+		probe.close();
+	}
+	const deadline = Date.now() + DAEMON_EXIT_TIMEOUT_MS;
+	while (isPidAlive(daemon.pid)) {
+		if (Date.now() >= deadline) {
+			throw new Error(
+				`The omp daemon (pid ${daemon.pid}) accepted the shutdown but is still running after ${DAEMON_EXIT_TIMEOUT_MS / 1000}s`,
+			);
+		}
+		await Bun.sleep(25);
+	}
+	return daemon;
 }
 
 async function runList(cmd: PsCommandArgs): Promise<void> {

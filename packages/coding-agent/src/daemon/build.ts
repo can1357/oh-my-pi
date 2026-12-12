@@ -1,16 +1,21 @@
 /**
- * Build identity exchanged in the daemon hello/welcome: `VERSION+<stamp>`.
+ * Build identity exchanged in the daemon hello/welcome: `VERSION+<stamp>`, plus
+ * `+installed` for a compiled binary or package install.
  *
  * Two installs of the same `VERSION` (a rebuilt binary, a source checkout with
  * a fresh native addon) must not be mistaken for one build, or a client would
  * keep talking to a daemon that lacks its natives. The stamp orders builds by
  * the modification time of the files that make them up, so the newer one wins
- * an `upgrade` and two different installs never ping-pong.
+ * an `upgrade` and two different installs never ping-pong. The installed mark
+ * keeps a source checkout from ever replacing an installed daemon
+ * (`compareDaemonBuilds`).
  */
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { isCompiledBinary, logger, VERSION } from "@oh-my-pi/pi-utils";
+import { isSourceCheckout } from "../cli/managed-install";
 import { resolveCliEntryCmd } from "../subprocess/worker-client";
+import { INSTALLED_BUILD_MARK } from "./protocol";
 
 let cached: string | undefined;
 
@@ -50,8 +55,8 @@ function buildStamp(): number {
 	return mtimeMs * 1000 + (size % 1000);
 }
 
-/** This process's build identity, `VERSION+<stamp>`; compare with `compareDaemonBuilds`. */
+/** This process's build identity, `VERSION+<stamp>[+installed]`; compare with `compareDaemonBuilds`. */
 export function daemonBuildId(): string {
-	cached ??= `${VERSION}+${buildStamp()}`;
+	cached ??= `${VERSION}+${buildStamp()}${isSourceCheckout() ? "" : INSTALLED_BUILD_MARK}`;
 	return cached;
 }
