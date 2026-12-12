@@ -5,6 +5,7 @@
 ### Fixed
 
 - `bench:tb` default flash pool no longer includes models OpenRouter retired (`tencent/hy3`, `poolside/laguna-s-2.1`); it now runs `tencent/hy4-flash` instead
+- Harbor runs that the benchmark runner starts no longer send usage telemetry to PostHog unless you set a non-blank `HARBOR_TELEMETRY`. `--dry-run` prints the value ([#22559](https://github.com/can1357/oh-my-pi/pull/22559) by [@sjawhar](https://github.com/sjawhar)).
 
 ## [19.4.10] - 2026-12-09
 
