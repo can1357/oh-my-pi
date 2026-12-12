@@ -154,13 +154,7 @@ import { formatTaskResultSummary } from "./result-summary";
 import { subprocessToolRegistry } from "./subprocess-tool-registry";
 import { recordStepsSent, type StepProgress, type StepReportRoute, sendStepReport } from "./steps";
 import type { WorkPoolYieldItem } from "./workpool-yield";
-import {
-	endsRunOnYield,
-	MAX_YIELD_TOOL_ERRORS,
-	remindUntilYield,
-	supersedesYield,
-	toolResultText,
-} from "./yield-driver";
+import { MAX_YIELD_TOOL_ERRORS, remindUntilYield, supersedesYield, toolResultText } from "./yield-driver";
 import {
 	type AgentDefinition,
 	MAX_OUTPUT_BYTES,
@@ -183,7 +177,7 @@ import {
 } from "./task-details";
 import { yieldSectionShapes } from "./yield-assembly";
 import { assertPerCallModelApproved, PerCallModelError, type PerCallModelGrants } from "./model-approval";
-import { assembleYieldResult } from "./yield-sections";
+import { assembleYieldResult, endsRunOnYield, yieldItem } from "./yield-sections";
 import {
 	cfgTaskPrewalk,
 	cfgTaskAgentMcp,
@@ -2501,33 +2495,24 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 						}
 					}
 
-					// Check if the handler wants to terminate the session. A forced
-					// final yield terminates too: it was accepted as terminal above,
-					// and leaving the turn running would let the pinned model answer
-					// with another incremental section instead of finishing.
-					const wantsTerminate =
-						handler.shouldTerminate?.({
-							toolName: event.toolName,
-							toolCallId: event.toolCallId,
-							args: eventArgs,
-							result: event.result,
-							isError: event.isError,
-						}) === true;
-					const forcedFinalYield =
-						event.toolName === "yield" && yieldCalled && activeSession !== null && activeSession.forcedFinalYield;
-					endsRun = wantsTerminate || forcedFinalYield;
+					// A forced final yield ends the run too: leaving the turn running would let the
+					// pinned model answer with another incremental section instead of finishing.
+					const forcedFinalYield = activeSession !== null && activeSession.forcedFinalYield;
+					const item = yieldItem(event.result?.details);
+					endsRun =
+						event.toolName === "yield" &&
+						!event.isError &&
+						// The item `yieldCalled` comes from. Details with no item (an extension rewrote them) end the
+						// run without recording a yield, and leave `yieldCalled` as it was.
+						endsRunOnYield(item, forcedFinalYield);
 					if (
 						endsRun &&
 						event.toolName === "yield" &&
-						!forcedFinalYield &&
+						!(yieldCalled && forcedFinalYield) &&
 						// An aborting run injects nothing more: keep the yield it already delivered.
 						!abortSignal.aborted &&
 						// A completed work pool has no item left to submit after a steer.
-						!(
-							isRecord(event.result) &&
-							isRecord(event.result.details) &&
-							event.result.details.complete === true
-						) &&
+						!(item?.complete === true) &&
 						activeSession?.hasQueuedSteering() === true
 					) {
 						// A steer queued behind this yield is input the model has not seen. Ending the run would

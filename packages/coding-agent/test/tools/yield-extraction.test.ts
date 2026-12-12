@@ -26,16 +26,3 @@ it("extracts valid yield payloads and ignores details without status", () => {
 it("ignores a failed yield event even when its details look like a success", () => {
 	expect(handler?.extractData?.(yieldEvent({ status: "success", data: { ok: true } }, true))).toBeUndefined();
 });
-
-it.each([
-	["untyped", { data: { ok: true } }, true],
-	["string-typed", { type: "summary" }, true],
-	["incremental (array type)", { data: { ok: true }, type: ["notes"] }, false],
-	["workpool-complete", { data: { ok: true }, type: ["review#2"], complete: true }, true],
-])("classifies a %s success completion as terminal=%p", (_label, details, terminal) => {
-	expect(handler?.shouldTerminate?.(yieldEvent({ status: "success", ...details }))).toBe(terminal);
-});
-
-it("does not terminate on a tool error without a result", () => {
-	expect(handler?.shouldTerminate?.({ toolName: "yield", toolCallId: "call", isError: true })).toBe(false);
-});
