@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- The terminal `chart` painter draws `line` and `area` charts and `scatter` plots in braille, and bars of several series as grouped or stacked horizontal rows, with a value axis, a legend, and a color and marker per series
+
 ### Changed
 
 - Persistent thinking now uses a single infinity symbol in the Unicode and Nerd Font presets.

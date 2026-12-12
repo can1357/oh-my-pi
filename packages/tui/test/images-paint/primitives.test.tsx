@@ -13,6 +13,7 @@ import {
 	describeTree,
 	firstDiff,
 } from "@oh-my-pi/pi-tui/testing/corpus";
+import { visibleWidth } from "@oh-my-pi/pi-tui/text/width";
 import { loadThemeSync } from "@oh-my-pi/pi-tui/theme/loader";
 
 const theme = loadThemeSync("dark");
@@ -97,6 +98,49 @@ test("the chart painter draws a spark series the same way, toned per value", () 
 		expect(paintNode(env, node, 20).rows).toEqual([
 			theme.fg("accent", "▁") + theme.fg("error", "▅") + theme.fg("accent", "█"),
 		]);
+		dispose();
+	});
+});
+
+test("the chart painter draws several series in text cells within the width, each with its own marker", () => {
+	createRoot(dispose => {
+		const env = corpusEnvironment("dark");
+		const series = [
+			{ label: "North", values: [12, 14, 13, 17] },
+			{ label: "South", values: [20, 18, null, 25] },
+		];
+		const labels = ["Q1 2026", "Q2 2026", "Q3 2026", "Q4 2026"];
+		for (const node of [
+			<chart kind="line" labels={labels} series={series} unit="$" />,
+			<chart kind="bars" labels={labels} series={series} />,
+		] as UiNode[]) {
+			if (!isUiNode(node)) throw new Error("expected a node");
+			for (const width of [24, 60]) {
+				const rows = paintNode(env, node, width).rows;
+				expect(rows.length).toBeGreaterThan(2);
+				for (const row of rows) expect(visibleWidth(row)).toBeLessThanOrEqual(width);
+			}
+			const legend = Bun.stripANSI(paintNode(env, node, 60).rows[0]!);
+			expect(legend).toContain("● North");
+			expect(legend).toContain("■ South");
+		}
+		dispose();
+	});
+});
+
+test("the chart painter fits a scatter's axes to its points instead of from zero", () => {
+	createRoot(dispose => {
+		const env = corpusEnvironment("dark");
+		const points = [
+			{ x: 200, y: 88 },
+			{ x: 220, y: 90 },
+			{ x: 240, y: 93 },
+			{ x: 260, y: 95 },
+		];
+		const node = (<chart kind="scatter" points={points} />) as UiNode;
+		if (!isUiNode(node)) throw new Error("expected a node");
+		const marked = paintNode(env, node, 40).rows.filter(row => Bun.stripANSI(row).includes("●"));
+		expect(marked.length).toBeGreaterThanOrEqual(3);
 		dispose();
 	});
 });

@@ -1,20 +1,32 @@
 /**
- * `chart`: series drawn with block glyphs.
+ * `chart`: series drawn with block and braille glyphs.
  *
  * - `spark`: one row of eighth blocks (`▁`…`█`), one cell per value; a longer
  *   series is squeezed to the width by bucket means.
  * - `bars`: a column per value, `size` rows tall (`sm` 3, `md` 5, `lg` 8),
  *   filled in eighths; `marks` draw a dashed line where a bar leaves room.
+ *   Bars of several series (entries with `values`) draw as horizontal rows,
+ *   one per `labels` entry and series (grouped) or one per label (`stacked`),
+ *   each value's written figure at its end.
+ * - `line`/`area`: braille lines through each series over `labels`, `size`
+ *   rows tall (`sm` 5, `md` 8, `lg` 12), with the value axis (log₁₀ under
+ *   `yLog`) on the left and the first and last labels under the plot.
+ * - `scatter`: braille dots over its x and y ranges (`xLog`), one color per
+ *   `group`.
  * - `heatmap`: one shaded cell per intensity (`░▒▓█`), row labels on the left
  *   and column labels above.
- * - `scatter`: not drawn in cells; only its `summary` shows.
  *
  * Values run from `min` (default 0) to `max` (default the largest value or
- * mark); a value's `tone` colors its cell, else the chart's `token`. A
- * `summary` follows as a muted line.
+ * mark); a value's `tone` colors its cell, else the chart's `token`. Series
+ * of line, scatter and several-series bar charts take their `fg` or `token`,
+ * else the theme's accent, success, warning, error, link and heading colors in
+ * turn, and a marker each (`●` `■` `▲` `◆` `✚` `✱`) on their points and in the
+ * legend, so they stay apart without color (stacked segments take `█▓▒░▚▞`
+ * there). Rows never exceed the width. A `summary` follows as a muted line.
  */
-import type { TspChartProps, TspTone } from "@oh-my-pi/pi-wire";
+import type { TspChartBar, TspChartPoint, TspChartProps, TspChartSeries, TspTone } from "@oh-my-pi/pi-wire";
 import { padTo, truncate, visibleWidth } from "../../text/width";
+import { fgSgr } from "../../theme/color";
 import type { Theme } from "../../theme/contract";
 import { type Block, definePainter, EMPTY_BLOCK } from "../paint";
 import { styledText } from "./layout";
@@ -101,7 +113,19 @@ export function peakBuckets(
 	return out;
 }
 
-type Series = NonNullable<TspChartProps["series"]>;
+type Series = readonly TspChartBar[];
+
+/** A bars/spark chart's one series ({@link TspChartBar}s); empty when its entries are several series. */
+function barsOf(props: TspChartProps): Series {
+	const series = props.series ?? [];
+	return series.length > 0 && "values" in series[0]! ? [] : (series as Series);
+}
+
+/** The series of a line, area or several-series bar chart; empty when its entries are single values. */
+function seriesOf(props: TspChartProps): readonly TspChartSeries[] {
+	const series = props.series ?? [];
+	return series.length > 0 && "values" in series[0]! ? (series as readonly TspChartSeries[]) : [];
+}
 
 /** The series squeezed into `width` cells: each cell the largest of its share, with that value's tone. */
 function fitSeries(series: Series, width: number): Series {
@@ -137,7 +161,7 @@ function colorize(theme: Theme, props: TspChartProps, tone: TspTone | undefined,
 const BAR_ROWS = { sm: 3, md: 5, lg: 8 } as const;
 
 function paintSpark(props: TspChartProps, theme: Theme, width: number): string[] {
-	const series = fitSeries(props.series ?? [], width);
+	const series = fitSeries(barsOf(props), width);
 	const { min, max } = domainOf(props, series);
 	let row = "";
 	for (const item of series) {
@@ -148,7 +172,7 @@ function paintSpark(props: TspChartProps, theme: Theme, width: number): string[]
 }
 
 function paintBars(props: TspChartProps, theme: Theme, width: number): string[] {
-	const series = fitSeries(props.series ?? [], width);
+	const series = fitSeries(barsOf(props), width);
 	if (series.length === 0) return [];
 	const { min, max } = domainOf(props, series);
 	const height = BAR_ROWS[props.size ?? "md"];
@@ -208,6 +232,391 @@ function paintHeatmap(props: TspChartProps, theme: Theme, width: number): string
 	return rows;
 }
 
+// ── Several series: lines, scatter, grouped and stacked bars ────────────────
+
+/** Theme colors series take in turn when they name none. */
+const SERIES_TOKENS = ["accent", "success", "warning", "error", "mdLink", "mdHeading"] as const;
+/** A marker per series: points and legend keys tell series apart without color. */
+const MARKERS = ["●", "■", "▲", "◆", "✚", "✱"] as const;
+/** Fills of stacked segments, apart without color. */
+const FILLS = ["█", "▓", "▒", "░", "▚", "▞"] as const;
+/** Partial cells of a horizontal bar, in eighths. */
+const EIGHTHS = ["", "▏", "▎", "▍", "▌", "▋", "▊", "▉"] as const;
+const LINE_ROWS = { sm: 5, md: 8, lg: 12 } as const;
+/** Braille dot bits by column (0–1) and row (0–3) inside a cell. */
+const BRAILLE_BITS = [
+	[0x01, 0x02, 0x04, 0x40],
+	[0x08, 0x10, 0x20, 0x80],
+] as const;
+/** Most labels a several-series bar chart lists before the rest are left out. */
+const MAX_BAR_LABELS = 24;
+
+/** How a series paints: by its `fg`, its `token`, or the theme's next series color; plain where the theme has no color. */
+type Paint = (at: number, text: string) => string;
+
+function seriesPaint(theme: Theme, series: readonly { fg?: string; token?: string }[]): Paint {
+	if (!theme.has("accent")) return (_at, text) => text;
+	return (at, text) => {
+		const entry = series[at];
+		if (entry?.fg) return `${fgSgr(entry.fg, theme.depth)}${text}\x1b[39m`;
+		return theme.style(entry?.token ?? SERIES_TOKENS[at % SERIES_TOKENS.length], text);
+	};
+}
+
+/** `value` in three significant digits, thousands as `k`, `M`, `B`, in `unit` (`$` leads, `%` `×` `°` attach, words follow a space). */
+function valueText(value: number, unit: string | undefined): string {
+	const size = Math.abs(value);
+	const [scale, suffix] = size >= 1e9 ? [1e9, "B"] : size >= 1e6 ? [1e6, "M"] : size >= 1e3 ? [1e3, "k"] : [1, ""];
+	const digits = `${Number((value / scale).toPrecision(3))}${suffix}`.replace("-", "−");
+	if (!unit) return digits;
+	if (/^[$€£¥]/.test(unit)) return digits.startsWith("−") ? `−${unit}${digits.slice(1)}` : `${unit}${digits}`;
+	return /^[%×°]/.test(unit) ? `${digits}${unit}` : `${digits} ${unit}`;
+}
+
+/** A legend line: each series' marker and name, as many as fit `width`. */
+function legendRow(names: readonly string[], paint: Paint, width: number, note?: string): string | undefined {
+	if (names.length < 2 && !note) return undefined;
+	let out = "";
+	let used = 0;
+	if (names.length >= 2)
+		for (const [at, name] of names.entries()) {
+			const key = `${MARKERS[at % MARKERS.length]} ${name}`;
+			const gap = used === 0 ? 0 : 2;
+			if (used + gap + visibleWidth(key) > width) break;
+			out += " ".repeat(gap) + paint(at, key);
+			used += gap + visibleWidth(key);
+		}
+	if (note && used + (used ? 2 : 0) + visibleWidth(note) <= width) out += (used ? "  " : "") + note;
+	return out;
+}
+
+/** A grid of braille cells, each dot owned by the series drawn into it last; markers stand over cells. */
+class BrailleCanvas {
+	readonly #bits: Uint8Array;
+	readonly #owner: Int16Array;
+	readonly #marks = new Map<number, number>();
+	constructor(
+		readonly cols: number,
+		readonly rows: number,
+	) {
+		this.#bits = new Uint8Array(cols * rows);
+		this.#owner = new Int16Array(cols * rows).fill(-1);
+	}
+	get width(): number {
+		return this.cols * 2;
+	}
+	get height(): number {
+		return this.rows * 4;
+	}
+	dot(x: number, y: number, series: number): void {
+		if (x < 0 || y < 0 || x >= this.width || y >= this.height) return;
+		const cell = (y >> 2) * this.cols + (x >> 1);
+		this.#bits[cell]! |= BRAILLE_BITS[x & 1]![y & 3]!;
+		this.#owner[cell] = series;
+	}
+	line(x0: number, y0: number, x1: number, y1: number, series: number): void {
+		const dx = Math.abs(x1 - x0);
+		const dy = -Math.abs(y1 - y0);
+		const sx = x0 < x1 ? 1 : -1;
+		const sy = y0 < y1 ? 1 : -1;
+		let error = dx + dy;
+		for (;;) {
+			this.dot(x0, y0, series);
+			if (x0 === x1 && y0 === y1) return;
+			const twice = 2 * error;
+			if (twice >= dy) {
+				error += dy;
+				x0 += sx;
+			}
+			if (twice <= dx) {
+				error += dx;
+				y0 += sy;
+			}
+		}
+	}
+	/** Stand `series`' marker in the cell holding dot (`x`, `y`). */
+	mark(x: number, y: number, series: number): void {
+		if (x < 0 || y < 0 || x >= this.width || y >= this.height) return;
+		this.#marks.set((y >> 2) * this.cols + (x >> 1), series);
+	}
+	row(row: number, paint: Paint): string {
+		let out = "";
+		for (let col = 0; col < this.cols; col++) {
+			const cell = row * this.cols + col;
+			const marked = this.#marks.get(cell);
+			if (marked !== undefined) out += paint(marked, MARKERS[marked % MARKERS.length]!);
+			else if (this.#bits[cell]) out += paint(this.#owner[cell]!, String.fromCharCode(0x2800 + this.#bits[cell]!));
+			else out += " ";
+		}
+		return out;
+	}
+}
+
+/** A value axis: the plot's rows with labels at the top, middle and bottom, beside the canvas. */
+function plotRows(
+	canvas: BrailleCanvas,
+	paint: Paint,
+	theme: Theme,
+	ticks: readonly [string, string, string],
+	axisWidth: number,
+): string[] {
+	const rows: string[] = [];
+	const middle = (canvas.rows - 1) >> 1;
+	for (let row = 0; row < canvas.rows; row++) {
+		const tick = row === 0 ? ticks[0] : row === canvas.rows - 1 ? ticks[2] : row === middle ? ticks[1] : "";
+		const rail = tick ? "┤" : "│";
+		rows.push(`${theme.fg("muted", `${tick.padStart(axisWidth)} ${rail}`)}${canvas.row(row, paint)}`);
+	}
+	rows.push(theme.fg("muted", `${" ".repeat(axisWidth + 1)}└${"─".repeat(canvas.cols)}`));
+	return rows;
+}
+
+/** `first` at the left of `width` cells, `last` at the right, and `middle` centered on cell `middle.at` where all three fit. */
+function spreadLabels(width: number, first: string, last: string, middle?: { text: string; at: number }): string {
+	const left = truncate(first, Math.max(0, Math.floor(width / 2) - 1));
+	const right = truncate(last, Math.max(0, width - visibleWidth(left) - 1));
+	let out = padTo(left, width - visibleWidth(right)) + right;
+	if (middle) {
+		const size = visibleWidth(middle.text);
+		const at = middle.at - (size >> 1);
+		if (at > visibleWidth(left) + 1 && at + size < width - visibleWidth(right) - 1)
+			out = padTo(left, at) + middle.text + padTo("", width - visibleWidth(right) - at - size) + right;
+	}
+	return out;
+}
+
+/**
+ * The domain of `values` on a linear or log₁₀ scale: `[low, high]` with room, or undefined when nothing draws.
+ * A linear axis starts at zero where `zero` (bars and lines measure from it); otherwise it fits the values with a
+ * twentieth of their span to spare on each side (a scatter's tradeoffs sit far from zero).
+ */
+function scaleDomain(
+	values: readonly number[],
+	log: boolean,
+	zero: boolean,
+	min?: number,
+	max?: number,
+): [number, number] | undefined {
+	const scaled = values.flatMap(value => (log ? (value > 0 ? [Math.log10(value)] : []) : [value]));
+	if (scaled.length === 0) return undefined;
+	let low = min !== undefined ? (log ? Math.log10(min) : min) : Math.min(...scaled);
+	let high = max !== undefined ? (log ? Math.log10(max) : max) : Math.max(...scaled);
+	if (log) {
+		low = Math.floor(low);
+		high = Math.ceil(high);
+	} else if (zero) {
+		if (min === undefined) low = Math.min(0, low);
+	} else if (high > low) {
+		const room = (high - low) / 20;
+		if (min === undefined) low -= room;
+		if (max === undefined) high += room;
+	}
+	if (!(high > low)) high = low + 1;
+	return [low, high];
+}
+
+function paintLine(props: TspChartProps, theme: Theme, width: number): string[] {
+	const series = seriesOf(props);
+	const labels = props.labels ?? [];
+	const count = Math.max(labels.length, ...series.map(entry => entry.values.length));
+	const log = props.yLog === true;
+	const domain = scaleDomain(
+		series.flatMap(entry => entry.values.filter(present)),
+		log,
+		true,
+		props.min,
+		props.max,
+	);
+	if (series.length === 0 || count === 0 || !domain) return [];
+	const [low, high] = domain;
+	const unscale = (at: number): number => (log ? 10 ** at : at);
+	const ticks: [string, string, string] = [
+		valueText(unscale(high), props.unit),
+		valueText(unscale((low + high) / 2), props.unit),
+		valueText(unscale(low), props.unit),
+	];
+	const axisWidth = Math.max(...ticks.map(tick => visibleWidth(tick)));
+	const cols = width - axisWidth - 2;
+	if (cols < 4) return [];
+	const canvas = new BrailleCanvas(cols, LINE_ROWS[props.size ?? "md"]);
+	const xOf = (at: number): number => (count === 1 ? 0 : Math.round((at * (canvas.width - 1)) / (count - 1)));
+	const yOf = (value: number): number =>
+		Math.round(((high - (log ? Math.log10(value) : value)) / (high - low)) * (canvas.height - 1));
+	// Markers stand on each point while points sit at least two cells apart.
+	const marked = count <= cols / 2;
+	for (const [index, entry] of series.entries()) {
+		let previous: [number, number] | undefined;
+		for (let at = 0; at < count; at++) {
+			const value = entry.values[at];
+			if (!present(value) || (log && value <= 0)) {
+				previous = undefined;
+				continue;
+			}
+			const point: [number, number] = [xOf(at), Math.min(canvas.height - 1, Math.max(0, yOf(value)))];
+			if (previous) canvas.line(previous[0], previous[1], point[0], point[1], index);
+			else canvas.dot(point[0], point[1], index);
+			if (props.kind === "area" && series.length === 1)
+				for (let y = point[1] + 2; y < canvas.height; y += 2) canvas.dot(point[0], y, index);
+			previous = point;
+		}
+	}
+	if (marked)
+		for (const [index, entry] of series.entries())
+			for (let at = 0; at < count; at++) {
+				const value = entry.values[at];
+				if (present(value) && !(log && value <= 0))
+					canvas.mark(xOf(at), Math.min(canvas.height - 1, Math.max(0, yOf(value))), index);
+			}
+	const paint = seriesPaint(theme, series);
+	const rows: string[] = [];
+	const note = log ? theme.fg("muted", "log scale") : undefined;
+	const legend = legendRow(
+		series.map((entry, at) => entry.label ?? `${at + 1}`),
+		paint,
+		width,
+		note,
+	);
+	if (legend) rows.push(legend);
+	rows.push(...plotRows(canvas, paint, theme, ticks, axisWidth));
+	if (labels.length > 0) {
+		const center = (labels.length - 1) >> 1;
+		// The middle label stands under its own point, one cell in from the axis corner.
+		const middle = labels.length >= 3 ? { text: labels[center]!, at: (xOf(center) >> 1) + 1 } : undefined;
+		const axis = spreadLabels(cols + 1, labels[0] ?? "", labels.at(-1) ?? "", middle);
+		rows.push(theme.fg("muted", " ".repeat(axisWidth + 1) + axis));
+	}
+	return rows;
+}
+
+function paintScatter(props: TspChartProps, theme: Theme, width: number): string[] {
+	const log = props.xLog === true;
+	const points = (props.points ?? []).filter(
+		(point: TspChartPoint) => present(point.x) && present(point.y) && (!log || point.x > 0),
+	);
+	const xDomain = scaleDomain(
+		points.map(point => point.x),
+		log,
+		false,
+	);
+	const yDomain = scaleDomain(
+		points.map(point => point.y),
+		false,
+		false,
+	);
+	if (!xDomain || !yDomain) return [];
+	const groups: string[] = [];
+	const groupOf = (point: TspChartPoint): number => {
+		const name = point.group ?? "";
+		const at = groups.indexOf(name);
+		return at >= 0 ? at : groups.push(name) - 1;
+	};
+	const [yLow, yHigh] = yDomain;
+	const ticks: [string, string, string] = [
+		valueText(yHigh, props.yUnit),
+		valueText((yLow + yHigh) / 2, props.yUnit),
+		valueText(yLow, props.yUnit),
+	];
+	const axisWidth = Math.max(...ticks.map(tick => visibleWidth(tick)));
+	const cols = width - axisWidth - 2;
+	if (cols < 4) return [];
+	const canvas = new BrailleCanvas(cols, LINE_ROWS[props.size ?? "md"]);
+	const [xLow, xHigh] = xDomain;
+	for (const point of points) {
+		const x = Math.round((((log ? Math.log10(point.x) : point.x) - xLow) / (xHigh - xLow)) * (canvas.width - 1));
+		const y = Math.round(((yHigh - point.y) / (yHigh - yLow)) * (canvas.height - 1));
+		canvas.mark(x, y, groupOf(point));
+	}
+	const paint = seriesPaint(theme, []);
+	const names = groups.length >= 2 ? groups.map(name => name || "other") : [];
+	const axes = [props.xLabel && `x ${props.xLabel}`, props.yLabel && `y ${props.yLabel}`, log && "log x"]
+		.filter(Boolean)
+		.join(" · ");
+	const rows: string[] = [];
+	const legend = legendRow(names, paint, width, axes ? theme.fg("muted", axes) : undefined);
+	if (legend) rows.push(legend);
+	rows.push(...plotRows(canvas, paint, theme, ticks, axisWidth));
+	const unscale = (at: number): number => (log ? 10 ** at : at);
+	const axis = spreadLabels(cols + 1, valueText(unscale(xLow), props.xUnit), valueText(unscale(xHigh), props.xUnit));
+	rows.push(theme.fg("muted", `${" ".repeat(axisWidth + 1)}${axis}`));
+	return rows.map(row => truncate(row, width));
+}
+
+/** A horizontal bar `cells` long (fractional cells in eighths), in `fill` where the chart has no color. */
+function barCells(cells: number, fill: string | undefined): string {
+	const eighths = Math.max(0, Math.round(cells * 8));
+	if (fill) return fill.repeat(Math.round(eighths / 8));
+	return "█".repeat(eighths >> 3) + EIGHTHS[eighths & 7];
+}
+
+function paintBarRows(props: TspChartProps, theme: Theme, width: number): string[] {
+	const series = seriesOf(props);
+	const total = Math.max(props.labels?.length ?? 0, ...series.map(e => e.values.length));
+	const count = Math.min(MAX_BAR_LABELS, total);
+	if (series.length === 0 || count === 0) return [];
+	const stacked = props.stacked === true && series.length > 1;
+	const colored = theme.has("accent");
+	const paint = seriesPaint(theme, series);
+	const value = (entry: TspChartSeries, at: number): number => Math.max(0, entry.values[at] ?? 0);
+	const totals = Array.from({ length: count }, (_, at) =>
+		stacked ? series.reduce((sum, entry) => sum + value(entry, at), 0) : Math.max(...series.map(e => value(e, at))),
+	);
+	const max = props.max ?? Math.max(...totals);
+	const text = (entry: TspChartSeries, at: number): string => {
+		const raw = entry.values[at];
+		return entry.texts?.[at] ?? (present(raw) ? valueText(raw, props.unit) : "");
+	};
+	const figures = stacked
+		? totals.map(total => valueText(total, props.unit))
+		: series.flatMap(entry => Array.from({ length: count }, (_, at) => text(entry, at)));
+	const figureWidth = Math.max(0, ...figures.map(figure => visibleWidth(figure)));
+	const labels = Array.from({ length: count }, (_, at) => props.labels?.[at] ?? "");
+	const labelWidth = Math.min(Math.floor(width * 0.3), Math.max(0, ...labels.map(label => visibleWidth(label))));
+	const room = width - labelWidth - 1 - (figureWidth > 0 ? figureWidth + 1 : 0);
+	if (room < 4) return [];
+	const scale = max > 0 ? room / max : 0;
+	const rows: string[] = [];
+	const legend = legendRow(
+		series.map((entry, at) =>
+			!colored && series.length > 1
+				? `${FILLS[at % FILLS.length]}${entry.label ?? ""}`
+				: (entry.label ?? `${at + 1}`),
+		),
+		paint,
+		width,
+	);
+	if (legend) rows.push(legend);
+	for (let at = 0; at < count; at++) {
+		const label = theme.fg("muted", padTo(truncate(labels[at]!, labelWidth), labelWidth));
+		if (stacked) {
+			let bar = "";
+			let drawn = 0;
+			let end = 0;
+			for (const [index, entry] of series.entries()) {
+				end += value(entry, at) * scale;
+				const cells = Math.round(end) - drawn;
+				if (cells <= 0) continue;
+				bar += paint(index, (colored ? "█" : FILLS[index % FILLS.length]!).repeat(cells));
+				drawn += cells;
+			}
+			rows.push(`${label} ${bar} ${theme.fg("muted", figures[at]!)}`);
+			continue;
+		}
+		for (const [index, entry] of series.entries()) {
+			const raw = entry.values[at];
+			if (!present(raw)) continue;
+			const fill = colored || series.length === 1 ? undefined : FILLS[index % FILLS.length];
+			const bar = barCells(value(entry, at) * scale, fill);
+			const lead =
+				index === 0 || series.every((other, before) => before >= index || !present(other.values[at]))
+					? label
+					: " ".repeat(labelWidth);
+			rows.push(`${lead} ${paint(index, bar)}${bar ? " " : ""}${theme.fg("muted", text(entry, at))}`);
+		}
+	}
+	if (total > count) rows.push(theme.fg("muted", `… ${total - count} more`));
+	return rows.map(row => truncate(row, width));
+}
+
 definePainter("chart", (node, cx): Block => {
 	const props = node.props() as TspChartProps;
 	const width = Math.max(1, cx.width);
@@ -215,10 +624,14 @@ definePainter("chart", (node, cx): Block => {
 		props.kind === "spark"
 			? paintSpark(props, cx.theme, width)
 			: props.kind === "bars"
-				? paintBars(props, cx.theme, width)
-				: props.kind === "scatter"
-					? []
-					: paintHeatmap(props, cx.theme, width);
+				? seriesOf(props).length > 0
+					? paintBarRows(props, cx.theme, width)
+					: paintBars(props, cx.theme, width)
+				: props.kind === "line" || props.kind === "area"
+					? paintLine(props, cx.theme, width).map(row => truncate(row, width))
+					: props.kind === "scatter"
+						? paintScatter(props, cx.theme, width)
+						: paintHeatmap(props, cx.theme, width);
 	if (props.summary !== undefined)
 		rows.push(truncate(cx.theme.fg("muted", styledText(cx.theme, props.summary)), width));
 	return rows.length === 0 ? EMPTY_BLOCK : { rows };

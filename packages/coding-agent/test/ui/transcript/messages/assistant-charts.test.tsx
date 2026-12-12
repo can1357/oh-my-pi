@@ -25,6 +25,9 @@ import { createAssistantMessage } from "../../../helpers/agent-session-setup";
 import { nativeShell } from "../../../helpers/native-shell";
 import { KITTY } from "../figures/harness";
 import "../../../../src/ui/styles/messages";
+import { buildChart, planChart } from "../../../../src/auto-graph/chart-plan";
+import { analyzeTable } from "../../../../src/auto-graph/table-data";
+import { textChartProps } from "../../../../src/ui/transcript/figures/table-chart";
 
 const TABLE =
 	"| Model | Latency (ms) |\n| --- | --- |\n| alpha | 120 |\n| beta | 340 |\n| gamma | 95 |\n| delta | 610 |\n| epsilon | 220 |\n";
@@ -228,6 +231,63 @@ test("keeps prose after a waiting smart chart out of terminal scrollback", async
 		expect(plain).not.toMatch(/\x1b_Ga=p|<svg/);
 	} finally {
 		judge.resolve();
+		transcript.clear();
+	}
+});
+
+test("a terminal without images draws a table's chart in text cells before following prose", async () => {
+	setTableCharts("always");
+	const { figureCell, paint, transcript } = terminalReply("kitty");
+	try {
+		figureCell.set(undefined);
+		const output = stripEscapes(paint().rows.join("\n"));
+		expect(output).toMatch(/epsilon[\s\S]*alpha +█+ 120[\s\S]*Delta is the slowest/);
+		expect(output).not.toMatch(/<svg/);
+	} finally {
+		transcript.clear();
+	}
+});
+
+test("a text chart leaves out measures of unlike units and signed moves it cannot scale", () => {
+	const theme = loadThemeSync("dark");
+	const textChart = (header: string[], rows: string[][]) => {
+		const table = analyzeTable(header, rows);
+		return textChartProps(buildChart(table, planChart(table)!)!, theme);
+	};
+	expect(
+		textChart(
+			["Model", "Latency (ms)", "Cost ($)", "Accuracy (%)"],
+			[
+				["A", "120", "3.0", "82"],
+				["B", "340", "15.0", "91"],
+				["C", "80", "0.5", "74"],
+			],
+		),
+	).toBeUndefined();
+	expect(
+		textChart(
+			["Service", "Δ p99 (ms)"],
+			[
+				["api", "-40"],
+				["web", "25"],
+				["auth", "-12"],
+				["jobs", "60"],
+				["mail", "-5"],
+			],
+		),
+	).toBeUndefined();
+});
+
+test("prose after a table whose chart has no text form stays a paragraph apart", async () => {
+	setTableCharts("always");
+	// Two conditions on one metric chart as a `stat`, which text cells do not draw.
+	const stat = "| Mode | Peak RSS |\n| --- | --- |\n| Collect (old) | 4.5 GiB |\n| Stream (new) | 105 MiB |\n";
+	const { figureCell, paint, transcript } = terminalReply("kitty", { text: `Memory:\n\n${stat}\nAfter the table.` });
+	try {
+		figureCell.set(undefined);
+		const output = stripEscapes(paint().rows.join("\n"));
+		expect(output).toMatch(/└[─┴]+┘ *\n *\n *After the table\./);
+	} finally {
 		transcript.clear();
 	}
 });
