@@ -81,7 +81,10 @@ export interface TtsrCoordinatorHost {
 	sessionManager: SessionManager;
 	settings: Settings;
 	emitSessionEvent(event: AgentSessionEvent): Promise<void>;
-	schedulePostPromptTask(task: (signal: AbortSignal) => Promise<void>, options?: { delayMs?: number }): void;
+	schedulePostPromptTask(
+		task: (signal: AbortSignal) => Promise<void>,
+		options?: { delayMs?: number; onSkip?: () => void },
+	): void;
 	scheduleAgentContinue(options: TtsrContinueOptions): void;
 	promptGeneration(): number;
 	/** Judge for `question` rules, or `undefined` while judged rules are off (`ttsr.judge`). */
@@ -839,11 +842,7 @@ export class TtsrCoordinator {
 					this.#host.promptGeneration() !== generation ||
 					targetAssistantIndex === -1
 				) {
-					this.#abortPending = false;
-					this.#pendingInjections = [];
-					this.#pendingExcerpts = {};
-					this.#dropLoopToolBuckets();
-					this.resolveResume();
+					this.#cancelRetry();
 					return;
 				}
 				this.#abortPending = false;
@@ -909,8 +908,23 @@ export class TtsrCoordinator {
 					onError: () => this.resolveResume(),
 				});
 			},
-			{ delayMs: 50 },
+			{
+				delayMs: 50,
+				// A skipped retry (the user's abort cancelled it) must not leave the latch for the next abort.
+				onSkip: () => {
+					if (this.#retryToken === retryToken) this.#cancelRetry();
+				},
+			},
 		);
 		return true;
+	}
+
+	/** Drops a scheduled interrupt retry: clears the abort latch and its pending injections, then resumes. */
+	#cancelRetry(): void {
+		this.#abortPending = false;
+		this.#pendingInjections = [];
+		this.#pendingExcerpts = {};
+		this.#dropLoopToolBuckets();
+		this.resolveResume();
 	}
 }

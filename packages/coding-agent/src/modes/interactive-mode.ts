@@ -20,7 +20,7 @@ import { AgentLifecycleManager } from "../registry/agent-lifecycle";
 import { sendOperatorMessage } from "../registry/agent-chat";
 import { collectTrayInput, runsInlineAgent, TrayFeed, TrayMainActivity } from "./tray";
 import { type FleetRow, FleetThreads } from "./fleet-threads";
-import { TangentFeed } from "./tangents";
+import { type TanDispatch, TangentFeed } from "./tangents";
 import { FLEET_SENT_MESSAGE_TYPE, type FleetSentDetails } from "../ui/fleet/types";
 import type { JobWidgetRegistry } from "../job-widgets/types";
 import { type TrackSegment } from "./view-model/chrome/segment-track";
@@ -192,6 +192,7 @@ import { vocalizer } from "../tts/vocalizer";
 
 import type { StartupChangelogSelection } from "../utils/changelog";
 import { copyToClipboard, readTextFromClipboard } from "../utils/clipboard";
+import { resolveSessionMediaPath } from "../utils/media-file";
 import type { EventBus } from "../utils/event-bus";
 import { getEditorCommand, openInEditor } from "../utils/external-editor";
 
@@ -201,6 +202,7 @@ import type { TokenRateReading } from "../utils/token-rate";
 import {
 	type DialogKind,
 	disposeProgramStatus,
+	holdAcceptedRun,
 	holdBlockedStatus,
 	initProgramStatus,
 	promptZonesEnabled,
@@ -437,7 +439,12 @@ import {
 	cfgCompactionIdleThresholdTokens,
 	cfgCompactionIdleTimeoutSeconds,
 	cfgCompactionMethodOrder,
+	cfgCompactionModelThresholds,
+	cfgCompactionModelThresholdsEnabled,
+	cfgCompactionReserveTokens,
 	cfgCompactionSpotlightTargetTokens,
+	cfgCompactionThresholdPercent,
+	cfgCompactionThresholdTokens,
 } from "../session/context-settings";
 import { followTerminal, getThemeLoadError, onThemeChange, setSymbolPreset } from "../ui/theme/service";
 import {
@@ -549,6 +556,11 @@ const cfgLiveUiSettings = combine({
 	"composer.predictionAlternatives": cfgComposerPredictionAlternatives,
 	"compaction.enabled": cfgCompactionEnabled,
 	"compaction.methodOrder": cfgCompactionMethodOrder,
+	"compaction.thresholdPercent": cfgCompactionThresholdPercent,
+	"compaction.thresholdTokens": cfgCompactionThresholdTokens,
+	"compaction.reserveTokens": cfgCompactionReserveTokens,
+	"compaction.modelThresholds": cfgCompactionModelThresholds,
+	"compaction.modelThresholdsEnabled": cfgCompactionModelThresholdsEnabled,
 	"display.toolActivity": cfgDisplayToolActivity,
 	"display.shellVisualization": cfgDisplayShellVisualization,
 	"terminal.showImages": cfgTerminalShowImages,
@@ -1331,9 +1343,34 @@ export class InteractiveMode implements InteractiveModeContext {
 	onInputCallback?: (input: SubmittedUserInput) => void;
 	optimisticUserMessageSignature: string | undefined = undefined;
 	locallySubmittedUserSignatures: Set<string> = new Set();
-	#pendingSubmittedInput: (SubmittedUserInput & { submittedAt: number }) | undefined;
+	#pendingSubmission: (SubmittedUserInput & { submittedAt: number }) | undefined;
 	#pendingSubmissionDispose: (() => void) | undefined;
+	/** Settles the `working` reported when the pending submission was accepted; see {@link holdAcceptedRun}. */
+	#settleAcceptedRun: (() => void) | undefined;
 	#pendingSubmissionPreservesDraft = false;
+
+	get #pendingSubmittedInput(): (SubmittedUserInput & { submittedAt: number }) | undefined {
+		return this.#pendingSubmission;
+	}
+
+	/**
+	 * Taking a pending submission reports `working` through the accepted-run hold; clearing it
+	 * settles the hold and resets the draft flag, so no clear path can leave either behind. A
+	 * run that started reported its own status, so the settle only returns a submission that
+	 * never started to `idle`.
+	 */
+	set #pendingSubmittedInput(submission: (SubmittedUserInput & { submittedAt: number }) | undefined) {
+		this.#pendingSubmission = submission;
+		if (submission) {
+			this.#settleAcceptedRun ??= holdAcceptedRun();
+			return;
+		}
+		this.#pendingSubmissionPreservesDraft = false;
+		const settle = this.#settleAcceptedRun;
+		this.#settleAcceptedRun = undefined;
+		settle?.();
+	}
+
 	#disposeImageBlobWriter: (() => void) | undefined;
 	#disposeInlineImageLimits: (() => void) | undefined;
 	#optimisticUserMessageBlocks: TranscriptBlock[] = [];
@@ -1809,6 +1846,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			onRenderError: (customType, error) =>
 				logger.warn("Extension message renderer failed", { customType, error: String(error) }),
 			imageLinks: (_message, images) => imageLinksForMessage(images, this.viewSession.sessionManager),
+			audioFile: source => resolveSessionMediaPath(source, this.viewSession.sessionManager),
 			showImages: this.#display.showImages,
 			skillPath: name => this.skillCommands.get(`skill:${name}`)?.filePath,
 			actions: () => true,
@@ -2991,7 +3029,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			try {
 				// The timer can outlive the idle window (a turn started meanwhile would raise AgentBusyError):
 				// drop this tick; the next `agent_end` reschedules.
-				if (this.#isAutoSubmitBlocked() || !this.#goalContinuationReady()) return;
+				if (this.#isShuttingDown || this.#isAutoSubmitBlocked() || !this.#goalContinuationReady()) return;
 				this.#pendingGoalContinuationTurns++;
 				this.onInputCallback!(
 					this.startPendingSubmission({ text: prompt, customType: "goal-continuation", display: false }),
@@ -3587,7 +3625,6 @@ export class InteractiveMode implements InteractiveModeContext {
 
 		submission.cancelled = true;
 		this.#pendingSubmittedInput = undefined;
-		this.#pendingSubmissionPreservesDraft = false;
 		this.clearOptimisticUserMessage();
 		this.#working.setMessage(undefined);
 		if (submission.customType === "goal-continuation") this.#releaseGoalContinuationTurn();
@@ -3688,7 +3725,6 @@ export class InteractiveMode implements InteractiveModeContext {
 		}
 		if (this.#pendingSubmittedInput !== input) return;
 		this.#pendingSubmittedInput = undefined;
-		this.#pendingSubmissionPreservesDraft = false;
 		if (this.session.isStreaming || this.streaming) {
 			this.#pendingSubmissionDispose = undefined;
 			return;
@@ -3783,6 +3819,13 @@ export class InteractiveMode implements InteractiveModeContext {
 				"compaction.idleThresholdTokens",
 				"compaction.idleMethodOrder",
 				"compaction.spotlightTargetTokens",
+				// The model's own trigger lowers the idle threshold for a pending switch.
+				"compaction.enabled",
+				"compaction.thresholdPercent",
+				"compaction.thresholdTokens",
+				"compaction.reserveTokens",
+				"compaction.modelThresholds",
+				"compaction.modelThresholdsEnabled",
 			)
 		) {
 			this.syncComposerState();
@@ -6666,6 +6709,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		if (owned.length === 0) return [];
 		this.#abortLoopCondition();
 		this.#cancelLoopAutoSubmit();
+		this.cancelGoalContinuation();
 		try {
 			await this.session.abort();
 			await this.#liveCommandController.stop();
@@ -6771,6 +6815,8 @@ export class InteractiveMode implements InteractiveModeContext {
 	#abandonClose(): void {
 		this.#isShuttingDown = false;
 		this.#closeAttempt = undefined;
+		// A tick dropped while the close was claimed would otherwise stall the goal; a disposed session takes none.
+		if (!this.session.isDisposed) this.#scheduleGoalContinuation();
 	}
 
 	/**
@@ -7226,7 +7272,6 @@ export class InteractiveMode implements InteractiveModeContext {
 
 	showError(message: string): void {
 		this.#pendingSubmittedInput = undefined;
-		this.#pendingSubmissionPreservesDraft = false;
 		this.clearOptimisticUserMessage();
 		this.#working.setMessage();
 		this.clearWorking("turn");
@@ -7977,6 +8022,10 @@ export class InteractiveMode implements InteractiveModeContext {
 
 	handleTangentEscape(): boolean {
 		return this.#tangents.handleEscape();
+	}
+
+	dispatchTangent(work: string, start: number): TanDispatch {
+		return this.#tangents.dispatch(work, start);
 	}
 
 	submitBtwFollowUp(question: string, images?: ImageContent[]): Promise<boolean> {

@@ -8,9 +8,10 @@ test.each([
 	[["-e", "empty.ts", "--no-session"], true],
 	[["--extension", "./ext/index.ts"], true],
 	[["--extension=empty.ts"], true],
+	[["--append-system-prompt", "You are running inside Tern.", "--no-session"], true],
 	[["-e", "empty.ts", "-p", "hello"], false],
 	[["--model", "gpt-5"], false],
-])("prepaint evaluates flags independently of extension paths (#20158): %j", (argv, safe) => {
+])("prepaint evaluates flags independently of value-flag values (#20158): %j", (argv, safe) => {
 	expect(scanPrepaintArgv(argv).safe).toBe(safe);
 });
 

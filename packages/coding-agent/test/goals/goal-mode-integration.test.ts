@@ -8,6 +8,7 @@ import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { cfgGoalEnabled } from "@oh-my-pi/pi-coding-agent/goals/settings";
 import { GoalTool } from "@oh-my-pi/pi-coding-agent/goals/tools/goal-tool";
+import { CommandController } from "@oh-my-pi/pi-coding-agent/modes/controllers/command-controller";
 import { InteractiveMode } from "@oh-my-pi/pi-coding-agent/modes/interactive-mode";
 import type { SubmittedUserInput } from "@oh-my-pi/pi-coding-agent/modes/types";
 import { AgentSession, type AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
@@ -16,6 +17,7 @@ import { normalizeCustomMessagePayload, SKILL_PROMPT_MESSAGE_TYPE } from "@oh-my
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { BUILTIN_MODE_SLASH_COMMANDS } from "@oh-my-pi/pi-coding-agent/slash-commands/builtin-modes";
 import { executeBuiltinSlashCommand } from "@oh-my-pi/pi-coding-agent/slash-commands/builtin-registry";
+import { cfgWorktreeOnExit } from "@oh-my-pi/pi-coding-agent/task/settings";
 import { createTools, type Tool, type ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { postmortem, TempDir } from "@oh-my-pi/pi-utils";
 import { initTheme } from "../../src/ui/theme/service";
@@ -428,6 +430,84 @@ describe("InteractiveMode goal mode integration", () => {
 		await shutdown;
 		mode.onInputCallback?.({ text: "", cancelled: true, started: false });
 		await waiter.done;
+	});
+
+	/** Own a `/wt` worktree that `worktree.onExit: ask` prompts about at exit, holding that prompt open. */
+	async function holdWorktreeExitConfirm(): Promise<{ shown: Promise<void>; answer: (remove: boolean) => void }> {
+		cfgWorktreeOnExit.set(session.settings, "ask");
+		vi.spyOn(CommandController.prototype, "handleWorktreeCommand").mockResolvedValue({
+			path: path.join(tempDir.path(), "wt"),
+			branch: "wt/goal",
+			sourceCwd: tempDir.path(),
+			baseCommit: "0".repeat(40),
+			keptChanges: false,
+		});
+		vi.spyOn(CommandController.prototype, "runWorktreeHook").mockResolvedValue();
+		await mode.handleWorktreeCommand();
+		const shown = Promise.withResolvers<void>();
+		const answer = Promise.withResolvers<boolean>();
+		vi.spyOn(mode, "showHookConfirm").mockImplementation(() => {
+			shown.resolve();
+			return answer.promise;
+		});
+		return { shown: shown.promise, answer: answer.resolve };
+	}
+
+	// The worktree-exit prompt waits before teardown cancels timers. A failed abort leaves the goal active
+	// (no pause, no cancel), so a continuation firing then would write into the worktree about to be removed.
+	it("does not submit an armed goal continuation while the worktree-exit prompt is pending", async () => {
+		await initMode();
+		await startGoal();
+		vi.spyOn(postmortem, "quit").mockResolvedValue(undefined);
+		vi.spyOn(mode, "showWarning").mockImplementation(() => {});
+		vi.spyOn(session, "abort").mockRejectedValueOnce(new Error("abort failed"));
+		const confirm = await holdWorktreeExitConfirm();
+		vi.useFakeTimers();
+		const waiter = await armInputWaiter();
+
+		const shutdown = mode.shutdown({ cancellable: false });
+		await confirm.shown;
+		vi.advanceTimersByTime(800);
+		await waitForMicrotasks();
+
+		expect(waiter.input()).toBeUndefined();
+
+		vi.useRealTimers();
+		confirm.answer(false);
+		await shutdown;
+		mode.onInputCallback?.({ text: "", cancelled: true, started: false });
+		await waiter.done;
+	});
+
+	// `confirmClose()` runs with the close already claimed, so a tick firing under that prompt is dropped;
+	// refusing the close returns to the idle prompt and must re-arm the continuation, or the goal stalls.
+	it("re-arms a goal continuation dropped while a refused close prompt was open", async () => {
+		await startGoal();
+		const shown = Promise.withResolvers<void>();
+		const answer = Promise.withResolvers<boolean>();
+		vi.spyOn(session, "confirmClose").mockImplementation(() => {
+			shown.resolve();
+			return answer.promise;
+		});
+		vi.useFakeTimers();
+		const waiter = await armInputWaiter();
+
+		const shutdown = mode.shutdown();
+		await shown.promise;
+		vi.advanceTimersByTime(800);
+		await waitForMicrotasks();
+
+		expect(waiter.input()).toBeUndefined();
+
+		answer.resolve(false);
+		await shutdown;
+		vi.advanceTimersByTime(800);
+		await waitForMicrotasks();
+
+		const input = waiter.input();
+		expect(input?.customType).toBe("goal-continuation");
+		await waiter.done;
+		if (input) mode.finishPendingSubmission(input);
 	});
 
 	it("stops repeated goal continuations when identical tool evidence adds no new signal", async () => {

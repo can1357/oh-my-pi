@@ -38,15 +38,6 @@ export type ShakeEdit = { entryId: string } & (
 						digest: string;
 						persisted?: PersistedSpan;
 				  }
-				| {
-						kind: "toolCallArg";
-						blockIndex: number;
-						argKey: string;
-						toolCallId: string;
-						tokens: number;
-						digest: string;
-						persistedDigest?: string;
-				  }
 				| { kind: "toolResult"; toolCallId: string; digest: string; persistedDigest?: string }
 				| { kind: "toolExchange"; assistantId: string; toolCallId: string; toolName: string; callTokens: number }
 			))
@@ -139,20 +130,6 @@ export function shakePlanDelta(items: readonly ProgressiveShakeItem[]): ShakeDel
 					...(persisted && { persisted }),
 				};
 			}
-			case "toolCallArg": {
-				const { kind, blockIndex, argKey, toolCallId, tokens } = region;
-				const disk = persistedText(region.originalText);
-				return {
-					...base,
-					kind,
-					blockIndex,
-					argKey,
-					toolCallId,
-					tokens,
-					digest: digest(region.originalText),
-					...(disk !== region.originalText && { persistedDigest: digest(disk) }),
-				};
-			}
 			case "toolResult": {
 				const message = region.entry.message;
 				if (message.role !== "toolResult") throw new Error("Shake result targets a non-result message");
@@ -237,15 +214,6 @@ function isEdit(value: unknown): value is ShakeEdit {
 				typeof value.toolName === "string" &&
 				typeof value.toolCallId === "string" &&
 				nonnegative(value.callTokens)
-			);
-		case "toolCallArg":
-			return (
-				nonnegative(value.blockIndex) &&
-				typeof value.toolCallId === "string" &&
-				typeof value.argKey === "string" &&
-				!["__proto__", "constructor", "prototype"].includes(value.argKey) &&
-				typeof value.digest === "string" &&
-				nonnegative(value.tokens)
 			);
 		case "block":
 		case "prose":
@@ -370,19 +338,6 @@ class ShakePass {
 						replacementTokens: 0,
 					});
 				return;
-			case "toolCallArg": {
-				if (message.role !== "assistant") return;
-				const blockIndex = message.content.findIndex(b => b.type === "toolCall" && b.id === op.toolCallId);
-				const block = message.content[blockIndex];
-				if (block?.type !== "toolCall" || !Object.hasOwn(block.arguments, op.argKey)) return;
-				const value = block.arguments[op.argKey];
-				if (typeof value === "string") {
-					const actual = digest(value);
-					if (actual === op.digest || (isPersistenceTruncatedString(value) && actual === op.persistedDigest))
-						this.items.push({ ...op, region: { ...op, blockIndex, entry: this.copy(entry) } });
-				}
-				return;
-			}
 			case "toolResult": {
 				if (message.role !== "toolResult" || message.toolCallId !== op.toolCallId) return;
 				const actual = resultDigest(message.content);

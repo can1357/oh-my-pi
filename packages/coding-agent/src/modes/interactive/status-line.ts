@@ -188,6 +188,8 @@ export class SessionStatusLine implements StatusLineModel {
 	readonly #prs = new Map<string, { at: number; pr: { number: number; url: string } | null }>();
 	#usageKey = "";
 	#usageFetchedAt = 0;
+	/** A completed Ultra turn may probe its allowance; every other repaint is cache-only for Ultra. */
+	#usageAfterTurn = false;
 	/** Timestamp of the failed turn the last forced usage refresh answered. */
 	#usageFailedAt: number | undefined;
 	#usageInFlight = false;
@@ -614,6 +616,9 @@ export class SessionStatusLine implements StatusLineModel {
 				this.#queueBump("tool");
 				return;
 			}
+			if (event.type === "turn_end" && (session.state.model ?? session.model)?.provider === "google-ai-ultra") {
+				this.#usageAfterTurn = true;
+			}
 			if (event.type === "agent_start" || event.type === "turn_end") this.#markVcsStale();
 			else if (event.type === "agent_end") this.#settleVcs();
 			this.#queueBump("session");
@@ -632,6 +637,7 @@ export class SessionStatusLine implements StatusLineModel {
 		};
 		this.#quota.set(undefined);
 		this.#usageKey = "";
+		this.#usageAfterTurn = false;
 	}
 
 	/** A full session refresh also covers tool progress in the same event burst. */
@@ -1008,7 +1014,8 @@ export class SessionStatusLine implements StatusLineModel {
 			this.#usageFetchedAt = 0;
 		}
 		const ttl = statusLineHost.usageRefreshIntervalMs() ?? USAGE_TTL_MS;
-		if (this.#usageInFlight || (this.#usageFetchedAt > 0 && Date.now() - this.#usageFetchedAt < ttl)) return;
+		if (this.#usageInFlight) return;
+		if (!this.#usageAfterTurn && this.#usageFetchedAt > 0 && Date.now() - this.#usageFetchedAt < ttl) return;
 		this.#usageInFlight = true;
 		this.#usageTimer = setTimeout(
 			() => void this.#fetchUsage(session, key, { provider, modelId, identity }),
@@ -1025,11 +1032,19 @@ export class SessionStatusLine implements StatusLineModel {
 		const sequence = ++this.#usageSequence;
 		const controller = new AbortController();
 		// At the deadline the next refresh may run; a late answer still applies unless a newer one did.
-		// A fetch for a superseded key frees the slot but leaves the new key's TTL unstarted.
+		// A fetch for a superseded key frees the slot but leaves the new key's TTL unstarted, and re-reads
+		// usage for the new key: the switch's own read found this fetch in flight. A turn that ended during
+		// the fetch re-reads too. Release runs once per fetch: after the deadline the slot may already belong
+		// to the next fetch, which the aborted fetch's `finally` must not free.
+		let released = false;
 		const release = (): void => {
+			if (released) return;
+			released = true;
 			if (this.#usageSequence !== sequence || !this.#usageInFlight) return;
 			this.#usageInFlight = false;
-			if (this.#usageKey === key) this.#usageFetchedAt = Date.now();
+			const current = this.#usageKey === key;
+			if (current) this.#usageFetchedAt = Date.now();
+			if ((!current || this.#usageAfterTurn) && !this.#disposed) this.#usagePoll.set(this.#usagePoll.peek() + 1);
 		};
 		const deadline = setTimeout(() => {
 			controller.abort();
@@ -1037,7 +1052,9 @@ export class SessionStatusLine implements StatusLineModel {
 		}, USAGE_TIMEOUT_MS);
 		deadline.unref?.();
 		try {
-			const reports = await statusLineHost.fetchUsageReports(session, controller.signal);
+			const background = !this.#usageAfterTurn;
+			this.#usageAfterTurn = false;
+			const reports = await statusLineHost.fetchUsageReports(session, controller.signal, background);
 			if (this.#disposed || this.#session !== session || this.#usageKey !== key) return;
 			if (sequence < this.#usageApplied) return;
 			this.#usageApplied = sequence;

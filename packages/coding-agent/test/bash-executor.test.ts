@@ -190,6 +190,10 @@ describe("executeBash", () => {
 	it.each([
 		["argv", 'v=$(cat token.txt); printf %s "$v" | wc -c'],
 		["a here-string redirect target", 'v=$(cat token.txt); wc -c <<< "$v"'],
+		[
+			"an external command's argv",
+			`v=$(cat token.txt); ${shellQuote(process.execPath)} -e 'process.stdout.write(process.argv.at(-1))' "$v" | wc -c`,
+		],
 	])("persists a trace without the values the run expanded into %s, still restorable", async (_, command) => {
 		const token = "sk-test-0123456789abcdef";
 		fs.writeFileSync(path.join(tempDir, "token.txt"), token);

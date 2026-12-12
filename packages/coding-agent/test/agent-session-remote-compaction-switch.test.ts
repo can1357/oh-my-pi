@@ -111,9 +111,9 @@ describe("switch after an OpenAI remote compaction", () => {
 	});
 
 	it("/switch onto history behind the compaction that the target cannot hold lands at once and owes a model-switch pass", async () => {
+		// Well under the default idle threshold, but over the target's own compaction trigger.
 		const { session, sessionManager, compactSpy } = startSession(160, {
 			"compaction.methodOrder": ["remote", "soft"],
-			"compaction.idleThresholdTokens": 1_000,
 		});
 		const handoffSpy = vi.spyOn(compactionModule, "generateHandoffFromContext");
 		// The viewed usage fits the target; the history behind the compaction does not.

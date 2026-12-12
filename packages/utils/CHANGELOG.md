@@ -6,6 +6,12 @@
 
 - Added an `envRemove` option to `getShellConfig()`: the listed names (none when omitted) are left out of the returned env and reported as `ShellConfig.envRemove`; `removeEnvNames()` drops names from a copied env, and `DEFAULT_ENV_DENYLIST` exports the provider API keys the Python kernel withholds ([#22325](https://github.com/can1357/oh-my-pi/pull/22325) by [@itskaism](https://github.com/itskaism)).
 
+### Fixed
+
+- Truncated text no longer ends in a broken character (`�`) when the cut falls inside an emoji or other character outside the Basic Multilingual Plane ([#22589](https://github.com/can1357/oh-my-pi/pull/22589) by [@sarankumar1325](https://github.com/sarankumar1325)).
+- Compact numbers and byte sizes just under a unit boundary now show the next unit (`1M`, `1.0MB`) instead of `1000K` or `1024.0KB` ([#22587](https://github.com/can1357/oh-my-pi/pull/22587) by [@sarankumar1325](https://github.com/sarankumar1325)).
+- `.editorconfig` files that set `indent_style`, `indent_size` or `tab_width` to `unset` now clear the inherited value instead of keeping it ([#22590](https://github.com/can1357/oh-my-pi/pull/22590) by [@sarankumar1325](https://github.com/sarankumar1325)).
+
 ## [19.5.1] - 2026-12-11
 
 ### Fixed

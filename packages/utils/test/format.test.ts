@@ -1,5 +1,5 @@
 import { describe, expect, it } from "bun:test";
-import { formatAge, formatDuration } from "@oh-my-pi/pi-utils/format";
+import { formatAge, formatBytes, formatDuration, formatNumber, truncate } from "@oh-my-pi/pi-utils/format";
 
 describe("formatDuration", () => {
 	// Codex's wham/usage endpoint returns the prior window's reset_at until the
@@ -39,5 +39,45 @@ describe("formatAge", () => {
 		expect(formatAge(364 * day)).toBe("12mo ago");
 		expect(formatAge(365 * day)).toBe("1y ago");
 		expect(formatAge(8_600 * day)).toBe("23y ago");
+	});
+});
+
+describe("formatNumber", () => {
+	it("moves to the next suffix instead of printing 1000K or 1000M", () => {
+		expect(formatNumber(999_499)).toBe("999K");
+		expect(formatNumber(999_500)).toBe("1M");
+		expect(formatNumber(999_499_999)).toBe("999M");
+		expect(formatNumber(999_999_999)).toBe("1B");
+	});
+
+	it("keeps the existing ranges", () => {
+		expect(formatNumber(999)).toBe("999");
+		expect(formatNumber(1_500)).toBe("1.5K");
+		expect(formatNumber(25_000)).toBe("25K");
+		expect(formatNumber(1_500_000)).toBe("1.5M");
+		expect(formatNumber(25_000_000)).toBe("25M");
+		expect(formatNumber(1_500_000_000)).toBe("1.5B");
+	});
+});
+
+describe("formatBytes", () => {
+	it("moves to the next unit instead of printing 1024.0KB or 1024.0MB", () => {
+		expect(formatBytes(1024 * 1024 - 1)).toBe("1.0MB");
+		expect(formatBytes(1024 * 1024 * 1024 - 1)).toBe("1.0GB");
+		expect(formatBytes(1024 * 1023)).toBe("1023.0KB");
+	});
+
+	it("keeps the existing ranges", () => {
+		expect(formatBytes(512)).toBe("512B");
+		expect(formatBytes(1536)).toBe("1.5KB");
+		expect(formatBytes(2.3 * 1024 * 1024)).toBe("2.3MB");
+	});
+});
+
+describe("truncate", () => {
+	it("drops a whole surrogate pair rather than splitting it at the cut", () => {
+		expect(truncate("ab😀cd", 4)).toBe("ab…");
+		expect(truncate("😀😀😀", 4)).toBe("😀…");
+		expect(truncate("x𠮷yz", 3, "")).toBe("x𠮷");
 	});
 });
